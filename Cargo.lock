@@ -2433,6 +2433,7 @@ name = "portia-nursery"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "futures",
  "lark-bpe-proptest",
  "portia-compiler",
  "portia-core",

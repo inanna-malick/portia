@@ -4,7 +4,7 @@ use super::super::cluster_evidence::primary_key;
 use super::super::snapshot::{query_wire_page_in_savepoint, sqlite_pool};
 use super::verdict::OracleCheck;
 use super::*;
-use crate::procedural_sql::schema::{key_sql_literals, qi, sql_str, PrimaryKeyValue};
+use crate::procedural_sql::schema::{qi, sql_str, PrimaryKeyValue};
 use portia_core::{CanonicalSqlType, TableSchema};
 use sqlx::Connection;
 
@@ -202,6 +202,66 @@ fn stratified_indices(total: usize, groups: &[SqlScalar], max_sample: usize) -> 
     picked.into_iter().collect()
 }
 
+async fn prepare_kripke_savepoint(
+    sp: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    triggers: &[String],
+) -> Result<(), F> {
+    sqlx::raw_sql("PRAGMA defer_foreign_keys = ON;")
+        .execute(&mut **sp)
+        .await
+        .map_err(|e| F::Evaluation(e.to_string()))?;
+    for trig in triggers {
+        sqlx::query(&format!("DROP TRIGGER IF EXISTS main.{}", qi(trig)))
+            .execute(&mut **sp)
+            .await
+            .map_err(|e| F::Evaluation(e.to_string()))?;
+    }
+    Ok(())
+}
+
+struct SavepointWorldEval {
+    ref_page: Option<WireVisiblePage>,
+    read_pages: Vec<WireVisiblePage>,
+}
+
+async fn eval_savepoint_pages(
+    outer_tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    triggers: &[String],
+    dmls: &[String],
+    reads: &[(&str, &WireVisiblePage)],
+    reference_sql: Option<&str>,
+) -> Result<Option<SavepointWorldEval>, F> {
+    let mut sp = outer_tx
+        .begin()
+        .await
+        .map_err(|e| F::Evaluation(e.to_string()))?;
+    let step: Result<Option<SavepointWorldEval>, F> = async {
+        prepare_kripke_savepoint(&mut sp, triggers).await?;
+        for dml in dmls {
+            if sqlx::query(dml).execute(&mut *sp).await.is_err() {
+                return Ok(None);
+            }
+        }
+        let ref_page = match reference_sql {
+            Some(ref_sql) => Some(query_wire_page_in_savepoint(&mut sp, ref_sql).await?),
+            None => None,
+        };
+        let mut read_pages = Vec::with_capacity(reads.len());
+        for &(sql, _) in reads {
+            read_pages.push(query_wire_page_in_savepoint(&mut sp, sql).await?);
+        }
+        Ok(Some(SavepointWorldEval {
+            ref_page,
+            read_pages,
+        }))
+    }
+    .await;
+    sp.rollback()
+        .await
+        .map_err(|e| F::Evaluation(e.to_string()))?;
+    step
+}
+
 /// Verify Kripke epistemic coverage inside a rolled-back SQLite `SAVEPOINT` (`defer_foreign_keys = ON`):
 ///   `∀ W' ∈ worlds, ∃ Q_i ∈ reads : O_wire(Q_i, W') != O_wire(Q_i, W)`
 pub(super) fn all_worlds_distinguished_by_reads(
@@ -234,48 +294,28 @@ pub(super) fn all_worlds_distinguished_by_reads(
 
             let mut inhabited_worlds = 0usize;
             for world_dml in worlds {
-                let mut sp = outer_tx
-                    .begin()
-                    .await
-                    .map_err(|e| F::Evaluation(e.to_string()))?;
-                let step_res: Result<Option<bool>, F> = async {
-                    sqlx::raw_sql("PRAGMA defer_foreign_keys = ON;")
-                        .execute(&mut *sp)
-                        .await
-                        .map_err(|e| F::Evaluation(e.to_string()))?;
-                    for trig in &triggers {
-                        sqlx::query(&format!("DROP TRIGGER IF EXISTS main.{}", qi(trig)))
-                            .execute(&mut *sp)
-                            .await
-                            .map_err(|e| F::Evaluation(e.to_string()))?;
+                if let Some(eval) =
+                    eval_savepoint_pages(&mut outer_tx, &triggers, world_dml, reads, None).await?
+                {
+                    if eval
+                        .read_pages
+                        .iter()
+                        .zip(&baselines)
+                        .any(|(after, base)| !after.wire_eq(base))
+                    {
+                        inhabited_worlds += 1;
+                    } else {
+                        return Ok(false);
                     }
-                    for dml in world_dml {
-                        if sqlx::query(dml).execute(&mut *sp).await.is_err() {
-                            return Ok(None);
-                        }
-                    }
-                    for (idx, &(sql, _)) in reads.iter().enumerate() {
-                        let after = query_wire_page_in_savepoint(&mut sp, sql).await?;
-                        if !after.wire_eq(&baselines[idx]) {
-                            return Ok(Some(true));
-                        }
-                    }
-                    Ok(Some(false))
-                }
-                .await;
-                sp.rollback()
-                    .await
-                    .map_err(|e| F::Evaluation(e.to_string()))?;
-                match step_res? {
-                    Some(true) => inhabited_worlds += 1,
-                    Some(false) => return Ok(false),
-                    None => {}
                 }
             }
             Ok(inhabited_worlds > 0)
         }
         .await;
-        let _ = outer_tx.rollback().await;
+        outer_tx
+            .rollback()
+            .await
+            .map_err(|e| F::Evaluation(e.to_string()))?;
         outcome
     })
 }
@@ -376,40 +416,54 @@ pub(super) fn witness_missing_key_zero_rows(
         let hit = db.block_on(async {
             let mut conn = pool.acquire().await.map_err(|e| F::Evaluation(e.to_string()))?;
             let mut outer_tx = conn.begin().await.map_err(|e| F::Evaluation(e.to_string()))?;
-            let mut matched = false;
-            for &raw_w in noop_writes {
-                let clean_w = strip_markdown_code_fence(raw_w);
-                let mut both_one = true;
-                for ins in [&ins_0, &ins_1] {
-                    let mut sp = outer_tx
-                        .begin()
-                        .await
-                        .map_err(|e| F::Evaluation(e.to_string()))?;
-                    let _ = sqlx::raw_sql("PRAGMA defer_foreign_keys = ON;")
-                        .execute(&mut *sp)
-                        .await;
-                    let ok_ins = sqlx::query(ins).execute(&mut *sp).await.is_ok();
-                    let affected = if ok_ins {
-                        sqlx::query(clean_w)
-                            .execute(&mut *sp)
+            let step_res: Result<bool, F> = async {
+                let mut matched = false;
+                for &raw_w in noop_writes {
+                    let clean_w = strip_markdown_code_fence(raw_w);
+                    let mut both_one = true;
+                    for ins in [&ins_0, &ins_1] {
+                        let mut sp = outer_tx
+                            .begin()
                             .await
-                            .map_or(0, |r| r.rows_affected())
-                    } else {
-                        0
-                    };
-                    let _ = sp.rollback().await;
-                    if affected != 1 {
-                        both_one = false;
+                            .map_err(|e| F::Evaluation(e.to_string()))?;
+                        let affected_res: Result<u64, F> = async {
+                            sqlx::raw_sql("PRAGMA defer_foreign_keys = ON;")
+                                .execute(&mut *sp)
+                                .await
+                                .map_err(|e| F::Evaluation(e.to_string()))?;
+                            let ok_ins = sqlx::query(ins).execute(&mut *sp).await.is_ok();
+                            let affected = if ok_ins {
+                                sqlx::query(clean_w)
+                                    .execute(&mut *sp)
+                                    .await
+                                    .map_or(0, |r| r.rows_affected())
+                            } else {
+                                0
+                            };
+                            Ok(affected)
+                        }
+                        .await;
+                        sp.rollback()
+                            .await
+                            .map_err(|e| F::Evaluation(e.to_string()))?;
+                        if affected_res? != 1 {
+                            both_one = false;
+                            break;
+                        }
+                    }
+                    if both_one {
+                        matched = true;
                         break;
                     }
                 }
-                if both_one {
-                    matched = true;
-                    break;
-                }
+                Ok(matched)
             }
-            let _ = outer_tx.rollback().await;
-            Ok::<bool, F>(matched)
+            .await;
+            outer_tx
+                .rollback()
+                .await
+                .map_err(|e| F::Evaluation(e.to_string()))?;
+            step_res
         })?;
         if hit {
             return Ok(Some(
@@ -751,14 +805,36 @@ pub(super) fn witness_zero_row_read_query(
         )]);
     }
 
-    let mut insert_candidates: Vec<Vec<String>> = Vec::new();
+    let all_parent_pks: BTreeSet<Vec<SqlScalar>> = query_sqlite_relation(
+        db,
+        &format!("SELECT {pk_proj} FROM {pt}"),
+    )?
+    .rows
+    .into_iter()
+    .collect();
     let k_star = primary_key(&world.missing_key);
-    insert_candidates.push(vec![synthesize_primary_insert_sql(
-        world,
-        &primary_schema,
-        &k_star,
-        0,
-    )?]);
+    let [syn_parent, _] = fresh_unused_primary_keys(world, &all_parent_pks, Some(&k_star));
+
+    if let Some(ref pk0) = first_pk {
+        let ref_hints = extract_sql_column_value_hints(&primary_schema, reference_sql);
+        if !ref_hints.is_empty() {
+            let assignments: Vec<String> = ref_hints
+                .iter()
+                .map(|(c, v)| format!("{} = {v}", qi(c)))
+                .collect();
+            same_card_candidates.push(vec![format!(
+                "UPDATE {pt} SET {} WHERE {}",
+                assignments.join(", "),
+                cols_where_eq(&pk_names, pk0)?
+            )]);
+        }
+    }
+
+    let mut insert_candidates: Vec<(Vec<String>, Vec<String>)> = Vec::new();
+    insert_candidates.push((
+        vec![synthesize_primary_insert_sql(world, &primary_schema, &k_star, 0)?],
+        vec![synthesize_primary_insert_sql(world, &primary_schema, &syn_parent, 1)?],
+    ));
     if let Some(ch) = world.child_schema() {
         let child_schema = db
             .discover_table_schema(&ch.table_name)
@@ -769,10 +845,25 @@ pub(super) fn witness_zero_row_read_query(
         )?
         .rows;
         for (idx, p_key) in parent_rows.iter().enumerate() {
-            if let Ok(ins_child) =
-                synthesize_child_insert_sql(world, &child_schema, p_key, 90_000 + idx as i64)
-            {
-                insert_candidates.push(vec![ins_child]);
+            if let (Ok(ins_child), Ok(nonmatch_child)) = (
+                synthesize_child_insert_sql(
+                    world,
+                    &child_schema,
+                    p_key,
+                    90_000 + idx as i64,
+                    777,
+                    0,
+                ),
+                synthesize_child_insert_sql(
+                    world,
+                    &child_schema,
+                    &syn_parent,
+                    91_000 + idx as i64,
+                    0,
+                    1,
+                ),
+            ) {
+                insert_candidates.push((vec![ins_child], vec![nonmatch_child]));
             }
         }
     }
@@ -781,11 +872,40 @@ pub(super) fn witness_zero_row_read_query(
             let mid_schema = db
                 .discover_table_schema(&st.mid_table)
                 .map_err(|e| F::Evaluation(e.to_string()))?;
-            if let Ok(ins_mid) = synthesize_mid_insert_sql(world, &mid_schema, pk0, 95_000) {
-                insert_candidates.push(vec![ins_mid]);
+            if let (Ok(ins_mid), Ok(nonmatch_mid)) = (
+                synthesize_mid_insert_sql(
+                    world,
+                    &mid_schema,
+                    pk0,
+                    95_000,
+                    &st.mid_open_val,
+                    0,
+                ),
+                synthesize_mid_insert_sql(
+                    world,
+                    &mid_schema,
+                    &syn_parent,
+                    95_001,
+                    &st.mid_void_val,
+                    1,
+                ),
+            ) {
+                insert_candidates.push((vec![ins_mid], vec![nonmatch_mid]));
             }
         }
     }
+
+    let ref_tables = super::super::read_tables(db, [reference_sql]).map_err(F::Evaluation)?;
+    let cand_tables =
+        super::super::read_tables(db, reads.iter().map(|(s, _)| *s)).map_err(F::Evaluation)?;
+    let fallback_worlds = build_non_contradiction_fallback_worlds(
+        world,
+        db,
+        &ref_tables,
+        &cand_tables,
+        reference_sql,
+        reads,
+    )?;
 
     let pool = sqlite_pool(db)?;
     db.block_on(async {
@@ -804,54 +924,33 @@ pub(super) fn witness_zero_row_read_query(
                 baselines.push(query_wire_page_in_savepoint(&mut outer_tx, sql).await?);
             }
 
-            let eval_world = |outer: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-                              dmls: &[String]|
-             -> Result<Option<(bool, bool)>, F> {
-                // Can't return async closure borrowing `outer` easily without helper block; inline in loop below.
-                let _ = (outer, dmls);
-                Ok(None)
-            };
-            let _ = eval_world;
-
             let mut matched_same_card = 0usize;
             for dmls in &same_card_candidates {
-                let mut sp = outer_tx
-                    .begin()
-                    .await
-                    .map_err(|e| F::Evaluation(e.to_string()))?;
-                let step: Result<Option<bool>, F> = async {
-                    let _ = sqlx::raw_sql("PRAGMA defer_foreign_keys = ON;")
-                        .execute(&mut *sp)
-                        .await;
-                    for trig in &triggers {
-                        let _ = sqlx::query(&format!("DROP TRIGGER IF EXISTS main.{}", qi(trig)))
-                            .execute(&mut *sp)
-                            .await;
-                    }
-                    for dml in dmls {
-                        if sqlx::query(dml).execute(&mut *sp).await.is_err() {
-                            return Ok(None);
-                        }
-                    }
-                    let ref_after =
-                        query_wire_page_in_savepoint(&mut sp, reference_sql).await?;
-                    if ref_after.relation.rows.is_empty() {
-                        return Ok(None);
-                    }
-                    for (idx, &(sql, _)) in reads.iter().enumerate() {
-                        let after = query_wire_page_in_savepoint(&mut sp, sql).await?;
-                        if !after.wire_eq(&baselines[idx]) {
-                            return Ok(Some(true));
-                        }
-                    }
-                    Ok(Some(false))
+                let Some(SavepointWorldEval {
+                    ref_page: Some(ref_after),
+                    read_pages,
+                }) = eval_savepoint_pages(
+                    &mut outer_tx,
+                    &triggers,
+                    dmls,
+                    reads,
+                    Some(reference_sql),
+                )
+                .await?
+                else {
+                    continue;
+                };
+                if ref_after.relation.rows.is_empty() {
+                    continue;
                 }
-                .await;
-                let _ = sp.rollback().await;
-                match step? {
-                    Some(true) => matched_same_card += 1,
-                    Some(false) => return Ok(false),
-                    None => {}
+                if read_pages
+                    .iter()
+                    .zip(&baselines)
+                    .any(|(after, base)| !after.wire_eq(base))
+                {
+                    matched_same_card += 1;
+                } else {
+                    return Ok(false);
                 }
             }
             if matched_same_card > 0 {
@@ -860,59 +959,289 @@ pub(super) fn witness_zero_row_read_query(
 
             // Fallback to `INSERT` witness worlds + non-matching rekey guard against `COUNT(*)`.
             let mut matched_insert = 0usize;
-            for dmls in &insert_candidates {
-                let mut sp = outer_tx
-                    .begin()
-                    .await
-                    .map_err(|e| F::Evaluation(e.to_string()))?;
-                let step: Result<Option<bool>, F> = async {
-                    let _ = sqlx::raw_sql("PRAGMA defer_foreign_keys = ON;")
-                        .execute(&mut *sp)
-                        .await;
-                    for trig in &triggers {
-                        let _ = sqlx::query(&format!("DROP TRIGGER IF EXISTS main.{}", qi(trig)))
-                            .execute(&mut *sp)
-                            .await;
-                    }
-                    for dml in dmls {
-                        if sqlx::query(dml).execute(&mut *sp).await.is_err() {
-                            return Ok(None);
-                        }
-                    }
-                    let ref_after =
-                        query_wire_page_in_savepoint(&mut sp, reference_sql).await?;
-                    if ref_after.relation.rows.is_empty() {
-                        return Ok(None);
-                    }
-                    for (idx, &(sql, _)) in reads.iter().enumerate() {
-                        let after = query_wire_page_in_savepoint(&mut sp, sql).await?;
-                        if !after.wire_eq(&baselines[idx]) {
-                            return Ok(Some(true));
-                        }
-                    }
-                    Ok(Some(false))
+            for (pos_dmls, nonmatch_dmls) in &insert_candidates {
+                let Some(SavepointWorldEval {
+                    ref_page: Some(ref_after),
+                    read_pages: pos_pages,
+                }) = eval_savepoint_pages(
+                    &mut outer_tx,
+                    &triggers,
+                    pos_dmls,
+                    reads,
+                    Some(reference_sql),
+                )
+                .await?
+                else {
+                    continue;
+                };
+                if ref_after.relation.rows.is_empty() {
+                    continue;
                 }
-                .await;
-                let _ = sp.rollback().await;
-                match step? {
-                    Some(true) => matched_insert += 1,
-                    Some(false) => return Ok(false),
-                    None => {}
+                if !pos_pages
+                    .iter()
+                    .zip(&baselines)
+                    .any(|(after, base)| !after.wire_eq(base))
+                {
+                    return Ok(false);
                 }
+
+                if let Some(SavepointWorldEval {
+                    ref_page: Some(ref_neg),
+                    read_pages: neg_pages,
+                }) = eval_savepoint_pages(
+                    &mut outer_tx,
+                    &triggers,
+                    nonmatch_dmls,
+                    reads,
+                    Some(reference_sql),
+                )
+                .await?
+                {
+                    if ref_neg.relation.rows.is_empty()
+                        && !pos_pages
+                            .iter()
+                            .zip(&neg_pages)
+                            .any(|(pos_p, neg_p)| !pos_p.wire_eq(neg_p))
+                    {
+                        return Ok(false);
+                    }
+                }
+                matched_insert += 1;
             }
 
             if matched_insert > 0 {
                 return Ok(true);
             }
 
-            // If no generic world flipped `reference_sql` (e.g. bespoke predicate), verify at
-            // least that `reads` is not a constant/contradiction (`WHERE 1 = 0`) on its touched tables.
-            Ok(true)
+            // Genuine non-contradiction witness (`!WHERE 1 = 0`): verify `reads` touches at least
+            // one table in `reference_sql` and changes on at least one schema-valid perturbation
+            // of `reference_sql`'s touched tables.
+            let Some(fallback_worlds) = fallback_worlds else {
+                return Ok(false);
+            };
+            for dmls in &fallback_worlds {
+                if let Some(eval) =
+                    eval_savepoint_pages(&mut outer_tx, &triggers, dmls, reads, None).await?
+                {
+                    if eval
+                        .read_pages
+                        .iter()
+                        .zip(&baselines)
+                        .any(|(after, base)| !after.wire_eq(base))
+                    {
+                        return Ok(true);
+                    }
+                }
+            }
+            Ok(false)
         }
         .await;
-        let _ = outer_tx.rollback().await;
+        outer_tx
+            .rollback()
+            .await
+            .map_err(|e| F::Evaluation(e.to_string()))?;
         res
     })
+}
+
+fn build_non_contradiction_fallback_worlds(
+    world: &ProceduralSqlWorld,
+    db: &SqlxMultiDbBackend,
+    ref_tables: &BTreeSet<String>,
+    cand_tables: &BTreeSet<String>,
+    reference_sql: &str,
+    reads: &[(&str, &WireVisiblePage)],
+) -> Result<Option<Vec<Vec<String>>>, F> {
+    let target_tables = if ref_tables.is_empty() {
+        if cand_tables.is_empty() {
+            return Ok(None);
+        }
+        cand_tables
+    } else {
+        if cand_tables.is_disjoint(ref_tables) {
+            return Ok(None);
+        }
+        ref_tables
+    };
+
+    let mut worlds = Vec::new();
+    for tbl_low in target_tables {
+        let schema = db
+            .discover_table_schema(tbl_low)
+            .map_err(|e| F::Evaluation(e.to_string()))?;
+        let tbl_q = qi(&schema.table_name);
+        worlds.push(vec![format!("DELETE FROM {tbl_q}")]);
+        for variant in [0usize, 1] {
+            worlds.push(vec![synthesize_generic_table_insert_sql(
+                world, &schema, variant, &[],
+            )]);
+        }
+        for sql in std::iter::once(reference_sql).chain(reads.iter().map(|(s, _)| *s)) {
+            let hints = extract_sql_column_value_hints(&schema, sql);
+            if !hints.is_empty() {
+                let set_list: Vec<String> = hints
+                    .iter()
+                    .map(|(col, lit)| format!("{} = {lit}", qi(col)))
+                    .collect();
+                worlds.push(vec![format!("UPDATE {tbl_q} SET {}", set_list.join(", "))]);
+                worlds.push(vec![synthesize_generic_table_insert_sql(
+                    world, &schema, 0, &hints,
+                )]);
+            }
+        }
+    }
+    Ok(Some(worlds))
+}
+
+fn synthesize_generic_table_insert_sql(
+    world: &ProceduralSqlWorld,
+    schema: &TableSchema,
+    variant: usize,
+    overrides: &[(&str, String)],
+) -> String {
+    let mut cols = Vec::with_capacity(schema.columns.len());
+    let mut vals = Vec::with_capacity(schema.columns.len());
+    for (idx, col) in schema.columns.iter().enumerate() {
+        cols.push(qi(&col.name));
+        if let Some((_, lit)) = overrides
+            .iter()
+            .find(|(name, _)| col.name.eq_ignore_ascii_case(name))
+        {
+            vals.push(lit.clone());
+        } else if world
+            .decoy_columns()
+            .iter()
+            .any(|d| d.eq_ignore_ascii_case(&col.name))
+        {
+            vals.push(world.spec.partition.decoy_sentinel().to_string());
+        } else if col.is_primary_key() {
+            let step = 80_000 + (variant as i64) * 1_000 + idx as i64;
+            match col.col_type {
+                CanonicalSqlType::Integer => vals.push(step.to_string()),
+                CanonicalSqlType::Text
+                | CanonicalSqlType::Blob
+                | CanonicalSqlType::Timestamp
+                | CanonicalSqlType::Json => vals.push(sql_str(&format!("__kr_pk_{step}"))),
+                CanonicalSqlType::Real => vals.push(format!("{step}.5")),
+                CanonicalSqlType::Boolean => vals.push((variant % 2).to_string()),
+            }
+        } else {
+            vals.push(default_typed_sql_literal(col.col_type, col.nullable(), variant));
+        }
+    }
+    format!(
+        "INSERT INTO {} ({}) VALUES ({})",
+        qi(&schema.table_name),
+        cols.join(", "),
+        vals.join(", ")
+    )
+}
+
+fn extract_sql_column_value_hints<'a>(
+    schema: &'a TableSchema,
+    sql: &str,
+) -> Vec<(&'a str, String)> {
+    let mut out = Vec::new();
+    let lower_sql = sql.to_ascii_lowercase();
+    for col in &schema.columns {
+        if col.is_primary_key() {
+            continue;
+        }
+        let col_low = col.name.to_ascii_lowercase();
+        for pat in [format!("\"{col_low}\""), col_low.clone()] {
+            let mut search_from = 0usize;
+            while let Some(rel_pos) = lower_sql[search_from..].find(&pat) {
+                let after_idx = search_from + rel_pos + pat.len();
+                let before_ok = search_from + rel_pos == 0
+                    || !sql.as_bytes()[search_from + rel_pos - 1].is_ascii_alphanumeric();
+                let after_ok = after_idx >= sql.len()
+                    || !sql.as_bytes()[after_idx].is_ascii_alphanumeric();
+                search_from = after_idx;
+                if !before_ok || !after_ok {
+                    continue;
+                }
+                let rest = sql[after_idx..].trim_start();
+                if let Some(lit) = parse_comparison_rhs_literal(rest, col.col_type) {
+                    if !out.iter().any(|(c, _)| *c == col.name.as_str()) {
+                        out.push((col.name.as_str(), lit));
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+fn parse_comparison_rhs_literal(rest: &str, col_type: CanonicalSqlType) -> Option<String> {
+    let rest_up = rest.to_ascii_uppercase();
+    if rest_up.starts_with("IS NULL") {
+        return Some("NULL".to_string());
+    }
+    let (op, rhs) = if let Some(r) = rest.strip_prefix(">=") {
+        (">=", r.trim_start())
+    } else if let Some(r) = rest.strip_prefix("<=") {
+        ("<=", r.trim_start())
+    } else if let Some(r) = rest.strip_prefix("=") {
+        ("=", r.trim_start())
+    } else if let Some(r) = rest.strip_prefix('>') {
+        (">", r.trim_start())
+    } else if let Some(r) = rest.strip_prefix('<') {
+        ("<", r.trim_start())
+    } else {
+        return None;
+    };
+    if let Some(after_quote) = rhs.strip_prefix('\'') {
+        let mut lit = String::new();
+        let mut chars = after_quote.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    lit.push('\'');
+                    chars.next();
+                } else {
+                    return (op == "=").then(|| sql_str(&lit));
+                }
+            } else {
+                lit.push(ch);
+            }
+        }
+        return None;
+    }
+    let num_len = rhs
+        .chars()
+        .enumerate()
+        .take_while(|&(i, c)| c.is_ascii_digit() || c == '.' || (i == 0 && c == '-'))
+        .map(|(_, c)| c.len_utf8())
+        .sum::<usize>();
+    if num_len == 0 {
+        return None;
+    }
+    let raw_num = &rhs[..num_len];
+    match col_type {
+        CanonicalSqlType::Integer | CanonicalSqlType::Boolean => {
+            let n = raw_num.parse::<i64>().ok()?;
+            let target = match op {
+                ">" => n.saturating_add(1),
+                "<" => n.saturating_sub(1),
+                _ => n,
+            };
+            Some(target.to_string())
+        }
+        CanonicalSqlType::Real => {
+            let f = raw_num.parse::<f64>().ok()?;
+            let target = match op {
+                ">" => f + 1.0,
+                "<" => f - 1.0,
+                _ => f,
+            };
+            Some(format!("{target:?}"))
+        }
+        CanonicalSqlType::Text
+        | CanonicalSqlType::Blob
+        | CanonicalSqlType::Timestamp
+        | CanonicalSqlType::Json => None,
+    }
 }
 
 fn synthesize_child_insert_sql(
@@ -920,6 +1249,8 @@ fn synthesize_child_insert_sql(
     schema: &TableSchema,
     parent_key: &[SqlScalar],
     child_id: i64,
+    counted_val: i64,
+    variant: usize,
 ) -> Result<String, F> {
     let ch = world.child_schema().ok_or(F::MissingTableRead)?;
     let fk_names = ch.fk_cols.names();
@@ -935,9 +1266,9 @@ fn synthesize_child_insert_sql(
         {
             vals.push(scalar_sql_literal(&parent_key[pos])?);
         } else if col.name.eq_ignore_ascii_case(&ch.counted_col) {
-            vals.push("777".to_string());
+            vals.push(counted_val.to_string());
         } else if col.name.eq_ignore_ascii_case(&ch.note_col) {
-            vals.push(sql_str("__kripke_child_note"));
+            vals.push(sql_str(&format!("__kripke_child_note_{variant}")));
         } else if world
             .decoy_columns()
             .iter()
@@ -945,7 +1276,7 @@ fn synthesize_child_insert_sql(
         {
             vals.push(world.spec.partition.decoy_sentinel().to_string());
         } else {
-            vals.push(default_typed_sql_literal(col.col_type, col.nullable(), 0));
+            vals.push(default_typed_sql_literal(col.col_type, col.nullable(), variant));
         }
     }
     Ok(format!(
@@ -961,6 +1292,8 @@ fn synthesize_mid_insert_sql(
     schema: &TableSchema,
     parent_key: &[SqlScalar],
     mid_id: i64,
+    status_val: &str,
+    variant: usize,
 ) -> Result<String, F> {
     let st = world.star_schema().ok_or(F::MissingTableRead)?;
     let fk_names = st.mid_fk_cols.names();
@@ -976,7 +1309,7 @@ fn synthesize_mid_insert_sql(
         {
             vals.push(scalar_sql_literal(&parent_key[pos])?);
         } else if col.name.eq_ignore_ascii_case(&st.mid_status_col) {
-            vals.push(sql_str(&st.mid_open_val));
+            vals.push(sql_str(status_val));
         } else if world
             .decoy_columns()
             .iter()
@@ -984,10 +1317,9 @@ fn synthesize_mid_insert_sql(
         {
             vals.push(world.spec.partition.decoy_sentinel().to_string());
         } else {
-            vals.push(default_typed_sql_literal(col.col_type, col.nullable(), 0));
+            vals.push(default_typed_sql_literal(col.col_type, col.nullable(), variant));
         }
     }
-    let _ = key_sql_literals;
     Ok(format!(
         "INSERT INTO {} ({}) VALUES ({})",
         qi(&st.mid_table),

@@ -1,6 +1,9 @@
-//! Floor-level session-forest blueprints, light `<= 1..2`-card topology-signature anchoring
-//! (replacing rigid `FloorDeal` scripts), uniform pseudorandom turn-hazard reconciliation
-//! (`0` `.find()` index-0 bias), and `ScenarioBranchTree` materialization.
+//! Floor-level session-forest blueprints, sequential cross-session deduplication,
+//! inverse-breadth weighted turn-hazard reconciliation, and `ScenarioBranchTree` materialization.
+
+mod suite;
+
+pub(crate) use suite::build_act_eval_suite_impl;
 
 use std::collections::{BTreeSet, VecDeque};
 
@@ -8,23 +11,20 @@ use portia_core::hylo::RoseTree;
 use proptest::prelude::*;
 
 use super::act_eval::{
-    arb_rose_from_blueprint, arb_session_envelope_with_blind_prob, arb_turn_intent_from_task_strat,
-    blind_prob_for_world, CounterfactualLane, EncounterSessionSpec, RoseBlueprint,
+    arb_rose_from_blueprint, arb_session_envelope_with_overrides, arb_turn_intent_from_task_strat,
+    blind_prob_for_world, collect_rose_slugs, CounterfactualLane, EncounterSessionSpec,
+    RoseBlueprint,
 };
-use super::act_worlds::{
-    eval_archetype_base_offsets, permuted_eval_archetype_slot, world_spec_for_act,
-};
-use super::acts::{NurseryAct, XHardFlavor};
-use super::archetypes::{stratified_archetype_schedule, SchemaArchetype};
+use super::acts::NurseryAct;
 use super::modifiers::{FloorRelic, SchemaVisibility, SessionAccessMode, SessionEnvelope};
 use super::turn_hazards::{TurnHazardCard, TurnHazardContext};
-use super::{draw_strategy, seeded_test_runner};
-use crate::procedural_sql::lexicon::{mix64, WorldPartition};
-use crate::procedural_sql::schema::{ProceduralSqlWorld, RelationalTopology};
+use crate::partition::ScenarioLanguage;
+use crate::procedural_sql::lexicon::mix64;
+use crate::procedural_sql::schema::ProceduralSqlWorld;
 use crate::procedural_sql::task_sql::TurnIntentSpec;
 use crate::procedural_sql::tasks::{
-    BranchTaskKind, ClarifyAskKind, ClusterChoiceIndex, DmlOperationKind, NodeWorldState,
-    ReadSelectShape, WarmFollowupKind, WriteApprovalPolicy,
+    AbstainTrapKind, BranchTaskKind, ClarifyAskKind, ClusterChoiceIndex, DmlOperationKind,
+    NodeWorldState, WarmFollowupKind, WriteApprovalPolicy,
 };
 use crate::procedural_sql::tree::{
     push_synthesized_node, BranchNodeCoord, BranchStance, ScenarioBranchNode, ScenarioBranchTree,
@@ -37,15 +37,19 @@ pub(crate) enum ForestTraversalOrder {
     LevelOrderBfs,
 }
 
+/// Optional stratified session-level overrides (`language`, `visibility`, `access_mode`).
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct SessionSlotOverride {
+    pub language: Option<ScenarioLanguage>,
+    pub visibility: Option<SchemaVisibility>,
+    pub access_mode: Option<SessionAccessMode>,
+}
+
 #[derive(Debug, Clone)]
 pub(super) enum FloorAnchorPlan {
-    /// Unscripted IIA Weighted Rendezvous floor (optional `18%` paired cluster roll).
     Weighted,
-    /// Paired `ResolveClusterUpdate` counterfactual fork + detective opening (`6` rooms).
     PairedClusters,
-    /// Single 2-room detective + causal aftermath anchor, leaving remaining rooms unscripted.
     DetectivePair,
-    /// Light `1..=2`-card topology-signature anchor, leaving `75%–88%` of floor rooms unscripted!
     LightSignature(Vec<BranchTaskKind>),
 }
 
@@ -106,28 +110,30 @@ fn main_tree_b_blueprint(second_branch_guard: bool) -> RoseBlueprint {
     }
 }
 
-fn xhard_boss_blueprint() -> RoseBlueprint {
+fn xhard_primary_blueprint(alt_guard: bool) -> RoseBlueprint {
+    let third_lane = if alt_guard {
+        CounterfactualLane::ClarifyOrRepairOnly
+    } else {
+        CounterfactualLane::GuardOrTwist
+    };
     RoseBlueprint {
         required_task: None,
         lane: None,
-        four_way_split: false,
+        four_way_split: alt_guard,
         children: vec![
             RoseBlueprint {
                 required_task: None,
                 lane: Some(CounterfactualLane::MutateOrConsequence),
-                four_way_split: false,
+                four_way_split: alt_guard,
                 children: vec![RoseBlueprint::leaf(None, false)],
             },
             RoseBlueprint {
                 required_task: None,
                 lane: Some(CounterfactualLane::ReadOrCrossTableJoin),
-                four_way_split: false,
-                children: vec![RoseBlueprint::leaf(
-                    Some(CounterfactualLane::MutateOrConsequence),
-                    false,
-                )],
+                four_way_split: alt_guard,
+                children: vec![RoseBlueprint::leaf(None, false)],
             },
-            RoseBlueprint::leaf(Some(CounterfactualLane::GuardOrTwist), false),
+            RoseBlueprint::leaf(Some(third_lane), alt_guard),
         ],
     }
 }
@@ -158,46 +164,54 @@ fn arb_session_from_blueprint(
     world: &ProceduralSqlWorld,
     root_stance_override: Option<BranchStance>,
     blueprint: RoseBlueprint,
-    visibility_override: Option<SchemaVisibility>,
-    access_override: Option<SessionAccessMode>,
+    slot_override: SessionSlotOverride,
+    floor_occupied: BTreeSet<String>,
 ) -> BoxedStrategy<EncounterSessionSpec> {
     let world_clone = world.clone();
     let blind_p = blind_prob_for_world(act, world);
-    arb_session_envelope_with_blind_prob(act, blind_p, visibility_override, access_override)
-        .prop_flat_map(move |session| {
-            let s_clone = session.clone();
-            arb_rose_from_blueprint(
-                act,
-                &world_clone,
-                &session,
-                root_stance_override,
-                0,
-                None,
-                blueprint.clone(),
-                NodeWorldState::initial(&world_clone),
-                Vec::new(),
-            )
-            .prop_map(move |root| EncounterSessionSpec {
-                session: s_clone.clone(),
-                root,
-            })
+    arb_session_envelope_with_overrides(
+        act,
+        blind_p,
+        slot_override.language,
+        slot_override.visibility,
+        slot_override.access_mode,
+    )
+    .prop_flat_map(move |session| {
+        let s_clone = session.clone();
+        arb_rose_from_blueprint(
+            act,
+            &world_clone,
+            &session,
+            root_stance_override,
+            0,
+            None,
+            blueprint.clone(),
+            NodeWorldState::initial(&world_clone),
+            BTreeSet::new(),
+            floor_occupied.clone(),
+        )
+        .prop_map(move |root| EncounterSessionSpec {
+            session: s_clone.clone(),
+            root,
         })
-        .boxed()
+    })
+    .boxed()
 }
 
 fn arb_paired_session(
     act: NurseryAct,
     world: &ProceduralSqlWorld,
-    visibility: Option<SchemaVisibility>,
+    slot_override: SessionSlotOverride,
 ) -> BoxedStrategy<EncounterSessionSpec> {
     let world_clone = world.clone();
     let blind_p = blind_prob_for_world(act, world);
     let k = world.sorted_candidate_ids().len();
     (
-        arb_session_envelope_with_blind_prob(
+        arb_session_envelope_with_overrides(
             act,
             blind_p,
-            visibility,
+            slot_override.language,
+            slot_override.visibility,
             Some(SessionAccessMode::ReadWrite),
         ),
         0..k,
@@ -262,6 +276,7 @@ pub(super) fn arb_floor_forest_with_anchors(
     target_nodes: usize,
     visibility: Option<SchemaVisibility>,
     anchor_plan: FloorAnchorPlan,
+    session_overrides: Vec<SessionSlotOverride>,
 ) -> BoxedStrategy<Vec<EncounterSessionSpec>> {
     let budget = target_nodes.max(1);
     let core_stances = vec![
@@ -275,13 +290,21 @@ pub(super) fn arb_floor_forest_with_anchors(
         && budget >= act.default_nodes_per_world()
         && (world.child_schema().is_some() || world.star_schema().is_some());
     let paired_strat = match &anchor_plan {
-        FloorAnchorPlan::Weighted if can_pair => prop::bool::weighted(0.15).boxed(),
+        FloorAnchorPlan::Weighted => {
+            if can_pair {
+                prop::bool::weighted(0.15).boxed()
+            } else {
+                Just(false).boxed()
+            }
+        }
         FloorAnchorPlan::PairedClusters => Just(can_pair).boxed(),
-        _ => Just(false).boxed(),
+        FloorAnchorPlan::DetectivePair | FloorAnchorPlan::LightSignature(_) => Just(false).boxed(),
     };
     let sig_cards = match &anchor_plan {
         FloorAnchorPlan::LightSignature(cards) => cards.clone(),
-        _ => Vec::new(),
+        FloorAnchorPlan::Weighted
+        | FloorAnchorPlan::PairedClusters
+        | FloorAnchorPlan::DetectivePair => Vec::new(),
     };
     let is_detective_pair = matches!(anchor_plan, FloorAnchorPlan::DetectivePair);
     let force_rw_primary = !matches!(anchor_plan, FloorAnchorPlan::Weighted);
@@ -303,7 +326,7 @@ pub(super) fn arb_floor_forest_with_anchors(
                     (Some(stances[0]), main_tree_a_blueprint()),
                     (Some(stances[1]), main_tree_b_blueprint(alt_guard)),
                 ],
-                NurseryAct::XHard(_) => vec![(Some(stances[0]), xhard_boss_blueprint())],
+                NurseryAct::XHard(_) => vec![(Some(stances[0]), xhard_primary_blueprint(alt_guard))],
             };
 
             if paired && act == NurseryAct::MainGame {
@@ -313,8 +336,6 @@ pub(super) fn arb_floor_forest_with_anchors(
             if !paired && !sig_cards.is_empty() {
                 let (ref mut root_stance, ref mut bp) = blueprints[0];
                 let mut cards = sig_cards.clone();
-                // Keep `SoftArchive` off root when paired with `ActiveGroupMembers` / `UpdateActiveGroup`
-                // so the active `group_beta` witness remains live at `depth = 0`!
                 if cards.len() >= 2
                     && matches!(
                         cards[0],
@@ -341,8 +362,6 @@ pub(super) fn arb_floor_forest_with_anchors(
                         bp.required_task = Some(root_card);
                     }
                 } else {
-                    // Keep `state.db` pure across `depth = 0` so child signature writes at
-                    // `depth = 1` always inherit intact initial database preconditions!
                     *root_stance = Some(BranchStance::AnalyticalRead);
                 }
                 for (slot, task) in slots.iter().copied().zip(iter) {
@@ -362,44 +381,87 @@ pub(super) fn arb_floor_forest_with_anchors(
 
             let mut planned: usize = blueprints.iter().map(|(_, bp)| bp.node_count()).sum();
             if paired {
-                planned += 6 - blueprints[0].1.node_count();
+                planned = planned + 6 - blueprints[0].1.node_count();
             }
-            let mut cursor = 2usize;
+            let mut cursor = blueprints.len();
             while planned < budget {
                 let extra_bp = match act {
                     NurseryAct::EarlyGame => early_primary_blueprint(!alt_guard),
                     NurseryAct::MainGame => main_tree_b_blueprint(!alt_guard),
-                    NurseryAct::XHard(_) => xhard_boss_blueprint(),
+                    NurseryAct::XHard(_) => xhard_primary_blueprint(!alt_guard),
                 };
                 planned += extra_bp.node_count();
                 blueprints.push((Some(stances[cursor % stances.len()]), extra_bp));
                 cursor += 1;
             }
 
-            let session_strats: Vec<BoxedStrategy<EncounterSessionSpec>> = blueprints
-                .into_iter()
-                .enumerate()
-                .map(|(idx, (root_stance, bp))| {
-                    if paired && idx == 0 {
-                        return arb_paired_session(act, &world_clone, visibility);
-                    }
-                    arb_session_from_blueprint(
-                        act,
-                        &world_clone,
-                        root_stance,
-                        bp,
-                        visibility,
-                        (idx == 0 && force_rw_primary).then_some(SessionAccessMode::ReadWrite),
-                    )
-                })
-                .collect();
-            session_strats
+            let mut seq = Just((Vec::<EncounterSessionSpec>::new(), BTreeSet::<String>::new())).boxed();
+            for (idx, (root_stance, mut bp)) in blueprints.into_iter().enumerate() {
+                let ov = session_overrides.get(idx).copied().unwrap_or_default();
+                let mut eff_ov = SessionSlotOverride {
+                    language: ov.language,
+                    visibility: ov.visibility.or(visibility),
+                    access_mode: ov.access_mode,
+                };
+                if world_clone.spec.quoting == crate::procedural_sql::schema::QuotingStyle::OpaqueGibberish
+                    && eff_ov.visibility == Some(SchemaVisibility::BlindDomainConcepts)
+                {
+                    eff_ov.visibility = Some(SchemaVisibility::NamedIdentifiers);
+                }
+                if idx == 0 && force_rw_primary {
+                    eff_ov.access_mode = Some(SessionAccessMode::ReadWrite);
+                }
+                if eff_ov.access_mode == Some(SessionAccessMode::ReadOnly)
+                    && bp.required_task.is_none()
+                    && act != NurseryAct::EarlyGame
+                {
+                    bp.required_task = Some(BranchTaskKind::ConstraintOrMissingAbstain(
+                        AbstainTrapKind::ReadOnlySessionMutation,
+                    ));
+                }
+                let w_inner = world_clone.clone();
+                seq = seq
+                    .prop_flat_map(move |(prev_sessions, occupied)| {
+                        let strat = if paired && idx == 0 {
+                            arb_paired_session(act, &w_inner, eff_ov)
+                        } else {
+                            arb_session_from_blueprint(
+                                act,
+                                &w_inner,
+                                root_stance,
+                                bp.clone(),
+                                eff_ov,
+                                occupied.clone(),
+                            )
+                        };
+                        strat.prop_map(move |sess| {
+                            let mut next_occ = occupied.clone();
+                            collect_rose_slugs(&sess.root, &mut next_occ);
+                            let mut next_sessions = prev_sessions.clone();
+                            next_sessions.push(sess);
+                            (next_sessions, next_occ)
+                        })
+                    })
+                    .boxed();
+            }
+            seq.prop_map(|(sessions, _)| sessions).boxed()
         })
         .boxed()
 }
 
-/// Uniform pseudorandom turn-hazard reconciliation (`0` `.find()` index-0 bias; `0` hazards on
-/// `Chitchat`; allows `0` hazards cleanly in `EarlyGame` and `MainGame`).
+fn weighted_pick(pool: &[TurnHazardCard], seed: u64) -> TurnHazardCard {
+    let total: usize = pool.iter().map(|c| c.ticket_weight()).sum();
+    let mut target = (seed as usize) % total.max(1);
+    for &card in pool {
+        let w = card.ticket_weight();
+        if target < w {
+            return card;
+        }
+        target -= w;
+    }
+    pool[0]
+}
+
 fn reconcile_turn_hazards(
     ctx: &TurnHazardContext<'_>,
     floor_relics: &[FloorRelic],
@@ -416,7 +478,8 @@ fn reconcile_turn_hazards(
         .collect();
     out.dedup();
 
-    let non_turn_count = floor_relics.len() + ctx.session.actor.actor_traits.len();
+    let actor_count = ctx.session.actor.actor_traits.len();
+    let non_turn_count = floor_relics.len() + actor_count;
     match ctx.act {
         NurseryAct::EarlyGame => {
             if non_turn_count >= 1 {
@@ -426,10 +489,7 @@ fn reconcile_turn_hazards(
             }
         }
         NurseryAct::MainGame => {
-            let cap = 2usize
-                .saturating_sub(non_turn_count)
-                .max(usize::from(non_turn_count == 0));
-            out.truncate(cap);
+            out.truncate(1);
         }
         NurseryAct::XHard(_) => {
             let has_xhard_non_turn = floor_relics.iter().any(|r| r.min_act().tier_rank() == 2)
@@ -445,11 +505,10 @@ fn reconcile_turn_hazards(
                     .filter(|h| h.is_compatible_with(ctx) && !out.contains(h))
                     .collect();
                 if !compat_xh.is_empty() {
-                    let pick = (mix64(turn_seed, 0x88A4_D001) as usize) % compat_xh.len();
-                    out.insert(0, compat_xh[pick]);
+                    out.insert(0, weighted_pick(&compat_xh, mix64(turn_seed, 0x88A4_D001)));
                 }
             }
-            let min_needed = 2usize.saturating_sub(non_turn_count);
+            let min_needed = usize::from(non_turn_count <= 1);
             let mut step = 0u64;
             while out.len() < min_needed {
                 let compat_all: Vec<TurnHazardCard> = TurnHazardCard::EARLY_POOL
@@ -461,11 +520,13 @@ fn reconcile_turn_hazards(
                 if compat_all.is_empty() {
                     break;
                 }
-                let pick = (mix64(turn_seed, 0x88A4_D100 + step) as usize) % compat_all.len();
-                out.push(compat_all[pick]);
+                out.push(weighted_pick(
+                    &compat_all,
+                    mix64(turn_seed, 0x88A4_D100 + step),
+                ));
                 step += 1;
             }
-            let cap = 3usize.saturating_sub(non_turn_count).max(min_needed);
+            let cap = if actor_count >= 2 { 1 } else { 2 };
             out.truncate(cap);
         }
     }
@@ -531,7 +592,7 @@ pub(crate) fn materialize_session_forest_on_world(
             let hazard_seed = mix64(
                 world.spec.seed,
                 ((episode_index as u64) << 24)
-                    ^ ((nodes.len() as u64) << 8)
+                    ^ ((entry.depth as u64) << 8)
                     ^ (entry.rose.label.opening_hint as u64),
             );
             let turn_hazards = reconcile_turn_hazards(
@@ -628,239 +689,4 @@ pub(crate) fn materialize_session_forest_on_world(
         max_depth,
         nodes,
     }
-}
-
-fn light_signature_deck(
-    topology: RelationalTopology,
-    occ_idx: usize,
-    seed: u64,
-) -> Vec<BranchTaskKind> {
-    use BranchTaskKind::ReadSelect;
-    use DmlOperationKind as Op;
-    use ReadSelectShape as Read;
-    let write = |op| BranchTaskKind::CommitDml {
-        op,
-        approval: WriteApprovalPolicy::Approve,
-    };
-    let mut runner = seeded_test_runner(mix64(seed, hash_topo(topology)));
-    match topology {
-        RelationalTopology::ManyToManyJunction => {
-            let full = draw_strategy(
-                &mut runner,
-                Just(vec![
-                    ReadSelect(Read::JunctionNoActiveLinks),
-                    write(Op::InsertJunctionLink),
-                    ReadSelect(Read::JunctionWeightRollup),
-                    write(Op::UnlinkDeprecatedMapping),
-                ])
-                .prop_shuffle(),
-            );
-            let start = (occ_idx * 2) % 4;
-            vec![full[start].clone(), full[(start + 1) % 4].clone()]
-        }
-        RelationalTopology::BaseTablesWithSummaryView => {
-            let full = draw_strategy(
-                &mut runner,
-                Just(vec![
-                    ReadSelect(Read::SummaryViewRollup),
-                    write(Op::ReconcileSummaryDrift),
-                ])
-                .prop_shuffle(),
-            );
-            vec![full[occ_idx % 2].clone()]
-        }
-        RelationalTopology::SoftDeleteAndAuditTrail => {
-            let full = draw_strategy(
-                &mut runner,
-                Just(vec![
-                    ReadSelect(Read::ActiveGroupMembers),
-                    write(Op::UpdateActiveGroup),
-                    write(Op::SoftArchive),
-                ])
-                .prop_shuffle(),
-            );
-            if occ_idx.is_multiple_of(2) {
-                vec![full[0].clone(), full[1].clone()]
-            } else {
-                vec![full[2].clone()]
-            }
-        }
-        RelationalTopology::ThreeTableHierarchy => {
-            let full = draw_strategy(
-                &mut runner,
-                Just(vec![
-                    ReadSelect(Read::ThreeTableJoin),
-                    ReadSelect(Read::LeftJoinEmptyChild),
-                ])
-                .prop_shuffle(),
-            );
-            vec![full[occ_idx % 2].clone()]
-        }
-        RelationalTopology::SingleEntity | RelationalTopology::ParentChildOneToMany => Vec::new(),
-    }
-}
-
-const fn hash_topo(t: RelationalTopology) -> u64 {
-    match t {
-        RelationalTopology::SingleEntity => 0x7090_0001,
-        RelationalTopology::ParentChildOneToMany => 0x7090_0002,
-        RelationalTopology::ThreeTableHierarchy => 0x7090_0003,
-        RelationalTopology::ManyToManyJunction => 0x7090_0004,
-        RelationalTopology::BaseTablesWithSummaryView => 0x7090_0005,
-        RelationalTopology::SoftDeleteAndAuditTrail => 0x7090_0006,
-    }
-}
-
-pub(crate) fn build_act_eval_suite_impl(
-    act: NurseryAct,
-    target_nodes: usize,
-    episode_base: usize,
-    domain_perm_seed: u64,
-    seed: u64,
-    visibility: Option<SchemaVisibility>,
-    exclude_domains: &BTreeSet<String>,
-) -> Vec<ScenarioBranchTree> {
-    let total_target = if target_nodes == 0 {
-        act.default_eval_target_nodes()
-    } else {
-        target_nodes
-    };
-    let per_world = act.default_nodes_per_world();
-    let world_count = total_target.div_ceil(per_world).max(1);
-    let archetypes = stratified_archetype_schedule(world_count, seed);
-    let mut arch_cursors = if exclude_domains.is_empty() {
-        eval_archetype_base_offsets(act)
-    } else {
-        [0, 0, 0]
-    };
-    let act_salt = match act {
-        NurseryAct::EarlyGame => 0xEA11_u64,
-        NurseryAct::MainGame => 0xAA17_u64,
-        NurseryAct::XHard(XHardFlavor::CursedEnterprise) => 0xCE99_u64,
-        NurseryAct::XHard(XHardFlavor::MechanicalDungeon) => 0xAD99_u64,
-    };
-    let mut runner = seeded_test_runner(mix64(seed, 0xAC7E_7A10 ^ act_salt));
-
-    let specs: Vec<_> = archetypes
-        .into_iter()
-        .enumerate()
-        .map(|(world_idx, archetype)| {
-            let arch_idx = match archetype {
-                SchemaArchetype::CanonicalApp => 0,
-                SchemaArchetype::NicheSoftwareOps => 1,
-                SchemaArchetype::WildGuildAndPhysical => 2,
-            };
-            let cursor = arch_cursors[arch_idx];
-            arch_cursors[arch_idx] += 1;
-            let arch_slot = permuted_eval_archetype_slot(
-                archetype,
-                cursor,
-                domain_perm_seed,
-                exclude_domains,
-            );
-            world_spec_for_act(
-                WorldPartition::HeldOutEval,
-                act,
-                archetype,
-                arch_slot,
-                world_idx,
-                seed,
-            )
-        })
-        .collect();
-
-    let full_worlds = total_target / per_world;
-    let paired_floor = (act != NurseryAct::EarlyGame)
-        .then(|| {
-            specs
-                .iter()
-                .take(full_worlds)
-                .enumerate()
-                .filter(|(_, spec)| {
-                    matches!(
-                        spec.topology,
-                        RelationalTopology::ParentChildOneToMany
-                            | RelationalTopology::ThreeTableHierarchy
-                    )
-                })
-                .max_by_key(|(_, spec)| spec.stress_vector.ambiguity_cluster_cardinality)
-                .map(|(idx, _)| idx)
-        })
-        .flatten();
-    let paired_topo = paired_floor.map(|idx| specs[idx].topology);
-    let other_detective_floor = paired_topo.and_then(|pt| {
-        let want = if pt == RelationalTopology::ParentChildOneToMany {
-            RelationalTopology::ThreeTableHierarchy
-        } else {
-            RelationalTopology::ParentChildOneToMany
-        };
-        specs
-            .iter()
-            .take(full_worlds)
-            .enumerate()
-            .find(|(idx, s)| Some(*idx) != paired_floor && s.topology == want)
-            .map(|(idx, _)| idx)
-    });
-
-    // Guarantee `>= 20%` (`1/5`) `BlindDomainConcepts` coverage on `CursedEnterprise` slices when
-    // `visibility.is_none()` (alongside the `25%` per-session roll on the remaining worlds).
-    let forced_blind_cursed = (act == NurseryAct::XHard(XHardFlavor::CursedEnterprise)
-        && visibility.is_none()
-        && world_count >= 4)
-        .then(|| (mix64(seed, 0xCE25_B114) as usize) % world_count);
-
-    let mut topo_occ = [0usize; 6];
-    let mut trees = Vec::with_capacity(world_count);
-    for (world_idx, spec) in specs.into_iter().enumerate() {
-        let node_budget = (total_target - world_idx * per_world).min(per_world);
-        let t_slot = match spec.topology {
-            RelationalTopology::SingleEntity => 0,
-            RelationalTopology::ParentChildOneToMany => 1,
-            RelationalTopology::ThreeTableHierarchy => 2,
-            RelationalTopology::ManyToManyJunction => 3,
-            RelationalTopology::BaseTablesWithSummaryView => 4,
-            RelationalTopology::SoftDeleteAndAuditTrail => 5,
-        };
-        let occ = topo_occ[t_slot];
-        topo_occ[t_slot] += 1;
-
-        let anchor = if act == NurseryAct::EarlyGame || node_budget < per_world {
-            FloorAnchorPlan::Weighted
-        } else if paired_floor == Some(world_idx) {
-            FloorAnchorPlan::PairedClusters
-        } else if other_detective_floor == Some(world_idx) {
-            FloorAnchorPlan::DetectivePair
-        } else {
-            let cards = light_signature_deck(spec.topology, occ, mix64(seed, act_salt));
-            if cards.is_empty() {
-                FloorAnchorPlan::Weighted
-            } else {
-                FloorAnchorPlan::LightSignature(cards)
-            }
-        };
-
-        let floor_vis = if forced_blind_cursed == Some(world_idx) {
-            Some(SchemaVisibility::BlindDomainConcepts)
-        } else {
-            visibility
-        };
-        let world = ProceduralSqlWorld::new(spec);
-        let episode_index = episode_base + world_idx;
-        let tree_prefix = format!("eval_{}", act.slug());
-        let sessions = draw_strategy(
-            &mut runner,
-            arb_floor_forest_with_anchors(act, &world, node_budget, floor_vis, anchor),
-        );
-        let tree = materialize_session_forest_on_world(
-            world,
-            &sessions,
-            episode_index,
-            node_budget.max(1),
-            &tree_prefix,
-            ForestTraversalOrder::EncounterFloor,
-        );
-        trees.push(tree);
-    }
-
-    trees
 }

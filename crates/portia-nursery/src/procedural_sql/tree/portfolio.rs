@@ -245,10 +245,12 @@ impl BranchTreeConfig {
         let desired_per_root = bf.saturating_pow(clamped_depth as u32).clamp(8, 4_096);
         let session_strats: Vec<BoxedStrategy<EncounterSessionSpec>> = (0..bf)
             .map(|slot| {
-                let root_stance = match slot % 3 {
-                    0 => Some(BranchStance::AnalyticalRead),
-                    1 => Some(BranchStance::GovernedMutation),
-                    _ => Some(BranchStance::EpistemicGuard),
+                let root_stance = if slot.is_multiple_of(3) {
+                    Some(BranchStance::AnalyticalRead)
+                } else if slot % 3 == 1 {
+                    Some(BranchStance::GovernedMutation)
+                } else {
+                    Some(BranchStance::EpistemicGuard)
                 };
                 arb_encounter_session(
                     act,

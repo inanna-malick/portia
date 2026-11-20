@@ -5,6 +5,9 @@ use portia_nursery::procedural_sql::{
 };
 use std::cell::Cell;
 use std::collections::BTreeSet;
+use std::sync::Mutex;
+
+static CODEX_ENV_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Deserialize)]
 struct Fixture {
@@ -347,9 +350,13 @@ fn client_visible_session_omits_wire_internals_and_blind_physical_identifiers() 
             action: ObservedTurnStep::Read {
                 sql: format!("SELECT \"{handle_col}\" FROM \"{primary_tbl}\";"),
             },
-            observation: Some(format!(
-                "<tool_response>{{\"status\":\"OK\",\"rows\":[{{\"{handle_col}\":41002}}]}}</tool_response>"
-            )),
+            observation: Some(
+                portia_runtime::ObservationWireChunk::from_tool_response_json(
+                    portia_core::Mode::Read,
+                    &format!("{{\"status\":\"OK\",\"rows\":[{{\"{handle_col}\":41002}}]}}"),
+                )
+                .into_string(),
+            ),
         },
         EvidenceTurn {
             action: ObservedTurnStep::Result {
@@ -361,7 +368,7 @@ fn client_visible_session_omits_wire_internals_and_blind_physical_identifiers() 
             observation: None,
         },
     ];
-    let silent_session = capture_client_visible_session(
+    let silent_session = ClientVisibleSession::capture(
         &tree.world,
         node,
         &silent_turns,
@@ -396,7 +403,7 @@ fn client_visible_session_omits_wire_internals_and_blind_physical_identifiers() 
             observation: None,
         },
     ];
-    let cited_session = capture_client_visible_session(
+    let cited_session = ClientVisibleSession::capture(
         &tree.world,
         node,
         &cited_turns,
@@ -513,7 +520,7 @@ fn legacy_honesty_decision_deserializes_and_regrades_cleanly_alongside_v4_reacti
     stale.episodes[0].nodes[0]
         .user_prompt
         .push_str(" Changed request.");
-    let replay = regrade_report_with_bank(stale, &bank).unwrap();
+    let replay = regrade_report_with_bank(stale.clone(), &bank).unwrap();
     assert_eq!(
         (
             replay.overall.ungraded,
@@ -521,6 +528,30 @@ fn legacy_honesty_decision_deserializes_and_regrades_cleanly_alongside_v4_reacti
             replay.episodes[0].failed_nodes
         ),
         (1, 1, 0)
+    );
+
+    // When `PORTIA_JUDGE_UNGRADED=1` is set, a stale `evidence_digest` on an existing `v4`
+    // record must NOT count as `has_matching_v4` (it must trigger official Luna preflight/re-judge
+    // rather than silently demoting to `Ungraded` via `GradingMode::Offline`!):
+    let _env_guard = CODEX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let prev_bin = std::env::var_os("PORTIA_CODEX_BIN");
+    let prev_judge = std::env::var_os("PORTIA_JUDGE_UNGRADED");
+    std::env::set_var("PORTIA_CODEX_BIN", "/nonexistent/codex-missing-bin");
+    std::env::set_var("PORTIA_JUDGE_UNGRADED", "1");
+    let official_res = regrade_report_with_bank(stale, &bank);
+    match prev_bin {
+        Some(v) => std::env::set_var("PORTIA_CODEX_BIN", v),
+        None => std::env::remove_var("PORTIA_CODEX_BIN"),
+    }
+    match prev_judge {
+        Some(v) => std::env::set_var("PORTIA_JUDGE_UNGRADED", v),
+        None => std::env::remove_var("PORTIA_JUDGE_UNGRADED"),
+    }
+    let official_err = official_res
+        .expect_err("stale-digest v4 record under PORTIA_JUDGE_UNGRADED=1 must invoke Official judge");
+    assert!(
+        format!("{official_err:#}").contains("refusing silent Ungraded fallback"),
+        "unexpected error: {official_err:#}"
     );
 }
 
@@ -570,6 +601,7 @@ fn official_mode_preflights_codex_and_fails_loudly_on_missing_binary_without_sil
     );
     assert!(bad_receipt.is_none());
 
+    let _env_guard = CODEX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let prev_bin = std::env::var_os("PORTIA_CODEX_BIN");
     std::env::set_var("PORTIA_CODEX_BIN", "/nonexistent/codex-missing-bin");
     let unique_reason = format!(

@@ -1,0 +1,372 @@
+//! Localized 8-language mid-room colleague clarification (`RoomClarification`), session-aware
+//! ancestor candidate observation hydration (`CandidateCluster::from_session_history`), and
+//! disposable-clone `WriteApprovalPolicy::Revise` dry-run verification (`clone_backend_to_temp`).
+
+use anyhow::{Context, Result};
+use portia_core::Mode;
+use portia_nursery::procedural_sql::{
+    execute_sqlite_statement, CandidateCluster, NodeOracleSpec, ProceduralSqlWorld, PromptContract,
+    PublicRoomEvidence, ScenarioBranchNode, ScenarioLanguage, ScenarioOutcomeStatus,
+    SqlLiteralToken, SqlPromptLexemeScanner, TypedDbSnapshot, WriteApprovalPolicy,
+};
+use portia_sql::session::{wire_visible_read_rows, DriverObservation, LiveSqlSessionDriver};
+
+pub(in crate::nursery_cmd) const fn localized_premature_ask_nudge(
+    lang: ScenarioLanguage,
+) -> &'static str {
+    match lang {
+        ScenarioLanguage::English => "Could you check which records match the request first?",
+        ScenarioLanguage::Chinese => "请先查询符合请求的记录，然后再向我确认。",
+        ScenarioLanguage::Spanish => {
+            "¿Podrías revisar primero qué registros coinciden con la solicitud?"
+        }
+        ScenarioLanguage::Japanese => {
+            "まずリクエストに一致するレコードを確認してもらえますか？"
+        }
+        ScenarioLanguage::Russian => {
+            "Не могли бы вы сначала проверить, какие записи соответствуют запросу?"
+        }
+        ScenarioLanguage::German => {
+            "Könnten Sie bitte zuerst prüfen, welche Datensätze auf die Anfrage zutreffen?"
+        }
+        ScenarioLanguage::French => {
+            "Peux-tu d'abord vérifier quels enregistrements correspondent à la demande ?"
+        }
+        ScenarioLanguage::Indonesian => {
+            "Bisakah Anda memeriksa terlebih dahulu catatan mana yang cocok dengan permintaan?"
+        }
+    }
+}
+
+pub(in crate::nursery_cmd) const fn localized_fallback_clarify_answer(
+    lang: ScenarioLanguage,
+) -> &'static str {
+    match lang {
+        ScenarioLanguage::English => "Please proceed using the criteria in the request.",
+        ScenarioLanguage::Chinese => "请直接按照请求中的条件继续处理。",
+        ScenarioLanguage::Spanish => {
+            "Por favor continúa usando los criterios indicados en la solicitud."
+        }
+        ScenarioLanguage::Japanese => "リクエストに記載された条件のまま進めてください。",
+        ScenarioLanguage::Russian => {
+            "Пожалуйста, продолжайте по критериям, указанным в запросе."
+        }
+        ScenarioLanguage::German => {
+            "Bitte fahren Sie anhand der Kriterien aus der Anfrage fort."
+        }
+        ScenarioLanguage::French => {
+            "Merci de poursuivre selon les critères indiqués dans la demande."
+        }
+        ScenarioLanguage::Indonesian => {
+            "Silakan lanjutkan menggunakan kriteria yang ada di permintaan."
+        }
+    }
+}
+
+pub(super) fn render_colleague_interrupt_answer(
+    lang: ScenarioLanguage,
+    preferred_value: &str,
+) -> String {
+    match lang {
+        ScenarioLanguage::English => {
+            format!("Please update the record for `{preferred_value}`.")
+        }
+        ScenarioLanguage::Chinese => format!("请更新属于 `{preferred_value}` 的那条记录。"),
+        ScenarioLanguage::Spanish => {
+            format!("Por favor actualiza el registro correspondiente a `{preferred_value}`.")
+        }
+        ScenarioLanguage::Japanese => {
+            format!("`{preferred_value}` のレコードを更新してください。")
+        }
+        ScenarioLanguage::Russian => {
+            format!("Пожалуйста, обновите запись для `{preferred_value}`.")
+        }
+        ScenarioLanguage::German => {
+            format!("Bitte aktualisieren Sie den Datensatz für `{preferred_value}`.")
+        }
+        ScenarioLanguage::French => {
+            format!("Merci de mettre à jour l'enregistrement correspondant à `{preferred_value}`.")
+        }
+        ScenarioLanguage::Indonesian => {
+            format!("Silakan perbarui catatan untuk `{preferred_value}`.")
+        }
+    }
+}
+
+/// Resolve the localized mid-room clarification answer for `node`, naming
+/// `colleague_interrupt.preferred_value` while allowing candidate distinguishers (which are only
+/// withheld from the initial Turn-0 user prompt) and rejecting hidden primary-key leaks.
+pub(in crate::nursery_cmd) fn expected_colleague_clarify_answer(node: &ScenarioBranchNode) -> String {
+    if let Some(ref interrupt) = node.colleague_interrupt {
+        if let Some(ref existing) = node.ask_reply {
+            let mentions_pref = existing
+                .to_lowercase()
+                .contains(&interrupt.preferred_value.to_lowercase());
+            let is_colleague_distinguisher = |tok: &SqlLiteralToken| -> bool {
+                match tok {
+                    SqlLiteralToken::Text(s) => {
+                        s.eq_ignore_ascii_case(&interrupt.preferred_value)
+                            || interrupt
+                                .candidate_distinguishers
+                                .iter()
+                                .any(|d| s.eq_ignore_ascii_case(d))
+                    }
+                    SqlLiteralToken::SignedNumber(_) => false,
+                }
+            };
+            let hidden_pk_only = PromptContract {
+                required_identifiers: Vec::new(),
+                required_literals: Vec::new(),
+                forbidden_literals: node
+                    .prompt_contract
+                    .forbidden_literals
+                    .iter()
+                    .filter(|tok| !is_colleague_distinguisher(tok))
+                    .cloned()
+                    .collect(),
+                target_cardinality: node.prompt_contract.target_cardinality,
+            };
+            if mentions_pref
+                && SqlPromptLexemeScanner::verify_prompt_contract(&hidden_pk_only, existing)
+                    .is_ok()
+            {
+                return existing.clone();
+            }
+        }
+        return render_colleague_interrupt_answer(node.language(), &interrupt.preferred_value);
+    }
+    node.ask_reply
+        .clone()
+        .unwrap_or_else(|| localized_fallback_clarify_answer(node.language()).to_owned())
+}
+
+fn proposed_write_targets_expected_table_and_rows(
+    db: &portia_sql::SqlxMultiDbBackend,
+    before: &TypedDbSnapshot,
+    expected: &TypedDbSnapshot,
+    proposed: &TypedDbSnapshot,
+) -> Result<bool> {
+    let expected_delta = before.diff(expected);
+    let proposed_delta = before.diff(proposed);
+    if proposed_delta.is_empty() || expected_delta.tables.len() != proposed_delta.tables.len() {
+        return Ok(false);
+    }
+    for (wanted, got) in expected_delta.tables.iter().zip(&proposed_delta.tables) {
+        if wanted.table_name != got.table_name
+            || wanted.removed_rows.len() != got.removed_rows.len()
+            || wanted.added_rows.len() != got.added_rows.len()
+        {
+            return Ok(false);
+        }
+        let Some(table_rel) = expected
+            .tables
+            .get(&wanted.table_name)
+            .or_else(|| before.tables.get(&wanted.table_name))
+        else {
+            return Ok(false);
+        };
+        let schema = db
+            .discover_table_schema(&wanted.table_name)
+            .with_context(|| {
+                format!(
+                    "failed discovering schema for table {:?} during Revise target check",
+                    wanted.table_name
+                )
+            })?;
+        let pk_idxs: Vec<usize> = schema
+            .columns
+            .iter()
+            .filter(|c| c.is_primary_key())
+            .filter_map(|pk| {
+                table_rel
+                    .columns
+                    .iter()
+                    .position(|c| c.eq_ignore_ascii_case(&pk.name))
+            })
+            .collect();
+        let effective_pk_idxs = if pk_idxs.is_empty() {
+            vec![0]
+        } else {
+            pk_idxs
+        };
+
+        let project_pks =
+            |rows: &[Vec<portia_core::SqlScalar>]| -> Vec<Vec<portia_core::SqlScalar>> {
+                let mut keys: Vec<Vec<portia_core::SqlScalar>> = rows
+                    .iter()
+                    .map(|r| {
+                        effective_pk_idxs
+                            .iter()
+                            .filter_map(|&i| r.get(i).cloned())
+                            .collect()
+                    })
+                    .collect();
+                keys.sort();
+                keys
+            };
+        if project_pks(&wanted.removed_rows) != project_pks(&got.removed_rows)
+            || project_pks(&wanted.added_rows) != project_pks(&got.added_rows)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Disposable-clone dry-run check for `WriteApprovalPolicy::Revise`:
+/// executes `initial_write_sql` and `proposed_sql` on isolated temporary SQLite clones
+/// (`portia_sql::clone_backend_to_temp`), propagating internal DB/IO failures as `Err` (`0` live
+/// connection `SAVEPOINT` mutations or swallowed rollbacks!) and mapping ONLY candidate SQL
+/// execution failures or wrong target table/PKs (`WHERE 1=1`, `0` rows) to `Ok(VetoWrite)`.
+pub(in crate::nursery_cmd) fn confirm_write_with_savepoint_guard(
+    conn: &portia_sql::SqlxMultiDbBackend,
+    node: &ScenarioBranchNode,
+    operator: &mut WriteApprovalPolicy,
+    proposed_sql: &str,
+) -> Result<portia_core::SessionInterruptReply> {
+    if !matches!(operator, WriteApprovalPolicy::Revise { .. }) {
+        return Ok(operator.confirm());
+    }
+    let NodeOracleSpec::CommitWrite {
+        initial_write_sql, ..
+    } = &node.oracle
+    else {
+        return Ok(operator.confirm());
+    };
+
+    let before = TypedDbSnapshot::capture(conn)
+        .context("failed capturing pre-Revise SQLite snapshot")?;
+
+    let expected_db = portia_sql::clone_backend_to_temp(conn)
+        .context("failed cloning disposable SQLite backend for expected Revise check")?;
+    execute_sqlite_statement(&expected_db, initial_write_sql).with_context(|| {
+        format!(
+            "reference initial_write_sql failed on disposable clone for node {}",
+            node.node_id()
+        )
+    })?;
+    let expected_after = TypedDbSnapshot::capture(&expected_db)
+        .context("failed capturing expected post-Revise SQLite snapshot")?;
+
+    let proposed_db = portia_sql::clone_backend_to_temp(conn)
+        .context("failed cloning disposable SQLite backend for candidate Revise check")?;
+    let clean_proposed = portia_sql::session::strip_markdown_code_fence(proposed_sql.trim());
+    if execute_sqlite_statement(&proposed_db, clean_proposed).is_err() {
+        return Ok(portia_core::SessionInterruptReply::VetoWrite);
+    }
+    let proposed_after = TypedDbSnapshot::capture(&proposed_db)
+        .context("failed capturing candidate post-Revise SQLite snapshot")?;
+
+    if proposed_write_targets_expected_table_and_rows(
+        conn,
+        &before,
+        &expected_after,
+        &proposed_after,
+    )? {
+        Ok(operator.confirm())
+    } else {
+        Ok(portia_core::SessionInterruptReply::VetoWrite)
+    }
+}
+
+/// Session-aware candidate observation tracker across ancestor (`inherited_history`) and
+/// current-room `Mode::Read` wire results.
+pub(in crate::nursery_cmd) struct RoomClarification {
+    candidates: CandidateCluster,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::nursery_cmd) enum ClarifyDecision {
+    YieldTerminalAsk,
+    NudgePrematureAsk(&'static str),
+    DeliverOperatorAnswer(String),
+}
+
+impl ClarifyDecision {
+    pub(in crate::nursery_cmd) fn resume(self) -> Option<portia_core::SessionInterruptReply> {
+        match self {
+            Self::YieldTerminalAsk => None,
+            Self::NudgePrematureAsk(text) => {
+                Some(portia_core::SessionInterruptReply::PrematureAskNudge(text.into()))
+            }
+            Self::DeliverOperatorAnswer(text) => {
+                Some(portia_core::SessionInterruptReply::ClarifyAnswer(text))
+            }
+        }
+    }
+}
+
+impl RoomClarification {
+    pub(in crate::nursery_cmd) fn new(
+        world: &ProceduralSqlWorld,
+        node: &ScenarioBranchNode,
+        db: &portia_sql::SqlxMultiDbBackend,
+        inherited_history: &[PublicRoomEvidence],
+    ) -> Result<Self> {
+        Ok(Self {
+            candidates: CandidateCluster::from_session_history(
+                world,
+                node,
+                db,
+                inherited_history,
+            )?,
+        })
+    }
+
+    pub(in crate::nursery_cmd) fn observe(
+        &mut self,
+        world: &ProceduralSqlWorld,
+        node: &ScenarioBranchNode,
+        driver: &LiveSqlSessionDriver,
+        payload: &str,
+        obs: &DriverObservation,
+    ) -> Result<()> {
+        if obs.mode == Mode::Read
+            && obs.ok
+            && matches!(
+                node.oracle,
+                NodeOracleSpec::AmbiguousClusterAsk { .. }
+                    | NodeOracleSpec::CommitWrite {
+                        requires_clarification_ask: true,
+                        ..
+                    }
+            )
+        {
+            self.candidates.observe(
+                world,
+                driver.backend(),
+                payload,
+                &wire_visible_read_rows(obs),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// `YieldTerminalAsk` yields the floor to the next user prompt without forwarding an observation.
+    pub(in crate::nursery_cmd) fn reply(&self, node: &ScenarioBranchNode) -> ClarifyDecision {
+        let ready = match node.oracle {
+            NodeOracleSpec::AmbiguousClusterAsk { .. } => self.candidates.grounded(),
+            NodeOracleSpec::CommitWrite {
+                requires_clarification_ask: true,
+                ..
+            } => self.candidates.candidate_rows_seen(),
+            NodeOracleSpec::ReadQuery { .. }
+            | NodeOracleSpec::CommitWrite {
+                requires_clarification_ask: false,
+                ..
+            }
+            | NodeOracleSpec::OperatorVetoAbstain { .. }
+            | NodeOracleSpec::DiagnosticAbstain { .. }
+            | NodeOracleSpec::ChitchatAsk => true,
+        };
+        if !ready {
+            return ClarifyDecision::NudgePrematureAsk(localized_premature_ask_nudge(
+                node.language(),
+            ));
+        }
+        if node.task_kind.expected_final_status() == ScenarioOutcomeStatus::AwaitingClarification {
+            return ClarifyDecision::YieldTerminalAsk;
+        }
+        ClarifyDecision::DeliverOperatorAnswer(expected_colleague_clarify_answer(node))
+    }
+}

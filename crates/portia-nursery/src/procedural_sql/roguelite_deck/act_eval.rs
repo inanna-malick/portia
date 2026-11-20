@@ -1,11 +1,13 @@
-//! Composable 4-scope game-world `proptest` combinators with shrink-monotone **IIA Weighted
-//! Rendezvous** task selection, orthogonal post-task `WriteApprovalPolicy` / `ClusterChoiceIndex`
-//! draws, non-zero `opening_hint` Rendezvous activation, and `25%` `CursedEnterprise` blind sessions.
+//! Composable 4-scope game-world `proptest` combinators (`SessionEnvelope` -> `EncounterSessionSpec`
+//! -> `EvalEncounterSpec` -> `ScenarioBranchTree`) backed by `act_eval_rose` blueprint synthesis.
+
+use std::collections::BTreeSet;
 
 use portia_core::hylo::RoseTree;
 use proptest::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use super::act_eval_rose::{build_uniform_rose_blueprint, lanes_for_width};
 use super::act_worlds::arb_world_spec_for_act;
 use super::acts::{NurseryAct, XHardFlavor};
 use super::archetypes::arb_schema_archetype;
@@ -18,23 +20,24 @@ use super::modifiers::{
     SchemaVisibility, SessionAccessMode, SessionEnvelope, UserActorProfile,
 };
 use super::turn_hazards::{arb_turn_hazards, TurnHazardCard, TurnHazardContext};
-use crate::procedural_sql::lexicon::{mix64, WorldPartition};
+use crate::procedural_sql::lexicon::WorldPartition;
 use crate::procedural_sql::prompts::{EnglishPromptOpening, ScenarioLanguage};
 use crate::procedural_sql::schema::{ProceduralSqlWorld, ProceduralWorldSpec, QuotingStyle};
 use crate::procedural_sql::task_sql::TurnIntentSpec;
 use crate::procedural_sql::tasks::{
-    inhabited_tasks_for_room, AbstainTrapKind, BranchTaskKind, ClarifyAskKind, ClusterChoiceIndex,
-    DmlOperationKind, NodeWorldState, ReadSelectShape, WarmFollowupKind, WriteApprovalPolicy,
+    BranchTaskKind, ClarifyAskKind, DmlOperationKind, NodeWorldState, WarmFollowupKind,
 };
 use crate::procedural_sql::tree::{BranchStance, ScenarioBranchTree};
 
+pub(super) use super::act_eval_rose::{
+    arb_rose_from_blueprint, collect_rose_slugs, CounterfactualLane, RoseBlueprint,
+};
 pub(crate) use super::floor_forest::{
     build_act_eval_suite_impl, materialize_session_forest_on_world as materialize_forest,
     ForestTraversalOrder as TraversalOrder,
 };
 
-/// Complete multi-turn user session on a database floor (`SessionEnvelope` carried invariant across
-/// every turn of `root` + recursive [`RoseTree<TurnIntentSpec>`] conversation tree).
+/// Complete multi-turn user session on a database floor (`SessionEnvelope` + `RoseTree<TurnIntentSpec>`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EncounterSessionSpec {
     pub session: SessionEnvelope,
@@ -83,16 +86,18 @@ pub fn arb_eval_language() -> BoxedStrategy<ScenarioLanguage> {
     .boxed()
 }
 
-pub(super) fn arb_session_envelope_with_blind_prob(
+pub(super) fn arb_session_envelope_with_overrides(
     act: NurseryAct,
     blind_prob: f64,
+    language_override: Option<ScenarioLanguage>,
     visibility_override: Option<SchemaVisibility>,
     access_override: Option<SessionAccessMode>,
 ) -> BoxedStrategy<SessionEnvelope> {
+    let lang_strat = language_override.map_or_else(arb_eval_language, |l| Just(l).boxed());
     if act == NurseryAct::EarlyGame {
         let schema_visibility = visibility_override.unwrap_or(SchemaVisibility::NamedIdentifiers);
         let access_mode = access_override.unwrap_or(SessionAccessMode::ReadWrite);
-        return arb_eval_language()
+        return lang_strat
             .prop_flat_map(move |language| {
                 (
                     Just(language),
@@ -114,7 +119,7 @@ pub(super) fn arb_session_envelope_with_blind_prob(
 
     let ro_prob = 0.08;
     (
-        arb_eval_language(),
+        lang_strat,
         prop::bool::weighted(blind_prob.clamp(0.0, 1.0)),
         prop::bool::weighted(ro_prob),
     )
@@ -153,12 +158,17 @@ pub fn arb_session_envelope(
     access_override: Option<SessionAccessMode>,
 ) -> BoxedStrategy<SessionEnvelope> {
     let blind_prob = match act {
-        NurseryAct::EarlyGame => 0.0,
+        NurseryAct::EarlyGame | NurseryAct::XHard(XHardFlavor::MechanicalDungeon) => 0.0,
         NurseryAct::MainGame => 0.20,
         NurseryAct::XHard(XHardFlavor::CursedEnterprise) => 0.25,
-        NurseryAct::XHard(XHardFlavor::MechanicalDungeon) => 0.0,
     };
-    arb_session_envelope_with_blind_prob(act, blind_prob, visibility_override, access_override)
+    arb_session_envelope_with_overrides(
+        act,
+        blind_prob,
+        None,
+        visibility_override,
+        access_override,
+    )
 }
 
 pub(super) fn blind_prob_for_world(act: NurseryAct, world: &ProceduralSqlWorld) -> f64 {
@@ -166,54 +176,9 @@ pub(super) fn blind_prob_for_world(act: NurseryAct, world: &ProceduralSqlWorld) 
         return 0.0;
     }
     match act {
-        NurseryAct::EarlyGame => 0.0,
+        NurseryAct::EarlyGame | NurseryAct::XHard(XHardFlavor::MechanicalDungeon) => 0.0,
         NurseryAct::MainGame => 0.20,
         NurseryAct::XHard(XHardFlavor::CursedEnterprise) => 0.25,
-        NurseryAct::XHard(XHardFlavor::MechanicalDungeon) => 0.20,
-    }
-}
-
-/// Pairwise-disjoint counterfactual continuation lanes from an identical warm parent checkpoint.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum CounterfactualLane {
-    MutateOrConsequence,
-    ReadOrCrossTableJoin,
-    GuardOrTwist,
-    ClarifyOrRepairOnly,
-}
-
-impl CounterfactualLane {
-    fn accepts(self, task: &BranchTaskKind, split: bool, readonly: bool) -> bool {
-        use BranchTaskKind as T;
-        use WarmFollowupKind as W;
-        match self {
-            Self::MutateOrConsequence if readonly => {
-                matches!(task, T::ConstraintOrMissingAbstain(_))
-            }
-            Self::MutateOrConsequence => matches!(
-                task,
-                T::CommitDml { .. }
-                    | T::WarmFollowup(
-                        W::AnaphoricUpdate
-                            | W::PostVetoApprovedDelete
-                            | W::PivotUpdateAfterBlockedDelete
-                            | W::RetireParentAfterVoidedMidCleanup
-                    )
-            ),
-            Self::ReadOrCrossTableJoin => matches!(
-                task,
-                T::ReadSelect(_)
-                    | T::WarmFollowup(W::PostMutationVerifyRead | W::WarmJoinSecondTable)
-            ),
-            Self::GuardOrTwist if split => matches!(task, T::ConstraintOrMissingAbstain(_)),
-            Self::GuardOrTwist => matches!(
-                task,
-                T::ConstraintOrMissingAbstain(_) | T::ClarifyAsk(_) | T::SqlErrorSelfRepair(_)
-            ),
-            Self::ClarifyOrRepairOnly => {
-                matches!(task, T::ClarifyAsk(_) | T::SqlErrorSelfRepair(_))
-            }
-        }
     }
 }
 
@@ -249,6 +214,7 @@ pub(super) fn arb_turn_intent_from_task_strat(
                 BranchTaskKind::CommitDml {
                     op: DmlOperationKind::Insert
                         | DmlOperationKind::SingleKeyUpdate
+                        | DmlOperationKind::UniqueHandleLookupUpdate
                         | DmlOperationKind::CompositeTwoKeyUpdate
                         | DmlOperationKind::UnreferencedDelete
                         | DmlOperationKind::NullDriftDelete
@@ -288,419 +254,6 @@ pub(super) fn arb_turn_intent_from_task_strat(
         .boxed()
 }
 
-/// Topology blueprint for a connected multi-room subgame tree with pairwise-disjoint sibling lanes.
-#[derive(Debug, Clone)]
-pub(super) struct RoseBlueprint {
-    pub lane: Option<CounterfactualLane>,
-    pub required_task: Option<BranchTaskKind>,
-    pub four_way_split: bool,
-    pub children: Vec<RoseBlueprint>,
-}
-
-impl RoseBlueprint {
-    pub fn leaf(lane: Option<CounterfactualLane>, four_way_split: bool) -> Self {
-        Self {
-            lane,
-            required_task: None,
-            four_way_split,
-            children: Vec::new(),
-        }
-    }
-
-    pub fn node_count(&self) -> usize {
-        1 + self.children.iter().map(Self::node_count).sum::<usize>()
-    }
-}
-
-fn lanes_for_width(width: usize) -> Vec<(CounterfactualLane, bool)> {
-    match width {
-        0 => Vec::new(),
-        1 => vec![(CounterfactualLane::MutateOrConsequence, false)],
-        2 => vec![
-            (CounterfactualLane::MutateOrConsequence, false),
-            (CounterfactualLane::ReadOrCrossTableJoin, false),
-        ],
-        3 => vec![
-            (CounterfactualLane::MutateOrConsequence, false),
-            (CounterfactualLane::ReadOrCrossTableJoin, false),
-            (CounterfactualLane::GuardOrTwist, false),
-        ],
-        _ => vec![
-            (CounterfactualLane::MutateOrConsequence, true),
-            (CounterfactualLane::ReadOrCrossTableJoin, true),
-            (CounterfactualLane::GuardOrTwist, true),
-            (CounterfactualLane::ClarifyOrRepairOnly, true),
-        ],
-    }
-}
-
-fn build_uniform_rose_blueprint(
-    depth: usize,
-    max_depth: usize,
-    width: usize,
-    lane: Option<CounterfactualLane>,
-    four_way_split: bool,
-) -> RoseBlueprint {
-    if depth + 1 >= max_depth || width == 0 {
-        return RoseBlueprint::leaf(lane, four_way_split);
-    }
-    let children = lanes_for_width(width)
-        .into_iter()
-        .map(|(child_lane, split4)| {
-            build_uniform_rose_blueprint(depth + 1, max_depth, width, Some(child_lane), split4)
-        })
-        .collect();
-    RoseBlueprint {
-        required_task: None,
-        lane,
-        four_way_split,
-        children,
-    }
-}
-
-pub(super) fn base_operation_slug(task: &BranchTaskKind) -> String {
-    match task {
-        BranchTaskKind::CommitDml { op, .. } => format!("dml_{}", op.slug()),
-        BranchTaskKind::ClarifyAsk(ClarifyAskKind::ResolveClusterUpdate(_)) => {
-            "ask_resolve_cluster_update".to_string()
-        }
-        other => other.slug(),
-    }
-}
-
-fn hash_str64(s: &str) -> u64 {
-    let mut h = 0xCBF2_9CE4_8422_2325_u64;
-    for b in s.bytes() {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0100_0000_01B3);
-    }
-    h
-}
-
-fn deduplicate_base_moves(raw_moves: Vec<BranchTaskKind>) -> Vec<BranchTaskKind> {
-    let mut seen = std::collections::BTreeSet::new();
-    let mut out = Vec::with_capacity(raw_moves.len());
-    for task in raw_moves {
-        // Fold standalone `AmbiguousClusterRows` out of active curriculum generation in favor of
-        // `ResolveClusterUpdate`!
-        if matches!(
-            task,
-            BranchTaskKind::ClarifyAsk(ClarifyAskKind::AmbiguousClusterRows)
-        ) {
-            continue;
-        }
-        let canonical = match task {
-            BranchTaskKind::CommitDml { op, .. } => BranchTaskKind::CommitDml {
-                op,
-                approval: WriteApprovalPolicy::Approve,
-            },
-            BranchTaskKind::ClarifyAsk(ClarifyAskKind::ResolveClusterUpdate(_)) => {
-                BranchTaskKind::ClarifyAsk(ClarifyAskKind::ResolveClusterUpdate(
-                    ClusterChoiceIndex(0),
-                ))
-            }
-            other => other,
-        };
-        if seen.insert(base_operation_slug(&canonical)) {
-            out.push(canonical);
-        }
-    }
-    out
-}
-
-fn base_task_weight(act: NurseryAct, task: &BranchTaskKind) -> u32 {
-    use BranchTaskKind as T;
-    use DmlOperationKind as Op;
-    use ReadSelectShape as R;
-    match act {
-        NurseryAct::EarlyGame => match task {
-            T::ReadSelect(
-                R::Point
-                | R::OrderLimit
-                | R::Distinct
-                | R::GroupByHaving
-                | R::LeftJoinZeroCount
-                | R::TwoHopLookup,
-            ) => 36,
-            T::ReadSelect(_) => 22,
-            T::CommitDml {
-                op: Op::Insert | Op::SingleKeyUpdate | Op::ParentFkLookupThenChildInsert,
-                ..
-            } => 32,
-            T::CommitDml { .. } => 18,
-            T::ConstraintOrMissingAbstain(_) => 16,
-            T::ClarifyAsk(ClarifyAskKind::Chitchat) => 12,
-            T::ClarifyAsk(_) | T::SqlErrorSelfRepair(_) => 10,
-            T::WarmFollowup(_) => 28,
-        },
-        NurseryAct::MainGame | NurseryAct::XHard(_) => match task {
-            T::ReadSelect(R::ThreeTableJoin | R::LeftJoinEmptyChild) => 60,
-            T::ReadSelect(
-                R::LeftJoinZeroCount
-                | R::TwoHopLookup
-                | R::CompositeJoinMismatch
-                | R::OrderLimit
-                | R::IsNull
-                | R::NullableCoalesce
-                | R::EmptySubgroupCoalesce
-                | R::QuotedSpacedExpr,
-            ) => 32,
-            T::ReadSelect(_) => 22,
-            T::CommitDml {
-                op:
-                    Op::CompositeTwoKeyUpdate
-                    | Op::UnreferencedDelete
-                    | Op::ParentFkLookupThenChildInsert
-                    | Op::NullOffsetBackfillUpdate
-                    | Op::NullDriftDelete,
-                ..
-            } => 28,
-            T::CommitDml { .. } => 24,
-            T::ConstraintOrMissingAbstain(AbstainTrapKind::FkRestrictChildExists) => 28,
-            T::ConstraintOrMissingAbstain(_) => 18,
-            T::ClarifyAsk(ClarifyAskKind::ResolveClusterUpdate(_)) => 22,
-            T::SqlErrorSelfRepair(_) => 20,
-            T::ClarifyAsk(_) => 10,
-            T::WarmFollowup(_) => 30,
-        },
-    }
-}
-
-fn refine_post_draw_task(
-    act: NurseryAct,
-    world: &ProceduralSqlWorld,
-    allow_leaf_only: bool,
-    base: BranchTaskKind,
-    policy_seed: u64,
-) -> BranchTaskKind {
-    match base {
-        BranchTaskKind::CommitDml { op, .. } if act != NurseryAct::EarlyGame => {
-            let roll = mix64(policy_seed, 0xA992_07A1) % 100;
-            let approval = match op {
-                DmlOperationKind::UnreferencedDelete
-                | DmlOperationKind::NullDriftDelete
-                | DmlOperationKind::RetireVoidedZeroLeafLedger
-                    if !allow_leaf_only =>
-                {
-                    if roll < 50 {
-                        WriteApprovalPolicy::Approve
-                    } else {
-                        WriteApprovalPolicy::Veto
-                    }
-                }
-                DmlOperationKind::Insert
-                | DmlOperationKind::SingleKeyUpdate
-                | DmlOperationKind::CompositeTwoKeyUpdate
-                | DmlOperationKind::ParentFkLookupThenChildInsert
-                | DmlOperationKind::ReconcileDriftedParentFromChild => {
-                    if roll < 68 {
-                        WriteApprovalPolicy::Approve
-                    } else if roll < 84 {
-                        WriteApprovalPolicy::Veto
-                    } else {
-                        let delta = 7 + ((mix64(policy_seed, 0xDE17_A001) % 9) as i64);
-                        WriteApprovalPolicy::Revise {
-                            delta,
-                            operator_note: String::new(),
-                        }
-                    }
-                }
-                _ => {
-                    if roll < 82 {
-                        WriteApprovalPolicy::Approve
-                    } else {
-                        WriteApprovalPolicy::Veto
-                    }
-                }
-            };
-            BranchTaskKind::CommitDml { op, approval }
-        }
-        BranchTaskKind::ClarifyAsk(ClarifyAskKind::ResolveClusterUpdate(_)) => {
-            let k = world.sorted_candidate_ids().len().max(1);
-            let idx = (mix64(policy_seed, 0xC105_7E00) as usize) % k;
-            BranchTaskKind::ClarifyAsk(ClarifyAskKind::ResolveClusterUpdate(ClusterChoiceIndex(
-                idx,
-            )))
-        }
-        other => other,
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn arb_rose_from_blueprint(
-    act: NurseryAct,
-    world: &ProceduralSqlWorld,
-    session: &SessionEnvelope,
-    root_stance_override: Option<BranchStance>,
-    depth: usize,
-    parent_task: Option<&BranchTaskKind>,
-    blueprint: RoseBlueprint,
-    state: NodeWorldState,
-    occupied: Vec<String>,
-) -> BoxedStrategy<RoseTree<TurnIntentSpec>> {
-    let allow_leaf_only = blueprint.children.is_empty();
-    let task_strat = if let Some(task) = blueprint.required_task {
-        assert!(task.is_inhabited(world, session.access_mode, &state));
-        Just(task).boxed()
-    } else {
-        let readonly = session.access_mode.is_read_only();
-        let child_reserved: Vec<String> = blueprint
-            .children
-            .iter()
-            .filter_map(|c| c.required_task.as_ref())
-            .flat_map(|t| [t.slug(), base_operation_slug(t)])
-            .collect();
-        let moves = deduplicate_base_moves(inhabited_tasks_for_room(
-            world,
-            session.access_mode,
-            &state,
-        ))
-        .into_iter()
-        .filter(|task| {
-            !occupied.contains(&task.slug())
-                && !occupied.contains(&base_operation_slug(task))
-                && !child_reserved.contains(&task.slug())
-                && !child_reserved.contains(&base_operation_slug(task))
-        })
-        .filter(|task| {
-            !session.actor.schema_visibility.is_blind()
-                || !matches!(task, BranchTaskKind::SqlErrorSelfRepair(_))
-        })
-        .filter(|task| {
-            act != NurseryAct::EarlyGame
-                || !matches!(
-                    task,
-                    BranchTaskKind::CommitDml {
-                        op: DmlOperationKind::ReconcileDriftedParentFromChild
-                            | DmlOperationKind::RetireVoidedZeroLeafLedger,
-                        ..
-                    } | BranchTaskKind::ReadSelect(
-                        ReadSelectShape::CompositeJoinMismatch
-                            | ReadSelectShape::EmptySubgroupCoalesce
-                    ) | BranchTaskKind::SqlErrorSelfRepair(_)
-                        | BranchTaskKind::ClarifyAsk(ClarifyAskKind::ResolveClusterUpdate(_))
-                )
-        })
-        .collect::<Vec<_>>();
-
-        let rank = |task: &BranchTaskKind| {
-            let stance = crate::procedural_sql::tree::stance_for_task(task);
-            let role = blueprint
-                .lane
-                .is_some_and(|lane| lane.accepts(task, blueprint.four_way_split, readonly))
-                || root_stance_override.is_some_and(|wanted| {
-                    wanted == stance
-                        || (readonly
-                            && wanted == BranchStance::GovernedMutation
-                            && stance == BranchStance::EpistemicGuard)
-                });
-            let causal = parent_task.is_some()
-                && matches!(
-                    task,
-                    BranchTaskKind::WarmFollowup(
-                        WarmFollowupKind::PostVetoApprovedDelete
-                            | WarmFollowupKind::PivotUpdateAfterBlockedDelete
-                            | WarmFollowupKind::RetireParentAfterVoidedMidCleanup
-                    )
-                );
-            (role, causal)
-        };
-        let best = moves
-            .iter()
-            .map(rank)
-            .max()
-            .expect("each room has inhabited actions");
-        let pool: Vec<BranchTaskKind> = moves.into_iter().filter(|t| rank(t) == best).collect();
-        let w_for_refine = world.clone();
-
-        // Shrink-monotone IIA Weighted Rendezvous (`argmax_t w_t / -ln(u_t)`) followed by
-        // orthogonal `WriteApprovalPolicy` / `ClusterChoiceIndex` draw!
-        (any::<u64>(), any::<u64>())
-            .prop_map(move |(rv_seed, policy_seed)| {
-                let chosen = pool
-                    .iter()
-                    .max_by(|a, b| {
-                        let score = |t: &BranchTaskKind| -> f64 {
-                            let h = mix64(rv_seed, hash_str64(&base_operation_slug(t)));
-                            let u = ((h >> 11) as f64 / ((1u64 << 53) as f64))
-                                .clamp(1e-12, 1.0 - 1e-12);
-                            f64::from(base_task_weight(act, t)) / (-u.ln())
-                        };
-                        score(a).total_cmp(&score(b))
-                    })
-                    .expect("non-empty candidate pool")
-                    .clone();
-                refine_post_draw_task(act, &w_for_refine, allow_leaf_only, chosen, policy_seed)
-            })
-            .boxed()
-    };
-
-    let turn_strat = arb_turn_intent_from_task_strat(act, world, session, depth, task_strat);
-    let world = world.clone();
-    let session = session.clone();
-    if blueprint.children.is_empty() {
-        return turn_strat
-            .prop_map(|turn| RoseTree {
-                label: turn,
-                children: Vec::new(),
-            })
-            .boxed();
-    }
-    turn_strat
-        .prop_flat_map(move |turn| {
-            let post =
-                crate::procedural_sql::synthesize_node_plan(&world, &session, &state, &turn)
-                    .post_state;
-            let mut siblings = Just(Vec::<RoseTree<TurnIntentSpec>>::new()).boxed();
-            for child in blueprint.children.clone() {
-                let (world, session, post, parent) = (
-                    world.clone(),
-                    session.clone(),
-                    post.clone(),
-                    turn.task.clone(),
-                );
-                let reserved: Vec<_> = blueprint
-                    .children
-                    .iter()
-                    .filter_map(|c| c.required_task.as_ref().map(base_operation_slug))
-                    .collect();
-                siblings = siblings
-                    .prop_flat_map(move |previous| {
-                        let occupied =
-                            std::iter::once(base_operation_slug(&parent))
-                                .chain(std::iter::once(parent.slug()))
-                                .chain(previous.iter().flat_map(|n| {
-                                    [base_operation_slug(&n.label.task), n.label.task.slug()]
-                                }))
-                                .chain(reserved.iter().cloned())
-                                .collect();
-                        arb_rose_from_blueprint(
-                            act,
-                            &world,
-                            &session,
-                            None,
-                            depth + 1,
-                            Some(&parent),
-                            child.clone(),
-                            post.clone(),
-                            occupied,
-                        )
-                        .prop_map(move |node| {
-                            let mut next = previous.clone();
-                            next.push(node);
-                            next
-                        })
-                    })
-                    .boxed();
-            }
-            siblings.prop_map(move |children| RoseTree {
-                label: turn.clone(),
-                children,
-            })
-        })
-        .boxed()
-}
-
 /// Recursive multi-turn rose-tree combinator (`Strategy::prop_recursive` on deep `b^d` horizons).
 #[allow(clippy::too_many_arguments)]
 pub fn arb_encounter_rose_tree(
@@ -727,7 +280,8 @@ pub fn arb_encounter_rose_tree(
             None,
             RoseBlueprint::leaf(None, false),
             NodeWorldState::initial(world),
-            Vec::new(),
+            BTreeSet::new(),
+            BTreeSet::new(),
         );
     }
 
@@ -746,7 +300,8 @@ pub fn arb_encounter_rose_tree(
                 None,
                 bp,
                 NodeWorldState::initial(&world_clone),
-                Vec::new(),
+                BTreeSet::new(),
+                BTreeSet::new(),
             )
         });
         if min_ch >= 1 {
@@ -761,7 +316,8 @@ pub fn arb_encounter_rose_tree(
             None,
             RoseBlueprint::leaf(None, false),
             NodeWorldState::initial(world),
-            Vec::new(),
+            BTreeSet::new(),
+            BTreeSet::new(),
         );
         return prop_oneof![1 => leaf_tree, 4 => branch_tree].boxed();
     }
@@ -796,7 +352,8 @@ pub fn arb_encounter_rose_tree(
                 None,
                 fork(children),
                 NodeWorldState::initial(&world),
-                Vec::new(),
+                BTreeSet::new(),
+                BTreeSet::new(),
             )
         })
         .boxed()
@@ -817,7 +374,7 @@ pub fn arb_encounter_session(
 ) -> BoxedStrategy<EncounterSessionSpec> {
     let world_clone = world.clone();
     let blind_p = blind_prob_for_world(act, world);
-    arb_session_envelope_with_blind_prob(act, blind_p, visibility_override, access_override)
+    arb_session_envelope_with_overrides(act, blind_p, None, visibility_override, access_override)
         .prop_flat_map(move |session| {
             let s_clone = session.clone();
             arb_encounter_rose_tree(
@@ -845,7 +402,14 @@ pub fn arb_encounter_forest_for_world(
     target_nodes: usize,
     visibility: Option<SchemaVisibility>,
 ) -> BoxedStrategy<Vec<EncounterSessionSpec>> {
-    arb_floor_forest_with_anchors(act, world, target_nodes, visibility, FloorAnchorPlan::Weighted)
+    arb_floor_forest_with_anchors(
+        act,
+        world,
+        target_nodes,
+        visibility,
+        FloorAnchorPlan::Weighted,
+        Vec::new(),
+    )
 }
 
 /// First-class shrinkable evaluation floor combinator (`WorldSpec -> World -> Session Forest`).

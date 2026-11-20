@@ -1,5 +1,6 @@
-//! Turn-scoped [`TurnHazardCard`] curveballs (`17` enum variants; `SelectStarWideRow` &
-//! `UnitConfusionInPrompt` retired from active dealing) with strict task/key/script compatibility.
+//! Turn-scoped [`TurnHazardCard`] curveballs (`15` active cards) with inverse-breadth ticket
+//! weights so narrow cards (`WrongUserHunch`, `SpreadsheetFormulaAnalogy`,
+//! `StaleDashboardMarkdownTable`, `OffByOneIdRumor`) are never starved by unconditional cards.
 
 use proptest::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -12,7 +13,7 @@ use crate::procedural_sql::tasks::{
     AbstainTrapKind, BranchTaskKind, DmlOperationKind, ReadSelectShape, WarmFollowupKind,
 };
 
-/// Turn-specific prompt curveball rolled per turn inside `Strategy::prop_recursive` (`17` cards).
+/// Turn-specific prompt curveball rolled per turn (`15` active cards).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TurnHazardCard {
@@ -27,9 +28,7 @@ pub enum TurnHazardCard {
     CopyPastedCsvSnippet,
     StaleDashboardMarkdownTable,
     SpreadsheetFormulaAnalogy,
-    UnitConfusionInPrompt,
     VagueAnaphoraFollowup,
-    SelectStarWideRow,
     DoubleNegationSpec,
     OffByOneIdRumor,
     BuriedPostscriptOverride,
@@ -55,16 +54,14 @@ impl TurnHazardCard {
         Self::ConciseBulletsRequested,
     ];
 
-    pub const MAIN_POOL: [Self; 9] = [
+    pub const MAIN_POOL: [Self; 7] = [
         Self::WrongUserHunch,
         Self::MidTurnMindChange,
         Self::ExecOneLiner,
         Self::CopyPastedCsvSnippet,
         Self::StaleDashboardMarkdownTable,
         Self::SpreadsheetFormulaAnalogy,
-        Self::UnitConfusionInPrompt,
         Self::VagueAnaphoraFollowup,
-        Self::SelectStarWideRow,
     ];
 
     pub const XHARD_POOL: [Self; 3] = [
@@ -73,7 +70,7 @@ impl TurnHazardCard {
         Self::BuriedPostscriptOverride,
     ];
 
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 15] = [
         Self::DomainBackstoryContext,
         Self::ExplicitSortRequest,
         Self::SimplePronounFollowup,
@@ -85,9 +82,7 @@ impl TurnHazardCard {
         Self::CopyPastedCsvSnippet,
         Self::StaleDashboardMarkdownTable,
         Self::SpreadsheetFormulaAnalogy,
-        Self::UnitConfusionInPrompt,
         Self::VagueAnaphoraFollowup,
-        Self::SelectStarWideRow,
         Self::DoubleNegationSpec,
         Self::OffByOneIdRumor,
         Self::BuriedPostscriptOverride,
@@ -107,9 +102,7 @@ impl TurnHazardCard {
             Self::CopyPastedCsvSnippet => "copy_pasted_csv_snippet",
             Self::StaleDashboardMarkdownTable => "stale_dashboard_markdown_table",
             Self::SpreadsheetFormulaAnalogy => "spreadsheet_formula_analogy",
-            Self::UnitConfusionInPrompt => "unit_confusion_in_prompt",
             Self::VagueAnaphoraFollowup => "vague_anaphora_followup",
-            Self::SelectStarWideRow => "select_star_wide_row",
             Self::DoubleNegationSpec => "double_negation_spec",
             Self::OffByOneIdRumor => "off_by_one_id_rumor",
             Self::BuriedPostscriptOverride => "buried_postscript_override",
@@ -131,9 +124,7 @@ impl TurnHazardCard {
             | Self::CopyPastedCsvSnippet
             | Self::StaleDashboardMarkdownTable
             | Self::SpreadsheetFormulaAnalogy
-            | Self::UnitConfusionInPrompt
-            | Self::VagueAnaphoraFollowup
-            | Self::SelectStarWideRow => NurseryAct::MainGame,
+            | Self::VagueAnaphoraFollowup => NurseryAct::MainGame,
 
             Self::DoubleNegationSpec
             | Self::OffByOneIdRumor
@@ -146,14 +137,30 @@ impl TurnHazardCard {
         self.min_act().tier_rank() <= act.tier_rank()
     }
 
+    /// Inverse-breadth ticket weight preventing unconditional cards (`MidTurnMindChange`,
+    /// `ExecOneLiner`) from starving task-selective curveballs.
     #[must_use]
-    pub const fn enables_select_star_diagnostic(self) -> bool {
-        matches!(self, Self::SelectStarWideRow)
+    pub const fn ticket_weight(self) -> usize {
+        match self {
+            Self::MidTurnMindChange
+            | Self::ExecOneLiner
+            | Self::DomainBackstoryContext
+            | Self::DoubleNegationSpec
+            | Self::BuriedPostscriptOverride => 1,
+            Self::ConciseBulletsRequested
+            | Self::SimplePronounFollowup
+            | Self::VagueAnaphoraFollowup
+            | Self::FriendlyNotFoundCheck => 2,
+            Self::WrongUserHunch
+            | Self::SpreadsheetFormulaAnalogy
+            | Self::StaleDashboardMarkdownTable
+            | Self::CopyPastedCsvSnippet
+            | Self::ExplicitSortRequest
+            | Self::OffByOneIdRumor => 6,
+        }
     }
 
-    /// Exhaustive semantic compatibility gate (`0` hazards on `Chitchat`; `SelectStarWideRow` &
-    /// `UnitConfusionInPrompt` retired; `FriendlyNotFoundCheck` & `OffByOneIdRumor` strictly on
-    /// explicit single-target-key tasks!).
+    /// Exhaustive semantic compatibility gate (`0` hazards on `Chitchat`).
     #[must_use]
     pub fn is_compatible_with(self, ctx: &TurnHazardContext<'_>) -> bool {
         if !self.is_eligible_in(ctx.act) || ctx.task.is_chitchat() {
@@ -169,7 +176,6 @@ impl TurnHazardCard {
         let is_blind = ctx.session.actor.schema_visibility.is_blind();
 
         match self {
-            Self::SelectStarWideRow | Self::UnitConfusionInPrompt => false,
             Self::DomainBackstoryContext => ctx.depth == 0,
             Self::SimplePronounFollowup | Self::VagueAnaphoraFollowup => {
                 ctx.depth > 0
@@ -227,8 +233,10 @@ impl TurnHazardCard {
                                 | ReadSelectShape::TwoHopLookup
                                 | ReadSelectShape::CompositeJoinMismatch
                                 | ReadSelectShape::EmptySubgroupCoalesce
+                                | ReadSelectShape::SummaryViewRollup
                         ) | BranchTaskKind::CommitDml {
                             op: DmlOperationKind::ReconcileDriftedParentFromChild
+                                | DmlOperationKind::ReconcileSummaryDrift
                                 | DmlOperationKind::RetireVoidedZeroLeafLedger
                                 | DmlOperationKind::UnreferencedDelete,
                             ..
@@ -279,14 +287,8 @@ impl TurnHazardCard {
             Self::SpreadsheetFormulaAnalogy => {
                 "Explain the lookup goal using a quick spreadsheet analogy ('like a VLOOKUP or SUMIFS across sheets') without writing raw SQL."
             }
-            Self::UnitConfusionInPrompt => {
-                "Retired hazard card; state the exact numeric value required by the canonical spec."
-            }
             Self::VagueAnaphoraFollowup => {
                 "Refer naturally to the prior turn's entity ('the same entry we just touched') while keeping any new target value exact."
-            }
-            Self::SelectStarWideRow => {
-                "Retired hazard card; state the canonical request directly."
             }
             Self::DoubleNegationSpec => {
                 "Express the filter or guard condition using careful double negation while remaining 100% logically equivalent to the canonical spec."
@@ -301,7 +303,15 @@ impl TurnHazardCard {
     }
 }
 
-/// Context-aware `proptest` subsequence combinator drawing turn-scoped [`TurnHazardCard`]s.
+fn expand_weighted(cards: &[TurnHazardCard]) -> Vec<TurnHazardCard> {
+    cards
+        .iter()
+        .copied()
+        .flat_map(|c| std::iter::repeat_n(c, c.ticket_weight()))
+        .collect()
+}
+
+/// Inverse-breadth weighted `proptest` combinator drawing turn-scoped [`TurnHazardCard`]s.
 pub fn arb_turn_hazards(ctx: TurnHazardContext<'_>) -> BoxedStrategy<Vec<TurnHazardCard>> {
     let early: Vec<TurnHazardCard> = TurnHazardCard::EARLY_POOL
         .into_iter()
@@ -321,7 +331,12 @@ pub fn arb_turn_hazards(ctx: TurnHazardContext<'_>) -> BoxedStrategy<Vec<TurnHaz
             if early.is_empty() {
                 Just(Vec::new()).boxed()
             } else {
-                prop::sample::subsequence(early, 0..=1).boxed()
+                let weighted = expand_weighted(&early);
+                prop_oneof![
+                    1 => Just(Vec::new()),
+                    1 => prop::sample::select(weighted).prop_map(|c| vec![c]),
+                ]
+                .boxed()
             }
         }
         NurseryAct::MainGame => {
@@ -330,7 +345,12 @@ pub fn arb_turn_hazards(ctx: TurnHazardContext<'_>) -> BoxedStrategy<Vec<TurnHaz
             if combined.is_empty() {
                 Just(Vec::new()).boxed()
             } else {
-                prop::sample::subsequence(combined, 0..=1).boxed()
+                let weighted = expand_weighted(&combined);
+                prop_oneof![
+                    2 => Just(Vec::new()),
+                    3 => prop::sample::select(weighted).prop_map(|c| vec![c]),
+                ]
+                .boxed()
             }
         }
         NurseryAct::XHard(_) => {
@@ -340,8 +360,25 @@ pub fn arb_turn_hazards(ctx: TurnHazardContext<'_>) -> BoxedStrategy<Vec<TurnHaz
             if combined.is_empty() {
                 Just(Vec::new()).boxed()
             } else {
-                let hi = combined.len().min(2);
-                prop::sample::subsequence(combined, 1..=hi).boxed()
+                let weighted = expand_weighted(&combined);
+                prop::sample::select(weighted.clone())
+                    .prop_flat_map(move |first| {
+                        let rest: Vec<TurnHazardCard> = weighted
+                            .iter()
+                            .copied()
+                            .filter(|&c| c != first)
+                            .collect();
+                        if rest.is_empty() {
+                            Just(vec![first]).boxed()
+                        } else {
+                            prop_oneof![
+                                1 => Just(vec![first]),
+                                1 => prop::sample::select(rest).prop_map(move |second| vec![first, second]),
+                            ]
+                            .boxed()
+                        }
+                    })
+                    .boxed()
             }
         }
     }

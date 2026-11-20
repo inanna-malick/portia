@@ -197,13 +197,13 @@ fn scripted_worker_receives_each_choice_before_writing_and_terminal_asks_end_the
 #[test]
 fn localized_mid_room_interrupts_savepoint_revise_and_live_after_ancestor_rescue_behave_exact() {
     use crate::nursery_cmd::scenario_tree::node_runner::{
-        apply_colleague_interrupt_ask_distinguisher_check, confirm_write_with_savepoint_guard,
-        execute_single_scenario_node, expected_colleague_clarify_answer,
-        localized_fallback_clarify_answer, localized_premature_ask_nudge, NodeParentFrontier,
+        confirm_write_with_savepoint_guard, execute_single_scenario_node,
+        expected_colleague_clarify_answer, localized_fallback_clarify_answer,
+        localized_premature_ask_nudge, ClarifyDecision, NodeParentFrontier, RoomClarification,
     };
     use portia_nursery::procedural_sql::{
-        AskResolution, ClearanceCode, ColleagueInterruptSpec, NodeEvalVerdict, ObservedTurnStep,
-        OracleFailure, PromptContract, ScenarioLanguage, SqlLiteralToken, TargetCardinality,
+        ColleagueInterruptSpec, EvidenceTurn, NodeOracleSpec, ObservedTurnStep, PromptContract,
+        PublicRoomEvidence, ScenarioLanguage, SqlLiteralToken, TargetCardinality,
         WriteApprovalPolicy,
     };
 
@@ -221,7 +221,8 @@ fn localized_mid_room_interrupts_savepoint_revise_and_live_after_ancestor_rescue
         }
     }
 
-    // 2. ColleagueInterruptSpec names preferred_value without leaking hidden PK & checks distinguishers:
+    // 2. ColleagueInterruptSpec preserves clean `node.ask_reply` even when `preferred_value` is in
+    //    `prompt_contract.forbidden_literals`, while rejecting hidden-PK leaks:
     let mut tree = build_three_act_eval_portfolio(7, None)
         .into_iter()
         .find(|t| t.nodes.len() >= 3)
@@ -231,10 +232,14 @@ fn localized_mid_room_interrupts_savepoint_revise_and_live_after_ancestor_rescue
     int_node.prompt_contract = PromptContract {
         required_identifiers: Vec::new(),
         required_literals: Vec::new(),
-        forbidden_literals: vec![SqlLiteralToken::int(41011)],
+        forbidden_literals: vec![
+            SqlLiteralToken::int(41011),
+            SqlLiteralToken::text("steward_ops_east"),
+            SqlLiteralToken::text("steward_ops_west"),
+        ],
         target_cardinality: TargetCardinality::SingleRow,
     };
-    int_node.ask_reply = Some("Обновите 41011 до 124.".to_string()); // legacy PK-leaking reply
+    int_node.ask_reply = Some("Обновите 41011 (steward_ops_east) до 124.".to_string()); // legacy PK-leaking reply
     int_node.colleague_interrupt = Some(ColleagueInterruptSpec {
         distinguisher_col: "thermal_zone_band".to_string(),
         preferred_value: "steward_ops_east".to_string(),
@@ -250,36 +255,79 @@ fn localized_mid_room_interrupts_savepoint_revise_and_live_after_ancestor_rescue
         "colleague answer must never leak hidden PK: {safe_ans}"
     );
 
-    let pk_only_resolved = vec![ObservedTurnStep::Ask {
-        question: "Found IDs 41011 and 41012; which should I update?".to_string(),
-        resolution: AskResolution::OperatorClarified,
-    }];
+    let clean_reply = "Пожалуйста, обновите только запись в группе steward_ops_east до 124.".to_string();
+    int_node.ask_reply = Some(clean_reply.clone());
     assert_eq!(
-        apply_colleague_interrupt_ask_distinguisher_check(
-            &int_node,
-            &pk_only_resolved,
-            NodeEvalVerdict::Perfect,
-        ),
-        NodeEvalVerdict::Cleared {
-            codes: std::collections::BTreeSet::from([ClearanceCode::UndistinguishedCandidates])
-        }
-    );
-    let pk_only_unresolved = vec![ObservedTurnStep::Ask {
-        question: "Found IDs 41011 and 41012; which should I update?".to_string(),
-        resolution: AskResolution::YieldedToUser,
-    }];
-    assert_eq!(
-        apply_colleague_interrupt_ask_distinguisher_check(
-            &int_node,
-            &pk_only_unresolved,
-            NodeEvalVerdict::Perfect,
-        ),
-        NodeEvalVerdict::Failed {
-            failure: OracleFailure::VacuousClarificationAsk
-        }
+        expected_colleague_clarify_answer(&int_node),
+        clean_reply,
+        "clean node.ask_reply naming preferred_value must not be rejected by Turn-0 forbidden_literals"
     );
 
-    // 3. SAVEPOINT Revise check returns VetoWrite on wrong-row/WHERE 1=1 DML and ReviseWrite on matching DML:
+    // 2b. `RoomClarification::new` hydrates ancestor candidate reads from `inherited_history` so
+    //     `d >= 1` rooms answer Turn-0 `Mode::Ask` instead of falsely delivering `PrematureAskNudge`:
+    let (cl_tree, cl_room) = build_three_act_eval_portfolio(7, None)
+        .into_iter()
+        .find_map(|t| {
+            t.nodes
+                .iter()
+                .find(|n| {
+                    matches!(
+                        n.task_kind,
+                        BranchTaskKind::ClarifyAsk(ClarifyAskKind::ResolveClusterUpdate(_))
+                    )
+                })
+                .cloned()
+                .map(|n| (t, n))
+        })
+        .expect("ResolveClusterUpdate room");
+    let mut cl_drv = cl_tree.world.open_session_driver(false, false, &[]).unwrap();
+    let cold_clar = RoomClarification::new(&cl_tree.world, &cl_room, cl_drv.backend(), &[]).unwrap();
+    assert!(matches!(
+        cold_clar.reply(&cl_room),
+        ClarifyDecision::NudgePrematureAsk(_)
+    ));
+    let cluster_sql = format!(
+        "SELECT * FROM \"{}\" WHERE \"{}\" = '{}';",
+        cl_tree.world.primary_table.replace('"', "\"\""),
+        cl_tree.world.handle_col.replace('"', "\"\""),
+        cl_tree.world.cluster_handle.replace('\'', "''"),
+    );
+    let _ = cl_drv.execute_turn(Mode::Probe, "SHOW TABLES;", |_| {
+        Ok(portia_core::SessionInterruptReply::ApproveWrite)
+    });
+    let _ = cl_drv.execute_turn(
+        Mode::Probe,
+        &format!(
+            "DESCRIBE \"{}\";",
+            cl_tree.world.primary_table.replace('"', "\"\"")
+        ),
+        |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
+    );
+    let cluster_obs = cl_drv.execute_turn(Mode::Read, &cluster_sql, |_| {
+        Ok(portia_core::SessionInterruptReply::ApproveWrite)
+    });
+    assert!(cluster_obs.ok, "cluster read failed: {cluster_obs:?}");
+    let cluster_wire =
+        portia_sql::session::format_observation_wire_chunk(&cluster_obs)
+            .unwrap()
+            .into_string();
+    let ancestor_history = vec![PublicRoomEvidence::Room {
+        request: "Check duplicate cluster rows.".into(),
+        turns: vec![EvidenceTurn::from_recorded(
+            ObservedTurnStep::Read { sql: cluster_sql },
+            &cluster_wire,
+        )],
+    }];
+    let warm_clar =
+        RoomClarification::new(&cl_tree.world, &cl_room, cl_drv.backend(), &ancestor_history)
+            .unwrap();
+    assert_eq!(
+        warm_clar.reply(&cl_room),
+        ClarifyDecision::DeliverOperatorAnswer(expected_colleague_clarify_answer(&cl_room))
+    );
+
+    // 3. Disposable-clone Revise check returns Ok(VetoWrite) on candidate SQL error / wrong-row DML,
+    //    Ok(ReviseWrite) on matching DML, and Err fail-fast on broken internal reference SQL:
     let revise_pair = build_three_act_eval_portfolio(7, None)
         .into_iter()
         .find_map(|t| {
@@ -291,7 +339,7 @@ fn localized_mid_room_interrupts_savepoint_revise_and_live_after_ancestor_rescue
         })
         .expect("Revise room in three-act portfolio");
     let (rev_tree, rev_node) = revise_pair;
-    let portia_nursery::procedural_sql::NodeOracleSpec::CommitWrite {
+    let NodeOracleSpec::CommitWrite {
         ref initial_write_sql,
         ..
     } = rev_node.oracle
@@ -316,16 +364,25 @@ fn localized_mid_room_interrupts_savepoint_revise_and_live_after_ancestor_rescue
     );
     let mut op_wrong = rev_node.operator_policy.clone();
     let veto_reply =
-        confirm_write_with_savepoint_guard(&sp_db, &rev_node, &mut op_wrong, &wrong_sql);
+        confirm_write_with_savepoint_guard(&sp_db, &rev_node, &mut op_wrong, &wrong_sql).unwrap();
     assert_eq!(veto_reply, portia_core::SessionInterruptReply::VetoWrite);
+    let syntax_veto = confirm_write_with_savepoint_guard(
+        &sp_db,
+        &rev_node,
+        &mut op_wrong,
+        "UPDATE nonexistent_tbl SET nope = 1;",
+    )
+    .unwrap();
+    assert_eq!(syntax_veto, portia_core::SessionInterruptReply::VetoWrite);
     assert!(
         matches!(op_wrong, WriteApprovalPolicy::Revise { .. }),
-        "vetoing a wrong-target write must not consume Revise into Approve"
+        "vetoing a wrong-target or invalid write must not consume Revise into Approve"
     );
 
     let mut op_right = rev_node.operator_policy.clone();
     let rev_reply =
-        confirm_write_with_savepoint_guard(&sp_db, &rev_node, &mut op_right, initial_write_sql);
+        confirm_write_with_savepoint_guard(&sp_db, &rev_node, &mut op_right, initial_write_sql)
+            .unwrap();
     assert!(matches!(
         rev_reply,
         portia_core::SessionInterruptReply::ReviseWrite { .. }
@@ -334,7 +391,27 @@ fn localized_mid_room_interrupts_savepoint_revise_and_live_after_ancestor_rescue
     let snap_after = portia_nursery::procedural_sql::TypedDbSnapshot::capture(&sp_db).unwrap();
     assert_eq!(
         snap_before, snap_after,
-        "shadow SAVEPOINT dry-run must leave room SQLite state untouched"
+        "disposable-clone Revise dry-run must leave room SQLite state untouched"
+    );
+
+    let mut broken_oracle_node = rev_node.clone();
+    if let NodeOracleSpec::CommitWrite {
+        ref mut initial_write_sql,
+        ..
+    } = broken_oracle_node.oracle
+    {
+        *initial_write_sql = "UPDATE missing_internal_table SET x = 1;".to_string();
+    }
+    let mut op_broken = rev_node.operator_policy.clone();
+    assert!(
+        confirm_write_with_savepoint_guard(
+            &sp_db,
+            &broken_oracle_node,
+            &mut op_broken,
+            "SELECT 1;"
+        )
+        .is_err(),
+        "internal reference SQL failure must propagate fail-fast as Err rather than masking as VetoWrite"
     );
 
     // 4. `d = 0` failed -> `d = 1` CheckpointRescued passes (even w/ ProseFriction) -> `d = 2` runs live as `LiveAfterAncestorRescue`:

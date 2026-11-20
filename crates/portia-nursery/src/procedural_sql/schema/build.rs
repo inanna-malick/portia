@@ -647,11 +647,20 @@ impl ProceduralSqlWorld {
                 stamp_val: Some(s3),
             },
         ];
+        let cand_group_ranks = shuffled_ranks::<6>(spec.seed, 0x4752_5053);
+        let mut seen_cand_groups = BTreeSet::new();
         let mut extra_null_ids = BTreeSet::new();
         for (idx, &rank) in primary_ranks.iter().enumerate().skip(4) {
             let slot = idx - 4;
             let candidate = k >= 2 && slot < k;
-            let group_val = pack.domain_groups[slot % pack.domain_groups.len()].to_string();
+            let group_val = if candidate {
+                let g = pack.domain_groups[cand_group_ranks[slot]].to_string();
+                let inserted = seen_cand_groups.insert(g.clone());
+                debug_assert!(inserted, "all k cluster candidates must carry distinct domain_groups");
+                g
+            } else {
+                pack.domain_groups[slot % pack.domain_groups.len()].to_string()
+            };
             let is_extra_null_alpha =
                 !candidate && extra_null_alpha_seeded == 0 && group_val == group_alpha;
             if is_extra_null_alpha {

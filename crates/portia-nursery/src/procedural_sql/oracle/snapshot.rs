@@ -175,6 +175,7 @@ pub(super) async fn query_wire_page_in_savepoint(
     conn: &mut sqlx::SqliteConnection,
     sql: &str,
 ) -> Result<WireVisiblePage> {
+    use futures::StreamExt;
     use portia_sql::backend::decode_sqlite_row_cells;
     use sqlx::Statement;
 
@@ -185,11 +186,13 @@ pub(super) async fn query_wire_page_in_savepoint(
         .map(|c| c.name().to_string())
         .collect();
     let max_fetch = portia_runtime::MAX_WIRE_OBSERVATION_ROWS + 1;
-    let fetched = stmt.query().fetch_all(&mut *conn).await?;
-    let mut raw_rows = Vec::with_capacity(fetched.len().min(max_fetch));
-    for row in fetched.into_iter().take(max_fetch) {
-        let (cells, _) = decode_sqlite_row_cells(&row)?;
-        raw_rows.push(cells);
+    let mut raw_rows = Vec::new();
+    {
+        let mut stream = stmt.query().fetch(&mut *conn).take(max_fetch);
+        while let Some(row) = stream.next().await {
+            let (cells, _) = decode_sqlite_row_cells(&row?)?;
+            raw_rows.push(cells);
+        }
     }
     let has_more = raw_rows.len() > portia_runtime::MAX_WIRE_OBSERVATION_ROWS;
     project_wire_page_from_raw(&cols, &raw_rows, has_more)
@@ -233,11 +236,9 @@ pub fn query_sqlite_relation(conn: &SqlxMultiDbBackend, sql: &str) -> Result<Typ
     Ok(TypedRelation { columns, rows })
 }
 
-/// Execute a single DML statement on `conn` with `PRAGMA foreign_keys = ON;` enforced.
+/// Execute a single DML statement on `conn` (SQLite pool connections already enforce `foreign_keys = ON`).
 pub fn execute_sqlite_statement(conn: &SqlxMultiDbBackend, sql: &str) -> Result<usize> {
     let pool = sqlite_pool(conn)?;
-    conn.block_on(sqlx::query("PRAGMA foreign_keys = ON;").execute(pool))
-        .context("enable foreign_keys")?;
     let res = conn
         .block_on(sqlx::query(sql).execute(pool))
         .with_context(|| format!("SQLite statement failed on {sql:?}"))?;

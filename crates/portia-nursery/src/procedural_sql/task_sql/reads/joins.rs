@@ -1,10 +1,11 @@
 //! Multi-table join & 2-hop read helpers + compositional 8-language read prompt formatters.
 
-use super::{PromptNouns, TurnSynthCtx};
 use crate::procedural_sql::prompts::{EnglishPromptOpening, ScenarioLanguage};
 use crate::procedural_sql::schema::{
     qi, sql_ident, sql_str, PrimaryKeyColumns, ProceduralSqlWorld,
 };
+use crate::procedural_sql::task_sql::nouns::PromptNouns;
+use crate::procedural_sql::task_sql::TurnSynthCtx;
 
 pub(super) fn build_composite_join_mismatch(
     world: &ProceduralSqlWorld,
@@ -51,17 +52,33 @@ pub(super) fn build_composite_join_mismatch(
         &nouns.child_counted,
         &nouns.child_pk,
     );
-    let body = [
-        format!("Join {pt} and {ct} on the full composite key to return {pk}, {met}, and {ccnt} where {met} differs from {ccnt}, sorted by {cpk} ascending."),
-        format!("按完整复合键关联 {pt} 与 {ct}，返回 {met} 不等于 {ccnt} 的记录的 {pk}、{met} 与 {ccnt}，按 {cpk} 升序排列。"),
-        format!("Une {pt} y {ct} por la clave compuesta completa para devolver {pk}, {met} y {ccnt} donde {met} sea distinto de {ccnt}, ordenado por {cpk} ascendente."),
-        format!("複合キー全体で {pt} と {ct} を結合し、{met} と {ccnt} が異なる行の {pk}、{met}、{ccnt} を {cpk} の昇順で返してください。"),
-        format!("Соедините {pt} и {ct} по полному составному ключу и верните {pk}, {met} и {ccnt}, где {met} отличается от {ccnt}, по возрастанию {cpk}."),
-        format!("Verbinden Sie {pt} und {ct} über den vollständigen zusammengesetzten Schlüssel und geben Sie {pk}, {met} und {ccnt} zurück, wo {met} von {ccnt} abweicht, aufsteigend nach {cpk}."),
-        format!("Joignez {pt} et {ct} sur la clé composite complète pour renvoyer {pk}, {met} et {ccnt} lorsque {met} diffère de {ccnt}, trié par {cpk} croissant."),
-        format!("Gabungkan {pt} dan {ct} pada kunci komposit lengkap untuk menampilkan {pk}, {met}, serta {ccnt} saat {met} berbeda dari {ccnt}, diurutkan menurut {cpk} menaik."),
-    ][ctx.language().index()]
-    .clone();
+    let li = ctx.language().index();
+    // Never coach `"on the full composite key"` in `BlindDomainConcepts` mode!
+    let body = if ctx.is_blind() {
+        [
+            format!("Join {pt} and {ct} to return {pk}, {met}, and {ccnt} where {met} differs from {ccnt}, sorted by {cpk} ascending."),
+            format!("关联 {pt} 与 {ct}，返回 {met} 不等于 {ccnt} 的记录的 {pk}、{met} 与 {ccnt}，按 {cpk} 升序排列。"),
+            format!("Une {pt} y {ct} para devolver {pk}, {met} y {ccnt} donde {met} sea distinto de {ccnt}, ordenado por {cpk} ascendente."),
+            format!("{pt} と {ct} を結合し、{met} と {ccnt} が異なる行の {pk}、{met}、{ccnt} を {cpk} の昇順で返してください。"),
+            format!("Соедините {pt} и {ct}, и верните {pk}, {met} и {ccnt}, где {met} отличается от {ccnt}, по возрастанию {cpk}."),
+            format!("Verbinden Sie {pt} und {ct} und geben Sie {pk}, {met} und {ccnt} zurück, wo {met} von {ccnt} abweicht, aufsteigend nach {cpk}."),
+            format!("Joignez {pt} et {ct} pour renvoyer {pk}, {met} et {ccnt} lorsque {met} diffère de {ccnt}, trié par {cpk} croissant."),
+            format!("Gabungkan {pt} dan {ct} untuk menampilkan {pk}, {met}, serta {ccnt} saat {met} berbeda dari {ccnt}, diurutkan menurut {cpk} menaik."),
+        ][li]
+        .clone()
+    } else {
+        [
+            format!("Join {pt} and {ct} on the full composite key to return {pk}, {met}, and {ccnt} where {met} differs from {ccnt}, sorted by {cpk} ascending."),
+            format!("按完整复合键关联 {pt} 与 {ct}，返回 {met} 不等于 {ccnt} 的记录的 {pk}、{met} 与 {ccnt}，按 {cpk} 升序排列。"),
+            format!("Une {pt} y {ct} por la clave compuesta completa para devolver {pk}, {met} y {ccnt} donde {met} sea distinto de {ccnt}, ordenado por {cpk} ascendente."),
+            format!("複合キー全体で {pt} と {ct} を結合し、{met} と {ccnt} が異なる行の {pk}、{met}、{ccnt} を {cpk} の昇順で返してください。"),
+            format!("Соедините {pt} и {ct} по полному составному ключу и верните {pk}, {met} и {ccnt}, где {met} отличается от {ccnt}, по возрастанию {cpk}."),
+            format!("Verbinden Sie {pt} und {ct} über den vollständigen zusammengesetzten Schlüssel und geben Sie {pk}, {met} und {ccnt} zurück, wo {met} von {ccnt} abweicht, aufsteigend nach {cpk}."),
+            format!("Joignez {pt} et {ct} sur la clé composite complète pour renvoyer {pk}, {met} et {ccnt} lorsque {met} diffère de {ccnt}, trié par {cpk} croissant."),
+            format!("Gabungkan {pt} dan {ct} pada kunci komposit lengkap untuk menampilkan {pk}, {met}, serta {ccnt} saat {met} berbeda dari {ccnt}, diurutkan menurut {cpk} menaik."),
+        ][li]
+        .clone()
+    };
     (body, sql, None, true, vec![flaw])
 }
 
@@ -83,8 +100,6 @@ pub(super) fn build_three_table_join(
         .collect::<Vec<_>>()
         .join(", ");
     let hdl_q = format!("{pt_q}.{}", qi(&world.handle_col));
-    // 1:1 SQL <-> prose grain: group per primary record (`{p_keys}, {handle}`) and order
-    // deterministically by `{p_keys} ASC` so shared handles never alias or tie ambiguously!
     let sql = format!(
         "SELECT {p_keys}, {hdl_q}, SUM({leaf_q}.{} * {leaf_q}.{}) AS open_total FROM {pt_q} JOIN {mid_q} ON {join_pm} JOIN {leaf_q} ON {leaf_q}.{} = {mid_q}.{} WHERE {mid_q}.{} = {} GROUP BY {p_keys}, {hdl_q} ORDER BY {p_keys} ASC;",
         qi(&st.leaf_qty_col),
@@ -170,7 +185,14 @@ pub(super) fn build_left_join_zero_count(
     ][ctx.language().index()]
     .clone();
     let ord = sort_asc_phrase(ctx.language(), pk);
-    let body = render_localized_read(ctx.language(), en_opening, &nouns.primary_tbl, &proj, None, Some(&ord));
+    let body = render_localized_read(
+        ctx.language(),
+        en_opening,
+        &nouns.primary_tbl,
+        &proj,
+        None,
+        Some(&ord),
+    );
     (body, sql, None, true, vec![flaw])
 }
 
@@ -220,6 +242,60 @@ pub(super) fn build_left_join_empty_child(
     ][ctx.language().index()]
     .clone();
     (body, sql, None, true, vec![flaw])
+}
+
+/// Complete-clause 8-language renderer for `TwoHopLookup` (`0` preposition+participle splices).
+pub(super) fn render_two_hop_lookup_read(
+    lang: ScenarioLanguage,
+    en_opening: EnglishPromptOpening,
+    child_tbl: &str,
+    parent_tbl: &str,
+    proj: &str,
+    parent_pred: &str,
+    ord: &str,
+) -> String {
+    match lang {
+        ScenarioLanguage::English => match en_opening {
+            EnglishPromptOpening::Select => format!(
+                "Select {proj} from {child_tbl} for rows linked to the parent in {parent_tbl} with {parent_pred}, {ord}."
+            ),
+            EnglishPromptOpening::List => format!(
+                "List {proj} in {child_tbl} for rows linked to the parent in {parent_tbl} with {parent_pred}, {ord}."
+            ),
+            EnglishPromptOpening::ForRows => format!(
+                "For rows in {child_tbl} linked to the parent in {parent_tbl} with {parent_pred}, return {proj}, {ord}."
+            ),
+            EnglishPromptOpening::Return
+            | EnglishPromptOpening::Join
+            | EnglishPromptOpening::Reconcile
+            | EnglishPromptOpening::Update
+            | EnglishPromptOpening::Insert
+            | EnglishPromptOpening::DeleteOrAbstain => format!(
+                "Return {proj} from {child_tbl} for rows linked to the parent in {parent_tbl} with {parent_pred}, {ord}."
+            ),
+        },
+        ScenarioLanguage::Chinese => format!(
+            "从 {child_tbl} 查询关联到 {parent_tbl} 中 {parent_pred} 的父记录的所有行，返回 {proj}，{ord}。"
+        ),
+        ScenarioLanguage::Spanish => format!(
+            "Consulta {child_tbl} para las filas vinculadas al registro padre de {parent_tbl} con {parent_pred}, y devuelve {proj}, {ord}."
+        ),
+        ScenarioLanguage::Japanese => format!(
+            "{parent_tbl} で {parent_pred} の親レコードに紐づく {child_tbl} の行について、{ord} {proj} を返してください。"
+        ),
+        ScenarioLanguage::Russian => format!(
+            "Из {child_tbl} выберите строки, которые связаны с родительской записью в {parent_tbl} при {parent_pred}, и верните {proj}, {ord}."
+        ),
+        ScenarioLanguage::German => format!(
+            "Geben Sie aus {child_tbl} {proj} für alle Zeilen zurück, die mit dem Elterndatensatz in {parent_tbl} mit {parent_pred} verknüpft sind, {ord}."
+        ),
+        ScenarioLanguage::French => format!(
+            "Depuis {child_tbl}, renvoyez {proj} pour les lignes liées à l'enregistrement parent dans {parent_tbl} ayant {parent_pred}, {ord}."
+        ),
+        ScenarioLanguage::Indonesian => format!(
+            "Dari {child_tbl}, tampilkan {proj} untuk baris yang terhubung ke catatan induk di {parent_tbl} dengan {parent_pred}, {ord}."
+        ),
+    }
 }
 
 pub(super) fn pair_list(lang: ScenarioLanguage, a: &str, b: &str) -> String {
@@ -406,4 +482,19 @@ pub(super) fn render_localized_read(
             (None, None) => format!("Dari {tbl}, tampilkan {proj}."),
         },
     }
+}
+
+pub(in crate::procedural_sql::task_sql) fn first_ten_request(
+    lang: ScenarioLanguage,
+) -> &'static str {
+    [
+        "Return at most the first 10 rows.",
+        "最多返回前10行。",
+        "Devuelve como máximo las primeras 10 filas.",
+        "先頭から最大10行を返してください。",
+        "Верните не более первых 10 строк.",
+        "Geben Sie höchstens die ersten 10 Zeilen zurück.",
+        "Renvoyez au plus les 10 premières lignes.",
+        "Kembalikan paling banyak 10 baris pertama.",
+    ][lang.index()]
 }

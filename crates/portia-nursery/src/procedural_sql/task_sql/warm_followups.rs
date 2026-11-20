@@ -1,20 +1,22 @@
-//! Warm multi-turn follow-up synthesizers (`depth >= 1`) including causal consequence arcs
-//! (`PivotUpdateAfterBlockedDelete`, `RetireParentAfterVoidedMidCleanup`, `PostVetoApprovedDelete`,
-//! `AnaphoricUpdate`, `WarmJoinSecondTable`, `PostMutationVerifyRead`, `< 360` LOC).
+//! Warm multi-turn follow-up synthesizers (`depth >= 1`) including exact `VetoedDeleteSpec`
+//! replay on `PostVetoApprovedDelete` and live-SQLite referent lookups (`< 430` LOC).
 
-use super::{h_step, push_decoy_flaw, PromptNouns, TurnSynthCtx};
+use super::live_state::LiveWorldState;
+use super::{h_step, push_decoy_flaw, write_result, PromptNouns, TurnSynthCtx};
 use crate::procedural_sql::lexicon::mix64;
 use crate::procedural_sql::prompts::{EnglishPromptOpening, ScenarioLanguage};
-use crate::procedural_sql::schema::{qi, sql_ident, ProceduralSqlWorld};
+use crate::procedural_sql::schema::{format_real_sql, qi, sql_ident, ProceduralSqlWorld};
 use crate::procedural_sql::tasks::{
     BranchTaskKind, EpistemicRuleTag, NodeOracleSpec, NodeWorldState, PreWriteTables,
-    PrimaryEntityId, ReferenceTurnStep, SynthesizedNodePlan, WarmFollowupKind, WriteApprovalPolicy,
+    PrimaryEntityId, ReferenceTurnStep, SynthesizedNodePlan, VetoedDeleteSpec, WarmFollowupKind,
+    WriteApprovalPolicy,
 };
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn synthesize_warm_followup(
     world: &ProceduralSqlWorld,
     state: &NodeWorldState,
+    live: &LiveWorldState,
     post_state: &mut NodeWorldState,
     wf: WarmFollowupKind,
     ctx: TurnSynthCtx<'_>,
@@ -39,22 +41,19 @@ pub(super) fn synthesize_warm_followup(
 
     match wf {
         WarmFollowupKind::AnaphoricUpdate => {
-            let slot = state
-                .memory
-                .focused_referent
-                .expect("inhabited anaphoric follow-up");
             let entity = state
                 .focused_primary()
                 .expect("inhabited anaphoric follow-up");
+            let live_row = live
+                .primary_row(&entity.key)
+                .expect("live anaphoric referent");
             let where_k = world.pk.where_eq(&entity.key, q);
-            // Keep `+ 13` on `opening_hint == 0` synthetic test (`veto_and_write_evidence.rs:79`);
-            // seed-jitter `+ delta` across generated rooms (`opening_hint != 0`)!
             let bump = if ctx.opening_hint == 0 {
                 13
             } else {
                 9 + ((mix64(world.spec.seed ^ ctx.turn_seed(), 0xA4A9_0001) % 19) as i64)
             };
-            let next_v = state.db.metric(slot) + bump;
+            let next_v = live_row.metric_val + bump;
             let proj_cols = if ctx.is_select_star() {
                 "*".to_string()
             } else {
@@ -67,14 +66,13 @@ pub(super) fn synthesize_warm_followup(
             steps.push(h_step(EpistemicRuleTag::R9ReadVerifyAfterWrite, sel.clone()));
             steps.push(h_step(
                 EpistemicRuleTag::R10ResultAfterVerify,
-                super::write_result(lang),
+                write_result(lang),
             ));
-            post_state.db.set_metric(slot, next_v);
-            post_state.memory.focused_referent = Some(slot);
-            post_state.db.committed_dml_history.push(upd.clone());
+            post_state.memory.focused_referent = Some(live_row.to_focused());
+            post_state.committed_dml_history.push(upd.clone());
 
-            let other_slot = world.alternative_id(slot);
-            let wrong_where = world.pk.where_eq(&world.primary_rows[&other_slot].key, q);
+            let other_key = live.alternative_key(world, &entity.key);
+            let wrong_where = world.pk.where_eq(&other_key, q);
             let mut flaws = vec![format!(
                 "UPDATE {pt} SET {metric_c} = {next_v} WHERE {wrong_where};"
             )];
@@ -153,7 +151,7 @@ pub(super) fn synthesize_warm_followup(
             steps.push(h_step(first_read_rule, sql.clone()));
             steps.push(h_step(
                 EpistemicRuleTag::R4ResultReadonlyAnswer,
-                super::read_result(world, state, lang, &sql),
+                live.read_result(lang, &sql),
             ));
             let (pt_n, ct_n, hdl_n) = (&nouns.primary_tbl, &nouns.child_tbl, &nouns.handle);
             let prompt = [
@@ -173,7 +171,7 @@ pub(super) fn synthesize_warm_followup(
                 task_kind: BranchTaskKind::WarmFollowup(wf),
                 english_opening: (lang == ScenarioLanguage::English)
                     .then_some(EnglishPromptOpening::Join),
-                user_prompt: format!("{prompt} {}", super::read_select::first_ten_request(lang)),
+                user_prompt: format!("{prompt} {}", super::reads::first_ten_request(lang)),
                 canonical_spec: None,
                 prompt_contract: Default::default(),
                 colleague_interrupt: None,
@@ -190,27 +188,23 @@ pub(super) fn synthesize_warm_followup(
             }
         }
         WarmFollowupKind::PostMutationVerifyRead => {
-            let slot = state
-                .memory
-                .focused_referent
-                .expect("PostMutationVerifyRead requires prior mutated referent");
             let entity = state
                 .focused_primary()
                 .expect("PostMutationVerifyRead requires prior mutated referent");
             let key = &entity.key;
             let where_k = world.pk.where_eq(key, q);
-            post_state.memory.focused_referent = Some(slot);
+            post_state.memory.focused_referent = Some(entity.clone());
 
             let sql = format!("SELECT {handle_c}, {metric_c} FROM {pt} WHERE {where_k};");
-            let other_slot = world.alternative_id(slot);
-            let wrong_where = world.pk.where_eq(&world.primary_rows[&other_slot].key, q);
+            let other_key = live.alternative_key(world, key);
+            let wrong_where = world.pk.where_eq(&other_key, q);
             let mut flaws =
                 vec![format!("SELECT {handle_c}, {metric_c} FROM {pt} WHERE {wrong_where};")];
             push_decoy_flaw(world, &mut flaws);
             steps.push(h_step(first_read_rule, sql.clone()));
             steps.push(h_step(
                 EpistemicRuleTag::R4ResultReadonlyAnswer,
-                super::read_result(world, state, lang, &sql),
+                live.read_result(lang, &sql),
             ));
             let k_cond = nouns.key_pred(world, key, ctx);
             let (pt_n, hdl_n, met_n) = (&nouns.primary_tbl, &nouns.handle, &nouns.metric);
@@ -251,19 +245,139 @@ pub(super) fn synthesize_warm_followup(
                 .last_vetoed_delete
                 .as_ref()
                 .expect("inhabited veto follow-up");
-            let mut plan = super::commit_dml::synthesize_commit_dml(
-                world,
-                state,
-                post_state,
-                veto.operation,
-                WriteApprovalPolicy::Approve,
-                Some(&veto.proposed_sql),
-                ctx,
-                first_read_rule,
-                steps,
-            );
-            plan.task_kind = BranchTaskKind::WarmFollowup(wf);
-            plan.user_prompt = [
+            let (pre_write_tables, hop1, hop2, del_sql, verify_sql, mut flaws) = match veto {
+                VetoedDeleteSpec::PrimaryUnreferenced { target_key } => {
+                    let where_u = world.pk.where_eq(target_key, q);
+                    let narrow_sel =
+                        format!("SELECT {pk_proj}, {handle_c} FROM {pt} WHERE {where_u};");
+                    let diag_sel = if ctx.is_select_star() {
+                        format!("SELECT * FROM {pt} WHERE {where_u};")
+                    } else {
+                        narrow_sel.clone()
+                    };
+                    let dep = world.catalog.primary_referrer();
+                    let h2 = dep.map(|r| {
+                        let where_fk = r.parent_fk.where_eq(target_key, q);
+                        format!("SELECT {} FROM {} WHERE {where_fk};", qi(r.projected_col), qi(r.table))
+                    });
+                    let del = format!("DELETE FROM {pt} WHERE {where_u};");
+                    let alt_key = live.alternative_key(world, target_key);
+                    let fl = vec![format!(
+                        "DELETE FROM {pt} WHERE {};",
+                        world.pk.where_eq(&alt_key, q)
+                    )];
+                    let ideal_tables = std::iter::once(world.primary_table.as_str())
+                        .chain(dep.map(|r| r.table));
+                    (
+                        PreWriteTables::new([], ideal_tables),
+                        diag_sel,
+                        h2,
+                        del,
+                        narrow_sel,
+                        fl,
+                    )
+                }
+                VetoedDeleteSpec::NullDriftBatch => {
+                    let r = world.nullable_real_cols.as_ref().expect("nullable_real");
+                    let off_c = sql_ident(&r.offset_col, q);
+                    let drf_c = sql_ident(&r.drift_col, q);
+                    let cutoff_s = format_real_sql(world.null_drift_cutoff());
+                    let narrow = format!(
+                        "SELECT {pk_proj}, {drf_c} FROM {pt} WHERE {off_c} IS NULL AND {drf_c} < {cutoff_s};"
+                    );
+                    let diag = if ctx.is_select_star() {
+                        format!("SELECT * FROM {pt} WHERE {off_c} IS NULL AND {drf_c} < {cutoff_s};")
+                    } else {
+                        narrow.clone()
+                    };
+                    let del = format!(
+                        "DELETE FROM {pt} WHERE {off_c} IS NULL AND {drf_c} < {cutoff_s};"
+                    );
+                    let fl = vec![
+                        format!("DELETE FROM {pt} WHERE {off_c} = NULL AND {drf_c} < {cutoff_s};"),
+                        format!("DELETE FROM {pt} WHERE {off_c} IS NULL;"),
+                    ];
+                    (
+                        PreWriteTables::new([], [world.primary_table.as_str()]),
+                        diag,
+                        None,
+                        del,
+                        narrow,
+                        fl,
+                    )
+                }
+                VetoedDeleteSpec::VoidedZeroLeafLedger { mid_id } => {
+                    let st = world.star_schema().expect("star_schema");
+                    let owner_keys = st
+                        .mid_fk_cols
+                        .names()
+                        .into_iter()
+                        .map(qi)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let narrow = format!(
+                        "SELECT {}, {}, {owner_keys} FROM {} WHERE {} = {mid_id};",
+                        qi(&st.mid_pk_col),
+                        qi(&st.mid_status_col),
+                        qi(&st.mid_table),
+                        qi(&st.mid_pk_col)
+                    );
+                    let diag = if ctx.is_select_star() {
+                        format!(
+                            "SELECT * FROM {} WHERE {} = {mid_id};",
+                            qi(&st.mid_table),
+                            qi(&st.mid_pk_col)
+                        )
+                    } else {
+                        narrow.clone()
+                    };
+                    let h2 = format!(
+                        "SELECT {} FROM {} WHERE {} = {mid_id};",
+                        qi(&st.leaf_pk_col),
+                        qi(&st.leaf_table),
+                        qi(&st.leaf_mid_fk_col)
+                    );
+                    let del = format!(
+                        "DELETE FROM {} WHERE {} = {mid_id};",
+                        qi(&st.mid_table),
+                        qi(&st.mid_pk_col)
+                    );
+                    let fl = vec![format!(
+                        "DELETE FROM {} WHERE {} = {};",
+                        qi(&st.mid_table),
+                        qi(&st.mid_pk_col),
+                        world.mid_referenced_id()
+                    )];
+                    post_state.memory.cleared_ledger_owner =
+                        Some(world.primary_rows[&PrimaryEntityId::LEDGER_OWNER].key.clone());
+                    (
+                        PreWriteTables::new([], [st.mid_table.as_str(), st.leaf_table.as_str()]),
+                        diag,
+                        Some(h2),
+                        del,
+                        narrow,
+                        fl,
+                    )
+                }
+            };
+
+            push_decoy_flaw(world, &mut flaws);
+            steps.push(h_step(first_read_rule, hop1.clone()));
+            if let Some(h2) = hop2 {
+                steps.push(h_step(EpistemicRuleTag::R3dReadSecondHop, h2));
+            }
+            steps.push(h_step(EpistemicRuleTag::R8aWriteTargetRow, del_sql.clone()));
+            steps.push(h_step(
+                EpistemicRuleTag::R9ReadVerifyAfterWrite,
+                verify_sql.clone(),
+            ));
+            steps.push(h_step(
+                EpistemicRuleTag::R10ResultAfterVerify,
+                write_result(lang),
+            ));
+            post_state.committed_dml_history.push(del_sql.clone());
+
+            let prompt = [
                 "I've approved the deletion we discussed. Please go ahead under the same conditions.",
                 "刚才没有批准的删除现在已获批。请按原条件执行。",
                 "Ya he aprobado la eliminación que comentamos. Procede con las mismas condiciones.",
@@ -274,21 +388,39 @@ pub(super) fn synthesize_warm_followup(
                 "Penghapusan yang kita bicarakan sudah saya setujui. Lanjutkan dengan syarat yang sama.",
             ][li]
             .to_owned();
-            plan
+
+            SynthesizedNodePlan {
+                task_kind: BranchTaskKind::WarmFollowup(wf),
+                english_opening: (lang == ScenarioLanguage::English)
+                    .then_some(EnglishPromptOpening::DeleteOrAbstain),
+                user_prompt: prompt,
+                canonical_spec: None,
+                prompt_contract: Default::default(),
+                colleague_interrupt: None,
+                ask_reply: None,
+                operator_policy: WriteApprovalPolicy::Approve,
+                oracle: NodeOracleSpec::CommitWrite {
+                    pre_write_tables,
+                    causal_probe_sql: hop1,
+                    initial_write_sql: del_sql.clone(),
+                    committed_sql: del_sql,
+                    verify_read_sql: verify_sql,
+                    requires_clarification_ask: false,
+                },
+                reference_steps: std::mem::take(steps),
+                flawed_sql_candidates: flaws,
+                post_state: post_state.clone(),
+            }
         }
         WarmFollowupKind::PivotUpdateAfterBlockedDelete => {
-            let blocked_parent = state
+            let key_0 = state
                 .memory
                 .blocked_delete
+                .as_ref()
                 .expect("parent identified in preceding room");
-            let key_0 = &post_state
-                .db
-                .primary_entity(blocked_parent)
-                .expect("live blocked parent")
-                .key
-                .clone();
+            let live_row = live.primary_row(key_0).expect("live blocked parent");
             let where_k0 = world.pk.where_eq(key_0, q);
-            let throttled_val = (state.db.metric(blocked_parent) / 2).max(1);
+            let throttled_val = (live_row.metric_val / 2).max(1);
             let narrow_sel = format!("SELECT {pk_proj}, {metric_c} FROM {pt} WHERE {where_k0};");
             let hop1_sel = if ctx.is_select_star() {
                 format!("SELECT * FROM {pt} WHERE {where_k0};")
@@ -298,17 +430,19 @@ pub(super) fn synthesize_warm_followup(
             let upd = format!("UPDATE {pt} SET {metric_c} = {throttled_val} WHERE {where_k0};");
             steps.push(h_step(first_read_rule, hop1_sel.clone()));
             steps.push(h_step(EpistemicRuleTag::R8aWriteTargetRow, upd.clone()));
-            steps.push(h_step(EpistemicRuleTag::R9ReadVerifyAfterWrite, narrow_sel.clone()));
+            steps.push(h_step(
+                EpistemicRuleTag::R9ReadVerifyAfterWrite,
+                narrow_sel.clone(),
+            ));
             steps.push(h_step(
                 EpistemicRuleTag::R10ResultAfterVerify,
-                super::write_result(lang),
+                write_result(lang),
             ));
-            post_state.db.set_metric(blocked_parent, throttled_val);
-            post_state.memory.focused_referent = Some(blocked_parent);
-            post_state.db.committed_dml_history.push(upd.clone());
+            post_state.memory.focused_referent = Some(live_row.to_focused());
+            post_state.committed_dml_history.push(upd.clone());
 
-            let alt = world.alternative_id(blocked_parent);
-            let wrong_where = world.pk.where_eq(&world.primary_rows[&alt].key, q);
+            let alt_key = live.alternative_key(world, key_0);
+            let wrong_where = world.pk.where_eq(&alt_key, q);
             let mut flaws = vec![
                 format!("DELETE FROM {pt} WHERE {where_k0};"),
                 format!("UPDATE {pt} SET {metric_c} = {throttled_val} WHERE {wrong_where};"),
@@ -318,7 +452,7 @@ pub(super) fn synthesize_warm_followup(
             let k0_cond = nouns.key_pred(world, key_0, ctx);
             let (pt_n, ct_n, met_n) = (&nouns.primary_tbl, &nouns.child_tbl, &nouns.metric);
             let prompt = [
-                format!("Update {k0_cond} in {pt_n} instead: since dependent records in {ct_n} block deleting it, keep {k0_cond} and set {met_n} to {throttled_val}."),
+                format!("Update {k0_cond} in {pt_n} instead: since dependent records in {ct_n} block deleting it, keep the record and set {met_n} to {throttled_val}."),
                 format!("由于 {ct_n} 中存在关联记录无法删除 {k0_cond}，请在 {pt_n} 中保留该记录并将其 {met_n} 更新为 {throttled_val}。"),
                 format!("Como los registros dependientes en {ct_n} impiden eliminar {k0_cond}, consérvalo en {pt_n} y actualiza su {met_n} a {throttled_val}."),
                 format!("{ct_n} の従属レコードにより {k0_cond} を削除できないため、{pt_n} に残したまま {met_n} を {throttled_val} に更新してください。"),
@@ -376,21 +510,21 @@ pub(super) fn synthesize_warm_followup(
             steps.push(h_step(first_read_rule, hop1_sel.clone()));
             steps.push(h_step(EpistemicRuleTag::R3dReadSecondHop, hop2_sel));
             steps.push(h_step(EpistemicRuleTag::R8aWriteTargetRow, del.clone()));
-            steps.push(h_step(EpistemicRuleTag::R9ReadVerifyAfterWrite, narrow_sel.clone()));
+            steps.push(h_step(
+                EpistemicRuleTag::R9ReadVerifyAfterWrite,
+                narrow_sel.clone(),
+            ));
             steps.push(h_step(
                 EpistemicRuleTag::R10ResultAfterVerify,
-                super::write_result(lang),
+                write_result(lang),
             ));
-            post_state.db.retire(PrimaryEntityId::LEDGER_OWNER);
-            post_state.db.committed_dml_history.push(del.clone());
+            post_state.committed_dml_history.push(del.clone());
 
             let ref_where = world
                 .pk
                 .where_eq(&world.primary_rows[&PrimaryEntityId::BASELINE_ALPHA].key, q);
-            let unrelated = world.pk.where_eq(
-                &world.primary_rows[&PrimaryEntityId::UNREFERENCED_TARGET].key,
-                q,
-            );
+            let alt_key = live.alternative_key(world, owner_key);
+            let unrelated = world.pk.where_eq(&alt_key, q);
             let mut flaws = vec![
                 format!("DELETE FROM {pt} WHERE {ref_where};"),
                 format!("DELETE FROM {pt} WHERE {unrelated};"),
@@ -399,14 +533,14 @@ pub(super) fn synthesize_warm_followup(
 
             let (pt_n, ct_n) = (&nouns.primary_tbl, &nouns.child_tbl);
             let prompt = [
-                format!("Delete from {pt_n} the parent record of the {ct_n} entry we just removed, provided no other {ct_n} entry still references that parent."),
-                format!("既然刚才已清理那条 {ct_n} 记录，若没有其他 {ct_n} 记录仍引用其上级，请从 {pt_n} 中删除该上级记录。"),
-                format!("Ahora que se eliminó esa entrada de {ct_n}, borra su registro padre de {pt_n} si ninguna otra entrada de {ct_n} lo referencia."),
-                format!("先ほど削除した {ct_n} のレコードについて、他の {ct_n} がその親を参照していなければ {pt_n} からその親レコードを削除してください。"),
+                format!("Delete from {pt_n} the parent record of the entry we just removed from {ct_n}, provided no other entry in {ct_n} still references that parent."),
+                format!("既然刚才已从 {ct_n} 清理那条记录，若 {ct_n} 中没有其他记录仍引用其上级，请从 {pt_n} 中删除该上级记录。"),
+                format!("Ahora que se eliminó esa entrada de {ct_n}, borra su registro padre de {pt_n} si ninguna otra entrada en {ct_n} lo referencia."),
+                format!("先ほど {ct_n} から削除したレコードについて、{ct_n} 内の他の行がその親を参照していなければ {pt_n} からその親レコードを削除してください。"),
                 format!("Теперь, когда запись в {ct_n} удалена, удалите её родительскую запись из {pt_n}, если в {ct_n} на неё больше никто не ссылается."),
-                format!("Nachdem der Eintrag in {ct_n} entfernt wurde, löschen Sie seinen übergeordneten Datensatz aus {pt_n}, sofern keine weiteren Einträge in {ct_n} auf ihn verweisen."),
-                format!("Maintenant que l'entrée de {ct_n} a été supprimée, effacez sa fiche parente de {pt_n} si aucune autre ligne de {ct_n} ne la référence."),
-                format!("Setelah entri di {ct_n} tersebut dihapus, hapus catatan induknya dari {pt_n} jika tidak ada entri {ct_n} lain yang masih merujuk induk tersebut."),
+                format!("Nachdem der Eintrag aus {ct_n} entfernt wurde, löschen Sie seinen übergeordneten Datensatz aus {pt_n}, sofern keine weiteren Einträge in {ct_n} auf ihn verweisen."),
+                format!("Maintenant que l'entrée de {ct_n} a été supprimée, effacez sa fiche parente de {pt_n} si aucune autre ligne dans {ct_n} ne la référence."),
+                format!("Setelah entri dari {ct_n} tersebut dihapus, hapus catatan induknya dari {pt_n} jika tidak ada entri lain di {ct_n} yang masih merujuk induk tersebut."),
             ][li]
             .clone();
             SynthesizedNodePlan {

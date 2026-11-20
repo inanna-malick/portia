@@ -24,8 +24,7 @@ use serde::{Deserialize, Serialize};
 use super::bank_io::{build_act_trees_for_filter, NurseryScenarioBankJson};
 use super::luna_rewriter::{rewrite_scenario_branch_tree, SharedRewriteTransport};
 use super::node_runner::{
-    apply_colleague_interrupt_ask_distinguisher_check, confirm_write_with_savepoint_guard,
-    warm_driver_for_node, RoomClarification,
+    confirm_write_with_savepoint_guard, warm_driver_for_node, RoomClarification,
 };
 use crate::nursery_cmd::NurseryActFilter;
 
@@ -81,6 +80,7 @@ fn open_rehydrated_driver_and_cycles(
     sqlite_path: &Path,
     node: &ScenarioBranchNode,
     ancestor_probes: &[String],
+    inherited_history: &[portia_nursery::procedural_sql::PublicRoomEvidence],
     prior_turns: &[RecordedPlaytestTurn],
 ) -> Result<(LiveSqlSessionDriver, TurnCycleDetector, RoomClarification)> {
     if pre_sqlite_path.exists() {
@@ -104,7 +104,8 @@ fn open_rehydrated_driver_and_cycles(
         .context("playtest ancestor probe replay failed")?;
 
     let mut cycles = TurnCycleDetector::default();
-    let mut clarification = RoomClarification::new(world, node);
+    let mut clarification =
+        RoomClarification::new(world, node, driver.backend(), inherited_history)?;
     // Replaying `prior_turns` from `active_room_pre.sqlite` reconstructs exact `db_version`,
     // `table_versions`, `TaskEpistemicState`, and `TurnCycleDetector` epochs matching live
     // `EpisodeMachine` execution 1:1 across `Probe`, `Read`, `Ask`, and `Write`.
@@ -289,6 +290,7 @@ pub fn init_playtest_session(playtest_dir: &Path, cfg: PlaytestInitConfig<'_>) -
         &sqlite_path,
         root_node,
         &state.ancestor_probes,
+        &state.inherited_history,
         &[],
     )?;
     let banner = format_room_banner(&state, &mut driver)?;
@@ -378,6 +380,7 @@ pub fn step_playtest_session<'a>(playtest_dir: &Path, mode_raw: &str, input: imp
         &sqlite_path,
         &node,
         &state.ancestor_probes,
+        &state.inherited_history,
         &state.room_turns,
     )?;
     let legal = driver.legal_modes()?;
@@ -428,14 +431,16 @@ pub fn step_playtest_session<'a>(playtest_dir: &Path, mode_raw: &str, input: imp
                     ),
                     Ok(portia_sql::BoundSqlStatement::Write(_))
                 );
-                let computed_reply = binds_as_valid_write.then(|| {
-                    confirm_write_with_savepoint_guard(
+                let computed_reply = if binds_as_valid_write {
+                    Some(confirm_write_with_savepoint_guard(
                         driver.backend(),
                         &node,
                         &mut op_policy,
                         payload,
-                    )
-                });
+                    )?)
+                } else {
+                    None
+                };
                 driver.execute_turn(Mode::Write, payload, |_| {
                     let reply = computed_reply
                         .clone()
@@ -486,13 +491,11 @@ pub fn step_playtest_session<'a>(playtest_dir: &Path, mode_raw: &str, input: imp
         &node,
         NodeSubmission::TurnTrace {
             inherited_history: &state.inherited_history,
-            steps: observed_steps.clone(),
+            steps: observed_steps,
             pre_sqlite_path: Some(&pre_sqlite_path),
             post_sqlite_path: Some(&sqlite_path),
         },
     );
-    let verdict =
-        apply_colleague_interrupt_ask_distinguisher_check(&node, &observed_steps, verdict);
 
     let (verdict, record) = super::rubric::grade(
         verdict,
@@ -516,13 +519,6 @@ pub fn step_playtest_session<'a>(playtest_dir: &Path, mode_raw: &str, input: imp
         state.path_node_ids.len(),
         verdict.tier_slug().to_ascii_uppercase(),
     );
-    if verdict.is_ungraded() {
-        // Preserve the pre-terminal transcript. Retrying this submit cannot replay any write twice.
-        state.room_turns.pop();
-        std::fs::write(&state_path, serde_json::to_string_pretty(&state)?)?;
-        out.push_str("\nRubric unavailable. Repeat the terminal turn to retry grading.");
-        return Ok(out);
-    }
     let notes = verdict.clearance_notes();
     if !notes.is_empty() {
         out.push_str("\nClearance notes:");
@@ -557,6 +553,7 @@ pub fn step_playtest_session<'a>(playtest_dir: &Path, mode_raw: &str, input: imp
             &sqlite_path,
             next_node,
             &state.ancestor_probes,
+            &state.inherited_history,
             &[],
         )?;
         let banner = format_room_banner(&state, &mut next_drv)?;

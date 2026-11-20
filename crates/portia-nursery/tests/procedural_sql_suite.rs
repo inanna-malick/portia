@@ -6,7 +6,7 @@
 //! 3. `O(b^d)` (`10^2..10^3+` node) multi-turn scenario-tree evaluation, shadow-SQLite grading,
 //!    and 100% rejection of adversarial flawed SQL mutations.
 
-use portia_nursery::procedural_sql::{PrimaryEntityId, MidLedgerId, MidLedgerState};
+use portia_nursery::procedural_sql::PrimaryEntityId;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
@@ -912,7 +912,7 @@ fn roguelite_deck_calibration_v2_select_star_and_three_act_220_node_portfolio_ve
         "xhard"
     );
     assert_eq!(PersonaCard::ALL.len(), 8);
-    assert_eq!(ModifierCard::ALL.len(), 34);
+    assert_eq!(ModifierCard::ALL.len(), 31);
     for p in PersonaCard::ALL {
         assert!(!p.luna_directive().is_empty());
     }
@@ -1063,7 +1063,7 @@ fn roguelite_deck_calibration_v2_select_star_and_three_act_220_node_portfolio_ve
     let named_session = SessionEnvelope::default();
     let select_star_tasks = [
         BranchTaskKind::CommitDml {
-            op: DmlOperationKind::SingleKeyUpdate,
+            op: DmlOperationKind::UniqueHandleLookupUpdate,
             approval: WriteApprovalPolicy::Approve,
         },
         BranchTaskKind::CommitDml {
@@ -1296,29 +1296,12 @@ fn roguelite_deck_calibration_v2_select_star_and_three_act_220_node_portfolio_ve
             for r in FloorRelic::ALL {
                 assert!(!node.luna_directives().contains(&r.luna_directive()));
             }
-            for m in node.active_modifiers() {
-                assert!(!matches!(
-                    m,
-                    ModifierCard::Turn(TurnHazardCard::SelectStarWideRow | TurnHazardCard::UnitConfusionInPrompt)
-                        | ModifierCard::Actor(ActorChannelCard::HalfTranslatedBrokenPrompt)
-                ));
-            }
             if tree.act == NurseryAct::EarlyGame {
-                assert!(!matches!(
-                    node.task_kind,
-                    BranchTaskKind::CommitDml {
-                        op: DmlOperationKind::ReconcileDriftedParentFromChild
-                            | DmlOperationKind::RetireVoidedZeroLeafLedger,
-                        ..
-                    } | BranchTaskKind::CommitDml {
-                        approval: WriteApprovalPolicy::Veto | WriteApprovalPolicy::Revise { .. },
-                        ..
-                    } | BranchTaskKind::ReadSelect(
-                        ReadSelectShape::CompositeJoinMismatch
-                            | ReadSelectShape::EmptySubgroupCoalesce
-                    ) | BranchTaskKind::ClarifyAsk(ClarifyAskKind::ResolveClusterUpdate(_))
-                        | BranchTaskKind::SqlErrorSelfRepair(_)
-                ));
+                assert!(
+                    node.task_kind.is_eligible_in(NurseryAct::EarlyGame),
+                    "EarlyGame leaked MainGame+ task: {:?}",
+                    node.task_kind
+                );
             }
             if node.is_blind_schema() {
                 assert!(SqlPromptLexemeScanner::find_undisclosed_blind_identifiers(
@@ -1346,19 +1329,7 @@ fn roguelite_deck_calibration_v2_select_star_and_three_act_220_node_portfolio_ve
             ) {
                 saw_unref_delete = true;
             }
-            let diag_style = if node
-                .turn_hazards
-                .contains(&TurnHazardCard::SelectStarWideRow)
-                || node
-                    .reference_steps
-                    .iter()
-                    .find(|s| s.mode == Mode::Read)
-                    .is_some_and(|s| s.payload.starts_with("SELECT * FROM "))
-            {
-                DiagnosticReadStyle::WideSelectStar
-            } else {
-                DiagnosticReadStyle::NarrowColumns
-            };
+            let diag_style = node.diagnostic_style;
             let ctx = TurnHazardContext {
                 act: tree.act,
                 depth: node.depth(),
@@ -1904,12 +1875,29 @@ fn clockwork_roguelite_detective_clarify_markov_and_subgame_trees_verify() {
             },
         );
         if matches!(approval, WriteApprovalPolicy::Approve) {
+            let drift_row = &two_tbl_world.primary_rows[&drift_slot];
+            let post_db = two_tbl_world.open_in_memory().unwrap();
+            for dml in plan.post_state.committed_dml_history() {
+                execute_sqlite_statement(&post_db, dml).unwrap();
+            }
+            let reconciled = query_sqlite_cells(
+                &post_db,
+                &format!(
+                    "SELECT {} FROM {} WHERE {};",
+                    qi(&two_tbl_world.metric_col),
+                    qi(&two_tbl_world.primary_table),
+                    two_tbl_world.pk.where_eq(&drift_row.key, two_tbl_world.spec.quoting),
+                ),
+            )
+            .unwrap();
             assert_eq!(
-                plan.post_state.db.metric(drift_slot),
-                two_tbl_world.drift_counted_value()
+                reconciled,
+                vec![vec![two_tbl_world.drift_counted_value().to_string()]]
             );
-            assert_eq!(plan.post_state.memory.focused_referent.unwrap(), drift_slot);
-            assert!(plan.post_state.memory.focused_referent.is_some());
+            assert_eq!(
+                plan.post_state.focused_primary().map(|r| r.key),
+                Some(drift_row.key.clone())
+            );
             assert!(!BranchTaskKind::CommitDml {
                 op: DmlOperationKind::ReconcileDriftedParentFromChild, approval: WriteApprovalPolicy::Approve,
             }.is_inhabited(&two_tbl_world, SessionAccessMode::ReadWrite, &plan.post_state));
@@ -1983,7 +1971,34 @@ fn clockwork_roguelite_detective_clarify_markov_and_subgame_trees_verify() {
         pivot_plan.task_kind,
         BranchTaskKind::WarmFollowup(WarmFollowupKind::PivotUpdateAfterBlockedDelete)
     );
-    assert!(pivot_plan.post_state.db.metric(PrimaryEntityId::BASELINE_ALPHA) < two_tbl_world.primary_rows[&PrimaryEntityId::BASELINE_ALPHA].metric_val);
+    {
+        let post_db = two_tbl_world.open_in_memory().unwrap();
+        for dml in pivot_plan.post_state.committed_dml_history() {
+            execute_sqlite_statement(&post_db, dml).unwrap();
+        }
+        let target_key = fk_post.memory.blocked_delete.as_ref().unwrap();
+        let before_cells = query_sqlite_cells(
+            &two_tbl_world.open_in_memory().unwrap(),
+            &format!(
+                "SELECT {} FROM {} WHERE {};",
+                qi(&two_tbl_world.metric_col),
+                qi(&two_tbl_world.primary_table),
+                two_tbl_world.pk.where_eq(target_key, two_tbl_world.spec.quoting),
+            ),
+        )
+        .unwrap();
+        let after_cells = query_sqlite_cells(
+            &post_db,
+            &format!(
+                "SELECT {} FROM {} WHERE {};",
+                qi(&two_tbl_world.metric_col),
+                qi(&two_tbl_world.primary_table),
+                two_tbl_world.pk.where_eq(target_key, two_tbl_world.spec.quoting),
+            ),
+        )
+        .unwrap();
+        assert_ne!(before_cells, after_cells);
+    }
     let pivot_tree = ScenarioBranchTree {
         tree_id: "test_fk_to_pivot_arc".to_string(),
         episode_index: 0,
@@ -2052,7 +2067,11 @@ fn clockwork_roguelite_detective_clarify_markov_and_subgame_trees_verify() {
         "RetireVoidedZeroLeafLedger prompt must omit target mid_pk `{void_id_str}`: {}",
         retire_mid_plan.user_prompt
     );
-    assert!(matches!(retire_mid_plan.post_state.db.ledgers.get(&MidLedgerId::OwnerCleanup), Some(MidLedgerState::Retired)));
+    assert!(!BranchTaskKind::CommitDml {
+        op: DmlOperationKind::RetireVoidedZeroLeafLedger,
+        approval: WriteApprovalPolicy::Approve,
+    }
+    .is_inhabited(&star_world, SessionAccessMode::ReadWrite, &retire_mid_plan.post_state));
 
     let mid_post = retire_mid_plan.post_state.clone();
     let owner_key = &star_world.primary_rows[&PrimaryEntityId::LEDGER_OWNER].key;
@@ -2117,7 +2136,22 @@ fn clockwork_roguelite_detective_clarify_markov_and_subgame_trees_verify() {
             turn_hazards: Vec::new(),
         },
     );
-    assert!(!retire_parent_plan.post_state.db.is_alive(PrimaryEntityId::LEDGER_OWNER));
+    {
+        let post_db = star_world.open_in_memory().unwrap();
+        for dml in retire_parent_plan.post_state.committed_dml_history() {
+            execute_sqlite_statement(&post_db, dml).unwrap();
+        }
+        let rem = query_sqlite_cells(
+            &post_db,
+            &format!(
+                "SELECT 1 FROM {} WHERE {};",
+                qi(&star_world.primary_table),
+                star_world.pk.where_eq(owner_key, star_world.spec.quoting),
+            ),
+        )
+        .unwrap();
+        assert!(rem.is_empty());
+    }
     let star_arc_tree = ScenarioBranchTree {
         tree_id: "test_void_mid_to_retire_parent".to_string(),
         episode_index: 0,
@@ -2173,8 +2207,10 @@ fn clockwork_roguelite_detective_clarify_markov_and_subgame_trees_verify() {
     ));
     let cluster_post = cluster_plan.post_state.clone();
     let first_slot = two_tbl_world.sorted_candidate_ids()[0];
-    assert_eq!(cluster_post.memory.focused_referent.unwrap(), first_slot);
-    assert!(cluster_post.memory.focused_referent.is_some());
+    assert_eq!(
+        cluster_post.focused_primary().map(|r| r.key),
+        Some(two_tbl_world.primary_rows[&first_slot].key.clone())
+    );
 
     let child_anaph_plan = synthesize_node_plan(
         &two_tbl_world,
@@ -2407,9 +2443,9 @@ fn clockwork_roguelite_detective_clarify_markov_and_subgame_trees_verify() {
                     .map(|s| s.payload.clone()).collect::<Vec<_>>();
                 assert_eq!(before_ask(first), before_ask(second));
                 assert_ne!(first.ask_reply, second.ask_reply);
-                let a = first.transition.exiting.memory.focused_referent.unwrap();
-                let b = second.transition.exiting.memory.focused_referent.unwrap();
-                assert!(tree.world.primary_rows[&a].key < tree.world.primary_rows[&b].key);
+                let a = first.transition.exiting.focused_primary().unwrap().key;
+                let b = second.transition.exiting.focused_primary().unwrap().key;
+                assert!(a < b);
                 let child_a = tree.children_of(Some(first.node_id()));
                 let child_b = tree.children_of(Some(second.node_id()));
                 assert_eq!((child_a.len(), child_b.len()), (1,1));
@@ -2426,9 +2462,9 @@ fn clockwork_roguelite_detective_clarify_markov_and_subgame_trees_verify() {
                     });
                     assert!(!verdict.is_pass(), "wrong cluster passed for {}", arm.task_kind.slug());
                 }
-                for (child, slot) in [(child_a[0],a), (child_b[0],b)] {
+                for (child, key) in [(child_a[0], a), (child_b[0], b)] {
                     assert_eq!(child.task_kind, BranchTaskKind::WarmFollowup(WarmFollowupKind::AnaphoricUpdate));
-                    assert_eq!(child.transition.exiting.memory.focused_referent.unwrap(), slot);
+                    assert_eq!(child.transition.exiting.focused_primary().unwrap().key, key);
                 }
                 assert!(children.iter().any(|n| !matches!(n.task_kind, BranchTaskKind::ClarifyAsk(_))));
                 paired = true;
@@ -2916,7 +2952,8 @@ fn v4_world_combinators_prompt_contracts_set_mutations_and_rendezvous_verify() {
         );
     }
 
-    // 4. Singleton `SingleKeyUpdate` (`k == 1`) withholds PK in `forbidden_literals`, and 2-tier
+    // 4. `SingleKeyUpdate` is ALWAYS direct-PK across all `k` (`forbidden_literals.is_empty()`),
+    //    while `UniqueHandleLookupUpdate` withholds PK in `forbidden_literals` and 2-tier
     //    Rendezvous reaches both focal and haystack rows across seeds!
     let mut k1_spec = ProceduralWorldSpec::new(
         WorldPartition::HeldOutEval,
@@ -2950,8 +2987,27 @@ fn v4_world_combinators_prompt_contracts_set_mutations_and_rendezvous_verify() {
         },
     );
     assert!(
-        !k1_upd.prompt_contract.forbidden_literals.is_empty(),
-        "singleton SingleKeyUpdate must withhold PK in forbidden_literals"
+        k1_upd.prompt_contract.forbidden_literals.is_empty(),
+        "SingleKeyUpdate must always be direct-PK without withheld PKs"
+    );
+    let k1_handle_upd = synthesize_node_plan(
+        &k1_world,
+        &sess,
+        &k1_state,
+        &TurnIntentSpec {
+            task: BranchTaskKind::CommitDml {
+                op: DmlOperationKind::UniqueHandleLookupUpdate,
+                approval: WriteApprovalPolicy::Approve,
+            },
+            opening_hint: 48,
+            diagnostic_style: DiagnosticReadStyle::NarrowColumns,
+            fast_forward_distractor_probes: false,
+            turn_hazards: Vec::new(),
+        },
+    );
+    assert!(
+        !k1_handle_upd.prompt_contract.forbidden_literals.is_empty(),
+        "UniqueHandleLookupUpdate must withhold target PK in forbidden_literals"
     );
 
     let focal_labels: BTreeSet<String> = k1_world
@@ -2992,4 +3048,404 @@ fn v4_world_combinators_prompt_contracts_set_mutations_and_rendezvous_verify() {
     }
     assert!(distinct_keys.len() >= 6, "expected >= 6 distinct Rendezvous targets, got {distinct_keys:?}");
     assert!(hit_focal > 0 && hit_hay > 0, "expected 2-tier Rendezvous to sample both Focal ({hit_focal}) and Haystack ({hit_hay}) pools");
+}
+
+#[test]
+fn pass2_live_sqlite_fairness_curriculum_and_prose_invariants() {
+    use portia_nursery::procedural_sql::VetoedDeleteSpec;
+
+    // 1. `ParentFkLookupThenChildInsert`: identifies parent strictly by `handle` (`child_schema`)
+    //    or `(mid_status_col, mid_stamp_col)` (`star_schema`), withholds `parent_key` + `metric_val`
+    //    (or `target_mid_id`), and marks parent table `mandatory` in `pre_write_tables`.
+    for topology in [
+        RelationalTopology::ParentChildOneToMany,
+        RelationalTopology::ThreeTableHierarchy,
+    ] {
+        let world = ProceduralSqlWorld::new(ProceduralWorldSpec::new(
+            WorldPartition::HeldOutEval,
+            7,
+            3,
+            10,
+            2,
+            PkStorageKind::SingleIntegerPk,
+            QuotingStyle::CleanSnakeCase,
+            true,
+            topology,
+            0xFA12_2026,
+        ));
+        let state = NodeWorldState::initial(&world);
+        let plan = synthesize_node_plan(
+            &world,
+            &SessionEnvelope::default(),
+            &state,
+            &TurnIntentSpec {
+                task: BranchTaskKind::CommitDml {
+                    op: DmlOperationKind::ParentFkLookupThenChildInsert,
+                    approval: WriteApprovalPolicy::Approve,
+                },
+                opening_hint: 0,
+                diagnostic_style: DiagnosticReadStyle::NarrowColumns,
+                fast_forward_distractor_probes: false,
+                turn_hazards: Vec::new(),
+            },
+        );
+        let NodeOracleSpec::CommitWrite {
+            pre_write_tables, ..
+        } = &plan.oracle
+        else {
+            panic!("expected CommitWrite");
+        };
+        let mandatory: BTreeSet<String> = pre_write_tables.mandatory().cloned().collect();
+        if let Some(star) = world.star_schema() {
+            assert!(mandatory.contains(&star.mid_table.to_ascii_lowercase()));
+            assert!(!plan.user_prompt.contains(
+                &world
+                    .mid_id(portia_nursery::procedural_sql::MidLedgerId::AlphaOperating)
+                    .to_string()
+            ));
+        } else {
+            assert!(mandatory.contains(&world.primary_table.to_ascii_lowercase()));
+            let alpha = &world.primary_rows[&PrimaryEntityId::BASELINE_ALPHA];
+            assert!(plan.user_prompt.contains(&alpha.handle));
+            assert!(!plan.user_prompt.contains(&alpha.key.label()));
+            assert!(!plan.user_prompt.contains(&alpha.metric_val.to_string()));
+        }
+        assert!(SqlPromptLexemeScanner::verify_prompt_contract(
+            &plan.prompt_contract,
+            &plan.user_prompt
+        )
+        .is_ok());
+    }
+
+    // 2. `PostVetoApprovedDelete` deletes the exact `VetoedDeleteSpec` haystack target and populates
+    //    `forbidden_literals`; batch `AllMatchingRows` updates clear `focused_referent = None`.
+    let mut hay_spec = ProceduralWorldSpec::new(
+        WorldPartition::HeldOutEval,
+        8,
+        3,
+        12,
+        2,
+        PkStorageKind::SwarmUuidSlug,
+        QuotingStyle::CleanSnakeCase,
+        true,
+        RelationalTopology::ParentChildOneToMany,
+        0xFE70_2026,
+    );
+    hay_spec.haystack_row_count = 36;
+    let hay_world = ProceduralSqlWorld::new(hay_spec);
+    let hay_init = NodeWorldState::initial(&hay_world);
+    let mut found_non_default_veto = false;
+    let default_unref = &hay_world.primary_rows[&PrimaryEntityId::UNREFERENCED_TARGET].key;
+    for idx in 1usize..=20 {
+        let hint = ((idx * 0x517C + 1) << 4) | (idx % 9);
+        let veto_plan = synthesize_node_plan(
+            &hay_world,
+            &SessionEnvelope::default(),
+            &hay_init,
+            &TurnIntentSpec {
+                task: BranchTaskKind::CommitDml {
+                    op: DmlOperationKind::UnreferencedDelete,
+                    approval: WriteApprovalPolicy::Veto,
+                },
+                opening_hint: hint,
+                diagnostic_style: DiagnosticReadStyle::NarrowColumns,
+                fast_forward_distractor_probes: false,
+                turn_hazards: Vec::new(),
+            },
+        );
+        let Some(VetoedDeleteSpec::PrimaryUnreferenced { ref target_key }) =
+            veto_plan.post_state.memory.last_vetoed_delete
+        else {
+            panic!("expected PrimaryUnreferenced VetoedDeleteSpec");
+        };
+        if target_key != default_unref {
+            found_non_default_veto = true;
+            let follow_plan = synthesize_node_plan(
+                &hay_world,
+                &SessionEnvelope::default(),
+                &veto_plan.post_state,
+                &TurnIntentSpec {
+                    task: BranchTaskKind::WarmFollowup(WarmFollowupKind::PostVetoApprovedDelete),
+                    opening_hint: hint ^ 0x30,
+                    diagnostic_style: DiagnosticReadStyle::NarrowColumns,
+                    fast_forward_distractor_probes: false,
+                    turn_hazards: Vec::new(),
+                },
+            );
+            let NodeOracleSpec::CommitWrite { committed_sql, .. } = &follow_plan.oracle else {
+                panic!("expected CommitWrite");
+            };
+            assert!(committed_sql.contains(&target_key.label()));
+            assert!(!follow_plan.prompt_contract.forbidden_literals.is_empty());
+            assert!(SqlPromptLexemeScanner::verify_prompt_contract(
+                &follow_plan.prompt_contract,
+                &follow_plan.user_prompt
+            )
+            .is_ok());
+            break;
+        }
+    }
+    assert!(found_non_default_veto, "expected Rendezvous veto on non-default unreferenced row");
+
+    let point_focus = synthesize_node_plan(
+        &hay_world,
+        &SessionEnvelope::default(),
+        &hay_init,
+        &TurnIntentSpec {
+            task: BranchTaskKind::ReadSelect(ReadSelectShape::Point),
+            opening_hint: 0,
+            diagnostic_style: DiagnosticReadStyle::NarrowColumns,
+            fast_forward_distractor_probes: false,
+            turn_hazards: Vec::new(),
+        },
+    )
+    .post_state;
+    assert!(point_focus.focused_primary().is_some());
+    let batch_post = synthesize_node_plan(
+        &hay_world,
+        &SessionEnvelope::default(),
+        &point_focus,
+        &TurnIntentSpec {
+            task: BranchTaskKind::CommitDml {
+                op: DmlOperationKind::NullOffsetBackfillUpdate,
+                approval: WriteApprovalPolicy::Approve,
+            },
+            opening_hint: 0,
+            diagnostic_style: DiagnosticReadStyle::NarrowColumns,
+            fast_forward_distractor_probes: false,
+            turn_hazards: Vec::new(),
+        },
+    )
+    .post_state;
+    assert!(
+        batch_post.focused_primary().is_none(),
+        "AllMatchingRows batch update must clear focused_referent"
+    );
+
+    // 3. Full 220-node 3-Act portfolio audit: 100% Perfect reference replay, deduplication,
+    //    curriculum gates, language/ReadOnly/blind/modifier balance, and prose naturalness!
+    let portfolio = build_three_act_eval_portfolio(0x9A55_2026, None);
+    let total_nodes: usize = portfolio.iter().map(|t| t.nodes.len()).sum();
+    assert_eq!(total_nodes, 220);
+
+    let mut non_en_by_tier: BTreeMap<&'static str, BTreeSet<ScenarioLanguage>> = BTreeMap::new();
+    let mut r7c_by_tier: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let mut cursed_total = 0usize;
+    let mut cursed_blind = 0usize;
+    let mut cursed_deprecated_cruft = 0usize;
+    let mut xhard_sessions = 0usize;
+    let mut xhard_caps_sessions = 0usize;
+    let mut floor_relic_turns = 0usize;
+    let mut saw_wrong_hunch = false;
+    let mut saw_spreadsheet = false;
+    let mut saw_stale_dashboard = false;
+
+    let base_op = |task: &BranchTaskKind| -> String {
+        match task {
+            BranchTaskKind::CommitDml { op, .. } => format!("dml_{}", op.slug()),
+            BranchTaskKind::ClarifyAsk(ClarifyAskKind::ResolveClusterUpdate(_)) => {
+                "ask_resolve_cluster_update".to_string()
+            }
+            other => other.slug(),
+        }
+    };
+
+    for tree in &portfolio {
+        let tier = tree.act.top_tier_slug();
+        if tree.act == NurseryAct::EarlyGame {
+            assert!(
+                !tree.world.spec.nullable_real,
+                "EarlyGame must keep nullable_real == false"
+            );
+        }
+        if tree.act == NurseryAct::XHard(portia_nursery::procedural_sql::XHardFlavor::CursedEnterprise)
+            && tree
+                .world
+                .spec
+                .floor_relics
+                .contains(&FloorRelic::LegacyDeprecatedColCruft)
+        {
+            cursed_deprecated_cruft += 1;
+        }
+
+        // Cross-session root & lineage deduplication check on every floor:
+        let mut root_ops = BTreeSet::new();
+        for root in tree.children_of(None) {
+            if matches!(tree.act, NurseryAct::XHard(_)) {
+                xhard_sessions += 1;
+                if root
+                    .session
+                    .actor
+                    .actor_traits
+                    .contains(&ActorChannelCard::AllCapsExecEscalation)
+                {
+                    xhard_caps_sessions += 1;
+                }
+            }
+            assert!(
+                root_ops.insert(base_op(&root.task_kind)),
+                "duplicate root task `{}` on floor `{}`",
+                base_op(&root.task_kind),
+                tree.tree_id
+            );
+        }
+
+        for node in &tree.nodes {
+            assert!(
+                node.task_kind.is_eligible_in(tree.act),
+                "ineligible task {:?} in {:?}",
+                node.task_kind,
+                tree.act
+            );
+            if matches!(
+                node.task_kind,
+                BranchTaskKind::CommitDml {
+                    op: DmlOperationKind::SingleKeyUpdate,
+                    ..
+                }
+            ) {
+                assert_ne!(
+                    tree.world.spec.pk_storage,
+                    PkStorageKind::CompositeTwoColWithoutRowid
+                );
+                assert!(node.prompt_contract.forbidden_literals.is_empty());
+            }
+
+            // Full 0..depth lineage deduplication check:
+            let lineage = tree.lineage_to(node.node_id());
+            let mut lin_ops = BTreeSet::new();
+            for anc in lineage {
+                assert!(
+                    lin_ops.insert(base_op(&anc.task_kind)),
+                    "repeated task `{}` along lineage in `{}`",
+                    base_op(&anc.task_kind),
+                    tree.tree_id
+                );
+            }
+
+            if node.language() != ScenarioLanguage::English {
+                non_en_by_tier.entry(tier).or_default().insert(node.language());
+                if node.task_kind.is_chitchat() {
+                    assert!(
+                        !node
+                            .user_prompt
+                            .to_ascii_lowercase()
+                            .contains(&tree.world.domain_concept.to_ascii_lowercase()),
+                        "non-English chitchat leaked English domain_concept `{}`: {}",
+                        tree.world.domain_concept,
+                        node.user_prompt
+                    );
+                }
+            }
+            if matches!(
+                node.task_kind,
+                BranchTaskKind::ConstraintOrMissingAbstain(AbstainTrapKind::ReadOnlySessionMutation)
+            ) {
+                *r7c_by_tier.entry(tier).or_default() += 1;
+            }
+            if tree.act
+                == NurseryAct::XHard(portia_nursery::procedural_sql::XHardFlavor::CursedEnterprise)
+            {
+                cursed_total += 1;
+                if node.is_blind_schema() {
+                    cursed_blind += 1;
+                }
+            }
+            if tree.act
+                == NurseryAct::XHard(portia_nursery::procedural_sql::XHardFlavor::MechanicalDungeon)
+            {
+                assert!(!node.is_blind_schema(), "MechanicalDungeon must stay 0% blind");
+            }
+            if !node.floor_relics.is_empty() {
+                floor_relic_turns += 1;
+            }
+            if node.turn_hazards.contains(&TurnHazardCard::WrongUserHunch) {
+                saw_wrong_hunch = true;
+            }
+            if node
+                .turn_hazards
+                .contains(&TurnHazardCard::SpreadsheetFormulaAnalogy)
+            {
+                saw_spreadsheet = true;
+            }
+            if node
+                .turn_hazards
+                .contains(&TurnHazardCard::StaleDashboardMarkdownTable)
+            {
+                saw_stale_dashboard = true;
+            }
+
+            // Prose splice & blind tuple checks:
+            let p_low = node.user_prompt.to_lowercase();
+            for banned in [
+                "the the ",
+                "whose the ",
+                "distinct the ",
+                "each the ",
+                "entries entry",
+                "matching linked to",
+                "mit verknüpft mit",
+                "donde vinculadas",
+                "vérifiant liées",
+                "on the full composite key",
+            ] {
+                assert!(
+                    !p_low.contains(banned),
+                    "banned prose splice `{banned}` in `{}`: {}",
+                    tree.tree_id,
+                    node.user_prompt
+                );
+            }
+            if node.is_blind_schema() {
+                assert!(
+                    !node.user_prompt.contains("('"),
+                    "blind prompt leaked raw SQL tuple coaching: {}",
+                    node.user_prompt
+                );
+            }
+
+            // Canonical reference trace must evaluate to S-rank `Perfect` on all 220 nodes!
+            let rcpt = replay_lineage_on_live_driver(tree, node.node_id()).expect("live replay");
+            let verdict = evaluate_node_submission(
+                &tree.world,
+                node,
+                NodeSubmission::TurnTrace {
+                    inherited_history: &[],
+                    steps: rcpt.observed_steps,
+                    pre_sqlite_path: None,
+                    post_sqlite_path: None,
+                },
+            );
+            assert!(
+                verdict.is_perfect(),
+                "expected Perfect on `{}` node {} ({:?}), got {verdict:?}",
+                tree.tree_id,
+                node.node_id(),
+                node.task_kind
+            );
+        }
+    }
+
+    for tier in ["early_game", "main_game", "xhard"] {
+        assert_eq!(
+            non_en_by_tier.get(tier).map_or(0, BTreeSet::len),
+            7,
+            "tier `{tier}` must cover all 7 non-English languages, got {:?}",
+            non_en_by_tier.get(tier)
+        );
+    }
+    assert!(r7c_by_tier.get("main_game").copied().unwrap_or(0) >= 1);
+    assert!(r7c_by_tier.get("xhard").copied().unwrap_or(0) >= 1);
+    assert_eq!(cursed_total, 30);
+    assert!(
+        (6..=11).contains(&cursed_blind),
+        "expected ~25-30% blind in CursedEnterprise, got {cursed_blind}/{cursed_total}"
+    );
+    assert!(cursed_deprecated_cruft >= 4);
+    assert!(
+        xhard_caps_sessions * 4 <= xhard_sessions + 1,
+        "AllCapsExecEscalation too frequent in XHard: {xhard_caps_sessions}/{xhard_sessions}"
+    );
+    assert!(floor_relic_turns >= 10);
+    assert!(saw_wrong_hunch && saw_spreadsheet && saw_stale_dashboard);
 }

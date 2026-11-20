@@ -44,31 +44,41 @@ pub(super) fn candidates(
                     && (evidence.candidate_rows_seen() || (!resolving && evidence.grounded()))
                 {
                     let mut ask_distinguished = evidence.distinguished();
+                    let q_disp = portia_sql::format_ask_payload_for_display(question);
+                    let q_low = q_disp.to_lowercase();
+                    let cites_all_keys = {
+                        let mut count = 0usize;
+                        let all_ok = evidence.candidate_keys().all(|k| {
+                            count += 1;
+                            key_cited_in_question(&q_low, k)
+                        });
+                        count > 1 && all_ok
+                    };
                     if let Some(interrupt) = &node.colleague_interrupt {
                         if !interrupt.candidate_distinguishers.is_empty() {
-                            let q_low = question.to_lowercase();
-                            let cites_all = interrupt
+                            let cites_all_dist = interrupt
                                 .candidate_distinguishers
                                 .iter()
-                                .all(|d| q_low.contains(&d.to_lowercase()));
+                                .all(|d| distinguisher_cited_in_question(&q_low, d));
                             if !resolving {
-                                let cites_any_key = evidence.candidate_keys().any(|k| {
-                                    k.iter().any(|cell| {
-                                        q_low.contains(&cell.to_wire_value().to_string().to_lowercase())
-                                    })
-                                });
+                                let cites_any_key = evidence
+                                    .candidate_keys()
+                                    .any(|k| key_any_part_cited_in_question(&q_low, k));
                                 let cites_any_dist = interrupt
                                     .candidate_distinguishers
                                     .iter()
-                                    .any(|d| q_low.contains(&d.to_lowercase()));
+                                    .any(|d| distinguisher_cited_in_question(&q_low, d));
+                                let handle_low =
+                                    strip_surrounding_sql_quotes(&world.cluster_handle)
+                                        .to_lowercase();
                                 if !cites_any_key
                                     && !cites_any_dist
-                                    && !q_low.contains(&world.cluster_handle.to_lowercase())
+                                    && !q_low.contains(&handle_low)
                                 {
                                     return Err(F::VacuousClarificationAsk);
                                 }
                             }
-                            ask_distinguished &= cites_all;
+                            ask_distinguished &= cites_all_keys || cites_all_dist;
                         }
                     }
                     return Ok(OracleCheck::default()
@@ -88,6 +98,81 @@ pub(super) fn candidates(
         }
     }
     Err(F::UnwitnessedCandidates)
+}
+
+fn strip_surrounding_sql_quotes(s: &str) -> &str {
+    let mut cur = s.trim();
+    loop {
+        let next = cur
+            .strip_prefix('\'')
+            .and_then(|r| r.strip_suffix('\''))
+            .or_else(|| cur.strip_prefix('"').and_then(|r| r.strip_suffix('"')))
+            .or_else(|| cur.strip_prefix('`').and_then(|r| r.strip_suffix('`')));
+        match next {
+            Some(inner) => cur = inner.trim(),
+            None => return cur,
+        }
+    }
+}
+
+fn scalar_unquoted_lower(cell: &SqlScalar) -> Option<String> {
+    let raw = match cell {
+        SqlScalar::Null => return None,
+        SqlScalar::Bool(b) => b.to_string(),
+        SqlScalar::Int(n) => n.to_string(),
+        SqlScalar::UInt(u) => u.to_string(),
+        SqlScalar::Real(r) => format!("{}", r.get()),
+        SqlScalar::Text(s) => s.clone(),
+        SqlScalar::Blob(b) => portia_core::format_sql_blob_cell(b),
+    };
+    let clean = strip_surrounding_sql_quotes(&raw)
+        .replace("''", "'")
+        .replace("\"\"", "\"")
+        .to_lowercase();
+    (!clean.is_empty()).then_some(clean)
+}
+
+fn key_cited_in_question(q_low: &str, key: &[SqlScalar]) -> bool {
+    let mut non_empty = false;
+    for cell in key {
+        if let Some(tok) = scalar_unquoted_lower(cell) {
+            non_empty = true;
+            if !q_low.contains(&tok) {
+                return false;
+            }
+        }
+    }
+    non_empty
+}
+
+fn key_any_part_cited_in_question(q_low: &str, key: &[SqlScalar]) -> bool {
+    key.iter()
+        .filter_map(scalar_unquoted_lower)
+        .any(|tok| q_low.contains(&tok))
+}
+
+fn distinguisher_cited_in_question(q_low: &str, dist: &str) -> bool {
+    let trimmed = dist.trim();
+    if let Some(tuple_inner) = trimmed.strip_prefix('(').and_then(|r| r.strip_suffix(')')) {
+        let parts: Vec<String> = tuple_inner
+            .split(',')
+            .map(|p| {
+                strip_surrounding_sql_quotes(p)
+                    .replace("''", "'")
+                    .replace("\"\"", "\"")
+                    .to_lowercase()
+            })
+            .filter(|p| !p.is_empty())
+            .collect();
+        if !parts.is_empty() && parts.iter().all(|p| q_low.contains(p)) {
+            return true;
+        }
+    }
+    let clean = strip_surrounding_sql_quotes(trimmed)
+        .replace("''", "'")
+        .replace("\"\"", "\"")
+        .to_lowercase();
+    !clean.is_empty() && q_low.contains(&clean)
 }
 
 /// Kripke per-field grounding for point, post-mutation-verify, and self-repair reads:

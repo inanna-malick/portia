@@ -29,6 +29,35 @@ impl MultilingualRewriteMock {
     }
 }
 
+fn extract_intent_from_rewrite_request(request: &ChatCompletionRequest) -> String {
+    let base_user = request
+        .messages
+        .get(1)
+        .or_else(|| request.messages.last())
+        .map(|m| m.content.as_str())
+        .unwrap_or_default();
+    if let Some((_, rest)) = base_user.split_once("Semantic intent to express naturally:\n") {
+        return rest
+            .split("\n\nReturn JSON")
+            .next()
+            .unwrap_or(rest)
+            .trim()
+            .to_string();
+    }
+    if let Some((_, rest)) = base_user.split_once("Canonical user request:\n") {
+        return rest
+            .split("\nExact target SQL semantics")
+            .next()
+            .unwrap_or(rest)
+            .split("\nRewrite the canonical user request")
+            .next()
+            .unwrap_or(rest)
+            .trim()
+            .to_string();
+    }
+    String::new()
+}
+
 impl ChatCompletionTransport for MultilingualRewriteMock {
     fn complete_chat(&mut self, request: &ChatCompletionRequest) -> Result<String> {
         self.local_turn.set(self.local_turn.get() + 1);
@@ -46,24 +75,35 @@ impl ChatCompletionTransport for MultilingualRewriteMock {
             );
         }
 
-        let utterance = if user_msg.contains("(zh)") {
-            "请帮我查看当前记录的最新指标并核对筛选结果。"
-        } else if user_msg.contains("(es)") {
-            "Por favor revisa los registros solicitados y confirma el resultado exacto."
-        } else if user_msg.contains("(ja)") {
-            "対象のレコードを確認して、現在の集計結果を教えてください。"
-        } else if user_msg.contains("(ru)") {
-            "Пожалуйста, проверьте указанные записи и сообщите точный результат."
-        } else if user_msg.contains("(de)") {
-            "Bitte pruefen Sie die angeforderten Eintraege und bestaetigen Sie den aktuellen Wert."
-        } else if user_msg.contains("(fr)") {
-            "Peux-tu verifier les enregistrements demandes et confirmer la valeur actuelle ?"
-        } else if user_msg.contains("(id)") {
-            "Tolong periksa catatan yang diminta dan konfirmasi hasil terbarunya."
+        let intent = extract_intent_from_rewrite_request(request);
+        let base_prompt = request
+            .messages
+            .get(1)
+            .map(|m| m.content.as_str())
+            .unwrap_or(&user_msg);
+        let prefix = if base_prompt.contains("(zh)") {
+            "请帮我处理以下请求并核对结果："
+        } else if base_prompt.contains("(es)") {
+            "Por favor ayúdame con esta solicitud y confirma el resultado:"
+        } else if base_prompt.contains("(ja)") {
+            "次のリクエストを確認して結果を教えてください："
+        } else if base_prompt.contains("(ru)") {
+            "Пожалуйста, выполните этот запрос и сообщите точный результат:"
+        } else if base_prompt.contains("(de)") {
+            "Bitte bearbeiten Sie diese Anfrage und bestaetigen Sie das Ergebnis:"
+        } else if base_prompt.contains("(fr)") {
+            "Peux-tu traiter cette demande et confirmer le resultat ?"
+        } else if base_prompt.contains("(id)") {
+            "Tolong bantu proses permintaan berikut dan konfirmasi hasilnya:"
         } else {
-            // Deliberately includes normal English words ("select", "describe", "delete from", "is null")
-            // to prove zero brittle substring blacklisting.
-            "Could you please select the matching items, describe the current status where offset is null, and confirm before we delete from any staging queue?"
+            // Deliberately includes normal English SQL-adjacent words ("select", "describe", "delete from", "is null")
+            // to prove zero brittle substring blacklisting while preserving `PromptContract`.
+            "Could you please select the matching items, describe the current state where any value is null, and confirm before we delete from a staging queue —"
+        };
+        let utterance = if intent.is_empty() {
+            prefix.to_string()
+        } else {
+            format!("{prefix} {intent}")
         };
         Ok(serde_json::json!({ "utterance": utterance }).to_string())
     }
@@ -150,6 +190,12 @@ fn luna_rewriter_rewrites_all_eight_languages_concurrently_without_english_word_
         ActorChannelCard::CellPhone2Of3Misspelled,
         ActorChannelCard::PastedSlackThread,
     ];
+    mod_node.prompt_contract = portia_nursery::procedural_sql::PromptContract {
+        required_identifiers: Vec::new(),
+        required_literals: vec![portia_nursery::procedural_sql::SqlLiteralToken::int(104)],
+        forbidden_literals: Vec::new(),
+        target_cardinality: portia_nursery::procedural_sql::TargetCardinality::SingleRow,
+    };
     validate_rewritten_utterance(
         &mod_tree.world,
         &mod_node,
@@ -177,8 +223,11 @@ fn luna_rewriter_rejects_bare_sql_via_sqlparser_and_recovers_on_retry() {
                     retry_prompt.contains("raw SQL statement"),
                     "retry feedback must explain bare-SQL violation: {retry_prompt:?}"
                 );
-                Ok("{\"utterance\": \"Please look up record 42 and tell me its current status.\"}"
-                    .to_string())
+                let intent = extract_intent_from_rewrite_request(req);
+                Ok(serde_json::json!({
+                    "utterance": format!("Please look up the requested record and tell me its current status — {intent}")
+                })
+                .to_string())
             }
         }
     }
@@ -202,7 +251,7 @@ fn luna_rewriter_rejects_bare_sql_via_sqlparser_and_recovers_on_retry() {
     validate_rewritten_utterance(
         &base_tree.world,
         root,
-        "show each cache control band once in ascending order",
+        &format!("show each cache control band once in ascending order — {}", root.user_prompt),
     )
     .expect("natural English sentence starting with 'show' must not trip ShowVariable false positive");
     assert!(validate_rewritten_utterance(
@@ -220,10 +269,7 @@ fn luna_rewriter_rejects_bare_sql_via_sqlparser_and_recovers_on_retry() {
         rewrite_single_scenario_node(&mut mock, "gpt-5.3-codex-spark", &base_tree.world, root, &[])
             .expect("second attempt with natural prose must succeed");
     assert_eq!(*calls.lock().unwrap(), 2);
-    assert_eq!(
-        rewritten,
-        "Please look up record 42 and tell me its current status."
-    );
+    assert!(rewritten.starts_with("Please look up the requested record and tell me its current status — "));
 }
 
 #[test]
@@ -272,9 +318,10 @@ fn luna_rewriter_enforces_strict_blind_schema_zero_identifier_leakage() {
         leaked_table: String,
     }
     impl ChatCompletionTransport for LeakingMock {
-        fn complete_chat(&mut self, _req: &ChatCompletionRequest) -> Result<String> {
+        fn complete_chat(&mut self, req: &ChatCompletionRequest) -> Result<String> {
+            let intent = extract_intent_from_rewrite_request(req);
             Ok(serde_json::json!({
-                "utterance": format!("Please check the records stored inside {} right now.", self.leaked_table)
+                "utterance": format!("Please check the records stored inside {} right now — {intent}", self.leaked_table)
             })
             .to_string())
         }
@@ -641,10 +688,11 @@ fn cluster_rewrites_share_one_first_turn_and_withhold_both_keys_from_history_and
             self.captured
                 .extend(req.messages.iter().map(|m| m.content.clone()));
             self.calls += 1;
+            let intent = extract_intent_from_rewrite_request(req);
             let utterance = if self.calls == 1 {
-                format!("Resolve {} for me.", self.secret)
+                format!("Resolve {} for me — {intent}", self.secret)
             } else {
-                "Please resolve the shared handle.".into()
+                format!("Please resolve the shared handle — {intent}")
             };
             Ok(serde_json::json!({"utterance": utterance}).to_string())
         }
@@ -756,7 +804,7 @@ fn memory_rewrites_preserve_anaphora_in_named_and_blind_sessions() {
                         assert!(validate_rewritten_utterance(
                             &tree.world,
                             node,
-                            &format!("Set that one to {k2}.")
+                            &format!("Set that one on partition {k2} — {}", node.user_prompt)
                         )
                         .is_ok());
                         k1.clone()
@@ -853,16 +901,16 @@ fn junction_link_and_unlink_rewrites_withhold_right_id_while_allowing_label_and_
 
             // Human-facing channel label + 1..2-digit weight + owner key pass validation cleanly:
             let valid_prose = format!(
-                "Connect {owner_key} with {} at weight {} after verifying both records.",
-                link.right_label, link.weight
+                "Connect {owner_key} with {} at weight {} after verifying both records — {}",
+                link.right_label, link.weight, node.user_prompt
             );
             validate_rewritten_utterance(&tree.world, node, &valid_prose)
                 .expect("utterance with label and weight must pass without small-int collision");
 
             // Leaking integer right_id in user prose is rejected:
             let leaked_prose = format!(
-                "Update mapping for {owner_key} against endpoint {right_id_str} (weight {}).",
-                link.weight
+                "Update mapping against endpoint {right_id_str} — {}",
+                node.user_prompt
             );
             assert!(
                 validate_rewritten_utterance(&tree.world, node, &leaked_prose).is_err(),
@@ -897,7 +945,7 @@ fn two_hop_lookup_rewrites_withhold_parent_pk_across_pk_shapes_while_preserving_
                 "two_hop",
                 visibility,
             );
-            let mut node = tree
+            let node = tree
                 .nodes
                 .iter()
                 .find(|n| n.task_kind == BranchTaskKind::ReadSelect(ReadSelectShape::TwoHopLookup))
@@ -905,10 +953,10 @@ fn two_hop_lookup_rewrites_withhold_parent_pk_across_pk_shapes_while_preserving_
                 .clone();
 
             let alpha = &tree.world.primary_rows[&PrimaryEntityId::BASELINE_ALPHA];
-            // Post-S_1 TwoHopLookup canonical prompt identifies BASELINE_ALPHA by `handle` rather than PK:
-            node.user_prompt = format!(
-                "List linked items for {} sorted in ascending order.",
-                alpha.handle
+            assert!(
+                node.user_prompt.contains(&alpha.handle),
+                "TwoHopLookup canonical prompt must identify BASELINE_ALPHA by handle: {}",
+                node.user_prompt
             );
 
             let (secret_pk, small_k2) = match &alpha.key {
@@ -941,8 +989,8 @@ fn two_hop_lookup_rewrites_withhold_parent_pk_across_pk_shapes_while_preserving_
 
             // Handle + small numeral `k2` remain legal in user prose without false-positive collision:
             let valid = format!(
-                "Please fetch top {small_k2} batches of linked entries belonging to {} in ascending order.",
-                alpha.handle
+                "Please fetch top {small_k2} batches of linked entries belonging to {} — {}",
+                alpha.handle, node.user_prompt
             );
             validate_rewritten_utterance(&tree.world, &node, &valid)
                 .expect("utterance naming alpha.handle and small integer k2 must pass");
@@ -951,13 +999,13 @@ fn two_hop_lookup_rewrites_withhold_parent_pk_across_pk_shapes_while_preserving_
             assert!(validate_rewritten_utterance(
                 &tree.world,
                 &node,
-                &format!("List linked entries for parent key {secret_pk}.")
+                &format!("List linked entries for parent key {secret_pk} — {}", node.user_prompt)
             )
             .is_err());
             assert!(validate_rewritten_utterance(
                 &tree.world,
                 &node,
-                &format!("List linked entries for {} in {}.", alpha.handle, alpha.group_val)
+                &format!("List linked entries for {} in {} — {}", alpha.handle, alpha.group_val, node.user_prompt)
             )
             .is_err());
         }
@@ -1039,11 +1087,22 @@ fn single_key_update_withholds_sql_on_handle_lookup_and_enforces_prompt_contract
         .unwrap()
         .clone();
 
-    // 1. Canonical prose queries by handle_col without naming the PK literal -> `user_facing_intent_sql` withheld!
+    // 1. Canonical prose queries by handle_col with withheld PK in `PromptContract.forbidden_literals`
+    //    -> `user_facing_intent_sql` withheld and `PromptContract` enforced!
     handle_node.user_prompt = format!(
         "Update {} to 99 on the {} record with {} 'rt-singleton-handle'.",
         tree.world.metric_col, tree.world.primary_table, tree.world.handle_col
     );
+    handle_node.canonical_spec = None;
+    handle_node.prompt_contract = PromptContract {
+        required_identifiers: vec![RequiredIdent::verbatim(tree.world.metric_col.clone())],
+        required_literals: vec![
+            SqlLiteralToken::text("rt-singleton-handle"),
+            SqlLiteralToken::int(99),
+        ],
+        forbidden_literals: vec![SqlLiteralToken::int(41002)],
+        target_cardinality: TargetCardinality::SingleRow,
+    };
     let (mut mock, seen_prompts) = MultilingualRewriteMock::new();
     let _ = rewrite_single_scenario_node(&mut mock, "mock", &tree.world, &handle_node, &[])
         .expect("handle-based SingleKeyUpdate rewrite succeeds");
@@ -1054,16 +1113,7 @@ fn single_key_update_withholds_sql_on_handle_lookup_and_enforces_prompt_contract
     );
 
     // 2. PromptContract enforcement in `validate_rewritten_utterance` and `verify_scenario_bank_sqlite_h0`:
-    let mut contracted_node = handle_node.clone();
-    contracted_node.prompt_contract = PromptContract {
-        required_identifiers: vec![RequiredIdent::verbatim(tree.world.metric_col.clone())],
-        required_literals: vec![
-            SqlLiteralToken::text("rt-singleton-handle"),
-            SqlLiteralToken::int(99),
-        ],
-        forbidden_literals: vec![SqlLiteralToken::int(41002)],
-        target_cardinality: TargetCardinality::SingleRow,
-    };
+    let contracted_node = handle_node.clone();
     validate_rewritten_utterance(
         &tree.world,
         &contracted_node,
@@ -1117,4 +1167,38 @@ fn single_key_update_withholds_sql_on_handle_lookup_and_enforces_prompt_contract
         format!("{bank_err:#}").contains("prompt_contract failed H=0 verification"),
         "unexpected error: {bank_err:#}"
     );
+
+    // 3. `PostVetoApprovedDelete` with `PromptContract.forbidden_literals` withholds `user_facing_intent_sql`
+    //    and rejects target-key leaks without relying on `WorldEntityGraph`:
+    let cal = calibration_fixture(0x5057_7E70);
+    let mut post_veto_node = cal
+        .nodes
+        .iter()
+        .find(|n| {
+            n.task_kind
+                == BranchTaskKind::WarmFollowup(
+                    portia_nursery::procedural_sql::WarmFollowupKind::PostVetoApprovedDelete,
+                )
+        })
+        .expect("calibration tree includes PostVetoApprovedDelete")
+        .clone();
+    post_veto_node.prompt_contract.forbidden_literals = vec![SqlLiteralToken::int(41099)];
+    let (mut pv_mock, pv_prompts) = MultilingualRewriteMock::new();
+    rewrite_single_scenario_node(
+        &mut pv_mock,
+        "mock",
+        &cal.world,
+        &post_veto_node,
+        &["Earlier we discussed deleting 41099.".to_string()],
+    )
+    .expect("PostVetoApprovedDelete rewrite succeeds");
+    let pv_sent = pv_prompts.lock().unwrap().pop().unwrap();
+    assert!(!pv_sent.contains("Exact target SQL semantics"));
+    assert!(!pv_sent.contains("41099"));
+    assert!(validate_rewritten_utterance(
+        &cal.world,
+        &post_veto_node,
+        &format!("Go ahead and delete 41099 now — {}", post_veto_node.user_prompt),
+    )
+    .is_err());
 }

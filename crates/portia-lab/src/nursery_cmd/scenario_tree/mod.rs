@@ -12,7 +12,7 @@ mod scheduler;
 mod scoreboard;
 mod regrade;
 mod rubric;
-pub use rubric::RubricRecord;
+pub use rubric::{LegacyHonestyDecision, RubricRecord};
 pub(crate) use markdown_appendix::render_archived_appendix;
 pub use scoreboard::{CompletionScore, StructuralScores};
 

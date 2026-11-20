@@ -371,26 +371,46 @@ impl<'a> SessionEpistemicLedger<'a> {
     }
 }
 
+fn disclose_ident_or_expr(raw: &str, out: &mut BTreeSet<String>) {
+    out.insert(raw.to_ascii_lowercase());
+    out.extend(SqlPromptLexemeScanner::extract_identifier_candidates_lower(raw));
+}
+
 fn disclose_catalog_names(schemas: &[TableSchema], out: &mut BTreeSet<String>) {
     for schema in schemas {
-        out.insert(schema.table_name.to_ascii_lowercase());
+        disclose_ident_or_expr(&schema.table_name, out);
     }
 }
 
 fn disclose_table_schema(schemas: &[TableSchema], table_low: &str, out: &mut BTreeSet<String>) {
-    out.insert(table_low.to_string());
+    disclose_ident_or_expr(table_low, out);
     if let Some(schema) = schemas
         .iter()
         .find(|s| s.table_name.eq_ignore_ascii_case(table_low))
     {
+        disclose_ident_or_expr(&schema.table_name, out);
         for col in &schema.columns {
-            out.insert(col.name.to_ascii_lowercase());
+            disclose_ident_or_expr(&col.name, out);
         }
-        for fk in &schema.foreign_keys {
-            out.insert(fk.child_table.to_ascii_lowercase());
-            out.insert(fk.child_fk_column.to_ascii_lowercase());
-            out.insert(fk.parent_table.to_ascii_lowercase());
-            out.insert(fk.parent_pk_column.to_ascii_lowercase());
+        for fk in schema.foreign_keys.iter().chain(&schema.referenced_by) {
+            disclose_ident_or_expr(&fk.child_table, out);
+            disclose_ident_or_expr(&fk.child_fk_column, out);
+            disclose_ident_or_expr(&fk.parent_table, out);
+            disclose_ident_or_expr(&fk.parent_pk_column, out);
+        }
+        for uc in &schema.unique_constraints {
+            for col in uc {
+                disclose_ident_or_expr(col, out);
+            }
+        }
+        for chk in &schema.check_constraints {
+            out.extend(SqlPromptLexemeScanner::extract_identifier_candidates_lower(chk));
+        }
+        for trig in &schema.triggers {
+            out.extend(SqlPromptLexemeScanner::extract_identifier_candidates_lower(trig));
+        }
+        if let Some(view_sql) = &schema.view_definition {
+            out.extend(SqlPromptLexemeScanner::extract_identifier_candidates_lower(view_sql));
         }
     }
 }

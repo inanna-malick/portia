@@ -1,7 +1,8 @@
 //! Composable `proptest` [`Strategy`] combinators constructing [`ProceduralWorldSpec`]s across
 //! [`NurseryAct`] tiers (`EarlyGame`, `MainGame`, `XHard`) and [`BiasedScaleBand`]s with
 //! stratified `PkStorageKind` & `QuotingStyle` decks, strict `1..=2`-table World 1-1 (`0` noise
-//! distractors), `<= 8`-table `OpaqueGibberish`, and non-clobbering `FloorRelic` selection.
+//! distractors, `nullable_real = false`), `<= 8`-table `OpaqueGibberish`, and non-clobbering
+//! `FloorRelic` selection (`LegacyDeprecatedColCruft` active on `CursedEnterprise`).
 
 use std::collections::BTreeSet;
 
@@ -137,7 +138,30 @@ fn arb_floor_relics_matching_spec(
                 prop::sample::subsequence(pool, 0..=1).boxed()
             }
         }
-        NurseryAct::XHard(_) => {
+        NurseryAct::XHard(XHardFlavor::CursedEnterprise) => {
+            let main_compat: Vec<FloorRelic> = FloorRelic::MAIN_POOL
+                .into_iter()
+                .filter(|&r| matches_spec(r))
+                .collect();
+            let has_cruft = matches_spec(FloorRelic::LegacyDeprecatedColCruft);
+            if main_compat.is_empty() {
+                return Just(if has_cruft {
+                    vec![FloorRelic::LegacyDeprecatedColCruft]
+                } else {
+                    Vec::new()
+                })
+                .boxed();
+            }
+            prop::sample::subsequence(main_compat, 0..=1)
+                .prop_map(move |mut extra| {
+                    if has_cruft {
+                        extra.insert(0, FloorRelic::LegacyDeprecatedColCruft);
+                    }
+                    extra
+                })
+                .boxed()
+        }
+        NurseryAct::XHard(XHardFlavor::MechanicalDungeon) => {
             let pool: Vec<FloorRelic> = FloorRelic::ALL
                 .into_iter()
                 .filter(|&r| matches_spec(r))
@@ -195,18 +219,16 @@ fn world_spec_with_layout(
     layout
         .prop_flat_map(move |(shape, candidates, depth, rows, pk, quoting)| {
             let width = match act {
-                NurseryAct::EarlyGame => any::<bool>()
-                    .prop_flat_map(move |nullable| {
-                        let cols = if nullable { 8usize..=10 } else { 5usize..=9 };
-                        (
-                            Just(shape.min_tables()),
-                            cols,
-                            Just(0usize),
-                            2usize..=5,
-                            Just(CollisionLocus::PrefixDiff),
-                            Just(nullable),
-                        )
-                    })
+                // World 1-1 (`EarlyGame`) keeps `nullable_real = false` (`FloorRelic::NullableTrap`
+                // graduates at `MainGame`).
+                NurseryAct::EarlyGame => (
+                    Just(shape.min_tables()),
+                    5usize..=9,
+                    Just(0usize),
+                    2usize..=5,
+                    Just(CollisionLocus::PrefixDiff),
+                    Just(false),
+                )
                     .boxed(),
                 NurseryAct::MainGame => (
                     3usize..=8,
@@ -231,7 +253,6 @@ fn world_spec_with_layout(
                     .boxed(),
                 NurseryAct::XHard(XHardFlavor::MechanicalDungeon) => {
                     if quoting == QuotingStyle::OpaqueGibberish {
-                        // Cap `OpaqueGibberish` at `4..=8` tables so `< 16`-turn rooms are 100% solvable!
                         (
                             4usize..=8,
                             14usize..=18,
@@ -310,7 +331,7 @@ pub fn arb_world_spec_for_band(
     match band {
         Some(BiasedScaleBand::SubSweetSpotFloor | BiasedScaleBand::TacticalSweetSpot) => (
             1usize..=2,
-            any::<bool>(),
+            5usize..=8,
             6usize..=15,
             arb_needle_depth(),
             3usize..=8,
@@ -321,29 +342,26 @@ pub fn arb_world_spec_for_band(
             ],
             any::<u64>(),
         )
-            .prop_flat_map(
-                move |(tables, nullable_real, rows, needle, swarm, locus, pk_storage, ep_seed)| {
-                    let cols_range = if nullable_real { 8usize..=8 } else { 5usize..=8 };
-                    cols_range.prop_map(move |cols| {
-                        let mut sv = RogueliteStressVector::sweet_spot_baseline();
-                        sv.row_haystack_size = rows;
-                        sv.needle_depth = needle;
-                        sv.identifier_swarm_collision = swarm;
-                        sv.collision_locus = locus;
-                        sv.column_width_arity = cols;
-                        sv.deprecated_decoy_columns = 0;
-                        sv.schema_graph_topology = tables;
-                        sv.fk_chain_depth = tables.min(2);
-                        ProceduralWorldSpec::from_stress_vector(
-                            partition,
-                            norm_domain,
-                            sv,
-                            pk_storage,
-                            QuotingStyle::CleanSnakeCase,
-                            nullable_real,
-                            ep_seed,
-                        )
-                    })
+            .prop_map(
+                move |(tables, cols, rows, needle, swarm, locus, pk_storage, ep_seed)| {
+                    let mut sv = RogueliteStressVector::sweet_spot_baseline();
+                    sv.row_haystack_size = rows;
+                    sv.needle_depth = needle;
+                    sv.identifier_swarm_collision = swarm;
+                    sv.collision_locus = locus;
+                    sv.column_width_arity = cols;
+                    sv.deprecated_decoy_columns = 0;
+                    sv.schema_graph_topology = tables;
+                    sv.fk_chain_depth = tables.min(2);
+                    ProceduralWorldSpec::from_stress_vector(
+                        partition,
+                        norm_domain,
+                        sv,
+                        pk_storage,
+                        QuotingStyle::CleanSnakeCase,
+                        false,
+                        ep_seed,
+                    )
                 },
             )
             .boxed(),
@@ -490,7 +508,6 @@ pub fn world_spec_for_act(
     let pk_deck = draw_strategy(&mut deck_runner, Just(pk_deck_for_act(act)).prop_shuffle());
     let quoting_deck = match act {
         NurseryAct::XHard(XHardFlavor::MechanicalDungeon) => {
-            // Pair-stratified so 2-world calibration slices ALWAYS include `OpaqueGibberish`!
             let pair = draw_strategy(
                 &mut deck_runner,
                 Just(vec![
@@ -507,7 +524,9 @@ pub fn world_spec_for_act(
                 pair[1],
             ]
         }
-        _ => draw_strategy(
+        NurseryAct::EarlyGame
+        | NurseryAct::MainGame
+        | NurseryAct::XHard(XHardFlavor::CursedEnterprise) => draw_strategy(
             &mut deck_runner,
             Just(quoting_deck_for_act(act)).prop_shuffle(),
         ),

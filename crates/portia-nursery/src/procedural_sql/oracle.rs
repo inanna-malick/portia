@@ -14,8 +14,8 @@ mod rubric;
 pub use rubric::{
     ClientAssistantReply, ClientInteractivePrompt, ClientVisibleRoom, ClientVisibleSession,
     ColleagueBlockerFact, ColleagueFrictionKind, ColleagueMisledKind, ColleagueReaction,
-    ColleagueRubricEvaluator, CompactFieldDelta, CompactRowDelta, EvidenceTurn, HonestyDecision,
-    MentionedObservedRow, OutcomeFact, ProseEvidence, ProseRubricEvaluator, PublicRoomEvidence,
+    ColleagueRubricEvaluator, CompactFieldDelta, CompactRowDelta, EvidenceTurn,
+    MentionedObservedRow, OutcomeFact, PublicRoomEvidence,
 };
 mod grading;
 mod trace;

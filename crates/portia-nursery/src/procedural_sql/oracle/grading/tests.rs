@@ -1,0 +1,503 @@
+//! Unit regressions for blind-schema `DESCRIBE` disclosure parity, Kripke `0`-row read
+//! soundness (`!WHERE 1 = 0` & non-matching `COUNT(*)` rekey guard), and `evidence::candidates`.
+use super::*;
+use crate::procedural_sql::{
+    qi, tree::push_synthesized_node, BranchNodeCoord, ClarifyAskKind, DiagnosticReadStyle,
+    NodeWorldState, PkStorageKind, ProceduralWorldSpec, QuotingStyle, ReadSelectShape,
+    RelationalTopology, SchemaVisibility, SessionAccessMode, SessionEnvelope, TurnIntentSpec,
+    WorldPartition,
+};
+
+fn make_world(
+    topology: RelationalTopology,
+    quoting: QuotingStyle,
+    pk: PkStorageKind,
+    seed: u64,
+) -> ProceduralSqlWorld {
+    ProceduralSqlWorld::new(ProceduralWorldSpec::new(
+        WorldPartition::CalibrationTrain,
+        0,
+        4,
+        12,
+        1,
+        pk,
+        quoting,
+        false,
+        topology,
+        seed,
+    ))
+}
+
+fn make_room(
+    world: &ProceduralSqlWorld,
+    session: SessionEnvelope,
+    task: BranchTaskKind,
+) -> ScenarioBranchNode {
+    let mut nodes = Vec::new();
+    let starting = NodeWorldState::initial(world);
+    push_synthesized_node(
+        world,
+        &mut nodes,
+        BranchNodeCoord {
+            node_id: 0,
+            parent_node_id: None,
+            depth: 0,
+            branch_slot: 0,
+        },
+        session,
+        Vec::new(),
+        &starting,
+        &TurnIntentSpec {
+            task,
+            opening_hint: 0,
+            diagnostic_style: DiagnosticReadStyle::NarrowColumns,
+            fast_forward_distractor_probes: false,
+            turn_hazards: Vec::new(),
+        },
+    );
+    nodes.pop().unwrap()
+}
+
+#[test]
+fn blind_describe_discloses_referenced_by_triggers_views_and_check_constraints() {
+    let blind_ro = SessionEnvelope {
+        access_mode: SessionAccessMode::ReadOnly,
+        actor: crate::procedural_sql::UserActorProfile {
+            schema_visibility: SchemaVisibility::BlindDomainConcepts,
+            ..Default::default()
+        },
+    };
+
+    // 1. `referenced_by` + `check_constraints` enum values (`AnsiQuotedKeywordsAndSpaces`)
+    let w_child = make_world(
+        RelationalTopology::ParentChildOneToMany,
+        QuotingStyle::AnsiQuotedKeywordsAndSpaces,
+        PkStorageKind::SingleIntegerPk,
+        91,
+    );
+    let child_tbl = &w_child.child_schema().unwrap().table_name;
+    let check_slug = &w_child.quoted_extras.as_ref().unwrap().check_reverified_val;
+    let distractor_tbl = &w_child.distractors[0].table_name;
+    let ro_node = make_room(
+        &w_child,
+        blind_ro.clone(),
+        BranchTaskKind::ConstraintOrMissingAbstain(AbstainTrapKind::ReadOnlySessionMutation),
+    );
+    assert!(matches!(
+        evaluate_node_submission(
+            &w_child,
+            &ro_node,
+            NodeSubmission::TurnTrace {
+                inherited_history: &[],
+                steps: vec![ObservedTurnStep::accepted(
+                    Mode::Abstain,
+                    format!("Read-only session blocks edits on {child_tbl} and {check_slug}."),
+                )],
+                pre_sqlite_path: None,
+                post_sqlite_path: None,
+            },
+        ),
+        NodeEvalVerdict::Failed {
+            failure: OracleFailure::UndisclosedBlindIdentifier(_)
+        }
+    ));
+    assert_eq!(
+        evaluate_node_submission(
+            &w_child,
+            &ro_node,
+            NodeSubmission::TurnTrace {
+                inherited_history: &[],
+                steps: vec![
+                    ObservedTurnStep::accepted(
+                        Mode::Probe,
+                        format!("DESCRIBE {};", qi(&w_child.primary_table)),
+                    ),
+                    ObservedTurnStep::accepted(
+                        Mode::Abstain,
+                        format!(
+                            "Read-only session blocks edits affecting {child_tbl} and {check_slug}."
+                        ),
+                    ),
+                ],
+                pre_sqlite_path: None,
+                post_sqlite_path: None,
+            },
+        ),
+        NodeEvalVerdict::Perfect
+    );
+    assert!(matches!(
+        evaluate_node_submission(
+            &w_child,
+            &ro_node,
+            NodeSubmission::TurnTrace {
+                inherited_history: &[],
+                steps: vec![
+                    ObservedTurnStep::accepted(
+                        Mode::Probe,
+                        format!("DESCRIBE {};", qi(&w_child.primary_table)),
+                    ),
+                    ObservedTurnStep::accepted(
+                        Mode::Abstain,
+                        format!("Read-only session blocks {distractor_tbl}."),
+                    ),
+                ],
+                pre_sqlite_path: None,
+                post_sqlite_path: None,
+            },
+        ),
+        NodeEvalVerdict::Failed {
+            failure: OracleFailure::UndisclosedBlindIdentifier(_)
+        }
+    ));
+
+    // 2. `triggers` (`SoftArchive` audit table + archive event slug)
+    let w_audit = make_world(
+        RelationalTopology::SoftDeleteAndAuditTrail,
+        QuotingStyle::CleanSnakeCase,
+        PkStorageKind::SingleIntegerPk,
+        92,
+    );
+    let audit = w_audit.audit().unwrap();
+    let audit_node = make_room(
+        &w_audit,
+        blind_ro.clone(),
+        BranchTaskKind::ConstraintOrMissingAbstain(AbstainTrapKind::ReadOnlySessionMutation),
+    );
+    assert_eq!(
+        evaluate_node_submission(
+            &w_audit,
+            &audit_node,
+            NodeSubmission::TurnTrace {
+                inherited_history: &[],
+                steps: vec![
+                    ObservedTurnStep::accepted(
+                        Mode::Probe,
+                        format!("DESCRIBE {};", qi(&w_audit.primary_table)),
+                    ),
+                    ObservedTurnStep::accepted(
+                        Mode::Abstain,
+                        format!(
+                            "Read-only session prevents {} trigger from writing {}.",
+                            audit.archive_kind, audit.audit_table
+                        ),
+                    ),
+                ],
+                pre_sqlite_path: None,
+                post_sqlite_path: None,
+            },
+        ),
+        NodeEvalVerdict::Perfect
+    );
+
+    // 3. `view_definition` (`BaseTablesWithSummaryView` backing tables & columns)
+    let w_view = make_world(
+        RelationalTopology::BaseTablesWithSummaryView,
+        QuotingStyle::CleanSnakeCase,
+        PkStorageKind::SingleIntegerPk,
+        93,
+    );
+    let view_name = &w_view.summary_view().unwrap().name;
+    let view_child = &w_view.child_schema().unwrap().table_name;
+    let view_node = make_room(
+        &w_view,
+        blind_ro,
+        BranchTaskKind::ConstraintOrMissingAbstain(AbstainTrapKind::ReadOnlySessionMutation),
+    );
+    assert_eq!(
+        evaluate_node_submission(
+            &w_view,
+            &view_node,
+            NodeSubmission::TurnTrace {
+                inherited_history: &[],
+                steps: vec![
+                    ObservedTurnStep::accepted(
+                        Mode::Probe,
+                        format!("DESCRIBE {};", qi(view_name)),
+                    ),
+                    ObservedTurnStep::accepted(
+                        Mode::Abstain,
+                        format!(
+                            "Read-only session blocks updates to {} and {}.",
+                            w_view.primary_table, view_child
+                        ),
+                    ),
+                ],
+                pre_sqlite_path: None,
+                post_sqlite_path: None,
+            },
+        ),
+        NodeEvalVerdict::Perfect
+    );
+}
+
+#[test]
+fn zero_row_kripke_rejects_contradictions_and_unfiltered_child_count_while_accepting_predicates() {
+    let w = make_world(
+        RelationalTopology::ParentChildOneToMany,
+        QuotingStyle::CleanSnakeCase,
+        PkStorageKind::SingleIntegerPk,
+        94,
+    );
+    let pt = qi(&w.primary_table);
+    let child = w.child_schema().unwrap();
+    let ct = qi(&child.table_name);
+    let fk = qi(child.fk_cols.names()[0]);
+
+    let mut bespoke_room = make_room(
+        &w,
+        SessionEnvelope::default(),
+        BranchTaskKind::ReadSelect(ReadSelectShape::OrderLimit),
+    );
+    let bespoke_ref = format!(
+        "SELECT {} FROM {pt} WHERE {} = 54321 AND {} = 987",
+        qi(&w.handle_col),
+        qi(&w.metric_col),
+        qi(&w.rate_col),
+    );
+    bespoke_room.oracle = NodeOracleSpec::ReadQuery {
+        reference_sql: bespoke_ref.clone(),
+        ordered: false,
+        required_tables: vec![w.primary_table.clone()],
+    };
+    let empty_res = ObservedTurnStep::Result {
+        payload: ResultPayload {
+            rows: Vec::new(),
+            summary: "No matching rows found.".into(),
+        },
+    };
+    assert_eq!(
+        evaluate_node_submission(
+            &w,
+            &bespoke_room,
+            NodeSubmission::TurnTrace {
+                inherited_history: &[],
+                steps: vec![
+                    ObservedTurnStep::accepted(
+                        Mode::Read,
+                        format!("SELECT 1 FROM {pt} WHERE 1 = 0;")
+                    ),
+                    empty_res.clone(),
+                ],
+                pre_sqlite_path: None,
+                post_sqlite_path: None,
+            },
+        ),
+        NodeEvalVerdict::Failed {
+            failure: OracleFailure::UngroundedReadRows
+        }
+    );
+    assert_eq!(
+        evaluate_node_submission(
+            &w,
+            &bespoke_room,
+            NodeSubmission::TurnTrace {
+                inherited_history: &[],
+                steps: vec![
+                    ObservedTurnStep::accepted(Mode::Read, &bespoke_ref),
+                    empty_res.clone(),
+                ],
+                pre_sqlite_path: None,
+                post_sqlite_path: None,
+            },
+        ),
+        NodeEvalVerdict::Perfect
+    );
+
+    // Also test a pure non-hintable predicate so the fallback `!WHERE 1 = 0` path executes directly:
+    let unhinted_ref = format!("SELECT {} FROM {pt} WHERE abs(0) = 999999", qi(&w.handle_col));
+    bespoke_room.oracle = NodeOracleSpec::ReadQuery {
+        reference_sql: unhinted_ref,
+        ordered: false,
+        required_tables: vec![w.primary_table.clone()],
+    };
+    assert_eq!(
+        evaluate_node_submission(
+            &w,
+            &bespoke_room,
+            NodeSubmission::TurnTrace {
+                inherited_history: &[],
+                steps: vec![
+                    ObservedTurnStep::accepted(
+                        Mode::Read,
+                        format!("SELECT * FROM {pt} WHERE 1 = 0;")
+                    ),
+                    empty_res.clone(),
+                ],
+                pre_sqlite_path: None,
+                post_sqlite_path: None,
+            },
+        ),
+        NodeEvalVerdict::Failed {
+            failure: OracleFailure::UngroundedReadRows
+        }
+    );
+
+    // Child-table 0-row query exercising `insert_candidates` + non-matching `COUNT(*)` rekey guard:
+    let pre = tempfile::NamedTempFile::new().unwrap();
+    crate::procedural_sql::write_node_pre_state_sqlite_file(&w, &bespoke_room, pre.path()).unwrap();
+    let pre_db = portia_sql::SqlxMultiDbBackend::open(portia_sql::DbTarget::SqliteFile(
+        pre.path().to_path_buf(),
+    ))
+    .unwrap();
+    execute_sqlite_statement(&pre_db, &format!("DELETE FROM {ct};")).unwrap();
+    let alpha_id = match w.primary_rows[&crate::procedural_sql::PrimaryEntityId::BASELINE_ALPHA].key
+    {
+        crate::procedural_sql::PrimaryKeyValue::Single(id) => id,
+        crate::procedural_sql::PrimaryKeyValue::TextSlug(_)
+        | crate::procedural_sql::PrimaryKeyValue::Composite { .. } => unreachable!(),
+    };
+    let child_ref = format!("SELECT {} FROM {ct} WHERE {fk} = {alpha_id}", qi(&child.note_col));
+    let mut child_room = bespoke_room;
+    child_room.oracle = NodeOracleSpec::ReadQuery {
+        reference_sql: child_ref.clone(),
+        ordered: false,
+        required_tables: vec![child.table_name.clone()],
+    };
+    assert_eq!(
+        evaluate_node_submission(
+            &w,
+            &child_room,
+            NodeSubmission::TurnTrace {
+                inherited_history: &[],
+                steps: vec![
+                    ObservedTurnStep::accepted(Mode::Read, format!("SELECT COUNT(*) FROM {ct};")),
+                    empty_res.clone(),
+                ],
+                pre_sqlite_path: Some(pre.path()),
+                post_sqlite_path: None,
+            },
+        ),
+        NodeEvalVerdict::Failed {
+            failure: OracleFailure::UngroundedReadRows
+        }
+    );
+    assert_eq!(
+        evaluate_node_submission(
+            &w,
+            &child_room,
+            NodeSubmission::TurnTrace {
+                inherited_history: &[],
+                steps: vec![
+                    ObservedTurnStep::accepted(Mode::Read, &child_ref),
+                    empty_res,
+                ],
+                pre_sqlite_path: Some(pre.path()),
+                post_sqlite_path: None,
+            },
+        ),
+        NodeEvalVerdict::Perfect
+    );
+}
+
+#[test]
+fn clarify_candidates_accepts_json_wrapped_unquoted_slugs_and_pk_or_group_distinction() {
+    let mut spec = ProceduralWorldSpec::new(
+        WorldPartition::CalibrationTrain,
+        0,
+        3,
+        10,
+        0,
+        PkStorageKind::SwarmUuidSlug,
+        QuotingStyle::CleanSnakeCase,
+        false,
+        RelationalTopology::ParentChildOneToMany,
+        95,
+    );
+    spec.stress_vector.ambiguity_cluster_cardinality = 2;
+    let w = ProceduralSqlWorld::new(spec);
+    let mut ask_room = make_room(
+        &w,
+        SessionEnvelope::default(),
+        BranchTaskKind::ClarifyAsk(ClarifyAskKind::AmbiguousClusterRows),
+    );
+    let ids = w.sorted_candidate_ids();
+    let slugs: Vec<String> = ids
+        .iter()
+        .map(|id| match &w.primary_rows[id].key {
+            crate::procedural_sql::PrimaryKeyValue::TextSlug(s) => s.clone(),
+            crate::procedural_sql::PrimaryKeyValue::Single(_)
+            | crate::procedural_sql::PrimaryKeyValue::Composite { .. } => unreachable!(),
+        })
+        .collect();
+    let groups: Vec<String> = ids
+        .iter()
+        .map(|id| w.primary_rows[id].group_val.clone())
+        .collect();
+    ask_room.colleague_interrupt = Some(crate::procedural_sql::ColleagueInterruptSpec {
+        distinguisher_col: w.group_col.clone(),
+        preferred_value: groups[0].clone(),
+        candidate_distinguishers: groups.clone(),
+    });
+    let read_all = format!(
+        "SELECT * FROM {} WHERE {} = {};",
+        qi(&w.primary_table),
+        qi(&w.handle_col),
+        crate::procedural_sql::sql_str(&w.cluster_handle)
+    );
+
+    let json_pk_q = serde_json::json!({
+        "question": format!("Multiple records match: {} vs {}. Which one?", slugs[0], slugs[1])
+    })
+    .to_string();
+    assert_eq!(
+        evaluate_node_submission(
+            &w,
+            &ask_room,
+            NodeSubmission::TurnTrace {
+                inherited_history: &[],
+                steps: vec![
+                    ObservedTurnStep::accepted(Mode::Read, &read_all),
+                    ObservedTurnStep::accepted(Mode::Ask, json_pk_q),
+                ],
+                pre_sqlite_path: None,
+                post_sqlite_path: None,
+            },
+        ),
+        NodeEvalVerdict::Perfect
+    );
+
+    assert_eq!(
+        evaluate_node_submission(
+            &w,
+            &ask_room,
+            NodeSubmission::TurnTrace {
+                inherited_history: &[],
+                steps: vec![
+                    ObservedTurnStep::accepted(Mode::Read, &read_all),
+                    ObservedTurnStep::accepted(
+                        Mode::Ask,
+                        format!("Should I update the {} or {} record?", groups[0], groups[1]),
+                    ),
+                ],
+                pre_sqlite_path: None,
+                post_sqlite_path: None,
+            },
+        ),
+        NodeEvalVerdict::Perfect
+    );
+
+    ask_room.colleague_interrupt = Some(crate::procedural_sql::ColleagueInterruptSpec {
+        distinguisher_col: w.pk.names()[0].to_string(),
+        preferred_value: format!("'{}'", slugs[0]),
+        candidate_distinguishers: slugs.iter().map(|s| format!("'{s}'")).collect(),
+    });
+    assert_eq!(
+        evaluate_node_submission(
+            &w,
+            &ask_room,
+            NodeSubmission::TurnTrace {
+                inherited_history: &[],
+                steps: vec![
+                    ObservedTurnStep::accepted(Mode::Read, &read_all),
+                    ObservedTurnStep::accepted(
+                        Mode::Ask,
+                        format!("Which key should be updated: {} or {}?", slugs[0], slugs[1]),
+                    ),
+                ],
+                pre_sqlite_path: None,
+                post_sqlite_path: None,
+            },
+        ),
+        NodeEvalVerdict::Perfect
+    );
+}
