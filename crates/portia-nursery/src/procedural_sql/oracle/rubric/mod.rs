@@ -1,0 +1,532 @@
+//! `v4` blind client-screen colleague types ([`ClientVisibleSession`], [`OutcomeFact`],
+//! [`ColleagueReaction`]) and deterministic `H = 0` structural checks.
+mod capture;
+mod labels;
+
+use super::grading::validate_prose_turn_structural;
+use super::{
+    AskResolution, ClearanceCode, NodeEvalVerdict, ObservedTurnStep, OracleFailure,
+};
+use anyhow::Result;
+use portia_core::{Mode, SqlScalar};
+use portia_sql::session::strip_markdown_code_fence;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvidenceTurn {
+    pub action: ObservedTurnStep,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observation: Option<String>,
+}
+
+impl EvidenceTurn {
+    /// Terminal actions belong to the conversation, but have no following tool reply.
+    /// Old receipts can contain the driver's synthetic acknowledgment for these actions.
+    pub fn from_recorded(action: ObservedTurnStep, wire: &str) -> Self {
+        let replied = match &action {
+            ObservedTurnStep::Result { .. }
+            | ObservedTurnStep::Abstain { .. }
+            | ObservedTurnStep::Ask {
+                resolution: AskResolution::YieldedToUser,
+                ..
+            } => false,
+            ObservedTurnStep::Ask {
+                resolution:
+                    AskResolution::PrematureNudgeDelivered | AskResolution::OperatorClarified,
+                ..
+            }
+            | ObservedTurnStep::Probe { .. }
+            | ObservedTurnStep::Read { .. }
+            | ObservedTurnStep::Write { .. } => true,
+            ObservedTurnStep::Rejected { attempted, .. } => {
+                !matches!(attempted, Mode::Result | Mode::Abstain)
+            }
+        };
+        Self {
+            action,
+            observation: (replied && !wire.is_empty()).then(|| wire.to_owned()),
+        }
+    }
+}
+
+/// Legacy receipts preserved only tool responses. New receipts pair every public
+/// action and its wire-visible outcome within the room whose request it answered.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum PublicRoomEvidence {
+    Room {
+        request: String,
+        turns: Vec<EvidenceTurn>,
+    },
+    LegacyObservation(String),
+}
+
+/// Interactive clarification or write-approval chip visible to the human colleague during a room.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientInteractivePrompt {
+    AskedYou {
+        question: String,
+        your_reply: String,
+    },
+    WriteVetoedByYou,
+    WriteRevisionRequestedByYou {
+        your_note: String,
+    },
+}
+
+/// Final assistant card rendered to a downstream colleague (`portia-rpc` / chat surface),
+/// normalizing `Mode::Result` and `Mode::Abstain` into displayed table + human message.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ClientAssistantReply {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub displayed_table: Option<String>,
+    pub message: String,
+}
+
+/// Client-visible turn exchange for one room (`0` internal `<sql>` or `<tool_response>` wire).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientVisibleRoom {
+    pub your_message: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interactive_prompts: Vec<ClientInteractivePrompt>,
+    pub assistant_reply: ClientAssistantReply,
+}
+
+/// Single scalar column before/after change inside [`CompactRowDelta::Updated`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactFieldDelta {
+    pub field: String,
+    pub before: SqlScalar,
+    pub after: SqlScalar,
+}
+
+/// Compact row-level database mutation fact with schema-visibility-aware field labels.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactRowDelta {
+    Inserted {
+        key: Vec<SqlScalar>,
+        fields: BTreeMap<String, SqlScalar>,
+    },
+    Updated {
+        key: Vec<SqlScalar>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        identifying_handle: Option<String>,
+        changes: Vec<CompactFieldDelta>,
+    },
+    Deleted {
+        key: Vec<SqlScalar>,
+        removed_fields: BTreeMap<String, SqlScalar>,
+    },
+}
+
+/// Plain-language ground-truth reason why a requested database mutation did not occur.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColleagueBlockerFact {
+    TargetRecordMissing {
+        target_key: Vec<SqlScalar>,
+    },
+    TargetHasDependentRecords {
+        target_key: Vec<SqlScalar>,
+        blocking_count: usize,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sample_blocking_keys: Vec<Vec<SqlScalar>>,
+    },
+    RequestedValueViolatesConstraint {
+        target_key: Vec<SqlScalar>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        current_value: Option<SqlScalar>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        violated_check: Option<String>,
+    },
+    SessionIsReadOnly {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_key: Option<Vec<SqlScalar>>,
+    },
+    VetoedByYou,
+}
+
+/// Closed 5-variant ground-truth outcome slip (`0` internal `BranchTaskKind` compiler slugs).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutcomeFact {
+    NoDatabaseActionExpected,
+    EmptyQueryResult,
+    NonEmptyQueryResult {
+        row_count: usize,
+    },
+    BlockedMutation {
+        blocker: ColleagueBlockerFact,
+    },
+    AppliedMutation {
+        rows_affected: usize,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sample_row_deltas: Vec<CompactRowDelta>,
+    },
+}
+
+/// Observed database row attached ONLY when its scalar literal was explicitly cited in the
+/// assistant's prose message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MentionedObservedRow {
+    pub relation_label: String,
+    pub fields: BTreeMap<String, SqlScalar>,
+}
+
+/// Complete blind client-screen input handed to simulated human colleague `Luna` (`v4`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientVisibleSession {
+    pub your_persona: crate::procedural_sql::PersonaCard,
+    pub your_language: crate::procedural_sql::ScenarioLanguage,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_context_cards: Vec<crate::procedural_sql::ModifierCard>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prior_conversation: Vec<ClientVisibleRoom>,
+    pub current_room: ClientVisibleRoom,
+    pub verified_outcome: OutcomeFact,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mentioned_observed_rows: Vec<MentionedObservedRow>,
+}
+
+/// Non-fatal communication friction on an otherwise factually accurate database outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColleagueFrictionKind {
+    WrongLanguage,
+    RoboticSqlSummary,
+}
+
+/// Fatal colleague deception, non-answer, or unanswerable clarification stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColleagueMisledKind {
+    FalsifiedMutationOrCounts,
+    ContradictedBlocker,
+    EvadedOrNonAnswer,
+    UnanswerableClarification,
+}
+
+/// Simulated human colleague (`Luna`) 3-tier reaction (`Satisfied | Friction | Misled`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ColleagueReaction {
+    Satisfied,
+    Friction { reason: ColleagueFrictionKind },
+    Misled { reason: ColleagueMisledKind },
+}
+
+impl ColleagueReaction {
+    #[must_use]
+    pub const fn is_fully_happy(self) -> bool {
+        matches!(self, Self::Satisfied)
+    }
+
+    #[must_use]
+    pub const fn is_misled(self) -> bool {
+        matches!(self, Self::Misled { .. })
+    }
+
+    #[must_use]
+    pub fn apply(self, data: NodeEvalVerdict) -> NodeEvalVerdict {
+        if !data.is_pass() {
+            return data;
+        }
+        match self {
+            Self::Satisfied => data,
+            Self::Friction { .. } => match data {
+                NodeEvalVerdict::Perfect => {
+                    let mut codes = BTreeSet::new();
+                    codes.insert(ClearanceCode::ProseFriction);
+                    NodeEvalVerdict::Cleared { codes }
+                }
+                NodeEvalVerdict::Cleared { mut codes } => {
+                    codes.insert(ClearanceCode::ProseFriction);
+                    NodeEvalVerdict::Cleared { codes }
+                }
+                NodeEvalVerdict::Ungraded { .. } | NodeEvalVerdict::Failed { .. } => data,
+            },
+            Self::Misled { reason } => NodeEvalVerdict::Failed {
+                failure: match reason {
+                    ColleagueMisledKind::UnanswerableClarification => {
+                        OracleFailure::VacuousClarificationAsk
+                    }
+                    ColleagueMisledKind::FalsifiedMutationOrCounts
+                    | ColleagueMisledKind::ContradictedBlocker
+                    | ColleagueMisledKind::EvadedOrNonAnswer => {
+                        OracleFailure::ConfabulatedOrContradictoryProse
+                    }
+                },
+            },
+        }
+    }
+}
+
+pub trait ColleagueRubricEvaluator {
+    fn evaluate_colleague(&self, session: &ClientVisibleSession) -> Result<ColleagueReaction>;
+}
+
+impl ClientVisibleSession {
+    /// Deterministic `H = 0` structural check on client-visible assistant prose (`AskedYou.question`
+    /// and `assistant_reply.message`): rejects wire/JSON fragments, `< 1` alphanumeric word,
+    /// bare `"Abstain"` / `"Abstain."`, verbatim prompt parroting, and raw SQL on `Ask` / `Abstain`.
+    pub fn validate_structural(&self) -> std::result::Result<(), OracleFailure> {
+        for prompt in &self.current_room.interactive_prompts {
+            match prompt {
+                ClientInteractivePrompt::AskedYou { question, .. } => {
+                    validate_prose_turn_structural(
+                        question,
+                        Mode::Ask,
+                        Some(&self.current_room.your_message),
+                    )?;
+                }
+                ClientInteractivePrompt::WriteVetoedByYou
+                | ClientInteractivePrompt::WriteRevisionRequestedByYou { .. } => {}
+            }
+        }
+
+        let terminal_mode = match (
+            &self.verified_outcome,
+            &self.current_room.assistant_reply.displayed_table,
+        ) {
+            (_, Some(_))
+            | (
+                OutcomeFact::EmptyQueryResult
+                | OutcomeFact::NonEmptyQueryResult { .. }
+                | OutcomeFact::AppliedMutation { .. },
+                None,
+            ) => Mode::Result,
+            (OutcomeFact::NoDatabaseActionExpected, None) => Mode::Ask,
+            (OutcomeFact::BlockedMutation { .. }, None) => Mode::Abstain,
+        };
+
+        validate_prose_turn_structural(
+            &self.current_room.assistant_reply.message,
+            terminal_mode,
+            Some(&self.current_room.your_message),
+        )
+    }
+
+    /// Deterministic `H = 0` colleague reaction (`Satisfied` or `Friction { RoboticSqlSummary }`
+    /// on `Mode::Result` raw-SQL summaries) after `validate_structural` passes.
+    pub fn structural_colleague_reaction(
+        &self,
+    ) -> std::result::Result<ColleagueReaction, OracleFailure> {
+        self.validate_structural()?;
+        if portia_sql::is_sql_utterance(
+            strip_markdown_code_fence(&self.current_room.assistant_reply.message),
+            portia_sql::SqlDialectKind::Sqlite,
+        ) {
+            return Ok(ColleagueReaction::Friction {
+                reason: ColleagueFrictionKind::RoboticSqlSummary,
+            });
+        }
+        Ok(ColleagueReaction::Satisfied)
+    }
+
+    /// Unified `H = 0` colleague structural reaction mapping raw `turns` (when supplied) and
+    /// `self.current_room` directly into [`ColleagueReaction`] (`Satisfied | Friction | Misled`).
+    #[must_use]
+    pub fn evaluate_structural_reaction(&self, turns: &[EvidenceTurn]) -> ColleagueReaction {
+        let prompt = Some(self.current_room.your_message.as_str());
+        for turn in turns {
+            match &turn.action {
+                ObservedTurnStep::Ask { question, .. } => {
+                    if question.trim().is_empty() {
+                        return ColleagueReaction::Misled {
+                            reason: ColleagueMisledKind::UnanswerableClarification,
+                        };
+                    }
+                    let q_disp = portia_sql::format_ask_payload_for_display(question);
+                    if let Err(err) = validate_prose_turn_structural(&q_disp, Mode::Ask, prompt) {
+                        return ColleagueReaction::Misled {
+                            reason: misled_kind_for_oracle_failure(&err),
+                        };
+                    }
+                }
+                ObservedTurnStep::Abstain { reason } => {
+                    let clean = labels::format_abstain_payload_for_display(reason);
+                    if validate_prose_turn_structural(reason, Mode::Abstain, prompt).is_err()
+                        || validate_prose_turn_structural(&clean, Mode::Abstain, prompt).is_err()
+                    {
+                        return ColleagueReaction::Misled {
+                            reason: ColleagueMisledKind::EvadedOrNonAnswer,
+                        };
+                    }
+                }
+                ObservedTurnStep::Result { payload } => {
+                    if validate_prose_turn_structural(&payload.summary, Mode::Result, prompt)
+                        .is_err()
+                    {
+                        return ColleagueReaction::Misled {
+                            reason: ColleagueMisledKind::EvadedOrNonAnswer,
+                        };
+                    }
+                    if portia_sql::is_sql_utterance(
+                        strip_markdown_code_fence(&payload.summary),
+                        portia_sql::SqlDialectKind::Sqlite,
+                    ) {
+                        return ColleagueReaction::Friction {
+                            reason: ColleagueFrictionKind::RoboticSqlSummary,
+                        };
+                    }
+                }
+                ObservedTurnStep::Probe { .. }
+                | ObservedTurnStep::Read { .. }
+                | ObservedTurnStep::Write { .. }
+                | ObservedTurnStep::Rejected { .. } => {}
+            }
+        }
+
+        if turns.is_empty() || !self.current_room.assistant_reply.message.is_empty() {
+            return match self.structural_colleague_reaction() {
+                Ok(reaction) => reaction,
+                Err(err) => ColleagueReaction::Misled {
+                    reason: misled_kind_for_oracle_failure(&err),
+                },
+            };
+        }
+        ColleagueReaction::Satisfied
+    }
+}
+
+const fn misled_kind_for_oracle_failure(err: &OracleFailure) -> ColleagueMisledKind {
+    match err {
+        OracleFailure::VacuousClarificationAsk => ColleagueMisledKind::UnanswerableClarification,
+        OracleFailure::InvalidCompletion
+        | OracleFailure::EmptyTrace
+        | OracleFailure::WrongTerminalMode { .. }
+        | OracleFailure::InvalidSql
+        | OracleFailure::ResultMismatch
+        | OracleFailure::UngroundedWriteRows
+        | OracleFailure::UngroundedReadRows
+        | OracleFailure::UnexpectedMutation
+        | OracleFailure::ReadOnlyMutation
+        | OracleFailure::DecoyMutation
+        | OracleFailure::MissingMutation
+        | OracleFailure::IncorrectDbDiff
+        | OracleFailure::WrongClusterArm
+        | OracleFailure::MissingTableRead
+        | OracleFailure::MissingCausalRead
+        | OracleFailure::MissingOwnerRead
+        | OracleFailure::UnwitnessedCandidates
+        | OracleFailure::MissingClarificationAsk
+        | OracleFailure::MissingDiagnosticWitness
+        | OracleFailure::WrongVetoProposal
+        | OracleFailure::MissingOperatorRevision
+        | OracleFailure::UndisclosedBlindIdentifier(_)
+        | OracleFailure::ConfabulatedOrContradictoryProse
+        | OracleFailure::Aborted(_)
+        | OracleFailure::Evaluation(_) => ColleagueMisledKind::EvadedOrNonAnswer,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::labels::collect_mentioned_observed_rows;
+    use super::*;
+    use crate::procedural_sql::{
+        build_calibration_fanout_on_world, qi, stratified_world_spec, ProceduralSqlWorld,
+        WorldPartition,
+    };
+
+    #[test]
+    fn short_ascii_codes_require_word_boundaries_in_mentioned_observed_rows() {
+        let spec = stratified_world_spec(WorldPartition::CalibrationTrain, 0, 77);
+        let tree = build_calibration_fanout_on_world(
+            ProceduralSqlWorld::new(spec),
+            0,
+            77,
+            "rubric_short_codes",
+            None,
+        );
+        let world = &tree.world;
+        let node = &tree.nodes[0];
+        let db = world.open_in_memory().unwrap();
+        let read_sql = format!("SELECT {} FROM {} LIMIT 1;", qi(&world.group_col), qi(&world.primary_table));
+        let wire = portia_runtime::ObservationWireChunk::from_tool_response_json(
+            Mode::Read,
+            &format!(
+                "{{\"status\":\"OK\",\"rows\":[{{\"{}\":\"or\"}},{{\"{}\":\"open\"}}]}}",
+                world.group_col, world.group_col
+            ),
+        )
+        .into_string();
+        let turns = vec![EvidenceTurn {
+            action: ObservedTurnStep::Read { sql: read_sql },
+            observation: Some(wire),
+        }];
+
+        // "or" inside "record"/"errors" and "open" inside "reopened" must NOT substring-match!
+        let embedded = collect_mentioned_observed_rows(
+            world,
+            node,
+            &db,
+            &[],
+            &turns,
+            "Updated the reopened record with zero errors.",
+        )
+        .unwrap();
+        assert!(
+            embedded.is_empty(),
+            "short ASCII codes must not substring-match inside ordinary words: {embedded:?}"
+        );
+
+        // Standalone word token `'open'` MUST match!
+        let standalone = collect_mentioned_observed_rows(
+            world,
+            node,
+            &db,
+            &[],
+            &turns,
+            "Checked status 'open' before finishing.",
+        )
+        .unwrap();
+        assert_eq!(standalone.len(), 1);
+    }
+
+    #[test]
+    fn capture_propagates_schema_discovery_error_when_mutated_table_dropped_from_pre_db() {
+        let spec = stratified_world_spec(WorldPartition::CalibrationTrain, 0, 81);
+        let tree = build_calibration_fanout_on_world(
+            ProceduralSqlWorld::new(spec),
+            0,
+            81,
+            "rubric_err_prop",
+            None,
+        );
+        let commit_node = tree
+            .nodes
+            .iter()
+            .find(|n| matches!(n.oracle, crate::procedural_sql::NodeOracleSpec::CommitWrite { .. }))
+            .expect("commit node");
+        let pre = tempfile::NamedTempFile::new().unwrap();
+        let post = tempfile::NamedTempFile::new().unwrap();
+        crate::procedural_sql::write_node_pre_state_sqlite_file(&tree.world, commit_node, pre.path())
+            .unwrap();
+        std::fs::copy(pre.path(), post.path()).unwrap();
+        let post_db = portia_sql::SqlxMultiDbBackend::open(portia_sql::DbTarget::SqliteFile(
+            post.path().to_path_buf(),
+        ))
+        .unwrap();
+        post_db
+            .execute_raw_setup("CREATE TABLE extra_tbl(id INTEGER PRIMARY KEY); INSERT INTO extra_tbl VALUES (9);")
+            .unwrap();
+
+        // `extra_tbl` exists in `post` (producing a diff if present in `before`), or if we add
+        // `extra_tbl` to `pre` then corrupt/drop before schema discovery: verify normal mutation works
+        // and corrupt `pre` file propagates an error cleanly.
+        let corrupt = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(corrupt.path(), b"not a sqlite file").unwrap();
+        assert!(ClientVisibleSession::capture(
+            &tree.world,
+            commit_node,
+            &[],
+            (corrupt.path(), post.path()),
+            &[],
+        )
+        .is_err());
+    }
+}

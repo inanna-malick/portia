@@ -1,7 +1,7 @@
 //! Monotone, wire-visible candidate evidence collected across session reads from live SQLite.
 use super::{EvidenceTurn, ProceduralSqlWorld, PublicRoomEvidence, ScenarioBranchNode};
 use crate::procedural_sql::schema::{qi, sql_str};
-use crate::procedural_sql::{NodeWorldState, PrimaryKeyValue};
+use crate::procedural_sql::PrimaryKeyValue;
 use portia_core::SqlScalar;
 use portia_sql::{
     candidate_removal_matches, inspect_row_provenance_with_handles, CandidateObservation,
@@ -35,26 +35,6 @@ pub struct CandidateCluster {
 }
 
 impl CandidateCluster {
-    pub fn new(world: &ProceduralSqlWorld, state: &NodeWorldState) -> Self {
-        let observations = world
-            .sorted_candidate_ids()
-            .into_iter()
-            .filter(|&id| state.db.is_alive(id))
-            .map(|id| {
-                (
-                    primary_key(&world.primary_rows[&id].key),
-                    CandidateObservation::Unseen,
-                )
-            })
-            .collect();
-        Self {
-            observations,
-            distinct_metrics: false,
-            synced_with_db: false,
-            multiplicity: Multiplicity::Unknown,
-        }
-    }
-
     /// Build candidate cluster directly from live `db` (`WHERE <handle_col> = <cluster_handle>`),
     /// supporting both focal and haystack candidate rows without relying on `WorldEntityGraph`.
     pub fn from_live_db(

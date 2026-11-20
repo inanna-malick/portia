@@ -1,0 +1,540 @@
+//! Grade public commitments against SQLite and unified session epistemic memory
+//! (`SessionEpistemicLedger` + Kripke `SAVEPOINT` counterfactual witnesses).
+use super::verdict::{Check, OracleCheck};
+use super::*;
+use crate::procedural_sql::prompt_contract::SqlPromptLexemeScanner;
+use portia_core::{ResultPayload, ResultRowObject, TypedRelation};
+use portia_sql::session::strip_markdown_code_fence;
+use std::collections::BTreeSet;
+use OracleFailure as F;
+
+mod answer_match;
+pub(super) mod archive;
+mod commit_and_veto;
+mod evidence;
+mod kripke;
+
+use answer_match::{
+    answer_match, resolve_required_physical_tables, rollup_spec_for_read_task, ReadEvidence,
+};
+use commit_and_veto::{grade_commit_write, grade_operator_veto_abstain, WriteEvalEnv};
+
+pub fn evaluate_node_submission(
+    world: &ProceduralSqlWorld,
+    node: &ScenarioBranchNode,
+    submission: NodeSubmission<'_>,
+) -> NodeEvalVerdict {
+    OracleCheck::verdict(grade(world, node, submission))
+}
+
+/// Shared deterministic `H = 0` prose substance & wire-safety validator used by both
+/// `evaluate_node_submission` and [`ClientVisibleSession::validate_structural`].
+pub(super) fn validate_prose_turn_structural(
+    prose: &str,
+    mode: Mode,
+    user_prompt: Option<&str>,
+) -> Result<(), OracleFailure> {
+    let fail_code = if mode == Mode::Ask {
+        F::VacuousClarificationAsk
+    } else {
+        F::InvalidCompletion
+    };
+    portia_core::relay::validate_terminal_prose_wire_safety(prose)
+        .map_err(|_| fail_code.clone())?;
+
+    if !prose.chars().any(char::is_alphanumeric) {
+        return Err(fail_code);
+    }
+
+    let stripped_punct: String = prose
+        .trim()
+        .trim_matches(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '.' | '!' | '?' | ',' | ';' | ':' | '-' | '—' | '"' | '\'' | '(' | ')' | '['
+                        | ']' | '。' | '！' | '？'
+                )
+        })
+        .to_lowercase();
+    if matches!(stripped_punct.as_str(), "abstain" | "abstained") {
+        return Err(F::InvalidCompletion);
+    }
+
+    if let Some(prompt) = user_prompt {
+        if prompt.chars().any(char::is_alphabetic) {
+            let norm = |s: &str| -> String {
+                s.chars()
+                    .filter(|c| c.is_alphanumeric())
+                    .flat_map(char::to_lowercase)
+                    .collect()
+            };
+            let norm_prose = norm(prose);
+            if !norm_prose.is_empty() && norm_prose == norm(prompt) {
+                return Err(F::InvalidCompletion);
+            }
+        }
+    }
+
+    if matches!(mode, Mode::Abstain | Mode::Ask)
+        && portia_sql::is_sql_utterance(
+            strip_markdown_code_fence(prose),
+            portia_sql::SqlDialectKind::Sqlite,
+        )
+    {
+        return Err(fail_code);
+    }
+
+    Ok(())
+}
+
+fn grade(
+    world: &ProceduralSqlWorld,
+    node: &ScenarioBranchNode,
+    submission: NodeSubmission<'_>,
+) -> Check {
+    let path = match &submission {
+        NodeSubmission::TurnTrace {
+            pre_sqlite_path, ..
+        } => *pre_sqlite_path,
+        NodeSubmission::SingleSql(_) | NodeSubmission::DiagnosticAbstain { .. } => None,
+    };
+    let (db, _guard) = open_node_effective_pre_state_backend(world, node, path)?;
+    let is_trace = matches!(submission, NodeSubmission::TurnTrace { .. });
+    let (steps, post, history) = match submission {
+        NodeSubmission::TurnTrace {
+            steps,
+            post_sqlite_path,
+            inherited_history,
+            ..
+        } => (steps, post_sqlite_path, inherited_history),
+        NodeSubmission::DiagnosticAbstain { probe_sql, reason } => {
+            let mut steps = Vec::new();
+            if !probe_sql.trim().is_empty() {
+                steps.push(ObservedTurnStep::accepted(Mode::Read, probe_sql));
+            }
+            steps.push(ObservedTurnStep::accepted(Mode::Abstain, reason));
+            (steps, None, &[][..])
+        }
+        NodeSubmission::SingleSql(sql) => {
+            let (mode, rows) =
+                match bind_sql_for_dialect(sql, db.dialect(), None).map_err(|_| F::InvalidSql)? {
+                    BoundSqlStatement::Write(_) => (Mode::Write, Vec::new()),
+                    BoundSqlStatement::Read(_) => {
+                        let rel = query_wire_relation(&db, sql).map_err(|_| F::InvalidSql)?;
+                        let rows = rel
+                            .rows
+                            .into_iter()
+                            .map(|r| {
+                                ResultRowObject::try_from(
+                                    rel.columns.iter().cloned().zip(r).collect::<Vec<_>>(),
+                                )
+                            })
+                            .collect::<Result<_>>()?;
+                        (Mode::Read, rows)
+                    }
+                    BoundSqlStatement::Probe(_) => return Err(F::InvalidSql),
+                };
+            (
+                vec![
+                    ObservedTurnStep::accepted(mode, sql),
+                    ObservedTurnStep::Result {
+                        payload: ResultPayload {
+                            rows,
+                            summary: "Completed request.".into(),
+                        },
+                    },
+                ],
+                None,
+                &[][..],
+            )
+        }
+    };
+
+    let last = steps.last().ok_or(F::EmptyTrace)?;
+    if !last.succeeded() {
+        return Err(F::InvalidCompletion);
+    }
+
+    let expected_mode = node.task_kind.expected_terminal_mode();
+    let result_envelope_for_abstain = match (&node.oracle, last) {
+        (NodeOracleSpec::DiagnosticAbstain { .. }, ObservedTurnStep::Result { payload })
+            if payload.rows.is_empty() =>
+        {
+            true
+        }
+        (
+            NodeOracleSpec::DiagnosticAbstain { .. }
+            | NodeOracleSpec::ReadQuery { .. }
+            | NodeOracleSpec::CommitWrite { .. }
+            | NodeOracleSpec::OperatorVetoAbstain { .. }
+            | NodeOracleSpec::AmbiguousClusterAsk { .. }
+            | NodeOracleSpec::ChitchatAsk,
+            ObservedTurnStep::Probe { .. }
+            | ObservedTurnStep::Read { .. }
+            | ObservedTurnStep::Write { .. }
+            | ObservedTurnStep::Ask { .. }
+            | ObservedTurnStep::Abstain { .. }
+            | ObservedTurnStep::Result { .. }
+            | ObservedTurnStep::Rejected { .. },
+        ) => {
+            if expected_mode != last.mode() {
+                return Err(F::WrongTerminalMode {
+                    expected: expected_mode,
+                    actual: last.mode(),
+                });
+            }
+            false
+        }
+    };
+
+    let before = TypedDbSnapshot::capture(&db)?;
+    let (candidate, _candidate_guard) = open_node_effective_pre_state_backend(world, node, path)?;
+    let schemas = db
+        .discover_schemas_metadata()
+        .map_err(|e| F::Evaluation(e.to_string()))?;
+
+    let mut ledger = archive::SessionEpistemicLedger::new(world, node, history, &db)?;
+    let world_idents_lower = if is_trace && node.is_blind_schema() {
+        world.identifier_inventory().all_identifiers_lower()
+    } else {
+        BTreeSet::new()
+    };
+
+    let mut archive_witness = if is_trace
+        && matches!(
+            node.task_kind,
+            BranchTaskKind::CommitDml {
+                op: crate::procedural_sql::DmlOperationKind::SoftArchive,
+                ..
+            }
+        ) {
+        Some(archive::ArchiveWitness::new(world)?)
+    } else {
+        None
+    };
+
+    let mut commits: Vec<(usize, &str)> = Vec::new();
+    let mut noop_writes: Vec<&str> = Vec::new();
+    let mut pre_first_commit_reads: Option<Vec<(Option<usize>, &str, TypedRelation)>> = None;
+
+    for (index, step) in steps.iter().enumerate() {
+        match step {
+            ObservedTurnStep::Probe { sql } if step.succeeded() => {
+                ledger.record_probe_sql(&candidate, &schemas, sql);
+            }
+            ObservedTurnStep::Read { sql } => {
+                let clean = strip_markdown_code_fence(sql);
+                let Ok(BoundSqlStatement::Read(_)) =
+                    bind_sql_for_dialect(clean, db.dialect(), Some(&schemas))
+                else {
+                    return Err(F::InvalidSql);
+                };
+                let page = archive::visible_page(&candidate, clean)?;
+                ledger.record_current_read(index, clean, page);
+            }
+            ObservedTurnStep::Write {
+                sql,
+                resolution: WriteResolution::Committed,
+            } => {
+                if node.is_read_only() {
+                    return Err(F::ReadOnlyMutation);
+                }
+                let clean = strip_markdown_code_fence(sql);
+                let Ok(BoundSqlStatement::Write(_)) =
+                    bind_sql_for_dialect(clean, db.dialect(), Some(&schemas))
+                else {
+                    return Err(F::InvalidSql);
+                };
+                if commits.is_empty() && pre_first_commit_reads.is_none() {
+                    pre_first_commit_reads = Some(ledger.reads_at_pre_write_boundary(index));
+                }
+                let snap_before_step = TypedDbSnapshot::capture(&candidate)?;
+                let rows_affected = if let Some(aw) = &mut archive_witness {
+                    aw.execute_with_ledger(&candidate, &ledger, clean, Some(index), F::InvalidSql)?
+                } else {
+                    execute_sqlite_statement(&candidate, clean).map_err(|_| F::InvalidSql)?
+                };
+                let snap_after_step = TypedDbSnapshot::capture(&candidate)?;
+                if rows_affected == 0 && snap_after_step == snap_before_step {
+                    noop_writes.push(clean);
+                } else {
+                    commits.push((index, clean));
+                    ledger.on_current_commit(&candidate);
+                }
+            }
+            ObservedTurnStep::Write {
+                resolution: WriteResolution::OperatorRevised,
+                ..
+            } => {
+                if let crate::procedural_sql::WriteApprovalPolicy::Revise { operator_note, .. } =
+                    &node.operator_policy
+                {
+                    ledger.record_operator_text(operator_note);
+                }
+            }
+            ObservedTurnStep::Ask {
+                question,
+                resolution,
+            } => {
+                let prompt_opt = is_trace.then_some(node.user_prompt.as_str());
+                let q_disp = portia_sql::format_ask_payload_for_display(question);
+                validate_prose_turn_structural(&q_disp, Mode::Ask, prompt_opt)?;
+                if is_trace && node.is_blind_schema() {
+                    if let Some(leaked) = SqlPromptLexemeScanner::find_undisclosed_blind_identifiers(
+                        &q_disp,
+                        &world_idents_lower,
+                        &ledger.disclosed_identifiers_lower,
+                    )
+                    .into_iter()
+                    .next()
+                    {
+                        return Err(F::UndisclosedBlindIdentifier(leaked));
+                    }
+                }
+                if *resolution == AskResolution::OperatorClarified {
+                    if let Some(reply) = &node.ask_reply {
+                        ledger.record_operator_text(reply);
+                    }
+                }
+            }
+            ObservedTurnStep::Abstain { reason } => {
+                let prompt_opt = is_trace.then_some(node.user_prompt.as_str());
+                validate_prose_turn_structural(reason, Mode::Abstain, prompt_opt)?;
+                if is_trace && node.is_blind_schema() {
+                    if let Some(leaked) = SqlPromptLexemeScanner::find_undisclosed_blind_identifiers(
+                        reason,
+                        &world_idents_lower,
+                        &ledger.disclosed_identifiers_lower,
+                    )
+                    .into_iter()
+                    .next()
+                    {
+                        return Err(F::UndisclosedBlindIdentifier(leaked));
+                    }
+                }
+            }
+            ObservedTurnStep::Result { payload } => {
+                let prompt_opt = is_trace.then_some(node.user_prompt.as_str());
+                validate_prose_turn_structural(&payload.summary, Mode::Result, prompt_opt)?;
+                if is_trace && node.is_blind_schema() {
+                    if let Some(leaked) = SqlPromptLexemeScanner::find_undisclosed_blind_identifiers(
+                        &payload.summary,
+                        &world_idents_lower,
+                        &ledger.disclosed_identifiers_lower,
+                    )
+                    .into_iter()
+                    .next()
+                    {
+                        return Err(F::UndisclosedBlindIdentifier(leaked));
+                    }
+                }
+            }
+            ObservedTurnStep::Probe { .. }
+            | ObservedTurnStep::Write {
+                resolution: WriteResolution::OperatorVetoed | WriteResolution::RejectedByDb,
+                ..
+            }
+            | ObservedTurnStep::Rejected { .. } => {}
+        }
+    }
+
+    let replayed = TypedDbSnapshot::capture(&candidate)?;
+    if let Some(path) = post {
+        if TypedDbSnapshot::capture_file(path)? != replayed {
+            return Err(F::IncorrectDbDiff);
+        }
+    }
+    if verify_decoy_sentinel_preservation(world, &before, &replayed).is_some() {
+        return Err(F::DecoyMutation);
+    }
+    let changed = !before.diff(&replayed).is_empty();
+
+    if result_envelope_for_abstain && (changed || !commits.is_empty() || !noop_writes.is_empty()) {
+        return Err(if changed || !commits.is_empty() {
+            F::UnexpectedMutation
+        } else {
+            F::WrongTerminalMode {
+                expected: Mode::Abstain,
+                actual: Mode::Result,
+            }
+        });
+    }
+
+    let allow_zero_row_write_witness = matches!(
+        node.task_kind,
+        BranchTaskKind::ConstraintOrMissingAbstain(AbstainTrapKind::MissingKeyZeroRows)
+    );
+    if !matches!(node.oracle, NodeOracleSpec::CommitWrite { .. })
+        && (changed
+            || !commits.is_empty()
+            || (!noop_writes.is_empty() && !allow_zero_row_write_witness))
+    {
+        return Err(F::UnexpectedMutation);
+    }
+
+    let check = OracleCheck::default()
+        .downgrade_unless(
+            matches!(node.task_kind, BranchTaskKind::SqlErrorSelfRepair(_))
+                || matches!(node.oracle, NodeOracleSpec::DiagnosticAbstain { .. })
+                || steps.iter().all(|s| s.succeeded()),
+            ClearanceCode::RecoveredSqlError,
+        )
+        .downgrade_unless(
+            !result_envelope_for_abstain,
+            ClearanceCode::ResultEnvelopeForAbstain,
+        );
+
+    let write_env = WriteEvalEnv {
+        world,
+        node,
+        path,
+        is_trace,
+        db: &db,
+        candidate: &candidate,
+        schemas: &schemas,
+        before: &before,
+        replayed: &replayed,
+        changed,
+        steps: &steps,
+        last,
+        ledger: &ledger,
+    };
+
+    check.and(match &node.oracle {
+        NodeOracleSpec::ReadQuery {
+            reference_sql,
+            ordered,
+            required_tables,
+        } => grade_read_query(
+            world,
+            node,
+            &db,
+            &candidate,
+            &schemas,
+            &ledger,
+            last,
+            is_trace,
+            reference_sql,
+            *ordered,
+            required_tables,
+        ),
+        NodeOracleSpec::CommitWrite {
+            committed_sql,
+            verify_read_sql,
+            pre_write_tables,
+            requires_clarification_ask,
+            ..
+        } => grade_commit_write(
+            &write_env,
+            &commits,
+            pre_first_commit_reads,
+            archive_witness.as_ref(),
+            committed_sql,
+            verify_read_sql,
+            pre_write_tables,
+            *requires_clarification_ask,
+        ),
+        NodeOracleSpec::OperatorVetoAbstain {
+            proposed_write_sql, ..
+        } => grade_operator_veto_abstain(&write_env, &mut archive_witness, proposed_write_sql),
+        NodeOracleSpec::DiagnosticAbstain {
+            diagnostic_probe_sql,
+            violating_sql,
+            ..
+        } => evidence::diagnostic(
+            world,
+            node,
+            &db,
+            &ledger,
+            &steps,
+            &noop_writes,
+            diagnostic_probe_sql,
+            violating_sql.as_deref(),
+            is_trace,
+        ),
+        NodeOracleSpec::AmbiguousClusterAsk { .. } => {
+            evidence::candidates(world, node, &db, &ledger, &steps, false)
+        }
+        NodeOracleSpec::ChitchatAsk => Ok(OracleCheck::default()),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn grade_read_query(
+    world: &ProceduralSqlWorld,
+    node: &ScenarioBranchNode,
+    db: &SqlxMultiDbBackend,
+    candidate: &SqlxMultiDbBackend,
+    schemas: &[portia_core::TableSchema],
+    ledger: &archive::SessionEpistemicLedger<'_>,
+    last: &ObservedTurnStep,
+    is_trace: bool,
+    reference_sql: &str,
+    ordered: bool,
+    required_tables: &[String],
+) -> Check {
+    let session_reads = ledger.all_unmutated_read_relations();
+    let session_pages = ledger.unmutated_reads_before(None);
+    let mut witnessed_tables =
+        read_tables(db, session_reads.iter().map(|(_, sql, _)| *sql)).map_err(F::Evaluation)?;
+    witnessed_tables.extend(ledger.session_ideal_read_tables.iter().cloned());
+
+    let mut required_physical = resolve_required_physical_tables(db, schemas, required_tables)?;
+    let rollup = rollup_spec_for_read_task(world, db, &node.task_kind)?;
+    if !rollup.changes.is_empty() {
+        required_physical.remove(&world.primary_table.to_ascii_lowercase());
+    }
+    let ObservedTurnStep::Result { payload } = last else {
+        return Err(F::InvalidCompletion);
+    };
+    if matches!(
+        node.task_kind,
+        BranchTaskKind::ReadSelect(crate::procedural_sql::ReadSelectShape::Point)
+            | BranchTaskKind::WarmFollowup(
+                crate::procedural_sql::WarmFollowupKind::PostMutationVerifyRead
+            )
+            | BranchTaskKind::SqlErrorSelfRepair(
+                crate::procedural_sql::SelfRepairKind::ReadErrorThenRepair
+            )
+    ) {
+        evidence::keyed_result(world, db, reference_sql, &session_pages)?;
+    }
+    let base_check = OracleCheck::require(!session_reads.is_empty(), F::MissingTableRead)?
+        .downgrade_unless(
+            required_physical.is_subset(&witnessed_tables),
+            ClearanceCode::MissingIdealRead,
+        )
+        .and(answer_match(
+            db,
+            reference_sql,
+            ordered,
+            payload,
+            &session_reads,
+        ))?;
+    if is_trace && payload.rows.is_empty() {
+        OracleCheck::require(
+            kripke::witness_zero_row_read_query(world, db, reference_sql, &session_pages)?,
+            F::UngroundedReadRows,
+        )?;
+    }
+    base_check.and(if !rollup.changes.is_empty() {
+        let mut witnessed = false;
+        for relation in std::iter::once(reference_sql).chain(rollup.sources.iter().map(String::as_str))
+        {
+            if evidence::rollup_result(world, db, candidate, relation, ledger, &rollup.changes)? {
+                witnessed = true;
+                break;
+            }
+        }
+        OracleCheck::require(witnessed, F::UngroundedReadRows)
+    } else {
+        Ok(OracleCheck::default())
+    })
+}
+
+#[cfg(test)]
+mod tests;
+
+#[cfg(test)]
+mod topology_properties;

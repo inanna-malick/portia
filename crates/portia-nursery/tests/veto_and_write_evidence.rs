@@ -507,9 +507,10 @@ fn focal_entities_and_candidate_evidence_follow_every_cardinality() {
 fn cluster_evidence_distinguishes_uninformative_reads_from_database_errors() {
     let tree = write_evidence_fixture();
     let world = &tree.world;
-    let mut evidence = CandidateCluster::new(world, &NodeWorldState::initial(world));
+    let db = world.open_in_memory().unwrap();
+    let mut evidence = CandidateCluster::from_live_db(world, &db).unwrap();
     let visible = vec![vec![serde_json::json!(1)]];
-    evidence.observe(world, &world.open_in_memory().unwrap(), "SELECT 1", &visible).unwrap();
+    evidence.observe(world, &db, "SELECT 1", &visible).unwrap();
     assert!(!evidence.grounded());
     let empty_db = portia_sql::SqlxMultiDbBackend::open_in_memory().unwrap();
     assert!(evidence.observe(world, &empty_db, "SELECT 1", &visible).is_err());
