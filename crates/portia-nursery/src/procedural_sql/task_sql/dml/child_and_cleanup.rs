@@ -408,7 +408,7 @@ pub(super) fn build_parent_fk_lookup_child_insert(
     let init_cnt = parent.metric_val;
     let final_cnt = (init_cnt + rev_delta).max(1);
     let pack = domain_pack(world.spec.partition, world.spec.domain_index);
-    let note_val = format!("{}_note_d", pack.child_noun);
+    let note_val = pack.child_note_literal("d");
     let probe = format!(
         "SELECT {pk_proj}, {handle_c}, {metric_c} FROM {pt} WHERE {handle_c} = {};",
         sql_str(&parent.handle)
@@ -527,11 +527,11 @@ pub(super) fn render_localized_update(
         return [
             String::new(),
             format!("将 {tbl} 中满足 {cond} 的所有匹配记录更新为 {set_desc}（切勿修改不匹配行）。"),
-            format!("Actualiza en {tbl} todas las filas que cumplan {cond} estableciendo {set_desc}."),
+            format!("Actualiza en {tbl} todas las filas donde {cond} estableciendo {set_desc}."),
             format!("{tbl} で {cond} に一致するすべての行を {set_desc} に更新してください。"),
             format!("Обновите в {tbl} все строки при условии {cond}, установив {set_desc}."),
-            format!("Aktualisieren Sie in {tbl} alle Zeilen mit {cond} auf {set_desc}."),
-            format!("Mettez à jour dans {tbl} toutes les lignes vérifiant {cond} en définissant {set_desc}."),
+            format!("Aktualisieren Sie in {tbl} alle Zeilen, wo {cond}, auf {set_desc}."),
+            format!("Mettez à jour dans {tbl} toutes les lignes où {cond} en définissant {set_desc}."),
             format!("Perbarui semua baris di {tbl} yang memenuhi {cond} dengan menetapkan {set_desc}."),
         ][lang.index()]
         .clone();
@@ -584,11 +584,11 @@ pub(in crate::procedural_sql::task_sql) fn render_localized_delete(
     [
         format!("Delete all rows matching {cond} from {tbl}."),
         format!("从 {tbl} 中删除满足 {cond} 的所有匹配记录。"),
-        format!("Elimina de {tbl} todas las filas que cumplen {cond}."),
+        format!("Elimina de {tbl} todas las filas donde {cond}."),
         format!("{tbl} から {cond} に一致するすべての行を削除してください。"),
         format!("Удалите из {tbl} все записи, удовлетворяющие условию {cond}."),
-        format!("Löschen Sie aus {tbl} alle Zeilen mit {cond}."),
-        format!("Supprimez de {tbl} toutes les lignes vérifiant {cond}."),
+        format!("Löschen Sie aus {tbl} alle Zeilen, wo {cond}."),
+        format!("Supprimez de {tbl} toutes les lignes où {cond}."),
         format!("Hapus semua baris dari {tbl} yang memenuhi {cond}."),
     ][lang.index()]
     .clone()

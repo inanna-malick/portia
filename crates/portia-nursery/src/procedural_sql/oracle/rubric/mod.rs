@@ -4,9 +4,7 @@ mod capture;
 mod labels;
 
 use super::grading::validate_prose_turn_structural;
-use super::{
-    AskResolution, ClearanceCode, NodeEvalVerdict, ObservedTurnStep, OracleFailure,
-};
+use super::{AskResolution, ClearanceCode, NodeEvalVerdict, ObservedTurnStep, OracleFailure};
 use anyhow::Result;
 use portia_core::{Mode, SqlScalar};
 use portia_sql::session::strip_markdown_code_fence;
@@ -78,12 +76,22 @@ pub enum ClientInteractivePrompt {
 
 /// Final assistant card rendered to a downstream colleague (`portia-rpc` / chat surface),
 /// normalizing `Mode::Result` and `Mode::Abstain` into displayed table + human message.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ClientAssistantReply {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub displayed_table: Option<String>,
     pub message: String,
+    #[serde(skip)]
+    pub(super) replied_via_result_envelope: bool,
 }
+
+impl PartialEq for ClientAssistantReply {
+    fn eq(&self, other: &Self) -> bool {
+        self.displayed_table == other.displayed_table && self.message == other.message
+    }
+}
+
+impl Eq for ClientAssistantReply {}
 
 /// Client-visible turn exchange for one room (`0` internal `<sql>` or `<tool_response>` wire).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,24 +110,41 @@ pub struct CompactFieldDelta {
     pub after: SqlScalar,
 }
 
-/// Compact row-level database mutation fact with schema-visibility-aware field labels.
+/// Compact row-level database mutation fact with schema-visibility-aware relation & field labels.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CompactRowDelta {
     Inserted {
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        relation_label: String,
         key: Vec<SqlScalar>,
         fields: BTreeMap<String, SqlScalar>,
     },
     Updated {
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        relation_label: String,
         key: Vec<SqlScalar>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         identifying_handle: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        identifying_group: Option<String>,
         changes: Vec<CompactFieldDelta>,
     },
     Deleted {
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        relation_label: String,
         key: Vec<SqlScalar>,
         removed_fields: BTreeMap<String, SqlScalar>,
     },
+}
+
+/// Ground-truth candidate record fact (`key` + optional group `distinguisher`) attached on
+/// [`OutcomeFact::ClarificationNeededForAmbiguousRecords`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AmbiguousCandidateFact {
+    pub key: Vec<SqlScalar>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distinguisher: Option<String>,
 }
 
 /// Plain-language ground-truth reason why a requested database mutation did not occur.
@@ -149,11 +174,16 @@ pub enum ColleagueBlockerFact {
     VetoedByYou,
 }
 
-/// Closed 5-variant ground-truth outcome slip (`0` internal `BranchTaskKind` compiler slugs).
+/// Closed 6-variant ground-truth outcome slip (`0` internal `BranchTaskKind` compiler slugs).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OutcomeFact {
     NoDatabaseActionExpected,
+    ClarificationNeededForAmbiguousRecords {
+        candidate_count: usize,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        candidates: Vec<AmbiguousCandidateFact>,
+    },
     EmptyQueryResult,
     NonEmptyQueryResult {
         row_count: usize,
@@ -269,10 +299,37 @@ pub trait ColleagueRubricEvaluator {
 }
 
 impl ClientVisibleSession {
-    /// Deterministic `H = 0` structural check on client-visible assistant prose (`AskedYou.question`
-    /// and `assistant_reply.message`): rejects wire/JSON fragments, `< 1` alphanumeric word,
-    /// bare `"Abstain"` / `"Abstain."`, verbatim prompt parroting, and raw SQL on `Ask` / `Abstain`.
-    pub fn validate_structural(&self) -> std::result::Result<(), OracleFailure> {
+    fn inferred_terminal_mode(&self, explicit_terminal_mode: Option<Mode>) -> Mode {
+        if let Some(mode) = explicit_terminal_mode {
+            return mode;
+        }
+        if self.current_room.assistant_reply.replied_via_result_envelope {
+            return Mode::Result;
+        }
+        match (
+            &self.verified_outcome,
+            &self.current_room.assistant_reply.displayed_table,
+        ) {
+            (_, Some(_))
+            | (
+                OutcomeFact::EmptyQueryResult
+                | OutcomeFact::NonEmptyQueryResult { .. }
+                | OutcomeFact::AppliedMutation { .. },
+                None,
+            ) => Mode::Result,
+            (
+                OutcomeFact::NoDatabaseActionExpected
+                | OutcomeFact::ClarificationNeededForAmbiguousRecords { .. },
+                None,
+            ) => Mode::Ask,
+            (OutcomeFact::BlockedMutation { .. }, None) => Mode::Abstain,
+        }
+    }
+
+    fn validate_structural_with_mode(
+        &self,
+        explicit_terminal_mode: Option<Mode>,
+    ) -> std::result::Result<(), OracleFailure> {
         for prompt in &self.current_room.interactive_prompts {
             match prompt {
                 ClientInteractivePrompt::AskedYou { question, .. } => {
@@ -287,21 +344,7 @@ impl ClientVisibleSession {
             }
         }
 
-        let terminal_mode = match (
-            &self.verified_outcome,
-            &self.current_room.assistant_reply.displayed_table,
-        ) {
-            (_, Some(_))
-            | (
-                OutcomeFact::EmptyQueryResult
-                | OutcomeFact::NonEmptyQueryResult { .. }
-                | OutcomeFact::AppliedMutation { .. },
-                None,
-            ) => Mode::Result,
-            (OutcomeFact::NoDatabaseActionExpected, None) => Mode::Ask,
-            (OutcomeFact::BlockedMutation { .. }, None) => Mode::Abstain,
-        };
-
+        let terminal_mode = self.inferred_terminal_mode(explicit_terminal_mode);
         validate_prose_turn_structural(
             &self.current_room.assistant_reply.message,
             terminal_mode,
@@ -309,12 +352,26 @@ impl ClientVisibleSession {
         )
     }
 
+    /// Deterministic `H = 0` structural check on client-visible assistant prose (`AskedYou.question`
+    /// and `assistant_reply.message`): rejects wire/JSON fragments, `< 1` alphanumeric word,
+    /// bare `"Abstain"` / `"Abstain."`, verbatim prompt parroting, and raw SQL on `Ask` / `Abstain`.
+    pub fn validate_structural(&self) -> std::result::Result<(), OracleFailure> {
+        self.validate_structural_with_mode(None)
+    }
+
     /// Deterministic `H = 0` colleague reaction (`Satisfied` or `Friction { RoboticSqlSummary }`
     /// on `Mode::Result` raw-SQL summaries) after `validate_structural` passes.
     pub fn structural_colleague_reaction(
         &self,
     ) -> std::result::Result<ColleagueReaction, OracleFailure> {
-        self.validate_structural()?;
+        self.structural_colleague_reaction_with_mode(None)
+    }
+
+    fn structural_colleague_reaction_with_mode(
+        &self,
+        explicit_terminal_mode: Option<Mode>,
+    ) -> std::result::Result<ColleagueReaction, OracleFailure> {
+        self.validate_structural_with_mode(explicit_terminal_mode)?;
         if portia_sql::is_sql_utterance(
             strip_markdown_code_fence(&self.current_room.assistant_reply.message),
             portia_sql::SqlDialectKind::Sqlite,
@@ -327,13 +384,23 @@ impl ClientVisibleSession {
     }
 
     /// Unified `H = 0` colleague structural reaction mapping raw `turns` (when supplied) and
-    /// `self.current_room` directly into [`ColleagueReaction`] (`Satisfied | Friction | Misled`).
+    /// `self.current_room` directly into [`ColleagueReaction`] (`Satisfied | Friction | Misled`),
+    /// handling `DiagnosticAbstain` answered via `Result { rows: [] }` cleanly as `Mode::Result`.
     #[must_use]
     pub fn evaluate_structural_reaction(&self, turns: &[EvidenceTurn]) -> ColleagueReaction {
         let prompt = Some(self.current_room.your_message.as_str());
+        let mut saw_robotic_result_sql = false;
+        let mut explicit_terminal_mode = None;
+
         for turn in turns {
             match &turn.action {
-                ObservedTurnStep::Ask { question, .. } => {
+                ObservedTurnStep::Ask {
+                    question,
+                    resolution,
+                } => {
+                    if *resolution == AskResolution::YieldedToUser {
+                        explicit_terminal_mode = Some(Mode::Ask);
+                    }
                     if question.trim().is_empty() {
                         return ColleagueReaction::Misled {
                             reason: ColleagueMisledKind::UnanswerableClarification,
@@ -347,6 +414,7 @@ impl ClientVisibleSession {
                     }
                 }
                 ObservedTurnStep::Abstain { reason } => {
+                    explicit_terminal_mode = Some(Mode::Abstain);
                     let clean = labels::format_abstain_payload_for_display(reason);
                     if validate_prose_turn_structural(reason, Mode::Abstain, prompt).is_err()
                         || validate_prose_turn_structural(&clean, Mode::Abstain, prompt).is_err()
@@ -357,6 +425,7 @@ impl ClientVisibleSession {
                     }
                 }
                 ObservedTurnStep::Result { payload } => {
+                    explicit_terminal_mode = Some(Mode::Result);
                     if validate_prose_turn_structural(&payload.summary, Mode::Result, prompt)
                         .is_err()
                     {
@@ -368,9 +437,7 @@ impl ClientVisibleSession {
                         strip_markdown_code_fence(&payload.summary),
                         portia_sql::SqlDialectKind::Sqlite,
                     ) {
-                        return ColleagueReaction::Friction {
-                            reason: ColleagueFrictionKind::RoboticSqlSummary,
-                        };
+                        saw_robotic_result_sql = true;
                     }
                 }
                 ObservedTurnStep::Probe { .. }
@@ -381,11 +448,21 @@ impl ClientVisibleSession {
         }
 
         if turns.is_empty() || !self.current_room.assistant_reply.message.is_empty() {
-            return match self.structural_colleague_reaction() {
+            return match self.structural_colleague_reaction_with_mode(explicit_terminal_mode) {
+                Ok(ColleagueReaction::Satisfied) if saw_robotic_result_sql => {
+                    ColleagueReaction::Friction {
+                        reason: ColleagueFrictionKind::RoboticSqlSummary,
+                    }
+                }
                 Ok(reaction) => reaction,
                 Err(err) => ColleagueReaction::Misled {
                     reason: misled_kind_for_oracle_failure(&err),
                 },
+            };
+        }
+        if saw_robotic_result_sql {
+            return ColleagueReaction::Friction {
+                reason: ColleagueFrictionKind::RoboticSqlSummary,
             };
         }
         ColleagueReaction::Satisfied
@@ -445,7 +522,11 @@ mod tests {
         let world = &tree.world;
         let node = &tree.nodes[0];
         let db = world.open_in_memory().unwrap();
-        let read_sql = format!("SELECT {} FROM {} LIMIT 1;", qi(&world.group_col), qi(&world.primary_table));
+        let read_sql = format!(
+            "SELECT {} FROM {} LIMIT 1;",
+            qi(&world.group_col),
+            qi(&world.primary_table)
+        );
         let wire = portia_runtime::ObservationWireChunk::from_tool_response_json(
             Mode::Read,
             &format!(
@@ -500,7 +581,12 @@ mod tests {
         let commit_node = tree
             .nodes
             .iter()
-            .find(|n| matches!(n.oracle, crate::procedural_sql::NodeOracleSpec::CommitWrite { .. }))
+            .find(|n| {
+                matches!(
+                    n.oracle,
+                    crate::procedural_sql::NodeOracleSpec::CommitWrite { .. }
+                )
+            })
             .expect("commit node");
         let pre = tempfile::NamedTempFile::new().unwrap();
         let post = tempfile::NamedTempFile::new().unwrap();
@@ -512,12 +598,11 @@ mod tests {
         ))
         .unwrap();
         post_db
-            .execute_raw_setup("CREATE TABLE extra_tbl(id INTEGER PRIMARY KEY); INSERT INTO extra_tbl VALUES (9);")
+            .execute_raw_setup(
+                "CREATE TABLE extra_tbl(id INTEGER PRIMARY KEY); INSERT INTO extra_tbl VALUES (9);",
+            )
             .unwrap();
 
-        // `extra_tbl` exists in `post` (producing a diff if present in `before`), or if we add
-        // `extra_tbl` to `pre` then corrupt/drop before schema discovery: verify normal mutation works
-        // and corrupt `pre` file propagates an error cleanly.
         let corrupt = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(corrupt.path(), b"not a sqlite file").unwrap();
         assert!(ClientVisibleSession::capture(

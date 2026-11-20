@@ -224,3 +224,28 @@ fn archived_worlds_without_cluster_size_recover_the_two_seeded_candidates() {
     let decoded: RogueliteStressVector = serde_json::from_value(stored).unwrap();
     assert_eq!(decoded.ambiguity_cluster_cardinality, 2);
 }
+
+#[test]
+fn sub_baseline_early_game_vector_never_mutates_upward_and_bands_participate_in_poset() {
+    let mut early = RogueliteStressVector::absolute_minimum();
+    early.row_haystack_size = 4;
+    early.identifier_swarm_collision = 2;
+    early.column_width_arity = 5;
+    early.schema_graph_topology = 1;
+    early.fk_chain_depth = 1;
+    let mut vt = RogueliteValueTree::new(early);
+    assert!(!vt.simplify(), "sub-baseline vector must not simplify upward");
+    assert_eq!(vt.current(), early);
+
+    let lo = RogueliteStressVector::sweet_spot_baseline();
+    let mut hi = lo;
+    hi.needle_depth = NeedleDepthBand::Bot90Pct;
+    hi.collision_locus = CollisionLocus::FinalCharDiff;
+    assert!(hi.dominates(&lo));
+    assert!(!lo.dominates(&hi));
+
+    let mid = interpolate_stress_ray(&lo, &hi, 500);
+    assert_eq!(mid.needle_depth, NeedleDepthBand::Mid50Pct);
+    assert_eq!(mid.collision_locus, CollisionLocus::MiddleHexDiff);
+    assert!(mid.dominates(&lo) && hi.dominates(&mid));
+}

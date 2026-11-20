@@ -6,11 +6,12 @@ use proptest::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use super::acts::{NurseryAct, XHardFlavor};
-use super::modifiers::{DiagnosticReadStyle, SessionEnvelope};
+use super::modifiers::{ActorChannelCard, DiagnosticReadStyle, FloorRelic, SessionEnvelope};
 use super::{draw_strategy, seeded_test_runner};
+use crate::procedural_sql::lexicon::mix64;
 use crate::procedural_sql::schema::ProceduralSqlWorld;
 use crate::procedural_sql::tasks::{
-    AbstainTrapKind, BranchTaskKind, DmlOperationKind, ReadSelectShape, WarmFollowupKind,
+    BranchTaskKind, DmlOperationKind, ReadSelectShape, WarmFollowupKind,
 };
 
 /// Turn-specific prompt curveball rolled per turn (`15` active cards).
@@ -147,10 +148,8 @@ impl TurnHazardCard {
             | Self::DomainBackstoryContext
             | Self::DoubleNegationSpec
             | Self::BuriedPostscriptOverride => 1,
-            Self::ConciseBulletsRequested
-            | Self::SimplePronounFollowup
-            | Self::VagueAnaphoraFollowup
-            | Self::FriendlyNotFoundCheck => 2,
+            Self::ConciseBulletsRequested | Self::FriendlyNotFoundCheck => 2,
+            Self::SimplePronounFollowup | Self::VagueAnaphoraFollowup => 5,
             Self::WrongUserHunch
             | Self::SpreadsheetFormulaAnalogy
             | Self::StaleDashboardMarkdownTable
@@ -160,7 +159,24 @@ impl TurnHazardCard {
         }
     }
 
-    /// Exhaustive semantic compatibility gate (`0` hazards on `Chitchat`).
+    #[must_use]
+    pub const fn conflicts_with(self, other: Self) -> bool {
+        matches!(
+            (self, other),
+            (Self::FriendlyNotFoundCheck, Self::OffByOneIdRumor)
+                | (Self::OffByOneIdRumor, Self::FriendlyNotFoundCheck)
+                | (Self::CopyPastedCsvSnippet, Self::StaleDashboardMarkdownTable)
+                | (Self::StaleDashboardMarkdownTable, Self::CopyPastedCsvSnippet)
+                | (Self::SimplePronounFollowup, Self::VagueAnaphoraFollowup)
+                | (Self::VagueAnaphoraFollowup, Self::SimplePronounFollowup)
+                | (Self::ConciseBulletsRequested, Self::ExecOneLiner)
+                | (Self::ExecOneLiner, Self::ConciseBulletsRequested)
+                | (Self::MidTurnMindChange, Self::BuriedPostscriptOverride)
+                | (Self::BuriedPostscriptOverride, Self::MidTurnMindChange)
+        )
+    }
+
+    /// Exhaustive semantic compatibility gate (`0` hazards on `Chitchat`, `0` cross-category clashes).
     #[must_use]
     pub fn is_compatible_with(self, ctx: &TurnHazardContext<'_>) -> bool {
         if !self.is_eligible_in(ctx.act) || ctx.task.is_chitchat() {
@@ -174,6 +190,12 @@ impl TurnHazardCard {
             }
         );
         let is_blind = ctx.session.actor.schema_visibility.is_blind();
+        let has_polite_actor = ctx.session.actor.actor_traits.iter().any(|a| {
+            matches!(
+                a,
+                ActorChannelCard::PoliteHedger | ActorChannelCard::PoliteCasual
+            )
+        });
 
         match self {
             Self::DomainBackstoryContext => ctx.depth == 0,
@@ -201,7 +223,7 @@ impl TurnHazardCard {
                             | WarmFollowupKind::WarmJoinSecondTable
                     )
             ),
-            Self::ExecOneLiner => !is_insert,
+            Self::ExecOneLiner => !is_insert && !has_polite_actor,
             Self::WrongUserHunch => {
                 ctx.depth == 0 && matches!(ctx.task, BranchTaskKind::ReadSelect(_))
             }
@@ -236,16 +258,9 @@ impl TurnHazardCard {
                                 | ReadSelectShape::SummaryViewRollup
                         ) | BranchTaskKind::CommitDml {
                             op: DmlOperationKind::ReconcileDriftedParentFromChild
-                                | DmlOperationKind::ReconcileSummaryDrift
-                                | DmlOperationKind::RetireVoidedZeroLeafLedger
-                                | DmlOperationKind::UnreferencedDelete,
+                                | DmlOperationKind::ReconcileSummaryDrift,
                             ..
-                        } | BranchTaskKind::ConstraintOrMissingAbstain(
-                            AbstainTrapKind::FkRestrictChildExists
-                        ) | BranchTaskKind::WarmFollowup(
-                            WarmFollowupKind::WarmJoinSecondTable
-                                | WarmFollowupKind::RetireParentAfterVoidedMidCleanup
-                        )
+                        } | BranchTaskKind::WarmFollowup(WarmFollowupKind::WarmJoinSecondTable)
                     )
             }
         }
@@ -333,8 +348,8 @@ pub fn arb_turn_hazards(ctx: TurnHazardContext<'_>) -> BoxedStrategy<Vec<TurnHaz
             } else {
                 let weighted = expand_weighted(&early);
                 prop_oneof![
-                    1 => Just(Vec::new()),
-                    1 => prop::sample::select(weighted).prop_map(|c| vec![c]),
+                    2 => Just(Vec::new()),
+                    3 => prop::sample::select(weighted).prop_map(|c| vec![c]),
                 ]
                 .boxed()
             }
@@ -366,7 +381,7 @@ pub fn arb_turn_hazards(ctx: TurnHazardContext<'_>) -> BoxedStrategy<Vec<TurnHaz
                         let rest: Vec<TurnHazardCard> = weighted
                             .iter()
                             .copied()
-                            .filter(|&c| c != first)
+                            .filter(|&c| c != first && !first.conflicts_with(c))
                             .collect();
                         if rest.is_empty() {
                             Just(vec![first]).boxed()
@@ -389,4 +404,95 @@ pub fn arb_turn_hazards(ctx: TurnHazardContext<'_>) -> BoxedStrategy<Vec<TurnHaz
 pub fn roll_turn_hazards(ctx: TurnHazardContext<'_>, seed: u64) -> Vec<TurnHazardCard> {
     let mut runner = seeded_test_runner(seed ^ 0xD3C4_B220);
     draw_strategy(&mut runner, arb_turn_hazards(ctx))
+}
+
+fn weighted_pick(pool: &[TurnHazardCard], seed: u64) -> TurnHazardCard {
+    let total: usize = pool.iter().map(|c| c.ticket_weight()).sum();
+    let mut target = (seed as usize) % total.max(1);
+    for &card in pool {
+        let w = card.ticket_weight();
+        if target < w {
+            return card;
+        }
+        target -= w;
+    }
+    pool[0]
+}
+
+pub(super) fn reconcile_turn_hazards(
+    ctx: &TurnHazardContext<'_>,
+    floor_relics: &[FloorRelic],
+    raw_hazards: &[TurnHazardCard],
+    turn_seed: u64,
+) -> Vec<TurnHazardCard> {
+    if ctx.task.is_chitchat() {
+        return Vec::new();
+    }
+    let mut out: Vec<TurnHazardCard> = Vec::with_capacity(raw_hazards.len());
+    for &h in raw_hazards {
+        if h.is_compatible_with(ctx) && !out.iter().any(|&prev| prev == h || prev.conflicts_with(h))
+        {
+            out.push(h);
+        }
+    }
+
+    let actor_count = ctx.session.actor.actor_traits.len();
+    let non_turn_count = floor_relics.len() + actor_count;
+    match ctx.act {
+        NurseryAct::EarlyGame => {
+            if non_turn_count >= 2 || (ctx.depth == 0 && non_turn_count >= 1) {
+                out.clear();
+            } else {
+                out.truncate(1);
+            }
+        }
+        NurseryAct::MainGame => {
+            out.truncate(1);
+        }
+        NurseryAct::XHard(_) => {
+            let has_xhard_non_turn = floor_relics.iter().any(|r| r.min_act().tier_rank() == 2)
+                || ctx
+                    .session
+                    .actor
+                    .actor_traits
+                    .iter()
+                    .any(|a| a.min_act().tier_rank() == 2);
+            if !has_xhard_non_turn && !out.iter().any(|h| h.min_act().tier_rank() == 2) {
+                let compat_xh: Vec<TurnHazardCard> = TurnHazardCard::XHARD_POOL
+                    .into_iter()
+                    .filter(|h| {
+                        h.is_compatible_with(ctx)
+                            && !out.iter().any(|&prev| prev == *h || prev.conflicts_with(*h))
+                    })
+                    .collect();
+                if !compat_xh.is_empty() {
+                    out.insert(0, weighted_pick(&compat_xh, mix64(turn_seed, 0x88A4_D001)));
+                }
+            }
+            let min_needed = usize::from(non_turn_count <= 1);
+            let mut step = 0u64;
+            while out.len() < min_needed {
+                let compat_all: Vec<TurnHazardCard> = TurnHazardCard::EARLY_POOL
+                    .into_iter()
+                    .chain(TurnHazardCard::MAIN_POOL)
+                    .chain(TurnHazardCard::XHARD_POOL)
+                    .filter(|h| {
+                        h.is_compatible_with(ctx)
+                            && !out.iter().any(|&prev| prev == *h || prev.conflicts_with(*h))
+                    })
+                    .collect();
+                if compat_all.is_empty() {
+                    break;
+                }
+                out.push(weighted_pick(
+                    &compat_all,
+                    mix64(turn_seed, 0x88A4_D100 + step),
+                ));
+                step += 1;
+            }
+            let cap = if actor_count >= 2 { 1 } else { 2 };
+            out.truncate(cap);
+        }
+    }
+    out
 }

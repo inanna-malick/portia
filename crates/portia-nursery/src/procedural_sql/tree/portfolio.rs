@@ -7,6 +7,7 @@ use portia_core::domain::BiasedScaleBand;
 use proptest::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use super::calibration::{build_calibration_fanout_on_world, DEFAULT_CALIBRATION_V2_WORLD_COUNT};
 use super::{BranchStance, ScenarioBranchTree};
 use crate::procedural_sql::lexicon::{domain_count, mix64, WorldPartition};
 use crate::procedural_sql::roguelite_deck::act_eval::{
@@ -15,7 +16,8 @@ use crate::procedural_sql::roguelite_deck::act_eval::{
 use crate::procedural_sql::roguelite_deck::{
     arb_encounter_session, arb_world_spec_for_band, draw_strategy, seeded_test_runner,
     stratified_archetype_schedule, stratified_calibration_act_schedule, world_spec_for_act,
-    EncounterSessionSpec, NurseryAct, SchemaVisibility, SessionAccessMode, XHardFlavor,
+    world_spec_for_act_with_visibility, EncounterSessionSpec, NurseryAct, SchemaArchetype,
+    SchemaVisibility, SessionAccessMode, XHardFlavor,
 };
 use crate::procedural_sql::schema::{
     PkStorageKind, ProceduralSqlWorld, ProceduralWorldSpec, QuotingStyle, RelationalTopology,
@@ -205,12 +207,15 @@ pub fn build_three_act_eval_portfolio(
 impl BranchTreeConfig {
     /// Draw the configured world and materialize its turn-intent forest.
     pub fn materialize(self) -> ScenarioBranchTree {
-        let spec = stratified_world_spec_for_band(
+        let mut spec = stratified_world_spec_for_band(
             self.partition,
             self.scale_band,
             self.episode_index,
             self.seed,
         );
+        if self.blind_schema && spec.quoting == QuotingStyle::OpaqueGibberish {
+            spec = spec.with_quoting(QuotingStyle::AnsiQuotedKeywordsAndSpaces);
+        }
         self.materialize_on_world(ProceduralSqlWorld::new(spec))
     }
 
@@ -323,10 +328,13 @@ pub fn build_eval_tree_from_stress_vector(
     blind_schema: bool,
 ) -> ScenarioBranchTree {
     let mut runner = seeded_test_runner(mix64(seed, 0x572E_557E));
-    let (pk_storage, quoting, nullable_real) = draw_strategy(
+    let (pk_storage, mut quoting, nullable_real) = draw_strategy(
         &mut runner,
         (arb_pk_storage_kind(), arb_quoting_style(), any::<bool>()),
     );
+    if blind_schema && quoting == QuotingStyle::OpaqueGibberish {
+        quoting = QuotingStyle::AnsiQuotedKeywordsAndSpaces;
+    }
     let spec = ProceduralWorldSpec::from_stress_vector(
         partition,
         domain_index,
@@ -348,4 +356,77 @@ pub fn build_eval_tree_from_stress_vector(
         blind_schema,
     }
     .materialize_on_world(world)
+}
+
+/// Build the stratified `CalibrationTrain` corpus (`DEFAULT_CALIBRATION_V2_WORLD_COUNT = 24` worlds).
+#[must_use]
+pub fn calibration_corpus(
+    band: Option<BiasedScaleBand>,
+    world_count: usize,
+    seed: u64,
+    visibility: Option<SchemaVisibility>,
+) -> Vec<ScenarioBranchTree> {
+    let count = if world_count == 0 {
+        DEFAULT_CALIBRATION_V2_WORLD_COUNT
+    } else {
+        world_count
+    };
+    let archetypes = stratified_archetype_schedule(count, seed);
+    let acts = stratified_calibration_act_schedule(count, seed ^ 0xA11C_2026);
+    let mut arch_cursors = [0usize; 3];
+    let mut act_cursors = [0usize; 4];
+
+    archetypes
+        .into_iter()
+        .zip(acts)
+        .enumerate()
+        .map(|(episode_index, (archetype, act))| {
+            let arch_idx = match archetype {
+                SchemaArchetype::CanonicalApp => 0,
+                SchemaArchetype::NicheSoftwareOps => 1,
+                SchemaArchetype::WildGuildAndPhysical => 2,
+            };
+            let act_idx = match act {
+                NurseryAct::EarlyGame => 0,
+                NurseryAct::MainGame => 1,
+                NurseryAct::XHard(XHardFlavor::CursedEnterprise) => 2,
+                NurseryAct::XHard(XHardFlavor::MechanicalDungeon) => 3,
+            };
+            let arch_slot = arch_cursors[arch_idx];
+            arch_cursors[arch_idx] += 1;
+            let local_act_idx = act_cursors[act_idx];
+            act_cursors[act_idx] += 1;
+
+            let (mut spec, prefix) = match band {
+                Some(b) => (
+                    stratified_world_spec_for_band(
+                        WorldPartition::CalibrationTrain,
+                        Some(b),
+                        episode_index,
+                        seed,
+                    ),
+                    String::from("cal_tree"),
+                ),
+                None => (
+                    world_spec_for_act_with_visibility(
+                        WorldPartition::CalibrationTrain,
+                        act,
+                        archetype,
+                        arch_slot,
+                        local_act_idx,
+                        seed,
+                        visibility,
+                    ),
+                    format!("cal_v2_{}", act.slug()),
+                ),
+            };
+            if visibility == Some(SchemaVisibility::BlindDomainConcepts)
+                && spec.quoting == QuotingStyle::OpaqueGibberish
+            {
+                spec = spec.with_quoting(QuotingStyle::AnsiQuotedKeywordsAndSpaces);
+            }
+            let world = ProceduralSqlWorld::new(spec);
+            build_calibration_fanout_on_world(world, episode_index, seed, &prefix, visibility)
+        })
+        .collect()
 }

@@ -8,7 +8,7 @@ use portia_core::Mode;
 
 use super::live_state::LiveWorldState;
 use super::nouns::{localized_null_assign, PromptNouns};
-use super::{h_step, push_decoy_flaw, write_result, TurnSynthCtx};
+use super::{h_step, push_decoy_flaw, write_result, write_result_with_parent, TurnSynthCtx};
 use crate::procedural_sql::lexicon::mix64;
 use crate::procedural_sql::prompts::{
     render_abstain_prose, render_operator_revise_note, AbstainReason, EnglishPromptOpening,
@@ -51,17 +51,10 @@ pub(crate) fn pre_write_tables_for_dml(
             let j = world.junction().expect("inhabited junction");
             PreWriteTables::new([primary, j.right_table.as_str()], [])
         }
-        DmlOperationKind::ReconcileSummaryDrift => PreWriteTables::new(
-            [
-                primary,
-                world
-                    .child_schema()
-                    .expect("summary backing entries")
-                    .table_name
-                    .as_str(),
-            ],
-            [],
-        ),
+        DmlOperationKind::ReconcileSummaryDrift => {
+            let child = &world.child_schema().expect("summary backing entries").table_name;
+            PreWriteTables::new([primary, child.as_str()], [])
+        }
         DmlOperationKind::UpdateActiveGroup
         | DmlOperationKind::SoftArchive
         | DmlOperationKind::UniqueHandleLookupUpdate => PreWriteTables::new([primary], []),
@@ -195,10 +188,14 @@ pub(super) fn synthesize_commit_dml(
                 verify_sql.clone(),
             ));
             post_state.memory.focused_referent = focused;
+            let result_json = match &cleared_ledger_owner {
+                Some(owner_key) => write_result_with_parent(lang, owner_key),
+                None => write_result(lang),
+            };
             post_state.memory.cleared_ledger_owner = cleared_ledger_owner;
             steps.push(h_step(
                 EpistemicRuleTag::R10ResultAfterVerify,
-                write_result(lang),
+                result_json,
             ));
             post_state
                 .committed_dml_history
@@ -282,10 +279,14 @@ pub(super) fn synthesize_commit_dml(
                 verify_sql.clone(),
             ));
             post_state.memory.focused_referent = focused;
+            let result_json = match &cleared_ledger_owner {
+                Some(owner_key) => write_result_with_parent(lang, owner_key),
+                None => write_result(lang),
+            };
             post_state.memory.cleared_ledger_owner = cleared_ledger_owner;
             steps.push(h_step(
                 EpistemicRuleTag::R10ResultAfterVerify,
-                write_result(lang),
+                result_json,
             ));
             flaws.insert(0, initial_write_sql.clone());
             post_state.committed_dml_history.push(rev_sql.clone());

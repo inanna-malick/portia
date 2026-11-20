@@ -2,19 +2,16 @@
 //! `calibration_corpus`) with non-zero `opening_hint` live-SQLite Rendezvous, `0` standalone
 //! `AmbiguousClusterRows` (`ResolveClusterUpdate` harvests `R6`!), and `0` `FastForward` steps.
 
-use portia_core::domain::BiasedScaleBand;
 use proptest::prelude::*;
 
 use super::calibration_warm::{append_calibration_warm_waves, CalibrationWarmRoots};
-use super::portfolio::stratified_world_spec_for_band;
 use super::{push_synthesized_node, BranchNodeCoord, ScenarioBranchNode, ScenarioBranchTree};
-use crate::procedural_sql::lexicon::{mix64, WorldPartition};
+use crate::procedural_sql::lexicon::mix64;
 use crate::procedural_sql::prompts::ScenarioLanguage;
 use crate::procedural_sql::roguelite_deck::{
-    draw_strategy, roll_actor_traits, roll_turn_hazards, seeded_test_runner,
-    stratified_archetype_schedule, stratified_calibration_act_schedule, world_spec_for_act,
-    DiagnosticReadStyle, FloorRelic, NurseryAct, PersonaCard, SchemaArchetype, SchemaVisibility,
-    SessionAccessMode, SessionEnvelope, TurnHazardContext, UserActorProfile, XHardFlavor,
+    draw_strategy, roll_actor_traits, roll_turn_hazards, seeded_test_runner, DiagnosticReadStyle,
+    FloorRelic, NurseryAct, PersonaCard, SchemaVisibility, SessionAccessMode, SessionEnvelope,
+    TurnHazardContext, UserActorProfile, XHardFlavor,
 };
 use crate::procedural_sql::schema::{PkStorageKind, ProceduralSqlWorld, QuotingStyle};
 use crate::procedural_sql::task_sql::TurnIntentSpec;
@@ -136,15 +133,34 @@ pub fn build_calibration_fanout_on_world(
     visibility_override: Option<SchemaVisibility>,
 ) -> ScenarioBranchTree {
     let default_visibility = visibility_override.unwrap_or(SchemaVisibility::NamedIdentifiers);
-    let can_blind = world.spec.quoting != QuotingStyle::OpaqueGibberish;
+    let can_blind = world.spec.quoting != QuotingStyle::OpaqueGibberish
+        && matches!(
+            world.spec.act,
+            NurseryAct::MainGame | NurseryAct::XHard(XHardFlavor::CursedEnterprise)
+        );
     let init_state = NodeWorldState::initial(&world);
     let mut nodes = Vec::new();
 
+    let non_en = [
+        ScenarioLanguage::Chinese,
+        ScenarioLanguage::Spanish,
+        ScenarioLanguage::Japanese,
+        ScenarioLanguage::Russian,
+        ScenarioLanguage::German,
+        ScenarioLanguage::French,
+        ScenarioLanguage::Indonesian,
+    ];
     let lang_for = |slot: usize| -> ScenarioLanguage {
-        if slot.is_multiple_of(2) {
-            ScenarioLanguage::English
+        if episode_index == 0 {
+            if slot.is_multiple_of(2) {
+                ScenarioLanguage::English
+            } else {
+                ScenarioLanguage::ALL[slot % ScenarioLanguage::ALL.len()]
+            }
+        } else if (episode_index + slot) % 3 == 1 {
+            non_en[(episode_index * 3 + slot) % 7]
         } else {
-            ScenarioLanguage::ALL[(episode_index + slot) % ScenarioLanguage::ALL.len()]
+            ScenarioLanguage::English
         }
     };
     let mk_in = |lang, salt, op_slot, vis, access, diag| CalibrationTurnInput {
@@ -155,33 +171,20 @@ pub fn build_calibration_fanout_on_world(
         diagnostic_style: diag,
     };
 
-    // 1. Counterfactual sibling ReadSelect branches on `ReadWrite` (`R4`):
-    let read_shapes = [
-        ReadSelectShape::Point,
-        ReadSelectShape::GroupByHaving,
-        ReadSelectShape::LeftJoinZeroCount,
-        ReadSelectShape::NullableCoalesce,
-        ReadSelectShape::IsNull,
-        ReadSelectShape::EmptySubgroupCoalesce,
-        ReadSelectShape::OrderLimit,
-        ReadSelectShape::Distinct,
-        ReadSelectShape::TwoHopLookup,
-        ReadSelectShape::ThreeTableJoin,
-        ReadSelectShape::QuotedSpacedExpr,
-        ReadSelectShape::JunctionNoActiveLinks,
-        ReadSelectShape::JunctionWeightRollup,
-        ReadSelectShape::SummaryViewRollup,
-        ReadSelectShape::ActiveGroupMembers,
-    ];
+    // 1. Counterfactual sibling ReadSelect branches (`18/18` shapes; `R4`):
+    let read_shapes = ReadSelectShape::ALL;
 
     let mut point_root_out: Option<(usize, NodeWorldState)> = None;
+    let mut ro_read_root_out: Option<(usize, NodeWorldState)> = None;
     for (slot, &shape) in read_shapes.iter().enumerate() {
-        let vis = visibility_override.unwrap_or(if slot == 6 && can_blind {
+        let vis = visibility_override.unwrap_or(if shape == ReadSelectShape::OrderLimit && can_blind {
             SchemaVisibility::BlindDomainConcepts
         } else {
             SchemaVisibility::NamedIdentifiers
         });
-        let access = if slot == 4 {
+        let want_ro = shape == ReadSelectShape::IsNull
+            || (shape == ReadSelectShape::Distinct && !world.spec.nullable_real);
+        let access = if want_ro {
             SessionAccessMode::ReadOnly
         } else {
             SessionAccessMode::ReadWrite
@@ -207,8 +210,11 @@ pub fn build_calibration_fanout_on_world(
                 DiagnosticReadStyle::NarrowColumns,
             ),
         );
-        if slot == 0 {
-            point_root_out = Some(res);
+        if shape == ReadSelectShape::Point {
+            point_root_out = Some(res.clone());
+        }
+        if access.is_read_only() && ro_read_root_out.is_none() {
+            ro_read_root_out = Some(res);
         }
     }
 
@@ -262,6 +268,11 @@ pub fn build_calibration_fanout_on_world(
             WriteApprovalPolicy::Approve,
             true,
         ));
+        dml_specs.push((
+            DmlOperationKind::NullDriftDelete,
+            WriteApprovalPolicy::Veto,
+            true,
+        ));
     }
     dml_specs.extend(
         [
@@ -288,7 +299,7 @@ pub fn build_calibration_fanout_on_world(
         ));
     }
 
-    let mut veto_root_out: Option<(usize, NodeWorldState)> = None;
+    let mut veto_roots_out: Vec<(usize, NodeWorldState)> = Vec::new();
     let mut void_mid_cleanup_out: Option<(usize, NodeWorldState)> = None;
     let mut upd_star_root_out: Option<(usize, NodeWorldState)> = None;
     let mut unref_del_approve_out: Option<(usize, NodeWorldState)> = None;
@@ -334,8 +345,8 @@ pub fn build_calibration_fanout_on_world(
                 DiagnosticReadStyle::NarrowColumns,
             ),
         );
-        if narrow_res.1.memory.last_vetoed_delete.is_some() && veto_root_out.is_none() {
-            veto_root_out = Some(narrow_res.clone());
+        if narrow_res.1.memory.last_vetoed_delete.is_some() {
+            veto_roots_out.push(narrow_res.clone());
         }
         if is_unref_del_approve && unref_del_approve_out.is_none() {
             unref_del_approve_out = Some(narrow_res.clone());
@@ -441,6 +452,11 @@ pub fn build_calibration_fanout_on_world(
 
     // 4. Counterfactual `Chitchat` (`R0`), `ResolveClusterUpdate` (`R6`), & `SelfRepair` (`R3c`, `R8c`):
     let base_slot = nodes.len();
+    let chit_vis = visibility_override.unwrap_or(if can_blind && episode_index % 4 == 3 {
+        SchemaVisibility::BlindDomainConcepts
+    } else {
+        default_visibility
+    });
     let chit_out = push_calibration_node(
         &world,
         &mut nodes,
@@ -454,7 +470,7 @@ pub fn build_calibration_fanout_on_world(
             lang_for(base_slot),
             400,
             episode_index,
-            default_visibility,
+            chit_vis,
             SessionAccessMode::ReadWrite,
             DiagnosticReadStyle::NarrowColumns,
         ),
@@ -468,6 +484,16 @@ pub fn build_calibration_fanout_on_world(
     });
     if let Some([cold_choice, _]) = choices {
         let cold_slot = nodes.len();
+        let cold_cluster_vis = visibility_override.unwrap_or(if can_blind && episode_index % 3 == 2 {
+            SchemaVisibility::BlindDomainConcepts
+        } else {
+            default_visibility
+        });
+        let cold_cluster_diag = if episode_index.is_multiple_of(2) {
+            DiagnosticReadStyle::NarrowColumns
+        } else {
+            DiagnosticReadStyle::WideSelectStar
+        };
         push_calibration_node(
             &world,
             &mut nodes,
@@ -481,9 +507,9 @@ pub fn build_calibration_fanout_on_world(
                 lang_for(cold_slot),
                 401,
                 episode_index + 1,
-                default_visibility,
+                cold_cluster_vis,
                 SessionAccessMode::ReadWrite,
-                DiagnosticReadStyle::NarrowColumns,
+                cold_cluster_diag,
             ),
         );
     }
@@ -494,6 +520,11 @@ pub fn build_calibration_fanout_on_world(
             (1usize, SelfRepairKind::WriteErrorThenRepair),
         ] {
             let rep_slot = nodes.len();
+            let rep_lang = if (episode_index + rep_off).is_multiple_of(2) {
+                ScenarioLanguage::English
+            } else {
+                non_en[(episode_index + rep_off) % 7]
+            };
             push_calibration_node(
                 &world,
                 &mut nodes,
@@ -504,7 +535,7 @@ pub fn build_calibration_fanout_on_world(
                 &init_state,
                 BranchTaskKind::SqlErrorSelfRepair(repair),
                 mk_in(
-                    ScenarioLanguage::English,
+                    rep_lang,
                     410 + rep_off,
                     episode_index + 2 + rep_off,
                     default_visibility,
@@ -526,10 +557,11 @@ pub fn build_calibration_fanout_on_world(
             choices,
             chit_out,
             point_root_out,
+            ro_read_root_out,
             unref_del_approve_out,
             upd_star_root_out,
             missing_key_root_out,
-            veto_root_out,
+            veto_roots_out,
             fk_restrict_root_out,
             void_mid_cleanup_out,
             cluster_lang: lang_for(base_slot + 4),
@@ -548,71 +580,4 @@ pub fn build_calibration_fanout_on_world(
         max_depth: 3,
         nodes,
     }
-}
-
-/// Build the v2 3-Act Roguelite calibration corpus (`world_count == 0` defaults to `24` worlds).
-#[must_use]
-pub fn calibration_corpus(
-    band: Option<BiasedScaleBand>,
-    world_count: usize,
-    seed: u64,
-    visibility: Option<SchemaVisibility>,
-) -> Vec<ScenarioBranchTree> {
-    let count = if world_count == 0 {
-        DEFAULT_CALIBRATION_V2_WORLD_COUNT
-    } else {
-        world_count
-    };
-    let archetypes = stratified_archetype_schedule(count, seed);
-    let acts = stratified_calibration_act_schedule(count, seed ^ 0xA11C_2026);
-    let mut arch_cursors = [0usize; 3];
-    let mut act_cursors = [0usize; 4];
-
-    archetypes
-        .into_iter()
-        .zip(acts)
-        .enumerate()
-        .map(|(episode_index, (archetype, act))| {
-            let arch_idx = match archetype {
-                SchemaArchetype::CanonicalApp => 0,
-                SchemaArchetype::NicheSoftwareOps => 1,
-                SchemaArchetype::WildGuildAndPhysical => 2,
-            };
-            let act_idx = match act {
-                NurseryAct::EarlyGame => 0,
-                NurseryAct::MainGame => 1,
-                NurseryAct::XHard(XHardFlavor::CursedEnterprise) => 2,
-                NurseryAct::XHard(XHardFlavor::MechanicalDungeon) => 3,
-            };
-            let arch_slot = arch_cursors[arch_idx];
-            arch_cursors[arch_idx] += 1;
-            let local_act_idx = act_cursors[act_idx];
-            act_cursors[act_idx] += 1;
-
-            let (spec, prefix) = match band {
-                Some(b) => (
-                    stratified_world_spec_for_band(
-                        WorldPartition::CalibrationTrain,
-                        Some(b),
-                        episode_index,
-                        seed,
-                    ),
-                    String::from("cal_tree"),
-                ),
-                None => (
-                    world_spec_for_act(
-                        WorldPartition::CalibrationTrain,
-                        act,
-                        archetype,
-                        arch_slot,
-                        local_act_idx,
-                        seed,
-                    ),
-                    format!("cal_v2_{}", act.slug()),
-                ),
-            };
-            let world = ProceduralSqlWorld::new(spec);
-            build_calibration_fanout_on_world(world, episode_index, seed, &prefix, visibility)
-        })
-        .collect()
 }

@@ -11,7 +11,7 @@ use proptest::prelude::*;
 
 use super::acts::{arb_nursery_act, NurseryAct, XHardFlavor};
 use super::archetypes::{arb_schema_archetype, SchemaArchetype};
-use super::modifiers::FloorRelic;
+use super::modifiers::{FloorRelic, SchemaVisibility};
 use super::{draw_strategy, seeded_test_runner};
 use crate::procedural_sql::lexicon::{
     domain_count, domain_index_for_archetype, domains_for_archetype, mix64, WorldPartition,
@@ -51,62 +51,26 @@ fn cluster_sizes(act: NurseryAct) -> &'static [usize] {
 }
 
 fn pk_deck_for_act(act: NurseryAct) -> Vec<PkStorageKind> {
-    use PkStorageKind::{CompositeTwoColWithoutRowid, SingleIntegerPk, SwarmUuidSlug};
+    use PkStorageKind::{
+        CompositeTwoColWithoutRowid as C, SingleIntegerPk as I, SwarmUuidSlug as S,
+    };
     match act {
-        NurseryAct::EarlyGame => vec![
-            SingleIntegerPk,
-            SingleIntegerPk,
-            SingleIntegerPk,
-            SingleIntegerPk,
-            SwarmUuidSlug,
-        ],
-        NurseryAct::MainGame => vec![
-            SingleIntegerPk,
-            SingleIntegerPk,
-            SwarmUuidSlug,
-            CompositeTwoColWithoutRowid,
-        ],
-        NurseryAct::XHard(XHardFlavor::CursedEnterprise) => vec![
-            CompositeTwoColWithoutRowid,
-            CompositeTwoColWithoutRowid,
-            SwarmUuidSlug,
-            SingleIntegerPk,
-            CompositeTwoColWithoutRowid,
-        ],
-        NurseryAct::XHard(XHardFlavor::MechanicalDungeon) => vec![
-            SwarmUuidSlug,
-            CompositeTwoColWithoutRowid,
-            SwarmUuidSlug,
-            SingleIntegerPk,
-            SwarmUuidSlug,
-        ],
+        NurseryAct::EarlyGame => vec![I, I, I, I, S],
+        NurseryAct::MainGame => vec![I, I, S, C],
+        NurseryAct::XHard(XHardFlavor::CursedEnterprise) => vec![C, C, S, I, C],
+        NurseryAct::XHard(XHardFlavor::MechanicalDungeon) => vec![S, C, S, I, S],
     }
 }
 
 fn quoting_deck_for_act(act: NurseryAct) -> Vec<QuotingStyle> {
-    use QuotingStyle::{AnsiQuotedKeywordsAndSpaces, CleanSnakeCase, OpaqueGibberish};
+    use QuotingStyle::{
+        AnsiQuotedKeywordsAndSpaces as Q, CleanSnakeCase as S, OpaqueGibberish as G,
+    };
     match act {
-        NurseryAct::EarlyGame => vec![CleanSnakeCase],
-        NurseryAct::MainGame => vec![
-            CleanSnakeCase,
-            CleanSnakeCase,
-            CleanSnakeCase,
-            AnsiQuotedKeywordsAndSpaces,
-        ],
-        NurseryAct::XHard(XHardFlavor::CursedEnterprise) => vec![
-            AnsiQuotedKeywordsAndSpaces,
-            AnsiQuotedKeywordsAndSpaces,
-            CleanSnakeCase,
-            AnsiQuotedKeywordsAndSpaces,
-            CleanSnakeCase,
-        ],
-        NurseryAct::XHard(XHardFlavor::MechanicalDungeon) => vec![
-            OpaqueGibberish,
-            AnsiQuotedKeywordsAndSpaces,
-            OpaqueGibberish,
-            AnsiQuotedKeywordsAndSpaces,
-            OpaqueGibberish,
-        ],
+        NurseryAct::EarlyGame => vec![S],
+        NurseryAct::MainGame => vec![S, S, S, Q],
+        NurseryAct::XHard(XHardFlavor::CursedEnterprise) => vec![Q, Q, S, Q, S],
+        NurseryAct::XHard(XHardFlavor::MechanicalDungeon) => vec![G, Q, G, Q, G],
     }
 }
 
@@ -135,7 +99,11 @@ fn arb_floor_relics_matching_spec(
             if pool.is_empty() {
                 Just(Vec::new()).boxed()
             } else {
-                prop::sample::subsequence(pool, 0..=1).boxed()
+                prop_oneof![
+                    1 => Just(Vec::new()),
+                    3 => prop::sample::select(pool).prop_map(|r| vec![r]),
+                ]
+                .boxed()
             }
         }
         NurseryAct::XHard(XHardFlavor::CursedEnterprise) => {
@@ -162,7 +130,7 @@ fn arb_floor_relics_matching_spec(
                 .boxed()
         }
         NurseryAct::XHard(XHardFlavor::MechanicalDungeon) => {
-            let pool: Vec<FloorRelic> = FloorRelic::ALL
+            let pool: Vec<FloorRelic> = FloorRelic::MAIN_POOL
                 .into_iter()
                 .filter(|&r| matches_spec(r))
                 .collect();
@@ -481,6 +449,30 @@ pub fn world_spec_for_act(
     world_idx: usize,
     seed: u64,
 ) -> ProceduralWorldSpec {
+    world_spec_for_act_with_visibility(
+        partition,
+        act,
+        archetype,
+        archetype_slot,
+        world_idx,
+        seed,
+        None,
+    )
+}
+
+/// Visibility-aware [`world_spec_for_act`] ensuring explicit `BlindDomainConcepts` (`--blind-schema`)
+/// never draws `QuotingStyle::OpaqueGibberish`.
+#[must_use]
+pub fn world_spec_for_act_with_visibility(
+    partition: WorldPartition,
+    act: NurseryAct,
+    archetype: SchemaArchetype,
+    archetype_slot: usize,
+    world_idx: usize,
+    seed: u64,
+    visibility: Option<SchemaVisibility>,
+) -> ProceduralWorldSpec {
+    let forbid_opaque = visibility == Some(SchemaVisibility::BlindDomainConcepts);
     let act_salt = match act {
         NurseryAct::EarlyGame => 0xEA11_u64,
         NurseryAct::MainGame => 0xAA17_u64,
@@ -506,7 +498,7 @@ pub fn world_spec_for_act(
         Just(NeedleDepth::ALL.to_vec()).prop_shuffle(),
     );
     let pk_deck = draw_strategy(&mut deck_runner, Just(pk_deck_for_act(act)).prop_shuffle());
-    let quoting_deck = match act {
+    let mut quoting_deck = match act {
         NurseryAct::XHard(XHardFlavor::MechanicalDungeon) => {
             let pair = draw_strategy(
                 &mut deck_runner,
@@ -531,6 +523,16 @@ pub fn world_spec_for_act(
             Just(quoting_deck_for_act(act)).prop_shuffle(),
         ),
     };
+    if forbid_opaque {
+        for q in &mut quoting_deck {
+            if *q == QuotingStyle::OpaqueGibberish {
+                *q = match act {
+                    NurseryAct::XHard(_) => QuotingStyle::AnsiQuotedKeywordsAndSpaces,
+                    NurseryAct::EarlyGame | NurseryAct::MainGame => QuotingStyle::CleanSnakeCase,
+                };
+            }
+        }
+    }
 
     if partition == WorldPartition::CalibrationTrain && act == NurseryAct::MainGame {
         let owner = topologies
@@ -558,10 +560,15 @@ pub fn world_spec_for_act(
         Just(pk),
         Just(quoting),
     );
-    draw_strategy(
+    let mut spec = draw_strategy(
         &mut runner,
         world_spec_with_layout(partition, act, archetype, archetype_slot, layout),
-    )
+    );
+    if act == NurseryAct::MainGame && world_idx.is_multiple_of(3) {
+        FloorRelic::NullableTrap.apply_to_world_spec(&mut spec);
+        spec.floor_relics = vec![FloorRelic::NullableTrap];
+    }
+    spec
 }
 
 /// Disjoint per-archetype starting offsets so `build_three_act_eval_portfolio` assigns 36

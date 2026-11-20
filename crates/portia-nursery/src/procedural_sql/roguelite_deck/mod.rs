@@ -22,7 +22,7 @@ pub use act_eval::{
 };
 pub use act_worlds::{
     arb_world_spec_for_act, arb_world_spec_for_band, eval_archetype_base_offsets,
-    world_spec_for_act,
+    world_spec_for_act, world_spec_for_act_with_visibility,
 };
 pub use acts::{
     arb_nursery_act, arb_xhard_flavor, stratified_calibration_act_schedule, NurseryAct, XHardFlavor,

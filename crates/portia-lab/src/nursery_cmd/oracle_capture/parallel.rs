@@ -36,6 +36,9 @@ pub(super) struct HarvesterShard {
     payload_groups: BTreeMap<(Mode, CaptureBoundary, u32), Vec<(usize, u32)>>,
     payload_scope_rows: BTreeMap<Mode, BTreeSet<usize>>,
     row_banks: Vec<WireBankKey>,
+    row_token_ids: Vec<u32>,
+    empty_result_pos2_indices: Vec<usize>,
+    nonempty_result_pos2_indices: Vec<usize>,
     router_background_rows: Vec<usize>,
 }
 
@@ -76,6 +79,9 @@ pub(super) fn execute_work_unit_into_shard(
         payload_groups: harvester.payload_groups,
         payload_scope_rows: harvester.payload_scope_rows,
         row_banks: harvester.row_banks,
+        row_token_ids: harvester.row_token_ids,
+        empty_result_pos2_indices: harvester.empty_result_pos2_indices,
+        nonempty_result_pos2_indices: harvester.nonempty_result_pos2_indices,
         router_background_rows: harvester.router_background_rows,
     })
 }
@@ -99,6 +105,16 @@ pub(super) fn merge_shards_in_canonical_order(
             .row_trajectory_variants
             .extend(shard.row_trajectory_variants);
         target.row_banks.extend(shard.row_banks);
+        target.row_token_ids.extend(shard.row_token_ids);
+        target
+            .empty_result_pos2_indices
+            .extend(shard.empty_result_pos2_indices.into_iter().map(|i| base + i));
+        target.nonempty_result_pos2_indices.extend(
+            shard
+                .nonempty_result_pos2_indices
+                .into_iter()
+                .map(|i| base + i),
+        );
         for (rule, idxs) in shard.groups {
             target
                 .groups

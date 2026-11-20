@@ -17,8 +17,8 @@ use crate::worker_pool::run_on_lab_runtime;
 use anyhow::{bail, Context, Result};
 use futures::stream::{self, StreamExt, TryStreamExt};
 use portia_nursery::procedural_sql::{
-    BranchTaskKind, ClarifyAskKind, DmlOperationKind, NodeOracleSpec, ProceduralSqlWorld,
-    PromptContract, ReadSelectShape, ScenarioBranchNode, ScenarioBranchTree,
+    BranchTaskKind, ClarifyAskKind, DmlOperationKind, ModifierCard, NodeOracleSpec,
+    ProceduralSqlWorld, PromptContract, ReadSelectShape, ScenarioBranchNode, ScenarioBranchTree,
     SqlPromptLexemeScanner, WarmFollowupKind,
 };
 use portia_sql::session::strip_markdown_code_fence;
@@ -121,7 +121,11 @@ fn utterance_output_schema() -> serde_json::Value {
 fn format_active_modifiers_block(node: &ScenarioBranchNode) -> String {
     use std::fmt::Write as _;
 
-    let mods = node.active_modifiers();
+    let mods: Vec<ModifierCard> = node
+        .active_modifiers()
+        .into_iter()
+        .filter(|card| !matches!(card, ModifierCard::Floor(_)))
+        .collect();
     if mods.is_empty() {
         return String::new();
     }

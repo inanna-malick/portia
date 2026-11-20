@@ -336,8 +336,8 @@ fn a_binding_error_preserves_the_next_operator_revision() {
     let path = dir.path();
     init_playtest_session(path, PlaytestInitConfig {
         bank_path: None, loaded_bank: Some(&bank), act_filter: None, seed: bank.seed,
-        only_episode: Some(0), only_node: Some(0), blind_schema: false, rewriter: None,
-        luna_concurrency: 1,
+        only_episode: Some(0), only_node: Some(0), blind_schema: false, self_check: true,
+        rewriter: None, luna_concurrency: 1,
     }).unwrap();
     step_playtest_session(path, "probe", "SHOW TABLES;").unwrap();
     step_playtest_session(path, "probe", &format!("DESCRIBE \"{table}\";")).unwrap();
@@ -376,6 +376,7 @@ fn playtest_and_node_runner_cleared_parent_with_custom_default_does_not_poison_c
             only_episode: Some(0),
             only_node: Some(1),
             blind_schema: false,
+            self_check: true,
             rewriter: None,
             luna_concurrency: 1,
         },
@@ -541,6 +542,7 @@ fn playtest_mid_room_ask_clarified_write_and_result_rehydrates_cleanly() {
             only_episode: Some(0),
             only_node: Some(0),
             blind_schema: false,
+            self_check: true,
             rewriter: None,
             luna_concurrency: 1,
         },
@@ -951,6 +953,7 @@ fn archive_after_parent_listing_uses_the_persisted_active_key_witness() {
             only_episode: Some(0),
             only_node: Some(child_id),
             blind_schema: false,
+            self_check: true,
             rewriter: None,
             luna_concurrency: 1,
         },

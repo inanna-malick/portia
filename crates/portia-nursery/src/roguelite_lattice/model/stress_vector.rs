@@ -76,7 +76,7 @@ impl RogueliteStressVector {
             row_haystack_size: 5,
             needle_depth: NeedleDepthBand::Top10Pct,
             identifier_swarm_collision: 3,
-            collision_locus: CollisionLocus::FinalCharDiff,
+            collision_locus: CollisionLocus::PrefixDiff,
             column_width_arity: 6,
             deprecated_decoy_columns: 0,
             schema_graph_topology: 2,
@@ -222,11 +222,54 @@ impl RogueliteStressVector {
         (sweet, deep, boss)
     }
 
-    /// Partial order check across primary dimensions and clamped integer sub-axes.
+    #[must_use]
+    pub const fn needle_depth_rank(&self) -> usize {
+        match self.needle_depth {
+            NeedleDepthBand::Top10Pct => 0,
+            NeedleDepthBand::Mid50Pct => 1,
+            NeedleDepthBand::Bot90Pct => 2,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_needle_depth_rank(&self, rank: usize) -> Self {
+        let mut next = *self;
+        next.needle_depth = match rank {
+            0 => NeedleDepthBand::Top10Pct,
+            1 => NeedleDepthBand::Mid50Pct,
+            _ => NeedleDepthBand::Bot90Pct,
+        };
+        next
+    }
+
+    #[must_use]
+    pub const fn collision_locus_rank(&self) -> usize {
+        match self.collision_locus {
+            CollisionLocus::PrefixDiff => 0,
+            CollisionLocus::MiddleHexDiff => 1,
+            CollisionLocus::FinalCharDiff => 2,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_collision_locus_rank(&self, rank: usize) -> Self {
+        let mut next = *self;
+        next.collision_locus = match rank {
+            0 => CollisionLocus::PrefixDiff,
+            1 => CollisionLocus::MiddleHexDiff,
+            _ => CollisionLocus::FinalCharDiff,
+        };
+        next
+    }
+
+    /// Partial order check across all 5 primary dimensions, discrete bands (`needle_depth`,
+    /// `collision_locus`), and clamped integer sub-axes (`deprecated_decoy_columns`, `fk_chain_depth`).
     pub fn dominates(&self, other: &Self) -> bool {
         RogueliteDimension::ALL
             .into_iter()
             .all(|d| self.get_dimension(d) >= other.get_dimension(d))
+            && self.needle_depth >= other.needle_depth
+            && self.collision_locus >= other.collision_locus
             && self.deprecated_decoy_columns >= other.deprecated_decoy_columns
             && self.fk_chain_depth >= other.fk_chain_depth
     }

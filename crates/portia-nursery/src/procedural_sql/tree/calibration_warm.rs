@@ -21,10 +21,11 @@ pub(super) struct CalibrationWarmRoots {
     pub choices: Option<[ClusterChoiceIndex; 2]>,
     pub chit_out: (usize, NodeWorldState),
     pub point_root_out: Option<(usize, NodeWorldState)>,
+    pub ro_read_root_out: Option<(usize, NodeWorldState)>,
     pub unref_del_approve_out: Option<(usize, NodeWorldState)>,
     pub upd_star_root_out: Option<(usize, NodeWorldState)>,
     pub missing_key_root_out: Option<(usize, NodeWorldState)>,
-    pub veto_root_out: Option<(usize, NodeWorldState)>,
+    pub veto_roots_out: Vec<(usize, NodeWorldState)>,
     pub fk_restrict_root_out: Option<(usize, NodeWorldState)>,
     pub void_mid_cleanup_out: Option<(usize, NodeWorldState)>,
     pub cluster_lang: ScenarioLanguage,
@@ -43,10 +44,11 @@ pub(super) fn append_calibration_warm_waves(
         choices,
         chit_out: (chit_id, chit_state),
         point_root_out,
+        ro_read_root_out,
         unref_del_approve_out,
         upd_star_root_out,
         missing_key_root_out,
-        veto_root_out,
+        veto_roots_out,
         fk_restrict_root_out,
         void_mid_cleanup_out,
         cluster_lang,
@@ -69,6 +71,15 @@ pub(super) fn append_calibration_warm_waves(
         DiagnosticReadStyle::NarrowColumns,
     );
     for (idx, choice) in choices.into_iter().flatten().enumerate() {
+        let diag = if idx.is_multiple_of(2) {
+            DiagnosticReadStyle::NarrowColumns
+        } else {
+            DiagnosticReadStyle::WideSelectStar
+        };
+        let arm_input = CalibrationTurnInput {
+            diagnostic_style: diag,
+            ..cluster_input
+        };
         let (nid, post) = push_calibration_node(
             world,
             nodes,
@@ -78,7 +89,7 @@ pub(super) fn append_calibration_warm_waves(
             seed,
             &chit_state,
             BranchTaskKind::ClarifyAsk(ClarifyAskKind::ResolveClusterUpdate(choice)),
-            cluster_input,
+            arm_input,
         );
         push_calibration_node(
             world,
@@ -91,7 +102,7 @@ pub(super) fn append_calibration_warm_waves(
             BranchTaskKind::WarmFollowup(WarmFollowupKind::AnaphoricUpdate),
             CalibrationTurnInput {
                 opening_hint: cal_hint(seed, episode_index, 425, episode_index + 5),
-                ..cluster_input
+                ..arm_input
             },
         );
     }
@@ -126,6 +137,58 @@ pub(super) fn append_calibration_warm_waves(
             p_id,
             &p_state,
         );
+    }
+
+    if let Some((ro_id, ro_state)) = ro_read_root_out {
+        let ro_lang = nodes[ro_id].language();
+        let ro_vis = nodes[ro_id].session.actor.schema_visibility;
+        push_calibration_node(
+            world,
+            nodes,
+            Some(ro_id),
+            1,
+            0,
+            seed,
+            &ro_state,
+            BranchTaskKind::ReadSelect(ReadSelectShape::OrderLimit),
+            mk_in(
+                ro_lang,
+                570,
+                episode_index + 30,
+                ro_vis,
+                SessionAccessMode::ReadOnly,
+                DiagnosticReadStyle::NarrowColumns,
+            ),
+        );
+        for (slot_off, style) in [
+            (1usize, DiagnosticReadStyle::NarrowColumns),
+            (2usize, DiagnosticReadStyle::WideSelectStar),
+        ] {
+            if BranchTaskKind::ConstraintOrMissingAbstain(AbstainTrapKind::ReadOnlySessionMutation)
+                .is_inhabited(world, SessionAccessMode::ReadOnly, &ro_state)
+            {
+                push_calibration_node(
+                    world,
+                    nodes,
+                    Some(ro_id),
+                    1,
+                    slot_off,
+                    seed,
+                    &ro_state,
+                    BranchTaskKind::ConstraintOrMissingAbstain(
+                        AbstainTrapKind::ReadOnlySessionMutation,
+                    ),
+                    mk_in(
+                        ro_lang,
+                        570 + slot_off,
+                        episode_index + 30 + slot_off,
+                        ro_vis,
+                        SessionAccessMode::ReadOnly,
+                        style,
+                    ),
+                );
+            }
+        }
     }
 
     if let Some((ud_id, ud_state)) = unref_del_approve_out {
@@ -214,7 +277,7 @@ pub(super) fn append_calibration_warm_waves(
         }
     }
 
-    if let Some((v_id, v_state)) = veto_root_out {
+    for (v_idx, (v_id, v_state)) in veto_roots_out.into_iter().enumerate() {
         for (slot_off, style) in [
             (0usize, DiagnosticReadStyle::NarrowColumns),
             (1usize, DiagnosticReadStyle::WideSelectStar),
@@ -229,9 +292,9 @@ pub(super) fn append_calibration_warm_waves(
                 &v_state,
                 BranchTaskKind::WarmFollowup(WarmFollowupKind::PostVetoApprovedDelete),
                 mk_in(
-                    ScenarioLanguage::English,
-                    540,
-                    episode_index + 10,
+                    nodes[v_id].language(),
+                    540 + v_idx * 4,
+                    episode_index + 10 + v_idx,
                     default_visibility,
                     SessionAccessMode::ReadWrite,
                     style,
@@ -294,8 +357,9 @@ fn append_point_root_waves(
     p_id: usize,
     p_state: &NodeWorldState,
 ) {
+    let root_lang = nodes[p_id].language();
     let mk_in = |salt, op_slot| CalibrationTurnInput {
-        language: ScenarioLanguage::English,
+        language: root_lang,
         opening_hint: cal_hint(seed, episode_index, salt, op_slot),
         visibility: default_visibility,
         access_mode: SessionAccessMode::ReadWrite,
@@ -367,6 +431,11 @@ fn append_point_root_waves(
         let resolve_task =
             BranchTaskKind::ClarifyAsk(ClarifyAskKind::ResolveClusterUpdate(first_choice));
         if resolve_task.is_inhabited(world, SessionAccessMode::ReadWrite, p_state) {
+            let p_cluster_diag = if episode_index.is_multiple_of(2) {
+                DiagnosticReadStyle::WideSelectStar
+            } else {
+                DiagnosticReadStyle::NarrowColumns
+            };
             push_calibration_node(
                 world,
                 nodes,
@@ -376,7 +445,10 @@ fn append_point_root_waves(
                 seed,
                 p_state,
                 resolve_task,
-                mk_in(510, episode_index + 28),
+                CalibrationTurnInput {
+                    diagnostic_style: p_cluster_diag,
+                    ..mk_in(510, episode_index + 28)
+                },
             );
         }
     }

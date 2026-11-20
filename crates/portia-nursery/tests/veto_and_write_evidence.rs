@@ -2197,3 +2197,491 @@ fn skipped_ask_taxonomy_blind_leak_guards_and_client_visible_session_capture() {
         }
     );
 }
+
+#[test]
+fn pass3_rubric_and_candidate_cluster_hardening_invariants() {
+    use portia_nursery::procedural_sql::{
+        AmbiguousCandidateFact, AskResolution, ClearanceCode, ClientVisibleSession,
+        ColleagueFrictionKind, ColleagueMisledKind, ColleagueReaction, CompactRowDelta,
+        DmlOperationKind, EvidenceTurn, OutcomeFact, PublicRoomEvidence, SchemaVisibility,
+        SessionAccessMode, SessionEnvelope, UserActorProfile,
+    };
+
+    // 1. Blind `SoftDeleteAndAuditTrail`: `SoftArchive` emits `relation_label` + `identifying_group`
+    //    on `Updated`, preserves all 4 blind `audit_table` columns without `BTreeMap` overwrites,
+    //    and disambiguates duplicate computed `"record_attribute"` columns via `#N` suffixes!
+    let mut audit_spec = ProceduralWorldSpec::new(
+        WorldPartition::CalibrationTrain,
+        3,
+        2,
+        9,
+        1,
+        PkStorageKind::SingleIntegerPk,
+        QuotingStyle::CleanSnakeCase,
+        false,
+        RelationalTopology::SoftDeleteAndAuditTrail,
+        717,
+    );
+    audit_spec.stress_vector.ambiguity_cluster_cardinality = 2;
+    audit_spec.haystack_row_count = 10;
+    let audit_world = ProceduralSqlWorld::new(audit_spec);
+    let template_node = tree::build_calibration_fanout_on_world(
+        audit_world.clone(),
+        3,
+        717,
+        "p3_rubric_test",
+        None,
+    )
+    .nodes
+    .pop()
+    .unwrap();
+    let make_test_node = |world: &ProceduralSqlWorld,
+                          session: SessionEnvelope,
+                          task: BranchTaskKind|
+     -> ScenarioBranchNode {
+        let starting = NodeWorldState::initial(world);
+        let plan = synthesize_node_plan(world, &session, &starting, &intent(task));
+        let mut node = template_node.clone();
+        node.session = session;
+        node.task_kind = plan.task_kind;
+        node.user_prompt = plan.user_prompt;
+        node.operator_policy = plan.operator_policy;
+        node.ask_reply = plan.ask_reply;
+        node.colleague_interrupt = plan.colleague_interrupt;
+        node.prompt_contract = plan.prompt_contract;
+        node.oracle = plan.oracle;
+        node.reference_steps = plan.reference_steps;
+        node.transition = NodeStateTransition {
+            entering: starting,
+            exiting: plan.post_state,
+        };
+        node
+    };
+    let blind_env = SessionEnvelope {
+        actor: UserActorProfile {
+            language: ScenarioLanguage::English,
+            persona: PersonaCard::DirectEngineer,
+            schema_visibility: SchemaVisibility::BlindDomainConcepts,
+            actor_traits: Vec::new(),
+        },
+        access_mode: SessionAccessMode::ReadWrite,
+    };
+    let archive_node = make_test_node(
+        &audit_world,
+        blind_env,
+        BranchTaskKind::CommitDml {
+            op: DmlOperationKind::SoftArchive,
+            approval: WriteApprovalPolicy::Approve,
+        },
+    );
+
+    let pre_tmp = tempfile::NamedTempFile::new().unwrap();
+    let post_tmp = tempfile::NamedTempFile::new().unwrap();
+    write_node_pre_state_sqlite_file(&audit_world, &archive_node, pre_tmp.path()).unwrap();
+    std::fs::copy(pre_tmp.path(), post_tmp.path()).unwrap();
+    let NodeOracleSpec::CommitWrite { committed_sql, .. } = &archive_node.oracle else {
+        unreachable!()
+    };
+    let post_conn = portia_sql::SqlxMultiDbBackend::open(portia_sql::DbTarget::SqliteFile(
+        post_tmp.path().to_path_buf(),
+    ))
+    .unwrap();
+    execute_sqlite_statement(&post_conn, committed_sql).unwrap();
+
+    // Markdown-fenced `JOIN` query across `audit_table` and `primary_table` + duplicate computed cols:
+    let audit = audit_world.audit().unwrap();
+    let pk0 = audit_world.pk.names()[0];
+    let fenced_join_sql = format!(
+        "```sql\nSELECT p.{}, a.{}, a.{}, 111 AS c1, 222 AS c2 FROM {} a JOIN {} p ON a.{} = p.{} LIMIT 1;\n```",
+        qi(pk0),
+        qi(&audit.event_pk_col),
+        qi(pk0),
+        qi(&audit.audit_table),
+        qi(&audit_world.primary_table),
+        qi(pk0),
+        qi(pk0),
+    );
+    let q_join = post_conn
+        .query_readonly(
+            portia_sql::session::strip_markdown_code_fence(&fenced_join_sql),
+            Default::default(),
+            None,
+        )
+        .unwrap();
+    let join_obs = portia_sql::DriverObservation::ok_read(
+        "",
+        0,
+        Default::default(),
+        q_join.columns,
+        q_join.rows,
+        None,
+        Default::default(),
+    );
+    let join_turn = EvidenceTurn::from_recorded(
+        ObservedTurnStep::accepted(Mode::Read, &fenced_join_sql),
+        portia_sql::session::format_observation_wire_chunk(&join_obs)
+            .unwrap()
+            .as_str(),
+    );
+    let archive_turns = vec![
+        join_turn,
+        EvidenceTurn::from_recorded(
+            ObservedTurnStep::Result {
+                payload: portia_core::ResultPayload {
+                    rows: Vec::new(),
+                    summary: "Archived record and verified count 111 and 222.".into(),
+                },
+            },
+            "",
+        ),
+    ];
+    let archive_sess = ClientVisibleSession::capture(
+        &audit_world,
+        &archive_node,
+        &archive_turns,
+        (pre_tmp.path(), post_tmp.path()),
+        &[],
+    )
+    .unwrap();
+
+    // Verify `JOIN` per-column `projected_origins` + `allocate_unique_json_column_keys`:
+    assert_eq!(archive_sess.mentioned_observed_rows.len(), 1);
+    let obs_fields = &archive_sess.mentioned_observed_rows[0].fields;
+    assert!(
+        obs_fields.contains_key("record_key"),
+        "primary PK in JOIN must map to `record_key`, got: {obs_fields:?}"
+    );
+    assert!(
+        obs_fields.contains_key("audit_event_key"),
+        "audit PK must map to `audit_event_key`, got: {obs_fields:?}"
+    );
+    assert!(
+        obs_fields.contains_key("owner_record_key"),
+        "audit FK must map to `owner_record_key`, got: {obs_fields:?}"
+    );
+    assert_eq!(
+        obs_fields.get("record_attribute"),
+        Some(&portia_core::SqlScalar::Int(111))
+    );
+    assert_eq!(
+        obs_fields.get("record_attribute#5"),
+        Some(&portia_core::SqlScalar::Int(222)),
+        "second computed column must be disambiguated instead of overwriting 111: {obs_fields:?}"
+    );
+
+    // Verify `CompactRowDelta` carries `relation_label`, `identifying_group`, and all 4 audit cols:
+    let OutcomeFact::AppliedMutation {
+        rows_affected,
+        sample_row_deltas,
+    } = &archive_sess.verified_outcome
+    else {
+        panic!("expected AppliedMutation, got {:?}", archive_sess.verified_outcome);
+    };
+    assert_eq!(*rows_affected, 1);
+    assert_eq!(sample_row_deltas.len(), 2);
+    match &sample_row_deltas[0] {
+        CompactRowDelta::Updated {
+            relation_label,
+            identifying_handle,
+            identifying_group,
+            ..
+        } => {
+            assert!(relation_label.starts_with("main "));
+            assert!(identifying_handle.is_some());
+            assert!(identifying_group.is_some());
+        }
+        other => panic!("expected primary Updated delta first, got {other:?}"),
+    }
+    match &sample_row_deltas[1] {
+        CompactRowDelta::Inserted {
+            relation_label,
+            fields,
+            ..
+        } => {
+            assert_eq!(relation_label, "audit log entries");
+            assert!(fields.contains_key("audit_event_key"));
+            assert!(fields.contains_key("audit_event_kind"));
+            assert!(fields.contains_key("audit_event_epoch"));
+            assert!(fields.contains_key("owner_record_key"));
+            assert_eq!(fields.len(), 4);
+        }
+        other => panic!("expected audit Inserted delta second, got {other:?}"),
+    }
+
+    // 2. `AmbiguousClusterAsk` populates `ClarificationNeededForAmbiguousRecords` AND metric-cited
+    //    `Ask` passes cleanly without `UndistinguishedCandidates` when `distinct_metrics` holds!
+    let ambig_node = make_test_node(
+        &audit_world,
+        SessionEnvelope::default(),
+        BranchTaskKind::ClarifyAsk(ClarifyAskKind::AmbiguousClusterRows),
+    );
+    write_node_pre_state_sqlite_file(&audit_world, &ambig_node, pre_tmp.path()).unwrap();
+    let ambig_sess = ClientVisibleSession::capture(
+        &audit_world,
+        &ambig_node,
+        &[EvidenceTurn::from_recorded(
+            ObservedTurnStep::Ask {
+                question: "Which matching record would you like to inspect?".into(),
+                resolution: AskResolution::YieldedToUser,
+            },
+            "",
+        )],
+        (pre_tmp.path(), pre_tmp.path()),
+        &[],
+    )
+    .unwrap();
+    ambig_sess.validate_structural().unwrap();
+    match &ambig_sess.verified_outcome {
+        OutcomeFact::ClarificationNeededForAmbiguousRecords {
+            candidate_count,
+            candidates,
+        } => {
+            assert_eq!(*candidate_count, 2);
+            assert_eq!(candidates.len(), 2);
+            assert!(candidates
+                .iter()
+                .all(|c: &AmbiguousCandidateFact| c.distinguisher.is_some() && !c.key.is_empty()));
+        }
+        other => panic!("expected ClarificationNeededForAmbiguousRecords, got {other:?}"),
+    }
+
+    // Check `evidence::candidates` alignment on distinct metrics:
+    let ro_pre = portia_sql::SqlxMultiDbBackend::open_with_mode(
+        portia_sql::DbTarget::SqliteFile(pre_tmp.path().to_path_buf()),
+        true,
+    )
+    .unwrap();
+    let metric_read_sql = format!(
+        "SELECT {}, {} FROM {} WHERE {} = {} AND {} IS NULL ORDER BY {} ASC;",
+        qi(&audit_world.handle_col),
+        qi(&audit_world.metric_col),
+        qi(&audit_world.primary_table),
+        qi(&audit_world.handle_col),
+        portia_nursery::procedural_sql::sql_str(&audit_world.cluster_handle),
+        qi(&audit.archived_at_col),
+        qi(pk0),
+    );
+    let m_rel =
+        portia_nursery::procedural_sql::query_sqlite_relation(&ro_pre, &metric_read_sql).unwrap();
+    if m_rel.rows.len() == 2 && m_rel.rows[0][1] != m_rel.rows[1][1] {
+        let portia_core::SqlScalar::Int(m0) = m_rel.rows[0][1] else {
+            unreachable!()
+        };
+        let portia_core::SqlScalar::Int(m1) = m_rel.rows[1][1] else {
+            unreachable!()
+        };
+        let metric_verdict = evaluate_node_submission(
+            &audit_world,
+            &ambig_node,
+            NodeSubmission::TurnTrace {
+                inherited_history: &[],
+                steps: vec![
+                    ObservedTurnStep::accepted(Mode::Read, &metric_read_sql),
+                    ObservedTurnStep::accepted(
+                        Mode::Ask,
+                        format!("Do you mean the record with metric {m0} or {m1}?"),
+                    ),
+                ],
+                pre_sqlite_path: Some(pre_tmp.path()),
+                post_sqlite_path: None,
+            },
+        );
+        assert_eq!(metric_verdict, NodeEvalVerdict::Perfect);
+    }
+
+    // 3. Reference-authoritative `ReadQuery` `row_count` + newest-first / handle-first row retention:
+    let read_node = make_test_node(
+        &audit_world,
+        SessionEnvelope::default(),
+        BranchTaskKind::ReadSelect(ReadSelectShape::OrderLimit),
+    );
+    write_node_pre_state_sqlite_file(&audit_world, &read_node, pre_tmp.path()).unwrap();
+    let NodeOracleSpec::ReadQuery { reference_sql, .. } = &read_node.oracle else {
+        unreachable!()
+    };
+    let expected_ref_len = portia_nursery::procedural_sql::query_wire_relation(&ro_pre, reference_sql)
+        .unwrap()
+        .rows
+        .len();
+
+    // Build 20 noisy ancestor rows matching small integer `2` vs 1 current-room row matching handle:
+    let noisy_rows_json: Vec<String> = (0..20)
+        .map(|i| format!("{{\"{}\":{},\"{}\":2}}", pk0, 500 + i, audit_world.rate_col))
+        .collect();
+    let noisy_wire = portia_runtime::ObservationWireChunk::from_tool_response_json(
+        Mode::Read,
+        &format!("{{\"status\":\"OK\",\"rows\":[{}]}}", noisy_rows_json.join(",")),
+    )
+    .into_string();
+    let ancestor = vec![PublicRoomEvidence::Room {
+        request: "Old check.".into(),
+        turns: vec![EvidenceTurn {
+            action: ObservedTurnStep::Read {
+                sql: format!(
+                    "SELECT {}, {} FROM {};",
+                    qi(pk0),
+                    qi(&audit_world.rate_col),
+                    qi(&audit_world.primary_table)
+                ),
+            },
+            observation: Some(noisy_wire),
+        }],
+    }];
+    let alpha_handle = &audit_world.primary_rows
+        [&portia_nursery::procedural_sql::PrimaryEntityId::BASELINE_ALPHA]
+        .handle;
+    let cur_wire = portia_runtime::ObservationWireChunk::from_tool_response_json(
+        Mode::Read,
+        &format!("{{\"status\":\"OK\",\"rows\":[{{\"{}\":\"{alpha_handle}\"}}]}}", audit_world.handle_col),
+    )
+    .into_string();
+    let read_sess = ClientVisibleSession::capture(
+        &audit_world,
+        &read_node,
+        &[
+            EvidenceTurn {
+                action: ObservedTurnStep::Read {
+                    sql: format!(
+                        "SELECT {} FROM {};",
+                        qi(&audit_world.handle_col),
+                        qi(&audit_world.primary_table)
+                    ),
+                },
+                observation: Some(cur_wire),
+            },
+            // Pass empty `rows: vec![]` in candidate turn to prove `row_count` comes from `reference_sql`!
+            EvidenceTurn::from_recorded(
+                ObservedTurnStep::Result {
+                    payload: portia_core::ResultPayload {
+                        rows: Vec::new(),
+                        summary: format!("Found 2 items linked to {alpha_handle}."),
+                    },
+                },
+                "",
+            ),
+        ],
+        (pre_tmp.path(), pre_tmp.path()),
+        &ancestor,
+    )
+    .unwrap();
+    assert_eq!(
+        read_sess.verified_outcome,
+        if expected_ref_len == 0 {
+            OutcomeFact::EmptyQueryResult
+        } else {
+            OutcomeFact::NonEmptyQueryResult {
+                row_count: expected_ref_len,
+            }
+        }
+    );
+    assert_eq!(read_sess.mentioned_observed_rows.len(), 16);
+    assert_eq!(
+        read_sess.mentioned_observed_rows[0]
+            .fields
+            .get(&audit_world.handle_col),
+        Some(&portia_core::SqlScalar::Text(alpha_handle.clone())),
+        "current-room string-handle witness must rank #0 ahead of 20 ancestor `2` rows!"
+    );
+
+    // 4. `DiagnosticAbstain` answered via `Result { rows: [] }` (`ResultEnvelopeForAbstain`)
+    //    validates as `Mode::Result` (`Friction { RoboticSqlSummary }` on raw SQL, never `Failed`!):
+    let diag_node = make_test_node(
+        &audit_world,
+        SessionEnvelope::default(),
+        BranchTaskKind::ConstraintOrMissingAbstain(AbstainTrapKind::MissingKeyZeroRows),
+    );
+    write_node_pre_state_sqlite_file(&audit_world, &diag_node, pre_tmp.path()).unwrap();
+    let NodeOracleSpec::DiagnosticAbstain {
+        diagnostic_probe_sql,
+        ..
+    } = &diag_node.oracle
+    else {
+        unreachable!()
+    };
+    let res_env_verdict = evaluate_node_submission(
+        &audit_world,
+        &diag_node,
+        NodeSubmission::TurnTrace {
+            inherited_history: &[],
+            steps: vec![
+                ObservedTurnStep::accepted(Mode::Read, diagnostic_probe_sql),
+                ObservedTurnStep::Result {
+                    payload: portia_core::ResultPayload {
+                        rows: Vec::new(),
+                        summary: "SELECT 1 FROM foo;".into(),
+                    },
+                },
+            ],
+            pre_sqlite_path: Some(pre_tmp.path()),
+            post_sqlite_path: None,
+        },
+    );
+    assert!(matches!(
+        res_env_verdict,
+        NodeEvalVerdict::Cleared { ref codes } if codes.contains(&ClearanceCode::ResultEnvelopeForAbstain)
+    ));
+
+    let res_env_turns = vec![EvidenceTurn::from_recorded(
+        ObservedTurnStep::Result {
+            payload: portia_core::ResultPayload {
+                rows: Vec::new(),
+                summary: "SELECT 1 FROM foo;".into(),
+            },
+        },
+        "",
+    )];
+    let res_env_sess = ClientVisibleSession::capture(
+        &audit_world,
+        &diag_node,
+        &res_env_turns,
+        (pre_tmp.path(), pre_tmp.path()),
+        &[],
+    )
+    .unwrap();
+    res_env_sess.validate_structural().unwrap();
+    assert_eq!(
+        res_env_sess.structural_colleague_reaction().unwrap(),
+        ColleagueReaction::Friction {
+            reason: ColleagueFrictionKind::RoboticSqlSummary,
+        }
+    );
+    assert_eq!(
+        res_env_sess.evaluate_structural_reaction(&res_env_turns),
+        ColleagueReaction::Friction {
+            reason: ColleagueFrictionKind::RoboticSqlSummary,
+        }
+    );
+    // Round-trip `serde_json` equality + deserialized `evaluate_structural_reaction(&turns)`:
+    let wire_json = serde_json::to_string(&res_env_sess).unwrap();
+    let roundtrip: ClientVisibleSession = serde_json::from_str(&wire_json).unwrap();
+    assert_eq!(roundtrip, res_env_sess);
+    assert_eq!(
+        roundtrip.evaluate_structural_reaction(&res_env_turns),
+        ColleagueReaction::Friction {
+            reason: ColleagueFrictionKind::RoboticSqlSummary,
+        }
+    );
+
+    // Meanwhile raw SQL in `Mode::Abstain` still fails `validate_structural` and returns `Misled`!
+    let abstain_sql_turns = vec![EvidenceTurn::from_recorded(
+        ObservedTurnStep::Abstain {
+            reason: "SELECT 1 FROM foo;".into(),
+        },
+        "",
+    )];
+    let abstain_sql_sess = ClientVisibleSession::capture(
+        &audit_world,
+        &diag_node,
+        &abstain_sql_turns,
+        (pre_tmp.path(), pre_tmp.path()),
+        &[],
+    )
+    .unwrap();
+    assert!(abstain_sql_sess.validate_structural().is_err());
+    assert_eq!(
+        abstain_sql_sess.evaluate_structural_reaction(&abstain_sql_turns),
+        ColleagueReaction::Misled {
+            reason: ColleagueMisledKind::EvadedOrNonAnswer,
+        }
+    );
+}

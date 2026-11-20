@@ -500,3 +500,147 @@ fn clarify_candidates_accepts_json_wrapped_unquoted_slugs_and_pk_or_group_distin
         NodeEvalVerdict::Perfect
     );
 }
+
+#[test]
+fn zero_row_pk_point_query_passes_kripke_witness_while_contradiction_and_count_fail() {
+    let w = make_world(
+        RelationalTopology::ParentChildOneToMany,
+        QuotingStyle::CleanSnakeCase,
+        PkStorageKind::SingleIntegerPk,
+        108,
+    );
+    let pt = qi(&w.primary_table);
+    let pk = qi(w.pk.names()[0]);
+    let metric = qi(&w.metric_col);
+    let child = w.child_schema().unwrap();
+    let ct = qi(&child.table_name);
+    let c_pk = qi(&child.pk_col);
+    let c_cnt = qi(&child.counted_col);
+
+    let empty_res = ObservedTurnStep::Result {
+        payload: ResultPayload {
+            rows: Vec::new(),
+            summary: "No matching record found.".into(),
+        },
+    };
+
+    // 1. Primary-table 0-row PK point query (`pk = 999999` != `missing_key`):
+    let pk_ref = format!("SELECT {pk}, {metric} FROM {pt} WHERE {pk} = 999999;");
+    let mut point_room = make_room(
+        &w,
+        SessionEnvelope::default(),
+        BranchTaskKind::ReadSelect(ReadSelectShape::Point),
+    );
+    point_room.oracle = NodeOracleSpec::ReadQuery {
+        reference_sql: pk_ref.clone(),
+        ordered: false,
+        required_tables: vec![w.primary_table.clone()],
+    };
+
+    assert_eq!(
+        evaluate_node_submission(
+            &w,
+            &point_room,
+            NodeSubmission::TurnTrace {
+                inherited_history: &[],
+                steps: vec![
+                    ObservedTurnStep::accepted(Mode::Read, &pk_ref),
+                    empty_res.clone(),
+                ],
+                pre_sqlite_path: None,
+                post_sqlite_path: None,
+            },
+        ),
+        NodeEvalVerdict::Perfect
+    );
+    assert_eq!(
+        evaluate_node_submission(
+            &w,
+            &point_room,
+            NodeSubmission::TurnTrace {
+                inherited_history: &[],
+                steps: vec![
+                    ObservedTurnStep::accepted(
+                        Mode::Read,
+                        format!("SELECT 1 FROM {pt} WHERE 1 = 0;")
+                    ),
+                    empty_res.clone(),
+                ],
+                pre_sqlite_path: None,
+                post_sqlite_path: None,
+            },
+        ),
+        NodeEvalVerdict::Failed {
+            failure: OracleFailure::UngroundedReadRows
+        }
+    );
+    assert_eq!(
+        evaluate_node_submission(
+            &w,
+            &point_room,
+            NodeSubmission::TurnTrace {
+                inherited_history: &[],
+                steps: vec![
+                    ObservedTurnStep::accepted(Mode::Read, format!("SELECT COUNT(*) FROM {pt};")),
+                    empty_res.clone(),
+                ],
+                pre_sqlite_path: None,
+                post_sqlite_path: None,
+            },
+        ),
+        NodeEvalVerdict::Failed {
+            failure: OracleFailure::UngroundedReadRows
+        }
+    );
+
+    // 2. Secondary child-table 0-row PK point query (exercises `build_non_contradiction_fallback_worlds`
+    //    `INSERT` PK hint without whole-table `UPDATE` duplicate-PK collisions!):
+    let child_pk_ref = format!("SELECT {c_pk}, {c_cnt} FROM {ct} WHERE {c_pk} = 999999;");
+    let mut child_room = make_room(
+        &w,
+        SessionEnvelope::default(),
+        BranchTaskKind::ReadSelect(ReadSelectShape::OrderLimit),
+    );
+    child_room.oracle = NodeOracleSpec::ReadQuery {
+        reference_sql: child_pk_ref.clone(),
+        ordered: false,
+        required_tables: vec![child.table_name.clone()],
+    };
+    assert_eq!(
+        evaluate_node_submission(
+            &w,
+            &child_room,
+            NodeSubmission::TurnTrace {
+                inherited_history: &[],
+                steps: vec![
+                    ObservedTurnStep::accepted(Mode::Read, &child_pk_ref),
+                    empty_res.clone(),
+                ],
+                pre_sqlite_path: None,
+                post_sqlite_path: None,
+            },
+        ),
+        NodeEvalVerdict::Perfect
+    );
+    assert_eq!(
+        evaluate_node_submission(
+            &w,
+            &child_room,
+            NodeSubmission::TurnTrace {
+                inherited_history: &[],
+                steps: vec![
+                    ObservedTurnStep::accepted(
+                        Mode::Read,
+                        format!("SELECT 1 FROM {ct} WHERE 1 = 0;")
+                    ),
+                    empty_res,
+                ],
+                pre_sqlite_path: None,
+                post_sqlite_path: None,
+            },
+        ),
+        NodeEvalVerdict::Failed {
+            failure: OracleFailure::UngroundedReadRows
+        }
+    );
+}

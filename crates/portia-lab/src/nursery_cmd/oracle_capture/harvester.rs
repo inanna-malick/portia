@@ -18,13 +18,22 @@ use portia_sql::session::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(super) fn validate_calibration_payload(mode: Mode, payload: &str) -> Result<()> {
+pub(super) fn validate_calibration_payload(mode: Mode, payload: &str) -> Result<Option<bool>> {
     match mode {
-        Mode::Result => { portia_core::relay::TypedTurnAction::parse_for_mode(mode, payload)?; }
-        Mode::Abstain => validate_terminal_prose(payload)?,
-        Mode::Probe | Mode::Read | Mode::Ask | Mode::Write => {}
+        Mode::Result => {
+            let portia_core::relay::TypedTurnAction::SubmitResult { payload: res } =
+                portia_core::relay::TypedTurnAction::parse_for_mode(mode, payload)?
+            else {
+                bail!("Mode::Result payload did not parse as TypedTurnAction::SubmitResult");
+            };
+            Ok(Some(res.rows.is_empty()))
+        }
+        Mode::Abstain => {
+            validate_terminal_prose(payload)?;
+            Ok(None)
+        }
+        Mode::Probe | Mode::Read | Mode::Ask | Mode::Write => Ok(None),
     }
-    Ok(())
 }
 
 pub(in crate::nursery_cmd) fn validate_terminal_prose(payload: &str) -> Result<()> {
@@ -203,6 +212,9 @@ pub(in crate::nursery_cmd) struct OnPolicyOracleHarvester<'a> {
     pub(in crate::nursery_cmd) payload_groups: BTreeMap<(Mode, CaptureBoundary, u32), Vec<(usize, u32)>>,
     pub(in crate::nursery_cmd) payload_scope_rows: BTreeMap<Mode, BTreeSet<usize>>,
     pub(in crate::nursery_cmd) row_banks: Vec<WireBankKey>,
+    pub(in crate::nursery_cmd) row_token_ids: Vec<u32>,
+    pub(in crate::nursery_cmd) empty_result_pos2_indices: Vec<usize>,
+    pub(in crate::nursery_cmd) nonempty_result_pos2_indices: Vec<usize>,
     pub(in crate::nursery_cmd) router_background_rows: Vec<usize>,
 }
 
@@ -273,6 +285,9 @@ impl<'a> OnPolicyOracleHarvester<'a> {
             payload_groups: BTreeMap::new(),
             payload_scope_rows: BTreeMap::new(),
             row_banks: Vec::new(),
+            row_token_ids: Vec::new(),
+            empty_result_pos2_indices: Vec::new(),
+            nonempty_result_pos2_indices: Vec::new(),
             router_background_rows: Vec::new(),
         }
     }
@@ -281,6 +296,7 @@ impl<'a> OnPolicyOracleHarvester<'a> {
         &mut self,
         layers: &portia_compiler::wire_layer::LayerMap<CapturedLayerState>,
         bank: WireBankKey,
+        token_id: u32,
         context_label: &str,
     ) -> Result<usize> {
         let (pre_mlp, residual) = extract_layer_pair(
@@ -308,6 +324,7 @@ impl<'a> OnPolicyOracleHarvester<'a> {
         self.row_trajectory_variants
             .push(self.active_trajectory_variant);
         self.row_banks.push(bank);
+        self.row_token_ids.push(token_id);
         Ok(idx)
     }
 
@@ -328,7 +345,7 @@ impl<'a> OnPolicyOracleHarvester<'a> {
         let history = parse_chatml_history_entries(prefix_wire)
             .with_context(|| format!("invalid ChatML role alternation before {rule}"))?;
         let oracle_mode = rule.expected_mode();
-        validate_calibration_payload(oracle_mode, payload_body)?;
+        let result_rows_is_empty = validate_calibration_payload(oracle_mode, payload_body)?;
         let turn_idx = self.turn_counter;
         self.turn_counter += 1;
         let req_layers = match self.aux_layer {
@@ -360,9 +377,14 @@ impl<'a> OnPolicyOracleHarvester<'a> {
             "reconstructed CalibrationHistoryEntry prefix drifted from caller prefix_wire on {rule}"
         );
 
+        let decision_tok_id = turn_cap
+            .router_background
+            .first()
+            .map_or(0, |s| s.token_id);
         let row_idx = self.push_captured_state(
             &turn_cap.router_decision_layers,
             WireBankKey(CartridgeBank::OrientTrunk),
+            decision_tok_id,
             &format!("{rule}/router_decision"),
         )?;
         self.groups.entry(rule).or_default().push(row_idx);
@@ -371,6 +393,7 @@ impl<'a> OnPolicyOracleHarvester<'a> {
             let bg_idx = self.push_captured_state(
                 &bg_step.captured_layers,
                 WireBankKey(CartridgeBank::OrientTrunk),
+                bg_step.token_id,
                 &format!("{rule}/router_background/{}", bg_step.token_id),
             )?;
             self.router_background_rows.push(bg_idx);
@@ -382,6 +405,7 @@ impl<'a> OnPolicyOracleHarvester<'a> {
             let idx = self.push_captured_state(
                 &row.preceding_layers,
                 plan_bank,
+                row.target_token_id,
                 &format!("{rule}/plan_step/{}", row.step_index),
             )?;
             if oracle_mode == Mode::Probe {
@@ -426,8 +450,18 @@ impl<'a> OnPolicyOracleHarvester<'a> {
             let idx = self.push_captured_state(
                 &row.captured_layers,
                 payload_bank,
+                row.target_token_id,
                 &format!("{rule}/{}", row.boundary),
             )?;
+            if let Some(is_empty_rows) = result_rows_is_empty {
+                if row.position == 2 && !matches!(row.boundary, CaptureBoundary::CloseTag { .. }) {
+                    if is_empty_rows {
+                        self.empty_result_pos2_indices.push(idx);
+                    } else {
+                        self.nonempty_result_pos2_indices.push(idx);
+                    }
+                }
+            }
             self.payload_scope_rows
                 .entry(oracle_mode)
                 .or_default()

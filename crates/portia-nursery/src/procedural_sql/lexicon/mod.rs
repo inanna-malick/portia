@@ -168,6 +168,15 @@ pub struct DomainLexiconPack {
     pub dormant_group: &'static str,
 }
 
+impl DomainLexiconPack {
+    /// Hyphen-delimited child remark literal (`inv-lot-memo-d`) guaranteed never to substring-match
+    /// snake_case/spaced physical column names (`inv_lot_no`) under `BlindDomainConcepts`.
+    #[must_use]
+    pub fn child_note_literal(&self, slot_suffix: &str) -> String {
+        format!("{}-memo-{slot_suffix}", self.child_noun.replace('_', "-"))
+    }
+}
+
 pub const TRAIN_DOMAIN_COUNT: usize = 26;
 pub const EVAL_DOMAIN_COUNT: usize = 38;
 /// Minimum guaranteed domain count per partition (`TRAIN_DOMAIN_COUNT = 26`, `EVAL_DOMAIN_COUNT = 38`).

@@ -5,8 +5,48 @@ use portia_core::domain::{CollisionLocus, NeedleDepthBand};
 use crate::roguelite_lattice::model::dimensions::{RogueliteDimension, NUM_ROGUELITE_DIMENSIONS};
 use crate::roguelite_lattice::model::stress_vector::RogueliteStressVector;
 
+const NUM_SHRINK_AXES: usize = NUM_ROGUELITE_DIMENSIONS + 4;
+
+const fn get_shrink_axis(v: &RogueliteStressVector, cursor: usize) -> usize {
+    if cursor < NUM_ROGUELITE_DIMENSIONS {
+        v.get_dimension(RogueliteDimension::ALL[cursor])
+    } else {
+        match cursor - NUM_ROGUELITE_DIMENSIONS {
+            0 => v.deprecated_decoy_columns,
+            1 => v.fk_chain_depth,
+            2 => v.needle_depth_rank(),
+            _ => v.collision_locus_rank(),
+        }
+    }
+}
+
+const fn with_shrink_axis(
+    v: &RogueliteStressVector,
+    cursor: usize,
+    raw: usize,
+) -> RogueliteStressVector {
+    if cursor < NUM_ROGUELITE_DIMENSIONS {
+        v.with_dimension(RogueliteDimension::ALL[cursor], raw)
+    } else {
+        match cursor - NUM_ROGUELITE_DIMENSIONS {
+            0 => v.with_deprecated_decoy_columns(raw),
+            1 => v.with_fk_chain_depth(raw),
+            2 => v.with_needle_depth_rank(raw),
+            _ => v.with_collision_locus_rank(raw),
+        }
+    }
+}
+
+const fn min_usize(a: usize, b: usize) -> usize {
+    if a < b {
+        a
+    } else {
+        b
+    }
+}
+
 /// Stateful `ValueTree` shrinker for [`RogueliteStressVector`] that shrinks any failing
-/// coordinate toward [`RogueliteStressVector::sweet_spot_baseline`].
+/// coordinate monotonically toward `baseline.min(initial)` across all 9 stress axes (`0` upward mutation!).
 #[derive(Debug, Clone)]
 pub struct RogueliteValueTree {
     initial: RogueliteStressVector,
@@ -20,34 +60,15 @@ pub struct RogueliteValueTree {
 
 impl RogueliteValueTree {
     pub const fn new(initial: RogueliteStressVector) -> Self {
-        let base = RogueliteStressVector::sweet_spot_baseline();
-        let lo0 = base.row_haystack_size;
-        let hi0 = if initial.row_haystack_size > lo0 {
-            initial.row_haystack_size
-        } else {
-            lo0
-        };
-        Self {
-            initial,
-            baseline: base,
-            current: initial,
-            active_dim_cursor: 0,
-            lo_bound: lo0,
-            hi_fail: hi0,
-            probing: false,
-        }
+        Self::with_custom_baseline(initial, RogueliteStressVector::sweet_spot_baseline())
     }
 
     pub const fn with_custom_baseline(
         initial: RogueliteStressVector,
         baseline: RogueliteStressVector,
     ) -> Self {
-        let lo0 = baseline.row_haystack_size;
-        let hi0 = if initial.row_haystack_size > lo0 {
-            initial.row_haystack_size
-        } else {
-            lo0
-        };
+        let hi0 = initial.row_haystack_size;
+        let lo0 = min_usize(baseline.row_haystack_size, hi0);
         Self {
             initial,
             baseline,
@@ -67,32 +88,31 @@ impl RogueliteValueTree {
         self.initial
     }
 
-    /// Attempt to simplify `current` one binary-search step closer to `baseline` along the active dimension.
+    /// Attempt to simplify `current` one binary-search step closer to `baseline.min(current)` along the active axis.
     pub fn simplify_step(&mut self) -> bool {
-        if self.active_dim_cursor >= NUM_ROGUELITE_DIMENSIONS {
+        if self.active_dim_cursor >= NUM_SHRINK_AXES {
             return false;
         }
 
         if self.probing {
-            let dim = RogueliteDimension::ALL[self.active_dim_cursor];
-            self.hi_fail = self.current.get_dimension(dim);
+            self.hi_fail = get_shrink_axis(&self.current, self.active_dim_cursor);
             self.probing = false;
         }
 
-        while self.active_dim_cursor < NUM_ROGUELITE_DIMENSIONS {
-            let dim = RogueliteDimension::ALL[self.active_dim_cursor];
+        while self.active_dim_cursor < NUM_SHRINK_AXES {
             if self.lo_bound < self.hi_fail {
                 let probe = self.lo_bound + (self.hi_fail - 1 - self.lo_bound) / 2;
-                self.current = self.current.with_dimension(dim, probe);
+                self.current = with_shrink_axis(&self.current, self.active_dim_cursor, probe);
                 self.probing = true;
                 return true;
             }
-            self.current = self.current.with_dimension(dim, self.hi_fail);
+            self.current = with_shrink_axis(&self.current, self.active_dim_cursor, self.hi_fail);
             self.active_dim_cursor += 1;
-            if self.active_dim_cursor < NUM_ROGUELITE_DIMENSIONS {
-                let next_dim = RogueliteDimension::ALL[self.active_dim_cursor];
-                self.lo_bound = self.baseline.get_dimension(next_dim);
-                self.hi_fail = self.current.get_dimension(next_dim).max(self.lo_bound);
+            if self.active_dim_cursor < NUM_SHRINK_AXES {
+                let cur_val = get_shrink_axis(&self.current, self.active_dim_cursor);
+                let base_val = get_shrink_axis(&self.baseline, self.active_dim_cursor);
+                self.lo_bound = base_val.min(cur_val);
+                self.hi_fail = cur_val;
                 self.probing = false;
             }
         }
@@ -102,13 +122,12 @@ impl RogueliteValueTree {
     /// Called when the previous `simplify_step()` probe passed the test (`!fails(current)`),
     /// raising `lo_bound = probe + 1` and restoring `current` to `hi_fail`.
     pub fn complicate_step(&mut self) -> bool {
-        if !self.probing || self.active_dim_cursor >= NUM_ROGUELITE_DIMENSIONS {
+        if !self.probing || self.active_dim_cursor >= NUM_SHRINK_AXES {
             return false;
         }
-        let dim = RogueliteDimension::ALL[self.active_dim_cursor];
-        let passed_probe = self.current.get_dimension(dim);
+        let passed_probe = get_shrink_axis(&self.current, self.active_dim_cursor);
         self.lo_bound = (passed_probe + 1).min(self.hi_fail);
-        self.current = self.current.with_dimension(dim, self.hi_fail);
+        self.current = with_shrink_axis(&self.current, self.active_dim_cursor, self.hi_fail);
         self.probing = false;
         true
     }

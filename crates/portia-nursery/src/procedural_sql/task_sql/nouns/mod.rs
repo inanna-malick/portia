@@ -3,13 +3,15 @@
 //! `BlindDomainConcepts` mode (`0` double-determiners, `0` raw `('...', 12)` tuple coaching,
 //! and localized `AND` / `IS NULL` / `NULL` connectors across all 8 languages).
 
+mod polish;
+
+pub(super) use polish::polish_localized_prompt;
+
 use super::TurnSynthCtx;
 use crate::procedural_sql::prompts::ScenarioLanguage;
-use crate::procedural_sql::schema::{
-    qi, sql_ident, sql_str, PrimaryKeyColumns, PrimaryKeyValue, ProceduralSqlWorld,
-};
+use crate::procedural_sql::schema::{qi, ProceduralSqlWorld};
 
-fn display_ident(ident: &str) -> String {
+pub(super) fn display_ident(ident: &str) -> String {
     if ident.contains(' ') {
         format!("\"{ident}\"")
     } else {
@@ -62,18 +64,23 @@ pub(super) fn localized_null_assign(lang: ScenarioLanguage, col: &str) -> String
 }
 
 /// Resolved table/view/column display labels: clean SQL identifiers in `NamedIdentifiers` mode,
-/// or strictly identifier-free localized domain phrases (noun phrases for tables/views, bare
-/// un-determinered role names for columns) in `BlindDomainConcepts` mode.
+/// or strictly identifier-free localized domain phrases (Dative + Accusative noun phrases for
+/// German tables/views, bare un-determinered role names for columns) in `BlindDomainConcepts` mode.
 pub(super) struct PromptNouns {
     pub primary_tbl: String,
+    pub primary_tbl_acc: String,
     pub child_tbl: String,
+    pub child_tbl_acc: String,
     pub leaf_tbl: String,
+    pub leaf_tbl_acc: String,
     pub view_tbl: String,
     pub view_total: String,
     pub right_tbl: String,
+    pub right_tbl_acc: String,
     pub right_label: String,
     pub right_active: String,
     pub link_tbl: String,
+    pub link_tbl_acc: String,
     pub link_weight: String,
     pub audit_tbl: String,
     pub archived_at: String,
@@ -164,15 +171,22 @@ impl PromptNouns {
                 ),
                 None => Default::default(),
             };
+            let primary_tbl = display_ident(&world.primary_table);
+            let eff_child = if child_tbl.is_empty() { mid_tbl } else { child_tbl };
             return Self {
-                primary_tbl: display_ident(&world.primary_table),
-                child_tbl: if child_tbl.is_empty() { mid_tbl } else { child_tbl },
+                primary_tbl_acc: primary_tbl.clone(),
+                primary_tbl,
+                child_tbl_acc: eff_child.clone(),
+                child_tbl: eff_child,
+                leaf_tbl_acc: leaf_tbl.clone(),
                 leaf_tbl,
                 view_tbl,
                 view_total,
+                right_tbl_acc: right_tbl.clone(),
                 right_tbl,
                 right_label,
                 right_active,
+                link_tbl_acc: link_tbl.clone(),
                 link_tbl,
                 link_weight,
                 audit_tbl,
@@ -221,73 +235,134 @@ impl PromptNouns {
         let li = ctx.language().index();
         let pick = |arr: [&str; 8]| arr[li].to_string();
 
-        // Tables/views carry natural noun phrases; columns carry bare attribute role nouns
-        // (`0` leading definite articles!) so `whose {metric}`, `each {pk_cols}`, and
-        // `distinct {group}` compose grammatically across all 8 languages.
+        // Tables/views carry natural noun phrases (`primary_tbl` Dative + `primary_tbl_acc`
+        // Nominative/Accusative in German; non-English blind modes neutralize English `dom` /
+        // `pmet` / `cmet` so zero English concept words leak into non-English sentences).
+        let primary_tbl = [
+            format!("the main {dom} records"),
+            "主业务记录集".to_string(),
+            "el catálogo principal de registros".to_string(),
+            "主レコード台帳".to_string(),
+            "основной реестр записей".to_string(),
+            "dem Hauptbestand".to_string(),
+            "le registre principal".to_string(),
+            "katalog catatan utama".to_string(),
+        ][li]
+        .clone();
+        let primary_tbl_acc = if li == ScenarioLanguage::German.index() {
+            "den Hauptbestand".to_string()
+        } else {
+            primary_tbl.clone()
+        };
+
+        let child_tbl = [
+            format!("the linked {cmet} records"),
+            "关联明细子表".to_string(),
+            "los registros vinculados".to_string(),
+            "関連明細レコード群".to_string(),
+            "связанный реестр записей".to_string(),
+            "den verknüpften Einträgen".to_string(),
+            "les entrées liées".to_string(),
+            "catatan terkait".to_string(),
+        ][li]
+        .clone();
+        let child_tbl_acc = if li == ScenarioLanguage::German.index() {
+            "die verknüpften Einträge".to_string()
+        } else {
+            child_tbl.clone()
+        };
+
+        let leaf_tbl = pick([
+            "the nested detail items",
+            "底层明细条目集",
+            "las líneas de detalle anidadas",
+            "下位の明細項目群",
+            "вложенные детальные позиции",
+            "den untergeordneten Detailpositionen",
+            "les lignes de détail imbriquées",
+            "rincian item bertingkat",
+        ]);
+        let leaf_tbl_acc = if li == ScenarioLanguage::German.index() {
+            "die untergeordneten Detailpositionen".to_string()
+        } else {
+            leaf_tbl.clone()
+        };
+
+        let view_tbl = pick([
+            "the rollup summary view",
+            "汇总视图",
+            "la vista de resumen acumulado",
+            "ロールアップ集計ビュー",
+            "сводное представление",
+            "der Summenübersicht",
+            "la vue récapitulative",
+            "tampilan ringkasan gabungan",
+        ]);
+
+        let right_tbl = pick([
+            "the counterpart directory",
+            "对端对象名录",
+            "el directorio de contrapartes",
+            "関連先ディレクトリ",
+            "справочник связанных объектов",
+            "dem Gegenstückverzeichnis",
+            "le répertoire des contreparties",
+            "direktori pasangan terkait",
+        ]);
+        let right_tbl_acc = if li == ScenarioLanguage::German.index() {
+            "das Gegenstückverzeichnis".to_string()
+        } else {
+            right_tbl.clone()
+        };
+
+        let link_tbl = pick([
+            "the association mapping records",
+            "多对多关联映射集",
+            "el registro de asociaciones",
+            "関連マッピング群",
+            "таблица связей",
+            "der Zuordnungstabelle",
+            "le registre des associations",
+            "catatan pemetaan relasi",
+        ]);
+        let link_tbl_acc = if li == ScenarioLanguage::German.index() {
+            "die Zuordnungstabelle".to_string()
+        } else {
+            link_tbl.clone()
+        };
+
+        let audit_tbl = pick([
+            "the audit history log",
+            "只追加审计日志",
+            "el historial de auditoría",
+            "追記専用監査ログ",
+            "журнал аудита",
+            "dem Prüfprotokoll",
+            "le journal d'audit",
+            "catatan audit riwayat",
+        ]);
+
         Self {
-            primary_tbl: [
-                format!("the main {dom} records"),
-                format!("{dom} 主记录集"),
-                format!("el catálogo principal de {dom}"),
-                format!("{dom} の主レコード群"),
-                format!("основной реестр {dom}"),
-                format!("dem Hauptbestand für {dom}"),
-                format!("le registre principal de {dom}"),
-                format!("katalog utama {dom}"),
-            ][li]
-            .clone(),
-            child_tbl: [
-                format!("the linked {cmet} records"),
-                format!("{cmet} 关联子表"),
-                format!("los registros vinculados de {cmet}"),
-                format!("{cmet} の関連明細群"),
-                format!("связанный реестр {cmet}"),
-                format!("den verknüpften Einträgen für {cmet}"),
-                format!("les entrées liées de {cmet}"),
-                format!("catatan terkait {cmet}"),
-            ][li]
-            .clone(),
-            leaf_tbl: pick([
-                "the nested detail items",
-                "底层明细条目集",
-                "las líneas de detalle anidadas",
-                "下位の明細項目群",
-                "вложенные детальные позиции",
-                "den untergeordneten Detailpositionen",
-                "les lignes de détail imbriquées",
-                "rincian item bertingkat",
-            ]),
-            view_tbl: pick([
-                "the rollup summary view",
-                "汇总视图",
-                "la vista de resumen acumulado",
-                "ロールアップ集計ビュー",
-                "сводное представление",
-                "der Summenübersicht",
-                "la vue récapitulative",
-                "tampilan ringkasan gabungan",
-            ]),
+            primary_tbl,
+            primary_tbl_acc,
+            child_tbl,
+            child_tbl_acc,
+            leaf_tbl,
+            leaf_tbl_acc,
+            view_tbl,
             view_total: [
                 format!("rolled up {cmet} total"),
-                format!("{cmet} 汇总值"),
-                format!("total acumulado de {cmet}"),
-                format!("{cmet} の集計合計"),
-                format!("сводный итог {cmet}"),
-                format!("aggregierte Summe für {cmet}"),
-                format!("total agrégé de {cmet}"),
-                format!("total gabungan {cmet}"),
+                "关联明细汇总值".to_string(),
+                "total acumulado vinculado".to_string(),
+                "関連明細の集計合計".to_string(),
+                "сводный итог связанных записей".to_string(),
+                "aggregierte Gesamtsumme".to_string(),
+                "total agrégé lié".to_string(),
+                "total gabungan terkait".to_string(),
             ][li]
             .clone(),
-            right_tbl: pick([
-                "the counterpart directory",
-                "对端对象名录",
-                "el directorio de contrapartes",
-                "関連先ディレクトリ",
-                "справочник связанных объектов",
-                "dem Gegenstückverzeichnis",
-                "le répertoire des contreparties",
-                "direktori pasangan terkait",
-            ]),
+            right_tbl,
+            right_tbl_acc,
             right_label: pick([
                 "counterpart code",
                 "对端编码",
@@ -308,16 +383,8 @@ impl PromptNouns {
                 "indicateur d'activité",
                 "penanda aktif",
             ]),
-            link_tbl: pick([
-                "the association mapping records",
-                "多对多关联映射集",
-                "el registro de asociaciones",
-                "関連マッピング群",
-                "таблица связей",
-                "der Zuordnungstabelle",
-                "le registre des associations",
-                "catatan pemetaan relasi",
-            ]),
+            link_tbl,
+            link_tbl_acc,
             link_weight: pick([
                 "association weight",
                 "关联权重",
@@ -328,16 +395,7 @@ impl PromptNouns {
                 "poids d'association",
                 "bobot relasi",
             ]),
-            audit_tbl: pick([
-                "the audit history log",
-                "只追加审计日志",
-                "el historial de auditoría",
-                "追記専用監査ログ",
-                "журнал аудита",
-                "dem Prüfprotokoll",
-                "le journal d'audit",
-                "catatan audit riwayat",
-            ]),
+            audit_tbl,
             archived_at: pick([
                 "archive timestamp",
                 "归档时间纪元",
@@ -380,13 +438,13 @@ impl PromptNouns {
             ]),
             metric: [
                 pmet.to_string(),
-                format!("{pmet} 数值"),
-                format!("valor de {pmet}"),
-                pmet.to_string(),
-                format!("показатель {pmet}"),
-                format!("Messwert {pmet}"),
-                format!("mesure de {pmet}"),
-                format!("nilai {pmet}"),
+                "核心指标值".to_string(),
+                "métrica principal".to_string(),
+                "主要メトリクス値".to_string(),
+                "основной показатель".to_string(),
+                "Hauptmesswert".to_string(),
+                "mesure principale".to_string(),
+                "nilai metrik utama".to_string(),
             ][li]
             .clone(),
             rate: pick([
@@ -461,13 +519,13 @@ impl PromptNouns {
             ]),
             child_counted: [
                 cmet.to_string(),
-                format!("{cmet} 读数"),
-                format!("valor de {cmet}"),
-                cmet.to_string(),
-                format!("значение {cmet}"),
-                format!("Zählwert {cmet}"),
-                format!("valeur de {cmet}"),
-                format!("nilai {cmet}"),
+                "子项计数值".to_string(),
+                "conteo vinculado".to_string(),
+                "明細カウント値".to_string(),
+                "связанный счётчик".to_string(),
+                "Zählwert".to_string(),
+                "compteur lié".to_string(),
+                "nilai hitungan terkait".to_string(),
             ][li]
             .clone(),
             child_note: pick([
@@ -550,98 +608,6 @@ impl PromptNouns {
                 "valeur unitaire",
                 "nilai satuan",
             ]),
-        }
-    }
-
-    /// Format a natural key-matching predicate without raw `AND` or blind `('...', 12)` tuple coaching.
-    #[must_use]
-    pub(super) fn key_pred(
-        &self,
-        world: &ProceduralSqlWorld,
-        key: &PrimaryKeyValue,
-        ctx: TurnSynthCtx<'_>,
-    ) -> String {
-        let lang = ctx.language();
-        if !ctx.is_blind() {
-            let q = world.spec.quoting;
-            return match (&world.pk, key) {
-                (PrimaryKeyColumns::Single { col }, PrimaryKeyValue::Single(v)) => {
-                    format!("{} = {v}", sql_ident(col, q))
-                }
-                (PrimaryKeyColumns::TextSlug { col }, PrimaryKeyValue::TextSlug(s)) => {
-                    format!("{} = {}", sql_ident(col, q), sql_str(s))
-                }
-                (
-                    PrimaryKeyColumns::CompositeWithoutRowid { k1_col, k2_col },
-                    PrimaryKeyValue::Composite { k1, k2 },
-                ) => format!(
-                    "{} = {} {} {} = {k2}",
-                    sql_ident(k1_col, q),
-                    sql_str(k1),
-                    localized_and(lang),
-                    sql_ident(k2_col, q),
-                ),
-                (
-                    PrimaryKeyColumns::Single { .. },
-                    PrimaryKeyValue::TextSlug(_) | PrimaryKeyValue::Composite { .. },
-                )
-                | (
-                    PrimaryKeyColumns::TextSlug { .. },
-                    PrimaryKeyValue::Single(_) | PrimaryKeyValue::Composite { .. },
-                )
-                | (
-                    PrimaryKeyColumns::CompositeWithoutRowid { .. },
-                    PrimaryKeyValue::Single(_) | PrimaryKeyValue::TextSlug(_),
-                ) => unreachable!("PrimaryKeyColumns and PrimaryKeyValue match by WorldSpec"),
-            };
-        }
-        self.blind_key_phrase(lang, key)
-    }
-
-    /// Format a concise key reference for `Insert`, `SoftArchive`, `junction_change`, and `Revise` notes.
-    #[must_use]
-    pub(super) fn key_ref(
-        &self,
-        world: &ProceduralSqlWorld,
-        key: &PrimaryKeyValue,
-        ctx: TurnSynthCtx<'_>,
-    ) -> String {
-        if !ctx.is_blind() {
-            return match (&world.pk, key) {
-                (PrimaryKeyColumns::Single { .. } | PrimaryKeyColumns::TextSlug { .. }, _) => {
-                    key.label()
-                }
-                (
-                    PrimaryKeyColumns::CompositeWithoutRowid { k1_col, k2_col },
-                    PrimaryKeyValue::Composite { k1, k2 },
-                ) => format!(
-                    "{} = '{}' {} {} = {k2}",
-                    display_ident(k1_col),
-                    k1,
-                    localized_and(ctx.language()),
-                    display_ident(k2_col),
-                ),
-                (PrimaryKeyColumns::CompositeWithoutRowid { .. }, _) => unreachable!(),
-            };
-        }
-        self.blind_key_phrase(ctx.language(), key)
-    }
-
-    fn blind_key_phrase(&self, lang: ScenarioLanguage, key: &PrimaryKeyValue) -> String {
-        match key {
-            PrimaryKeyValue::Single(id) => format!("{} = {id}", self.pk_cols),
-            PrimaryKeyValue::TextSlug(s) => format!("{} = '{s}'", self.pk_cols),
-            PrimaryKeyValue::Composite { k1, k2 } => [
-                format!("scope tag '{k1}' and sequence number {k2}"),
-                format!("范围标识 '{k1}' 且序号为 {k2}"),
-                format!("etiqueta de ámbito '{k1}' y secuencia {k2}"),
-                format!("スコープ識別 '{k1}' かつ連番 {k2}"),
-                format!("метка области '{k1}' и порядковый номер {k2}"),
-                format!("Bereichskennung '{k1}' und Folgenummer {k2}"),
-                format!("identifiant de portée '{k1}' et numéro {k2}"),
-                format!("penanda cakupan '{k1}' dan nomor urut {k2}"),
-            ][lang.index()]
-            .clone(),
         }
     }
 }

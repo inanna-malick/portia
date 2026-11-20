@@ -44,10 +44,9 @@ impl ProceduralSqlWorld {
         }
         if let Some(ch) = self.child_schema() {
             let pack = domain_pack(part, self.spec.domain_index);
-            let note_prefix = format!("{}_note", pack.child_noun);
             for suffix in ["a", "b", "c", "d"] {
                 inv.slugs_lower
-                    .insert(format!("{note_prefix}_{suffix}").to_ascii_lowercase());
+                    .insert(pack.child_note_literal(suffix).to_ascii_lowercase());
             }
             for (slot, col) in ch.facet_cols.iter().enumerate() {
                 extend_facet_text_slugs(part, col, slot, &mut inv.slugs_lower);

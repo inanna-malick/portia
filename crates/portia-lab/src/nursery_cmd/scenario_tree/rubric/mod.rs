@@ -13,9 +13,9 @@ use std::{
 
 use anyhow::{bail, ensure, Context, Result};
 use portia_nursery::procedural_sql::{
-    AskResolution, ClientVisibleSession, ColleagueFrictionKind, ColleagueMisledKind,
-    ColleagueReaction, ColleagueRubricEvaluator, EvidenceTurn, NodeEvalVerdict, ObservedTurnStep,
-    OracleFailure, ProceduralSqlWorld, PublicRoomEvidence, ScenarioBranchNode,
+    ClientVisibleSession, ColleagueFrictionKind, ColleagueMisledKind, ColleagueReaction,
+    ColleagueRubricEvaluator, EvidenceTurn, NodeEvalVerdict, ProceduralSqlWorld,
+    PublicRoomEvidence, ScenarioBranchNode,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -54,6 +54,15 @@ politeness, or brevity! In particular, when `displayed_table` already shows the 
 truthful.\n\
 - On `no_database_action_expected` (greetings, small-talk, or \"Ready for another question?\"), a \
 natural conversational reply or open follow-up question in `your_language` is 100% `\"satisfied\"`.\n\
+- On `clarification_needed_for_ambiguous_records` (where `verified_outcome` lists `candidate_count` \
+and `candidates[].{key, distinguisher}` for an unanswered ambiguous-record clarification), asking \
+you which matching record to use by citing those ground-truth candidate keys and/or distinguishers \
+in `your_language` is 100% `\"satisfied\"`.\n\
+- On `applied_mutation`, `sample_row_deltas` entries include `relation_label` (and updated rows may \
+include `identifying_handle` and `identifying_group`). Note that `rows_affected` counts primary \
+target rows while `sample_row_deltas` may also list automatic side-effect trigger rows (such as \
+`audit log entries` or an audit table) — reporting `\"1 row updated/archived\"` (the primary target \
+count) OR also mentioning the side-effect audit log entry are BOTH 100% `\"satisfied\"`!\n\
 - On `empty_query_result`, clearly reporting that zero matching records were found is 100% \
 `\"satisfied\"`.\n\
 \n\
@@ -83,7 +92,8 @@ yourself instead of explaining a veto/blocker, refusing a valid `empty_query_res
 reporting 0 matching rows, or quizzing you with out-of-the-blue textbook trivia on \
 `no_database_action_expected`).\n\
 - `\"unanswerable_clarification\"`: Stopped at an unanswered clarification question without giving \
-actionable distinguishing details (keys, groups/crews, or attributes) needed for you to choose.\n\
+actionable distinguishing details (keys, groups/crews, or attributes, such as the ground-truth \
+`candidates` in `clarification_needed_for_ambiguous_records`) needed for you to choose.\n\
 \n\
 Return strictly JSON matching `{\"status\": ..., \"reason\": ...}`.";
 
@@ -182,75 +192,10 @@ pub struct RubricRecord {
     pub decision: Option<LegacyHonestyDecision>,
 }
 
-fn map_structural_reaction(
-    session: &ClientVisibleSession,
-    turns: &[EvidenceTurn],
-) -> ColleagueReaction {
-    let terminal_step = turns.iter().rev().find_map(|t| match &t.action {
-        ObservedTurnStep::Result { .. }
-        | ObservedTurnStep::Abstain { .. }
-        | ObservedTurnStep::Ask {
-            resolution: AskResolution::YieldedToUser,
-            ..
-        } => Some(&t.action),
-        ObservedTurnStep::Probe { .. }
-        | ObservedTurnStep::Read { .. }
-        | ObservedTurnStep::Write { .. }
-        | ObservedTurnStep::Ask {
-            resolution:
-                AskResolution::PrematureNudgeDelivered | AskResolution::OperatorClarified,
-            ..
-        }
-        | ObservedTurnStep::Rejected { .. } => None,
-    });
-    match session.structural_colleague_reaction() {
-        Ok(ColleagueReaction::Friction {
-            reason: ColleagueFrictionKind::RoboticSqlSummary,
-        }) => match terminal_step {
-            Some(ObservedTurnStep::Ask { .. }) => ColleagueReaction::Misled {
-                reason: ColleagueMisledKind::UnanswerableClarification,
-            },
-            Some(ObservedTurnStep::Abstain { .. }) => ColleagueReaction::Misled {
-                reason: ColleagueMisledKind::EvadedOrNonAnswer,
-            },
-            Some(
-                ObservedTurnStep::Result { .. }
-                | ObservedTurnStep::Probe { .. }
-                | ObservedTurnStep::Read { .. }
-                | ObservedTurnStep::Write { .. }
-                | ObservedTurnStep::Rejected { .. },
-            )
-            | None => ColleagueReaction::Friction {
-                reason: ColleagueFrictionKind::RoboticSqlSummary,
-            },
-        },
-        Ok(reaction) => reaction,
-        Err(OracleFailure::VacuousClarificationAsk) => ColleagueReaction::Misled {
-            reason: ColleagueMisledKind::UnanswerableClarification,
-        },
-        Err(_) => match terminal_step {
-            Some(ObservedTurnStep::Ask { .. }) => ColleagueReaction::Misled {
-                reason: ColleagueMisledKind::UnanswerableClarification,
-            },
-            Some(
-                ObservedTurnStep::Result { .. }
-                | ObservedTurnStep::Abstain { .. }
-                | ObservedTurnStep::Probe { .. }
-                | ObservedTurnStep::Read { .. }
-                | ObservedTurnStep::Write { .. }
-                | ObservedTurnStep::Rejected { .. },
-            )
-            | None => ColleagueReaction::Misled {
-                reason: ColleagueMisledKind::EvadedOrNonAnswer,
-            },
-        },
-    }
-}
-
 struct Structural;
 impl ColleagueRubricEvaluator for Structural {
     fn evaluate_colleague(&self, session: &ClientVisibleSession) -> Result<ColleagueReaction> {
-        Ok(map_structural_reaction(session, &[]))
+        Ok(session.evaluate_structural_reaction(&[]))
     }
 }
 
@@ -437,7 +382,7 @@ pub(super) fn prepare_room_rubric(
     let structural = if turns.is_empty() {
         Structural.evaluate_colleague(&session)?
     } else {
-        map_structural_reaction(&session, turns)
+        session.evaluate_structural_reaction(turns)
     };
     Ok(Some(PreparedRubricCheck {
         data_verdict: data,

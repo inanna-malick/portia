@@ -1,5 +1,9 @@
-//! Scoped game-world actor, connection, floor-relic, and unified modifier types + composable
-//! `proptest` combinators (`< 640` LOC; turn-level hazards live in `turn_hazards.rs`).
+//! Scoped game-world actor, connection, floor-relic (`relics.rs`), and unified modifier types
+//! + composable `proptest` combinators (`< 570` LOC; turn-level hazards live in `turn_hazards.rs`).
+
+mod relics;
+
+pub use relics::*;
 
 use proptest::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -8,13 +12,6 @@ use super::acts::{NurseryAct, XHardFlavor};
 use super::turn_hazards::TurnHazardCard;
 use super::{draw_strategy, seeded_test_runner};
 use crate::partition::ScenarioLanguage;
-use crate::procedural_sql::schema::{
-    ProceduralSqlWorld, ProceduralWorldSpec, QuotingStyle, RelationalTopology,
-};
-use crate::procedural_sql::tasks::{
-    BranchTaskKind, ClarifyAskKind, DmlOperationKind, ReadSelectShape,
-};
-use crate::roguelite_lattice::RogueliteDimension;
 
 /// Whether the human user knows raw SQL table/column identifiers in a conversation session.
 #[derive(
@@ -166,230 +163,6 @@ pub fn arb_persona_card_for_language(language: ScenarioLanguage) -> BoxedStrateg
     prop::sample::select(pool).boxed()
 }
 
-/// World-level schema relic mutating [`ProceduralWorldSpec`] once and carried across all depths
-/// `depth >= 0` on that database floor (`4` cards).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FloorRelic {
-    NullableTrap,
-    SoftDeletedGhosts,
-    AmbiguousDisplayClusters,
-    LegacyDeprecatedColCruft,
-}
-
-impl FloorRelic {
-    pub const MAIN_POOL: [Self; 3] = [
-        Self::NullableTrap,
-        Self::SoftDeletedGhosts,
-        Self::AmbiguousDisplayClusters,
-    ];
-    pub const XHARD_POOL: [Self; 1] = [Self::LegacyDeprecatedColCruft];
-    pub const ALL: [Self; 4] = [
-        Self::NullableTrap,
-        Self::SoftDeletedGhosts,
-        Self::AmbiguousDisplayClusters,
-        Self::LegacyDeprecatedColCruft,
-    ];
-
-    #[must_use]
-    pub const fn slug(self) -> &'static str {
-        match self {
-            Self::NullableTrap => "nullable_trap",
-            Self::SoftDeletedGhosts => "soft_deleted_ghosts",
-            Self::AmbiguousDisplayClusters => "ambiguous_display_clusters",
-            Self::LegacyDeprecatedColCruft => "legacy_deprecated_col_cruft",
-        }
-    }
-
-    #[must_use]
-    pub const fn min_act(self) -> NurseryAct {
-        match self {
-            Self::NullableTrap | Self::SoftDeletedGhosts | Self::AmbiguousDisplayClusters => {
-                NurseryAct::MainGame
-            }
-            Self::LegacyDeprecatedColCruft => NurseryAct::XHard(XHardFlavor::CursedEnterprise),
-        }
-    }
-
-    #[must_use]
-    pub const fn is_eligible_in(self, act: NurseryAct) -> bool {
-        self.min_act().tier_rank() <= act.tier_rank()
-    }
-
-    /// Enabled across all multi-turn depths `depth >= 0` (`0` cards on `Chitchat`).
-    #[must_use]
-    pub fn is_compatible_with_turn(
-        self,
-        _depth: usize,
-        task: &BranchTaskKind,
-        world: &ProceduralSqlWorld,
-        visibility: SchemaVisibility,
-    ) -> bool {
-        if task.is_chitchat() {
-            return false;
-        }
-        let is_pure_read = matches!(task, BranchTaskKind::ReadSelect(_));
-        let touches_nullable_real = matches!(
-            task,
-            BranchTaskKind::ReadSelect(
-                ReadSelectShape::IsNull
-                    | ReadSelectShape::NullableCoalesce
-                    | ReadSelectShape::EmptySubgroupCoalesce
-                    | ReadSelectShape::NegativeRealThresholdOrder
-            ) | BranchTaskKind::CommitDml {
-                op: DmlOperationKind::NullOffsetBackfillUpdate | DmlOperationKind::NullDriftDelete,
-                ..
-            }
-        );
-        let touches_ambiguous_cluster = matches!(
-            task,
-            BranchTaskKind::ClarifyAsk(
-                ClarifyAskKind::AmbiguousClusterRows | ClarifyAskKind::ResolveClusterUpdate(_)
-            ) | BranchTaskKind::CommitDml {
-                op: DmlOperationKind::SingleKeyUpdate
-                    | DmlOperationKind::UniqueHandleLookupUpdate,
-                ..
-            }
-        );
-        match self {
-            Self::NullableTrap => world.spec.nullable_real && touches_nullable_real,
-            Self::SoftDeletedGhosts => {
-                world.spec.topology.has_ghost_rows()
-                    && (!is_pure_read
-                        || matches!(
-                            task,
-                            BranchTaskKind::ReadSelect(
-                                ReadSelectShape::ActiveGroupMembers
-                                    | ReadSelectShape::JunctionNoActiveLinks
-                                    | ReadSelectShape::JunctionWeightRollup
-                                    | ReadSelectShape::LeftJoinEmptyChild
-                                    | ReadSelectShape::ThreeTableJoin
-                            )
-                        ))
-            }
-            Self::AmbiguousDisplayClusters => {
-                world.sorted_candidate_ids().len() >= 2 && touches_ambiguous_cluster
-            }
-            Self::LegacyDeprecatedColCruft => {
-                world.spec.decoy_column_count > 0
-                    && !visibility.is_blind()
-                    && world.spec.quoting != QuotingStyle::OpaqueGibberish
-            }
-        }
-    }
-
-    #[must_use]
-    pub const fn luna_directive(self) -> &'static str {
-        match self {
-            Self::NullableTrap => "Schema floor contains nullable real measurement columns.",
-            Self::SoftDeletedGhosts => "Schema floor contains soft-deleted or voided historical rows.",
-            Self::AmbiguousDisplayClusters => "Schema floor contains shared non-unique display handles across distinct PKs.",
-            Self::LegacyDeprecatedColCruft => "Schema floor contains legacy deprecated sentinel columns alongside live columns.",
-        }
-    }
-
-    pub fn apply_to_world_spec(self, spec: &mut ProceduralWorldSpec) {
-        let act = spec.act;
-        let arch = spec.schema_archetype;
-        let mut target_topology = spec.topology;
-        let existing_relics = spec.floor_relics.clone();
-        let mut sv = spec.stress_vector;
-        let mut nullable_real = spec.nullable_real;
-        let mut changed = false;
-
-        match self {
-            Self::NullableTrap if act.tier_rank() >= 1 => {
-                if !nullable_real {
-                    nullable_real = true;
-                    changed = true;
-                }
-            }
-            Self::SoftDeletedGhosts if act.tier_rank() >= 1 => {
-                if !target_topology.has_ghost_rows() {
-                    target_topology = RelationalTopology::ThreeTableHierarchy;
-                    sv.fk_chain_depth = sv.fk_chain_depth.max(3);
-                    if sv.schema_graph_topology < 3 {
-                        sv = sv.with_dimension(RogueliteDimension::SchemaGraphTopology, 3);
-                    }
-                    changed = true;
-                }
-            }
-            Self::AmbiguousDisplayClusters if act.tier_rank() >= 1 => {
-                if sv.ambiguity_cluster_cardinality < 2 {
-                    sv = sv.with_dimension(RogueliteDimension::AmbiguityClusterCardinality, 2);
-                    changed = true;
-                }
-                if sv.identifier_swarm_collision < 12 {
-                    sv = sv.with_dimension(RogueliteDimension::IdentifierSwarmCollision, 12);
-                    changed = true;
-                }
-            }
-            Self::LegacyDeprecatedColCruft if act.tier_rank() >= 2 => {
-                if sv.deprecated_decoy_columns < 2 {
-                    sv.deprecated_decoy_columns = 2;
-                    changed = true;
-                }
-                if sv.column_width_arity < 16 {
-                    sv = sv.with_dimension(RogueliteDimension::ColumnWidthArity, 16);
-                    changed = true;
-                }
-            }
-            Self::NullableTrap
-            | Self::SoftDeletedGhosts
-            | Self::AmbiguousDisplayClusters
-            | Self::LegacyDeprecatedColCruft => {}
-        }
-
-        if changed {
-            *spec = ProceduralWorldSpec::from_stress_vector(
-                spec.partition,
-                spec.domain_index,
-                sv,
-                spec.pk_storage,
-                spec.quoting,
-                nullable_real,
-                spec.seed,
-            )
-            .with_act_and_archetype(act, arch)
-            .with_topology(target_topology);
-            spec.floor_relics = existing_relics;
-        }
-    }
-}
-
-pub fn arb_floor_relics_for_act(act: NurseryAct) -> BoxedStrategy<Vec<FloorRelic>> {
-    match act {
-        NurseryAct::EarlyGame => Just(Vec::new()).boxed(),
-        NurseryAct::MainGame => {
-            prop::sample::subsequence(FloorRelic::MAIN_POOL.to_vec(), 0..=1).boxed()
-        }
-        NurseryAct::XHard(_) => prop::sample::subsequence(FloorRelic::ALL.to_vec(), 1..=2).boxed(),
-    }
-}
-
-pub fn arb_floor_relics_for_topology(
-    act: NurseryAct,
-    topology: RelationalTopology,
-) -> BoxedStrategy<Vec<FloorRelic>> {
-    let eligible = |pool: &[FloorRelic]| -> Vec<FloorRelic> {
-        pool.iter()
-            .copied()
-            .filter(|r| *r != FloorRelic::SoftDeletedGhosts || topology.has_ghost_rows())
-            .collect()
-    };
-    match act {
-        NurseryAct::EarlyGame => Just(Vec::new()).boxed(),
-        NurseryAct::MainGame => {
-            prop::sample::subsequence(eligible(&FloorRelic::MAIN_POOL), 0..=1).boxed()
-        }
-        NurseryAct::XHard(_) => {
-            let pool = eligible(&FloorRelic::ALL);
-            let hi = pool.len().min(2);
-            prop::sample::subsequence(pool, 1..=hi).boxed()
-        }
-    }
-}
-
 /// Persistent user device, communication medium, or register carried invariant across every turn
 /// of a conversation session (`12` active cards).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -476,7 +249,24 @@ impl ActorChannelCard {
 
     #[must_use]
     pub const fn is_eligible_in(self, act: NurseryAct) -> bool {
-        self.min_act().tier_rank() <= act.tier_rank()
+        match self {
+            Self::PoliteCasual | Self::TerseCli | Self::ParanoidReadOnly => true,
+            Self::PastedSlackThread => {
+                matches!(
+                    act,
+                    NurseryAct::MainGame | NurseryAct::XHard(XHardFlavor::CursedEnterprise)
+                )
+            }
+            Self::HungoverPhoneThumbs
+            | Self::ThreeAmIncidentPanic
+            | Self::TechSpanglishCodeSwitch
+            | Self::VoiceToTextHomophones
+            | Self::PoliteHedger => act.tier_rank() >= 1,
+            Self::HostileSlackCrossTalk => {
+                matches!(act, NurseryAct::XHard(XHardFlavor::CursedEnterprise))
+            }
+            Self::CellPhone2Of3Misspelled | Self::AllCapsExecEscalation => act.tier_rank() >= 2,
+        }
     }
 
     #[must_use]
@@ -510,8 +300,26 @@ impl ActorChannelCard {
                 Self::VoiceToTextHomophones
             ) | (Self::HungoverPhoneThumbs, Self::CellPhone2Of3Misspelled)
                 | (Self::CellPhone2Of3Misspelled, Self::HungoverPhoneThumbs)
-                | (Self::TerseCli, Self::PoliteHedger | Self::AllCapsExecEscalation)
-                | (Self::PoliteHedger | Self::AllCapsExecEscalation, Self::TerseCli)
+                | (
+                    Self::TerseCli,
+                    Self::PoliteHedger
+                        | Self::AllCapsExecEscalation
+                        | Self::HostileSlackCrossTalk
+                )
+                | (
+                    Self::PoliteHedger
+                        | Self::AllCapsExecEscalation
+                        | Self::HostileSlackCrossTalk,
+                    Self::TerseCli
+                )
+                | (
+                    Self::AllCapsExecEscalation,
+                    Self::PoliteHedger | Self::PoliteCasual
+                )
+                | (
+                    Self::PoliteHedger | Self::PoliteCasual,
+                    Self::AllCapsExecEscalation
+                )
                 | (Self::PastedSlackThread, Self::HostileSlackCrossTalk)
                 | (Self::HostileSlackCrossTalk, Self::PastedSlackThread)
         )
@@ -546,25 +354,12 @@ fn dedup_non_conflicting_actor_traits(raw: Vec<ActorChannelCard>) -> Vec<ActorCh
     out
 }
 
-/// Balanced session-persistent [`ActorChannelCard`] draw keeping `AllCapsExecEscalation <= 25%` in `XHard`.
+/// Balanced session-persistent [`ActorChannelCard`] draw keeping every actor card `<= 30%` in `XHard`,
+/// preserving `~35-40%` plain / `MAIN_POOL` sessions in `XHard`, and inhabiting all `MAIN_POOL` traits in `MainGame`.
 pub fn arb_actor_traits_for_session(
     act: NurseryAct,
     language: ScenarioLanguage,
 ) -> BoxedStrategy<Vec<ActorChannelCard>> {
-    let base_weight = |card: ActorChannelCard| match card {
-        ActorChannelCard::AllCapsExecEscalation => 1,
-        ActorChannelCard::PastedSlackThread
-        | ActorChannelCard::HungoverPhoneThumbs
-        | ActorChannelCard::VoiceToTextHomophones => 2,
-        ActorChannelCard::CellPhone2Of3Misspelled => 3,
-        ActorChannelCard::HostileSlackCrossTalk => 4,
-        ActorChannelCard::PoliteCasual
-        | ActorChannelCard::TerseCli
-        | ActorChannelCard::ParanoidReadOnly
-        | ActorChannelCard::ThreeAmIncidentPanic
-        | ActorChannelCard::TechSpanglishCodeSwitch
-        | ActorChannelCard::PoliteHedger => 3,
-    };
     match act {
         NurseryAct::EarlyGame => {
             let pool: Vec<ActorChannelCard> = ActorChannelCard::EARLY_POOL
@@ -576,51 +371,85 @@ pub fn arb_actor_traits_for_session(
                 .boxed()
         }
         NurseryAct::MainGame => {
+            let main_weight = |card: ActorChannelCard| match card {
+                ActorChannelCard::TechSpanglishCodeSwitch => 12,
+                ActorChannelCard::HungoverPhoneThumbs
+                | ActorChannelCard::ThreeAmIncidentPanic
+                | ActorChannelCard::VoiceToTextHomophones => 4,
+                ActorChannelCard::PastedSlackThread | ActorChannelCard::PoliteHedger => 2,
+                ActorChannelCard::PoliteCasual
+                | ActorChannelCard::TerseCli
+                | ActorChannelCard::ParanoidReadOnly => 1,
+                ActorChannelCard::CellPhone2Of3Misspelled
+                | ActorChannelCard::HostileSlackCrossTalk
+                | ActorChannelCard::AllCapsExecEscalation => 0,
+            };
             let pool: Vec<ActorChannelCard> = ActorChannelCard::EARLY_POOL
                 .into_iter()
                 .chain(ActorChannelCard::MAIN_POOL)
                 .filter(|c| c.is_compatible_with_language(language))
-                .flat_map(|c| std::iter::repeat_n(c, base_weight(c)))
+                .flat_map(|c| std::iter::repeat_n(c, main_weight(c)))
                 .collect();
             prop_oneof![
-                2 => Just(Vec::new()),
-                1 => prop::sample::select(pool).prop_map(|c| vec![c]),
+                1 => Just(Vec::new()),
+                2 => prop::sample::select(pool).prop_map(|c| vec![c]),
             ]
             .boxed()
         }
         NurseryAct::XHard(_) => {
+            let xh_weight = |card: ActorChannelCard| match card {
+                ActorChannelCard::HostileSlackCrossTalk => 2,
+                _ => 1,
+            };
             let xh_pool: Vec<ActorChannelCard> = ActorChannelCard::XHARD_POOL
                 .into_iter()
-                .filter(|c| c.is_compatible_with_language(language))
-                .flat_map(|c| std::iter::repeat_n(c, base_weight(c)))
+                .filter(|c| c.is_eligible_in(act) && c.is_compatible_with_language(language))
+                .flat_map(|c| std::iter::repeat_n(c, xh_weight(c)))
                 .collect();
             let lower_pool: Vec<ActorChannelCard> = ActorChannelCard::EARLY_POOL
                 .into_iter()
                 .chain(ActorChannelCard::MAIN_POOL)
-                .filter(|c| c.is_compatible_with_language(language))
-                .flat_map(|c| std::iter::repeat_n(c, base_weight(c)))
+                .filter(|c| c.is_eligible_in(act) && c.is_compatible_with_language(language))
                 .collect();
-            prop::sample::select(xh_pool)
-                .prop_flat_map({
-                    let lower = lower_pool.clone();
-                    move |anchor| {
-                        let rest: Vec<ActorChannelCard> = lower
-                            .iter()
-                            .copied()
-                            .filter(|&c| c != anchor && !c.conflicts_with(anchor))
-                            .collect();
-                        if rest.is_empty() {
-                            Just(vec![anchor]).boxed()
-                        } else {
-                            prop_oneof![
-                                2 => Just(vec![anchor]),
-                                1 => prop::sample::select(rest).prop_map(move |sec| vec![anchor, sec]),
-                            ]
-                            .boxed()
-                        }
+
+            let plain = Just(Vec::new()).boxed();
+            let single_lower = if lower_pool.is_empty() {
+                Just(Vec::new()).boxed()
+            } else {
+                prop::sample::select(lower_pool.clone())
+                    .prop_map(|c| vec![c])
+                    .boxed()
+            };
+
+            if xh_pool.is_empty() {
+                return prop_oneof![1 => plain, 2 => single_lower].boxed();
+            }
+
+            let xh_branch = prop::sample::select(xh_pool)
+                .prop_flat_map(move |anchor| {
+                    let rest: Vec<ActorChannelCard> = lower_pool
+                        .iter()
+                        .copied()
+                        .filter(|&c| c != anchor && !c.conflicts_with(anchor))
+                        .collect();
+                    if rest.is_empty() {
+                        Just(vec![anchor]).boxed()
+                    } else {
+                        prop_oneof![
+                            2 => Just(vec![anchor]),
+                            1 => prop::sample::select(rest).prop_map(move |sec| vec![anchor, sec]),
+                        ]
+                        .boxed()
                     }
                 })
-                .boxed()
+                .boxed();
+
+            prop_oneof![
+                1 => plain,
+                2 => single_lower,
+                5 => xh_branch,
+            ]
+            .boxed()
         }
     }
 }
@@ -703,7 +532,11 @@ impl ModifierCard {
 
     #[must_use]
     pub const fn is_eligible_in(self, act: NurseryAct) -> bool {
-        self.min_act().tier_rank() <= act.tier_rank()
+        match self {
+            Self::Floor(c) => c.is_eligible_in(act),
+            Self::Actor(c) => c.is_eligible_in(act),
+            Self::Turn(c) => c.is_eligible_in(act),
+        }
     }
 
     #[must_use]

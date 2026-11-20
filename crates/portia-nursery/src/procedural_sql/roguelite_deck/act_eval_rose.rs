@@ -1,4 +1,4 @@
-//! Shrink-monotone **IIA Weighted Rendezvous** rose-tree blueprint synthesis (`arb_rose_from_blueprint`),
+//! Shrink-monotone cumulative-ticket rose-tree blueprint synthesis (`arb_rose_from_blueprint`),
 //! counterfactual sibling lanes, `BranchTaskKind::min_act()` gates, and full-lineage + cross-session
 //! task deduplication.
 
@@ -10,7 +10,6 @@ use proptest::prelude::*;
 use super::act_eval::arb_turn_intent_from_task_strat;
 use super::acts::NurseryAct;
 use super::modifiers::SessionEnvelope;
-use crate::procedural_sql::lexicon::mix64;
 use crate::procedural_sql::schema::ProceduralSqlWorld;
 use crate::procedural_sql::task_sql::TurnIntentSpec;
 use crate::procedural_sql::tasks::{
@@ -89,28 +88,16 @@ impl RoseBlueprint {
 }
 
 pub(super) fn lanes_for_width(width: usize) -> Vec<(CounterfactualLane, bool)> {
-    if width == 0 {
-        Vec::new()
-    } else if width == 1 {
-        vec![(CounterfactualLane::MutateOrConsequence, false)]
-    } else if width == 2 {
-        vec![
-            (CounterfactualLane::MutateOrConsequence, false),
-            (CounterfactualLane::ReadOrCrossTableJoin, false),
-        ]
-    } else if width == 3 {
-        vec![
-            (CounterfactualLane::MutateOrConsequence, false),
-            (CounterfactualLane::ReadOrCrossTableJoin, false),
-            (CounterfactualLane::GuardOrTwist, false),
-        ]
-    } else {
-        vec![
-            (CounterfactualLane::MutateOrConsequence, true),
-            (CounterfactualLane::ReadOrCrossTableJoin, true),
-            (CounterfactualLane::GuardOrTwist, true),
-            (CounterfactualLane::ClarifyOrRepairOnly, true),
-        ]
+    use CounterfactualLane::{
+        ClarifyOrRepairOnly as C, GuardOrTwist as G, MutateOrConsequence as M,
+        ReadOrCrossTableJoin as R,
+    };
+    match width {
+        0 => Vec::new(),
+        1 => vec![(M, false)],
+        2 => vec![(M, false), (R, false)],
+        3 => vec![(M, false), (R, false), (G, false)],
+        _ => vec![(M, true), (R, true), (G, true), (C, true)],
     }
 }
 
@@ -156,13 +143,17 @@ pub(super) fn collect_rose_slugs(tree: &RoseTree<TurnIntentSpec>, out: &mut BTre
     }
 }
 
-fn hash_str64(s: &str) -> u64 {
-    let mut h = 0xCBF2_9CE4_8422_2325_u64;
-    for b in s.bytes() {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0100_0000_01B3);
-    }
-    h
+fn task_shrink_rank(task: &BranchTaskKind) -> (u8, String) {
+    let tier = match task {
+        BranchTaskKind::ReadSelect(ReadSelectShape::Point) => 0,
+        BranchTaskKind::ReadSelect(_) => 1,
+        BranchTaskKind::WarmFollowup(_) => 2,
+        BranchTaskKind::CommitDml { .. } => 3,
+        BranchTaskKind::ConstraintOrMissingAbstain(_) => 4,
+        BranchTaskKind::ClarifyAsk(_) => 5,
+        BranchTaskKind::SqlErrorSelfRepair(_) => 6,
+    };
+    (tier, base_operation_slug(task))
 }
 
 fn deduplicate_base_moves(raw_moves: Vec<BranchTaskKind>) -> Vec<BranchTaskKind> {
@@ -201,11 +192,8 @@ fn base_task_weight(act: NurseryAct, task: &BranchTaskKind) -> u32 {
     match act {
         NurseryAct::EarlyGame => match task {
             T::ReadSelect(shape) => match shape {
-                R::Point
-                | R::OrderLimit
-                | R::Distinct
-                | R::GroupByHaving
-                | R::LeftJoinZeroCount => 36,
+                R::Point => 52,
+                R::OrderLimit | R::Distinct | R::GroupByHaving | R::LeftJoinZeroCount => 38,
                 R::CompositeJoinMismatch
                 | R::ThreeTableJoin
                 | R::LeftJoinEmptyChild
@@ -221,8 +209,8 @@ fn base_task_weight(act: NurseryAct, task: &BranchTaskKind) -> u32 {
                 | R::ActiveGroupMembers => 20,
             },
             T::CommitDml { op, .. } => match op {
-                Op::Insert | Op::SingleKeyUpdate => 34,
-                Op::UnreferencedDelete => 26,
+                Op::Insert | Op::SingleKeyUpdate => 28,
+                Op::UnreferencedDelete => 22,
                 Op::UniqueHandleLookupUpdate
                 | Op::CompositeTwoKeyUpdate
                 | Op::NullOffsetBackfillUpdate
@@ -249,10 +237,10 @@ fn base_task_weight(act: NurseryAct, task: &BranchTaskKind) -> u32 {
             T::SqlErrorSelfRepair(
                 SelfRepairKind::ReadErrorThenRepair | SelfRepairKind::WriteErrorThenRepair,
             ) => 10,
+            T::WarmFollowup(WarmFollowupKind::PostMutationVerifyRead) => 52,
+            T::WarmFollowup(WarmFollowupKind::WarmJoinSecondTable) => 40,
             T::WarmFollowup(
                 WarmFollowupKind::AnaphoricUpdate
-                | WarmFollowupKind::WarmJoinSecondTable
-                | WarmFollowupKind::PostMutationVerifyRead
                 | WarmFollowupKind::PostVetoApprovedDelete
                 | WarmFollowupKind::PivotUpdateAfterBlockedDelete
                 | WarmFollowupKind::RetireParentAfterVoidedMidCleanup,
@@ -260,16 +248,15 @@ fn base_task_weight(act: NurseryAct, task: &BranchTaskKind) -> u32 {
         },
         NurseryAct::MainGame | NurseryAct::XHard(_) => match task {
             T::ReadSelect(shape) => match shape {
-                R::ThreeTableJoin | R::LeftJoinEmptyChild => 56,
+                R::ThreeTableJoin | R::LeftJoinEmptyChild | R::CompositeJoinMismatch => 56,
                 R::LeftJoinZeroCount
                 | R::TwoHopLookup
-                | R::CompositeJoinMismatch
                 | R::OrderLimit
                 | R::IsNull
                 | R::NullableCoalesce
                 | R::EmptySubgroupCoalesce
                 | R::NegativeRealThresholdOrder
-                | R::QuotedSpacedExpr => 32,
+                | R::QuotedSpacedExpr => 36,
                 R::Point
                 | R::GroupByHaving
                 | R::Distinct
@@ -279,14 +266,14 @@ fn base_task_weight(act: NurseryAct, task: &BranchTaskKind) -> u32 {
                 | R::ActiveGroupMembers => 24,
             },
             T::CommitDml { op, .. } => match op {
+                Op::CompositeTwoKeyUpdate => 96,
+                Op::SingleKeyUpdate => 48,
                 Op::UniqueHandleLookupUpdate
-                | Op::CompositeTwoKeyUpdate
                 | Op::UnreferencedDelete
                 | Op::ParentFkLookupThenChildInsert
                 | Op::NullOffsetBackfillUpdate
-                | Op::NullDriftDelete => 28,
+                | Op::NullDriftDelete => 34,
                 Op::Insert
-                | Op::SingleKeyUpdate
                 | Op::ReconcileDriftedParentFromChild
                 | Op::RetireVoidedZeroLeafLedger
                 | Op::InsertJunctionLink
@@ -317,22 +304,35 @@ fn base_task_weight(act: NurseryAct, task: &BranchTaskKind) -> u32 {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn refine_post_draw_task(
     act: NurseryAct,
     world: &ProceduralSqlWorld,
     state: &NodeWorldState,
     allow_leaf_only: bool,
+    child_needs_approve: bool,
+    child_forbids_veto: bool,
     base: BranchTaskKind,
-    policy_seed: u64,
+    policy_roll: u8,
+    revise_offset: i64,
+    cluster_idx: usize,
 ) -> BranchTaskKind {
     match base {
         BranchTaskKind::CommitDml { op, .. } if act != NurseryAct::EarlyGame => {
-            let roll = mix64(policy_seed, 0xA992_07A1) % 100;
+            if child_needs_approve {
+                return BranchTaskKind::CommitDml {
+                    op,
+                    approval: WriteApprovalPolicy::Approve,
+                };
+            }
             let approval = match op {
                 DmlOperationKind::UnreferencedDelete
                 | DmlOperationKind::NullDriftDelete
                 | DmlOperationKind::RetireVoidedZeroLeafLedger => {
-                    if (!allow_leaf_only && roll >= 50) || (allow_leaf_only && roll >= 82) {
+                    if !child_forbids_veto
+                        && ((!allow_leaf_only && policy_roll >= 50)
+                            || (allow_leaf_only && policy_roll >= 78))
+                    {
                         WriteApprovalPolicy::Veto
                     } else {
                         WriteApprovalPolicy::Approve
@@ -344,14 +344,22 @@ fn refine_post_draw_task(
                 | DmlOperationKind::CompositeTwoKeyUpdate
                 | DmlOperationKind::ParentFkLookupThenChildInsert
                 | DmlOperationKind::ReconcileDriftedParentFromChild => {
-                    if roll < 68 {
+                    if child_forbids_veto {
+                        if policy_roll < 68 {
+                            WriteApprovalPolicy::Approve
+                        } else {
+                            WriteApprovalPolicy::Revise {
+                                delta: 7 + revise_offset.clamp(0, 8),
+                                operator_note: String::new(),
+                            }
+                        }
+                    } else if policy_roll < 60 {
                         WriteApprovalPolicy::Approve
-                    } else if roll < 84 {
+                    } else if policy_roll < 76 {
                         WriteApprovalPolicy::Veto
                     } else {
-                        let delta = 7 + ((mix64(policy_seed, 0xDE17_A001) % 9) as i64);
                         WriteApprovalPolicy::Revise {
-                            delta,
+                            delta: 7 + revise_offset.clamp(0, 8),
                             operator_note: String::new(),
                         }
                     }
@@ -362,10 +370,10 @@ fn refine_post_draw_task(
                 | DmlOperationKind::ReconcileSummaryDrift
                 | DmlOperationKind::UpdateActiveGroup
                 | DmlOperationKind::SoftArchive => {
-                    if roll < 82 {
-                        WriteApprovalPolicy::Approve
-                    } else {
+                    if !child_forbids_veto && policy_roll >= 80 {
                         WriteApprovalPolicy::Veto
+                    } else {
+                        WriteApprovalPolicy::Approve
                     }
                 }
             };
@@ -379,7 +387,7 @@ fn refine_post_draw_task(
                     ClarifyAskKind::Chitchat | ClarifyAskKind::AmbiguousClusterRows => None,
                 })
                 .collect::<Vec<_>>();
-            let pick = choices[(mix64(policy_seed, 0xC105_7E00) as usize) % choices.len().max(1)];
+            let pick = choices[cluster_idx % choices.len().max(1)];
             BranchTaskKind::ClarifyAsk(ClarifyAskKind::ResolveClusterUpdate(pick))
         }
         other => other,
@@ -400,9 +408,53 @@ pub(super) fn arb_rose_from_blueprint(
     floor_occupied: BTreeSet<String>,
 ) -> BoxedStrategy<RoseTree<TurnIntentSpec>> {
     let allow_leaf_only = blueprint.children.is_empty();
+    let child_needs_approve = blueprint.children.iter().any(|c| {
+        matches!(
+            c.required_task,
+            Some(BranchTaskKind::WarmFollowup(
+                WarmFollowupKind::RetireParentAfterVoidedMidCleanup
+            ))
+        )
+    });
+    let child_forbids_veto = blueprint.children.iter().any(|c| {
+        matches!(
+            c.required_task,
+            Some(BranchTaskKind::WarmFollowup(
+                WarmFollowupKind::PostMutationVerifyRead
+            ))
+        )
+    });
     let task_strat = if let Some(task) = blueprint.required_task {
         assert!(task.is_inhabited(world, session.access_mode, &state));
-        Just(task).boxed()
+        if matches!(
+            task,
+            BranchTaskKind::CommitDml {
+                approval: WriteApprovalPolicy::Approve,
+                ..
+            }
+        ) && act != NurseryAct::EarlyGame
+        {
+            let w_for_refine = world.clone();
+            let st_for_refine = state.clone();
+            (0u8..100, 0i64..9)
+                .prop_map(move |(policy_roll, revise_offset)| {
+                    refine_post_draw_task(
+                        act,
+                        &w_for_refine,
+                        &st_for_refine,
+                        allow_leaf_only,
+                        child_needs_approve,
+                        child_forbids_veto,
+                        task.clone(),
+                        policy_roll,
+                        revise_offset,
+                        0,
+                    )
+                })
+                .boxed()
+        } else {
+            Just(task).boxed()
+        }
     } else {
         let readonly = session.access_mode.is_read_only();
         let child_reserved: BTreeSet<String> = blueprint
@@ -418,6 +470,7 @@ pub(super) fn arb_rose_from_blueprint(
         ))
         .into_iter()
         .filter(|task| task.is_eligible_in(act))
+        .filter(|task| depth == 0 || !task.is_chitchat())
         .filter(|task| {
             !session.actor.schema_visibility.is_blind()
                 || !matches!(task, BranchTaskKind::SqlErrorSelfRepair(_))
@@ -478,32 +531,38 @@ pub(super) fn arb_rose_from_blueprint(
             .map(rank)
             .max()
             .expect("each room has inhabited actions");
-        let pool: Vec<BranchTaskKind> = moves.into_iter().filter(|t| rank(t) == best).collect();
+        let mut pool: Vec<BranchTaskKind> = moves.into_iter().filter(|t| rank(t) == best).collect();
+        pool.sort_by_key(task_shrink_rank);
+        let total_weight: u32 = pool
+            .iter()
+            .map(|t| base_task_weight(act, t).max(1))
+            .sum::<u32>()
+            .max(1);
         let w_for_refine = world.clone();
         let st_for_refine = state.clone();
 
-        (any::<u64>(), any::<u64>())
-            .prop_map(move |(rv_seed, policy_seed)| {
-                let chosen = pool
-                    .iter()
-                    .max_by(|a, b| {
-                        let score = |t: &BranchTaskKind| -> f64 {
-                            let h = mix64(rv_seed, hash_str64(&base_operation_slug(t)));
-                            let u = ((h >> 11) as f64 / ((1u64 << 53) as f64))
-                                .clamp(1e-12, 1.0 - 1e-12);
-                            f64::from(base_task_weight(act, t)) / (-u.ln())
-                        };
-                        score(a).total_cmp(&score(b))
-                    })
-                    .expect("non-empty candidate pool")
-                    .clone();
+        (0u32..total_weight, 0u8..100, 0i64..9, 0usize..12)
+            .prop_map(move |(mut ticket, policy_roll, revise_offset, cluster_idx)| {
+                let mut chosen = pool[0].clone();
+                for candidate in &pool {
+                    let w = base_task_weight(act, candidate).max(1);
+                    if ticket < w {
+                        chosen = candidate.clone();
+                        break;
+                    }
+                    ticket -= w;
+                }
                 refine_post_draw_task(
                     act,
                     &w_for_refine,
                     &st_for_refine,
                     allow_leaf_only,
+                    child_needs_approve,
+                    child_forbids_veto,
                     chosen,
-                    policy_seed,
+                    policy_roll,
+                    revise_offset,
+                    cluster_idx,
                 )
             })
             .boxed()

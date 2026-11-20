@@ -18,9 +18,10 @@ use crate::procedural_sql::tasks::{
     ReadSelectShape, ReferenceTurnStep, SynthesizedNodePlan, WriteApprovalPolicy,
 };
 use joins::{
-    build_composite_join_mismatch, build_left_join_empty_child, build_left_join_zero_count,
-    build_three_table_join, pair_list, render_localized_read, render_two_hop_lookup_read,
-    sort_asc_phrase, sort_asc_tiebreak_phrase, sort_desc_limit_phrase, triple_list,
+    build_active_group_members, build_composite_join_mismatch, build_left_join_empty_child,
+    build_left_join_zero_count, build_summary_view_rollup, build_three_table_join, pair_list,
+    render_localized_read, render_two_hop_lookup_read, sort_asc_phrase, sort_asc_tiebreak_phrase,
+    sort_desc_limit_phrase, triple_list,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -100,9 +101,12 @@ pub(in crate::procedural_sql::task_sql) fn synthesize_read_select(
                 qi(&j.right_pk_col)
             );
             let active = qi(&j.right_active_col);
-            let (lt, rt, act_n, wt_n, pk_n) = (
+            let (lt, lt_acc, rt, rt_acc, pt_acc, act_n, wt_n, pk_n) = (
                 &nouns.link_tbl,
+                &nouns.link_tbl_acc,
                 &nouns.right_tbl,
+                &nouns.right_tbl_acc,
+                &nouns.primary_tbl_acc,
                 &nouns.right_active,
                 &nouns.link_weight,
                 &nouns.pk_cols,
@@ -114,7 +118,7 @@ pub(in crate::procedural_sql::task_sql) fn synthesize_read_select(
                     format!("Cruzando {lt} y {rt} ({act_n} = 1), devuelve {pk_n} de {} sin ningún vínculo activo, en orden ascendente.", nouns.primary_tbl),
                     format!("{lt} と {rt}（{act_n} = 1）を照合し、有効な関連先が一つもない {} の {pk_n} を昇順で返してください。", nouns.primary_tbl),
                     format!("Сверив {lt} и {rt} ({act_n} = 1), перечислите {pk_n} из {} без активных связанных объектов по возрастанию.", nouns.primary_tbl),
-                    format!("Prüfen Sie über {lt} und {rt} ({act_n} = 1) alle {pk_n} aus {} ohne aktives Gegenstück, aufsteigend sortiert.", nouns.primary_tbl),
+                    format!("Prüfen Sie über {lt_acc} und {rt_acc} ({act_n} = 1) alle {pk_n} aus {} ohne aktives Gegenstück, aufsteigend sortiert.", nouns.primary_tbl),
                     format!("Via {lt} et {rt} ({act_n} = 1), listez {pk_n} de {} sans correspondant actif, par ordre croissant.", nouns.primary_tbl),
                     format!("Melalui {lt} dan {rt} ({act_n} = 1), tampilkan {pk_n} dari {} tanpa pasangan aktif secara menaik.", nouns.primary_tbl),
                 ][li]
@@ -134,7 +138,7 @@ pub(in crate::procedural_sql::task_sql) fn synthesize_read_select(
                     format!("Uniendo {}, {lt} y {rt} donde {act_n} = 1, devuelve {pk_n} y la suma de {wt_n} como total_weight, ordenados por {pk_n}.", nouns.primary_tbl),
                     format!("{}、{lt}、{rt} を {act_n} = 1 で結合し、{pk_n} と {wt_n} の合計 total_weight を {pk_n} の昇順で返してください。", nouns.primary_tbl),
                     format!("Соединив {}, {lt} и {rt} при {act_n} = 1, верните {pk_n} и сумму {wt_n} как total_weight по возрастанию {pk_n}.", nouns.primary_tbl),
-                    format!("Verbinden Sie {}, {lt} und {rt} für {act_n} = 1 und geben Sie {pk_n} sowie die Summe von {wt_n} als total_weight aufsteigend nach {pk_n} aus.", nouns.primary_tbl),
+                    format!("Verbinden Sie {pt_acc}, {lt_acc} und {rt_acc} für {act_n} = 1 und geben Sie {pk_n} sowie die Summe von {wt_n} als total_weight aufsteigend nach {pk_n} aus."),
                     format!("En joignant {}, {lt} et {rt} où {act_n} = 1, renvoyez {pk_n} et la somme de {wt_n} en tant que total_weight par ordre de {pk_n}.", nouns.primary_tbl),
                     format!("Gabungkan {}, {lt}, dan {rt} dengan {act_n} = 1 untuk menampilkan {pk_n} dan jumlah {wt_n} sebagai total_weight menurut {pk_n} menaik.", nouns.primary_tbl),
                 ][li]
@@ -149,72 +153,10 @@ pub(in crate::procedural_sql::task_sql) fn synthesize_read_select(
             }
         }
         ReadSelectShape::SummaryViewRollup => {
-            let view = world.summary_view().expect("inhabited summary read");
-            let total = qi(&view.aggregate_col);
-            let query = format!(
-                "SELECT {pk_proj}, {total} FROM {} ORDER BY {pk_proj};",
-                qi(&view.name)
-            );
-            let (vt, vtot, pk_n) = (&nouns.view_tbl, &nouns.view_total, &nouns.pk_cols);
-            let body = [
-                format!("From {vt}, return each {pk_n} and {vtot} for owners with linked entries, sorted by {pk_n} ascending."),
-                format!("从 {vt} 返回有明细记录的每个 {pk_n} 及其 {vtot}，按 {pk_n} 升序排列。"),
-                format!("Desde {vt}, devuelve cada {pk_n} y {vtot} de los titulares con apuntes, ordenado por {pk_n} ascendente."),
-                format!("{vt} から明細を持つ各 {pk_n} と {vtot} を {pk_n} の昇順で返してください。"),
-                format!("Из {vt} верните {pk_n} и {vtot} для владельцев со связанными записями по возрастанию {pk_n}."),
-                format!("Geben Sie aus {vt} je Besitzer mit Einträgen {pk_n} und {vtot} aufsteigend nach {pk_n} zurück."),
-                format!("Depuis {vt}, renvoyez chaque {pk_n} et {vtot} des titulaires ayant des entrées, trié par {pk_n} croissant."),
-                format!("Dari {vt}, tampilkan setiap {pk_n} beserta {vtot} bagi pemilik dengan entri terkait, urut {pk_n} menaik."),
-            ][li]
-            .clone();
-            (
-                body,
-                query,
-                None,
-                true,
-                vec![format!("SELECT {pk_proj}, {metric_c} FROM {pt} ORDER BY {pk_proj};")],
-            )
+            build_summary_view_rollup(world, &nouns, ctx, &pk_proj, &pt, &metric_c)
         }
         ReadSelectShape::ActiveGroupMembers => {
-            let audit = world.audit().expect("inhabited archive-aware read");
-            let group = &world.primary_rows[&audit.archive_target].group_val;
-            let base = format!(
-                "SELECT {pk_proj}, {metric_c} FROM {pt} WHERE {group_c} = {}",
-                sql_str(group)
-            );
-            let query = format!(
-                "{base} AND {} IS NULL ORDER BY {pk_proj};",
-                qi(&audit.archived_at_col)
-            );
-            let (pt_n, grp_n, pk_n, met_n, arch_n) = (
-                &nouns.primary_tbl,
-                &nouns.group,
-                &nouns.pk_cols,
-                &nouns.metric,
-                &nouns.archived_at,
-            );
-            let arch_null = localized_is_null_clause(lang, arch_n);
-            let body = [
-                format!("In {pt_n} where {grp_n} = '{group}' and {arch_null} (active members only), list {pk_n} and {met_n} sorted by {pk_n} ascending."),
-                format!("在 {pt_n} 中筛选 {grp_n} = '{group}' 且 {arch_null} 的活跃成员，按 {pk_n} 升序返回 {pk_n} 与 {met_n}。"),
-                format!("En {pt_n} donde {grp_n} = '{group}' y {arch_null} (solo miembros activos), lista {pk_n} y {met_n} por {pk_n} ascendente."),
-                format!("{pt_n} で {grp_n} = '{group}' かつ {arch_null} の有効メンバーについて、{pk_n} と {met_n} を {pk_n} の昇順で返してください。"),
-                format!("В {pt_n} для {grp_n} = '{group}', где {arch_null} (только активные записи), выведите {pk_n} и {met_n} по возрастанию {pk_n}."),
-                format!("Listen Sie in {pt_n} für {grp_n} = '{group}', wo {arch_null} (nur aktive Mitglieder), {pk_n} und {met_n} aufsteigend nach {pk_n} auf."),
-                format!("Dans {pt_n} où {grp_n} = '{group}' et {arch_null} (membres actifs uniquement), listez {pk_n} et {met_n} par {pk_n} croissant."),
-                format!("Pada {pt_n} dengan {grp_n} = '{group}' dan {arch_null} (anggota aktif saja), tampilkan {pk_n} serta {met_n} menurut {pk_n} menaik."),
-            ][li]
-            .clone();
-            (
-                body,
-                query,
-                None,
-                true,
-                vec![format!(
-                    "{base} AND {} IS NOT NULL ORDER BY {pk_proj};",
-                    qi(&audit.archived_at_col)
-                )],
-            )
+            build_active_group_members(world, &nouns, ctx, &pk_proj, &pt, &metric_c, &group_c)
         }
         ReadSelectShape::Point => {
             let target = live.select_primary_target(world, ctx, 0x9014_7001, true);
@@ -294,38 +236,43 @@ pub(in crate::procedural_sql::task_sql) fn synthesize_read_select(
             let flaw = format!(
                 "SELECT {handle_c}, SUM({metric_c}) AS total_metric FROM {pt} WHERE {metric_c} >= {thr} GROUP BY {handle_c} ORDER BY {handle_c} ASC;"
             );
-            let (hdl_n, met_n) = (&nouns.handle, &nouns.metric);
-            let proj = [
-                format!("each {hdl_n} and its summed {met_n}"),
-                format!("每个 {hdl_n} 及其 {met_n} 总和"),
-                format!("cada {hdl_n} y la suma total de {met_n}"),
-                format!("各 {hdl_n} と {met_n} の合計値"),
-                format!("каждый {hdl_n} и суммарное значение {met_n}"),
-                format!("jede {hdl_n} samt der Summe von {met_n}"),
-                format!("chaque {hdl_n} et la somme de {met_n}"),
-                format!("setiap {hdl_n} beserta total {met_n}"),
-            ][li]
-            .clone();
-            let filt = [
-                format!("grouped {met_n} total >= {thr}"),
-                format!("分组后的 {met_n} 总和 >= {thr}"),
-                format!("la suma agrupada de {met_n} sea >= {thr}"),
-                format!("集計後の {met_n} 合計が {thr} 以上"),
-                format!("сумма {met_n} по группе >= {thr}"),
-                format!("die gruppierte Summe von {met_n} >= {thr} beträgt"),
-                format!("le total groupé de {met_n} est >= {thr}"),
-                format!("jumlah gabungan {met_n} >= {thr}"),
-            ][li]
-            .clone();
-            let ord = sort_asc_phrase(lang, hdl_n);
-            let body = render_localized_read(
-                lang,
-                chosen_en_opening,
+            let (pt_n, pt_acc, hdl_n, met_n) = (
                 &nouns.primary_tbl,
-                &proj,
-                Some(&filt),
-                Some(&ord),
+                &nouns.primary_tbl_acc,
+                &nouns.handle,
+                &nouns.metric,
             );
+            let ord = sort_asc_phrase(lang, hdl_n);
+            let en_body = match chosen_en_opening {
+                EnglishPromptOpening::Select => format!(
+                    "Select each {hdl_n} and its summed {met_n} from {pt_n} grouped by {hdl_n} for groups whose summed {met_n} >= {thr}, {ord}."
+                ),
+                EnglishPromptOpening::List => format!(
+                    "List each {hdl_n} and its summed {met_n} in {pt_n} grouped by {hdl_n} for groups whose summed {met_n} >= {thr}, {ord}."
+                ),
+                EnglishPromptOpening::ForRows => format!(
+                    "For groups of {hdl_n} in {pt_n} whose summed {met_n} >= {thr}, return each {hdl_n} and its summed {met_n}, {ord}."
+                ),
+                EnglishPromptOpening::Return
+                | EnglishPromptOpening::Join
+                | EnglishPromptOpening::Reconcile
+                | EnglishPromptOpening::Update
+                | EnglishPromptOpening::Insert
+                | EnglishPromptOpening::DeleteOrAbstain => format!(
+                    "Group {pt_n} by {hdl_n} and return each {hdl_n} and its summed {met_n} for groups whose summed {met_n} >= {thr}, {ord}."
+                ),
+            };
+            let body = [
+                en_body,
+                format!("按 {hdl_n} 对 {pt_n} 分组，返回分组 {met_n} 总和 >= {thr} 的每个 {hdl_n} 及其 {met_n} 总和，{ord}。"),
+                format!("Agrupa {pt_n} por {hdl_n} y devuelve cada {hdl_n} y la suma de {met_n} para los grupos cuya suma de {met_n} sea >= {thr}, {ord}."),
+                format!("{pt_n} を {hdl_n} ごとに集計し、{met_n} の合計が {thr} 以上のグループについて各 {hdl_n} と {met_n} の合計値を、{ord}、返してください。"),
+                format!("Сгруппируйте {pt_n} по {hdl_n} и верните каждый {hdl_n} и сумму {met_n} для групп с суммой {met_n} >= {thr}, {ord}."),
+                format!("Gruppieren Sie {pt_acc} nach {hdl_n} und geben Sie jede {hdl_n} samt der Summe von {met_n} für Gruppen mit Summe von {met_n} >= {thr} zurück, {ord}."),
+                format!("Regroupez {pt_n} par {hdl_n} et renvoyez chaque {hdl_n} et la somme de {met_n} pour les groupes dont la somme de {met_n} est >= {thr}, {ord}."),
+                format!("Kelompokkan {pt_n} menurut {hdl_n} dan tampilkan setiap {hdl_n} beserta jumlah {met_n} untuk kelompok dengan jumlah {met_n} >= {thr}, {ord}."),
+            ][li]
+            .clone();
             (body, sql, None, true, vec![flaw])
         }
         ReadSelectShape::NullableCoalesce => {
