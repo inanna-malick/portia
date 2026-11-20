@@ -159,24 +159,56 @@ pub struct MultiAxisRayCliffReceipt {
     pub total_oracle_queries: usize,
 }
 
-/// Interpolate linearly between `start` (`permille = 0`) and `target` (`permille = 1000`) across all 5 dimensions.
+const fn lerp_usize(a: usize, b: usize, t: usize) -> usize {
+    if b >= a {
+        a + ((b - a) * t) / 1000
+    } else {
+        a - ((a - b) * t) / 1000
+    }
+}
+
+const fn lerp_rounded_rank(a: usize, b: usize, t: usize) -> usize {
+    if b >= a {
+        a + ((b - a) * t + 500) / 1000
+    } else {
+        a - ((a - b) * t + 500) / 1000
+    }
+}
+
+/// Interpolate monotonically between `start` (`permille = 0`) and `target` (`permille = 1000`)
+/// across all 5 primary dimensions, discrete bands (`needle_depth`, `collision_locus`), and clamped sub-axes.
 pub fn interpolate_stress_ray(
     start: &RogueliteStressVector,
     target: &RogueliteStressVector,
     permille: usize,
 ) -> RogueliteStressVector {
     let t = permille.min(1000);
-    let mut out = if t >= 500 { *target } else { *start };
+    let mut out = *start;
     for dim in RogueliteDimension::ALL {
-        let a = start.get_dimension(dim);
-        let b = target.get_dimension(dim);
-        let v = if b >= a {
-            a + ((b - a) * t) / 1000
-        } else {
-            a - ((a - b) * t) / 1000
-        };
+        let v = lerp_usize(start.get_dimension(dim), target.get_dimension(dim), t);
         out = out.with_dimension(dim, v);
     }
+    out = out
+        .with_needle_depth_rank(lerp_rounded_rank(
+            start.needle_depth_rank(),
+            target.needle_depth_rank(),
+            t,
+        ))
+        .with_collision_locus_rank(lerp_rounded_rank(
+            start.collision_locus_rank(),
+            target.collision_locus_rank(),
+            t,
+        ))
+        .with_deprecated_decoy_columns(lerp_rounded_rank(
+            start.deprecated_decoy_columns,
+            target.deprecated_decoy_columns,
+            t,
+        ))
+        .with_fk_chain_depth(lerp_rounded_rank(
+            start.fk_chain_depth,
+            target.fk_chain_depth,
+            t,
+        ));
     out
 }
 

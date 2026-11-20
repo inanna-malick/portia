@@ -92,7 +92,6 @@ impl ProceduralSqlWorld {
             let c_col_list = c_cols.join(", ");
 
             let pack = domain_pack(part, self.spec.domain_index);
-            let note_prefix = format!("{}_note", pack.child_noun);
             let parents = [
                 PrimaryEntityId::BASELINE_ALPHA,
                 PrimaryEntityId::BASELINE_ALPHA,
@@ -120,7 +119,7 @@ impl ProceduralSqlWorld {
                 let cid = self.child_base_id + 1 + rank as i64;
                 let parent_key = &self.primary_rows[&parents[role]].key;
                 let counted = counts[role];
-                let note = format!("{note_prefix}_{}", ["a", "b", "c", "d"][rank]);
+                let note = pack.child_note_literal(["a", "b", "c", "d"][rank]);
                 let mut vals = vec![cid.to_string()];
                 vals.extend(key_sql_literals(parent_key));
                 vals.push(counted.to_string());

@@ -205,10 +205,10 @@ pub fn render_chitchat_exchange(
     if warm {
         let user = match lang {
             ScenarioLanguage::English => [
-                format!("Thanks, is the {domain_concept} session ready for one more check?"),
-                format!("Quick status ping on our {domain_concept} workspace?"),
-                format!("Quick pause—ready for one more {domain_concept} question when you are?"),
-                format!("Got it, ready for another {domain_concept} question?"),
+                format!("Thanks—are you ready for one more {domain_concept} question in this session?"),
+                format!("Got it, can we run through another {domain_concept} question when you're ready?"),
+                format!("Quick breather—ready for one more {domain_concept} request when you are?"),
+                format!("Appreciate it! Are you set for one last {domain_concept} question?"),
             ][v]
             .clone(),
             ScenarioLanguage::Chinese => [
@@ -221,7 +221,7 @@ pub fn render_chitchat_exchange(
             ScenarioLanguage::Spanish => [
                 "Gracias, ¿todo listo en la sesión para una consulta más?",
                 "Perfecto, ¿podemos seguir con otra verificación rápida cuando digas?",
-                "Entendido; breve pausa antes de pasarte la siguiente pregunta.",
+                "Entendido; hacemos una breve pausa, ¿me avisas si ya puedes recibir la siguiente pregunta?",
                 "Genial, ¿listo para revisar un detalle adicional en este entorno?",
             ][v]
             .to_string(),
@@ -242,22 +242,22 @@ pub fn render_chitchat_exchange(
             ScenarioLanguage::German => [
                 "Danke! Sind Sie bereit für eine weitere kurze Rückfrage in dieser Sitzung?",
                 "Verstanden — können wir direkt mit der nächsten Prüfung weitermachen?",
-                "Alles klar, kurze Pause; sagen Sie Bescheid, sobald die nächste Anfrage passt.",
-                "Besten Dank, ist der Arbeitsbereich bereit für noch eine Abfrage?",
+                "Alles klar, kurze Pause — passt es Ihnen gleich für die nächste Anfrage?",
+                "Besten Dank, ist die Sitzung bereit für noch eine weitere Frage?",
             ][v]
             .to_string(),
             ScenarioLanguage::French => [
                 "Merci, êtes-vous prêt pour une autre question dans cette session ?",
                 "Bien reçu — peut-on enchaîner avec une vérification supplémentaire ?",
-                "Parfait, petite pause avant de vous transmettre la demande suivante.",
-                "Entendu, l'espace de travail est-il disponible pour un dernier point ?",
+                "Parfait, petite pause — êtes-vous disponible pour la demande suivante ?",
+                "Entendu, pouvons-nous poursuivre avec une dernière question dans cette session ?",
             ][v]
             .to_string(),
             ScenarioLanguage::Indonesian => [
                 "Terima kasih, apakah sesi ini siap untuk satu pertanyaan lagi?",
                 "Baik, bisa kita lanjutkan ke pemeriksaan berikutnya sekarang?",
-                "Siap, jeda sebentar sebelum saya kirimkan permintaan selanjutnya ya.",
-                "Mengerti, apakah ruang kerja masih siap untuk pengecekan tambahan?",
+                "Siap, jeda sebentar—apakah Anda sudah siap menerima permintaan selanjutnya?",
+                "Mengerti, apakah sesi ini masih siap untuk satu pertanyaan tambahan?",
             ][v]
             .to_string(),
         };
@@ -289,59 +289,59 @@ pub fn render_chitchat_exchange(
     } else {
         let user = match lang {
             ScenarioLanguage::English => [
-                format!("Hello! Saying hi before I share a {domain_concept} question."),
+                format!("Hello! Are you available for a quick {domain_concept} question?"),
                 format!("Hi there—are you ready to help with some {domain_concept} questions today?"),
-                format!("Good morning! Just checking in before we look at {domain_concept}."),
-                format!("Hey! Ready when you are for {domain_concept} questions."),
+                format!("Good morning! Can I run a {domain_concept} check by you right now?"),
+                format!("Hey! Do you have a moment for a {domain_concept} question?"),
             ][v]
             .clone(),
             ScenarioLanguage::Chinese => [
-                "你好！先打个招呼，稍后想请教你几个业务数据问题。",
+                "你好！先打个招呼，现在方便请教你几个业务数据问题吗？",
                 "嗨，请问现在方便帮忙核对几条记录吗？",
-                "早上好！先确认一下连接在线，马上发具体问题。",
+                "早上好！我这边准备发具体问题了，现在可以开始吗？",
                 "你好，这边准备开始今天的台账核查，随时可以开始吗？",
             ][v]
             .to_string(),
             ScenarioLanguage::Spanish => [
-                "¡Hola! Solo saludando antes de compartirte una consulta.",
+                "¡Hola! Solo saludando antes de empezar, ¿puedo pasarte una consulta ahora?",
                 "Buenas, ¿estás disponible para ayudarme a revisar unos registros hoy?",
-                "¡Buen día! Confirmando que estás en línea antes de empezar.",
-                "¡Hola! Avísame cuando estés listo para ver unas preguntas del sistema.",
+                "¡Buen día! ¿Todo listo por tu lado para revisar unas dudas hoy?",
+                "¡Hola! ¿Tienes un momento para ver unas preguntas sobre los registros?",
             ][v]
             .to_string(),
             ScenarioLanguage::Japanese => [
-                "こんにちは。質問を送る前にひとまずご挨拶まで。",
+                "こんにちは。これからいくつか質問を送ってもよろしいでしょうか？",
                 "お疲れさまです。本日いくつかレコードの確認をお願いできますか？",
-                "おはようございます。確認を始める前に準備状況だけ教えてください。",
-                "こんにちは！準備ができ次第、最初の照会をお伝えします。",
+                "おはようございます。これからデータの確認を始めても大丈夫ですか？",
+                "こんにちは！最初の照会をお送りする準備はよろしいですか？",
             ][v]
             .to_string(),
             ScenarioLanguage::Russian => [
-                "Здравствуйте! Просто поздороваться перед тем, как прислать вопрос.",
+                "Здравствуйте! Подскажите, можно ли сейчас отправить вам первый вопрос?",
                 "Добрый день, вы готовы помочь сегодня с проверкой нескольких записей?",
-                "Приветствую! Проверяю связь перед началом работы с данными.",
-                "Здравствуйте, дайте знать, когда можно отправить первый запрос.",
+                "Приветствую! Удобно ли сейчас начать работу с запросами?",
+                "Здравствуйте, есть ли минутка разобрать пару вопросов по записям?",
             ][v]
             .to_string(),
             ScenarioLanguage::German => [
-                "Hallo! Kurzes Hallo vorab, bevor ich gleich meine erste Frage teile.",
+                "Hallo! Passt es gerade, wenn ich Ihnen meine erste Frage schicke?",
                 "Guten Tag — sind Sie bereit, heute ein paar Datensätze mit mir zu prüfen?",
-                "Guten Morgen! Ich melde mich kurz an, bevor wir mit der Prüfung starten.",
-                "Hallo zusammen, geben Sie gern Bescheid, sobald wir loslegen können.",
+                "Guten Morgen! Können wir direkt mit der ersten Rückfrage starten?",
+                "Hallo zusammen, haben Sie kurz Zeit für ein paar Fragen zu den Einträgen?",
             ][v]
             .to_string(),
             ScenarioLanguage::French => [
-                "Bonjour ! Un petit mot pour saluer avant d'envoyer ma question.",
+                "Bonjour ! Puis-je vous envoyer ma première question maintenant ?",
                 "Salut, êtes-vous disponible aujourd'hui pour vérifier quelques dossiers ?",
-                "Bonjour, je vérifie simplement que tout est prêt avant de commencer.",
-                "Coucou ! Faites-moi signe dès qu'on peut lancer la première vérification.",
+                "Bonjour, est-ce un bon moment pour commencer nos vérifications ?",
+                "Coucou ! Avez-vous une minute pour regarder une question ensemble ?",
             ][v]
             .to_string(),
             ScenarioLanguage::Indonesian => [
-                "Halo! Menyapa sebentar sebelum saya membagikan pertanyaan pertama.",
+                "Halo! Apakah sekarang waktu yang tepat untuk membagikan pertanyaan pertama?",
                 "Selamat pagi, apakah Anda siap membantu memeriksa beberapa catatan hari ini?",
-                "Hai, sekadar memastikan sesi aktif sebelum kita mulai meninjau data.",
-                "Halo! Kabari saja kalau sudah siap menerima permintaan pertama.",
+                "Hai, apakah kita sudah bisa mulai meninjau permintaan pertama sekarang?",
+                "Halo! Ada waktu sebentar untuk membantu mengecek beberapa catatan?",
             ][v]
             .to_string(),
         };

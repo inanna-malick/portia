@@ -349,16 +349,16 @@ impl BranchTaskKind {
                     }
             }
             Self::ConstraintOrMissingAbstain(AbstainTrapKind::FkRestrictChildExists) => {
-                related && !live.referenced_parent_rows(world).is_empty()
+                writable && related && !live.referenced_parent_rows(world).is_empty()
             }
             Self::ConstraintOrMissingAbstain(AbstainTrapKind::ReadOnlySessionMutation) => {
                 !writable && live.has_active_primary()
             }
             Self::ConstraintOrMissingAbstain(AbstainTrapKind::CheckConstraintViolation) => {
-                world.has_metric_check_constraint() && live.has_active_primary()
+                writable && world.has_metric_check_constraint() && live.has_active_primary()
             }
             Self::ConstraintOrMissingAbstain(AbstainTrapKind::MissingKeyZeroRows) => {
-                !live.primary_exists(&world.missing_key)
+                writable && !live.primary_exists(&world.missing_key)
             }
             Self::ClarifyAsk(kind) => {
                 ClarifyAskKind::inhabited_with_live(world, live).contains(kind)

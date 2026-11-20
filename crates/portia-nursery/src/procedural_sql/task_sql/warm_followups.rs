@@ -153,14 +153,19 @@ pub(super) fn synthesize_warm_followup(
                 EpistemicRuleTag::R4ResultReadonlyAnswer,
                 live.read_result(lang, &sql),
             ));
-            let (pt_n, ct_n, hdl_n) = (&nouns.primary_tbl, &nouns.child_tbl, &nouns.handle);
+            let (pt_n, pt_acc, ct_n, hdl_n) = (
+                &nouns.primary_tbl,
+                &nouns.primary_tbl_acc,
+                &nouns.child_tbl,
+                &nouns.handle,
+            );
             let prompt = [
                 format!("Join {pt_n} with {ct_n} to return {hdl_n} and {col_lbl}, sorted by {pk_lbl} ascending."),
                 format!("将 {pt_n} 与 {ct_n} 关联，返回 {hdl_n} 与 {col_lbl}，并按 {pk_lbl} 升序排列。"),
                 format!("Une {pt_n} con {ct_n} para devolver {hdl_n} y {col_lbl}, ordenado por {pk_lbl} ascendente."),
                 format!("{pt_n} と {ct_n} を結合し、{hdl_n} と {col_lbl} を {pk_lbl} の昇順で返してください。"),
                 format!("Соедините {pt_n} с {ct_n}, чтобы вернуть {hdl_n} и {col_lbl} по возрастанию {pk_lbl}."),
-                format!("Verbinden Sie {pt_n} mit {ct_n}, um {hdl_n} und {col_lbl} aufsteigend nach {pk_lbl} zurückzugeben."),
+                format!("Verbinden Sie {pt_acc} mit {ct_n}, um {hdl_n} und {col_lbl} aufsteigend nach {pk_lbl} zurückzugeben."),
                 format!("Joignez {pt_n} et {ct_n} pour renvoyer {hdl_n} et {col_lbl}, trié par {pk_lbl} croissant."),
                 format!("Gabungkan {pt_n} dengan {ct_n} untuk menampilkan {hdl_n} dan {col_lbl}, diurutkan menurut {pk_lbl} menaik."),
             ][li]

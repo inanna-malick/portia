@@ -563,7 +563,27 @@ impl ProceduralWorldSpec {
             self.nullable_real,
             self.seed,
         )
-        .with_act_and_archetype(self.act, self.schema_archetype).with_topology(self.topology);
+        .with_act_and_archetype(self.act, self.schema_archetype)
+        .with_topology(self.topology);
+        out.floor_relics = relics;
+        out
+    }
+
+    /// Replace this spec's [`QuotingStyle`] and re-normalize column/decoy bounds.
+    #[must_use]
+    pub fn with_quoting(self, quoting: QuotingStyle) -> Self {
+        let relics = self.floor_relics;
+        let mut out = Self::from_stress_vector(
+            self.partition,
+            self.domain_index,
+            self.stress_vector,
+            self.pk_storage,
+            quoting,
+            self.nullable_real,
+            self.seed,
+        )
+        .with_act_and_archetype(self.act, self.schema_archetype)
+        .with_topology(self.topology);
         out.floor_relics = relics;
         out
     }

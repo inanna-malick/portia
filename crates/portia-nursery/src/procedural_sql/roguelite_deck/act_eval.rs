@@ -16,8 +16,8 @@ use super::floor_forest::{
     ForestTraversalOrder,
 };
 use super::modifiers::{
-    arb_actor_traits_for_session, arb_persona_card_for_language, DiagnosticReadStyle,
-    SchemaVisibility, SessionAccessMode, SessionEnvelope, UserActorProfile,
+    arb_actor_traits_for_session, arb_persona_card_for_language, ActorChannelCard,
+    DiagnosticReadStyle, SchemaVisibility, SessionAccessMode, SessionEnvelope, UserActorProfile,
 };
 use super::turn_hazards::{arb_turn_hazards, TurnHazardCard, TurnHazardContext};
 use crate::procedural_sql::lexicon::WorldPartition;
@@ -92,6 +92,7 @@ pub(super) fn arb_session_envelope_with_overrides(
     language_override: Option<ScenarioLanguage>,
     visibility_override: Option<SchemaVisibility>,
     access_override: Option<SessionAccessMode>,
+    actor_traits_override: Option<Vec<ActorChannelCard>>,
 ) -> BoxedStrategy<SessionEnvelope> {
     let lang_strat = language_override.map_or_else(arb_eval_language, |l| Just(l).boxed());
     if act == NurseryAct::EarlyGame {
@@ -99,10 +100,13 @@ pub(super) fn arb_session_envelope_with_overrides(
         let access_mode = access_override.unwrap_or(SessionAccessMode::ReadWrite);
         return lang_strat
             .prop_flat_map(move |language| {
+                let traits_strat = actor_traits_override
+                    .clone()
+                    .map_or_else(|| arb_actor_traits_for_session(act, language), |t| Just(t).boxed());
                 (
                     Just(language),
                     arb_persona_card_for_language(language),
-                    arb_actor_traits_for_session(act, language),
+                    traits_strat,
                 )
                     .prop_map(move |(language, persona, actor_traits)| SessionEnvelope {
                         actor: UserActorProfile {
@@ -134,9 +138,12 @@ pub(super) fn arb_session_envelope_with_overrides(
             } else {
                 SessionAccessMode::ReadWrite
             });
+            let traits_strat = actor_traits_override
+                .clone()
+                .map_or_else(|| arb_actor_traits_for_session(act, language), |t| Just(t).boxed());
             (
                 arb_persona_card_for_language(language),
-                arb_actor_traits_for_session(act, language),
+                traits_strat,
             )
                 .prop_map(move |(persona, actor_traits)| SessionEnvelope {
                     actor: UserActorProfile {
@@ -168,6 +175,7 @@ pub fn arb_session_envelope(
         None,
         visibility_override,
         access_override,
+        None,
     )
 }
 
@@ -204,7 +212,7 @@ pub(super) fn arb_turn_intent_from_task_strat(
     (
         task_strat,
         0usize..EnglishPromptOpening::ALL.len(),
-        any::<u32>(),
+        0u32..4096u32,
         prop::bool::weighted(star_prob),
     )
         .prop_flat_map(move |(task, opening_slot, turn_seed, want_star)| {
@@ -373,7 +381,14 @@ pub fn arb_encounter_session(
 ) -> BoxedStrategy<EncounterSessionSpec> {
     let world_clone = world.clone();
     let blind_p = blind_prob_for_world(act, world);
-    arb_session_envelope_with_overrides(act, blind_p, None, visibility_override, access_override)
+    arb_session_envelope_with_overrides(
+        act,
+        blind_p,
+        None,
+        visibility_override,
+        access_override,
+        None,
+    )
         .prop_flat_map(move |session| {
             let s_clone = session.clone();
             arb_encounter_rose_tree(

@@ -18,9 +18,9 @@ use nouns::PromptNouns;
 use portia_core::Mode;
 use serde::{Deserialize, Serialize};
 
-use super::prompts::{render_chitchat_exchange, ScenarioLanguage};
+use super::prompts::{render_chitchat_exchange, sanitize_terminal_line, ScenarioLanguage};
 use super::roguelite_deck::{DiagnosticReadStyle, SessionEnvelope, TurnHazardCard};
-use super::schema::{qi, ProceduralSqlWorld};
+use super::schema::{qi, PrimaryKeyValue, ProceduralSqlWorld};
 use super::tasks::{
     AbstainTrapKind, BranchTaskKind, ClarifyAskKind, DmlOperationKind, EpistemicRuleTag,
     NodeOracleSpec, NodeWorldState, ReadSelectShape, ReferenceTurnStep, StepDriverEffect,
@@ -93,6 +93,33 @@ pub(super) fn write_result(lang: ScenarioLanguage) -> String {
     serde_json::to_string(&portia_core::ResultPayload {
         rows: Vec::new(),
         summary,
+    })
+    .expect("serialize result")
+}
+
+pub(super) fn write_result_with_parent(
+    lang: ScenarioLanguage,
+    owner_key: &PrimaryKeyValue,
+) -> String {
+    let parent_lbl = match owner_key {
+        PrimaryKeyValue::Single(id) => id.to_string(),
+        PrimaryKeyValue::TextSlug(s) => s.clone(),
+        PrimaryKeyValue::Composite { k1, k2 } => format!("{k1}, {k2}"),
+    };
+    let raw = [
+        format!("Removed; parent: {parent_lbl}."),
+        format!("已删除；上级：{parent_lbl}。"),
+        format!("Eliminado; padre: {parent_lbl}."),
+        format!("削除完了（親: {parent_lbl}）。"),
+        format!("Удалено; родитель: {parent_lbl}."),
+        format!("Gelöscht; Eltern: {parent_lbl}."),
+        format!("Supprimé ; parent : {parent_lbl}."),
+        format!("Dihapus; induk: {parent_lbl}."),
+    ][lang.index()]
+    .clone();
+    serde_json::to_string(&portia_core::ResultPayload {
+        rows: Vec::new(),
+        summary: sanitize_terminal_line(raw),
     })
     .expect("serialize result")
 }
@@ -185,7 +212,7 @@ pub fn synthesize_node_plan(
         EpistemicRuleTag::R3bReadOnFollowupPrompt
     };
 
-    let plan = match &task_kind {
+    let mut plan = match &task_kind {
         BranchTaskKind::ReadSelect(shape) => reads::synthesize_read_select(
             world,
             &live,
@@ -259,6 +286,7 @@ pub fn synthesize_node_plan(
         ),
         BranchTaskKind::ClarifyAsk(ClarifyAskKind::Chitchat) => unreachable!(),
     };
+    plan.user_prompt = nouns::polish_localized_prompt(ctx.language(), ctx.is_blind(), plan.user_prompt);
 
     contract::finalize_node_contract(world, state, &live, ctx, plan)
 }
@@ -294,13 +322,6 @@ fn required_tables_for_task(
                 .expect("inhabited summary write")
                 .name
                 .clone(),
-        ],
-        BranchTaskKind::CommitDml {
-            op: DmlOperationKind::SoftArchive,
-            ..
-        } => vec![
-            pt,
-            world.audit().expect("inhabited archive").audit_table.clone(),
         ],
         BranchTaskKind::WarmFollowup(WarmFollowupKind::PostVetoApprovedDelete) => {
             let veto = state
@@ -402,7 +423,8 @@ fn required_tables_for_task(
                 | DmlOperationKind::CompositeTwoKeyUpdate
                 | DmlOperationKind::NullOffsetBackfillUpdate
                 | DmlOperationKind::NullDriftDelete
-                | DmlOperationKind::UpdateActiveGroup,
+                | DmlOperationKind::UpdateActiveGroup
+                | DmlOperationKind::SoftArchive,
             ..
         }
         | BranchTaskKind::ConstraintOrMissingAbstain(

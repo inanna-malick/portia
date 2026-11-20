@@ -18,6 +18,51 @@ use crate::procedural_sql::tasks::{
     VetoedDeleteSpec, WarmFollowupKind,
 };
 
+fn extract_sql_single_quoted_strings(sql: &str) -> Vec<String> {
+    let chars: Vec<char> = sql.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let quote = chars[i];
+        if quote == '"' {
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == '"' {
+                    if i + 1 < chars.len() && chars[i + 1] == '"' {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if quote == '\'' {
+            i += 1;
+            let mut lit = String::new();
+            while i < chars.len() {
+                if chars[i] == '\'' {
+                    if i + 1 < chars.len() && chars[i + 1] == '\'' {
+                        lit.push('\'');
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                lit.push(chars[i]);
+                i += 1;
+            }
+            out.push(lit);
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
 fn push_forbidden_key_tokens(out: &mut Vec<SqlLiteralToken>, key: &PrimaryKeyValue) {
     match key {
         PrimaryKeyValue::Single(id) => out.push(SqlLiteralToken::int(*id)),
@@ -360,14 +405,7 @@ pub(super) fn finalize_node_contract(
 
     let mut req_literals = Vec::new();
     let mut seen_lit = BTreeSet::new();
-    let mut rest = sql_source.as_str();
-    while let Some(start) = rest.find('\'') {
-        let after = &rest[start + 1..];
-        let Some(end) = after.find('\'') else {
-            break;
-        };
-        let lit = &after[..end];
-        rest = &after[end + 1..];
+    for lit in extract_sql_single_quoted_strings(&sql_source) {
         if !lit.is_empty() && lower_prompt.contains(&lit.to_lowercase()) {
             let tok = SqlLiteralToken::text(lit);
             if seen_lit.insert(tok.clone()) {

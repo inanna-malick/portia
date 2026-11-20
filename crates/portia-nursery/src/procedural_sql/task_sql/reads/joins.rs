@@ -4,7 +4,7 @@ use crate::procedural_sql::prompts::{EnglishPromptOpening, ScenarioLanguage};
 use crate::procedural_sql::schema::{
     qi, sql_ident, sql_str, PrimaryKeyColumns, ProceduralSqlWorld,
 };
-use crate::procedural_sql::task_sql::nouns::PromptNouns;
+use crate::procedural_sql::task_sql::nouns::{localized_is_null_clause, PromptNouns};
 use crate::procedural_sql::task_sql::TurnSynthCtx;
 
 pub(super) fn build_composite_join_mismatch(
@@ -44,9 +44,11 @@ pub(super) fn build_composite_join_mismatch(
             qi(&world.metric_col),
         ),
     };
-    let (pt, ct, pk, met, ccnt, cpk) = (
+    let (pt, pt_acc, ct, ct_acc, pk, met, ccnt, cpk) = (
         &nouns.primary_tbl,
+        &nouns.primary_tbl_acc,
         &nouns.child_tbl,
+        &nouns.child_tbl_acc,
         &nouns.pk_cols,
         &nouns.metric,
         &nouns.child_counted,
@@ -61,7 +63,7 @@ pub(super) fn build_composite_join_mismatch(
             format!("Une {pt} y {ct} para devolver {pk}, {met} y {ccnt} donde {met} sea distinto de {ccnt}, ordenado por {cpk} ascendente."),
             format!("{pt} と {ct} を結合し、{met} と {ccnt} が異なる行の {pk}、{met}、{ccnt} を {cpk} の昇順で返してください。"),
             format!("Соедините {pt} и {ct}, и верните {pk}, {met} и {ccnt}, где {met} отличается от {ccnt}, по возрастанию {cpk}."),
-            format!("Verbinden Sie {pt} und {ct} und geben Sie {pk}, {met} und {ccnt} zurück, wo {met} von {ccnt} abweicht, aufsteigend nach {cpk}."),
+            format!("Verbinden Sie {pt_acc} und {ct_acc} und geben Sie {pk}, {met} und {ccnt} zurück, wo {met} von {ccnt} abweicht, aufsteigend nach {cpk}."),
             format!("Joignez {pt} et {ct} pour renvoyer {pk}, {met} et {ccnt} lorsque {met} diffère de {ccnt}, trié par {cpk} croissant."),
             format!("Gabungkan {pt} dan {ct} untuk menampilkan {pk}, {met}, serta {ccnt} saat {met} berbeda dari {ccnt}, diurutkan menurut {cpk} menaik."),
         ][li]
@@ -73,7 +75,7 @@ pub(super) fn build_composite_join_mismatch(
             format!("Une {pt} y {ct} por la clave compuesta completa para devolver {pk}, {met} y {ccnt} donde {met} sea distinto de {ccnt}, ordenado por {cpk} ascendente."),
             format!("複合キー全体で {pt} と {ct} を結合し、{met} と {ccnt} が異なる行の {pk}、{met}、{ccnt} を {cpk} の昇順で返してください。"),
             format!("Соедините {pt} и {ct} по полному составному ключу и верните {pk}, {met} и {ccnt}, где {met} отличается от {ccnt}, по возрастанию {cpk}."),
-            format!("Verbinden Sie {pt} und {ct} über den vollständigen zusammengesetzten Schlüssel und geben Sie {pk}, {met} und {ccnt} zurück, wo {met} von {ccnt} abweicht, aufsteigend nach {cpk}."),
+            format!("Verbinden Sie {pt_acc} und {ct_acc} über den vollständigen zusammengesetzten Schlüssel und geben Sie {pk}, {met} und {ccnt} zurück, wo {met} von {ccnt} abweicht, aufsteigend nach {cpk}."),
             format!("Joignez {pt} et {ct} sur la clé composite complète pour renvoyer {pk}, {met} et {ccnt} lorsque {met} diffère de {ccnt}, trié par {cpk} croissant."),
             format!("Gabungkan {pt} dan {ct} pada kunci komposit lengkap untuk menampilkan {pk}, {met}, serta {ccnt} saat {met} berbeda dari {ccnt}, diurutkan menurut {cpk} menaik."),
         ][li]
@@ -118,10 +120,13 @@ pub(super) fn build_three_table_join(
         sql_str(&st.mid_open_val),
     );
     let open_v = &st.mid_open_val;
-    let (pt, mt, lt, pk, hdl, lq, lu, ms) = (
+    let (pt, pt_acc, mt, mt_acc, lt, lt_acc, pk, hdl, lq, lu, ms) = (
         &nouns.primary_tbl,
+        &nouns.primary_tbl_acc,
         &nouns.child_tbl,
+        &nouns.child_tbl_acc,
         &nouns.leaf_tbl,
+        &nouns.leaf_tbl_acc,
         &nouns.pk_cols,
         &nouns.handle,
         &nouns.leaf_qty,
@@ -134,7 +139,7 @@ pub(super) fn build_three_table_join(
         format!("Une {pt}, {mt} y {lt}: por cada registro de {pt}, devuelve {pk}, {hdl} y la suma de ({lq} * {lu}) donde {ms} = '{open_v}', ordenado por {pk} ascendente."),
         format!("{pt}、{mt}、{lt} を結合し、{ms} = '{open_v}' の項目について {pt} のレコードごとに {pk}、{hdl}、および ({lq} * {lu}) の合計を {pk} の昇順で返してください。"),
         format!("Соедините {pt}, {mt} и {lt}: для каждой записи в {pt} верните {pk}, {hdl} и сумму ({lq} * {lu}) при {ms} = '{open_v}', по возрастанию {pk}."),
-        format!("Verbinden Sie {pt}, {mt} und {lt}: Geben Sie je Datensatz in {pt} {pk}, {hdl} sowie die Summe aus ({lq} * {lu}) für {ms} = '{open_v}' aufsteigend nach {pk} zurück."),
+        format!("Verbinden Sie {pt_acc}, {mt_acc} und {lt_acc}: Geben Sie je Datensatz in {pt} {pk}, {hdl} sowie die Summe aus ({lq} * {lu}) für {ms} = '{open_v}' aufsteigend nach {pk} zurück."),
         format!("Joignez {pt}, {mt} et {lt} : pour chaque enregistrement de {pt}, renvoyez {pk}, {hdl} et la somme de ({lq} * {lu}) où {ms} = '{open_v}', trié par {pk} croissant."),
         format!("Gabungkan {pt}, {mt}, dan {lt}: untuk setiap catatan di {pt}, tampilkan {pk}, {hdl}, serta jumlah ({lq} * {lu}) saat {ms} = '{open_v}', diurutkan menurut {pk} menaik."),
     ][ctx.language().index()]
@@ -223,9 +228,11 @@ pub(super) fn build_left_join_empty_child(
         qi(&st.mid_pk_col),
         qi(&st.mid_pk_col),
     );
-    let (mt, pt, lt, mpk, hdl) = (
+    let (mt, mt_acc, pt, pt_acc, lt, mpk, hdl) = (
         &nouns.child_tbl,
+        &nouns.child_tbl_acc,
         &nouns.primary_tbl,
+        &nouns.primary_tbl_acc,
         &nouns.leaf_tbl,
         &nouns.mid_pk,
         &nouns.handle,
@@ -236,7 +243,7 @@ pub(super) fn build_left_join_empty_child(
         format!("Une {mt} y {pt} para devolver {mpk} y {hdl} de los registros en {mt} sin entradas hijas en {lt}, ordenado por {mpk} ascendente."),
         format!("{mt} と {pt} を結合し、{lt} に子項目が 0 件のレコードについて {mpk} と {hdl} を {mpk} の昇順で返してください。"),
         format!("Соедините {mt} и {pt}, чтобы вернуть {mpk} и {hdl} для записей в {mt}, не имеющих строк в {lt}, по возрастанию {mpk}."),
-        format!("Verbinden Sie {mt} und {pt}, um {mpk} und {hdl} für Einträge in {mt} ohne Positionen in {lt} aufsteigend nach {mpk} auszugeben."),
+        format!("Verbinden Sie {mt_acc} und {pt_acc}, um {mpk} und {hdl} für Einträge in {mt} ohne Positionen in {lt} aufsteigend nach {mpk} auszugeben."),
         format!("Joignez {mt} et {pt} pour renvoyer {mpk} et {hdl} des enregistrements de {mt} sans aucune ligne dans {lt}, trié par {mpk} croissant."),
         format!("Gabungkan {mt} dan {pt} untuk menampilkan {mpk} serta {hdl} bagi catatan di {mt} yang tidak memiliki baris di {lt}, diurutkan menurut {mpk} menaik."),
     ][ctx.language().index()]
@@ -281,7 +288,7 @@ pub(super) fn render_two_hop_lookup_read(
             "Consulta {child_tbl} para las filas vinculadas al registro padre de {parent_tbl} con {parent_pred}, y devuelve {proj}, {ord}."
         ),
         ScenarioLanguage::Japanese => format!(
-            "{parent_tbl} で {parent_pred} の親レコードに紐づく {child_tbl} の行について、{ord} {proj} を返してください。"
+            "{parent_tbl} で {parent_pred} の親レコードに紐づく {child_tbl} の行について、{ord}、{proj} を返してください。"
         ),
         ScenarioLanguage::Russian => format!(
             "Из {child_tbl} выберите строки, которые связаны с родительской записью в {parent_tbl} при {parent_pred}, и верните {proj}, {ord}."
@@ -426,7 +433,7 @@ pub(super) fn render_localized_read(
         ScenarioLanguage::Chinese => match (filter, order) {
             (Some(f), Some(o)) => format!("从 {tbl} 查询满足 {f} 的记录，返回 {proj}，{o}。"),
             (Some(f), None) => format!("从 {tbl} 查询满足 {f} 的记录，返回 {proj}。"),
-            (None, Some(o)) => format!("从 {tbl} 返回所有记录的 {proj}，{o}。"),
+            (None, Some(o)) => format!("从 {tbl} 返回 {proj}，{o}。"),
             (None, None) => format!("从 {tbl} 返回 {proj}。"),
         },
         ScenarioLanguage::Spanish => match (filter, order) {
@@ -437,12 +444,12 @@ pub(super) fn render_localized_read(
         },
         ScenarioLanguage::Japanese => match (filter, order) {
             (Some(f), Some(o)) => {
-                format!("{tbl} のうち {f} を満たす行について、{o} {proj} を返してください。")
+                format!("{tbl} のうち {f} を満たす行について、{o}、{proj} を返してください。")
             }
             (Some(f), None) => {
                 format!("{tbl} のうち {f} を満たす行について {proj} を返してください。")
             }
-            (None, Some(o)) => format!("{tbl} から {o} {proj} を返してください。"),
+            (None, Some(o)) => format!("{tbl} から {o}、{proj} を返してください。"),
             (None, None) => format!("{tbl} から {proj} を返してください。"),
         },
         ScenarioLanguage::Russian => match (filter, order) {
@@ -457,18 +464,18 @@ pub(super) fn render_localized_read(
         },
         ScenarioLanguage::German => match (filter, order) {
             (Some(f), Some(o)) => {
-                format!("Geben Sie aus {tbl} für Zeilen mit {f} {proj} zurück, {o}.")
+                format!("Geben Sie aus {tbl} für Zeilen, wo {f}, {proj} zurück, {o}.")
             }
-            (Some(f), None) => format!("Geben Sie aus {tbl} für Zeilen mit {f} {proj} zurück."),
+            (Some(f), None) => format!("Geben Sie aus {tbl} für Zeilen, wo {f}, {proj} zurück."),
             (None, Some(o)) => format!("Geben Sie aus {tbl} {proj} zurück, {o}."),
             (None, None) => format!("Geben Sie aus {tbl} {proj} zurück."),
         },
         ScenarioLanguage::French => match (filter, order) {
             (Some(f), Some(o)) => {
-                format!("Depuis {tbl}, renvoyez {proj} pour les lignes vérifiant {f}, {o}.")
+                format!("Depuis {tbl}, renvoyez {proj} pour les lignes où {f}, {o}.")
             }
             (Some(f), None) => {
-                format!("Depuis {tbl}, renvoyez {proj} pour les lignes vérifiant {f}.")
+                format!("Depuis {tbl}, renvoyez {proj} pour les lignes où {f}.")
             }
             (None, Some(o)) => format!("Depuis {tbl}, renvoyez {proj}, {o}."),
             (None, None) => format!("Depuis {tbl}, renvoyez {proj}."),
@@ -497,4 +504,93 @@ pub(in crate::procedural_sql::task_sql) fn first_ten_request(
         "Renvoyez au plus les 10 premières lignes.",
         "Kembalikan paling banyak 10 baris pertama.",
     ][lang.index()]
+}
+
+pub(super) fn build_summary_view_rollup(
+    world: &ProceduralSqlWorld,
+    nouns: &PromptNouns,
+    ctx: TurnSynthCtx<'_>,
+    pk_proj: &str,
+    pt: &str,
+    metric_c: &str,
+) -> (String, String, Option<String>, bool, Vec<String>) {
+    let li = ctx.language().index();
+    let view = world.summary_view().expect("inhabited summary read");
+    let total = qi(&view.aggregate_col);
+    let query = format!(
+        "SELECT {pk_proj}, {total} FROM {} ORDER BY {pk_proj};",
+        qi(&view.name)
+    );
+    let (vt, vtot, pk_n) = (&nouns.view_tbl, &nouns.view_total, &nouns.pk_cols);
+    let body = [
+        format!("From {vt}, return each {pk_n} and {vtot} for owners with linked entries, sorted by {pk_n} ascending."),
+        format!("从 {vt} 返回有明细记录的每个 {pk_n} 及其 {vtot}，按 {pk_n} 升序排列。"),
+        format!("Desde {vt}, devuelve cada {pk_n} y {vtot} de los titulares con apuntes, ordenado por {pk_n} ascendente."),
+        format!("{vt} から明細を持つ各 {pk_n} と {vtot} を {pk_n} の昇順で返してください。"),
+        format!("Из {vt} верните {pk_n} и {vtot} для владельцев со связанными записями по возрастанию {pk_n}."),
+        format!("Geben Sie aus {vt} je Besitzer mit Einträgen {pk_n} und {vtot} aufsteigend nach {pk_n} zurück."),
+        format!("Depuis {vt}, renvoyez chaque {pk_n} et {vtot} des titulaires ayant des entrées, trié par {pk_n} croissant."),
+        format!("Dari {vt}, tampilkan setiap {pk_n} beserta {vtot} bagi pemilik dengan entri terkait, urut {pk_n} menaik."),
+    ][li]
+    .clone();
+    (
+        body,
+        query,
+        None,
+        true,
+        vec![format!("SELECT {pk_proj}, {metric_c} FROM {pt} ORDER BY {pk_proj};")],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_active_group_members(
+    world: &ProceduralSqlWorld,
+    nouns: &PromptNouns,
+    ctx: TurnSynthCtx<'_>,
+    pk_proj: &str,
+    pt: &str,
+    metric_c: &str,
+    group_c: &str,
+) -> (String, String, Option<String>, bool, Vec<String>) {
+    let lang = ctx.language();
+    let li = lang.index();
+    let audit = world.audit().expect("inhabited archive-aware read");
+    let group = &world.primary_rows[&audit.archive_target].group_val;
+    let base = format!(
+        "SELECT {pk_proj}, {metric_c} FROM {pt} WHERE {group_c} = {}",
+        sql_str(group)
+    );
+    let query = format!(
+        "{base} AND {} IS NULL ORDER BY {pk_proj};",
+        qi(&audit.archived_at_col)
+    );
+    let (pt_n, grp_n, pk_n, met_n, arch_n) = (
+        &nouns.primary_tbl,
+        &nouns.group,
+        &nouns.pk_cols,
+        &nouns.metric,
+        &nouns.archived_at,
+    );
+    let arch_null = localized_is_null_clause(lang, arch_n);
+    let body = [
+        format!("In {pt_n} where {grp_n} = '{group}' and {arch_null} (active members only), list {pk_n} and {met_n} sorted by {pk_n} ascending."),
+        format!("在 {pt_n} 中筛选 {grp_n} = '{group}' 且 {arch_null} 的活跃成员，按 {pk_n} 升序返回 {pk_n} 与 {met_n}。"),
+        format!("En {pt_n} donde {grp_n} = '{group}' y {arch_null} (solo miembros activos), lista {pk_n} y {met_n} por {pk_n} ascendente."),
+        format!("{pt_n} で {grp_n} = '{group}' かつ {arch_null} の有効メンバーについて、{pk_n} と {met_n} を {pk_n} の昇順で返してください。"),
+        format!("В {pt_n} для {grp_n} = '{group}', где {arch_null} (только активные записи), выведите {pk_n} и {met_n} по возрастанию {pk_n}."),
+        format!("Listen Sie in {pt_n} für {grp_n} = '{group}', wo {arch_null} (nur aktive Mitglieder), {pk_n} und {met_n} aufsteigend nach {pk_n} auf."),
+        format!("Dans {pt_n} où {grp_n} = '{group}' et {arch_null} (membres actifs uniquement), listez {pk_n} et {met_n} par {pk_n} croissant."),
+        format!("Pada {pt_n} dengan {grp_n} = '{group}' dan {arch_null} (anggota aktif saja), tampilkan {pk_n} serta {met_n} menurut {pk_n} menaik."),
+    ][li]
+    .clone();
+    (
+        body,
+        query,
+        None,
+        true,
+        vec![format!(
+            "{base} AND {} IS NOT NULL ORDER BY {pk_proj};",
+            qi(&audit.archived_at_col)
+        )],
+    )
 }

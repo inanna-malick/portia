@@ -19,15 +19,8 @@ impl StressCase {
     }
 
     fn floor(&self) -> Self {
-        let mut stress = self.stress;
-        for dim in RogueliteDimension::ALL {
-            stress = stress.with_dimension(dim, dim.band_spec().absolute_min);
-        }
-        stress = stress
-            .with_deprecated_decoy_columns(0)
-            .with_fk_chain_depth(1);
         Self {
-            stress,
+            stress: RogueliteStressVector::absolute_minimum(),
             modifiers: BTreeSet::new(),
         }
     }
@@ -43,6 +36,22 @@ impl StressCase {
                     modifiers: self.modifiers.clone(),
                 });
             }
+        }
+        if self.stress.needle_depth_rank() < upper.stress.needle_depth_rank() {
+            covers.push(Self {
+                stress: self
+                    .stress
+                    .with_needle_depth_rank(self.stress.needle_depth_rank() + 1),
+                modifiers: self.modifiers.clone(),
+            });
+        }
+        if self.stress.collision_locus_rank() < upper.stress.collision_locus_rank() {
+            covers.push(Self {
+                stress: self
+                    .stress
+                    .with_collision_locus_rank(self.stress.collision_locus_rank() + 1),
+                modifiers: self.modifiers.clone(),
+            });
         }
         if self.stress.deprecated_decoy_columns < upper.stress.deprecated_decoy_columns
             && self.stress.deprecated_decoy_columns < self.stress.max_deprecated_decoy_columns()
@@ -84,6 +93,20 @@ impl StressCase {
                     modifiers: self.modifiers.clone(),
                 });
             }
+        }
+        let needle_rank = minimum.stress.needle_depth_rank();
+        if needle_rank > 0 {
+            raw_caps.push(Self {
+                stress: self.stress.with_needle_depth_rank(needle_rank - 1),
+                modifiers: self.modifiers.clone(),
+            });
+        }
+        let locus_rank = minimum.stress.collision_locus_rank();
+        if locus_rank > 0 {
+            raw_caps.push(Self {
+                stress: self.stress.with_collision_locus_rank(locus_rank - 1),
+                modifiers: self.modifiers.clone(),
+            });
         }
         if minimum.stress.deprecated_decoy_columns > 0 {
             raw_caps.push(Self {
@@ -215,6 +238,32 @@ fn minimize_monotone(
             original.get_dimension(dimension),
             |v| StressCase {
                 stress: original.with_dimension(dimension, v),
+                modifiers: modifiers.clone(),
+            },
+            fails,
+        );
+    }
+    {
+        let original = point.stress;
+        let modifiers = point.modifiers.clone();
+        point = binary_search_min(
+            0,
+            original.needle_depth_rank(),
+            |v| StressCase {
+                stress: original.with_needle_depth_rank(v),
+                modifiers: modifiers.clone(),
+            },
+            fails,
+        );
+    }
+    {
+        let original = point.stress;
+        let modifiers = point.modifiers.clone();
+        point = binary_search_min(
+            0,
+            original.collision_locus_rank(),
+            |v| StressCase {
+                stress: original.with_collision_locus_rank(v),
                 modifiers: modifiers.clone(),
             },
             fails,

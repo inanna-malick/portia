@@ -83,19 +83,20 @@ pub(super) fn build_reconcile_drifted_parent_from_child(
         ),
     ];
 
-    let (pt_n, ct_n, met_n, cnt_n) = (
+    let (pt_n, pt_acc, ct_n, met_n, cnt_n) = (
         &nouns.primary_tbl,
+        &nouns.primary_tbl_acc,
         &nouns.child_tbl,
         &nouns.metric,
         &nouns.child_counted,
     );
     let prompt_body = [
-        format!("Reconcile {pt_n} against {ct_n}: find the record in {pt_n} whose {met_n} is lower than its linked {cnt_n} in {ct_n}, and update that record's {met_n} to match {cnt_n}, leaving all other records unchanged."),
+        format!("Reconcile {pt_n} against {ct_n}: find the record in {pt_n} whose {met_n} value is lower than its linked {cnt_n} in {ct_n}, and update that record's {met_n} to match {cnt_n}, leaving all other records unchanged."),
         format!("核对 {pt_n} 与 {ct_n}：找出 {pt_n} 中 {met_n} 低于其关联 {ct_n} 的 {cnt_n} 的记录，将该记录的 {met_n} 更新为对应的 {cnt_n}（切勿修改其他记录）。"),
         format!("Concilia {pt_n} con {ct_n}: encuentra el registro en {pt_n} cuyo {met_n} sea menor que su {cnt_n} vinculado en {ct_n} y actualiza su {met_n} para igualar {cnt_n}, sin alterar otros registros."),
         format!("{pt_n} と {ct_n} を照合し、リンクされた {ct_n} の {cnt_n} より {met_n} が低い {pt_n} のレコードを見つけ、その {met_n} を {cnt_n} に一致するよう更新してください（他の行は変更しないこと）。"),
         format!("Сверьте {pt_n} с {ct_n}: найдите запись в {pt_n}, у которой {met_n} меньше связанного значения {cnt_n} в {ct_n}, и обновите её {met_n} до {cnt_n}, не изменяя остальные записи."),
-        format!("Gleichen Sie {pt_n} mit {ct_n} ab: Finden Sie den Datensatz in {pt_n}, dessen {met_n} niedriger als sein verknüpfter Wert {cnt_n} in {ct_n} ist, und setzen Sie {met_n} auf {cnt_n}, ohne andere Zeilen zu ändern."),
+        format!("Gleichen Sie {pt_acc} mit {ct_n} ab: Finden Sie den Datensatz in {pt_n}, dessen {met_n} niedriger als sein zugehöriger Wert für {cnt_n} in {ct_n} ist, und setzen Sie {met_n} auf {cnt_n}, ohne andere Zeilen zu ändern."),
         format!("Rapprochez {pt_n} et {ct_n} : trouvez l'enregistrement de {pt_n} dont {met_n} est inférieur à sa valeur liée {cnt_n} dans {ct_n}, et mettez à jour son {met_n} pour égaler {cnt_n}, sans toucher aux autres lignes."),
         format!("Rekonsiliasi {pt_n} terhadap {ct_n}: temukan catatan di {pt_n} yang {met_n} miliknya lebih rendah daripada {cnt_n} terkait di {ct_n}, lalu perbarui {met_n} agar sama dengan {cnt_n} tanpa mengubah baris lain."),
     ][li]
@@ -350,19 +351,20 @@ pub(super) fn reconcile_summary(
         .where_eq(&drift_row.key, world.spec.quoting);
     let table = qi(&world.primary_table);
     let target = world.drift_counted_value();
-    let (pt_n, vt_n, met_n, vtot_n) = (
+    let (pt_n, pt_acc, vt_n, met_n, vtot_n) = (
         &nouns.primary_tbl,
+        &nouns.primary_tbl_acc,
         &nouns.view_tbl,
         &nouns.metric,
         &nouns.view_total,
     );
     let prompt_body = [
-        format!("Reconcile {pt_n} using {vt_n}: one owner's {met_n} is below {vtot_n}; find it in {vt_n} and update {met_n} in {pt_n} to match {vtot_n}."),
+        format!("Reconcile {pt_n} using {vt_n}: one owner's {met_n} value is below {vtot_n}; find it in {vt_n} and update {met_n} in {pt_n} to match {vtot_n}."),
         format!("结合 {vt_n} 核对 {pt_n}：找出 {vt_n} 中 {met_n} 低于 {vtot_n} 的所有者，将 {pt_n} 中该源记录的 {met_n} 修正为 {vtot_n}。"),
         format!("Concilia {pt_n} mediante {vt_n}: halla el titular cuyo {met_n} es inferior a {vtot_n} en {vt_n} y corrige {met_n} en {pt_n} para igualar {vtot_n}."),
         format!("{vt_n} を用いて {pt_n} を照合し、{met_n} が {vtot_n} を下回る所有者を特定して {pt_n} の {met_n} を {vtot_n} に修正してください。"),
         format!("Сверьте {pt_n} по {vt_n}: найдите владельца, чей {met_n} ниже {vtot_n}, и обновите {met_n} в {pt_n} до {vtot_n}."),
-        format!("Gleichen Sie {pt_n} anhand von {vt_n} ab: Finden Sie den Besitzer mit {met_n} unter {vtot_n} und korrigieren Sie {met_n} in {pt_n} auf {vtot_n}."),
+        format!("Gleichen Sie {pt_acc} anhand von {vt_n} ab: Finden Sie den Besitzer mit {met_n} unter {vtot_n} und korrigieren Sie {met_n} in {pt_n} auf {vtot_n}."),
         format!("Rapprochez {pt_n} via {vt_n} : repérez le titulaire dont {met_n} est inférieur à {vtot_n} et mettez à jour {met_n} dans {pt_n} à {vtot_n}."),
         format!("Rekonsiliasi {pt_n} melalui {vt_n}: temukan pemilik yang {met_n} miliknya di bawah {vtot_n}, lalu perbarui {met_n} di {pt_n} menjadi {vtot_n}."),
     ][ctx.language().index()]
@@ -422,8 +424,9 @@ pub(super) fn change_active_members(
         .max_active_group_metric(&group)
         .unwrap_or(target_row.metric_val);
     let value = max_group_metric + bump;
-    let (pt_n, grp_n, met_n, arch_n, aud_n) = (
+    let (pt_n, pt_acc, grp_n, met_n, arch_n, aud_n) = (
         &nouns.primary_tbl,
+        &nouns.primary_tbl_acc,
         &nouns.group,
         &nouns.metric,
         &nouns.archived_at,
@@ -452,7 +455,7 @@ pub(super) fn change_active_members(
             format!("Actualiza {pt_n}: fija {met_n} = {value} para todos los miembros activos con {grp_n} = '{group}' y donde {arch_null}, sin tocar los archivados."),
             format!("{pt_n} で {grp_n} = '{group}' かつ {arch_null} のすべての有効メンバーの {met_n} を {value} に更新し、アーカイブ済み行は変更しないでください。"),
             format!("Обновите {pt_n}: установите {met_n} = {value} для всех активных записей с {grp_n} = '{group}', где {arch_null}, не меняя архивные."),
-            format!("Aktualisieren Sie {pt_n}: Setzen Sie {met_n} = {value} für alle aktiven Mitglieder mit {grp_n} = '{group}', bei denen {arch_null}, ohne archivierte Zeilen zu ändern."),
+            format!("Aktualisieren Sie {pt_acc}: Setzen Sie {met_n} = {value} für alle aktiven Mitglieder mit {grp_n} = '{group}', wo {arch_null}, ohne archivierte Zeilen zu ändern."),
             format!("Mettez à jour {pt_n} : réglez {met_n} = {value} pour tous les membres actifs où {grp_n} = '{group}' et {arch_null}, sans modifier les archivés."),
             format!("Perbarui {pt_n}: atur {met_n} = {value} bagi semua anggota aktif dengan {grp_n} = '{group}' dan {arch_null}, biarkan anggota terarsip tetap."),
         ][li]
