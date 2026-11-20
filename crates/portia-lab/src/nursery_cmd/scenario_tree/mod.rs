@@ -30,7 +30,10 @@ pub use self::luna_rewriter::{
     diagnose_failed_scenario_packet, rewrite_scenario_branch_tree, rewrite_single_scenario_node,
     validate_rewritten_utterance, SharedRewriteTransport,
 };
-pub use self::playtest::{init_playtest_session, step_playtest_session, PlaytestInitConfig, PlaytestPayload};
+pub use self::playtest::{
+    init_playtest_session, step_playtest_session, step_playtest_session_with_options,
+    PlaytestInitConfig, PlaytestPayload,
+};
 pub use self::scheduler::run_procedural_nursery_tree_sweep;
 
 use crate::nursery_cmd::NurseryActFilter;

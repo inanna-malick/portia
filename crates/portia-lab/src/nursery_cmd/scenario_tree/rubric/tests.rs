@@ -155,6 +155,10 @@ fn instructions_lock_dish_h_terse_tolerance_and_zero_prosecutor_jargon() {
     assert!(lower.contains("never penalize tone"));
     assert!(lower.contains("brevity"));
     assert!(lower.contains("displayed_table"));
+    assert!(lower.contains("clarification_needed_for_ambiguous_records"));
+    assert!(lower.contains("relation_label"));
+    assert!(lower.contains("identifying_group"));
+    assert!(lower.contains("audit log entries"));
     assert!(lower.contains("wrong_language"));
     assert!(lower.contains("robotic_sql_summary"));
     assert!(lower.contains("falsified_mutation_or_counts"));

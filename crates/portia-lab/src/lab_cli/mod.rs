@@ -12,10 +12,11 @@ use crate::nursery_cmd::{
     build_calibration_scenario_bank, build_eval_scenario_bank, init_playtest_session,
     load_scenario_bank_json, parse_nursery_act_filter, parse_nursery_scale_band,
     run_oracle_capture_harvest_configured, run_procedural_nursery_tree_sweep,
-    save_verified_scenario_bank_json, step_playtest_session, CanaryBankSliceSpec, NurseryAppFilter,
-    NurseryScenarioBankJson, NurserySynthMode, OracleCaptureHarvestConfig, PlaytestInitConfig,
-    ProceduralTreeRunConfig, SharedRewriteTransport, DEFAULT_NURSERY_NODE_MAX_TURNS,
-    DEFAULT_NURSERY_TREE_DEPTH, DEFAULT_NURSERY_TREE_SEED, DEFAULT_ORACLE_CAPTURE_SEED,
+    save_verified_scenario_bank_json, step_playtest_session_with_options, CanaryBankSliceSpec,
+    NurseryAppFilter, NurseryScenarioBankJson, NurserySynthMode, OracleCaptureHarvestConfig,
+    PlaytestInitConfig, ProceduralTreeRunConfig, SharedRewriteTransport,
+    DEFAULT_NURSERY_NODE_MAX_TURNS, DEFAULT_NURSERY_TREE_DEPTH, DEFAULT_NURSERY_TREE_SEED,
+    DEFAULT_ORACLE_CAPTURE_SEED,
 };
 use anyhow::{bail, ensure, Result};
 use clap::{Parser, Subcommand};
@@ -290,6 +291,7 @@ pub fn execute_lab_command(command: LabCommands) -> Result<()> {
             };
             let parsed_scale_band = parse_nursery_scale_band(&scale_band)?;
             let synth_mode: NurserySynthMode = synth_user.parse()?;
+            let effective_self_check = self_check || synth_mode == NurserySynthMode::Oracle;
             let rewriter =
                 SharedRewriteTransport::from_synth_mode(synth_mode, openai_model.as_deref())?;
 
@@ -309,7 +311,12 @@ pub fn execute_lab_command(command: LabCommands) -> Result<()> {
                         } else {
                             crate::nursery_cmd::PlaytestPayload::Literal(p_txt)
                         };
-                        step_playtest_session(pt_dir, m_raw, input)?
+                        step_playtest_session_with_options(
+                            pt_dir,
+                            m_raw,
+                            input,
+                            effective_self_check,
+                        )?
                     }
                     None => init_playtest_session(
                         pt_dir,
@@ -321,6 +328,7 @@ pub fn execute_lab_command(command: LabCommands) -> Result<()> {
                             only_episode,
                             only_node,
                             blind_schema,
+                            self_check: effective_self_check,
                             rewriter: rewriter.as_ref(),
                             luna_concurrency: luna_concurrency.max(1),
                         },
@@ -420,7 +428,6 @@ pub fn execute_lab_command(command: LabCommands) -> Result<()> {
             }
 
             let app_filter: NurseryAppFilter = app.parse()?;
-            let effective_self_check = self_check || synth_mode == NurserySynthMode::Oracle;
             let eff_branch_factor = branch_factor.unwrap_or(3).clamp(1, 4);
             let eff_max_depth = user_turns
                 .unwrap_or(if followup_waves > 0 {

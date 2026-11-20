@@ -3,7 +3,7 @@
 
 use super::*;
 use portia_nursery::procedural_sql::{
-    ActorChannelCard, BranchTreeConfig, PersonaCard, WorldPartition,
+    ActorChannelCard, BranchTreeConfig, FloorRelic, PersonaCard, WorldPartition,
 };
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
@@ -161,10 +161,18 @@ fn luna_rewriter_rewrites_all_eight_languages_concurrently_without_english_word_
                 seen_personas.insert(card.slug());
             }
         }
+        for relic in FloorRelic::ALL {
+            assert!(
+                !prompt.contains(relic.slug()) && !prompt.contains(relic.luna_directive()),
+                "FloorRelic {:?} leaked into luna_rewriter prompt: {prompt}",
+                relic
+            );
+        }
         if prompt.contains("Active Roguelite Modifiers") {
             saw_modifier_header = true;
         }
     }
+    drop(logged);
     assert!(
         seen_personas.len() >= 5,
         "PersonaCard sampling must inject persona slug + luna_directive: {seen_personas:?}"
@@ -202,6 +210,50 @@ fn luna_rewriter_rewrites_all_eight_languages_concurrently_without_english_word_
         "[14:02] @alex: yo cn u plz chck recrd 104 nd lmk thr curnt vlue?\n[14:03] @sam: yeha plz luk up id 104 thx",
     )
     .expect("misspelled Slack snippet with exact IDs must pass H=0 utterance validation");
+
+    // Verify all 4 `FloorRelic` cards are stripped from `format_active_modifiers_block` both alone
+    // and alongside `ActorChannelCard`s (zero schema-floor spoilers in `seen_prompts`!):
+    let mut floor_only_node = mod_tree.nodes[0].clone();
+    floor_only_node.floor_relics = FloorRelic::ALL.to_vec();
+    floor_only_node.session.actor.actor_traits.clear();
+    floor_only_node.turn_hazards.clear();
+    let (mut floor_mock, floor_seen) = MultilingualRewriteMock::new();
+    rewrite_single_scenario_node(&mut floor_mock, "mock", &mod_tree.world, &floor_only_node, &[])
+        .expect("floor-only node rewrite must succeed");
+
+    let mut floor_plus_actor_node = floor_only_node;
+    floor_plus_actor_node.session.actor.actor_traits = vec![ActorChannelCard::PoliteCasual];
+    rewrite_single_scenario_node(
+        &mut floor_mock,
+        "mock",
+        &mod_tree.world,
+        &floor_plus_actor_node,
+        &[],
+    )
+    .expect("floor + actor node rewrite must succeed");
+
+    let floor_prompts = floor_seen.lock().unwrap();
+    assert_eq!(floor_prompts.len(), 2);
+    assert!(
+        !floor_prompts[0].contains("Active Roguelite Modifiers"),
+        "floor-only node must omit Active Roguelite Modifiers header: {}",
+        floor_prompts[0]
+    );
+    assert!(
+        floor_prompts[1].contains("Active Roguelite Modifiers")
+            && floor_prompts[1].contains(ActorChannelCard::PoliteCasual.slug()),
+        "actor trait must remain in Active Roguelite Modifiers block: {}",
+        floor_prompts[1]
+    );
+    for prompt in floor_prompts.iter() {
+        for relic in FloorRelic::ALL {
+            assert!(
+                !prompt.contains(relic.slug()) && !prompt.contains(relic.luna_directive()),
+                "FloorRelic {:?} leaked into seen_prompts: {prompt}",
+                relic
+            );
+        }
+    }
 }
 
 #[test]
@@ -801,12 +853,19 @@ fn memory_rewrites_preserve_anaphora_in_named_and_blind_sessions() {
                     PrimaryKeyValue::TextSlug(text) => text.clone(),
                     PrimaryKeyValue::Composite { k1, k2 } => {
                         checked_composite = true;
-                        assert!(validate_rewritten_utterance(
-                            &tree.world,
-                            node,
-                            &format!("Set that one on partition {k2} — {}", node.user_prompt)
-                        )
-                        .is_ok());
+                        let k2_forbidden = node
+                            .prompt_contract
+                            .forbidden_literals
+                            .contains(&portia_nursery::procedural_sql::SqlLiteralToken::int(*k2));
+                        assert_eq!(
+                            validate_rewritten_utterance(
+                                &tree.world,
+                                node,
+                                &format!("Set that one on partition {k2} — {}", node.user_prompt)
+                            )
+                            .is_ok(),
+                            !k2_forbidden
+                        );
                         k1.clone()
                     }
                 };

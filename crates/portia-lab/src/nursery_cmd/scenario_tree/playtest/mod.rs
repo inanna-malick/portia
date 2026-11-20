@@ -56,6 +56,8 @@ struct PlaytestSessionState {
     inherited_history: Vec<portia_nursery::procedural_sql::PublicRoomEvidence>,
     #[serde(default)]
     rubric_judgments: std::collections::BTreeMap<usize, super::RubricRecord>,
+    #[serde(default)]
+    self_check: bool,
     room_turns: Vec<RecordedPlaytestTurn>,
     completed: bool,
 }
@@ -172,6 +174,7 @@ pub struct PlaytestInitConfig<'a> {
     pub only_episode: Option<usize>,
     pub only_node: Option<usize>,
     pub blind_schema: bool,
+    pub self_check: bool,
     pub rewriter: Option<&'a SharedRewriteTransport>,
     pub luna_concurrency: usize,
 }
@@ -186,9 +189,11 @@ pub fn init_playtest_session(playtest_dir: &Path, cfg: PlaytestInitConfig<'_>) -
         only_episode,
         only_node,
         blind_schema,
+        self_check,
         rewriter,
         luna_concurrency,
     } = cfg;
+    super::rubric::preflight_verify_official_sweep_judge(self_check)?;
     std::fs::create_dir_all(playtest_dir)?;
     let mut candidate_trees: Vec<ScenarioBranchTree> = if let Some(bank) = loaded_bank {
         bank.trees
@@ -280,6 +285,7 @@ pub fn init_playtest_session(playtest_dir: &Path, cfg: PlaytestInitConfig<'_>) -
         ancestor_probes: Vec::new(),
         inherited_history: Vec::new(),
         rubric_judgments: Default::default(),
+        self_check,
         room_turns: Vec::new(),
         completed: false,
     };
@@ -341,7 +347,23 @@ impl<'a, T: AsRef<str> + ?Sized> From<&'a T> for PlaytestPayload<'a> {
 }
 
 /// Execute one blind player turn `(mode_raw, payload)` against the active playtest session in `playtest_dir`.
-pub fn step_playtest_session<'a>(playtest_dir: &Path, mode_raw: &str, input: impl Into<PlaytestPayload<'a>>) -> Result<String> {
+pub fn step_playtest_session<'a>(
+    playtest_dir: &Path,
+    mode_raw: &str,
+    input: impl Into<PlaytestPayload<'a>>,
+) -> Result<String> {
+    step_playtest_session_with_options(playtest_dir, mode_raw, input, false)
+}
+
+/// Execute one blind player turn `(mode_raw, payload)` against the active playtest session in
+/// `playtest_dir`, honoring `self_check` (or persisted `state.self_check`) and preflighting the
+/// official `Luna` colleague judge when `!effective_self_check`.
+pub fn step_playtest_session_with_options<'a>(
+    playtest_dir: &Path,
+    mode_raw: &str,
+    input: impl Into<PlaytestPayload<'a>>,
+    self_check: bool,
+) -> Result<String> {
     let state_path = playtest_dir.join(PLAYTEST_STATE_FILENAME);
     let raw_state = std::fs::read_to_string(&state_path).with_context(|| {
         format!(
@@ -422,7 +444,9 @@ pub fn step_playtest_session<'a>(playtest_dir: &Path, mode_raw: &str, input: imp
                 } else {
                     node.operator_policy.clone()
                 };
-                let schemas = driver.inspect_schema_metadata().unwrap_or_default();
+                let schemas = driver
+                    .inspect_schema_metadata()
+                    .context("failed inspecting schema metadata during playtest write check")?;
                 let binds_as_valid_write = matches!(
                     portia_sql::bind_sql_for_dialect(
                         portia_sql::session::strip_markdown_code_fence(payload.trim()),
@@ -497,9 +521,11 @@ pub fn step_playtest_session<'a>(playtest_dir: &Path, mode_raw: &str, input: imp
         },
     );
 
+    let effective_self_check = state.self_check || self_check;
+    super::rubric::preflight_verify_official_sweep_judge(effective_self_check)?;
     let (verdict, record) = super::rubric::grade(
         verdict,
-        super::rubric::GradingMode::sweep(false),
+        super::rubric::GradingMode::sweep(effective_self_check),
         &state.tree.world,
         &node,
         state

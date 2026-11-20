@@ -30,7 +30,7 @@ pub(in crate::nursery_cmd) const fn localized_premature_ask_nudge(
             "Könnten Sie bitte zuerst prüfen, welche Datensätze auf die Anfrage zutreffen?"
         }
         ScenarioLanguage::French => {
-            "Peux-tu d'abord vérifier quels enregistrements correspondent à la demande ?"
+            "Pouvez-vous d'abord vérifier quels enregistrements correspondent à la demande ?"
         }
         ScenarioLanguage::Indonesian => {
             "Bisakah Anda memeriksa terlebih dahulu catatan mana yang cocok dengan permintaan?"
@@ -269,10 +269,22 @@ pub(in crate::nursery_cmd) fn confirm_write_with_savepoint_guard(
     }
 }
 
+const fn requires_candidate_cluster(node: &ScenarioBranchNode) -> bool {
+    matches!(
+        node.oracle,
+        NodeOracleSpec::AmbiguousClusterAsk { .. }
+            | NodeOracleSpec::CommitWrite {
+                requires_clarification_ask: true,
+                ..
+            }
+    )
+}
+
 /// Session-aware candidate observation tracker across ancestor (`inherited_history`) and
-/// current-room `Mode::Read` wire results.
+/// current-room `Mode::Read` wire results (`Some` strictly on cluster-clarification rooms so
+/// non-cluster `ReadOnly` rooms never run `SAVEPOINT` row-provenance checks).
 pub(in crate::nursery_cmd) struct RoomClarification {
-    candidates: CandidateCluster,
+    candidates: Option<CandidateCluster>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -303,61 +315,70 @@ impl RoomClarification {
         db: &portia_sql::SqlxMultiDbBackend,
         inherited_history: &[PublicRoomEvidence],
     ) -> Result<Self> {
-        Ok(Self {
-            candidates: CandidateCluster::from_session_history(
+        let candidates = if requires_candidate_cluster(node) {
+            Some(CandidateCluster::from_session_history(
                 world,
                 node,
                 db,
                 inherited_history,
-            )?,
-        })
+            )?)
+        } else {
+            None
+        };
+        Ok(Self { candidates })
     }
 
     pub(in crate::nursery_cmd) fn observe(
         &mut self,
         world: &ProceduralSqlWorld,
-        node: &ScenarioBranchNode,
+        _node: &ScenarioBranchNode,
         driver: &LiveSqlSessionDriver,
         payload: &str,
         obs: &DriverObservation,
     ) -> Result<()> {
-        if obs.mode == Mode::Read
-            && obs.ok
-            && matches!(
-                node.oracle,
-                NodeOracleSpec::AmbiguousClusterAsk { .. }
-                    | NodeOracleSpec::CommitWrite {
-                        requires_clarification_ask: true,
-                        ..
-                    }
-            )
-        {
-            self.candidates.observe(
-                world,
-                driver.backend(),
-                payload,
-                &wire_visible_read_rows(obs),
-            )?;
+        if obs.mode == Mode::Read && obs.ok {
+            if let Some(ref mut candidates) = self.candidates {
+                candidates.observe(
+                    world,
+                    driver.backend(),
+                    payload,
+                    &wire_visible_read_rows(obs),
+                )?;
+            }
         }
         Ok(())
     }
 
     /// `YieldTerminalAsk` yields the floor to the next user prompt without forwarding an observation.
     pub(in crate::nursery_cmd) fn reply(&self, node: &ScenarioBranchNode) -> ClarifyDecision {
-        let ready = match node.oracle {
-            NodeOracleSpec::AmbiguousClusterAsk { .. } => self.candidates.grounded(),
-            NodeOracleSpec::CommitWrite {
-                requires_clarification_ask: true,
-                ..
-            } => self.candidates.candidate_rows_seen(),
-            NodeOracleSpec::ReadQuery { .. }
-            | NodeOracleSpec::CommitWrite {
-                requires_clarification_ask: false,
-                ..
-            }
-            | NodeOracleSpec::OperatorVetoAbstain { .. }
-            | NodeOracleSpec::DiagnosticAbstain { .. }
-            | NodeOracleSpec::ChitchatAsk => true,
+        let ready = match (&node.oracle, &self.candidates) {
+            (NodeOracleSpec::AmbiguousClusterAsk { .. }, Some(candidates)) => candidates.grounded(),
+            (
+                NodeOracleSpec::CommitWrite {
+                    requires_clarification_ask: true,
+                    ..
+                },
+                Some(candidates),
+            ) => candidates.candidate_rows_seen(),
+            (NodeOracleSpec::AmbiguousClusterAsk { .. }, None)
+            | (
+                NodeOracleSpec::CommitWrite {
+                    requires_clarification_ask: true,
+                    ..
+                },
+                None,
+            ) => false,
+            (
+                NodeOracleSpec::ReadQuery { .. }
+                | NodeOracleSpec::CommitWrite {
+                    requires_clarification_ask: false,
+                    ..
+                }
+                | NodeOracleSpec::OperatorVetoAbstain { .. }
+                | NodeOracleSpec::DiagnosticAbstain { .. }
+                | NodeOracleSpec::ChitchatAsk,
+                _,
+            ) => true,
         };
         if !ready {
             return ClarifyDecision::NudgePrematureAsk(localized_premature_ask_nudge(

@@ -81,6 +81,12 @@ fn procedural_oracle_capture_harvest_compiles_40_slot_20_rule_orient_trunk_with_
     );
     assert!(raw_cap.get("activations").is_none());
     assert!(raw_cap.get("residuals").is_none());
+    assert_eq!(
+        raw_cap["capture_row_token_ids"].as_array().unwrap().len(),
+        receipt.total_captured_states
+    );
+    assert!(raw_cap["empty_result_pos2_indices"].is_array());
+    assert!(raw_cap["nonempty_result_pos2_indices"].is_array());
     assert!(raw_cap["lowered_circuit_plan"].get("circuit").is_none());
     assert!(
         serde_json::to_string(&raw_cap["lowered_circuit_plan"])

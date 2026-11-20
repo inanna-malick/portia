@@ -203,6 +203,15 @@ pub(super) fn run_oracle_capture_harvest_with_units(
     )
 }
 
+#[derive(serde::Serialize)]
+struct OracleCaptureBundleJson {
+    #[serde(flatten)]
+    compile_input: CompileCartridgeInputSpec,
+    capture_row_token_ids: Vec<u32>,
+    empty_result_pos2_indices: Vec<usize>,
+    nonempty_result_pos2_indices: Vec<usize>,
+}
+
 pub(super) fn finalize_oracle_capture_harvest(
     harvester: OnPolicyOracleHarvester<'_>,
     setup: &HarvestGeometrySetup,
@@ -212,6 +221,11 @@ pub(super) fn finalize_oracle_capture_harvest(
     output_path: &Path,
 ) -> Result<OracleCaptureHarvestReceipt> {
     let total_rows = harvester.pre_rows.len();
+    anyhow::ensure!(
+        harvester.row_token_ids.len() == total_rows,
+        "capture_row_token_ids length ({}) drifted from captured pre_rows ({total_rows})",
+        harvester.row_token_ids.len()
+    );
     let assembled = assemble_oracle_obligations(
         &harvester,
         setup.resolved_layer,
@@ -280,20 +294,28 @@ pub(super) fn finalize_oracle_capture_harvest(
     )
     .context("failed elaborating multi-scale SQL circuit plan")?;
 
-    let compile_input = CompileCartridgeInputSpec {
-        status: CaptureStatus::Activations,
-        activations_safetensors: Some(PathBuf::from(sidecar_file_name)),
-        obligations: Some(assembled.obligations),
-        required_payload_modes: Mode::ALL.into_iter().filter(|mode| *mode != Mode::Result).collect(),
-        capture_row_banks: harvester.row_banks,
-        row_trajectory_ids: harvester.row_trajectory_ids,
-        lowered_circuit_plan: Some(lowered_circuit_plan),
-        model_family: Some(setup.model_family.clone()),
-        checkpoint_revision: setup.checkpoint_revision.clone(),
-        base_intermediate_size: Some(setup.base_intermediate_size),
-        widened_slots: Some(config.widened_slots),
-        compiler_weight_geometry: Some(weight_geometry),
-        ..CompileCartridgeInputSpec::default()
+    let bundle_json = OracleCaptureBundleJson {
+        compile_input: CompileCartridgeInputSpec {
+            status: CaptureStatus::Activations,
+            activations_safetensors: Some(PathBuf::from(sidecar_file_name)),
+            obligations: Some(assembled.obligations),
+            required_payload_modes: Mode::ALL
+                .into_iter()
+                .filter(|mode| *mode != Mode::Result)
+                .collect(),
+            capture_row_banks: harvester.row_banks,
+            row_trajectory_ids: harvester.row_trajectory_ids,
+            lowered_circuit_plan: Some(lowered_circuit_plan),
+            model_family: Some(setup.model_family.clone()),
+            checkpoint_revision: setup.checkpoint_revision.clone(),
+            base_intermediate_size: Some(setup.base_intermediate_size),
+            widened_slots: Some(config.widened_slots),
+            compiler_weight_geometry: Some(weight_geometry),
+            ..CompileCartridgeInputSpec::default()
+        },
+        capture_row_token_ids: harvester.row_token_ids,
+        empty_result_pos2_indices: harvester.empty_result_pos2_indices,
+        nonempty_result_pos2_indices: harvester.nonempty_result_pos2_indices,
     };
 
     if let Some(parent) = output_path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -303,7 +325,7 @@ pub(super) fn finalize_oracle_capture_harvest(
     let out_file = std::fs::File::create(output_path)
         .with_context(|| format!("failed creating oracle capture bundle {output_path:?}"))?;
     let mut writer = std::io::BufWriter::new(out_file);
-    serde_json::to_writer(&mut writer, &compile_input)
+    serde_json::to_writer(&mut writer, &bundle_json)
         .context("failed to stream CompileCartridgeInputSpec JSON")?;
     std::io::Write::flush(&mut writer)
         .with_context(|| format!("failed flushing oracle capture bundle to {output_path:?}"))?;

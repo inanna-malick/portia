@@ -208,6 +208,10 @@ fn localized_mid_room_interrupts_savepoint_revise_and_live_after_ancestor_rescue
     };
 
     // 1. All 8 languages produce localized non-English PrematureAskNudge and fallback ClarifyAnswer:
+    assert_eq!(
+        localized_premature_ask_nudge(ScenarioLanguage::French),
+        "Pouvez-vous d'abord vérifier quels enregistrements correspondent à la demande ?"
+    );
     for lang in ScenarioLanguage::ALL {
         let nudge = localized_premature_ask_nudge(lang);
         let fallback = localized_fallback_clarify_answer(lang);
@@ -324,6 +328,45 @@ fn localized_mid_room_interrupts_savepoint_revise_and_live_after_ancestor_rescue
     assert_eq!(
         warm_clar.reply(&cl_room),
         ClarifyDecision::DeliverOperatorAnswer(expected_colleague_clarify_answer(&cl_room))
+    );
+
+    // 2c. Non-cluster `ReadOnly` rooms skip `CandidateCluster` SAVEPOINT checks cleanly:
+    let non_cluster_room = cl_tree
+        .nodes
+        .iter()
+        .find(|n| {
+            !matches!(
+                n.oracle,
+                NodeOracleSpec::AmbiguousClusterAsk { .. }
+                    | NodeOracleSpec::CommitWrite {
+                        requires_clarification_ask: true,
+                        ..
+                    }
+            )
+        })
+        .expect("non-cluster room in tree");
+    let ro_tmp = tempfile::NamedTempFile::new().unwrap();
+    portia_nursery::procedural_sql::write_node_pre_state_sqlite_file(
+        &cl_tree.world,
+        non_cluster_room,
+        ro_tmp.path(),
+    )
+    .unwrap();
+    let ro_db = portia_sql::SqlxMultiDbBackend::open_with_mode(
+        portia_sql::DbTarget::SqliteFile(ro_tmp.path().to_path_buf()),
+        true,
+    )
+    .unwrap();
+    let ro_clar = RoomClarification::new(
+        &cl_tree.world,
+        non_cluster_room,
+        &ro_db,
+        &ancestor_history,
+    )
+    .expect("non-cluster ReadOnly RoomClarification::new must not write SAVEPOINT on readonly SQLite");
+    assert!(
+        !matches!(ro_clar.reply(non_cluster_room), ClarifyDecision::NudgePrematureAsk(_)),
+        "non-cluster ReadOnly room must never deliver PrematureAskNudge"
     );
 
     // 3. Disposable-clone Revise check returns Ok(VetoWrite) on candidate SQL error / wrong-row DML,
