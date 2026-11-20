@@ -605,7 +605,7 @@ pub(super) fn synthesize_commit_dml(
             apply_state_fn(post_state);
             steps.push(h_step(
                 EpistemicRuleTag::R10ResultAfterVerify,
-                super::write_result(lang, post_state.memory.cleared_ledger_owner.as_ref()),
+                super::write_result(lang),
             ));
             post_state.db.committed_dml_history.push(initial_write_sql.clone());
             NodeOracleSpec::CommitWrite {
@@ -659,7 +659,7 @@ pub(super) fn synthesize_commit_dml(
             apply_state_fn(post_state);
             steps.push(h_step(
                 EpistemicRuleTag::R10ResultAfterVerify,
-                super::write_result(lang, post_state.memory.cleared_ledger_owner.as_ref()),
+                super::write_result(lang),
             ));
             flaws.insert(0, initial_write_sql.clone());
             post_state.db.committed_dml_history.push(rev_sql.clone());

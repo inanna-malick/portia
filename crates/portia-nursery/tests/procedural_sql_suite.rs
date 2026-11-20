@@ -1290,7 +1290,7 @@ fn roguelite_deck_calibration_v2_select_star_and_three_act_220_node_portfolio_ve
                     }
                     NodeOracleSpec::CommitWrite {..} => {
                         assert!(result.rows.is_empty());
-                        if let Some(key)=&node.transition.exiting.memory.cleared_ledger_owner { assert!(result.summary.contains(&key.label())); }
+                        if let Some(key)=&node.transition.exiting.memory.cleared_ledger_owner { assert!(!result.summary.contains(&key.label())); }
                     }
                     _ => panic!("unexpected result"),
                 }

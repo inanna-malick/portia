@@ -6,7 +6,7 @@
 
 start		: ( select_stmt | update_stmt | insert_stmt | delete_stmt ) ";"?
 
-select_stmt	: select_core ( compound_operator select_core ){0,1} ( K_ORDER K_BY ordering_term ( "," ordering_term )* )? ( K_LIMIT NUMERIC_LITERAL ( K_OFFSET NUMERIC_LITERAL )? )?
+select_stmt	: select_core ( ( K_ORDER K_BY ordering_term ( "," ordering_term )* )? ( K_LIMIT NUMERIC_LITERAL ( K_OFFSET NUMERIC_LITERAL )? )? | compound_operator select_core ( K_LIMIT NUMERIC_LITERAL ( K_OFFSET NUMERIC_LITERAL )? )? )
 
 select_core	: K_SELECT ( K_DISTINCT | K_ALL )? result_column ( "," result_column )* K_FROM join_clause ( K_WHERE expr )? ( K_GROUP K_BY proj_expr ( "," proj_expr )* ( K_HAVING having_expr )? )?
 

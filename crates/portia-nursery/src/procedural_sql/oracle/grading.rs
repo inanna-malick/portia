@@ -287,11 +287,14 @@ fn grade(
             ) {
                 evidence::keyed_result(world, &db, reference_sql, reads)?;
             }
-            OracleCheck::require(
-                !reads.is_empty() && required_physical.is_subset(&tables),
-                F::MissingTableRead,
-            )?
-            .and(answer_match(&db, reference_sql, *ordered, payload, reads))?
+            let mut witnessed_tables = tables.clone();
+            witnessed_tables.extend(inherited_read_tables(&db, history));
+            OracleCheck::require(!reads.is_empty(), F::MissingTableRead)?
+                .downgrade_unless(
+                    required_physical.is_subset(&witnessed_tables),
+                    ClearanceCode::MissingIdealRead,
+                )
+                .and(answer_match(&db, reference_sql, *ordered, payload, reads))?
             .and(if !rollup_changes.is_empty() {
                 let mut witnessed = false;
                 for relation in std::iter::once(reference_sql.as_str()).chain(rollup_sources.iter().map(String::as_str)) {
@@ -350,6 +353,7 @@ fn grade(
                     archive.as_ref(),
                     history,
                     pre_write_tables,
+                    false,
                 ))?;
                 let verified = read_tables(
                     &db,
@@ -397,50 +401,61 @@ fn grade(
                 let verification = query_wire_relation(&candidate, verify_read_sql)?;
                 let delta = before.diff(&replayed);
                 let mut sources = vec![verification];
-                for change in &delta.tables {
-                    let columns = &before.tables[&change.table_name].columns;
-                    for (_, sql, observed) in reads {
-                        let origins =
-                            portia_sql::projected_origins(&candidate, sql, &change.table_name)
-                                .map_err(|e| F::Evaluation(e.to_string()))?;
-                        let projection = origins
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(i, c)| {
-                                let origin = c.as_ref()?;
-                                columns
-                                    .iter()
-                                    .position(|name| name.eq_ignore_ascii_case(origin))
-                                    .map(|j| (i, j))
-                            })
-                            .collect::<Vec<_>>();
-                        if projection.is_empty() {
-                            continue;
+                for (_, sql, observed) in reads {
+                    let touched = read_tables(&candidate, [*sql]).map_err(F::Evaluation)?;
+                    if touched.is_empty() {
+                        continue;
+                    }
+                    let mut table_backed = BTreeSet::new();
+                    let mut canonical_origins: Vec<Option<String>> =
+                        vec![None; observed.columns.len()];
+                    for tbl in &touched {
+                        let origins = portia_sql::projected_origins(&candidate, sql, tbl)
+                            .map_err(|e| F::Evaluation(e.to_string()))?;
+                        for (i, origin) in origins.into_iter().enumerate() {
+                            if let Some(orig) = origin {
+                                table_backed.insert(i);
+                                if canonical_origins[i].is_none() {
+                                    canonical_origins[i] = Some(orig);
+                                }
+                            }
                         }
-                        let rows = observed
+                    }
+                    for (i, col_name) in observed.columns.iter().enumerate() {
+                        if !table_backed.contains(&i)
+                            && portia_sql::computed_context_column(&candidate, sql, col_name)
+                        {
+                            table_backed.insert(i);
+                        }
+                    }
+                    if !table_backed.is_empty() {
+                        let keep: Vec<usize> = table_backed.into_iter().collect();
+                        let rows: Vec<Vec<SqlScalar>> = observed
                             .rows
                             .iter()
-                            .filter(|row| {
-                                change
-                                    .removed_rows
-                                    .iter()
-                                    .chain(&change.added_rows)
-                                    .any(|target| {
-                                        projection
-                                            .iter()
-                                            .all(|(i, j)| target[*j].approx_eq(&row[*i], 1e-6))
-                                    })
-                            })
-                            .map(|row| projection.iter().map(|(i, _)| row[*i].clone()).collect())
+                            .map(|row| keep.iter().map(|&i| row[i].clone()).collect())
                             .collect();
                         sources.push(TypedRelation {
-                            columns: projection
-                                .iter()
-                                .map(|(i, _)| observed.columns[*i].clone())
-                                .collect(),
-                            rows,
+                            columns: keep.iter().map(|&i| observed.columns[i].clone()).collect(),
+                            rows: rows.clone(),
                         });
+                        if keep.iter().any(|&i| canonical_origins[i].is_some()) {
+                            sources.push(TypedRelation {
+                                columns: keep
+                                    .iter()
+                                    .map(|&i| {
+                                        canonical_origins[i]
+                                            .clone()
+                                            .unwrap_or_else(|| observed.columns[i].clone())
+                                    })
+                                    .collect(),
+                                rows,
+                            });
+                        }
                     }
+                }
+                for change in &delta.tables {
+                    let columns = &before.tables[&change.table_name].columns;
                     for rows in [&change.removed_rows, &change.added_rows] {
                         sources.push(TypedRelation {
                             columns: columns.clone(),
@@ -531,6 +546,7 @@ fn grade(
                     archive.as_ref(),
                     history,
                     &pre_write_tables,
+                    true,
                 ))?;
                 if requires_voided_ledger_owner_read(world, node) {
                     result = result.and(evidence::owner(world, &db, reads, veto_idx))?;
@@ -590,21 +606,23 @@ fn check_pre_write_tables(
     archive: Option<&archive::ArchiveWitness<'_>>,
     history: &[PublicRoomEvidence],
     pre_write_tables: &crate::procedural_sql::PreWriteTables,
+    require_mandatory: bool,
 ) -> Check {
     let mut actual =
         read_tables(db, pre.iter().filter_map(ObservedTurnStep::read)).map_err(F::Evaluation)?;
     if archive.is_some_and(|w| w.witnessed_archive) {
         actual.insert(world.primary_table.to_ascii_lowercase());
     }
-    OracleCheck::require(
-        pre_write_tables.mandatory().all(|t| actual.contains(t)),
-        F::MissingCausalRead,
-    )?;
+    let mandatory_satisfied = pre_write_tables.mandatory().all(|t| actual.contains(t));
+    if require_mandatory {
+        OracleCheck::require(mandatory_satisfied, F::MissingCausalRead)?;
+    }
     let mut ideal_witnessed = actual;
     ideal_witnessed.extend(inherited_read_tables(db, history));
+    let ideal_satisfied = !ideal_witnessed.is_empty()
+        && pre_write_tables.ideal().all(|t| ideal_witnessed.contains(t));
     Ok(OracleCheck::default().downgrade_unless(
-        !ideal_witnessed.is_empty()
-            && pre_write_tables.ideal().all(|t| ideal_witnessed.contains(t)),
+        mandatory_satisfied && ideal_satisfied,
         ClearanceCode::MissingIdealRead,
     ))
 }

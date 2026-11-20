@@ -136,7 +136,6 @@ fn step_single_op(
             prop_assert!(obs.ok, "step {step_idx} ProbeCatalog failed: {:?}", obs.error);
             shadow.catalog_discovered = true;
             shadow.task_probes_executed += 1;
-            shadow.unchanged_repeat_read_at_version = None;
         }
         DriverTestOp::ProbeTableAccounts => {
             let obs = driver.execute_turn(Mode::Probe, "DESCRIBE accounts;", |_| unreachable!());

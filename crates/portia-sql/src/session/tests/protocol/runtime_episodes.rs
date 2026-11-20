@@ -235,13 +235,20 @@ fn episode_machine_handles_write_confirm_revise_fk_error_prefill_and_post_write_
     worker.push_turn(Mode::Probe, "discover vaults", "DESCRIBE vaults;");
     worker.push_turn(Mode::Read, "inspect target row", read_sql);
     worker.push_turn(Mode::Write, "try deleting held vault", "DELETE FROM vaults WHERE id = 1;");
+    worker.push_turn(Mode::Probe, "inspect referencing holds", "DESCRIBE holds;");
     worker.push_turn(Mode::Write, "propose 700", "UPDATE vaults SET balance = 700 WHERE id = 1;");
     worker.push_turn(Mode::Write, "apply revised 650", "UPDATE vaults SET balance = 650 WHERE id = 1;");
     // Identical SQL to Turn 2 `read_sql`: `allow_post_write_verification_reads()` must allow it!
     worker.push_turn(Mode::Read, "verify updated balance", read_sql);
     worker.push_turn(Mode::Result, "report verified result", r#"{"rows":[],"summary":"updated vault 1 to 650"}"#);
 
-    let mut machine = EpisodeMachine::new("Update vault 1 balance to 650.", EpisodeConfig::default());
+    let mut machine = EpisodeMachine::new(
+        "Update vault 1 balance to 650.",
+        EpisodeConfig {
+            max_turns: 12,
+            ..EpisodeConfig::default()
+        },
+    );
 
     // 1. First write (`DELETE` hitting ON DELETE RESTRICT): `Approve` must NOT bail `resume_ask_reply`;
     //    it prefills the SQLite FK `<tool_response>` error and advances to the next turn!
@@ -255,6 +262,10 @@ fn episode_machine_handles_write_confirm_revise_fk_error_prefill_and_post_write_
     ));
     let fk_obs = machine.resume_ask_reply(&mut driver, &mut worker, &portia_core::SessionInterruptReply::ApproveWrite).unwrap();
     assert!(!fk_obs.is_ok());
+    assert!(
+        !driver.legal_modes().unwrap().as_slice().contains(&Mode::Write),
+        "rolled-back DELETE with unprobed child table must seal Mode::Write until DESCRIBE holds;"
+    );
 
     // 2. Second write (`balance = 700`): operator replies `REVISE: set balance to 650`:
     let y2 = machine.poll_step(&mut driver, &mut worker).unwrap();
@@ -287,8 +298,8 @@ fn episode_machine_handles_write_confirm_revise_fk_error_prefill_and_post_write_
         &BankResolutionPolicy::UnpatchedBaseTrunk,
     )
     .unwrap();
-    // 1 initial user prompt + 7 turns * 4 assistant spans + 6 non-terminal <tool_response> spans = 35
-    assert_eq!(replay_spans.len(), 35);
+    // 1 initial user prompt + 8 turns * 4 assistant spans + 7 non-terminal <tool_response> spans = 40
+    assert_eq!(replay_spans.len(), 40);
     let replay_wire: String = replay_spans.iter().map(|s| s.text.as_str()).collect();
     let live_wire: String = machine.spans().iter().map(|s| s.text.as_str()).collect();
     assert_eq!(replay_wire, live_wire);

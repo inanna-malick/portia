@@ -467,3 +467,122 @@ fn epoch_anti_replay_post_commit_abstain_repeat_ask_and_result_cardinality_commu
     assert!(driver.legal_modes().unwrap().as_slice().contains(&Mode::Abstain));
     assert!(!driver.legal_modes().unwrap().as_slice().contains(&Mode::Result));
 }
+
+#[test]
+fn epoch_exact_repeat_read_unread_table_scoping_and_r8c_safe_rollback_seal() {
+    use crate::{DbTarget, LiveSqlSessionDriver, SqlxMultiDbBackend};
+    use portia_core::GrammarCartridgeSpec;
+
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let db = SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(tmp.path().to_path_buf()), false)
+        .unwrap();
+    db.execute_raw_setup(
+        "PRAGMA foreign_keys = ON;
+         CREATE TABLE orders (order_id INTEGER PRIMARY KEY, amount INTEGER NOT NULL CHECK (amount >= 0));
+         CREATE TABLE line_items (item_id INTEGER PRIMARY KEY, order_id INTEGER NOT NULL REFERENCES orders(order_id), qty INTEGER NOT NULL);
+         CREATE TABLE notes (note_id INTEGER PRIMARY KEY, body TEXT NOT NULL);
+         INSERT INTO orders VALUES (10, 50);
+         INSERT INTO line_items VALUES (1, 10, 2);
+         INSERT INTO notes VALUES (1, 'ok');",
+    )
+    .unwrap();
+
+    let mut driver = LiveSqlSessionDriver::open(tmp.path(), 5).unwrap().with_yolo(true);
+    let harness = TokenizerHarness::synthetic_byte_bpe(&[], b"<eos>").unwrap();
+
+    // 1. Multi-table R8c (`UPDATE` CHECK error with unprobed sibling tables) keeps Mode::Write legal:
+    assert!(driver.execute_turn(Mode::Probe, "SHOW TABLES;", |_| unreachable!()).ok);
+    assert!(driver.execute_turn(Mode::Probe, "DESCRIBE orders;", |_| unreachable!()).ok);
+    assert!(driver.execute_turn(Mode::Read, "SELECT order_id, amount FROM orders WHERE order_id = 10;", |_| unreachable!()).ok);
+    let r8c_err = driver.execute_turn(
+        Mode::Write,
+        "UPDATE orders SET amount = -5 WHERE order_id = 10;",
+        |_| unreachable!(),
+    );
+    assert!(!r8c_err.ok);
+    assert!(
+        driver.legal_modes().unwrap().as_slice().contains(&Mode::Write),
+        "R8c UPDATE CHECK violation must keep Mode::Write legal even while sibling tables are unprobed"
+    );
+
+    // 2. Rolled-back DELETE/INSERT while sibling tables are unprobed seals Mode::Write until DESCRIBE:
+    let fk_del = driver.execute_turn(
+        Mode::Write,
+        "DELETE FROM orders WHERE order_id = 10;",
+        |_| unreachable!(),
+    );
+    assert!(!fk_del.ok);
+    assert!(
+        !driver.legal_modes().unwrap().as_slice().contains(&Mode::Write),
+        "FK rollback on DELETE with unprobed child table must seal Mode::Write"
+    );
+
+    // 3. Repeat unchanged Read on `orders`: with zero unread probed tables, Mode::Read seals too,
+    //    and `SHOW TABLES;` or rolled-back Write does NOT prematurely clear repeat-read exhaustion:
+    let rep_r = driver.execute_turn(
+        Mode::Read,
+        "SELECT order_id, amount FROM orders WHERE order_id = 10;",
+        |_| unreachable!(),
+    );
+    assert!(rep_r.ok && rep_r.repeated_read.is_some());
+    assert!(!driver.legal_modes().unwrap().as_slice().contains(&Mode::Read));
+    assert!(driver.execute_turn(Mode::Probe, "SHOW TABLES;", |_| unreachable!()).ok);
+    assert!(
+        !driver.legal_modes().unwrap().as_slice().contains(&Mode::Read),
+        "SHOW TABLES must not reset unchanged_repeat_read_at_version"
+    );
+
+    // 4. Probing `line_items` unseals Mode::Write AND re-opens Mode::Read strictly scoped to `line_items`:
+    assert!(driver.execute_turn(Mode::Probe, "DESCRIBE line_items;", |_| unreachable!()).ok);
+    assert!(driver.legal_modes().unwrap().as_slice().contains(&Mode::Write));
+    assert!(driver.legal_modes().unwrap().as_slice().contains(&Mode::Read));
+
+    let GrammarCartridgeSpec::LarkGrammar(scoped_lark) =
+        driver.payload_grammar_spec(Mode::Read).unwrap()
+    else {
+        panic!("expected LarkGrammar");
+    };
+    let scoped_v = GrammarVerifier::new(harness, GrammarUnderTest::Lark(scoped_lark)).unwrap();
+    for must_reject in [
+        "SELECT order_id, amount FROM orders WHERE order_id = 10;\n</sql>",
+        "SELECT order_id FROM orders;\n</sql>",
+        "SELECT orders.order_id FROM orders JOIN orders ON orders.order_id = orders.order_id;\n</sql>",
+    ] {
+        assert!(
+            !scoped_v.verify_string_greedy(must_reject).unwrap().is_accepted(),
+            "already-read-only query `{must_reject}` must be rejected while unread_probed_tables scoping is active"
+        );
+    }
+    for must_accept in [
+        "SELECT item_id, qty FROM line_items WHERE order_id = 10;\n</sql>",
+        "SELECT orders.order_id, line_items.qty FROM orders JOIN line_items ON orders.order_id = line_items.order_id;\n</sql>",
+        "SELECT line_items.item_id, orders.amount FROM line_items JOIN orders ON line_items.order_id = orders.order_id;\n</sql>",
+    ] {
+        assert!(
+            scoped_v.verify_string_greedy(must_accept).unwrap().is_accepted(),
+            "unread-table query `{must_accept}` must remain derivable"
+        );
+    }
+
+    // 5. Reading `line_items` clears repeat-read exhaustion, and a rolled-back 0-row write after
+    //    another repeat read does NOT clear repeat-read exhaustion:
+    assert!(driver.execute_turn(Mode::Read, "SELECT item_id, qty FROM line_items WHERE order_id = 10;", |_| unreachable!()).ok);
+    assert!(!driver.task_epistemic_phase().unchanged_repeat_read_exhausted);
+    let rep_li = driver.execute_turn(
+        Mode::Read,
+        "SELECT item_id, qty FROM line_items WHERE order_id = 10;",
+        |_| unreachable!(),
+    );
+    assert!(rep_li.ok && rep_li.repeated_read.is_some());
+    assert!(!driver.legal_modes().unwrap().as_slice().contains(&Mode::Read));
+    let zero_upd = driver.execute_turn(
+        Mode::Write,
+        "UPDATE orders SET amount = 99 WHERE order_id = 999;",
+        |_| unreachable!(),
+    );
+    assert!(zero_upd.ok && zero_upd.rows_affected == 0);
+    assert!(
+        !driver.legal_modes().unwrap().as_slice().contains(&Mode::Read),
+        "0-row Write with unchanged db_version must not clear unchanged_repeat_read_at_version"
+    );
+}

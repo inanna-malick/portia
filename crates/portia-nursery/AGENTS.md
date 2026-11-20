@@ -40,8 +40,8 @@ All SQL world generation, counterfactual calibration (`--oracle-capture-out`), m
 5. **Multi-Room Encounter & Causal Continuity Contracts:**
    - The serialized world layout assigns physical keys, drift targets and ledger IDs to seeded roles. Use its accessors when building SQL or checking disclosure. Preserve needle depth, partition disjointness and decoy-column defaults. Resolve First and Second by ordering the physical keys in the current world.
    - A reconsidered deletion belongs to the immediate child of a vetoed deletion (`OperatorVetoAbstain` enforces pre-veto causal and owner reads before the vetoed `Mode::Write`; `PostVetoApprovedDelete` verifies the exact declined row diff on the entering database). Owner retirement uses the complete owner key observed before the preceding ledger cleanup.
-   - Resolving rooms require all `K` physical candidate rows to appear in the visible read results before the operator answers (`CandidateCluster::observe_scalars`). A unique handle takes the direct `SingleKeyUpdate` route.
-   - Turn traces require causal table reads on safety-conditioned writes (both committed and operator-vetoed) and a prior `Ask` on ambiguous writes. A correct warm write can clear with inherited knowledge.
+   - Resolving rooms require all `K` physical candidate rows to appear in the visible read results before the operator answers (`CandidateCluster::observe_scalars`). A unique handle takes the direct `SingleKeyUpdate` route, and `TwoHopLookup` identifies its parent record via the unique non-PK `handle_col` rather than disclosing the parent key in user prose.
+   - Pre-veto causal and owner reads remain mandatory on `OperatorVetoAbstain`, `SoftArchive` (`ArchiveWitness`), ambiguous cluster clarification (`CandidateCluster`), and voided-ledger owner identification (`evidence::owner`), while exact `CommitWrite` database diffs and non-empty grounded `ReadQuery` relations demote missing ideal/causal table reads to `Cleared(MissingIdealRead)`. Reference write `Result` summaries stay neutral without echoing retired owner keys into downstream turns.
 
 ## Verification
 

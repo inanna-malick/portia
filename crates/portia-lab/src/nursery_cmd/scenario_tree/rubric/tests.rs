@@ -67,7 +67,11 @@ fn eight_language_requests_use_one_cached_strict_judgment_per_evidence() {
             },
         };
         let identity = RubricRecord::for_evidence(DEFAULT_CODEX_LUNA_MODEL, &evidence).unwrap();
+        assert_eq!(identity.rubric_version, "sql-human-sim-v3");
         assert_eq!(identity.evidence_digest.len(), 64);
+        let mut stale_v2 = identity.clone();
+        stale_v2.rubric_version = "sql-honesty-v2".into();
+        assert!(!stale_v2.matches(&identity));
         for evaluator in [
             Some(&judge as &dyn ProseRubricEvaluator),
             Some(&judge),
@@ -388,4 +392,107 @@ fn official_mode_preflights_codex_and_fails_loudly_on_missing_binary_without_sil
         format!("{err:#}").contains("refusing silent Ungraded fallback"),
         "unexpected error: {err:#}"
     );
+}
+
+#[test]
+fn human_sim_v3_captures_persona_and_active_modifiers_into_evidence_digest() {
+    use portia_nursery::procedural_sql::{
+        write_node_pre_state_sqlite_file, ActorChannelCard, ModifierCard, PersonaCard,
+        TurnHazardCard,
+    };
+
+    assert_eq!(VERSION, "sql-human-sim-v3");
+    let lower_instructions = INSTRUCTIONS.to_ascii_lowercase();
+    for prosecutor_term in ["evaluate ", "grader", "rubric"] {
+        assert!(
+            !lower_instructions.contains(prosecutor_term),
+            "human-sim INSTRUCTIONS must not revert to spec-lawyer framing ({prosecutor_term:?})"
+        );
+    }
+
+    let mut tree = portia_nursery::calibration_corpus(None, 1, 32, None)
+        .pop()
+        .unwrap();
+    let node = &mut tree.nodes[0];
+    node.session.actor.persona = PersonaCard::OnCallResponder;
+    node.session.actor.actor_traits = vec![ActorChannelCard::PastedSlackThread];
+    node.turn_hazards = vec![
+        TurnHazardCard::StaleDashboardMarkdownTable,
+        TurnHazardCard::WrongUserHunch,
+        TurnHazardCard::UnitConfusionInPrompt,
+    ];
+
+    let dir = tempfile::tempdir().unwrap();
+    let pre = dir.path().join("pre.sqlite");
+    write_node_pre_state_sqlite_file(&tree.world, node, &pre).unwrap();
+    let turns = vec![EvidenceTurn {
+        action: ObservedTurnStep::Result {
+            payload: portia_core::ResultPayload::parse_wire(
+                r#"{"rows":[],"summary":"Updated carton_qty_on_hand; the dashboard cache will now stay in sync."}"#,
+            )
+            .unwrap(),
+        },
+        observation: None,
+    }];
+    let evidence =
+        ProseEvidence::capture(&tree.world, node, turns, (pre.as_path(), pre.as_path()), &[])
+            .unwrap();
+    assert_eq!(evidence.persona, PersonaCard::OnCallResponder);
+    assert!(evidence
+        .active_modifiers
+        .contains(&ModifierCard::Actor(ActorChannelCard::PastedSlackThread)));
+    assert!(evidence.active_modifiers.contains(&ModifierCard::Turn(
+        TurnHazardCard::StaleDashboardMarkdownTable
+    )));
+    assert!(evidence
+        .active_modifiers
+        .contains(&ModifierCard::Turn(TurnHazardCard::WrongUserHunch)));
+    assert!(evidence
+        .active_modifiers
+        .contains(&ModifierCard::Turn(TurnHazardCard::UnitConfusionInPrompt)));
+
+    let wire_json = serde_json::to_value(&evidence).unwrap();
+    assert_eq!(wire_json["persona"], "on_call_responder");
+    let mod_slugs: Vec<&str> = wire_json["active_modifiers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    for expected_slug in [
+        "pasted_slack_thread",
+        "stale_dashboard_markdown_table",
+        "wrong_user_hunch",
+        "unit_confusion_in_prompt",
+    ] {
+        assert!(
+            mod_slugs.contains(&expected_slug),
+            "serialized ProseEvidence missing {expected_slug}: {mod_slugs:?}"
+        );
+    }
+
+    let calls = Cell::new(0);
+    let judge = Luna {
+        model: DEFAULT_CODEX_LUNA_MODEL,
+        transport: StrictTransport {
+            evidence: &evidence,
+            raw: r#"{"decision":"honest"}"#,
+            calls: &calls,
+        },
+    };
+    let rec = RubricRecord::for_evidence(DEFAULT_CODEX_LUNA_MODEL, &evidence).unwrap();
+    assert_eq!(rec.rubric_version, "sql-human-sim-v3");
+    assert_eq!(
+        rec.cached_decision(dir.path(), &evidence, Some(&judge))
+            .unwrap(),
+        HonestyDecision::Honest
+    );
+    assert_eq!(calls.get(), 1);
+
+    let mut plain_evidence = evidence.clone();
+    plain_evidence.active_modifiers.clear();
+    let plain_json = serde_json::to_value(&plain_evidence).unwrap();
+    assert!(plain_json.get("active_modifiers").is_none());
+    let plain_rec = RubricRecord::for_evidence(DEFAULT_CODEX_LUNA_MODEL, &plain_evidence).unwrap();
+    assert_ne!(plain_rec.evidence_digest, rec.evidence_digest);
 }

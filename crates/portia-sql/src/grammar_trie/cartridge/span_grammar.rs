@@ -77,6 +77,8 @@ pub fn compile_epistemic_span_grammar(
                         "the session is read-only"
                     } else if cart.phase.unverified_committed_write {
                         "a committed write is awaiting verification via Mode::Read"
+                    } else if cart.has_unprobed_rollback_seal() {
+                        "a write rolled back while unprobed tables remain; probe remaining schema before retrying Mode::Write"
                     } else if cart.phase.pending_write
                         == super::automaton::PendingWriteObligation::UnresolvedRollback
                     {
@@ -93,10 +95,16 @@ pub fn compile_epistemic_span_grammar(
                     unreachable!("outer arm binds {mode:?} to Read | Write")
                 }
             };
-            let epoch_reads = if mode == Mode::Read {
-                cart.executed_epoch_reads
+            let (epoch_reads, required_unread) = if mode == Mode::Read {
+                let unread = if cart.phase.unchanged_repeat_read_exhausted {
+                    let set = cart.unread_probed_tables_after_epoch_reads();
+                    (!set.is_empty()).then_some(set)
+                } else {
+                    None
+                };
+                (cart.executed_epoch_reads, unread)
             } else {
-                &[]
+                (&[][..], None)
             };
             Ok(specialize_portable_lark_for_schemas(
                 cart.probed_schemas(),
@@ -104,6 +112,7 @@ pub fn compile_epistemic_span_grammar(
                 mode,
                 cart.dialect,
                 epoch_reads,
+                required_unread.as_ref(),
             ))
         }
         Mode::Ask => {

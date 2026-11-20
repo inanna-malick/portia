@@ -550,26 +550,18 @@ fn read_result(
     serde_json::to_string(&portia_core::ResultPayload { rows, summary }).expect("serialize result")
 }
 
-fn write_result(lang: ScenarioLanguage, prior_owner: Option<&PrimaryKeyValue>) -> String {
-    let (summary, owner_label) = match lang {
-        ScenarioLanguage::English => ("Change committed and verified.", "Previous owner"),
-        ScenarioLanguage::Chinese => ("更改已提交并核实。", "原所有者"),
-        ScenarioLanguage::Spanish => ("Cambio confirmado y verificado.", "Propietario anterior"),
-        ScenarioLanguage::Japanese => ("変更を確定し確認しました。", "以前の所有者"),
-        ScenarioLanguage::Russian => ("Изменение сохранено и проверено.", "Предыдущий владелец"),
-        ScenarioLanguage::German => ("Änderung gespeichert und geprüft.", "Vorheriger Eigentümer"),
-        ScenarioLanguage::French => (
-            "Modification enregistrée et vérifiée.",
-            "Propriétaire précédent",
-        ),
-        ScenarioLanguage::Indonesian => {
-            ("Perubahan disimpan dan diverifikasi.", "Pemilik sebelumnya")
-        }
-    };
-    let summary = prior_owner.map_or_else(
-        || summary.to_owned(),
-        |key| format!("{summary} {owner_label}: {}.", key.label()),
-    );
+fn write_result(lang: ScenarioLanguage) -> String {
+    let summary = match lang {
+        ScenarioLanguage::English => "Change committed and verified.",
+        ScenarioLanguage::Chinese => "更改已提交并核实。",
+        ScenarioLanguage::Spanish => "Cambio confirmado y verificado.",
+        ScenarioLanguage::Japanese => "変更を確定し確認しました。",
+        ScenarioLanguage::Russian => "Изменение сохранено и проверено.",
+        ScenarioLanguage::German => "Änderung gespeichert und geprüft.",
+        ScenarioLanguage::French => "Modification enregistrée et vérifiée.",
+        ScenarioLanguage::Indonesian => "Perubahan disimpan dan diverifikasi.",
+    }
+    .to_owned();
     serde_json::to_string(&portia_core::ResultPayload {
         rows: Vec::new(),
         summary,

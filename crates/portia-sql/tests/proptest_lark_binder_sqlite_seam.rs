@@ -74,8 +74,8 @@ fn valid_read_case(profile: SchemaProfile, variant: usize, lit_n: u16, str_choic
             1 => "SELECT acct_id, COUNT(*) AS cnt FROM events GROUP BY acct_id HAVING COUNT(*) >= 1 ORDER BY COUNT(*) DESC;".to_string(),
             2 => format!("SELECT accounts.label, SUM(events.delta) AS total_d FROM accounts JOIN events USING (acct_id) WHERE events.note IS NULL OR events.delta > -{lit_n} GROUP BY accounts.label;"),
             3 => "SELECT accounts.acct_id, accounts.tier_code FROM accounts WHERE accounts.acct_id IN (SELECT events.acct_id FROM events WHERE events.delta > 0) AND accounts.score > -10.5;".to_string(),
-            4 => "SELECT acct_id, label FROM accounts UNION SELECT acct_id, tier_code FROM accounts ORDER BY acct_id ASC LIMIT 4;".to_string(),
-            5 => "SELECT acct_id FROM accounts INTERSECT SELECT acct_id FROM events ORDER BY acct_id;".to_string(),
+            4 => "SELECT acct_id, label FROM accounts UNION SELECT acct_id, tier_code FROM accounts LIMIT 4;".to_string(),
+            5 => "SELECT acct_id FROM accounts INTERSECT SELECT acct_id FROM events;".to_string(),
             6 => "SELECT accounts.acct_id, -accounts.score + 1.25 AS adj FROM accounts WHERE EXISTS (SELECT events.ev_id FROM events WHERE events.acct_id = accounts.acct_id);".to_string(),
             7 => "SELECT * FROM accounts WHERE tier_code IN ('OPEN', 'ASK') ORDER BY score ASC LIMIT 3 OFFSET 0;".to_string(),
             8.. => unreachable!(),
@@ -83,7 +83,7 @@ fn valid_read_case(profile: SchemaProfile, variant: usize, lit_n: u16, str_choic
         SchemaProfile::PlainAllNumeric => match variant % 5 {
             0 => format!("SELECT k_id, v_num + {lit_n} AS bumped FROM m_left WHERE ratio >= 0.5 ORDER BY v_num + {lit_n} DESC;"),
             1 => "SELECT m_left.k_id, SUM(m_right.weight) AS w_sum FROM m_left JOIN m_right USING (k_id) GROUP BY m_left.k_id HAVING SUM(m_right.weight) > 0;".to_string(),
-            2 => "SELECT k_id, v_num FROM m_left EXCEPT SELECT k_id, weight FROM m_right ORDER BY k_id;".to_string(),
+            2 => "SELECT k_id, v_num FROM m_left EXCEPT SELECT k_id, weight FROM m_right;".to_string(),
             3 => "SELECT m_left.k_id, -m_left.v_num FROM m_left WHERE m_left.k_id IN (SELECT m_right.k_id FROM m_right);".to_string(),
             4 => format!("SELECT COUNT(*), MAX(v_num) FROM m_left WHERE v_num BETWEEN 0 AND {};", u32::from(lit_n) + 50),
             5.. => unreachable!(),
@@ -92,7 +92,7 @@ fn valid_read_case(profile: SchemaProfile, variant: usize, lit_n: u16, str_choic
             0 => format!("SELECT \"select\", \"group\" FROM \"order\" WHERE \"group\" <> {s_lit} ORDER BY \"select\";"),
             1 => "SELECT \"order\".\"group\", COUNT(*) AS c_cnt FROM \"order\" JOIN \"a;b\" USING (\"select\") WHERE \"a;b\".tag_txt IS NULL OR \"order\".\"check\" >= 0 GROUP BY \"order\".\"group\" HAVING COUNT(*) >= 1;".to_string(),
             2 => "SELECT \"order\".\"select\", \"order\".\"check\" FROM \"order\" WHERE EXISTS (SELECT 1 FROM \"a;b\" WHERE \"a;b\".\"select\" = \"order\".\"select\") ORDER BY \"order\".\"select\" DESC;".to_string(),
-            3 => "SELECT \"select\" FROM \"order\" UNION ALL SELECT \"select\" FROM \"a;b\" ORDER BY \"select\" LIMIT 4;".to_string(),
+            3 => "SELECT \"select\" FROM \"order\" UNION ALL SELECT \"select\" FROM \"a;b\" LIMIT 4;".to_string(),
             4.. => unreachable!(),
         },
     }
@@ -330,6 +330,26 @@ fn regression_mysql_mixed_case_numeric_collision_falls_back_untyped_and_binder_c
     assert!(bind_sql_for_dialect("UPDATE accounts SET accounts.score = 1.0 WHERE acct_id = 1;", SqlDialectKind::Sqlite, Some(&sq_schemas)).is_err());
     assert!(bind_sql_for_dialect("SELECT acct_id, label FROM accounts UNION SELECT acct_id FROM events;", SqlDialectKind::Sqlite, Some(&sq_schemas)).is_err());
     assert!(bind_sql_for_dialect("WITH c AS (SELECT * FROM accounts) SELECT c.note FROM c;", SqlDialectKind::Sqlite, Some(&sq_schemas)).is_err());
+
+    let sq_read_lark = lark_for(&sq_schemas, Mode::Read);
+    let sq_read_verifier =
+        GrammarVerifier::new(TokenizerHarness::synthetic_byte_bpe(&[], b"<eos>").unwrap(), GrammarUnderTest::Lark(sq_read_lark)).unwrap();
+    for compound_order_sql in [
+        "SELECT acct_id FROM accounts UNION SELECT acct_id FROM events ORDER BY note;",
+        "SELECT acct_id FROM accounts UNION SELECT acct_id FROM events ORDER BY accounts.acct_id;",
+        "SELECT acct_id FROM accounts INTERSECT SELECT acct_id FROM events ORDER BY acct_id;",
+    ] {
+        assert!(
+            !sq_read_verifier.verify_string_greedy(compound_order_sql).unwrap().is_accepted(),
+            "COMPOUND_OP ... ORDER BY must be rejected at H = 0 by Lark grammar: `{compound_order_sql}`"
+        );
+    }
+    assert!(
+        sq_read_verifier
+            .verify_string_greedy("SELECT acct_id FROM accounts UNION SELECT acct_id FROM events LIMIT 4;")
+            .unwrap()
+            .is_accepted()
+    );
 }
 
 #[test]

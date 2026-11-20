@@ -232,6 +232,7 @@ pub(in crate::grammar_trie) fn specialize_portable_lark_for_schemas(
     empty_fallback_mode: portia_core::Mode,
     dialect: SqlDialectKind,
     executed_epoch_reads: &[String],
+    required_unread_tables: Option<&std::collections::BTreeSet<crate::TableName>>,
 ) -> portia_core::GrammarCartridgeSpec {
     super::dml_builder::assemble_specialized_portable_lark(
         schemas,
@@ -239,6 +240,7 @@ pub(in crate::grammar_trie) fn specialize_portable_lark_for_schemas(
         empty_fallback_mode,
         dialect,
         executed_epoch_reads,
+        required_unread_tables,
     )
 }
 
@@ -261,6 +263,7 @@ pub fn compile_portable_lark_grammar_for_schemas_for_dialect(
                 mode,
                 dialect,
                 &[],
+                None,
             )
         }
         portia_core::Mode::Read => {
@@ -273,6 +276,7 @@ pub fn compile_portable_lark_grammar_for_schemas_for_dialect(
                 mode,
                 dialect,
                 &[],
+                None,
             )
         }
         portia_core::Mode::Write => {
@@ -285,6 +289,7 @@ pub fn compile_portable_lark_grammar_for_schemas_for_dialect(
                 mode,
                 dialect,
                 &[],
+                None,
             )
         }
         portia_core::Mode::Result | portia_core::Mode::Ask | portia_core::Mode::Abstain => {

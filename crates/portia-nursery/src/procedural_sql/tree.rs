@@ -1037,6 +1037,31 @@ pub fn build_calibration_fanout_on_world(
                 );
             }
         }
+        // `d = 1` opposite-polarity `RESULT -> ASK` (`ResolveClusterUpdate` under `Point` parent):
+        if let Some([first_choice, _]) = choices {
+            let resolve_task =
+                BranchTaskKind::ClarifyAsk(ClarifyAskKind::ResolveClusterUpdate(first_choice));
+            if resolve_task.is_inhabited(&world, SessionAccessMode::ReadWrite, &p_state) {
+                push_calibration_node(
+                    &world,
+                    &mut nodes,
+                    Some(p_id),
+                    1,
+                    5,
+                    seed,
+                    &p_state,
+                    resolve_task,
+                    CalibrationTurnInput {
+                        language: ScenarioLanguage::English,
+                        opening_hint: episode_index + 28,
+                        visibility: default_visibility,
+                        access_mode: SessionAccessMode::ReadWrite,
+                        diagnostic_style: DiagnosticReadStyle::NarrowColumns,
+                        fast_forward_distractor_probes: false,
+                    },
+                );
+            }
+        }
         push_calibration_node(
             &world,
             &mut nodes,
@@ -1229,7 +1254,8 @@ pub fn build_calibration_fanout_on_world(
         }
     }
 
-    // `d = 1` opposite-polarity `ABSTAIN -> RESULT` (`Point`, `LeftJoinZeroCount`) & `ABSTAIN -> R2b Probe` (`WarmJoinSecondTable`):
+    // `d = 1` opposite-polarity `ABSTAIN -> RESULT` (`Point`, `LeftJoinZeroCount`),
+    // `ABSTAIN -> R2b Probe` (`WarmJoinSecondTable`), & `ABSTAIN -> WRITE` (`CommitDml`):
     if let Some((mk_id, mk_state)) = missing_key_root_out {
         for (slot_off, task) in [
             (0_usize, BranchTaskKind::ReadSelect(ReadSelectShape::Point)),
@@ -1240,6 +1266,13 @@ pub fn build_calibration_fanout_on_world(
             (
                 2_usize,
                 BranchTaskKind::WarmFollowup(WarmFollowupKind::WarmJoinSecondTable),
+            ),
+            (
+                3_usize,
+                BranchTaskKind::CommitDml {
+                    op: primary_upd_op,
+                    approval: WriteApprovalPolicy::Approve,
+                },
             ),
         ] {
             if task.is_inhabited(&world, SessionAccessMode::ReadWrite, &mk_state) {

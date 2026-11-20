@@ -365,6 +365,12 @@ impl DriverObservation {
     }
 
     #[must_use]
+    pub fn with_ask_reply(mut self, ask_reply: Option<AskUserReply>) -> Self {
+        self.ask_reply = ask_reply;
+        self
+    }
+
+    #[must_use]
     pub const fn with_chat_continuation(mut self, is_chat_continuation: bool) -> Self {
         self.is_chat_continuation = is_chat_continuation;
         self

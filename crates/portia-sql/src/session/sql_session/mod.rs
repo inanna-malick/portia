@@ -10,7 +10,7 @@ mod read_exec;
 mod types;
 mod write_exec;
 
-use super::ask_protocol::CoroutineStepEffect;
+use super::ask_protocol::{AskUserReply, CoroutineStepEffect};
 use super::observation::{DriverObservation, TableName};
 use crate::{DbAccessMode, DbTarget, SqlDialectKind, SqlxMultiDbBackend};
 use anyhow::{bail, Result};
@@ -283,7 +283,7 @@ impl LiveSqlSessionDriver {
             Vec::new(),
             0,
             None,
-            None,
+            Some(AskUserReply::YieldedToUser),
             self.write_confirm_state(),
         )
         .with_chat_continuation(true)
