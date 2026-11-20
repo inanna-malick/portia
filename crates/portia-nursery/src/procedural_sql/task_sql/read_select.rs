@@ -384,10 +384,13 @@ pub(super) fn synthesize_read_select(
         ReadSelectShape::TwoHopLookup => {
             post_state.memory.focused_referent = Some(PrimaryEntityId::BASELINE_ALPHA);
 
-            let where_r0 = world.pk.where_eq(&world.primary_rows[&PrimaryEntityId::BASELINE_ALPHA].key, q);
-            let hop1 = format!("SELECT {pk_proj}, {group_c} FROM {pt} WHERE {where_r0};");
+            let alpha_row = &world.primary_rows[&PrimaryEntityId::BASELINE_ALPHA];
+            let alpha_handle_lit = sql_str(&alpha_row.handle);
+            let hop1 = format!(
+                "SELECT {pk_proj}, {handle_c} FROM {pt} WHERE {handle_c} = {alpha_handle_lit};"
+            );
             let (hop2, c1_label, c2_label, flaw) = if let Some(ch) = world.child_schema() {
-                let c_where = ch.fk_cols.where_eq(&world.primary_rows[&PrimaryEntityId::BASELINE_ALPHA].key, q);
+                let c_where = ch.fk_cols.where_eq(&alpha_row.key, q);
                 let h2 = format!(
                     "SELECT {}, {} FROM {} WHERE {c_where} ORDER BY {} ASC;",
                     qi(&ch.pk_col), qi(&ch.counted_col), qi(&ch.table_name), qi(&ch.pk_col),
@@ -400,7 +403,7 @@ pub(super) fn synthesize_read_select(
                 (h2, nouns.child_pk.clone(), nouns.child_counted.clone(), fl)
             } else {
                 let st = world.star_schema().expect("2-or-3 table world");
-                let m_where = st.mid_fk_cols.where_eq(&world.primary_rows[&PrimaryEntityId::BASELINE_ALPHA].key, q);
+                let m_where = st.mid_fk_cols.where_eq(&alpha_row.key, q);
                 let h2 = format!(
                     "SELECT {}, {} FROM {} WHERE {m_where} ORDER BY {} ASC;",
                     qi(&st.mid_pk_col), qi(&st.mid_status_col), qi(&st.mid_table), qi(&st.mid_pk_col),
@@ -413,16 +416,32 @@ pub(super) fn synthesize_read_select(
                 (h2, nouns.mid_pk.clone(), nouns.mid_status.clone(), fl)
             };
             let proj = pair_list(lang, &c1_label, &c2_label);
-            let k_lbl = world.primary_rows[&PrimaryEntityId::BASELINE_ALPHA].key.label();
+            let parent_pred = format!("{} = {alpha_handle_lit}", nouns.handle);
             let filt = match lang {
-                ScenarioLanguage::English => format!("linked to parent {} in {}", k_lbl, nouns.primary_tbl),
-                ScenarioLanguage::Chinese => format!("关联到 {} 中父记录 {}", nouns.primary_tbl, k_lbl),
-                ScenarioLanguage::Spanish => format!("vinculadas al padre {} de {}", k_lbl, nouns.primary_tbl),
-                ScenarioLanguage::Japanese => format!("{} の親レコード {} に紐づく", nouns.primary_tbl, k_lbl),
-                ScenarioLanguage::Russian => format!("связанных с родительской записью {} из {}", k_lbl, nouns.primary_tbl),
-                ScenarioLanguage::German => format!("verknüpft mit Elterndatensatz {} aus {}", k_lbl, nouns.primary_tbl),
-                ScenarioLanguage::French => format!("liées au parent {} de {}", k_lbl, nouns.primary_tbl),
-                ScenarioLanguage::Indonesian => format!("terkait dengan induk {} di {}", k_lbl, nouns.primary_tbl),
+                ScenarioLanguage::English => {
+                    format!("linked to the parent with {parent_pred} in {}", nouns.primary_tbl)
+                }
+                ScenarioLanguage::Chinese => {
+                    format!("关联到 {} 中 {parent_pred} 的父记录", nouns.primary_tbl)
+                }
+                ScenarioLanguage::Spanish => {
+                    format!("vinculadas al padre con {parent_pred} de {}", nouns.primary_tbl)
+                }
+                ScenarioLanguage::Japanese => {
+                    format!("{} の {parent_pred} の親レコードに紐づく", nouns.primary_tbl)
+                }
+                ScenarioLanguage::Russian => {
+                    format!("связанных с родительской записью с {parent_pred} из {}", nouns.primary_tbl)
+                }
+                ScenarioLanguage::German => {
+                    format!("verknüpft mit dem Elterndatensatz mit {parent_pred} aus {}", nouns.primary_tbl)
+                }
+                ScenarioLanguage::French => {
+                    format!("liées au parent ayant {parent_pred} de {}", nouns.primary_tbl)
+                }
+                ScenarioLanguage::Indonesian => {
+                    format!("terkait dengan induk yang memiliki {parent_pred} di {}", nouns.primary_tbl)
+                }
             };
             let ord = sort_asc_phrase(lang, &c1_label);
             let body = render_localized_read(lang, chosen_en_opening, &nouns.child_tbl, &proj, Some(&filt), Some(&ord));

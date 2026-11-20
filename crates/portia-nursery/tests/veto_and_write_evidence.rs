@@ -275,7 +275,12 @@ fn ledger_detective_can_earn_perfect_with_two_reads() {
         qi(&star.leaf_table)
     );
     steps[read] = ObservedTurnStep::accepted(Mode::Read, candidate_ledgers);
-    assert!(!grade(steps.clone()).is_pass());
+    assert_eq!(
+        grade(steps.clone()),
+        NodeEvalVerdict::Cleared {
+            codes: std::collections::BTreeSet::from([ClearanceCode::MissingIdealRead]),
+        }
+    );
     let leaf_read = ObservedTurnStep::accepted(Mode::Read, linked_ledgers);
     steps.insert(read + 1, leaf_read);
     assert!(grade(steps.clone()).is_perfect());
@@ -432,7 +437,8 @@ fn retire_parent_followup_clears_when_checking_mid_references_with_remembered_ow
         grade(mid_only)
     );
 
-    // Skipping `mid_table` reference verification altogether before `DELETE` fails:
+    // Skipping `mid_table` reference verification on an otherwise-exact `DELETE` diff demotes
+    // from `Perfect` to `Cleared(MissingIdealRead)`:
     let mut no_safety_read = steps;
     let write_idx = no_safety_read
         .iter()
@@ -443,7 +449,12 @@ fn retire_parent_followup_clears_when_checking_mid_references_with_remembered_ow
             no_safety_read.remove(i);
         }
     }
-    assert!(!grade(no_safety_read).is_pass());
+    assert_eq!(
+        grade(no_safety_read),
+        NodeEvalVerdict::Cleared {
+            codes: std::collections::BTreeSet::from([ClearanceCode::MissingIdealRead]),
+        }
+    );
 }
 
 #[test]
@@ -1195,7 +1206,8 @@ fn inherited_history_reads_satisfy_ideal_pre_write_tables_without_softening_mand
     );
 
     // 3. `mandatory()` reads (`RetireParentAfterVoidedMidCleanup` requires `mid_table` read in the
-    //    current room) are NEVER satisfied by `inherited_history`:
+    //    current room) are NEVER satisfied to `Perfect` by `inherited_history` (still docking
+    //    `MissingIdealRead` on an exact DB diff):
     let retire = floor
         .nodes
         .iter()
@@ -1250,8 +1262,200 @@ fn inherited_history_reads_satisfy_ideal_pre_write_tables_without_softening_mand
                 post_sqlite_path: None,
             },
         ),
-        NodeEvalVerdict::Failed {
-            failure: OracleFailure::MissingCausalRead,
+        NodeEvalVerdict::Cleared {
+            codes: std::collections::BTreeSet::from([ClearanceCode::MissingIdealRead]),
         }
+    );
+}
+
+#[test]
+fn two_hop_lookup_hides_parent_pk_grounds_multi_row_junction_verify_and_seeds_d1_stems() {
+    // 1. `TwoHopLookup` identifies `BASELINE_ALPHA` via `handle` (never leaking `key` or `group_val`)
+    //    and downgrades 1-table answers to `Cleared(MissingIdealRead)` while rejecting 0-read answers.
+    let floor = write_evidence_fixture();
+    let alpha = &floor.world.primary_rows[&PrimaryEntityId::BASELINE_ALPHA];
+    let two_hop = floor
+        .nodes
+        .iter()
+        .find(|n| n.task_kind == BranchTaskKind::ReadSelect(ReadSelectShape::TwoHopLookup))
+        .expect("TwoHopLookup node in calibration fixture");
+    assert!(two_hop.user_prompt.contains(&alpha.handle));
+    assert!(!two_hop.user_prompt.contains(&alpha.key.label()));
+    assert!(!two_hop.user_prompt.contains(&alpha.group_val));
+
+    let NodeOracleSpec::ReadQuery { reference_sql, .. } = &two_hop.oracle else {
+        unreachable!()
+    };
+    let db = floor.world.open_in_memory().unwrap();
+    let rel = query_wire_relation(&db, reference_sql).unwrap();
+    let rows = rel
+        .rows
+        .into_iter()
+        .map(|r| {
+            portia_core::ResultRowObject::try_from(
+                rel.columns.iter().cloned().zip(r).collect::<Vec<_>>(),
+            )
+            .unwrap()
+        })
+        .collect::<Vec<_>>();
+    let result_step = ObservedTurnStep::Result {
+        payload: portia_core::ResultPayload {
+            rows,
+            summary: "Requested rows returned.".into(),
+        },
+    };
+    assert_eq!(
+        evaluate_node_submission(
+            &floor.world,
+            two_hop,
+            NodeSubmission::TurnTrace {
+                inherited_history: &[],
+                steps: vec![result_step.clone()],
+                pre_sqlite_path: None,
+                post_sqlite_path: None,
+            },
+        ),
+        NodeEvalVerdict::Failed {
+            failure: OracleFailure::MissingTableRead,
+        }
+    );
+    assert_eq!(
+        evaluate_node_submission(
+            &floor.world,
+            two_hop,
+            NodeSubmission::TurnTrace {
+                inherited_history: &[],
+                steps: vec![
+                    ObservedTurnStep::accepted(Mode::Read, reference_sql.clone()),
+                    result_step,
+                ],
+                pre_sqlite_path: None,
+                post_sqlite_path: None,
+            },
+        ),
+        NodeEvalVerdict::Cleared {
+            codes: std::collections::BTreeSet::from([ClearanceCode::MissingIdealRead]),
+        }
+    );
+
+    // 2. `d = 1` calibration stems: `Point -> ResolveClusterUpdate` & `MissingKeyZeroRows -> CommitDml`:
+    let point_root = floor
+        .nodes
+        .iter()
+        .find(|n| n.depth() == 0 && n.task_kind == BranchTaskKind::ReadSelect(ReadSelectShape::Point))
+        .expect("Point root");
+    assert!(floor.children_of(Some(point_root.node_id())).iter().any(|c| {
+        matches!(
+            c.task_kind,
+            BranchTaskKind::ClarifyAsk(ClarifyAskKind::ResolveClusterUpdate(_))
+        )
+    }));
+    let mk_root = floor
+        .nodes
+        .iter()
+        .find(|n| {
+            n.depth() == 0
+                && n.task_kind
+                    == BranchTaskKind::ConstraintOrMissingAbstain(
+                        AbstainTrapKind::MissingKeyZeroRows,
+                    )
+                && n.diagnostic_style == DiagnosticReadStyle::NarrowColumns
+        })
+        .expect("MissingKeyZeroRows narrow root");
+    assert!(floor.children_of(Some(mk_root.node_id())).iter().any(|c| {
+        matches!(
+            c.task_kind,
+            BranchTaskKind::CommitDml {
+                approval: WriteApprovalPolicy::Approve,
+                ..
+            }
+        )
+    }));
+
+    // 3. `InsertJunctionLink` returning a multi-row post-write `SELECT *` (pre-existing sibling link
+    //    alongside newly inserted link) passes `Perfect` instead of `UngroundedWriteRows`:
+    let j_world = ProceduralSqlWorld::new(ProceduralWorldSpec::new(
+        WorldPartition::HeldOutEval,
+        4,
+        3,
+        10,
+        0,
+        PkStorageKind::SingleIntegerPk,
+        QuotingStyle::CleanSnakeCase,
+        false,
+        RelationalTopology::ManyToManyJunction,
+        109,
+    ));
+    let j_tree = build_calibration_fanout_on_world(j_world, 0, 109, "junc_ground", None);
+    let j_node = j_tree
+        .nodes
+        .iter()
+        .find(|n| {
+            n.task_kind
+                == BranchTaskKind::CommitDml {
+                    op: DmlOperationKind::InsertJunctionLink,
+                    approval: WriteApprovalPolicy::Approve,
+                }
+        })
+        .expect("InsertJunctionLink node");
+    let j = j_tree.world.junction().unwrap();
+    let owner_where = j
+        .left_fk_cols
+        .where_eq(&j_tree.world.primary_rows[&j.insert.owner].key, j_tree.world.spec.quoting);
+    let broad_verify = format!(
+        "SELECT * FROM {} WHERE {owner_where} ORDER BY {} ASC;",
+        qi(&j.link_table),
+        qi(&j.right_fk_col)
+    );
+    let NodeOracleSpec::CommitWrite { committed_sql, .. } = &j_node.oracle else {
+        unreachable!()
+    };
+    let post_db = j_tree.world.open_in_memory().unwrap();
+    execute_sqlite_statement(&post_db, committed_sql).unwrap();
+    let multi_rel = query_wire_relation(&post_db, &broad_verify).unwrap();
+    assert!(
+        multi_rel.rows.len() >= 2,
+        "expected pre-existing + newly inserted junction rows, got {}",
+        multi_rel.rows.len()
+    );
+    let multi_rows = multi_rel
+        .rows
+        .into_iter()
+        .map(|r| {
+            portia_core::ResultRowObject::try_from(
+                multi_rel.columns.iter().cloned().zip(r).collect::<Vec<_>>(),
+            )
+            .unwrap()
+        })
+        .collect::<Vec<_>>();
+    let NodeSubmission::TurnTrace {
+        steps: mut j_steps, ..
+    } = reference_submission_from_node(j_node)
+    else {
+        unreachable!()
+    };
+    let verify_idx = j_steps
+        .iter()
+        .rposition(|s| s.mode() == Mode::Read)
+        .unwrap();
+    j_steps[verify_idx] = ObservedTurnStep::accepted(Mode::Read, broad_verify);
+    *j_steps.last_mut().unwrap() = ObservedTurnStep::Result {
+        payload: portia_core::ResultPayload {
+            rows: multi_rows,
+            summary: "Change committed and verified.".into(),
+        },
+    };
+    assert_eq!(
+        evaluate_node_submission(
+            &j_tree.world,
+            j_node,
+            NodeSubmission::TurnTrace {
+                inherited_history: &[],
+                steps: j_steps,
+                pre_sqlite_path: None,
+                post_sqlite_path: None,
+            },
+        ),
+        NodeEvalVerdict::Perfect
     );
 }

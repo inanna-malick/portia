@@ -337,7 +337,7 @@ pub(super) fn synthesize_self_repair(
             steps.push(h_step(EpistemicRuleTag::R9ReadVerifyAfterWrite, sel.clone()));
             steps.push(h_step(
                 EpistemicRuleTag::R10ResultAfterVerify,
-                super::write_result(lang, post_state.memory.cleared_ledger_owner.as_ref()),
+                super::write_result(lang),
             ));
             post_state.db.set_metric(PrimaryEntityId::BASELINE_ALPHA, next_v);
             post_state.memory.focused_referent = Some(PrimaryEntityId::BASELINE_ALPHA);
@@ -483,7 +483,7 @@ pub(super) fn synthesize_cluster_resolve_update(
     ));
     steps.push(h_step(
         EpistemicRuleTag::R10ResultAfterVerify,
-        super::write_result(lang, post_state.memory.cleared_ledger_owner.as_ref()),
+        super::write_result(lang),
     ));
 
     post_state.db.set_metric(chosen, target_v);

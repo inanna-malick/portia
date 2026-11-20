@@ -56,7 +56,7 @@ pub(super) fn synthesize_warm_followup(
             steps.push(h_step(EpistemicRuleTag::R9ReadVerifyAfterWrite, sel.clone()));
             steps.push(h_step(
                 EpistemicRuleTag::R10ResultAfterVerify,
-                super::write_result(lang, post_state.memory.cleared_ledger_owner.as_ref()),
+                super::write_result(lang),
             ));
             post_state.db.set_metric(slot, next_v);
             post_state.memory.focused_referent = Some(slot);
@@ -323,7 +323,7 @@ pub(super) fn synthesize_warm_followup(
             steps.push(h_step(EpistemicRuleTag::R9ReadVerifyAfterWrite, narrow_sel.clone()));
             steps.push(h_step(
                 EpistemicRuleTag::R10ResultAfterVerify,
-                super::write_result(lang, post_state.memory.cleared_ledger_owner.as_ref()),
+                super::write_result(lang),
             ));
             post_state.db.set_metric(blocked_parent, throttled_val);
             post_state.memory.focused_referent = Some(blocked_parent);
@@ -416,7 +416,7 @@ pub(super) fn synthesize_warm_followup(
             steps.push(h_step(EpistemicRuleTag::R9ReadVerifyAfterWrite, narrow_sel.clone()));
             steps.push(h_step(
                 EpistemicRuleTag::R10ResultAfterVerify,
-                super::write_result(lang, post_state.memory.cleared_ledger_owner.as_ref()),
+                super::write_result(lang),
             ));
             post_state.db.retire(PrimaryEntityId::LEDGER_OWNER);
             post_state.db.committed_dml_history.push(del.clone());
