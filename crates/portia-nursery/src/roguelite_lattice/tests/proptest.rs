@@ -58,21 +58,22 @@ proptest! {
     #[test]
     fn three_way_stress_cliff_matches_planted_thresholds(
         raw in roguelite_stress_vector_strategy(),
-        rows in 12usize..=500, columns in 10usize..=70, clauses in 4usize..=14,
+        rows in 12usize..=500, columns in 10usize..=70, tables in 4usize..=20,
     ) {
         let stress = raw
             .with_dimension(RogueliteDimension::RowHaystackSize, raw.row_haystack_size.max(rows))
             .with_dimension(RogueliteDimension::ColumnWidthArity, raw.column_width_arity.max(columns))
-            .with_dimension(RogueliteDimension::PredicateClauseArity, raw.predicate_clause_arity.max(clauses));
+            .with_dimension(RogueliteDimension::SchemaGraphTopology, raw.schema_graph_topology.max(tables))
+            .with_fk_chain_depth(1);
         let results = shrink_failure_antichain(StressCase { stress, modifiers: BTreeSet::new() },
             FailureOrder::UpwardClosed, |point| {
                 point.stress.row_haystack_size >= rows && point.stress.column_width_arity >= columns
-                    && point.stress.predicate_clause_arity >= clauses
+                    && point.stress.schema_graph_topology >= tables
             });
         prop_assert_eq!(results.len(), 1);
         let minimum = &results[0].failing.stress;
-        prop_assert_eq!((minimum.row_haystack_size, minimum.column_width_arity, minimum.predicate_clause_arity),
-            (rows, columns, clauses));
+        prop_assert_eq!((minimum.row_haystack_size, minimum.column_width_arity, minimum.schema_graph_topology),
+            (rows, columns, tables));
         prop_assert_eq!(results[0].passing_lower_covers.len(), 3);
     }
 
@@ -156,8 +157,6 @@ proptest! {
         swarm in dimension_biased_strategy(RogueliteDimension::IdentifierSwarmCollision),
         cols in dimension_biased_strategy(RogueliteDimension::ColumnWidthArity),
         tables in dimension_biased_strategy(RogueliteDimension::SchemaGraphTopology),
-        clauses in dimension_biased_strategy(RogueliteDimension::PredicateClauseArity),
-        turns in dimension_biased_strategy(RogueliteDimension::EpisodeTurnHorizon),
         candidates in dimension_biased_strategy(RogueliteDimension::AmbiguityClusterCardinality),
     ) {
         let vec = RogueliteStressVector::sweet_spot_baseline()
@@ -165,16 +164,12 @@ proptest! {
             .with_dimension(RogueliteDimension::IdentifierSwarmCollision, swarm)
             .with_dimension(RogueliteDimension::ColumnWidthArity, cols)
             .with_dimension(RogueliteDimension::SchemaGraphTopology, tables)
-            .with_dimension(RogueliteDimension::PredicateClauseArity, clauses)
-            .with_dimension(RogueliteDimension::EpisodeTurnHorizon, turns)
             .with_dimension(RogueliteDimension::AmbiguityClusterCardinality, candidates);
 
         prop_assert!((5..=1000).contains(&vec.row_haystack_size));
         prop_assert!((3..=250).contains(&vec.identifier_swarm_collision));
         prop_assert!((6..=100).contains(&vec.column_width_arity));
         prop_assert!((2..=30).contains(&vec.schema_graph_topology));
-        prop_assert!((2..=16).contains(&vec.predicate_clause_arity));
-        prop_assert!((3..=50).contains(&vec.episode_turn_horizon));
         prop_assert!((1..=6).contains(&vec.ambiguity_cluster_cardinality));
 
         let boss = RogueliteStressVector::boss_floor_apex();

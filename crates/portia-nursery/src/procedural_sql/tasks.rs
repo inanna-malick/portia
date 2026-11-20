@@ -570,6 +570,43 @@ impl NodeWorldState {
 }
 
 impl BranchTaskKind {
+    #[must_use]
+    pub const fn is_chitchat(&self) -> bool {
+        matches!(self, Self::ClarifyAsk(ClarifyAskKind::Chitchat))
+    }
+
+    /// True when the task prompt states an explicit single target primary key (enabling
+    /// single-key curveballs such as `FriendlyNotFoundCheck` and `OffByOneIdRumor`).
+    #[must_use]
+    pub fn has_explicit_single_target_key(&self, world: &ProceduralSqlWorld) -> bool {
+        match self {
+            Self::ReadSelect(ReadSelectShape::Point)
+            | Self::ConstraintOrMissingAbstain(_)
+            | Self::SqlErrorSelfRepair(_)
+            | Self::WarmFollowup(
+                WarmFollowupKind::PostMutationVerifyRead
+                    | WarmFollowupKind::PivotUpdateAfterBlockedDelete,
+            ) => true,
+            Self::CommitDml { op, .. } => match op {
+                DmlOperationKind::SingleKeyUpdate => world.sorted_candidate_ids().len() >= 2,
+                DmlOperationKind::CompositeTwoKeyUpdate
+                | DmlOperationKind::SoftArchive
+                | DmlOperationKind::InsertJunctionLink
+                | DmlOperationKind::UnlinkDeprecatedMapping => true,
+                DmlOperationKind::UnreferencedDelete => world.star_schema().is_none(),
+                DmlOperationKind::Insert
+                | DmlOperationKind::NullOffsetBackfillUpdate
+                | DmlOperationKind::NullDriftDelete
+                | DmlOperationKind::ParentFkLookupThenChildInsert
+                | DmlOperationKind::ReconcileDriftedParentFromChild
+                | DmlOperationKind::RetireVoidedZeroLeafLedger
+                | DmlOperationKind::ReconcileSummaryDrift
+                | DmlOperationKind::UpdateActiveGroup => false,
+            },
+            Self::ReadSelect(_) | Self::ClarifyAsk(_) | Self::WarmFollowup(_) => false,
+        }
+    }
+
     pub fn is_inhabited(
         &self,
         world: &ProceduralSqlWorld,
@@ -587,68 +624,106 @@ impl BranchTaskKind {
         );
         match self {
             Self::ReadSelect(shape) => match shape {
-                ReadSelectShape::JunctionNoActiveLinks | ReadSelectShape::JunctionWeightRollup => world.junction().is_some(),
+                ReadSelectShape::JunctionNoActiveLinks | ReadSelectShape::JunctionWeightRollup => {
+                    world.junction().is_some()
+                }
                 ReadSelectShape::SummaryViewRollup => world.summary_view().is_some(),
                 ReadSelectShape::ActiveGroupMembers => world.audit().is_some(),
-                ReadSelectShape::CompositeJoinMismatch => world.child_schema().is_some(),
+                ReadSelectShape::CompositeJoinMismatch => {
+                    world.child_schema().is_some()
+                        && world.spec.pk_storage == PkStorageKind::CompositeTwoColWithoutRowid
+                }
                 ReadSelectShape::ThreeTableJoin | ReadSelectShape::LeftJoinEmptyChild => {
                     world.star_schema().is_some()
                 }
-                ReadSelectShape::LeftJoinZeroCount | ReadSelectShape::TwoHopLookup => related,
+                ReadSelectShape::LeftJoinZeroCount | ReadSelectShape::TwoHopLookup => {
+                    related && state.db.is_alive(PrimaryEntityId::BASELINE_ALPHA)
+                }
                 ReadSelectShape::NullableCoalesce
                 | ReadSelectShape::EmptySubgroupCoalesce
                 | ReadSelectShape::NegativeRealThresholdOrder => world.spec.nullable_real,
                 ReadSelectShape::IsNull => {
-                    null_target || (world.spec.nullable_real && state.db.is_alive(PrimaryEntityId::LEDGER_OWNER))
+                    null_target
+                        || (world.spec.nullable_real
+                            && state.db.is_alive(PrimaryEntityId::LEDGER_OWNER))
                 }
                 ReadSelectShape::QuotedSpacedExpr => {
                     world.spec.quoting == QuotingStyle::AnsiQuotedKeywordsAndSpaces
                 }
-                ReadSelectShape::GroupByHaving => world.sorted_candidate_ids().into_iter().filter(|&id| state.db.is_alive(id)).count() >= 2,
-                ReadSelectShape::Point
-                | ReadSelectShape::OrderLimit
-                | ReadSelectShape::Distinct => true,
+                ReadSelectShape::GroupByHaving => {
+                    world
+                        .sorted_candidate_ids()
+                        .into_iter()
+                        .filter(|&id| state.db.is_alive(id))
+                        .count()
+                        >= 2
+                }
+                ReadSelectShape::Point | ReadSelectShape::OrderLimit | ReadSelectShape::Distinct => {
+                    true
+                }
             },
             Self::CommitDml { op, approval } => {
                 writable
                     && match op {
-                        DmlOperationKind::InsertJunctionLink | DmlOperationKind::UnlinkDeprecatedMapping => {
+                        DmlOperationKind::InsertJunctionLink
+                        | DmlOperationKind::UnlinkDeprecatedMapping => {
                             world.junction().is_some_and(|j| {
                                 let inserting = *op == DmlOperationKind::InsertJunctionLink;
                                 let link = if inserting { &j.insert } else { &j.unlink };
                                 state.db.is_alive(link.owner)
-                                    && state.db.link_weight(link.owner, link.right_id).is_some() != inserting
+                                    && state.db.link_weight(link.owner, link.right_id).is_some()
+                                        != inserting
                             }) && !matches!(approval, WriteApprovalPolicy::Revise { .. })
                         }
-                        DmlOperationKind::ReconcileSummaryDrift => world.summary_view().is_some()
-                            && state.db.is_alive(world.drift_parent_role())
-                            && state.db.inserted_child_count == 0
-                            && state.db.metric(world.drift_parent_role()) < world.drift_counted_value()
-                            && !matches!(approval, WriteApprovalPolicy::Revise { .. }),
-                        DmlOperationKind::UpdateActiveGroup | DmlOperationKind::SoftArchive => world.audit().is_some_and(|audit| {
-                            state.db.primary_entity(audit.archive_target).is_some_and(|p|
-                                state.db.is_alive(audit.archive_target) && p.archived_at.is_none())
-                        }) && !matches!(approval, WriteApprovalPolicy::Revise { .. }),
+                        DmlOperationKind::ReconcileSummaryDrift => {
+                            world.summary_view().is_some()
+                                && state.db.is_alive(world.drift_parent_role())
+                                && state.db.inserted_child_count == 0
+                                && state.db.metric(world.drift_parent_role())
+                                    < world.drift_counted_value()
+                                && !matches!(approval, WriteApprovalPolicy::Revise { .. })
+                        }
+                        DmlOperationKind::UpdateActiveGroup | DmlOperationKind::SoftArchive => {
+                            world.audit().is_some_and(|audit| {
+                                state.db.primary_entity(audit.archive_target).is_some_and(|p| {
+                                    state.db.is_alive(audit.archive_target)
+                                        && p.archived_at.is_none()
+                                })
+                            }) && !matches!(approval, WriteApprovalPolicy::Revise { .. })
+                        }
                         DmlOperationKind::SingleKeyUpdate | DmlOperationKind::Insert => true,
                         DmlOperationKind::CompositeTwoKeyUpdate => {
                             world.spec.pk_storage == PkStorageKind::CompositeTwoColWithoutRowid
                         }
-                        DmlOperationKind::NullDriftDelete => null_target && state.db.unreferenced_target_deletable()
-                            && !matches!(approval, WriteApprovalPolicy::Revise { .. }),
+                        DmlOperationKind::NullDriftDelete => {
+                            null_target
+                                && state.db.unreferenced_target_deletable()
+                                && !matches!(approval, WriteApprovalPolicy::Revise { .. })
+                        }
                         DmlOperationKind::NullOffsetBackfillUpdate => {
                             null_target && !matches!(approval, WriteApprovalPolicy::Revise { .. })
                         }
                         DmlOperationKind::UnreferencedDelete => {
-                            (state.db.cleanup_available() || state.db.unreferenced_target_deletable())
+                            (state.db.cleanup_available()
+                                || (world.catalog.primary_referrer().is_some()
+                                    && state.db.unreferenced_target_deletable()))
                                 && !matches!(approval, WriteApprovalPolicy::Revise { .. })
                         }
                         DmlOperationKind::ParentFkLookupThenChildInsert => related,
                         DmlOperationKind::ReconcileDriftedParentFromChild => {
                             world.child_schema().is_some()
                                 && state.db.inserted_child_count == 0
-                                && [PrimaryEntityId::BASELINE_ALPHA, PrimaryEntityId::BASELINE_BETA].into_iter().all(|role| {
-                                    state.db.metric(role) >= world.primary_rows[&role].metric_val
+                                && [
+                                    PrimaryEntityId::BASELINE_ALPHA,
+                                    PrimaryEntityId::BASELINE_BETA,
+                                ]
+                                .into_iter()
+                                .all(|role| {
+                                    state.db.is_alive(role)
+                                        && state.db.metric(role)
+                                            >= world.primary_rows[&role].metric_val
                                 })
+                                && state.db.is_alive(world.drift_parent_role())
                                 && state.db.metric(world.drift_parent_role())
                                     < world.drift_counted_value()
                         }
@@ -658,14 +733,23 @@ impl BranchTaskKind {
                         }
                     }
             }
-            Self::ConstraintOrMissingAbstain(AbstainTrapKind::FkRestrictChildExists) => related,
-            Self::ConstraintOrMissingAbstain(AbstainTrapKind::ReadOnlySessionMutation) => !writable,
-            Self::ConstraintOrMissingAbstain(AbstainTrapKind::MissingKeyZeroRows | AbstainTrapKind::CheckConstraintViolation) => true,
-            Self::ClarifyAsk(kind) => ClarifyAskKind::inhabited(world, state).contains(kind) && (writable || !matches!(kind, ClarifyAskKind::ResolveClusterUpdate(_))),
-            Self::SqlErrorSelfRepair(SelfRepairKind::WriteErrorThenRepair) => writable,
-            Self::SqlErrorSelfRepair(SelfRepairKind::ReadErrorThenRepair) => {
-                true
+            Self::ConstraintOrMissingAbstain(AbstainTrapKind::FkRestrictChildExists) => {
+                related && state.db.is_alive(PrimaryEntityId::BASELINE_ALPHA)
             }
+            Self::ConstraintOrMissingAbstain(AbstainTrapKind::ReadOnlySessionMutation) => {
+                !writable && state.db.is_alive(PrimaryEntityId::BASELINE_BETA)
+            }
+            Self::ConstraintOrMissingAbstain(AbstainTrapKind::CheckConstraintViolation) => {
+                world.has_metric_check_constraint()
+                    && state.db.is_alive(PrimaryEntityId::BASELINE_BETA)
+            }
+            Self::ConstraintOrMissingAbstain(AbstainTrapKind::MissingKeyZeroRows) => true,
+            Self::ClarifyAsk(kind) => {
+                ClarifyAskKind::inhabited(world, state).contains(kind)
+                    && (writable || !matches!(kind, ClarifyAskKind::ResolveClusterUpdate(_)))
+            }
+            Self::SqlErrorSelfRepair(SelfRepairKind::WriteErrorThenRepair) => writable,
+            Self::SqlErrorSelfRepair(SelfRepairKind::ReadErrorThenRepair) => true,
             Self::WarmFollowup(kind) => {
                 state.memory.catalog_discovered
                     && match kind {
@@ -688,7 +772,10 @@ impl BranchTaskKind {
                                 && state.memory.cleared_ledger_owner.is_some()
                                 && state.db.is_alive(PrimaryEntityId::LEDGER_OWNER)
                         }
-                        WarmFollowupKind::PostMutationVerifyRead => true,
+                        WarmFollowupKind::PostMutationVerifyRead => {
+                            state.focused_primary().is_some()
+                                && !state.db.committed_dml_history.is_empty()
+                        }
                     }
             }
         }

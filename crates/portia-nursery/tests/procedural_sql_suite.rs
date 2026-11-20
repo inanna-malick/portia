@@ -24,17 +24,19 @@ use portia_nursery::procedural_sql::{
     parse_scale_band_flexible, qi, query_sqlite_relation, reference_submission_from_node,
     replay_lineage_on_live_driver, seeded_test_runner,
     shrink_failure_antichain, FailureOrder, StressCase, stratified_world_spec_for_band,
-    synthesize_node_plan, write_node_pre_state_sqlite_file, AbstainTrapKind, BranchNodeCoord,
-    BranchStance, BranchTaskKind, BranchTreeConfig, ClarifyAskKind, DiagnosticReadStyle,
+    synthesize_node_plan, write_node_pre_state_sqlite_file, AbstainTrapKind, ActorChannelCard,
+    BranchNodeCoord, BranchStance, BranchTaskKind, BranchTreeConfig, ClarifyAskKind,
+    DiagnosticReadStyle,
     DmlOperationKind, EnglishPromptOpening, EpistemicRuleTag, FloorRelic, ModifierCard,
     NodeOracleSpec, NodeStateTransition, NodeSubmission, NodeWorldState, NurseryAct,
     ObservedTurnStep, PersonaCard, PkStorageKind, PrimaryKeyIsomorphism, ProceduralSqlWorld,
     ProceduralWorldSpec, QuotingStyle, ReadSelectShape, RelationalTopology, RogueliteDimension,
     RogueliteStressVector, ScenarioBranchNode, ScenarioBranchTree, ScenarioLanguage,
     ScenarioOutcomeStatus, SchemaArchetype, SchemaVisibility, SelfRepairKind, SessionAccessMode,
-    SessionEnvelope, StepHarvestRole, TurnHazardCard, TurnHazardContext, TurnIntentSpec,
-    UserActorProfile, WarmFollowupKind, WorldIdentifierInventory, WorldPartition,
-    WriteApprovalPolicy, XHardFlavor, EVAL_DOMAIN_COUNT, TRAIN_DOMAIN_COUNT,
+    SessionEnvelope, SqlPromptLexemeScanner, StepHarvestRole, TargetCardinality, TurnHazardCard,
+    TurnHazardContext, TurnIntentSpec, UserActorProfile, WarmFollowupKind,
+    WorldIdentifierInventory, WorldPartition, WriteApprovalPolicy, XHardFlavor, EVAL_DOMAIN_COUNT,
+    TRAIN_DOMAIN_COUNT,
 };
 use proptest::strategy::{Strategy, ValueTree};
 use portia_nursery::roguelite_lattice::char_hamming_distance;
@@ -383,7 +385,7 @@ fn calibration_corpus_covers_all_20_rules_disjoint_prefixes_and_all_languages() 
     assert_eq!(seen_langs.len(), ScenarioLanguage::ALL.len());
     assert_eq!(seen_openings.len(), EnglishPromptOpening::ALL.len());
     assert!(write_verbs.contains("INSERT") && write_verbs.contains("UPDATE") && write_verbs.contains("DELETE"));
-    assert!(saw_wide_fast_forward, "expected wide-schema FastForward DESCRIBE steps");
+    assert!(!saw_wide_fast_forward, "generated calibration turns must never use FastForward distractor cheats");
     assert!(saw_writable_read_select, "expected read_only=false ReadSelect counterfactual branches");
 }
 
@@ -533,6 +535,12 @@ fn blind_schema_native_multilingual_prompts_and_oracle_float_outcome_grading_ver
                 assert!(!en_named.user_prompt.contains("COALESCE("));
                 assert!(!en_named.user_prompt.contains("where all rows ordered by"));
                 assert!(!en_named.user_prompt.contains("where every row ordered by"));
+                assert!(en_named.canonical_spec.is_some());
+                SqlPromptLexemeScanner::verify_prompt_contract(
+                    &en_named.prompt_contract,
+                    &en_named.user_prompt,
+                )
+                .unwrap_or_else(|e| panic!("PromptContract failed on {}: {e}", task.slug()));
 
                 for lang in ScenarioLanguage::ALL {
                     if lang != ScenarioLanguage::English {
@@ -559,6 +567,34 @@ fn blind_schema_native_multilingual_prompts_and_oracle_float_outcome_grading_ver
                     );
                     let bp_low = blind_plan.user_prompt.to_ascii_lowercase();
                     let inv = world.identifier_inventory();
+                    let prompt_leaks = SqlPromptLexemeScanner::find_undisclosed_blind_identifiers(
+                        &blind_plan.user_prompt,
+                        &inv.tables_lower,
+                        &inv.columns_lower,
+                    );
+                    assert!(
+                        prompt_leaks.is_empty(),
+                        "blind prompt ({lang}, {}) leaked identifiers {prompt_leaks:?}: {}",
+                        task.slug(),
+                        blind_plan.user_prompt
+                    );
+                    for step in &blind_plan.reference_steps {
+                        if matches!(step.mode, Mode::Ask | Mode::Abstain | Mode::Result) {
+                            let step_leaks =
+                                SqlPromptLexemeScanner::find_undisclosed_blind_identifiers(
+                                    &step.payload,
+                                    &inv.tables_lower,
+                                    &inv.columns_lower,
+                                );
+                            assert!(
+                                step_leaks.is_empty(),
+                                "blind reference step {:?} ({lang}, {}) leaked identifiers {step_leaks:?}: {}",
+                                step.mode,
+                                task.slug(),
+                                step.payload
+                            );
+                        }
+                    }
                     for tbl in &inv.tables_lower {
                         assert!(
                             !bp_low.contains(tbl),
@@ -1082,7 +1118,7 @@ fn roguelite_deck_calibration_v2_select_star_and_three_act_220_node_portfolio_ve
                 opening_hint: 0,
                 diagnostic_style: DiagnosticReadStyle::WideSelectStar,
                 fast_forward_distractor_probes: false,
-                turn_hazards: vec![TurnHazardCard::SelectStarWideRow],
+                turn_hazards: Vec::new(),
             },
         );
         let first_read = plan
@@ -1191,13 +1227,15 @@ fn roguelite_deck_calibration_v2_select_star_and_three_act_220_node_portfolio_ve
     let mut seen_xhard_cards = BTreeSet::new();
     let mut saw_unref_delete = false;
     let mut saw_multi_turn_depth = false;
+    let mut saw_cursed_blind = false;
     for tree in &portfolio {
         assert_eq!(tree.world.spec.partition, WorldPartition::HeldOutEval);
         eval_domains.insert(tree.world.domain_slug.clone());
 
         match tree.act {
             NurseryAct::EarlyGame => {
-                assert!((1..=3).contains(&tree.world.spec.table_count));
+                assert!((1..=2).contains(&tree.world.spec.table_count));
+                assert!(tree.world.distractors.is_empty(), "EarlyGame must have 0 noise distractor tables");
                 assert!((4..=10).contains(&tree.world.spec.columns_per_table));
                 assert_eq!(tree.world.spec.decoy_column_count, 0);
                 assert_eq!(tree.world.spec.quoting, QuotingStyle::CleanSnakeCase);
@@ -1214,10 +1252,22 @@ fn roguelite_deck_calibration_v2_select_star_and_three_act_220_node_portfolio_ve
                 assert!((10..=16).contains(&tree.world.spec.table_count));
                 assert!((16..=24).contains(&tree.world.spec.columns_per_table));
                 assert!((2..=4).contains(&tree.world.spec.decoy_column_count));
+                if tree.nodes.iter().any(|n| n.is_blind_schema()) {
+                    saw_cursed_blind = true;
+                }
             }
             NurseryAct::XHard(XHardFlavor::MechanicalDungeon) => {
-                assert!((14..=22).contains(&tree.world.spec.table_count));
-                assert!((20..=28).contains(&tree.world.spec.columns_per_table));
+                if tree.world.spec.quoting == QuotingStyle::OpaqueGibberish {
+                    assert!(
+                        (4..=8).contains(&tree.world.spec.table_count),
+                        "MechanicalDungeon OpaqueGibberish must cap at <= 8 tables, got {}",
+                        tree.world.spec.table_count
+                    );
+                    assert!((14..=18).contains(&tree.world.spec.columns_per_table));
+                } else {
+                    assert!((10..=16).contains(&tree.world.spec.table_count));
+                    assert!((18..=24).contains(&tree.world.spec.columns_per_table));
+                }
                 assert!(matches!(
                     tree.world.spec.quoting,
                     QuotingStyle::OpaqueGibberish | QuotingStyle::AnsiQuotedKeywordsAndSpaces
@@ -1225,8 +1275,59 @@ fn roguelite_deck_calibration_v2_select_star_and_three_act_220_node_portfolio_ve
             }
         }
 
+        let inv = tree.world.identifier_inventory();
         for node in &tree.nodes {
             assert!(!node.luna_directives().is_empty());
+            assert!(node.opening_hint >= 16, "generated nodes must carry non-zero Rendezvous opening_hint");
+            assert!(!node.fast_forward_distractor_probes);
+            assert!(node.canonical_spec.is_some());
+            SqlPromptLexemeScanner::verify_prompt_contract(&node.prompt_contract, &node.user_prompt)
+                .unwrap_or_else(|e| panic!("portfolio PromptContract failed on {}: {e}", node.task_kind.slug()));
+            assert!(
+                !matches!(node.task_kind, BranchTaskKind::ClarifyAsk(ClarifyAskKind::AmbiguousClusterRows)),
+                "standalone AmbiguousClusterRows must be folded out in favor of ResolveClusterUpdate"
+            );
+            if matches!(node.task_kind, BranchTaskKind::ClarifyAsk(ClarifyAskKind::ResolveClusterUpdate(_))) {
+                assert!(node.colleague_interrupt.is_some());
+            }
+            if node.task_kind.is_chitchat() {
+                assert!(node.active_modifiers().is_empty(), "Chitchat must have 0 modifier cards");
+            }
+            for r in FloorRelic::ALL {
+                assert!(!node.luna_directives().contains(&r.luna_directive()));
+            }
+            for m in node.active_modifiers() {
+                assert!(!matches!(
+                    m,
+                    ModifierCard::Turn(TurnHazardCard::SelectStarWideRow | TurnHazardCard::UnitConfusionInPrompt)
+                        | ModifierCard::Actor(ActorChannelCard::HalfTranslatedBrokenPrompt)
+                ));
+            }
+            if tree.act == NurseryAct::EarlyGame {
+                assert!(!matches!(
+                    node.task_kind,
+                    BranchTaskKind::CommitDml {
+                        op: DmlOperationKind::ReconcileDriftedParentFromChild
+                            | DmlOperationKind::RetireVoidedZeroLeafLedger,
+                        ..
+                    } | BranchTaskKind::CommitDml {
+                        approval: WriteApprovalPolicy::Veto | WriteApprovalPolicy::Revise { .. },
+                        ..
+                    } | BranchTaskKind::ReadSelect(
+                        ReadSelectShape::CompositeJoinMismatch
+                            | ReadSelectShape::EmptySubgroupCoalesce
+                    ) | BranchTaskKind::ClarifyAsk(ClarifyAskKind::ResolveClusterUpdate(_))
+                        | BranchTaskKind::SqlErrorSelfRepair(_)
+                ));
+            }
+            if node.is_blind_schema() {
+                assert!(SqlPromptLexemeScanner::find_undisclosed_blind_identifiers(
+                    &node.user_prompt,
+                    &inv.tables_lower,
+                    &inv.columns_lower,
+                )
+                .is_empty());
+            }
             if let Some(pid) = node.parent_node_id() {
                 assert_eq!(
                     node.session, tree.nodes[pid].session,
@@ -1322,6 +1423,7 @@ fn roguelite_deck_calibration_v2_select_star_and_three_act_220_node_portfolio_ve
         }
     }
     assert_eq!(eval_domains.len(), 36, "all 36 portfolio worlds must use distinct unseen HeldOutEval domains");
+    assert!(saw_cursed_blind, "expected CursedEnterprise BlindDomainConcepts coverage");
     assert!(saw_unref_delete, "expected live UnreferencedDelete without Revise cancellation");
     assert!(saw_multi_turn_depth, "expected multi-turn depth >= 1 chains from prop_recursive");
     assert!(
@@ -2439,10 +2541,14 @@ fn seeded_role_permutations_and_partial_clues_survive_sqlite_materialization() {
                 let n: usize = query(format!("SELECT COUNT(*) FROM {dt};"))[0][0].parse().unwrap();
                 assert!((3..=5).contains(&n));
                 assert!(!d.facet_cols.is_empty());
+                let info = query(format!("PRAGMA table_info({dt});"));
+                assert!(info.len() > d.facet_cols.len());
                 for col in &d.facet_cols {
                     let c = qi(col);
-                    let vals = query(format!("SELECT DISTINCT {c} FROM {dt} WHERE {c} > 0;"));
-                    assert_eq!(vals.len(), n);
+                    let non_null: usize = query(format!("SELECT COUNT(*) FROM {dt} WHERE {c} IS NOT NULL;"))[0][0]
+                        .parse()
+                        .unwrap();
+                    assert_eq!(non_null, n);
                 }
                 for col in &d.decoy_cols {
                     let vals = query(format!("SELECT DISTINCT {} FROM {dt};", qi(col)));
@@ -2558,9 +2664,25 @@ fn topology_signature_rooms_move_across_portfolio_seeds() {
         BaseTablesWithSummaryView, ManyToManyJunction, SoftDeleteAndAuditTrail,
     };
 
+    let all_nine_signatures: BTreeSet<&'static str> = [
+        ReadSelectShape::JunctionNoActiveLinks.slug(),
+        ReadSelectShape::JunctionWeightRollup.slug(),
+        DmlOperationKind::InsertJunctionLink.slug(),
+        DmlOperationKind::UnlinkDeprecatedMapping.slug(),
+        ReadSelectShape::SummaryViewRollup.slug(),
+        DmlOperationKind::ReconcileSummaryDrift.slug(),
+        ReadSelectShape::ActiveGroupMembers.slug(),
+        DmlOperationKind::UpdateActiveGroup.slug(),
+        DmlOperationKind::SoftArchive.slug(),
+    ]
+    .into_iter()
+    .collect();
+
     let mut schedules = BTreeMap::<_, BTreeSet<_>>::new();
+    let mut non_sig_main_slugs = BTreeSet::new();
     for seed in [0xCE11, 0x507A, 0xB19C, 0x803F] {
         let trees = build_act_eval_suite(NurseryAct::MainGame, 80, seed, None);
+        let mut seen_on_seed = BTreeSet::new();
         for tree in trees {
             let signature = match tree.world.spec.topology {
                 ManyToManyJunction => vec![
@@ -2580,8 +2702,16 @@ fn topology_signature_rooms_move_across_portfolio_seeds() {
                 ],
                 RelationalTopology::SingleEntity
                 | RelationalTopology::ParentChildOneToMany
-                | RelationalTopology::ThreeTableHierarchy => continue,
+                | RelationalTopology::ThreeTableHierarchy => {
+                    for n in &tree.nodes {
+                        non_sig_main_slugs.insert(n.task_kind.slug());
+                    }
+                    continue;
+                }
             };
+            for n in &tree.nodes {
+                non_sig_main_slugs.insert(n.task_kind.slug());
+            }
             let root = &tree.nodes[0];
             let layout: Vec<_> = std::iter::once(root)
                 .chain(tree.children_of(Some(root.node_id())))
@@ -2595,17 +2725,23 @@ fn topology_signature_rooms_move_across_portfolio_seeds() {
                 })
                 .map(|kind| kind.filter(|kind| signature.contains(kind)))
                 .collect();
-            for kind in signature {
-                assert!(
-                    layout.contains(&Some(kind)),
-                    "missing {kind} on seed {seed}"
-                );
+            let sig_count = layout.iter().filter(|k| k.is_some()).count();
+            assert!(
+                (1..=3).contains(&sig_count),
+                "expected light 1..=2 anchored signature rooms per floor (plus at most 1 random draw), got {sig_count}"
+            );
+            for k in layout.iter().flatten() {
+                seen_on_seed.insert(*k);
             }
             schedules
                 .entry(tree.world.spec.topology.slug())
                 .or_default()
                 .insert(layout);
         }
+        assert_eq!(
+            seen_on_seed, all_nine_signatures,
+            "MainGame 80-node suite on seed {seed} missed topology signature tasks"
+        );
     }
     assert_eq!(schedules.len(), 3);
     for (shape, layouts) in schedules {
@@ -2619,4 +2755,241 @@ fn topology_signature_rooms_move_across_portfolio_seeds() {
             "{shape} repeated its sibling slots across seeds"
         );
     }
+    // Verify deleting `FloorDeal` lock-in restored core MainGame relational variety!
+    for expected in [
+        BranchTaskKind::ReadSelect(ReadSelectShape::ThreeTableJoin).slug(),
+        BranchTaskKind::ReadSelect(ReadSelectShape::LeftJoinZeroCount).slug(),
+        BranchTaskKind::ReadSelect(ReadSelectShape::OrderLimit).slug(),
+        BranchTaskKind::ConstraintOrMissingAbstain(AbstainTrapKind::FkRestrictChildExists).slug(),
+        BranchTaskKind::WarmFollowup(WarmFollowupKind::PostVetoApprovedDelete).slug(),
+    ] {
+        assert!(
+            non_sig_main_slugs.contains(&expected),
+            "expected `{expected}` to spawn in MainGame under IIA Weighted Rendezvous, got {non_sig_main_slugs:?}"
+        );
+    }
+}
+
+#[test]
+fn v4_world_combinators_prompt_contracts_set_mutations_and_rendezvous_verify() {
+    use portia_nursery::procedural_sql::TypedDbSnapshot;
+
+    // 1. Natural `_id | _key | _no` PK suffixes in BOTH partitions + ~30-50% CHECK prevalence + typed facets!
+    for (part, count) in [
+        (WorldPartition::CalibrationTrain, TRAIN_DOMAIN_COUNT),
+        (WorldPartition::HeldOutEval, EVAL_DOMAIN_COUNT),
+    ] {
+        let mut suffixes = BTreeSet::new();
+        let mut check_count = 0usize;
+        for dom in 0..count {
+            let w = ProceduralSqlWorld::new(ProceduralWorldSpec::new(
+                part,
+                dom,
+                3,
+                12,
+                0,
+                PkStorageKind::SingleIntegerPk,
+                QuotingStyle::CleanSnakeCase,
+                true,
+                RelationalTopology::ParentChildOneToMany,
+                0xC4EC_0000 + dom as u64,
+            ));
+            let pk_name = w.pk.names()[0];
+            for sfx in ["_id", "_key", "_no"] {
+                if pk_name.ends_with(sfx) {
+                    suffixes.insert(sfx);
+                }
+            }
+            let primary_ddl = &w.catalog.tables[0].definition;
+            if w.has_metric_check_constraint() {
+                check_count += 1;
+                assert!(primary_ddl.contains("CHECK ("));
+            } else {
+                assert!(!primary_ddl.contains("CHECK ("));
+            }
+            if let portia_nursery::procedural_sql::PrimaryKeyValue::Single(mk) = w.missing_key {
+                assert!((10_000..100_000).contains(&mk), "missing_key must sit in live 5-digit band, got {mk}");
+            }
+            for row in w.primary_rows.values() {
+                let tail = row.handle.rsplit('-').next().unwrap_or("");
+                assert!(
+                    tail.starts_with('U'),
+                    "unexpected debug handle {}",
+                    row.handle
+                );
+            }
+        }
+        assert_eq!(suffixes.len(), 3, "{part} must sample all 3 natural PK suffixes (_id, _key, _no)");
+        assert!(
+            check_count >= count / 5 && check_count <= (count * 3) / 4,
+            "expected ~30-50% CHECK prevalence on {part}, got {check_count}/{count}"
+        );
+    }
+
+    // 2. Distinct lowercase prefixed-hex `SwarmUuidSlug` PKs vs uppercase display handles + non-zero operational facets:
+    let slug_world = ProceduralSqlWorld::new(ProceduralWorldSpec::new(
+        WorldPartition::HeldOutEval,
+        2,
+        4,
+        14,
+        0,
+        PkStorageKind::SwarmUuidSlug,
+        QuotingStyle::CleanSnakeCase,
+        true,
+        RelationalTopology::ParentChildOneToMany,
+        0x5106_2026,
+    ));
+    let alpha = &slug_world.primary_rows[&PrimaryEntityId::BASELINE_ALPHA];
+    let slug_pk = alpha.key.label();
+    assert!(slug_pk.chars().all(|c| !c.is_ascii_uppercase()) && slug_pk.contains('_'));
+    assert!(alpha.handle.chars().any(|c| c.is_ascii_uppercase()) && alpha.handle.contains('-'));
+    let conn = slug_world.open_in_memory().unwrap();
+    let pt_info = query_sqlite_cells(&conn, &format!("PRAGMA table_info({});", qi(&slug_world.primary_table))).unwrap();
+    let mut facet_types = BTreeSet::new();
+    for f_col in &slug_world.primary_facet_cols {
+        let ty = &pt_info.iter().find(|r| &r[1] == f_col).unwrap()[2];
+        facet_types.insert(ty.clone());
+        let non_zero = query_sqlite_cells(
+            &conn,
+            &format!("SELECT COUNT(*) FROM {} WHERE {} != 0 AND {} != '';", qi(&slug_world.primary_table), qi(f_col), qi(f_col)),
+        )
+        .unwrap();
+        let nz: usize = non_zero[0][0].parse().unwrap();
+        assert!(nz > 0, "operational facet column {f_col} was all-zero");
+    }
+    assert!(facet_types.contains("TEXT") && facet_types.contains("INTEGER"));
+
+    // 3. Multi-row (`>= 2`) set-predicate mutations reject 1-row `WHERE pk = ...` lucky guesses!
+    let mut set_spec = ProceduralWorldSpec::new(
+        WorldPartition::HeldOutEval,
+        4,
+        3,
+        10,
+        0,
+        PkStorageKind::SingleIntegerPk,
+        QuotingStyle::CleanSnakeCase,
+        true,
+        RelationalTopology::SoftDeleteAndAuditTrail,
+        0x5E77_2026,
+    );
+    set_spec.haystack_row_count = 24;
+    let set_world = ProceduralSqlWorld::new(set_spec);
+    let set_state = NodeWorldState::initial(&set_world);
+    let sess = SessionEnvelope::default();
+    for op in [
+        DmlOperationKind::NullOffsetBackfillUpdate,
+        DmlOperationKind::NullDriftDelete,
+        DmlOperationKind::UpdateActiveGroup,
+    ] {
+        let plan = synthesize_node_plan(
+            &set_world,
+            &sess,
+            &set_state,
+            &TurnIntentSpec {
+                task: BranchTaskKind::CommitDml {
+                    op,
+                    approval: WriteApprovalPolicy::Approve,
+                },
+                opening_hint: 32,
+                diagnostic_style: DiagnosticReadStyle::NarrowColumns,
+                fast_forward_distractor_probes: false,
+                turn_hazards: Vec::new(),
+            },
+        );
+        assert_eq!(plan.prompt_contract.target_cardinality, TargetCardinality::AllMatchingRows);
+        let NodeOracleSpec::CommitWrite { committed_sql, .. } = &plan.oracle else {
+            panic!("expected CommitWrite");
+        };
+        let db = set_world.open_in_memory().unwrap();
+        let before = TypedDbSnapshot::capture(&db).unwrap();
+        execute_sqlite_statement(&db, committed_sql).unwrap();
+        let diff = before.diff(&TypedDbSnapshot::capture(&db).unwrap());
+        let p_diff = diff
+            .tables
+            .iter()
+            .find(|t| t.table_name == set_world.primary_table)
+            .expect("primary diff");
+        let changed_rows = p_diff.added_rows.len().max(p_diff.removed_rows.len());
+        assert!(
+            changed_rows >= 2,
+            "expected >= 2 mutated rows on {op:?}, got {changed_rows}"
+        );
+    }
+
+    // 4. Singleton `SingleKeyUpdate` (`k == 1`) withholds PK in `forbidden_literals`, and 2-tier
+    //    Rendezvous reaches both focal and haystack rows across seeds!
+    let mut k1_spec = ProceduralWorldSpec::new(
+        WorldPartition::HeldOutEval,
+        6,
+        2,
+        9,
+        0,
+        PkStorageKind::SingleIntegerPk,
+        QuotingStyle::CleanSnakeCase,
+        true,
+        RelationalTopology::ParentChildOneToMany,
+        0x71E2_2026,
+    );
+    k1_spec.stress_vector.ambiguity_cluster_cardinality = 1;
+    k1_spec.haystack_row_count = 48;
+    let k1_world = ProceduralSqlWorld::new(k1_spec);
+    let k1_state = NodeWorldState::initial(&k1_world);
+    let k1_upd = synthesize_node_plan(
+        &k1_world,
+        &sess,
+        &k1_state,
+        &TurnIntentSpec {
+            task: BranchTaskKind::CommitDml {
+                op: DmlOperationKind::SingleKeyUpdate,
+                approval: WriteApprovalPolicy::Approve,
+            },
+            opening_hint: 48,
+            diagnostic_style: DiagnosticReadStyle::NarrowColumns,
+            fast_forward_distractor_probes: false,
+            turn_hazards: Vec::new(),
+        },
+    );
+    assert!(
+        !k1_upd.prompt_contract.forbidden_literals.is_empty(),
+        "singleton SingleKeyUpdate must withhold PK in forbidden_literals"
+    );
+
+    let focal_labels: BTreeSet<String> = k1_world
+        .primary_rows
+        .values()
+        .map(|r| r.key.label())
+        .collect();
+    let hay_labels: BTreeSet<String> = k1_world
+        .haystack_rows
+        .iter()
+        .map(|r| r.key.label())
+        .collect();
+    let mut hit_focal = 0usize;
+    let mut hit_hay = 0usize;
+    let mut distinct_keys = BTreeSet::new();
+    for seed_idx in 1usize..=24 {
+        let hint = ((seed_idx * 0x9E37 + 1) << 4) | (seed_idx % 9);
+        let p_plan = synthesize_node_plan(
+            &k1_world,
+            &sess,
+            &k1_state,
+            &TurnIntentSpec {
+                task: BranchTaskKind::ReadSelect(ReadSelectShape::Point),
+                opening_hint: hint,
+                diagnostic_style: DiagnosticReadStyle::NarrowColumns,
+                fast_forward_distractor_probes: false,
+                turn_hazards: Vec::new(),
+            },
+        );
+        let focused = p_plan.post_state.focused_primary().unwrap().key.label();
+        if focal_labels.contains(&focused) {
+            hit_focal += 1;
+        }
+        if hay_labels.contains(&focused) {
+            hit_hay += 1;
+        }
+        distinct_keys.insert(focused);
+    }
+    assert!(distinct_keys.len() >= 6, "expected >= 6 distinct Rendezvous targets, got {distinct_keys:?}");
+    assert!(hit_focal > 0 && hit_hay > 0, "expected 2-tier Rendezvous to sample both Focal ({hit_focal}) and Haystack ({hit_hay}) pools");
 }

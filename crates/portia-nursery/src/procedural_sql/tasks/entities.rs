@@ -11,8 +11,6 @@ impl PrimaryEntityId {
     pub const BASELINE_BETA: Self = Self(1);
     pub const UNREFERENCED_TARGET: Self = Self(2);
     pub const LEDGER_OWNER: Self = Self(3);
-
-
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -21,6 +19,7 @@ pub enum OffsetState {
     Missing,
     Present,
 }
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PrimaryEntityState {
     Alive {
@@ -40,12 +39,14 @@ pub enum MidLedgerId {
     BetaVoided,
     AlphaReserve,
 }
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MidStatus {
     Open,
     Settled,
     Voided,
 }
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MidLedgerState {
     Present {
@@ -63,6 +64,7 @@ pub enum MidLedgerRole {
     VoidedWithLeaves,
     OpenZeroLeaves,
 }
+
 impl MidLedgerState {
     pub fn role(self) -> Option<MidLedgerRole> {
         match self {
@@ -80,6 +82,7 @@ impl MidLedgerState {
         }
     }
 }
+
 impl MidLedgerId {
     pub(crate) const ALL: [Self; 6] = [
         Self::AlphaOperating,
@@ -102,7 +105,7 @@ impl MidLedgerId {
     }
 }
 
-/// Physical identity and lifecycle of one seeded or subsequently inserted primary row.
+/// Physical identity and lifecycle of one seeded or subsequently tracked/inserted primary row.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrimaryEntity {
     pub id: PrimaryEntityId,
@@ -114,17 +117,18 @@ pub struct PrimaryEntity {
     pub archived_at: Option<i64>,
 }
 
-/// Persist identities alongside lifecycle states, including dynamically inserted records.
+/// Persist identities alongside lifecycle states and committed SQLite DML history.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorldEntityGraph {
     primary: BTreeMap<PrimaryEntityId, PrimaryEntity>,
     seeded_count: usize,
     #[serde(default)]
-    pub junction_links: BTreeMap<PrimaryEntityId, BTreeMap<i64,i64>>,
+    pub junction_links: BTreeMap<PrimaryEntityId, BTreeMap<i64, i64>>,
     pub ledgers: BTreeMap<MidLedgerId, MidLedgerState>,
     pub inserted_child_count: usize,
     pub committed_dml_history: Vec<String>,
 }
+
 impl WorldEntityGraph {
     pub(super) fn initial(world: &ProceduralSqlWorld) -> Self {
         let primary = world
@@ -135,7 +139,10 @@ impl WorldEntityGraph {
                     id,
                     PrimaryEntity {
                         id,
-                        archived_at: world.audit().filter(|a| a.archived_owner == id).map(|a| a.archived_epoch),
+                        archived_at: world
+                            .audit()
+                            .filter(|a| a.archived_owner == id)
+                            .map(|a| a.archived_epoch),
                         key: row.key.clone(),
                         handle: row.handle.clone(),
                         group_val: row.group_val.clone(),
@@ -164,7 +171,10 @@ impl WorldEntityGraph {
         let mut junction_links: BTreeMap<_, BTreeMap<_, _>> = BTreeMap::new();
         if let Some(junction) = world.junction() {
             for link in &junction.links {
-                junction_links.entry(link.owner).or_default().insert(link.right_id, link.weight);
+                junction_links
+                    .entry(link.owner)
+                    .or_default()
+                    .insert(link.right_id, link.weight);
             }
         }
         Self {
@@ -176,11 +186,15 @@ impl WorldEntityGraph {
             committed_dml_history: Vec::new(),
         }
     }
+
     pub(crate) fn unreferenced_target_deletable(&self) -> bool {
         let target = PrimaryEntityId::UNREFERENCED_TARGET;
         self.is_alive(target)
             && self.primary[&target].archived_at.is_none()
-            && self.junction_links.get(&target).is_none_or(BTreeMap::is_empty)
+            && self
+                .junction_links
+                .get(&target)
+                .is_none_or(BTreeMap::is_empty)
     }
 
     pub(crate) fn other_metrics_with_key_prefix<'a>(
@@ -189,15 +203,59 @@ impl WorldEntityGraph {
         prefix: &'a str,
     ) -> impl Iterator<Item = i64> + 'a {
         self.primary.values().filter_map(move |entity| {
-            let PrimaryKeyValue::Composite { k1, .. } = &entity.key else { return None };
-            let PrimaryEntityState::Alive { metric, .. } = entity.state else { return None };
+            let PrimaryKeyValue::Composite { k1, .. } = &entity.key else {
+                return None;
+            };
+            let PrimaryEntityState::Alive { metric, .. } = entity.state else {
+                return None;
+            };
             (entity.id != target && k1 == prefix).then_some(metric)
         })
     }
 
     pub(crate) fn missing_offset_outside_group(&self, group: &str) -> bool {
-        self.primary.values().any(|row| row.group_val != group &&
-            matches!(row.state, PrimaryEntityState::Alive { offset_state: OffsetState::Missing, .. }))
+        self.primary.values().any(|row| {
+            row.group_val != group
+                && matches!(
+                    row.state,
+                    PrimaryEntityState::Alive {
+                        offset_state: OffsetState::Missing,
+                        ..
+                    }
+                )
+        })
+    }
+
+    /// Find an already-tracked primary entity by `key`, or register a newly focused haystack row
+    /// so warm follow-ups (`AnaphoricUpdate`, `PostMutationVerifyRead`) can address it cleanly.
+    pub(crate) fn ensure_tracked_entity(
+        &mut self,
+        key: PrimaryKeyValue,
+        handle: String,
+        group_val: String,
+        metric: i64,
+        offset_state: OffsetState,
+    ) -> PrimaryEntityId {
+        if let Some((&id, _)) = self.primary.iter().find(|(_, e)| e.key == key) {
+            return id;
+        }
+        let role = PrimaryEntityId(self.primary.len());
+        self.seeded_count += 1;
+        self.primary.insert(
+            role,
+            PrimaryEntity {
+                id: role,
+                archived_at: None,
+                key,
+                handle,
+                group_val,
+                state: PrimaryEntityState::Alive {
+                    metric,
+                    offset_state,
+                },
+            },
+        );
+        role
     }
 
     pub fn link_weight(&self, owner: PrimaryEntityId, right_id: i64) -> Option<i64> {
@@ -205,7 +263,10 @@ impl WorldEntityGraph {
     }
 
     pub(crate) fn archive(&mut self, owner: PrimaryEntityId, epoch: i64) {
-        self.primary.get_mut(&owner).expect("inhabited archive target").archived_at = Some(epoch);
+        self.primary
+            .get_mut(&owner)
+            .expect("inhabited archive target")
+            .archived_at = Some(epoch);
     }
 
     pub(crate) fn set_active_group_metric(&mut self, group: &str, value: i64) {
@@ -217,6 +278,7 @@ impl WorldEntityGraph {
             }
         }
     }
+
     pub fn primary_entity(&self, role: PrimaryEntityId) -> Option<&PrimaryEntity> {
         self.primary.get(&role)
     }
@@ -255,7 +317,7 @@ impl WorldEntityGraph {
         *self.state_mut(role) = PrimaryEntityState::Retired;
     }
     pub(crate) fn inserted_primary_count(&self) -> usize {
-        self.primary.len() - self.seeded_count
+        self.primary.len().saturating_sub(self.seeded_count)
     }
     pub fn insert_primary(
         &mut self,

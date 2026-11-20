@@ -1,6 +1,7 @@
 //! Composable `proptest` [`Strategy`] combinators constructing [`ProceduralWorldSpec`]s across
-//! [`NurseryAct`] tiers (`EarlyGame`, `MainGame`, `XHard`) and [`BiasedScaleBand`]s, folding
-//! [`ModifierCard::apply_to_world_spec`] structural mutations directly into world generation.
+//! [`NurseryAct`] tiers (`EarlyGame`, `MainGame`, `XHard`) and [`BiasedScaleBand`]s with
+//! stratified `PkStorageKind` & `QuotingStyle` decks, strict `1..=2`-table World 1-1 (`0` noise
+//! distractors), `<= 8`-table `OpaqueGibberish`, and non-clobbering `FloorRelic` selection.
 
 use std::collections::BTreeSet;
 
@@ -9,7 +10,7 @@ use proptest::prelude::*;
 
 use super::acts::{arb_nursery_act, NurseryAct, XHardFlavor};
 use super::archetypes::{arb_schema_archetype, SchemaArchetype};
-use super::modifiers::arb_floor_relics_for_topology;
+use super::modifiers::FloorRelic;
 use super::{draw_strategy, seeded_test_runner};
 use crate::procedural_sql::lexicon::{
     domain_count, domain_index_for_archetype, domains_for_archetype, mix64, WorldPartition,
@@ -48,6 +49,109 @@ fn cluster_sizes(act: NurseryAct) -> &'static [usize] {
     }
 }
 
+fn pk_deck_for_act(act: NurseryAct) -> Vec<PkStorageKind> {
+    use PkStorageKind::{CompositeTwoColWithoutRowid, SingleIntegerPk, SwarmUuidSlug};
+    match act {
+        NurseryAct::EarlyGame => vec![
+            SingleIntegerPk,
+            SingleIntegerPk,
+            SingleIntegerPk,
+            SingleIntegerPk,
+            SwarmUuidSlug,
+        ],
+        NurseryAct::MainGame => vec![
+            SingleIntegerPk,
+            SingleIntegerPk,
+            SwarmUuidSlug,
+            CompositeTwoColWithoutRowid,
+        ],
+        NurseryAct::XHard(XHardFlavor::CursedEnterprise) => vec![
+            CompositeTwoColWithoutRowid,
+            CompositeTwoColWithoutRowid,
+            SwarmUuidSlug,
+            SingleIntegerPk,
+            CompositeTwoColWithoutRowid,
+        ],
+        NurseryAct::XHard(XHardFlavor::MechanicalDungeon) => vec![
+            SwarmUuidSlug,
+            CompositeTwoColWithoutRowid,
+            SwarmUuidSlug,
+            SingleIntegerPk,
+            SwarmUuidSlug,
+        ],
+    }
+}
+
+fn quoting_deck_for_act(act: NurseryAct) -> Vec<QuotingStyle> {
+    use QuotingStyle::{AnsiQuotedKeywordsAndSpaces, CleanSnakeCase, OpaqueGibberish};
+    match act {
+        NurseryAct::EarlyGame => vec![CleanSnakeCase],
+        NurseryAct::MainGame => vec![
+            CleanSnakeCase,
+            CleanSnakeCase,
+            CleanSnakeCase,
+            AnsiQuotedKeywordsAndSpaces,
+        ],
+        NurseryAct::XHard(XHardFlavor::CursedEnterprise) => vec![
+            AnsiQuotedKeywordsAndSpaces,
+            AnsiQuotedKeywordsAndSpaces,
+            CleanSnakeCase,
+            AnsiQuotedKeywordsAndSpaces,
+            CleanSnakeCase,
+        ],
+        NurseryAct::XHard(XHardFlavor::MechanicalDungeon) => vec![
+            OpaqueGibberish,
+            AnsiQuotedKeywordsAndSpaces,
+            OpaqueGibberish,
+            AnsiQuotedKeywordsAndSpaces,
+            OpaqueGibberish,
+        ],
+    }
+}
+
+/// Select [`FloorRelic`]s compatible with the already-drawn spec traits so relics never clobber
+/// stratified `ambiguity_cluster_cardinality`, `nullable_real`, or `topology`.
+fn arb_floor_relics_matching_spec(
+    act: NurseryAct,
+    topology: RelationalTopology,
+    nullable: bool,
+    candidates: usize,
+    decoys: usize,
+) -> BoxedStrategy<Vec<FloorRelic>> {
+    let matches_spec = |r: FloorRelic| match r {
+        FloorRelic::NullableTrap => nullable,
+        FloorRelic::SoftDeletedGhosts => topology.has_ghost_rows(),
+        FloorRelic::AmbiguousDisplayClusters => candidates >= 2,
+        FloorRelic::LegacyDeprecatedColCruft => decoys >= 2,
+    };
+    match act {
+        NurseryAct::EarlyGame => Just(Vec::new()).boxed(),
+        NurseryAct::MainGame => {
+            let pool: Vec<FloorRelic> = FloorRelic::MAIN_POOL
+                .into_iter()
+                .filter(|&r| matches_spec(r))
+                .collect();
+            if pool.is_empty() {
+                Just(Vec::new()).boxed()
+            } else {
+                prop::sample::subsequence(pool, 0..=1).boxed()
+            }
+        }
+        NurseryAct::XHard(_) => {
+            let pool: Vec<FloorRelic> = FloorRelic::ALL
+                .into_iter()
+                .filter(|&r| matches_spec(r))
+                .collect();
+            if pool.is_empty() {
+                Just(Vec::new()).boxed()
+            } else {
+                let hi = pool.len().min(2);
+                prop::sample::subsequence(pool, 1..=hi).boxed()
+            }
+        }
+    }
+}
+
 /// Draw the world through the same strategy used by both free play and stratified portfolios.
 pub fn arb_world_spec_for_act(
     partition: WorldPartition,
@@ -65,6 +169,8 @@ pub fn arb_world_spec_for_act(
         prop::sample::select(cluster_sizes(act)),
         arb_needle_depth(),
         rows,
+        prop::sample::select(pk_deck_for_act(act)),
+        prop::sample::select(quoting_deck_for_act(act)),
     );
     world_spec_with_layout(partition, act, archetype, archetype_slot, layout)
 }
@@ -74,72 +180,121 @@ fn world_spec_with_layout(
     act: NurseryAct,
     archetype: SchemaArchetype,
     archetype_slot: usize,
-    layout: impl Strategy<Value = (RelationalTopology, usize, NeedleDepth, usize)> + 'static,
+    layout: impl Strategy<
+            Value = (
+                RelationalTopology,
+                usize,
+                NeedleDepth,
+                usize,
+                PkStorageKind,
+                QuotingStyle,
+            ),
+        > + 'static,
 ) -> BoxedStrategy<ProceduralWorldSpec> {
-    use PkStorageKind::{CompositeTwoColWithoutRowid, SingleIntegerPk, SwarmUuidSlug};
-    use QuotingStyle::{AnsiQuotedKeywordsAndSpaces, CleanSnakeCase, OpaqueGibberish};
     let domain_index = domain_index_for_archetype(partition, archetype, archetype_slot);
-    let width = match act {
-        NurseryAct::EarlyGame => any::<bool>().prop_flat_map(|nullable| (
-            1usize..=3, if nullable { 8usize..=10 } else { 5usize..=9 }, Just(0usize),
-            2usize..=5, Just(CollisionLocus::PrefixDiff),
-            prop_oneof![3 => Just(SingleIntegerPk), 1 => Just(SwarmUuidSlug)],
-            Just(CleanSnakeCase), Just(nullable),
-        )).boxed(),
-        NurseryAct::MainGame => (
-            3usize..=8, 9usize..=16, Just(0usize), 5usize..=15, arb_collision_locus(),
-            prop_oneof![3 => Just(SingleIntegerPk), 1 => Just(SwarmUuidSlug), 1 => Just(CompositeTwoColWithoutRowid)],
-            prop::bool::weighted(0.18).prop_map(|quoted| {
-                if quoted { AnsiQuotedKeywordsAndSpaces } else { CleanSnakeCase }
-            }), prop::bool::weighted(0.70),
-        ).boxed(),
-        NurseryAct::XHard(XHardFlavor::CursedEnterprise) => (
-            10usize..=16, 16usize..=24, 2usize..=4, 18usize..=40,
-            prop_oneof![Just(CollisionLocus::MiddleHexDiff), Just(CollisionLocus::FinalCharDiff)],
-            prop_oneof![3 => Just(CompositeTwoColWithoutRowid), 1 => Just(SingleIntegerPk), 1 => Just(SwarmUuidSlug)],
-            prop_oneof![3 => Just(AnsiQuotedKeywordsAndSpaces), 2 => Just(CleanSnakeCase)], Just(true),
-        ).boxed(),
-        NurseryAct::XHard(XHardFlavor::MechanicalDungeon) => (
-            14usize..=22, 20usize..=28, 2usize..=4, 32usize..=60, Just(CollisionLocus::FinalCharDiff),
-            prop_oneof![3 => Just(SwarmUuidSlug), 1 => Just(CompositeTwoColWithoutRowid), 1 => Just(SingleIntegerPk)],
-            prop_oneof![3 => Just(OpaqueGibberish), 2 => Just(AnsiQuotedKeywordsAndSpaces)], any::<bool>(),
-        ).boxed(),
-    };
-    (width, layout, any::<u64>())
-        .prop_flat_map(move |(width, (shape, candidates, depth, rows), seed)| {
-            arb_floor_relics_for_topology(act, shape).prop_map(move |relics| {
-                let (tables, columns, decoys, swarm, locus, pk, quoting, nullable) = width;
-                let stress = RogueliteStressVector {
-                    row_haystack_size: rows,
-                    ambiguity_cluster_cardinality: candidates,
-                    needle_depth: depth,
-                    identifier_swarm_collision: swarm,
-                    collision_locus: locus,
-                    schema_graph_topology: if act == NurseryAct::EarlyGame
-                        && shape == RelationalTopology::SingleEntity
-                    {
-                        1
-                    } else {
-                        tables
-                    },
-                    fk_chain_depth: shape.min_tables(),
-                    column_width_arity: columns,
-                    deprecated_decoy_columns: decoys,
-                    ..RogueliteStressVector::sweet_spot_baseline()
-                };
-                ProceduralWorldSpec::from_stress_vector(
-                    partition,
-                    domain_index,
-                    stress,
-                    pk,
-                    quoting,
-                    nullable,
-                    seed,
+    layout
+        .prop_flat_map(move |(shape, candidates, depth, rows, pk, quoting)| {
+            let width = match act {
+                NurseryAct::EarlyGame => any::<bool>()
+                    .prop_flat_map(move |nullable| {
+                        let cols = if nullable { 8usize..=10 } else { 5usize..=9 };
+                        (
+                            Just(shape.min_tables()),
+                            cols,
+                            Just(0usize),
+                            2usize..=5,
+                            Just(CollisionLocus::PrefixDiff),
+                            Just(nullable),
+                        )
+                    })
+                    .boxed(),
+                NurseryAct::MainGame => (
+                    3usize..=8,
+                    9usize..=16,
+                    Just(0usize),
+                    5usize..=15,
+                    arb_collision_locus(),
+                    prop::bool::weighted(0.70),
                 )
-                .with_act_and_archetype(act, archetype)
-                .with_topology(shape)
-                .with_floor_relics(&relics)
-            })
+                    .boxed(),
+                NurseryAct::XHard(XHardFlavor::CursedEnterprise) => (
+                    10usize..=16,
+                    16usize..=24,
+                    2usize..=4,
+                    18usize..=40,
+                    prop_oneof![
+                        Just(CollisionLocus::MiddleHexDiff),
+                        Just(CollisionLocus::FinalCharDiff),
+                    ],
+                    Just(true),
+                )
+                    .boxed(),
+                NurseryAct::XHard(XHardFlavor::MechanicalDungeon) => {
+                    if quoting == QuotingStyle::OpaqueGibberish {
+                        // Cap `OpaqueGibberish` at `4..=8` tables so `< 16`-turn rooms are 100% solvable!
+                        (
+                            4usize..=8,
+                            14usize..=18,
+                            2usize..=3,
+                            24usize..=48,
+                            Just(CollisionLocus::FinalCharDiff),
+                            any::<bool>(),
+                        )
+                            .boxed()
+                    } else {
+                        (
+                            10usize..=16,
+                            18usize..=24,
+                            2usize..=4,
+                            28usize..=56,
+                            Just(CollisionLocus::FinalCharDiff),
+                            any::<bool>(),
+                        )
+                            .boxed()
+                    }
+                }
+            };
+            (width, any::<u64>()).prop_flat_map(
+                move |((tables, columns, decoys, swarm, locus, nullable), seed)| {
+                    arb_floor_relics_matching_spec(act, shape, nullable, candidates, decoys)
+                        .prop_map(move |relics| {
+                            let effective_swarm =
+                                if relics.contains(&FloorRelic::AmbiguousDisplayClusters) {
+                                    swarm.max(12)
+                                } else {
+                                    swarm
+                                };
+                            let stress = RogueliteStressVector {
+                                row_haystack_size: rows,
+                                ambiguity_cluster_cardinality: candidates,
+                                needle_depth: depth,
+                                identifier_swarm_collision: effective_swarm,
+                                collision_locus: locus,
+                                schema_graph_topology: if act == NurseryAct::EarlyGame {
+                                    shape.min_tables()
+                                } else {
+                                    tables.max(shape.min_tables())
+                                },
+                                fk_chain_depth: shape.min_tables(),
+                                column_width_arity: columns,
+                                deprecated_decoy_columns: decoys,
+                            };
+                            let mut spec = ProceduralWorldSpec::from_stress_vector(
+                                partition,
+                                domain_index,
+                                stress,
+                                pk,
+                                quoting,
+                                nullable,
+                                seed,
+                            )
+                            .with_act_and_archetype(act, archetype)
+                            .with_topology(shape);
+                            spec.floor_relics = relics;
+                            spec
+                        })
+                },
+            )
         })
         .boxed()
 }
@@ -154,7 +309,7 @@ pub fn arb_world_spec_for_band(
     let norm_domain = domain_index % domain_count(partition);
     match band {
         Some(BiasedScaleBand::SubSweetSpotFloor | BiasedScaleBand::TacticalSweetSpot) => (
-            1usize..=3,
+            1usize..=2,
             any::<bool>(),
             6usize..=15,
             arb_needle_depth(),
@@ -164,26 +319,11 @@ pub fn arb_world_spec_for_band(
                 3 => Just(PkStorageKind::SingleIntegerPk),
                 1 => Just(PkStorageKind::SwarmUuidSlug),
             ],
-            any::<bool>(),
             any::<u64>(),
         )
             .prop_flat_map(
-                move |(
-                    tables,
-                    nullable_real,
-                    rows,
-                    needle,
-                    swarm,
-                    locus,
-                    pk_storage,
-                    want_decoy,
-                    ep_seed,
-                )| {
-                    let cols_range = if nullable_real {
-                        8usize..=8
-                    } else {
-                        5usize..=8
-                    };
+                move |(tables, nullable_real, rows, needle, swarm, locus, pk_storage, ep_seed)| {
+                    let cols_range = if nullable_real { 8usize..=8 } else { 5usize..=8 };
                     cols_range.prop_map(move |cols| {
                         let mut sv = RogueliteStressVector::sweet_spot_baseline();
                         sv.row_haystack_size = rows;
@@ -191,10 +331,9 @@ pub fn arb_world_spec_for_band(
                         sv.identifier_swarm_collision = swarm;
                         sv.collision_locus = locus;
                         sv.column_width_arity = cols;
-                        sv.deprecated_decoy_columns =
-                            usize::from(!nullable_real && cols >= 7 && want_decoy);
+                        sv.deprecated_decoy_columns = 0;
                         sv.schema_graph_topology = tables;
-                        sv.fk_chain_depth = tables.min(3);
+                        sv.fk_chain_depth = tables.min(2);
                         ProceduralWorldSpec::from_stress_vector(
                             partition,
                             norm_domain,
@@ -241,6 +380,11 @@ pub fn arb_world_spec_for_band(
                     nullable_real,
                     ep_seed,
                 )| {
+                    let capped_tables = if quoting == QuotingStyle::OpaqueGibberish {
+                        tables.min(8)
+                    } else {
+                        tables
+                    };
                     let mut sv = RogueliteStressVector::sweet_spot_baseline();
                     sv.row_haystack_size = rows;
                     sv.needle_depth = needle;
@@ -248,7 +392,7 @@ pub fn arb_world_spec_for_band(
                     sv.collision_locus = locus;
                     sv.column_width_arity = cols;
                     sv.deprecated_decoy_columns = decoys;
-                    sv.schema_graph_topology = tables;
+                    sv.schema_graph_topology = capped_tables;
                     sv.fk_chain_depth = fk_depth;
                     ProceduralWorldSpec::from_stress_vector(
                         partition,
@@ -270,7 +414,10 @@ pub fn arb_world_spec_for_band(
             260usize..=450,
             105usize..=160,
             prop::sample::select(PkStorageKind::ALL.to_vec()),
-            prop::sample::select(QuotingStyle::ALL.to_vec()),
+            prop::sample::select(vec![
+                QuotingStyle::CleanSnakeCase,
+                QuotingStyle::AnsiQuotedKeywordsAndSpaces,
+            ]),
             any::<u64>(),
         )
             .prop_map(
@@ -305,7 +452,8 @@ pub fn arb_world_spec_for_band(
     }
 }
 
-/// Deterministic [`ProceduralWorldSpec`] draw from [`arb_world_spec_for_act`].
+/// Deterministic [`ProceduralWorldSpec`] draw with shuffled stratified decks over `topology`,
+/// `ambiguity_cluster_cardinality`, `needle_depth`, `pk_storage`, and `quoting`.
 #[must_use]
 pub fn world_spec_for_act(
     partition: WorldPartition,
@@ -315,16 +463,18 @@ pub fn world_spec_for_act(
     world_idx: usize,
     seed: u64,
 ) -> ProceduralWorldSpec {
+    let act_salt = match act {
+        NurseryAct::EarlyGame => 0xEA11_u64,
+        NurseryAct::MainGame => 0xAA17_u64,
+        NurseryAct::XHard(XHardFlavor::CursedEnterprise) => 0xCE99_u64,
+        NurseryAct::XHard(XHardFlavor::MechanicalDungeon) => 0xAD99_u64,
+    };
     let run_seed = mix64(
         seed,
-        ((act.tier_rank() as u64) << 32)
-            ^ ((archetype_slot as u64) << 16)
-            ^ (world_idx as u64).wrapping_add(1),
+        (act_salt << 32) ^ ((archetype_slot as u64) << 16) ^ (world_idx as u64).wrapping_add(1),
     );
     let mut runner = seeded_test_runner(run_seed);
-    // Independently shuffle the topology, ambiguity and needle strata. Siblings keep the
-    // same physical state, while changing the portfolio seed changes the association of clues.
-    let mut deck_runner = seeded_test_runner(mix64(seed, act.tier_rank() as u64));
+    let mut deck_runner = seeded_test_runner(mix64(seed, act_salt));
     let mut topologies = draw_strategy(
         &mut deck_runner,
         Just(floor_topologies(act).to_vec()).prop_shuffle(),
@@ -337,8 +487,33 @@ pub fn world_spec_for_act(
         &mut deck_runner,
         Just(NeedleDepth::ALL.to_vec()).prop_shuffle(),
     );
+    let pk_deck = draw_strategy(&mut deck_runner, Just(pk_deck_for_act(act)).prop_shuffle());
+    let quoting_deck = match act {
+        NurseryAct::XHard(XHardFlavor::MechanicalDungeon) => {
+            // Pair-stratified so 2-world calibration slices ALWAYS include `OpaqueGibberish`!
+            let pair = draw_strategy(
+                &mut deck_runner,
+                Just(vec![
+                    QuotingStyle::OpaqueGibberish,
+                    QuotingStyle::AnsiQuotedKeywordsAndSpaces,
+                ])
+                .prop_shuffle(),
+            );
+            vec![
+                pair[0],
+                pair[1],
+                QuotingStyle::OpaqueGibberish,
+                pair[0],
+                pair[1],
+            ]
+        }
+        _ => draw_strategy(
+            &mut deck_runner,
+            Just(quoting_deck_for_act(act)).prop_shuffle(),
+        ),
+    };
+
     if partition == WorldPartition::CalibrationTrain && act == NurseryAct::MainGame {
-        // The one-world smoke corpus must support the full FK and clarification curriculum.
         let owner = topologies
             .iter()
             .position(|shape| *shape == RelationalTopology::ThreeTableHierarchy)
@@ -347,6 +522,8 @@ pub fn world_spec_for_act(
     }
     let shape = topologies[world_idx % topologies.len()];
     let candidates = sizes[world_idx % sizes.len()];
+    let pk = pk_deck[world_idx % pk_deck.len()];
+    let quoting = quoting_deck[world_idx % quoting_deck.len()];
     let (rows, depth_idx) = match act {
         NurseryAct::EarlyGame => (4usize..=14, world_idx),
         NurseryAct::MainGame if world_idx % 3 == 2 => (65usize..=140, world_idx / 3),
@@ -354,7 +531,14 @@ pub fn world_spec_for_act(
         NurseryAct::XHard(_) => (65usize..=140, world_idx),
     };
     let depth = needles[depth_idx % needles.len()];
-    let layout = (Just(shape), Just(candidates), Just(depth), rows);
+    let layout = (
+        Just(shape),
+        Just(candidates),
+        Just(depth),
+        rows,
+        Just(pk),
+        Just(quoting),
+    );
     draw_strategy(
         &mut runner,
         world_spec_with_layout(partition, act, archetype, archetype_slot, layout),
@@ -373,11 +557,7 @@ pub const fn eval_archetype_base_offsets(act: NurseryAct) -> [usize; 3] {
     }
 }
 
-/// Deterministically permute `HeldOutEval` archetype domain slots under `domain_perm_seed`
-/// (optionally skipping `exclude_domains` for E1 fresh+canary rolling banks) so single-act
-/// `--seed` rolls sample uniformly across all `38` `HeldOutEval` domains while
-/// `build_three_act_eval_portfolio` (sharing one `domain_perm_seed = seed` across all 4 acts)
-/// preserves strict `36/36`-world pairwise disjointness.
+/// Deterministically permute `HeldOutEval` archetype domain slots under `domain_perm_seed`.
 #[must_use]
 pub fn permuted_eval_archetype_slot(
     archetype: SchemaArchetype,

@@ -1,4 +1,4 @@
-//! 7-dimensional `RogueliteStressVector` and combat-strategy context-budget assessment.
+//! 5-dimensional `RogueliteStressVector` and combat-strategy context-budget assessment.
 
 use portia_core::domain::{BiasedScaleBand, CollisionLocus, CombatStrategyClass, NeedleDepthBand};
 use serde::{Deserialize, Serialize};
@@ -49,7 +49,7 @@ pub struct CombatStrategyAssessment {
     pub tactical_prescription: String,
 }
 
-/// Complete coordinate in the 7-dimensional Roguelite Stress Lattice plus sub-axis modifiers.
+/// Complete coordinate in the 5-dimensional Roguelite Stress Lattice plus clamped schema sub-axes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct RogueliteStressVector {
     pub row_haystack_size: usize,
@@ -60,10 +60,6 @@ pub struct RogueliteStressVector {
     pub deprecated_decoy_columns: usize,
     pub schema_graph_topology: usize,
     pub fk_chain_depth: usize,
-    pub predicate_clause_arity: usize,
-    pub episode_turn_horizon: usize,
-    pub chitchat_carry_distance: usize,
-    pub operator_review_rounds: usize,
     #[serde(default = "default_cluster_cardinality")]
     pub ambiguity_cluster_cardinality: usize,
 }
@@ -74,7 +70,7 @@ fn default_cluster_cardinality() -> usize {
 }
 
 impl RogueliteStressVector {
-    /// Minimal sweet-spot baseline (`rows=5, swarm=3, cols=6, tables=2, clauses=2, turns=3, candidates=1`).
+    /// Minimal sweet-spot baseline (`rows=5, swarm=3, cols=6, tables=2, candidates=1`).
     pub const fn sweet_spot_baseline() -> Self {
         Self {
             row_haystack_size: 5,
@@ -85,15 +81,11 @@ impl RogueliteStressVector {
             deprecated_decoy_columns: 0,
             schema_graph_topology: 2,
             fk_chain_depth: 1,
-            predicate_clause_arity: 2,
-            episode_turn_horizon: 3,
-            chitchat_carry_distance: 0,
-            operator_review_rounds: 1,
             ambiguity_cluster_cardinality: 1,
         }
     }
 
-    /// Absolute minimum floor across all 7 dimensions.
+    /// Absolute minimum floor across all 5 dimensions.
     pub const fn absolute_minimum() -> Self {
         Self {
             row_haystack_size: 1,
@@ -104,15 +96,11 @@ impl RogueliteStressVector {
             deprecated_decoy_columns: 0,
             schema_graph_topology: 1,
             fk_chain_depth: 1,
-            predicate_clause_arity: 1,
-            episode_turn_horizon: 1,
-            chitchat_carry_distance: 0,
-            operator_review_rounds: 1,
             ambiguity_cluster_cardinality: 1,
         }
     }
 
-    /// Boss-floor apex across all 7 dimensions.
+    /// Boss-floor apex across all 5 dimensions.
     pub const fn boss_floor_apex() -> Self {
         Self {
             row_haystack_size: 1000,
@@ -123,23 +111,17 @@ impl RogueliteStressVector {
             deprecated_decoy_columns: 25,
             schema_graph_topology: 30,
             fk_chain_depth: 8,
-            predicate_clause_arity: 16,
-            episode_turn_horizon: 50,
-            chitchat_carry_distance: 25,
-            operator_review_rounds: 8,
             ambiguity_cluster_cardinality: 6,
         }
     }
 
-    /// Read any of the 7 primary continuous dimensions.
+    /// Read any of the 5 primary continuous dimensions.
     pub const fn get_dimension(&self, dim: RogueliteDimension) -> usize {
         match dim {
             RogueliteDimension::RowHaystackSize => self.row_haystack_size,
             RogueliteDimension::IdentifierSwarmCollision => self.identifier_swarm_collision,
             RogueliteDimension::ColumnWidthArity => self.column_width_arity,
             RogueliteDimension::SchemaGraphTopology => self.schema_graph_topology,
-            RogueliteDimension::PredicateClauseArity => self.predicate_clause_arity,
-            RogueliteDimension::EpisodeTurnHorizon => self.episode_turn_horizon,
             RogueliteDimension::AmbiguityClusterCardinality => self.ambiguity_cluster_cardinality,
         }
     }
@@ -187,24 +169,6 @@ impl RogueliteStressVector {
         next
     }
 
-    #[must_use]
-    pub const fn max_chitchat_carry_distance(&self) -> usize {
-        let cap = self.episode_turn_horizon / 2;
-        if cap > 25 {
-            25
-        } else {
-            cap
-        }
-    }
-
-    #[must_use]
-    pub const fn with_chitchat_carry_distance(&self, raw_value: usize) -> Self {
-        let cap = self.max_chitchat_carry_distance();
-        let mut next = *self;
-        next.chitchat_carry_distance = if raw_value > cap { cap } else { raw_value };
-        next
-    }
-
     /// Return a copy with `dim` updated and clamped to valid bounds.
     pub const fn with_dimension(&self, dim: RogueliteDimension, raw_value: usize) -> Self {
         let clamped = dim.band_spec().clamp(raw_value);
@@ -222,11 +186,6 @@ impl RogueliteStressVector {
                 next.schema_graph_topology = clamped;
                 next = next.with_fk_chain_depth(next.fk_chain_depth);
             }
-            RogueliteDimension::PredicateClauseArity => next.predicate_clause_arity = clamped,
-            RogueliteDimension::EpisodeTurnHorizon => {
-                next.episode_turn_horizon = clamped;
-                next = next.with_chitchat_carry_distance(next.chitchat_carry_distance);
-            }
             RogueliteDimension::AmbiguityClusterCardinality => {
                 next.ambiguity_cluster_cardinality = clamped;
             }
@@ -239,7 +198,7 @@ impl RogueliteStressVector {
         dim.band_spec().classify(self.get_dimension(dim))
     }
 
-    /// Highest [`BiasedScaleBand`] reached across all 7 dimensions.
+    /// Highest [`BiasedScaleBand`] reached across all 5 dimensions.
     pub fn highest_band(&self) -> BiasedScaleBand {
         RogueliteDimension::ALL
             .into_iter()
@@ -270,7 +229,6 @@ impl RogueliteStressVector {
             .all(|d| self.get_dimension(d) >= other.get_dimension(d))
             && self.deprecated_decoy_columns >= other.deprecated_decoy_columns
             && self.fk_chain_depth >= other.fk_chain_depth
-            && self.chitchat_carry_distance >= other.chitchat_carry_distance
     }
 
     /// Componentwise maximum (`join` in the product lattice).
@@ -286,20 +244,11 @@ impl RogueliteStressVector {
         if other.collision_locus > out.collision_locus {
             out.collision_locus = other.collision_locus;
         }
-        out = out
-            .with_deprecated_decoy_columns(
-                self.deprecated_decoy_columns
-                    .max(other.deprecated_decoy_columns),
-            )
-            .with_fk_chain_depth(self.fk_chain_depth.max(other.fk_chain_depth))
-            .with_chitchat_carry_distance(
-                self.chitchat_carry_distance
-                    .max(other.chitchat_carry_distance),
-            );
-        out.operator_review_rounds = out
-            .operator_review_rounds
-            .max(other.operator_review_rounds);
-        out
+        out.with_deprecated_decoy_columns(
+            self.deprecated_decoy_columns
+                .max(other.deprecated_decoy_columns),
+        )
+        .with_fk_chain_depth(self.fk_chain_depth.max(other.fk_chain_depth))
     }
 
     /// Estimate the BPE token footprint required under [`CombatStrategyClass::RawTanking`] vs [`CombatStrategyClass::FinesseSurgical`].
@@ -309,32 +258,21 @@ impl RogueliteStressVector {
                 let table_dump_tokens = self.row_haystack_size * self.column_width_arity * 5;
                 let swarm_tokens = self.identifier_swarm_collision * 7;
                 let schema_tokens = self.schema_graph_topology * self.column_width_arity * 4;
-                let clause_tokens = self.predicate_clause_arity * 18;
-                let turn_tokens = (self.episode_turn_horizon + self.chitchat_carry_distance) * 95;
                 let candidate_tokens =
                     self.ambiguity_cluster_cardinality * self.column_width_arity * 5;
-                table_dump_tokens
-                    + swarm_tokens
-                    + schema_tokens
-                    + clause_tokens
-                    + turn_tokens
-                    + candidate_tokens
+                table_dump_tokens + swarm_tokens + schema_tokens + candidate_tokens + 320
             }
             CombatStrategyClass::FinesseSurgical => {
                 let surgical_row_tokens = 3 * self.column_width_arity * 5;
                 let surgical_swarm_tokens = 24;
                 let surgical_schema_tokens =
                     (self.fk_chain_depth + 1) * self.column_width_arity * 3;
-                let clause_tokens = self.predicate_clause_arity * 12;
-                let turn_tokens =
-                    (self.operator_review_rounds + 3) * 55 + self.chitchat_carry_distance * 15;
                 let candidate_key_tokens = self.ambiguity_cluster_cardinality * 5;
                 surgical_row_tokens
                     + surgical_swarm_tokens
                     + surgical_schema_tokens
-                    + clause_tokens
-                    + turn_tokens
                     + candidate_key_tokens
+                    + 240
             }
         }
     }
@@ -349,7 +287,6 @@ impl RogueliteStressVector {
         let ratio_x100 = (raw_tokens * 100) / finesse_tokens.max(1);
         let deltanet_washout_risk = if raw_tokens > model_effective_bpe_budget
             || (self.row_haystack_size > 60 && self.needle_depth == NeedleDepthBand::Bot90Pct)
-            || self.chitchat_carry_distance >= 8
         {
             DeltaNetWashoutRisk::WashoutUnderTanking
         } else {

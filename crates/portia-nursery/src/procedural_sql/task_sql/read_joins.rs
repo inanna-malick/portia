@@ -1,8 +1,10 @@
-//! Multi-table join & 2-hop read helpers + native 8-language read prompt formatters for [`super::read_select`].
+//! Multi-table join & 2-hop read helpers + compositional 8-language read prompt formatters.
 
 use super::{PromptNouns, TurnSynthCtx};
 use crate::procedural_sql::prompts::{EnglishPromptOpening, ScenarioLanguage};
-use crate::procedural_sql::schema::{qi, sql_ident, sql_str, PrimaryKeyColumns, ProceduralSqlWorld};
+use crate::procedural_sql::schema::{
+    qi, sql_ident, sql_str, PrimaryKeyColumns, ProceduralSqlWorld,
+};
 
 pub(super) fn build_composite_join_mismatch(
     world: &ProceduralSqlWorld,
@@ -41,40 +43,25 @@ pub(super) fn build_composite_join_mismatch(
             qi(&world.metric_col),
         ),
     };
-    let body = match ctx.language() {
-        ScenarioLanguage::English => format!(
-            "Join {} and {} to return {}, {}, and {} where {} differs from {}, sorted by {} ascending.",
-            nouns.primary_tbl, nouns.child_tbl, nouns.pk_cols, nouns.metric, nouns.child_counted, nouns.metric, nouns.child_counted, nouns.child_pk
-        ),
-        ScenarioLanguage::Chinese => format!(
-            "关联 {} 与 {}，返回 {} 不等于 {} 的记录的 {}、{} 与 {}，并按 {} 升序排列。",
-            nouns.primary_tbl, nouns.child_tbl, nouns.metric, nouns.child_counted, nouns.pk_cols, nouns.metric, nouns.child_counted, nouns.child_pk
-        ),
-        ScenarioLanguage::Spanish => format!(
-            "Une {} y {} para devolver {}, {} y {} donde {} sea distinto de {}, ordenado por {} ascendente.",
-            nouns.primary_tbl, nouns.child_tbl, nouns.pk_cols, nouns.metric, nouns.child_counted, nouns.metric, nouns.child_counted, nouns.child_pk
-        ),
-        ScenarioLanguage::Japanese => format!(
-            "{} と {} を結合し、{} と {} が異なる行の {}、{}、{} を {} の昇順で返してください。",
-            nouns.primary_tbl, nouns.child_tbl, nouns.metric, nouns.child_counted, nouns.pk_cols, nouns.metric, nouns.child_counted, nouns.child_pk
-        ),
-        ScenarioLanguage::Russian => format!(
-            "Соедините {} и {}, чтобы вернуть {}, {} и {}, где {} отличается от {}, по возрастанию {}.",
-            nouns.primary_tbl, nouns.child_tbl, nouns.pk_cols, nouns.metric, nouns.child_counted, nouns.metric, nouns.child_counted, nouns.child_pk
-        ),
-        ScenarioLanguage::German => format!(
-            "Verbinden Sie {} und {}, um {}, {} und {} zurückzugeben, wobei {} von {} abweicht, aufsteigend nach {}.",
-            nouns.primary_tbl, nouns.child_tbl, nouns.pk_cols, nouns.metric, nouns.child_counted, nouns.metric, nouns.child_counted, nouns.child_pk
-        ),
-        ScenarioLanguage::French => format!(
-            "Joignez {} et {} pour renvoyer {}, {} et {} lorsque {} diffère de {}, trié par {} croissant.",
-            nouns.primary_tbl, nouns.child_tbl, nouns.pk_cols, nouns.metric, nouns.child_counted, nouns.metric, nouns.child_counted, nouns.child_pk
-        ),
-        ScenarioLanguage::Indonesian => format!(
-            "Gabungkan {} dan {} untuk menampilkan {}, {}, serta {} yang {} berbeda dari {}, diurutkan menurut {} menaik.",
-            nouns.primary_tbl, nouns.child_tbl, nouns.pk_cols, nouns.metric, nouns.child_counted, nouns.metric, nouns.child_counted, nouns.child_pk
-        ),
-    };
+    let (pt, ct, pk, met, ccnt, cpk) = (
+        &nouns.primary_tbl,
+        &nouns.child_tbl,
+        &nouns.pk_cols,
+        &nouns.metric,
+        &nouns.child_counted,
+        &nouns.child_pk,
+    );
+    let body = [
+        format!("Join {pt} and {ct} on the full composite key to return {pk}, {met}, and {ccnt} where {met} differs from {ccnt}, sorted by {cpk} ascending."),
+        format!("按完整复合键关联 {pt} 与 {ct}，返回 {met} 不等于 {ccnt} 的记录的 {pk}、{met} 与 {ccnt}，按 {cpk} 升序排列。"),
+        format!("Une {pt} y {ct} por la clave compuesta completa para devolver {pk}, {met} y {ccnt} donde {met} sea distinto de {ccnt}, ordenado por {cpk} ascendente."),
+        format!("複合キー全体で {pt} と {ct} を結合し、{met} と {ccnt} が異なる行の {pk}、{met}、{ccnt} を {cpk} の昇順で返してください。"),
+        format!("Соедините {pt} и {ct} по полному составному ключу и верните {pk}, {met} и {ccnt}, где {met} отличается от {ccnt}, по возрастанию {cpk}."),
+        format!("Verbinden Sie {pt} und {ct} über den vollständigen zusammengesetzten Schlüssel und geben Sie {pk}, {met} und {ccnt} zurück, wo {met} von {ccnt} abweicht, aufsteigend nach {cpk}."),
+        format!("Joignez {pt} et {ct} sur la clé composite complète pour renvoyer {pk}, {met} et {ccnt} lorsque {met} diffère de {ccnt}, trié par {cpk} croissant."),
+        format!("Gabungkan {pt} dan {ct} pada kunci komposit lengkap untuk menampilkan {pk}, {met}, serta {ccnt} saat {met} berbeda dari {ccnt}, diurutkan menurut {cpk} menaik."),
+    ][ctx.language().index()]
+    .clone();
     (body, sql, None, true, vec![flaw])
 }
 
@@ -88,61 +75,55 @@ pub(super) fn build_three_table_join(
     let mid_q = qi(&st.mid_table);
     let leaf_q = qi(&st.leaf_table);
     let join_pm = world.pk.qualified_join_on(&pt_q, &mid_q);
-    let group_keys = world
+    let p_keys = world
         .pk
         .names()
         .into_iter()
         .map(|k| format!("{pt_q}.{}", qi(k)))
-        .chain(std::iter::once(format!("{pt_q}.{}", qi(&world.handle_col))))
         .collect::<Vec<_>>()
         .join(", ");
+    let hdl_q = format!("{pt_q}.{}", qi(&world.handle_col));
+    // 1:1 SQL <-> prose grain: group per primary record (`{p_keys}, {handle}`) and order
+    // deterministically by `{p_keys} ASC` so shared handles never alias or tie ambiguously!
     let sql = format!(
-        "SELECT {pt_q}.{}, SUM({leaf_q}.{} * {leaf_q}.{}) AS open_total FROM {pt_q} JOIN {mid_q} ON {join_pm} JOIN {leaf_q} ON {leaf_q}.{} = {mid_q}.{} WHERE {mid_q}.{} = {} GROUP BY {group_keys} ORDER BY {pt_q}.{} ASC;",
-        qi(&world.handle_col), qi(&st.leaf_qty_col), qi(&st.leaf_unit_col),
-        qi(&st.leaf_mid_fk_col), qi(&st.mid_pk_col),
-        qi(&st.mid_status_col), sql_str(&st.mid_open_val), qi(&world.handle_col),
+        "SELECT {p_keys}, {hdl_q}, SUM({leaf_q}.{} * {leaf_q}.{}) AS open_total FROM {pt_q} JOIN {mid_q} ON {join_pm} JOIN {leaf_q} ON {leaf_q}.{} = {mid_q}.{} WHERE {mid_q}.{} = {} GROUP BY {p_keys}, {hdl_q} ORDER BY {p_keys} ASC;",
+        qi(&st.leaf_qty_col),
+        qi(&st.leaf_unit_col),
+        qi(&st.leaf_mid_fk_col),
+        qi(&st.mid_pk_col),
+        qi(&st.mid_status_col),
+        sql_str(&st.mid_open_val),
     );
     let flaw = format!(
-        "SELECT {pt_q}.{}, SUM({leaf_q}.{}) AS open_total FROM {pt_q} JOIN {mid_q} ON {join_pm} JOIN {leaf_q} ON {leaf_q}.{} = {mid_q}.{} WHERE {mid_q}.{} = {} GROUP BY {group_keys} ORDER BY {pt_q}.{} ASC;",
-        qi(&world.handle_col), qi(&st.leaf_unit_col),
-        qi(&st.leaf_mid_fk_col), qi(&st.mid_pk_col),
-        qi(&st.mid_status_col), sql_str(&st.mid_open_val), qi(&world.handle_col),
+        "SELECT {p_keys}, {hdl_q}, SUM({leaf_q}.{}) AS open_total FROM {pt_q} JOIN {mid_q} ON {join_pm} JOIN {leaf_q} ON {leaf_q}.{} = {mid_q}.{} WHERE {mid_q}.{} = {} GROUP BY {p_keys}, {hdl_q} ORDER BY {p_keys} ASC;",
+        qi(&st.leaf_unit_col),
+        qi(&st.leaf_mid_fk_col),
+        qi(&st.mid_pk_col),
+        qi(&st.mid_status_col),
+        sql_str(&st.mid_open_val),
     );
     let open_v = &st.mid_open_val;
-    let body = match ctx.language() {
-        ScenarioLanguage::English => format!(
-            "Join {}, {}, and {} to return {} and the sum of ({} * {}) for records where {} = '{open_v}', sorted by {} ascending.",
-            nouns.primary_tbl, nouns.child_tbl, nouns.leaf_tbl, nouns.handle, nouns.leaf_qty, nouns.leaf_unit, nouns.mid_status, nouns.handle
-        ),
-        ScenarioLanguage::Chinese => format!(
-            "关联 {}、{} 与 {}，对 {} = '{open_v}' 的单据按主记录汇总 ({} * {}) 之和并返回 {}，按 {} 升序排列。",
-            nouns.primary_tbl, nouns.child_tbl, nouns.leaf_tbl, nouns.mid_status, nouns.leaf_qty, nouns.leaf_unit, nouns.handle, nouns.handle
-        ),
-        ScenarioLanguage::Spanish => format!(
-            "Une {}, {} y {} para devolver {} y la suma de ({} * {}) donde {} = '{open_v}', ordenado por {} ascendente.",
-            nouns.primary_tbl, nouns.child_tbl, nouns.leaf_tbl, nouns.handle, nouns.leaf_qty, nouns.leaf_unit, nouns.mid_status, nouns.handle
-        ),
-        ScenarioLanguage::Japanese => format!(
-            "{}、{}、{} を結合し、{} = '{open_v}' の行について {} ごとの ({} * {}) の合計を {} の昇順で返してください。",
-            nouns.primary_tbl, nouns.child_tbl, nouns.leaf_tbl, nouns.mid_status, nouns.handle, nouns.leaf_qty, nouns.leaf_unit, nouns.handle
-        ),
-        ScenarioLanguage::Russian => format!(
-            "Соедините {}, {} и {}, чтобы вернуть {} и сумму ({} * {}) при {} = '{open_v}' по возрастанию {}.",
-            nouns.primary_tbl, nouns.child_tbl, nouns.leaf_tbl, nouns.handle, nouns.leaf_qty, nouns.leaf_unit, nouns.mid_status, nouns.handle
-        ),
-        ScenarioLanguage::German => format!(
-            "Verbinden Sie {}, {} und {}, um {} sowie die Summe aus ({} * {}) für {} = '{open_v}' aufsteigend nach {} zurückzugeben.",
-            nouns.primary_tbl, nouns.child_tbl, nouns.leaf_tbl, nouns.handle, nouns.leaf_qty, nouns.leaf_unit, nouns.mid_status, nouns.handle
-        ),
-        ScenarioLanguage::French => format!(
-            "Joignez {}, {} et {} pour renvoyer {} et la somme de ({} * {}) où {} = '{open_v}', trié par {} croissant.",
-            nouns.primary_tbl, nouns.child_tbl, nouns.leaf_tbl, nouns.handle, nouns.leaf_qty, nouns.leaf_unit, nouns.mid_status, nouns.handle
-        ),
-        ScenarioLanguage::Indonesian => format!(
-            "Gabungkan {}, {}, dan {} untuk menampilkan {} serta jumlah ({} * {}) saat {} = '{open_v}', diurutkan menurut {} menaik.",
-            nouns.primary_tbl, nouns.child_tbl, nouns.leaf_tbl, nouns.handle, nouns.leaf_qty, nouns.leaf_unit, nouns.mid_status, nouns.handle
-        ),
-    };
+    let (pt, mt, lt, pk, hdl, lq, lu, ms) = (
+        &nouns.primary_tbl,
+        &nouns.child_tbl,
+        &nouns.leaf_tbl,
+        &nouns.pk_cols,
+        &nouns.handle,
+        &nouns.leaf_qty,
+        &nouns.leaf_unit,
+        &nouns.mid_status,
+    );
+    let body = [
+        format!("Join {pt}, {mt}, and {lt}: per record in {pt}, return {pk}, {hdl}, and the sum of ({lq} * {lu}) across entries where {ms} = '{open_v}', sorted by {pk} ascending."),
+        format!("关联 {pt}、{mt} 与 {lt}：按 {pt} 的每条主记录汇总 {ms} = '{open_v}' 时 ({lq} * {lu}) 之和，返回 {pk}、{hdl} 与该总和，按 {pk} 升序排列。"),
+        format!("Une {pt}, {mt} y {lt}: por cada registro de {pt}, devuelve {pk}, {hdl} y la suma de ({lq} * {lu}) donde {ms} = '{open_v}', ordenado por {pk} ascendente."),
+        format!("{pt}、{mt}、{lt} を結合し、{ms} = '{open_v}' の項目について {pt} のレコードごとに {pk}、{hdl}、および ({lq} * {lu}) の合計を {pk} の昇順で返してください。"),
+        format!("Соедините {pt}, {mt} и {lt}: для каждой записи в {pt} верните {pk}, {hdl} и сумму ({lq} * {lu}) при {ms} = '{open_v}', по возрастанию {pk}."),
+        format!("Verbinden Sie {pt}, {mt} und {lt}: Geben Sie je Datensatz in {pt} {pk}, {hdl} sowie die Summe aus ({lq} * {lu}) für {ms} = '{open_v}' aufsteigend nach {pk} zurück."),
+        format!("Joignez {pt}, {mt} et {lt} : pour chaque enregistrement de {pt}, renvoyez {pk}, {hdl} et la somme de ({lq} * {lu}) où {ms} = '{open_v}', trié par {pk} croissant."),
+        format!("Gabungkan {pt}, {mt}, dan {lt}: untuk setiap catatan di {pt}, tampilkan {pk}, {hdl}, serta jumlah ({lq} * {lu}) saat {ms} = '{open_v}', diurutkan menurut {pk} menaik."),
+    ][ctx.language().index()]
+    .clone();
     (body, sql, None, true, vec![flaw])
 }
 
@@ -168,25 +149,27 @@ pub(super) fn build_left_join_zero_count(
         .map(|k| format!("{pt_q}.{}", qi(k)))
         .collect::<Vec<_>>()
         .join(", ");
+    let hdl_q = format!("{pt_q}.{}", qi(&world.handle_col));
     let sql = format!(
-        "SELECT {pt_q}.{}, COUNT({ct_q}.{}) AS child_count FROM {pt_q} LEFT JOIN {ct_q} ON {join_on} GROUP BY {p_keys}, {pt_q}.{} ORDER BY {pt_q}.{} ASC;",
-        qi(&world.handle_col), qi(child_pk), qi(&world.handle_col), qi(&world.handle_col),
+        "SELECT {p_keys}, {hdl_q}, COUNT({ct_q}.{}) AS child_count FROM {pt_q} LEFT JOIN {ct_q} ON {join_on} GROUP BY {p_keys}, {hdl_q} ORDER BY {p_keys} ASC;",
+        qi(child_pk),
     );
     let flaw = format!(
-        "SELECT {pt_q}.{}, COUNT(*) AS child_count FROM {pt_q} LEFT JOIN {ct_q} ON {join_on} GROUP BY {p_keys}, {pt_q}.{} ORDER BY {pt_q}.{} ASC;",
-        qi(&world.handle_col), qi(&world.handle_col), qi(&world.handle_col),
+        "SELECT {p_keys}, {hdl_q}, COUNT(*) AS child_count FROM {pt_q} LEFT JOIN {ct_q} ON {join_on} GROUP BY {p_keys}, {hdl_q} ORDER BY {p_keys} ASC;",
     );
-    let proj = match ctx.language() {
-        ScenarioLanguage::English => format!("{} and the count of linked rows in {} (including 0 when unreferenced)", nouns.handle, nouns.child_tbl),
-        ScenarioLanguage::Chinese => format!("{} 以及在 {} 中的关联记录数（无关联时计为 0）", nouns.handle, nouns.child_tbl),
-        ScenarioLanguage::Spanish => format!("{} y el conteo de filas asociadas en {} (incluyendo 0 si no tiene)", nouns.handle, nouns.child_tbl),
-        ScenarioLanguage::Japanese => format!("{} と {} 内の関連行数（0 件の親も含む）", nouns.handle, nouns.child_tbl),
-        ScenarioLanguage::Russian => format!("{} и количество связанных строк в {} (включая 0 при отсутствии)", nouns.handle, nouns.child_tbl),
-        ScenarioLanguage::German => format!("{} und die Anzahl verknüpfter Zeilen in {} (einschließlich 0 ohne Treffer)", nouns.handle, nouns.child_tbl),
-        ScenarioLanguage::French => format!("{} et le nombre de lignes liées dans {} (y compris 0 sans enfant)", nouns.handle, nouns.child_tbl),
-        ScenarioLanguage::Indonesian => format!("{} beserta jumlah baris terkait pada {} (termasuk 0 jika kosong)", nouns.handle, nouns.child_tbl),
-    };
-    let ord = sort_asc_phrase(ctx.language(), &nouns.handle);
+    let (pk, hdl, ct) = (&nouns.pk_cols, &nouns.handle, &nouns.child_tbl);
+    let proj = [
+        format!("{pk}, {hdl}, and the count of linked rows in {ct} (including 0 when unreferenced)"),
+        format!("{pk}、{hdl} 以及在 {ct} 中的关联记录数（无关联时计为 0）"),
+        format!("{pk}, {hdl} y el conteo de filas asociadas en {ct} (incluyendo 0 si no tiene)"),
+        format!("{pk}、{hdl}、および {ct} 内の関連行数（0 件の親も含む）"),
+        format!("{pk}, {hdl} и количество связанных строк в {ct} (включая 0 при отсутствии)"),
+        format!("{pk}, {hdl} und die Anzahl verknüpfter Zeilen in {ct} (einschließlich 0 ohne Treffer)"),
+        format!("{pk}, {hdl} et le nombre de lignes liées dans {ct} (y compris 0 sans enfant)"),
+        format!("{pk}, {hdl}, beserta jumlah baris terkait pada {ct} (termasuk 0 jika kosong)"),
+    ][ctx.language().index()]
+    .clone();
+    let ord = sort_asc_phrase(ctx.language(), pk);
     let body = render_localized_read(ctx.language(), en_opening, &nouns.primary_tbl, &proj, None, Some(&ord));
     (body, sql, None, true, vec![flaw])
 }
@@ -203,100 +186,127 @@ pub(super) fn build_left_join_empty_child(
     let join_pm = world.pk.qualified_join_on(&pt_q, &mid_q);
     let sql = format!(
         "SELECT {mid_q}.{}, {pt_q}.{} FROM {mid_q} JOIN {pt_q} ON {join_pm} LEFT JOIN {leaf_q} ON {leaf_q}.{} = {mid_q}.{} WHERE {leaf_q}.{} IS NULL ORDER BY {mid_q}.{} ASC;",
-        qi(&st.mid_pk_col), qi(&world.handle_col),
-        qi(&st.leaf_mid_fk_col), qi(&st.mid_pk_col), qi(&st.leaf_pk_col), qi(&st.mid_pk_col),
+        qi(&st.mid_pk_col),
+        qi(&world.handle_col),
+        qi(&st.leaf_mid_fk_col),
+        qi(&st.mid_pk_col),
+        qi(&st.leaf_pk_col),
+        qi(&st.mid_pk_col),
     );
     let flaw = format!(
         "SELECT {mid_q}.{}, {pt_q}.{} FROM {mid_q} JOIN {pt_q} ON {join_pm} JOIN {leaf_q} ON {leaf_q}.{} = {mid_q}.{} ORDER BY {mid_q}.{} ASC;",
-        qi(&st.mid_pk_col), qi(&world.handle_col),
-        qi(&st.leaf_mid_fk_col), qi(&st.mid_pk_col), qi(&st.mid_pk_col),
+        qi(&st.mid_pk_col),
+        qi(&world.handle_col),
+        qi(&st.leaf_mid_fk_col),
+        qi(&st.mid_pk_col),
+        qi(&st.mid_pk_col),
     );
-    let body = match ctx.language() {
-        ScenarioLanguage::English => format!(
-            "Join {} and {} to return {} and {} for records in {} that have zero child entries in {}, sorted by {} ascending.",
-            nouns.child_tbl, nouns.primary_tbl, nouns.mid_pk, nouns.handle, nouns.child_tbl, nouns.leaf_tbl, nouns.mid_pk
-        ),
-        ScenarioLanguage::Chinese => format!(
-            "关联 {} 与 {}，找出在 {} 中没有任何子条目的单据，返回 {} 与 {}，并按 {} 升序排列。",
-            nouns.child_tbl, nouns.primary_tbl, nouns.leaf_tbl, nouns.mid_pk, nouns.handle, nouns.mid_pk
-        ),
-        ScenarioLanguage::Spanish => format!(
-            "Une {} y {} para devolver {} y {} de los registros en {} sin entradas hijas en {}, ordenado por {} ascendente.",
-            nouns.child_tbl, nouns.primary_tbl, nouns.mid_pk, nouns.handle, nouns.child_tbl, nouns.leaf_tbl, nouns.mid_pk
-        ),
-        ScenarioLanguage::Japanese => format!(
-            "{} と {} を結合し、{} に子明細が 0 件のレコードについて {} と {} を {} の昇順で返してください。",
-            nouns.child_tbl, nouns.primary_tbl, nouns.leaf_tbl, nouns.mid_pk, nouns.handle, nouns.mid_pk
-        ),
-        ScenarioLanguage::Russian => format!(
-            "Соедините {} и {}, чтобы вернуть {} и {} для записей в {}, не имеющих строк в {}, по возрастанию {}.",
-            nouns.child_tbl, nouns.primary_tbl, nouns.mid_pk, nouns.handle, nouns.child_tbl, nouns.leaf_tbl, nouns.mid_pk
-        ),
-        ScenarioLanguage::German => format!(
-            "Verbinden Sie {} und {}, um {} und {} für Einträge in {} ohne Positionen in {} aufsteigend nach {} auszugeben.",
-            nouns.child_tbl, nouns.primary_tbl, nouns.mid_pk, nouns.handle, nouns.child_tbl, nouns.leaf_tbl, nouns.mid_pk
-        ),
-        ScenarioLanguage::French => format!(
-            "Joignez {} et {} pour renvoyer {} et {} des enregistrements de {} sans aucune ligne dans {}, trié par {} croissant.",
-            nouns.child_tbl, nouns.primary_tbl, nouns.mid_pk, nouns.handle, nouns.child_tbl, nouns.leaf_tbl, nouns.mid_pk
-        ),
-        ScenarioLanguage::Indonesian => format!(
-            "Gabungkan {} dan {} untuk menampilkan {} serta {} bagi catatan di {} yang tidak memiliki baris di {}, diurutkan menurut {} menaik.",
-            nouns.child_tbl, nouns.primary_tbl, nouns.mid_pk, nouns.handle, nouns.child_tbl, nouns.leaf_tbl, nouns.mid_pk
-        ),
-    };
+    let (mt, pt, lt, mpk, hdl) = (
+        &nouns.child_tbl,
+        &nouns.primary_tbl,
+        &nouns.leaf_tbl,
+        &nouns.mid_pk,
+        &nouns.handle,
+    );
+    let body = [
+        format!("Join {mt} and {pt} to return {mpk} and {hdl} for records in {mt} that have zero child entries in {lt}, sorted by {mpk} ascending."),
+        format!("关联 {mt} 与 {pt}，找出在 {lt} 中没有任何子条目的记录，返回 {mpk} 与 {hdl}，按 {mpk} 升序排列。"),
+        format!("Une {mt} y {pt} para devolver {mpk} y {hdl} de los registros en {mt} sin entradas hijas en {lt}, ordenado por {mpk} ascendente."),
+        format!("{mt} と {pt} を結合し、{lt} に子項目が 0 件のレコードについて {mpk} と {hdl} を {mpk} の昇順で返してください。"),
+        format!("Соедините {mt} и {pt}, чтобы вернуть {mpk} и {hdl} для записей в {mt}, не имеющих строк в {lt}, по возрастанию {mpk}."),
+        format!("Verbinden Sie {mt} und {pt}, um {mpk} und {hdl} für Einträge in {mt} ohne Positionen in {lt} aufsteigend nach {mpk} auszugeben."),
+        format!("Joignez {mt} et {pt} pour renvoyer {mpk} et {hdl} des enregistrements de {mt} sans aucune ligne dans {lt}, trié par {mpk} croissant."),
+        format!("Gabungkan {mt} dan {pt} untuk menampilkan {mpk} serta {hdl} bagi catatan di {mt} yang tidak memiliki baris di {lt}, diurutkan menurut {mpk} menaik."),
+    ][ctx.language().index()]
+    .clone();
     (body, sql, None, true, vec![flaw])
 }
 
 pub(super) fn pair_list(lang: ScenarioLanguage, a: &str, b: &str) -> String {
-    match lang {
-        ScenarioLanguage::English => format!("{a} and {b}"),
-        ScenarioLanguage::Chinese => format!("{a} 与 {b}"),
-        ScenarioLanguage::Spanish => format!("{a} y {b}"),
-        ScenarioLanguage::Japanese => format!("{a} と {b}"),
-        ScenarioLanguage::Russian => format!("{a} и {b}"),
-        ScenarioLanguage::German => format!("{a} und {b}"),
-        ScenarioLanguage::French => format!("{a} et {b}"),
-        ScenarioLanguage::Indonesian => format!("{a} dan {b}"),
-    }
+    [
+        format!("{a} and {b}"),
+        format!("{a} 与 {b}"),
+        format!("{a} y {b}"),
+        format!("{a} と {b}"),
+        format!("{a} и {b}"),
+        format!("{a} und {b}"),
+        format!("{a} et {b}"),
+        format!("{a} dan {b}"),
+    ][lang.index()]
+    .clone()
 }
 
 pub(super) fn triple_list(lang: ScenarioLanguage, a: &str, b: &str, c: &str) -> String {
-    match lang {
-        ScenarioLanguage::English => format!("{a}, {b}, and {c}"),
-        ScenarioLanguage::Chinese => format!("{a}、{b} 与 {c}"),
-        ScenarioLanguage::Spanish => format!("{a}, {b} y {c}"),
-        ScenarioLanguage::Japanese => format!("{a}、{b}、{c}"),
-        ScenarioLanguage::Russian => format!("{a}, {b} и {c}"),
-        ScenarioLanguage::German => format!("{a}, {b} und {c}"),
-        ScenarioLanguage::French => format!("{a}, {b} et {c}"),
-        ScenarioLanguage::Indonesian => format!("{a}, {b}, serta {c}"),
-    }
+    [
+        format!("{a}, {b}, and {c}"),
+        format!("{a}、{b} 与 {c}"),
+        format!("{a}, {b} y {c}"),
+        format!("{a}、{b}、{c}"),
+        format!("{a}, {b} и {c}"),
+        format!("{a}, {b} und {c}"),
+        format!("{a}, {b} et {c}"),
+        format!("{a}, {b}, serta {c}"),
+    ][lang.index()]
+    .clone()
 }
 
 pub(super) fn sort_asc_phrase(lang: ScenarioLanguage, col: &str) -> String {
-    match lang {
-        ScenarioLanguage::English => format!("sorted by {col} ascending"),
-        ScenarioLanguage::Chinese => format!("按 {col} 升序排列"),
-        ScenarioLanguage::Spanish => format!("ordenado por {col} ascendente"),
-        ScenarioLanguage::Japanese => format!("{col} の昇順で"),
-        ScenarioLanguage::Russian => format!("по возрастанию {col}"),
-        ScenarioLanguage::German => format!("aufsteigend nach {col}"),
-        ScenarioLanguage::French => format!("trié par {col} croissant"),
-        ScenarioLanguage::Indonesian => format!("diurutkan menurut {col} menaik"),
-    }
+    [
+        format!("sorted by {col} ascending"),
+        format!("按 {col} 升序排列"),
+        format!("ordenado por {col} ascendente"),
+        format!("{col} の昇順で"),
+        format!("по возрастанию {col}"),
+        format!("aufsteigend nach {col}"),
+        format!("trié par {col} croissant"),
+        format!("diurutkan menurut {col} menaik"),
+    ][lang.index()]
+    .clone()
 }
 
-pub(super) fn sort_desc_limit_phrase(lang: ScenarioLanguage, col: &str, k: usize) -> String {
-    match lang {
-        ScenarioLanguage::English => format!("sorted by {col} descending, at most {k} rows"),
-        ScenarioLanguage::Chinese => format!("按 {col} 降序排列，最多 {k} 行"),
-        ScenarioLanguage::Spanish => format!("ordenado por {col} descendente, máximo {k} filas"),
-        ScenarioLanguage::Japanese => format!("{col} の降順で最大 {k} 行まで"),
-        ScenarioLanguage::Russian => format!("по убыванию {col}, не более {k} строк"),
-        ScenarioLanguage::German => format!("absteigend nach {col}, höchstens {k} Zeilen"),
-        ScenarioLanguage::French => format!("trié par {col} décroissant, au plus {k} lignes"),
-        ScenarioLanguage::Indonesian => format!("diurutkan menurut {col} menurun, paling banyak {k} baris"),
+pub(super) fn sort_asc_tiebreak_phrase(lang: ScenarioLanguage, col: &str, tie_pk: &str) -> String {
+    [
+        format!("sorted by {col} ascending (breaking ties by {tie_pk} ascending)"),
+        format!("按 {col} 升序排列（并列时按 {tie_pk} 升序）"),
+        format!("ordenado por {col} ascendente (desempatando por {tie_pk} ascendente)"),
+        format!("{col} の昇順（同値時は {tie_pk} の昇順）で"),
+        format!("по возрастанию {col} (при равенстве по возрастанию {tie_pk})"),
+        format!("aufsteigend nach {col} (bei Gleichstand nach {tie_pk} aufsteigend)"),
+        format!("trié par {col} croissant (puis {tie_pk} croissant en cas d'égalité)"),
+        format!("diurutkan menurut {col} menaik (seri diurutkan menurut {tie_pk} menaik)"),
+    ][lang.index()]
+    .clone()
+}
+
+pub(super) fn sort_desc_limit_phrase(
+    lang: ScenarioLanguage,
+    col: &str,
+    tie_pk: Option<&str>,
+    k: usize,
+) -> String {
+    match tie_pk {
+        None => [
+            format!("sorted by {col} descending, at most {k} rows"),
+            format!("按 {col} 降序排列，最多 {k} 行"),
+            format!("ordenado por {col} descendente, máximo {k} filas"),
+            format!("{col} の降順で最大 {k} 行まで"),
+            format!("по убыванию {col}, не более {k} строк"),
+            format!("absteigend nach {col}, höchstens {k} Zeilen"),
+            format!("trié par {col} décroissant, au plus {k} lignes"),
+            format!("diurutkan menurut {col} menurun, paling banyak {k} baris"),
+        ][lang.index()]
+        .clone(),
+        Some(pk) => [
+            format!("sorted by {col} descending (then {pk} ascending), at most {k} rows"),
+            format!("按 {col} 降序排列（并列时按 {pk} 升序），最多 {k} 行"),
+            format!("ordenado por {col} descendente (y {pk} ascendente en empate), máximo {k} filas"),
+            format!("{col} の降順（同値時は {pk} の昇順）で最大 {k} 行まで"),
+            format!("по убыванию {col} (затем {pk} по возрастанию), не более {k} строк"),
+            format!("absteigend nach {col} (dann {pk} aufsteigend), höchstens {k} Zeilen"),
+            format!("trié par {col} décroissant (puis {pk} croissant), au plus {k} lignes"),
+            format!("diurutkan menurut {col} menurun (lalu {pk} menaik), paling banyak {k} baris"),
+        ][lang.index()]
+        .clone(),
     }
 }
 
@@ -320,14 +330,21 @@ pub(super) fn render_localized_read(
                 EnglishPromptOpening::Select => format!("Select {proj} from {tbl}{tail}."),
                 EnglishPromptOpening::List => format!("List {proj} in {tbl}{tail}."),
                 EnglishPromptOpening::ForRows => match (filter, order) {
-                    (Some(f), Some(o)) => format!("For rows matching {f} in {tbl}, return {proj}, {o}."),
+                    (Some(f), Some(o)) => {
+                        format!("For rows matching {f} in {tbl}, return {proj}, {o}.")
+                    }
                     (Some(f), None) => format!("For rows matching {f} in {tbl}, return {proj}."),
                     (None, Some(o)) => format!("For rows in {tbl}, return {proj}, {o}."),
                     (None, None) => format!("For rows in {tbl}, return {proj}."),
                 },
-                EnglishPromptOpening::Return | EnglishPromptOpening::Join | EnglishPromptOpening::Reconcile
-                | EnglishPromptOpening::Update | EnglishPromptOpening::Insert | EnglishPromptOpening::DeleteOrAbstain =>
-                    format!("Return {proj} from {tbl}{tail}."),
+                EnglishPromptOpening::Return
+                | EnglishPromptOpening::Join
+                | EnglishPromptOpening::Reconcile
+                | EnglishPromptOpening::Update
+                | EnglishPromptOpening::Insert
+                | EnglishPromptOpening::DeleteOrAbstain => {
+                    format!("Return {proj} from {tbl}{tail}.")
+                }
             }
         }
         ScenarioLanguage::Chinese => match (filter, order) {
@@ -343,31 +360,47 @@ pub(super) fn render_localized_read(
             (None, None) => format!("Devuelve {proj} de {tbl}."),
         },
         ScenarioLanguage::Japanese => match (filter, order) {
-            (Some(f), Some(o)) => format!("{tbl} のうち {f} を満たす行について、{o} {proj} を返してください。"),
-            (Some(f), None) => format!("{tbl} のうち {f} を満たす行について {proj} を返してください。"),
+            (Some(f), Some(o)) => {
+                format!("{tbl} のうち {f} を満たす行について、{o} {proj} を返してください。")
+            }
+            (Some(f), None) => {
+                format!("{tbl} のうち {f} を満たす行について {proj} を返してください。")
+            }
             (None, Some(o)) => format!("{tbl} から {o} {proj} を返してください。"),
             (None, None) => format!("{tbl} から {proj} を返してください。"),
         },
         ScenarioLanguage::Russian => match (filter, order) {
-            (Some(f), Some(o)) => format!("Из {tbl} выберите строки при условии {f} и верните {proj}, {o}."),
-            (Some(f), None) => format!("Из {tbl} выберите строки при условии {f} и верните {proj}."),
+            (Some(f), Some(o)) => {
+                format!("Из {tbl} выберите строки при условии {f} и верните {proj}, {o}.")
+            }
+            (Some(f), None) => {
+                format!("Из {tbl} выберите строки при условии {f} и верните {proj}.")
+            }
             (None, Some(o)) => format!("Из {tbl} верните {proj}, {o}."),
             (None, None) => format!("Из {tbl} верните {proj}."),
         },
         ScenarioLanguage::German => match (filter, order) {
-            (Some(f), Some(o)) => format!("Geben Sie aus {tbl} für Zeilen mit {f} {proj} zurück, {o}."),
+            (Some(f), Some(o)) => {
+                format!("Geben Sie aus {tbl} für Zeilen mit {f} {proj} zurück, {o}.")
+            }
             (Some(f), None) => format!("Geben Sie aus {tbl} für Zeilen mit {f} {proj} zurück."),
             (None, Some(o)) => format!("Geben Sie aus {tbl} {proj} zurück, {o}."),
             (None, None) => format!("Geben Sie aus {tbl} {proj} zurück."),
         },
         ScenarioLanguage::French => match (filter, order) {
-            (Some(f), Some(o)) => format!("Depuis {tbl}, renvoyez {proj} pour les lignes vérifiant {f}, {o}."),
-            (Some(f), None) => format!("Depuis {tbl}, renvoyez {proj} pour les lignes vérifiant {f}."),
+            (Some(f), Some(o)) => {
+                format!("Depuis {tbl}, renvoyez {proj} pour les lignes vérifiant {f}, {o}.")
+            }
+            (Some(f), None) => {
+                format!("Depuis {tbl}, renvoyez {proj} pour les lignes vérifiant {f}.")
+            }
             (None, Some(o)) => format!("Depuis {tbl}, renvoyez {proj}, {o}."),
             (None, None) => format!("Depuis {tbl}, renvoyez {proj}."),
         },
         ScenarioLanguage::Indonesian => match (filter, order) {
-            (Some(f), Some(o)) => format!("Dari {tbl}, tampilkan {proj} untuk baris dengan {f}, {o}."),
+            (Some(f), Some(o)) => {
+                format!("Dari {tbl}, tampilkan {proj} untuk baris dengan {f}, {o}.")
+            }
             (Some(f), None) => format!("Dari {tbl}, tampilkan {proj} untuk baris dengan {f}."),
             (None, Some(o)) => format!("Dari {tbl}, tampilkan {proj}, {o}."),
             (None, None) => format!("Dari {tbl}, tampilkan {proj}."),

@@ -4,7 +4,7 @@ use crate::roguelite_lattice::*;
 use proptest::strategy::ValueTree;
 
 #[test]
-fn empirical_65_25_10_band_distribution_holds_across_all_7_dimensions() {
+fn empirical_65_25_10_band_distribution_holds_across_all_dimensions() {
     for dim in RogueliteDimension::ALL {
         let spec = dim.band_spec();
         let mut sweet = 0usize;
@@ -109,7 +109,7 @@ fn value_tree_shrinks_boss_floor_vector_to_exact_planted_multi_dimension_thresho
     let fails = |v: RogueliteStressVector| -> bool {
         v.row_haystack_size >= 137
             && v.identifier_swarm_collision >= 42
-            && v.predicate_clause_arity >= 9
+            && v.schema_graph_topology >= 9
     };
     assert!(fails(tree.current()));
 
@@ -123,11 +123,9 @@ fn value_tree_shrinks_boss_floor_vector_to_exact_planted_multi_dimension_thresho
     assert!(fails(shrunk));
     assert_eq!(shrunk.row_haystack_size, 137);
     assert_eq!(shrunk.identifier_swarm_collision, 42);
-    assert_eq!(shrunk.predicate_clause_arity, 9);
+    assert_eq!(shrunk.schema_graph_topology, 9);
     let base = RogueliteStressVector::sweet_spot_baseline();
     assert_eq!(shrunk.column_width_arity, base.column_width_arity);
-    assert_eq!(shrunk.schema_graph_topology, base.schema_graph_topology);
-    assert_eq!(shrunk.episode_turn_horizon, base.episode_turn_horizon);
     assert_eq!(
         shrunk.ambiguity_cluster_cardinality,
         base.ambiguity_cluster_cardinality
@@ -155,15 +153,7 @@ fn cli_dimension_parser_and_combat_strategy_assessment_verify_washout_risk() {
         RogueliteDimension::from_cli_name("tables"),
         Some(RogueliteDimension::SchemaGraphTopology)
     );
-    assert_eq!(
-        RogueliteDimension::from_cli_name("clauses"),
-        Some(RogueliteDimension::PredicateClauseArity)
-    );
-    assert_eq!(
-        RogueliteDimension::from_cli_name("turns"),
-        Some(RogueliteDimension::EpisodeTurnHorizon)
-    );
-    for alias in ["6", "ambiguity", "cluster", "ambiguity_cluster_cardinality"] {
+    for alias in ["4", "6", "ambiguity", "cluster", "ambiguity_cluster_cardinality"] {
         assert_eq!(
             RogueliteDimension::from_cli_name(alias),
             Some(RogueliteDimension::AmbiguityClusterCardinality)
@@ -191,26 +181,6 @@ fn cli_dimension_parser_and_combat_strategy_assessment_verify_washout_risk() {
         GqaCollisionRisk::FinalCharSwarmCollision
     );
     assert!(assessment.raw_tanking_bpe_tokens > assessment.finesse_surgical_bpe_tokens * 20);
-}
-
-#[test]
-fn primary_key_isomorphism_resolves_row_keys_and_surface_labels() {
-    let shifted = PrimaryKeyIsomorphism::ShiftedInteger {
-        base_offset: 8420,
-        stride: 17,
-    };
-    let uuid_iso = PrimaryKeyIsomorphism::SwarmUuidSlugPrimaryKey;
-    let tenant_iso = PrimaryKeyIsomorphism::CompositeTenantKey {
-        tenant_code: "sre-zurich".to_string(),
-        base_offset: 5000,
-    };
-    assert_eq!(shifted.resolve_row_pk(2), 8454);
-    assert!(uuid_iso
-        .format_surface_key(1, "acct-7f3a-07a")
-        .contains("acct-7f3a-07a"));
-    assert!(tenant_iso
-        .format_surface_key(3, "acct-7f3a-07a")
-        .starts_with("sre-zurich:"));
 }
 
 #[test]

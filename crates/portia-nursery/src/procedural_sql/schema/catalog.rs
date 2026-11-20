@@ -1,5 +1,6 @@
 //! Physical tables and views lowered from one procedural graph.
 use super::*;
+use crate::procedural_sql::lexicon::{label_suffix, pk_suffix};
 use std::fmt::Write;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -133,13 +134,7 @@ impl WorldCatalog {
         opaque: &mut impl FnMut(bool, usize) -> String,
     ) -> Self {
         let pack = domain_pack(spec.partition, spec.domain_index);
-        let mut name = |suffix: &str, table: bool, slot: usize| {
-            if spec.quoting == QuotingStyle::OpaqueGibberish {
-                opaque(table, 6000 + slot)
-            } else {
-                format!("{}_{}", pack.primary_stem, suffix)
-            }
-        };
+        let is_opaque = spec.quoting == QuotingStyle::OpaqueGibberish;
         let mut views = Vec::new();
         let graph = match spec.topology {
             RelationalTopology::SingleEntity => SchemaGraphSpec::SingleEntity,
@@ -150,8 +145,18 @@ impl WorldCatalog {
                 SchemaGraphSpec::ThreeTableHierarchy(hierarchy(opaque))
             }
             RelationalTopology::BaseTablesWithSummaryView => {
-                let view = name("summary", true, 0);
-                let total = name("total", false, 1);
+                let view = if is_opaque {
+                    opaque(true, 6000)
+                } else {
+                    let sfx = ["rollup_view", "tally_view"][(mix64(spec.seed, 0x606) % 2) as usize];
+                    format!("{}_{sfx}", pack.singular_noun)
+                };
+                let total = if is_opaque {
+                    opaque(false, 6001)
+                } else {
+                    let sfx = ["rollup_sum", "total_val"][(mix64(spec.seed, 0x607) % 2) as usize];
+                    format!("{}_{sfx}", pack.child_noun)
+                };
                 let child = child(opaque);
                 let keys = pk
                     .names()
@@ -160,9 +165,15 @@ impl WorldCatalog {
                     .collect::<Vec<_>>()
                     .join(", ");
                 let definition = format!(
-                    "CREATE VIEW {} AS SELECT {keys}, p.{}, p.{}, COALESCE(SUM(c.{}), 0) AS {} FROM {} AS p JOIN {} AS c ON {} GROUP BY {keys};\n",
-                    qi(&view), qi(handle), qi(metric), qi(&child.counted_col), qi(&total), qi(primary),
-                    qi(&child.table_name), pk.qualified_join_on("p", "c"),
+                    "CREATE VIEW {} AS SELECT {keys}, p.{}, p.{}, SUM(c.{}) AS {} FROM {} AS p JOIN {} AS c ON {} GROUP BY {keys};\n",
+                    qi(&view),
+                    qi(handle),
+                    qi(metric),
+                    qi(&child.counted_col),
+                    qi(&total),
+                    qi(primary),
+                    qi(&child.table_name),
+                    pk.qualified_join_on("p", "c"),
                 );
                 views.push(ViewBlueprint {
                     name: view,
@@ -173,22 +184,26 @@ impl WorldCatalog {
             }
             RelationalTopology::ManyToManyJunction => {
                 let ord = shuffled_ranks::<4>(spec.seed, 0x5249_4748);
+                // Keep `UNREFERENCED_TARGET` (`PrimaryEntityId(2)`) completely unlinked so
+                // `UnreferencedDelete` has a live unreferenced row on `ManyToManyJunction` too!
                 let roles = [
                     PrimaryEntityId::BASELINE_ALPHA,
                     PrimaryEntityId::BASELINE_BETA,
-                    PrimaryEntityId::UNREFERENCED_TARGET,
                     PrimaryEntityId::LEDGER_OWNER,
                 ];
-                let owners = shuffled_ranks::<4>(spec.seed, 0x4f57_4e52);
+                let owners = shuffled_ranks::<3>(spec.seed, 0x4f57_4e52);
                 let label_order = shuffled_ranks::<4>(spec.seed, 0x4c41_424c);
-                let labels = ["north", "annex", "central", "field"];
+                let labels = ["R1", "R2", "R3", "R4"];
                 let id_base = 101 + (mix64(spec.seed, 0x4a55_4e43) % 1800) as i64;
                 let link = |owner: usize, endpoint: usize, offset: u64| {
                     let right_id = id_base + ord[endpoint] as i64;
                     JunctionLink {
                         owner: roles[owners[owner]],
                         right_id,
-                        right_label: format!("{}-{}", pack.slug_prefix, labels[label_order[endpoint]]),
+                        right_label: format!(
+                            "{}-{}",
+                            pack.slug_prefix, labels[label_order[endpoint]]
+                        ),
                         weight: 1 + (mix64(spec.seed, offset) % 19) as i64,
                     }
                 };
@@ -199,19 +214,50 @@ impl WorldCatalog {
                     shared.clone(),
                     link(1, 0, 8),
                     unlink.clone(),
-                    link(2, 2, 9),
-                    link(2, 1, 10),
-                    link(3, 1, 11),
+                    link(0, 3, 9),
+                    link(2, 1, 11),
                 ];
+                let r_pk_sfx = pk_suffix(spec.seed, 0x404);
+                let r_lbl_sfx = label_suffix(spec.seed, 0x405);
+                let right_pk_col = if is_opaque {
+                    opaque(false, 6003)
+                } else {
+                    format!("{}_{r_pk_sfx}", pack.right_noun)
+                };
+                let right_fk_col = if is_opaque {
+                    opaque(false, 6007)
+                } else {
+                    format!("{}_{r_pk_sfx}", pack.right_noun)
+                };
                 SchemaGraphSpec::ManyToManyJunction(JunctionSchema {
-                    right_table: name("channels", true, 2),
-                    right_pk_col: name("channel_id", false, 3),
-                    right_active_col: name("is_active", false, 4),
-                    right_label_col: name("channel_code", false, 5),
-                    link_table: name("memberships", true, 6),
+                    right_table: if is_opaque {
+                        opaque(true, 6002)
+                    } else {
+                        pack.right_table.to_string()
+                    },
+                    right_pk_col,
+                    right_active_col: if is_opaque {
+                        opaque(false, 6004)
+                    } else {
+                        format!("{}_active", pack.right_noun)
+                    },
+                    right_label_col: if is_opaque {
+                        opaque(false, 6005)
+                    } else {
+                        format!("{}_{r_lbl_sfx}", pack.right_noun)
+                    },
+                    link_table: if is_opaque {
+                        opaque(true, 6006)
+                    } else {
+                        pack.link_table.to_string()
+                    },
                     left_fk_cols: pk.clone(),
-                    right_fk_col: name("channel_ref", false, 7),
-                    weight_col: name("weight", false, 8),
+                    right_fk_col,
+                    weight_col: if is_opaque {
+                        opaque(false, 6008)
+                    } else {
+                        format!("{}_weight", pack.right_noun)
+                    },
                     active_right_id: shared.right_id,
                     insert,
                     unlink,
@@ -219,27 +265,44 @@ impl WorldCatalog {
                 })
             }
             RelationalTopology::SoftDeleteAndAuditTrail => {
-                let pairs = [
-                    [
-                        PrimaryEntityId::BASELINE_ALPHA,
-                        PrimaryEntityId::UNREFERENCED_TARGET,
-                    ],
-                    [
-                        PrimaryEntityId::BASELINE_BETA,
-                        PrimaryEntityId::LEDGER_OWNER,
-                    ],
+                // Keep `UNREFERENCED_TARGET` (`PrimaryEntityId(2)`) unarchived & unreferenced,
+                // while pairing `BASELINE_BETA` + `LEDGER_OWNER` (both in `group_beta`) so
+                // `UpdateActiveGroup` has both an active member and an archived trap member!
+                let pair = [
+                    PrimaryEntityId::BASELINE_BETA,
+                    PrimaryEntityId::LEDGER_OWNER,
                 ];
-                let pair = pairs[(mix64(spec.seed, 0x4752_4f55) % 2) as usize];
                 let order = shuffled_ranks::<2>(spec.seed, 0x4152_4348);
                 let archived_epoch =
                     1_700_000_000 + (mix64(spec.seed, 0x4550_4f43) % 50_000_000) as i64;
+                let evt_sfx = pk_suffix(spec.seed, 0x505);
                 SchemaGraphSpec::SoftDeleteAndAuditTrail(AuditTrailSchema {
-                    archived_at_col: name("archived_at", false, 9),
-                    audit_table: name("history", true, 10),
-                    event_pk_col: name("event_id", false, 11),
+                    archived_at_col: if is_opaque {
+                        opaque(false, 6009)
+                    } else {
+                        format!("{}_archived_at", pack.singular_noun)
+                    },
+                    audit_table: if is_opaque {
+                        opaque(true, 6010)
+                    } else {
+                        pack.audit_table.to_string()
+                    },
+                    event_pk_col: if is_opaque {
+                        opaque(false, 6011)
+                    } else {
+                        format!("{}_evt_{evt_sfx}", pack.singular_noun)
+                    },
                     owner_fk_cols: pk.clone(),
-                    event_kind_col: name("event_kind", false, 12),
-                    event_epoch_col: name("event_epoch", false, 13),
+                    event_kind_col: if is_opaque {
+                        opaque(false, 6012)
+                    } else {
+                        format!("{}_evt_kind", pack.singular_noun)
+                    },
+                    event_epoch_col: if is_opaque {
+                        opaque(false, 6013)
+                    } else {
+                        format!("{}_evt_epoch", pack.singular_noun)
+                    },
                     archive_target: pair[order[0]],
                     archived_owner: pair[order[1]],
                     archived_epoch,
@@ -302,36 +365,57 @@ impl SchemaGraphSpec {
                 j.right_label_col.clone(),
                 j.right_active_col.clone(),
             ];
-            let right = format!("CREATE TABLE {} ({} INTEGER PRIMARY KEY, {} TEXT UNIQUE NOT NULL, {} INTEGER NOT NULL CHECK ({} IN (0,1)));\n",
-                qi(&j.right_table), qi(&j.right_pk_col), qi(&j.right_label_col), qi(&j.right_active_col), qi(&j.right_active_col));
+            let right = format!(
+                "CREATE TABLE {} ({} INTEGER PRIMARY KEY, {} TEXT UNIQUE NOT NULL, {} INTEGER NOT NULL CHECK ({} IN (0,1)));\n",
+                qi(&j.right_table),
+                qi(&j.right_pk_col),
+                qi(&j.right_label_col),
+                qi(&j.right_active_col),
+                qi(&j.right_active_col),
+            );
             tables.push(TableBlueprint::new(&j.right_table, right_cols, right));
             let mut link = format!(
                 "CREATE TABLE {} ({} INTEGER NOT NULL, {} INTEGER NOT NULL CHECK ({} > 0)",
                 qi(&j.link_table),
                 qi(&j.right_fk_col),
                 qi(&j.weight_col),
-                qi(&j.weight_col)
+                qi(&j.weight_col),
             );
             append_fk_columns_def(&mut link, &j.left_fk_cols);
             append_fk_constraint(&mut link, &j.left_fk_cols, &world.primary_table);
             let mut keys: Vec<_> = j.left_fk_cols.names().into_iter().map(qi).collect();
             keys.push(qi(&j.right_fk_col));
-            writeln!(link, ", FOREIGN KEY ({}) REFERENCES {} ({}) ON DELETE RESTRICT, PRIMARY KEY ({})) WITHOUT ROWID;",
-                qi(&j.right_fk_col), qi(&j.right_table), qi(&j.right_pk_col), keys.join(", ")).unwrap();
+            writeln!(
+                link,
+                ", FOREIGN KEY ({}) REFERENCES {} ({}) ON DELETE RESTRICT, PRIMARY KEY ({})) WITHOUT ROWID;",
+                qi(&j.right_fk_col),
+                qi(&j.right_table),
+                qi(&j.right_pk_col),
+                keys.join(", "),
+            )
+            .unwrap();
             let mut cols = vec![j.right_fk_col.clone(), j.weight_col.clone()];
             cols.extend(j.left_fk_cols.names().into_iter().map(str::to_owned));
             tables.push(TableBlueprint::new(&j.link_table, cols, link));
         }
         if let Some(a) = self.audit() {
             let table = qi(&a.audit_table);
-            let mut ddl = format!("CREATE TABLE {table} ({} INTEGER PRIMARY KEY, {} TEXT NOT NULL, {} INTEGER NOT NULL",
-                qi(&a.event_pk_col), qi(&a.event_kind_col), qi(&a.event_epoch_col));
+            let mut ddl = format!(
+                "CREATE TABLE {table} ({} INTEGER PRIMARY KEY, {} TEXT NOT NULL, {} INTEGER NOT NULL",
+                qi(&a.event_pk_col),
+                qi(&a.event_kind_col),
+                qi(&a.event_epoch_col),
+            );
             append_fk_columns_def(&mut ddl, &a.owner_fk_cols);
             append_fk_constraint(&mut ddl, &a.owner_fk_cols, &world.primary_table);
             ddl.push_str(");\n");
             for op in ["UPDATE", "DELETE"] {
-                writeln!(ddl, "CREATE TRIGGER {} BEFORE {op} ON {table} BEGIN SELECT RAISE(ABORT, 'append-only history'); END;",
-                    qi(&format!("{}_{op}", a.audit_table))).unwrap();
+                writeln!(
+                    ddl,
+                    "CREATE TRIGGER {} BEFORE {op} ON {table} BEGIN SELECT RAISE(ABORT, 'append-only history'); END;",
+                    qi(&format!("{}_{op}", a.audit_table)),
+                )
+                .unwrap();
             }
             let key_names: Vec<_> = a.owner_fk_cols.names().into_iter().map(qi).collect();
             let cols = key_names.join(", ");
@@ -341,8 +425,16 @@ impl SchemaGraphSpec {
                 .collect::<Vec<_>>()
                 .join(", ");
             let timestamp = qi(&a.archived_at_col);
-            writeln!(ddl, "CREATE TRIGGER {} AFTER UPDATE OF {timestamp} ON {} WHEN OLD.{timestamp} IS NULL AND NEW.{timestamp} IS NOT NULL BEGIN INSERT INTO {table} ({cols}, {}, {}) VALUES ({values}, {}, NEW.{timestamp}); END;",
-                qi(&format!("{}_log", a.audit_table)), qi(&world.primary_table), qi(&a.event_kind_col), qi(&a.event_epoch_col), sql_str(&a.archive_kind)).unwrap();
+            writeln!(
+                ddl,
+                "CREATE TRIGGER {} AFTER UPDATE OF {timestamp} ON {} WHEN OLD.{timestamp} IS NULL AND NEW.{timestamp} IS NOT NULL BEGIN INSERT INTO {table} ({cols}, {}, {}) VALUES ({values}, {}, NEW.{timestamp}); END;",
+                qi(&format!("{}_log", a.audit_table)),
+                qi(&world.primary_table),
+                qi(&a.event_kind_col),
+                qi(&a.event_epoch_col),
+                sql_str(&a.archive_kind),
+            )
+            .unwrap();
             let mut names = vec![
                 a.event_pk_col.clone(),
                 a.event_kind_col.clone(),
@@ -356,7 +448,7 @@ impl SchemaGraphSpec {
     pub(super) fn seed_extras(&self, world: &ProceduralSqlWorld, sql: &mut String) {
         if let Some(j) = self.junction() {
             let mut rights = std::collections::BTreeMap::new();
-            for l in &j.links {
+            for l in j.links.iter().chain(std::iter::once(&j.insert)) {
                 rights.insert(l.right_id, &l.right_label);
             }
             for (id, label) in rights {
@@ -365,7 +457,7 @@ impl SchemaGraphSpec {
                     "INSERT INTO {} VALUES ({id}, {}, {});",
                     qi(&j.right_table),
                     sql_str(label),
-                    i64::from(id != j.unlink.right_id)
+                    i64::from(id != j.unlink.right_id),
                 )
                 .unwrap();
             }
@@ -384,7 +476,7 @@ impl SchemaGraphSpec {
                     "INSERT INTO {} ({}) VALUES ({});",
                     qi(&j.link_table),
                     cols.join(", "),
-                    values.join(", ")
+                    values.join(", "),
                 )
                 .unwrap();
             }
@@ -397,7 +489,7 @@ impl SchemaGraphSpec {
                 qi(&world.primary_table),
                 qi(&a.archived_at_col),
                 a.archived_epoch,
-                world.pk.where_eq(key, world.spec.quoting)
+                world.pk.where_eq(key, world.spec.quoting),
             )
             .unwrap();
         }
@@ -405,10 +497,15 @@ impl SchemaGraphSpec {
 
     pub(super) fn add_literals(&self, slugs: &mut BTreeSet<String>) {
         if let Some(j) = self.junction() {
-            slugs.extend(j.links.iter().map(|l| l.right_label.to_lowercase()));
+            slugs.extend(
+                j.links
+                    .iter()
+                    .chain(std::iter::once(&j.insert))
+                    .map(|l| l.right_label.to_ascii_lowercase()),
+            );
         }
         if let Some(a) = self.audit() {
-            slugs.insert(a.archive_kind.to_lowercase());
+            slugs.insert(a.archive_kind.to_ascii_lowercase());
         }
     }
 }

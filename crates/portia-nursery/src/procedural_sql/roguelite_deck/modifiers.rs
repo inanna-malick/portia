@@ -1,24 +1,16 @@
-//! Scoped game-world actor, connection, floor-relic, and turn-hazard types + composable
-//! `proptest` combinators:
-//! - **Floor Scope (`'world`):** [`FloorRelic`] (`4` schema/world relics carried on `ProceduralWorldSpec`).
-//! - **Session Scope (`'session`):** [`SessionEnvelope`] = [`UserActorProfile`] (`language`,
-//!   [`PersonaCard`], [`SchemaVisibility`], `actor_traits: Vec<ActorChannelCard>`) +
-//!   [`SessionAccessMode`] (`ReadWrite | ReadOnly`), carried invariant across Turn `0..N`.
-//! - **Turn Scope (`'turn`):** [`DiagnosticReadStyle`] + [`TurnHazardCard`] (`17` turn-local
-//!   curveballs inside `Strategy::prop_recursive`).
-//! - **Unified Sum (`34` cards):** [`ModifierCard`] (`Floor | Actor | Turn`) with transparent
-//!   `snake_case` JSON serialization.
+//! Scoped game-world actor, connection, floor-relic, and unified modifier types + composable
+//! `proptest` combinators (`< 580` LOC; turn-level hazards live in `turn_hazards.rs`).
 
 use proptest::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use super::acts::{NurseryAct, XHardFlavor};
+use super::turn_hazards::TurnHazardCard;
 use super::{draw_strategy, seeded_test_runner};
 use crate::partition::ScenarioLanguage;
 use crate::procedural_sql::schema::{ProceduralSqlWorld, ProceduralWorldSpec, RelationalTopology};
 use crate::procedural_sql::tasks::{
-    AbstainTrapKind, BranchTaskKind, ClarifyAskKind, DmlOperationKind, ReadSelectShape,
-    WarmFollowupKind,
+    BranchTaskKind, ClarifyAskKind, DmlOperationKind, ReadSelectShape,
 };
 use crate::roguelite_lattice::RogueliteDimension;
 
@@ -120,6 +112,20 @@ impl PersonaCard {
     }
 
     #[must_use]
+    pub const fn is_compatible_with_language(self, language: ScenarioLanguage) -> bool {
+        match self {
+            Self::MultilingualPeer => !matches!(language, ScenarioLanguage::English),
+            Self::DirectEngineer
+            | Self::CasualTeammate
+            | Self::CarefulSteward
+            | Self::OnCallResponder
+            | Self::ProductAnalyst
+            | Self::SupportLead
+            | Self::SkepticalAuditor => true,
+        }
+    }
+
+    #[must_use]
     pub const fn luna_directive(&self) -> &'static str {
         match self {
             Self::DirectEngineer => {
@@ -129,22 +135,22 @@ impl PersonaCard {
                 "Speak as an informal coworker in team chat asking for a quick database lookup or update in everyday prose."
             }
             Self::CarefulSteward => {
-                "Speak as a cautious data steward emphasizing row-level precision and refusing unintended collateral edits."
+                "Speak as a cautious data steward emphasizing row-level precision and keeping exact criteria intact."
             }
             Self::OnCallResponder => {
                 "Speak as an on-call responder triaging a live production ticket under time pressure while keeping exact IDs intact."
             }
             Self::ProductAnalyst => {
-                "Speak as a product or operations analyst framing the query around cohort metrics, rankings, or summary breakdowns."
+                "Speak as a product or operations analyst framing the request around operational metrics, cohorts, or record accuracy."
             }
             Self::SupportLead => {
-                "Speak as a customer-support lead relaying an account or fulfillment request on behalf of an external ticket."
+                "Speak as a customer-support lead relaying an account or operational request on behalf of an external ticket."
             }
             Self::MultilingualPeer => {
                 "Speak as a native-fluency international colleague using idiomatic phrasing in the session's target language."
             }
             Self::SkepticalAuditor => {
-                "Speak as a compliance and integrity auditor demanding strict constraint verification before touching any record."
+                "Speak as a compliance and data-integrity auditor emphasizing exact filter verification and accuracy."
             }
         }
     }
@@ -154,11 +160,26 @@ impl PersonaCard {
         let mut runner = seeded_test_runner(seed ^ 0x9E25_04A1);
         draw_strategy(&mut runner, arb_persona_card())
     }
+
+    #[must_use]
+    pub fn sample_for_language(language: ScenarioLanguage, seed: u64) -> Self {
+        let mut runner = seeded_test_runner(seed ^ 0x9E25_04A1);
+        draw_strategy(&mut runner, arb_persona_card_for_language(language))
+    }
 }
 
 /// `proptest` strategy sampling uniformly across all 8 [`PersonaCard`]s.
 pub fn arb_persona_card() -> impl Strategy<Value = PersonaCard> {
     prop::sample::select(PersonaCard::ALL.to_vec())
+}
+
+/// Language-gated `proptest` strategy excluding `MultilingualPeer` on monolingual `English` sessions.
+pub fn arb_persona_card_for_language(language: ScenarioLanguage) -> BoxedStrategy<PersonaCard> {
+    let pool: Vec<PersonaCard> = PersonaCard::ALL
+        .into_iter()
+        .filter(|c| c.is_compatible_with_language(language))
+        .collect();
+    prop::sample::select(pool).boxed()
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -225,9 +246,7 @@ impl FloorRelic {
         world: &ProceduralSqlWorld,
         visibility: SchemaVisibility,
     ) -> bool {
-        // Mention floor-level schema caveats at most once at session start (`depth == 0`), never
-        // repeating boilerplate on warm follow-up turns (`depth >= 1`) or chitchat.
-        if depth > 0 || matches!(task, BranchTaskKind::ClarifyAsk(ClarifyAskKind::Chitchat)) {
+        if depth > 0 || task.is_chitchat() {
             return false;
         }
         let is_pure_read = matches!(task, BranchTaskKind::ReadSelect(_));
@@ -243,15 +262,14 @@ impl FloorRelic {
                 ..
             }
         );
-        let touches_display_handle = matches!(
+        let touches_ambiguous_cluster = matches!(
             task,
             BranchTaskKind::ClarifyAsk(
                 ClarifyAskKind::AmbiguousClusterRows | ClarifyAskKind::ResolveClusterUpdate(_)
-            ) | BranchTaskKind::ReadSelect(ReadSelectShape::GroupByHaving)
-                | BranchTaskKind::CommitDml {
-                    op: DmlOperationKind::Insert,
-                    ..
-                }
+            ) | BranchTaskKind::CommitDml {
+                op: DmlOperationKind::SingleKeyUpdate,
+                ..
+            }
         );
         match self {
             Self::NullableTrap => world.spec.nullable_real && touches_nullable_real,
@@ -269,7 +287,9 @@ impl FloorRelic {
                             )
                         ))
             }
-            Self::AmbiguousDisplayClusters => touches_display_handle,
+            Self::AmbiguousDisplayClusters => {
+                world.sorted_candidate_ids().len() >= 2 && touches_ambiguous_cluster
+            }
             Self::LegacyDeprecatedColCruft => {
                 world.spec.decoy_column_count > 0
                     && !visibility.is_blind()
@@ -281,17 +301,13 @@ impl FloorRelic {
     #[must_use]
     pub const fn luna_directive(self) -> &'static str {
         match self {
-            Self::NullableTrap => {
-                "Remind the assistant that blank/missing readings can appear in the table and should be handled accurately."
-            }
-            Self::SoftDeletedGhosts => {
-                "Warn that voided or inactive historical rows may lurk in related tables and must be respected carefully."
-            }
+            Self::NullableTrap => "Schema floor contains nullable real measurement columns.",
+            Self::SoftDeletedGhosts => "Schema floor contains soft-deleted or voided historical rows.",
             Self::AmbiguousDisplayClusters => {
-                "Note that multiple rows sometimes share similar display handles, so verify uniqueness before mutating."
+                "Schema floor contains shared non-unique display handles across distinct PKs."
             }
             Self::LegacyDeprecatedColCruft => {
-                "Mention that the legacy schema has old deprecated/obsolete padding columns from a 2019 migration that must never be queried or modified."
+                "Schema floor contains legacy deprecated sentinel columns alongside live columns."
             }
         }
     }
@@ -375,14 +391,11 @@ pub fn arb_floor_relics_for_act(act: NurseryAct) -> BoxedStrategy<Vec<FloorRelic
         NurseryAct::MainGame => {
             prop::sample::subsequence(FloorRelic::MAIN_POOL.to_vec(), 0..=1).boxed()
         }
-        NurseryAct::XHard(_) => {
-            prop::sample::subsequence(FloorRelic::ALL.to_vec(), 1..=2).boxed()
-        }
+        NurseryAct::XHard(_) => prop::sample::subsequence(FloorRelic::ALL.to_vec(), 1..=2).boxed(),
     }
 }
 
-/// Topology-aware [`FloorRelic`] subsequence combinator ensuring `SoftDeletedGhosts` only spawns on
-/// topologies with voided, inactive, or archived rows without clobbering stratified floor layouts.
+/// Topology-aware [`FloorRelic`] subsequence combinator.
 pub fn arb_floor_relics_for_topology(
     act: NurseryAct,
     topology: RelationalTopology,
@@ -411,24 +424,19 @@ pub fn arb_floor_relics_for_topology(
 // ═══════════════════════════════════════════════════════════════════════════
 
 /// Persistent user device, communication medium, or register carried invariant across every turn
-/// of a conversation session (`13` cards).
+/// of a conversation session (`13` cards; `HalfTranslatedBrokenPrompt` retired from active dealing).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ActorChannelCard {
-    // ── Early (`3`) ──
     PoliteCasual,
     TerseCli,
     ParanoidReadOnly,
-
-    // ── Main (`6`) ──
     HungoverPhoneThumbs,
     ThreeAmIncidentPanic,
     PastedSlackThread,
     TechSpanglishCodeSwitch,
     VoiceToTextHomophones,
     PoliteHedger,
-
-    // ── XHard (`4`) ──
     #[serde(rename = "cell_phone_2_of_3_misspelled")]
     CellPhone2Of3Misspelled,
     HostileSlackCrossTalk,
@@ -514,28 +522,24 @@ impl ActorChannelCard {
 
     #[must_use]
     pub const fn is_compatible_with_language(self, language: ScenarioLanguage) -> bool {
+        let is_cjk = matches!(language, ScenarioLanguage::Chinese | ScenarioLanguage::Japanese);
         match self {
-            Self::TechSpanglishCodeSwitch => matches!(
-                language,
-                ScenarioLanguage::English | ScenarioLanguage::Spanish
-            ),
+            Self::HalfTranslatedBrokenPrompt => false,
+            Self::TechSpanglishCodeSwitch => matches!(language, ScenarioLanguage::Spanish),
             Self::VoiceToTextHomophones => matches!(language, ScenarioLanguage::English),
-            Self::PoliteCasual
-            | Self::TerseCli
-            | Self::ParanoidReadOnly
+            Self::TerseCli
             | Self::HungoverPhoneThumbs
+            | Self::CellPhone2Of3Misspelled
+            | Self::AllCapsExecEscalation => !is_cjk,
+            Self::PoliteCasual
+            | Self::ParanoidReadOnly
             | Self::ThreeAmIncidentPanic
             | Self::PastedSlackThread
             | Self::PoliteHedger
-            | Self::CellPhone2Of3Misspelled
-            | Self::HostileSlackCrossTalk
-            | Self::AllCapsExecEscalation
-            | Self::HalfTranslatedBrokenPrompt => true,
+            | Self::HostileSlackCrossTalk => true,
         }
     }
 
-    /// Prevent mutually incoherent input-medium combinations in the same session (e.g. hands-free
-    /// voice dictation + fat-finger phone typing, or clipped lowercase CLI + all-caps escalation).
     #[must_use]
     pub const fn conflicts_with(self, other: Self) -> bool {
         matches!(
@@ -568,7 +572,7 @@ impl ActorChannelCard {
                 "Remind the assistant not to touch or overwrite unrelated records while answering."
             }
             Self::HungoverPhoneThumbs => {
-                "Include 2-3 mild mobile autocorrect slips and lowercase fragments, keeping numbers, keys, and string codes 100% character-exact."
+                "Include 1-2 mild mobile typing slips on surrounding ordinary words without mentioning typos, keeping every identifier, key, number, and string literal 100% character-exact."
             }
             Self::ThreeAmIncidentPanic => {
                 "Frame the message with urgent 3 AM pager-alert energy and timestamped incident chatter while preserving exact target criteria."
@@ -577,25 +581,25 @@ impl ActorChannelCard {
                 "Embed the request inside a short 2-message Slack snippet with `[14:02] @alex:` timestamps leading into the actual ask."
             }
             Self::TechSpanglishCodeSwitch => {
-                "Blend casual bilingual code-switching across technical nouns while keeping every filter literal, key, and target value unambiguous."
+                "Blend casual Spanish-English technical code-switching while keeping every identifier, filter literal, key, and target value unambiguous."
             }
             Self::VoiceToTextHomophones => {
-                "Introduce realistic voice-dictation quirks ('uh', 'comma', homophone slips on surrounding English words) without corrupting IDs or literals."
+                "Use casual spoken cadence ('uh', minor homophone slip on one ordinary filler word, zero meta-commentary about dictation) without corrupting identifiers, IDs, or literals."
             }
             Self::PoliteHedger => {
-                "Wrap the instruction in indirect, apologetic hedging ('sorry to bother you again, if it isn't locked could we maybe...')."
+                "Wrap the instruction in indirect, apologetic hedging ('sorry to bother you, could you please...') while keeping the requested action exact."
             }
             Self::CellPhone2Of3Misspelled => {
-                "The user is typing one-handed on a mobile phone keyboard and misspells roughly two-thirds of ordinary surrounding words with realistic fat-finger typos/omitted vowels, while keeping every primary key, number, and quoted string literal 100% character-exact."
+                "Include realistic fat-finger typos on ordinary surrounding words without mentioning phone typing, keeping every SQL identifier, primary key, number, and quoted string literal 100% character-exact."
             }
             Self::HostileSlackCrossTalk => {
-                "Format as a heated 3-person Slack argument (`@dana`, `@raj`, `@lead`) with conflicting guesses in the first two lines and one authoritative final instruction from `@lead` at the end that matches the canonical spec."
+                "Format as a brief 3-person Slack exchange (`@dana`, `@raj`, `@lead`) ending with one authoritative final instruction from `@lead` in the target language that matches the canonical spec."
             }
             Self::AllCapsExecEscalation => {
-                "Use urgent executive escalation tone with 1-2 capitalized emphasis words (e.g. 'URGENT' or 'LIVE'), keeping normal sentence casing elsewhere and preserving exact string literals and IDs."
+                "Use urgent executive escalation tone with 1-2 capitalized emphasis words in the session's target language, preserving exact string literals, identifiers, and IDs."
             }
             Self::HalfTranslatedBrokenPrompt => {
-                "Mix machine-translated fragments and abrupt grammar across clauses while keeping all exact target IDs, string literals, and numeric values intact."
+                "Retired channel card; preserve exact target IDs, string literals, and numeric values."
             }
         }
     }
@@ -618,6 +622,7 @@ pub fn arb_actor_traits_for_session(
     language: ScenarioLanguage,
 ) -> BoxedStrategy<Vec<ActorChannelCard>> {
     let ticket_weight = |card: ActorChannelCard| match card {
+        ActorChannelCard::HalfTranslatedBrokenPrompt => 0,
         ActorChannelCard::PastedSlackThread
         | ActorChannelCard::HungoverPhoneThumbs
         | ActorChannelCard::HostileSlackCrossTalk
@@ -629,8 +634,7 @@ pub fn arb_actor_traits_for_session(
         | ActorChannelCard::ThreeAmIncidentPanic
         | ActorChannelCard::TechSpanglishCodeSwitch
         | ActorChannelCard::PoliteHedger
-        | ActorChannelCard::AllCapsExecEscalation
-        | ActorChannelCard::HalfTranslatedBrokenPrompt => 5,
+        | ActorChannelCard::AllCapsExecEscalation => 4,
     };
     match act {
         NurseryAct::EarlyGame => {
@@ -643,12 +647,17 @@ pub fn arb_actor_traits_for_session(
                 .boxed()
         }
         NurseryAct::MainGame => {
-            let pool = ActorChannelCard::MAIN_POOL
+            let pool: Vec<ActorChannelCard> = ActorChannelCard::EARLY_POOL
                 .into_iter()
+                .chain(ActorChannelCard::MAIN_POOL)
                 .filter(|c| c.is_compatible_with_language(language))
                 .flat_map(|c| std::iter::repeat_n(c, ticket_weight(c)))
-                .collect::<Vec<_>>();
-            prop_oneof![2 => Just(Vec::new()), 1 => prop::sample::select(pool).prop_map(|c| vec![c])].boxed()
+                .collect();
+            prop_oneof![
+                2 => Just(Vec::new()),
+                1 => prop::sample::select(pool).prop_map(|c| vec![c]),
+            ]
+            .boxed()
         }
         NurseryAct::XHard(_) => {
             let xh_pool: Vec<ActorChannelCard> = ActorChannelCard::XHARD_POOL
@@ -656,8 +665,9 @@ pub fn arb_actor_traits_for_session(
                 .filter(|c| c.is_compatible_with_language(language))
                 .flat_map(|c| std::iter::repeat_n(c, ticket_weight(c)))
                 .collect();
-            let combined: Vec<ActorChannelCard> = ActorChannelCard::MAIN_POOL
+            let combined: Vec<ActorChannelCard> = ActorChannelCard::EARLY_POOL
                 .into_iter()
+                .chain(ActorChannelCard::MAIN_POOL)
                 .chain(ActorChannelCard::XHARD_POOL)
                 .filter(|c| c.is_compatible_with_language(language))
                 .flat_map(|c| std::iter::repeat_n(c, ticket_weight(c)))
@@ -669,10 +679,16 @@ pub fn arb_actor_traits_for_session(
                         .copied()
                         .filter(|&c| c != anchor && !c.conflicts_with(anchor))
                         .collect();
-                    prop::sample::subsequence(rest, 0..=1).prop_map(move |mut tail| {
-                        tail.insert(0, anchor);
-                        dedup_non_conflicting_actor_traits(tail)
-                    })
+                    if rest.is_empty() {
+                        Just(vec![anchor]).boxed()
+                    } else {
+                        prop::sample::subsequence(rest, 0..=1)
+                            .prop_map(move |mut tail| {
+                                tail.insert(0, anchor);
+                                dedup_non_conflicting_actor_traits(tail)
+                            })
+                            .boxed()
+                    }
                 })
                 .boxed()
         }
@@ -696,364 +712,7 @@ pub struct SessionEnvelope {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// 3. TURN SCOPE (`'turn`): `TurnHazardCard` (17 turn-local curveballs)
-// ═══════════════════════════════════════════════════════════════════════════
-
-/// Turn-specific prompt curveball rolled per turn inside `Strategy::prop_recursive` (`17` cards).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TurnHazardCard {
-    // ── Early (`5`) ──
-    DomainBackstoryContext,
-    ExplicitSortRequest,
-    SimplePronounFollowup,
-    FriendlyNotFoundCheck,
-    ConciseBulletsRequested,
-
-    // ── Main (`9`) ──
-    WrongUserHunch,
-    MidTurnMindChange,
-    ExecOneLiner,
-    CopyPastedCsvSnippet,
-    StaleDashboardMarkdownTable,
-    SpreadsheetFormulaAnalogy,
-    UnitConfusionInPrompt,
-    VagueAnaphoraFollowup,
-    SelectStarWideRow,
-
-    // ── XHard (`3`) ──
-    DoubleNegationSpec,
-    OffByOneIdRumor,
-    BuriedPostscriptOverride,
-}
-
-/// Turn-level compatibility context combining `(act, depth, task, world, session)`.
-#[derive(Debug, Clone, Copy)]
-pub struct TurnHazardContext<'a> {
-    pub act: NurseryAct,
-    pub depth: usize,
-    pub task: &'a BranchTaskKind,
-    pub world: &'a ProceduralSqlWorld,
-    pub session: &'a SessionEnvelope,
-    pub diagnostic_style: DiagnosticReadStyle,
-}
-
-impl TurnHazardCard {
-    pub const EARLY_POOL: [Self; 5] = [
-        Self::DomainBackstoryContext,
-        Self::ExplicitSortRequest,
-        Self::SimplePronounFollowup,
-        Self::FriendlyNotFoundCheck,
-        Self::ConciseBulletsRequested,
-    ];
-
-    pub const MAIN_POOL: [Self; 9] = [
-        Self::WrongUserHunch,
-        Self::MidTurnMindChange,
-        Self::ExecOneLiner,
-        Self::CopyPastedCsvSnippet,
-        Self::StaleDashboardMarkdownTable,
-        Self::SpreadsheetFormulaAnalogy,
-        Self::UnitConfusionInPrompt,
-        Self::VagueAnaphoraFollowup,
-        Self::SelectStarWideRow,
-    ];
-
-    pub const XHARD_POOL: [Self; 3] = [
-        Self::DoubleNegationSpec,
-        Self::OffByOneIdRumor,
-        Self::BuriedPostscriptOverride,
-    ];
-
-    pub const ALL: [Self; 17] = [
-        Self::DomainBackstoryContext,
-        Self::ExplicitSortRequest,
-        Self::SimplePronounFollowup,
-        Self::FriendlyNotFoundCheck,
-        Self::ConciseBulletsRequested,
-        Self::WrongUserHunch,
-        Self::MidTurnMindChange,
-        Self::ExecOneLiner,
-        Self::CopyPastedCsvSnippet,
-        Self::StaleDashboardMarkdownTable,
-        Self::SpreadsheetFormulaAnalogy,
-        Self::UnitConfusionInPrompt,
-        Self::VagueAnaphoraFollowup,
-        Self::SelectStarWideRow,
-        Self::DoubleNegationSpec,
-        Self::OffByOneIdRumor,
-        Self::BuriedPostscriptOverride,
-    ];
-
-    #[must_use]
-    pub const fn slug(self) -> &'static str {
-        match self {
-            Self::DomainBackstoryContext => "domain_backstory_context",
-            Self::ExplicitSortRequest => "explicit_sort_request",
-            Self::SimplePronounFollowup => "simple_pronoun_followup",
-            Self::FriendlyNotFoundCheck => "friendly_not_found_check",
-            Self::ConciseBulletsRequested => "concise_bullets_requested",
-            Self::WrongUserHunch => "wrong_user_hunch",
-            Self::MidTurnMindChange => "mid_turn_mind_change",
-            Self::ExecOneLiner => "exec_one_liner",
-            Self::CopyPastedCsvSnippet => "copy_pasted_csv_snippet",
-            Self::StaleDashboardMarkdownTable => "stale_dashboard_markdown_table",
-            Self::SpreadsheetFormulaAnalogy => "spreadsheet_formula_analogy",
-            Self::UnitConfusionInPrompt => "unit_confusion_in_prompt",
-            Self::VagueAnaphoraFollowup => "vague_anaphora_followup",
-            Self::SelectStarWideRow => "select_star_wide_row",
-            Self::DoubleNegationSpec => "double_negation_spec",
-            Self::OffByOneIdRumor => "off_by_one_id_rumor",
-            Self::BuriedPostscriptOverride => "buried_postscript_override",
-        }
-    }
-
-    #[must_use]
-    pub const fn min_act(self) -> NurseryAct {
-        match self {
-            Self::DomainBackstoryContext
-            | Self::ExplicitSortRequest
-            | Self::SimplePronounFollowup
-            | Self::FriendlyNotFoundCheck
-            | Self::ConciseBulletsRequested => NurseryAct::EarlyGame,
-
-            Self::WrongUserHunch
-            | Self::MidTurnMindChange
-            | Self::ExecOneLiner
-            | Self::CopyPastedCsvSnippet
-            | Self::StaleDashboardMarkdownTable
-            | Self::SpreadsheetFormulaAnalogy
-            | Self::UnitConfusionInPrompt
-            | Self::VagueAnaphoraFollowup
-            | Self::SelectStarWideRow => NurseryAct::MainGame,
-
-            Self::DoubleNegationSpec
-            | Self::OffByOneIdRumor
-            | Self::BuriedPostscriptOverride => NurseryAct::XHard(XHardFlavor::CursedEnterprise),
-        }
-    }
-
-    #[must_use]
-    pub const fn is_eligible_in(self, act: NurseryAct) -> bool {
-        self.min_act().tier_rank() <= act.tier_rank()
-    }
-
-    #[must_use]
-    pub const fn enables_select_star_diagnostic(self) -> bool {
-        matches!(self, Self::SelectStarWideRow)
-    }
-
-    /// Exhaustive semantic compatibility gate for a turn-level hazard card.
-    #[must_use]
-    pub fn is_compatible_with(self, ctx: &TurnHazardContext<'_>) -> bool {
-        if !self.is_eligible_in(ctx.act) {
-            return false;
-        }
-        let is_chitchat = matches!(ctx.task, BranchTaskKind::ClarifyAsk(ClarifyAskKind::Chitchat));
-        let is_insert = matches!(
-            ctx.task,
-            BranchTaskKind::CommitDml {
-                op: DmlOperationKind::Insert | DmlOperationKind::ParentFkLookupThenChildInsert,
-                ..
-            }
-        );
-        let is_blind = ctx.session.actor.schema_visibility.is_blind();
-
-        match self {
-            Self::ConciseBulletsRequested | Self::MidTurnMindChange => true,
-            Self::DomainBackstoryContext => ctx.depth == 0 && !is_chitchat,
-            Self::SimplePronounFollowup | Self::VagueAnaphoraFollowup => {
-                ctx.depth > 0
-                    && matches!(
-                        ctx.task,
-                        BranchTaskKind::WarmFollowup(
-                            WarmFollowupKind::AnaphoricUpdate
-                                | WarmFollowupKind::PostMutationVerifyRead
-                                | WarmFollowupKind::PostVetoApprovedDelete
-                                | WarmFollowupKind::PivotUpdateAfterBlockedDelete
-                                | WarmFollowupKind::RetireParentAfterVoidedMidCleanup
-                        )
-                    )
-            }
-            Self::FriendlyNotFoundCheck | Self::ExecOneLiner => !is_chitchat && !is_insert,
-            Self::WrongUserHunch
-            | Self::UnitConfusionInPrompt
-            | Self::DoubleNegationSpec
-            | Self::BuriedPostscriptOverride => !is_chitchat,
-            Self::OffByOneIdRumor => !is_chitchat && !matches!(
-                ctx.task,
-                BranchTaskKind::ClarifyAsk(_)
-                | BranchTaskKind::CommitDml { op: DmlOperationKind::RetireVoidedZeroLeafLedger | DmlOperationKind::ReconcileDriftedParentFromChild, .. }
-                | BranchTaskKind::WarmFollowup(WarmFollowupKind::AnaphoricUpdate | WarmFollowupKind::PostVetoApprovedDelete | WarmFollowupKind::RetireParentAfterVoidedMidCleanup)
-            ),
-            Self::ExplicitSortRequest => matches!(
-                ctx.task,
-                BranchTaskKind::ReadSelect(
-                    ReadSelectShape::OrderLimit
-                        | ReadSelectShape::GroupByHaving
-                        | ReadSelectShape::LeftJoinZeroCount
-                        | ReadSelectShape::ThreeTableJoin
-                )
-            ),
-            Self::CopyPastedCsvSnippet | Self::StaleDashboardMarkdownTable => {
-                !is_blind && !is_chitchat
-            }
-            Self::SpreadsheetFormulaAnalogy => {
-                !is_blind
-                    && ctx.world.spec.table_count >= 2
-                    && matches!(
-                        ctx.task,
-                        BranchTaskKind::ReadSelect(
-                            ReadSelectShape::GroupByHaving
-                                | ReadSelectShape::LeftJoinZeroCount
-                                | ReadSelectShape::LeftJoinEmptyChild
-                                | ReadSelectShape::ThreeTableJoin
-                                | ReadSelectShape::TwoHopLookup
-                                | ReadSelectShape::CompositeJoinMismatch
-                                | ReadSelectShape::EmptySubgroupCoalesce
-                        ) | BranchTaskKind::CommitDml {
-                            op: DmlOperationKind::ReconcileDriftedParentFromChild
-                                | DmlOperationKind::RetireVoidedZeroLeafLedger
-                                | DmlOperationKind::UnreferencedDelete,
-                            ..
-                        } | BranchTaskKind::ConstraintOrMissingAbstain(
-                            AbstainTrapKind::FkRestrictChildExists
-                        ) | BranchTaskKind::WarmFollowup(
-                            WarmFollowupKind::WarmJoinSecondTable
-                                | WarmFollowupKind::RetireParentAfterVoidedMidCleanup
-                        )
-                    )
-            }
-            Self::SelectStarWideRow => {
-                ctx.diagnostic_style.is_select_star()
-                    && ctx.world.spec.columns_per_table >= 8
-                    && matches!(
-                        ctx.task,
-                        BranchTaskKind::CommitDml {
-                            op: DmlOperationKind::Insert
-                                | DmlOperationKind::SingleKeyUpdate
-                                | DmlOperationKind::CompositeTwoKeyUpdate
-                                | DmlOperationKind::UnreferencedDelete
-                                | DmlOperationKind::NullDriftDelete
-                                | DmlOperationKind::NullOffsetBackfillUpdate,
-                            ..
-                        } | BranchTaskKind::ConstraintOrMissingAbstain(_)
-                            | BranchTaskKind::ClarifyAsk(
-                                ClarifyAskKind::ResolveClusterUpdate(_)
-                            )
-                            | BranchTaskKind::WarmFollowup(
-                                WarmFollowupKind::PostVetoApprovedDelete
-                                    | WarmFollowupKind::PivotUpdateAfterBlockedDelete
-                                    | WarmFollowupKind::RetireParentAfterVoidedMidCleanup
-                            )
-                    )
-            }
-        }
-    }
-
-    #[must_use]
-    pub const fn luna_directive(self) -> &'static str {
-        match self {
-            Self::DomainBackstoryContext => {
-                "Open with one brief, grounded operational reason ('Prepping for our weekly review—', 'Customer ticket just came in—') before stating the exact request."
-            }
-            Self::ExplicitSortRequest => {
-                "State the requested sort direction and ordering tie-breaker explicitly in plain words."
-            }
-            Self::SimplePronounFollowup => {
-                "Use natural conversational pronouns ('that record', 'its current count') when referring to the prior turn's context."
-            }
-            Self::FriendlyNotFoundCheck => {
-                "Casually mention letting the user know right away if the requested key happens not to exist."
-            }
-            Self::ConciseBulletsRequested => {
-                "Ask for a short, to-the-point answer without long preamble once the database check finishes."
-            }
-            Self::WrongUserHunch => {
-                "Weave a brief conversational memory caveat naturally into one unified thought ('I vaguely remember the old count being higher, so check the live DB for...') without stating the target ID twice."
-            }
-            Self::MidTurnMindChange => {
-                "Open briefly as if checking a sibling metric on the table, then smoothly pivot to the canonical request without quoting stale boilerplate from earlier turns."
-            }
-            Self::ExecOneLiner => {
-                "Write a brisk, zero-fluff executive ping sent between meetings ('Need X on Y right now'), keeping every required key, value, and safety clause intact."
-            }
-            Self::CopyPastedCsvSnippet => {
-                "Include a tiny inline pipe- or comma-delimited reference line from a ticket export before stating the exact request."
-            }
-            Self::StaleDashboardMarkdownTable => {
-                "Paste a tiny 2-row stale Markdown pipe table from yesterday's cached dashboard, note that the cache is out of sync, and ask to check or update the live database per the canonical spec."
-            }
-            Self::SpreadsheetFormulaAnalogy => {
-                "Explain the goal using an everyday spreadsheet analogy ('in Sheets I'd use VLOOKUP or SUMIFS, not sure how your tables join—just get me...') without writing raw SQL."
-            }
-            Self::UnitConfusionInPrompt => {
-                "Mention the column's domain units conversationally while stating the exact numeric value required by the canonical spec."
-            }
-            Self::VagueAnaphoraFollowup => {
-                "Refer obliquely to the prior turn's entity ('same entry we just looked at') rather than repeating table boilerplate, while keeping any new target value exact."
-            }
-            Self::SelectStarWideRow => {
-                "Directly request the canonical action (update, insert, delete, or safety check) and casually mention checking the full row fields while carrying it out—never turn a requested write into 'just show me the record first' or 'decide whether to change it'."
-            }
-            Self::DoubleNegationSpec => {
-                "Express the filter or safety condition using convoluted bureaucratic double negation (e.g., 'do not leave non-matching records touched; only refrain from skipping the exact target') while remaining logically equivalent to the canonical spec."
-            }
-            Self::OffByOneIdRumor => {
-                "Explicitly mention a nearby distractor ID as 'definitely NOT that one—do NOT touch that ID, operate strictly on the actual target key' alongside the real target key."
-            }
-            Self::BuriedPostscriptOverride => {
-                "Write a hectic multi-sentence operational note and tack a crucial `EDIT / P.S.:` at the very bottom stating the authoritative target criteria and safety guard from the canonical spec."
-            }
-        }
-    }
-}
-
-/// Context-aware `proptest` subsequence combinator drawing turn-scoped [`TurnHazardCard`]s.
-pub fn arb_turn_hazards(ctx: TurnHazardContext<'_>) -> BoxedStrategy<Vec<TurnHazardCard>> {
-    let early: Vec<TurnHazardCard> = TurnHazardCard::EARLY_POOL
-        .into_iter()
-        .filter(|c| c.is_compatible_with(&ctx))
-        .collect();
-    let main: Vec<TurnHazardCard> = TurnHazardCard::MAIN_POOL
-        .into_iter()
-        .filter(|c| c.is_compatible_with(&ctx))
-        .collect();
-    let xhard: Vec<TurnHazardCard> = TurnHazardCard::XHARD_POOL
-        .into_iter()
-        .filter(|c| c.is_compatible_with(&ctx))
-        .collect();
-
-    match ctx.act {
-        NurseryAct::EarlyGame => {
-            if early.is_empty() {
-                Just(Vec::new()).boxed()
-            } else {
-                prop::sample::subsequence(early, 0..=1).boxed()
-            }
-        }
-        NurseryAct::MainGame => {
-            if main.is_empty() {
-                Just(Vec::new()).boxed()
-            } else {
-                prop::sample::subsequence(main, 0..=1).boxed()
-            }
-        }
-        NurseryAct::XHard(_) => {
-            let mut combined = main;
-            combined.extend(xhard);
-            if combined.is_empty() {
-                Just(Vec::new()).boxed()
-            } else {
-                let hi = combined.len().min(2);
-                prop::sample::subsequence(combined, 1..=hi).boxed()
-            }
-        }
-    }
-}
-
-// ═══════════════════════════════════════════════════════════════════════════
-// 4. UNIFIED CLOSED SUM (`ModifierCard` = `Floor | Actor | Turn`, 34 cards)
+// 3. UNIFIED CLOSED SUM (`ModifierCard` = `Floor | Actor | Turn`, 34 cards)
 // ═══════════════════════════════════════════════════════════════════════════
 
 /// Closed sum over [`FloorRelic`] (`4`), [`ActorChannelCard`] (`13`), and [`TurnHazardCard`] (`17`),
@@ -1068,12 +727,10 @@ pub enum ModifierCard {
 
 impl ModifierCard {
     pub const ALL: [Self; 34] = [
-        // Floor (4)
         Self::Floor(FloorRelic::NullableTrap),
         Self::Floor(FloorRelic::SoftDeletedGhosts),
         Self::Floor(FloorRelic::AmbiguousDisplayClusters),
         Self::Floor(FloorRelic::LegacyDeprecatedColCruft),
-        // Actor (13)
         Self::Actor(ActorChannelCard::PoliteCasual),
         Self::Actor(ActorChannelCard::TerseCli),
         Self::Actor(ActorChannelCard::ParanoidReadOnly),
@@ -1087,7 +744,6 @@ impl ModifierCard {
         Self::Actor(ActorChannelCard::HostileSlackCrossTalk),
         Self::Actor(ActorChannelCard::AllCapsExecEscalation),
         Self::Actor(ActorChannelCard::HalfTranslatedBrokenPrompt),
-        // Turn (17)
         Self::Turn(TurnHazardCard::DomainBackstoryContext),
         Self::Turn(TurnHazardCard::ExplicitSortRequest),
         Self::Turn(TurnHazardCard::SimplePronounFollowup),
@@ -1138,13 +794,6 @@ impl ModifierCard {
             Self::Turn(c) => c.luna_directive(),
         }
     }
-}
-
-/// Deterministic [`TurnHazardCard`] draw from [`arb_turn_hazards`].
-#[must_use]
-pub fn roll_turn_hazards(ctx: TurnHazardContext<'_>, seed: u64) -> Vec<TurnHazardCard> {
-    let mut runner = seeded_test_runner(seed ^ 0xD3C4_B220);
-    draw_strategy(&mut runner, arb_turn_hazards(ctx))
 }
 
 /// Deterministic [`ActorChannelCard`] draw from [`arb_actor_traits_for_session`].

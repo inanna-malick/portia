@@ -21,12 +21,6 @@ pub fn log_spaced_cliff_ladder(dim: RogueliteDimension) -> Vec<usize> {
         RogueliteDimension::SchemaGraphTopology => {
             vec![1, 2, 4, 6, 10, 15, 22, 30]
         }
-        RogueliteDimension::PredicateClauseArity => {
-            vec![1, 2, 3, 5, 8, 10, 13, 16]
-        }
-        RogueliteDimension::EpisodeTurnHorizon => {
-            vec![1, 3, 5, 10, 18, 25, 38, 50]
-        }
         RogueliteDimension::AmbiguityClusterCardinality => {
             vec![1, 2, 3, 4, 5, 6]
         }
@@ -165,7 +159,7 @@ pub struct MultiAxisRayCliffReceipt {
     pub total_oracle_queries: usize,
 }
 
-/// Interpolate linearly between `start` (`permille = 0`) and `target` (`permille = 1000`) across all 7 dimensions.
+/// Interpolate linearly between `start` (`permille = 0`) and `target` (`permille = 1000`) across all 5 dimensions.
 pub fn interpolate_stress_ray(
     start: &RogueliteStressVector,
     target: &RogueliteStressVector,

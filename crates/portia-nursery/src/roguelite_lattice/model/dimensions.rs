@@ -34,8 +34,8 @@ pub fn arb_needle_depth() -> BoxedStrategy<NeedleDepth> {
     .boxed()
 }
 
-/// Number of continuous stress dimensions in the Roguelite Stress Lattice.
-pub const NUM_ROGUELITE_DIMENSIONS: usize = 7;
+/// Number of active continuous stress dimensions in the Roguelite Stress Lattice.
+pub const NUM_ROGUELITE_DIMENSIONS: usize = 5;
 
 /// Range specification for a single continuous stress dimension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,7 +86,7 @@ impl DimensionBandSpec {
     }
 }
 
-/// The 7 continuous stress dimensions of the Roguelite Stress Lattice.
+/// The 5 live continuous stress dimensions of the Roguelite Stress Lattice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[repr(usize)]
 pub enum RogueliteDimension {
@@ -98,12 +98,8 @@ pub enum RogueliteDimension {
     ColumnWidthArity = 2,
     /// Dimension 3: Total tables in schema graph (`1..=30`; sweet `2..=6`, deep `7..=15`, boss `16..=30`).
     SchemaGraphTopology = 3,
-    /// Dimension 4: Coupled numeric/domain filter clauses (`1..=16`; sweet `2..=5`, deep `6..=10`, boss `11..=16`).
-    PredicateClauseArity = 4,
-    /// Dimension 5: Total episode turns / waves (`1..=50`; sweet `3..=10`, deep `11..=25`, boss `26..=50`).
-    EpisodeTurnHorizon = 5,
-    /// Dimension 6: Number of plausible SQL targets (sweet 1–2, deep 3–4, boss 5–6).
-    AmbiguityClusterCardinality = 6,
+    /// Dimension 4: Number of plausible SQL targets (`1..=6`; sweet `1..=2`, deep `3..=4`, boss `5..=6`).
+    AmbiguityClusterCardinality = 4,
 }
 
 impl RogueliteDimension {
@@ -112,8 +108,6 @@ impl RogueliteDimension {
         Self::IdentifierSwarmCollision,
         Self::ColumnWidthArity,
         Self::SchemaGraphTopology,
-        Self::PredicateClauseArity,
-        Self::EpisodeTurnHorizon,
         Self::AmbiguityClusterCardinality,
     ];
 
@@ -127,14 +121,11 @@ impl RogueliteDimension {
             Self::IdentifierSwarmCollision => "identifier_swarm_collision",
             Self::ColumnWidthArity => "column_width_arity",
             Self::SchemaGraphTopology => "schema_graph_topology",
-            Self::PredicateClauseArity => "predicate_clause_arity",
-            Self::EpisodeTurnHorizon => "episode_turn_horizon",
             Self::AmbiguityClusterCardinality => "ambiguity_cluster_cardinality",
         }
     }
 
-    /// Parse a CLI or shorthand dimension identifier (`"rows"`, `"swarm"`, `"cols"`, `"tables"`,
-    /// `"clauses"`, `"turns"`, `"ambiguity"`, etc.).
+    /// Parse a CLI or shorthand dimension identifier (`"rows"`, `"swarm"`, `"cols"`, `"tables"`, `"ambiguity"`).
     pub fn from_cli_name(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "0" | "rows" | "row" | "row_haystack" | "row_haystack_size" | "haystack" => {
@@ -149,13 +140,7 @@ impl RogueliteDimension {
             "3" | "tables" | "schema" | "schema_graph" | "schema_graph_topology" => {
                 Some(Self::SchemaGraphTopology)
             }
-            "4" | "clauses" | "predicate" | "predicate_clause" | "predicate_clause_arity" => {
-                Some(Self::PredicateClauseArity)
-            }
-            "5" | "turns" | "horizon" | "episode_turn_horizon" | "waves" => {
-                Some(Self::EpisodeTurnHorizon)
-            }
-            "6" | "ambiguity" | "cluster" | "ambiguity_cluster_cardinality" => {
+            "4" | "6" | "ambiguity" | "cluster" | "ambiguity_cluster_cardinality" => {
                 Some(Self::AmbiguityClusterCardinality)
             }
             _ => None,
@@ -192,20 +177,6 @@ impl RogueliteDimension {
                 sweet_spot: (2, 6),
                 deep_dungeon: (7, 15),
                 boss_floor: (16, 30),
-            },
-            Self::PredicateClauseArity => DimensionBandSpec {
-                dimension: self,
-                absolute_min: 1,
-                sweet_spot: (2, 5),
-                deep_dungeon: (6, 10),
-                boss_floor: (11, 16),
-            },
-            Self::EpisodeTurnHorizon => DimensionBandSpec {
-                dimension: self,
-                absolute_min: 1,
-                sweet_spot: (3, 10),
-                deep_dungeon: (11, 25),
-                boss_floor: (26, 50),
             },
             Self::AmbiguityClusterCardinality => DimensionBandSpec {
                 dimension: self,

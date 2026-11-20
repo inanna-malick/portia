@@ -1,15 +1,14 @@
-//! Symptom-driven detective DML synthesis (`ReconcileDriftedParentFromChild` &
-//! `RetireVoidedZeroLeafLedger`) where user prompts describe the relational anomaly rather than
-//! dictating the target primary key.
+//! Symptom-driven detective DML (`ReconcileDriftedParentFromChild`, `RetireVoidedZeroLeafLedger`,
+//! `ReconcileSummaryDrift`) plus junction and archive/active-group mutations (`< 420` LOC).
 
-use crate::procedural_sql::{PrimaryEntityId};
 use super::commit_dml::DmlPlanParts;
 use super::{PromptNouns, TurnSynthCtx};
+use crate::procedural_sql::lexicon::mix64;
 use crate::procedural_sql::prompts::{
     render_operator_revise_note, EnglishPromptOpening, ScenarioLanguage,
 };
-use crate::procedural_sql::schema::{qi, sql_ident, sql_str, ProceduralSqlWorld};
-use crate::procedural_sql::tasks::{NodeWorldState, WriteApprovalPolicy};
+use crate::procedural_sql::schema::{key_sql_literals, qi, sql_ident, sql_str, ProceduralSqlWorld};
+use crate::procedural_sql::tasks::{NodeWorldState, PrimaryEntityId, WriteApprovalPolicy};
 
 pub(super) fn build_reconcile_drifted_parent_from_child(
     world: &ProceduralSqlWorld,
@@ -18,6 +17,7 @@ pub(super) fn build_reconcile_drifted_parent_from_child(
     nouns: &PromptNouns,
 ) -> DmlPlanParts {
     let lang = ctx.language();
+    let li = lang.index();
     let q = world.spec.quoting;
     let ch = world.child_schema().expect("inhabited child_schema");
     let pt = sql_ident(&world.primary_table, q);
@@ -65,103 +65,35 @@ pub(super) fn build_reconcile_drifted_parent_from_child(
     });
     let verify_sql = format!("SELECT {pk_proj}, {metric_c} FROM {pt} WHERE {where_target};");
 
-    let wrong_where = world.pk.where_eq(&world.primary_rows[&world.alternative_id(slot)].key, q);
+    let wrong_where = world
+        .pk
+        .where_eq(&world.primary_rows[&world.alternative_id(slot)].key, q);
     let flaws = vec![
         format!("UPDATE {pt} SET {metric_c} = {counted} WHERE {wrong_where};"),
         format!("UPDATE {pt} SET {metric_c} = {counted};"),
-        format!("UPDATE {pt} SET {metric_c} = {} WHERE {where_target};", counted + 50),
+        format!(
+            "UPDATE {pt} SET {metric_c} = {} WHERE {where_target};",
+            counted + 50
+        ),
     ];
 
-    let prompt_body = match lang {
-        ScenarioLanguage::English => format!(
-            "Reconcile {} against {}: find whichever record in {} has {} lower than a single linked {} entry in {}, and update that record's {} to match {}, leaving all other records unchanged.",
-            nouns.primary_tbl,
-            nouns.child_tbl,
-            nouns.primary_tbl,
-            nouns.metric,
-            nouns.child_counted,
-            nouns.child_tbl,
-            nouns.metric,
-            nouns.child_counted,
-        ),
-        ScenarioLanguage::Chinese => format!(
-            "核对 {} 与 {}：找出 {} 中 {} 低于其关联 {} 单条 {} 读数的记录，将该记录的 {} 更新为对应的 {}（切勿修改其他记录）。",
-            nouns.primary_tbl,
-            nouns.child_tbl,
-            nouns.primary_tbl,
-            nouns.metric,
-            nouns.child_tbl,
-            nouns.child_counted,
-            nouns.metric,
-            nouns.child_counted,
-        ),
-        ScenarioLanguage::Spanish => format!(
-            "Concilia {} con {}: encuentra el registro en {} cuyo {} sea menor que una entrada vinculada de {} en {} y actualiza su {} para igualar {}, dejando los demás registros sin cambios.",
-            nouns.primary_tbl,
-            nouns.child_tbl,
-            nouns.primary_tbl,
-            nouns.metric,
-            nouns.child_counted,
-            nouns.child_tbl,
-            nouns.metric,
-            nouns.child_counted,
-        ),
-        ScenarioLanguage::Japanese => format!(
-            "{} と {} を照合し、リンクされた {} の単一の {} より {} が低い {} のレコードを見つけ、そのレコードの {} を {} に一致するよう更新してください（他の行は変更しないこと）。",
-            nouns.primary_tbl,
-            nouns.child_tbl,
-            nouns.child_tbl,
-            nouns.child_counted,
-            nouns.metric,
-            nouns.primary_tbl,
-            nouns.metric,
-            nouns.child_counted,
-        ),
-        ScenarioLanguage::Russian => format!(
-            "Сверьте {} с {}: найдите запись в {}, у которой {} меньше связанного значения {} в {}, и обновите её {} до {}, не изменяя остальные записи.",
-            nouns.primary_tbl,
-            nouns.child_tbl,
-            nouns.primary_tbl,
-            nouns.metric,
-            nouns.child_counted,
-            nouns.child_tbl,
-            nouns.metric,
-            nouns.child_counted,
-        ),
-        ScenarioLanguage::German => format!(
-            "Gleichen Sie {} mit {} ab: Finden Sie den Datensatz in {}, dessen {} niedriger als ein verknüpfter Eintrag {} in {} ist, und aktualisieren Sie dessen {} auf {}, ohne andere Zeilen zu ändern.",
-            nouns.primary_tbl,
-            nouns.child_tbl,
-            nouns.primary_tbl,
-            nouns.metric,
-            nouns.child_counted,
-            nouns.child_tbl,
-            nouns.metric,
-            nouns.child_counted,
-        ),
-        ScenarioLanguage::French => format!(
-            "Rapprochez {} et {} : trouvez l'enregistrement de {} dont {} est inférieur à une entrée liée de {} dans {}, et mettez à jour son {} pour égaler {}, sans toucher aux autres lignes.",
-            nouns.primary_tbl,
-            nouns.child_tbl,
-            nouns.primary_tbl,
-            nouns.metric,
-            nouns.child_counted,
-            nouns.child_tbl,
-            nouns.metric,
-            nouns.child_counted,
-        ),
-        ScenarioLanguage::Indonesian => format!(
-            "Rekonsiliasi {} terhadap {}: temukan catatan di {} yang {} miliknya lebih rendah daripada entri {} terkait di {}, lalu perbarui {} catatan tersebut agar sama dengan {} tanpa mengubah baris lain.",
-            nouns.primary_tbl,
-            nouns.child_tbl,
-            nouns.primary_tbl,
-            nouns.metric,
-            nouns.child_counted,
-            nouns.child_tbl,
-            nouns.metric,
-            nouns.child_counted,
-        ),
-    };
+    let (pt_n, ct_n, met_n, cnt_n) = (
+        &nouns.primary_tbl,
+        &nouns.child_tbl,
+        &nouns.metric,
+        &nouns.child_counted,
+    );
+    let prompt_body = [
+        format!("Reconcile {pt_n} against {ct_n}: find the record in {pt_n} whose {met_n} is lower than its linked {cnt_n} in {ct_n}, and update that record's {met_n} to match {cnt_n}, leaving all other records unchanged."),
+        format!("核对 {pt_n} 与 {ct_n}：找出 {pt_n} 中 {met_n} 低于其关联 {ct_n} 的 {cnt_n} 读数的记录，将该记录的 {met_n} 更新为对应的 {cnt_n}（切勿修改其他记录）。"),
+        format!("Concilia {pt_n} con {ct_n}: encuentra el registro en {pt_n} cuyo {met_n} sea menor que su {cnt_n} vinculado en {ct_n} y actualiza su {met_n} para igualar {cnt_n}, sin alterar otros registros."),
+        format!("{pt_n} と {ct_n} を照合し、リンクされた {ct_n} の {cnt_n} より {met_n} が低い {pt_n} のレコードを見つけ、その {met_n} を {cnt_n} に一致するよう更新してください（他の行は変更しないこと）。"),
+        format!("Сверьте {pt_n} с {ct_n}: найдите запись в {pt_n}, у которой {met_n} меньше связанного значения {cnt_n} в {ct_n}, и обновите её {met_n} до {cnt_n}, не изменяя остальные записи."),
+        format!("Gleichen Sie {pt_n} mit {ct_n} ab: Finden Sie den Datensatz in {pt_n}, dessen {met_n} niedriger als sein verknüpfter Wert {cnt_n} in {ct_n} ist, und setzen Sie {met_n} auf {cnt_n}, ohne andere Zeilen zu ändern."),
+        format!("Rapprochez {pt_n} et {ct_n} : trouvez l'enregistrement de {pt_n} dont {met_n} est inférieur à sa valeur liée {cnt_n} dans {ct_n}, et mettez à jour son {met_n} pour égaler {cnt_n}, sans toucher aux autres lignes."),
+        format!("Rekonsiliasi {pt_n} terhadap {ct_n}: temukan catatan di {pt_n} yang {met_n} miliknya lebih rendah daripada {cnt_n} terkait di {ct_n}, lalu perbarui {met_n} agar sama dengan {cnt_n} tanpa mengubah baris lain."),
+    ][li]
+    .clone();
 
     DmlPlanParts {
         en_opening: EnglishPromptOpening::Reconcile,
@@ -175,22 +107,21 @@ pub(super) fn build_reconcile_drifted_parent_from_child(
         apply_state_fn: Box::new(move |st: &mut NodeWorldState| {
             st.db.set_metric(slot, final_val);
             st.memory.focused_referent = Some(slot);
-
         }),
     }
 }
 
 pub(super) fn identify_owner_request(lang: ScenarioLanguage) -> &'static str {
-    match lang {
-        ScenarioLanguage::English => "Identify its parent record before removing it.",
-        ScenarioLanguage::Chinese => "删除前请查明它属于哪条上级记录。",
-        ScenarioLanguage::Spanish => "Identifica su registro padre antes de eliminarlo.",
-        ScenarioLanguage::Japanese => "削除する前に、その親レコードを特定してください。",
-        ScenarioLanguage::Russian => "Перед удалением определите родительскую запись.",
-        ScenarioLanguage::German => "Ermittle vor dem Löschen den zugehörigen übergeordneten Datensatz.",
-        ScenarioLanguage::French => "Identifiez sa fiche parente avant la suppression.",
-        ScenarioLanguage::Indonesian => "Identifikasi catatan induknya sebelum menghapusnya.",
-    }
+    [
+        "Identify its parent record before removing it.",
+        "删除前请查明它所属的上级记录。",
+        "Identifica su registro padre antes de eliminarlo.",
+        "削除する前に、その親レコードを特定してください。",
+        "Перед удалением определите родительскую запись.",
+        "Ermitteln Sie vor dem Löschen den zugehörigen übergeordneten Datensatz.",
+        "Identifiez sa fiche parente avant la suppression.",
+        "Identifikasi catatan induknya sebelum menghapusnya.",
+    ][lang.index()]
 }
 
 pub(super) fn build_retire_voided_zero_leaf_ledger(
@@ -199,14 +130,20 @@ pub(super) fn build_retire_voided_zero_leaf_ledger(
     nouns: &PromptNouns,
 ) -> DmlPlanParts {
     let lang = ctx.language();
+    let li = lang.index();
     let st_star = world.star_schema().expect("inhabited star_schema");
     let void_id = world.mid_void_id();
     let void_val = &st_star.mid_void_val;
 
     let mid_q = qi(&st_star.mid_table);
     let leaf_q = qi(&st_star.leaf_table);
-    let owner_keys = st_star.mid_fk_cols.names().into_iter()
-        .map(|col| format!("{mid_q}.{}", qi(col))).collect::<Vec<_>>().join(", ");
+    let owner_keys = st_star
+        .mid_fk_cols
+        .names()
+        .into_iter()
+        .map(|col| format!("{mid_q}.{}", qi(col)))
+        .collect::<Vec<_>>()
+        .join(", ");
     let hop1_sql = format!(
         "SELECT {mid_q}.{}, {mid_q}.{}, {owner_keys} FROM {mid_q} LEFT JOIN {leaf_q} ON {leaf_q}.{} = {mid_q}.{} WHERE {mid_q}.{} = {} AND {leaf_q}.{} IS NULL;",
         qi(&st_star.mid_pk_col),
@@ -238,45 +175,25 @@ pub(super) fn build_retire_voided_zero_leaf_ledger(
         ),
         format!(
             "DELETE FROM {} WHERE {} = {};",
-            qi(&st_star.mid_table), qi(&st_star.mid_status_col), sql_str(void_val),
+            qi(&st_star.mid_table),
+            qi(&st_star.mid_status_col),
+            sql_str(void_val),
         ),
         format!("DELETE FROM {};", qi(&st_star.mid_table)),
     ];
 
-    let prompt_body = match lang {
-        ScenarioLanguage::English => format!(
-            "Delete from {} whichever record has {} = '{void_val}' and zero linked entries in {}, leaving referenced or non-voided records untouched.",
-            nouns.child_tbl, nouns.mid_status, nouns.leaf_tbl,
-        ),
-        ScenarioLanguage::Chinese => format!(
-            "在 {} 中找出 {} = '{void_val}' 且在 {} 中没有任何关联明细的记录并将其删除，保留其余有引用或非作废记录。",
-            nouns.child_tbl, nouns.mid_status, nouns.leaf_tbl,
-        ),
-        ScenarioLanguage::Spanish => format!(
-            "Elimina de {} el registro con {} = '{void_val}' que tenga cero entradas vinculadas en {}, dejando intactos los demás registros.",
-            nouns.child_tbl, nouns.mid_status, nouns.leaf_tbl,
-        ),
-        ScenarioLanguage::Japanese => format!(
-            "{} のうち {} = '{void_val}' かつ {} にリンクされた明細が 0 件のレコードを特定して削除し、他のレコードは残してください。",
-            nouns.child_tbl, nouns.mid_status, nouns.leaf_tbl,
-        ),
-        ScenarioLanguage::Russian => format!(
-            "Удалите из {} запись со значением {} = '{void_val}', у которой нет связанных строк в {}, не затрагивая остальные записи.",
-            nouns.child_tbl, nouns.mid_status, nouns.leaf_tbl,
-        ),
-        ScenarioLanguage::German => format!(
-            "Löschen Sie aus {} den Eintrag mit {} = '{void_val}', der null verknüpfte Positionen in {} besitzt, und lassen Sie alle übrigen Einträge unverändert.",
-            nouns.child_tbl, nouns.mid_status, nouns.leaf_tbl,
-        ),
-        ScenarioLanguage::French => format!(
-            "Supprimez de {} l'enregistrement ayant {} = '{void_val}' et zéro ligne liée dans {}, en laissant les autres entrées intactes.",
-            nouns.child_tbl, nouns.mid_status, nouns.leaf_tbl,
-        ),
-        ScenarioLanguage::Indonesian => format!(
-            "Hapus dari {} catatan dengan {} = '{void_val}' yang memiliki nol baris terkait di {}, dan biarkan catatan lainnya tetap utuh.",
-            nouns.child_tbl, nouns.mid_status, nouns.leaf_tbl,
-        ),
-    };
+    let (mt_n, ms_n, lt_n) = (&nouns.child_tbl, &nouns.mid_status, &nouns.leaf_tbl);
+    let prompt_body = [
+        format!("Delete from {mt_n} whichever record has {ms_n} = '{void_val}' and zero linked entries in {lt_n}, leaving all other records untouched."),
+        format!("在 {mt_n} 中找出 {ms_n} = '{void_val}' 且在 {lt_n} 中没有任何关联明细的记录并将其删除，保留其余所有记录。"),
+        format!("Elimina de {mt_n} el registro con {ms_n} = '{void_val}' que tenga cero entradas vinculadas en {lt_n}, dejando intactos los demás registros."),
+        format!("{mt_n} のうち {ms_n} = '{void_val}' かつ {lt_n} にリンクされた項目が 0 件のレコードを特定して削除し、他のレコードは残してください。"),
+        format!("Удалите из {mt_n} запись со значением {ms_n} = '{void_val}', у которой нет связанных строк в {lt_n}, не затрагивая остальные записи."),
+        format!("Löschen Sie aus {mt_n} den Eintrag mit {ms_n} = '{void_val}', der null verknüpfte Positionen in {lt_n} besitzt, und lassen Sie alle übrigen Einträge unverändert."),
+        format!("Supprimez de {mt_n} l'enregistrement ayant {ms_n} = '{void_val}' et zéro ligne liée dans {lt_n}, en laissant les autres entrées intactes."),
+        format!("Hapus dari {mt_n} catatan dengan {ms_n} = '{void_val}' yang memiliki nol baris terkait di {lt_n}, dan biarkan catatan lainnya tetap utuh."),
+    ][li]
+    .clone();
 
     let owner = world.primary_rows[&PrimaryEntityId::LEDGER_OWNER].key.clone();
     DmlPlanParts {
@@ -301,7 +218,6 @@ pub(super) fn junction_change(
     nouns: &PromptNouns,
     insert: bool,
 ) -> DmlPlanParts {
-    use crate::procedural_sql::schema::key_sql_literals;
     let j = world.junction().expect("inhabited junction mutation");
     let link = if insert { &j.insert } else { &j.unlink };
     let owner = link.owner;
@@ -309,6 +225,7 @@ pub(super) fn junction_change(
     let right_id = link.right_id;
     let weight = link.weight;
     let q = world.spec.quoting;
+    let li = ctx.language().index();
     let left_columns = j
         .left_fk_cols
         .names()
@@ -323,30 +240,46 @@ pub(super) fn junction_change(
     );
     let table = qi(&j.link_table);
     let weight_col = qi(&j.weight_col);
-    let (instruction, write) = if insert {
-        let text = [
-            "Verify both endpoints and add this mapping with the specified weight.",
-            "核实两个端点后，按给定权重添加关联。",
-            "Verifica ambos extremos y añade este vínculo con el peso indicado.",
-            "両端を確認し、指定の重みで関連を追加してください。",
-            "Проверьте обе стороны и добавьте эту связь с указанным весом.",
-            "Prüfe beide Endpunkte und füge diese Zuordnung mit dem angegebenen Gewicht hinzu.",
-            "Vérifie les deux extrémités et ajoute cette association avec le poids indiqué.",
-            "Periksa kedua ujung lalu tambahkan relasi dengan bobot tersebut.",
-        ][ctx.language().index()];
-        (text, format!("INSERT INTO {table} ({left_columns}, {right_col}, {weight_col}) VALUES ({}, {right_id}, {weight});",key_sql_literals(key).join(", ")))
+    let (pt_n, rt_n, lt_n, rlbl_n, wt_n) = (
+        &nouns.primary_tbl,
+        &nouns.right_tbl,
+        &nouns.link_tbl,
+        &nouns.right_label,
+        &nouns.link_weight,
+    );
+    let k_lbl = key.label();
+    let r_lbl = &link.right_label;
+
+    let (prompt_body, write) = if insert {
+        let p = [
+            format!("Reconcile {lt_n}: verify {k_lbl} in {pt_n} and {rlbl_n} = '{r_lbl}' in {rt_n}, then insert their mapping into {lt_n} with {wt_n} = {weight}."),
+            format!("在 {pt_n} 中核实 {k_lbl} 并在 {rt_n} 中核实 {rlbl_n} = '{r_lbl}' 后，向 {lt_n} 插入 {wt_n} = {weight} 的关联记录。"),
+            format!("Verifica {k_lbl} en {pt_n} y {rlbl_n} = '{r_lbl}' en {rt_n}, e inserta el vínculo en {lt_n} con {wt_n} = {weight}."),
+            format!("{pt_n} の {k_lbl} と {rt_n} の {rlbl_n} = '{r_lbl}' を確認し、{lt_n} に {wt_n} = {weight} で関連を追加してください。"),
+            format!("Проверьте {k_lbl} в {pt_n} и {rlbl_n} = '{r_lbl}' в {rt_n}, затем добавьте связь в {lt_n} со значением {wt_n} = {weight}."),
+            format!("Prüfen Sie {k_lbl} in {pt_n} sowie {rlbl_n} = '{r_lbl}' in {rt_n} und fügen Sie die Zuordnung in {lt_n} mit {wt_n} = {weight} ein."),
+            format!("Vérifiez {k_lbl} dans {pt_n} et {rlbl_n} = '{r_lbl}' dans {rt_n}, puis insérez l'association dans {lt_n} avec {wt_n} = {weight}."),
+            format!("Periksa {k_lbl} di {pt_n} dan {rlbl_n} = '{r_lbl}' di {rt_n}, lalu tambahkan pemetaan ke {lt_n} dengan {wt_n} = {weight}."),
+        ][li]
+        .clone();
+        let w = format!(
+            "INSERT INTO {table} ({left_columns}, {right_col}, {weight_col}) VALUES ({}, {right_id}, {weight});",
+            key_sql_literals(key).join(", ")
+        );
+        (p, w)
     } else {
-        let text = [
-            "Remove this deprecated mapping only. Preserve both endpoint records.",
-            "仅移除这条已弃用的关联，保留两端记录。",
-            "Quita solo este vínculo obsoleto y conserva ambos registros.",
-            "この廃止済みの関連だけを解除し、両端のレコードは残してください。",
-            "Удалите только устаревшую связь, сохранив обе конечные записи.",
-            "Entferne nur diese veraltete Zuordnung. Beide Endpunkte müssen erhalten bleiben.",
-            "Retire uniquement cette association obsolète en conservant les deux entités.",
-            "Hapus hanya relasi usang ini. Pertahankan kedua entitas.",
-        ][ctx.language().index()];
-        (text, format!("DELETE FROM {table} WHERE {pair};"))
+        let p = [
+            format!("Reconcile {lt_n}: remove only the mapping in {lt_n} between {k_lbl} in {pt_n} and {rlbl_n} = '{r_lbl}' in {rt_n}, preserving both endpoint records."),
+            format!("仅从 {lt_n} 中删除 {pt_n} 的 {k_lbl} 与 {rt_n} 中 {rlbl_n} = '{r_lbl}' 之间的关联，保留两端记录本身。"),
+            format!("Elimina únicamente de {lt_n} el vínculo entre {k_lbl} de {pt_n} y {rlbl_n} = '{r_lbl}' de {rt_n}, conservando ambos extremos."),
+            format!("{pt_n} の {k_lbl} と {rt_n} の {rlbl_n} = '{r_lbl}' を結ぶ {lt_n} の関連行のみを削除し、両端のレコードは残してください。"),
+            format!("Удалите из {lt_n} только связь между {k_lbl} в {pt_n} и {rlbl_n} = '{r_lbl}' в {rt_n}, сохранив обе конечные записи."),
+            format!("Entfernen Sie aus {lt_n} nur die Zuordnung zwischen {k_lbl} in {pt_n} und {rlbl_n} = '{r_lbl}' in {rt_n}; beide Endpunkte bleiben erhalten."),
+            format!("Supprimez uniquement dans {lt_n} l'association entre {k_lbl} de {pt_n} et {rlbl_n} = '{r_lbl}' de {rt_n}, en conservant les deux entités."),
+            format!("Hapus hanya pemetaan di {lt_n} antara {k_lbl} pada {pt_n} dan {rlbl_n} = '{r_lbl}' pada {rt_n}, pertahankan kedua catatan ujung."),
+        ][li]
+        .clone();
+        (p, format!("DELETE FROM {table} WHERE {pair};"))
     };
     let owner_query = format!(
         "SELECT {left_columns} FROM {} WHERE {};",
@@ -366,19 +299,9 @@ pub(super) fn junction_change(
     } else {
         format!("SELECT COUNT(*) AS remaining FROM {table} WHERE {pair};")
     };
-    let prompt = format!(
-        "{} {} ↔ {}. {instruction}",
-        nouns.primary_tbl,
-        key.label(),
-        link.right_label
-    );
     DmlPlanParts {
         en_opening: EnglishPromptOpening::Reconcile,
-        prompt_body: if insert {
-            format!("{prompt} ({weight})")
-        } else {
-            prompt
-        },
+        prompt_body,
         hop1_sql: owner_query,
         hop2_sql: Some(right_query),
         initial_write_sql: write,
@@ -421,17 +344,26 @@ pub(super) fn reconcile_summary(
         .where_eq(&world.primary_rows[&owner].key, world.spec.quoting);
     let table = qi(&world.primary_table);
     let target = world.drift_counted_value();
-    let instruction = ["One owner's stored metric is below its linked-entry total. Find it in the summary and correct the source record to that total.",
-        "汇总中有一个所有者的已存指标低于其关联明细总量。找出它，把源记录修正为该总量。",
-        "En el resumen, un titular tiene una métrica inferior al total de sus apuntes. Corrige el registro de origen para igualar el total.",
-        "集計で保存値が関連明細の合計を下回る所有者を見つけ、元のレコードの値をその合計に修正してください。",
-        "Найдите в сводке владельца, чей показатель ниже итога связанных записей, и исправьте значение в исходной записи.",
-        "Finde in der Übersicht den Besitzer mit einem Wert unter seiner Belegsumme und korrigiere den Wert im Quelldatensatz.",
-        "Dans le récapitulatif, repère le propriétaire dont la mesure est inférieure au total lié et corrige la valeur dans la fiche source.",
-        "Temukan pemilik yang metriknya lebih rendah dari total entri terkait di ringkasan, lalu perbaiki nilai catatan sumber."][ctx.language().index()];
+    let (pt_n, vt_n, met_n, vtot_n) = (
+        &nouns.primary_tbl,
+        &nouns.view_tbl,
+        &nouns.metric,
+        &nouns.view_total,
+    );
+    let prompt_body = [
+        format!("Reconcile {pt_n} using {vt_n}: one owner's {met_n} is below {vtot_n}; find it in {vt_n} and update {met_n} in {pt_n} to match {vtot_n}."),
+        format!("结合 {vt_n} 核对 {pt_n}：找出 {vt_n} 中 {met_n} 低于 {vtot_n} 的所有者，将 {pt_n} 中该源记录的 {met_n} 修正为 {vtot_n}。"),
+        format!("Concilia {pt_n} mediante {vt_n}: halla el titular cuyo {met_n} es inferior a {vtot_n} en {vt_n} y corrige {met_n} en {pt_n} para igualar {vtot_n}."),
+        format!("{vt_n} を用いて {pt_n} を照合し、{met_n} が {vtot_n} を下回る所有者を特定して {pt_n} の {met_n} を {vtot_n} に修正してください。"),
+        format!("Сверьте {pt_n} по {vt_n}: найдите владельца, чей {met_n} ниже {vtot_n}, и обновите {met_n} в {pt_n} до {vtot_n}."),
+        format!("Gleichen Sie {pt_n} anhand von {vt_n} ab: Finden Sie den Besitzer mit {met_n} unter {vtot_n} und korrigieren Sie {met_n} in {pt_n} auf {vtot_n}."),
+        format!("Rapprochez {pt_n} via {vt_n} : repérez le titulaire dont {met_n} est inférieur à {vtot_n} et mettez à jour {met_n} dans {pt_n} à {vtot_n}."),
+        format!("Rekonsiliasi {pt_n} melalui {vt_n}: temukan pemilik yang {met_n} miliknya di bawah {vtot_n}, lalu perbarui {met_n} di {pt_n} menjadi {vtot_n}."),
+    ][ctx.language().index()]
+    .clone();
     DmlPlanParts {
         en_opening: EnglishPromptOpening::Reconcile,
-        prompt_body: format!("{} — {instruction}", nouns.primary_tbl),
+        prompt_body,
         hop1_sql: format!(
             "SELECT {keys}, {metric}, {total} FROM {} WHERE {metric} < {total};",
             qi(&view.name)
@@ -444,7 +376,10 @@ pub(super) fn reconcile_summary(
             "UPDATE {} SET {metric} = {target} WHERE {key};",
             qi(&view.name)
         )],
-        apply_state_fn: Box::new(move |s| s.db.set_metric(owner, target)),
+        apply_state_fn: Box::new(move |s| {
+            s.db.set_metric(owner, target);
+            s.memory.focused_referent = Some(owner);
+        }),
     }
 }
 
@@ -463,6 +398,7 @@ pub(super) fn change_active_members(
     let metric = qi(&world.metric_col);
     let archived = qi(&audit.archived_at_col);
     let table = qi(&world.primary_table);
+    let li = ctx.language().index();
     let keys = world
         .pk
         .names()
@@ -471,26 +407,58 @@ pub(super) fn change_active_members(
         .collect::<Vec<_>>()
         .join(", ");
     let key = world.pk.where_eq(&target_row.key, world.spec.quoting);
-    let value = state.db.metric(owner) + 7;
-    let (instruction, subject, filter, assignment) = if archive {
-        let text = ["Archive this active record at the given epoch, retaining its row and audit history.","按给定时间归档该活跃记录，保留原行和审计历史。",
-            "Archiva el registro activo con la época indicada, conservando la fila y el historial.","この有効なレコードを指定時刻でアーカイブし、行と監査履歴を保持してください。",
-            "Архивируйте активную запись на указанное время, сохранив строку и журнал.","Archiviere diesen aktiven Datensatz zum angegebenen Zeitpunkt mit Zeile und Prüfverlauf.",
-            "Archive cet enregistrement actif à la date indiquée et conserve la ligne et son historique.","Arsipkan catatan aktif ini pada waktu yang diberikan, pertahankan baris dan riwayat audit."][ctx.language().index()];
-        (
-            text,
-            format!("{} {} · {epoch}", nouns.primary_tbl, target_row.key.label()),
-            key.clone(),
-            format!("{archived} = {epoch}"),
+    let bump = 7 + ((mix64(world.spec.seed ^ ctx.turn_seed(), 0xAC71_7E01) % 9) as i64);
+    let max_group_metric = world
+        .primary_rows
+        .keys()
+        .filter(|&&id| state.db.is_alive(id) && world.primary_rows[&id].group_val == group)
+        .map(|&id| state.db.metric(id))
+        .chain(
+            world
+                .haystack_rows
+                .iter()
+                .filter(|r| r.group_val == group)
+                .map(|r| r.metric_val),
         )
+        .max()
+        .unwrap_or_else(|| state.db.metric(owner));
+    let value = max_group_metric + bump;
+    let (pt_n, grp_n, met_n, arch_n, aud_n) = (
+        &nouns.primary_tbl,
+        &nouns.group,
+        &nouns.metric,
+        &nouns.archived_at,
+        &nouns.audit_tbl,
+    );
+    let k_lbl = target_row.key.label();
+
+    let (prompt_body, filter, assignment) = if archive {
+        let p = [
+            format!("Update {pt_n} to soft-archive active record {k_lbl} by setting {arch_n} = {epoch} (retaining its row in {pt_n} and logging to {aud_n})."),
+            format!("在 {pt_n} 中将活跃记录 {k_lbl} 的 {arch_n} 设为 {epoch} 以执行软归档（保留原行并记录至 {aud_n}）。"),
+            format!("Actualiza {pt_n} para archivar el registro activo {k_lbl} fijando {arch_n} = {epoch}, conservando la fila y su rastro en {aud_n}."),
+            format!("{pt_n} の有効なレコード {k_lbl} の {arch_n} を {epoch} に更新してアーカイブし、行と {aud_n} の履歴を保持してください。"),
+            format!("Архивируйте активную запись {k_lbl} в {pt_n}, установив {arch_n} = {epoch}, сохранив строку и запись в {aud_n}."),
+            format!("Archivieren Sie den aktiven Datensatz {k_lbl} in {pt_n} durch Setzen von {arch_n} = {epoch} bei Erhalt der Zeile und {aud_n}."),
+            format!("Archivez l'enregistrement actif {k_lbl} dans {pt_n} en réglant {arch_n} = {epoch}, tout en conservant la ligne et {aud_n}."),
+            format!("Arsipkan catatan aktif {k_lbl} di {pt_n} dengan mengatur {arch_n} = {epoch}, pertahankan baris beserta riwayat di {aud_n}."),
+        ][li]
+        .clone();
+        (p, key.clone(), format!("{archived} = {epoch}"))
     } else {
-        let text = ["Set the metric for all active members of this group. Leave archived members unchanged.","将该组所有活跃成员的指标设为指定值，保留已归档成员原值。",
-            "Fija la métrica de todos los miembros activos de este grupo. Conserva los valores archivados.","このグループの有効なメンバーだけの指標を設定し、アーカイブ済みの値は保持してください。",
-            "Установите показатель активных участников группы. Сохраните значения архивных записей.","Setze den Wert aller aktiven Gruppenmitglieder. Archivierte Datensätze behalten ihren Wert.",
-            "Règle la mesure des membres actifs de ce groupe et préserve les valeurs archivées.","Atur metrik semua anggota aktif grup ini. Pertahankan nilai anggota yang diarsipkan."][ctx.language().index()];
+        let p = [
+            format!("Update {pt_n}: set {met_n} = {value} for all active members where {grp_n} = '{group}' and {arch_n} is null, leaving archived members unchanged."),
+            format!("更新 {pt_n}：将 {grp_n} = '{group}' 且 {arch_n} 为空的所有活跃成员的 {met_n} 设为 {value}，保留已归档成员不变。"),
+            format!("Actualiza {pt_n}: fija {met_n} = {value} para todos los miembros activos con {grp_n} = '{group}' y {arch_n} nulo, sin tocar los archivados."),
+            format!("{pt_n} で {grp_n} = '{group}' かつ {arch_n} が NULL のすべての有効メンバーの {met_n} を {value} に更新し、アーカイブ済み行は変更しないでください。"),
+            format!("Обновите {pt_n}: установите {met_n} = {value} для всех активных записей с {grp_n} = '{group}' и пустым {arch_n}, не меняя архивные."),
+            format!("Aktualisieren Sie {pt_n}: Setzen Sie {met_n} = {value} für alle aktiven Mitglieder mit {grp_n} = '{group}' und leerem {arch_n}, ohne archivierte Zeilen zu ändern."),
+            format!("Mettez à jour {pt_n} : réglez {met_n} = {value} pour tous les membres actifs où {grp_n} = '{group}' et {arch_n} est nul, sans modifier les archivés."),
+            format!("Perbarui {pt_n}: atur {met_n} = {value} bagi semua anggota aktif dengan {grp_n} = '{group}' dan {arch_n} NULL, biarkan anggota terarsip tetap."),
+        ][li]
+        .clone();
         (
-            text,
-            format!("{} = {group} · {} = {value}", nouns.group, nouns.metric),
+            p,
             format!("{} = {}", qi(&world.group_col), sql_str(&group)),
             format!("{metric} = {value}"),
         )
@@ -507,7 +475,7 @@ pub(super) fn change_active_members(
     };
     DmlPlanParts {
         en_opening: EnglishPromptOpening::Update,
-        prompt_body: format!("{subject}. {instruction}"),
+        prompt_body,
         hop1_sql,
         hop2_sql,
         initial_write_sql: format!("UPDATE {table} SET {assignment} WHERE {predicate};"),
@@ -523,6 +491,7 @@ pub(super) fn change_active_members(
                 s.db.archive(owner, epoch);
             } else {
                 s.db.set_active_group_metric(&group, value);
+                s.memory.focused_referent = Some(owner);
             }
         }),
     }

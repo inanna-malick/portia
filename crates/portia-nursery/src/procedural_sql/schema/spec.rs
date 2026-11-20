@@ -323,7 +323,7 @@ fn infer_act_from_shape(
         } else {
             NurseryAct::XHard(XHardFlavor::CursedEnterprise)
         }
-    } else if tables <= 3
+    } else if tables <= 2
         && cols <= 10
         && decoys == 0
         && quoting == QuotingStyle::CleanSnakeCase

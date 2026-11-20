@@ -139,12 +139,5 @@ pub fn sample_biased_roguelite_stress_vector(
     };
     let max_fk = vec.schema_graph_topology.clamp(1, 8);
     vec.fk_chain_depth = 1 + (((modifier_seed >> 24) as usize) % max_fk);
-    let max_carry = (vec.episode_turn_horizon / 2).min(25);
-    vec.chitchat_carry_distance = if max_carry == 0 {
-        0
-    } else {
-        ((modifier_seed >> 32) as usize) % (max_carry + 1)
-    };
-    vec.operator_review_rounds = 1 + (((modifier_seed >> 40) as usize) % 8);
     vec
 }

@@ -1,13 +1,74 @@
 //! Partitioned procedural SQL lexicons (`CalibrationTrain` vs `HeldOutEval`) across
 //! `SchemaArchetype { CanonicalApp, NicheSoftwareOps, WildGuildAndPhysical }` (`26` Train
-//! domains, `38` Eval domains) with strictly empty `{}` identifier and entity-slug
-//! intersection across partitions and `examples/*.sqlite`.
+//! domains, `38` Eval domains) built from singular-noun `DomainRoots` combinators with
+//! strictly empty `{}` identifier and entity-slug intersection across partitions and
+//! `examples/*.sqlite`.
 
 use std::collections::BTreeSet;
 
 pub use crate::partition::WorldPartition;
 use super::roguelite_deck::SchemaArchetype;
 use super::schema::QuotingStyle;
+
+macro_rules! domain_roots {
+    (
+        $(
+            (
+                $arch:ident, $slug:literal, $concept:literal, $p_metric_concept:literal, $c_metric_concept:literal,
+                $singular:literal, $slug_pfx:literal,
+                primary: ($p_tbl:literal, $k1:literal, $k2:literal, $hdl:literal, $grp:literal, $met:literal, $rate:literal, $off_r:literal, $drf_r:literal, $stamp:literal),
+                child: ($c_tbl:literal, $c_noun:literal, $c_cnt:literal, $c_note:literal, $m_status:literal, $m_stamp:literal, [$m_open:literal, $m_settled:literal, $m_void:literal]),
+                leaf: ($l_tbl:literal, $l_noun:literal, $l_item:literal, $l_qty:literal, $l_unit:literal, $l_tag:literal),
+                aux: ($r_tbl:literal, $r_noun:literal, $link_tbl:literal, $audit_tbl:literal, $dist_tbl:literal),
+                groups: ([$g0:literal, $g1:literal, $g2:literal, $g3:literal, $g4:literal, $g5:literal], $dormant:literal)
+            )
+        ),+ $(,)?
+    ) => {
+        [
+            $(
+                DomainLexiconPack {
+                    archetype: SchemaArchetype::$arch,
+                    domain_slug: $slug,
+                    domain_concept: $concept,
+                    primary_metric_concept: $p_metric_concept,
+                    child_metric_concept: $c_metric_concept,
+                    singular_noun: $singular,
+                    slug_prefix: $slug_pfx,
+                    primary_stem: $p_tbl,
+                    composite_k1_stem: $k1,
+                    composite_k2_stem: $k2,
+                    handle_stem: $hdl,
+                    group_stem: $grp,
+                    metric_stem: $met,
+                    rate_stem: $rate,
+                    offset_real_stem: $off_r,
+                    drift_real_stem: $drf_r,
+                    stamp_stem: $stamp,
+                    child_stem: $c_tbl,
+                    child_noun: $c_noun,
+                    child_counted_col: $c_cnt,
+                    child_note_col: $c_note,
+                    mid_status_col: $m_status,
+                    mid_stamp_col: $m_stamp,
+                    mid_states: [$m_open, $m_settled, $m_void],
+                    leaf_stem: $l_tbl,
+                    leaf_noun: $l_noun,
+                    leaf_item_col: $l_item,
+                    leaf_qty_col: $l_qty,
+                    leaf_unit_col: $l_unit,
+                    leaf_item_tag: $l_tag,
+                    right_table: $r_tbl,
+                    right_noun: $r_noun,
+                    link_table: $link_tbl,
+                    audit_table: $audit_tbl,
+                    distractor_stem: $dist_tbl,
+                    domain_groups: [$g0, $g1, $g2, $g3, $g4, $g5],
+                    dormant_group: $dormant,
+                }
+            ),+
+        ]
+    };
+}
 
 mod columns;
 mod eval_domains;
@@ -64,7 +125,8 @@ pub const fn mix64(seed: u64, salt: u64) -> u64 {
     z ^ (z >> 31)
 }
 
-/// Domain-specific semantic concept labels, [`SchemaArchetype`], and base stems for one partition slot.
+/// Domain-rooted semantic concepts, singular noun roots, and authentic secondary table/column
+/// blueprints for one partition slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DomainLexiconPack {
     pub archetype: SchemaArchetype,
@@ -72,11 +134,9 @@ pub struct DomainLexiconPack {
     pub domain_concept: &'static str,
     pub primary_metric_concept: &'static str,
     pub child_metric_concept: &'static str,
+    pub singular_noun: &'static str,
+    pub slug_prefix: &'static str,
     pub primary_stem: &'static str,
-    pub child_stem: &'static str,
-    pub leaf_stem: &'static str,
-    pub distractor_stem: &'static str,
-    pub pk_stem: &'static str,
     pub composite_k1_stem: &'static str,
     pub composite_k2_stem: &'static str,
     pub handle_stem: &'static str,
@@ -86,8 +146,26 @@ pub struct DomainLexiconPack {
     pub offset_real_stem: &'static str,
     pub drift_real_stem: &'static str,
     pub stamp_stem: &'static str,
-    pub slug_prefix: &'static str,
-    pub owner_prefix: &'static str,
+    pub child_stem: &'static str,
+    pub child_noun: &'static str,
+    pub child_counted_col: &'static str,
+    pub child_note_col: &'static str,
+    pub mid_status_col: &'static str,
+    pub mid_stamp_col: &'static str,
+    pub mid_states: [&'static str; 3],
+    pub leaf_stem: &'static str,
+    pub leaf_noun: &'static str,
+    pub leaf_item_col: &'static str,
+    pub leaf_qty_col: &'static str,
+    pub leaf_unit_col: &'static str,
+    pub leaf_item_tag: &'static str,
+    pub right_table: &'static str,
+    pub right_noun: &'static str,
+    pub link_table: &'static str,
+    pub audit_table: &'static str,
+    pub distractor_stem: &'static str,
+    pub domain_groups: [&'static str; 6],
+    pub dormant_group: &'static str,
 }
 
 pub const TRAIN_DOMAIN_COUNT: usize = 26;
@@ -140,7 +218,6 @@ pub fn domain_index_for_archetype(
     debug_assert!(!matching.is_empty(), "every archetype has >= 6 domains");
     matching[archetype_slot % matching.len()].0
 }
-
 
 /// Complete lowercased identifier and string-literal inventory extracted from a world for
 /// empty-intersection verification (`Train ⊥ Eval ⊥ examples/*.sqlite`).

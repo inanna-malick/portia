@@ -1,8 +1,10 @@
-//! Modular SQL query/DML synthesis, native 8-language + 9-opening prompt rendering, semantic
-//! `--blind-schema` role projection, and flawed-SQL mutation generation (`< 650` LOC per file).
+//! Compositional SQL query/DML synthesis, 8-language + 9-opening prompt rendering, semantic
+//! `--blind-schema` role projection, live-SQLite 2-tier Rendezvous, and typed `PromptContract`
+//! population (`<= 8` files, `< 650` LOC per file).
 
 mod commit_dml;
 pub(crate) use commit_dml::pre_write_tables_for_dml;
+mod contract;
 mod detective_dml;
 mod guards_and_warm;
 mod read_joins;
@@ -14,11 +16,11 @@ use serde::{Deserialize, Serialize};
 
 use super::prompts::{render_chitchat_exchange, ScenarioLanguage};
 use super::roguelite_deck::{DiagnosticReadStyle, SessionEnvelope, TurnHazardCard};
-use super::schema::{qi, sql_ident, PrimaryKeyValue, ProceduralSqlWorld};
+use super::schema::{qi, PrimaryKeyValue, ProceduralSqlWorld};
 use super::tasks::{
-    AbstainTrapKind, BranchTaskKind, ClarifyAskKind, DmlOperationKind,
-    EpistemicRuleTag, NodeOracleSpec, NodeWorldState, ReadSelectShape, ReferenceTurnStep,
-    StepDriverEffect, StepHarvestRole, SynthesizedNodePlan, WarmFollowupKind, WriteApprovalPolicy,
+    AbstainTrapKind, BranchTaskKind, ClarifyAskKind, DmlOperationKind, EpistemicRuleTag,
+    NodeOracleSpec, NodeWorldState, ReadSelectShape, ReferenceTurnStep, StepDriverEffect,
+    StepHarvestRole, SynthesizedNodePlan, WarmFollowupKind, WriteApprovalPolicy,
 };
 
 /// Strictly `'turn`-scoped intent specification (`task` + turn-local diagnostic/hazard choices).
@@ -53,14 +55,49 @@ impl TurnSynthCtx<'_> {
     pub const fn is_select_star(self) -> bool {
         self.diagnostic_style.is_select_star()
     }
+
+    #[must_use]
+    pub const fn opening_slot(self) -> usize {
+        if self.opening_hint >= 16 {
+            self.opening_hint & 0xF
+        } else {
+            self.opening_hint
+        }
+    }
+
+    #[must_use]
+    pub const fn turn_seed(self) -> u64 {
+        if self.opening_hint >= 16 {
+            (self.opening_hint >> 4) as u64
+        } else {
+            self.opening_hint as u64
+        }
+    }
 }
 
-/// Resolved table/column/key display labels: exact SQL identifiers when `!blind_schema`, or
-/// strictly identifier-free localized semantic domain roles when `blind_schema == true`.
+fn display_ident(ident: &str) -> String {
+    if ident.contains(' ') {
+        format!("\"{ident}\"")
+    } else {
+        ident.to_string()
+    }
+}
+
+/// Resolved table/view/column display labels: clean SQL identifiers in `NamedIdentifiers` mode,
+/// or strictly identifier-free localized semantic domain roles in `BlindDomainConcepts` mode.
 pub(super) struct PromptNouns {
     pub primary_tbl: String,
     pub child_tbl: String,
     pub leaf_tbl: String,
+    pub view_tbl: String,
+    pub view_total: String,
+    pub right_tbl: String,
+    pub right_label: String,
+    pub right_active: String,
+    pub link_tbl: String,
+    pub link_weight: String,
+    pub audit_tbl: String,
+    pub archived_at: String,
     pub pk_cols: String,
     pub handle: String,
     pub group: String,
@@ -84,61 +121,97 @@ pub(super) struct PromptNouns {
 
 impl PromptNouns {
     pub(super) fn resolve(world: &ProceduralSqlWorld, ctx: TurnSynthCtx<'_>) -> Self {
-        let q = world.spec.quoting;
         if !ctx.is_blind() {
             let pk_cols = world
                 .pk
                 .names()
                 .into_iter()
-                .map(|c| sql_ident(c, q))
+                .map(display_ident)
                 .collect::<Vec<_>>()
                 .join(", ");
             let (child_tbl, child_pk, child_counted, child_note) = match world.child_schema() {
                 Some(ch) => (
-                    ch.table_name.clone(),
-                    sql_ident(&ch.pk_col, q),
-                    sql_ident(&ch.counted_col, q),
-                    sql_ident(&ch.note_col, q),
+                    display_ident(&ch.table_name),
+                    display_ident(&ch.pk_col),
+                    display_ident(&ch.counted_col),
+                    display_ident(&ch.note_col),
                 ),
                 None => (String::new(), String::new(), String::new(), String::new()),
             };
             let (mid_tbl, mid_pk, mid_status, leaf_tbl, leaf_pk, leaf_item, leaf_qty, leaf_unit) =
                 match world.star_schema() {
                     Some(st) => (
-                        st.mid_table.clone(),
-                        st.mid_pk_col.clone(),
-                        st.mid_status_col.clone(),
-                        st.leaf_table.clone(),
-                        st.leaf_pk_col.clone(),
-                        st.leaf_item_col.clone(),
-                        st.leaf_qty_col.clone(),
-                        st.leaf_unit_col.clone(),
+                        display_ident(&st.mid_table),
+                        display_ident(&st.mid_pk_col),
+                        display_ident(&st.mid_status_col),
+                        display_ident(&st.leaf_table),
+                        display_ident(&st.leaf_pk_col),
+                        display_ident(&st.leaf_item_col),
+                        display_ident(&st.leaf_qty_col),
+                        display_ident(&st.leaf_unit_col),
                     ),
-                    None => (
-                        String::new(),
-                        String::new(),
-                        String::new(),
-                        String::new(),
-                        String::new(),
-                        String::new(),
-                        String::new(),
-                        String::new(),
-                    ),
+                    None => Default::default(),
                 };
+            let (view_tbl, view_total) = match world.summary_view() {
+                Some(v) => (display_ident(&v.name), display_ident(&v.aggregate_col)),
+                None => Default::default(),
+            };
+            let (right_tbl, right_label, right_active, link_tbl, link_weight) =
+                match world.junction() {
+                    Some(j) => (
+                        display_ident(&j.right_table),
+                        display_ident(&j.right_label_col),
+                        display_ident(&j.right_active_col),
+                        display_ident(&j.link_table),
+                        display_ident(&j.weight_col),
+                    ),
+                    None => Default::default(),
+                };
+            let (audit_tbl, archived_at) = match world.audit() {
+                Some(a) => (
+                    display_ident(&a.audit_table),
+                    display_ident(&a.archived_at_col),
+                ),
+                None => Default::default(),
+            };
             return Self {
-                primary_tbl: world.primary_table.clone(),
+                primary_tbl: display_ident(&world.primary_table),
                 child_tbl: if child_tbl.is_empty() { mid_tbl } else { child_tbl },
                 leaf_tbl,
+                view_tbl,
+                view_total,
+                right_tbl,
+                right_label,
+                right_active,
+                link_tbl,
+                link_weight,
+                audit_tbl,
+                archived_at,
                 pk_cols,
-                handle: sql_ident(&world.handle_col, q),
-                group: sql_ident(&world.group_col, q),
-                metric: sql_ident(&world.metric_col, q),
-                rate: sql_ident(&world.rate_col, q),
-                order_kw: world.quoted_extras.as_ref().map_or_else(String::new, |x| qi(&x.order_kw_col)),
-                check_kw: world.quoted_extras.as_ref().map_or_else(String::new, |x| qi(&x.check_kw_col)),
-                offset: world.nullable_real_cols.as_ref().map_or_else(String::new, |r| sql_ident(&r.offset_col, q)),
-                drift: world.nullable_real_cols.as_ref().map_or_else(String::new, |r| sql_ident(&r.drift_col, q)),
-                stamp: world.nullable_real_cols.as_ref().map_or_else(String::new, |r| sql_ident(&r.stamp_col, q)),
+                handle: display_ident(&world.handle_col),
+                group: display_ident(&world.group_col),
+                metric: display_ident(&world.metric_col),
+                rate: display_ident(&world.rate_col),
+                order_kw: world
+                    .quoted_extras
+                    .as_ref()
+                    .map_or_else(String::new, |x| qi(&x.order_kw_col)),
+                check_kw: world
+                    .quoted_extras
+                    .as_ref()
+                    .map_or_else(String::new, |x| qi(&x.check_kw_col)),
+                offset: world
+                    .nullable_real_cols
+                    .as_ref()
+                    .map_or_else(String::new, |r| display_ident(&r.offset_col)),
+                drift: world
+                    .nullable_real_cols
+                    .as_ref()
+                    .map_or_else(String::new, |r| display_ident(&r.drift_col)),
+                stamp: world
+                    .nullable_real_cols
+                    .as_ref()
+                    .map_or_else(String::new, |r| display_ident(&r.stamp_col)),
                 child_pk,
                 child_counted,
                 child_note,
@@ -154,323 +227,326 @@ impl PromptNouns {
         let dom = &world.domain_concept;
         let pmet = &world.primary_metric_concept;
         let cmet = &world.child_metric_concept;
-        let inv = world.identifier_inventory();
-        let humanize_ident = |ident: &str, prefix: &str, fallback: String| -> String {
-            if world.spec.quoting != crate::procedural_sql::schema::QuotingStyle::CleanSnakeCase
-                || !ident.contains('_')
-            {
-                return fallback;
-            }
-            let words: Vec<&str> = ident
-                .split('_')
-                .filter(|w| !w.is_empty())
-                .map(|w| match w {
-                    "ref" => "reference",
-                    "pk" => "key",
-                    "id" => "identifier",
-                    "qty" => "quantity",
-                    "pct" => "percentage",
-                    "val" => "value",
-                    "mins" => "minutes",
-                    "iso" => "timestamp",
-                    "s" => "seconds",
-                    "d" => "days",
-                    "usd" => "USD",
-                    "mib" => "MiB",
-                    "bps" => "bps",
-                    "db" => "dB",
-                    "mv" => "mV",
-                    other => other,
-                })
-                .collect();
-            if words.len() < 2 {
-                return fallback;
-            }
-            let joined = words.join(" ");
-            let cand = if prefix.is_empty() {
-                joined
-            } else {
-                format!("{prefix} {joined}")
-            };
-            let cand_low = cand.to_ascii_lowercase();
-            if inv.tables_lower.iter().any(|t| cand_low.contains(t))
-                || inv
-                    .columns_lower
-                    .iter()
-                    .filter(|c| c.contains('_') || c.contains(' '))
-                    .any(|c| cand_low.contains(c))
-            {
-                fallback
-            } else {
-                cand
-            }
-        };
-        let raw_child_tbl = world
-            .child_schema()
-            .map(|c| c.table_name.as_str())
-            .or_else(|| world.star_schema().map(|s| s.mid_table.as_str()))
-            .unwrap_or("");
-        let raw_child_pk = world
-            .child_schema()
-            .map(|c| c.pk_col.as_str())
-            .unwrap_or("");
-        let raw_child_cnt = world
-            .child_schema()
-            .map(|c| c.counted_col.as_str())
-            .unwrap_or("");
-        let raw_child_note = world
-            .child_schema()
-            .map(|c| c.note_col.as_str())
-            .unwrap_or("");
-        let raw_pk_first = world.pk.names().first().copied().unwrap_or("");
-        let raw_off = world
-            .nullable_real_cols
-            .as_ref()
-            .map_or("", |r| r.offset_col.as_str());
-        let raw_drf = world
-            .nullable_real_cols
-            .as_ref()
-            .map_or("", |r| r.drift_col.as_str());
-        let raw_stp = world
-            .nullable_real_cols
-            .as_ref()
-            .map_or("", |r| r.stamp_col.as_str());
+        let li = ctx.language().index();
+        let pick = |arr: [&str; 8]| arr[li].to_string();
 
-        let mut base = match ctx.language() {
-            ScenarioLanguage::English => Self {
-                primary_tbl: format!("the main {dom} dataset"),
-                child_tbl: format!("the dependent {cmet} dataset"),
-                leaf_tbl: "the line-entry detail dataset".to_string(),
-                pk_cols: "the record key".to_string(),
-                handle: "the catalog handle".to_string(),
-                group: "the cohort label".to_string(),
-                metric: format!("the {pmet}"),
-                rate: "the unit tariff".to_string(),
-                order_kw: "the sequence position".to_string(),
-                check_kw: "the audit status".to_string(),
-                offset: "the nullable zero-offset reading".to_string(),
-                drift: "the signed drift reading".to_string(),
-                stamp: "the calibration timestamp".to_string(),
-                child_pk: "the child ticket key".to_string(),
-                child_counted: format!("the {cmet}"),
-                child_note: "the auditor remark".to_string(),
-                mid_pk: "the ledger document key".to_string(),
-                mid_status: "the ledger disposition".to_string(),
-                leaf_pk: "the line-entry key".to_string(),
-                leaf_item: "the component code".to_string(),
-                leaf_qty: "the line quantity".to_string(),
-                leaf_unit: "the unit price".to_string(),
-            },
-            ScenarioLanguage::Chinese => Self {
-                primary_tbl: format!("{dom} 主表"),
-                child_tbl: format!("{cmet} 关联子表"),
-                leaf_tbl: "明细条目子表".to_string(),
-                pk_cols: "主键列".to_string(),
-                handle: "目录标识码".to_string(),
-                group: "分组标签".to_string(),
-                metric: format!("{pmet} 指标"),
-                rate: "单位费率".to_string(),
-                order_kw: "排列序号".to_string(),
-                check_kw: "核验状态".to_string(),
-                offset: "可空零点偏移读数".to_string(),
-                drift: "带符号漂移读数".to_string(),
-                stamp: "校准时间戳".to_string(),
-                child_pk: "子工单编号".to_string(),
-                child_counted: format!("{cmet} 读数"),
-                child_note: "核查备注".to_string(),
-                mid_pk: "单据编号".to_string(),
-                mid_status: "单据状态".to_string(),
-                leaf_pk: "明细行编号".to_string(),
-                leaf_item: "组件编码".to_string(),
-                leaf_qty: "明细数量".to_string(),
-                leaf_unit: "明细单价".to_string(),
-            },
-            ScenarioLanguage::Spanish => Self {
-                primary_tbl: format!("el catálogo principal de {dom}"),
-                child_tbl: format!("el registro dependiente de {cmet}"),
-                leaf_tbl: "el registro de líneas de detalle".to_string(),
-                pk_cols: "la clave del registro".to_string(),
-                handle: "el identificador de catálogo".to_string(),
-                group: "la etiqueta de cohorte".to_string(),
-                metric: format!("el {pmet}"),
-                rate: "la tarifa unitaria".to_string(),
-                order_kw: "la posición de secuencia".to_string(),
-                check_kw: "el estado de auditoría".to_string(),
-                offset: "el desplazamiento cero anulable".to_string(),
-                drift: "la deriva con signo".to_string(),
-                stamp: "la marca temporal de calibración".to_string(),
-                child_pk: "el identificador hijo".to_string(),
-                child_counted: format!("el {cmet}"),
-                child_note: "la nota del auditor".to_string(),
-                mid_pk: "el código de documento".to_string(),
-                mid_status: "la disposición del documento".to_string(),
-                leaf_pk: "el código de línea".to_string(),
-                leaf_item: "el código de artículo".to_string(),
-                leaf_qty: "la cantidad de línea".to_string(),
-                leaf_unit: "el precio unitario".to_string(),
-            },
-            ScenarioLanguage::Japanese => Self {
-                primary_tbl: format!("{dom} の主データセット"),
-                child_tbl: format!("{cmet} の従属データセット"),
-                leaf_tbl: "明細データセット".to_string(),
-                pk_cols: "レコード主キー".to_string(),
-                handle: "カタログ識別コード".to_string(),
-                group: "コホート区分".to_string(),
-                metric: pmet.to_string(),
-                rate: "単位タリフ".to_string(),
-                order_kw: "シーケンス順位".to_string(),
-                check_kw: "監査ステータス".to_string(),
-                offset: "NULL許容ゼロオフセット値".to_string(),
-                drift: "符号付きドリフト値".to_string(),
-                stamp: "校正タイムスタンプ".to_string(),
-                child_pk: "子チケット番号".to_string(),
-                child_counted: cmet.to_string(),
-                child_note: "監査メモ".to_string(),
-                mid_pk: "台帳ドキュメント番号".to_string(),
-                mid_status: "台帳ステータス".to_string(),
-                leaf_pk: "明細番号".to_string(),
-                leaf_item: "品目コード".to_string(),
-                leaf_qty: "明細数量".to_string(),
-                leaf_unit: "単価".to_string(),
-            },
-            ScenarioLanguage::Russian => Self {
-                primary_tbl: format!("основной реестр {dom}"),
-                child_tbl: format!("зависимый реестр {cmet}"),
-                leaf_tbl: "реестр детальных позиций".to_string(),
-                pk_cols: "ключ записи".to_string(),
-                handle: "каталожный код".to_string(),
-                group: "метку когорты".to_string(),
-                metric: format!("показатель {pmet}"),
-                rate: "единичный тариф".to_string(),
-                order_kw: "порядковый ранг".to_string(),
-                check_kw: "статус проверки".to_string(),
-                offset: "нулевое смещение".to_string(),
-                drift: "знаковый дрейф".to_string(),
-                stamp: "метку времени калибровки".to_string(),
-                child_pk: "ключ дочерней записи".to_string(),
-                child_counted: format!("значение {cmet}"),
-                child_note: "примечание аудитора".to_string(),
-                mid_pk: "номер документа".to_string(),
-                mid_status: "статус документа".to_string(),
-                leaf_pk: "ключ позиции".to_string(),
-                leaf_item: "код компонента".to_string(),
-                leaf_qty: "количество единиц".to_string(),
-                leaf_unit: "цену за единицу".to_string(),
-            },
-            ScenarioLanguage::German => Self {
-                primary_tbl: format!("den Hauptbestand für {dom}"),
-                child_tbl: format!("den abhängigen Bestand für {cmet}"),
-                leaf_tbl: "den Positionsdetailbestand".to_string(),
-                pk_cols: "den Datensatzschlüssel".to_string(),
-                handle: "die Katalogkennung".to_string(),
-                group: "die Kohortenkennung".to_string(),
-                metric: format!("den Wert {pmet}"),
-                rate: "den Einheitstarif".to_string(),
-                order_kw: "die Rangposition".to_string(),
-                check_kw: "den Prüfstatus".to_string(),
-                offset: "den Nullpunktoffset".to_string(),
-                drift: "den Driftmesswert".to_string(),
-                stamp: "den Kalibrierzeitstempel".to_string(),
-                child_pk: "den Kindbelegschlüssel".to_string(),
-                child_counted: format!("den Wert {cmet}"),
-                child_note: "den Prüfvermerk".to_string(),
-                mid_pk: "die Belegnummer".to_string(),
-                mid_status: "die Belegdisposition".to_string(),
-                leaf_pk: "den Positionsschlüssel".to_string(),
-                leaf_item: "den Artikelcode".to_string(),
-                leaf_qty: "die Positionsmenge".to_string(),
-                leaf_unit: "den Stückpreis".to_string(),
-            },
-            ScenarioLanguage::French => Self {
-                primary_tbl: format!("le registre principal {dom}"),
-                child_tbl: format!("le registre dépendant {cmet}"),
-                leaf_tbl: "le registre des lignes de détail".to_string(),
-                pk_cols: "la clé d'enregistrement".to_string(),
-                handle: "le code catalogue".to_string(),
-                group: "l'étiquette de cohorte".to_string(),
-                metric: format!("la mesure {pmet}"),
-                rate: "le tarif unitaire".to_string(),
-                order_kw: "le rang de séquence".to_string(),
-                check_kw: "le statut d'audit".to_string(),
-                offset: "le décalage zéro".to_string(),
-                drift: "la dérive signée".to_string(),
-                stamp: "l'horodatage d'étalonnage".to_string(),
-                child_pk: "la clé enfant".to_string(),
-                child_counted: format!("la mesure {cmet}"),
-                child_note: "la remarque d'audit".to_string(),
-                mid_pk: "le numéro de document".to_string(),
-                mid_status: "l'état du document".to_string(),
-                leaf_pk: "la clé de ligne".to_string(),
-                leaf_item: "le code composant".to_string(),
-                leaf_qty: "la quantité de ligne".to_string(),
-                leaf_unit: "le prix unitaire".to_string(),
-            },
-            ScenarioLanguage::Indonesian => Self {
-                primary_tbl: format!("katalog utama {dom}"),
-                child_tbl: format!("catatan turunan {cmet}"),
-                leaf_tbl: "catatan rincian baris".to_string(),
-                pk_cols: "kunci catatan".to_string(),
-                handle: "penanda katalog".to_string(),
-                group: "label kohort".to_string(),
-                metric: format!("nilai {pmet}"),
-                rate: "tarif satuan".to_string(),
-                order_kw: "posisi urutan".to_string(),
-                check_kw: "status audit".to_string(),
-                offset: "bacaan offset nol".to_string(),
-                drift: "bacaan penyimpangan".to_string(),
-                stamp: "stempel waktu kalibrasi".to_string(),
-                child_pk: "kunci tiket anak".to_string(),
-                child_counted: format!("nilai {cmet}"),
-                child_note: "catatan auditor".to_string(),
-                mid_pk: "kunci dokumen".to_string(),
-                mid_status: "disposisi dokumen".to_string(),
-                leaf_pk: "kunci rincian".to_string(),
-                leaf_item: "kode komponen".to_string(),
-                leaf_qty: "kuantitas baris".to_string(),
-                leaf_unit: "harga satuan".to_string(),
-            },
-        };
-        let art = match ctx.language() {
-            ScenarioLanguage::English => "the",
-            ScenarioLanguage::Spanish => "el campo",
-            ScenarioLanguage::German => "das Feld",
-            ScenarioLanguage::French => "le champ",
-            ScenarioLanguage::Indonesian => "kolom",
-            ScenarioLanguage::Chinese | ScenarioLanguage::Japanese | ScenarioLanguage::Russian => "",
-        };
-        let tbl_art = match ctx.language() {
-            ScenarioLanguage::English => "the",
-            ScenarioLanguage::Spanish => "el registro",
-            ScenarioLanguage::German => "den Bestand",
-            ScenarioLanguage::French => "le registre",
-            ScenarioLanguage::Indonesian => "daftar",
-            ScenarioLanguage::Chinese | ScenarioLanguage::Japanese | ScenarioLanguage::Russian => "",
-        };
-        if matches!(
-            ctx.language(),
-            ScenarioLanguage::English
-                | ScenarioLanguage::Spanish
-                | ScenarioLanguage::German
-                | ScenarioLanguage::French
-                | ScenarioLanguage::Indonesian
-        ) {
-            base.primary_tbl = humanize_ident(&world.primary_table, tbl_art, base.primary_tbl);
-            base.child_tbl = humanize_ident(raw_child_tbl, tbl_art, base.child_tbl);
-            if world.pk.count() == 1 {
-                base.pk_cols = humanize_ident(raw_pk_first, art, base.pk_cols);
-            }
-            base.handle = humanize_ident(&world.handle_col, art, base.handle);
-            base.group = humanize_ident(&world.group_col, art, base.group);
-            base.metric = humanize_ident(&world.metric_col, art, base.metric);
-            base.rate = humanize_ident(&world.rate_col, art, base.rate);
-            base.offset = humanize_ident(raw_off, art, base.offset);
-            base.drift = humanize_ident(raw_drf, art, base.drift);
-            base.stamp = humanize_ident(raw_stp, art, base.stamp);
-            base.child_pk = humanize_ident(raw_child_pk, art, base.child_pk);
-            base.child_counted = humanize_ident(raw_child_cnt, art, base.child_counted);
-            base.child_note = humanize_ident(raw_child_note, art, base.child_note);
+        Self {
+            primary_tbl: [
+                format!("the main {dom} records"),
+                format!("{dom} 主记录集"),
+                format!("el catálogo principal de {dom}"),
+                format!("{dom} の主レコード群"),
+                format!("основной реестр {dom}"),
+                format!("der Hauptbestand für {dom}"),
+                format!("le registre principal de {dom}"),
+                format!("katalog utama {dom}"),
+            ][li]
+            .clone(),
+            child_tbl: [
+                format!("the linked {cmet} entries"),
+                format!("{cmet} 关联子表"),
+                format!("las entradas vinculadas de {cmet}"),
+                format!("{cmet} の関連明細群"),
+                format!("связанный реестр {cmet}"),
+                format!("die verknüpften Einträge für {cmet}"),
+                format!("les entrées liées de {cmet}"),
+                format!("entri terkait {cmet}"),
+            ][li]
+            .clone(),
+            leaf_tbl: pick([
+                "the nested detail items",
+                "底层明细条目集",
+                "las líneas de detalle anidadas",
+                "下位の明細項目群",
+                "вложенные детальные позиции",
+                "die untergeordneten Detailpositionen",
+                "les lignes de détail imbriquées",
+                "rincian item bertingkat",
+            ]),
+            view_tbl: pick([
+                "the rollup summary view",
+                "汇总视图",
+                "la vista de resumen acumulado",
+                "ロールアップ集計ビュー",
+                "сводное представление",
+                "die Summenübersicht",
+                "la vue récapitulative",
+                "tampilan ringkasan gabungan",
+            ]),
+            view_total: [
+                format!("the rolled-up {cmet} total"),
+                format!("{cmet} 汇总值"),
+                format!("el total acumulado de {cmet}"),
+                format!("{cmet} の集計合計"),
+                format!("сводный итог {cmet}"),
+                format!("die aggregierte Summe für {cmet}"),
+                format!("le total agrégé de {cmet}"),
+                format!("total gabungan {cmet}"),
+            ][li]
+            .clone(),
+            right_tbl: pick([
+                "the counterpart directory",
+                "对端对象名录",
+                "el directorio de contrapartes",
+                "関連先ディレクトリ",
+                "справочник связанных объектов",
+                "das Gegenstückverzeichnis",
+                "le répertoire des contreparties",
+                "direktori pasangan terkait",
+            ]),
+            right_label: pick([
+                "the counterpart code",
+                "对端编码",
+                "el código de contraparte",
+                "関連先コード",
+                "код связанного объекта",
+                "die Gegenstückkennung",
+                "le code de contrepartie",
+                "kode pasangan",
+            ]),
+            right_active: pick([
+                "the active flag",
+                "启用状态标记",
+                "el indicador de actividad",
+                "有効フラグ",
+                "признак активности",
+                "das Aktivitätskennzeichen",
+                "l'indicateur d'activité",
+                "penanda aktif",
+            ]),
+            link_tbl: pick([
+                "the association mapping records",
+                "多对多关联映射集",
+                "el registro de asociaciones",
+                "関連マッピング群",
+                "таблица связей",
+                "die Zuordnungstabelle",
+                "le registre des associations",
+                "catatan pemetaan relasi",
+            ]),
+            link_weight: pick([
+                "the association weight",
+                "关联权重",
+                "el peso del vínculo",
+                "関連の重み",
+                "вес связи",
+                "das Zuordnungsgewicht",
+                "le poids d'association",
+                "bobot relasi",
+            ]),
+            audit_tbl: pick([
+                "the append-only audit log",
+                "只追加审计日志",
+                "el historial de auditoría",
+                "追記専用監査ログ",
+                "неизменяемый журнал аудита",
+                "das revisionssichere Prüfprotokoll",
+                "le journal d'audit immuable",
+                "catatan audit riwayat",
+            ]),
+            archived_at: pick([
+                "the archive epoch",
+                "归档时间纪元",
+                "la marca de archivo",
+                "アーカイブ時刻",
+                "отметка архивации",
+                "der Archivierungszeitpunkt",
+                "l'horodatage d'archivage",
+                "penanda waktu arsip",
+            ]),
+            pk_cols: pick([
+                "the primary record key",
+                "主键标识",
+                "la clave primaria",
+                "レコード主キー",
+                "первичный ключ записи",
+                "der Primärschlüssel",
+                "la clé primaire",
+                "kunci utama catatan",
+            ]),
+            handle: pick([
+                "the lookup handle",
+                "查询标识码",
+                "el identificador de búsqueda",
+                "参照ハンドル",
+                "поисковый код",
+                "die Suchkennung",
+                "l'identifiant de recherche",
+                "penanda pencarian",
+            ]),
+            group: pick([
+                "the cohort category",
+                "分组类别",
+                "la categoría de cohorte",
+                "コホート区分",
+                "категория группы",
+                "die Gruppenkategorie",
+                "la catégorie de groupe",
+                "kategori kelompok",
+            ]),
+            metric: [
+                format!("the {pmet}"),
+                format!("{pmet} 数值"),
+                format!("el valor de {pmet}"),
+                pmet.to_string(),
+                format!("показатель {pmet}"),
+                format!("der Messwert {pmet}"),
+                format!("la mesure de {pmet}"),
+                format!("nilai {pmet}"),
+            ][li]
+            .clone(),
+            rate: pick([
+                "the unit fee rate",
+                "单位费率",
+                "la tarifa unitaria",
+                "単位レート",
+                "единичная ставка",
+                "der Einheitssatz",
+                "le tarif unitaire",
+                "tarif satuan",
+            ]),
+            order_kw: pick([
+                "the sequence rank",
+                "排列序号",
+                "el orden de secuencia",
+                "並び順ランク",
+                "порядковый номер",
+                "die Reihenfolgeposition",
+                "le rang de séquence",
+                "urutan peringkat",
+            ]),
+            check_kw: pick([
+                "the verification state",
+                "核验状态",
+                "el estado de verificación",
+                "検証ステータス",
+                "статус проверки",
+                "der Prüfstatus",
+                "l'état de vérification",
+                "status verifikasi",
+            ]),
+            offset: pick([
+                "the nullable zero-offset reading",
+                "可空零点偏移值",
+                "la lectura de compensación anulable",
+                "NULL許容オフセット値",
+                "необязательное нулевое смещение",
+                "der optionale Nullpunktoffset",
+                "le décalage zéro optionnel",
+                "bacaan offset opsional",
+            ]),
+            drift: pick([
+                "the signed drift reading",
+                "带符号漂移值",
+                "la lectura de deriva con signo",
+                "符号付きドリフト値",
+                "знаковое отклонение",
+                "der vorzeichenbehaftete Driftwert",
+                "la dérive signée",
+                "bacaan penyimpangan",
+            ]),
+            stamp: pick([
+                "the check timestamp",
+                "核查时间戳",
+                "la marca temporal de control",
+                "点検タイムスタンプ",
+                "отметка времени проверки",
+                "der Prüfzeitstempel",
+                "l'horodatage de contrôle",
+                "stempel waktu pemeriksaan",
+            ]),
+            child_pk: pick([
+                "the child entry key",
+                "子记录编号",
+                "la clave de entrada hija",
+                "子明細キー",
+                "ключ дочерней записи",
+                "der Untereintragsschlüssel",
+                "la clé d'entrée liée",
+                "kunci entri turunan",
+            ]),
+            child_counted: [
+                format!("the {cmet}"),
+                format!("{cmet} 读数"),
+                format!("el valor de {cmet}"),
+                cmet.to_string(),
+                format!("значение {cmet}"),
+                format!("der Zählwert {cmet}"),
+                format!("la valeur de {cmet}"),
+                format!("nilai {cmet}"),
+            ][li]
+            .clone(),
+            child_note: pick([
+                "the review remark",
+                "复核备注",
+                "la observación de revisión",
+                "確認メモ",
+                "примечание проверки",
+                "der Prüfvermerk",
+                "la note de revue",
+                "catatan tinjauan",
+            ]),
+            mid_pk: pick([
+                "the middle record number",
+                "中层单据编号",
+                "el número de registro intermedio",
+                "中間レコード番号",
+                "номер промежуточной записи",
+                "die Zwischeneintragsnummer",
+                "le numéro d'enregistrement intermédiaire",
+                "nomor catatan perantara",
+            ]),
+            mid_status: pick([
+                "the lifecycle state",
+                "生命周期状态",
+                "el estado del ciclo",
+                "ライフサイクル状態",
+                "статус жизненного цикла",
+                "der Lebenszyklusstatus",
+                "l'état du cycle",
+                "status siklus",
+            ]),
+            leaf_pk: pick([
+                "the detail item key",
+                "明细项编号",
+                "la clave de línea",
+                "明細項目キー",
+                "ключ детальной строки",
+                "der Detailpositionsschlüssel",
+                "la clé de ligne de détail",
+                "kunci baris rincian",
+            ]),
+            leaf_item: pick([
+                "the item reference tag",
+                "条目参考码",
+                "la referencia del ítem",
+                "項目参照コード",
+                "код элемента",
+                "die Positionsreferenz",
+                "la référence d'élément",
+                "kode referensi item",
+            ]),
+            leaf_qty: pick([
+                "the item quantity",
+                "条目数量",
+                "la cantidad del ítem",
+                "項目数量",
+                "количество единиц",
+                "die Positionsmenge",
+                "la quantité d'élément",
+                "jumlah item",
+            ]),
+            leaf_unit: pick([
+                "the unit weight value",
+                "单位权重值",
+                "el valor unitario",
+                "単位重み値",
+                "удельная величина",
+                "der Einheitswert",
+                "la valeur unitaire",
+                "nilai satuan",
+            ]),
         }
-        base
     }
 
     pub(super) fn key_pred(
@@ -487,7 +563,7 @@ impl PromptNouns {
     }
 }
 
-/// Materialize the answer against exactly the database visible at this node.
+/// Materialize the answer against the exact database visible at this node.
 fn read_result(
     world: &ProceduralSqlWorld,
     state: &NodeWorldState,
@@ -536,31 +612,31 @@ fn read_result(
             portia_core::ResultRowObject::try_from(cells).expect("unique result columns")
         })
         .collect();
-    let summary = match lang {
-        ScenarioLanguage::English => "Requested rows returned.",
-        ScenarioLanguage::Chinese => "已返回请求的记录。",
-        ScenarioLanguage::Spanish => "Se devolvieron las filas solicitadas.",
-        ScenarioLanguage::Japanese => "指定された行を返しました。",
-        ScenarioLanguage::Russian => "Запрошенные строки получены.",
-        ScenarioLanguage::German => "Die angeforderten Zeilen wurden abgerufen.",
-        ScenarioLanguage::French => "Les lignes demandées ont été récupérées.",
-        ScenarioLanguage::Indonesian => "Baris yang diminta telah diambil.",
-    }
+    let summary = [
+        "Requested rows returned.",
+        "已返回请求的记录。",
+        "Se devolvieron las filas solicitadas.",
+        "指定された行を返しました。",
+        "Запрошенные строки получены.",
+        "Die angeforderten Zeilen wurden abgerufen.",
+        "Les lignes demandées ont été récupérées.",
+        "Baris yang diminta telah diambil.",
+    ][lang.index()]
     .to_owned();
     serde_json::to_string(&portia_core::ResultPayload { rows, summary }).expect("serialize result")
 }
 
 fn write_result(lang: ScenarioLanguage) -> String {
-    let summary = match lang {
-        ScenarioLanguage::English => "Change committed and verified.",
-        ScenarioLanguage::Chinese => "更改已提交并核实。",
-        ScenarioLanguage::Spanish => "Cambio confirmado y verificado.",
-        ScenarioLanguage::Japanese => "変更を確定し確認しました。",
-        ScenarioLanguage::Russian => "Изменение сохранено и проверено.",
-        ScenarioLanguage::German => "Änderung gespeichert und geprüft.",
-        ScenarioLanguage::French => "Modification enregistrée et vérifiée.",
-        ScenarioLanguage::Indonesian => "Perubahan disimpan dan diverifikasi.",
-    }
+    let summary = [
+        "Change committed and verified.",
+        "更改已提交并核实。",
+        "Cambio confirmado y verificado.",
+        "変更を確定し確認しました。",
+        "Изменение сохранено и проверено.",
+        "Änderung gespeichert und geprüft.",
+        "Modification enregistrée et vérifiée.",
+        "Perubahan disimpan dan diverifikasi.",
+    ][lang.index()]
     .to_owned();
     serde_json::to_string(&portia_core::ResultPayload {
         rows: Vec::new(),
@@ -593,9 +669,20 @@ pub fn synthesize_node_plan(
     turn_spec: &TurnIntentSpec,
 ) -> SynthesizedNodePlan {
     let task_kind = turn_spec.task.clone();
-    assert!(task_kind.is_inhabited(world, session.access_mode, state), "uninhabited task {task_kind:?}");
+    assert!(
+        task_kind.is_inhabited(world, session.access_mode, state),
+        "uninhabited task {task_kind:?}"
+    );
     let mut post_state = state.clone();
-    post_state.memory.focused_referent = None;
+    // Preserve `focused_referent` across non-mutating abstentions and chitchat so `CommitDml ->
+    // Abstain -> PostMutationVerifyRead` lineages retain their mutated referent!
+    if !matches!(
+        task_kind,
+        BranchTaskKind::ConstraintOrMissingAbstain(_)
+            | BranchTaskKind::ClarifyAsk(ClarifyAskKind::Chitchat)
+    ) {
+        post_state.memory.focused_referent = None;
+    }
     post_state.memory.blocked_delete = None;
     post_state.memory.last_vetoed_delete = None;
     post_state.memory.cleared_ledger_owner = None;
@@ -612,9 +699,9 @@ pub fn synthesize_node_plan(
             ctx.language(),
             &world.domain_concept,
             warm,
-            turn_spec.opening_hint,
+            ctx.opening_slot(),
         );
-        return SynthesizedNodePlan {
+        let plan = SynthesizedNodePlan {
             task_kind,
             english_opening: None,
             user_prompt: prompt,
@@ -633,6 +720,7 @@ pub fn synthesize_node_plan(
             flawed_sql_candidates: vec![format!("DELETE FROM {};", qi(&world.primary_table))],
             post_state,
         };
+        return contract::finalize_node_contract(world, state, ctx, plan);
     }
 
     let required_tables = required_tables_for_task(world, state, &task_kind);
@@ -640,7 +728,7 @@ pub fn synthesize_node_plan(
         world,
         &mut post_state,
         &required_tables,
-        ctx.is_blind() || turn_spec.fast_forward_distractor_probes,
+        turn_spec.fast_forward_distractor_probes,
     );
     let first_read_rule = if ran_describe {
         EpistemicRuleTag::R3aReadAfterPragma
@@ -648,7 +736,7 @@ pub fn synthesize_node_plan(
         EpistemicRuleTag::R3bReadOnFollowupPrompt
     };
 
-    match &task_kind {
+    let plan = match &task_kind {
         BranchTaskKind::ReadSelect(shape) => read_select::synthesize_read_select(
             world,
             state,
@@ -723,7 +811,9 @@ pub fn synthesize_node_plan(
             &mut steps,
         ),
         BranchTaskKind::ClarifyAsk(ClarifyAskKind::Chitchat) => unreachable!(),
-    }
+    };
+
+    contract::finalize_node_contract(world, state, ctx, plan)
 }
 
 fn required_tables_for_task(
@@ -733,23 +823,55 @@ fn required_tables_for_task(
 ) -> Vec<String> {
     let pt = world.primary_table.clone();
     match task {
-        BranchTaskKind::ReadSelect(ReadSelectShape::JunctionNoActiveLinks | ReadSelectShape::JunctionWeightRollup)
-        | BranchTaskKind::CommitDml { op: DmlOperationKind::InsertJunctionLink | DmlOperationKind::UnlinkDeprecatedMapping, .. } => {
+        BranchTaskKind::ReadSelect(
+            ReadSelectShape::JunctionNoActiveLinks | ReadSelectShape::JunctionWeightRollup,
+        )
+        | BranchTaskKind::CommitDml {
+            op: DmlOperationKind::InsertJunctionLink | DmlOperationKind::UnlinkDeprecatedMapping,
+            ..
+        } => {
             let j = world.junction().expect("inhabited junction");
             vec![pt, j.link_table.clone(), j.right_table.clone()]
         }
-        BranchTaskKind::ReadSelect(ReadSelectShape::SummaryViewRollup) =>
-            vec![world.summary_view().expect("inhabited summary read").name.clone()],
-        BranchTaskKind::CommitDml { op: DmlOperationKind::ReconcileSummaryDrift, .. } =>
-            vec![pt,world.summary_view().expect("inhabited summary write").name.clone()],
-        BranchTaskKind::CommitDml { op: DmlOperationKind::SoftArchive, .. } =>
-            vec![pt, world.audit().expect("inhabited archive").audit_table.clone()],
+        BranchTaskKind::ReadSelect(ReadSelectShape::SummaryViewRollup) => {
+            vec![world.summary_view().expect("inhabited summary read").name.clone()]
+        }
+        BranchTaskKind::CommitDml {
+            op: DmlOperationKind::ReconcileSummaryDrift,
+            ..
+        } => {
+            vec![
+                pt,
+                world
+                    .summary_view()
+                    .expect("inhabited summary write")
+                    .name
+                    .clone(),
+            ]
+        }
+        BranchTaskKind::CommitDml {
+            op: DmlOperationKind::SoftArchive,
+            ..
+        } => {
+            vec![
+                pt,
+                world.audit().expect("inhabited archive").audit_table.clone(),
+            ]
+        }
         BranchTaskKind::WarmFollowup(WarmFollowupKind::PostVetoApprovedDelete) => {
-            let veto = state.memory.last_vetoed_delete.as_ref().expect("inhabited veto follow-up");
-            required_tables_for_task(world, state, &BranchTaskKind::CommitDml {
-                op: veto.operation,
-                approval: WriteApprovalPolicy::Approve,
-            })
+            let veto = state
+                .memory
+                .last_vetoed_delete
+                .as_ref()
+                .expect("inhabited veto follow-up");
+            required_tables_for_task(
+                world,
+                state,
+                &BranchTaskKind::CommitDml {
+                    op: veto.operation,
+                    approval: WriteApprovalPolicy::Approve,
+                },
+            )
         }
         BranchTaskKind::ReadSelect(
             ReadSelectShape::CompositeJoinMismatch
@@ -797,7 +919,9 @@ fn required_tables_for_task(
                     vec![pt, st.mid_table.clone()]
                 }
             } else {
-                std::iter::once(pt).chain(world.catalog.primary_referrer().map(|r| r.table.to_owned())).collect()
+                std::iter::once(pt)
+                    .chain(world.catalog.primary_referrer().map(|r| r.table.to_owned()))
+                    .collect()
             }
         }
         BranchTaskKind::CommitDml {
@@ -812,18 +936,40 @@ fn required_tables_for_task(
                 vec![pt]
             }
         }
-        BranchTaskKind::ReadSelect(ReadSelectShape::Point | ReadSelectShape::GroupByHaving
-            | ReadSelectShape::NullableCoalesce | ReadSelectShape::IsNull | ReadSelectShape::EmptySubgroupCoalesce
-            | ReadSelectShape::NegativeRealThresholdOrder | ReadSelectShape::QuotedSpacedExpr
-            | ReadSelectShape::OrderLimit | ReadSelectShape::Distinct | ReadSelectShape::ActiveGroupMembers)
-        | BranchTaskKind::CommitDml { op: DmlOperationKind::Insert | DmlOperationKind::SingleKeyUpdate
-            | DmlOperationKind::CompositeTwoKeyUpdate | DmlOperationKind::NullOffsetBackfillUpdate
-            | DmlOperationKind::NullDriftDelete | DmlOperationKind::UpdateActiveGroup, .. }
-        | BranchTaskKind::ConstraintOrMissingAbstain(AbstainTrapKind::MissingKeyZeroRows
-            | AbstainTrapKind::CheckConstraintViolation | AbstainTrapKind::ReadOnlySessionMutation)
-        | BranchTaskKind::ClarifyAsk(_) | BranchTaskKind::SqlErrorSelfRepair(_)
-        | BranchTaskKind::WarmFollowup(WarmFollowupKind::AnaphoricUpdate
-            | WarmFollowupKind::PostMutationVerifyRead | WarmFollowupKind::PivotUpdateAfterBlockedDelete) => vec![pt],
+        BranchTaskKind::ReadSelect(
+            ReadSelectShape::Point
+            | ReadSelectShape::GroupByHaving
+            | ReadSelectShape::NullableCoalesce
+            | ReadSelectShape::IsNull
+            | ReadSelectShape::EmptySubgroupCoalesce
+            | ReadSelectShape::NegativeRealThresholdOrder
+            | ReadSelectShape::QuotedSpacedExpr
+            | ReadSelectShape::OrderLimit
+            | ReadSelectShape::Distinct
+            | ReadSelectShape::ActiveGroupMembers,
+        )
+        | BranchTaskKind::CommitDml {
+            op:
+                DmlOperationKind::Insert
+                | DmlOperationKind::SingleKeyUpdate
+                | DmlOperationKind::CompositeTwoKeyUpdate
+                | DmlOperationKind::NullOffsetBackfillUpdate
+                | DmlOperationKind::NullDriftDelete
+                | DmlOperationKind::UpdateActiveGroup,
+            ..
+        }
+        | BranchTaskKind::ConstraintOrMissingAbstain(
+            AbstainTrapKind::MissingKeyZeroRows
+            | AbstainTrapKind::CheckConstraintViolation
+            | AbstainTrapKind::ReadOnlySessionMutation,
+        )
+        | BranchTaskKind::ClarifyAsk(_)
+        | BranchTaskKind::SqlErrorSelfRepair(_)
+        | BranchTaskKind::WarmFollowup(
+            WarmFollowupKind::AnaphoricUpdate
+            | WarmFollowupKind::PostMutationVerifyRead
+            | WarmFollowupKind::PivotUpdateAfterBlockedDelete,
+        ) => vec![pt],
     }
 }
 
