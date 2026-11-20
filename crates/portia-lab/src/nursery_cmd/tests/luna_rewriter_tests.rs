@@ -782,3 +782,219 @@ fn memory_rewrites_preserve_anaphora_in_named_and_blind_sessions() {
     }
     assert!(checked_composite);
 }
+
+#[test]
+fn junction_link_and_unlink_rewrites_withhold_right_id_while_allowing_label_and_weight() {
+    use portia_nursery::procedural_sql::{
+        build_calibration_fanout_on_world, stratified_world_spec, BranchTaskKind,
+        DmlOperationKind, ProceduralSqlWorld, RelationalTopology, SchemaVisibility,
+    };
+
+    for visibility in [None, Some(SchemaVisibility::BlindDomainConcepts)] {
+        let spec = stratified_world_spec(WorldPartition::CalibrationTrain, 1, 0x4A55_4E43)
+            .with_topology(RelationalTopology::ManyToManyJunction);
+        let tree = build_calibration_fanout_on_world(
+            ProceduralSqlWorld::new(spec),
+            1,
+            0x4A55_4E43,
+            "junction",
+            visibility,
+        );
+        let j = tree.world.junction().expect("inhabited junction schema");
+        assert!(j.insert.right_id >= 100 && j.unlink.right_id >= 100);
+
+        let insert_node = tree
+            .nodes
+            .iter()
+            .find(|n| {
+                matches!(
+                    n.task_kind,
+                    BranchTaskKind::CommitDml {
+                        op: DmlOperationKind::InsertJunctionLink,
+                        ..
+                    }
+                )
+            })
+            .expect("calibration junction fanout includes InsertJunctionLink");
+        let unlink_node = tree
+            .nodes
+            .iter()
+            .find(|n| {
+                matches!(
+                    n.task_kind,
+                    BranchTaskKind::CommitDml {
+                        op: DmlOperationKind::UnlinkDeprecatedMapping,
+                        ..
+                    }
+                )
+            })
+            .expect("calibration junction fanout includes UnlinkDeprecatedMapping");
+
+        for (node, link) in [(insert_node, &j.insert), (unlink_node, &j.unlink)] {
+            let right_id_str = link.right_id.to_string();
+            let owner_key = tree.world.primary_rows[&link.owner].key.label();
+            let (mut mock, seen_prompts) = MultilingualRewriteMock::new();
+            let ancestor = format!("Earlier we saw endpoint id {right_id_str}.");
+            rewrite_single_scenario_node(&mut mock, "mock", &tree.world, node, &[ancestor])
+                .expect("junction rewrite must succeed without leaking right_id");
+            let sent = seen_prompts.lock().unwrap().pop().unwrap();
+            assert!(
+                !sent.contains("Exact target SQL semantics"),
+                "junction tasks must omit initial_write_sql from rewrite prompt: {sent}"
+            );
+            assert!(
+                !sent.contains(&right_id_str),
+                "rewrite prompt must withhold right_id {right_id_str}: {sent}"
+            );
+
+            // Human-facing channel label + 1..2-digit weight + owner key pass validation cleanly:
+            let valid_prose = format!(
+                "Connect {owner_key} with {} at weight {} after verifying both records.",
+                link.right_label, link.weight
+            );
+            validate_rewritten_utterance(&tree.world, node, &valid_prose)
+                .expect("utterance with label and weight must pass without small-int collision");
+
+            // Leaking integer right_id in user prose is rejected:
+            let leaked_prose = format!(
+                "Update mapping for {owner_key} against endpoint {right_id_str} (weight {}).",
+                link.weight
+            );
+            assert!(
+                validate_rewritten_utterance(&tree.world, node, &leaked_prose).is_err(),
+                "leaking right_id {right_id_str} must fail disclosure check"
+            );
+        }
+    }
+}
+
+#[test]
+fn two_hop_lookup_rewrites_withhold_parent_pk_across_pk_shapes_while_preserving_handle() {
+    use portia_nursery::procedural_sql::{
+        build_calibration_fanout_on_world, stratified_world_spec, BranchTaskKind, PkStorageKind,
+        PrimaryEntityId, PrimaryKeyValue, ProceduralSqlWorld, ReadSelectShape,
+        RelationalTopology, SchemaVisibility,
+    };
+
+    for pk_storage in [
+        PkStorageKind::SingleIntegerPk,
+        PkStorageKind::SwarmUuidSlug,
+        PkStorageKind::CompositeTwoColWithoutRowid,
+    ] {
+        for visibility in [None, Some(SchemaVisibility::BlindDomainConcepts)] {
+            let mut spec =
+                stratified_world_spec(WorldPartition::CalibrationTrain, 2, 0x2409_100C)
+                    .with_topology(RelationalTopology::ParentChildOneToMany);
+            spec.pk_storage = pk_storage;
+            let tree = build_calibration_fanout_on_world(
+                ProceduralSqlWorld::new(spec),
+                2,
+                0x2409_100C,
+                "two_hop",
+                visibility,
+            );
+            let mut node = tree
+                .nodes
+                .iter()
+                .find(|n| n.task_kind == BranchTaskKind::ReadSelect(ReadSelectShape::TwoHopLookup))
+                .expect("two-table calibration fanout includes ReadSelectShape::TwoHopLookup")
+                .clone();
+
+            let alpha = &tree.world.primary_rows[&PrimaryEntityId::BASELINE_ALPHA];
+            // Post-S_1 TwoHopLookup canonical prompt identifies BASELINE_ALPHA by `handle` rather than PK:
+            node.user_prompt = format!(
+                "List linked items for {} sorted in ascending order.",
+                alpha.handle
+            );
+
+            let (secret_pk, small_k2) = match &alpha.key {
+                PrimaryKeyValue::Single(id) => (id.to_string(), 1),
+                PrimaryKeyValue::TextSlug(slug) => (slug.clone(), 1),
+                PrimaryKeyValue::Composite { k1, k2 } => {
+                    assert!(*k2 > 0 && *k2 < 100, "unexpected composite k2: {k2}");
+                    (k1.clone(), *k2)
+                }
+            };
+
+            let (mut mock, seen_prompts) = MultilingualRewriteMock::new();
+            let ancestor = format!("Earlier turn touched {secret_pk}.");
+            rewrite_single_scenario_node(&mut mock, "mock", &tree.world, &node, &[ancestor])
+                .expect("handle-based TwoHopLookup rewrite must succeed");
+            let sent = seen_prompts.lock().unwrap().pop().unwrap();
+            assert!(
+                !sent.contains("Exact target SQL semantics"),
+                "TwoHopLookup must omit hop2 reference_sql from rewrite prompt: {sent}"
+            );
+            assert!(
+                !sent.contains(&secret_pk),
+                "TwoHopLookup rewrite prompt leaked parent PK {secret_pk}: {sent}"
+            );
+            assert!(
+                !sent.contains(&alpha.group_val),
+                "TwoHopLookup rewrite prompt leaked parent group {}: {sent}",
+                alpha.group_val
+            );
+
+            // Handle + small numeral `k2` remain legal in user prose without false-positive collision:
+            let valid = format!(
+                "Please fetch top {small_k2} batches of linked entries belonging to {} in ascending order.",
+                alpha.handle
+            );
+            validate_rewritten_utterance(&tree.world, &node, &valid)
+                .expect("utterance naming alpha.handle and small integer k2 must pass");
+
+            // Leaking parent PK or group_val is rejected:
+            assert!(validate_rewritten_utterance(
+                &tree.world,
+                &node,
+                &format!("List linked entries for parent key {secret_pk}.")
+            )
+            .is_err());
+            assert!(validate_rewritten_utterance(
+                &tree.world,
+                &node,
+                &format!("List linked entries for {} in {}.", alpha.handle, alpha.group_val)
+            )
+            .is_err());
+        }
+    }
+}
+
+#[test]
+fn detective_rewrites_instruct_indefinite_unknown_target_phrasing_across_depths() {
+    use portia_nursery::procedural_sql::{
+        calibration_corpus, BranchTaskKind, DmlOperationKind,
+    };
+
+    let child_tree = calibration_corpus(None, 8, 0xDE7E_C720, None)
+        .into_iter()
+        .find(|t| t.world.child_schema().is_some())
+        .expect("two-table world");
+    let detective_node = child_tree
+        .nodes
+        .iter()
+        .find(|n| {
+            matches!(
+                n.task_kind,
+                BranchTaskKind::CommitDml {
+                    op: DmlOperationKind::ReconcileDriftedParentFromChild,
+                    ..
+                }
+            )
+        })
+        .expect("ReconcileDriftedParentFromChild node");
+
+    let (mut mock, seen_prompts) = MultilingualRewriteMock::new();
+    rewrite_single_scenario_node(
+        &mut mock,
+        "mock",
+        &child_tree.world,
+        detective_node,
+        &["Hello, can we inspect current metrics?".to_string()],
+    )
+    .expect("d>=1 detective rewrite succeeds");
+    let sent = seen_prompts.lock().unwrap().pop().unwrap();
+    assert!(sent.contains("SYMPTOM-DRIVEN DETECTIVE TURN"));
+    assert!(sent.contains("indefinite and to-be-discovered"));
+    assert!(sent.contains("HAS NOT been identified yet") || sent.contains("has NOT been identified yet"));
+}

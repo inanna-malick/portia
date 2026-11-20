@@ -6,7 +6,6 @@
 //! into idiomatic 8-language human requests with zero SQL syntax coaching and strict
 //! `blind_schema` identifier isolation.
 
-use portia_nursery::procedural_sql::{PrimaryEntityId};
 use super::forensics::ForensicFailurePacket;
 use crate::nursery_cmd::NurserySynthMode;
 use crate::synth_user::{
@@ -18,9 +17,9 @@ use crate::worker_pool::run_on_lab_runtime;
 use anyhow::{bail, Context, Result};
 use futures::stream::{self, StreamExt, TryStreamExt};
 use portia_nursery::procedural_sql::{
-    BranchTaskKind, ClarifyAskKind, DmlOperationKind, NodeOracleSpec,
-    PrimaryKeyValue, ProceduralSqlWorld, ScenarioBranchNode, WarmFollowupKind,
-    ScenarioBranchTree,
+    BranchTaskKind, ClarifyAskKind, DmlOperationKind, NodeOracleSpec, PrimaryEntityId,
+    PrimaryKeyValue, ProceduralSqlWorld, ReadSelectShape, ScenarioBranchNode, ScenarioBranchTree,
+    WarmFollowupKind,
 };
 use portia_sql::session::strip_markdown_code_fence;
 use serde::{Deserialize, Serialize};
@@ -269,6 +268,18 @@ fn is_memory_task(node: &ScenarioBranchNode) -> bool {
     )
 }
 
+fn is_lookup_key_withheld_task(node: &ScenarioBranchNode) -> bool {
+    matches!(
+        node.task_kind,
+        BranchTaskKind::ReadSelect(ReadSelectShape::TwoHopLookup)
+            | BranchTaskKind::CommitDml {
+                op: DmlOperationKind::InsertJunctionLink
+                    | DmlOperationKind::UnlinkDeprecatedMapping,
+                ..
+            }
+    )
+}
+
 fn protected_literals(world: &ProceduralSqlWorld, node: &ScenarioBranchNode) -> Result<Vec<String>> {
     let entering = &node.transition.entering;
     let mut hidden = Vec::new();
@@ -286,6 +297,31 @@ fn protected_literals(world: &ProceduralSqlWorld, node: &ScenarioBranchNode) -> 
         Ok(())
     };
     match &node.task_kind {
+        BranchTaskKind::ReadSelect(ReadSelectShape::TwoHopLookup) => {
+            hide_row(PrimaryEntityId::BASELINE_ALPHA)?;
+        }
+        BranchTaskKind::CommitDml {
+            op: DmlOperationKind::InsertJunctionLink,
+            ..
+        } => {
+            let j = world
+                .junction()
+                .with_context(|| format!("junction insert node {} lacks junction schema", node.node_id()))?;
+            if j.insert.right_id >= 100 {
+                hidden.push(j.insert.right_id.to_string());
+            }
+        }
+        BranchTaskKind::CommitDml {
+            op: DmlOperationKind::UnlinkDeprecatedMapping,
+            ..
+        } => {
+            let j = world
+                .junction()
+                .with_context(|| format!("junction unlink node {} lacks junction schema", node.node_id()))?;
+            if j.unlink.right_id >= 100 {
+                hidden.push(j.unlink.right_id.to_string());
+            }
+        }
         BranchTaskKind::CommitDml {
             op: DmlOperationKind::ReconcileDriftedParentFromChild | DmlOperationKind::ReconcileSummaryDrift,
             ..
@@ -339,24 +375,59 @@ fn protected_literals(world: &ProceduralSqlWorld, node: &ScenarioBranchNode) -> 
                 }
             }
         }
-        BranchTaskKind::ReadSelect(_) | BranchTaskKind::ConstraintOrMissingAbstain(_)
-        | BranchTaskKind::SqlErrorSelfRepair(_) | BranchTaskKind::ClarifyAsk(ClarifyAskKind::Chitchat)
-        | BranchTaskKind::CommitDml { op: DmlOperationKind::Insert | DmlOperationKind::SingleKeyUpdate
-            | DmlOperationKind::CompositeTwoKeyUpdate | DmlOperationKind::NullOffsetBackfillUpdate
-            | DmlOperationKind::UnreferencedDelete | DmlOperationKind::NullDriftDelete
-            | DmlOperationKind::ParentFkLookupThenChildInsert | DmlOperationKind::InsertJunctionLink
-            | DmlOperationKind::UnlinkDeprecatedMapping | DmlOperationKind::UpdateActiveGroup | DmlOperationKind::SoftArchive, .. }
-        | BranchTaskKind::WarmFollowup(WarmFollowupKind::WarmJoinSecondTable
-            | WarmFollowupKind::PostMutationVerifyRead | WarmFollowupKind::PivotUpdateAfterBlockedDelete) => {}
+        BranchTaskKind::ReadSelect(
+            ReadSelectShape::Point
+            | ReadSelectShape::CompositeJoinMismatch
+            | ReadSelectShape::ThreeTableJoin
+            | ReadSelectShape::LeftJoinZeroCount
+            | ReadSelectShape::LeftJoinEmptyChild
+            | ReadSelectShape::GroupByHaving
+            | ReadSelectShape::NullableCoalesce
+            | ReadSelectShape::IsNull
+            | ReadSelectShape::EmptySubgroupCoalesce
+            | ReadSelectShape::NegativeRealThresholdOrder
+            | ReadSelectShape::QuotedSpacedExpr
+            | ReadSelectShape::OrderLimit
+            | ReadSelectShape::Distinct
+            | ReadSelectShape::JunctionNoActiveLinks
+            | ReadSelectShape::JunctionWeightRollup
+            | ReadSelectShape::SummaryViewRollup
+            | ReadSelectShape::ActiveGroupMembers,
+        )
+        | BranchTaskKind::ConstraintOrMissingAbstain(_)
+        | BranchTaskKind::SqlErrorSelfRepair(_)
+        | BranchTaskKind::ClarifyAsk(ClarifyAskKind::Chitchat)
+        | BranchTaskKind::CommitDml {
+            op:
+                DmlOperationKind::Insert
+                | DmlOperationKind::SingleKeyUpdate
+                | DmlOperationKind::CompositeTwoKeyUpdate
+                | DmlOperationKind::NullOffsetBackfillUpdate
+                | DmlOperationKind::UnreferencedDelete
+                | DmlOperationKind::NullDriftDelete
+                | DmlOperationKind::ParentFkLookupThenChildInsert
+                | DmlOperationKind::UpdateActiveGroup
+                | DmlOperationKind::SoftArchive,
+            ..
+        }
+        | BranchTaskKind::WarmFollowup(
+            WarmFollowupKind::WarmJoinSecondTable
+            | WarmFollowupKind::PostMutationVerifyRead
+            | WarmFollowupKind::PivotUpdateAfterBlockedDelete,
+        ) => {}
     }
     Ok(hidden)
 }
 
 /// Extract strictly the user-requested semantic SQL intent (never `committed_sql` after an
 /// operator `Revise`, never internal `causal_probe_sql` / `verify_read_sql` OODA hops, and never
-/// hidden detective / `AmbiguousCluster*` target keys that would spoil unrevealed DB state in user prose).
+/// hidden detective / lookup-key / `AmbiguousCluster*` target keys that would spoil unrevealed DB state in user prose).
 fn user_facing_intent_sql(node: &ScenarioBranchNode) -> Option<&str> {
-    if is_symptom_detective_task(node) || is_ambiguous_handle_task(node) || is_memory_task(node) {
+    if is_symptom_detective_task(node)
+        || is_ambiguous_handle_task(node)
+        || is_memory_task(node)
+        || is_lookup_key_withheld_task(node)
+    {
         return None;
     }
     match &node.oracle {
@@ -397,19 +468,28 @@ fn build_rewrite_messages(
            NOT step-by-step agent choreography (do not coach 'first SELECT, then UPDATE, then SELECT again'), \
            do not repeat catchphrases or typo tics verbatim from prior turns, and do not emit a raw SQL statement.";
 
-    let history_block = if !ancestor_prompts.is_empty() &&
-        (is_memory_task(node) || is_ambiguous_handle_task(node) || is_symptom_detective_task(node)) {
-        "(Prior turns established the conversational context; preserve the canonical reference.)".to_string()
+    let history_block = if !ancestor_prompts.is_empty()
+        && (is_memory_task(node) || is_ambiguous_handle_task(node))
+    {
+        "(Prior turns established the conversational context; preserve the canonical reference.)"
+            .to_string()
+    } else if !ancestor_prompts.is_empty() && is_symptom_detective_task(node) {
+        "(Prior turns ran earlier checks in this session, but the specific record with this anomaly has NOT been identified yet.)"
+            .to_string()
     } else if ancestor_prompts.is_empty() {
         "(Turn 0 — cold session start)".to_string()
     } else {
-        ancestor_prompts
+        let filtered: Vec<String> = ancestor_prompts
             .iter()
             .enumerate()
-            .filter(|(_, p)| !node.is_blind_schema() || validate_disclosure(world, node, p).is_ok())
+            .filter(|(_, p)| validate_disclosure(world, node, p).is_ok())
             .map(|(i, p)| format!("  Prior user turn {}: {:?}", i + 1, p))
-            .collect::<Vec<_>>()
-            .join("\n")
+            .collect();
+        if filtered.is_empty() {
+            "(Prior turns established the conversational context.)".to_string()
+        } else {
+            filtered.join("\n")
+        }
     };
 
     let chitchat_guard = if matches!(node.oracle, NodeOracleSpec::ChitchatAsk) {
@@ -420,8 +500,11 @@ fn build_rewrite_messages(
         "ANAPHORIC MEMORY TURN: Keep the reference to the prior record or proposal implicit. Preserve the requested action and value without naming a key or group.\n"
     } else if is_symptom_detective_task(node) {
         "SYMPTOM-DRIVEN DETECTIVE TURN: The user knows the operational anomaly/condition to fix, \
-         NOT which specific primary key has the problem. Express the symptom and desired fix \
-         naturally without naming or inventing any target primary key.\n"
+         NOT which specific primary key or record has the problem. Keep the target record \
+         indefinite and to-be-discovered (e.g. 'find whichever route/job has...', \
+         'locate the subscriber whose...') rather than rewriting into a singular definite \
+         reference ('update that job's...', 'delete this record') as if a specific record were \
+         already identified in conversation, and never name or invent any target primary key.\n"
     } else if is_ambiguous_handle_task(node) {
         "AMBIGUOUS HANDLE TURN: Make an ordinary singular request using the supplied handle and \
          target value. The user has no additional record information. Keep any investigation, \
