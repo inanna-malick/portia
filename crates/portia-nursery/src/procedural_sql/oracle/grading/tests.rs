@@ -51,7 +51,6 @@ fn make_room(
             task,
             opening_hint: 0,
             diagnostic_style: DiagnosticReadStyle::NarrowColumns,
-            fast_forward_distractor_probes: false,
             turn_hazards: Vec::new(),
         },
     );

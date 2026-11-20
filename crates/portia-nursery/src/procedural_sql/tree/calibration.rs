@@ -113,7 +113,6 @@ pub(super) fn push_calibration_node(
         task: requested_task,
         opening_hint: input.opening_hint,
         diagnostic_style: input.diagnostic_style,
-        fast_forward_distractor_probes: false,
         turn_hazards,
     };
     push_synthesized_node(

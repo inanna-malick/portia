@@ -88,7 +88,6 @@ pub struct ScenarioBranchNode {
     pub task_kind: BranchTaskKind,
     pub opening_hint: usize,
     pub diagnostic_style: DiagnosticReadStyle,
-    pub fast_forward_distractor_probes: bool,
     pub english_opening: Option<EnglishPromptOpening>,
     pub user_prompt: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -238,7 +237,6 @@ impl ScenarioBranchTree {
                 task: node.task_kind.clone(),
                 opening_hint: node.opening_hint,
                 diagnostic_style: node.diagnostic_style,
-                fast_forward_distractor_probes: false,
                 turn_hazards: node
                     .turn_hazards
                     .iter()
@@ -315,7 +313,6 @@ pub(crate) fn push_synthesized_node(
     turn_spec: &TurnIntentSpec,
 ) -> (usize, NodeWorldState) {
     let mut effective_turn = turn_spec.clone();
-    effective_turn.fast_forward_distractor_probes = false;
     if effective_turn.task.is_chitchat() {
         effective_turn.turn_hazards.clear();
     }
@@ -337,7 +334,6 @@ pub(crate) fn push_synthesized_node(
         task_kind: plan.task_kind,
         opening_hint: effective_turn.opening_hint,
         diagnostic_style: effective_turn.diagnostic_style,
-        fast_forward_distractor_probes: false,
         english_opening: plan.english_opening,
         user_prompt: plan.user_prompt,
         canonical_spec: plan.canonical_spec,

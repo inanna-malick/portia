@@ -605,7 +605,6 @@ pub(crate) fn materialize_session_forest_on_world(
                 task: normalized_task,
                 opening_hint: entry.rose.label.opening_hint,
                 diagnostic_style: entry.rose.label.diagnostic_style,
-                fast_forward_distractor_probes: false,
                 turn_hazards,
             };
 

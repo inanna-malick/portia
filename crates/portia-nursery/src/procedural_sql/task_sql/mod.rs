@@ -33,7 +33,6 @@ pub struct TurnIntentSpec {
     pub task: BranchTaskKind,
     pub opening_hint: usize,
     pub diagnostic_style: DiagnosticReadStyle,
-    pub fast_forward_distractor_probes: bool,
     pub turn_hazards: Vec<TurnHazardCard>,
 }
 

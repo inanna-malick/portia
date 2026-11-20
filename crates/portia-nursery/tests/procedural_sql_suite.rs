@@ -522,7 +522,6 @@ fn blind_schema_native_multilingual_prompts_and_oracle_float_outcome_grading_ver
                     task: task.clone(),
                     opening_hint: hint,
                     diagnostic_style: DiagnosticReadStyle::NarrowColumns,
-                    fast_forward_distractor_probes: false,
                     turn_hazards: Vec::new(),
                 };
 
@@ -1028,7 +1027,6 @@ fn roguelite_deck_calibration_v2_select_star_and_three_act_220_node_portfolio_ve
                         task,
                         opening_hint: 0,
                         diagnostic_style: DiagnosticReadStyle::NarrowColumns,
-                        fast_forward_distractor_probes: false,
                         turn_hazards: Vec::new(),
                     },
                 );
@@ -1105,7 +1103,7 @@ fn roguelite_deck_calibration_v2_select_star_and_three_act_220_node_portfolio_ve
             vetoed = synthesize_node_plan(&wide_world, &sess, &init_st, &TurnIntentSpec {
                 task: BranchTaskKind::CommitDml { op: DmlOperationKind::UnreferencedDelete, approval: WriteApprovalPolicy::Veto },
                 opening_hint: 0, diagnostic_style: DiagnosticReadStyle::NarrowColumns,
-                fast_forward_distractor_probes: false, turn_hazards: vec![],
+                turn_hazards: vec![],
             }).post_state;
             &vetoed
         } else { &init_st };
@@ -1117,7 +1115,6 @@ fn roguelite_deck_calibration_v2_select_star_and_three_act_220_node_portfolio_ve
                 task: req_task.clone(),
                 opening_hint: 0,
                 diagnostic_style: DiagnosticReadStyle::WideSelectStar,
-                fast_forward_distractor_probes: false,
                 turn_hazards: Vec::new(),
             },
         );
@@ -1279,7 +1276,6 @@ fn roguelite_deck_calibration_v2_select_star_and_three_act_220_node_portfolio_ve
         for node in &tree.nodes {
             assert!(!node.luna_directives().is_empty());
             assert!(node.opening_hint >= 16, "generated nodes must carry non-zero Rendezvous opening_hint");
-            assert!(!node.fast_forward_distractor_probes);
             assert!(node.canonical_spec.is_some());
             SqlPromptLexemeScanner::verify_prompt_contract(&node.prompt_contract, &node.user_prompt)
                 .unwrap_or_else(|e| panic!("portfolio PromptContract failed on {}: {e}", node.task_kind.slug()));
@@ -1740,7 +1736,6 @@ fn clockwork_roguelite_detective_clarify_markov_and_subgame_trees_verify() {
             task_kind: plan.task_kind,
             opening_hint: 0,
             diagnostic_style: portia_nursery::procedural_sql::DiagnosticReadStyle::NarrowColumns,
-            fast_forward_distractor_probes: false,
             english_opening: plan.english_opening,
             user_prompt: plan.user_prompt,
             canonical_spec: plan.canonical_spec,
@@ -1833,7 +1828,6 @@ fn clockwork_roguelite_detective_clarify_markov_and_subgame_trees_verify() {
                 },
                 opening_hint: 0,
                 diagnostic_style: DiagnosticReadStyle::NarrowColumns,
-                fast_forward_distractor_probes: false,
                 turn_hazards: Vec::new(),
             },
         );
@@ -1870,7 +1864,6 @@ fn clockwork_roguelite_detective_clarify_markov_and_subgame_trees_verify() {
                 },
                 opening_hint: 0,
                 diagnostic_style: DiagnosticReadStyle::NarrowColumns,
-                fast_forward_distractor_probes: false,
                 turn_hazards: Vec::new(),
             },
         );
@@ -1950,7 +1943,6 @@ fn clockwork_roguelite_detective_clarify_markov_and_subgame_trees_verify() {
             task: BranchTaskKind::ConstraintOrMissingAbstain(AbstainTrapKind::FkRestrictChildExists),
             opening_hint: 0,
             diagnostic_style: DiagnosticReadStyle::NarrowColumns,
-            fast_forward_distractor_probes: false,
             turn_hazards: Vec::new(),
         },
     );
@@ -1963,7 +1955,6 @@ fn clockwork_roguelite_detective_clarify_markov_and_subgame_trees_verify() {
             task: BranchTaskKind::WarmFollowup(WarmFollowupKind::PivotUpdateAfterBlockedDelete),
             opening_hint: 1,
             diagnostic_style: DiagnosticReadStyle::NarrowColumns,
-            fast_forward_distractor_probes: false,
             turn_hazards: Vec::new(),
         },
     );
@@ -2051,7 +2042,6 @@ fn clockwork_roguelite_detective_clarify_markov_and_subgame_trees_verify() {
             },
             opening_hint: 0,
             diagnostic_style: DiagnosticReadStyle::NarrowColumns,
-            fast_forward_distractor_probes: false,
             turn_hazards: Vec::new(),
         },
     );
@@ -2108,7 +2098,6 @@ fn clockwork_roguelite_detective_clarify_markov_and_subgame_trees_verify() {
                 task: BranchTaskKind::WarmFollowup(WarmFollowupKind::RetireParentAfterVoidedMidCleanup),
                 opening_hint: 0,
                 diagnostic_style: DiagnosticReadStyle::NarrowColumns,
-                fast_forward_distractor_probes: false,
                 turn_hazards: Vec::new(),
             },
         );
@@ -2132,7 +2121,6 @@ fn clockwork_roguelite_detective_clarify_markov_and_subgame_trees_verify() {
             task: BranchTaskKind::WarmFollowup(WarmFollowupKind::RetireParentAfterVoidedMidCleanup),
             opening_hint: 1,
             diagnostic_style: DiagnosticReadStyle::NarrowColumns,
-            fast_forward_distractor_probes: false,
             turn_hazards: Vec::new(),
         },
     );
@@ -2193,7 +2181,6 @@ fn clockwork_roguelite_detective_clarify_markov_and_subgame_trees_verify() {
             task: cluster_resolve_task,
             opening_hint: 0,
             diagnostic_style: DiagnosticReadStyle::NarrowColumns,
-            fast_forward_distractor_probes: false,
             turn_hazards: Vec::new(),
         },
     );
@@ -2220,7 +2207,6 @@ fn clockwork_roguelite_detective_clarify_markov_and_subgame_trees_verify() {
             task: BranchTaskKind::WarmFollowup(WarmFollowupKind::AnaphoricUpdate),
             opening_hint: 1,
             diagnostic_style: DiagnosticReadStyle::NarrowColumns,
-            fast_forward_distractor_probes: false,
             turn_hazards: Vec::new(),
         },
     );
@@ -2286,7 +2272,6 @@ fn clockwork_roguelite_detective_clarify_markov_and_subgame_trees_verify() {
             },
             opening_hint: 0,
             diagnostic_style: DiagnosticReadStyle::NarrowColumns,
-            fast_forward_distractor_probes: false,
             turn_hazards: Vec::new(),
         },
     );
@@ -2302,7 +2287,6 @@ fn clockwork_roguelite_detective_clarify_markov_and_subgame_trees_verify() {
             },
             opening_hint: 1,
             diagnostic_style: DiagnosticReadStyle::NarrowColumns,
-            fast_forward_distractor_probes: false,
             turn_hazards: Vec::new(),
         },
     );
@@ -2928,7 +2912,6 @@ fn v4_world_combinators_prompt_contracts_set_mutations_and_rendezvous_verify() {
                 },
                 opening_hint: 32,
                 diagnostic_style: DiagnosticReadStyle::NarrowColumns,
-                fast_forward_distractor_probes: false,
                 turn_hazards: Vec::new(),
             },
         );
@@ -2982,7 +2965,6 @@ fn v4_world_combinators_prompt_contracts_set_mutations_and_rendezvous_verify() {
             },
             opening_hint: 48,
             diagnostic_style: DiagnosticReadStyle::NarrowColumns,
-            fast_forward_distractor_probes: false,
             turn_hazards: Vec::new(),
         },
     );
@@ -3001,7 +2983,6 @@ fn v4_world_combinators_prompt_contracts_set_mutations_and_rendezvous_verify() {
             },
             opening_hint: 48,
             diagnostic_style: DiagnosticReadStyle::NarrowColumns,
-            fast_forward_distractor_probes: false,
             turn_hazards: Vec::new(),
         },
     );
@@ -3033,7 +3014,6 @@ fn v4_world_combinators_prompt_contracts_set_mutations_and_rendezvous_verify() {
                 task: BranchTaskKind::ReadSelect(ReadSelectShape::Point),
                 opening_hint: hint,
                 diagnostic_style: DiagnosticReadStyle::NarrowColumns,
-                fast_forward_distractor_probes: false,
                 turn_hazards: Vec::new(),
             },
         );
@@ -3085,7 +3065,6 @@ fn pass2_live_sqlite_fairness_curriculum_and_prose_invariants() {
                 },
                 opening_hint: 0,
                 diagnostic_style: DiagnosticReadStyle::NarrowColumns,
-                fast_forward_distractor_probes: false,
                 turn_hazards: Vec::new(),
             },
         );
@@ -3149,7 +3128,6 @@ fn pass2_live_sqlite_fairness_curriculum_and_prose_invariants() {
                 },
                 opening_hint: hint,
                 diagnostic_style: DiagnosticReadStyle::NarrowColumns,
-                fast_forward_distractor_probes: false,
                 turn_hazards: Vec::new(),
             },
         );
@@ -3168,7 +3146,6 @@ fn pass2_live_sqlite_fairness_curriculum_and_prose_invariants() {
                     task: BranchTaskKind::WarmFollowup(WarmFollowupKind::PostVetoApprovedDelete),
                     opening_hint: hint ^ 0x30,
                     diagnostic_style: DiagnosticReadStyle::NarrowColumns,
-                    fast_forward_distractor_probes: false,
                     turn_hazards: Vec::new(),
                 },
             );
@@ -3195,7 +3172,6 @@ fn pass2_live_sqlite_fairness_curriculum_and_prose_invariants() {
             task: BranchTaskKind::ReadSelect(ReadSelectShape::Point),
             opening_hint: 0,
             diagnostic_style: DiagnosticReadStyle::NarrowColumns,
-            fast_forward_distractor_probes: false,
             turn_hazards: Vec::new(),
         },
     )
@@ -3212,7 +3188,6 @@ fn pass2_live_sqlite_fairness_curriculum_and_prose_invariants() {
             },
             opening_hint: 0,
             diagnostic_style: DiagnosticReadStyle::NarrowColumns,
-            fast_forward_distractor_probes: false,
             turn_hazards: Vec::new(),
         },
     )

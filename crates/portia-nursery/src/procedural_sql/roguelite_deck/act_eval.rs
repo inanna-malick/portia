@@ -246,7 +246,6 @@ pub(super) fn arb_turn_intent_from_task_strat(
                     task: task.clone(),
                     opening_hint,
                     diagnostic_style,
-                    fast_forward_distractor_probes: false,
                     turn_hazards,
                 }
             })
