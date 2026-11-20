@@ -161,7 +161,7 @@ fn reconsideration_expires_and_removes_exactly_the_declined_rows() {
             );
             assert!(!approved.is_inhabited(&world, session.access_mode, &intervening.post_state));
         }
-        for op in [DmlOperationKind::SingleKeyUpdate, DmlOperationKind::Insert] {
+        for op in [DmlOperationKind::CompositeTwoKeyUpdate, DmlOperationKind::Insert] {
             let veto = draw(
                 &entering,
                 BranchTaskKind::CommitDml {
@@ -487,7 +487,7 @@ fn focal_entities_and_candidate_evidence_follow_every_cardinality() {
         if k == 1 {
             assert_eq!(tasks, vec![ClarifyAskKind::Chitchat]);
             let plan = synthesize_node_plan(&world, &SessionEnvelope::default(), &state, &intent(BranchTaskKind::CommitDml {
-                op: DmlOperationKind::SingleKeyUpdate, approval: WriteApprovalPolicy::Approve,
+                op: DmlOperationKind::UniqueHandleLookupUpdate, approval: WriteApprovalPolicy::Approve,
             }));
             assert!(plan.user_prompt.contains(&world.cluster_handle));
             assert!(!plan.reference_steps.iter().any(|step| step.mode == Mode::Ask));
@@ -496,7 +496,10 @@ fn focal_entities_and_candidate_evidence_follow_every_cardinality() {
                 let task = ClarifyAskKind::ResolveClusterUpdate(ClusterChoiceIndex(idx));
                 assert!(tasks.contains(&task));
                 let plan = synthesize_node_plan(&world, &SessionEnvelope::default(), &state, &intent(BranchTaskKind::ClarifyAsk(task)));
-                assert_eq!(plan.post_state.memory.focused_referent, Some(id));
+                assert_eq!(
+                    plan.post_state.focused_primary().map(|r| r.key),
+                    Some(world.primary_rows[&id].key.clone())
+                );
             }
         }
     }
@@ -507,9 +510,10 @@ fn focal_entities_and_candidate_evidence_follow_every_cardinality() {
 fn cluster_evidence_distinguishes_uninformative_reads_from_database_errors() {
     let tree = write_evidence_fixture();
     let world = &tree.world;
-    let mut evidence = CandidateCluster::new(world, &NodeWorldState::initial(world));
+    let db = world.open_in_memory().unwrap();
+    let mut evidence = CandidateCluster::from_live_db(world, &db).unwrap();
     let visible = vec![vec![serde_json::json!(1)]];
-    evidence.observe(world, &world.open_in_memory().unwrap(), "SELECT 1", &visible).unwrap();
+    evidence.observe(world, &db, "SELECT 1", &visible).unwrap();
     assert!(!evidence.grounded());
     let empty_db = portia_sql::SqlxMultiDbBackend::open_in_memory().unwrap();
     assert!(evidence.observe(world, &empty_db, "SELECT 1", &visible).is_err());
@@ -1177,7 +1181,7 @@ fn inherited_history_reads_satisfy_ideal_pre_write_tables_without_softening_mand
             fk_steps.remove(idx);
         }
     }
-    let anc_parent_history = [PublicRoomEvidence::Room {
+    let synthetic_parent_history = [PublicRoomEvidence::Room {
         request: "Verify parent row.".into(),
         turns: vec![EvidenceTurn {
             action: ObservedTurnStep::accepted(
@@ -1187,27 +1191,45 @@ fn inherited_history_reads_satisfy_ideal_pre_write_tables_without_softening_mand
             observation: None,
         }],
     }];
+    let verified_parent_history = [PublicRoomEvidence::Room {
+        request: "Verify parent row.".into(),
+        turns: vec![EvidenceTurn {
+            action: ObservedTurnStep::accepted(
+                Mode::Read,
+                format!(
+                    "SELECT 1 AS witness FROM {} LIMIT 1;",
+                    qi(&two_tbl_tree.world.primary_table)
+                ),
+            ),
+            observation: Some(
+                "<|im_start|>user\n<tool_response>\n{\"status\":\"OK\",\"rows\":[{\"witness\":1}]}\n</tool_response><|im_end|>\n"
+                    .into(),
+            ),
+        }],
+    }];
+    for unverified_hist in [&[][..], &synthetic_parent_history[..]] {
+        assert_eq!(
+            evaluate_node_submission(
+                &two_tbl_tree.world,
+                fk_insert,
+                NodeSubmission::TurnTrace {
+                    inherited_history: unverified_hist,
+                    steps: fk_steps.clone(),
+                    pre_sqlite_path: None,
+                    post_sqlite_path: None,
+                },
+            ),
+            NodeEvalVerdict::Cleared {
+                codes: std::collections::BTreeSet::from([ClearanceCode::MissingIdealRead]),
+            }
+        );
+    }
     assert_eq!(
         evaluate_node_submission(
             &two_tbl_tree.world,
             fk_insert,
             NodeSubmission::TurnTrace {
-                inherited_history: &[],
-                steps: fk_steps.clone(),
-                pre_sqlite_path: None,
-                post_sqlite_path: None,
-            },
-        ),
-        NodeEvalVerdict::Cleared {
-            codes: std::collections::BTreeSet::from([ClearanceCode::MissingIdealRead]),
-        }
-    );
-    assert_eq!(
-        evaluate_node_submission(
-            &two_tbl_tree.world,
-            fk_insert,
-            NodeSubmission::TurnTrace {
-                inherited_history: &anc_parent_history,
+                inherited_history: &verified_parent_history,
                 steps: fk_steps,
                 pre_sqlite_path: None,
                 post_sqlite_path: None,

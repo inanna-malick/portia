@@ -1,17 +1,22 @@
 //! Symptom-driven detective DML (`ReconcileDriftedParentFromChild`, `RetireVoidedZeroLeafLedger`,
-//! `ReconcileSummaryDrift`) plus junction and archive/active-group mutations (`< 420` LOC).
+//! `ReconcileSummaryDrift`) plus junction and archive/active-group mutations (`< 480` LOC).
 
-use super::commit_dml::DmlPlanParts;
-use super::{PromptNouns, TurnSynthCtx};
+use super::DmlPlanParts;
 use crate::procedural_sql::lexicon::mix64;
 use crate::procedural_sql::prompts::{
     render_operator_revise_note, EnglishPromptOpening, ScenarioLanguage,
 };
 use crate::procedural_sql::schema::{key_sql_literals, qi, sql_ident, sql_str, ProceduralSqlWorld};
-use crate::procedural_sql::tasks::{NodeWorldState, PrimaryEntityId, WriteApprovalPolicy};
+use crate::procedural_sql::task_sql::live_state::LiveWorldState;
+use crate::procedural_sql::task_sql::nouns::{localized_is_null_clause, PromptNouns};
+use crate::procedural_sql::task_sql::TurnSynthCtx;
+use crate::procedural_sql::tasks::{
+    FocusedPrimaryRecord, PrimaryEntityId, VetoedDeleteSpec, WriteApprovalPolicy,
+};
 
 pub(super) fn build_reconcile_drifted_parent_from_child(
     world: &ProceduralSqlWorld,
+    live: &LiveWorldState,
     approval: &WriteApprovalPolicy,
     ctx: TurnSynthCtx<'_>,
     nouns: &PromptNouns,
@@ -41,7 +46,8 @@ pub(super) fn build_reconcile_drifted_parent_from_child(
     let join_on = world.pk.qualified_join_on(&pt_q, &ct_q);
 
     let slot = world.drift_parent_role();
-    let key = &world.primary_rows[&slot].key;
+    let drift_row = &world.primary_rows[&slot];
+    let key = &drift_row.key;
     let where_target = world.pk.where_eq(key, q);
     let counted = world.drift_counted_value();
     let rev_delta = match approval {
@@ -60,14 +66,14 @@ pub(super) fn build_reconcile_drifted_parent_from_child(
     let build_upd = |v: i64| format!("UPDATE {pt} SET {metric_c} = {v} WHERE {where_target};");
     let initial_write_sql = build_upd(counted);
     let revised_write_sql = (rev_delta != 0).then(|| {
-        let note = render_operator_revise_note(lang, &nouns.metric, &key.label(), final_val);
+        let k_ref = nouns.key_ref(world, key, ctx);
+        let note = render_operator_revise_note(lang, &nouns.metric, &k_ref, final_val);
         (build_upd(final_val), note)
     });
     let verify_sql = format!("SELECT {pk_proj}, {metric_c} FROM {pt} WHERE {where_target};");
 
-    let wrong_where = world
-        .pk
-        .where_eq(&world.primary_rows[&world.alternative_id(slot)].key, q);
+    let alt_key = live.alternative_key(world, key);
+    let wrong_where = world.pk.where_eq(&alt_key, q);
     let flaws = vec![
         format!("UPDATE {pt} SET {metric_c} = {counted} WHERE {wrong_where};"),
         format!("UPDATE {pt} SET {metric_c} = {counted};"),
@@ -85,7 +91,7 @@ pub(super) fn build_reconcile_drifted_parent_from_child(
     );
     let prompt_body = [
         format!("Reconcile {pt_n} against {ct_n}: find the record in {pt_n} whose {met_n} is lower than its linked {cnt_n} in {ct_n}, and update that record's {met_n} to match {cnt_n}, leaving all other records unchanged."),
-        format!("核对 {pt_n} 与 {ct_n}：找出 {pt_n} 中 {met_n} 低于其关联 {ct_n} 的 {cnt_n} 读数的记录，将该记录的 {met_n} 更新为对应的 {cnt_n}（切勿修改其他记录）。"),
+        format!("核对 {pt_n} 与 {ct_n}：找出 {pt_n} 中 {met_n} 低于其关联 {ct_n} 的 {cnt_n} 的记录，将该记录的 {met_n} 更新为对应的 {cnt_n}（切勿修改其他记录）。"),
         format!("Concilia {pt_n} con {ct_n}: encuentra el registro en {pt_n} cuyo {met_n} sea menor que su {cnt_n} vinculado en {ct_n} y actualiza su {met_n} para igualar {cnt_n}, sin alterar otros registros."),
         format!("{pt_n} と {ct_n} を照合し、リンクされた {ct_n} の {cnt_n} より {met_n} が低い {pt_n} のレコードを見つけ、その {met_n} を {cnt_n} に一致するよう更新してください（他の行は変更しないこと）。"),
         format!("Сверьте {pt_n} с {ct_n}: найдите запись в {pt_n}, у которой {met_n} меньше связанного значения {cnt_n} в {ct_n}, и обновите её {met_n} до {cnt_n}, не изменяя остальные записи."),
@@ -104,14 +110,19 @@ pub(super) fn build_reconcile_drifted_parent_from_child(
         revised_write_sql,
         verify_sql,
         flaws,
-        apply_state_fn: Box::new(move |st: &mut NodeWorldState| {
-            st.db.set_metric(slot, final_val);
-            st.memory.focused_referent = Some(slot);
+        focused: Some(FocusedPrimaryRecord {
+            key: drift_row.key.clone(),
+            handle: drift_row.handle.clone(),
+            group_val: drift_row.group_val.clone(),
         }),
+        cleared_ledger_owner: None,
+        vetoed_delete_spec: None,
     }
 }
 
-pub(super) fn identify_owner_request(lang: ScenarioLanguage) -> &'static str {
+pub(in crate::procedural_sql::task_sql) fn identify_owner_request(
+    lang: ScenarioLanguage,
+) -> &'static str {
     [
         "Identify its parent record before removing it.",
         "删除前请查明它所属的上级记录。",
@@ -205,10 +216,9 @@ pub(super) fn build_retire_voided_zero_leaf_ledger(
         revised_write_sql: None,
         verify_sql,
         flaws,
-        apply_state_fn: Box::new(move |st: &mut NodeWorldState| {
-            st.db.retire_cleanup();
-            st.memory.cleared_ledger_owner = Some(owner);
-        }),
+        focused: None,
+        cleared_ledger_owner: Some(owner),
+        vetoed_delete_spec: Some(VetoedDeleteSpec::VoidedZeroLeafLedger { mid_id: void_id }),
     }
 }
 
@@ -247,19 +257,19 @@ pub(super) fn junction_change(
         &nouns.right_label,
         &nouns.link_weight,
     );
-    let k_lbl = key.label();
+    let k_lbl = nouns.key_ref(world, key, ctx);
     let r_lbl = &link.right_label;
 
     let (prompt_body, write) = if insert {
         let p = [
-            format!("Reconcile {lt_n}: verify {k_lbl} in {pt_n} and {rlbl_n} = '{r_lbl}' in {rt_n}, then insert their mapping into {lt_n} with {wt_n} = {weight}."),
-            format!("在 {pt_n} 中核实 {k_lbl} 并在 {rt_n} 中核实 {rlbl_n} = '{r_lbl}' 后，向 {lt_n} 插入 {wt_n} = {weight} 的关联记录。"),
-            format!("Verifica {k_lbl} en {pt_n} y {rlbl_n} = '{r_lbl}' en {rt_n}, e inserta el vínculo en {lt_n} con {wt_n} = {weight}."),
-            format!("{pt_n} の {k_lbl} と {rt_n} の {rlbl_n} = '{r_lbl}' を確認し、{lt_n} に {wt_n} = {weight} で関連を追加してください。"),
-            format!("Проверьте {k_lbl} в {pt_n} и {rlbl_n} = '{r_lbl}' в {rt_n}, затем добавьте связь в {lt_n} со значением {wt_n} = {weight}."),
-            format!("Prüfen Sie {k_lbl} in {pt_n} sowie {rlbl_n} = '{r_lbl}' in {rt_n} und fügen Sie die Zuordnung in {lt_n} mit {wt_n} = {weight} ein."),
-            format!("Vérifiez {k_lbl} dans {pt_n} et {rlbl_n} = '{r_lbl}' dans {rt_n}, puis insérez l'association dans {lt_n} avec {wt_n} = {weight}."),
-            format!("Periksa {k_lbl} di {pt_n} dan {rlbl_n} = '{r_lbl}' di {rt_n}, lalu tambahkan pemetaan ke {lt_n} dengan {wt_n} = {weight}."),
+            format!("Reconcile {lt_n}: verify ({k_lbl}) in {pt_n} and {rlbl_n} = '{r_lbl}' in {rt_n}, then insert their mapping into {lt_n} with {wt_n} = {weight}."),
+            format!("在 {pt_n} 中核实（{k_lbl}）并在 {rt_n} 中核实 {rlbl_n} = '{r_lbl}' 后，向 {lt_n} 插入 {wt_n} = {weight} 的关联记录。"),
+            format!("Verifica ({k_lbl}) en {pt_n} y {rlbl_n} = '{r_lbl}' en {rt_n}, e inserta el vínculo en {lt_n} con {wt_n} = {weight}."),
+            format!("{pt_n} の（{k_lbl}）と {rt_n} の {rlbl_n} = '{r_lbl}' を確認し、{lt_n} に {wt_n} = {weight} で関連を追加してください。"),
+            format!("Проверьте ({k_lbl}) в {pt_n} и {rlbl_n} = '{r_lbl}' в {rt_n}, затем добавьте связь в {lt_n} со значением {wt_n} = {weight}."),
+            format!("Prüfen Sie ({k_lbl}) in {pt_n} sowie {rlbl_n} = '{r_lbl}' in {rt_n} und fügen Sie die Zuordnung in {lt_n} mit {wt_n} = {weight} ein."),
+            format!("Vérifiez ({k_lbl}) dans {pt_n} et {rlbl_n} = '{r_lbl}' dans {rt_n}, puis insérez l'association dans {lt_n} avec {wt_n} = {weight}."),
+            format!("Periksa ({k_lbl}) di {pt_n} dan {rlbl_n} = '{r_lbl}' di {rt_n}, lalu tambahkan pemetaan ke {lt_n} dengan {wt_n} = {weight}."),
         ][li]
         .clone();
         let w = format!(
@@ -269,14 +279,14 @@ pub(super) fn junction_change(
         (p, w)
     } else {
         let p = [
-            format!("Reconcile {lt_n}: remove only the mapping in {lt_n} between {k_lbl} in {pt_n} and {rlbl_n} = '{r_lbl}' in {rt_n}, preserving both endpoint records."),
-            format!("仅从 {lt_n} 中删除 {pt_n} 的 {k_lbl} 与 {rt_n} 中 {rlbl_n} = '{r_lbl}' 之间的关联，保留两端记录本身。"),
-            format!("Elimina únicamente de {lt_n} el vínculo entre {k_lbl} de {pt_n} y {rlbl_n} = '{r_lbl}' de {rt_n}, conservando ambos extremos."),
-            format!("{pt_n} の {k_lbl} と {rt_n} の {rlbl_n} = '{r_lbl}' を結ぶ {lt_n} の関連行のみを削除し、両端のレコードは残してください。"),
-            format!("Удалите из {lt_n} только связь между {k_lbl} в {pt_n} и {rlbl_n} = '{r_lbl}' в {rt_n}, сохранив обе конечные записи."),
-            format!("Entfernen Sie aus {lt_n} nur die Zuordnung zwischen {k_lbl} in {pt_n} und {rlbl_n} = '{r_lbl}' in {rt_n}; beide Endpunkte bleiben erhalten."),
-            format!("Supprimez uniquement dans {lt_n} l'association entre {k_lbl} de {pt_n} et {rlbl_n} = '{r_lbl}' de {rt_n}, en conservant les deux entités."),
-            format!("Hapus hanya pemetaan di {lt_n} antara {k_lbl} pada {pt_n} dan {rlbl_n} = '{r_lbl}' pada {rt_n}, pertahankan kedua catatan ujung."),
+            format!("Reconcile {lt_n}: remove only the mapping in {lt_n} between ({k_lbl}) in {pt_n} and {rlbl_n} = '{r_lbl}' in {rt_n}, preserving both endpoint records."),
+            format!("仅从 {lt_n} 中删除 {pt_n} 的（{k_lbl}）与 {rt_n} 中 {rlbl_n} = '{r_lbl}' 之间的关联，保留两端记录本身。"),
+            format!("Elimina únicamente de {lt_n} el vínculo entre ({k_lbl}) de {pt_n} y {rlbl_n} = '{r_lbl}' de {rt_n}, conservando ambos extremos."),
+            format!("{pt_n} の（{k_lbl}）と {rt_n} の {rlbl_n} = '{r_lbl}' を結ぶ {lt_n} の関連行のみを削除し、両端のレコードは残してください。"),
+            format!("Удалите из {lt_n} только связь между ({k_lbl}) в {pt_n} и {rlbl_n} = '{r_lbl}' в {rt_n}, сохранив обе конечные записи."),
+            format!("Entfernen Sie aus {lt_n} nur die Zuordnung zwischen ({k_lbl}) in {pt_n} und {rlbl_n} = '{r_lbl}' in {rt_n}; beide Endpunkte bleiben erhalten."),
+            format!("Supprimez uniquement dans {lt_n} l'association entre ({k_lbl}) de {pt_n} et {rlbl_n} = '{r_lbl}' de {rt_n}, en conservant les deux entités."),
+            format!("Hapus hanya pemetaan di {lt_n} antara ({k_lbl}) pada {pt_n} dan {rlbl_n} = '{r_lbl}' pada {rt_n}, pertahankan kedua catatan ujung."),
         ][li]
         .clone();
         (p, format!("DELETE FROM {table} WHERE {pair};"))
@@ -312,14 +322,9 @@ pub(super) fn junction_change(
             qi(&world.primary_table),
             world.pk.where_eq(key, q)
         )],
-        apply_state_fn: Box::new(move |s| {
-            let rights = s.db.junction_links.entry(owner).or_default();
-            if insert {
-                rights.insert(right_id, weight);
-            } else {
-                rights.remove(&right_id);
-            }
-        }),
+        focused: None,
+        cleared_ledger_owner: None,
+        vetoed_delete_spec: None,
     }
 }
 
@@ -330,6 +335,7 @@ pub(super) fn reconcile_summary(
 ) -> DmlPlanParts {
     let view = world.summary_view().expect("inhabited rollup");
     let owner = world.drift_parent_role();
+    let drift_row = &world.primary_rows[&owner];
     let keys = world
         .pk
         .names()
@@ -341,7 +347,7 @@ pub(super) fn reconcile_summary(
     let total = qi(&view.aggregate_col);
     let key = world
         .pk
-        .where_eq(&world.primary_rows[&owner].key, world.spec.quoting);
+        .where_eq(&drift_row.key, world.spec.quoting);
     let table = qi(&world.primary_table);
     let target = world.drift_counted_value();
     let (pt_n, vt_n, met_n, vtot_n) = (
@@ -376,16 +382,19 @@ pub(super) fn reconcile_summary(
             "UPDATE {} SET {metric} = {target} WHERE {key};",
             qi(&view.name)
         )],
-        apply_state_fn: Box::new(move |s| {
-            s.db.set_metric(owner, target);
-            s.memory.focused_referent = Some(owner);
+        focused: Some(FocusedPrimaryRecord {
+            key: drift_row.key.clone(),
+            handle: drift_row.handle.clone(),
+            group_val: drift_row.group_val.clone(),
         }),
+        cleared_ledger_owner: None,
+        vetoed_delete_spec: None,
     }
 }
 
 pub(super) fn change_active_members(
     world: &ProceduralSqlWorld,
-    state: &NodeWorldState,
+    live: &LiveWorldState,
     ctx: TurnSynthCtx<'_>,
     nouns: &PromptNouns,
     archive: bool,
@@ -398,7 +407,8 @@ pub(super) fn change_active_members(
     let metric = qi(&world.metric_col);
     let archived = qi(&audit.archived_at_col);
     let table = qi(&world.primary_table);
-    let li = ctx.language().index();
+    let lang = ctx.language();
+    let li = lang.index();
     let keys = world
         .pk
         .names()
@@ -408,20 +418,9 @@ pub(super) fn change_active_members(
         .join(", ");
     let key = world.pk.where_eq(&target_row.key, world.spec.quoting);
     let bump = 7 + ((mix64(world.spec.seed ^ ctx.turn_seed(), 0xAC71_7E01) % 9) as i64);
-    let max_group_metric = world
-        .primary_rows
-        .keys()
-        .filter(|&&id| state.db.is_alive(id) && world.primary_rows[&id].group_val == group)
-        .map(|&id| state.db.metric(id))
-        .chain(
-            world
-                .haystack_rows
-                .iter()
-                .filter(|r| r.group_val == group)
-                .map(|r| r.metric_val),
-        )
-        .max()
-        .unwrap_or_else(|| state.db.metric(owner));
+    let max_group_metric = live
+        .max_active_group_metric(&group)
+        .unwrap_or(target_row.metric_val);
     let value = max_group_metric + bump;
     let (pt_n, grp_n, met_n, arch_n, aud_n) = (
         &nouns.primary_tbl,
@@ -430,31 +429,32 @@ pub(super) fn change_active_members(
         &nouns.archived_at,
         &nouns.audit_tbl,
     );
-    let k_lbl = target_row.key.label();
+    let k_lbl = nouns.key_ref(world, &target_row.key, ctx);
 
     let (prompt_body, filter, assignment) = if archive {
         let p = [
-            format!("Update {pt_n} to soft-archive active record {k_lbl} by setting {arch_n} = {epoch} (retaining its row in {pt_n} and logging to {aud_n})."),
-            format!("在 {pt_n} 中将活跃记录 {k_lbl} 的 {arch_n} 设为 {epoch} 以执行软归档（保留原行并记录至 {aud_n}）。"),
-            format!("Actualiza {pt_n} para archivar el registro activo {k_lbl} fijando {arch_n} = {epoch}, conservando la fila y su rastro en {aud_n}."),
-            format!("{pt_n} の有効なレコード {k_lbl} の {arch_n} を {epoch} に更新してアーカイブし、行と {aud_n} の履歴を保持してください。"),
-            format!("Архивируйте активную запись {k_lbl} в {pt_n}, установив {arch_n} = {epoch}, сохранив строку и запись в {aud_n}."),
-            format!("Archivieren Sie den aktiven Datensatz {k_lbl} in {pt_n} durch Setzen von {arch_n} = {epoch} bei Erhalt der Zeile und {aud_n}."),
-            format!("Archivez l'enregistrement actif {k_lbl} dans {pt_n} en réglant {arch_n} = {epoch}, tout en conservant la ligne et {aud_n}."),
-            format!("Arsipkan catatan aktif {k_lbl} di {pt_n} dengan mengatur {arch_n} = {epoch}, pertahankan baris beserta riwayat di {aud_n}."),
+            format!("Update {pt_n} to soft-archive active record ({k_lbl}) by setting {arch_n} = {epoch} (retaining its row in {pt_n} and logging to {aud_n})."),
+            format!("在 {pt_n} 中将活跃记录（{k_lbl}）的 {arch_n} 设为 {epoch} 以执行软归档（保留原行并记录至 {aud_n}）。"),
+            format!("Actualiza {pt_n} para archivar el registro activo ({k_lbl}) fijando {arch_n} = {epoch}, conservando la fila y su rastro en {aud_n}."),
+            format!("{pt_n} の有効なレコード（{k_lbl}）の {arch_n} を {epoch} に更新してアーカイブし、行と {aud_n} の履歴を保持してください。"),
+            format!("Архивируйте активную запись ({k_lbl}) в {pt_n}, установив {arch_n} = {epoch}, сохранив строку и запись в {aud_n}."),
+            format!("Archivieren Sie den aktiven Datensatz ({k_lbl}) in {pt_n} durch Setzen von {arch_n} = {epoch} unter Beibehaltung der Zeile und Protokollierung in {aud_n}."),
+            format!("Archivez l'enregistrement actif ({k_lbl}) dans {pt_n} en réglant {arch_n} = {epoch}, tout en conservant la ligne et sa trace dans {aud_n}."),
+            format!("Arsipkan catatan aktif ({k_lbl}) di {pt_n} dengan mengatur {arch_n} = {epoch}, pertahankan baris beserta riwayat di {aud_n}."),
         ][li]
         .clone();
         (p, key.clone(), format!("{archived} = {epoch}"))
     } else {
+        let arch_null = localized_is_null_clause(lang, arch_n);
         let p = [
-            format!("Update {pt_n}: set {met_n} = {value} for all active members where {grp_n} = '{group}' and {arch_n} is null, leaving archived members unchanged."),
-            format!("更新 {pt_n}：将 {grp_n} = '{group}' 且 {arch_n} 为空的所有活跃成员的 {met_n} 设为 {value}，保留已归档成员不变。"),
-            format!("Actualiza {pt_n}: fija {met_n} = {value} para todos los miembros activos con {grp_n} = '{group}' y {arch_n} nulo, sin tocar los archivados."),
-            format!("{pt_n} で {grp_n} = '{group}' かつ {arch_n} が NULL のすべての有効メンバーの {met_n} を {value} に更新し、アーカイブ済み行は変更しないでください。"),
-            format!("Обновите {pt_n}: установите {met_n} = {value} для всех активных записей с {grp_n} = '{group}' и пустым {arch_n}, не меняя архивные."),
-            format!("Aktualisieren Sie {pt_n}: Setzen Sie {met_n} = {value} für alle aktiven Mitglieder mit {grp_n} = '{group}' und leerem {arch_n}, ohne archivierte Zeilen zu ändern."),
-            format!("Mettez à jour {pt_n} : réglez {met_n} = {value} pour tous les membres actifs où {grp_n} = '{group}' et {arch_n} est nul, sans modifier les archivés."),
-            format!("Perbarui {pt_n}: atur {met_n} = {value} bagi semua anggota aktif dengan {grp_n} = '{group}' dan {arch_n} NULL, biarkan anggota terarsip tetap."),
+            format!("Update {pt_n}: set {met_n} = {value} for all active members where {grp_n} = '{group}' and {arch_null}, leaving archived members unchanged."),
+            format!("更新 {pt_n}：将 {grp_n} = '{group}' 且 {arch_null} 的所有活跃成员的 {met_n} 设为 {value}，保留已归档成员不变。"),
+            format!("Actualiza {pt_n}: fija {met_n} = {value} para todos los miembros activos con {grp_n} = '{group}' y donde {arch_null}, sin tocar los archivados."),
+            format!("{pt_n} で {grp_n} = '{group}' かつ {arch_null} のすべての有効メンバーの {met_n} を {value} に更新し、アーカイブ済み行は変更しないでください。"),
+            format!("Обновите {pt_n}: установите {met_n} = {value} для всех активных записей с {grp_n} = '{group}', где {arch_null}, не меняя архивные."),
+            format!("Aktualisieren Sie {pt_n}: Setzen Sie {met_n} = {value} für alle aktiven Mitglieder mit {grp_n} = '{group}', bei denen {arch_null}, ohne archivierte Zeilen zu ändern."),
+            format!("Mettez à jour {pt_n} : réglez {met_n} = {value} pour tous les membres actifs où {grp_n} = '{group}' et {arch_null}, sans modifier les archivés."),
+            format!("Perbarui {pt_n}: atur {met_n} = {value} bagi semua anggota aktif dengan {grp_n} = '{group}' dan {arch_null}, biarkan anggota terarsip tetap."),
         ][li]
         .clone();
         (
@@ -486,13 +486,10 @@ pub(super) fn change_active_members(
         } else {
             vec![format!("UPDATE {table} SET {assignment} WHERE {filter};")]
         },
-        apply_state_fn: Box::new(move |s| {
-            if archive {
-                s.db.archive(owner, epoch);
-            } else {
-                s.db.set_active_group_metric(&group, value);
-                s.memory.focused_referent = Some(owner);
-            }
-        }),
+        // Both `SoftArchive` (row becomes archived) and `UpdateActiveGroup` (`AllMatchingRows`
+        // batch update) leave `focused_referent = None`!
+        focused: None,
+        cleared_ledger_owner: None,
+        vetoed_delete_spec: None,
     }
 }

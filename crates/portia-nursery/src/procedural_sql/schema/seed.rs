@@ -304,20 +304,6 @@ impl ProceduralSqlWorld {
         slots
     }
 
-    pub(crate) fn alternative_id(&self, chosen: PrimaryEntityId) -> PrimaryEntityId {
-        let candidates = self.sorted_candidate_ids();
-        if candidates.contains(&chosen) {
-            if let Some(other) = candidates.into_iter().find(|&id| id != chosen) {
-                return other;
-            }
-        }
-        if chosen == PrimaryEntityId::BASELINE_ALPHA {
-            PrimaryEntityId::BASELINE_BETA
-        } else {
-            PrimaryEntityId::BASELINE_ALPHA
-        }
-    }
-
     pub(crate) fn leaf_item_codes(&self) -> [String; 4] {
         let pack = domain_pack(self.spec.partition, self.spec.domain_index);
         let tag = pack.leaf_item_tag;
@@ -341,6 +327,18 @@ impl ProceduralSqlWorld {
 
     pub fn mid_id(&self, role: MidLedgerId) -> i64 {
         self.mid_base_id + 1 + self.layout.mid_ranks[&role] as i64
+    }
+
+    pub(crate) fn mid_status_and_stamp(&self, role: MidLedgerId) -> (&str, String) {
+        let star = self.star_schema().expect("star_schema");
+        let (_, status, _) = role.initial();
+        let status_str = match status {
+            MidStatus::Open => star.mid_open_val.as_str(),
+            MidStatus::Settled => star.mid_settled_val.as_str(),
+            MidStatus::Voided => star.mid_void_val.as_str(),
+        };
+        let dates = self.mid_dates();
+        (status_str, dates[self.layout.mid_ranks[&role]].clone())
     }
 
     pub(crate) fn mid_referenced_id(&self) -> i64 {

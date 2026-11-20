@@ -2,10 +2,12 @@
 //! - `mod.rs`: Core `ScenarioBranchNode`, `ScenarioBranchTree`, `BranchNodeCoord`, `BranchStance`,
 //!   and `push_synthesized_node` (`0` modifier cards on `Chitchat`, `FloorRelic` directives
 //!   omitted from `luna_directives()`).
-//! - `calibration.rs`: Counterfactual + `SELECT *` sibling calibration fanout (`calibration_corpus`).
+//! - `calibration.rs` & `calibration_warm.rs`: Counterfactual + `SELECT *` sibling calibration
+//!   fanout (`calibration_corpus`) and depth `1..=2` warm follow-up waves.
 //! - `portfolio.rs`: Stratified world builders, 3-Act evaluation portfolios, and `BranchTreeConfig`.
 
 mod calibration;
+mod calibration_warm;
 mod portfolio;
 
 pub use calibration::{

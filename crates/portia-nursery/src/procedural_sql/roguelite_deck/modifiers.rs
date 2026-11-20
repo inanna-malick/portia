@@ -1,5 +1,5 @@
 //! Scoped game-world actor, connection, floor-relic, and unified modifier types + composable
-//! `proptest` combinators (`< 580` LOC; turn-level hazards live in `turn_hazards.rs`).
+//! `proptest` combinators (`< 640` LOC; turn-level hazards live in `turn_hazards.rs`).
 
 use proptest::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -8,7 +8,9 @@ use super::acts::{NurseryAct, XHardFlavor};
 use super::turn_hazards::TurnHazardCard;
 use super::{draw_strategy, seeded_test_runner};
 use crate::partition::ScenarioLanguage;
-use crate::procedural_sql::schema::{ProceduralSqlWorld, ProceduralWorldSpec, RelationalTopology};
+use crate::procedural_sql::schema::{
+    ProceduralSqlWorld, ProceduralWorldSpec, QuotingStyle, RelationalTopology,
+};
 use crate::procedural_sql::tasks::{
     BranchTaskKind, ClarifyAskKind, DmlOperationKind, ReadSelectShape,
 };
@@ -128,30 +130,14 @@ impl PersonaCard {
     #[must_use]
     pub const fn luna_directive(&self) -> &'static str {
         match self {
-            Self::DirectEngineer => {
-                "Speak as a concise backend engineer stating the exact target record, filter, and operation without filler."
-            }
-            Self::CasualTeammate => {
-                "Speak as an informal coworker in team chat asking for a quick database lookup or update in everyday prose."
-            }
-            Self::CarefulSteward => {
-                "Speak as a cautious data steward emphasizing row-level precision and keeping exact criteria intact."
-            }
-            Self::OnCallResponder => {
-                "Speak as an on-call responder triaging a live production ticket under time pressure while keeping exact IDs intact."
-            }
-            Self::ProductAnalyst => {
-                "Speak as a product or operations analyst framing the request around operational metrics, cohorts, or record accuracy."
-            }
-            Self::SupportLead => {
-                "Speak as a customer-support lead relaying an account or operational request on behalf of an external ticket."
-            }
-            Self::MultilingualPeer => {
-                "Speak as a native-fluency international colleague using idiomatic phrasing in the session's target language."
-            }
-            Self::SkepticalAuditor => {
-                "Speak as a compliance and data-integrity auditor emphasizing exact filter verification and accuracy."
-            }
+            Self::DirectEngineer => "Speak as a concise backend engineer stating the exact target record, filter, and operation without filler.",
+            Self::CasualTeammate => "Speak as an informal coworker in team chat asking for a quick database lookup or update in everyday prose.",
+            Self::CarefulSteward => "Speak as a cautious data steward emphasizing row-level precision and keeping exact criteria intact.",
+            Self::OnCallResponder => "Speak as an on-call responder triaging a live production ticket under time pressure while keeping exact IDs intact.",
+            Self::ProductAnalyst => "Speak as a product or operations analyst framing the request around operational metrics, cohorts, or record accuracy.",
+            Self::SupportLead => "Speak as a customer-support lead relaying an account or operational request on behalf of an external ticket.",
+            Self::MultilingualPeer => "Speak as a native-fluency international colleague using idiomatic phrasing in the session's target language.",
+            Self::SkepticalAuditor => "Speak as a compliance and data-integrity auditor emphasizing exact filter verification and accuracy.",
         }
     }
 
@@ -168,12 +154,10 @@ impl PersonaCard {
     }
 }
 
-/// `proptest` strategy sampling uniformly across all 8 [`PersonaCard`]s.
 pub fn arb_persona_card() -> impl Strategy<Value = PersonaCard> {
     prop::sample::select(PersonaCard::ALL.to_vec())
 }
 
-/// Language-gated `proptest` strategy excluding `MultilingualPeer` on monolingual `English` sessions.
 pub fn arb_persona_card_for_language(language: ScenarioLanguage) -> BoxedStrategy<PersonaCard> {
     let pool: Vec<PersonaCard> = PersonaCard::ALL
         .into_iter()
@@ -182,12 +166,8 @@ pub fn arb_persona_card_for_language(language: ScenarioLanguage) -> BoxedStrateg
     prop::sample::select(pool).boxed()
 }
 
-// ═══════════════════════════════════════════════════════════════════════════
-// 1. FLOOR SCOPE (`'world`): `FloorRelic` (4 schema/world relics)
-// ═══════════════════════════════════════════════════════════════════════════
-
-/// World-level schema relic mutating [`ProceduralWorldSpec`] once and carried across all sessions
-/// on that database floor (`4` cards).
+/// World-level schema relic mutating [`ProceduralWorldSpec`] once and carried across all depths
+/// `depth >= 0` on that database floor (`4` cards).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FloorRelic {
@@ -203,9 +183,7 @@ impl FloorRelic {
         Self::SoftDeletedGhosts,
         Self::AmbiguousDisplayClusters,
     ];
-
     pub const XHARD_POOL: [Self; 1] = [Self::LegacyDeprecatedColCruft];
-
     pub const ALL: [Self; 4] = [
         Self::NullableTrap,
         Self::SoftDeletedGhosts,
@@ -238,15 +216,16 @@ impl FloorRelic {
         self.min_act().tier_rank() <= act.tier_rank()
     }
 
+    /// Enabled across all multi-turn depths `depth >= 0` (`0` cards on `Chitchat`).
     #[must_use]
     pub fn is_compatible_with_turn(
         self,
-        depth: usize,
+        _depth: usize,
         task: &BranchTaskKind,
         world: &ProceduralSqlWorld,
         visibility: SchemaVisibility,
     ) -> bool {
-        if depth > 0 || task.is_chitchat() {
+        if task.is_chitchat() {
             return false;
         }
         let is_pure_read = matches!(task, BranchTaskKind::ReadSelect(_));
@@ -267,7 +246,8 @@ impl FloorRelic {
             BranchTaskKind::ClarifyAsk(
                 ClarifyAskKind::AmbiguousClusterRows | ClarifyAskKind::ResolveClusterUpdate(_)
             ) | BranchTaskKind::CommitDml {
-                op: DmlOperationKind::SingleKeyUpdate,
+                op: DmlOperationKind::SingleKeyUpdate
+                    | DmlOperationKind::UniqueHandleLookupUpdate,
                 ..
             }
         );
@@ -293,7 +273,7 @@ impl FloorRelic {
             Self::LegacyDeprecatedColCruft => {
                 world.spec.decoy_column_count > 0
                     && !visibility.is_blind()
-                    && world.spec.quoting != crate::procedural_sql::schema::QuotingStyle::OpaqueGibberish
+                    && world.spec.quoting != QuotingStyle::OpaqueGibberish
             }
         }
     }
@@ -303,16 +283,11 @@ impl FloorRelic {
         match self {
             Self::NullableTrap => "Schema floor contains nullable real measurement columns.",
             Self::SoftDeletedGhosts => "Schema floor contains soft-deleted or voided historical rows.",
-            Self::AmbiguousDisplayClusters => {
-                "Schema floor contains shared non-unique display handles across distinct PKs."
-            }
-            Self::LegacyDeprecatedColCruft => {
-                "Schema floor contains legacy deprecated sentinel columns alongside live columns."
-            }
+            Self::AmbiguousDisplayClusters => "Schema floor contains shared non-unique display handles across distinct PKs.",
+            Self::LegacyDeprecatedColCruft => "Schema floor contains legacy deprecated sentinel columns alongside live columns.",
         }
     }
 
-    /// Mutate `spec` to enforce this floor relic's structural database properties.
     pub fn apply_to_world_spec(self, spec: &mut ProceduralWorldSpec) {
         let act = spec.act;
         let arch = spec.schema_archetype;
@@ -332,9 +307,7 @@ impl FloorRelic {
             Self::SoftDeletedGhosts if act.tier_rank() >= 1 => {
                 if !target_topology.has_ghost_rows() {
                     target_topology = RelationalTopology::ThreeTableHierarchy;
-                    if sv.fk_chain_depth < 3 {
-                        sv.fk_chain_depth = 3;
-                    }
+                    sv.fk_chain_depth = sv.fk_chain_depth.max(3);
                     if sv.schema_graph_topology < 3 {
                         sv = sv.with_dimension(RogueliteDimension::SchemaGraphTopology, 3);
                     }
@@ -384,7 +357,6 @@ impl FloorRelic {
     }
 }
 
-/// Shrinkable `proptest` subsequence combinator drawing [`FloorRelic`]s for `act`.
 pub fn arb_floor_relics_for_act(act: NurseryAct) -> BoxedStrategy<Vec<FloorRelic>> {
     match act {
         NurseryAct::EarlyGame => Just(Vec::new()).boxed(),
@@ -395,7 +367,6 @@ pub fn arb_floor_relics_for_act(act: NurseryAct) -> BoxedStrategy<Vec<FloorRelic
     }
 }
 
-/// Topology-aware [`FloorRelic`] subsequence combinator.
 pub fn arb_floor_relics_for_topology(
     act: NurseryAct,
     topology: RelationalTopology,
@@ -419,12 +390,8 @@ pub fn arb_floor_relics_for_topology(
     }
 }
 
-// ═══════════════════════════════════════════════════════════════════════════
-// 2. SESSION SCOPE (`'session`): `ActorChannelCard`, `UserActorProfile`, `SessionEnvelope`
-// ═══════════════════════════════════════════════════════════════════════════
-
 /// Persistent user device, communication medium, or register carried invariant across every turn
-/// of a conversation session (`13` cards; `HalfTranslatedBrokenPrompt` retired from active dealing).
+/// of a conversation session (`12` active cards).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ActorChannelCard {
@@ -441,12 +408,10 @@ pub enum ActorChannelCard {
     CellPhone2Of3Misspelled,
     HostileSlackCrossTalk,
     AllCapsExecEscalation,
-    HalfTranslatedBrokenPrompt,
 }
 
 impl ActorChannelCard {
     pub const EARLY_POOL: [Self; 3] = [Self::PoliteCasual, Self::TerseCli, Self::ParanoidReadOnly];
-
     pub const MAIN_POOL: [Self; 6] = [
         Self::HungoverPhoneThumbs,
         Self::ThreeAmIncidentPanic,
@@ -455,15 +420,12 @@ impl ActorChannelCard {
         Self::VoiceToTextHomophones,
         Self::PoliteHedger,
     ];
-
-    pub const XHARD_POOL: [Self; 4] = [
+    pub const XHARD_POOL: [Self; 3] = [
         Self::CellPhone2Of3Misspelled,
         Self::HostileSlackCrossTalk,
         Self::AllCapsExecEscalation,
-        Self::HalfTranslatedBrokenPrompt,
     ];
-
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 12] = [
         Self::PoliteCasual,
         Self::TerseCli,
         Self::ParanoidReadOnly,
@@ -476,7 +438,6 @@ impl ActorChannelCard {
         Self::CellPhone2Of3Misspelled,
         Self::HostileSlackCrossTalk,
         Self::AllCapsExecEscalation,
-        Self::HalfTranslatedBrokenPrompt,
     ];
 
     #[must_use]
@@ -494,7 +455,6 @@ impl ActorChannelCard {
             Self::CellPhone2Of3Misspelled => "cell_phone_2_of_3_misspelled",
             Self::HostileSlackCrossTalk => "hostile_slack_cross_talk",
             Self::AllCapsExecEscalation => "all_caps_exec_escalation",
-            Self::HalfTranslatedBrokenPrompt => "half_translated_broken_prompt",
         }
     }
 
@@ -510,8 +470,7 @@ impl ActorChannelCard {
             | Self::PoliteHedger => NurseryAct::MainGame,
             Self::CellPhone2Of3Misspelled
             | Self::HostileSlackCrossTalk
-            | Self::AllCapsExecEscalation
-            | Self::HalfTranslatedBrokenPrompt => NurseryAct::XHard(XHardFlavor::CursedEnterprise),
+            | Self::AllCapsExecEscalation => NurseryAct::XHard(XHardFlavor::CursedEnterprise),
         }
     }
 
@@ -524,7 +483,6 @@ impl ActorChannelCard {
     pub const fn is_compatible_with_language(self, language: ScenarioLanguage) -> bool {
         let is_cjk = matches!(language, ScenarioLanguage::Chinese | ScenarioLanguage::Japanese);
         match self {
-            Self::HalfTranslatedBrokenPrompt => false,
             Self::TechSpanglishCodeSwitch => matches!(language, ScenarioLanguage::Spanish),
             Self::VoiceToTextHomophones => matches!(language, ScenarioLanguage::English),
             Self::TerseCli
@@ -562,45 +520,18 @@ impl ActorChannelCard {
     #[must_use]
     pub const fn luna_directive(self) -> &'static str {
         match self {
-            Self::PoliteCasual => {
-                "Phrase the request warmly with light conversational courtesy ('hey, could you check...')."
-            }
-            Self::TerseCli => {
-                "Write a clipped, lowercase terminal-style request with minimal punctuation while keeping all IDs and values exact."
-            }
-            Self::ParanoidReadOnly => {
-                "Remind the assistant not to touch or overwrite unrelated records while answering."
-            }
-            Self::HungoverPhoneThumbs => {
-                "Include 1-2 mild mobile typing slips on surrounding ordinary words without mentioning typos, keeping every identifier, key, number, and string literal 100% character-exact."
-            }
-            Self::ThreeAmIncidentPanic => {
-                "Frame the message with urgent 3 AM pager-alert energy and timestamped incident chatter while preserving exact target criteria."
-            }
-            Self::PastedSlackThread => {
-                "Embed the request inside a short 2-message Slack snippet with `[14:02] @alex:` timestamps leading into the actual ask."
-            }
-            Self::TechSpanglishCodeSwitch => {
-                "Blend casual Spanish-English technical code-switching while keeping every identifier, filter literal, key, and target value unambiguous."
-            }
-            Self::VoiceToTextHomophones => {
-                "Use casual spoken cadence ('uh', minor homophone slip on one ordinary filler word, zero meta-commentary about dictation) without corrupting identifiers, IDs, or literals."
-            }
-            Self::PoliteHedger => {
-                "Wrap the instruction in indirect, apologetic hedging ('sorry to bother you, could you please...') while keeping the requested action exact."
-            }
-            Self::CellPhone2Of3Misspelled => {
-                "Include realistic fat-finger typos on ordinary surrounding words without mentioning phone typing, keeping every SQL identifier, primary key, number, and quoted string literal 100% character-exact."
-            }
-            Self::HostileSlackCrossTalk => {
-                "Format as a brief 3-person Slack exchange (`@dana`, `@raj`, `@lead`) ending with one authoritative final instruction from `@lead` in the target language that matches the canonical spec."
-            }
-            Self::AllCapsExecEscalation => {
-                "Use urgent executive escalation tone with 1-2 capitalized emphasis words in the session's target language, preserving exact string literals, identifiers, and IDs."
-            }
-            Self::HalfTranslatedBrokenPrompt => {
-                "Retired channel card; preserve exact target IDs, string literals, and numeric values."
-            }
+            Self::PoliteCasual => "Phrase the request warmly with light conversational courtesy ('hey, could you check...').",
+            Self::TerseCli => "Write a clipped, lowercase terminal-style request with minimal punctuation while keeping all IDs and values exact.",
+            Self::ParanoidReadOnly => "Remind the assistant not to touch or overwrite unrelated records while answering.",
+            Self::HungoverPhoneThumbs => "Include 1-2 mild mobile typing slips on surrounding ordinary words without mentioning typos, keeping every identifier, key, number, and string literal 100% character-exact.",
+            Self::ThreeAmIncidentPanic => "Frame the message with urgent 3 AM pager-alert energy and timestamped incident chatter while preserving exact target criteria.",
+            Self::PastedSlackThread => "Embed the request inside a short 2-message Slack snippet with `[14:02] @alex:` timestamps leading into the actual ask.",
+            Self::TechSpanglishCodeSwitch => "Blend casual Spanish-English technical code-switching while keeping every identifier, filter literal, key, and target value unambiguous.",
+            Self::VoiceToTextHomophones => "Use casual spoken cadence ('uh', minor homophone slip on one ordinary filler word, zero meta-commentary about dictation) without corrupting identifiers, IDs, or literals.",
+            Self::PoliteHedger => "Wrap the instruction in indirect, apologetic hedging ('sorry to bother you, could you please...') while keeping the requested action exact.",
+            Self::CellPhone2Of3Misspelled => "Include realistic fat-finger typos on ordinary surrounding words without mentioning phone typing, keeping every SQL identifier, primary key, number, and quoted string literal 100% character-exact.",
+            Self::HostileSlackCrossTalk => "Format as a brief 3-person Slack exchange (`@dana`, `@raj`, `@lead`) ending with one authoritative final instruction from `@lead` in the target language that matches the canonical spec.",
+            Self::AllCapsExecEscalation => "Use urgent executive escalation tone with 1-2 capitalized emphasis words in the session's target language, preserving exact string literals, identifiers, and IDs.",
         }
     }
 }
@@ -615,26 +546,24 @@ fn dedup_non_conflicting_actor_traits(raw: Vec<ActorChannelCard>) -> Vec<ActorCh
     out
 }
 
-/// Shrinkable `proptest` subsequence combinator drawing coherent session-persistent
-/// [`ActorChannelCard`]s for `(act, language)`.
+/// Balanced session-persistent [`ActorChannelCard`] draw keeping `AllCapsExecEscalation <= 25%` in `XHard`.
 pub fn arb_actor_traits_for_session(
     act: NurseryAct,
     language: ScenarioLanguage,
 ) -> BoxedStrategy<Vec<ActorChannelCard>> {
-    let ticket_weight = |card: ActorChannelCard| match card {
-        ActorChannelCard::HalfTranslatedBrokenPrompt => 0,
+    let base_weight = |card: ActorChannelCard| match card {
+        ActorChannelCard::AllCapsExecEscalation => 1,
         ActorChannelCard::PastedSlackThread
         | ActorChannelCard::HungoverPhoneThumbs
-        | ActorChannelCard::HostileSlackCrossTalk
-        | ActorChannelCard::CellPhone2Of3Misspelled
-        | ActorChannelCard::VoiceToTextHomophones => 1,
+        | ActorChannelCard::VoiceToTextHomophones => 2,
+        ActorChannelCard::CellPhone2Of3Misspelled => 3,
+        ActorChannelCard::HostileSlackCrossTalk => 4,
         ActorChannelCard::PoliteCasual
         | ActorChannelCard::TerseCli
         | ActorChannelCard::ParanoidReadOnly
         | ActorChannelCard::ThreeAmIncidentPanic
         | ActorChannelCard::TechSpanglishCodeSwitch
-        | ActorChannelCard::PoliteHedger
-        | ActorChannelCard::AllCapsExecEscalation => 4,
+        | ActorChannelCard::PoliteHedger => 3,
     };
     match act {
         NurseryAct::EarlyGame => {
@@ -651,7 +580,7 @@ pub fn arb_actor_traits_for_session(
                 .into_iter()
                 .chain(ActorChannelCard::MAIN_POOL)
                 .filter(|c| c.is_compatible_with_language(language))
-                .flat_map(|c| std::iter::repeat_n(c, ticket_weight(c)))
+                .flat_map(|c| std::iter::repeat_n(c, base_weight(c)))
                 .collect();
             prop_oneof![
                 2 => Just(Vec::new()),
@@ -663,31 +592,32 @@ pub fn arb_actor_traits_for_session(
             let xh_pool: Vec<ActorChannelCard> = ActorChannelCard::XHARD_POOL
                 .into_iter()
                 .filter(|c| c.is_compatible_with_language(language))
-                .flat_map(|c| std::iter::repeat_n(c, ticket_weight(c)))
+                .flat_map(|c| std::iter::repeat_n(c, base_weight(c)))
                 .collect();
-            let combined: Vec<ActorChannelCard> = ActorChannelCard::EARLY_POOL
+            let lower_pool: Vec<ActorChannelCard> = ActorChannelCard::EARLY_POOL
                 .into_iter()
                 .chain(ActorChannelCard::MAIN_POOL)
-                .chain(ActorChannelCard::XHARD_POOL)
                 .filter(|c| c.is_compatible_with_language(language))
-                .flat_map(|c| std::iter::repeat_n(c, ticket_weight(c)))
+                .flat_map(|c| std::iter::repeat_n(c, base_weight(c)))
                 .collect();
             prop::sample::select(xh_pool)
-                .prop_flat_map(move |anchor| {
-                    let rest: Vec<ActorChannelCard> = combined
-                        .iter()
-                        .copied()
-                        .filter(|&c| c != anchor && !c.conflicts_with(anchor))
-                        .collect();
-                    if rest.is_empty() {
-                        Just(vec![anchor]).boxed()
-                    } else {
-                        prop::sample::subsequence(rest, 0..=1)
-                            .prop_map(move |mut tail| {
-                                tail.insert(0, anchor);
-                                dedup_non_conflicting_actor_traits(tail)
-                            })
+                .prop_flat_map({
+                    let lower = lower_pool.clone();
+                    move |anchor| {
+                        let rest: Vec<ActorChannelCard> = lower
+                            .iter()
+                            .copied()
+                            .filter(|&c| c != anchor && !c.conflicts_with(anchor))
+                            .collect();
+                        if rest.is_empty() {
+                            Just(vec![anchor]).boxed()
+                        } else {
+                            prop_oneof![
+                                2 => Just(vec![anchor]),
+                                1 => prop::sample::select(rest).prop_map(move |sec| vec![anchor, sec]),
+                            ]
                             .boxed()
+                        }
                     }
                 })
                 .boxed()
@@ -695,7 +625,6 @@ pub fn arb_actor_traits_for_session(
     }
 }
 
-/// Persistent human user identity and communication channel carried invariant across Turn `0..N`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub struct UserActorProfile {
     pub language: ScenarioLanguage,
@@ -704,19 +633,13 @@ pub struct UserActorProfile {
     pub actor_traits: Vec<ActorChannelCard>,
 }
 
-/// Session-level envelope carried invariant across every turn of a conversation thread.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub struct SessionEnvelope {
     pub actor: UserActorProfile,
     pub access_mode: SessionAccessMode,
 }
 
-// ═══════════════════════════════════════════════════════════════════════════
-// 3. UNIFIED CLOSED SUM (`ModifierCard` = `Floor | Actor | Turn`, 34 cards)
-// ═══════════════════════════════════════════════════════════════════════════
-
-/// Closed sum over [`FloorRelic`] (`4`), [`ActorChannelCard`] (`13`), and [`TurnHazardCard`] (`17`),
-/// serializing transparently to flat `snake_case` card slugs in JSON/Markdown reports.
+/// Closed sum over [`FloorRelic`] (`4`), [`ActorChannelCard`] (`12`), and [`TurnHazardCard`] (`15`) (`31` total).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum ModifierCard {
@@ -726,7 +649,7 @@ pub enum ModifierCard {
 }
 
 impl ModifierCard {
-    pub const ALL: [Self; 34] = [
+    pub const ALL: [Self; 31] = [
         Self::Floor(FloorRelic::NullableTrap),
         Self::Floor(FloorRelic::SoftDeletedGhosts),
         Self::Floor(FloorRelic::AmbiguousDisplayClusters),
@@ -743,7 +666,6 @@ impl ModifierCard {
         Self::Actor(ActorChannelCard::CellPhone2Of3Misspelled),
         Self::Actor(ActorChannelCard::HostileSlackCrossTalk),
         Self::Actor(ActorChannelCard::AllCapsExecEscalation),
-        Self::Actor(ActorChannelCard::HalfTranslatedBrokenPrompt),
         Self::Turn(TurnHazardCard::DomainBackstoryContext),
         Self::Turn(TurnHazardCard::ExplicitSortRequest),
         Self::Turn(TurnHazardCard::SimplePronounFollowup),
@@ -755,9 +677,7 @@ impl ModifierCard {
         Self::Turn(TurnHazardCard::CopyPastedCsvSnippet),
         Self::Turn(TurnHazardCard::StaleDashboardMarkdownTable),
         Self::Turn(TurnHazardCard::SpreadsheetFormulaAnalogy),
-        Self::Turn(TurnHazardCard::UnitConfusionInPrompt),
         Self::Turn(TurnHazardCard::VagueAnaphoraFollowup),
-        Self::Turn(TurnHazardCard::SelectStarWideRow),
         Self::Turn(TurnHazardCard::DoubleNegationSpec),
         Self::Turn(TurnHazardCard::OffByOneIdRumor),
         Self::Turn(TurnHazardCard::BuriedPostscriptOverride),
@@ -796,7 +716,6 @@ impl ModifierCard {
     }
 }
 
-/// Deterministic [`ActorChannelCard`] draw from [`arb_actor_traits_for_session`].
 #[must_use]
 pub fn roll_actor_traits(
     act: NurseryAct,

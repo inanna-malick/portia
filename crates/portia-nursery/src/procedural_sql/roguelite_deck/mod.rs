@@ -7,6 +7,7 @@ use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
 use crate::procedural_sql::lexicon::mix64;
 
 pub mod act_eval;
+mod act_eval_rose;
 pub mod act_worlds;
 pub mod acts;
 pub mod archetypes;

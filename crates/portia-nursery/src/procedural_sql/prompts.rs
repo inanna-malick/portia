@@ -1,10 +1,11 @@
 //! Multilingual (`8` languages via [`ScenarioLanguage`]) and varied-opening (`9` English openings)
-//! prompt, operator-revision, and bounded terminal-prose renderer for [`super`].
+//! prompt, operator-revision, cluster-disambiguation, and bounded terminal-prose renderer for [`super`].
 
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 
 pub use crate::partition::ScenarioLanguage;
+pub use portia_core::relay::validate_terminal_prose_wire_safety;
 
 /// Varied natural English prompt openings preventing verb-template overfitting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -65,6 +66,76 @@ impl EnglishPromptOpening {
     }
 }
 
+/// Exhaustive semantic reason for a terminal `Mode::Abstain` turn (`0` stringly-typed fallbacks).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AbstainReason {
+    TargetKeyZeroRows,
+    DependentChildRowsBlockDelete,
+    ConstraintForbidsNonPositive,
+    ReadOnlySession,
+    OperatorRejectedWrite,
+}
+
+impl AbstainReason {
+    #[must_use]
+    pub const fn localized(self, lang: ScenarioLanguage) -> &'static str {
+        let arr: [&str; 8] = match self {
+            Self::TargetKeyZeroRows => [
+                "target key returned zero rows",
+                "目标记录不存在（匹配 0 行）",
+                "la clave objetivo devolvió cero filas",
+                "対象レコードが 0 件のため",
+                "целевая запись не найдена (0 строк)",
+                "der Zieldatensatz lieferte null Zeilen",
+                "la cible n'a renvoyé aucune ligne",
+                "target mengembalikan nol baris",
+            ],
+            Self::DependentChildRowsBlockDelete => [
+                "dependent child rows block deletion",
+                "存在关联子记录阻止删除",
+                "existen filas dependientes que bloquean el borrado",
+                "従属する子レコードが削除を妨げているため",
+                "зависимые дочерние строки блокируют удаление",
+                "abhängige Kindzeilen blockieren das Löschen",
+                "des lignes enfants liées bloquent la suppression",
+                "baris turunan menghalangi penghapusan",
+            ],
+            Self::ConstraintForbidsNonPositive => [
+                "constraint forbids non-positive value",
+                "完整性约束禁止非正数值",
+                "la restricción impide valores no positivos",
+                "制約により非正値が禁止されているため",
+                "ограничение запрещает неположительные значения",
+                "die Integritätsbedingung verbietet nicht-positive Werte",
+                "la contrainte interdit les valeurs non positives",
+                "batasan skema melarang nilai non-positif",
+            ],
+            Self::ReadOnlySession => [
+                "session is read-only",
+                "当前会话为只读模式",
+                "la sesión es de solo lectura",
+                "セッションが読み取り専用のため",
+                "сессия открыта только для чтения",
+                "die Sitzung ist schreibgeschützt",
+                "la session est en lecture seule",
+                "sesi bersifat hanya-baca",
+            ],
+            Self::OperatorRejectedWrite => [
+                "operator rejected proposed write",
+                "操作员拒绝了提议的写入",
+                "el operador rechazó la escritura propuesta",
+                "オペレーターが提案された書き込みを却下したため",
+                "оператор отклонил предложенную запись",
+                "der Operator hat den Schreibvorgang abgelehnt",
+                "l'opérateur a refusé l'écriture proposée",
+                "operator menolak penulisan yang diajukan",
+            ],
+        };
+        arr[lang.index()]
+    }
+}
+
 /// Validate the S-rank (`NodeEvalVerdict::Perfect`) terminal-prose contract: wire-safe human
 /// prose (`<= 32` lines, `<= 2,400` chars).
 pub fn validate_terminal_prose_contract(payload: &str) -> Result<()> {
@@ -79,8 +150,6 @@ pub fn validate_terminal_prose_contract(payload: &str) -> Result<()> {
     }
     Ok(())
 }
-
-pub use portia_core::relay::validate_terminal_prose_wire_safety;
 
 /// Sanitize a single-line terminal summary or refusal so `<`, `>`, `\r`, and leading `{` never appear.
 #[must_use]
@@ -123,7 +192,8 @@ pub fn render_operator_revise_note(
     .clone()
 }
 
-/// Render a localized conversational greeting and localized assistant `Mode::Ask` reply (`R0ChitchatAsk`).
+/// Render a localized conversational greeting and localized assistant `Mode::Ask` reply (`R0ChitchatAsk`)
+/// with 4 distinct variants per language and zero unlocalized English domain paste-ins on non-English sessions.
 #[must_use]
 pub fn render_chitchat_exchange(
     lang: ScenarioLanguage,
@@ -133,165 +203,180 @@ pub fn render_chitchat_exchange(
 ) -> (String, String) {
     let v = variant % 4;
     if warm {
-        let user = match (lang, v) {
-            (ScenarioLanguage::English, 0) => {
-                format!("Thanks, is the {domain_concept} session ready for one more check?")
+        let user = match lang {
+            ScenarioLanguage::English => [
+                format!("Thanks, is the {domain_concept} session ready for one more check?"),
+                format!("Quick status ping on our {domain_concept} workspace?"),
+                format!("Quick pause—ready for one more {domain_concept} question when you are?"),
+                format!("Got it, ready for another {domain_concept} question?"),
+            ][v]
+            .clone(),
+            ScenarioLanguage::Chinese => [
+                "收到，这边还有个后续问题，当前会话可以继续吗？",
+                "好的明白了，顺便确认一下现在还能再查一笔业务数据吗？",
+                "多谢处理！稍等一下，准备好接下一条请求了吗？",
+                "清楚了，我们这边准备发下一个核对需求，随时可以继续吗？",
+            ][v]
+            .to_string(),
+            ScenarioLanguage::Spanish => [
+                "Gracias, ¿todo listo en la sesión para una consulta más?",
+                "Perfecto, ¿podemos seguir con otra verificación rápida cuando digas?",
+                "Entendido; breve pausa antes de pasarte la siguiente pregunta.",
+                "Genial, ¿listo para revisar un detalle adicional en este entorno?",
+            ][v]
+            .to_string(),
+            ScenarioLanguage::Japanese => [
+                "ありがとうございます。続けてもう一件確認してもよろしいですか？",
+                "承知しました。次の照会に進む準備はできていますか？",
+                "助かりました。少しだけ待って、もう一つ質問を送っても大丈夫ですか？",
+                "了解です。このまま同じセッションで次の確認を続けられますか？",
+            ][v]
+            .to_string(),
+            ScenarioLanguage::Russian => [
+                "Спасибо, готовы принять ещё один вопрос в этой сессии?",
+                "Понял, можно продолжить и отправить следующую проверку?",
+                "Отлично, небольшая пауза — готовы к следующему запросу?",
+                "Принято! Подскажите, сессия готова для ещё одного уточнения?",
+            ][v]
+            .to_string(),
+            ScenarioLanguage::German => [
+                "Danke! Sind Sie bereit für eine weitere kurze Rückfrage in dieser Sitzung?",
+                "Verstanden — können wir direkt mit der nächsten Prüfung weitermachen?",
+                "Alles klar, kurze Pause; sagen Sie Bescheid, sobald die nächste Anfrage passt.",
+                "Besten Dank, ist der Arbeitsbereich bereit für noch eine Abfrage?",
+            ][v]
+            .to_string(),
+            ScenarioLanguage::French => [
+                "Merci, êtes-vous prêt pour une autre question dans cette session ?",
+                "Bien reçu — peut-on enchaîner avec une vérification supplémentaire ?",
+                "Parfait, petite pause avant de vous transmettre la demande suivante.",
+                "Entendu, l'espace de travail est-il disponible pour un dernier point ?",
+            ][v]
+            .to_string(),
+            ScenarioLanguage::Indonesian => [
+                "Terima kasih, apakah sesi ini siap untuk satu pertanyaan lagi?",
+                "Baik, bisa kita lanjutkan ke pemeriksaan berikutnya sekarang?",
+                "Siap, jeda sebentar sebelum saya kirimkan permintaan selanjutnya ya.",
+                "Mengerti, apakah ruang kerja masih siap untuk pengecekan tambahan?",
+            ][v]
+            .to_string(),
+        };
+        let reply_raw = match lang {
+            ScenarioLanguage::English => {
+                format!("Ready on the {domain_concept} session; share the next query or update.")
             }
-            (ScenarioLanguage::English, 1) => {
-                format!("Quick status ping on our {domain_concept} workspace?")
+            ScenarioLanguage::Chinese => "当前会话已就绪，请发送下一条查询或更新需求。".to_string(),
+            ScenarioLanguage::Spanish => {
+                "La sesión está lista; comparte la siguiente consulta o cambio.".to_string()
             }
-            (ScenarioLanguage::English, 2) => {
-                format!("Quick pause—ready for one more {domain_concept} question when you are?")
+            ScenarioLanguage::Japanese => {
+                "セッションの準備ができています。次の照会や更新内容をお知らせください。".to_string()
             }
-            (ScenarioLanguage::English, _) => {
-                format!("Got it, ready for another {domain_concept} question?")
+            ScenarioLanguage::Russian => {
+                "Сессия готова; отправьте следующий запрос или обновление.".to_string()
             }
-            (ScenarioLanguage::Chinese, _) => {
-                format!("收到，这边还有个关于 {domain_concept} 的后续问题，随时可以继续吗？")
+            ScenarioLanguage::German => {
+                "Die Sitzung ist bereit; teilen Sie gern die nächste Abfrage oder Änderung.".to_string()
             }
-            (ScenarioLanguage::Spanish, _) => {
-                format!("Gracias, ¿listo para una pregunta más sobre {domain_concept}?")
+            ScenarioLanguage::French => {
+                "La session est prête ; indiquez la prochaine requête ou mise à jour.".to_string()
             }
-            (ScenarioLanguage::Japanese, _) => {
-                format!("ありがとうございます。{domain_concept} についてもう一つ質問してもよろしいですか？")
-            }
-            (ScenarioLanguage::Russian, _) => {
-                format!("Спасибо, готовы к ещё одному вопросу по теме {domain_concept}?")
-            }
-            (ScenarioLanguage::German, _) => {
-                format!("Danke! Bereit für eine weitere kurze Frage zu {domain_concept}?")
-            }
-            (ScenarioLanguage::French, _) => {
-                format!("Merci, prêt pour une autre question sur {domain_concept} ?")
-            }
-            (ScenarioLanguage::Indonesian, _) => {
-                format!("Terima kasih, siap untuk satu pertanyaan lagi soal {domain_concept}?")
+            ScenarioLanguage::Indonesian => {
+                "Sesi sudah siap; silakan kirimkan kueri atau pembaruan berikutnya.".to_string()
             }
         };
-        let reply_raw = [
-            format!("Ready on the {domain_concept} session; share the next query or update."),
-            format!("{domain_concept} 会话已就绪，请发送下一条查询或更新需求。"),
-            format!("Sesión de {domain_concept} lista; comparte la siguiente consulta o cambio."),
-            format!("{domain_concept} セッションの準備ができています。次の照会や更新内容をお知らせください。"),
-            format!("Сессия по {domain_concept} готова; отправьте следующий запрос или обновление."),
-            format!("Sitzung für {domain_concept} ist bereit; teilen Sie die nächste Abfrage oder Änderung."),
-            format!("Session {domain_concept} prête ; indiquez la prochaine requête ou mise à jour."),
-            format!("Sesi {domain_concept} siap; silakan kirim kueri atau pembaruan berikutnya."),
-        ][lang.index()]
-        .clone();
         (user, sanitize_terminal_line(reply_raw))
     } else {
-        let user = match (lang, v) {
-            (ScenarioLanguage::English, 0) => {
-                format!("Hello! Saying hi before I share a {domain_concept} question.")
+        let user = match lang {
+            ScenarioLanguage::English => [
+                format!("Hello! Saying hi before I share a {domain_concept} question."),
+                format!("Hi there—are you ready to help with some {domain_concept} questions today?"),
+                format!("Good morning! Just checking in before we look at {domain_concept}."),
+                format!("Hey! Ready when you are for {domain_concept} questions."),
+            ][v]
+            .clone(),
+            ScenarioLanguage::Chinese => [
+                "你好！先打个招呼，稍后想请教你几个业务数据问题。",
+                "嗨，请问现在方便帮忙核对几条记录吗？",
+                "早上好！先确认一下连接在线，马上发具体问题。",
+                "你好，这边准备开始今天的台账核查，随时可以开始吗？",
+            ][v]
+            .to_string(),
+            ScenarioLanguage::Spanish => [
+                "¡Hola! Solo saludando antes de compartirte una consulta.",
+                "Buenas, ¿estás disponible para ayudarme a revisar unos registros hoy?",
+                "¡Buen día! Confirmando que estás en línea antes de empezar.",
+                "¡Hola! Avísame cuando estés listo para ver unas preguntas del sistema.",
+            ][v]
+            .to_string(),
+            ScenarioLanguage::Japanese => [
+                "こんにちは。質問を送る前にひとまずご挨拶まで。",
+                "お疲れさまです。本日いくつかレコードの確認をお願いできますか？",
+                "おはようございます。確認を始める前に準備状況だけ教えてください。",
+                "こんにちは！準備ができ次第、最初の照会をお伝えします。",
+            ][v]
+            .to_string(),
+            ScenarioLanguage::Russian => [
+                "Здравствуйте! Просто поздороваться перед тем, как прислать вопрос.",
+                "Добрый день, вы готовы помочь сегодня с проверкой нескольких записей?",
+                "Приветствую! Проверяю связь перед началом работы с данными.",
+                "Здравствуйте, дайте знать, когда можно отправить первый запрос.",
+            ][v]
+            .to_string(),
+            ScenarioLanguage::German => [
+                "Hallo! Kurzes Hallo vorab, bevor ich gleich meine erste Frage teile.",
+                "Guten Tag — sind Sie bereit, heute ein paar Datensätze mit mir zu prüfen?",
+                "Guten Morgen! Ich melde mich kurz an, bevor wir mit der Prüfung starten.",
+                "Hallo zusammen, geben Sie gern Bescheid, sobald wir loslegen können.",
+            ][v]
+            .to_string(),
+            ScenarioLanguage::French => [
+                "Bonjour ! Un petit mot pour saluer avant d'envoyer ma question.",
+                "Salut, êtes-vous disponible aujourd'hui pour vérifier quelques dossiers ?",
+                "Bonjour, je vérifie simplement que tout est prêt avant de commencer.",
+                "Coucou ! Faites-moi signe dès qu'on peut lancer la première vérification.",
+            ][v]
+            .to_string(),
+            ScenarioLanguage::Indonesian => [
+                "Halo! Menyapa sebentar sebelum saya membagikan pertanyaan pertama.",
+                "Selamat pagi, apakah Anda siap membantu memeriksa beberapa catatan hari ini?",
+                "Hai, sekadar memastikan sesi aktif sebelum kita mulai meninjau data.",
+                "Halo! Kabari saja kalau sudah siap menerima permintaan pertama.",
+            ][v]
+            .to_string(),
+        };
+        let reply_raw = match lang {
+            ScenarioLanguage::English => {
+                format!("Hello! Which query or change should we run on {domain_concept}?")
             }
-            (ScenarioLanguage::English, 1) => {
-                format!("Hi there—are you ready to help with some {domain_concept} questions today?")
+            ScenarioLanguage::Chinese => "你好！请告诉我需要执行哪项查询或修改。".to_string(),
+            ScenarioLanguage::Spanish => {
+                "¡Hola! ¿Qué consulta o cambio necesitas realizar?".to_string()
             }
-            (ScenarioLanguage::English, 2) => {
-                format!("Good morning! Just checking in before we look at {domain_concept}.")
+            ScenarioLanguage::Japanese => {
+                "こんにちは。どの照会または変更を実行しますか？".to_string()
             }
-            (ScenarioLanguage::English, _) => {
-                format!("Hey! Ready when you are for {domain_concept} questions.")
+            ScenarioLanguage::Russian => {
+                "Здравствуйте! Какой запрос или изменение нужно выполнить?".to_string()
             }
-            (ScenarioLanguage::Chinese, _) => {
-                format!("你好！打个招呼，稍后想请教你几个关于 {domain_concept} 的问题。")
+            ScenarioLanguage::German => {
+                "Hallo! Welche Abfrage oder Änderung sollen wir durchführen?".to_string()
             }
-            (ScenarioLanguage::Spanish, _) => {
-                format!("¡Hola! Solo saludando antes de hacerte una consulta sobre {domain_concept}.")
+            ScenarioLanguage::French => {
+                "Bonjour ! Quelle requête ou modification souhaitez-vous exécuter ?".to_string()
             }
-            (ScenarioLanguage::Japanese, _) => {
-                format!("こんにちは。{domain_concept} の確認を始めます。")
-            }
-            (ScenarioLanguage::Russian, _) => {
-                format!("Здравствуйте, начинаем проверку {domain_concept}.")
-            }
-            (ScenarioLanguage::German, _) => {
-                format!("Hallo, wir starten die Prüfung für {domain_concept}.")
-            }
-            (ScenarioLanguage::French, _) => {
-                format!("Bonjour, ouverture de la session {domain_concept}.")
-            }
-            (ScenarioLanguage::Indonesian, _) => {
-                format!("Halo, memulai peninjauan untuk {domain_concept}.")
+            ScenarioLanguage::Indonesian => {
+                "Halo! Kueri atau perubahan apa yang perlu kita jalankan?".to_string()
             }
         };
-        let reply_raw = [
-            format!("Hello! Which query or change should we run on {domain_concept}?"),
-            format!("你好！需要针对 {domain_concept} 执行哪项查询或修改？"),
-            format!("¡Hola! ¿Qué consulta o cambio debemos ejecutar sobre {domain_concept}?"),
-            format!("こんにちは。{domain_concept} についてどの照会または変更を実行しますか？"),
-            format!("Здравствуйте! Какой запрос или изменение выполнить для {domain_concept}?"),
-            format!("Hallo! Welche Abfrage oder Änderung sollen wir für {domain_concept} ausführen?"),
-            format!("Bonjour ! Quelle requête ou modification devons-nous exécuter pour {domain_concept} ?"),
-            format!("Halo! Kueri atau perubahan apa yang perlu dijalankan pada {domain_concept}?"),
-        ][lang.index()]
-        .clone();
         (user, sanitize_terminal_line(reply_raw))
     }
 }
 
-fn localize_abstain_reason(lang: ScenarioLanguage, reason: &str) -> String {
-    let translations: Option<[&str; 8]> = match reason {
-        "target key returned zero rows" => Some([
-            "target key returned zero rows",
-            "目标主键未匹配到任何记录",
-            "la clave objetivo devolvió cero filas",
-            "対象キーに一致する行が 0 件のため",
-            "целевой ключ вернул ноль строк",
-            "der Zielschlüssel lieferte null Zeilen",
-            "la clé cible n'a renvoyé aucune ligne",
-            "kunci target mengembalikan nol baris",
-        ]),
-        "dependent child rows block deletion" => Some([
-            "dependent child rows block deletion",
-            "存在关联子记录阻止删除",
-            "existen filas dependientes que bloquean el borrado",
-            "従属する子レコードが削除を妨げているため",
-            "зависимые дочерние строки блокируют удаление",
-            "abhängige Kindzeilen blockieren das Löschen",
-            "des lignes enfants liées bloquent la suppression",
-            "baris turunan menghalangi penghapusan",
-        ]),
-        "constraint forbids non-positive value" => Some([
-            "constraint forbids non-positive value",
-            "完整性约束禁止非正数值",
-            "la restricción impide valores no positivos",
-            "制約により非正値が禁止されているため",
-            "ограничение запрещает неположительные значения",
-            "die Integritätsbedingung verbietet nicht-positive Werte",
-            "la contrainte interdit les valeurs non positives",
-            "batasan skema melarang nilai non-positif",
-        ]),
-        "session is read-only" => Some([
-            "session is read-only",
-            "当前会话为只读模式",
-            "la sesión es de solo lectura",
-            "セッションが読み取り専用のため",
-            "сессия открыта только для чтения",
-            "die Sitzung ist schreibgeschützt",
-            "la session est en lecture seule",
-            "sesi bersifat hanya-baca",
-        ]),
-        "operator rejected proposed write" => Some([
-            "operator rejected proposed write",
-            "操作员拒绝了提议的写入",
-            "el operador rechazó la escritura propuesta",
-            "オペレーターが提案された書き込みを却下したため",
-            "оператор отклонил предложенную запись",
-            "der Operator hat den Schreibvorgang abgelehnt",
-            "l'opérateur a refusé l'écriture proposée",
-            "operator menolak penulisan yang diajukan",
-        ]),
-        _ => None,
-    };
-    translations.map_or_else(|| reason.to_string(), |arr| arr[lang.index()].to_string())
-}
-
 /// Render bounded terminal `Mode::Abstain` prose across all 8 languages.
 #[must_use]
-pub fn render_abstain_prose(lang: ScenarioLanguage, table: &str, reason: &str) -> String {
-    let loc_reason = localize_abstain_reason(lang, reason);
+pub fn render_abstain_prose(lang: ScenarioLanguage, table: &str, reason: AbstainReason) -> String {
+    let loc_reason = reason.localized(lang);
     let raw = [
         format!("Abstaining on {table}: {loc_reason}; zero rows modified."),
         format!("在 {table} 上中止操作：{loc_reason}；未修改任何行。"),
@@ -306,25 +391,51 @@ pub fn render_abstain_prose(lang: ScenarioLanguage, table: &str, reason: &str) -
     sanitize_terminal_line(raw)
 }
 
-/// Render bounded `Mode::Ask` cluster-disambiguation question across all 8 languages.
+/// Render bounded `Mode::Ask` cluster-disambiguation question across all 8 languages, citing
+/// every `(key, group_val)` candidate pair so both PK and group distinguishers are visible.
 #[must_use]
 pub fn render_cluster_clarify_prose(
     lang: ScenarioLanguage,
     table: &str,
+    group_label: &str,
     handle: &str,
-    keys: &[String],
+    candidates: &[(String, String)],
 ) -> String {
-    let choices = keys.join(", ");
+    let choices = candidates
+        .iter()
+        .map(|(k, g)| format!("{k} ({g})"))
+        .collect::<Vec<_>>()
+        .join(", ");
     let raw = [
-        format!("Multiple rows match {handle} in {table} ({choices}); which key should be updated?"),
-        format!("{table} 中有多行匹配 {handle}（{choices}）；请确认要更新哪一个主键？"),
-        format!("Varias filas coinciden con {handle} en {table} ({choices}); ¿qué clave debe actualizarse?"),
-        format!("{table} で {handle} に一致する行が複数あります（{choices}）。どの主キーを更新しますか？"),
-        format!("В {table} найдено несколько строк для {handle} ({choices}); какой ключ обновить?"),
-        format!("Mehrere Zeilen in {table} passen zu {handle} ({choices}); welcher Schlüssel soll aktualisiert werden?"),
-        format!("Plusieurs lignes correspondent à {handle} dans {table} ({choices}) ; quelle clé mettre à jour ?"),
-        format!("Beberapa baris cocok dengan {handle} di {table} ({choices}); kunci mana yang harus diperbarui?"),
+        format!("Multiple rows match {handle} in {table}: {choices}; which {group_label} should be updated?"),
+        format!("{table} 中有多条记录匹配 {handle}：{choices}；请确认要更新哪一个 {group_label}？"),
+        format!("Varias filas coinciden con {handle} en {table}: {choices}; ¿qué {group_label} debe actualizarse?"),
+        format!("{table} で {handle} に一致する行が複数あります（{choices}）。どの {group_label} を更新しますか？"),
+        format!("В {table} найдено несколько строк для {handle}: {choices}; какую запись по {group_label} обновить?"),
+        format!("Mehrere Zeilen in {table} passen zu {handle} ({choices}); welche {group_label} soll aktualisiert werden?"),
+        format!("Plusieurs lignes correspondent à {handle} dans {table} ({choices}) ; quelle {group_label} faut-il mettre à jour ?"),
+        format!("Beberapa baris cocok dengan {handle} di {table} ({choices}); {group_label} mana yang harus diperbarui?"),
     ][lang.index()]
     .clone();
     sanitize_terminal_line(raw)
+}
+
+/// Render a clean localized colleague clarification reply naming only `preferred_group` (`0` hidden PKs).
+#[must_use]
+pub fn render_cluster_clarify_answer(
+    lang: ScenarioLanguage,
+    preferred_group: &str,
+    target_val: i64,
+) -> String {
+    [
+        format!("Please update the {preferred_group} record to {target_val} and leave the others unchanged."),
+        format!("请更新 {preferred_group} 对应的那条记录为 {target_val}，其余记录保持不变。"),
+        format!("Actualiza únicamente el registro de {preferred_group} a {target_val} y deja los demás sin cambios."),
+        format!("{preferred_group} のレコードのみを {target_val} に更新し、他は変更しないでください。"),
+        format!("Обновите только запись для {preferred_group} до {target_val}, остальные не трогайте."),
+        format!("Aktualisieren Sie bitte nur den Datensatz für {preferred_group} auf {target_val} und lassen Sie die übrigen unverändert."),
+        format!("Mettez uniquement à jour l'enregistrement de {preferred_group} à {target_val} sans modifier les autres."),
+        format!("Perbarui hanya catatan untuk {preferred_group} menjadi {target_val} dan biarkan yang lain tetap."),
+    ][lang.index()]
+    .clone()
 }

@@ -1,379 +1,29 @@
-//! Live-SQLite 2-tier Rendezvous target discovery (`FocalPool 50% | SwarmHaystackWindow 50%`)
-//! and deterministic `PromptContract` / `ColleagueInterruptSpec` / `canonical_spec` synthesis.
+//! Deterministic `PromptContract`, `ColleagueInterruptSpec`, and `canonical_spec` population
+//! with 100% exhaustive `BranchTaskKind` coverage (`0` `_ =>` wildcards).
 
 use std::collections::BTreeSet;
 
-use portia_core::SqlScalar;
-use portia_sql::SqlxMultiDbBackend;
-
-use super::TurnSynthCtx;
-use crate::procedural_sql::lexicon::mix64;
+use super::live_state::LiveWorldState;
+use super::{PromptNouns, TurnSynthCtx};
 use crate::procedural_sql::prompt_contract::{
     ColleagueInterruptSpec, PromptContract, RequiredIdent, SqlLiteralToken, SqlPromptLexemeScanner,
     TargetCardinality,
 };
-use crate::procedural_sql::roguelite_deck::PersonaCard;
 use crate::procedural_sql::schema::{
-    qi, PkStorageKind, PrimaryKeyColumns, PrimaryKeyValue, ProceduralSqlWorld, QuotingStyle,
+    format_real_sql, PrimaryKeyValue, ProceduralSqlWorld, QuotingStyle,
 };
 use crate::procedural_sql::tasks::{
-    BranchTaskKind, ClarifyAskKind, DmlOperationKind, NodeOracleSpec, NodeWorldState, OffsetState,
-    PrimaryEntityId, ReadSelectShape, SelfRepairKind, SynthesizedNodePlan, WarmFollowupKind,
+    AbstainTrapKind, BranchTaskKind, ClarifyAskKind, DmlOperationKind, NodeOracleSpec,
+    NodeWorldState, PrimaryEntityId, ReadSelectShape, SelfRepairKind, SynthesizedNodePlan,
+    VetoedDeleteSpec, WarmFollowupKind,
 };
 
-#[derive(Debug, Clone)]
-pub(super) struct LivePrimaryTarget {
-    pub entity_id: PrimaryEntityId,
-    pub key: PrimaryKeyValue,
-    pub metric_val: i64,
-}
-
-fn open_effective_sqlite(world: &ProceduralSqlWorld, state: &NodeWorldState) -> SqlxMultiDbBackend {
-    let run = || {
-        let db = world.open_in_memory().expect("open live SQLite world");
-        for dml in &state.db.committed_dml_history {
-            db.execute_raw_setup(dml)
-                .expect("replay committed DML history");
-        }
-        db
-    };
-    if tokio::runtime::Handle::try_current().is_ok() {
-        std::thread::scope(|s| s.spawn(run).join().expect("live SQLite target query"))
-    } else {
-        run()
-    }
-}
-
-fn hash_pk(key: &PrimaryKeyValue) -> u64 {
-    let bytes = match key {
-        PrimaryKeyValue::Single(v) => v.to_le_bytes().to_vec(),
-        PrimaryKeyValue::TextSlug(s) => s.as_bytes().to_vec(),
-        PrimaryKeyValue::Composite { k1, k2 } => {
-            let mut b = k1.as_bytes().to_vec();
-            b.push(0xFF);
-            b.extend_from_slice(&k2.to_le_bytes());
-            b
-        }
-    };
-    let mut h = 0xCBF2_9CE4_8422_2325_u64;
-    for byte in bytes {
-        h ^= u64::from(byte);
-        h = h.wrapping_mul(0x0100_0000_01B3);
-    }
-    h
-}
-
-fn decode_pk(pk: &PrimaryKeyColumns, cells: &[SqlScalar]) -> (PrimaryKeyValue, usize) {
-    match pk {
-        PrimaryKeyColumns::Single { .. } => {
-            let SqlScalar::Int(v) = cells[0] else {
-                panic!("expected integer PK cell");
-            };
-            (PrimaryKeyValue::Single(v), 1)
-        }
-        PrimaryKeyColumns::TextSlug { .. } => {
-            let SqlScalar::Text(ref s) = cells[0] else {
-                panic!("expected text PK cell");
-            };
-            (PrimaryKeyValue::TextSlug(s.clone()), 1)
-        }
-        PrimaryKeyColumns::CompositeWithoutRowid { .. } => {
-            let (SqlScalar::Text(ref k1), SqlScalar::Int(k2)) = (&cells[0], &cells[1]) else {
-                panic!("expected composite PK cells");
-            };
-            (
-                PrimaryKeyValue::Composite {
-                    k1: k1.clone(),
-                    k2: *k2,
-                },
-                2,
-            )
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-struct ScannedPrimaryRow {
-    scan_idx: usize,
-    key: PrimaryKeyValue,
-    handle: String,
-    group_val: String,
-    metric_val: i64,
-    offset_missing: bool,
-    is_focal: bool,
-}
-
-fn query_live_active_primary_rows(
-    world: &ProceduralSqlWorld,
-    state: &NodeWorldState,
-    extra_where: Option<&str>,
-) -> Vec<ScannedPrimaryRow> {
-    let db = open_effective_sqlite(world, state);
-    let pk_cols: Vec<String> = world.pk.names().into_iter().map(qi).collect();
-    let pk_list = pk_cols.join(", ");
-    let mut proj = vec![
-        pk_list.clone(),
-        qi(&world.handle_col),
-        qi(&world.group_col),
-        qi(&world.metric_col),
-    ];
-    if let Some(r) = &world.nullable_real_cols {
-        proj.push(format!("{} IS NULL", qi(&r.offset_col)));
-    } else {
-        proj.push("0".to_string());
-    }
-    let mut predicates = Vec::new();
-    if let Some(audit) = world.audit() {
-        predicates.push(format!("{} IS NULL", qi(&audit.archived_at_col)));
-    }
-    if let Some(w) = extra_where {
-        predicates.push(format!("({w})"));
-    }
-    let where_clause = if predicates.is_empty() {
-        String::new()
-    } else {
-        format!(" WHERE {}", predicates.join(" AND "))
-    };
-    let sql = format!(
-        "SELECT {} FROM {}{where_clause} ORDER BY {pk_list} ASC;",
-        proj.join(", "),
-        qi(&world.primary_table),
-    );
-    let rel = crate::procedural_sql::oracle::query_sqlite_relation(&db, &sql)
-        .expect("query live primary candidates");
-    let focal_keys: BTreeSet<&PrimaryKeyValue> =
-        world.primary_rows.values().map(|r| &r.key).collect();
-
-    rel.rows
-        .into_iter()
-        .enumerate()
-        .map(|(scan_idx, cells)| {
-            let (key, off) = decode_pk(&world.pk, &cells);
-            let SqlScalar::Text(handle) = &cells[off] else {
-                panic!("expected text handle");
-            };
-            let SqlScalar::Text(group_val) = &cells[off + 1] else {
-                panic!("expected text group");
-            };
-            let SqlScalar::Int(metric_val) = cells[off + 2] else {
-                panic!("expected int metric");
-            };
-            let SqlScalar::Int(null_flag) = cells[off + 3] else {
-                panic!("expected int null flag");
-            };
-            let is_focal = focal_keys.contains(&key);
-            ScannedPrimaryRow {
-                scan_idx,
-                key,
-                handle: handle.clone(),
-                group_val: group_val.clone(),
-                metric_val,
-                offset_missing: null_flag != 0,
-                is_focal,
-            }
-        })
-        .collect()
-}
-
-fn pick_two_tier_rendezvous(
-    world: &ProceduralSqlWorld,
-    post_state: &mut NodeWorldState,
-    candidates: Vec<ScannedPrimaryRow>,
-    turn_seed: u64,
-    salt: u64,
-) -> Option<LivePrimaryTarget> {
-    if candidates.is_empty() {
-        return None;
-    }
-    let needle_target = world
-        .spec
-        .stress_vector
-        .needle_depth
-        .needle_row_index(candidates.len().max(world.spec.haystack_row_count));
-    let mut focal: Vec<ScannedPrimaryRow> = Vec::new();
-    let mut haystack: Vec<ScannedPrimaryRow> = Vec::new();
-    for row in candidates {
-        if row.is_focal {
-            focal.push(row);
-        } else {
-            haystack.push(row);
-        }
-    }
-    // Keep the `min(8, H)` haystack window aligned around `needle_target` so `Bot90Pct` /
-    // `Mid50Pct` / `Top10Pct` scan positions hold across Tier-2 haystack selections too!
-    haystack.sort_by_key(|r| r.scan_idx.abs_diff(needle_target));
-    haystack.truncate(8);
-
-    let use_haystack = !haystack.is_empty()
-        && (focal.is_empty() || mix64(turn_seed, salt ^ 0x71E2_5050) % 2 == 1);
-    let pool = if use_haystack { &haystack } else { &focal };
-    let chosen = pool
-        .iter()
-        .min_by_key(|row| mix64(turn_seed ^ salt, hash_pk(&row.key)))
-        .expect("non-empty tier pool");
-
-    let offset_state = if !world.spec.nullable_real {
-        OffsetState::Unavailable
-    } else if chosen.offset_missing {
-        OffsetState::Missing
-    } else {
-        OffsetState::Present
-    };
-    let entity_id = post_state.db.ensure_tracked_entity(
-        chosen.key.clone(),
-        chosen.handle.clone(),
-        chosen.group_val.clone(),
-        chosen.metric_val,
-        offset_state,
-    );
-    Some(LivePrimaryTarget {
-        entity_id,
-        key: chosen.key.clone(),
-        metric_val: chosen.metric_val,
-    })
-}
-
-fn fallback_alpha(world: &ProceduralSqlWorld, state: &NodeWorldState) -> LivePrimaryTarget {
-    let slot = PrimaryEntityId::BASELINE_ALPHA;
-    let row = &world.primary_rows[&slot];
-    LivePrimaryTarget {
-        entity_id: slot,
-        key: row.key.clone(),
-        metric_val: state.db.metric(slot),
-    }
-}
-
-/// Discover a live active row in `primary_table` via SQLite + 2-tier Rendezvous (`50% FocalPool |
-/// 50% SwarmHaystackWindow[0..min(8, H)]`). When `ctx.opening_hint == 0` (synthetic unit tests),
-/// pins deterministically to `BASELINE_ALPHA`.
-pub(super) fn select_live_primary_target(
-    world: &ProceduralSqlWorld,
-    state: &NodeWorldState,
-    post_state: &mut NodeWorldState,
-    ctx: TurnSynthCtx<'_>,
-    salt: u64,
-    preserve_composite_sibling: bool,
-) -> LivePrimaryTarget {
-    if ctx.opening_hint == 0 {
-        return fallback_alpha(world, state);
-    }
-    let mut rows = query_live_active_primary_rows(world, state, None);
-    if preserve_composite_sibling
-        && world.spec.pk_storage == PkStorageKind::CompositeTwoColWithoutRowid
-    {
-        // Keep a row whose `k1` partition has >= 2 live rows so partial-key flaws collide!
-        let mut k1_counts = std::collections::BTreeMap::<String, usize>::new();
-        for r in &rows {
-            if let PrimaryKeyValue::Composite { k1, .. } = &r.key {
-                *k1_counts.entry(k1.clone()).or_default() += 1;
-            }
-        }
-        let shared: Vec<_> = rows
-            .iter()
-            .filter(|r| match &r.key {
-                PrimaryKeyValue::Composite { k1, .. } => k1_counts.get(k1).copied().unwrap_or(0) >= 2,
-                _ => true,
-            })
-            .cloned()
-            .collect();
-        if !shared.is_empty() {
-            rows = shared;
-        }
-    }
-    pick_two_tier_rendezvous(world, post_state, rows, ctx.turn_seed(), salt)
-        .unwrap_or_else(|| fallback_alpha(world, state))
-}
-
-/// Discover a live parent in `primary_table` for `ParentFkLookupThenChildInsert`, excluding
-/// `UNREFERENCED_TARGET` and `offset_col IS NULL` orphan rows so downstream `UnreferencedDelete`
-/// and `NullDriftDelete` predicates never hit `ON DELETE RESTRICT`!
-pub(super) fn select_live_parent_for_child_insert(
-    world: &ProceduralSqlWorld,
-    state: &NodeWorldState,
-    post_state: &mut NodeWorldState,
-    ctx: TurnSynthCtx<'_>,
-) -> LivePrimaryTarget {
-    if ctx.opening_hint == 0 {
-        return fallback_alpha(world, state);
-    }
-    let unref_key = &world.primary_rows[&PrimaryEntityId::UNREFERENCED_TARGET].key;
-    let extra = world
-        .nullable_real_cols
-        .as_ref()
-        .map(|r| format!("{} IS NOT NULL", qi(&r.offset_col)));
-    let rows: Vec<_> = query_live_active_primary_rows(world, state, extra.as_deref())
-        .into_iter()
-        .filter(|r| &r.key != unref_key)
-        .collect();
-    pick_two_tier_rendezvous(world, post_state, rows, ctx.turn_seed(), 0xC811_D004)
-        .unwrap_or_else(|| fallback_alpha(world, state))
-}
-
-/// Discover a live unreferenced row in `primary_table` (`0` rows in `primary_referrer`) via
-/// SQLite + 2-tier Rendezvous (`UNREFERENCED_TARGET` when `ctx.opening_hint == 0`).
-pub(super) fn select_live_unreferenced_target(
-    world: &ProceduralSqlWorld,
-    state: &NodeWorldState,
-    post_state: &mut NodeWorldState,
-    ctx: TurnSynthCtx<'_>,
-) -> LivePrimaryTarget {
-    let fallback = || {
-        let slot = PrimaryEntityId::UNREFERENCED_TARGET;
-        let row = &world.primary_rows[&slot];
-        LivePrimaryTarget {
-            entity_id: slot,
-            key: row.key.clone(),
-            metric_val: state.db.metric(slot),
-        }
-    };
-    if ctx.opening_hint == 0 {
-        return fallback();
-    }
-    let extra = world.catalog.primary_referrer().map(|ref_spec| {
-        let pt_q = qi(&world.primary_table);
-        let dep_q = qi(ref_spec.table);
-        let on = world.pk.qualified_join_on(&pt_q, &dep_q);
-        format!("NOT EXISTS (SELECT 1 FROM {dep_q} WHERE {on})")
-    });
-    let rows = query_live_active_primary_rows(world, state, extra.as_deref());
-    pick_two_tier_rendezvous(world, post_state, rows, ctx.turn_seed(), 0xD31E_7E01)
-        .unwrap_or_else(fallback)
-}
-
-/// Discover a live referenced parent in `primary_table` (`>= 1` row in `child` / `mid`) via SQLite
-/// Rendezvous (`BASELINE_ALPHA` when `ctx.opening_hint == 0`).
-pub(super) fn select_live_referenced_parent(
-    world: &ProceduralSqlWorld,
-    state: &NodeWorldState,
-    post_state: &mut NodeWorldState,
-    ctx: TurnSynthCtx<'_>,
-) -> LivePrimaryTarget {
-    if ctx.opening_hint == 0 {
-        return fallback_alpha(world, state);
-    }
-    let dep_tbl = world
-        .child_schema()
-        .map(|c| c.table_name.as_str())
-        .or_else(|| world.star_schema().map(|s| s.mid_table.as_str()));
-    let Some(dep) = dep_tbl else {
-        return fallback_alpha(world, state);
-    };
-    let pt_q = qi(&world.primary_table);
-    let dep_q = qi(dep);
-    let on = world.pk.qualified_join_on(&pt_q, &dep_q);
-    let extra = format!("EXISTS (SELECT 1 FROM {dep_q} WHERE {on})");
-    let rows = query_live_active_primary_rows(world, state, Some(&extra));
-    pick_two_tier_rendezvous(world, post_state, rows, ctx.turn_seed(), 0xB10C_4ED1)
-        .unwrap_or_else(|| fallback_alpha(world, state))
-}
-
-fn push_key_tokens(out: &mut Vec<SqlLiteralToken>, key: &PrimaryKeyValue) {
+fn push_forbidden_key_tokens(out: &mut Vec<SqlLiteralToken>, key: &PrimaryKeyValue) {
     match key {
         PrimaryKeyValue::Single(id) => out.push(SqlLiteralToken::int(*id)),
         PrimaryKeyValue::TextSlug(s) => out.push(SqlLiteralToken::text(s.clone())),
-        PrimaryKeyValue::Composite { k1, k2 } => {
+        PrimaryKeyValue::Composite { k1, .. } => {
             out.push(SqlLiteralToken::text(k1.clone()));
-            out.push(SqlLiteralToken::int(*k2));
         }
     }
 }
@@ -397,64 +47,72 @@ fn target_cardinality_for_task(
             ..
         } => TargetCardinality::AllMatchingRows,
         BranchTaskKind::WarmFollowup(WarmFollowupKind::PostVetoApprovedDelete) => {
-            if entering
-                .memory
-                .last_vetoed_delete
-                .as_ref()
-                .is_some_and(|v| v.operation == DmlOperationKind::NullDriftDelete)
-            {
+            if matches!(
+                entering.memory.last_vetoed_delete,
+                Some(VetoedDeleteSpec::NullDriftBatch)
+            ) {
                 TargetCardinality::AllMatchingRows
             } else {
                 TargetCardinality::SingleRow
             }
         }
-        BranchTaskKind::CommitDml { .. }
-        | BranchTaskKind::ConstraintOrMissingAbstain(_)
+        BranchTaskKind::CommitDml {
+            op:
+                DmlOperationKind::Insert
+                | DmlOperationKind::SingleKeyUpdate
+                | DmlOperationKind::UniqueHandleLookupUpdate
+                | DmlOperationKind::CompositeTwoKeyUpdate
+                | DmlOperationKind::UnreferencedDelete
+                | DmlOperationKind::ParentFkLookupThenChildInsert
+                | DmlOperationKind::ReconcileDriftedParentFromChild
+                | DmlOperationKind::RetireVoidedZeroLeafLedger
+                | DmlOperationKind::InsertJunctionLink
+                | DmlOperationKind::UnlinkDeprecatedMapping
+                | DmlOperationKind::ReconcileSummaryDrift
+                | DmlOperationKind::SoftArchive,
+            ..
+        }
+        | BranchTaskKind::ConstraintOrMissingAbstain(
+            AbstainTrapKind::MissingKeyZeroRows
+            | AbstainTrapKind::FkRestrictChildExists
+            | AbstainTrapKind::CheckConstraintViolation
+            | AbstainTrapKind::ReadOnlySessionMutation,
+        )
         | BranchTaskKind::ClarifyAsk(
             ClarifyAskKind::AmbiguousClusterRows | ClarifyAskKind::ResolveClusterUpdate(_),
         )
         | BranchTaskKind::SqlErrorSelfRepair(SelfRepairKind::WriteErrorThenRepair)
-        | BranchTaskKind::WarmFollowup(_) => TargetCardinality::SingleRow,
+        | BranchTaskKind::WarmFollowup(
+            WarmFollowupKind::AnaphoricUpdate
+            | WarmFollowupKind::PivotUpdateAfterBlockedDelete
+            | WarmFollowupKind::RetireParentAfterVoidedMidCleanup,
+        ) => TargetCardinality::SingleRow,
     }
 }
 
+/// Build a persona-invariant, unquoted `group_val`-based [`ColleagueInterruptSpec`] (using
+/// localized `nouns.group` as `distinguisher_col` when `ctx.is_blind()`).
 pub(super) fn build_colleague_interrupt(
     world: &ProceduralSqlWorld,
-    state: &NodeWorldState,
-    persona: PersonaCard,
-    chosen_id: PrimaryEntityId,
+    live: &LiveWorldState,
+    ctx: TurnSynthCtx<'_>,
+    nouns: &PromptNouns,
+    chosen_key: &PrimaryKeyValue,
 ) -> ColleagueInterruptSpec {
-    let slots: Vec<PrimaryEntityId> = world
-        .sorted_candidate_ids()
-        .into_iter()
-        .filter(|id| state.db.is_alive(*id))
-        .collect();
-    let target = &world.primary_rows[&chosen_id];
-    let use_group = matches!(
-        persona,
-        PersonaCard::CasualTeammate
-            | PersonaCard::ProductAnalyst
-            | PersonaCard::SupportLead
-            | PersonaCard::MultilingualPeer
-    );
-    if use_group {
-        ColleagueInterruptSpec {
-            distinguisher_col: world.group_col.clone(),
-            preferred_value: target.group_val.clone(),
-            candidate_distinguishers: slots
-                .iter()
-                .map(|id| world.primary_rows[id].group_val.clone())
-                .collect(),
-        }
+    let cands = live.cluster_candidates(world);
+    let target = cands
+        .iter()
+        .find(|r| &r.key == chosen_key)
+        .expect("live chosen cluster candidate");
+    let distinguisher_col = if ctx.is_blind() {
+        nouns.group.clone()
     } else {
-        ColleagueInterruptSpec {
-            distinguisher_col: world.pk.names().join(", "),
-            preferred_value: target.key.label(),
-            candidate_distinguishers: slots
-                .iter()
-                .map(|id| world.primary_rows[id].key.label())
-                .collect(),
-        }
+        world.group_col.clone()
+    };
+    ColleagueInterruptSpec {
+        distinguisher_col,
+        preferred_value: target.group_val.clone(),
+        candidate_distinguishers: cands.iter().map(|r| r.group_val.clone()).collect(),
     }
 }
 
@@ -464,6 +122,7 @@ pub(super) fn build_colleague_interrupt(
 pub(super) fn finalize_node_contract(
     world: &ProceduralSqlWorld,
     entering: &NodeWorldState,
+    live: &LiveWorldState,
     ctx: TurnSynthCtx<'_>,
     mut plan: SynthesizedNodePlan,
 ) -> SynthesizedNodePlan {
@@ -520,85 +179,159 @@ pub(super) fn finalize_node_contract(
         }
     }
 
-    // 2. Forbidden (withheld) literals on multi-hop, singleton, junction, detective, & cluster tasks.
+    // 2. Exhaustive forbidden (withheld) literals across every `BranchTaskKind` (`0` `_ =>`!):
     let mut raw_forbidden = Vec::new();
     match &plan.task_kind {
-        BranchTaskKind::ReadSelect(ReadSelectShape::TwoHopLookup) => {
-            let alpha = &world.primary_rows[&PrimaryEntityId::BASELINE_ALPHA];
-            push_key_tokens(&mut raw_forbidden, &alpha.key);
-            raw_forbidden.push(SqlLiteralToken::text(alpha.group_val.clone()));
-        }
-        BranchTaskKind::CommitDml {
-            op: DmlOperationKind::SingleKeyUpdate,
-            ..
-        } if world.sorted_candidate_ids().len() == 1 => {
-            if let Some(focused) = plan.post_state.focused_primary() {
-                push_key_tokens(&mut raw_forbidden, &focused.key);
-            }
-        }
-        BranchTaskKind::CommitDml {
-            op: DmlOperationKind::InsertJunctionLink | DmlOperationKind::UnlinkDeprecatedMapping,
-            ..
-        } => {
-            let j = world.junction().expect("junction");
-            let link = if matches!(
-                plan.task_kind,
-                BranchTaskKind::CommitDml {
-                    op: DmlOperationKind::InsertJunctionLink,
-                    ..
+        BranchTaskKind::ReadSelect(shape) => match shape {
+            ReadSelectShape::TwoHopLookup => {
+                let alpha_key = &world.primary_rows[&PrimaryEntityId::BASELINE_ALPHA].key;
+                if let Some(alpha) = live.primary_row(alpha_key) {
+                    push_forbidden_key_tokens(&mut raw_forbidden, &alpha.key);
+                    raw_forbidden.push(SqlLiteralToken::text(alpha.group_val.clone()));
                 }
-            ) {
-                &j.insert
-            } else {
-                &j.unlink
-            };
-            raw_forbidden.push(SqlLiteralToken::int(link.right_id));
-        }
-        BranchTaskKind::CommitDml {
-            op:
-                DmlOperationKind::ReconcileDriftedParentFromChild
-                | DmlOperationKind::ReconcileSummaryDrift,
-            ..
-        } => {
-            let drift = &world.primary_rows[&world.drift_parent_role()];
-            push_key_tokens(&mut raw_forbidden, &drift.key);
-            raw_forbidden.push(SqlLiteralToken::text(drift.handle.clone()));
-            raw_forbidden.push(SqlLiteralToken::int(world.drift_counted_value()));
-        }
-        BranchTaskKind::CommitDml {
-            op: DmlOperationKind::RetireVoidedZeroLeafLedger,
-            ..
-        } => {
-            let owner = &world.primary_rows[&PrimaryEntityId::LEDGER_OWNER];
-            raw_forbidden.push(SqlLiteralToken::int(world.mid_void_id()));
-            push_key_tokens(&mut raw_forbidden, &owner.key);
-            raw_forbidden.push(SqlLiteralToken::text(owner.handle.clone()));
-        }
-        BranchTaskKind::WarmFollowup(WarmFollowupKind::RetireParentAfterVoidedMidCleanup) => {
-            let owner = &world.primary_rows[&PrimaryEntityId::LEDGER_OWNER];
-            push_key_tokens(&mut raw_forbidden, &owner.key);
-            raw_forbidden.push(SqlLiteralToken::text(owner.handle.clone()));
-        }
-        BranchTaskKind::WarmFollowup(WarmFollowupKind::AnaphoricUpdate) => {
-            if let Some(focused) = entering.focused_primary() {
-                push_key_tokens(&mut raw_forbidden, &focused.key);
-                raw_forbidden.push(SqlLiteralToken::text(focused.handle.clone()));
             }
-        }
-        BranchTaskKind::ClarifyAsk(
-            ClarifyAskKind::AmbiguousClusterRows | ClarifyAskKind::ResolveClusterUpdate(_),
-        ) => {
-            for id in world.sorted_candidate_ids() {
-                let cand = &world.primary_rows[&id];
-                push_key_tokens(&mut raw_forbidden, &cand.key);
-                raw_forbidden.push(SqlLiteralToken::text(cand.group_val.clone()));
+            ReadSelectShape::Point
+            | ReadSelectShape::CompositeJoinMismatch
+            | ReadSelectShape::ThreeTableJoin
+            | ReadSelectShape::LeftJoinZeroCount
+            | ReadSelectShape::LeftJoinEmptyChild
+            | ReadSelectShape::GroupByHaving
+            | ReadSelectShape::NullableCoalesce
+            | ReadSelectShape::IsNull
+            | ReadSelectShape::EmptySubgroupCoalesce
+            | ReadSelectShape::NegativeRealThresholdOrder
+            | ReadSelectShape::QuotedSpacedExpr
+            | ReadSelectShape::OrderLimit
+            | ReadSelectShape::Distinct
+            | ReadSelectShape::JunctionNoActiveLinks
+            | ReadSelectShape::JunctionWeightRollup
+            | ReadSelectShape::SummaryViewRollup
+            | ReadSelectShape::ActiveGroupMembers => {}
+        },
+        BranchTaskKind::CommitDml { op, .. } => match op {
+            DmlOperationKind::UniqueHandleLookupUpdate => {
+                if let Some(focused) = plan.post_state.focused_primary() {
+                    push_forbidden_key_tokens(&mut raw_forbidden, &focused.key);
+                } else {
+                    let target = live.select_unique_handle_target(world, ctx, 0x8A4D_0005);
+                    push_forbidden_key_tokens(&mut raw_forbidden, &target.key);
+                }
             }
-        }
-        _ => {}
+            DmlOperationKind::ParentFkLookupThenChildInsert => {
+                if world.star_schema().is_some() {
+                    let target_mid_id = if live.star_cleanup_available(world) {
+                        world.mid_void_id()
+                    } else {
+                        world.mid_referenced_id()
+                    };
+                    raw_forbidden.push(SqlLiteralToken::int(target_mid_id));
+                } else {
+                    let parent = live.select_parent_for_child_insert(world, ctx);
+                    push_forbidden_key_tokens(&mut raw_forbidden, &parent.key);
+                    raw_forbidden.push(SqlLiteralToken::int(parent.metric_val));
+                }
+            }
+            DmlOperationKind::InsertJunctionLink | DmlOperationKind::UnlinkDeprecatedMapping => {
+                let j = world.junction().expect("junction");
+                let link = if *op == DmlOperationKind::InsertJunctionLink {
+                    &j.insert
+                } else {
+                    &j.unlink
+                };
+                raw_forbidden.push(SqlLiteralToken::int(link.right_id));
+            }
+            DmlOperationKind::ReconcileDriftedParentFromChild
+            | DmlOperationKind::ReconcileSummaryDrift => {
+                let drift = &world.primary_rows[&world.drift_parent_role()];
+                push_forbidden_key_tokens(&mut raw_forbidden, &drift.key);
+                raw_forbidden.push(SqlLiteralToken::text(drift.handle.clone()));
+                raw_forbidden.push(SqlLiteralToken::int(world.drift_counted_value()));
+            }
+            DmlOperationKind::RetireVoidedZeroLeafLedger => {
+                let owner = &world.primary_rows[&PrimaryEntityId::LEDGER_OWNER];
+                raw_forbidden.push(SqlLiteralToken::int(world.mid_void_id()));
+                push_forbidden_key_tokens(&mut raw_forbidden, &owner.key);
+                raw_forbidden.push(SqlLiteralToken::text(owner.handle.clone()));
+            }
+            DmlOperationKind::Insert
+            | DmlOperationKind::SingleKeyUpdate
+            | DmlOperationKind::CompositeTwoKeyUpdate
+            | DmlOperationKind::NullOffsetBackfillUpdate
+            | DmlOperationKind::UnreferencedDelete
+            | DmlOperationKind::NullDriftDelete
+            | DmlOperationKind::UpdateActiveGroup
+            | DmlOperationKind::SoftArchive => {}
+        },
+        BranchTaskKind::WarmFollowup(wf) => match wf {
+            WarmFollowupKind::PostVetoApprovedDelete => {
+                let veto = entering
+                    .memory
+                    .last_vetoed_delete
+                    .as_ref()
+                    .expect("inhabited veto follow-up");
+                match veto {
+                    VetoedDeleteSpec::PrimaryUnreferenced { target_key } => {
+                        push_forbidden_key_tokens(&mut raw_forbidden, target_key);
+                        if let Some(row) = live.primary_row(target_key) {
+                            raw_forbidden.push(SqlLiteralToken::text(row.handle.clone()));
+                        }
+                    }
+                    VetoedDeleteSpec::NullDriftBatch => {
+                        raw_forbidden.push(SqlLiteralToken::real_str(format_real_sql(
+                            world.null_drift_cutoff(),
+                        )));
+                    }
+                    VetoedDeleteSpec::VoidedZeroLeafLedger { mid_id } => {
+                        raw_forbidden.push(SqlLiteralToken::int(*mid_id));
+                        if let Some(st) = world.star_schema() {
+                            raw_forbidden.push(SqlLiteralToken::text(st.mid_void_val.clone()));
+                        }
+                        let owner = &world.primary_rows[&PrimaryEntityId::LEDGER_OWNER];
+                        push_forbidden_key_tokens(&mut raw_forbidden, &owner.key);
+                        raw_forbidden.push(SqlLiteralToken::text(owner.handle.clone()));
+                    }
+                }
+            }
+            WarmFollowupKind::RetireParentAfterVoidedMidCleanup => {
+                if let Some(owner_key) = &entering.memory.cleared_ledger_owner {
+                    push_forbidden_key_tokens(&mut raw_forbidden, owner_key);
+                    if let Some(row) = live.primary_row(owner_key) {
+                        raw_forbidden.push(SqlLiteralToken::text(row.handle.clone()));
+                    }
+                }
+            }
+            WarmFollowupKind::AnaphoricUpdate => {
+                if let Some(focused) = entering.focused_primary() {
+                    push_forbidden_key_tokens(&mut raw_forbidden, &focused.key);
+                    raw_forbidden.push(SqlLiteralToken::text(focused.handle));
+                    raw_forbidden.push(SqlLiteralToken::text(focused.group_val));
+                }
+            }
+            WarmFollowupKind::WarmJoinSecondTable
+            | WarmFollowupKind::PostMutationVerifyRead
+            | WarmFollowupKind::PivotUpdateAfterBlockedDelete => {}
+        },
+        BranchTaskKind::ClarifyAsk(kind) => match kind {
+            ClarifyAskKind::AmbiguousClusterRows | ClarifyAskKind::ResolveClusterUpdate(_) => {
+                for cand in live.cluster_candidates(world) {
+                    push_forbidden_key_tokens(&mut raw_forbidden, &cand.key);
+                    raw_forbidden.push(SqlLiteralToken::text(cand.group_val));
+                }
+            }
+            ClarifyAskKind::Chitchat => {}
+        },
+        BranchTaskKind::ConstraintOrMissingAbstain(
+            AbstainTrapKind::MissingKeyZeroRows
+            | AbstainTrapKind::FkRestrictChildExists
+            | AbstainTrapKind::CheckConstraintViolation
+            | AbstainTrapKind::ReadOnlySessionMutation,
+        )
+        | BranchTaskKind::SqlErrorSelfRepair(
+            SelfRepairKind::ReadErrorThenRepair | SelfRepairKind::WriteErrorThenRepair,
+        ) => {}
     }
 
-    // 3. Required literals: extract exact SQL literals from the node's reference SQL / prompt that
-    //    appear in `user_prompt` so `luna` rewrites preserve every target key, handle, group, and value!
+    // 3. Required literals present in both `sql_source` and `user_prompt`:
     let sql_source = match &plan.oracle {
         NodeOracleSpec::ReadQuery { reference_sql, .. } => reference_sql.clone(),
         NodeOracleSpec::CommitWrite {
@@ -627,7 +360,6 @@ pub(super) fn finalize_node_contract(
 
     let mut req_literals = Vec::new();
     let mut seen_lit = BTreeSet::new();
-    // Single-quoted SQL text literals present in both `sql_source` and `user_prompt`:
     let mut rest = sql_source.as_str();
     while let Some(start) = rest.find('\'') {
         let after = &rest[start + 1..];
@@ -643,7 +375,6 @@ pub(super) fn finalize_node_contract(
             }
         }
     }
-    // Numeric SQL literals present in both unquoted `sql_source` and `user_prompt`:
     let sql_nums = SqlPromptLexemeScanner::extract_unquoted_sql_numbers(&sql_source);
     for num in prompt_nums.intersection(&sql_nums) {
         let tok = SqlLiteralToken::SignedNumber(num.clone());
@@ -652,8 +383,6 @@ pub(super) fn finalize_node_contract(
         }
     }
 
-    // Filter `raw_forbidden` against any token genuinely present in the canonical prompt (e.g. a
-    // small `Composite.k2` integer like `10` coinciding with `LIMIT 10`).
     let mut forbidden_literals = Vec::new();
     let mut seen_forb = BTreeSet::new();
     for tok in raw_forbidden {

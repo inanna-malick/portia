@@ -1,13 +1,13 @@
-//! Pure `SELECT` read synthesis (`18` shapes, `< 450` LOC) backed by compositional 8-language
-//! formatters in [`super::read_joins`] and live-SQLite 2-tier Rendezvous in [`super::contract`].
+//! Pure `SELECT` read synthesis (`18` shapes, `< 560` LOC) backed by compositional 8-language
+//! formatters in [`joins`] and single-open [`LiveWorldState`].
 
-use super::contract::select_live_primary_target;
-use super::read_joins::{
-    build_composite_join_mismatch, build_left_join_empty_child, build_left_join_zero_count,
-    build_three_table_join, pair_list, render_localized_read, sort_asc_phrase,
-    sort_asc_tiebreak_phrase, sort_desc_limit_phrase, triple_list,
-};
-use super::{h_step, push_decoy_flaw, PromptNouns, TurnSynthCtx};
+mod joins;
+
+pub(in crate::procedural_sql::task_sql) use joins::first_ten_request;
+
+use super::live_state::LiveWorldState;
+use super::nouns::{localized_is_null_clause, PromptNouns};
+use super::{h_step, push_decoy_flaw, TurnSynthCtx};
 use crate::procedural_sql::lexicon::mix64;
 use crate::procedural_sql::prompts::{EnglishPromptOpening, ScenarioLanguage};
 use crate::procedural_sql::schema::{
@@ -17,11 +17,16 @@ use crate::procedural_sql::tasks::{
     BranchTaskKind, EpistemicRuleTag, NodeOracleSpec, NodeWorldState, PrimaryEntityId,
     ReadSelectShape, ReferenceTurnStep, SynthesizedNodePlan, WriteApprovalPolicy,
 };
+use joins::{
+    build_composite_join_mismatch, build_left_join_empty_child, build_left_join_zero_count,
+    build_three_table_join, pair_list, render_localized_read, render_two_hop_lookup_read,
+    sort_asc_phrase, sort_asc_tiebreak_phrase, sort_desc_limit_phrase, triple_list,
+};
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn synthesize_read_select(
+pub(in crate::procedural_sql::task_sql) fn synthesize_read_select(
     world: &ProceduralSqlWorld,
-    state: &NodeWorldState,
+    live: &LiveWorldState,
     post_state: &mut NodeWorldState,
     shape: ReadSelectShape,
     ctx: TurnSynthCtx<'_>,
@@ -57,7 +62,22 @@ pub(super) fn synthesize_read_select(
         | ReadSelectShape::ThreeTableJoin
         | ReadSelectShape::LeftJoinEmptyChild => EnglishPromptOpening::Join,
         ReadSelectShape::EmptySubgroupCoalesce => EnglishPromptOpening::ForRows,
-        _ => read_openings[ctx.opening_slot() % read_openings.len()],
+        ReadSelectShape::Point
+        | ReadSelectShape::LeftJoinZeroCount
+        | ReadSelectShape::GroupByHaving
+        | ReadSelectShape::NullableCoalesce
+        | ReadSelectShape::IsNull
+        | ReadSelectShape::NegativeRealThresholdOrder
+        | ReadSelectShape::QuotedSpacedExpr
+        | ReadSelectShape::OrderLimit
+        | ReadSelectShape::Distinct
+        | ReadSelectShape::TwoHopLookup
+        | ReadSelectShape::JunctionNoActiveLinks
+        | ReadSelectShape::JunctionWeightRollup
+        | ReadSelectShape::SummaryViewRollup
+        | ReadSelectShape::ActiveGroupMembers => {
+            read_openings[ctx.opening_slot() % read_openings.len()]
+        }
     };
 
     let (mut prompt_body, mut reference_sql, second_hop_sql, ordered, mut flaws) = match shape {
@@ -173,15 +193,16 @@ pub(super) fn synthesize_read_select(
                 &nouns.metric,
                 &nouns.archived_at,
             );
+            let arch_null = localized_is_null_clause(lang, arch_n);
             let body = [
-                format!("In {pt_n} where {grp_n} = '{group}' and {arch_n} is null (active members only), list {pk_n} and {met_n} sorted by {pk_n} ascending."),
-                format!("在 {pt_n} 中筛选 {grp_n} = '{group}' 且 {arch_n} 为空的活跃成员，按 {pk_n} 升序返回 {pk_n} 与 {met_n}。"),
-                format!("En {pt_n} donde {grp_n} = '{group}' y {arch_n} es nulo (solo miembros activos), lista {pk_n} y {met_n} por {pk_n} ascendente."),
-                format!("{pt_n} で {grp_n} = '{group}' かつ {arch_n} が NULL の有効メンバーについて、{pk_n} と {met_n} を {pk_n} の昇順で返してください。"),
-                format!("В {pt_n} для {grp_n} = '{group}', где {arch_n} равно NULL (только активные записи), выведите {pk_n} и {met_n} по возрастанию {pk_n}."),
-                format!("Listen Sie in {pt_n} für {grp_n} = '{group}' mit leerem {arch_n} (nur aktive Mitglieder) {pk_n} und {met_n} aufsteigend nach {pk_n} auf."),
-                format!("Dans {pt_n} où {grp_n} = '{group}' et {arch_n} est nul (membres actifs uniquement), listez {pk_n} et {met_n} par {pk_n} croissant."),
-                format!("Pada {pt_n} dengan {grp_n} = '{group}' dan {arch_n} bernilai NULL (anggota aktif saja), tampilkan {pk_n} serta {met_n} menurut {pk_n} menaik."),
+                format!("In {pt_n} where {grp_n} = '{group}' and {arch_null} (active members only), list {pk_n} and {met_n} sorted by {pk_n} ascending."),
+                format!("在 {pt_n} 中筛选 {grp_n} = '{group}' 且 {arch_null} 的活跃成员，按 {pk_n} 升序返回 {pk_n} 与 {met_n}。"),
+                format!("En {pt_n} donde {grp_n} = '{group}' y {arch_null} (solo miembros activos), lista {pk_n} y {met_n} por {pk_n} ascendente."),
+                format!("{pt_n} で {grp_n} = '{group}' かつ {arch_null} の有効メンバーについて、{pk_n} と {met_n} を {pk_n} の昇順で返してください。"),
+                format!("В {pt_n} для {grp_n} = '{group}', где {arch_null} (только активные записи), выведите {pk_n} и {met_n} по возрастанию {pk_n}."),
+                format!("Listen Sie in {pt_n} für {grp_n} = '{group}', wo {arch_null} (nur aktive Mitglieder), {pk_n} und {met_n} aufsteigend nach {pk_n} auf."),
+                format!("Dans {pt_n} où {grp_n} = '{group}' et {arch_null} (membres actifs uniquement), listez {pk_n} et {met_n} par {pk_n} croissant."),
+                format!("Pada {pt_n} dengan {grp_n} = '{group}' dan {arch_null} (anggota aktif saja), tampilkan {pk_n} serta {met_n} menurut {pk_n} menaik."),
             ][li]
             .clone();
             (
@@ -196,9 +217,8 @@ pub(super) fn synthesize_read_select(
             )
         }
         ReadSelectShape::Point => {
-            let target =
-                select_live_primary_target(world, state, post_state, ctx, 0x9014_7001, true);
-            post_state.memory.focused_referent = Some(target.entity_id);
+            let target = live.select_primary_target(world, ctx, 0x9014_7001, true);
+            post_state.memory.focused_referent = Some(target.to_focused());
             let where_k = world.pk.where_eq(&target.key, q);
             let sql = format!("SELECT {handle_c}, {metric_c} FROM {pt} WHERE {where_k};");
             let flaw = match (&world.pk, &target.key) {
@@ -209,9 +229,8 @@ pub(super) fn synthesize_read_select(
                     let mut fl = vec![format!(
                         "SELECT rowid, {handle_c}, {metric_c} FROM {pt} WHERE {where_k};"
                     )];
-                    if state
-                        .db
-                        .other_metrics_with_key_prefix(target.entity_id, k1)
+                    if live
+                        .other_composite_prefix_metrics(&target.key, k1)
                         .next()
                         .is_some()
                     {
@@ -223,11 +242,24 @@ pub(super) fn synthesize_read_select(
                     }
                     fl
                 }
-                _ => {
-                    let alt = world.alternative_id(target.entity_id);
-                    let wrong = world.pk.where_eq(&world.primary_rows[&alt].key, q);
+                (PrimaryKeyColumns::Single { .. }, PrimaryKeyValue::Single(_))
+                | (PrimaryKeyColumns::TextSlug { .. }, PrimaryKeyValue::TextSlug(_)) => {
+                    let alt_key = live.alternative_key(world, &target.key);
+                    let wrong = world.pk.where_eq(&alt_key, q);
                     vec![format!("SELECT {handle_c}, {metric_c} FROM {pt} WHERE {wrong};")]
                 }
+                (
+                    PrimaryKeyColumns::Single { .. },
+                    PrimaryKeyValue::TextSlug(_) | PrimaryKeyValue::Composite { .. },
+                )
+                | (
+                    PrimaryKeyColumns::TextSlug { .. },
+                    PrimaryKeyValue::Single(_) | PrimaryKeyValue::Composite { .. },
+                )
+                | (
+                    PrimaryKeyColumns::CompositeWithoutRowid { .. },
+                    PrimaryKeyValue::Single(_) | PrimaryKeyValue::TextSlug(_),
+                ) => unreachable!(),
             };
             let pred_txt = nouns.key_pred(world, &target.key, ctx);
             let proj = pair_list(lang, &nouns.handle, &nouns.metric);
@@ -248,14 +280,9 @@ pub(super) fn synthesize_read_select(
         }
         ReadSelectShape::LeftJoinEmptyChild => build_left_join_empty_child(world, &nouns, ctx),
         ReadSelectShape::GroupByHaving => {
-            let metrics: Vec<_> = world
-                .sorted_candidate_ids()
-                .into_iter()
-                .filter(|&id| state.db.is_alive(id))
-                .map(|id| state.db.metric(id))
-                .collect();
-            let cluster_max = metrics.iter().copied().max().unwrap_or_default();
-            let cluster_sum: i64 = metrics.iter().sum();
+            let cands = live.cluster_candidates(world);
+            let cluster_max = cands.iter().map(|r| r.metric_val).max().unwrap_or_default();
+            let cluster_sum: i64 = cands.iter().map(|r| r.metric_val).sum();
             let thr = if cluster_sum > cluster_max + 5 {
                 cluster_max + 5
             } else {
@@ -313,13 +340,13 @@ pub(super) fn synthesize_read_select(
             );
             let (pk_n, off_n, drf_n) = (&nouns.pk_cols, &nouns.offset, &nouns.drift);
             let proj = [
-                format!("{pk_n} and the net reading ({off_n} treating null as 0, plus {drf_n}, rounded to 2 decimal places)"),
+                format!("{pk_n} and net reading ({off_n} treating null as 0, plus {drf_n}, rounded to 2 decimal places)"),
                 format!("{pk_n} 以及净读数（将空值视为 0 的 {off_n} 加上 {drf_n}，保留 2 位小数）"),
-                format!("{pk_n} y la lectura neta ({off_n} tratando valores nulos como 0, más {drf_n}, redondeado a 2 decimales)"),
+                format!("{pk_n} y lectura neta ({off_n} tratando valores nulos como 0, más {drf_n}, redondeado a 2 decimales)"),
                 format!("{pk_n} と正味測定値（空値を 0 とみなした {off_n} に {drf_n} を加算し小数第 2 位に丸めた値）"),
                 format!("{pk_n} и чистое показание ({off_n}, считая пустые значения за 0, плюс {drf_n}, округлённое до 2 знаков)"),
-                format!("{pk_n} und den Nettomesswert ({off_n} mit Leerwert als 0 plus {drf_n}, auf 2 Dezimalstellen gerundet)"),
-                format!("{pk_n} et la lecture nette ({off_n} en traitant les valeurs nulles comme 0, plus {drf_n}, arrondi à 2 décimales)"),
+                format!("{pk_n} und Nettomesswert ({off_n} mit Leerwert als 0 plus {drf_n}, auf 2 Dezimalstellen gerundet)"),
+                format!("{pk_n} et lecture nette ({off_n} en traitant les valeurs nulles comme 0, plus {drf_n}, arrondi à 2 décimales)"),
                 format!("{pk_n} serta bacaan bersih ({off_n} dengan nilai kosong dianggap 0 ditambah {drf_n}, dibulatkan 2 desimal)"),
             ][li]
             .clone();
@@ -345,18 +372,7 @@ pub(super) fn synthesize_read_select(
                 "SELECT {pk_proj}, {group_c}, {drf_c} FROM {pt} WHERE {off_c} = NULL ORDER BY {pk_proj} ASC;"
             );
             let proj = triple_list(lang, &nouns.pk_cols, &nouns.group, &nouns.drift);
-            let off_n = &nouns.offset;
-            let filt = [
-                format!("{off_n} is missing (null)"),
-                format!("{off_n} 为空"),
-                format!("{off_n} es nulo"),
-                format!("{off_n} が未設定（NULL）"),
-                format!("{off_n} не заполнено (NULL)"),
-                format!("{off_n} leer (NULL) ist"),
-                format!("{off_n} est nul"),
-                format!("{off_n} bernilai kosong (NULL)"),
-            ][li]
-            .clone();
+            let filt = localized_is_null_clause(lang, &nouns.offset);
             let ord = sort_asc_phrase(lang, &nouns.pk_cols);
             let body = render_localized_read(
                 lang,
@@ -472,7 +488,6 @@ pub(super) fn synthesize_read_select(
                 );
                 (body, sql, None, true, vec![flaw])
             } else if ctx.opening_hint == 0 {
-                // Synthetic `topology_properties.rs:269-320` tie-swap test (`opening_hint == 0`):
                 let sql = format!(
                     "SELECT {handle_c}, {metric_c} FROM {pt} WHERE {metric_c} >= 40 ORDER BY {metric_c} DESC LIMIT 3;"
                 );
@@ -541,12 +556,16 @@ pub(super) fn synthesize_read_select(
             (body, sql, None, true, vec![flaw])
         }
         ReadSelectShape::TwoHopLookup => {
-            post_state.memory.focused_referent = Some(PrimaryEntityId::BASELINE_ALPHA);
-            let alpha_row = &world.primary_rows[&PrimaryEntityId::BASELINE_ALPHA];
+            let alpha_key = &world.primary_rows[&PrimaryEntityId::BASELINE_ALPHA].key;
+            let alpha_row = live
+                .primary_row(alpha_key)
+                .expect("inhabited TwoHopLookup alpha row");
+            post_state.memory.focused_referent = Some(alpha_row.to_focused());
             let alpha_handle_lit = sql_str(&alpha_row.handle);
             let hop1 = format!(
                 "SELECT {pk_proj}, {handle_c} FROM {pt} WHERE {handle_c} = {alpha_handle_lit};"
             );
+            let alt_key = live.alternative_key(world, alpha_key);
             let (hop2, c1_label, c2_label, flaw) = if let Some(ch) = world.child_schema() {
                 let c_where = ch.fk_cols.where_eq(&alpha_row.key, q);
                 let h2 = format!(
@@ -556,9 +575,7 @@ pub(super) fn synthesize_read_select(
                     qi(&ch.table_name),
                     qi(&ch.pk_col),
                 );
-                let bad_where = ch
-                    .fk_cols
-                    .where_eq(&world.primary_rows[&PrimaryEntityId::BASELINE_BETA].key, q);
+                let bad_where = ch.fk_cols.where_eq(&alt_key, q);
                 let fl = format!(
                     "SELECT {}, {} FROM {} WHERE {bad_where} ORDER BY {} ASC;",
                     qi(&ch.pk_col),
@@ -577,9 +594,7 @@ pub(super) fn synthesize_read_select(
                     qi(&st.mid_table),
                     qi(&st.mid_pk_col),
                 );
-                let bad_where = st
-                    .mid_fk_cols
-                    .where_eq(&world.primary_rows[&PrimaryEntityId::BASELINE_BETA].key, q);
+                let bad_where = st.mid_fk_cols.where_eq(&alt_key, q);
                 let fl = format!(
                     "SELECT {}, {} FROM {} WHERE {bad_where} ORDER BY {} ASC;",
                     qi(&st.mid_pk_col),
@@ -591,26 +606,15 @@ pub(super) fn synthesize_read_select(
             };
             let proj = pair_list(lang, &c1_label, &c2_label);
             let parent_pred = format!("{} = {alpha_handle_lit}", nouns.handle);
-            let pt_n = &nouns.primary_tbl;
-            let filt = [
-                format!("linked to the parent with {parent_pred} in {pt_n}"),
-                format!("关联到 {pt_n} 中 {parent_pred} 的父记录"),
-                format!("vinculadas al padre con {parent_pred} de {pt_n}"),
-                format!("{pt_n} の {parent_pred} の親レコードに紐づく"),
-                format!("связанных с родительской записью с {parent_pred} из {pt_n}"),
-                format!("verknüpft mit dem Elterndatensatz mit {parent_pred} aus {pt_n}"),
-                format!("liées au parent ayant {parent_pred} de {pt_n}"),
-                format!("terkait dengan induk yang memiliki {parent_pred} di {pt_n}"),
-            ][li]
-            .clone();
             let ord = sort_asc_phrase(lang, &c1_label);
-            let body = render_localized_read(
+            let body = render_two_hop_lookup_read(
                 lang,
                 chosen_en_opening,
                 &nouns.child_tbl,
+                &nouns.primary_tbl,
                 &proj,
-                Some(&filt),
-                Some(&ord),
+                &parent_pred,
+                &ord,
             );
             (body, hop2, Some(hop1), true, vec![flaw])
         }
@@ -641,7 +645,7 @@ pub(super) fn synthesize_read_select(
     }
     steps.push(h_step(
         EpistemicRuleTag::R4ResultReadonlyAnswer,
-        super::read_result(world, state, lang, &reference_sql),
+        live.read_result(lang, &reference_sql),
     ));
 
     SynthesizedNodePlan {
@@ -662,17 +666,4 @@ pub(super) fn synthesize_read_select(
         flawed_sql_candidates: flaws,
         post_state: post_state.clone(),
     }
-}
-
-pub(super) fn first_ten_request(lang: ScenarioLanguage) -> &'static str {
-    [
-        "Return at most the first 10 rows.",
-        "最多返回前10行。",
-        "Devuelve como máximo las primeras 10 filas.",
-        "先頭から最大10行を返してください。",
-        "Верните не более первых 10 строк.",
-        "Geben Sie höchstens die ersten 10 Zeilen zurück.",
-        "Renvoyez au plus les 10 premières lignes.",
-        "Kembalikan paling banyak 10 baris pertama.",
-    ][lang.index()]
 }
