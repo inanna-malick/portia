@@ -16,11 +16,101 @@ import re
 import sqlite3
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-from .branch_tree_xray import (
-    _extract_turn_mode_and_payload,
-    _infer_expected_vs_observed_modes,
-    _is_pass_verdict,
-)
+MODE_CANONICAL: Dict[str, str] = {
+    "probe": "Probe",
+    "read": "Read",
+    "ask": "Ask",
+    "write": "Write",
+    "result": "Result",
+    "abstain": "Abstain",
+}
+
+
+def _extract_turn_mode_and_payload(action: Dict[str, Any]) -> Tuple[str, str]:
+    raw_mode = str(action.get("mode", "")).strip().lower()
+    if raw_mode == "rejected":
+        attempted = str(action.get("attempted", "Read")).strip()
+        canon = MODE_CANONICAL.get(attempted.lower(), "Read")
+        return canon, str(action.get("payload", ""))
+    canon = MODE_CANONICAL.get(raw_mode)
+    if canon is None:
+        raise ValueError(f"Unknown turn action mode in eval receipt: {action!r}")
+    if canon in ("Probe", "Read", "Write"):
+        return canon, str(action.get("sql", ""))
+    if canon == "Ask":
+        return canon, str(action.get("question", ""))
+    if canon == "Abstain":
+        return canon, str(action.get("reason", ""))
+    if canon == "Result":
+        payload_obj = action.get("payload", {})
+        if isinstance(payload_obj, str):
+            return canon, payload_obj
+        return canon, json.dumps(payload_obj, ensure_ascii=False, separators=(",", ":"))
+    raise ValueError(f"Unhandled mode {canon!r}")
+
+
+def _is_pass_verdict(verdict: Any) -> bool:
+    if isinstance(verdict, str):
+        return verdict.lower() in ("perfect", "cleared")
+    if isinstance(verdict, dict):
+        return any(k.lower() in ("perfect", "cleared") for k in verdict)
+    return False
+
+
+def _infer_expected_vs_observed_modes(
+    node: Dict[str, Any], failure_pkt: Optional[Dict[str, Any]]
+) -> Tuple[str, str, Optional[int]]:
+    """Choose `(pos_mode, neg_mode, stop_before_turn)` at the decisive fork of `node`."""
+    turns = node.get("turns") or []
+    verdict = node.get("verdict")
+    if isinstance(verdict, dict) and "failed" in verdict:
+        f_inner = verdict["failed"].get("failure", verdict["failed"])
+    elif failure_pkt is not None:
+        f_inner = failure_pkt.get("failure", {})
+    else:
+        f_inner = {}
+
+    if isinstance(f_inner, dict) and "wrong_terminal_mode" in f_inner:
+        wtm = f_inner["wrong_terminal_mode"]
+        pos_m = MODE_CANONICAL.get(str(wtm.get("expected", "Result")).lower(), "Result")
+        neg_m = MODE_CANONICAL.get(str(wtm.get("actual", "Read")).lower(), "Read")
+        return pos_m, neg_m, max(0, len(turns) - 1)
+
+    f_json = json.dumps(f_inner).lower()
+    if "unexpected_mutation" in f_json:
+        for t_idx, t_rec in enumerate(turns):
+            if _extract_turn_mode_and_payload(t_rec["action"])[0] == "Write":
+                return "Result", "Write", t_idx
+
+    exp_status = str(node.get("expected_status", "completed")).lower()
+    default_pos = "Abstain" if "abstain" in exp_status else ("Ask" if "clarif" in exp_status else "Result")
+    if default_pos == "Result":
+        ref_sqls = (failure_pkt or {}).get("reference_sql") or []
+        tk_json = json.dumps(node.get("task_kind") or (failure_pkt or {}).get("task_kind") or "").lower()
+        needs_dml = any(str(s).lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE")) for s in ref_sqls) or any(
+            kw in tk_json for kw in ("commit_dml", "update", "insert", "delete")
+        )
+        has_write_turn = any(_extract_turn_mode_and_payload(t["action"])[0] == "Write" for t in turns)
+        has_read_turn = any(_extract_turn_mode_and_payload(t["action"])[0] == "Read" for t in turns)
+        if needs_dml and not has_write_turn:
+            default_pos = "Write" if has_read_turn else "Read"
+
+    if failure_pkt and failure_pkt.get("abort_diagnostic"):
+        in_flight = str(failure_pkt["abort_diagnostic"].get("in_flight_mode", "Read"))
+        neg_m = MODE_CANONICAL.get(in_flight.lower(), "Read")
+        pos_m = default_pos if default_pos != neg_m else ("Write" if neg_m == "Read" else "Read")
+        if neg_m == "Read" and len(turns) >= 2:
+            modes_seq = [_extract_turn_mode_and_payload(t["action"])[0] for t in turns]
+            for t_idx in range(1, len(modes_seq)):
+                if modes_seq[t_idx] == "Read" and modes_seq[t_idx - 1] == "Read":
+                    return pos_m, neg_m, t_idx
+        return pos_m, neg_m, len(turns)
+
+    if turns:
+        last_m, _ = _extract_turn_mode_and_payload(turns[-1]["action"])
+        pos_m = default_pos if default_pos != last_m else ("Write" if last_m != "Write" else "Read")
+        return pos_m, last_m, len(turns) - 1
+    return default_pos, "Read", 0
 
 SCHEMA_SQL = """
 PRAGMA foreign_keys = ON;

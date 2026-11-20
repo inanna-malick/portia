@@ -333,34 +333,32 @@ def main() -> None:
     )
     print(f"[luna-bridge] Synced all evaluation receipts & X-ray .pngs -> {local_root}", flush=True)
 
-    # Automatically index all completed scales into `<local_out_dir>/frontier.sqlite`:
-    try:
-        sys.path.insert(0, str(Path(__file__).resolve().parent))
-        from mech_interp.frontier_db import index_eval_report_into_db
+    # Fail-fast index of all completed scales into `<local_out_dir>/frontier.sqlite` (zero silent swallows):
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from mech_interp.frontier_db import index_eval_report_into_db
 
-        db_out = Path(args.frontier_db) if args.frontier_db else (local_root / "frontier.sqlite")
-        round_name = args.round_tag or (local_root.parent.name if local_root.name == "eval" else local_root.name)
-        repo_root = Path(__file__).resolve().parents[1]
-        local_bank = (
-            (local_root / fresh_bank_basename)
-            if fresh_bank_basename is not None
-            else (repo_root / args.bank_json)
+    db_out = Path(args.frontier_db) if args.frontier_db else (local_root / "frontier.sqlite")
+    round_name = args.round_tag or (local_root.parent.name if local_root.name == "eval" else local_root.name)
+    repo_root = Path(__file__).resolve().parents[1]
+    local_bank = (
+        (local_root / fresh_bank_basename)
+        if fresh_bank_basename is not None
+        else (repo_root / args.bank_json)
+    )
+    for tag, _model, _cart, _jobs in parsed_specs:
+        ev_local = local_root / tag / f"eval_{args.act}_{tag}.json"
+        fl_local = local_root / tag / f"failures_{args.act}_{tag}.jsonl"
+        if not ev_local.is_file():
+            raise RuntimeError(f"Expected synced evaluation report missing at {ev_local}")
+        idx_res = index_eval_report_into_db(
+            db_out,
+            round_tag=round_name,
+            scale_tag=tag,
+            eval_json_path=ev_local,
+            failures_jsonl_path=fl_local if fl_local.is_file() else None,
+            bank_json_path=local_bank if local_bank.is_file() else None,
         )
-        for tag, _model, _cart, _jobs in parsed_specs:
-            ev_local = local_root / tag / f"eval_{args.act}_{tag}.json"
-            fl_local = local_root / tag / f"failures_{args.act}_{tag}.jsonl"
-            if ev_local.is_file():
-                idx_res = index_eval_report_into_db(
-                    db_out,
-                    round_tag=round_name,
-                    scale_tag=tag,
-                    eval_json_path=ev_local,
-                    failures_jsonl_path=fl_local if fl_local.is_file() else None,
-                    bank_json_path=local_bank if local_bank.is_file() else None,
-                )
-                print(f"[frontier-db] Indexed {idx_res['run_id']} ({idx_res['rooms_indexed']} rooms) -> {db_out}", flush=True)
-    except Exception as exc:
-        print(f"[frontier-db] Warning: post-sync SQLite indexing skipped: {exc}", flush=True)
+        print(f"[frontier-db] Indexed {idx_res['run_id']} ({idx_res['rooms_indexed']} rooms) -> {db_out}", flush=True)
 
 
 if __name__ == "__main__":

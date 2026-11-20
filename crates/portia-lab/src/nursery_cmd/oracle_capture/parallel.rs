@@ -58,7 +58,7 @@ pub(super) fn execute_work_unit_into_shard(
     for &node_id in &unit.node_ids {
         harvest_single_procedural_node(&mut harvester, &unit.tree, node_id)?;
     }
-    let _ = harvester.reset_world_prefix_cache();
+    harvester.reset_world_prefix_cache()?;
     Ok(HarvesterShard {
         turn_counter: harvester.turn_counter,
         trajectory_counts: harvester.trajectory_counts,

@@ -334,6 +334,11 @@ impl LiveRoomRunOutcome {
         abort_diag:Some(build_abort_diagnostic(err,&InFlightTurnTracker::default())),live_spans:Vec::new()}}
 }
 
+fn is_unavoidable_worker_fatal_error(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|cause| cause.is::<portia_runtime::WorkerFatalError>())
+}
+
 pub(in crate::nursery_cmd) fn run_live_worker_node(
     world: &ProceduralSqlWorld,
     driver: &mut LiveSqlSessionDriver,
@@ -341,7 +346,7 @@ pub(in crate::nursery_cmd) fn run_live_worker_node(
     node: &ScenarioBranchNode,
     effective_wire_history: &[EpisodeWireSpan],
     turn_budget: usize,
-) -> LiveRoomRunOutcome {
+) -> Result<LiveRoomRunOutcome> {
     let reset_model_session = if effective_wire_history.is_empty() {
         true
     } else {
@@ -352,7 +357,10 @@ pub(in crate::nursery_cmd) fn run_live_worker_node(
                 KvPrefillDisposition::ResetSessionKv,
             )
         }) {
-            return LiveRoomRunOutcome::aborted(&err);
+            if is_unavoidable_worker_fatal_error(&err) {
+                return Err(err);
+            }
+            return Ok(LiveRoomRunOutcome::aborted(&err));
         }
         false
     };
@@ -450,9 +458,21 @@ pub(in crate::nursery_cmd) fn run_live_worker_node(
     if let Some(suspended_ev) = pending_suspended_ask {
         events.push(suspended_ev);
     }
-    let abort_diag = run_res.err().map(|e| build_abort_diagnostic(&e, &tracker));
-    LiveRoomRunOutcome {events,awaiting_clarification,abort_diag,live_spans:machine.spans().to_vec()}
-
+    let abort_diag = match run_res {
+        Ok(()) => None,
+        Err(err) => {
+            if is_unavoidable_worker_fatal_error(&err) {
+                return Err(err);
+            }
+            Some(build_abort_diagnostic(&err, &tracker))
+        }
+    };
+    Ok(LiveRoomRunOutcome {
+        events,
+        awaiting_clarification,
+        abort_diag,
+        live_spans: machine.spans().to_vec(),
+    })
 }
 
 /// Replay `ancestor_probes` (or Entering-Memory catalog/schema probes on `depth > 0`) and apply
@@ -477,15 +497,29 @@ pub(super) fn warm_driver_for_node(
         driver.begin_new_task();
     } else if node.depth() > 0 {
         if node.transition.entering.memory.catalog_discovered {
-            let _ = driver.execute_turn(Mode::Probe, "SHOW TABLES;", |_| {
+            let obs = driver.execute_turn(Mode::Probe, "SHOW TABLES;", |_| {
                 Ok(portia_core::SessionInterruptReply::ApproveWrite)
             });
+            if !obs.ok {
+                bail!(
+                    "entering-memory SHOW TABLES warm-up failed on node {}: {:?}",
+                    node.node_id(),
+                    obs.error
+                );
+            }
         }
         for tbl in &node.transition.entering.memory.probed_tables {
             let desc = format!("DESCRIBE \"{}\";", tbl.replace('"', "\"\""));
-            let _ = driver.execute_turn(Mode::Probe, &desc, |_| {
+            let obs = driver.execute_turn(Mode::Probe, &desc, |_| {
                 Ok(portia_core::SessionInterruptReply::ApproveWrite)
             });
+            if !obs.ok {
+                bail!(
+                    "entering-memory {desc:?} warm-up failed on node {}: {:?}",
+                    node.node_id(),
+                    obs.error
+                );
+            }
         }
         driver.begin_new_task();
     }
@@ -567,7 +601,7 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
             node,
             &effective_parent_wire,
             turn_budget,
-        ),
+        )?,
         None => match run_self_check_reference_steps(&tree.world, &mut driver, node) {
             Ok((events, awaiting_clarification)) => LiveRoomRunOutcome{events,awaiting_clarification,abort_diag:None,live_spans:Vec::new()},
             Err(err) => LiveRoomRunOutcome::aborted(&err),
@@ -742,4 +776,92 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
             inherited_history: next_history,
         },
     })
+}
+
+#[cfg(test)]
+mod fail_fast_tests {
+    use super::*;
+    use portia_core::relay::RelayPhase;
+    use portia_core::{CartridgeBank, GrammarCartridgeSpec, LotlNormalizedWireChunk, PenOwner};
+    use portia_nursery::procedural_sql::{build_act_eval_suite, NurseryAct};
+    use portia_runtime::{
+        CaptureRequest, ConsumeTokenOutcome, PrefillOutcome, RuntimeProvenance,
+        SampledTokenOutcome, SessionRunError, WorkerFatalError,
+    };
+
+    struct CrashingWorker;
+
+    impl WorkerTransport for CrashingWorker {
+        fn bank_resolution_policy(&self) -> BankResolutionPolicy {
+            BankResolutionPolicy::UnpatchedBaseTrunk
+        }
+        fn manifest_mode_grammar(&self, _: Mode) -> Option<GrammarCartridgeSpec> {
+            None
+        }
+        fn provenance(&self) -> RuntimeProvenance {
+            RuntimeProvenance::default()
+        }
+        fn reset_session(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn reset_task_state(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn prefill(
+            &mut self,
+            _: CartridgeBank,
+            _: PenOwner,
+            _: LotlNormalizedWireChunk,
+            _: KvPrefillDisposition,
+            _: &CaptureRequest,
+        ) -> Result<PrefillOutcome> {
+            Err(WorkerFatalError::RemoteWorkerError {
+                message: "ParserTooComplex: 71881 items".into(),
+            }
+            .into())
+        }
+        fn sample_token(
+            &mut self,
+            _: CartridgeBank,
+            _: PenOwner,
+            _: RelayPhase,
+            _: Option<Vec<u32>>,
+            _: Option<GrammarCartridgeSpec>,
+        ) -> Result<SampledTokenOutcome> {
+            Err(WorkerFatalError::UnexpectedEof(String::new()).into())
+        }
+        fn consume_token(
+            &mut self,
+            _: CartridgeBank,
+            _: PenOwner,
+            _: u32,
+            _: &CaptureRequest,
+        ) -> Result<ConsumeTokenOutcome> {
+            Err(WorkerFatalError::UnexpectedEof(String::new()).into())
+        }
+    }
+
+    #[test]
+    fn worker_fatal_errors_propagate_fail_fast_instead_of_masking_as_room_aborts() {
+        let tree = &build_act_eval_suite(NurseryAct::EarlyGame, 5, 42, None)[0];
+        let node = &tree.nodes[0];
+        let mut driver = tree.world.open_session_driver(false, false, &[]).unwrap();
+        let mut crashing = CrashingWorker;
+        let err = match run_live_worker_node(&tree.world, &mut driver, &mut crashing, node, &[], 8)
+        {
+            Ok(_) => panic!("expected WorkerFatalError to fail fast"),
+            Err(e) => e,
+        };
+        assert!(format!("{err:#}").contains("ParserTooComplex"));
+
+        let model_abort: anyhow::Error = SessionRunError::RepeatedTurn {
+            first_turn: 0,
+            repeated_turn: 2,
+            mode: Mode::Read,
+            payload: "SELECT 1;".into(),
+            state_version: 0,
+        }
+        .into();
+        assert!(!is_unavoidable_worker_fatal_error(&model_abort));
+    }
 }

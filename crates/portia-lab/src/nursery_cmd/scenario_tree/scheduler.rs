@@ -323,7 +323,7 @@ pub fn run_procedural_nursery_tree_sweep(
                     next_by_tree[t_pos].push((ok, nid, outcome.next_frontier));
                 }
                 if let Some(ref jsonl_path) = exec_cfg.failures_jsonl {
-                    let _ = write_failures_jsonl(jsonl_path, &all_failures);
+                    write_failures_jsonl(jsonl_path, &all_failures)?;
                 }
                 eprintln!(
                     "[nursery] depth={depth} nodes={depth_total} passed={depth_pass} failed={} ungraded={depth_ungraded} cumulative_failures={}",

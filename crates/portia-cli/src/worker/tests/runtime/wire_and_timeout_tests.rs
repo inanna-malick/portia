@@ -77,6 +77,7 @@ fn format_observation_wire_chunk_encodes_insert_delete_operations_and_write_conf
     assert!(clarify_wire.contains("\"status\":\"CLARIFIED\""));
 
     // Verify comma-joined multi-select replies and JSON `{"clarification": ...}` / `{"selected": [...]}`:
+    let multi_clar_raw = "101 (MATTERHORN-STARTER-7 · ACTIVE), 102 (ZERMATT-RYE-4 · ACTIVE)";
     let multi_clar_obs = DriverObservation::ok_ask(
         "obs-0005",
         0,
@@ -84,8 +85,8 @@ fn format_observation_wire_chunk_encodes_insert_delete_operations_and_write_conf
         vec![],
         vec![],
         0,
-        Some("101 (MATTERHORN-STARTER-7 · ACTIVE), 102 (ZERMATT-RYE-4 · ACTIVE)".to_string()),
-        None,
+        Some(multi_clar_raw.to_string()),
+        Some(portia_sql::parse_ask_user_reply(multi_clar_raw).unwrap()),
         WriteConfirmState::Ready,
     );
     let multi_wire = format_observation_wire_chunk(&multi_clar_obs).unwrap();
@@ -94,6 +95,7 @@ fn format_observation_wire_chunk_encodes_insert_delete_operations_and_write_conf
     ));
     assert!(multi_wire.contains("\"status\":\"CLARIFIED\""));
 
+    let json_multi_raw = r#"{"selected": ["101", "102"]}"#;
     let json_multi_obs = DriverObservation::ok_ask(
         "obs-0006",
         0,
@@ -101,8 +103,8 @@ fn format_observation_wire_chunk_encodes_insert_delete_operations_and_write_conf
         vec![],
         vec![],
         0,
-        Some(r#"{"selected": ["101", "102"]}"#.to_string()),
-        None,
+        Some(json_multi_raw.to_string()),
+        Some(portia_sql::parse_ask_user_reply(json_multi_raw).unwrap()),
         WriteConfirmState::Ready,
     );
     let json_multi_wire = format_observation_wire_chunk(&json_multi_obs).unwrap();

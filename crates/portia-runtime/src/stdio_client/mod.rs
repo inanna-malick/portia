@@ -46,6 +46,30 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+/// Unavoidable worker-process, OS-pipe, RPC-framing, or constrained-grammar engine failure.
+///
+/// Propagates fail-fast (`Result::Err`) out of scenario-tree runners rather than masquerading as
+/// a per-room model behavioral abort (`SessionRunError` / `CoreProtocolError`).
+#[derive(Debug, thiserror::Error)]
+pub enum WorkerFatalError {
+    #[error("Qwen stdio worker pipe write error: {0}")]
+    PipeWrite(String),
+    #[error("Qwen stdio worker stdout read error: {0}")]
+    StdoutRead(String),
+    #[error("Qwen stdio worker timed out after {0:?} waiting for RPC response")]
+    Timeout(Duration),
+    #[error("Qwen stdio worker closed stdout unexpectedly{0}")]
+    UnexpectedEof(String),
+    #[error("invalid JSON from worker: {raw:?}: {detail}")]
+    InvalidWireJson { raw: String, detail: String },
+    #[error("Qwen stdio worker error: {message}")]
+    RemoteWorkerError { message: String },
+    #[error("Qwen stdio worker reported unknown op: {op:?}")]
+    UnknownOp { op: String },
+    #[error("{0}")]
+    ProtocolMismatch(String),
+}
+
 /// Live OS-pipe client that spawns `scripts/portia_qwen_stdio_worker.py` (or any compatible
 /// JSON-over-stdio dumb-tensor worker) and implements [`WorkerTransport`].
 pub struct StdioQwenWorkerClient {
@@ -191,27 +215,37 @@ impl StdioQwenWorkerClient {
         if let Err(err) = self.stdin.write_all(line.as_bytes()).and_then(|()| self.stdin.flush()) {
             self.broken_pipe = true;
             let _ = self.child.kill();
-            bail!("Qwen stdio worker pipe write error: {err}");
+            return Err(WorkerFatalError::PipeWrite(err.to_string()).into());
         }
         let resp_line = match self.stdout_rx.recv_timeout(self.rpc_timeout) {
             Ok(Ok(s)) => s,
             Ok(Err(io_err)) => {
                 self.broken_pipe = true;
-                bail!("Qwen stdio worker stdout read error: {io_err}");
+                return Err(WorkerFatalError::StdoutRead(io_err.to_string()).into());
             }
             Err(RecvTimeoutError::Timeout) => {
                 self.broken_pipe = true;
                 let _ = self.child.kill();
-                bail!("Qwen stdio worker timed out after {:?} waiting for RPC response", self.rpc_timeout);
+                return Err(WorkerFatalError::Timeout(self.rpc_timeout).into());
             }
             Err(RecvTimeoutError::Disconnected) => {
                 self.broken_pipe = true;
                 let tail = self.stderr_tail().join("\n");
-                if tail.is_empty() { bail!("Qwen stdio worker closed stdout unexpectedly"); }
-                bail!("Qwen stdio worker closed stdout unexpectedly:\n{tail}");
+                let suffix = if tail.is_empty() {
+                    String::new()
+                } else {
+                    format!(":\n{tail}")
+                };
+                return Err(WorkerFatalError::UnexpectedEof(suffix).into());
             }
         };
-        serde_json::from_str(resp_line.trim()).with_context(|| format!("invalid JSON from worker: {resp_line:?}"))
+        serde_json::from_str(resp_line.trim()).map_err(|e| {
+            WorkerFatalError::InvalidWireJson {
+                raw: resp_line.clone(),
+                detail: e.to_string(),
+            }
+            .into()
+        })
     }
 
     fn send_raw_rpc(&mut self, req: &WorkerRequest) -> Result<WorkerResponse> {
@@ -225,8 +259,15 @@ impl StdioQwenWorkerClient {
         req: &WorkerRequest,
     ) -> Result<WorkerResponse> {
         let resp = self.send_raw_rpc_on_slot(kv_slot, req)?;
-        if let WorkerResponse::Error { message } = &resp { bail!("Qwen stdio worker error: {message}"); }
-        if let WorkerResponse::UnknownOp { op } = &resp { bail!("Qwen stdio worker reported unknown op: {op:?}"); }
+        if let WorkerResponse::Error { message } = &resp {
+            return Err(WorkerFatalError::RemoteWorkerError {
+                message: message.clone(),
+            }
+            .into());
+        }
+        if let WorkerResponse::UnknownOp { op } = &resp {
+            return Err(WorkerFatalError::UnknownOp { op: op.clone() }.into());
+        }
         Ok(resp)
     }
 
@@ -251,8 +292,16 @@ impl StdioQwenWorkerClient {
         match self.query_stdio_worker_on_slot(slot, &request)? {
             WorkerResponse::Prefilled { token_ids, .. }
                 if token_ids.iter().eq(batches.iter().flatten()) => Ok(()),
-            WorkerResponse::Prefilled { .. } => bail!("worker acknowledged different replay token IDs"),
-            other => bail!("expected Prefilled response, got {other:?}"),
+            WorkerResponse::Prefilled { .. } => {
+                Err(WorkerFatalError::ProtocolMismatch(
+                    "worker acknowledged different replay token IDs".into(),
+                )
+                .into())
+            }
+            other => Err(WorkerFatalError::ProtocolMismatch(format!(
+                "expected Prefilled response, got {other:?}"
+            ))
+            .into()),
         }
     }
 
@@ -282,8 +331,13 @@ impl StdioQwenWorkerClient {
                 Ok(existed)
             }
             WorkerResponse::UnknownOp { .. } => Ok(false),
-            WorkerResponse::Error { message } => bail!("Qwen stdio worker error: {message}"),
-            other => bail!("unexpected response to clone_kv_slot: {other:?}"),
+            WorkerResponse::Error { message } => {
+                Err(WorkerFatalError::RemoteWorkerError { message }.into())
+            }
+            other => Err(WorkerFatalError::ProtocolMismatch(format!(
+                "unexpected response to clone_kv_slot: {other:?}"
+            ))
+            .into()),
         }
     }
 
@@ -304,7 +358,10 @@ impl StdioQwenWorkerClient {
         match self.send_raw_rpc_on_slot(None, &req)? {
             WorkerResponse::KvSlotDropped { existed, .. } => Ok(existed),
             WorkerResponse::UnknownOp { .. } | WorkerResponse::Error { .. } => Ok(false),
-            other => bail!("unexpected response to drop_kv_slot: {other:?}"),
+            other => Err(WorkerFatalError::ProtocolMismatch(format!(
+                "unexpected response to drop_kv_slot: {other:?}"
+            ))
+            .into()),
         }
     }
 
@@ -327,8 +384,13 @@ impl WorkerTransport for StdioQwenWorkerClient {
     fn reset_task_state(&mut self) -> Result<()> {
         match self.send_raw_rpc(&WorkerRequest::ResetTaskState)? {
             WorkerResponse::Prefilled { .. } | WorkerResponse::UnknownOp { .. } => Ok(()),
-            WorkerResponse::Error { message } => bail!("Qwen stdio worker error: {message}"),
-            other => bail!("unexpected response to reset_task_state: {other:?}"),
+            WorkerResponse::Error { message } => {
+                Err(WorkerFatalError::RemoteWorkerError { message }.into())
+            }
+            other => Err(WorkerFatalError::ProtocolMismatch(format!(
+                "unexpected response to reset_task_state: {other:?}"
+            ))
+            .into()),
         }
     }
 

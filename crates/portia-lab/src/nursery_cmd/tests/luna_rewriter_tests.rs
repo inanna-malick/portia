@@ -596,7 +596,7 @@ fn cluster_rewrites_share_one_first_turn_and_withhold_both_keys_from_history_and
             matches!(
                 n.task_kind,
                 BranchTaskKind::ClarifyAsk(ClarifyAskKind::ResolveClusterUpdate(_))
-            )
+            ) && !tree.children_of(Some(n.node_id())).is_empty()
         })
         .collect();
     assert_eq!(pair.len(), 2);

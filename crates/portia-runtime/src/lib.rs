@@ -38,8 +38,9 @@ pub use stdio_client::{
     resolve_default_worker_command, resolve_explicit_cartridge_against_roots,
     spawn_configured_worker, validate_explicit_cartridge_path, CaptureRequest, CaptureValues,
     CapturedLayerState, CartridgeSelection, ConsumeTokenOutcome, MountedCartridgeState,
-    PrefillOutcome, RuntimeProvenance, SampledTokenOutcome, StdioQwenWorkerClient, WorkerRequest,
-    WorkerResponse, WorkerTransport, DEFAULT_WORKER_RPC_TIMEOUT_SECS, MAX_WORKER_LINE_BYTES,
+    PrefillOutcome, RuntimeProvenance, SampledTokenOutcome, StdioQwenWorkerClient,
+    WorkerFatalError, WorkerRequest, WorkerResponse, WorkerTransport,
+    DEFAULT_WORKER_RPC_TIMEOUT_SECS, MAX_WORKER_LINE_BYTES,
 };
 pub use wire::{
     allocate_unique_json_column_keys, build_lotl_followup_prompt, build_lotl_initial_prompt,

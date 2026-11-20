@@ -282,8 +282,13 @@ impl WorkerTransport for SharedStdioWorkerHandle {
         let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         match guard.send_raw_rpc_on_slot(Some(&self.kv_slot), &WorkerRequest::ResetTaskState)? {
             WorkerResponse::Prefilled { .. } | WorkerResponse::UnknownOp { .. } => Ok(()),
-            WorkerResponse::Error { message } => bail!("Qwen stdio worker error: {message}"),
-            other => bail!("unexpected response to reset_task_state: {other:?}"),
+            WorkerResponse::Error { message } => {
+                Err(super::WorkerFatalError::RemoteWorkerError { message }.into())
+            }
+            other => Err(super::WorkerFatalError::ProtocolMismatch(format!(
+                "unexpected response to reset_task_state: {other:?}"
+            ))
+            .into()),
         }
     }
 
