@@ -548,7 +548,8 @@ fn cached_named_rooms_need_a_live_rewriter_for_blind_use() {
     let (mock, requests) = MultilingualRewriteMock::new();
     let rw = SharedRewriteTransport::new(mock, "mock");
     let bank =
-        build_eval_scenario_bank(None, None, 1, None, 431, 3, 2, 8, false, Some(&rw), 1).unwrap();
+        build_eval_scenario_bank(None, None, 1, None, 431, 3, 2, 8, false, Some(&rw), 1, None)
+            .unwrap();
     let bank: NurseryScenarioBankJson =
         serde_json::from_slice(&serde_json::to_vec(&bank).unwrap()).unwrap();
     requests.lock().unwrap().clear();

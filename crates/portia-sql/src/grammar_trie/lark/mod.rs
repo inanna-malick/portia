@@ -3,6 +3,7 @@
 mod dml_builder;
 mod keywords_and_idents;
 mod numeric_exprs;
+mod select_scoping;
 
 pub(in crate::grammar_trie) use keywords_and_idents::{
     compile_schema_ident_lark_rule_and_terminal, specialize_portable_lark_for_schemas,

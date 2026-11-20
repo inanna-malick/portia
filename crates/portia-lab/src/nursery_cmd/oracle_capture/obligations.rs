@@ -343,9 +343,21 @@ fn append_mode_plan_obligations(
     }
     let period = portia_compiler::ir::scale_recipe::shared_sentence_period_diode_plan();
     payload_tokens.insert(period.promote_token_id);
-    for ledge in overlay.step_zero_induction_ledges {
+    for ledge in portia_compiler::ir::scale_recipe::shared_abstain_induction_ledges()
+        .into_iter()
+        .chain(overlay.step_zero_induction_ledges)
+    {
         payload_tokens.insert(ledge.promote_token_id);
         payload_tokens.extend(ledge.suppress_token_ids);
+    }
+    let shared_payload_diodes = portia_compiler::ir::scale_recipe::shared_payload_span_diode_plan();
+    if let Some(res_diode) = shared_payload_diodes.result_array_open_diode {
+        payload_tokens.insert(res_diode.promote_token_id);
+        payload_tokens.extend(res_diode.suppress_token_ids);
+    }
+    if let Some(plan_r4_diode) = shared_payload_diodes.readonly_plan_step0_diode {
+        payload_tokens.insert(plan_r4_diode.promote_token_id);
+        payload_tokens.extend(plan_r4_diode.suppress_token_ids);
     }
 
     for mode in Mode::ALL {

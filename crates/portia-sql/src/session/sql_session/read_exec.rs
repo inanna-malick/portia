@@ -5,7 +5,7 @@ use super::{LiveSqlSessionDriver, ReadPreviewSnapshot, MAX_PREVIEW_READ_ROWS};
 use crate::bound_sql::{bind_sql_for_dialect, BoundSqlStatement, SqlBindError};
 use crate::session::observation::{
     strip_markdown_code_fence, DriverObservation, ObservationOperation, ReadPurpose, RepeatedRead,
-    TableName,
+    TableName, MAX_REPEATED_READ_INLINE_ROWS,
 };
 use crate::{ReadonlyQueryError, ReadonlyQueryOutcome, SqlDialectKind, SqlQueryBudget};
 use portia_core::Mode;
@@ -75,6 +75,7 @@ impl LiveSqlSessionDriver {
             self.backend.query_readonly(sql, budget, Some(cancel_ref))
         };
         let _ = self.oneshot_interrupt.swap(false, Ordering::SeqCst);
+        self.task.ask_nudged_since_last_db_step = false;
 
         match res {
             Ok(ReadonlyQueryOutcome {
@@ -99,7 +100,7 @@ impl LiveSqlSessionDriver {
                     },
                     SqlDialectKind::Postgres | SqlDialectKind::MySql => referenced_tables.clone(),
                 };
-                let read_operation = Some(ObservationOperation::SqlRead(if self.is_read_only() {
+                let read_purpose = if self.is_read_only() {
                     ReadPurpose::ReadOnly
                 } else if physical_tables.iter().any(|table| {
                     self.task
@@ -109,7 +110,8 @@ impl LiveSqlSessionDriver {
                     ReadPurpose::Verification
                 } else {
                     ReadPurpose::Candidate
-                }));
+                };
+                let read_operation = Some(ObservationOperation::SqlRead(read_purpose));
                 let limit_hit_obs = limit_hit;
                 let version = self.db_version;
                 let (epoch, seen) = self
@@ -121,14 +123,16 @@ impl LiveSqlSessionDriver {
                     *epoch = version;
                 }
                 // Non-deterministic expressions and data on another connection can change
-                // independently of our write epoch. Only suppress an identical result.
-                let repeated = limit_hit_obs.is_none() && {
+                // independently of our write epoch. Post-write `Verification` reads never
+                // mark `already_observed_unchanged` or suppress rows even after a no-op write.
+                let was_seen_unchanged = limit_hit_obs.is_none() && {
                     let mut hash = Sha256::new();
                     serde_json::to_writer(&mut hash, &(&columns, &rows))
                         .expect("serializing JSON cells into a digest cannot fail");
                     let signature: [u8; 32] = hash.finalize().into();
                     seen.insert(sql.trim().to_owned(), signature) == Some(signature)
                 };
+                let repeated = read_purpose != ReadPurpose::Verification && was_seen_unchanged;
                 let exec_limit_msg = limit_hit_obs.as_ref().map(|hit| hit.describe(rows.len()));
                 self.task.last_execution_limit_hit = limit_hit_obs.clone();
                 self.task.db_reads_executed += 1;
@@ -161,12 +165,19 @@ impl LiveSqlSessionDriver {
                 }
 
                 let count = rows.len();
+                let inline_rows = if repeated && count > MAX_REPEATED_READ_INLINE_ROWS {
+                    rows.into_iter()
+                        .take(MAX_REPEATED_READ_INLINE_ROWS)
+                        .collect()
+                } else {
+                    rows
+                };
                 let mut observation = DriverObservation::ok_read(
                     event_id,
                     self.db_version,
                     self.table_versions.clone(),
                     columns,
-                    if repeated { Vec::new() } else { rows },
+                    inline_rows,
                     read_operation,
                     self.task.write_confirm,
                 )
@@ -174,14 +185,18 @@ impl LiveSqlSessionDriver {
                 .with_execution_limit_hit(limit_hit_obs)
                 .with_rows_affected(count);
                 if repeated {
+                    let unread_probed_tables: Vec<String> = self
+                        .probed_table_names
+                        .difference(&self.task.read_tables)
+                        .map(ToString::to_string)
+                        .collect();
+                    self.task.unchanged_repeat_read_at_version = Some(self.db_version);
                     observation.repeated_read = Some(Box::new(RepeatedRead {
                         prior_row_count: count,
-                        unread_probed_tables: self
-                            .probed_table_names
-                            .difference(&self.task.read_tables)
-                            .map(ToString::to_string)
-                            .collect(),
+                        unread_probed_tables,
                     }));
+                } else {
+                    self.task.unchanged_repeat_read_at_version = None;
                 }
                 observation
             }

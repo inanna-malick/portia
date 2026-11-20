@@ -71,27 +71,27 @@ fn valid_read_case(profile: SchemaProfile, variant: usize, lit_n: u16, str_choic
     match profile {
         SchemaProfile::GuardedMixed => match variant % 8 {
             0 => format!("SELECT acct_id, label FROM accounts WHERE label <> {s_lit} OR is_active IS NOT FALSE ORDER BY acct_id DESC LIMIT 5;"),
-            1 => "SELECT acct_id, COUNT(*) AS cnt FROM events GROUP BY acct_id HAVING COUNT(*) >= 1 ORDER BY cnt DESC;".to_string(),
+            1 => "SELECT acct_id, COUNT(*) AS cnt FROM events GROUP BY acct_id HAVING COUNT(*) >= 1 ORDER BY COUNT(*) DESC;".to_string(),
             2 => format!("SELECT accounts.label, SUM(events.delta) AS total_d FROM accounts JOIN events USING (acct_id) WHERE events.note IS NULL OR events.delta > -{lit_n} GROUP BY accounts.label;"),
-            3 => "WITH c_acc AS (SELECT * FROM accounts), unused_cte AS (SELECT * FROM events) SELECT c_acc.acct_id, c_acc.tier_code FROM c_acc WHERE c_acc.score > -10.5;".to_string(),
+            3 => "SELECT accounts.acct_id, accounts.tier_code FROM accounts WHERE accounts.acct_id IN (SELECT events.acct_id FROM events WHERE events.delta > 0) AND accounts.score > -10.5;".to_string(),
             4 => "SELECT acct_id, label FROM accounts UNION SELECT acct_id, tier_code FROM accounts ORDER BY acct_id ASC LIMIT 4;".to_string(),
             5 => "SELECT acct_id FROM accounts INTERSECT SELECT acct_id FROM events ORDER BY acct_id;".to_string(),
-            6 => "SELECT a.acct_id, -a.score + 1.25 AS adj FROM accounts AS a WHERE EXISTS (SELECT e.ev_id FROM events AS e WHERE e.acct_id = a.acct_id);".to_string(),
+            6 => "SELECT accounts.acct_id, -accounts.score + 1.25 AS adj FROM accounts WHERE EXISTS (SELECT events.ev_id FROM events WHERE events.acct_id = accounts.acct_id);".to_string(),
             7 => "SELECT * FROM accounts WHERE tier_code IN ('OPEN', 'ASK') ORDER BY score ASC LIMIT 3 OFFSET 0;".to_string(),
             8.. => unreachable!(),
         },
         SchemaProfile::PlainAllNumeric => match variant % 5 {
-            0 => format!("SELECT k_id, v_num + {lit_n} AS bumped FROM m_left WHERE ratio >= 0.5 ORDER BY bumped DESC;"),
+            0 => format!("SELECT k_id, v_num + {lit_n} AS bumped FROM m_left WHERE ratio >= 0.5 ORDER BY v_num + {lit_n} DESC;"),
             1 => "SELECT m_left.k_id, SUM(m_right.weight) AS w_sum FROM m_left JOIN m_right USING (k_id) GROUP BY m_left.k_id HAVING SUM(m_right.weight) > 0;".to_string(),
             2 => "SELECT k_id, v_num FROM m_left EXCEPT SELECT k_id, weight FROM m_right ORDER BY k_id;".to_string(),
-            3 => "WITH c_num AS (SELECT m_left.* FROM m_left) SELECT c_num.k_id, -c_num.v_num FROM c_num;".to_string(),
+            3 => "SELECT m_left.k_id, -m_left.v_num FROM m_left WHERE m_left.k_id IN (SELECT m_right.k_id FROM m_right);".to_string(),
             4 => format!("SELECT COUNT(*), MAX(v_num) FROM m_left WHERE v_num BETWEEN 0 AND {};", u32::from(lit_n) + 50),
             5.. => unreachable!(),
         },
         SchemaProfile::ReservedAndSpecialIdent => match variant % 4 {
             0 => format!("SELECT \"select\", \"group\" FROM \"order\" WHERE \"group\" <> {s_lit} ORDER BY \"select\";"),
             1 => "SELECT \"order\".\"group\", COUNT(*) AS c_cnt FROM \"order\" JOIN \"a;b\" USING (\"select\") WHERE \"a;b\".tag_txt IS NULL OR \"order\".\"check\" >= 0 GROUP BY \"order\".\"group\" HAVING COUNT(*) >= 1;".to_string(),
-            2 => "WITH q_ord AS (SELECT * FROM \"order\") SELECT q_ord.\"select\", q_ord.\"check\" FROM q_ord ORDER BY \"select\" DESC;".to_string(),
+            2 => "SELECT \"order\".\"select\", \"order\".\"check\" FROM \"order\" WHERE EXISTS (SELECT 1 FROM \"a;b\" WHERE \"a;b\".\"select\" = \"order\".\"select\") ORDER BY \"order\".\"select\" DESC;".to_string(),
             3 => "SELECT \"select\" FROM \"order\" UNION ALL SELECT \"select\" FROM \"a;b\" ORDER BY \"select\" LIMIT 4;".to_string(),
             4.. => unreachable!(),
         },
@@ -125,7 +125,7 @@ fn valid_write_case(profile: SchemaProfile, variant: usize, lit_n: u16) -> Strin
 
 fn negative_case(profile: SchemaProfile, variant: usize) -> (Mode, String) {
     match profile {
-        SchemaProfile::GuardedMixed => match variant % 8 {
+        SchemaProfile::GuardedMixed => match variant % 11 {
             0 => (Mode::Write, "INSERT INTO events (ev_id, acct_id) VALUES (99);".to_string()),
             1 => (Mode::Write, "INSERT INTO events VALUES (99, 1);".to_string()),
             2 => (Mode::Write, "UPDATE accounts SET score = 1.0, score = 2.0 WHERE acct_id = 1;".to_string()),
@@ -133,8 +133,11 @@ fn negative_case(profile: SchemaProfile, variant: usize) -> (Mode, String) {
             4 => (Mode::Read, "SELECT acct_id, label FROM accounts UNION SELECT acct_id FROM events;".to_string()),
             5 => (Mode::Read, "SELECT acct_id FROM accounts UNION SELECT acct_id FROM events ORDER BY note;".to_string()),
             6 => (Mode::Read, "WITH c AS (SELECT * FROM accounts) SELECT c.note FROM c;".to_string()),
-            7 => (Mode::Read, "SELECT acct_id, COUNT(*) AS cnt FROM events GROUP BY acct_id HAVING bogus_col > 0;".to_string(),),
-            8.. => unreachable!(),
+            7 => (Mode::Read, "SELECT acct_id, COUNT(*) AS cnt FROM events GROUP BY acct_id HAVING bogus_col > 0;".to_string()),
+            8 => (Mode::Read, "SELECT acct_id, score FROM accounts WHERE score != COUNT(*);".to_string()),
+            9 => (Mode::Read, "SELECT acct_id, score FROM accounts ORDER BY pph_score_typo ASC;".to_string()),
+            10 => (Mode::Read, "SELECT acct_id, score FROM accounts ORDER BY ev_id ASC;".to_string()),
+            11.. => unreachable!(),
         },
         SchemaProfile::PlainAllNumeric => match variant % 5 {
             0 => (Mode::Write, "INSERT INTO m_left (k_id, v_num) VALUES (9);".to_string()),
@@ -312,7 +315,7 @@ fn regression_mysql_mixed_case_numeric_collision_falls_back_untyped_and_binder_c
     };
     let harness = TokenizerHarness::synthetic_byte_bpe(&[], b"<eos>").unwrap();
     let verifier = GrammarVerifier::new(harness.clone(), GrammarUnderTest::Lark(lark)).unwrap();
-    let sql = "UPDATE t_txt SET val = 'hello';";
+    let sql = "UPDATE t_txt SET val = 'hello' WHERE val = 'old';";
     let part = arb_token_partition_for_bytes(harness, sql.as_bytes().to_vec())
         .new_tree(&mut proptest::test_runner::TestRunner::deterministic())
         .unwrap()
@@ -327,4 +330,205 @@ fn regression_mysql_mixed_case_numeric_collision_falls_back_untyped_and_binder_c
     assert!(bind_sql_for_dialect("UPDATE accounts SET accounts.score = 1.0 WHERE acct_id = 1;", SqlDialectKind::Sqlite, Some(&sq_schemas)).is_err());
     assert!(bind_sql_for_dialect("SELECT acct_id, label FROM accounts UNION SELECT acct_id FROM events;", SqlDialectKind::Sqlite, Some(&sq_schemas)).is_err());
     assert!(bind_sql_for_dialect("WITH c AS (SELECT * FROM accounts) SELECT c.note FROM c;", SqlDialectKind::Sqlite, Some(&sq_schemas)).is_err());
+}
+
+#[test]
+fn self_fk_three_recognizer_congruence_and_non_self_fk_rejection() {
+    let conn = SqlxMultiDbBackend::open_in_memory().expect("open sqlite");
+    conn.execute_raw_setup(
+        "PRAGMA foreign_keys = ON;
+         CREATE TABLE employees (
+             emp_id INTEGER PRIMARY KEY,
+             mgr_id INTEGER REFERENCES employees(emp_id),
+             handle TEXT NOT NULL
+         );
+         INSERT INTO employees VALUES (1, NULL, 'root'), (2, 1, 'leaf');",
+    )
+    .expect("setup self-fk table");
+    let schemas = conn.discover_schemas().expect("discover schemas");
+    assert_eq!(schemas.len(), 1);
+    assert!(schemas[0]
+        .foreign_keys
+        .iter()
+        .any(|fk| fk.parent_table == "employees"));
+
+    let harness = TokenizerHarness::synthetic_byte_bpe(&[b" AS ".to_vec(), b"self_".to_vec()], b"<eos>").unwrap();
+    let self_fk_lark = lark_for(&schemas, Mode::Read);
+    let verifier = GrammarVerifier::new(harness.clone(), GrammarUnderTest::Lark(self_fk_lark)).unwrap();
+
+    let self_join_sql = "SELECT self_a.emp_id, self_b.handle FROM employees AS self_a JOIN employees AS self_b ON self_a.mgr_id = self_b.emp_id ORDER BY self_a.emp_id ASC;";
+    assert!(
+        verifier.verify_string_greedy(self_join_sql).unwrap().is_accepted(),
+        "self-FK table must accept closed `AS self_a` / `AS self_b` self-join"
+    );
+    let bound = bind_sql_for_dialect(self_join_sql, SqlDialectKind::Sqlite, Some(&schemas))
+        .expect("binder must accept self_a / self_b self-join");
+    let BoundSqlStatement::Read(bound_read) = bound else {
+        panic!("expected BoundSqlStatement::Read");
+    };
+    let auth_tables = collect_read_tables_via_sqlite_authorizer(&conn, self_join_sql).unwrap();
+    let bound_tables: BTreeSet<String> = bound_read
+        .referenced_table_strings(SqlDialectKind::Sqlite)
+        .into_iter()
+        .collect();
+    assert_eq!(bound_tables, BTreeSet::from(["employees".to_string()]));
+    assert_eq!(bound_tables, auth_tables);
+    let rows = conn
+        .query_readonly(self_join_sql, SqlQueryBudget::default(), None)
+        .expect("live SQLite must execute self_a / self_b self-join");
+    assert_eq!(rows.rows.len(), 1);
+
+    // Stripping the self-FK closes the `self_a` / `self_b` escape hatch at H = 0:
+    let mut no_fk_schemas = schemas;
+    no_fk_schemas[0].foreign_keys.clear();
+    let no_fk_lark = lark_for(&no_fk_schemas, Mode::Read);
+    let no_fk_verifier = GrammarVerifier::new(harness, GrammarUnderTest::Lark(no_fk_lark)).unwrap();
+    assert!(
+        !no_fk_verifier
+            .verify_string_greedy(self_join_sql)
+            .unwrap()
+            .is_accepted(),
+        "`self_a` / `self_b` must be rejected when no self-referencing FK exists"
+    );
+}
+
+#[test]
+fn ask_and_abstain_grammars_reject_wire_hazards_and_subset_wire_safety() {
+    use portia_core::relay::validate_terminal_prose_wire_safety;
+    use portia_sql::grammar_trie::{
+        compile_epistemic_span_grammar, CatalogDiscovery, DiscoveryPhase, EpistemicPhaseState,
+        EpistemicSqlGrammarCartridge, SessionMutability,
+    };
+
+    let (_conn, schemas) = setup_fixture(SchemaProfile::GuardedMixed);
+    let all_names: Vec<String> = schemas.iter().map(|s| s.table_name.clone()).collect();
+    let cart = EpistemicSqlGrammarCartridge {
+        dialect: SqlDialectKind::Sqlite,
+        all_table_names: &all_names,
+        catalog: CatalogDiscovery::Discovered { probed: &schemas },
+        phase: EpistemicPhaseState {
+            discovery: DiscoveryPhase::DataObserved,
+            ..EpistemicPhaseState::default()
+        },
+        mutability: SessionMutability::ReadWrite,
+        executed_epoch_reads: &[],
+        rejected_epoch_writes: &[],
+    };
+    let harness =
+        TokenizerHarness::synthetic_byte_bpe(&[b"|>" .to_vec(), b"\n</to_user>".to_vec()], b"<eos>")
+            .unwrap();
+
+    let must_reject_by_validator = [
+        "",
+        "   ",
+        "\u{00a0}",
+        "\u{00a0}{a:1}",
+        "{a:1}",
+        "  {a:1}",
+        "\0",
+        "abc\0def",
+        "</to_user>",
+        "<|im_end|>",
+        "a|>b",
+        "a<|b",
+    ];
+    for raw in must_reject_by_validator {
+        assert!(
+            validate_terminal_prose_wire_safety(raw).is_err(),
+            "expected wire validator to reject {raw:?}"
+        );
+    }
+    let must_reject_by_grammar = [
+        "",
+        "   ",
+        "\u{00a0}",
+        "\u{00a0}{a:1}",
+        "{a:1}",
+        "  {a:1}",
+        "\0",
+        "abc\0def",
+        "<tag>",
+        "</to_user>",
+        "<|im_end|>",
+        "a|>b",
+        "a<|b",
+    ];
+
+    for mode in [Mode::Ask, Mode::Abstain] {
+        let GrammarCartridgeSpec::LarkGrammar(lark) =
+            compile_epistemic_span_grammar(&cart, mode).unwrap()
+        else {
+            panic!("expected LarkGrammar for {mode:?}");
+        };
+        let verifier = GrammarVerifier::new(harness.clone(), GrammarUnderTest::Lark(lark)).unwrap();
+        for bad in must_reject_by_grammar {
+            let framed = format!("{bad}\n</to_user>");
+            assert!(
+                !verifier.verify_string_greedy(&framed).unwrap().is_accepted(),
+                "{mode:?} grammar accepted wire-unsafe payload {bad:?}"
+            );
+        }
+        for good in [
+            "Which account should I update?",
+            "Line 1.\nLine 2 {inline braces after prose ok}.",
+            "  Indented prose is safe.",
+        ] {
+            validate_terminal_prose_wire_safety(good).unwrap();
+            let framed = format!("{good}\n</to_user>");
+            assert!(
+                verifier.verify_string_greedy(&framed).unwrap().is_accepted(),
+                "{mode:?} grammar rejected safe prose {good:?}"
+            );
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    #[test]
+    fn prop_ask_and_abstain_grammars_subset_validate_terminal_prose_wire_safety(
+        raw in "([ \\t\\u{00a0}\\x00<>|{}a-zA-Z0-9_.?\\n]{0,80})",
+    ) {
+        use portia_core::relay::validate_terminal_prose_wire_safety;
+        use portia_sql::grammar_trie::{
+            compile_epistemic_span_grammar, CatalogDiscovery, DiscoveryPhase, EpistemicPhaseState,
+            EpistemicSqlGrammarCartridge, SessionMutability,
+        };
+
+        let schemas = vec![TableSchema::new(
+            "t",
+            vec![ColumnSchema::new("id", CanonicalSqlType::Integer, ColumnConstraint::PrimaryKey)],
+        )];
+        let names = vec!["t".to_string()];
+        let cart = EpistemicSqlGrammarCartridge {
+            dialect: SqlDialectKind::Sqlite,
+            all_table_names: &names,
+            catalog: CatalogDiscovery::Discovered { probed: &schemas },
+            phase: EpistemicPhaseState {
+                discovery: DiscoveryPhase::DataObserved,
+                ..EpistemicPhaseState::default()
+            },
+            mutability: SessionMutability::ReadWrite,
+            executed_epoch_reads: &[],
+            rejected_epoch_writes: &[],
+        };
+        let harness = TokenizerHarness::synthetic_byte_bpe(&[], b"<eos>").unwrap();
+
+        for mode in [Mode::Ask, Mode::Abstain] {
+            let GrammarCartridgeSpec::LarkGrammar(lark) =
+                compile_epistemic_span_grammar(&cart, mode).unwrap()
+            else {
+                panic!("expected LarkGrammar for {mode:?}");
+            };
+            let verifier = GrammarVerifier::new(harness.clone(), GrammarUnderTest::Lark(lark)).unwrap();
+            let framed = format!("{raw}\n</to_user>");
+            if verifier.verify_string_greedy(&framed).unwrap().is_accepted() {
+                prop_assert!(
+                    validate_terminal_prose_wire_safety(&raw).is_ok(),
+                    "{mode:?} grammar accepted payload rejected by validate_terminal_prose_wire_safety: {raw:?}"
+                );
+            }
+        }
+    }
 }

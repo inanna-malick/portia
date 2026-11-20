@@ -6,46 +6,30 @@
 
 start		: ( select_stmt | update_stmt | insert_stmt | delete_stmt ) ";"?
 
-select_stmt	: with_clause select_core_cte ( compound_operator select_core_cte )* ( K_ORDER K_BY ordering_term ( "," ordering_term )* )? ( K_LIMIT NUMERIC_LITERAL ( K_OFFSET NUMERIC_LITERAL )? )?
-                | select_core ( compound_operator select_core )* ( K_ORDER K_BY ordering_term ( "," ordering_term )* )? ( K_LIMIT NUMERIC_LITERAL ( K_OFFSET NUMERIC_LITERAL )? )?
+select_stmt	: select_core ( compound_operator select_core ){0,1} ( K_ORDER K_BY ordering_term ( "," ordering_term )* )? ( K_LIMIT NUMERIC_LITERAL ( K_OFFSET NUMERIC_LITERAL )? )?
 
-select_core	: K_SELECT ( K_DISTINCT | K_ALL )? result_column ( "," result_column )* K_FROM join_clause ( K_WHERE expr )? ( K_GROUP K_BY expr ( "," expr )* ( K_HAVING having_expr )? )?
+select_core	: K_SELECT ( K_DISTINCT | K_ALL )? result_column ( "," result_column )* K_FROM join_clause ( K_WHERE expr )? ( K_GROUP K_BY proj_expr ( "," proj_expr )* ( K_HAVING having_expr )? )?
 
-select_core_cte	: K_SELECT ( K_DISTINCT | K_ALL )? result_column ( "," result_column )* K_FROM join_clause_cte ( K_WHERE expr )? ( K_GROUP K_BY expr ( "," expr )* ( K_HAVING having_expr )? )?
-
-compound_operator : K_UNION K_ALL? | K_INTERSECT | K_EXCEPT
+compound_operator : COMPOUND_OP
 
 insert_stmt	: K_INSERT K_INTO table_name ( "(" column_name ( "," column_name )* ")" )? K_VALUES "(" insert_any_val ( "," insert_any_val )* ")" ( "," "(" insert_any_val ( "," insert_any_val )* ")" )*
-insert_func_call : ( "ROUND"i | "COALESCE"i | "NULLIF"i | "IFNULL"i | "ABS"i | "LENGTH"i | "LOWER"i | "UPPER"i | "SIGN"i | "TRIM"i | "LTRIM"i | "RTRIM"i | "SUBSTR"i | "SUBSTRING"i | "REPLACE"i ) "(" insert_any_val ( "," insert_any_val )* ")"
-insert_num_atom	: non_str_literal | insert_func_call | "(" insert_num_val ")" | K_CAST "(" insert_any_val K_AS type_name ")" | "(" subquery_stmt ")"
+insert_func_call : INSERT_FUNC_OPEN insert_any_val ( "," insert_any_val )* ")"
+insert_num_atom	: non_str_literal | insert_func_call | "(" insert_num_val ")" | CAST_OPEN insert_any_val K_AS type_name ")" | "(" subquery_stmt ")"
 insert_num_val	: ( "-" | "+" )? insert_num_atom ( ( "*" | "/" | "%" | "+" | "-" ) insert_num_atom )*
 insert_any_atom	: STRING_LITERAL | insert_num_atom
 insert_any_val	: ( "-" | "+" )? insert_any_atom ( ( "*" | "/" | "%" | "+" | "-" | "||" ) insert_any_atom )*
 
-update_stmt	: K_UPDATE table_name K_SET update_assign ( "," update_assign )* ( K_WHERE expr )?
+update_stmt	: K_UPDATE table_name K_SET update_assign ( "," update_assign ){0,3} K_WHERE expr
 update_assign	: non_num_column_name "=" expr
 
-delete_stmt	: K_DELETE K_FROM table_name ( K_WHERE expr )?
+delete_stmt	: K_DELETE K_FROM table_name K_WHERE expr
 
-with_clause	: K_WITH K_RECURSIVE? common_table_expression ( "," common_table_expression )*
+having_expr	: expr
 
-common_table_expression : cte_name ( "(" column_name ( "," column_name )* ")" )? K_AS "(" cte_body_stmt ")"
+ordering_term	: expr ( K_ASC | K_DESC )?
 
-cte_body_stmt	: with_clause? select_core_cte ( compound_operator select_core_cte )* ( K_ORDER K_BY ordering_term ( "," ordering_term )* )? ( K_LIMIT NUMERIC_LITERAL ( K_OFFSET NUMERIC_LITERAL )? )?
-
-having_expr	: having_term ( ( K_AND | K_OR ) having_term )*
-having_term	: expr | column_alias ( cmp_op add_expr | IS_PRED | K_NOT? K_BETWEEN add_expr K_AND add_expr )
-
-ordering_term	: ( expr | column_alias ) ( K_ASC | K_DESC )?
-
-// Prefix-disjoint non-literal projection rules banning degenerate bare-literal SELECT 1,
-// SELECT 'ok', SELECT NULL, SELECT TRUE, SELECT -1, SELECT (1), and SELECT 1 + 2.
-result_column	: "*" | ( table_name "." | ALIAS_DOT_PREFIX ) "*" | proj_expr ( K_AS ( IDENTIFIER | QUOTED_IDENT ) )?
+result_column	: "*" | table_name "." "*" | proj_expr ( K_AS ( IDENTIFIER | QUOTED_IDENT ) )?
 proj_expr	: proj_or_expr
-                | proj_lit_lhs ( "*" | "/" | "%" ) arith_atom ( ( "*" | "/" | "%" ) arith_atom )* ( ( "+" | "-" ) arith_mul )* ( "||" concat_lhs )*
-                | proj_lit_lhs ( "+" | "-" ) proj_atom ( ( "*" | "/" | "%" ) arith_atom )* ( ( "+" | "-" ) arith_mul )* ( "||" concat_lhs )*
-                | proj_lit_lhs ( "||" concat_lhs )+
-proj_lit_lhs	: ( "-" | "+" )? literal_value
 proj_or_expr	: proj_and_expr ( K_OR and_expr )*
 proj_and_expr	: proj_not_expr ( K_AND not_expr )*
 proj_not_expr	: K_NOT? proj_cmp_expr
@@ -55,31 +39,28 @@ proj_op_add	: ( "-" | "+" ) proj_atom ( ( "*" | "/" | "%" ) arith_atom )* ( ( "+
                 | proj_atom ( "+" | "-" ) arith_mul ( ( "+" | "-" ) arith_mul )* ( "||" concat_lhs )*
                 | proj_atom ( "||" concat_lhs )+
 proj_gen_add	: proj_op_add | proj_other_atom
-proj_other_atom	: function_call | non_num_col_ref | "(" proj_expr ")" | K_CAST "(" expr K_AS type_name ")" | K_EXISTS "(" subquery_stmt ")" | "(" subquery_stmt ")" | K_CASE expr? ( K_WHEN expr K_THEN expr )+ ( K_ELSE expr )? K_END
+proj_other_atom	: function_call | non_num_col_ref | "(" proj_expr ")" | CAST_OPEN expr K_AS type_name ")" | EXISTS_OPEN exists_subquery_stmt ")" | "(" subquery_stmt ")" | case_expr
 proj_atom	: proj_other_atom
 
-subquery_stmt	: K_SELECT ( K_DISTINCT | K_ALL )? result_column ( "," result_column )* K_FROM join_clause ( K_WHERE subq_expr )? ( K_GROUP K_BY subq_expr ( "," subq_expr )* ( K_HAVING subq_expr )? )? ( K_ORDER K_BY ordering_term ( "," ordering_term )* )? ( K_LIMIT NUMERIC_LITERAL ( K_OFFSET NUMERIC_LITERAL )? )?
+subquery_stmt	: K_SELECT ( K_DISTINCT | K_ALL )? result_column ( "," result_column )* K_FROM join_clause ( K_WHERE subq_expr )? ( K_GROUP K_BY subq_grp ( "," subq_grp )* ( K_HAVING subq_expr )? )? ( K_ORDER K_BY ordering_term ( "," ordering_term )* )? ( K_LIMIT NUMERIC_LITERAL ( K_OFFSET NUMERIC_LITERAL )? )?
+exists_subquery_stmt : K_SELECT ( K_DISTINCT | K_ALL )? ( "1" | result_column ( "," result_column )* ) K_FROM join_clause ( K_WHERE subq_expr )? ( K_GROUP K_BY subq_grp ( "," subq_grp )* ( K_HAVING subq_expr )? )? ( K_ORDER K_BY ordering_term ( "," ordering_term )* )? ( K_LIMIT NUMERIC_LITERAL ( K_OFFSET NUMERIC_LITERAL )? )?
 subq_expr	: subq_and ( K_OR subq_and )*
 subq_and	: K_NOT? subq_cmp ( K_AND K_NOT? subq_cmp )*
-subq_cmp	: subq_add ( cmp_op subq_add | IS_PRED | K_NOT? K_LIKE subq_add | K_NOT? K_BETWEEN subq_add K_AND subq_add | K_NOT? K_IN "(" subq_expr ( "," subq_expr )* ")" )?
+subq_cmp	: subq_add ( cmp_op subq_add | IS_PRED | LIKE_OP subq_add | BETWEEN_OP subq_add K_AND subq_add | IN_OP "(" subq_expr ( "," subq_expr )* ")" )?
 subq_add	: ( "-" | "+" )? subq_atom ( ( "*" | "/" | "%" | "+" | "-" | "||" ) subq_atom )*
-subq_atom	: literal_value | function_call | col_ref | "(" subq_expr ")" | K_CAST "(" subq_expr K_AS type_name ")"
+subq_flat_atom	: literal_value | function_call | col_ref | CAST_OPEN subq_expr K_AS type_name ")"
+subq_flat_cmp	: subq_flat_atom ( ( "*" | "/" | "%" | "+" | "-" | "||" ) subq_flat_atom )* ( cmp_op subq_flat_atom | IS_PRED )?
+subq_flat_expr	: K_NOT? subq_flat_cmp ( ( K_AND | K_OR ) K_NOT? subq_flat_cmp )*
+subq_atom	: literal_value | function_call | col_ref | "(" subq_flat_expr ")" | CAST_OPEN subq_expr K_AS type_name ")"
+subq_grp	: col_ref | function_call | CAST_OPEN subq_expr K_AS type_name ")" | "(" subq_grp ")"
 
-table_or_subquery : table_name ( K_AS? IDENTIFIER | K_AS QUOTED_IDENT )?
-                  | "(" join_clause ")" ( K_AS? IDENTIFIER | K_AS QUOTED_IDENT )?
-                  | "(" subquery_stmt ")" ( K_AS? IDENTIFIER | K_AS QUOTED_IDENT )?
-
-table_or_subquery_cte : qual_name ( K_AS? IDENTIFIER | K_AS QUOTED_IDENT )?
-                      | "(" join_clause_cte ")" ( K_AS? IDENTIFIER | K_AS QUOTED_IDENT )?
-                      | "(" subquery_stmt ")" ( K_AS? IDENTIFIER | K_AS QUOTED_IDENT )?
+table_or_subquery : table_name
 
 join_clause	: table_or_subquery ( join_operator table_or_subquery join_constraint )*
 
-join_clause_cte	: table_or_subquery_cte ( join_operator table_or_subquery_cte join_constraint )*
+join_operator	: JOIN_OP
 
-join_operator	: "," | K_NATURAL? ( ( K_LEFT | K_RIGHT ) K_OUTER? | K_INNER | K_CROSS )? K_JOIN
-
-join_constraint	: ( K_ON expr | K_USING "(" column_name ( "," column_name )* ")" )?
+join_constraint	: K_ON expr | K_USING "(" column_name ( "," column_name )* ")"
 
 expr : or_expr
 or_expr : and_expr ( K_OR and_expr )*
@@ -90,17 +71,18 @@ non_str_or : non_str_and ( K_OR and_expr )*
 non_str_and : non_str_not ( K_AND not_expr )*
 non_str_not : K_NOT cmp_expr | non_str_cmp
 cmp_op : "=" | "!=" | "<>" | "<" | "<=" | ">" | ">="
-gen_cmp_tail : cmp_op add_expr | IS_PRED | K_NOT? K_LIKE add_expr ( K_ESCAPE add_expr )? | K_NOT? K_BETWEEN add_expr K_AND add_expr | K_NOT? K_IN "(" ( subquery_stmt | expr ( "," expr )* ) ")"
-num_cmp_tail : cmp_op non_str_add | IS_PRED | K_NOT? K_BETWEEN non_str_add K_AND non_str_add | K_NOT? K_IN "(" ( subquery_stmt | non_str_expr ( "," non_str_expr )* ) ")"
-str_cmp_tail : cmp_op non_num_add | IS_PRED | K_NOT? K_LIKE add_expr ( K_ESCAPE add_expr )? | K_NOT? K_BETWEEN non_num_add K_AND non_num_add | K_NOT? K_IN "(" ( subquery_stmt | expr ( "," expr )* ) ")"
+gen_cmp_tail : cmp_op add_expr | IS_PRED | LIKE_OP add_expr ( K_ESCAPE add_expr )? | BETWEEN_OP add_expr K_AND add_expr | IN_OP "(" ( subquery_stmt | expr ( "," expr )* ) ")"
+num_cmp_tail : cmp_op non_str_add | IS_PRED | BETWEEN_OP non_str_add K_AND non_str_add | IN_OP "(" ( subquery_stmt | non_str_expr ( "," non_str_expr )* ) ")"
+str_cmp_tail : cmp_op non_num_add | IS_PRED | LIKE_OP add_expr ( K_ESCAPE add_expr )? | BETWEEN_OP non_num_add K_AND non_num_add | IN_OP "(" ( subquery_stmt | expr ( "," expr )* ) ")"
 cmp_expr : str_val_expr str_cmp_tail? | gen_non_str gen_cmp_tail?
 non_str_cmp : gen_non_str gen_cmp_tail?
 arith_op_expr : ( "-" | "+" ) arith_atom ( ( "*" | "/" | "%" ) arith_atom )* ( ( "+" | "-" ) arith_mul )*
               | arith_atom ( "*" | "/" | "%" ) arith_atom ( ( "*" | "/" | "%" ) arith_atom )* ( ( "+" | "-" ) arith_mul )*
               | arith_atom ( "+" | "-" ) arith_mul ( ( "+" | "-" ) arith_mul )*
 arith_mul : arith_atom ( ( "*" | "/" | "%" ) arith_atom )*
-arith_atom : non_str_literal | function_call | col_ref | "(" expr ")" | K_CAST "(" expr K_AS type_name ")" | K_EXISTS "(" subquery_stmt ")" | "(" subquery_stmt ")" | K_CASE expr? ( K_WHEN expr K_THEN expr )+ ( K_ELSE expr )? K_END
-other_atom : non_str_literal | function_call | non_num_col_ref | "(" expr ")" | K_CAST "(" expr K_AS type_name ")" | K_EXISTS "(" subquery_stmt ")" | "(" subquery_stmt ")" | K_CASE expr? ( K_WHEN expr K_THEN expr )+ ( K_ELSE expr )? K_END
+case_expr : K_CASE ( WHEN_HEAD expr K_THEN expr | expr K_WHEN expr K_THEN expr ) ( K_WHEN expr K_THEN expr )* ( K_ELSE expr )? K_END
+arith_atom : non_str_literal | function_call | col_ref | "(" expr ")" | CAST_OPEN expr K_AS type_name ")" | EXISTS_OPEN exists_subquery_stmt ")" | "(" subquery_stmt ")" | case_expr
+other_atom : non_str_literal | function_call | non_num_col_ref | "(" expr ")" | CAST_OPEN expr K_AS type_name ")" | EXISTS_OPEN exists_subquery_stmt ")" | "(" subquery_stmt ")" | case_expr
 gen_non_str : arith_op_expr | other_atom
 concat_lhs : arith_op_expr | atom_expr
 concat_expr : concat_lhs ( "||" concat_lhs )+
@@ -112,21 +94,21 @@ atom_expr : literal_value
           | function_call
           | col_ref
           | "(" expr ")"
-          | K_CAST "(" expr K_AS type_name ")"
-          | K_EXISTS "(" subquery_stmt ")"
+          | CAST_OPEN expr K_AS type_name ")"
+          | EXISTS_OPEN exists_subquery_stmt ")"
           | "(" subquery_stmt ")"
-          | K_CASE expr? ( K_WHEN expr K_THEN expr )+ ( K_ELSE expr )? K_END
+          | case_expr
 col_ref : non_num_col_ref
-non_num_col_ref : ( table_name "." | ALIAS_DOT_PREFIX )? non_num_column_name
+non_num_col_ref : ( table_name "." )? non_num_column_name
 
-function_call	: "COUNT"i "(" ( "*" | K_DISTINCT? expr ) ")"
-                | ( "SUM"i | "AVG"i | "MIN"i | "MAX"i ) "(" K_DISTINCT? expr ")"
-                | ( "ABS"i | "LENGTH"i | "LOWER"i | "UPPER"i | "SIGN"i | "TRIM"i | "LTRIM"i | "RTRIM"i ) "(" expr ")"
-                | "ROUND"i "(" expr ( "," expr )? ")"
-                | "NULLIF"i "(" expr "," expr ")"
-                | ( "SUBSTR"i | "SUBSTRING"i ) "(" expr "," expr ( "," expr )? ")"
-                | "REPLACE"i "(" expr "," expr "," expr ")"
-                | "COALESCE"i "(" expr ( "," expr )+ ")"
+function_call	: COUNT_OPEN ( "*" | K_DISTINCT? expr ) ")"
+                | AGG_OPEN K_DISTINCT? expr ")"
+                | FUNC1_OPEN expr ")"
+                | ROUND_OPEN expr ( "," expr )? ")"
+                | NULLIF_OPEN expr "," expr ")"
+                | SUBSTR_OPEN expr "," expr ( "," expr )? ")"
+                | REPLACE_OPEN expr "," expr "," expr ")"
+                | COALESCE_OPEN expr ( "," expr )+ ")"
 
 type_name	: CAST_TYPE
 
@@ -136,74 +118,85 @@ literal_value	: STRING_LITERAL | non_str_literal
 table_name	: any_name
 column_name	: any_name
 non_num_column_name : column_name
-qual_name	: table_name | IDENTIFIER
-cte_name	: IDENTIFIER | QUOTED_IDENT
-table_alias	: IDENTIFIER | QUOTED_IDENT
-column_alias	: IDENTIFIER | QUOTED_IDENT
 any_name	: IDENTIFIER | QUOTED_IDENT
 
-// Pruned portable ANSI SQL DML keyword terminals (55 keywords; 0 DDL/SQLite-only keywords)
-K_ALL			: "ALL"i
-K_AND			: "AND"i
-K_AS			: "AS"i
-K_ASC			: "ASC"i
-K_BETWEEN		: "BETWEEN"i
-K_BY			: "BY"i
-K_CASE			: "CASE"i
+COUNT_OPEN		: /(?-u:(?:count|COUNT))\(/
+AGG_OPEN		: /(?-u:(?:sum|SUM|avg|AVG|min|MIN|max|MAX))\(/
+FUNC1_OPEN		: /(?-u:(?:abs|ABS|length|LENGTH|lower|LOWER|upper|UPPER|sign|SIGN|trim|TRIM|ltrim|LTRIM|rtrim|RTRIM))\(/
+ROUND_OPEN		: /(?-u:(?:round|ROUND))\(/
+NULLIF_OPEN		: /(?-u:(?:nullif|NULLIF))\(/
+SUBSTR_OPEN		: /(?-u:(?:substr|SUBSTR|substring|SUBSTRING))\(/
+REPLACE_OPEN		: /(?-u:(?:replace|REPLACE))\(/
+COALESCE_OPEN		: /(?-u:(?:coalesce|COALESCE))\(/
+INSERT_FUNC_OPEN	: /(?-u:(?:round|ROUND|coalesce|COALESCE|nullif|NULLIF|abs|ABS|length|LENGTH|lower|LOWER|upper|UPPER|sign|SIGN|trim|TRIM|ltrim|LTRIM|rtrim|RTRIM|substr|SUBSTR|substring|SUBSTRING|replace|REPLACE))\(/
+CAST_OPEN		: /(?-u:(?:cast|CAST))\(/
+EXISTS_OPEN		: /(?-u:(?:exists|EXISTS))(?: |\n)?\(/
+
+// Pruned portable ANSI SQL DML keyword terminals (52 keywords; 0 DDL/SQLite-only keywords)
+K_ALL			: /(?i:ALL)[ \n]+/
+K_AND			: /[ \n]+(?i:AND)[ \n]+/
+K_AS			: /[ \n]+(?i:AS)[ \n]+/
+K_ASC			: /[ \n]+(?i:ASC)/
+BETWEEN_OP		: /[ \n]+(?i:(?:NOT[ \n]+)?BETWEEN)[ \n]+/
+K_BETWEEN		: /[ \n]+(?i:BETWEEN)[ \n]+/
+K_BY			: /(?i:BY)[ \n]+/
+K_CASE			: /(?i:CASE)[ \n]+/
 K_CAST			: "CAST"i
-K_CROSS			: "CROSS"i
+K_CROSS			: /(?i:CROSS)[ \n]+/
 K_CURRENT_DATE		: "CURRENT_DATE"i
 K_CURRENT_TIME		: "CURRENT_TIME"i
 K_CURRENT_TIMESTAMP	: "CURRENT_TIMESTAMP"i
 K_DELETE		: "DELETE"i
-K_DESC			: "DESC"i
-K_DISTINCT		: "DISTINCT"i
-K_ELSE			: "ELSE"i
-K_END			: "END"i
-K_ESCAPE		: "ESCAPE"i
+K_DESC			: /[ \n]+(?i:DESC)/
+K_DISTINCT		: /(?i:DISTINCT)[ \n]+/
+K_ELSE			: /[ \n]+(?i:ELSE)[ \n]+/
+K_END			: /[ \n]+(?i:END)/
+K_ESCAPE		: /[ \n]+(?i:ESCAPE)[ \n]+/
 K_EXCEPT		: "EXCEPT"i
 K_EXISTS		: "EXISTS"i
 K_FALSE			: "FALSE"i
-K_FROM			: "FROM"i
-K_GROUP			: "GROUP"i
-K_HAVING		: "HAVING"i
-K_IN			: "IN"i
-K_INNER			: "INNER"i
+K_FROM			: /[ \n]+(?-u:(?:from|FROM))[ \n]+/
+K_GROUP			: /[ \n]+(?-u:(?:group|GROUP))[ \n]+/
+K_HAVING		: /[ \n]+(?-u:(?:having|HAVING))[ \n]+/
+IN_OP			: /[ \n]+(?i:(?:NOT[ \n]+)?IN)/
+K_IN			: /[ \n]+(?i:IN)/
+K_INNER			: /(?i:INNER)[ \n]+/
 K_INSERT		: "INSERT"i
 K_INTERSECT		: "INTERSECT"i
-K_INTO			: "INTO"i
-IS_PRED			: /(?i:IS[ \t\r\n]+(?:NOT[ \t\r\n]+)?(?:NULL|TRUE|FALSE))/
-K_JOIN			: "JOIN"i
-K_LEFT			: "LEFT"i
-K_LIKE			: "LIKE"i
-K_LIMIT			: "LIMIT"i
-K_NATURAL		: "NATURAL"i
-K_NOT			: "NOT"i
+K_INTO			: /[ \n]+(?i:INTO)[ \n]+/
+IS_PRED			: /[ \n]+(?i:IS[ \t\r\n]+(?:NOT[ \t\r\n]+)?(?:NULL|TRUE|FALSE))/
+JOIN_OP			: /[ \n]+(?-u:(?:(?:(?:LEFT|RIGHT)(?:[ \n]+OUTER)?[ \n]+|INNER[ \n]+)?JOIN|(?:(?:left|right)(?:[ \n]+outer)?[ \n]+|inner[ \n]+)?join))[ \n]+/
+K_JOIN			: /(?i:JOIN)[ \n]+/
+K_LEFT			: /(?i:LEFT)[ \n]+/
+LIKE_OP			: /[ \n]+(?i:(?:NOT[ \n]+)?LIKE)[ \n]+/
+K_LIKE			: /[ \n]+(?i:LIKE)[ \n]+/
+K_LIMIT			: /[ \n]+(?-u:(?:limit|LIMIT))[ \n]+/
+K_NATURAL		: /(?i:NATURAL)[ \n]+/
+K_NOT			: /(?i:NOT)[ \n]+/
 K_NULL			: "NULL"i
-K_OFFSET		: "OFFSET"i
-K_ON			: "ON"i
-K_OR			: "OR"i
-K_ORDER			: "ORDER"i
-K_OUTER			: "OUTER"i
-K_RECURSIVE		: "RECURSIVE"i
-K_RIGHT			: "RIGHT"i
-K_SELECT		: "SELECT"i
-K_SET			: "SET"i
-K_THEN			: "THEN"i
+K_OFFSET		: /[ \n]+(?-u:(?:offset|OFFSET))[ \n]+/
+K_ON			: /[ \n]+(?-u:(?:on|ON))[ \n]+/
+K_OR			: /[ \n]+(?i:OR)[ \n]+/
+K_ORDER			: /[ \n]+(?-u:(?:order|ORDER))[ \n]+/
+K_OUTER			: /(?i:OUTER)[ \n]+/
+K_RIGHT			: /(?i:RIGHT)[ \n]+/
+K_SELECT		: /(?-u:(?:select|SELECT))[ \n]+/
+K_SET			: /[ \n]+(?-u:(?:set|SET))[ \n]+/
+K_THEN			: /[ \n]+(?i:THEN)[ \n]+/
 K_TRUE			: "TRUE"i
 K_UNION			: "UNION"i
-K_UPDATE		: "UPDATE"i
-K_USING			: "USING"i
-K_VALUES		: "VALUES"i
-K_WHEN			: "WHEN"i
-K_WHERE			: "WHERE"i
-K_WITH			: "WITH"i
+K_UPDATE		: /(?-u:(?:update|UPDATE))[ \n]+/
+K_USING			: /[ \n]+(?-u:(?:using|USING))/
+K_VALUES		: /[ \n]+(?i:VALUES)/
+WHEN_HEAD		: /(?i:WHEN)[ \n]+/
+K_WHEN			: /[ \n]+(?i:WHEN)[ \n]+/
+K_WHERE			: /[ \n]+(?-u:(?:where|WHERE))[ \n]+/
 
 CAST_TYPE		: /(?i-u:(?:BIGINT|BLOB|BOOLEAN|CHAR(?:\([0-9]+\))?|DATE|DATETIME|DECIMAL(?:\([0-9]+(?:,[ \t]*[0-9]+)?\))?|DOUBLE(?:[ \t]+PRECISION)?|FLOAT|INT|INTEGER|JSON|NUMERIC(?:\([0-9]+(?:,[ \t]*[0-9]+)?\))?|REAL|SIGNED|SMALLINT|TEXT|TIME|TIMESTAMP|UNSIGNED|VARCHAR(?:\([0-9]+\))?))/
-ALIAS_DOT_PREFIX	: /[a-zA-Z_][a-zA-Z0-9_]{0,23}\./ & ~/(?i:(?:abort|action|add|after|all|alter|always|analyze|and|as|asc|attach|autoincrement|before|begin|between|both|by|cascade|case|cast|check|collate|column|commit|conflict|constraint|create|cross|current|current_date|current_time|current_timestamp|current_user|database|default|deferrable|deferred|delete|dense_rank|desc|describe|detach|distinct|div|do|drop|each|else|end|escape|except|exclude|exclusive|exists|explain|fail|false|fetch|filter|first|following|for|foreign|from|full|generated|glob|grant|group|groups|having|if|ignore|immediate|in|index|indexed|initially|inner|insert|instead|intersect|interval|into|is|isnull|join|key|lag|last|lead|leading|left|like|limit|localtime|localtimestamp|match|materialized|mod|natural|no|not|nothing|notnull|null|nulls|of|offset|on|only|or|order|others|outer|over|partition|placing|plan|pragma|preceding|primary|query|raise|range|rank|recursive|references|regexp|reindex|release|rename|replace|restrict|returning|revoke|right|rlike|rollback|row|row_number|rows|savepoint|select|session_user|set|show|some|symmetric|table|temp|temporary|then|ties|to|trailing|transaction|trigger|true|unbounded|union|unique|unlock|update|user|using|vacuum|values|variadic|view|virtual|when|where|window|with|within|without|xor))\./ & ~/(?i:(?:crossjoin|except|from|groupby|having|innerjoin|intersect|into|leftjoin|limit|offset|orderby|rightjoin|select|union|values|where))[a-zA-Z0-9_]*\./
-IDENTIFIER		: /[a-zA-Z_][a-zA-Z0-9_]*/ & ~/(?i:(?:abort|action|add|after|all|alter|always|analyze|and|as|asc|attach|autoincrement|before|begin|between|both|by|cascade|case|cast|check|collate|column|columns|commit|conflict|constraint|create|cross|current|current_date|current_time|current_timestamp|current_user|database|default|deferrable|deferred|delete|dense_rank|desc|describe|detach|distinct|div|do|drop|each|else|end|escape|except|exclude|exclusive|exists|explain|fail|false|fetch|filter|first|following|for|foreign|from|full|generated|glob|grant|group|groups|having|if|ignore|immediate|in|index|indexed|initially|inner|insert|instead|intersect|interval|into|is|isnull|join|key|lag|last|lead|leading|left|like|limit|localtime|localtimestamp|match|materialized|mod|natural|no|not|nothing|notnull|null|nulls|of|offset|on|only|or|order|others|outer|over|partition|placing|plan|pragma|preceding|primary|query|raise|range|rank|recursive|references|regexp|reindex|release|rename|replace|restrict|returning|revoke|right|rlike|rollback|row|row_number|rows|savepoint|select|session_user|set|show|some|symmetric|table|tables|temp|temporary|then|ties|to|trailing|transaction|trigger|true|unbounded|union|unique|unlock|update|user|using|vacuum|values|variadic|view|virtual|when|where|window|with|within|without|xor))/
+IDENTIFIER		: /[a-zA-Z_][a-zA-Z0-9_]{0,63}/ & ~/(?i:(?:abort|action|add|after|all|alter|always|analyze|and|as|asc|attach|autoincrement|before|begin|between|both|by|cascade|case|cast|check|collate|column|columns|commit|conflict|constraint|create|cross|crossjoin|current|current_date|current_time|current_timestamp|current_user|database|default|deferrable|deferred|delete|delet|dense_rank|desc|describe|detach|distinct|div|do|drop|each|else|end|escape|except|exclude|exclusive|exists|explain|fail|false|fetch|filter|first|following|for|foreign|from|full|generated|glob|grant|group|groupby|groups|having|if|ignore|immediate|in|index|indexed|initially|inner|innerjoin|insert|inser|instead|intersect|interval|into|is|isnull|join|key|lag|last|lead|leading|left|leftjoin|like|limit|localtime|localtimestamp|match|materialized|mod|natural|naturaljoin|no|not|nothing|notnull|null|nulls|of|offset|on|only|or|order|orderby|others|outer|over|partition|placing|plan|pragma|preceding|primary|query|raise|range|rank|recursive|references|regexp|reindex|release|rename|replace|restrict|returning|revoke|right|rightjoin|rlike|rollback|row|row_number|rows|savepoint|select|selec|session_user|set|show|some|symmetric|table|tables|temp|temporary|then|ties|to|trailing|transaction|trigger|true|unbounded|union|unique|unlock|update|updat|user|using|vacuum|values|variadic|view|virtual|when|where|window|with|within|without|xor))/
+COMPOUND_OP		: /[ \n]+(?-u:(?:UNION(?:[ \n]+ALL)?|union(?:[ \n]+all)?|INTERSECT|intersect|EXCEPT|except))[ \n]+/
 QUOTED_IDENT		: /"(?:[^"\r\n]|"")+"/
-NUMERIC_LITERAL		: /([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][-+]?[0-9]+)?/
+NUMERIC_LITERAL		: /([0-9]{1,18}(\.[0-9]{0,12})?|\.[0-9]{1,12})([eE][-+]?[0-9]{1,4})?/
 STRING_LITERAL		: /'(?:[^'\r\n]|'')*'/
 
 %ignore /[ \n]+/

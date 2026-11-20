@@ -69,10 +69,26 @@ impl LiveSqlSessionDriver {
         let (clarification, status, outcome) = match reply {
             SessionInterruptReply::YieldTerminalAsk => return DriverObservation::ok_terminal(
                 event_id, Mode::Ask, self.db_version, self.table_versions.clone(), None, self.task.write_confirm).with_chat_continuation(true),
-            SessionInterruptReply::ClarifyAnswer(text) if !text.trim().is_empty() =>
-                (text.clone(), "CLARIFIED", AskUserReply::Clarification { clarification: text }),
-            SessionInterruptReply::PrematureAskNudge(text) if !text.trim().is_empty() =>
-                (text.clone(), "NUDGED", AskUserReply::PrematureNudge { message: text }),
+            SessionInterruptReply::ClarifyAnswer(text) if !text.trim().is_empty() => {
+                self.task.ask_clarified_in_task = true;
+                self.task.unchanged_repeat_read_at_version = None;
+                (
+                    text.clone(),
+                    "CLARIFIED",
+                    AskUserReply::Clarification {
+                        clarification: text,
+                    },
+                )
+            }
+            SessionInterruptReply::PrematureAskNudge(text) if !text.trim().is_empty() => {
+                self.task.ask_nudged_since_last_db_step = true;
+                self.task.unchanged_repeat_read_at_version = None;
+                (
+                    text.clone(),
+                    "NUDGED",
+                    AskUserReply::PrematureNudge { message: text },
+                )
+            }
             SessionInterruptReply::ClarifyAnswer(_)
             | SessionInterruptReply::PrematureAskNudge(_)
             | SessionInterruptReply::ApproveWrite

@@ -221,9 +221,10 @@ fn llguidance_batch_fuzzer_validates_24_diverse_keyword_50_table_and_prose_gramm
         vec![
             "SELECT record_id, \"order\", \"select\", \"key\", field_t49_c14 FROM domain_table_49 WHERE field_t49_c10 >= 42 ORDER BY \"order\" DESC LIMIT 10;\n</sql>".into(),
             "SELECT \"Accounts_Ledger_2\".record_id, \"group\".field_t01_c05 FROM \"Accounts_Ledger_2\" JOIN \"group\" ON \"Accounts_Ledger_2\".record_id = \"group\".record_id;\n</sql>".into(),
-            "SELECT a.record_id FROM domain_table_49 a;\n</sql>".into(),
+            "SELECT domain_table_49.record_id FROM domain_table_49;\n</sql>".into(),
         ],
         vec![
+            "SELECT a.record_id FROM domain_table_49 a;\n</sql>".into(),
             "SELECT order FROM domain_table_49;\n</sql>".into(),
             "SELECT `order` FROM domain_table_49;\n</sql>".into(),
             "SELECT a.missing_col FROM domain_table_49 a;\n</sql>".into(),
@@ -257,11 +258,29 @@ fn llguidance_batch_fuzzer_validates_24_diverse_keyword_50_table_and_prose_gramm
     else {
         panic!("expected Ask LarkGrammar");
     };
+    let ask_valid = vec![
+        "Which account slug would you like to inspect?\n</to_user>".to_string(),
+        "Please clarify {which} account applies.\n</to_user>".to_string(),
+    ];
+    for text in &ask_valid {
+        let body = text.strip_suffix("\n</to_user>").unwrap();
+        portia_core::relay::validate_terminal_prose_wire_safety(body).unwrap();
+        TypedTurnAction::parse_for_mode(Mode::Ask, body).unwrap();
+    }
     verify_lark_suite(
         "ask_chitchat_prose",
         ask_lark,
-        vec!["Which account slug would you like to inspect?\n</to_user>".into()],
-        vec!["inject <xml> tag\n</to_user>".into()],
+        ask_valid,
+        vec![
+            "\n</to_user>".into(),
+            "   \n</to_user>".into(),
+            "\u{00a0}\n</to_user>".into(),
+            "{a:1}\n</to_user>".into(),
+            "\0\n</to_user>".into(),
+            "<tag>\n</to_user>".into(),
+            "a|>b\n</to_user>".into(),
+            "inject <xml> tag\n</to_user>".into(),
+        ],
     );
     verified_suites += 1;
 
@@ -290,14 +309,22 @@ fn llguidance_batch_fuzzer_validates_24_diverse_keyword_50_table_and_prose_gramm
             format!("{}\n</to_user>", "x".repeat(400)),
         ];
         for text in &valid_inputs {
-            TypedTurnAction::parse_for_mode(mode, text.strip_suffix("\n</to_user>").unwrap())
-                .unwrap();
+            let body = text.strip_suffix("\n</to_user>").unwrap();
+            portia_core::relay::validate_terminal_prose_wire_safety(body).unwrap();
+            TypedTurnAction::parse_for_mode(mode, body).unwrap();
         }
         verify_lark_suite(
             format!("{}_bounded_prose", mode.as_str()),
             lark,
             valid_inputs,
             vec![
+                "\n</to_user>".into(),
+                "   \n</to_user>".into(),
+                "\u{00a0}\n</to_user>".into(),
+                "{a:1}\n</to_user>".into(),
+                "\0\n</to_user>".into(),
+                "<tag>\n</to_user>".into(),
+                "a|>b\n</to_user>".into(),
                 "bad </to_user> inline <tag>\n</to_user>".into(),
                 "{\"summary\":\"A valid JSON object is not terminal prose.\"}\n</to_user>".into(),
                 "  {\"reason\":\"No rows.\"}\n</to_user>".into(),

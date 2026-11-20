@@ -241,11 +241,33 @@ fn repeated_read_reports_prior_count_and_remaining_relations_until_the_epoch_cha
     assert_eq!(first["rows"], json!([{"id": 1, "capacity": 12}]));
     assert!(first.get("already_observed_unchanged").is_none());
     let repeat = wire(&driver.execute_turn(Mode::Read, select, |_| unreachable!()));
-    assert_eq!(repeat["rows"], json!([]));
+    assert_eq!(repeat["rows"], json!([{"id": 1, "capacity": 12}]));
     assert_eq!(repeat["already_observed_unchanged"], true);
     assert_eq!(repeat["row_count"], 1);
     assert_eq!(repeat["prior_row_count"], 1);
+    assert!(repeat.get("rows_truncated").is_none());
     assert_eq!(repeat["unread_probed_tables"], json!(["crews"]));
+
+    // A no-op UPDATE that leaves cell values (and `db_version`) unchanged still places `sites`
+    // in `pending_verification_tables`, so the post-write `Verification` read MUST preserve
+    // actual `rows` and omit `already_observed_unchanged`:
+    let noop_write = driver.execute_turn(
+        Mode::Write,
+        "UPDATE sites SET capacity = 12 WHERE id = 1;",
+        |_| unreachable!(),
+    );
+    assert!(noop_write.ok && noop_write.db_version == 0, "{noop_write:?}");
+    assert!(driver.task_epistemic_phase().unverified_committed_write);
+    let noop_verify = driver.execute_turn(Mode::Read, select, |_| unreachable!());
+    assert_eq!(
+        noop_verify.operation,
+        Some(ObservationOperation::SqlRead(ReadPurpose::Verification))
+    );
+    assert!(noop_verify.repeated_read.is_none());
+    let noop_verify_wire = wire(&noop_verify);
+    assert_eq!(noop_verify_wire["purpose"], "verification");
+    assert!(noop_verify_wire.get("already_observed_unchanged").is_none());
+    assert_eq!(noop_verify_wire["rows"], json!([{"id": 1, "capacity": 12}]));
 
     let write = driver.execute_turn(Mode::Write, "UPDATE sites SET capacity = 15 WHERE id = 1;", |_| unreachable!());
     assert!(write.ok, "{write:?}");
@@ -258,4 +280,50 @@ fn repeated_read_reports_prior_count_and_remaining_relations_until_the_epoch_cha
     assert_eq!(wire(&verification)["rows"], json!([{"id": 1, "capacity": 15}]));
     driver.begin_new_task();
     assert_eq!(wire(&driver.execute_turn(Mode::Read, select, |_| unreachable!()))["rows"], json!([{"id": 1, "capacity": 15}]));
+}
+
+#[test]
+fn large_repeated_read_caps_inline_rows_at_sixteen_with_consistent_truncation_metadata() {
+    use crate::session::observation::MAX_REPEATED_READ_INLINE_ROWS;
+    use serde_json::{json, Value};
+
+    fn wire(obs: &DriverObservation) -> Value {
+        let chunk = format_observation_wire_chunk(obs).unwrap();
+        let (_, body) = chunk.split_once("<tool_response>\n").unwrap();
+        serde_json::from_str(body.split_once("\n</tool_response>").unwrap().0).unwrap()
+    }
+
+    let inserts: String = (1..=25)
+        .map(|i| format!("INSERT INTO metrics VALUES({i}, {});", i * 10))
+        .collect();
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(
+        &format!("CREATE TABLE metrics(id INTEGER PRIMARY KEY, val INTEGER); {inserts}"),
+        1,
+    )
+    .unwrap()
+    .with_yolo(true);
+    driver.mark_all_tables_probed().unwrap();
+
+    let sql = "SELECT id, val FROM metrics ORDER BY id;";
+    let first = wire(&driver.execute_turn(Mode::Read, sql, |_| unreachable!()));
+    assert_eq!(first["row_count"], json!(25));
+    assert_eq!(first["rows"].as_array().unwrap().len(), 25);
+    assert!(first.get("already_observed_unchanged").is_none());
+    assert!(first.get("rows_truncated").is_none());
+
+    let second = wire(&driver.execute_turn(Mode::Read, sql, |_| unreachable!()));
+    assert_eq!(second["already_observed_unchanged"], json!(true));
+    assert_eq!(second["prior_row_count"], json!(25));
+    assert_eq!(second["row_count"], json!(25));
+    assert_eq!(second["total_rows_matched"], json!(25));
+    assert_eq!(
+        second["returned_rows"],
+        json!(MAX_REPEATED_READ_INLINE_ROWS)
+    );
+    assert_eq!(second["rows_truncated"], json!(true));
+    assert_eq!(
+        second["rows"].as_array().unwrap().len(),
+        MAX_REPEATED_READ_INLINE_ROWS
+    );
+    assert_eq!(second["rows"][0], json!({"id": 1, "val": 10}));
 }

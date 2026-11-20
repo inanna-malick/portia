@@ -2,6 +2,8 @@
 //! [`NurseryAct`] tiers (`EarlyGame`, `MainGame`, `XHard`) and [`BiasedScaleBand`]s, folding
 //! [`ModifierCard::apply_to_world_spec`] structural mutations directly into world generation.
 
+use std::collections::BTreeSet;
+
 use portia_core::domain::{BiasedScaleBand, CollisionLocus, NeedleDepth};
 use proptest::prelude::*;
 
@@ -10,7 +12,7 @@ use super::archetypes::{arb_schema_archetype, SchemaArchetype};
 use super::modifiers::arb_floor_relics_for_topology;
 use super::{draw_strategy, seeded_test_runner};
 use crate::procedural_sql::lexicon::{
-    domain_count, domain_index_for_archetype, mix64, WorldPartition,
+    domain_count, domain_index_for_archetype, domains_for_archetype, mix64, WorldPartition,
 };
 use crate::procedural_sql::schema::{
     PkStorageKind, ProceduralWorldSpec, QuotingStyle, RelationalTopology,
@@ -368,5 +370,41 @@ pub const fn eval_archetype_base_offsets(act: NurseryAct) -> [usize; 3] {
         NurseryAct::MainGame => [4, 6, 6],
         NurseryAct::XHard(XHardFlavor::CursedEnterprise) => [7, 10, 9],
         NurseryAct::XHard(XHardFlavor::MechanicalDungeon) => [8, 12, 11],
+    }
+}
+
+/// Deterministically permute `HeldOutEval` archetype domain slots under `domain_perm_seed`
+/// (optionally skipping `exclude_domains` for E1 fresh+canary rolling banks) so single-act
+/// `--seed` rolls sample uniformly across all `38` `HeldOutEval` domains while
+/// `build_three_act_eval_portfolio` (sharing one `domain_perm_seed = seed` across all 4 acts)
+/// preserves strict `36/36`-world pairwise disjointness.
+#[must_use]
+pub fn permuted_eval_archetype_slot(
+    archetype: SchemaArchetype,
+    cursor: usize,
+    domain_perm_seed: u64,
+    exclude_domains: &BTreeSet<String>,
+) -> usize {
+    let entries = domains_for_archetype(WorldPartition::HeldOutEval, archetype);
+    let n = entries.len();
+    let arch_salt = match archetype {
+        SchemaArchetype::CanonicalApp => 0xCA40_11CA_u64,
+        SchemaArchetype::NicheSoftwareOps => 0x41C8_E095_u64,
+        SchemaArchetype::WildGuildAndPhysical => 0x711D_601D_u64,
+    };
+    let mut runner = seeded_test_runner(mix64(domain_perm_seed, arch_salt));
+    let order = draw_strategy(&mut runner, Just((0..n).collect::<Vec<_>>()).prop_shuffle());
+    if exclude_domains.is_empty() {
+        return order[cursor % n];
+    }
+    let filtered: Vec<usize> = order
+        .iter()
+        .copied()
+        .filter(|&slot| !exclude_domains.contains(entries[slot].1.domain_slug))
+        .collect();
+    if filtered.is_empty() {
+        order[cursor % n]
+    } else {
+        filtered[cursor % filtered.len()]
     }
 }

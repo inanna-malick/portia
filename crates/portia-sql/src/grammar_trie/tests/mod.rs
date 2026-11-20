@@ -26,6 +26,8 @@ pub(super) fn cart_undiscovered<'a>(
         catalog: CatalogDiscovery::Undiscovered,
         phase: EpistemicPhaseState { discovery: DiscoveryPhase::TaskStart, ..Default::default() },
         mutability: SessionMutability::ReadWrite,
+        executed_epoch_reads: &[],
+        rejected_epoch_writes: &[],
     }
 }
 

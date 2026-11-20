@@ -65,11 +65,12 @@ pub(super) fn synthesize_read_select(
     let (mut prompt_body, mut reference_sql, second_hop_sql, ordered, mut flaws) = match shape {
         ReadSelectShape::JunctionNoActiveLinks | ReadSelectShape::JunctionWeightRollup => {
             let j = world.junction().expect("inhabited junction read");
-            let keys = world.pk.names().iter().map(|c| format!("p.{}",qi(c))).collect::<Vec<_>>().join(", ");
+            let pt_q = qi(&world.primary_table);
             let links = qi(&j.link_table);
             let right = qi(&j.right_table);
-            let on_left = world.pk.qualified_join_on("p", "j");
-            let on_right = format!("j.{} = r.{}", qi(&j.right_fk_col), qi(&j.right_pk_col));
+            let keys = world.pk.names().iter().map(|c| format!("{pt_q}.{}", qi(c))).collect::<Vec<_>>().join(", ");
+            let on_left = world.pk.qualified_join_on(&pt_q, &links);
+            let on_right = format!("{links}.{} = {right}.{}", qi(&j.right_fk_col), qi(&j.right_pk_col));
             let active = qi(&j.right_active_col);
             let (text, query, flaw) = if shape == ReadSelectShape::JunctionNoActiveLinks {
                 let instruction = ["List the keys with no active linked counterpart, smallest keys first.",
@@ -77,8 +78,8 @@ pub(super) fn synthesize_read_select(
                     "有効な関連先が一つもないレコードのキーを昇順で返してください。","Перечислите ключи без активных связанных объектов по возрастанию.",
                     "Liste die Schlüssel ohne aktives Gegenstück aufsteigend auf.","Liste les clés sans aucun correspondant actif, par ordre croissant.",
                     "Tampilkan kunci tanpa pasangan aktif, urutkan dari yang terkecil."][lang.index()];
-                let sql = format!("SELECT {keys} FROM {pt} p WHERE NOT EXISTS (SELECT 1 FROM {links} j JOIN {right} r ON {on_right} WHERE {on_left} AND r.{active} = 1) ORDER BY {keys};");
-                let flaw = format!("SELECT {keys} FROM {pt} p WHERE EXISTS (SELECT 1 FROM {links} j JOIN {right} r ON {on_right} WHERE {on_left} AND r.{active} = 1) ORDER BY {keys};");
+                let sql = format!("SELECT {keys} FROM {pt_q} WHERE NOT EXISTS (SELECT 1 FROM {links} JOIN {right} ON {on_right} WHERE {on_left} AND {right}.{active} = 1) ORDER BY {keys};");
+                let flaw = format!("SELECT {keys} FROM {pt_q} WHERE EXISTS (SELECT 1 FROM {links} JOIN {right} ON {on_right} WHERE {on_left} AND {right}.{active} = 1) ORDER BY {keys};");
                 (instruction,sql,flaw)
             } else {
                 let instruction = ["For each owner linked to an active counterpart, return the owner key and sum of active link weights as total_weight, in key order.",
@@ -87,8 +88,8 @@ pub(super) fn synthesize_read_select(
                     "Gib je Besitzer mit aktiver Zuordnung Schlüssel und Gewichtssumme der aktiven Zuordnungen als total_weight aus, nach Schlüssel sortiert.","Pour chaque propriétaire avec un lien actif, donne sa clé et la somme des poids actifs total_weight par ordre de clé.",
                     "Untuk setiap pemilik dengan relasi aktif, tampilkan kunci pemilik dan jumlah bobot relasi aktif sebagai total_weight, berurutan menurut kunci."][lang.index()];
                 let weight = qi(&j.weight_col);
-                let sql = format!("SELECT {keys}, SUM(j.{weight}) AS total_weight FROM {pt} p JOIN {links} j ON {on_left} JOIN {right} r ON {on_right} WHERE r.{active} = 1 GROUP BY {keys} ORDER BY {keys};");
-                let flaw = format!("SELECT {keys}, SUM(j.{weight}) AS total_weight FROM {pt} p JOIN {links} j ON {on_left} GROUP BY {keys} ORDER BY {keys};");
+                let sql = format!("SELECT {keys}, SUM({links}.{weight}) AS total_weight FROM {pt_q} JOIN {links} ON {on_left} JOIN {right} ON {on_right} WHERE {right}.{active} = 1 GROUP BY {keys} ORDER BY {keys};");
+                let flaw = format!("SELECT {keys}, SUM({links}.{weight}) AS total_weight FROM {pt_q} JOIN {links} ON {on_left} GROUP BY {keys} ORDER BY {keys};");
                 (instruction,sql,flaw)
             };
             (format!("{} — {text}", nouns.primary_tbl), query, None, true, vec![flaw])

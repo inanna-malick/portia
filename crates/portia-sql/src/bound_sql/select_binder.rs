@@ -262,8 +262,30 @@ impl<'a> QueryBinder<'a> {
         acc: &mut QueryScopeAcc,
     ) -> Result<SelectBoundScope<'a>, SqlBindError> {
         let mut in_scope = Vec::new();
+        let mut using_cols = BTreeSet::new();
         for twj in &select.from {
             self.bind_table_with_joins(twj, env, &mut in_scope, acc)?;
+            for join in &twj.joins {
+                let constraint = match &join.join_operator {
+                    JoinOperator::Inner(c)
+                    | JoinOperator::LeftOuter(c)
+                    | JoinOperator::RightOuter(c)
+                    | JoinOperator::FullOuter(c)
+                    | JoinOperator::LeftSemi(c)
+                    | JoinOperator::RightSemi(c)
+                    | JoinOperator::LeftAnti(c)
+                    | JoinOperator::RightAnti(c) => Some(c),
+                    JoinOperator::AsOf { constraint, .. } => Some(constraint),
+                    JoinOperator::CrossJoin
+                    | JoinOperator::CrossApply
+                    | JoinOperator::OuterApply => None,
+                };
+                if let Some(JoinConstraint::Using(idents)) = constraint {
+                    for ident in idents {
+                        using_cols.insert(normalize_column_ident(ident, self.dialect));
+                    }
+                }
+            }
         }
         let local_from_len = in_scope.len();
         let mut combined_scope = in_scope;
@@ -300,12 +322,28 @@ impl<'a> QueryBinder<'a> {
                         ),
                     };
                     let origins = column.map_or_else(BTreeSet::new, |c| {
-                        super::scope_cols::resolved_column(
-                            qualifier.as_ref(),
-                            c,
-                            self.dialect,
-                            &combined_scope,
-                        )
+                        if qualifier.is_none()
+                            && using_cols.contains(&normalize_column_ident(c, self.dialect))
+                        {
+                            combined_scope[..local_from_len]
+                                .iter()
+                                .flat_map(|src| {
+                                    super::scope_cols::resolved_column(
+                                        None,
+                                        c,
+                                        self.dialect,
+                                        std::slice::from_ref(src),
+                                    )
+                                })
+                                .collect()
+                        } else {
+                            super::scope_cols::resolved_column(
+                                qualifier.as_ref(),
+                                c,
+                                self.dialect,
+                                &combined_scope,
+                            )
+                        }
                     });
                     output_origins.push((name, origins));
                 }

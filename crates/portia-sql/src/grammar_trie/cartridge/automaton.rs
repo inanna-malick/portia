@@ -68,6 +68,10 @@ pub struct EpistemicPhaseState {
     pub pending_write: PendingWriteObligation,
     pub write_confirm: WriteConfirmState,
     pub unverified_committed_write: bool,
+    pub has_committed_write: bool,
+    pub ask_answered_in_task: bool,
+    pub unchanged_repeat_read_exhausted: bool,
+    pub last_read_nonempty: Option<bool>,
 }
 
 /// Causal, prompt-blind (`∀prompt`-parametric) Epistemic SQL Grammar Cartridge.
@@ -86,6 +90,8 @@ pub struct EpistemicSqlGrammarCartridge<'a> {
     pub catalog: CatalogDiscovery<'a>,
     pub phase: EpistemicPhaseState,
     pub mutability: SessionMutability,
+    pub executed_epoch_reads: &'a [String],
+    pub rejected_epoch_writes: &'a [String],
 }
 
 impl EpistemicSqlGrammarCartridge<'_> {
@@ -128,8 +134,29 @@ impl EpistemicSqlGrammarCartridge<'_> {
         }
     }
 
-    /// `Mode::Write` requires a writable session, at least one probed schema, and
-    /// `WriteConfirmState::Ready`.
+    /// `Mode::Read` requires at least one probed relation and seals once an identical
+    /// non-verification `SELECT` was just re-observed unchanged at the current `db_version` —
+    /// provided at least one sibling mode is legal.
+    #[must_use]
+    pub fn read_legal(&self) -> bool {
+        if self.probed_schemas().is_empty() {
+            return false;
+        }
+        if self.phase.unchanged_repeat_read_exhausted
+            && (self.probe_available()
+                || self.write_legal()
+                || self.result_legal()
+                || self.abstain_legal()
+                || self.ask_available())
+        {
+            return false;
+        }
+        true
+    }
+
+    /// `Mode::Write` requires a writable session, at least one probed writable base table,
+    /// `WriteConfirmState::Ready`, no unverified committed write awaiting a `Mode::Read` check,
+    /// and no blind pre-`DataObserved` rollback (`UnresolvedRollback` before any `Read` succeeded).
     #[must_use]
     pub fn write_legal(&self) -> bool {
         !self.mutability.is_read_only()
@@ -138,14 +165,18 @@ impl EpistemicSqlGrammarCartridge<'_> {
                 .iter()
                 .any(|schema| schema.relation_kind == portia_core::RelationKind::BaseTable)
             && !self.phase.write_confirm.is_vetoed()
+            && !self.phase.unverified_committed_write
+            && (self.phase.pending_write != PendingWriteObligation::UnresolvedRollback
+                || matches!(self.phase.discovery, DiscoveryPhase::DataObserved))
     }
 
     /// `Mode::Ask` is legal at task start (`R0` cold or warm chitchat) and after `DataObserved`
-    /// (`R6` ambiguous candidate rows), while sealed in the mid-task `Probing` window and after
-    /// `OperatorVetoed`.
+    /// (`R6` ambiguous candidate rows), while sealed in the mid-task `Probing` window, after
+    /// `OperatorVetoed`, and for the remainder of the task once an in-task `Ask` was answered.
     #[must_use]
     pub const fn ask_available(&self) -> bool {
         !self.phase.write_confirm.is_vetoed()
+            && !self.phase.ask_answered_in_task
             && (matches!(self.phase.discovery, DiscoveryPhase::TaskStart)
                 || matches!(self.phase.discovery, DiscoveryPhase::DataObserved)
                 || !matches!(self.phase.pending_write, PendingWriteObligation::None))
@@ -168,10 +199,18 @@ impl EpistemicSqlGrammarCartridge<'_> {
     }
 
     /// `Mode::Abstain` is legal when `OperatorVetoed` (`R7b`), when `ReadOnly` (`R7c`), when the
-    /// catalog is empty, after DESCRIBE exposes a CHECK constraint, after a rolled-back `Mode::Write` constraint/cap error, or once
-    /// `DataObserved` holds (`R5` 0-row `SELECT` or `R7a` FK/`CHECK` diagnostic `SELECT` witness).
+    /// catalog is empty, after DESCRIBE exposes a CHECK constraint, after a rolled-back `Mode::Write`
+    /// constraint/cap error, or once `DataObserved` holds (`R5` 0-row `SELECT` or `R7a` FK/`CHECK`
+    /// diagnostic `SELECT` witness) — unless a clean committed write stands with no pending rollback
+    /// or operator veto.
     #[must_use]
     pub fn abstain_legal(&self) -> bool {
+        if self.phase.has_committed_write
+            && self.phase.pending_write == PendingWriteObligation::None
+            && !self.phase.write_confirm.is_vetoed()
+        {
+            return false;
+        }
         self.phase.write_confirm.is_vetoed()
             || self.mutability.is_read_only()
             || self.is_empty_discovered_catalog()
@@ -187,12 +226,11 @@ impl EpistemicSqlGrammarCartridge<'_> {
 impl portia_core::relay::PayloadGrammarAutomaton for EpistemicSqlGrammarCartridge<'_> {
     fn legal_modes(&self) -> Vec<portia_core::Mode> {
         use portia_core::Mode;
-        let has_probed = !self.probed_schemas().is_empty();
         let mut modes = Vec::with_capacity(6);
         if self.probe_available() {
             modes.push(Mode::Probe);
         }
-        if has_probed {
+        if self.read_legal() {
             modes.push(Mode::Read);
         }
         if self.ask_available() {

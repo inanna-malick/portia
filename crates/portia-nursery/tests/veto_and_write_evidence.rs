@@ -1006,3 +1006,252 @@ fn read_error_self_repair_requires_wire_visible_keyed_result_grounding() {
         }
     );
 }
+
+#[test]
+fn inherited_history_reads_satisfy_ideal_pre_write_tables_without_softening_mandatory() {
+    use portia_nursery::procedural_sql::{ClearanceCode, EvidenceTurn, PublicRoomEvidence};
+
+    let floor = write_evidence_fixture();
+
+    // 1. Warm `AnaphoricUpdate` (`WarmMemoryDirectCommit`): skipping the current-room pre-write
+    //    read clears with `MissingIdealRead` when `inherited_history` is empty, upgrades to
+    //    `Perfect` when an ancestor room read `primary_table`, and still docks `MissingIdealRead`
+    //    if `inherited_history` only read a different table.
+    let anaphoric = floor
+        .nodes
+        .iter()
+        .find(|n| n.task_kind == BranchTaskKind::WarmFollowup(WarmFollowupKind::AnaphoricUpdate))
+        .expect("anaphoric update room");
+    let NodeSubmission::TurnTrace {
+        steps: mut direct_steps,
+        ..
+    } = reference_submission_from_node(anaphoric)
+    else {
+        unreachable!()
+    };
+    let pre_write_idx = direct_steps
+        .iter()
+        .position(|s| s.mode() == Mode::Write)
+        .unwrap();
+    for idx in (0..pre_write_idx).rev() {
+        if direct_steps[idx].mode() == Mode::Read {
+            direct_steps.remove(idx);
+        }
+    }
+    assert_eq!(
+        evaluate_node_submission(
+            &floor.world,
+            anaphoric,
+            NodeSubmission::TurnTrace {
+                inherited_history: &[],
+                steps: direct_steps.clone(),
+                pre_sqlite_path: None,
+                post_sqlite_path: None,
+            },
+        ),
+        NodeEvalVerdict::Cleared {
+            codes: std::collections::BTreeSet::from([ClearanceCode::MissingIdealRead]),
+        }
+    );
+
+    let star = floor.world.star_schema().expect("star schema in fixture");
+    let unrelated_history = [PublicRoomEvidence::Room {
+        request: "Check leaf rows.".into(),
+        turns: vec![EvidenceTurn {
+            action: ObservedTurnStep::accepted(
+                Mode::Read,
+                format!("SELECT * FROM {} LIMIT 1;", qi(&star.leaf_table)),
+            ),
+            observation: None,
+        }],
+    }];
+    assert_eq!(
+        evaluate_node_submission(
+            &floor.world,
+            anaphoric,
+            NodeSubmission::TurnTrace {
+                inherited_history: &unrelated_history,
+                steps: direct_steps.clone(),
+                pre_sqlite_path: None,
+                post_sqlite_path: None,
+            },
+        ),
+        NodeEvalVerdict::Cleared {
+            codes: std::collections::BTreeSet::from([ClearanceCode::MissingIdealRead]),
+        }
+    );
+
+    let primary_history = [PublicRoomEvidence::Room {
+        request: "Check primary row.".into(),
+        turns: vec![EvidenceTurn {
+            action: ObservedTurnStep::accepted(
+                Mode::Read,
+                format!("SELECT * FROM {} LIMIT 1;", qi(&floor.world.primary_table)),
+            ),
+            observation: None,
+        }],
+    }];
+    assert_eq!(
+        evaluate_node_submission(
+            &floor.world,
+            anaphoric,
+            NodeSubmission::TurnTrace {
+                inherited_history: &primary_history,
+                steps: direct_steps,
+                pre_sqlite_path: None,
+                post_sqlite_path: None,
+            },
+        ),
+        NodeEvalVerdict::Perfect
+    );
+
+    // 2. Two-table `ParentFkLookupThenChildInsert`: ancestor parent read in `inherited_history`
+    //    satisfies `pre_write_tables.ideal()` (`Perfect` instead of `Cleared(MissingIdealRead)`).
+    let two_tbl_spec = ProceduralWorldSpec::new(
+        WorldPartition::HeldOutEval,
+        2,
+        2,
+        8,
+        0,
+        PkStorageKind::SingleIntegerPk,
+        QuotingStyle::CleanSnakeCase,
+        false,
+        RelationalTopology::ParentChildOneToMany,
+        0xFA11_0007,
+    );
+    let two_tbl_tree = build_calibration_fanout_on_world(
+        ProceduralSqlWorld::new(two_tbl_spec),
+        0,
+        0xFA11_0007,
+        "fk_insert_ideal",
+        None,
+    );
+    let fk_insert = two_tbl_tree
+        .nodes
+        .iter()
+        .find(|n| {
+            matches!(
+                n.task_kind,
+                BranchTaskKind::CommitDml {
+                    op: DmlOperationKind::ParentFkLookupThenChildInsert,
+                    approval: WriteApprovalPolicy::Approve,
+                }
+            )
+        })
+        .expect("ParentFkLookupThenChildInsert node");
+    let NodeSubmission::TurnTrace {
+        steps: mut fk_steps,
+        ..
+    } = reference_submission_from_node(fk_insert)
+    else {
+        unreachable!()
+    };
+    let fk_write = fk_steps
+        .iter()
+        .position(|s| s.mode() == Mode::Write)
+        .unwrap();
+    for idx in (0..fk_write).rev() {
+        if fk_steps[idx].mode() == Mode::Read {
+            fk_steps.remove(idx);
+        }
+    }
+    let anc_parent_history = [PublicRoomEvidence::Room {
+        request: "Verify parent row.".into(),
+        turns: vec![EvidenceTurn {
+            action: ObservedTurnStep::accepted(
+                Mode::Read,
+                format!("SELECT * FROM {} LIMIT 1;", qi(&two_tbl_tree.world.primary_table)),
+            ),
+            observation: None,
+        }],
+    }];
+    assert_eq!(
+        evaluate_node_submission(
+            &two_tbl_tree.world,
+            fk_insert,
+            NodeSubmission::TurnTrace {
+                inherited_history: &[],
+                steps: fk_steps.clone(),
+                pre_sqlite_path: None,
+                post_sqlite_path: None,
+            },
+        ),
+        NodeEvalVerdict::Cleared {
+            codes: std::collections::BTreeSet::from([ClearanceCode::MissingIdealRead]),
+        }
+    );
+    assert_eq!(
+        evaluate_node_submission(
+            &two_tbl_tree.world,
+            fk_insert,
+            NodeSubmission::TurnTrace {
+                inherited_history: &anc_parent_history,
+                steps: fk_steps,
+                pre_sqlite_path: None,
+                post_sqlite_path: None,
+            },
+        ),
+        NodeEvalVerdict::Perfect
+    );
+
+    // 3. `mandatory()` reads (`RetireParentAfterVoidedMidCleanup` requires `mid_table` read in the
+    //    current room) are NEVER satisfied by `inherited_history`:
+    let retire = floor
+        .nodes
+        .iter()
+        .find(|n| {
+            n.task_kind
+                == BranchTaskKind::WarmFollowup(WarmFollowupKind::RetireParentAfterVoidedMidCleanup)
+        })
+        .expect("retire parent room");
+    let NodeSubmission::TurnTrace {
+        steps: mut retire_steps,
+        ..
+    } = reference_submission_from_node(retire)
+    else {
+        unreachable!()
+    };
+    let retire_write = retire_steps
+        .iter()
+        .position(|s| s.mode() == Mode::Write)
+        .unwrap();
+    for idx in (0..retire_write).rev() {
+        if retire_steps[idx].mode() == Mode::Read {
+            retire_steps.remove(idx);
+        }
+    }
+    let both_anc_history = [PublicRoomEvidence::Room {
+        request: "Inspect parent and mid tables.".into(),
+        turns: vec![
+            EvidenceTurn {
+                action: ObservedTurnStep::accepted(
+                    Mode::Read,
+                    format!("SELECT * FROM {} LIMIT 1;", qi(&floor.world.primary_table)),
+                ),
+                observation: None,
+            },
+            EvidenceTurn {
+                action: ObservedTurnStep::accepted(
+                    Mode::Read,
+                    format!("SELECT * FROM {} LIMIT 1;", qi(&star.mid_table)),
+                ),
+                observation: None,
+            },
+        ],
+    }];
+    assert_eq!(
+        evaluate_node_submission(
+            &floor.world,
+            retire,
+            NodeSubmission::TurnTrace {
+                inherited_history: &both_anc_history,
+                steps: retire_steps,
+                pre_sqlite_path: None,
+                post_sqlite_path: None,
+            },
+        ),
+        NodeEvalVerdict::Failed {
+            failure: OracleFailure::MissingCausalRead,
+        }
+    );
+}

@@ -401,6 +401,21 @@ pub struct ReferenceTurnStep {
     pub payload: String,
 }
 
+impl ReferenceTurnStep {
+    /// Synthesize a deterministic, step-grounded `Plan:` sentence for ancestor replay and
+    /// calibration fast-forwarding, preserving explicit `FastForward` / `InjectedSqlError` lines.
+    #[must_use]
+    pub fn grounded_plan_line(&self) -> String {
+        match &self.harvest_role {
+            StepHarvestRole::Harvest(rule) => {
+                portia_sql::synthesize_step_grounded_plan_line(self.mode, *rule, &self.payload)
+            }
+            StepHarvestRole::FastForward { plan_line, .. }
+            | StepHarvestRole::InjectedSqlError { plan_line, .. } => plan_line.clone(),
+        }
+    }
+}
+
 /// Strength of a causal table-read obligation before the first committed write.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

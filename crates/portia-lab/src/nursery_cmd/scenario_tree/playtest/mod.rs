@@ -305,7 +305,11 @@ fn copy_last_read(turns: &[RecordedPlaytestTurn], summary: &str) -> Result<Strin
                 bail!("The database changed after the last read. Read the current rows or submit explicit Result JSON with empty rows."),
             ObservedTurnStep::Read { .. } => {
                 let mut visible = display::visible_observation(&turn.observation)?;
-                ensure!(visible.get("already_observed_unchanged").is_none(), "The last read repeated an earlier observation and displayed no rows. Submit explicit Result JSON or read a new projection.");
+                ensure!(
+                    !(visible.get("already_observed_unchanged").is_some()
+                        && visible.get("rows_truncated").is_some()),
+                    "The last repeated read truncated its rows; submit explicit Result JSON or read a narrower projection."
+                );
                 let rows = visible.remove("rows").context("last read has no recorded rows")?;
                 let result = portia_core::ResultPayload {
                     rows: serde_json::from_value(rows)?,
@@ -473,7 +477,7 @@ pub fn step_playtest_session<'a>(playtest_dir: &Path, mode_raw: &str, input: imp
             .collect(),
         (&pre_sqlite_path, &sqlite_path),
         &state.inherited_history,
-    );
+    )?;
     if let Some(record) = record {
         state.rubric_judgments.insert(nid, record);
     }

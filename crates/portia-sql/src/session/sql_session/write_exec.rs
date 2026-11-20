@@ -102,6 +102,8 @@ impl LiveSqlSessionDriver {
                 }
                 SessionInterruptReply::ReviseWrite { operator_note: note } if !note.trim().is_empty() => {
                     self.task.pending_write = PendingWriteObligation::PendingOperatorRevise;
+                    self.task.ask_nudged_since_last_db_step = false;
+                    self.task.unchanged_repeat_read_at_version = None;
                     return DriverObservation::ok_write_revised(
                         event_id,
                         self.db_version,
@@ -134,6 +136,8 @@ impl LiveSqlSessionDriver {
             )
         };
         let _ = self.oneshot_interrupt.swap(false, Ordering::SeqCst);
+        self.task.ask_nudged_since_last_db_step = false;
+        self.task.unchanged_repeat_read_at_version = None;
 
         match write_res {
             Ok(outcome) => {
@@ -158,6 +162,7 @@ impl LiveSqlSessionDriver {
                     self.task.pending_write = PendingWriteObligation::None;
                 } else {
                     self.task.pending_write = PendingWriteObligation::UnresolvedRollback;
+                    self.task.record_rejected_write(self.db_version, sql);
                 }
                 let post_epoch = self.sqlite_epoch_fingerprint();
                 if let (Some(pre_epoch), Some(post_epoch)) = (pre_epoch, post_epoch) {
@@ -208,6 +213,7 @@ impl LiveSqlSessionDriver {
             }
             Err(e) => {
                 self.task.pending_write = PendingWriteObligation::UnresolvedRollback;
+                self.task.record_rejected_write(self.db_version, sql);
                 let interrupt_code = match dialect {
                     SqlDialectKind::Sqlite => "SQLITE_INTERRUPT",
                     SqlDialectKind::Postgres | SqlDialectKind::MySql => "DB_WRITE_INTERRUPTED",

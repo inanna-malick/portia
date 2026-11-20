@@ -12,7 +12,7 @@ use crate::nursery_cmd::{
     build_calibration_scenario_bank, build_eval_scenario_bank, init_playtest_session,
     load_scenario_bank_json, parse_nursery_act_filter, parse_nursery_scale_band,
     run_oracle_capture_harvest_configured, run_procedural_nursery_tree_sweep,
-    save_verified_scenario_bank_json, step_playtest_session, NurseryAppFilter,
+    save_verified_scenario_bank_json, step_playtest_session, CanaryBankSliceSpec, NurseryAppFilter,
     NurseryScenarioBankJson, NurserySynthMode, OracleCaptureHarvestConfig, PlaytestInitConfig,
     ProceduralTreeRunConfig, SharedRewriteTransport, DEFAULT_NURSERY_NODE_MAX_TURNS,
     DEFAULT_NURSERY_TREE_DEPTH, DEFAULT_NURSERY_TREE_SEED, DEFAULT_ORACLE_CAPTURE_SEED,
@@ -68,6 +68,15 @@ pub enum LabCommands {
         /// Load a pre-verified `NurseryScenarioBankJson` from `<PATH>` for `--oracle-capture-out` (`CalibrationTrain`) or scenario-tree evaluation (`HeldOutEval`).
         #[arg(long)]
         load_bank_json: Option<PathBuf>,
+        /// Optional paired canary `HeldOutEval` bank JSON spliced into `--save-bank-json` (`E1` rolling fresh + canary split).
+        #[arg(long)]
+        canary_bank_json: Option<PathBuf>,
+        /// Number of topology-stratified canary trees drawn from `--canary-bank-json` (default: `4` = `20` EarlyGame rooms).
+        #[arg(long, default_value_t = 4)]
+        canary_trees: usize,
+        /// Rotation stratum offset (`0..`) when selecting canary trees from `--canary-bank-json`.
+        #[arg(long, default_value_t = 0)]
+        canary_offset: usize,
         #[arg(long)]
         self_check: bool,
         #[arg(long)]
@@ -179,6 +188,9 @@ pub fn execute_lab_command(command: LabCommands) -> Result<()> {
             save_bank_json,
             bank_only,
             load_bank_json,
+            canary_bank_json,
+            canary_trees,
+            canary_offset,
             self_check,
             seed,
             only_episode,
@@ -427,6 +439,15 @@ pub fn execute_lab_command(command: LabCommands) -> Result<()> {
                     app_filter != NurseryAppFilter::RustAstHylo,
                     "--save-bank-json applies to procedural SQL scenario trees (--app sql)"
                 );
+                let loaded_canary_bank = match canary_bank_json.as_deref() {
+                    Some(c_path) => Some(load_scenario_bank_json(c_path)?),
+                    None => None,
+                };
+                let canary_slice = loaded_canary_bank.as_ref().map(|cb| CanaryBankSliceSpec {
+                    canary_bank: cb,
+                    canary_trees,
+                    canary_offset,
+                });
                 let bank = build_eval_scenario_bank(
                     act_filter,
                     parsed_scale_band,
@@ -439,6 +460,7 @@ pub fn execute_lab_command(command: LabCommands) -> Result<()> {
                     blind_schema,
                     rewriter.as_ref(),
                     luna_concurrency.max(1),
+                    canary_slice,
                 )?;
                 save_verified_scenario_bank_json(&bank, save_path)?;
                 if bank_only {

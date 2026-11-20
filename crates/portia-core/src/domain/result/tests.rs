@@ -132,3 +132,147 @@ fn projection_returns_an_injective_witness_for_whole_rows() {
     let scrambled = relation(r#"[{"a":2,"b":5},{"a":3,"b":6}]"#);
     assert!(actual.projection_subsumes(&scrambled, false).is_none());
 }
+
+#[test]
+fn result_span_grammar_locks_compact_envelope_and_min_properties() {
+    let schema = ResultPayload::json_schema();
+    assert_eq!(schema["properties"]["rows"]["items"]["minProperties"], 1);
+    assert_eq!(schema["properties"]["summary"]["minLength"], 1);
+    assert_eq!(schema["properties"]["summary"]["maxLength"], 400);
+
+    let crate::GrammarCartridgeSpec::LarkGrammar(unbounded) = ResultPayload::span_grammar() else {
+        panic!("expected LarkGrammar");
+    };
+    assert!(unbounded.contains("start: \"{\\\"rows\\\":[\" rows_tail \"\\n</result>\""));
+    assert!(unbounded.contains("row_obj (\",\" row_obj)*"));
+    assert!(unbounded.contains("row_obj: \"{\" row_kv (\",\" row_kv)* \"}\""));
+    assert!(unbounded.contains("ROW_NUM:"));
+    assert!(unbounded.contains("SUMMARY_STR:"));
+
+    let crate::GrammarCartridgeSpec::LarkGrammar(zero) =
+        ResultPayload::span_grammar_with_row_limit(Some(0))
+    else {
+        panic!("expected LarkGrammar");
+    };
+    assert!(zero.contains("rows_tail: \"]\" summary_tail\n"));
+    assert!(!zero.contains("rows_tail: \"]\" summary_tail |"));
+
+    let crate::GrammarCartridgeSpec::LarkGrammar(three) =
+        ResultPayload::span_grammar_with_row_limit(Some(3))
+    else {
+        panic!("expected LarkGrammar");
+    };
+    assert!(three.contains("( \",\" row_obj ){0,2}") || three.contains("(\",\" row_obj){0,2}"));
+
+    let crate::GrammarCartridgeSpec::LarkGrammar(min_one) =
+        ResultPayload::span_grammar_with_row_bounds(1, None)
+    else {
+        panic!("expected LarkGrammar");
+    };
+    assert!(min_one.contains("rows_tail: row_obj (\",\" row_obj)* \"]\" summary_tail\n"));
+    assert!(!min_one.contains("rows_tail: \"]\" summary_tail"));
+}
+
+#[test]
+fn result_span_grammar_enforces_parse_wire_inclusion_and_rejects_brace_or_empty_summaries() {
+    use lark_bpe_proptest::{GrammarAuditSuite, GrammarUnderTest, GrammarVerifier, TokenizerHarness};
+
+    let crate::GrammarCartridgeSpec::LarkGrammar(lark) = ResultPayload::span_grammar() else {
+        panic!("expected LarkGrammar");
+    };
+    let harness = TokenizerHarness::synthetic_byte_bpe(
+        &[
+            b"{\"".to_vec(),
+            b"rows".to_vec(),
+            b"\":[{\"".to_vec(),
+            b"\":[".to_vec(),
+            b"],\"".to_vec(),
+            b"summary\":\"".to_vec(),
+        ],
+        b"<eos>",
+    )
+    .unwrap();
+    let verifier = GrammarVerifier::new(harness, GrammarUnderTest::Lark(lark.clone())).unwrap();
+
+    let must_accept_bodies = [
+        r#"{"rows":[],"summary":"Change committed and verified."}"#,
+        r#"{"rows":[{"k":1}],"summary":"0 rows modified; value=\"ok\"."}"#,
+        r#"{"rows":[{"k":1,"s":"x"}],"summary":"Perubahan disimpan dan diverifikasi."}"#,
+        r#"{"rows":[],"summary":"Line 1\nLine 2 {braces after prose ok}"}"#,
+    ];
+    for body in must_accept_bodies {
+        ResultPayload::parse_wire(body).unwrap_or_else(|e| panic!("parse_wire rejected {body}: {e}"));
+    }
+
+    let must_reject_bodies = [
+        r#"{"rows":[],"summary":""}"#,
+        r#"{"rows":[],"summary":"   "}"#,
+        "{\"rows\":[],\"summary\":\"\u{00a0}\"}",
+        "{\"rows\":[],\"summary\":\"\u{00a0}{bad}\"}",
+        "{\"rows\":[],\"summary\":\"\u{3000}{bad}\"}",
+        r#"{"rows":[],"summary":"\n\t "}"#,
+        r#"{"rows":[{"a":1}],"summary":"{\"total_rows\":1}"}"#,
+        r#"{"rows":[],"summary":"  {\"a\":1}"}"#,
+        r#"{"rows":[],"summary":"}] "}"#,
+        r#"{"rows":[],"summary":"]"}"#,
+        r#"{"rows":[],"summary":"\n{\"a\":1}"}"#,
+        r#"{"rows":[],"summary":"\u007ba"}"#,
+        r#"{"rows":[],"summary":"</result>"}"#,
+        r#"{"rows":[],"summary":"\u003c/result>"}"#,
+        r#"{"rows":[],"summary":"a|>b"}"#,
+        r#"{"rows":[],"summary":"<|im_end|>"}"#,
+        r#"{"rows":[],"summary":"\u0000abc"}"#,
+        r#"{"rows":[{"attempt_limit":1000000000000000000000}],"summary":"Spin."}"#,
+        r#"{"rows":[{"k":01}],"summary":"Leading zero."}"#,
+        r#"{"rows":[{"":1}],"summary":"Empty key."}"#,
+        r#"{"rows":[{}],"summary":"Empty row."}"#,
+        r#"{"rows":[{"k":{}}],"summary":"Nested object."}"#,
+    ];
+
+    let suite = GrammarAuditSuite {
+        name: "result_payload_langsec_inclusion".to_string(),
+        grammar: GrammarUnderTest::Lark(lark),
+        must_accept: must_accept_bodies
+            .iter()
+            .map(|b| format!("{b}\n</result>"))
+            .collect(),
+        must_reject: must_reject_bodies
+            .iter()
+            .map(|b| format!("{b}\n</result>"))
+            .collect(),
+        max_step_micros_budget: 250_000,
+    };
+    let receipt = verifier.verify_batch_suite(&suite).unwrap();
+    assert_eq!(receipt.accepted_verified, must_accept_bodies.len());
+    assert_eq!(receipt.rejected_verified, must_reject_bodies.len());
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config::with_cases(64))]
+
+    #[test]
+    fn prop_result_span_grammar_is_subset_of_parse_wire(
+        lead_ws in "[ \\n\\t]{0,4}",
+        first in "[^\\s\\x00-\\x1f\"\\\\<>{]",
+        tail in "[^\\x00-\\x1f\"\\\\<>]{0,80}",
+    ) {
+        use lark_bpe_proptest::{GrammarUnderTest, GrammarVerifier, TokenizerHarness};
+
+        let crate::GrammarCartridgeSpec::LarkGrammar(lark) = ResultPayload::span_grammar() else {
+            panic!("expected LarkGrammar");
+        };
+        let harness = TokenizerHarness::synthetic_byte_bpe(&[b"\":[".to_vec(), b"],\"".to_vec()], b"<eos>").unwrap();
+        let verifier = GrammarVerifier::new(harness, GrammarUnderTest::Lark(lark)).unwrap();
+
+        let summary = format!("{lead_ws}{first}{tail}");
+        let body = serde_json::to_string(&json!({"rows": [{"id": 1}], "summary": summary})).unwrap();
+        let framed = format!("{body}\n</result>");
+        let verdict = verifier.verify_string_greedy(&framed).unwrap();
+        if verdict.is_accepted() {
+            proptest::prop_assert!(
+                ResultPayload::parse_wire(&body).is_ok(),
+                "grammar accepted payload rejected by parse_wire: {body:?}"
+            );
+        }
+    }
+}

@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 pub enum AskUserReply {
     Clarification { clarification: String },
     PrematureNudge { message: String },
+    YieldedToUser,
     WriteVetoed,
     WriteRevised { operator_note: String },
 }
@@ -142,7 +143,12 @@ pub fn extract_clarification_from_ask_observation(obs: &DriverObservation) -> Op
         Some(AskUserReply::Clarification { clarification }) => {
             return Some(clarification.trim().to_string());
         }
-        Some(AskUserReply::PrematureNudge { .. } | AskUserReply::WriteVetoed | AskUserReply::WriteRevised { .. }) => return None,
+        Some(
+            AskUserReply::PrematureNudge { .. }
+            | AskUserReply::YieldedToUser
+            | AskUserReply::WriteVetoed
+            | AskUserReply::WriteRevised { .. },
+        ) => return None,
         None => {}
     }
     if let Some(first_row) = obs.rows.first() {

@@ -378,11 +378,7 @@ fn execute_reference_step_on_driver(
     wire: &mut String,
     step: &ReferenceTurnStep,
 ) -> Result<EvidenceTurn> {
-    let plan_line = match &step.harvest_role {
-        StepHarvestRole::Harvest(rule) => rule.natural_plan_line().to_string(),
-        StepHarvestRole::FastForward { plan_line, .. }
-        | StepHarvestRole::InjectedSqlError { plan_line, .. } => plan_line.clone(),
-    };
+    let plan_line = step.grounded_plan_line();
     let asst_turn: String = portia_runtime::emit_replay_spans_for_turn(
         0,
         step.mode,

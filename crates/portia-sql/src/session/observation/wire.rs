@@ -21,6 +21,8 @@ use std::collections::BTreeSet;
 pub const MAX_WIRE_OBSERVATION_BYTES: usize = 16 * 1024;
 /// Maximum `<tool_response>` wire budget (`32 KiB`) for `Mode::Probe` metadata observations.
 pub const MAX_WIRE_PROBE_BYTES: usize = 32 * 1024;
+/// Maximum inline rows preserved on a repeated unchanged `Mode::Read` (`<= 16` rows are never wiped).
+pub const MAX_REPEATED_READ_INLINE_ROWS: usize = 16;
 /// Headroom reserved for outer `<tool_response>` tags, status fields, and truncation hints.
 const WIRE_ENVELOPE_OVERHEAD_BYTES: usize = 512;
 
@@ -123,6 +125,9 @@ fn build_ask_wire_payload(obs: &DriverObservation) -> WireToolResponsePayload<'_
                 };
             }
             AskUserReply::PrematureNudge { message } => return WireToolResponsePayload::AskClarified { clarification: message.clone(), status: "NUDGED" },
+            AskUserReply::YieldedToUser => {
+                return WireToolResponsePayload::TerminalOk { status: "OK" };
+            }
             AskUserReply::WriteVetoed => {
                 return WireToolResponsePayload::WriteRejectedByOperator {
                     status: "REJECTED_BY_OPERATOR",
@@ -176,7 +181,11 @@ fn project_wire_rows(obs: &DriverObservation) -> WireRows {
     let total_rows = obs.rows.len();
     let (wire_row_cap, wire_byte_cap) = match obs.mode {
         Mode::Read => (
-            MAX_WIRE_OBSERVATION_ROWS,
+            if obs.repeated_read.is_some() {
+                MAX_REPEATED_READ_INLINE_ROWS.min(MAX_WIRE_OBSERVATION_ROWS)
+            } else {
+                MAX_WIRE_OBSERVATION_ROWS
+            },
             Some(MAX_WIRE_OBSERVATION_BYTES.saturating_sub(WIRE_ENVELOPE_OVERHEAD_BYTES)),
         ),
         Mode::Probe => (
@@ -237,7 +246,10 @@ pub fn wire_visible_read_rows(obs: &DriverObservation) -> Vec<Vec<serde_json::Va
 /// canonicalized once through [`ObservationWireChunk::from_tool_response_json`] while
 /// preserving exact SQL `SELECT` projection column order via `serde_json::Map`.
 pub fn format_observation_wire_chunk(obs: &DriverObservation) -> Result<ObservationWireChunk> {
-    let total_rows = obs.rows.len();
+    let total_rows = obs
+        .repeated_read
+        .as_ref()
+        .map_or(obs.rows.len(), |r| r.prior_row_count);
     let WireRows { maps: row_maps, duplicate_cells: row_cells } = project_wire_rows(obs);
     let has_duplicate_columns = row_cells.is_some();
     let kept_rows = row_maps.len();
@@ -300,7 +312,7 @@ pub fn format_observation_wire_chunk(obs: &DriverObservation) -> Result<Observat
                     row_cells,
                     already_observed_unchanged: obs.repeated_read.as_ref().map(|_| true),
                     repeat: obs.repeated_read.as_deref(),
-                    row_count: obs.repeated_read.as_ref().map_or(total_rows, |r| r.prior_row_count),
+                    row_count: total_rows,
                     rows: row_maps,
                     status: "OK",
                     truncation: WireTruncationMeta {
@@ -327,7 +339,12 @@ pub fn format_observation_wire_chunk(obs: &DriverObservation) -> Result<Observat
                         operator_note,
                     }
                 }
-                None | Some(AskUserReply::PrematureNudge { .. } | AskUserReply::Clarification { .. }) => {
+                None
+                | Some(
+                    AskUserReply::PrematureNudge { .. }
+                    | AskUserReply::Clarification { .. }
+                    | AskUserReply::YieldedToUser,
+                ) => {
                     WireToolResponsePayload::WriteOk {
                         operation: &obs.operation,
                         rows_affected: obs.rows_affected,

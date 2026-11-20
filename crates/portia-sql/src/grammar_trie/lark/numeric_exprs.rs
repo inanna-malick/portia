@@ -16,6 +16,7 @@ use portia_core::TableSchema;
 use crate::backend::SqlDialectKind;
 
 use super::keywords_and_idents::compile_schema_ident_terminal;
+use super::select_scoping::{emit_scoped_expr_family, QualifiedColumnRules, ScopedColumnTyping};
 
 /// Disjoint 3-way column-name classification across `schemas` (`|Type| == |ValidStates|`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -131,49 +132,96 @@ pub(super) fn emit_typed_expr_rules(
     out: &mut String,
     terminal_defs: &mut Vec<String>,
     partition: &SelectExprColumnPartition,
+    qual_rules: &QualifiedColumnRules,
 ) {
     match partition {
         SelectExprColumnPartition::AllUntyped => {
-            out.push_str(concat!(
-                "proj_cmp_expr\t: proj_gen_add gen_cmp_tail?\n",
-                "proj_other_atom\t: non_num_col_ref | proj_non_col_atom\n",
-                "proj_atom\t: proj_other_atom\n",
-                "cmp_expr : str_val_expr str_cmp_tail? | gen_non_str gen_cmp_tail?\n",
-                "non_str_cmp : gen_non_str gen_cmp_tail?\n",
-                "other_atom : non_num_col_ref | non_col_other_atom\n",
-                "non_str_add : gen_non_str\n",
-                "add_expr : non_num_add\n",
-                "col_ref : non_num_col_ref\n",
-                "non_num_col_ref : ( table_name \".\" | ALIAS_DOT_PREFIX )? non_num_column_name\n",
-                "non_num_column_name : column_name\n",
-            ));
+            let non_num_ref = if qual_rules.has_qual_any {
+                "qual_any_col | non_num_column_name"
+            } else {
+                "( table_name \".\" )? non_num_column_name"
+            };
+            let _ = writeln!(
+                out,
+                concat!(
+                    "proj_cmp_expr\t: proj_gen_add gen_cmp_tail?\n",
+                    "proj_other_atom\t: non_num_col_ref | proj_non_col_atom\n",
+                    "proj_atom\t: proj_other_atom\n",
+                    "cmp_expr : str_val_expr str_cmp_tail? | gen_non_str gen_cmp_tail?\n",
+                    "non_str_cmp : gen_non_str gen_cmp_tail?\n",
+                    "other_atom : non_num_col_ref | non_col_other_atom\n",
+                    "non_str_add : gen_non_str\n",
+                    "add_expr : non_num_add\n",
+                    "col_ref : non_num_col_ref\n",
+                    "non_num_col_ref : {}\n",
+                    "non_num_column_name : column_name"
+                ),
+                non_num_ref
+            );
+            emit_scoped_expr_family(
+                out,
+                "sc_",
+                &ScopedColumnTyping::NonNumericOnly {
+                    non_num_col_ref_rhs: non_num_ref.to_string(),
+                },
+                true,
+                false,
+            );
         }
         SelectExprColumnPartition::Partitioned {
             num_term_def,
             non_num_term_def,
         } => {
-            out.push_str(concat!(
-                "proj_cmp_expr\t: num_col_ref num_cmp_tail? | proj_gen_add gen_cmp_tail?\n",
-                "proj_other_atom\t: non_num_col_ref | proj_non_col_atom\n",
-                "proj_atom\t: num_col_ref | proj_other_atom\n",
-                "cmp_expr : num_col_ref num_cmp_tail? | str_val_expr str_cmp_tail? | gen_non_str gen_cmp_tail?\n",
-                "non_str_cmp : num_col_ref num_cmp_tail? | gen_non_str gen_cmp_tail?\n",
-                "other_atom : non_num_col_ref | non_col_other_atom\n",
-                "non_str_add : num_col_ref | gen_non_str\n",
-                "add_expr : num_col_ref | non_num_add\n",
-                "col_ref : num_col_ref | non_num_col_ref\n",
-                "num_col_ref : ( table_name \".\" | ALIAS_DOT_PREFIX )? num_column_name\n",
-                "non_num_col_ref : ( table_name \".\" | ALIAS_DOT_PREFIX )? non_num_column_name\n",
-                "num_column_name\t: SCHEMA_NUM_COLUMN_IDENT\n",
-                "non_num_column_name\t: SCHEMA_NON_NUM_COLUMN_IDENT\n",
-            ));
+            let num_ref = if qual_rules.has_qual_num {
+                "qual_num_col | num_column_name"
+            } else {
+                "num_column_name"
+            };
+            let non_num_ref = if qual_rules.has_qual_non_num {
+                "qual_non_num_col | non_num_column_name"
+            } else {
+                "non_num_column_name"
+            };
+            let _ = writeln!(
+                out,
+                concat!(
+                    "proj_cmp_expr\t: num_col_ref num_cmp_tail? | proj_gen_add gen_cmp_tail?\n",
+                    "proj_other_atom\t: non_num_col_ref | proj_non_col_atom\n",
+                    "proj_atom\t: num_col_ref | proj_other_atom\n",
+                    "cmp_expr : num_col_ref num_cmp_tail? | str_val_expr str_cmp_tail? | gen_non_str gen_cmp_tail?\n",
+                    "non_str_cmp : num_col_ref num_cmp_tail? | gen_non_str gen_cmp_tail?\n",
+                    "other_atom : non_num_col_ref | non_col_other_atom\n",
+                    "non_str_add : num_col_ref | gen_non_str\n",
+                    "add_expr : num_col_ref | non_num_add\n",
+                    "col_ref : num_col_ref | non_num_col_ref\n",
+                    "num_col_ref : {}\n",
+                    "non_num_col_ref : {}\n",
+                    "num_column_name\t: SCHEMA_NUM_COLUMN_IDENT\n",
+                    "non_num_column_name\t: SCHEMA_NON_NUM_COLUMN_IDENT"
+                ),
+                num_ref, non_num_ref
+            );
+            emit_scoped_expr_family(
+                out,
+                "sc_",
+                &ScopedColumnTyping::Mixed {
+                    num_col_ref_rhs: num_ref.to_string(),
+                    non_num_col_ref_rhs: non_num_ref.to_string(),
+                },
+                true,
+                false,
+            );
             terminal_defs.push(num_term_def.clone());
             terminal_defs.push(non_num_term_def.clone());
         }
         SelectExprColumnPartition::AllStrictlyNumeric { num_term_def } => {
+            let num_ref = if qual_rules.has_qual_num {
+                "qual_num_col | num_column_name"
+            } else {
+                "( table_name \".\" )? num_column_name"
+            };
             let _ = writeln!(
                 out,
-                "{}",
                 concat!(
                     "proj_cmp_expr\t: num_col_ref num_cmp_tail? | proj_gen_add gen_cmp_tail?\n",
                     "proj_other_atom\t: proj_non_col_atom\n",
@@ -184,9 +232,19 @@ pub(super) fn emit_typed_expr_rules(
                     "non_str_add : num_col_ref | gen_non_str\n",
                     "add_expr : num_col_ref | non_num_add\n",
                     "col_ref : num_col_ref\n",
-                    "num_col_ref : ( table_name \".\" | ALIAS_DOT_PREFIX )? num_column_name\n",
-                    "num_column_name\t: SCHEMA_NUM_COLUMN_IDENT",
-                )
+                    "num_col_ref : {}\n",
+                    "num_column_name\t: SCHEMA_NUM_COLUMN_IDENT"
+                ),
+                num_ref
+            );
+            emit_scoped_expr_family(
+                out,
+                "sc_",
+                &ScopedColumnTyping::NumericOnly {
+                    num_col_ref_rhs: num_ref.to_string(),
+                },
+                true,
+                false,
             );
             terminal_defs.push(num_term_def.clone());
         }

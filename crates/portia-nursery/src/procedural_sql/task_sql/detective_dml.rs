@@ -29,14 +29,16 @@ pub(super) fn build_reconcile_drifted_parent_from_child(
         .map(|c| sql_ident(c, q))
         .collect::<Vec<_>>()
         .join(", ");
+    let pt_q = qi(&world.primary_table);
+    let ct_q = qi(&ch.table_name);
     let p_keys = world
         .pk
         .names()
         .into_iter()
-        .map(|k| format!("p.{}", qi(k)))
+        .map(|k| format!("{pt_q}.{}", qi(k)))
         .collect::<Vec<_>>()
         .join(", ");
-    let join_on = world.pk.qualified_join_on("p", "c");
+    let join_on = world.pk.qualified_join_on(&pt_q, &ct_q);
 
     let slot = world.drift_parent_role();
     let key = &world.primary_rows[&slot].key;
@@ -49,11 +51,9 @@ pub(super) fn build_reconcile_drifted_parent_from_child(
     let final_val = (counted + rev_delta).max(1);
 
     let hop1_sql = format!(
-        "SELECT {p_keys}, p.{}, c.{} FROM {} p JOIN {} c ON {join_on} WHERE c.{} > p.{};",
+        "SELECT {p_keys}, {pt_q}.{}, {ct_q}.{} FROM {pt_q} JOIN {ct_q} ON {join_on} WHERE {ct_q}.{} > {pt_q}.{};",
         qi(&world.metric_col),
         qi(&ch.counted_col),
-        qi(&world.primary_table),
-        qi(&ch.table_name),
         qi(&ch.counted_col),
         qi(&world.metric_col),
     );
@@ -203,14 +203,14 @@ pub(super) fn build_retire_voided_zero_leaf_ledger(
     let void_id = world.mid_void_id();
     let void_val = &st_star.mid_void_val;
 
+    let mid_q = qi(&st_star.mid_table);
+    let leaf_q = qi(&st_star.leaf_table);
     let owner_keys = st_star.mid_fk_cols.names().into_iter()
-        .map(|col| format!("m.{}", qi(col))).collect::<Vec<_>>().join(", ");
+        .map(|col| format!("{mid_q}.{}", qi(col))).collect::<Vec<_>>().join(", ");
     let hop1_sql = format!(
-        "SELECT m.{}, m.{}, {owner_keys} FROM {} m LEFT JOIN {} l ON l.{} = m.{} WHERE m.{} = {} AND l.{} IS NULL;",
+        "SELECT {mid_q}.{}, {mid_q}.{}, {owner_keys} FROM {mid_q} LEFT JOIN {leaf_q} ON {leaf_q}.{} = {mid_q}.{} WHERE {mid_q}.{} = {} AND {leaf_q}.{} IS NULL;",
         qi(&st_star.mid_pk_col),
         qi(&st_star.mid_status_col),
-        qi(&st_star.mid_table),
-        qi(&st_star.leaf_table),
         qi(&st_star.leaf_mid_fk_col),
         qi(&st_star.mid_pk_col),
         qi(&st_star.mid_status_col),

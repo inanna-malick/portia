@@ -7,6 +7,10 @@ use std::collections::BTreeMap;
 pub struct ProseEvidence {
     pub request: String,
     pub language: crate::procedural_sql::ScenarioLanguage,
+    #[serde(default)]
+    pub persona: crate::procedural_sql::PersonaCard,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_modifiers: Vec<crate::procedural_sql::ModifierCard>,
     pub schema_visibility: crate::procedural_sql::SchemaVisibility,
     pub physical_identifiers: std::collections::BTreeSet<String>,
     #[serde(default, alias = "inherited_observations")]
@@ -118,6 +122,8 @@ impl ProseEvidence {
         Ok(Self {
             request: node.user_prompt.clone(),
             language: node.language(),
+            persona: node.session.actor.persona,
+            active_modifiers: node.active_modifiers(),
             schema_visibility: node.session.actor.schema_visibility,
             physical_identifiers: world.identifier_inventory().all_identifiers_lower(),
             inherited_history: inherited_history.to_vec(),

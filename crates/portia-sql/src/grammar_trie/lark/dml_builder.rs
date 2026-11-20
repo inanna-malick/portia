@@ -1,20 +1,21 @@
 //! Programmatic ANSI SQL Lark assembler with per-table scoped `UPDATE`, arity- & type-matched
-//! `INSERT`, and `DELETE` rules (zero substring-patching calls).
+//! `INSERT` (including 2-state required non-integer PK tracking), and `DELETE` rules.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-use portia_core::{ColumnSchema, GrammarCartridgeSpec, Mode, TableSchema};
+use portia_core::{CanonicalSqlType, ColumnSchema, GrammarCartridgeSpec, Mode, TableSchema};
 
-use crate::backend::SqlDialectKind;
-use crate::grammar_trie::sealed_mode_empty_payload_spec;
 use super::keywords_and_idents::{
-    cast_type_rule_for_dialect, compile_alias_dot_prefix_terminal,
-    compile_non_reserved_identifier_terminal, compile_schema_ident_terminal,
+    cast_type_rule_for_dialect, compile_non_reserved_identifier_terminal,
+    compile_schema_ident_terminal,
 };
 use super::numeric_exprs::{
     classify_typed_column_partition, column_homonym_key, emit_typed_expr_rules,
 };
+use super::select_scoping::{emit_scoped_expr_family, emit_select_scoping_rules, ScopedColumnTyping};
+use crate::backend::SqlDialectKind;
+use crate::grammar_trie::sealed_mode_empty_payload_spec;
 use crate::TableName;
 
 const PORTABLE_SQL_EXPR_CORE_LARK: &str =
@@ -40,8 +41,14 @@ impl PositionalSlotKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TableUpdateAssignKind {
     UntypedAnyColumn,
-    NumericOnly { num_term_name: String, num_term_def: String },
-    NonNumericOnly { non_num_term_name: String, non_num_term_def: String },
+    NumericOnly {
+        num_term_name: String,
+        num_term_def: String,
+    },
+    NonNumericOnly {
+        non_num_term_name: String,
+        non_num_term_def: String,
+    },
     Mixed {
         num_term_name: String,
         num_term_def: String,
@@ -51,12 +58,21 @@ enum TableUpdateAssignKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+struct RequiredPkInsertTerms {
+    pk_term_name: String,
+    pk_term_def: String,
+    other_term_name: String,
+    other_term_def: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum TableInsertSpec {
     UntypedAnyColumns,
     TypedColumns {
         col_term_name: String,
         col_term_def: String,
         positional_slots: Vec<PositionalSlotKind>,
+        required_non_int_pk: Option<RequiredPkInsertTerms>,
     },
 }
 
@@ -67,7 +83,7 @@ struct CompiledTableDmlSpec {
     insert_spec: TableInsertSpec,
 }
 
-fn deduplicated_schemas_for_dialect<'a>(
+pub(super) fn deduplicated_schemas_for_dialect<'a>(
     schemas: &'a [TableSchema],
     dialect: SqlDialectKind,
 ) -> Vec<&'a TableSchema> {
@@ -119,43 +135,118 @@ fn compile_table_update_assign(
     let non_num_def = compile_schema_ident_terminal(non_num_names, &non_num_term_name, dialect);
     match (num_def, non_num_def) {
         (Some(num_term_def), Some(non_num_term_def)) => TableUpdateAssignKind::Mixed {
-            num_term_name, num_term_def, non_num_term_name, non_num_term_def,
+            num_term_name,
+            num_term_def,
+            non_num_term_name,
+            non_num_term_def,
         },
-        (Some(num_term_def), None) => TableUpdateAssignKind::NumericOnly { num_term_name, num_term_def },
-        (None, Some(non_num_term_def)) => {
-            TableUpdateAssignKind::NonNumericOnly { non_num_term_name, non_num_term_def }
-        }
+        (Some(num_term_def), None) => TableUpdateAssignKind::NumericOnly {
+            num_term_name,
+            num_term_def,
+        },
+        (None, Some(non_num_term_def)) => TableUpdateAssignKind::NonNumericOnly {
+            non_num_term_name,
+            non_num_term_def,
+        },
         (None, None) => TableUpdateAssignKind::UntypedAnyColumn,
     }
 }
 
-fn compile_table_dml_specs(schemas: &[TableSchema], dialect: SqlDialectKind) -> Vec<CompiledTableDmlSpec> {
-    let dedup = deduplicated_schemas_for_dialect(schemas, dialect);
+fn compile_required_non_int_pk_terms(
+    table_idx: usize,
+    valid_cols: &[&ColumnSchema],
+    dialect: SqlDialectKind,
+) -> Option<RequiredPkInsertTerms> {
+    let req_pk_keys: BTreeSet<String> = valid_cols
+        .iter()
+        .filter(|c| {
+            c.is_primary_key() && c.col_type != CanonicalSqlType::Integer && !c.has_default
+        })
+        .map(|c| column_homonym_key(c.name.trim(), dialect))
+        .collect();
+    if req_pk_keys.is_empty() {
+        return None;
+    }
+    let (mut pk_names, mut other_names) = (Vec::new(), Vec::new());
+    for col in valid_cols {
+        let trimmed = col.name.trim();
+        if req_pk_keys.contains(&column_homonym_key(trimmed, dialect)) {
+            pk_names.push(trimmed);
+        } else {
+            other_names.push(trimmed);
+        }
+    }
+    let pk_term_name = format!("SCHEMA_T{table_idx}_REQ_PK_COL_IDENT");
+    let other_term_name = format!("SCHEMA_T{table_idx}_OTHER_COL_IDENT");
+    let pk_term_def = compile_schema_ident_terminal(pk_names, &pk_term_name, dialect)?;
+    let other_term_def = compile_schema_ident_terminal(other_names, &other_term_name, dialect)?;
+    Some(RequiredPkInsertTerms {
+        pk_term_name,
+        pk_term_def,
+        other_term_name,
+        other_term_def,
+    })
+}
+
+fn compile_table_dml_specs(
+    dedup: &[&TableSchema],
+    dialect: SqlDialectKind,
+) -> Vec<CompiledTableDmlSpec> {
     let mut specs = Vec::with_capacity(dedup.len());
-    for (idx, sc) in dedup.into_iter().filter(|sc| sc.relation_kind == portia_core::RelationKind::BaseTable).enumerate() {
+    for (idx, sc) in dedup
+        .iter()
+        .copied()
+        .filter(|sc| sc.relation_kind == portia_core::RelationKind::BaseTable)
+        .enumerate()
+    {
         let tbl_term_name = format!("SCHEMA_TBL_{idx}_IDENT");
         let Some(tbl_term_def) = compile_schema_ident_terminal(
-            std::iter::once(sc.table_name.as_str()), &tbl_term_name, dialect,
+            std::iter::once(sc.table_name.as_str()),
+            &tbl_term_name,
+            dialect,
         ) else {
             continue;
         };
-        let valid_cols: Vec<&ColumnSchema> =
-            sc.columns.iter().filter(|c| !c.name.trim().is_empty()).collect();
+        let valid_cols: Vec<&ColumnSchema> = sc
+            .columns
+            .iter()
+            .filter(|c| !c.name.trim().is_empty())
+            .collect();
         let update_assign = compile_table_update_assign(idx, &valid_cols, dialect);
         let col_term_name = format!("SCHEMA_T{idx}_COL_IDENT");
         let insert_spec = match compile_schema_ident_terminal(
-            valid_cols.iter().map(|c| c.name.as_str()), &col_term_name, dialect,
+            valid_cols.iter().map(|c| c.name.as_str()),
+            &col_term_name,
+            dialect,
         ) {
             Some(col_term_def) => {
                 let positional_slots = valid_cols
                     .iter()
-                    .map(|c| if c.col_type.is_numeric() { PositionalSlotKind::NumericNonStr } else { PositionalSlotKind::GeneralExpr })
+                    .map(|c| {
+                        if c.col_type.is_numeric() {
+                            PositionalSlotKind::NumericNonStr
+                        } else {
+                            PositionalSlotKind::GeneralExpr
+                        }
+                    })
                     .collect();
-                TableInsertSpec::TypedColumns { col_term_name, col_term_def, positional_slots }
+                let required_non_int_pk =
+                    compile_required_non_int_pk_terms(idx, &valid_cols, dialect);
+                TableInsertSpec::TypedColumns {
+                    col_term_name,
+                    col_term_def,
+                    positional_slots,
+                    required_non_int_pk,
+                }
             }
             None => TableInsertSpec::UntypedAnyColumns,
         };
-        specs.push(CompiledTableDmlSpec { tbl_term_name, tbl_term_def, update_assign, insert_spec });
+        specs.push(CompiledTableDmlSpec {
+            tbl_term_name,
+            tbl_term_def,
+            update_assign,
+            insert_spec,
+        });
     }
     specs
 }
@@ -180,20 +271,53 @@ fn emit_per_table_write_dml_rules(
     for (i, spec) in dml_specs.iter().enumerate() {
         terminal_defs.push(spec.tbl_term_def.clone());
         let tbl = &spec.tbl_term_name;
+        let wp = format!("w{i}_");
+
+        let dml_typing = match &spec.update_assign {
+            TableUpdateAssignKind::UntypedAnyColumn => ScopedColumnTyping::NonNumericOnly {
+                non_num_col_ref_rhs: format!("( {tbl} \".\" )? any_name"),
+            },
+            TableUpdateAssignKind::NumericOnly { num_term_name, .. } => {
+                ScopedColumnTyping::NumericOnly {
+                    num_col_ref_rhs: format!("( {tbl} \".\" )? {num_term_name}"),
+                }
+            }
+            TableUpdateAssignKind::NonNumericOnly {
+                non_num_term_name, ..
+            } => ScopedColumnTyping::NonNumericOnly {
+                non_num_col_ref_rhs: format!("( {tbl} \".\" )? {non_num_term_name}"),
+            },
+            TableUpdateAssignKind::Mixed {
+                num_term_name,
+                non_num_term_name,
+                ..
+            } => ScopedColumnTyping::Mixed {
+                num_col_ref_rhs: format!("( {tbl} \".\" )? {num_term_name}"),
+                non_num_col_ref_rhs: format!("( {tbl} \".\" )? {non_num_term_name}"),
+            },
+        };
+        emit_scoped_expr_family(out, &wp, &dml_typing, false, false);
+
         let _ = writeln!(
             out,
-            "update_t{i}\t: K_UPDATE {tbl} K_SET assign_t{i} ( \",\" assign_t{i} ){{0,7}} ( K_WHERE expr )?"
+            "update_t{i}\t: K_UPDATE {tbl} K_SET assign_t{i} ( \",\" assign_t{i} ){{0,3}} K_WHERE {wp}expr"
         );
         match &spec.update_assign {
             TableUpdateAssignKind::UntypedAnyColumn => {
-                let _ = writeln!(out, "assign_t{i}\t: any_name \"=\" expr");
+                let _ = writeln!(out, "assign_t{i}\t: any_name \"=\" {wp}expr");
             }
-            TableUpdateAssignKind::NumericOnly { num_term_name, num_term_def } => {
-                let _ = writeln!(out, "assign_t{i}\t: {num_term_name} \"=\" non_str_expr");
+            TableUpdateAssignKind::NumericOnly {
+                num_term_name,
+                num_term_def,
+            } => {
+                let _ = writeln!(out, "assign_t{i}\t: {num_term_name} \"=\" {wp}non_str_expr");
                 terminal_defs.push(num_term_def.clone());
             }
-            TableUpdateAssignKind::NonNumericOnly { non_num_term_name, non_num_term_def } => {
-                let _ = writeln!(out, "assign_t{i}\t: {non_num_term_name} \"=\" expr");
+            TableUpdateAssignKind::NonNumericOnly {
+                non_num_term_name,
+                non_num_term_def,
+            } => {
+                let _ = writeln!(out, "assign_t{i}\t: {non_num_term_name} \"=\" {wp}expr");
                 terminal_defs.push(non_num_term_def.clone());
             }
             TableUpdateAssignKind::Mixed {
@@ -204,7 +328,7 @@ fn emit_per_table_write_dml_rules(
             } => {
                 let _ = writeln!(
                     out,
-                    "assign_t{i}\t: {num_term_name} \"=\" non_str_expr | {non_num_term_name} \"=\" expr"
+                    "assign_t{i}\t: {num_term_name} \"=\" {wp}non_str_expr | {non_num_term_name} \"=\" {wp}expr"
                 );
                 terminal_defs.push(num_term_def.clone());
                 terminal_defs.push(non_num_term_def.clone());
@@ -218,14 +342,25 @@ fn emit_per_table_write_dml_rules(
                     "insert_t{i}\t: K_INSERT K_INTO {tbl} ( \"(\" any_name ( \",\" any_name )* \")\" )? K_VALUES \"(\" insert_any_val ( \",\" insert_any_val )* \")\" ( \",\" \"(\" insert_any_val ( \",\" insert_any_val )* \")\" )*"
                 );
             }
-            TableInsertSpec::TypedColumns { col_term_name, col_term_def, positional_slots } => {
+            TableInsertSpec::TypedColumns {
+                col_term_name,
+                col_term_def,
+                positional_slots,
+                required_non_int_pk,
+            } => {
                 terminal_defs.push(col_term_def.clone());
                 let col_count = positional_slots.len();
                 let mut tail_branches = Vec::with_capacity(2);
                 if col_count <= MAX_POSITIONAL_INSERT_ARITY {
-                    let full_slots: Vec<&str> =
-                        positional_slots.iter().map(|s| s.lark_nonterminal()).collect();
-                    let _ = writeln!(out, "tuple_full_t{i}\t: \"(\" {} \")\"", full_slots.join(" \",\" "));
+                    let full_slots: Vec<&str> = positional_slots
+                        .iter()
+                        .map(|s| s.lark_nonterminal())
+                        .collect();
+                    let _ = writeln!(
+                        out,
+                        "tuple_full_t{i}\t: \"(\" {} \")\"",
+                        full_slots.join(" \",\" ")
+                    );
                     tail_branches.push(format!("K_VALUES tuple_full_t{i} ( \",\" tuple_full_t{i} )*"));
                 }
                 tail_branches.push(format!("\"(\" insert_open_1_t{i}"));
@@ -234,28 +369,74 @@ fn emit_per_table_write_dml_rules(
 
                 let exact_cap = col_count.min(MAX_EXACT_EXPLICIT_INSERT_ARITY);
                 max_exact_arity = max_exact_arity.max(exact_cap);
-                for n in 1..exact_cap {
-                    let next = n + 1;
+
+                if let Some(req_pk) = required_non_int_pk {
+                    terminal_defs.push(req_pk.pk_term_def.clone());
+                    terminal_defs.push(req_pk.other_term_def.clone());
+                    let pk_t = &req_pk.pk_term_name;
+                    let oth_t = &req_pk.other_term_name;
                     let _ = writeln!(
                         out,
-                        "insert_open_{n}_t{i}\t: {col_term_name} ( \")\" insert_after_cols_{n} | \",\" insert_open_{next}_t{i} )"
+                        "insert_open_1_t{i}\t: {pk_t} ( \")\" insert_after_cols_1 | \",\" insert_open_seen_2_t{i} ) | {oth_t} \",\" insert_open_unseen_2_t{i}"
                     );
-                }
-                if col_count > MAX_EXACT_EXPLICIT_INSERT_ARITY {
-                    needs_nine_plus = true;
-                    let _ = writeln!(
-                        out,
-                        "insert_open_{exact_cap}_t{i}\t: {col_term_name} ( \")\" insert_after_cols_{exact_cap} | \",\" {col_term_name} ( \",\" {col_term_name} )* \")\" insert_after_cols_overflow )"
-                    );
+                    for n in 2..exact_cap {
+                        let next = n + 1;
+                        let _ = writeln!(
+                            out,
+                            "insert_open_unseen_{n}_t{i}\t: {pk_t} ( \")\" insert_after_cols_{n} | \",\" insert_open_seen_{next}_t{i} ) | {oth_t} \",\" insert_open_unseen_{next}_t{i}"
+                        );
+                        let _ = writeln!(
+                            out,
+                            "insert_open_seen_{n}_t{i}\t: {col_term_name} ( \")\" insert_after_cols_{n} | \",\" insert_open_seen_{next}_t{i} )"
+                        );
+                    }
+                    if col_count > MAX_EXACT_EXPLICIT_INSERT_ARITY {
+                        needs_nine_plus = true;
+                        let _ = writeln!(
+                            out,
+                            "insert_open_unseen_{exact_cap}_t{i}\t: {pk_t} ( \")\" insert_after_cols_{exact_cap} | \",\" {col_term_name} ( \",\" {col_term_name} )* \")\" insert_after_cols_overflow ) | {oth_t} \",\" ( {oth_t} \",\" )* {pk_t} ( \",\" {col_term_name} )* \")\" insert_after_cols_overflow"
+                        );
+                        let _ = writeln!(
+                            out,
+                            "insert_open_seen_{exact_cap}_t{i}\t: {col_term_name} ( \")\" insert_after_cols_{exact_cap} | \",\" {col_term_name} ( \",\" {col_term_name} )* \")\" insert_after_cols_overflow )"
+                        );
+                    } else {
+                        let _ = writeln!(
+                            out,
+                            "insert_open_unseen_{exact_cap}_t{i}\t: {pk_t} \")\" insert_after_cols_{exact_cap}"
+                        );
+                        let _ = writeln!(
+                            out,
+                            "insert_open_seen_{exact_cap}_t{i}\t: {col_term_name} \")\" insert_after_cols_{exact_cap}"
+                        );
+                    }
                 } else {
-                    let _ = writeln!(
-                        out,
-                        "insert_open_{exact_cap}_t{i}\t: {col_term_name} \")\" insert_after_cols_{exact_cap}"
-                    );
+                    for n in 1..exact_cap {
+                        let next = n + 1;
+                        let _ = writeln!(
+                            out,
+                            "insert_open_{n}_t{i}\t: {col_term_name} ( \")\" insert_after_cols_{n} | \",\" insert_open_{next}_t{i} )"
+                        );
+                    }
+                    if col_count > MAX_EXACT_EXPLICIT_INSERT_ARITY {
+                        needs_nine_plus = true;
+                        let _ = writeln!(
+                            out,
+                            "insert_open_{exact_cap}_t{i}\t: {col_term_name} ( \")\" insert_after_cols_{exact_cap} | \",\" {col_term_name} ( \",\" {col_term_name} )* \")\" insert_after_cols_overflow )"
+                        );
+                    } else {
+                        let _ = writeln!(
+                            out,
+                            "insert_open_{exact_cap}_t{i}\t: {col_term_name} \")\" insert_after_cols_{exact_cap}"
+                        );
+                    }
                 }
             }
         }
-        let _ = writeln!(out, "delete_t{i}\t: K_DELETE K_FROM {tbl} ( K_WHERE expr )?");
+        let _ = writeln!(
+            out,
+            "delete_t{i}\t: K_DELETE K_FROM {tbl} K_WHERE {wp}expr"
+        );
     }
 
     for n in 1..=max_exact_arity {
@@ -284,6 +465,7 @@ pub(super) fn assemble_specialized_portable_lark(
     start_rule: &str,
     mode: Mode,
     dialect: SqlDialectKind,
+    executed_epoch_reads: &[String],
 ) -> GrammarCartridgeSpec {
     let Some(table_term_def) = compile_schema_ident_terminal(
         schemas.iter().map(|sc| sc.table_name.as_str()),
@@ -300,13 +482,19 @@ pub(super) fn assemble_specialized_portable_lark(
     }
 
     let col_term_def = compile_schema_ident_terminal(
-        schemas.iter().flat_map(|sc| sc.columns.iter().map(|c| c.name.as_str())),
+        schemas
+            .iter()
+            .flat_map(|sc| sc.columns.iter().map(|c| c.name.as_str())),
         "SCHEMA_COLUMN_IDENT",
         dialect,
     );
-    let column_rhs = if col_term_def.is_some() { "SCHEMA_COLUMN_IDENT" } else { "any_name" };
+    let column_rhs = if col_term_def.is_some() {
+        "SCHEMA_COLUMN_IDENT"
+    } else {
+        "any_name"
+    };
 
-    let mut out = String::with_capacity(PORTABLE_SQL_EXPR_CORE_LARK.len() + 2048);
+    let mut out = String::with_capacity(PORTABLE_SQL_EXPR_CORE_LARK.len() + 4096);
     let _ = writeln!(out, "{start_rule}\n");
 
     let mut terminal_defs = vec![table_term_def];
@@ -314,8 +502,9 @@ pub(super) fn assemble_specialized_portable_lark(
         terminal_defs.push(c_def);
     }
 
+    let dedup = deduplicated_schemas_for_dialect(schemas, dialect);
     if matches!(mode, Mode::Write) {
-        let dml_specs = compile_table_dml_specs(schemas, dialect);
+        let dml_specs = compile_table_dml_specs(&dedup, dialect);
         if dml_specs.is_empty() {
             return sealed_mode_empty_payload_spec(mode);
         }
@@ -327,10 +516,19 @@ pub(super) fn assemble_specialized_portable_lark(
     let _ = writeln!(out, "column_name\t: {column_rhs}");
 
     let partition = classify_typed_column_partition(schemas, dialect);
-    emit_typed_expr_rules(&mut out, &mut terminal_defs, &partition);
+    let emit_full_select = matches!(mode, Mode::Read) || start_rule.contains("select_stmt");
+    let qual_rules = emit_select_scoping_rules(
+        &mut out,
+        &mut terminal_defs,
+        &dedup,
+        &partition,
+        dialect,
+        emit_full_select,
+        executed_epoch_reads,
+    );
+    emit_typed_expr_rules(&mut out, &mut terminal_defs, &partition, &qual_rules);
     let _ = writeln!(out, "{}\n", cast_type_rule_for_dialect(dialect));
     out.push_str(PORTABLE_SQL_EXPR_CORE_LARK);
-    let _ = writeln!(out, "{}", compile_alias_dot_prefix_terminal(schemas));
     let _ = writeln!(out, "{}", compile_non_reserved_identifier_terminal());
     for term_def in terminal_defs {
         let _ = writeln!(out, "{term_def}");

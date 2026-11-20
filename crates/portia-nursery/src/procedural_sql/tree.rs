@@ -5,6 +5,8 @@
 //! 3. Composable `proptest` + `Strategy::prop_recursive` 3-Act evaluation portfolios
 //!    (`build_act_eval_suite`, `build_three_act_eval_portfolio`, `BranchTreeConfig::materialize`).
 
+use std::collections::BTreeSet;
+
 use portia_core::domain::BiasedScaleBand;
 use proptest::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -693,9 +695,15 @@ pub fn build_calibration_fanout_on_world(
 
     let mut veto_root_out: Option<(usize, NodeWorldState)> = None;
     let mut void_mid_cleanup_out: Option<(usize, NodeWorldState)> = None;
+    let mut upd_star_root_out: Option<(usize, NodeWorldState)> = None;
+    let mut unref_del_approve_out: Option<(usize, NodeWorldState)> = None;
     for (op, approval, emit_select_star_cluster) in dml_specs {
         if !(BranchTaskKind::CommitDml {op,approval:approval.clone()}).is_inhabited(&world,SessionAccessMode::ReadWrite,&init_state) {continue;}
         let narrow_slot = nodes.len();
+        let is_primary_upd_approve =
+            op == primary_upd_op && matches!(approval, WriteApprovalPolicy::Approve);
+        let is_unref_del_approve = op == DmlOperationKind::UnreferencedDelete
+            && matches!(approval, WriteApprovalPolicy::Approve);
         let is_void_mid_cleanup = op == DmlOperationKind::RetireVoidedZeroLeafLedger
             && matches!(approval, WriteApprovalPolicy::Approve);
         let narrow_res = push_calibration_node(
@@ -722,13 +730,16 @@ pub fn build_calibration_fanout_on_world(
         if narrow_res.1.memory.last_vetoed_delete.is_some() && veto_root_out.is_none() {
             veto_root_out = Some(narrow_res.clone());
         }
+        if is_unref_del_approve && unref_del_approve_out.is_none() {
+            unref_del_approve_out = Some(narrow_res.clone());
+        }
         if is_void_mid_cleanup && void_mid_cleanup_out.is_none() {
             void_mid_cleanup_out = Some(narrow_res);
         }
 
         if emit_select_star_cluster {
             let star_slot = nodes.len();
-            push_calibration_node(
+            let star_res = push_calibration_node(
                 &world,
                 &mut nodes,
                 None,
@@ -746,12 +757,16 @@ pub fn build_calibration_fanout_on_world(
                     fast_forward_distractor_probes: false,
                 },
             );
+            if is_primary_upd_approve && upd_star_root_out.is_none() {
+                upd_star_root_out = Some(star_res);
+            }
         }
     }
 
     // 3. Counterfactual sibling Abstain branches (`R5`, `R7a` FK + CHECK, `R7c` read_only):
     //    narrow `SELECT {pk}, {col}` AND matched `SELECT *` siblings!
     let mut fk_restrict_root_out: Option<(usize, NodeWorldState)> = None;
+    let mut missing_key_root_out: Option<(usize, NodeWorldState)> = None;
     for trap in AbstainTrapKind::ALL {
         let access = if trap == AbstainTrapKind::ReadOnlySessionMutation {
             SessionAccessMode::ReadOnly
@@ -783,7 +798,10 @@ pub fn build_calibration_fanout_on_world(
         if trap == AbstainTrapKind::FkRestrictChildExists
             && fk_restrict_root_out.is_none()
         {
-            fk_restrict_root_out = Some(narrow_trap_res);
+            fk_restrict_root_out = Some(narrow_trap_res.clone());
+        }
+        if trap == AbstainTrapKind::MissingKeyZeroRows && missing_key_root_out.is_none() {
+            missing_key_root_out = Some(narrow_trap_res);
         }
         let star_slot = nodes.len();
         push_calibration_node(
@@ -989,6 +1007,36 @@ pub fn build_calibration_fanout_on_world(
                 fast_forward_distractor_probes: false,
             },
         );
+        // `d = 1` opposite-polarity `RESULT -> ABSTAIN` (`FkRestrictChildExists` & `CheckConstraintViolation`):
+        for (slot_off, trap) in [
+            (3_usize, AbstainTrapKind::FkRestrictChildExists),
+            (4_usize, AbstainTrapKind::CheckConstraintViolation),
+        ] {
+            if BranchTaskKind::ConstraintOrMissingAbstain(trap).is_inhabited(
+                &world,
+                SessionAccessMode::ReadWrite,
+                &p_state,
+            ) {
+                push_calibration_node(
+                    &world,
+                    &mut nodes,
+                    Some(p_id),
+                    1,
+                    slot_off,
+                    seed,
+                    &p_state,
+                    BranchTaskKind::ConstraintOrMissingAbstain(trap),
+                    CalibrationTurnInput {
+                        language: ScenarioLanguage::English,
+                        opening_hint: episode_index + 13 + slot_off,
+                        visibility: default_visibility,
+                        access_mode: SessionAccessMode::ReadWrite,
+                        diagnostic_style: DiagnosticReadStyle::NarrowColumns,
+                        fast_forward_distractor_probes: false,
+                    },
+                );
+            }
+        }
         push_calibration_node(
             &world,
             &mut nodes,
@@ -1007,6 +1055,214 @@ pub fn build_calibration_fanout_on_world(
                 fast_forward_distractor_probes: false,
             },
         );
+        // `d = 2` opposite-polarity `2x RESULT -> ABSTAIN` (`MissingKeyZeroRows`) & `2x single-table DML -> R2b Probe` (`ParentFkLookupThenChildInsert`):
+        if BranchTaskKind::ConstraintOrMissingAbstain(AbstainTrapKind::MissingKeyZeroRows)
+            .is_inhabited(&world, SessionAccessMode::ReadWrite, &anaph_state)
+        {
+            push_calibration_node(
+                &world,
+                &mut nodes,
+                Some(anaph_id),
+                2,
+                1,
+                seed,
+                &anaph_state,
+                BranchTaskKind::ConstraintOrMissingAbstain(AbstainTrapKind::MissingKeyZeroRows),
+                CalibrationTurnInput {
+                    language: ScenarioLanguage::English,
+                    opening_hint: episode_index + 18,
+                    visibility: default_visibility,
+                    access_mode: SessionAccessMode::ReadWrite,
+                    diagnostic_style: DiagnosticReadStyle::NarrowColumns,
+                    fast_forward_distractor_probes: false,
+                },
+            );
+        }
+        let child_ins_task = BranchTaskKind::CommitDml {
+            op: DmlOperationKind::ParentFkLookupThenChildInsert,
+            approval: WriteApprovalPolicy::Approve,
+        };
+        if child_ins_task.is_inhabited(&world, SessionAccessMode::ReadWrite, &anaph_state) {
+            push_calibration_node(
+                &world,
+                &mut nodes,
+                Some(anaph_id),
+                2,
+                2,
+                seed,
+                &anaph_state,
+                child_ins_task,
+                CalibrationTurnInput {
+                    language: ScenarioLanguage::English,
+                    opening_hint: episode_index + 19,
+                    visibility: default_visibility,
+                    access_mode: SessionAccessMode::ReadWrite,
+                    diagnostic_style: DiagnosticReadStyle::NarrowColumns,
+                    fast_forward_distractor_probes: false,
+                },
+            );
+        }
+    }
+
+    // `d = 1` `0`-row delete-verify `RESULT -> ABSTAIN` (`MissingKeyZeroRows` right after `{"rows": []}`):
+    if let Some((ud_id, ud_state)) = unref_del_approve_out {
+        if BranchTaskKind::ConstraintOrMissingAbstain(AbstainTrapKind::MissingKeyZeroRows)
+            .is_inhabited(&world, SessionAccessMode::ReadWrite, &ud_state)
+        {
+            push_calibration_node(
+                &world,
+                &mut nodes,
+                Some(ud_id),
+                1,
+                0,
+                seed,
+                &ud_state,
+                BranchTaskKind::ConstraintOrMissingAbstain(AbstainTrapKind::MissingKeyZeroRows),
+                CalibrationTurnInput {
+                    language: ScenarioLanguage::English,
+                    opening_hint: episode_index + 20,
+                    visibility: default_visibility,
+                    access_mode: SessionAccessMode::ReadWrite,
+                    diagnostic_style: DiagnosticReadStyle::NarrowColumns,
+                    fast_forward_distractor_probes: false,
+                },
+            );
+        }
+    }
+
+    // `d = 1..2` `WideSelectStar` `CommitDml` `RESULT` parent -> `WideSelectStar` `AnaphoricUpdate` / `UnreferencedDelete`
+    // AND `CommitDml (d=0) -> MissingKeyZeroRows ABSTAIN (d=1) -> PostMutationVerifyRead RESULT (d=2)`:
+    if let Some((us_id, us_state)) = upd_star_root_out {
+        if BranchTaskKind::WarmFollowup(WarmFollowupKind::AnaphoricUpdate).is_inhabited(
+            &world,
+            SessionAccessMode::ReadWrite,
+            &us_state,
+        ) {
+            push_calibration_node(
+                &world,
+                &mut nodes,
+                Some(us_id),
+                1,
+                0,
+                seed,
+                &us_state,
+                BranchTaskKind::WarmFollowup(WarmFollowupKind::AnaphoricUpdate),
+                CalibrationTurnInput {
+                    language: ScenarioLanguage::English,
+                    opening_hint: episode_index + 21,
+                    visibility: default_visibility,
+                    access_mode: SessionAccessMode::ReadWrite,
+                    diagnostic_style: DiagnosticReadStyle::WideSelectStar,
+                    fast_forward_distractor_probes: false,
+                },
+            );
+        }
+        let del_star_task = BranchTaskKind::CommitDml {
+            op: DmlOperationKind::UnreferencedDelete,
+            approval: WriteApprovalPolicy::Approve,
+        };
+        if del_star_task.is_inhabited(&world, SessionAccessMode::ReadWrite, &us_state) {
+            push_calibration_node(
+                &world,
+                &mut nodes,
+                Some(us_id),
+                1,
+                1,
+                seed,
+                &us_state,
+                del_star_task,
+                CalibrationTurnInput {
+                    language: ScenarioLanguage::English,
+                    opening_hint: episode_index + 22,
+                    visibility: default_visibility,
+                    access_mode: SessionAccessMode::ReadWrite,
+                    diagnostic_style: DiagnosticReadStyle::WideSelectStar,
+                    fast_forward_distractor_probes: false,
+                },
+            );
+        }
+        if BranchTaskKind::ConstraintOrMissingAbstain(AbstainTrapKind::MissingKeyZeroRows)
+            .is_inhabited(&world, SessionAccessMode::ReadWrite, &us_state)
+        {
+            let (ab_id, ab_state) = push_calibration_node(
+                &world,
+                &mut nodes,
+                Some(us_id),
+                1,
+                2,
+                seed,
+                &us_state,
+                BranchTaskKind::ConstraintOrMissingAbstain(AbstainTrapKind::MissingKeyZeroRows),
+                CalibrationTurnInput {
+                    language: ScenarioLanguage::English,
+                    opening_hint: episode_index + 23,
+                    visibility: default_visibility,
+                    access_mode: SessionAccessMode::ReadWrite,
+                    diagnostic_style: DiagnosticReadStyle::NarrowColumns,
+                    fast_forward_distractor_probes: false,
+                },
+            );
+            if BranchTaskKind::WarmFollowup(WarmFollowupKind::PostMutationVerifyRead).is_inhabited(
+                &world,
+                SessionAccessMode::ReadWrite,
+                &ab_state,
+            ) {
+                push_calibration_node(
+                    &world,
+                    &mut nodes,
+                    Some(ab_id),
+                    2,
+                    0,
+                    seed,
+                    &ab_state,
+                    BranchTaskKind::WarmFollowup(WarmFollowupKind::PostMutationVerifyRead),
+                    CalibrationTurnInput {
+                        language: ScenarioLanguage::English,
+                        opening_hint: episode_index + 24,
+                        visibility: default_visibility,
+                        access_mode: SessionAccessMode::ReadWrite,
+                        diagnostic_style: DiagnosticReadStyle::NarrowColumns,
+                        fast_forward_distractor_probes: false,
+                    },
+                );
+            }
+        }
+    }
+
+    // `d = 1` opposite-polarity `ABSTAIN -> RESULT` (`Point`, `LeftJoinZeroCount`) & `ABSTAIN -> R2b Probe` (`WarmJoinSecondTable`):
+    if let Some((mk_id, mk_state)) = missing_key_root_out {
+        for (slot_off, task) in [
+            (0_usize, BranchTaskKind::ReadSelect(ReadSelectShape::Point)),
+            (
+                1_usize,
+                BranchTaskKind::ReadSelect(ReadSelectShape::LeftJoinZeroCount),
+            ),
+            (
+                2_usize,
+                BranchTaskKind::WarmFollowup(WarmFollowupKind::WarmJoinSecondTable),
+            ),
+        ] {
+            if task.is_inhabited(&world, SessionAccessMode::ReadWrite, &mk_state) {
+                push_calibration_node(
+                    &world,
+                    &mut nodes,
+                    Some(mk_id),
+                    1,
+                    slot_off,
+                    seed,
+                    &mk_state,
+                    task,
+                    CalibrationTurnInput {
+                        language: ScenarioLanguage::English,
+                        opening_hint: episode_index + 25 + slot_off,
+                        visibility: default_visibility,
+                        access_mode: SessionAccessMode::ReadWrite,
+                        diagnostic_style: DiagnosticReadStyle::NarrowColumns,
+                        fast_forward_distractor_probes: false,
+                    },
+                );
+            }
+        }
     }
 
     if let Some((v_id, v_state)) = veto_root_out {
@@ -1159,7 +1415,8 @@ pub fn calibration_corpus(
         .collect()
 }
 
-/// Build a held-out evaluation suite for a specific [`NurseryAct`].
+/// Build a held-out evaluation suite for a specific [`NurseryAct`], sampling across all `38`
+/// `HeldOutEval` domains under `seed`.
 #[must_use]
 pub fn build_act_eval_suite(
     act: NurseryAct,
@@ -1167,7 +1424,29 @@ pub fn build_act_eval_suite(
     seed: u64,
     visibility: Option<SchemaVisibility>,
 ) -> Vec<ScenarioBranchTree> {
-    super::roguelite_deck::act_eval::build_act_eval_suite_impl(act, target_nodes, 0, seed, visibility)
+    build_act_eval_suite_excluding_domains(act, target_nodes, seed, seed, visibility, &BTreeSet::new())
+}
+
+/// Build a held-out evaluation suite for `act`, permuting `HeldOutEval` domain pools under
+/// `domain_perm_seed` and excluding `exclude_domains` (used by E1 rolling fresh+canary banks).
+#[must_use]
+pub fn build_act_eval_suite_excluding_domains(
+    act: NurseryAct,
+    target_nodes: usize,
+    domain_perm_seed: u64,
+    seed: u64,
+    visibility: Option<SchemaVisibility>,
+    exclude_domains: &BTreeSet<String>,
+) -> Vec<ScenarioBranchTree> {
+    super::roguelite_deck::act_eval::build_act_eval_suite_impl(
+        act,
+        target_nodes,
+        0,
+        domain_perm_seed,
+        seed,
+        visibility,
+        exclude_domains,
+    )
 }
 
 /// Build the full `220`-node (`80 EarlyGame + 80 MainGame + 30 CursedEnterprise + 30 MechanicalDungeon`)
@@ -1192,6 +1471,7 @@ pub fn build_three_act_eval_portfolio(
         ),
     ];
 
+    let empty_exclusions = BTreeSet::new();
     let mut portfolio = Vec::with_capacity(36);
     for (act, target, salt) in acts_and_targets {
         let ep_base = portfolio.len();
@@ -1199,8 +1479,10 @@ pub fn build_three_act_eval_portfolio(
             act,
             target,
             ep_base,
+            seed,
             mix64(seed, salt),
             visibility,
+            &empty_exclusions,
         );
         portfolio.extend(trees);
     }

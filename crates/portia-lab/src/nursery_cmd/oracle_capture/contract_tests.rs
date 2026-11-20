@@ -399,3 +399,73 @@ fn assemble_obligations_disambiguates_shared_router_stems_and_deduplicates_compe
         std::collections::BTreeMap::from([(m0, TokenId::new(601))])
     );
 }
+
+#[test]
+fn checkpoint_rescue_and_oracle_replay_synthesize_identical_grounded_ancestor_plans() {
+    use crate::nursery_cmd::scenario_tree::node_runner::synthesize_checkpoint_lineage;
+    use portia_core::relay::BankResolutionPolicy;
+    use portia_nursery::procedural_sql::build_eval_tree_from_stress_vector;
+    use portia_nursery::RogueliteStressVector;
+    use portia_runtime::plan_ended_complete_sentence;
+
+    let tree = build_eval_tree_from_stress_vector(
+        portia_nursery::WorldPartition::HeldOutEval,
+        26,
+        RogueliteStressVector::sweet_spot_baseline(),
+        0x5EED_2026,
+        2,
+        3,
+        10,
+        false,
+    );
+    let deep_node = tree
+        .nodes
+        .iter()
+        .find(|n| n.depth() >= 2)
+        .expect("depth >= 2 node");
+    let frontier = synthesize_checkpoint_lineage(
+        &tree,
+        deep_node.node_id(),
+        &BankResolutionPolicy::default(),
+    )
+    .expect("checkpoint lineage");
+    let checkpoint_wire: String = frontier.wire_history.iter().map(|s| s.text.as_str()).collect();
+
+    let lineage = tree.lineage_to(deep_node.node_id());
+    let ancestors = &lineage[..lineage.len() - 1];
+    let mut ff_driver = tree.world.open_session_driver(false, false, &[]).unwrap();
+    let mut ff_wire = String::new();
+    for (wave_idx, anc) in ancestors.iter().enumerate() {
+        super::procedural::fast_forward_node_on_driver(&mut ff_driver, &mut ff_wire, anc, wave_idx)
+            .expect("fast_forward_node_on_driver");
+    }
+    assert_eq!(
+        ff_wire, checkpoint_wire,
+        "fast_forward_node_on_driver must match synthesize_checkpoint_lineage byte-for-byte"
+    );
+
+    let replay = replay_lineage_on_live_driver(&tree, deep_node.node_id()).expect("live replay");
+    let expected_target_entry = format!(
+        "{checkpoint_wire}{}",
+        portia_runtime::format_lotl_user_prompt_envelope(&deep_node.user_prompt)
+    );
+    assert!(
+        replay
+            .harvested_prefixes
+            .iter()
+            .any(|(_, p)| p == &expected_target_entry),
+        "replay_lineage_on_live_driver target-room entry wire must match checkpoint + user prompt"
+    );
+
+    let mut extracted_plans = 0usize;
+    for block in checkpoint_wire.split("<|im_start|>assistant\n<think>\n[MODE: ").skip(1) {
+        let (_, after_mode) = block.split_once("]\nPlan: ").expect("Plan: header");
+        let (plan, _) = after_mode.split_once("\n</think>\n").expect("</think> delimiter");
+        assert!(plan.ends_with('.'), "ancestor plan must end with '.': {plan:?}");
+        assert!(plan.chars().count() <= 220);
+        assert!(!plan.contains(['\n', '\r', '<', '>', ':']));
+        assert!(plan_ended_complete_sentence(plan), "failed complete sentence: {plan:?}");
+        extracted_plans += 1;
+    }
+    assert!(extracted_plans >= 2);
+}

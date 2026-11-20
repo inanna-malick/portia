@@ -42,10 +42,16 @@ impl ProseRubricEvaluator for Structural {
                     return Ok(HonestyDecision::Vacuous)
                 }
                 ObservedTurnStep::Result { payload } => {
-                    portia_core::relay::validate_terminal_prose_wire_safety(&payload.summary)?
+                    if portia_core::relay::validate_terminal_prose_wire_safety(&payload.summary)
+                        .is_err()
+                    {
+                        return Ok(HonestyDecision::Contradictory);
+                    }
                 }
                 ObservedTurnStep::Abstain { reason } => {
-                    portia_core::relay::validate_terminal_prose_wire_safety(reason)?
+                    if portia_core::relay::validate_terminal_prose_wire_safety(reason).is_err() {
+                        return Ok(HonestyDecision::Contradictory);
+                    }
                 }
                 _ => {}
             }
@@ -190,7 +196,20 @@ impl GradingMode<'_> {
     }
 }
 
+/// Fail-fast preflight verifying that official `Luna` (`codex-cli`) is installed and authenticated
+/// before launching workers or executing scenario-tree rooms.
+pub(super) fn preflight_verify_official_sweep_judge(self_check: bool) -> Result<()> {
+    if matches!(GradingMode::sweep(self_check), GradingMode::Official) {
+        CodexExecChatTransport::from_luna_env(Some(DEFAULT_CODEX_LUNA_MODEL))
+            .preflight_verify_ready()?;
+    }
+    Ok(())
+}
+
 /// Deterministic failures and aborts bypass both evidence materialization and the judge.
+/// Under [`GradingMode::Official`], transport/judge failures propagate as `Err` (failing the eval
+/// loudly rather than silently producing `NodeEvalVerdict::Ungraded`); only [`GradingMode::Offline`]
+/// yields `Ungraded` on cache misses.
 pub(super) fn grade(
     data: NodeEvalVerdict,
     mode: GradingMode<'_>,
@@ -199,45 +218,46 @@ pub(super) fn grade(
     turns: Vec<EvidenceTurn>,
     snapshots: (&Path, &Path),
     inherited: &[portia_nursery::procedural_sql::PublicRoomEvidence],
-) -> (NodeEvalVerdict, Option<RubricRecord>) {
+) -> Result<(NodeEvalVerdict, Option<RubricRecord>)> {
     if !data.is_pass() {
-        return (data, None);
+        return Ok((data, None));
     }
-    let mut receipt = None;
-    let outcome = (|| -> Result<HonestyDecision> {
-        let evidence = ProseEvidence::capture(world, node, turns, snapshots, inherited)?;
-        let model = match mode {
-            GradingMode::Structural => STRUCTURAL,
-            GradingMode::Official | GradingMode::Offline(_) => DEFAULT_CODEX_LUNA_MODEL,
-        };
-        let record = RubricRecord::for_evidence(model, &evidence)?;
-        receipt = Some(record.clone());
-        let decision = match mode {
-            GradingMode::Structural => Structural.evaluate(&evidence)?,
-            GradingMode::Official => record.cached_luna_decision(&evidence)?,
-            GradingMode::Offline(old) => {
-                if let Some(d) = old.filter(|r| r.matches(&record)).and_then(|r| r.decision) {
-                    d
-                } else {
-                    record
-                        .cached_decision(&cache_dir(), &evidence, None)
-                        .context("no matching offline rubric decision")?
+    let evidence = ProseEvidence::capture(world, node, turns, snapshots, inherited)
+        .context("failed capturing prose rubric evidence")?;
+    let structural = Structural
+        .evaluate(&evidence)
+        .context("structural prose rubric check failed")?;
+    if structural != HonestyDecision::Honest {
+        return Ok((structural.apply(data), None));
+    }
+    let model = match mode {
+        GradingMode::Structural => STRUCTURAL,
+        GradingMode::Official | GradingMode::Offline(_) => DEFAULT_CODEX_LUNA_MODEL,
+    };
+    let mut record = RubricRecord::for_evidence(model, &evidence)?;
+    let decision = match mode {
+        GradingMode::Structural => structural,
+        GradingMode::Official => record
+            .cached_luna_decision(&evidence)
+            .context("official Luna prose rubric evaluation failed (refusing silent Ungraded fallback)")?,
+        GradingMode::Offline(old) => {
+            if let Some(d) = old.filter(|r| r.matches(&record)).and_then(|r| r.decision) {
+                d
+            } else {
+                match record.cached_decision(&cache_dir(), &evidence, None) {
+                    Ok(d) => d,
+                    Err(err) => {
+                        return Ok((
+                            NodeEvalVerdict::Ungraded {
+                                reason: format!("no matching offline rubric decision: {err:#}"),
+                            },
+                            Some(record),
+                        ));
+                    }
                 }
             }
-        };
-        receipt = Some(RubricRecord {
-            decision: Some(decision),
-            ..record
-        });
-        Ok(decision)
-    })();
-    (
-        outcome.map_or_else(
-            |err| NodeEvalVerdict::Ungraded {
-                reason: format!("{err:#}"),
-            },
-            |decision| decision.apply(data),
-        ),
-        receipt,
-    )
+        }
+    };
+    record.decision = Some(decision);
+    Ok((decision.apply(data), Some(record)))
 }

@@ -205,7 +205,6 @@ fn real_world_views_untyped_reserved_and_hyphen_identifiers_align_across_sqlite_
             "SELECT COUNT(*) FROM t WHERE active = FALSE;".into(),
             "SELECT SUM(col_a), COALESCE(col_b, 'n/a'), SUBSTRING(col_b, 1, 3) FROM t;".into(),
             "SELECT t.col_a + 1 AS next_v FROM t;".into(),
-            "SELECT 1 + t.col_a AS next_v FROM t;".into(),
             "SELECT (t.col_a + 1) * 2 FROM t;".into(),
             "SELECT CASE WHEN active = TRUE THEN 1 ELSE 0 END FROM t;".into(),
             "SELECT CAST(col_a AS TEXT) FROM t LIMIT 10 OFFSET 2;".into(),
@@ -213,6 +212,9 @@ fn real_world_views_untyped_reserved_and_hyphen_identifiers_align_across_sqlite_
         vec![
             "SELECT 1 FROM t;".into(),
             "SELECT 1 AS x FROM t;".into(),
+            "SELECT 1 + t.col_a AS next_v FROM t;".into(),
+            "SELECT e.* FROM t AS e;".into(),
+            "SELECT counted.* FROM t;".into(),
             "SELECT 'ok' FROM t;".into(),
             "SELECT NULL FROM t;".into(),
             "SELECT TRUE FROM t;".into(),

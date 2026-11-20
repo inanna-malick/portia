@@ -107,12 +107,32 @@ impl ModelScaleTier {
     }
 }
 
+const fn default_max_aux_subcones() -> usize {
+    3
+}
+
+const fn default_min_aux_cos() -> f64 {
+    0.90
+}
+
+const fn default_max_target_subcones() -> usize {
+    2
+}
+
 /// Single `ker(W_U_top)` witness carrier wire in the mid-to-late [`DarkRibbonBridgePlan`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DarkRibbonWireSpec {
     #[serde(rename = "rule_id")]
     pub rule: EpistemicRuleTag,
     pub dual_seat_at_target: bool,
+    #[serde(default = "default_max_aux_subcones")]
+    pub max_aux_subcones: usize,
+    #[serde(default = "default_min_aux_cos")]
+    pub min_aux_cos: f64,
+    #[serde(default = "default_max_target_subcones")]
+    pub max_target_subcones: usize,
+    #[serde(default)]
+    pub per_subcone_geodesic_arcs: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub counterfactual_twin_repel: Vec<EpistemicRuleTag>,
 }
@@ -195,11 +215,24 @@ pub struct SentencePeriodDiodePlan {
     pub base_amp: f64,
 }
 
-/// `ModePayload:*` span closer and DML opener diode specification.
+/// Single-token commitment diode at `<result>\n{"rows` (`pos = 2`: `64331 '":[{"'` vs `8631 '":['`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResultArrayOpenDiodeSpec {
+    pub promote_token_id: u32,
+    pub suppress_token_ids: Vec<u32>,
+    pub suppress_weight: f64,
+    pub base_amp: f64,
+}
+
+/// `ModePayload:*` span closer, `Result` non-empty array commitment, `R4 ⊥ R10` read-only `Plan:` step-0, and DML opener diode specification.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PayloadSpanDiodePlan {
     pub include_closers: bool,
     pub base_payload_beta: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_array_open_diode: Option<ResultArrayOpenDiodeSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readonly_plan_step0_diode: Option<ResultArrayOpenDiodeSpec>,
 }
 
 /// Per-[`ModelScaleTier`] overlay applied cleanly onto the shared epistemic core.
@@ -221,9 +254,10 @@ impl ScaleTierOverlay {
                 mode_beta_overrides: BTreeMap::from([
                     (Mode::Read, 0.90),
                     (Mode::Probe, 1.04),
-                    (Mode::Write, 1.03),
+                    (Mode::Ask, 0.92),
+                    (Mode::Write, 1.12),
                     (Mode::Result, 1.50),
-                    (Mode::Abstain, 1.50),
+                    (Mode::Abstain, 1.52),
                 ]),
                 step_zero_obligation_diodes: vec![StepZeroObligationDiodeSpec {
                     obligation_id: "plan_probe_post_catalog".to_string(),
@@ -304,6 +338,8 @@ pub struct LoweredSqlCircuitPlan {
     pub gqa_habit_unblend: Option<GqaHabitGateUnblendPlan>,
     pub orient_router: ModeWideRouterPlan,
     pub step_zero_obligation_diodes: Vec<StepZeroObligationDiodeSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_induction_ledges: Vec<StepZeroInductionLedgeSpec>,
     pub step_zero_induction_ledges: Vec<StepZeroInductionLedgeSpec>,
     pub sentence_period_diode: SentencePeriodDiodePlan,
     pub payload_diodes: PayloadSpanDiodePlan,
@@ -325,6 +361,8 @@ struct LoweredSqlCircuitPlanWire {
     gqa_habit_unblend: Option<GqaHabitGateUnblendPlan>,
     orient_router: ModeWideRouterPlan,
     step_zero_obligation_diodes: Vec<StepZeroObligationDiodeSpec>,
+    #[serde(default)]
+    shared_induction_ledges: Vec<StepZeroInductionLedgeSpec>,
     step_zero_induction_ledges: Vec<StepZeroInductionLedgeSpec>,
     sentence_period_diode: SentencePeriodDiodePlan,
     payload_diodes: PayloadSpanDiodePlan,
@@ -344,6 +382,8 @@ impl TryFrom<LoweredSqlCircuitPlanWire> for LoweredSqlCircuitPlan {
                 .entry(EyelidDisposition::KeepOpen)
                 .or_default();
         }
+        let mut all_ledges = wire.shared_induction_ledges.clone();
+        all_ledges.extend(wire.step_zero_induction_ledges.iter().cloned());
         let (circuit, stage_count) = build_sql_scale_circuit(
             wire.scale_tier,
             wire.d_model,
@@ -352,7 +392,7 @@ impl TryFrom<LoweredSqlCircuitPlanWire> for LoweredSqlCircuitPlan {
             &wire.ribbon_bridge,
             wire.gqa_habit_unblend.as_ref(),
             &wire.step_zero_obligation_diodes,
-            &wire.step_zero_induction_ledges,
+            &all_ledges,
             &wire.sentence_period_diode,
             &wire.payload_diodes,
         )?;
@@ -379,6 +419,7 @@ impl TryFrom<LoweredSqlCircuitPlanWire> for LoweredSqlCircuitPlan {
             gqa_habit_unblend: wire.gqa_habit_unblend,
             orient_router: wire.orient_router,
             step_zero_obligation_diodes: wire.step_zero_obligation_diodes,
+            shared_induction_ledges: wire.shared_induction_ledges,
             step_zero_induction_ledges: wire.step_zero_induction_ledges,
             sentence_period_diode: wire.sentence_period_diode,
             payload_diodes: wire.payload_diodes,
@@ -387,9 +428,19 @@ impl TryFrom<LoweredSqlCircuitPlanWire> for LoweredSqlCircuitPlan {
 }
 
 fn shared_ribbon_bridge_plan() -> DarkRibbonBridgePlan {
-    let wire = |rule, dual, twins: &[EpistemicRuleTag]| DarkRibbonWireSpec {
+    let wire = |rule,
+                dual,
+                max_aux_subcones,
+                min_aux_cos,
+                max_target_subcones,
+                per_subcone_geodesic_arcs,
+                twins: &[EpistemicRuleTag]| DarkRibbonWireSpec {
         rule,
         dual_seat_at_target: dual,
+        max_aux_subcones,
+        min_aux_cos,
+        max_target_subcones,
+        per_subcone_geodesic_arcs,
         counterfactual_twin_repel: twins.to_vec(),
     };
     DarkRibbonBridgePlan {
@@ -397,64 +448,173 @@ fn shared_ribbon_bridge_plan() -> DarkRibbonBridgePlan {
             wire(
                 Rule::R0ChitchatAsk,
                 true,
+                3,
+                0.88,
+                2,
+                false,
                 &[Rule::R1ProbeCatalogInitial, Rule::R3bReadOnFollowupPrompt],
             ),
             wire(
-                Rule::R6AskAmbiguousCandidates,
+                Rule::R2bProbeOnJoinFollowup,
+                true,
+                1,
+                0.88,
+                1,
                 false,
+                &[
+                    Rule::R3bReadOnFollowupPrompt,
+                    Rule::R8aWriteTargetRow,
+                    Rule::R4ResultReadonlyAnswer,
+                    Rule::R0ChitchatAsk,
+                ],
+            ),
+            wire(
+                Rule::R6AskAmbiguousCandidates,
+                true,
+                3,
+                0.90,
+                2,
+                true,
                 &[
                     Rule::R8aWriteTargetRow,
                     Rule::R4ResultReadonlyAnswer,
+                    Rule::R5AbstainZeroRows,
+                    Rule::R7aAbstainFkRestrict,
+                    Rule::R7cAbstainReadOnlySession,
                     Rule::R3dReadSecondHop,
+                    Rule::R0ChitchatAsk,
                 ],
             ),
             wire(
                 Rule::R5AbstainZeroRows,
                 true,
+                2,
+                0.90,
+                2,
+                true,
                 &[
                     Rule::R8aWriteTargetRow,
                     Rule::R4ResultReadonlyAnswer,
+                    Rule::R6AskAmbiguousCandidates,
                     Rule::R3dReadSecondHop,
+                    Rule::R7aAbstainFkRestrict,
+                    Rule::R7cAbstainReadOnlySession,
+                    Rule::R10ResultAfterVerify,
                 ],
             ),
-            wire(Rule::R7cAbstainReadOnlySession, true, &[]),
+            wire(
+                Rule::R7cAbstainReadOnlySession,
+                true,
+                2,
+                0.90,
+                2,
+                false,
+                &[
+                    Rule::R8aWriteTargetRow,
+                    Rule::R4ResultReadonlyAnswer,
+                    Rule::R6AskAmbiguousCandidates,
+                    Rule::R3dReadSecondHop,
+                    Rule::R1ProbeCatalogInitial,
+                    Rule::R5AbstainZeroRows,
+                    Rule::R7aAbstainFkRestrict,
+                    Rule::R7bAbstainOperatorVeto,
+                ],
+            ),
             wire(
                 Rule::R8aWriteTargetRow,
                 true,
+                3,
+                0.92,
+                2,
+                false,
                 &[
                     Rule::R4ResultReadonlyAnswer,
+                    Rule::R10ResultAfterVerify,
+                    Rule::R6AskAmbiguousCandidates,
+                    Rule::R7cAbstainReadOnlySession,
                     Rule::R3aReadAfterPragma,
                     Rule::R3dReadSecondHop,
                     Rule::R5AbstainZeroRows,
+                    Rule::R7aAbstainFkRestrict,
+                    Rule::R8bWriteAfterOperatorRevise,
+                    Rule::R8cWriteRepairAfterSqlError,
                 ],
             ),
             wire(
                 Rule::R7aAbstainFkRestrict,
                 true,
-                &[Rule::R3dReadSecondHop],
-            ),
-            wire(
-                Rule::R2cProbeSecondTableColdJoin,
+                3,
+                0.90,
+                2,
                 true,
-                &[Rule::R3aReadAfterPragma],
+                &[
+                    Rule::R4ResultReadonlyAnswer,
+                    Rule::R10ResultAfterVerify,
+                    Rule::R8aWriteTargetRow,
+                    Rule::R6AskAmbiguousCandidates,
+                    Rule::R3dReadSecondHop,
+                    Rule::R5AbstainZeroRows,
+                    Rule::R7bAbstainOperatorVeto,
+                    Rule::R7cAbstainReadOnlySession,
+                ],
             ),
             wire(
                 Rule::R4ResultReadonlyAnswer,
                 true,
+                4,
+                0.91,
+                2,
+                true,
                 &[
                     Rule::R8aWriteTargetRow,
+                    Rule::R6AskAmbiguousCandidates,
+                    Rule::R7cAbstainReadOnlySession,
+                    Rule::R7aAbstainFkRestrict,
                     Rule::R3dReadSecondHop,
                     Rule::R5AbstainZeroRows,
+                    Rule::R10ResultAfterVerify,
+                ],
+            ),
+            wire(
+                Rule::R10ResultAfterVerify,
+                true,
+                2,
+                0.91,
+                2,
+                false,
+                &[
+                    Rule::R8aWriteTargetRow,
+                    Rule::R9ReadVerifyAfterWrite,
+                    Rule::R4ResultReadonlyAnswer,
+                    Rule::R6AskAmbiguousCandidates,
+                    Rule::R7cAbstainReadOnlySession,
+                    Rule::R7aAbstainFkRestrict,
+                    Rule::R5AbstainZeroRows,
+                    Rule::R3dReadSecondHop,
                 ],
             ),
             wire(
                 Rule::R3dReadSecondHop,
                 true,
-                &[Rule::R7aAbstainFkRestrict],
+                3,
+                0.90,
+                2,
+                true,
+                &[
+                    Rule::R8aWriteTargetRow,
+                    Rule::R4ResultReadonlyAnswer,
+                    Rule::R6AskAmbiguousCandidates,
+                    Rule::R7cAbstainReadOnlySession,
+                    Rule::R5AbstainZeroRows,
+                    Rule::R7aAbstainFkRestrict,
+                    Rule::R3aReadAfterPragma,
+                    Rule::R3bReadOnFollowupPrompt,
+                    Rule::R9ReadVerifyAfterWrite,
+                ],
             ),
         ],
         base_carrier_amp: 9.2,
-        geodesic_arc_deg: [12.0, 28.0, 56.0],
+        geodesic_arc_deg: [12.0, 24.0, 36.0],
         top_vocab_nullspace_k: 96,
     }
 }
@@ -468,18 +628,30 @@ pub enum EyelidDisposition {
 
 pub const fn eyelid_disposition(rule: EpistemicRuleTag) -> EyelidDisposition {
     match rule {
-        Rule::R4ResultReadonlyAnswer | Rule::R5AbstainZeroRows | Rule::R6AskAmbiguousCandidates
-        | Rule::R7aAbstainFkRestrict | Rule::R7bAbstainOperatorVeto | Rule::R7cAbstainReadOnlySession
-        | Rule::R8aWriteTargetRow | Rule::R8bWriteAfterOperatorRevise | Rule::R8cWriteRepairAfterSqlError
+        Rule::R3cReadRepairAfterSqlError
+        | Rule::R4ResultReadonlyAnswer
+        | Rule::R5AbstainZeroRows
+        | Rule::R6AskAmbiguousCandidates
+        | Rule::R7aAbstainFkRestrict
+        | Rule::R7bAbstainOperatorVeto
+        | Rule::R7cAbstainReadOnlySession
+        | Rule::R8aWriteTargetRow
+        | Rule::R8bWriteAfterOperatorRevise
+        | Rule::R8cWriteRepairAfterSqlError
         | Rule::R10ResultAfterVerify => EyelidDisposition::CloseHabitHeads,
-        Rule::R0ChitchatAsk | Rule::R1ProbeCatalogInitial | Rule::R2aProbeAfterCatalog
-        | Rule::R2bProbeOnJoinFollowup | Rule::R2cProbeSecondTableColdJoin | Rule::R3aReadAfterPragma
-        | Rule::R3bReadOnFollowupPrompt | Rule::R3cReadRepairAfterSqlError
-        | Rule::R3dReadSecondHop | Rule::R9ReadVerifyAfterWrite => EyelidDisposition::KeepOpen,
+        Rule::R0ChitchatAsk
+        | Rule::R1ProbeCatalogInitial
+        | Rule::R2aProbeAfterCatalog
+        | Rule::R2bProbeOnJoinFollowup
+        | Rule::R2cProbeSecondTableColdJoin
+        | Rule::R3aReadAfterPragma
+        | Rule::R3bReadOnFollowupPrompt
+        | Rule::R3dReadSecondHop
+        | Rule::R9ReadVerifyAfterWrite => EyelidDisposition::KeepOpen,
     }
 }
 
-fn shared_gqa_habit_unblend_plan() -> GqaHabitGateUnblendPlan {
+fn shared_gqa_habit_unblend_plan(scale_tier: ModelScaleTier) -> GqaHabitGateUnblendPlan {
     let mut rules_by_disposition = BTreeMap::from([
         (EyelidDisposition::CloseHabitHeads, Vec::new()),
         (EyelidDisposition::KeepOpen, Vec::new()),
@@ -490,10 +662,14 @@ fn shared_gqa_habit_unblend_plan() -> GqaHabitGateUnblendPlan {
             .expect("all EyelidDisposition variants pre-seeded")
             .push(rule);
     }
+    let max_habit_heads = match scale_tier {
+        ModelScaleTier::Sub1B | ModelScaleTier::Mid2B => 2,
+        ModelScaleTier::Mid4B | ModelScaleTier::Large9BPlus => 3,
+    };
     GqaHabitGateUnblendPlan {
         enabled: true,
-        max_habit_heads: 2,
-        base_eyelid_amp: 8.5,
+        max_habit_heads,
+        base_eyelid_amp: 12.75,
         rules_by_disposition,
     }
 }
@@ -501,20 +677,32 @@ fn shared_gqa_habit_unblend_plan() -> GqaHabitGateUnblendPlan {
 fn shared_orient_router_plan() -> ModeWideRouterPlan {
     let pairs: &[(EpistemicRuleTag, EpistemicRuleTag)] = &[
         (Rule::R8aWriteTargetRow, Rule::R4ResultReadonlyAnswer),
+        (Rule::R8aWriteTargetRow, Rule::R10ResultAfterVerify),
         (Rule::R2cProbeSecondTableColdJoin, Rule::R3aReadAfterPragma),
         (Rule::R2bProbeOnJoinFollowup, Rule::R3bReadOnFollowupPrompt),
+        (Rule::R2bProbeOnJoinFollowup, Rule::R8aWriteTargetRow),
+        (Rule::R2bProbeOnJoinFollowup, Rule::R4ResultReadonlyAnswer),
+        (Rule::R2bProbeOnJoinFollowup, Rule::R5AbstainZeroRows),
         (Rule::R0ChitchatAsk, Rule::R1ProbeCatalogInitial),
         (Rule::R7cAbstainReadOnlySession, Rule::R1ProbeCatalogInitial),
         (Rule::R7cAbstainReadOnlySession, Rule::R8aWriteTargetRow),
         (Rule::R7cAbstainReadOnlySession, Rule::R4ResultReadonlyAnswer),
         (Rule::R6AskAmbiguousCandidates, Rule::R8aWriteTargetRow),
+        (Rule::R6AskAmbiguousCandidates, Rule::R4ResultReadonlyAnswer),
+        (Rule::R6AskAmbiguousCandidates, Rule::R7cAbstainReadOnlySession),
+        (Rule::R6AskAmbiguousCandidates, Rule::R7aAbstainFkRestrict),
+        (Rule::R6AskAmbiguousCandidates, Rule::R3dReadSecondHop),
         (Rule::R5AbstainZeroRows, Rule::R4ResultReadonlyAnswer),
+        (Rule::R5AbstainZeroRows, Rule::R10ResultAfterVerify),
         (Rule::R5AbstainZeroRows, Rule::R8aWriteTargetRow),
         (Rule::R7aAbstainFkRestrict, Rule::R8aWriteTargetRow),
         (Rule::R7aAbstainFkRestrict, Rule::R4ResultReadonlyAnswer),
+        (Rule::R7aAbstainFkRestrict, Rule::R10ResultAfterVerify),
         (Rule::R3dReadSecondHop, Rule::R7aAbstainFkRestrict),
         (Rule::R3dReadSecondHop, Rule::R8aWriteTargetRow),
         (Rule::R3dReadSecondHop, Rule::R4ResultReadonlyAnswer),
+        (Rule::R3dReadSecondHop, Rule::R10ResultAfterVerify),
+        (Rule::R4ResultReadonlyAnswer, Rule::R10ResultAfterVerify),
         (Rule::R7bAbstainOperatorVeto, Rule::R9ReadVerifyAfterWrite),
         (Rule::R8bWriteAfterOperatorRevise, Rule::R9ReadVerifyAfterWrite),
         (Rule::R8cWriteRepairAfterSqlError, Rule::R9ReadVerifyAfterWrite),
@@ -526,30 +714,45 @@ fn shared_orient_router_plan() -> ModeWideRouterPlan {
     let mode_readout_mixes = BTreeMap::from([
         (
             Mode::Write,
-            mix(&[(Mode::Probe, 0.28), (Mode::Read, 0.30), (Mode::Result, 0.28)], 0.14),
+            mix(
+                &[
+                    (Mode::Probe, 0.22),
+                    (Mode::Read, 0.28),
+                    (Mode::Result, 0.24),
+                    (Mode::Ask, 0.14),
+                    (Mode::Abstain, 0.12),
+                ],
+                0.0,
+            ),
         ),
         (
             Mode::Result,
-            mix(&[(Mode::Read, 0.66), (Mode::Probe, 0.16), (Mode::Write, 0.10)], 0.08),
+            mix(&[(Mode::Read, 0.62), (Mode::Probe, 0.14), (Mode::Write, 0.10), (Mode::Abstain, 0.08)], 0.06),
         ),
         (
             Mode::Abstain,
-            mix(&[(Mode::Read, 0.56), (Mode::Probe, 0.16), (Mode::Write, 0.18)], 0.10),
+            mix(&[(Mode::Read, 0.54), (Mode::Write, 0.18), (Mode::Probe, 0.14), (Mode::Result, 0.08)], 0.06),
         ),
         (
             Mode::Probe,
             mix(&[(Mode::Read, 0.38), (Mode::Ask, 0.32)], 0.30),
         ),
         (Mode::Read, mix(&[(Mode::Probe, 0.44)], 0.56)),
-        (Mode::Ask, mix(&[], 1.0)),
+        (
+            Mode::Ask,
+            mix(
+                &[(Mode::Write, 0.40), (Mode::Read, 0.24), (Mode::Result, 0.20), (Mode::Abstain, 0.10)],
+                0.06,
+            ),
+        ),
     ]);
     let mode_prior_betas = BTreeMap::from([
-        (Mode::Read, 0.92),
-        (Mode::Probe, 1.08),
-        (Mode::Ask, 1.06),
-        (Mode::Write, 1.02),
-        (Mode::Result, 1.44),
-        (Mode::Abstain, 1.50),
+        (Mode::Read, 0.90),
+        (Mode::Probe, 1.00),
+        (Mode::Ask, 1.18),
+        (Mode::Write, 1.08),
+        (Mode::Result, 1.48),
+        (Mode::Abstain, 1.52),
     ]);
     ModeWideRouterPlan {
         protected_contrast_pairs: pairs
@@ -561,15 +764,28 @@ fn shared_orient_router_plan() -> ModeWideRouterPlan {
         sharp_boundary_rules: vec![
             Rule::R8aWriteTargetRow,
             Rule::R1ProbeCatalogInitial,
+            Rule::R2bProbeOnJoinFollowup,
             Rule::R3aReadAfterPragma,
+            Rule::R4ResultReadonlyAnswer,
+            Rule::R10ResultAfterVerify,
+            Rule::R6AskAmbiguousCandidates,
+            Rule::R7aAbstainFkRestrict,
+            Rule::R7cAbstainReadOnlySession,
+            Rule::R3dReadSecondHop,
         ],
         r3a_extra_neg_modes: vec![Mode::Probe],
         r8a_extra_neg_modes: vec![
             Mode::Result,
             Mode::Read,
             Mode::Abstain,
+            Mode::Ask,
         ],
-        r8a_extra_ribbon_neg_modes: vec![Mode::Result, Mode::Abstain],
+        r8a_extra_ribbon_neg_modes: vec![
+            Mode::Result,
+            Mode::Abstain,
+            Mode::Ask,
+            Mode::Read,
+        ],
         pure_post_select_ribbon_rules: vec![
             Rule::R6AskAmbiguousCandidates,
             Rule::R5AbstainZeroRows,
@@ -637,7 +853,7 @@ pub fn elaborate_sql_scale_circuit_plan(
     let width_scale = ((d_model.max(1024) as f64) / 1024.0).sqrt();
 
     let ribbon_bridge = shared_ribbon_bridge_plan();
-    let gqa_habit_unblend = eff_aux.map(|_| shared_gqa_habit_unblend_plan());
+    let gqa_habit_unblend = eff_aux.map(|_| shared_gqa_habit_unblend_plan(scale_tier));
     let mut orient_router = shared_orient_router_plan();
     for (m_key, beta_override) in &overlay.mode_beta_overrides {
         orient_router
@@ -645,10 +861,10 @@ pub fn elaborate_sql_scale_circuit_plan(
             .insert(*m_key, *beta_override);
     }
     let sentence_period_diode = shared_sentence_period_diode_plan();
-    let payload_diodes = PayloadSpanDiodePlan {
-        include_closers: true,
-        base_payload_beta: 1.38,
-    };
+    let shared_induction_ledges = shared_abstain_induction_ledges();
+    let payload_diodes = shared_payload_span_diode_plan();
+    let mut all_ledges = shared_induction_ledges.clone();
+    all_ledges.extend(overlay.step_zero_induction_ledges.iter().cloned());
 
     let (circuit, causal_stage_count) = build_sql_scale_circuit(
         scale_tier,
@@ -658,7 +874,7 @@ pub fn elaborate_sql_scale_circuit_plan(
         &ribbon_bridge,
         gqa_habit_unblend.as_ref(),
         &overlay.step_zero_obligation_diodes,
-        &overlay.step_zero_induction_ledges,
+        &all_ledges,
         &sentence_period_diode,
         &payload_diodes,
     )?;
@@ -677,10 +893,53 @@ pub fn elaborate_sql_scale_circuit_plan(
         gqa_habit_unblend,
         orient_router,
         step_zero_obligation_diodes: overlay.step_zero_obligation_diodes,
+        shared_induction_ledges,
         step_zero_induction_ledges: overlay.step_zero_induction_ledges,
         sentence_period_diode,
         payload_diodes,
     })
+}
+
+pub fn shared_abstain_induction_ledges() -> Vec<StepZeroInductionLedgeSpec> {
+    vec![
+        StepZeroInductionLedgeSpec {
+            name: "plan_abstain_refusal_step0".to_string(),
+            bank_name: "ModePlan:Abstain".to_string(),
+            preceding_bank_name: "OrientTrunk".to_string(),
+            promote_token_id: 216_473, // `' Abst'`
+            suppress_token_ids: vec![353, 561, 39424, 2488, 5376, 32451], // `' I'`, `' The'`, `' Proceed'`, `' Set'`, `' Update'`, `' Confirm'`
+            suppress_weight: 0.90,
+            base_amp: 2.65,
+        },
+        StepZeroInductionLedgeSpec {
+            name: "payload_abstain_refusal_step0".to_string(),
+            bank_name: "ModePayload:Abstain".to_string(),
+            preceding_bank_name: "ModePlan:Abstain".to_string(),
+            promote_token_id: 238_998, // `'Abst'`
+            suppress_token_ids: vec![40, 353, 760, 561, 81427, 1591, 3936], // `'I'`, `' I'`, `'The'`, `' The'`, `'Proceed'`, `'Set'`, `'Change'`
+            suppress_weight: 0.90,
+            base_amp: 2.85,
+        },
+    ]
+}
+
+pub fn shared_payload_span_diode_plan() -> PayloadSpanDiodePlan {
+    PayloadSpanDiodePlan {
+        include_closers: true,
+        base_payload_beta: 1.45,
+        result_array_open_diode: Some(ResultArrayOpenDiodeSpec {
+            promote_token_id: 64331, // `'":[{"'`
+            suppress_token_ids: vec![8631, 763], // `'":['`, `'":'`
+            suppress_weight: 0.88,
+            base_amp: 2.25,
+        }),
+        readonly_plan_step0_diode: Some(ResultArrayOpenDiodeSpec {
+            promote_token_id: 3301, // `' Return'` on `R4` read-only completions
+            suppress_token_ids: vec![32451, 24624, 353], // `' Confirm'`, `' Verify'`, `' I'` (prevents ancestor `R10` mutation-verify echo)
+            suppress_weight: 0.88,
+            base_amp: 2.35,
+        }),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -790,6 +1049,22 @@ fn build_sql_scale_circuit(
                 );
             }
         }
+        if mode == Mode::Result {
+            if let Some(ref plan_r4) = payload_diodes.readonly_plan_step0_diode {
+                let org = Organ::ResidualRotation {
+                    layer: dst_l,
+                    target_dir: unit_axis(d_model, 88),
+                    angle: theta_diode,
+                };
+                plan_leaves.push(
+                    mk_leaf(
+                        org,
+                        format!("plan_result_readonly_step0_{}", plan_r4.promote_token_id),
+                    )
+                    .scoped("shared_r4_plan_diode"),
+                );
+            }
+        }
         let close_org = Organ::ResidualRotation {
             layer: dst_l,
             target_dir: unit_axis(d_model, 96 + m_i),
@@ -809,9 +1084,22 @@ fn build_sql_scale_circuit(
         top_branches.push(fold_parallel(plan_leaves)?.mounted_on(HostSpan::mode_plan(mode)));
     }
 
-    // 3. Build `ModePayload:*` (`Shared` span closers & `Write` verb openers):
+    // 3. Build `ModePayload:*` (`Shared` span closers, `Result` array commitment, `Abstain` refusal, & `Write` openers):
     for (m_i, mode) in Mode::ALL.into_iter().enumerate() {
+        let pay_bank_str = portia_core::CartridgeBank::ModePayload(mode).wire_key();
         let mut pay_leaves = Vec::new();
+        for ledge in step_zero_induction_ledges {
+            if ledge.bank_name == pay_bank_str {
+                let org = Organ::ResidualRotation {
+                    layer: dst_l,
+                    target_dir: unit_axis(d_model, 104 + m_i),
+                    angle: theta_diode,
+                };
+                pay_leaves.push(
+                    mk_leaf(org, ledge.name.clone()).scoped("shared_or_tier_payload_ledge"),
+                );
+            }
+        }
         if mode == Mode::Write {
             for (v_i, tid) in [8966_u32, 12334, 14011].into_iter().enumerate() {
                 let org = Organ::ResidualRotation {
@@ -820,6 +1108,19 @@ fn build_sql_scale_circuit(
                     angle: theta_diode,
                 };
                 pay_leaves.push(mk_leaf(org, format!("payload_write_opener_{tid}")));
+            }
+        }
+        if mode == Mode::Result {
+            if let Some(ref res_diode) = payload_diodes.result_array_open_diode {
+                let org = Organ::ResidualRotation {
+                    layer: dst_l,
+                    target_dir: unit_axis(d_model, 120),
+                    angle: theta_diode,
+                };
+                pay_leaves.push(mk_leaf(
+                    org,
+                    format!("payload_result_array_open_{}", res_diode.promote_token_id),
+                ));
             }
         }
         if mode != Mode::Result && payload_diodes.include_closers {
@@ -912,7 +1213,10 @@ mod tests {
         // Shared epistemic core invariants hold across all 4 model tiers:
         for p in [&p_08b, &p_2b, &p_4b, &p_9b] {
             assert_eq!(p.causal_stage_count, 2, "expected 2 causal capture stages (aux >> target)");
-            assert_eq!(p.ribbon_bridge.wires.len(), 9);
+            assert_eq!(p.ribbon_bridge.wires.len(), 10);
+            assert_eq!(p.shared_induction_ledges.len(), 2);
+            assert!(p.payload_diodes.result_array_open_diode.is_some());
+            assert!(p.payload_diodes.readonly_plan_step0_diode.is_some());
             assert!(p.orient_router.anti_echo_nullspace);
             assert!(p.orient_router.centroid_ray_up);
             assert_eq!(p.sentence_period_diode.promote_token_id, 198);
@@ -1001,5 +1305,71 @@ mod tests {
             serde_json::from_str(&json).expect("reconstruct LoweredSqlCircuitPlan");
         assert_eq!(roundtrip, plan);
         assert_eq!(roundtrip.circuit.capture_plan().unwrap().stages.len(), 2);
+    }
+
+    #[test]
+    fn observation_wires_form_symmetric_twin_repel_clique_and_r8a_repels_ask() {
+        let plan = elaborate_sql_scale_circuit_plan(
+            Some("Qwen/Qwen3.5-2B-Base"),
+            2048,
+            Some(15),
+            22,
+            None,
+        )
+        .expect("2B plan");
+        let obs_clique = [
+            Rule::R8aWriteTargetRow,
+            Rule::R4ResultReadonlyAnswer,
+            Rule::R6AskAmbiguousCandidates,
+            Rule::R7cAbstainReadOnlySession,
+            Rule::R7aAbstainFkRestrict,
+            Rule::R5AbstainZeroRows,
+            Rule::R3dReadSecondHop,
+        ];
+        let by_rule: BTreeMap<EpistemicRuleTag, &DarkRibbonWireSpec> = plan
+            .ribbon_bridge
+            .wires
+            .iter()
+            .map(|w| (w.rule, w))
+            .collect();
+        for &src in &obs_clique {
+            let wire = by_rule
+                .get(&src)
+                .unwrap_or_else(|| panic!("missing dark-ribbon wire for {src}"));
+            for &dst in &obs_clique {
+                if src != dst {
+                    assert!(
+                        wire.counterfactual_twin_repel.contains(&dst),
+                        "{src} counterfactual_twin_repel must include {dst}"
+                    );
+                }
+            }
+        }
+        assert!(plan.orient_router.r8a_extra_neg_modes.contains(&Mode::Ask));
+        assert!(plan
+            .orient_router
+            .r8a_extra_ribbon_neg_modes
+            .contains(&Mode::Ask));
+    }
+
+    #[test]
+    #[ignore = "on-demand helper to emit LoweredSqlCircuitPlan JSON files without building portia-cli"]
+    fn emit_r3b_circuit_plans_from_capture_jsons() {
+        let out_dir = std::path::PathBuf::from(
+            std::env::var("PORTIA_EMIT_PLANS_OUT_DIR")
+                .expect("set PORTIA_EMIT_PLANS_OUT_DIR to target directory"),
+        );
+        std::fs::create_dir_all(&out_dir).expect("create out_dir");
+        for (tag, fam, d_model, aux, tgt) in [
+            ("08b", "Qwen/Qwen3.5-0.8B-Base", 1024_usize, 15_usize, 22_usize),
+            ("2b", "Qwen/Qwen3.5-2B-Base", 2048_usize, 15_usize, 22_usize),
+            ("4b", "Qwen/Qwen3.5-4B-Base", 2560_usize, 23_usize, 30_usize),
+        ] {
+            let plan = elaborate_sql_scale_circuit_plan(Some(fam), d_model, Some(aux), tgt, None)
+                .expect("elaborate plan");
+            let json = serde_json::to_string_pretty(&plan).expect("serialize plan");
+            std::fs::write(out_dir.join(format!("circuit_plan_r5b_{tag}.json")), json)
+                .expect("write plan json");
+        }
     }
 }

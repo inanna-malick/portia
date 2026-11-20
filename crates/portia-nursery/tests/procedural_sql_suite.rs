@@ -1205,7 +1205,10 @@ fn roguelite_deck_calibration_v2_select_star_and_three_act_220_node_portfolio_ve
             NurseryAct::MainGame => {
                 assert!((3..=8).contains(&tree.world.spec.table_count));
                 assert!((8..=16).contains(&tree.world.spec.columns_per_table));
-                assert_eq!(tree.world.spec.quoting, QuotingStyle::CleanSnakeCase);
+                assert!(matches!(
+                    tree.world.spec.quoting,
+                    QuotingStyle::CleanSnakeCase | QuotingStyle::AnsiQuotedKeywordsAndSpaces
+                ));
             }
             NurseryAct::XHard(XHardFlavor::CursedEnterprise) => {
                 assert!((10..=16).contains(&tree.world.spec.table_count));

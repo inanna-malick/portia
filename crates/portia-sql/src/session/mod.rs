@@ -4,6 +4,7 @@
 
 pub mod ask_protocol;
 pub mod observation;
+pub mod plan_synth;
 pub mod sql_session;
 
 #[cfg(test)]
@@ -24,8 +25,9 @@ pub use observation::{
     format_live_schema_summary, format_observation_wire_chunk, strip_markdown_code_fence,
     wire_visible_read_rows, ColumnSchemaInfo, DriverObservation, EpistemicDomainEnv,
     EpisodeObservation, ObservationOperation, ReadPurpose, TableSchemaInfo,
-    MAX_WIRE_OBSERVATION_BYTES, MAX_WIRE_PROBE_BYTES,
+    MAX_REPEATED_READ_INLINE_ROWS, MAX_WIRE_OBSERVATION_BYTES, MAX_WIRE_PROBE_BYTES,
 };
+pub use plan_synth::{synthesize_step_grounded_plan_line, MAX_SYNTHESIZED_PLAN_CHARS};
 pub use portia_runtime::{
     allocate_unique_json_column_keys, truncate_wire_cell_value, AskChitchatPolicy, AskWidgetKind,
     CachedTurnGrammar, ObservationWireChunk, TurnStepDisposition, MAX_WIRE_CELL_CHARS,

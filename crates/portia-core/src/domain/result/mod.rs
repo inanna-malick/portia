@@ -119,13 +119,54 @@ impl ResultPayload {
     }
 
     pub fn span_grammar_with_row_limit(max_items: Option<usize>) -> crate::GrammarCartridgeSpec {
-        let mut schema = Self::json_schema();
-        if let Some(limit) = max_items {
-            schema["properties"]["rows"]["maxItems"] = json!(limit);
-        }
+        Self::span_grammar_with_row_bounds(0, max_items)
+    }
+
+    pub fn span_grammar_with_row_bounds(
+        min_items: usize,
+        max_items: Option<usize>,
+    ) -> crate::GrammarCartridgeSpec {
+        let rows_tail = match (min_items, max_items) {
+            (0, Some(0)) => "\"]\" summary_tail".to_string(),
+            (0, Some(1)) => "\"]\" summary_tail | row_obj \"]\" summary_tail".to_string(),
+            (0, Some(limit)) => format!(
+                "\"]\" summary_tail | row_obj (\",\" row_obj){{0,{}}} \"]\" summary_tail",
+                limit - 1
+            ),
+            (0, None) => "\"]\" summary_tail | row_obj (\",\" row_obj)* \"]\" summary_tail".to_string(),
+            (1, None) => "row_obj (\",\" row_obj)* \"]\" summary_tail".to_string(),
+            (1, Some(limit)) if limit <= 1 => "row_obj \"]\" summary_tail".to_string(),
+            (1, Some(limit)) => format!(
+                "row_obj (\",\" row_obj){{0,{}}} \"]\" summary_tail",
+                limit - 1
+            ),
+            (min, None) => format!(
+                "row_obj (\",\" row_obj){{{},}} \"]\" summary_tail",
+                min - 1
+            ),
+            (min, Some(limit)) => {
+                let hi = limit.max(min);
+                format!(
+                    "row_obj (\",\" row_obj){{{},{}}} \"]\" summary_tail",
+                    min - 1,
+                    hi - 1
+                )
+            }
+        };
         crate::GrammarCartridgeSpec::LarkGrammar(format!(
-            "start: result \"\\n</result>\"\nresult: %json {}",
-            schema
+            concat!(
+                "start: \"{{\\\"rows\\\":[\" rows_tail \"\\n</result>\"\n",
+                "rows_tail: {rows_tail}\n",
+                "summary_tail: \",\\\"summary\\\":\" SUMMARY_STR \"}}\"\n",
+                "SUMMARY_STR: /\"(?: |\\\\n|\\\\t|\\\\r){{0,8}}(?:[^\\s\\x00-\\x1f\"\\\\<>{{}}\\[\\]:]|\\\\[\"\\\\\\/])(?:[^\\x00-\\x1f\"\\\\<>]|\\\\[\"\\\\\\/bfnrt]){{0,399}}\"/\n",
+                "row_obj: \"{{\" row_kv (\",\" row_kv)* \"}}\"\n",
+                "row_kv: ROW_KEY \":\" row_scalar\n",
+                "row_scalar: \"null\" | \"true\" | \"false\" | ROW_NUM | ROW_STR\n",
+                "ROW_KEY: /\"(?:[^\\x00-\\x1f\"\\\\]|\\\\(?:[\"\\\\\\/bfnrt]|u(?:[0-9a-ce-fA-CE-F][0-9a-fA-F]{{3}}|[dD][0-7][0-9a-fA-F]{{2}}))){{1,128}}\"/\n",
+                "ROW_NUM: /-?(?:0|[1-9][0-9]{{0,18}})(?:\\.[0-9]{{1,12}})?(?:[eE][-+]?[0-9]{{1,2}})?/\n",
+                "ROW_STR: /\"(?:[^\\x00-\\x1f\"\\\\]|\\\\(?:[\"\\\\\\/bfnrt]|u(?:[0-9a-ce-fA-CE-F][0-9a-fA-F]{{3}}|[dD][0-7][0-9a-fA-F]{{2}}))){{0,512}}\"/\n",
+            ),
+            rows_tail = rows_tail,
         ))
     }
 
@@ -137,9 +178,10 @@ impl ResultPayload {
             "properties": {
                 "rows": {"type":"array", "items":{
                     "type":"object",
+                    "minProperties": 1,
                     "additionalProperties":{"type":["null","boolean","number","string"]}
                 }},
-                "summary":{"type":"string"}
+                "summary":{"type":"string","minLength":1,"maxLength":400}
             }
         })
     }

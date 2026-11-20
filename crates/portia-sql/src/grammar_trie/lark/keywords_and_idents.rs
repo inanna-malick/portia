@@ -122,64 +122,14 @@ pub(super) const fn cast_type_rule_for_dialect(dialect: SqlDialectKind) -> &'sta
     }
 }
 
-/// Emit `IDENTIFIER` excluding every unquoted keyword in [`PORTABLE_SQL_RESERVED_KEYWORDS`] plus
-/// `"tables"` / `"columns"` (so bare `table_name IDENTIFIER` never glues `"customers"` + `"tables"`
-/// into `"customerstables"` while keeping a single `O(1)` cyclic DFA).
+/// Emit bounded `IDENTIFIER` (`<= 64` chars) for `SELECT ... AS <column_alias>` and 0-column
+/// untyped table fallbacks, excluding every unquoted keyword in [`PORTABLE_SQL_RESERVED_KEYWORDS`]
+/// plus glued clause keywords (`ORDERBY`, `GROUPBY`, `LEFTJOIN`, etc.).
 pub(super) fn compile_non_reserved_identifier_terminal() -> String {
     let kw_union = PORTABLE_SQL_RESERVED_KEYWORDS.join("|");
+    const IDENT_UPPER_KW_GLUE: &str = "CROSSJOIN|DELETE|DENSE_RANK|EXCEPT|GROUPBY|HAVING|INNERJOIN|INSERT|INTERSECT|JOIN|LEFTJOIN|LIMIT|NATURALJOIN|OFFSET|ORDERBY|RIGHTJOIN|ROW_NUMBER|SELECT|SET|UNION|UPDATE|VALUES|WHERE";
     format!(
-        "IDENTIFIER\t\t: /[a-zA-Z_][a-zA-Z0-9_]*/ & ~/(?i:(?:{kw_union}|tables|columns))/"
-    )
-}
-
-/// Emit `ALIAS_DOT_PREFIX` excluding:
-/// 1. exact unquoted [`PORTABLE_SQL_RESERVED_KEYWORDS`] qualifiers (`group.`, `order.`, `where.`), and
-/// 2. mid-lexeme prefixes matching SQL clause keywords or any reserved-keyword table/column name
-///    present in `schemas` (preventing unquoted `SELECT group`, `SUM(limit)`, `WHERE check`, and
-///    `ORDERBY1000...` from entering `[a-zA-Z0-9_]*\.` continuation loops).
-pub(super) fn compile_alias_dot_prefix_terminal(schemas: &[TableSchema]) -> String {
-    const CLAUSE_STEMS: &[&str] = &[
-        "crossjoin", "except", "from", "groupby", "having", "innerjoin", "intersect", "into",
-        "leftjoin", "limit", "offset", "orderby", "rightjoin", "select", "union", "values",
-        "where",
-    ];
-    let table_names_lower: BTreeSet<String> = schemas
-        .iter()
-        .map(|sc| sc.table_name.trim().to_ascii_lowercase())
-        .collect();
-    let mut exact_blocked: BTreeSet<String> = PORTABLE_SQL_RESERVED_KEYWORDS
-        .iter()
-        .map(|s| (*s).to_string())
-        .collect();
-    let mut blocked_stems: BTreeSet<String> =
-        CLAUSE_STEMS.iter().map(|s| (*s).to_string()).collect();
-    for sc in schemas {
-        let tbl = sc.table_name.trim();
-        if is_simple_ascii_sql_ident(tbl) && is_portable_sql_reserved_keyword(tbl) {
-            blocked_stems.insert(tbl.to_ascii_lowercase());
-        }
-        for col in &sc.columns {
-            let cname = col.name.trim();
-            if is_simple_ascii_sql_ident(cname) {
-                let low = cname.to_ascii_lowercase();
-                if is_portable_sql_reserved_keyword(cname) {
-                    blocked_stems.insert(low);
-                } else if !table_names_lower.contains(&low) {
-                    exact_blocked.insert(escape_lark_regex_literal(&low));
-                }
-            }
-        }
-    }
-    let kw_union: Vec<&str> = exact_blocked.iter().map(String::as_str).collect();
-    let stem_union: Vec<&str> = blocked_stems.iter().map(String::as_str).collect();
-    // Query-local table/CTE aliases (`FROM tbl AS t1`, `WITH c_acc AS (...)`) are bounded to 12
-    // ASCII ident chars (`{0,11}`) so unprobed column prefixes cannot spin 2,048-token Kleene
-    // continuation loops (`max_pending_reqsIS0.`); full table qualifiers of arbitrary length still
-    // match `table_name "."` (`SCHEMA_TABLE_IDENT "."`).
-    format!(
-        "ALIAS_DOT_PREFIX\t: /(?:[a-z_][a-z0-9_]{{0,11}}|[A-Z_][A-Z0-9_]{{0,11}})\\./ & ~/(?i:(?:{}))\\./ & ~/(?i:(?:{}))[a-zA-Z0-9_]*\\./",
-        kw_union.join("|"),
-        stem_union.join("|")
+        "IDENTIFIER\t\t: /[a-zA-Z_][a-zA-Z0-9_]{{0,63}}/ & ~/(?i:(?:{kw_union}|tables|columns|updat|inser|delet|selec|orderby|groupby|leftjoin|rightjoin|innerjoin|crossjoin|naturaljoin))/ & ~/(?:{IDENT_UPPER_KW_GLUE})[a-zA-Z0-9_]*/"
     )
 }
 
@@ -281,12 +231,14 @@ pub(in crate::grammar_trie) fn specialize_portable_lark_for_schemas(
     start_rule: &str,
     empty_fallback_mode: portia_core::Mode,
     dialect: SqlDialectKind,
+    executed_epoch_reads: &[String],
 ) -> portia_core::GrammarCartridgeSpec {
     super::dml_builder::assemble_specialized_portable_lark(
         schemas,
         start_rule,
         empty_fallback_mode,
         dialect,
+        executed_epoch_reads,
     )
 }
 
@@ -308,13 +260,20 @@ pub fn compile_portable_lark_grammar_for_schemas_for_dialect(
                 "start: (\"SHOW TABLES\"i | \"DESCRIBE \"i table_name) \";\"?",
                 mode,
                 dialect,
+                &[],
             )
         }
         portia_core::Mode::Read => {
             if schemas.is_empty() {
                 return crate::grammar_trie::sealed_mode_empty_payload_spec(mode);
             }
-            specialize_portable_lark_for_schemas(schemas, "start: select_stmt \";\"?", mode, dialect)
+            specialize_portable_lark_for_schemas(
+                schemas,
+                "start: select_stmt \";\"?",
+                mode,
+                dialect,
+                &[],
+            )
         }
         portia_core::Mode::Write => {
             if schemas.is_empty() {
@@ -325,6 +284,7 @@ pub fn compile_portable_lark_grammar_for_schemas_for_dialect(
                 "start: (update_stmt | insert_stmt | delete_stmt) \";\"?",
                 mode,
                 dialect,
+                &[],
             )
         }
         portia_core::Mode::Result | portia_core::Mode::Ask | portia_core::Mode::Abstain => {

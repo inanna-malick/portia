@@ -331,7 +331,11 @@ fn format_observation_lines(lines: &mut Vec<String>, obs: &DriverObservation) {
                     sanitize_terminal_text(operator_note)
                 ));
             }
-            Some(AskUserReply::PrematureNudge { .. } | AskUserReply::Clarification { .. })
+            Some(
+                AskUserReply::PrematureNudge { .. }
+                | AskUserReply::Clarification { .. }
+                | AskUserReply::YieldedToUser,
+            )
             | None => {
                 lines.push(format!(
                     "├─ [OODA: OBSERVE <- DB] Applied ({} row(s) updated)",

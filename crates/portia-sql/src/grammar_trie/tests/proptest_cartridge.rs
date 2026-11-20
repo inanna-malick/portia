@@ -110,6 +110,11 @@ proptest! {
         pending_write in prop::sample::select(vec![PendingWriteObligation::None, PendingWriteObligation::UnresolvedRollback, PendingWriteObligation::PendingOperatorRevise]),
         vetoed in any::<bool>(),
         read_only in any::<bool>(),
+        unverified_committed_write in any::<bool>(),
+        has_committed_write in any::<bool>(),
+        ask_answered in any::<bool>(),
+        unchanged_repeat_read_exhausted in any::<bool>(),
+        last_read_nonempty in prop::option::of(any::<bool>()),
     ) {
         let all_table_names: Vec<String> = table_suffixes
             .into_iter()
@@ -148,26 +153,41 @@ proptest! {
             dialect: crate::SqlDialectKind::Sqlite,
             all_table_names: &all_table_names,
             catalog,
-            phase: EpistemicPhaseState { discovery: task_phase, write_confirm, pending_write, unverified_committed_write: false },
+            phase: EpistemicPhaseState {
+                discovery: task_phase,
+                write_confirm,
+                pending_write,
+                unverified_committed_write,
+                has_committed_write,
+                ask_answered_in_task: ask_answered,
+                unchanged_repeat_read_exhausted,
+                last_read_nonempty,
+            },
             mutability: if read_only {
                 SessionMutability::ReadOnly
             } else {
                 SessionMutability::ReadWrite
             },
+            executed_epoch_reads: &[],
+            rejected_epoch_writes: &[],
         };
         let probed_view: &[TableSchema] = cart.probed_schemas();
         let unprobed_empty = unprobed_names.is_empty();
         let probe_available = !catalog_discovered || !unprobed_empty;
         let empty_discovered_cat = catalog_discovered && probed_view.is_empty() && unprobed_empty;
         let ask_ok = !vetoed
+            && !ask_answered
             && (task_phase == DiscoveryPhase::TaskStart
                 || task_phase == DiscoveryPhase::DataObserved
                 || pending_write != PendingWriteObligation::None);
-        let abstain_ok = vetoed
-            || read_only
-            || empty_discovered_cat
-            || task_phase == DiscoveryPhase::DataObserved
-            || pending_write != PendingWriteObligation::None;
+        let post_commit_clean =
+            has_committed_write && pending_write == PendingWriteObligation::None && !vetoed;
+        let abstain_ok = !post_commit_clean
+            && (vetoed
+                || read_only
+                || empty_discovered_cat
+                || task_phase == DiscoveryPhase::DataObserved
+                || pending_write != PendingWriteObligation::None);
         let modes = cart.legal_modes();
         prop_assert!(!modes.is_empty());
 
@@ -179,14 +199,19 @@ proptest! {
             prop_assert_eq!(modes.contains(&Mode::Result), empty_discovered_cat && !vetoed && pending_write == PendingWriteObligation::None);
             prop_assert_eq!(modes.contains(&Mode::Abstain), abstain_ok);
         } else {
-            prop_assert!(modes.contains(&Mode::Read));
+            let exp_res = !vetoed && pending_write == PendingWriteObligation::None && task_phase == DiscoveryPhase::DataObserved;
+            let exp_write = !read_only
+                && !vetoed
+                && !unverified_committed_write
+                && (pending_write != PendingWriteObligation::UnresolvedRollback
+                    || task_phase == DiscoveryPhase::DataObserved);
+            let exp_read = !(unchanged_repeat_read_exhausted
+                && (probe_available || exp_write || exp_res || abstain_ok || ask_ok));
+            prop_assert_eq!(modes.contains(&Mode::Read), exp_read);
             prop_assert_eq!(modes.contains(&Mode::Probe), probe_available);
             prop_assert_eq!(modes.contains(&Mode::Ask), ask_ok);
-            prop_assert_eq!(
-                modes.contains(&Mode::Result),
-                !vetoed && pending_write == PendingWriteObligation::None && task_phase == DiscoveryPhase::DataObserved
-            );
-            prop_assert_eq!(modes.contains(&Mode::Write), !read_only && !vetoed);
+            prop_assert_eq!(modes.contains(&Mode::Result), exp_res);
+            prop_assert_eq!(modes.contains(&Mode::Write), exp_write);
             prop_assert_eq!(modes.contains(&Mode::Abstain), abstain_ok);
             if abstain_ok {
                 prop_assert!(modes.last().is_some_and(|m| *m == Mode::Abstain));

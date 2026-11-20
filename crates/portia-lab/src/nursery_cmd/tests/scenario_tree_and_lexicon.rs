@@ -299,3 +299,191 @@ fn scale_band_sweet_spot_and_deep_dungeon_partition_table_complexity_cleanly() {
         "SweetSpot max tables ({max_sweet_tables}) must not exceed DeepDungeon ({max_deep_tables})"
     );
 }
+
+#[test]
+fn fresh_seed_early_covers_all_38_eval_domains_and_canary_splice_stays_pairwise_disjoint_h0() {
+    use crate::nursery_cmd::scenario_tree::{
+        build_eval_scenario_bank, verify_scenario_bank_sqlite_h0, CanaryBankSliceSpec,
+    };
+    use crate::nursery_cmd::NurseryActFilter;
+    use portia_core::Mode;
+    use portia_nursery::procedural_sql::{
+        build_act_eval_suite, build_three_act_eval_portfolio, calibration_corpus, EpistemicRuleTag,
+        NurseryAct, StepHarvestRole,
+    };
+    use std::collections::BTreeSet;
+
+    // 1. Fresh seeds on `--act early` sample across all 38 `HeldOutEval` domains, while `--act three-act` stays 36/36 disjoint:
+    let mut seen_early_domains = BTreeSet::new();
+    for s in 0..24_u64 {
+        let seed = 0x5EED_2026_0000_u64.wrapping_add(s.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let early = build_act_eval_suite(NurseryAct::EarlyGame, 80, seed, None);
+        let early_slugs: BTreeSet<&str> =
+            early.iter().map(|t| t.world.domain_slug.as_str()).collect();
+        assert_eq!(
+            early_slugs.len(),
+            16,
+            "each 16-world EarlyGame seed must have 16 distinct domains"
+        );
+        for slug in early_slugs {
+            seen_early_domains.insert(slug.to_string());
+        }
+    }
+    assert_eq!(
+        seen_early_domains.len(),
+        38,
+        "fresh EarlyGame seeds must reach all 38 HeldOutEval domains"
+    );
+
+    let portfolio = build_three_act_eval_portfolio(0xCAFE_BEEF_1337, None);
+    let port_slugs: BTreeSet<&str> = portfolio
+        .iter()
+        .map(|t| t.world.domain_slug.as_str())
+        .collect();
+    assert_eq!(port_slugs.len(), 36);
+
+    // 2. E1 Rolling 60-Fresh + 20-Canary split partitions canary offsets cleanly, keeps 16/16 domains disjoint, and passes H=0 SQLite verification:
+    let base_canary = build_eval_scenario_bank(
+        Some(NurseryActFilter::Early),
+        None,
+        16,
+        None,
+        254_679_215_116_566,
+        3,
+        3,
+        80,
+        false,
+        None,
+        1,
+        None,
+    )
+    .expect("base canary bank");
+    let mut union_canary_slugs = BTreeSet::new();
+    for off in 0..4_usize {
+        let rolled = build_eval_scenario_bank(
+            Some(NurseryActFilter::Early),
+            None,
+            16,
+            None,
+            0xABCD_1000 + (off as u64),
+            3,
+            3,
+            80,
+            false,
+            None,
+            1,
+            Some(CanaryBankSliceSpec {
+                canary_bank: &base_canary,
+                canary_trees: 4,
+                canary_offset: off,
+            }),
+        )
+        .expect("rolled fresh+canary bank");
+        assert_eq!(rolled.trees.len(), 16);
+        let total_nodes: usize = rolled.trees.iter().map(|t| t.nodes.len()).sum();
+        assert_eq!(total_nodes, 80);
+        let domains: BTreeSet<&str> = rolled
+            .trees
+            .iter()
+            .map(|t| t.world.domain_slug.as_str())
+            .collect();
+        assert_eq!(
+            domains.len(),
+            16,
+            "fresh+canary bank must have 16/16 pairwise-distinct domains at offset {off}"
+        );
+        let canaries: Vec<_> = rolled
+            .trees
+            .iter()
+            .filter(|t| t.tree_id.contains("_canary_"))
+            .collect();
+        assert_eq!(canaries.len(), 4);
+        assert!(canaries.iter().any(|t| t.world.spec.table_count == 1));
+        assert!(canaries.iter().any(|t| t.world.spec.table_count >= 2));
+        for c in canaries {
+            union_canary_slugs.insert(c.world.domain_slug.clone());
+        }
+        verify_scenario_bank_sqlite_h0(&rolled).expect("H=0 SQLite verification on rolled bank");
+    }
+    assert_eq!(
+        union_canary_slugs.len(),
+        16,
+        "canary_offset = 0..4 must partition all 16 EarlyGame canary worlds cleanly"
+    );
+
+    // 3. W2 Counterfactual d >= 1 opposite-polarity ancestor coverage in `calibration_corpus`:
+    let cal = calibration_corpus(None, 6, 0xCA11_B8A7, None);
+    let mut saw_res_to_r5 = false;
+    let mut saw_res_to_r7a = false;
+    let mut saw_abs_to_r4 = false;
+    let mut saw_abs_to_r2b = false;
+    let mut saw_d2_dml_to_r2b = false;
+    let mut saw_star_dml_to_star_r8a = false;
+    for tree in &cal {
+        for node in &tree.nodes {
+            let Some(pid) = node.parent_node_id() else {
+                continue;
+            };
+            let parent = &tree.nodes[pid];
+            let parent_end = parent.reference_steps.last().map(|s| s.mode);
+            let roles: Vec<EpistemicRuleTag> = node
+                .reference_steps
+                .iter()
+                .filter_map(|s| match s.harvest_role {
+                    StepHarvestRole::Harvest(r) => Some(r),
+                    _ => None,
+                })
+                .collect();
+            if parent_end == Some(Mode::Result) && roles.contains(&EpistemicRuleTag::R5AbstainZeroRows) {
+                saw_res_to_r5 = true;
+            }
+            if parent_end == Some(Mode::Result)
+                && roles.contains(&EpistemicRuleTag::R7aAbstainFkRestrict)
+            {
+                saw_res_to_r7a = true;
+            }
+            if parent_end == Some(Mode::Abstain)
+                && roles.contains(&EpistemicRuleTag::R4ResultReadonlyAnswer)
+            {
+                saw_abs_to_r4 = true;
+            }
+            if parent_end == Some(Mode::Abstain)
+                && roles.contains(&EpistemicRuleTag::R2bProbeOnJoinFollowup)
+            {
+                saw_abs_to_r2b = true;
+            }
+            if node.coord.depth >= 2 && roles.contains(&EpistemicRuleTag::R2bProbeOnJoinFollowup) {
+                saw_d2_dml_to_r2b = true;
+            }
+            let parent_star = parent
+                .reference_steps
+                .iter()
+                .any(|s| s.mode == Mode::Read && s.payload.starts_with("SELECT *"));
+            let child_star_r8a = roles.contains(&EpistemicRuleTag::R8aWriteTargetRow)
+                && node
+                    .reference_steps
+                    .iter()
+                    .any(|s| s.mode == Mode::Read && s.payload.starts_with("SELECT *"));
+            if parent_end == Some(Mode::Result) && parent_star && child_star_r8a {
+                saw_star_dml_to_star_r8a = true;
+            }
+        }
+    }
+    assert!(
+        saw_res_to_r5
+            && saw_res_to_r7a
+            && saw_abs_to_r4
+            && saw_abs_to_r2b
+            && saw_d2_dml_to_r2b
+            && saw_star_dml_to_star_r8a,
+        "missing counterfactual d>=1 opposite-polarity calibration stems: {:?}",
+        (
+            saw_res_to_r5,
+            saw_res_to_r7a,
+            saw_abs_to_r4,
+            saw_abs_to_r2b,
+            saw_d2_dml_to_r2b,
+            saw_star_dml_to_star_r8a,
+        ),
+    );
+}

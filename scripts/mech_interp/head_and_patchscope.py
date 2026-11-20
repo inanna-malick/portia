@@ -47,7 +47,53 @@ from .model_hooks import (
     _get_layers,
     _get_norm_multiplier,
     _get_unembedding_and_final_norm,
+    _unwrap_language_model,
 )
+
+
+def _resolve_language_config(model: nn.Module) -> Any:
+    """Resolve text decoder config across CausalLM and VLM-wrapped Qwen3.5 checkpoints."""
+    lm = _unwrap_language_model(model)
+    for cand in (
+        getattr(lm, "config", None),
+        getattr(getattr(model, "config", None), "text_config", None),
+        getattr(getattr(model, "config", None), "language_config", None),
+        getattr(model, "config", None),
+    ):
+        if (
+            cand is not None
+            and hasattr(cand, "hidden_size")
+            and hasattr(cand, "num_attention_heads")
+        ):
+            return cand
+    return getattr(lm, "config", None) or getattr(model, "config", None)
+
+
+def resolve_penultimate_and_final_gqa_layers(
+    layers: Sequence[nn.Module],
+    target_layer: Optional[int] = None,
+) -> Tuple[Optional[int], Optional[int]]:
+    """
+    Resolve `(penultimate_gqa_layer, final_post_router_gqa_layer)` dynamically across
+    `24L` (`L19, L23` around `L22`), `32L` (`L27, L31` around `L30`), and synthetic stacks.
+    """
+    gqa_layers = [
+        idx for idx, blk in enumerate(layers) if not hasattr(blk, "linear_attn")
+    ]
+    if not gqa_layers:
+        return None, None
+    tgt = (
+        int(target_layer)
+        if target_layer is not None and 0 <= int(target_layer) < len(layers)
+        else max(0, len(layers) - 2)
+    )
+    before_tgt = [idx for idx in gqa_layers if idx < tgt]
+    after_tgt = [idx for idx in gqa_layers if idx > tgt]
+    penult_gqa = before_tgt[-1] if before_tgt else (
+        gqa_layers[-2] if len(gqa_layers) >= 2 else gqa_layers[0]
+    )
+    final_gqa = after_tgt[-1] if after_tgt else gqa_layers[-1]
+    return penult_gqa, final_gqa
 
 try:
     from transformers.models.qwen3.modeling_qwen3 import (
@@ -271,7 +317,9 @@ class HeadAndPatchscopeAnalyzer:
         self.model_name = model_name
         self.layers = _get_layers(model)
         self.n_layers = len(self.layers)
-        self.d_model = int(model.config.hidden_size)
+        lm = _unwrap_language_model(model)
+        cfg = _resolve_language_config(model)
+        self.d_model = int(cfg.hidden_size)
         self.device = next(model.parameters()).device
 
         self.layer_types: List[str] = []
@@ -285,11 +333,13 @@ class HeadAndPatchscopeAnalyzer:
                 self.layer_types.append("Full-GQA")
                 self.full_gqa_layers.append(idx)
 
-        self.final_norm_mod = getattr(model.model, "norm", None) or getattr(
-            model, "norm", None
+        self.final_norm_mod = (
+            getattr(lm, "norm", None)
+            or getattr(getattr(model, "model", None), "norm", None)
+            or getattr(model, "norm", None)
         )
         self.w_u, self.gamma_final = _get_unembedding_and_final_norm(model)
-        self.w_u_eff = self.w_u * self.gamma_final.unsqueeze(0)
+        self.w_u_eff = (self.w_u * self.gamma_final.unsqueeze(0)).to(self.device)
 
         self.wait_tok_id = self._resolve_single_token_id("Wait")
         self.think_end_tok_id = self._resolve_single_token_id("</think>")
@@ -353,18 +403,27 @@ class HeadAndPatchscopeAnalyzer:
         s_down = float(torch.dot(w_down_c, u_dla).item())
         neuron_dla = act * s_down
 
-        # Exact linear conservation receptor (linear in x_mlp_in via up_proj with gate held at silu_g)
+        # Exact linear conservation receptor (`u_up` when open; switches to `sign(s_down)*u_gate`
+        # when reverse-biased shut `|silu_g| < 0.02` so Panel C reveals which upstream heads
+        # pushed `g_pre = w_gate · x` below threshold instead of degenerating to `0.000`!):
         u_gate_receptor = norm_scale * w_gate_c
         u_up_receptor = norm_scale * w_up_c
-        u_receptor_exact = norm_scale * (s_down * silu_g * w_up_c)
+        is_shut_diode = abs(silu_g) < 0.02 and float(w_gate_c.norm().item()) > 1e-6
+        sign_down = 1.0 if s_down >= 0.0 else -1.0
+        u_receptor_exact = (
+            (sign_down * u_gate_receptor)
+            if is_shut_diode
+            else (norm_scale * (s_down * silu_g * w_up_c))
+        )
         u_receptor_grad = norm_scale * (
             s_down * (silu_g * w_up_c + u_pre * silu_prime_g * w_gate_c)
         )
+        lbl_suffix = "[gate]" if is_shut_diode else ""
 
         return TargetNeuronReceptorSpec(
             layer=l_idx,
             col_idx=int(target_col),
-            neuron_label=f"L{l_idx:02d}.c{int(target_col):04d}",
+            neuron_label=f"L{l_idx:02d}.c{int(target_col):04d}{lbl_suffix}",
             neuron_dla=float(neuron_dla),
             activation=float(act),
             gate_pre=float(g_pre),
@@ -528,14 +587,16 @@ class HeadAndPatchscopeAnalyzer:
         # Final unembedding DLA target vector: u_dla = (gamma_final * (W_U[aid] - W_U[bid])) / rms_final
         u_dla = (self.w_u_eff[aid] - self.w_u_eff[bid]).to(self.device) / rms_final
 
-        # Target SwiGLU neuron receptor (default: L16.c0998 on Qwen3.5-0.8B)
+        # Target SwiGLU neuron receptor (default: L16.c0998 on Qwen3.5-0.8B; clamped safely)
         t_layer_clamped = max(0, min(int(target_neuron_layer), self.n_layers - 1))
+        max_col = int(self.layers[t_layer_clamped].mlp.gate_proj.weight.shape[0]) - 1
+        t_col_clamped = max(0, min(int(target_neuron_col), max_col))
         receptor_spec = self.build_target_neuron_receptor(
             h_mid_pre_mlp=pre_mlp_h_box[t_layer_clamped],
             x_mlp_in=mlp_in_box[t_layer_clamped],
             u_dla=u_dla,
             target_layer=t_layer_clamped,
-            target_col=target_neuron_col,
+            target_col=t_col_clamped,
         )
         u_rec_exact = receptor_spec.u_receptor_exact
         u_rec_grad = receptor_spec.u_receptor_grad
@@ -702,7 +763,7 @@ class HeadAndPatchscopeAnalyzer:
         target_neuron_layer: int,
         top_k_sources: int,
     ) -> List[ValueWeightedGQAHeadRecord]:
-        cfg = self.model.config
+        cfg = _resolve_language_config(self.model)
         n_heads = int(cfg.num_attention_heads)
         n_kv_heads = int(cfg.num_key_value_heads)
         head_dim = int(getattr(cfg, "head_dim", cfg.hidden_size // n_heads))
@@ -725,7 +786,7 @@ class HeadAndPatchscopeAnalyzer:
             w_o = sa.o_proj.weight.detach().float()
 
             is_qwen35 = w_q.shape[0] == n_heads * head_dim * 2
-            if is_qwen35 and apply_rope_qwen35 is not None:
+            if is_qwen35:
                 q_and_gate = (x_f @ w_q.T).view(1, s_len, n_heads, head_dim * 2)
                 q_raw, gate_raw = torch.chunk(q_and_gate, 2, dim=-1)
                 gate_sig = torch.sigmoid(gate_raw[0, t])  # [n_heads, head_dim]
@@ -735,10 +796,13 @@ class HeadAndPatchscopeAnalyzer:
                     .transpose(1, 2)
                     .float()
                 )
-                cos, sin = pos_emb
-                q_rot, k_rot = apply_rope_qwen35(
-                    q_normed, k_normed, cos.float(), sin.float()
-                )
+                if pos_emb is not None and apply_rope_qwen35 is not None:
+                    cos, sin = pos_emb
+                    q_rot, k_rot = apply_rope_qwen35(
+                        q_normed, k_normed, cos.float(), sin.float()
+                    )
+                else:
+                    q_rot, k_rot = q_normed, k_normed
             else:
                 q_raw = (x_f @ w_q.T).view(hidden_shape)
                 gate_sig = torch.ones(
@@ -750,8 +814,8 @@ class HeadAndPatchscopeAnalyzer:
                     .transpose(1, 2)
                     .float()
                 )
-                cos, sin = pos_emb
-                if apply_rope_qwen3 is not None:
+                if pos_emb is not None and apply_rope_qwen3 is not None:
+                    cos, sin = pos_emb
                     q_rot, k_rot = apply_rope_qwen3(
                         q_normed, k_normed, cos.float(), sin.float()
                     )
@@ -1295,35 +1359,12 @@ def render_head_source_token_heatmap(
     decoded_toks: List[str] = rep_attr["decoded_tokens"]
     t_fork = int(rep_attr["token_pos"])
 
-    # Select top 8 GQA heads spanning L11, L15, L19, L23 (by |head_dla| + |head_receptor_score|)
-    by_label = {h.head_label: h for h in gqa_heads}
-    priority_labels = [
-        "L19.H04",
-        "L23.H06",
-        "L19.H00",
-        "L23.H02",
-        "L23.H00",
-        "L23.H03",
-        "L15.H06",
-        "L15.H04",
-        "L15.H02",
-        "L11.H04",
-        "L11.H06",
-    ]
-    selected_heads: List[ValueWeightedGQAHeadRecord] = []
-    seen_lbls = set()
-    for lbl in priority_labels:
-        if lbl in by_label and len(selected_heads) < 7:
-            selected_heads.append(by_label[lbl])
-            seen_lbls.add(lbl)
-    for h_rec in sorted(
+    # Select top 10 Full-GQA heads empirically by |head_dla| + 2.5 * |head_receptor_score| (scale-invariant across 24L/32L):
+    selected_heads: List[ValueWeightedGQAHeadRecord] = sorted(
         gqa_heads,
         key=lambda x: abs(x.head_dla) + 2.5 * abs(x.head_receptor_score),
         reverse=True,
-    ):
-        if h_rec.head_label not in seen_lbls and len(selected_heads) < 10:
-            selected_heads.append(h_rec)
-            seen_lbls.add(h_rec.head_label)
+    )[:10]
 
     # Sort selected heads in layer order L11 -> L15 -> L19 -> L23
     selected_heads.sort(key=lambda x: (x.layer, x.head_idx))
@@ -1347,15 +1388,21 @@ def render_head_source_token_heatmap(
     heat_mat = np.zeros((n_h, n_s), dtype=np.float64)
     annot_mat = np.empty((n_h, n_s), dtype=object)
 
+    a_lbl = str(rep_attr.get("cand_a_token", "Wait"))
+    b_lbl = str(rep_attr.get("cand_b_token", "</think>"))
+    tgt_info = rep_attr.get("target_neuron") or {}
+    tgt_lbl = str(tgt_info.get("neuron_label", "L16.c0998"))
+    tgt_layer_num = int(tgt_info.get("layer", 16))
+    tgt_short = tgt_lbl.split(".")[-1] if "." in tgt_lbl else tgt_lbl
+
     for r_i, h_rec in enumerate(selected_heads):
         for c_i, s_pos in enumerate(top_source_positions):
             dla_v = float(h_rec.all_source_dla[s_pos])
             rec_v = float(h_rec.all_source_receptor[s_pos])
             prob_v = float(h_rec.all_attn_probs[s_pos])
-            # For L11/L15 heads, if |dla_v| is small but |rec_v| into L16.c0998 is strong, show both
-            heat_mat[r_i, c_i] = dla_v if h_rec.layer >= 19 or abs(dla_v) >= abs(rec_v) else rec_v
-            if h_rec.layer <= 15 and abs(rec_v) >= 0.015:
-                annot_mat[r_i, c_i] = f"{dla_v:+.2f}\nc998:{rec_v:+.2f}\n(p={prob_v:.2f})"
+            heat_mat[r_i, c_i] = dla_v if h_rec.layer > tgt_layer_num or abs(dla_v) >= abs(rec_v) else rec_v
+            if h_rec.layer <= tgt_layer_num and abs(rec_v) >= 0.015:
+                annot_mat[r_i, c_i] = f"{dla_v:+.2f}\n{tgt_short}:{rec_v:+.2f}\n(p={prob_v:.2f})"
             else:
                 annot_mat[r_i, c_i] = f"{dla_v:+.2f}\n(p={prob_v:.2f})"
 
@@ -1364,7 +1411,7 @@ def render_head_source_token_heatmap(
         for s_p in top_source_positions
     ]
     y_head_labels = [
-        f"{h_rec.head_label} (KV{h_rec.kv_head_idx})\nSumDLA={h_rec.head_dla:+.2f} | c998={h_rec.head_receptor_score:+.2f}"
+        f"{h_rec.head_label} (KV{h_rec.kv_head_idx})\nSumDLA={h_rec.head_dla:+.2f} | {tgt_short}={h_rec.head_receptor_score:+.2f}"
         for h_rec in selected_heads
     ]
 
@@ -1388,16 +1435,16 @@ def render_head_source_token_heatmap(
     )
     axes[0].set_title(
         f"A. Exact Value-Weighted Source-Token DLA ({problem_id}, Fork t*={t_fork})\n"
-        f"L19.H04 Brake (-3.22) Reads Prior 'Wait' Tokens; L23.H06 Sink '@{t_fork}:\\n' vs Value Norm!",
+        f"Contrast: {a_lbl!r} - {b_lbl!r} | Receptor Target: {tgt_lbl}",
         fontweight="bold",
     )
-    axes[0].set_xlabel("Attended Source Token Position s <= t* in Math Derivation Trace")
-    axes[0].set_ylabel("Full-GQA Head (with Exact Summed Head DLA & L16.c0998 Receptor Score)")
+    axes[0].set_xlabel("Attended Source Token Position s <= t* in Context Window")
+    axes[0].set_ylabel(f"Full-GQA Head (Summed Head DLA & {tgt_lbl} Receptor Score)")
     axes[0].tick_params(axis="x", rotation=0, labelsize=7.6)
     axes[0].tick_params(axis="y", rotation=0, labelsize=7.8)
 
     # -------------------------------------------------------------------------
-    # PANEL B: Top 20 Gated-DeltaNet Heads (`Lxx.DHyy`) Across 18 Layers
+    # PANEL B: Top 20 Gated-DeltaNet Heads (`Lxx.DHyy`) Across Linear Layers
     # -------------------------------------------------------------------------
     top20_dn = list(corpus_deltanet_top20)[:20][::-1]
     dn_labels = [
@@ -1416,10 +1463,10 @@ def render_head_source_token_heatmap(
     axes[1].axvline(0.0, color="#212529", linewidth=1.2)
     axes[1].set_yticks(y_dn)
     axes[1].set_yticklabels(dn_labels, fontsize=7.8, family="monospace")
-    axes[1].set_xlabel("Mean Direct Logit Attribution (DLA) Toward 'Wait' - '</think>'")
+    axes[1].set_xlabel(f"Direct Logit Attribution (DLA) Toward {a_lbl!r} - {b_lbl!r}")
     axes[1].set_title(
         "B. Top 20 Gated-DeltaNet Heads (Lxx.DHyy)\n"
-        "Decomposed Across All 18 Linear-Attention Layers (288 Heads)",
+        "Decomposed Across All Linear-Attention Layers",
         fontweight="bold",
     )
     max_dn = max(abs(v) for v in dn_vals) if dn_vals else 1.0
@@ -1439,7 +1486,7 @@ def render_head_source_token_heatmap(
     axes[1].set_xlim(-max_dn * 1.38, max_dn * 1.38)
 
     # -------------------------------------------------------------------------
-    # PANEL C: Upstream Head Attribution (`L00..L16.Attn`) Into `L16.c0998` Receptor
+    # PANEL C: Upstream Head Attribution (`L00..L_target.Attn`) Into Receptor
     # -------------------------------------------------------------------------
     top16_up = list(corpus_upstream_top16)[:16][::-1]
     up_labels = [
@@ -1463,11 +1510,11 @@ def render_head_source_token_heatmap(
     axes[2].set_yticks(y_up)
     axes[2].set_yticklabels(up_labels, fontsize=7.6, family="monospace")
     axes[2].set_xlabel(
-        "Attribution Into L16.c0998 Receptor: <dh_head, u_receptor(L16.c0998)>"
+        f"Attribution Into {tgt_lbl} Receptor: <dh_head, u_receptor({tgt_lbl})>"
     )
     axes[2].set_title(
-        "C. Upstream Heads Triggering L16.c0998 (L00..L16.Attn)\n"
-        "(Exact Linear Receptor Decomposition: Sum == DLA(L16.c0998))",
+        f"C. Upstream Heads Triggering {tgt_lbl} (L00..L{tgt_layer_num:02d}.Attn)\n"
+        f"(Exact Linear Receptor Decomposition: Sum == DLA({tgt_lbl}))",
         fontweight="bold",
     )
     max_up = max(abs(v) for v in up_vals) if up_vals else 1.0
@@ -1486,8 +1533,8 @@ def render_head_source_token_heatmap(
     axes[2].set_xlim(-max_up * 1.32, max_up * 1.32)
 
     fig.suptitle(
-        "Pillar #2 -- Exact Value-Weighted Source-Token DLA (Full-GQA), 18-Layer Gated-DeltaNet Per-Head Decomposition, & L16.c0998 Receptor Attribution (Qwen3.5-0.8B)",
-        fontsize=13.0,
+        f"Head & Receptor Microscope ({problem_id}) — Value-Weighted Source-Token DLA (Full-GQA), Gated-DeltaNet Heads, & {tgt_lbl} Receptor",
+        fontsize=12.5,
         fontweight="bold",
         y=0.98,
     )
@@ -1667,3 +1714,83 @@ def render_multitoken_patchscopes_grid(
     fig.savefig(out_p, bbox_inches="tight")
     plt.close(fig)
     return str(out_p)
+
+
+@torch.no_grad()
+def probe_gqa_source_span_competition(
+    model: nn.Module,
+    tokenizer: Any,
+    full_text: str,
+    pos_tok_id: int,
+    neg_tok_id: int,
+    named_substrings: Dict[str, str],
+    *,
+    target_layer: Optional[int] = None,
+) -> Dict[str, Any]:
+    """
+    Measure exact value-weighted `Full-GQA` source-span attribution (`DLA_src`) at the final
+    cursor of `full_text` toward `pos_tok_id - neg_tok_id`, partitioned across `named_substrings`
+    (e.g. `ancestor_result` vs `tool_observation`) on `penultimate` and `final` Full-GQA layers.
+    """
+    analyzer = HeadAndPatchscopeAnalyzer(model=model, tokenizer=tokenizer)
+    enc_full = tokenizer(full_text, add_special_tokens=False).input_ids
+    t_last = max(0, len(enc_full) - 1)
+
+    span_ranges: Dict[str, Tuple[int, int]] = {}
+    for span_name, sub in named_substrings.items():
+        if not sub:
+            continue
+        char_lo = full_text.find(sub)
+        if char_lo < 0:
+            continue
+        tok_lo = len(tokenizer(full_text[:char_lo], add_special_tokens=False).input_ids)
+        tok_hi = len(
+            tokenizer(full_text[: char_lo + len(sub)], add_special_tokens=False).input_ids
+        )
+        tok_lo = max(0, min(tok_lo, t_last + 1))
+        tok_hi = max(tok_lo, min(tok_hi, t_last + 1))
+        span_ranges[span_name] = (tok_lo, tok_hi)
+
+    res = analyzer.compute_value_weighted_gqa_source_attribution(
+        full_text=full_text,
+        token_pos=t_last,
+        cand_a_id=int(pos_tok_id),
+        cand_b_id=int(neg_tok_id),
+        target_neuron_layer=0,
+        target_neuron_col=0,
+        top_k_sources=4,
+    )
+    penult_gqa, final_gqa = resolve_penultimate_and_final_gqa_layers(
+        analyzer.layers, target_layer=target_layer
+    )
+
+    def _sum_spans(heads: Sequence[ValueWeightedGQAHeadRecord]) -> Dict[str, float]:
+        totals = {k: 0.0 for k in span_ranges}
+        for rec in heads:
+            src = rec.all_source_dla
+            for k, (lo, hi) in span_ranges.items():
+                totals[k] += float(sum(src[lo:hi]))
+        return totals
+
+    gqa_heads: List[ValueWeightedGQAHeadRecord] = res["gqa_heads"]
+    penult_heads = [h for h in gqa_heads if penult_gqa is not None and h.layer == penult_gqa]
+    final_heads = [h for h in gqa_heads if final_gqa is not None and h.layer == final_gqa]
+
+    return {
+        "cursor_pos": t_last,
+        "penult_gqa_layer": penult_gqa,
+        "final_gqa_layer": final_gqa,
+        "span_token_ranges": {k: [lo, hi] for k, (lo, hi) in span_ranges.items()},
+        "span_dla_all_gqa": _sum_spans(gqa_heads),
+        "span_dla_penult_gqa": _sum_spans(penult_heads),
+        "span_dla_final_gqa": _sum_spans(final_heads),
+        "top_heads": [
+            {
+                "head_label": h.head_label,
+                "layer": h.layer,
+                "head_dla": h.head_dla,
+                "conservation_err_dla": h.conservation_err_dla,
+            }
+            for h in gqa_heads[:8]
+        ],
+    }

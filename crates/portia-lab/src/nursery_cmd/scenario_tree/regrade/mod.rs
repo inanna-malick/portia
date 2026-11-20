@@ -151,8 +151,18 @@ pub fn regrade_report_with_bank(
             };
             let mut visible_node = node.clone();
             visible_node.user_prompt = rec.user_prompt.clone();
+            let judge_ungraded = std::env::var_os("PORTIA_JUDGE_UNGRADED")
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
             let mode = if report.self_check {
                 super::rubric::GradingMode::Structural
+            } else if judge_ungraded
+                && rec
+                    .prose_rubric
+                    .as_ref()
+                    .and_then(|r| r.decision)
+                    .is_none()
+            {
+                super::rubric::GradingMode::Official
             } else {
                 super::rubric::GradingMode::Offline(rec.prose_rubric.as_ref())
             };
@@ -167,7 +177,7 @@ pub fn regrade_report_with_bank(
                     .collect(),
                 (&pre, &post),
                 &rec.inherited_history,
-            );
+            )?;
             snapshots.insert(rec.node_id, post);
             let passed = rec.verdict.is_pass();
             if let portia_nursery::procedural_sql::NodeEvalVerdict::Failed{failure} = &rec.verdict {

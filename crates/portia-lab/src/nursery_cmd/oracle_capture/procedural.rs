@@ -153,7 +153,7 @@ fn apply_driver_effect(
     }
 }
 
-fn fast_forward_node_on_driver(
+pub(super) fn fast_forward_node_on_driver(
     driver: &mut LiveSqlSessionDriver,
     wire: &mut String,
     node: &ScenarioBranchNode,
@@ -182,18 +182,10 @@ fn fast_forward_node_on_driver(
                     execute_expected_sql_error_step(driver, *mode, &step.payload)?;
                 *wire = format!("{turn_wire}{err_obs_wire}");
             }
-            StepHarvestRole::Harvest(rule) => {
-                let turn_wire = format_unharvested_assistant_turn(
-                    wire,
-                    step.mode,
-                    rule.natural_plan_line(),
-                    &step.payload,
-                )?;
-                *wire = apply_driver_effect(driver, step, turn_wire)?;
-            }
-            StepHarvestRole::FastForward { mode, plan_line } => {
+            StepHarvestRole::Harvest(_) | StepHarvestRole::FastForward { .. } => {
+                let plan_line = step.grounded_plan_line();
                 let turn_wire =
-                    format_unharvested_assistant_turn(wire, *mode, plan_line, &step.payload)?;
+                    format_unharvested_assistant_turn(wire, step.mode, &plan_line, &step.payload)?;
                 *wire = apply_driver_effect(driver, step, turn_wire)?;
             }
         }

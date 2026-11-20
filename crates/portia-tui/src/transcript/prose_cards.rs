@@ -39,7 +39,12 @@ pub fn build_write_confirm_card_lines(obs: &DriverObservation) -> Vec<Vec<MixedT
             ]);
             return out;
         }
-        Some(AskUserReply::PrematureNudge { .. } | AskUserReply::Clarification { .. }) | None => {}
+        Some(
+            AskUserReply::PrematureNudge { .. }
+            | AskUserReply::Clarification { .. }
+            | AskUserReply::YieldedToUser,
+        )
+        | None => {}
     }
 
     let row_noun = if obs.rows_affected == 1 {

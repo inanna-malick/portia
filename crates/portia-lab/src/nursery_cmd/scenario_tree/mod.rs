@@ -19,7 +19,8 @@ pub use scoreboard::{CompletionScore, StructuralScores};
 pub use self::bank_io::{
     build_act_trees_for_filter, build_calibration_scenario_bank, build_eval_scenario_bank,
     load_scenario_bank_json, regrade_report_with_bank, save_verified_scenario_bank_json,
-    verify_scenario_bank_sqlite_h0, NurseryScenarioBankJson, NURSERY_SCENARIO_BANK_SCHEMA_V3,
+    select_stratified_canary_trees, verify_scenario_bank_sqlite_h0, CanaryBankSliceSpec,
+    NurseryScenarioBankJson, NURSERY_SCENARIO_BANK_SCHEMA_V3,
 };
 pub use self::forensics::{
     head_tail_preview, AbortKind, AncestorWaveSummary, ForensicFailurePacket, ForensicTurnRecord,

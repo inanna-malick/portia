@@ -112,14 +112,15 @@ fn session_cycle_keeps_commits_and_records_unexecuted_duplicate() {
         (
             vec![
                 (Mode::Probe, "DESCRIBE counters;"),
+                (Mode::Probe, "DESCRIBE notes;"),
                 (Mode::Read, "SELECT * FROM counters;"),
                 (Mode::Write, "UPDATE counters SET value = 1 WHERE id = 1;"),
                 (Mode::Read, "SELECT * FROM counters;"),
                 (Mode::Read, "SELECT * FROM counters;"),
                 (Mode::Read, "SELECT * FROM counters;"),
             ],
-            3,
-            5,
+            4,
+            6,
             "failed_after_changes",
         ),
         (
@@ -127,29 +128,31 @@ fn session_cycle_keeps_commits_and_records_unexecuted_duplicate() {
                 (Mode::Probe, "DESCRIBE counters;"),
                 (Mode::Read, "SELECT * FROM counters;"),
                 (Mode::Write, "UPDATE counters SET value = 0 WHERE id = 1;"),
+                (Mode::Read, "SELECT * FROM counters;"),
                 (Mode::Write, "UPDATE counters SET value = 0 WHERE id = 1;"),
             ],
             2,
-            3,
+            4,
             "failed_no_changes",
         ),
         (
             vec![
                 (Mode::Probe, "DESCRIBE counters;"),
+                (Mode::Probe, "DESCRIBE notes;"),
                 (Mode::Read, "SELECT * FROM counters;"),
                 (Mode::Write, "UPDATE counters SET value = 0 WHERE id = 1;"),
                 (Mode::Read, "SELECT * FROM counters;"),
                 (Mode::Read, "SELECT * FROM counters;"),
                 (Mode::Read, "SELECT * FROM counters;"),
             ],
-            3,
-            5,
+            4,
+            6,
             "failed_no_changes",
         ),
     ];
     for (turns, expected_first, expected_repeat, expected_status) in scenarios {
         let mut driver = LiveSqlSessionDriver::from_setup_sql(
-            "CREATE TABLE counters (id INTEGER PRIMARY KEY, value INT); INSERT INTO counters VALUES (1, 0);",
+            "CREATE TABLE counters (id INTEGER PRIMARY KEY, value INT); CREATE TABLE notes (id INTEGER PRIMARY KEY); INSERT INTO counters VALUES (1, 0);",
             10,
         )
         .unwrap();

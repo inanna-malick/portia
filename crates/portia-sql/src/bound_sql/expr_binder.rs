@@ -2,7 +2,7 @@
 
 use std::ops::ControlFlow;
 
-use sqlparser::ast::{Expr, ObjectName, Query, Visit, Visitor};
+use sqlparser::ast::{Expr, Function, FunctionArguments, ObjectName, Query, Visit, Visitor};
 
 use crate::TableName;
 
@@ -23,6 +23,39 @@ struct SinglePassExprBinder<'a, 'b, 'c> {
     env: ScopeEnv<'a, 'b>,
     acc: &'c mut QueryScopeAcc,
     nested_query_depth: usize,
+}
+
+fn is_scalar_only_clause(clause_label: &str) -> bool {
+    matches!(
+        clause_label,
+        "WHERE" | "GROUP BY" | "JOIN ON" | "SET" | "VALUES" | "RETURNING"
+    )
+}
+
+fn is_disallowed_aggregate_or_window_in_scalar_clause(func: &Function) -> bool {
+    if func.over.is_some() || func.filter.is_some() || !func.within_group.is_empty() {
+        return true;
+    }
+    let (has_dup_treatment, arg_count) = match &func.args {
+        FunctionArguments::None => (false, 0usize),
+        FunctionArguments::Subquery(_) => (false, 1usize),
+        FunctionArguments::List(list) => (list.duplicate_treatment.is_some(), list.args.len()),
+    };
+    if has_dup_treatment {
+        return true;
+    }
+    let Some(leaf) = func.name.0.last() else {
+        return false;
+    };
+    let upper = leaf.value.to_ascii_uppercase();
+    match upper.as_str() {
+        "COUNT" | "SUM" | "AVG" | "TOTAL" | "GROUP_CONCAT" | "STRING_AGG" | "ARRAY_AGG"
+        | "JSON_GROUP_ARRAY" | "JSON_ARRAYAGG" | "BOOL_AND" | "BOOL_OR" | "EVERY" | "STDDEV"
+        | "STDDEV_POP" | "STDDEV_SAMP" | "VARIANCE" | "VAR_POP" | "VAR_SAMP" => true,
+        // SQLite 2+ argument MIN(a, b) / MAX(a, b) are row-wise scalar functions; <= 1 arg is aggregate.
+        "MIN" | "MAX" => arg_count <= 1,
+        _ => false,
+    }
 }
 
 impl Visitor for SinglePassExprBinder<'_, '_, '_> {
@@ -47,6 +80,16 @@ impl Visitor for SinglePassExprBinder<'_, '_, '_> {
     fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
         if self.nested_query_depth > 0 {
             return ControlFlow::Continue(());
+        }
+        if is_scalar_only_clause(self.clause_label) {
+            if let Expr::Function(func) = expr {
+                if is_disallowed_aggregate_or_window_in_scalar_clause(func) {
+                    return ControlFlow::Break(SqlBindError::Schema(format!(
+                        "Aggregate or window function `{}` is not permitted in {}",
+                        func.name, self.clause_label
+                    )));
+                }
+            }
         }
         let Some((scope, select_aliases)) = self.col_check else {
             return ControlFlow::Continue(());

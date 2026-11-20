@@ -44,7 +44,12 @@ pub(super) fn synthesize_warm_followup(
             let slot = entity.id;
             let where_k = world.pk.where_eq(&entity.key, q);
             let next_v = state.db.metric(slot) + 13;
-            let sel = format!("SELECT {pk_proj}, {metric_c} FROM {pt} WHERE {where_k};");
+            let proj_cols = if ctx.is_select_star() {
+                "*".to_string()
+            } else {
+                format!("{pk_proj}, {metric_c}")
+            };
+            let sel = format!("SELECT {proj_cols} FROM {pt} WHERE {where_k};");
             let upd = format!("UPDATE {pt} SET {metric_c} = {next_v} WHERE {where_k};");
             steps.push(h_step(first_read_rule, sel.clone()));
             steps.push(h_step(EpistemicRuleTag::R8aWriteTargetRow, upd.clone()));
@@ -138,21 +143,19 @@ pub(super) fn synthesize_warm_followup(
                         nouns.mid_pk.clone(),
                     )
                 };
-            let join_on = world.pk.qualified_join_on("p", "c");
+            let pt_q = qi(&world.primary_table);
+            let st_q = qi(second_tbl);
+            let join_on = world.pk.qualified_join_on(&pt_q, &st_q);
             let sql = format!(
-                "SELECT p.{}, c.{} FROM {} p JOIN {} c ON {join_on} ORDER BY c.{} ASC LIMIT 10;",
+                "SELECT {pt_q}.{}, {st_q}.{} FROM {pt_q} JOIN {st_q} ON {join_on} ORDER BY {st_q}.{} ASC LIMIT 10;",
                 qi(&world.handle_col),
                 qi(second_col),
-                qi(&world.primary_table),
-                qi(second_tbl),
                 qi(second_pk)
             );
             let flaw = format!(
-                "SELECT p.{}, c.{} FROM {} p JOIN {} c ON {join_on} WHERE 1 = 0 ORDER BY c.{} ASC LIMIT 10;",
+                "SELECT {pt_q}.{}, {st_q}.{} FROM {pt_q} JOIN {st_q} ON {join_on} WHERE 1 = 0 ORDER BY {st_q}.{} ASC LIMIT 10;",
                 qi(&world.handle_col),
                 qi(second_col),
-                qi(&world.primary_table),
-                qi(second_tbl),
                 qi(second_pk)
             );
             steps.push(h_step(first_read_rule, sql.clone()));

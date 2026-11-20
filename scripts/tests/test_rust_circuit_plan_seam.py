@@ -379,7 +379,15 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
                 self.assertEqual(plan["ribbon_bridge"]["wires"][0]["rule_id"], "R0_chitchat_ask")
             self.assertAlmostEqual(plan_08["step_zero_obligation_diodes"][0]["base_amp"], 2.15)
             self.assertAlmostEqual(plan_2b["step_zero_obligation_diodes"][0]["base_amp"], 1.70)
-            self.assertGreater(plan_2b["orient_router"]["mode_prior_betas"]["Write"], plan_08["orient_router"]["mode_prior_betas"]["Write"])
+            self.assertLess(
+                plan_08["orient_router"]["mode_prior_betas"]["Ask"],
+                plan_2b["orient_router"]["mode_prior_betas"]["Ask"],
+            )
+            self.assertEqual(len(plan_08["shared_induction_ledges"]), 2)
+            self.assertEqual(
+                plan_08["payload_diodes"]["result_array_open_diode"]["promote_token_id"],
+                64331,
+            )
 
             res_08 = compile_fisher_cartridge_from_captures(p08, include_mode_plan=True)
             res_2b = compile_fisher_cartridge_from_captures(p2b, include_mode_plan=True)
@@ -392,6 +400,25 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
             self.assertTrue(torch.isfinite(torch.tensor(res_08["manifest"]["banks"]["OrientTrunk"]["22"][0]["w_gate"])).all())
             self.assertTrue(torch.isfinite(torch.tensor(res_2b["manifest"]["banks"]["OrientTrunk"]["22"][0]["w_gate"])).all())
             self.assertTrue(torch.isfinite(torch.tensor(res_4b["manifest"]["banks"]["OrientTrunk"]["30"][0]["w_gate"])).all())
+
+    def test_live_model_unembedding_fallback_resolves_missing_sidecar_tokens(self):
+        import mech_interp.fisher_compiler as fc
+
+        self.assertTrue(callable(getattr(fc, "_get_unembedding_and_final_norm", None)))
+
+        class _DummyHead(torch.nn.Module):
+            def __init__(self, d: int):
+                super().__init__()
+                self.lm_head = torch.nn.Linear(d, 250000, bias=False)
+                self.norm = torch.nn.LayerNorm(d, elementwise_affine=True)
+                self.layers = torch.nn.ModuleList(
+                    [torch.nn.Identity() for _ in range(24)]
+                )
+
+        dummy = _DummyHead(16)
+        w_u, fn = fc._get_unembedding_and_final_norm(dummy)
+        self.assertEqual(tuple(w_u.shape), (250000, 16))
+        self.assertEqual(tuple(fn.shape), (16,))
 
 
 if __name__ == "__main__":

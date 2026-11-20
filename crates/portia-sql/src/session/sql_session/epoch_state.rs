@@ -143,7 +143,7 @@ impl LiveSqlSessionDriver {
 
     #[must_use]
     pub fn task_epistemic_phase(&self) -> crate::EpistemicPhaseState {
-        self.task.epistemic_phase()
+        self.task.epistemic_phase_at_version(self.db_version())
     }
 
     #[must_use]
@@ -168,16 +168,21 @@ impl LiveSqlSessionDriver {
         } else {
             CatalogDiscovery::Undiscovered
         };
+        let active_version = self.db_version();
+        let executed_epoch_reads = self.task.executed_reads_for_version(active_version);
+        let rejected_epoch_writes = self.task.rejected_writes_for_version(active_version);
         let cart = EpistemicSqlGrammarCartridge {
             dialect: self.backend.dialect(),
             all_table_names: &all_table_names,
             catalog,
-            phase: self.task.epistemic_phase(),
+            phase: self.task.epistemic_phase_at_version(active_version),
             mutability: if self.is_read_only() {
                 SessionMutability::ReadOnly
             } else {
                 SessionMutability::ReadWrite
             },
+            executed_epoch_reads: &executed_epoch_reads,
+            rejected_epoch_writes: &rejected_epoch_writes,
         };
         Ok(f(&cart))
     }

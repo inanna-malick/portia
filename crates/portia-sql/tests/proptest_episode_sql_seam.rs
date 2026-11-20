@@ -15,10 +15,9 @@ use portia_core::{
     PenOwner, WriteConfirmState,
 };
 use portia_runtime::{
-    attach_session_error, drive_episode_with_worker, emit_replay_spans_for_episode,
-    AskChitchatPolicy, AskWidgetKind, CaptureRequest, ConsumeTokenOutcome, EpistemicDomainEnv,
-    EpisodeConfig, EpisodeMachine, EpisodeYield, PrefillOutcome, RunCompletionState,
-    RuntimeProvenance, SampledTokenOutcome, SessionOutcomeStatus, SessionResetPolicy,
+    drive_episode_with_worker, emit_replay_spans_for_episode, AskChitchatPolicy, AskWidgetKind,
+    CaptureRequest, ConsumeTokenOutcome, EpistemicDomainEnv, EpisodeConfig, EpisodeMachine,
+    EpisodeYield, PrefillOutcome, RuntimeProvenance, SampledTokenOutcome, SessionResetPolicy,
     SessionRunError, WorkerTransport,
 };
 use portia_sql::{DbTarget, LiveSqlSessionDriver, SqlxMultiDbBackend};
@@ -318,20 +317,38 @@ proptest! {
 
 #[test]
 fn duplicate_read_trips_cycle_detector_while_post_write_verification_read_succeeds() {
+    // 1. Immediate back-to-back unchanged duplicate Read seals Mode::Read at H=0 before cycle abort:
+    let tmp_seal = tempfile::NamedTempFile::new().unwrap();
+    let mut drv_seal = make_seeded_driver(tmp_seal.path());
+    let mut w_seal = QueueWorker::new();
+    w_seal.enqueue_turn(Mode::Probe, "Probe.", "DESCRIBE accounts;", false);
+    w_seal.enqueue_turn(Mode::Read, "Read 1.", "SELECT account_id FROM accounts WHERE account_id = 101;", false);
+    w_seal.enqueue_turn(Mode::Read, "Read 2 (confirm).", "SELECT account_id FROM accounts WHERE account_id = 101;", false);
+    w_seal.enqueue_turn(Mode::Result, "Done.", "{\"rows\":[{\"account_id\":101}],\"summary\":\"Found.\"}", false);
+    let cfg = EpisodeConfig { max_turns: 8, ..EpisodeConfig::default() };
+    let mut m_seal = EpisodeMachine::new("Check 101.", cfg.clone());
+    assert!(matches!(m_seal.poll_step(&mut drv_seal, &mut w_seal).unwrap(), EpisodeYield::Finished { .. }));
+
+    // 2. Repeated rolled-back Write at unchanged db_version (after DataObserved) trips TurnCycleDetector:
     let tmp = tempfile::NamedTempFile::new().unwrap();
     let mut drv = make_seeded_driver(tmp.path());
     let mut w = QueueWorker::new();
     w.enqueue_turn(Mode::Probe, "Probe.", "DESCRIBE accounts;", false);
-    w.enqueue_turn(Mode::Read, "Read 1.", "SELECT account_id FROM accounts WHERE account_id = 101;", false);
-    w.enqueue_turn(Mode::Read, "Read 2 (confirm).", "SELECT account_id FROM accounts WHERE account_id = 101;", false);
-    w.enqueue_turn(Mode::Read, "Read 3 (stuck loop).", "SELECT account_id FROM accounts WHERE account_id = 101;", false);
-    let cfg = EpisodeConfig { max_turns: 6, ..EpisodeConfig::default() };
-    let mut m = EpisodeMachine::new("Check 101.", cfg.clone());
-    let err = m.poll_step(&mut drv, &mut w).unwrap_err();
-    let mut receipt = m.summarize_current_outcome(&drv, &w, RunCompletionState::Errored, Some(&err));
-    attach_session_error(&mut receipt, Some(&err));
-    assert_eq!(receipt.status, SessionOutcomeStatus::FailedNoChanges);
-    assert!(matches!(receipt.termination_reason, Some(SessionRunError::RepeatedTurn { .. })));
+    w.enqueue_turn(Mode::Read, "Read 101.", "SELECT account_id FROM accounts WHERE account_id = 101;", false);
+    w.enqueue_turn(Mode::Write, "Dup PK 1.", "INSERT INTO accounts VALUES (101, 'DUP', 10, 'OPEN');", false);
+    w.enqueue_turn(Mode::Write, "Dup PK 2.", "INSERT INTO accounts VALUES (101, 'DUP', 10, 'OPEN');", false);
+    w.enqueue_turn(Mode::Write, "Dup PK 3.", "INSERT INTO accounts VALUES (101, 'DUP', 10, 'OPEN');", false);
+    let err = drive_episode_with_worker(
+        &mut drv,
+        &mut w,
+        "Check 101.",
+        cfg.clone(),
+        None,
+        |_, _| Ok(portia_core::SessionInterruptReply::ApproveWrite),
+        |_| {},
+    )
+    .unwrap_err();
+    assert!(err.downcast_ref::<SessionRunError>().is_some_and(|e| matches!(e, SessionRunError::RepeatedTurn { .. })));
 
     let cancel = AtomicBool::new(true);
     let mut m_cancel = EpisodeMachine::new("Cancelled run.", cfg);

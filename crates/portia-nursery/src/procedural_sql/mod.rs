@@ -71,10 +71,11 @@ pub use tasks::{
     StepDriverEffect, StepHarvestRole, SynthesizedNodePlan, VetoedDeleteTarget, WarmFollowupKind, WriteApprovalPolicy,
 };
 pub use tree::{
-    build_act_eval_suite, calibration_corpus, build_calibration_fanout_on_world,
-    build_eval_tree_from_stress_vector, build_three_act_eval_portfolio, stratified_world_spec,
-    stratified_world_spec_for_band, BranchNodeCoord, BranchStance, BranchTreeConfig,
-    ScenarioBranchNode, ScenarioBranchTree, DEFAULT_CALIBRATION_V2_WORLD_COUNT,
+    build_act_eval_suite, build_act_eval_suite_excluding_domains, calibration_corpus,
+    build_calibration_fanout_on_world, build_eval_tree_from_stress_vector,
+    build_three_act_eval_portfolio, stratified_world_spec, stratified_world_spec_for_band,
+    BranchNodeCoord, BranchStance, BranchTreeConfig, ScenarioBranchNode, ScenarioBranchTree,
+    DEFAULT_CALIBRATION_V2_WORLD_COUNT,
 };
 
 /// `proptest` strategy sampling [`WorldPartition`].

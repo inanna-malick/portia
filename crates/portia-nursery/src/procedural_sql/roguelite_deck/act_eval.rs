@@ -3,14 +3,17 @@
 //! recursive `Strategy::prop_recursive` [`RoseTree<TurnIntentSpec>`] of `'turn`-scoped [`TurnIntentSpec`]s) ->
 //! [`ScenarioBranchTree`].
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 
 use portia_core::hylo::RoseTree;
 use proptest::prelude::*;
 
 use serde::{Deserialize, Serialize};
 
-use super::act_worlds::{arb_world_spec_for_act, eval_archetype_base_offsets, world_spec_for_act};
+use super::act_worlds::{
+    arb_world_spec_for_act, eval_archetype_base_offsets, permuted_eval_archetype_slot,
+    world_spec_for_act,
+};
 use super::acts::NurseryAct;
 use super::archetypes::{arb_schema_archetype, stratified_archetype_schedule, SchemaArchetype};
 use super::modifiers::{
@@ -1342,8 +1345,10 @@ pub(crate) fn build_act_eval_suite_impl(
     act: NurseryAct,
     target_nodes: usize,
     episode_base: usize,
+    domain_perm_seed: u64,
     seed: u64,
     visibility: Option<SchemaVisibility>,
+    exclude_domains: &BTreeSet<String>,
 ) -> Vec<ScenarioBranchTree> {
     let total_target = if target_nodes == 0 {
         act.default_eval_target_nodes()
@@ -1353,7 +1358,11 @@ pub(crate) fn build_act_eval_suite_impl(
     let per_world = act.default_nodes_per_world();
     let world_count = total_target.div_ceil(per_world).max(1);
     let archetypes = stratified_archetype_schedule(world_count, seed);
-    let mut arch_cursors = eval_archetype_base_offsets(act);
+    let mut arch_cursors = if exclude_domains.is_empty() {
+        eval_archetype_base_offsets(act)
+    } else {
+        [0, 0, 0]
+    };
     let mut runner = seeded_test_runner(mix64(seed, 0xAC7E_7A10 ^ (act.tier_rank() as u64)));
 
     let specs: Vec<_> = archetypes
@@ -1365,8 +1374,14 @@ pub(crate) fn build_act_eval_suite_impl(
                 SchemaArchetype::NicheSoftwareOps => 1,
                 SchemaArchetype::WildGuildAndPhysical => 2,
             };
-            let arch_slot = arch_cursors[arch_idx];
+            let cursor = arch_cursors[arch_idx];
             arch_cursors[arch_idx] += 1;
+            let arch_slot = permuted_eval_archetype_slot(
+                archetype,
+                cursor,
+                domain_perm_seed,
+                exclude_domains,
+            );
 
             world_spec_for_act(
                 WorldPartition::HeldOutEval,

@@ -71,6 +71,7 @@ pub(super) fn observed_action(mode:Mode, payload:&str, obs:&DriverObservation)->
         (Mode::Write,Some(AskUserReply::WriteRevised{..}))=>ObservedTurnStep::Write{sql:payload.into(),resolution:WriteResolution::OperatorRevised},
         (Mode::Ask,Some(AskUserReply::PrematureNudge{..}))=>ObservedTurnStep::Ask{question:payload.into(),resolution:AskResolution::PrematureNudgeDelivered},
         (Mode::Ask,Some(AskUserReply::Clarification{..}))=>ObservedTurnStep::Ask{question:payload.into(),resolution:AskResolution::OperatorClarified},
+        (Mode::Ask,Some(AskUserReply::YieldedToUser))=>ObservedTurnStep::Ask{question:payload.into(),resolution:AskResolution::YieldedToUser},
         _=>ObservedTurnStep::accepted(mode,payload),
     }
 }
@@ -201,11 +202,7 @@ fn run_self_check_reference_steps(
         }
         let action = TypedTurnAction::parse_for_mode(step.mode, &step.payload)
             .with_context(|| format!("self-check relay parse failed on {:?}", step.payload))?;
-        let plan = match &step.harvest_role {
-            StepHarvestRole::Harvest(rule) => rule.natural_plan_line().to_string(),
-            StepHarvestRole::FastForward { plan_line, .. }
-            | StepHarvestRole::InjectedSqlError { plan_line, .. } => plan_line.clone(),
-        };
+        let plan = step.grounded_plan_line();
 
         let obs = match (&step.harvest_role, &step.driver_effect) {
             (_, StepDriverEffect::ChitchatYield) => {
@@ -607,7 +604,7 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
     let compact_turns: Vec<_> = events.iter().zip(&observed_steps).map(|(ev,action)| {
         Ok(CompactNodeTranscriptTurn {plan:ev.plan.clone(),action:action.clone(), observation:portia_sql::session::format_observation_wire_chunk(&ev.observation)?.into_string()})
     }).collect::<Result<_>>()?;
-    let (verdict, prose_rubric) = super::rubric::grade(verdict, super::rubric::GradingMode::sweep(cfg.self_check), &tree.world, node, compact_turns.iter().map(CompactNodeTranscriptTurn::evidence).collect(), (&pre_sqlite_path,&child_sqlite_path), &inherited_history);
+    let (verdict, prose_rubric) = super::rubric::grade(verdict, super::rubric::GradingMode::sweep(cfg.self_check), &tree.world, node, compact_turns.iter().map(CompactNodeTranscriptTurn::evidence).collect(), (&pre_sqlite_path,&child_sqlite_path), &inherited_history)?;
     let passed = verdict.is_pass();
     let elapsed_ms = started.elapsed().as_millis() as u64;
 

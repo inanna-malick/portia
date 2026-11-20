@@ -81,6 +81,10 @@ pub struct TaskEpistemicState {
     pub last_execution_limit_hit: Option<SqlExecutionLimitHit>,
     pub pending_verification_tables: BTreeSet<TableName>,
     pub seen_reads_at_version: Option<(u64, BTreeMap<String, [u8; 32]>)>,
+    pub rejected_writes_at_version: Option<(u64, BTreeSet<String>)>,
+    pub ask_clarified_in_task: bool,
+    pub ask_nudged_since_last_db_step: bool,
+    pub unchanged_repeat_read_at_version: Option<u64>,
     pub read_tables: BTreeSet<TableName>,
 }
 
@@ -88,6 +92,37 @@ impl TaskEpistemicState {
     /// Latch a terminal operator `Veto` on `[MODE: WRITE]`, sealing `Write`, `Ask`, and `Result`.
     pub fn record_operator_veto(&mut self) {
         self.write_confirm = WriteConfirmState::OperatorVetoed;
+    }
+
+    pub fn record_rejected_write(&mut self, version: u64, sql: &str) {
+        let trimmed = sql.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let (epoch, set) = self
+            .rejected_writes_at_version
+            .get_or_insert_with(|| (version, BTreeSet::new()));
+        if *epoch != version {
+            set.clear();
+            *epoch = version;
+        }
+        set.insert(trimmed.to_owned());
+    }
+
+    #[must_use]
+    pub fn executed_reads_for_version(&self, version: u64) -> Vec<String> {
+        match &self.seen_reads_at_version {
+            Some((epoch, seen)) if *epoch == version => seen.keys().cloned().collect(),
+            Some(_) | None => Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn rejected_writes_for_version(&self, version: u64) -> Vec<String> {
+        match &self.rejected_writes_at_version {
+            Some((epoch, set)) if *epoch == version => set.iter().cloned().collect(),
+            Some(_) | None => Vec::new(),
+        }
     }
 
     /// True iff at least one `Mode::Read` (`SELECT`) succeeded or a `Mode::Write` committed in this task.
@@ -98,10 +133,25 @@ impl TaskEpistemicState {
 
     #[must_use]
     pub fn epistemic_phase(&self) -> EpistemicPhaseState {
+        let active_v = self.seen_reads_at_version.as_ref().map(|(v, _)| *v);
+        self.epistemic_phase_for_version(active_v)
+    }
+
+    #[must_use]
+    pub fn epistemic_phase_at_version(&self, version: u64) -> EpistemicPhaseState {
+        self.epistemic_phase_for_version(Some(version))
+    }
+
+    fn epistemic_phase_for_version(&self, version: Option<u64>) -> EpistemicPhaseState {
         let discovery = match (self.data_observed(), self.task_probes_executed) {
             (true, _) => DiscoveryPhase::DataObserved,
             (false, 0) => DiscoveryPhase::TaskStart,
             (false, _) => DiscoveryPhase::Probing,
+        };
+        let unchanged_repeat_read_exhausted = match (self.unchanged_repeat_read_at_version, version) {
+            (Some(rep_v), Some(cur_v)) => rep_v == cur_v,
+            (Some(_), None) => true,
+            (None, _) => false,
         };
         EpistemicPhaseState {
             discovery,
@@ -109,6 +159,10 @@ impl TaskEpistemicState {
             write_confirm: self.write_confirm,
             unverified_committed_write: self.writes_committed > 0
                 && !self.pending_verification_tables.is_empty(),
+            has_committed_write: self.writes_committed > 0,
+            ask_answered_in_task: self.ask_clarified_in_task || self.ask_nudged_since_last_db_step,
+            unchanged_repeat_read_exhausted,
+            last_read_nonempty: self.last_read.as_ref().map(|s| !s.rows.is_empty()),
         }
     }
 }

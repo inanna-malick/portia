@@ -168,6 +168,8 @@ fn mixed_case_coexistence_mysql_exact_case_alias_shadowing_and_cte_lexical_scope
             },
             phase: EpistemicPhaseState { discovery: DiscoveryPhase::Probing, ..Default::default() },
             mutability: SessionMutability::ReadWrite,
+            executed_epoch_reads: &[],
+            rejected_epoch_writes: &[],
         };
         assert!(cart.probe_available());
         assert!(cart.legal_modes().contains(&Mode::Probe));
@@ -236,10 +238,11 @@ fn mixed_case_coexistence_mysql_exact_case_alias_shadowing_and_cte_lexical_scope
         vec![
             "SELECT id, CAST(id AS SIGNED), CAST(id AS UNSIGNED), CAST(id AS CHAR) FROM users;".into(),
             "SELECT COUNT(*), COUNT(DISTINCT id), SUM(id), COALESCE(name, 'x'), SUBSTR(name, 1, 3), REPLACE(name, 'a', 'b'), ROUND(id, 1) FROM users;".into(),
-            "SELECT u.id FROM users AS u;".into(),
-            "WITH cte_u AS (SELECT id FROM users) SELECT cte_u.id FROM cte_u;".into(),
+            "SELECT users.id FROM users;".into(),
         ],
         vec![
+            "SELECT u.id FROM users AS u;".into(),
+            "WITH cte_u AS (SELECT id FROM users) SELECT cte_u.id FROM cte_u;".into(),
             "SELECT id FROM USERS;".into(),
             "SELECT CAST(id AS TEXT) FROM users;".into(),
             "SELECT CAST(id AS SIGNED INTEGER) FROM users;".into(),
@@ -257,9 +260,12 @@ fn mixed_case_coexistence_mysql_exact_case_alias_shadowing_and_cte_lexical_scope
         pg_read_lark,
         vec![
             "SELECT id, CAST(id AS TEXT), CAST(id AS INTEGER) FROM USERS;".into(),
-            "WITH cte_u AS (SELECT id FROM users) SELECT * FROM cte_u;".into(),
         ],
-        vec!["SELECT CAST(id AS SIGNED) FROM users;".into()],
+        vec![
+            "SELECT CAST(id AS SIGNED) FROM users;".into(),
+            "WITH cte_u AS (SELECT id FROM users) SELECT * FROM cte_u;".into(),
+            "SELECT u.id FROM users AS u;".into(),
+        ],
     );
 
     for dialect in SqlDialectKind::ALL {
@@ -342,10 +348,11 @@ fn mixed_case_coexistence_mysql_exact_case_alias_shadowing_and_cte_lexical_scope
             "SELECT \"group\", COUNT(*) AS \"row_count\", SUM(\"limit\") AS \"sum_limit\" FROM dispatch_queue_entries WHERE \"check\" = 'PASSED' GROUP BY \"group\" ORDER BY \"group\" ASC;".into(),
             "SELECT \"group\", COUNT(*) AS \"row count\", SUM(\"limit\") AS \"sum of limit\" FROM dispatch_queue_entries WHERE \"check\" = 'PASSED' GROUP BY \"group\" ORDER BY \"group\" ASC;".into(),
             "SELECT \"group\", COUNT(*) AS count, SUM(\"limit\") AS sum FROM dispatch_queue_entries WHERE \"check\" = 'PASSED' GROUP BY \"group\" ORDER BY \"group\" ASC;".into(),
-            "SELECT d.\"group\", COUNT(*) AS row_count, SUM(d.\"limit\") AS sum_limit FROM dispatch_queue_entries AS d WHERE d.\"check\" = 'PASSED' GROUP BY d.\"group\" ORDER BY d.\"group\" ASC;".into(),
+            "SELECT dispatch_queue_entries.\"group\", COUNT(*) AS row_count, SUM(dispatch_queue_entries.\"limit\") AS sum_limit FROM dispatch_queue_entries WHERE dispatch_queue_entries.\"check\" = 'PASSED' GROUP BY dispatch_queue_entries.\"group\" ORDER BY dispatch_queue_entries.\"group\" ASC;".into(),
             "SELECT entry_id, \"user\", (\"limit\" * \"Unit Cost (USD)\") AS ceiling_usd FROM dispatch_queue_entries WHERE \"order\" <= 20 ORDER BY \"order\" ASC;".into(),
         ],
         vec![
+            "SELECT d.\"group\", COUNT(*) AS row_count, SUM(d.\"limit\") AS sum_limit FROM dispatch_queue_entries AS d WHERE d.\"check\" = 'PASSED' GROUP BY d.\"group\" ORDER BY d.\"group\" ASC;".into(),
             "SELECT group FROM dispatch_queue_entries;".into(),
             "SELECT \"group\", COUNT(*) AS row_count, SUM(limit) FROM dispatch_queue_entries;".into(),
             "SELECT \"group\" FROM dispatch_queue_entries WHERE check = 'PASSED';".into(),
@@ -354,6 +361,62 @@ fn mixed_case_coexistence_mysql_exact_case_alias_shadowing_and_cte_lexical_scope
             "SELECT \"group\", COUNT(*) AS FROM dispatch_queue_entries;".into(),
             "SELECT \"group\", COUNT(*) AS select FROM dispatch_queue_entries;".into(),
             "SELECT \"group\", COUNT(*) AS order FROM dispatch_queue_entries;".into(),
+        ],
+    );
+}
+
+#[test]
+fn shared_pk_join_using_and_consistent_case_keywords_prevent_bpe_alias_hijacks() {
+    let org_schemas = vec![
+        TableSchema::new(
+            "organizations",
+            vec![
+                col_new("org_entity_key", "INTEGER", true),
+                col_new("licensed_seat_cap", "INTEGER", false),
+                col_new("auditor_remark", "TEXT", false),
+            ],
+        ),
+        TableSchema::new(
+            "org_memberships",
+            vec![
+                col_new("child_entry_key", "INTEGER", true),
+                col_new("org_entity_key", "INTEGER", false),
+                col_new("counted_quantity", "INTEGER", false),
+                col_new("auditor_remark", "TEXT", false),
+            ],
+        )
+        .with_foreign_keys(vec![portia_core::domain::ForeignKeyEdge {
+            child_table: "org_memberships".into(),
+            child_fk_column: "org_entity_key".into(),
+            parent_table: "organizations".into(),
+            parent_pk_column: "org_entity_key".into(),
+            on_delete: portia_core::domain::ForeignKeyDeleteRule::Restrict,
+        }]),
+    ];
+    let GrammarCartridgeSpec::LarkGrammar(read_lark) =
+        compile_portable_lark_grammar_for_schemas(&org_schemas, Mode::Read)
+    else {
+        panic!("expected Read LarkGrammar for organizations + org_memberships");
+    };
+    verify_lark_suite(
+        "shared_pk_join_using_and_case_lock",
+        read_lark,
+        vec![
+            "SELECT org_entity_key, licensed_seat_cap, counted_quantity FROM organizations JOIN org_memberships USING (org_entity_key) WHERE counted_quantity > licensed_seat_cap ORDER BY org_entity_key ASC LIMIT 10;".into(),
+            "SELECT org_entity_key, licensed_seat_cap, COALESCE(SUM(counted_quantity), 0) AS total_qty FROM organizations LEFT JOIN org_memberships USING (org_entity_key) GROUP BY org_entity_key, licensed_seat_cap ORDER BY org_entity_key ASC;".into(),
+            "select org_entity_key, licensed_seat_cap from organizations order by licensed_seat_cap asc limit 5;".into(),
+            "SELECT org_entity_key FROM organizations INTERSECT SELECT org_entity_key FROM org_memberships;".into(),
+            "select org_entity_key from organizations intersect select org_entity_key from org_memberships;".into(),
+        ],
+        vec![
+            // Unqualified shared column `org_entity_key` with `JOIN ... ON` would crash SQL with `ambiguous column name`:
+            "SELECT org_entity_key, licensed_seat_cap, counted_quantity FROM organizations JOIN org_memberships ON organizations.org_entity_key = org_memberships.org_entity_key;".into(),
+            // Non-USING homonym `auditor_remark` remains ambiguous unless table-qualified even under `USING (org_entity_key)`:
+            "SELECT org_entity_key, auditor_remark FROM organizations JOIN org_memberships USING (org_entity_key);".into(),
+            // SpongeBob table-alias BPE collisions (`" o"` -> `oRDER`, `" INTE"` -> `INTErsect`):
+            "SELECT org_entity_key, licensed_seat_cap, COUNT(*) AS count FROM organizations oRDER BY licensed_seat_cap LIMIT 100;".into(),
+            "SELECT org_entity_key FROM organizations INTErsect SELECT org_entity_key FROM org_memberships;".into(),
+            "SELECT org_entity_key FROM organizations wHERE licensed_seat_cap > 0;".into(),
         ],
     );
 }

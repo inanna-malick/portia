@@ -136,6 +136,7 @@ fn step_single_op(
             prop_assert!(obs.ok, "step {step_idx} ProbeCatalog failed: {:?}", obs.error);
             shadow.catalog_discovered = true;
             shadow.task_probes_executed += 1;
+            shadow.unchanged_repeat_read_at_version = None;
         }
         DriverTestOp::ProbeTableAccounts => {
             let obs = driver.execute_turn(Mode::Probe, "DESCRIBE accounts;", |_| unreachable!());
@@ -159,7 +160,7 @@ fn step_single_op(
                 |_| unreachable!(),
             );
             prop_assert!(obs.ok, "step {step_idx} ReadSingleRow101 failed: {:?}", obs.error);
-            shadow.task_reads_executed += 1;
+            shadow.observe_read("q_101", &["accounts"]);
         }
         DriverTestOp::ReadEmptyZeroRows => {
             let obs = driver.execute_turn(
@@ -168,7 +169,7 @@ fn step_single_op(
                 |_| unreachable!(),
             );
             prop_assert!(obs.ok && obs.rows.is_empty(), "step {step_idx}: {obs:?}");
-            shadow.task_reads_executed += 1;
+            shadow.observe_read("q_999", &["accounts"]);
         }
         DriverTestOp::ReadMultiRow101And102 => {
             let obs = driver.execute_turn(
@@ -176,9 +177,11 @@ fn step_single_op(
                 "SELECT account_id, slug, balance FROM accounts WHERE account_id IN (101, 102) ORDER BY account_id;",
                 |_| unreachable!(),
             );
-            prop_assert!(obs.ok && obs.rows_affected == 2
-                && obs.rows.len() == if obs.repeated_read.is_some() { 0 } else { 2 }, "step {step_idx}: {obs:?}");
-            shadow.task_reads_executed += 1;
+            prop_assert!(
+                obs.ok && obs.rows_affected == 2 && obs.rows.len() == 2,
+                "step {step_idx}: {obs:?}"
+            );
+            shadow.observe_read("q_101_102", &["accounts"]);
         }
         DriverTestOp::ReadJoinAccountsAndAudit => {
             let obs = driver.execute_turn(
@@ -187,7 +190,7 @@ fn step_single_op(
                 |_| unreachable!(),
             );
             prop_assert!(obs.ok, "step {step_idx} ReadJoinAccountsAndAudit failed: {:?}", obs.error);
-            shadow.task_reads_executed += 1;
+            shadow.observe_read("q_join", &["accounts", "audit_log"]);
         }
         DriverTestOp::AskClarifyQuestion => {
             let obs = driver.execute_turn(
@@ -200,6 +203,8 @@ fn step_single_op(
             } else {
                 prop_assert!(obs.ok && obs.has_ask_reply(), "step {step_idx}: {obs:?}");
                 prop_assert_eq!(obs.rows[0][1].as_str(), Some("CLARIFIED"));
+                shadow.ask_answered_in_task = true;
+                shadow.unchanged_repeat_read_at_version = None;
             }
         }
         DriverTestOp::SetYolo(yolo) => {

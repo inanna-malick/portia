@@ -8,6 +8,12 @@ use crate::grammar_trie::lark::{
     compile_schema_ident_lark_rule_and_terminal, specialize_portable_lark_for_schemas,
 };
 
+const TERMINAL_TO_USER_PROSE_LARK: &str = concat!(
+    "start: FIRST (\"\\n\" LINE)* \"\\n</to_user>\"\n",
+    "FIRST: /[^\\x00\\r\\n<>]+/ & /[^\\S\\r\\n]*[^\\s\\x00{<>][^\\x00\\r\\n<>]*/\n",
+    "LINE: /[^\\x00\\r\\n<>]+/ & /[^\\S\\r\\n]*[^\\s\\x00<>][^\\x00\\r\\n<>]*/\n",
+);
+
 /// The only span a **sealed** mode may produce when its grammar is queried directly (i.e. with no
 /// `RelayMachine` in front): an empty payload body, which the relay rejects as a typed
 /// `BoundaryViolation`. Never unconstrained, never a payload the model could actually fill.
@@ -57,6 +63,11 @@ pub fn compile_epistemic_span_grammar(
             if cart.probed_schemas().is_empty() {
                 bail!("{mode:?} is sealed: no table schema has been probed in this session yet");
             }
+            if mode == Mode::Read && !cart.read_legal() {
+                bail!(
+                    "Mode::Read is sealed: identical SELECT was already re-observed unchanged with zero unread probed tables at the current db_version"
+                );
+            }
             if mode == Mode::Write && !cart.write_legal() {
                 bail!(
                     "Mode::Write is sealed: {}",
@@ -64,6 +75,12 @@ pub fn compile_epistemic_span_grammar(
                         "operator Veto is latched for the current task"
                     } else if cart.mutability.is_read_only() {
                         "the session is read-only"
+                    } else if cart.phase.unverified_committed_write {
+                        "a committed write is awaiting verification via Mode::Read"
+                    } else if cart.phase.pending_write
+                        == super::automaton::PendingWriteObligation::UnresolvedRollback
+                    {
+                        "a blind pre-read write rolled back; inspect schema or read rows before retrying Mode::Write"
                     } else {
                         "no writable base table has been probed"
                     }
@@ -76,11 +93,17 @@ pub fn compile_epistemic_span_grammar(
                     unreachable!("outer arm binds {mode:?} to Read | Write")
                 }
             };
+            let epoch_reads = if mode == Mode::Read {
+                cart.executed_epoch_reads
+            } else {
+                &[]
+            };
             Ok(specialize_portable_lark_for_schemas(
                 cart.probed_schemas(),
                 start_rule,
                 mode,
                 cart.dialect,
+                epoch_reads,
             ))
         }
         Mode::Ask => {
@@ -89,13 +112,15 @@ pub fn compile_epistemic_span_grammar(
                     "Mode::Ask is sealed: {}",
                     if cart.phase.write_confirm.is_vetoed() {
                         "operator Veto is latched for the current task"
+                    } else if cart.phase.ask_answered_in_task {
+                        "an Ask clarification was already answered in the current task"
                     } else {
                         "schema probing is in progress without observed row data"
                     }
                 );
             }
             Ok(GrammarCartridgeSpec::LarkGrammar(
-                "start: /[^\\r\\n<>]+/ (\"\\n\" /[^\\r\\n<>]+/)* \"\\n</to_user>\"".to_string(),
+                TERMINAL_TO_USER_PROSE_LARK.to_string(),
             ))
         }
         Mode::Result | Mode::Abstain => {
@@ -116,22 +141,37 @@ pub fn compile_epistemic_span_grammar(
                 );
             }
             if mode == Mode::Result {
-                return Ok(portia_core::ResultPayload::span_grammar_with_row_limit(
-                    cart.phase.unverified_committed_write.then_some(0),
+                let (min_rows, max_rows) = if cart.phase.unverified_committed_write {
+                    (0, Some(0))
+                } else if !cart.phase.has_committed_write {
+                    match cart.phase.last_read_nonempty {
+                        Some(true) => (1, None),
+                        Some(false) => (0, Some(0)),
+                        None => (0, None),
+                    }
+                } else {
+                    (0, None)
+                };
+                return Ok(portia_core::ResultPayload::span_grammar_with_row_bounds(
+                    min_rows, max_rows,
                 ));
             }
             if !cart.abstain_legal() {
                 bail!(
-                    "Mode::Abstain is sealed: no CHECK constraint, data, or rolled-back write has been observed on this writable session"
+                    "Mode::Abstain is sealed: {}",
+                    if cart.phase.has_committed_write
+                        && cart.phase.pending_write
+                            == super::automaton::PendingWriteObligation::None
+                        && !cart.phase.write_confirm.is_vetoed()
+                    {
+                        "a clean write has already committed in the current task without rollback or operator veto"
+                    } else {
+                        "no CHECK constraint, data, or rolled-back write has been observed on this writable session"
+                    }
                 );
             }
             Ok(GrammarCartridgeSpec::LarkGrammar(
-                concat!(
-                    "start: FIRST (\"\\n\" LINE)* \"\\n</to_user>\"\n",
-                    "FIRST: /[^\\r\\n<>]+/ & /[^\\S\\r\\n]*[^\\s{<>][^\\r\\n<>]*/\n",
-                    "LINE: /[^\\r\\n<>]+/ & /[^\\S\\r\\n]*[^\\s<>][^\\r\\n<>]*/\n",
-                )
-                .to_string(),
+                TERMINAL_TO_USER_PROSE_LARK.to_string(),
             ))
         }
     }

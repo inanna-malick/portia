@@ -9,7 +9,7 @@ use crate::nursery_cmd::{NurseryActFilter, MAX_ORACLE_TRAIN_EPISODES};
 use anyhow::{bail, ensure, Context, Result};
 use portia_core::domain::BiasedScaleBand;
 use portia_nursery::procedural_sql::{
-    build_act_eval_suite, calibration_corpus,
+    build_act_eval_suite, build_act_eval_suite_excluding_domains, calibration_corpus,
     build_three_act_eval_portfolio, evaluate_node_submission, mix64,
     replay_lineage_on_live_driver, BranchTreeConfig, NodeSubmission, NurseryAct,
     ScenarioBranchTree, SchemaVisibility, WorldPartition, XHardFlavor,
@@ -172,18 +172,23 @@ pub fn build_act_trees_for_filter(
             visibility,
         ),
         NurseryActFilter::XHard => {
-            let mut out = build_act_eval_suite(
+            let empty_exclusions = BTreeSet::new();
+            let mut out = build_act_eval_suite_excluding_domains(
                 NurseryAct::XHard(XHardFlavor::CursedEnterprise),
                 30,
+                seed,
                 mix64(seed, 0xCE99_0003),
                 visibility,
+                &empty_exclusions,
             );
             let base = out.len();
-            let dungeon = build_act_eval_suite(
+            let dungeon = build_act_eval_suite_excluding_domains(
                 NurseryAct::XHard(XHardFlavor::MechanicalDungeon),
                 30,
+                seed,
                 mix64(seed, 0xAD99_0004),
                 visibility,
+                &empty_exclusions,
             );
             for (offset, mut tree) in dungeon.into_iter().enumerate() {
                 let ep_idx = base + offset;
@@ -417,6 +422,107 @@ pub fn build_calibration_scenario_bank(
 
 /// Build (and optionally `Luna`-rewrite) a `WorldPartition::HeldOutEval` scenario bank for either
 /// a 3-Act portfolio filter (`--act`) or a standard `O(b^d)` branching configuration.
+/// Paired canary slice specification for rolling fresh + canary evaluation banks (`E1`):
+/// draws `canary_trees` topology-stratified trees from `canary_bank` (rotated by `canary_offset`),
+/// excludes their `domain_slug`s from the fresh `seed` draw so `100%` of trees in the bank have
+/// pairwise-distinct `HeldOutEval` domains, rewrites only the fresh trees via `Luna`, and
+/// preserves byte-exact `user_prompt` + `canonical_intents_by_tree` on the canary trees.
+#[derive(Debug, Clone, Copy)]
+pub struct CanaryBankSliceSpec<'a> {
+    pub canary_bank: &'a NurseryScenarioBankJson,
+    pub canary_trees: usize,
+    pub canary_offset: usize,
+}
+
+fn pick_strided_unique<'a>(
+    pool: &[&'a ScenarioBranchTree],
+    count: usize,
+    offset: usize,
+) -> Vec<&'a ScenarioBranchTree> {
+    if pool.is_empty() || count == 0 {
+        return Vec::new();
+    }
+    let cap = count.min(pool.len());
+    let stride = (pool.len() / cap).max(1);
+    let mut picked_indices = BTreeSet::new();
+    let mut out = Vec::with_capacity(cap);
+    for step in 0..(pool.len() * 2) {
+        if out.len() >= cap {
+            break;
+        }
+        let idx = (offset + step * stride) % pool.len();
+        if picked_indices.insert(idx) {
+            out.push(pool[idx]);
+        }
+    }
+    for (idx, item) in pool.iter().copied().enumerate() {
+        if out.len() >= cap {
+            break;
+        }
+        if picked_indices.insert(idx) {
+            out.push(item);
+        }
+    }
+    out
+}
+
+/// Select `k` topology-stratified canary trees (balanced between single-table and multi-table
+/// schemas when both exist, partitioned cleanly across `offset = 0..`).
+#[must_use]
+pub fn select_stratified_canary_trees(
+    matching: &[ScenarioBranchTree],
+    k: usize,
+    offset: usize,
+) -> Vec<ScenarioBranchTree> {
+    if matching.is_empty() || k == 0 {
+        return Vec::new();
+    }
+    let cap = k.min(matching.len());
+    let single_tbl: Vec<&ScenarioBranchTree> = matching
+        .iter()
+        .filter(|t| t.world.spec.table_count <= 1)
+        .collect();
+    let multi_tbl: Vec<&ScenarioBranchTree> = matching
+        .iter()
+        .filter(|t| t.world.spec.table_count > 1)
+        .collect();
+    if !single_tbl.is_empty() && !multi_tbl.is_empty() && cap >= 2 {
+        let want_single = (cap / 2).min(single_tbl.len());
+        let want_multi = (cap - want_single).min(multi_tbl.len());
+        let mut chosen = pick_strided_unique(&single_tbl, want_single, offset);
+        chosen.extend(pick_strided_unique(&multi_tbl, want_multi, offset));
+        let chosen_ids: BTreeSet<&str> = chosen.iter().map(|t| t.tree_id.as_str()).collect();
+        if chosen.len() < cap {
+            let rest: Vec<&ScenarioBranchTree> = matching
+                .iter()
+                .filter(|t| !chosen_ids.contains(t.tree_id.as_str()))
+                .collect();
+            chosen.extend(pick_strided_unique(&rest, cap - chosen.len(), offset));
+        }
+        chosen.sort_by_key(|t| t.episode_index);
+        return chosen.into_iter().cloned().collect();
+    }
+    let all_refs: Vec<&ScenarioBranchTree> = matching.iter().collect();
+    let mut chosen = pick_strided_unique(&all_refs, cap, offset);
+    chosen.sort_by_key(|t| t.episode_index);
+    chosen.into_iter().cloned().collect()
+}
+
+fn act_matches_filter(act: NurseryAct, filter: NurseryActFilter) -> bool {
+    match filter {
+        NurseryActFilter::Early => act == NurseryAct::EarlyGame,
+        NurseryActFilter::Main => act == NurseryAct::MainGame,
+        NurseryActFilter::XHardEnterprise => {
+            act == NurseryAct::XHard(XHardFlavor::CursedEnterprise)
+        }
+        NurseryActFilter::XHardDungeon => {
+            act == NurseryAct::XHard(XHardFlavor::MechanicalDungeon)
+        }
+        NurseryActFilter::XHard => matches!(act, NurseryAct::XHard(_)),
+        NurseryActFilter::ThreeAct => true,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn build_eval_scenario_bank(
     act_filter: Option<NurseryActFilter>,
@@ -430,7 +536,145 @@ pub fn build_eval_scenario_bank(
     blind_schema: bool,
     rewriter: Option<&SharedRewriteTransport>,
     luna_concurrency: usize,
+    canary: Option<CanaryBankSliceSpec<'_>>,
 ) -> Result<NurseryScenarioBankJson> {
+    if let Some(canary_spec) = canary.filter(|c| c.canary_trees > 0 && only_episode.is_none()) {
+        ensure!(
+            canary_spec.canary_bank.partition == WorldPartition::HeldOutEval,
+            "--canary-bank-json must have partition HeldOutEval (got {:?})",
+            canary_spec.canary_bank.partition
+        );
+        let matching_canary: Vec<ScenarioBranchTree> = canary_spec
+            .canary_bank
+            .trees
+            .iter()
+            .filter(|t| act_filter.is_none_or(|f| act_matches_filter(t.act, f)))
+            .cloned()
+            .collect();
+        ensure!(
+            !matching_canary.is_empty(),
+            "--canary-bank-json contains zero trees matching --act {:?}",
+            act_filter
+        );
+        let selected_canary = select_stratified_canary_trees(
+            &matching_canary,
+            canary_spec.canary_trees,
+            canary_spec.canary_offset,
+        );
+        let canary_nodes: usize = selected_canary.iter().map(|t| t.nodes.len()).sum();
+        let exclude_domains: BTreeSet<String> = selected_canary
+            .iter()
+            .map(|t| t.world.domain_slug.clone())
+            .collect();
+        let visibility = blind_schema.then_some(SchemaVisibility::BlindDomainConcepts);
+
+        let fresh_base_trees = match act_filter {
+            Some(NurseryActFilter::Early) => build_act_eval_suite_excluding_domains(
+                NurseryAct::EarlyGame,
+                80usize.saturating_sub(canary_nodes).max(5),
+                seed,
+                seed,
+                visibility,
+                &exclude_domains,
+            ),
+            Some(NurseryActFilter::Main) => build_act_eval_suite_excluding_domains(
+                NurseryAct::MainGame,
+                80usize.saturating_sub(canary_nodes).max(8),
+                seed,
+                seed,
+                visibility,
+                &exclude_domains,
+            ),
+            Some(NurseryActFilter::XHardEnterprise) => build_act_eval_suite_excluding_domains(
+                NurseryAct::XHard(XHardFlavor::CursedEnterprise),
+                30usize.saturating_sub(canary_nodes).max(6),
+                seed,
+                seed,
+                visibility,
+                &exclude_domains,
+            ),
+            Some(NurseryActFilter::XHardDungeon) => build_act_eval_suite_excluding_domains(
+                NurseryAct::XHard(XHardFlavor::MechanicalDungeon),
+                30usize.saturating_sub(canary_nodes).max(6),
+                seed,
+                seed,
+                visibility,
+                &exclude_domains,
+            ),
+            Some(other_act) => bail!(
+                "--canary-bank-json requires a single-act filter (`early`, `main`, `xhard-enterprise`, or `xhard-dungeon`), got {other_act:?}"
+            ),
+            None => {
+                let fresh_eps = episodes.saturating_sub(selected_canary.len()).max(1);
+                let mut out = Vec::with_capacity(fresh_eps);
+                let mut ep_cursor = 0usize;
+                while out.len() < fresh_eps {
+                    let cand = BranchTreeConfig {
+                        partition: WorldPartition::HeldOutEval,
+                        scale_band,
+                        episode_index: ep_cursor,
+                        seed,
+                        branch_factor: branch_factor.clamp(1, 4),
+                        max_depth: max_depth.clamp(1, 7),
+                        max_total_nodes: max_total_nodes.max(1),
+                        blind_schema,
+                    }
+                    .materialize();
+                    ep_cursor += 1;
+                    if !exclude_domains.contains(&cand.world.domain_slug) || ep_cursor > 64 {
+                        let mut reindexed = cand;
+                        reindexed.episode_index = out.len();
+                        out.push(reindexed);
+                    }
+                }
+                out
+            }
+        };
+
+        let mut combined = rewrite_trees_into_bank(
+            WorldPartition::HeldOutEval,
+            seed,
+            fresh_base_trees,
+            rewriter,
+            luna_concurrency,
+        )?;
+        if combined.rewriter_model.is_none() {
+            combined.rewriter_model = canary_spec.canary_bank.rewriter_model.clone();
+        }
+        for mut c_tree in selected_canary {
+            let old_tree_id = c_tree.tree_id.clone();
+            let new_ep = combined.trees.len();
+            c_tree.episode_index = new_ep;
+            let new_tree_id = format!(
+                "eval_{}_canary_{new_ep:03}_{}",
+                c_tree.act.slug(),
+                c_tree.world.domain_slug
+            );
+            if let Some(canon_map) = canary_spec
+                .canary_bank
+                .canonical_intents_by_tree
+                .get(&old_tree_id)
+                .cloned()
+            {
+                combined
+                    .canonical_intents_by_tree
+                    .insert(new_tree_id.clone(), canon_map);
+            } else if blind_schema && rewriter.is_some() {
+                let (rewritten_c, canon_map) =
+                    rewrite_scenario_branch_tree(&c_tree, None, rewriter.unwrap(), 2)?;
+                c_tree = rewritten_c;
+                if !canon_map.is_empty() {
+                    combined
+                        .canonical_intents_by_tree
+                        .insert(new_tree_id.clone(), canon_map);
+                }
+            }
+            c_tree.tree_id = new_tree_id;
+            combined.trees.push(c_tree);
+        }
+        return Ok(combined);
+    }
+
     let base_trees = if let Some(act) = act_filter {
         let all = build_act_trees_for_filter(act, seed, blind_schema);
         if let Some(ep_idx) = only_episode {

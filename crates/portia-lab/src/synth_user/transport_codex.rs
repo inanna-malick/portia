@@ -134,15 +134,46 @@ impl CodexExecChatTransport {
     pub fn timeout(&self) -> Duration {
         self.timeout
     }
-}
 
-impl ChatCompletionTransport for CodexExecChatTransport {
-    fn complete_chat(&mut self, req: &ChatCompletionRequest) -> Result<String> {
-        self.complete_chat_with_schema(req, None)
+    /// Fail-fast preflight check verifying that `codex` is installed and authenticated (`codex login status`)
+    /// before starting an official evaluation sweep.
+    pub fn preflight_verify_ready(&self) -> Result<()> {
+        let out = std::process::Command::new(&self.codex_bin)
+            .arg("login")
+            .arg("status")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .with_context(|| {
+                format!(
+                    "official Luna evaluation preflight failed: could not execute `{}` (`codex login status`). \
+                     Run `portia-lab nursery` on a host with authenticated `codex-cli` (piping remote GPU workers \
+                     via `--worker-cmd` over SSH) or pass `--self-check`",
+                    self.codex_bin
+                )
+            })?;
+        let combined = format!(
+            "{} {}",
+            String::from_utf8_lossy(&out.stdout).trim(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+        if !out.status.success()
+            || combined.to_ascii_lowercase().contains("not logged in")
+        {
+            bail!(
+                "official Luna evaluation preflight failed: `{} login status` exited with {} ({}). \
+                 Authenticate `codex login` before running official evaluations",
+                self.codex_bin,
+                out.status,
+                combined.trim()
+            );
+        }
+        Ok(())
     }
 
-    fn complete_chat_with_schema(
-        &mut self,
+    fn complete_chat_with_schema_once(
+        &self,
         req: &ChatCompletionRequest,
         output_schema: Option<&serde_json::Value>,
     ) -> Result<String> {
@@ -259,6 +290,32 @@ impl ChatCompletionTransport for CodexExecChatTransport {
             );
         }
         Ok(trimmed)
+    }
+}
+
+impl ChatCompletionTransport for CodexExecChatTransport {
+    fn complete_chat(&mut self, req: &ChatCompletionRequest) -> Result<String> {
+        self.complete_chat_with_schema(req, None)
+    }
+
+    fn complete_chat_with_schema(
+        &mut self,
+        req: &ChatCompletionRequest,
+        output_schema: Option<&serde_json::Value>,
+    ) -> Result<String> {
+        let mut last_err = None;
+        for attempt in 0..3usize {
+            match self.complete_chat_with_schema_once(req, output_schema) {
+                Ok(resp) => return Ok(resp),
+                Err(err) => {
+                    last_err = Some(err);
+                    if attempt + 1 < 3 {
+                        std::thread::sleep(Duration::from_millis(400 * (attempt as u64 + 1)));
+                    }
+                }
+            }
+        }
+        Err(last_err.expect("at least one attempt executed"))
     }
 }
 

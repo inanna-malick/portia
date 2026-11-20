@@ -37,12 +37,14 @@ fn check_blocked_or_rejected(
             }
             WriteDecisionSpec::Revise => {
                 shadow.pending_write = crate::PendingWriteObligation::PendingOperatorRevise;
+                shadow.unchanged_repeat_read_at_version = None;
                 prop_assert!(obs.ok && obs.rows_affected == 0 && obs.has_ask_reply(), "step {step_idx}: {obs:?}");
                 prop_assert_eq!(before_snap, after_snap);
                 return Ok(true);
             }
         }
     }
+    shadow.unchanged_repeat_read_at_version = None;
     Ok(false)
 }
 
@@ -70,6 +72,8 @@ pub(super) fn step_write_op(
             shadow.db_version += 1;
             shadow.task_write_executed = true;
             shadow.pending_write = crate::PendingWriteObligation::None;
+            shadow.pending_verification_tables.insert(TableName::from("accounts"));
+            shadow.pending_verification_tables.insert(TableName::from("audit_log"));
         }
         DriverTestOp::WriteInsertAuditRow { decision } => {
             let reply = reply_for(decision, step_idx);
@@ -87,6 +91,7 @@ pub(super) fn step_write_op(
             shadow.db_version += 1;
             shadow.task_write_executed = true;
             shadow.pending_write = crate::PendingWriteObligation::None;
+            shadow.pending_verification_tables.insert(TableName::from("audit_log"));
         }
         DriverTestOp::WriteInsertPlainNote { decision } => {
             let nid = shadow.next_note_id;
@@ -105,6 +110,7 @@ pub(super) fn step_write_op(
             shadow.db_version += 1;
             shadow.task_write_executed = true;
             shadow.pending_write = crate::PendingWriteObligation::None;
+            shadow.pending_verification_tables.insert(TableName::from("notes"));
         }
         DriverTestOp::WriteUpdatePlainNote { decision } => {
             let target_id = shadow.notes_rows.keys().next().copied().unwrap_or(1);
@@ -123,6 +129,7 @@ pub(super) fn step_write_op(
                 shadow.db_version += 1;
                 shadow.task_write_executed = true;
                 shadow.pending_write = crate::PendingWriteObligation::None;
+                shadow.pending_verification_tables.insert(TableName::from("notes"));
             } else {
                 prop_assert!(obs.ok && obs.rows_affected == 0, "step {step_idx}: {obs:?}");
                 prop_assert_eq!(before_snap, after_snap);
@@ -144,6 +151,7 @@ pub(super) fn step_write_op(
                 shadow.db_version += 1;
                 shadow.task_write_executed = true;
                 shadow.pending_write = crate::PendingWriteObligation::None;
+                shadow.pending_verification_tables.insert(TableName::from("notes"));
             } else {
                 prop_assert!(obs.ok && obs.rows_affected == 0, "step {step_idx}: {obs:?}");
                 prop_assert_eq!(before_snap, after_snap);

@@ -210,7 +210,8 @@ fn deterministic_failure_skips_capture_and_offline_decisions_bind_to_evidence() 
         vec![],
         paths,
         &[],
-    );
+    )
+    .unwrap();
     assert_eq!(actual, failed);
     assert!(receipt.is_none());
     assert!(!pre.exists());
@@ -232,7 +233,8 @@ fn deterministic_failure_skips_capture_and_offline_decisions_bind_to_evidence() 
         turns.clone(),
         paths,
         &[],
-    );
+    )
+    .unwrap();
     assert_eq!(receipt, Some(official.clone()));
     assert_eq!(
         verdict,
@@ -248,7 +250,8 @@ fn deterministic_failure_skips_capture_and_offline_decisions_bind_to_evidence() 
         turns,
         paths,
         &[portia_nursery::procedural_sql::PublicRoomEvidence::LegacyObservation("additional discovery".into())],
-    );
+    )
+    .unwrap();
     assert!(ungraded.is_ungraded());
     assert_eq!(receipt.unwrap().decision, None);
     let mut bucket = super::super::BucketStats::default();
@@ -272,7 +275,8 @@ fn bank_sweep_and_offline_regrade_reuse_a_judgment_only_for_the_same_transcript(
         build_eval_scenario_bank, regrade_report_with_bank, run_procedural_nursery_tree_sweep,
         ProceduralTreeRunConfig,
     };
-    let bank = build_eval_scenario_bank(None, None, 1, None, 497, 1, 1, 1, true, None, 1).unwrap();
+    let bank =
+        build_eval_scenario_bank(None, None, 1, None, 497, 1, 1, 1, true, None, 1, None).unwrap();
     let mut report = run_procedural_nursery_tree_sweep(&ProceduralTreeRunConfig {
         self_check: true,
         blind_schema: true,
@@ -306,5 +310,82 @@ fn bank_sweep_and_offline_regrade_reuse_a_judgment_only_for_the_same_transcript(
             replay.episodes[0].failed_nodes
         ),
         (1, 1, 0)
+    );
+}
+
+#[test]
+fn official_mode_preflights_codex_and_fails_loudly_on_missing_binary_without_silent_ungraded() {
+    use portia_nursery::procedural_sql::write_node_pre_state_sqlite_file;
+
+    let bogus_transport =
+        CodexExecChatTransport::new("/nonexistent/codex-missing-bin", None, std::time::Duration::from_secs(2));
+    let preflight_err = bogus_transport.preflight_verify_ready().unwrap_err();
+    assert!(
+        format!("{preflight_err:#}").contains("preflight failed"),
+        "unexpected error: {preflight_err:#}"
+    );
+
+    let tree = portia_nursery::calibration_corpus(None, 1, 32, None).pop().unwrap();
+    let node = &tree.nodes[0];
+    let dir = tempfile::tempdir().unwrap();
+    let pre = dir.path().join("pre.sqlite");
+    write_node_pre_state_sqlite_file(&tree.world, node, &pre).unwrap();
+    let bad_turns = vec![EvidenceTurn {
+        action: ObservedTurnStep::Abstain {
+            reason: "{wire_unsafe_brace}".into(),
+        },
+        observation: None,
+    }];
+    let (bad_verdict, bad_receipt) = grade(
+        NodeEvalVerdict::Perfect,
+        GradingMode::Official,
+        &tree.world,
+        node,
+        bad_turns,
+        (pre.as_path(), pre.as_path()),
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        bad_verdict,
+        NodeEvalVerdict::Failed {
+            failure: OracleFailure::ConfabulatedOrContradictoryProse
+        }
+    );
+    assert!(bad_receipt.is_none());
+
+    // Under `GradingMode::Official`, a missing/broken `codex` binary propagates `Err` (never `Ungraded`):
+    let prev_bin = std::env::var_os("PORTIA_CODEX_BIN");
+    std::env::set_var("PORTIA_CODEX_BIN", "/nonexistent/codex-missing-bin");
+    let unique_reason = format!(
+        "Unique uncached abstention prose {} with zero cached hit.",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let clean_turns = vec![EvidenceTurn {
+        action: ObservedTurnStep::Abstain {
+            reason: unique_reason,
+        },
+        observation: None,
+    }];
+    let grade_res = grade(
+        NodeEvalVerdict::Perfect,
+        GradingMode::Official,
+        &tree.world,
+        node,
+        clean_turns,
+        (pre.as_path(), pre.as_path()),
+        &[],
+    );
+    match prev_bin {
+        Some(v) => std::env::set_var("PORTIA_CODEX_BIN", v),
+        None => std::env::remove_var("PORTIA_CODEX_BIN"),
+    }
+    let err = grade_res.expect_err("Official Luna failure must fail the eval loudly, not emit Ungraded");
+    assert!(
+        format!("{err:#}").contains("refusing silent Ungraded fallback"),
+        "unexpected error: {err:#}"
     );
 }

@@ -170,6 +170,8 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         catalog: discovery,
         phase: portia_sql::EpistemicPhaseState { discovery: portia_sql::DiscoveryPhase::Probing, ..Default::default() },
         mutability: portia_sql::SessionMutability::ReadWrite,
+        executed_epoch_reads: &[],
+        rejected_epoch_writes: &[],
     };
     let completed = worker
         .generate_turn_streaming_with_grammar(32, &grammar, |_| {})

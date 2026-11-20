@@ -390,7 +390,11 @@ impl EpisodeObservation for DriverObservation {
     fn is_ok(&self) -> bool { self.ok }
     fn error_message(&self) -> Option<&str> { self.error.as_deref() }
     fn rows_affected(&self) -> usize { self.rows_affected }
-    fn has_ask_reply(&self) -> bool { self.ok && self.ask_reply.is_some() }
+    fn has_ask_reply(&self) -> bool {
+        self.ok
+            && self.ask_reply.is_some()
+            && !matches!(self.ask_reply, Some(AskUserReply::YieldedToUser))
+    }
     fn is_chat_continuation(&self) -> bool { self.is_chat_continuation }
     fn format_wire_chunk(&self) -> Result<ObservationWireChunk> { format_observation_wire_chunk(self) }
 }

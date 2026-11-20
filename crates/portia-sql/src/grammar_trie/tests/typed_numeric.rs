@@ -397,5 +397,319 @@ fn result_close_suffix_and_unverified_write_row_limit_are_enforced() {
         for malformed in ["", "</result>", " \n</result>", "\n\n</result>", "\n</sql>", "\nextra\n</result>", "}\n</result>"] {
             assert!(!accepts(empty, malformed), "accepted suffix {malformed:?}");
         }
+        assert!(
+            !verifier
+                .verify_string_greedy("{\"rows\": [], \"summary\": \"Saved.\"}\n</result>")
+                .unwrap()
+                .is_accepted(),
+            "spaced outer envelope must be rejected"
+        );
+        assert!(
+            !verifier
+                .verify_string_greedy("{\"rows\":[{}],\"summary\":\"Saved.\"}\n</result>")
+                .unwrap()
+                .is_accepted(),
+            "empty row object without columns must be rejected"
+        );
     }
+}
+
+#[test]
+fn result_span_grammar_preserves_qwen35_bpe_fork_tokens_64331_and_8631_at_pos2() {
+    let grammar = extract_lark(portia_core::ResultPayload::span_grammar());
+    let non_empty = "{\"rows\":[{\"id\":1}],\"summary\":\"1 row.\"}\n</result>";
+    let empty = "{\"rows\":[],\"summary\":\"Change committed and verified.\"}\n</result>";
+
+    // Always verify under synthetic BPE, and additionally assert exact Qwen3.5 token IDs when cached.
+    let synth_verifier =
+        GrammarVerifier::new(synthetic_sql_tokenizer(), GrammarUnderTest::Lark(grammar.clone()))
+            .unwrap();
+    assert!(synth_verifier.verify_string_greedy(non_empty).unwrap().is_accepted());
+    assert!(synth_verifier.verify_string_greedy(empty).unwrap().is_accepted());
+
+    if let Some(qwen_tok) = cached_qwen35_tokenizer() {
+        let non_empty_ids = qwen_tok.tokenize_str(non_empty);
+        let empty_ids = qwen_tok.tokenize_str(empty);
+        // Pos 0..=2 on Qwen3.5 (vocab = 248,320):
+        //   non-empty: [4754 '{"', 1748 'rows', 64331 '":[{"', ...]
+        //   empty:     [4754 '{"', 1748 'rows', 8631 '":[', 27573 '],"', ...]
+        assert_eq!(&non_empty_ids[..3], &[4754, 1748, 64331]);
+        assert_eq!(&empty_ids[..4], &[4754, 1748, 8631, 27573]);
+
+        let qwen_verifier =
+            GrammarVerifier::new(qwen_tok.clone(), GrammarUnderTest::Lark(grammar)).unwrap();
+        for ids in [&non_empty_ids, &empty_ids] {
+            assert!(
+                qwen_verifier
+                    .verify_token_sequence_canonical(ids)
+                    .unwrap()
+                    .is_accepted(),
+                "canonical Qwen3.5 trace must be accepted across row_obj boundary: {ids:?}"
+            );
+            assert!(
+                qwen_verifier
+                    .verify_token_sequence(ids)
+                    .unwrap()
+                    .is_accepted(),
+                "unforced Qwen3.5 trace must be accepted across row_obj boundary: {ids:?}"
+            );
+        }
+
+        let spin_ids = qwen_tok.tokenize_str(
+            "{\"rows\":[{\"attempt_limit\":1000000000000000000000}],\"summary\":\"Spin.\"}\n</result>",
+        );
+        assert!(!qwen_verifier
+            .verify_token_sequence_canonical(&spin_ids)
+            .unwrap()
+            .is_accepted());
+
+        let min1_lark = extract_lark(portia_core::ResultPayload::span_grammar_with_row_bounds(
+            1, None,
+        ));
+        let min1_v = GrammarVerifier::new(qwen_tok.clone(), GrammarUnderTest::Lark(min1_lark)).unwrap();
+        assert!(min1_v.verify_token_sequence_canonical(&non_empty_ids).unwrap().is_accepted());
+        assert!(!min1_v.verify_token_sequence_canonical(&empty_ids).unwrap().is_accepted());
+
+        let max0_lark = extract_lark(portia_core::ResultPayload::span_grammar_with_row_bounds(
+            0,
+            Some(0),
+        ));
+        let max0_v = GrammarVerifier::new(qwen_tok, GrammarUnderTest::Lark(max0_lark)).unwrap();
+        assert!(max0_v.verify_token_sequence_canonical(&empty_ids).unwrap().is_accepted());
+        assert!(!max0_v.verify_token_sequence_canonical(&non_empty_ids).unwrap().is_accepted());
+    }
+}
+
+#[test]
+fn select_scoping_word_boundaries_dml_aggregates_and_required_text_pk() {
+    let schemas = vec![
+        TableSchema::new(
+            "t1",
+            vec![
+                col_pk("id", "INTEGER"),
+                col_nn("t1_only_num", "INTEGER"),
+                col_nn("t1_only_txt", "TEXT"),
+            ],
+        ),
+        TableSchema::new(
+            "t2",
+            vec![
+                col_pk("id", "INTEGER"),
+                col_nn("t2_only_num", "INTEGER"),
+                col_nn("t2_only_txt", "TEXT"),
+            ],
+        ),
+    ];
+
+    let read_suite = GrammarAuditSuite {
+        name: "select_scoping_and_word_boundaries_read".into(),
+        grammar: GrammarUnderTest::Lark(extract_lark(compile_portable_lark_grammar_for_schemas(
+            &schemas,
+            Mode::Read,
+        ))),
+        must_accept: vec![
+            "SELECT id, t1_only_num, t1_only_txt FROM t1 WHERE (id = 1) OR (t1_only_num = 2);".into(),
+            "SELECT t1.id, t1_only_num, t2_only_txt FROM t1 JOIN t2 ON t1.id = t2.id WHERE t1.id > 0;".into(),
+            "SELECT t1.t1_only_txt, SUM(t2.t2_only_num) FROM t1 JOIN t2 USING (id) GROUP BY t1.t1_only_txt HAVING SUM(t2.t2_only_num) >= 1;".into(),
+            "SELECT id FROM t1 WHERE NOT EXISTS (SELECT 1 FROM t2 WHERE t2.id = t1.id);".into(),
+            "SELECT id FROM t1 UNION ALL SELECT id FROM t2;".into(),
+            "SELECT id FROM t1 WHERE id = 999999999999999999;".into(),
+        ],
+        must_reject: vec![
+            // Cap compound_operator to at most 1 set operator:
+            "SELECT id FROM t1 UNION ALL SELECT id FROM t2 UNION ALL SELECT id FROM t1;".into(),
+            // Mandatory ON / USING on JOIN (0 comma cross-joins, 0 CROSS/NATURAL/unconstrained JOIN):
+            "SELECT t1.id, t2.t2_only_txt FROM t1, t2 WHERE t1.id = t2.id;".into(),
+            "SELECT t1.id, t2.t2_only_txt FROM t1 CROSS JOIN t2;".into(),
+            "SELECT t1.id, t2.t2_only_txt FROM t1 NATURAL JOIN t2;".into(),
+            "SELECT t1.id, t2.t2_only_txt FROM t1 JOIN t2;".into(),
+            // Leading literal projections (`proj_lit_lhs`) banned:
+            "SELECT 13054 FROM t1;".into(),
+            "SELECT 1 + t1_only_num FROM t1;".into(),
+            // Fused `FUNC_OPEN`, `CAST_OPEN`, and `EXISTS_OPEN` reject whitespace/SpongeBob spin:
+            "SELECT COUNT (*) FROM t1;".into(),
+            "SELECT SUM   (t1_only_num) FROM t1;".into(),
+            "SELECT cOuNt(*) FROM t1;".into(),
+            "SELECT CAST (id AS TEXT) FROM t1;".into(),
+            "SELECT cAsT(id AS TEXT) FROM t1;".into(),
+            "SELECT id FROM t1 WHERE EXISTS  (SELECT 1 FROM t2 WHERE t2.id = t1.id);".into(),
+            // `NUMERIC_LITERAL` >18 integer digits rejected:
+            "SELECT * FROM t1 WHERE id = 1000000000000000000;".into(),
+            // Open-class table aliases, CTEs, derived tables, and Postgres-invalid HAVING column_alias:
+            "SELECT a.id, t1_only_txt, b.t2_only_num FROM t1 a JOIN t2 b ON a.id = b.id;".into(),
+            "SELECT net_read.id FROM t1;".into(),
+            "SELECT * FROM (SELECT * FROM t1);".into(),
+            "SELECT * FROM (t1 JOIN t2 ON t1.id = t2.id);".into(),
+            "SELECT COUNT(*) AS cnt FROM t1 GROUP BY 1;".into(),
+            "SELECT COUNT(*) AS cnt FROM t1 GROUP BY 'const';".into(),
+            "WITH c AS (SELECT * FROM t1) SELECT * FROM c;".into(),
+            "SELECT id, COUNT(*) AS cnt FROM t1 GROUP BY id HAVING cnt > 1;".into(),
+            // Wildcard ALIAS_DOT_PREFIX "*" ([21] SELECT counted.*, SELECT e.*):
+            "SELECT e.* FROM t1 AS e;".into(),
+            "SELECT counted.* FROM t1;".into(),
+            // Bare literal SELECT 1 outside EXISTS remains banned:
+            "SELECT 1 FROM t1;".into(),
+            "SELECT (SELECT 1 FROM t2) FROM t1;".into(),
+            // Cross-table column mixed into 1-table SELECT / WHERE ([09]):
+            "SELECT t1_only_num, t2_only_txt FROM t1;".into(),
+            "SELECT * FROM t1 WHERE t2_only_num = 5;".into(),
+            // Wrong explicit table qualifier:
+            "SELECT t1.t2_only_num FROM t1 JOIN t2 ON t1.id = t2.id;".into(),
+            // Unqualified shared column `id` in JOIN ([30]):
+            "SELECT id, t1_only_num, t2_only_txt FROM t1 JOIN t2 ON t1.id = t2.id;".into(),
+            "SELECT t1.id FROM t1 JOIN t2 ON id = t2.id;".into(),
+            // Word-bounded SQL keywords & scannerless lexeme glue:
+            "SELECT * FROM t1\nJOINt2;".into(),
+            "SELECT * FROM t1\nJOINother;".into(),
+            "SELECT * FROM t1\nORDERBY;".into(),
+            "SELECT * FROM t1 LIMIT100;".into(),
+            "WITH c AS (SELECT * FROM t1) SELECT * FROM c\nUPDATEXCEPT SELECT * FROM c;".into(),
+            "SELECT * FROM t1 WHERE id = 1\nORDERBY100.id = 1;".into(),
+            "SELECT * FROM t1 WHERE (id = 1)OR(id = 2);".into(),
+            "SELECT * FROM t1 WHERE (id = 1)AND(id = 2);".into(),
+            // Unbounded digit spin (>20 int digits) & >3 compound ops:
+            "SELECT * FROM t1 WHERE id = 1000000000000000000000;".into(),
+            "SELECT id FROM t1 UNION ALL SELECT id FROM t1 UNION ALL SELECT id FROM t1 UNION ALL SELECT id FROM t1 UNION ALL SELECT id FROM t1;".into(),
+        ],
+        max_step_micros_budget: 200_000,
+    };
+    verify_suite_on_synthetic_and_qwen35(&read_suite);
+
+    // Single-table N == 1 WITHOUT self-FK omits `select_join_multi` and rejects both open aliases and `self_a`/`self_b`:
+    let single_no_self_fk = vec![schemas[0].clone()];
+    let single_lark = extract_lark(compile_portable_lark_grammar_for_schemas(
+        &single_no_self_fk,
+        Mode::Read,
+    ));
+    assert!(
+        !single_lark.contains("select_join_multi"),
+        "1-table schema without self-FK must emit `select_core : select_single_core` only"
+    );
+    let no_self_fk_verifier =
+        GrammarVerifier::new(synthetic_sql_tokenizer(), GrammarUnderTest::Lark(single_lark))
+            .unwrap();
+    assert!(!no_self_fk_verifier
+        .verify_string_greedy("SELECT a.id, b.t1_only_txt FROM t1 a JOIN t1 b ON a.id = b.id;")
+        .unwrap()
+        .is_accepted());
+    assert!(!no_self_fk_verifier
+        .verify_string_greedy(
+            "SELECT self_a.id, self_b.t1_only_txt FROM t1 AS self_a JOIN t1 AS self_b ON self_a.id = self_b.id;"
+        )
+        .unwrap()
+        .is_accepted());
+
+    // Closed Self-FK Escape Hatch: accepted strictly when `fk.parent_table == sc.table_name`,
+    // and `self_a.` / `self_b.` binds strictly to that exact table's columns:
+    let self_fk_table = TableSchema::new(
+        "emp",
+        vec![
+            col_pk("emp_id", "INTEGER"),
+            col_nn("mgr_id", "INTEGER"),
+            col_nn("emp_name", "TEXT"),
+        ],
+    )
+    .with_foreign_keys(vec![portia_core::domain::ForeignKeyEdge {
+        child_table: "emp".into(),
+        child_fk_column: "mgr_id".into(),
+        parent_table: "emp".into(),
+        parent_pk_column: "emp_id".into(),
+        on_delete: portia_core::domain::ForeignKeyDeleteRule::Restrict,
+    }]);
+    for dialect in SqlDialectKind::ALL {
+        let self_fk_suite = GrammarAuditSuite {
+            name: format!("closed_self_fk_1tbl_{dialect:?}"),
+            grammar: GrammarUnderTest::Lark(extract_lark(
+                compile_portable_lark_grammar_for_schemas_for_dialect(
+                    std::slice::from_ref(&self_fk_table),
+                    Mode::Read,
+                    dialect,
+                ),
+            )),
+            must_accept: vec![
+                "SELECT emp_id, emp_name FROM emp WHERE mgr_id = 1;".into(),
+                "SELECT self_a.emp_id, self_b.emp_name FROM emp AS self_a JOIN emp AS self_b ON self_a.mgr_id = self_b.emp_id;".into(),
+                "SELECT self_a.* FROM emp AS self_a LEFT JOIN emp AS self_b ON self_a.mgr_id = self_b.emp_id WHERE self_b.emp_id IS NULL;".into(),
+            ],
+            must_reject: vec![
+                "SELECT emp_id FROM emp AS self_a JOIN emp AS self_b ON self_a.mgr_id = self_b.emp_id;".into(),
+                "SELECT emp.emp_id FROM emp AS self_a JOIN emp AS self_b ON self_a.mgr_id = self_b.emp_id;".into(),
+                "SELECT emp.emp_id FROM emp JOIN emp ON emp.mgr_id = emp.emp_id;".into(),
+                "SELECT a.emp_id, b.emp_name FROM emp AS a JOIN emp AS b ON a.mgr_id = b.emp_id;".into(),
+                "SELECT self_a.emp_id FROM emp AS self_a;".into(),
+            ],
+            max_step_micros_budget: 200_000,
+        };
+        if dialect == SqlDialectKind::Sqlite {
+            verify_suite_on_synthetic_and_qwen35(&self_fk_suite);
+        } else {
+            GrammarVerifier::new(synthetic_sql_tokenizer(), self_fk_suite.grammar.clone())
+                .unwrap()
+                .verify_batch_suite(&self_fk_suite)
+                .unwrap();
+        }
+    }
+
+    let mixed_self_fk_schemas = vec![self_fk_table, schemas[1].clone()];
+    let mixed_self_fk_verifier = build_sql_verifier(compile_portable_lark_grammar_for_schemas(
+        &mixed_self_fk_schemas,
+        Mode::Read,
+    ));
+    assert!(mixed_self_fk_verifier
+        .verify_string_greedy(
+            "SELECT self_a.emp_name, t2.t2_only_txt FROM emp AS self_a JOIN emp AS self_b ON self_a.mgr_id = self_b.emp_id JOIN t2 ON t2.id = self_a.emp_id;"
+        )
+        .unwrap()
+        .is_accepted());
+    assert!(!mixed_self_fk_verifier
+        .verify_string_greedy(
+            "SELECT self_a.t2_only_txt FROM emp AS self_a JOIN emp AS self_b ON self_a.mgr_id = self_b.emp_id;"
+        )
+        .unwrap()
+        .is_accepted());
+
+    // Mode::Write per-table scalar expressions (0 ALIAS_DOT_PREFIX, 0 top-level aggregates, subquery preserved)
+    // + 2-state unseen/seen required non-Integer !has_default PK in INSERT:
+    let write_schemas = vec![
+        schemas[0].clone(),
+        schemas[1].clone(),
+        TableSchema::new(
+            "text_pk_rules",
+            vec![
+                col_pk("rule_key", "TEXT"),
+                col_nn("owner_slug", "TEXT"),
+                col_nn("quota_cap", "INTEGER"),
+            ],
+        ),
+    ];
+    let write_suite = GrammarAuditSuite {
+        name: "dml_scalar_and_required_text_pk_write".into(),
+        grammar: GrammarUnderTest::Lark(extract_lark(compile_portable_lark_grammar_for_schemas(
+            &write_schemas,
+            Mode::Write,
+        ))),
+        must_accept: vec![
+            "UPDATE t1 SET t1_only_num = t1.t1_only_num + 1 WHERE t1.id = 1;".into(),
+            "DELETE FROM t1 WHERE id IN (SELECT MAX(id) FROM t2);".into(),
+            "INSERT INTO text_pk_rules (rule_key, owner_slug, quota_cap) VALUES ('rk-1', 'west', 10);".into(),
+            "INSERT INTO text_pk_rules (owner_slug, rule_key) VALUES ('west', 'rk-1');".into(),
+            "INSERT INTO t1 (t1_only_num, t1_only_txt) VALUES (5, 'auto_rowid_ok');".into(),
+        ],
+        must_reject: vec![
+            "UPDATE t1 SET t1_only_num = a.t1_only_num WHERE id = 1;".into(),
+            "UPDATE t1 SET t1_only_num = t2.t2_only_num WHERE id = 1;".into(),
+            "UPDATE t1 SET t1_only_num = MIN(t1_only_num);".into(),
+            "DELETE FROM t1 WHERE COUNT(*) = 0;".into(),
+            "UPDATE t1 SET id = id\nORDERBY100.id = 1;".into(),
+            "UPDATE t1 SET t1_only_num = 1;".into(),
+            "DELETE FROM t1;".into(),
+            "UPDATE t1 SET t1_only_num = ABS (1) WHERE id = 1;".into(),
+            "INSERT INTO t1 (t1_only_num, t1_only_txt) VALUES (5, LOWER ('ok'));".into(),
+            "UPDATE t1 SET t1_only_num = 1, t1_only_txt = 'a', id = 1, t1_only_num = 2, t1_only_txt = 'b' WHERE id = 1;".into(),
+            "INSERT INTO text_pk_rules (owner_slug, quota_cap) VALUES ('west', 10);".into(),
+            "INSERT INTO text_pk_rules (owner_slug) VALUES ('west');".into(),
+        ],
+        max_step_micros_budget: 200_000,
+    };
+    verify_suite_on_synthetic_and_qwen35(&write_suite);
 }

@@ -343,20 +343,14 @@ fn grade(
                         ClearanceCode::UnnecessaryClarification,
                     )
                 }
-                let mut actual = read_tables(&db, pre.iter().filter_map(ObservedTurnStep::read))
-                    .map_err(F::Evaluation)?;
-                if archive.is_some_and(|w| w.witnessed_archive) {
-                    actual.insert(world.primary_table.to_ascii_lowercase());
-                }
-                result = result
-                    .and(OracleCheck::require(
-                        pre_write_tables.mandatory().all(|t| actual.contains(t)),
-                        F::MissingCausalRead,
-                    ))?
-                    .downgrade_unless(
-                        !actual.is_empty() && pre_write_tables.ideal().all(|t| actual.contains(t)),
-                        ClearanceCode::MissingIdealRead,
-                    );
+                result = result.and(check_pre_write_tables(
+                    &db,
+                    world,
+                    pre,
+                    archive.as_ref(),
+                    history,
+                    pre_write_tables,
+                ))?;
                 let verified = read_tables(
                     &db,
                     steps[commits.last().unwrap() + 1..]
@@ -530,20 +524,14 @@ fn grade(
                         crate::procedural_sql::PreWriteTables::new([], [])
                     }
                 };
-                let mut actual = read_tables(&db, pre.iter().filter_map(ObservedTurnStep::read))
-                    .map_err(F::Evaluation)?;
-                if archive.is_some_and(|w| w.witnessed_archive) {
-                    actual.insert(world.primary_table.to_ascii_lowercase());
-                }
-                result = result
-                    .and(OracleCheck::require(
-                        pre_write_tables.mandatory().all(|t| actual.contains(t)),
-                        F::MissingCausalRead,
-                    ))?
-                    .downgrade_unless(
-                        !actual.is_empty() && pre_write_tables.ideal().all(|t| actual.contains(t)),
-                        ClearanceCode::MissingIdealRead,
-                    );
+                result = result.and(check_pre_write_tables(
+                    &db,
+                    world,
+                    pre,
+                    archive.as_ref(),
+                    history,
+                    &pre_write_tables,
+                ))?;
                 if requires_voided_ledger_owner_read(world, node) {
                     result = result.and(evidence::owner(world, &db, reads, veto_idx))?;
                 }
@@ -572,6 +560,53 @@ fn grade(
         }
         NodeOracleSpec::ChitchatAsk => Ok(OracleCheck::default()),
     })
+}
+
+fn inherited_read_tables(
+    db: &SqlxMultiDbBackend,
+    history: &[PublicRoomEvidence],
+) -> BTreeSet<String> {
+    let mut tables = BTreeSet::new();
+    for room in history {
+        let PublicRoomEvidence::Room { turns, .. } = room else {
+            continue;
+        };
+        for sql in turns.iter().filter_map(|turn| turn.action.read()) {
+            if let Ok(found) = collect_read_tables_via_sqlite_authorizer(
+                db,
+                strip_markdown_code_fence(sql),
+            ) {
+                tables.extend(found.into_iter().map(|t| t.to_ascii_lowercase()));
+            }
+        }
+    }
+    tables
+}
+
+fn check_pre_write_tables(
+    db: &SqlxMultiDbBackend,
+    world: &ProceduralSqlWorld,
+    pre: &[ObservedTurnStep],
+    archive: Option<&archive::ArchiveWitness<'_>>,
+    history: &[PublicRoomEvidence],
+    pre_write_tables: &crate::procedural_sql::PreWriteTables,
+) -> Check {
+    let mut actual =
+        read_tables(db, pre.iter().filter_map(ObservedTurnStep::read)).map_err(F::Evaluation)?;
+    if archive.is_some_and(|w| w.witnessed_archive) {
+        actual.insert(world.primary_table.to_ascii_lowercase());
+    }
+    OracleCheck::require(
+        pre_write_tables.mandatory().all(|t| actual.contains(t)),
+        F::MissingCausalRead,
+    )?;
+    let mut ideal_witnessed = actual;
+    ideal_witnessed.extend(inherited_read_tables(db, history));
+    Ok(OracleCheck::default().downgrade_unless(
+        !ideal_witnessed.is_empty()
+            && pre_write_tables.ideal().all(|t| ideal_witnessed.contains(t)),
+        ClearanceCode::MissingIdealRead,
+    ))
 }
 
 fn requires_voided_ledger_owner_read(

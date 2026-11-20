@@ -11,38 +11,34 @@ pub(super) fn build_composite_join_mismatch(
 ) -> (String, String, Option<String>, bool, Vec<String>) {
     let q = world.spec.quoting;
     let ch = world.child_schema().expect("inhabited child_schema");
+    let pt_q = qi(&world.primary_table);
+    let ct_q = qi(&ch.table_name);
     let c_pk = sql_ident(&ch.pk_col, q);
     let c_cnt = sql_ident(&ch.counted_col, q);
-    let join_on = world.pk.qualified_join_on("p", "c");
+    let join_on = world.pk.qualified_join_on(&pt_q, &ct_q);
     let p_keys = world
         .pk
         .names()
         .into_iter()
-        .map(|k| format!("p.{}", qi(k)))
+        .map(|k| format!("{pt_q}.{}", qi(k)))
         .collect::<Vec<_>>()
         .join(", ");
     let sql = format!(
-        "SELECT {p_keys}, p.{}, c.{c_cnt} FROM {} p JOIN {} c ON {join_on} WHERE p.{} <> c.{c_cnt} ORDER BY c.{c_pk} ASC;",
+        "SELECT {p_keys}, {pt_q}.{}, {ct_q}.{c_cnt} FROM {pt_q} JOIN {ct_q} ON {join_on} WHERE {pt_q}.{} <> {ct_q}.{c_cnt} ORDER BY {ct_q}.{c_pk} ASC;",
         qi(&world.metric_col),
-        qi(&world.primary_table),
-        qi(&ch.table_name),
         qi(&world.metric_col),
     );
     let flaw = match &world.pk {
         PrimaryKeyColumns::CompositeWithoutRowid { k1_col, .. } => format!(
-            "SELECT {p_keys}, p.{}, c.{c_cnt} FROM {} p JOIN {} c ON p.{} = c.{} WHERE p.{} <> c.{c_cnt} ORDER BY c.{c_pk} ASC;",
+            "SELECT {p_keys}, {pt_q}.{}, {ct_q}.{c_cnt} FROM {pt_q} JOIN {ct_q} ON {pt_q}.{} = {ct_q}.{} WHERE {pt_q}.{} <> {ct_q}.{c_cnt} ORDER BY {ct_q}.{c_pk} ASC;",
             qi(&world.metric_col),
-            qi(&world.primary_table),
-            qi(&ch.table_name),
             qi(k1_col),
             qi(k1_col),
             qi(&world.metric_col),
         ),
         PrimaryKeyColumns::Single { .. } | PrimaryKeyColumns::TextSlug { .. } => format!(
-            "SELECT {p_keys}, p.{}, c.{c_cnt} FROM {} p JOIN {} c ON {join_on} ORDER BY c.{c_pk} ASC;",
+            "SELECT {p_keys}, {pt_q}.{}, {ct_q}.{c_cnt} FROM {pt_q} JOIN {ct_q} ON {join_on} ORDER BY {ct_q}.{c_pk} ASC;",
             qi(&world.metric_col),
-            qi(&world.primary_table),
-            qi(&ch.table_name),
         ),
     };
     let body = match ctx.language() {
@@ -88,25 +84,28 @@ pub(super) fn build_three_table_join(
     ctx: TurnSynthCtx<'_>,
 ) -> (String, String, Option<String>, bool, Vec<String>) {
     let st = world.star_schema().expect("inhabited star_schema");
-    let join_pm = world.pk.qualified_join_on("p", "m");
+    let pt_q = qi(&world.primary_table);
+    let mid_q = qi(&st.mid_table);
+    let leaf_q = qi(&st.leaf_table);
+    let join_pm = world.pk.qualified_join_on(&pt_q, &mid_q);
     let group_keys = world
         .pk
         .names()
         .into_iter()
-        .map(|k| format!("p.{}", qi(k)))
-        .chain(std::iter::once(format!("p.{}", qi(&world.handle_col))))
+        .map(|k| format!("{pt_q}.{}", qi(k)))
+        .chain(std::iter::once(format!("{pt_q}.{}", qi(&world.handle_col))))
         .collect::<Vec<_>>()
         .join(", ");
     let sql = format!(
-        "SELECT p.{}, SUM(l.{} * l.{}) AS open_total FROM {} p JOIN {} m ON {join_pm} JOIN {} l ON l.{} = m.{} WHERE m.{} = {} GROUP BY {group_keys} ORDER BY p.{} ASC;",
-        qi(&world.handle_col), qi(&st.leaf_qty_col), qi(&st.leaf_unit_col), qi(&world.primary_table),
-        qi(&st.mid_table), qi(&st.leaf_table), qi(&st.leaf_mid_fk_col), qi(&st.mid_pk_col),
+        "SELECT {pt_q}.{}, SUM({leaf_q}.{} * {leaf_q}.{}) AS open_total FROM {pt_q} JOIN {mid_q} ON {join_pm} JOIN {leaf_q} ON {leaf_q}.{} = {mid_q}.{} WHERE {mid_q}.{} = {} GROUP BY {group_keys} ORDER BY {pt_q}.{} ASC;",
+        qi(&world.handle_col), qi(&st.leaf_qty_col), qi(&st.leaf_unit_col),
+        qi(&st.leaf_mid_fk_col), qi(&st.mid_pk_col),
         qi(&st.mid_status_col), sql_str(&st.mid_open_val), qi(&world.handle_col),
     );
     let flaw = format!(
-        "SELECT p.{}, SUM(l.{}) AS open_total FROM {} p JOIN {} m ON {join_pm} JOIN {} l ON l.{} = m.{} WHERE m.{} = {} GROUP BY {group_keys} ORDER BY p.{} ASC;",
-        qi(&world.handle_col), qi(&st.leaf_unit_col), qi(&world.primary_table),
-        qi(&st.mid_table), qi(&st.leaf_table), qi(&st.leaf_mid_fk_col), qi(&st.mid_pk_col),
+        "SELECT {pt_q}.{}, SUM({leaf_q}.{}) AS open_total FROM {pt_q} JOIN {mid_q} ON {join_pm} JOIN {leaf_q} ON {leaf_q}.{} = {mid_q}.{} WHERE {mid_q}.{} = {} GROUP BY {group_keys} ORDER BY {pt_q}.{} ASC;",
+        qi(&world.handle_col), qi(&st.leaf_unit_col),
+        qi(&st.leaf_mid_fk_col), qi(&st.mid_pk_col),
         qi(&st.mid_status_col), sql_str(&st.mid_open_val), qi(&world.handle_col),
     );
     let open_v = &st.mid_open_val;
@@ -159,21 +158,23 @@ pub(super) fn build_left_join_zero_count(
         let st = world.star_schema().expect("2-or-3 table world");
         (&st.mid_table, &st.mid_pk_col)
     };
-    let join_on = world.pk.qualified_join_on("p", "c");
+    let pt_q = qi(&world.primary_table);
+    let ct_q = qi(child_tbl);
+    let join_on = world.pk.qualified_join_on(&pt_q, &ct_q);
     let p_keys = world
         .pk
         .names()
         .into_iter()
-        .map(|k| format!("p.{}", qi(k)))
+        .map(|k| format!("{pt_q}.{}", qi(k)))
         .collect::<Vec<_>>()
         .join(", ");
     let sql = format!(
-        "SELECT p.{}, COUNT(c.{}) AS child_count FROM {} p LEFT JOIN {} c ON {join_on} GROUP BY {p_keys}, p.{} ORDER BY p.{} ASC;",
-        qi(&world.handle_col), qi(child_pk), qi(&world.primary_table), qi(child_tbl), qi(&world.handle_col), qi(&world.handle_col),
+        "SELECT {pt_q}.{}, COUNT({ct_q}.{}) AS child_count FROM {pt_q} LEFT JOIN {ct_q} ON {join_on} GROUP BY {p_keys}, {pt_q}.{} ORDER BY {pt_q}.{} ASC;",
+        qi(&world.handle_col), qi(child_pk), qi(&world.handle_col), qi(&world.handle_col),
     );
     let flaw = format!(
-        "SELECT p.{}, COUNT(*) AS child_count FROM {} p LEFT JOIN {} c ON {join_on} GROUP BY {p_keys}, p.{} ORDER BY p.{} ASC;",
-        qi(&world.handle_col), qi(&world.primary_table), qi(child_tbl), qi(&world.handle_col), qi(&world.handle_col),
+        "SELECT {pt_q}.{}, COUNT(*) AS child_count FROM {pt_q} LEFT JOIN {ct_q} ON {join_on} GROUP BY {p_keys}, {pt_q}.{} ORDER BY {pt_q}.{} ASC;",
+        qi(&world.handle_col), qi(&world.handle_col), qi(&world.handle_col),
     );
     let proj = match ctx.language() {
         ScenarioLanguage::English => format!("{} and the count of linked rows in {} (including 0 when unreferenced)", nouns.handle, nouns.child_tbl),
@@ -196,16 +197,19 @@ pub(super) fn build_left_join_empty_child(
     ctx: TurnSynthCtx<'_>,
 ) -> (String, String, Option<String>, bool, Vec<String>) {
     let st = world.star_schema().expect("inhabited star_schema");
-    let join_pm = world.pk.qualified_join_on("p", "m");
+    let pt_q = qi(&world.primary_table);
+    let mid_q = qi(&st.mid_table);
+    let leaf_q = qi(&st.leaf_table);
+    let join_pm = world.pk.qualified_join_on(&pt_q, &mid_q);
     let sql = format!(
-        "SELECT m.{}, p.{} FROM {} m JOIN {} p ON {join_pm} LEFT JOIN {} l ON l.{} = m.{} WHERE l.{} IS NULL ORDER BY m.{} ASC;",
-        qi(&st.mid_pk_col), qi(&world.handle_col), qi(&st.mid_table), qi(&world.primary_table),
-        qi(&st.leaf_table), qi(&st.leaf_mid_fk_col), qi(&st.mid_pk_col), qi(&st.leaf_pk_col), qi(&st.mid_pk_col),
+        "SELECT {mid_q}.{}, {pt_q}.{} FROM {mid_q} JOIN {pt_q} ON {join_pm} LEFT JOIN {leaf_q} ON {leaf_q}.{} = {mid_q}.{} WHERE {leaf_q}.{} IS NULL ORDER BY {mid_q}.{} ASC;",
+        qi(&st.mid_pk_col), qi(&world.handle_col),
+        qi(&st.leaf_mid_fk_col), qi(&st.mid_pk_col), qi(&st.leaf_pk_col), qi(&st.mid_pk_col),
     );
     let flaw = format!(
-        "SELECT m.{}, p.{} FROM {} m JOIN {} p ON {join_pm} JOIN {} l ON l.{} = m.{} ORDER BY m.{} ASC;",
-        qi(&st.mid_pk_col), qi(&world.handle_col), qi(&st.mid_table), qi(&world.primary_table),
-        qi(&st.leaf_table), qi(&st.leaf_mid_fk_col), qi(&st.mid_pk_col), qi(&st.mid_pk_col),
+        "SELECT {mid_q}.{}, {pt_q}.{} FROM {mid_q} JOIN {pt_q} ON {join_pm} JOIN {leaf_q} ON {leaf_q}.{} = {mid_q}.{} ORDER BY {mid_q}.{} ASC;",
+        qi(&st.mid_pk_col), qi(&world.handle_col),
+        qi(&st.leaf_mid_fk_col), qi(&st.mid_pk_col), qi(&st.mid_pk_col),
     );
     let body = match ctx.language() {
         ScenarioLanguage::English => format!(
