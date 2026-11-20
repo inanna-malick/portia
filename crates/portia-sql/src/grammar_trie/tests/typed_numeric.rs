@@ -225,38 +225,43 @@ fn per_table_insert_arity_positional_typing_and_scoped_columns_verified_on_qwen3
             Mode::Write,
             dialect,
         ));
+        let mut must_accept: Vec<String> = vec![
+            "INSERT INTO t (c1, c2) VALUES (1, 'ok');".into(),
+            "INSERT INTO t (c1, c2) VALUES (1, 'ok'), (2, 'fine');".into(),
+            "INSERT INTO t (c1, c2, c3) VALUES (ROUND(1.5, 0), COALESCE('a', 'b'), 3);".into(),
+            "INSERT INTO t VALUES (1, 'ok', 3);".into(),
+            "INSERT INTO t VALUES (1, 'ok', 3), (4, 'next', NULL);".into(),
+            "INSERT INTO t2 VALUES (10, 'alpha');".into(),
+            "UPDATE t2 SET col_only_in_t2 = 9, label = 'beta' WHERE col_only_in_t2 = 10;".into(),
+        ];
+        let mut must_reject: Vec<String> = vec![
+            "INSERT INTO t SELECT c1, c2, c3 FROM t;".into(),
+            "INSERT INTO t (c1) SELECT col_only_in_t2 FROM t2;".into(),
+            "INSERT INTO t (c1, c2) VALUES (1);".into(),
+            "INSERT INTO t (c1, c2) VALUES (1, 'ok', 3);".into(),
+            "INSERT INTO t (c1, c2) VALUES (1, 'ok'), (2);".into(),
+            "INSERT INTO t (c1, c2) VALUES (COALESCE(1, 2));".into(),
+            "INSERT INTO t (c1, c2, c3, c1) VALUES (1, 'ok', 3, 4);".into(),
+            "INSERT INTO t VALUES (1, 'ok');".into(),
+            "INSERT INTO t VALUES (1, 'ok', 3, 4);".into(),
+            "INSERT INTO t VALUES ('bad_int', 'ok', 3);".into(),
+            "INSERT INTO t VALUES (1, 'ok', 'bad_int');".into(),
+            "INSERT INTO t (col_only_in_t2) VALUES (1);".into(),
+            "INSERT INTO t (c1, c2, c3) VALUES (1, \"c2\", 3);".into(),
+            "INSERT INTO t (c1, c2, c3) VALUES (1, c2, 3);".into(),
+            "UPDATE t SET col_only_in_t2 = 1;".into(),
+            "UPDATE t2 SET c1 = 1;".into(),
+        ];
+        if dialect == SqlDialectKind::Sqlite {
+            must_accept.push("INSERT INTO t (c2) VALUES ('solo');".into());
+        } else {
+            must_reject.push("INSERT INTO t (c2) VALUES ('solo');".into());
+        }
         let suite = GrammarAuditSuite {
             name: format!("per_table_insert_and_update_{dialect:?}"),
             grammar: GrammarUnderTest::Lark(write_lark),
-            must_accept: vec![
-                "INSERT INTO t (c1, c2) VALUES (1, 'ok');".into(),
-                "INSERT INTO t (c1, c2) VALUES (1, 'ok'), (2, 'fine');".into(),
-                "INSERT INTO t (c2) VALUES ('solo');".into(),
-                "INSERT INTO t (c1, c2, c3) VALUES (ROUND(1.5, 0), COALESCE('a', 'b'), 3);".into(),
-                "INSERT INTO t VALUES (1, 'ok', 3);".into(),
-                "INSERT INTO t VALUES (1, 'ok', 3), (4, 'next', NULL);".into(),
-                "INSERT INTO t2 VALUES (10, 'alpha');".into(),
-                "UPDATE t2 SET col_only_in_t2 = 9, label = 'beta' WHERE col_only_in_t2 = 10;"
-                    .into(),
-            ],
-            must_reject: vec![
-                "INSERT INTO t SELECT c1, c2, c3 FROM t;".into(),
-                "INSERT INTO t (c1) SELECT col_only_in_t2 FROM t2;".into(),
-                "INSERT INTO t (c1, c2) VALUES (1);".into(),
-                "INSERT INTO t (c1, c2) VALUES (1, 'ok', 3);".into(),
-                "INSERT INTO t (c1, c2) VALUES (1, 'ok'), (2);".into(),
-                "INSERT INTO t (c1, c2) VALUES (COALESCE(1, 2));".into(),
-                "INSERT INTO t (c1, c2, c3, c1) VALUES (1, 'ok', 3, 4);".into(),
-                "INSERT INTO t VALUES (1, 'ok');".into(),
-                "INSERT INTO t VALUES (1, 'ok', 3, 4);".into(),
-                "INSERT INTO t VALUES ('bad_int', 'ok', 3);".into(),
-                "INSERT INTO t VALUES (1, 'ok', 'bad_int');".into(),
-                "INSERT INTO t (col_only_in_t2) VALUES (1);".into(),
-                "INSERT INTO t (c1, c2, c3) VALUES (1, \"c2\", 3);".into(),
-                "INSERT INTO t (c1, c2, c3) VALUES (1, c2, 3);".into(),
-                "UPDATE t SET col_only_in_t2 = 1;".into(),
-                "UPDATE t2 SET c1 = 1;".into(),
-            ],
+            must_accept,
+            must_reject,
             max_step_micros_budget: 150_000,
         };
         if dialect == SqlDialectKind::Sqlite {
@@ -1132,4 +1137,145 @@ fn wide_insert_above_32_cols_kleene_values_and_composite_integer_pks_hold() {
         max_step_micros_budget: 250_000,
     };
     verify_suite_on_synthetic_and_qwen35(&suite);
+}
+
+#[test]
+fn four_table_using_left_composite_collision_eight_table_all_shared_and_non_sqlite_int_pk_hold() {
+    let fk_edge = |child: &str, fk_col: &str, parent: &str, pk_col: &str| {
+        portia_core::domain::ForeignKeyEdge {
+            child_table: child.into(),
+            child_fk_column: fk_col.into(),
+            parent_table: parent.into(),
+            parent_pk_column: pk_col.into(),
+            on_delete: portia_core::domain::ForeignKeyDeleteRule::Restrict,
+        }
+    };
+
+    // 1. `[P1-4a]` 4-table left-composite duplicate `USING` hazard:
+    //    `t_lead(lead_id, c_key)`, `t0(a_key, lead_id)`, `t1(a_key, c_key)`, `t3(c_key, v_num)`:
+    //    both `t_lead` and `t1` carry `c_key`, so `(t_lead JOIN t0 ON ... JOIN t1 USING (a_key)) JOIN t3 USING (c_key)`
+    //    and `(t0 JOIN t1 USING (a_key) JOIN t_lead ON ...) JOIN t3 USING (c_key)` MUST be rejected!
+    let four_tables = vec![
+        TableSchema::new(
+            "t_lead",
+            vec![col_pk("lead_id", "INTEGER"), col_nn("c_key", "INTEGER")],
+        ),
+        TableSchema::new(
+            "t0",
+            vec![col_pk("a_key", "INTEGER"), col_nn("lead_id", "INTEGER")],
+        )
+        .with_foreign_keys(vec![fk_edge("t0", "lead_id", "t_lead", "lead_id")]),
+        TableSchema::new(
+            "t1",
+            vec![col_pk("a_key", "INTEGER"), col_nn("c_key", "INTEGER")],
+        )
+        .with_foreign_keys(vec![
+            fk_edge("t1", "a_key", "t0", "a_key"),
+            fk_edge("t1", "c_key", "t3", "c_key"),
+        ]),
+        TableSchema::new(
+            "t3",
+            vec![col_pk("c_key", "INTEGER"), col_nn("v_num", "INTEGER")],
+        ),
+    ];
+    let four_suite = GrammarAuditSuite {
+        name: "four_table_using_left_composite_collision".into(),
+        grammar: GrammarUnderTest::Lark(extract_lark(compile_portable_lark_grammar_for_schemas(
+            &four_tables,
+            Mode::Read,
+        ))),
+        must_accept: vec![
+            // Non-colliding 3-table 2-USING chain (`t0` lacks `c_key`, `t3` lacks `a_key`):
+            "SELECT a_key, c_key, v_num FROM t0 JOIN t1 USING (a_key) JOIN t3 USING (c_key) WHERE v_num > 0;".into(),
+            // Same-key 3-table USING chain (`t_lead`, `t1`, `t3` all coalesce `c_key` to 1 copy):
+            "SELECT c_key, v_num FROM t_lead JOIN t1 USING (c_key) JOIN t3 USING (c_key);".into(),
+            // Subquery 3-table 2-USING chain:
+            "SELECT lead_id FROM t_lead WHERE EXISTS (SELECT 1 FROM t0 JOIN t1 USING (a_key) JOIN t3 USING (c_key) WHERE t3.v_num > 0);".into(),
+        ],
+        must_reject: vec![
+            "SELECT t3.v_num FROM t_lead JOIN t0 ON t_lead.lead_id = t0.lead_id JOIN t1 USING (a_key) JOIN t3 USING (c_key);".into(),
+            "SELECT t3.v_num FROM t0 JOIN t1 USING (a_key) JOIN t_lead ON t_lead.lead_id = t0.lead_id JOIN t3 USING (c_key);".into(),
+            "SELECT lead_id FROM t_lead WHERE EXISTS (SELECT 1 FROM t_lead JOIN t0 ON t_lead.lead_id = t0.lead_id JOIN t1 USING (a_key) JOIN t3 USING (c_key));".into(),
+        ],
+        max_step_micros_budget: 250_000,
+    };
+    verify_suite_on_synthetic_and_qwen35(&four_suite);
+
+    // 2. `[P1-4b]` `>= 7` tables (`8` tables, `\binom{8}{2} = 28 > 16`) all sharing `org_id`:
+    //    high-index pair `(tbl_6, tbl_7)` works with unqualified & qualified `org_id` and in subqueries,
+    //    while `ON` followed by `USING (org_id)` (`(tbl_0 JOIN tbl_1 ON ...) JOIN tbl_2 USING (org_id)`) is rejected:
+    let eight_shared: Vec<TableSchema> = (0..8)
+        .map(|i| {
+            TableSchema::new(
+                format!("tbl_{i}"),
+                vec![
+                    col_pk(&format!("pk_{i}"), "INTEGER"),
+                    col_nn("org_id", "INTEGER"),
+                    col_nn(&format!("val_{i}"), "INTEGER"),
+                ],
+            )
+        })
+        .collect();
+    let eight_suite = GrammarAuditSuite {
+        name: "eight_tables_all_shared_using".into(),
+        grammar: GrammarUnderTest::Lark(extract_lark(compile_portable_lark_grammar_for_schemas(
+            &eight_shared,
+            Mode::Read,
+        ))),
+        must_accept: vec![
+            "SELECT org_id, val_6, val_7 FROM tbl_6 JOIN tbl_7 USING (org_id) WHERE org_id = 42;".into(),
+            "SELECT tbl_6.val_6, tbl_7.val_7, tbl_2.val_2 FROM tbl_6 JOIN tbl_7 USING (org_id) JOIN tbl_2 ON tbl_7.val_7 = tbl_2.val_2;".into(),
+            "SELECT pk_0 FROM tbl_0 WHERE EXISTS (SELECT 1 FROM tbl_6 JOIN tbl_7 USING (org_id) WHERE tbl_7.val_7 > 0);".into(),
+        ],
+        must_reject: vec![
+            // `ON` leaves 2 copies of `org_id` in `(tbl_0 ⋈ tbl_1)`, so trailing `USING (org_id)` fails on SQLite/Postgres:
+            "SELECT tbl_0.val_0 FROM tbl_0 JOIN tbl_1 ON tbl_0.val_0 = tbl_1.val_1 JOIN tbl_2 USING (org_id);".into(),
+            // After a trailing `ON tbl_2`, `org_id` appears in both `(tbl_6 ⋈ tbl_7)` and `tbl_2`, so unqualified `org_id` is ambiguous:
+            "SELECT org_id, val_6 FROM tbl_6 JOIN tbl_7 USING (org_id) JOIN tbl_2 ON tbl_7.val_7 = tbl_2.val_2;".into(),
+        ],
+        max_step_micros_budget: 250_000,
+    };
+    GrammarVerifier::new(synthetic_sql_tokenizer(), eight_suite.grammar.clone())
+        .unwrap()
+        .verify_batch_suite(&eight_suite)
+        .unwrap();
+
+    // 3. `[P1-5]` Non-SQLite (`Postgres` / `MySql`) single-column `!has_default` `INTEGER PRIMARY KEY`
+    //    must NOT be omitted in `INSERT`, while `has_default = true` may be omitted:
+    let pg_pk_tables = vec![
+        TableSchema::new(
+            "manual_items",
+            vec![col_pk("id", "INTEGER"), col_nn("label", "TEXT")],
+        ),
+        TableSchema::new(
+            "serial_items",
+            vec![
+                col_pk("id", "INTEGER").with_has_default(true),
+                col_nn("label", "TEXT"),
+            ],
+        ),
+    ];
+    for dialect in [SqlDialectKind::Postgres, SqlDialectKind::MySql] {
+        let write_suite = GrammarAuditSuite {
+            name: format!("non_sqlite_int_pk_insert_{dialect:?}"),
+            grammar: GrammarUnderTest::Lark(extract_lark(
+                compile_portable_lark_grammar_for_schemas_for_dialect(
+                    &pg_pk_tables,
+                    Mode::Write,
+                    dialect,
+                ),
+            )),
+            must_accept: vec![
+                "INSERT INTO manual_items (id, label) VALUES (1, 'explicit');".into(),
+                "INSERT INTO manual_items VALUES (1, 'explicit');".into(),
+                "INSERT INTO serial_items (label) VALUES ('auto_default');".into(),
+            ],
+            must_reject: vec!["INSERT INTO manual_items (label) VALUES ('missing_pk');".into()],
+            max_step_micros_budget: 250_000,
+        };
+        GrammarVerifier::new(synthetic_sql_tokenizer(), write_suite.grammar.clone())
+            .unwrap()
+            .verify_batch_suite(&write_suite)
+            .unwrap();
+    }
 }

@@ -142,8 +142,9 @@ fn compile_table_update_assign(
 }
 
 /// Compile bitmask terminals for all required non-auto-rowid PK columns:
-/// - Single-column `INTEGER PRIMARY KEY` auto-generates a rowid when omitted (unless another PK
-///   column makes the primary key composite!).
+/// - Only SQLite aliases a single-column `INTEGER PRIMARY KEY` to auto-`rowid` when `!has_default`;
+///   PostgreSQL and MySQL require an explicit `DEFAULT` / `SERIAL` / `IDENTITY` / `AUTO_INCREMENT`
+///   (`has_default == true`) before an `INTEGER` primary key may be omitted in `INSERT`.
 /// - On composite PKs (`pk_cols.len() >= 2`, e.g. `CompositeWithoutRowid` `(k1 TEXT, k2 INTEGER)`
 ///   or junction `link_table (left_id INTEGER, right_id INTEGER)`), SQLite/Postgres/MySQL do **not**
 ///   auto-generate `INTEGER` PK members without an explicit `DEFAULT`, so **all** `!has_default`
@@ -164,9 +165,12 @@ fn compile_required_pk_terms(
         }
     }
     let is_composite_pk = unique_pk_cols.len() >= 2;
+    let sqlite_auto_rowid_pk = dialect == SqlDialectKind::Sqlite && !is_composite_pk;
     let req_pk_cols: Vec<&ColumnSchema> = unique_pk_cols
         .into_iter()
-        .filter(|c| !c.has_default && (is_composite_pk || c.col_type != CanonicalSqlType::Integer))
+        .filter(|c| {
+            !c.has_default && (!sqlite_auto_rowid_pk || c.col_type != CanonicalSqlType::Integer)
+        })
         .collect();
     if req_pk_cols.is_empty() {
         return None;

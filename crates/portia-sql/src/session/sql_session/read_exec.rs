@@ -11,6 +11,7 @@ use crate::{ReadonlyQueryError, ReadonlyQueryOutcome, SqlDialectKind, SqlQueryBu
 use portia_core::Mode;
 use portia_runtime::truncate_wire_cell_value;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
 
 impl LiveSqlSessionDriver {
@@ -100,13 +101,16 @@ impl LiveSqlSessionDriver {
                     },
                     SqlDialectKind::Postgres | SqlDialectKind::MySql => referenced_tables.clone(),
                 };
+                let phys_keys: BTreeSet<TableName> = physical_tables
+                    .iter()
+                    .map(|table| self.dialect_table_name(table.as_str()))
+                    .collect();
                 let read_purpose = if self.is_read_only() {
                     ReadPurpose::ReadOnly
-                } else if physical_tables.iter().any(|table| {
-                    self.task
-                        .pending_verification_tables
-                        .contains(&self.dialect_table_name(table.as_str()))
-                }) {
+                } else if phys_keys
+                    .iter()
+                    .any(|key| self.task.unverified_mutated_tables.contains(key))
+                {
                     ReadPurpose::Verification
                 } else {
                     ReadPurpose::Candidate
@@ -158,9 +162,11 @@ impl LiveSqlSessionDriver {
                         .insert(TableName::for_dialect(table, dialect));
                 }
                 if limit_hit_obs.is_none() {
-                    for tbl in physical_tables {
-                        let key = self.dialect_table_name(tbl);
-                        self.task.pending_verification_tables.remove(&key);
+                    self.task
+                        .pending_write_verifications
+                        .retain(|clause| clause.is_disjoint(&phys_keys));
+                    for key in &phys_keys {
+                        self.task.unverified_mutated_tables.remove(key);
                     }
                 }
 

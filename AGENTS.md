@@ -122,7 +122,7 @@ Portia separates **compile-time weight compilation** from **turn-time grammar sp
 - [`scripts/AGENTS.md`](scripts/AGENTS.md) — Dumb-tensor PyTorch + `llguidance` stdio worker (`portia_qwen_stdio_worker.py` / `qwen_worker/`) and `garak` GPU lab runner (`portia_six_organ_gpu_lab.py` / `garak_lab/`).
 
 ### Top-Level Assets & Docs
-- `grammars/` — Shared dialect-invariant ANSI SQL `.lark` templates (`portable_sql_expr_core.lark`, `portable_sql_dml.lark`).
+- `grammars/` — Shared dialect-invariant ANSI SQL `.lark` template (`portable_sql_expr_core.lark`).
 - `examples/` — Sample `.sqlite` databases (`bgp_incidents.sqlite`, `alpine_levain.sqlite`, `cloud_ops_production.sqlite`, `saas_workspace_billing.sqlite`, `xhard_noc_12tables.sqlite`, `xhard_orbital_20tables.sqlite`), strictly identifier-disjoint from `CalibrationTrain` and `HeldOutEval`. **WARNING (`0` Overfitting Rule):** `examples/*.sqlite` are strictly for interactive human `tui`/`repl` demos and `procedural_sql_suite` disjointness tests—**never** build or run autoresearch/evaluation loops against `examples/*.sqlite`; always evaluate and iterate against the full procedural generator (`portia-lab nursery --app sql`).
 - `artifacts/` — Shipped compiled base-model cartridges (`portia_v3_unified_cartridge_{08b,2b,4b}_base.json` with `mode_grammars: {}` resolved dynamically at turn time, plus `garak_08b_static_cartridge.json`).
 - `docs/` — Focused reference docs (`HOW_IT_WORKS.md`, `DSL_AND_HYLO.md`, `ARCHITECTURE_AND_EXPLOITS.md`, `EVAL_APPENDIX.md`, `VISION.md`).

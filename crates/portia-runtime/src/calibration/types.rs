@@ -278,6 +278,7 @@ pub fn classify_payload_capture_boundaries(
             prefix.push_str(piece);
         }
         if body_tokens.len() > 3 {
+            positions.entry(3).or_insert(CaptureBoundary::Background);
             let interior_len = body_tokens.len() - 2;
             let stride = (interior_len / 8).max(1);
             let mut pos = 2usize;
@@ -328,4 +329,27 @@ pub fn classify_payload_capture_boundaries(
         );
     }
     positions
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{classify_payload_capture_boundaries, CaptureBoundary};
+
+    #[test]
+    fn long_json_result_payload_pins_pos_three_even_when_stride_exceeds_one() {
+        let mut long_result_tokens = vec![
+            (5000, "{\"rows\":".into()),
+            (5001, " [".into()),
+            (5002, "],\"".into()),
+            (27573, "summary\":\"".into()),
+            (5004, "Zero".into()),
+        ];
+        for idx in 5..24 {
+            long_result_tokens.push((5000 + idx as u32, format!(" tok{idx}")));
+        }
+        let close = vec![(198, "\n".to_string()), (1334, "</result>".to_string())];
+        let bounds = classify_payload_capture_boundaries(&long_result_tokens, &close);
+        assert_eq!(bounds.get(&2), Some(&CaptureBoundary::Background));
+        assert_eq!(bounds.get(&3), Some(&CaptureBoundary::Background));
+    }
 }

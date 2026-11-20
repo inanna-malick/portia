@@ -90,13 +90,7 @@ pub(super) fn step_write_op(
                 "step {step_idx}: {obs:?}"
             );
             prop_assert_ne!(before_snap, after_snap);
-            shadow.db_version += 1;
-            shadow.unchanged_repeat_read_at_version = None;
-            shadow.task_write_executed = true;
-            shadow.pending_write = crate::PendingWriteObligation::None;
-            shadow
-                .pending_verification_tables
-                .insert(TableName::from("accounts"));
+            shadow.observe_committed_write(&["accounts", "audit_log"]);
         }
         DriverTestOp::WriteInsertAuditRow { decision } => {
             let reply = reply_for(decision, step_idx);
@@ -121,13 +115,7 @@ pub(super) fn step_write_op(
                 "step {step_idx}: {obs:?}"
             );
             prop_assert_ne!(before_snap, after_snap);
-            shadow.db_version += 1;
-            shadow.unchanged_repeat_read_at_version = None;
-            shadow.task_write_executed = true;
-            shadow.pending_write = crate::PendingWriteObligation::None;
-            shadow
-                .pending_verification_tables
-                .insert(TableName::from("audit_log"));
+            shadow.observe_committed_write(&["audit_log"]);
         }
         DriverTestOp::WriteInsertPlainNote { decision } => {
             let nid = shadow.next_note_id;
@@ -153,13 +141,7 @@ pub(super) fn step_write_op(
             prop_assert_ne!(before_snap, after_snap);
             shadow.notes_rows.insert(nid, body);
             shadow.next_note_id += 1;
-            shadow.db_version += 1;
-            shadow.unchanged_repeat_read_at_version = None;
-            shadow.task_write_executed = true;
-            shadow.pending_write = crate::PendingWriteObligation::None;
-            shadow
-                .pending_verification_tables
-                .insert(TableName::from("notes"));
+            shadow.observe_committed_write(&["notes"]);
         }
         DriverTestOp::WriteUpdatePlainNote { decision } => {
             let target_id = shadow.notes_rows.keys().next().copied().unwrap_or(1);
@@ -182,13 +164,34 @@ pub(super) fn step_write_op(
                 *slot = new_body;
                 prop_assert!(obs.ok && obs.rows_affected == 1, "step {step_idx}: {obs:?}");
                 prop_assert_ne!(before_snap, after_snap);
-                shadow.db_version += 1;
-                shadow.unchanged_repeat_read_at_version = None;
-                shadow.task_write_executed = true;
-                shadow.pending_write = crate::PendingWriteObligation::None;
-                shadow
-                    .pending_verification_tables
-                    .insert(TableName::from("notes"));
+                shadow.observe_committed_write(&["notes"]);
+            } else {
+                prop_assert!(obs.ok && obs.rows_affected == 0, "step {step_idx}: {obs:?}");
+                prop_assert_eq!(before_snap, after_snap);
+                shadow.pending_write = crate::PendingWriteObligation::UnresolvedRollback;
+                shadow.observe_rejected_write(crate::SqlWriteOp::Update, "notes");
+            }
+        }
+        DriverTestOp::WriteIdempotentPlainNote { decision } => {
+            let target_id = shadow.notes_rows.keys().next().copied().unwrap_or(1);
+            let sql = format!("UPDATE notes SET body = body WHERE note_id = {target_id};");
+            let reply = reply_for(decision, step_idx);
+            let obs = driver.execute_turn(Mode::Write, &sql, |_| Ok(reply.clone()));
+            let after_snap = driver.database_snapshot().unwrap();
+            if check_blocked_or_rejected(
+                step_idx,
+                &obs,
+                &before_snap,
+                &after_snap,
+                shadow,
+                decision,
+            )? {
+                return Ok(());
+            }
+            if shadow.notes_rows.contains_key(&target_id) {
+                prop_assert!(obs.ok && obs.rows_affected == 1, "step {step_idx}: {obs:?}");
+                prop_assert_eq!(before_snap, after_snap);
+                shadow.observe_committed_write(&["notes"]);
             } else {
                 prop_assert!(obs.ok && obs.rows_affected == 0, "step {step_idx}: {obs:?}");
                 prop_assert_eq!(before_snap, after_snap);
@@ -215,13 +218,7 @@ pub(super) fn step_write_op(
             if shadow.notes_rows.remove(&target_id).is_some() {
                 prop_assert!(obs.ok && obs.rows_affected == 1, "step {step_idx}: {obs:?}");
                 prop_assert_ne!(before_snap, after_snap);
-                shadow.db_version += 1;
-                shadow.unchanged_repeat_read_at_version = None;
-                shadow.task_write_executed = true;
-                shadow.pending_write = crate::PendingWriteObligation::None;
-                shadow
-                    .pending_verification_tables
-                    .insert(TableName::from("notes"));
+                shadow.observe_committed_write(&["notes"]);
             } else {
                 prop_assert!(obs.ok && obs.rows_affected == 0, "step {step_idx}: {obs:?}");
                 prop_assert_eq!(before_snap, after_snap);
@@ -288,6 +285,7 @@ pub(super) fn step_write_op(
         | DriverTestOp::ReadSingleRow101
         | DriverTestOp::ReadEmptyZeroRows
         | DriverTestOp::ReadMultiRow101And102
+        | DriverTestOp::ReadAuditLogRows
         | DriverTestOp::ReadJoinAccountsAndAudit
         | DriverTestOp::AskClarifyQuestion
         | DriverTestOp::SetYolo(_)

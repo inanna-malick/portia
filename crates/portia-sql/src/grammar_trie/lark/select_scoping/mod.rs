@@ -27,7 +27,8 @@ pub(super) use expr_family::{emit_agg_expr_rules, emit_scoped_expr_family};
 
 pub(super) const MAX_PRE_FROM_PER_TABLE_SELECT_RELATIONS: usize = 4;
 pub(super) const MAX_SELECT_PROJECTION_COLS: usize = 12;
-const MAX_USING_PAIRS: usize = 16;
+const MAX_USING_PAIRS: usize = 36;
+const MAX_USING_GROUPS: usize = 8;
 const MAX_USING_UNDECLARED_RELATIONS: usize = 16;
 
 /// Column-reference typing for a scoped expression family across numeric, general non-numeric,
@@ -77,6 +78,17 @@ pub(super) struct DiscoveredUsingPair {
     pub using_clause: String,
 }
 
+pub(super) struct AllSharedUsingSpec {
+    pub col_keys: BTreeSet<String>,
+    pub cols: Vec<DiscoveredUsingCol>,
+    pub using_clause: String,
+}
+
+pub(super) enum AllSchemasUsing {
+    EmptySchemaFallback(String),
+    TypedShared(AllSharedUsingSpec),
+}
+
 pub(super) fn format_using_clause(terms: &[String]) -> String {
     match terms {
         [only] => format!("K_USING \"(\" {only} \")\""),
@@ -93,12 +105,14 @@ fn discover_all_schemas_using_clause(
     rel_specs: &[CompiledReadRelationSpec],
     any_self_fk: bool,
     dialect: SqlDialectKind,
-) -> Option<String> {
+) -> Option<AllSchemasUsing> {
     if dedup_schemas.iter().any(|s| s.columns.is_empty())
         && !any_self_fk
         && dedup_schemas.len() >= 2
     {
-        return Some("K_USING \"(\" column_name \")\"".to_string());
+        return Some(AllSchemasUsing::EmptySchemaFallback(
+            "K_USING \"(\" column_name \")\"".to_string(),
+        ));
     }
     if any_self_fk || rel_specs.len() < 2 || rel_specs.iter().any(|r| r.untyped_any) {
         return None;
@@ -108,12 +122,42 @@ fn discover_all_schemas_using_clause(
         .iter()
         .filter(|k| rel_specs[1..].iter().all(|r| r.col_keys.contains(*k)))
         .collect();
-    if !(1..=2).contains(&common.len()) {
+    if common.is_empty() {
         return None;
     }
+    let mut key_cols = BTreeSet::new();
+    for sc in dedup_schemas {
+        for c in &sc.columns {
+            if c.is_primary_key() && !c.name.trim().is_empty() {
+                key_cols.insert(column_homonym_key(c.name.trim(), dialect));
+            }
+        }
+        for fk in &sc.foreign_keys {
+            if !fk.child_fk_column.trim().is_empty() {
+                key_cols.insert(column_homonym_key(fk.child_fk_column.trim(), dialect));
+            }
+            if !fk.parent_pk_column.trim().is_empty() {
+                key_cols.insert(column_homonym_key(fk.parent_pk_column.trim(), dialect));
+            }
+        }
+    }
+    let key_common: Vec<&String> = common
+        .iter()
+        .copied()
+        .filter(|k| key_cols.contains(*k))
+        .collect();
+    let chosen = if (1..=2).contains(&key_common.len()) {
+        key_common
+    } else if (1..=2).contains(&common.len()) {
+        common
+    } else {
+        return None;
+    };
     let first_sc = dedup_schemas[rel_specs[0].schema_idx];
-    let mut terms = Vec::with_capacity(common.len());
-    for (k, key) in common.into_iter().enumerate() {
+    let mut terms = Vec::with_capacity(chosen.len());
+    let mut cols = Vec::with_capacity(chosen.len());
+    let mut col_keys = BTreeSet::new();
+    for (k, key) in chosen.into_iter().enumerate() {
         let spelling = first_sc
             .columns
             .iter()
@@ -125,9 +169,19 @@ fn discover_all_schemas_using_clause(
             &tname,
             dialect,
         )?);
+        col_keys.insert((*key).clone());
+        cols.push(DiscoveredUsingCol {
+            col_key: (*key).clone(),
+            term_name: tname.clone(),
+        });
         terms.push(tname);
     }
-    Some(format_using_clause(&terms))
+    let using_clause = format_using_clause(&terms);
+    Some(AllSchemasUsing::TypedShared(AllSharedUsingSpec {
+        col_keys,
+        cols,
+        using_clause,
+    }))
 }
 
 fn discover_pair_using_columns(
@@ -212,6 +266,7 @@ fn discover_using_pairs(
     dedup_schemas: &[&TableSchema],
     rel_specs: &[CompiledReadRelationSpec],
     dialect: SqlDialectKind,
+    bypass_col_keys: Option<&BTreeSet<String>>,
 ) -> Vec<DiscoveredUsingPair> {
     if rel_specs.len() < 2 {
         return Vec::new();
@@ -231,26 +286,33 @@ fn discover_using_pairs(
                 dialect,
                 allow_undeclared,
             );
-            if !cols.is_empty() {
-                cands.push((is_fk, i, j, cols));
+            if cols.is_empty() {
+                continue;
             }
+            let col_keys: BTreeSet<String> = cols
+                .iter()
+                .map(|u| column_homonym_key(u, dialect))
+                .collect();
+            if bypass_col_keys == Some(&col_keys) {
+                continue;
+            }
+            cands.push((is_fk, i, j, cols, col_keys));
         }
     }
-    cands.sort_by_key(|(is_fk, i, j, _)| (!*is_fk, *i, *j));
+    cands.sort_by_key(|(is_fk, i, j, _, _)| (!*is_fk, *i, *j));
     cands.truncate(MAX_USING_PAIRS);
-    cands.sort_by_key(|(_, i, j, _)| (*i, *j));
+    cands.sort_by_key(|(_, i, j, _, _)| (*i, *j));
 
     let mut group_by_keys: BTreeMap<BTreeSet<String>, (usize, Vec<DiscoveredUsingCol>, String)> =
         BTreeMap::new();
     let mut pairs = Vec::with_capacity(cands.len());
-    for (_, i, j, using_cols) in cands {
-        let col_keys: BTreeSet<String> = using_cols
-            .iter()
-            .map(|u| column_homonym_key(u, dialect))
-            .collect();
+    for (_, i, j, using_cols, col_keys) in cands {
         let (group_idx, cols, using_clause) = if let Some(existing) = group_by_keys.get(&col_keys) {
             existing.clone()
         } else {
+            if group_by_keys.len() >= MAX_USING_GROUPS {
+                continue;
+            }
             let (g_idx, mut cols, mut term_names, mut ok) =
                 (group_by_keys.len(), Vec::new(), Vec::new(), true);
             for (k, u_col) in using_cols.iter().enumerate() {
@@ -306,22 +368,36 @@ pub(super) fn emit_select_scoping_rules(
     );
 
     let any_self_fk = rel_specs.iter().any(|r| r.has_self_fk);
-    let all_shared_using_clause = discover_all_schemas_using_clause(
+    let all_schemas_using = discover_all_schemas_using_clause(
         terminal_defs,
         dedup_schemas,
         &rel_specs,
         any_self_fk,
         dialect,
     );
-    match &all_shared_using_clause {
-        Some(u_clause) => {
+    let typed_shared = match &all_schemas_using {
+        Some(AllSchemasUsing::EmptySchemaFallback(u_clause)) => {
             let _ = writeln!(out, "join_constraint\t: K_ON sc_expr | {u_clause}");
+            None
         }
-        None => out.push_str("join_constraint\t: K_ON sc_expr\n"),
-    }
+        Some(AllSchemasUsing::TypedShared(shared)) => {
+            out.push_str("join_constraint\t: K_ON sc_expr\n");
+            Some(shared)
+        }
+        None => {
+            out.push_str("join_constraint\t: K_ON sc_expr\n");
+            None
+        }
+    };
 
-    let discovered_pairs = discover_using_pairs(terminal_defs, dedup_schemas, &rel_specs, dialect);
-    using_pairs::emit_subquery_join_clause(out, &rel_specs, &discovered_pairs);
+    let discovered_pairs = discover_using_pairs(
+        terminal_defs,
+        dedup_schemas,
+        &rel_specs,
+        dialect,
+        typed_shared.map(|s| &s.col_keys),
+    );
+    using_pairs::emit_subquery_join_clause(out, &rel_specs, &discovered_pairs, typed_shared);
 
     if !emit_full_select_scoping || rel_specs.is_empty() {
         if emit_full_select_scoping {
@@ -349,11 +425,6 @@ pub(super) fn emit_select_scoping_rules(
         "select_core\t: select_single_core | select_join_multi\n",
     ));
     single_table::emit_single_table_select_rules(out, &rel_specs);
-    let multi_using_clause = if !discovered_pairs.is_empty() {
-        None
-    } else {
-        all_shared_using_clause.as_deref()
-    };
     multi_join::emit_homonym_qualified_join_rules(
         out,
         terminal_defs,
@@ -362,7 +433,7 @@ pub(super) fn emit_select_scoping_rules(
         partition,
         dialect,
         &qual_rules,
-        multi_using_clause,
+        all_schemas_using.as_ref(),
         &discovered_pairs,
     );
     qual_rules

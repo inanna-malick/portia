@@ -152,46 +152,44 @@ impl LiveSqlSessionDriver {
                     dialect == SqlDialectKind::Sqlite && s.eq_ignore_ascii_case("main")
                 });
                 let target_tbl_name = self.dialect_table_name(&target_ref.table);
-                let committed =
-                    affected > 0 || (pre_epoch.is_none() && !outcome.mutated_tables.is_empty());
-                if committed {
-                    self.task.writes_committed += 1;
-                    self.task.pending_write = PendingWriteObligation::None;
-                    if target_in_active_schema {
-                        self.task
-                            .pending_verification_tables
-                            .insert(target_tbl_name.clone());
-                    }
-                } else {
-                    self.task.pending_write = PendingWriteObligation::UnresolvedRollback;
-                    self.task.record_rejected_write(self.db_version, sql);
-                }
                 let post_epoch = self.sqlite_epoch_fingerprint();
-                if let (Some(pre_epoch), Some(post_epoch)) = (pre_epoch, post_epoch) {
-                    let mut touched = BTreeSet::new();
-                    for (tbl, post_hash) in &post_epoch.table_digests {
-                        if pre_epoch.table_digests.get(tbl) != Some(post_hash) {
-                            touched.insert(tbl.clone());
-                        }
-                    }
-                    if !touched.is_empty() || pre_epoch.sequences != post_epoch.sequences {
-                        self.db_version += 1;
-                        for tbl in touched {
-                            let next_ver = self.table_versions.get(&tbl).copied().unwrap_or(0) + 1;
-                            self.table_versions.insert(tbl, next_ver);
-                        }
-                    }
-                } else if !outcome.mutated_tables.is_empty() {
-                    self.db_version += 1;
-                    for qref in outcome.mutated_tables {
-                        if qref.schema.is_none() {
-                            let tbl = self.dialect_table_name(qref.table);
-                            let next_ver = self.table_versions.get(&tbl).copied().unwrap_or(0) + 1;
-                            self.table_versions.insert(tbl.clone(), next_ver);
-                            if committed && tbl == target_tbl_name {
-                                self.task.pending_verification_tables.insert(tbl);
+                let (touched, sqlite_epoch_changed) = match (&pre_epoch, &post_epoch) {
+                    (Some(pre_ep), Some(post_ep)) => {
+                        let mut diff = BTreeSet::new();
+                        for (tbl, post_hash) in &post_ep.table_digests {
+                            if pre_ep.table_digests.get(tbl) != Some(post_hash) {
+                                diff.insert(tbl.clone());
                             }
                         }
+                        let changed = !diff.is_empty() || pre_ep.sequences != post_ep.sequences;
+                        (diff, changed)
+                    }
+                    _ => (BTreeSet::new(), false),
+                };
+                let has_mutated_tables = !outcome.mutated_tables.is_empty();
+                let active_mutated: BTreeSet<_> = outcome
+                    .mutated_tables
+                    .into_iter()
+                    .filter(|qref| qref.schema.is_none())
+                    .map(|qref| self.dialect_table_name(qref.table))
+                    .collect();
+                let committed = affected > 0
+                    || sqlite_epoch_changed
+                    || (pre_epoch.is_none() && has_mutated_tables);
+
+                if pre_epoch.is_some() && post_epoch.is_some() {
+                    if sqlite_epoch_changed {
+                        self.db_version += 1;
+                        for tbl in &touched {
+                            let next_ver = self.table_versions.get(tbl).copied().unwrap_or(0) + 1;
+                            self.table_versions.insert(tbl.clone(), next_ver);
+                        }
+                    }
+                } else if has_mutated_tables {
+                    self.db_version += 1;
+                    for tbl in &active_mutated {
+                        let next_ver = self.table_versions.get(tbl).copied().unwrap_or(0) + 1;
+                        self.table_versions.insert(tbl.clone(), next_ver);
                     }
                 } else if affected > 0 {
                     self.db_version += 1;
@@ -202,8 +200,42 @@ impl LiveSqlSessionDriver {
                             .copied()
                             .unwrap_or(0)
                             + 1;
-                        self.table_versions.insert(target_tbl_name, next_ver);
+                        self.table_versions.insert(target_tbl_name.clone(), next_ver);
                     }
+                }
+
+                if committed {
+                    if self.db_version == pre_db_version {
+                        self.db_version += 1;
+                        if target_in_active_schema {
+                            let next_ver = self
+                                .table_versions
+                                .get(&target_tbl_name)
+                                .copied()
+                                .unwrap_or(0)
+                                + 1;
+                            self.table_versions.insert(target_tbl_name.clone(), next_ver);
+                        }
+                    }
+                    self.task.writes_committed += 1;
+                    self.task.pending_write = PendingWriteObligation::None;
+                    let mut verification_clause = BTreeSet::new();
+                    if target_in_active_schema {
+                        verification_clause.insert(target_tbl_name);
+                    }
+                    verification_clause.extend(touched);
+                    verification_clause.extend(active_mutated);
+                    if !verification_clause.is_empty() {
+                        self.task
+                            .unverified_mutated_tables
+                            .extend(verification_clause.iter().cloned());
+                        self.task
+                            .pending_write_verifications
+                            .push(verification_clause);
+                    }
+                } else {
+                    self.task.pending_write = PendingWriteObligation::UnresolvedRollback;
+                    self.task.record_rejected_write(self.db_version, sql);
                 }
                 if committed || self.db_version != pre_db_version {
                     self.task.unchanged_repeat_read_at_version = None;

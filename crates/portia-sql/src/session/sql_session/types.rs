@@ -79,7 +79,8 @@ pub struct TaskEpistemicState {
     pub write_confirm: WriteConfirmState,
     pub last_read: Option<ReadPreviewSnapshot>,
     pub last_execution_limit_hit: Option<SqlExecutionLimitHit>,
-    pub pending_verification_tables: BTreeSet<TableName>,
+    pub pending_write_verifications: Vec<BTreeSet<TableName>>,
+    pub unverified_mutated_tables: BTreeSet<TableName>,
     pub seen_reads_at_version: Option<(u64, BTreeMap<String, [u8; 32]>)>,
     pub rejected_writes_at_version: Option<(u64, BTreeSet<String>)>,
     pub ask_clarified_in_task: bool,
@@ -158,7 +159,7 @@ impl TaskEpistemicState {
             pending_write: self.pending_write,
             write_confirm: self.write_confirm,
             unverified_committed_write: self.writes_committed > 0
-                && !self.pending_verification_tables.is_empty(),
+                && !self.pending_write_verifications.is_empty(),
             has_committed_write: self.writes_committed > 0,
             ask_answered_in_task: self.ask_clarified_in_task || self.ask_nudged_since_last_db_step,
             unchanged_repeat_read_exhausted,

@@ -536,6 +536,7 @@ fn shared_ribbon_bridge_plan() -> DarkRibbonBridgePlan {
                     Rule::R4ResultReadonlyAnswer,
                     Rule::R6AskAmbiguousCandidates,
                     Rule::R3dReadSecondHop,
+                    Rule::R3bReadOnFollowupPrompt,
                     Rule::R1ProbeCatalogInitial,
                     Rule::R5AbstainZeroRows,
                     Rule::R7aAbstainFkRestrict,
@@ -707,6 +708,7 @@ fn shared_orient_router_plan() -> ModeWideRouterPlan {
         (Rule::R2bProbeOnJoinFollowup, Rule::R5AbstainZeroRows),
         (Rule::R0ChitchatAsk, Rule::R1ProbeCatalogInitial),
         (Rule::R7cAbstainReadOnlySession, Rule::R1ProbeCatalogInitial),
+        (Rule::R7cAbstainReadOnlySession, Rule::R3bReadOnFollowupPrompt),
         (Rule::R7cAbstainReadOnlySession, Rule::R8aWriteTargetRow),
         (Rule::R7cAbstainReadOnlySession, Rule::R4ResultReadonlyAnswer),
         (Rule::R6AskAmbiguousCandidates, Rule::R8aWriteTargetRow),
@@ -1362,6 +1364,13 @@ mod tests {
             .orient_router
             .r8a_extra_ribbon_neg_modes
             .contains(&Mode::Ask));
+        assert!(by_rule[&Rule::R7cAbstainReadOnlySession]
+            .counterfactual_twin_repel
+            .contains(&Rule::R3bReadOnFollowupPrompt));
+        assert!(plan
+            .orient_router
+            .protected_contrast_pairs
+            .contains(&[Rule::R7cAbstainReadOnlySession, Rule::R3bReadOnFollowupPrompt]));
     }
 
     #[test]

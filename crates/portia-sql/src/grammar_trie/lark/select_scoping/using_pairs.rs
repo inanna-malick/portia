@@ -12,7 +12,8 @@ use super::super::numeric_exprs::SelectExprColumnPartition;
 use super::expr_family::{emit_full_scoped_select_exprs, extend_typing_with_using_terms};
 use super::mealy_heads::{emit_from_tails_ord_and_core, emit_post_handoff_mealy_tails};
 use super::{
-    CompiledReadRelationSpec, DiscoveredUsingCol, DiscoveredUsingPair, ScopedColumnTyping,
+    AllSharedUsingSpec, CompiledReadRelationSpec, DiscoveredUsingCol, DiscoveredUsingPair,
+    ScopedColumnTyping,
 };
 
 const MAX_USING_CHAINS: usize = 4;
@@ -61,13 +62,11 @@ fn shared_pivot_endpoints(
 }
 
 fn collect_pair_extra_hop_branches(
-    pair_idx: usize,
-    pairs: &[DiscoveredUsingPair],
+    pair: &DiscoveredUsingPair,
     rel_specs: &[CompiledReadRelationSpec],
     on_rhs: &str,
     only_unread: bool,
 ) -> Vec<String> {
-    let pair = &pairs[pair_idx];
     let mut hops = Vec::new();
     for (k, rk) in rel_specs.iter().enumerate() {
         if k == pair.i || k == pair.j || rk.has_self_fk || (only_unread && !rk.allowed_single) {
@@ -75,29 +74,10 @@ fn collect_pair_extra_hop_branches(
         }
         if !rk.has_any_col_key(&pair.col_keys) {
             hops.push(format!("join_operator {} {on_rhs}", rk.tbl_term_name));
-        } else if rk.has_all_col_keys(&pair.col_keys) {
+        } else if pair.col_keys.len() == 1 && rk.has_all_col_keys(&pair.col_keys) {
             hops.push(format!(
                 "join_operator {} {}",
                 rk.tbl_term_name, pair.using_clause
-            ));
-        }
-    }
-    for (idx2, p2) in pairs.iter().enumerate() {
-        if idx2 == pair_idx || p2.col_keys == pair.col_keys {
-            continue;
-        }
-        let Some((other_in_pair, _, k)) = shared_pivot_endpoints(pair, p2) else {
-            continue;
-        };
-        let rk = &rel_specs[k];
-        if !rk.has_self_fk
-            && (!only_unread || rk.allowed_single)
-            && !rk.has_any_col_key(&pair.col_keys)
-            && !rel_specs[other_in_pair].has_any_col_key(&p2.col_keys)
-        {
-            hops.push(format!(
-                "join_operator {} {}",
-                rk.tbl_term_name, p2.using_clause
             ));
         }
     }
@@ -108,16 +88,31 @@ pub(super) fn emit_subquery_join_clause(
     out: &mut String,
     rel_specs: &[CompiledReadRelationSpec],
     pairs: &[DiscoveredUsingPair],
+    typed_shared: Option<&AllSharedUsingSpec>,
 ) {
     out.push_str("subq_jhop\t: join_operator table_or_subquery join_constraint\nsubq_jhop_opt1\t: ( subq_jhop )?\nsubq_jhop_opt2\t: ( subq_jhop subq_jhop_opt1 )?\n");
     let mut branches = vec!["table_or_subquery ( subq_jhop subq_jhop_opt2 )?".to_string()];
+    if let Some(shared) = typed_shared {
+        let _ = writeln!(
+            out,
+            "subq_all_uhop\t: join_operator table_or_subquery {}",
+            shared.using_clause
+        );
+        if shared.cols.len() == 1 {
+            branches.push(
+                "table_or_subquery subq_all_uhop ( subq_jhop_opt2 | subq_all_uhop ( subq_jhop_opt1 | subq_all_uhop ) )"
+                    .to_string(),
+            );
+        } else {
+            branches.push("table_or_subquery subq_all_uhop subq_jhop_opt2".to_string());
+        }
+    }
     for (p_idx, pair) in pairs.iter().enumerate() {
         let (ti, tj) = (
             &rel_specs[pair.i].tbl_term_name,
             &rel_specs[pair.j].tbl_term_name,
         );
-        let hops =
-            collect_pair_extra_hop_branches(p_idx, pairs, rel_specs, "join_constraint", false);
+        let hops = collect_pair_extra_hop_branches(pair, rel_specs, "join_constraint", false);
         let opt1 = if !hops.is_empty() {
             let _ = writeln!(out, "subq_uhop_{p_idx}\t: {}\nsubq_uhop_{p_idx}_opt1\t: ( subq_uhop_{p_idx} )?\nsubq_uhop_{p_idx}_opt2\t: ( subq_uhop_{p_idx} subq_uhop_{p_idx}_opt1 )?", hops.join(" | "));
             branches.push(format!(
@@ -137,6 +132,49 @@ pub(super) fn emit_subquery_join_clause(
             let _ = writeln!(out, "subq_ulead_{p_idx}\t: {}", leads.join(" | "));
             branches.push(format!("subq_ulead_{p_idx} join_operator ( {ti} join_constraint join_operator {tj} | {tj} join_constraint join_operator {ti} ) {}{opt1}", pair.using_clause));
         }
+    }
+    let mut subq_chain_branches: BTreeMap<(usize, usize, usize), Vec<String>> = BTreeMap::new();
+    for idx_a in 0..pairs.len() {
+        for idx_b in (idx_a + 1)..pairs.len() {
+            let (pa, pb) = (&pairs[idx_a], &pairs[idx_b]);
+            if pa.group_idx == pb.group_idx {
+                continue;
+            }
+            let Some((a, piv, b)) = shared_pivot_endpoints(pa, pb) else {
+                continue;
+            };
+            if rel_specs[b].has_any_col_key(&pa.col_keys)
+                || rel_specs[a].has_any_col_key(&pb.col_keys)
+            {
+                continue;
+            }
+            let g_pair = (
+                pa.group_idx.min(pb.group_idx),
+                pa.group_idx.max(pb.group_idx),
+                piv,
+            );
+            if !subq_chain_branches.contains_key(&g_pair)
+                && subq_chain_branches.len() >= MAX_USING_CHAINS
+            {
+                continue;
+            }
+            let (ta, tpiv, tb) = (
+                &rel_specs[a].tbl_term_name,
+                &rel_specs[piv].tbl_term_name,
+                &rel_specs[b].tbl_term_name,
+            );
+            let branch = format!(
+                "( {ta} join_operator {tpiv} | {tpiv} join_operator {ta} ) {} join_operator {tb} {} | ( {tb} join_operator {tpiv} | {tpiv} join_operator {tb} ) {} join_operator {ta} {}",
+                pa.using_clause, pb.using_clause, pb.using_clause, pa.using_clause
+            );
+            let list = subq_chain_branches.entry(g_pair).or_default();
+            if !list.contains(&branch) {
+                list.push(branch);
+            }
+        }
+    }
+    for (_, list) in subq_chain_branches {
+        branches.extend(list);
     }
     let _ = writeln!(out, "join_clause\t: {}", branches.join("\n           \t| "));
 }
@@ -223,6 +261,8 @@ pub(super) fn emit_shared_using_pair_rules(
     join_typing: &ScopedColumnTyping,
     wildcard_qual: &str,
     pairs: &[DiscoveredUsingPair],
+    all_shared: Option<&AllSharedUsingSpec>,
+    unread_join_terms: Option<(&str, Option<&str>)>,
 ) -> UsingMealyGroups {
     let require_unread =
         rel_specs.iter().any(|r| !r.allowed_single) && rel_specs.iter().any(|r| r.allowed_single);
@@ -230,12 +270,12 @@ pub(super) fn emit_shared_using_pair_rules(
     let mut group_meta: BTreeMap<usize, (Vec<&TableSchema>, Vec<DiscoveredUsingCol>)> =
         BTreeMap::new();
 
-    for (p_idx, pair) in pairs.iter().enumerate() {
+    for pair in pairs {
         let (ri, rj) = (&rel_specs[pair.i], &rel_specs[pair.j]);
         let (ti, tj) = (&ri.tbl_term_name, &rj.tbl_term_name);
         let on_rhs = format!("K_ON uk{}_sc_expr", pair.group_idx);
         let hp = format!("up{}_{}_", pair.i, pair.j);
-        let all_hops = collect_pair_extra_hop_branches(p_idx, pairs, rel_specs, &on_rhs, false);
+        let all_hops = collect_pair_extra_hop_branches(pair, rel_specs, &on_rhs, false);
         if !all_hops.is_empty() {
             let _ = writeln!(out, "{hp}hop\t: {}\n{hp}hop_opt1\t: ( {hp}hop )?\n{hp}hop_opt2\t: ( {hp}hop {hp}hop_opt1 )?", all_hops.join(" | "));
         }
@@ -256,7 +296,7 @@ pub(super) fn emit_shared_using_pair_rules(
                 c_branches.push(format!("{hp}lead join_operator ( {ti} {on_rhs} join_operator {tj} | {tj} {on_rhs} join_operator {ti} ) {}{opt1}", pair.using_clause));
             }
         } else {
-            let uhops = collect_pair_extra_hop_branches(p_idx, pairs, rel_specs, &on_rhs, true);
+            let uhops = collect_pair_extra_hop_branches(pair, rel_specs, &on_rhs, true);
             if !uhops.is_empty() {
                 let _ = writeln!(out, "{hp}uhop\t: {}", uhops.join(" | "));
                 c_branches.push(format!(
@@ -284,12 +324,16 @@ pub(super) fn emit_shared_using_pair_rules(
 
     let mut handoffs_by_group: BTreeMap<usize, Vec<(String, String)>> = BTreeMap::new();
     let mut chain_prefixes = Vec::new();
-    let mut seen_chain_groups = BTreeSet::new();
+    struct ChainGroupEntry<'a> {
+        ga: usize,
+        gb: usize,
+        schemas: Vec<&'a TableSchema>,
+        cols: Vec<&'a DiscoveredUsingCol>,
+        branches: Vec<String>,
+    }
+    let mut chain_groups: BTreeMap<(usize, usize, usize), ChainGroupEntry<'_>> = BTreeMap::new();
     for idx_a in 0..pairs.len() {
         for idx_b in (idx_a + 1)..pairs.len() {
-            if chain_prefixes.len() >= MAX_USING_CHAINS {
-                break;
-            }
             let (pa, pb) = (&pairs[idx_a], &pairs[idx_b]);
             if pa.group_idx == pb.group_idx
                 || !group_clauses.contains_key(&pa.group_idx)
@@ -317,51 +361,121 @@ pub(super) fn emit_shared_using_pair_rules(
                 pa.group_idx.max(pb.group_idx),
                 piv,
             );
-            if !seen_chain_groups.insert(g_pair) {
+            if !chain_groups.contains_key(&g_pair) && chain_groups.len() >= MAX_USING_CHAINS {
                 continue;
             }
-            let c_idx = chain_prefixes.len();
             let (ta, tpiv, tb) = (
                 &rel_specs[a].tbl_term_name,
                 &rel_specs[piv].tbl_term_name,
                 &rel_specs[b].tbl_term_name,
             );
-            let (cp, clause_nt) = (
-                format!("uch{c_idx}_"),
-                format!("join_uchain_{c_idx}_clause"),
+            let branch = format!(
+                "( {ta} join_operator {tpiv} | {tpiv} join_operator {ta} ) {} join_operator {tb} {} | ( {tb} join_operator {tpiv} | {tpiv} join_operator {tb} ) {} join_operator {ta} {}",
+                pa.using_clause, pb.using_clause, pb.using_clause, pa.using_clause
             );
-            let _ = writeln!(out, "{clause_nt}\t: ( {ta} join_operator {tpiv} | {tpiv} join_operator {ta} ) {} join_operator {tb} {} | ( {tb} join_operator {tpiv} | {tpiv} join_operator {tb} ) {} join_operator {ta} {}", pa.using_clause, pb.using_clause, pb.using_clause, pa.using_clause);
-            let combined: Vec<&DiscoveredUsingCol> = pa.cols.iter().chain(pb.cols.iter()).collect();
-            emit_lazy_using_scope(
-                out,
-                &cp,
-                &clause_nt,
-                join_typing,
-                partition,
-                &[
-                    dedup_schemas[rel_specs[a].schema_idx],
-                    dedup_schemas[rel_specs[piv].schema_idx],
-                    dedup_schemas[rel_specs[b].schema_idx],
-                ],
-                &combined,
-                dialect,
-                wildcard_qual,
-                false,
-                &[],
-            );
-            handoffs_by_group
-                .entry(pa.group_idx)
-                .or_default()
-                .push((format!("uk{}_", pb.group_idx), cp.clone()));
-            handoffs_by_group
-                .entry(pb.group_idx)
-                .or_default()
-                .push((format!("uk{}_", pa.group_idx), cp.clone()));
-            chain_prefixes.push(cp);
+            let entry = chain_groups.entry(g_pair).or_insert_with(|| ChainGroupEntry {
+                ga: pa.group_idx,
+                gb: pb.group_idx,
+                schemas: Vec::new(),
+                cols: pa.cols.iter().chain(pb.cols.iter()).collect(),
+                branches: Vec::new(),
+            });
+            for idx_rel in [a, piv, b] {
+                let sc = dedup_schemas[rel_specs[idx_rel].schema_idx];
+                if !entry.schemas.iter().any(|existing| std::ptr::eq(*existing, sc)) {
+                    entry.schemas.push(sc);
+                }
+            }
+            if !entry.branches.contains(&branch) {
+                entry.branches.push(branch);
+            }
         }
     }
+    for (_, entry) in chain_groups {
+        let c_idx = chain_prefixes.len();
+        let (cp, clause_nt) = (
+            format!("uch{c_idx}_"),
+            format!("join_uchain_{c_idx}_clause"),
+        );
+        let _ = writeln!(out, "{clause_nt}\t: {}", entry.branches.join(" | "));
+        emit_lazy_using_scope(
+            out,
+            &cp,
+            &clause_nt,
+            join_typing,
+            partition,
+            &entry.schemas,
+            &entry.cols,
+            dialect,
+            wildcard_qual,
+            false,
+            &[],
+        );
+        handoffs_by_group
+            .entry(entry.ga)
+            .or_default()
+            .push((format!("uk{}_", entry.gb), cp.clone()));
+        handoffs_by_group
+            .entry(entry.gb)
+            .or_default()
+            .push((format!("uk{}_", entry.ga), cp.clone()));
+        chain_prefixes.push(cp);
+    }
 
-    let mut head_prefixes = Vec::with_capacity(group_clauses.len());
+    let mut head_prefixes = Vec::with_capacity(group_clauses.len() + usize::from(all_shared.is_some()));
+    if let Some(shared) = all_shared.filter(|s| !s.cols.is_empty()) {
+        let u_sh = &shared.using_clause;
+        if let Some((u_term, r_term_opt)) = unread_join_terms {
+            if shared.cols.len() == 1 {
+                let _ = writeln!(
+                    out,
+                    "u_all_hop\t: join_operator table_or_subquery {u_sh}\nu_all_hop_opt2\t: ( u_all_hop ( u_all_hop )? )?"
+                );
+                let mut all_b = vec![format!("{u_term} u_all_hop u_all_hop_opt2")];
+                if let Some(r_term) = r_term_opt {
+                    let _ = writeln!(
+                        out,
+                        "u_all_rhop_opt2\t: ( join_operator {r_term} {u_sh} ( join_operator {r_term} {u_sh} )? )?"
+                    );
+                    all_b.push(format!(
+                        "{r_term} u_all_rhop_opt2 join_operator {u_term} {u_sh} u_all_hop_opt2"
+                    ));
+                }
+                let _ = writeln!(out, "join_using_all_clause\t: {}", all_b.join(" | "));
+            } else {
+                let mut all_b = vec![format!("{u_term} join_operator table_or_subquery {u_sh}")];
+                if let Some(r_term) = r_term_opt {
+                    all_b.push(format!("{r_term} join_operator {u_term} {u_sh}"));
+                }
+                let _ = writeln!(out, "join_using_all_clause\t: {}", all_b.join(" | "));
+            }
+        } else if shared.cols.len() == 1 {
+            let _ = writeln!(
+                out,
+                "u_all_hop\t: join_operator table_or_subquery {u_sh}\njoin_using_all_clause\t: table_or_subquery u_all_hop ( u_all_hop ( u_all_hop )? )?"
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "join_using_all_clause\t: table_or_subquery join_operator table_or_subquery {u_sh}"
+            );
+        }
+        let col_refs: Vec<&DiscoveredUsingCol> = shared.cols.iter().collect();
+        emit_lazy_using_scope(
+            out,
+            "uk_all_",
+            "join_using_all_clause",
+            join_typing,
+            partition,
+            dedup_schemas,
+            &col_refs,
+            dialect,
+            wildcard_qual,
+            true,
+            &[],
+        );
+        head_prefixes.push("uk_all_".to_string());
+    }
     for (g_idx, p_nts) in group_clauses {
         let (schemas_g, cols_g) = &group_meta[&g_idx];
         let (up, g_nt) = (format!("uk{g_idx}_"), format!("join_using_k{g_idx}_clause"));

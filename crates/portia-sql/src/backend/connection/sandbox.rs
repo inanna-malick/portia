@@ -238,8 +238,28 @@ impl SqlxMultiDbBackend {
         };
         let vacuum_sql = prepare_vacuum_into_sql(dst)?;
         self.runtime.block_on(async {
-            sqlx::raw_sql(&vacuum_sql).execute(pool).await?;
-            Ok(())
+            let mut conn = pool.acquire().await?;
+            // SQLite aborts `VACUUM INTO` under `PRAGMA query_only = ON` (`SQLITE_READONLY`),
+            // even though OS-level `mode=ro` permits `VACUUM INTO` once `query_only = OFF`.
+            // Clear `query_only` on the acquired connection and unconditionally restore it
+            // when `self.is_read_only()`.
+            sqlx::raw_sql("PRAGMA query_only = OFF;")
+                .execute(&mut *conn)
+                .await?;
+            let res = sqlx::raw_sql(&vacuum_sql)
+                .execute(&mut *conn)
+                .await
+                .map(|_| ())
+                .map_err(anyhow::Error::from);
+            if self.is_read_only() {
+                let restore = sqlx::raw_sql("PRAGMA foreign_keys = ON; PRAGMA query_only = ON;")
+                    .execute(&mut *conn)
+                    .await;
+                if res.is_ok() {
+                    restore?;
+                }
+            }
+            res
         })
     }
 

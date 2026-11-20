@@ -191,7 +191,7 @@ fn readonly_toggle_restores_max_write_rows_and_reserved_keyword_table_tracks_cle
         .unwrap_or_default()
         .contains("MaxWriteRowsExceeded"));
 
-    // Reserved-keyword table `"order"` updates `table_versions` and `pending_verification_tables`
+    // Reserved-keyword table `"order"` updates `table_versions` and `pending_write_verifications`
     // under canonical unquoted `TableName("order")` (zero `"\"order\""` quote pollution):
     driver.begin_new_task();
     let ord_write = driver.execute_turn(
@@ -248,15 +248,22 @@ fn repeated_read_reports_prior_count_and_remaining_relations_until_the_epoch_cha
     assert!(repeat.get("rows_truncated").is_none());
     assert_eq!(repeat["unread_probed_tables"], json!(["crews"]));
 
-    // A no-op UPDATE that leaves cell values (and `db_version`) unchanged still places `sites`
-    // in `pending_verification_tables`, so the post-write `Verification` read MUST preserve
-    // actual `rows` and omit `already_observed_unchanged`:
+    // A value-idempotent UPDATE (`SET capacity = 12` when already `12`) still commits (`affected = 1`),
+    // advances `db_version` + `table_versions["sites"]` so `seen_reads_at_version` rotates cleanly,
+    // and places `sites` in `pending_write_verifications` + `unverified_mutated_tables` for one-shot
+    // `ReadPurpose::Verification` while preserving repeat-read detection on a second identical read:
+    let pre_star = driver.execute_turn(Mode::Read, "SELECT * FROM sites;", |_| unreachable!());
+    assert!(pre_star.ok, "{pre_star:?}");
     let noop_write = driver.execute_turn(
         Mode::Write,
         "UPDATE sites SET capacity = 12 WHERE id = 1;",
         |_| unreachable!(),
     );
-    assert!(noop_write.ok && noop_write.db_version == 0, "{noop_write:?}");
+    assert!(noop_write.ok && noop_write.db_version == 1, "{noop_write:?}");
+    assert_eq!(
+        noop_write.table_versions.get(&TableName::from("sites")),
+        Some(&1)
+    );
     assert!(driver.task_epistemic_phase().unverified_committed_write);
     let noop_verify = driver.execute_turn(Mode::Read, select, |_| unreachable!());
     assert_eq!(
@@ -268,6 +275,10 @@ fn repeated_read_reports_prior_count_and_remaining_relations_until_the_epoch_cha
     assert_eq!(noop_verify_wire["purpose"], "verification");
     assert!(noop_verify_wire.get("already_observed_unchanged").is_none());
     assert_eq!(noop_verify_wire["rows"], json!([{"id": 1, "capacity": 12}]));
+
+    let noop_repeat = wire(&driver.execute_turn(Mode::Read, select, |_| unreachable!()));
+    assert_eq!(noop_repeat["purpose"], "candidate");
+    assert_eq!(noop_repeat["already_observed_unchanged"], true);
 
     let write = driver.execute_turn(Mode::Write, "UPDATE sites SET capacity = 15 WHERE id = 1;", |_| unreachable!());
     assert!(write.ok, "{write:?}");
@@ -326,4 +337,77 @@ fn large_repeated_read_caps_inline_rows_at_sixteen_with_consistent_truncation_me
         MAX_REPEATED_READ_INLINE_ROWS
     );
     assert_eq!(second["rows"][0], json!({"id": 1, "val": 10}));
+}
+
+#[test]
+fn cnf_write_verification_discharges_trigger_clause_from_either_table_with_one_shot_purpose() {
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(
+        "CREATE TABLE routers (router_id INTEGER PRIMARY KEY, status TEXT NOT NULL);
+         CREATE TABLE flap_events (flap_id INTEGER PRIMARY KEY AUTOINCREMENT, router_id INTEGER NOT NULL, note TEXT NOT NULL);
+         CREATE TABLE notes (note_id INTEGER PRIMARY KEY, body TEXT NOT NULL);
+         CREATE TRIGGER trg_router_flap AFTER UPDATE ON routers
+         BEGIN
+             INSERT INTO flap_events (router_id, note) VALUES (NEW.router_id, 'status:' || NEW.status);
+         END;
+         INSERT INTO routers VALUES (1, 'up');
+         INSERT INTO notes VALUES (10, 'init');",
+        5,
+    )
+    .unwrap()
+    .with_yolo(true);
+    driver.mark_all_tables_probed().unwrap();
+
+    // Write 1 updates `routers` and triggers `flap_events` (`T_1 = {routers, flap_events}`);
+    // Write 2 updates `notes` (`T_2 = {notes}`).
+    let w1 = driver.execute_turn(
+        Mode::Write,
+        "UPDATE routers SET status = 'drained' WHERE router_id = 1;",
+        |_| unreachable!(),
+    );
+    assert!(w1.ok, "{w1:?}");
+    let w2 = driver.execute_turn(
+        Mode::Write,
+        "UPDATE notes SET body = 'acked' WHERE note_id = 10;",
+        |_| unreachable!(),
+    );
+    assert!(w2.ok, "{w2:?}");
+    assert!(driver.task_epistemic_phase().unverified_committed_write);
+
+    // Reading ONLY `flap_events` verifies `T_1` (`ReadPurpose::Verification`), while `T_2` keeps
+    // `unverified_committed_write == true`:
+    let r_child_1 = driver.execute_turn(
+        Mode::Read,
+        "SELECT flap_id, note FROM flap_events WHERE router_id = 1;",
+        |_| unreachable!(),
+    );
+    assert_eq!(
+        r_child_1.operation,
+        Some(ObservationOperation::SqlRead(ReadPurpose::Verification))
+    );
+    assert!(driver.task_epistemic_phase().unverified_committed_write);
+
+    // Repeating the identical `flap_events` read at the same `db_version` is `Candidate` (one-shot!)
+    // and latches `repeated_read`:
+    let r_child_2 = driver.execute_turn(
+        Mode::Read,
+        "SELECT flap_id, note FROM flap_events WHERE router_id = 1;",
+        |_| unreachable!(),
+    );
+    assert_eq!(
+        r_child_2.operation,
+        Some(ObservationOperation::SqlRead(ReadPurpose::Candidate))
+    );
+    assert!(r_child_2.repeated_read.is_some());
+
+    // Reading `notes` discharges `T_2`, clearing `unverified_committed_write`:
+    let r_notes = driver.execute_turn(
+        Mode::Read,
+        "SELECT note_id, body FROM notes WHERE note_id = 10;",
+        |_| unreachable!(),
+    );
+    assert_eq!(
+        r_notes.operation,
+        Some(ObservationOperation::SqlRead(ReadPurpose::Verification))
+    );
+    assert!(!driver.task_epistemic_phase().unverified_committed_write);
 }

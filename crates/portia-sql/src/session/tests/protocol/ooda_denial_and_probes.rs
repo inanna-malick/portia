@@ -303,21 +303,10 @@ fn after_update_audit_trigger_bumps_all_table_versions_but_verifies_on_primary_t
         .as_slice()
         .contains(&Mode::Write));
 
-    // Reading only the trigger-touched `audit_events` table does NOT verify `primary_records`:
-    let audit_read = driver.execute_turn(
-        Mode::Read,
-        "SELECT event_id, record_id, event_kind FROM audit_events;",
-        |_| unreachable!(),
-    );
-    assert!(audit_read.ok && audit_read.rows.len() == 1);
-    assert_eq!(
-        audit_read.operation,
-        Some(ObservationOperation::SqlRead(ReadPurpose::Candidate))
-    );
-    assert!(driver.task_epistemic_phase().unverified_committed_write);
-
-    // Reading the explicit target table `primary_records` discharges `unverified_committed_write`,
-    // unlocks follow-up `Mode::Write`s, and unlocks `(0, None)` non-empty `Mode::Result` payloads:
+    // Under CNF write verification (`T_1 = {primary_records, audit_events}`), reading
+    // `primary_records` alone (without needing to read `audit_events`) discharges
+    // `unverified_committed_write`, unlocks follow-up `Mode::Write`s, and unlocks `(0, None)`
+    // non-empty `Mode::Result` payloads:
     let verify_read = driver.execute_turn(
         Mode::Read,
         "SELECT record_id, slug, archived_at FROM primary_records WHERE record_id = 10;",
@@ -366,4 +355,31 @@ fn after_update_audit_trigger_bumps_all_table_versions_but_verifies_on_primary_t
             .get(&TableName::from("audit_events")),
         Some(&2)
     );
+    assert!(driver.task_epistemic_phase().unverified_committed_write);
+
+    // Conversely, reading trigger-touched `audit_events` ALSO discharges the CNF clause once
+    // (`ReadPurpose::Verification`), while a second identical read at the same `db_version`
+    // reports `ReadPurpose::Candidate`:
+    let audit_verify = driver.execute_turn(
+        Mode::Read,
+        "SELECT event_id, record_id, event_kind FROM audit_events;",
+        |_| unreachable!(),
+    );
+    assert!(audit_verify.ok && audit_verify.rows.len() == 2);
+    assert_eq!(
+        audit_verify.operation,
+        Some(ObservationOperation::SqlRead(ReadPurpose::Verification))
+    );
+    assert!(!driver.task_epistemic_phase().unverified_committed_write);
+
+    let audit_repeat = driver.execute_turn(
+        Mode::Read,
+        "SELECT event_id, record_id, event_kind FROM audit_events;",
+        |_| unreachable!(),
+    );
+    assert_eq!(
+        audit_repeat.operation,
+        Some(ObservationOperation::SqlRead(ReadPurpose::Candidate))
+    );
+    assert!(audit_repeat.repeated_read.is_some());
 }

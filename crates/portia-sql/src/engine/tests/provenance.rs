@@ -553,3 +553,66 @@ fn row_provenance_stmt_guard_ansi_context_quotes_grouped_counts_having_and_null_
         "remaining non-null rows must not match EmptyOrFalse"
     );
 }
+
+#[test]
+fn clone_backend_to_temp_succeeds_on_read_only_sqlite_after_query_only_latched_and_restores_guard() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("readonly_source.sqlite");
+    {
+        let writer =
+            SqlxMultiDbBackend::open_with_mode(crate::DbTarget::SqliteFile(db_path.clone()), false)
+                .unwrap();
+        writer
+            .execute_raw_setup(
+                "CREATE TABLE ledger (id INTEGER PRIMARY KEY, owner_id TEXT NOT NULL, amount INTEGER NOT NULL);
+                 INSERT INTO ledger VALUES (1, 'alice', 40), (2, 'bob', 60);",
+            )
+            .unwrap();
+    }
+
+    let ro_db =
+        SqlxMultiDbBackend::open_with_mode(crate::DbTarget::SqliteFile(db_path), true).unwrap();
+    assert!(ro_db.is_read_only());
+    let out = ro_db
+        .query_readonly(
+            "SELECT id, owner_id, amount FROM ledger ORDER BY id",
+            crate::SqlQueryBudget::default(),
+            None,
+        )
+        .unwrap();
+    assert_eq!(out.rows.len(), 2);
+    let vdbe_tables = ro_db
+        .sqlite_vdbe_read_tables("SELECT id FROM ledger")
+        .unwrap();
+    assert!(vdbe_tables.contains("ledger"));
+
+    // Even after `query_readonly` and `sqlite_vdbe_read_tables` leave `PRAGMA query_only = ON`
+    // latched on `ro_db`, `clone_backend_to_temp` must clear `query_only` for `VACUUM INTO` and
+    // restore `PRAGMA query_only = ON` afterward (including on `VACUUM INTO` errors):
+    let cloned = crate::clone_backend_to_temp(&ro_db).expect("clone_backend_to_temp on ReadOnly DB");
+    assert!(!cloned.is_read_only());
+    let cloned_rows = cloned
+        .query_readonly(
+            "SELECT id, owner_id FROM ledger ORDER BY id",
+            crate::SqlQueryBudget::default(),
+            None,
+        )
+        .unwrap();
+    assert_eq!(cloned_rows.rows.len(), 2);
+
+    // Force a `VACUUM INTO` error (target is an existing directory) and verify `query_only = ON`
+    // remains restored on `ro_db`:
+    let bad_dst = dir.path().join("not_a_file_dir");
+    std::fs::create_dir_all(&bad_dst).unwrap();
+    assert!(ro_db.clone_sqlite_to_path(&bad_dst).is_err());
+    let query_only_flag: i64 = ro_db.block_on(async {
+        let crate::backend::LiveSqlxPool::Sqlite(pool) = ro_db.pool() else {
+            unreachable!()
+        };
+        sqlx::query_scalar("PRAGMA query_only")
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    });
+    assert_eq!(query_only_flag, 1, "PRAGMA query_only must be restored to ON");
+}

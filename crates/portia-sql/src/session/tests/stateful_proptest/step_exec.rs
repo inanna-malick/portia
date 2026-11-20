@@ -159,7 +159,8 @@ fn step_single_op(
                 |_| unreachable!(),
             );
             prop_assert!(obs.ok, "step {step_idx} ReadSingleRow101 failed: {:?}", obs.error);
-            shadow.observe_read("q_101", &["accounts"]);
+            let purpose = shadow.observe_read("q_101", &["accounts"]);
+            prop_assert_eq!(obs.operation, Some(ObservationOperation::SqlRead(purpose)));
         }
         DriverTestOp::ReadEmptyZeroRows => {
             let obs = driver.execute_turn(
@@ -168,7 +169,8 @@ fn step_single_op(
                 |_| unreachable!(),
             );
             prop_assert!(obs.ok && obs.rows.is_empty(), "step {step_idx}: {obs:?}");
-            shadow.observe_read("q_999", &["accounts"]);
+            let purpose = shadow.observe_read("q_999", &["accounts"]);
+            prop_assert_eq!(obs.operation, Some(ObservationOperation::SqlRead(purpose)));
         }
         DriverTestOp::ReadMultiRow101And102 => {
             let obs = driver.execute_turn(
@@ -180,7 +182,18 @@ fn step_single_op(
                 obs.ok && obs.rows_affected == 2 && obs.rows.len() == 2,
                 "step {step_idx}: {obs:?}"
             );
-            shadow.observe_read("q_101_102", &["accounts"]);
+            let purpose = shadow.observe_read("q_101_102", &["accounts"]);
+            prop_assert_eq!(obs.operation, Some(ObservationOperation::SqlRead(purpose)));
+        }
+        DriverTestOp::ReadAuditLogRows => {
+            let obs = driver.execute_turn(
+                Mode::Read,
+                "SELECT log_id, account_id, note FROM audit_log ORDER BY log_id;",
+                |_| unreachable!(),
+            );
+            prop_assert!(obs.ok, "step {step_idx} ReadAuditLogRows failed: {:?}", obs.error);
+            let purpose = shadow.observe_read("q_audit", &["audit_log"]);
+            prop_assert_eq!(obs.operation, Some(ObservationOperation::SqlRead(purpose)));
         }
         DriverTestOp::ReadJoinAccountsAndAudit => {
             let obs = driver.execute_turn(
@@ -189,7 +202,8 @@ fn step_single_op(
                 |_| unreachable!(),
             );
             prop_assert!(obs.ok, "step {step_idx} ReadJoinAccountsAndAudit failed: {:?}", obs.error);
-            shadow.observe_read("q_join", &["accounts", "audit_log"]);
+            let purpose = shadow.observe_read("q_join", &["accounts", "audit_log"]);
+            prop_assert_eq!(obs.operation, Some(ObservationOperation::SqlRead(purpose)));
         }
         DriverTestOp::AskClarifyQuestion => {
             let obs = driver.execute_turn(
@@ -218,6 +232,7 @@ fn step_single_op(
         | DriverTestOp::WriteInsertAuditRow { .. }
         | DriverTestOp::WriteInsertPlainNote { .. }
         | DriverTestOp::WriteUpdatePlainNote { .. }
+        | DriverTestOp::WriteIdempotentPlainNote { .. }
         | DriverTestOp::WriteDeletePlainNote { .. }
         | DriverTestOp::WriteExceedRowBudget { .. }
         | DriverTestOp::WriteForeignKeyViolation { .. } => {
@@ -225,7 +240,7 @@ fn step_single_op(
         }
         DriverTestOp::SubmitResultAfterRead => {
             let unverified_write =
-                shadow.task_write_executed && !shadow.pending_verification_tables.is_empty();
+                shadow.task_write_executed && !shadow.pending_write_verifications.is_empty();
             let expected_ok = if shadow.operator_vetoed {
                 shadow.task_write_executed && !unverified_write
             } else {

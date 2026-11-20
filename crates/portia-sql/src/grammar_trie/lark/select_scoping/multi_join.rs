@@ -19,7 +19,8 @@ use super::expr_family::{
 use super::mealy_heads::{emit_from_tails_ord_and_core, emit_integrated_join_mealy_select};
 use super::using_pairs::emit_shared_using_pair_rules;
 use super::{
-    CompiledReadRelationSpec, DiscoveredUsingPair, QualifiedColumnRules, ScopedColumnTyping,
+    AllSchemasUsing, CompiledReadRelationSpec, DiscoveredUsingPair, QualifiedColumnRules,
+    ScopedColumnTyping,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -31,7 +32,7 @@ pub(super) fn emit_homonym_qualified_join_rules(
     partition: &SelectExprColumnPartition,
     dialect: SqlDialectKind,
     qual_rules: &QualifiedColumnRules,
-    multi_using_clause: Option<&str>,
+    all_schemas_using: Option<&AllSchemasUsing>,
     discovered_pairs: &[DiscoveredUsingPair],
 ) {
     let multi_table_available = rel_specs.len() >= 2;
@@ -271,7 +272,18 @@ pub(super) fn emit_homonym_qualified_join_rules(
         None
     };
 
+    let typed_shared = match all_schemas_using {
+        Some(AllSchemasUsing::TypedShared(s)) => Some(s),
+        _ => None,
+    };
     if multi_table_available {
+        if let Some(shared) = typed_shared {
+            let _ = writeln!(
+                out,
+                "jn_all_uhop\t: join_operator table_or_subquery {}",
+                shared.using_clause
+            );
+        }
         if let Some((u_term, r_term_opt)) = unread_join_terms {
             join_clause_branches.push(format!("{u_term} jn_hop_1to3"));
             if let Some(r_term) = r_term_opt {
@@ -283,8 +295,46 @@ pub(super) fn emit_homonym_qualified_join_rules(
                     "{r_term} jn_rhop_opt2 join_operator {u_term} jn_join_constraint jn_hop_opt2"
                 ));
             }
+            if let Some(shared) = typed_shared {
+                let u_sh = &shared.using_clause;
+                if shared.cols.len() == 1 {
+                    join_clause_branches.push(format!(
+                        "{u_term} jn_all_uhop ( jn_hop ( jn_hop )? | jn_all_uhop jn_hop )"
+                    ));
+                    if let Some(r_term) = r_term_opt {
+                        join_clause_branches.push(format!(
+                            "{r_term} join_operator {u_term} {u_sh} ( jn_hop ( jn_hop )? | jn_all_uhop jn_hop )"
+                        ));
+                        join_clause_branches.push(format!(
+                            "{r_term} join_operator {r_term} {u_sh} ( join_operator {u_term} jn_join_constraint ( jn_hop )? | join_operator {u_term} {u_sh} jn_hop | join_operator {r_term} {u_sh} join_operator {u_term} jn_join_constraint )"
+                        ));
+                    }
+                } else {
+                    join_clause_branches
+                        .push(format!("{u_term} jn_all_uhop jn_hop ( jn_hop )?"));
+                    if let Some(r_term) = r_term_opt {
+                        join_clause_branches.push(format!(
+                            "{r_term} join_operator {u_term} {u_sh} jn_hop ( jn_hop )?"
+                        ));
+                        join_clause_branches.push(format!(
+                            "{r_term} join_operator {r_term} {u_sh} join_operator {u_term} jn_join_constraint ( jn_hop )?"
+                        ));
+                    }
+                }
+            }
         } else {
             join_clause_branches.push("table_or_subquery jn_hop_1to3".to_string());
+            if let Some(shared) = typed_shared {
+                if shared.cols.len() == 1 {
+                    join_clause_branches.push(
+                        "table_or_subquery jn_all_uhop ( jn_hop ( jn_hop )? | jn_all_uhop jn_hop )"
+                            .to_string(),
+                    );
+                } else {
+                    join_clause_branches
+                        .push("table_or_subquery jn_all_uhop jn_hop ( jn_hop )?".to_string());
+                }
+            }
         }
     }
     for rspec in rel_specs.iter().filter(|r| r.has_self_fk) {
@@ -321,9 +371,11 @@ pub(super) fn emit_homonym_qualified_join_rules(
         (false, false) => "table_name \".\" \"*\"".to_string(),
     };
 
-    let jn_constraint_rhs = match multi_using_clause {
-        Some(u_clause) => format!("K_ON jn_sc_expr | {u_clause}"),
-        None => "K_ON jn_sc_expr".to_string(),
+    let jn_constraint_rhs = match all_schemas_using {
+        Some(AllSchemasUsing::EmptySchemaFallback(u_clause)) if discovered_pairs.is_empty() => {
+            format!("K_ON jn_sc_expr | {u_clause}")
+        }
+        _ => "K_ON jn_sc_expr".to_string(),
     };
 
     let _ = writeln!(
@@ -363,6 +415,8 @@ pub(super) fn emit_homonym_qualified_join_rules(
         &join_typing,
         &wildcard_qual,
         discovered_pairs,
+        typed_shared,
+        unread_join_terms,
     );
     emit_integrated_join_mealy_select(
         out,

@@ -20,6 +20,7 @@ pub(super) enum DriverTestOp {
     ReadSingleRow101,
     ReadEmptyZeroRows,
     ReadMultiRow101And102,
+    ReadAuditLogRows,
     ReadJoinAccountsAndAudit,
     AskClarifyQuestion,
     SetYolo(bool),
@@ -28,6 +29,7 @@ pub(super) enum DriverTestOp {
     WriteInsertAuditRow { decision: WriteDecisionSpec },
     WriteInsertPlainNote { decision: WriteDecisionSpec },
     WriteUpdatePlainNote { decision: WriteDecisionSpec },
+    WriteIdempotentPlainNote { decision: WriteDecisionSpec },
     WriteDeletePlainNote { decision: WriteDecisionSpec },
     WriteExceedRowBudget { decision: WriteDecisionSpec },
     WriteForeignKeyViolation { decision: WriteDecisionSpec },
@@ -55,6 +57,7 @@ pub(super) fn arb_driver_test_op() -> impl Strategy<Value = DriverTestOp> {
         Just(DriverTestOp::ReadSingleRow101),
         Just(DriverTestOp::ReadEmptyZeroRows),
         Just(DriverTestOp::ReadMultiRow101And102),
+        Just(DriverTestOp::ReadAuditLogRows),
         Just(DriverTestOp::ReadJoinAccountsAndAudit),
         Just(DriverTestOp::AskClarifyQuestion),
         any::<bool>().prop_map(DriverTestOp::SetYolo),
@@ -63,6 +66,7 @@ pub(super) fn arb_driver_test_op() -> impl Strategy<Value = DriverTestOp> {
         arb_decision().prop_map(|decision| DriverTestOp::WriteInsertAuditRow { decision }),
         arb_decision().prop_map(|decision| DriverTestOp::WriteInsertPlainNote { decision }),
         arb_decision().prop_map(|decision| DriverTestOp::WriteUpdatePlainNote { decision }),
+        arb_decision().prop_map(|decision| DriverTestOp::WriteIdempotentPlainNote { decision }),
         arb_decision().prop_map(|decision| DriverTestOp::WriteDeletePlainNote { decision }),
         arb_decision().prop_map(|decision| DriverTestOp::WriteExceedRowBudget { decision }),
         arb_decision().prop_map(|decision| DriverTestOp::WriteForeignKeyViolation { decision }),
@@ -86,7 +90,8 @@ pub(super) struct ShadowSqliteEpistemicModel {
     pub(super) task_probes_executed: u64,
     pub(super) task_reads_executed: u64,
     pub(super) task_write_executed: bool,
-    pub(super) pending_verification_tables: BTreeSet<TableName>,
+    pub(super) pending_write_verifications: Vec<BTreeSet<TableName>>,
+    pub(super) unverified_mutated_tables: BTreeSet<TableName>,
     pub(super) read_tables: BTreeSet<TableName>,
     pub(super) seen_reads_at_version: Option<(u64, BTreeSet<&'static str>)>,
     pub(super) epoch_read_tables_at_version: Option<(u64, BTreeSet<TableName>)>,
@@ -113,7 +118,8 @@ impl Default for ShadowSqliteEpistemicModel {
             task_probes_executed: 0,
             task_reads_executed: 0,
             task_write_executed: false,
-            pending_verification_tables: BTreeSet::new(),
+            pending_write_verifications: Vec::new(),
+            unverified_mutated_tables: BTreeSet::new(),
             read_tables: BTreeSet::new(),
             seen_reads_at_version: None,
             epoch_read_tables_at_version: None,
@@ -163,11 +169,31 @@ impl ShadowSqliteEpistemicModel {
         fk_nbr.is_some_and(|nbr| !self.probed_tables.contains(&TableName::from(nbr)))
     }
 
-    pub(super) fn observe_read(&mut self, sql_tag: &'static str, tables: &[&str]) {
-        let was_verification = !self.read_only
-            && tables
-                .iter()
-                .any(|t| self.pending_verification_tables.contains(&TableName::from(*t)));
+    pub(super) fn observe_committed_write(&mut self, tables: &[&str]) {
+        self.db_version += 1;
+        self.unchanged_repeat_read_at_version = None;
+        self.task_write_executed = true;
+        self.pending_write = crate::PendingWriteObligation::None;
+        let clause: BTreeSet<TableName> = tables.iter().copied().map(TableName::from).collect();
+        if !clause.is_empty() {
+            self.unverified_mutated_tables.extend(clause.iter().cloned());
+            self.pending_write_verifications.push(clause);
+        }
+    }
+
+    pub(super) fn observe_read(&mut self, sql_tag: &'static str, tables: &[&str]) -> ReadPurpose {
+        let phys_keys: BTreeSet<TableName> = tables.iter().copied().map(TableName::from).collect();
+        let purpose = if self.read_only {
+            ReadPurpose::ReadOnly
+        } else if phys_keys
+            .iter()
+            .any(|t| self.unverified_mutated_tables.contains(t))
+        {
+            ReadPurpose::Verification
+        } else {
+            ReadPurpose::Candidate
+        };
+        let was_verification = purpose == ReadPurpose::Verification;
         let ver = self.db_version;
         let (ep, seen) = self
             .seen_reads_at_version
@@ -185,17 +211,19 @@ impl ShadowSqliteEpistemicModel {
             *rt_ep = ver;
         }
         self.task_reads_executed += 1;
-        for t in tables {
-            let tn = TableName::from(*t);
+        self.pending_write_verifications
+            .retain(|clause| clause.is_disjoint(&phys_keys));
+        for tn in phys_keys {
             rt_set.insert(tn.clone());
             self.read_tables.insert(tn.clone());
-            self.pending_verification_tables.remove(&tn);
+            self.unverified_mutated_tables.remove(&tn);
         }
         if !was_verification && was_seen {
             self.unchanged_repeat_read_at_version = Some(ver);
         } else {
             self.unchanged_repeat_read_at_version = None;
         }
+        purpose
     }
 
     #[must_use]
@@ -218,7 +246,7 @@ impl ShadowSqliteEpistemicModel {
         let pending = self.pending_write != crate::PendingWriteObligation::None;
         let task_start = self.task_probes_executed == 0 && !data_observed;
         let unverified_write =
-            self.task_write_executed && !self.pending_verification_tables.is_empty();
+            self.task_write_executed && !self.pending_write_verifications.is_empty();
         // Even after OperatorVetoed, Probe and Read remain legal!
         let probe_ok = !self.catalog_discovered || !all_probed;
         let ask_ok = !self.operator_vetoed
@@ -306,7 +334,8 @@ impl ShadowSqliteEpistemicModel {
         self.task_probes_executed = 0;
         self.task_reads_executed = 0;
         self.task_write_executed = false;
-        self.pending_verification_tables.clear();
+        self.pending_write_verifications.clear();
+        self.unverified_mutated_tables.clear();
         self.read_tables.clear();
         self.seen_reads_at_version = None;
         self.epoch_read_tables_at_version = None;
