@@ -243,6 +243,16 @@ pub fn verify_scenario_bank_sqlite_h0(bank: &NurseryScenarioBankJson) -> Result<
             let was_rewritten =
                 bank.rewriter_model.is_some() || rewritten_map.is_some_and(|m| m.contains_key(&nid));
             validate_disclosure(&tree.world, node, &node.user_prompt)?;
+            portia_nursery::procedural_sql::SqlPromptLexemeScanner::verify_prompt_contract(
+                &node.prompt_contract,
+                &node.user_prompt,
+            )
+            .map_err(|msg| {
+                anyhow::anyhow!(
+                    "prompt_contract failed H=0 verification on tree {} node {nid}: {msg}",
+                    tree.tree_id
+                )
+            })?;
             if let Some(canonical) = rewritten_map.and_then(|map| map.get(&nid)) {
                 validate_disclosure(&tree.world, node, canonical)?;
             }

@@ -83,16 +83,25 @@ impl LiveSqlSessionDriver {
             Mode::Write => self.exec_write(event_id, payload, &mut ask_callback),
             Mode::Ask => self.execute_ask_turn(event_id, payload, &mut ask_callback),
             Mode::Result => {
-                if self.task.write_confirm.is_vetoed() {
-                    return self.fail_obs(
-                        event_id,
-                        Mode::Result,
-                        "WriteConfirmationVetoed: operator vetoed [MODE: WRITE]; Mode::Result is sealed (use Mode::Abstain)".to_string(),
-                        None,
-                    );
-                }
                 let phase = self.task.epistemic_phase();
-                if phase.pending_write != crate::PendingWriteObligation::None {
+                if phase.write_confirm.is_vetoed() {
+                    if !phase.has_committed_write {
+                        return self.fail_obs(
+                            event_id,
+                            Mode::Result,
+                            "WriteConfirmationVetoed: operator vetoed [MODE: WRITE]; Mode::Result is sealed (use Mode::Abstain)".to_string(),
+                            None,
+                        );
+                    }
+                    if phase.unverified_committed_write {
+                        return self.fail_obs(
+                            event_id,
+                            Mode::Result,
+                            "Unverified committed write requires verification via Mode::Read before Result".to_string(),
+                            None,
+                        );
+                    }
+                } else if phase.pending_write != crate::PendingWriteObligation::None {
                     return self.fail_obs(event_id, mode, "Pending write must be resolved before Result".into(), None);
                 }
                 let result = match portia_core::ResultPayload::parse_wire(payload) {
@@ -203,11 +212,7 @@ impl LiveSqlSessionDriver {
                     rows,
                     self.task.write_confirm,
                 )
-                .with_table_constraints(
-                    schema.relation_kind,
-                    schema.foreign_keys.clone(),
-                    schema.check_constraints.clone(),
-                )
+                .with_probed_schema_metadata(schema)
             }
         }
     }

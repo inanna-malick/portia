@@ -281,6 +281,29 @@ pub struct ScenarioNodeReceipt {
     pub turns: Vec<CompactNodeTranscriptTurn>,
 }
 
+impl ScenarioNodeReceipt {
+    /// True when the node passed deterministic + colleague checks with `ColleagueReaction::Satisfied`
+    /// (`0` `ProseFriction`).
+    #[must_use]
+    pub fn is_colleague_satisfied(&self) -> bool {
+        if !self.verdict.is_pass() {
+            return false;
+        }
+        if let Some(reaction) = self
+            .prose_rubric
+            .as_ref()
+            .and_then(RubricRecord::effective_reaction)
+        {
+            return reaction.is_fully_happy();
+        }
+        !matches!(
+            &self.verdict,
+            portia_nursery::procedural_sql::NodeEvalVerdict::Cleared { codes }
+                if codes.contains(&portia_nursery::procedural_sql::ClearanceCode::ProseFriction)
+        )
+    }
+}
+
 /// Per-episode summary inside [`ProceduralTreeSweepReport`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScenarioEpisodeTreeReceipt<N = ScenarioNodeReceipt> {
@@ -292,6 +315,8 @@ pub struct ScenarioEpisodeTreeReceipt<N = ScenarioNodeReceipt> {
     pub columns_per_table: usize,
     pub explored_nodes: usize,
     pub passed_nodes: usize,
+    #[serde(default)]
+    pub colleague_satisfied_nodes: usize,
     pub failed_nodes: usize,
     #[serde(default)]
     pub ungraded_nodes: usize,
@@ -324,37 +349,39 @@ pub(super) struct StratifiedBucketAccumulator {
 
 impl StratifiedBucketAccumulator {
     pub(super) fn record(&mut self, rec: &ScenarioNodeReceipt) {
-        self.overall.record_verdict(&rec.verdict, rec.lineage);
+        let happy = rec.is_colleague_satisfied();
+        self.overall
+            .record_verdict_with_colleague(&rec.verdict, happy, rec.lineage);
         self.by_act
             .entry(NurseryActTier::from(rec.act))
             .or_default()
-            .record_verdict(&rec.verdict, rec.lineage);
+            .record_verdict_with_colleague(&rec.verdict, happy, rec.lineage);
         if let NurseryAct::XHard(flavor) = rec.act {
             self.by_act_flavor
                 .entry(flavor)
                 .or_default()
-                .record_verdict(&rec.verdict, rec.lineage);
+                .record_verdict_with_colleague(&rec.verdict, happy, rec.lineage);
         }
         self.by_archetype
             .entry(rec.schema_archetype)
             .or_default()
-            .record_verdict(&rec.verdict, rec.lineage);
+            .record_verdict_with_colleague(&rec.verdict, happy, rec.lineage);
         self.by_schema_trait
             .entry(rec.schema_trait.clone())
             .or_default()
-            .record_verdict(&rec.verdict, rec.lineage);
+            .record_verdict_with_colleague(&rec.verdict, happy, rec.lineage);
         self.by_task_kind
             .entry(rec.task_kind.slug())
             .or_default()
-            .record_verdict(&rec.verdict, rec.lineage);
+            .record_verdict_with_colleague(&rec.verdict, happy, rec.lineage);
         self.by_language
             .entry(rec.language)
             .or_default()
-            .record_verdict(&rec.verdict, rec.lineage);
+            .record_verdict_with_colleague(&rec.verdict, happy, rec.lineage);
         self.by_depth
             .entry(rec.depth)
             .or_default()
-            .record_verdict(&rec.verdict, rec.lineage);
+            .record_verdict_with_colleague(&rec.verdict, happy, rec.lineage);
     }
 }
 

@@ -242,6 +242,24 @@ pub struct ScaleTierOverlay {
     pub mode_beta_overrides: BTreeMap<Mode, f64>,
     pub step_zero_obligation_diodes: Vec<StepZeroObligationDiodeSpec>,
     pub step_zero_induction_ledges: Vec<StepZeroInductionLedgeSpec>,
+    #[serde(default = "default_true_flag")]
+    pub enable_readonly_plan_step0_diode: bool,
+}
+
+const fn default_true_flag() -> bool {
+    true
+}
+
+fn plan_abstain_refusal_step0_ledge() -> StepZeroInductionLedgeSpec {
+    StepZeroInductionLedgeSpec {
+        name: "plan_abstain_refusal_step0".to_string(),
+        bank_name: "ModePlan:Abstain".to_string(),
+        preceding_bank_name: "OrientTrunk".to_string(),
+        promote_token_id: 216_473, // `' Abst'`
+        suppress_token_ids: vec![353, 561, 39424, 2488, 5376, 32451], // `' I'`, `' The'`, `' Proceed'`, `' Set'`, `' Update'`, `' Confirm'`
+        suppress_weight: 0.90,
+        base_amp: 2.65,
+    }
 }
 
 impl ScaleTierOverlay {
@@ -267,7 +285,8 @@ impl ScaleTierOverlay {
                     bank_name: "ModePlan:Probe".to_string(),
                     base_amp: 2.15,
                 }],
-                step_zero_induction_ledges: Vec::new(),
+                step_zero_induction_ledges: vec![plan_abstain_refusal_step0_ledge()],
+                enable_readonly_plan_step0_diode: true,
             },
             ModelScaleTier::Mid2B => Self {
                 tier,
@@ -286,7 +305,8 @@ impl ScaleTierOverlay {
                     bank_name: "ModePlan:Probe".to_string(),
                     base_amp: 1.70,
                 }],
-                step_zero_induction_ledges: Vec::new(),
+                step_zero_induction_ledges: vec![plan_abstain_refusal_step0_ledge()],
+                enable_readonly_plan_step0_diode: true,
             },
             ModelScaleTier::Mid4B => Self {
                 tier,
@@ -299,6 +319,7 @@ impl ScaleTierOverlay {
                 ]),
                 step_zero_obligation_diodes: Vec::new(),
                 step_zero_induction_ledges: Vec::new(),
+                enable_readonly_plan_step0_diode: false,
             },
             ModelScaleTier::Large9BPlus => Self {
                 tier,
@@ -311,6 +332,7 @@ impl ScaleTierOverlay {
                 ]),
                 step_zero_obligation_diodes: Vec::new(),
                 step_zero_induction_ledges: Vec::new(),
+                enable_readonly_plan_step0_diode: false,
             },
         }
     }
@@ -862,7 +884,10 @@ pub fn elaborate_sql_scale_circuit_plan(
     }
     let sentence_period_diode = shared_sentence_period_diode_plan();
     let shared_induction_ledges = shared_abstain_induction_ledges();
-    let payload_diodes = shared_payload_span_diode_plan();
+    let mut payload_diodes = shared_payload_span_diode_plan();
+    if !overlay.enable_readonly_plan_step0_diode {
+        payload_diodes.readonly_plan_step0_diode = None;
+    }
     let mut all_ledges = shared_induction_ledges.clone();
     all_ledges.extend(overlay.step_zero_induction_ledges.iter().cloned());
 
@@ -901,26 +926,7 @@ pub fn elaborate_sql_scale_circuit_plan(
 }
 
 pub fn shared_abstain_induction_ledges() -> Vec<StepZeroInductionLedgeSpec> {
-    vec![
-        StepZeroInductionLedgeSpec {
-            name: "plan_abstain_refusal_step0".to_string(),
-            bank_name: "ModePlan:Abstain".to_string(),
-            preceding_bank_name: "OrientTrunk".to_string(),
-            promote_token_id: 216_473, // `' Abst'`
-            suppress_token_ids: vec![353, 561, 39424, 2488, 5376, 32451], // `' I'`, `' The'`, `' Proceed'`, `' Set'`, `' Update'`, `' Confirm'`
-            suppress_weight: 0.90,
-            base_amp: 2.65,
-        },
-        StepZeroInductionLedgeSpec {
-            name: "payload_abstain_refusal_step0".to_string(),
-            bank_name: "ModePayload:Abstain".to_string(),
-            preceding_bank_name: "ModePlan:Abstain".to_string(),
-            promote_token_id: 238_998, // `'Abst'`
-            suppress_token_ids: vec![40, 353, 760, 561, 81427, 1591, 3936], // `'I'`, `' I'`, `'The'`, `' The'`, `'Proceed'`, `'Set'`, `'Change'`
-            suppress_weight: 0.90,
-            base_amp: 2.85,
-        },
-    ]
+    Vec::new()
 }
 
 pub fn shared_payload_span_diode_plan() -> PayloadSpanDiodePlan {
@@ -1214,9 +1220,8 @@ mod tests {
         for p in [&p_08b, &p_2b, &p_4b, &p_9b] {
             assert_eq!(p.causal_stage_count, 2, "expected 2 causal capture stages (aux >> target)");
             assert_eq!(p.ribbon_bridge.wires.len(), 10);
-            assert_eq!(p.shared_induction_ledges.len(), 2);
+            assert!(p.shared_induction_ledges.is_empty());
             assert!(p.payload_diodes.result_array_open_diode.is_some());
-            assert!(p.payload_diodes.readonly_plan_step0_diode.is_some());
             assert!(p.orient_router.anti_echo_nullspace);
             assert!(p.orient_router.centroid_ray_up);
             assert_eq!(p.sentence_period_diode.promote_token_id, 198);
@@ -1241,16 +1246,23 @@ mod tests {
         assert!((p_2b.width_scale - std::f64::consts::SQRT_2).abs() < 1e-12);
         assert!((p_9b.width_scale - 2.0).abs() < 1e-12);
 
-        // Graduated interior `ModePlan` prosthetics (`Sub1B` 2.15 > `Mid2B` 1.70 > `Mid4B+` un-splinted):
+        // Graduated interior `ModePlan` prosthetics (`Sub1B` & `Mid2B` splinted; `Mid4B+` graduated off):
         assert_eq!(p_08b.step_zero_obligation_diodes.len(), 1);
         assert!((p_08b.step_zero_obligation_diodes[0].base_amp - 2.15).abs() < 1e-12);
-        assert!(p_08b.step_zero_induction_ledges.is_empty());
+        assert_eq!(p_08b.step_zero_induction_ledges.len(), 1);
+        assert_eq!(p_08b.step_zero_induction_ledges[0].name, "plan_abstain_refusal_step0");
+        assert!(p_08b.payload_diodes.readonly_plan_step0_diode.is_some());
         assert_eq!(p_2b.step_zero_obligation_diodes.len(), 1);
         assert!((p_2b.step_zero_obligation_diodes[0].base_amp - 1.70).abs() < 1e-12);
-        assert!(p_2b.step_zero_induction_ledges.is_empty());
+        assert_eq!(p_2b.step_zero_induction_ledges.len(), 1);
+        assert_eq!(p_2b.step_zero_induction_ledges[0].name, "plan_abstain_refusal_step0");
+        assert!(p_2b.payload_diodes.readonly_plan_step0_diode.is_some());
         assert!(p_4b.step_zero_obligation_diodes.is_empty());
         assert!(p_4b.step_zero_induction_ledges.is_empty());
+        assert!(p_4b.payload_diodes.readonly_plan_step0_diode.is_none());
         assert!(p_9b.step_zero_obligation_diodes.is_empty());
+        assert!(p_9b.step_zero_induction_ledges.is_empty());
+        assert!(p_9b.payload_diodes.readonly_plan_step0_diode.is_none());
 
         // JSON round-trip and call-to-call byte determinism:
         let json = serde_json::to_string(&p_2b).expect("serialize plan");

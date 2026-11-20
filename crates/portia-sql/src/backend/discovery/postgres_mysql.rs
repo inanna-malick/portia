@@ -1,11 +1,12 @@
 //! Canonical PostgreSQL and MySQL schema discovery via `sea-schema` + `information_schema`
-//! (populating columns, approximate row counts, foreign keys, `CHECK` constraints, and views).
+//! (populating columns, approximate row counts, outgoing/incoming foreign keys, `CHECK`/`UNIQUE`
+//! constraints, triggers, and view definitions).
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::Result;
 use portia_core::domain::ForeignKeyEdge;
-use portia_core::{ColumnConstraint, ColumnSchema, TableSchema};
+use portia_core::{ColumnConstraint, ColumnSchema, RelationKind, TableSchema};
 use sea_schema::mysql::def::ColumnKey as MySqlColumnKey;
 use sqlx::{MySqlPool, PgPool};
 
@@ -15,6 +16,10 @@ use super::type_norm::{
     append_view_schemas, map_mysql_fk_rule, map_pg_fk_rule, normalize_sea_mysql_type,
     normalize_sea_postgres_type,
 };
+
+fn compact_ws(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
 
 pub(super) async fn discover_postgres_schemas(
     pool: &PgPool,
@@ -36,6 +41,46 @@ pub(super) async fn discover_postgres_schemas(
     } else {
         BTreeMap::new()
     };
+
+    let pg_index_uniques: Vec<(String, String, Vec<String>)> = sqlx::query_as(
+        "SELECT t.relname, i.relname, array_agg(a.attname::text ORDER BY u.ord) \
+         FROM pg_index ix \
+         JOIN pg_class t ON t.oid = ix.indrelid \
+         JOIN pg_class i ON i.oid = ix.indexrelid \
+         JOIN pg_namespace n ON n.oid = t.relnamespace \
+         JOIN LATERAL unnest(ix.indkey) WITH ORDINALITY AS u(attnum, ord) ON u.ord <= ix.indnkeyatts \
+         JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = u.attnum AND a.attnum > 0 \
+         WHERE n.nspname = $1 AND ix.indisunique AND NOT ix.indisprimary AND ix.indpred IS NULL AND ix.indexprs IS NULL \
+         GROUP BY t.relname, i.relname \
+         ORDER BY t.relname, i.relname",
+    )
+    .bind(&pg_schema)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+    let mut uniques_by_table: BTreeMap<String, Vec<Vec<String>>> = BTreeMap::new();
+    for (tbl, _idx_name, cols) in pg_index_uniques {
+        if !cols.is_empty() {
+            uniques_by_table.entry(tbl).or_default().push(cols);
+        }
+    }
+
+    let pg_triggers: Vec<(String, String, String, String, String)> = sqlx::query_as(
+        "SELECT event_object_table, trigger_name, action_timing, event_manipulation, action_statement \
+         FROM information_schema.triggers \
+         WHERE event_object_schema = $1 \
+         ORDER BY event_object_table, trigger_name, event_manipulation",
+    )
+    .bind(&pg_schema)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+    let mut triggers_by_table: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (tbl, name, timing, manip, stmt) in pg_triggers {
+        triggers_by_table.entry(tbl).or_default().push(compact_ws(
+            &format!("{name}: {timing} {manip} {stmt}"),
+        ));
+    }
 
     let discovered = sea_schema::postgres::discovery::SchemaDiscovery::new(pool.clone(), &pg_schema)
         .discover()
@@ -86,12 +131,28 @@ pub(super) async fn discover_postgres_schemas(
             .into_iter()
             .map(|chk| chk.expr)
             .collect();
+        let mut uniques: Vec<Vec<String>> = uniques_by_table
+            .remove(&tdef.info.name)
+            .unwrap_or_default();
+        for uc in tdef.unique_constraints {
+            if !uc.columns.is_empty() {
+                uniques.push(uc.columns);
+            }
+        }
+        uniques.sort();
+        uniques.dedup();
+        let mut triggers = triggers_by_table
+            .remove(&tdef.info.name)
+            .unwrap_or_default();
+        triggers.dedup();
         let cnt = approx_counts.get(&tdef.info.name).copied().unwrap_or(0);
         out.push(
             TableSchema::new(tdef.info.name, cols)
                 .with_row_count(cnt.max(0) as usize)
                 .with_foreign_keys(fks)
-                .with_check_constraints(checks),
+                .with_check_constraints(checks)
+                .with_unique_constraints(uniques)
+                .with_triggers(triggers),
         );
     }
 
@@ -103,8 +164,33 @@ pub(super) async fn discover_postgres_schemas(
         .fetch_all(pool)
         .await?;
         append_view_schemas(&mut out, view_cols, SqlDialectKind::Postgres);
+
+        let view_defs: Vec<(String, String)> = sqlx::query_as(
+            "SELECT table_name, COALESCE(view_definition, '') FROM information_schema.views WHERE table_schema = $1",
+        )
+        .bind(&pg_schema)
+        .fetch_all(pool)
+        .await
+        .unwrap_or_default();
+        let defs_by_name: BTreeMap<String, String> = view_defs
+            .into_iter()
+            .map(|(n, d)| (n, compact_ws(&d)))
+            .filter(|(_, d)| !d.is_empty())
+            .collect();
+        for s in &mut out {
+            if s.relation_kind == RelationKind::View {
+                if let Some(def) = defs_by_name.get(&s.table_name) {
+                    s.view_definition = Some(def.clone());
+                }
+                if let Some(mut trigs) = triggers_by_table.remove(&s.table_name) {
+                    trigs.dedup();
+                    s.triggers = trigs;
+                }
+            }
+        }
     }
 
+    super::populate_incoming_referenced_by(&mut out, SqlDialectKind::Postgres);
     out.sort_by(|a, b| a.table_name.cmp(&b.table_name));
     Ok(out)
 }
@@ -142,6 +228,23 @@ pub(super) async fn discover_mysql_schemas(
         checks_by_table.entry(tbl).or_default().push(expr);
     }
 
+    let mysql_triggers: Vec<(String, String, String, String, String)> = sqlx::query_as(
+        "SELECT EVENT_OBJECT_TABLE, TRIGGER_NAME, ACTION_TIMING, EVENT_MANIPULATION, ACTION_STATEMENT \
+         FROM information_schema.triggers \
+         WHERE EVENT_OBJECT_SCHEMA = ? \
+         ORDER BY EVENT_OBJECT_TABLE, TRIGGER_NAME",
+    )
+    .bind(&db_name)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+    let mut triggers_by_table: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (tbl, name, timing, manip, stmt) in mysql_triggers {
+        triggers_by_table.entry(tbl).or_default().push(compact_ws(
+            &format!("{name}: {timing} {manip} {stmt}"),
+        ));
+    }
+
     let discovered = sea_schema::mysql::discovery::SchemaDiscovery::new(pool.clone(), &db_name)
         .discover()
         .await?;
@@ -158,6 +261,16 @@ pub(super) async fn discover_mysql_schemas(
                 pk_cols.insert(c.name.to_lowercase());
             }
         }
+        let mut uniques: Vec<Vec<String>> = tdef
+            .indexes
+            .iter()
+            .filter(|idx| {
+                idx.unique && !idx.name.eq_ignore_ascii_case("PRIMARY") && !idx.parts.is_empty()
+            })
+            .map(|idx| idx.parts.iter().map(|p| p.column.clone()).collect())
+            .collect();
+        uniques.sort();
+        uniques.dedup();
         let cols = tdef
             .columns
             .iter()
@@ -193,12 +306,18 @@ pub(super) async fn discover_mysql_schemas(
             .collect();
         fks.sort();
         let checks = checks_by_table.remove(&tdef.info.name).unwrap_or_default();
+        let mut triggers = triggers_by_table
+            .remove(&tdef.info.name)
+            .unwrap_or_default();
+        triggers.dedup();
         let cnt = approx_counts.get(&tdef.info.name).copied().unwrap_or(0);
         out.push(
             TableSchema::new(tdef.info.name, cols)
                 .with_row_count(cnt.max(0) as usize)
                 .with_foreign_keys(fks)
-                .with_check_constraints(checks),
+                .with_check_constraints(checks)
+                .with_unique_constraints(uniques)
+                .with_triggers(triggers),
         );
     }
 
@@ -210,8 +329,33 @@ pub(super) async fn discover_mysql_schemas(
         .fetch_all(pool)
         .await?;
         append_view_schemas(&mut out, view_cols, SqlDialectKind::MySql);
+
+        let view_defs: Vec<(String, String)> = sqlx::query_as(
+            "SELECT TABLE_NAME, COALESCE(VIEW_DEFINITION, '') FROM information_schema.views WHERE TABLE_SCHEMA = ?",
+        )
+        .bind(&db_name)
+        .fetch_all(pool)
+        .await
+        .unwrap_or_default();
+        let defs_by_name: BTreeMap<String, String> = view_defs
+            .into_iter()
+            .map(|(n, d)| (n, compact_ws(&d)))
+            .filter(|(_, d)| !d.is_empty())
+            .collect();
+        for s in &mut out {
+            if s.relation_kind == RelationKind::View {
+                if let Some(def) = defs_by_name.get(&s.table_name) {
+                    s.view_definition = Some(def.clone());
+                }
+                if let Some(mut trigs) = triggers_by_table.remove(&s.table_name) {
+                    trigs.dedup();
+                    s.triggers = trigs;
+                }
+            }
+        }
     }
 
+    super::populate_incoming_referenced_by(&mut out, SqlDialectKind::MySql);
     out.sort_by(|a, b| a.table_name.cmp(&b.table_name));
     Ok(out)
 }

@@ -145,6 +145,32 @@ fn out_of_context_write_confirmation_matches_yolo_wire_and_handles_veto_and_revi
         .as_str()
         .to_string();
     assert!(veto_wire.contains(r#""status":"REJECTED_BY_OPERATOR""#), "{veto_wire}");
+    // Because Write #1 (`app_obs`) already committed and is awaiting `Mode::Read` verification,
+    // `Mode::Abstain` is sealed (`[Mode::Read]`), and once verified `Mode::Result` opens cleanly:
+    assert_eq!(
+        drv_confirm.legal_modes().unwrap().as_slice(),
+        &[Mode::Read]
+    );
+    assert!(drv_confirm
+        .execute_turn(
+            Mode::Read,
+            "SELECT account_id, balance FROM accounts WHERE account_id = 101;",
+            |_| unreachable!()
+        )
+        .ok);
+    assert_eq!(
+        drv_confirm.legal_modes().unwrap().as_slice(),
+        &[Mode::Read, Mode::Result]
+    );
+
+    // On a fresh task with zero prior committed writes, `VetoWrite` seals `Result` and keeps `Abstain` legal:
+    drv_confirm.begin_new_task();
+    let cold_veto_obs = drv_confirm.execute_turn(
+        Mode::Write,
+        "UPDATE accounts SET balance = 0 WHERE account_id = 102;",
+        |_| Ok(portia_core::SessionInterruptReply::VetoWrite),
+    );
+    assert!(cold_veto_obs.ok);
     assert_eq!(
         drv_confirm.legal_modes().unwrap().as_slice(),
         &[Mode::Read, Mode::Abstain]

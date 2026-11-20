@@ -1,6 +1,20 @@
 //! Subscription `codex exec` & Auto-Selecting Transports (`CodexExecChatTransport`, `AutoOpenAiTransport`).
 
 use super::*;
+use std::sync::{Arc, OnceLock};
+use tokio::sync::Semaphore;
+
+fn shared_codex_exec_semaphore() -> &'static Arc<Semaphore> {
+    static CODEX_SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    CODEX_SEMAPHORE.get_or_init(|| {
+        let permits = std::env::var("PORTIA_CODEX_CONCURRENCY")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(DEFAULT_CODEX_CONCURRENCY);
+        Arc::new(Semaphore::new(permits))
+    })
+}
 
 /// Format a [`ChatMessage`] conversation slice as a flattened plain-text transcript for
 /// non-interactive `codex exec` stdin (`-`), prepending the strict no-shell-command instruction.
@@ -221,6 +235,11 @@ impl CodexExecChatTransport {
 
         let output = crate::worker_pool::run_on_lab_runtime(async move {
             use tokio::io::AsyncWriteExt;
+
+            let _permit = Arc::clone(shared_codex_exec_semaphore())
+                .acquire_owned()
+                .await
+                .context("process-wide `codex exec` semaphore closed unexpectedly")?;
 
             let mut cmd = tokio::process::Command::new(&codex_bin);
             cmd.kill_on_drop(true)

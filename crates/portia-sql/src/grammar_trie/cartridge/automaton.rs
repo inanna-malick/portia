@@ -76,13 +76,14 @@ pub struct EpistemicPhaseState {
 
 /// Causal, prompt-blind (`∀prompt`-parametric) Epistemic SQL Grammar Cartridge.
 ///
-/// - When `write_confirm` is [`WriteConfirmState::OperatorVetoed`], `Mode::Write`, `Mode::Ask`,
-///   and `Mode::Result` are sealed, while `Mode::Probe`, `Mode::Read`, and `Mode::Abstain` remain
-///   legal.
+/// - When `write_confirm` is [`WriteConfirmState::OperatorVetoed`], `Mode::Write` and `Mode::Ask`
+///   are sealed. If zero writes committed in the task, `Mode::Result` is sealed and `Mode::Abstain`
+///   is legal; if a prior write already committed (`has_committed_write`), `Mode::Abstain` is
+///   sealed and `Mode::Result` stays legal once `!unverified_committed_write`.
 /// - During [`DiscoveryPhase::Probing`] (`task_probes_executed > 0 && !data_observed`),
 ///   premature exits (`Mode::Result`, `Mode::Ask`, and writable non-vetoed `Mode::Abstain`) are
-///   sealed until a `Mode::Read` (`SELECT`) or committed `Mode::Write` observes table data (or
-///   the discovered catalog is genuinely empty). A probed CHECK constraint also permits abstention.
+///   sealed until a `Mode::Read` (`SELECT`), committed `Mode::Write`, or rolled-back `Mode::Write`
+///   observes table state (or the discovered catalog is genuinely empty).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EpistemicSqlGrammarCartridge<'a> {
     pub dialect: crate::SqlDialectKind,
@@ -159,11 +160,66 @@ impl EpistemicSqlGrammarCartridge<'_> {
             .collect()
     }
 
+    /// True iff `target_table` is a probed schema with at least one outgoing (`foreign_keys`)
+    /// or incoming (`referenced_by`) FK neighbor that has not yet been probed via `DESCRIBE`.
+    fn target_has_unprobed_fk_neighbor(&self, target_table: &str) -> bool {
+        if !self.probe_available() {
+            return false;
+        }
+        let target_key = crate::TableName::for_dialect(target_table.trim(), self.dialect);
+        let Some(schema) = self.probed_schemas().iter().find(|s| {
+            crate::TableName::for_dialect(s.table_name.trim(), self.dialect) == target_key
+        }) else {
+            return false;
+        };
+        let probed = self.probed_table_set();
+        let unprobed_catalog_set: Option<BTreeSet<crate::TableName>> =
+            self.catalog.is_discovered().then(|| {
+                self.unprobed_tables()
+                    .into_iter()
+                    .map(|t| crate::TableName::for_dialect(t.trim(), self.dialect))
+                    .collect()
+            });
+        let is_unprobed = |raw: &str| {
+            let nbr = crate::TableName::for_dialect(raw.trim(), self.dialect);
+            match &unprobed_catalog_set {
+                Some(unprobed) => unprobed.contains(&nbr),
+                None => !probed.contains(&nbr),
+            }
+        };
+        schema
+            .foreign_keys
+            .iter()
+            .any(|fk| is_unprobed(&fk.parent_table))
+            || schema
+                .referenced_by
+                .iter()
+                .any(|fk| is_unprobed(&fk.child_table))
+    }
+
+    /// True iff a rolled-back `INSERT` in the active epoch targeted a probed table that still has
+    /// an unprobed outgoing or incoming (`referenced_by`) FK neighbor.
+    #[must_use]
+    pub fn has_unprobed_fk_insert_rollback_seal(&self) -> bool {
+        if !self.probe_available() || self.rejected_epoch_writes.is_empty() {
+            return false;
+        }
+        self.rejected_epoch_writes.iter().any(|sql| {
+            matches!(
+                crate::bound_sql::bind_sql_for_dialect(sql, self.dialect, None),
+                Ok(crate::bound_sql::BoundSqlStatement::Write(w))
+                    if w.op == crate::SqlWriteOp::Insert
+                        && self.target_has_unprobed_fk_neighbor(&w.target.table)
+            )
+        })
+    }
+
     /// True iff `Mode::Write` is sealed because catalog discovery is still incomplete
     /// (`probe_available()`) and the active epoch recorded a rolled-back `INSERT`/`DELETE`
-    /// (or any rolled-back write after `unchanged_repeat_read_exhausted`) with no new table
-    /// probed since the rollback. Preserves single-read `UPDATE` `CHECK` self-repair (`R8c`)
-    /// even when distractor/child tables remain unprobed.
+    /// on a table with an unprobed outgoing/incoming FK neighbor (or any rolled-back write after
+    /// `unchanged_repeat_read_exhausted`) with no new table probed since the rollback. Preserves
+    /// single-read `UPDATE` `CHECK` self-repair (`R8c`) and non-FK rollback handling even when
+    /// unrelated distractor tables remain unprobed.
     #[must_use]
     pub fn has_unprobed_rollback_seal(&self) -> bool {
         if !self.probe_available() || self.rejected_epoch_writes.is_empty() {
@@ -177,6 +233,7 @@ impl EpistemicSqlGrammarCartridge<'_> {
                 crate::bound_sql::bind_sql_for_dialect(sql, self.dialect, None),
                 Ok(crate::bound_sql::BoundSqlStatement::Write(w))
                     if matches!(w.op, crate::SqlWriteOp::Insert | crate::SqlWriteOp::Delete)
+                        && self.target_has_unprobed_fk_neighbor(&w.target.table)
             )
         })
     }
@@ -233,12 +290,18 @@ impl EpistemicSqlGrammarCartridge<'_> {
     }
 
     /// `Mode::Result` requires `DataObserved` on at least one probed schema (unless the catalog
-    /// was discovered genuinely empty) and is sealed when `OperatorVetoed` is latched.
+    /// was discovered genuinely empty). When `OperatorVetoed` is latched, `Mode::Result` is sealed
+    /// unless a prior write already committed (`has_committed_write`) and has been verified
+    /// (`!unverified_committed_write`).
     #[must_use]
     pub fn result_legal(&self) -> bool {
-        if self.phase.write_confirm.is_vetoed()
-            || self.phase.pending_write != PendingWriteObligation::None
-        {
+        if self.phase.write_confirm.is_vetoed() {
+            return self.phase.has_committed_write
+                && !self.probed_schemas().is_empty()
+                && !self.phase.unverified_committed_write
+                && matches!(self.phase.discovery, DiscoveryPhase::DataObserved);
+        }
+        if self.phase.pending_write != PendingWriteObligation::None {
             return false;
         }
         if self.is_empty_discovered_catalog() {
@@ -248,27 +311,32 @@ impl EpistemicSqlGrammarCartridge<'_> {
             && matches!(self.phase.discovery, DiscoveryPhase::DataObserved)
     }
 
-    /// `Mode::Abstain` is legal when `OperatorVetoed` (`R7b`), when `ReadOnly` (`R7c`), when the
-    /// catalog is empty, after DESCRIBE exposes a CHECK constraint, after a rolled-back `Mode::Write`
+    /// `Mode::Abstain` is legal when `OperatorVetoed` with zero prior committed writes (`R7b`),
+    /// when `ReadOnly` (`R7c`), when the catalog is empty, after a rolled-back `Mode::Write`
     /// constraint/cap error, or once `DataObserved` holds (`R5` 0-row `SELECT` or `R7a` FK/`CHECK`
-    /// diagnostic `SELECT` witness) — unless a clean committed write stands with no pending rollback
-    /// or operator veto.
+    /// diagnostic `SELECT` witness) — unless a committed write stands (either clean or followed by
+    /// an operator veto on a subsequent step), or an unprobed FK-neighbor `INSERT` rollback seal
+    /// requires probing the related table first.
     #[must_use]
     pub fn abstain_legal(&self) -> bool {
-        if self.phase.has_committed_write
-            && self.phase.pending_write == PendingWriteObligation::None
-            && !self.phase.write_confirm.is_vetoed()
+        let committed_on_probed =
+            self.phase.has_committed_write && !self.probed_schemas().is_empty();
+        if committed_on_probed
+            && (self.phase.write_confirm.is_vetoed()
+                || self.phase.pending_write == PendingWriteObligation::None)
         {
             return false;
         }
-        self.phase.write_confirm.is_vetoed()
+        if self.phase.write_confirm.is_vetoed()
             || self.mutability.is_read_only()
             || self.is_empty_discovered_catalog()
-            || self
-                .probed_schemas()
-                .iter()
-                .any(|schema| !schema.check_constraints.is_empty())
-            || matches!(self.phase.discovery, DiscoveryPhase::DataObserved)
+        {
+            return true;
+        }
+        if !self.phase.has_committed_write && self.has_unprobed_fk_insert_rollback_seal() {
+            return false;
+        }
+        matches!(self.phase.discovery, DiscoveryPhase::DataObserved)
             || !matches!(self.phase.pending_write, PendingWriteObligation::None)
     }
 }

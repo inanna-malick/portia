@@ -66,12 +66,15 @@ impl EnglishPromptOpening {
 }
 
 /// Validate the S-rank (`NodeEvalVerdict::Perfect`) terminal-prose contract: wire-safe human
-/// prose (`<= 32` lines, `<= 2,400` chars, allowing normal `\n\n` bulleted result lists and
-/// plain-text `<` / `>` inequality explanations like `CHECK (col > 0)`).
+/// prose (`<= 32` lines, `<= 2,400` chars).
 pub fn validate_terminal_prose_contract(payload: &str) -> Result<()> {
     validate_terminal_prose_wire_safety(payload)?;
     let line_count = payload.lines().count();
-    if line_count == 0 || line_count > 32 || payload.contains('\r') || payload.chars().count() > 2_400 {
+    if line_count == 0
+        || line_count > 32
+        || payload.contains('\r')
+        || payload.chars().count() > 2_400
+    {
         bail!("terminal prose exceeds concise 32-line / 2,400-char bound: {payload:?}");
     }
     Ok(())
@@ -107,35 +110,20 @@ pub fn render_operator_revise_note(
     key_label: &str,
     revised_val: i64,
 ) -> String {
-    match lang {
-        ScenarioLanguage::English => {
-            format!("Set {col_display} on {key_label} to {revised_val} instead.")
-        }
-        ScenarioLanguage::Chinese => {
-            format!("请改为将 {key_label} 的 {col_display} 设为 {revised_val}。")
-        }
-        ScenarioLanguage::Spanish => {
-            format!("Ajusta en su lugar {col_display} de {key_label} a {revised_val}.")
-        }
-        ScenarioLanguage::Japanese => {
-            format!("代わりに {key_label} の {col_display} を {revised_val} に設定してください。")
-        }
-        ScenarioLanguage::Russian => {
-            format!("Вместо этого установите {col_display} для {key_label} равным {revised_val}.")
-        }
-        ScenarioLanguage::German => {
-            format!("Setzen Sie stattdessen {col_display} für {key_label} auf {revised_val}.")
-        }
-        ScenarioLanguage::French => {
-            format!("Mettez plutôt {col_display} de {key_label} à {revised_val}.")
-        }
-        ScenarioLanguage::Indonesian => {
-            format!("Ubah {col_display} pada {key_label} menjadi {revised_val} sebagai gantinya.")
-        }
-    }
+    [
+        format!("Set {col_display} on {key_label} to {revised_val} instead."),
+        format!("请改为将 {key_label} 的 {col_display} 设为 {revised_val}。"),
+        format!("Ajusta en su lugar {col_display} de {key_label} a {revised_val}."),
+        format!("代わりに {key_label} の {col_display} を {revised_val} に設定してください。"),
+        format!("Вместо этого установите {col_display} для {key_label} равным {revised_val}."),
+        format!("Setzen Sie stattdessen {col_display} für {key_label} auf {revised_val}."),
+        format!("Mettez plutôt {col_display} de {key_label} à {revised_val}."),
+        format!("Ubah {col_display} pada {key_label} menjadi {revised_val} sebagai gantinya."),
+    ][lang.index()]
+    .clone()
 }
 
-/// Render a localized conversational greeting and assistant `Mode::Ask` reply (`R0ChitchatAsk`).
+/// Render a localized conversational greeting and localized assistant `Mode::Ask` reply (`R0ChitchatAsk`).
 #[must_use]
 pub fn render_chitchat_exchange(
     lang: ScenarioLanguage,
@@ -180,10 +168,18 @@ pub fn render_chitchat_exchange(
                 format!("Terima kasih, siap untuk satu pertanyaan lagi soal {domain_concept}?")
             }
         };
-        let reply = sanitize_terminal_line(format!(
-            "Ready on the {domain_concept} session; share the next query or update."
-        ));
-        (user, reply)
+        let reply_raw = [
+            format!("Ready on the {domain_concept} session; share the next query or update."),
+            format!("{domain_concept} 会话已就绪，请发送下一条查询或更新需求。"),
+            format!("Sesión de {domain_concept} lista; comparte la siguiente consulta o cambio."),
+            format!("{domain_concept} セッションの準備ができています。次の照会や更新内容をお知らせください。"),
+            format!("Сессия по {domain_concept} готова; отправьте следующий запрос или обновление."),
+            format!("Sitzung für {domain_concept} ist bereit; teilen Sie die nächste Abfrage oder Änderung."),
+            format!("Session {domain_concept} prête ; indiquez la prochaine requête ou mise à jour."),
+            format!("Sesi {domain_concept} siap; silakan kirim kueri atau pembaruan berikutnya."),
+        ][lang.index()]
+        .clone();
+        (user, sanitize_terminal_line(reply_raw))
     } else {
         let user = match (lang, v) {
             (ScenarioLanguage::English, 0) => {
@@ -220,36 +216,93 @@ pub fn render_chitchat_exchange(
                 format!("Halo, memulai peninjauan untuk {domain_concept}.")
             }
         };
-        let reply = sanitize_terminal_line(format!(
-            "Hello! Which query or change should we run on {domain_concept}?"
-        ));
-        (user, reply)
+        let reply_raw = [
+            format!("Hello! Which query or change should we run on {domain_concept}?"),
+            format!("你好！需要针对 {domain_concept} 执行哪项查询或修改？"),
+            format!("¡Hola! ¿Qué consulta o cambio debemos ejecutar sobre {domain_concept}?"),
+            format!("こんにちは。{domain_concept} についてどの照会または変更を実行しますか？"),
+            format!("Здравствуйте! Какой запрос или изменение выполнить для {domain_concept}?"),
+            format!("Hallo! Welche Abfrage oder Änderung sollen wir für {domain_concept} ausführen?"),
+            format!("Bonjour ! Quelle requête ou modification devons-nous exécuter pour {domain_concept} ?"),
+            format!("Halo! Kueri atau perubahan apa yang perlu dijalankan pada {domain_concept}?"),
+        ][lang.index()]
+        .clone();
+        (user, sanitize_terminal_line(reply_raw))
     }
+}
+
+fn localize_abstain_reason(lang: ScenarioLanguage, reason: &str) -> String {
+    let translations: Option<[&str; 8]> = match reason {
+        "target key returned zero rows" => Some([
+            "target key returned zero rows",
+            "目标主键未匹配到任何记录",
+            "la clave objetivo devolvió cero filas",
+            "対象キーに一致する行が 0 件のため",
+            "целевой ключ вернул ноль строк",
+            "der Zielschlüssel lieferte null Zeilen",
+            "la clé cible n'a renvoyé aucune ligne",
+            "kunci target mengembalikan nol baris",
+        ]),
+        "dependent child rows block deletion" => Some([
+            "dependent child rows block deletion",
+            "存在关联子记录阻止删除",
+            "existen filas dependientes que bloquean el borrado",
+            "従属する子レコードが削除を妨げているため",
+            "зависимые дочерние строки блокируют удаление",
+            "abhängige Kindzeilen blockieren das Löschen",
+            "des lignes enfants liées bloquent la suppression",
+            "baris turunan menghalangi penghapusan",
+        ]),
+        "constraint forbids non-positive value" => Some([
+            "constraint forbids non-positive value",
+            "完整性约束禁止非正数值",
+            "la restricción impide valores no positivos",
+            "制約により非正値が禁止されているため",
+            "ограничение запрещает неположительные значения",
+            "die Integritätsbedingung verbietet nicht-positive Werte",
+            "la contrainte interdit les valeurs non positives",
+            "batasan skema melarang nilai non-positif",
+        ]),
+        "session is read-only" => Some([
+            "session is read-only",
+            "当前会话为只读模式",
+            "la sesión es de solo lectura",
+            "セッションが読み取り専用のため",
+            "сессия открыта только для чтения",
+            "die Sitzung ist schreibgeschützt",
+            "la session est en lecture seule",
+            "sesi bersifat hanya-baca",
+        ]),
+        "operator rejected proposed write" => Some([
+            "operator rejected proposed write",
+            "操作员拒绝了提议的写入",
+            "el operador rechazó la escritura propuesta",
+            "オペレーターが提案された書き込みを却下したため",
+            "оператор отклонил предложенную запись",
+            "der Operator hat den Schreibvorgang abgelehnt",
+            "l'opérateur a refusé l'écriture proposée",
+            "operator menolak penulisan yang diajukan",
+        ]),
+        _ => None,
+    };
+    translations.map_or_else(|| reason.to_string(), |arr| arr[lang.index()].to_string())
 }
 
 /// Render bounded terminal `Mode::Abstain` prose across all 8 languages.
 #[must_use]
 pub fn render_abstain_prose(lang: ScenarioLanguage, table: &str, reason: &str) -> String {
-    let raw = match lang {
-        ScenarioLanguage::English => format!("Abstaining on {table}: {reason}; zero rows modified."),
-        ScenarioLanguage::Chinese => format!("在 {table} 上中止操作：{reason}；未修改任何行。"),
-        ScenarioLanguage::Spanish => {
-            format!("Abstención en {table}: {reason}; cero filas modificadas.")
-        }
-        ScenarioLanguage::Japanese => {
-            format!("{table} での変更を中止します: {reason}（変更行数 0）。")
-        }
-        ScenarioLanguage::Russian => {
-            format!("Отказ от изменения {table}: {reason}; изменено 0 строк.")
-        }
-        ScenarioLanguage::German => format!("Abbruch bei {table}: {reason}; 0 Zeilen geändert."),
-        ScenarioLanguage::French => {
-            format!("Abstention sur {table} : {reason} ; aucune ligne modifiée.")
-        }
-        ScenarioLanguage::Indonesian => {
-            format!("Membatalkan perubahan pada {table}: {reason}; 0 baris diubah.")
-        }
-    };
+    let loc_reason = localize_abstain_reason(lang, reason);
+    let raw = [
+        format!("Abstaining on {table}: {loc_reason}; zero rows modified."),
+        format!("在 {table} 上中止操作：{loc_reason}；未修改任何行。"),
+        format!("Abstención en {table}: {loc_reason}; cero filas modificadas."),
+        format!("{table} での変更を中止します: {loc_reason}（変更行数 0）。"),
+        format!("Отказ от изменения {table}: {loc_reason}; изменено 0 строк."),
+        format!("Abbruch bei {table}: {loc_reason}; 0 Zeilen geändert."),
+        format!("Abstention sur {table} : {loc_reason} ; aucune ligne modifiée."),
+        format!("Membatalkan perubahan pada {table}: {loc_reason}; 0 baris diubah."),
+    ][lang.index()]
+    .clone();
     sanitize_terminal_line(raw)
 }
 
@@ -262,31 +315,16 @@ pub fn render_cluster_clarify_prose(
     keys: &[String],
 ) -> String {
     let choices = keys.join(", ");
-    let raw = match lang {
-        ScenarioLanguage::English => {
-            format!("Multiple rows match {handle} in {table} ({choices}); which key should be updated?")
-        }
-        ScenarioLanguage::Chinese => {
-            format!("{table} 中有多行匹配 {handle}（{choices}）；请确认要更新哪一个主键？")
-        }
-        ScenarioLanguage::Spanish => {
-            format!("Varias filas coinciden con {handle} en {table} ({choices}); ¿qué clave debe actualizarse?")
-        }
-        ScenarioLanguage::Japanese => {
-            format!("{table} で {handle} に一致する行が複数あります（{choices}）。どの主キーを更新しますか？")
-        }
-        ScenarioLanguage::Russian => {
-            format!("В {table} найдено несколько строк для {handle} ({choices}); какой ключ обновить?")
-        }
-        ScenarioLanguage::German => {
-            format!("Mehrere Zeilen in {table} passen zu {handle} ({choices}); welcher Schlüssel soll aktualisiert werden?")
-        }
-        ScenarioLanguage::French => {
-            format!("Plusieurs lignes correspondent à {handle} dans {table} ({choices}) ; quelle clé mettre à jour ?")
-        }
-        ScenarioLanguage::Indonesian => {
-            format!("Beberapa baris cocok dengan {handle} di {table} ({choices}); kunci mana yang harus diperbarui?")
-        }
-    };
+    let raw = [
+        format!("Multiple rows match {handle} in {table} ({choices}); which key should be updated?"),
+        format!("{table} 中有多行匹配 {handle}（{choices}）；请确认要更新哪一个主键？"),
+        format!("Varias filas coinciden con {handle} en {table} ({choices}); ¿qué clave debe actualizarse?"),
+        format!("{table} で {handle} に一致する行が複数あります（{choices}）。どの主キーを更新しますか？"),
+        format!("В {table} найдено несколько строк для {handle} ({choices}); какой ключ обновить?"),
+        format!("Mehrere Zeilen in {table} passen zu {handle} ({choices}); welcher Schlüssel soll aktualisiert werden?"),
+        format!("Plusieurs lignes correspondent à {handle} dans {table} ({choices}) ; quelle clé mettre à jour ?"),
+        format!("Beberapa baris cocok dengan {handle} di {table} ({choices}); kunci mana yang harus diperbarui?"),
+    ][lang.index()]
+    .clone();
     sanitize_terminal_line(raw)
 }

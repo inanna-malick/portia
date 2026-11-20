@@ -662,5 +662,11 @@ fn sentence_close_supports_ascii_and_fullwidth_terminal_punctuation() {
     for end in [".", "。", "!", "?", "！", "？"] {
         assert!(super::plan::plan_ended_complete_sentence(&format!("核实用户指定的所有数据库记录{end}")));
     }
+    assert!(super::plan::plan_ended_complete_sentence("列出数据库中的所有可用表。"));
+    assert!(super::plan::plan_ended_complete_sentence("检查 'orders' 表。"));
+    assert!(super::plan::plan_ended_complete_sentence("対象テーブルを確認。"));
+    assert!(!super::plan::plan_ended_complete_sentence("列出。"));
+    assert!(!super::plan::plan_ended_complete_sentence("1. 列出。"));
+    assert!(!super::plan::plan_ended_complete_sentence("v1.2."));
     assert!(!super::plan::plan_ended_complete_sentence("核实用户指定的所有数据库记录；"));
 }

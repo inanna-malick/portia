@@ -171,6 +171,28 @@ pub(super) fn find_any_close_tag_outside_literals(
     None
 }
 
+fn has_leaked_json_wire_fragment(payload: &str) -> bool {
+    let compact: String = payload
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .flat_map(char::to_lowercase)
+        .collect();
+    [
+        ",\"status\":\"",
+        "\"status\":\"ok\"}",
+        "\"status\":\"error\"}",
+        "\"status\":\"applied\"}",
+        "\"status\":\"zero_rows_affected\"}",
+        "\"rows\":[",
+        "\"row_count\":",
+        "\"rows_affected\":",
+        "],\"summary\":\"",
+        "\"purpose\":\"schema_probe\"",
+    ]
+    .iter()
+    .any(|frag| compact.contains(frag))
+}
+
 /// Check terminal prose for wire control tags, raw JSON dumps and excessive length.
 pub fn validate_terminal_prose_wire_safety(payload: &str) -> Result<(), crate::CoreProtocolError> {
     let trimmed = payload.trim();
@@ -183,10 +205,39 @@ pub fn validate_terminal_prose_wire_safety(payload: &str) -> Result<(), crate::C
         .any(|tag| payload.contains(tag))
     {
         "terminal prose leaked wire control tags"
+    } else if has_leaked_json_wire_fragment(payload) {
+        "terminal prose leaked trailing JSON wire fragment"
     } else if payload.chars().count() > 4_096 {
         "terminal prose exceeded 4,096-char wire safety cap"
     } else {
         return Ok(());
     };
     Err(crate::CoreProtocolError::BoundaryViolation(violation.into()))
+}
+
+#[cfg(test)]
+mod wire_fragment_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_trailing_json_wire_fragments_while_allowing_normal_prose() {
+        for bad in [
+            "Record 102 updated.,\"status\":\"OK\"}",
+            "Found rows: \"rows\":[{\"id\":1}]",
+            "Completed \"row_count\": 0",
+            "Write \"rows_affected\": 1}",
+        ] {
+            assert!(
+                validate_terminal_prose_wire_safety(bad).is_err(),
+                "expected wire-fragment rejection for {bad:?}"
+            );
+        }
+        for good in [
+            "0 rows modified; value=\"ok\".",
+            "The status is OK and 3 rows matched.",
+            "Line 1.\nLine 2 {inline braces after prose ok}.",
+        ] {
+            validate_terminal_prose_wire_safety(good).unwrap();
+        }
+    }
 }

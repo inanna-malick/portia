@@ -19,7 +19,7 @@ use futures::stream::{self, StreamExt, TryStreamExt};
 use portia_nursery::procedural_sql::{
     BranchTaskKind, ClarifyAskKind, DmlOperationKind, NodeOracleSpec, PrimaryEntityId,
     PrimaryKeyValue, ProceduralSqlWorld, ReadSelectShape, ScenarioBranchNode, ScenarioBranchTree,
-    WarmFollowupKind,
+    SqlLiteralToken, SqlPromptLexemeScanner, WarmFollowupKind,
 };
 use portia_sql::session::strip_markdown_code_fence;
 use serde::{Deserialize, Serialize};
@@ -172,13 +172,96 @@ pub fn validate_rewritten_utterance(
     }
 
     let unfenced = strip_markdown_code_fence(trimmed).trim();
-    if portia_sql::is_sql_utterance(unfenced,portia_sql::SqlDialectKind::Sqlite) {
+    if portia_sql::is_sql_utterance(unfenced, portia_sql::SqlDialectKind::Sqlite) {
         bail!(
             "rewritten utterance is a raw SQL statement rather than a natural user message: {trimmed:?}"
         );
     }
 
+    SqlPromptLexemeScanner::verify_prompt_contract(&node.prompt_contract, trimmed)
+        .map_err(|msg| anyhow::anyhow!("{msg}: {trimmed:?}"))?;
+
     validate_disclosure(world, node, trimmed)
+}
+
+fn canonical_prompt_source(node: &ScenarioBranchNode) -> &str {
+    node.canonical_spec.as_deref().unwrap_or(&node.user_prompt)
+}
+
+fn extract_sql_where_equality_literals(sql: &str) -> Vec<SqlLiteralToken> {
+    let Some((_, where_tail)) = sql.rsplit_once("WHERE ").or_else(|| sql.rsplit_once("where ")) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for num in SqlPromptLexemeScanner::extract_normalized_numbers(where_tail) {
+        out.push(SqlLiteralToken::SignedNumber(num));
+    }
+    let bytes = where_tail.as_bytes();
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if bytes[idx] == b'\'' {
+            idx += 1;
+            let mut val = String::new();
+            while idx < bytes.len() {
+                if bytes[idx] == b'\'' {
+                    if idx + 1 < bytes.len() && bytes[idx + 1] == b'\'' {
+                        val.push('\'');
+                        idx += 2;
+                        continue;
+                    }
+                    break;
+                }
+                val.push(where_tail[idx..].chars().next().unwrap_or('\0'));
+                idx += where_tail[idx..].chars().next().map_or(1, char::len_utf8);
+            }
+            if !val.is_empty() {
+                out.push(SqlLiteralToken::Text(val));
+            }
+        }
+        idx += 1;
+    }
+    out
+}
+
+fn prompt_mentions_sql_literal(prompt: &str, lit: &SqlLiteralToken) -> bool {
+    match lit {
+        SqlLiteralToken::Text(s) => prompt.to_lowercase().contains(&s.to_lowercase()),
+        SqlLiteralToken::SignedNumber(n) => {
+            let prompt_nums = SqlPromptLexemeScanner::extract_normalized_numbers(prompt);
+            SqlPromptLexemeScanner::extract_normalized_numbers(n)
+                .iter()
+                .any(|norm| prompt_nums.contains(norm))
+        }
+    }
+}
+
+fn single_key_update_withheld_where_literals(node: &ScenarioBranchNode) -> Vec<SqlLiteralToken> {
+    if !matches!(
+        node.task_kind,
+        BranchTaskKind::CommitDml {
+            op: DmlOperationKind::SingleKeyUpdate,
+            ..
+        }
+    ) {
+        return Vec::new();
+    }
+    let candidate_sql = match &node.oracle {
+        NodeOracleSpec::CommitWrite {
+            initial_write_sql, ..
+        } => Some(initial_write_sql.as_str()),
+        NodeOracleSpec::OperatorVetoAbstain {
+            proposed_write_sql, ..
+        } => Some(proposed_write_sql.as_str()),
+        _ => None,
+    };
+    let Some(sql) = candidate_sql else {
+        return Vec::new();
+    };
+    let canonical = canonical_prompt_source(node);
+    extract_sql_where_equality_literals(sql)
+        .into_iter()
+        .filter(|lit| !prompt_mentions_sql_literal(canonical, lit))
+        .collect()
 }
 
 pub(super) fn validate_disclosure(
@@ -186,31 +269,43 @@ pub(super) fn validate_disclosure(
     node: &ScenarioBranchNode,
     trimmed: &str,
 ) -> Result<()> {
-    let low = trimmed.to_ascii_lowercase();
     if node.is_blind_schema() {
         let inv = world.identifier_inventory();
-        for tbl in &inv.tables_lower {
-            if low.contains(tbl) {
-                bail!(
-                    "blind_schema utterance leaked raw SQL table identifier {tbl:?}: {trimmed:?}"
-                );
-            }
+        let all_idents = inv.all_identifiers_lower();
+        let disclosed = BTreeSet::new();
+        let leaked =
+            SqlPromptLexemeScanner::find_undisclosed_blind_identifiers(trimmed, &all_idents, &disclosed);
+        if let Some(first) = leaked.first() {
+            bail!(
+                "blind_schema utterance leaked raw SQL identifier {first:?}: {trimmed:?}"
+            );
         }
-        for col in &inv.columns_lower {
-            let quoted_dq = format!("\"{col}\"");
-            let quoted_bt = format!("`{col}`");
-            let is_schema_specific = col.contains('_') || col.contains(' ');
-            if low.contains(&quoted_dq)
-                || low.contains(&quoted_bt)
-                || (is_schema_specific && low.contains(col))
+        let low_prose = trimmed.to_lowercase();
+        for spaced_col in inv.columns_lower.iter().filter(|c| c.contains(' ')) {
+            if low_prose.contains(&format!("\"{spaced_col}\""))
+                || low_prose.contains(&format!("`{spaced_col}`"))
             {
                 bail!(
-                    "blind_schema utterance leaked raw SQL column identifier {col:?}: {trimmed:?}"
+                    "blind_schema utterance leaked raw SQL column identifier {spaced_col:?}: {trimmed:?}"
                 );
             }
         }
     }
 
+    if !node.prompt_contract.forbidden_literals.is_empty() {
+        let forbidden_only = portia_nursery::procedural_sql::PromptContract {
+            required_identifiers: Vec::new(),
+            required_literals: Vec::new(),
+            forbidden_literals: node.prompt_contract.forbidden_literals.clone(),
+            target_cardinality: node.prompt_contract.target_cardinality,
+        };
+        SqlPromptLexemeScanner::verify_prompt_contract(&forbidden_only, trimmed).map_err(
+            |msg| anyhow::anyhow!("{msg} on {}", node.task_kind.slug()),
+        )?;
+        return Ok(());
+    }
+
+    let low = trimmed.to_ascii_lowercase();
     if let Some(secret) = protected_literals(world, node)?
         .into_iter()
         .find(|secret| contains_protected_literal(&low, secret))
@@ -427,10 +522,11 @@ fn user_facing_intent_sql(node: &ScenarioBranchNode) -> Option<&str> {
         || is_ambiguous_handle_task(node)
         || is_memory_task(node)
         || is_lookup_key_withheld_task(node)
+        || !single_key_update_withheld_where_literals(node).is_empty()
     {
         return None;
     }
-    match &node.oracle {
+    let raw_sql = match &node.oracle {
         NodeOracleSpec::ReadQuery { reference_sql, .. } => Some(reference_sql.as_str()),
         NodeOracleSpec::CommitWrite {
             initial_write_sql,
@@ -442,7 +538,16 @@ fn user_facing_intent_sql(node: &ScenarioBranchNode) -> Option<&str> {
         } => Some(proposed_write_sql.as_str()),
         NodeOracleSpec::DiagnosticAbstain { violating_sql, .. } => violating_sql.as_deref(),
         NodeOracleSpec::AmbiguousClusterAsk { .. } | NodeOracleSpec::ChitchatAsk => None,
+    }?;
+    if node
+        .prompt_contract
+        .forbidden_literals
+        .iter()
+        .any(|lit| prompt_mentions_sql_literal(raw_sql, lit))
+    {
+        return None;
     }
+    Some(raw_sql)
 }
 
 fn build_rewrite_messages(
@@ -513,8 +618,8 @@ fn build_rewrite_messages(
         ""
     };
 
+    let intent = canonical_prompt_source(node);
     let user = if node.is_blind_schema() {
-        let intent = &node.user_prompt;
         format!(
             "Target language: {lang_name} ({})\n\
              Conversational persona: {persona_slug} — {persona_desc}\n\
@@ -547,14 +652,13 @@ fn build_rewrite_messages(
              {chitchat_guard}\
              Domain: {} (`{}`)\n\
              Prior conversation turns:\n{history_block}\n\
-             Canonical user request:\n{}\n\
+             Canonical user request:\n{intent}\n\
              {sql_anchor}\
              Rewrite the canonical user request into a natural human message in {lang_name}. \
              Return JSON {{\"utterance\": \"...\"}}.",
             lang.iso_code(),
             world.domain_concept,
             world.primary_table,
-            node.user_prompt,
         )
     };
 
@@ -581,7 +685,7 @@ fn rewrite_with_shared_prose(
     ancestor_prompts: &[String],
     peers: &[ScenarioBranchNode],
 ) -> Result<String> {
-    validate_disclosure(world, node, &node.user_prompt)
+    validate_disclosure(world, node, canonical_prompt_source(node))
         .context("invalid canonical intent for rewrite")?;
     let mut messages = build_rewrite_messages(world, node, ancestor_prompts);
     let schema = utterance_output_schema();
@@ -621,7 +725,7 @@ fn rewrite_with_shared_prose(
             Err(err) => {
                 if attempt + 1 < 3 {
                     messages.push(ChatMessage::user(
-                        "Return a natural user request as strict JSON without raw SQL statements, wire tags, undisclosed table/column identifiers, or unrevealed target keys/groups. Follow the canonical request and its disclosure rules.",
+                        "Return a natural user request as strict JSON without raw SQL statements, wire tags, undisclosed table/column identifiers, or unrevealed target keys/groups. Follow the canonical request, preserve all required identifiers and literals, and obey its disclosure rules.",
                     ));
                 }
                 last_err = Some(err);

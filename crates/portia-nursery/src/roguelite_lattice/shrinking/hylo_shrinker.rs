@@ -25,8 +25,7 @@ impl StressCase {
         }
         stress = stress
             .with_deprecated_decoy_columns(0)
-            .with_fk_chain_depth(1)
-            .with_chitchat_carry_distance(0);
+            .with_fk_chain_depth(1);
         Self {
             stress,
             modifiers: BTreeSet::new(),
@@ -62,16 +61,6 @@ impl StressCase {
                 stress: self
                     .stress
                     .with_fk_chain_depth(self.stress.fk_chain_depth + 1),
-                modifiers: self.modifiers.clone(),
-            });
-        }
-        if self.stress.chitchat_carry_distance < upper.stress.chitchat_carry_distance
-            && self.stress.chitchat_carry_distance < self.stress.max_chitchat_carry_distance()
-        {
-            covers.push(Self {
-                stress: self
-                    .stress
-                    .with_chitchat_carry_distance(self.stress.chitchat_carry_distance + 1),
                 modifiers: self.modifiers.clone(),
             });
         }
@@ -112,14 +101,6 @@ impl StressCase {
                 modifiers: self.modifiers.clone(),
             });
         }
-        if minimum.stress.chitchat_carry_distance > 0 {
-            raw_caps.push(Self {
-                stress: self
-                    .stress
-                    .with_chitchat_carry_distance(minimum.stress.chitchat_carry_distance - 1),
-                modifiers: self.modifiers.clone(),
-            });
-        }
         for card in &minimum.modifiers {
             let mut cap = self.clone();
             cap.modifiers.remove(card);
@@ -153,8 +134,7 @@ pub struct MinimalFailure {
 }
 
 /// Return all Pareto-minimal failures below the supplied upper bound across primary dimensions,
-/// clamped sub-axes (`deprecated_decoy_columns`, `fk_chain_depth`, `chitchat_carry_distance`),
-/// and `ModifierCard` subsets. The oracle must be deterministic.
+/// clamped sub-axes (`deprecated_decoy_columns`, `fk_chain_depth`), and `ModifierCard` subsets.
 pub fn shrink_failure_antichain(
     upper: StressCase,
     order: FailureOrder,
@@ -261,19 +241,6 @@ fn minimize_monotone(
             original.fk_chain_depth,
             |v| StressCase {
                 stress: original.with_fk_chain_depth(v),
-                modifiers: modifiers.clone(),
-            },
-            fails,
-        );
-    }
-    {
-        let original = point.stress;
-        let modifiers = point.modifiers.clone();
-        point = binary_search_min(
-            0,
-            original.chitchat_carry_distance,
-            |v| StressCase {
-                stress: original.with_chitchat_carry_distance(v),
                 modifiers: modifiers.clone(),
             },
             fails,

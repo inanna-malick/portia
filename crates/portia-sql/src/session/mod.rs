@@ -18,8 +18,9 @@ pub use crate::table_name::{IdentifierCaseSemantics, TableName};
 
 pub use ask_protocol::{
     extract_ask_interaction_mode, extract_clarification_from_ask_observation,
-    format_ask_payload_for_display, parse_ask_user_reply, parse_clarification_reply,
-    AskInteractionMode, AskUserReply, CoroutineStepEffect, WriteConfirmReply, WriteConfirmState,
+    format_abstain_payload_for_display, format_ask_payload_for_display, parse_ask_user_reply,
+    parse_clarification_reply, AskInteractionMode, AskUserReply, CoroutineStepEffect,
+    WriteConfirmReply, WriteConfirmState,
 };
 pub use observation::{
     format_live_schema_summary, format_observation_wire_chunk, strip_markdown_code_fence,

@@ -85,10 +85,11 @@ fn epistemic_cartridge_is_total_over_every_probe_write_confirm_and_readonly_comb
 
                                     let empty_cat = discovery == 3;
                                     let has_probed = discovery == 2;
-                                    let post_commit_clean = has_committed_write
-                                        && pending_write == PendingWriteObligation::None
-                                        && !write_confirm.is_vetoed();
-                                    let expected_abstain = !post_commit_clean
+                                    let committed_on_probed = has_committed_write && has_probed;
+                                    let post_commit_sealed = committed_on_probed
+                                        && (write_confirm.is_vetoed()
+                                            || pending_write == PendingWriteObligation::None);
+                                    let expected_abstain = !post_commit_sealed
                                         && (write_confirm.is_vetoed()
                                             || read_only
                                             || empty_cat
@@ -120,11 +121,16 @@ fn epistemic_cartridge_is_total_over_every_probe_write_confirm_and_readonly_comb
                                         expected_write,
                                         "Write mismatch: {context}"
                                     );
-                                    let expected_result = !write_confirm.is_vetoed()
-                                        && pending_write == PendingWriteObligation::None
-                                        && (empty_cat
-                                            || (has_probed
-                                                && task_phase == DiscoveryPhase::DataObserved));
+                                    let expected_result = if write_confirm.is_vetoed() {
+                                        committed_on_probed
+                                            && !unverified_committed_write
+                                            && task_phase == DiscoveryPhase::DataObserved
+                                    } else {
+                                        pending_write == PendingWriteObligation::None
+                                            && (empty_cat
+                                                || (has_probed
+                                                    && task_phase == DiscoveryPhase::DataObserved))
+                                    };
                                     assert_eq!(
                                         modes.contains(&Mode::Result),
                                         expected_result,
@@ -176,10 +182,17 @@ fn epistemic_cartridge_is_total_over_every_probe_write_confirm_and_readonly_comb
                                             !modes.contains(&Mode::Write),
                                             "Write after Veto: {context}"
                                         );
-                                        assert!(
-                                            !modes.contains(&Mode::Result),
-                                            "Result after Veto: {context}"
-                                        );
+                                        if !committed_on_probed {
+                                            assert!(
+                                                !modes.contains(&Mode::Result),
+                                                "Result after Veto without prior commit: {context}"
+                                            );
+                                        } else {
+                                            assert!(
+                                                !modes.contains(&Mode::Abstain),
+                                                "Abstain after partial-commit Veto: {context}"
+                                            );
+                                        }
                                     }
                                     if read_only {
                                         assert!(
@@ -585,4 +598,131 @@ fn epoch_exact_repeat_read_unread_table_scoping_and_r8c_safe_rollback_seal() {
         !driver.legal_modes().unwrap().as_slice().contains(&Mode::Read),
         "0-row Write with unchanged db_version must not clear unchanged_repeat_read_at_version"
     );
+}
+
+#[test]
+fn fk_neighbor_insert_rollback_seals_abstain_and_partial_commit_veto_keeps_result_legal() {
+    use crate::session::{format_observation_wire_chunk, EpisodeObservation};
+    use crate::{DbTarget, LiveSqlSessionDriver, SqlxMultiDbBackend};
+    use portia_core::SessionInterruptReply;
+
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let db =
+        SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(tmp.path().to_path_buf()), false)
+            .unwrap();
+    db.execute_raw_setup(
+        "PRAGMA foreign_keys = ON;
+         CREATE TABLE orders (order_id INTEGER PRIMARY KEY, slug TEXT NOT NULL UNIQUE);
+         CREATE TABLE line_items (
+             item_id INTEGER PRIMARY KEY,
+             order_id INTEGER NOT NULL REFERENCES orders(order_id),
+             qty INTEGER NOT NULL
+         );
+         CREATE TABLE notes (note_id INTEGER PRIMARY KEY, body TEXT NOT NULL);
+         CREATE TRIGGER trg_orders_note AFTER INSERT ON orders
+         BEGIN INSERT INTO notes VALUES (NEW.order_id, 'created'); END;
+         CREATE VIEW v_order_slugs AS SELECT order_id, slug FROM orders;
+         INSERT INTO orders VALUES (10, 'ORD-10');
+         INSERT INTO notes VALUES (1, 'seed');",
+    )
+    .unwrap();
+
+    let mut driver = LiveSqlSessionDriver::open(tmp.path(), 5).unwrap();
+    assert!(driver.execute_turn(Mode::Probe, "SHOW TABLES;", |_| unreachable!()).ok);
+    let desc_orders = driver.execute_turn(Mode::Probe, "DESCRIBE orders;", |_| unreachable!());
+    assert!(desc_orders.ok);
+    let wire_str = format_observation_wire_chunk(&desc_orders).unwrap();
+    let probe_json: serde_json::Value = serde_json::from_str(
+        wire_str
+            .split("<tool_response>\n")
+            .nth(1)
+            .unwrap()
+            .split("\n</tool_response>")
+            .next()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(probe_json["referenced_by"][0]["child_table"], "line_items");
+    assert_eq!(
+        probe_json["unique_constraints"],
+        serde_json::json!([["slug"]])
+    );
+    assert!(probe_json["triggers"][0]
+        .as_str()
+        .unwrap()
+        .contains("trg_orders_note"));
+
+    let desc_view = driver.execute_turn(Mode::Probe, "DESCRIBE v_order_slugs;", |_| unreachable!());
+    let view_wire = format_observation_wire_chunk(&desc_view).unwrap();
+    let view_json: serde_json::Value = serde_json::from_str(
+        view_wire
+            .split("<tool_response>\n")
+            .nth(1)
+            .unwrap()
+            .split("\n</tool_response>")
+            .next()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(view_json["view_definition"]
+        .as_str()
+        .unwrap()
+        .contains("SELECT order_id, slug FROM orders"));
+
+    // 1. Read `orders`, then trigger a UNIQUE rollback on `INSERT INTO orders` while `line_items`
+    //    (incoming FK neighbor) is still unprobed: BOTH `Write` and `Abstain` seal so the agent
+    //    probes `line_items` instead of escaping into warm `Abstain`.
+    assert!(driver
+        .execute_turn(Mode::Read, "SELECT order_id, slug FROM orders;", |_| unreachable!())
+        .ok);
+    let dup_ins = driver.execute_turn(
+        Mode::Write,
+        "INSERT INTO orders (order_id, slug) VALUES (10, 'ORD-10');",
+        |_| Ok(SessionInterruptReply::ApproveWrite),
+    );
+    assert!(!dup_ins.ok);
+    let post_dup_modes = driver.legal_modes().unwrap();
+    assert!(!post_dup_modes.as_slice().contains(&Mode::Write));
+    assert!(!post_dup_modes.as_slice().contains(&Mode::Abstain));
+    assert!(post_dup_modes.as_slice().contains(&Mode::Probe));
+
+    // Probing `line_items` clears the rollback seal; unrelated `notes` remains unprobed!
+    assert!(driver.execute_turn(Mode::Probe, "DESCRIBE line_items;", |_| unreachable!()).ok);
+    assert!(driver.legal_modes().unwrap().as_slice().contains(&Mode::Write));
+
+    // 2. Partial-commit + OperatorVetoed: commit Write #1, verify via Read, then Veto Write #2.
+    let w1 = driver.execute_turn(
+        Mode::Write,
+        "INSERT INTO line_items (item_id, order_id, qty) VALUES (1, 10, 3);",
+        |_| Ok(SessionInterruptReply::ApproveWrite),
+    );
+    assert!(w1.ok && w1.rows_affected == 1);
+    assert!(driver
+        .execute_turn(
+            Mode::Read,
+            "SELECT item_id, qty FROM line_items WHERE item_id = 1;",
+            |_| unreachable!()
+        )
+        .ok);
+    let w2_veto = driver.execute_turn(
+        Mode::Write,
+        "DELETE FROM line_items WHERE item_id = 1;",
+        |_| Ok(SessionInterruptReply::VetoWrite),
+    );
+    assert!(w2_veto.ok && w2_veto.has_ask_reply());
+    let veto_modes = driver.legal_modes().unwrap();
+    assert!(
+        !veto_modes.as_slice().contains(&Mode::Abstain),
+        "Abstain must be sealed when Write #1 already committed"
+    );
+    assert!(
+        veto_modes.as_slice().contains(&Mode::Result),
+        "Result must remain legal after Write #1 committed and verified despite Write #2 Veto"
+    );
+    let res_obs = driver.execute_turn(
+        Mode::Result,
+        r#"{"rows":[{"item_id":1,"qty":3}],"summary":"Inserted item 1; operator vetoed follow-up delete."}"#,
+        |_| unreachable!(),
+    );
+    assert!(res_obs.ok, "partial-commit Result failed: {:?}", res_obs.error);
 }

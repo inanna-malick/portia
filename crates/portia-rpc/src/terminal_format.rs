@@ -9,7 +9,8 @@
 use portia_core::Mode;
 use portia_runtime::SessionEvent;
 use portia_sql::{
-    format_ask_payload_for_display, AskInteractionMode, AskUserReply, DriverObservation,
+    format_abstain_payload_for_display, format_ask_payload_for_display, AskInteractionMode,
+    AskUserReply, DriverObservation,
 };
 use std::path::PathBuf;
 
@@ -256,7 +257,8 @@ pub fn format_human_readable_session_events(events: &[SessionEvent<DriverObserva
             }
             Mode::Abstain => {
                 lines.push("╰─ [OODA: ABSTAIN -> to_user] Refusal:".to_string());
-                for pl_line in clean_payload.lines() {
+                let disp = sanitize_terminal_text(&format_abstain_payload_for_display(&clean_payload));
+                for pl_line in disp.lines() {
                     lines.push(format!("     {pl_line}"));
                 }
             }
@@ -345,5 +347,39 @@ fn format_observation_lines(lines: &mut Vec<String>, obs: &DriverObservation) {
         }
     } else if matches!(obs.mode, Mode::Probe | Mode::Read) {
         lines.push("├─ [OODA: OBSERVE <- DB] 0 rows".to_string());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use portia_core::domain::WriteConfirmState;
+    use portia_core::relay::TypedTurnAction;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn format_human_readable_session_events_unwraps_abstain_json_reason_and_strips_ansi() {
+        let obs = DriverObservation::ok_terminal(
+            "ev-abs",
+            Mode::Abstain,
+            1,
+            BTreeMap::new(),
+            None,
+            WriteConfirmState::Ready,
+        );
+        let reason = r#"{"reason": "Blocked by \u001b[31mFK constraint\u001b[0m on child rows."}"#;
+        let ev = SessionEvent {
+            mode: Mode::Abstain,
+            route: Mode::Abstain.route_tag(),
+            plan: "Refuse blocked delete.".to_string(),
+            payload: reason.to_string(),
+            action: TypedTurnAction::parse_for_mode(Mode::Abstain, reason).unwrap(),
+            observation: obs,
+            ask_widget: None,
+        };
+        let rendered = format_human_readable_session_events(&[ev]);
+        assert!(rendered.contains("Blocked by FK constraint on child rows."));
+        assert!(!rendered.contains(r#"{"reason""#));
+        assert!(!rendered.contains('\x1b'));
     }
 }

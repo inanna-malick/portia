@@ -10,14 +10,14 @@ pub mod act_eval;
 pub mod act_worlds;
 pub mod acts;
 pub mod archetypes;
+mod floor_forest;
 pub mod modifiers;
+pub mod turn_hazards;
 
 pub use act_eval::{
-    arb_act_eval_tree, arb_act_eval_tree_on_world,
-    arb_encounter_forest_for_world, arb_encounter_rose_tree, arb_encounter_session,
-    arb_eval_encounter, arb_eval_language,
-    arb_session_envelope,
-    EncounterSessionSpec, EvalEncounterSpec,
+    arb_act_eval_tree, arb_act_eval_tree_on_world, arb_encounter_forest_for_world,
+    arb_encounter_rose_tree, arb_encounter_session, arb_eval_encounter, arb_eval_language,
+    arb_session_envelope, EncounterSessionSpec, EvalEncounterSpec,
 };
 pub use act_worlds::{
     arb_world_spec_for_act, arb_world_spec_for_band, eval_archetype_base_offsets,
@@ -31,10 +31,11 @@ pub use archetypes::{
 };
 pub use modifiers::{
     arb_actor_traits_for_session, arb_floor_relics_for_act, arb_floor_relics_for_topology,
-    arb_persona_card, arb_turn_hazards, roll_actor_traits, roll_turn_hazards, ActorChannelCard,
+    arb_persona_card, arb_persona_card_for_language, roll_actor_traits, ActorChannelCard,
     DiagnosticReadStyle, FloorRelic, ModifierCard, PersonaCard, SchemaVisibility,
-    SessionAccessMode, SessionEnvelope, TurnHazardCard, TurnHazardContext, UserActorProfile,
+    SessionAccessMode, SessionEnvelope, UserActorProfile,
 };
+pub use turn_hazards::{arb_turn_hazards, roll_turn_hazards, TurnHazardCard, TurnHazardContext};
 
 /// Build a deterministic `ChaCha` [`TestRunner`] from a 64-bit seed so CLI benchmark sweeps and
 /// `proptest!` property suites execute the exact same [`Strategy`] combinators.

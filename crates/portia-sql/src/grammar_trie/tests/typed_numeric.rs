@@ -713,3 +713,128 @@ fn select_scoping_word_boundaries_dml_aggregates_and_required_text_pk() {
     };
     verify_suite_on_synthetic_and_qwen35(&write_suite);
 }
+
+#[test]
+fn using_pair_scoping_ungrouped_agg_ban_kleene_bounds_and_postgres_boolean_hold() {
+    let three_tables = vec![
+        TableSchema::new(
+            "accounts",
+            vec![
+                col_pk("acct_id", "INTEGER"),
+                col_nn("label", "TEXT"),
+                col_nn("active", "BOOLEAN"),
+            ],
+        ),
+        TableSchema::new(
+            "events",
+            vec![
+                col_pk("evt_id", "INTEGER"),
+                col_nn("acct_id", "INTEGER"),
+                col_nn("delta", "INTEGER"),
+            ],
+        ),
+        TableSchema::new(
+            "unrelated_notes",
+            vec![col_pk("note_id", "INTEGER"), col_nn("body", "TEXT")],
+        ),
+    ];
+
+    let sqlite_read_suite = GrammarAuditSuite {
+        name: "room3_three_table_using_agg_and_bounds_sqlite".into(),
+        grammar: GrammarUnderTest::Lark(extract_lark(compile_portable_lark_grammar_for_schemas(
+            &three_tables,
+            Mode::Read,
+        ))),
+        must_accept: vec![
+            // 2-of-3 table USING on shared column `acct_id` (both with and without projecting `acct_id`):
+            "SELECT acct_id, label, delta FROM accounts JOIN events USING (acct_id);".into(),
+            "SELECT accounts.label, SUM(events.delta) FROM accounts JOIN events USING (acct_id) GROUP BY accounts.label;".into(),
+            "SELECT COUNT(*), COUNT(acct_id), COALESCE(SUM(delta), 0.0) AS sum_d FROM accounts JOIN events USING (acct_id);".into(),
+            // Ungrouped aggregate wrappers:
+            "SELECT COALESCE(SUM(delta), 0), ROUND(100.0 * SUM(delta) / NULLIF(COUNT(*), 0), 2) AS pct FROM events WHERE delta > 0;".into(),
+            "SELECT label, COUNT(*) FROM accounts GROUP BY label;".into(),
+            // SQLite still allows numeric boolean comparison:
+            "SELECT label FROM accounts WHERE active = 1;".into(),
+        ],
+        must_reject: vec![
+            // Arbitrary unshared USING columns rejected across 2-table and 3-table joins:
+            "SELECT accounts.label FROM accounts JOIN events USING (label);".into(),
+            "SELECT accounts.label FROM accounts JOIN unrelated_notes USING (acct_id);".into(),
+            "SELECT accounts.label FROM accounts JOIN unrelated_notes USING (note_id);".into(),
+            // Mixing bare columns with aggregates without GROUP BY rejected:
+            "SELECT label, COUNT(*) FROM accounts;".into(),
+            "SELECT COUNT(*), label FROM accounts;".into(),
+            "SELECT COALESCE(label, 'x'), SUM(acct_id) FROM accounts;".into(),
+            "SELECT acct_id, SUM(delta) FROM accounts JOIN events USING (acct_id);".into(),
+            "SELECT label FROM accounts WHERE acct_id IN (SELECT acct_id, COUNT(*) FROM events);".into(),
+            // Runaway Kleene AND (>6 ANDs) and projection (>16 columns) loops rejected:
+            "SELECT label FROM accounts WHERE acct_id = 1 AND acct_id = 2 AND acct_id = 3 AND acct_id = 4 AND acct_id = 5 AND acct_id = 6 AND acct_id = 7 AND acct_id = 8;".into(),
+            "SELECT label, label, label, label, label, label, label, label, label, label, label, label, label, label, label, label, label, label FROM accounts;".into(),
+        ],
+        max_step_micros_budget: 250_000,
+    };
+    verify_suite_on_synthetic_and_qwen35(&sqlite_read_suite);
+
+    let pg_read_suite = GrammarAuditSuite {
+        name: "room3_postgres_boolean_read".into(),
+        grammar: GrammarUnderTest::Lark(extract_lark(
+            compile_portable_lark_grammar_for_schemas_for_dialect(
+                &three_tables,
+                Mode::Read,
+                SqlDialectKind::Postgres,
+            ),
+        )),
+        must_accept: vec![
+            "SELECT label, active FROM accounts WHERE active = TRUE AND active IS NOT FALSE;".into(),
+            "SELECT label FROM accounts WHERE TRUE = active OR NOT active;".into(),
+            "SELECT active, COUNT(active) FROM accounts GROUP BY active ORDER BY active ASC;".into(),
+            "SELECT label FROM accounts WHERE active IN (TRUE, FALSE);".into(),
+            "SELECT label FROM accounts WHERE EXISTS (SELECT 1 FROM accounts WHERE accounts.active = TRUE);".into(),
+        ],
+        must_reject: vec![
+            "SELECT label FROM accounts WHERE active = 1;".into(),
+            "SELECT label FROM accounts WHERE active = 0;".into(),
+            "SELECT label FROM accounts WHERE 1 = active;".into(),
+            "SELECT label FROM accounts WHERE accounts.active = 1;".into(),
+            "SELECT label FROM accounts WHERE active > 0;".into(),
+            "SELECT active + 1 FROM accounts;".into(),
+            "SELECT SUM(active) FROM accounts;".into(),
+            "SELECT label FROM accounts WHERE EXISTS (SELECT 1 FROM accounts WHERE accounts.active = 1);".into(),
+        ],
+        max_step_micros_budget: 250_000,
+    };
+    GrammarVerifier::new(synthetic_sql_tokenizer(), pg_read_suite.grammar.clone())
+        .unwrap()
+        .verify_batch_suite(&pg_read_suite)
+        .unwrap();
+
+    let pg_write_suite = GrammarAuditSuite {
+        name: "room3_postgres_boolean_write".into(),
+        grammar: GrammarUnderTest::Lark(extract_lark(
+            compile_portable_lark_grammar_for_schemas_for_dialect(
+                &three_tables[..1],
+                Mode::Write,
+                SqlDialectKind::Postgres,
+            ),
+        )),
+        must_accept: vec![
+            "UPDATE accounts SET active = FALSE WHERE acct_id = 1;".into(),
+            "UPDATE accounts SET active = NOT active, label = 'x' WHERE active = TRUE;".into(),
+            "INSERT INTO accounts VALUES (1, 'ok', TRUE);".into(),
+            "DELETE FROM accounts WHERE active IS FALSE;".into(),
+        ],
+        must_reject: vec![
+            "UPDATE accounts SET active = 1 WHERE acct_id = 1;".into(),
+            "UPDATE accounts SET active = 'true' WHERE acct_id = 1;".into(),
+            "UPDATE accounts SET acct_id = active WHERE acct_id = 1;".into(),
+            "UPDATE accounts SET label = 'x' WHERE active = 1;".into(),
+            "INSERT INTO accounts VALUES (1, 'ok', 1);".into(),
+            "DELETE FROM accounts WHERE active = 0;".into(),
+        ],
+        max_step_micros_budget: 250_000,
+    };
+    GrammarVerifier::new(synthetic_sql_tokenizer(), pg_write_suite.grammar.clone())
+        .unwrap()
+        .verify_batch_suite(&pg_write_suite)
+        .unwrap();
+}

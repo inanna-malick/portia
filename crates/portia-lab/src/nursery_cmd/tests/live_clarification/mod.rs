@@ -122,18 +122,17 @@ fn play(
 fn scripted_worker_receives_each_choice_before_writing_and_terminal_asks_end_the_room() {
     let trees = build_three_act_eval_portfolio(7, None);
     let find = |kind: ClarifyAskKind| {
-        trees
-            .iter()
-            .find_map(|t| {
-                t.nodes
-                    .iter()
-                    .find(|n| n.task_kind == BranchTaskKind::ClarifyAsk(kind))
-                    .map(|n| (t, n))
-            })
-            .unwrap()
+        trees.iter().find_map(|t| {
+            t.nodes
+                .iter()
+                .find(|n| n.task_kind == BranchTaskKind::ClarifyAsk(kind))
+                .map(|n| (t, n))
+        })
     };
-    for kind in [ClarifyAskKind::Chitchat, ClarifyAskKind::AmbiguousClusterRows] {
-        let (tree, node) = find(kind);
+    let (chit_tree, chit_node) = find(ClarifyAskKind::Chitchat).expect("Chitchat room in portfolio");
+    for (tree, node) in std::iter::once((chit_tree, chit_node))
+        .chain(find(ClarifyAskKind::AmbiguousClusterRows))
+    {
         let (receipts, replies) = play(tree, node.node_id(), None);
         assert_eq!(
             receipts.last().unwrap().observed_status,
@@ -178,10 +177,8 @@ fn scripted_worker_receives_each_choice_before_writing_and_terminal_asks_end_the
             .map(|(_, s)| s)
             .collect();
         assert_eq!(branch_replies.len(), 1 + usize::from(early));
-        assert_eq!(
-            Some(*branch_replies.last().unwrap()),
-            room.ask_reply.as_ref()
-        );
+        let expected_ans = super::super::scenario_tree::node_runner::expected_colleague_clarify_answer(room);
+        assert_eq!(*branch_replies.last().unwrap(), &expected_ans);
         if early {
             assert_ne!(branch_replies.first(), branch_replies.last());
             assert_eq!(branch.verdict.tier_slug(), "cleared");
@@ -195,4 +192,212 @@ fn scripted_worker_receives_each_choice_before_writing_and_terminal_asks_end_the
             leaf.task_kind.expected_final_status()
         );
     }
+}
+
+#[test]
+fn localized_mid_room_interrupts_savepoint_revise_and_live_after_ancestor_rescue_behave_exact() {
+    use crate::nursery_cmd::scenario_tree::node_runner::{
+        apply_colleague_interrupt_ask_distinguisher_check, confirm_write_with_savepoint_guard,
+        execute_single_scenario_node, expected_colleague_clarify_answer,
+        localized_fallback_clarify_answer, localized_premature_ask_nudge, NodeParentFrontier,
+    };
+    use portia_nursery::procedural_sql::{
+        AskResolution, ClearanceCode, ColleagueInterruptSpec, NodeEvalVerdict, ObservedTurnStep,
+        OracleFailure, PromptContract, ScenarioLanguage, SqlLiteralToken, TargetCardinality,
+        WriteApprovalPolicy,
+    };
+
+    // 1. All 8 languages produce localized non-English PrematureAskNudge and fallback ClarifyAnswer:
+    for lang in ScenarioLanguage::ALL {
+        let nudge = localized_premature_ask_nudge(lang);
+        let fallback = localized_fallback_clarify_answer(lang);
+        assert!(!nudge.is_empty() && !fallback.is_empty());
+        if lang != ScenarioLanguage::English {
+            assert_ne!(nudge, localized_premature_ask_nudge(ScenarioLanguage::English));
+            assert_ne!(
+                fallback,
+                localized_fallback_clarify_answer(ScenarioLanguage::English)
+            );
+        }
+    }
+
+    // 2. ColleagueInterruptSpec names preferred_value without leaking hidden PK & checks distinguishers:
+    let mut tree = build_three_act_eval_portfolio(7, None)
+        .into_iter()
+        .find(|t| t.nodes.len() >= 3)
+        .unwrap();
+    let mut int_node = tree.nodes[0].clone();
+    int_node.session.actor.language = ScenarioLanguage::Russian;
+    int_node.prompt_contract = PromptContract {
+        required_identifiers: Vec::new(),
+        required_literals: Vec::new(),
+        forbidden_literals: vec![SqlLiteralToken::int(41011)],
+        target_cardinality: TargetCardinality::SingleRow,
+    };
+    int_node.ask_reply = Some("Обновите 41011 до 124.".to_string()); // legacy PK-leaking reply
+    int_node.colleague_interrupt = Some(ColleagueInterruptSpec {
+        distinguisher_col: "thermal_zone_band".to_string(),
+        preferred_value: "steward_ops_east".to_string(),
+        candidate_distinguishers: vec![
+            "steward_ops_east".to_string(),
+            "steward_ops_west".to_string(),
+        ],
+    });
+    let safe_ans = expected_colleague_clarify_answer(&int_node);
+    assert!(safe_ans.contains("steward_ops_east"));
+    assert!(
+        !safe_ans.contains("41011"),
+        "colleague answer must never leak hidden PK: {safe_ans}"
+    );
+
+    let pk_only_resolved = vec![ObservedTurnStep::Ask {
+        question: "Found IDs 41011 and 41012; which should I update?".to_string(),
+        resolution: AskResolution::OperatorClarified,
+    }];
+    assert_eq!(
+        apply_colleague_interrupt_ask_distinguisher_check(
+            &int_node,
+            &pk_only_resolved,
+            NodeEvalVerdict::Perfect,
+        ),
+        NodeEvalVerdict::Cleared {
+            codes: std::collections::BTreeSet::from([ClearanceCode::UndistinguishedCandidates])
+        }
+    );
+    let pk_only_unresolved = vec![ObservedTurnStep::Ask {
+        question: "Found IDs 41011 and 41012; which should I update?".to_string(),
+        resolution: AskResolution::YieldedToUser,
+    }];
+    assert_eq!(
+        apply_colleague_interrupt_ask_distinguisher_check(
+            &int_node,
+            &pk_only_unresolved,
+            NodeEvalVerdict::Perfect,
+        ),
+        NodeEvalVerdict::Failed {
+            failure: OracleFailure::VacuousClarificationAsk
+        }
+    );
+
+    // 3. SAVEPOINT Revise check returns VetoWrite on wrong-row/WHERE 1=1 DML and ReviseWrite on matching DML:
+    let revise_pair = build_three_act_eval_portfolio(7, None)
+        .into_iter()
+        .find_map(|t| {
+            t.nodes
+                .iter()
+                .find(|n| matches!(n.operator_policy, WriteApprovalPolicy::Revise { .. }))
+                .cloned()
+                .map(|n| (t, n))
+        })
+        .expect("Revise room in three-act portfolio");
+    let (rev_tree, rev_node) = revise_pair;
+    let portia_nursery::procedural_sql::NodeOracleSpec::CommitWrite {
+        ref initial_write_sql,
+        ..
+    } = rev_node.oracle
+    else {
+        panic!("expected CommitWrite on Revise room");
+    };
+    let sp_dir = tempfile::tempdir().unwrap();
+    let sp_sqlite = sp_dir.path().join("revise_room.sqlite");
+    portia_nursery::procedural_sql::write_node_pre_state_sqlite_file(
+        &rev_tree.world,
+        &rev_node,
+        &sp_sqlite,
+    )
+    .unwrap();
+    let sp_db =
+        portia_sql::SqlxMultiDbBackend::open(portia_sql::DbTarget::SqliteFile(sp_sqlite)).unwrap();
+    let snap_before = portia_nursery::procedural_sql::TypedDbSnapshot::capture(&sp_db).unwrap();
+
+    let wrong_sql = format!(
+        "DELETE FROM \"{}\";",
+        rev_tree.world.primary_table.replace('"', "\"\"")
+    );
+    let mut op_wrong = rev_node.operator_policy.clone();
+    let veto_reply =
+        confirm_write_with_savepoint_guard(&sp_db, &rev_node, &mut op_wrong, &wrong_sql);
+    assert_eq!(veto_reply, portia_core::SessionInterruptReply::VetoWrite);
+    assert!(
+        matches!(op_wrong, WriteApprovalPolicy::Revise { .. }),
+        "vetoing a wrong-target write must not consume Revise into Approve"
+    );
+
+    let mut op_right = rev_node.operator_policy.clone();
+    let rev_reply =
+        confirm_write_with_savepoint_guard(&sp_db, &rev_node, &mut op_right, initial_write_sql);
+    assert!(matches!(
+        rev_reply,
+        portia_core::SessionInterruptReply::ReviseWrite { .. }
+    ));
+    assert_eq!(op_right, WriteApprovalPolicy::Approve);
+    let snap_after = portia_nursery::procedural_sql::TypedDbSnapshot::capture(&sp_db).unwrap();
+    assert_eq!(
+        snap_before, snap_after,
+        "shadow SAVEPOINT dry-run must leave room SQLite state untouched"
+    );
+
+    // 4. `d = 0` failed -> `d = 1` CheckpointRescued passes (even w/ ProseFriction) -> `d = 2` runs live as `LiveAfterAncestorRescue`:
+    let d2_leaf = tree
+        .nodes
+        .iter()
+        .find(|n| n.depth() == 2)
+        .expect("depth-2 node")
+        .clone();
+    let lineage_chain: Vec<_> = tree.lineage_to(d2_leaf.node_id()).into_iter().cloned().collect();
+    assert_eq!(lineage_chain.len(), 3);
+    let mut d1_friction = lineage_chain[1].clone();
+    if let Some(last_step) = d1_friction.reference_steps.last_mut() {
+        if last_step.mode == Mode::Result {
+            let mut p = portia_core::ResultPayload::parse_wire(&last_step.payload).unwrap();
+            p.summary = format!(
+                "SELECT * FROM \"{}\";",
+                tree.world.primary_table.replace('"', "\"\"")
+            );
+            last_step.payload = serde_json::to_string(&p).unwrap();
+        }
+    }
+    tree.nodes[d1_friction.node_id()] = d1_friction.clone();
+
+    let snap_dir = tempfile::tempdir().unwrap();
+    let cfg = ProceduralTreeRunConfig {
+        self_check: true,
+        ..ProceduralTreeRunConfig::default()
+    };
+    let mut failed_d0_frontier = NodeParentFrontier::root();
+    failed_d0_frontier.lineage = LineageContinuity::BrokenAncestor;
+    let out_d1 = execute_single_scenario_node(
+        &tree,
+        &d1_friction,
+        None,
+        &failed_d0_frontier,
+        snap_dir.path(),
+        &cfg,
+        None,
+        0,
+    )
+    .unwrap();
+    assert!(out_d1.receipt.verdict.is_pass());
+    assert_eq!(out_d1.receipt.lineage, LineageContinuity::CheckpointRescued);
+    assert!(
+        !out_d1.next_frontier.wire_history.is_empty(),
+        "ProseFriction Cleared room must preserve warm KV spans for d+1 children"
+    );
+
+    let out_d2 = execute_single_scenario_node(
+        &tree,
+        &lineage_chain[2],
+        None,
+        &out_d1.next_frontier,
+        snap_dir.path(),
+        &cfg,
+        None,
+        0,
+    )
+    .unwrap();
+    assert!(out_d2.receipt.verdict.is_pass());
+    assert_eq!(
+        out_d2.receipt.lineage,
+        LineageContinuity::LiveAfterAncestorRescue
+    );
 }

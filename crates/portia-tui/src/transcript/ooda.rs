@@ -10,7 +10,9 @@ use crate::state::{InteractionItem, TwoPaneTuiState};
 use iocraft::prelude::{Color, MixedTextContent, Weight};
 use portia_core::Mode;
 use portia_rpc::{sanitize_terminal_single_line, sanitize_terminal_text};
-use portia_sql::{format_ask_payload_for_display, CoroutineStepEffect};
+use portia_sql::{
+    format_abstain_payload_for_display, format_ask_payload_for_display, CoroutineStepEffect,
+};
 
 pub(super) fn build_ooda_trace_lines(
     state: &TwoPaneTuiState,
@@ -248,7 +250,9 @@ fn render_trace_payload(
                     .weight(Weight::Bold),
             ]));
             let clean_abs = strip_wire_route_tags(payload);
-            for block in format_user_prose_blocks(&clean_abs, true) {
+            let formatted_abs =
+                strip_wire_route_tags(&format_abstain_payload_for_display(&clean_abs));
+            for block in format_user_prose_blocks(&formatted_abs, true) {
                 out.push(TranscriptLine::wrapped(block));
             }
         }

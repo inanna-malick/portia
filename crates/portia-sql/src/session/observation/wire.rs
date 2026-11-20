@@ -66,7 +66,15 @@ enum WireToolResponsePayload<'a> {
         #[serde(skip_serializing_if = "slice_is_empty")]
         foreign_keys: &'a [portia_core::domain::ForeignKeyEdge],
         #[serde(skip_serializing_if = "slice_is_empty")]
+        referenced_by: &'a [portia_core::domain::ForeignKeyEdge],
+        #[serde(skip_serializing_if = "slice_is_empty")]
         check_constraints: &'a [String],
+        #[serde(skip_serializing_if = "slice_is_empty")]
+        unique_constraints: &'a [Vec<String>],
+        #[serde(skip_serializing_if = "slice_is_empty")]
+        triggers: &'a [String],
+        #[serde(skip_serializing_if = "Option::is_none")]
+        view_definition: Option<&'a str>,
         purpose: &'static str,
         #[serde(skip_serializing_if = "Option::is_none")]
         row_cells: Option<Vec<Vec<serde_json::Value>>>,
@@ -246,16 +254,34 @@ pub fn format_observation_wire_chunk(obs: &DriverObservation) -> Result<Observat
     } else {
         match obs.mode {
             Mode::Probe => {
-                let (foreign_keys, check_constraints) = match obs.probe_constraints.as_deref() {
-                    Some(pc) => (pc.foreign_keys.as_slice(), pc.check_constraints.as_slice()),
-                    None => (&[][..], &[][..]),
+                let (
+                    foreign_keys,
+                    referenced_by,
+                    check_constraints,
+                    unique_constraints,
+                    triggers,
+                    view_definition,
+                ) = match obs.probe_constraints.as_deref() {
+                    Some(pc) => (
+                        pc.foreign_keys.as_slice(),
+                        pc.referenced_by.as_slice(),
+                        pc.check_constraints.as_slice(),
+                        pc.unique_constraints.as_slice(),
+                        pc.triggers.as_slice(),
+                        pc.view_definition.as_deref(),
+                    ),
+                    None => (&[][..], &[][..], &[][..], &[][..], &[][..], None),
                 };
                 WireToolResponsePayload::ProbeOk {
                     relation_kind: obs.probe_constraints.as_ref().map(|s| s.relation_kind),
                     column_names: has_duplicate_columns.then_some(obs.columns.as_slice()),
                     columns: row_maps,
                     foreign_keys,
+                    referenced_by,
                     check_constraints,
+                    unique_constraints,
+                    triggers,
+                    view_definition,
                     purpose: "schema_probe",
                     row_cells,
                     status: "OK",

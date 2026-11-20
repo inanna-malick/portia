@@ -33,14 +33,22 @@ pub fn strip_markdown_code_fence(raw: &str) -> &str {
         .map_or_else(|| body.trim(), |(inner, _)| inner.trim())
 }
 
-/// Foreign-key and `CHECK` constraints attached to a `DESCRIBE <table>;` probe observation.
+/// Catalog metadata attached to a `DESCRIBE <table>;` probe observation.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProbeTableConstraints {
     pub relation_kind: portia_core::RelationKind,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub foreign_keys: Vec<portia_core::domain::ForeignKeyEdge>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub referenced_by: Vec<portia_core::domain::ForeignKeyEdge>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub check_constraints: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unique_constraints: Vec<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub triggers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view_definition: Option<String>,
 }
 
 /// A repeated read at the same database epoch whose complete result was observed earlier.
@@ -77,9 +85,17 @@ struct DriverObservationWire {
     #[serde(default)]
     foreign_keys: Vec<portia_core::domain::ForeignKeyEdge>,
     #[serde(default)]
+    referenced_by: Vec<portia_core::domain::ForeignKeyEdge>,
+    #[serde(default)]
     relation_kind: Option<portia_core::RelationKind>,
     #[serde(default)]
     check_constraints: Vec<String>,
+    #[serde(default)]
+    unique_constraints: Vec<Vec<String>>,
+    #[serde(default)]
+    triggers: Vec<String>,
+    #[serde(default)]
+    view_definition: Option<String>,
 }
 
 impl TryFrom<DriverObservationWire> for DriverObservation {
@@ -117,14 +133,24 @@ impl TryFrom<DriverObservationWire> for DriverObservation {
             is_chat_continuation: wire.is_chat_continuation,
             execution_limit_hit: wire.execution_limit_hit,
             repeated_read: wire.repeated_read,
-            probe_constraints: (wire.relation_kind.is_some() || !wire.foreign_keys.is_empty() || !wire.check_constraints.is_empty())
-                .then(|| {
-                    Box::new(ProbeTableConstraints {
-                        relation_kind: wire.relation_kind.unwrap_or_default(),
-                        foreign_keys: wire.foreign_keys,
-                        check_constraints: wire.check_constraints,
-                    })
-                }),
+            probe_constraints: (wire.relation_kind.is_some()
+                || !wire.foreign_keys.is_empty()
+                || !wire.referenced_by.is_empty()
+                || !wire.check_constraints.is_empty()
+                || !wire.unique_constraints.is_empty()
+                || !wire.triggers.is_empty()
+                || wire.view_definition.is_some())
+            .then(|| {
+                Box::new(ProbeTableConstraints {
+                    relation_kind: wire.relation_kind.unwrap_or_default(),
+                    foreign_keys: wire.foreign_keys,
+                    referenced_by: wire.referenced_by,
+                    check_constraints: wire.check_constraints,
+                    unique_constraints: wire.unique_constraints,
+                    triggers: wire.triggers,
+                    view_definition: wire.view_definition,
+                })
+            }),
         })
     }
 }
@@ -384,7 +410,27 @@ impl DriverObservation {
         check_constraints: Vec<String>,
     ) -> Self {
         self.probe_constraints = Some(Box::new(ProbeTableConstraints {
-            relation_kind, foreign_keys, check_constraints,
+            relation_kind,
+            foreign_keys,
+            referenced_by: Vec::new(),
+            check_constraints,
+            unique_constraints: Vec::new(),
+            triggers: Vec::new(),
+            view_definition: None,
+        }));
+        self
+    }
+
+    #[must_use]
+    pub fn with_probed_schema_metadata(mut self, schema: &portia_core::TableSchema) -> Self {
+        self.probe_constraints = Some(Box::new(ProbeTableConstraints {
+            relation_kind: schema.relation_kind,
+            foreign_keys: schema.foreign_keys.clone(),
+            referenced_by: schema.referenced_by.clone(),
+            check_constraints: schema.check_constraints.clone(),
+            unique_constraints: schema.unique_constraints.clone(),
+            triggers: schema.triggers.clone(),
+            view_definition: schema.view_definition.clone(),
         }));
         self
     }

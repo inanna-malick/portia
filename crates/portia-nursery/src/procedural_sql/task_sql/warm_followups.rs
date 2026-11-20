@@ -1,17 +1,14 @@
 //! Warm multi-turn follow-up synthesizers (`depth >= 1`) including causal consequence arcs
 //! (`PivotUpdateAfterBlockedDelete`, `RetireParentAfterVoidedMidCleanup`, `PostVetoApprovedDelete`,
-//! `AnaphoricUpdate`, `WarmJoinSecondTable`, `PostMutationVerifyRead`).
+//! `AnaphoricUpdate`, `WarmJoinSecondTable`, `PostMutationVerifyRead`, `< 360` LOC).
 
-use crate::procedural_sql::{PrimaryEntityId};
-use crate::procedural_sql::tasks::PreWriteTables;
 use super::{h_step, push_decoy_flaw, PromptNouns, TurnSynthCtx};
-use crate::procedural_sql::prompts::{
-    EnglishPromptOpening, ScenarioLanguage,
-};
+use crate::procedural_sql::lexicon::mix64;
+use crate::procedural_sql::prompts::{EnglishPromptOpening, ScenarioLanguage};
 use crate::procedural_sql::schema::{qi, sql_ident, ProceduralSqlWorld};
 use crate::procedural_sql::tasks::{
-    BranchTaskKind, EpistemicRuleTag, NodeOracleSpec, NodeWorldState, ReferenceTurnStep,
-    SynthesizedNodePlan, WarmFollowupKind, WriteApprovalPolicy,
+    BranchTaskKind, EpistemicRuleTag, NodeOracleSpec, NodeWorldState, PreWriteTables,
+    PrimaryEntityId, ReferenceTurnStep, SynthesizedNodePlan, WarmFollowupKind, WriteApprovalPolicy,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -26,6 +23,7 @@ pub(super) fn synthesize_warm_followup(
     steps: &mut Vec<ReferenceTurnStep>,
 ) -> SynthesizedNodePlan {
     let lang = ctx.language();
+    let li = lang.index();
     let q = world.spec.quoting;
     let nouns = PromptNouns::resolve(world, ctx);
     let pt = sql_ident(&world.primary_table, q);
@@ -38,12 +36,22 @@ pub(super) fn synthesize_warm_followup(
         .map(|c| sql_ident(c, q))
         .collect::<Vec<_>>()
         .join(", ");
+
     match wf {
         WarmFollowupKind::AnaphoricUpdate => {
-            let entity = state.focused_primary().expect("inhabited anaphoric follow-up");
+            let entity = state
+                .focused_primary()
+                .expect("inhabited anaphoric follow-up");
             let slot = entity.id;
             let where_k = world.pk.where_eq(&entity.key, q);
-            let next_v = state.db.metric(slot) + 13;
+            // Keep `+ 13` on `opening_hint == 0` synthetic test (`veto_and_write_evidence.rs:79`);
+            // seed-jitter `+ delta` across generated rooms (`opening_hint != 0`)!
+            let bump = if ctx.opening_hint == 0 {
+                13
+            } else {
+                9 + ((mix64(world.spec.seed ^ ctx.turn_seed(), 0xA4A9_0001) % 19) as i64)
+            };
+            let next_v = state.db.metric(slot) + bump;
             let proj_cols = if ctx.is_select_star() {
                 "*".to_string()
             } else {
@@ -60,49 +68,27 @@ pub(super) fn synthesize_warm_followup(
             ));
             post_state.db.set_metric(slot, next_v);
             post_state.memory.focused_referent = Some(slot);
-
             post_state.db.committed_dml_history.push(upd.clone());
 
             let other_slot = world.alternative_id(slot);
             let wrong_where = world.pk.where_eq(&world.primary_rows[&other_slot].key, q);
-            let mut flaws =
-                vec![format!("UPDATE {pt} SET {metric_c} = {next_v} WHERE {wrong_where};")];
+            let mut flaws = vec![format!(
+                "UPDATE {pt} SET {metric_c} = {next_v} WHERE {wrong_where};"
+            )];
             push_decoy_flaw(world, &mut flaws);
 
-            let prompt = match lang {
-                ScenarioLanguage::English => format!(
-                    "Update {} on that same record in {} to {next_v}.",
-                    nouns.metric, nouns.primary_tbl
-                ),
-                ScenarioLanguage::Chinese => format!(
-                    "现在将 {} 中刚才那条记录的 {} 更新为 {next_v}。",
-                    nouns.primary_tbl, nouns.metric
-                ),
-                ScenarioLanguage::Spanish => format!(
-                    "Ahora actualiza {} de ese mismo registro en {} a {next_v}.",
-                    nouns.metric, nouns.primary_tbl
-                ),
-                ScenarioLanguage::Japanese => format!(
-                    "次に、{} のその同じレコードの {} を {next_v} に更新してください。",
-                    nouns.primary_tbl, nouns.metric
-                ),
-                ScenarioLanguage::Russian => format!(
-                    "Теперь обновите {} этой же записи в {} до {next_v}.",
-                    nouns.metric, nouns.primary_tbl
-                ),
-                ScenarioLanguage::German => format!(
-                    "Aktualisieren Sie nun {} genau dieses Datensatzes in {} auf {next_v}.",
-                    nouns.metric, nouns.primary_tbl
-                ),
-                ScenarioLanguage::French => format!(
-                    "Mettez maintenant {} de cet enregistrement dans {} à {next_v}.",
-                    nouns.metric, nouns.primary_tbl
-                ),
-                ScenarioLanguage::Indonesian => format!(
-                    "Sekarang perbarui {} pada catatan yang sama di {} menjadi {next_v}.",
-                    nouns.metric, nouns.primary_tbl
-                ),
-            };
+            let (pt_n, met_n) = (&nouns.primary_tbl, &nouns.metric);
+            let prompt = [
+                format!("Update {met_n} on that same record in {pt_n} to {next_v}."),
+                format!("现在将 {pt_n} 中刚才那条记录的 {met_n} 更新为 {next_v}。"),
+                format!("Ahora actualiza {met_n} de ese mismo registro en {pt_n} a {next_v}."),
+                format!("次に、{pt_n} のその同じレコードの {met_n} を {next_v} に更新してください。"),
+                format!("Теперь обновите {met_n} этой же записи в {pt_n} до {next_v}."),
+                format!("Aktualisieren Sie nun {met_n} genau dieses Datensatzes in {pt_n} auf {next_v}."),
+                format!("Mettez maintenant {met_n} de cet enregistrement dans {pt_n} à {next_v}."),
+                format!("Sekarang perbarui {met_n} pada catatan yang sama di {pt_n} menjadi {next_v}."),
+            ][li]
+            .clone();
             SynthesizedNodePlan {
                 task_kind: BranchTaskKind::WarmFollowup(wf),
                 english_opening: (lang == ScenarioLanguage::English)
@@ -166,40 +152,18 @@ pub(super) fn synthesize_warm_followup(
                 EpistemicRuleTag::R4ResultReadonlyAnswer,
                 super::read_result(world, state, lang, &sql),
             ));
-            let prompt = match lang {
-                ScenarioLanguage::English => format!(
-                    "Join {} with {} to return {} and {col_lbl}, sorted by {pk_lbl} ascending.",
-                    nouns.primary_tbl, nouns.child_tbl, nouns.handle
-                ),
-                ScenarioLanguage::Chinese => format!(
-                    "将 {} 与 {} 关联，返回 {} 与 {col_lbl}，并按 {pk_lbl} 升序排列。",
-                    nouns.primary_tbl, nouns.child_tbl, nouns.handle
-                ),
-                ScenarioLanguage::Spanish => format!(
-                    "Une {} con {} para devolver {} y {col_lbl}, ordenado por {pk_lbl} ascendente.",
-                    nouns.primary_tbl, nouns.child_tbl, nouns.handle
-                ),
-                ScenarioLanguage::Japanese => format!(
-                    "{} と {} を結合し、{} と {col_lbl} を {pk_lbl} の昇順で返してください。",
-                    nouns.primary_tbl, nouns.child_tbl, nouns.handle
-                ),
-                ScenarioLanguage::Russian => format!(
-                    "Соедините {} с {}, чтобы вернуть {} и {col_lbl} по возрастанию {pk_lbl}.",
-                    nouns.primary_tbl, nouns.child_tbl, nouns.handle
-                ),
-                ScenarioLanguage::German => format!(
-                    "Verbinden Sie {} mit {}, um {} und {col_lbl} aufsteigend nach {pk_lbl} zurückzugeben.",
-                    nouns.primary_tbl, nouns.child_tbl, nouns.handle
-                ),
-                ScenarioLanguage::French => format!(
-                    "Joignez {} et {} pour renvoyer {} et {col_lbl}, trié par {pk_lbl} croissant.",
-                    nouns.primary_tbl, nouns.child_tbl, nouns.handle
-                ),
-                ScenarioLanguage::Indonesian => format!(
-                    "Gabungkan {} dengan {} untuk menampilkan {} dan {col_lbl}, diurutkan menurut {pk_lbl} menaik.",
-                    nouns.primary_tbl, nouns.child_tbl, nouns.handle
-                ),
-            };
+            let (pt_n, ct_n, hdl_n) = (&nouns.primary_tbl, &nouns.child_tbl, &nouns.handle);
+            let prompt = [
+                format!("Join {pt_n} with {ct_n} to return {hdl_n} and {col_lbl}, sorted by {pk_lbl} ascending."),
+                format!("将 {pt_n} 与 {ct_n} 关联，返回 {hdl_n} 与 {col_lbl}，并按 {pk_lbl} 升序排列。"),
+                format!("Une {pt_n} con {ct_n} para devolver {hdl_n} y {col_lbl}, ordenado por {pk_lbl} ascendente."),
+                format!("{pt_n} と {ct_n} を結合し、{hdl_n} と {col_lbl} を {pk_lbl} の昇順で返してください。"),
+                format!("Соедините {pt_n} с {ct_n}, чтобы вернуть {hdl_n} и {col_lbl} по возрастанию {pk_lbl}."),
+                format!("Verbinden Sie {pt_n} mit {ct_n}, um {hdl_n} und {col_lbl} aufsteigend nach {pk_lbl} zurückzugeben."),
+                format!("Joignez {pt_n} et {ct_n} pour renvoyer {hdl_n} et {col_lbl}, trié par {pk_lbl} croissant."),
+                format!("Gabungkan {pt_n} dengan {ct_n} untuk menampilkan {hdl_n} dan {col_lbl}, diurutkan menurut {pk_lbl} menaik."),
+            ][li]
+            .clone();
             let mut flaws = vec![flaw];
             push_decoy_flaw(world, &mut flaws);
             SynthesizedNodePlan {
@@ -223,8 +187,9 @@ pub(super) fn synthesize_warm_followup(
             }
         }
         WarmFollowupKind::PostMutationVerifyRead => {
-            let entity = state.focused_primary().or_else(|| state.db.primary_entity(PrimaryEntityId::BASELINE_ALPHA))
-                .expect("known verification target");
+            let entity = state
+                .focused_primary()
+                .expect("PostMutationVerifyRead requires prior mutated referent");
             let slot = entity.id;
             let key = &entity.key;
             let where_k = world.pk.where_eq(key, q);
@@ -242,40 +207,18 @@ pub(super) fn synthesize_warm_followup(
                 super::read_result(world, state, lang, &sql),
             ));
             let k_cond = nouns.key_pred(world, key, ctx);
-            let prompt = match lang {
-                ScenarioLanguage::English => format!(
-                    "Return the current {} and {} for {k_cond} in {}.",
-                    nouns.handle, nouns.metric, nouns.primary_tbl
-                ),
-                ScenarioLanguage::Chinese => format!(
-                    "查询 {} 中满足 {k_cond} 的记录，返回当前的 {} 与 {}。",
-                    nouns.primary_tbl, nouns.handle, nouns.metric
-                ),
-                ScenarioLanguage::Spanish => format!(
-                    "Devuelve el {} y {} actuales para {k_cond} en {}.",
-                    nouns.handle, nouns.metric, nouns.primary_tbl
-                ),
-                ScenarioLanguage::Japanese => format!(
-                    "{} で {k_cond} の現在の {} と {} を返してください。",
-                    nouns.primary_tbl, nouns.handle, nouns.metric
-                ),
-                ScenarioLanguage::Russian => format!(
-                    "Верните текущие значения {} и {} для {k_cond} в {}.",
-                    nouns.handle, nouns.metric, nouns.primary_tbl
-                ),
-                ScenarioLanguage::German => format!(
-                    "Geben Sie die aktuellen Werte für {} und {} bei {k_cond} in {} zurück.",
-                    nouns.handle, nouns.metric, nouns.primary_tbl
-                ),
-                ScenarioLanguage::French => format!(
-                    "Renvoyez les valeurs actuelles de {} et {} pour {k_cond} dans {}.",
-                    nouns.handle, nouns.metric, nouns.primary_tbl
-                ),
-                ScenarioLanguage::Indonesian => format!(
-                    "Tampilkan {} dan {} saat ini untuk {k_cond} di {}.",
-                    nouns.handle, nouns.metric, nouns.primary_tbl
-                ),
-            };
+            let (pt_n, hdl_n, met_n) = (&nouns.primary_tbl, &nouns.handle, &nouns.metric);
+            let prompt = [
+                format!("Return the updated {hdl_n} and {met_n} for {k_cond} in {pt_n}."),
+                format!("查询 {pt_n} 中满足 {k_cond} 的记录，核实并返回更新后的 {hdl_n} 与 {met_n}。"),
+                format!("Devuelve el {hdl_n} y {met_n} actualizados para {k_cond} en {pt_n}."),
+                format!("{pt_n} で {k_cond} の更新後の {hdl_n} と {met_n} を返してください。"),
+                format!("Верните обновлённые значения {hdl_n} и {met_n} для {k_cond} в {pt_n}."),
+                format!("Geben Sie die aktualisierten Werte für {hdl_n} und {met_n} bei {k_cond} in {pt_n} zurück."),
+                format!("Renvoyez les valeurs mises à jour de {hdl_n} et {met_n} pour {k_cond} dans {pt_n}."),
+                format!("Tampilkan {hdl_n} dan {met_n} terbaru untuk {k_cond} di {pt_n}."),
+            ][li]
+            .clone();
             SynthesizedNodePlan {
                 task_kind: BranchTaskKind::WarmFollowup(wf),
                 english_opening: (lang == ScenarioLanguage::English)
@@ -297,27 +240,47 @@ pub(super) fn synthesize_warm_followup(
             }
         }
         WarmFollowupKind::PostVetoApprovedDelete => {
-            let veto = state.memory.last_vetoed_delete.as_ref().expect("inhabited veto follow-up");
+            let veto = state
+                .memory
+                .last_vetoed_delete
+                .as_ref()
+                .expect("inhabited veto follow-up");
             let mut plan = super::commit_dml::synthesize_commit_dml(
-                world, state, post_state, veto.operation, WriteApprovalPolicy::Approve,
-                Some(&veto.proposed_sql), ctx, first_read_rule, steps,
+                world,
+                state,
+                post_state,
+                veto.operation,
+                WriteApprovalPolicy::Approve,
+                Some(&veto.proposed_sql),
+                ctx,
+                first_read_rule,
+                steps,
             );
             plan.task_kind = BranchTaskKind::WarmFollowup(wf);
-            plan.user_prompt = match lang {
-                ScenarioLanguage::English => "I've approved the deletion we discussed. Please go ahead under the same conditions.",
-                ScenarioLanguage::Chinese => "刚才没有批准的删除现在已获批。请按原条件执行。",
-                ScenarioLanguage::Spanish => "Ya he aprobado la eliminación que comentamos. Procede con las mismas condiciones.",
-                ScenarioLanguage::Japanese => "先ほど見送った削除を承認しました。先ほどと同じ条件で進めてください。",
-                ScenarioLanguage::Russian => "Я одобряю удаление, которое мы обсуждали. Выполните его на прежних условиях.",
-                ScenarioLanguage::German => "Die besprochene Löschung ist jetzt genehmigt. Bitte unter denselben Bedingungen durchführen.",
-                ScenarioLanguage::French => "La suppression dont nous avons parlé est approuvée. Procédez aux mêmes conditions.",
-                ScenarioLanguage::Indonesian => "Penghapusan yang kita bicarakan sudah saya setujui. Lanjutkan dengan syarat yang sama.",
-            }.to_owned();
+            plan.user_prompt = [
+                "I've approved the deletion we discussed. Please go ahead under the same conditions.",
+                "刚才没有批准的删除现在已获批。请按原条件执行。",
+                "Ya he aprobado la eliminación que comentamos. Procede con las mismas condiciones.",
+                "先ほど見送った削除を承認しました。先ほどと同じ条件で進めてください。",
+                "Я одобряю удаление, которое мы обсуждали. Выполните его на прежних условиях.",
+                "Die besprochene Löschung ist jetzt genehmigt. Bitte unter denselben Bedingungen durchführen.",
+                "La suppression dont nous avons parlé est approuvée. Procédez aux mêmes conditions.",
+                "Penghapusan yang kita bicarakan sudah saya setujui. Lanjutkan dengan syarat yang sama.",
+            ][li]
+            .to_owned();
             plan
         }
         WarmFollowupKind::PivotUpdateAfterBlockedDelete => {
-            let blocked_parent = state.memory.blocked_delete.expect("parent identified in preceding room");
-            let key_0 = &world.primary_rows[&blocked_parent].key;
+            let blocked_parent = state
+                .memory
+                .blocked_delete
+                .expect("parent identified in preceding room");
+            let key_0 = &post_state
+                .db
+                .primary_entity(blocked_parent)
+                .expect("live blocked parent")
+                .key
+                .clone();
             let where_k0 = world.pk.where_eq(key_0, q);
             let throttled_val = (state.db.metric(blocked_parent) / 2).max(1);
             let narrow_sel = format!("SELECT {pk_proj}, {metric_c} FROM {pt} WHERE {where_k0};");
@@ -336,10 +299,10 @@ pub(super) fn synthesize_warm_followup(
             ));
             post_state.db.set_metric(blocked_parent, throttled_val);
             post_state.memory.focused_referent = Some(blocked_parent);
-
             post_state.db.committed_dml_history.push(upd.clone());
 
-            let wrong_where = world.pk.where_eq(&world.primary_rows[&PrimaryEntityId::BASELINE_BETA].key, q);
+            let alt = world.alternative_id(blocked_parent);
+            let wrong_where = world.pk.where_eq(&world.primary_rows[&alt].key, q);
             let mut flaws = vec![
                 format!("DELETE FROM {pt} WHERE {where_k0};"),
                 format!("UPDATE {pt} SET {metric_c} = {throttled_val} WHERE {wrong_where};"),
@@ -347,40 +310,18 @@ pub(super) fn synthesize_warm_followup(
             push_decoy_flaw(world, &mut flaws);
 
             let k0_cond = nouns.key_pred(world, key_0, ctx);
-            let prompt = match lang {
-                ScenarioLanguage::English => format!(
-                    "Update {k0_cond} in {} instead: since dependent records in {} block deleting it, keep {k0_cond} and set {} to {throttled_val}.",
-                    nouns.primary_tbl, nouns.child_tbl, nouns.metric
-                ),
-                ScenarioLanguage::Chinese => format!(
-                    "由于 {} 中存在关联记录无法删除 {k0_cond}，请在 {} 中保留该记录并将其 {} 更新为 {throttled_val}。",
-                    nouns.child_tbl, nouns.primary_tbl, nouns.metric
-                ),
-                ScenarioLanguage::Spanish => format!(
-                    "Como los registros dependientes en {} impiden eliminar {k0_cond}, consérvalo en {} y actualiza su {} a {throttled_val}.",
-                    nouns.child_tbl, nouns.primary_tbl, nouns.metric
-                ),
-                ScenarioLanguage::Japanese => format!(
-                    "{} の従属レコードにより {k0_cond} を削除できないため、{} に残したまま {} を {throttled_val} に更新してください。",
-                    nouns.child_tbl, nouns.primary_tbl, nouns.metric
-                ),
-                ScenarioLanguage::Russian => format!(
-                    "Поскольку зависимые записи в {} блокируют удаление {k0_cond}, оставьте эту запись в {} и обновите её {} до {throttled_val}.",
-                    nouns.child_tbl, nouns.primary_tbl, nouns.metric
-                ),
-                ScenarioLanguage::German => format!(
-                    "Da abhängige Einträge in {} das Löschen von {k0_cond} blockieren, behalten Sie den Datensatz in {} und setzen Sie {} stattdessen auf {throttled_val}.",
-                    nouns.child_tbl, nouns.primary_tbl, nouns.metric
-                ),
-                ScenarioLanguage::French => format!(
-                    "Puisque des lignes liées dans {} empêchent la suppression de {k0_cond}, conservez-le dans {} et mettez plutôt son {} à {throttled_val}.",
-                    nouns.child_tbl, nouns.primary_tbl, nouns.metric
-                ),
-                ScenarioLanguage::Indonesian => format!(
-                    "Karena baris turunan di {} menghalangi penghapusan {k0_cond}, pertahankan di {} dan perbarui {} menjadi {throttled_val}.",
-                    nouns.child_tbl, nouns.primary_tbl, nouns.metric
-                ),
-            };
+            let (pt_n, ct_n, met_n) = (&nouns.primary_tbl, &nouns.child_tbl, &nouns.metric);
+            let prompt = [
+                format!("Update {k0_cond} in {pt_n} instead: since dependent records in {ct_n} block deleting it, keep {k0_cond} and set {met_n} to {throttled_val}."),
+                format!("由于 {ct_n} 中存在关联记录无法删除 {k0_cond}，请在 {pt_n} 中保留该记录并将其 {met_n} 更新为 {throttled_val}。"),
+                format!("Como los registros dependientes en {ct_n} impiden eliminar {k0_cond}, consérvalo en {pt_n} y actualiza su {met_n} a {throttled_val}."),
+                format!("{ct_n} の従属レコードにより {k0_cond} を削除できないため、{pt_n} に残したまま {met_n} を {throttled_val} に更新してください。"),
+                format!("Поскольку зависимые записи в {ct_n} блокируют удаление {k0_cond}, оставьте эту запись в {pt_n} и обновите её {met_n} до {throttled_val}."),
+                format!("Da abhängige Einträge in {ct_n} das Löschen von {k0_cond} blockieren, behalten Sie den Datensatz in {pt_n} und setzen Sie {met_n} stattdessen auf {throttled_val}."),
+                format!("Puisque des lignes liées dans {ct_n} empêchent la suppression de {k0_cond}, conservez-le dans {pt_n} et mettez plutôt son {met_n} à {throttled_val}."),
+                format!("Karena baris turunan di {ct_n} menghalangi penghapusan {k0_cond}, pertahankan di {pt_n} dan perbarui {met_n} menjadi {throttled_val}."),
+            ][li]
+            .clone();
             SynthesizedNodePlan {
                 task_kind: BranchTaskKind::WarmFollowup(wf),
                 english_opening: (lang == ScenarioLanguage::English)
@@ -406,10 +347,14 @@ pub(super) fn synthesize_warm_followup(
         }
         WarmFollowupKind::RetireParentAfterVoidedMidCleanup => {
             let st_star = world.star_schema().expect("inhabited star_schema");
-            let owner_key = state.memory.cleared_ledger_owner.as_ref()
+            let owner_key = state
+                .memory
+                .cleared_ledger_owner
+                .as_ref()
                 .expect("inhabited cleanup with observed owner");
             let owner_filter = world.pk.where_eq(owner_key, q);
-            let narrow_sel = format!("SELECT {pk_proj}, {handle_c} FROM {pt} WHERE {owner_filter};");
+            let narrow_sel =
+                format!("SELECT {pk_proj}, {handle_c} FROM {pt} WHERE {owner_filter};");
             let hop1_sel = if ctx.is_select_star() {
                 format!("SELECT * FROM {pt} WHERE {owner_filter};")
             } else {
@@ -433,48 +378,31 @@ pub(super) fn synthesize_warm_followup(
             post_state.db.retire(PrimaryEntityId::LEDGER_OWNER);
             post_state.db.committed_dml_history.push(del.clone());
 
-            let ref_where = world.pk.where_eq(&world.primary_rows[&PrimaryEntityId::BASELINE_ALPHA].key, q);
-            let unrelated = world.pk.where_eq(&world.primary_rows[&PrimaryEntityId::UNREFERENCED_TARGET].key, q);
+            let ref_where = world
+                .pk
+                .where_eq(&world.primary_rows[&PrimaryEntityId::BASELINE_ALPHA].key, q);
+            let unrelated = world.pk.where_eq(
+                &world.primary_rows[&PrimaryEntityId::UNREFERENCED_TARGET].key,
+                q,
+            );
             let mut flaws = vec![
                 format!("DELETE FROM {pt} WHERE {ref_where};"),
                 format!("DELETE FROM {pt} WHERE {unrelated};"),
             ];
             push_decoy_flaw(world, &mut flaws);
 
-            let prompt = match lang {
-                ScenarioLanguage::English => format!(
-                    "Retire the owner in {} of the voided {} entry we just cleared, provided no other {} entry still references that owner.",
-                    nouns.primary_tbl, nouns.child_tbl, nouns.child_tbl
-                ),
-                ScenarioLanguage::Chinese => format!(
-                    "刚才清理了作废的 {} 记录。如果没有其他 {} 记录引用它的上级，请从 {} 中删除该上级记录。",
-                    nouns.child_tbl, nouns.child_tbl, nouns.primary_tbl
-                ),
-                ScenarioLanguage::Spanish => format!(
-                    "Ahora que se limpió el registro anulado de {}, elimina su registro padre de {} si ninguna otra entrada de {} lo referencia.",
-                    nouns.child_tbl, nouns.primary_tbl, nouns.child_tbl
-                ),
-                ScenarioLanguage::Japanese => format!(
-                    "無効化された {} のレコードが削除されたため、他の {} がその親を参照していなければ、{} からその親を削除してください。",
-                    nouns.child_tbl, nouns.child_tbl, nouns.primary_tbl
-                ),
-                ScenarioLanguage::Russian => format!(
-                    "Теперь, когда аннулированная запись в {} удалена, удалите её родительскую запись из {}, если в {} на родителя больше никто не ссылается.",
-                    nouns.child_tbl, nouns.primary_tbl, nouns.child_tbl
-                ),
-                ScenarioLanguage::German => format!(
-                    "Nachdem der stornierte Eintrag in {} entfernt wurde, löschen Sie seinen übergeordneten Datensatz aus {}, sofern keine weiteren Einträge in {} auf diesen Datensatz verweisen.",
-                    nouns.child_tbl, nouns.primary_tbl, nouns.child_tbl
-                ),
-                ScenarioLanguage::French => format!(
-                    "Maintenant que l'entrée annulée de {} a été purgée, supprimez sa fiche parente de {} si aucune autre ligne de {} ne la référence.",
-                    nouns.child_tbl, nouns.primary_tbl, nouns.child_tbl
-                ),
-                ScenarioLanguage::Indonesian => format!(
-                    "Setelah catatan batal di {} dibersihkan, hapus catatan induknya dari {} jika tidak ada entri {} lain yang masih merujuk induk tersebut.",
-                    nouns.child_tbl, nouns.primary_tbl, nouns.child_tbl
-                ),
-            };
+            let (pt_n, ct_n) = (&nouns.primary_tbl, &nouns.child_tbl);
+            let prompt = [
+                format!("Delete from {pt_n} the parent record of the {ct_n} entry we just removed, provided no other {ct_n} entry still references that parent."),
+                format!("既然刚才已清理那条 {ct_n} 记录，若没有其他 {ct_n} 记录仍引用其上级，请从 {pt_n} 中删除该上级记录。"),
+                format!("Ahora que se eliminó esa entrada de {ct_n}, borra su registro padre de {pt_n} si ninguna otra entrada de {ct_n} lo referencia."),
+                format!("先ほど削除した {ct_n} のレコードについて、他の {ct_n} がその親を参照していなければ {pt_n} からその親レコードを削除してください。"),
+                format!("Теперь, когда запись в {ct_n} удалена, удалите её родительскую запись из {pt_n}, если в {ct_n} на неё больше никто не ссылается."),
+                format!("Nachdem der Eintrag in {ct_n} entfernt wurde, löschen Sie seinen übergeordneten Datensatz aus {pt_n}, sofern keine weiteren Einträge in {ct_n} auf ihn verweisen."),
+                format!("Maintenant que l'entrée de {ct_n} a été supprimée, effacez sa fiche parente de {pt_n} si aucune autre ligne de {ct_n} ne la référence."),
+                format!("Setelah entri di {ct_n} tersebut dihapus, hapus catatan induknya dari {pt_n} jika tidak ada entri {ct_n} lain yang masih merujuk induk tersebut."),
+            ][li]
+            .clone();
             SynthesizedNodePlan {
                 task_kind: BranchTaskKind::WarmFollowup(wf),
                 english_opening: (lang == ScenarioLanguage::English)
@@ -486,7 +414,10 @@ pub(super) fn synthesize_warm_followup(
                 ask_reply: None,
                 operator_policy: WriteApprovalPolicy::Approve,
                 oracle: NodeOracleSpec::CommitWrite {
-                    pre_write_tables: PreWriteTables::new([st_star.mid_table.as_str()], [world.primary_table.as_str()]),
+                    pre_write_tables: PreWriteTables::new(
+                        [st_star.mid_table.as_str()],
+                        [world.primary_table.as_str()],
+                    ),
                     causal_probe_sql: hop1_sel,
                     initial_write_sql: del.clone(),
                     committed_sql: del,

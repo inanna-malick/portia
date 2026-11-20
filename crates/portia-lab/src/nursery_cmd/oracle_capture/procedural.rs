@@ -153,6 +153,36 @@ fn apply_driver_effect(
     }
 }
 
+fn advance_ancestor_driver_state(
+    driver: &mut LiveSqlSessionDriver,
+    node: &ScenarioBranchNode,
+    wave_idx: usize,
+) -> Result<()> {
+    if wave_idx > 0 {
+        driver.begin_new_task();
+    }
+    driver.set_read_only(node.is_read_only())?;
+    for step in &node.reference_steps {
+        let legal = driver.legal_modes()?;
+        if !legal.as_slice().contains(&step.mode) {
+            bail!(
+                "ancestor node {} step {:?} illegal on driver (legal={legal:?})",
+                node.node_id(),
+                step.mode
+            );
+        }
+        match &step.harvest_role {
+            StepHarvestRole::InjectedSqlError { mode, .. } => {
+                let _ = execute_expected_sql_error_step(driver, *mode, &step.payload)?;
+            }
+            StepHarvestRole::Harvest(_) | StepHarvestRole::FastForward { .. } => {
+                let _ = apply_driver_effect(driver, step, String::new())?;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn fast_forward_node_on_driver(
     driver: &mut LiveSqlSessionDriver,
     wire: &mut String,
@@ -332,7 +362,7 @@ pub(super) fn harvest_single_procedural_node(
 
     for (variant, steps) in calibration_trajectories(&tree.world, target) {
         harvester.active_trajectory_variant = variant;
-        harvest_trajectory(harvester, tree, target, ancestors, &steps)
+        harvest_trajectory(harvester, tree, target, ancestors, variant, &steps)
             .with_context(|| format!("{} node {node_id} {variant:?}", tree.tree_id))?;
         *harvester.trajectory_counts.entry(variant).or_default() += 1;
     }
@@ -344,6 +374,7 @@ fn harvest_trajectory(
     tree: &ScenarioBranchTree,
     target: &ScenarioBranchNode,
     ancestors: &[&ScenarioBranchNode],
+    variant: CalibrationTrajectoryVariant,
     steps: &[ReferenceTurnStep],
 ) -> Result<()> {
     let mut driver = tree
@@ -353,7 +384,16 @@ fn harvest_trajectory(
     let mut wire = String::new();
 
     for (wave_idx, ancestor) in ancestors.iter().enumerate() {
-        fast_forward_node_on_driver(&mut driver, &mut wire, ancestor, wave_idx)?;
+        if let Some(cached_room_wire) = harvester
+            .canonical_room_wires
+            .get(&ancestor.node_id())
+            .cloned()
+        {
+            advance_ancestor_driver_state(&mut driver, ancestor, wave_idx)?;
+            wire.push_str(&cached_room_wire);
+        } else {
+            fast_forward_node_on_driver(&mut driver, &mut wire, ancestor, wave_idx)?;
+        }
     }
 
     if !ancestors.is_empty() {
@@ -361,7 +401,9 @@ fn harvest_trajectory(
     }
     let target_nid = target.node_id();
     driver.set_read_only(target.is_read_only())?;
+    let room_wire_start = wire.len();
     wire.push_str(&format_lotl_user_prompt_envelope(&target.user_prompt));
+    validate_alternating_chatml_roles(&wire)?;
 
     for step in steps {
         let legal = driver.legal_modes()?;
@@ -407,6 +449,11 @@ fn harvest_trajectory(
                 validate_alternating_chatml_roles(&wire)?;
             }
         }
+    }
+    if variant == CalibrationTrajectoryVariant::CanonicalPrimary {
+        harvester
+            .canonical_room_wires
+            .insert(target_nid, wire[room_wire_start..].to_string());
     }
     Ok(())
 }
