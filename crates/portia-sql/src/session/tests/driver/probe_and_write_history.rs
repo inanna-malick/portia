@@ -249,9 +249,9 @@ fn repeated_read_reports_prior_count_and_remaining_relations_until_the_epoch_cha
     assert_eq!(repeat["unread_probed_tables"], json!(["crews"]));
 
     // A value-idempotent UPDATE (`SET capacity = 12` when already `12`) still commits (`affected = 1`),
-    // advances `db_version` + `table_versions["sites"]` so `seen_reads_at_version` rotates cleanly,
-    // and places `sites` in `pending_write_verifications` + `unverified_mutated_tables` for one-shot
-    // `ReadPurpose::Verification` while preserving repeat-read detection on a second identical read:
+    // keeps `db_version` unchanged (`0` net DB changes so `TurnCycleDetector` keeps `Mode::Write` armed)
+    // while clearing `seen_reads_at_version` so `SELECT *` verification is unblocked, and places `sites`
+    // in `pending_write_verifications` + `unverified_mutated_tables` for one-shot `ReadPurpose::Verification`:
     let pre_star = driver.execute_turn(Mode::Read, "SELECT * FROM sites;", |_| unreachable!());
     assert!(pre_star.ok, "{pre_star:?}");
     let noop_write = driver.execute_turn(
@@ -259,10 +259,17 @@ fn repeated_read_reports_prior_count_and_remaining_relations_until_the_epoch_cha
         "UPDATE sites SET capacity = 12 WHERE id = 1;",
         |_| unreachable!(),
     );
-    assert!(noop_write.ok && noop_write.db_version == 1, "{noop_write:?}");
+    assert!(noop_write.ok && noop_write.db_version == 0, "{noop_write:?}");
     assert_eq!(
         noop_write.table_versions.get(&TableName::from("sites")),
-        Some(&1)
+        Some(&0)
+    );
+    assert!(
+        matches!(
+            driver.payload_grammar_spec(Mode::Read).unwrap(),
+            portia_core::GrammarCartridgeSpec::LarkGrammar(ref g) if g.contains("sites")
+        ),
+        "post-write verification SELECT * must be unblocked after idempotent write"
     );
     assert!(driver.task_epistemic_phase().unverified_committed_write);
     let noop_verify = driver.execute_turn(Mode::Read, select, |_| unreachable!());

@@ -169,8 +169,13 @@ impl ShadowSqliteEpistemicModel {
         fk_nbr.is_some_and(|nbr| !self.probed_tables.contains(&TableName::from(nbr)))
     }
 
-    pub(super) fn observe_committed_write(&mut self, tables: &[&str]) {
-        self.db_version += 1;
+    pub(super) fn observe_committed_write(&mut self, tables: &[&str], mutated_data: bool) {
+        if mutated_data {
+            self.db_version += 1;
+        } else {
+            self.seen_reads_at_version = None;
+            self.epoch_read_tables_at_version = None;
+        }
         self.unchanged_repeat_read_at_version = None;
         self.task_write_executed = true;
         self.pending_write = crate::PendingWriteObligation::None;

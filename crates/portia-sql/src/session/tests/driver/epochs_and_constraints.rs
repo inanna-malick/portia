@@ -63,7 +63,7 @@ fn idempotent_updates_preserve_epochs_and_sqlite_affected_counts() {
                 .unwrap();
             LiveSqlSessionDriver::open(file.path(), 5).unwrap()
         };
-        for step in 1..=2 {
+        for _ in 0..2 {
             let unchanged = driver.execute_turn(
                 Mode::Write,
                 "UPDATE entries SET value = 10, note = note, payload = payload, ratio = ratio, optional = optional WHERE id = 1;",
@@ -71,8 +71,8 @@ fn idempotent_updates_preserve_epochs_and_sqlite_affected_counts() {
             );
             assert!(unchanged.ok, "{:?}", unchanged.error);
             assert_eq!(unchanged.rows_affected, 1);
-            assert_eq!(driver.db_version(), step);
-            assert_eq!(unchanged.table_versions[&TableName::from("entries")], step);
+            assert_eq!(driver.db_version(), 0);
+            assert_eq!(unchanged.table_versions[&TableName::from("entries")], 0);
         }
         assert_eq!(driver.task_writes_committed(), 2);
         let read = driver.execute_turn(Mode::Read, "SELECT * FROM entries;", |_| unreachable!());
@@ -86,7 +86,7 @@ fn idempotent_updates_preserve_epochs_and_sqlite_affected_counts() {
             |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
         );
         assert!(changed.ok);
-        assert_eq!(driver.db_version(), 3);
+        assert_eq!(driver.db_version(), 1);
         let read = driver.execute_turn(Mode::Read, "SELECT * FROM entries;", |_| unreachable!());
         assert_eq!(
             read.operation,
@@ -98,7 +98,7 @@ fn idempotent_updates_preserve_epochs_and_sqlite_affected_counts() {
             |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
         );
         assert!(unchanged.ok);
-        assert_eq!(driver.db_version(), 4);
+        assert_eq!(driver.db_version(), 1);
         let read = driver.execute_turn(Mode::Read, "SELECT * FROM entries;", |_| unreachable!());
         assert_eq!(
             read.operation,
@@ -162,7 +162,7 @@ fn trigger_changes_without_rowid_blobs_and_autoincrement_advance_epochs() {
             |_| Ok(portia_core::SessionInterruptReply::ApproveWrite)
         )
         .ok);
-    assert_eq!(blob_drv.db_version(), 1);
+    assert_eq!(blob_drv.db_version(), 0);
     assert!(blob_drv
         .execute_turn(
             Mode::Write,
@@ -170,14 +170,14 @@ fn trigger_changes_without_rowid_blobs_and_autoincrement_advance_epochs() {
             |_| Ok(portia_core::SessionInterruptReply::ApproveWrite)
         )
         .ok);
-    assert_eq!(blob_drv.db_version(), 2);
+    assert_eq!(blob_drv.db_version(), 1);
     let ignored = blob_drv.execute_turn(
         Mode::Write,
         "INSERT OR IGNORE INTO auto_t (value) VALUES ('same');",
         |_| Ok(portia_core::SessionInterruptReply::ApproveWrite),
     );
     assert!(ignored.ok && ignored.rows_affected == 0);
-    assert_eq!(blob_drv.db_version(), 3);
+    assert_eq!(blob_drv.db_version(), 2);
 }
 
 #[test]

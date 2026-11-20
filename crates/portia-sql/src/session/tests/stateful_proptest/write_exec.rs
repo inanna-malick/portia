@@ -90,7 +90,7 @@ pub(super) fn step_write_op(
                 "step {step_idx}: {obs:?}"
             );
             prop_assert_ne!(before_snap, after_snap);
-            shadow.observe_committed_write(&["accounts", "audit_log"]);
+            shadow.observe_committed_write(&["accounts", "audit_log"], true);
         }
         DriverTestOp::WriteInsertAuditRow { decision } => {
             let reply = reply_for(decision, step_idx);
@@ -115,7 +115,7 @@ pub(super) fn step_write_op(
                 "step {step_idx}: {obs:?}"
             );
             prop_assert_ne!(before_snap, after_snap);
-            shadow.observe_committed_write(&["audit_log"]);
+            shadow.observe_committed_write(&["audit_log"], true);
         }
         DriverTestOp::WriteInsertPlainNote { decision } => {
             let nid = shadow.next_note_id;
@@ -141,7 +141,7 @@ pub(super) fn step_write_op(
             prop_assert_ne!(before_snap, after_snap);
             shadow.notes_rows.insert(nid, body);
             shadow.next_note_id += 1;
-            shadow.observe_committed_write(&["notes"]);
+            shadow.observe_committed_write(&["notes"], true);
         }
         DriverTestOp::WriteUpdatePlainNote { decision } => {
             let target_id = shadow.notes_rows.keys().next().copied().unwrap_or(1);
@@ -164,7 +164,7 @@ pub(super) fn step_write_op(
                 *slot = new_body;
                 prop_assert!(obs.ok && obs.rows_affected == 1, "step {step_idx}: {obs:?}");
                 prop_assert_ne!(before_snap, after_snap);
-                shadow.observe_committed_write(&["notes"]);
+                shadow.observe_committed_write(&["notes"], true);
             } else {
                 prop_assert!(obs.ok && obs.rows_affected == 0, "step {step_idx}: {obs:?}");
                 prop_assert_eq!(before_snap, after_snap);
@@ -191,7 +191,7 @@ pub(super) fn step_write_op(
             if shadow.notes_rows.contains_key(&target_id) {
                 prop_assert!(obs.ok && obs.rows_affected == 1, "step {step_idx}: {obs:?}");
                 prop_assert_eq!(before_snap, after_snap);
-                shadow.observe_committed_write(&["notes"]);
+                shadow.observe_committed_write(&["notes"], false);
             } else {
                 prop_assert!(obs.ok && obs.rows_affected == 0, "step {step_idx}: {obs:?}");
                 prop_assert_eq!(before_snap, after_snap);
@@ -218,7 +218,7 @@ pub(super) fn step_write_op(
             if shadow.notes_rows.remove(&target_id).is_some() {
                 prop_assert!(obs.ok && obs.rows_affected == 1, "step {step_idx}: {obs:?}");
                 prop_assert_ne!(before_snap, after_snap);
-                shadow.observe_committed_write(&["notes"]);
+                shadow.observe_committed_write(&["notes"], true);
             } else {
                 prop_assert!(obs.ok && obs.rows_affected == 0, "step {step_idx}: {obs:?}");
                 prop_assert_eq!(before_snap, after_snap);

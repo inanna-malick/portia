@@ -206,16 +206,11 @@ impl LiveSqlSessionDriver {
 
                 if committed {
                     if self.db_version == pre_db_version {
-                        self.db_version += 1;
-                        if target_in_active_schema {
-                            let next_ver = self
-                                .table_versions
-                                .get(&target_tbl_name)
-                                .copied()
-                                .unwrap_or(0)
-                                + 1;
-                            self.table_versions.insert(target_tbl_name.clone(), next_ver);
-                        }
+                        // Value-idempotent SQLite write (`affected > 0`, `sqlite_epoch_changed == false`):
+                        // keep `db_version` unchanged so `TurnCycleDetector` keeps prior `Mode::Write`
+                        // entries armed and outcome summaries report zero net DB changes, while clearing
+                        // `seen_reads_at_version` so post-write verification `SELECT *` is unblocked.
+                        self.task.seen_reads_at_version = None;
                     }
                     self.task.writes_committed += 1;
                     self.task.pending_write = PendingWriteObligation::None;
