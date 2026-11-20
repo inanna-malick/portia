@@ -9,95 +9,81 @@ compound_operator : COMPOUND_OP
 having_expr	: expr
 
 ordering_term	: expr ( K_ASC | K_DESC )?
+sc_ordering_term : sc_expr ( K_ASC | K_DESC )?
+col_alias_opt	: ( K_AS ( IDENTIFIER | QUOTED_IDENT ) )?
 
-result_column	: "*" | table_name "." "*" | proj_expr ( K_AS ( IDENTIFIER | QUOTED_IDENT ) )?
-proj_expr	: proj_or_expr
-proj_or_expr	: proj_and_expr ( K_OR and_expr )*
-proj_and_expr	: proj_not_expr ( K_AND not_expr )*
-proj_not_expr	: K_NOT? proj_cmp_expr
-proj_op_add	: ( "-" | "+" ) proj_atom ( ( "*" | "/" | "%" ) arith_atom )* ( ( "+" | "-" ) arith_mul )* ( "||" concat_lhs )*
-                | proj_atom ( "*" | "/" | "%" ) arith_atom ( ( "*" | "/" | "%" ) arith_atom )* ( ( "+" | "-" ) arith_mul )* ( "||" concat_lhs )*
-                | proj_atom ( "+" | "-" ) arith_mul ( ( "+" | "-" ) arith_mul )* ( "||" concat_lhs )*
-                | proj_atom ( "||" concat_lhs )+
-proj_gen_add	: proj_op_add | proj_other_atom
-proj_non_col_atom : function_call | "(" proj_expr ")" | CAST_OPEN expr K_AS type_name ")" | EXISTS_OPEN exists_subquery_stmt ")" | "(" subquery_stmt ")" | case_expr
+result_column	: "*" | table_name "." "*" | proj_expr col_alias_opt
+sc_result_column : "*" | table_name "." "*" | sc_proj_expr col_alias_opt
 
-subquery_stmt	: K_SELECT ( K_DISTINCT | K_ALL )? result_column ( "," result_column )* K_FROM join_clause ( K_WHERE subq_sc_expr )? ( K_GROUP K_BY subq_sc_grp ( "," subq_sc_grp )* ( K_HAVING subq_expr )? )? ( K_ORDER K_BY ordering_term ( "," ordering_term )* )? ( K_LIMIT NUMERIC_LITERAL ( K_OFFSET NUMERIC_LITERAL )? )?
-exists_subquery_stmt : K_SELECT ( K_DISTINCT | K_ALL )? ( "1" | result_column ( "," result_column )* ) K_FROM join_clause ( K_WHERE subq_sc_expr )? ( K_GROUP K_BY subq_sc_grp ( "," subq_sc_grp )* ( K_HAVING subq_expr )? )? ( K_ORDER K_BY ordering_term ( "," ordering_term )* )? ( K_LIMIT NUMERIC_LITERAL ( K_OFFSET NUMERIC_LITERAL )? )?
-subq_expr	: subq_and ( K_OR subq_and )*
-subq_and	: K_NOT? subq_cmp ( K_AND K_NOT? subq_cmp )*
-subq_cmp	: subq_add ( cmp_op subq_add | IS_PRED | LIKE_OP subq_add | BETWEEN_OP subq_add K_AND subq_add | IN_OP "(" subq_expr ( "," subq_expr )* ")" )?
+subquery_stmt	: K_SELECT ( K_DISTINCT | K_ALL )? ( sc_result_column subq_s_1 | agg_res_col subq_a_1 )
+subq_s_1	: "," sc_result_column subq_s_2 | "," agg_res_col subq_m_2 | subq_from_sc
+subq_s_2	: "," sc_result_column subq_s_3 | "," agg_res_col subq_m_3 | subq_from_sc
+subq_s_3	: "," sc_result_column subq_s_4 | "," agg_res_col subq_m_4 | subq_from_sc
+subq_s_4	: "," sc_result_column subq_s_5 | "," agg_res_col subq_m_5 | subq_from_sc
+subq_s_5	: "," sc_result_column subq_s_6 | "," agg_res_col subq_m_6 | subq_from_sc
+subq_s_6	: subq_from_sc
+subq_a_1	: "," agg_res_col subq_a_2 | "," sc_result_column subq_m_2 | subq_from_agg
+subq_a_2	: "," agg_res_col subq_a_3 | "," sc_result_column subq_m_3 | subq_from_agg
+subq_a_3	: "," agg_res_col subq_a_4 | "," sc_result_column subq_m_4 | subq_from_agg
+subq_a_4	: "," agg_res_col subq_a_5 | "," sc_result_column subq_m_5 | subq_from_agg
+subq_a_5	: "," agg_res_col subq_a_6 | "," sc_result_column subq_m_6 | subq_from_agg
+subq_a_6	: subq_from_agg
+subq_m_2	: "," result_column subq_m_3 | subq_from_grp
+subq_m_3	: "," result_column subq_m_4 | subq_from_grp
+subq_m_4	: "," result_column subq_m_5 | subq_from_grp
+subq_m_5	: "," result_column subq_m_6 | subq_from_grp
+subq_m_6	: subq_from_grp
+subq_from_sc	: K_FROM join_clause ( K_WHERE subq_sc_expr )? ( K_GROUP K_BY subq_sc_grp subq_grp_tail ( K_HAVING subq_expr )? subq_ord_any | subq_ord_sc ) subq_limit_opt
+subq_from_agg	: K_FROM join_clause ( K_WHERE subq_sc_expr )? ( K_GROUP K_BY subq_sc_grp subq_grp_tail ( K_HAVING subq_expr )? subq_ord_any | ( K_HAVING agg_having_expr )? subq_ord_agg ) subq_limit_opt
+subq_from_grp	: K_FROM join_clause ( K_WHERE subq_sc_expr )? K_GROUP K_BY subq_sc_grp subq_grp_tail ( K_HAVING subq_expr )? subq_ord_any subq_limit_opt
+subq_grp_tail	: ( "," subq_sc_grp subq_grp_t2 )?
+subq_grp_t2	: ( "," subq_sc_grp subq_grp_t3 )?
+subq_grp_t3	: ( "," subq_sc_grp subq_grp_t4 )?
+subq_grp_t4	: ( "," subq_sc_grp )?
+subq_ord_sc	: ( K_ORDER K_BY sc_ordering_term ( "," sc_ordering_term )? )?
+subq_ord_agg	: ( K_ORDER K_BY agg_ordering_term ( "," agg_ordering_term )? )?
+subq_ord_any	: ( K_ORDER K_BY ordering_term ( "," ordering_term )? )?
+subq_limit_opt	: ( K_LIMIT NUMERIC_LITERAL ( K_OFFSET NUMERIC_LITERAL )? )?
+
+exists_subquery_stmt : K_SELECT ( K_DISTINCT | K_ALL )? ( "1" subq_from_sc | sc_result_column subq_s_1 | agg_res_col subq_a_1 )
+subq_expr	: subq_and ( K_OR subq_and subq_or_t2 )?
+subq_or_t2	: ( K_OR subq_and ( K_OR subq_and )? )?
+subq_and	: K_NOT? subq_cmp subq_and_t1
+subq_and_t1	: ( K_AND K_NOT? subq_cmp subq_and_t2 )?
+subq_and_t2	: ( K_AND K_NOT? subq_cmp subq_and_t3 )?
+subq_and_t3	: ( K_AND K_NOT? subq_cmp subq_and_t4 )?
+subq_and_t4	: ( K_AND K_NOT? subq_cmp ( K_AND K_NOT? subq_cmp )? )?
 subq_add	: ( "-" | "+" )? subq_atom ( ( "*" | "/" | "%" | "+" | "-" | "||" ) subq_atom )*
-subq_flat_atom	: literal_value | function_call | col_ref | CAST_OPEN subq_expr K_AS type_name ")"
 subq_flat_cmp	: subq_flat_atom ( ( "*" | "/" | "%" | "+" | "-" | "||" ) subq_flat_atom )* ( cmp_op subq_flat_atom | IS_PRED )?
 subq_flat_expr	: K_NOT? subq_flat_cmp ( ( K_AND | K_OR ) K_NOT? subq_flat_cmp )*
-subq_atom	: literal_value | function_call | col_ref | "(" subq_flat_expr ")" | CAST_OPEN subq_expr K_AS type_name ")"
 subq_sc_func	: FUNC1_OPEN subq_sc_expr ")" | ROUND_OPEN subq_sc_expr ( "," subq_sc_expr )? ")" | NULLIF_OPEN subq_sc_expr "," subq_sc_expr ")" | SUBSTR_OPEN subq_sc_expr "," subq_sc_expr ( "," subq_sc_expr )? ")" | REPLACE_OPEN subq_sc_expr "," subq_sc_expr "," subq_sc_expr ")" | COALESCE_OPEN subq_sc_expr ( "," subq_sc_expr )+ ")"
-subq_sc_expr	: subq_sc_and ( K_OR subq_sc_and )*
-subq_sc_and	: K_NOT? subq_sc_cmp ( K_AND K_NOT? subq_sc_cmp )*
-subq_sc_cmp	: subq_sc_add ( cmp_op subq_sc_add | IS_PRED | LIKE_OP subq_sc_add | BETWEEN_OP subq_sc_add K_AND subq_sc_add | IN_OP "(" subq_sc_expr ( "," subq_sc_expr )* ")" )?
+subq_sc_expr	: subq_sc_and ( K_OR subq_sc_and subq_sc_or_t2 )?
+subq_sc_or_t2	: ( K_OR subq_sc_and ( K_OR subq_sc_and )? )?
+subq_sc_and	: K_NOT? subq_sc_cmp subq_sc_and_t1
+subq_sc_and_t1	: ( K_AND K_NOT? subq_sc_cmp subq_sc_and_t2 )?
+subq_sc_and_t2	: ( K_AND K_NOT? subq_sc_cmp subq_sc_and_t3 )?
+subq_sc_and_t3	: ( K_AND K_NOT? subq_sc_cmp subq_sc_and_t4 )?
+subq_sc_and_t4	: ( K_AND K_NOT? subq_sc_cmp ( K_AND K_NOT? subq_sc_cmp )? )?
 subq_sc_add	: ( "-" | "+" )? subq_sc_atom ( ( "*" | "/" | "%" | "+" | "-" | "||" ) subq_sc_atom )*
-subq_sc_flat_atom : literal_value | subq_sc_func | col_ref | CAST_OPEN subq_sc_expr K_AS type_name ")"
 subq_sc_flat_cmp : subq_sc_flat_atom ( ( "*" | "/" | "%" | "+" | "-" | "||" ) subq_sc_flat_atom )* ( cmp_op subq_sc_flat_atom | IS_PRED )?
 subq_sc_flat_expr : K_NOT? subq_sc_flat_cmp ( ( K_AND | K_OR ) K_NOT? subq_sc_flat_cmp )*
-subq_sc_atom	: literal_value | subq_sc_func | col_ref | "(" subq_sc_flat_expr ")" | CAST_OPEN subq_sc_expr K_AS type_name ")"
-subq_sc_grp	: col_ref | subq_sc_func | CAST_OPEN subq_sc_expr K_AS type_name ")" | "(" subq_sc_grp ")"
 
 insert_func_call : INSERT_FUNC_OPEN insert_any_val ( "," insert_any_val )* ")"
 insert_num_atom	: non_str_literal | insert_func_call | "(" insert_num_val ")" | CAST_OPEN insert_any_val K_AS type_name ")"
 insert_num_val	: ( "-" | "+" )? insert_num_atom ( ( "*" | "/" | "%" | "+" | "-" ) insert_num_atom )*
 insert_any_atom	: STRING_LITERAL | insert_num_atom
 insert_any_val	: ( "-" | "+" )? insert_any_atom ( ( "*" | "/" | "%" | "+" | "-" | "||" ) insert_any_atom )*
+insert_pg_bool_val : K_TRUE | K_FALSE | K_NULL | "(" insert_pg_bool_val ")" | CAST_OPEN insert_any_val K_AS "BOOLEAN"i ")"
 
 table_or_subquery : table_name
 
-join_clause	: table_or_subquery ( join_operator table_or_subquery join_constraint )*
+join_clause	: table_or_subquery join_c_t1
+join_c_t1	: ( join_operator table_or_subquery join_constraint join_c_t2 )?
+join_c_t2	: ( join_operator table_or_subquery join_constraint ( join_operator table_or_subquery join_constraint )? )?
 
 join_operator	: JOIN_OP
 
-join_constraint	: K_ON sc_expr | K_USING "(" column_name ( "," column_name )* ")"
-
-expr : or_expr
-or_expr : and_expr ( K_OR and_expr )*
-and_expr : not_expr ( K_AND not_expr )*
-not_expr : K_NOT? cmp_expr
-non_str_expr : non_str_or
-non_str_or : non_str_and ( K_OR and_expr )*
-non_str_and : non_str_not ( K_AND not_expr )*
-non_str_not : K_NOT cmp_expr | non_str_cmp
 cmp_op : "=" | "!=" | "<>" | "<" | "<=" | ">" | ">="
-gen_cmp_tail : cmp_op add_expr | IS_PRED | LIKE_OP add_expr ( K_ESCAPE add_expr )? | BETWEEN_OP add_expr K_AND add_expr | IN_OP "(" ( subquery_stmt | expr ( "," expr )* ) ")"
-num_cmp_tail : cmp_op non_str_add | IS_PRED | BETWEEN_OP non_str_add K_AND non_str_add | IN_OP "(" ( subquery_stmt | non_str_expr ( "," non_str_expr )* ) ")"
-str_cmp_tail : cmp_op non_num_add | IS_PRED | LIKE_OP add_expr ( K_ESCAPE add_expr )? | BETWEEN_OP non_num_add K_AND non_num_add | IN_OP "(" ( subquery_stmt | expr ( "," expr )* ) ")"
-arith_op_expr : ( "-" | "+" ) arith_atom ( ( "*" | "/" | "%" ) arith_atom )* ( ( "+" | "-" ) arith_mul )*
-              | arith_atom ( "*" | "/" | "%" ) arith_atom ( ( "*" | "/" | "%" ) arith_atom )* ( ( "+" | "-" ) arith_mul )*
-              | arith_atom ( "+" | "-" ) arith_mul ( ( "+" | "-" ) arith_mul )*
-arith_mul : arith_atom ( ( "*" | "/" | "%" ) arith_atom )*
-arith_atom : non_str_literal | function_call | col_ref | "(" expr ")" | CAST_OPEN expr K_AS type_name ")" | EXISTS_OPEN exists_subquery_stmt ")" | "(" subquery_stmt ")" | case_expr
-non_col_other_atom : non_str_literal | function_call | "(" expr ")" | CAST_OPEN expr K_AS type_name ")" | EXISTS_OPEN exists_subquery_stmt ")" | "(" subquery_stmt ")" | case_expr
-gen_non_str : arith_op_expr | other_atom
-concat_lhs : arith_op_expr | atom_expr
-concat_expr : concat_lhs ( "||" concat_lhs )+
-str_val_expr : STRING_LITERAL | concat_expr
-non_num_add : str_val_expr | gen_non_str
-case_expr : K_CASE ( WHEN_HEAD expr K_THEN expr | expr K_WHEN expr K_THEN expr ) ( K_WHEN expr K_THEN expr )* ( K_ELSE expr )? K_END
-atom_expr : literal_value
-          | function_call
-          | col_ref
-          | "(" expr ")"
-          | CAST_OPEN expr K_AS type_name ")"
-          | EXISTS_OPEN exists_subquery_stmt ")"
-          | "(" subquery_stmt ")"
-          | case_expr
-
-function_call	: COUNT_OPEN ( "*" | K_DISTINCT? sc_expr ) ")"
-                | AGG_OPEN K_DISTINCT? sc_expr ")"
-                | FUNC1_OPEN expr ")"
-                | ROUND_OPEN expr ( "," expr )? ")"
-                | NULLIF_OPEN expr "," expr ")"
-                | SUBSTR_OPEN expr "," expr ( "," expr )? ")"
-                | REPLACE_OPEN expr "," expr "," expr ")"
-                | COALESCE_OPEN expr ( "," expr )+ ")"
 
 type_name	: CAST_TYPE
 

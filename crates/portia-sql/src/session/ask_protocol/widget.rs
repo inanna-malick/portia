@@ -76,3 +76,26 @@ pub fn format_ask_payload_for_display(payload: &str) -> String {
     }
     trimmed.to_string()
 }
+
+/// Format a `[MODE: ABSTAIN]` payload for human-readable display in the TUI/REPL transcript,
+/// unwrapping structured `{"reason": "..."}` JSON envelopes while preserving plain prose.
+#[must_use]
+pub fn format_abstain_payload_for_display(payload: &str) -> String {
+    let trimmed = payload.trim();
+    if trimmed.starts_with('{') {
+        if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(trimmed)
+        {
+            for key in ["reason", "message", "summary", "explanation"] {
+                if let Some(text) = map
+                    .get(key)
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return text.to_string();
+                }
+            }
+        }
+    }
+    trimmed.to_string()
+}

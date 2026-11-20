@@ -2192,7 +2192,7 @@ def compile_fisher_cartridge_from_captures(
                 Xp_l,
                 [Xn_l],
                 [Xn_l],
-                [Xp_l],
+                [Xp_l, Xn_l],
                 max_subcones=k_ledge,
                 min_internal_cos=0.80,
                 min_cluster_size=1,
@@ -2246,6 +2246,8 @@ def compile_fisher_cartridge_from_captures(
         neg_res_pos0: List[int] = []
         neg_res_pos1: List[int] = []
         neg_res_int3: List[int] = []
+        cand_r4_runs: List[Tuple[int, int]] = []
+        r10_runs: List[Tuple[int, int]] = []
         for r_idx, (bname_r, lo_r, hi_r) in enumerate(runs_r):
             if bname_r != "ModePayload:Result" or hi_r - lo_r < 7:
                 continue
@@ -2260,10 +2262,38 @@ def compile_fisher_cartridge_from_captures(
             neg_res_pos1.append(lo_r + 1)
             neg_res_int3.extend(range(lo_r + 3, hi_r))
             if is_r4:
-                pos_res.append(lo_r + 2)
+                cand_r4_runs.append((lo_r, hi_r))
             else:
                 # `R10_result_after_verify` (including `0`-row `DELETE` verify) -> hard `pos=2` negative!
+                r10_runs.append((lo_r, hi_r))
                 neg_r10_pos2.append(lo_r + 2)
+
+        # Filter `pos_res` strictly to non-empty `<result>` spans (routing any `0`-row `R4`
+        # `{"rows":[]}` span whose post-`pos=2` token matches the empty-`rows` `R10` manifold
+        # or explicit `empty_result_pos2_indices` into `neg_r10_pos2`):
+        explicit_empty_pos2 = {int(i) for i in (meta.get("empty_result_pos2_indices") or [])}
+        U_r10_p3 = (
+            F.normalize(X_all[[lo + 3 for lo, _ in r10_runs]].float(), dim=1)
+            if r10_runs
+            else None
+        )
+        filtered_pos_res: List[int] = []
+        inferred_empty_r4_pos2: List[int] = []
+        for lo_r, _hi_r in cand_r4_runs:
+            if (lo_r + 2) in explicit_empty_pos2:
+                neg_r10_pos2.append(lo_r + 2)
+                continue
+            if U_r10_p3 is not None and U_r10_p3.shape[0] > 0:
+                v_p3 = F.normalize(X_all[lo_r + 3].float().unsqueeze(0), dim=1)
+                if float((v_p3 @ U_r10_p3.T).max().item()) >= 0.86:
+                    inferred_empty_r4_pos2.append(lo_r + 2)
+                    continue
+            filtered_pos_res.append(lo_r + 2)
+        if filtered_pos_res or explicit_empty_pos2:
+            pos_res = filtered_pos_res
+            neg_r10_pos2.extend(inferred_empty_r4_pos2)
+        else:
+            pos_res = [lo_r + 2 for lo_r, _ in cand_r4_runs]
         v_prom_res = _tok_eff(int(res_diode["promote_token_id"]))
         supp_vs_res = [
             _tok_eff(int(t))
@@ -2293,10 +2323,10 @@ def compile_fisher_cartridge_from_captures(
                     Mc_r = Mc_r - (Mc_r @ q_res) @ q_res.T
                     G_res = (Mc_r.T @ Mc_r) / float(len(sh_mids))
 
-            Xp_res_cursor = X_all[pos_res + neg_r10_pos2]
+            Xp_res_cursor = Xp_res
             gate_neg_res = [
                 X_all[blk] if blk else torch.zeros((0, d))
-                for blk in (neg_res_pos0, neg_res_pos1, neg_res_int3)
+                for blk in (neg_r10_pos2, neg_res_pos0, neg_res_pos1, neg_res_int3)
             ]
             up_neg_res = [
                 X_all[blk] if blk else torch.zeros((0, d))
@@ -2316,7 +2346,7 @@ def compile_fisher_cartridge_from_captures(
                 min_internal_cos=0.90,
                 min_cluster_size=2,
                 g_pos=6.4,
-                g_neg_per_block=[-9.4, -9.4, -9.8],
+                g_neg_per_block=[-8.0, -9.4, -9.4, -9.8],
                 pos_weight=300.0,
                 neg_weight=280.0,
                 within_weight=70.0,
@@ -2372,7 +2402,7 @@ def compile_fisher_cartridge_from_captures(
             ]
             if pos_plan_r4 and neg_plan_int and v_prom_pr4 is not None and supp_vs_pr4:
                 Xp_pr4_clean = X_all[pos_plan_r4]
-                Xp_pr4_cursor = X_all[pos_plan_r4 + neg_plan_r10_pos0]
+                Xp_pr4_cursor = Xp_pr4_clean
                 G_pr4: Optional[torch.Tensor] = None
                 if neg_plan_r10_pos0:
                     m_pr4_g = Xp_pr4_clean.double().mean(dim=0)
@@ -2395,12 +2425,11 @@ def compile_fisher_cartridge_from_captures(
                         Mc_pr = Mc_pr - (Mc_pr @ q_pr) @ q_pr.T
                         G_pr4 = (Mc_pr.T @ Mc_pr) / float(len(sh_mids_pr))
 
-                gate_neg_pr4 = [X_all[neg_plan_int]]
-                up_neg_pr4 = (
-                    [X_all[neg_plan_r10_pos0], X_all[neg_plan_int]]
-                    if neg_plan_r10_pos0
-                    else gate_neg_pr4
-                )
+                gate_neg_pr4 = [
+                    X_all[neg_plan_r10_pos0] if neg_plan_r10_pos0 else torch.zeros((0, d)),
+                    X_all[neg_plan_int],
+                ]
+                up_neg_pr4 = gate_neg_pr4
                 within_pr4 = [Xp_pr4_clean] + ([X_all[neg_plan_r10_pos0]] if len(neg_plan_r10_pos0) > 1 else [])
                 k_pr4 = _cap_subcones_for_bank("ModePlan:Result", 1, 2)
                 pr4_pairs = _solve_two_factor_span_diode(
@@ -2415,7 +2444,7 @@ def compile_fisher_cartridge_from_captures(
                     min_internal_cos=0.88,
                     min_cluster_size=2,
                     g_pos=6.2,
-                    g_neg_per_block=[-9.6],
+                    g_neg_per_block=[-8.0, -9.6],
                     pos_weight=280.0,
                     neg_weight=280.0,
                     within_weight=60.0,
@@ -2621,11 +2650,12 @@ def compile_fisher_cartridge_from_captures(
                     Xp_dot = X_all[eff_pos_dot]
                     Xn_nondot = X_all[eff_neg_dot]
                     is_large_plan = Xp_dot.shape[0] >= 32
+                    is_narrow_stream = d <= 1280
                     cached_plan_close_by_k[k_dot] = _solve_two_factor_span_diode(
                         Xp_dot,
                         [Xn_nondot],
                         [Xn_nondot],
-                        [Xp_dot] if not is_large_plan else [],
+                        [Xp_dot] if (not is_large_plan or is_narrow_stream) else [],
                         max_subcones=k_dot,
                         min_internal_cos=0.62 if is_large_plan else 0.85,
                         min_cluster_size=1,
@@ -2635,7 +2665,7 @@ def compile_fisher_cartridge_from_captures(
                         pos_weight=340.0 if is_large_plan else 160.0,
                         neg_weight=280.0 if is_large_plan else 180.0,
                         within_weight=20.0,
-                        lam_gate=6.0 if is_large_plan else 45.0,
+                        lam_gate=(65.0 if is_narrow_stream else 6.0) if is_large_plan else 45.0,
                         lam_up=65.0 if is_large_plan else 50.0,
                         irls_steps=9 if is_large_plan else 6,
                     )

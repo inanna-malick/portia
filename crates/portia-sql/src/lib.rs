@@ -57,7 +57,8 @@ pub use relational_ast::{
 };
 pub use session::{
     extract_ask_interaction_mode, extract_clarification_from_ask_observation,
-    format_ask_payload_for_display, format_live_schema_summary, format_observation_wire_chunk,
+    format_abstain_payload_for_display, format_ask_payload_for_display, format_live_schema_summary,
+    format_observation_wire_chunk,
     parse_ask_user_reply, parse_clarification_reply, strip_markdown_code_fence,
     synthesize_step_grounded_plan_line, AskChitchatPolicy, AskInteractionMode, AskUserReply,
     AskWidgetKind, CachedTurnGrammar, ColumnSchemaInfo, CoroutineStepEffect, DatabaseSnapshot,

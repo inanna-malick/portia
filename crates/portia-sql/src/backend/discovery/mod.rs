@@ -1,6 +1,7 @@
 //! Canonical multi-dialect schema discovery (`SQLite` + `PostgreSQL` + `MySQL`),
-//! populating [`TableSchema`] columns, row counts, foreign keys, and `CHECK` constraints
-//! alongside normalized `SHOW TABLES` / `DESCRIBE <table>` probe row formatters.
+//! populating [`TableSchema`] columns, row counts, outgoing/incoming foreign keys,
+//! `CHECK`/`UNIQUE` constraints, triggers, and view definitions alongside normalized
+//! `SHOW TABLES` / `DESCRIBE <table>` probe row formatters.
 
 mod postgres_mysql;
 mod sqlite;
@@ -8,9 +9,11 @@ mod sqlite_view_types;
 mod type_norm;
 
 use anyhow::Result;
+use portia_core::domain::ForeignKeyEdge;
 use portia_core::TableSchema;
 
-use crate::backend::LiveSqlxPool;
+use crate::backend::{LiveSqlxPool, SqlDialectKind};
+use crate::TableName;
 
 #[cfg(test)]
 pub(crate) use type_norm::append_view_schemas;
@@ -21,6 +24,29 @@ pub use type_norm::{
 
 use postgres_mysql::{discover_mysql_schemas, discover_postgres_schemas};
 use sqlite::{discover_single_sqlite_schema, discover_sqlite_schemas};
+
+/// Populate incoming [`TableSchema::referenced_by`] edges on every parent table by inverting
+/// outgoing [`TableSchema::foreign_keys`] across the discovered catalog under `dialect`.
+pub(super) fn populate_incoming_referenced_by(
+    schemas: &mut [TableSchema],
+    dialect: SqlDialectKind,
+) {
+    let all_edges: Vec<ForeignKeyEdge> = schemas
+        .iter()
+        .flat_map(|s| s.foreign_keys.iter().cloned())
+        .collect();
+    for parent in schemas.iter_mut() {
+        let parent_key = TableName::for_dialect(&parent.table_name, dialect);
+        let mut incoming: Vec<ForeignKeyEdge> = all_edges
+            .iter()
+            .filter(|fk| TableName::for_dialect(&fk.parent_table, dialect) == parent_key)
+            .cloned()
+            .collect();
+        incoming.sort();
+        incoming.dedup();
+        parent.referenced_by = incoming;
+    }
+}
 
 pub(crate) async fn discover_all_table_schemas(
     pool: &LiveSqlxPool,

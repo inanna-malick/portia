@@ -353,3 +353,33 @@ fn aligned_box_drawing_sql_result_table_and_confirm_badges() {
         );
     }
 }
+
+#[test]
+fn abstain_json_reason_unwraps_in_workspace_and_trace_drawer() {
+    let mut state = new_test_state("/srv/data/treasury.sqlite", sample_schema());
+    state.interactions.push(InteractionItem::UserPrompt {
+        turn_index: 0,
+        schema_header: String::new(),
+        user_text: "Delete campaign 99".to_string(),
+    });
+    state.interactions.push(InteractionItem::AssistantTurn {
+        turn_index: 0,
+        mode: Mode::Abstain,
+        route: Mode::Abstain.route_tag(),
+        plan: "Refuse deletion because dependent ledger entries reference campaign 99.".to_string(),
+        payload: r#"{"reason": "Cannot delete campaign 99 because child ledger entries reference it."}"#
+            .to_string(),
+        result: None,
+        single_pen_verified: PenScheduleVerification::Verified,
+    });
+
+    let clean_frame = render_two_pane_tui_frame(&state, 132, 24, false);
+    assert!(
+        clean_frame.contains("Cannot delete campaign 99 because child ledger entries reference it."),
+        "expected unwrapped reason in workspace frame:\n{clean_frame}"
+    );
+    assert!(
+        !clean_frame.contains(r#"{"reason":"#),
+        "raw JSON wrapper leaked in workspace frame:\n{clean_frame}"
+    );
+}

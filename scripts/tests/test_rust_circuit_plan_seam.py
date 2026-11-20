@@ -383,7 +383,14 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
                 plan_08["orient_router"]["mode_prior_betas"]["Ask"],
                 plan_2b["orient_router"]["mode_prior_betas"]["Ask"],
             )
-            self.assertEqual(len(plan_08["shared_induction_ledges"]), 2)
+            self.assertEqual(len(plan_08.get("shared_induction_ledges") or []), 0)
+            self.assertEqual(len(plan_08["step_zero_induction_ledges"]), 1)
+            self.assertEqual(plan_08["step_zero_induction_ledges"][0]["name"], "plan_abstain_refusal_step0")
+            self.assertEqual(len(plan_2b["step_zero_induction_ledges"]), 1)
+            self.assertEqual(len(plan_4b["step_zero_induction_ledges"]), 0)
+            self.assertIsNotNone(plan_08["payload_diodes"].get("readonly_plan_step0_diode"))
+            self.assertIsNotNone(plan_2b["payload_diodes"].get("readonly_plan_step0_diode"))
+            self.assertIsNone(plan_4b["payload_diodes"].get("readonly_plan_step0_diode"))
             self.assertEqual(
                 plan_08["payload_diodes"]["result_array_open_diode"]["promote_token_id"],
                 64331,
@@ -419,6 +426,108 @@ class TestRustCircuitPlanSeam(unittest.TestCase):
         w_u, fn = fc._get_unembedding_and_final_norm(dummy)
         self.assertEqual(tuple(w_u.shape), (250000, 16))
         self.assertEqual(tuple(fn.shape), (16,))
+
+    def test_r10_and_empty_r4_result_spans_close_gate_at_pos2_and_plan_pos0(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "res_leak.json"
+            rng = np.random.default_rng(7)
+            d = 32
+            # Build 3 episodes: ep0 = non-empty R4, ep1 = 0-row R4 (sharing R10 empty pos=3), ep2 = R10 verify
+            # Each episode: 1 OrientTrunk + 4 ModePlan:Result + 8 ModePayload:Result = 13 rows (39 total)
+            x = rng.normal(0.0, 1.0, size=(39, d))
+            # Make non-empty R4 pos=2 (row 7) and ModePlan pos=0 (row 1) distinct from R10 (row 33, row 27)
+            # and make 0-row R4 pos=3 (row 21) match R10 pos=3 (row 34) with cosine > 0.95:
+            empty_p3_dir = rng.normal(0.0, 1.0, size=(d,))
+            empty_p3_dir = empty_p3_dir / np.linalg.norm(empty_p3_dir)
+            x[34] = 4.0 * empty_p3_dir + 0.05 * rng.normal(0.0, 1.0, size=(d,))
+            x[21] = 4.0 * empty_p3_dir + 0.05 * rng.normal(0.0, 1.0, size=(d,))
+            named = {}
+            for idx, key in enumerate(
+                ["Probe", "Read", "Ask", "Write", "Result", "Abstain", "198", "763", "3301", "8631", "24624", "32451", "64331", "353"]
+            ):
+                v = [0.0] * d
+                v[idx % d] = 1.0
+                named[key] = v
+            row_banks = (
+                ["OrientTrunk"] + ["ModePlan:Result"] * 4 + ["ModePayload:Result"] * 8
+            ) * 3
+            traj_ids = [0] * 13 + [1] * 13 + [2] * 13
+            bundle = {
+                "status": "activations",
+                "model_family": "Qwen/Qwen3.5-0.8B-Base",
+                "checkpoint_revision": "test-rev",
+                "base_intermediate_size": 3584,
+                "widened_slots": 64,
+                "activations": {"15": x.round(5).tolist(), "22": x.round(5).tolist()},
+                "residuals": {"15": x.round(5).tolist(), "22": x.round(5).tolist()},
+                "row_trajectory_ids": traj_ids,
+                "capture_row_banks": row_banks,
+                "compiler_weight_geometry": {
+                    "norm_weight": [0.05] * d,
+                    "named_token_unembeddings": named,
+                },
+                "obligations": [
+                    {
+                        "obligation_id": "R1_probe_catalog_initial",
+                        "bank_name": "OrientTrunk",
+                        "expected_mode": "Probe",
+                        "layer": 22,
+                        "slot_lo": 3584,
+                        "slot_hi": 3586,
+                        "positive_prompt_indices": [0],
+                        "negative_prompt_indices": [13, 26],
+                        "background_prompt_indices": [],
+                        "v_target": [],
+                        "theta_rad": 0.5,
+                        "gate_target": 3.5,
+                        "gate_neg_target": -8.5,
+                    },
+                    {
+                        "obligation_id": "R4_result_readonly_answer",
+                        "bank_name": "OrientTrunk",
+                        "expected_mode": "Result",
+                        "layer": 22,
+                        "slot_lo": 3586,
+                        "slot_hi": 3588,
+                        "positive_prompt_indices": [0, 13],
+                        "negative_prompt_indices": [],
+                        "background_prompt_indices": [],
+                        "v_target": [],
+                        "theta_rad": 0.5,
+                        "gate_target": 3.5,
+                        "gate_neg_target": -8.5,
+                    },
+                    {
+                        "obligation_id": "R10_result_after_verify",
+                        "bank_name": "OrientTrunk",
+                        "expected_mode": "Result",
+                        "layer": 22,
+                        "slot_lo": 3588,
+                        "slot_hi": 3590,
+                        "positive_prompt_indices": [26],
+                        "negative_prompt_indices": [],
+                        "background_prompt_indices": [],
+                        "v_target": [],
+                        "theta_rad": 0.5,
+                        "gate_target": 3.5,
+                        "gate_neg_target": -8.5,
+                    },
+                ],
+            }
+            path.write_text(json.dumps(bundle))
+            res = compile_fisher_cartridge_from_captures(path, include_mode_plan=True)
+            res_ent = res["manifest"]["banks"]["ModePayload:Result"]["22"][0]
+            wg_res = torch.tensor(res_ent["w_gate"][0], dtype=torch.float32)
+            xt = torch.tensor(x, dtype=torch.float32)
+            # Non-empty R4 pos=2 (row 7) opens > +3.0; 0-row R4 pos=2 (row 20) & R10 pos=2 (row 33) close < -4.0!
+            self.assertGreater(float((xt[7] @ wg_res).item()), 3.0)
+            self.assertLess(float((xt[20] @ wg_res).item()), -4.0)
+            self.assertLess(float((xt[33] @ wg_res).item()), -4.0)
+            # ModePlan:Result pos=0 opens on R4 (rows 1, 14) and closes on R10 (row 27):
+            pr4_ent = res["manifest"]["banks"]["ModePlan:Result"]["22"][0]
+            wg_pr4 = torch.tensor(pr4_ent["w_gate"][0], dtype=torch.float32)
+            self.assertGreater(float((xt[1] @ wg_pr4).item()), 3.0)
+            self.assertLess(float((xt[27] @ wg_pr4).item()), -4.0)
 
 
 if __name__ == "__main__":

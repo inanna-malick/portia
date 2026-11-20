@@ -237,10 +237,12 @@ fn mixed_case_coexistence_mysql_exact_case_alias_shadowing_and_cte_lexical_scope
         mysql_read_lark,
         vec![
             "SELECT id, CAST(id AS SIGNED), CAST(id AS UNSIGNED), CAST(id AS CHAR) FROM users;".into(),
-            "SELECT COUNT(*), COUNT(DISTINCT id), SUM(id), COALESCE(name, 'x'), SUBSTR(name, 1, 3), REPLACE(name, 'a', 'b'), ROUND(id, 1) FROM users;".into(),
+            "SELECT COUNT(*), COUNT(DISTINCT id), SUM(id) FROM users;".into(),
+            "SELECT COALESCE(name, 'x'), SUBSTR(name, 1, 3), REPLACE(name, 'a', 'b'), ROUND(id, 1) FROM users;".into(),
             "SELECT users.id FROM users;".into(),
         ],
         vec![
+            "SELECT name, COUNT(*) FROM users;".into(),
             "SELECT u.id FROM users AS u;".into(),
             "WITH cte_u AS (SELECT id FROM users) SELECT cte_u.id FROM cte_u;".into(),
             "SELECT id FROM USERS;".into(),

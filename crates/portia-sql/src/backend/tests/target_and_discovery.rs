@@ -239,14 +239,17 @@ fn live_sqlite_discovery_probe_rows_blob_decode_and_fk_enforcement() {
 fn canonical_discovery_populates_check_constraints_fks_and_skips_broken_sqlite_views() {
     let db = SqlxMultiDbBackend::open(DbTarget::SqliteMemory).unwrap();
     db.execute_raw_setup(
-        "CREATE TABLE parents (parent_id INTEGER PRIMARY KEY);
+        "CREATE TABLE parents (parent_id INTEGER PRIMARY KEY, slug TEXT NOT NULL UNIQUE);
          CREATE TABLE quotas (
              quota_id INTEGER PRIMARY KEY,
              parent_id INTEGER NOT NULL REFERENCES parents,
              balance INTEGER NOT NULL CHECK (balance >= 0),
              tier TEXT NOT NULL,
-             CONSTRAINT chk_tier CHECK (tier IN ('FREE', 'PRO'))
+             CONSTRAINT chk_tier CHECK (tier IN ('FREE', 'PRO')),
+             UNIQUE (parent_id, tier)
          );
+         CREATE TRIGGER trg_quotas_guard BEFORE DELETE ON quotas
+         BEGIN SELECT RAISE(ABORT, 'locked'); END;
          CREATE VIEW v_quotas AS SELECT quota_id, balance FROM quotas;
          CREATE TABLE drop_me (z INT);
          CREATE VIEW v_broken AS SELECT z FROM drop_me;
@@ -258,6 +261,18 @@ fn canonical_discovery_populates_check_constraints_fks_and_skips_broken_sqlite_v
     let names: Vec<&str> = all.iter().map(|s| s.table_name.as_str()).collect();
     assert_eq!(names, vec!["parents", "quotas", "v_quotas"]);
 
+    let parents = all.iter().find(|s| s.table_name == "parents").unwrap();
+    assert_eq!(parents.referenced_by.len(), 1);
+    assert_eq!(parents.referenced_by[0].child_table, "quotas");
+    assert_eq!(parents.referenced_by[0].child_fk_column, "parent_id");
+    assert_eq!(parents.unique_constraints, vec![vec!["slug".to_string()]]);
+
+    let v_quotas = all.iter().find(|s| s.table_name == "v_quotas").unwrap();
+    assert!(v_quotas
+        .view_definition
+        .as_deref()
+        .is_some_and(|d| d.contains("SELECT quota_id, balance FROM quotas")));
+
     let base_only = db.discover_base_table_schemas().unwrap();
     let base_names: Vec<&str> = base_only.iter().map(|s| s.table_name.as_str()).collect();
     assert_eq!(base_names, vec!["parents", "quotas"]);
@@ -266,6 +281,14 @@ fn canonical_discovery_populates_check_constraints_fks_and_skips_broken_sqlite_v
     assert_eq!(single.foreign_keys.len(), 1);
     assert_eq!(single.foreign_keys[0].parent_table, "parents");
     assert_eq!(single.foreign_keys[0].parent_pk_column, "parent_id");
+    assert_eq!(
+        single.unique_constraints,
+        vec![vec!["parent_id".to_string(), "tier".to_string()]]
+    );
+    assert_eq!(single.triggers.len(), 1);
+    assert!(single.triggers[0].contains("trg_quotas_guard"));
+    let single_parents = db.discover_table_schema("parents").unwrap();
+    assert_eq!(single_parents.referenced_by, parents.referenced_by);
     assert_eq!(
         single.check_constraints,
         vec![

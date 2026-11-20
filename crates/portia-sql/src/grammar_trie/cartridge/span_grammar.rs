@@ -137,7 +137,11 @@ pub fn compile_epistemic_span_grammar(
                 bail!(
                     "Mode::Result is sealed: {}",
                     if cart.phase.write_confirm.is_vetoed() {
-                        "operator Veto is latched for the current task"
+                        if cart.phase.has_committed_write && cart.phase.unverified_committed_write {
+                            "a committed write must be verified via Mode::Read before submitting partial-commit Result"
+                        } else {
+                            "operator Veto is latched with zero committed writes (use Mode::Abstain)"
+                        }
                     } else if cart.phase.pending_write
                         != super::automaton::PendingWriteObligation::None
                     {
@@ -168,14 +172,12 @@ pub fn compile_epistemic_span_grammar(
             if !cart.abstain_legal() {
                 bail!(
                     "Mode::Abstain is sealed: {}",
-                    if cart.phase.has_committed_write
-                        && cart.phase.pending_write
-                            == super::automaton::PendingWriteObligation::None
-                        && !cart.phase.write_confirm.is_vetoed()
-                    {
-                        "a clean write has already committed in the current task without rollback or operator veto"
+                    if cart.phase.has_committed_write && !cart.probed_schemas().is_empty() {
+                        "a write has already committed in the current task (report outcome via Mode::Result)"
+                    } else if cart.has_unprobed_fk_insert_rollback_seal() {
+                        "an INSERT rolled back while an outgoing or incoming FK neighbor table remains unprobed; DESCRIBE the related table first"
                     } else {
-                        "no CHECK constraint, data, or rolled-back write has been observed on this writable session"
+                        "no data or rolled-back write has been observed on this writable session"
                     }
                 );
             }

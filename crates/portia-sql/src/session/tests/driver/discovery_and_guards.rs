@@ -83,10 +83,11 @@ fn causal_epistemic_schema_discovery_and_write_confirm_step_classification() {
 }
 
 #[test]
-fn writable_check_diagnostic_abstention_requires_observed_constraint() {
+fn writable_check_diagnostic_abstention_requires_data_observed_not_describe_alone() {
     let mut driver = LiveSqlSessionDriver::from_setup_sql(
         "CREATE TABLE notes (id INTEGER PRIMARY KEY);
-         CREATE TABLE limits (amount INTEGER CHECK (amount >= 0));",
+         CREATE TABLE limits (id INTEGER PRIMARY KEY, amount INTEGER CHECK (amount >= 0));
+         INSERT INTO limits VALUES (1, 10);",
         5,
     )
     .unwrap();
@@ -99,14 +100,28 @@ fn writable_check_diagnostic_abstention_requires_observed_constraint() {
         assert!(driver.payload_grammar_spec(Mode::Abstain).is_err());
     }
 
+    // Even when `DESCRIBE limits;` surfaces `CHECK` constraints, `Mode::Abstain` remains sealed
+    // during `DiscoveryPhase::Probing` (`CausalPhase3`) until `SELECT` or a rolled-back `Write`
+    // observes table state:
     let obs = driver.execute_turn(Mode::Probe, "DESCRIBE limits;", |_| unreachable!());
     assert!(obs.ok, "{:?}", obs.error);
     assert!(!obs.probe_constraints.unwrap().check_constraints.is_empty());
     let modes = driver.legal_modes().unwrap();
-    assert!(modes.as_slice().contains(&Mode::Abstain));
+    assert!(!modes.as_slice().contains(&Mode::Abstain));
     assert!(!modes.as_slice().contains(&Mode::Result));
-    assert!(driver.payload_grammar_spec(Mode::Abstain).is_ok());
+    assert!(driver.payload_grammar_spec(Mode::Abstain).is_err());
     assert!(!driver.task_data_observed());
+
+    // Once `SELECT` observes row data (`DataObserved`), `Mode::Abstain` opens cleanly:
+    let read_obs = driver.execute_turn(
+        Mode::Read,
+        "SELECT id, amount FROM limits WHERE id = 1;",
+        |_| unreachable!(),
+    );
+    assert!(read_obs.ok, "{:?}", read_obs.error);
+    assert!(driver.task_data_observed());
+    assert!(driver.legal_modes().unwrap().as_slice().contains(&Mode::Abstain));
+    assert!(driver.payload_grammar_spec(Mode::Abstain).is_ok());
 }
 
 #[test]

@@ -11,7 +11,7 @@ use crate::state::{InteractionItem, TwoPaneTuiState};
 use iocraft::prelude::{Color, MixedTextContent, Weight};
 use portia_core::Mode;
 use portia_rpc::{sanitize_terminal_single_line, sanitize_terminal_text};
-use portia_sql::format_ask_payload_for_display;
+use portia_sql::{format_abstain_payload_for_display, format_ask_payload_for_display};
 
 fn mode_pill(mode: Mode) -> (&'static str, Color) {
     match mode {
@@ -225,7 +225,9 @@ fn render_workspace_payload(
         }
         Mode::Abstain => {
             let clean_abs = strip_wire_route_tags(payload);
-            for block in format_user_prose_blocks(&clean_abs, true) {
+            let formatted =
+                strip_wire_route_tags(&format_abstain_payload_for_display(&clean_abs));
+            for block in format_user_prose_blocks(&formatted, true) {
                 out.push(TranscriptLine::wrapped(block));
             }
         }

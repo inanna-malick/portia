@@ -224,7 +224,13 @@ fn step_single_op(
             step_write_op(step_idx, op, driver, shadow)?;
         }
         DriverTestOp::SubmitResultAfterRead => {
-            let expected_ok = !shadow.operator_vetoed && shadow.pending_write == crate::PendingWriteObligation::None;
+            let unverified_write =
+                shadow.task_write_executed && !shadow.pending_verification_tables.is_empty();
+            let expected_ok = if shadow.operator_vetoed {
+                shadow.task_write_executed && !unverified_write
+            } else {
+                shadow.pending_write == crate::PendingWriteObligation::None
+            };
             let obs = driver.execute_turn(
                 Mode::Result,
                 r#"{"rows":[],"summary":"verified observation summary"}"#,

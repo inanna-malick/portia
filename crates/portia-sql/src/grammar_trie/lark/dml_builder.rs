@@ -1,5 +1,6 @@
 //! Programmatic ANSI SQL Lark assembler with per-table scoped `UPDATE`, arity- & type-matched
-//! `INSERT` (including 2-state required non-integer PK tracking), and `DELETE` rules.
+//! `INSERT` (including 2-state required non-integer PK tracking and Postgres `Boolean` typing),
+//! and `DELETE` rules.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -12,6 +13,7 @@ use super::keywords_and_idents::{
 };
 use super::numeric_exprs::{
     classify_typed_column_partition, column_homonym_key, emit_typed_expr_rules,
+    is_postgres_strict_boolean,
 };
 use super::select_scoping::{
     emit_scoped_expr_family, emit_select_scoping_rules, EpochReadScope, ScopedColumnTyping,
@@ -28,6 +30,7 @@ const MAX_EXACT_EXPLICIT_INSERT_ARITY: usize = 32;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PositionalSlotKind {
     NumericNonStr,
+    PostgresBool,
     GeneralExpr,
 }
 
@@ -35,28 +38,23 @@ impl PositionalSlotKind {
     const fn lark_nonterminal(self) -> &'static str {
         match self {
             Self::NumericNonStr => "insert_num_val",
+            Self::PostgresBool => "insert_pg_bool_val",
             Self::GeneralExpr => "insert_any_val",
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum TableUpdateAssignKind {
-    UntypedAnyColumn,
-    NumericOnly {
-        num_term_name: String,
-        num_term_def: String,
-    },
-    NonNumericOnly {
-        non_num_term_name: String,
-        non_num_term_def: String,
-    },
-    Mixed {
-        num_term_name: String,
-        num_term_def: String,
-        non_num_term_name: String,
-        non_num_term_def: String,
-    },
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct TableUpdateAssignSpec {
+    num_term: Option<(String, String)>,
+    non_num_term: Option<(String, String)>,
+    bool_term: Option<(String, String)>,
+}
+
+impl TableUpdateAssignSpec {
+    fn is_untyped(&self) -> bool {
+        self.num_term.is_none() && self.non_num_term.is_none() && self.bool_term.is_none()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,7 +79,7 @@ enum TableInsertSpec {
 struct CompiledTableDmlSpec {
     tbl_term_name: String,
     tbl_term_def: String,
-    update_assign: TableUpdateAssignKind,
+    update_assign: TableUpdateAssignSpec,
     insert_spec: TableInsertSpec,
 }
 
@@ -113,44 +111,50 @@ fn compile_table_update_assign(
     table_idx: usize,
     cols: &[&ColumnSchema],
     dialect: SqlDialectKind,
-) -> TableUpdateAssignKind {
+) -> TableUpdateAssignSpec {
     if cols.is_empty() {
-        return TableUpdateAssignKind::UntypedAnyColumn;
+        return TableUpdateAssignSpec::default();
     }
-    let non_num_keys: BTreeSet<String> = cols
-        .iter()
-        .filter(|col| !col.col_type.is_numeric())
-        .map(|col| column_homonym_key(col.name.trim(), dialect))
-        .collect();
-    let (mut num_names, mut non_num_names) = (Vec::new(), Vec::new());
+    let mut seen_num = BTreeSet::new();
+    let mut seen_bool = BTreeSet::new();
+    let mut seen_other = BTreeSet::new();
+    for col in cols {
+        let key = column_homonym_key(col.name.trim(), dialect);
+        if col.col_type.is_numeric() {
+            seen_num.insert(key);
+        } else if is_postgres_strict_boolean(col.col_type, dialect) {
+            seen_bool.insert(key);
+        } else {
+            seen_other.insert(key);
+        }
+    }
+    let (mut num_names, mut non_num_names, mut bool_names) = (Vec::new(), Vec::new(), Vec::new());
     for col in cols {
         let trimmed = col.name.trim();
-        if non_num_keys.contains(&column_homonym_key(trimmed, dialect)) {
-            non_num_names.push(trimmed);
-        } else {
-            num_names.push(trimmed);
+        let key = column_homonym_key(trimmed, dialect);
+        match (
+            seen_num.contains(&key),
+            seen_bool.contains(&key),
+            seen_other.contains(&key),
+        ) {
+            (true, false, false) => num_names.push(trimmed),
+            (false, true, false) => bool_names.push(trimmed),
+            _ => non_num_names.push(trimmed),
         }
     }
     let num_term_name = format!("SCHEMA_T{table_idx}_NUM_COL_IDENT");
     let non_num_term_name = format!("SCHEMA_T{table_idx}_NON_NUM_COL_IDENT");
-    let num_def = compile_schema_ident_terminal(num_names, &num_term_name, dialect);
-    let non_num_def = compile_schema_ident_terminal(non_num_names, &non_num_term_name, dialect);
-    match (num_def, non_num_def) {
-        (Some(num_term_def), Some(non_num_term_def)) => TableUpdateAssignKind::Mixed {
-            num_term_name,
-            num_term_def,
-            non_num_term_name,
-            non_num_term_def,
-        },
-        (Some(num_term_def), None) => TableUpdateAssignKind::NumericOnly {
-            num_term_name,
-            num_term_def,
-        },
-        (None, Some(non_num_term_def)) => TableUpdateAssignKind::NonNumericOnly {
-            non_num_term_name,
-            non_num_term_def,
-        },
-        (None, None) => TableUpdateAssignKind::UntypedAnyColumn,
+    let bool_term_name = format!("SCHEMA_T{table_idx}_BOOL_COL_IDENT");
+    let num_term = compile_schema_ident_terminal(num_names, &num_term_name, dialect)
+        .map(|def| (num_term_name, def));
+    let non_num_term = compile_schema_ident_terminal(non_num_names, &non_num_term_name, dialect)
+        .map(|def| (non_num_term_name, def));
+    let bool_term = compile_schema_ident_terminal(bool_names, &bool_term_name, dialect)
+        .map(|def| (bool_term_name, def));
+    TableUpdateAssignSpec {
+        num_term,
+        non_num_term,
+        bool_term,
     }
 }
 
@@ -227,6 +231,8 @@ fn compile_table_dml_specs(
                     .map(|c| {
                         if c.col_type.is_numeric() {
                             PositionalSlotKind::NumericNonStr
+                        } else if is_postgres_strict_boolean(c.col_type, dialect) {
+                            PositionalSlotKind::PostgresBool
                         } else {
                             PositionalSlotKind::GeneralExpr
                         }
@@ -275,28 +281,30 @@ fn emit_per_table_write_dml_rules(
         let tbl = &spec.tbl_term_name;
         let wp = format!("w{i}_");
 
-        let dml_typing = match &spec.update_assign {
-            TableUpdateAssignKind::UntypedAnyColumn => ScopedColumnTyping::NonNumericOnly {
-                non_num_col_ref_rhs: format!("( {tbl} \".\" )? any_name"),
-            },
-            TableUpdateAssignKind::NumericOnly { num_term_name, .. } => {
-                ScopedColumnTyping::NumericOnly {
-                    num_col_ref_rhs: format!("( {tbl} \".\" )? {num_term_name}"),
-                }
+        let dml_typing = if spec.update_assign.is_untyped() {
+            ScopedColumnTyping {
+                num_col_ref_rhs: None,
+                non_num_col_ref_rhs: Some(format!("( {tbl} \".\" )? any_name")),
+                bool_col_ref_rhs: None,
             }
-            TableUpdateAssignKind::NonNumericOnly {
-                non_num_term_name, ..
-            } => ScopedColumnTyping::NonNumericOnly {
-                non_num_col_ref_rhs: format!("( {tbl} \".\" )? {non_num_term_name}"),
-            },
-            TableUpdateAssignKind::Mixed {
-                num_term_name,
-                non_num_term_name,
-                ..
-            } => ScopedColumnTyping::Mixed {
-                num_col_ref_rhs: format!("( {tbl} \".\" )? {num_term_name}"),
-                non_num_col_ref_rhs: format!("( {tbl} \".\" )? {non_num_term_name}"),
-            },
+        } else {
+            ScopedColumnTyping {
+                num_col_ref_rhs: spec
+                    .update_assign
+                    .num_term
+                    .as_ref()
+                    .map(|(n, _)| format!("( {tbl} \".\" )? {n}")),
+                non_num_col_ref_rhs: spec
+                    .update_assign
+                    .non_num_term
+                    .as_ref()
+                    .map(|(nn, _)| format!("( {tbl} \".\" )? {nn}")),
+                bool_col_ref_rhs: spec
+                    .update_assign
+                    .bool_term
+                    .as_ref()
+                    .map(|(b, _)| format!("( {tbl} \".\" )? {b}")),
+            }
         };
         emit_scoped_expr_family(out, &wp, &dml_typing, false, false);
 
@@ -304,44 +312,36 @@ fn emit_per_table_write_dml_rules(
             out,
             "update_t{i}\t: K_UPDATE {tbl} K_SET assign_t{i} ( \",\" assign_t{i} ){{0,3}} K_WHERE {wp}expr"
         );
-        match &spec.update_assign {
-            TableUpdateAssignKind::UntypedAnyColumn => {
-                let _ = writeln!(out, "assign_t{i}\t: any_name \"=\" {wp}expr");
-            }
-            TableUpdateAssignKind::NumericOnly {
-                num_term_name,
-                num_term_def,
-            } => {
-                let _ = writeln!(out, "assign_t{i}\t: {num_term_name} \"=\" {wp}non_str_expr");
+        if spec.update_assign.is_untyped() {
+            let _ = writeln!(out, "assign_t{i}\t: any_name \"=\" {wp}expr");
+        } else {
+            let mut assign_branches = Vec::with_capacity(3);
+            if let Some((ref num_term_name, ref num_term_def)) = spec.update_assign.num_term {
+                assign_branches.push(format!("{num_term_name} \"=\" {wp}non_str_expr"));
                 terminal_defs.push(num_term_def.clone());
             }
-            TableUpdateAssignKind::NonNumericOnly {
-                non_num_term_name,
-                non_num_term_def,
-            } => {
-                let _ = writeln!(out, "assign_t{i}\t: {non_num_term_name} \"=\" {wp}expr");
+            if let Some((ref non_num_term_name, ref non_num_term_def)) =
+                spec.update_assign.non_num_term
+            {
+                assign_branches.push(format!("{non_num_term_name} \"=\" {wp}expr"));
                 terminal_defs.push(non_num_term_def.clone());
             }
-            TableUpdateAssignKind::Mixed {
-                num_term_name,
-                num_term_def,
-                non_num_term_name,
-                non_num_term_def,
-            } => {
+            if let Some((ref bool_term_name, ref bool_term_def)) = spec.update_assign.bool_term {
                 let _ = writeln!(
                     out,
-                    "assign_t{i}\t: {num_term_name} \"=\" {wp}non_str_expr | {non_num_term_name} \"=\" {wp}expr"
+                    "{wp}bool_assign_expr\t: K_NOT? ( K_TRUE | K_FALSE | K_NULL | {wp}bool_cmp_expr | \"(\" {wp}bool_assign_expr \")\" | CAST_OPEN {wp}expr K_AS \"BOOLEAN\"i \")\" | COALESCE_OPEN {wp}bool_assign_expr ( \",\" {wp}bool_assign_expr ){{1,3}} \")\" )"
                 );
-                terminal_defs.push(num_term_def.clone());
-                terminal_defs.push(non_num_term_def.clone());
+                assign_branches.push(format!("{bool_term_name} \"=\" {wp}bool_assign_expr"));
+                terminal_defs.push(bool_term_def.clone());
             }
+            let _ = writeln!(out, "assign_t{i}\t: {}", assign_branches.join(" | "));
         }
 
         match &spec.insert_spec {
             TableInsertSpec::UntypedAnyColumns => {
                 let _ = writeln!(
                     out,
-                    "insert_t{i}\t: K_INSERT K_INTO {tbl} ( \"(\" any_name ( \",\" any_name )* \")\" )? K_VALUES \"(\" insert_any_val ( \",\" insert_any_val )* \")\" ( \",\" \"(\" insert_any_val ( \",\" insert_any_val )* \")\" )*"
+                    "insert_t{i}\t: K_INSERT K_INTO {tbl} ( \"(\" any_name ( \",\" any_name ){{0,31}} \")\" )? K_VALUES \"(\" insert_any_val ( \",\" insert_any_val ){{0,31}} \")\" ( \",\" \"(\" insert_any_val ( \",\" insert_any_val ){{0,31}} \")\" ){{0,15}}"
                 );
             }
             TableInsertSpec::TypedColumns {
@@ -363,7 +363,9 @@ fn emit_per_table_write_dml_rules(
                         "tuple_full_t{i}\t: \"(\" {} \")\"",
                         full_slots.join(" \",\" ")
                     );
-                    tail_branches.push(format!("K_VALUES tuple_full_t{i} ( \",\" tuple_full_t{i} )*"));
+                    tail_branches.push(format!(
+                        "K_VALUES tuple_full_t{i} ( \",\" tuple_full_t{i} ){{0,15}}"
+                    ));
                 }
                 tail_branches.push(format!("\"(\" insert_open_1_t{i}"));
                 let _ = writeln!(out, "insert_t{i}\t: K_INSERT K_INTO {tbl} insert_tail_t{i}");
@@ -396,11 +398,11 @@ fn emit_per_table_write_dml_rules(
                         needs_nine_plus = true;
                         let _ = writeln!(
                             out,
-                            "insert_open_unseen_{exact_cap}_t{i}\t: {pk_t} ( \")\" insert_after_cols_{exact_cap} | \",\" {col_term_name} ( \",\" {col_term_name} )* \")\" insert_after_cols_overflow ) | {oth_t} \",\" ( {oth_t} \",\" )* {pk_t} ( \",\" {col_term_name} )* \")\" insert_after_cols_overflow"
+                            "insert_open_unseen_{exact_cap}_t{i}\t: {pk_t} ( \")\" insert_after_cols_{exact_cap} | \",\" {col_term_name} ( \",\" {col_term_name} ){{0,15}} \")\" insert_after_cols_overflow ) | {oth_t} \",\" ( {oth_t} \",\" ){{0,15}} {pk_t} ( \",\" {col_term_name} ){{0,15}} \")\" insert_after_cols_overflow"
                         );
                         let _ = writeln!(
                             out,
-                            "insert_open_seen_{exact_cap}_t{i}\t: {col_term_name} ( \")\" insert_after_cols_{exact_cap} | \",\" {col_term_name} ( \",\" {col_term_name} )* \")\" insert_after_cols_overflow )"
+                            "insert_open_seen_{exact_cap}_t{i}\t: {col_term_name} ( \")\" insert_after_cols_{exact_cap} | \",\" {col_term_name} ( \",\" {col_term_name} ){{0,15}} \")\" insert_after_cols_overflow )"
                         );
                     } else {
                         let _ = writeln!(
@@ -424,7 +426,7 @@ fn emit_per_table_write_dml_rules(
                         needs_nine_plus = true;
                         let _ = writeln!(
                             out,
-                            "insert_open_{exact_cap}_t{i}\t: {col_term_name} ( \")\" insert_after_cols_{exact_cap} | \",\" {col_term_name} ( \",\" {col_term_name} )* \")\" insert_after_cols_overflow )"
+                            "insert_open_{exact_cap}_t{i}\t: {col_term_name} ( \")\" insert_after_cols_{exact_cap} | \",\" {col_term_name} ( \",\" {col_term_name} ){{0,15}} \")\" insert_after_cols_overflow )"
                         );
                     } else {
                         let _ = writeln!(
@@ -445,7 +447,7 @@ fn emit_per_table_write_dml_rules(
         let expr_slots = vec!["insert_any_val"; n].join(" \",\" ");
         let _ = writeln!(
             out,
-            "insert_after_cols_{n}\t: K_VALUES insert_tuple_{n} ( \",\" insert_tuple_{n} )*"
+            "insert_after_cols_{n}\t: K_VALUES insert_tuple_{n} ( \",\" insert_tuple_{n} ){{0,15}}"
         );
         let _ = writeln!(out, "insert_tuple_{n}\t: \"(\" {expr_slots} \")\"");
     }
@@ -453,11 +455,11 @@ fn emit_per_table_write_dml_rules(
         let cap_slots = ["insert_any_val"; MAX_EXACT_EXPLICIT_INSERT_ARITY].join(" \",\" ");
         let _ = writeln!(
             out,
-            "insert_after_cols_overflow\t: K_VALUES insert_tuple_overflow ( \",\" insert_tuple_overflow )*"
+            "insert_after_cols_overflow\t: K_VALUES insert_tuple_overflow ( \",\" insert_tuple_overflow ){{0,15}}"
         );
         let _ = writeln!(
             out,
-            "insert_tuple_overflow\t: \"(\" {cap_slots} ( \",\" insert_any_val )+ \")\""
+            "insert_tuple_overflow\t: \"(\" {cap_slots} ( \",\" insert_any_val ){{1,16}} \")\""
         );
     }
 }

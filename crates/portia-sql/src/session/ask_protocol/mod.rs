@@ -6,7 +6,10 @@ pub mod widget;
 mod tests;
 
 pub use portia_core::{WriteConfirmReply, WriteConfirmState};
-pub use widget::{extract_ask_interaction_mode, format_ask_payload_for_display};
+pub use widget::{
+    extract_ask_interaction_mode, format_abstain_payload_for_display,
+    format_ask_payload_for_display,
+};
 
 use super::observation::DriverObservation;
 use anyhow::{bail, Result};

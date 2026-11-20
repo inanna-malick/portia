@@ -10,24 +10,55 @@ use portia_core::bpe::{heal_delimiter_crossing, TOKEN_NEWLINE};
 use portia_core::relay::{RelayPhase, PLAN_BODY_SINGLE_LINE_LARK};
 use portia_core::{CartridgeBank, GrammarCartridgeSpec, Mode, PenOwner};
 
-/// Returns `true` when `raw_plan` has accumulated `>= 14` Unicode scalar values and just finished
-/// a complete sentence ending in ASCII or fullwidth punctuation after a two-character word
-/// (excluding numbered list/decimal prefixes such as `"1."`, `"2."`, or `"v1.2."`).
+#[inline]
+fn is_cjk_or_kana(c: char) -> bool {
+    matches!(
+        c,
+        '\u{3040}'..='\u{30FF}'
+            | '\u{31F0}'..='\u{31FF}'
+            | '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{AC00}'..='\u{D7AF}'
+            | '\u{F900}'..='\u{FAFF}'
+            | '\u{FF65}'..='\u{FF9F}'
+            | '\u{20000}'..='\u{2FA1F}'
+    )
+}
+
+#[inline]
+fn plan_char_display_width(c: char) -> usize {
+    if is_cjk_or_kana(c) || matches!(c, '\u{3000}'..='\u{303F}' | '\u{FF01}'..='\u{FF60}') {
+        2
+    } else {
+        1
+    }
+}
+
+/// Returns `true` when `raw_plan` has accumulated `>= 14` display-width units (weighting CJK/kana
+/// and fullwidth punctuation as `2` units) and just finished a complete sentence ending in ASCII
+/// or fullwidth punctuation after a `>= 2`-char tail word (or a 1-char CJK/kana tail word before
+/// `'。'/'！'/'？'`, excluding numbered list/decimal prefixes such as `"1."`, `"2."`, or `"v1.2."`).
 #[must_use]
 pub fn plan_ended_complete_sentence(raw_plan: &str) -> bool {
-    if raw_plan.chars().count() < 14 {
+    let width: usize = raw_plan.chars().map(plan_char_display_width).sum();
+    if width < 14 {
         return false;
     }
+    let ended_cjk_punct = raw_plan.ends_with(['。', '！', '？']);
     let Some(stripped) = raw_plan.strip_suffix(['.', '。', '!', '?', '！', '？']) else {
         return false;
     };
-    let unquoted = stripped.trim_end_matches(['"', '\'', '`', ')', ']']);
+    let unquoted = stripped.trim_end_matches([
+        '"', '\'', '`', ')', ']', '”', '’', '」', '』', '）', '】',
+    ]);
     let tail_word: String = unquoted
         .chars()
         .rev()
         .take_while(|c| c.is_alphanumeric() || *c == '_')
         .collect();
-    tail_word.chars().count() >= 2 && tail_word.chars().any(char::is_alphabetic)
+    let long_enough = tail_word.chars().count() >= 2
+        || (ended_cjk_punct && tail_word.chars().any(is_cjk_or_kana));
+    long_enough && tail_word.chars().any(char::is_alphabetic)
 }
 
 pub(super) struct PlanCalibrationOutcome {

@@ -1,5 +1,6 @@
 //! Canonical SQLite catalog discovery (`sqlite_master`, `PRAGMA table_info`,
-//! `PRAGMA foreign_key_list`, `CREATE VIEW` computed column-type inference, and `CHECK (...)` DDL extraction).
+//! `PRAGMA foreign_key_list`, `PRAGMA index_list`/`index_info`, trigger & view DDL metadata,
+//! `CREATE VIEW` computed column-type inference, and `CHECK (...)` DDL extraction).
 //!
 //! Serves as the single source of truth for SQLite schema introspection across `backend`,
 //! `grammar_trie`, `session`, and `relational_ast` (`0` duplicate `PRAGMA` stacks).
@@ -165,6 +166,53 @@ async fn query_pragma_foreign_keys(
     Ok(fks)
 }
 
+async fn query_pragma_unique_constraints(
+    pool: &SqlitePool,
+    table_name: &str,
+) -> Result<Vec<Vec<String>>> {
+    let q = SqlDialectKind::Sqlite.quote_ident(table_name);
+    let idx_rows = sqlx::query(&format!("PRAGMA index_list({q})"))
+        .fetch_all(pool)
+        .await?;
+    let mut uniques = Vec::new();
+    for r in idx_rows {
+        let idx_name: String = r.try_get(1)?;
+        let is_unique = r.try_get::<i64, _>(2).unwrap_or(0) != 0;
+        let origin: String = r.try_get(3).unwrap_or_default();
+        let is_partial = r.try_get::<i64, _>(4).unwrap_or(0) != 0;
+        if !is_unique || origin.eq_ignore_ascii_case("pk") || is_partial {
+            continue;
+        }
+        let idx_q = SqlDialectKind::Sqlite.quote_ident(&idx_name);
+        let info_rows = sqlx::query(&format!("PRAGMA index_info({idx_q})"))
+            .fetch_all(pool)
+            .await?;
+        let mut cols: Vec<(i64, String)> = Vec::with_capacity(info_rows.len());
+        let mut has_expr_col = false;
+        for ir in info_rows {
+            let seqno: i64 = ir.try_get(0).unwrap_or(0);
+            match ir.try_get::<Option<String>, _>(2)?.filter(|s| !s.is_empty()) {
+                Some(col_name) => cols.push((seqno, col_name)),
+                None => {
+                    has_expr_col = true;
+                    break;
+                }
+            }
+        }
+        if !has_expr_col && !cols.is_empty() {
+            cols.sort_by_key(|(seq, _)| *seq);
+            uniques.push(cols.into_iter().map(|(_, c)| c).collect());
+        }
+    }
+    uniques.sort();
+    uniques.dedup();
+    Ok(uniques)
+}
+
+fn compact_sql_ddl(ddl: &str) -> String {
+    ddl.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 pub(super) async fn discover_sqlite_schemas(
     pool: &SqlitePool,
     include_counts: bool,
@@ -177,6 +225,25 @@ pub(super) async fn discover_sqlite_schemas(
     };
     let rels: Vec<(String, String, Option<String>)> =
         sqlx::query_as(master_sql).fetch_all(pool).await?;
+
+    let trigger_rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT tbl_name, name, sql FROM sqlite_master WHERE type = 'trigger' AND name NOT LIKE 'sqlite_%' ORDER BY tbl_name, name",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+    let mut triggers_by_lower_tbl: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (tbl_name, trig_name, trig_sql) in trigger_rows {
+        let rendered = trig_sql
+            .as_deref()
+            .map(compact_sql_ddl)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(trig_name);
+        triggers_by_lower_tbl
+            .entry(tbl_name.to_ascii_lowercase())
+            .or_default()
+            .push(rendered);
+    }
 
     let mut by_name: BTreeMap<String, TableSchema> = BTreeMap::new();
     let mut pk_map: BTreeMap<String, Option<String>> = BTreeMap::new();
@@ -204,6 +271,10 @@ pub(super) async fn discover_sqlite_schemas(
             .as_deref()
             .map(extract_sqlite_check_exprs_from_ddl)
             .unwrap_or_default();
+        let uniques = query_pragma_unique_constraints(pool, name).await?;
+        let triggers = triggers_by_lower_tbl
+            .remove(&name.to_ascii_lowercase())
+            .unwrap_or_default();
 
         pk_map.insert(name.to_lowercase(), first_pk);
         by_name.insert(
@@ -211,7 +282,9 @@ pub(super) async fn discover_sqlite_schemas(
             TableSchema::new(name.clone(), cols)
                 .with_relation_kind(RelationKind::BaseTable)
                 .with_row_count(cnt.max(0) as usize)
-                .with_check_constraints(checks),
+                .with_check_constraints(checks)
+                .with_unique_constraints(uniques)
+                .with_triggers(triggers),
         );
     }
 
@@ -280,9 +353,19 @@ pub(super) async fn discover_sqlite_schemas(
                     still_pending.push(view);
                 } else {
                     let cols = materialize_view_columns(view.raw_cols, view.ddl_opt, &by_name);
+                    let view_def = view
+                        .ddl_opt
+                        .map(compact_sql_ddl)
+                        .filter(|s| !s.is_empty());
+                    let triggers = triggers_by_lower_tbl
+                        .remove(&lower_self)
+                        .unwrap_or_default();
                     by_name.insert(
                         view.name.to_string(),
-                        TableSchema::new(view.name, cols).with_relation_kind(RelationKind::View),
+                        TableSchema::new(view.name, cols)
+                            .with_relation_kind(RelationKind::View)
+                            .with_triggers(triggers)
+                            .with_view_definition(view_def),
                     );
                     progressed = true;
                 }
@@ -295,14 +378,26 @@ pub(super) async fn discover_sqlite_schemas(
 
         for view in pending {
             let cols = materialize_view_columns(view.raw_cols, view.ddl_opt, &by_name);
+            let view_def = view
+                .ddl_opt
+                .map(compact_sql_ddl)
+                .filter(|s| !s.is_empty());
+            let triggers = triggers_by_lower_tbl
+                .remove(&view.name.to_ascii_lowercase())
+                .unwrap_or_default();
             by_name.insert(
                 view.name.to_string(),
-                TableSchema::new(view.name, cols).with_relation_kind(RelationKind::View),
+                TableSchema::new(view.name, cols)
+                    .with_relation_kind(RelationKind::View)
+                    .with_triggers(triggers)
+                    .with_view_definition(view_def),
             );
         }
     }
 
-    Ok(by_name.into_values().collect())
+    let mut out: Vec<TableSchema> = by_name.into_values().collect();
+    super::populate_incoming_referenced_by(&mut out, SqlDialectKind::Sqlite);
+    Ok(out)
 }
 
 pub(super) async fn discover_single_sqlite_schema(
@@ -313,38 +408,6 @@ pub(super) async fn discover_single_sqlite_schema(
     if raw_cols.is_empty() {
         return Ok(TableSchema::new(table_name, Vec::new()));
     }
-
-    let master_entries: Vec<(String, String, Option<String>)> = sqlx::query_as(
-        "SELECT name, type, sql FROM sqlite_master WHERE type IN ('table', 'view') AND lower(name) = lower(?1)",
-    )
-    .bind(table_name)
-    .fetch_all(pool)
-    .await?;
-
-    let matched = master_entries
-        .iter()
-        .find(|(n, _, _)| n == table_name)
-        .or_else(|| master_entries.first());
-
-    let Some((_, kind, ddl_opt)) = matched else {
-        return Ok(TableSchema::new(
-            table_name,
-            materialize_base_columns(raw_cols),
-        ));
-    };
-
-    if kind.eq_ignore_ascii_case("view") {
-        let schemas = discover_sqlite_schemas(pool, false, true).await?;
-        return Ok(super::resolve_discovered_table_schema(schemas, table_name));
-    }
-
-    let cols = materialize_base_columns(raw_cols);
-    let checks = ddl_opt
-        .as_deref()
-        .map(extract_sqlite_check_exprs_from_ddl)
-        .unwrap_or_default();
-    let fks = query_pragma_foreign_keys(pool, table_name, None).await?;
-    Ok(TableSchema::new(table_name, cols)
-        .with_foreign_keys(fks)
-        .with_check_constraints(checks))
+    let schemas = discover_sqlite_schemas(pool, false, true).await?;
+    Ok(super::resolve_discovered_table_schema(schemas, table_name))
 }

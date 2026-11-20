@@ -90,7 +90,8 @@ pub(super) struct ShadowSqliteEpistemicModel {
     pub(super) read_tables: BTreeSet<TableName>,
     pub(super) seen_reads_at_version: Option<(u64, BTreeSet<&'static str>)>,
     pub(super) epoch_read_tables_at_version: Option<(u64, BTreeSet<TableName>)>,
-    pub(super) rejected_write_ops_at_version: Option<(u64, BTreeSet<crate::SqlWriteOp>)>,
+    pub(super) rejected_write_ops_at_version:
+        Option<(u64, BTreeSet<(crate::SqlWriteOp, &'static str)>)>,
     pub(super) unchanged_repeat_read_at_version: Option<u64>,
     pub(super) ask_answered_in_task: bool,
     pub(super) pending_write: crate::PendingWriteObligation,
@@ -138,7 +139,7 @@ impl ShadowSqliteEpistemicModel {
         self.task_probes_executed += 1;
     }
 
-    pub(super) fn observe_rejected_write(&mut self, op: crate::SqlWriteOp) {
+    pub(super) fn observe_rejected_write(&mut self, op: crate::SqlWriteOp, target_table: &'static str) {
         let ver = self.db_version;
         let (ep, ops) = self
             .rejected_write_ops_at_version
@@ -147,7 +148,19 @@ impl ShadowSqliteEpistemicModel {
             ops.clear();
             *ep = ver;
         }
-        ops.insert(op);
+        ops.insert((op, target_table));
+    }
+
+    fn has_unprobed_fk_neighbor(&self, target_table: &str) -> bool {
+        if !self.probed_tables.contains(&TableName::from(target_table)) {
+            return false;
+        }
+        let fk_nbr: Option<&str> = match target_table {
+            "accounts" => Some("audit_log"),
+            "audit_log" => Some("accounts"),
+            _ => None,
+        };
+        fk_nbr.is_some_and(|nbr| !self.probed_tables.contains(&TableName::from(nbr)))
     }
 
     pub(super) fn observe_read(&mut self, sql_tag: &'static str, tables: &[&str]) {
@@ -223,12 +236,21 @@ impl ShadowSqliteEpistemicModel {
                 }
                 Some(_) | None => !self.probed_tables.is_empty(),
             };
+        let unprobed_fk_insert_seal = probe_ok
+            && match &self.rejected_write_ops_at_version {
+                Some((ep, ops)) if *ep == self.db_version => ops.iter().any(|(op, tbl)| {
+                    *op == crate::SqlWriteOp::Insert && self.has_unprobed_fk_neighbor(tbl)
+                }),
+                Some(_) | None => false,
+            };
         let unprobed_rollback_seal = probe_ok
             && match &self.rejected_write_ops_at_version {
                 Some((ep, ops)) if *ep == self.db_version && !ops.is_empty() => {
                     repeat_exhausted
-                        || ops.contains(&crate::SqlWriteOp::Insert)
-                        || ops.contains(&crate::SqlWriteOp::Delete)
+                        || ops.iter().any(|(op, tbl)| {
+                            matches!(op, crate::SqlWriteOp::Insert | crate::SqlWriteOp::Delete)
+                                && self.has_unprobed_fk_neighbor(tbl)
+                        })
                 }
                 Some(_) | None => false,
             };
@@ -240,10 +262,18 @@ impl ShadowSqliteEpistemicModel {
             && !unverified_write
             && !unprobed_rollback_seal
             && !blind_rollback;
-        let result_ok = any_probed && data_observed && !self.operator_vetoed && !pending;
-        let post_commit_clean = self.task_write_executed && !self.operator_vetoed && !pending;
-        let abstain_ok =
-            !post_commit_clean && (self.operator_vetoed || self.read_only || data_observed || pending);
+        let result_ok = if self.operator_vetoed {
+            any_probed && self.task_write_executed && !unverified_write && data_observed
+        } else {
+            any_probed && data_observed && !pending
+        };
+        let post_commit_sealed =
+            any_probed && self.task_write_executed && (self.operator_vetoed || !pending);
+        let abstain_ok = !post_commit_sealed
+            && (self.operator_vetoed
+                || self.read_only
+                || ((self.task_write_executed || !unprobed_fk_insert_seal)
+                    && (data_observed || pending)));
         let read_ok = any_probed
             && !(repeat_exhausted
                 && !unread_probed_nonempty

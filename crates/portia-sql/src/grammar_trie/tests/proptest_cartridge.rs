@@ -180,9 +180,10 @@ proptest! {
             && (task_phase == DiscoveryPhase::TaskStart
                 || task_phase == DiscoveryPhase::DataObserved
                 || pending_write != PendingWriteObligation::None);
-        let post_commit_clean =
-            has_committed_write && pending_write == PendingWriteObligation::None && !vetoed;
-        let abstain_ok = !post_commit_clean
+        let committed_on_probed = has_committed_write && !probed_view.is_empty();
+        let post_commit_sealed =
+            committed_on_probed && (vetoed || pending_write == PendingWriteObligation::None);
+        let abstain_ok = !post_commit_sealed
             && (vetoed
                 || read_only
                 || empty_discovered_cat
@@ -199,7 +200,14 @@ proptest! {
             prop_assert_eq!(modes.contains(&Mode::Result), empty_discovered_cat && !vetoed && pending_write == PendingWriteObligation::None);
             prop_assert_eq!(modes.contains(&Mode::Abstain), abstain_ok);
         } else {
-            let exp_res = !vetoed && pending_write == PendingWriteObligation::None && task_phase == DiscoveryPhase::DataObserved;
+            let exp_res = if vetoed {
+                committed_on_probed
+                    && !unverified_committed_write
+                    && task_phase == DiscoveryPhase::DataObserved
+            } else {
+                pending_write == PendingWriteObligation::None
+                    && task_phase == DiscoveryPhase::DataObserved
+            };
             let exp_write = !read_only
                 && !vetoed
                 && !unverified_committed_write
