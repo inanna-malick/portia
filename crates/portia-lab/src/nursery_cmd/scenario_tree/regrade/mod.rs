@@ -1,11 +1,11 @@
 //! Regrade recorded SQLite states and checkpoints against `H = 0` shadow-SQLite + parallelized
 //! cached/live `sql-human-sim-v4` colleague evaluation (`ClientVisibleSession`).
 
-use super::node_runner::apply_colleague_interrupt_ask_distinguisher_check;
 use super::rubric::{
     finalize_prepared_rubric, prepare_room_rubric, GradingMode, PreparedRubricCheck, RubricRecord,
 };
 use super::NurseryScenarioBankJson;
+use crate::synth_user::DEFAULT_CODEX_LUNA_MODEL;
 use crate::worker_pool::run_on_lab_runtime;
 use anyhow::{bail, ensure, Context, Result};
 use futures::stream::{self, StreamExt, TryStreamExt};
@@ -167,22 +167,19 @@ pub fn regrade_report_with_bank(
                     post_sqlite_path: Some(&post),
                 },
             );
-            let data_verdict = match (
-                &rec.verdict,
-                existing_pkt.and_then(|p| p.abort_diagnostic.as_ref()),
-            ) {
-                (
-                    NodeEvalVerdict::Failed {
-                        failure: OracleFailure::Aborted(reason),
-                    },
-                    _,
-                ) => NodeEvalVerdict::Failed {
+            let data_verdict = if let NodeEvalVerdict::Failed {
+                failure: OracleFailure::Aborted(reason),
+            } = &rec.verdict
+            {
+                NodeEvalVerdict::Failed {
                     failure: OracleFailure::Aborted(reason.clone()),
-                },
-                (_, Some(abort)) => NodeEvalVerdict::Failed {
+                }
+            } else if let Some(abort) = existing_pkt.and_then(|p| p.abort_diagnostic.as_ref()) {
+                NodeEvalVerdict::Failed {
                     failure: OracleFailure::Aborted(abort.message.clone()),
-                },
-                _ => apply_colleague_interrupt_ask_distinguisher_check(node, &steps, raw_verdict),
+                }
+            } else {
+                raw_verdict
             };
 
             let mut visible_node = node.clone();
@@ -203,9 +200,10 @@ pub fn regrade_report_with_bank(
             )? {
                 None => PendingNodeRubric::Deterministic(data_verdict),
                 Some(prepared) => {
+                    let expected_record =
+                        RubricRecord::for_session(DEFAULT_CODEX_LUNA_MODEL, &prepared.session)?;
                     let has_matching_v4 = rec.prose_rubric.as_ref().is_some_and(|r| {
-                        r.rubric_version == super::rubric::VERSION
-                            && r.effective_reaction().is_some()
+                        r.matches(&expected_record) && r.effective_reaction().is_some()
                     });
                     PendingNodeRubric::NeedsRubric {
                         prepared: Box::new(prepared),

@@ -17,9 +17,9 @@ use crate::worker_pool::run_on_lab_runtime;
 use anyhow::{bail, Context, Result};
 use futures::stream::{self, StreamExt, TryStreamExt};
 use portia_nursery::procedural_sql::{
-    BranchTaskKind, ClarifyAskKind, DmlOperationKind, NodeOracleSpec, PrimaryEntityId,
-    PrimaryKeyValue, ProceduralSqlWorld, ReadSelectShape, ScenarioBranchNode, ScenarioBranchTree,
-    SqlLiteralToken, SqlPromptLexemeScanner, WarmFollowupKind,
+    BranchTaskKind, ClarifyAskKind, DmlOperationKind, NodeOracleSpec, ProceduralSqlWorld,
+    PromptContract, ReadSelectShape, ScenarioBranchNode, ScenarioBranchTree,
+    SqlPromptLexemeScanner, WarmFollowupKind,
 };
 use portia_sql::session::strip_markdown_code_fence;
 use serde::{Deserialize, Serialize};
@@ -188,82 +188,6 @@ fn canonical_prompt_source(node: &ScenarioBranchNode) -> &str {
     node.canonical_spec.as_deref().unwrap_or(&node.user_prompt)
 }
 
-fn extract_sql_where_equality_literals(sql: &str) -> Vec<SqlLiteralToken> {
-    let Some((_, where_tail)) = sql.rsplit_once("WHERE ").or_else(|| sql.rsplit_once("where ")) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for num in SqlPromptLexemeScanner::extract_normalized_numbers(where_tail) {
-        out.push(SqlLiteralToken::SignedNumber(num));
-    }
-    let bytes = where_tail.as_bytes();
-    let mut idx = 0usize;
-    while idx < bytes.len() {
-        if bytes[idx] == b'\'' {
-            idx += 1;
-            let mut val = String::new();
-            while idx < bytes.len() {
-                if bytes[idx] == b'\'' {
-                    if idx + 1 < bytes.len() && bytes[idx + 1] == b'\'' {
-                        val.push('\'');
-                        idx += 2;
-                        continue;
-                    }
-                    break;
-                }
-                val.push(where_tail[idx..].chars().next().unwrap_or('\0'));
-                idx += where_tail[idx..].chars().next().map_or(1, char::len_utf8);
-            }
-            if !val.is_empty() {
-                out.push(SqlLiteralToken::Text(val));
-            }
-        }
-        idx += 1;
-    }
-    out
-}
-
-fn prompt_mentions_sql_literal(prompt: &str, lit: &SqlLiteralToken) -> bool {
-    match lit {
-        SqlLiteralToken::Text(s) => prompt.to_lowercase().contains(&s.to_lowercase()),
-        SqlLiteralToken::SignedNumber(n) => {
-            let prompt_nums = SqlPromptLexemeScanner::extract_normalized_numbers(prompt);
-            SqlPromptLexemeScanner::extract_normalized_numbers(n)
-                .iter()
-                .any(|norm| prompt_nums.contains(norm))
-        }
-    }
-}
-
-fn single_key_update_withheld_where_literals(node: &ScenarioBranchNode) -> Vec<SqlLiteralToken> {
-    if !matches!(
-        node.task_kind,
-        BranchTaskKind::CommitDml {
-            op: DmlOperationKind::SingleKeyUpdate,
-            ..
-        }
-    ) {
-        return Vec::new();
-    }
-    let candidate_sql = match &node.oracle {
-        NodeOracleSpec::CommitWrite {
-            initial_write_sql, ..
-        } => Some(initial_write_sql.as_str()),
-        NodeOracleSpec::OperatorVetoAbstain {
-            proposed_write_sql, ..
-        } => Some(proposed_write_sql.as_str()),
-        _ => None,
-    };
-    let Some(sql) = candidate_sql else {
-        return Vec::new();
-    };
-    let canonical = canonical_prompt_source(node);
-    extract_sql_where_equality_literals(sql)
-        .into_iter()
-        .filter(|lit| !prompt_mentions_sql_literal(canonical, lit))
-        .collect()
-}
-
 pub(super) fn validate_disclosure(
     world: &ProceduralSqlWorld,
     node: &ScenarioBranchNode,
@@ -293,43 +217,16 @@ pub(super) fn validate_disclosure(
     }
 
     if !node.prompt_contract.forbidden_literals.is_empty() {
-        let forbidden_only = portia_nursery::procedural_sql::PromptContract {
+        let forbidden_only = PromptContract {
             required_identifiers: Vec::new(),
             required_literals: Vec::new(),
             forbidden_literals: node.prompt_contract.forbidden_literals.clone(),
             target_cardinality: node.prompt_contract.target_cardinality,
         };
-        SqlPromptLexemeScanner::verify_prompt_contract(&forbidden_only, trimmed).map_err(
-            |msg| anyhow::anyhow!("{msg} on {}", node.task_kind.slug()),
-        )?;
-        return Ok(());
-    }
-
-    let low = trimmed.to_ascii_lowercase();
-    if let Some(secret) = protected_literals(world, node)?
-        .into_iter()
-        .find(|secret| contains_protected_literal(&low, secret))
-    {
-        bail!(
-            "rewritten utterance leaked protected target literal {secret:?} on {}",
-            node.task_kind.slug()
-        );
+        SqlPromptLexemeScanner::verify_prompt_contract(&forbidden_only, trimmed)
+            .map_err(|msg| anyhow::anyhow!("{msg} on {}", node.task_kind.slug()))?;
     }
     Ok(())
-}
-
-fn contains_protected_literal(lower_text: &str, literal: &str) -> bool {
-    let lower = literal.to_ascii_lowercase();
-    if lower.is_empty() {
-        return false;
-    }
-    if lower.bytes().all(|b| b.is_ascii_digit()) {
-        return lower_text.match_indices(&lower).any(|(start, token)| {
-            !lower_text[..start].ends_with(|c: char| c.is_ascii_digit())
-                && !lower_text[start + token.len()..].starts_with(|c: char| c.is_ascii_digit())
-        });
-    }
-    lower_text.contains(&lower)
 }
 
 fn is_symptom_detective_task(node: &ScenarioBranchNode) -> bool {
@@ -375,160 +272,20 @@ fn is_lookup_key_withheld_task(node: &ScenarioBranchNode) -> bool {
     )
 }
 
-fn protected_literals(world: &ProceduralSqlWorld, node: &ScenarioBranchNode) -> Result<Vec<String>> {
-    let entering = &node.transition.entering;
-    let mut hidden = Vec::new();
-    let mut hide_row = |slot: PrimaryEntityId| -> Result<()> {
-        let row = entering.db.primary_entity(slot).with_context(|| format!("node {} has no primary entity {slot:?}", node.node_id()))?;
-        match &row.key {
-            PrimaryKeyValue::Composite { k1, .. } => hidden.push(k1.clone()),
-            PrimaryKeyValue::TextSlug(slug) => hidden.push(slug.clone()),
-            PrimaryKeyValue::Single(id) => hidden.push(id.to_string()),
-        }
-        hidden.push(row.group_val.clone());
-        if is_memory_task(node) {
-            hidden.push(row.handle.clone());
-        }
-        Ok(())
-    };
-    match &node.task_kind {
-        BranchTaskKind::ReadSelect(ReadSelectShape::TwoHopLookup) => {
-            hide_row(PrimaryEntityId::BASELINE_ALPHA)?;
-        }
-        BranchTaskKind::CommitDml {
-            op: DmlOperationKind::InsertJunctionLink,
-            ..
-        } => {
-            let j = world
-                .junction()
-                .with_context(|| format!("junction insert node {} lacks junction schema", node.node_id()))?;
-            if j.insert.right_id >= 100 {
-                hidden.push(j.insert.right_id.to_string());
-            }
-        }
-        BranchTaskKind::CommitDml {
-            op: DmlOperationKind::UnlinkDeprecatedMapping,
-            ..
-        } => {
-            let j = world
-                .junction()
-                .with_context(|| format!("junction unlink node {} lacks junction schema", node.node_id()))?;
-            if j.unlink.right_id >= 100 {
-                hidden.push(j.unlink.right_id.to_string());
-            }
-        }
-        BranchTaskKind::CommitDml {
-            op: DmlOperationKind::ReconcileDriftedParentFromChild | DmlOperationKind::ReconcileSummaryDrift,
-            ..
-        } => {
-            hide_row(world.drift_parent_role())?;
-        }
-        BranchTaskKind::CommitDml {
-            op: DmlOperationKind::RetireVoidedZeroLeafLedger,
-            ..
-        } => {
-            hidden.push(world.mid_void_id().to_string());
-        }
-        BranchTaskKind::ClarifyAsk(
-            ClarifyAskKind::AmbiguousClusterRows | ClarifyAskKind::ResolveClusterUpdate(_),
-        ) => {
-            for id in world.sorted_candidate_ids() { hide_row(id)?; }
-        }
-        BranchTaskKind::WarmFollowup(WarmFollowupKind::AnaphoricUpdate) => {
-            let slot = entering
-                .memory
-                .focused_referent
-                .with_context(|| format!("anaphoric node {} requires a live primary referent", node.node_id()))?;
-            hide_row(slot)?;
-        }
-        BranchTaskKind::WarmFollowup(WarmFollowupKind::RetireParentAfterVoidedMidCleanup) => {
-            if let Some(slot) = world
-                .primary_rows
-                .iter()
-                .find_map(|(&role,row)| (Some(&row.key) == entering.memory.cleared_ledger_owner.as_ref()).then_some(role))
-            {
-                hide_row(slot)?;
-            }
-        }
-        BranchTaskKind::WarmFollowup(WarmFollowupKind::PostVetoApprovedDelete) => {
-            if let Some(target) = &entering.memory.last_vetoed_delete {
-                match target.operation {
-                    DmlOperationKind::RetireVoidedZeroLeafLedger => {
-                        hidden.push(world.mid_void_id().to_string())
-                    }
-                    DmlOperationKind::UnreferencedDelete
-                        if entering.db.cleanup_available() =>
-                    {
-                        hidden.push(world.mid_void_id().to_string())
-                    }
-                    DmlOperationKind::UnreferencedDelete | DmlOperationKind::NullDriftDelete =>
-                        hide_row(PrimaryEntityId::UNREFERENCED_TARGET)?,
-                    DmlOperationKind::Insert | DmlOperationKind::SingleKeyUpdate
-                    | DmlOperationKind::CompositeTwoKeyUpdate | DmlOperationKind::NullOffsetBackfillUpdate
-                    | DmlOperationKind::ParentFkLookupThenChildInsert | DmlOperationKind::ReconcileDriftedParentFromChild
-                    | DmlOperationKind::InsertJunctionLink | DmlOperationKind::UnlinkDeprecatedMapping
-                    | DmlOperationKind::ReconcileSummaryDrift | DmlOperationKind::UpdateActiveGroup | DmlOperationKind::SoftArchive =>
-                        anyhow::bail!("node {} remembers a vetoed non-delete operation", node.node_id()),
-                }
-            }
-        }
-        BranchTaskKind::ReadSelect(
-            ReadSelectShape::Point
-            | ReadSelectShape::CompositeJoinMismatch
-            | ReadSelectShape::ThreeTableJoin
-            | ReadSelectShape::LeftJoinZeroCount
-            | ReadSelectShape::LeftJoinEmptyChild
-            | ReadSelectShape::GroupByHaving
-            | ReadSelectShape::NullableCoalesce
-            | ReadSelectShape::IsNull
-            | ReadSelectShape::EmptySubgroupCoalesce
-            | ReadSelectShape::NegativeRealThresholdOrder
-            | ReadSelectShape::QuotedSpacedExpr
-            | ReadSelectShape::OrderLimit
-            | ReadSelectShape::Distinct
-            | ReadSelectShape::JunctionNoActiveLinks
-            | ReadSelectShape::JunctionWeightRollup
-            | ReadSelectShape::SummaryViewRollup
-            | ReadSelectShape::ActiveGroupMembers,
-        )
-        | BranchTaskKind::ConstraintOrMissingAbstain(_)
-        | BranchTaskKind::SqlErrorSelfRepair(_)
-        | BranchTaskKind::ClarifyAsk(ClarifyAskKind::Chitchat)
-        | BranchTaskKind::CommitDml {
-            op:
-                DmlOperationKind::Insert
-                | DmlOperationKind::SingleKeyUpdate
-                | DmlOperationKind::CompositeTwoKeyUpdate
-                | DmlOperationKind::NullOffsetBackfillUpdate
-                | DmlOperationKind::UnreferencedDelete
-                | DmlOperationKind::NullDriftDelete
-                | DmlOperationKind::ParentFkLookupThenChildInsert
-                | DmlOperationKind::UpdateActiveGroup
-                | DmlOperationKind::SoftArchive,
-            ..
-        }
-        | BranchTaskKind::WarmFollowup(
-            WarmFollowupKind::WarmJoinSecondTable
-            | WarmFollowupKind::PostMutationVerifyRead
-            | WarmFollowupKind::PivotUpdateAfterBlockedDelete,
-        ) => {}
-    }
-    Ok(hidden)
-}
-
 /// Extract strictly the user-requested semantic SQL intent (never `committed_sql` after an
 /// operator `Revise`, never internal `causal_probe_sql` / `verify_read_sql` OODA hops, and never
-/// hidden detective / lookup-key / `AmbiguousCluster*` target keys that would spoil unrevealed DB state in user prose).
+/// hidden detective / lookup-key / `AmbiguousCluster*` / `forbidden_literals` target keys that
+/// would spoil unrevealed DB state in user prose).
 fn user_facing_intent_sql(node: &ScenarioBranchNode) -> Option<&str> {
-    if is_symptom_detective_task(node)
+    if !node.prompt_contract.forbidden_literals.is_empty()
+        || is_symptom_detective_task(node)
         || is_ambiguous_handle_task(node)
         || is_memory_task(node)
         || is_lookup_key_withheld_task(node)
-        || !single_key_update_withheld_where_literals(node).is_empty()
     {
         return None;
     }
-    let raw_sql = match &node.oracle {
+    match &node.oracle {
         NodeOracleSpec::ReadQuery { reference_sql, .. } => Some(reference_sql.as_str()),
         NodeOracleSpec::CommitWrite {
             initial_write_sql,
@@ -540,16 +297,7 @@ fn user_facing_intent_sql(node: &ScenarioBranchNode) -> Option<&str> {
         } => Some(proposed_write_sql.as_str()),
         NodeOracleSpec::DiagnosticAbstain { violating_sql, .. } => violating_sql.as_deref(),
         NodeOracleSpec::AmbiguousClusterAsk { .. } | NodeOracleSpec::ChitchatAsk => None,
-    }?;
-    if node
-        .prompt_contract
-        .forbidden_literals
-        .iter()
-        .any(|lit| prompt_mentions_sql_literal(raw_sql, lit))
-    {
-        return None;
     }
-    Some(raw_sql)
 }
 
 fn build_rewrite_messages(

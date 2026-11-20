@@ -283,12 +283,18 @@ pub fn verify_scenario_bank_sqlite_h0(bank: &NurseryScenarioBankJson) -> Result<
                     post_sqlite_path: None,
                 },
             );
-            if !verdict.is_pass() {
+            if !verdict.is_perfect() {
+                let detail = verdict.failure_reason().unwrap_or_else(|| {
+                    format!(
+                        "expected Perfect canonical reference verdict, got {:?} ({})",
+                        verdict,
+                        verdict.clearance_notes().join("; ")
+                    )
+                });
                 bail!(
-                    "shadow-SQLite self-check failed on tree {} node {nid} ({}): {}",
+                    "shadow-SQLite self-check failed on tree {} node {nid} ({}): {detail}",
                     tree.tree_id,
                     node.task_kind.slug(),
-                    verdict.failure_reason().unwrap_or_default()
                 );
             }
         }

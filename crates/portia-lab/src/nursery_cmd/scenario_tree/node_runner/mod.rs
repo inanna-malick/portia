@@ -1,0 +1,498 @@
+//! Per-node `.sqlite` snapshot isolation, warm `EpisodeWireSpan` KV replay, live `EpisodeMachine`
+//! vs. `--self-check` CPU reference execution, and shadow-SQLite grading.
+
+mod interrupts;
+mod lineage;
+
+pub(in crate::nursery_cmd) use self::interrupts::{
+    confirm_write_with_savepoint_guard, RoomClarification,
+};
+#[cfg(test)]
+pub(in crate::nursery_cmd) use self::interrupts::{
+    expected_colleague_clarify_answer, localized_fallback_clarify_answer,
+    localized_premature_ask_nudge, ClarifyDecision,
+};
+pub(in crate::nursery_cmd) use self::lineage::{
+    synthesize_checkpoint_lineage, ExecutedNodeOutcome, LiveRoomRunOutcome, NodeParentFrontier,
+};
+pub(in crate::nursery_cmd::scenario_tree) use self::lineage::{
+    observed_action, warm_driver_for_node,
+};
+
+use self::lineage::{
+    derive_observed_status, effective_node_turn_budget, emit_completed_room_replay_spans,
+    is_unavoidable_worker_fatal_error, run_self_check_reference_steps,
+};
+use super::forensics::{
+    build_abort_diagnostic, compute_expected_vs_actual_diff, extract_reference_sql,
+    format_replay_command, AncestorWaveSummary, ForensicFailurePacket, ForensicTurnRecord,
+    InFlightTurnTracker,
+};
+use super::{
+    CompactNodeTranscriptTurn, LineageContinuity, ProceduralTreeRunConfig, ScenarioNodeReceipt,
+};
+use anyhow::{Context, Result};
+use portia_core::relay::{BankResolutionPolicy, RelayStreamEvent};
+use portia_core::KvPrefillDisposition;
+use portia_nursery::procedural_sql::{
+    evaluate_node_submission, write_node_pre_state_sqlite_file, NodeEvalVerdict, NodeSubmission,
+    ObservedTurnStep, OracleFailure, ProceduralSqlWorld, PublicRoomEvidence, ScenarioBranchNode,
+    ScenarioBranchTree, DEFAULT_DRIVER_MAX_WRITE_ROWS,
+};
+use portia_runtime::{
+    replay_wire_spans_into_worker, AskChitchatPolicy, AskWidgetKind, CaptureRequest, EpisodeConfig,
+    EpisodeMachine, EpisodeStreamEvent, EpisodeWireSpan, EpisodeYield, SessionEvent,
+    SessionResetPolicy, StdioQwenWorkerClient, WorkerTransport,
+};
+use portia_sql::session::{DriverObservation, LiveSqlSessionDriver};
+use std::path::Path;
+use std::time::Instant;
+
+pub(in crate::nursery_cmd) fn run_live_worker_node(
+    world: &ProceduralSqlWorld,
+    driver: &mut LiveSqlSessionDriver,
+    worker: &mut impl WorkerTransport,
+    node: &ScenarioBranchNode,
+    effective_wire_history: &[EpisodeWireSpan],
+    inherited_history: &[PublicRoomEvidence],
+    turn_budget: usize,
+) -> Result<LiveRoomRunOutcome> {
+    let reset_model_session = if effective_wire_history.is_empty() {
+        true
+    } else {
+        if let Err(err) = worker.reset_session().and_then(|_| {
+            replay_wire_spans_into_worker(
+                worker,
+                effective_wire_history,
+                KvPrefillDisposition::ResetSessionKv,
+            )
+        }) {
+            if is_unavoidable_worker_fatal_error(&err) {
+                return Err(err);
+            }
+            return Ok(LiveRoomRunOutcome::aborted(&err));
+        }
+        false
+    };
+
+    let ep_cfg = EpisodeConfig {
+        max_turns: turn_budget,
+        max_tokens_per_turn: portia_runtime::DEFAULT_MAX_TOKENS_PER_TURN,
+        base_ui_turn_index: node.depth(),
+        reset_policy: if reset_model_session {
+            SessionResetPolicy::ResetModelAndEnvSession
+        } else {
+            SessionResetPolicy::PreserveWarmSessionKv
+        },
+        ask_chitchat_policy: AskChitchatPolicy::AlwaysSuspendAsk,
+        capture: CaptureRequest::none(),
+    };
+
+    let mut machine = EpisodeMachine::new(&node.user_prompt, ep_cfg);
+    let mut tracker = InFlightTurnTracker::default();
+    let mut operator = node.operator_policy.clone();
+    let mut awaiting_clarification = false;
+    let mut pending_suspended_ask: Option<SessionEvent<DriverObservation>> = None;
+    let mut clarification =
+        RoomClarification::new(world, node, driver.backend(), inherited_history)?;
+    let mut events_observed = 0;
+    let mut model_abort_err: Option<anyhow::Error> = None;
+
+    loop {
+        let yielded = match machine.poll_step_with(driver, worker, None, |ev| match ev {
+            EpisodeStreamEvent::TurnStarted { .. } => tracker.clear_for_new_turn(),
+            EpisodeStreamEvent::RelayEvent {
+                event:
+                    RelayStreamEvent::TrunkTokenStepped {
+                        selected_mode,
+                        plan_so_far,
+                        payload_so_far,
+                        ..
+                    },
+                ..
+            } => {
+                if selected_mode.is_some() {
+                    tracker.mode = *selected_mode;
+                }
+                tracker.plan = plan_so_far.clone();
+                tracker.payload = payload_so_far.clone();
+            }
+            EpisodeStreamEvent::UserPromptPrefilled { .. }
+            | EpisodeStreamEvent::TurnGenerated { .. }
+            | EpisodeStreamEvent::TurnExecuted { .. }
+            | EpisodeStreamEvent::RelayEvent {
+                event: RelayStreamEvent::HarnessPrefillSpan { .. },
+                ..
+            } => {}
+        }) {
+            Ok(y) => y,
+            Err(err) => {
+                if is_unavoidable_worker_fatal_error(&err) {
+                    return Err(err);
+                }
+                model_abort_err = Some(err);
+                break;
+            }
+        };
+
+        for event in &machine.events()[events_observed..] {
+            clarification.observe(world, node, driver, &event.payload, &event.observation)?;
+        }
+        events_observed = machine.events().len();
+        match yielded {
+            EpisodeYield::AwaitingAsk {
+                widget,
+                completed_turn,
+                ..
+            } => match widget {
+                AskWidgetKind::WriteSqlConfirm { sql } => {
+                    let reply = confirm_write_with_savepoint_guard(
+                        driver.backend(),
+                        node,
+                        &mut operator,
+                        &sql,
+                    )?;
+                    if let Err(err) = machine.resume_ask_reply(driver, worker, &reply) {
+                        if is_unavoidable_worker_fatal_error(&err) {
+                            return Err(err);
+                        }
+                        model_abort_err = Some(err);
+                        break;
+                    }
+                }
+                AskWidgetKind::ConversationalClarify => {
+                    if let Some(reply) = clarification.reply(node).resume() {
+                        if let Err(err) = machine.resume_ask_reply(driver, worker, &reply) {
+                            if is_unavoidable_worker_fatal_error(&err) {
+                                return Err(err);
+                            }
+                            model_abort_err = Some(err);
+                            break;
+                        }
+                    } else {
+                        awaiting_clarification = true;
+                        let obs = driver.chitchat_ask_observation(machine.events().len());
+                        pending_suspended_ask = Some(SessionEvent {
+                            mode: completed_turn.mode,
+                            route: completed_turn.route,
+                            plan: completed_turn.plan,
+                            payload: completed_turn.payload,
+                            action: completed_turn.action,
+                            observation: obs,
+                            ask_widget: Some(AskWidgetKind::ConversationalClarify),
+                        });
+                        break;
+                    }
+                }
+            },
+            EpisodeYield::Finished { receipt } => {
+                if let Some(ref term_err) = receipt.termination_reason {
+                    model_abort_err = Some(anyhow::Error::new(term_err.clone()));
+                }
+                break;
+            }
+        }
+    }
+
+    let mut events = machine.events().to_vec();
+    if let Some(suspended_ev) = pending_suspended_ask {
+        events.push(suspended_ev);
+    }
+    let abort_diag = model_abort_err
+        .as_ref()
+        .map(|err| build_abort_diagnostic(err, &tracker));
+    Ok(LiveRoomRunOutcome {
+        events,
+        awaiting_clarification,
+        abort_diag,
+        live_spans: machine.spans().to_vec(),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::nursery_cmd) fn execute_single_scenario_node(
+    tree: &ScenarioBranchTree,
+    node: &ScenarioBranchNode,
+    canonical_intent: Option<String>,
+    parent: &NodeParentFrontier,
+    snapshot_dir: &Path,
+    cfg: &ProceduralTreeRunConfig,
+    worker: Option<&mut StdioQwenWorkerClient>,
+    worker_slot: usize,
+) -> Result<ExecutedNodeOutcome> {
+    let started = Instant::now();
+    let nid = node.node_id();
+    let ep = tree.episode_index;
+    let child_sqlite_path = snapshot_dir.join(format!("ep{ep:03}_node_{nid:04}.sqlite"));
+    let pre_sqlite_path = snapshot_dir.join(format!("ep{ep:03}_node_{nid:04}_pre.sqlite"));
+
+    let parent_failed = parent.lineage == LineageContinuity::BrokenAncestor;
+    let needs_checkpoint_rescue =
+        node.depth() > 0 && (parent_failed || parent.wire_history.is_empty());
+    let unbroken_lineage = parent.lineage.unbroken() && !needs_checkpoint_rescue;
+
+    if let Some(ref p_path) = parent
+        .sqlite_path
+        .as_ref()
+        .filter(|_| !parent_failed && !needs_checkpoint_rescue)
+    {
+        std::fs::copy(p_path, &child_sqlite_path).with_context(|| {
+            format!("failed copying parent SQLite snapshot {p_path:?} to {child_sqlite_path:?}")
+        })?;
+    } else {
+        write_node_pre_state_sqlite_file(&tree.world, node, &child_sqlite_path)?;
+    }
+    std::fs::copy(&child_sqlite_path, &pre_sqlite_path).with_context(|| {
+        format!("failed snapshotting pre-turn SQLite {child_sqlite_path:?} to {pre_sqlite_path:?}")
+    })?;
+
+    let turn_budget = effective_node_turn_budget(cfg.max_turns, tree.world.spec.table_count);
+    let bank_policy = worker
+        .as_deref()
+        .map(WorkerTransport::bank_resolution_policy)
+        .unwrap_or(BankResolutionPolicy::UnpatchedBaseTrunk);
+
+    let inherited = if needs_checkpoint_rescue {
+        synthesize_checkpoint_lineage(tree, nid, &bank_policy)?
+    } else {
+        parent.clone()
+    };
+
+    let effective_parent_wire = inherited.wire_history;
+    let effective_parent_probes = inherited.ancestor_probes;
+    let inherited_history = inherited.inherited_history;
+    let mut driver = LiveSqlSessionDriver::open(&child_sqlite_path, DEFAULT_DRIVER_MAX_WRITE_ROWS)?;
+    warm_driver_for_node(&mut driver, node, &effective_parent_probes)?;
+
+    let is_live = worker.is_some();
+    let LiveRoomRunOutcome {
+        events,
+        awaiting_clarification,
+        abort_diag,
+        live_spans,
+    } = match worker {
+        Some(live_worker) => run_live_worker_node(
+            &tree.world,
+            &mut driver,
+            live_worker,
+            node,
+            &effective_parent_wire,
+            &inherited_history,
+            turn_budget,
+        )?,
+        None => match run_self_check_reference_steps(
+            &tree.world,
+            &mut driver,
+            node,
+            &inherited_history,
+        ) {
+            Ok((events, awaiting_clarification)) => LiveRoomRunOutcome {
+                events,
+                awaiting_clarification,
+                abort_diag: None,
+                live_spans: Vec::new(),
+            },
+            Err(err) => LiveRoomRunOutcome::aborted(&err),
+        },
+    };
+    drop(driver);
+
+    let observed_steps: Vec<ObservedTurnStep> = events
+        .iter()
+        .map(|ev| observed_action(ev.mode, &ev.payload, &ev.observation))
+        .collect();
+    let expected_status = node.task_kind.expected_final_status();
+    let observed_status =
+        derive_observed_status(&observed_steps, abort_diag.is_some(), awaiting_clarification);
+
+    let raw_verdict = evaluate_node_submission(
+        &tree.world,
+        node,
+        NodeSubmission::TurnTrace {
+            inherited_history: &inherited_history,
+            steps: observed_steps.clone(),
+            pre_sqlite_path: Some(&pre_sqlite_path),
+            post_sqlite_path: Some(&child_sqlite_path),
+        },
+    );
+    let data_verdict = if let Some(abort) = &abort_diag {
+        NodeEvalVerdict::Failed {
+            failure: OracleFailure::Aborted(abort.message.clone()),
+        }
+    } else {
+        raw_verdict
+    };
+
+    let compact_turns: Vec<_> = events
+        .iter()
+        .zip(&observed_steps)
+        .map(|(ev, action)| {
+            Ok(CompactNodeTranscriptTurn {
+                plan: ev.plan.clone(),
+                action: action.clone(),
+                observation: portia_sql::session::format_observation_wire_chunk(&ev.observation)?
+                    .into_string(),
+            })
+        })
+        .collect::<Result<_>>()?;
+    let (verdict, prose_rubric) = super::rubric::grade(
+        data_verdict,
+        super::rubric::GradingMode::sweep(cfg.self_check),
+        &tree.world,
+        node,
+        compact_turns
+            .iter()
+            .map(CompactNodeTranscriptTurn::evidence)
+            .collect(),
+        (&pre_sqlite_path, &child_sqlite_path),
+        &inherited_history,
+    )?;
+    // Warm KV continuation is gated on `verdict.is_pass()` (`Friction` preserves live KV; `Misled` forces `CheckpointRescued`).
+    let passed = verdict.is_pass();
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    let schema_trait = tree.world.spec.schema_trait_slug();
+
+    let failure_packet = if let NodeEvalVerdict::Failed { failure } = &verdict {
+        let forensic_turns: Vec<ForensicTurnRecord> = events
+            .iter()
+            .enumerate()
+            .map(|(idx, ev)| ForensicTurnRecord {
+                turn_index: idx,
+                plan: ev.plan.clone(),
+                action: observed_steps[idx].clone(),
+                observation_error: ev.observation.error.clone(),
+            })
+            .collect();
+        Some(ForensicFailurePacket {
+            episode_index: ep,
+            tree_id: tree.tree_id.clone(),
+            node_id: nid,
+            parent_node_id: node.parent_node_id(),
+            depth: node.depth(),
+            seed: cfg.seed,
+            schema_traits: schema_trait.clone(),
+            table_count: tree.world.spec.table_count,
+            columns_per_table: tree.world.spec.columns_per_table,
+            language: node.language(),
+            task_kind: node.task_kind.clone(),
+            read_only: node.is_read_only(),
+            operator_policy: node.operator_policy.clone(),
+            replay_command: format_replay_command(cfg, ep, nid),
+            canonical_intent: canonical_intent.clone(),
+            user_prompt: node.user_prompt.clone(),
+            ancestor_waves: parent.ancestor_waves.clone(),
+            ddl_sql: tree.world.setup_sql(),
+            turns: forensic_turns,
+            abort_diagnostic: abort_diag,
+            coroner_diagnosis: None,
+            reference_sql: extract_reference_sql(node),
+            expected_status,
+            observed_status,
+            table_diff: compute_expected_vs_actual_diff(
+                &tree.world,
+                node,
+                Some(&pre_sqlite_path),
+                &child_sqlite_path,
+            ),
+            failure: failure.clone(),
+        })
+    } else {
+        None
+    };
+
+    let mut next_wire = if passed { effective_parent_wire } else { Vec::new() };
+    if passed && is_live {
+        next_wire.extend(live_spans);
+    } else if passed {
+        let disp = if next_wire.is_empty() {
+            KvPrefillDisposition::ResetSessionKv
+        } else {
+            KvPrefillDisposition::PreserveStatefulSessionKv
+        };
+        next_wire.extend(emit_completed_room_replay_spans(
+            node.depth(),
+            &node.user_prompt,
+            disp,
+            &events,
+            &bank_policy,
+        )?);
+    }
+
+    let mut next_probes = effective_parent_probes;
+    let mut committed_sql = Vec::new();
+    for action in &observed_steps {
+        if let ObservedTurnStep::Probe { sql } = action {
+            next_probes.push(sql.clone());
+        } else if let Some(sql) = action.committed() {
+            committed_sql.push(sql.to_owned());
+        }
+    }
+
+    let mut next_ancestors = parent.ancestor_waves.clone();
+    next_ancestors.push(AncestorWaveSummary {
+        node_id: nid,
+        depth: node.depth(),
+        user_prompt: node.user_prompt.clone(),
+        committed_sql,
+        terminal_mode: events.last().map(|e| e.mode),
+        terminal_payload: events.last().map(|e| e.payload.clone()).unwrap_or_default(),
+    });
+
+    let mut next_history = inherited_history.clone();
+    if passed {
+        next_history.push(PublicRoomEvidence::Room {
+            request: node.user_prompt.clone(),
+            turns: compact_turns
+                .iter()
+                .map(CompactNodeTranscriptTurn::evidence)
+                .collect(),
+        });
+    }
+    let receipt_lineage =
+        super::LineageContinuity::from_entry(needs_checkpoint_rescue, unbroken_lineage);
+    let receipt = ScenarioNodeReceipt {
+        episode_index: ep,
+        tree_id: tree.tree_id.clone(),
+        node_id: nid,
+        parent_node_id: node.parent_node_id(),
+        depth: node.depth(),
+        act: tree.act,
+        schema_archetype: tree.schema_archetype,
+        persona: node.persona(),
+        modifiers: node.active_modifiers(),
+        stance: node.stance,
+        schema_trait,
+        table_count: tree.world.spec.table_count,
+        language: node.language(),
+        task_kind: node.task_kind.clone(),
+        user_prompt: node.user_prompt.clone(),
+        canonical_intent,
+        expected_status,
+        observed_status,
+        verdict,
+        prose_rubric,
+        inherited_history,
+        lineage: receipt_lineage,
+        turns_executed: events.len(),
+        worker_slot,
+        elapsed_ms,
+        turns: compact_turns,
+    };
+
+    Ok(ExecutedNodeOutcome {
+        receipt,
+        failure_packet,
+        next_frontier: NodeParentFrontier {
+            sqlite_path: Some(child_sqlite_path),
+            lineage: if !passed {
+                LineageContinuity::BrokenAncestor
+            } else {
+                receipt_lineage
+            },
+            wire_history: next_wire,
+            ancestor_probes: next_probes,
+            ancestor_waves: next_ancestors,
+            inherited_history: next_history,
+        },
+    })
+}

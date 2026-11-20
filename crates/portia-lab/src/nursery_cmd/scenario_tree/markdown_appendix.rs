@@ -208,7 +208,9 @@ impl ProceduralTreeSweepReport {
                         failure: OracleFailure::WrongTerminalMode { .. },
                     } => Some("Unexpected terminal mode".into()),
                     NodeEvalVerdict::Failed { failure } => Some(failure.to_string()),
-                    _ => None,
+                    NodeEvalVerdict::Perfect
+                    | NodeEvalVerdict::Cleared { .. }
+                    | NodeEvalVerdict::Ungraded { .. } => None,
                 }
             },
         )

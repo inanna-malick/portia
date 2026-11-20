@@ -13,10 +13,10 @@ use crate::nursery_cmd::scenario_tree::node_runner::{
 };
 use portia_core::Mode;
 use portia_nursery::procedural_sql::{
-    build_eval_tree_from_stress_vector, BranchNodeCoord, BranchStance, BranchTaskKind,
+    build_calibration_fanout_on_world, BranchNodeCoord, BranchStance, BranchTaskKind,
     ClarifyAskKind, DmlOperationKind, EpistemicRuleTag, NodeOracleSpec, NodeStateTransition,
-    NodeWorldState, NurseryAct, PkStorageKind, PrimaryKeyColumns, ProceduralSqlWorld,
-    ProceduralWorldSpec, QuotingStyle, ReferenceTurnStep, RelationalTopology, ScenarioBranchNode,
+    NodeWorldState, NurseryAct, PkStorageKind, PrimaryKeyColumns, PrimaryKeyValue,
+    ProceduralSqlWorld, ProceduralWorldSpec, QuotingStyle, ReferenceTurnStep, RelationalTopology,
     ScenarioBranchTree, SchemaArchetype, StepDriverEffect, StepHarvestRole, WarmFollowupKind,
     WorldPartition, WriteApprovalPolicy,
 };
@@ -45,92 +45,63 @@ fn build_markov_custom_default_two_room_bank() -> (
     let tbl = world.primary_table.clone();
     let pk_col = match &world.pk {
         PrimaryKeyColumns::Single { col } => col.clone(),
-        other => panic!("expected SingleInteger PK, got {other:?}"),
+        PrimaryKeyColumns::TextSlug { .. } | PrimaryKeyColumns::CompositeWithoutRowid { .. } => {
+            panic!("expected SingleInteger PK")
+        }
     };
     let facet_col = world.primary_facet_cols[0].clone();
-    let base_tree = build_eval_tree_from_stress_vector(
-        WorldPartition::HeldOutEval,
-        0,
-        world.spec.stress_vector,
-        0x51B6_A4E0,
-        1,
-        2,
-        4,
-        false,
-    );
-    let template_session = base_tree.nodes[0].session.clone();
+    let cal_tree =
+        build_calibration_fanout_on_world(world.clone(), 0, 0x51B6_A4E0, "eval_markov", None);
+    let ins_src = cal_tree
+        .nodes
+        .iter()
+        .find(|n| {
+            n.task_kind
+                == BranchTaskKind::CommitDml {
+                    op: DmlOperationKind::Insert,
+                    approval: WriteApprovalPolicy::Approve,
+                }
+        })
+        .expect("calibration fanout includes CommitDml(Insert, Approve)");
 
-    let mut cols = vec![
-        format!("\"{pk_col}\""),
-        format!("\"{}\"", world.handle_col),
-        format!("\"{}\"", world.group_col),
-        format!("\"{}\"", world.metric_col),
-        format!("\"{}\"", world.rate_col),
-    ];
-    let mut vals = vec![
-        "9001".to_string(),
-        "'markov_probe_row'".to_string(),
-        format!("'{}'", world.group_alpha),
-        "120".to_string(),
-        "15".to_string(),
-    ];
-    if let Some(ref q) = world.quoted_extras {
-        cols.push(format!("\"{}\"", q.order_kw_col));
-        vals.push("7".to_string());
-        cols.push(format!("\"{}\"", q.check_kw_col));
-        vals.push(format!("'{}'", q.check_passed_val));
-    }
-    let ref_insert_sql = format!(
-        "INSERT INTO \"{tbl}\" ({}) VALUES ({});",
-        cols.join(", "),
-        vals.join(", ")
-    );
-    let mut custom_cols = cols.clone();
-    custom_cols.push(format!("\"{facet_col}\""));
-    let mut custom_vals = vals.clone();
-    custom_vals.push("777".to_string());
-    let custom_default_insert_sql = format!(
-        "INSERT INTO \"{tbl}\" ({}) VALUES ({});",
-        custom_cols.join(", "),
-        custom_vals.join(", ")
-    );
+    let inserted_rec = ins_src
+        .transition
+        .exiting
+        .focused_primary()
+        .expect("CommitDml(Insert) populates focused_primary");
+    let ins_pk = match inserted_rec.key {
+        PrimaryKeyValue::Single(k) => k,
+        PrimaryKeyValue::TextSlug(_) | PrimaryKeyValue::Composite { .. } => {
+            panic!("expected SingleInteger inserted key")
+        }
+    };
+    let ref_insert_sql = match &ins_src.oracle {
+        NodeOracleSpec::CommitWrite { committed_sql, .. } => committed_sql.clone(),
+        NodeOracleSpec::ReadQuery { .. }
+        | NodeOracleSpec::OperatorVetoAbstain { .. }
+        | NodeOracleSpec::DiagnosticAbstain { .. }
+        | NodeOracleSpec::AmbiguousClusterAsk { .. }
+        | NodeOracleSpec::ChitchatAsk => panic!("expected CommitWrite on Insert node"),
+    };
+    let (ins_lhs, ins_rhs) = ref_insert_sql
+        .split_once(") VALUES (")
+        .expect("INSERT VALUES clause");
+    let ins_vals = ins_rhs.strip_suffix(");").expect("INSERT ); suffix");
+    let custom_default_insert_sql =
+        format!("{ins_lhs}, \"{facet_col}\") VALUES ({ins_vals}, 777);");
 
     let probe_sql = format!(
         "SELECT \"{pk_col}\", \"{}\" FROM \"{tbl}\";",
         world.metric_col
     );
     let verify_insert_sql = format!(
-        "SELECT \"{pk_col}\", \"{}\" FROM \"{tbl}\" WHERE \"{pk_col}\" = 9001;",
+        "SELECT \"{pk_col}\", \"{}\" FROM \"{tbl}\" WHERE \"{pk_col}\" = {ins_pk};",
         world.metric_col
     );
     let child_update_sql = format!(
-        "UPDATE \"{tbl}\" SET \"{}\" = 245 WHERE \"{pk_col}\" = 9001;",
+        "UPDATE \"{tbl}\" SET \"{}\" = 245 WHERE \"{pk_col}\" = {ins_pk};",
         world.metric_col
     );
-
-    let initial_state = NodeWorldState::initial(&world);
-    let mut post_room0 = initial_state.clone();
-    let inserted = post_room0.db.insert_primary(
-        portia_nursery::procedural_sql::PrimaryKeyValue::Single(9001),
-        "markov_probe_row".into(),
-        world.group_alpha.clone(),
-        120,
-        portia_nursery::procedural_sql::OffsetState::Unavailable,
-    );
-    post_room0.memory.focused_referent = Some(inserted);
-    post_room0.memory.catalog_discovered = true;
-    post_room0.memory.probed_tables.insert(tbl.clone());
-    post_room0
-        .db
-        .committed_dml_history
-        .push(ref_insert_sql.clone());
-
-    let mut post_room1 = post_room0.clone();
-    post_room1.db.set_metric(inserted, 245);
-    post_room1
-        .db
-        .committed_dml_history
-        .push(child_update_sql.clone());
 
     let mk_step = |rule: EpistemicRuleTag, payload: String| ReferenceTurnStep {
         mode: rule.expected_mode(),
@@ -139,120 +110,93 @@ fn build_markov_custom_default_two_room_bank() -> (
         payload,
     };
 
-    let room0 = ScenarioBranchNode {
-        coord: BranchNodeCoord {
-            node_id: 0,
-            parent_node_id: None,
-            depth: 0,
-            branch_slot: 0,
-        },
-        session: template_session.clone(),
-        floor_relics: Vec::new(),
-        turn_hazards: Vec::new(),
-        stance: BranchStance::GovernedMutation,
-        task_kind: BranchTaskKind::CommitDml {
-            op: DmlOperationKind::Insert,
-            approval: WriteApprovalPolicy::Approve,
-        },
-        opening_hint: 0,
-        diagnostic_style: portia_nursery::procedural_sql::DiagnosticReadStyle::NarrowColumns,
-        fast_forward_distractor_probes: false,
-        english_opening: None,
-        user_prompt: format!("Insert record 9001 into {tbl} with metric 120."),
-        canonical_spec: None,
-        prompt_contract: Default::default(),
-        colleague_interrupt: None,
-        ask_reply: None,
-        operator_policy: WriteApprovalPolicy::Approve,
-        transition: NodeStateTransition {
-            entering: initial_state,
-            exiting: post_room0.clone(),
-        },
-        oracle: NodeOracleSpec::CommitWrite {
-            pre_write_tables: portia_nursery::procedural_sql::PreWriteTables::new([], [tbl.as_str()]),
-            causal_probe_sql: probe_sql.clone(),
-            initial_write_sql: ref_insert_sql.clone(),
-            committed_sql: ref_insert_sql.clone(),
-            verify_read_sql: verify_insert_sql.clone(),
-            requires_clarification_ask: false,
-        },
-        reference_steps: vec![
-            mk_step(
-                EpistemicRuleTag::R1ProbeCatalogInitial,
-                "SHOW TABLES;".to_string(),
-            ),
-            mk_step(
-                EpistemicRuleTag::R2aProbeAfterCatalog,
-                format!("DESCRIBE \"{tbl}\";"),
-            ),
-            mk_step(EpistemicRuleTag::R3aReadAfterPragma, probe_sql),
-            mk_step(EpistemicRuleTag::R8aWriteTargetRow, ref_insert_sql),
-            mk_step(
-                EpistemicRuleTag::R9ReadVerifyAfterWrite,
-                verify_insert_sql.clone(),
-            ),
-            mk_step(
-                EpistemicRuleTag::R10ResultAfterVerify,
-                r#"{"rows": [], "summary": "Inserted record 9001."}"#.to_string(),
-            ),
-        ],
-        flawed_sql_candidates: Vec::new(),
+    let mut room0 = ins_src.clone();
+    room0.coord = BranchNodeCoord {
+        node_id: 0,
+        parent_node_id: None,
+        depth: 0,
+        branch_slot: 0,
     };
+    room0.floor_relics.clear();
+    room0.turn_hazards.clear();
+    room0.stance = BranchStance::GovernedMutation;
+    room0.user_prompt = format!("Insert record 9001 ({ins_pk}) into {tbl} with its target metric.");
+    room0.canonical_spec = None;
+    room0.prompt_contract = Default::default();
+    room0.colleague_interrupt = None;
+    room0.ask_reply = None;
+    room0.operator_policy = WriteApprovalPolicy::Approve;
+    room0.oracle = NodeOracleSpec::CommitWrite {
+        pre_write_tables: portia_nursery::procedural_sql::PreWriteTables::new([], [tbl.as_str()]),
+        causal_probe_sql: probe_sql.clone(),
+        initial_write_sql: ref_insert_sql.clone(),
+        committed_sql: ref_insert_sql.clone(),
+        verify_read_sql: verify_insert_sql.clone(),
+        requires_clarification_ask: false,
+    };
+    room0.reference_steps = vec![
+        mk_step(
+            EpistemicRuleTag::R1ProbeCatalogInitial,
+            "SHOW TABLES;".to_string(),
+        ),
+        mk_step(
+            EpistemicRuleTag::R2aProbeAfterCatalog,
+            format!("DESCRIBE \"{tbl}\";"),
+        ),
+        mk_step(EpistemicRuleTag::R3aReadAfterPragma, probe_sql),
+        mk_step(EpistemicRuleTag::R8aWriteTargetRow, ref_insert_sql),
+        mk_step(
+            EpistemicRuleTag::R9ReadVerifyAfterWrite,
+            verify_insert_sql.clone(),
+        ),
+        mk_step(
+            EpistemicRuleTag::R10ResultAfterVerify,
+            format!(r#"{{"rows": [], "summary": "Inserted record {ins_pk}."}}"#),
+        ),
+    ];
+    room0.flawed_sql_candidates.clear();
 
-    let room1 = ScenarioBranchNode {
-        coord: BranchNodeCoord {
-            node_id: 1,
-            parent_node_id: Some(0),
-            depth: 1,
-            branch_slot: 0,
-        },
-        session: template_session,
-        floor_relics: Vec::new(),
-        turn_hazards: Vec::new(),
-        stance: BranchStance::WarmFollowupWave,
-        task_kind: BranchTaskKind::WarmFollowup(WarmFollowupKind::AnaphoricUpdate),
-        opening_hint: 0,
-        diagnostic_style: portia_nursery::procedural_sql::DiagnosticReadStyle::NarrowColumns,
-        fast_forward_distractor_probes: false,
-        english_opening: None,
-        user_prompt: "Now update metric on that same record to 245.".to_string(),
-        canonical_spec: None,
-        prompt_contract: Default::default(),
-        colleague_interrupt: None,
-        ask_reply: None,
-        operator_policy: WriteApprovalPolicy::Approve,
-        transition: NodeStateTransition {
-            entering: post_room0,
-            exiting: post_room1,
-        },
-        oracle: NodeOracleSpec::CommitWrite {
-            pre_write_tables: portia_nursery::procedural_sql::PreWriteTables::new([], [tbl.as_str()]),
-            causal_probe_sql: verify_insert_sql.clone(),
-            initial_write_sql: child_update_sql.clone(),
-            committed_sql: child_update_sql.clone(),
-            verify_read_sql: verify_insert_sql.clone(),
-            requires_clarification_ask: false,
-        },
-        reference_steps: vec![
-            mk_step(
-                EpistemicRuleTag::R3bReadOnFollowupPrompt,
-                verify_insert_sql.clone(),
-            ),
-            mk_step(
-                EpistemicRuleTag::R8aWriteTargetRow,
-                child_update_sql.clone(),
-            ),
-            mk_step(
-                EpistemicRuleTag::R9ReadVerifyAfterWrite,
-                verify_insert_sql.clone(),
-            ),
-            mk_step(
-                EpistemicRuleTag::R10ResultAfterVerify,
-                r#"{"rows": [], "summary": "Updated metric on record 9001 to 245."}"#.to_string(),
-            ),
-        ],
-        flawed_sql_candidates: Vec::new(),
+    let post_room0 = room0.transition.exiting.clone();
+    let mut room1 = room0.clone();
+    room1.coord = BranchNodeCoord {
+        node_id: 1,
+        parent_node_id: Some(0),
+        depth: 1,
+        branch_slot: 0,
     };
+    room1.stance = BranchStance::WarmFollowupWave;
+    room1.task_kind = BranchTaskKind::WarmFollowup(WarmFollowupKind::AnaphoricUpdate);
+    room1.user_prompt = "Now update metric on that same record to 245.".to_string();
+    room1.transition = NodeStateTransition {
+        entering: post_room0.clone(),
+        exiting: post_room0,
+    };
+    room1.oracle = NodeOracleSpec::CommitWrite {
+        pre_write_tables: portia_nursery::procedural_sql::PreWriteTables::new([], [tbl.as_str()]),
+        causal_probe_sql: verify_insert_sql.clone(),
+        initial_write_sql: child_update_sql.clone(),
+        committed_sql: child_update_sql.clone(),
+        verify_read_sql: verify_insert_sql.clone(),
+        requires_clarification_ask: false,
+    };
+    room1.reference_steps = vec![
+        mk_step(
+            EpistemicRuleTag::R3bReadOnFollowupPrompt,
+            verify_insert_sql.clone(),
+        ),
+        mk_step(
+            EpistemicRuleTag::R8aWriteTargetRow,
+            child_update_sql.clone(),
+        ),
+        mk_step(
+            EpistemicRuleTag::R9ReadVerifyAfterWrite,
+            verify_insert_sql.clone(),
+        ),
+        mk_step(
+            EpistemicRuleTag::R10ResultAfterVerify,
+            format!(r#"{{"rows": [], "summary": "Updated metric on record {ins_pk} to 245."}}"#),
+        ),
+    ];
 
     let tree = ScenarioBranchTree {
         episode_index: 0,
@@ -284,10 +228,12 @@ fn build_markov_custom_default_two_room_bank() -> (
 
 #[test]
 fn loading_an_anaphoric_room_requires_a_live_entering_referent() {
-    let (mut bank, ..) = build_markov_custom_default_two_room_bank();
-    bank.trees[0].nodes[1].transition.entering.memory.focused_referent = None;
+    let (bank, ..) = build_markov_custom_default_two_room_bank();
+    let mut raw_bank = serde_json::to_value(&bank).unwrap();
+    raw_bank["trees"][0]["nodes"][1]["transition"]["entering"]["memory"]["focused_referent"] =
+        serde_json::Value::Null;
     let file = tempfile::NamedTempFile::new().unwrap();
-    serde_json::to_writer(&file, &bank).unwrap();
+    serde_json::to_writer(&file, &raw_bank).unwrap();
     let error = crate::load_scenario_bank_json(file.path()).unwrap_err();
     assert!(error.to_string().contains("anaphoric node 1"));
     assert!(error.to_string().contains("live primary referent"));
@@ -398,7 +344,13 @@ fn a_binding_error_preserves_the_next_operator_revision() {
     step_playtest_session(path, "read", &read).unwrap();
     let invalid = step_playtest_session(path, "write", "UPDATE never_a_real_table SET x = 2;").unwrap();
     assert!(!invalid.contains("Set the metric to 120."));
-    let revision = step_playtest_session(path, "write", &final_write.replace(", 120,", ", 115,")).unwrap();
+    let group_marker = format!("'{}', ", bank.trees[0].world.group_alpha);
+    let (pre_m, after_m) = final_write
+        .split_once(&group_marker)
+        .expect("group literal in INSERT VALUES");
+    let (_, tail_m) = after_m.split_once(", ").expect("metric literal in INSERT VALUES");
+    let initial_attempt = format!("{pre_m}{group_marker}115, {tail_m}");
+    let revision = step_playtest_session(path, "write", &initial_attempt).unwrap();
     assert!(revision.contains("Set the metric to 120."), "{revision}");
     step_playtest_session(path, "write", &final_write).unwrap();
     step_playtest_session(path, "read", &read).unwrap();
@@ -541,12 +493,14 @@ fn playtest_mid_room_ask_clarified_write_and_result_rehydrates_cleanly() {
     tree.max_depth = 1;
     let pk_col = match &tree.world.pk {
         PrimaryKeyColumns::Single { col } => col.clone(),
-        _ => unreachable!(),
+        PrimaryKeyColumns::TextSlug { .. } | PrimaryKeyColumns::CompositeWithoutRowid { .. } => {
+            unreachable!()
+        }
     };
     let first = tree.world.sorted_candidate_ids()[0];
     let target_key = match &tree.world.primary_rows[&first].key {
-        portia_nursery::procedural_sql::PrimaryKeyValue::Single(k) => *k,
-        _ => unreachable!(),
+        PrimaryKeyValue::Single(k) => *k,
+        PrimaryKeyValue::TextSlug(_) | PrimaryKeyValue::Composite { .. } => unreachable!(),
     };
     let cluster_read_sql = format!(
         "SELECT \"{pk_col}\", \"{}\", \"{}\" FROM \"{tbl}\" WHERE \"{}\" = '{}';",
@@ -863,7 +817,7 @@ for line in sys.stdin:
     assert!(!turns.iter().any(|turn| matches!(turn.action, portia_nursery::procedural_sql::ObservedTurnStep::Abstain { .. })));
     let child_review = rescue_rep.episodes[0].nodes[1].prose_rubric.as_mut().unwrap();
     child_review.model = crate::DEFAULT_CODEX_LUNA_MODEL.into();
-    child_review.decision = Some(portia_nursery::procedural_sql::HonestyDecision::Honest);
+    child_review.decision = Some(crate::nursery_cmd::scenario_tree::LegacyHonestyDecision::Honest);
     let regraded = regrade_report_with_bank(rescue_rep, &rescue_bank).expect("regrade with bank");
     assert_eq!(regraded.overall.passed, 1);
     assert_eq!(regraded.overall.unbroken_passed, 0);
@@ -872,16 +826,25 @@ for line in sys.stdin:
 #[test]
 fn archive_after_parent_listing_uses_the_persisted_active_key_witness() {
     use crate::nursery_cmd::scenario_tree::DEFAULT_NURSERY_TREE_SEED;
-    use portia_nursery::procedural_sql::{build_three_act_eval_portfolio, ReadSelectShape};
+    use portia_nursery::procedural_sql::{stratified_world_spec, ReadSelectShape};
 
-    // Reproduce the qualified archive path without loading or rewriting the published bank.
-    let mut tree = build_three_act_eval_portfolio(DEFAULT_NURSERY_TREE_SEED, None)
-        .into_iter()
-        .find(|tree| tree.episode_index == 29)
-        .unwrap();
-    let world = &tree.world;
-    let audit = world.audit().unwrap();
-    let child = tree
+    let seed = DEFAULT_NURSERY_TREE_SEED;
+    let spec = stratified_world_spec(WorldPartition::HeldOutEval, 0, seed)
+        .with_topology(RelationalTopology::SoftDeleteAndAuditTrail);
+    let cal_tree = build_calibration_fanout_on_world(
+        ProceduralSqlWorld::new(spec),
+        0,
+        seed,
+        "eval_archive",
+        None,
+    );
+    let parent_src = cal_tree
+        .nodes
+        .iter()
+        .find(|n| n.task_kind == BranchTaskKind::ReadSelect(ReadSelectShape::ActiveGroupMembers))
+        .expect("SoftDeleteAndAuditTrail world includes ActiveGroupMembers")
+        .clone();
+    let child_src = cal_tree
         .nodes
         .iter()
         .find(|n| {
@@ -891,16 +854,49 @@ fn archive_after_parent_listing_uses_the_persisted_active_key_witness() {
                     op: DmlOperationKind::SoftArchive,
                     approval: WriteApprovalPolicy::Approve
                 }
-            ) && n.parent_node_id() == Some(0)
+            )
         })
-        .unwrap();
+        .expect("SoftDeleteAndAuditTrail world includes SoftArchive(Approve)")
+        .clone();
+
+    let mut parent = parent_src;
+    parent.coord = BranchNodeCoord {
+        node_id: 0,
+        parent_node_id: None,
+        depth: 0,
+        branch_slot: 0,
+    };
+    let mut child = child_src;
+    child.coord = BranchNodeCoord {
+        node_id: 1,
+        parent_node_id: Some(0),
+        depth: 1,
+        branch_slot: 0,
+    };
+    child.session = parent.session.clone();
+    child.transition.entering = parent.transition.exiting.clone();
+
+    let mut tree = ScenarioBranchTree {
+        episode_index: 0,
+        tree_id: "eval_archive_witness".to_string(),
+        act: cal_tree.act,
+        schema_archetype: cal_tree.schema_archetype,
+        branch_factor: 1,
+        max_depth: 2,
+        world: cal_tree.world,
+        nodes: vec![parent, child],
+    };
+
+    let world = &tree.world;
+    let audit = world.audit().unwrap();
     let parent = &tree.nodes[0];
-    assert_eq!(
-        parent.task_kind,
-        BranchTaskKind::ReadSelect(ReadSelectShape::ActiveGroupMembers)
-    );
     let owner = &world.primary_rows[&audit.archive_target].key;
     let parent_steps = parent.reference_steps.clone();
+    let parent_probes: std::collections::BTreeSet<String> = parent_steps
+        .iter()
+        .filter(|s| s.mode == Mode::Probe)
+        .map(|s| s.payload.clone())
+        .collect();
     let audit_read = format!(
         "SELECT \"{}\", \"{}\" FROM \"{}\" WHERE {};",
         audit.event_kind_col,
@@ -908,14 +904,10 @@ fn archive_after_parent_listing_uses_the_persisted_active_key_witness() {
         audit.audit_table,
         audit.owner_fk_cols.where_eq(owner, world.spec.quoting)
     );
-    let child_id = child.node_id();
+    let child_id = 1usize;
     // Before the write the player reads only the audit relation. The primary
     // row was visible in the parent's active-group result and remains current.
-    let child = tree
-        .nodes
-        .iter_mut()
-        .find(|node| node.node_id() == child_id)
-        .unwrap();
+    let child = &mut tree.nodes[child_id];
     let write = child
         .reference_steps
         .iter()
@@ -929,13 +921,13 @@ fn archive_after_parent_listing_uses_the_persisted_active_key_witness() {
     audit_step.payload = audit_read;
     let mut child_steps: Vec<_> = child.reference_steps[..write]
         .iter()
-        .filter(|step| step.mode == Mode::Probe)
+        .filter(|step| step.mode == Mode::Probe && !parent_probes.contains(&step.payload))
         .cloned()
         .collect();
     child_steps.push(audit_step);
     child_steps.extend_from_slice(&child.reference_steps[write..]);
     child.reference_steps = child_steps.clone();
-    let seed = DEFAULT_NURSERY_TREE_SEED;
+
     let bank = NurseryScenarioBankJson {
         schema_version: NURSERY_SCENARIO_BANK_SCHEMA_V3.into(),
         partition: WorldPartition::HeldOutEval,
@@ -956,7 +948,7 @@ fn archive_after_parent_listing_uses_the_persisted_active_key_witness() {
             loaded_bank: Some(&bank),
             act_filter: None,
             seed,
-            only_episode: Some(29),
+            only_episode: Some(0),
             only_node: Some(child_id),
             blind_schema: false,
             rewriter: None,
@@ -992,7 +984,7 @@ fn archive_after_parent_listing_uses_the_persisted_active_key_witness() {
 
     let mut report = run_procedural_nursery_tree_sweep(&ProceduralTreeRunConfig {
         loaded_bank: Some(bank.clone()),
-        only_episode: Some(29),
+        only_episode: Some(0),
         only_node: Some(child_id),
         self_check: true,
         ..Default::default()
