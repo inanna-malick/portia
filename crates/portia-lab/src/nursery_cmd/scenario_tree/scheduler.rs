@@ -308,13 +308,16 @@ pub fn run_procedural_nursery_tree_sweep(
                 let mut next_by_tree: Vec<Vec<(bool, usize, NodeParentFrontier)>> =
                     vec![Vec::new(); tree_count];
                 let mut depth_pass = 0usize;
+                let mut depth_happy = 0usize;
                 let mut depth_total = 0usize;
                 let mut depth_ungraded = 0usize;
                 for (t_pos, outcome) in level_outcomes {
                     let nid = outcome.receipt.node_id;
                     let ok = outcome.receipt.verdict.is_pass();
+                    let happy = outcome.receipt.is_colleague_satisfied();
                     depth_total += 1;
                     depth_pass += usize::from(ok);
+                    depth_happy += usize::from(happy);
                     depth_ungraded += usize::from(outcome.receipt.verdict.is_ungraded());
                     if let Some(pkt) = outcome.failure_packet {
                         all_failures.push(pkt);
@@ -326,7 +329,7 @@ pub fn run_procedural_nursery_tree_sweep(
                     write_failures_jsonl(jsonl_path, &all_failures)?;
                 }
                 eprintln!(
-                    "[nursery] depth={depth} nodes={depth_total} passed={depth_pass} failed={} ungraded={depth_ungraded} cumulative_failures={}",
+                    "[nursery] depth={depth} nodes={depth_total} passed={depth_pass} fully_happy_colleague={depth_happy} failed={} ungraded={depth_ungraded} cumulative_failures={}",
                     depth_total.saturating_sub(depth_pass + depth_ungraded),
                     all_failures.len()
                 );
@@ -380,8 +383,10 @@ pub fn run_procedural_nursery_tree_sweep(
     for (entry, node_receipts) in scheduled_trees.into_iter().zip(per_tree_receipts) {
         let tree = entry.tree;
         let mut ep_passed = 0usize;
+        let mut ep_happy = 0usize;
         for rec in &node_receipts {
             ep_passed += usize::from(rec.verdict.is_pass());
+            ep_happy += usize::from(rec.is_colleague_satisfied());
             buckets.record(rec);
         }
         structural_scores.record(&tree, &node_receipts);
@@ -396,11 +401,28 @@ pub fn run_procedural_nursery_tree_sweep(
             columns_per_table: tree.world.spec.columns_per_table,
             explored_nodes: explored,
             passed_nodes: ep_passed,
+            colleague_satisfied_nodes: ep_happy,
             failed_nodes: explored.saturating_sub(ep_passed + ungraded_nodes),
             ungraded_nodes,
             nodes: node_receipts,
         });
     }
+
+    eprintln!(
+        "[nursery] summary: Pass % = {}/{} ({:.1}%) | Fully Happy Colleague % = {}/{} ({:.1}%) | Perfect/Cleared = {}/{} | Unbroken = {}/{} ({:.1}%) | Ungraded = {}",
+        buckets.overall.passed,
+        buckets.overall.graded_nodes(),
+        buckets.overall.pass_rate * 100.0,
+        buckets.overall.colleague_satisfied,
+        buckets.overall.graded_nodes(),
+        buckets.overall.colleague_satisfied_rate * 100.0,
+        buckets.overall.perfect,
+        buckets.overall.cleared,
+        buckets.overall.unbroken_passed,
+        buckets.overall.graded_nodes(),
+        buckets.overall.unbroken_pass_rate * 100.0,
+        buckets.overall.ungraded,
+    );
 
     let report_rewriter_model = config
         .rewriter

@@ -291,3 +291,85 @@ with open(out_path, "w", encoding="utf-8") as out:
         ])
     );
 }
+
+#[test]
+fn codex_exec_process_wide_semaphore_bounds_concurrent_subprocesses_to_three() {
+    assert_eq!(DEFAULT_CODEX_CONCURRENCY, 3);
+    let dir = tempfile::tempdir().expect("tempdir for concurrency test");
+    let script_path = dir.path().join("mock_codex_sem.py");
+    let active_dir = dir.path().join("active_pids");
+    let peak_log = dir.path().join("peaks.jsonl");
+    std::fs::create_dir_all(&active_dir).unwrap();
+
+    let py_code = format!(
+        r#"#!/usr/bin/env python3
+import json, os, sys, time
+active_dir = {active_dir:?}
+peak_log = {peak_log:?}
+argv = sys.argv[1:]
+_ = sys.stdin.read()
+out_path = argv[argv.index("-o") + 1]
+pid_file = os.path.join(active_dir, str(os.getpid()))
+with open(pid_file, "w") as f:
+    f.write("1")
+try:
+    cur = len(os.listdir(active_dir))
+    time.sleep(0.08)
+    cur = max(cur, len(os.listdir(active_dir)))
+    with open(peak_log, "a") as f:
+        f.write(json.dumps({{"in_flight": cur}}) + "\n")
+    with open(out_path, "w") as out_f:
+        out_f.write('{{"ok": true}}\n')
+finally:
+    try:
+        os.remove(pid_file)
+    except OSError:
+        pass
+"#
+    );
+    std::fs::write(&script_path, py_code).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script_path, perms).unwrap();
+    }
+
+    let base_transport = CodexExecChatTransport::new(
+        script_path.to_string_lossy().into_owned(),
+        Some("gpt-6-luna".to_string()),
+        Duration::from_secs(10),
+    );
+    let handles: Vec<_> = (0..8)
+        .map(|i| {
+            let mut t = base_transport.clone();
+            std::thread::spawn(move || {
+                let req = ChatCompletionRequest {
+                    model: DEFAULT_CODEX_LUNA_MODEL.to_string(),
+                    messages: vec![ChatMessage::user(format!("Concurrent call {i}"))],
+                    temperature: None,
+                    max_completion_tokens: 256,
+                };
+                t.complete_chat(&req).expect("bounded codex call")
+            })
+        })
+        .collect();
+    for h in handles {
+        assert_eq!(h.join().unwrap(), "{\"ok\": true}");
+    }
+    let observed_max = std::fs::read_to_string(&peak_log)
+        .unwrap()
+        .lines()
+        .map(|l| {
+            serde_json::from_str::<serde_json::Value>(l).unwrap()["in_flight"]
+                .as_u64()
+                .unwrap() as usize
+        })
+        .max()
+        .unwrap_or(0);
+    assert!(
+        (2..=DEFAULT_CODEX_CONCURRENCY).contains(&observed_max),
+        "expected concurrent `codex exec` peak in 2..=3, got {observed_max}"
+    );
+}

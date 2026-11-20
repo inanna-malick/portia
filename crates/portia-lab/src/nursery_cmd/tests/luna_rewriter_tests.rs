@@ -998,3 +998,119 @@ fn detective_rewrites_instruct_indefinite_unknown_target_phrasing_across_depths(
     assert!(sent.contains("indefinite and to-be-discovered"));
     assert!(sent.contains("HAS NOT been identified yet") || sent.contains("has NOT been identified yet"));
 }
+
+#[test]
+fn single_key_update_withholds_sql_on_handle_lookup_and_enforces_prompt_contract_in_bank_h0() {
+    use portia_nursery::procedural_sql::{
+        calibration_corpus, BranchTaskKind, DmlOperationKind, PromptContract, RequiredIdent,
+        SqlLiteralToken, TargetCardinality,
+    };
+
+    let tree = calibration_corpus(None, 4, 0x51C0_4A2D, None)
+        .into_iter()
+        .find(|t| {
+            t.nodes.iter().any(|n| {
+                matches!(
+                    n.task_kind,
+                    BranchTaskKind::CommitDml {
+                        op: DmlOperationKind::SingleKeyUpdate,
+                        ..
+                    }
+                )
+            })
+        })
+        .expect("tree with SingleKeyUpdate");
+    let mut handle_node = tree
+        .nodes
+        .iter()
+        .find(|n| {
+            matches!(
+                n.task_kind,
+                BranchTaskKind::CommitDml {
+                    op: DmlOperationKind::SingleKeyUpdate,
+                    ..
+                }
+            )
+        })
+        .unwrap()
+        .clone();
+
+    // 1. Canonical prose queries by handle_col without naming the PK literal -> `user_facing_intent_sql` withheld!
+    handle_node.user_prompt = format!(
+        "Update {} to 99 on the {} record with {} 'rt-singleton-handle'.",
+        tree.world.metric_col, tree.world.primary_table, tree.world.handle_col
+    );
+    let (mut mock, seen_prompts) = MultilingualRewriteMock::new();
+    let _ = rewrite_single_scenario_node(&mut mock, "mock", &tree.world, &handle_node, &[])
+        .expect("handle-based SingleKeyUpdate rewrite succeeds");
+    let sent_handle = seen_prompts.lock().unwrap().pop().unwrap();
+    assert!(
+        !sent_handle.contains("Exact target SQL semantics"),
+        "handle-targeted SingleKeyUpdate must withhold user_facing_intent_sql: {sent_handle}"
+    );
+
+    // 2. PromptContract enforcement in `validate_rewritten_utterance` and `verify_scenario_bank_sqlite_h0`:
+    let mut contracted_node = handle_node.clone();
+    contracted_node.prompt_contract = PromptContract {
+        required_identifiers: vec![RequiredIdent::verbatim(tree.world.metric_col.clone())],
+        required_literals: vec![
+            SqlLiteralToken::text("rt-singleton-handle"),
+            SqlLiteralToken::int(99),
+        ],
+        forbidden_literals: vec![SqlLiteralToken::int(41002)],
+        target_cardinality: TargetCardinality::SingleRow,
+    };
+    validate_rewritten_utterance(
+        &tree.world,
+        &contracted_node,
+        &format!(
+            "Please set {} to 99 for record 'rt-singleton-handle'.",
+            tree.world.metric_col
+        ),
+    )
+    .expect("utterance satisfying PromptContract must pass");
+    assert!(
+        validate_rewritten_utterance(
+            &tree.world,
+            &contracted_node,
+            "Please set metric to 88 for record 'rt-singleton-handle'."
+        )
+        .is_err(),
+        "dropping required literal 99 or identifier must fail PromptContract"
+    );
+    assert!(
+        validate_rewritten_utterance(
+            &tree.world,
+            &contracted_node,
+            &format!(
+                "Please set {} to 99 on key 41,002 ('rt-singleton-handle').",
+                tree.world.metric_col
+            )
+        )
+        .is_err(),
+        "leaking grouped forbidden PK 41,002 must fail PromptContract"
+    );
+
+    // Verify `verify_scenario_bank_sqlite_h0` rejects a saved bank whose `user_prompt` violates `PromptContract`:
+    let mut bad_tree = tree.clone();
+    bad_tree.nodes[0].prompt_contract = PromptContract {
+        required_identifiers: Vec::new(),
+        required_literals: vec![SqlLiteralToken::int(-777)],
+        forbidden_literals: Vec::new(),
+        target_cardinality: TargetCardinality::ReadProjection,
+    };
+    let bad_bank = NurseryScenarioBankJson {
+        schema_version: NURSERY_SCENARIO_BANK_SCHEMA_V3.to_string(),
+        partition: tree.world.spec.partition,
+        seed: 42,
+        rewriter_model: None,
+        trees: vec![bad_tree],
+        canonical_intents_by_tree: std::collections::BTreeMap::new(),
+    };
+    let bank_err = verify_scenario_bank_sqlite_h0(&bad_bank)
+        .expect_err("bank H=0 verifier must enforce PromptContract");
+    assert!(
+        format!("{bank_err:#}").contains("prompt_contract failed H=0 verification"),
+        "unexpected error: {bank_err:#}"
+    );
+}

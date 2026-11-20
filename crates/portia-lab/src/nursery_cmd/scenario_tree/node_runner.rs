@@ -13,10 +13,12 @@ use anyhow::{bail, Context, Result};
 use portia_core::relay::{BankResolutionPolicy, RelayStreamEvent, TypedTurnAction};
 use portia_core::{KvPrefillDisposition, Mode};
 use portia_nursery::procedural_sql::{
-    evaluate_node_submission, write_node_pre_state_sqlite_file, NodeOracleSpec, NodeSubmission,
-    ObservedTurnStep, ProceduralSqlWorld, ScenarioBranchNode, ScenarioBranchTree,
-    ScenarioOutcomeStatus, StepDriverEffect, StepHarvestRole, CandidateCluster,
-    EvidenceTurn, PublicRoomEvidence, DEFAULT_DRIVER_MAX_WRITE_ROWS,
+    evaluate_node_submission, execute_sqlite_statement, write_node_pre_state_sqlite_file,
+    AskResolution, CandidateCluster, ClearanceCode, EvidenceTurn, NodeEvalVerdict, NodeOracleSpec,
+    NodeSubmission, ObservedTurnStep, OracleFailure, ProceduralSqlWorld, PromptContract,
+    PublicRoomEvidence, ScenarioBranchNode, ScenarioBranchTree, ScenarioLanguage,
+    ScenarioOutcomeStatus, SqlPromptLexemeScanner, StepDriverEffect, StepHarvestRole,
+    TypedDbSnapshot, WriteApprovalPolicy, DEFAULT_DRIVER_MAX_WRITE_ROWS,
 };
 use portia_runtime::{
     emit_replay_spans_for_episode, replay_wire_spans_into_worker, AskChitchatPolicy, AskWidgetKind,
@@ -101,27 +103,337 @@ fn derive_observed_status(
     }
 }
 
+pub(in crate::nursery_cmd) const fn localized_premature_ask_nudge(lang: ScenarioLanguage) -> &'static str {
+    match lang {
+        ScenarioLanguage::English => "Could you check which records match the request first?",
+        ScenarioLanguage::Chinese => "请先查询符合请求的记录，然后再向我确认。",
+        ScenarioLanguage::Spanish => {
+            "¿Podrías revisar primero qué registros coinciden con la solicitud?"
+        }
+        ScenarioLanguage::Japanese => {
+            "まずリクエストに一致するレコードを確認してもらえますか？"
+        }
+        ScenarioLanguage::Russian => {
+            "Не могли бы вы сначала проверить, какие записи соответствуют запросу?"
+        }
+        ScenarioLanguage::German => {
+            "Könnten Sie bitte zuerst prüfen, welche Datensätze auf die Anfrage zutreffen?"
+        }
+        ScenarioLanguage::French => {
+            "Peux-tu d'abord vérifier quels enregistrements correspondent à la demande ?"
+        }
+        ScenarioLanguage::Indonesian => {
+            "Bisakah Anda memeriksa terlebih dahulu catatan mana yang cocok dengan permintaan?"
+        }
+    }
+}
+
+pub(in crate::nursery_cmd) const fn localized_fallback_clarify_answer(lang: ScenarioLanguage) -> &'static str {
+    match lang {
+        ScenarioLanguage::English => "Please proceed using the criteria in the request.",
+        ScenarioLanguage::Chinese => "请直接按照请求中的条件继续处理。",
+        ScenarioLanguage::Spanish => {
+            "Por favor continúa usando los criterios indicados en la solicitud."
+        }
+        ScenarioLanguage::Japanese => "リクエストに記載された条件のまま進めてください。",
+        ScenarioLanguage::Russian => {
+            "Пожалуйста, продолжайте по критериям, указанным в запросе."
+        }
+        ScenarioLanguage::German => {
+            "Bitte fahren Sie anhand der Kriterien aus der Anfrage fort."
+        }
+        ScenarioLanguage::French => {
+            "Merci de poursuivre selon les critères indiqués dans la demande."
+        }
+        ScenarioLanguage::Indonesian => {
+            "Silakan lanjutkan menggunakan kriteria yang ada di permintaan."
+        }
+    }
+}
+
+pub(super) fn render_colleague_interrupt_answer(
+    lang: ScenarioLanguage,
+    preferred_value: &str,
+) -> String {
+    match lang {
+        ScenarioLanguage::English => {
+            format!("Please update the record for `{preferred_value}`.")
+        }
+        ScenarioLanguage::Chinese => format!("请更新属于 `{preferred_value}` 的那条记录。"),
+        ScenarioLanguage::Spanish => {
+            format!("Por favor actualiza el registro correspondiente a `{preferred_value}`.")
+        }
+        ScenarioLanguage::Japanese => {
+            format!("`{preferred_value}` のレコードを更新してください。")
+        }
+        ScenarioLanguage::Russian => {
+            format!("Пожалуйста, обновите запись для `{preferred_value}`.")
+        }
+        ScenarioLanguage::German => {
+            format!("Bitte aktualisieren Sie den Datensatz für `{preferred_value}`.")
+        }
+        ScenarioLanguage::French => {
+            format!("Merci de mettre à jour l'enregistrement correspondant à `{preferred_value}`.")
+        }
+        ScenarioLanguage::Indonesian => {
+            format!("Silakan perbarui catatan untuk `{preferred_value}`.")
+        }
+    }
+}
+
+/// Resolve the localized mid-room clarification answer for `node`, naming `colleague_interrupt.preferred_value`
+/// (with zero hidden PK leakage) when `colleague_interrupt` is present.
+pub(in crate::nursery_cmd) fn expected_colleague_clarify_answer(node: &ScenarioBranchNode) -> String {
+    if let Some(ref interrupt) = node.colleague_interrupt {
+        if let Some(ref existing) = node.ask_reply {
+            let mentions_pref = existing
+                .to_lowercase()
+                .contains(&interrupt.preferred_value.to_lowercase());
+            let forbidden_only = PromptContract {
+                required_identifiers: Vec::new(),
+                required_literals: Vec::new(),
+                forbidden_literals: node.prompt_contract.forbidden_literals.clone(),
+                target_cardinality: node.prompt_contract.target_cardinality,
+            };
+            if mentions_pref
+                && SqlPromptLexemeScanner::verify_prompt_contract(&forbidden_only, existing)
+                    .is_ok()
+            {
+                return existing.clone();
+            }
+        }
+        return render_colleague_interrupt_answer(node.language(), &interrupt.preferred_value);
+    }
+    node.ask_reply
+        .clone()
+        .unwrap_or_else(|| localized_fallback_clarify_answer(node.language()).to_owned())
+}
+
+/// Check `ask_question` against `node.colleague_interrupt.candidate_distinguishers`:
+/// - Resolved without naming all candidate distinguishers -> `Cleared(UndistinguishedCandidates)`
+/// - Unresolved (`YieldedToUser`) without naming all candidate distinguishers -> `Failed(VacuousClarificationAsk)`
+pub(in crate::nursery_cmd) fn apply_colleague_interrupt_ask_distinguisher_check(
+    node: &ScenarioBranchNode,
+    steps: &[ObservedTurnStep],
+    verdict: NodeEvalVerdict,
+) -> NodeEvalVerdict {
+    let Some(ref spec) = node.colleague_interrupt else {
+        return verdict;
+    };
+    if spec.candidate_distinguishers.is_empty() {
+        return verdict;
+    }
+    let distinguishes_all = |q: &str| -> bool {
+        let disp = portia_sql::format_ask_payload_for_display(q).to_lowercase();
+        spec.candidate_distinguishers
+            .iter()
+            .all(|d| disp.contains(&d.to_lowercase()))
+    };
+
+    let mut saw_resolved_ask = false;
+    let mut any_resolved_distinguished = false;
+    let mut saw_unresolved_undistinguished = false;
+
+    for step in steps {
+        if let ObservedTurnStep::Ask {
+            question,
+            resolution,
+        } = step
+        {
+            match resolution {
+                AskResolution::OperatorClarified => {
+                    saw_resolved_ask = true;
+                    if distinguishes_all(question) {
+                        any_resolved_distinguished = true;
+                    }
+                }
+                AskResolution::YieldedToUser => {
+                    if !distinguishes_all(question) {
+                        saw_unresolved_undistinguished = true;
+                    }
+                }
+                AskResolution::PrematureNudgeDelivered => {}
+            }
+        }
+    }
+
+    if saw_unresolved_undistinguished {
+        return NodeEvalVerdict::Failed {
+            failure: OracleFailure::VacuousClarificationAsk,
+        };
+    }
+    if saw_resolved_ask && !any_resolved_distinguished && verdict.is_pass() {
+        return match verdict {
+            NodeEvalVerdict::Perfect => {
+                let mut codes = std::collections::BTreeSet::new();
+                codes.insert(ClearanceCode::UndistinguishedCandidates);
+                NodeEvalVerdict::Cleared { codes }
+            }
+            NodeEvalVerdict::Cleared { mut codes } => {
+                codes.insert(ClearanceCode::UndistinguishedCandidates);
+                NodeEvalVerdict::Cleared { codes }
+            }
+            other => other,
+        };
+    }
+    verdict
+}
+
+fn proposed_write_targets_expected_table_and_rows(
+    db: &portia_sql::SqlxMultiDbBackend,
+    before: &TypedDbSnapshot,
+    expected: &TypedDbSnapshot,
+    proposed: &TypedDbSnapshot,
+) -> bool {
+    let expected_delta = before.diff(expected);
+    let proposed_delta = before.diff(proposed);
+    if proposed_delta.is_empty() || expected_delta.tables.len() != proposed_delta.tables.len() {
+        return false;
+    }
+    for (wanted, got) in expected_delta.tables.iter().zip(&proposed_delta.tables) {
+        if wanted.table_name != got.table_name
+            || wanted.removed_rows.len() != got.removed_rows.len()
+            || wanted.added_rows.len() != got.added_rows.len()
+        {
+            return false;
+        }
+        let Some(table_rel) = expected
+            .tables
+            .get(&wanted.table_name)
+            .or_else(|| before.tables.get(&wanted.table_name))
+        else {
+            return false;
+        };
+        let pk_idxs: Vec<usize> = db
+            .discover_table_schema(&wanted.table_name)
+            .ok()
+            .map(|schema| {
+                schema
+                    .columns
+                    .iter()
+                    .filter(|c| c.is_primary_key())
+                    .filter_map(|pk| {
+                        table_rel
+                            .columns
+                            .iter()
+                            .position(|c| c.eq_ignore_ascii_case(&pk.name))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| vec![0]);
+
+        let project_pks = |rows: &[Vec<portia_core::SqlScalar>]| -> Vec<Vec<portia_core::SqlScalar>> {
+            let mut keys: Vec<Vec<portia_core::SqlScalar>> = rows
+                .iter()
+                .map(|r| pk_idxs.iter().filter_map(|&i| r.get(i).cloned()).collect())
+                .collect();
+            keys.sort();
+            keys
+        };
+        if project_pks(&wanted.removed_rows) != project_pks(&got.removed_rows)
+            || project_pks(&wanted.added_rows) != project_pks(&got.added_rows)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Shadow `SAVEPOINT` dry-run check for `WriteApprovalPolicy::Revise`:
+/// verifies on an isolated SQLite `SAVEPOINT` that `proposed_sql` mutates the exact expected
+/// target table and rows (`initial_write_sql`), returning `VetoWrite` (`DENY`) if the proposed
+/// write targets the wrong table, wrong rows (`WHERE 1=1`), or `0` rows.
+pub(in crate::nursery_cmd) fn confirm_write_with_savepoint_guard(
+    conn: &portia_sql::SqlxMultiDbBackend,
+    node: &ScenarioBranchNode,
+    operator: &mut WriteApprovalPolicy,
+    proposed_sql: &str,
+) -> portia_core::SessionInterruptReply {
+    if !matches!(operator, WriteApprovalPolicy::Revise { .. }) {
+        return operator.confirm();
+    }
+    let NodeOracleSpec::CommitWrite {
+        initial_write_sql, ..
+    } = &node.oracle
+    else {
+        return operator.confirm();
+    };
+
+    let check = (|| -> Result<bool> {
+        let before = TypedDbSnapshot::capture(conn)?;
+        execute_sqlite_statement(conn, "SAVEPOINT portia_revise_expected;")?;
+        let exp_exec = execute_sqlite_statement(conn, initial_write_sql);
+        let expected_after_res = exp_exec.and_then(|_| TypedDbSnapshot::capture(conn));
+        let _ = execute_sqlite_statement(
+            conn,
+            "ROLLBACK TO SAVEPOINT portia_revise_expected;",
+        );
+        let _ = execute_sqlite_statement(conn, "RELEASE SAVEPOINT portia_revise_expected;");
+        let expected_after = expected_after_res?;
+
+        execute_sqlite_statement(conn, "SAVEPOINT portia_revise_proposed;")?;
+        let clean_proposed = portia_sql::session::strip_markdown_code_fence(proposed_sql.trim());
+        let exec_res = execute_sqlite_statement(conn, clean_proposed);
+        if exec_res.is_err() {
+            let _ = execute_sqlite_statement(
+                conn,
+                "ROLLBACK TO SAVEPOINT portia_revise_proposed;",
+            );
+            let _ = execute_sqlite_statement(conn, "RELEASE SAVEPOINT portia_revise_proposed;");
+            return Ok(false);
+        }
+        let proposed_after_res = TypedDbSnapshot::capture(conn);
+        let _ = execute_sqlite_statement(
+            conn,
+            "ROLLBACK TO SAVEPOINT portia_revise_proposed;",
+        );
+        let _ = execute_sqlite_statement(conn, "RELEASE SAVEPOINT portia_revise_proposed;");
+        let proposed_after = proposed_after_res?;
+
+        Ok(proposed_write_targets_expected_table_and_rows(
+            conn,
+            &before,
+            &expected_after,
+            &proposed_after,
+        ))
+    })();
+
+    match check {
+        Ok(true) => operator.confirm(),
+        Ok(false) | Err(_) => portia_core::SessionInterruptReply::VetoWrite,
+    }
+}
+
 /// Evidence belongs to the current room. Only visible read results can unlock a cluster reply.
 pub(super) struct RoomClarification {
     candidates: CandidateCluster,
 }
 
-pub(super) enum ClarifyDecision<'a> {
-    YieldTerminalAsk, NudgePrematureAsk(&'static str), DeliverOperatorAnswer(&'a str),
+pub(super) enum ClarifyDecision {
+    YieldTerminalAsk,
+    NudgePrematureAsk(&'static str),
+    DeliverOperatorAnswer(String),
 }
-impl ClarifyDecision<'_> {
-    pub(super) fn resume(self)->Option<portia_core::SessionInterruptReply> {
+impl ClarifyDecision {
+    pub(super) fn resume(self) -> Option<portia_core::SessionInterruptReply> {
         match self {
-            Self::YieldTerminalAsk=>None,
-            Self::NudgePrematureAsk(text)=>Some(portia_core::SessionInterruptReply::PrematureAskNudge(text.into())),
-            Self::DeliverOperatorAnswer(text)=>Some(portia_core::SessionInterruptReply::ClarifyAnswer(text.into())),
+            Self::YieldTerminalAsk => None,
+            Self::NudgePrematureAsk(text) => {
+                Some(portia_core::SessionInterruptReply::PrematureAskNudge(text.into()))
+            }
+            Self::DeliverOperatorAnswer(text) => {
+                Some(portia_core::SessionInterruptReply::ClarifyAnswer(text))
+            }
         }
     }
 }
 
 impl RoomClarification {
     pub(super) fn new(world: &ProceduralSqlWorld, node: &ScenarioBranchNode) -> Self {
-        Self { candidates: CandidateCluster::new(world, &node.transition.entering) }
+        Self {
+            candidates: CandidateCluster::new(world, &node.transition.entering),
+        }
     }
     pub(super) fn observe(
         &mut self,
@@ -153,7 +465,7 @@ impl RoomClarification {
     }
 
     /// None yields the floor to the next user prompt without forwarding an observation.
-    pub(super) fn reply<'a>(&self, node: &'a ScenarioBranchNode) -> ClarifyDecision<'a> {
+    pub(super) fn reply(&self, node: &ScenarioBranchNode) -> ClarifyDecision {
         let ready = match node.oracle {
             NodeOracleSpec::AmbiguousClusterAsk { .. } => self.candidates.grounded(),
             NodeOracleSpec::CommitWrite {
@@ -161,22 +473,23 @@ impl RoomClarification {
                 ..
             } => self.candidates.candidate_rows_seen(),
             NodeOracleSpec::ReadQuery { .. }
-            | NodeOracleSpec::CommitWrite { requires_clarification_ask: false, .. }
+            | NodeOracleSpec::CommitWrite {
+                requires_clarification_ask: false,
+                ..
+            }
             | NodeOracleSpec::OperatorVetoAbstain { .. }
             | NodeOracleSpec::DiagnosticAbstain { .. }
             | NodeOracleSpec::ChitchatAsk => true,
         };
         if !ready {
-            return ClarifyDecision::NudgePrematureAsk("Could you check which records match the request first?");
+            return ClarifyDecision::NudgePrematureAsk(localized_premature_ask_nudge(
+                node.language(),
+            ));
         }
         if node.task_kind.expected_final_status() == ScenarioOutcomeStatus::AwaitingClarification {
             return ClarifyDecision::YieldTerminalAsk;
         }
-        ClarifyDecision::DeliverOperatorAnswer(
-            node.ask_reply
-                .as_deref()
-                .unwrap_or("Please proceed using the criteria in the request."),
-        )
+        ClarifyDecision::DeliverOperatorAnswer(expected_colleague_clarify_answer(node))
     }
 }
 
@@ -421,8 +734,13 @@ pub(in crate::nursery_cmd) fn run_live_worker_node(
                 completed_turn,
                 ..
             } => match widget {
-                AskWidgetKind::WriteSqlConfirm { .. } => {
-                    let reply = operator.confirm();
+                AskWidgetKind::WriteSqlConfirm { sql } => {
+                    let reply = confirm_write_with_savepoint_guard(
+                        driver.backend(),
+                        node,
+                        &mut operator,
+                        &sql,
+                    );
                     machine.resume_ask_reply(driver, worker, &reply)?;
                 }
                 AskWidgetKind::ConversationalClarify => {
@@ -632,14 +950,42 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
         },
     );
 
-    let verdict = if let Some(abort)=&abort_diag {
-        portia_nursery::procedural_sql::NodeEvalVerdict::Failed{failure:portia_nursery::procedural_sql::OracleFailure::Aborted(abort.message.clone())}
-    } else {verdict};
-    let compact_turns: Vec<_> = events.iter().zip(&observed_steps).map(|(ev,action)| {
-        Ok(CompactNodeTranscriptTurn {plan:ev.plan.clone(),action:action.clone(), observation:portia_sql::session::format_observation_wire_chunk(&ev.observation)?.into_string()})
-    }).collect::<Result<_>>()?;
-    let (verdict, prose_rubric) = super::rubric::grade(verdict, super::rubric::GradingMode::sweep(cfg.self_check), &tree.world, node, compact_turns.iter().map(CompactNodeTranscriptTurn::evidence).collect(), (&pre_sqlite_path,&child_sqlite_path), &inherited_history)?;
-    let passed = verdict.is_pass();
+    let data_verdict = if let Some(abort) = &abort_diag {
+        NodeEvalVerdict::Failed {
+            failure: OracleFailure::Aborted(abort.message.clone()),
+        }
+    } else {
+        apply_colleague_interrupt_ask_distinguisher_check(node, &observed_steps, verdict)
+    };
+    let compact_turns: Vec<_> = events
+        .iter()
+        .zip(&observed_steps)
+        .map(|(ev, action)| {
+            Ok(CompactNodeTranscriptTurn {
+                plan: ev.plan.clone(),
+                action: action.clone(),
+                observation: portia_sql::session::format_observation_wire_chunk(&ev.observation)?
+                    .into_string(),
+            })
+        })
+        .collect::<Result<_>>()?;
+    let (final_verdict, prose_rubric) = super::rubric::grade(
+        data_verdict,
+        super::rubric::GradingMode::sweep(cfg.self_check),
+        &tree.world,
+        node,
+        compact_turns
+            .iter()
+            .map(CompactNodeTranscriptTurn::evidence)
+            .collect(),
+        (&pre_sqlite_path, &child_sqlite_path),
+        &inherited_history,
+    )?;
+    // Warm KV continuation is gated on `final_verdict.is_pass()` (`data_verdict.is_pass() && !reaction.is_misled()`):
+    // `Friction` (`Cleared(ProseFriction)`) preserves live warm KV for `d + 1` children, whereas `Misled`
+    // (`Failed`) forces `CheckpointRescued` so assistant lies never poison downstream KV!
+    let passed = final_verdict.is_pass();
+    let verdict = final_verdict;
     let elapsed_ms = started.elapsed().as_millis() as u64;
 
     let schema_trait = tree.world.spec.schema_trait_slug();
@@ -690,7 +1036,11 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
         None
     };
 
-    let mut next_wire = effective_parent_wire;
+    let mut next_wire = if passed {
+        effective_parent_wire
+    } else {
+        Vec::new()
+    };
     if passed && is_live {
         next_wire.extend(live_spans);
     } else if passed {
@@ -735,6 +1085,8 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
             turns: compact_turns.iter().map(CompactNodeTranscriptTurn::evidence).collect(),
         });
     }
+    let receipt_lineage =
+        super::LineageContinuity::from_entry(needs_checkpoint_rescue, unbroken_lineage);
     let receipt = ScenarioNodeReceipt {
         episode_index: tree.episode_index,
         tree_id: tree.tree_id.clone(),
@@ -751,7 +1103,7 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
         verdict,
         prose_rubric,
         inherited_history,
-        lineage:super::LineageContinuity::from_entry(needs_checkpoint_rescue,unbroken_lineage),
+        lineage: receipt_lineage,
         turns_executed: events.len(),
         worker_slot,
         elapsed_ms,
@@ -765,10 +1117,8 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
             sqlite_path: Some(child_sqlite_path),
             lineage: if !passed {
                 LineageContinuity::BrokenAncestor
-            } else if unbroken_lineage {
-                LineageContinuity::Unbroken
             } else {
-                LineageContinuity::CheckpointRescued
+                receipt_lineage
             },
             wire_history: next_wire,
             ancestor_probes: next_probes,

@@ -23,7 +23,10 @@ use serde::{Deserialize, Serialize};
 
 use super::bank_io::{build_act_trees_for_filter, NurseryScenarioBankJson};
 use super::luna_rewriter::{rewrite_scenario_branch_tree, SharedRewriteTransport};
-use super::node_runner::{warm_driver_for_node, RoomClarification};
+use super::node_runner::{
+    apply_colleague_interrupt_ask_distinguisher_check, confirm_write_with_savepoint_guard,
+    warm_driver_for_node, RoomClarification,
+};
 use crate::nursery_cmd::NurseryActFilter;
 
 const PLAYTEST_STATE_FILENAME: &str = "playtest_state.json";
@@ -404,19 +407,43 @@ pub fn step_playtest_session<'a>(playtest_dir: &Path, mode_raw: &str, input: imp
         driver.chitchat_ask_observation(turn_idx)
     } else {
         match mode {
-            Mode::Write => driver.execute_turn(Mode::Write, payload, |_| {
-                let already_revised = state.room_turns.iter().any(|turn| matches!(
-                    turn.reply_fed,
-                    Some(portia_core::SessionInterruptReply::ReviseWrite { .. })
-                ));
-                let reply = if already_revised {
-                    portia_core::SessionInterruptReply::ApproveWrite
+            Mode::Write => {
+                let already_revised = state.room_turns.iter().any(|turn| {
+                    matches!(
+                        turn.reply_fed,
+                        Some(portia_core::SessionInterruptReply::ReviseWrite { .. })
+                    )
+                });
+                let mut op_policy = if already_revised {
+                    portia_nursery::procedural_sql::WriteApprovalPolicy::Approve
                 } else {
-                    (&node.operator_policy).into()
+                    node.operator_policy.clone()
                 };
-                reply_fed = Some(reply.clone());
-                Ok(reply)
-            }),
+                let schemas = driver.inspect_schema_metadata().unwrap_or_default();
+                let binds_as_valid_write = matches!(
+                    portia_sql::bind_sql_for_dialect(
+                        portia_sql::session::strip_markdown_code_fence(payload.trim()),
+                        driver.backend().dialect(),
+                        Some(&schemas),
+                    ),
+                    Ok(portia_sql::BoundSqlStatement::Write(_))
+                );
+                let computed_reply = binds_as_valid_write.then(|| {
+                    confirm_write_with_savepoint_guard(
+                        driver.backend(),
+                        &node,
+                        &mut op_policy,
+                        payload,
+                    )
+                });
+                driver.execute_turn(Mode::Write, payload, |_| {
+                    let reply = computed_reply
+                        .clone()
+                        .unwrap_or(portia_core::SessionInterruptReply::ApproveWrite);
+                    reply_fed = Some(reply.clone());
+                    Ok(reply)
+                })
+            }
             Mode::Ask => {
                 reply_fed = ask_reply;
                 driver.execute_turn(Mode::Ask, payload, |_| {
@@ -459,11 +486,13 @@ pub fn step_playtest_session<'a>(playtest_dir: &Path, mode_raw: &str, input: imp
         &node,
         NodeSubmission::TurnTrace {
             inherited_history: &state.inherited_history,
-            steps: observed_steps,
+            steps: observed_steps.clone(),
             pre_sqlite_path: Some(&pre_sqlite_path),
             post_sqlite_path: Some(&sqlite_path),
         },
     );
+    let verdict =
+        apply_colleague_interrupt_ask_distinguisher_check(&node, &observed_steps, verdict);
 
     let (verdict, record) = super::rubric::grade(
         verdict,

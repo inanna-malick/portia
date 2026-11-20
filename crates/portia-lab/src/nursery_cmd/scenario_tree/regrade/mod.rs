@@ -1,14 +1,24 @@
-//! Regrade the SQLite states and checkpoints used during the recorded run.
-use super::NurseryScenarioBankJson;
-use anyhow::{bail, ensure, Context, Result};
+//! Regrade recorded SQLite states and checkpoints against `H = 0` shadow-SQLite + parallelized
+//! cached/live `sql-human-sim-v4` colleague evaluation (`ClientVisibleSession`).
 
+use super::node_runner::apply_colleague_interrupt_ask_distinguisher_check;
+use super::rubric::{
+    finalize_prepared_rubric, prepare_room_rubric, GradingMode, PreparedRubricCheck, RubricRecord,
+};
+use super::NurseryScenarioBankJson;
+use crate::worker_pool::run_on_lab_runtime;
+use anyhow::{bail, ensure, Context, Result};
+use futures::stream::{self, StreamExt, TryStreamExt};
 use portia_nursery::procedural_sql::{
     evaluate_node_submission, execute_sqlite_statement, write_node_pre_state_sqlite_file,
-    NodeSubmission, ObservedTurnStep, PublicRoomEvidence, ScenarioBranchTree,
+    EvidenceTurn, NodeEvalVerdict, NodeSubmission, ObservedTurnStep, OracleFailure,
+    PublicRoomEvidence, ScenarioBranchTree,
 };
 use portia_sql::{DbTarget, SqlxMultiDbBackend};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+
+const REGRADE_RUBRIC_CONCURRENCY: usize = 8;
 
 fn apply_commits(pre: &Path, post: PathBuf, steps: &[ObservedTurnStep]) -> Result<PathBuf> {
     use portia_sql::{bind_sql_for_dialect, BoundSqlStatement};
@@ -33,9 +43,18 @@ fn apply_commits(pre: &Path, post: PathBuf, steps: &[ObservedTurnStep]) -> Resul
     Ok(post)
 }
 
+enum PendingNodeRubric {
+    Deterministic(NodeEvalVerdict),
+    NeedsRubric {
+        prepared: Box<PreparedRubricCheck>,
+        old_rubric: Option<RubricRecord>,
+        use_official: bool,
+    },
+}
+
 /// Re-grade every explored node inside `report` against `bank`'s shadow-SQLite 3-tier
-/// [`portia_nursery::procedural_sql::NodeEvalVerdict`] (`Perfect | Cleared | Failed`) so historical
-/// `Base W_0` and earlier-round JSON receipts compare 100% apples-to-apples.
+/// [`NodeEvalVerdict`] (`Perfect | Cleared | Failed`) and `sql-human-sim-v4` colleague reaction
+/// (`Satisfied | Friction | Misled`), parallelizing cached/live rubric checks in Pass 2.
 pub fn regrade_report_with_bank(
     mut report: super::ProceduralTreeSweepReport,
     bank: &NurseryScenarioBankJson,
@@ -53,52 +72,69 @@ pub fn regrade_report_with_bank(
         .map(|p| ((p.tree_id.clone(), p.node_id), p))
         .collect();
 
-    let mut structural_scores = super::StructuralScores::default();
-    let mut buckets = super::StratifiedBucketAccumulator::default();
-    let mut new_failures = Vec::new();
+    let judge_ungraded = std::env::var_os("PORTIA_JUDGE_UNGRADED")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    if !report.self_check && judge_ungraded {
+        super::rubric::preflight_verify_official_sweep_judge(false)?;
+    }
 
-    for ep in &mut report.episodes {
+    // Pass 1: Fast synchronous per-episode SQLite snapshot chain + `ClientVisibleSession` capture.
+    let mut pending_items: Vec<((usize, usize), PendingNodeRubric)> = Vec::new();
+    for (ep_idx, ep) in report.episodes.iter_mut().enumerate() {
         let Some(&tree) = tree_by_id.get(ep.tree_id.as_str()) else {
             bail!(
                 "tree_id `{}` in report not found in scenario bank",
                 ep.tree_id
             );
         };
-        let mut ep_passed = 0usize;
-        let mut passed_by_nid = BTreeMap::new();
         let scratch = tempfile::tempdir()?;
         let mut snapshots = BTreeMap::<usize, PathBuf>::new();
-        let has_legacy_children = ep.nodes.iter().any(|rec| rec.parent_node_id.is_some()
-            && rec.lineage != super::LineageContinuity::CheckpointRescued
-            && rec.inherited_history.iter().all(|h| matches!(h, PublicRoomEvidence::LegacyObservation(_))));
+        let has_legacy_children = ep.nodes.iter().any(|rec| {
+            rec.parent_node_id.is_some()
+                && rec.lineage != super::LineageContinuity::CheckpointRescued
+                && rec
+                    .inherited_history
+                    .iter()
+                    .all(|h| matches!(h, PublicRoomEvidence::LegacyObservation(_)))
+        });
         let mut public_histories = BTreeMap::<usize, Vec<PublicRoomEvidence>>::new();
-        let mut ordered: Vec<_> = ep.nodes.iter_mut().collect();
-        ordered.sort_by_key(|r| r.depth);
-        for rec in ordered {
+        let mut order: Vec<usize> = (0..ep.nodes.len()).collect();
+        order.sort_by_key(|&i| ep.nodes[i].depth);
+
+        for rec_pos in order {
+            let rec = &mut ep.nodes[rec_pos];
             let Some(node) = tree.nodes.iter().find(|n| n.node_id() == rec.node_id) else {
                 bail!("node_id {} not found in tree `{}`", rec.node_id, ep.tree_id);
             };
             let existing_pkt = pkt_by_key.get(&(ep.tree_id.clone(), rec.node_id));
-
             let coordinate = || format!("tree {} node {}", tree.tree_id, node.node_id());
             let steps: Vec<_> = rec.turns.iter().map(|turn| turn.action.clone()).collect();
             let parent = node.parent_node_id();
             let rescue = rec.lineage == super::LineageContinuity::CheckpointRescued;
-            // Healthy v3 parent receipts retain the exact player turns even when older
-            // children stored only unpaired tool replies. A rescue has its own public history.
+
             if has_legacy_children {
-                let legacy_history = rec.inherited_history.iter().all(|h| matches!(h, PublicRoomEvidence::LegacyObservation(_)));
-                if let Some(history) = parent.filter(|_| !rescue && legacy_history)
-                    .and_then(|id| public_histories.get(&id)) {
+                let legacy_history = rec
+                    .inherited_history
+                    .iter()
+                    .all(|h| matches!(h, PublicRoomEvidence::LegacyObservation(_)));
+                if let Some(history) = parent
+                    .filter(|_| !rescue && legacy_history)
+                    .and_then(|id| public_histories.get(&id))
+                {
                     rec.inherited_history.clone_from(history);
                 }
                 let mut child_history = rec.inherited_history.clone();
                 child_history.push(PublicRoomEvidence::Room {
                     request: rec.user_prompt.clone(),
-                    turns: rec.turns.iter().map(super::CompactNodeTranscriptTurn::evidence).collect(),
+                    turns: rec
+                        .turns
+                        .iter()
+                        .map(super::CompactNodeTranscriptTurn::evidence)
+                        .collect(),
                 });
                 public_histories.insert(rec.node_id, child_history);
             }
+
             let pre = match parent.filter(|_| !rescue) {
                 Some(id) => snapshots.get(&id).cloned().with_context(|| {
                     format!("{} lacks inherited SQLite snapshot from {id}", coordinate())
@@ -120,19 +156,18 @@ pub fn regrade_report_with_bank(
                 &steps,
             )
             .with_context(coordinate)?;
-            let verdict = evaluate_node_submission(
+
+            let raw_verdict = evaluate_node_submission(
                 &tree.world,
                 node,
                 NodeSubmission::TurnTrace {
                     inherited_history: &rec.inherited_history,
-                    steps,
+                    steps: steps.clone(),
                     pre_sqlite_path: Some(&pre),
                     post_sqlite_path: Some(&post),
                 },
             );
-
-            use portia_nursery::procedural_sql::{NodeEvalVerdict, OracleFailure};
-            let verdict = match (
+            let data_verdict = match (
                 &rec.verdict,
                 existing_pkt.and_then(|p| p.abort_diagnostic.as_ref()),
             ) {
@@ -147,56 +182,111 @@ pub fn regrade_report_with_bank(
                 (_, Some(abort)) => NodeEvalVerdict::Failed {
                     failure: OracleFailure::Aborted(abort.message.clone()),
                 },
-                _ => verdict,
+                _ => apply_colleague_interrupt_ask_distinguisher_check(node, &steps, raw_verdict),
             };
+
             let mut visible_node = node.clone();
             visible_node.user_prompt = rec.user_prompt.clone();
-            let judge_ungraded = std::env::var_os("PORTIA_JUDGE_UNGRADED")
-                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-            let mode = if report.self_check {
-                super::rubric::GradingMode::Structural
-            } else if judge_ungraded
-                && rec
-                    .prose_rubric
-                    .as_ref()
-                    .and_then(|r| r.decision)
-                    .is_none()
-            {
-                super::rubric::GradingMode::Official
-            } else {
-                super::rubric::GradingMode::Offline(rec.prose_rubric.as_ref())
-            };
-            (rec.verdict, rec.prose_rubric) = super::rubric::grade(
-                verdict,
-                mode,
+            let ev_turns: Vec<EvidenceTurn> = rec
+                .turns
+                .iter()
+                .map(super::CompactNodeTranscriptTurn::evidence)
+                .collect();
+
+            let pending = match prepare_room_rubric(
+                data_verdict.clone(),
                 &tree.world,
                 &visible_node,
-                rec.turns
-                    .iter()
-                    .map(super::CompactNodeTranscriptTurn::evidence)
-                    .collect(),
+                &ev_turns,
                 (&pre, &post),
                 &rec.inherited_history,
-            )?;
-            snapshots.insert(rec.node_id, post);
-            let passed = rec.verdict.is_pass();
-            if let portia_nursery::procedural_sql::NodeEvalVerdict::Failed{failure} = &rec.verdict {
-                if let Some(mut pkt) = existing_pkt.cloned() {
-                    pkt.failure = failure.clone();
-                    new_failures.push(pkt);
+            )? {
+                None => PendingNodeRubric::Deterministic(data_verdict),
+                Some(prepared) => {
+                    let has_matching_v4 = rec.prose_rubric.as_ref().is_some_and(|r| {
+                        r.rubric_version == super::rubric::VERSION
+                            && r.effective_reaction().is_some()
+                    });
+                    PendingNodeRubric::NeedsRubric {
+                        prepared: Box::new(prepared),
+                        old_rubric: rec.prose_rubric.clone(),
+                        use_official: !report.self_check && judge_ungraded && !has_matching_v4,
+                    }
                 }
-            }
-            passed_by_nid.insert(rec.node_id, passed);
+            };
+            snapshots.insert(rec.node_id, post);
+            pending_items.push(((ep_idx, rec_pos), pending));
         }
+    }
 
-        let rescued: std::collections::BTreeSet<_> = ep
+    // Pass 2: Concurrent rubric evaluation across disk cache / `BoundedSemaphore(3)` `codex exec`.
+    let self_check = report.self_check;
+    let resolved: Vec<((usize, usize), NodeEvalVerdict, Option<RubricRecord>)> =
+        run_on_lab_runtime(async move {
+            stream::iter(pending_items)
+                .map(|(coord, item)| async move {
+                    match item {
+                        PendingNodeRubric::Deterministic(v) => Ok((coord, v, None)),
+                        PendingNodeRubric::NeedsRubric {
+                            prepared,
+                            old_rubric,
+                            use_official,
+                        } => {
+                            let (v, rec) = tokio::task::spawn_blocking(move || {
+                                let mode = if self_check {
+                                    GradingMode::Structural
+                                } else if use_official {
+                                    GradingMode::Official
+                                } else {
+                                    GradingMode::Offline(old_rubric.as_ref())
+                                };
+                                finalize_prepared_rubric(*prepared, mode)
+                            })
+                            .await
+                            .context("parallel regrade rubric task panicked")??;
+                            Ok::<_, anyhow::Error>((coord, v, rec))
+                        }
+                    }
+                })
+                .buffered(REGRADE_RUBRIC_CONCURRENCY)
+                .try_collect()
+                .await
+        })?;
+
+    for ((ep_idx, rec_pos), verdict, rubric_rec) in resolved {
+        let rec = &mut report.episodes[ep_idx].nodes[rec_pos];
+        rec.verdict = verdict;
+        rec.prose_rubric = rubric_rec;
+    }
+
+    // Pass 3: Recompute lineage continuity, dual scoreboard buckets, structural scores, & failures.
+    let mut structural_scores = super::StructuralScores::default();
+    let mut buckets = super::StratifiedBucketAccumulator::default();
+    let mut new_failures = Vec::new();
+
+    for ep in &mut report.episodes {
+        let tree = tree_by_id[ep.tree_id.as_str()];
+        let passed_by_nid: BTreeMap<usize, bool> = ep
+            .nodes
+            .iter()
+            .map(|r| (r.node_id, r.verdict.is_pass()))
+            .collect();
+        let rescued: BTreeSet<usize> = ep
             .nodes
             .iter()
             .filter(|r| r.lineage == super::LineageContinuity::CheckpointRescued)
             .map(|r| r.node_id)
             .collect();
+
+        let mut ep_passed = 0usize;
+        let mut ep_happy = 0usize;
         for rec in &mut ep.nodes {
-            let passed = rec.verdict.is_pass();
+            if let NodeEvalVerdict::Failed { failure } = &rec.verdict {
+                if let Some(mut pkt) = pkt_by_key.get(&(ep.tree_id.clone(), rec.node_id)).cloned() {
+                    pkt.failure = failure.clone();
+                    new_failures.push(pkt);
+                }
+            }
             let lineage = tree.lineage_to(rec.node_id);
             let ancestors_passed = lineage[..lineage.len().saturating_sub(1)]
                 .iter()
@@ -206,11 +296,14 @@ pub fn regrade_report_with_bank(
             rec.lineage =
                 super::LineageContinuity::from_entry(rescued.contains(&rec.node_id), unbroken);
 
-            ep_passed += usize::from(passed);
+            ep_passed += usize::from(rec.verdict.is_pass());
+            ep_happy += usize::from(rec.is_colleague_satisfied());
             buckets.record(rec);
         }
+
         structural_scores.record(tree, &ep.nodes);
         ep.passed_nodes = ep_passed;
+        ep.colleague_satisfied_nodes = ep_happy;
         ep.ungraded_nodes = ep
             .nodes
             .iter()
@@ -231,5 +324,22 @@ pub fn regrade_report_with_bank(
     report.by_language = buckets.by_language;
     report.by_depth = buckets.by_depth;
     report.retained_failures = new_failures;
+
+    eprintln!(
+        "[regrade] summary: Pass % = {}/{} ({:.1}%) | Fully Happy Colleague % = {}/{} ({:.1}%) | Perfect/Cleared = {}/{} | Unbroken = {}/{} ({:.1}%) | Ungraded = {}",
+        report.overall.passed,
+        report.overall.graded_nodes(),
+        report.overall.pass_rate * 100.0,
+        report.overall.colleague_satisfied,
+        report.overall.graded_nodes(),
+        report.overall.colleague_satisfied_rate * 100.0,
+        report.overall.perfect,
+        report.overall.cleared,
+        report.overall.unbroken_passed,
+        report.overall.graded_nodes(),
+        report.overall.unbroken_pass_rate * 100.0,
+        report.overall.ungraded,
+    );
+
     Ok(report)
 }

@@ -180,6 +180,7 @@ fn parse_chatml_history_entries(prefix_wire: &str) -> Result<Vec<CalibrationHist
 pub(in crate::nursery_cmd) struct OnPolicyOracleHarvester<'a> {
     pub(in crate::nursery_cmd) worker: Option<&'a mut StdioQwenWorkerClient>,
     pub(in crate::nursery_cmd) prefix_cache: CalibrationPrefixSlotCache,
+    pub(super) canonical_room_wires: BTreeMap<usize, String>,
     pub(in crate::nursery_cmd) aux_layer: Option<usize>,
     pub(in crate::nursery_cmd) target_layer: usize,
     pub(in crate::nursery_cmd) expected_hidden_dim: usize,
@@ -249,6 +250,7 @@ impl<'a> OnPolicyOracleHarvester<'a> {
         Self {
             worker,
             prefix_cache: CalibrationPrefixSlotCache::new(),
+            canonical_room_wires: BTreeMap::new(),
             aux_layer: aux_clean,
             target_layer,
             expected_hidden_dim,
@@ -310,6 +312,7 @@ impl<'a> OnPolicyOracleHarvester<'a> {
     }
 
     pub(in crate::nursery_cmd) fn reset_world_prefix_cache(&mut self) -> Result<()> {
+        self.canonical_room_wires.clear();
         let Some(w) = self.worker.as_deref_mut() else {
             return Ok(());
         };

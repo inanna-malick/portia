@@ -44,6 +44,9 @@ pub const DEFAULT_CODEX_BIN: &str = "codex";
 /// Default timeout in seconds for non-interactive `codex exec` subscription invocations.
 pub const DEFAULT_CODEX_TIMEOUT_SECS: u64 = 180;
 
+/// Default process-wide concurrency cap (`3` permits) for live `codex exec` subprocesses.
+pub const DEFAULT_CODEX_CONCURRENCY: usize = 3;
+
 /// Return `false` for OpenAI reasoning / GPT-5 / GPT-6 series models (`o1*`, `o3*`, `o4*`, `gpt-5*`,
 /// `gpt-6*`, or `"codex-default"`) whose `/v1/chat/completions` endpoints reject non-default
 /// `temperature` with HTTP 400, and `true` for standard temperature-configurable models
