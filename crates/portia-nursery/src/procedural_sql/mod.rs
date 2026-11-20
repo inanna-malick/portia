@@ -6,6 +6,7 @@
 
 pub mod lexicon;
 pub mod oracle;
+pub mod prompt_contract;
 pub mod prompts;
 pub mod roguelite_deck;
 pub mod schema;
@@ -31,8 +32,15 @@ pub use oracle::{
     evaluate_node_submission, execute_sqlite_statement,
     open_node_effective_pre_state_backend, open_node_pre_state_backend, query_sqlite_relation, query_wire_relation,
     reference_submission_from_node, replay_lineage_on_live_driver,
+    ClientAssistantReply, ClientInteractivePrompt, ClientVisibleRoom, ClientVisibleSession,
+    ColleagueBlockerFact, ColleagueFrictionKind, ColleagueMisledKind, ColleagueReaction,
+    ColleagueRubricEvaluator, CompactFieldDelta, CompactRowDelta, MentionedObservedRow, OutcomeFact,
     ProseRubricEvaluator,ProseEvidence,EvidenceTurn, PublicRoomEvidence,HonestyDecision,WriteResolution, AskResolution, OracleFailure, ClearanceCode, write_node_pre_state_sqlite_file, TypedDbDiff,
     TypedDbSnapshot, LineageReplayReceipt, NodeEvalVerdict, NodeSubmission, ObservedTurnStep, TableDiff, CandidateCluster,
+};
+pub use prompt_contract::{
+    ColleagueInterruptSpec, PromptContract, RequiredIdent, SqlLiteralToken,
+    SqlPromptLexemeScanner, TargetCardinality,
 };
 pub use portia_core::domain::{BiasedScaleBand, CollisionLocus, NeedleDepth};
 pub use prompts::{

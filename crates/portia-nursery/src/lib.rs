@@ -17,11 +17,14 @@ pub use procedural_sql::{
     write_node_pre_state_sqlite_file, AbstainTrapKind, BranchStance, BranchTaskKind,
     BranchTreeConfig, ClarifyAskKind, DmlOperationKind, EnglishPromptOpening, EpistemicRuleTag,
     LineageReplayReceipt, ModifierCard, NodeEvalVerdict, NodeOracleSpec, NodeSubmission,
-    NurseryAct, ObservedTurnStep, PersonaCard, PkStorageKind, PrimaryKeyColumns, PrimaryKeyValue,
-    ProceduralSqlWorld, ProceduralWorldSpec, QuotingStyle, ReadSelectShape, ReferenceTurnStep,
-    RelationalTopology, ScenarioBranchNode, ScenarioBranchTree, ScenarioOutcomeStatus,
-    SchemaArchetype, SelfRepairKind, StepDriverEffect, StepHarvestRole, WarmFollowupKind,
+    NurseryAct, ObservedTurnStep, OutcomeFact, PersonaCard, PkStorageKind, PrimaryKeyColumns, PrimaryKeyValue,
+    ProceduralSqlWorld, ProceduralWorldSpec, PromptContract, QuotingStyle, ReadSelectShape, ReferenceTurnStep,
+    RelationalTopology, RequiredIdent, ScenarioBranchNode, ScenarioBranchTree, ScenarioOutcomeStatus,
+    SchemaArchetype, SelfRepairKind, SqlLiteralToken, SqlPromptLexemeScanner, StepDriverEffect, StepHarvestRole, TargetCardinality, WarmFollowupKind,
     WorldIdentifierInventory, WriteApprovalPolicy, XHardFlavor,
+    ClientAssistantReply, ClientInteractivePrompt, ClientVisibleRoom, ClientVisibleSession,
+    ColleagueBlockerFact, ColleagueFrictionKind, ColleagueInterruptSpec, ColleagueMisledKind, ColleagueReaction,
+    ColleagueRubricEvaluator, CompactFieldDelta, CompactRowDelta, MentionedObservedRow,
 };
 pub use roguelite_lattice::{
     arb_biased_three_band_range, arb_needle_depth, find_exact_wipeout_cliff,

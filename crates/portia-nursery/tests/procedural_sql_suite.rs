@@ -1670,6 +1670,9 @@ fn clockwork_roguelite_detective_clarify_markov_and_subgame_trees_verify() {
             fast_forward_distractor_probes: false,
             english_opening: plan.english_opening,
             user_prompt: plan.user_prompt,
+            canonical_spec: plan.canonical_spec,
+            prompt_contract: plan.prompt_contract,
+            colleague_interrupt: plan.colleague_interrupt,
             ask_reply: plan.ask_reply,
             operator_policy: plan.operator_policy,
             transition: NodeStateTransition {

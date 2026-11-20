@@ -159,6 +159,9 @@ fn build_markov_custom_default_two_room_bank() -> (
         fast_forward_distractor_probes: false,
         english_opening: None,
         user_prompt: format!("Insert record 9001 into {tbl} with metric 120."),
+        canonical_spec: None,
+        prompt_contract: Default::default(),
+        colleague_interrupt: None,
         ask_reply: None,
         operator_policy: WriteApprovalPolicy::Approve,
         transition: NodeStateTransition {
@@ -213,6 +216,9 @@ fn build_markov_custom_default_two_room_bank() -> (
         fast_forward_distractor_probes: false,
         english_opening: None,
         user_prompt: "Now update metric on that same record to 245.".to_string(),
+        canonical_spec: None,
+        prompt_contract: Default::default(),
+        colleague_interrupt: None,
         ask_reply: None,
         operator_policy: WriteApprovalPolicy::Approve,
         transition: NodeStateTransition {

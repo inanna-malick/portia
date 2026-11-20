@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::roguelite_lattice::RogueliteStressVector;
 
 use super::lexicon::{domain_count, mix64, WorldPartition};
+use super::prompt_contract::{ColleagueInterruptSpec, PromptContract};
 use super::prompts::{EnglishPromptOpening, ScenarioLanguage};
 use super::roguelite_deck::act_eval::{ForestTraversalOrder, materialize_session_forest_on_world};
 use super::roguelite_deck::{
@@ -92,6 +93,12 @@ pub struct ScenarioBranchNode {
     pub fast_forward_distractor_probes: bool,
     pub english_opening: Option<EnglishPromptOpening>,
     pub user_prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical_spec: Option<String>,
+    #[serde(default, skip_serializing_if = "PromptContract::is_empty")]
+    pub prompt_contract: PromptContract,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub colleague_interrupt: Option<ColleagueInterruptSpec>,
     pub ask_reply: Option<String>,
     pub operator_policy: WriteApprovalPolicy,
     pub transition: NodeStateTransition,
@@ -428,6 +435,9 @@ pub(super) fn push_synthesized_node(
         fast_forward_distractor_probes: effective_turn.fast_forward_distractor_probes,
         english_opening: plan.english_opening,
         user_prompt: plan.user_prompt,
+        canonical_spec: plan.canonical_spec,
+        prompt_contract: plan.prompt_contract,
+        colleague_interrupt: plan.colleague_interrupt,
         ask_reply: plan.ask_reply,
         operator_policy: plan.operator_policy,
         transition: NodeStateTransition {

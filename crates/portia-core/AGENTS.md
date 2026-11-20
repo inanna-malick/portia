@@ -13,7 +13,7 @@
 - `src/domain/` — Shared database schema, scale-band, & confirmation types:
   - `result/` — Flat public result rows, canonical SQL scalar values, and typed relation comparison.
   - `epistemic.rs` — The 20 shared calibration and compiler rules, mode decisions, stable wire slugs, and natural-language plans.
-  - `schema.rs`, `foreign_key.rs` — `TableSchema` with `RelationKind::{BaseTable, View}`, `ColumnSchema` (incl. `has_default`), `CanonicalSqlType`, `ColumnConstraint`, `ForeignKeyEdge`, `ForeignKeyDeleteRule`.
+  - `schema.rs`, `foreign_key.rs` — `TableSchema` with `RelationKind::{BaseTable, View}`, `ColumnSchema` (incl. `has_default`), `CanonicalSqlType`, `ColumnConstraint`, `ForeignKeyEdge` (`foreign_keys` + incoming `referenced_by`), `unique_constraints`, `triggers`, `view_definition`, `ForeignKeyDeleteRule`.
   - `write_confirm.rs` — `WriteConfirmState { Ready, OperatorVetoed }`, typed `SessionInterruptReply`, and `WriteConfirmReply { Approve, Veto, Revise(String) }`.
   - `scale_bands.rs` — 4-band `BiasedScaleBand` (`SubSweetSpotFloor`, `TacticalSweetSpot`, `DeepDungeon`, `ExtremeBossFloor`), `NeedleDepthBand`, and `CollisionLocus` shared with `portia-nursery`.
   - `benchmark_decoys.rs` — Quarantined decoy column classifiers (`ColumnAliasClass`, `matched_decoy_pattern`, `is_quarantined_decoy_column_name`) used strictly by evaluation/test oracles (never runtime `.lark` generation).

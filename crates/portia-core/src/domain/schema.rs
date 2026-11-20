@@ -269,7 +269,15 @@ pub struct TableSchema {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub foreign_keys: Vec<ForeignKeyEdge>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub referenced_by: Vec<ForeignKeyEdge>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub check_constraints: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unique_constraints: Vec<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub triggers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view_definition: Option<String>,
 }
 
 impl TableSchema {
@@ -281,7 +289,11 @@ impl TableSchema {
             columns,
             row_count: 0,
             foreign_keys: Vec::new(),
+            referenced_by: Vec::new(),
             check_constraints: Vec::new(),
+            unique_constraints: Vec::new(),
+            triggers: Vec::new(),
+            view_definition: None,
         }
     }
 
@@ -304,8 +316,32 @@ impl TableSchema {
     }
 
     #[must_use]
+    pub fn with_referenced_by(mut self, referenced_by: Vec<ForeignKeyEdge>) -> Self {
+        self.referenced_by = referenced_by;
+        self
+    }
+
+    #[must_use]
     pub fn with_check_constraints(mut self, check_constraints: Vec<String>) -> Self {
         self.check_constraints = check_constraints;
+        self
+    }
+
+    #[must_use]
+    pub fn with_unique_constraints(mut self, unique_constraints: Vec<Vec<String>>) -> Self {
+        self.unique_constraints = unique_constraints;
+        self
+    }
+
+    #[must_use]
+    pub fn with_triggers(mut self, triggers: Vec<String>) -> Self {
+        self.triggers = triggers;
+        self
+    }
+
+    #[must_use]
+    pub fn with_view_definition(mut self, view_definition: Option<String>) -> Self {
+        self.view_definition = view_definition;
         self
     }
 
@@ -360,7 +396,11 @@ impl TableSchema {
             columns,
             row_count: self.row_count,
             foreign_keys: self.foreign_keys.clone(),
+            referenced_by: self.referenced_by.clone(),
             check_constraints: self.check_constraints.clone(),
+            unique_constraints: self.unique_constraints.clone(),
+            triggers: self.triggers.clone(),
+            view_definition: self.view_definition.clone(),
         }
     }
 }

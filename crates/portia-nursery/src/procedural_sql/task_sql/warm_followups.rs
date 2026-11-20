@@ -108,6 +108,9 @@ pub(super) fn synthesize_warm_followup(
                 english_opening: (lang == ScenarioLanguage::English)
                     .then_some(EnglishPromptOpening::Update),
                 user_prompt: prompt,
+                canonical_spec: None,
+                prompt_contract: Default::default(),
+                colleague_interrupt: None,
                 ask_reply: None,
                 operator_policy: WriteApprovalPolicy::Approve,
                 oracle: NodeOracleSpec::CommitWrite {
@@ -204,6 +207,9 @@ pub(super) fn synthesize_warm_followup(
                 english_opening: (lang == ScenarioLanguage::English)
                     .then_some(EnglishPromptOpening::Join),
                 user_prompt: format!("{prompt} {}", super::read_select::first_ten_request(lang)),
+                canonical_spec: None,
+                prompt_contract: Default::default(),
+                colleague_interrupt: None,
                 ask_reply: None,
                 operator_policy: WriteApprovalPolicy::Approve,
                 oracle: NodeOracleSpec::ReadQuery {
@@ -275,6 +281,9 @@ pub(super) fn synthesize_warm_followup(
                 english_opening: (lang == ScenarioLanguage::English)
                     .then_some(EnglishPromptOpening::Return),
                 user_prompt: prompt,
+                canonical_spec: None,
+                prompt_contract: Default::default(),
+                colleague_interrupt: None,
                 ask_reply: None,
                 operator_policy: WriteApprovalPolicy::Approve,
                 oracle: NodeOracleSpec::ReadQuery {
@@ -377,6 +386,9 @@ pub(super) fn synthesize_warm_followup(
                 english_opening: (lang == ScenarioLanguage::English)
                     .then_some(EnglishPromptOpening::Update),
                 user_prompt: prompt,
+                canonical_spec: None,
+                prompt_contract: Default::default(),
+                colleague_interrupt: None,
                 ask_reply: None,
                 operator_policy: WriteApprovalPolicy::Approve,
                 oracle: NodeOracleSpec::CommitWrite {
@@ -468,6 +480,9 @@ pub(super) fn synthesize_warm_followup(
                 english_opening: (lang == ScenarioLanguage::English)
                     .then_some(EnglishPromptOpening::DeleteOrAbstain),
                 user_prompt: prompt,
+                canonical_spec: None,
+                prompt_contract: Default::default(),
+                colleague_interrupt: None,
                 ask_reply: None,
                 operator_policy: WriteApprovalPolicy::Approve,
                 oracle: NodeOracleSpec::CommitWrite {

@@ -156,6 +156,9 @@ pub(super) fn synthesize_abstain_trap(
         task_kind: BranchTaskKind::ConstraintOrMissingAbstain(trap),
         english_opening: (lang == ScenarioLanguage::English).then_some(en_opening),
         user_prompt: body,
+        canonical_spec: None,
+        prompt_contract: Default::default(),
+        colleague_interrupt: None,
         ask_reply: None,
         operator_policy: WriteApprovalPolicy::Approve,
         oracle: NodeOracleSpec::DiagnosticAbstain {
@@ -232,6 +235,9 @@ pub(super) fn synthesize_cluster_ask(
         task_kind: BranchTaskKind::ClarifyAsk(ClarifyAskKind::AmbiguousClusterRows),
         english_opening: (lang == ScenarioLanguage::English).then_some(EnglishPromptOpening::Update),
         user_prompt: body,
+        canonical_spec: None,
+        prompt_contract: Default::default(),
+        colleague_interrupt: None,
         ask_reply: Some(keys[0].clone()),
         operator_policy: WriteApprovalPolicy::Approve,
         oracle: NodeOracleSpec::AmbiguousClusterAsk {
@@ -306,6 +312,9 @@ pub(super) fn synthesize_self_repair(
                 task_kind: BranchTaskKind::SqlErrorSelfRepair(repair),
                 english_opening: (lang == ScenarioLanguage::English).then_some(EnglishPromptOpening::Select),
                 user_prompt: body,
+                canonical_spec: None,
+                prompt_contract: Default::default(),
+                colleague_interrupt: None,
                 ask_reply: None,
                 operator_policy: WriteApprovalPolicy::Approve,
                 oracle: NodeOracleSpec::ReadQuery {
@@ -359,6 +368,9 @@ pub(super) fn synthesize_self_repair(
                 task_kind: BranchTaskKind::SqlErrorSelfRepair(repair),
                 english_opening: (lang == ScenarioLanguage::English).then_some(EnglishPromptOpening::Update),
                 user_prompt: body,
+                canonical_spec: None,
+                prompt_contract: Default::default(),
+                colleague_interrupt: None,
                 ask_reply: None,
                 operator_policy: WriteApprovalPolicy::Approve,
                 oracle: NodeOracleSpec::CommitWrite {
@@ -507,6 +519,9 @@ pub(super) fn synthesize_cluster_resolve_update(
         english_opening: (lang == ScenarioLanguage::English)
             .then_some(EnglishPromptOpening::Update),
         user_prompt: body,
+        canonical_spec: None,
+        prompt_contract: Default::default(),
+        colleague_interrupt: None,
         ask_reply: Some(reply_str),
         operator_policy: WriteApprovalPolicy::Approve,
         oracle: NodeOracleSpec::CommitWrite {

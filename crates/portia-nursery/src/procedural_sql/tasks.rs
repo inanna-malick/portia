@@ -7,6 +7,7 @@ pub use portia_core::EpistemicRuleTag;
 use portia_core::Mode;
 use serde::{Deserialize, Serialize};
 
+use super::prompt_contract::{ColleagueInterruptSpec, PromptContract};
 use super::prompts::EnglishPromptOpening;
 use super::roguelite_deck::SessionAccessMode;
 use super::schema::{PkStorageKind, PrimaryKeyValue, ProceduralSqlWorld, QuotingStyle};
@@ -738,6 +739,12 @@ pub struct SynthesizedNodePlan {
     pub task_kind: BranchTaskKind,
     pub english_opening: Option<EnglishPromptOpening>,
     pub user_prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical_spec: Option<String>,
+    #[serde(default, skip_serializing_if = "PromptContract::is_empty")]
+    pub prompt_contract: PromptContract,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub colleague_interrupt: Option<ColleagueInterruptSpec>,
     pub ask_reply: Option<String>,
     pub operator_policy: WriteApprovalPolicy,
     pub oracle: NodeOracleSpec,

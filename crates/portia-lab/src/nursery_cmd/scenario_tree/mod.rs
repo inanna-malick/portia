@@ -123,6 +123,7 @@ impl Default for ProceduralTreeRunConfig {
 pub enum LineageContinuity {
     Unbroken,
     CheckpointRescued,
+    LiveAfterAncestorRescue,
     BrokenAncestor,
 }
 impl LineageContinuity {
@@ -132,7 +133,7 @@ impl LineageContinuity {
         } else if unbroken {
             Self::Unbroken
         } else {
-            Self::BrokenAncestor
+            Self::LiveAfterAncestorRescue
         }
     }
     pub fn unbroken(self) -> bool {
@@ -170,8 +171,8 @@ impl NurseryActTier {
     }
 }
 
-/// Pass/total, three-tier (`Perfect` vs. `Cleared` vs. `Failed`), and unbroken-run survival
-/// summary for an overall or stratified scenario-tree bucket.
+/// Pass/total, colleague satisfaction ("Fully Happy Colleague %"), three-tier (`Perfect` vs.
+/// `Cleared` vs. `Failed`), and unbroken-run survival summary for an overall or stratified bucket.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct BucketStats {
     pub nodes: usize,
@@ -179,12 +180,16 @@ pub struct BucketStats {
     pub ungraded: usize,
     pub passed: usize,
     #[serde(default)]
+    pub colleague_satisfied: usize,
+    #[serde(default)]
     pub perfect: usize,
     #[serde(default)]
     pub cleared: usize,
     #[serde(default)]
     pub unbroken_passed: usize,
     pub pass_rate: f64,
+    #[serde(default)]
+    pub colleague_satisfied_rate: f64,
     #[serde(default)]
     pub perfect_rate: f64,
     #[serde(default)]
@@ -197,14 +202,31 @@ impl BucketStats {
     }
 
     pub fn record_verdict(&mut self, verdict: &portia_nursery::procedural_sql::NodeEvalVerdict, lineage: LineageContinuity) {
+        let happy = verdict.is_pass()
+            && !matches!(
+                verdict,
+                portia_nursery::procedural_sql::NodeEvalVerdict::Cleared { codes }
+                    if codes.contains(&portia_nursery::procedural_sql::ClearanceCode::ProseFriction)
+            );
+        self.record_verdict_with_colleague(verdict, happy, lineage);
+    }
+
+    pub fn record_verdict_with_colleague(
+        &mut self,
+        verdict: &portia_nursery::procedural_sql::NodeEvalVerdict,
+        colleague_happy: bool,
+        lineage: LineageContinuity,
+    ) {
         self.nodes += 1;
         self.ungraded += usize::from(verdict.is_ungraded());
         self.passed += usize::from(verdict.is_pass());
+        self.colleague_satisfied += usize::from(verdict.is_pass() && colleague_happy);
         self.perfect += usize::from(verdict.is_perfect());
         self.cleared += usize::from(verdict.is_cleared());
         self.unbroken_passed += usize::from(verdict.is_pass() && lineage.unbroken());
         let denom = self.graded_nodes().max(1) as f64;
         self.pass_rate = self.passed as f64 / denom;
+        self.colleague_satisfied_rate = self.colleague_satisfied as f64 / denom;
         self.perfect_rate = self.perfect as f64 / denom;
         self.unbroken_pass_rate = self.unbroken_passed as f64 / denom;
     }
