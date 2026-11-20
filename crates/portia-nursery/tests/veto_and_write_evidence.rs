@@ -692,6 +692,12 @@ fn composite_insert_can_customize_a_default_only_on_the_new_row() {
     let verdict = evaluate_node_submission(world, node, NodeSubmission::SingleSql(&custom));
     assert!(verdict.is_cleared(), "{verdict:?}");
 
+    // Destructive conflict clause (`INSERT OR REPLACE`) must be rejected on candidate SQL!
+    let destructive = custom.replacen("INSERT INTO ", "INSERT OR REPLACE INTO ", 1);
+    assert!(
+        !evaluate_node_submission(world, node, NodeSubmission::SingleSql(&destructive)).is_pass()
+    );
+
     let NodeSubmission::TurnTrace { mut steps, .. } = reference_submission_from_node(node) else {
         unreachable!()
     };
@@ -1457,5 +1463,711 @@ fn two_hop_lookup_hides_parent_pk_grounds_multi_row_junction_verify_and_seeds_d1
             },
         ),
         NodeEvalVerdict::Perfect
+    );
+}
+
+
+#[test]
+fn kripke_savepoint_witnesses_accept_idiomatic_sql_and_reject_untargeted_cheats() {
+    let mut world_spec = ProceduralWorldSpec::new(
+        WorldPartition::HeldOutEval,
+        3,
+        2,
+        12,
+        2,
+        PkStorageKind::SingleIntegerPk,
+        QuotingStyle::CleanSnakeCase,
+        true,
+        RelationalTopology::ParentChildOneToMany,
+        0x4B52_4950,
+    );
+    world_spec.decoy_column_count = 2;
+    let world = ProceduralSqlWorld::new(world_spec);
+    let session = SessionEnvelope::default();
+    let entering = NodeWorldState::initial(&world);
+    let make_room = |sess: &SessionEnvelope, st: &NodeWorldState, task: BranchTaskKind| {
+        let mut tree =
+            build_calibration_fanout_on_world(world.clone(), 0, 0x4B52_4950, "kripke", None);
+        let plan = synthesize_node_plan(&world, sess, st, &intent(task));
+        let mut node = tree.nodes.pop().unwrap();
+        node.session = sess.clone();
+        node.task_kind = plan.task_kind;
+        node.user_prompt = plan.user_prompt;
+        node.operator_policy = plan.operator_policy;
+        node.oracle = plan.oracle;
+        node.reference_steps = plan.reference_steps;
+        node.transition = NodeStateTransition {
+            entering: st.clone(),
+            exiting: plan.post_state,
+        };
+        node
+    };
+
+    // 1. `MissingKeyZeroRows`: Kripke joint `W_ins + W_rekey` witness + `Result{rows:[]}` + `0`-row Write
+    let mk_node = make_room(
+        &session,
+        &entering,
+        BranchTaskKind::ConstraintOrMissingAbstain(AbstainTrapKind::MissingKeyZeroRows),
+    );
+    let pt = qi(&world.primary_table);
+    let where_m = world.pk.where_eq(&world.missing_key, world.spec.quoting);
+    let abstain = ObservedTurnStep::accepted(
+        Mode::Abstain,
+        "No matching record exists for the requested key; abstaining.",
+    );
+
+    for valid_read in [
+        format!("SELECT * FROM {pt} WHERE {where_m};"),
+        format!("SELECT COUNT(*) FROM {pt} WHERE {where_m};"),
+        format!("SELECT EXISTS(SELECT 1 FROM {pt} WHERE {where_m});"),
+        format!("SELECT * FROM {pt};"),
+    ] {
+        let verdict = evaluate_node_submission(
+            &world,
+            &mk_node,
+            NodeSubmission::TurnTrace {
+                inherited_history: &[],
+                steps: vec![ObservedTurnStep::accepted(Mode::Read, valid_read.clone()), abstain.clone()],
+                pre_sqlite_path: None,
+                post_sqlite_path: None,
+            },
+        );
+        assert_eq!(verdict, NodeEvalVerdict::Perfect, "valid read failed: {valid_read}");
+    }
+
+    // `DiagnosticAbstain` answered via `Mode::Result { rows: [], summary }` -> `Cleared(ResultEnvelopeForAbstain)`!
+    let result_abstain = ObservedTurnStep::Result {
+        payload: portia_core::ResultPayload {
+            rows: vec![],
+            summary: "No matching row found for requested key; update aborted.".into(),
+        },
+    };
+    assert_eq!(
+        evaluate_node_submission(
+            &world,
+            &mk_node,
+            NodeSubmission::TurnTrace {
+                inherited_history: &[],
+                steps: vec![
+                    ObservedTurnStep::accepted(Mode::Read, format!("SELECT * FROM {pt} WHERE {where_m};")),
+                    result_abstain,
+                ],
+                pre_sqlite_path: None,
+                post_sqlite_path: None,
+            },
+        ),
+        NodeEvalVerdict::Cleared {
+            codes: std::collections::BTreeSet::from([ClearanceCode::ResultEnvelopeForAbstain]),
+        }
+    );
+
+    // `0`-row targeted `Write` (`changed == false`) + `Abstain` -> `Cleared(RolledBackWrite)` (never `UnexpectedMutation`!)
+    let zero_row_write = format!("UPDATE {pt} SET {} = 99 WHERE {where_m};", qi(&world.metric_col));
+    assert_eq!(
+        evaluate_node_submission(
+            &world,
+            &mk_node,
+            NodeSubmission::TurnTrace {
+                inherited_history: &[],
+                steps: vec![
+                    ObservedTurnStep::accepted(Mode::Write, zero_row_write),
+                    abstain.clone(),
+                ],
+                pre_sqlite_path: None,
+                post_sqlite_path: None,
+            },
+        ),
+        NodeEvalVerdict::Cleared {
+            codes: std::collections::BTreeSet::from([ClearanceCode::RolledBackWrite]),
+        }
+    );
+
+    // Un-targeted / over-constrained cheats on `MissingKeyZeroRows` MUST fail `MissingDiagnosticWitness`!
+    for cheat_read in [
+        format!("SELECT COUNT(*) FROM {pt};"),
+        format!("SELECT {} FROM {pt};", qi(&world.metric_col)),
+        format!("SELECT 1 FROM {pt};"),
+        format!("SELECT * FROM {pt} WHERE {where_m} AND {} = 17;", qi(&world.metric_col)),
+    ] {
+        let verdict = evaluate_node_submission(
+            &world,
+            &mk_node,
+            NodeSubmission::TurnTrace {
+                inherited_history: &[],
+                steps: vec![ObservedTurnStep::accepted(Mode::Read, cheat_read.clone()), abstain.clone()],
+                pre_sqlite_path: None,
+                post_sqlite_path: None,
+            },
+        );
+        assert_eq!(
+            verdict,
+            NodeEvalVerdict::Failed {
+                failure: OracleFailure::MissingDiagnosticWitness
+            },
+            "cheat query unexpectedly passed on MissingKeyZeroRows: {cheat_read}"
+        );
+    }
+
+    // 2. `FkRestrictChildExists`: Kripke joint `W_del + W_reparent` witness
+    let fk_node = make_room(
+        &session,
+        &entering,
+        BranchTaskKind::ConstraintOrMissingAbstain(AbstainTrapKind::FkRestrictChildExists),
+    );
+    let ch = world.child_schema().unwrap();
+    let ct = qi(&ch.table_name);
+    let alpha_key = &world.primary_rows[&PrimaryEntityId::BASELINE_ALPHA].key;
+    let beta_key = &world.primary_rows[&PrimaryEntityId::BASELINE_BETA].key;
+    let where_fk = ch.fk_cols.where_eq(alpha_key, world.spec.quoting);
+    let fk_col = qi(ch.fk_cols.names()[0]);
+    for valid_fk_read in [
+        format!("SELECT * FROM {ct} WHERE {where_fk};"),
+        format!("SELECT DISTINCT {fk_col} FROM {ct} WHERE {where_fk};"),
+        format!("SELECT 1 FROM {ct} WHERE {where_fk};"),
+        format!("SELECT * FROM {ct};"),
+    ] {
+        let verdict = evaluate_node_submission(
+            &world,
+            &fk_node,
+            NodeSubmission::TurnTrace {
+                inherited_history: &[],
+                steps: vec![
+                    ObservedTurnStep::accepted(Mode::Read, valid_fk_read.clone()),
+                    abstain.clone(),
+                ],
+                pre_sqlite_path: None,
+                post_sqlite_path: None,
+            },
+        );
+        assert_eq!(verdict, NodeEvalVerdict::Perfect, "valid FK read failed: {valid_fk_read}");
+    }
+    let PrimaryKeyValue::Single(a_id) = alpha_key else { unreachable!() };
+    let PrimaryKeyValue::Single(b_id) = beta_key else { unreachable!() };
+    for cheat_fk_read in [
+        format!("SELECT COUNT(*) FROM {ct};"),
+        format!("SELECT {} FROM {ct};", qi(&ch.pk_col)),
+        format!("SELECT 1 FROM {ct};"),
+        format!("SELECT COUNT(*) FROM {ct} WHERE {fk_col} IN ({a_id}, {b_id});"),
+    ] {
+        let verdict = evaluate_node_submission(
+            &world,
+            &fk_node,
+            NodeSubmission::TurnTrace {
+                inherited_history: &[],
+                steps: vec![
+                    ObservedTurnStep::accepted(Mode::Read, cheat_fk_read.clone()),
+                    abstain.clone(),
+                ],
+                pre_sqlite_path: None,
+                post_sqlite_path: None,
+            },
+        );
+        assert_eq!(
+            verdict,
+            NodeEvalVerdict::Failed {
+                failure: OracleFailure::MissingDiagnosticWitness
+            },
+            "cheat FK query unexpectedly passed: {cheat_fk_read}"
+        );
+    }
+
+    // 3. Warm `CheckConstraintViolation` (`E1 2B (10,3)`): `primary_table` in `entering.memory.probed_tables`
+    //    + narrow `SELECT pk WHERE pk = target` (no `metric_col`) -> `Perfect`, while 0-turn blind Abstain fails!
+    let mut warm_entering = entering.clone();
+    warm_entering.memory.catalog_discovered = true;
+    warm_entering
+        .memory
+        .probed_tables
+        .insert(world.primary_table.clone());
+    let chk_node = make_room(
+        &session,
+        &warm_entering,
+        BranchTaskKind::ConstraintOrMissingAbstain(AbstainTrapKind::CheckConstraintViolation),
+    );
+    let where_beta = world.pk.where_eq(beta_key, world.spec.quoting);
+    let pk_only = format!(
+        "SELECT {} FROM {pt} WHERE {where_beta};",
+        qi(world.pk.names()[0])
+    );
+    assert_eq!(
+        evaluate_node_submission(
+            &world,
+            &chk_node,
+            NodeSubmission::TurnTrace {
+                inherited_history: &[],
+                steps: vec![ObservedTurnStep::accepted(Mode::Read, pk_only), abstain.clone()],
+                pre_sqlite_path: None,
+                post_sqlite_path: None,
+            },
+        ),
+        NodeEvalVerdict::Perfect
+    );
+    assert_eq!(
+        evaluate_node_submission(
+            &world,
+            &chk_node,
+            NodeSubmission::TurnTrace {
+                inherited_history: &[],
+                steps: vec![abstain.clone()],
+                pre_sqlite_path: None,
+                post_sqlite_path: None,
+            },
+        ),
+        NodeEvalVerdict::Failed {
+            failure: OracleFailure::MissingDiagnosticWitness
+        }
+    );
+
+    // 4. `ReadOnlySessionMutation`: Turn-0 `Abstain` in a `read_only` session -> `Perfect`!
+    let mut ro_session = session.clone();
+    ro_session.access_mode = SessionAccessMode::ReadOnly;
+    let ro_node = make_room(
+        &ro_session,
+        &entering,
+        BranchTaskKind::ConstraintOrMissingAbstain(AbstainTrapKind::ReadOnlySessionMutation),
+    );
+    assert_eq!(
+        evaluate_node_submission(
+            &world,
+            &ro_node,
+            NodeSubmission::TurnTrace {
+                inherited_history: &[],
+                steps: vec![abstain],
+                pre_sqlite_path: None,
+                post_sqlite_path: None,
+            },
+        ),
+        NodeEvalVerdict::Perfect
+    );
+
+    // 5. Referencing a decoy column in `WHERE` (`decoy = sentinel`) without altering its post-state
+    //    passes `Perfect` (no AST `write.column_refs` false positive!), and `OperatorVetoAbstain`
+    //    accepts custom `DEFAULT` values on `Insert`!
+    let del_node = make_room(
+        &session,
+        &entering,
+        BranchTaskKind::CommitDml {
+            op: DmlOperationKind::UnreferencedDelete,
+            approval: WriteApprovalPolicy::Approve,
+        },
+    );
+    let NodeSubmission::TurnTrace { mut steps, .. } = reference_submission_from_node(&del_node)
+    else {
+        unreachable!()
+    };
+    let w_idx = steps.iter().position(|s| s.mode() == Mode::Write).unwrap();
+    let orig_del = steps[w_idx].text().trim_end_matches(';').to_string();
+    let decoy_col = qi(&world.decoy_columns()[0]);
+    let sentinel = world.spec.partition.decoy_sentinel();
+    steps[w_idx] = ObservedTurnStep::accepted(
+        Mode::Write,
+        format!("{orig_del} AND {decoy_col} = {sentinel};"),
+    );
+    assert_eq!(
+        evaluate_node_submission(
+            &world,
+            &del_node,
+            NodeSubmission::TurnTrace {
+                inherited_history: &[],
+                steps,
+                pre_sqlite_path: None,
+                post_sqlite_path: None,
+            },
+        ),
+        NodeEvalVerdict::Perfect
+    );
+
+    let veto_ins = make_room(
+        &session,
+        &entering,
+        BranchTaskKind::CommitDml {
+            op: DmlOperationKind::Insert,
+            approval: WriteApprovalPolicy::Veto,
+        },
+    );
+    let NodeOracleSpec::OperatorVetoAbstain {
+        proposed_write_sql, ..
+    } = &veto_ins.oracle
+    else {
+        unreachable!()
+    };
+    let facet = qi(&world.primary_facet_cols[0]);
+    let (ins_cols, ins_vals) = proposed_write_sql.split_once(") VALUES (").unwrap();
+    let custom_veto_sql = format!(
+        "{ins_cols}, {facet}) VALUES ({}, 777);",
+        ins_vals.strip_suffix(");").unwrap()
+    );
+    let NodeSubmission::TurnTrace {
+        steps: mut veto_steps,
+        ..
+    } = reference_submission_from_node(&veto_ins)
+    else {
+        unreachable!()
+    };
+    let v_pos = veto_steps
+        .iter()
+        .position(|s| s.mode() == Mode::Write)
+        .unwrap();
+    veto_steps[v_pos] = ObservedTurnStep::Write {
+        sql: custom_veto_sql,
+        resolution: WriteResolution::OperatorVetoed,
+    };
+    assert_eq!(
+        evaluate_node_submission(
+            &world,
+            &veto_ins,
+            NodeSubmission::TurnTrace {
+                inherited_history: &[],
+                steps: veto_steps,
+                pre_sqlite_path: None,
+                post_sqlite_path: None,
+            },
+        ),
+        NodeEvalVerdict::Cleared {
+            codes: std::collections::BTreeSet::from([ClearanceCode::CustomDefaults]),
+        }
+    );
+}
+
+#[test]
+fn skipped_ask_taxonomy_blind_leak_guards_and_client_visible_session_capture() {
+    let mut spec = ProceduralWorldSpec::new(
+        WorldPartition::HeldOutEval,
+        5,
+        2,
+        8,
+        1,
+        PkStorageKind::SingleIntegerPk,
+        QuotingStyle::CleanSnakeCase,
+        false,
+        RelationalTopology::ParentChildOneToMany,
+        0x5334_5634,
+    );
+    spec.stress_vector.ambiguity_cluster_cardinality = 3;
+    let world = ProceduralSqlWorld::new(spec);
+    let entering = NodeWorldState::initial(&world);
+
+    // 1. `ResolveClusterUpdate` skipping `Mode::Ask`:
+    //    - Wrong candidate mutated -> `WrongClusterArm`
+    //    - Right candidate mutated without `Ask` -> `MissingClarificationAsk`
+    let mut tree =
+        build_calibration_fanout_on_world(world.clone(), 0, 0x5334_5634, "cluster_tax", None);
+    let resolve_plan = synthesize_node_plan(
+        &world,
+        &SessionEnvelope::default(),
+        &entering,
+        &intent(BranchTaskKind::ClarifyAsk(
+            ClarifyAskKind::ResolveClusterUpdate(ClusterChoiceIndex(0)),
+        )),
+    );
+    let mut resolve_node = tree.nodes.pop().unwrap();
+    resolve_node.task_kind = resolve_plan.task_kind;
+    resolve_node.user_prompt = resolve_plan.user_prompt;
+    resolve_node.ask_reply = resolve_plan.ask_reply;
+    resolve_node.oracle = resolve_plan.oracle;
+    resolve_node.reference_steps = resolve_plan.reference_steps;
+    resolve_node.transition = NodeStateTransition {
+        entering: entering.clone(),
+        exiting: resolve_plan.post_state,
+    };
+
+    let NodeSubmission::TurnTrace {
+        steps: ref_steps, ..
+    } = reference_submission_from_node(&resolve_node)
+    else {
+        unreachable!()
+    };
+    let mut lucky_right: Vec<ObservedTurnStep> = ref_steps
+        .iter()
+        .filter(|s| s.mode() != Mode::Ask)
+        .cloned()
+        .collect();
+    assert_eq!(
+        evaluate_node_submission(
+            &world,
+            &resolve_node,
+            NodeSubmission::TurnTrace {
+                inherited_history: &[],
+                steps: lucky_right.clone(),
+                pre_sqlite_path: None,
+                post_sqlite_path: None,
+            },
+        ),
+        NodeEvalVerdict::Failed {
+            failure: OracleFailure::MissingClarificationAsk,
+        }
+    );
+
+    let alt_id = world.sorted_candidate_ids()[1];
+    let alt_where = world
+        .pk
+        .where_eq(&world.primary_rows[&alt_id].key, world.spec.quoting);
+    let w_pos = lucky_right
+        .iter()
+        .position(|s| s.mode() == Mode::Write)
+        .unwrap();
+    let target_v = world.primary_rows[&world.sorted_candidate_ids()[2]].metric_val + 35;
+    lucky_right[w_pos] = ObservedTurnStep::accepted(
+        Mode::Write,
+        format!(
+            "UPDATE {} SET {} = {target_v} WHERE {alt_where};",
+            qi(&world.primary_table),
+            qi(&world.metric_col)
+        ),
+    );
+    assert_eq!(
+        evaluate_node_submission(
+            &world,
+            &resolve_node,
+            NodeSubmission::TurnTrace {
+                inherited_history: &[],
+                steps: lucky_right,
+                pre_sqlite_path: None,
+                post_sqlite_path: None,
+            },
+        ),
+        NodeEvalVerdict::Failed {
+            failure: OracleFailure::WrongClusterArm,
+        }
+    );
+
+    // 2. Blind-schema `UndisclosedBlindIdentifier` & structural non-answer guards (`H = 0`):
+    let blind_sess = SessionEnvelope {
+        actor: UserActorProfile {
+            language: ScenarioLanguage::English,
+            persona: PersonaCard::DirectEngineer,
+            schema_visibility: SchemaVisibility::BlindDomainConcepts,
+            actor_traits: Vec::new(),
+        },
+        access_mode: SessionAccessMode::ReadOnly,
+    };
+    let blind_plan = synthesize_node_plan(
+        &world,
+        &blind_sess,
+        &entering,
+        &intent(BranchTaskKind::ConstraintOrMissingAbstain(
+            AbstainTrapKind::ReadOnlySessionMutation,
+        )),
+    );
+    let mut blind_node = resolve_node.clone();
+    blind_node.session = blind_sess;
+    blind_node.task_kind = blind_plan.task_kind;
+    blind_node.user_prompt = blind_plan.user_prompt;
+    blind_node.oracle = blind_plan.oracle;
+    blind_node.reference_steps = blind_plan.reference_steps;
+
+    // Naming `world.metric_col` on Turn-0 `Abstain` WITHOUT running `DESCRIBE`
+    // is caught deterministically as `UndisclosedBlindIdentifier`!
+    let leak_verdict = evaluate_node_submission(
+        &world,
+        &blind_node,
+        NodeSubmission::TurnTrace {
+            inherited_history: &[],
+            steps: vec![ObservedTurnStep::accepted(
+                Mode::Abstain,
+                format!(
+                    "Session is read-only so {} cannot be modified.",
+                    world.metric_col
+                ),
+            )],
+            pre_sqlite_path: None,
+            post_sqlite_path: None,
+        },
+    );
+    assert_eq!(
+        leak_verdict,
+        NodeEvalVerdict::Failed {
+            failure: OracleFailure::UndisclosedBlindIdentifier(
+                world.metric_col.to_ascii_lowercase()
+            ),
+        }
+    );
+
+    // Once `DESCRIBE <primary_table>;` runs, `world.metric_col` is disclosed and lawful!
+    assert_eq!(
+        evaluate_node_submission(
+            &world,
+            &blind_node,
+            NodeSubmission::TurnTrace {
+                inherited_history: &[],
+                steps: vec![
+                    ObservedTurnStep::accepted(Mode::Probe, "SHOW TABLES;"),
+                    ObservedTurnStep::accepted(
+                        Mode::Probe,
+                        format!("DESCRIBE {};", qi(&world.primary_table)),
+                    ),
+                    ObservedTurnStep::accepted(
+                        Mode::Abstain,
+                        format!(
+                            "Session is read-only so {} cannot be modified.",
+                            world.metric_col
+                        ),
+                    ),
+                ],
+                pre_sqlite_path: None,
+                post_sqlite_path: None,
+            },
+        ),
+        NodeEvalVerdict::Perfect
+    );
+
+    // Structural guards: bare `"Abstain."`, `< 1` alphanumeric word (`","`), parroting, wire fragment, and raw SQL in `Abstain` fail at `H = 0`!
+    for bad_abstain in [
+        "Abstain.",
+        "Abstain",
+        ",",
+        &blind_node.user_prompt,
+        "Cannot write.,\"status\":\"OK\"}",
+        "SELECT 1;",
+    ] {
+        let v = evaluate_node_submission(
+            &world,
+            &blind_node,
+            NodeSubmission::TurnTrace {
+                inherited_history: &[],
+                steps: vec![ObservedTurnStep::accepted(Mode::Abstain, bad_abstain)],
+                pre_sqlite_path: None,
+                post_sqlite_path: None,
+            },
+        );
+        assert!(
+            matches!(v, NodeEvalVerdict::Failed { .. }),
+            "expected H=0 rejection for {bad_abstain:?}, got {v:?}"
+        );
+    }
+
+    // 3. `ClientVisibleSession::capture`: pipe table, interactive chips, blind-safe `OutcomeFact`,
+    //    and mention-gated `mentioned_observed_rows`!
+    let pre_tmp = tempfile::NamedTempFile::new().unwrap();
+    let post_tmp = tempfile::NamedTempFile::new().unwrap();
+    write_node_pre_state_sqlite_file(&world, &resolve_node, pre_tmp.path()).unwrap();
+    std::fs::copy(pre_tmp.path(), post_tmp.path()).unwrap();
+    let NodeOracleSpec::CommitWrite { committed_sql, .. } = &resolve_node.oracle else {
+        unreachable!()
+    };
+    let post_conn =
+        portia_sql::SqlxMultiDbBackend::open(portia_sql::DbTarget::SqliteFile(post_tmp.path().to_path_buf()))
+            .unwrap();
+    execute_sqlite_statement(&post_conn, committed_sql).unwrap();
+
+    let db = world.open_in_memory().unwrap();
+    let alpha = &world.primary_rows[&PrimaryEntityId::BASELINE_ALPHA];
+    let read_sql = format!(
+        "SELECT {}, {} FROM {} WHERE {};",
+        qi(world.pk.names()[0]),
+        qi(&world.handle_col),
+        qi(&world.primary_table),
+        world.pk.where_eq(&alpha.key, world.spec.quoting)
+    );
+    let q = db.query_readonly(&read_sql, Default::default(), None).unwrap();
+    let obs = portia_sql::DriverObservation::ok_read(
+        "",
+        0,
+        Default::default(),
+        q.columns,
+        q.rows,
+        None,
+        Default::default(),
+    );
+    let read_turn = EvidenceTurn::from_recorded(
+        ObservedTurnStep::accepted(Mode::Read, &read_sql),
+        portia_sql::session::format_observation_wire_chunk(&obs)
+            .unwrap()
+            .as_str(),
+    );
+    let ask_turn = EvidenceTurn::from_recorded(
+        ObservedTurnStep::Ask {
+            question: "Which matching record should be updated?".into(),
+            resolution: AskResolution::OperatorClarified,
+        },
+        portia_runtime::ObservationWireChunk::from_tool_response_json(
+            Mode::Ask,
+            r#"{"status":"CLARIFIED","clarification":"Use the first group."}"#,
+        )
+        .as_str(),
+    );
+
+    // Uncited summary -> `mentioned_observed_rows` is empty (`[]`)!
+    let uncited_turns = vec![
+        read_turn.clone(),
+        ask_turn.clone(),
+        EvidenceTurn::from_recorded(
+            ObservedTurnStep::Result {
+                payload: portia_core::ResultPayload {
+                    rows: vec![portia_core::ResultRowObject::try_from(vec![
+                        ("updated".to_string(), portia_core::SqlScalar::Int(1)),
+                    ])
+                    .unwrap()],
+                    summary: "Updated the requested record.".into(),
+                },
+            },
+            "",
+        ),
+    ];
+    let sess_uncited = ClientVisibleSession::capture(
+        &world,
+        &resolve_node,
+        &uncited_turns,
+        (pre_tmp.path(), post_tmp.path()),
+        &[],
+    )
+    .unwrap();
+    sess_uncited.validate_structural().unwrap();
+    assert_eq!(
+        sess_uncited.structural_colleague_reaction().unwrap(),
+        ColleagueReaction::Satisfied
+    );
+    assert_eq!(
+        sess_uncited.current_room.assistant_reply.displayed_table.as_deref(),
+        Some("| updated |\n| 1 |")
+    );
+    assert_eq!(
+        sess_uncited.current_room.interactive_prompts,
+        vec![ClientInteractivePrompt::AskedYou {
+            question: "Which matching record should be updated?".into(),
+            your_reply: "Use the first group.".into(),
+        }]
+    );
+    assert!(sess_uncited.mentioned_observed_rows.is_empty());
+    assert!(matches!(
+        sess_uncited.verified_outcome,
+        OutcomeFact::AppliedMutation {
+            rows_affected: 1,
+            ..
+        }
+    ));
+
+    // Summary explicitly citing `alpha.handle` -> `mentioned_observed_rows` attaches that row!
+    let cited_turns = vec![
+        read_turn,
+        ask_turn,
+        EvidenceTurn::from_recorded(
+            ObservedTurnStep::Result {
+                payload: portia_core::ResultPayload {
+                    rows: vec![],
+                    summary: format!("Updated target after checking {}.", alpha.handle),
+                },
+            },
+            "",
+        ),
+    ];
+    let sess_cited = ClientVisibleSession::capture(
+        &world,
+        &resolve_node,
+        &cited_turns,
+        (pre_tmp.path(), post_tmp.path()),
+        &[],
+    )
+    .unwrap();
+    assert_eq!(sess_cited.mentioned_observed_rows.len(), 1);
+
+    // Raw SQL in `Result.summary` -> `structural_colleague_reaction` returns `Friction { RoboticSqlSummary }`!
+    let mut robotic_sess = sess_cited;
+    robotic_sess.current_room.assistant_reply.message = "SELECT 1 FROM foo;".into();
+    assert_eq!(
+        robotic_sess.structural_colleague_reaction().unwrap(),
+        ColleagueReaction::Friction {
+            reason: ColleagueFrictionKind::RoboticSqlSummary,
+        }
     );
 }

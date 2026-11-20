@@ -56,12 +56,31 @@ impl TypedDbDiff {
     }
 }
 
-fn sqlite_pool(conn: &SqlxMultiDbBackend) -> Result<&SqlitePool> {
+pub(super) fn sqlite_pool(conn: &SqlxMultiDbBackend) -> Result<&SqlitePool> {
     match conn.pool() {
         LiveSqlxPool::Sqlite(pool) => Ok(pool),
         LiveSqlxPool::Postgres(_) | LiveSqlxPool::MySql(_) => {
             bail!("procedural_sql shadow oracle requires SQLite backend")
         }
+    }
+}
+
+/// Wire-visible `<tool_response>` page (`<= 50` rows, `<= 16 KiB`) plus explicit truncation bit.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WireVisiblePage {
+    pub relation: TypedRelation,
+    pub rows_truncated: bool,
+}
+
+impl WireVisiblePage {
+    /// Two `<tool_response>` pages are indistinguishable on the model wire when their truncation
+    /// bit and visible rows match (note: `0`-row JSON `ReadOk` omits column headers unless
+    /// duplicate columns were projected).
+    #[must_use]
+    pub fn wire_eq(&self, other: &Self) -> bool {
+        self.rows_truncated == other.rows_truncated
+            && self.relation.rows == other.relation.rows
+            && (self.relation.rows.is_empty() || self.relation.columns == other.relation.columns)
     }
 }
 
@@ -96,20 +115,21 @@ pub(super) fn wire_relation(result: portia_sql::ReadonlyQueryOutcome) -> Result<
     Ok(TypedRelation { columns, rows })
 }
 
-/// Project a `Mode::Read` query result through the exact `<tool_response>` row, cell, and byte caps.
-pub(super) fn truncated_wire_relation(
-    result: portia_sql::ReadonlyQueryOutcome,
-) -> Result<TypedRelation> {
+fn project_wire_page_from_raw(
+    raw_columns: &[String],
+    raw_rows: &[Vec<serde_json::Value>],
+    has_more_rows: bool,
+) -> Result<WireVisiblePage> {
     const WIRE_ENVELOPE_OVERHEAD_BYTES: usize = 512;
     let mut seen_cols = BTreeSet::new();
-    let has_duplicate_columns = result.columns.iter().any(|c| !seen_cols.insert(c.as_str()));
-    let columns = portia_runtime::allocate_unique_json_column_keys(&result.columns);
+    let has_duplicate_columns = raw_columns.iter().any(|c| !seen_cols.insert(c.as_str()));
+    let columns = portia_runtime::allocate_unique_json_column_keys(raw_columns);
     let budget = portia_sql::session::MAX_WIRE_OBSERVATION_BYTES
         .saturating_sub(WIRE_ENVELOPE_OVERHEAD_BYTES);
-    let candidate_rows =
-        &result.rows[..result.rows.len().min(portia_runtime::MAX_WIRE_OBSERVATION_ROWS)];
+    let cap = portia_runtime::MAX_WIRE_OBSERVATION_ROWS;
+    let candidate_rows = &raw_rows[..raw_rows.len().min(cap)];
     let mut used_bytes = if has_duplicate_columns {
-        serde_json::to_string(&result.columns).map_or(0, |s| s.len() + 20)
+        serde_json::to_string(raw_columns).map_or(0, |s| s.len() + 20)
     } else {
         2
     };
@@ -130,7 +150,49 @@ pub(super) fn truncated_wire_relation(
         used_bytes += row_bytes;
         rows.push(wire_row_scalars(cells)?);
     }
-    Ok(TypedRelation { columns, rows })
+    let rows_truncated = has_more_rows || raw_rows.len() > rows.len();
+    Ok(WireVisiblePage {
+        relation: TypedRelation { columns, rows },
+        rows_truncated,
+    })
+}
+
+/// Project a `Mode::Read` query result through the exact `<tool_response>` row (`50`), cell, and
+/// byte (`16 KiB`) caps together with its `rows_truncated` wire bit.
+pub(super) fn truncated_wire_page(
+    result: portia_sql::ReadonlyQueryOutcome,
+) -> Result<WireVisiblePage> {
+    project_wire_page_from_raw(
+        &result.columns,
+        &result.rows,
+        result.limit_hit.is_some(),
+    )
+}
+
+/// Evaluate `sql` inside an active SQLite `SAVEPOINT` connection, decoding up to
+/// `MAX_WIRE_OBSERVATION_ROWS + 1` (`51`) rows to compute the exact [`WireVisiblePage`].
+pub(super) async fn query_wire_page_in_savepoint(
+    conn: &mut sqlx::SqliteConnection,
+    sql: &str,
+) -> Result<WireVisiblePage> {
+    use portia_sql::backend::decode_sqlite_row_cells;
+    use sqlx::Statement;
+
+    let stmt = conn.prepare(sql).await?;
+    let cols: Vec<String> = stmt
+        .columns()
+        .iter()
+        .map(|c| c.name().to_string())
+        .collect();
+    let max_fetch = portia_runtime::MAX_WIRE_OBSERVATION_ROWS + 1;
+    let fetched = stmt.query().fetch_all(&mut *conn).await?;
+    let mut raw_rows = Vec::with_capacity(fetched.len().min(max_fetch));
+    for row in fetched.into_iter().take(max_fetch) {
+        let (cells, _) = decode_sqlite_row_cells(&row)?;
+        raw_rows.push(cells);
+    }
+    let has_more = raw_rows.len() > portia_runtime::MAX_WIRE_OBSERVATION_ROWS;
+    project_wire_page_from_raw(&cols, &raw_rows, has_more)
 }
 
 /// Read SQLite storage classes without formatting values for display.

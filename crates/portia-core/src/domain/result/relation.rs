@@ -42,11 +42,12 @@ impl TypedRelation {
         self.rows.iter().all(|row| row.len() == self.columns.len())
     }
 
-    // Bind recognized names first. Remaining aliases carry the positional
-    // order of the remaining projected expressions, even when interleaved.
+    // Bind recognized names first (exact case-insensitive match, then unambiguous
+    // `_`-delimited suffix/token match such as `user_id` <-> `id`). Remaining
+    // aliases carry the positional order of the remaining projected expressions.
     fn recognized_columns(&self, expected: &Self) -> Vec<Option<usize>> {
         let mut used = vec![false; self.columns.len()];
-        expected
+        let mut recognized: Vec<Option<usize>> = expected
             .columns
             .iter()
             .map(|key| {
@@ -54,11 +55,67 @@ impl TypedRelation {
                     .columns
                     .iter()
                     .enumerate()
-                    .position(|(i, col)| !used[i] && col == key)?;
+                    .position(|(i, col)| !used[i] && col.eq_ignore_ascii_case(key))?;
                 used[index] = true;
                 Some(index)
             })
-            .collect()
+            .collect();
+
+        // Second pass: if both an expected column and an actual column remain unbound,
+        // bind unambiguous `_`-token suffix/stem matches (e.g. `user_id` <-> `id`).
+        for exp_idx in 0..recognized.len() {
+            if recognized[exp_idx].is_some() {
+                continue;
+            }
+            let exp_key = expected.columns[exp_idx].to_ascii_lowercase();
+            if exp_key.is_empty() {
+                continue;
+            }
+            let candidates: Vec<usize> = self
+                .columns
+                .iter()
+                .enumerate()
+                .filter(|(i, col)| {
+                    if used[*i] {
+                        return false;
+                    }
+                    let act_low = col.to_ascii_lowercase();
+                    act_low
+                        .split(|c: char| !c.is_ascii_alphanumeric())
+                        .any(|tok| !tok.is_empty() && tok == exp_key)
+                        || exp_key
+                            .split(|c: char| !c.is_ascii_alphanumeric())
+                            .any(|tok| !tok.is_empty() && tok == act_low)
+                })
+                .map(|(i, _)| i)
+                .collect();
+            if let [only] = candidates.as_slice() {
+                // Ensure no other unbound expected column also uniquely claims or competes for `only`.
+                let competes = expected
+                    .columns
+                    .iter()
+                    .enumerate()
+                    .any(|(other_j, other_key)| {
+                        other_j != exp_idx
+                            && recognized[other_j].is_none()
+                            && {
+                                let ok = other_key.to_ascii_lowercase();
+                                let act_low = self.columns[*only].to_ascii_lowercase();
+                                act_low
+                                    .split(|c: char| !c.is_ascii_alphanumeric())
+                                    .any(|tok| !tok.is_empty() && tok == ok)
+                                    || ok
+                                        .split(|c: char| !c.is_ascii_alphanumeric())
+                                        .any(|tok| !tok.is_empty() && tok == act_low)
+                            }
+                    });
+                if !competes {
+                    used[*only] = true;
+                    recognized[exp_idx] = Some(*only);
+                }
+            }
+        }
+        recognized
     }
 
     pub fn cells_sequence_eq(&self, expected: &Self) -> bool {
@@ -81,12 +138,8 @@ impl TypedRelation {
             return false;
         }
         let known = self.recognized_columns(expected);
-        let mut aliases = (0..self.columns.len()).filter(|i| !known.contains(&Some(*i)));
-        let mapping: Vec<_> = known
-            .iter()
-            .map(|known| known.unwrap_or_else(|| aliases.next().unwrap()))
-            .collect();
-        self.projected_rows_match(expected, &mapping, ordered)
+        let mut indices = Vec::with_capacity(expected.columns.len());
+        self.find_projection(expected, ordered, &known, &mut indices, 0)
     }
 
     fn projected_rows_match(&self, expected: &Self, mapping: &[usize], ordered: bool) -> bool {
@@ -161,11 +214,7 @@ impl TypedRelation {
     }
 
     pub fn projection_subsumes(&self, expected: &Self, ordered: bool) -> Option<ProjectionMatch> {
-        if self.columns.len() == expected.columns.len() {
-            if !self.equal_width_match(expected, ordered) {
-                return None;
-            }
-        } else if self.columns.len() < expected.columns.len() {
+        if self.columns.len() < expected.columns.len() {
             return None;
         }
         if !self.valid_shape() || !expected.valid_shape() || self.rows.len() != expected.rows.len()
@@ -193,6 +242,9 @@ impl TypedRelation {
             return true;
         }
         for i in 0..self.columns.len() {
+            if chosen.contains(&i) {
+                continue;
+            }
             let next_alias = match known[j] {
                 Some(k) if k == i => first_alias,
                 None if i >= first_alias && !known.contains(&Some(i)) => i + 1,
@@ -207,5 +259,39 @@ impl TypedRelation {
             chosen.pop();
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod relation_case_and_alias_tests {
+    use super::*;
+
+    fn rel(rows: &str) -> TypedRelation {
+        let objs: Vec<ResultRowObject> = serde_json::from_str(rows).unwrap();
+        TypedRelation::try_from(objs.as_slice()).unwrap()
+    }
+
+    #[test]
+    fn case_insensitive_and_token_stemmed_columns_match_even_when_reordered() {
+        let expected = rel(r#"[{"id":1,"name":"alice"},{"id":2,"name":"bob"}]"#);
+        let upper_reordered = rel(r#"[{"NAME":"alice","ID":1},{"NAME":"bob","ID":2}]"#);
+        assert!(upper_reordered.cells_sequence_eq(&expected));
+        assert_eq!(
+            upper_reordered
+                .projection_subsumes(&expected, true)
+                .unwrap()
+                .column_indices,
+            vec![1, 0]
+        );
+
+        let stemmed = rel(r#"[{"user_name":"alice","user_id":1},{"user_name":"bob","user_id":2}]"#);
+        assert!(stemmed.cells_sequence_eq(&expected));
+        assert_eq!(
+            stemmed
+                .projection_subsumes(&expected, true)
+                .unwrap()
+                .column_indices,
+            vec![1, 0]
+        );
     }
 }

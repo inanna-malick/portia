@@ -35,6 +35,7 @@ use super::tasks::{
 use super::tree::{ScenarioBranchNode, ScenarioBranchTree};
 
 mod snapshot;
+use snapshot::WireVisiblePage;
 pub use snapshot::{
     execute_sqlite_statement, query_sqlite_relation, query_wire_relation, TableDiff, TypedDbDiff, TypedDbSnapshot,
 };
@@ -111,7 +112,8 @@ pub enum NodeSubmission<'a> {
 }
 
 fn insert_matches_explicit_columns_with_custom_defaults(
-    committed_sql: &str,
+    oracle_sql: &str,
+    candidate_sql: &str,
     db: &SqlxMultiDbBackend,
     before: &TypedDbSnapshot,
     expected: &TypedDbSnapshot,
@@ -137,24 +139,42 @@ fn insert_matches_explicit_columns_with_custom_defaults(
     let Some(table) = expected.tables.get(&wanted.table_name) else {
         return false;
     };
-    let Ok(BoundSqlStatement::Write(write)) =
-        bind_sql_for_dialect(committed_sql, db.dialect(), None)
+    let clean_cand = portia_sql::session::strip_markdown_code_fence(candidate_sql);
+    let Ok(BoundSqlStatement::Write(cand_write)) =
+        bind_sql_for_dialect(clean_cand, db.dialect(), None)
     else {
         return false;
     };
-    let Some(insert) = write.insert_columns else {
+    let Some(cand_insert) = cand_write.insert_columns else {
         return false;
     };
-    if insert.has_destructive_conflict_clause
-        || insert.explicit_columns.is_empty()
-        || !insert
+    if cand_insert.has_destructive_conflict_clause
+        || !cand_insert
             .target_table
             .as_str()
             .eq_ignore_ascii_case(&wanted.table_name)
     {
         return false;
     }
-    let explicit_cols = insert.explicit_columns;
+    let clean_oracle = portia_sql::session::strip_markdown_code_fence(oracle_sql);
+    let Ok(BoundSqlStatement::Write(oracle_write)) =
+        bind_sql_for_dialect(clean_oracle, db.dialect(), None)
+    else {
+        return false;
+    };
+    let Some(oracle_insert) = oracle_write.insert_columns else {
+        return false;
+    };
+    if oracle_insert.has_destructive_conflict_clause
+        || oracle_insert.explicit_columns.is_empty()
+        || !oracle_insert
+            .target_table
+            .as_str()
+            .eq_ignore_ascii_case(&wanted.table_name)
+    {
+        return false;
+    }
+    let explicit_cols = oracle_insert.explicit_columns;
     let Ok(schema) = db.discover_table_schema(&wanted.table_name) else {
         return false;
     };
