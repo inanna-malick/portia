@@ -1037,7 +1037,7 @@ pub fn build_calibration_fanout_on_world(
                 );
             }
         }
-        // `d = 1` opposite-polarity `RESULT -> ASK` (`ResolveClusterUpdate` under `Point` parent):
+        // `d = 1` opposite-polarity `RESULT -> ASK` (`ResolveClusterUpdate` & `AmbiguousClusterRows` under `Point` parent):
         if let Some([first_choice, _]) = choices {
             let resolve_task =
                 BranchTaskKind::ClarifyAsk(ClarifyAskKind::ResolveClusterUpdate(first_choice));
@@ -1054,6 +1054,27 @@ pub fn build_calibration_fanout_on_world(
                     CalibrationTurnInput {
                         language: ScenarioLanguage::English,
                         opening_hint: episode_index + 28,
+                        visibility: default_visibility,
+                        access_mode: SessionAccessMode::ReadWrite,
+                        diagnostic_style: DiagnosticReadStyle::NarrowColumns,
+                        fast_forward_distractor_probes: false,
+                    },
+                );
+            }
+            let ambig_task = BranchTaskKind::ClarifyAsk(ClarifyAskKind::AmbiguousClusterRows);
+            if ambig_task.is_inhabited(&world, SessionAccessMode::ReadWrite, &p_state) {
+                push_calibration_node(
+                    &world,
+                    &mut nodes,
+                    Some(p_id),
+                    1,
+                    6,
+                    seed,
+                    &p_state,
+                    ambig_task,
+                    CalibrationTurnInput {
+                        language: ScenarioLanguage::English,
+                        opening_hint: episode_index + 29,
                         visibility: default_visibility,
                         access_mode: SessionAccessMode::ReadWrite,
                         diagnostic_style: DiagnosticReadStyle::NarrowColumns,
@@ -1271,6 +1292,13 @@ pub fn build_calibration_fanout_on_world(
                 3_usize,
                 BranchTaskKind::CommitDml {
                     op: primary_upd_op,
+                    approval: WriteApprovalPolicy::Approve,
+                },
+            ),
+            (
+                4_usize,
+                BranchTaskKind::CommitDml {
+                    op: DmlOperationKind::ParentFkLookupThenChildInsert,
                     approval: WriteApprovalPolicy::Approve,
                 },
             ),

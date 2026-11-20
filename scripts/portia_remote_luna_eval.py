@@ -35,6 +35,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from typing import Any, Dict, List, Tuple
 
 
@@ -105,7 +106,9 @@ def preflight_local_codex(codex_bin: str) -> None:
     print(f"[luna-bridge] Local codex preflight OK: {combined}", flush=True)
 
 
-def start_local_codex_bridge(codex_bin: str, token: str) -> Tuple[ThreadingHTTPServer, int]:
+def start_local_codex_bridge(codex_bin: str, token: str, max_concurrent: int = 3) -> Tuple[ThreadingHTTPServer, int]:
+    exec_sem = threading.BoundedSemaphore(max(1, max_concurrent))
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, _fmt: str, *_args: Any) -> None:
             return
@@ -156,13 +159,23 @@ def start_local_codex_bridge(codex_bin: str, token: str) -> Tuple[ThreadingHTTPS
                         schema_path = Path(sf.name)
                         cmd.extend(["--output-schema", str(schema_path)])
                     cmd.extend(["-o", str(out_path), "-"])
-                    p = subprocess.run(
-                        cmd,
-                        input=body.get("stdin_prompt", ""),
-                        capture_output=True,
-                        text=True,
-                        timeout=150,
-                    )
+                    p = None
+                    for delay_s in (0.0, 4.0, 10.0, 22.0):
+                        if delay_s > 0.0:
+                            time.sleep(delay_s)
+                        with exec_sem:
+                            p = subprocess.run(
+                                cmd,
+                                input=body.get("stdin_prompt", ""),
+                                capture_output=True,
+                                text=True,
+                                timeout=150,
+                            )
+                        if p.returncode == 0 or (
+                            "429" not in p.stderr and "too many requests" not in p.stderr.lower()
+                        ):
+                            break
+                assert p is not None
                 msg = out_path.read_text(encoding="utf-8") if out_path.is_file() else ""
                 self._send(200, {"returncode": p.returncode, "message": msg, "stdout": p.stdout, "stderr": p.stderr})
             finally:
@@ -210,7 +223,7 @@ def main() -> None:
         default=0,
         help="Rotation stratum offset (`0..`) when selecting canary trees from `--canary-bank-json`",
     )
-    ap.add_argument("--luna-concurrency", type=int, default=8)
+    ap.add_argument("--luna-concurrency", type=int, default=3)
     ap.add_argument("--act", default="early")
     ap.add_argument("--spec", action="append", required=True, help="TAG:MODEL:CARTRIDGE:JOBS")
     ap.add_argument("--build-release", action="store_true")
@@ -224,7 +237,9 @@ def main() -> None:
 
     preflight_local_codex(args.codex_bin)
     token = secrets.token_hex(32)
-    srv, local_port = start_local_codex_bridge(args.codex_bin, token)
+    srv, local_port = start_local_codex_bridge(
+        args.codex_bin, token, max_concurrent=min(4, max(1, int(args.luna_concurrency)))
+    )
     remote_port = _pick_remote_port()
     ssh_parts = shlex.split(args.ssh)
     base_ssh = ["ssh", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o", "ServerAliveInterval=20"]
