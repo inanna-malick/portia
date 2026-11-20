@@ -60,6 +60,14 @@ pub(super) fn candidates(
                                 .candidate_distinguishers
                                 .iter()
                                 .all(|d| distinguisher_cited_in_question(&q_low, d));
+                            let cites_all_metrics = evidence
+                                .distinct_metric_scalars()
+                                .is_some_and(|mut ms| {
+                                    ms.all(|m| {
+                                        scalar_unquoted_lower(m)
+                                            .is_some_and(|tok| q_low.contains(&tok))
+                                    })
+                                });
                             if !resolving {
                                 let cites_any_key = evidence
                                     .candidate_keys()
@@ -68,17 +76,27 @@ pub(super) fn candidates(
                                     .candidate_distinguishers
                                     .iter()
                                     .any(|d| distinguisher_cited_in_question(&q_low, d));
+                                let cites_any_metric = evidence
+                                    .distinct_metric_scalars()
+                                    .is_some_and(|mut ms| {
+                                        ms.any(|m| {
+                                            scalar_unquoted_lower(m)
+                                                .is_some_and(|tok| q_low.contains(&tok))
+                                        })
+                                    });
                                 let handle_low =
                                     strip_surrounding_sql_quotes(&world.cluster_handle)
                                         .to_lowercase();
                                 if !cites_any_key
                                     && !cites_any_dist
+                                    && !cites_any_metric
                                     && !q_low.contains(&handle_low)
                                 {
                                     return Err(F::VacuousClarificationAsk);
                                 }
                             }
-                            ask_distinguished &= cites_all_keys || cites_all_dist;
+                            ask_distinguished &=
+                                cites_all_keys || cites_all_dist || cites_all_metrics;
                         }
                     }
                     return Ok(OracleCheck::default()

@@ -12,9 +12,9 @@ use portia_sql::{collect_read_tables_via_sqlite_authorizer, DbTarget, SqlxMultiD
 
 mod rubric;
 pub use rubric::{
-    ClientAssistantReply, ClientInteractivePrompt, ClientVisibleRoom, ClientVisibleSession,
-    ColleagueBlockerFact, ColleagueFrictionKind, ColleagueMisledKind, ColleagueReaction,
-    ColleagueRubricEvaluator, CompactFieldDelta, CompactRowDelta, EvidenceTurn,
+    AmbiguousCandidateFact, ClientAssistantReply, ClientInteractivePrompt, ClientVisibleRoom,
+    ClientVisibleSession, ColleagueBlockerFact, ColleagueFrictionKind, ColleagueMisledKind,
+    ColleagueReaction, ColleagueRubricEvaluator, CompactFieldDelta, CompactRowDelta, EvidenceTurn,
     MentionedObservedRow, OutcomeFact, PublicRoomEvidence,
 };
 mod grading;
