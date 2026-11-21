@@ -28,6 +28,7 @@ fn e0_push_entry() -> WireSlotEntryJson {
         w_down: (0..D)
             .map(|r| vec![if r == 0 { 1.0_f32 } else { 0.0 }])
             .collect(),
+        ..Default::default()
     }
 }
 
@@ -100,6 +101,7 @@ fn orthogonal_neutral_push_is_fully_credited_without_a_neutral_leg() {
         w_down: (0..D)
             .map(|r| vec![if r == 1 { 1.0_f32 } else { 0.0 }])
             .collect(),
+        ..Default::default()
     };
     let rows = StateMatrix::from_rows("ask_orth", &[ask_x]).unwrap();
     let target = e0_target();
@@ -126,6 +128,7 @@ fn zero_push_row_satisfies_neutral_intent_but_never_an_active_leg() {
         w_down: (0..D)
             .map(|r| vec![if r == 0 { 1.0_f32 } else { 0.0 }])
             .collect(),
+        ..Default::default()
     };
     let rows = StateMatrix::from_rows("silent", &[x_row]).unwrap();
     let target = e0_target();

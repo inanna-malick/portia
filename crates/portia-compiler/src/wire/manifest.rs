@@ -1,16 +1,17 @@
 //! Executable runtime manifest (`WireCartridgeManifestJson`) and schema integrity validation.
 
 use crate::error::V2CompilerError;
+use crate::wire::layer::LayerMap;
+pub use crate::wire::{WireSoftcapSpec, WireVocabChannelPatchJson};
 use crate::wire::{
     WireBisimulationReceipt, WireCartridgeHeader, WireSlotEntryJson, MAX_WIDENED_SLOTS,
 };
-use crate::wire::layer::LayerMap;
 use portia_core::{CheckpointCompatibilityKey, GrammarCartridgeSpec, Mode, WireBankKey};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Complete executable runtime manifest consumed by `portia_qwen_stdio_worker.py` and `portia-cli`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct WireCartridgeManifestJson {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub header: Option<WireCartridgeHeader>,
@@ -28,6 +29,10 @@ pub struct WireCartridgeManifestJson {
         with = "crate::wire::layer::keyed_by_layer"
     )]
     pub permanent_static: LayerMap<Vec<WireSlotEntryJson>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vocab_patches: Vec<WireVocabChannelPatchJson>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub softcapped_swiglu: Option<WireSoftcapSpec>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub mode_grammars: BTreeMap<Mode, GrammarCartridgeSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -96,12 +101,18 @@ impl WireCartridgeManifestJson {
                 .validate()
                 .map_err(|e| V2CompilerError::WireIntegrity(e.to_string()))?;
         }
-        if self.widened_slots == 0
+        if let Some(sc) = &self.softcapped_swiglu {
+            sc.verify()?;
+        }
+        let is_vocab_only = !self.vocab_patches.is_empty()
+            && self.banks.is_empty()
+            && self.permanent_static.is_empty();
+        if self.base_intermediate_size == 0
             || self.widened_slots > MAX_WIDENED_SLOTS
-            || self.base_intermediate_size == 0
+            || (self.widened_slots == 0 && !is_vocab_only)
         {
             return Err(V2CompilerError::WireIntegrity(format!(
-                "widened_slots ({}) must be in 1..={MAX_WIDENED_SLOTS} and base_intermediate_size ({}) must be > 0",
+                "widened_slots ({}) must be in 1..={MAX_WIDENED_SLOTS} (or 0 on vocab-only manifests) and base_intermediate_size ({}) must be > 0",
                 self.widened_slots, self.base_intermediate_size
             )));
         }
@@ -169,6 +180,10 @@ impl WireCartridgeManifestJson {
                     total_slot_entries += 1;
                 }
             }
+        }
+        let mut seen_vocab_ids = BTreeSet::new();
+        for vp in &self.vocab_patches {
+            vp.verify_integrity(&mut inferred_d, &mut seen_vocab_ids)?;
         }
         let receipt_requires_slots =
             self.bisimulation_receipt.is_some() && !allow_receipt_without_slots;

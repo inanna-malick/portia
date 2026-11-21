@@ -42,9 +42,7 @@ pub(crate) fn relocate_layer_entries(
         .map(|e| WireSlotEntryJson {
             slot_lo: e.slot_lo + rel_lo,
             slot_hi: e.slot_hi + rel_lo,
-            w_gate: e.w_gate.clone(),
-            w_up: e.w_up.clone(),
-            w_down: e.w_down.clone(),
+            ..e.clone()
         })
         .collect()
 }

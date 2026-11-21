@@ -12,6 +12,43 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
 pub use super::shard_hash::compute_snapshot_compatibility_key;
+use super::INKLING_2_MINI_MODEL_ID;
+
+/// Return `true` when `model_type` denotes an `Inkling-2-Mini` / `Inkling2Loop` architecture
+/// (`"inkling2"` or `"inkling2_loop"`).
+#[must_use]
+pub fn is_inkling2_model_type(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "inkling2" | "inkling2_loop"
+    )
+}
+
+/// Map known `config.json` `model_type` tags onto canonical HuggingFace family identifiers when unambiguous.
+#[must_use]
+pub fn canonical_family_for_model_type(raw: &str) -> Option<&'static str> {
+    is_inkling2_model_type(raw).then_some(INKLING_2_MINI_MODEL_ID)
+}
+
+/// Extract canonical model family from `config.json` `model_type` (checking both top-level and `text_config`).
+pub(crate) fn extract_config_model_type_families(raw: &serde_json::Value) -> Vec<String> {
+    let mut out = Vec::new();
+    for val in [
+        raw.get("model_type"),
+        raw.get("text_config").and_then(|tc| tc.get("model_type")),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(mt) = val.as_str().and_then(canonical_family_for_model_type) {
+            let s = mt.to_string();
+            if !out.contains(&s) {
+                out.push(s);
+            }
+        }
+    }
+    out
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]

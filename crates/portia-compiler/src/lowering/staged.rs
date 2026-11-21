@@ -142,6 +142,8 @@ fn build_partial_stage_manifest(
         widened_slots: geom.widened_slot_capacity,
         banks,
         permanent_static,
+        vocab_patches: Vec::new(),
+        softcapped_swiglu: None,
         mode_grammars: BTreeMap::new(),
         bisimulation_receipt: None,
     }
