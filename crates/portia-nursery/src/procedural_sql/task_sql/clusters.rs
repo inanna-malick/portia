@@ -99,11 +99,12 @@ pub(super) fn synthesize_cluster_ask(
     )];
     push_decoy_flaw(world, &mut flaws);
     let interrupt = build_colleague_interrupt(world, live, ctx, &nouns, &cands[0].key);
-    let reply = render_cluster_clarify_answer(lang, &cands[0].group_val, target_v);
+    let reply = render_cluster_clarify_answer(ctx.channel(), lang, &cands[0].group_val, target_v);
 
     SynthesizedNodePlan {
         task_kind: BranchTaskKind::ClarifyAsk(ClarifyAskKind::AmbiguousClusterRows),
         english_opening: (lang == ScenarioLanguage::English).then_some(EnglishPromptOpening::Update),
+        subagent_brief_style: None,
         user_prompt: body,
         canonical_spec: None,
         prompt_contract: Default::default(),
@@ -173,7 +174,7 @@ pub(super) fn synthesize_cluster_resolve_update(
     );
     let target = &cands[choice.0];
     let where_k_a = world.pk.where_eq(&target.key, q);
-    let reply_str = render_cluster_clarify_answer(lang, &target.group_val, target_v);
+    let reply_str = render_cluster_clarify_answer(ctx.channel(), lang, &target.group_val, target_v);
     let upd_sql = format!("UPDATE {pt} SET {metric_c} = {target_v} WHERE {where_k_a};");
     let verify_sql =
         format!("SELECT {pk_proj}, {handle_c}, {metric_c} FROM {pt} WHERE {where_k_a};");
@@ -221,6 +222,7 @@ pub(super) fn synthesize_cluster_resolve_update(
     SynthesizedNodePlan {
         task_kind: BranchTaskKind::ClarifyAsk(ClarifyAskKind::ResolveClusterUpdate(choice)),
         english_opening: (lang == ScenarioLanguage::English).then_some(EnglishPromptOpening::Update),
+        subagent_brief_style: None,
         user_prompt: body,
         canonical_spec: None,
         prompt_contract: Default::default(),

@@ -13,6 +13,7 @@ use portia_compiler::ir::scale_recipe::{ModelScaleTier, ScaleTierOverlay};
 use lark_bpe_proptest::TokenizerHarness;
 use portia_core::bpe::TOKEN_NEWLINE;
 use portia_core::{CartridgeBank, LayerIndex, Mode, MountPolicy, TokenId};
+use portia_nursery::procedural_sql::InteractionChannel;
 use portia_runtime::CaptureBoundary;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -46,6 +47,7 @@ pub(in crate::nursery_cmd) fn negative_router_indices<K>(
 
 pub(super) fn assemble_oracle_obligations(
     harvester: &OnPolicyOracleHarvester<'_>,
+    channel: InteractionChannel,
     resolved_layer: usize,
     base_intermediate_size: usize,
     widened_slots: usize,
@@ -103,6 +105,12 @@ pub(super) fn assemble_oracle_obligations(
         let mode = rule.expected_mode();
         let pos_raw = harvester.groups.get(&rule).cloned().unwrap_or_default();
         if pos_raw.is_empty() {
+            if channel == InteractionChannel::SubagentIpc && rule == EpistemicRuleTag::R0ChitchatAsk
+            {
+                // `SubagentIpc` omits human small-talk (`Chitchat`) rooms by contract while
+                // keeping `ModePayload(Ask)` + `ModePlan(Ask)` populated via `R6AskAmbiguousCandidates`.
+                continue;
+            }
             bail!("unimodal oracle rule {rule} collected 0 positive calibration rows");
         }
         rule_positive_counts.insert(rule, pos_raw.len());

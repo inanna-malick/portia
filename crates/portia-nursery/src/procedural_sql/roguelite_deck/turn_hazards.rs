@@ -176,10 +176,13 @@ impl TurnHazardCard {
         )
     }
 
-    /// Exhaustive semantic compatibility gate (`0` hazards on `Chitchat`, `0` cross-category clashes).
+    /// Exhaustive semantic compatibility gate (`0` hazards on `Chitchat` or `SubagentIpc`, `0` cross-category clashes).
     #[must_use]
     pub fn is_compatible_with(self, ctx: &TurnHazardContext<'_>) -> bool {
-        if !self.is_eligible_in(ctx.act) || ctx.task.is_chitchat() {
+        if ctx.session.channel.is_subagent()
+            || !self.is_eligible_in(ctx.act)
+            || ctx.task.is_chitchat()
+        {
             return false;
         }
         let is_insert = matches!(
@@ -430,7 +433,7 @@ pub(super) fn reconcile_turn_hazards(
     raw_hazards: &[TurnHazardCard],
     turn_seed: u64,
 ) -> Vec<TurnHazardCard> {
-    if ctx.task.is_chitchat() {
+    if ctx.session.channel.is_subagent() || ctx.task.is_chitchat() {
         return Vec::new();
     }
     let mut out: Vec<TurnHazardCard> = Vec::with_capacity(raw_hazards.len());

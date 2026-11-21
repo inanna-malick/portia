@@ -1,6 +1,6 @@
 //! BFS frontier-level `--jobs` worker-pool scheduler for [`super::ProceduralTreeRunConfig`].
 
-use super::bank_io::build_act_trees_for_filter;
+use super::bank_io::build_act_trees_for_filter_and_channel;
 use super::forensics::{write_failures_jsonl, ForensicFailurePacket};
 use super::luna_rewriter::{diagnose_failed_scenario_packet, rewrite_scenario_branch_tree};
 use super::node_runner::{execute_single_scenario_node, NodeParentFrontier};
@@ -101,6 +101,12 @@ fn build_scheduled_trees(cfg: &ProceduralTreeRunConfig) -> Result<Vec<ScheduledT
             "--load-bank-json for scenario-tree evaluation requires a HeldOutEval bank (got {:?}; pass --oracle-capture-out for CalibrationTrain banks)",
             bank.partition
         );
+        ensure!(
+            bank.channel == cfg.channel,
+            "--load-bank-json has channel `{}`, which does not match `--channel {}`",
+            bank.channel.cli_slug(),
+            cfg.channel.cli_slug()
+        );
         let candidate_trees: Vec<ScenarioBranchTree> = bank
             .trees
             .iter()
@@ -132,7 +138,12 @@ fn build_scheduled_trees(cfg: &ProceduralTreeRunConfig) -> Result<Vec<ScheduledT
     }
 
     if let Some(act_filter) = cfg.act_filter {
-        let mut candidate_trees = build_act_trees_for_filter(act_filter, cfg.seed, cfg.blind_schema);
+        let mut candidate_trees = build_act_trees_for_filter_and_channel(
+            cfg.channel,
+            act_filter,
+            cfg.seed,
+            cfg.blind_schema,
+        );
         if let Some(ep_idx) = cfg.only_episode {
             candidate_trees.retain(|t| t.episode_index == ep_idx);
             ensure!(
@@ -170,6 +181,7 @@ fn build_scheduled_trees(cfg: &ProceduralTreeRunConfig) -> Result<Vec<ScheduledT
     for ep_idx in indices {
         let base_tree = BranchTreeConfig {
             partition: WorldPartition::HeldOutEval,
+            channel: cfg.channel,
             scale_band: cfg.scale_band,
             episode_index: ep_idx,
             seed: cfg.seed,
@@ -328,8 +340,13 @@ pub fn run_procedural_nursery_tree_sweep(
                 if let Some(ref jsonl_path) = exec_cfg.failures_jsonl {
                     write_failures_jsonl(jsonl_path, &all_failures)?;
                 }
+                let happy_key = if exec_cfg.channel.is_subagent() {
+                    "fully_happy_parent_agent"
+                } else {
+                    "fully_happy_colleague"
+                };
                 eprintln!(
-                    "[nursery] depth={depth} nodes={depth_total} passed={depth_pass} fully_happy_colleague={depth_happy} failed={} ungraded={depth_ungraded} cumulative_failures={}",
+                    "[nursery] depth={depth} nodes={depth_total} passed={depth_pass} {happy_key}={depth_happy} failed={} ungraded={depth_ungraded} cumulative_failures={}",
                     depth_total.saturating_sub(depth_pass + depth_ungraded),
                     all_failures.len()
                 );
@@ -408,8 +425,13 @@ pub fn run_procedural_nursery_tree_sweep(
         });
     }
 
+    let happy_summary_label = if config.channel.is_subagent() {
+        "Fully Happy Parent Agent %"
+    } else {
+        "Fully Happy Colleague %"
+    };
     eprintln!(
-        "[nursery] summary: Pass % = {}/{} ({:.1}%) | Fully Happy Colleague % = {}/{} ({:.1}%) | Perfect/Cleared = {}/{} | Unbroken = {}/{} ({:.1}%) | Ungraded = {}",
+        "[nursery] summary: Pass % = {}/{} ({:.1}%) | {happy_summary_label} = {}/{} ({:.1}%) | Perfect/Cleared = {}/{} | Unbroken = {}/{} ({:.1}%) | Ungraded = {}",
         buckets.overall.passed,
         buckets.overall.graded_nodes(),
         buckets.overall.pass_rate * 100.0,
@@ -442,6 +464,7 @@ pub fn run_procedural_nursery_tree_sweep(
 
     Ok(ProceduralTreeSweepReport {
         schema_version: super::ReportSchemaVersion::V3,
+        channel: config.channel,
         model_id: normalize_model_identifier(&config.model),
         cartridge_path: worker_cart_path
             .or_else(|| config.cartridge.as_ref().map(|p| p.display().to_string())),

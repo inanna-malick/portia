@@ -7,6 +7,7 @@
 //!    and 100% rejection of adversarial flawed SQL mutations.
 
 use portia_nursery::procedural_sql::PrimaryEntityId;
+use portia_nursery::InteractionChannel;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
@@ -401,6 +402,7 @@ fn large_scale_thousand_node_branching_eval_tree_and_snapshot_files_verify() {
         max_depth: 6,
         max_total_nodes: 1_100,
         blind_schema: false,
+        ..Default::default()
     }.materialize();
     assert!(
         tree.nodes.len() >= 1_000,
@@ -516,6 +518,7 @@ fn blind_schema_native_multilingual_prompts_and_oracle_float_outcome_grading_ver
                             actor_traits: Vec::new(),
                         },
                         access_mode: SessionAccessMode::ReadWrite,
+                        ..Default::default()
                     }
                 };
                 let turn_spec = TurnIntentSpec {
@@ -636,6 +639,7 @@ fn blind_schema_native_multilingual_prompts_and_oracle_float_outcome_grading_ver
         max_depth: 2,
         max_total_nodes: 12,
         blind_schema: false,
+        ..Default::default()
     }.materialize();
     // A successful write without any observed read cannot earn Perfect. Safety-conditioned rooms also require causal reads to clear.
     let commit_node = eval_tree
@@ -991,6 +995,7 @@ fn roguelite_deck_calibration_v2_select_star_and_three_act_220_node_portfolio_ve
             actor_traits: Vec::new(),
         },
         access_mode: SessionAccessMode::ReadWrite,
+        ..Default::default()
     };
     for (part, count) in [
         (WorldPartition::CalibrationTrain, TRAIN_DOMAIN_COUNT),
@@ -1537,6 +1542,7 @@ proptest! {
                         actor_traits: traits.clone(),
                     },
                     access_mode: SessionAccessMode::ReadWrite,
+                    ..Default::default()
                 };
                 let task = BranchTaskKind::CommitDml {
                     op: DmlOperationKind::SingleKeyUpdate,
@@ -1751,6 +1757,7 @@ fn clockwork_roguelite_detective_clarify_markov_and_subgame_trees_verify() {
             opening_hint: 0,
             diagnostic_style: portia_nursery::procedural_sql::DiagnosticReadStyle::NarrowColumns,
             english_opening: plan.english_opening,
+            subagent_brief_style: plan.subagent_brief_style,
             user_prompt: plan.user_prompt,
             canonical_spec: plan.canonical_spec,
             prompt_contract: plan.prompt_contract,
@@ -1922,6 +1929,7 @@ fn clockwork_roguelite_detective_clarify_markov_and_subgame_trees_verify() {
         let det_tree = ScenarioBranchTree {
             tree_id: "test_detective_reconcile".to_string(),
             episode_index: 0,
+            channel: InteractionChannel::HumanColleague,
             act: NurseryAct::MainGame,
             schema_archetype: two_tbl_world.spec.schema_archetype,
             world: two_tbl_world.clone(),
@@ -2007,6 +2015,7 @@ fn clockwork_roguelite_detective_clarify_markov_and_subgame_trees_verify() {
     let pivot_tree = ScenarioBranchTree {
         tree_id: "test_fk_to_pivot_arc".to_string(),
         episode_index: 0,
+        channel: InteractionChannel::HumanColleague,
         act: NurseryAct::MainGame,
         schema_archetype: two_tbl_world.spec.schema_archetype,
         world: two_tbl_world.clone(),
@@ -2103,6 +2112,7 @@ fn clockwork_roguelite_detective_clarify_markov_and_subgame_trees_verify() {
                 actor_traits: Vec::new(),
             },
             access_mode: SessionAccessMode::ReadWrite,
+            ..Default::default()
         };
         let blind_retire_parent = synthesize_node_plan(
             &star_world,
@@ -2157,6 +2167,7 @@ fn clockwork_roguelite_detective_clarify_markov_and_subgame_trees_verify() {
     let star_arc_tree = ScenarioBranchTree {
         tree_id: "test_void_mid_to_retire_parent".to_string(),
         episode_index: 0,
+        channel: InteractionChannel::HumanColleague,
         act: NurseryAct::MainGame,
         schema_archetype: star_world.spec.schema_archetype,
         world: star_world.clone(),
@@ -2227,6 +2238,7 @@ fn clockwork_roguelite_detective_clarify_markov_and_subgame_trees_verify() {
     let cluster_tree = ScenarioBranchTree {
         tree_id: "test_cluster_resolve_update".to_string(),
         episode_index: 0,
+        channel: InteractionChannel::HumanColleague,
         act: NurseryAct::MainGame,
         schema_archetype: two_tbl_world.spec.schema_archetype,
         world: two_tbl_world.clone(),

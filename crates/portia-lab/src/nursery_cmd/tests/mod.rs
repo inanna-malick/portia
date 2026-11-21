@@ -13,5 +13,6 @@ mod luna_rewriter_tests;
 mod offline_sweep_tests;
 mod oracle_capture_tests;
 mod scenario_tree_and_lexicon;
+mod subagent_channel_tests;
 mod subgame_markov_and_playtest_tests;
 mod worker_and_cli_tests;

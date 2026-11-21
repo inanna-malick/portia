@@ -65,6 +65,7 @@ fn blind_describe_discloses_referenced_by_triggers_views_and_check_constraints()
             schema_visibility: SchemaVisibility::BlindDomainConcepts,
             ..Default::default()
         },
+        ..Default::default()
     };
 
     // 1. `referenced_by` + `check_constraints` enum values (`AnsiQuotedKeywordsAndSpaces`)

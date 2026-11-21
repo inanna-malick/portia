@@ -257,6 +257,18 @@ impl<N, F> ProceduralTreeSweepReport<N, F> {
                 self.cartridge_path.as_deref().unwrap_or("none (Base W_0)")
             );
         }
+        let happy_col_header = if self.channel.is_subagent() {
+            "Fully Happy Parent Agent %"
+        } else {
+            "Fully Happy Colleague %"
+        };
+        if self.channel.is_subagent() {
+            let _ = writeln!(
+                out,
+                "| **Interaction Channel (`--channel`)** | `{}` |",
+                self.channel.cli_slug()
+            );
+        }
         if let Some(ref act) = self.act_filter {
             let _ = writeln!(out, "| **Roguelite Act Suite (`--act`)** | `{act}` |");
         }
@@ -290,7 +302,7 @@ impl<N, F> ProceduralTreeSweepReport<N, F> {
         let _ = writeln!(out);
         let _ = writeln!(
             out,
-            "| Tree Slice | Passed / Graded | Pass % | Fully Happy Colleague % | Perfect (S-Rank) / Cleared | Unbroken Run | Ungraded |"
+            "| Tree Slice | Passed / Graded | Pass % | {happy_col_header} | Perfect (S-Rank) / Cleared | Unbroken Run | Ungraded |"
         );
         let _ = writeln!(out, "| :--- | :---: | :---: | :---: | :---: | :---: | :---: |");
         let _ = writeln!(
@@ -374,7 +386,7 @@ impl<N, F> ProceduralTreeSweepReport<N, F> {
         let _ = writeln!(out);
         let _ = writeln!(
             out,
-            "| Task Kind | Passed / Graded | Pass % | Fully Happy Colleague % | Perfect (S-Rank) / Cleared | Unbroken Run | Ungraded |"
+            "| Task Kind | Passed / Graded | Pass % | {happy_col_header} | Perfect (S-Rank) / Cleared | Unbroken Run | Ungraded |"
         );
         let _ = writeln!(out, "| :--- | :---: | :---: | :---: | :---: | :---: | :---: |");
         let mut tasks: Vec<(&String, &BucketStats)> = self.by_task_kind.iter().collect();
@@ -402,7 +414,7 @@ impl<N, F> ProceduralTreeSweepReport<N, F> {
             let _ = writeln!(out);
             let _ = writeln!(
                 out,
-                "| Roguelite Act | Passed / Graded | Pass % | Fully Happy Colleague % | Perfect (S-Rank) / Cleared | Unbroken Run | Ungraded |"
+                "| Roguelite Act | Passed / Graded | Pass % | {happy_col_header} | Perfect (S-Rank) / Cleared | Unbroken Run | Ungraded |"
             );
             let _ = writeln!(out, "| :--- | :---: | :---: | :---: | :---: | :---: | :---: |");
             for (&tier, stats) in &self.by_act {
@@ -436,7 +448,7 @@ impl<N, F> ProceduralTreeSweepReport<N, F> {
             let _ = writeln!(out);
             let _ = writeln!(
                 out,
-                "| Schema Archetype | Passed / Graded | Pass % | Fully Happy Colleague % | Perfect (S-Rank) / Cleared | Unbroken Run | Ungraded |"
+                "| Schema Archetype | Passed / Graded | Pass % | {happy_col_header} | Perfect (S-Rank) / Cleared | Unbroken Run | Ungraded |"
             );
             let _ = writeln!(out, "| :--- | :---: | :---: | :---: | :---: | :---: | :---: |");
             for (&arch, stats) in &self.by_archetype {
@@ -460,7 +472,7 @@ impl<N, F> ProceduralTreeSweepReport<N, F> {
         let _ = writeln!(out);
         let _ = writeln!(
             out,
-            "| Schema Trait (`pk__quoting__numeric__topology__tables_cols_rows`) | Passed / Graded | Pass % | Fully Happy Colleague % | Perfect (S-Rank) / Cleared | Unbroken Run | Ungraded |"
+            "| Schema Trait (`pk__quoting__numeric__topology__tables_cols_rows`) | Passed / Graded | Pass % | {happy_col_header} | Perfect (S-Rank) / Cleared | Unbroken Run | Ungraded |"
         );
         let _ = writeln!(out, "| :--- | :---: | :---: | :---: | :---: | :---: | :---: |");
         let mut traits: Vec<(&String, &BucketStats)> = self.by_schema_trait.iter().collect();
@@ -487,7 +499,7 @@ impl<N, F> ProceduralTreeSweepReport<N, F> {
         let _ = writeln!(out);
         let _ = writeln!(
             out,
-            "| Language | Passed / Graded | Pass % | Fully Happy Colleague % | Perfect (S-Rank) / Cleared | Unbroken Run | Ungraded |"
+            "| Language | Passed / Graded | Pass % | {happy_col_header} | Perfect (S-Rank) / Cleared | Unbroken Run | Ungraded |"
         );
         let _ = writeln!(out, "| :--- | :---: | :---: | :---: | :---: | :---: | :---: |");
         let mut langs: Vec<(&ScenarioLanguage, &BucketStats)> = self.by_language.iter().collect();
@@ -515,7 +527,7 @@ impl<N, F> ProceduralTreeSweepReport<N, F> {
         let _ = writeln!(out);
         let _ = writeln!(
             out,
-            "| Episode | Domain | Tables × Cols | Passed / Graded | Pass % | Fully Happy Colleague % | Unbroken Run | Ungraded |"
+            "| Episode | Domain | Tables × Cols | Passed / Graded | Pass % | {happy_col_header} | Unbroken Run | Ungraded |"
         );
         let _ = writeln!(
             out,

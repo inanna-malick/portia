@@ -307,6 +307,7 @@ pub(super) fn synthesize_commit_dml(
             approval: approval.clone(),
         },
         english_opening: (lang == ScenarioLanguage::English).then_some(en_opening),
+        subagent_brief_style: None,
         user_prompt: prompt_body,
         canonical_spec: None,
         prompt_contract: Default::default(),
@@ -390,7 +391,7 @@ fn build_insert_primary(
     let k_lbl = nouns.key_ref(world, &new_key, ctx);
     let rev_pair = (rev_delta != 0).then(|| {
         let rev_m = (new_metric + rev_delta).max(1);
-        let note = render_operator_revise_note(lang, &nouns.metric, &k_lbl, rev_m);
+        let note = render_operator_revise_note(ctx.channel(), lang, &nouns.metric, &k_lbl, rev_m);
         (build_ins(rev_m), note)
     });
 
@@ -571,7 +572,13 @@ fn build_key_or_handle_update(
         nouns.key_ref(world, &target.key, ctx)
     };
     let rev_pair = (rev_delta != 0).then(|| {
-        let note = render_operator_revise_note(lang, &nouns.metric, &revise_target_lbl, final_val);
+        let note = render_operator_revise_note(
+            ctx.channel(),
+            lang,
+            &nouns.metric,
+            &revise_target_lbl,
+            final_val,
+        );
         (build_upd(final_val), note)
     });
 

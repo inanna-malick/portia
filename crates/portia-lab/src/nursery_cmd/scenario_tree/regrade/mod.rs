@@ -63,6 +63,12 @@ pub fn regrade_report_with_bank(
         report.schema_version == super::ReportSchemaVersion::V3,
         "archived v2 reports are read-only and cannot be regraded with a v3 bank"
     );
+    ensure!(
+        report.channel == bank.channel,
+        "report channel `{}` does not match scenario bank channel `{}`",
+        report.channel.cli_slug(),
+        bank.channel.cli_slug()
+    );
     let tree_by_id: BTreeMap<&str, &ScenarioBranchTree> =
         bank.trees.iter().map(|t| (t.tree_id.as_str(), t)).collect();
     let pkt_by_key: BTreeMap<(String, usize), super::ForensicFailurePacket> = report
@@ -323,8 +329,13 @@ pub fn regrade_report_with_bank(
     report.by_depth = buckets.by_depth;
     report.retained_failures = new_failures;
 
+    let happy_summary_label = if report.channel.is_subagent() {
+        "Fully Happy Parent Agent %"
+    } else {
+        "Fully Happy Colleague %"
+    };
     eprintln!(
-        "[regrade] summary: Pass % = {}/{} ({:.1}%) | Fully Happy Colleague % = {}/{} ({:.1}%) | Perfect/Cleared = {}/{} | Unbroken = {}/{} ({:.1}%) | Ungraded = {}",
+        "[regrade] summary: Pass % = {}/{} ({:.1}%) | {happy_summary_label} = {}/{} ({:.1}%) | Perfect/Cleared = {}/{} | Unbroken = {}/{} ({:.1}%) | Ungraded = {}",
         report.overall.passed,
         report.overall.graded_nodes(),
         report.overall.pass_rate * 100.0,

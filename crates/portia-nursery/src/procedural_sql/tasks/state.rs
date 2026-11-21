@@ -11,7 +11,7 @@ use super::{
     ReadSelectShape, SelfRepairKind, WarmFollowupKind, WriteApprovalPolicy,
 };
 use crate::procedural_sql::prompt_contract::{ColleagueInterruptSpec, PromptContract};
-use crate::procedural_sql::prompts::EnglishPromptOpening;
+use crate::procedural_sql::prompts::{EnglishPromptOpening, SubagentBriefStyle};
 use crate::procedural_sql::roguelite_deck::SessionAccessMode;
 use crate::procedural_sql::schema::{
     PkStorageKind, PrimaryKeyValue, ProceduralSqlWorld, QuotingStyle,
@@ -214,6 +214,8 @@ impl NodeWorldState {
 pub struct SynthesizedNodePlan {
     pub task_kind: BranchTaskKind,
     pub english_opening: Option<EnglishPromptOpening>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_brief_style: Option<SubagentBriefStyle>,
     pub user_prompt: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub canonical_spec: Option<String>,

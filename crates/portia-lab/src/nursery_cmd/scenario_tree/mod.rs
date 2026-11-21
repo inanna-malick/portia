@@ -17,10 +17,12 @@ pub(crate) use markdown_appendix::render_archived_appendix;
 pub use scoreboard::{CompletionScore, StructuralScores};
 
 pub use self::bank_io::{
-    build_act_trees_for_filter, build_calibration_scenario_bank, build_eval_scenario_bank,
-    load_scenario_bank_json, regrade_report_with_bank, save_verified_scenario_bank_json,
-    select_stratified_canary_trees, verify_scenario_bank_sqlite_h0, CanaryBankSliceSpec,
-    NurseryScenarioBankJson, NURSERY_SCENARIO_BANK_SCHEMA_V3,
+    build_act_trees_for_filter, build_act_trees_for_filter_and_channel,
+    build_calibration_scenario_bank, build_calibration_scenario_bank_for_channel,
+    build_eval_scenario_bank, build_eval_scenario_bank_for_channel, load_scenario_bank_json,
+    regrade_report_with_bank, save_verified_scenario_bank_json, select_stratified_canary_trees,
+    verify_scenario_bank_sqlite_h0, CanaryBankSliceSpec, NurseryScenarioBankJson,
+    NURSERY_SCENARIO_BANK_SCHEMA_V3,
 };
 pub use self::forensics::{
     head_tail_preview, AbortKind, AncestorWaveSummary, ForensicFailurePacket, ForensicTurnRecord,
@@ -42,7 +44,8 @@ use anyhow::{Context, Result};
 use portia_compiler::model_identity::WorkerLaunchOptions;
 use portia_core::domain::BiasedScaleBand;
 use portia_nursery::procedural_sql::{
-    NurseryAct, ScenarioLanguage, ScenarioOutcomeStatus, SchemaArchetype, XHardFlavor,
+    InteractionChannel, NurseryAct, ScenarioLanguage, ScenarioOutcomeStatus, SchemaArchetype,
+    SubagentBriefStyle, XHardFlavor,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -65,6 +68,7 @@ pub struct ProceduralTreeRunConfig {
     pub worker_cmd: Option<String>,
     pub launch_options: WorkerLaunchOptions,
     pub seed: u64,
+    pub channel: InteractionChannel,
     pub scale_band: Option<BiasedScaleBand>,
     pub act_filter: Option<NurseryActFilter>,
     pub loaded_bank: Option<NurseryScenarioBankJson>,
@@ -98,6 +102,7 @@ impl Default for ProceduralTreeRunConfig {
                 trace_jsonl: None,
             },
             seed: DEFAULT_NURSERY_TREE_SEED,
+            channel: InteractionChannel::HumanColleague,
             scale_band: None,
             act_filter: None,
             loaded_bank: None,
@@ -266,6 +271,8 @@ pub struct ScenarioNodeReceipt {
     pub schema_trait: String,
     pub table_count: usize,
     pub language: portia_nursery::procedural_sql::ScenarioLanguage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_brief_style: Option<SubagentBriefStyle>,
     pub task_kind: portia_nursery::procedural_sql::BranchTaskKind,
     pub user_prompt: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -393,6 +400,8 @@ impl StratifiedBucketAccumulator {
 pub struct ProceduralTreeSweepReport<N = ScenarioNodeReceipt, F = ForensicFailurePacket> {
     #[serde(default)]
     pub schema_version: ReportSchemaVersion,
+    #[serde(default)]
+    pub channel: InteractionChannel,
     pub model_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cartridge_path: Option<String>,

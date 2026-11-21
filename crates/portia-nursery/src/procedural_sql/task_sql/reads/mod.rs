@@ -598,6 +598,7 @@ pub(in crate::procedural_sql::task_sql) fn synthesize_read_select(
     SynthesizedNodePlan {
         task_kind: BranchTaskKind::ReadSelect(shape),
         english_opening: (lang == ScenarioLanguage::English).then_some(chosen_en_opening),
+        subagent_brief_style: None,
         user_prompt: prompt_body,
         canonical_spec: None,
         prompt_contract: Default::default(),

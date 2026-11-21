@@ -83,6 +83,7 @@ fn play(
     std::fs::write(&log, "").unwrap();
     let bank = NurseryScenarioBankJson {
         schema_version: NURSERY_SCENARIO_BANK_SCHEMA_V3.into(),
+        channel: portia_nursery::InteractionChannel::HumanColleague,
         seed: 7,
         rewriter_model: None,
         partition: WorldPartition::HeldOutEval,

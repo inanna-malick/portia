@@ -126,6 +126,7 @@ fn luna_rewriter_rewrites_all_eight_languages_concurrently_without_english_word_
     for ep_idx in 0..12 {
         let base_tree = BranchTreeConfig {
             partition: WorldPartition::HeldOutEval,
+            channel: portia_nursery::InteractionChannel::HumanColleague,
             scale_band: None,
             episode_index: ep_idx,
             seed: 0x51A6_1E77,
@@ -185,6 +186,7 @@ fn luna_rewriter_rewrites_all_eight_languages_concurrently_without_english_word_
     // Verify `CellPhone2Of3Misspelled` and `PastedSlackThread` style utterances pass `validate_rewritten_utterance`:
     let mod_tree = BranchTreeConfig {
         partition: WorldPartition::HeldOutEval,
+        channel: portia_nursery::InteractionChannel::HumanColleague,
         scale_band: None,
         episode_index: 2,
         seed: 0xDEAD_BEEF,
@@ -286,6 +288,7 @@ fn luna_rewriter_rejects_bare_sql_via_sqlparser_and_recovers_on_retry() {
 
     let base_tree = BranchTreeConfig {
         partition: WorldPartition::HeldOutEval,
+        channel: portia_nursery::InteractionChannel::HumanColleague,
         scale_band: None,
         episode_index: 0,
         seed: 0xBA5E_5010,
@@ -328,6 +331,7 @@ fn luna_rewriter_rejects_bare_sql_via_sqlparser_and_recovers_on_retry() {
 fn luna_rewriter_enforces_strict_blind_schema_zero_identifier_leakage() {
     let blind_tree = BranchTreeConfig {
         partition: WorldPartition::HeldOutEval,
+        channel: portia_nursery::InteractionChannel::HumanColleague,
         scale_band: None,
         episode_index: 1,
         seed: 0xB11D_5C4E,
@@ -489,6 +493,7 @@ for line in sys.stdin:
     //    and groups 1 entire `ScenarioBranchTree` per `ProceduralHarvestWorkUnit`:
     let (units, eps, nodes) =
         crate::nursery_cmd::oracle_capture::procedural::build_procedural_work_units(
+            portia_nursery::InteractionChannel::HumanColleague,
             None,
             1,
             DEFAULT_ORACLE_CAPTURE_SEED,
@@ -1215,6 +1220,7 @@ fn single_key_update_withholds_sql_on_handle_lookup_and_enforces_prompt_contract
     let bad_bank = NurseryScenarioBankJson {
         schema_version: NURSERY_SCENARIO_BANK_SCHEMA_V3.to_string(),
         partition: tree.world.spec.partition,
+        channel: portia_nursery::InteractionChannel::HumanColleague,
         seed: 42,
         rewriter_model: None,
         trees: vec![bad_tree],

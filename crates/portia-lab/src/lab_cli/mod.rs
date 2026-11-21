@@ -9,21 +9,21 @@ pub use self::runner::{
 };
 use self::runner::run_rust_ast_nursery_sweep_value;
 use crate::nursery_cmd::{
-    build_calibration_scenario_bank, build_eval_scenario_bank, init_playtest_session,
-    load_scenario_bank_json, parse_nursery_act_filter, parse_nursery_scale_band,
-    run_oracle_capture_harvest_configured, run_procedural_nursery_tree_sweep,
-    save_verified_scenario_bank_json, step_playtest_session_with_options, CanaryBankSliceSpec,
-    NurseryAppFilter, NurseryScenarioBankJson, NurserySynthMode, OracleCaptureHarvestConfig,
-    PlaytestInitConfig, ProceduralTreeRunConfig, SharedRewriteTransport,
-    DEFAULT_NURSERY_NODE_MAX_TURNS, DEFAULT_NURSERY_TREE_DEPTH, DEFAULT_NURSERY_TREE_SEED,
-    DEFAULT_ORACLE_CAPTURE_SEED,
+    build_calibration_scenario_bank_for_channel, build_eval_scenario_bank_for_channel,
+    init_playtest_session, load_scenario_bank_json, parse_nursery_act_filter,
+    parse_nursery_scale_band, run_oracle_capture_harvest_configured,
+    run_procedural_nursery_tree_sweep, save_verified_scenario_bank_json,
+    step_playtest_session_with_options, CanaryBankSliceSpec, NurseryAppFilter,
+    NurseryScenarioBankJson, NurserySynthMode, OracleCaptureHarvestConfig, PlaytestInitConfig,
+    ProceduralTreeRunConfig, SharedRewriteTransport, DEFAULT_NURSERY_NODE_MAX_TURNS,
+    DEFAULT_NURSERY_TREE_DEPTH, DEFAULT_NURSERY_TREE_SEED, DEFAULT_ORACLE_CAPTURE_SEED,
 };
 use anyhow::{bail, ensure, Result};
 use clap::{Parser, Subcommand};
 use portia_compiler::model_identity::{
     normalize_model_identifier, resolve_model_family, WorkerLaunchOptions,
 };
-use portia_nursery::procedural_sql::WorldPartition;
+use portia_nursery::procedural_sql::{InteractionChannel, WorldPartition};
 use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
@@ -50,6 +50,9 @@ pub enum LabCommands {
         episodes: usize,
         #[arg(long, default_value = "sql")]
         app: String,
+        /// Interaction channel (`colleague` human workplace simulator or `subagent` LLM-to-LLM IPC delegation).
+        #[arg(long, default_value = "colleague")]
+        channel: String,
         #[arg(long, default_value = "deterministic")]
         synth_user: String,
         #[arg(long, default_value = "stratified")]
@@ -160,6 +163,7 @@ fn emit_saved_bank_receipt(
         "status": "NURSERY_BANK_SAVED",
         "schema_version": bank.schema_version,
         "partition": bank.partition,
+        "channel": bank.channel.cli_slug(),
         "seed": bank.seed,
         "rewriter_model": bank.rewriter_model,
         "trees": bank.trees.len(),
@@ -182,6 +186,7 @@ pub fn execute_lab_command(command: LabCommands) -> Result<()> {
         LabCommands::Nursery {
             episodes,
             app,
+            channel,
             synth_user,
             scale_band,
             act,
@@ -289,6 +294,7 @@ pub fn execute_lab_command(command: LabCommands) -> Result<()> {
                 allow_cartridge_model_mismatch,
                 trace_jsonl,
             };
+            let parsed_channel: InteractionChannel = channel.parse()?;
             let parsed_scale_band = parse_nursery_scale_band(&scale_band)?;
             let synth_mode: NurserySynthMode = synth_user.parse()?;
             let effective_self_check = self_check || synth_mode == NurserySynthMode::Oracle;
@@ -296,7 +302,17 @@ pub fn execute_lab_command(command: LabCommands) -> Result<()> {
                 SharedRewriteTransport::from_synth_mode(synth_mode, openai_model.as_deref())?;
 
             let loaded_bank = match load_bank_json {
-                Some(ref load_path) => Some(load_scenario_bank_json(load_path)?),
+                Some(ref load_path) => {
+                    let bank = load_scenario_bank_json(load_path)?;
+                    ensure!(
+                        bank.channel == parsed_channel,
+                        "--load-bank-json {:?} has channel `{}`, which does not match `--channel {}`",
+                        load_path,
+                        bank.channel.cli_slug(),
+                        parsed_channel.cli_slug()
+                    );
+                    Some(bank)
+                }
                 None => None,
             };
 
@@ -323,6 +339,7 @@ pub fn execute_lab_command(command: LabCommands) -> Result<()> {
                         PlaytestInitConfig {
                             loaded_bank: loaded_bank.as_ref(),
                             bank_path: load_bank_json.as_deref(),
+                            channel: parsed_channel,
                             act_filter,
                             seed: seed.unwrap_or(DEFAULT_NURSERY_TREE_SEED),
                             only_episode,
@@ -343,7 +360,8 @@ pub fn execute_lab_command(command: LabCommands) -> Result<()> {
                 let mut prebuilt_cal_bank: Option<NurseryScenarioBankJson> = None;
                 if let Some(ref save_path) = save_bank_json {
                     let cal_seed = seed.unwrap_or(DEFAULT_ORACLE_CAPTURE_SEED);
-                    let bank = build_calibration_scenario_bank(
+                    let bank = build_calibration_scenario_bank_for_channel(
+                        parsed_channel,
                         parsed_scale_band,
                         episodes.max(1),
                         cal_seed,
@@ -400,6 +418,7 @@ pub fn execute_lab_command(command: LabCommands) -> Result<()> {
                             .is_dir()
                             .then(|| PathBuf::from(&model)),
                         episodes: harvest_episodes,
+                        channel: parsed_channel,
                         seed: harvest_seed,
                         scale_band: parsed_scale_band,
                         blind_schema,
@@ -428,6 +447,9 @@ pub fn execute_lab_command(command: LabCommands) -> Result<()> {
             }
 
             let app_filter: NurseryAppFilter = app.parse()?;
+            if parsed_channel.is_subagent() && app_filter == NurseryAppFilter::RustAstHylo {
+                bail!("--channel subagent applies to procedural SQL scenario trees (--app sql)");
+            }
             let eff_branch_factor = branch_factor.unwrap_or(3).clamp(1, 4);
             let eff_max_depth = user_turns
                 .unwrap_or(if followup_waves > 0 {
@@ -447,7 +469,17 @@ pub fn execute_lab_command(command: LabCommands) -> Result<()> {
                     "--save-bank-json applies to procedural SQL scenario trees (--app sql)"
                 );
                 let loaded_canary_bank = match canary_bank_json.as_deref() {
-                    Some(c_path) => Some(load_scenario_bank_json(c_path)?),
+                    Some(c_path) => {
+                        let cb = load_scenario_bank_json(c_path)?;
+                        ensure!(
+                            cb.channel == parsed_channel,
+                            "--canary-bank-json {:?} has channel `{}`, which does not match `--channel {}`",
+                            c_path,
+                            cb.channel.cli_slug(),
+                            parsed_channel.cli_slug()
+                        );
+                        Some(cb)
+                    }
                     None => None,
                 };
                 let canary_slice = loaded_canary_bank.as_ref().map(|cb| CanaryBankSliceSpec {
@@ -455,7 +487,8 @@ pub fn execute_lab_command(command: LabCommands) -> Result<()> {
                     canary_trees,
                     canary_offset,
                 });
-                let bank = build_eval_scenario_bank(
+                let bank = build_eval_scenario_bank_for_channel(
+                    parsed_channel,
                     act_filter,
                     parsed_scale_band,
                     episodes.max(1),
@@ -490,6 +523,7 @@ pub fn execute_lab_command(command: LabCommands) -> Result<()> {
                 worker_cmd: worker_cmd.clone(),
                 launch_options: launch_options.clone(),
                 seed: eval_seed,
+                channel: parsed_channel,
                 scale_band: parsed_scale_band,
                 act_filter,
                 loaded_bank: active_eval_bank.clone(),

@@ -10,17 +10,24 @@ mod calibration;
 mod calibration_warm;
 mod portfolio;
 
-pub use calibration::{build_calibration_fanout_on_world, DEFAULT_CALIBRATION_V2_WORLD_COUNT};
+pub use calibration::{
+    build_calibration_fanout_on_world, build_calibration_fanout_on_world_for_channel,
+    DEFAULT_CALIBRATION_V2_WORLD_COUNT,
+};
 pub use portfolio::{
-    build_act_eval_suite, build_act_eval_suite_excluding_domains, build_eval_tree_from_stress_vector,
-    build_three_act_eval_portfolio, calibration_corpus, stratified_world_spec,
-    stratified_world_spec_for_band, BranchTreeConfig,
+    build_act_eval_suite, build_act_eval_suite_excluding_domains,
+    build_act_eval_suite_excluding_domains_for_channel, build_act_eval_suite_for_channel,
+    build_eval_tree_from_stress_vector, build_three_act_eval_portfolio,
+    build_three_act_eval_portfolio_for_channel, calibration_corpus, calibration_corpus_for_channel,
+    stratified_world_spec, stratified_world_spec_for_band, BranchTreeConfig,
 };
 
 use serde::{Deserialize, Serialize};
 
 use super::prompt_contract::{ColleagueInterruptSpec, PromptContract};
-use super::prompts::{EnglishPromptOpening, ScenarioLanguage};
+use super::prompts::{
+    EnglishPromptOpening, InteractionChannel, ScenarioLanguage, SubagentBriefStyle,
+};
 use super::roguelite_deck::{
     DiagnosticReadStyle, FloorRelic, ModifierCard, NurseryAct, PersonaCard, SchemaArchetype,
     SchemaVisibility, SessionEnvelope, TurnHazardCard, TurnHazardContext,
@@ -87,6 +94,8 @@ pub struct ScenarioBranchNode {
     pub opening_hint: usize,
     pub diagnostic_style: DiagnosticReadStyle,
     pub english_opening: Option<EnglishPromptOpening>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_brief_style: Option<SubagentBriefStyle>,
     pub user_prompt: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub canonical_spec: Option<String>,
@@ -121,6 +130,11 @@ impl ScenarioBranchNode {
     #[must_use]
     pub const fn branch_slot(&self) -> usize {
         self.coord.branch_slot
+    }
+
+    #[must_use]
+    pub const fn channel(&self) -> InteractionChannel {
+        self.session.channel
     }
 
     #[must_use]
@@ -171,6 +185,12 @@ impl ScenarioBranchNode {
     /// (`FloorRelic` structural metadata is intentionally omitted so user prompts never coach SQL!).
     #[must_use]
     pub fn luna_directives(&self) -> Vec<&'static str> {
+        if self.session.channel.is_subagent() {
+            return self
+                .subagent_brief_style
+                .map(|s| vec![s.luna_directive()])
+                .unwrap_or_default();
+        }
         if self.task_kind.is_chitchat() {
             return vec![self.session.actor.persona.luna_directive()];
         }
@@ -193,6 +213,8 @@ impl ScenarioBranchNode {
 pub struct ScenarioBranchTree {
     pub tree_id: String,
     pub episode_index: usize,
+    #[serde(default)]
+    pub channel: InteractionChannel,
     #[serde(default)]
     pub act: NurseryAct,
     #[serde(default)]
@@ -333,6 +355,7 @@ pub(crate) fn push_synthesized_node(
         opening_hint: effective_turn.opening_hint,
         diagnostic_style: effective_turn.diagnostic_style,
         english_opening: plan.english_opening,
+        subagent_brief_style: plan.subagent_brief_style,
         user_prompt: plan.user_prompt,
         canonical_spec: plan.canonical_spec,
         prompt_contract: plan.prompt_contract,

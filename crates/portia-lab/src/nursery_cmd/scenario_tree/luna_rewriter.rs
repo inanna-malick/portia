@@ -19,7 +19,7 @@ use futures::stream::{self, StreamExt, TryStreamExt};
 use portia_nursery::procedural_sql::{
     BranchTaskKind, ClarifyAskKind, DmlOperationKind, ModifierCard, NodeOracleSpec,
     ProceduralSqlWorld, PromptContract, ReadSelectShape, ScenarioBranchNode, ScenarioBranchTree,
-    SqlPromptLexemeScanner, WarmFollowupKind,
+    SqlPromptLexemeScanner, SubagentBriefStyle, WarmFollowupKind,
 };
 use portia_sql::session::strip_markdown_code_fence;
 use serde::{Deserialize, Serialize};
@@ -304,11 +304,129 @@ fn user_facing_intent_sql(node: &ScenarioBranchNode) -> Option<&str> {
     }
 }
 
+fn build_subagent_rewrite_messages(
+    world: &ProceduralSqlWorld,
+    node: &ScenarioBranchNode,
+    ancestor_prompts: &[String],
+) -> Vec<ChatMessage> {
+    let style = node.subagent_brief_style.unwrap_or(if ancestor_prompts.is_empty() {
+        SubagentBriefStyle::DirectDirective
+    } else {
+        SubagentBriefStyle::StatefulContinuation
+    });
+
+    let system = "You rewrite canonical database subagent task specifications into concise, \
+        unambiguous LLM-to-LLM task delegations sent from an orchestrating parent agent to a \
+        SQL subagent over IPC.\n\
+        STRICT RULES:\n\
+        1. Return STRICT JSON ONLY: {\"utterance\": \"...\"}\n\
+        2. Write in clean, direct technical English matching the requested SubagentBriefStyle \
+           (`direct_directive`, `structured_spec`, `planner_step_handoff`, or `stateful_continuation`). \
+           Zero human small-talk, greetings, Slack chatter, roleplay personas, hedging, or typos.\n\
+        3. Preserve 100% of exact filter values, IDs/handles, signed Arabic numerals (e.g. 0, 1, 2, \
+           -1.25 — never spell numbers out as words), sort order, requested fields/aggregates, and \
+           any explicit safety precondition in the canonical spec (e.g. 'only if unreferenced', \
+           'or abstain if missing').\n\
+        4. State the delegated task contract (WHAT records/metrics to return or mutate and under \
+           what constraints), NOT step-by-step SQL choreography (do NOT emit raw SQL statements or \
+           coach 'run SHOW TABLES / DESCRIBE / SELECT first').";
+
+    let history_block = if !ancestor_prompts.is_empty()
+        && (is_memory_task(node) || is_ambiguous_handle_task(node))
+    {
+        "(Prior IPC turns established the active session context; preserve the implicit session reference.)"
+            .to_string()
+    } else if !ancestor_prompts.is_empty() && is_symptom_detective_task(node) {
+        "(Prior IPC turns ran earlier checks in this session, but the specific record with this anomaly has NOT been identified yet.)"
+            .to_string()
+    } else if ancestor_prompts.is_empty() {
+        "(Turn 0 — cold subagent session start)".to_string()
+    } else {
+        let filtered: Vec<String> = ancestor_prompts
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| validate_disclosure(world, node, p).is_ok())
+            .map(|(i, p)| format!("  Prior parent delegation {}: {:?}", i + 1, p))
+            .collect();
+        if filtered.is_empty() {
+            "(Prior IPC turns established the active session context.)".to_string()
+        } else {
+            filtered.join("\n")
+        }
+    };
+
+    let task_guard = if is_memory_task(node) {
+        "STATEFUL CONTINUATION TURN: Keep the reference to the prior session record or vetoed proposal \
+         implicit (e.g. 'that record', 'the previously vetoed deletion'). Preserve the requested \
+         mutation and value without naming a primary key or group.\n"
+    } else if is_symptom_detective_task(node) {
+        "SYMPTOM-DRIVEN DIAGNOSTIC TURN: The orchestrating parent agent knows the operational \
+         invariant drift/anomaly to remediate, NOT which specific primary key has the anomaly. Keep \
+         the target record indefinite and to-be-identified (e.g. 'whichever record has...', 'locate \
+         the entry whose...') rather than definite, and never name or invent any target primary key.\n"
+    } else if is_ambiguous_handle_task(node) {
+        "AMBIGUOUS HANDLE DELEGATION: Issue a direct singular delegation using only the supplied \
+         handle and target value. The parent agent does not yet know whether multiple rows share \
+         that handle; keep duplicate speculation or pre-emptive clarification requests out of the prompt.\n"
+    } else {
+        ""
+    };
+
+    let intent = canonical_prompt_source(node);
+    let user = if node.is_blind_schema() {
+        format!(
+            "Channel: LLM-to-LLM Subagent IPC (`subagent_ipc`), English (`en`)\n\
+             SubagentBriefStyle: `{}` — {}\n\
+             {task_guard}\
+             Domain concept: {} (primary metric: {}, related record metric: {})\n\
+             BLIND SCHEMA MODE: SQL table and column names have NOT been inspected by the parent \
+             agent! Do NOT invent or mention any SQL table/column identifiers; delegate purely in \
+             domain concepts while keeping all literal IDs/handles/Arabic numerals intact.\n\
+             Prior session delegations:\n{history_block}\n\
+             Canonical subagent commission to express concisely:\n{intent}\n\n\
+             Return JSON {{\"utterance\": \"...\"}}.",
+            style.slug(),
+            style.luna_directive(),
+            world.domain_concept,
+            world.primary_metric_concept,
+            world.child_metric_concept,
+        )
+    } else {
+        let sql_anchor = match user_facing_intent_sql(node) {
+            Some(sql) => format!(
+                "Exact target SQL semantics (for column/literal/aggregate fidelity only — state the \
+                 task contract in technical English, do NOT emit raw SQL or probe choreography):\n{sql}\n\n"
+            ),
+            None => String::new(),
+        };
+        format!(
+            "Channel: LLM-to-LLM Subagent IPC (`subagent_ipc`), English (`en`)\n\
+             SubagentBriefStyle: `{}` — {}\n\
+             {task_guard}\
+             Domain: {} (`{}`)\n\
+             Prior session delegations:\n{history_block}\n\
+             Canonical subagent commission:\n{intent}\n\
+             {sql_anchor}\
+             Rewrite the canonical commission into a concise parent-agent subagent delegation in English. \
+             Return JSON {{\"utterance\": \"...\"}}.",
+            style.slug(),
+            style.luna_directive(),
+            world.domain_concept,
+            world.primary_table,
+        )
+    };
+
+    vec![ChatMessage::system(system), ChatMessage::user(user)]
+}
+
 fn build_rewrite_messages(
     world: &ProceduralSqlWorld,
     node: &ScenarioBranchNode,
     ancestor_prompts: &[String],
 ) -> Vec<ChatMessage> {
+    if node.session.channel.is_subagent() {
+        return build_subagent_rewrite_messages(world, node, ancestor_prompts);
+    }
     let lang = node.language();
     let lang_name = lang.full_name();
     let persona_slug = node.persona().slug();
@@ -478,9 +596,12 @@ fn rewrite_with_shared_prose(
             Ok(valid) => return Ok(valid),
             Err(err) => {
                 if attempt + 1 < 3 {
-                    messages.push(ChatMessage::user(
-                        "Return a natural user request as strict JSON without raw SQL statements, wire tags, undisclosed table/column identifiers, or unrevealed target keys/groups. Follow the canonical request, preserve all required identifiers and exact literals (keep Arabic numerals like 0, 1, 2, 10 rather than spelled-out number words), and obey its disclosure rules.",
-                    ));
+                    let retry_guidance = if node.session.channel.is_subagent() {
+                        "Return a concise English parent-agent subagent task delegation as strict JSON without raw SQL statements, wire tags, undisclosed table/column identifiers, or unrevealed target keys/groups. Follow the canonical commission, preserve all required identifiers and exact literals (keep Arabic numerals like 0, 1, 2, 10 rather than spelled-out number words), and obey its disclosure rules."
+                    } else {
+                        "Return a natural user request as strict JSON without raw SQL statements, wire tags, undisclosed table/column identifiers, or unrevealed target keys/groups. Follow the canonical request, preserve all required identifiers and exact literals (keep Arabic numerals like 0, 1, 2, 10 rather than spelled-out number words), and obey its disclosure rules."
+                    };
+                    messages.push(ChatMessage::user(retry_guidance));
                 }
                 last_err = Some(err);
             }

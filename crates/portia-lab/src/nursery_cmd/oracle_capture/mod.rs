@@ -146,6 +146,7 @@ pub fn run_oracle_capture_harvest(
 ) -> Result<OracleCaptureHarvestReceipt> {
     let setup = prepare_harvest_geometry(worker, config)?;
     let (units, train_episodes_harvested, branch_nodes_harvested) = build_procedural_work_units(
+        config.channel,
         config.scale_band,
         config.episodes,
         config.seed,
@@ -228,6 +229,7 @@ pub(super) fn finalize_oracle_capture_harvest(
     );
     let assembled = assemble_oracle_obligations(
         &harvester,
+        config.channel,
         setup.resolved_layer,
         setup.base_intermediate_size,
         config.widened_slots,
@@ -333,6 +335,7 @@ pub(super) fn finalize_oracle_capture_harvest(
     Ok(OracleCaptureHarvestReceipt {
         trajectory_counts: harvester.trajectory_counts,
         status: OracleCaptureHarvestStatus::Ok,
+        channel: config.channel,
         model_family: setup.model_family.clone(),
         target_layer: setup.resolved_layer,
         base_intermediate_size: setup.base_intermediate_size,

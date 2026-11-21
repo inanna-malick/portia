@@ -2,5 +2,5 @@
 //! deterministic parity test submodule.
 
 mod e2e;
-mod fixture;
+pub(super) mod fixture;
 mod parallel_jobs;

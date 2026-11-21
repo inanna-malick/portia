@@ -188,6 +188,7 @@ where
         );
     }
     let (units, train_episodes_harvested, branch_nodes_harvested) = build_procedural_work_units(
+        config.channel,
         config.scale_band,
         config.episodes,
         config.seed,

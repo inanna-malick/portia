@@ -464,6 +464,7 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
         schema_trait,
         table_count: tree.world.spec.table_count,
         language: node.language(),
+        subagent_brief_style: node.subagent_brief_style,
         task_kind: node.task_kind.clone(),
         user_prompt: node.user_prompt.clone(),
         canonical_intent,

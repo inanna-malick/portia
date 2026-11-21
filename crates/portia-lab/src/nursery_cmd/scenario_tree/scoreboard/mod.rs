@@ -104,6 +104,7 @@ mod tests {
         let bank = NurseryScenarioBankJson {
             schema_version: NURSERY_SCENARIO_BANK_SCHEMA_V3.to_string(),
             partition: WorldPartition::HeldOutEval,
+            channel: portia_nursery::InteractionChannel::HumanColleague,
             seed,
             rewriter_model: None,
             trees: vec![tree.clone()],

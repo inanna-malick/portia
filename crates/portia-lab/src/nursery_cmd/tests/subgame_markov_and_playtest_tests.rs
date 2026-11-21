@@ -201,6 +201,7 @@ fn build_markov_custom_default_two_room_bank() -> (
     let tree = ScenarioBranchTree {
         episode_index: 0,
         tree_id: "eval_markov_custom_default".to_string(),
+        channel: portia_nursery::InteractionChannel::HumanColleague,
         act: NurseryAct::EarlyGame,
         schema_archetype: SchemaArchetype::CanonicalApp,
         branch_factor: 1,
@@ -211,6 +212,7 @@ fn build_markov_custom_default_two_room_bank() -> (
     let bank = NurseryScenarioBankJson {
         schema_version: NURSERY_SCENARIO_BANK_SCHEMA_V3.to_string(),
         partition: WorldPartition::HeldOutEval,
+        channel: portia_nursery::InteractionChannel::HumanColleague,
         seed: 0x51B6_A4E0,
         rewriter_model: None,
         trees: vec![tree],
@@ -335,7 +337,7 @@ fn a_binding_error_preserves_the_next_operator_revision() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path();
     init_playtest_session(path, PlaytestInitConfig {
-        bank_path: None, loaded_bank: Some(&bank), act_filter: None, seed: bank.seed,
+        bank_path: None, loaded_bank: Some(&bank), channel: bank.channel, act_filter: None, seed: bank.seed,
         only_episode: Some(0), only_node: Some(0), blind_schema: false, self_check: true,
         rewriter: None, luna_concurrency: 1,
     }).unwrap();
@@ -371,6 +373,7 @@ fn playtest_and_node_runner_cleared_parent_with_custom_default_does_not_poison_c
         PlaytestInitConfig {
             bank_path: None,
             loaded_bank: Some(&bank),
+            channel: bank.channel,
             act_filter: None,
             seed: bank.seed,
             only_episode: Some(0),
@@ -537,6 +540,7 @@ fn playtest_mid_room_ask_clarified_write_and_result_rehydrates_cleanly() {
         PlaytestInitConfig {
             bank_path: None,
             loaded_bank: Some(&bank),
+            channel: bank.channel,
             act_filter: None,
             seed: bank.seed,
             only_episode: Some(0),
@@ -881,6 +885,7 @@ fn archive_after_parent_listing_uses_the_persisted_active_key_witness() {
     let mut tree = ScenarioBranchTree {
         episode_index: 0,
         tree_id: "eval_archive_witness".to_string(),
+        channel: portia_nursery::InteractionChannel::HumanColleague,
         act: cal_tree.act,
         schema_archetype: cal_tree.schema_archetype,
         branch_factor: 1,
@@ -933,6 +938,7 @@ fn archive_after_parent_listing_uses_the_persisted_active_key_witness() {
     let bank = NurseryScenarioBankJson {
         schema_version: NURSERY_SCENARIO_BANK_SCHEMA_V3.into(),
         partition: WorldPartition::HeldOutEval,
+        channel: portia_nursery::InteractionChannel::HumanColleague,
         seed,
         rewriter_model: None,
         trees: vec![tree],
@@ -948,6 +954,7 @@ fn archive_after_parent_listing_uses_the_persisted_active_key_witness() {
         PlaytestInitConfig {
             bank_path: None,
             loaded_bank: Some(&bank),
+            channel: bank.channel,
             act_filter: None,
             seed,
             only_episode: Some(0),

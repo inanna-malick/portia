@@ -80,6 +80,7 @@ impl ClientVisibleSession {
         )?;
 
         Ok(Self {
+            channel: node.session.channel,
             your_persona: node.session.actor.persona,
             your_language: node.language(),
             active_context_cards,

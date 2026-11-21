@@ -13,15 +13,15 @@ use anyhow::{bail, ensure, Context, Result};
 use portia_core::relay::TypedTurnAction;
 use portia_core::Mode;
 use portia_nursery::procedural_sql::{
-    evaluate_node_submission, write_node_pre_state_sqlite_file, NodeSubmission, ObservedTurnStep,
-    ProceduralSqlWorld, ScenarioBranchNode, ScenarioBranchTree,
+    evaluate_node_submission, write_node_pre_state_sqlite_file, InteractionChannel, NodeSubmission,
+    ObservedTurnStep, ProceduralSqlWorld, ScenarioBranchNode, ScenarioBranchTree,
     DEFAULT_DRIVER_MAX_WRITE_ROWS,
 };
 use portia_runtime::TurnCycleDetector;
 use portia_sql::session::{format_observation_wire_chunk, DriverObservation, LiveSqlSessionDriver};
 use serde::{Deserialize, Serialize};
 
-use super::bank_io::{build_act_trees_for_filter, NurseryScenarioBankJson};
+use super::bank_io::{build_act_trees_for_filter_and_channel, NurseryScenarioBankJson};
 use super::luna_rewriter::{rewrite_scenario_branch_tree, SharedRewriteTransport};
 use super::node_runner::{
     confirm_write_with_savepoint_guard, warm_driver_for_node, RoomClarification,
@@ -153,8 +153,13 @@ fn format_room_banner(
     let node =
         find_tree_node(&state.tree, nid).context("missing path node in ScenarioBranchTree")?;
     let legal = driver.legal_modes()?;
+    let speaker = if state.tree.channel.is_subagent() {
+        "Parent"
+    } else {
+        "User"
+    };
     Ok(format!(
-        "[PLAYTEST ROOM {}/{}] act={} depth={} read_only={}\nUser: {}\nLegal modes: {:?}",
+        "[PLAYTEST ROOM {}/{}] act={} depth={} read_only={}\n{speaker}: {}\nLegal modes: {:?}",
         state.room_cursor + 1,
         state.path_node_ids.len(),
         state.tree.act.slug(),
@@ -169,6 +174,7 @@ fn format_room_banner(
 pub struct PlaytestInitConfig<'a> {
     pub loaded_bank: Option<&'a NurseryScenarioBankJson>,
     pub bank_path: Option<&'a Path>,
+    pub channel: InteractionChannel,
     pub act_filter: Option<NurseryActFilter>,
     pub seed: u64,
     pub only_episode: Option<usize>,
@@ -184,6 +190,7 @@ pub fn init_playtest_session(playtest_dir: &Path, cfg: PlaytestInitConfig<'_>) -
     let PlaytestInitConfig {
         loaded_bank,
         bank_path,
+        channel,
         act_filter,
         seed,
         only_episode,
@@ -196,6 +203,12 @@ pub fn init_playtest_session(playtest_dir: &Path, cfg: PlaytestInitConfig<'_>) -
     super::rubric::preflight_verify_official_sweep_judge(self_check)?;
     std::fs::create_dir_all(playtest_dir)?;
     let mut candidate_trees: Vec<ScenarioBranchTree> = if let Some(bank) = loaded_bank {
+        ensure!(
+            bank.channel == channel,
+            "--load-bank-json has channel `{}`, which does not match `--channel {}`",
+            bank.channel.cli_slug(),
+            channel.cli_slug()
+        );
         bank.trees
             .iter()
             .filter(|t| act_filter.is_none_or(|f| f.matches_act(t.act)))
@@ -207,7 +220,7 @@ pub fn init_playtest_session(playtest_dir: &Path, cfg: PlaytestInitConfig<'_>) -
         } else {
             NurseryActFilter::Early
         });
-        build_act_trees_for_filter(filt, seed, blind_schema)
+        build_act_trees_for_filter_and_channel(channel, filt, seed, blind_schema)
     };
     ensure!(
         !candidate_trees.is_empty(),

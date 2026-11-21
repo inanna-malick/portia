@@ -1966,6 +1966,7 @@ fn skipped_ask_taxonomy_blind_leak_guards_and_client_visible_session_capture() {
             actor_traits: Vec::new(),
         },
         access_mode: SessionAccessMode::ReadOnly,
+        ..Default::default()
     };
     let blind_plan = synthesize_node_plan(
         &world,
@@ -2265,6 +2266,7 @@ fn pass3_rubric_and_candidate_cluster_hardening_invariants() {
             actor_traits: Vec::new(),
         },
         access_mode: SessionAccessMode::ReadWrite,
+        ..Default::default()
     };
     let archive_node = make_test_node(
         &audit_world,
