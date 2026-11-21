@@ -180,6 +180,9 @@ pub(super) fn finalize_node_contract(
         };
         return plan;
     }
+    if let Some(style) = plan.subagent_brief_style {
+        plan.user_prompt = style.render_brief(&plan.user_prompt, cardinality);
+    }
 
     let prompt = &plan.user_prompt;
     let lower_prompt = prompt.to_lowercase();

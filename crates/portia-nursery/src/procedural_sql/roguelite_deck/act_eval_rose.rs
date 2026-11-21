@@ -470,7 +470,7 @@ pub(super) fn arb_rose_from_blueprint(
         ))
         .into_iter()
         .filter(|task| task.is_eligible_in(act))
-        .filter(|task| depth == 0 || !task.is_chitchat())
+        .filter(|task| (depth == 0 && !session.channel.is_subagent()) || !task.is_chitchat())
         .filter(|task| {
             !session.actor.schema_visibility.is_blind()
                 || !matches!(task, BranchTaskKind::SqlErrorSelfRepair(_))

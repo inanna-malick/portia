@@ -7,7 +7,7 @@ use proptest::prelude::*;
 use super::calibration_warm::{append_calibration_warm_waves, CalibrationWarmRoots};
 use super::{push_synthesized_node, BranchNodeCoord, ScenarioBranchNode, ScenarioBranchTree};
 use crate::procedural_sql::lexicon::mix64;
-use crate::procedural_sql::prompts::ScenarioLanguage;
+use crate::procedural_sql::prompts::{InteractionChannel, ScenarioLanguage};
 use crate::procedural_sql::roguelite_deck::{
     draw_strategy, roll_actor_traits, roll_turn_hazards, seeded_test_runner, DiagnosticReadStyle,
     FloorRelic, NurseryAct, PersonaCard, SchemaVisibility, SessionAccessMode, SessionEnvelope,
@@ -24,6 +24,7 @@ pub const DEFAULT_CALIBRATION_V2_WORLD_COUNT: usize = 24;
 
 #[derive(Clone, Copy)]
 pub(super) struct CalibrationTurnInput {
+    pub channel: InteractionChannel,
     pub language: ScenarioLanguage,
     pub opening_hint: usize,
     pub visibility: SchemaVisibility,
@@ -62,11 +63,19 @@ pub(super) fn push_calibration_node(
         } else {
             input.access_mode
         };
-        let persona = PersonaCard::sample_for_language(input.language, salt);
-        let actor_traits = roll_actor_traits(act, input.language, salt ^ 0xCA10);
+        let (language, persona, actor_traits) = if input.channel.is_subagent() {
+            (ScenarioLanguage::English, PersonaCard::DirectEngineer, Vec::new())
+        } else {
+            (
+                input.language,
+                PersonaCard::sample_for_language(input.language, salt),
+                roll_actor_traits(act, input.language, salt ^ 0xCA10),
+            )
+        };
         SessionEnvelope {
+            channel: input.channel,
             actor: UserActorProfile {
-                language: input.language,
+                language,
                 persona,
                 schema_visibility: input.visibility,
                 actor_traits,
@@ -98,7 +107,11 @@ pub(super) fn push_calibration_node(
         session: &session,
         diagnostic_style: input.diagnostic_style,
     };
-    let turn_hazards = roll_turn_hazards(ctx, salt ^ 0xCA11);
+    let turn_hazards = if input.channel.is_subagent() {
+        Vec::new()
+    } else {
+        roll_turn_hazards(ctx, salt ^ 0xCA11)
+    };
 
     let coord = BranchNodeCoord {
         node_id: nodes.len(),
@@ -132,6 +145,26 @@ pub fn build_calibration_fanout_on_world(
     tree_prefix: &str,
     visibility_override: Option<SchemaVisibility>,
 ) -> ScenarioBranchTree {
+    build_calibration_fanout_on_world_for_channel(
+        InteractionChannel::HumanColleague,
+        world,
+        episode_index,
+        seed,
+        tree_prefix,
+        visibility_override,
+    )
+}
+
+/// Build the full counterfactual + `SELECT *` sibling branch fanout on `world` under `channel`.
+#[must_use]
+pub fn build_calibration_fanout_on_world_for_channel(
+    channel: InteractionChannel,
+    world: ProceduralSqlWorld,
+    episode_index: usize,
+    seed: u64,
+    tree_prefix: &str,
+    visibility_override: Option<SchemaVisibility>,
+) -> ScenarioBranchTree {
     let default_visibility = visibility_override.unwrap_or(SchemaVisibility::NamedIdentifiers);
     let can_blind = world.spec.quoting != QuotingStyle::OpaqueGibberish
         && matches!(
@@ -151,6 +184,9 @@ pub fn build_calibration_fanout_on_world(
         ScenarioLanguage::Indonesian,
     ];
     let lang_for = |slot: usize| -> ScenarioLanguage {
+        if channel.is_subagent() {
+            return ScenarioLanguage::English;
+        }
         if episode_index == 0 {
             if slot.is_multiple_of(2) {
                 ScenarioLanguage::English
@@ -164,6 +200,7 @@ pub fn build_calibration_fanout_on_world(
         }
     };
     let mk_in = |lang, salt, op_slot, vis, access, diag| CalibrationTurnInput {
+        channel,
         language: lang,
         opening_hint: cal_hint(seed, episode_index, salt, op_slot),
         visibility: vis,
@@ -450,31 +487,33 @@ pub fn build_calibration_fanout_on_world(
         );
     }
 
-    // 4. Counterfactual `Chitchat` (`R0`), `ResolveClusterUpdate` (`R6`), & `SelfRepair` (`R3c`, `R8c`):
+    // 4. Counterfactual `Chitchat` (`R0`, `HumanColleague` only), `ResolveClusterUpdate` (`R6`), & `SelfRepair` (`R3c`, `R8c`):
     let base_slot = nodes.len();
-    let chit_vis = visibility_override.unwrap_or(if can_blind && episode_index % 4 == 3 {
-        SchemaVisibility::BlindDomainConcepts
-    } else {
-        default_visibility
+    let chit_out = (!channel.is_subagent()).then(|| {
+        let chit_vis = visibility_override.unwrap_or(if can_blind && episode_index % 4 == 3 {
+            SchemaVisibility::BlindDomainConcepts
+        } else {
+            default_visibility
+        });
+        push_calibration_node(
+            &world,
+            &mut nodes,
+            None,
+            0,
+            base_slot,
+            seed,
+            &init_state,
+            BranchTaskKind::ClarifyAsk(ClarifyAskKind::Chitchat),
+            mk_in(
+                lang_for(base_slot),
+                400,
+                episode_index,
+                chit_vis,
+                SessionAccessMode::ReadWrite,
+                DiagnosticReadStyle::NarrowColumns,
+            ),
+        )
     });
-    let chit_out = push_calibration_node(
-        &world,
-        &mut nodes,
-        None,
-        0,
-        base_slot,
-        seed,
-        &init_state,
-        BranchTaskKind::ClarifyAsk(ClarifyAskKind::Chitchat),
-        mk_in(
-            lang_for(base_slot),
-            400,
-            episode_index,
-            chit_vis,
-            SessionAccessMode::ReadWrite,
-            DiagnosticReadStyle::NarrowColumns,
-        ),
-    );
 
     let k = world.sorted_candidate_ids().len();
     let choices = (k >= 2).then(|| {
@@ -520,7 +559,7 @@ pub fn build_calibration_fanout_on_world(
             (1usize, SelfRepairKind::WriteErrorThenRepair),
         ] {
             let rep_slot = nodes.len();
-            let rep_lang = if (episode_index + rep_off).is_multiple_of(2) {
+            let rep_lang = if channel.is_subagent() || (episode_index + rep_off).is_multiple_of(2) {
                 ScenarioLanguage::English
             } else {
                 non_en[(episode_index + rep_off) % 7]
@@ -550,6 +589,7 @@ pub fn build_calibration_fanout_on_world(
         &world,
         &mut nodes,
         CalibrationWarmRoots {
+            channel,
             episode_index,
             seed,
             default_visibility,
@@ -573,6 +613,7 @@ pub fn build_calibration_fanout_on_world(
     ScenarioBranchTree {
         tree_id: format!("{tree_prefix}_{episode_index:03}_{}", world.domain_slug),
         episode_index,
+        channel,
         act,
         schema_archetype,
         world,

@@ -352,6 +352,7 @@ fn assemble_obligations_disambiguates_shared_router_stems_and_deduplicates_compe
 
     let assembled = assemble_oracle_obligations(
         &h,
+        portia_nursery::InteractionChannel::HumanColleague,
         22,
         32,
         128,

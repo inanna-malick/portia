@@ -206,9 +206,15 @@ pub struct MentionedObservedRow {
     pub fields: BTreeMap<String, SqlScalar>,
 }
 
-/// Complete blind client-screen input handed to simulated human colleague `Luna` (`v4`).
+/// Complete blind client-screen input handed to simulated human colleague `Luna` (`v4`) or
+/// orchestrating parent agent (`SubagentIpc`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientVisibleSession {
+    #[serde(
+        default,
+        skip_serializing_if = "crate::partition::InteractionChannel::is_human_colleague"
+    )]
+    pub channel: crate::partition::InteractionChannel,
     pub your_persona: crate::procedural_sql::PersonaCard,
     pub your_language: crate::procedural_sql::ScenarioLanguage,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

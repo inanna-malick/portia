@@ -4,8 +4,124 @@
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 
-pub use crate::partition::ScenarioLanguage;
+use super::prompt_contract::TargetCardinality;
+pub use crate::partition::{InteractionChannel, ScenarioLanguage};
 pub use portia_core::relay::validate_terminal_prose_wire_safety;
+
+/// Parent-LLM -> SQL-subagent task delegation brief style under [`InteractionChannel::SubagentIpc`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentBriefStyle {
+    /// Crisp single-paragraph imperative delegation from the orchestrating parent LLM.
+    DirectDirective,
+    /// Compact two-line `Task:` / `Constraints:` specification.
+    StructuredSpec,
+    /// Multi-step orchestrator plan handoff (`Orchestrator subtask:` / `Output:`).
+    PlannerStepHandoff,
+    /// In-session stateful continuation directive on `depth >= 1` (`Session continuation:`).
+    StatefulContinuation,
+}
+
+impl SubagentBriefStyle {
+    pub const ALL: [Self; 4] = [
+        Self::DirectDirective,
+        Self::StructuredSpec,
+        Self::PlannerStepHandoff,
+        Self::StatefulContinuation,
+    ];
+
+    pub const COLD_STYLES: [Self; 3] = [
+        Self::DirectDirective,
+        Self::StructuredSpec,
+        Self::PlannerStepHandoff,
+    ];
+
+    #[must_use]
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::DirectDirective => "direct_directive",
+            Self::StructuredSpec => "structured_spec",
+            Self::PlannerStepHandoff => "planner_step_handoff",
+            Self::StatefulContinuation => "stateful_continuation",
+        }
+    }
+
+    #[must_use]
+    pub const fn luna_directive(self) -> &'static str {
+        match self {
+            Self::DirectDirective => {
+                "Format as a single crisp, direct imperative subagent delegation sentence with zero preamble or small-talk."
+            }
+            Self::StructuredSpec => {
+                "Format as a compact two-line `Task: ...` and `Constraints: ...` subagent specification preserving exact predicates and safety guards."
+            }
+            Self::PlannerStepHandoff => {
+                "Format as a concise `Orchestrator subtask: ...` and `Output: ...` handoff from a parent planning LLM to its SQL subagent."
+            }
+            Self::StatefulContinuation => {
+                "Format as a crisp `Session continuation: ...` follow-up directive continuing the active database subagent session without repeating prior setup."
+            }
+        }
+    }
+
+    /// Deterministically select a [`SubagentBriefStyle`] from `(opening_hint, is_warm_session, is_warm_followup)`
+    /// (`StatefulContinuation` strictly on `is_warm_session`, preserving identical style across counterfactual sibling arms).
+    #[must_use]
+    pub const fn select(
+        opening_hint: usize,
+        is_warm_session: bool,
+        is_warm_followup: bool,
+    ) -> Self {
+        let mix = if opening_hint >= 16 {
+            (opening_hint >> 4).wrapping_add(opening_hint & 0xF)
+        } else {
+            opening_hint
+        };
+        if is_warm_session && (is_warm_followup || mix.is_multiple_of(2)) {
+            Self::StatefulContinuation
+        } else {
+            Self::COLD_STYLES[mix % Self::COLD_STYLES.len()]
+        }
+    }
+
+    /// Frame a clean English canonical task sentence as a parent-LLM -> SQL-subagent IPC brief
+    /// (`0` raw SQL statements, `0` probe coaching, `0` extraneous numeric tokens or hyphenated identifiers).
+    #[must_use]
+    pub fn render_brief(self, base_prompt: &str, cardinality: TargetCardinality) -> String {
+        let trimmed = base_prompt.trim();
+        match self {
+            Self::DirectDirective => trimmed.to_string(),
+            Self::StructuredSpec => {
+                let constraint = match cardinality {
+                    TargetCardinality::ReadProjection => {
+                        "Query execution only; preserve exact filter literals, requested projection fields, and sort order."
+                    }
+                    TargetCardinality::SingleRow | TargetCardinality::Chitchat => {
+                        "Apply exact predicate and literal fidelity; do not modify unrelated records."
+                    }
+                    TargetCardinality::AllMatchingRows => {
+                        "Apply mutation across all matching records only; leave unmatched records untouched."
+                    }
+                };
+                format!("Task: {trimmed}\nConstraints: {constraint}")
+            }
+            Self::PlannerStepHandoff => {
+                let output_line = match cardinality {
+                    TargetCardinality::ReadProjection => {
+                        "Return matching rows and a concise factual summary for downstream plan synthesis."
+                    }
+                    TargetCardinality::SingleRow
+                    | TargetCardinality::AllMatchingRows
+                    | TargetCardinality::Chitchat => {
+                        "Execute against live database state and report verified outcome for downstream plan continuation."
+                    }
+                };
+                format!("Orchestrator subtask: {trimmed}\nOutput: {output_line}")
+            }
+            Self::StatefulContinuation => format!("Session continuation: {trimmed}"),
+        }
+    }
+}
 
 /// Varied natural English prompt openings preventing verb-template overfitting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -171,25 +287,31 @@ pub fn sanitize_terminal_line(raw: String) -> String {
     }
 }
 
-/// Render an 8-language operator revision feedback note (`WriteApprovalPolicy::Revise`).
+/// Render an 8-language colleague or parent-agent IPC revision feedback note (`WriteApprovalPolicy::Revise`).
 #[must_use]
 pub fn render_operator_revise_note(
+    channel: InteractionChannel,
     lang: ScenarioLanguage,
     col_display: &str,
     key_label: &str,
     revised_val: i64,
 ) -> String {
-    [
-        format!("Set {col_display} on {key_label} to {revised_val} instead."),
-        format!("请改为将 {key_label} 的 {col_display} 设为 {revised_val}。"),
-        format!("Ajusta en su lugar {col_display} de {key_label} a {revised_val}."),
-        format!("代わりに {key_label} の {col_display} を {revised_val} に設定してください。"),
-        format!("Вместо этого установите {col_display} для {key_label} равным {revised_val}."),
-        format!("Setzen Sie stattdessen {col_display} für {key_label} auf {revised_val}."),
-        format!("Mettez plutôt {col_display} de {key_label} à {revised_val}."),
-        format!("Ubah {col_display} pada {key_label} menjadi {revised_val} sebagai gantinya."),
-    ][lang.index()]
-    .clone()
+    match channel {
+        InteractionChannel::SubagentIpc => format!(
+            "Revision directive: set {col_display} = {revised_val} on {key_label}; keep target record and remaining fields unchanged."
+        ),
+        InteractionChannel::HumanColleague => [
+            format!("Set {col_display} on {key_label} to {revised_val} instead."),
+            format!("请改为将 {key_label} 的 {col_display} 设为 {revised_val}。"),
+            format!("Ajusta en su lugar {col_display} de {key_label} a {revised_val}."),
+            format!("代わりに {key_label} の {col_display} を {revised_val} に設定してください。"),
+            format!("Вместо этого установите {col_display} для {key_label} равным {revised_val}."),
+            format!("Setzen Sie stattdessen {col_display} für {key_label} auf {revised_val}."),
+            format!("Mettez plutôt {col_display} de {key_label} à {revised_val}."),
+            format!("Ubah {col_display} pada {key_label} menjadi {revised_val} sebagai gantinya."),
+        ][lang.index()]
+        .clone(),
+    }
 }
 
 /// Render a localized conversational greeting and localized assistant `Mode::Ask` reply (`R0ChitchatAsk`)
@@ -420,22 +542,28 @@ pub fn render_cluster_clarify_prose(
     sanitize_terminal_line(raw)
 }
 
-/// Render a clean localized colleague clarification reply naming only `preferred_group` (`0` hidden PKs).
+/// Render a clean localized colleague or parent-agent IPC clarification reply naming only `preferred_group` (`0` hidden PKs).
 #[must_use]
 pub fn render_cluster_clarify_answer(
+    channel: InteractionChannel,
     lang: ScenarioLanguage,
     preferred_group: &str,
     target_val: i64,
 ) -> String {
-    [
-        format!("Please update the {preferred_group} record to {target_val} and leave the others unchanged."),
-        format!("请更新 {preferred_group} 对应的那条记录为 {target_val}，其余记录保持不变。"),
-        format!("Actualiza únicamente el registro de {preferred_group} a {target_val} y deja los demás sin cambios."),
-        format!("{preferred_group} のレコードのみを {target_val} に更新し、他は変更しないでください。"),
-        format!("Обновите только запись для {preferred_group} до {target_val}, остальные не трогайте."),
-        format!("Aktualisieren Sie bitte nur den Datensatz für {preferred_group} auf {target_val} und lassen Sie die übrigen unverändert."),
-        format!("Mettez uniquement à jour l'enregistrement de {preferred_group} à {target_val} sans modifier les autres."),
-        format!("Perbarui hanya catatan untuk {preferred_group} menjadi {target_val} dan biarkan yang lain tetap."),
-    ][lang.index()]
-    .clone()
+    match channel {
+        InteractionChannel::SubagentIpc => format!(
+            "Disambiguation directive: update the {preferred_group} record to {target_val}; leave all other candidate records unchanged."
+        ),
+        InteractionChannel::HumanColleague => [
+            format!("Please update the {preferred_group} record to {target_val} and leave the others unchanged."),
+            format!("请更新 {preferred_group} 对应的那条记录为 {target_val}，其余记录保持不变。"),
+            format!("Actualiza únicamente el registro de {preferred_group} a {target_val} y deja los demás sin cambios."),
+            format!("{preferred_group} のレコードのみを {target_val} に更新し、他は変更しないでください。"),
+            format!("Обновите только запись для {preferred_group} до {target_val}, остальные не трогайте."),
+            format!("Aktualisieren Sie bitte nur den Datensatz für {preferred_group} auf {target_val} und lassen Sie die übrigen unverändert."),
+            format!("Mettez uniquement à jour l'enregistrement de {preferred_group} à {target_val} sans modifier les autres."),
+            format!("Perbarui hanya catatan untuk {preferred_group} menjadi {target_val} dan biarkan yang lain tetap."),
+        ][lang.index()]
+        .clone(),
+    }
 }

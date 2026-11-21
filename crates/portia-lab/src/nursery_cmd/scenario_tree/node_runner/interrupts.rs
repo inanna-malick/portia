@@ -5,9 +5,10 @@
 use anyhow::{Context, Result};
 use portia_core::Mode;
 use portia_nursery::procedural_sql::{
-    execute_sqlite_statement, CandidateCluster, NodeOracleSpec, ProceduralSqlWorld, PromptContract,
-    PublicRoomEvidence, ScenarioBranchNode, ScenarioLanguage, ScenarioOutcomeStatus,
-    SqlLiteralToken, SqlPromptLexemeScanner, TypedDbSnapshot, WriteApprovalPolicy,
+    execute_sqlite_statement, CandidateCluster, InteractionChannel, NodeOracleSpec,
+    ProceduralSqlWorld, PromptContract, PublicRoomEvidence, ScenarioBranchNode, ScenarioLanguage,
+    ScenarioOutcomeStatus, SqlLiteralToken, SqlPromptLexemeScanner, TypedDbSnapshot,
+    WriteApprovalPolicy,
 };
 use portia_sql::session::{wire_visible_read_rows, DriverObservation, LiveSqlSessionDriver};
 
@@ -93,6 +94,43 @@ pub(super) fn render_colleague_interrupt_answer(
     }
 }
 
+pub(in crate::nursery_cmd) const fn premature_ask_nudge_for_channel(
+    channel: InteractionChannel,
+    lang: ScenarioLanguage,
+) -> &'static str {
+    match channel {
+        InteractionChannel::SubagentIpc => {
+            "Query the database to inspect matching records before requesting disambiguation."
+        }
+        InteractionChannel::HumanColleague => localized_premature_ask_nudge(lang),
+    }
+}
+
+pub(in crate::nursery_cmd) const fn fallback_clarify_answer_for_channel(
+    channel: InteractionChannel,
+    lang: ScenarioLanguage,
+) -> &'static str {
+    match channel {
+        InteractionChannel::SubagentIpc => {
+            "Proceed using the exact constraints in the task specification."
+        }
+        InteractionChannel::HumanColleague => localized_fallback_clarify_answer(lang),
+    }
+}
+
+pub(super) fn render_colleague_interrupt_answer_for_channel(
+    channel: InteractionChannel,
+    lang: ScenarioLanguage,
+    preferred_value: &str,
+) -> String {
+    match channel {
+        InteractionChannel::SubagentIpc => {
+            format!("Disambiguation directive: update only the record matching `{preferred_value}`.")
+        }
+        InteractionChannel::HumanColleague => render_colleague_interrupt_answer(lang, preferred_value),
+    }
+}
+
 /// Resolve the localized mid-room clarification answer for `node`, naming
 /// `colleague_interrupt.preferred_value` while allowing candidate distinguishers (which are only
 /// withheld from the initial Turn-0 user prompt) and rejecting hidden primary-key leaks.
@@ -133,11 +171,15 @@ pub(in crate::nursery_cmd) fn expected_colleague_clarify_answer(node: &ScenarioB
                 return existing.clone();
             }
         }
-        return render_colleague_interrupt_answer(node.language(), &interrupt.preferred_value);
+        return render_colleague_interrupt_answer_for_channel(
+            node.session.channel,
+            node.language(),
+            &interrupt.preferred_value,
+        );
     }
-    node.ask_reply
-        .clone()
-        .unwrap_or_else(|| localized_fallback_clarify_answer(node.language()).to_owned())
+    node.ask_reply.clone().unwrap_or_else(|| {
+        fallback_clarify_answer_for_channel(node.session.channel, node.language()).to_owned()
+    })
 }
 
 fn proposed_write_targets_expected_table_and_rows(
@@ -381,7 +423,8 @@ impl RoomClarification {
             ) => true,
         };
         if !ready {
-            return ClarifyDecision::NudgePrematureAsk(localized_premature_ask_nudge(
+            return ClarifyDecision::NudgePrematureAsk(premature_ask_nudge_for_channel(
+                node.session.channel,
                 node.language(),
             ));
         }

@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use super::acts::{NurseryAct, XHardFlavor};
 use super::turn_hazards::TurnHazardCard;
 use super::{draw_strategy, seeded_test_runner};
+pub use crate::partition::InteractionChannel;
 use crate::partition::ScenarioLanguage;
 
 /// Whether the human user knows raw SQL table/column identifiers in a conversation session.
@@ -464,6 +465,8 @@ pub struct UserActorProfile {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub struct SessionEnvelope {
+    #[serde(default)]
+    pub channel: InteractionChannel,
     pub actor: UserActorProfile,
     pub access_mode: SessionAccessMode,
 }

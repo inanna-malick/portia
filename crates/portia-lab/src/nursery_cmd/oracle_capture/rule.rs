@@ -6,7 +6,9 @@ use anyhow::{Context, Result};
 use portia_core::domain::BiasedScaleBand;
 use portia_core::Mode;
 use portia_core::EpistemicRuleTag;
-use portia_nursery::procedural_sql::{ScenarioBranchTree, DEFAULT_CALIBRATION_V2_WORLD_COUNT};
+use portia_nursery::procedural_sql::{
+    InteractionChannel, ScenarioBranchTree, DEFAULT_CALIBRATION_V2_WORLD_COUNT,
+};
 use portia_runtime::CaptureBoundary;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -46,6 +48,8 @@ pub struct OracleCaptureHarvestConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint_dir: Option<PathBuf>,
     pub episodes: usize,
+    #[serde(default)]
+    pub channel: InteractionChannel,
     #[serde(default = "default_oracle_capture_seed")]
     pub seed: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -71,6 +75,7 @@ impl Default for OracleCaptureHarvestConfig {
             model_family: "Qwen/Qwen3.5-0.8B-Base".to_string(),
             checkpoint_dir: None,
             episodes: DEFAULT_CALIBRATION_V2_WORLD_COUNT,
+            channel: InteractionChannel::HumanColleague,
             seed: DEFAULT_ORACLE_CAPTURE_SEED,
             scale_band: None,
             blind_schema: false,
@@ -104,6 +109,8 @@ impl OracleCaptureHarvestStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OracleCaptureHarvestReceipt {
     pub status: OracleCaptureHarvestStatus,
+    #[serde(default)]
+    pub channel: InteractionChannel,
     pub model_family: String,
     pub target_layer: usize,
     pub base_intermediate_size: usize,

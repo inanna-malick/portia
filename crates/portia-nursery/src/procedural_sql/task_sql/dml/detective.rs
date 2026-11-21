@@ -67,7 +67,7 @@ pub(super) fn build_reconcile_drifted_parent_from_child(
     let initial_write_sql = build_upd(counted);
     let revised_write_sql = (rev_delta != 0).then(|| {
         let k_ref = nouns.key_ref(world, key, ctx);
-        let note = render_operator_revise_note(lang, &nouns.metric, &k_ref, final_val);
+        let note = render_operator_revise_note(ctx.channel(), lang, &nouns.metric, &k_ref, final_val);
         (build_upd(final_val), note)
     });
     let verify_sql = format!("SELECT {pk_proj}, {metric_c} FROM {pt} WHERE {where_target};");

@@ -22,7 +22,7 @@ use crate::procedural_sql::roguelite_deck::archetypes::{
     stratified_archetype_schedule, SchemaArchetype,
 };
 use crate::procedural_sql::roguelite_deck::modifiers::{
-    ActorChannelCard, SchemaVisibility, SessionAccessMode,
+    ActorChannelCard, InteractionChannel, SchemaVisibility, SessionAccessMode,
 };
 use crate::procedural_sql::roguelite_deck::{draw_strategy, seeded_test_runner};
 use crate::procedural_sql::schema::{
@@ -377,6 +377,7 @@ fn assign_stratified_actor_traits(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_act_eval_suite_impl(
+    channel: InteractionChannel,
     act: NurseryAct,
     target_nodes: usize,
     episode_base: usize,
@@ -472,6 +473,7 @@ pub(crate) fn build_act_eval_suite_impl(
         .map(|_| {
             vec![
                 SessionSlotOverride {
+                    channel,
                     access_mode: Some(SessionAccessMode::ReadWrite),
                     visibility: Some(visibility.unwrap_or(SchemaVisibility::NamedIdentifiers)),
                     ..SessionSlotOverride::default()
@@ -480,30 +482,41 @@ pub(crate) fn build_act_eval_suite_impl(
             ]
         })
         .collect();
-    assign_stratified_languages(
-        act,
-        &mut floor_overrides,
-        full_worlds,
-        paired_floor,
-        domain_perm_seed,
-        seed,
-    );
-    assign_stratified_actor_traits(act, &mut floor_overrides, seed, act_salt);
+    if channel.is_subagent() {
+        for slots in &mut floor_overrides {
+            for ov in slots {
+                ov.language = Some(ScenarioLanguage::English);
+                ov.actor_traits = Some(Vec::new());
+            }
+        }
+    } else {
+        assign_stratified_languages(
+            act,
+            &mut floor_overrides,
+            full_worlds,
+            paired_floor,
+            domain_perm_seed,
+            seed,
+        );
+        assign_stratified_actor_traits(act, &mut floor_overrides, seed, act_salt);
+    }
 
     // Stratified `SessionAccessMode::ReadOnly` on secondary `slot 1` (`0` interference w/ Session 0 anchors):
     match act {
         NurseryAct::EarlyGame => {
-            // Guarantee `>= 2` depth-0 `Chitchat` greeting leaves across `EarlyGame` on every seed:
-            let mut leaf_worlds: Vec<usize> = (0..full_worlds)
-                .filter(|&w| floor_overrides[w].len() >= 2)
-                .collect();
-            leaf_worlds = draw_strategy(
-                &mut seeded_test_runner(mix64(seed, 0xC817_C8A7 ^ act_salt)),
-                Just(leaf_worlds).prop_shuffle(),
-            );
-            for &w in leaf_worlds.iter().take(2.min(leaf_worlds.len())) {
-                floor_overrides[w][1].secondary_task_anchor =
-                    Some(BranchTaskKind::ClarifyAsk(ClarifyAskKind::Chitchat));
+            if !channel.is_subagent() {
+                // Guarantee `>= 2` depth-0 `Chitchat` greeting leaves across `EarlyGame` on every seed:
+                let mut leaf_worlds: Vec<usize> = (0..full_worlds)
+                    .filter(|&w| floor_overrides[w].len() >= 2)
+                    .collect();
+                leaf_worlds = draw_strategy(
+                    &mut seeded_test_runner(mix64(seed, 0xC817_C8A7 ^ act_salt)),
+                    Just(leaf_worlds).prop_shuffle(),
+                );
+                for &w in leaf_worlds.iter().take(2.min(leaf_worlds.len())) {
+                    floor_overrides[w][1].secondary_task_anchor =
+                        Some(BranchTaskKind::ClarifyAsk(ClarifyAskKind::Chitchat));
+                }
             }
         }
         NurseryAct::MainGame => {

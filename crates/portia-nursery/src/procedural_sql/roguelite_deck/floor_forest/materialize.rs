@@ -167,9 +167,14 @@ pub(crate) fn materialize_session_forest_on_world(
     }
 
     let max_depth = nodes.iter().map(|n| n.coord.depth + 1).max().unwrap_or(1);
+    let channel = sessions
+        .first()
+        .map(|s| s.session.channel)
+        .unwrap_or_default();
     ScenarioBranchTree {
         tree_id: format!("{tree_prefix}_{episode_index:03}_{}", world.domain_slug),
         episode_index,
+        channel,
         act,
         schema_archetype,
         world,

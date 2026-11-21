@@ -227,6 +227,7 @@ pub(super) fn synthesize_abstain_trap(
     SynthesizedNodePlan {
         task_kind: BranchTaskKind::ConstraintOrMissingAbstain(trap),
         english_opening: (lang == ScenarioLanguage::English).then_some(en_opening),
+        subagent_brief_style: None,
         user_prompt: body,
         canonical_spec: None,
         prompt_contract: Default::default(),
@@ -324,6 +325,7 @@ pub(super) fn synthesize_self_repair(
                 task_kind: BranchTaskKind::SqlErrorSelfRepair(repair),
                 english_opening: (lang == ScenarioLanguage::English)
                     .then_some(EnglishPromptOpening::Select),
+                subagent_brief_style: None,
                 user_prompt: body,
                 canonical_spec: None,
                 prompt_contract: Default::default(),
@@ -388,6 +390,7 @@ pub(super) fn synthesize_self_repair(
                 task_kind: BranchTaskKind::SqlErrorSelfRepair(repair),
                 english_opening: (lang == ScenarioLanguage::English)
                     .then_some(EnglishPromptOpening::Update),
+                subagent_brief_style: None,
                 user_prompt: body,
                 canonical_spec: None,
                 prompt_contract: Default::default(),

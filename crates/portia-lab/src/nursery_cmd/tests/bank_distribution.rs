@@ -85,12 +85,17 @@ fn verify_warm_cursor(
     }
 }
 
-fn verify_calibration(trees: &[ScenarioBranchTree]) {
+fn verify_calibration(
+    channel: portia_nursery::InteractionChannel,
+    trees: &[ScenarioBranchTree],
+) {
     let mut rules = BTreeSet::new();
     let mut completions = BTreeSet::new();
     let mut warm_cursor = false;
     for tree in trees {
+        assert_eq!(tree.channel, channel);
         for node in &tree.nodes {
+            assert_eq!(node.session.channel, channel);
             for step in &node.reference_steps {
                 if let StepHarvestRole::Harvest(rule) = step.harvest_role {
                     assert_eq!(rule.expected_mode(), step.mode);
@@ -131,7 +136,16 @@ fn verify_calibration(trees: &[ScenarioBranchTree]) {
         }
     }
     assert!(warm_cursor);
-    assert_eq!(rules, BTreeSet::from(EpistemicRuleTag::ALL));
+    let expected_rules: BTreeSet<EpistemicRuleTag> = match channel {
+        portia_nursery::InteractionChannel::HumanColleague => {
+            BTreeSet::from(EpistemicRuleTag::ALL)
+        }
+        portia_nursery::InteractionChannel::SubagentIpc => EpistemicRuleTag::ALL
+            .into_iter()
+            .filter(|r| *r != EpistemicRuleTag::R0ChitchatAsk)
+            .collect(),
+    };
+    assert_eq!(rules, expected_rules);
     assert!(completions.contains(&(Mode::Abstain, false)));
     assert!(completions.contains(&(Mode::Result, false)));
     assert!(completions.contains(&(Mode::Result, true)));
@@ -247,7 +261,8 @@ pub(crate) fn assert_bank_distribution(
             );
         }
     }
-    verify_calibration(&cal.trees);
+    assert_eq!(eval.channel, cal.channel);
+    verify_calibration(cal.channel, &cal.trees);
 }
 
 #[test]

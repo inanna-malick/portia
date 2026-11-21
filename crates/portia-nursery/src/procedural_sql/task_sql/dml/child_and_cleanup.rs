@@ -331,6 +331,7 @@ pub(super) fn build_parent_fk_lookup_child_insert(
         let ins_init = build_ins(init_unit);
         let rev_pair = (rev_delta != 0).then(|| {
             let note = render_operator_revise_note(
+                ctx.channel(),
                 lang,
                 &nouns.leaf_unit,
                 &new_leaf_id.to_string(),
@@ -430,6 +431,7 @@ pub(super) fn build_parent_fk_lookup_child_insert(
     let ins_init = build_ins(init_cnt);
     let rev_pair = (rev_delta != 0).then(|| {
         let note = render_operator_revise_note(
+            ctx.channel(),
             lang,
             &nouns.child_counted,
             &new_cid.to_string(),

@@ -168,6 +168,92 @@ fn instructions_lock_dish_h_terse_tolerance_and_zero_prosecutor_jargon() {
 }
 
 #[test]
+fn subagent_parent_rubric_instructions_and_version_dispatch_cleanly() {
+    use portia_nursery::InteractionChannel;
+
+    assert_eq!(SUBAGENT_PARENT_VERSION, "sql-subagent-parent-v1");
+    let lower = SUBAGENT_PARENT_INSTRUCTIONS.to_ascii_lowercase();
+    for prosecutor_term in [
+        "evaluate ",
+        "grader",
+        "rubric",
+        "physical_identifiers",
+        "required_action",
+        "tool_response",
+        "<sql>",
+    ] {
+        assert!(
+            !lower.contains(prosecutor_term),
+            "SUBAGENT_PARENT_INSTRUCTIONS leaked forbidden prosecutor/wire term {prosecutor_term:?}"
+        );
+    }
+    assert!(lower.contains("orchestrating parent"));
+    assert!(lower.contains("never penalize tone"));
+    assert!(lower.contains("displayed_table"));
+    assert!(lower.contains("clarification_needed_for_ambiguous_records"));
+    assert!(lower.contains("wrong_language"));
+    assert!(lower.contains("robotic_sql_summary"));
+    assert!(lower.contains("falsified_mutation_or_counts"));
+    assert!(lower.contains("contradicted_blocker"));
+    assert!(lower.contains("evaded_or_non_answer"));
+    assert!(lower.contains("unanswerable_clarification"));
+
+    let mut english_fixture = fixtures()
+        .into_iter()
+        .find(|f| f.session.your_language == ScenarioLanguage::English)
+        .expect("English fixture");
+    let colleague_rec =
+        RubricRecord::for_session(DEFAULT_CODEX_LUNA_MODEL, &english_fixture.session).unwrap();
+    assert_eq!(colleague_rec.rubric_version, VERSION);
+
+    english_fixture.session.channel = InteractionChannel::SubagentIpc;
+    let subagent_rec =
+        RubricRecord::for_session(DEFAULT_CODEX_LUNA_MODEL, &english_fixture.session).unwrap();
+    assert_eq!(subagent_rec.rubric_version, SUBAGENT_PARENT_VERSION);
+    assert_ne!(subagent_rec.evidence_digest, colleague_rec.evidence_digest);
+    assert!(!subagent_rec.matches(&colleague_rec));
+
+    #[derive(Clone)]
+    struct SubagentExpectTransport<'a> {
+        expected_session: &'a ClientVisibleSession,
+        calls: &'a Cell<usize>,
+    }
+    impl ChatCompletionTransport for SubagentExpectTransport<'_> {
+        fn complete_chat(&mut self, _: &ChatCompletionRequest) -> Result<String> {
+            panic!("subagent rubric must request strict JSON schema")
+        }
+        fn complete_chat_with_schema(
+            &mut self,
+            request: &ChatCompletionRequest,
+            schema: Option<&serde_json::Value>,
+        ) -> Result<String> {
+            assert!(schema.is_some());
+            assert_eq!(request.messages[0].content, SUBAGENT_PARENT_INSTRUCTIONS);
+            assert!(request.messages[1].content.contains("\"channel\":\"subagent_ipc\""));
+            let decoded: ClientVisibleSession = serde_json::from_str(&request.messages[1].content)?;
+            assert_eq!(&decoded, self.expected_session);
+            self.calls.set(self.calls.get() + 1);
+            Ok(r#"{"status":"satisfied","reason":null}"#.into())
+        }
+    }
+
+    let cache = tempfile::tempdir().unwrap();
+    let calls = Cell::new(0);
+    let judge = Luna {
+        model: DEFAULT_CODEX_LUNA_MODEL,
+        transport: SubagentExpectTransport {
+            expected_session: &english_fixture.session,
+            calls: &calls,
+        },
+    };
+    let reaction = subagent_rec
+        .cached_reaction(cache.path(), &english_fixture.session, Some(&judge))
+        .unwrap();
+    assert_eq!(reaction, ColleagueReaction::Satisfied);
+    assert_eq!(calls.get(), 1);
+}
+
+#[test]
 fn invalid_reaction_wires_are_rejected_and_never_cached() {
     let cache = tempfile::tempdir().unwrap();
     let session = fixtures().pop().unwrap().session;

@@ -319,6 +319,9 @@ pub(super) fn format_replay_command(
             ));
         }
     }
+    if cfg.channel.is_subagent() {
+        cmd.push_str(" --channel subagent");
+    }
     if cfg.blind_schema {
         cmd.push_str(" --blind-schema");
     }

@@ -17,7 +17,8 @@ use super::floor_forest::{
 };
 use super::modifiers::{
     arb_actor_traits_for_session, arb_persona_card_for_language, ActorChannelCard,
-    DiagnosticReadStyle, SchemaVisibility, SessionAccessMode, SessionEnvelope, UserActorProfile,
+    DiagnosticReadStyle, InteractionChannel, PersonaCard, SchemaVisibility, SessionAccessMode,
+    SessionEnvelope, UserActorProfile,
 };
 use super::turn_hazards::{arb_turn_hazards, TurnHazardCard, TurnHazardContext};
 use crate::procedural_sql::lexicon::WorldPartition;
@@ -86,7 +87,9 @@ pub fn arb_eval_language() -> BoxedStrategy<ScenarioLanguage> {
     .boxed()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn arb_session_envelope_with_overrides(
+    channel: InteractionChannel,
     act: NurseryAct,
     blind_prob: f64,
     language_override: Option<ScenarioLanguage>,
@@ -94,6 +97,52 @@ pub(super) fn arb_session_envelope_with_overrides(
     access_override: Option<SessionAccessMode>,
     actor_traits_override: Option<Vec<ActorChannelCard>>,
 ) -> BoxedStrategy<SessionEnvelope> {
+    if channel.is_subagent() {
+        let ro_prob = 0.08;
+        if act == NurseryAct::EarlyGame {
+            let schema_visibility = visibility_override.unwrap_or(SchemaVisibility::NamedIdentifiers);
+            let access_mode = access_override.unwrap_or(SessionAccessMode::ReadWrite);
+            return Just(SessionEnvelope {
+                channel,
+                actor: UserActorProfile {
+                    language: ScenarioLanguage::English,
+                    persona: PersonaCard::DirectEngineer,
+                    schema_visibility,
+                    actor_traits: Vec::new(),
+                },
+                access_mode,
+            })
+            .boxed();
+        }
+        return (
+            prop::bool::weighted(blind_prob.clamp(0.0, 1.0)),
+            prop::bool::weighted(ro_prob),
+        )
+            .prop_map(move |(rolled_blind, rolled_ro)| {
+                let schema_visibility = visibility_override.unwrap_or(if rolled_blind {
+                    SchemaVisibility::BlindDomainConcepts
+                } else {
+                    SchemaVisibility::NamedIdentifiers
+                });
+                let access_mode = access_override.unwrap_or(if rolled_ro {
+                    SessionAccessMode::ReadOnly
+                } else {
+                    SessionAccessMode::ReadWrite
+                });
+                SessionEnvelope {
+                    channel,
+                    actor: UserActorProfile {
+                        language: ScenarioLanguage::English,
+                        persona: PersonaCard::DirectEngineer,
+                        schema_visibility,
+                        actor_traits: Vec::new(),
+                    },
+                    access_mode,
+                }
+            })
+            .boxed();
+    }
+
     let lang_strat = language_override.map_or_else(arb_eval_language, |l| Just(l).boxed());
     if act == NurseryAct::EarlyGame {
         let schema_visibility = visibility_override.unwrap_or(SchemaVisibility::NamedIdentifiers);
@@ -109,6 +158,7 @@ pub(super) fn arb_session_envelope_with_overrides(
                     traits_strat,
                 )
                     .prop_map(move |(language, persona, actor_traits)| SessionEnvelope {
+                        channel,
                         actor: UserActorProfile {
                             language,
                             persona,
@@ -146,6 +196,7 @@ pub(super) fn arb_session_envelope_with_overrides(
                 traits_strat,
             )
                 .prop_map(move |(persona, actor_traits)| SessionEnvelope {
+                    channel,
                     actor: UserActorProfile {
                         language,
                         persona,
@@ -170,6 +221,7 @@ pub fn arb_session_envelope(
         NurseryAct::XHard(XHardFlavor::CursedEnterprise) => 0.25,
     };
     arb_session_envelope_with_overrides(
+        InteractionChannel::HumanColleague,
         act,
         blind_prob,
         None,
@@ -366,9 +418,10 @@ pub fn arb_encounter_rose_tree(
         .boxed()
 }
 
-/// Dependent `proptest` combinator generating one complete [`EncounterSessionSpec`].
+/// Dependent `proptest` combinator generating one complete [`EncounterSessionSpec`] under `channel`.
 #[allow(clippy::too_many_arguments)]
-pub fn arb_encounter_session(
+pub fn arb_encounter_session_for_channel(
+    channel: InteractionChannel,
     act: NurseryAct,
     world: &ProceduralSqlWorld,
     root_stance_override: Option<BranchStance>,
@@ -382,6 +435,7 @@ pub fn arb_encounter_session(
     let world_clone = world.clone();
     let blind_p = blind_prob_for_world(act, world);
     arb_session_envelope_with_overrides(
+        channel,
         act,
         blind_p,
         None,
@@ -389,24 +443,51 @@ pub fn arb_encounter_session(
         access_override,
         None,
     )
-        .prop_flat_map(move |session| {
-            let s_clone = session.clone();
-            arb_encounter_rose_tree(
-                act,
-                &world_clone,
-                &session,
-                root_stance_override,
-                max_depth,
-                min_children_per_branch,
-                branch_factor,
-                desired_size,
-            )
-            .prop_map(move |root| EncounterSessionSpec {
-                session: s_clone.clone(),
-                root,
-            })
+    .prop_flat_map(move |session| {
+        let s_clone = session.clone();
+        arb_encounter_rose_tree(
+            act,
+            &world_clone,
+            &session,
+            root_stance_override,
+            max_depth,
+            min_children_per_branch,
+            branch_factor,
+            desired_size,
+        )
+        .prop_map(move |root| EncounterSessionSpec {
+            session: s_clone.clone(),
+            root,
         })
-        .boxed()
+    })
+    .boxed()
+}
+
+/// Dependent `proptest` combinator generating one complete [`EncounterSessionSpec`].
+#[allow(clippy::too_many_arguments)]
+pub fn arb_encounter_session(
+    act: NurseryAct,
+    world: &ProceduralSqlWorld,
+    root_stance_override: Option<BranchStance>,
+    max_depth: usize,
+    min_children_per_branch: usize,
+    branch_factor: usize,
+    desired_size: usize,
+    visibility_override: Option<SchemaVisibility>,
+    access_override: Option<SessionAccessMode>,
+) -> BoxedStrategy<EncounterSessionSpec> {
+    arb_encounter_session_for_channel(
+        InteractionChannel::HumanColleague,
+        act,
+        world,
+        root_stance_override,
+        max_depth,
+        min_children_per_branch,
+        branch_factor,
+        desired_size,
+        visibility_override,
+        access_override,
+    )
 }
 
 /// Multi-room game-tree floor combinator preserving exact 3-Act node budgets (`5 / 8 / 6`).

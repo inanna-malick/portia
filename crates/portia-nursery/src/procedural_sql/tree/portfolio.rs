@@ -7,14 +7,17 @@ use portia_core::domain::BiasedScaleBand;
 use proptest::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use super::calibration::{build_calibration_fanout_on_world, DEFAULT_CALIBRATION_V2_WORLD_COUNT};
+use super::calibration::{
+    build_calibration_fanout_on_world_for_channel, DEFAULT_CALIBRATION_V2_WORLD_COUNT,
+};
 use super::{BranchStance, ScenarioBranchTree};
 use crate::procedural_sql::lexicon::{domain_count, mix64, WorldPartition};
+use crate::procedural_sql::prompts::InteractionChannel;
 use crate::procedural_sql::roguelite_deck::act_eval::{
     build_act_eval_suite_impl, materialize_forest, TraversalOrder,
 };
 use crate::procedural_sql::roguelite_deck::{
-    arb_encounter_session, arb_world_spec_for_band, draw_strategy, seeded_test_runner,
+    arb_encounter_session_for_channel, arb_world_spec_for_band, draw_strategy, seeded_test_runner,
     stratified_archetype_schedule, stratified_calibration_act_schedule, world_spec_for_act,
     world_spec_for_act_with_visibility, EncounterSessionSpec, NurseryAct, SchemaArchetype,
     SchemaVisibility, SessionAccessMode, XHardFlavor,
@@ -29,6 +32,8 @@ use crate::roguelite_lattice::RogueliteStressVector;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct BranchTreeConfig {
     pub partition: WorldPartition,
+    #[serde(default)]
+    pub channel: InteractionChannel,
     pub scale_band: Option<BiasedScaleBand>,
     pub episode_index: usize,
     pub seed: u64,
@@ -42,6 +47,7 @@ impl Default for BranchTreeConfig {
     fn default() -> Self {
         Self {
             partition: WorldPartition::HeldOutEval,
+            channel: InteractionChannel::HumanColleague,
             scale_band: None,
             episode_index: 0,
             seed: 0xE7A1_2026_1116,
@@ -132,7 +138,26 @@ pub fn build_act_eval_suite(
     seed: u64,
     visibility: Option<SchemaVisibility>,
 ) -> Vec<ScenarioBranchTree> {
-    build_act_eval_suite_excluding_domains(
+    build_act_eval_suite_for_channel(
+        InteractionChannel::HumanColleague,
+        act,
+        target_nodes,
+        seed,
+        visibility,
+    )
+}
+
+/// Build a held-out evaluation suite for `(channel, act)`, sampling across all `38` `HeldOutEval` domains.
+#[must_use]
+pub fn build_act_eval_suite_for_channel(
+    channel: InteractionChannel,
+    act: NurseryAct,
+    target_nodes: usize,
+    seed: u64,
+    visibility: Option<SchemaVisibility>,
+) -> Vec<ScenarioBranchTree> {
+    build_act_eval_suite_excluding_domains_for_channel(
+        channel,
         act,
         target_nodes,
         seed,
@@ -153,7 +178,31 @@ pub fn build_act_eval_suite_excluding_domains(
     visibility: Option<SchemaVisibility>,
     exclude_domains: &BTreeSet<String>,
 ) -> Vec<ScenarioBranchTree> {
+    build_act_eval_suite_excluding_domains_for_channel(
+        InteractionChannel::HumanColleague,
+        act,
+        target_nodes,
+        domain_perm_seed,
+        seed,
+        visibility,
+        exclude_domains,
+    )
+}
+
+/// Build a held-out evaluation suite for `(channel, act)`, permuting `HeldOutEval` domain pools
+/// under `domain_perm_seed` and excluding `exclude_domains`.
+#[must_use]
+pub fn build_act_eval_suite_excluding_domains_for_channel(
+    channel: InteractionChannel,
+    act: NurseryAct,
+    target_nodes: usize,
+    domain_perm_seed: u64,
+    seed: u64,
+    visibility: Option<SchemaVisibility>,
+    exclude_domains: &BTreeSet<String>,
+) -> Vec<ScenarioBranchTree> {
     build_act_eval_suite_impl(
+        channel,
         act,
         target_nodes,
         0,
@@ -168,6 +217,16 @@ pub fn build_act_eval_suite_excluding_domains(
 /// held-out 3-Act evaluation portfolio across `36` unseen, pairwise-disjoint `HeldOutEval` worlds.
 #[must_use]
 pub fn build_three_act_eval_portfolio(
+    seed: u64,
+    visibility: Option<SchemaVisibility>,
+) -> Vec<ScenarioBranchTree> {
+    build_three_act_eval_portfolio_for_channel(InteractionChannel::HumanColleague, seed, visibility)
+}
+
+/// Build the full `220`-node (`80 + 80 + 30 + 30`) held-out 3-Act evaluation portfolio under `channel`.
+#[must_use]
+pub fn build_three_act_eval_portfolio_for_channel(
+    channel: InteractionChannel,
     seed: u64,
     visibility: Option<SchemaVisibility>,
 ) -> Vec<ScenarioBranchTree> {
@@ -191,6 +250,7 @@ pub fn build_three_act_eval_portfolio(
     for (act, target, salt) in acts_and_targets {
         let ep_base = portfolio.len();
         let trees = build_act_eval_suite_impl(
+            channel,
             act,
             target,
             ep_base,
@@ -221,6 +281,7 @@ impl BranchTreeConfig {
 
     pub(super) fn materialize_on_world(self, world: ProceduralSqlWorld) -> ScenarioBranchTree {
         let Self {
+            channel,
             episode_index,
             seed,
             branch_factor,
@@ -257,7 +318,8 @@ impl BranchTreeConfig {
                 } else {
                     Some(BranchStance::EpistemicGuard)
                 };
-                arb_encounter_session(
+                arb_encounter_session_for_channel(
+                    channel,
                     act,
                     &world,
                     root_stance,
@@ -281,7 +343,8 @@ impl BranchTreeConfig {
         {
             let extra = draw_strategy(
                 &mut runner,
-                arb_encounter_session(
+                arb_encounter_session_for_channel(
+                    channel,
                     act,
                     &world,
                     None,
@@ -308,6 +371,7 @@ impl BranchTreeConfig {
             prefix,
             TraversalOrder::LevelOrderBfs,
         );
+        tree.channel = channel;
         tree.branch_factor = bf;
         tree.max_depth = clamped_depth;
         tree
@@ -347,6 +411,7 @@ pub fn build_eval_tree_from_stress_vector(
     let world = ProceduralSqlWorld::new(spec);
     BranchTreeConfig {
         partition,
+        channel: InteractionChannel::HumanColleague,
         scale_band: None,
         episode_index: domain_index,
         seed,
@@ -361,6 +426,24 @@ pub fn build_eval_tree_from_stress_vector(
 /// Build the stratified `CalibrationTrain` corpus (`DEFAULT_CALIBRATION_V2_WORLD_COUNT = 24` worlds).
 #[must_use]
 pub fn calibration_corpus(
+    band: Option<BiasedScaleBand>,
+    world_count: usize,
+    seed: u64,
+    visibility: Option<SchemaVisibility>,
+) -> Vec<ScenarioBranchTree> {
+    calibration_corpus_for_channel(
+        InteractionChannel::HumanColleague,
+        band,
+        world_count,
+        seed,
+        visibility,
+    )
+}
+
+/// Build the stratified `CalibrationTrain` corpus under `channel` (`DEFAULT_CALIBRATION_V2_WORLD_COUNT = 24` worlds).
+#[must_use]
+pub fn calibration_corpus_for_channel(
+    channel: InteractionChannel,
     band: Option<BiasedScaleBand>,
     world_count: usize,
     seed: u64,
@@ -426,7 +509,14 @@ pub fn calibration_corpus(
                 spec = spec.with_quoting(QuotingStyle::AnsiQuotedKeywordsAndSpaces);
             }
             let world = ProceduralSqlWorld::new(spec);
-            build_calibration_fanout_on_world(world, episode_index, seed, &prefix, visibility)
+            build_calibration_fanout_on_world_for_channel(
+                channel,
+                world,
+                episode_index,
+                seed,
+                &prefix,
+                visibility,
+            )
         })
         .collect()
 }

@@ -18,7 +18,7 @@ use super::act_eval::{
     RoseBlueprint,
 };
 use super::acts::NurseryAct;
-use super::modifiers::{ActorChannelCard, SchemaVisibility, SessionAccessMode};
+use super::modifiers::{ActorChannelCard, InteractionChannel, SchemaVisibility, SessionAccessMode};
 use crate::partition::ScenarioLanguage;
 use crate::procedural_sql::schema::ProceduralSqlWorld;
 use crate::procedural_sql::tasks::{
@@ -27,9 +27,10 @@ use crate::procedural_sql::tasks::{
 };
 use crate::procedural_sql::tree::BranchStance;
 
-/// Optional stratified session-level overrides (`language`, `visibility`, `access_mode`, `actor_traits`).
+/// Optional stratified session-level overrides (`channel`, `language`, `visibility`, `access_mode`, `actor_traits`).
 #[derive(Debug, Clone, Default)]
 pub(super) struct SessionSlotOverride {
+    pub channel: InteractionChannel,
     pub language: Option<ScenarioLanguage>,
     pub visibility: Option<SchemaVisibility>,
     pub access_mode: Option<SessionAccessMode>,
@@ -189,6 +190,7 @@ fn arb_session_from_blueprint(
     let world_clone = world.clone();
     let blind_p = blind_prob_for_world(act, world);
     arb_session_envelope_with_overrides(
+        slot_override.channel,
         act,
         blind_p,
         slot_override.language,
@@ -229,6 +231,7 @@ fn arb_paired_session(
     let k = world.sorted_candidate_ids().len();
     (
         arb_session_envelope_with_overrides(
+            slot_override.channel,
             act,
             blind_p,
             slot_override.language,
@@ -490,6 +493,7 @@ pub(super) fn arb_floor_forest_with_anchors(
             for (idx, (root_stance, mut bp)) in blueprints.into_iter().enumerate() {
                 let ov = session_overrides.get(idx).cloned().unwrap_or_default();
                 let mut eff_ov = SessionSlotOverride {
+                    channel: ov.channel,
                     language: ov.language,
                     visibility: ov.visibility.or(visibility),
                     access_mode: ov.access_mode,

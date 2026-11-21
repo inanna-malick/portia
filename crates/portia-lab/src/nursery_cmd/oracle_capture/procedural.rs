@@ -11,10 +11,10 @@ use portia_core::domain::BiasedScaleBand;
 use portia_core::relay::{format_assistant_turn_payload_framing, TURN_CLOSE_SUFFIX};
 use portia_core::Mode;
 use portia_nursery::procedural_sql::{
-    calibration_corpus, qi, AbstainTrapKind, BranchTaskKind,
-    DmlOperationKind, EpistemicRuleTag, NodeOracleSpec, ProceduralSqlWorld, ReadSelectShape,
-    ReferenceTurnStep, WarmFollowupKind,
-    ScenarioBranchNode, ScenarioBranchTree, StepDriverEffect, StepHarvestRole, WorldPartition,
+    calibration_corpus_for_channel, qi, AbstainTrapKind, BranchTaskKind, DmlOperationKind,
+    EpistemicRuleTag, InteractionChannel, NodeOracleSpec, ProceduralSqlWorld, ReadSelectShape,
+    ReferenceTurnStep, ScenarioBranchNode, ScenarioBranchTree, StepDriverEffect, StepHarvestRole,
+    WarmFollowupKind, WorldPartition,
 };
 use portia_runtime::format_lotl_user_prompt_envelope;
 use portia_sql::session::{format_observation_wire_chunk, DriverObservation, LiveSqlSessionDriver};
@@ -29,7 +29,9 @@ pub(in crate::nursery_cmd) struct ProceduralHarvestWorkUnit {
     pub(in crate::nursery_cmd) node_ids: Vec<usize>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(in crate::nursery_cmd) fn build_procedural_work_units(
+    channel: InteractionChannel,
     scale_band: Option<BiasedScaleBand>,
     episodes: usize,
     seed: u64,
@@ -52,11 +54,20 @@ pub(in crate::nursery_cmd) fn build_procedural_work_units(
                 t.world.spec.partition,
                 t.tree_id
             );
+            ensure!(
+                t.channel == channel,
+                "oracle_capture loaded calibration tree {} has channel `{}`, expected `{}`",
+                t.tree_id,
+                t.channel.cli_slug(),
+                channel.cli_slug()
+            );
         }
         bank_trees.to_vec()
     } else {
-        let visibility = blind_schema.then_some(portia_nursery::procedural_sql::SchemaVisibility::BlindDomainConcepts);
-        let base_trees = calibration_corpus(scale_band, episodes.max(1), seed, visibility);
+        let visibility = blind_schema
+            .then_some(portia_nursery::procedural_sql::SchemaVisibility::BlindDomainConcepts);
+        let base_trees =
+            calibration_corpus_for_channel(channel, scale_band, episodes.max(1), seed, visibility);
         let mut out = Vec::with_capacity(base_trees.len());
         for base_tree in base_trees {
             let tree = if let Some(rw) = rewriter {

@@ -5,13 +5,14 @@ use portia_core::EpistemicRuleTag;
 use half::bf16;
 use portia_core::Mode;
 use portia_nursery::procedural_sql::{
-    calibration_corpus, replay_lineage_on_live_driver, StepHarvestRole,
+    calibration_corpus_for_channel, replay_lineage_on_live_driver, InteractionChannel,
+    StepHarvestRole,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::path::Path;
 
-pub(super) fn write_synthetic_oracle_checkpoint_dir(dir: &Path) {
+pub(in crate::nursery_cmd::tests) fn write_synthetic_oracle_checkpoint_dir(dir: &Path) {
     let (d, m, vocab) = (80usize, 32usize, 38_000usize);
     std::fs::create_dir_all(dir).expect("create synth checkpoint dir");
     let cfg = json!({
@@ -165,8 +166,22 @@ pub(super) fn write_procedural_oracle_mock_worker_cmd(
     max_episodes: usize,
     seed: u64,
 ) -> String {
+    write_procedural_oracle_mock_worker_cmd_for_channel(
+        InteractionChannel::HumanColleague,
+        dir,
+        max_episodes,
+        seed,
+    )
+}
+
+pub(in crate::nursery_cmd::tests) fn write_procedural_oracle_mock_worker_cmd_for_channel(
+    channel: InteractionChannel,
+    dir: &Path,
+    max_episodes: usize,
+    seed: u64,
+) -> String {
     std::fs::create_dir_all(dir).expect("create mock worker dir");
-    let trees = calibration_corpus(None, max_episodes, seed, None);
+    let trees = calibration_corpus_for_channel(channel, None, max_episodes, seed, None);
     let mut route_map: BTreeMap<String, (std::collections::BTreeSet<usize>, usize)> = BTreeMap::new();
 
     for tree in &trees {

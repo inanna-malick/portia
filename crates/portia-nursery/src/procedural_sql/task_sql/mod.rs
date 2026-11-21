@@ -18,7 +18,10 @@ use nouns::PromptNouns;
 use portia_core::Mode;
 use serde::{Deserialize, Serialize};
 
-use super::prompts::{render_chitchat_exchange, sanitize_terminal_line, ScenarioLanguage};
+use super::prompts::{
+    render_chitchat_exchange, sanitize_terminal_line, InteractionChannel, ScenarioLanguage,
+    SubagentBriefStyle,
+};
 use super::roguelite_deck::{DiagnosticReadStyle, SessionEnvelope, TurnHazardCard};
 use super::schema::{qi, PrimaryKeyValue, ProceduralSqlWorld};
 use super::tasks::{
@@ -44,6 +47,16 @@ pub(super) struct TurnSynthCtx<'a> {
 }
 
 impl TurnSynthCtx<'_> {
+    #[must_use]
+    pub const fn channel(self) -> InteractionChannel {
+        self.session.channel
+    }
+
+    #[must_use]
+    pub const fn is_subagent(self) -> bool {
+        self.session.channel.is_subagent()
+    }
+
     #[must_use]
     pub const fn language(self) -> ScenarioLanguage {
         self.session.actor.language
@@ -174,6 +187,22 @@ pub fn synthesize_node_plan(
         diagnostic_style: turn_spec.diagnostic_style,
     };
 
+    if session.channel.is_subagent() {
+        assert!(
+            !task_kind.is_chitchat(),
+            "SubagentIpc forbids Chitchat rooms"
+        );
+        assert_eq!(
+            session.actor.language,
+            ScenarioLanguage::English,
+            "SubagentIpc requires English"
+        );
+        assert!(
+            session.actor.actor_traits.is_empty() && turn_spec.turn_hazards.is_empty(),
+            "SubagentIpc forbids human actor_traits and turn_hazards"
+        );
+    }
+
     if matches!(task_kind, BranchTaskKind::ClarifyAsk(ClarifyAskKind::Chitchat)) {
         let warm = state.memory.catalog_discovered;
         let (prompt, reply) = render_chitchat_exchange(
@@ -185,6 +214,7 @@ pub fn synthesize_node_plan(
         let plan = SynthesizedNodePlan {
             task_kind,
             english_opening: None,
+            subagent_brief_style: None,
             user_prompt: prompt,
             canonical_spec: None,
             prompt_contract: Default::default(),
@@ -287,6 +317,13 @@ pub fn synthesize_node_plan(
         BranchTaskKind::ClarifyAsk(ClarifyAskKind::Chitchat) => unreachable!(),
     };
     plan.user_prompt = nouns::polish_localized_prompt(ctx.language(), ctx.is_blind(), plan.user_prompt);
+    if ctx.is_subagent() {
+        plan.subagent_brief_style = Some(SubagentBriefStyle::select(
+            ctx.opening_hint,
+            state.memory.catalog_discovered,
+            matches!(plan.task_kind, BranchTaskKind::WarmFollowup(_)),
+        ));
+    }
 
     contract::finalize_node_contract(world, state, &live, ctx, plan)
 }
