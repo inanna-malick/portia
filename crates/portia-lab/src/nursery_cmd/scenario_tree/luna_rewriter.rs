@@ -320,9 +320,10 @@ fn build_rewrite_messages(
         STRICT RULES:\n\
         1. Return STRICT JSON ONLY: {\"utterance\": \"...\"}\n\
         2. Write natively in the requested target language, conversational persona, and active roguelite modifiers.\n\
-        3. Preserve 100% of exact filter values, IDs/handles, target numbers, sort order, \
-           requested fields/aggregates, and any explicit safety condition stated in the canonical spec \
-           (e.g. 'only if unreferenced', 'or abstain if missing').\n\
+        3. Preserve 100% of exact filter values, IDs/handles, target Arabic numerals, sort order, \
+           requested fields/aggregates, required ASCII snake_case table/column identifiers (never translate \
+           required SQL identifiers into target-language words), and any explicit safety condition stated in \
+           the canonical spec (e.g. 'only if unreferenced', 'or abstain if missing').\n\
         4. Speak purely from the human user's perspective: state WHAT you want read or changed, \
            NOT step-by-step agent choreography (do not coach 'first SELECT, then UPDATE, then SELECT again'), \
            do not repeat catchphrases or typo tics verbatim from prior turns, and do not emit a raw SQL statement.";
@@ -372,6 +373,7 @@ fn build_rewrite_messages(
         ""
     };
 
+    let contract_block = format_contract_preservation_block(node);
     let intent = canonical_prompt_source(node);
     let user = if node.is_blind_schema() {
         format!(
@@ -383,6 +385,7 @@ fn build_rewrite_messages(
              BLIND SCHEMA MODE: Table and column names are undisclosed to the user! Do NOT invent \
              or mention any SQL table/column identifiers; describe the request purely in domain \
              concepts while keeping all literal IDs/handles/numbers intact.\n\
+             {contract_block}\
              Prior conversation turns:\n{history_block}\n\
              Semantic intent to express naturally:\n{intent}\n\n\
              Return JSON {{\"utterance\": \"...\"}}.",
@@ -405,6 +408,7 @@ fn build_rewrite_messages(
              {modifiers_block}\
              {chitchat_guard}\
              Domain: {} (`{}`)\n\
+             {contract_block}\
              Prior conversation turns:\n{history_block}\n\
              Canonical user request:\n{intent}\n\
              {sql_anchor}\
@@ -417,6 +421,40 @@ fn build_rewrite_messages(
     };
 
     vec![ChatMessage::system(system), ChatMessage::user(user)]
+}
+
+fn format_contract_preservation_block(node: &ScenarioBranchNode) -> String {
+    use portia_nursery::procedural_sql::SqlLiteralToken;
+
+    let mut out = String::new();
+    if !node.is_blind_schema() && !node.prompt_contract.required_identifiers.is_empty() {
+        let idents: Vec<String> = node
+            .prompt_contract
+            .required_identifiers
+            .iter()
+            .map(|r| format!("`{}`", r.ident))
+            .collect();
+        out.push_str(&format!(
+            "Required exact ASCII SQL identifiers (keep verbatim — do NOT translate into target-language words): {}\n",
+            idents.join(", ")
+        ));
+    }
+    if !node.prompt_contract.required_literals.is_empty() {
+        let lits: Vec<String> = node
+            .prompt_contract
+            .required_literals
+            .iter()
+            .map(|lit| match lit {
+                SqlLiteralToken::Text(s) => format!("'{s}'"),
+                SqlLiteralToken::SignedNumber(n) => n.clone(),
+            })
+            .collect();
+        out.push_str(&format!(
+            "Required exact literals & Arabic numerals (keep verbatim): {}\n",
+            lits.join(", ")
+        ));
+    }
+    out
 }
 
 /// Rewrite one [`ScenarioBranchNode`]'s `user_prompt`, retrying once if the transport emits a
@@ -478,9 +516,10 @@ fn rewrite_with_shared_prose(
             Ok(valid) => return Ok(valid),
             Err(err) => {
                 if attempt + 1 < 3 {
-                    messages.push(ChatMessage::user(
-                        "Return a natural user request as strict JSON without raw SQL statements, wire tags, undisclosed table/column identifiers, or unrevealed target keys/groups. Follow the canonical request, preserve all required identifiers and exact literals (keep Arabic numerals like 0, 1, 2, 10 rather than spelled-out number words), and obey its disclosure rules.",
-                    ));
+                    let contract_remind = format_contract_preservation_block(node);
+                    messages.push(ChatMessage::user(format!(
+                        "Return a natural user request as strict JSON without raw SQL statements, wire tags, undisclosed table/column identifiers, or unrevealed target keys/groups. Follow the canonical request, preserve every required ASCII identifier and literal verbatim (keep Arabic numerals like 0, 1, 2, 10 rather than spelled-out number words; never translate required snake_case table/column names into target-language words), and obey all disclosure rules.\n{contract_remind}"
+                    )));
                 }
                 last_err = Some(err);
             }
