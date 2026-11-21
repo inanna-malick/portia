@@ -154,7 +154,10 @@ fn sharded_receipts_auxiliaries_and_untouched_strategies() {
                 result.bytes as i64 - result.input_bytes as i64
             );
         }
-        assert_eq!(receipt.shards[0].disposition, safetensors_surgeon::ShardDisposition::Rewritten);
+        assert_eq!(
+            receipt.shards[0].disposition,
+            safetensors_surgeon::ShardDisposition::Rewritten
+        );
         assert!(receipt.shards[0].disposition.is_modified());
         assert!(!receipt.shards[0].disposition.is_hardlinked());
         let untouched = &receipt.shards[1];

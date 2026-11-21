@@ -10,7 +10,7 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 
 pub(crate) const INDEX: &str = "model.safetensors.index.json";
-pub(crate) const AUXILIARIES: [&str; 13] = [
+pub(crate) const AUXILIARIES: [&str; 14] = [
     "config.json",
     "tokenizer.json",
     "tokenizer_config.json",
@@ -22,6 +22,7 @@ pub(crate) const AUXILIARIES: [&str; 13] = [
     "added_tokens.json",
     "chat_template.jinja",
     "chat_template.json",
+    "processor_config.json",
     "preprocessor_config.json",
     "video_preprocessor_config.json",
 ];
@@ -126,10 +127,7 @@ pub fn read_checkpoint_tensor_f64<S: AsRef<str>>(
     checkpoint_dir: &Path,
     candidate_names: &[S],
 ) -> Result<(Vec<usize>, Vec<f64>), SurgeonError> {
-    let primary = candidate_names
-        .first()
-        .map_or("", S::as_ref)
-        .to_owned();
+    let primary = candidate_names.first().map_or("", S::as_ref).to_owned();
     if primary.is_empty() {
         return Err(SurgeonError::MissingTensor { name: primary });
     }
@@ -138,7 +136,9 @@ pub fn read_checkpoint_tensor_f64<S: AsRef<str>>(
         let (matched, shard) = candidate_names
             .iter()
             .find_map(|c| weight_map.get(c.as_ref()).map(|s| (c.as_ref(), s)))
-            .ok_or_else(|| SurgeonError::MissingTensor { name: primary.clone() })?;
+            .ok_or_else(|| SurgeonError::MissingTensor {
+                name: primary.clone(),
+            })?;
         (checkpoint_dir.join(shard), vec![matched])
     } else {
         (
@@ -160,9 +160,10 @@ pub fn read_checkpoint_tensor_f64<S: AsRef<str>>(
         .checked_sub(info.data_offsets.0)
         .ok_or_else(|| format_error(&shard_path, "inverted tensor data_offsets"))?;
     let start_offset = data_start
-        .checked_add(u64::try_from(info.data_offsets.0).map_err(|_| {
-            format_error(&shard_path, "tensor start offset overflows u64")
-        })?)
+        .checked_add(
+            u64::try_from(info.data_offsets.0)
+                .map_err(|_| format_error(&shard_path, "tensor start offset overflows u64"))?,
+        )
         .ok_or_else(|| format_error(&shard_path, "tensor absolute offset overflows u64"))?;
 
     let file = File::open(&shard_path).map_err(|e| io_error(&shard_path, e))?;
@@ -235,8 +236,15 @@ mod tests {
     }
 
     #[test]
-    fn auxiliaries_include_chat_template_json_and_generation_config_json() {
-        for aux in ["chat_template.json", "generation_config.json"] {
+    fn auxiliaries_include_chat_template_json_processor_and_generation_config_json() {
+        for aux in [
+            "chat_template.jinja",
+            "chat_template.json",
+            "generation_config.json",
+            "processor_config.json",
+            "special_tokens_map.json",
+            "tokenizer_config.json",
+        ] {
             assert!(AUXILIARIES.contains(&aux), "{aux} must be in AUXILIARIES");
             assert!(matches!(
                 shard_name(aux),

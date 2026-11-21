@@ -1,5 +1,6 @@
 //! `safetensors-surgeon` — Bounded-memory streaming `.safetensors` shard editor
-//! for 2D row/column widening and additive weight patches without PyTorch.
+//! for 2D row/column widening, untied 2D row replacement, 1D vector widening,
+//! and 3D MoE expert surgery (`BF16`, `F16`, `F32`, `MXFP8`, `NVFP4`) without PyTorch.
 //!
 //! Input files and symlink targets must remain immutable throughout an operation:
 //! external writes or truncation invalidate the safety of file-backed mappings.
@@ -10,12 +11,20 @@
 #![warn(clippy::undocumented_unsafe_blocks)]
 
 mod checkpoint;
+pub mod inkling;
 mod mmap;
 mod output;
 mod plan;
 mod read;
 mod tensor;
 
+pub use inkling::{
+    decode_f8_e4m3fn, dequantize_mxfp8_1x32, detect_inkling_key_layout, encode_f8_e4m3fn,
+    patch_inkling_tokenizer_dir, quantize_mxfp8_1x32, GateUpPacking, InklingExpertPayload,
+    InklingKeyLayout, InklingLayerExpertSpec, InklingMoEWidenPlan, SpecialTokenRewriteSpec,
+    VocabRowPatchSpec, INKLING_IMAGE_TOKEN_ID, INKLING_UNPADDED_VOCAB_SIZE, INKLING_VOCAB_SIZE,
+    MXFP8_BLOCK_SIZE, MXFP8_E4M3_MAX, MXFP8_NEUTRAL_SCALE_E8M0,
+};
 pub use read::read_checkpoint_tensor_f64;
 
 use safetensors::Dtype;
@@ -54,11 +63,25 @@ pub enum SurgeonError {
     #[error("duplicate edit targeting tensor {name:?}")]
     DuplicateTensorTarget { name: String },
 
-    #[error("unsupported dtype {dtype:?} for float edit on tensor {name:?} (expected BF16, F16, or F32)")]
+    #[error("unsupported dtype {dtype:?} for edit on tensor {name:?}")]
     UnsupportedDtype { name: String, dtype: Dtype },
 
     #[error("expected 2D tensor for {name:?}, found shape {actual:?}")]
     NotMatrix2D { name: String, actual: Vec<usize> },
+
+    #[error("expected {expected_rank}D tensor for {name:?}, found shape {actual:?}")]
+    UnexpectedRank {
+        name: String,
+        expected_rank: usize,
+        actual: Vec<usize>,
+    },
+
+    #[error("row index {row_index} out of bounds for tensor {name:?} with {num_rows} rows")]
+    RowIndexOutOfBounds {
+        name: String,
+        row_index: usize,
+        num_rows: usize,
+    },
 
     #[error("dimension mismatch on tensor {name:?}: expected {expected:?}, got {actual:?}")]
     DimensionMismatch {
@@ -83,18 +106,31 @@ pub enum SurgeonError {
 
     #[error("config.json validation error: {0}")]
     ConfigMismatch(String),
+
+    #[error("tokenizer rewrite validation error: {0}")]
+    TokenizerMismatch(String),
 }
 
-/// Payload source when appending `K` rows (`[R, C] -> [R + K, C]`).
+/// Payload source when appending `K` rows (`[R, C] -> [R + K, C]`) or `K` 1D elements (`[N] -> [N + K]`).
 #[derive(Debug, Clone, PartialEq)]
 pub enum RowFill {
-    /// Append `added_rows` zero-initialized rows (`added_rows >= 1` by type).
+    /// Append `added_rows` zero-initialized rows/elements (`added_rows >= 1` by type).
     Zeros { added_rows: NonZeroUsize },
-    /// Append `added_rows` explicit row-major `f32` values (`data.len() == added_rows * cols`).
+    /// Append `added_rows` explicit row-major `f32` values (`data.len() == added_rows * cols` or `added_rows`).
     Values {
         added_rows: NonZeroUsize,
         data: Vec<f32>,
     },
+}
+
+impl RowFill {
+    #[inline]
+    #[must_use]
+    pub const fn added_rows(&self) -> NonZeroUsize {
+        match self {
+            Self::Zeros { added_rows } | Self::Values { added_rows, .. } => *added_rows,
+        }
+    }
 }
 
 /// Payload source when appending `K` columns to every row (`[R, C] -> [R, C + K]`).
@@ -109,7 +145,36 @@ pub enum ColFill {
     },
 }
 
-/// A single 2D matrix transformation applied during streaming shard rewrite.
+/// Payload source when appending `K` expert slices along axis 0 of a 3D tensor (`[E, D1, D2] -> [E + K, D1, D2]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RawSliceFill {
+    /// Append `added_experts` zero-initialized `[D1, D2]` slices without allocating payload RAM.
+    Zeros { added_experts: NonZeroUsize },
+    /// Append `added_experts` `[D1, D2]` slices filled with `byte` (e.g. `127` for `MXFP8` `E8M0` neutral scale).
+    RepeatedByte {
+        added_experts: NonZeroUsize,
+        byte: u8,
+    },
+    /// Append `added_experts` explicit little-endian payload bytes (`data_bytes.len() == added_experts * D1 * D2 * elem_size`).
+    Bytes {
+        added_experts: NonZeroUsize,
+        data_bytes: Vec<u8>,
+    },
+}
+
+impl RawSliceFill {
+    #[inline]
+    #[must_use]
+    pub const fn added_experts(&self) -> NonZeroUsize {
+        match self {
+            Self::Zeros { added_experts }
+            | Self::RepeatedByte { added_experts, .. }
+            | Self::Bytes { added_experts, .. } => *added_experts,
+        }
+    }
+}
+
+/// A single tensor transformation applied during streaming shard rewrite.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TensorEdit {
     /// Shape-preserving additive delta: `W'[r, c] = W[r, c] + delta[r * cols + c]`.
@@ -118,10 +183,53 @@ pub enum TensorEdit {
         cols: usize,
         delta_row_major: Vec<f32>,
     },
+    /// Shape-preserving 2D row replacement: copies unmodified rows verbatim from mmap and encodes only `rows_by_index`.
+    ReplaceRows2D {
+        rows_by_index: BTreeMap<usize, Vec<f32>>,
+    },
     /// Row-widening edit: `[R, C] -> [R + K, C]` (preserves `[0..R, 0..C]` bytes verbatim).
     AppendRows2D { fill: RowFill },
     /// Column-widening edit: `[R, C] -> [R, C + K]` (preserves each row's `[0..C]` bytes verbatim).
     AppendCols2D { fill: ColFill },
+    /// 1D vector-widening edit: `[N] -> [N + K]` (preserves `[0..N]` bytes verbatim).
+    AppendVec1D { fill: RowFill },
+    /// 3D axis-0 expert-widening edit: `[E, D1, D2] -> [E + K, D1, D2]` (`BF16`, `F16`, `F32`, `F8_E4M3`, or `U8`).
+    AppendExperts3D { fill: RawSliceFill },
+}
+
+impl TensorEdit {
+    /// Construct a 3D axis-0 append from explicit raw little-endian payload bytes.
+    #[inline]
+    #[must_use]
+    pub fn append_experts_bytes(added_experts: NonZeroUsize, data_bytes: Vec<u8>) -> Self {
+        Self::AppendExperts3D {
+            fill: RawSliceFill::Bytes {
+                added_experts,
+                data_bytes,
+            },
+        }
+    }
+
+    /// Construct a zero-allocation 3D axis-0 zero-padding edit.
+    #[inline]
+    #[must_use]
+    pub const fn append_experts_zeros(added_experts: NonZeroUsize) -> Self {
+        Self::AppendExperts3D {
+            fill: RawSliceFill::Zeros { added_experts },
+        }
+    }
+
+    /// Construct a zero-allocation 3D axis-0 constant-byte padding edit (e.g. `127` for `MXFP8` `E8M0`).
+    #[inline]
+    #[must_use]
+    pub const fn append_experts_repeated_byte(added_experts: NonZeroUsize, byte: u8) -> Self {
+        Self::AppendExperts3D {
+            fill: RawSliceFill::RepeatedByte {
+                added_experts,
+                byte,
+            },
+        }
+    }
 }
 
 /// Strategy for handling multi-shard files that contain zero edited tensors.
@@ -134,11 +242,18 @@ pub enum OutputStrategy {
     HardlinkUnmodifiedShards,
 }
 
-/// Optional `config.json` update applied alongside tensor edits.
+/// Optional `config.json` `intermediate_size` update applied alongside 2D MLP edits.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfigIntermediateSizeUpdate {
     pub expected_old_size: usize,
     pub new_size: usize,
+}
+
+/// Optional `config.json` expert-count update (`num_local_experts` / `n_routed_experts`) applied alongside 3D MoE edits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigNumExpertsUpdate {
+    pub expected_old_experts: usize,
+    pub new_experts: usize,
 }
 
 /// Complete declarative patch plan over a single-file or sharded `.safetensors` directory.
@@ -152,6 +267,7 @@ pub struct CheckpointPatchPlan {
     pub expected_shapes: BTreeMap<String, (usize, usize)>,
     pub output_strategy: OutputStrategy,
     pub config_intermediate_size: Option<ConfigIntermediateSizeUpdate>,
+    pub config_num_experts: Option<ConfigNumExpertsUpdate>,
 }
 
 impl CheckpointPatchPlan {

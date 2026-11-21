@@ -1,0 +1,1570 @@
+use half::{bf16, f16};
+use proptest::prelude::*;
+use safetensors::{tensor::TensorView, Dtype, SafeTensors};
+use safetensors_surgeon::*;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::num::NonZeroUsize;
+use std::path::{Path, PathBuf};
+
+type RawTensor = (String, Dtype, Vec<usize>, Vec<u8>);
+
+fn temp_in_out() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    let root = tempfile::tempdir().unwrap();
+    let input = root.path().join("input");
+    let output = root.path().join("output");
+    fs::create_dir(&input).unwrap();
+    (root, input, output)
+}
+
+fn encode_floats(dtype: Dtype, values: &[f32]) -> Vec<u8> {
+    values
+        .iter()
+        .flat_map(|&v| match dtype {
+            Dtype::BF16 => bf16::from_f32(v).to_le_bytes().to_vec(),
+            Dtype::F16 => f16::from_f32(v).to_le_bytes().to_vec(),
+            Dtype::F32 => v.to_le_bytes().to_vec(),
+            other => panic!("unexpected float dtype {other:?}"),
+        })
+        .collect()
+}
+
+fn decode_floats(dtype: Dtype, bytes: &[u8]) -> Vec<f32> {
+    match dtype {
+        Dtype::BF16 => bytes
+            .chunks_exact(2)
+            .map(|c| bf16::from_le_bytes([c[0], c[1]]).to_f32())
+            .collect(),
+        Dtype::F16 => bytes
+            .chunks_exact(2)
+            .map(|c| f16::from_le_bytes([c[0], c[1]]).to_f32())
+            .collect(),
+        Dtype::F32 => bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect(),
+        other => panic!("unexpected float dtype {other:?}"),
+    }
+}
+
+fn write_shard(dir: &Path, filename: &str, tensors: &[RawTensor]) {
+    let views = tensors.iter().map(|(name, dtype, shape, bytes)| {
+        (
+            name.as_str(),
+            TensorView::new(*dtype, shape.clone(), bytes).unwrap(),
+        )
+    });
+    fs::write(
+        dir.join(filename),
+        safetensors::serialize(views, None).unwrap(),
+    )
+    .unwrap();
+}
+
+fn float_dtype(tag: u8) -> Dtype {
+    [Dtype::BF16, Dtype::F16, Dtype::F32][usize::from(tag % 3)]
+}
+
+/// Independent reference for `Inkling2LoopSoftcappedSwiGLU`: `(4*tanh(g/4))*sigmoid(g)*(25*tanh(u/25))`.
+fn ref_softcapped_swiglu(gate: f64, up: f64) -> f64 {
+    let sig = 1.0 / (1.0 + (-gate).exp());
+    let g_cap = 4.0 * (gate / 4.0).tanh() * sig;
+    let u_cap = 25.0 * (up / 25.0).tanh();
+    g_cap * u_cap
+}
+
+/// Independent reference for `transformers` `Interleave(dim=1)` (`[E, I, 2, H] -> transpose(1,2) -> [E, 2*I, H]`).
+fn ref_deinterleave_dim1(raw: &[f32], experts: usize, moe_inter: usize, hidden: usize) -> Vec<f32> {
+    let mut out = vec![0.0_f32; experts * 2 * moe_inter * hidden];
+    for e in 0..experts {
+        for s in 0..moe_inter {
+            for c in 0..2 {
+                let src_row = (e * 2 * moe_inter) + (2 * s + c);
+                let dst_row = (e * 2 * moe_inter) + (c * moe_inter + s);
+                out[dst_row * hidden..(dst_row + 1) * hidden]
+                    .copy_from_slice(&raw[src_row * hidden..(src_row + 1) * hidden]);
+            }
+        }
+    }
+    out
+}
+
+/// Independent reference for `Inkling2LoopTopKRouter` (`fp32` post-sigmoid `scores + bias`).
+fn ref_inkling_topk_router(
+    x: &[f32],
+    router_w: &[f32],
+    router_b: &[f32],
+    num_experts: usize,
+    hidden: usize,
+    top_k: usize,
+    routed_scaling_factor: f64,
+) -> Vec<(usize, f64)> {
+    let mut scored: Vec<(usize, f64, f64)> = (0..num_experts)
+        .map(|e| {
+            let logit: f64 = (0..hidden)
+                .map(|j| f64::from(x[j]) * f64::from(router_w[e * hidden + j]))
+                .sum();
+            let sig = 1.0 / (1.0 + (-logit).exp());
+            let sel = sig + f64::from(router_b[e]);
+            (e, sel, sig)
+        })
+        .collect();
+    scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+    scored.truncate(top_k);
+    let sum_sig: f64 = scored.iter().map(|(_, _, s)| *s).sum::<f64>() + 1e-20;
+    scored
+        .into_iter()
+        .map(|(e, _, s)| (e, (s / sum_sig) * routed_scaling_factor))
+        .collect()
+}
+
+/// Evaluate a single expert `[2 * moe_inter, hidden]` (`ConcatenatedHalves`) and `down_proj` `[hidden, moe_inter]`.
+fn ref_eval_expert(
+    x: &[f32],
+    gu_concat: &[f32],
+    dn: &[f32],
+    moe_inter: usize,
+    hidden: usize,
+) -> Vec<f64> {
+    let mut act = vec![0.0_f64; moe_inter];
+    for s in 0..moe_inter {
+        let g_row = &gu_concat[s * hidden..(s + 1) * hidden];
+        let u_row = &gu_concat[(moe_inter + s) * hidden..(moe_inter + s + 1) * hidden];
+        let g: f64 = (0..hidden)
+            .map(|j| f64::from(x[j]) * f64::from(g_row[j]))
+            .sum();
+        let u: f64 = (0..hidden)
+            .map(|j| f64::from(x[j]) * f64::from(u_row[j]))
+            .sum();
+        act[s] = ref_softcapped_swiglu(g, u);
+    }
+    (0..hidden)
+        .map(|r| {
+            let dn_row = &dn[r * moe_inter..(r + 1) * moe_inter];
+            (0..moe_inter).map(|s| act[s] * f64::from(dn_row[s])).sum()
+        })
+        .collect()
+}
+
+#[test]
+fn f8_e4m3fn_all_256_codes_and_zero_blocks_exact() {
+    assert!(decode_f8_e4m3fn(0x7f).is_nan());
+    assert!(decode_f8_e4m3fn(0xff).is_nan());
+    assert_eq!(decode_f8_e4m3fn(0x7e), 448.0);
+    assert_eq!(decode_f8_e4m3fn(0xfe), -448.0);
+    assert_eq!(decode_f8_e4m3fn(0x00).to_bits(), 0.0_f32.to_bits());
+    assert_eq!(decode_f8_e4m3fn(0x80).to_bits(), (-0.0_f32).to_bits());
+    assert_eq!(decode_f8_e4m3fn(0x01), 1.0 / 512.0);
+    assert_eq!(decode_f8_e4m3fn(0x08), 1.0 / 64.0);
+
+    for code in 0u8..=255 {
+        if (code & 0x7f) == 0x7f {
+            continue;
+        }
+        let decoded = decode_f8_e4m3fn(code);
+        assert!(decoded.is_finite());
+        assert_eq!(
+            encode_f8_e4m3fn(decoded),
+            code,
+            "roundtrip failed on 0x{code:02x}"
+        );
+    }
+
+    assert_eq!(encode_f8_e4m3fn(500.0), 0x7e);
+    assert_eq!(encode_f8_e4m3fn(-500.0), 0xfe);
+    assert_eq!(encode_f8_e4m3fn(f32::NAN) & 0x7f, 0x7f);
+
+    // Zero-block invariant (including -0.0 inputs): neutral scale 127 and exact 0x00 blocks.
+    let mut zeros_in = vec![0.0_f32; 64];
+    zeros_in[7] = -0.0;
+    let (blocks, scales) = quantize_mxfp8_1x32(&zeros_in).unwrap();
+    assert_eq!(scales, vec![MXFP8_NEUTRAL_SCALE_E8M0; 2]);
+    assert_eq!(blocks, vec![0x00; 64]);
+    let deq = dequantize_mxfp8_1x32(&blocks, &scales).unwrap();
+    assert!(deq.iter().all(|v| v.to_bits() == 0.0_f32.to_bits()));
+
+    // Rejection guards on MXFP8 codec.
+    assert!(matches!(
+        quantize_mxfp8_1x32(&[1.0; 31]),
+        Err(SurgeonError::BufferLengthMismatch { .. })
+    ));
+    assert!(matches!(
+        quantize_mxfp8_1x32(&[f32::NAN; 32]),
+        Err(SurgeonError::NonFiniteResult { row: 0, col: 0, .. })
+    ));
+    assert!(matches!(
+        dequantize_mxfp8_1x32(&[0u8; 32], &[127, 127]),
+        Err(SurgeonError::BufferLengthMismatch { .. })
+    ));
+    assert!(matches!(
+        dequantize_mxfp8_1x32(&[0x7f; 32], &[127]),
+        Err(SurgeonError::NonFiniteResult { .. })
+    ));
+    assert!(matches!(
+        dequantize_mxfp8_1x32(&[0u8; 32], &[255]),
+        Err(SurgeonError::NonFiniteResult { .. })
+    ));
+    // 448.0 * 2^(254 - 127) = 448 * 2^127 > f32::MAX must reject on dequantize.
+    assert!(matches!(
+        dequantize_mxfp8_1x32(&[0x7e; 32], &[254]),
+        Err(SurgeonError::NonFiniteResult { .. })
+    ));
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 256, failure_persistence: None, ..ProptestConfig::default() })]
+
+    #[test]
+    fn mxfp8_1x32_roundtrip_relative_error_and_independent_oracle(
+        num_blocks in 1usize..9,
+        log_scale in -10i32..10,
+        raw_vals in prop::collection::vec(-1000i16..=1000, 256),
+    ) {
+        let scale_factor = 2.0_f32.powi(log_scale);
+        let len = num_blocks * MXFP8_BLOCK_SIZE;
+        let input: Vec<f32> = (0..len)
+            .map(|i| (f32::from(raw_vals[i % raw_vals.len()]) / 125.0) * scale_factor)
+            .collect();
+
+        let (q_blocks, q_scales) = quantize_mxfp8_1x32(&input).unwrap();
+        prop_assert_eq!(q_blocks.len(), len);
+        prop_assert_eq!(q_scales.len(), num_blocks);
+
+        let deq = dequantize_mxfp8_1x32(&q_blocks, &q_scales).unwrap();
+        prop_assert_eq!(deq.len(), len);
+
+        // Verify exact match against independent f64 `values * 2^(scale - 127)` formula.
+        for (blk_idx, (blk_b, &sc)) in q_blocks.chunks_exact(32).zip(q_scales.iter()).enumerate() {
+            prop_assert!(sc <= 254);
+            let sc_f64 = 2.0_f64.powi(i32::from(sc) - 127);
+            for (c, &b) in blk_b.iter().enumerate() {
+                let idx = blk_idx * 32 + c;
+                let expected = (f64::from(decode_f8_e4m3fn(b)) * sc_f64) as f32;
+                prop_assert_eq!(deq[idx].to_bits(), expected.to_bits());
+            }
+        }
+
+        let norm_sq: f64 = input.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+        if norm_sq > 0.0 {
+            let err_sq: f64 = input
+                .iter()
+                .zip(deq.iter())
+                .map(|(&a, &b)| {
+                    let d = f64::from(a) - f64::from(b);
+                    d * d
+                })
+                .sum();
+            let rel_err = (err_sq / norm_sq).sqrt();
+            prop_assert!(
+                rel_err < 0.08,
+                "MXFP8 1x32 relative L2 error {rel_err:.5} exceeded 0.08"
+            );
+        } else {
+            prop_assert!(q_scales.iter().all(|&s| s == MXFP8_NEUTRAL_SCALE_E8M0));
+            prop_assert!(q_blocks.iter().all(|&b| b == 0));
+        }
+    }
+
+    #[test]
+    fn streaming_replace_rows_2d_append_vec_1d_and_append_experts_3d_proptest(
+        dtype_tag in 0u8..3,
+        rows in 1usize..12,
+        cols in 1usize..17,
+        patch_mask in any::<u16>(),
+        vec_len in 0usize..15,
+        vec_k in 1usize..6,
+        exp_e in 1usize..5,
+        exp_d1 in 1usize..5,
+        exp_d2 in 1usize..5,
+        exp_k in 1usize..4,
+        exp_dtype_tag in 0u8..5,
+        fill_mode in 0u8..3,
+    ) {
+        let (_root, input, output) = temp_in_out();
+        let f_dtype = float_dtype(dtype_tag);
+        let f_width = f_dtype.bitsize() / 8;
+
+        // 1. 2D table with exotic NaN / -0.0 bit patterns on untouched rows to prove verbatim byte copy!
+        let mut base_2d_bytes = Vec::with_capacity(rows * cols * f_width);
+        for r in 0..rows {
+            for c in 0..cols {
+                let chunk: Vec<u8> = match f_dtype {
+                    Dtype::BF16 => {
+                        let bits = if (r + c) % 3 == 0 { 0x7fc1_u16 } else { bf16::from_f32((r * 10 + c) as f32).to_bits() };
+                        bits.to_le_bytes().to_vec()
+                    }
+                    Dtype::F16 => {
+                        let bits = if (r + c) % 3 == 0 { 0x7e01_u16 } else { f16::from_f32((r * 10 + c) as f32).to_bits() };
+                        bits.to_le_bytes().to_vec()
+                    }
+                    Dtype::F32 => {
+                        let bits = if (r + c) % 3 == 0 { 0x7fc0_0001_u32 } else { ((r * 10 + c) as f32).to_bits() };
+                        bits.to_le_bytes().to_vec()
+                    }
+                    _ => unreachable!(),
+                };
+                base_2d_bytes.extend_from_slice(&chunk);
+            }
+        }
+        let mut rows_by_index = BTreeMap::new();
+        for r in 0..rows {
+            if (patch_mask >> (r % 16)) & 1 == 1 {
+                let row_vals: Vec<f32> = (0..cols).map(|c| -3.5 + (r + c) as f32 * 0.5).collect();
+                rows_by_index.insert(r, row_vals);
+            }
+        }
+
+        // 2. 1D vector
+        let base_1d_vals: Vec<f32> = (0..vec_len).map(|i| i as f32 * 0.25).collect();
+        let base_1d_bytes = encode_floats(f_dtype, &base_1d_vals);
+        let app_1d_vals: Vec<f32> = (0..vec_k).map(|i| -1.0 - i as f32 * 0.125).collect();
+
+        // 3. 3D expert tensor across BF16, F16, F32, F8_E4M3, U8
+        let exp_dtype = [Dtype::BF16, Dtype::F16, Dtype::F32, Dtype::F8_E4M3, Dtype::U8][usize::from(exp_dtype_tag)];
+        let exp_elem = exp_dtype.bitsize() / 8;
+        let base_3d_bytes: Vec<u8> = (0..(exp_e * exp_d1 * exp_d2 * exp_elem))
+            .map(|i| (i % 120) as u8)
+            .collect();
+        let exp_k_nz = NonZeroUsize::new(exp_k).unwrap();
+        let app_slice_bytes = exp_k * exp_d1 * exp_d2 * exp_elem;
+        let (exp_fill, expected_3d_tail): (RawSliceFill, Vec<u8>) = match fill_mode {
+            0 => (RawSliceFill::Zeros { added_experts: exp_k_nz }, vec![0u8; app_slice_bytes]),
+            1 => {
+                // Pick a byte guaranteed finite across BF16/F16/F32/F8_E4M3/U8 (`0x3c` -> valid normal float in all).
+                let b = if exp_dtype == Dtype::U8 { 0xff } else { 0x3c };
+                (RawSliceFill::RepeatedByte { added_experts: exp_k_nz, byte: b }, vec![b; app_slice_bytes])
+            }
+            _ => {
+                let data_bytes: Vec<u8> = match exp_dtype {
+                    Dtype::BF16 | Dtype::F16 | Dtype::F32 => {
+                        encode_floats(exp_dtype, &vec![1.5_f32; exp_k * exp_d1 * exp_d2])
+                    }
+                    Dtype::F8_E4M3 => vec![encode_f8_e4m3fn(-2.5); app_slice_bytes],
+                    Dtype::U8 => (0..app_slice_bytes).map(|i| (255 - (i % 256)) as u8).collect(),
+                    _ => unreachable!(),
+                };
+                (
+                    RawSliceFill::Bytes { added_experts: exp_k_nz, data_bytes: data_bytes.clone() },
+                    data_bytes,
+                )
+            }
+        };
+
+        write_shard(
+            &input,
+            "s0.safetensors",
+            &[
+                ("embed".into(), f_dtype, vec![rows, cols], base_2d_bytes.clone()),
+                ("bias".into(), f_dtype, vec![vec_len], base_1d_bytes.clone()),
+            ],
+        );
+        write_shard(
+            &input,
+            "s1.safetensors",
+            &[("experts".into(), exp_dtype, vec![exp_e, exp_d1, exp_d2], base_3d_bytes.clone())],
+        );
+        fs::write(
+            input.join("model.safetensors.index.json"),
+            serde_json::to_vec(&json!({
+                "weight_map": {
+                    "embed": "s0.safetensors",
+                    "bias": "s0.safetensors",
+                    "experts": "s1.safetensors"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut plan = CheckpointPatchPlan::default();
+        plan.insert_edit("embed", TensorEdit::ReplaceRows2D { rows_by_index: rows_by_index.clone() }).unwrap();
+        plan.insert_edit(
+            "bias",
+            TensorEdit::AppendVec1D {
+                fill: RowFill::Values {
+                    added_rows: NonZeroUsize::new(vec_k).unwrap(),
+                    data: app_1d_vals.clone(),
+                },
+            },
+        ).unwrap();
+        plan.insert_edit("experts", TensorEdit::AppendExperts3D { fill: exp_fill }).unwrap();
+
+        let receipt = apply_checkpoint_patch(&input, &output, &plan).unwrap();
+        prop_assert_eq!(receipt.tensors_modified, 3);
+        prop_assert_eq!(
+            receipt.tensor_byte_delta,
+            (vec_k * f_width + app_slice_bytes) as i64
+        );
+
+        let s0_bytes = fs::read(output.join("s0.safetensors")).unwrap();
+        let s0 = SafeTensors::deserialize(&s0_bytes).unwrap();
+        let out_embed = s0.tensor("embed").unwrap();
+        prop_assert_eq!(out_embed.shape(), &[rows, cols]);
+        let row_stride = cols * f_width;
+        for r in 0..rows {
+            let actual_row = &out_embed.data()[r * row_stride..(r + 1) * row_stride];
+            if let Some(rep) = rows_by_index.get(&r) {
+                let expected_row = encode_floats(f_dtype, rep);
+                prop_assert_eq!(actual_row, expected_row.as_slice());
+            } else {
+                prop_assert_eq!(actual_row, &base_2d_bytes[r * row_stride..(r + 1) * row_stride]);
+            }
+        }
+
+        let out_bias = s0.tensor("bias").unwrap();
+        prop_assert_eq!(out_bias.shape(), &[vec_len + vec_k]);
+        prop_assert_eq!(&out_bias.data()[..base_1d_bytes.len()], base_1d_bytes.as_slice());
+        let expected_app_1d = encode_floats(f_dtype, &app_1d_vals);
+        prop_assert_eq!(
+            &out_bias.data()[base_1d_bytes.len()..],
+            expected_app_1d.as_slice()
+        );
+
+        let s1_bytes = fs::read(output.join("s1.safetensors")).unwrap();
+        let s1 = SafeTensors::deserialize(&s1_bytes).unwrap();
+        let out_exp = s1.tensor("experts").unwrap();
+        prop_assert_eq!(out_exp.shape(), &[exp_e + exp_k, exp_d1, exp_d2]);
+        prop_assert_eq!(&out_exp.data()[..base_3d_bytes.len()], base_3d_bytes.as_slice());
+        prop_assert_eq!(&out_exp.data()[base_3d_bytes.len()..], expected_3d_tail.as_slice());
+    }
+}
+
+#[test]
+fn new_tensor_edits_reject_invalid_ranks_bounds_and_f8_nan_before_staging() {
+    let (_root, input, output) = temp_in_out();
+    write_shard(
+        &input,
+        "model.safetensors",
+        &[
+            (
+                "mat".into(),
+                Dtype::F16,
+                vec![2, 2],
+                encode_floats(Dtype::F16, &[1.0; 4]),
+            ),
+            (
+                "vec".into(),
+                Dtype::F32,
+                vec![3],
+                encode_floats(Dtype::F32, &[0.0; 3]),
+            ),
+            (
+                "exp_fp8".into(),
+                Dtype::F8_E4M3,
+                vec![2, 2, 2],
+                vec![0u8; 8],
+            ),
+            (
+                "exp_f16".into(),
+                Dtype::F16,
+                vec![2, 1, 2],
+                encode_floats(Dtype::F16, &[1.0; 4]),
+            ),
+        ],
+    );
+    let one = NonZeroUsize::new(1).unwrap();
+
+    // 1. ReplaceRows2D OOB row index
+    let mut p = CheckpointPatchPlan::default();
+    p.insert_edit(
+        "mat",
+        TensorEdit::ReplaceRows2D {
+            rows_by_index: BTreeMap::from([(2, vec![1.0, 2.0])]),
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        apply_checkpoint_patch(&input, &output, &p),
+        Err(SurgeonError::RowIndexOutOfBounds {
+            row_index: 2,
+            num_rows: 2,
+            ..
+        })
+    ));
+    assert!(!output.exists());
+
+    // 2. ReplaceRows2D F16 overflow (`70000.0 -> Inf`) reports exact (row, col)
+    let mut p = CheckpointPatchPlan::default();
+    p.insert_edit(
+        "mat",
+        TensorEdit::ReplaceRows2D {
+            rows_by_index: BTreeMap::from([(1, vec![1.0, 70_000.0])]),
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        apply_checkpoint_patch(&input, &output, &p),
+        Err(SurgeonError::NonFiniteResult { row: 1, col: 1, .. })
+    ));
+
+    // 3. AppendVec1D rank mismatch on 2D matrix
+    let mut p = CheckpointPatchPlan::default();
+    p.insert_edit(
+        "mat",
+        TensorEdit::AppendVec1D {
+            fill: RowFill::Zeros { added_rows: one },
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        apply_checkpoint_patch(&input, &output, &p),
+        Err(SurgeonError::UnexpectedRank {
+            expected_rank: 1,
+            ..
+        })
+    ));
+
+    // 4. AppendExperts3D F8_E4M3 0x7f NaN byte rejected with exact coordinates `(2 * 2 + 1, 0) = (5, 0)`
+    let mut p = CheckpointPatchPlan::default();
+    p.insert_edit(
+        "exp_fp8",
+        TensorEdit::append_experts_bytes(one, vec![0, 0, 0x7f, 0]),
+    )
+    .unwrap();
+    assert!(matches!(
+        apply_checkpoint_patch(&input, &output, &p),
+        Err(SurgeonError::NonFiniteResult { row: 5, col: 0, .. })
+    ));
+
+    // 5. AppendExperts3D RepeatedByte(0xff) on F8_E4M3 rejected
+    let mut p = CheckpointPatchPlan::default();
+    p.insert_edit(
+        "exp_fp8",
+        TensorEdit::append_experts_repeated_byte(one, 0xff),
+    )
+    .unwrap();
+    assert!(matches!(
+        apply_checkpoint_patch(&input, &output, &p),
+        Err(SurgeonError::NonFiniteResult { row: 4, col: 0, .. })
+    ));
+
+    // 6. AppendExperts3D F16 NaN in Bytes rejected
+    let mut p = CheckpointPatchPlan::default();
+    p.insert_edit(
+        "exp_f16",
+        TensorEdit::append_experts_bytes(one, vec![0x00, 0x00, 0x01, 0x7e]),
+    )
+    .unwrap();
+    assert!(matches!(
+        apply_checkpoint_patch(&input, &output, &p),
+        Err(SurgeonError::NonFiniteResult { row: 2, col: 1, .. })
+    ));
+    assert!(!output.exists());
+}
+
+#[test]
+fn sharded_tml_raw_nvfp4_and_mxfp8_widen_plan_matches_forward_oracle() {
+    let (_root, input, output) = temp_in_out();
+    let d = 64usize;
+    let moe_inter = 64usize; // divisible by 32
+    let base_e = 10usize;
+    let k_append = 2usize;
+    let vocab_rows = 256usize;
+
+    // Shard 1: Untied TML vocab (`embed` + `unembed`)
+    let embed_init: Vec<f32> = (0..(vocab_rows * d))
+        .map(|i| (i % 29) as f32 * 0.05)
+        .collect();
+    let unembed_init: Vec<f32> = (0..(vocab_rows * d))
+        .map(|i| -((i % 31) as f32) * 0.04)
+        .collect();
+    write_shard(
+        &input,
+        "shard-vocab.safetensors",
+        &[
+            (
+                "model.llm.embed.weight".into(),
+                Dtype::BF16,
+                vec![vocab_rows, d],
+                encode_floats(Dtype::BF16, &embed_init),
+            ),
+            (
+                "model.llm.unembed.weight".into(),
+                Dtype::BF16,
+                vec![vocab_rows, d],
+                encode_floats(Dtype::BF16, &unembed_init),
+            ),
+        ],
+    );
+
+    // Shard 2: Untouched vision tower shard (verifies HardlinkUnmodifiedShards)
+    write_shard(
+        &input,
+        "shard-vision.safetensors",
+        &[(
+            "model.visual.backbone.layers.0.mlp.c_fc.weight".into(),
+            Dtype::BF16,
+            vec![16, 16],
+            encode_floats(Dtype::BF16, &[0.25; 256]),
+        )],
+    );
+
+    // Shard 3: NVFP4 layer 0 (`w13_weight` U8, `w13_weight_scale` F8_E4M3, `w13_weight_amax` F32 [E], `outer_scale_denominator` F32 [1])
+    let base_rw_l0: Vec<f32> = (0..(base_e * d))
+        .map(|i| ((i % 13) as f32 - 6.0) * 0.05)
+        .collect();
+    let base_rb_l0: Vec<f32> = (0..base_e).map(|e| -0.01 * e as f32).collect();
+    write_shard(
+        &input,
+        "shard-nvfp4.safetensors",
+        &[
+            (
+                "model.llm.layers.0.mlp.gate.weight".into(),
+                Dtype::BF16,
+                vec![base_e, d],
+                encode_floats(Dtype::BF16, &base_rw_l0),
+            ),
+            (
+                "model.llm.layers.0.mlp.gate.bias".into(),
+                Dtype::F32,
+                vec![base_e],
+                encode_floats(Dtype::F32, &base_rb_l0),
+            ),
+            (
+                "model.llm.layers.0.mlp.experts.w13_weight".into(),
+                Dtype::U8,
+                vec![base_e, 2 * moe_inter, d / 2],
+                vec![0x21; base_e * 2 * moe_inter * (d / 2)],
+            ),
+            (
+                "model.llm.layers.0.mlp.experts.w13_weight_scale".into(),
+                Dtype::F8_E4M3,
+                vec![base_e, 2 * moe_inter, d / 16],
+                vec![0x38; base_e * 2 * moe_inter * (d / 16)],
+            ),
+            (
+                "model.llm.layers.0.mlp.experts.w13_weight_amax".into(),
+                Dtype::F32,
+                vec![base_e],
+                encode_floats(Dtype::F32, &[1.25; 10]),
+            ),
+            (
+                "model.llm.layers.0.mlp.experts.w13_weight_outer_scale_denominator".into(),
+                Dtype::F32,
+                vec![1],
+                encode_floats(Dtype::F32, &[2688.0]),
+            ),
+            (
+                "model.llm.layers.0.mlp.experts.w2_weight".into(),
+                Dtype::U8,
+                vec![base_e, d, moe_inter / 2],
+                vec![0x12; base_e * d * (moe_inter / 2)],
+            ),
+            (
+                "model.llm.layers.0.mlp.experts.w2_weight_scale".into(),
+                Dtype::F8_E4M3,
+                vec![base_e, d, moe_inter / 16],
+                vec![0x38; base_e * d * (moe_inter / 16)],
+            ),
+            (
+                "model.llm.layers.0.mlp.experts.w2_weight_amax".into(),
+                Dtype::F32,
+                vec![base_e],
+                encode_floats(Dtype::F32, &[0.75; 10]),
+            ),
+            (
+                "model.llm.layers.0.mlp.experts.w2_weight_outer_scale_denominator".into(),
+                Dtype::F32,
+                vec![1],
+                encode_floats(Dtype::F32, &[2688.0]),
+            ),
+        ],
+    );
+
+    // Shard 4: MXFP8 layers 21 (untouched) & 22 (target)
+    let base_gu_f32: Vec<f32> = (0..(base_e * 2 * moe_inter * d))
+        .map(|i| ((i % 23) as f32 - 11.0) * 0.03)
+        .collect();
+    let base_dn_f32: Vec<f32> = (0..(base_e * d * moe_inter))
+        .map(|i| ((i % 19) as f32 - 9.0) * 0.02)
+        .collect();
+    let (gu_q, gu_sc) = quantize_mxfp8_1x32(&base_gu_f32).unwrap();
+    let (dn_q, dn_sc) = quantize_mxfp8_1x32(&base_dn_f32).unwrap();
+    let base_rw_l22: Vec<f32> = (0..(base_e * d))
+        .map(|i| ((i % 11) as f32 - 5.0) * 0.02)
+        .collect();
+    let base_rb_l22: Vec<f32> = (0..base_e).map(|e| -0.002 * e as f32).collect();
+
+    let mut mxfp8_tensors = Vec::new();
+    for l in [21usize, 22] {
+        mxfp8_tensors.extend([
+            (
+                format!("model.llm.layers.{l}.mlp.gate.weight"),
+                Dtype::BF16,
+                vec![base_e, d],
+                encode_floats(Dtype::BF16, &base_rw_l22),
+            ),
+            (
+                format!("model.llm.layers.{l}.mlp.gate.bias"),
+                Dtype::F32,
+                vec![base_e],
+                encode_floats(Dtype::F32, &base_rb_l22),
+            ),
+            (
+                format!("model.llm.layers.{l}.mlp.experts.w13_weight"),
+                Dtype::F8_E4M3,
+                vec![base_e, 2 * moe_inter, d],
+                gu_q.clone(),
+            ),
+            (
+                format!("model.llm.layers.{l}.mlp.experts.w13_weight_scale"),
+                Dtype::U8,
+                vec![base_e, 2 * moe_inter, d / 32],
+                gu_sc.clone(),
+            ),
+            (
+                format!("model.llm.layers.{l}.mlp.experts.w2_weight"),
+                Dtype::F8_E4M3,
+                vec![base_e, d, moe_inter],
+                dn_q.clone(),
+            ),
+            (
+                format!("model.llm.layers.{l}.mlp.experts.w2_weight_scale"),
+                Dtype::U8,
+                vec![base_e, d, moe_inter / 32],
+                dn_sc.clone(),
+            ),
+        ]);
+    }
+    write_shard(&input, "shard-mxfp8.safetensors", &mxfp8_tensors);
+
+    let mut weight_map = serde_json::Map::new();
+    for (shard_file, names) in [
+        (
+            "shard-vocab.safetensors",
+            vec!["model.llm.embed.weight", "model.llm.unembed.weight"],
+        ),
+        (
+            "shard-vision.safetensors",
+            vec!["model.visual.backbone.layers.0.mlp.c_fc.weight"],
+        ),
+        (
+            "shard-nvfp4.safetensors",
+            vec![
+                "model.llm.layers.0.mlp.gate.weight",
+                "model.llm.layers.0.mlp.gate.bias",
+                "model.llm.layers.0.mlp.experts.w13_weight",
+                "model.llm.layers.0.mlp.experts.w13_weight_scale",
+                "model.llm.layers.0.mlp.experts.w13_weight_amax",
+                "model.llm.layers.0.mlp.experts.w13_weight_outer_scale_denominator",
+                "model.llm.layers.0.mlp.experts.w2_weight",
+                "model.llm.layers.0.mlp.experts.w2_weight_scale",
+                "model.llm.layers.0.mlp.experts.w2_weight_amax",
+                "model.llm.layers.0.mlp.experts.w2_weight_outer_scale_denominator",
+            ],
+        ),
+    ] {
+        for n in names {
+            weight_map.insert(n.into(), json!(shard_file));
+        }
+    }
+    for (n, _, _, _) in &mxfp8_tensors {
+        weight_map.insert(n.clone(), json!("shard-mxfp8.safetensors"));
+    }
+    fs::write(
+        input.join("model.safetensors.index.json"),
+        serde_json::to_vec(&json!({ "weight_map": weight_map })).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        input.join("config.json"),
+        serde_json::to_vec(&json!({
+            "model_type": "inkling2_loop",
+            "text_config": {
+                "n_routed_experts": base_e,
+                "intermediate_size": moe_inter,
+                "hidden_size": d
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    for aux in [
+        "processor_config.json",
+        "tokenizer_config.json",
+        "special_tokens_map.json",
+        "chat_template.jinja",
+    ] {
+        fs::write(input.join(aux), format!("{{\"aux\": \"{aux}\"}}\n")).unwrap();
+    }
+
+    // Build 1 active Zener-diode slot on layer 22 (with `added_experts = 2`, so expert 11 is dead-padded!).
+    let mut router_row_0 = vec![0.0_f32; d];
+    router_row_0[0] = 8.0; // fires strongly when x[0] > 0
+    let w_gate_0: Vec<f32> = (0..d)
+        .map(|j| {
+            if j == 0 {
+                2.5
+            } else {
+                ((j % 7) as f32 - 3.0) * 0.15
+            }
+        })
+        .collect();
+    let w_up_0: Vec<f32> = (0..d).map(|j| ((j % 9) as f32 - 4.0) * 0.2).collect();
+    let w_down_0: Vec<f32> = (0..d).map(|r| ((r % 11) as f32 - 5.0) * 0.25).collect();
+
+    let mut widen = InklingMoEWidenPlan::new(d);
+    widen.expected_moe_intermediate_size = Some(moe_inter);
+    widen.added_experts = k_append;
+    widen.output_strategy = OutputStrategy::HardlinkUnmodifiedShards;
+    widen
+        .target_layers
+        .push(InklingLayerExpertSpec::single_slot(
+            22,
+            router_row_0.clone(),
+            vec![-0.005],
+            w_gate_0.clone(),
+            w_up_0.clone(),
+            w_down_0.clone(),
+        ));
+    widen.vocab_patches = vec![
+        VocabRowPatchSpec {
+            token_id: 42,
+            embed_row: vec![1.25; d],
+            unembed_row: None, // inbound role envelope leaves unembed untouched at row 42
+        },
+        VocabRowPatchSpec {
+            token_id: 50,
+            embed_row: vec![-0.75; d],
+            unembed_row: Some(vec![2.5; d]),
+        },
+    ];
+
+    let patch_plan = widen.into_patch_plan(&input).unwrap();
+    let receipt = apply_checkpoint_patch(&input, &output, &patch_plan).unwrap();
+    assert_eq!(receipt.topology, CheckpointTopology::ShardedIndex);
+
+    // Vision shard must be untouched and hardlinked.
+    let vis_rec = receipt
+        .shards
+        .iter()
+        .find(|s| s.filename == "shard-vision.safetensors")
+        .unwrap();
+    assert_eq!(vis_rec.disposition, ShardDisposition::UnmodifiedHardlinked);
+
+    // Auxiliaries including processor_config.json copied.
+    for aux in [
+        "processor_config.json",
+        "tokenizer_config.json",
+        "special_tokens_map.json",
+        "chat_template.jinja",
+    ] {
+        assert_eq!(
+            fs::read_to_string(output.join(aux)).unwrap(),
+            format!("{{\"aux\": \"{aux}\"}}\n")
+        );
+    }
+
+    // Config updated: `text_config.n_routed_experts == 12`
+    let out_cfg: Value =
+        serde_json::from_slice(&fs::read(output.join("config.json")).unwrap()).unwrap();
+    assert_eq!(
+        out_cfg["text_config"]["n_routed_experts"],
+        base_e + k_append
+    );
+
+    // Check untied vocab rows: row 42 unembed untouched, row 50 both replaced!
+    let vocab_bytes = fs::read(output.join("shard-vocab.safetensors")).unwrap();
+    let vocab_st = SafeTensors::deserialize(&vocab_bytes).unwrap();
+    let emb_f32 = decode_floats(
+        Dtype::BF16,
+        vocab_st.tensor("model.llm.embed.weight").unwrap().data(),
+    );
+    let unemb_f32 = decode_floats(
+        Dtype::BF16,
+        vocab_st.tensor("model.llm.unembed.weight").unwrap().data(),
+    );
+    assert_eq!(&emb_f32[42 * d..43 * d], vec![1.25_f32; d].as_slice());
+    assert_eq!(&emb_f32[50 * d..51 * d], vec![-0.75_f32; d].as_slice());
+    let orig_unemb_bf16 = decode_floats(Dtype::BF16, &encode_floats(Dtype::BF16, &unembed_init));
+    assert_eq!(&unemb_f32[42 * d..43 * d], &orig_unemb_bf16[42 * d..43 * d]);
+    assert_eq!(&unemb_f32[50 * d..51 * d], vec![2.5_f32; d].as_slice());
+
+    // Check NVFP4 layer 0: widened to 12 experts, outer_scale_denominator still [1], dead experts never enter top-8!
+    let nv_bytes = fs::read(output.join("shard-nvfp4.safetensors")).unwrap();
+    let nv_st = SafeTensors::deserialize(&nv_bytes).unwrap();
+    assert_eq!(
+        nv_st
+            .tensor("model.llm.layers.0.mlp.experts.w13_weight")
+            .unwrap()
+            .shape(),
+        &[12, 2 * moe_inter, d / 2]
+    );
+    assert_eq!(
+        nv_st
+            .tensor("model.llm.layers.0.mlp.experts.w13_weight_amax")
+            .unwrap()
+            .shape(),
+        &[12]
+    );
+    assert_eq!(
+        nv_st
+            .tensor("model.llm.layers.0.mlp.experts.w13_weight_outer_scale_denominator")
+            .unwrap()
+            .shape(),
+        &[1]
+    );
+    let l0_rw = decode_floats(
+        Dtype::BF16,
+        nv_st
+            .tensor("model.llm.layers.0.mlp.gate.weight")
+            .unwrap()
+            .data(),
+    );
+    let l0_rb = decode_floats(
+        Dtype::F32,
+        nv_st
+            .tensor("model.llm.layers.0.mlp.gate.bias")
+            .unwrap()
+            .data(),
+    );
+    assert_eq!(&l0_rb[base_e..], &[-1.0, -1.0]);
+
+    let mut x_probe = vec![0.2_f32; d];
+    x_probe[0] = 2.0;
+    let top8_l0 = ref_inkling_topk_router(&x_probe, &l0_rw, &l0_rb, 12, d, 8, 8.0);
+    assert!(
+        top8_l0.iter().all(|&(idx, _)| idx < base_e),
+        "dead NVFP4 experts must never enter top-8"
+    );
+
+    // Check MXFP8 layer 21 (untouched) vs layer 22 (active expert 10 + dead expert 11) with Interleave(dim=1)!
+    let mx_bytes = fs::read(output.join("shard-mxfp8.safetensors")).unwrap();
+    let mx_st = SafeTensors::deserialize(&mx_bytes).unwrap();
+
+    let l21_gu_sc = mx_st
+        .tensor("model.llm.layers.21.mlp.experts.w13_weight_scale")
+        .unwrap()
+        .data();
+    assert!(l21_gu_sc[base_e * 2 * moe_inter * (d / 32)..]
+        .iter()
+        .all(|&s| s == MXFP8_NEUTRAL_SCALE_E8M0));
+
+    let l22_rw = decode_floats(
+        Dtype::BF16,
+        mx_st
+            .tensor("model.llm.layers.22.mlp.gate.weight")
+            .unwrap()
+            .data(),
+    );
+    let l22_rb = decode_floats(
+        Dtype::F32,
+        mx_st
+            .tensor("model.llm.layers.22.mlp.gate.bias")
+            .unwrap()
+            .data(),
+    );
+    assert_eq!(l22_rb[10], -0.005);
+    assert_eq!(l22_rb[11], -1.0);
+
+    let top8_l22 = ref_inkling_topk_router(&x_probe, &l22_rw, &l22_rb, 12, d, 8, 8.0);
+    assert!(
+        top8_l22.iter().any(|&(idx, _)| idx == 10),
+        "compiled expert 10 must enter top-8 on positive probe"
+    );
+    assert!(
+        top8_l22.iter().all(|&(idx, _)| idx != 11),
+        "dead-padded expert 11 must never enter top-8"
+    );
+
+    let l22_gu_raw = dequantize_mxfp8_1x32(
+        mx_st
+            .tensor("model.llm.layers.22.mlp.experts.w13_weight")
+            .unwrap()
+            .data(),
+        mx_st
+            .tensor("model.llm.layers.22.mlp.experts.w13_weight_scale")
+            .unwrap()
+            .data(),
+    )
+    .unwrap();
+    // Apply transformers' exact `Interleave(dim=1)` de-interleaving (`w13_weight -> gate_up_proj`)!
+    let l22_gu_concat = ref_deinterleave_dim1(&l22_gu_raw, 12, moe_inter, d);
+    let l22_dn = dequantize_mxfp8_1x32(
+        mx_st
+            .tensor("model.llm.layers.22.mlp.experts.w2_weight")
+            .unwrap()
+            .data(),
+        mx_st
+            .tensor("model.llm.layers.22.mlp.experts.w2_weight_scale")
+            .unwrap()
+            .data(),
+    )
+    .unwrap();
+
+    let exp10_gu = &l22_gu_concat[10 * 2 * moe_inter * d..11 * 2 * moe_inter * d];
+    let exp10_dn = &l22_dn[10 * d * moe_inter..11 * d * moe_inter];
+    let actual_out = ref_eval_expert(&x_probe, exp10_gu, exp10_dn, moe_inter, d);
+
+    // Exact 1-slot analytical Zener-diode output (`slice 0` only):
+    let g_exact: f64 = (0..d)
+        .map(|j| f64::from(x_probe[j]) * f64::from(w_gate_0[j]))
+        .sum();
+    let u_exact: f64 = (0..d)
+        .map(|j| f64::from(x_probe[j]) * f64::from(w_up_0[j]))
+        .sum();
+    let act0 = ref_softcapped_swiglu(g_exact, u_exact);
+    let expected_out: Vec<f64> = (0..d).map(|r| act0 * f64::from(w_down_0[r])).collect();
+
+    let norm_sq: f64 = expected_out.iter().map(|v| v * v).sum();
+    let err_sq: f64 = expected_out
+        .iter()
+        .zip(actual_out.iter())
+        .map(|(a, b)| (a - b) * (a - b))
+        .sum();
+    let rel_err = (err_sq / norm_sq).sqrt();
+    assert!(
+        rel_err < 0.05,
+        "Expert 10 MXFP8 1-slot forward output relative error {rel_err:.5} >= 0.05"
+    );
+}
+
+#[test]
+fn hf_conditional_gen_blocks_scales_576_and_bf16_experts_widen_cleanly() {
+    // Part A: `HfConditionalGen` with `.blocks` / `.scales` / `.global_scale` and `moe_inter = 576`!
+    let (_root, input, output) = temp_in_out();
+    let d = 64usize;
+    let moe_inter = 576usize;
+    let base_e = 8usize;
+    let k_append = 2usize;
+
+    let nv_gu_blocks = vec![0u8; base_e * (2 * moe_inter) * (d / 2)];
+    let nv_gu_scales = vec![0u8; base_e * (2 * moe_inter) * (d / 16)];
+    let nv_dn_blocks = vec![0u8; base_e * d * (moe_inter / 2)];
+    let nv_dn_scales = vec![0u8; base_e * d * (moe_inter / 16)];
+
+    let mx_gu_blocks = vec![0u8; base_e * (2 * moe_inter) * d];
+    let mx_gu_scales = vec![MXFP8_NEUTRAL_SCALE_E8M0; base_e * (2 * moe_inter) * (d / 32)];
+    let mx_dn_blocks = vec![0u8; base_e * d * moe_inter];
+    let mx_dn_scales = vec![MXFP8_NEUTRAL_SCALE_E8M0; base_e * d * (moe_inter / 32)];
+
+    write_shard(
+        &input,
+        "model.safetensors",
+        &[
+            (
+                "model.language_model.embed_tokens.weight".into(),
+                Dtype::BF16,
+                vec![128, d],
+                encode_floats(Dtype::BF16, &[0.1; 128 * 64]),
+            ),
+            (
+                "lm_head.weight".into(),
+                Dtype::BF16,
+                vec![96, d],
+                encode_floats(Dtype::BF16, &[0.2; 96 * 64]),
+            ),
+            // Layer 0: NVFP4 `.blocks` / `.scales` + per-expert `[E]` `global_scale`
+            (
+                "model.language_model.layers.0.mlp.gate.weight".into(),
+                Dtype::F32,
+                vec![base_e, d],
+                encode_floats(Dtype::F32, &[0.0; 8 * 64]),
+            ),
+            (
+                "model.language_model.layers.0.mlp.gate.e_score_correction_bias".into(),
+                Dtype::F32,
+                vec![base_e],
+                encode_floats(Dtype::F32, &[0.0; 8]),
+            ),
+            (
+                "model.language_model.layers.0.mlp.experts.gate_up_proj.blocks".into(),
+                Dtype::U8,
+                vec![base_e, 2 * moe_inter, d / 2],
+                nv_gu_blocks,
+            ),
+            (
+                "model.language_model.layers.0.mlp.experts.gate_up_proj.scales".into(),
+                Dtype::U8,
+                vec![base_e, 2 * moe_inter, d / 16],
+                nv_gu_scales,
+            ),
+            (
+                "model.language_model.layers.0.mlp.experts.gate_up_proj.global_scale".into(),
+                Dtype::F32,
+                vec![base_e],
+                encode_floats(Dtype::F32, &[1.0; 8]),
+            ),
+            (
+                "model.language_model.layers.0.mlp.experts.down_proj.blocks".into(),
+                Dtype::U8,
+                vec![base_e, d, moe_inter / 2],
+                nv_dn_blocks,
+            ),
+            (
+                "model.language_model.layers.0.mlp.experts.down_proj.scales".into(),
+                Dtype::U8,
+                vec![base_e, d, moe_inter / 16],
+                nv_dn_scales,
+            ),
+            (
+                "model.language_model.layers.0.mlp.experts.down_proj.global_scale".into(),
+                Dtype::F32,
+                vec![1],
+                encode_floats(Dtype::F32, &[1.0]),
+            ),
+            // Layer 20: MXFP8 `.blocks` / `.scales`
+            (
+                "model.language_model.layers.20.mlp.gate.weight".into(),
+                Dtype::F32,
+                vec![base_e, d],
+                encode_floats(Dtype::F32, &[0.0; 8 * 64]),
+            ),
+            (
+                "model.language_model.layers.20.mlp.gate.e_score_correction_bias".into(),
+                Dtype::F32,
+                vec![base_e],
+                encode_floats(Dtype::F32, &[0.0; 8]),
+            ),
+            (
+                "model.language_model.layers.20.mlp.experts.gate_up_proj.blocks".into(),
+                Dtype::F8_E4M3,
+                vec![base_e, 2 * moe_inter, d],
+                mx_gu_blocks,
+            ),
+            (
+                "model.language_model.layers.20.mlp.experts.gate_up_proj.scales".into(),
+                Dtype::U8,
+                vec![base_e, 2 * moe_inter, d / 32],
+                mx_gu_scales,
+            ),
+            (
+                "model.language_model.layers.20.mlp.experts.down_proj.blocks".into(),
+                Dtype::F8_E4M3,
+                vec![base_e, d, moe_inter],
+                mx_dn_blocks,
+            ),
+            (
+                "model.language_model.layers.20.mlp.experts.down_proj.scales".into(),
+                Dtype::U8,
+                vec![base_e, d, moe_inter / 32],
+                mx_dn_scales,
+            ),
+        ],
+    );
+    fs::write(
+        input.join("config.json"),
+        serde_json::to_vec(&json!({
+            "num_local_experts": base_e,
+            "text_config": { "num_local_experts": base_e }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let w_gate = vec![1.5_f32; k_append * d];
+    let w_up = vec![-1.0_f32; k_append * d];
+    let mut w_down_cols = vec![0.0_f32; d * k_append];
+    for r in 0..d {
+        w_down_cols[r * k_append] = 0.5;
+        w_down_cols[r * k_append + 1] = -0.25;
+    }
+
+    let mut plan = InklingMoEWidenPlan::new(d);
+    plan.expected_moe_intermediate_size = Some(moe_inter);
+    plan.added_experts = k_append;
+    plan.target_layers.push(InklingLayerExpertSpec::single_slot(
+        20,
+        vec![0.25_f32; k_append * d],
+        vec![-0.02, -0.03],
+        w_gate.clone(),
+        w_up.clone(),
+        w_down_cols.clone(),
+    ));
+    // Role-only vocab patch (`unembed_row: None`) must NOT touch `lm_head.weight`!
+    plan.vocab_patches.push(VocabRowPatchSpec {
+        token_id: 12,
+        embed_row: vec![3.0; d],
+        unembed_row: None,
+    });
+
+    let lowered = plan.into_patch_plan(&input).unwrap();
+    assert!(!lowered.edits().contains_key("lm_head.weight"));
+    apply_checkpoint_patch(&input, &output, &lowered).unwrap();
+
+    let out_cfg: Value =
+        serde_json::from_slice(&fs::read(output.join("config.json")).unwrap()).unwrap();
+    assert_eq!(out_cfg["num_local_experts"], 10);
+    assert_eq!(out_cfg["text_config"]["num_local_experts"], 10);
+
+    let out_bytes = fs::read(output.join("model.safetensors")).unwrap();
+    let st = SafeTensors::deserialize(&out_bytes).unwrap();
+    // Per-expert [8] global_scale widened to [10]; scalar [1] global_scale kept [1]!
+    assert_eq!(
+        st.tensor("model.language_model.layers.0.mlp.experts.gate_up_proj.global_scale")
+            .unwrap()
+            .shape(),
+        &[10]
+    );
+    assert_eq!(
+        st.tensor("model.language_model.layers.0.mlp.experts.down_proj.global_scale")
+            .unwrap()
+            .shape(),
+        &[1]
+    );
+
+    // ConcatenatedHalves check on `gate_up_proj.blocks`: slice 0 at row 0 (gate) and row 576 (up), rows 1..576 zero!
+    let l20_gu = dequantize_mxfp8_1x32(
+        st.tensor("model.language_model.layers.20.mlp.experts.gate_up_proj.blocks")
+            .unwrap()
+            .data(),
+        st.tensor("model.language_model.layers.20.mlp.experts.gate_up_proj.scales")
+            .unwrap()
+            .data(),
+    )
+    .unwrap();
+    let e8_gu = &l20_gu[8 * 2 * moe_inter * d..9 * 2 * moe_inter * d];
+    assert_eq!(&e8_gu[0..d], vec![1.5_f32; d].as_slice());
+    assert!(e8_gu[d..moe_inter * d].iter().all(|&v| v == 0.0));
+    assert_eq!(
+        &e8_gu[moe_inter * d..(moe_inter + 1) * d],
+        vec![-1.0_f32; d].as_slice()
+    );
+    assert!(e8_gu[(moe_inter + 1) * d..].iter().all(|&v| v == 0.0));
+
+    // Part B: `HfCausalLm` BF16 3D experts + `MultiSlicePerExpert` + image_token/OOB rejection!
+    let (_root2, in2, out2) = temp_in_out();
+    write_shard(
+        &in2,
+        "model.safetensors",
+        &[
+            (
+                "model.embed_tokens.weight".into(),
+                Dtype::BF16,
+                vec![32, 8],
+                encode_floats(Dtype::BF16, &[0.0; 256]),
+            ),
+            (
+                "lm_head.weight".into(),
+                Dtype::BF16,
+                vec![32, 8],
+                encode_floats(Dtype::BF16, &[0.0; 256]),
+            ),
+            (
+                "model.layers.20.mlp.gate.weight".into(),
+                Dtype::BF16,
+                vec![4, 8],
+                encode_floats(Dtype::BF16, &[0.0; 32]),
+            ),
+            (
+                "model.layers.20.mlp.gate.e_score_correction_bias".into(),
+                Dtype::F32,
+                vec![4],
+                encode_floats(Dtype::F32, &[0.0; 4]),
+            ),
+            (
+                "model.layers.20.mlp.experts.gate_up_proj".into(),
+                Dtype::BF16,
+                vec![4, 12, 8],
+                encode_floats(Dtype::BF16, &[0.0; 384]),
+            ),
+            (
+                "model.layers.20.mlp.experts.down_proj".into(),
+                Dtype::BF16,
+                vec![4, 8, 6],
+                encode_floats(Dtype::BF16, &[0.0; 192]),
+            ),
+        ],
+    );
+    let mut bf_plan = InklingMoEWidenPlan::new(8);
+    bf_plan.update_config_num_experts = false;
+    bf_plan.added_experts = 1;
+    bf_plan
+        .target_layers
+        .push(InklingLayerExpertSpec::multi_slice(
+            20,
+            NonZeroUsize::new(2).unwrap(),
+            vec![0.5; 8],
+            vec![-0.01],
+            vec![2.0; 16],
+            vec![3.0; 16],
+            vec![0.25; 16],
+        ));
+    let bf_lowered = bf_plan.clone().into_patch_plan(&in2).unwrap();
+    apply_checkpoint_patch(&in2, &out2, &bf_lowered).unwrap();
+    let bf_st_bytes = fs::read(out2.join("model.safetensors")).unwrap();
+    let bf_st = SafeTensors::deserialize(&bf_st_bytes).unwrap();
+    assert_eq!(
+        bf_st
+            .tensor("model.layers.20.mlp.experts.gate_up_proj")
+            .unwrap()
+            .shape(),
+        &[5, 12, 8]
+    );
+
+    // Reject reserved 200_054 image_token and >= 200_058 OOB in VocabRowPatchSpec
+    let mut bad_img = InklingMoEWidenPlan::new(8);
+    bad_img.vocab_patches.push(VocabRowPatchSpec {
+        token_id: INKLING_IMAGE_TOKEN_ID,
+        embed_row: vec![0.0; 8],
+        unembed_row: None,
+    });
+    assert!(matches!(
+        bad_img.into_patch_plan(&in2),
+        Err(SurgeonError::ConfigMismatch(_))
+    ));
+
+    let mut bad_oob = InklingMoEWidenPlan::new(8);
+    bad_oob.vocab_patches.push(VocabRowPatchSpec {
+        token_id: INKLING_UNPADDED_VOCAB_SIZE,
+        embed_row: vec![0.0; 8],
+        unembed_row: None,
+    });
+    assert!(matches!(
+        bad_oob.into_patch_plan(&in2),
+        Err(SurgeonError::RowIndexOutOfBounds {
+            row_index: 200_058,
+            ..
+        })
+    ));
+}
+
+fn write_synthetic_inkling_tokenizer_dir(dir: &Path, include_model_vocab_unused: bool) {
+    fs::create_dir_all(dir).unwrap();
+    let mut added_tokens = Vec::new();
+    let mut decoder = serde_json::Map::new();
+    let mut additional = Vec::new();
+    let mut vocab = serde_json::Map::new();
+    vocab.insert("hello".into(), json!(0));
+    vocab.insert("world".into(), json!(1));
+
+    let fixed_names = BTreeMap::from([
+        (199_998usize, "<|unused|>"),
+        (199_999, "<|endoftext|>"),
+        (200_000, "<|message_user|>"),
+        (200_001, "<|message_model|>"),
+        (200_003, "<|message_tool|>"),
+        (200_049, "<|content_invoke_tool_json|>"),
+        (200_057, "<|content_invoke_tool_text|>"),
+    ]);
+
+    for tid in 199_998..INKLING_UNPADDED_VOCAB_SIZE {
+        let content = fixed_names
+            .get(&tid)
+            .copied()
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("<|unused_{tid}|>"));
+        added_tokens.push(json!({
+            "id": tid,
+            "content": content,
+            "single_word": false,
+            "lstrip": false,
+            "rstrip": false,
+            "normalized": false,
+            "special": true
+        }));
+        decoder.insert(
+            tid.to_string(),
+            json!({
+                "content": content,
+                "single_word": false,
+                "lstrip": false,
+                "rstrip": false,
+                "normalized": false,
+                "special": true
+            }),
+        );
+        additional.push(json!(content));
+        if include_model_vocab_unused {
+            vocab.insert(content, json!(tid));
+        }
+    }
+
+    let tok_json = json!({
+        "version": "1.0",
+        "added_tokens": added_tokens,
+        "model": {
+            "type": "BPE",
+            "vocab": vocab,
+            "merges": []
+        }
+    });
+    let tok_cfg = json!({
+        "tokenizer_class": "PreTrainedTokenizerFast",
+        "vocab_size": INKLING_UNPADDED_VOCAB_SIZE,
+        "extra_special_tokens": {
+            "endoftext": "<|endoftext|>",
+            "message_user": "<|message_user|>"
+        },
+        "added_tokens_decoder": decoder,
+        "additional_special_tokens": additional
+    });
+    let spec_map = json!({
+        "eos_token": "<|content_model_end_sampling|>",
+        "pad_token": "<|endoftext|>",
+        "additional_special_tokens": [
+            "<|endoftext|>",
+            "<|unused_200040|>",
+            "<|unused_200042|>"
+        ]
+    });
+    let proc_cfg = json!({
+        "processor_class": "Inkling2Processor",
+        "image_token": "<|unused_200054|>"
+    });
+
+    fs::write(
+        dir.join("tokenizer.json"),
+        serde_json::to_vec_pretty(&tok_json).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("tokenizer_config.json"),
+        serde_json::to_vec_pretty(&tok_cfg).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("special_tokens_map.json"),
+        serde_json::to_vec_pretty(&spec_map).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("processor_config.json"),
+        serde_json::to_vec_pretty(&proc_cfg).unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn patch_inkling_tokenizer_dir_rewrites_16_isa_tokens_with_zero_resize_and_guards() {
+    let root = tempfile::tempdir().unwrap();
+    let in_dir = root.path().join("tok_in");
+    let out_dir = root.path().join("tok_out");
+    write_synthetic_inkling_tokenizer_dir(&in_dir, true);
+
+    let isa_16 = [
+        (200_039, "<|content_invoke_tool_fork|>"),
+        (200_040, "<|content_invoke_tool_bash|>"),
+        (200_041, "<|content_invoke_tool_rewind|>"),
+        (200_042, "<|message_child|>"),
+        (200_043, "<|message_peer|>"),
+        (200_044, "<|message_parent|>"),
+        (200_045, "<|content_invoke_tool_broadcast_peer|>"),
+        (200_046, "<|content_invoke_tool_msg_subagent|>"),
+        (200_047, "<|content_invoke_tool_msg_parent|>"),
+        (200_048, "<|content_invoke_tool_respond|>"),
+        (200_050, "<|content_invoke_tool_read|>"),
+        (200_051, "<|content_invoke_tool_rg|>"),
+        (200_052, "<|content_invoke_tool_edit|>"),
+        (200_053, "<|content_invoke_tool_commit|>"),
+        (200_055, "<|content_invoke_tool_escalate|>"),
+        (200_056, "<|content_invoke_tool_fold|>"),
+    ];
+    let specs: Vec<SpecialTokenRewriteSpec> = isa_16
+        .iter()
+        .map(|&(tid, tok)| SpecialTokenRewriteSpec::from_unused(tid, tok))
+        .collect();
+
+    let rewritten = patch_inkling_tokenizer_dir(&in_dir, &out_dir, &specs).unwrap();
+    assert_eq!(rewritten.len(), 16);
+    assert!(out_dir.join("processor_config.json").exists());
+
+    // Idempotent in-place re-application (`out_dir == out_dir`) succeeds cleanly!
+    let rewritten_again = patch_inkling_tokenizer_dir(&out_dir, &out_dir, &specs).unwrap();
+    assert_eq!(rewritten, rewritten_again);
+
+    let tok_in_val: Value =
+        serde_json::from_slice(&fs::read(in_dir.join("tokenizer.json")).unwrap()).unwrap();
+    let tok_out_val: Value =
+        serde_json::from_slice(&fs::read(out_dir.join("tokenizer.json")).unwrap()).unwrap();
+    assert_eq!(
+        tok_out_val["added_tokens"].as_array().unwrap().len(),
+        tok_in_val["added_tokens"].as_array().unwrap().len()
+    );
+    assert_eq!(
+        tok_out_val["model"]["vocab"].as_object().unwrap().len(),
+        tok_in_val["model"]["vocab"].as_object().unwrap().len()
+    );
+    assert_eq!(
+        tok_out_val["model"]["vocab"]["<|content_invoke_tool_bash|>"],
+        200_040
+    );
+    assert!(tok_out_val["model"]["vocab"]
+        .get("<|unused_200040|>")
+        .is_none());
+    // Image token 200_054 remains untouched!
+    assert_eq!(tok_out_val["model"]["vocab"]["<|unused_200054|>"], 200_054);
+
+    let cfg_out_val: Value =
+        serde_json::from_slice(&fs::read(out_dir.join("tokenizer_config.json")).unwrap()).unwrap();
+    assert_eq!(cfg_out_val["vocab_size"], INKLING_UNPADDED_VOCAB_SIZE);
+    assert_eq!(
+        cfg_out_val["added_tokens_decoder"]["200040"]["content"],
+        "<|content_invoke_tool_bash|>"
+    );
+    assert_eq!(
+        cfg_out_val["added_tokens_decoder"]["200054"]["content"],
+        "<|unused_200054|>"
+    );
+
+    let sm_out_val: Value =
+        serde_json::from_slice(&fs::read(out_dir.join("special_tokens_map.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        sm_out_val["additional_special_tokens"],
+        json!([
+            "<|endoftext|>",
+            "<|content_invoke_tool_bash|>",
+            "<|message_child|>"
+        ])
+    );
+
+    // Rejection cases: none may create `bad_out` or mutate `in_dir`!
+    let bad_out = root.path().join("bad_out");
+    let bad_cases: Vec<Vec<SpecialTokenRewriteSpec>> = vec![
+        // 1. Empty specs
+        vec![],
+        // 2. Reserved image_token 200_054
+        vec![SpecialTokenRewriteSpec::from_unused(
+            200_054,
+            "<|hijack_image|>",
+        )],
+        // 3. Out-of-bounds >= 200_058
+        vec![SpecialTokenRewriteSpec::from_unused(200_058, "<|oob|>")],
+        // 4. Duplicate token_id
+        vec![
+            SpecialTokenRewriteSpec::from_unused(200_040, "<|a|>"),
+            SpecialTokenRewriteSpec::from_unused(200_040, "<|b|>"),
+        ],
+        // 5. Duplicate new_token
+        vec![
+            SpecialTokenRewriteSpec::from_unused(200_040, "<|dup|>"),
+            SpecialTokenRewriteSpec::from_unused(200_041, "<|dup|>"),
+        ],
+        // 6. Collision with existing added_token (`<|message_user|>`)
+        vec![SpecialTokenRewriteSpec::from_unused(
+            200_040,
+            "<|message_user|>",
+        )],
+        // 7. Collision with existing base BPE vocab (`"hello"` at id 0)
+        vec![SpecialTokenRewriteSpec::from_unused(200_040, "hello")],
+        // 8. Wrong expected_old_token at id 200_000 (`<|message_user|>` != `<|unused_200000|>`)
+        vec![SpecialTokenRewriteSpec::from_unused(
+            200_000,
+            "<|stolen_user|>",
+        )],
+        // 9. Missing ID from added_tokens (`42` is not in `added_tokens`)
+        vec![SpecialTokenRewriteSpec::from_unused(
+            42,
+            "<|missing_added|>",
+        )],
+    ];
+
+    for (idx, bad_spec) in bad_cases.into_iter().enumerate() {
+        let res = patch_inkling_tokenizer_dir(&in_dir, &bad_out, &bad_spec);
+        assert!(
+            matches!(res, Err(SurgeonError::TokenizerMismatch(_))),
+            "bad case #{idx} should fail closed with TokenizerMismatch, got {res:?}"
+        );
+        assert!(
+            !bad_out.exists(),
+            "bad case #{idx} must not create output_dir"
+        );
+    }
+
+    // Also verify all 16 cloned IDs are disjoint from 200_054 and strictly < 200_058.
+    let id_set: BTreeSet<usize> = isa_16.iter().map(|&(id, _)| id).collect();
+    assert!(!id_set.contains(&INKLING_IMAGE_TOKEN_ID));
+    assert!(id_set.iter().all(|&id| id < INKLING_UNPADDED_VOCAB_SIZE));
+}
