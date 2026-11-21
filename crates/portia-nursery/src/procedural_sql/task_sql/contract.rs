@@ -376,8 +376,8 @@ pub(super) fn finalize_node_contract(
         ) => {}
     }
 
-    // 3. Required literals present in both `sql_source` and `user_prompt`:
-    let sql_source = match &plan.oracle {
+    // 3. Required literals present in both `sql_source` (including intermediate Read hops) and `user_prompt`:
+    let mut sql_source = match &plan.oracle {
         NodeOracleSpec::ReadQuery { reference_sql, .. } => reference_sql.clone(),
         NodeOracleSpec::CommitWrite {
             causal_probe_sql,
@@ -402,6 +402,17 @@ pub(super) fn finalize_node_contract(
         } => diagnostic_probe_sql.clone(),
         NodeOracleSpec::ChitchatAsk => String::new(),
     };
+    for step in &plan.reference_steps {
+        if step.mode == portia_core::Mode::Read
+            && matches!(
+                step.harvest_role,
+                crate::procedural_sql::tasks::StepHarvestRole::Harvest(_)
+            )
+        {
+            sql_source.push(' ');
+            sql_source.push_str(&step.payload);
+        }
+    }
 
     let mut req_literals = Vec::new();
     let mut seen_lit = BTreeSet::new();

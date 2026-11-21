@@ -258,19 +258,20 @@ pub(super) fn junction_change(
         &nouns.right_label,
         &nouns.link_weight,
     );
+    let lt_acc = &nouns.link_tbl_acc;
     let k_lbl = nouns.key_ref(world, key, ctx);
     let r_lbl = &link.right_label;
 
     let (prompt_body, write) = if insert {
         let p = [
-            format!("Reconcile {lt_n}: verify ({k_lbl}) in {pt_n} and {rlbl_n} = '{r_lbl}' in {rt_n}, then insert their mapping into {lt_n} with {wt_n} = {weight}."),
-            format!("在 {pt_n} 中核实（{k_lbl}）并在 {rt_n} 中核实 {rlbl_n} = '{r_lbl}' 后，向 {lt_n} 插入 {wt_n} = {weight} 的关联记录。"),
-            format!("Verifica ({k_lbl}) en {pt_n} y {rlbl_n} = '{r_lbl}' en {rt_n}, e inserta el vínculo en {lt_n} con {wt_n} = {weight}."),
-            format!("{pt_n} の（{k_lbl}）と {rt_n} の {rlbl_n} = '{r_lbl}' を確認し、{lt_n} に {wt_n} = {weight} で関連を追加してください。"),
-            format!("Проверьте ({k_lbl}) в {pt_n} и {rlbl_n} = '{r_lbl}' в {rt_n}, затем добавьте связь в {lt_n} со значением {wt_n} = {weight}."),
-            format!("Prüfen Sie ({k_lbl}) in {pt_n} sowie {rlbl_n} = '{r_lbl}' in {rt_n} und fügen Sie die Zuordnung in {lt_n} mit {wt_n} = {weight} ein."),
-            format!("Vérifiez ({k_lbl}) dans {pt_n} et {rlbl_n} = '{r_lbl}' dans {rt_n}, puis insérez l'association dans {lt_n} avec {wt_n} = {weight}."),
-            format!("Periksa ({k_lbl}) di {pt_n} dan {rlbl_n} = '{r_lbl}' di {rt_n}, lalu tambahkan pemetaan ke {lt_n} dengan {wt_n} = {weight}."),
+            format!("Reconcile {lt_n}: verify ({k_lbl}) in {pt_n} and {rlbl_n} = '{r_lbl}' in {rt_n}, then insert their mapping into {lt_acc} with {wt_n} = {weight}."),
+            format!("在 {pt_n} 中核实（{k_lbl}）并在 {rt_n} 中核实 {rlbl_n} = '{r_lbl}' 后，向 {lt_acc} 插入 {wt_n} = {weight} 的关联记录。"),
+            format!("Verifica ({k_lbl}) en {pt_n} y {rlbl_n} = '{r_lbl}' en {rt_n}, e inserta el vínculo en {lt_acc} con {wt_n} = {weight}."),
+            format!("{pt_n} の（{k_lbl}）と {rt_n} の {rlbl_n} = '{r_lbl}' を確認し、{lt_acc} に {wt_n} = {weight} で関連を追加してください。"),
+            format!("Проверьте ({k_lbl}) в {pt_n} и {rlbl_n} = '{r_lbl}' в {rt_n}, затем добавьте связь в {lt_acc} со значением {wt_n} = {weight}."),
+            format!("Prüfen Sie ({k_lbl}) in {pt_n} sowie {rlbl_n} = '{r_lbl}' in {rt_n} und fügen Sie die Zuordnung in {lt_acc} mit {wt_n} = {weight} ein."),
+            format!("Vérifiez ({k_lbl}) dans {pt_n} et {rlbl_n} = '{r_lbl}' dans {rt_n}, puis insérez l'association dans {lt_acc} avec {wt_n} = {weight}."),
+            format!("Periksa ({k_lbl}) di {pt_n} dan {rlbl_n} = '{r_lbl}' di {rt_n}, lalu tambahkan pemetaan ke {lt_acc} dengan {wt_n} = {weight}."),
         ][li]
         .clone();
         let w = format!(

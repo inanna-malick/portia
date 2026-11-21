@@ -479,7 +479,7 @@ fn rewrite_with_shared_prose(
             Err(err) => {
                 if attempt + 1 < 3 {
                     messages.push(ChatMessage::user(
-                        "Return a natural user request as strict JSON without raw SQL statements, wire tags, undisclosed table/column identifiers, or unrevealed target keys/groups. Follow the canonical request, preserve all required identifiers and literals, and obey its disclosure rules.",
+                        "Return a natural user request as strict JSON without raw SQL statements, wire tags, undisclosed table/column identifiers, or unrevealed target keys/groups. Follow the canonical request, preserve all required identifiers and exact literals (keep Arabic numerals like 0, 1, 2, 10 rather than spelled-out number words), and obey its disclosure rules.",
                     ));
                 }
                 last_err = Some(err);

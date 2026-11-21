@@ -356,7 +356,7 @@ pub(super) fn build_parent_fk_lookup_child_insert(
             sql_str(&item_code)
         )];
         let (lt, mt, lpk, ms, md, li_n, lq_n, lu_n) = (
-            &nouns.leaf_tbl,
+            &nouns.leaf_tbl_acc,
             &nouns.child_tbl,
             &nouns.leaf_pk,
             &nouns.mid_status,
@@ -453,7 +453,7 @@ pub(super) fn build_parent_fk_lookup_child_insert(
         bad_vals.join(", ")
     )];
     let (ct, pt_n, cpk, hdl, pmet, ccnt, cnote) = (
-        &nouns.child_tbl,
+        &nouns.child_tbl_acc,
         &nouns.primary_tbl,
         &nouns.child_pk,
         &nouns.handle,

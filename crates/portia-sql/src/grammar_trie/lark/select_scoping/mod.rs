@@ -93,7 +93,7 @@ pub(super) fn format_using_clause(terms: &[String]) -> String {
     match terms {
         [only] => format!("K_USING \"(\" {only} \")\""),
         [t0, t1, ..] => {
-            format!("K_USING \"(\" ( {t0} | {t1} | {t0} \",\" {t1} | {t1} \",\" {t0} ) \")\"")
+            format!("K_USING \"(\" ( {t0} \",\" {t1} | {t1} \",\" {t0} ) \")\"")
         }
         [] => unreachable!("non-empty USING terms"),
     }

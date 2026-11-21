@@ -227,9 +227,14 @@ impl TurnHazardCard {
             Self::WrongUserHunch => {
                 ctx.depth == 0 && matches!(ctx.task, BranchTaskKind::ReadSelect(_))
             }
-            Self::MidTurnMindChange
-            | Self::DoubleNegationSpec
-            | Self::BuriedPostscriptOverride => true,
+            Self::DoubleNegationSpec => {
+                !is_insert
+                    && !matches!(
+                        ctx.task,
+                        BranchTaskKind::WarmFollowup(WarmFollowupKind::AnaphoricUpdate)
+                    )
+            }
+            Self::MidTurnMindChange | Self::BuriedPostscriptOverride => true,
             Self::ExplicitSortRequest => matches!(
                 ctx.task,
                 BranchTaskKind::ReadSelect(

@@ -460,7 +460,7 @@ fn build_insert_primary(
         field_assigns.push(localized_null_assign(lang, &nouns.stamp));
     }
     let fields_str = field_assigns.join(", ");
-    let body = render_localized_insert(lang, &nouns.primary_tbl, &k_lbl, &fields_str);
+    let body = render_localized_insert(lang, &nouns.primary_tbl_acc, &k_lbl, &fields_str);
     DmlPlanParts {
         en_opening: EnglishPromptOpening::Insert,
         prompt_body: body,
