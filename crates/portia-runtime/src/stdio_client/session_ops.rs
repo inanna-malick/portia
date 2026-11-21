@@ -173,9 +173,11 @@ impl StdioQwenWorkerClient {
     ) -> Result<Vec<u32>> {
         let inferred_mode = match bank {
             CartridgeBank::ModePayload(mode) | CartridgeBank::ModePlan(mode) => Some(mode),
-            CartridgeBank::Base | CartridgeBank::OrientTrunk | CartridgeBank::PrefillSegment(_) => {
-                None
-            }
+            CartridgeBank::Base
+            | CartridgeBank::OrientTrunk
+            | CartridgeBank::ExoPlan(_)
+            | CartridgeBank::ExoPayload(_)
+            | CartridgeBank::PrefillSegment(_) => None,
         };
         let chunk = LotlNormalizedWireChunk::normalize(text, inferred_mode);
         self.prefill_chunk_typed(bank, pen, chunk, KvPrefillDisposition::AppendIntraTurnKv)

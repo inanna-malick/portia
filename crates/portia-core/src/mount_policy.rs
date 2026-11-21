@@ -1,6 +1,7 @@
 //! Slot mounting policies (`MountPolicy`), dynamic cartridge banks (`CartridgeBank`),
 //! prefill segment tags (`PrefillSegmentKind`), and wire bank key serialization (`WireBankKey`).
 
+use crate::exo::ExoChannel;
 use crate::Mode;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeSet;
@@ -58,12 +59,16 @@ pub enum CartridgeBank {
     /// `</think>` for [`CartridgeBank::ModePayload`].
     ModePlan(Mode),
     ModePayload(Mode),
+    /// Per-opcode `Exo` plan anchor cartridge (`"ExoPlan:<op>"`).
+    ExoPlan(ExoChannel),
+    /// Per-opcode `Exo` payload cartridge (`"ExoPayload:<op>"`, e.g. `"ExoPayload:fold"` at `layers.23`).
+    ExoPayload(ExoChannel),
     /// Deterministic `HarnessPen` prefill segment cartridge (`"Prefill:Schema"`, `"Prefill:User"`, `"Prefill:ToolObs"`).
     PrefillSegment(PrefillSegmentKind),
 }
 
 impl CartridgeBank {
-    /// Canonical runtime wire key (`"Base"`, `"OrientTrunk"`, `"ModePlan:<Mode>"`, `"ModePayload:<Mode>"`, `"Prefill:<Seg>"`).
+    /// Canonical runtime wire key (`"Base"`, `"OrientTrunk"`, `"ModePlan:<Mode>"`, `"ModePayload:<Mode>"`, `"ExoPlan:<op>"`, `"ExoPayload:<op>"`, `"Prefill:<Seg>"`).
     #[must_use]
     pub const fn wire_key(self) -> &'static str {
         match self {
@@ -81,6 +86,34 @@ impl CartridgeBank {
             Self::ModePayload(Mode::Write) => "ModePayload:Write",
             Self::ModePayload(Mode::Result) => "ModePayload:Result",
             Self::ModePayload(Mode::Abstain) => "ModePayload:Abstain",
+            Self::ExoPlan(ExoChannel::Fork) => "ExoPlan:fork",
+            Self::ExoPlan(ExoChannel::Bash) => "ExoPlan:bash",
+            Self::ExoPlan(ExoChannel::Rewind) => "ExoPlan:rewind",
+            Self::ExoPlan(ExoChannel::BroadcastPeer) => "ExoPlan:broadcast_peer",
+            Self::ExoPlan(ExoChannel::MsgSubagent) => "ExoPlan:msg_subagent",
+            Self::ExoPlan(ExoChannel::MsgParent) => "ExoPlan:msg_parent",
+            Self::ExoPlan(ExoChannel::Respond) => "ExoPlan:respond",
+            Self::ExoPlan(ExoChannel::Read) => "ExoPlan:read",
+            Self::ExoPlan(ExoChannel::Rg) => "ExoPlan:rg",
+            Self::ExoPlan(ExoChannel::Edit) => "ExoPlan:edit",
+            Self::ExoPlan(ExoChannel::Commit) => "ExoPlan:commit",
+            Self::ExoPlan(ExoChannel::Escalate) => "ExoPlan:escalate",
+            Self::ExoPlan(ExoChannel::Fold) => "ExoPlan:fold",
+            Self::ExoPlan(ExoChannel::Python) => "ExoPlan:python",
+            Self::ExoPayload(ExoChannel::Fork) => "ExoPayload:fork",
+            Self::ExoPayload(ExoChannel::Bash) => "ExoPayload:bash",
+            Self::ExoPayload(ExoChannel::Rewind) => "ExoPayload:rewind",
+            Self::ExoPayload(ExoChannel::BroadcastPeer) => "ExoPayload:broadcast_peer",
+            Self::ExoPayload(ExoChannel::MsgSubagent) => "ExoPayload:msg_subagent",
+            Self::ExoPayload(ExoChannel::MsgParent) => "ExoPayload:msg_parent",
+            Self::ExoPayload(ExoChannel::Respond) => "ExoPayload:respond",
+            Self::ExoPayload(ExoChannel::Read) => "ExoPayload:read",
+            Self::ExoPayload(ExoChannel::Rg) => "ExoPayload:rg",
+            Self::ExoPayload(ExoChannel::Edit) => "ExoPayload:edit",
+            Self::ExoPayload(ExoChannel::Commit) => "ExoPayload:commit",
+            Self::ExoPayload(ExoChannel::Escalate) => "ExoPayload:escalate",
+            Self::ExoPayload(ExoChannel::Fold) => "ExoPayload:fold",
+            Self::ExoPayload(ExoChannel::Python) => "ExoPayload:python",
             Self::PrefillSegment(seg) => seg.wire_key(),
         }
     }
@@ -91,20 +124,26 @@ impl CartridgeBank {
         match self {
             Self::Base | Self::PrefillSegment(_) => PenOwner::HarnessPen,
             Self::OrientTrunk => PenOwner::RouterPen,
-            Self::ModePlan(_) | Self::ModePayload(_) => PenOwner::PayloadPen,
+            Self::ModePlan(_)
+            | Self::ModePayload(_)
+            | Self::ExoPlan(_)
+            | Self::ExoPayload(_) => PenOwner::PayloadPen,
         }
     }
 
     /// Resolve `self` under the Relay/Worker runtime bank rule: optional phase-specialized banks
-    /// (`ModePlan(_)`, `PrefillSegment(_)`) resolve to themselves when present in `mounted_banks`
-    /// and fall back to [`Self::Base`] when absent so payload-syntax slots never fire during `\nPlan:`.
+    /// (`ModePlan(_)`, `ExoPlan(_)`, `ExoPayload(_)`, `PrefillSegment(_)`) resolve to themselves
+    /// when present in `mounted_banks` and fall back to [`Self::Base`] when absent.
     #[must_use]
     pub fn resolve_runtime_bank(self, mounted_banks: &BTreeSet<Self>) -> Self {
         if mounted_banks.contains(&self) {
             return self;
         }
         match self {
-            Self::ModePlan(_) | Self::PrefillSegment(_) => Self::Base,
+            Self::ModePlan(_)
+            | Self::ExoPlan(_)
+            | Self::ExoPayload(_)
+            | Self::PrefillSegment(_) => Self::Base,
             Self::Base | Self::OrientTrunk | Self::ModePayload(_) => self,
         }
     }
@@ -122,39 +161,28 @@ impl CartridgeBank {
                     | (Mode::Abstain, Mode::Abstain)
             )
         }
+        const fn exo_eq(a: ExoChannel, b: ExoChannel) -> bool {
+            a.token_id() == b.token_id()
+        }
         match (self, other) {
             (Self::Base, Self::Base) | (Self::OrientTrunk, Self::OrientTrunk) => true,
             (Self::ModePlan(a), Self::ModePlan(b))
             | (Self::ModePayload(a), Self::ModePayload(b)) => mode_eq(a, b),
+            (Self::ExoPlan(a), Self::ExoPlan(b))
+            | (Self::ExoPayload(a), Self::ExoPayload(b)) => exo_eq(a, b),
             (Self::PrefillSegment(a), Self::PrefillSegment(b)) => matches!(
                 (a, b),
                 (PrefillSegmentKind::Schema, PrefillSegmentKind::Schema)
                     | (PrefillSegmentKind::User, PrefillSegmentKind::User)
                     | (PrefillSegmentKind::ToolObs, PrefillSegmentKind::ToolObs)
             ),
-            (
-                Self::Base,
-                Self::OrientTrunk
-                | Self::ModePlan(_)
-                | Self::ModePayload(_)
-                | Self::PrefillSegment(_),
-            )
-            | (
-                Self::OrientTrunk,
-                Self::Base | Self::ModePlan(_) | Self::ModePayload(_) | Self::PrefillSegment(_),
-            )
-            | (
-                Self::ModePlan(_),
-                Self::Base | Self::OrientTrunk | Self::ModePayload(_) | Self::PrefillSegment(_),
-            )
-            | (
-                Self::ModePayload(_),
-                Self::Base | Self::OrientTrunk | Self::ModePlan(_) | Self::PrefillSegment(_),
-            )
-            | (
-                Self::PrefillSegment(_),
-                Self::Base | Self::OrientTrunk | Self::ModePlan(_) | Self::ModePayload(_),
-            ) => false,
+            (Self::Base, _)
+            | (Self::OrientTrunk, _)
+            | (Self::ModePlan(_), _)
+            | (Self::ModePayload(_), _)
+            | (Self::ExoPlan(_), _)
+            | (Self::ExoPayload(_), _)
+            | (Self::PrefillSegment(_), _) => false,
         }
     }
 
@@ -262,6 +290,20 @@ impl MountPolicy {
                 let mode = Mode::parse_flexible(&rest.trim().to_ascii_uppercase())?;
                 return Some((
                     Self::DynamicBank(CartridgeBank::ModePlan(mode)),
+                    PenOwner::PayloadPen,
+                ));
+            }
+            if prefix.eq_ignore_ascii_case("ExoPayload") {
+                let ch = ExoChannel::parse_flexible(rest)?;
+                return Some((
+                    Self::DynamicBank(CartridgeBank::ExoPayload(ch)),
+                    PenOwner::PayloadPen,
+                ));
+            }
+            if prefix.eq_ignore_ascii_case("ExoPlan") {
+                let ch = ExoChannel::parse_flexible(rest)?;
+                return Some((
+                    Self::DynamicBank(CartridgeBank::ExoPlan(ch)),
                     PenOwner::PayloadPen,
                 ));
             }

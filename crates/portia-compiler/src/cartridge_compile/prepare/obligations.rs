@@ -132,7 +132,10 @@ pub(crate) fn prepare_compile_inputs(
             }
             MountPolicy::PermanentStatic
             | MountPolicy::DynamicBank(
-                CartridgeBank::Base | CartridgeBank::PrefillSegment(_),
+                CartridgeBank::Base
+                | CartridgeBank::ExoPlan(_)
+                | CartridgeBank::ExoPayload(_)
+                | CartridgeBank::PrefillSegment(_),
             ) => {}
         }
         if let Some(ref contrast) = ob.readout_contrast {

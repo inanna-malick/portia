@@ -148,6 +148,8 @@ fn describe_mount_trigger(
             mode.as_str(),
             scale.format_payload_slots()
         ),
+        (_, CartridgeBank::ExoPlan(ch)) => format!("Mounted ExoPlan({})", ch.as_str()),
+        (_, CartridgeBank::ExoPayload(ch)) => format!("Mounted ExoPayload({})", ch.as_str()),
         (_, CartridgeBank::PrefillSegment(seg)) => format!("Mounted {}", seg.wire_key()),
         (_, CartridgeBank::Base) => "Mounted Base W_0".to_string(),
     }
@@ -181,6 +183,8 @@ fn describe_epoch_summary(spans: &[AnnotatedContextSpan], bank: CartridgeBank) -
         CartridgeBank::PrefillSegment(seg) => {
             format!("{} ASID prefill stamp active", seg.wire_key())
         }
+        CartridgeBank::ExoPlan(ch) => format!("ExoPlan({}) active", ch.as_str()),
+        CartridgeBank::ExoPayload(ch) => format!("ExoPayload({}) active", ch.as_str()),
         CartridgeBank::ModePayload(mode) => {
             let (mut plan_p, mut pay_p) = (String::new(), String::new());
             for s in spans {
@@ -288,7 +292,10 @@ pub fn summarize_loaded_cartridge_rack(state: &TwoPaneTuiState) -> Vec<LoadedCar
                 o_m += 1;
                 o_t += n_tok;
             }
-            CartridgeBank::ModePlan(_) | CartridgeBank::ModePayload(_) => {
+            CartridgeBank::ModePlan(_)
+            | CartridgeBank::ModePayload(_)
+            | CartridgeBank::ExoPlan(_)
+            | CartridgeBank::ExoPayload(_) => {
                 p_m += 1;
                 p_t += n_tok;
             }
@@ -336,7 +343,12 @@ pub fn summarize_loaded_cartridge_rack(state: &TwoPaneTuiState) -> Vec<LoadedCar
                 .to_string(),
             is_currently_mounted: matches!(
                 last,
-                Some(CartridgeBank::ModePlan(_) | CartridgeBank::ModePayload(_))
+                Some(
+                    CartridgeBank::ModePlan(_)
+                        | CartridgeBank::ModePayload(_)
+                        | CartridgeBank::ExoPlan(_)
+                        | CartridgeBank::ExoPayload(_)
+                )
             ),
             mount_count: p_m,
             tokens_processed: p_t,

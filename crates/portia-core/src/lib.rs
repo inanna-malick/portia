@@ -23,6 +23,7 @@ use thiserror::Error;
 
 pub mod bpe;
 pub mod domain;
+pub mod exo;
 pub mod hylo;
 pub mod language;
 mod mount_policy;
@@ -34,6 +35,12 @@ pub use domain::{
     normalize_sql_type_name, CanonicalSqlType, ColumnConstraint, ColumnSchema, RelationKind, TableSchema,
     format_sql_blob_cell, CanonicalF64, EpistemicRuleTag, ProjectionMatch, ResultPayload, ResultRowObject, SessionInterruptReply,
     SqlScalar, TypedRelation, WriteConfirmReply, WriteConfirmState,
+};
+pub use exo::{
+    ExoChannel, ExoForkKind, ExoRoleEnvelope, ExoSpliceReceipt, ExoSpliceRegime,
+    DEFAULT_EXO_KERNEL_CARD, EXO_TOOL_DECLARE_XML, INKLING_COLLAR_TOKENS,
+    INKLING_SWA_WINDOW_TOKENS, INKLING_UNPADDED_VOCAB_SIZE, INKLING_VOCAB_SIZE,
+    TOK_IMAGE_PLACEHOLDER,
 };
 pub use mount_policy::{CartridgeBank, MountPolicy, PenOwner, PrefillSegmentKind, WireBankKey};
 pub use provenance::{

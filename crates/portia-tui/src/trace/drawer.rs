@@ -75,6 +75,16 @@ pub fn build_right_context_window_lines(
                 scale.format_payload_slots(),
                 ep.token_start,
             ),
+            (Some(from), CartridgeBank::ExoPlan(ch)) => format!(
+                "──[>> SWAPPED {from:?} ──> ExoPlan({}) @ tok {:04}: {safe_reason}]──",
+                ch.as_str(),
+                ep.token_start,
+            ),
+            (Some(from), CartridgeBank::ExoPayload(ch)) => format!(
+                "──[>> SWAPPED {from:?} ──> ExoPayload({}) @ tok {:04}: {safe_reason}]──",
+                ch.as_str(),
+                ep.token_start,
+            ),
             (Some(from), CartridgeBank::PrefillSegment(seg)) => format!(
                 "──[>> SWAPPED {from:?} ──> {} (ASID Prefill) @ tok {:04}: {safe_reason}]──",
                 seg.wire_key(),

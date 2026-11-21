@@ -29,6 +29,12 @@ pub fn format_cartridge_bank_badge_for_scale(
             "{} [ASID Epistemic Stamp · HarnessPen H=0]",
             seg.wire_key()
         ),
+        CartridgeBank::ExoPlan(ch) => format!("ExoPlan({}) [Inkling2Loop Plan Bank]", ch.as_str()),
+        CartridgeBank::ExoPayload(ch) => format!(
+            "ExoPayload({}) [{} · Inkling2Loop L23 MXFP8 Payload]",
+            ch.as_str(),
+            scale.format_payload_slots()
+        ),
         CartridgeBank::ModePayload(mode) => match mode {
             Mode::Probe | Mode::Read | Mode::Write => format!(
                 "ModePayload({}) [{} · Pointer-ISA SQL Payload]",

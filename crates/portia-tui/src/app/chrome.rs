@@ -169,7 +169,12 @@ pub fn HeaderStatusBar(props: &HeaderStatusBarProps) -> impl Into<AnyElement<'st
             let bank_str = match state.last_mounted_bank {
                 Some(CartridgeBank::OrientTrunk) => "OrientTrunk",
                 Some(CartridgeBank::ModePayload(m)) => m.as_str(),
-                Some(bank @ (CartridgeBank::ModePlan(_) | CartridgeBank::PrefillSegment(_))) => {
+                Some(
+                    bank @ (CartridgeBank::ModePlan(_)
+                    | CartridgeBank::ExoPlan(_)
+                    | CartridgeBank::ExoPayload(_)
+                    | CartridgeBank::PrefillSegment(_)),
+                ) => {
                     bank.wire_key()
                 }
                 Some(CartridgeBank::Base) | None => "Base W_0",

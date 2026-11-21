@@ -1,0 +1,20 @@
+[package]
+name = "portia-exo"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+authors.workspace = true
+description = "14-opcode Exo Actor-VM: causal state machine, Kleene-* Lark grammars, Rose-Tree Context DOM, colocated jj workspaces, and doorway-preloaded subagent scheduler."
+
+[dependencies]
+anyhow.workspace = true
+portia-core = { path = "../portia-core" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+lark-bpe-proptest = { path = "../lark-bpe-proptest" }
+proptest.workspace = true
