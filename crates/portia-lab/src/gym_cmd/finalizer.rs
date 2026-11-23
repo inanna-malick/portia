@@ -4,8 +4,10 @@
 use super::error::GymFinalizerError;
 use portia_exo::{ContainerGuestClient, JjSandbox};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::Arc;
+use tokio::process::Command;
 
 /// Patch salvage receipt emitted by [`GymEpisodeFinalizer::finalize_shielded`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -16,6 +18,78 @@ pub struct FinalizedPatchReceipt {
     pub patch_bytes: usize,
     pub salvaged_via_fallback: bool,
     pub container_removed: bool,
+}
+
+async fn run_tier2_docker_exec_salvage(
+    container_id: &str,
+    workdir: &str,
+    base_git_rev: &str,
+) -> Result<String, String> {
+    let script = r#"
+set -eu
+BASE_REV="$1"
+git config --global --add safe.directory "$PWD" >/dev/null 2>&1 || true
+git add -N . >/dev/null 2>&1 || true
+if [ -n "$BASE_REV" ]; then
+  git diff --binary "$BASE_REV"
+else
+  git diff --binary HEAD
+fi
+"#;
+    let out = Command::new("docker")
+        .args(["exec", "-w", workdir, container_id, "sh", "-c", script, "exo-salvage", base_git_rev])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .map_err(|err| format!("failed spawning `docker exec` salvage: {err}"))?;
+
+    if !out.status.success() {
+        let stderr_txt = String::from_utf8_lossy(&out.stderr);
+        return Err(format!(
+            "`docker exec` salvage exited with {:?}: {}",
+            out.status.code(),
+            stderr_txt.trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+async fn remove_container_strict(container_id: &str) -> Result<(), GymFinalizerError> {
+    let out = Command::new("docker")
+        .args(["rm", "-f", "-v", container_id])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .map_err(|err| GymFinalizerError::ContainerCleanupFailed {
+            container_id: container_id.to_string(),
+            detail: err.to_string(),
+        })?;
+
+    if !out.status.success() {
+        let stderr_txt = String::from_utf8_lossy(&out.stderr);
+        // Treat "No such container" as already removed cleanly.
+        if !stderr_txt.to_ascii_lowercase().contains("no such container") {
+            return Err(GymFinalizerError::ContainerCleanupFailed {
+                container_id: container_id.to_string(),
+                detail: stderr_txt.trim().to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn write_patch_atomic(patch_path: &Path, content: &str) -> Result<(), String> {
+    let parent = patch_path.parent().unwrap_or_else(|| Path::new("."));
+    if !parent.as_os_str().is_empty() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("create_dir_all({}): {e}", parent.display()))?;
+    }
+    std::fs::write(patch_path, content.as_bytes())
+        .map_err(|e| format!("write({}): {e}", patch_path.display()))
 }
 
 /// Episode container lifecycle & timeout-proof `model.patch` finalizer (`ADR-04`).
@@ -91,7 +165,7 @@ impl GymEpisodeFinalizer {
     }
 
     #[must_use]
-    pub fn patch_output_path(&self) -> &std::path::Path {
+    pub fn patch_output_path(&self) -> &Path {
         &self.patch_output_path
     }
 
@@ -99,14 +173,124 @@ impl GymEpisodeFinalizer {
     /// `CancellationToken`, then run `docker rm -f -v <container_id>` (`ADR-04`).
     pub async fn finalize_shielded(mut self) -> Result<FinalizedPatchReceipt, GymFinalizerError> {
         self.disarmed = true;
-        todo!("@scaffold: Station 3")
+        let task_id = std::mem::take(&mut self.task_id);
+        let container_id = std::mem::take(&mut self.container_id);
+        let workdir = std::mem::take(&mut self.workdir);
+        let base_git_rev = std::mem::take(&mut self.base_git_rev);
+        let patch_output_path = std::mem::take(&mut self.patch_output_path);
+        let sandbox = self.sandbox.take();
+
+        let join_res = tokio::spawn(async move {
+            let mut tier1_err: Option<String> = None;
+            let mut salvaged_via_fallback = false;
+            let mut exported_patch: Option<String> = None;
+
+            if let Some(ref sb) = sandbox {
+                match sb.extract_git_patch_against_base().await {
+                    Ok(patch) => {
+                        exported_patch = Some(patch);
+                    }
+                    Err(err) => {
+                        tier1_err = Some(err.to_string());
+                    }
+                }
+                let _ = sb.port().shutdown().await;
+            }
+            drop(sandbox);
+
+            if exported_patch.is_none() {
+                match run_tier2_docker_exec_salvage(&container_id, &workdir, &base_git_rev).await {
+                    Ok(patch) => {
+                        salvaged_via_fallback = true;
+                        exported_patch = Some(patch);
+                    }
+                    Err(tier2_err) => {
+                        // Always remove the container before returning the export error (`0` `docker rmi`).
+                        let _ = remove_container_strict(&container_id).await;
+                        let detail = match tier1_err {
+                            Some(t1) => format!("tier1={t1}; tier2={tier2_err}"),
+                            None => tier2_err,
+                        };
+                        return Err(GymFinalizerError::PatchExportFailed {
+                            container_id,
+                            detail,
+                        });
+                    }
+                }
+            }
+
+            let patch_text = exported_patch.unwrap_or_default();
+            if let Err(write_err) = write_patch_atomic(&patch_output_path, &patch_text) {
+                let _ = remove_container_strict(&container_id).await;
+                return Err(GymFinalizerError::PatchExportFailed {
+                    container_id,
+                    detail: write_err,
+                });
+            }
+
+            remove_container_strict(&container_id).await?;
+
+            Ok(FinalizedPatchReceipt {
+                task_id,
+                container_id,
+                patch_path: patch_output_path,
+                patch_bytes: patch_text.len(),
+                salvaged_via_fallback,
+                container_removed: true,
+            })
+        })
+        .await;
+
+        match join_res {
+            Ok(res) => res,
+            Err(join_err) => Err(GymFinalizerError::ContainerCleanupFailed {
+                container_id: "<detached-finalizer>".to_string(),
+                detail: format!("shielded finalizer task panicked or cancelled: {join_err}"),
+            }),
+        }
     }
 }
 
 impl Drop for GymEpisodeFinalizer {
     fn drop(&mut self) {
-        if !self.disarmed {
-            // Station 3 implements synchronous OS-thread salvage + `docker rm -f -v`.
+        if !self.disarmed && !self.container_id.trim().is_empty() {
+            let cid = self.container_id.clone();
+            let workdir = self.workdir.clone();
+            let base_rev = self.base_git_rev.clone();
+            let patch_out = self.patch_output_path.clone();
+
+            // Spawn a synchronous OS thread so salvage + `docker rm -f -v` executes safely even
+            // during async-task cancellation or stack unwinding (`0` `docker rmi`, `ADR-04`).
+            let handle = std::thread::spawn(move || {
+                if !patch_out.as_os_str().is_empty() && !patch_out.exists() {
+                    let script = r#"
+git config --global --add safe.directory "$PWD" >/dev/null 2>&1 || true
+git add -N . >/dev/null 2>&1 || true
+if [ -n "$1" ]; then git diff --binary "$1"; else git diff --binary HEAD; fi
+"#;
+                    if let Ok(out) = std::process::Command::new("docker")
+                        .args(["exec", "-w", &workdir, &cid, "sh", "-c", script, "exo-drop", &base_rev])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::null())
+                        .output()
+                    {
+                        if out.status.success() {
+                            if let Some(parent) = patch_out.parent().filter(|p| !p.as_os_str().is_empty()) {
+                                let _ = std::fs::create_dir_all(parent);
+                            }
+                            let _ = std::fs::write(&patch_out, &out.stdout);
+                        }
+                    }
+                }
+                let _ = std::process::Command::new("docker")
+                    .args(["rm", "-f", "-v", &cid])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            });
+            let _ = handle.join();
         }
     }
 }

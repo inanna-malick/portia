@@ -2,9 +2,15 @@
 //! `reward.txt` parser (`ADR-04`).
 
 use super::error::GymVerifierError;
-use super::manifest::DeepSweTaskSpec;
+use super::manifest::{compute_tests_dir_sha16, DeepSweTaskSpec};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+use tokio::process::Command;
+
+static VERIFIER_RUN_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Strict binary/fractional verifier verdict (`reward == -1` crash sentinel is rejected as
 /// [`GymVerifierError::CrashSentinel`], never silently coerced to `Failed`, `ADR-04`).
@@ -27,22 +33,478 @@ pub struct GymVerifierReceipt {
     pub verifier_stderr_tail: String,
 }
 
+/// Failed or non-passing test case extracted from a `DeepSWE` `ctrf.json` report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CtrfFailedTest {
+    pub name: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// Extract non-passing (`status != "passed"`) test entries from a `ctrf.json` artifact.
+pub fn extract_ctrf_failed_tests(ctrf_json: &str) -> Result<Vec<CtrfFailedTest>, GymVerifierError> {
+    let trimmed = ctrf_json.trim();
+    if trimmed.is_empty() {
+        return Err(GymVerifierError::MalformedReward {
+            task_id: "<ctrf>".to_string(),
+            detail: "ctrf.json is empty (0 bytes)".to_string(),
+        });
+    }
+    let root: serde_json::Value =
+        serde_json::from_str(trimmed).map_err(|err| GymVerifierError::MalformedReward {
+            task_id: "<ctrf>".to_string(),
+            detail: format!("invalid ctrf.json: {err}"),
+        })?;
+    let tests_arr = root
+        .get("results")
+        .and_then(|r| r.get("tests"))
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| GymVerifierError::MalformedReward {
+            task_id: "<ctrf>".to_string(),
+            detail: "ctrf.json missing `results.tests` array".to_string(),
+        })?;
+
+    let mut failed = Vec::new();
+    for item in tests_arr {
+        let name = item
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("<unnamed>")
+            .to_string();
+        let status = item
+            .get("status")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("other")
+            .to_string();
+        if status != "passed" {
+            let message = item
+                .get("message")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            failed.push(CtrfFailedTest {
+                name,
+                status,
+                message,
+            });
+        }
+    }
+    Ok(failed)
+}
+
+fn is_truthy_apply_failed(val: &serde_json::Value) -> bool {
+    match val {
+        serde_json::Value::Bool(b) => *b,
+        serde_json::Value::Number(n) => n
+            .as_i64()
+            .map_or_else(|| n.as_f64().is_some_and(|f| f != 0.0), |i| i != 0),
+        serde_json::Value::String(s) => matches!(s.trim(), "1" | "true" | "TRUE"),
+        _ => false,
+    }
+}
+
+fn classify_unit_reward(
+    task_id: &str,
+    reward: f64,
+    stderr_tail: &str,
+) -> Result<(GymVerifierVerdict, f64), GymVerifierError> {
+    if !reward.is_finite() {
+        return Err(GymVerifierError::MalformedReward {
+            task_id: task_id.to_string(),
+            detail: format!("non-finite reward scalar {reward}"),
+        });
+    }
+    if reward < 0.0 {
+        return Err(GymVerifierError::CrashSentinel {
+            task_id: task_id.to_string(),
+            stderr_preview: stderr_tail.to_string(),
+        });
+    }
+    if reward > 1.0 + 1e-9 {
+        return Err(GymVerifierError::MalformedReward {
+            task_id: task_id.to_string(),
+            detail: format!("reward {reward} exceeds upper bound 1.0"),
+        });
+    }
+    if (reward - 1.0).abs() <= 1e-9 {
+        Ok((GymVerifierVerdict::Passed, 1.0))
+    } else {
+        Ok((GymVerifierVerdict::Failed, reward.max(0.0)))
+    }
+}
+
 /// Parse `reward.json` or `reward.txt` strictly, failing closed with [`GymVerifierError::CrashSentinel`]
 /// when `reward < 0.0` (`reward = -1`).
 pub fn parse_verifier_reward_strict(
-    _task_id: &str,
-    _reward_json: Option<&str>,
-    _reward_txt: Option<&str>,
-    _stderr_tail: &str,
+    task_id: &str,
+    reward_json: Option<&str>,
+    reward_txt: Option<&str>,
+    stderr_tail: &str,
 ) -> Result<(GymVerifierVerdict, f64), GymVerifierError> {
-    todo!("@scaffold: Station 3")
+    if let Some(raw_txt) = reward_txt {
+        let trimmed = raw_txt.trim();
+        if !trimmed.is_empty() {
+            let parsed_txt: f64 =
+                trimmed
+                    .parse()
+                    .map_err(|err| GymVerifierError::MalformedReward {
+                        task_id: task_id.to_string(),
+                        detail: format!("invalid reward.txt {trimmed:?}: {err}"),
+                    })?;
+            if !parsed_txt.is_finite() {
+                return Err(GymVerifierError::MalformedReward {
+                    task_id: task_id.to_string(),
+                    detail: format!("non-finite reward.txt {trimmed:?}"),
+                });
+            }
+            if parsed_txt < 0.0 {
+                return Err(GymVerifierError::CrashSentinel {
+                    task_id: task_id.to_string(),
+                    stderr_preview: stderr_tail.to_string(),
+                });
+            }
+            if reward_json.is_none() {
+                return classify_unit_reward(task_id, parsed_txt, stderr_tail);
+            }
+        } else if reward_json.is_none() {
+            return Err(GymVerifierError::MalformedReward {
+                task_id: task_id.to_string(),
+                detail: "reward.txt is empty (0 bytes)".to_string(),
+            });
+        }
+    }
+
+    let Some(raw_json) = reward_json else {
+        return Err(GymVerifierError::MalformedReward {
+            task_id: task_id.to_string(),
+            detail: "missing both reward.json and reward.txt".to_string(),
+        });
+    };
+
+    let trimmed_json = raw_json.trim();
+    if trimmed_json.is_empty() {
+        return Err(GymVerifierError::MalformedReward {
+            task_id: task_id.to_string(),
+            detail: "reward.json is empty (0 bytes)".to_string(),
+        });
+    }
+
+    let val: serde_json::Value =
+        serde_json::from_str(trimmed_json).map_err(|err| GymVerifierError::MalformedReward {
+            task_id: task_id.to_string(),
+            detail: format!("invalid JSON in reward.json: {err}"),
+        })?;
+    let Some(obj) = val.as_object() else {
+        return Err(GymVerifierError::MalformedReward {
+            task_id: task_id.to_string(),
+            detail: "reward.json root value must be a JSON object".to_string(),
+        });
+    };
+    let Some(reward_val) = obj.get("reward").and_then(serde_json::Value::as_f64) else {
+        return Err(GymVerifierError::MalformedReward {
+            task_id: task_id.to_string(),
+            detail: "reward.json missing numeric `reward` field".to_string(),
+        });
+    };
+
+    if reward_val < 0.0 {
+        return Err(GymVerifierError::CrashSentinel {
+            task_id: task_id.to_string(),
+            stderr_preview: stderr_tail.to_string(),
+        });
+    }
+
+    let apply_failed = obj
+        .get("apply_failed")
+        .is_some_and(is_truthy_apply_failed);
+    if apply_failed {
+        if reward_val > 0.0 {
+            return Err(GymVerifierError::MalformedReward {
+                task_id: task_id.to_string(),
+                detail: format!(
+                    "contradictory reward.json: apply_failed=true with positive reward={reward_val}"
+                ),
+            });
+        }
+        return Ok((GymVerifierVerdict::Failed, 0.0));
+    }
+
+    classify_unit_reward(task_id, reward_val, stderr_tail)
+}
+
+fn tail_chars(text: &str, max_chars: usize) -> String {
+    let total = text.chars().count();
+    if total <= max_chars {
+        return text.to_string();
+    }
+    text.chars().skip(total - max_chars).collect()
+}
+
+/// Build (if not already present locally) the cached verifier image
+/// `portia-deepswe-verifier:<task_id>-<sha16>` (`0` `docker rmi`, `ADR-04`).
+pub async fn ensure_cached_verifier_image(
+    task_id: &str,
+    task_image: &str,
+    tests_dir: &Path,
+) -> Result<String, GymVerifierError> {
+    let sha16 = compute_tests_dir_sha16(tests_dir).map_err(|err| GymVerifierError::ContainerExec {
+        task_id: task_id.to_string(),
+        detail: err.to_string(),
+    })?;
+    let image_tag = format!("portia-deepswe-verifier:{task_id}-{sha16}");
+
+    let inspect = Command::new("docker")
+        .args(["image", "inspect", &image_tag])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await
+        .map_err(|err| GymVerifierError::ContainerExec {
+            task_id: task_id.to_string(),
+            detail: format!("`docker image inspect` failed: {err}"),
+        })?;
+
+    if inspect.success() {
+        return Ok(image_tag);
+    }
+
+    let dockerfile_path = tests_dir.join("Dockerfile");
+    let build_out = if dockerfile_path.is_file() {
+        Command::new("docker")
+            .args([
+                "build",
+                "-t",
+                &image_tag,
+                "-f",
+                &dockerfile_path.display().to_string(),
+                &tests_dir.display().to_string(),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .await
+    } else {
+        let synthetic_df = format!(
+            "FROM {task_image}\nCOPY . /tests/\nRUN chmod +x /tests/test.sh\n"
+        );
+        let mut child = Command::new("docker")
+            .args([
+                "build",
+                "-t",
+                &image_tag,
+                "-f",
+                "-",
+                &tests_dir.display().to_string(),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|err| GymVerifierError::ContainerExec {
+                task_id: task_id.to_string(),
+                detail: format!("failed spawning `docker build`: {err}"),
+            })?;
+        if let Some(mut stdin) = child.stdin.take() {
+            use tokio::io::AsyncWriteExt;
+            let _ = stdin.write_all(synthetic_df.as_bytes()).await;
+        }
+        child.wait_with_output().await
+    }
+    .map_err(|err| GymVerifierError::ContainerExec {
+        task_id: task_id.to_string(),
+        detail: format!("`docker build` I/O error: {err}"),
+    })?;
+
+    if !build_out.status.success() {
+        let stderr_txt = String::from_utf8_lossy(&build_out.stderr);
+        return Err(GymVerifierError::ContainerExec {
+            task_id: task_id.to_string(),
+            detail: format!(
+                "`docker build -t {image_tag}` failed ({:?}): {}",
+                build_out.status.code(),
+                tail_chars(&stderr_txt, 2048)
+            ),
+        });
+    }
+
+    Ok(image_tag)
 }
 
 /// Mount `patch_path` into a fresh `--network none` verifier container, run `/tests/test.sh`,
 /// parse `reward.json` / `reward.txt`, and remove the verifier container (`0` `docker rmi`).
 pub async fn run_separate_verifier_container(
-    _task: &DeepSweTaskSpec,
-    _patch_path: &Path,
+    task: &DeepSweTaskSpec,
+    patch_path: &Path,
 ) -> Result<GymVerifierReceipt, GymVerifierError> {
-    todo!("@scaffold: Station 3")
+    if task.workdir != "/app" {
+        return Err(GymVerifierError::ContainerExec {
+            task_id: task.task_id.clone(),
+            detail: format!("verifier requires workdir == \"/app\", got {:?}", task.workdir),
+        });
+    }
+
+    let mut effective_image = task
+        .verifier_image
+        .clone()
+        .unwrap_or_else(|| task.task_image.clone());
+
+    if let Ok(tasks_root) = std::env::var("PORTIA_DEEPSWE_TASKS_DIR") {
+        let candidate_tests = Path::new(tasks_root.trim())
+            .join(&task.task_id)
+            .join("tests");
+        if candidate_tests.is_dir() {
+            effective_image =
+                ensure_cached_verifier_image(&task.task_id, &task.task_image, &candidate_tests)
+                    .await?;
+        }
+    }
+
+    let staging = tempfile::tempdir().map_err(|err| GymVerifierError::ContainerExec {
+        task_id: task.task_id.clone(),
+        detail: format!("failed creating verifier staging tempdir: {err}"),
+    })?;
+    let artifacts_dir = staging.path().join("artifacts");
+    let verifier_dir = staging.path().join("verifier");
+    std::fs::create_dir_all(&artifacts_dir).map_err(|err| GymVerifierError::ContainerExec {
+        task_id: task.task_id.clone(),
+        detail: format!("create_dir_all(artifacts): {err}"),
+    })?;
+    std::fs::create_dir_all(&verifier_dir).map_err(|err| GymVerifierError::ContainerExec {
+        task_id: task.task_id.clone(),
+        detail: format!("create_dir_all(verifier): {err}"),
+    })?;
+
+    let staged_patch = artifacts_dir.join("model.patch");
+    if patch_path.is_file() {
+        std::fs::copy(patch_path, &staged_patch).map_err(|err| GymVerifierError::ContainerExec {
+            task_id: task.task_id.clone(),
+            detail: format!("failed staging {}: {err}", patch_path.display()),
+        })?;
+    } else {
+        std::fs::write(&staged_patch, b"").map_err(|err| GymVerifierError::ContainerExec {
+            task_id: task.task_id.clone(),
+            detail: format!("failed writing empty model.patch: {err}"),
+        })?;
+    }
+
+    let seq = VERIFIER_RUN_SEQ.fetch_add(1, Ordering::Relaxed);
+    let sanitized_id: String = task
+        .task_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' })
+        .take(36)
+        .collect();
+    let container_name = format!("portia-verifier-{sanitized_id}-{}-{seq}", std::process::id());
+    let cpus_arg = task.cpus.max(1).to_string();
+    let mem_arg = format!("{}m", task.memory_mb.max(256));
+    let artifacts_mount = format!("{}:/logs/artifacts:ro", artifacts_dir.display());
+    let verifier_mount = format!("{}:/logs/verifier", verifier_dir.display());
+
+    let started = Instant::now();
+    let run_fut = Command::new("docker")
+        .args([
+            "run",
+            "--name",
+            &container_name,
+            "--network",
+            "none",
+            "--cpus",
+            &cpus_arg,
+            "--memory",
+            &mem_arg,
+            "-w",
+            "/app",
+            "-v",
+            &artifacts_mount,
+            "-v",
+            &verifier_mount,
+            &effective_image,
+            "/bin/bash",
+            "/tests/test.sh",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output();
+
+    let timeout_dur = Duration::from_secs(task.verifier_timeout_secs.max(1));
+    let output_res = tokio::time::timeout(timeout_dur, run_fut).await;
+
+    // Always remove the verifier container (`0` `docker rmi`).
+    let cleanup = async {
+        let _ = Command::new("docker")
+            .args(["rm", "-f", "-v", &container_name])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+    };
+
+    let out = match output_res {
+        Ok(Ok(o)) => {
+            cleanup.await;
+            o
+        }
+        Ok(Err(err)) => {
+            cleanup.await;
+            return Err(GymVerifierError::ContainerExec {
+                task_id: task.task_id.clone(),
+                detail: format!("`docker run` verifier failed: {err}"),
+            });
+        }
+        Err(_) => {
+            cleanup.await;
+            return Err(GymVerifierError::ContainerExec {
+                task_id: task.task_id.clone(),
+                detail: format!(
+                    "verifier container timed out after {} s",
+                    task.verifier_timeout_secs
+                ),
+            });
+        }
+    };
+
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let stdout_full = String::from_utf8_lossy(&out.stdout);
+    let stderr_full = String::from_utf8_lossy(&out.stderr);
+    let verifier_stdout_tail = tail_chars(&stdout_full, 4096);
+    let mut verifier_stderr_tail = tail_chars(&stderr_full, 4096);
+
+    let ctrf_path = verifier_dir.join("ctrf.json");
+    if let Ok(raw_ctrf) = std::fs::read_to_string(&ctrf_path) {
+        if let Ok(failed_tests) = extract_ctrf_failed_tests(&raw_ctrf) {
+            if !failed_tests.is_empty() {
+                let names: Vec<&str> = failed_tests.iter().take(16).map(|t| t.name.as_str()).collect();
+                let summary = format!(
+                    "\n[ctrf_failed_tests ({} total)]: {}",
+                    failed_tests.len(),
+                    names.join(", ")
+                );
+                verifier_stderr_tail.push_str(&summary);
+            }
+        }
+    }
+
+    let reward_json = std::fs::read_to_string(verifier_dir.join("reward.json")).ok();
+    let reward_txt = std::fs::read_to_string(verifier_dir.join("reward.txt")).ok();
+
+    let (verdict, reward) = parse_verifier_reward_strict(
+        &task.task_id,
+        reward_json.as_deref(),
+        reward_txt.as_deref(),
+        &verifier_stderr_tail,
+    )?;
+
+    Ok(GymVerifierReceipt {
+        task_id: task.task_id.clone(),
+        verdict,
+        reward,
+        exit_code: out.status.code(),
+        duration_ms,
+        verifier_stdout_tail,
+        verifier_stderr_tail,
+    })
 }

@@ -41,7 +41,7 @@
 - `src/synth_user/` — `ChatRole` / `ChatMessage`, `transport_codex.rs` (`codex exec` gated behind a process-wide post-cache `OnceLock<Arc<Semaphore>>` with `DEFAULT_CODEX_CONCURRENCY = 3` permits), `transport_http.rs`, `openai_env/` (`coroner.rs`, `prompt_builders.rs`), `deterministic_env.rs`, `domain_grounding.rs`, `episode_runner.rs`, and `tests/`.
 - `src/worker_pool.rs` — Shared Tokio runtime and prewarmed `StdioQwenWorkerClient` slot pool.
 - `src/gym_cmd/` (`6` files: `mod.rs`, `error.rs`, `manifest.rs`, `finalizer.rs`, `verifier.rs`, `forensics.rs`) — Pure-Rust `portia-lab gym` `DeepSWE v1.1` (`Canary-5` / `Dev-30`) runner (`DeepSweTaskManifest`, `GymEpisodeFinalizer::finalize_shielded`, `run_separate_verifier_container`, `parse_verifier_reward_strict`, `GymEpisodeForensicPacket`, `ADR-04`).
-- `tests/` — Integration suites (`roguelite_workflow_proptest.rs`, `proptest_transcript_stepper_and_oracle_seam.rs`).
+- `tests/` — Integration suites (`roguelite_workflow_proptest.rs`, `proptest_transcript_stepper_and_oracle_seam.rs`, `gym_manifest_and_verifier_suite.rs`).
 
 ---
 

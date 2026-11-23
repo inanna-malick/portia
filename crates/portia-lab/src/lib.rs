@@ -10,12 +10,14 @@ pub mod synth_user;
 pub(crate) mod worker_pool;
 
 pub use gym_cmd::{
-    import_deepswe_manifest, load_gym_manifest_json, parse_verifier_reward_strict,
-    run_gym_command, run_separate_verifier_container, DeepSweTaskManifest, DeepSweTaskSpec,
+    build_gym_forensic_packet, compute_dev_split_sha256, compute_tests_dir_sha16,
+    ensure_cached_verifier_image, extract_ctrf_failed_tests, import_deepswe_manifest,
+    load_gym_manifest_json, parse_verifier_reward_strict, run_gym_command,
+    run_separate_verifier_container, CtrfFailedTest, DeepSweTaskManifest, DeepSweTaskSpec,
     FinalizedPatchReceipt, GymEpisodeFinalizer, GymEpisodeForensicPacket, GymError,
     GymFinalizerError, GymManifestError, GymRunConfig, GymSuiteFilter, GymSweepReport,
     GymVerifierError, GymVerifierReceipt, GymVerifierVerdict, CANARY_5_TASK_IDS,
-    FROZEN_DEEPSWE_DEV30_SHA256,
+    DEEPSWE_MANIFEST_SCHEMA_VERSION, FROZEN_DEEPSWE_DEV30_SHA256, GYM_SWEEP_REPORT_SCHEMA_VERSION,
 };
 
 pub use lab_cli::{
