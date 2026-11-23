@@ -11,8 +11,9 @@ use super::protocol::{CaptureRequest, WorkerRequest, WorkerResponse, WorkerTrans
 use super::StdioQwenWorkerClient;
 use crate::env::EpisodeObservation;
 use crate::episode::drive_single_relay_turn;
+use crate::error::{Result, RuntimeError, WorkerLaunchError};
 use crate::wire::ObservationWireChunk;
-use anyhow::{bail, Context, Result};
+use portia_core::relay::protocol::QwenChatMlProtocol;
 use portia_core::relay::{BankResolutionPolicy, CompletedRelayTurn, RelayPhase, RelayStreamEvent};
 use portia_core::{
     CartridgeBank, GrammarCartridgeSpec, KvPrefillDisposition, LotlNormalizedWireChunk,
@@ -33,7 +34,7 @@ impl StdioQwenWorkerClient {
         if self.provenance.cartridge_sha256.is_some()
             && provenance.cartridge_sha256 != self.provenance.cartridge_sha256
         {
-            bail!("cartridge changed between preflight validation and worker mounting");
+            return Err(WorkerLaunchError::CartridgeChangedDuringHandshake.into());
         }
         provenance.requested_model = requested_model.to_string();
         self.provenance = provenance;
@@ -45,17 +46,24 @@ impl StdioQwenWorkerClient {
 
     pub fn handshake_runtime_metadata(&mut self, requested_model: &str) -> Result<()> {
         match self.query_stdio_worker(&WorkerRequest::RuntimeMetadata)? {
-            WorkerResponse::RuntimeMetadata { provenance, available_banks } => {
-                self.apply_handshake_metadata(requested_model, provenance, available_banks)
+            WorkerResponse::RuntimeMetadata {
+                provenance,
+                available_banks,
+            } => self.apply_handshake_metadata(requested_model, provenance, available_banks),
+            other => Err(WorkerLaunchError::HandshakeProtocolMismatch {
+                detail: format!("{other:?}"),
             }
-            other => bail!("expected runtime_metadata handshake, got {other:?}"),
+            .into()),
         }
     }
 
     /// Best-effort `runtime_metadata` handshake for custom `--worker-cmd` (`spawn_shell`) bridges.
     pub fn try_handshake_runtime_metadata(&mut self, requested_model: &str) -> Result<bool> {
         match self.send_raw_rpc(&WorkerRequest::RuntimeMetadata) {
-            Ok(WorkerResponse::RuntimeMetadata { provenance, available_banks }) => {
+            Ok(WorkerResponse::RuntimeMetadata {
+                provenance,
+                available_banks,
+            }) => {
                 self.apply_handshake_metadata(requested_model, provenance, available_banks)?;
                 Ok(true)
             }
@@ -65,6 +73,9 @@ impl StdioQwenWorkerClient {
                 | WorkerResponse::Prefilled { .. }
                 | WorkerResponse::SampledToken { .. }
                 | WorkerResponse::ConsumedToken { .. }
+                | WorkerResponse::GeneratedSpan { .. }
+                | WorkerResponse::ReplayedFromSnapshot { .. }
+                | WorkerResponse::CapturedVisit48Sidecar { .. }
                 | WorkerResponse::KvSlotCloned { .. }
                 | WorkerResponse::KvSlotDropped { .. },
             )
@@ -82,7 +93,9 @@ impl StdioQwenWorkerClient {
         validate_explicit_cartridge_path(&resolved)?;
         let (grammars, banks) = load_manifest_mode_grammars_and_banks(&resolved)?;
         self.manifest_mode_grammars = grammars;
-        self.mounted_cartridge = MountedCartridgeState::LoadedManifest { available_banks: banks };
+        self.mounted_cartridge = MountedCartridgeState::LoadedManifest {
+            available_banks: banks,
+        };
         Ok(())
     }
 
@@ -92,12 +105,19 @@ impl StdioQwenWorkerClient {
                 .create(true)
                 .append(true)
                 .open(path)
-                .with_context(|| format!("opening session trace {}", path.display()))?,
+                .map_err(|source| WorkerLaunchError::TraceOpenFailed {
+                    path: path.to_path_buf(),
+                    source,
+                })?,
         );
         Ok(())
     }
-    pub fn clear_trace_jsonl(&mut self) { self.trace_file = None; }
-    pub fn advance_trace_task_id(&mut self) { self.trace_task_id += 1; }
+    pub fn clear_trace_jsonl(&mut self) {
+        self.trace_file = None;
+    }
+    pub fn advance_trace_task_id(&mut self) {
+        self.trace_task_id += 1;
+    }
 
     pub fn trace_record(&mut self, mut record: serde_json::Value) -> Result<()> {
         if let Some(file) = &mut self.trace_file {
@@ -175,6 +195,7 @@ impl StdioQwenWorkerClient {
             CartridgeBank::ModePayload(mode) | CartridgeBank::ModePlan(mode) => Some(mode),
             CartridgeBank::Base
             | CartridgeBank::OrientTrunk
+            | CartridgeBank::RoleStance(_)
             | CartridgeBank::ExoPlan(_)
             | CartridgeBank::ExoPayload(_)
             | CartridgeBank::PrefillSegment(_) => None,
@@ -271,7 +292,7 @@ impl StdioQwenWorkerClient {
         grammar: &G,
         cancel_requested: Option<&AtomicBool>,
         on_event: impl FnMut(&RelayStreamEvent),
-    ) -> Result<CompletedRelayTurn> {
+    ) -> Result<CompletedRelayTurn<QwenChatMlProtocol>> {
         let capture = self.default_capture.clone();
         let (completed, _) = drive_single_relay_turn(
             self,
@@ -290,7 +311,7 @@ impl StdioQwenWorkerClient {
         max_tokens_per_turn: usize,
         grammar: &G,
         on_event: impl FnMut(&RelayStreamEvent),
-    ) -> Result<CompletedRelayTurn> {
+    ) -> Result<CompletedRelayTurn<QwenChatMlProtocol>> {
         self.generate_turn_streaming_with_grammar_cancellable(
             max_tokens_per_turn,
             grammar,
@@ -322,7 +343,7 @@ impl StdioQwenWorkerClient {
         _route: RouteTag,
         obs: &Obs,
     ) -> Result<Vec<u32>> {
-        let obs_chunk = obs.format_wire_chunk()?;
+        let obs_chunk = obs.format_wire_chunk().map_err(RuntimeError::DomainEnv)?;
         let (_bank, tids) = self.prefill_observation_chunk(obs_chunk)?;
         Ok(tids)
     }

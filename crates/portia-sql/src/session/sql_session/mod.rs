@@ -292,6 +292,7 @@ impl LiveSqlSessionDriver {
 
 impl EpistemicDomainEnv for LiveSqlSessionDriver {
     type Observation = DriverObservation;
+    type Error = anyhow::Error;
 
     fn begin_new_task(&mut self) {
         Self::begin_new_task(self);
@@ -324,9 +325,16 @@ impl EpistemicDomainEnv for LiveSqlSessionDriver {
     fn execute_action(
         &mut self,
         action: &TypedTurnAction,
-        ask_callback: &mut dyn FnMut(&str) -> Result<portia_core::SessionInterruptReply>,
+        ask_callback: &mut dyn FnMut(
+            &str,
+        ) -> std::result::Result<
+            portia_core::SessionInterruptReply,
+            portia_runtime::BoxedEnvError,
+        >,
     ) -> DriverObservation {
-        Self::execute_action(self, action, ask_callback)
+        Self::execute_action(self, action, &mut |q| {
+            ask_callback(q).map_err(anyhow::Error::from_boxed)
+        })
     }
 
     fn chitchat_ask_observation(&self, ui_turn_index: usize) -> DriverObservation {

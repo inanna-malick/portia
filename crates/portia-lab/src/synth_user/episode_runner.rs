@@ -105,7 +105,7 @@ where
                     let reply = match synth_user.answer_ask(&ctx) {
                         Ok(r) => r,
                         Err(ask_err) => {
-                            return Err(machine.abort_suspended_ask_with(env, ask_err, |_| {}));
+                            return Err(machine.abort_suspended_ask_with(env, ask_err, |_| {}).into());
                         }
                     };
                     ask_exchanges.push(SynthUserAskExchange {

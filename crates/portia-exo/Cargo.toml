@@ -4,17 +4,32 @@ version.workspace = true
 edition.workspace = true
 license-file.workspace = true
 authors.workspace = true
-description = "14-opcode Exo Actor-VM: causal state machine, Kleene-* Lark grammars, Rose-Tree Context DOM, colocated jj workspaces, and doorway-preloaded subagent scheduler."
+description = "Exo coding VM: recursion::MappableFrame tool schemas, prompt-free ExoModeAutomaton coalgebra, RoseTree Context DOM & fold lenses, static-musl portia-exo-guest protocol, and colocated jj sandbox."
+
+[[bin]]
+name = "portia-exo-guest"
+path = "src/bin/portia_exo_guest.rs"
+
+[features]
+default = []
+proptest-support = ["dep:proptest", "portia-core/proptest-support"]
 
 [dependencies]
-anyhow.workspace = true
+bytes.workspace = true
+hex.workspace = true
+nix.workspace = true
 portia-core = { path = "../portia-core" }
+proptest = { workspace = true, optional = true }
+recursion.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
 
 [dev-dependencies]
 lark-bpe-proptest = { path = "../lark-bpe-proptest" }
+portia-core = { path = "../portia-core", features = ["proptest-support"] }
 proptest.workspace = true

@@ -3,8 +3,8 @@
 
 use super::forced::select_competitor_token_id;
 use super::types::{CalibrationPlanMode, CapturedPlanStepRow};
+use crate::error::{CalibrationError, Result};
 use crate::stdio_client::{CaptureRequest, CapturedLayerState, WorkerTransport};
-use anyhow::{bail, Result};
 use portia_compiler::wire_layer::LayerMap;
 use portia_core::bpe::{heal_delimiter_crossing, TOKEN_NEWLINE};
 use portia_core::relay::{RelayPhase, PLAN_BODY_SINGLE_LINE_LARK};
@@ -264,7 +264,7 @@ pub(super) fn step_calibration_plan<W: WorkerTransport + ?Sized>(
 
             let trimmed = raw_plan.trim().to_string();
             if trimmed.is_empty() {
-                bail!("on-policy Plan generation produced empty plan text");
+                return Err(CalibrationError::EmptyGeneratedPlan.into());
             }
             if !terminated_with_newline {
                 let out =

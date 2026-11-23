@@ -5,14 +5,25 @@ mod scalar;
 #[cfg(test)]
 mod tests;
 
-use anyhow::{ensure, Result};
-pub use relation::{ProjectionMatch, TypedRelation};
-pub use scalar::{format_sql_blob_cell, CanonicalF64, SqlScalar};
 use serde::de::{Error, MapAccess, Visitor};
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{json, Value};
 use std::{collections::BTreeSet, fmt};
+
+pub use relation::{ProjectionMatch, TypedRelation};
+pub use scalar::{format_sql_blob_cell, CanonicalF64, SqlScalar};
+
+/// Typed result-payload structural validation error.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ResultPayloadError {
+    #[error("expected a flat JSON scalar")]
+    NonScalarJsonValue,
+    #[error("duplicate result column {column:?}")]
+    DuplicateColumn { column: String },
+    #[error("inconsistent result row columns")]
+    InconsistentRowColumns,
+}
 
 /// An ordered JSON object. A duplicate key is an error even when its value
 /// agrees with the earlier entry.
@@ -26,12 +37,16 @@ impl ResultRowObject {
 }
 
 impl TryFrom<Vec<(String, SqlScalar)>> for ResultRowObject {
-    type Error = anyhow::Error;
+    type Error = ResultPayloadError;
 
-    fn try_from(mut cells: Vec<(String, SqlScalar)>) -> Result<Self> {
+    fn try_from(mut cells: Vec<(String, SqlScalar)>) -> Result<Self, Self::Error> {
         let mut seen = BTreeSet::new();
         for (key, scalar) in &mut cells {
-            ensure!(seen.insert(key.as_str()), "duplicate result column {key:?}");
+            if !seen.insert(key.as_str()) {
+                return Err(ResultPayloadError::DuplicateColumn {
+                    column: key.clone(),
+                });
+            }
             // Programmatically constructed result rows have exactly the same
             // visible values as a copy from the observation JSON.
             match scalar {
@@ -91,14 +106,13 @@ fn deserialize_rows<'de, D: Deserializer<'de>>(
     Ok(rows)
 }
 
-fn validate_row_keys(rows: &[ResultRowObject]) -> Result<()> {
+fn validate_row_keys(rows: &[ResultRowObject]) -> Result<(), ResultPayloadError> {
     if let Some((first, rest)) = rows.split_first() {
         let keys: BTreeSet<_> = first.iter().map(|(k, _)| k).collect();
         for row in rest {
-            ensure!(
-                row.0.len() == keys.len() && row.iter().all(|(k, _)| keys.contains(k)),
-                "inconsistent result row columns"
-            );
+            if row.0.len() != keys.len() || !row.iter().all(|(k, _)| keys.contains(k)) {
+                return Err(ResultPayloadError::InconsistentRowColumns);
+            }
         }
     }
     Ok(())

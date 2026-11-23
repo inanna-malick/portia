@@ -1,9 +1,9 @@
-//! Prompt-blind (`∀prompt`) `EpistemicDomainEnv` coalgebra, `EpisodeObservation` contract,
-//! interactive `Ask` widget/step dispositions, and fail-closed `CachedTurnGrammar`.
+//! Prompt-blind (`∀prompt`) `EpistemicDomainEnv<P>` coalgebra, `EpisodeObservation` contract,
+//! interactive `Ask` widget/step dispositions, and fail-closed `CachedTurnGrammar` (`ADR-01`).
 
+use crate::error::{BoxedEnvError, Result, RuntimeError};
 use crate::wire::ObservationWireChunk;
-use anyhow::Result;
-use portia_core::relay::TypedTurnAction;
+use portia_core::relay::protocol::{QwenChatMlProtocol, WireProtocol};
 use portia_core::{
     GrammarCartridgeSpec, LegalModeSet, Mode, NonEmptyLiterals, PayloadGrammarAutomaton,
     WriteConfirmState,
@@ -57,27 +57,30 @@ pub enum TurnStepDisposition {
     YieldToPrompt,
 }
 
-/// Domain-agnostic observation contract implemented by `DriverObservation` (in `portia-sql` /
-/// `portia-lab`) so `EpisodeMachine`, `summarize_session_outcome`, and `emit_replay_spans_for_episode`
-/// run identically across SQL and Rust AST environments without importing `portia-cli`.
-pub trait EpisodeObservation: Clone + std::fmt::Debug {
+/// Domain-agnostic observation contract implemented by `DriverObservation` (`portia-sql`),
+/// `RustAstObservation` (`portia-rust-ast`), and `ExoToolOutcome` (`portia-exo`).
+pub trait EpisodeObservation<P: WireProtocol = QwenChatMlProtocol>:
+    Clone + std::fmt::Debug
+{
     fn event_id(&self) -> &str;
-    fn mode(&self) -> Mode;
+    fn mode(&self) -> P::ModeId;
     fn is_ok(&self) -> bool;
     fn error_message(&self) -> Option<&str>;
     fn rows_affected(&self) -> usize;
     fn has_ask_reply(&self) -> bool;
     fn is_chat_continuation(&self) -> bool;
-    fn format_wire_chunk(&self) -> Result<ObservationWireChunk>;
+    fn format_wire_chunk(&self) -> std::result::Result<ObservationWireChunk, BoxedEnvError>;
 }
 
 /// Prompt-blind (`∀prompt` Free Theorem) coalgebra unifying external epistemic environments
-/// (`LiveSqlSessionDriver`, `LiveRustAstDailyDriver`, and deterministic test harnesses).
+/// (`LiveSqlSessionDriver`, `LiveRustAstDailyDriver`, `Exo`, and deterministic test harnesses)
+/// over protocol `P: WireProtocol` (defaulting to [`QwenChatMlProtocol`]).
 ///
 /// `user_prompt` never enters any method signature on this trait, structurally forbidding
 /// prompt-peeking regex heuristics inside `H = 0` legal-mode or grammar construction.
-pub trait EpistemicDomainEnv {
-    type Observation: EpisodeObservation;
+pub trait EpistemicDomainEnv<P: WireProtocol = QwenChatMlProtocol> {
+    type Observation: EpisodeObservation<P>;
+    type Error: Into<BoxedEnvError>;
 
     fn begin_new_task(&mut self);
     fn reset_epistemic_session(&mut self);
@@ -85,15 +88,23 @@ pub trait EpistemicDomainEnv {
     fn write_confirm_state(&self) -> WriteConfirmState {
         WriteConfirmState::Ready
     }
-    fn legal_modes(&self) -> Result<LegalModeSet>;
-    fn payload_grammar_spec(&self, mode: Mode) -> Result<GrammarCartridgeSpec>;
-    fn classify_step_disposition(&self, mode: Mode, payload: &str) -> TurnStepDisposition;
+    fn legal_modes(&self) -> std::result::Result<LegalModeSet, Self::Error>;
+    fn payload_grammar_spec(
+        &self,
+        mode: P::ModeId,
+    ) -> std::result::Result<GrammarCartridgeSpec, Self::Error>;
+    fn classify_step_disposition(&self, mode: P::ModeId, payload: &str) -> TurnStepDisposition;
     fn execute_action(
         &mut self,
-        action: &TypedTurnAction,
-        ask_callback: &mut dyn FnMut(&str) -> Result<portia_core::SessionInterruptReply>,
+        action: &P::Action,
+        ask_callback: &mut dyn FnMut(
+            &str,
+        ) -> std::result::Result<
+            portia_core::SessionInterruptReply,
+            BoxedEnvError,
+        >,
     ) -> Self::Observation;
-    /// Construct the terminal observation for a conversational `Mode::Ask` turn that yields
+    /// Construct the terminal observation for a conversational `Ask` turn that yields
     /// directly back to an interactive REPL/TUI prompt (`is_chat_continuation() == true`).
     fn chitchat_ask_observation(&self, ui_turn_index: usize) -> Self::Observation;
 }
@@ -120,11 +131,13 @@ pub struct CachedTurnGrammar {
 impl CachedTurnGrammar {
     /// Pre-compute and validate all legal mode payload grammars upfront (`∀prompt`-parametric,
     /// fail-closed) before a single token is generated.
-    pub fn new<E: EpistemicDomainEnv + ?Sized>(env: &E) -> Result<Self> {
-        let legal_modes = env.legal_modes()?;
+    pub fn new<E: EpistemicDomainEnv<QwenChatMlProtocol> + ?Sized>(env: &E) -> Result<Self> {
+        let legal_modes = env.legal_modes().map_err(RuntimeError::from_env_error)?;
         let mut specs_by_mode = BTreeMap::new();
         for &mode in legal_modes.as_slice() {
-            let spec = env.payload_grammar_spec(mode)?;
+            let spec = env
+                .payload_grammar_spec(mode)
+                .map_err(RuntimeError::from_env_error)?;
             specs_by_mode.insert(mode, spec);
         }
         Ok(Self {

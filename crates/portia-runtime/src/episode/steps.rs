@@ -1,4 +1,4 @@
-//! Internal prefill & turn-execution transitions for [`super::EpisodeMachine`].
+//! Internal prefill & turn-execution transitions for [`super::EpisodeMachine<Obs, QwenChatMlProtocol>`].
 
 use super::cycle::{
     summarize_session_outcome, RunCompletionState, SessionEvent, SessionRunError,
@@ -11,22 +11,23 @@ use crate::env::{
     AskChitchatPolicy, AskWidgetKind, CachedTurnGrammar, EpistemicDomainEnv, EpisodeObservation,
     TurnStepDisposition,
 };
+use crate::error::{Result, RuntimeError};
 use crate::stdio_client::WorkerTransport;
 use crate::wire::{partition_user_prompt_prefill_spans, EpisodeSpanKind, EpisodeWireSpan};
-use anyhow::{bail, Result};
+use portia_core::relay::protocol::QwenChatMlProtocol;
 use portia_core::{CartridgeBank, KvPrefillDisposition, Mode, PenOwner, PrefillSegmentKind};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-impl<Obs: EpisodeObservation> EpisodeMachine<Obs> {
+impl<Obs: EpisodeObservation> EpisodeMachine<Obs, QwenChatMlProtocol> {
     pub(super) fn prefill_task_open<E, W>(
         &mut self,
         env: &mut E,
         worker: &mut W,
         user_prompt: &str,
-        on_event: &mut impl FnMut(EpisodeStreamEvent<'_, Obs>),
+        on_event: &mut impl FnMut(EpisodeStreamEvent<'_, Obs, QwenChatMlProtocol>),
     ) -> Result<()>
     where
-        E: EpistemicDomainEnv<Observation = Obs> + ?Sized,
+        E: EpistemicDomainEnv<QwenChatMlProtocol, Observation = Obs> + ?Sized,
         W: WorkerTransport + ?Sized,
     {
         match self.config.reset_policy {
@@ -85,14 +86,16 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs> {
         worker: &mut W,
         turn_idx: usize,
         cancel_requested: Option<&AtomicBool>,
-        on_event: &mut impl FnMut(EpisodeStreamEvent<'_, Obs>),
-    ) -> Result<Option<EpisodeYield>>
+        on_event: &mut impl FnMut(EpisodeStreamEvent<'_, Obs, QwenChatMlProtocol>),
+    ) -> Result<Option<EpisodeYield<QwenChatMlProtocol>>>
     where
-        E: EpistemicDomainEnv<Observation = Obs> + ?Sized,
+        E: EpistemicDomainEnv<QwenChatMlProtocol, Observation = Obs> + ?Sized,
         W: WorkerTransport + ?Sized,
     {
         if cancel_requested.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
-            self.phase = EpisodePhase::Finished { completion: RunCompletionState::Errored };
+            self.phase = EpisodePhase::Finished {
+                completion: RunCompletionState::Errored,
+            };
             return Err(SessionRunError::Cancelled {
                 tokens_generated: 0,
                 phase_at_cancel: format!("TurnOpen({turn_idx})"),
@@ -100,7 +103,10 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs> {
             .into());
         }
         let ui_turn_idx = self.config.base_ui_turn_index + turn_idx;
-        on_event(EpisodeStreamEvent::TurnStarted { turn_index: turn_idx, ui_turn_index: ui_turn_idx });
+        on_event(EpisodeStreamEvent::TurnStarted {
+            turn_index: turn_idx,
+            ui_turn_index: ui_turn_idx,
+        });
         let grammar = CachedTurnGrammar::new(env)?;
         let (completed, relay_spans) = match drive_single_relay_turn(
             worker,
@@ -119,7 +125,9 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs> {
         ) {
             Ok(pair) => pair,
             Err(err) => {
-                self.phase = EpisodePhase::Finished { completion: RunCompletionState::Errored };
+                self.phase = EpisodePhase::Finished {
+                    completion: RunCompletionState::Errored,
+                };
                 return Err(err);
             }
         };
@@ -138,7 +146,9 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs> {
             env.write_confirm_state(),
             turn_idx,
         ) {
-            self.phase = EpisodePhase::Finished { completion: RunCompletionState::Errored };
+            self.phase = EpisodePhase::Finished {
+                completion: RunCompletionState::Errored,
+            };
             return Err(cycle_err.into());
         }
 
@@ -146,7 +156,10 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs> {
         let suspend_widget = match (&disp, self.config.ask_chitchat_policy) {
             (TurnStepDisposition::SuspendForAsk { widget, .. }, _) => Some(widget.clone()),
             (TurnStepDisposition::YieldToPrompt, AskChitchatPolicy::AlwaysSuspendAsk)
-                if completed.mode == Mode::Ask => Some(AskWidgetKind::ConversationalClarify),
+                if completed.mode == Mode::Ask =>
+            {
+                Some(AskWidgetKind::ConversationalClarify)
+            }
             (TurnStepDisposition::AutoContinueDb, _)
             | (TurnStepDisposition::YieldToPrompt, AskChitchatPolicy::YieldChitchatToPrompt)
             | (TurnStepDisposition::YieldToPrompt, AskChitchatPolicy::AlwaysSuspendAsk) => None,
@@ -173,7 +186,9 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs> {
 
         let (obs, ask_widget, prefill_obs) = match disp {
             TurnStepDisposition::AutoContinueDb | TurnStepDisposition::SuspendForAsk { .. } => (
-                env.execute_action(&completed.action, &mut |_q| bail!("unexpected Ask callback")),
+                env.execute_action(&completed.action, &mut |_q| {
+                    Err("unexpected Ask callback".into())
+                }),
                 None,
                 true,
             ),
@@ -183,7 +198,9 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs> {
                 false,
             ),
             TurnStepDisposition::YieldToPrompt => (
-                env.execute_action(&completed.action, &mut |_q| bail!("unexpected Ask callback")),
+                env.execute_action(&completed.action, &mut |_q| {
+                    Err("unexpected Ask callback".into())
+                }),
                 None,
                 false,
             ),
@@ -213,20 +230,31 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs> {
             observation_span: self.spans.last().filter(|_| obs_span_recorded),
         });
         if let Some(Err(prefill_err)) = prefill_res {
-            self.phase = EpisodePhase::Finished { completion: RunCompletionState::Errored };
+            self.phase = EpisodePhase::Finished {
+                completion: RunCompletionState::Errored,
+            };
             return Err(prefill_err);
         }
         if completed.mode == Mode::Result && !obs.is_ok() {
-            self.phase = EpisodePhase::Finished { completion: RunCompletionState::Errored };
-            bail!("{}", obs.error_message().unwrap_or("[MODE: RESULT] verification failed"));
+            self.phase = EpisodePhase::Finished {
+                completion: RunCompletionState::Errored,
+            };
+            return Err(RuntimeError::action_rejected(
+                obs.error_message()
+                    .unwrap_or("[MODE: RESULT] verification failed"),
+            ));
         }
         if !prefill_obs {
-            self.phase = EpisodePhase::Finished { completion: RunCompletionState::Clean };
+            self.phase = EpisodePhase::Finished {
+                completion: RunCompletionState::Clean,
+            };
             return Ok(Some(EpisodeYield::Finished {
                 receipt: Box::new(self.build_receipt(env, worker, RunCompletionState::Clean)),
             }));
         }
-        self.phase = EpisodePhase::ReadyForTurn { turn_index: turn_idx + 1 };
+        self.phase = EpisodePhase::ReadyForTurn {
+            turn_index: turn_idx + 1,
+        };
         Ok(None)
     }
 
@@ -237,7 +265,7 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs> {
         route: portia_core::RouteTag,
         obs: &Obs,
     ) -> Result<()> {
-        let obs_chunk = obs.format_wire_chunk()?;
+        let obs_chunk = obs.format_wire_chunk().map_err(RuntimeError::DomainEnv)?;
         let text = obs_chunk.as_str().to_string();
         let raw_req = CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs);
         let res = worker.bank_resolution_policy().resolve(raw_req);
@@ -278,7 +306,7 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs> {
         completion: RunCompletionState,
     ) -> SessionSummaryReceipt
     where
-        E: EpistemicDomainEnv<Observation = Obs> + ?Sized,
+        E: EpistemicDomainEnv<QwenChatMlProtocol, Observation = Obs> + ?Sized,
         W: WorkerTransport + ?Sized,
     {
         let before = self.state_version_before.unwrap_or_else(|| env.state_version());

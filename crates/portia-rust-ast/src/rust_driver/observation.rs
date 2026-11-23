@@ -69,7 +69,9 @@ impl EpisodeObservation for RustAstObservation {
     fn is_chat_continuation(&self) -> bool {
         matches!(self.effect, AstTurnEffect::ChatContinuation)
     }
-    fn format_wire_chunk(&self) -> anyhow::Result<ObservationWireChunk> {
+    fn format_wire_chunk(
+        &self,
+    ) -> std::result::Result<ObservationWireChunk, portia_runtime::BoxedEnvError> {
         let body = match &self.effect {
             AstTurnEffect::Failed(error) => {
                 serde_json::json!({"status":"ERROR","event_id":self.event_id,"mode":self.mode.as_str(),"error":error})

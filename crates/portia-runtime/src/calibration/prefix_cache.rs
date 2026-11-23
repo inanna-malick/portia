@@ -2,8 +2,8 @@
 //! [`super::drive_calibration_turn_with_prefix_cache`].
 
 use super::CalibrationHistoryEntry;
+use crate::error::Result;
 use crate::stdio_client::WorkerTransport;
-use anyhow::Result;
 
 /// Maximum number of named KV prefix slots retained per world during calibration capture.
 pub const MAX_CALIBRATION_PREFIX_SLOTS: usize = 6;

@@ -556,7 +556,7 @@ pub(in crate::procedural_sql::oracle) fn observed_page(
                     let rows = cells
                         .into_iter()
                         .map(|r| r.into_iter().map(SqlScalar::try_from).collect())
-                        .collect::<anyhow::Result<Vec<_>>>()?;
+                        .collect::<std::result::Result<Vec<_>, _>>()?;
                     return Ok(Some(WireVisiblePage {
                         relation: TypedRelation { columns, rows },
                         rows_truncated,

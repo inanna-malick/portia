@@ -2,7 +2,6 @@
 
 #![allow(dead_code)]
 
-use anyhow::{bail, Result};
 use portia_compiler::wire_layer::LayerMap;
 use portia_core::bpe::{
     TOKEN_CLOSE_BRACKET, TOKEN_CONT_AIN, TOKEN_CONT_BE, TOKEN_CONT_K, TOKEN_CONT_ST,
@@ -15,8 +14,8 @@ use portia_core::{
     Mode, PenOwner,
 };
 use portia_runtime::{
-    CaptureRequest, CapturedLayerState, ConsumeTokenOutcome, PrefillOutcome, RuntimeProvenance,
-    SampledTokenOutcome, WorkerTransport,
+    CaptureRequest, CapturedLayerState, ConsumeTokenOutcome, PrefillOutcome, Result, RuntimeError,
+    RuntimeProvenance, SampledTokenOutcome, WorkerFatalError, WorkerTransport,
 };
 use std::collections::{BTreeMap, VecDeque};
 
@@ -195,7 +194,9 @@ impl WorkerTransport for ScriptedWorker {
         let src_trimmed = src_slot.trim();
         let dst_trimmed = dst_slot.trim();
         if dst_trimmed.is_empty() {
-            bail!("clone_kv_slot requires a non-empty dst_slot");
+            return Err(RuntimeError::invalid_transition(
+                "clone_kv_slot requires a non-empty dst_slot",
+            ));
         }
         let src_id = if src_trimmed.is_empty() { "default" } else { src_trimmed };
         if src_id == dst_trimmed {
@@ -243,6 +244,7 @@ impl WorkerTransport for ScriptedWorker {
             token_ids: if tids.is_empty() { vec![1] } else { tids },
             captured_layers,
             top_token_ids: vec![777, 888],
+            ..PrefillOutcome::default()
         })
     }
 
@@ -297,7 +299,10 @@ impl WorkerTransport for ScriptedWorker {
             }
         }
         let Some((token_id, token_piece, top_token_ids)) = self.samples.pop_front() else {
-            bail!("ScriptedWorker ran out of queued tokens in phase {phase:?}");
+            return Err(WorkerFatalError::ProtocolMismatch(format!(
+                "ScriptedWorker ran out of queued tokens in phase {phase:?}"
+            ))
+            .into());
         };
         self.ops.push(RecordedOp::SampleToken {
             bank,
@@ -332,6 +337,7 @@ impl WorkerTransport for ScriptedWorker {
             token_ids: vec![token_id],
             captured_layers,
             top_token_ids: vec![token_id + 10, token_id + 20],
+            ..ConsumeTokenOutcome::default()
         })
     }
 }

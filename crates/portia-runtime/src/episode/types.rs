@@ -5,6 +5,7 @@ use super::cycle::{SessionEvent, SessionSummaryReceipt};
 use crate::env::{AskChitchatPolicy, AskWidgetKind};
 use crate::stdio_client::CaptureRequest;
 use crate::wire::EpisodeWireSpan;
+use portia_core::relay::protocol::{QwenChatMlProtocol, WireProtocol};
 use portia_core::relay::{CompletedRelayTurn, RelayStreamEvent};
 use portia_core::KvPrefillDisposition;
 use serde::{Deserialize, Serialize};
@@ -59,7 +60,7 @@ impl Default for EpisodeConfig {
 /// Live streaming event emitted by [`crate::episode::EpisodeMachine`] for CLI/TUI/JSONL
 /// observers without coupling `portia-runtime` to `ratatui` or `portia-cli`.
 #[derive(Debug, Clone, PartialEq)]
-pub enum EpisodeStreamEvent<'a, Obs> {
+pub enum EpisodeStreamEvent<'a, Obs, P: WireProtocol = QwenChatMlProtocol> {
     UserPromptPrefilled {
         ui_turn_index: usize,
         spans: &'a [EpisodeWireSpan],
@@ -76,27 +77,27 @@ pub enum EpisodeStreamEvent<'a, Obs> {
     TurnGenerated {
         turn_index: usize,
         ui_turn_index: usize,
-        completed: &'a CompletedRelayTurn,
+        completed: &'a CompletedRelayTurn<P>,
         spans: &'a [EpisodeWireSpan],
     },
     TurnExecuted {
         turn_index: usize,
         ui_turn_index: usize,
-        event: &'a SessionEvent<Obs>,
+        event: &'a SessionEvent<Obs, P>,
         observation_span: Option<&'a EpisodeWireSpan>,
     },
 }
 
 /// Resumable coroutine yield produced by [`crate::episode::EpisodeMachine::poll_step`].
 #[derive(Debug, Clone, PartialEq)]
-pub enum EpisodeYield {
+pub enum EpisodeYield<P: WireProtocol = QwenChatMlProtocol> {
     AwaitingAsk {
         turn_index: usize,
         ui_turn_index: usize,
         plan: String,
         ask_payload: String,
         widget: AskWidgetKind,
-        completed_turn: Box<CompletedRelayTurn>,
+        completed_turn: Box<CompletedRelayTurn<P>>,
         spans_so_far: Vec<EpisodeWireSpan>,
     },
     Finished {

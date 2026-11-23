@@ -1,9 +1,10 @@
 # `portia-lab` — Agent Map (`crates/portia-lab/AGENTS.md`)
 
-`portia-lab` is the evaluation and calibration CLI crate for Portia, exposing a single unified subcommand: `portia-lab nursery`. It drives two domain harnesses:
+`portia-lab` is the evaluation, benchmark, and calibration CLI crate for Portia, exposing two subcommands (`portia-lab nursery` and `portia-lab gym`):
 
-1. **Procedural SQL Scenario-Tree Engine (`--app sql`, `--channel colleague | subagent`, & `--oracle-capture-out`):** Multi-turn counterfactual branching evaluation (`ScenarioBranchTree`), optional `luna` / `openai` natural-language or parent-LLM subagent delegation prompt rewriting (`PromptContract` + `SqlPromptLexemeScanner`), shadow-SQLite `NodeOracleSpec` + blind `ClientVisibleSession` (`sql-human-sim-v4` colleague or `sql-subagent-parent-v1` parent-agent) grading, self-contained `ForensicFailurePacket` retention, and `OrientTrunk` + `ModePayload` + `ModePlan` activation capture.
-2. **Rust AST Daily-Driver Harness (`--app rust-ast`):** Multi-turn `tree-sitter-rust` + `syn` + `rustc --test` coding episodes (`LiveRustAstDailyDriver`).
+1. **Procedural SQL Scenario-Tree Engine (`nursery --app sql`, `--channel colleague | subagent`, & `--oracle-capture-out`):** Multi-turn counterfactual branching evaluation (`ScenarioBranchTree`), optional `luna` / `openai` natural-language or parent-LLM subagent delegation prompt rewriting (`PromptContract` + `SqlPromptLexemeScanner`), shadow-SQLite `NodeOracleSpec` + blind `ClientVisibleSession` (`sql-human-sim-v4` colleague or `sql-subagent-parent-v1` parent-agent) grading, self-contained `ForensicFailurePacket` retention, and `OrientTrunk` + `ModePayload` + `ModePlan` activation capture.
+2. **Rust AST Daily-Driver Harness (`nursery --app rust-ast`):** Multi-turn `tree-sitter-rust` + `syn` + `rustc --test` coding episodes (`LiveRustAstDailyDriver`).
+3. **Containerized `DeepSWE v1.1` `Exo` Gym Runner (`gym`, `ADR-04`):** Pure-Rust task-manifest importer (`--import-from-deepswe` verifying `FROZEN_DEEPSWE_DEV30_SHA256`), `--network none` task container runner over `portia-exo::JjSandbox<ContainerGuestClient>`, timeout/unwind-shielded `GymEpisodeFinalizer` (`0` `docker rmi`), separate-container `/tests/test.sh` + `grader.py` verifier (`reward = -1` crash-sentinel fail-closed), and `GymEpisodeForensicPacket` + optional `visit48` `.safetensors` sidecar capture. See [`../../docs/EXO_ARCHITECTURE_DECISIONS.md`](../../docs/EXO_ARCHITECTURE_DECISIONS.md).
 
 ---
 
@@ -39,6 +40,7 @@
   - `tests/` — In-module test suites (`luna_rewriter_tests.rs`, `scenario_tree_and_lexicon.rs`, `subagent_channel_tests.rs`, `subgame_markov_and_playtest_tests.rs`, `live_clarification/`, `worker_and_cli_tests.rs`, `offline_sweep_tests.rs`, `oracle_capture_tests/`, `bank_distribution.rs`).
 - `src/synth_user/` — `ChatRole` / `ChatMessage`, `transport_codex.rs` (`codex exec` gated behind a process-wide post-cache `OnceLock<Arc<Semaphore>>` with `DEFAULT_CODEX_CONCURRENCY = 3` permits), `transport_http.rs`, `openai_env/` (`coroner.rs`, `prompt_builders.rs`), `deterministic_env.rs`, `domain_grounding.rs`, `episode_runner.rs`, and `tests/`.
 - `src/worker_pool.rs` — Shared Tokio runtime and prewarmed `StdioQwenWorkerClient` slot pool.
+- `src/gym_cmd/` (`6` files: `mod.rs`, `error.rs`, `manifest.rs`, `finalizer.rs`, `verifier.rs`, `forensics.rs`) — Pure-Rust `portia-lab gym` `DeepSWE v1.1` (`Canary-5` / `Dev-30`) runner (`DeepSweTaskManifest`, `GymEpisodeFinalizer::finalize_shielded`, `run_separate_verifier_container`, `parse_verifier_reward_strict`, `GymEpisodeForensicPacket`, `ADR-04`).
 - `tests/` — Integration suites (`roguelite_workflow_proptest.rs`, `proptest_transcript_stepper_and_oracle_seam.rs`).
 
 ---

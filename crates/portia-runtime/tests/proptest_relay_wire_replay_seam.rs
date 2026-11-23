@@ -41,7 +41,7 @@ impl EpisodeObservation for SeamObs {
     fn rows_affected(&self) -> usize { 0 }
     fn has_ask_reply(&self) -> bool { self.mode == Mode::Ask }
     fn is_chat_continuation(&self) -> bool { false }
-    fn format_wire_chunk(&self) -> anyhow::Result<ObservationWireChunk> {
+    fn format_wire_chunk(&self) -> std::result::Result<ObservationWireChunk, portia_runtime::BoxedEnvError> {
         Ok(ObservationWireChunk::from_tool_response_json(self.mode, &self.body_json))
     }
 }
@@ -268,6 +268,7 @@ proptest! {
                 text: s.to_lotl_chunk(),
                 reset_kv: i == 0,
                 capture_layers: Vec::new(),
+                capture_sites: Vec::new(),
                 capture_residual: false,
             };
             let json = serde_json::to_string(&req).unwrap();

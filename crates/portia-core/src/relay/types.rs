@@ -1,6 +1,6 @@
 //! Phase states, single-pen span records, typed turn actions, and completed turn outputs.
 
-use crate::{CartridgeBank, CoreProtocolError, Mode, PenOwner, RouteTag};
+use crate::{CartridgeBank, CoreProtocolError, Mode, PenOwner};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -275,14 +275,20 @@ pub enum RelayStreamEvent {
     },
 }
 
-/// Parsed, verified turn produced once [`super::RelayMachine`] reaches [`RelayPhase::TurnComplete`].
+/// Parsed, verified turn produced once [`super::RelayMachine`] completes a turn (`ADR-01`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CompletedRelayTurn {
-    pub mode: Mode,
-    pub route: RouteTag,
+#[serde(bound(
+    serialize = "P::ModeId: Serialize, P::Route: Serialize, P::Action: Serialize",
+    deserialize = "P::ModeId: serde::de::DeserializeOwned, P::Route: serde::de::DeserializeOwned, P::Action: serde::de::DeserializeOwned"
+))]
+pub struct CompletedRelayTurn<
+    P: super::protocol::WireProtocol = super::protocol::QwenChatMlProtocol,
+> {
+    pub mode: P::ModeId,
+    pub route: P::Route,
     pub plan: String,
     pub payload: String,
-    pub action: TypedTurnAction,
+    pub action: P::Action,
     pub full_wire_text: String,
     pub spans: Vec<PenSpanRecord>,
 }

@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 
 /// Strongly-typed vocabulary token ID (`0 .. vocab_size`), preventing local row/class offsets
-/// (`0 .. 6`) from being confused with Qwen3.5 BPE token IDs (`5140`, `18104`, etc.).
+/// (`0 .. 6`) from being confused with Qwen3.5 / Inkling BPE token IDs.
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -13,6 +13,8 @@ pub struct TokenId(pub u32);
 impl TokenId {
     /// First special/chat-control token ID in Qwen3.5 (`<|endoftext|>` / `<|im_start|>` block).
     pub const QWEN35_NATURAL_VOCAB_LIMIT: u32 = 248_044;
+    /// First special/control token ID in Inkling (`199_998`).
+    pub const INKLING_NATURAL_VOCAB_LIMIT: u32 = 199_998;
 
     #[inline]
     #[must_use]
@@ -31,6 +33,13 @@ impl TokenId {
     #[must_use]
     pub const fn is_qwen35_natural_token(self) -> bool {
         self.0 < Self::QWEN35_NATURAL_VOCAB_LIMIT
+    }
+
+    /// True iff `self` lies strictly below the Inkling special/reserved token block (`< 199_998`).
+    #[inline]
+    #[must_use]
+    pub const fn is_inkling_natural_token(self) -> bool {
+        self.0 < Self::INKLING_NATURAL_VOCAB_LIMIT
     }
 }
 
@@ -54,7 +63,7 @@ impl fmt::Display for TokenId {
     }
 }
 
-/// Transformer decoder layer index (`0 .. num_layers`).
+/// Transformer physical decoder layer index (`0 .. num_layers`).
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -176,5 +185,35 @@ impl PhysicalSlotIndex {
         } else {
             (RelativeSlotOffset(raw), Self(base.0 + raw))
         }
+    }
+}
+
+/// Which tensor activations to capture at each requested transformer layer or loop site (`|Type| == |ValidStates|`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CaptureValues {
+    #[default]
+    PreMlpOnly,
+    PreMlpAndResidual,
+}
+
+impl CaptureValues {
+    #[must_use]
+    pub const fn includes_residual(self) -> bool {
+        matches!(self, Self::PreMlpAndResidual)
+    }
+}
+
+/// Per-layer or per-site captured activation vectors at the final token of a forward pass (`ADR-03`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CapturedLayerState {
+    pub pre_mlp: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub residual: Option<Vec<f64>>,
+}
+
+impl CapturedLayerState {
+    #[must_use]
+    pub fn pre_mlp_l2_norm(&self) -> f64 {
+        self.pre_mlp.iter().map(|&v| v * v).sum::<f64>().sqrt()
     }
 }

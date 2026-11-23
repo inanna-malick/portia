@@ -285,13 +285,13 @@ pub fn run_oracle_capture_harvest_configured(
             allow_cartridge_model_mismatch: launch_opts.allow_cartridge_model_mismatch,
             trace_jsonl: worker_slot_trace_jsonl(launch_opts.trace_jsonl.as_deref(), slot, jobs),
         };
-        spawn_configured_worker(
+        Ok(spawn_configured_worker(
             &model_owned,
             Some(effective_cartridge.as_path()),
             worker_cmd_owned.as_deref(),
             &cart_label,
             false,
             &slot_opts,
-        )
+        )?)
     })
 }

@@ -1,42 +1,29 @@
-//! `Inkling-2-Mini` / `Exo` 14-opcode single-token ISA, inbound role envelopes,
-//! `ExoForkKind` KV boot policy (`DoorwayFreshBoot` vs `CpuPagedKvClone`), and SWA splice types.
+//! `Inkling-2-Mini` / `Exo` native `tml_v0` wire vocabulary, `ExoChannel` tool identifiers,
+//! inbound role envelopes, `ExoForkKind` KV boot policy, and snapshot/splice descriptors (`ADR-01`, `ADR-02`).
+
+pub mod tml_v0;
+
+pub use tml_v0::{
+    FramedWireTokens, MilliScalar, PlainBpeTokens, ReplaySuffixSpan, RoutedSpanBranch, SnapshotId,
+    ThinkingSpanSpec, TmlReasoningEffort, TmlRouteTag, TmlToolCallWire, TokenFramingError,
+    INKLING_NATURAL_VOCAB_LIMIT, INKLING_SWA_WINDOW_TOKENS, INKLING_UNPADDED_VOCAB_SIZE,
+    INKLING_VOCAB_SIZE, MAX_INKLING_THINKING_SPAN_TOKENS, TOK_CONTENT_IMAGE, TOK_CONTENT_TEXT,
+    TOK_CONTENT_THINKING, TOK_CONTENT_TOOL_ERROR, TOK_CONTENT_XML, TOK_END_MESSAGE,
+    TOK_IMAGE_PLACEHOLDER, TOK_INVOKE_TOOL_JSON, TOK_INVOKE_TOOL_TEXT, TOK_MESSAGE_MODEL,
+    TOK_MESSAGE_SYSTEM, TOK_MESSAGE_TOOL, TOK_MESSAGE_USER, TOK_MODEL_END_SAMPLING,
+};
 
 use crate::CartridgeBank;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-pub const INKLING_VOCAB_SIZE: usize = 201_024;
-pub const INKLING_UNPADDED_VOCAB_SIZE: usize = 200_058;
-pub const INKLING_COLLAR_TOKENS: usize = 4;
-pub const INKLING_SWA_WINDOW_TOKENS: usize = 1_024;
-
-pub const TOK_MESSAGE_USER: u32 = 200_000;
-pub const TOK_MESSAGE_MODEL: u32 = 200_001;
-pub const TOK_MESSAGE_SYSTEM: u32 = 200_002;
-pub const TOK_MESSAGE_TOOL: u32 = 200_003;
-pub const TOK_CONTENT_TEXT: u32 = 200_004;
-pub const TOK_MODEL_END_SAMPLING: u32 = 200_006;
-pub const TOK_CONTENT_THINKING: u32 = 200_008;
-pub const TOK_END_MESSAGE: u32 = 200_010;
-pub const TOK_CONTENT_XML: u32 = 200_024;
-pub const TOK_INVOKE_TOOL_JSON: u32 = 200_049;
-/// Reserved by `Inkling2Processor` (`image_token = <|unused_200054|>`). Never allocate for ISA!
-pub const TOK_IMAGE_PLACEHOLDER: u32 = 200_054;
-pub const TOK_INVOKE_TOOL_TEXT: u32 = 200_057;
-
-/// Static Byte-0 `<|message_system|>tool_declare<|content_xml|>...<|end_message|>` JSON payload
-/// declaring all 14 `ExoChannel` opcodes once per session (`0` KV-cache churn across turns).
+/// Static Byte-0 `<|message_system|>tool_declare<|content_xml|>...<|end_message|>` Wave-1 JSON
+/// declaration (`0` KV-cache churn across turns; authoritative schema lowered in `portia-exo::schema`).
 pub const EXO_TOOL_DECLARE_XML: &str = concat!(
     r#"[{"description":"Execute shell command (e.g. pytest -q) in workspace.","name":"bash","parameters":{"properties":{"cmd":{"type":"string"}},"required":["cmd"],"type":"object"},"type":"function"},"#,
-    r#"{"description":"Broadcast discovered interface fact to sibling subagents.","name":"broadcast_peer","parameters":{"properties":{"fact":{"type":"string"},"ref_path":{"type":"string"},"topic":{"type":"string"}},"required":["topic","fact"],"type":"object"},"type":"function"},"#,
     r#"{"description":"Run verify_cmd and seal jj checkpoint.","name":"commit","parameters":{"properties":{"message":{"type":"string"},"verify_cmd":{"type":"array"}},"required":["verify_cmd","message"],"type":"object"},"type":"function"},"#,
     r#"{"description":"Apply exact old->new text edit or file write.","name":"edit","parameters":{"properties":{"edits":{"type":"array"},"new":{"type":"string"},"old":{"type":"string"},"path":{"type":"string"}},"type":"object"},"type":"function"},"#,
-    r#"{"description":"Stop and report mutually contradictory specification constraints.","name":"escalate","parameters":{"properties":{"blocker":{"type":"string"},"options":{"type":"array"}},"required":["blocker","options"],"type":"object"},"type":"function"},"#,
-    r#"{"description":"Prune stale context spans via Python ctx lenses (del ctx..., ctx...slice).","name":"fold","parameters":{"properties":{"script":{"type":"string"}},"type":"object"},"type":"function"},"#,
-    r#"{"description":"Spawn parallel jj-isolated subagents on disjoint owned_paths.","name":"fork","parameters":{"properties":{"kind":{"type":"string"},"subtasks":{"type":"array"}},"required":["subtasks"],"type":"object"},"type":"function"},"#,
-    r#"{"description":"Request shared component/signature from supervisor.","name":"msg_parent","parameters":{"properties":{"blocking":{"type":"boolean"},"intent":{"type":"string"},"sig":{"type":"string"},"symbol":{"type":"string"}},"required":["intent","symbol","sig"],"type":"object"},"type":"function"},"#,
-    r#"{"description":"Send directive and optional path grants to active subagents.","name":"msg_subagent","parameters":{"properties":{"directive":{"type":"string"},"grant_paths":{"type":"array"},"to":{"type":"array"}},"required":["to","directive"],"type":"object"},"type":"function"},"#,
-    r#"{"description":"Execute stateful Python REPL cell.","name":"python","parameters":{"properties":{"source":{"type":"string"}},"type":"object"},"type":"function"},"#,
+    r#"{"description":"Prune stale context spans via fold retention lenses.","name":"fold","parameters":{"properties":{"script":{"type":"string"}},"required":["script"],"type":"object"},"type":"function"},"#,
     r#"{"description":"Read file line range or list directory entries.","name":"read","parameters":{"properties":{"hi":{"type":"integer"},"lo":{"type":"integer"},"path":{"type":"string"},"spans":{"type":"array"}},"type":"object"},"type":"function"},"#,
     r#"{"description":"Deliver final verified summary after green pytest or commit.","name":"respond","parameters":{"properties":{"changed_paths":{"type":"array"},"summary":{"type":"string"}},"required":["summary"],"type":"object"},"type":"function"},"#,
     r#"{"description":"Restore jj workspace to prior checkpoint and crop dead-end turns.","name":"rewind","parameters":{"properties":{"lesson":{"type":"string"},"to_turn":{"type":"string"}},"required":["to_turn","lesson"],"type":"object"},"type":"function"},"#,
@@ -45,34 +32,34 @@ pub const EXO_TOOL_DECLARE_XML: &str = concat!(
 
 /// Compact Byte-0 kernel reference card paired with [`EXO_TOOL_DECLARE_XML`].
 pub const DEFAULT_EXO_KERNEL_CARD: &str = concat!(
-    "Exo Actor-VM (`jj` colocated workspace, 1024-tok SWA). All 14 opcodes above are live single-token channels.\n",
+    "Exo Coding VM (`jj` colocated workspace, native `tml_v0` tool protocol).\n",
     "- `read`: `{\"path\":\"dir_or_file\",\"lo\":1,\"hi\":80}` or `{\"spans\":[...]}` | `rg`: `{\"pat\":\"...\",\"path\":\".\"}`\n",
-    "- `bash`: `{\"cmd\":\"pytest -q\"}` | `python`: Python REPL statements | `edit`: `{\"path\":\"...\",\"old\":\"...\",\"new\":\"...\"}`\n",
-    "- `fold`: Python `ctx` statements (`del ctx.t4[\"a.py\"]`, `ctx.t4[\"b.py\"].slice(lo,hi)`, `del ctx[\"*\"].think[:-1]`)\n",
-    "- `commit`: `{\"verify_cmd\":[\"pytest\",\"-q\"],\"message\":\"...\"}` (runs verify_cmd & seals `jj` checkpoint) | `rewind`: `{\"to_turn\":\"t2\",\"lesson\":\"...\"}`\n",
-    "- `fork`: `{\"subtasks\":[{\"name\":\"...\",\"owned_paths\":[...],\"contract\":\"...\"}]}` (requires prior `commit` S_0!) | `msg_parent` / `msg_subagent` / `broadcast_peer`\n",
-    "- `escalate`: `{\"blocker\":\"...\",\"options\":[...]}` (if spec constraints mathematically contradict) | `respond`: `{\"summary\":\"...\",\"changed_paths\":[...]}` (after green `bash` pytest or `commit`)\n",
-    "End every thinking block with `Next: <opcode>` naming the single immediate opcode for this turn."
+    "- `bash`: `{\"cmd\":\"pytest -q\"}` | `edit`: `{\"path\":\"...\",\"old\":\"...\",\"new\":\"...\"}`\n",
+    "- `fold`: retention builder (`ctx.keep_goal().h2(\"Title\",\"...\").pin_file(\"a.py\",1,60).keep_last_turns(2).build()`)\n",
+    "- `commit`: `{\"verify_cmd\":[\"pytest\",\"-q\"],\"message\":\"...\"}` | `rewind`: `{\"to_turn\":\"t2\",\"lesson\":\"...\"}`\n",
+    "- `respond`: `{\"summary\":\"...\",\"changed_paths\":[...]}` (sealed until non-empty tracked diff passes verification)\n",
 );
 
-/// 14 single-token `<|content_invoke_tool_{op}|>` opcodes (`< 200058`, zero vocabulary resize).
+/// Logical `Exo` tool/action channel (`8` Wave-1 single-actor tools + Wave-2 supervision channels;
+/// `0` synthetic `<|unused_*|>` token rewrites per `ADR-01`).
+#[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExoChannel {
-    Fork,
-    Bash,
-    Rewind,
-    BroadcastPeer,
-    MsgSubagent,
-    MsgParent,
-    Respond,
-    Read,
-    Rg,
-    Edit,
-    Commit,
-    Escalate,
-    Fold,
-    Python,
+    Fork = 0,
+    Bash = 1,
+    Rewind = 2,
+    BroadcastPeer = 3,
+    MsgSubagent = 4,
+    MsgParent = 5,
+    Respond = 6,
+    Read = 7,
+    Rg = 8,
+    Edit = 9,
+    Commit = 10,
+    Escalate = 11,
+    Fold = 12,
+    Python = 13,
 }
 
 impl ExoChannel {
@@ -92,6 +79,38 @@ impl ExoChannel {
         Self::Fold,
         Self::Python,
     ];
+
+    /// The 8 Wave-1 single-actor core tools (`ADR-02`).
+    pub const WAVE1_TOOLS: [Self; 8] = [
+        Self::Read,
+        Self::Rg,
+        Self::Edit,
+        Self::Bash,
+        Self::Fold,
+        Self::Commit,
+        Self::Rewind,
+        Self::Respond,
+    ];
+
+    #[must_use]
+    pub const fn const_eq(self, other: Self) -> bool {
+        (self as u8) == (other as u8)
+    }
+
+    #[must_use]
+    pub const fn is_wave1_tool(self) -> bool {
+        matches!(
+            self,
+            Self::Read
+                | Self::Rg
+                | Self::Edit
+                | Self::Bash
+                | Self::Fold
+                | Self::Commit
+                | Self::Rewind
+                | Self::Respond
+        )
+    }
 
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -134,150 +153,6 @@ impl ExoChannel {
         }
     }
 
-    /// Physical `Inkling-2-Mini` token ID (`< 200058`; `200054` skipped for `image_token`).
-    #[must_use]
-    pub const fn token_id(self) -> u32 {
-        match self {
-            Self::Fork => 200_039,
-            Self::Bash => 200_040,
-            Self::Rewind => 200_041,
-            Self::BroadcastPeer => 200_045,
-            Self::MsgSubagent => 200_046,
-            Self::MsgParent => 200_047,
-            Self::Respond => 200_048,
-            Self::Read => 200_050,
-            Self::Rg => 200_051,
-            Self::Edit => 200_052,
-            Self::Commit => 200_053,
-            Self::Escalate => 200_055,
-            Self::Fold => 200_056,
-            Self::Python => TOK_INVOKE_TOOL_TEXT,
-        }
-    }
-
-    #[must_use]
-    pub const fn from_token_id(tid: u32) -> Option<Self> {
-        match tid {
-            200_039 => Some(Self::Fork),
-            200_040 => Some(Self::Bash),
-            200_041 => Some(Self::Rewind),
-            200_045 => Some(Self::BroadcastPeer),
-            200_046 => Some(Self::MsgSubagent),
-            200_047 => Some(Self::MsgParent),
-            200_048 => Some(Self::Respond),
-            200_050 => Some(Self::Read),
-            200_051 => Some(Self::Rg),
-            200_052 => Some(Self::Edit),
-            200_053 => Some(Self::Commit),
-            200_055 => Some(Self::Escalate),
-            200_056 => Some(Self::Fold),
-            TOK_INVOKE_TOOL_TEXT => Some(Self::Python),
-            _ => None,
-        }
-    }
-
-    #[must_use]
-    pub const fn token_str(self) -> &'static str {
-        match self {
-            Self::Fork => "<|content_invoke_tool_fork|>",
-            Self::Bash => "<|content_invoke_tool_bash|>",
-            Self::Rewind => "<|content_invoke_tool_rewind|>",
-            Self::BroadcastPeer => "<|content_invoke_tool_broadcast_peer|>",
-            Self::MsgSubagent => "<|content_invoke_tool_msg_subagent|>",
-            Self::MsgParent => "<|content_invoke_tool_msg_parent|>",
-            Self::Respond => "<|content_invoke_tool_respond|>",
-            Self::Read => "<|content_invoke_tool_read|>",
-            Self::Rg => "<|content_invoke_tool_rg|>",
-            Self::Edit => "<|content_invoke_tool_edit|>",
-            Self::Commit => "<|content_invoke_tool_commit|>",
-            Self::Escalate => "<|content_invoke_tool_escalate|>",
-            Self::Fold => "<|content_invoke_tool_fold|>",
-            Self::Python => "<|content_invoke_tool_text|>",
-        }
-    }
-
-    /// Original `<|unused_2000XX|>` string rewritten in `tokenizer.json` (`None` on native `Python`).
-    #[must_use]
-    pub const fn original_unused_str(self) -> Option<&'static str> {
-        match self {
-            Self::Fork => Some("<|unused_200039|>"),
-            Self::Bash => Some("<|unused_200040|>"),
-            Self::Rewind => Some("<|unused_200041|>"),
-            Self::BroadcastPeer => Some("<|unused_200045|>"),
-            Self::MsgSubagent => Some("<|unused_200046|>"),
-            Self::MsgParent => Some("<|unused_200047|>"),
-            Self::Respond => Some("<|unused_200048|>"),
-            Self::Read => Some("<|unused_200050|>"),
-            Self::Rg => Some("<|unused_200051|>"),
-            Self::Edit => Some("<|unused_200052|>"),
-            Self::Commit => Some("<|unused_200053|>"),
-            Self::Escalate => Some("<|unused_200055|>"),
-            Self::Fold => Some("<|unused_200056|>"),
-            Self::Python => None,
-        }
-    }
-
-    /// Untied unembed donor token ID (`200049` JSON for the 12 JSON opcodes; `200057` for `Fold`/`Python`).
-    #[must_use]
-    pub const fn unembed_donor_token_id(self) -> u32 {
-        match self {
-            Self::Fold | Self::Python => TOK_INVOKE_TOOL_TEXT,
-            Self::Fork
-            | Self::Bash
-            | Self::Rewind
-            | Self::BroadcastPeer
-            | Self::MsgSubagent
-            | Self::MsgParent
-            | Self::Respond
-            | Self::Read
-            | Self::Rg
-            | Self::Edit
-            | Self::Commit
-            | Self::Escalate => TOK_INVOKE_TOOL_JSON,
-        }
-    }
-
-    /// Input `embed.weight` donor token ID (`Fold` uses `<|content_text|>` `200004` to avoid `200057` header echo).
-    #[must_use]
-    pub const fn embed_donor_token_id(self) -> u32 {
-        match self {
-            Self::Fold => TOK_CONTENT_TEXT,
-            Self::Python => TOK_INVOKE_TOOL_TEXT,
-            Self::Fork
-            | Self::Bash
-            | Self::Rewind
-            | Self::BroadcastPeer
-            | Self::MsgSubagent
-            | Self::MsgParent
-            | Self::Respond
-            | Self::Read
-            | Self::Rg
-            | Self::Edit
-            | Self::Commit
-            | Self::Escalate => TOK_INVOKE_TOOL_JSON,
-        }
-    }
-
-    #[must_use]
-    pub const fn semantic_tint_word(self) -> &'static str {
-        match self {
-            Self::Fork => "fork",
-            Self::Bash => "bash",
-            Self::Rewind => "undo",
-            Self::BroadcastPeer => "peer",
-            Self::MsgSubagent => "dispatch",
-            Self::MsgParent => "escalate",
-            Self::Respond => "reply",
-            Self::Read => "read",
-            Self::Rg => "grep",
-            Self::Edit => "edit",
-            Self::Commit => "commit",
-            Self::Escalate => "conflict",
-            Self::Fold => "fold",
-            Self::Python => "python",
-        }
-    }
-
     #[must_use]
     pub const fn plan_bank(self) -> CartridgeBank {
         CartridgeBank::ExoPlan(self)
@@ -295,36 +170,26 @@ impl fmt::Display for ExoChannel {
     }
 }
 
-/// Inbound supervision-tree sender role envelopes (`200000`, `200003`, and cloned `200042..200044`).
+/// Native `tml_v0` message role envelopes (`200000..200003`; `0` synthetic `<|unused_*|>` clones).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExoRoleEnvelope {
     User,
+    Model,
+    System,
     Tool,
-    Child,
-    Peer,
-    Parent,
 }
 
 impl ExoRoleEnvelope {
-    pub const ALL: [Self; 5] = [
-        Self::User,
-        Self::Tool,
-        Self::Child,
-        Self::Peer,
-        Self::Parent,
-    ];
-
-    pub const CLONED: [Self; 3] = [Self::Child, Self::Peer, Self::Parent];
+    pub const ALL: [Self; 4] = [Self::User, Self::Model, Self::System, Self::Tool];
 
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::User => "user",
+            Self::Model => "model",
+            Self::System => "system",
             Self::Tool => "tool",
-            Self::Child => "child",
-            Self::Peer => "peer",
-            Self::Parent => "parent",
         }
     }
 
@@ -332,10 +197,9 @@ impl ExoRoleEnvelope {
     pub const fn token_id(self) -> u32 {
         match self {
             Self::User => TOK_MESSAGE_USER,
+            Self::Model => TOK_MESSAGE_MODEL,
+            Self::System => TOK_MESSAGE_SYSTEM,
             Self::Tool => TOK_MESSAGE_TOOL,
-            Self::Child => 200_042,
-            Self::Peer => 200_043,
-            Self::Parent => 200_044,
         }
     }
 
@@ -343,50 +207,14 @@ impl ExoRoleEnvelope {
     pub const fn token_str(self) -> &'static str {
         match self {
             Self::User => "<|message_user|>",
+            Self::Model => "<|message_model|>",
+            Self::System => "<|message_system|>",
             Self::Tool => "<|message_tool|>",
-            Self::Child => "<|message_child|>",
-            Self::Peer => "<|message_peer|>",
-            Self::Parent => "<|message_parent|>",
-        }
-    }
-
-    #[must_use]
-    pub const fn original_unused_str(self) -> Option<&'static str> {
-        match self {
-            Self::User | Self::Tool => None,
-            Self::Child => Some("<|unused_200042|>"),
-            Self::Peer => Some("<|unused_200043|>"),
-            Self::Parent => Some("<|unused_200044|>"),
-        }
-    }
-
-    #[must_use]
-    pub const fn donor_token_id(self) -> u32 {
-        match self {
-            Self::User | Self::Parent => TOK_MESSAGE_USER,
-            Self::Tool | Self::Child | Self::Peer => TOK_MESSAGE_TOOL,
-        }
-    }
-
-    #[must_use]
-    pub const fn semantic_tint_word(self) -> &'static str {
-        match self {
-            Self::User => "user",
-            Self::Tool => "tool",
-            Self::Child => "subagent",
-            Self::Peer => "peer",
-            Self::Parent => "supervisor",
         }
     }
 }
 
-/// `FORK` subagent spawn topology and KV-boot discipline.
-///
-/// - `Subtasks` & `Helper` default to **Doorway-Preloaded `< 450`-Token Fresh Boot** (shared static
-///   Byte-0 `tool_declare + Kernel Card` KV prefix + `Goal` + `Charter` carrying `S_0` doorway &
-///   `owned_paths` excerpts), keeping each child's `1024`-tok SWA window free of leased sibling clutter.
-/// - `Speculative` clones the parent's full 48-visit KV cache (with inactive branches CPU-paged)
-///   so competing hypotheses share the exact investigation state up to the fork point.
+/// `FORK` subagent spawn topology and KV-boot discipline (`ADR-02`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExoForkKind {
@@ -404,23 +232,4 @@ impl ExoForkKind {
             Self::Speculative => false,
         }
     }
-}
-
-/// 48-visit KV-cache splice regime for `FOLD` and `REWIND`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ExoSpliceRegime {
-    TipOfPhaseExact,
-    InteriorCollaredSplice,
-}
-
-/// Quantitative splice coordinates passed to the 48-visit `DynamicCache` worker.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct ExoSpliceReceipt {
-    pub regime: ExoSpliceRegime,
-    pub prefix_unchanged_tokens: usize,
-    pub old_suffix_start_token: usize,
-    pub new_suffix_start_token: usize,
-    pub collar_recompute_tokens: usize,
-    pub tokens_saved: usize,
 }

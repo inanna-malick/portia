@@ -118,6 +118,16 @@ impl From<anyhow::Error> for OracleFailure {
         Self::Evaluation(format!("{e:#}"))
     }
 }
+impl From<portia_core::ResultPayloadError> for OracleFailure {
+    fn from(e: portia_core::ResultPayloadError) -> Self {
+        Self::Evaluation(e.to_string())
+    }
+}
+impl From<portia_runtime::RuntimeError> for OracleFailure {
+    fn from(e: portia_runtime::RuntimeError) -> Self {
+        Self::Evaluation(format!("{e}"))
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

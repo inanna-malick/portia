@@ -4,7 +4,7 @@
 use super::mount_state::{is_unpatched_base_cartridge_sentinel, MountedCartridgeState};
 use super::pipes::apply_runtime_ld_library_path;
 use super::StdioQwenWorkerClient;
-use anyhow::Result;
+use crate::error::{Result, RuntimeError};
 use portia_compiler::model_identity::{
     default_cartridge_filename, inspect_runtime_provenance_and_manifest,
     normalize_model_identifier, resolve_model_family, ModelIdentityError, RuntimeProvenance,
@@ -119,7 +119,8 @@ fn resolve_worker_cartridge_path_with_roots(
     options: &WorkerLaunchOptions,
 ) -> Result<PathBuf> {
     let normalized_model = normalize_model_identifier(model);
-    let family = resolve_model_family(&normalized_model, options.model_family.as_deref())?;
+    let family = resolve_model_family(&normalized_model, options.model_family.as_deref())
+        .map_err(RuntimeError::from_env_error)?;
     let explicit = cartridge.map(Path::to_path_buf).or_else(|| {
         std::env::var("PORTIA_CARTRIDGE_JSON")
             .ok()
@@ -251,7 +252,8 @@ impl StdioQwenWorkerClient {
         let preflight_cart =
             resolve_worker_cartridge_path_with_roots(&roots, model, cartridge, options)?;
         let (provenance, parsed_manifest) =
-            inspect_runtime_provenance_and_manifest(model, &preflight_cart, options)?;
+            inspect_runtime_provenance_and_manifest(model, &preflight_cart, options)
+                .map_err(RuntimeError::from_env_error)?;
         ensure_pinned_worker_venv_if_needed();
         let (python_bin, args) = build_worker_argv_with_resolved(
             &roots,
@@ -330,7 +332,7 @@ pub fn spawn_configured_worker(
         Ok(())
     };
     startup_trace("worker_starting", None)?;
-    let result = (|| {
+    let result: Result<StdioQwenWorkerClient> = (|| {
         if let Some(custom_cmd) = worker_cmd {
             let mut worker = StdioQwenWorkerClient::spawn_shell(custom_cmd)?;
             worker.provenance = startup_provenance.clone();
@@ -348,7 +350,7 @@ pub fn spawn_configured_worker(
         }
     })();
     if let Err(error) = &result {
-        startup_trace("worker_initialization_failed", Some(format!("{error:#}")))?;
+        startup_trace("worker_initialization_failed", Some(error.to_string()))?;
     }
     result
 }

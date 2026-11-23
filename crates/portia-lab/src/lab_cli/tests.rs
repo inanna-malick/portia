@@ -78,7 +78,10 @@ fn cli_nursery_is_the_single_unified_subcommand_and_parses_branching_scale_band_
         target_layer,
         jobs,
         ..
-    } = default_cli.command;
+    } = default_cli.command
+    else {
+        panic!("expected Nursery command");
+    };
     assert_eq!(episodes, 8);
     assert_eq!(
         app.parse::<NurseryAppFilter>().unwrap(),
@@ -152,7 +155,10 @@ fn cli_nursery_is_the_single_unified_subcommand_and_parses_branching_scale_band_
         failures_jsonl,
         out_json,
         ..
-    } = replay_cli.command;
+    } = replay_cli.command
+    else {
+        panic!("expected Nursery command");
+    };
     assert_eq!(
         parse_nursery_scale_band(&scale_band).unwrap(),
         Some(BiasedScaleBand::TacticalSweetSpot)
@@ -210,7 +216,10 @@ fn cli_nursery_is_the_single_unified_subcommand_and_parses_branching_scale_band_
         jobs,
         coroner,
         ..
-    } = luna_cli.command;
+    } = luna_cli.command
+    else {
+        panic!("expected Nursery command");
+    };
     assert_eq!(
         synth_user.parse::<NurserySynthMode>().unwrap(),
         NurserySynthMode::Luna

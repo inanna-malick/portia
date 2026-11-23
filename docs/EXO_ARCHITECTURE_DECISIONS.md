@@ -67,3 +67,27 @@ Every subsystem separates **pure mathematical/domain equations** (`0` I/O, `0` `
 - **Decision:** Mount `SoftcappedSwiGLU(4.0, 25.0)` cartridge sidecar tables (`0..47` unrolled visits) *after* `post_mlp_convolution`, and replace sequential Python `self_attn` with static `[B_pad, 1, D]` `torch.compile` projection sub-blocks + fixed `1025`-column SWA GQA + online-softmax `Split-LSE` (`Far FA2 [dist >= 1024, bias == 0] ⊕ Near 1024 RelBias ⊕ Sink`) on the `8` Global visits (`v5, 11, 17, 23, 29, 35, 41, 47`), routing all KV indexing through `visit_to_cache_idx` (`v42..47 -> cache.layers[18..23]`, `v18..41 -> cache.layers[24..47]`).
 - **Rejected:** In-MoE `128 + R` router competition prior to `post_mlp_convolution`; stock `SDPA` without `sink_proj`/`rel_bias`; eager per-visit Python attention loops.
 - **Why:** All `24` `Inkling2Loop` layers are `128`-expert MoEs + `4× ShortConv`. Post-convolution sidecars have `0.0` `conv_states[3]` bleed into subsequent `"Base"` tokens (`ColdSeam4`), and `Split-LSE` reduces `48`-visit decode latency from `79.85 ms/step` to `~11–13 ms/step` with `< 1e-6` `FP32` parity and `0` steady-state Dynamo `S`-recompiles.
+
+---
+
+## Seed-Crystal Foundation Laws (`ADR-11` .. `ADR-15`)
+
+### ADR-11: Algebraic `EpisodeReplayTape` on `IndexedContinuation::resume` (`< 2 ms` Pure-CPU Episode Replay)
+- **Decision:** Because every external GPU, container, and operator effect enters `EpisodeStep` strictly as a serializable `Reply` value (`PrefillReply`, `SampleTokenReply`, `ConsumeTokenReply`, `GenerateSpanReply`, `ReplayFromSnapshotReply`, `ExecActionReply<Obs, EnvState>`, `SessionInterruptReply`), `portia-runtime::episode::driver` defines `RecordedEffectReply<Obs, EnvState>` and `EpisodeReplayTape<Obs, EnvState>`. Any live GPU + Docker episode trace can be replayed deterministically through the pure coalgebra in `< 2 ms` on CPU with zero GPU or container dependencies.
+- **Why:** Turns 30-minute multi-turn `DeepSWE` production runs into instant, deterministic unit-test reproductions whenever an automaton or `ContextTree` edge case surfaces.
+
+### ADR-12: Sealed `PlainBpeTokens` (`< 199_998`) vs. `FramedWireTokens` Witness Newtypes
+- **Decision:** Define `PlainBpeTokens` (whose constructor enforces `all(|&t| t < INKLING_NATURAL_VOCAB_LIMIT)` = `199_998`) and `FramedWireTokens` (private `Vec<u32>`, constructible strictly via verified `tml_v0` envelope framers pairing `ExoRoleEnvelope` + `TmlRouteTag` + `PlainBpeTokens` + `TOK_END_MESSAGE`) in `portia-core::exo`, and store `FramedWireTokens` on `ContextNode` leaves in `portia-exo::dom`.
+- **Why:** Statically prevents special/control-token spoofing (`200010` `<|end_message|>` or `200054` `image_token` injection from untrusted repo files) and makes unframed BPE concatenation a compile error across all stations.
+
+### ADR-13: Unified `ExoToolSpec` Trait Binding `Schema == Declare == Lark == StrictParser`
+- **Decision:** Define `pub trait ExoToolSpec: Sized` in `portia-exo::schema` binding `const TOOL: ExoTool`, `const DESCRIPTION: &'static str`, `fn args_schema() -> SchemaNode`, and `fn decode_strict(args: &Map<String, Value>) -> Result<Self, ModelVisibleToolError>`. All 8 Wave-1 request types implement `ExoToolSpec`, so Byte-0 `tool_declare` JSON, Held-Karp $2^N$ `.lark` masks, strict duplicate-key-rejecting parsing, and key-permuted `proptest` round-trips derive from one trait surface.
+- **Why:** Adding Wave-2 tools (`Fork`, `Python`, `Escalate`) becomes a single trait implementation that cannot compile if its declaration, `.lark` grammar, or parser drifts out of sync.
+
+### ADR-14: Compiler-Enforced Lint Rails on `portia-exo` (`#![forbid(unsafe_code)]`, `deny(unwrap_used)`, `deny(wildcard_enum_match_arm)`)
+- **Decision:** Enable `#![forbid(unsafe_code)]`, `#![deny(clippy::wildcard_enum_match_arm)]`, and `#![cfg_attr(not(test), deny(clippy::unwrap_used))]` at the crate root of `portia-exo` (`src/lib.rs`).
+- **Why:** Converts style guidelines ("zero `_ =>` catch-all arms on domain enums" and "zero `.unwrap()` panics in library code") into automatic `rustc`/`clippy` errors in every parallel station worktree, ensuring future enum widenings illuminate every call site via compiler diagnostics.
+
+### ADR-15: Shared Adversarial `proptest_support` Leaf Generators (`Fractal Bush Robot` Seeds)
+- **Decision:** Expose compositional adversarial leaf strategies (`arb_actor_id`, `arb_workspace_rel_path` including spaces/unicode/punctuation, `arb_loop_site_coord` hitting boundary visits `0, 5, 6@0..2, 17@2, 23`, and `arb_hostile_json_string` containing escaped quotes, `\u003c`, and literal `<|end_message|>` / `<|unused_200054|>` substrings) under `#[cfg(any(test, feature = "proptest-support"))]` in `portia-core` and `portia-exo`.
+- **Why:** Prevents downstream `Tests_i` worktrees from defaulting to sanitized `[a-z0-9_]+` toy strings that miss real BPE boundary and quoting bugs.

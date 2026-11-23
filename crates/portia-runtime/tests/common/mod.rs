@@ -7,14 +7,11 @@ pub mod worker;
 #[allow(unused_imports)]
 pub use self::worker::{mode_tokens, RecordedOp, ScriptedWorker};
 
-use anyhow::Result;
 use portia_core::relay::TypedTurnAction;
-use portia_core::{
-    GrammarCartridgeSpec, LegalModeSet, Mode, WriteConfirmState,
-};
+use portia_core::{GrammarCartridgeSpec, LegalModeSet, Mode, WriteConfirmState};
 use portia_runtime::{
-    AskWidgetKind, EpistemicDomainEnv, EpisodeObservation, ObservationWireChunk,
-    TurnStepDisposition,
+    AskWidgetKind, BoxedEnvError, EpistemicDomainEnv, EpisodeObservation, ObservationWireChunk,
+    RuntimeError, TurnStepDisposition,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,7 +76,7 @@ impl EpisodeObservation for MockObs {
     fn is_chat_continuation(&self) -> bool {
         self.chat_cont
     }
-    fn format_wire_chunk(&self) -> Result<ObservationWireChunk> {
+    fn format_wire_chunk(&self) -> std::result::Result<ObservationWireChunk, BoxedEnvError> {
         Ok(ObservationWireChunk::from_tool_response_json(
             self.mode,
             &self.body_json,
@@ -121,6 +118,7 @@ impl Default for MockDomainEnv {
 
 impl EpistemicDomainEnv for MockDomainEnv {
     type Observation = MockObs;
+    type Error = RuntimeError;
 
     fn begin_new_task(&mut self) {
         self.write_committed_in_task = false;
@@ -144,7 +142,7 @@ impl EpistemicDomainEnv for MockDomainEnv {
         self.write_confirm
     }
 
-    fn legal_modes(&self) -> Result<LegalModeSet> {
+    fn legal_modes(&self) -> std::result::Result<LegalModeSet, Self::Error> {
         let mut modes = Vec::new();
         if self.write_confirm.is_vetoed() {
             modes.push(Mode::Probe);
@@ -172,7 +170,7 @@ impl EpistemicDomainEnv for MockDomainEnv {
         Ok(LegalModeSet::new(modes))
     }
 
-    fn payload_grammar_spec(&self, _mode: Mode) -> Result<GrammarCartridgeSpec> {
+    fn payload_grammar_spec(&self, _mode: Mode) -> std::result::Result<GrammarCartridgeSpec, Self::Error> {
         Ok(GrammarCartridgeSpec::Unconstrained)
     }
 
@@ -198,7 +196,7 @@ impl EpistemicDomainEnv for MockDomainEnv {
     fn execute_action(
         &mut self,
         action: &TypedTurnAction,
-        ask_callback: &mut dyn FnMut(&str) -> Result<portia_core::SessionInterruptReply>,
+        ask_callback: &mut dyn FnMut(&str) -> std::result::Result<portia_core::SessionInterruptReply, BoxedEnvError>,
     ) -> Self::Observation {
         self.next_seq += 1;
         let id = format!("ev-{:04}", self.next_seq);
@@ -237,8 +235,8 @@ impl EpistemicDomainEnv for MockDomainEnv {
                 Err(e) => MockObs::err_msg(
                     id,
                     Mode::Ask,
-                    format!("{e:#}"),
-                    serde_json::json!({"ok": false, "error": format!("{e:#}")}),
+                    e.to_string(),
+                    serde_json::json!({"ok": false, "error": e.to_string()}),
                 ),
             },
             TypedTurnAction::WriteMutation { sql } => {
@@ -249,7 +247,7 @@ impl EpistemicDomainEnv for MockDomainEnv {
                             return MockObs::err_msg(
                                 id,
                                 Mode::Write,
-                                format!("{e:#}"),
+                                e.to_string(),
                                 serde_json::json!({"ok": false}),
                             );
                         }

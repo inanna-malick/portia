@@ -39,6 +39,7 @@ pub struct LabCli {
 }
 
 #[derive(Subcommand, Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum LabCommands {
     /// Run the unified procedural $O(b^d)$ or 3-Act branching scenario-tree evaluator (`deterministic`, `oracle`, `luna`, `openai`), `--oracle-capture-out` calibration harvester, scenario-bank builder (`--save-bank-json` / `--load-bank-json`), or `--app rust-ast` harness.
     #[command(
@@ -150,6 +151,51 @@ pub enum LabCommands {
         /// Build a Result from this room’s last visible read and the summary in --playtest-payload.
         #[arg(long, requires_all = ["playtest_dir", "playtest_mode", "playtest_payload"])]
         playtest_copy_last_read: bool,
+    },
+    /// Run containerized `DeepSWE v1.1` (`Canary-5` / `Dev-30`) `Exo` coding episodes or import a task manifest (`ADR-04`).
+    Gym {
+        /// Pre-imported `DeepSweTaskManifest` JSON path (or output target when paired with `--import-from-deepswe`).
+        #[arg(long)]
+        manifest_json: Option<PathBuf>,
+        /// Offline import source directory of a local `DeepSWE v1.1` checkout.
+        #[arg(long)]
+        import_from_deepswe: Option<PathBuf>,
+        /// Optional frozen split JSON path when importing from `DeepSWE`.
+        #[arg(long)]
+        deepswe_split_json: Option<PathBuf>,
+        /// Suite selector (`canary5`, `dev30`, or a single task ID such as `bandit-incremental-cache-control`).
+        #[arg(long, default_value = "canary5")]
+        suite: String,
+        /// Target model checkpoint identifier.
+        #[arg(long, default_value = "thinkingmachines/Inkling-2-Mini")]
+        model: String,
+        /// Optional compiled cartridge path or `"Base"`.
+        #[arg(long)]
+        cartridge: Option<PathBuf>,
+        /// Custom stdio worker launch command (e.g. `ssh ... portia_inkling_stdio_worker.py`).
+        #[arg(long)]
+        worker_cmd: Option<String>,
+        /// `tml_v0` reasoning effort preset (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `[0.0, 1.0)`).
+        #[arg(long, default_value = "high")]
+        effort: String,
+        /// Maximum turns per task episode.
+        #[arg(long, default_value_t = 40)]
+        max_turns: usize,
+        /// Parallel container episode worker count.
+        #[arg(long, default_value_t = 1)]
+        jobs: usize,
+        /// Optional JSON report output path.
+        #[arg(long)]
+        out_json: Option<PathBuf>,
+        /// Optional JSONL path for failed episode forensic packets.
+        #[arg(long)]
+        failures_jsonl: Option<PathBuf>,
+        /// Optional JSONL path for per-turn wire traces.
+        #[arg(long)]
+        trace_jsonl: Option<PathBuf>,
+        /// Optional output directory for `48`-visit `.safetensors` activation sidecars (`ADR-03`, `ADR-10`).
+        #[arg(long)]
+        visit48_sidecar_dir: Option<PathBuf>,
     },
 }
 
@@ -611,6 +657,54 @@ pub fn execute_lab_command(command: LabCommands) -> Result<()> {
             };
 
             if let Some(ref path) = out_json {
+                std::fs::write(path, &json_txt)?;
+            }
+            println!("{json_txt}");
+        }
+        LabCommands::Gym {
+            manifest_json,
+            import_from_deepswe,
+            deepswe_split_json,
+            suite,
+            model,
+            cartridge,
+            worker_cmd,
+            effort,
+            max_turns,
+            jobs,
+            out_json,
+            failures_jsonl,
+            trace_jsonl,
+            visit48_sidecar_dir,
+        } => {
+            let parsed_effort = portia_core::TmlReasoningEffort::parse_preset_or_decimal(&effort)
+                .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "invalid --effort {effort:?}: expected none|minimal|low|medium|high|xhigh or float in [0.0, 1.0)"
+                )
+            })?;
+            let cfg = crate::gym_cmd::GymRunConfig {
+                manifest_json,
+                import_from_deepswe,
+                deepswe_split_json,
+                suite: crate::gym_cmd::GymSuiteFilter::parse_cli(&suite),
+                model,
+                cartridge,
+                worker_cmd,
+                effort: parsed_effort,
+                max_turns: max_turns.max(1),
+                jobs: jobs.max(1),
+                out_json: out_json.clone(),
+                failures_jsonl,
+                trace_jsonl,
+                visit48_sidecar_dir,
+            };
+            let report = crate::gym_cmd::run_gym_command(&cfg)?;
+            let json_txt = serde_json::to_string_pretty(&report)?;
+            if let Some(ref path) = out_json {
+                if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    std::fs::create_dir_all(parent)?;
+                }
                 std::fs::write(path, &json_txt)?;
             }
             println!("{json_txt}");

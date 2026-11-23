@@ -1,14 +1,26 @@
-//! Resumable `EpisodeMachine` coroutine (`poll_step`, `resume_ask_reply`, `drive_episode_with_worker`).
+//! Resumable `EpisodeMachine<Obs, P>` coroutine (`poll_step`, `resume_ask_reply`,
+//! `drive_episode_with_worker`) and pure `coalgebra` / `driver` layers (`ADR-01`, `ADR-05`).
 
+pub mod coalgebra;
 mod cycle;
+pub mod driver;
 mod relay_driver;
 mod steps;
 mod types;
 
+pub use coalgebra::{
+    EpisodeConsumeCont, EpisodeEnvCoalgebra, EpisodeExecCont, EpisodeLedger, EpisodePrefillCont,
+    EpisodeReplayCont, EpisodeSampleCont, EpisodeSpanCont, EpisodeStep, EpisodeSuspendedAskCont,
+    ExecActionDemand, ExecActionReply, ReplayFromSnapshotDemand, ReplayFromSnapshotReply,
+};
 pub use cycle::{
     attach_session_error, emit_session_outcome_stderr, summarize_session_outcome,
     RunCompletionState, SessionEvent, SessionOutcomeStatus, SessionRunError,
     SessionSummaryReceipt, TurnCycleDetector,
+};
+pub use driver::{
+    drive_episode_async, drive_episode_replay, drive_episode_sync, replay_episode_from_tape,
+    EpisodeReplayTape, RecordedEffectReply,
 };
 pub use relay_driver::drive_single_relay_turn;
 pub use types::{
@@ -21,44 +33,47 @@ use crate::calibration::{
     CalibrationTurnCapture, ForcedPayloadSpec,
 };
 use crate::env::{AskWidgetKind, EpistemicDomainEnv, EpisodeObservation};
+use crate::error::{BoxedEnvError, Result, RuntimeError};
 use crate::stdio_client::{CaptureRequest, WorkerTransport};
 use crate::wire::{emit_replay_spans_for_turn, EpisodeWireSpan};
-use anyhow::{bail, Result};
+use portia_core::relay::protocol::{QwenChatMlProtocol, WireProtocol};
 use portia_core::relay::{BankResolutionPolicy, CompletedRelayTurn};
 use portia_core::{Mode, SessionInterruptReply};
 use std::sync::atomic::AtomicBool;
 
 #[derive(Debug, Clone)]
-enum EpisodePhase {
+enum EpisodePhase<P: WireProtocol = QwenChatMlProtocol> {
     NeedsInitialPrefill { user_prompt: String },
     ReadyForTurn { turn_index: usize },
     SuspendedAsk {
         turn_index: usize,
         ui_turn_index: usize,
         widget: AskWidgetKind,
-        completed: Box<CompletedRelayTurn>,
+        completed: Box<CompletedRelayTurn<P>>,
     },
     Finished { completion: RunCompletionState },
 }
 
 /// Resumable multi-turn episode state machine unifying CLI/TUI sessions, JSON-RPC coroutines,
-/// calibration capture, and 4-span replay.
+/// calibration capture, and 4-span replay across `P: WireProtocol` (defaulting to [`QwenChatMlProtocol`]).
 #[derive(Debug, Clone)]
-pub struct EpisodeMachine<Obs> {
+pub struct EpisodeMachine<Obs, P: WireProtocol = QwenChatMlProtocol> {
     config: EpisodeConfig,
-    phase: EpisodePhase,
+    phase: EpisodePhase<P>,
     cycles: TurnCycleDetector,
-    events: Vec<SessionEvent<Obs>>,
+    events: Vec<SessionEvent<Obs, P>>,
     spans: Vec<EpisodeWireSpan>,
     state_version_before: Option<u64>,
 }
 
-impl<Obs: EpisodeObservation> EpisodeMachine<Obs> {
+impl<Obs: EpisodeObservation<P>, P: WireProtocol> EpisodeMachine<Obs, P> {
     #[must_use]
-    pub fn new(user_prompt: impl Into<String>, config: EpisodeConfig) -> Self {
+    pub fn new_for_protocol(user_prompt: impl Into<String>, config: EpisodeConfig) -> Self {
         Self {
             config,
-            phase: EpisodePhase::NeedsInitialPrefill { user_prompt: user_prompt.into() },
+            phase: EpisodePhase::NeedsInitialPrefill {
+                user_prompt: user_prompt.into(),
+            },
             cycles: TurnCycleDetector::default(),
             events: Vec::new(),
             spans: Vec::new(),
@@ -67,16 +82,35 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs> {
     }
 
     #[must_use]
-    pub fn events(&self) -> &[SessionEvent<Obs>] { &self.events }
+    pub fn events(&self) -> &[SessionEvent<Obs, P>] {
+        &self.events
+    }
     #[must_use]
-    pub fn spans(&self) -> &[EpisodeWireSpan] { &self.spans }
+    pub fn spans(&self) -> &[EpisodeWireSpan] {
+        &self.spans
+    }
     #[must_use]
-    pub const fn max_turns(&self) -> usize { self.config.max_turns }
-    pub fn set_max_turns(&mut self, max_turns: usize) { self.config.max_turns = max_turns.max(1); }
+    pub const fn max_turns(&self) -> usize {
+        self.config.max_turns
+    }
+    pub fn set_max_turns(&mut self, max_turns: usize) {
+        self.config.max_turns = max_turns.max(1);
+    }
     #[must_use]
-    pub const fn cycle_detector(&self) -> &TurnCycleDetector { &self.cycles }
+    pub const fn cycle_detector(&self) -> &TurnCycleDetector {
+        &self.cycles
+    }
     #[must_use]
-    pub const fn is_awaiting_ask(&self) -> bool { matches!(self.phase, EpisodePhase::SuspendedAsk { .. }) }
+    pub const fn is_awaiting_ask(&self) -> bool {
+        matches!(self.phase, EpisodePhase::SuspendedAsk { .. })
+    }
+}
+
+impl<Obs: EpisodeObservation> EpisodeMachine<Obs, QwenChatMlProtocol> {
+    #[must_use]
+    pub fn new(user_prompt: impl Into<String>, config: EpisodeConfig) -> Self {
+        Self::new_for_protocol(user_prompt, config)
+    }
 
     /// Calibration harvester entry point delegating to [`drive_teacher_forced_or_on_policy_capture_turn`].
     pub fn capture_calibration_turn<W: WorkerTransport + ?Sized>(
@@ -99,9 +133,13 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs> {
         )
     }
 
-    pub fn poll_step<E, W>(&mut self, env: &mut E, worker: &mut W) -> Result<EpisodeYield>
+    pub fn poll_step<E, W>(
+        &mut self,
+        env: &mut E,
+        worker: &mut W,
+    ) -> Result<EpisodeYield<QwenChatMlProtocol>>
     where
-        E: EpistemicDomainEnv<Observation = Obs> + ?Sized,
+        E: EpistemicDomainEnv<QwenChatMlProtocol, Observation = Obs> + ?Sized,
         W: WorkerTransport + ?Sized,
     {
         self.poll_step_with(env, worker, None, |_| {})
@@ -112,16 +150,18 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs> {
         env: &mut E,
         worker: &mut W,
         cancel_requested: Option<&AtomicBool>,
-        mut on_event: impl FnMut(EpisodeStreamEvent<'_, Obs>),
-    ) -> Result<EpisodeYield>
+        mut on_event: impl FnMut(EpisodeStreamEvent<'_, Obs, QwenChatMlProtocol>),
+    ) -> Result<EpisodeYield<QwenChatMlProtocol>>
     where
-        E: EpistemicDomainEnv<Observation = Obs> + ?Sized,
+        E: EpistemicDomainEnv<QwenChatMlProtocol, Observation = Obs> + ?Sized,
         W: WorkerTransport + ?Sized,
     {
         loop {
             match &self.phase {
                 EpisodePhase::SuspendedAsk { .. } => {
-                    bail!("EpisodeMachine is suspended awaiting resume_ask_reply");
+                    return Err(RuntimeError::invalid_transition(
+                        "EpisodeMachine is suspended awaiting resume_ask_reply",
+                    ));
                 }
                 EpisodePhase::Finished { completion } => {
                     return Ok(EpisodeYield::Finished {
@@ -136,9 +176,15 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs> {
                 EpisodePhase::ReadyForTurn { turn_index } => {
                     let turn_idx = *turn_index;
                     if turn_idx >= self.config.max_turns {
-                        self.phase = EpisodePhase::Finished { completion: RunCompletionState::Clean };
+                        self.phase = EpisodePhase::Finished {
+                            completion: RunCompletionState::Clean,
+                        };
                         return Ok(EpisodeYield::Finished {
-                            receipt: Box::new(self.build_receipt(env, worker, RunCompletionState::Clean)),
+                            receipt: Box::new(self.build_receipt(
+                                env,
+                                worker,
+                                RunCompletionState::Clean,
+                            )),
                         });
                     }
                     if let Some(yielded) =
@@ -151,9 +197,14 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs> {
         }
     }
 
-    pub fn resume_ask_reply<E, W>(&mut self, env: &mut E, worker: &mut W, reply: &SessionInterruptReply) -> Result<Obs>
+    pub fn resume_ask_reply<E, W>(
+        &mut self,
+        env: &mut E,
+        worker: &mut W,
+        reply: &SessionInterruptReply,
+    ) -> Result<Obs>
     where
-        E: EpistemicDomainEnv<Observation = Obs> + ?Sized,
+        E: EpistemicDomainEnv<QwenChatMlProtocol, Observation = Obs> + ?Sized,
         W: WorkerTransport + ?Sized,
     {
         self.resume_ask_reply_with(env, worker, reply, |_| {})
@@ -164,36 +215,54 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs> {
         env: &mut E,
         worker: &mut W,
         reply: &SessionInterruptReply,
-        mut on_event: impl FnMut(EpisodeStreamEvent<'_, Obs>),
+        mut on_event: impl FnMut(EpisodeStreamEvent<'_, Obs, QwenChatMlProtocol>),
     ) -> Result<Obs>
     where
-        E: EpistemicDomainEnv<Observation = Obs> + ?Sized,
+        E: EpistemicDomainEnv<QwenChatMlProtocol, Observation = Obs> + ?Sized,
         W: WorkerTransport + ?Sized,
     {
         let (turn_idx, ui_turn_idx, widget, completed) = match &self.phase {
-            EpisodePhase::SuspendedAsk { turn_index, ui_turn_index, widget, completed } => {
-                (*turn_index, *ui_turn_index, widget.clone(), (**completed).clone())
-            }
+            EpisodePhase::SuspendedAsk {
+                turn_index,
+                ui_turn_index,
+                widget,
+                completed,
+            } => (
+                *turn_index,
+                *ui_turn_index,
+                widget.clone(),
+                (**completed).clone(),
+            ),
             EpisodePhase::NeedsInitialPrefill { .. }
             | EpisodePhase::ReadyForTurn { .. }
             | EpisodePhase::Finished { .. } => {
-                bail!("EpisodeMachine::resume_ask_reply called when not in SuspendedAsk")
+                return Err(RuntimeError::invalid_transition(
+                    "EpisodeMachine::resume_ask_reply called when not in SuspendedAsk",
+                ));
             }
         };
         match (completed.mode, reply) {
-            (Mode::Write, SessionInterruptReply::ApproveWrite | SessionInterruptReply::VetoWrite) |
-            (Mode::Ask, SessionInterruptReply::YieldTerminalAsk) => {}
-            (Mode::Write, SessionInterruptReply::ReviseWrite { operator_note }) if !operator_note.trim().is_empty() => {}
-            (Mode::Ask, SessionInterruptReply::ClarifyAnswer(text) | SessionInterruptReply::PrematureAskNudge(text)) if !text.trim().is_empty() => {}
-            (mode, _) => bail!("Invalid or empty reply for {mode:?}"),
+            (Mode::Write, SessionInterruptReply::ApproveWrite | SessionInterruptReply::VetoWrite)
+            | (Mode::Ask, SessionInterruptReply::YieldTerminalAsk) => {}
+            (Mode::Write, SessionInterruptReply::ReviseWrite { operator_note })
+                if !operator_note.trim().is_empty() => {}
+            (
+                Mode::Ask,
+                SessionInterruptReply::ClarifyAnswer(text)
+                | SessionInterruptReply::PrematureAskNudge(text),
+            ) if !text.trim().is_empty() => {}
+            (mode, _) => {
+                return Err(RuntimeError::invalid_transition(format!(
+                    "Invalid or empty reply for {mode:?}"
+                )));
+            }
         }
         let obs = env.execute_action(&completed.action, &mut |_q| Ok(reply.clone()));
         if completed.mode == Mode::Ask && !obs.is_ok() {
-            bail!(
-                "{}",
+            return Err(RuntimeError::action_rejected(
                 obs.error_message()
-                    .unwrap_or("Interactive [MODE: ASK] reply rejected")
-            );
+                    .unwrap_or("Interactive [MODE: ASK] reply rejected"),
+            ));
         }
         if completed.mode == Mode::Write && obs.is_ok() && obs.rows_affected() > 0 {
             self.cycles.allow_post_write_verification_reads();
@@ -201,7 +270,11 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs> {
         if obs.has_ask_reply() {
             self.cycles.new_input();
         }
-        let prefill_res = if obs.is_chat_continuation() { Ok(()) } else { self.prefill_tool_observation(worker, ui_turn_idx, completed.route, &obs) };
+        let prefill_res = if obs.is_chat_continuation() {
+            Ok(())
+        } else {
+            self.prefill_tool_observation(worker, ui_turn_idx, completed.route, &obs)
+        };
         let obs_span_recorded = prefill_res.is_ok() && !obs.is_chat_continuation();
         self.events.push(SessionEvent {
             mode: completed.mode,
@@ -219,38 +292,60 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs> {
             observation_span: self.spans.last().filter(|_| obs_span_recorded),
         });
         if let Err(prefill_err) = prefill_res {
-            self.phase = EpisodePhase::Finished { completion: RunCompletionState::Errored };
+            self.phase = EpisodePhase::Finished {
+                completion: RunCompletionState::Errored,
+            };
             return Err(prefill_err);
         }
         self.phase = if matches!(reply, SessionInterruptReply::YieldTerminalAsk) {
-            EpisodePhase::Finished { completion: RunCompletionState::Clean }
-        } else { EpisodePhase::ReadyForTurn { turn_index: turn_idx + 1 } };
+            EpisodePhase::Finished {
+                completion: RunCompletionState::Clean,
+            }
+        } else {
+            EpisodePhase::ReadyForTurn {
+                turn_index: turn_idx + 1,
+            }
+        };
         Ok(obs)
     }
 
     /// Record a failed interactive `[MODE: ASK]` callback in `self.events`, emit `TurnExecuted`,
-    /// transition to `Finished(Errored)`, and return the surfaced error.
-    pub fn abort_suspended_ask_with<E>(
+    /// transition to `Finished(Errored)`, and return the surfaced [`RuntimeError`].
+    pub fn abort_suspended_ask_with<E, Err>(
         &mut self,
         env: &mut E,
-        ask_err: anyhow::Error,
-        mut on_event: impl FnMut(EpisodeStreamEvent<'_, Obs>),
-    ) -> anyhow::Error
+        ask_err: Err,
+        mut on_event: impl FnMut(EpisodeStreamEvent<'_, Obs, QwenChatMlProtocol>),
+    ) -> RuntimeError
     where
-        E: EpistemicDomainEnv<Observation = Obs> + ?Sized,
+        E: EpistemicDomainEnv<QwenChatMlProtocol, Observation = Obs> + ?Sized,
+        Err: Into<BoxedEnvError>,
     {
-        let EpisodePhase::SuspendedAsk { turn_index, ui_turn_index, widget, completed } = &self.phase else {
-            return ask_err;
+        let boxed: BoxedEnvError = ask_err.into();
+        let EpisodePhase::SuspendedAsk {
+            turn_index,
+            ui_turn_index,
+            widget,
+            completed,
+        } = &self.phase
+        else {
+            return RuntimeError::DomainEnv(boxed);
         };
-        let (turn_idx, ui_turn_idx, widget, completed) =
-            (*turn_index, *ui_turn_index, widget.clone(), (**completed).clone());
-        let msg = format!("{ask_err:#}");
-        let obs = env.execute_action(&completed.action, &mut |_q| Err(anyhow::anyhow!("{msg}")));
-        let surfaced = anyhow::anyhow!(
-            "{}",
-            obs.error_message()
-                .unwrap_or("Interactive prompt failed without operator reply")
+        let (turn_idx, ui_turn_idx, widget, completed) = (
+            *turn_index,
+            *ui_turn_index,
+            widget.clone(),
+            (**completed).clone(),
         );
+        let msg = boxed.to_string();
+        let obs = env.execute_action(&completed.action, &mut |_q| Err(msg.clone().into()));
+        let surfaced = RuntimeError::ActionRejected {
+            message: obs
+                .error_message()
+                .unwrap_or("Interactive prompt failed without operator reply")
+                .to_string(),
+            cause: Some(boxed),
+        };
         self.events.push(SessionEvent {
             mode: completed.mode,
             route: completed.route,
@@ -266,21 +361,24 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs> {
             event: self.events.last().expect("pushed above"),
             observation_span: None,
         });
-        self.phase = EpisodePhase::Finished { completion: RunCompletionState::Errored };
+        self.phase = EpisodePhase::Finished {
+            completion: RunCompletionState::Errored,
+        };
         surfaced
     }
 
     #[must_use]
-    pub fn summarize_current_outcome<E, W>(
+    pub fn summarize_current_outcome<E, W, Err>(
         &self,
         env: &E,
         worker: &W,
         completion: RunCompletionState,
-        error: Option<&anyhow::Error>,
+        error: Option<&Err>,
     ) -> SessionSummaryReceipt
     where
-        E: EpistemicDomainEnv<Observation = Obs> + ?Sized,
+        E: EpistemicDomainEnv<QwenChatMlProtocol, Observation = Obs> + ?Sized,
         W: WorkerTransport + ?Sized,
+        Err: AsRef<dyn std::error::Error + 'static> + ?Sized,
     {
         let mut receipt = self.build_receipt(env, worker, completion);
         attach_session_error(&mut receipt, error);
@@ -313,16 +411,20 @@ pub fn drive_episode_with_worker<E, W>(
     config: EpisodeConfig,
     cancel_requested: Option<&AtomicBool>,
     mut ask_handler: impl FnMut(&AskWidgetKind, &str) -> Result<portia_core::SessionInterruptReply>,
-    mut on_event: impl FnMut(EpisodeStreamEvent<'_, E::Observation>),
+    mut on_event: impl FnMut(EpisodeStreamEvent<'_, E::Observation, QwenChatMlProtocol>),
 ) -> Result<EpisodeRunOutput<E::Observation>>
 where
-    E: EpistemicDomainEnv + ?Sized,
+    E: EpistemicDomainEnv<QwenChatMlProtocol> + ?Sized,
     W: WorkerTransport + ?Sized,
 {
     let mut machine = EpisodeMachine::new(user_prompt, config);
     loop {
         match machine.poll_step_with(env, worker, cancel_requested, &mut on_event)? {
-            EpisodeYield::AwaitingAsk { widget, ask_payload, .. } => {
+            EpisodeYield::AwaitingAsk {
+                widget,
+                ask_payload,
+                ..
+            } => {
                 let reply = match ask_handler(&widget, &ask_payload) {
                     Ok(r) => r,
                     Err(ask_err) => {

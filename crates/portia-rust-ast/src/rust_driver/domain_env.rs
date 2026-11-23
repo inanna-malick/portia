@@ -44,6 +44,7 @@ impl LiveRustAstDailyDriver {
 
 impl EpistemicDomainEnv for LiveRustAstDailyDriver {
     type Observation = RustAstObservation;
+    type Error = anyhow::Error;
 
     fn begin_new_task(&mut self) {
         LiveRustAstDailyDriver::begin_new_task(self);
@@ -133,9 +134,16 @@ impl EpistemicDomainEnv for LiveRustAstDailyDriver {
     fn execute_action(
         &mut self,
         action: &TypedTurnAction,
-        ask_callback: &mut dyn FnMut(&str) -> Result<portia_core::SessionInterruptReply>,
+        ask_callback: &mut dyn FnMut(
+            &str,
+        ) -> std::result::Result<
+            portia_core::SessionInterruptReply,
+            portia_runtime::BoxedEnvError,
+        >,
     ) -> RustAstObservation {
-        self.execute_typed_action(action, ask_callback)
+        self.execute_typed_action(action, &mut |q: &str| {
+            ask_callback(q).map_err(anyhow::Error::from_boxed)
+        })
     }
 
     fn chitchat_ask_observation(&self, ui_turn_index: usize) -> RustAstObservation {

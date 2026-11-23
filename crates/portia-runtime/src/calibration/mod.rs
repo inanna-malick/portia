@@ -16,9 +16,9 @@ pub use types::{
     CapturedPlanStepRow, ForcedPayloadSpec, RouterBackgroundStep,
 };
 
+use crate::error::{CalibrationError, Result};
 use crate::stdio_client::{CaptureRequest, WorkerTransport};
 use crate::wire::{emit_replay_spans_for_turn, partition_user_prompt_prefill_spans, EpisodeSpanKind};
-use anyhow::{Context, Result};
 use forced::resolve_forced_payload_tokens;
 use plan::step_calibration_plan;
 use portia_core::bpe::TOKEN_CLOSE_BRACKET;
@@ -248,8 +248,10 @@ pub fn drive_calibration_turn_with_prefix_cache<W: WorkerTransport + ?Sized>(
         LotlNormalizedWireChunk::normalize(TURN_CLOSE_SUFFIX, Some(oracle_mode)),
         KvPrefillDisposition::AppendIntraTurnKv,
     )?;
-    let ((last_id, last_piece), preceding) = close_tag_tokens.tokens.split_last()
-        .context("empty forced route suffix")?;
+    let ((last_id, last_piece), preceding) = close_tag_tokens
+        .tokens
+        .split_last()
+        .ok_or(CalibrationError::EmptyForcedRouteSuffix)?;
     span2_tids.extend(body_tokens.tokens.iter().chain(preceding).map(|(id, _)| id));
     let mut span3_tids = vec![*last_id];
     span3_tids.extend(close_out.token_ids);

@@ -130,9 +130,9 @@ impl ManagedSqlSession {
         ) {
             if suspended.task.machine.is_awaiting_ask() {
                 self.state = SessionRunState::AwaitingAskReply(suspended);
-                return Err(err);
+                return Err(err.into());
             }
-            return self.abort_failed_task(err);
+            return self.abort_failed_task(err.into());
         }
         self.sync_episode_progress(&mut suspended.task);
         if let Some(max_turns) = max_turns_override {
@@ -173,7 +173,7 @@ impl ManagedSqlSession {
                 }
                 self.finalize_completed_task(task, RunCompletionState::Clean, None)
             }
-            Err(err) => self.abort_failed_task(err),
+            Err(err) => self.abort_failed_task(err.into()),
         }
     }
 }

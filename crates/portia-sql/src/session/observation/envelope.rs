@@ -6,7 +6,6 @@ pub use super::ops::{
 };
 pub use crate::table_name::TableName;
 use super::wire::format_observation_wire_chunk;
-use anyhow::Result;
 use portia_core::{Mode, WriteConfirmState};
 pub use portia_runtime::{EpistemicDomainEnv, EpisodeObservation, ObservationWireChunk};
 use serde::{Deserialize, Serialize};
@@ -448,5 +447,9 @@ impl EpisodeObservation for DriverObservation {
             && !matches!(self.ask_reply, Some(AskUserReply::YieldedToUser))
     }
     fn is_chat_continuation(&self) -> bool { self.is_chat_continuation }
-    fn format_wire_chunk(&self) -> Result<ObservationWireChunk> { format_observation_wire_chunk(self) }
+    fn format_wire_chunk(
+        &self,
+    ) -> std::result::Result<ObservationWireChunk, portia_runtime::BoxedEnvError> {
+        format_observation_wire_chunk(self).map_err(Into::into)
+    }
 }

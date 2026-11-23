@@ -49,7 +49,7 @@ fn parallel_jobs_3_produces_byte_identical_capture_sidecar_and_compiled_manifest
     let cmd_j1 = cmd.clone();
     let receipt_j1 = run_oracle_capture_harvest_with_factory(&cfg_j1, &out_j1, move |_slot, _jobs| {
         spawned_j1_probe.fetch_add(1, Ordering::SeqCst);
-        StdioQwenWorkerClient::spawn_shell(&cmd_j1)
+        Ok(StdioQwenWorkerClient::spawn_shell(&cmd_j1)?)
     })
     .expect("jobs=1 procedural harvest");
     assert_eq!(spawned_j1.load(Ordering::SeqCst), 1);
@@ -63,7 +63,7 @@ fn parallel_jobs_3_produces_byte_identical_capture_sidecar_and_compiled_manifest
     let cmd_j3 = cmd;
     let receipt_j3 = run_oracle_capture_harvest_with_factory(&cfg_j3, &out_j3, move |_slot, _jobs| {
         spawned_j3_probe.fetch_add(1, Ordering::SeqCst);
-        StdioQwenWorkerClient::spawn_shell(&cmd_j3)
+        Ok(StdioQwenWorkerClient::spawn_shell(&cmd_j3)?)
     })
     .expect("jobs=3 procedural harvest");
     assert_eq!(spawned_j3.load(Ordering::SeqCst), 3);

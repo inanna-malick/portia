@@ -2,8 +2,8 @@
 //! two disjoint `LiteralSet` spans) for [`crate::calibration`].
 
 use super::types::ForcedPayloadSpec;
+use crate::error::{CalibrationError, Result};
 use crate::stdio_client::{CaptureRequest, CapturedLayerState, WorkerTransport};
-use anyhow::{bail, Result};
 use portia_compiler::wire_layer::LayerMap;
 use portia_core::relay::RelayPhase;
 use portia_core::{CartridgeBank, GrammarCartridgeSpec, Mode, NonEmptyLiterals, PenOwner};
@@ -46,10 +46,15 @@ pub(super) fn resolve_forced_payload_tokens<W: WorkerTransport + ?Sized>(
     match spec {
         ForcedPayloadSpec::PreTokenized { body_tokens, close_tag_tokens } => {
             if body_tokens.is_empty() || close_tag_tokens.is_empty() {
-                bail!("PreTokenized ForcedPayloadSpec requires non-empty body and close_tag tokens");
+                return Err(CalibrationError::EmptyForcedPayload(
+                    "PreTokenized ForcedPayloadSpec requires non-empty body and close_tag tokens",
+                )
+                .into());
             }
             let suffix: String = close_tag_tokens.iter().map(|(_, piece)| piece.as_str()).collect();
-            anyhow::ensure!(suffix == format!("\n{}", mode.route_tag().close_tag()), "pre-tokenized close span does not match {mode} route");
+            if suffix != format!("\n{}", mode.route_tag().close_tag()) {
+                return Err(CalibrationError::CloseTagRouteMismatch { mode }.into());
+            }
             let mut body_steps = Vec::with_capacity(body_tokens.len());
             for &(tid, _) in &body_tokens {
                 body_steps.push(step_pre_tokenized(worker, payload_res, payload_res, tid, capture, prev_layers, prev_top_ids)?);
@@ -75,7 +80,10 @@ pub(super) fn resolve_forced_payload_tokens<W: WorkerTransport + ?Sized>(
                 .trim_end_matches('\n')
                 .to_string();
             if clean_body.is_empty() {
-                bail!("ForcedPayloadSpec::WireText requires non-empty payload_body");
+                return Err(CalibrationError::EmptyForcedPayload(
+                    "ForcedPayloadSpec::WireText requires non-empty payload_body",
+                )
+                .into());
             }
             let body_steps = force_literal_span(worker, payload_res, payload_res, &clean_body, capture, prev_layers, prev_top_ids)?;
             let close_lit = format!("\n{route_close}");
@@ -137,15 +145,19 @@ fn force_literal_span<W: WorkerTransport + ?Sized>(
         if sampled.token_piece.is_empty() {
             consecutive_empty_utf8_steps += 1;
             if consecutive_empty_utf8_steps > 3 {
-                bail!(
-                    "LiteralSet teacher-forcing stalled with >3 consecutive empty UTF-8 token pieces at {:?}",
-                    &target_text[emitted.len()..]
-                );
+                return Err(CalibrationError::TeacherForcingStalled {
+                    tail: target_text[emitted.len()..].to_string(),
+                }
+                .into());
             }
         } else {
             consecutive_empty_utf8_steps = 0;
             if !target_text[emitted.len()..].starts_with(&sampled.token_piece) {
-                bail!("LiteralSet teacher-forcing drifted at {:?}: got {:?}", &target_text[emitted.len()..], sampled.token_piece);
+                return Err(CalibrationError::TeacherForcingDrifted {
+                    expected_tail: target_text[emitted.len()..].to_string(),
+                    got_piece: sampled.token_piece,
+                }
+                .into());
             }
         }
         let top = if !prev_top_ids.is_empty() { prev_top_ids.as_slice() } else { sampled.top_token_ids.as_slice() };

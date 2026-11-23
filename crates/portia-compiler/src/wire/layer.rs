@@ -1,157 +1,16 @@
-//! Canonical string-key serde for `LayerIndex`-keyed manifest and capture maps (`{"18": [...]}`).
-//!
-//! `WireCartridgeManifestJson::{permanent_static, banks}` and capture DTOs are keyed by
-//! [`LayerIndex`], parsed once at the deserialization boundary (`parse_canonical_layer_key`):
-//! strictly canonical base-10 strings (`"0"` or `[1-9][0-9]*`) in `0..1024`, rejecting empty keys,
-//! leading `+`, leading zeros (`"022"`), whitespace, out-of-range indices, and duplicate JSON keys.
+//! Canonical string-key serde re-exports from `portia_core::coords` (`LayerMap`, `SiteMap`,
+//! `keyed_by_layer`, `banks_keyed_by_layer`, `keyed_by_site`, `banks_keyed_by_site`, `ADR-03`).
 
-use portia_core::{LayerIndex, WireBankKey};
-use serde::de::{Error as DeError, MapAccess, Visitor};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::collections::BTreeMap;
-use std::fmt;
-use std::marker::PhantomData;
-
-/// Exclusive upper bound on valid wire layer indices (`0 .. MAX_WIRE_LAYER_INDEX`).
-pub const MAX_WIRE_LAYER_INDEX: usize = 1024;
-
-/// `BTreeMap<LayerIndex, V>` in Rust, canonical `{"18": …}` on the wire.
-pub type LayerMap<V> = BTreeMap<LayerIndex, V>;
-
-/// Parse a canonical decimal layer key (`"0"` or `[1-9][0-9]*`, `< 1024`), failing closed on
-/// empty strings, leading `+`, leading zeros (`"00"`, `"022"`), whitespace, non-digits, or `>= 1024`.
-pub(crate) fn parse_canonical_layer_key(raw: &str) -> Result<LayerIndex, String> {
-    if raw.is_empty() {
-        return Err("empty layer key \"\" (expected canonical decimal in 0..1024)".to_string());
-    }
-    if !raw.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(format!(
-            "non-canonical layer key {raw:?} (expected ASCII digits without sign or whitespace)"
-        ));
-    }
-    if raw.len() > 1 && raw.starts_with('0') {
-        return Err(format!(
-            "non-canonical leading-zero layer key {raw:?} (expected {:?})",
-            raw.trim_start_matches('0')
-        ));
-    }
-    let idx = raw
-        .parse::<usize>()
-        .map_err(|_| format!("layer key {raw:?} overflows usize"))?;
-    if idx >= MAX_WIRE_LAYER_INDEX {
-        return Err(format!(
-            "layer key {idx} out of range (expected < {MAX_WIRE_LAYER_INDEX})"
-        ));
-    }
-    Ok(LayerIndex::new(idx))
-}
-
-/// Newtype wrapper delegating `Deserialize` to [`keyed_by_layer`] for nested `Option` / bank maps.
-pub(crate) struct CanonicalLayerMapWire<V>(pub LayerMap<V>);
-
-impl<'de, V: Deserialize<'de>> Deserialize<'de> for CanonicalLayerMapWire<V> {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        keyed_by_layer::deserialize(deserializer).map(Self)
-    }
-}
-
-/// Adapter for a single [`LayerMap`] field (`permanent_static`, `activations`, etc.).
-pub mod keyed_by_layer {
-    use super::{
-        parse_canonical_layer_key, fmt, DeError, Deserialize, Deserializer, LayerMap, MapAccess,
-        PhantomData, Serialize, Serializer, Visitor,
-    };
-
-    pub fn serialize<V: Serialize, S: Serializer>(
-        map: &LayerMap<V>,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        serializer.collect_map(map.iter().map(|(k, v)| (k.get().to_string(), v)))
-    }
-
-    pub fn deserialize<'de, V: Deserialize<'de>, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<LayerMap<V>, D::Error> {
-        struct LayerMapVisitor<V>(PhantomData<fn() -> V>);
-
-        impl<'de, V: Deserialize<'de>> Visitor<'de> for LayerMapVisitor<V> {
-            type Value = LayerMap<V>;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a map keyed by canonical decimal layer indices in 0..1024")
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut out = LayerMap::new();
-                while let Some((raw_key, val)) = map.next_entry::<String, V>()? {
-                    let lk = parse_canonical_layer_key(&raw_key).map_err(A::Error::custom)?;
-                    if out.insert(lk, val).is_some() {
-                        return Err(A::Error::custom(format!(
-                            "duplicate layer key {raw_key:?} for layer {lk}"
-                        )));
-                    }
-                }
-                Ok(out)
-            }
-        }
-
-        deserializer.deserialize_map(LayerMapVisitor(PhantomData))
-    }
-}
-
-/// Adapter for `BTreeMap<WireBankKey, LayerMap<V>>` (`banks`), rejecting duplicate banks and layers.
-pub mod banks_keyed_by_layer {
-    use super::{
-        fmt, BTreeMap, CanonicalLayerMapWire, DeError, Deserialize, Deserializer, LayerMap,
-        MapAccess, PhantomData, Serialize, Serializer, Visitor, WireBankKey,
-    };
-
-    pub fn serialize<V: Serialize, S: Serializer>(
-        banks: &BTreeMap<WireBankKey, LayerMap<V>>,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        serializer.collect_map(banks.iter().map(|(bank, layers)| {
-            let inner: BTreeMap<String, &V> =
-                layers.iter().map(|(k, v)| (k.get().to_string(), v)).collect();
-            (bank, inner)
-        }))
-    }
-
-    pub fn deserialize<'de, V: Deserialize<'de>, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<BTreeMap<WireBankKey, LayerMap<V>>, D::Error> {
-        struct BanksVisitor<V>(PhantomData<fn() -> V>);
-
-        impl<'de, V: Deserialize<'de>> Visitor<'de> for BanksVisitor<V> {
-            type Value = BTreeMap<WireBankKey, LayerMap<V>>;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a map of WireBankKey -> canonical LayerMap")
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut out = BTreeMap::new();
-                while let Some((bank, CanonicalLayerMapWire(layers))) =
-                    map.next_entry::<WireBankKey, CanonicalLayerMapWire<V>>()?
-                {
-                    if out.insert(bank, layers).is_some() {
-                        return Err(A::Error::custom(format!(
-                            "duplicate bank key {bank} in banks map"
-                        )));
-                    }
-                }
-                Ok(out)
-            }
-        }
-
-        deserializer.deserialize_map(BanksVisitor(PhantomData))
-    }
-}
+pub use portia_core::coords::{
+    banks_keyed_by_layer, banks_keyed_by_site, keyed_by_layer, keyed_by_site,
+    parse_canonical_layer_key, parse_canonical_site_key, CanonicalLayerMapWire,
+    CanonicalSiteMapWire, LayerMap, SiteMap, MAX_WIRE_LAYER_INDEX,
+};
 
 #[cfg(test)]
 mod tests {
-    use super::{banks_keyed_by_layer, keyed_by_layer, LayerMap};
-    use portia_core::{CartridgeBank, LayerIndex, WireBankKey};
+    use super::{banks_keyed_by_layer, banks_keyed_by_site, keyed_by_layer, keyed_by_site, LayerMap, SiteMap};
+    use portia_core::{CartridgeBank, LayerIndex, LoopSiteCoord, VisitIndex, WireBankKey};
     use serde::{Deserialize, Serialize};
     use std::collections::BTreeMap;
 
@@ -161,6 +20,14 @@ mod tests {
         layers: LayerMap<u32>,
         #[serde(default, with = "banks_keyed_by_layer")]
         banks: BTreeMap<WireBankKey, LayerMap<u32>>,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+    struct DummySiteDoc {
+        #[serde(with = "keyed_by_site")]
+        sites: SiteMap<u32>,
+        #[serde(default, with = "banks_keyed_by_site")]
+        banks: BTreeMap<WireBankKey, SiteMap<u32>>,
     }
 
     #[test]
@@ -177,6 +44,25 @@ mod tests {
         let round: DummyLayerDoc =
             serde_json::from_str(&serde_json::to_string(&parsed).unwrap()).unwrap();
         assert_eq!(round, parsed);
+    }
+
+    #[test]
+    fn canonical_site_keys_round_trip_and_reject_visit_zero_suffix() {
+        let raw = r#"{"sites":{"22":220,"17@2":410},"banks":{"Role:Implementer":{"17@1":11}}}"#;
+        let parsed: DummySiteDoc = serde_json::from_str(raw).expect("canonical site keys must parse");
+        assert_eq!(parsed.sites[&LoopSiteCoord::from_layer(LayerIndex::new(22))], 220);
+        assert_eq!(
+            parsed.sites[&LoopSiteCoord::new(LayerIndex::new(17), VisitIndex::new(2))],
+            410
+        );
+        let round_json = serde_json::to_string(&parsed).unwrap();
+        assert!(round_json.contains("\"22\":220"));
+        assert!(round_json.contains("\"17@2\":410"));
+        let round: DummySiteDoc = serde_json::from_str(&round_json).unwrap();
+        assert_eq!(round, parsed);
+
+        assert!(serde_json::from_str::<DummySiteDoc>(r#"{"sites":{"17@0":1}}"#).is_err());
+        assert!(serde_json::from_str::<DummySiteDoc>(r#"{"sites":{"17@02":1}}"#).is_err());
     }
 
     #[test]

@@ -6,9 +6,10 @@ use super::spans::{EpisodeSpanKind, EpisodeWireSpan};
 
 use crate::env::{EpistemicDomainEnv, EpisodeObservation};
 use crate::episode::SessionEvent;
+use crate::error::{ReplayError, Result, RuntimeError};
 use crate::stdio_client::WorkerTransport;
-use anyhow::{bail, Result};
 use portia_compiler::wire_layer::LayerMap;
+use portia_core::relay::protocol::QwenChatMlProtocol;
 use portia_core::relay::{
     BankResolutionPolicy, CompletedRelayTurn, TypedTurnAction, TURN_OPEN_PREFILL,
 };
@@ -140,7 +141,10 @@ pub fn emit_replay_spans_for_episode<Obs: EpisodeObservation>(
             && (matches!(ev.mode, Mode::Result | Mode::Abstain)
                 || ev.observation.is_chat_continuation());
         if !yielded_without_obs {
-            let obs_chunk = ev.observation.format_wire_chunk()?;
+            let obs_chunk = ev
+                .observation
+                .format_wire_chunk()
+                .map_err(RuntimeError::DomainEnv)?;
             let raw_req = CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs);
             let res = bank_policy.resolve(raw_req);
             let req = if res == raw_req {
@@ -208,7 +212,7 @@ pub fn replay_wire_spans_into_worker<W: WorkerTransport + ?Sized>(
 
 /// Advance `env` by one deterministic fast-forward step (`oracle_capture_repl` trajectory helper)
 /// and return `(SessionEvent, replay_spans)` with strict ChatML alternation preserved.
-pub fn fast_forward_turn_in_env<E: EpistemicDomainEnv + ?Sized>(
+pub fn fast_forward_turn_in_env<E: EpistemicDomainEnv<QwenChatMlProtocol> + ?Sized>(
     env: &mut E,
     turn_index: usize,
     mode: Mode,
@@ -217,21 +221,33 @@ pub fn fast_forward_turn_in_env<E: EpistemicDomainEnv + ?Sized>(
     ask_reply: Option<&portia_core::SessionInterruptReply>,
     bank_policy: &BankResolutionPolicy,
 ) -> Result<(SessionEvent<E::Observation>, Vec<EpisodeWireSpan>)> {
-    let legal = env.legal_modes()?;
+    let legal = env.legal_modes().map_err(RuntimeError::from_env_error)?;
     if !legal.as_slice().contains(&mode) {
-        bail!("illegal fast-forward mode {mode:?} on {payload:?}: legal={legal:?}");
+        return Err(ReplayError::IllegalFastForwardMode {
+            mode,
+            payload: payload.to_string(),
+            legal: legal.as_slice().to_vec(),
+        }
+        .into());
     }
     let action = TypedTurnAction::parse_for_mode(mode, payload)?;
-    let obs = env.execute_action(&action, &mut |_q| ask_reply.cloned().ok_or_else(|| anyhow::anyhow!("missing replay interrupt reply")));
+    let obs = env.execute_action(&action, &mut |_q| {
+        ask_reply
+            .cloned()
+            .ok_or_else(|| Box::new(ReplayError::MissingInterruptReply) as _)
+    });
     if !obs.is_ok() {
-        bail!(
-            "fast-forward step failed in {mode:?} on {payload:?}: {:?}",
-            obs.error_message()
-        );
+        return Err(ReplayError::FastForwardActionFailed {
+            mode,
+            payload: payload.to_string(),
+            detail: obs.error_message().map(str::to_string),
+        }
+        .into());
     }
-    let mut spans = emit_replay_spans_for_turn(turn_index, mode, plan, payload, bank_policy).to_vec();
+    let mut spans =
+        emit_replay_spans_for_turn(turn_index, mode, plan, payload, bank_policy).to_vec();
     if !matches!(mode, Mode::Result | Mode::Abstain) && !obs.is_chat_continuation() {
-        let obs_chunk = obs.format_wire_chunk()?;
+        let obs_chunk = obs.format_wire_chunk().map_err(RuntimeError::DomainEnv)?;
         let raw_req = CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs);
         let res = bank_policy.resolve(raw_req);
         let req = if res == raw_req {

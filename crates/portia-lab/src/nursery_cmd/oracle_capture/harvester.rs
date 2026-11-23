@@ -333,7 +333,7 @@ impl<'a> OnPolicyOracleHarvester<'a> {
         let Some(w) = self.worker.as_deref_mut() else {
             return Ok(());
         };
-        self.prefix_cache.reset_world_cache(w)
+        Ok(self.prefix_cache.reset_world_cache(w)?)
     }
 
     pub(in crate::nursery_cmd) fn capture_rule_turn(

@@ -1,7 +1,18 @@
 //! Out-of-context `[MODE: WRITE]` operator confirmation state and reply parser (`|Type| == |ValidStates|`).
 
-use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Typed parse failure when decoding an operator confirmation reply.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum WriteConfirmParseError {
+    #[error("Empty write confirmation reply")]
+    EmptyReply,
+    #[error("Empty revise note in write confirmation JSON")]
+    EmptyReviseNote,
+    #[error("Empty feedback note after '{prefix}:'")]
+    EmptyFeedbackAfterPrefix { prefix: String },
+}
 
 /// Per-episode operator confirmation state for `[MODE: WRITE]`.
 ///
@@ -69,18 +80,20 @@ impl WriteConfirmReply {
     /// - `Veto`: `"DENY"`, `"VETO"`, `"REJECT"`, `"N"`, `"NO"`, `"2"` (case-insensitive) or JSON `{"decision":"DENY"}`.
     /// - `Revise(note)`: `"REVISE: <note>"`, `"DENY: <note>"`, JSON `{"revise":"<note>"}`, or any other non-empty trimmed string.
     /// - Empty / whitespace-only strings (or empty `REVISE:` / `{"revise":""}` notes) fail closed with `Err`.
-    pub fn parse(raw: &str) -> Result<Self> {
+    pub fn parse(raw: &str) -> Result<Self, WriteConfirmParseError> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
-            bail!("Empty write confirmation reply");
+            return Err(WriteConfirmParseError::EmptyReply);
         }
 
         if trimmed.starts_with('{') {
-            if let Ok(obj) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(trimmed) {
+            if let Ok(obj) =
+                serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(trimmed)
+            {
                 if let Some(rev) = obj.get("revise").and_then(serde_json::Value::as_str) {
                     let note = rev.trim();
                     if note.is_empty() {
-                        bail!("Empty revise note in write confirmation JSON");
+                        return Err(WriteConfirmParseError::EmptyReviseNote);
                     }
                     return Ok(Self::Revise(note.to_string()));
                 }
@@ -90,14 +103,16 @@ impl WriteConfirmReply {
                         "ALLOW" | "APPROVE" | "Y" | "YES" | "1" => Ok(Self::Approve),
                         "DENY" | "VETO" | "REJECT" | "N" | "NO" | "2" => Ok(Self::Veto),
                         other => {
-                            if let Some(note_val) = obj.get("note").and_then(serde_json::Value::as_str) {
+                            if let Some(note_val) =
+                                obj.get("note").and_then(serde_json::Value::as_str)
+                            {
                                 let note = note_val.trim();
                                 if !note.is_empty() {
                                     return Ok(Self::Revise(note.to_string()));
                                 }
                             }
                             if other.is_empty() || other == "REVISE" {
-                                bail!("Empty revise note in write confirmation JSON");
+                                return Err(WriteConfirmParseError::EmptyReviseNote);
                             }
                             Ok(Self::Revise(dec.trim().to_string()))
                         }
@@ -127,7 +142,9 @@ impl WriteConfirmReply {
             if p_upper == "REVISE" || p_upper == "DENY" {
                 let note = rest.trim();
                 if note.is_empty() {
-                    bail!("Empty feedback note after '{prefix}:'");
+                    return Err(WriteConfirmParseError::EmptyFeedbackAfterPrefix {
+                        prefix: prefix.to_string(),
+                    });
                 }
                 return Ok(Self::Revise(note.to_string()));
             }

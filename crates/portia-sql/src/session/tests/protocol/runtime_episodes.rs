@@ -3,7 +3,6 @@
 //! `resume_ask_reply`, post-write verification read).
 
 use super::*;
-use anyhow::{bail, Result};
 use portia_compiler::wire_layer::LayerMap;
 use portia_core::bpe::{
     TOKEN_CLOSE_BRACKET, TOKEN_CONT_AIN, TOKEN_CONT_BE, TOKEN_CONT_K, TOKEN_CONT_ST,
@@ -69,10 +68,10 @@ impl WorkerTransport for ScriptedSqlWorker {
     fn provenance(&self) -> RuntimeProvenance {
         RuntimeProvenance::default()
     }
-    fn reset_session(&mut self) -> Result<()> {
+    fn reset_session(&mut self) -> portia_runtime::Result<()> {
         Ok(())
     }
-    fn reset_task_state(&mut self) -> Result<()> {
+    fn reset_task_state(&mut self) -> portia_runtime::Result<()> {
         Ok(())
     }
     fn prefill(
@@ -82,12 +81,13 @@ impl WorkerTransport for ScriptedSqlWorker {
         chunk: LotlNormalizedWireChunk,
         _kv_disposition: KvPrefillDisposition,
         _capture: &CaptureRequest,
-    ) -> Result<PrefillOutcome> {
+    ) -> portia_runtime::Result<PrefillOutcome> {
         let tids: Vec<u32> = chunk.as_str().bytes().take(8).map(u32::from).collect();
         Ok(PrefillOutcome {
             token_ids: if tids.is_empty() { vec![1] } else { tids },
             captured_layers: LayerMap::new(),
             top_token_ids: vec![1],
+            ..PrefillOutcome::default()
         })
     }
     fn sample_token(
@@ -97,9 +97,12 @@ impl WorkerTransport for ScriptedSqlWorker {
         phase: RelayPhase,
         _allowed_token_ids: Option<Vec<u32>>,
         _grammar_spec: Option<GrammarCartridgeSpec>,
-    ) -> Result<SampledTokenOutcome> {
+    ) -> portia_runtime::Result<SampledTokenOutcome> {
         let Some((token_id, token_piece)) = self.samples.pop_front() else {
-            bail!("ScriptedSqlWorker exhausted in phase {phase:?}");
+            return Err(portia_runtime::WorkerFatalError::ProtocolMismatch(format!(
+                "ScriptedSqlWorker exhausted in phase {phase:?}"
+            ))
+            .into());
         };
         Ok(SampledTokenOutcome {
             token_id,
@@ -114,11 +117,12 @@ impl WorkerTransport for ScriptedSqlWorker {
         _pen: PenOwner,
         token_id: u32,
         _capture: &CaptureRequest,
-    ) -> Result<ConsumeTokenOutcome> {
+    ) -> portia_runtime::Result<ConsumeTokenOutcome> {
         Ok(ConsumeTokenOutcome {
             token_ids: vec![token_id],
             captured_layers: LayerMap::new(),
             top_token_ids: vec![token_id],
+            ..ConsumeTokenOutcome::default()
         })
     }
 }

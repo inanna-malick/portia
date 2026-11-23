@@ -12,7 +12,7 @@ pub use replay::{
 pub use sanitize::{escape_json_angle_brackets_for_wire, sanitize_user_prompt_for_chatml};
 pub use spans::{EpisodeSpanKind, EpisodeWireSpan};
 
-use anyhow::{Context, Result};
+use crate::error::{Result, WireFormatError};
 use portia_core::relay::BankResolutionPolicy;
 use portia_core::{
     CartridgeBank, KvPrefillDisposition, LotlNormalizedWireChunk, Mode, PrefillSegmentKind,
@@ -55,8 +55,8 @@ impl ObservationWireChunk {
         let json = wire
             .strip_prefix(Self::OPEN)
             .and_then(|body| body.strip_suffix(Self::CLOSE))
-            .context("expected a complete tool-response envelope")?;
-        Ok(serde_json::from_str(json)?)
+            .ok_or(WireFormatError::IncompleteToolResponseEnvelope)?;
+        Ok(serde_json::from_str(json).map_err(WireFormatError::from)?)
     }
 
     #[must_use]

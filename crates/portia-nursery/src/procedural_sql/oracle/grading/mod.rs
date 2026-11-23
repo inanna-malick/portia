@@ -130,7 +130,7 @@ fn grade(
                                     rel.columns.iter().cloned().zip(r).collect::<Vec<_>>(),
                                 )
                             })
-                            .collect::<Result<_>>()?;
+                            .collect::<std::result::Result<Vec<_>, _>>()?;
                         (Mode::Read, rows)
                     }
                     BoundSqlStatement::Probe(_) => return Err(F::InvalidSql),

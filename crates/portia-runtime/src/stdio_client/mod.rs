@@ -7,6 +7,7 @@ mod pipes;
 mod protocol;
 mod session_ops;
 
+pub use crate::error::WorkerFatalError;
 pub use launch::{
     resolve_default_cartridge_label, resolve_default_cartridge_label_for_model,
     resolve_default_worker_argv, resolve_default_worker_command,
@@ -20,19 +21,22 @@ pub use pipes::{
     SharedStdioWorkerHandle, DEFAULT_WORKER_RPC_TIMEOUT_SECS, MAX_WORKER_LINE_BYTES,
 };
 pub use protocol::{
-    CaptureRequest, CaptureValues, CapturedLayerState, ConsumeTokenOutcome, PrefillOutcome,
-    SampledTokenOutcome, WorkerRequest, WorkerResponse, WorkerTransport,
+    CaptureRequest, CaptureValues, CapturedLayerState, ConsumeTokenOutcome, GeneratedSpanOutcome,
+    PrefillOutcome, ReplayedSnapshotOutcome, SampledTokenOutcome, Visit48SidecarOutcome,
+    WorkerRequest, WorkerResponse, WorkerTransport,
 };
 
+use crate::error::{Result, RuntimeError, WorkerLaunchError};
 use pipes::{
     apply_runtime_ld_library_path, default_worker_rpc_timeout, merge_legacy_capture,
     spawn_stderr_drain, spawn_stdout_line_reader,
 };
-use anyhow::{bail, Context, Result};
 use portia_compiler::model_identity::{
     is_executable_python_candidate, resolve_default_worker_python,
 };
 use portia_compiler::wire_layer::LayerMap;
+use portia_core::coords::VisitStepIndex;
+use portia_core::exo::{ReplaySuffixSpan, RoutedSpanBranch, SnapshotId, ThinkingSpanSpec};
 use portia_core::relay::{BankResolutionPolicy, RelayPhase};
 use portia_core::{
     CartridgeBank, GrammarCartridgeSpec, KvPrefillDisposition, LotlNormalizedWireChunk, Mode,
@@ -40,38 +44,14 @@ use portia_core::{
 };
 use std::collections::BTreeMap;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// Unavoidable worker-process, OS-pipe, RPC-framing, or constrained-grammar engine failure.
-///
-/// Propagates fail-fast (`Result::Err`) out of scenario-tree runners rather than masquerading as
-/// a per-room model behavioral abort (`SessionRunError` / `CoreProtocolError`).
-#[derive(Debug, thiserror::Error)]
-pub enum WorkerFatalError {
-    #[error("Qwen stdio worker pipe write error: {0}")]
-    PipeWrite(String),
-    #[error("Qwen stdio worker stdout read error: {0}")]
-    StdoutRead(String),
-    #[error("Qwen stdio worker timed out after {0:?} waiting for RPC response")]
-    Timeout(Duration),
-    #[error("Qwen stdio worker closed stdout unexpectedly{0}")]
-    UnexpectedEof(String),
-    #[error("invalid JSON from worker: {raw:?}: {detail}")]
-    InvalidWireJson { raw: String, detail: String },
-    #[error("Qwen stdio worker error: {message}")]
-    RemoteWorkerError { message: String },
-    #[error("Qwen stdio worker reported unknown op: {op:?}")]
-    UnknownOp { op: String },
-    #[error("{0}")]
-    ProtocolMismatch(String),
-}
-
-/// Live OS-pipe client that spawns `scripts/portia_qwen_stdio_worker.py` (or any compatible
-/// JSON-over-stdio dumb-tensor worker) and implements [`WorkerTransport`].
+/// Live OS-pipe client that spawns `scripts/portia_qwen_stdio_worker.py` or
+/// `scripts/portia_inkling_stdio_worker.py` and implements [`WorkerTransport`].
 pub struct StdioQwenWorkerClient {
     child: Child,
     stdin: ChildStdin,
@@ -103,9 +83,18 @@ impl StdioQwenWorkerClient {
         manifest_mode_grammars: BTreeMap<Mode, GrammarCartridgeSpec>,
         provenance: RuntimeProvenance,
     ) -> Result<Self> {
-        let stdin = child.stdin.take().context("missing child stdin")?;
-        let stdout = child.stdout.take().context("missing child stdout")?;
-        let stderr = child.stderr.take().context("missing child stderr")?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or(WorkerLaunchError::MissingChildPipe { pipe: "stdin" })?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or(WorkerLaunchError::MissingChildPipe { pipe: "stdout" })?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or(WorkerLaunchError::MissingChildPipe { pipe: "stderr" })?;
         Ok(Self {
             child,
             stdin,
@@ -126,10 +115,22 @@ impl StdioQwenWorkerClient {
 
     pub fn spawn_shell(cmd_line: &str) -> Result<Self> {
         let mut cmd = Command::new("sh");
-        cmd.arg("-c").arg(cmd_line).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        cmd.arg("-c")
+            .arg(cmd_line)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         apply_runtime_ld_library_path(&mut cmd);
-        let child = cmd.spawn().with_context(|| format!("failed to spawn stdio worker {cmd_line:?}"))?;
-        Self::from_child(child, MountedCartridgeState::ShellWorkerAllBanks, BTreeMap::new(), RuntimeProvenance::default())
+        let child = cmd.spawn().map_err(|source| WorkerLaunchError::SpawnFailed {
+            program: cmd_line.to_string(),
+            source,
+        })?;
+        Self::from_child(
+            child,
+            MountedCartridgeState::ShellWorkerAllBanks,
+            BTreeMap::new(),
+            RuntimeProvenance::default(),
+        )
     }
 
     pub fn spawn_argv(
@@ -139,7 +140,9 @@ impl StdioQwenWorkerClient {
         manifest_mode_grammars: BTreeMap<Mode, GrammarCartridgeSpec>,
         provenance: RuntimeProvenance,
     ) -> Result<Self> {
-        let env_py_set = std::env::var("PORTIA_PYTHON").ok().is_some_and(|s| !s.trim().is_empty());
+        let env_py_set = std::env::var("PORTIA_PYTHON")
+            .ok()
+            .is_some_and(|s| !s.trim().is_empty());
         let resolved_program = if !env_py_set
             && (program == "python3" || !is_executable_python_candidate(Path::new(program)))
         {
@@ -148,28 +151,42 @@ impl StdioQwenWorkerClient {
             program.to_string()
         };
         let mut cmd = Command::new(&resolved_program);
-        cmd.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        cmd.args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         apply_runtime_ld_library_path(&mut cmd);
-        let child = cmd
-            .spawn()
-            .with_context(|| format!("failed to spawn stdio worker {resolved_program:?} with args {args:?}"))?;
+        let child = cmd.spawn().map_err(|source| WorkerLaunchError::SpawnFailed {
+            program: format!("{resolved_program} {args:?}"),
+            source,
+        })?;
         Self::from_child(child, mounted_cartridge, manifest_mode_grammars, provenance)
     }
 
     #[must_use]
-    pub const fn mounted_cartridge(&self) -> &MountedCartridgeState { &self.mounted_cartridge }
-    #[must_use]
-    pub fn has_manifest_bank(&self, bank: CartridgeBank) -> bool { self.mounted_cartridge.has_manifest_bank(bank) }
-    #[must_use]
-    pub fn resolve_runtime_bank(&self, preferred: CartridgeBank) -> CartridgeBank {
-        self.mounted_cartridge.bank_resolution_policy().resolve(preferred)
+    pub const fn mounted_cartridge(&self) -> &MountedCartridgeState {
+        &self.mounted_cartridge
     }
     #[must_use]
-    pub const fn manifest_mode_grammars(&self) -> &BTreeMap<Mode, GrammarCartridgeSpec> { &self.manifest_mode_grammars }
-    pub fn set_rpc_timeout(&mut self, timeout: Duration) { self.rpc_timeout = timeout; }
-    pub fn set_default_capture(&mut self, capture: CaptureRequest) { self.default_capture = capture; }
-    /// Select the active `kv_slot` attached to outgoing session/prefill/sample/consume `WorkerRequest`s.
-    /// Passing an empty or whitespace-only string clears `active_kv_slot` back to `None` (default slot).
+    pub fn has_manifest_bank(&self, bank: CartridgeBank) -> bool {
+        self.mounted_cartridge.has_manifest_bank(bank)
+    }
+    #[must_use]
+    pub fn resolve_runtime_bank(&self, preferred: CartridgeBank) -> CartridgeBank {
+        self.mounted_cartridge
+            .bank_resolution_policy()
+            .resolve(preferred)
+    }
+    #[must_use]
+    pub const fn manifest_mode_grammars(&self) -> &BTreeMap<Mode, GrammarCartridgeSpec> {
+        &self.manifest_mode_grammars
+    }
+    pub fn set_rpc_timeout(&mut self, timeout: Duration) {
+        self.rpc_timeout = timeout;
+    }
+    pub fn set_default_capture(&mut self, capture: CaptureRequest) {
+        self.default_capture = capture;
+    }
     pub fn select_kv_slot(&mut self, kv_slot: &str) {
         let trimmed = kv_slot.trim();
         self.active_kv_slot = if trimmed.is_empty() {
@@ -178,11 +195,17 @@ impl StdioQwenWorkerClient {
             Some(trimmed.to_string())
         };
     }
-    pub fn clear_active_kv_slot(&mut self) { self.active_kv_slot = None; }
+    pub fn clear_active_kv_slot(&mut self) {
+        self.active_kv_slot = None;
+    }
     #[must_use]
-    pub fn active_kv_slot(&self) -> Option<&str> { self.active_kv_slot.as_deref() }
+    pub fn active_kv_slot(&self) -> Option<&str> {
+        self.active_kv_slot.as_deref()
+    }
     #[must_use]
-    pub fn captured_layer_trace(&self) -> &[LayerMap<CapturedLayerState>] { &self.captured_layer_trace }
+    pub fn captured_layer_trace(&self) -> &[LayerMap<CapturedLayerState>] {
+        &self.captured_layer_trace
+    }
     pub fn take_captured_layer_trace(&mut self) -> Vec<LayerMap<CapturedLayerState>> {
         std::mem::take(&mut self.captured_layer_trace)
     }
@@ -212,7 +235,11 @@ impl StdioQwenWorkerClient {
     ) -> Result<WorkerResponse> {
         let mut line = req.to_wire_json_with_slot(kv_slot)?;
         line.push('\n');
-        if let Err(err) = self.stdin.write_all(line.as_bytes()).and_then(|()| self.stdin.flush()) {
+        if let Err(err) = self
+            .stdin
+            .write_all(line.as_bytes())
+            .and_then(|()| self.stdin.flush())
+        {
             self.broken_pipe = true;
             let _ = self.child.kill();
             return Err(WorkerFatalError::PipeWrite(err.to_string()).into());
@@ -285,19 +312,25 @@ impl StdioQwenWorkerClient {
         kv_disposition: KvPrefillDisposition,
     ) -> Result<()> {
         let request = WorkerRequest::Prefill {
-            bank, pen, text: LotlNormalizedWireChunk::from_user_prompt_envelope(""),
-            token_batches: batches.to_vec(), reset_kv: kv_disposition.should_reset_kv(),
-            capture_layers: Vec::new(), capture_residual: false,
+            bank,
+            pen,
+            text: LotlNormalizedWireChunk::from_user_prompt_envelope(""),
+            token_batches: batches.to_vec(),
+            reset_kv: kv_disposition.should_reset_kv(),
+            capture_layers: Vec::new(),
+            capture_sites: Vec::new(),
+            capture_residual: false,
         };
         match self.query_stdio_worker_on_slot(slot, &request)? {
             WorkerResponse::Prefilled { token_ids, .. }
-                if token_ids.iter().eq(batches.iter().flatten()) => Ok(()),
-            WorkerResponse::Prefilled { .. } => {
-                Err(WorkerFatalError::ProtocolMismatch(
-                    "worker acknowledged different replay token IDs".into(),
-                )
-                .into())
+                if token_ids.iter().eq(batches.iter().flatten()) =>
+            {
+                Ok(())
             }
+            WorkerResponse::Prefilled { .. } => Err(WorkerFatalError::ProtocolMismatch(
+                "worker acknowledged different replay token IDs".into(),
+            )
+            .into()),
             other => Err(WorkerFatalError::ProtocolMismatch(format!(
                 "expected Prefilled response, got {other:?}"
             ))
@@ -305,15 +338,13 @@ impl StdioQwenWorkerClient {
         }
     }
 
-    /// Deep-clone per-session KV/DeltaNet cache tensors from `src_slot` into `dst_slot` with
-    /// isolated tensor storage (`< 1 ms` VRAM fork). Returns `Ok(true)` when `src_slot` existed,
-    /// `Ok(false)` when `src_slot` was absent or when a minimal `--worker-cmd` shell stub returns
-    /// `UnknownOp`, and `Err` on worker or pipe errors.
     pub fn clone_kv_slot(&mut self, src_slot: &str, dst_slot: &str) -> Result<bool> {
         let src_trimmed = src_slot.trim();
         let dst_trimmed = dst_slot.trim();
         if dst_trimmed.is_empty() {
-            bail!("clone_kv_slot requires a non-empty dst_slot");
+            return Err(RuntimeError::invalid_transition(
+                "clone_kv_slot requires a non-empty dst_slot",
+            ));
         }
         let req = WorkerRequest::CloneKvSlot {
             src_kv_slot: if src_trimmed.is_empty() {
@@ -341,11 +372,13 @@ impl StdioQwenWorkerClient {
         }
     }
 
-    /// Release per-session KV/DeltaNet cache tensors for `kv_slot` on a shared worker process.
-    /// Tolerates `UnknownOp` / `Error` from minimal `--worker-cmd` shell stubs while preserving pipe framing.
     pub fn drop_kv_slot(&mut self, kv_slot: &str) -> Result<bool> {
         let trimmed = kv_slot.trim();
-        let target = if trimmed.is_empty() { "default" } else { trimmed };
+        let target = if trimmed.is_empty() {
+            "default"
+        } else {
+            trimmed
+        };
         if self.active_kv_slot.as_deref() == Some(target) {
             self.active_kv_slot = None;
         }
@@ -366,14 +399,24 @@ impl StdioQwenWorkerClient {
     }
 
     fn effective_capture<'a>(&'a self, explicit: &'a CaptureRequest) -> &'a CaptureRequest {
-        if explicit.is_empty() { &self.default_capture } else { explicit }
+        if explicit.is_empty() {
+            &self.default_capture
+        } else {
+            explicit
+        }
     }
 }
 
 impl WorkerTransport for StdioQwenWorkerClient {
-    fn bank_resolution_policy(&self) -> BankResolutionPolicy { self.mounted_cartridge.bank_resolution_policy() }
-    fn manifest_mode_grammar(&self, mode: Mode) -> Option<GrammarCartridgeSpec> { self.manifest_mode_grammars.get(&mode).cloned() }
-    fn provenance(&self) -> RuntimeProvenance { self.provenance.clone() }
+    fn bank_resolution_policy(&self) -> BankResolutionPolicy {
+        self.mounted_cartridge.bank_resolution_policy()
+    }
+    fn manifest_mode_grammar(&self, mode: Mode) -> Option<GrammarCartridgeSpec> {
+        self.manifest_mode_grammars.get(&mode).cloned()
+    }
+    fn provenance(&self) -> RuntimeProvenance {
+        self.provenance.clone()
+    }
 
     fn reset_session(&mut self) -> Result<()> {
         let _ = self.query_stdio_worker(&WorkerRequest::ResetSession)?;
@@ -418,16 +461,37 @@ impl WorkerTransport for StdioQwenWorkerClient {
         let fb = eff.layers.first().copied();
         let req = WorkerRequest::Prefill {
             token_batches: Vec::new(),
-            bank, pen, text: chunk, reset_kv: kv_disposition.should_reset_kv(),
-            capture_layers: eff.layers.clone(), capture_residual: eff.values.includes_residual(),
+            bank,
+            pen,
+            text: chunk,
+            reset_kv: kv_disposition.should_reset_kv(),
+            capture_layers: eff.layers.clone(),
+            capture_sites: eff.sites.clone(),
+            capture_residual: eff.values.includes_residual(),
         };
         match self.query_stdio_worker(&req)? {
-            WorkerResponse::Prefilled { token_ids, captured_layers, captured_pre_mlp, top_token_ids } => {
+            WorkerResponse::Prefilled {
+                token_ids,
+                captured_layers,
+                captured_sites,
+                captured_pre_mlp,
+                top_token_ids,
+            } => {
                 let merged = merge_legacy_capture(captured_layers, captured_pre_mlp, fb);
-                if !merged.is_empty() { self.captured_layer_trace.push(merged.clone()); }
-                Ok(PrefillOutcome { token_ids, captured_layers: merged, top_token_ids })
+                if !merged.is_empty() {
+                    self.captured_layer_trace.push(merged.clone());
+                }
+                Ok(PrefillOutcome {
+                    token_ids,
+                    captured_layers: merged,
+                    captured_sites,
+                    top_token_ids,
+                })
             }
-            other => bail!("expected Prefilled response, got {other:?}"),
+            other => Err(WorkerFatalError::ProtocolMismatch(format!(
+                "expected Prefilled response, got {other:?}"
+            ))
+            .into()),
         }
     }
 
@@ -445,13 +509,24 @@ impl WorkerTransport for StdioQwenWorkerClient {
             text: chunk,
             reset_kv: kv_disposition.should_reset_kv(),
             capture_layers: Vec::new(),
+            capture_sites: Vec::new(),
             capture_residual: false,
         };
         match self.query_stdio_worker(&req)? {
-            WorkerResponse::Prefilled { token_ids, top_token_ids, .. } => {
-                Ok(PrefillOutcome { token_ids, captured_layers: LayerMap::new(), top_token_ids })
-            }
-            other => bail!("expected Prefilled response, got {other:?}"),
+            WorkerResponse::Prefilled {
+                token_ids,
+                top_token_ids,
+                ..
+            } => Ok(PrefillOutcome {
+                token_ids,
+                captured_layers: LayerMap::new(),
+                captured_sites: portia_compiler::wire_layer::SiteMap::new(),
+                top_token_ids,
+            }),
+            other => Err(WorkerFatalError::ProtocolMismatch(format!(
+                "expected Prefilled response, got {other:?}"
+            ))
+            .into()),
         }
     }
 
@@ -474,13 +549,36 @@ impl WorkerTransport for StdioQwenWorkerClient {
         allowed_token_ids: Option<Vec<u32>>,
         grammar_spec: Option<GrammarCartridgeSpec>,
     ) -> Result<SampledTokenOutcome> {
-        let req = WorkerRequest::SampleToken { bank, pen, phase, allowed_token_ids, grammar_spec };
+        let req = WorkerRequest::SampleToken {
+            bank,
+            pen,
+            phase,
+            allowed_token_ids,
+            grammar_spec,
+        };
         match self.query_stdio_worker(&req)? {
-            WorkerResponse::SampledToken { token_id, token_piece, token_ids, top_token_ids } => {
-                let resolved_ids = if token_ids.is_empty() { vec![token_id] } else { token_ids };
-                Ok(SampledTokenOutcome { token_id, token_piece, token_ids: resolved_ids, top_token_ids })
+            WorkerResponse::SampledToken {
+                token_id,
+                token_piece,
+                token_ids,
+                top_token_ids,
+            } => {
+                let resolved_ids = if token_ids.is_empty() {
+                    vec![token_id]
+                } else {
+                    token_ids
+                };
+                Ok(SampledTokenOutcome {
+                    token_id,
+                    token_piece,
+                    token_ids: resolved_ids,
+                    top_token_ids,
+                })
             }
-            other => bail!("expected SampledToken response, got {other:?}"),
+            other => Err(WorkerFatalError::ProtocolMismatch(format!(
+                "expected SampledToken response, got {other:?}"
+            ))
+            .into()),
         }
     }
 
@@ -494,16 +592,165 @@ impl WorkerTransport for StdioQwenWorkerClient {
         let eff = self.effective_capture(capture);
         let fb = eff.layers.first().copied();
         let req = WorkerRequest::ConsumeToken {
-            bank, pen, token_id, capture_layers: eff.layers.clone(), capture_residual: eff.values.includes_residual(),
+            bank,
+            pen,
+            token_id,
+            capture_layers: eff.layers.clone(),
+            capture_sites: eff.sites.clone(),
+            capture_residual: eff.values.includes_residual(),
         };
         match self.query_stdio_worker(&req)? {
-            WorkerResponse::ConsumedToken { token_ids, captured_layers, captured_pre_mlp, top_token_ids }
-            | WorkerResponse::Prefilled { token_ids, captured_layers, captured_pre_mlp, top_token_ids } => {
-                let merged = merge_legacy_capture(captured_layers, captured_pre_mlp, fb);
-                if !merged.is_empty() { self.captured_layer_trace.push(merged.clone()); }
-                Ok(ConsumeTokenOutcome { token_ids, captured_layers: merged, top_token_ids })
+            WorkerResponse::ConsumedToken {
+                token_ids,
+                captured_layers,
+                captured_sites,
+                captured_pre_mlp,
+                top_token_ids,
             }
-            other => bail!("expected ConsumedToken response, got {other:?}"),
+            | WorkerResponse::Prefilled {
+                token_ids,
+                captured_layers,
+                captured_sites,
+                captured_pre_mlp,
+                top_token_ids,
+            } => {
+                let merged = merge_legacy_capture(captured_layers, captured_pre_mlp, fb);
+                if !merged.is_empty() {
+                    self.captured_layer_trace.push(merged.clone());
+                }
+                Ok(ConsumeTokenOutcome {
+                    token_ids,
+                    captured_layers: merged,
+                    captured_sites,
+                    top_token_ids,
+                })
+            }
+            other => Err(WorkerFatalError::ProtocolMismatch(format!(
+                "expected ConsumedToken response, got {other:?}"
+            ))
+            .into()),
+        }
+    }
+
+    fn generate_span(
+        &mut self,
+        orient_bank: CartridgeBank,
+        thinking_phase: Option<ThinkingSpanSpec>,
+        routed_branches: Vec<RoutedSpanBranch>,
+        temperature: Option<f64>,
+        seed: Option<u64>,
+        save_pre_turn_snapshot: Option<SnapshotId>,
+        save_post_turn_snapshot: Option<SnapshotId>,
+    ) -> Result<GeneratedSpanOutcome> {
+        let req = WorkerRequest::GenerateSpan {
+            orient_bank,
+            thinking_phase,
+            routed_branches,
+            temperature,
+            seed,
+            save_pre_turn_snapshot,
+            save_post_turn_snapshot,
+            capture_sites: self.default_capture.sites.clone(),
+            capture_residual: self.default_capture.values.includes_residual(),
+        };
+        match self.query_stdio_worker(&req)? {
+            WorkerResponse::GeneratedSpan {
+                selected_branch_id,
+                thinking_token_ids,
+                thinking_text,
+                thinking_truncated,
+                thinking_stripped_from_kv,
+                header_token_ids,
+                payload_token_ids,
+                payload_text,
+                close_token_ids,
+                seq_len_after,
+                spans,
+                captured_sites,
+            } => Ok(GeneratedSpanOutcome {
+                selected_branch_id,
+                thinking_token_ids,
+                thinking_text,
+                thinking_truncated,
+                thinking_stripped_from_kv,
+                header_token_ids,
+                payload_token_ids,
+                payload_text,
+                close_token_ids,
+                seq_len_after,
+                spans,
+                captured_sites,
+            }),
+            other => Err(WorkerFatalError::ProtocolMismatch(format!(
+                "expected GeneratedSpan response, got {other:?}"
+            ))
+            .into()),
+        }
+    }
+
+    fn replay_from_snapshot(
+        &mut self,
+        snapshot_id: SnapshotId,
+        prefix_unchanged_tokens: usize,
+        suffix_spans: Vec<ReplaySuffixSpan>,
+        save_post_replay_snapshot: Option<SnapshotId>,
+    ) -> Result<ReplayedSnapshotOutcome> {
+        let req = WorkerRequest::ReplayFromSnapshot {
+            snapshot_id,
+            prefix_unchanged_tokens,
+            suffix_spans,
+            save_post_replay_snapshot,
+        };
+        match self.query_stdio_worker(&req)? {
+            WorkerResponse::ReplayedFromSnapshot {
+                snapshot_id,
+                prefix_unchanged_tokens,
+                replayed_suffix_tokens,
+                seq_len_after,
+            } => Ok(ReplayedSnapshotOutcome {
+                snapshot_id,
+                prefix_unchanged_tokens,
+                replayed_suffix_tokens,
+                seq_len_after,
+            }),
+            other => Err(WorkerFatalError::ProtocolMismatch(format!(
+                "expected ReplayedFromSnapshot response, got {other:?}"
+            ))
+            .into()),
+        }
+    }
+
+    fn capture_visit48_sidecar(
+        &mut self,
+        output_safetensors_path: PathBuf,
+        site_steps: Vec<VisitStepIndex>,
+        spans: Vec<ReplaySuffixSpan>,
+        top_k_coda_logits: usize,
+    ) -> Result<Visit48SidecarOutcome> {
+        let req = WorkerRequest::CaptureVisit48Sidecar {
+            output_safetensors_path,
+            site_steps,
+            spans,
+            top_k_coda_logits,
+        };
+        match self.query_stdio_worker(&req)? {
+            WorkerResponse::CapturedVisit48Sidecar {
+                output_safetensors_path,
+                schema_version,
+                num_tokens,
+                num_visit_steps,
+                sha256,
+            } => Ok(Visit48SidecarOutcome {
+                output_safetensors_path,
+                schema_version,
+                num_tokens,
+                num_visit_steps,
+                sha256,
+            }),
+            other => Err(WorkerFatalError::ProtocolMismatch(format!(
+                "expected CapturedVisit48Sidecar response, got {other:?}"
+            ))
+            .into()),
         }
     }
 }

@@ -22,38 +22,52 @@ use std::fmt;
 use thiserror::Error;
 
 pub mod bpe;
+pub mod coords;
 pub mod domain;
 pub mod exo;
 pub mod hylo;
 pub mod language;
+pub mod machine;
 mod mount_policy;
 pub mod provenance;
 pub mod relay;
-mod slot_types;
 
+#[cfg(any(test, feature = "proptest-support"))]
+pub use coords::proptest_support;
+pub use coords::{
+    BaseIntermediateSize, CaptureValues, CapturedLayerState, CoordError, LayerIndex, LayerMap,
+    LoopSiteCoord, PhysicalSlotIndex, RecurrentLoopTopology, RelativeSlotOffset, SiteMap, TokenId,
+    VisitIndex, VisitStepIndex,
+};
 pub use domain::{
-    normalize_sql_type_name, CanonicalSqlType, ColumnConstraint, ColumnSchema, RelationKind, TableSchema,
-    format_sql_blob_cell, CanonicalF64, EpistemicRuleTag, ProjectionMatch, ResultPayload, ResultRowObject, SessionInterruptReply,
-    SqlScalar, TypedRelation, WriteConfirmReply, WriteConfirmState,
+    format_sql_blob_cell, normalize_sql_type_name, CanonicalF64, CanonicalSqlType,
+    ColumnConstraint, ColumnSchema, EpistemicRuleTag, ProjectionMatch, RelationKind, ResultPayload,
+    ResultPayloadError, ResultRowObject, SessionInterruptReply, SqlScalar, TableSchema,
+    TypedRelation, WriteConfirmParseError, WriteConfirmReply, WriteConfirmState,
 };
 pub use exo::{
-    ExoChannel, ExoForkKind, ExoRoleEnvelope, ExoSpliceReceipt, ExoSpliceRegime,
-    DEFAULT_EXO_KERNEL_CARD, EXO_TOOL_DECLARE_XML, INKLING_COLLAR_TOKENS,
-    INKLING_SWA_WINDOW_TOKENS, INKLING_UNPADDED_VOCAB_SIZE, INKLING_VOCAB_SIZE,
-    TOK_IMAGE_PLACEHOLDER,
+    ExoChannel, ExoForkKind, ExoRoleEnvelope, FramedWireTokens, MilliScalar, PlainBpeTokens,
+    ReplaySuffixSpan, RoutedSpanBranch, SnapshotId, ThinkingSpanSpec, TmlReasoningEffort,
+    TmlRouteTag, TmlToolCallWire, TokenFramingError, DEFAULT_EXO_KERNEL_CARD, EXO_TOOL_DECLARE_XML,
+    INKLING_NATURAL_VOCAB_LIMIT, INKLING_SWA_WINDOW_TOKENS, INKLING_UNPADDED_VOCAB_SIZE,
+    INKLING_VOCAB_SIZE, MAX_INKLING_THINKING_SPAN_TOKENS, TOK_CONTENT_IMAGE, TOK_CONTENT_TEXT,
+    TOK_CONTENT_THINKING, TOK_CONTENT_TOOL_ERROR, TOK_CONTENT_XML, TOK_END_MESSAGE,
+    TOK_IMAGE_PLACEHOLDER, TOK_INVOKE_TOOL_JSON, TOK_INVOKE_TOOL_TEXT, TOK_MESSAGE_MODEL,
+    TOK_MESSAGE_SYSTEM, TOK_MESSAGE_TOOL, TOK_MESSAGE_USER, TOK_MODEL_END_SAMPLING,
 };
-pub use mount_policy::{CartridgeBank, MountPolicy, PenOwner, PrefillSegmentKind, WireBankKey};
+pub use machine::{IndexedContinuation, TurnCoalgebraStep};
+pub use mount_policy::{
+    CartridgeBank, MountPolicy, PenOwner, PrefillSegmentKind, RoleStance, WireBankKey,
+};
 pub use provenance::{
     ArtifactKind, ArtifactProvenanceRecord, AxisMismatch, CheckpointCompatibilityKey,
     CompatibilityAxis, ComputeDtype, ProvenanceAttestation, ProvenanceError,
 };
 pub use relay::{
-    EmptyLiteralSet, GrammarCartridgeSpec, KvPrefillDisposition, LegalModeSet,
-    LotlNormalizedWireChunk, NonEmptyLiterals, PayloadGrammarAutomaton, PlannedTrunkStep,
-    SpanCartridge, SpanGrammarSource, UnconstrainedGrammarCartridge, WireModeLabel,
-};
-pub use slot_types::{
-    BaseIntermediateSize, LayerIndex, PhysicalSlotIndex, RelativeSlotOffset, TokenId,
+    EmptyLiteralSet, GrammarCartridgeSpec, InklingTmlV0Protocol, KvPrefillDisposition,
+    LegalModeSet, LotlNormalizedWireChunk, NonEmptyLiterals, PayloadGrammarAutomaton,
+    PlannedTrunkStep, QwenChatMlProtocol, SpanCartridge, SpanGrammarSource,
+    UnconstrainedGrammarCartridge, WireModeLabel, WireProtocol,
 };
 
 /// The canonical 6-mode epistemic action vocabulary (`PROBE, READ, ASK, WRITE, RESULT, ABSTAIN`).

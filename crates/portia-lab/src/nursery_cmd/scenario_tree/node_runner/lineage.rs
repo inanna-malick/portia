@@ -244,7 +244,13 @@ pub(super) fn emit_completed_room_replay_spans(
             last.observation = last.observation.clone().with_chat_continuation(true);
         }
     }
-    emit_replay_spans_for_episode(wave_index, user_prompt, disp, &normalized, bank_policy)
+    Ok(emit_replay_spans_for_episode(
+        wave_index,
+        user_prompt,
+        disp,
+        &normalized,
+        bank_policy,
+    )?)
 }
 
 /// Deterministically replay `tree.lineage_to(target_nid)`'s ancestor `0..depth` `reference_steps`
@@ -367,7 +373,6 @@ pub(in crate::nursery_cmd::scenario_tree) fn warm_driver_for_node(
 mod fail_fast_tests {
     use super::super::run_live_worker_node;
     use super::is_unavoidable_worker_fatal_error;
-    use anyhow::Result;
     use portia_core::relay::{BankResolutionPolicy, RelayPhase};
     use portia_core::{
         CartridgeBank, GrammarCartridgeSpec, KvPrefillDisposition, LotlNormalizedWireChunk, Mode,
@@ -391,10 +396,10 @@ mod fail_fast_tests {
         fn provenance(&self) -> RuntimeProvenance {
             RuntimeProvenance::default()
         }
-        fn reset_session(&mut self) -> Result<()> {
+        fn reset_session(&mut self) -> portia_runtime::Result<()> {
             Ok(())
         }
-        fn reset_task_state(&mut self) -> Result<()> {
+        fn reset_task_state(&mut self) -> portia_runtime::Result<()> {
             Ok(())
         }
         fn prefill(
@@ -404,7 +409,7 @@ mod fail_fast_tests {
             _: LotlNormalizedWireChunk,
             _: KvPrefillDisposition,
             _: &CaptureRequest,
-        ) -> Result<PrefillOutcome> {
+        ) -> portia_runtime::Result<PrefillOutcome> {
             Err(WorkerFatalError::RemoteWorkerError {
                 message: "ParserTooComplex: 71881 items".into(),
             }
@@ -417,7 +422,7 @@ mod fail_fast_tests {
             _: RelayPhase,
             _: Option<Vec<u32>>,
             _: Option<GrammarCartridgeSpec>,
-        ) -> Result<SampledTokenOutcome> {
+        ) -> portia_runtime::Result<SampledTokenOutcome> {
             Err(WorkerFatalError::UnexpectedEof(String::new()).into())
         }
         fn consume_token(
@@ -426,7 +431,7 @@ mod fail_fast_tests {
             _: PenOwner,
             _: u32,
             _: &CaptureRequest,
-        ) -> Result<ConsumeTokenOutcome> {
+        ) -> portia_runtime::Result<ConsumeTokenOutcome> {
             Err(WorkerFatalError::UnexpectedEof(String::new()).into())
         }
     }

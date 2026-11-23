@@ -9,7 +9,6 @@ description = "Resumable EpisodeMachine turn-sequence coroutine and dumb-tensor 
 [dependencies]
 portia-core = { path = "../portia-core" }
 portia-compiler = { path = "../portia-compiler" }
-anyhow.workspace = true
 thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true

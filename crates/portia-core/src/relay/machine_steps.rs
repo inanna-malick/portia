@@ -1,6 +1,7 @@
 //! Phase-specific trunk-token transitions (`ModeLabel`, `PlanBody`, `PayloadBody`) and turn
-//! finalization (`into_completed_turn`) for [`super::RelayMachine`].
+//! finalization (`into_completed_turn`) for [`super::RelayMachine<QwenChatMlProtocol>`].
 
+use super::protocol::QwenChatMlProtocol;
 use super::scanners::find_any_close_tag_outside_literals;
 use super::{
     verify_single_pen_schedule, CompletedRelayTurn, PenSpanRecord, RelayMachine, RelayPhase,
@@ -9,19 +10,19 @@ use super::{
 use crate::bpe::{heal_delimiter_crossing, heal_mode_label_buffer, is_valid_mode_label_prefix};
 use crate::{CartridgeBank, CoreProtocolError, PenOwner};
 
-impl RelayMachine {
+impl RelayMachine<QwenChatMlProtocol> {
     pub(super) fn step_router_mode_token(
         &mut self,
         token_id: u32,
         token_piece: &str,
     ) -> Result<PenSpanRecord, CoreProtocolError> {
-        let mut candidate = self.mode_buf.clone();
+        let mut candidate = self.state.mode_buf.clone();
         candidate.push_str(token_piece);
         let orient_bank = self.resolve_bank(CartridgeBank::OrientTrunk);
 
         if let Some(split) = heal_delimiter_crossing(&candidate, "]", POST_MODE_FRAMING)? {
             let mode = heal_mode_label_buffer(&split.head_before_delimiter)?;
-            if let Some(legal) = self.legal_modes.as_ref() {
+            if let Some(legal) = self.state.legal_modes.as_ref() {
                 if !legal.contains(&mode) {
                     return Err(CoreProtocolError::IllegalModeForState {
                         mode,
@@ -29,11 +30,11 @@ impl RelayMachine {
                     });
                 }
             }
-            self.selected_mode = Some(mode);
-            self.mode_buf = split.head_before_delimiter;
+            self.state.selected_mode = Some(mode);
+            self.state.mode_buf = split.head_before_delimiter;
 
             let record = PenSpanRecord {
-                step_index: self.spans.len(),
+                step_index: self.state.spans.len(),
                 phase: RelayPhase::ModeLabel,
                 pen: PenOwner::RouterPen,
                 producer_bank: Some(orient_bank),
@@ -41,11 +42,11 @@ impl RelayMachine {
                 text: token_piece.to_string(),
                 token_ids: vec![token_id],
             };
-            self.full_wire_text.push_str(token_piece);
-            self.spans.push(record.clone());
+            self.state.full_wire_text.push_str(token_piece);
+            self.state.spans.push(record.clone());
 
-            self.pending_harness_prefill = split.remaining_framing_to_prefill;
-            self.phase = if self.pending_harness_prefill.is_empty() {
+            self.state.pending_harness_prefill = split.remaining_framing_to_prefill;
+            self.state.phase = if self.state.pending_harness_prefill.is_empty() {
                 RelayPhase::PlanBody
             } else {
                 RelayPhase::PostModePrefill
@@ -57,9 +58,9 @@ impl RelayMachine {
             return Err(CoreProtocolError::InvalidModeLabel(candidate));
         }
 
-        self.mode_buf = candidate;
+        self.state.mode_buf = candidate;
         let record = PenSpanRecord {
-            step_index: self.spans.len(),
+            step_index: self.state.spans.len(),
             phase: RelayPhase::ModeLabel,
             pen: PenOwner::RouterPen,
             producer_bank: Some(orient_bank),
@@ -67,8 +68,8 @@ impl RelayMachine {
             text: token_piece.to_string(),
             token_ids: vec![token_id],
         };
-        self.full_wire_text.push_str(token_piece);
-        self.spans.push(record.clone());
+        self.state.full_wire_text.push_str(token_piece);
+        self.state.spans.push(record.clone());
         Ok(record)
     }
 
@@ -78,12 +79,13 @@ impl RelayMachine {
         token_piece: &str,
     ) -> Result<PenSpanRecord, CoreProtocolError> {
         let mode = self
+            .state
             .selected_mode
             .expect("selected_mode must be set in PlanBody");
         let bank = self.resolve_bank(CartridgeBank::ModePlan(mode));
         let upcoming_framing = format!("</think>\n{}\n", mode.route_tag().open_tag());
 
-        let mut candidate = self.plan_buf.clone();
+        let mut candidate = self.state.plan_buf.clone();
         candidate.push_str(token_piece);
 
         if let Some(split) = heal_delimiter_crossing(&candidate, "\n", &upcoming_framing)? {
@@ -97,7 +99,7 @@ impl RelayMachine {
                 .strip_prefix(' ')
                 .unwrap_or(&split.head_before_delimiter)
                 .to_string();
-            self.plan_buf = clean_plan;
+            self.state.plan_buf = clean_plan;
             let (wire_piece, recorded_tid) = if split.healed_double_newline {
                 let piece = token_piece
                     .find('\n')
@@ -113,7 +115,7 @@ impl RelayMachine {
             };
 
             let record = PenSpanRecord {
-                step_index: self.spans.len(),
+                step_index: self.state.spans.len(),
                 phase: RelayPhase::PlanBody,
                 pen: PenOwner::PayloadPen,
                 producer_bank: Some(bank),
@@ -121,11 +123,11 @@ impl RelayMachine {
                 text: wire_piece.to_string(),
                 token_ids: vec![recorded_tid],
             };
-            self.full_wire_text.push_str(wire_piece);
-            self.spans.push(record.clone());
+            self.state.full_wire_text.push_str(wire_piece);
+            self.state.spans.push(record.clone());
 
-            self.pending_harness_prefill = split.remaining_framing_to_prefill;
-            self.phase = if self.pending_harness_prefill.is_empty() {
+            self.state.pending_harness_prefill = split.remaining_framing_to_prefill;
+            self.state.phase = if self.state.pending_harness_prefill.is_empty() {
                 RelayPhase::PayloadBody
             } else {
                 RelayPhase::PostPlanPrefill
@@ -133,9 +135,9 @@ impl RelayMachine {
             return Ok(record);
         }
 
-        self.plan_buf = candidate;
+        self.state.plan_buf = candidate;
         let record = PenSpanRecord {
-            step_index: self.spans.len(),
+            step_index: self.state.spans.len(),
             phase: RelayPhase::PlanBody,
             pen: PenOwner::PayloadPen,
             producer_bank: Some(bank),
@@ -143,8 +145,8 @@ impl RelayMachine {
             text: token_piece.to_string(),
             token_ids: vec![token_id],
         };
-        self.full_wire_text.push_str(token_piece);
-        self.spans.push(record.clone());
+        self.state.full_wire_text.push_str(token_piece);
+        self.state.spans.push(record.clone());
         Ok(record)
     }
 
@@ -154,11 +156,12 @@ impl RelayMachine {
         token_piece: &str,
     ) -> Result<PenSpanRecord, CoreProtocolError> {
         let mode = self
+            .state
             .selected_mode
             .expect("selected_mode must be set in PayloadBody");
         let bank = self.resolve_bank(CartridgeBank::ModePayload(mode));
 
-        let mut candidate = self.payload_buf.clone();
+        let mut candidate = self.state.payload_buf.clone();
         candidate.push_str(token_piece);
 
         let mut completed = false;
@@ -185,17 +188,17 @@ impl RelayMachine {
             if !after_tag.is_empty() && token_piece.len() >= after_tag.len() {
                 wire_piece = &token_piece[..token_piece.len() - after_tag.len()];
             }
-            self.payload_buf = body_only;
+            self.state.payload_buf = body_only;
             completed = true;
         } else {
-            self.payload_buf = candidate;
+            self.state.payload_buf = candidate;
         }
 
-        self.full_wire_text.push_str(wire_piece);
+        self.state.full_wire_text.push_str(wire_piece);
         let consumer_bank = if completed { CartridgeBank::Base } else { bank };
 
         let record = PenSpanRecord {
-            step_index: self.spans.len(),
+            step_index: self.state.spans.len(),
             phase: RelayPhase::PayloadBody,
             pen: PenOwner::PayloadPen,
             producer_bank: Some(bank),
@@ -203,11 +206,11 @@ impl RelayMachine {
             text: wire_piece.to_string(),
             token_ids: vec![token_id],
         };
-        self.spans.push(record.clone());
+        self.state.spans.push(record.clone());
 
         if completed {
-            self.pending_harness_prefill = TURN_CLOSE_SUFFIX.to_string();
-            self.phase = RelayPhase::TurnComplete;
+            self.state.pending_harness_prefill = TURN_CLOSE_SUFFIX.to_string();
+            self.state.phase = RelayPhase::TurnComplete;
         }
 
         Ok(record)
@@ -217,25 +220,28 @@ impl RelayMachine {
     pub fn into_completed_turn(
         mut self,
         encode_fn: impl FnOnce(&str) -> Vec<u32>,
-    ) -> Result<CompletedRelayTurn, CoreProtocolError> {
-        if self.phase != RelayPhase::TurnComplete {
+    ) -> Result<CompletedRelayTurn<QwenChatMlProtocol>, CoreProtocolError> {
+        if self.state.phase != RelayPhase::TurnComplete {
             return Err(CoreProtocolError::BoundaryViolation(format!(
                 "cannot finalize turn in incomplete phase {:?}",
-                self.phase
+                self.state.phase
             )));
         }
         let _ = self.flush_harness_prefill(encode_fn)?;
-        verify_single_pen_schedule(&self.spans)?;
-        let mode = self.selected_mode.expect("completed turn must have mode");
-        let action = TypedTurnAction::parse_for_mode(mode, &self.payload_buf)?;
+        verify_single_pen_schedule(&self.state.spans)?;
+        let mode = self
+            .state
+            .selected_mode
+            .expect("completed turn must have mode");
+        let action = TypedTurnAction::parse_for_mode(mode, &self.state.payload_buf)?;
         Ok(CompletedRelayTurn {
             mode,
             route: mode.route_tag(),
-            plan: self.plan_buf,
-            payload: self.payload_buf,
+            plan: self.state.plan_buf,
+            payload: self.state.payload_buf,
             action,
-            full_wire_text: self.full_wire_text,
-            spans: self.spans,
+            full_wire_text: self.state.full_wire_text,
+            spans: self.state.spans,
         })
     }
 }

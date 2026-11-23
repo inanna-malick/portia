@@ -1,4 +1,4 @@
-use anyhow::{bail, Result};
+use super::ResultPayloadError;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -85,9 +85,9 @@ pub fn format_sql_blob_cell(bytes: &[u8]) -> String {
 }
 
 impl TryFrom<Value> for SqlScalar {
-    type Error = anyhow::Error;
+    type Error = ResultPayloadError;
 
-    fn try_from(value: Value) -> Result<Self> {
+    fn try_from(value: Value) -> Result<Self, Self::Error> {
         Ok(match value {
             Value::Null => Self::Null,
             Value::Bool(b) => Self::Bool(b),
@@ -101,7 +101,9 @@ impl TryFrom<Value> for SqlScalar {
                 }
             }
             Value::String(s) => Self::Text(s),
-            Value::Array(_) | Value::Object(_) => bail!("expected a flat JSON scalar"),
+            Value::Array(_) | Value::Object(_) => {
+                return Err(ResultPayloadError::NonScalarJsonValue)
+            }
         })
     }
 }

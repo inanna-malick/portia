@@ -2,9 +2,9 @@
 //! [`crate::stdio_client::WorkerTransport`].
 
 use super::cycle::SessionRunError;
+use crate::error::{Result, RuntimeError};
 use crate::stdio_client::{CaptureRequest, CapturedLayerState, WorkerTransport};
 use crate::wire::EpisodeWireSpan;
-use anyhow::Result;
 use portia_compiler::wire_layer::LayerMap;
 use portia_core::relay::{CompletedRelayTurn, RelayMachine, RelayPhase, RelayStreamEvent};
 use portia_core::{
@@ -48,7 +48,7 @@ where
             let selected_mode = relay.selected_mode();
             let requested_bank = relay.active_requested_cartridge_bank();
             let bank = relay.active_cartridge_bank();
-            let mut err_slot: Option<anyhow::Error> = None;
+            let mut err_slot: Option<RuntimeError> = None;
             let mut captured = LayerMap::new();
             let maybe_span = relay.flush_harness_prefill(|text| {
                 partial_text.push_str(text);
@@ -140,7 +140,7 @@ where
 
     let selected_mode = relay.selected_mode();
     let close_bank = relay.active_cartridge_bank();
-    let mut close_err: Option<anyhow::Error> = None;
+    let mut close_err: Option<RuntimeError> = None;
     let mut close_capture = LayerMap::new();
     let completed = relay.into_completed_turn(|text| {
         let chunk = LotlNormalizedWireChunk::normalize(text, selected_mode);

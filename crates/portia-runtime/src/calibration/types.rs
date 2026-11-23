@@ -1,9 +1,9 @@
 //! Calibration capture boundary tags (`CaptureBoundary`), ChatML alternation invariants,
 //! canonical `OrientTrunk` mode-header tokens, and structural payload boundary classification.
 
+use crate::error::{CalibrationError, Result};
 use crate::stdio_client::CapturedLayerState;
 use crate::wire::{EpisodeWireSpan, ObservationWireChunk};
-use anyhow::{bail, Result};
 use portia_compiler::wire_layer::LayerMap;
 use portia_core::bpe::{
     TOKEN_CLOSE_BRACKET, TOKEN_CONT_AIN, TOKEN_CONT_BE, TOKEN_CONT_K, TOKEN_CONT_ST,
@@ -106,22 +106,22 @@ impl CalibrationHistoryEntry {
 /// and ends on a `user`-role entry (`UserPrompt` or `ToolObs`) right before the captured assistant turn.
 pub fn validate_calibration_history(history: &[CalibrationHistoryEntry]) -> Result<()> {
     let Some(first) = history.first() else {
-        bail!("calibration history must not be empty");
+        return Err(CalibrationError::EmptyHistory.into());
     };
     if !matches!(first, CalibrationHistoryEntry::UserPrompt(_)) {
-        bail!("calibration history must open with `CalibrationHistoryEntry::UserPrompt`");
+        return Err(CalibrationError::MustOpenWithUserPrompt.into());
     }
     let mut prev_user = false;
     for (idx, entry) in history.iter().enumerate() {
         let is_user = entry.is_user_role();
         if idx > 0 && is_user == prev_user {
             let role = if is_user { "user" } else { "assistant" };
-            bail!("calibration history has consecutive {role} entries at index {idx}");
+            return Err(CalibrationError::ConsecutiveRoleEntries { role, index: idx }.into());
         }
         prev_user = is_user;
     }
     if !prev_user {
-        bail!("calibration history before assistant turn must end on `UserPrompt` or `ToolObs`");
+        return Err(CalibrationError::MustEndOnUserRole.into());
     }
     Ok(())
 }
@@ -132,36 +132,60 @@ pub fn validate_alternating_chatml_roles(prefix_wire: &str) -> Result<()> {
     const OPEN_TAG: &str = "<|im_start|>";
     const CLOSE_TAG: &str = "<|im_end|>\n";
     if prefix_wire.is_empty() {
-        bail!("calibration wire prefix must not be empty");
+        return Err(CalibrationError::InvalidChatMlPrefix(
+            "calibration wire prefix must not be empty".to_string(),
+        )
+        .into());
     }
     let mut rest = prefix_wire;
     let mut prev_role: Option<&str> = None;
     let mut block_idx = 0usize;
     while !rest.is_empty() {
         let Some(after_open) = rest.strip_prefix(OPEN_TAG) else {
-            bail!("calibration wire block {block_idx} does not open with {OPEN_TAG:?}");
+            return Err(CalibrationError::InvalidChatMlPrefix(format!(
+                "calibration wire block {block_idx} does not open with {OPEN_TAG:?}"
+            ))
+            .into());
         };
         let Some((role, after_role)) = after_open.split_once('\n') else {
-            bail!("calibration wire block {block_idx} missing newline after role header");
+            return Err(CalibrationError::InvalidChatMlPrefix(format!(
+                "calibration wire block {block_idx} missing newline after role header"
+            ))
+            .into());
         };
         if !matches!(role, "user" | "assistant") {
-            bail!("calibration wire block {block_idx} has unexpected ChatML role {role:?}");
+            return Err(CalibrationError::InvalidChatMlPrefix(format!(
+                "calibration wire block {block_idx} has unexpected ChatML role {role:?}"
+            ))
+            .into());
         }
         if block_idx == 0 && role != "user" {
-            bail!("calibration wire must open with a `user` block, got {role:?}");
+            return Err(CalibrationError::InvalidChatMlPrefix(format!(
+                "calibration wire must open with a `user` block, got {role:?}"
+            ))
+            .into());
         }
         if prev_role == Some(role) {
-            bail!("calibration wire has consecutive {role:?} ChatML blocks at block {block_idx}");
+            return Err(CalibrationError::InvalidChatMlPrefix(format!(
+                "calibration wire has consecutive {role:?} ChatML blocks at block {block_idx}"
+            ))
+            .into());
         }
         let Some((_, tail)) = after_role.split_once(CLOSE_TAG) else {
-            bail!("calibration wire block {block_idx} ({role}) missing closing {CLOSE_TAG:?}");
+            return Err(CalibrationError::InvalidChatMlPrefix(format!(
+                "calibration wire block {block_idx} ({role}) missing closing {CLOSE_TAG:?}"
+            ))
+            .into());
         };
         prev_role = Some(role);
         rest = tail;
         block_idx += 1;
     }
     if prev_role != Some("user") {
-        bail!("calibration wire prefix before assistant turn must end on a `user` block");
+        return Err(CalibrationError::InvalidChatMlPrefix(
+            "calibration wire prefix before assistant turn must end on a `user` block".to_string(),
+        )
+        .into());
     }
     Ok(())
 }

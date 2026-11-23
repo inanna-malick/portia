@@ -1,7 +1,7 @@
 //! Cartridge selection (`CartridgeSelection`), runtime mount state (`MountedCartridgeState`),
 //! manifest validation, and worker handshake provenance (`RuntimeProvenance`).
 
-use anyhow::{bail, Context, Result};
+use crate::error::{Result, WorkerLaunchError};
 pub use portia_compiler::model_identity::{
     is_unpatched_base_cartridge_sentinel, RuntimeProvenance,
 };
@@ -103,18 +103,28 @@ pub fn validate_explicit_cartridge_path(cartridge: &Path) -> Result<()> {
         return Ok(());
     }
     if !cartridge.exists() {
-        bail!("Explicit cartridge file not found: {:?}", cartridge);
+        return Err(WorkerLaunchError::CartridgeNotFound {
+            path: cartridge.to_path_buf(),
+        }
+        .into());
     }
     if !cartridge.is_file() {
-        bail!("Explicit cartridge path is not a regular file: {:?}", cartridge);
+        return Err(WorkerLaunchError::CartridgeNotRegularFile {
+            path: cartridge.to_path_buf(),
+        }
+        .into());
     }
-    let raw = std::fs::read_to_string(cartridge)
-        .with_context(|| format!("Failed to read explicit cartridge file {:?}", cartridge))?;
-    WireCartridgeManifestJson::from_json_str(&raw).with_context(|| {
-        format!(
-            "Explicit cartridge file {:?} failed WireCartridgeManifestJson schema validation",
-            cartridge
-        )
+    let raw = std::fs::read_to_string(cartridge).map_err(|source| {
+        WorkerLaunchError::CartridgeReadFailed {
+            path: cartridge.to_path_buf(),
+            source,
+        }
+    })?;
+    WireCartridgeManifestJson::from_json_str(&raw).map_err(|err| {
+        WorkerLaunchError::InvalidCartridgeManifest {
+            path: cartridge.to_path_buf(),
+            detail: err.to_string(),
+        }
     })?;
     Ok(())
 }

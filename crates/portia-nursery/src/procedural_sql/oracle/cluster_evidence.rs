@@ -211,7 +211,7 @@ impl CandidateCluster {
         let rows = visible_rows
             .iter()
             .map(|r| r.iter().cloned().map(SqlScalar::try_from).collect())
-            .collect::<anyhow::Result<Vec<_>>>()?;
+            .collect::<std::result::Result<Vec<_>, _>>()?;
         self.observe_scalars(world, db, sql, &rows)
     }
 

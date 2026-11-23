@@ -2,6 +2,7 @@ use super::*;
 use crate::bpe::{TOKEN_CLOSE_BRACKET, TOKEN_DOUBLE_NEWLINE, TOKEN_SPACE_READ};
 use crate::{CartridgeBank, Mode, PenOwner, RouteTag};
 
+mod plan_lark;
 mod proptests;
 mod scanners_and_wire;
 mod schedule_and_bounds;

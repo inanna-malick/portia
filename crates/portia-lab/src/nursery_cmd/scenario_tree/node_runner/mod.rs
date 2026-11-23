@@ -67,6 +67,7 @@ pub(in crate::nursery_cmd) fn run_live_worker_node(
                 KvPrefillDisposition::ResetSessionKv,
             )
         }) {
+            let err = anyhow::Error::from(err);
             if is_unavoidable_worker_fatal_error(&err) {
                 return Err(err);
             }
@@ -127,6 +128,7 @@ pub(in crate::nursery_cmd) fn run_live_worker_node(
         }) {
             Ok(y) => y,
             Err(err) => {
+                let err = anyhow::Error::from(err);
                 if is_unavoidable_worker_fatal_error(&err) {
                     return Err(err);
                 }
@@ -153,6 +155,7 @@ pub(in crate::nursery_cmd) fn run_live_worker_node(
                         &sql,
                     )?;
                     if let Err(err) = machine.resume_ask_reply(driver, worker, &reply) {
+                        let err = anyhow::Error::from(err);
                         if is_unavoidable_worker_fatal_error(&err) {
                             return Err(err);
                         }
@@ -163,6 +166,7 @@ pub(in crate::nursery_cmd) fn run_live_worker_node(
                 AskWidgetKind::ConversationalClarify => {
                     if let Some(reply) = clarification.reply(node).resume() {
                         if let Err(err) = machine.resume_ask_reply(driver, worker, &reply) {
+                            let err = anyhow::Error::from(err);
                             if is_unavoidable_worker_fatal_error(&err) {
                                 return Err(err);
                             }

@@ -140,6 +140,7 @@ fn describe_mount_trigger(
             mode.as_str(),
             scale.format_payload_slots()
         ),
+        (_, CartridgeBank::RoleStance(role)) => format!("Mounted {}", role.wire_key()),
         (_, CartridgeBank::ExoPlan(ch)) => format!("Mounted ExoPlan({})", ch.as_str()),
         (_, CartridgeBank::ExoPayload(ch)) => format!("Mounted ExoPayload({})", ch.as_str()),
         (_, CartridgeBank::PrefillSegment(seg)) => format!("Mounted {}", seg.wire_key()),
@@ -174,6 +175,7 @@ fn describe_epoch_summary(spans: &[&RecordedContextSpan], bank: CartridgeBank) -
         CartridgeBank::PrefillSegment(seg) => {
             format!("{} ASID prefill stamp active", seg.wire_key())
         }
+        CartridgeBank::RoleStance(role) => format!("{} posture active", role.wire_key()),
         CartridgeBank::ExoPlan(ch) => format!("ExoPlan({}) active", ch.as_str()),
         CartridgeBank::ExoPayload(ch) => format!("ExoPayload({}) active", ch.as_str()),
         CartridgeBank::ModePayload(mode) => {

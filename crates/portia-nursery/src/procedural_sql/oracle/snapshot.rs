@@ -96,7 +96,10 @@ fn wire_row_cells(row: &[serde_json::Value]) -> Vec<serde_json::Value> {
 }
 
 fn wire_row_scalars(cells: Vec<serde_json::Value>) -> Result<Vec<SqlScalar>> {
-    cells.into_iter().map(SqlScalar::try_from).collect()
+    Ok(cells
+        .into_iter()
+        .map(SqlScalar::try_from)
+        .collect::<std::result::Result<Vec<_>, _>>()?)
 }
 
 pub(super) fn wire_relation(result: portia_sql::ReadonlyQueryOutcome) -> Result<TypedRelation> {

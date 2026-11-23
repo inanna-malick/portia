@@ -3,19 +3,24 @@
 
 use crate::env::{AskWidgetKind, EpisodeObservation};
 use crate::stdio_client::RuntimeProvenance;
+use portia_core::relay::protocol::{QwenChatMlProtocol, WireProtocol};
 use portia_core::relay::TypedTurnAction;
-use portia_core::{Mode, RouteTag, WriteConfirmState};
+use portia_core::{Mode, WriteConfirmState};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// Strongly-typed single-turn execution record parameterized over domain observation `Obs`.
+/// Strongly-typed single-turn execution record parameterized over domain observation `Obs` and `P: WireProtocol`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionEvent<Obs> {
-    pub mode: Mode,
-    pub route: RouteTag,
+#[serde(bound(
+    serialize = "Obs: Serialize, P::ModeId: Serialize, P::Route: Serialize, P::Action: Serialize",
+    deserialize = "Obs: Deserialize<'de>, P::ModeId: serde::de::DeserializeOwned, P::Route: serde::de::DeserializeOwned, P::Action: serde::de::DeserializeOwned"
+))]
+pub struct SessionEvent<Obs, P: WireProtocol = QwenChatMlProtocol> {
+    pub mode: P::ModeId,
+    pub route: P::Route,
     pub plan: String,
     pub payload: String,
-    pub action: TypedTurnAction,
+    pub action: P::Action,
     pub observation: Obs,
     #[serde(
         default,
@@ -166,10 +171,20 @@ impl TurnCycleDetector {
 }
 
 /// Attach a downcast [`SessionRunError`] onto `receipt.termination_reason` when present.
-pub fn attach_session_error(receipt: &mut SessionSummaryReceipt, error: Option<&anyhow::Error>) {
-    receipt.termination_reason = error
-        .and_then(|e| e.downcast_ref::<SessionRunError>())
-        .cloned();
+pub fn attach_session_error<E>(receipt: &mut SessionSummaryReceipt, error: Option<&E>)
+where
+    E: AsRef<dyn std::error::Error + 'static> + ?Sized,
+{
+    receipt.termination_reason = error.and_then(|err| {
+        let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err.as_ref());
+        while let Some(e) = cur {
+            if let Some(run_err) = e.downcast_ref::<SessionRunError>() {
+                return Some(run_err.clone());
+            }
+            cur = e.source();
+        }
+        None
+    });
 }
 
 /// Compute a [`SessionSummaryReceipt`] directly from a typed [`SessionEvent`] slice.

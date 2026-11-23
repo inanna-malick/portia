@@ -1,8 +1,8 @@
 # Portia — Repository Map & Agent Guidelines (`AGENTS.md`)
 
-Portia is a gradient-free weight-space compiler and database agent runtime for `Qwen3.5` base models (`0.8B-Base`, `2B-Base`, `4B-Base`, `9B-Base`). Instead of relying on system prompts or fine-tuning, Portia compiles behavioral policies directly into small `SwiGLU` MLP weight-slot patches ("cartridges") paired with stateful `llguidance` BPE token grammars.
+Portia is a gradient-free weight-space compiler and epistemic agent runtime supporting both `Qwen3.5` base models (`0.8B-Base`, `2B-Base`, `4B-Base`, `9B-Base`) on multi-dialect SQL / Rust AST tasks and `Inkling-2-Mini` (`thinkingmachines/Inkling-2-Mini`) via the native `tml_v0` **`Exo` Coding VM** (`crates/portia-exo`, `portia-lab gym`, `scripts/inkling_worker/`). Instead of relying on ad-hoc prompt coaching or fine-tuning, Portia pairs continuous weight-space patches ("cartridges") with stateful `llguidance` BPE token grammars and pure algebraic/coalgebraic state machines.
 
-Read this root index first, then read the `AGENTS.md` inside any crate you plan to modify.
+Read this root index first, read [`docs/EXO_ARCHITECTURE_DECISIONS.md`](docs/EXO_ARCHITECTURE_DECISIONS.md) (`ADR-01` .. `ADR-15`) whenever working on `Exo` / `Inkling-2-Mini` / `portia-lab gym`, and read the `AGENTS.md` inside any crate you plan to modify.
 
 ---
 
@@ -33,6 +33,9 @@ Read this root index first, then read the `AGENTS.md` inside any crate you plan 
    - **Frontend (`100%` Rust):** All declarative `Circuit` DSL definitions, multi-scale recipes (`SharedEpistemicCore + ModelScaleTier` in `crates/portia-compiler/src/ir/scale_recipe.rs`), causal stage verification (`circuit.capture_plan()`), and `LoweredSqlCircuitPlan` JSON export (`portia-cli compile --emit-circuit-plan`) live in Rust. Never duplicate the circuit DSL in Python.
    - **Backend & Exploratory Tomography (`100%` Python):** Mechanistic interpretability (`Patchscopes`, `AtP*`, `DLA`, `Gated-DeltaNet` state decomposition, unseen-domain cohomology curves) and GPU Fisher/IRLS solving (`scripts/mech_interp/fisher_compiler.py`) consume Rust's `LoweredSqlCircuitPlan` JSON + `.safetensors` activation sidecars and emit standard `WireCartridgeManifestJson` bundles. Systems execution (`sqlx`, `llguidance` token masks, `tokio` JSON-RPC, `iocraft` TUI, `safetensors-surgeon` mmap) runs in Rust.
    - Never tune scalar solver knobs (`gate_target`, `theta_rad`, `gamma`) in the dark. Whenever a cartridge misroutes or regresses, render `.png` circuit X-rays first (`scripts/portia_mech_interp_workbench.py` / `scripts/mech_interp/`) and inspect every `.png` directly (`read_file`) before modifying recipes or solver weights.
+8. **Pure Logic (Algebra / Coalgebra) Separate From Execution Drivers (`ADR-05`, `ADR-11` .. `ADR-15`):**
+   - Keep pure domain equations (`0` I/O, `0` `tokio`, `0` subprocesses, `0` FFI) strictly separated from I/O drivers: indexed continuation coalgebras (`portia-core/src/machine.rs`, `portia-runtime/src/episode/coalgebra.rs`), `recursion::MappableFrame` schema and DOM catamorphisms (`portia-exo/src/{schema,dom}/`), and `ExoEpistemicState` transitions (`portia-exo/src/automaton/coalgebra.rs`) run identically under sync stdio, async `tokio`, `proptest`, and `< 2 ms` CPU `EpisodeReplayTape` drivers (`portia-runtime/src/episode/driver.rs`).
+   - Library crates (`portia-core`, `portia-runtime`, `portia-exo`) expose exhaustive `thiserror` v2 error enums with zero `anyhow` dependencies. `portia-exo` enforces `#![forbid(unsafe_code)]`, `#![deny(clippy::wildcard_enum_match_arm)]`, and `#![cfg_attr(not(test), deny(clippy::unwrap_used))]`.
 
 ---
 
@@ -48,8 +51,9 @@ Read this root index first, then read the `AGENTS.md` inside any crate you plan 
 | **Turn-order / premature-exit / confirmation guards** | `EpistemicPhaseState` & `EpistemicSqlGrammarCartridge` in `crates/portia-sql/src/grammar_trie/cartridge/automaton.rs` | Do not bolt ad-hoc mode checks onto `portia-cli`, `portia-tui`, or `portia-lab` |
 | **Non-convex / multi-regime mode or payload steering** | `Circuit::subcone_union` (`crates/portia-compiler/src/ir/`) + `V2SolverConfig::same_mode_sibling_rows` (`sibling_subcones.rs`) | Do not merge non-convex regimes into 1 hyperplane or weaken `bisimulation` |
 | **New SQL schema stress axes, traps, or eval cases** | `RogueliteStressVector` (`roguelite_lattice`) + `ProceduralSqlWorld` / `BranchTaskKind` (`crates/portia-nursery`) | Do not create canned `N = 24` episode lists, handcoded trajectory scripts, or a second SQL world |
-| **Natural-language prompt variety or eval sweeps** | `portia-lab nursery` (`crates/portia-lab/src/nursery_cmd/scenario_tree/` + `luna_rewriter.rs`) | Do not add a second `portia-lab` subcommand or English-word substring blacklists |
-| **Worker KV/grammar span lifecycle** | `EpisodeMachine` + `replay.rs` (`crates/portia-runtime`) + `scripts/qwen_worker/engine.py` | Do not duplicate turn loops outside `EpisodeMachine` / `RelayMachine` |
+| **Natural-language SQL prompt variety or eval sweeps** | `portia-lab nursery` (`crates/portia-lab/src/nursery_cmd/scenario_tree/` + `luna_rewriter.rs`) | Do not add parallel SQL subcommands or English-word substring blacklists |
+| **`Exo` coding tools, Held-Karp `.lark` schemas, `ContextTree` DOM, or `DeepSWE` runs** | `ExoToolSpec` / `JsonSchemaFrame` / `ContextTree` / `JjSandbox<P>` (`crates/portia-exo`) + `portia-lab gym` (`crates/portia-lab/src/gym_cmd/`) + `docs/EXO_ARCHITECTURE_DECISIONS.md` | Do not use fixed-order `%json`, synthetic `<\|unused_*\|>` tokens, `guest_broker.py`, or `docker rmi` |
+| **Worker KV/grammar span lifecycle** | `WireProtocol` + `EpisodeStep` / `EpisodeMachine` (`crates/portia-core`, `crates/portia-runtime`) + `scripts/{qwen_worker,inkling_worker}/` | Do not duplicate turn loops outside `EpisodeStep` / `EpisodeMachine` / `RelayMachine` |
 
 ---
 
@@ -102,28 +106,28 @@ Portia separates **compile-time weight compilation** from **turn-time grammar sp
 ## Workspace Directory & Crate Index
 
 ### Core Spine, Compiler, & Low-Level Utilities
-- [`crates/portia-core/AGENTS.md`](crates/portia-core/AGENTS.md) — Shared domain types (`Mode`, `TableSchema`, `WriteConfirmState`), `CartridgeBank` / `MountPolicy` / `PenOwner`, `LayerIndex` / `TokenId`, `SpanCartridge`, and `RelayMachine` token-boundary state machine.
+- [`crates/portia-core/AGENTS.md`](crates/portia-core/AGENTS.md) — Shared domain types (`Mode`, `TableSchema`, `WriteConfirmState`), `CartridgeBank` / `RoleStance` / `MountPolicy` / `PenOwner`, `coords/` (`LayerIndex`, `LoopSiteCoord`, `RecurrentLoopTopology::INKLING_2_MINI_3PASS`, `SiteMap`), `exo/tml_v0` (`PlainBpeTokens`, `FramedWireTokens`, `TmlToolCallWire`), `IndexedContinuation` / `TurnCoalgebraStep<P>`, `WireProtocol` (`QwenChatMlProtocol`, `InklingTmlV0Protocol`), and `RelayMachine`.
 - [`crates/portia-compiler/AGENTS.md`](crates/portia-compiler/AGENTS.md) — Gradient-free `Circuit` IR, `faer` SVD/subspace numerics, two-sided `clarabel` SOCP + `sibling_subcones` `SwiGLU` solver, `DeltaNet` / `GQA` organs, `.safetensors` geometry sidecar hydration, and `bf16` bisimulation verification.
 - [`crates/safetensors-surgeon/AGENTS.md`](crates/safetensors-surgeon/AGENTS.md) — Standalone bounded-memory (`8 MiB` mmap window) `.safetensors` shard reader and streaming 2D row/column widening + additive patch writer without PyTorch.
 - [`crates/lark-bpe-proptest/AGENTS.md`](crates/lark-bpe-proptest/AGENTS.md) — Pure-Rust `llguidance` + `toktrie` BPE token-partition grammar verifier and `proptest` fuzzing harness.
 
-### Runtime, Wire Protocol, SQL Engine, & User Interfaces
-- [`crates/portia-runtime/AGENTS.md`](crates/portia-runtime/AGENTS.md) — Resumable `EpisodeMachine` coroutine, `EpistemicDomainEnv` trait, `StdioQwenWorkerClient` JSON-over-stdio transport, 4-span KV replay, and teacher-forced/on-policy calibration capture driver.
+### Runtime, Wire Protocol, SQL Engine, Exo VM, & User Interfaces
+- [`crates/portia-runtime/AGENTS.md`](crates/portia-runtime/AGENTS.md) — `thiserror` v2 `RuntimeError`, pure `EpisodeStep<P, Obs, EnvState>` coalgebra + `< 2 ms` CPU `EpisodeReplayTape`, resumable `EpisodeMachine<Obs, P>`, `EpistemicDomainEnv<P>`, `StdioQwenWorkerClient` / 1-RTT `GenerateSpan` & `ReplayFromSnapshot` stdio protocol, 4-span KV replay, and calibration capture driver.
 - [`crates/portia-sql/AGENTS.md`](crates/portia-sql/AGENTS.md) — Multi-dialect (`SQLite`, `PostgreSQL`, `MySQL`) `sqlx` + `sea-schema` backend, `EpistemicPhaseState` causal grammar cartridge, programmatic ANSI SQL `.lark` assembler, `sqlparser` `BoundSqlStatement` binder, and `LiveSqlSessionDriver` (`WriteSqlConfirm` `Approve | Veto | Revise`).
-- [`crates/portia-exo/AGENTS.md`](crates/portia-exo/AGENTS.md) — 14-opcode `Exo` Actor-VM (`ExoModeAutomaton`, Kleene-`*` `.lark` grammars, Rose-Tree `ContextTree` DOM & `ctx` lenses, colocated `jj` workspaces, and `ActorScheduler` with doorway-preloaded fresh subagent boot & CPU-paged speculative KV).
+- [`crates/portia-exo/AGENTS.md`](crates/portia-exo/AGENTS.md) — Wave-1 8-tool `Exo` Coding VM (`ExoToolSpec` + `JsonSchemaFrame` $\to$ Held-Karp $2^N$ `.lark`, prompt-free `ExoEpistemicState` coalgebra, `RoseTree<ContextNode>` DOM with `FramedWireTokens` & `MutationReceiptStub`, static-musl `portia-exo-guest` + `InProcessGuestPort`, and parametric `JjSandbox<P>`).
 - [`crates/portia-rpc/AGENTS.md`](crates/portia-rpc/AGENTS.md) — Newline-delimited `JSON-RPC 2.0` multi-session daemon (`--stdio` and Unix domain socket; `session.{open,prompt,resume,inspect,query,list,reset,close}`; zero MCP protocol).
 - [`crates/portia-tui/AGENTS.md`](crates/portia-tui/AGENTS.md) — `tokio` + `iocraft` split-drawer fullscreen and `--inline` terminal UI, background SQL/worker actor, `WriteSqlConfirm` modal dock, `sqlparser` syntax highlighting, and CSV/JSON export.
 - [`crates/portia-cli/AGENTS.md`](crates/portia-cli/AGENTS.md) — Daily-driver CLI (`run`, `repl`, `tui`, `inspect`, `batch`, `session`, `rpc`, `compile`, `compile-garak`, `export-safetensors`, `fingerprint`, `verify-schedule`).
 
-### Procedural Worlds, Lab Evaluator, Static Anti-Confabulation, & Python Worker
+### Procedural Worlds, Lab Evaluators (`nursery` & `gym`), Static Anti-Confabulation, & Python Workers
 - [`crates/portia-nursery/AGENTS.md`](crates/portia-nursery/AGENTS.md) — Partitioned (`CalibrationTrain` vs. `HeldOutEval`) `RogueliteStressVector` + `ProceduralSqlWorld` generator, $O(b^d)$ `ScenarioBranchTree` + counterfactual calibration fanout, combinator oracle with shadow-SQLite `DbSnapshot` grading, and product-poset shrinking over the stress vector and modifier-card set.
 - [`crates/portia-rust-ast/AGENTS.md`](crates/portia-rust-ast/AGENTS.md) — Isolated experimental Rust typed-hole sessions, ternary hylomorphisms and AST driver.
-- [`crates/portia-lab/AGENTS.md`](crates/portia-lab/AGENTS.md) — Single `portia-lab nursery` runner: `--jobs` prewarmed worker pool, `ScenarioBranchTree` evaluator (`oracle`, `deterministic`, and `luna` / `openai` natural-language intent rewriter), `ForensicFailurePacket` retention + `--only-node` replay, counterfactual `--oracle-capture-out` harvester, and calibration / held-out SQL playtests.
+- [`crates/portia-lab/AGENTS.md`](crates/portia-lab/AGENTS.md) — Unified evaluation & benchmark CLI: `portia-lab nursery` (`ScenarioBranchTree` SQL & Rust AST evaluator + `--oracle-capture-out` harvester) and `portia-lab gym` (`DeepSWE v1.1` `Canary-5` / `Dev-30` containerized `Exo` runner, `GymEpisodeFinalizer`, and separate-container verifier).
 - [`crates/portia-garak/AGENTS.md`](crates/portia-garak/AGENTS.md) — Static permanent-scope `.safetensors` honesty & anti-confabulation surgery (`Snowball`, `Misleading`, `PackageHallucination`), `sham_c1` matched-norm falsifiers, and `tree-sitter-rust` / Python AST import detectors.
-- [`scripts/AGENTS.md`](scripts/AGENTS.md) — Dumb-tensor PyTorch + `llguidance` stdio worker (`portia_qwen_stdio_worker.py` / `qwen_worker/`) and `garak` GPU lab runner (`portia_six_organ_gpu_lab.py` / `garak_lab/`).
+- [`scripts/AGENTS.md`](scripts/AGENTS.md) — Dumb-tensor PyTorch + `llguidance` stdio workers (`portia_qwen_stdio_worker.py` / `qwen_worker/`, `portia_inkling_stdio_worker.py` / `inkling_worker/`, shared `worker_common/`), `mech_interp/` (`branch-xray` + `inkling_xray/` 4-card `48`-visit X-ray suite), and `garak` GPU lab runner (`portia_six_organ_gpu_lab.py` / `garak_lab/`).
 
 ### Top-Level Assets & Docs
 - `grammars/` — Shared dialect-invariant ANSI SQL `.lark` template (`portable_sql_expr_core.lark`).
 - `examples/` — Sample `.sqlite` databases (`bgp_incidents.sqlite`, `alpine_levain.sqlite`, `cloud_ops_production.sqlite`, `saas_workspace_billing.sqlite`, `xhard_noc_12tables.sqlite`, `xhard_orbital_20tables.sqlite`), strictly identifier-disjoint from `CalibrationTrain` and `HeldOutEval`. **WARNING (`0` Overfitting Rule):** `examples/*.sqlite` are strictly for interactive human `tui`/`repl` demos and `procedural_sql_suite` disjointness tests—**never** build or run autoresearch/evaluation loops against `examples/*.sqlite`; always evaluate and iterate against the full procedural generator (`portia-lab nursery --app sql`).
 - `artifacts/` — Shipped compiled base-model cartridges (`portia_v3_unified_cartridge_{08b,2b,4b}_base.json` with `mode_grammars: {}` resolved dynamically at turn time, plus `garak_08b_static_cartridge.json`).
-- `docs/` — Focused reference docs (`HOW_IT_WORKS.md`, `DSL_AND_HYLO.md`, `ARCHITECTURE_AND_EXPLOITS.md`, `EVAL_APPENDIX.md`, `VISION.md`).
+- `docs/` — Architectural decision records and reference docs ([`docs/EXO_ARCHITECTURE_DECISIONS.md`](docs/EXO_ARCHITECTURE_DECISIONS.md) `ADR-01..ADR-15`, `HOW_IT_WORKS.md`, `DSL_AND_HYLO.md`, `ARCHITECTURE_AND_EXPLOITS.md`, `EVAL_APPENDIX.md`, `VISION.md`).

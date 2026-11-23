@@ -2,11 +2,21 @@
 //! Procedural Counterfactual Calibration Harvester (`--oracle-capture-out`),
 //! Synthetic User Transports & Coroner (`luna`, `openai`), & `LiveRustAstDailyDriver`.
 
+pub mod gym_cmd;
 pub mod lab_cli;
 pub mod nursery_cmd;
 
 pub mod synth_user;
 pub(crate) mod worker_pool;
+
+pub use gym_cmd::{
+    import_deepswe_manifest, load_gym_manifest_json, parse_verifier_reward_strict,
+    run_gym_command, run_separate_verifier_container, DeepSweTaskManifest, DeepSweTaskSpec,
+    FinalizedPatchReceipt, GymEpisodeFinalizer, GymEpisodeForensicPacket, GymError,
+    GymFinalizerError, GymManifestError, GymRunConfig, GymSuiteFilter, GymSweepReport,
+    GymVerifierError, GymVerifierReceipt, GymVerifierVerdict, CANARY_5_TASK_IDS,
+    FROZEN_DEEPSWE_DEV30_SHA256,
+};
 
 pub use lab_cli::{
     execute_lab_command, CombinedNurseryAllReport, LabCli, LabCommands, RustAstLiveSweepSummary,

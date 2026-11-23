@@ -14,13 +14,12 @@
 
 mod machine;
 mod machine_steps;
+pub mod protocol;
 mod scanners;
 mod types;
 mod typestate;
 mod wire_spec;
 
-#[cfg(test)]
-mod plan_lark_tests;
 #[cfg(test)]
 mod tests;
 
@@ -55,6 +54,11 @@ pub fn format_assistant_turn_payload_framing(
 }
 
 pub use machine::RelayMachine;
+pub use protocol::{
+    verify_protocol_pen_schedule, CompletedQwenRelayTurn, InklingSpanTurnOutput,
+    InklingTmlV0Protocol, InklingTurnAction, InklingTurnSpec, QwenChatMlProtocol,
+    RelayDispatchStyle, WireProtocol,
+};
 pub use scanners::{
     has_completed_close_tag_outside_literals, json_has_unclosed_string, normalize_lotl_wire_chunk,
     sql_has_unclosed_quote, validate_terminal_prose_wire_safety,

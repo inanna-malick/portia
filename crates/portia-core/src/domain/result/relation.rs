@@ -1,5 +1,4 @@
-use super::{validate_row_keys, ResultRowObject, SqlScalar};
-use anyhow::Result;
+use super::{validate_row_keys, ResultPayloadError, ResultRowObject, SqlScalar};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 
@@ -16,8 +15,8 @@ pub struct ProjectionMatch {
 }
 
 impl TryFrom<&[ResultRowObject]> for TypedRelation {
-    type Error = anyhow::Error;
-    fn try_from(rows: &[ResultRowObject]) -> Result<Self> {
+    type Error = ResultPayloadError;
+    fn try_from(rows: &[ResultRowObject]) -> Result<Self, Self::Error> {
         validate_row_keys(rows)?;
         let Some(first) = rows.first() else {
             return Ok(Self::default());

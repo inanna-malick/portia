@@ -1,0 +1,66 @@
+//! Typed `thiserror` v2 hierarchy for `portia-lab gym` (`ADR-04`).
+
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum GymManifestError {
+    #[error("manifest I/O error at {path}: {source}")]
+    Io {
+        path: String,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("manifest JSON/TOML parse error at {path}: {detail}")]
+    Parse { path: String, detail: String },
+    #[error("DeepSWE Dev-30 split SHA-256 mismatch: expected {expected}, got {actual}")]
+    Dev30SplitDigestMismatch { expected: String, actual: String },
+    #[error("task {task_id:?} violates workspace/network contract: {detail}")]
+    InvalidTaskContract { task_id: String, detail: String },
+    #[error("suite filter {filter:?} matched zero tasks")]
+    EmptySuiteSelection { filter: String },
+}
+
+#[derive(Debug, Error)]
+pub enum GymFinalizerError {
+    #[error("failed to export model.patch from container {container_id}: {detail}")]
+    PatchExportFailed {
+        container_id: String,
+        detail: String,
+    },
+    #[error("container cleanup `docker rm -f -v {container_id}` failed: {detail}")]
+    ContainerCleanupFailed {
+        container_id: String,
+        detail: String,
+    },
+}
+
+#[derive(Debug, Error)]
+pub enum GymVerifierError {
+    #[error("verifier container launch or execution failed for {task_id}: {detail}")]
+    ContainerExec { task_id: String, detail: String },
+    #[error("verifier produced crash sentinel (`reward = -1`) for {task_id}: {stderr_preview}")]
+    CrashSentinel {
+        task_id: String,
+        stderr_preview: String,
+    },
+    #[error("missing or malformed reward artifact (`reward.json` / `reward.txt`) for {task_id}: {detail}")]
+    MalformedReward { task_id: String, detail: String },
+}
+
+#[derive(Debug, Error)]
+pub enum GymError {
+    #[error(transparent)]
+    Manifest(#[from] GymManifestError),
+    #[error(transparent)]
+    Finalizer(#[from] GymFinalizerError),
+    #[error(transparent)]
+    Verifier(#[from] GymVerifierError),
+    #[error(transparent)]
+    ExoHarness(#[from] portia_exo::HarnessInternalError),
+    #[error(transparent)]
+    Runtime(#[from] portia_runtime::RuntimeError),
+    #[error("gym I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("JSON serialization error: {0}")]
+    Json(#[from] serde_json::Error),
+}

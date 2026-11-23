@@ -33,12 +33,14 @@ fn worker_request_and_response_serde_roundtrip_multi_layer_capture_and_aliases()
         text: LotlNormalizedWireChunk::normalize("<|im_start|>assistant\n<think>\n[MODE:", None),
         reset_kv: true,
         capture_layers: vec![10, 22],
+        capture_sites: Vec::new(),
         capture_residual: true,
     };
     let json = serde_json::to_value(&prefill_req).expect("serialize prefill");
     assert_eq!(json["op"], "prefill");
     assert_eq!(json["reset_kv"], true);
     assert_eq!(json["capture_layers"], serde_json::json!([10, 22]));
+    assert!(json.get("capture_sites").is_none());
     assert_eq!(json["capture_residual"], true);
     let decoded: WorkerRequest = serde_json::from_value(json).expect("deserialize prefill");
     assert_eq!(decoded, prefill_req);
@@ -49,6 +51,7 @@ fn worker_request_and_response_serde_roundtrip_multi_layer_capture_and_aliases()
         pen: PenOwner::PayloadPen,
         token_id: 198,
         capture_layers: Vec::new(),
+        capture_sites: Vec::new(),
         capture_residual: false,
     };
     let min_val = serde_json::to_value(&minimal_consume).expect("serialize minimal consume");
@@ -89,14 +92,24 @@ fn worker_request_and_response_serde_roundtrip_multi_layer_capture_and_aliases()
             residual: Some(vec![0.25, 0.75]),
         },
     );
+    let mut sites = portia_compiler::wire_layer::SiteMap::new();
+    sites.insert(
+        portia_core::LoopSiteCoord::new(LayerIndex(17), portia_core::VisitIndex(2)),
+        CapturedLayerState {
+            pre_mlp: vec![0.5],
+            residual: None,
+        },
+    );
     let resp = WorkerResponse::Prefilled {
         token_ids: vec![58, 22098, 25],
         captured_layers: layers,
+        captured_sites: sites,
         captured_pre_mlp: None,
         top_token_ids: vec![18104, 5140],
     };
     let resp_json = serde_json::to_value(&resp).expect("ser resp");
     assert_eq!(resp_json["captured_layers"]["22"]["pre_mlp"], serde_json::json!([1.5, -2.0]));
+    assert_eq!(resp_json["captured_sites"]["17@2"]["pre_mlp"], serde_json::json!([0.5]));
     let resp_back: WorkerResponse = serde_json::from_value(resp_json).expect("de resp");
     assert_eq!(resp_back, resp);
 

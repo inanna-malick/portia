@@ -2,7 +2,6 @@
 //! `resume_ask_reply`, `drive_episode_with_worker`, `TurnCycleDetector`, `AskChitchatPolicy`,
 //! `emit_replay_spans_for_episode`) against live `portia_sql::LiveSqlSessionDriver` ().
 
-use anyhow::{bail, Result};
 use portia_compiler::wire_layer::LayerMap;
 use portia_core::bpe::{
     TOKEN_CLOSE_BRACKET, TOKEN_CONT_AIN, TOKEN_CONT_BE, TOKEN_CONT_K, TOKEN_CONT_ST,
@@ -73,8 +72,8 @@ impl QueueWorker {
 impl WorkerTransport for QueueWorker {
     fn bank_resolution_policy(&self) -> BankResolutionPolicy { self.policy.clone() }
     fn provenance(&self) -> RuntimeProvenance { RuntimeProvenance::default() }
-    fn reset_session(&mut self) -> Result<()> { Ok(()) }
-    fn reset_task_state(&mut self) -> Result<()> { Ok(()) }
+    fn reset_session(&mut self) -> portia_runtime::Result<()> { Ok(()) }
+    fn reset_task_state(&mut self) -> portia_runtime::Result<()> { Ok(()) }
     fn prefill(
         &mut self,
         _bank: CartridgeBank,
@@ -82,9 +81,9 @@ impl WorkerTransport for QueueWorker {
         chunk: LotlNormalizedWireChunk,
         _kv_disposition: KvPrefillDisposition,
         _capture: &CaptureRequest,
-    ) -> Result<PrefillOutcome> {
+    ) -> portia_runtime::Result<PrefillOutcome> {
         self.prefilled_wire.push(chunk.into_inner());
-        Ok(PrefillOutcome { token_ids: vec![1], captured_layers: LayerMap::new(), top_token_ids: vec![1] })
+        Ok(PrefillOutcome { token_ids: vec![1], captured_layers: LayerMap::new(), top_token_ids: vec![1], ..PrefillOutcome::default() })
     }
     fn sample_token(
         &mut self,
@@ -93,9 +92,9 @@ impl WorkerTransport for QueueWorker {
         _phase: RelayPhase,
         _allowed_token_ids: Option<Vec<u32>>,
         _grammar_spec: Option<GrammarCartridgeSpec>,
-    ) -> Result<SampledTokenOutcome> {
+    ) -> portia_runtime::Result<SampledTokenOutcome> {
         let Some((token_id, token_piece)) = self.samples.pop_front() else {
-            bail!("QueueWorker sample queue exhausted");
+            return Err(portia_runtime::WorkerFatalError::ProtocolMismatch("QueueWorker sample queue exhausted".into()).into());
         };
         Ok(SampledTokenOutcome { token_id, token_piece, token_ids: vec![token_id], top_token_ids: vec![token_id] })
     }
@@ -105,8 +104,8 @@ impl WorkerTransport for QueueWorker {
         _pen: PenOwner,
         token_id: u32,
         _capture: &CaptureRequest,
-    ) -> Result<ConsumeTokenOutcome> {
-        Ok(ConsumeTokenOutcome { token_ids: vec![token_id], captured_layers: LayerMap::new(), top_token_ids: vec![token_id] })
+    ) -> portia_runtime::Result<ConsumeTokenOutcome> {
+        Ok(ConsumeTokenOutcome { token_ids: vec![token_id], captured_layers: LayerMap::new(), top_token_ids: vec![token_id], ..ConsumeTokenOutcome::default() })
     }
 }
 

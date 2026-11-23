@@ -4,8 +4,12 @@ version.workspace = true
 edition.workspace = true
 license-file.workspace = true
 
+[features]
+default = []
+proptest-support = ["dep:proptest"]
+
 [dependencies]
-anyhow.workspace = true
+proptest = { workspace = true, optional = true }
 thiserror.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip"] }
@@ -16,4 +20,3 @@ sqlparser.workspace = true
 [dev-dependencies]
 lark-bpe-proptest = { path = "../lark-bpe-proptest" }
 proptest.workspace = true
-

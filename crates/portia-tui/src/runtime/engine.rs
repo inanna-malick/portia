@@ -282,6 +282,7 @@ where
             let yielded = match step_res {
                 Ok(y) => y,
                 Err(err) => {
+                    let err = anyhow::Error::from(err);
                     let diag = format_diagnostic_trace(
                         &*env,
                         active_turn_idx,
@@ -325,7 +326,7 @@ where
                                         }
                                     }
                                 });
-                            return Err(surfaced);
+                            return Err(surfaced.into());
                         }
                     };
                     machine.resume_ask_reply_with(env, worker, &reply, |ev| {
@@ -405,7 +406,7 @@ where
         (Err(error), Err(trace_error)) => {
             Err(error.context(format!("also failed writing task-end trace: {trace_error:#}")))
         }
-        (Ok(_), Err(trace_error)) => Err(trace_error),
+        (Ok(_), Err(trace_error)) => Err(trace_error.into()),
         (Ok(_), Ok(())) => Ok(()),
         (Err(error), Ok(())) => Err(error),
     }

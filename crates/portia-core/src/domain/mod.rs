@@ -26,4 +26,6 @@ pub use scale_bands::{
 pub use schema::{
     normalize_sql_type_name, CanonicalSqlType, ColumnConstraint, ColumnSchema, RelationKind, TableSchema,
 };
-pub use write_confirm::{SessionInterruptReply, WriteConfirmReply, WriteConfirmState};
+pub use write_confirm::{
+    SessionInterruptReply, WriteConfirmParseError, WriteConfirmReply, WriteConfirmState,
+};
