@@ -110,7 +110,8 @@ fn build_initial_exo_episode_state(
     effort: TmlReasoningEffort,
 ) -> (ExoEpisodeState, PrefillDemand) {
     let empty_plain = PlainBpeTokens::empty();
-    let sys_wire = format!("{EXO_TOOL_DECLARE_XML}\n{DEFAULT_EXO_KERNEL_CARD}");
+    let effort_wire = ExoEpisodeState::format_effort_system_wire(effort);
+    let sys_wire = format!("{EXO_TOOL_DECLARE_XML}\n{DEFAULT_EXO_KERNEL_CARD}\n{effort_wire}");
     let sys_tokens = FramedWireTokens::frame_system_xml(&empty_plain, &empty_plain);
     let goal_tokens = FramedWireTokens::frame_role_text(ExoRoleEnvelope::User, &empty_plain);
 
@@ -119,7 +120,7 @@ fn build_initial_exo_episode_state(
         children: vec![
             RoseTree {
                 label: ContextNode::Byte0System {
-                    wire_text: sys_wire.clone(),
+                    wire_text: sys_wire,
                     tokens: sys_tokens,
                     bank: CartridgeBank::Base,
                 },
@@ -130,7 +131,7 @@ fn build_initial_exo_episode_state(
                     wire_text: task.instruction_markdown.clone(),
                     tokens: goal_tokens,
                     bank: CartridgeBank::Base,
-                    post_goal_snapshot: None,
+                    post_goal_snapshot: Some(portia_core::exo::SnapshotId::new("post_goal")),
                 },
                 children: Vec::new(),
             },
@@ -146,6 +147,7 @@ fn build_initial_exo_episode_state(
     let initial_wire = format!(
         "<|message_system|>tool_declare<|content_xml|>{EXO_TOOL_DECLARE_XML}<|end_message|>\
          <|message_system|>exo_kernel<|content_text|>{DEFAULT_EXO_KERNEL_CARD}<|end_message|>\
+         {effort_wire}\
          <|message_user|><|content_text|>{}<|end_message|>",
         task.instruction_markdown
     );
@@ -183,7 +185,7 @@ fn outcome_to_transition_event(
                 tracked_diff_nonempty_vs_base: *tracked_diff_nonempty_vs_base,
             },
             ExoToolCall::Bash(_) => ExoTransitionEvent::BashCompleted {
-                exit_ok: *verification_passed || !*tracked_tree_mutated,
+                exit_ok: *verification_passed,
                 tracked_tree_mutated_during_cmd: *tracked_tree_mutated,
                 tracked_diff_nonempty_vs_base: *tracked_diff_nonempty_vs_base,
             },

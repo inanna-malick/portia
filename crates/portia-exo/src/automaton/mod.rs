@@ -130,13 +130,10 @@ impl CoalgebraDomainEnv<InklingTmlV0Protocol> for ExoEpisodeState {
 
     fn open_turn_spec(&self, turn_index: usize) -> Result<InklingTurnSpec, BoxedEnvError> {
         let legal = legal_tools(&self.epistemic);
-        let routed_branches = build_routed_span_branches(&legal, |hdr| {
-            PlainBpeTokens::try_new(hdr.bytes().map(u32::from).collect()).map_err(|err| {
-                ModelVisibleToolError::InvalidToolJson {
-                    detail: err.to_string(),
-                }
-            })
-        })?;
+        // Leave `header_token_ids` empty so the live Inkling worker encodes `header_prefix_text`
+        // directly with the loaded checkpoint's `PlainVocabCodec` (`ADR-06`).
+        let routed_branches =
+            build_routed_span_branches(&legal, |_hdr| Ok(PlainBpeTokens::empty()))?;
         let thinking_phase = Some(ThinkingSpanSpec::new(
             CartridgeBank::RoleStance(self.epistemic.role_stance),
             self.effort,
