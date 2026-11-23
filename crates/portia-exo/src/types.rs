@@ -600,6 +600,21 @@ impl EpisodeObservation<InklingTmlV0Protocol> for ExoToolOutcome {
     }
 
     fn format_wire_chunk(&self) -> Result<ObservationWireChunk, BoxedEnvError> {
-        todo!("@scaffold: Station 2")
+        let raw = match self {
+            Self::Ok {
+                tool,
+                rendered_wire_body,
+                ..
+            } => format!(
+                "<|message_tool|>{}<|content_text|>{rendered_wire_body}<|end_message|>",
+                tool.as_str()
+            ),
+            Self::ModelError { tool: _, error } => {
+                format!("<|message_tool|><|content_tool_error|>{error}<|end_message|>")
+            }
+        };
+        Ok(ObservationWireChunk::from_normalized(
+            portia_core::LotlNormalizedWireChunk::normalize(&raw, None),
+        ))
     }
 }

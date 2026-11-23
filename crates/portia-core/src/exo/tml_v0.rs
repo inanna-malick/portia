@@ -482,9 +482,10 @@ pub fn validate_framed_wire(tokens: &[u32]) -> Result<(), TokenFramingError> {
             | TOK_CONTENT_IMAGE
             | TOK_CONTENT_THINKING
             | TOK_CONTENT_TOOL_ERROR => {
-                if !matches!(cursor, Cursor::RoleOpened | Cursor::Boundary)
-                    || (cursor == Cursor::Boundary && tok != TOK_CONTENT_TEXT)
-                {
+                let legal_for_cursor = matches!(cursor, Cursor::RoleOpened)
+                    || (matches!(cursor, Cursor::Boundary | Cursor::SystemHeaderLabel)
+                        && tok == TOK_CONTENT_TEXT);
+                if !legal_for_cursor {
                     return Err(TokenFramingError::InvalidFramedWire {
                         detail: format!("unexpected content opener {tok} at index {idx}"),
                     });

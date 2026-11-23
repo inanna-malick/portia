@@ -1,0 +1,704 @@
+//! Station 2 `schema` verification suite (`ADR-06`, `ADR-13`, `ADR-15`):
+//! - Byte-0 `EXO_WAVE1_TOOL_DECLARE_JSON` exact catamorphism parity,
+//! - Exhaustive `7! = 5,040` `rg` key-order permutations (`GrammarVerifier` + `parse_tool_invoke_json`),
+//! - All 8 Wave-1 tools arbitrary key-permuted wire JSON round-trip & straddled-BPE token-partition fuzzing,
+//! - Strict negative rejection (duplicate keys, missing required, unknown/XOR keys, lone UTF-16 surrogates, NUL, `old == new`, `lo > hi`, path traversal).
+
+use lark_bpe_proptest::strategies::arb_token_partition_for_bytes;
+use lark_bpe_proptest::{GrammarAuditSuite, GrammarUnderTest, GrammarVerifier, TokenizerHarness};
+use portia_core::proptest_support::arb_hostile_json_string;
+use portia_exo::schema::EXO_WAVE1_TOOL_DECLARE_JSON;
+use portia_exo::{
+    all_wave1_tool_schemas, compile_tool_unordered_lark, parse_tool_invoke_json,
+    render_wave1_tool_declare_json, wave1_tool_schema, BashRequest, CommitRequest, EditRequest,
+    ExoTool, ExoToolCall, FoldRequest, LineSpanSpec, ModelVisibleToolError, NonEmptyVec,
+    ReadRequest, RespondRequest, RewindRequest, RgRequest, SingleFileEdit, TurnId,
+    WorkspaceRelPath,
+};
+use proptest::prelude::*;
+use std::collections::BTreeMap;
+
+fn next_permutation<T: Ord>(slice: &mut [T]) -> bool {
+    if slice.len() < 2 {
+        return false;
+    }
+    let mut i = slice.len() - 1;
+    while i > 0 && slice[i - 1] >= slice[i] {
+        i -= 1;
+    }
+    if i == 0 {
+        return false;
+    }
+    let mut j = slice.len() - 1;
+    while slice[j] <= slice[i - 1] {
+        j -= 1;
+    }
+    slice.swap(i - 1, j);
+    slice[i..].reverse();
+    true
+}
+
+fn shuffle_pairs(mut pairs: Vec<String>, seed: u64, ws: &str) -> String {
+    let mut state = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    for idx in (1..pairs.len()).rev() {
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        let pick = (state.wrapping_mul(0x2545_f491_4f6c_dd1d) as usize) % (idx + 1);
+        pairs.swap(idx, pick);
+    }
+    format!("{{{ws}{}{ws}}}", pairs.join(&format!(",{ws}")))
+}
+
+fn arb_rel_path() -> BoxedStrategy<WorkspaceRelPath> {
+    let seg = prop_oneof![
+        "[a-zA-Z0-9_-]{1,10}",
+        "\\.[a-zA-Z0-9_-]{1,8}",
+        "[a-zA-Z0-9]{1,5} [a-zA-Z0-9_-]{1,5}\\.py",
+        "mod_[\\u{00e9}\\u{03b1}\\u{03b2}a-z]{1,5}\\.rs",
+    ];
+    prop_oneof![
+        1 => Just(WorkspaceRelPath::root_dot()),
+        5 => proptest::collection::vec(seg, 1..=3).prop_map(|parts| {
+            WorkspaceRelPath::new(parts.join("/")).unwrap_or_else(|_| WorkspaceRelPath::root_dot())
+        }),
+    ]
+    .boxed()
+}
+
+fn arb_wire_str(nonempty: bool) -> BoxedStrategy<(String, String)> {
+    let hostile = arb_hostile_json_string().prop_map(move |mut s| {
+        s.retain(|c| c != '\0');
+        if nonempty && s.is_empty() {
+            s.push('k');
+        }
+        let wire = serde_json::to_string(&s).unwrap();
+        (s, wire)
+    });
+    let escapes = prop_oneof![
+        Just(("<xml>".to_string(), "\"\\u003cxml\\u003e\"".to_string())),
+        Just((
+            "crab:\u{1f980}".to_string(),
+            "\"crab:\\ud83e\\udd80\"".to_string(),
+        )),
+        Just((
+            "<|end_message|>".to_string(),
+            "\"<|end_message|>\"".to_string(),
+        )),
+    ];
+    prop_oneof![5 => hostile, 2 => escapes].boxed()
+}
+
+fn arb_line_span_and_wire() -> BoxedStrategy<(LineSpanSpec, String)> {
+    (
+        arb_rel_path(),
+        prop::option::of(1usize..=500),
+        prop::option::of(1usize..=500),
+        any::<u64>(),
+        prop::sample::select(vec!["", " "]),
+    )
+        .prop_map(|(path, raw_lo, raw_hi, seed, ws)| {
+            let (lo, hi) = match (raw_lo, raw_hi) {
+                (Some(a), Some(b)) if a > b => (Some(b), Some(a)),
+                other => other,
+            };
+            let mut pairs = vec![format!(
+                "\"path\":{ws}{}",
+                serde_json::to_string(path.as_str()).unwrap()
+            )];
+            if let Some(l) = lo {
+                pairs.push(format!("\"lo\":{ws}{l}"));
+            }
+            if let Some(h) = hi {
+                pairs.push(format!("\"hi\":{ws}{h}"));
+            }
+            (
+                LineSpanSpec { path, lo, hi },
+                shuffle_pairs(pairs, seed, ws),
+            )
+        })
+        .boxed()
+}
+
+fn arb_single_edit_and_wire() -> BoxedStrategy<(SingleFileEdit, String)> {
+    (
+        arb_rel_path(),
+        arb_wire_str(false),
+        arb_wire_str(false),
+        prop::option::of(any::<bool>()),
+        any::<u64>(),
+        prop::sample::select(vec!["", " "]),
+    )
+        .prop_map(|(path, (old, old_w), (mut new, mut new_w), rep_opt, seed, ws)| {
+            if old == new {
+                new.push_str("_v2");
+                new_w = serde_json::to_string(&new).unwrap();
+            }
+            let replace_all = rep_opt.unwrap_or(false);
+            let mut pairs = vec![
+                format!(
+                    "\"path\":{ws}{}",
+                    serde_json::to_string(path.as_str()).unwrap()
+                ),
+                format!("\"old\":{ws}{old_w}"),
+                format!("\"new\":{ws}{new_w}"),
+            ];
+            if let Some(r) = rep_opt {
+                pairs.push(format!("\"replace_all\":{ws}{r}"));
+            }
+            (
+                SingleFileEdit {
+                    path,
+                    old,
+                    new,
+                    replace_all,
+                },
+                shuffle_pairs(pairs, seed, ws),
+            )
+        })
+        .boxed()
+}
+
+/// Generates `(expected_call, args_wire_json)` across all 8 Wave-1 tools with arbitrary optional
+/// subsets and permuted JSON object keys.
+fn arb_tool_call_and_args_wire() -> BoxedStrategy<(ExoToolCall, String)> {
+    let read_strat = prop_oneof![
+        arb_line_span_and_wire().prop_map(|(span, wire)| {
+            (
+                ExoToolCall::Read(ReadRequest {
+                    spans: NonEmptyVec::singleton(span),
+                }),
+                wire,
+            )
+        }),
+        proptest::collection::vec(arb_line_span_and_wire(), 1..=3).prop_map(|items| {
+            let (spans, wires): (Vec<_>, Vec<_>) = items.into_iter().unzip();
+            (
+                ExoToolCall::Read(ReadRequest {
+                    spans: NonEmptyVec::try_new(spans).unwrap(),
+                }),
+                format!("{{\"spans\":[{}]}}", wires.join(",")),
+            )
+        }),
+    ];
+
+    let rg_strat = (
+        arb_wire_str(true),
+        prop::option::of(arb_rel_path()),
+        prop::option::of(1usize..=200),
+        prop::option::of(0usize..=100),
+        prop::option::of(arb_wire_str(true)),
+        prop::option::of(any::<bool>()),
+        prop::option::of(0usize..=10),
+        any::<u64>(),
+        prop::sample::select(vec!["", " "]),
+    )
+        .prop_map(
+            |(
+                (pat, pat_w),
+                path_opt,
+                hits_opt,
+                off_opt,
+                glob_opt,
+                ci_opt,
+                ctx_opt,
+                seed,
+                ws,
+            )| {
+                let mut pairs = vec![format!("\"pat\":{ws}{pat_w}")];
+                if let Some(p) = &path_opt {
+                    pairs.push(format!(
+                        "\"path\":{ws}{}",
+                        serde_json::to_string(p.as_str()).unwrap()
+                    ));
+                }
+                if let Some(h) = hits_opt {
+                    pairs.push(format!("\"max_hits\":{ws}{h}"));
+                }
+                if let Some(o) = off_opt {
+                    pairs.push(format!("\"offset\":{ws}{o}"));
+                }
+                if let Some((_, gw)) = &glob_opt {
+                    pairs.push(format!("\"glob\":{ws}{gw}"));
+                }
+                if let Some(ci) = ci_opt {
+                    pairs.push(format!("\"case_insensitive\":{ws}{ci}"));
+                }
+                if let Some(c) = ctx_opt {
+                    pairs.push(format!("\"context_lines\":{ws}{c}"));
+                }
+                let req = RgRequest {
+                    pat,
+                    path: path_opt.unwrap_or_else(WorkspaceRelPath::root_dot),
+                    max_hits: hits_opt.unwrap_or(portia_exo::schema::defs::DEFAULT_RG_MAX_HITS),
+                    offset: off_opt.unwrap_or(0),
+                    glob: glob_opt.map(|(g, _)| g),
+                    case_insensitive: ci_opt.unwrap_or(false),
+                    context_lines: ctx_opt.unwrap_or(0),
+                };
+                (ExoToolCall::Rg(req), shuffle_pairs(pairs, seed, ws))
+            },
+        );
+
+    let edit_strat = prop_oneof![
+        arb_single_edit_and_wire().prop_map(|(ed, wire)| {
+            (
+                ExoToolCall::Edit(EditRequest {
+                    edits: NonEmptyVec::singleton(ed),
+                }),
+                wire,
+            )
+        }),
+        proptest::collection::vec(arb_single_edit_and_wire(), 1..=3).prop_map(|items| {
+            let (edits, wires): (Vec<_>, Vec<_>) = items.into_iter().unzip();
+            (
+                ExoToolCall::Edit(EditRequest {
+                    edits: NonEmptyVec::try_new(edits).unwrap(),
+                }),
+                format!("{{\"edits\":[{}]}}", wires.join(",")),
+            )
+        }),
+    ];
+
+    let bash_strat = (
+        arb_wire_str(true),
+        prop::option::of(1u64..=60_000),
+        any::<u64>(),
+        prop::sample::select(vec!["", " "]),
+    )
+        .prop_map(|((cmd, cmd_w), timeout_ms, seed, ws)| {
+            let mut pairs = vec![format!("\"cmd\":{ws}{cmd_w}")];
+            if let Some(ms) = timeout_ms {
+                pairs.push(format!("\"timeout_ms\":{ws}{ms}"));
+            }
+            (
+                ExoToolCall::Bash(BashRequest { cmd, timeout_ms }),
+                shuffle_pairs(pairs, seed, ws),
+            )
+        });
+
+    let fold_strat = (arb_wire_str(true), prop::sample::select(vec!["", " "])).prop_map(
+        |((script, script_w), ws)| {
+            (
+                ExoToolCall::Fold(FoldRequest { script }),
+                format!("{{{ws}\"script\":{ws}{script_w}{ws}}}"),
+            )
+        },
+    );
+
+    let commit_strat = (
+        proptest::collection::vec(arb_wire_str(true), 1..=3),
+        arb_wire_str(true),
+        any::<u64>(),
+        prop::sample::select(vec!["", " "]),
+    )
+        .prop_map(|(argv, (message, msg_w), seed, ws)| {
+            let (cmd_strs, cmd_wires): (Vec<_>, Vec<_>) = argv.into_iter().unzip();
+            let pairs = vec![
+                format!("\"verify_cmd\":{ws}[{}]", cmd_wires.join(",")),
+                format!("\"message\":{ws}{msg_w}"),
+            ];
+            (
+                ExoToolCall::Commit(CommitRequest {
+                    message,
+                    verify_cmd: NonEmptyVec::try_new(cmd_strs).unwrap(),
+                }),
+                shuffle_pairs(pairs, seed, ws),
+            )
+        });
+
+    let rewind_strat = (
+        0u32..=250,
+        arb_wire_str(true),
+        any::<u64>(),
+        prop::sample::select(vec!["", " "]),
+    )
+        .prop_map(|(turn_idx, (lesson, lesson_w), seed, ws)| {
+            let to_turn = TurnId(turn_idx);
+            let pairs = vec![
+                format!("\"to_turn\":{ws}\"{to_turn}\""),
+                format!("\"lesson\":{ws}{lesson_w}"),
+            ];
+            (
+                ExoToolCall::Rewind(RewindRequest { to_turn, lesson }),
+                shuffle_pairs(pairs, seed, ws),
+            )
+        });
+
+    let respond_strat = (
+        arb_wire_str(true),
+        prop::option::of(proptest::collection::vec(arb_rel_path(), 0..=3)),
+        any::<u64>(),
+        prop::sample::select(vec!["", " "]),
+    )
+        .prop_map(|((summary, sum_w), paths_opt, seed, ws)| {
+            let mut pairs = vec![format!("\"summary\":{ws}{sum_w}")];
+            if let Some(paths) = &paths_opt {
+                let p_wires: Vec<String> = paths
+                    .iter()
+                    .map(|p| serde_json::to_string(p.as_str()).unwrap())
+                    .collect();
+                pairs.push(format!("\"changed_paths\":{ws}[{}]", p_wires.join(",")));
+            }
+            (
+                ExoToolCall::Respond(RespondRequest {
+                    summary,
+                    changed_paths: paths_opt.unwrap_or_default(),
+                }),
+                shuffle_pairs(pairs, seed, ws),
+            )
+        });
+
+    prop_oneof![
+        read_strat,
+        rg_strat,
+        edit_strat,
+        bash_strat,
+        fold_strat,
+        commit_strat,
+        rewind_strat,
+        respond_strat,
+    ]
+    .boxed()
+}
+
+#[test]
+fn wave1_declare_json_and_lark_counter_invariants_hold() {
+    assert_eq!(render_wave1_tool_declare_json(), EXO_WAVE1_TOOL_DECLARE_JSON);
+
+    for def in all_wave1_tool_schemas() {
+        let compiled = compile_tool_unordered_lark(&def).expect("Held-Karp Lark compile");
+        assert!(
+            !compiled.lark_source.contains("{0,"),
+            "forbidden bounded counter unrolling in {} Lark:\n{}",
+            def.tool,
+            compiled.lark_source
+        );
+        if def.tool == ExoTool::Rg {
+            assert_eq!(compiled.subset_rule_count, 128);
+        }
+    }
+}
+
+#[test]
+fn exhaustive_rg_7_factorial_5040_key_permutations_accept_and_decode() {
+    let rg_def = wave1_tool_schema(ExoTool::Rg);
+    let rg_lark = compile_tool_unordered_lark(&rg_def).expect("rg lark");
+
+    let field_atoms: [&str; 7] = [
+        "\"pat\":\"fn\"",
+        "\"path\":\"src/a.rs\"",
+        "\"max_hits\":9",
+        "\"offset\":4",
+        "\"glob\":\"*.rs\"",
+        "\"case_insensitive\":true",
+        "\"context_lines\":2",
+    ];
+    let merges = vec![
+        b"{\"name\":\"rg\",\"args\":".to_vec(),
+        b"\"pat\"".to_vec(),
+        b"\"path\"".to_vec(),
+        b"\"max_hits\"".to_vec(),
+        b"\"offset\"".to_vec(),
+        b"\"glob\"".to_vec(),
+        b"\"case_insensitive\"".to_vec(),
+        b"\"context_lines\"".to_vec(),
+        b"\"fn\"".to_vec(),
+        b"\"src/a.rs\"".to_vec(),
+        b"\"*.rs\"".to_vec(),
+        b"true".to_vec(),
+    ];
+    let tok = TokenizerHarness::synthetic_byte_bpe(&merges, b"<eos>").expect("tok");
+
+    let expected = ExoToolCall::Rg(RgRequest {
+        pat: "fn".to_string(),
+        path: WorkspaceRelPath::new("src/a.rs").unwrap(),
+        max_hits: 9,
+        offset: 4,
+        glob: Some("*.rs".to_string()),
+        case_insensitive: true,
+        context_lines: 2,
+    });
+
+    let mut all_perms = Vec::with_capacity(5_040);
+    let mut indices = [0usize, 1, 2, 3, 4, 5, 6];
+    loop {
+        all_perms.push(indices);
+        if !next_permutation(&mut indices) {
+            break;
+        }
+    }
+    assert_eq!(all_perms.len(), 5_040);
+
+    let workers = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(4)
+        .clamp(2, 64);
+    let chunk_size = all_perms.len().div_ceil(workers);
+
+    let prefix_tokens = tok.tokenize_str("{\"name\":\"rg\",\"args\":{");
+    let comma_tokens = tok.tokenize_str(",");
+    let close_tokens = tok.tokenize_str("}}");
+    let atom_tokens: [Vec<u32>; 7] = field_atoms
+        .iter()
+        .map(|atom| tok.tokenize_str(atom))
+        .collect::<Vec<_>>()
+        .try_into()
+        .expect("7 atom token vecs");
+
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for chunk in all_perms.chunks(chunk_size) {
+            let tok_clone = tok.clone();
+            let lark_src = rg_lark.lark_source.clone();
+            let expected_ref = &expected;
+            let atoms_ref = &field_atoms;
+            let pfx_ref = &prefix_tokens;
+            let comma_ref = &comma_tokens;
+            let cls_ref = &close_tokens;
+            let atom_tok_ref = &atom_tokens;
+            handles.push(scope.spawn(move || {
+                let verifier =
+                    GrammarVerifier::new(tok_clone, GrammarUnderTest::Lark(lark_src)).expect("verifier");
+                let mut verified = 0usize;
+                let mut tok_buf = Vec::with_capacity(32);
+                for perm in chunk {
+                    tok_buf.clear();
+                    tok_buf.extend_from_slice(pfx_ref);
+                    for (pos, &idx) in perm.iter().enumerate() {
+                        if pos > 0 {
+                            tok_buf.extend_from_slice(comma_ref);
+                        }
+                        tok_buf.extend_from_slice(&atom_tok_ref[idx]);
+                    }
+                    tok_buf.extend_from_slice(cls_ref);
+
+                    let verdict = verifier
+                        .verify_token_sequence_canonical(&tok_buf)
+                        .expect("verify_token_sequence_canonical");
+                    assert!(
+                        verdict.is_accepted(),
+                        "7! permutation rejected: {perm:?} -> {verdict:?}"
+                    );
+
+                    let body: Vec<&str> = perm.iter().map(|&i| atoms_ref[i]).collect();
+                    let wire = format!("{{\"name\":\"rg\",\"args\":{{{}}}}}", body.join(","));
+                    let parsed = parse_tool_invoke_json(&wire).expect("parse_tool_invoke_json");
+                    assert_eq!(&parsed, expected_ref);
+                    verified += 1;
+                }
+                verified
+            }));
+        }
+        let total_verified: usize = handles.into_iter().map(|h| h.join().expect("worker")).sum();
+        assert_eq!(total_verified, 5_040);
+    });
+}
+
+#[test]
+fn negative_rejection_covers_duplicates_missing_unknown_surrogates_and_noop_edits() {
+    let tok = TokenizerHarness::synthetic_byte_bpe(&[], b"<eos>").expect("byte tok");
+
+    let rg_lark = compile_tool_unordered_lark(&wave1_tool_schema(ExoTool::Rg))
+        .unwrap()
+        .lark_source;
+    let rg_verifier =
+        GrammarVerifier::new(tok.clone(), GrammarUnderTest::Lark(rg_lark.clone())).unwrap();
+    let rg_suite = GrammarAuditSuite {
+        name: "rg_unordered_audit".into(),
+        grammar: GrammarUnderTest::Lark(rg_lark),
+        must_accept: vec![
+            r#"{"name":"rg","args":{"pat":"foo"}}"#.into(),
+            r#"{"name":"rg","args":{"context_lines":3,"pat":"\\u003c","case_insensitive":false}}"#
+                .into(),
+            r#"{"name":"rg","args":{"pat":"rocket:\ud83d\ude80","path":"mod_\u03b1.rs"}}"#.into(),
+        ],
+        must_reject: vec![
+            // Missing required `pat`
+            r#"{"name":"rg","args":{}}"#.into(),
+            r#"{"name":"rg","args":{"path":"."}}"#.into(),
+            // Duplicate inner keys
+            r#"{"name":"rg","args":{"pat":"a","pat":"b"}}"#.into(),
+            r#"{"name":"rg","args":{"path":".","pat":"a","path":"src"}}"#.into(),
+            // Unknown extra keys
+            r#"{"name":"rg","args":{"pat":"a","unknown":1}}"#.into(),
+            // Wrong outer key order for outbound causal lock
+            r#"{"args":{"pat":"a"},"name":"rg"}"#.into(),
+            // Lone UTF-16 surrogates & NUL escapes
+            r#"{"name":"rg","args":{"pat":"\ud800"}}"#.into(),
+            r#"{"name":"rg","args":{"pat":"\udbff"}}"#.into(),
+            r#"{"name":"rg","args":{"pat":"\udc00"}}"#.into(),
+            r#"{"name":"rg","args":{"pat":"\ud800\u0041"}}"#.into(),
+            r#"{"name":"rg","args":{"pat":"\u0000"}}"#.into(),
+            // Traversal / absolute path in `REL_PATH_STR`
+            r#"{"name":"rg","args":{"pat":"x","path":"../etc/passwd"}}"#.into(),
+            r#"{"name":"rg","args":{"pat":"x","path":"/etc/passwd"}}"#.into(),
+        ],
+        max_step_micros_budget: 100_000,
+    };
+    rg_verifier.verify_batch_suite(&rg_suite).unwrap();
+
+    // Read & Edit XOR batch violations at GrammarVerifier AND parse_tool_invoke_json
+    let read_lark = compile_tool_unordered_lark(&wave1_tool_schema(ExoTool::Read))
+        .unwrap()
+        .lark_source;
+    let read_verifier =
+        GrammarVerifier::new(tok.clone(), GrammarUnderTest::Lark(read_lark)).unwrap();
+    for bad_read in [
+        r#"{"name":"read","args":{}}"#,
+        r#"{"name":"read","args":{"spans":[]}}"#,
+        r#"{"name":"read","args":{"path":"a.py","spans":[{"path":"b.py"}]}}"#,
+        r#"{"name":"read","args":{"path":"a.py","lo":0}}"#,
+    ] {
+        assert!(!read_verifier.verify_string_greedy(bad_read).unwrap().is_accepted());
+        assert!(parse_tool_invoke_json(bad_read).is_err());
+    }
+
+    // Strict parser semantic checks (`old == new`, `lo > hi`, duplicate outer keys, `t01` slug)
+    assert!(matches!(
+        parse_tool_invoke_json(
+            r#"{"name":"edit","args":{"path":"src/lib.rs","old":"same","new":"same"}}"#
+        ),
+        Err(ModelVisibleToolError::NoOpEdit { .. })
+    ));
+    for bad_wire in [
+        r#"{"name":"read","args":{"path":"src/lib.rs","lo":20,"hi":10}}"#,
+        r#"{"name":"rg","name":"rg","args":{"pat":"a"}}"#,
+        r#"{"name":"rg","args":{"pat":"a","pat":"b"}}"#,
+        r#"{"name":"rewind","args":{"to_turn":"t01","lesson":"bad zero"}}"#,
+        r#"{"name":"commit","args":{"verify_cmd":[],"message":"empty"}}"#,
+        r#"{"name":"unknown_tool","args":{}}"#,
+        r#"{"name":"rg","args":{"pat":"\ud800"}}"#,
+        r#"{"name":"rg","args":{"pat":"\u0000"}}"#,
+    ] {
+        assert!(
+            parse_tool_invoke_json(bad_wire).is_err(),
+            "expected strict rejection on {bad_wire}"
+        );
+    }
+}
+
+fn adversarial_straddle_tokenizer() -> TokenizerHarness {
+    TokenizerHarness::synthetic_byte_bpe(
+        &[
+            b"{\"name\":\"".to_vec(),
+            b"\",\"args\":{".to_vec(),
+            b"\",\"args\": {".to_vec(),
+            b"\":\"".to_vec(),
+            b"\": \"".to_vec(),
+            b"\",\"".to_vec(),
+            b"\", \"".to_vec(),
+            b"\\ud83e".to_vec(),
+            b"\\udd80\"".to_vec(),
+            b"\\u003c".to_vec(),
+            b"<|end_message|>".to_vec(),
+            b"\"}]}".to_vec(),
+            b"}}".to_vec(),
+            vec![0xce, 0xb1],
+            vec![0xf0, 0x9f],
+            vec![0xa6, 0x80],
+        ],
+        b"<eos>",
+    )
+    .expect("straddle tokenizer")
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 64,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+
+    #[test]
+    fn prop_all_8_wave1_tools_roundtrip_under_grammar_and_parser(
+        (expected_call, args_wire) in arb_tool_call_and_args_wire(),
+        outer_ws in prop::sample::select(vec!["", " "]),
+    ) {
+        static VERIFIERS: std::sync::OnceLock<BTreeMap<ExoTool, GrammarVerifier>> =
+            std::sync::OnceLock::new();
+        let verifiers = VERIFIERS.get_or_init(|| {
+            let tok = TokenizerHarness::synthetic_byte_bpe(&[], b"<eos>").unwrap();
+            let mut map = BTreeMap::new();
+            for def in all_wave1_tool_schemas() {
+                let lark = compile_tool_unordered_lark(&def).unwrap();
+                let v = GrammarVerifier::new(
+                    tok.clone(),
+                    GrammarUnderTest::Lark(lark.lark_source),
+                )
+                .unwrap();
+                map.insert(def.tool, v);
+            }
+            map
+        });
+
+        let tool = expected_call.tool();
+        let outbound_wire = format!(
+            "{{\"name\":\"{}\",\"args\":{outer_ws}{args_wire}}}",
+            tool.as_str()
+        );
+        let verifier = verifiers.get(&tool).unwrap();
+        let verdict = verifier.verify_string_greedy(&outbound_wire).unwrap();
+        prop_assert!(
+            verdict.is_accepted(),
+            "GrammarVerifier rejected valid {} wire: {} -> {:?}",
+            tool,
+            outbound_wire,
+            verdict
+        );
+
+        let decoded = parse_tool_invoke_json(&outbound_wire)
+            .map_err(|e| TestCaseError::fail(format!("decode failed on {outbound_wire}: {e}")))?;
+        prop_assert_eq!(&decoded, &expected_call);
+
+        // Inbound parser also accepts reversed outer `{"args": ..., "name": ...}` order.
+        let reversed_outer = format!(
+            "{{\"args\":{outer_ws}{args_wire},\"name\":\"{}\"}}",
+            tool.as_str()
+        );
+        let decoded_rev = parse_tool_invoke_json(&reversed_outer).unwrap();
+        prop_assert_eq!(decoded_rev, expected_call);
+    }
+
+    #[test]
+    fn prop_straddled_bpe_token_partitions_accept_across_wave1_grammars(
+        (tool, full_wire, partition) in arb_tool_call_and_args_wire().prop_flat_map(|(call, args_wire)| {
+            let full_wire = format!(
+                "{{\"name\":\"{}\",\"args\":{args_wire}}}",
+                call.tool().as_str()
+            );
+            let tok = adversarial_straddle_tokenizer();
+            arb_token_partition_for_bytes(tok, full_wire.as_bytes().to_vec())
+                .prop_map(move |partition| (call.tool(), full_wire.clone(), partition))
+        })
+    ) {
+        static STRADDLE_VERIFIERS: std::sync::OnceLock<BTreeMap<ExoTool, GrammarVerifier>> =
+            std::sync::OnceLock::new();
+        let verifiers = STRADDLE_VERIFIERS.get_or_init(|| {
+            let tok = adversarial_straddle_tokenizer();
+            let mut map = BTreeMap::new();
+            for def in all_wave1_tool_schemas() {
+                let lark = compile_tool_unordered_lark(&def).unwrap();
+                let v = GrammarVerifier::new(
+                    tok.clone(),
+                    GrammarUnderTest::Lark(lark.lark_source),
+                )
+                .unwrap();
+                map.insert(def.tool, v);
+            }
+            map
+        });
+
+        let verifier = verifiers.get(&tool).unwrap();
+        let verdict = verifier
+            .verify_string_under_partition(&full_wire, &partition)
+            .unwrap();
+        prop_assert!(
+            verdict.is_accepted(),
+            "straddled partition rejected on {}: {} -> {:?}",
+            tool,
+            full_wire,
+            verdict
+        );
+    }
+}

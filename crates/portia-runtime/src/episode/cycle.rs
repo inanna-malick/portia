@@ -3,10 +3,11 @@
 
 use crate::env::{AskWidgetKind, EpisodeObservation};
 use crate::stdio_client::RuntimeProvenance;
-use portia_core::relay::protocol::{QwenChatMlProtocol, WireProtocol};
+use portia_core::relay::protocol::{InklingTurnAction, QwenChatMlProtocol, WireProtocol};
 use portia_core::relay::TypedTurnAction;
 use portia_core::{ExoChannel, Mode, WriteConfirmState};
 use serde::{Deserialize, Serialize};
+use std::any::Any;
 use std::collections::BTreeMap;
 
 /// Strongly-typed single-turn execution record parameterized over domain observation `Obs` and `P: WireProtocol`.
@@ -220,12 +221,14 @@ impl<M: Ord> Default for TurnCycleDetector<M> {
     }
 }
 
-impl<M: CycleModePolicy> TurnCycleDetector<M> {
+impl<M: Ord> TurnCycleDetector<M> {
     /// Clear seen actions after fresh user/operator input arrives.
     pub fn new_input(&mut self) {
         self.seen.clear();
     }
+}
 
+impl<M: CycleModePolicy> TurnCycleDetector<M> {
     /// Allow post-write verification reads (even after an idempotent write where `state_version`
     /// stayed unchanged) while keeping prior mutating entries armed.
     pub fn allow_post_write_verification_reads(&mut self) {
@@ -253,6 +256,64 @@ impl<M: CycleModePolicy> TurnCycleDetector<M> {
             if *count >= max_occurrences {
                 let first = *first_turn;
                 return Err(mode.into_repeated_turn_error(first, turn, key.1, version));
+            }
+            *count += 1;
+            return Ok(());
+        }
+        self.seen.insert(key, (turn, 1));
+        Ok(())
+    }
+}
+
+impl<M: Copy + Ord + Eq + std::fmt::Debug + 'static> TurnCycleDetector<M> {
+    pub(crate) fn allow_post_write_verification_reads_any(&mut self) {
+        self.seen.retain(|(mode, _), _| {
+            let any_mode: &dyn Any = mode;
+            if let Some(m) = any_mode.downcast_ref::<Mode>() {
+                !m.is_verification_read_mode()
+            } else if let Some(ch) = any_mode.downcast_ref::<ExoChannel>() {
+                !ch.is_verification_read_mode()
+            } else {
+                true
+            }
+        });
+    }
+
+    pub(crate) fn observe_any(
+        &mut self,
+        mode: M,
+        payload: &str,
+        version: u64,
+        write_confirm: WriteConfirmState,
+        turn: usize,
+    ) -> Result<(), SessionRunError> {
+        let current_epoch = (version, write_confirm);
+        if self.epoch != Some(current_epoch) {
+            self.seen.clear();
+            self.epoch = Some(current_epoch);
+        }
+        let any_mode: &dyn Any = &mode;
+        let max_occurrences = if let Some(m) = any_mode.downcast_ref::<Mode>() {
+            m.max_occurrences_per_epoch()
+        } else if let Some(ch) = any_mode.downcast_ref::<ExoChannel>() {
+            ch.max_occurrences_per_epoch()
+        } else {
+            1
+        };
+        let key = (mode, payload.trim().to_string());
+        if let Some((first_turn, count)) = self.seen.get_mut(&key) {
+            if *count >= max_occurrences {
+                let first = *first_turn;
+                if let Some(&m) = any_mode.downcast_ref::<Mode>() {
+                    return Err(m.into_repeated_turn_error(first, turn, key.1, version));
+                }
+                if let Some(&ch) = any_mode.downcast_ref::<ExoChannel>() {
+                    return Err(ch.into_repeated_turn_error(first, turn, key.1, version));
+                }
+                return Err(SessionRunError::Cancelled {
+                    tokens_generated: 0,
+                    phase_at_cancel: format!("RepeatedTurn({mode:?})"),
+                });
             }
             *count += 1;
             return Ok(());
@@ -330,6 +391,130 @@ pub fn summarize_session_outcome<Obs: EpisodeObservation>(
             | TypedTurnAction::WriteMutation { .. } => {
                 serde_json::from_str::<serde_json::Value>(&ev.payload)
                     .unwrap_or_else(|_| serde_json::Value::String(ev.payload.clone()))
+            }
+        })
+    } else {
+        None
+    };
+
+    SessionSummaryReceipt {
+        provenance: RuntimeProvenance::default(),
+        status,
+        turns_executed,
+        writes_attempted,
+        writes_committed,
+        final_answer,
+        termination_reason: None,
+    }
+}
+
+/// Protocol-polymorphic [`SessionSummaryReceipt`] computation supporting both
+/// `QwenChatMlProtocol` and `InklingTmlV0Protocol` (`Exo`).
+#[must_use]
+pub(crate) fn summarize_protocol_session_outcome<P: WireProtocol, Obs: EpisodeObservation<P>>(
+    events: &[SessionEvent<Obs, P>],
+    completion: RunCompletionState,
+    state_version_before: u64,
+    state_version_after: u64,
+) -> SessionSummaryReceipt {
+    let turns_executed = events.len();
+    let mut writes_attempted = 0usize;
+    let mut writes_committed = 0usize;
+    let mut uses_exo_modes = false;
+
+    for ev in events {
+        let mode_any: &dyn Any = &ev.mode;
+        if let Some(&m) = mode_any.downcast_ref::<Mode>() {
+            if m == Mode::Write {
+                writes_attempted += 1;
+                if ev.observation.is_ok() && ev.observation.rows_affected() > 0 {
+                    writes_committed += 1;
+                }
+            }
+        } else if let Some(&ch) = mode_any.downcast_ref::<ExoChannel>() {
+            uses_exo_modes = true;
+            if matches!(ch, ExoChannel::Edit | ExoChannel::Commit) {
+                writes_attempted += 1;
+                if ev.observation.is_ok() && ev.observation.rows_affected() > 0 {
+                    writes_committed += 1;
+                }
+            }
+        }
+    }
+
+    let had_error = matches!(completion, RunCompletionState::Errored);
+    let last_event = events.last();
+    let (is_result, is_abstain) = match last_event {
+        None => (false, false),
+        Some(ev) => {
+            let mode_any: &dyn Any = &ev.mode;
+            let action_any: &dyn Any = &ev.action;
+            if let Some(&m) = mode_any.downcast_ref::<Mode>() {
+                (
+                    m == Mode::Result || ev.observation.is_chat_continuation(),
+                    m == Mode::Abstain,
+                )
+            } else if let Some(&ch) = mode_any.downcast_ref::<ExoChannel>() {
+                let is_text_reply = matches!(
+                    action_any.downcast_ref::<InklingTurnAction>(),
+                    Some(InklingTurnAction::AssistantText { .. })
+                );
+                (
+                    ((ch == ExoChannel::Respond || is_text_reply) && ev.observation.is_ok())
+                        || ev.observation.is_chat_continuation(),
+                    ch == ExoChannel::Escalate && ev.observation.is_ok(),
+                )
+            } else {
+                (ev.observation.is_chat_continuation(), false)
+            }
+        }
+    };
+    let reached_terminal = is_result || is_abstain;
+    let state_mutated = if uses_exo_modes {
+        writes_committed > 0
+    } else {
+        state_version_after > state_version_before
+    };
+
+    let status = if !had_error && is_result {
+        SessionOutcomeStatus::Completed
+    } else if !had_error && is_abstain {
+        SessionOutcomeStatus::Abstained
+    } else if (had_error || !reached_terminal) && state_mutated {
+        SessionOutcomeStatus::FailedAfterChanges
+    } else if !reached_terminal && !had_error {
+        SessionOutcomeStatus::IncompleteTurnLimit
+    } else {
+        SessionOutcomeStatus::FailedNoChanges
+    };
+
+    let final_answer = if reached_terminal {
+        last_event.and_then(|ev| {
+            let action_any: &dyn Any = &ev.action;
+            if let Some(qwen_act) = action_any.downcast_ref::<TypedTurnAction>() {
+                Some(match qwen_act {
+                    TypedTurnAction::SubmitResult { payload } => serde_json::json!(payload),
+                    TypedTurnAction::AbstainTask { abstain_json } => abstain_json.clone(),
+                    TypedTurnAction::ProbeSchema { .. }
+                    | TypedTurnAction::ReadQuery { .. }
+                    | TypedTurnAction::AskUser { .. }
+                    | TypedTurnAction::WriteMutation { .. } => {
+                        serde_json::from_str::<serde_json::Value>(&ev.payload)
+                            .unwrap_or_else(|_| serde_json::Value::String(ev.payload.clone()))
+                    }
+                })
+            } else if let Some(ink_act) = action_any.downcast_ref::<InklingTurnAction>() {
+                match ink_act {
+                    InklingTurnAction::ToolJson { call, .. } => serde_json::to_value(&call.args).ok(),
+                    InklingTurnAction::AssistantText { text } => {
+                        Some(serde_json::Value::String(text.clone()))
+                    }
+                    InklingTurnAction::ToolText { source, .. } => {
+                        Some(serde_json::Value::String(source.clone()))
+                    }
+                }
+            } else {
+                Some(serde_json::Value::String(ev.payload.clone()))
             }
         })
     } else {

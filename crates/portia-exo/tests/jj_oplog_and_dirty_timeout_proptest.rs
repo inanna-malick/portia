@@ -1,0 +1,730 @@
+//! Offline `< 2s` stateful `proptest` oracle for `JjSandbox<InProcessGuestPort>` (`ADR-02`,
+//! `ADR-04`, `ADR-07`).
+//!
+//! Replays generated operation sequences (`Edit -> Bash(.pytest_cache/.coverage) -> Commit ->
+//! Edit -> Rewind -> Dirty Uncommitted @ Timeout`) against real colocated `jj` + `git` repositories
+//! and an independent in-memory shadow file-tree model, proving:
+//! 1. Scratch/cache files (`.pytest_cache/`, `.coverage*`, `__pycache__/`, `.mypy_cache/`,
+//!    `.ruff_cache/`, `.exo_*`, `*.pyc`) NEVER spoof `tracked_tree_mutated` or leak into patches.
+//! 2. `git apply --whitespace=nowarn` of `extract_git_patch_against_base()` onto a pristine
+//!    `base_git_rev` clone matches the shadow file tree byte-for-byte — including dirty
+//!    uncommitted `@` edits at timeout (`Boa` bug permanently dead).
+
+use portia_exo::sandbox::{
+    exec_bash, exec_commit, exec_edit, exec_read, exec_respond, exec_rewind, exec_rg,
+    InProcessGuestPort, JjSandbox,
+};
+use portia_exo::{
+    ActorId, BashRequest, CommitRequest, EditRequest, ExoTool, ExoToolOutcome, LineSpanSpec,
+    ModelVisibleToolError, NonEmptyVec, OwnedPathSet, ReadRequest, RespondRequest, RewindRequest,
+    RgRequest, SingleFileEdit, TurnId, WorkspaceLease, WorkspaceRelPath,
+};
+use proptest::prelude::*;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::OnceLock;
+
+struct PristineTemplateRepo {
+    _dir: tempfile::TempDir,
+    git_only_path: PathBuf,
+    colocated_path: PathBuf,
+    base_git_rev: String,
+    base_files: BTreeMap<String, Vec<u8>>,
+}
+
+fn template_repo() -> &'static PristineTemplateRepo {
+    static TEMPLATE: OnceLock<PristineTemplateRepo> = OnceLock::new();
+    TEMPLATE.get_or_init(|| {
+        let dir = tempfile::tempdir().expect("create template tempdir");
+        let git_only_path = dir.path().join("git_only_repo");
+        std::fs::create_dir_all(git_only_path.join("src")).expect("mkdir src");
+
+        let mut base_files = BTreeMap::new();
+        base_files.insert(
+            "src/lib.rs".to_string(),
+            b"pub fn compute() -> i32 {\n    1\n}\n".to_vec(),
+        );
+        base_files.insert(
+            "src/cancel.rs".to_string(),
+            b"pub fn cancel_flag() -> &'static str {\n    \"initial\"\n}\n".to_vec(),
+        );
+        base_files.insert(
+            "win_crlf.txt".to_string(),
+            b"header\r\nalpha = 10\r\nbeta = 20\r\n".to_vec(),
+        );
+        base_files.insert("obsolete.txt".to_string(), b"remove_on_cleanup\n".to_vec());
+
+        for (rel, bytes) in &base_files {
+            let full = git_only_path.join(rel);
+            if let Some(p) = full.parent() {
+                std::fs::create_dir_all(p).expect("mkdir parent");
+            }
+            std::fs::write(&full, bytes).expect("write base file");
+        }
+
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(&git_only_path)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@local")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@local")
+                .output()
+                .expect("spawn git");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        run_git(&["init", "-q"]);
+        run_git(&["add", "."]);
+        run_git(&["commit", "-q", "-m", "initial base"]);
+        let base_git_rev = run_git(&["rev-parse", "HEAD"]);
+
+        let colocated_path = dir.path().join("colocated_repo");
+        copy_dir_recursive(&git_only_path, &colocated_path);
+        let colocated_clone = colocated_path.clone();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("template rt");
+            rt.block_on(async move {
+                let _ = JjSandbox::init_or_attach(
+                    InProcessGuestPort::new(&colocated_clone),
+                    WorkspaceLease::default(),
+                )
+                .await
+                .expect("pre-colocate template");
+            });
+        })
+        .join()
+        .expect("join template init");
+
+        PristineTemplateRepo {
+            _dir: dir,
+            git_only_path,
+            colocated_path,
+            base_git_rev,
+            base_files,
+        }
+    })
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) {
+    std::fs::create_dir_all(dst).expect("mkdir dst");
+    for entry_res in std::fs::read_dir(src).expect("read_dir src") {
+        let entry = entry_res.expect("dir entry");
+        let ty = entry.file_type().expect("file type");
+        let dst_path = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_recursive(&entry.path(), &dst_path);
+        } else {
+            std::fs::copy(entry.path(), &dst_path).expect("copy file");
+        }
+    }
+}
+
+fn read_non_vcs_tree(root: &Path) -> BTreeMap<String, Vec<u8>> {
+    fn walk(base: &Path, cur: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
+        let mut entries: Vec<_> = std::fs::read_dir(cur)
+            .expect("read_dir")
+            .map(|e| e.expect("entry"))
+            .collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name == ".git" || name == ".jj" {
+                continue;
+            }
+            let path = entry.path();
+            let ft = entry.file_type().expect("ft");
+            if ft.is_dir() {
+                walk(base, &path, out);
+            } else if ft.is_file() {
+                let rel = path
+                    .strip_prefix(base)
+                    .expect("strip_prefix")
+                    .to_string_lossy()
+                    .into_owned();
+                out.insert(rel, std::fs::read(&path).expect("read file"));
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(root, root, &mut out);
+    out
+}
+
+#[derive(Debug, Clone)]
+enum SandboxOp {
+    EditTrackedLib { val: i32 },
+    EditCrlfFile { beta_val: u32 },
+    CreateNewSource { idx: u8, payload: String },
+    BashUntrackedCachesOnly { variant: u8 },
+    CommitPass { label: String },
+    CommitFailVerify,
+    RewindToCheckpoint { pick: usize },
+    DirtyTimeoutBashMutation { tag: String, delete_obsolete: bool },
+}
+
+fn arb_sandbox_op() -> impl Strategy<Value = SandboxOp> {
+    prop_oneof![
+        3 => (-500i32..500i32).prop_map(|val| SandboxOp::EditTrackedLib { val }),
+        2 => (1u32..999u32).prop_map(|beta_val| SandboxOp::EditCrlfFile { beta_val }),
+        2 => (0u8..4u8, "[a-zA-Z0-9_ -]{1,24}").prop_map(|(idx, payload)| SandboxOp::CreateNewSource { idx, payload }),
+        3 => (0u8..3u8).prop_map(|variant| SandboxOp::BashUntrackedCachesOnly { variant }),
+        3 => "[a-zA-Z0-9 _:-]{3,20}".prop_map(|label| SandboxOp::CommitPass { label }),
+        1 => Just(SandboxOp::CommitFailVerify),
+        2 => (0usize..8usize).prop_map(|pick| SandboxOp::RewindToCheckpoint { pick }),
+        3 => ("[a-zA-Z0-9_]{2,14}", any::<bool>()).prop_map(|(tag, delete_obsolete)| SandboxOp::DirtyTimeoutBashMutation { tag, delete_obsolete }),
+    ]
+}
+
+#[derive(Debug, Clone)]
+struct ShadowRepoState {
+    base_files: BTreeMap<String, Vec<u8>>,
+    files: BTreeMap<String, Vec<u8>>,
+    sealed: BTreeMap<TurnId, BTreeMap<String, Vec<u8>>>,
+}
+
+impl ShadowRepoState {
+    fn new(base_files: BTreeMap<String, Vec<u8>>) -> Self {
+        Self {
+            files: base_files.clone(),
+            base_files,
+            sealed: BTreeMap::new(),
+        }
+    }
+
+    fn has_diff_vs_base(&self) -> bool {
+        self.files != self.base_files
+    }
+}
+
+fn shared_rt() -> &'static tokio::runtime::Runtime {
+    static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    RT.get_or_init(|| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build test tokio runtime")
+    })
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(
+        std::env::var("PROPTEST_CASES")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(32)
+    ))]
+
+    #[test]
+    fn jj_sandbox_stateful_oplog_excludes_caches_and_salvages_dirty_patches_byte_exact(
+        ops in proptest::collection::vec(arb_sandbox_op(), 3..=6)
+    ) {
+        let tmpl = template_repo();
+        let case_tmp = tempfile::tempdir().expect("case tempdir");
+        let work_repo = case_tmp.path().join("work");
+        copy_dir_recursive(&tmpl.colocated_path, &work_repo);
+
+        shared_rt().block_on(async {
+            let port = InProcessGuestPort::new(&work_repo);
+            let mut sandbox = JjSandbox::init_or_attach(port, WorkspaceLease::default())
+                .await
+                .expect("init_or_attach");
+            assert_eq!(sandbox.base_git_rev(), tmpl.base_git_rev);
+
+            let mut shadow = ShadowRepoState::new(tmpl.base_files.clone());
+
+            for (step_idx, op) in ops.into_iter().enumerate() {
+                let turn_id = TurnId(step_idx as u32);
+                match op {
+                    SandboxOp::EditTrackedLib { val } => {
+                        let cur_text = String::from_utf8(
+                            shadow.files.get("src/lib.rs").expect("src/lib.rs").clone(),
+                        )
+                        .expect("utf8");
+                        let new_text = format!("pub fn compute() -> i32 {{\n    {val}\n}}\n");
+                        let req = EditRequest {
+                            edits: NonEmptyVec::singleton(SingleFileEdit {
+                                path: WorkspaceRelPath::new("src/lib.rs").expect("path"),
+                                old: cur_text.clone(),
+                                new: new_text.clone(),
+                                replace_all: false,
+                            }),
+                        };
+                        let res = exec_edit(&mut sandbox, &req).await.expect("exec_edit io");
+                        if cur_text == new_text {
+                            assert!(matches!(res, Err(ModelVisibleToolError::NoOpEdit { .. })));
+                        } else {
+                            shadow.files.insert("src/lib.rs".to_string(), new_text.into_bytes());
+                            let out = res.expect("edit should succeed");
+                            match out {
+                                ExoToolOutcome::Ok {
+                                    tracked_tree_mutated,
+                                    tracked_diff_nonempty_vs_base,
+                                    ..
+                                } => {
+                                    assert!(tracked_tree_mutated);
+                                    assert_eq!(tracked_diff_nonempty_vs_base, shadow.has_diff_vs_base());
+                                }
+                                ExoToolOutcome::ModelError { error, .. } => {
+                                    panic!("unexpected edit error: {error}")
+                                }
+                            }
+                        }
+                    }
+                    SandboxOp::EditCrlfFile { beta_val } => {
+                        let cur_bytes = shadow.files.get("win_crlf.txt").expect("win_crlf.txt").clone();
+                        let cur_str = String::from_utf8(cur_bytes).expect("utf8");
+                        // Supply LF-only `old`/`new` against a `\r\n` file to exercise CRLF preservation!
+                        let cur_lf = cur_str.replace("\r\n", "\n");
+                        let new_crlf = format!("header\r\nalpha = 10\r\nbeta = {beta_val}\r\n");
+                        let new_lf = new_crlf.replace("\r\n", "\n");
+                        let req = EditRequest {
+                            edits: NonEmptyVec::singleton(SingleFileEdit {
+                                path: WorkspaceRelPath::new("win_crlf.txt").expect("path"),
+                                old: cur_lf.clone(),
+                                new: new_lf.clone(),
+                                replace_all: false,
+                            }),
+                        };
+                        let res = exec_edit(&mut sandbox, &req).await.expect("exec_edit crlf");
+                        if cur_lf == new_lf {
+                            assert!(matches!(res, Err(ModelVisibleToolError::NoOpEdit { .. })));
+                        } else {
+                            shadow
+                                .files
+                                .insert("win_crlf.txt".to_string(), new_crlf.clone().into_bytes());
+                            let out = res.expect("crlf edit ok");
+                            assert!(matches!(
+                                out,
+                                ExoToolOutcome::Ok {
+                                    tracked_tree_mutated: true,
+                                    ..
+                                }
+                            ));
+                            let disk_bytes = std::fs::read(work_repo.join("win_crlf.txt")).expect("read crlf");
+                            assert_eq!(disk_bytes, new_crlf.into_bytes());
+                        }
+                    }
+                    SandboxOp::CreateNewSource { idx, payload } => {
+                        let rel_str = format!("src/extra_{idx}.rs");
+                        let body = format!("pub const EXTRA: &str = {payload:?};\n");
+                        let req = match shadow.files.get(&rel_str) {
+                            None => EditRequest {
+                                edits: NonEmptyVec::singleton(SingleFileEdit {
+                                    path: WorkspaceRelPath::new(&rel_str).expect("rel"),
+                                    old: String::new(),
+                                    new: body.clone(),
+                                    replace_all: false,
+                                }),
+                            },
+                            Some(existing) => {
+                                let old_str = String::from_utf8(existing.clone()).expect("utf8");
+                                EditRequest {
+                                    edits: NonEmptyVec::singleton(SingleFileEdit {
+                                        path: WorkspaceRelPath::new(&rel_str).expect("rel"),
+                                        old: old_str,
+                                        new: body.clone(),
+                                        replace_all: false,
+                                    }),
+                                }
+                            }
+                        };
+                        let res = exec_edit(&mut sandbox, &req).await.expect("create/edit extra");
+                        let changed = shadow.files.get(&rel_str) != Some(&body.clone().into_bytes());
+                        if !changed {
+                            assert!(matches!(res, Err(ModelVisibleToolError::NoOpEdit { .. })));
+                        } else {
+                            shadow.files.insert(rel_str, body.into_bytes());
+                            assert!(res.is_ok());
+                        }
+                    }
+                    SandboxOp::BashUntrackedCachesOnly { variant } => {
+                        let cmd = match variant {
+                            0 => "mkdir -p .pytest_cache/v/cache __pycache__ && echo '{}' > .pytest_cache/v/cache/nodeids && echo 'cov' > .coverage && echo 'pyc' > __pycache__/t.pyc",
+                            1 => "mkdir -p .mypy_cache .ruff_cache && echo '1' > .coverage.sub && echo 'm' > .mypy_cache/state.json && echo 's' > .exo_tmp_note",
+                            _ => "mkdir -p src/__pycache__ && echo 'x' > src/__pycache__/lib.cpython-313.pyc && echo 'ok' > .pytest_cache_dummy && rm -f .pytest_cache_dummy",
+                        };
+                        let out = exec_bash(
+                            &mut sandbox,
+                            &BashRequest {
+                                cmd: cmd.to_string(),
+                                timeout_ms: Some(10_000),
+                            },
+                        )
+                        .await
+                        .expect("exec_bash io")
+                        .expect("exec_bash ok");
+                        match out {
+                            ExoToolOutcome::Ok {
+                                tool,
+                                tracked_tree_mutated,
+                                tracked_diff_nonempty_vs_base,
+                                verification_passed,
+                                ..
+                            } => {
+                                assert_eq!(tool, ExoTool::Bash);
+                                assert!(
+                                    !tracked_tree_mutated,
+                                    "untracked cache artifacts MUST NEVER spoof tracked_tree_mutated!"
+                                );
+                                assert!(verification_passed);
+                                assert_eq!(tracked_diff_nonempty_vs_base, shadow.has_diff_vs_base());
+                            }
+                            ExoToolOutcome::ModelError { error, .. } => {
+                                panic!("unexpected bash error: {error}")
+                            }
+                        }
+                    }
+                    SandboxOp::CommitPass { label } => {
+                        let out = exec_commit(
+                            &mut sandbox,
+                            turn_id,
+                            &CommitRequest {
+                                message: label,
+                                verify_cmd: NonEmptyVec::from_head_tail(
+                                    "sh".to_string(),
+                                    [
+                                        "-c".to_string(),
+                                        "mkdir -p .pytest_cache && echo pass > .coverage".to_string(),
+                                    ],
+                                ),
+                            },
+                        )
+                        .await
+                        .expect("exec_commit io")
+                        .expect("commit verify passed");
+                        shadow.sealed.insert(turn_id, shadow.files.clone());
+                        match out {
+                            ExoToolOutcome::Ok {
+                                verification_passed,
+                                tracked_diff_nonempty_vs_base,
+                                ..
+                            } => {
+                                assert!(verification_passed);
+                                assert_eq!(tracked_diff_nonempty_vs_base, shadow.has_diff_vs_base());
+                            }
+                            ExoToolOutcome::ModelError { error, .. } => {
+                                panic!("unexpected commit error: {error}")
+                            }
+                        }
+                    }
+                    SandboxOp::CommitFailVerify => {
+                        let count_before = sandbox.checkpoints().len();
+                        let res = exec_commit(
+                            &mut sandbox,
+                            turn_id,
+                            &CommitRequest {
+                                message: "must not seal".to_string(),
+                                verify_cmd: NonEmptyVec::singleton("false".to_string()),
+                            },
+                        )
+                        .await
+                        .expect("exec_commit fail io");
+                        assert!(matches!(
+                            res,
+                            Err(ModelVisibleToolError::CommitVerificationFailed { .. })
+                        ));
+                        assert_eq!(sandbox.checkpoints().len(), count_before);
+                    }
+                    SandboxOp::RewindToCheckpoint { pick } => {
+                        if shadow.sealed.is_empty() {
+                            let res = exec_rewind(
+                                &mut sandbox,
+                                &RewindRequest {
+                                    to_turn: TurnId(99),
+                                    lesson: "no checkpoints yet".to_string(),
+                                },
+                            )
+                            .await
+                            .expect("rewind io");
+                            assert!(matches!(
+                                res,
+                                Err(ModelVisibleToolError::UnknownRewindTarget { .. })
+                            ));
+                        } else {
+                            let keys: Vec<TurnId> = shadow.sealed.keys().copied().collect();
+                            let target = keys[pick % keys.len()];
+                            let before_files = shadow.files.clone();
+                            let restored_files = shadow.sealed.get(&target).expect("target").clone();
+                            let out = exec_rewind(
+                                &mut sandbox,
+                                &RewindRequest {
+                                    to_turn: target,
+                                    lesson: "revert dead end".to_string(),
+                                },
+                            )
+                            .await
+                            .expect("rewind io")
+                            .expect("rewind ok");
+                            shadow.files = restored_files;
+                            shadow.sealed.retain(|&k, _| k <= target);
+                            match out {
+                                ExoToolOutcome::Ok {
+                                    tracked_tree_mutated,
+                                    tracked_diff_nonempty_vs_base,
+                                    ..
+                                } => {
+                                    assert_eq!(tracked_tree_mutated, before_files != shadow.files);
+                                    assert_eq!(
+                                        tracked_diff_nonempty_vs_base,
+                                        shadow.has_diff_vs_base()
+                                    );
+                                }
+                                ExoToolOutcome::ModelError { error, .. } => {
+                                    panic!("unexpected rewind error: {error}")
+                                }
+                            }
+                        }
+                    }
+                    SandboxOp::DirtyTimeoutBashMutation {
+                        tag,
+                        delete_obsolete,
+                    } => {
+                        let new_cancel =
+                            format!("pub fn cancel_flag() -> &'static str {{\n    \"{tag}\"\n}}\n");
+                        let mut script = format!(
+                            "printf 'pub fn cancel_flag() -> &\\x27static str {{\\n    \"%s\"\\n}}\\n' '{tag}' > src/cancel.rs && mkdir -p .pytest_cache && echo dirty > .coverage"
+                        );
+                        shadow
+                            .files
+                            .insert("src/cancel.rs".to_string(), new_cancel.into_bytes());
+                        if delete_obsolete && shadow.files.remove("obsolete.txt").is_some() {
+                            script.push_str(" && rm -f obsolete.txt");
+                        }
+                        let out = exec_bash(
+                            &mut sandbox,
+                            &BashRequest {
+                                cmd: script,
+                                timeout_ms: Some(10_000),
+                            },
+                        )
+                        .await
+                        .expect("dirty bash io")
+                        .expect("dirty bash ok");
+                        assert!(matches!(out, ExoToolOutcome::Ok { .. }));
+                    }
+                }
+            }
+
+            // Final `Boa`-killer oracle: extract git patch against `base_git_rev` (including any
+            // uncommitted `@` working-copy mutations) and apply onto a pristine `base_git_rev` clone!
+            let patch = sandbox
+                .extract_git_patch_against_base()
+                .await
+                .expect("extract_git_patch_against_base");
+
+            if !shadow.has_diff_vs_base() {
+                assert!(
+                    patch.trim().is_empty(),
+                    "expected empty patch when shadow tree matches base, got:\n{patch}"
+                );
+            } else {
+                assert!(
+                    !patch.trim().is_empty(),
+                    "non-empty shadow tree vs base MUST produce non-empty git patch even when uncommitted!"
+                );
+                let clone_dir = case_tmp.path().join("pristine_clone");
+                copy_dir_recursive(&tmpl.git_only_path, &clone_dir);
+                let patch_file = case_tmp.path().join("salvaged.patch");
+                std::fs::write(&patch_file, patch.as_bytes()).expect("write patch");
+
+                let apply_out = Command::new("git")
+                    .args(["apply", "--whitespace=nowarn"])
+                    .arg(&patch_file)
+                    .current_dir(&clone_dir)
+                    .output()
+                    .expect("git apply");
+                assert!(
+                    apply_out.status.success(),
+                    "git apply failed: {}\nPatch:\n{patch}",
+                    String::from_utf8_lossy(&apply_out.stderr)
+                );
+
+                let applied_tree = read_non_vcs_tree(&clone_dir);
+                assert_eq!(
+                    applied_tree, shadow.files,
+                    "patched pristine clone diverged from shadow file tree!"
+                );
+            }
+        });
+    }
+}
+
+#[tokio::test]
+async fn workspace_lease_enforces_owned_paths_on_edit_and_rolls_back_bash_escapes() {
+    let tmpl = template_repo();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    copy_dir_recursive(&tmpl.git_only_path, &repo);
+
+    let mut allowed = BTreeSet::new();
+    allowed.insert(WorkspaceRelPath::new("src/cancel.rs").expect("rel"));
+    let lease = WorkspaceLease {
+        actor_id: ActorId::new("impl/cancel").expect("actor"),
+        owned_paths: OwnedPathSet::Prefixes(allowed),
+        read_only: false,
+    };
+
+    let mut sandbox = JjSandbox::init_or_attach(InProcessGuestPort::new(&repo), lease)
+        .await
+        .expect("init");
+
+    // 1. Direct `Edit` outside `owned_paths` is rejected before touching disk.
+    let forbidden_edit = exec_edit(
+        &mut sandbox,
+        &EditRequest {
+            edits: NonEmptyVec::singleton(SingleFileEdit {
+                path: WorkspaceRelPath::new("src/lib.rs").expect("path"),
+                old: "    1".to_string(),
+                new: "    99".to_string(),
+                replace_all: false,
+            }),
+        },
+    )
+    .await
+    .expect("exec_edit io");
+    assert!(matches!(
+        forbidden_edit,
+        Err(ModelVisibleToolError::OutsideWorkspaceLease { .. })
+    ));
+
+    // 2. `Bash` mutating `src/lib.rs` outside `owned_paths` is detected and rolled back via `jj op restore`!
+    let forbidden_bash = exec_bash(
+        &mut sandbox,
+        &BashRequest {
+            cmd: "echo '// unauthorized' >> src/lib.rs".to_string(),
+            timeout_ms: Some(5_000),
+        },
+    )
+    .await
+    .expect("exec_bash io");
+    assert!(matches!(
+        forbidden_bash,
+        Err(ModelVisibleToolError::OutsideWorkspaceLease { .. })
+    ));
+    assert_eq!(
+        std::fs::read(repo.join("src/lib.rs")).expect("read src/lib.rs"),
+        tmpl.base_files["src/lib.rs"]
+    );
+
+    // 3. `Read`, `Rg`, `checkout_workspace`, and `Respond` work cleanly without mutating tracked digest.
+    let read_out = exec_read(
+        &sandbox,
+        &ReadRequest {
+            spans: NonEmptyVec::singleton(LineSpanSpec {
+                path: WorkspaceRelPath::new("src/cancel.rs").expect("path"),
+                lo: Some(1),
+                hi: Some(5),
+            }),
+        },
+    )
+    .await
+    .expect("read io")
+    .expect("read ok");
+    assert!(matches!(
+        read_out,
+        ExoToolOutcome::Ok {
+            tracked_tree_mutated: false,
+            ..
+        }
+    ));
+
+    let rg_out = exec_rg(
+        &sandbox,
+        &RgRequest {
+            pat: "cancel_flag".to_string(),
+            path: WorkspaceRelPath::root_dot(),
+            max_hits: 10,
+            offset: 0,
+            glob: Some("*.rs".to_string()),
+            case_insensitive: false,
+            context_lines: 1,
+        },
+    )
+    .await
+    .expect("rg io")
+    .expect("rg ok");
+    assert!(matches!(
+        rg_out,
+        ExoToolOutcome::Ok {
+            tracked_tree_mutated: false,
+            ..
+        }
+    ));
+
+    let sub_actor = ActorId::new("tests/verifier").expect("sub actor");
+    let ws_dir = sandbox
+        .checkout_workspace(&sub_actor)
+        .await
+        .expect("checkout_workspace");
+    assert_eq!(ws_dir, ".exo_workspaces/tests+verifier");
+    assert!(!sandbox
+        .tracked_tree_digest()
+        .await
+        .expect("digest")
+        .non_empty_vs_base);
+
+    let resp_out = exec_respond(
+        &sandbox,
+        &RespondRequest {
+            summary: "verified".to_string(),
+            changed_paths: Vec::new(),
+        },
+    )
+    .await
+    .expect("respond io")
+    .expect("respond ok");
+    assert!(matches!(
+        resp_out,
+        ExoToolOutcome::Ok {
+            tool: ExoTool::Respond,
+            ..
+        }
+    ));
+
+    // 4. Regression check: hyphen-prefixed bullet commit messages (`"- fix ..."`) seal cleanly.
+    let edit_allowed = exec_edit(
+        &mut sandbox,
+        &EditRequest {
+            edits: NonEmptyVec::singleton(SingleFileEdit {
+                path: WorkspaceRelPath::new("src/cancel.rs").expect("path"),
+                old: "\"initial\"".to_string(),
+                new: "\"updated\"".to_string(),
+                replace_all: false,
+            }),
+        },
+    )
+    .await
+    .expect("edit allowed")
+    .expect("edit ok");
+    assert!(matches!(edit_allowed, ExoToolOutcome::Ok { .. }));
+
+    let bullet_commit = exec_commit(
+        &mut sandbox,
+        TurnId(0),
+        &CommitRequest {
+            message: "- fix bullet-prefixed message".to_string(),
+            verify_cmd: NonEmptyVec::singleton("true".to_string()),
+        },
+    )
+    .await
+    .expect("bullet commit io")
+    .expect("bullet commit ok");
+    assert!(matches!(
+        bullet_commit,
+        ExoToolOutcome::Ok {
+            verification_passed: true,
+            ..
+        }
+    ));
+}

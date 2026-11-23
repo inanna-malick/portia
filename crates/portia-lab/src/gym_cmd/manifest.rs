@@ -3,7 +3,11 @@
 
 use super::error::GymManifestError;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::path::Path;
+
+/// Schema version tag written into imported [`DeepSweTaskManifest`] JSON files.
+pub const DEEPSWE_MANIFEST_SCHEMA_VERSION: &str = "portia-deepswe-manifest-v1";
 
 /// Frozen SHA-256 of `"\n".join(sorted(dev_task_ids))` for the 30-task `DeepSWE v1.1` dev split (`seed = 42`).
 pub const FROZEN_DEEPSWE_DEV30_SHA256: &str =
@@ -36,6 +40,15 @@ impl GymSuiteFilter {
             other => Self::SingleTask(other.to_string()),
         }
     }
+
+    #[must_use]
+    pub fn label(&self) -> &str {
+        match self {
+            Self::Canary5 => "canary5",
+            Self::Dev30 => "dev30",
+            Self::SingleTask(id) => id.as_str(),
+        }
+    }
 }
 
 /// Containerized `DeepSWE v1.1` task specification (`WORKDIR /app`, `--network none`, `ADR-04`).
@@ -53,6 +66,59 @@ pub struct DeepSweTaskSpec {
     pub memory_mb: u64,
 }
 
+impl DeepSweTaskSpec {
+    pub fn validate(&self) -> Result<(), GymManifestError> {
+        if self.task_id.trim().is_empty() {
+            return Err(GymManifestError::InvalidTaskContract {
+                task_id: self.task_id.clone(),
+                detail: "task_id must not be empty".to_string(),
+            });
+        }
+        if self.workdir != "/app" {
+            return Err(GymManifestError::InvalidTaskContract {
+                task_id: self.task_id.clone(),
+                detail: format!("workdir must be \"/app\", got {:?}", self.workdir),
+            });
+        }
+        if self.task_image.trim().is_empty() {
+            return Err(GymManifestError::InvalidTaskContract {
+                task_id: self.task_id.clone(),
+                detail: "task_image must not be empty".to_string(),
+            });
+        }
+        if self.instruction_markdown.trim().is_empty() {
+            return Err(GymManifestError::InvalidTaskContract {
+                task_id: self.task_id.clone(),
+                detail: "instruction_markdown must not be empty".to_string(),
+            });
+        }
+        if self.cpus == 0 || self.memory_mb == 0 {
+            return Err(GymManifestError::InvalidTaskContract {
+                task_id: self.task_id.clone(),
+                detail: format!(
+                    "cpus ({}) and memory_mb ({}) must be > 0",
+                    self.cpus, self.memory_mb
+                ),
+            });
+        }
+        if self.agent_timeout_secs == 0 || self.verifier_timeout_secs == 0 {
+            return Err(GymManifestError::InvalidTaskContract {
+                task_id: self.task_id.clone(),
+                detail: "agent_timeout_secs and verifier_timeout_secs must be > 0".to_string(),
+            });
+        }
+        if let Some(rev) = &self.base_git_rev {
+            if rev.trim().is_empty() || !rev.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(GymManifestError::InvalidTaskContract {
+                    task_id: self.task_id.clone(),
+                    detail: format!("base_git_rev {rev:?} must be non-empty ASCII hex"),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Frozen JSON manifest of imported `DeepSWE v1.1` tasks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeepSweTaskManifest {
@@ -61,15 +127,360 @@ pub struct DeepSweTaskManifest {
     pub tasks: Vec<DeepSweTaskSpec>,
 }
 
+impl DeepSweTaskManifest {
+    /// Filter tasks according to `suite`, failing closed on empty selection.
+    pub fn select_tasks(
+        &self,
+        suite: &GymSuiteFilter,
+    ) -> Result<Vec<DeepSweTaskSpec>, GymManifestError> {
+        let selected: Vec<DeepSweTaskSpec> = match suite {
+            GymSuiteFilter::Canary5 => CANARY_5_TASK_IDS
+                .iter()
+                .filter_map(|&cid| self.tasks.iter().find(|t| t.task_id == cid).cloned())
+                .collect(),
+            GymSuiteFilter::Dev30 => self.tasks.clone(),
+            GymSuiteFilter::SingleTask(target) => self
+                .tasks
+                .iter()
+                .filter(|t| &t.task_id == target)
+                .cloned()
+                .collect(),
+        };
+
+        if selected.is_empty() {
+            return Err(GymManifestError::EmptySuiteSelection {
+                filter: suite.label().to_string(),
+            });
+        }
+        Ok(selected)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RawSplitsJson {
+    dev_task_ids: Vec<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawMetadataSection {
+    #[serde(default)]
+    task_id: Option<String>,
+    #[serde(default)]
+    base_commit_hash: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawAgentSection {
+    #[serde(default)]
+    network_mode: Option<String>,
+    #[serde(default)]
+    timeout_sec: Option<f64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawVerifierEnvSection {
+    #[serde(default)]
+    cpus: Option<u32>,
+    #[serde(default)]
+    memory_mb: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawVerifierSection {
+    #[serde(default)]
+    network_mode: Option<String>,
+    #[serde(default)]
+    timeout_sec: Option<f64>,
+    #[serde(default)]
+    environment: Option<RawVerifierEnvSection>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawEnvironmentSection {
+    #[serde(default)]
+    docker_image: Option<String>,
+    #[serde(default)]
+    workdir: Option<String>,
+    #[serde(default)]
+    cpus: Option<u32>,
+    #[serde(default)]
+    memory_mb: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawTaskToml {
+    #[serde(default)]
+    metadata: RawMetadataSection,
+    #[serde(default)]
+    agent: RawAgentSection,
+    #[serde(default)]
+    verifier: RawVerifierSection,
+    #[serde(default)]
+    environment: RawEnvironmentSection,
+}
+
+fn is_airgapped_network_mode(mode: &str) -> bool {
+    matches!(mode.trim(), "no-network" | "none")
+}
+
+/// Compute a deterministic 16-hex-char content digest over `<task>/tests/` files for verifier image caching.
+pub fn compute_tests_dir_sha16(tests_dir: &Path) -> Result<String, GymManifestError> {
+    let rd = std::fs::read_dir(tests_dir).map_err(|source| GymManifestError::Io {
+        path: tests_dir.display().to_string(),
+        source,
+    })?;
+    let mut files = Vec::new();
+    for entry_res in rd {
+        let entry = entry_res.map_err(|source| GymManifestError::Io {
+            path: tests_dir.display().to_string(),
+            source,
+        })?;
+        let path = entry.path();
+        if path.is_file() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            files.push((name, path));
+        }
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut hasher = Sha256::new();
+    for (name, path) in files {
+        let bytes = std::fs::read(&path).map_err(|source| GymManifestError::Io {
+            path: path.display().to_string(),
+            source,
+        })?;
+        hasher.update(name.as_bytes());
+        hasher.update([0u8]);
+        hasher.update((bytes.len() as u64).to_be_bytes());
+        hasher.update(&bytes);
+    }
+    let hex_full = hex::encode(hasher.finalize());
+    Ok(hex_full[..16].to_string())
+}
+
+/// Compute the canonical SHA-256 of sorted `dev_task_ids` (`"\n".join(sorted(ids))`).
+#[must_use]
+pub fn compute_dev_split_sha256(dev_task_ids: &[String]) -> String {
+    let mut sorted = dev_task_ids.to_vec();
+    sorted.sort();
+    let joined = sorted.join("\n");
+    hex::encode(Sha256::digest(joined.as_bytes()))
+}
+
 /// Import a `DeepSWE v1.1` checkout directory and split file into a validated [`DeepSweTaskManifest`].
 pub fn import_deepswe_manifest(
-    _deepswe_root: &Path,
-    _split_json: Option<&Path>,
+    deepswe_root: &Path,
+    split_json: Option<&Path>,
 ) -> Result<DeepSweTaskManifest, GymManifestError> {
-    todo!("@scaffold: Station 3")
+    let resolved_split_path = match split_json {
+        Some(p) => p.to_path_buf(),
+        None => {
+            let direct = deepswe_root.join("splits.json");
+            if direct.is_file() {
+                direct
+            } else {
+                deepswe_root.join("configs").join("splits.json")
+            }
+        }
+    };
+
+    let raw_splits =
+        std::fs::read_to_string(&resolved_split_path).map_err(|source| GymManifestError::Io {
+            path: resolved_split_path.display().to_string(),
+            source,
+        })?;
+    let parsed_splits: RawSplitsJson =
+        serde_json::from_str(&raw_splits).map_err(|err| GymManifestError::Parse {
+            path: resolved_split_path.display().to_string(),
+            detail: err.to_string(),
+        })?;
+
+    let actual_digest = compute_dev_split_sha256(&parsed_splits.dev_task_ids);
+    if actual_digest != FROZEN_DEEPSWE_DEV30_SHA256 {
+        return Err(GymManifestError::Dev30SplitDigestMismatch {
+            expected: FROZEN_DEEPSWE_DEV30_SHA256.to_string(),
+            actual: actual_digest,
+        });
+    }
+
+    let mut sorted_ids = parsed_splits.dev_task_ids;
+    sorted_ids.sort();
+
+    let tasks_dir = if deepswe_root.join("tasks").is_dir() {
+        deepswe_root.join("tasks")
+    } else {
+        deepswe_root.to_path_buf()
+    };
+
+    let mut tasks = Vec::with_capacity(sorted_ids.len());
+    for task_id in sorted_ids {
+        let task_dir = tasks_dir.join(&task_id);
+        let toml_path = task_dir.join("task.toml");
+        let instruction_path = task_dir.join("instruction.md");
+        let tests_dir = task_dir.join("tests");
+        let test_sh_path = tests_dir.join("test.sh");
+
+        let raw_toml = std::fs::read_to_string(&toml_path).map_err(|source| {
+            GymManifestError::Io {
+                path: toml_path.display().to_string(),
+                source,
+            }
+        })?;
+        let parsed_toml: RawTaskToml =
+            toml::from_str(&raw_toml).map_err(|err| GymManifestError::Parse {
+                path: toml_path.display().to_string(),
+                detail: err.to_string(),
+            })?;
+
+        if let Some(meta_id) = &parsed_toml.metadata.task_id {
+            if meta_id != &task_id {
+                return Err(GymManifestError::InvalidTaskContract {
+                    task_id: task_id.clone(),
+                    detail: format!(
+                        "task.toml metadata.task_id {meta_id:?} does not match directory {task_id:?}"
+                    ),
+                });
+            }
+        }
+
+        let agent_net = parsed_toml
+            .agent
+            .network_mode
+            .as_deref()
+            .unwrap_or("");
+        if !is_airgapped_network_mode(agent_net) {
+            return Err(GymManifestError::InvalidTaskContract {
+                task_id: task_id.clone(),
+                detail: format!(
+                    "agent.network_mode must be \"no-network\" or \"none\" (--network none), got {agent_net:?}"
+                ),
+            });
+        }
+
+        if let Some(ver_net) = parsed_toml.verifier.network_mode.as_deref() {
+            if !is_airgapped_network_mode(ver_net) {
+                return Err(GymManifestError::InvalidTaskContract {
+                    task_id: task_id.clone(),
+                    detail: format!(
+                        "verifier.network_mode must be \"no-network\" or \"none\" (--network none), got {ver_net:?}"
+                    ),
+                });
+            }
+        }
+
+        let workdir = parsed_toml
+            .environment
+            .workdir
+            .unwrap_or_else(|| "/app".to_string());
+        if workdir != "/app" {
+            return Err(GymManifestError::InvalidTaskContract {
+                task_id: task_id.clone(),
+                detail: format!("task workdir must be \"/app\", got {workdir:?}"),
+            });
+        }
+
+        let task_image = parsed_toml
+            .environment
+            .docker_image
+            .unwrap_or_default();
+        if task_image.trim().is_empty() {
+            return Err(GymManifestError::InvalidTaskContract {
+                task_id: task_id.clone(),
+                detail: "environment.docker_image missing or empty in task.toml".to_string(),
+            });
+        }
+
+        let instruction_markdown =
+            std::fs::read_to_string(&instruction_path).map_err(|source| GymManifestError::Io {
+                path: instruction_path.display().to_string(),
+                source,
+            })?;
+
+        if !test_sh_path.is_file() {
+            return Err(GymManifestError::InvalidTaskContract {
+                task_id: task_id.clone(),
+                detail: format!("missing verifier script {}", test_sh_path.display()),
+            });
+        }
+
+        let sha16 = compute_tests_dir_sha16(&tests_dir)?;
+        let verifier_image = Some(format!("portia-deepswe-verifier:{task_id}-{sha16}"));
+
+        let agent_timeout_secs = parsed_toml
+            .agent
+            .timeout_sec
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map_or(10_800, |v| v.round() as u64);
+        let verifier_timeout_secs = parsed_toml
+            .verifier
+            .timeout_sec
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map_or(1_800, |v| v.round() as u64);
+
+        let cpus = parsed_toml
+            .environment
+            .cpus
+            .or_else(|| parsed_toml.verifier.environment.as_ref().and_then(|e| e.cpus))
+            .unwrap_or(2);
+        let memory_mb = parsed_toml
+            .environment
+            .memory_mb
+            .or_else(|| {
+                parsed_toml
+                    .verifier
+                    .environment
+                    .as_ref()
+                    .and_then(|e| e.memory_mb)
+            })
+            .unwrap_or(8_192);
+
+        let spec = DeepSweTaskSpec {
+            task_id,
+            task_image,
+            verifier_image,
+            workdir,
+            base_git_rev: parsed_toml.metadata.base_commit_hash,
+            instruction_markdown,
+            agent_timeout_secs,
+            verifier_timeout_secs,
+            cpus,
+            memory_mb,
+        };
+        spec.validate()?;
+        tasks.push(spec);
+    }
+
+    Ok(DeepSweTaskManifest {
+        schema_version: DEEPSWE_MANIFEST_SCHEMA_VERSION.to_string(),
+        split_sha256: actual_digest,
+        tasks,
+    })
 }
 
 /// Load and validate a pre-imported [`DeepSweTaskManifest`] JSON file.
-pub fn load_gym_manifest_json(_path: &Path) -> Result<DeepSweTaskManifest, GymManifestError> {
-    todo!("@scaffold: Station 3")
+pub fn load_gym_manifest_json(path: &Path) -> Result<DeepSweTaskManifest, GymManifestError> {
+    let raw = std::fs::read_to_string(path).map_err(|source| GymManifestError::Io {
+        path: path.display().to_string(),
+        source,
+    })?;
+    let manifest: DeepSweTaskManifest =
+        serde_json::from_str(&raw).map_err(|err| GymManifestError::Parse {
+            path: path.display().to_string(),
+            detail: err.to_string(),
+        })?;
+    if manifest.split_sha256 != FROZEN_DEEPSWE_DEV30_SHA256 {
+        return Err(GymManifestError::Dev30SplitDigestMismatch {
+            expected: FROZEN_DEEPSWE_DEV30_SHA256.to_string(),
+            actual: manifest.split_sha256,
+        });
+    }
+    if manifest.tasks.is_empty() {
+        return Err(GymManifestError::EmptySuiteSelection {
+            filter: "manifest.tasks".to_string(),
+        });
+    }
+    for task in &manifest.tasks {
+        task.validate()?;
+    }
+    Ok(manifest)
 }

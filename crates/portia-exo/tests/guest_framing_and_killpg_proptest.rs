@@ -1,0 +1,351 @@
+//! Real `portia-exo-guest` binary stdio pipe framing, `8`-way `> 256 KiB` concurrent request +
+//! interleaved `stderr` ring isolation, CRLF-preserving `Edit` + `old == new` rejection, and
+//! `< 100 ms` `process_group(0)` `SIGKILL` (`killpg`) cancellation suite (`ADR-09`).
+
+use portia_exo::sandbox::{
+    decode_guest_frame, encode_guest_frame, read_guest_frame_async, ContainerGuestClient,
+    GuestEnvelope, GuestExecPort, GuestOp, GuestOpReply, GUEST_PROTOCOL_VERSION,
+    MAX_GUEST_FRAME_BYTES,
+};
+use portia_exo::{
+    EditRequest, LineSpanSpec, ModelVisibleToolError, NonEmptyVec, ReadRequest, SingleFileEdit,
+    WorkspaceRelPath,
+};
+use proptest::prelude::*;
+use std::collections::BTreeMap;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+fn guest_bin_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_portia-exo-guest"))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn eight_concurrent_256kib_requests_with_interleaved_stderr_noise_have_zero_corruption() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ws_dir = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws_dir).expect("mkdir ws");
+
+    // Prepopulate 8 distinct `> 256 KiB` files (~300 KiB each) with deterministic per-slot content.
+    let mut expected_payloads = Vec::with_capacity(8);
+    for slot in 0..8usize {
+        let mut content = String::with_capacity(310 * 1024);
+        let line_count = 4_200usize;
+        for line_idx in 1..=line_count {
+            content.push_str(&format!(
+                "slot={slot:02} line={line_idx:05} payload=0123456789abcdef_GHIJKLMNOPQRSTUVWXYZ_0123456789\n"
+            ));
+        }
+        assert!(
+            content.len() > 256 * 1024,
+            "payload size {} must exceed 256 KiB",
+            content.len()
+        );
+        let file_name = format!("blob_{slot}.txt");
+        std::fs::write(ws_dir.join(&file_name), content.as_bytes()).expect("write blob");
+        expected_payloads.push((file_name, line_count, content));
+    }
+
+    // Wrap the real `portia-exo-guest` binary in a thin shell launcher that concurrently streams
+    // > 16 KiB of interleaved `stderr` noise onto FD 2 while `exec`ing `portia-exo-guest` on FD 0/1/2.
+    let wrapper_path = tmp.path().join("noisy_guest_launcher.sh");
+    let real_bin = guest_bin_path();
+    let wrapper_script = format!(
+        "#!/bin/sh\n(i=0; while [ $i -lt 180 ]; do printf '[stderr-noise-%04d] abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz\\n' \"$i\" >&2; i=$((i+1)); done) &\nexec {:?} \"$@\"\n",
+        real_bin.display().to_string()
+    );
+    std::fs::write(&wrapper_path, wrapper_script.as_bytes()).expect("write wrapper");
+    std::fs::set_permissions(&wrapper_path, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod +x wrapper");
+
+    let client = Arc::new(
+        ContainerGuestClient::spawn_local_guest_process(&wrapper_path, &ws_dir)
+            .await
+            .expect("spawn noisy portia-exo-guest"),
+    );
+
+    let mut handles = Vec::with_capacity(8);
+    for (slot, (file_name, line_count, expected_raw)) in expected_payloads.into_iter().enumerate() {
+        let c = Arc::clone(&client);
+        handles.push(tokio::spawn(async move {
+            let reply = c
+                .exec_guest_op(GuestOp::Read(ReadRequest {
+                    spans: NonEmptyVec::singleton(LineSpanSpec {
+                        path: WorkspaceRelPath::new(&file_name).expect("rel path"),
+                        lo: Some(1),
+                        hi: Some(line_count),
+                    }),
+                }))
+                .await
+                .expect("concurrent >256 KiB Read RPC");
+
+            match reply {
+                GuestOpReply::ReadDone {
+                    excerpts,
+                    continuation,
+                } => {
+                    assert!(continuation.is_none());
+                    assert_eq!(excerpts.len(), 1);
+                    let ex = &excerpts[0];
+                    assert_eq!(ex.lo, 1);
+                    assert_eq!(ex.hi, line_count);
+                    assert_eq!(ex.total_lines, line_count);
+                    assert!(
+                        ex.numbered_text.len() > 256 * 1024,
+                        "returned frame for slot {slot} must exceed 256 KiB"
+                    );
+                    let reconstructed: String = ex
+                        .numbered_text
+                        .lines()
+                        .map(|l| {
+                            let (_num, body) = l.split_once('\t').expect("numbered tab separator");
+                            format!("{body}\n")
+                        })
+                        .collect();
+                    assert_eq!(reconstructed, expected_raw, "zero byte corruption on slot {slot}");
+                }
+                other => panic!("unexpected reply on slot {slot}: {other:?}"),
+            }
+        }));
+    }
+
+    for h in handles {
+        h.await.expect("join concurrent task");
+    }
+
+    // Allow background stderr writer to finish and verify bounded 8 KiB ring isolation.
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    let stderr_ring = client.recent_stderr_lossy();
+    assert!(!stderr_ring.is_empty(), "stderr ring should capture guest stderr noise");
+    assert!(
+        stderr_ring.len() <= 8 * 1024,
+        "stderr ring ({}) must stay bounded at 8 KiB",
+        stderr_ring.len()
+    );
+
+    client.shutdown().await.expect("clean guest shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_guard_reaps_sigterm_ignoring_process_group_under_100ms() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let late_file = tmp.path().join("late");
+    let ready_file = tmp.path().join("ready");
+
+    let client = Arc::new(
+        ContainerGuestClient::spawn_local_guest_process(&guest_bin_path(), tmp.path())
+            .await
+            .expect("spawn guest"),
+    );
+
+    let client_run = Arc::clone(&client);
+    let mut cmd_fut = Box::pin(async move {
+        client_run
+            .exec_guest_op(GuestOp::RunCommand {
+                program: "sh".to_string(),
+                args: vec![
+                    "-c".to_string(),
+                    "trap '' TERM; touch ready; (trap '' TERM; sleep 10; touch late) & wait"
+                        .to_string(),
+                ],
+                cwd: ".".to_string(),
+                env: BTreeMap::new(),
+                timeout_ms: 30_000,
+                spill_limit_bytes: 0,
+            })
+            .await
+    });
+
+    // Poll `cmd_fut` until `ready` sentinel confirms the SIGTERM-ignoring process group is live.
+    let wait_ready = async {
+        while !ready_file.exists() {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    };
+    tokio::select! {
+        res = &mut cmd_fut => panic!("sleep 10 exited prematurely: {res:?}"),
+        () = wait_ready => {}
+    }
+
+    // Drop `cmd_fut` (`PendingRequestCancelGuard::drop`) and time full cancellation + live guest responsiveness!
+    let cancel_started = Instant::now();
+    drop(cmd_fut);
+
+    let ping = client
+        .exec_guest_op(GuestOp::Handshake {
+            expected_version: GUEST_PROTOCOL_VERSION,
+        })
+        .await
+        .expect("guest responsive immediately after cancel");
+    let cancel_elapsed = cancel_started.elapsed();
+    assert!(
+        matches!(ping, GuestOpReply::Handshaken { .. }),
+        "expected Handshaken after cancel"
+    );
+    assert!(
+        cancel_elapsed < Duration::from_millis(100),
+        "process-group cancel + guest roundtrip took {cancel_elapsed:?} (>= 100 ms)"
+    );
+
+    // Also verify built-in `timeout_ms` process-group `SIGKILL` reaper under 100 ms.
+    let timeout_started = Instant::now();
+    let timeout_reply = client
+        .exec_guest_op(GuestOp::RunCommand {
+            program: "sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                "trap '' TERM; (trap '' TERM; sleep 10; touch late) & wait".to_string(),
+            ],
+            cwd: ".".to_string(),
+            env: BTreeMap::new(),
+            timeout_ms: 25,
+            spill_limit_bytes: 0,
+        })
+        .await
+        .expect("timed RunCommand");
+    let timeout_elapsed = timeout_started.elapsed();
+    assert!(
+        timeout_elapsed < Duration::from_millis(100),
+        "25ms timeout + killpg reaper took {timeout_elapsed:?} (>= 100 ms)"
+    );
+    match timeout_reply {
+        GuestOpReply::CommandDone(out) => assert!(out.timed_out),
+        other => panic!("expected CommandDone(timed_out=true), got {other:?}"),
+    }
+
+    assert!(!late_file.exists(), "reaped process group must never touch `late`");
+    client.shutdown().await.expect("shutdown");
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(
+        std::env::var("PROPTEST_CASES")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(32)
+    ))]
+
+    #[test]
+    fn guest_edit_preserves_crlf_rejects_noop_and_frames_survive_chunk_splits(
+        lines in proptest::collection::vec("[a-zA-Z0-9_ =:\"\\\\]{1,28}", 3..=10),
+        target_idx in 0usize..10usize,
+        replacement in "[a-zA-Z0-9_ =]{2,24}",
+        split_point in 1usize..64usize,
+    ) {
+        let idx = target_idx % lines.len();
+        let mut unique_lines: Vec<String> = lines
+            .into_iter()
+            .enumerate()
+            .map(|(i, s)| format!("L{i:02}_{s}"))
+            .collect();
+        let old_line = unique_lines[idx].clone();
+        let new_line = format!("REPLACED_{idx:02}_{replacement}");
+
+        let crlf_doc: String = unique_lines.iter().map(|l| format!("{l}\r\n")).collect();
+        unique_lines[idx] = new_line.clone();
+        let expected_crlf_doc: String = unique_lines.iter().map(|l| format!("{l}\r\n")).collect();
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let file_path = tmp.path().join("crlf_target.py");
+        std::fs::write(&file_path, crlf_doc.as_bytes()).expect("write crlf file");
+
+        // 1. `old == new` must fail closed with `ModelVisibleToolError::NoOpEdit`.
+        let noop_reply = portia_exo::sandbox::execute_guest_op(
+            tmp.path(),
+            GuestOp::Edit(EditRequest {
+                edits: NonEmptyVec::singleton(SingleFileEdit {
+                    path: WorkspaceRelPath::new("crlf_target.py").expect("path"),
+                    old: old_line.clone(),
+                    new: old_line.clone(),
+                    replace_all: false,
+                }),
+            }),
+        );
+        let is_noop = matches!(
+            noop_reply,
+            GuestOpReply::ModelError(ModelVisibleToolError::NoOpEdit { .. })
+        );
+        prop_assert!(is_noop, "expected NoOpEdit for old == new");
+        prop_assert_eq!(std::fs::read(&file_path).expect("unchanged"), crlf_doc.as_bytes());
+
+        // 2. Multi-line LF `old`/`new` against CRLF file preserves `\r\n` across every line!
+        let next_idx = (idx + 1) % unique_lines.len();
+        let edit_req = if idx + 1 < unique_lines.len() {
+            let old_pair_lf = format!("{old_line}\n{}", unique_lines[next_idx]);
+            let new_pair_lf = format!("{new_line}\n{}", unique_lines[next_idx]);
+            EditRequest {
+                edits: NonEmptyVec::singleton(SingleFileEdit {
+                    path: WorkspaceRelPath::new("crlf_target.py").expect("path"),
+                    old: old_pair_lf,
+                    new: new_pair_lf,
+                    replace_all: false,
+                }),
+            }
+        } else {
+            EditRequest {
+                edits: NonEmptyVec::singleton(SingleFileEdit {
+                    path: WorkspaceRelPath::new("crlf_target.py").expect("path"),
+                    old: format!("{old_line}\r\n"),
+                    new: format!("{new_line}\r\n"),
+                    replace_all: false,
+                }),
+            }
+        };
+
+        let edit_reply = portia_exo::sandbox::execute_guest_op(tmp.path(), GuestOp::Edit(edit_req.clone()));
+        let edit_ok = matches!(edit_reply, GuestOpReply::EditDone { .. });
+        prop_assert!(edit_ok, "expected EditDone");
+        let after_bytes = std::fs::read(&file_path).expect("read after edit");
+        prop_assert_eq!(after_bytes, expected_crlf_doc.into_bytes());
+
+        // 3. Streaming chunk-split homomorphism on 4-byte BE length-prefixed `GuestEnvelope`.
+        let env = GuestEnvelope {
+            seq: 42,
+            op: GuestOp::Edit(edit_req),
+        };
+        let encoded = encode_guest_frame(&env).expect("encode_guest_frame");
+        let decoded_body: GuestEnvelope = decode_guest_frame(&encoded[4..]).expect("decode body");
+        prop_assert_eq!(&decoded_body, &env);
+
+        let cut = split_point.min(encoded.len() - 1);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("rt");
+        let async_decoded: Option<GuestEnvelope> = rt.block_on(async {
+            let (mut writer, mut reader) = tokio::io::duplex(encoded.len() + 64);
+            use tokio::io::AsyncWriteExt;
+            writer.write_all(&encoded[..cut]).await.expect("part 1");
+            writer.write_all(&encoded[cut..]).await.expect("part 2");
+            drop(writer);
+            read_guest_frame_async(&mut reader).await.expect("read split frame")
+        });
+        prop_assert_eq!(async_decoded, Some(env));
+    }
+}
+
+#[test]
+fn guest_wire_rejects_oversized_and_truncated_frames() {
+    let huge = "x".repeat(MAX_GUEST_FRAME_BYTES + 128);
+    assert!(encode_guest_frame(&huge).is_err());
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("rt");
+    rt.block_on(async {
+        use tokio::io::AsyncWriteExt;
+        // Clean 0-byte EOF -> Ok(None)
+        let (w_eof, mut r_eof) = tokio::io::duplex(16);
+        drop(w_eof);
+        let clean: Option<GuestEnvelope> = read_guest_frame_async(&mut r_eof).await.expect("clean eof");
+        assert!(clean.is_none());
+
+        // Truncated 2-byte header -> Err
+        let (mut w_trunc, mut r_trunc) = tokio::io::duplex(16);
+        w_trunc.write_all(&[0, 0]).await.expect("2 bytes");
+        drop(w_trunc);
+        assert!(read_guest_frame_async::<_, GuestEnvelope>(&mut r_trunc).await.is_err());
+    });
+    let _ = Path::new("");
+}

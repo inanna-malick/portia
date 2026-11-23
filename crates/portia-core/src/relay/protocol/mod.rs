@@ -7,10 +7,13 @@ pub mod qwen_chatml;
 pub use inkling_tml_v0::{
     InklingSpanTurnOutput, InklingTmlV0Protocol, InklingTurnAction, InklingTurnSpec,
 };
-pub use qwen_chatml::QwenChatMlProtocol;
+pub use qwen_chatml::{QwenChatMlProtocol, QwenTurnGrammarSpec};
 
-use super::{BankResolutionPolicy, CompletedRelayTurn, PenSpanRecord};
-use crate::CoreProtocolError;
+use super::{BankResolutionPolicy, CompletedRelayTurn, PenSpanRecord, RelayPhase};
+use crate::machine::{
+    ConsumeTokenReply, GenerateSpanReply, PrefillReply, SampleTokenReply, TurnCoalgebraStep,
+};
+use crate::{CartridgeBank, CoreProtocolError, Mode, RouteTag};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use std::fmt;
@@ -58,10 +61,94 @@ pub trait WireProtocol: Clone + fmt::Debug + PartialEq + Eq + 'static {
     fn begin_turn_coalgebra(
         bank_resolution: BankResolutionPolicy,
         spec: &Self::TurnSpec,
-    ) -> crate::machine::TurnCoalgebraStep<Self>;
+    ) -> TurnCoalgebraStep<Self>;
 
     /// Verify single-pen ownership and bank-detach laws across a completed turn's `spans`.
     fn verify_pen_schedule(spans: &[PenSpanRecord]) -> Result<(), CoreProtocolError>;
+
+    /// Resume a `TurnPrefillCont<Self>` continuation with `reply` (`ADR-05`).
+    fn resume_prefill_coalgebra(
+        _state: Self::State,
+        _spec: Self::TurnSpec,
+        _reply: PrefillReply,
+    ) -> Result<TurnCoalgebraStep<Self>, CoreProtocolError> {
+        Err(CoreProtocolError::BoundaryViolation(
+            "protocol does not emit TurnPrefillCont".to_string(),
+        ))
+    }
+
+    /// Resume a `TurnSampleCont<Self>` continuation with `reply` (`ADR-05`).
+    fn resume_sample_coalgebra(
+        _state: Self::State,
+        _spec: Self::TurnSpec,
+        _reply: SampleTokenReply,
+    ) -> Result<TurnCoalgebraStep<Self>, CoreProtocolError> {
+        Err(CoreProtocolError::BoundaryViolation(
+            "protocol does not emit TurnSampleCont".to_string(),
+        ))
+    }
+
+    /// Resume a `TurnConsumeCont<Self>` continuation with `reply` (`ADR-05`).
+    fn resume_consume_coalgebra(
+        _state: Self::State,
+        _spec: Self::TurnSpec,
+        _reply: ConsumeTokenReply,
+    ) -> Result<TurnCoalgebraStep<Self>, CoreProtocolError> {
+        Err(CoreProtocolError::BoundaryViolation(
+            "protocol does not emit TurnConsumeCont".to_string(),
+        ))
+    }
+
+    /// Resume a `TurnSpanCont<Self>` continuation with `reply` (`ADR-05`).
+    fn resume_span_coalgebra(
+        _state: Self::State,
+        _spec: Self::TurnSpec,
+        _reply: GenerateSpanReply,
+    ) -> Result<TurnCoalgebraStep<Self>, CoreProtocolError> {
+        Err(CoreProtocolError::BoundaryViolation(
+            "protocol does not emit TurnSpanCont".to_string(),
+        ))
+    }
+
+    /// Active [`RelayPhase`] inside `state` for `EpisodeWireSpan` attribution.
+    fn current_phase(_state: &Self::State) -> RelayPhase {
+        RelayPhase::TurnOpenPrefill
+    }
+
+    /// Number of [`PenSpanRecord`]s already committed inside `state`.
+    fn current_span_count(_state: &Self::State) -> usize {
+        0
+    }
+
+    /// Accumulated wire text inside `state` for `TokenBudgetExceeded` diagnostics.
+    fn partial_wire_text(_state: &Self::State) -> String {
+        String::new()
+    }
+
+    /// Most recently committed [`PenSpanRecord`] inside `state` (used on `ConsumeToken` completion).
+    fn last_recorded_span(_state: &Self::State) -> Option<&PenSpanRecord> {
+        None
+    }
+
+    /// Canonical requested consume [`CartridgeBank`] for the most recently planned trunk token.
+    fn last_requested_consume_bank(_state: &Self::State) -> Option<CartridgeBank> {
+        None
+    }
+
+    /// Project a selected Qwen [`Mode`] for `EpisodeWireSpan::inferred_mode` when applicable.
+    fn current_qwen_inferred_mode(_state: &Self::State, _phase: RelayPhase) -> Option<Mode> {
+        None
+    }
+
+    /// Project `Self::ModeId` to [`Mode`] when `Self` uses Qwen's 6-mode vocabulary.
+    fn mode_as_qwen_mode(_mode: Self::ModeId) -> Option<Mode> {
+        None
+    }
+
+    /// Project `Self::Route` to [`RouteTag`] for `EpisodeSpanKind::ToolObservation`.
+    fn route_as_span_route(_route: Self::Route) -> RouteTag {
+        RouteTag::ToDatabase
+    }
 }
 
 /// Verify `spans` against protocol `P`'s single-pen schedule DFA (`ADR-01`).

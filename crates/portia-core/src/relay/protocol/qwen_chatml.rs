@@ -1,12 +1,19 @@
 //! `QwenChatMlProtocol` — Token-stepped `ChatML` + `[MODE:` straddled-BPE `WireProtocol` (`ADR-01`).
 
 use super::{RelayDispatchStyle, WireProtocol};
-use crate::machine::TurnCoalgebraStep;
+use crate::machine::{
+    ConsumeTokenDemand, ConsumeTokenReply, PrefillDemand, PrefillReply, SampleTokenDemand,
+    SampleTokenReply, TurnCoalgebraStep, TurnConsumeCont, TurnPrefillCont, TurnSampleCont,
+};
 use crate::relay::{
     verify_single_pen_schedule, BankResolutionPolicy, GrammarCartridgeSpec, LegalModeSet,
-    PenSpanRecord, RelayPhase, TypedTurnAction, TURN_OPEN_PREFILL,
+    NonEmptyLiterals, PayloadGrammarAutomaton, PenSpanRecord, RelayMachine, RelayPhase,
+    TypedTurnAction, TURN_OPEN_PREFILL,
 };
-use crate::{CoreProtocolError, Mode, RouteTag};
+use crate::{
+    CartridgeBank, CoreProtocolError, KvPrefillDisposition, LotlNormalizedWireChunk, Mode,
+    PenOwner, RouteTag,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -15,6 +22,30 @@ use std::collections::BTreeMap;
 pub struct QwenTurnGrammarSpec {
     pub legal_modes: LegalModeSet,
     pub payload_grammars: BTreeMap<Mode, GrammarCartridgeSpec>,
+}
+
+impl PayloadGrammarAutomaton for QwenTurnGrammarSpec {
+    fn legal_modes(&self) -> Vec<Mode> {
+        self.legal_modes.as_slice().to_vec()
+    }
+
+    fn grammar_cartridge_spec(&self, mode: Mode) -> GrammarCartridgeSpec {
+        if !self.legal_modes.as_slice().contains(&mode) {
+            return GrammarCartridgeSpec::LiteralSet(NonEmptyLiterals::from_nonempty(
+                format!("\n{}", mode.route_tag().close_tag()),
+                std::iter::empty(),
+            ));
+        }
+        if let Some(spec) = self.payload_grammars.get(&mode) {
+            return spec.clone();
+        }
+        match mode {
+            Mode::Result => crate::ResultPayload::span_grammar(),
+            Mode::Probe | Mode::Read | Mode::Write | Mode::Ask | Mode::Abstain => {
+                GrammarCartridgeSpec::Unconstrained
+            }
+        }
+    }
 }
 
 /// Internal turn state owned by `RelayMachine<QwenChatMlProtocol>`.
@@ -52,6 +83,89 @@ impl QwenRelayState {
     }
 }
 
+fn build_harness_prefill_step(
+    mut relay: RelayMachine<QwenChatMlProtocol>,
+    spec: QwenTurnGrammarSpec,
+) -> TurnCoalgebraStep<QwenChatMlProtocol> {
+    relay.state.grammar_mounted_for_phase = None;
+    let requested_bank = relay.active_requested_cartridge_bank();
+    let resolved_bank = relay.active_cartridge_bank();
+    let chunk = LotlNormalizedWireChunk::normalize(
+        &relay.state.pending_harness_prefill,
+        relay.selected_mode(),
+    );
+    TurnCoalgebraStep::Prefill {
+        req: PrefillDemand {
+            requested_bank,
+            resolved_bank,
+            pen: PenOwner::HarnessPen,
+            chunk,
+            token_batches: Vec::new(),
+            kv_disposition: KvPrefillDisposition::AppendIntraTurnKv,
+        },
+        cont: TurnPrefillCont {
+            state: relay.state,
+            spec,
+        },
+    }
+}
+
+fn advance_qwen_coalgebra(
+    state: QwenRelayState,
+    spec: QwenTurnGrammarSpec,
+) -> Result<TurnCoalgebraStep<QwenChatMlProtocol>, CoreProtocolError> {
+    let mut relay = RelayMachine { state };
+    loop {
+        if relay.active_pen() == PenOwner::HarnessPen {
+            if !relay.state.pending_harness_prefill.is_empty() {
+                return Ok(build_harness_prefill_step(relay, spec));
+            }
+            if relay.phase() == RelayPhase::TurnComplete {
+                let completed = relay.into_completed_turn(|_| Vec::new())?;
+                return Ok(TurnCoalgebraStep::Complete(completed));
+            }
+            relay.state.phase = match relay.state.phase {
+                RelayPhase::PostThinkingPrefill | RelayPhase::TurnOpenPrefill => {
+                    RelayPhase::ModeLabel
+                }
+                RelayPhase::PostModePrefill => RelayPhase::PlanBody,
+                RelayPhase::PostPlanPrefill => RelayPhase::PayloadBody,
+                RelayPhase::ThinkingBody
+                | RelayPhase::ModeLabel
+                | RelayPhase::PlanBody
+                | RelayPhase::PayloadBody
+                | RelayPhase::TurnComplete => relay.state.phase,
+            };
+        } else {
+            let phase = relay.phase();
+            let pen = relay.active_pen();
+            let requested_bank = relay.active_requested_cartridge_bank();
+            let span_cart = relay.active_span_cartridge(&spec);
+            let resolved_bank = span_cart.weight_bank;
+            let grammar_spec = if relay.state.grammar_mounted_for_phase != Some(phase) {
+                relay.state.grammar_mounted_for_phase = Some(phase);
+                Some(span_cart.grammar)
+            } else {
+                None
+            };
+            return Ok(TurnCoalgebraStep::SampleToken {
+                req: SampleTokenDemand {
+                    requested_bank,
+                    resolved_bank,
+                    pen,
+                    phase,
+                    allowed_token_ids: None,
+                    grammar_spec,
+                },
+                cont: TurnSampleCont {
+                    state: relay.state,
+                    spec,
+                },
+            });
+        }
+    }
+}
+
 /// Default `Qwen3.5` ChatML `[MODE: <M>]\nPlan: ...\n</think>\n<{sql|to_user|result}>` protocol.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct QwenChatMlProtocol;
@@ -70,13 +184,130 @@ impl WireProtocol for QwenChatMlProtocol {
     }
 
     fn begin_turn_coalgebra(
-        _bank_resolution: BankResolutionPolicy,
-        _spec: &Self::TurnSpec,
+        bank_resolution: BankResolutionPolicy,
+        spec: &Self::TurnSpec,
     ) -> TurnCoalgebraStep<Self> {
-        todo!("@scaffold: Station 1")
+        let mut state = QwenRelayState::with_bank_resolution(bank_resolution);
+        state.legal_modes = Some(spec.legal_modes.as_slice().to_vec());
+        build_harness_prefill_step(RelayMachine { state }, spec.clone())
     }
 
     fn verify_pen_schedule(spans: &[PenSpanRecord]) -> Result<(), CoreProtocolError> {
         verify_single_pen_schedule(spans)
+    }
+
+    fn resume_prefill_coalgebra(
+        state: Self::State,
+        spec: Self::TurnSpec,
+        reply: PrefillReply,
+    ) -> Result<TurnCoalgebraStep<Self>, CoreProtocolError> {
+        let mut relay = RelayMachine { state };
+        let token_ids = reply.token_ids;
+        let flushed = relay.flush_harness_prefill(|_| token_ids)?;
+        if flushed.is_none() {
+            return Err(CoreProtocolError::SinglePenViolation {
+                step: relay.state.spans.len(),
+                detail: format!(
+                    "TurnPrefillCont::resume called without pending HarnessPen prefill in {:?}",
+                    relay.phase()
+                ),
+            });
+        }
+        advance_qwen_coalgebra(relay.state, spec)
+    }
+
+    fn resume_sample_coalgebra(
+        state: Self::State,
+        spec: Self::TurnSpec,
+        reply: SampleTokenReply,
+    ) -> Result<TurnCoalgebraStep<Self>, CoreProtocolError> {
+        let mut relay = RelayMachine { state };
+        let planned = relay.plan_sampled_trunk_token_under_grammar(
+            reply.token_id,
+            &reply.token_piece,
+            &spec,
+        )?;
+        let token_id = planned
+            .span
+            .token_ids
+            .first()
+            .copied()
+            .unwrap_or(reply.token_id);
+        Ok(TurnCoalgebraStep::ConsumeToken {
+            req: ConsumeTokenDemand {
+                requested_bank: planned.requested_consume_bank,
+                resolved_bank: planned.consume_bank,
+                pen: planned.span.pen,
+                token_id,
+            },
+            cont: TurnConsumeCont {
+                state: relay.state,
+                spec,
+            },
+        })
+    }
+
+    fn resume_consume_coalgebra(
+        state: Self::State,
+        spec: Self::TurnSpec,
+        _reply: ConsumeTokenReply,
+    ) -> Result<TurnCoalgebraStep<Self>, CoreProtocolError> {
+        advance_qwen_coalgebra(state, spec)
+    }
+
+    fn current_phase(state: &Self::State) -> RelayPhase {
+        state.phase
+    }
+
+    fn current_span_count(state: &Self::State) -> usize {
+        state.spans.len()
+    }
+
+    fn partial_wire_text(state: &Self::State) -> String {
+        state.full_wire_text.clone()
+    }
+
+    fn last_recorded_span(state: &Self::State) -> Option<&PenSpanRecord> {
+        state.spans.last()
+    }
+
+    fn last_requested_consume_bank(state: &Self::State) -> Option<CartridgeBank> {
+        let last = state.spans.last()?;
+        if state.phase == RelayPhase::TurnComplete {
+            return Some(CartridgeBank::Base);
+        }
+        match last.phase {
+            RelayPhase::ModeLabel => Some(CartridgeBank::OrientTrunk),
+            RelayPhase::PlanBody => state.selected_mode.map(CartridgeBank::ModePlan),
+            RelayPhase::PayloadBody => state.selected_mode.map(CartridgeBank::ModePayload),
+            RelayPhase::TurnOpenPrefill
+            | RelayPhase::ThinkingBody
+            | RelayPhase::PostThinkingPrefill
+            | RelayPhase::PostModePrefill
+            | RelayPhase::PostPlanPrefill
+            | RelayPhase::TurnComplete => None,
+        }
+    }
+
+    fn current_qwen_inferred_mode(state: &Self::State, phase: RelayPhase) -> Option<Mode> {
+        match phase {
+            RelayPhase::TurnOpenPrefill
+            | RelayPhase::ThinkingBody
+            | RelayPhase::PostThinkingPrefill
+            | RelayPhase::ModeLabel => None,
+            RelayPhase::PostModePrefill
+            | RelayPhase::PlanBody
+            | RelayPhase::PostPlanPrefill
+            | RelayPhase::PayloadBody
+            | RelayPhase::TurnComplete => state.selected_mode,
+        }
+    }
+
+    fn mode_as_qwen_mode(mode: Self::ModeId) -> Option<Mode> {
+        Some(mode)
+    }
+
+    fn route_as_span_route(route: Self::Route) -> RouteTag {
+        route
     }
 }

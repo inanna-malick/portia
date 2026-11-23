@@ -1,0 +1,500 @@
+//! Shared guest operation executor powering both static-musl `portia-exo-guest` and
+//! host-side [`InProcessGuestPort`] (`ADR-09`).
+
+mod edit;
+mod read_rg;
+mod run_cmd;
+
+use self::edit::exec_edit_op;
+use self::read_rg::{exec_read_op, exec_rg_op};
+use self::run_cmd::{
+    exec_capture_dir_modes, exec_restore_dir_modes, exec_run_command_op, ActiveRunRegistry,
+};
+use super::guest_protocol::{
+    GuestEnvelope, GuestExecPort, GuestOp, GuestOpReply, GuestReplyEnvelope,
+    GUEST_PROTOCOL_VERSION,
+};
+use super::guest_wire::{read_guest_frame_sync, write_guest_frame_sync};
+use crate::error::{HarnessInternalError, ModelVisibleToolError, RelPathError};
+use crate::types::WorkspaceRelPath;
+use std::borrow::Cow;
+use std::io::{BufReader, BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
+
+pub(super) fn lock_unpoisoned<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    match m.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+pub(super) fn os_error_reply(
+    op: &'static str,
+    path: Option<String>,
+    err: &std::io::Error,
+) -> GuestOpReply {
+    GuestOpReply::OsError {
+        op: Cow::Borrowed(op),
+        errno: err.raw_os_error(),
+        path,
+        message: err.to_string(),
+    }
+}
+
+pub(super) fn canonical_workspace_root(workspace_root: &Path) -> Result<PathBuf, GuestOpReply> {
+    workspace_root.canonicalize().map_err(|err| {
+        os_error_reply(
+            "canonicalize_workspace_root",
+            Some(workspace_root.display().to_string()),
+            &err,
+        )
+    })
+}
+
+pub(super) fn resolve_existing_in_workspace(
+    ws_canon: &Path,
+    rel: &WorkspaceRelPath,
+) -> Result<PathBuf, ModelVisibleToolError> {
+    let joined = if rel.as_str() == "." {
+        ws_canon.to_path_buf()
+    } else {
+        ws_canon.join(rel.as_str())
+    };
+    if std::fs::symlink_metadata(&joined).is_err() {
+        return Err(ModelVisibleToolError::PathNotFound {
+            path: rel.to_string(),
+        });
+    }
+    let canon = joined
+        .canonicalize()
+        .map_err(|_| ModelVisibleToolError::PathNotFound {
+            path: rel.to_string(),
+        })?;
+    if !canon.starts_with(ws_canon) {
+        return Err(ModelVisibleToolError::OutsideWorkspaceLease {
+            path: rel.to_string(),
+        });
+    }
+    Ok(canon)
+}
+
+pub(super) fn resolve_write_target_in_workspace(
+    ws_canon: &Path,
+    rel: &WorkspaceRelPath,
+) -> Result<PathBuf, ModelVisibleToolError> {
+    if rel.as_str() == "." {
+        return Err(ModelVisibleToolError::InvalidPath(RelPathError::Empty));
+    }
+    let joined = ws_canon.join(rel.as_str());
+    let mut probe: &Path = joined.as_path();
+    while std::fs::symlink_metadata(probe).is_err() {
+        match probe.parent() {
+            Some(parent) => probe = parent,
+            None => break,
+        }
+    }
+    if let Ok(canon_probe) = probe.canonicalize() {
+        if !canon_probe.starts_with(ws_canon) {
+            return Err(ModelVisibleToolError::OutsideWorkspaceLease {
+                path: rel.to_string(),
+            });
+        }
+    }
+    if std::fs::symlink_metadata(&joined).is_ok() {
+        let canon =
+            joined
+                .canonicalize()
+                .map_err(|_| ModelVisibleToolError::OutsideWorkspaceLease {
+                    path: rel.to_string(),
+                })?;
+        if !canon.starts_with(ws_canon) {
+            return Err(ModelVisibleToolError::OutsideWorkspaceLease {
+                path: rel.to_string(),
+            });
+        }
+        Ok(canon)
+    } else {
+        Ok(joined)
+    }
+}
+
+pub(super) fn build_augmented_path(bins_dir: Option<&Path>, explicit_path: Option<&str>) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(dir) = bins_dir {
+        parts.push(dir.display().to_string());
+    }
+    let container_exo_bin = Path::new("/opt/exo/bin");
+    if container_exo_bin.is_dir() {
+        let s = container_exo_bin.display().to_string();
+        if !parts.iter().any(|p| p == &s) {
+            parts.push(s);
+        }
+    }
+    let inherited = explicit_path
+        .map(str::to_owned)
+        .or_else(|| std::env::var("PATH").ok())
+        .unwrap_or_else(|| "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into());
+    if !inherited.is_empty() {
+        parts.push(inherited);
+    }
+    parts.join(":")
+}
+
+pub(super) fn resolve_tool_binary(tool: &str, bins_dir: Option<&Path>) -> PathBuf {
+    if let Some(dir) = bins_dir {
+        let cand = dir.join(tool);
+        if cand.is_file() {
+            return cand;
+        }
+    }
+    let container_cand = Path::new("/opt/exo/bin").join(tool);
+    if container_cand.is_file() {
+        return container_cand;
+    }
+    PathBuf::from(tool)
+}
+
+pub(super) fn split_display_lines(raw: &[u8]) -> Vec<String> {
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(raw);
+    let trimmed = text.strip_suffix('\n').unwrap_or(&text);
+    trimmed
+        .split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line).to_string())
+        .collect()
+}
+
+pub(super) fn format_numbered_slice(lines: &[String], lo: usize, hi: usize) -> String {
+    if lines.is_empty() || lo == 0 || lo > hi || lo > lines.len() {
+        return String::new();
+    }
+    let clamped_hi = hi.min(lines.len());
+    let mut out = String::new();
+    for (offset, line) in lines[(lo - 1)..clamped_hi].iter().enumerate() {
+        if offset > 0 {
+            out.push('\n');
+        }
+        let line_no = lo + offset;
+        out.push_str(&format!("{line_no:>6}\t{line}"));
+    }
+    out
+}
+
+fn execute_guest_op_internal(
+    workspace_root: &Path,
+    bins_dir: Option<&Path>,
+    seq: Option<u64>,
+    registry: Option<&Arc<Mutex<ActiveRunRegistry>>>,
+    fs_write_lock: Option<&Mutex<()>>,
+    op: GuestOp,
+) -> GuestOpReply {
+    match op {
+        GuestOp::Handshake { expected_version } => {
+            if expected_version != GUEST_PROTOCOL_VERSION {
+                GuestOpReply::OsError {
+                    op: Cow::Borrowed("handshake"),
+                    errno: None,
+                    path: None,
+                    message: format!(
+                        "guest protocol version mismatch: host expected {expected_version}, guest is {GUEST_PROTOCOL_VERSION}"
+                    ),
+                }
+            } else {
+                GuestOpReply::Handshaken {
+                    protocol_version: GUEST_PROTOCOL_VERSION,
+                    pid: std::process::id(),
+                }
+            }
+        }
+        GuestOp::Read(req) => match canonical_workspace_root(workspace_root) {
+            Ok(ws_canon) => exec_read_op(&ws_canon, req),
+            Err(reply) => reply,
+        },
+        GuestOp::Rg(req) => match canonical_workspace_root(workspace_root) {
+            Ok(ws_canon) => exec_rg_op(&ws_canon, bins_dir, req),
+            Err(reply) => reply,
+        },
+        GuestOp::Edit(req) => match canonical_workspace_root(workspace_root) {
+            Ok(ws_canon) => {
+                let _guard = fs_write_lock.map(lock_unpoisoned);
+                exec_edit_op(&ws_canon, req)
+            }
+            Err(reply) => reply,
+        },
+        GuestOp::RunCommand {
+            program,
+            args,
+            cwd,
+            env,
+            timeout_ms,
+            spill_limit_bytes,
+        } => match canonical_workspace_root(workspace_root) {
+            Ok(ws_canon) => exec_run_command_op(
+                &ws_canon,
+                bins_dir,
+                seq,
+                registry,
+                program,
+                args,
+                cwd,
+                env,
+                timeout_ms,
+                spill_limit_bytes,
+            ),
+            Err(reply) => reply,
+        },
+        GuestOp::CaptureDirModes { root } => match canonical_workspace_root(workspace_root) {
+            Ok(ws_canon) => {
+                let _guard = fs_write_lock.map(lock_unpoisoned);
+                exec_capture_dir_modes(&ws_canon, &root)
+            }
+            Err(reply) => reply,
+        },
+        GuestOp::RestoreDirModes { root, digest } => {
+            match canonical_workspace_root(workspace_root) {
+                Ok(ws_canon) => {
+                    let _guard = fs_write_lock.map(lock_unpoisoned);
+                    exec_restore_dir_modes(&ws_canon, &root, &digest)
+                }
+                Err(reply) => reply,
+            }
+        }
+        GuestOp::Cancel { target_seq } => {
+            if let Some(reg) = registry {
+                lock_unpoisoned(reg).cancel_seq(target_seq);
+            }
+            GuestOpReply::Cancelled { target_seq }
+        }
+        GuestOp::Shutdown => {
+            if let Some(reg) = registry {
+                lock_unpoisoned(reg).kill_all();
+            }
+            GuestOpReply::ShuttingDown
+        }
+    }
+}
+
+/// Execute a single [`GuestOp`] rooted at `workspace_root`.
+#[must_use]
+pub fn execute_guest_op(workspace_root: &Path, op: GuestOp) -> GuestOpReply {
+    execute_guest_op_internal(workspace_root, None, None, None, None, op)
+}
+
+fn parse_guest_cli_workspace_root() -> Result<PathBuf, std::io::Error> {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--workspace-root" {
+            if let Some(val) = args.next() {
+                return Ok(PathBuf::from(val));
+            }
+        } else if let Some(val) = arg.strip_prefix("--workspace-root=") {
+            return Ok(PathBuf::from(val));
+        }
+    }
+    if let Ok(env_root) = std::env::var("EXO_WORKSPACE_ROOT") {
+        let trimmed = env_root.trim();
+        if !trimmed.is_empty() {
+            return Ok(PathBuf::from(trimmed));
+        }
+    }
+    std::env::current_dir()
+}
+
+/// Blocking stdio loop invoked by `src/bin/portia_exo_guest.rs` inside task containers (`ADR-09`).
+#[must_use]
+pub fn run_guest_stdio_main() -> ExitCode {
+    let workspace_root = match parse_guest_cli_workspace_root() {
+        Ok(p) => p,
+        Err(err) => {
+            let _ = writeln!(
+                std::io::stderr(),
+                "[portia-exo-guest] failed resolving workspace root: {err}"
+            );
+            return ExitCode::from(2);
+        }
+    };
+
+    let stdin = std::io::stdin();
+    let mut reader = BufReader::new(stdin.lock());
+    let writer = Arc::new(Mutex::new(BufWriter::new(std::io::stdout())));
+    let registry = Arc::new(Mutex::new(ActiveRunRegistry::default()));
+    let fs_write_lock = Arc::new(Mutex::new(()));
+    let mut worker_handles: Vec<std::thread::JoinHandle<()>> = Vec::new();
+
+    let send_reply = |w: &Arc<Mutex<BufWriter<std::io::Stdout>>>,
+                      env: &GuestReplyEnvelope|
+     -> Result<(), HarnessInternalError> {
+        let mut guard = lock_unpoisoned(w);
+        write_guest_frame_sync(&mut *guard, env)
+    };
+
+    let mut exit_code = ExitCode::SUCCESS;
+    loop {
+        let frame_res: Result<Option<GuestEnvelope>, HarnessInternalError> =
+            read_guest_frame_sync(&mut reader);
+        let envelope = match frame_res {
+            Ok(Some(env)) => env,
+            Ok(None) => {
+                lock_unpoisoned(&registry).kill_all();
+                break;
+            }
+            Err(err) => {
+                let _ = writeln!(std::io::stderr(), "[portia-exo-guest] frame error: {err}");
+                lock_unpoisoned(&registry).kill_all();
+                exit_code = ExitCode::from(1);
+                break;
+            }
+        };
+
+        worker_handles.retain(|h| !h.is_finished());
+
+        match envelope.op {
+            GuestOp::Handshake { expected_version } => {
+                let reply = execute_guest_op_internal(
+                    &workspace_root,
+                    None,
+                    Some(envelope.seq),
+                    Some(&registry),
+                    Some(&fs_write_lock),
+                    GuestOp::Handshake { expected_version },
+                );
+                if send_reply(
+                    &writer,
+                    &GuestReplyEnvelope {
+                        seq: envelope.seq,
+                        reply,
+                    },
+                )
+                .is_err()
+                {
+                    exit_code = ExitCode::from(1);
+                    break;
+                }
+            }
+            GuestOp::Cancel { target_seq } => {
+                lock_unpoisoned(&registry).cancel_seq(target_seq);
+                if send_reply(
+                    &writer,
+                    &GuestReplyEnvelope {
+                        seq: envelope.seq,
+                        reply: GuestOpReply::Cancelled { target_seq },
+                    },
+                )
+                .is_err()
+                {
+                    exit_code = ExitCode::from(1);
+                    break;
+                }
+            }
+            GuestOp::Shutdown => {
+                lock_unpoisoned(&registry).kill_all();
+                let _ = send_reply(
+                    &writer,
+                    &GuestReplyEnvelope {
+                        seq: envelope.seq,
+                        reply: GuestOpReply::ShuttingDown,
+                    },
+                );
+                break;
+            }
+            other_op @ (GuestOp::Read(_)
+            | GuestOp::Rg(_)
+            | GuestOp::Edit(_)
+            | GuestOp::RunCommand { .. }
+            | GuestOp::CaptureDirModes { .. }
+            | GuestOp::RestoreDirModes { .. }) => {
+                let ws = workspace_root.clone();
+                let reg = Arc::clone(&registry);
+                let fs_lock = Arc::clone(&fs_write_lock);
+                let out_writer = Arc::clone(&writer);
+                let seq = envelope.seq;
+                worker_handles.push(std::thread::spawn(move || {
+                    let reply = execute_guest_op_internal(
+                        &ws,
+                        None,
+                        Some(seq),
+                        Some(&reg),
+                        Some(&fs_lock),
+                        other_op,
+                    );
+                    let mut guard = lock_unpoisoned(&out_writer);
+                    let _ = write_guest_frame_sync(&mut *guard, &GuestReplyEnvelope { seq, reply });
+                }));
+            }
+        }
+    }
+
+    for handle in worker_handles {
+        let _ = handle.join();
+    }
+    exit_code
+}
+
+/// Zero-Docker in-process [`GuestExecPort`] calling [`execute_guest_op`] directly against a host
+/// directory (`tempfile::TempDir`) for `< 1s` `cargo test` execution (`ADR-09`).
+#[derive(Debug, Clone)]
+pub struct InProcessGuestPort {
+    workspace_root: PathBuf,
+    static_bins_dir: Option<PathBuf>,
+}
+
+impl InProcessGuestPort {
+    #[must_use]
+    pub fn new(workspace_root: impl Into<PathBuf>) -> Self {
+        Self {
+            workspace_root: workspace_root.into(),
+            static_bins_dir: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_bins_dir(mut self, bins_dir: impl Into<PathBuf>) -> Self {
+        self.static_bins_dir = Some(bins_dir.into());
+        self
+    }
+
+    #[must_use]
+    pub fn bins_dir(&self) -> Option<&Path> {
+        self.static_bins_dir.as_deref()
+    }
+
+    pub fn exec_sync(&self, op: GuestOp) -> Result<GuestOpReply, HarnessInternalError> {
+        let reply = execute_guest_op_internal(
+            &self.workspace_root,
+            self.static_bins_dir.as_deref(),
+            None,
+            None,
+            None,
+            op,
+        );
+        if let GuestOpReply::OsError {
+            op,
+            errno,
+            path,
+            message,
+        } = reply
+        {
+            return Err(HarnessInternalError::GuestOs {
+                op,
+                errno,
+                path,
+                message,
+            });
+        }
+        Ok(reply)
+    }
+}
+
+impl GuestExecPort for InProcessGuestPort {
+    fn workspace_root(&self) -> &Path {
+        &self.workspace_root
+    }
+
+    async fn exec_guest_op(&self, op: GuestOp) -> Result<GuestOpReply, HarnessInternalError> {
+        self.exec_sync(op)
+    }
+}

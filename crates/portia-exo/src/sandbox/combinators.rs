@@ -1,74 +1,469 @@
 //! Wave-1 tool execution combinators over [`super::JjSandbox`] and [`super::GuestExecPort`]
 //! (`ADR-02`, `ADR-07`, `ADR-09`).
 
-use super::guest_protocol::GuestExecPort;
+use super::guest_protocol::{GuestExecPort, GuestOp, GuestOpReply};
 use super::jj_dag::JjSandbox;
 use crate::error::{HarnessInternalError, ModelVisibleToolError};
 use crate::types::{
-    BashRequest, CommitRequest, EditRequest, ExoToolCall, ExoToolOutcome, ReadRequest,
-    RespondRequest, RewindRequest, RgRequest, TurnId,
+    BashRequest, CommitRequest, EditRequest, ExoTool, ExoToolCall, ExoToolOutcome, OwnedPathSet,
+    ReadRequest, RespondRequest, RewindRequest, RgRequest, TurnId, WorkspaceRelPath,
 };
+use std::collections::BTreeMap;
+
+const DEFAULT_BASH_TIMEOUT_MS: u64 = 120_000;
+const DEFAULT_BASH_SPILL_LIMIT_BYTES: usize = 32 * 1024;
 
 /// Recoverable tool execution outcome (`Ok(ExoToolOutcome)` or `Err(ModelVisibleToolError)`
 /// rendered into `<|message_tool|>`), distinct from fail-closed [`HarnessInternalError`].
 pub type ExoToolExecResult = Result<ExoToolOutcome, ModelVisibleToolError>;
 
+fn unexpected_guest_reply(op_name: &'static str, reply: &GuestOpReply) -> HarnessInternalError {
+    HarnessInternalError::GuestWireFrame {
+        detail: format!("unexpected GuestOpReply for `{op_name}`: {reply:?}"),
+    }
+}
+
+async fn changed_paths_between_commits<P: GuestExecPort>(
+    sandbox: &JjSandbox<P>,
+    from_commit: &str,
+    to_commit: &str,
+) -> Result<Vec<WorkspaceRelPath>, HarnessInternalError> {
+    if from_commit == to_commit {
+        return Ok(Vec::new());
+    }
+    let reply = sandbox
+        .port()
+        .exec_guest_op(GuestOp::RunCommand {
+            program: "git".to_string(),
+            args: vec![
+                "diff".to_string(),
+                "--name-only".to_string(),
+                from_commit.to_string(),
+                to_commit.to_string(),
+            ],
+            cwd: ".".to_string(),
+            env: BTreeMap::new(),
+            timeout_ms: 15_000,
+            spill_limit_bytes: 0,
+        })
+        .await?;
+
+    match reply {
+        GuestOpReply::CommandDone(out) if out.exit_code == Some(0) => {
+            let mut paths = Vec::new();
+            for line in out.stdout.lines() {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    if let Ok(rel) = WorkspaceRelPath::new(trimmed) {
+                        paths.push(rel);
+                    }
+                }
+            }
+            Ok(paths)
+        }
+        GuestOpReply::CommandDone(_) => Ok(Vec::new()),
+        GuestOpReply::Handshaken { .. }
+        | GuestOpReply::ReadDone { .. }
+        | GuestOpReply::RgDone { .. }
+        | GuestOpReply::EditDone { .. }
+        | GuestOpReply::DirModesCaptured { .. }
+        | GuestOpReply::DirModesRestored
+        | GuestOpReply::Cancelled { .. }
+        | GuestOpReply::ShuttingDown
+        | GuestOpReply::ModelError(_)
+        | GuestOpReply::OsError { .. } => Err(unexpected_guest_reply("git_diff_name_only", &reply)),
+    }
+}
+
 /// Dispatch a validated non-`Fold` [`ExoToolCall`] against `sandbox` (`Fold` is evaluated purely
 /// over [`crate::dom::ContextTree`] via [`crate::dom::evaluate_fold_program`]).
 pub async fn execute_exo_tool_call<P: GuestExecPort>(
-    _sandbox: &mut JjSandbox<P>,
-    _turn_id: TurnId,
-    _call: &ExoToolCall,
+    sandbox: &mut JjSandbox<P>,
+    turn_id: TurnId,
+    call: &ExoToolCall,
 ) -> Result<ExoToolExecResult, HarnessInternalError> {
-    todo!("@scaffold: Station 3")
+    match call {
+        ExoToolCall::Read(req) => exec_read(sandbox, req).await,
+        ExoToolCall::Rg(req) => exec_rg(sandbox, req).await,
+        ExoToolCall::Edit(req) => exec_edit(sandbox, req).await,
+        ExoToolCall::Bash(req) => exec_bash(sandbox, req).await,
+        ExoToolCall::Commit(req) => exec_commit(sandbox, turn_id, req).await,
+        ExoToolCall::Rewind(req) => exec_rewind(sandbox, req).await,
+        ExoToolCall::Respond(req) => exec_respond(sandbox, req).await,
+        ExoToolCall::Fold(_) => Err(HarnessInternalError::InvalidStateTransition {
+            detail: "ExoToolCall::Fold is pure ContextTree evaluation and must not be dispatched to JjSandbox".to_string(),
+        }),
+    }
 }
 
 pub async fn exec_read<P: GuestExecPort>(
-    _sandbox: &JjSandbox<P>,
-    _req: &ReadRequest,
+    sandbox: &JjSandbox<P>,
+    req: &ReadRequest,
 ) -> Result<ExoToolExecResult, HarnessInternalError> {
-    todo!("@scaffold: Station 3")
+    let reply = sandbox
+        .port()
+        .exec_guest_op(GuestOp::Read(req.clone()))
+        .await?;
+
+    let (excerpts, continuation) = match reply {
+        GuestOpReply::ReadDone {
+            excerpts,
+            continuation,
+        } => (excerpts, continuation),
+        GuestOpReply::ModelError(err) => return Ok(Err(err)),
+        GuestOpReply::OsError {
+            op,
+            errno,
+            path,
+            message,
+        } => {
+            return Err(HarnessInternalError::GuestOs {
+                op,
+                errno,
+                path,
+                message,
+            });
+        }
+        GuestOpReply::Handshaken { .. }
+        | GuestOpReply::RgDone { .. }
+        | GuestOpReply::EditDone { .. }
+        | GuestOpReply::CommandDone(_)
+        | GuestOpReply::DirModesCaptured { .. }
+        | GuestOpReply::DirModesRestored
+        | GuestOpReply::Cancelled { .. }
+        | GuestOpReply::ShuttingDown => return Err(unexpected_guest_reply("read", &reply)),
+    };
+
+    let digest = sandbox.tracked_tree_digest().await?;
+    let mut blocks = Vec::with_capacity(excerpts.len() + 1);
+    for ex in &excerpts {
+        blocks.push(format!(
+            "=== {} (lines {}..{} of {}) ===\n{}",
+            ex.path, ex.lo, ex.hi, ex.total_lines, ex.numbered_text
+        ));
+    }
+    if let Some(cont) = continuation {
+        blocks.push(format!(
+            "[continuation: path={} next_lo={} total_lines={}]",
+            cont.path, cont.next_lo, cont.total_lines
+        ));
+    }
+
+    Ok(Ok(ExoToolOutcome::Ok {
+        tool: ExoTool::Read,
+        rendered_wire_body: blocks.join("\n"),
+        tracked_tree_mutated: false,
+        tracked_diff_nonempty_vs_base: digest.non_empty_vs_base,
+        verification_passed: false,
+        touched_paths: Vec::new(),
+    }))
 }
 
 pub async fn exec_rg<P: GuestExecPort>(
-    _sandbox: &JjSandbox<P>,
-    _req: &RgRequest,
+    sandbox: &JjSandbox<P>,
+    req: &RgRequest,
 ) -> Result<ExoToolExecResult, HarnessInternalError> {
-    todo!("@scaffold: Station 3")
+    let reply = sandbox
+        .port()
+        .exec_guest_op(GuestOp::Rg(req.clone()))
+        .await?;
+
+    let (formatted_matches, match_count, next_offset) = match reply {
+        GuestOpReply::RgDone {
+            formatted_matches,
+            match_count,
+            next_offset,
+        } => (formatted_matches, match_count, next_offset),
+        GuestOpReply::ModelError(err) => return Ok(Err(err)),
+        GuestOpReply::OsError {
+            op,
+            errno,
+            path,
+            message,
+        } => {
+            return Err(HarnessInternalError::GuestOs {
+                op,
+                errno,
+                path,
+                message,
+            });
+        }
+        GuestOpReply::Handshaken { .. }
+        | GuestOpReply::ReadDone { .. }
+        | GuestOpReply::EditDone { .. }
+        | GuestOpReply::CommandDone(_)
+        | GuestOpReply::DirModesCaptured { .. }
+        | GuestOpReply::DirModesRestored
+        | GuestOpReply::Cancelled { .. }
+        | GuestOpReply::ShuttingDown => return Err(unexpected_guest_reply("rg", &reply)),
+    };
+
+    let digest = sandbox.tracked_tree_digest().await?;
+    let mut rendered = if match_count == 0 {
+        format!("0 matches for pattern {:?}", req.pat)
+    } else {
+        format!("{match_count} match(es):\n{formatted_matches}")
+    };
+    if let Some(next) = next_offset {
+        rendered.push_str(&format!("\n[next_offset={next}]"));
+    }
+
+    Ok(Ok(ExoToolOutcome::Ok {
+        tool: ExoTool::Rg,
+        rendered_wire_body: rendered,
+        tracked_tree_mutated: false,
+        tracked_diff_nonempty_vs_base: digest.non_empty_vs_base,
+        verification_passed: false,
+        touched_paths: Vec::new(),
+    }))
 }
 
 pub async fn exec_edit<P: GuestExecPort>(
-    _sandbox: &mut JjSandbox<P>,
-    _req: &EditRequest,
+    sandbox: &mut JjSandbox<P>,
+    req: &EditRequest,
 ) -> Result<ExoToolExecResult, HarnessInternalError> {
-    todo!("@scaffold: Station 3")
+    if sandbox.lease().read_only {
+        return Ok(Err(ModelVisibleToolError::IllegalToolCall {
+            tool: ExoTool::Edit.as_str().to_string(),
+            detail: "workspace lease is read-only".to_string(),
+        }));
+    }
+    for single in req.edits.as_slice() {
+        if !sandbox.lease().owned_paths.permits_write(&single.path) {
+            return Ok(Err(ModelVisibleToolError::OutsideWorkspaceLease {
+                path: single.path.to_string(),
+            }));
+        }
+    }
+
+    let digest_before = sandbox.tracked_tree_digest().await?;
+    let reply = sandbox
+        .port()
+        .exec_guest_op(GuestOp::Edit(req.clone()))
+        .await?;
+
+    let (touched_paths, context_preview) = match reply {
+        GuestOpReply::EditDone {
+            touched_paths,
+            context_preview,
+        } => (touched_paths, context_preview),
+        GuestOpReply::ModelError(err) => return Ok(Err(err)),
+        GuestOpReply::OsError {
+            op,
+            errno,
+            path,
+            message,
+        } => {
+            return Err(HarnessInternalError::GuestOs {
+                op,
+                errno,
+                path,
+                message,
+            });
+        }
+        GuestOpReply::Handshaken { .. }
+        | GuestOpReply::ReadDone { .. }
+        | GuestOpReply::RgDone { .. }
+        | GuestOpReply::CommandDone(_)
+        | GuestOpReply::DirModesCaptured { .. }
+        | GuestOpReply::DirModesRestored
+        | GuestOpReply::Cancelled { .. }
+        | GuestOpReply::ShuttingDown => return Err(unexpected_guest_reply("edit", &reply)),
+    };
+
+    let digest_after = sandbox.tracked_tree_digest().await?;
+    Ok(Ok(ExoToolOutcome::Ok {
+        tool: ExoTool::Edit,
+        rendered_wire_body: context_preview,
+        tracked_tree_mutated: digest_before.diff_sha256 != digest_after.diff_sha256,
+        tracked_diff_nonempty_vs_base: digest_after.non_empty_vs_base,
+        verification_passed: false,
+        touched_paths: touched_paths.into_vec(),
+    }))
 }
 
 pub async fn exec_bash<P: GuestExecPort>(
-    _sandbox: &mut JjSandbox<P>,
-    _req: &BashRequest,
+    sandbox: &mut JjSandbox<P>,
+    req: &BashRequest,
 ) -> Result<ExoToolExecResult, HarnessInternalError> {
-    todo!("@scaffold: Station 3")
+    if sandbox.lease().read_only {
+        return Ok(Err(ModelVisibleToolError::IllegalToolCall {
+            tool: ExoTool::Bash.as_str().to_string(),
+            detail: "workspace lease is read-only".to_string(),
+        }));
+    }
+
+    let digest_before = sandbox.tracked_tree_digest().await?;
+    let timeout_ms = req.timeout_ms.unwrap_or(DEFAULT_BASH_TIMEOUT_MS).max(1);
+
+    let reply = sandbox
+        .port()
+        .exec_guest_op(GuestOp::RunCommand {
+            program: "sh".to_string(),
+            args: vec!["-c".to_string(), req.cmd.clone()],
+            cwd: ".".to_string(),
+            env: BTreeMap::new(),
+            timeout_ms,
+            spill_limit_bytes: DEFAULT_BASH_SPILL_LIMIT_BYTES,
+        })
+        .await?;
+
+    let exec_out = match reply {
+        GuestOpReply::CommandDone(out) => out,
+        GuestOpReply::ModelError(err) => return Ok(Err(err)),
+        GuestOpReply::OsError {
+            op,
+            errno,
+            path,
+            message,
+        } => {
+            return Err(HarnessInternalError::GuestOs {
+                op,
+                errno,
+                path,
+                message,
+            });
+        }
+        GuestOpReply::Handshaken { .. }
+        | GuestOpReply::ReadDone { .. }
+        | GuestOpReply::RgDone { .. }
+        | GuestOpReply::EditDone { .. }
+        | GuestOpReply::DirModesCaptured { .. }
+        | GuestOpReply::DirModesRestored
+        | GuestOpReply::Cancelled { .. }
+        | GuestOpReply::ShuttingDown => return Err(unexpected_guest_reply("bash", &reply)),
+    };
+
+    if exec_out.timed_out {
+        return Ok(Err(ModelVisibleToolError::CommandTimedOut { timeout_ms }));
+    }
+
+    let digest_after = sandbox.tracked_tree_digest().await?;
+    let tracked_tree_mutated = digest_before.diff_sha256 != digest_after.diff_sha256;
+
+    let mut touched_paths = Vec::new();
+    if tracked_tree_mutated {
+        touched_paths = changed_paths_between_commits(
+            sandbox,
+            &digest_before.jj_commit_id,
+            &digest_after.jj_commit_id,
+        )
+        .await?;
+
+        if !matches!(sandbox.lease().owned_paths, OwnedPathSet::Unrestricted) {
+            if let Some(violation) = touched_paths
+                .iter()
+                .find(|p| !sandbox.lease().owned_paths.permits_write(p))
+                .cloned()
+            {
+                sandbox.rewind_to_op(&digest_before.jj_op_id).await?;
+                return Ok(Err(ModelVisibleToolError::OutsideWorkspaceLease {
+                    path: violation.to_string(),
+                }));
+            }
+        }
+    }
+
+    let exit_ok = exec_out.exit_code == Some(0);
+    let mut rendered = format!("exit_code={:?} duration_ms={}", exec_out.exit_code, exec_out.duration_ms);
+    if !exec_out.stdout.is_empty() {
+        rendered.push_str("\n[stdout]\n");
+        rendered.push_str(&exec_out.stdout);
+    }
+    if !exec_out.stderr.is_empty() {
+        rendered.push_str("\n[stderr]\n");
+        rendered.push_str(&exec_out.stderr);
+    }
+
+    Ok(Ok(ExoToolOutcome::Ok {
+        tool: ExoTool::Bash,
+        rendered_wire_body: rendered,
+        tracked_tree_mutated,
+        tracked_diff_nonempty_vs_base: digest_after.non_empty_vs_base,
+        verification_passed: exit_ok && !tracked_tree_mutated,
+        touched_paths,
+    }))
 }
 
 pub async fn exec_commit<P: GuestExecPort>(
-    _sandbox: &mut JjSandbox<P>,
-    _turn_id: TurnId,
-    _req: &CommitRequest,
+    sandbox: &mut JjSandbox<P>,
+    turn_id: TurnId,
+    req: &CommitRequest,
 ) -> Result<ExoToolExecResult, HarnessInternalError> {
-    todo!("@scaffold: Station 3")
+    if sandbox.lease().read_only {
+        return Ok(Err(ModelVisibleToolError::IllegalToolCall {
+            tool: ExoTool::Commit.as_str().to_string(),
+            detail: "workspace lease is read-only".to_string(),
+        }));
+    }
+
+    match sandbox
+        .seal_checkpoint(turn_id, &req.message, &req.verify_cmd)
+        .await?
+    {
+        Err(model_err) => Ok(Err(model_err)),
+        Ok(sealed) => {
+            let rendered = format!(
+                "sealed checkpoint {} (change_id={}, op_id={}): {}",
+                sealed.id.turn_id, sealed.id.jj_change_id, sealed.id.jj_op_id, sealed.message
+            );
+            Ok(Ok(ExoToolOutcome::Ok {
+                tool: ExoTool::Commit,
+                rendered_wire_body: rendered,
+                tracked_tree_mutated: false,
+                tracked_diff_nonempty_vs_base: sealed.tree_digest.non_empty_vs_base,
+                verification_passed: true,
+                touched_paths: Vec::new(),
+            }))
+        }
+    }
 }
 
 pub async fn exec_rewind<P: GuestExecPort>(
-    _sandbox: &mut JjSandbox<P>,
-    _req: &RewindRequest,
+    sandbox: &mut JjSandbox<P>,
+    req: &RewindRequest,
 ) -> Result<ExoToolExecResult, HarnessInternalError> {
-    todo!("@scaffold: Station 3")
+    if sandbox.lease().read_only {
+        return Ok(Err(ModelVisibleToolError::IllegalToolCall {
+            tool: ExoTool::Rewind.as_str().to_string(),
+            detail: "workspace lease is read-only".to_string(),
+        }));
+    }
+
+    let digest_before = sandbox.tracked_tree_digest().await?;
+    match sandbox.rewind_workspace(req.to_turn).await? {
+        Err(model_err) => Ok(Err(model_err)),
+        Ok(restored) => {
+            let rendered = format!(
+                "rewound workspace to {} (change_id={}, op_id={}); lesson: {}",
+                restored.id.turn_id,
+                restored.id.jj_change_id,
+                restored.id.jj_op_id,
+                req.lesson
+            );
+            Ok(Ok(ExoToolOutcome::Ok {
+                tool: ExoTool::Rewind,
+                rendered_wire_body: rendered,
+                tracked_tree_mutated: digest_before.diff_sha256 != restored.tree_digest.diff_sha256,
+                tracked_diff_nonempty_vs_base: restored.tree_digest.non_empty_vs_base,
+                verification_passed: restored.tree_digest.non_empty_vs_base,
+                touched_paths: Vec::new(),
+            }))
+        }
+    }
 }
 
 pub async fn exec_respond<P: GuestExecPort>(
-    _sandbox: &JjSandbox<P>,
-    _req: &RespondRequest,
+    sandbox: &JjSandbox<P>,
+    req: &RespondRequest,
 ) -> Result<ExoToolExecResult, HarnessInternalError> {
-    todo!("@scaffold: Station 3")
+    let digest = sandbox.tracked_tree_digest().await?;
+    Ok(Ok(ExoToolOutcome::Ok {
+        tool: ExoTool::Respond,
+        rendered_wire_body: req.summary.clone(),
+        tracked_tree_mutated: false,
+        tracked_diff_nonempty_vs_base: digest.non_empty_vs_base,
+        verification_passed: false,
+        touched_paths: req.changed_paths.clone(),
+    }))
 }

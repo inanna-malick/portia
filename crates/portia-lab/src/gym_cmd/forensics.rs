@@ -22,12 +22,20 @@ pub struct GymEpisodeForensicPacket {
 
 #[must_use]
 pub fn build_gym_forensic_packet(
-    _task_id: impl Into<String>,
-    _turns_executed: u32,
-    _final_state: ExoEpistemicState,
-    _patch_receipt: FinalizedPatchReceipt,
-    _verifier_receipt: Option<GymVerifierReceipt>,
-    _visit48_sidecar_path: Option<PathBuf>,
+    task_id: impl Into<String>,
+    turns_executed: u32,
+    final_state: ExoEpistemicState,
+    patch_receipt: FinalizedPatchReceipt,
+    verifier_receipt: Option<GymVerifierReceipt>,
+    visit48_sidecar_path: Option<PathBuf>,
 ) -> GymEpisodeForensicPacket {
-    todo!("@scaffold: Station 3")
+    GymEpisodeForensicPacket {
+        task_id: task_id.into(),
+        turns_executed,
+        final_epistemic_state: final_state,
+        patch_receipt,
+        verifier_receipt,
+        visit48_sidecar_path,
+        replay_tape: None,
+    }
 }
