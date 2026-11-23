@@ -1,6 +1,8 @@
 """Incremental byte-level BPE UTF-8 stream decoder handling multi-token UTF-8 sequences cleanly."""
 from __future__ import annotations
 
+import codecs
+
 
 class IncrementalUtf8Decoder:
     """Stateful incremental UTF-8 decoder over BPE byte pieces."""
@@ -9,7 +11,21 @@ class IncrementalUtf8Decoder:
         self._pending = bytearray()
 
     def push_token_bytes(self, raw_bytes: bytes, *, final: bool = False) -> str:
-        raise NotImplementedError("@scaffold: Station 4")
+        if raw_bytes:
+            self._pending.extend(raw_bytes)
+        if not self._pending:
+            return ""
+        decoded, consumed = codecs.utf_8_decode(bytes(self._pending), "replace", bool(final))
+        if consumed:
+            del self._pending[:consumed]
+        elif final:
+            self._pending.clear()
+        return decoded
+
+    def clone(self) -> IncrementalUtf8Decoder:
+        out = IncrementalUtf8Decoder()
+        out._pending.extend(self._pending)
+        return out
 
     def reset(self) -> None:
         self._pending.clear()
