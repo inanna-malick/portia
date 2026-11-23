@@ -15,7 +15,7 @@
 - `src/stdio_client/` (`6` files: `protocol.rs`, `pipes.rs`, `mod.rs`, `session_ops.rs`, `mount_state.rs`, `launch.rs`) — `WorkerTransport` trait, `StdioQwenWorkerClient` & `SharedStdioWorkerHandle`, `WorkerRequest` / `WorkerResponse` including `capture_sites: Vec<LoopSiteCoord>` / `captured_sites: SiteMap<CapturedLayerState>` (`ADR-03`), 1-RTT `GenerateSpan` (`ADR-06`), `ReplayFromSnapshot` (`ADR-08`), and `CaptureVisit48Sidecar` (`ADR-10`).
 - `src/wire/` (`mod.rs`, `sanitize.rs`, `spans.rs`, `replay.rs`) — Exact ChatML framing, 4-span KV replay, and `ObservationWireChunk`.
 - `src/calibration/` (`mod.rs`, `prefix_cache.rs`, `types.rs`, `plan.rs`, `forced.rs`, `tests.rs`) — 6-slot LRU `CalibrationPrefixSlotCache` and teacher-forced / on-policy activation harvester.
-- `tests/` — Integration & property test suites (`protocol_and_lifecycle_tests.rs`, `proptest_relay_wire_replay_seam.rs`, `episode_calibration_replay_tests.rs`, etc.).
+- `tests/` — Integration & property test suites (`protocol_and_lifecycle_tests.rs`, `proptest_relay_wire_replay_seam.rs`, `episode_calibration_replay_tests.rs`, `proptest_exo_coalgebra_and_replay.rs`, etc.).
 
 ---
 

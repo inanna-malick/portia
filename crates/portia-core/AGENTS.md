@@ -19,6 +19,7 @@
 - `src/bpe.rs` — Qwen3.5 ChatML/delimiter BPE token constants plus straddled BPE boundary healing (`heal_delimiter_crossing`, `heal_mode_label_buffer`).
 - `src/provenance.rs` — 4-axis `CheckpointCompatibilityKey`, `ArtifactProvenanceRecord`, and `git_tree_digest`.
 - `src/hylo.rs` — Rose-tree unfold-then-fold combinators (`expand_and_collapse`, `try_expand_and_collapse`, `RoseFrame`, `RoseTree`, `FallibleFrame`) over `recursion`.
+- `tests/proptest_coords_and_wire.rs` — Offline `proptest` & invariant suite covering the `48`-step `RecurrentLoopTopology::INKLING_2_MINI_3PASS` bijection, byte-exact `LayerMap` $\leftrightarrow$ `SiteMap` round-trips across shipped `artifacts/portia_v3_unified_cartridge_{08b,2b,4b}_base.json`, `PlainBpeTokens` / `FramedWireTokens` witness security (`ADR-12`), and `QwenChatMlProtocol` / `InklingTmlV0Protocol` turn coalgebras.
 
 ---
 

@@ -206,6 +206,10 @@ pub trait CoalgebraDomainEnv<P: WireProtocol>: Sized {
 
     fn state_version(&self) -> u64;
 
+    fn write_confirm_state(&self) -> crate::WriteConfirmState {
+        crate::WriteConfirmState::Ready
+    }
+
     fn open_turn_spec(&self, turn_index: usize) -> Result<P::TurnSpec, BoxedEnvError>;
 
     fn classify_turn(&self, completed: &CompletedRelayTurn<P>, turn_index: usize)
@@ -360,8 +364,8 @@ impl<P: WireProtocol> IndexedContinuation<PrefillReply> for TurnPrefillCont<P> {
     type Step = TurnCoalgebraStep<P>;
     type Error = CoreProtocolError;
 
-    fn resume(self, _reply: PrefillReply) -> Result<Self::Step, Self::Error> {
-        todo!("@scaffold: Station 1")
+    fn resume(self, reply: PrefillReply) -> Result<Self::Step, Self::Error> {
+        P::resume_prefill_coalgebra(self.state, self.spec, reply)
     }
 }
 
@@ -369,8 +373,8 @@ impl<P: WireProtocol> IndexedContinuation<SampleTokenReply> for TurnSampleCont<P
     type Step = TurnCoalgebraStep<P>;
     type Error = CoreProtocolError;
 
-    fn resume(self, _reply: SampleTokenReply) -> Result<Self::Step, Self::Error> {
-        todo!("@scaffold: Station 1")
+    fn resume(self, reply: SampleTokenReply) -> Result<Self::Step, Self::Error> {
+        P::resume_sample_coalgebra(self.state, self.spec, reply)
     }
 }
 
@@ -378,8 +382,8 @@ impl<P: WireProtocol> IndexedContinuation<ConsumeTokenReply> for TurnConsumeCont
     type Step = TurnCoalgebraStep<P>;
     type Error = CoreProtocolError;
 
-    fn resume(self, _reply: ConsumeTokenReply) -> Result<Self::Step, Self::Error> {
-        todo!("@scaffold: Station 1")
+    fn resume(self, reply: ConsumeTokenReply) -> Result<Self::Step, Self::Error> {
+        P::resume_consume_coalgebra(self.state, self.spec, reply)
     }
 }
 
@@ -387,8 +391,8 @@ impl<P: WireProtocol> IndexedContinuation<GenerateSpanReply> for TurnSpanCont<P>
     type Step = TurnCoalgebraStep<P>;
     type Error = CoreProtocolError;
 
-    fn resume(self, _reply: GenerateSpanReply) -> Result<Self::Step, Self::Error> {
-        todo!("@scaffold: Station 1")
+    fn resume(self, reply: GenerateSpanReply) -> Result<Self::Step, Self::Error> {
+        P::resume_span_coalgebra(self.state, self.spec, reply)
     }
 }
 
