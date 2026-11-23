@@ -41,8 +41,8 @@ pub use schema::{
     UnorderedJsonObjectLark,
 };
 pub use types::{
-    ActorId, BashRequest, CheckpointId, CommitRequest, EditRequest, ExoTool, ExoToolCall,
-    ExoToolOutcome, FileSpanExcerpt, FoldRequest, LineSpanSpec, NonEmptyVec, OwnedPathSet,
-    ReadContinuation, ReadRequest, RespondRequest, RewindRequest, RgRequest, SingleFileEdit,
-    TurnId, WorkspaceLease, WorkspaceRelPath,
+    normalize_exo_wire_body, ActorId, BashRequest, CheckpointId, CommitRequest, EditRequest,
+    ExoTool, ExoToolCall, ExoToolOutcome, FileSpanExcerpt, FoldRequest, LineSpanSpec, NonEmptyVec,
+    OwnedPathSet, ReadContinuation, ReadRequest, RespondRequest, RewindRequest, RgRequest,
+    SingleFileEdit, TurnId, WorkspaceLease, WorkspaceRelPath,
 };

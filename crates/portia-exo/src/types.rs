@@ -560,11 +560,19 @@ impl ExoToolOutcome {
     }
 }
 
-fn neutralize_tml_control_markers(text: &str) -> std::borrow::Cow<'_, str> {
-    if text.contains("<|") {
-        std::borrow::Cow::Owned(text.replace("<|", "<\u{200b}|"))
+/// Canonical CRLF + `tml_v0` `"<|"` control-token normalizer shared across live wire observation
+/// prefill (`ExoToolOutcome::format_wire_chunk`) and `ContextTree` token-tape framing (`ADR-08`).
+#[must_use]
+pub fn normalize_exo_wire_body(text: &str) -> String {
+    let lf = if text.contains("\r\n") {
+        std::borrow::Cow::Owned(text.replace("\r\n", "\n"))
     } else {
         std::borrow::Cow::Borrowed(text)
+    };
+    if lf.contains("<|") {
+        lf.replace("<|", "<\u{200b}|")
+    } else {
+        lf.into_owned()
     }
 }
 
@@ -629,15 +637,14 @@ impl EpisodeObservation<InklingTmlV0Protocol> for ExoToolOutcome {
                 rendered_wire_body,
                 ..
             } => {
-                let safe_body = neutralize_tml_control_markers(rendered_wire_body);
+                let safe_body = normalize_exo_wire_body(rendered_wire_body);
                 format!(
                     "<|message_tool|>{}<|content_text|>{safe_body}<|end_message|>",
                     tool.as_str()
                 )
             }
             Self::ModelError { tool: _, error } => {
-                let err_str = error.to_string();
-                let safe_err = neutralize_tml_control_markers(&err_str);
+                let safe_err = normalize_exo_wire_body(&error.to_string());
                 format!("<|message_tool|><|content_tool_error|>{safe_err}<|end_message|>")
             }
         };

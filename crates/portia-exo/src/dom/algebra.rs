@@ -101,10 +101,10 @@ fn prune_turn_record(
             .map(WorkspaceRelPath::as_str)
             .collect::<Vec<_>>()
             .join(", ");
-        let receipt_wire = format!(
+        let receipt_wire = crate::types::normalize_exo_wire_body(&format!(
             "[mutation_receipt turn={} op={} paths=[{}]]: {}",
             stamp.turn_id, stamp.jj_op_id, paths, stamp.summary
-        );
+        ));
         let plain = encode_plain(&receipt_wire)?;
         let pre_encoded_tokens = FramedWireTokens::frame_role_text(ExoRoleEnvelope::Tool, &plain);
         Ok(ContextNode::MutationReceipt(MutationReceiptStub {
@@ -276,14 +276,14 @@ pub fn evaluate_fold_program(
                                 lo: Some(*lo),
                                 hi: Some(*hi),
                             })?;
-                            let sliced_wire = format!(
+                            let sliced_wire = crate::types::normalize_exo_wire_body(&format!(
                                 "[sliced {}:{}-{} (of {})]\n{}",
                                 excerpt.path,
                                 excerpt.lo,
                                 excerpt.hi,
                                 excerpt.total_lines,
                                 excerpt.numbered_text
-                            );
+                            ));
                             let tool_name_bpe = encode_plain(rec.call.tool().as_str())?;
                             let obs_bpe = encode_plain(&sliced_wire)?;
                             rec.obs_wire_text = sliced_wire;
@@ -362,7 +362,8 @@ pub fn evaluate_fold_program(
                 }
 
                 for (title, markdown_body) in spec.sections {
-                    let wire_text = format!("## {title}\n{markdown_body}");
+                    let wire_text =
+                        crate::types::normalize_exo_wire_body(&format!("## {title}\n{markdown_body}"));
                     let plain = encode_plain(&wire_text)?;
                     let tokens = FramedWireTokens::frame_role_text(ExoRoleEnvelope::Tool, &plain);
                     body_before_tail.push(ContextNode::FoldedSection {
@@ -380,14 +381,14 @@ pub fn evaluate_fold_program(
                         lo: Some(lo),
                         hi: Some(hi),
                     })?;
-                    let wire_text = format!(
+                    let wire_text = crate::types::normalize_exo_wire_body(&format!(
                         "[pinned {}:{}-{} (of {})]\n{}",
                         excerpt.path,
                         excerpt.lo,
                         excerpt.hi,
                         excerpt.total_lines,
                         excerpt.numbered_text
-                    );
+                    ));
                     let plain = encode_plain(&wire_text)?;
                     let tokens = FramedWireTokens::frame_role_text(ExoRoleEnvelope::Tool, &plain);
                     body_before_tail.push(ContextNode::PinnedFileExcerpt {

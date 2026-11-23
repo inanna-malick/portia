@@ -10,12 +10,33 @@ use crate::types::{
 };
 use portia_core::exo::{PlainBpeTokens, RoutedSpanBranch, TmlRouteTag, TmlToolCallWire};
 use portia_core::{CartridgeBank, GrammarCartridgeSpec};
+use std::collections::BTreeMap;
+use std::sync::OnceLock;
 
 /// Default per-turn token budget for outbound tool JSON or terminal response spans.
 pub const DEFAULT_MAX_TOOL_PAYLOAD_TOKENS: usize = 4_096;
 
 /// Branch identifier for `<|content_text|>` when `LegalExoToolSet::allows_content_text` is unsealed.
 pub const CONTENT_TEXT_BRANCH_ID: &str = "content_text";
+
+fn cached_wave1_tool_grammar(tool: ExoTool) -> Result<GrammarCartridgeSpec, HarnessInternalError> {
+    static WAVE1_GRAMMARS: OnceLock<BTreeMap<ExoTool, GrammarCartridgeSpec>> = OnceLock::new();
+    if let Some(spec) = WAVE1_GRAMMARS.get().and_then(|map| map.get(&tool)) {
+        return Ok(spec.clone());
+    }
+    let mut built = BTreeMap::new();
+    for candidate in ExoTool::ALL {
+        let def = wave1_tool_schema(candidate);
+        let lark = compile_tool_unordered_lark(&def)?;
+        built.insert(candidate, lark.to_grammar_cartridge_spec());
+    }
+    let map = WAVE1_GRAMMARS.get_or_init(|| built);
+    map.get(&tool)
+        .cloned()
+        .ok_or_else(|| HarnessInternalError::SchemaLowering {
+            detail: format!("missing cached Wave-1 grammar for tool `{}`", tool.as_str()),
+        })
+}
 
 /// Lower `legal` into per-tool [`RoutedSpanBranch`] descriptors locking the outer causal prefix
 /// `{"name":"<tool>","args":` (`header_prefix_text` + `encode_plain` BPE IDs) so
@@ -33,8 +54,7 @@ pub fn build_routed_span_branches(
 
     let mut branches = Vec::new();
     for tool in legal.iter() {
-        let def = wave1_tool_schema(tool);
-        let compiled_lark = compile_tool_unordered_lark(&def)?;
+        let grammar_spec = cached_wave1_tool_grammar(tool)?;
         let header_prefix_text = format!("{{\"name\":\"{}\",\"args\":", tool.as_str());
         let header_tokens = encode_plain(&header_prefix_text).map_err(|err| {
             HarnessInternalError::SchemaLowering {
@@ -50,7 +70,7 @@ pub fn build_routed_span_branches(
             header_prefix_text,
             header_token_ids: header_tokens.into_vec(),
             payload_bank: CartridgeBank::ExoPayload(tool.to_exo_channel()),
-            grammar_spec: compiled_lark.to_grammar_cartridge_spec(),
+            grammar_spec,
             max_payload_tokens: DEFAULT_MAX_TOOL_PAYLOAD_TOKENS,
         });
     }

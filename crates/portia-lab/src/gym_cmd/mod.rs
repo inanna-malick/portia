@@ -135,7 +135,7 @@ pub fn default_exo_episode_config(max_turns: usize) -> EpisodeConfig {
 /// mentioning `tml_v0` control tags never spoof wire delimiters during text prefill (`ADR-12`).
 #[must_use]
 pub fn sanitize_task_instruction_wire_text(raw: &str) -> String {
-    raw.replace("<|", "<\u{200b}|")
+    portia_exo::normalize_exo_wire_body(raw)
 }
 
 /// Construct the canonical initial [`ExoEpisodeState`] (`Byte0System` + `UserGoal` anchored to
@@ -247,7 +247,7 @@ fn outcome_to_transition_event(
                 tracked_diff_nonempty_vs_base: *tracked_diff_nonempty_vs_base,
             },
             ExoToolCall::Bash(_) => ExoTransitionEvent::BashCompleted {
-                exit_ok: *verification_passed,
+                exit_ok: outcome.bash_command_succeeded(),
                 tracked_tree_mutated_during_cmd: *tracked_tree_mutated,
                 tracked_diff_nonempty_vs_base: *tracked_diff_nonempty_vs_base,
             },
@@ -394,7 +394,7 @@ fn build_turn_record_node(
             rendered_wire_body,
             ..
         } => {
-            let normalized = rendered_wire_body.replace("\r\n", "\n");
+            let normalized = portia_exo::normalize_exo_wire_body(rendered_wire_body);
             let tool_bpe = encode_plain_utf8_bytes(tool.as_str());
             let body_bpe = encode_plain_utf8_bytes(&normalized);
             (
@@ -403,7 +403,7 @@ fn build_turn_record_node(
             )
         }
         ExoToolOutcome::ModelError { error, .. } => {
-            let msg = error.to_string().replace("\r\n", "\n");
+            let msg = portia_exo::normalize_exo_wire_body(&error.to_string());
             let err_bpe = encode_plain_utf8_bytes(&msg);
             (msg, FramedWireTokens::frame_tool_error(&err_bpe))
         }
@@ -531,6 +531,7 @@ fn coalesce_tombstone_children(children: Vec<RoseTree<ContextNode>>) -> Vec<Rose
                 if let ContextNode::Tombstone(prev_tomb) = &mut prev.label {
                     prev_tomb.from_turn = TurnId(prev_tomb.from_turn.0.min(next_tomb.from_turn.0));
                     prev_tomb.to_turn = TurnId(prev_tomb.to_turn.0.max(next_tomb.to_turn.0));
+                    prev_tomb.post_node_snapshot = next_tomb.post_node_snapshot.clone();
                     continue;
                 }
             }
@@ -570,17 +571,30 @@ async fn rewind_context_tree_to_turn<P: GuestExecPort>(
             }
             ContextNode::Tombstone(tomb) => {
                 if tomb.from_turn <= to_turn {
-                    kept_children.push(RoseTree {
-                        label: ContextNode::Tombstone(TombstoneStub {
-                            from_turn: tomb.from_turn,
-                            to_turn: tomb.to_turn.min(to_turn),
-                            reason: tomb.reason.clone(),
-                        }),
-                        children: Vec::new(),
-                    });
+                    if tomb.to_turn <= to_turn {
+                        kept_children.push(child.clone());
+                    } else {
+                        kept_children.push(RoseTree {
+                            label: ContextNode::Tombstone(TombstoneStub {
+                                from_turn: tomb.from_turn,
+                                to_turn,
+                                reason: tomb.reason.clone(),
+                                pre_node_snapshot: tomb.pre_node_snapshot.clone(),
+                                post_node_snapshot: None,
+                            }),
+                            children: Vec::new(),
+                        });
+                    }
                 }
             }
-            ContextNode::PinnedFileExcerpt { path, lo, hi, .. } => {
+            ContextNode::PinnedFileExcerpt {
+                path,
+                lo,
+                hi,
+                numbered_excerpt,
+                post_node_snapshot,
+                ..
+            } => {
                 let rd = sandbox
                     .port()
                     .exec_guest_op(GuestOp::Read(ReadRequest {
@@ -594,14 +608,18 @@ async fn rewind_context_tree_to_turn<P: GuestExecPort>(
                     .map_err(|e| RuntimeError::DomainEnv(Box::new(e)))?;
                 if let GuestOpReply::ReadDone { excerpts, .. } = rd {
                     if let Some(excerpt) = excerpts.into_iter().next() {
-                        let wire_text = format!(
+                        let wire_text = portia_exo::normalize_exo_wire_body(&format!(
                             "[pinned {}:{}-{} (of {})]\n{}",
                             excerpt.path,
                             excerpt.lo,
                             excerpt.hi,
                             excerpt.total_lines,
                             excerpt.numbered_text
-                        );
+                        ));
+                        let unchanged = excerpt.path == *path
+                            && excerpt.lo == *lo
+                            && excerpt.hi == *hi
+                            && excerpt.numbered_text == *numbered_excerpt;
                         let plain = encode_plain_utf8_bytes(&wire_text);
                         let tokens = FramedWireTokens::frame_role_text(ExoRoleEnvelope::Tool, &plain);
                         kept_children.push(RoseTree {
@@ -612,6 +630,11 @@ async fn rewind_context_tree_to_turn<P: GuestExecPort>(
                                 numbered_excerpt: excerpt.numbered_text,
                                 wire_text,
                                 tokens,
+                                post_node_snapshot: if unchanged {
+                                    post_node_snapshot.clone()
+                                } else {
+                                    None
+                                },
                             },
                             children: Vec::new(),
                         });
@@ -630,28 +653,74 @@ async fn rewind_context_tree_to_turn<P: GuestExecPort>(
         .unwrap_or_else(|| before_children.len().min(after_children.len()));
 
     for child in after_children.iter_mut().skip(first_diff) {
-        if let ContextNode::TurnRecord(rec) = &mut child.label {
-            rec.pre_turn_snapshot = None;
-            rec.post_turn_snapshot = None;
+        match &mut child.label {
+            ContextNode::TurnRecord(rec) => {
+                rec.pre_turn_snapshot = None;
+                rec.post_turn_snapshot = None;
+            }
+            ContextNode::FoldedSection {
+                post_node_snapshot, ..
+            }
+            | ContextNode::PinnedFileExcerpt {
+                post_node_snapshot, ..
+            } => {
+                *post_node_snapshot = None;
+            }
+            ContextNode::MutationReceipt(stub) => {
+                stub.pre_node_snapshot = None;
+                stub.post_node_snapshot = None;
+            }
+            ContextNode::Tombstone(tomb) => {
+                tomb.pre_node_snapshot = None;
+                tomb.post_node_snapshot = None;
+            }
+            ContextNode::RootSession
+            | ContextNode::Byte0System { .. }
+            | ContextNode::UserGoal { .. } => {}
         }
     }
 
     if first_diff == after_children.len() {
         let next_cropped_pre = before_children.get(first_diff).and_then(|c| match &c.label {
             ContextNode::TurnRecord(rec) => rec.pre_turn_snapshot.clone(),
+            ContextNode::MutationReceipt(stub) => stub.pre_node_snapshot.clone(),
+            ContextNode::Tombstone(tomb) => tomb.pre_node_snapshot.clone(),
             ContextNode::RootSession
             | ContextNode::Byte0System { .. }
             | ContextNode::UserGoal { .. }
             | ContextNode::FoldedSection { .. }
-            | ContextNode::PinnedFileExcerpt { .. }
-            | ContextNode::MutationReceipt(_)
-            | ContextNode::Tombstone(_) => None,
+            | ContextNode::PinnedFileExcerpt { .. } => None,
         });
         if let (Some(pre_snap), Some(last_child)) = (next_cropped_pre, after_children.last_mut()) {
-            if let ContextNode::TurnRecord(last_rec) = &mut last_child.label {
-                if last_rec.post_turn_snapshot.is_none() {
-                    last_rec.post_turn_snapshot = Some(pre_snap);
+            match &mut last_child.label {
+                ContextNode::TurnRecord(last_rec) => {
+                    if last_rec.post_turn_snapshot.is_none() {
+                        last_rec.post_turn_snapshot = Some(pre_snap);
+                    }
                 }
+                ContextNode::FoldedSection {
+                    post_node_snapshot, ..
+                }
+                | ContextNode::PinnedFileExcerpt {
+                    post_node_snapshot, ..
+                } => {
+                    if post_node_snapshot.is_none() {
+                        *post_node_snapshot = Some(pre_snap);
+                    }
+                }
+                ContextNode::MutationReceipt(stub) => {
+                    if stub.post_node_snapshot.is_none() {
+                        stub.post_node_snapshot = Some(pre_snap);
+                    }
+                }
+                ContextNode::Tombstone(tomb) => {
+                    if tomb.post_node_snapshot.is_none() {
+                        tomb.post_node_snapshot = Some(pre_snap);
+                    }
+                }
+                ContextNode::RootSession
+                | ContextNode::Byte0System { .. }
+                | ContextNode::UserGoal { .. } => {}
             }
         }
     }
@@ -822,6 +891,7 @@ pub async fn execute_gym_turn_step<P: GuestExecPort>(
                                             markdown_body: "context compacted".to_string(),
                                             wire_text,
                                             tokens,
+                                            post_node_snapshot: None,
                                         },
                                         children: Vec::new(),
                                     });
