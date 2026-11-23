@@ -8,15 +8,15 @@
 use crate::env::{AskWidgetKind, EpisodeObservation, TurnStepDisposition};
 use crate::episode::{EpisodeConfig, SessionEvent, SessionSummaryReceipt, TurnCycleDetector};
 use crate::error::RuntimeError;
-use crate::wire::EpisodeWireSpan;
-use portia_core::exo::{ReplaySuffixSpan, SnapshotId};
+use crate::wire::{EpisodeSpanKind, EpisodeWireSpan};
+pub use portia_core::machine::{ReplayFromSnapshotDemand, ReplayFromSnapshotReply};
 use portia_core::machine::{
-    ConsumeTokenDemand, ConsumeTokenReply, GenerateSpanDemand, GenerateSpanReply,
-    IndexedContinuation, PrefillDemand, PrefillReply, SampleTokenDemand, SampleTokenReply,
-    TurnConsumeCont, TurnPrefillCont, TurnSampleCont, TurnSpanCont,
+    CoalgebraDomainEnv, ConsumeTokenDemand, ConsumeTokenReply, GenerateSpanDemand,
+    GenerateSpanReply, IndexedContinuation, PrefillDemand, PrefillReply, SampleTokenDemand,
+    SampleTokenReply, TurnConsumeCont, TurnPrefillCont, TurnSampleCont, TurnSpanCont,
 };
 use portia_core::relay::protocol::{QwenChatMlProtocol, WireProtocol};
-use portia_core::relay::CompletedRelayTurn;
+use portia_core::relay::{BankResolutionPolicy, CompletedRelayTurn};
 use portia_core::SessionInterruptReply;
 use serde::{Deserialize, Serialize};
 
@@ -24,6 +24,8 @@ use serde::{Deserialize, Serialize};
 ///
 /// Contains zero I/O: side-effecting tool or database execution occurs strictly outside the
 /// coalgebra when a driver handles [`EpisodeStep::ExecAction`] and supplies [`ExecActionReply`].
+/// Any type implementing [`portia_core::CoalgebraDomainEnv<P>`] (including `ExoEpisodeState` in
+/// `portia-exo`) automatically implements `EpisodeEnvCoalgebra<P>`.
 pub trait EpisodeEnvCoalgebra<P: WireProtocol>: Sized {
     type Observation: EpisodeObservation<P>;
 
@@ -54,23 +56,69 @@ pub trait EpisodeEnvCoalgebra<P: WireProtocol>: Sized {
     }
 }
 
+impl<P: WireProtocol, T: CoalgebraDomainEnv<P>> EpisodeEnvCoalgebra<P> for T {
+    type Observation = T::Observation;
+
+    fn state_version(&self) -> u64 {
+        CoalgebraDomainEnv::state_version(self)
+    }
+
+    fn next_turn_spec(
+        &self,
+        ledger: &EpisodeLedger<P, Self::Observation>,
+    ) -> Result<P::TurnSpec, RuntimeError> {
+        CoalgebraDomainEnv::open_turn_spec(self, ledger.turn_index).map_err(RuntimeError::DomainEnv)
+    }
+
+    fn classify_completed_turn(
+        &self,
+        completed: &CompletedRelayTurn<P>,
+        ledger: &EpisodeLedger<P, Self::Observation>,
+    ) -> TurnStepDisposition {
+        CoalgebraDomainEnv::classify_turn(self, completed, ledger.turn_index)
+    }
+
+    fn pending_snapshot_replay(
+        &mut self,
+        observation: &Self::Observation,
+    ) -> Option<ReplayFromSnapshotDemand> {
+        CoalgebraDomainEnv::take_pending_snapshot_replay(self, observation)
+    }
+
+    fn chitchat_observation(&self, ui_turn_index: usize) -> Option<Self::Observation> {
+        CoalgebraDomainEnv::chitchat_turn_observation(self, ui_turn_index)
+    }
+}
+
 /// Pure episode state ledger threaded linearly across [`EpisodeStep`] continuations (`ADR-05`).
 #[derive(Debug, Clone)]
 pub struct EpisodeLedger<P: WireProtocol = QwenChatMlProtocol, Obs = ()> {
     pub config: EpisodeConfig,
+    pub bank_resolution: BankResolutionPolicy,
     pub turn_index: usize,
+    pub turn_tokens_generated: usize,
     pub state_version_before: Option<u64>,
     pub events: Vec<SessionEvent<Obs, P>>,
     pub spans: Vec<EpisodeWireSpan>,
-    pub cycles: TurnCycleDetector,
+    pub cycles: TurnCycleDetector<P::ModeId>,
 }
 
 impl<P: WireProtocol, Obs> EpisodeLedger<P, Obs> {
     #[must_use]
     pub fn new(config: EpisodeConfig) -> Self {
+        Self::with_bank_resolution(config, BankResolutionPolicy::UnpatchedBaseTrunk)
+    }
+
+    #[must_use]
+    pub fn with_bank_resolution(
+        config: EpisodeConfig,
+        bank_resolution: BankResolutionPolicy,
+    ) -> Self {
         Self {
             config,
+            bank_resolution,
             turn_index: 0,
+            turn_tokens_generated: 0,
             state_version_before: None,
             events: Vec::new(),
             spans: Vec::new(),
@@ -81,7 +129,9 @@ impl<P: WireProtocol, Obs> EpisodeLedger<P, Obs> {
 
 impl<P: WireProtocol, Obs: PartialEq> PartialEq for EpisodeLedger<P, Obs> {
     fn eq(&self, other: &Self) -> bool {
-        self.turn_index == other.turn_index
+        self.bank_resolution == other.bank_resolution
+            && self.turn_index == other.turn_index
+            && self.turn_tokens_generated == other.turn_tokens_generated
             && self.state_version_before == other.state_version_before
             && self.events == other.events
             && self.spans == other.spans
@@ -91,30 +141,13 @@ impl<P: WireProtocol, Obs: PartialEq> PartialEq for EpisodeLedger<P, Obs> {
 
 impl<P: WireProtocol, Obs: Eq> Eq for EpisodeLedger<P, Obs> {}
 
-/// Snapshot-rollback + suffix-prefill demand emitted on `Fold` / `Rewind` (`ADR-08`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReplayFromSnapshotDemand {
-    pub snapshot_id: SnapshotId,
-    pub prefix_unchanged_tokens: usize,
-    pub suffix_spans: Vec<ReplaySuffixSpan>,
-    pub save_post_replay_snapshot: Option<SnapshotId>,
-}
-
-/// Worker reply matching [`ReplayFromSnapshotDemand`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReplayFromSnapshotReply {
-    pub snapshot_id: SnapshotId,
-    pub prefix_unchanged_tokens: usize,
-    pub replayed_suffix_tokens: usize,
-    pub seq_len_after: usize,
-}
-
 /// Pure domain-action execution demand emitted by [`EpisodeStep::ExecAction`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExecActionDemand<P: WireProtocol> {
     pub turn_index: usize,
     pub ui_turn_index: usize,
     pub completed_turn: CompletedRelayTurn<P>,
+    pub interrupt_reply: Option<SessionInterruptReply>,
 }
 
 /// Reply carrying updated environment state and observation for [`ExecActionDemand`] (`ADR-05`, `ADR-11`).
@@ -128,6 +161,8 @@ pub struct ExecActionReply<Obs, EnvState> {
 pub struct EpisodePrefillCont<P: WireProtocol, Obs, EnvState> {
     pub env_state: EnvState,
     pub ledger: EpisodeLedger<P, Obs>,
+    pub pending_req: PrefillDemand,
+    pub span_kind: EpisodeSpanKind,
     /// `Some` when prefilling inside an active `TurnCoalgebraStep<P>`; `None` on task-open or `<tool_response>` prefill.
     pub turn_cont: Option<TurnPrefillCont<P>>,
 }
@@ -163,6 +198,7 @@ pub struct EpisodeReplayCont<P: WireProtocol, Obs, EnvState> {
 pub struct EpisodeExecCont<P: WireProtocol, Obs, EnvState> {
     pub ledger: EpisodeLedger<P, Obs>,
     pub completed_turn: CompletedRelayTurn<P>,
+    pub ask_widget: Option<AskWidgetKind>,
     _env_marker: std::marker::PhantomData<EnvState>,
 }
 
@@ -171,10 +207,12 @@ impl<P: WireProtocol, Obs, EnvState> EpisodeExecCont<P, Obs, EnvState> {
     pub const fn new(
         ledger: EpisodeLedger<P, Obs>,
         completed_turn: CompletedRelayTurn<P>,
+        ask_widget: Option<AskWidgetKind>,
     ) -> Self {
         Self {
             ledger,
             completed_turn,
+            ask_widget,
             _env_marker: std::marker::PhantomData,
         }
     }

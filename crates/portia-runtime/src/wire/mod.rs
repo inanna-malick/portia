@@ -12,12 +12,12 @@ pub use replay::{
 pub use sanitize::{escape_json_angle_brackets_for_wire, sanitize_user_prompt_for_chatml};
 pub use spans::{EpisodeSpanKind, EpisodeWireSpan};
 
-use crate::error::{Result, WireFormatError};
+use crate::error::Result;
+pub use portia_core::ObservationWireChunk;
 use portia_core::relay::BankResolutionPolicy;
 use portia_core::{
-    CartridgeBank, KvPrefillDisposition, LotlNormalizedWireChunk, Mode, PrefillSegmentKind,
+    CartridgeBank, KvPrefillDisposition, LotlNormalizedWireChunk, PrefillSegmentKind,
 };
-use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 /// Maximum number of `Mode::Read` rows serialized into a single `<tool_response>` wire chunk.
@@ -26,96 +26,6 @@ pub const MAX_WIRE_OBSERVATION_ROWS: usize = 50;
 pub const MAX_WIRE_PROBE_ROWS: usize = 500;
 /// Maximum Unicode scalar values (`char`s) emitted for any single string cell in `<tool_response>`.
 pub const MAX_WIRE_CELL_CHARS: usize = 512;
-
-/// Canonicalized `<tool_response>` observation wire chunk wrapping [`LotlNormalizedWireChunk`]
-/// across PyTorch KV prefill, TUI context spans, JSONL traces, `beam_tree` replay, and RPC logs.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct ObservationWireChunk(LotlNormalizedWireChunk);
-
-impl ObservationWireChunk {
-    const OPEN: &'static str = "<|im_start|>user\n<tool_response>\n";
-    const CLOSE: &'static str = "\n</tool_response><|im_end|>\n";
-
-    #[must_use]
-    pub const fn from_normalized(chunk: LotlNormalizedWireChunk) -> Self {
-        Self(chunk)
-    }
-
-    /// Wrap a JSON `<tool_response>` body in `<|im_start|>user\n<tool_response>\n...` with `<`/`>` escaped.
-    #[must_use]
-    pub fn from_tool_response_json(mode: Mode, obs_json: &str) -> Self {
-        let safe_json = escape_json_angle_brackets_for_wire(obs_json);
-        let raw = format!("{}{safe_json}{}", Self::OPEN, Self::CLOSE);
-        Self(LotlNormalizedWireChunk::normalize(&raw, Some(mode)))
-    }
-
-    /// Decode exactly one recorded public observation, including its original wire bounds.
-    pub fn decode_tool_response<'wire, T: Deserialize<'wire>>(wire: &'wire str) -> Result<T> {
-        let json = wire
-            .strip_prefix(Self::OPEN)
-            .and_then(|body| body.strip_suffix(Self::CLOSE))
-            .ok_or(WireFormatError::IncompleteToolResponseEnvelope)?;
-        Ok(serde_json::from_str(json).map_err(WireFormatError::from)?)
-    }
-
-    #[must_use]
-    pub fn normalize(raw_wire: &str, mode: Mode) -> Self {
-        Self(LotlNormalizedWireChunk::normalize(raw_wire, Some(mode)))
-    }
-
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        self.0.as_str()
-    }
-
-    #[must_use]
-    pub const fn as_lotl(&self) -> &LotlNormalizedWireChunk {
-        &self.0
-    }
-
-    #[must_use]
-    pub fn into_lotl(self) -> LotlNormalizedWireChunk {
-        self.0
-    }
-
-    #[must_use]
-    pub fn into_string(self) -> String {
-        self.0.into_inner()
-    }
-}
-
-impl std::ops::Deref for ObservationWireChunk {
-    type Target = str;
-
-    fn deref(&self) -> &str {
-        self.0.as_str()
-    }
-}
-
-impl AsRef<str> for ObservationWireChunk {
-    fn as_ref(&self) -> &str {
-        self.0.as_str()
-    }
-}
-
-impl std::fmt::Display for ObservationWireChunk {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.0.as_str())
-    }
-}
-
-impl From<ObservationWireChunk> for LotlNormalizedWireChunk {
-    fn from(chunk: ObservationWireChunk) -> Self {
-        chunk.0
-    }
-}
-
-impl From<ObservationWireChunk> for String {
-    fn from(chunk: ObservationWireChunk) -> Self {
-        chunk.0.into_inner()
-    }
-}
 
 /// Truncate oversized string cells cleanly on an exact UTF-8 `char` boundary.
 #[must_use]

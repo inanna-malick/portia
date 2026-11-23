@@ -123,7 +123,12 @@ impl PrefillSegmentKind {
 }
 
 /// Active dynamic cartridge bank mounted during a given span.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+///
+/// Serializes on JSON wires as its canonical colon key (`"Base"`, `"OrientTrunk"`,
+/// `"ModePlan:Read"`, `"ModePayload:Read"`, `"Role:Implementer"`, `"ExoPlan:rg"`,
+/// `"ExoPayload:rg"`, `"Prefill:Schema"`), while accepting both canonical colon strings and
+/// legacy externally-tagged enum objects on deserialization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum CartridgeBank {
     Base,
     OrientTrunk,
@@ -139,6 +144,53 @@ pub enum CartridgeBank {
     ExoPayload(ExoChannel),
     /// Deterministic `HarnessPen` prefill segment cartridge (`"Prefill:Schema"`, `"Prefill:User"`, `"Prefill:ToolObs"`).
     PrefillSegment(PrefillSegmentKind),
+}
+
+#[derive(Deserialize)]
+enum LegacyTaggedCartridgeBank {
+    Base,
+    OrientTrunk,
+    ModePlan(Mode),
+    ModePayload(Mode),
+    RoleStance(RoleStance),
+    ExoPlan(ExoChannel),
+    ExoPayload(ExoChannel),
+    PrefillSegment(PrefillSegmentKind),
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum WireOrLegacyCartridgeBank {
+    WireKey(String),
+    Legacy(LegacyTaggedCartridgeBank),
+}
+
+impl Serialize for CartridgeBank {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.wire_key())
+    }
+}
+
+impl<'de> Deserialize<'de> for CartridgeBank {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match WireOrLegacyCartridgeBank::deserialize(deserializer)? {
+            WireOrLegacyCartridgeBank::WireKey(raw) => {
+                Self::from_wire_key(&raw).ok_or_else(|| {
+                    serde::de::Error::custom(format!("unknown CartridgeBank wire key: {raw:?}"))
+                })
+            }
+            WireOrLegacyCartridgeBank::Legacy(leg) => Ok(match leg {
+                LegacyTaggedCartridgeBank::Base => Self::Base,
+                LegacyTaggedCartridgeBank::OrientTrunk => Self::OrientTrunk,
+                LegacyTaggedCartridgeBank::ModePlan(m) => Self::ModePlan(m),
+                LegacyTaggedCartridgeBank::ModePayload(m) => Self::ModePayload(m),
+                LegacyTaggedCartridgeBank::RoleStance(r) => Self::RoleStance(r),
+                LegacyTaggedCartridgeBank::ExoPlan(c) => Self::ExoPlan(c),
+                LegacyTaggedCartridgeBank::ExoPayload(c) => Self::ExoPayload(c),
+                LegacyTaggedCartridgeBank::PrefillSegment(s) => Self::PrefillSegment(s),
+            }),
+        }
+    }
 }
 
 impl CartridgeBank {

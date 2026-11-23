@@ -291,6 +291,12 @@ pub fn verify_single_pen_schedule(spans: &[PenSpanRecord]) -> Result<(), CorePro
                     return Err(violation(idx, format!("invalid TurnComplete span: {span:?}")));
                 }
             }
+            RelayPhase::ThinkingBody | RelayPhase::PostThinkingPrefill => {
+                return Err(violation(
+                    idx,
+                    format!("{:?} is valid only on InklingTmlV0Protocol", span.phase),
+                ));
+            }
         }
         prev_phase = Some(span.phase);
     }
@@ -336,6 +342,7 @@ pub fn verify_single_pen_schedule(spans: &[PenSpanRecord]) -> Result<(), CorePro
                         || req_cons == CartridgeBank::Base)
             }
             RelayPhase::TurnComplete => req_prod.is_none() && req_cons == CartridgeBank::Base,
+            RelayPhase::ThinkingBody | RelayPhase::PostThinkingPrefill => false,
         };
         if !ok {
             return Err(violation(idx, format!("requested bank mismatch at {:?}", span.phase)));

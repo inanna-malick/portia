@@ -10,15 +10,18 @@ use super::protocol::{
 };
 use super::StdioQwenWorkerClient;
 use crate::error::{Result, WorkerFatalError, WorkerLaunchError};
-use portia_compiler::wire::WireCartridgeManifestJson;
-use portia_compiler::wire_layer::LayerMap;
+use portia_compiler::wire::{
+    WireBisimulationReceipt, WireCartridgeHeader, WireSlotEntryJson, MAX_WIDENED_SLOTS,
+};
+use portia_compiler::wire_layer::{LayerMap, SiteMap};
 use portia_core::coords::VisitStepIndex;
 use portia_core::exo::{ReplaySuffixSpan, RoutedSpanBranch, SnapshotId, ThinkingSpanSpec};
 use portia_core::relay::{BankResolutionPolicy, RelayPhase};
 use portia_core::{
-    CartridgeBank, GrammarCartridgeSpec, KvPrefillDisposition, LayerIndex, LotlNormalizedWireChunk,
-    Mode, PenOwner,
+    CartridgeBank, CheckpointCompatibilityKey, GrammarCartridgeSpec, KvPrefillDisposition,
+    LayerIndex, LotlNormalizedWireChunk, Mode, PenOwner, WireBankKey,
 };
+use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -73,6 +76,160 @@ pub(super) fn apply_runtime_ld_library_path(cmd: &mut Command) {
     }
 }
 
+/// Runtime-local site-aware manifest probe accepting both single-pass `"22"` keys and recurrent
+/// `"17@2"` site keys (`ADR-03`) without altering `portia-compiler`'s `WireCartridgeManifestJson`.
+#[derive(Debug, Clone, Deserialize)]
+pub(super) struct SiteAwareCartridgeProbe {
+    #[serde(default)]
+    pub(super) header: Option<WireCartridgeHeader>,
+    #[serde(default)]
+    pub(super) model_id: Option<String>,
+    #[serde(default)]
+    pub(super) checkpoint_compatibility: Option<CheckpointCompatibilityKey>,
+    pub(super) base_intermediate_size: usize,
+    pub(super) widened_slots: usize,
+    #[serde(default, with = "portia_compiler::wire_layer::banks_keyed_by_site")]
+    pub(super) banks: BTreeMap<WireBankKey, SiteMap<Vec<WireSlotEntryJson>>>,
+    #[serde(default, with = "portia_compiler::wire_layer::keyed_by_site")]
+    pub(super) permanent_static: SiteMap<Vec<WireSlotEntryJson>>,
+    #[serde(default)]
+    pub(super) mode_grammars: BTreeMap<Mode, GrammarCartridgeSpec>,
+    #[serde(default)]
+    pub(super) bisimulation_receipt: Option<WireBisimulationReceipt>,
+}
+
+impl SiteAwareCartridgeProbe {
+    pub(super) fn from_json_str(raw: &str) -> std::result::Result<Self, String> {
+        let parsed: Self = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+        parsed.verify_schema_integrity()?;
+        Ok(parsed)
+    }
+
+    pub(super) fn model_family(&self) -> std::result::Result<Option<&str>, String> {
+        let mut family = None;
+        for id in [
+            self.header.as_ref().map(|h| h.model_family.as_str()),
+            self.model_id.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if id.trim().is_empty() || family.is_some_and(|prev| prev != id) {
+                return Err("conflicting or empty cartridge model identities".to_string());
+            }
+            family = Some(id);
+        }
+        Ok(family)
+    }
+
+    pub(super) fn has_nonzero_visit_sites(&self) -> bool {
+        self.permanent_static.keys().any(|k| k.visit.get() > 0)
+            || self
+                .banks
+                .values()
+                .flat_map(|sites| sites.keys())
+                .any(|k| k.visit.get() > 0)
+    }
+
+    pub(super) fn available_banks(&self) -> BTreeSet<CartridgeBank> {
+        self.banks.keys().map(|k| k.bank()).collect()
+    }
+
+    fn verify_schema_integrity(&self) -> std::result::Result<(), String> {
+        self.model_family()?;
+        if let Some(compat) = &self.checkpoint_compatibility {
+            compat.validate().map_err(|e| e.to_string())?;
+        }
+        if self.widened_slots == 0
+            || self.widened_slots > MAX_WIDENED_SLOTS
+            || self.base_intermediate_size == 0
+        {
+            return Err(format!(
+                "widened_slots ({}) must be in 1..={MAX_WIDENED_SLOTS} and base_intermediate_size ({}) must be > 0",
+                self.widened_slots, self.base_intermediate_size
+            ));
+        }
+        let base_m = self.base_intermediate_size;
+        let max_slot = base_m + self.widened_slots;
+        let mut inferred_d: Option<usize> = None;
+        let mut static_by_site: SiteMap<BTreeSet<usize>> = BTreeMap::new();
+        let mut total_slot_entries = 0usize;
+
+        for (s_key, entries) in &self.permanent_static {
+            if entries.is_empty() {
+                return Err(format!(
+                    "permanent_static site {s_key} carries an empty slot entry list"
+                ));
+            }
+            let used = static_by_site.entry(*s_key).or_default();
+            for e in entries {
+                if e.slot_lo < base_m || e.slot_hi > max_slot || e.slot_lo >= e.slot_hi {
+                    return Err(format!(
+                        "permanent_static slot [{}, {}) out of [{base_m}, {max_slot})",
+                        e.slot_lo, e.slot_hi
+                    ));
+                }
+                let d = *inferred_d.get_or_insert(e.w_down.len());
+                e.verify_dimensions(d).map_err(|err| err.to_string())?;
+                for s in e.slot_lo..e.slot_hi {
+                    if !used.insert(s) {
+                        return Err(format!(
+                            "overlapping permanent_static slot {s} on site {s_key}"
+                        ));
+                    }
+                }
+                total_slot_entries += 1;
+            }
+        }
+
+        for (bank_key, sites) in &self.banks {
+            for (s_key, entries) in sites {
+                if entries.is_empty() {
+                    return Err(format!(
+                        "bank {bank_key} site {s_key} carries an empty slot entry list"
+                    ));
+                }
+                let mut used = BTreeSet::new();
+                let st_slots = static_by_site.get(s_key);
+                for e in entries {
+                    if e.slot_lo < base_m || e.slot_hi > max_slot || e.slot_lo >= e.slot_hi {
+                        return Err(format!(
+                            "bank {bank_key} slot [{}, {}) out of [{base_m}, {max_slot})",
+                            e.slot_lo, e.slot_hi
+                        ));
+                    }
+                    let d = *inferred_d.get_or_insert(e.w_down.len());
+                    e.verify_dimensions(d).map_err(|err| err.to_string())?;
+                    for s in e.slot_lo..e.slot_hi {
+                        if !used.insert(s) || st_slots.is_some_and(|st| st.contains(&s)) {
+                            return Err(format!(
+                                "slot {s} collision in bank {bank_key} site {s_key}"
+                            ));
+                        }
+                    }
+                    total_slot_entries += 1;
+                }
+            }
+        }
+
+        if let Some(rcpt) = &self.bisimulation_receipt {
+            if total_slot_entries == 0 {
+                return Err(
+                    "manifest must contain at least one non-empty slot entry in permanent_static or banks"
+                        .to_string(),
+                );
+            }
+            if !rcpt.compute_acceptance().all_passed() {
+                return Err(
+                    "manifest carries a failing bisimulation_receipt (bisimulation_holds() == false)"
+                        .to_string(),
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
 pub(super) fn load_manifest_mode_grammars_and_banks(
     cartridge_path: &Path,
 ) -> Result<(BTreeMap<Mode, GrammarCartridgeSpec>, BTreeSet<CartridgeBank>)> {
@@ -82,14 +239,14 @@ pub(super) fn load_manifest_mode_grammars_and_banks(
             source,
         }
     })?;
-    let bundle = WireCartridgeManifestJson::from_json_str(&raw).map_err(|err| {
+    let probe = SiteAwareCartridgeProbe::from_json_str(&raw).map_err(|detail| {
         WorkerLaunchError::InvalidCartridgeManifest {
             path: cartridge_path.to_path_buf(),
-            detail: err.to_string(),
+            detail,
         }
     })?;
-    let banks = bundle.banks.keys().map(|k| k.bank()).collect();
-    Ok((bundle.mode_grammars, banks))
+    let banks = probe.available_banks();
+    Ok((probe.mode_grammars, banks))
 }
 
 pub(super) fn merge_legacy_capture(
@@ -612,7 +769,13 @@ impl WorkerTransport for SharedStdioWorkerHandle {
         seed: Option<u64>,
         save_pre_turn_snapshot: Option<SnapshotId>,
         save_post_turn_snapshot: Option<SnapshotId>,
+        capture: &CaptureRequest,
     ) -> Result<GeneratedSpanOutcome> {
+        let eff = if capture.is_empty() {
+            &self.default_capture
+        } else {
+            capture
+        };
         let req = WorkerRequest::GenerateSpan {
             orient_bank,
             thinking_phase,
@@ -621,8 +784,8 @@ impl WorkerTransport for SharedStdioWorkerHandle {
             seed,
             save_pre_turn_snapshot,
             save_post_turn_snapshot,
-            capture_sites: self.default_capture.sites.clone(),
-            capture_residual: self.default_capture.values.includes_residual(),
+            capture_sites: eff.sites.clone(),
+            capture_residual: eff.values.includes_residual(),
         };
         let resp = {
             let mut guard = self

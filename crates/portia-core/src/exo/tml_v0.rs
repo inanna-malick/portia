@@ -312,19 +312,26 @@ impl<'de> Deserialize<'de> for TmlToolCallWire {
     }
 }
 
-/// Pre-action `<|content_thinking|>...<|end_message|>` budget and post-turn rollback flag (`ADR-06`, `ADR-08`).
+/// Pre-action `<|content_thinking|>...<|end_message|>` budget, mandatory `tml_v0` reasoning
+/// effort, and post-turn rollback flag (`ADR-01`, `ADR-06`, `ADR-08`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThinkingSpanSpec {
     pub bank: CartridgeBank,
+    pub effort: TmlReasoningEffort,
     pub max_tokens: usize,
     pub strip_completed_thinking_from_kv: bool,
 }
 
 impl ThinkingSpanSpec {
     #[must_use]
-    pub const fn new(bank: CartridgeBank, max_tokens: usize) -> Self {
+    pub const fn new(
+        bank: CartridgeBank,
+        effort: TmlReasoningEffort,
+        max_tokens: usize,
+    ) -> Self {
         Self {
             bank,
+            effort,
             max_tokens: if max_tokens > MAX_INKLING_THINKING_SPAN_TOKENS {
                 MAX_INKLING_THINKING_SPAN_TOKENS
             } else {
@@ -337,12 +344,16 @@ impl ThinkingSpanSpec {
 
 /// Single routed tool or text branch inside `WorkerRequest::GenerateSpan` (`ADR-06`).
 ///
-/// The GPU worker routes the `1–2` header tokens across `header_token_ids` under `OrientTrunk`,
-/// then switches immediately to `(payload_bank, grammar_spec)` until `TOK_END_MESSAGE (200_010)`.
+/// Outbound generation locks the causal outer prefix `{"name":"<tool>","args":` inside
+/// `header_prefix_text` / `header_token_ids` so the GPU worker routes those `1–2` header tokens
+/// under `OrientTrunk` *before* `args` begins, then switches immediately to `(payload_bank,
+/// grammar_spec)` until `TOK_END_MESSAGE (200_010)`. Inbound `TmlToolCallWire::parse_strict`
+/// continues accepting either outer `{"name","args"}` or `{"args","name"}` key order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoutedSpanBranch {
     pub branch_id: String,
     pub route: TmlRouteTag,
+    pub header_prefix_text: String,
     pub header_token_ids: Vec<u32>,
     pub payload_bank: CartridgeBank,
     pub grammar_spec: GrammarCartridgeSpec,
@@ -382,19 +393,140 @@ pub struct ReplaySuffixSpan {
     pub token_ids: Vec<u32>,
 }
 
-/// Token-range witness violation when constructing [`PlainBpeTokens`] (`ADR-12`).
+/// Token-range and wire-envelope witness violations (`ADR-12`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 pub enum TokenFramingError {
     #[error(
         "plain BPE token at index {index} carries reserved/control ID {token_id} >= INKLING_NATURAL_VOCAB_LIMIT ({INKLING_NATURAL_VOCAB_LIMIT})"
     )]
     ControlOrReservedToken { index: usize, token_id: u32 },
+    #[error("invalid framed tml_v0 wire token sequence: {detail}")]
+    InvalidFramedWire { detail: String },
 }
 
 impl From<TokenFramingError> for CoreProtocolError {
     fn from(err: TokenFramingError) -> Self {
         Self::BoundaryViolation(err.to_string())
     }
+}
+
+/// Validate that `tokens` is a structurally well-formed `tml_v0` framed wire sequence (`ADR-12`):
+/// - Rejects empty sequences, `TOK_IMAGE_PLACEHOLDER (200_054)`, out-of-range IDs
+///   `>= INKLING_UNPADDED_VOCAB_SIZE (200_058)`, and reserved `<|unused_*|>` IDs outside the
+///   legal `tml_v0` wire control set,
+/// - Rejects unframed leading plain BPE tokens (`tokens[0] < 199_998`),
+/// - Requires every opened content span to close with `TOK_END_MESSAGE (200_010)` (optionally
+///   followed by `TOK_MODEL_END_SAMPLING (200_006)` or another framed block).
+pub fn validate_framed_wire(tokens: &[u32]) -> Result<(), TokenFramingError> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Cursor {
+        Boundary,
+        SystemHeaderLabel,
+        RoleOpened,
+        InsideContent,
+    }
+
+    if tokens.is_empty() {
+        return Err(TokenFramingError::InvalidFramedWire {
+            detail: "framed wire token slice must not be empty".to_string(),
+        });
+    }
+    let mut cursor = Cursor::Boundary;
+    for (idx, &tok) in tokens.iter().enumerate() {
+        if tok == TOK_IMAGE_PLACEHOLDER || tok >= INKLING_UNPADDED_VOCAB_SIZE as u32 {
+            return Err(TokenFramingError::InvalidFramedWire {
+                detail: format!("forbidden or out-of-vocab token {tok} at index {idx}"),
+            });
+        }
+        if tok < INKLING_NATURAL_VOCAB_LIMIT {
+            match cursor {
+                Cursor::InsideContent | Cursor::SystemHeaderLabel => {}
+                Cursor::Boundary | Cursor::RoleOpened => {
+                    return Err(TokenFramingError::InvalidFramedWire {
+                        detail: format!(
+                            "unframed plain BPE token {tok} outside content block at index {idx}"
+                        ),
+                    });
+                }
+            }
+            continue;
+        }
+        match tok {
+            TOK_MESSAGE_SYSTEM => {
+                if cursor != Cursor::Boundary {
+                    return Err(TokenFramingError::InvalidFramedWire {
+                        detail: format!("nested <|message_system|> at index {idx}"),
+                    });
+                }
+                cursor = Cursor::SystemHeaderLabel;
+            }
+            TOK_MESSAGE_USER | TOK_MESSAGE_MODEL | TOK_MESSAGE_TOOL => {
+                if cursor != Cursor::Boundary {
+                    return Err(TokenFramingError::InvalidFramedWire {
+                        detail: format!("nested role message opener {tok} at index {idx}"),
+                    });
+                }
+                cursor = Cursor::RoleOpened;
+            }
+            TOK_CONTENT_XML => {
+                if !matches!(cursor, Cursor::SystemHeaderLabel | Cursor::RoleOpened) {
+                    return Err(TokenFramingError::InvalidFramedWire {
+                        detail: format!("unexpected <|content_xml|> at index {idx}"),
+                    });
+                }
+                cursor = Cursor::InsideContent;
+            }
+            TOK_CONTENT_TEXT
+            | TOK_CONTENT_IMAGE
+            | TOK_CONTENT_THINKING
+            | TOK_CONTENT_TOOL_ERROR => {
+                if !matches!(cursor, Cursor::RoleOpened | Cursor::Boundary)
+                    || (cursor == Cursor::Boundary && tok != TOK_CONTENT_TEXT)
+                {
+                    return Err(TokenFramingError::InvalidFramedWire {
+                        detail: format!("unexpected content opener {tok} at index {idx}"),
+                    });
+                }
+                cursor = Cursor::InsideContent;
+            }
+            TOK_INVOKE_TOOL_JSON | TOK_INVOKE_TOOL_TEXT => {
+                if !matches!(cursor, Cursor::RoleOpened | Cursor::Boundary) {
+                    return Err(TokenFramingError::InvalidFramedWire {
+                        detail: format!("unexpected tool-invoke opener {tok} at index {idx}"),
+                    });
+                }
+                cursor = Cursor::InsideContent;
+            }
+            TOK_END_MESSAGE => {
+                if cursor != Cursor::InsideContent {
+                    return Err(TokenFramingError::InvalidFramedWire {
+                        detail: format!("unmatched <|end_message|> at index {idx}"),
+                    });
+                }
+                cursor = Cursor::Boundary;
+            }
+            TOK_MODEL_END_SAMPLING => {
+                if cursor != Cursor::Boundary || idx == 0 {
+                    return Err(TokenFramingError::InvalidFramedWire {
+                        detail: format!(
+                            "<|model_end_sampling|> must follow <|end_message|> (index {idx})"
+                        ),
+                    });
+                }
+            }
+            other => {
+                return Err(TokenFramingError::InvalidFramedWire {
+                    detail: format!("reserved/unused control token {other} at index {idx}"),
+                });
+            }
+        }
+    }
+    if cursor != Cursor::Boundary {
+        return Err(TokenFramingError::InvalidFramedWire {
+            detail: "unclosed tml_v0 frame missing trailing <|end_message|>".to_string(),
+        });
+    }
+    Ok(())
 }
 
 /// Sealed natural-vocabulary BPE sequence guaranteed strictly `< INKLING_NATURAL_VOCAB_LIMIT`
@@ -449,12 +581,26 @@ impl<'de> Deserialize<'de> for PlainBpeTokens {
 }
 
 /// Sealed wire-framed `tml_v0` token sequence constructible strictly via verified envelope
-/// constructors (`ADR-12`), preventing unframed BPE concatenation on [`ContextNode`] leaves.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+/// constructors or [`validate_framed_wire`]-checked deserialization (`ADR-12`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(transparent)]
 pub struct FramedWireTokens(Vec<u32>);
 
+impl<'de> Deserialize<'de> for FramedWireTokens {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = Vec::<u32>::deserialize(deserializer)?;
+        validate_framed_wire(&raw).map_err(de::Error::custom)?;
+        Ok(Self(raw))
+    }
+}
+
 impl FramedWireTokens {
+    /// Validate an existing framed token vector fail-closed via [`validate_framed_wire`].
+    pub fn try_from_validated(tokens: Vec<u32>) -> Result<Self, TokenFramingError> {
+        validate_framed_wire(&tokens)?;
+        Ok(Self(tokens))
+    }
+
     /// `<|message_system|>{header_label_bpe}<|content_xml|>{xml_body_bpe}<|end_message|>`.
     #[must_use]
     pub fn frame_system_xml(header_label_bpe: &PlainBpeTokens, xml_body_bpe: &PlainBpeTokens) -> Self {
@@ -472,6 +618,20 @@ impl FramedWireTokens {
     pub fn frame_role_text(role: ExoRoleEnvelope, body_bpe: &PlainBpeTokens) -> Self {
         let mut out = Vec::with_capacity(3 + body_bpe.len());
         out.push(role.token_id());
+        out.push(TOK_CONTENT_TEXT);
+        out.extend_from_slice(body_bpe.as_slice());
+        out.push(TOK_END_MESSAGE);
+        Self(out)
+    }
+
+    /// `[<|message_model|>]?<|content_text|>{body_bpe}<|end_message|>` (supporting `open_model_envelope = false`
+    /// when a retained `<|content_thinking|>` block already opened `<|message_model|>`).
+    #[must_use]
+    pub fn frame_model_text(open_model_envelope: bool, body_bpe: &PlainBpeTokens) -> Self {
+        let mut out = Vec::with_capacity(3 + body_bpe.len());
+        if open_model_envelope {
+            out.push(TOK_MESSAGE_MODEL);
+        }
         out.push(TOK_CONTENT_TEXT);
         out.extend_from_slice(body_bpe.as_slice());
         out.push(TOK_END_MESSAGE);
@@ -513,6 +673,22 @@ impl FramedWireTokens {
         }
         out.push(TOK_INVOKE_TOOL_JSON);
         out.extend_from_slice(json_bpe.as_slice());
+        out.push(TOK_END_MESSAGE);
+        Self(out)
+    }
+
+    /// `[<|message_model|>]?<|content_invoke_tool_text|>{source_bpe}<|end_message|>`.
+    #[must_use]
+    pub fn frame_tool_invoke_text(
+        open_model_envelope: bool,
+        source_bpe: &PlainBpeTokens,
+    ) -> Self {
+        let mut out = Vec::with_capacity(3 + source_bpe.len());
+        if open_model_envelope {
+            out.push(TOK_MESSAGE_MODEL);
+        }
+        out.push(TOK_INVOKE_TOOL_TEXT);
+        out.extend_from_slice(source_bpe.as_slice());
         out.push(TOK_END_MESSAGE);
         Self(out)
     }
@@ -581,6 +757,36 @@ mod tests {
                 TOK_MODEL_END_SAMPLING
             ]
         );
+        let roundtrip: FramedWireTokens =
+            serde_json::from_str(&serde_json::to_string(&framed).expect("ser")).expect("de");
+        assert_eq!(roundtrip, framed);
+
+        let post_think = FramedWireTokens::frame_tool_invoke_json(false, &body).seal_end_sampling();
+        let post_rt: FramedWireTokens =
+            serde_json::from_str(&serde_json::to_string(&post_think).expect("ser")).expect("de");
+        assert_eq!(post_rt, post_think);
+
+        for bad_wire in [
+            vec![],
+            vec![42, TOK_END_MESSAGE],
+            vec![TOK_MESSAGE_USER, TOK_CONTENT_TEXT, 42],
+            vec![TOK_MESSAGE_USER, TOK_CONTENT_TEXT, TOK_IMAGE_PLACEHOLDER, TOK_END_MESSAGE],
+            vec![TOK_MESSAGE_USER, TOK_CONTENT_TEXT, 200_058, TOK_END_MESSAGE],
+        ] {
+            assert!(
+                serde_json::from_value::<FramedWireTokens>(serde_json::json!(bad_wire)).is_err(),
+                "expected FramedWireTokens deserialize rejection for {bad_wire:?}"
+            );
+        }
+
+        let bank = CartridgeBank::ExoPayload(super::super::ExoChannel::Rg);
+        let bank_json = serde_json::to_string(&bank).expect("ser bank");
+        assert_eq!(bank_json, "\"ExoPayload:rg\"");
+        let bank_from_str: CartridgeBank = serde_json::from_str(&bank_json).expect("de str bank");
+        let bank_from_obj: CartridgeBank =
+            serde_json::from_str(r#"{"ExoPayload":"rg"}"#).expect("de legacy obj bank");
+        assert_eq!(bank_from_str, bank);
+        assert_eq!(bank_from_obj, bank);
     }
 
     #[test]

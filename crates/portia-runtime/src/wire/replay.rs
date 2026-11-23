@@ -8,7 +8,7 @@ use crate::env::{EpistemicDomainEnv, EpisodeObservation};
 use crate::episode::SessionEvent;
 use crate::error::{ReplayError, Result, RuntimeError};
 use crate::stdio_client::WorkerTransport;
-use portia_compiler::wire_layer::LayerMap;
+use portia_compiler::wire_layer::{LayerMap, SiteMap};
 use portia_core::relay::protocol::QwenChatMlProtocol;
 use portia_core::relay::{
     BankResolutionPolicy, CompletedRelayTurn, TypedTurnAction, TURN_OPEN_PREFILL,
@@ -50,6 +50,7 @@ pub fn emit_replay_spans_for_turn(
         text,
         token_ids: Vec::new(),
         captured_layers: LayerMap::new(),
+        captured_sites: SiteMap::new(),
     };
 
     [
@@ -124,6 +125,7 @@ pub fn emit_replay_spans_for_episode<Obs: EpisodeObservation>(
             text: seg.text,
             token_ids: Vec::new(),
             captured_layers: LayerMap::new(),
+            captured_sites: SiteMap::new(),
         });
     }
 
@@ -166,6 +168,7 @@ pub fn emit_replay_spans_for_episode<Obs: EpisodeObservation>(
                 text: obs_chunk.into_string(),
                 token_ids: Vec::new(),
                 captured_layers: LayerMap::new(),
+                captured_sites: SiteMap::new(),
             });
         }
     }
@@ -269,6 +272,7 @@ pub fn fast_forward_turn_in_env<E: EpistemicDomainEnv<QwenChatMlProtocol> + ?Siz
             text: obs_chunk.into_string(),
             token_ids: Vec::new(),
             captured_layers: LayerMap::new(),
+            captured_sites: SiteMap::new(),
         });
     }
     let event = SessionEvent {

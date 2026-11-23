@@ -123,6 +123,11 @@ impl From<portia_core::ResultPayloadError> for OracleFailure {
         Self::Evaluation(e.to_string())
     }
 }
+impl From<portia_core::CoreProtocolError> for OracleFailure {
+    fn from(e: portia_core::CoreProtocolError) -> Self {
+        Self::Evaluation(e.to_string())
+    }
+}
 impl From<portia_runtime::RuntimeError> for OracleFailure {
     fn from(e: portia_runtime::RuntimeError) -> Self {
         Self::Evaluation(format!("{e}"))

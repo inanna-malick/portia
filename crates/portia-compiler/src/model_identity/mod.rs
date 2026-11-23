@@ -75,9 +75,24 @@ pub struct WorkerLaunchOptions {
 }
 
 #[must_use]
+pub fn is_inkling_model_identifier(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.starts_with("thinkingmachines/inkling")
+        || lower.starts_with("inkling-")
+        || lower.starts_with("inkling2")
+        || lower.contains("models--thinkingmachines--inkling")
+}
+
+#[must_use]
 pub fn normalize_model_identifier(raw: &str) -> String {
     let trimmed = raw.trim();
     let lower = trimmed.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "inkling-2-mini" | "inkling2-mini" | "thinkingmachines/inkling-2-mini"
+    ) {
+        return "thinkingmachines/Inkling-2-Mini".to_string();
+    }
     let short = lower
         .strip_prefix("qwen/qwen3.5-")
         .or_else(|| lower.strip_prefix("qwen3.5-"))

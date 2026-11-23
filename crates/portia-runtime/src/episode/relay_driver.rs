@@ -5,7 +5,7 @@ use super::cycle::SessionRunError;
 use crate::error::{Result, RuntimeError};
 use crate::stdio_client::{CaptureRequest, CapturedLayerState, WorkerTransport};
 use crate::wire::EpisodeWireSpan;
-use portia_compiler::wire_layer::LayerMap;
+use portia_compiler::wire_layer::{LayerMap, SiteMap};
 use portia_core::relay::{CompletedRelayTurn, RelayMachine, RelayPhase, RelayStreamEvent};
 use portia_core::{
     GrammarCartridgeSpec, KvPrefillDisposition, LotlNormalizedWireChunk, PayloadGrammarAutomaton,
@@ -32,7 +32,8 @@ where
     let mut steps = 0usize;
     let mut partial_text = String::new();
     let mut requested_banks = Vec::new();
-    let mut step_captures: Vec<LayerMap<CapturedLayerState>> = Vec::new();
+    let mut step_captures: Vec<(LayerMap<CapturedLayerState>, SiteMap<CapturedLayerState>)> =
+        Vec::new();
     let mut grammar_mounted_for_phase: Option<RelayPhase> = None;
 
     while relay.phase() != RelayPhase::TurnComplete {
@@ -50,6 +51,7 @@ where
             let bank = relay.active_cartridge_bank();
             let mut err_slot: Option<RuntimeError> = None;
             let mut captured = LayerMap::new();
+            let mut captured_sites = SiteMap::new();
             let maybe_span = relay.flush_harness_prefill(|text| {
                 partial_text.push_str(text);
                 let chunk = LotlNormalizedWireChunk::normalize(text, selected_mode);
@@ -62,6 +64,7 @@ where
                 ) {
                     Ok(out) => {
                         captured = out.captured_layers;
+                        captured_sites = out.captured_sites;
                         out.token_ids
                     }
                     Err(e) => {
@@ -75,7 +78,7 @@ where
             }
             if let Some(span) = maybe_span {
                 requested_banks.push(requested_bank);
-                step_captures.push(captured);
+                step_captures.push((captured, captured_sites));
                 on_event(&RelayStreamEvent::HarnessPrefillSpan { span });
             }
         } else {
@@ -125,7 +128,7 @@ where
             let consumed =
                 worker.consume_token(planned.consume_bank, planned.span.pen, consume_tid, capture)?;
             requested_banks.push(planned.requested_consume_bank);
-            step_captures.push(consumed.captured_layers);
+            step_captures.push((consumed.captured_layers, consumed.captured_sites));
             let piece = planned.span.text.clone();
             on_event(&RelayStreamEvent::TrunkTokenStepped {
                 phase_after: planned.phase_after,
@@ -142,6 +145,7 @@ where
     let close_bank = relay.active_cartridge_bank();
     let mut close_err: Option<RuntimeError> = None;
     let mut close_capture = LayerMap::new();
+    let mut close_sites = SiteMap::new();
     let completed = relay.into_completed_turn(|text| {
         let chunk = LotlNormalizedWireChunk::normalize(text, selected_mode);
         match worker.prefill(
@@ -153,6 +157,7 @@ where
         ) {
             Ok(out) => {
                 close_capture = out.captured_layers;
+                close_sites = out.captured_sites;
                 out.token_ids
             }
             Err(e) => {
@@ -165,7 +170,7 @@ where
         return Err(e);
     }
     requested_banks.push(portia_core::CartridgeBank::Base);
-    step_captures.push(close_capture);
+    step_captures.push((close_capture, close_sites));
     if let Some(close_span) = completed.spans.last().cloned() {
         on_event(&RelayStreamEvent::HarnessPrefillSpan { span: close_span });
     }
@@ -174,15 +179,17 @@ where
         .iter()
         .enumerate()
         .map(|(idx, span)| {
-            let cap = step_captures.get(idx).cloned().unwrap_or_default();
-            EpisodeWireSpan::from_relay_pen_span(
+            let (cap_layers, cap_sites) = step_captures.get(idx).cloned().unwrap_or_default();
+            let mut wire_span = EpisodeWireSpan::from_relay_pen_span(
                 turn_index,
                 idx,
                 completed.mode,
                 span,
                 requested_banks[idx],
-                cap,
-            )
+                cap_layers,
+            );
+            wire_span.captured_sites = cap_sites;
+            wire_span
         })
         .collect();
     Ok((completed, wire_spans))

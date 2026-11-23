@@ -1,4 +1,4 @@
-# Exo Architecture Decision Record (`ADR-01` .. `ADR-10`)
+# Exo Architecture Decision Record (`ADR-01` .. `ADR-15`)
 
 This document records the foundational architectural decisions and design trade-offs governing `Exo` (`crates/portia-exo`, `crates/portia-core`, `crates/portia-runtime`, `crates/portia-lab`, and `scripts/inkling_worker/`) in the Portia workspace.
 
@@ -16,7 +16,7 @@ Every subsystem separates **pure mathematical/domain equations** (`0` I/O, `0` `
 
 ---
 
-## Decision Ledger (`ADR-01` .. `ADR-10`)
+## Decision Ledger (`ADR-01` .. `ADR-15`)
 
 ### ADR-01: Generic `WireProtocol` Trait + 1-RTT GPU `GenerateSpan` RPC (`0` Synthetic `<|unused_*|>` Opcodes)
 - **Decision:** Parameterize `RelayMachine<P>` and `EpisodeMachine<Obs, P>` over `P: WireProtocol` (`QwenChatMlProtocol` vs. `InklingTmlV0Protocol`), constrain `Inkling-2-Mini`'s native `tml_v0` control tokens (`200000..200057`, keeping `200054` reserved as `image_token`) directly, and add a span-level `WorkerRequest::GenerateSpan` RPC while retaining `SampleToken` / `ConsumeToken` for straddled-BPE Qwen `[MODE:` cursors.

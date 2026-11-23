@@ -46,8 +46,8 @@ pub trait WireProtocol: Clone + fmt::Debug + PartialEq + Eq + 'static {
         + Serialize
         + DeserializeOwned;
     type Action: Clone + fmt::Debug + PartialEq + Eq + Serialize + DeserializeOwned;
-    type TurnSpec: Clone + fmt::Debug + PartialEq + Eq;
-    type State: Clone + fmt::Debug + PartialEq + Eq;
+    type TurnSpec: Clone + fmt::Debug + PartialEq;
+    type State: Clone + fmt::Debug + PartialEq;
 
     const DISPATCH_STYLE: RelayDispatchStyle;
 

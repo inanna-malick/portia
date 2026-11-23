@@ -1,27 +1,8 @@
 //! Boundary sanitization against ChatML special-token spoofing (`<|im_start|>`, `<|im_end|>`,
 //! `<|endoftext|>`) and `<tool_response>` XML/JSON delimiter breakout (`G_Trust`).
 
+pub use portia_core::escape_json_angle_brackets_for_wire;
 use std::borrow::Cow;
-
-/// Escape `<` and `>` as RFC 8259 Unicode escapes (`\u003c`, `\u003e`) across serialized JSON
-/// `<tool_response>` payloads so untrusted database cells, column identifiers, or SQL error strings
-/// can never inject raw `</tool_response>`, `<schema>`, or ChatML `<|im_end|>` / `<|im_start|>`
-/// control tokens into the BPE stream while remaining 100% lossless under `serde_json::from_str`.
-#[must_use]
-pub fn escape_json_angle_brackets_for_wire(obs_json: &str) -> Cow<'_, str> {
-    if !obs_json.contains(['<', '>']) {
-        return Cow::Borrowed(obs_json);
-    }
-    let mut out = String::with_capacity(obs_json.len() + 16);
-    for ch in obs_json.chars() {
-        match ch {
-            '<' => out.push_str("\\u003c"),
-            '>' => out.push_str("\\u003e"),
-            other => out.push(other),
-        }
-    }
-    Cow::Owned(out)
-}
 
 /// Neutralize raw Qwen3.5 ChatML special tokens (`<|im_start|>`, `<|im_end|>`, `<|endoftext|>`) and
 /// `</tool_response>` tags inside untrusted `user_prompt` text while preserving `<schema>...</schema>`.

@@ -174,6 +174,12 @@ pub(in crate::nursery_cmd) fn build_abort_diagnostic(
                 in_flight_mode: Some(*mode),
                 offending_payload_preview: head_tail_preview(payload, MAX_ABORT_PREVIEW_CHARS),
             },
+            SessionRunError::RepeatedExoTurn { payload, .. } => MidTurnAbortDiagnostic {
+                abort_kind: AbortKind::RepeatedTurn,
+                message: run_err.to_string(),
+                in_flight_mode: tracker.mode,
+                offending_payload_preview: head_tail_preview(payload, MAX_ABORT_PREVIEW_CHARS),
+            },
             SessionRunError::Cancelled {
                 phase_at_cancel, ..
             } => MidTurnAbortDiagnostic {

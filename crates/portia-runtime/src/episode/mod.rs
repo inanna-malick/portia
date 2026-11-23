@@ -14,7 +14,7 @@ pub use coalgebra::{
     ExecActionDemand, ExecActionReply, ReplayFromSnapshotDemand, ReplayFromSnapshotReply,
 };
 pub use cycle::{
-    attach_session_error, emit_session_outcome_stderr, summarize_session_outcome,
+    attach_session_error, emit_session_outcome_stderr, summarize_session_outcome, CycleModePolicy,
     RunCompletionState, SessionEvent, SessionOutcomeStatus, SessionRunError,
     SessionSummaryReceipt, TurnCycleDetector,
 };
@@ -60,7 +60,7 @@ enum EpisodePhase<P: WireProtocol = QwenChatMlProtocol> {
 pub struct EpisodeMachine<Obs, P: WireProtocol = QwenChatMlProtocol> {
     config: EpisodeConfig,
     phase: EpisodePhase<P>,
-    cycles: TurnCycleDetector,
+    cycles: TurnCycleDetector<P::ModeId>,
     events: Vec<SessionEvent<Obs, P>>,
     spans: Vec<EpisodeWireSpan>,
     state_version_before: Option<u64>,
@@ -97,7 +97,7 @@ impl<Obs: EpisodeObservation<P>, P: WireProtocol> EpisodeMachine<Obs, P> {
         self.config.max_turns = max_turns.max(1);
     }
     #[must_use]
-    pub const fn cycle_detector(&self) -> &TurnCycleDetector {
+    pub const fn cycle_detector(&self) -> &TurnCycleDetector<P::ModeId> {
         &self.cycles
     }
     #[must_use]

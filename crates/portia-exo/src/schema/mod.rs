@@ -38,9 +38,13 @@ impl<A> ObjectProperty<A> {
     }
 }
 
-/// Base functor for JSON Schema ASTs (`ADR-06`).
+/// Base functor for JSON Schema ASTs (`ADR-06`, `ADR-13`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum JsonSchemaFrame<A> {
+    Null,
+    ConstString {
+        value: String,
+    },
     Boolean {
         description: Option<String>,
     },
@@ -79,6 +83,8 @@ impl MappableFrame for JsonSchemaFrame<recursion::PartiallyApplied> {
 
     fn map_frame<A, B>(input: Self::Frame<A>, mut f: impl FnMut(A) -> B) -> Self::Frame<B> {
         match input {
+            JsonSchemaFrame::Null => JsonSchemaFrame::Null,
+            JsonSchemaFrame::ConstString { value } => JsonSchemaFrame::ConstString { value },
             JsonSchemaFrame::Boolean { description } => JsonSchemaFrame::Boolean { description },
             JsonSchemaFrame::Integer {
                 minimum,
@@ -154,6 +160,10 @@ impl Collapsible for &SchemaNode {
 
     fn into_frame(self) -> JsonSchemaFrame<Self> {
         match &*self.0 {
+            JsonSchemaFrame::Null => JsonSchemaFrame::Null,
+            JsonSchemaFrame::ConstString { value } => JsonSchemaFrame::ConstString {
+                value: value.clone(),
+            },
             JsonSchemaFrame::Boolean { description } => JsonSchemaFrame::Boolean {
                 description: description.clone(),
             },

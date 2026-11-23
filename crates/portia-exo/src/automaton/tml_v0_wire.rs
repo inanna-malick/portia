@@ -4,13 +4,15 @@
 use super::LegalExoToolSet;
 use crate::error::{HarnessInternalError, ModelVisibleToolError};
 use crate::types::ExoToolCall;
-use portia_core::exo::RoutedSpanBranch;
+use portia_core::exo::{PlainBpeTokens, RoutedSpanBranch};
 
-/// Lower `legal` into per-tool [`RoutedSpanBranch`] descriptors so `WorkerRequest::GenerateSpan`
-/// routes header tokens under `OrientTrunk` and switches immediately to
-/// `(ExoPayload(tool), single_tool_unordered_lark)` (`ADR-06`).
+/// Lower `legal` into per-tool [`RoutedSpanBranch`] descriptors locking the outer causal prefix
+/// `{"name":"<tool>","args":` (`header_prefix_text` + `encode_plain` BPE IDs) so
+/// `WorkerRequest::GenerateSpan` routes header tokens under `OrientTrunk` before `args` begins
+/// and switches immediately to `(ExoPayload(tool), single_tool_unordered_lark)` (`ADR-06`).
 pub fn build_routed_span_branches(
     _legal: &LegalExoToolSet,
+    _encode_plain: impl FnMut(&str) -> Result<PlainBpeTokens, ModelVisibleToolError>,
 ) -> Result<Vec<RoutedSpanBranch>, HarnessInternalError> {
     todo!("@scaffold: Station 2")
 }

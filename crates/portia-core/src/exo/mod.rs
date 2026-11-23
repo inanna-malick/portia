@@ -4,13 +4,14 @@
 pub mod tml_v0;
 
 pub use tml_v0::{
-    FramedWireTokens, MilliScalar, PlainBpeTokens, ReplaySuffixSpan, RoutedSpanBranch, SnapshotId,
-    ThinkingSpanSpec, TmlReasoningEffort, TmlRouteTag, TmlToolCallWire, TokenFramingError,
-    INKLING_NATURAL_VOCAB_LIMIT, INKLING_SWA_WINDOW_TOKENS, INKLING_UNPADDED_VOCAB_SIZE,
-    INKLING_VOCAB_SIZE, MAX_INKLING_THINKING_SPAN_TOKENS, TOK_CONTENT_IMAGE, TOK_CONTENT_TEXT,
-    TOK_CONTENT_THINKING, TOK_CONTENT_TOOL_ERROR, TOK_CONTENT_XML, TOK_END_MESSAGE,
-    TOK_IMAGE_PLACEHOLDER, TOK_INVOKE_TOOL_JSON, TOK_INVOKE_TOOL_TEXT, TOK_MESSAGE_MODEL,
-    TOK_MESSAGE_SYSTEM, TOK_MESSAGE_TOOL, TOK_MESSAGE_USER, TOK_MODEL_END_SAMPLING,
+    validate_framed_wire, FramedWireTokens, MilliScalar, PlainBpeTokens, ReplaySuffixSpan,
+    RoutedSpanBranch, SnapshotId, ThinkingSpanSpec, TmlReasoningEffort, TmlRouteTag,
+    TmlToolCallWire, TokenFramingError, INKLING_NATURAL_VOCAB_LIMIT, INKLING_SWA_WINDOW_TOKENS,
+    INKLING_UNPADDED_VOCAB_SIZE, INKLING_VOCAB_SIZE, MAX_INKLING_THINKING_SPAN_TOKENS,
+    TOK_CONTENT_IMAGE, TOK_CONTENT_TEXT, TOK_CONTENT_THINKING, TOK_CONTENT_TOOL_ERROR,
+    TOK_CONTENT_XML, TOK_END_MESSAGE, TOK_IMAGE_PLACEHOLDER, TOK_INVOKE_TOOL_JSON,
+    TOK_INVOKE_TOOL_TEXT, TOK_MESSAGE_MODEL, TOK_MESSAGE_SYSTEM, TOK_MESSAGE_TOOL,
+    TOK_MESSAGE_USER, TOK_MODEL_END_SAMPLING,
 };
 
 use crate::CartridgeBank;
@@ -20,14 +21,14 @@ use std::fmt;
 /// Static Byte-0 `<|message_system|>tool_declare<|content_xml|>...<|end_message|>` Wave-1 JSON
 /// declaration (`0` KV-cache churn across turns; authoritative schema lowered in `portia-exo::schema`).
 pub const EXO_TOOL_DECLARE_XML: &str = concat!(
-    r#"[{"description":"Execute shell command (e.g. pytest -q) in workspace.","name":"bash","parameters":{"properties":{"cmd":{"type":"string"}},"required":["cmd"],"type":"object"},"type":"function"},"#,
+    r#"[{"description":"Execute shell command (e.g. pytest -q) in workspace.","name":"bash","parameters":{"properties":{"cmd":{"type":"string"},"timeout_ms":{"type":"integer"}},"required":["cmd"],"type":"object"},"type":"function"},"#,
     r#"{"description":"Run verify_cmd and seal jj checkpoint.","name":"commit","parameters":{"properties":{"message":{"type":"string"},"verify_cmd":{"type":"array"}},"required":["verify_cmd","message"],"type":"object"},"type":"function"},"#,
-    r#"{"description":"Apply exact old->new text edit or file write.","name":"edit","parameters":{"properties":{"edits":{"type":"array"},"new":{"type":"string"},"old":{"type":"string"},"path":{"type":"string"}},"type":"object"},"type":"function"},"#,
+    r#"{"description":"Apply exact old->new text edit or file write.","name":"edit","parameters":{"properties":{"edits":{"type":"array"},"new":{"type":"string"},"old":{"type":"string"},"path":{"type":"string"},"replace_all":{"type":"boolean"}},"type":"object"},"type":"function"},"#,
     r#"{"description":"Prune stale context spans via fold retention lenses.","name":"fold","parameters":{"properties":{"script":{"type":"string"}},"required":["script"],"type":"object"},"type":"function"},"#,
     r#"{"description":"Read file line range or list directory entries.","name":"read","parameters":{"properties":{"hi":{"type":"integer"},"lo":{"type":"integer"},"path":{"type":"string"},"spans":{"type":"array"}},"type":"object"},"type":"function"},"#,
     r#"{"description":"Deliver final verified summary after green pytest or commit.","name":"respond","parameters":{"properties":{"changed_paths":{"type":"array"},"summary":{"type":"string"}},"required":["summary"],"type":"object"},"type":"function"},"#,
     r#"{"description":"Restore jj workspace to prior checkpoint and crop dead-end turns.","name":"rewind","parameters":{"properties":{"lesson":{"type":"string"},"to_turn":{"type":"string"}},"required":["to_turn","lesson"],"type":"object"},"type":"function"},"#,
-    r#"{"description":"Regex search across workspace files.","name":"rg","parameters":{"properties":{"max_hits":{"type":"integer"},"pat":{"type":"string"},"path":{"type":"string"}},"required":["pat"],"type":"object"},"type":"function"}]"#,
+    r#"{"description":"Regex search across workspace files.","name":"rg","parameters":{"properties":{"case_insensitive":{"type":"boolean"},"context_lines":{"type":"integer"},"glob":{"type":"string"},"max_hits":{"type":"integer"},"offset":{"type":"integer"},"pat":{"type":"string"},"path":{"type":"string"}},"required":["pat"],"type":"object"},"type":"function"}]"#,
 );
 
 /// Compact Byte-0 kernel reference card paired with [`EXO_TOOL_DECLARE_XML`].

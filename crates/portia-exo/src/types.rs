@@ -3,6 +3,8 @@
 
 use crate::error::{ActorIdError, ModelVisibleToolError, RelPathError};
 use portia_core::exo::ExoChannel;
+use portia_core::relay::protocol::InklingTmlV0Protocol;
+use portia_core::{BoxedEnvError, EpisodeObservation, ObservationWireChunk};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fmt;
@@ -524,6 +526,7 @@ pub enum ExoToolOutcome {
         tool: ExoTool,
         rendered_wire_body: String,
         tracked_tree_mutated: bool,
+        tracked_diff_nonempty_vs_base: bool,
         verification_passed: bool,
         touched_paths: Vec<WorkspaceRelPath>,
     },
@@ -531,4 +534,72 @@ pub enum ExoToolOutcome {
         tool: ExoTool,
         error: ModelVisibleToolError,
     },
+}
+
+impl ExoToolOutcome {
+    #[must_use]
+    pub const fn tool(&self) -> ExoTool {
+        match self {
+            Self::Ok { tool, .. } | Self::ModelError { tool, .. } => *tool,
+        }
+    }
+}
+
+impl EpisodeObservation<InklingTmlV0Protocol> for ExoToolOutcome {
+    fn event_id(&self) -> &str {
+        self.tool().as_str()
+    }
+
+    fn mode(&self) -> ExoChannel {
+        self.tool().to_exo_channel()
+    }
+
+    fn is_ok(&self) -> bool {
+        match self {
+            Self::Ok { .. } => true,
+            Self::ModelError { .. } => false,
+        }
+    }
+
+    fn error_message(&self) -> Option<&str> {
+        match self {
+            Self::Ok { .. } => None,
+            Self::ModelError { .. } => Some("model_visible_tool_error"),
+        }
+    }
+
+    fn rows_affected(&self) -> usize {
+        match self {
+            Self::Ok {
+                tracked_tree_mutated,
+                touched_paths,
+                ..
+            } => {
+                if *tracked_tree_mutated {
+                    touched_paths.len().max(1)
+                } else {
+                    0
+                }
+            }
+            Self::ModelError { .. } => 0,
+        }
+    }
+
+    fn has_ask_reply(&self) -> bool {
+        false
+    }
+
+    fn is_chat_continuation(&self) -> bool {
+        matches!(
+            self,
+            Self::Ok {
+                tool: ExoTool::Respond,
+                ..
+            }
+        )
+    }
+
+    fn format_wire_chunk(&self) -> Result<ObservationWireChunk, BoxedEnvError> {
+        todo!("@scaffold: Station 2")
+    }
 }

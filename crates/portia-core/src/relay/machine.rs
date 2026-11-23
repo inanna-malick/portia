@@ -13,7 +13,7 @@ use crate::{CartridgeBank, CoreProtocolError, Mode, PenOwner};
 
 /// Deterministic `HarnessPen -> RouterPen -> PayloadPen` state machine parameterized over
 /// `P: WireProtocol` (defaulting to [`QwenChatMlProtocol`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RelayMachine<P: WireProtocol = QwenChatMlProtocol> {
     pub(super) state: P::State,
 }
@@ -160,7 +160,9 @@ impl RelayMachine<QwenChatMlProtocol> {
                 .selected_mode
                 .map(|mode| grammar.grammar_cartridge_spec(mode))
                 .unwrap_or(GrammarCartridgeSpec::Unconstrained),
-            RelayPhase::TurnOpenPrefill
+            RelayPhase::ThinkingBody
+            | RelayPhase::PostThinkingPrefill
+            | RelayPhase::TurnOpenPrefill
             | RelayPhase::PostModePrefill
             | RelayPhase::PostPlanPrefill
             | RelayPhase::TurnComplete => GrammarCartridgeSpec::Unconstrained,
@@ -171,12 +173,15 @@ impl RelayMachine<QwenChatMlProtocol> {
     /// Which pen exclusively holds the cursor (`|ActivePen(t)| == 1`) right now.
     pub fn active_pen(&self) -> PenOwner {
         match self.state.phase {
-            RelayPhase::TurnOpenPrefill
+            RelayPhase::PostThinkingPrefill
+            | RelayPhase::TurnOpenPrefill
             | RelayPhase::PostModePrefill
             | RelayPhase::PostPlanPrefill
             | RelayPhase::TurnComplete => PenOwner::HarnessPen,
             RelayPhase::ModeLabel => PenOwner::RouterPen,
-            RelayPhase::PlanBody | RelayPhase::PayloadBody => PenOwner::PayloadPen,
+            RelayPhase::ThinkingBody | RelayPhase::PlanBody | RelayPhase::PayloadBody => {
+                PenOwner::PayloadPen
+            }
         }
     }
 
@@ -184,8 +189,10 @@ impl RelayMachine<QwenChatMlProtocol> {
     #[must_use]
     pub fn active_requested_cartridge_bank(&self) -> CartridgeBank {
         match self.state.phase {
-            RelayPhase::TurnOpenPrefill | RelayPhase::ModeLabel => CartridgeBank::OrientTrunk,
-            RelayPhase::PostModePrefill | RelayPhase::PlanBody => {
+            RelayPhase::PostThinkingPrefill
+            | RelayPhase::TurnOpenPrefill
+            | RelayPhase::ModeLabel => CartridgeBank::OrientTrunk,
+            RelayPhase::ThinkingBody | RelayPhase::PostModePrefill | RelayPhase::PlanBody => {
                 let mode = self
                     .state
                     .selected_mode
@@ -236,11 +243,14 @@ impl RelayMachine<QwenChatMlProtocol> {
         self.state.spans.push(record.clone());
 
         self.state.phase = match self.state.phase {
-            RelayPhase::TurnOpenPrefill => RelayPhase::ModeLabel,
+            RelayPhase::PostThinkingPrefill | RelayPhase::TurnOpenPrefill => RelayPhase::ModeLabel,
             RelayPhase::PostModePrefill => RelayPhase::PlanBody,
             RelayPhase::PostPlanPrefill => RelayPhase::PayloadBody,
             RelayPhase::TurnComplete => RelayPhase::TurnComplete,
-            RelayPhase::ModeLabel | RelayPhase::PlanBody | RelayPhase::PayloadBody => {
+            RelayPhase::ThinkingBody
+            | RelayPhase::ModeLabel
+            | RelayPhase::PlanBody
+            | RelayPhase::PayloadBody => {
                 self.state.phase
             }
         };
@@ -280,7 +290,9 @@ impl RelayMachine<QwenChatMlProtocol> {
                     self.step_payload_body_token(token_id, token_piece)?,
                 )
             }
-            RelayPhase::TurnOpenPrefill
+            RelayPhase::ThinkingBody
+            | RelayPhase::PostThinkingPrefill
+            | RelayPhase::TurnOpenPrefill
             | RelayPhase::PostModePrefill
             | RelayPhase::PostPlanPrefill
             | RelayPhase::TurnComplete => {

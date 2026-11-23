@@ -28,12 +28,16 @@ pub enum InklingTurnAction {
     },
 }
 
-/// Declarative per-turn specification passed to `InklingTmlV0Protocol` (`ADR-03`, `ADR-06`, `ADR-08`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Declarative per-turn specification passed to `InklingTmlV0Protocol` (`ADR-01`, `ADR-03`, `ADR-06`, `ADR-08`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InklingTurnSpec {
     pub orient_bank: CartridgeBank,
     pub thinking_phase: Option<ThinkingSpanSpec>,
     pub routed_branches: Vec<RoutedSpanBranch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u64>,
     pub save_pre_turn_snapshot: Option<SnapshotId>,
     pub save_post_turn_snapshot: Option<SnapshotId>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -65,17 +69,26 @@ pub struct InklingSpanTurnOutput {
 }
 
 /// Internal turn state owned by `RelayMachine<InklingTmlV0Protocol>`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct InklingRelayState {
     pub bank_resolution: BankResolutionPolicy,
     pub spec: Option<InklingTurnSpec>,
     pub spans: Vec<PenSpanRecord>,
 }
 
-/// Native `thinkingmachines/Inkling-2-Mini` `tml_v0` span-level protocol (`ADR-01`).
+/// Native `thinkingmachines/Inkling-2-Mini` `tml_v0` span-level protocol (`ADR-01`, `ADR-06`, `ADR-08`).
 ///
-/// Enforces `PayloadBody -> Base` detach on `TOK_END_MESSAGE (200_010)` and `TurnComplete` seal
-/// on `TOK_MODEL_END_SAMPLING (200_006)` with zero synthetic `<|unused_*|>` opcodes.
+/// ### Canonical `PenSpanRecord` Schedule Verified by `verify_pen_schedule`
+/// 1. When `thinking_phase` is retained in KV (`thinking_stripped_from_kv == false`):
+///    - `TurnOpenPrefill` (`HarnessPen`, `None -> thinking_bank`): `<|message_model|><|content_thinking|>{effort}`
+///    - `ThinkingBody` (`PayloadPen`, `Some(thinking_bank) -> thinking_bank`): generated CoT tokens
+///    - `PostThinkingPrefill` (`HarnessPen`, `None -> OrientTrunk`): `<|end_message|>` closing thinking
+/// 2. When `thinking_stripped_from_kv == true` (or `thinking_phase == None`):
+///    - `TurnOpenPrefill` (`HarnessPen`, `None -> OrientTrunk`): `<|message_model|>`
+/// 3. Action routing & payload:
+///    - `ModeLabel` (`RouterPen`, `Some(OrientTrunk) -> OrientTrunk`): route opener (`<|content_invoke_tool_json|>` / `<|content_text|>`) + `header_token_ids` (`{"name":"<tool>","args":`)
+///    - `PayloadBody` (`PayloadPen`, `Some(ExoPayload(ch)) -> ExoPayload(ch)` across body tokens, detaching `consumer_bank -> Base` on `TOK_END_MESSAGE (200_010)`)
+///    - `TurnComplete` (`HarnessPen`, `None -> Base`): `TOK_MODEL_END_SAMPLING (200_006)`
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct InklingTmlV0Protocol;
 

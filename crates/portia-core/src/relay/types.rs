@@ -68,9 +68,13 @@ pub struct BankMount {
 /// Exhaustive phase state of a single assistant turn inside [`super::RelayMachine`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum RelayPhase {
-    /// Waiting for `HarnessPen` to prefill `<|im_start|>assistant\n<think>\n[MODE:`.
+    /// `InklingTmlV0Protocol` only: `PayloadPen` decoding `<|content_thinking|>...` under `RoleStance` / `ExoPlan`.
+    ThinkingBody,
+    /// `InklingTmlV0Protocol` only: `HarnessPen` closing `<|end_message|>` after retained thinking before action routing.
+    PostThinkingPrefill,
+    /// Waiting for `HarnessPen` to prefill `<|im_start|>assistant\n<think>\n[MODE:` (or `Inkling` turn-open envelope).
     TurnOpenPrefill,
-    /// `RouterPen` is emitting the mode label and closing `]` under `CartridgeBank::OrientTrunk`.
+    /// `RouterPen` is emitting the mode label / `1–2` `tml_v0` header tokens under `CartridgeBank::OrientTrunk`.
     ModeLabel,
     /// `]` has been consumed under `OrientTrunk`; `HarnessPen` now fast-forwards `\nPlan:`
     /// starting at `\n` (`tid = 198`) under `CartridgeBank::ModePlan(mode)` (falling back to `Base` when absent).
@@ -79,9 +83,9 @@ pub enum RelayPhase {
     PlanBody,
     /// `Plan:` newline reached; `HarnessPen` fast-forwards the selected route opener after `</think>\n` under `ModePayload(mode)`.
     PostPlanPrefill,
-    /// `PayloadPen` is generating the SQL/ASK/JSON payload up to `</sql>`, `</to_user>`, or `</result>` under `ModePayload(mode)`.
+    /// `PayloadPen` is generating the SQL/ASK/JSON/tool payload up to the closing tag / `TOK_END_MESSAGE (200_010)`.
     PayloadBody,
-    /// Closing `</sql>`, `</to_user>`, or `</result>` reached; `HarnessPen` appends `<|im_end|>\n` under `CartridgeBank::Base`.
+    /// Closing delimiter reached; `HarnessPen` appends `<|im_end|>\n` / `TOK_MODEL_END_SAMPLING (200_006)` under `CartridgeBank::Base`.
     TurnComplete,
 }
 
@@ -105,12 +109,13 @@ impl PenSpanRecord {
     #[must_use]
     pub const fn requested_producer_bank(&self, turn_mode: Mode) -> Option<CartridgeBank> {
         match self.phase {
-            RelayPhase::TurnOpenPrefill
+            RelayPhase::PostThinkingPrefill
+            | RelayPhase::TurnOpenPrefill
             | RelayPhase::PostModePrefill
             | RelayPhase::PostPlanPrefill
             | RelayPhase::TurnComplete => None,
             RelayPhase::ModeLabel => Some(CartridgeBank::OrientTrunk),
-            RelayPhase::PlanBody => Some(CartridgeBank::ModePlan(turn_mode)),
+            RelayPhase::ThinkingBody | RelayPhase::PlanBody => Some(CartridgeBank::ModePlan(turn_mode)),
             RelayPhase::PayloadBody => Some(CartridgeBank::ModePayload(turn_mode)),
         }
     }
@@ -119,8 +124,10 @@ impl PenSpanRecord {
     #[must_use]
     pub fn requested_consumer_bank(&self, turn_mode: Mode) -> CartridgeBank {
         match self.phase {
-            RelayPhase::TurnOpenPrefill | RelayPhase::ModeLabel => CartridgeBank::OrientTrunk,
-            RelayPhase::PostModePrefill | RelayPhase::PlanBody => {
+            RelayPhase::PostThinkingPrefill
+            | RelayPhase::TurnOpenPrefill
+            | RelayPhase::ModeLabel => CartridgeBank::OrientTrunk,
+            RelayPhase::ThinkingBody | RelayPhase::PostModePrefill | RelayPhase::PlanBody => {
                 CartridgeBank::ModePlan(turn_mode)
             }
             RelayPhase::PostPlanPrefill => CartridgeBank::ModePayload(turn_mode),

@@ -3,7 +3,7 @@
 
 use super::finalizer::FinalizedPatchReceipt;
 use super::verifier::GymVerifierReceipt;
-use portia_exo::{ExoEpistemicState, ExoToolOutcome};
+use portia_exo::{ExoEpisodeState, ExoEpistemicState, ExoToolOutcome};
 use portia_runtime::EpisodeReplayTape;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -17,7 +17,7 @@ pub struct GymEpisodeForensicPacket {
     pub patch_receipt: FinalizedPatchReceipt,
     pub verifier_receipt: Option<GymVerifierReceipt>,
     pub visit48_sidecar_path: Option<PathBuf>,
-    pub replay_tape: Option<EpisodeReplayTape<ExoToolOutcome, ExoEpistemicState>>,
+    pub replay_tape: Option<EpisodeReplayTape<ExoToolOutcome, ExoEpisodeState>>,
 }
 
 #[must_use]

@@ -2,8 +2,10 @@
 //! timeout/unwind and strict `docker rm -f -v` container cleanup (`0` `docker rmi`, `ADR-04`).
 
 use super::error::GymFinalizerError;
+use portia_exo::{ContainerGuestClient, JjSandbox};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 /// Patch salvage receipt emitted by [`GymEpisodeFinalizer::finalize_shielded`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -18,14 +20,17 @@ pub struct FinalizedPatchReceipt {
 
 /// Episode container lifecycle & timeout-proof `model.patch` finalizer (`ADR-04`).
 ///
-/// `Drop` runs a synchronous OS-thread `docker rm -f -v` salvage if `finalize_shielded` was not
-/// awaited prior to unwinding; cached Docker images are **never** removed (`0` `docker rmi`).
+/// Tier 1 runs `jj git export` via `sandbox` when attached, before Tier 2 `docker exec -w <workdir> git diff`
+/// salvage; `Drop` runs a synchronous OS-thread `docker rm -f -v` salvage if `finalize_shielded` was not
+/// awaited prior to unwinding. Cached Docker images are **never** removed (`0` `docker rmi`).
 #[derive(Debug)]
 pub struct GymEpisodeFinalizer {
     task_id: String,
     container_id: String,
+    workdir: String,
     base_git_rev: String,
     patch_output_path: PathBuf,
+    sandbox: Option<Arc<JjSandbox<ContainerGuestClient>>>,
     disarmed: bool,
 }
 
@@ -40,10 +45,24 @@ impl GymEpisodeFinalizer {
         Self {
             task_id: task_id.into(),
             container_id: container_id.into(),
+            workdir: "/app".to_string(),
             base_git_rev: base_git_rev.into(),
             patch_output_path: patch_output_path.into(),
+            sandbox: None,
             disarmed: false,
         }
+    }
+
+    #[must_use]
+    pub fn with_workdir(mut self, workdir: impl Into<String>) -> Self {
+        self.workdir = workdir.into();
+        self
+    }
+
+    #[must_use]
+    pub fn with_sandbox(mut self, sandbox: Arc<JjSandbox<ContainerGuestClient>>) -> Self {
+        self.sandbox = Some(sandbox);
+        self
     }
 
     #[must_use]
@@ -54,6 +73,16 @@ impl GymEpisodeFinalizer {
     #[must_use]
     pub fn container_id(&self) -> &str {
         &self.container_id
+    }
+
+    #[must_use]
+    pub fn workdir(&self) -> &str {
+        &self.workdir
+    }
+
+    #[must_use]
+    pub fn sandbox(&self) -> Option<&Arc<JjSandbox<ContainerGuestClient>>> {
+        self.sandbox.as_ref()
     }
 
     #[must_use]

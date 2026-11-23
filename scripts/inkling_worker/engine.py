@@ -13,6 +13,7 @@ class RoutedBranchSpec:
     payload_bank: str
     grammar_spec: dict[str, Any]
     max_payload_tokens: int
+    header_prefix_text: str = ""
 
 
 class LiveInkling2LoopEngine:
@@ -23,6 +24,7 @@ class LiveInkling2LoopEngine:
         model_path: str = "thinkingmachines/Inkling-2-Mini",
         cartridge_json: str | None = None,
         *,
+        model_family: str | None = None,
         allow_cartridge_model_mismatch: bool = False,
     ) -> None:
         raise NotImplementedError("@scaffold: Station 4")

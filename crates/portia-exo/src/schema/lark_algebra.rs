@@ -7,8 +7,13 @@ use crate::types::ExoTool;
 use portia_core::GrammarCartridgeSpec;
 use serde::{Deserialize, Serialize};
 
-/// Compiled Held-Karp powerset-DFA `.lark` grammar for a single Wave-1 tool's
-/// `{"name":"<tool>","args":{...}}` / `{"args":{...},"name":"<tool>"}` wire payload.
+/// Compiled Held-Karp powerset-DFA `.lark` grammar for a single Wave-1 tool's outbound
+/// `{"name":"<tool>","args": <unordered_args_obj>}` wire payload (`ADR-06`).
+///
+/// Outbound generation locks the outer envelope prefix `{"name":"<tool>","args":` so
+/// `OrientTrunk` disambiguates the target tool before `args` begins and switches immediately
+/// to `(ExoPayload(tool), single_tool_unordered_lark)`, while inbound
+/// [`portia_core::exo::TmlToolCallWire::parse_strict`] continues accepting either outer key order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnorderedJsonObjectLark {
     pub tool: ExoTool,

@@ -13,8 +13,8 @@ pub mod schema;
 pub mod types;
 
 pub use automaton::{
-    advance, build_routed_span_branches, legal_tools, parse_tool_invoke_json, ExoEpistemicState,
-    ExoTransitionEvent, LegalExoToolSet, SessionAccessMode, WorktreePosture,
+    advance, build_routed_span_branches, legal_tools, parse_tool_invoke_json, ExoEpisodeState,
+    ExoEpistemicState, ExoTransitionEvent, LegalExoToolSet, SessionAccessMode, WorktreePosture,
 };
 pub use dom::{
     compute_snapshot_replay_plan, evaluate_fold_program, flatten_token_tape, mutated_turn_ledger,
@@ -29,9 +29,9 @@ pub use portia_core::exo::{
     INKLING_SWA_WINDOW_TOKENS, INKLING_UNPADDED_VOCAB_SIZE, INKLING_VOCAB_SIZE,
 };
 pub use sandbox::{
-    ContainerGuestClient, ExecOutput, GuestEnvelope, GuestExecPort, GuestOp, GuestOpReply,
-    GuestReplyEnvelope, InProcessGuestPort, JjSandbox, SealedCheckpoint, TrackedTreeDigest,
-    GUEST_PROTOCOL_VERSION, MAX_GUEST_FRAME_BYTES, TRACKED_GIT_EXCLUDE_PATTERNS,
+    ContainerGuestClient, ExecOutput, ExoToolExecResult, GuestEnvelope, GuestExecPort, GuestOp,
+    GuestOpReply, GuestReplyEnvelope, InProcessGuestPort, JjSandbox, SealedCheckpoint,
+    TrackedTreeDigest, GUEST_PROTOCOL_VERSION, MAX_GUEST_FRAME_BYTES, TRACKED_GIT_EXCLUDE_PATTERNS,
 };
 #[cfg(any(test, feature = "proptest-support"))]
 pub use schema::proptest_support;

@@ -1,18 +1,227 @@
-//! Generic indexed-continuation coalgebra (`ADR-05`: `Logic ⊥ Driver`, `|Type| == |ValidStates|`).
-//!
-//! Each `TurnCoalgebraStep<P>` variant pairs a pure demand value (`PrefillDemand`,
-//! `SampleTokenDemand`, `ConsumeTokenDemand`, `GenerateSpanDemand`) with a stack-allocated linear
-//! continuation token implementing [`IndexedContinuation<Reply>`] strictly for that arm's matching
-//! reply type (`0` `Box<dyn Fn>`, `0` impossible `(State, Reply)` runtime cross-arms).
+//! Generic indexed-continuation coalgebra, pure observation/environment contracts, and
+//! `<tool_response>` wire chunk primitives (`ADR-05`, `ADR-08`, `ADR-11`: `Logic ⊥ Driver`,
+//! `|Type| == |ValidStates|`).
 
-use crate::exo::{RoutedSpanBranch, SnapshotId, ThinkingSpanSpec};
-use crate::relay::protocol::{InklingSpanTurnOutput, WireProtocol};
+use crate::coords::{CapturedLayerState, LayerMap, LoopSiteCoord, SiteMap};
+use crate::exo::{ReplaySuffixSpan, RoutedSpanBranch, SnapshotId, ThinkingSpanSpec};
+use crate::relay::protocol::{InklingSpanTurnOutput, QwenChatMlProtocol, WireProtocol};
 use crate::relay::{CompletedRelayTurn, RelayPhase};
 use crate::{
     CartridgeBank, CoreProtocolError, GrammarCartridgeSpec, KvPrefillDisposition,
-    LotlNormalizedWireChunk, PenOwner,
+    LotlNormalizedWireChunk, Mode, PenOwner,
 };
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+
+/// Standard `Send + Sync` boxed error boundary for domain-environment callbacks.
+pub type BoxedEnvError = Box<dyn std::error::Error + Send + Sync + 'static>;
+
+/// Escape `<` and `>` as RFC 8259 Unicode escapes (`\u003c`, `\u003e`) across serialized JSON
+/// `<tool_response>` payloads so untrusted database cells, column identifiers, or tool outputs
+/// cannot inject raw `</tool_response>` or ChatML `<|im_end|>` / `<|im_start|>` tokens.
+#[must_use]
+pub fn escape_json_angle_brackets_for_wire(obs_json: &str) -> Cow<'_, str> {
+    if !obs_json.contains(['<', '>']) {
+        return Cow::Borrowed(obs_json);
+    }
+    let mut out = String::with_capacity(obs_json.len() + 16);
+    for ch in obs_json.chars() {
+        match ch {
+            '<' => out.push_str("\\u003c"),
+            '>' => out.push_str("\\u003e"),
+            other => out.push(other),
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// Canonicalized `<tool_response>` / tool-observation wire chunk wrapping [`LotlNormalizedWireChunk`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ObservationWireChunk(LotlNormalizedWireChunk);
+
+impl ObservationWireChunk {
+    pub const OPEN: &'static str = "<|im_start|>user\n<tool_response>\n";
+    pub const CLOSE: &'static str = "\n</tool_response><|im_end|>\n";
+
+    #[must_use]
+    pub const fn from_normalized(chunk: LotlNormalizedWireChunk) -> Self {
+        Self(chunk)
+    }
+
+    /// Wrap a JSON `<tool_response>` body in `<|im_start|>user\n<tool_response>\n...` with `<`/`>` escaped.
+    #[must_use]
+    pub fn from_tool_response_json(mode: Mode, obs_json: &str) -> Self {
+        let safe_json = escape_json_angle_brackets_for_wire(obs_json);
+        let raw = format!("{}{safe_json}{}", Self::OPEN, Self::CLOSE);
+        Self(LotlNormalizedWireChunk::normalize(&raw, Some(mode)))
+    }
+
+    /// Decode a recorded `<tool_response>` JSON body strictly.
+    pub fn decode_tool_response<'wire, T: Deserialize<'wire>>(
+        wire: &'wire str,
+    ) -> Result<T, CoreProtocolError> {
+        let json = wire
+            .strip_prefix(Self::OPEN)
+            .and_then(|body| body.strip_suffix(Self::CLOSE))
+            .ok_or_else(|| {
+                CoreProtocolError::BoundaryViolation(
+                    "expected a complete tool-response envelope".to_string(),
+                )
+            })?;
+        serde_json::from_str(json).map_err(|err| {
+            CoreProtocolError::BoundaryViolation(format!("invalid tool-response JSON: {err}"))
+        })
+    }
+
+    #[must_use]
+    pub fn normalize(raw_wire: &str, mode: Mode) -> Self {
+        Self(LotlNormalizedWireChunk::normalize(raw_wire, Some(mode)))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+
+    #[must_use]
+    pub const fn as_lotl(&self) -> &LotlNormalizedWireChunk {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn into_lotl(self) -> LotlNormalizedWireChunk {
+        self.0
+    }
+
+    #[must_use]
+    pub fn into_string(self) -> String {
+        self.0.into_inner()
+    }
+}
+
+impl std::ops::Deref for ObservationWireChunk {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        self.as_str()
+    }
+}
+
+impl AsRef<str> for ObservationWireChunk {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl std::fmt::Display for ObservationWireChunk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl From<ObservationWireChunk> for LotlNormalizedWireChunk {
+    fn from(chunk: ObservationWireChunk) -> Self {
+        chunk.0
+    }
+}
+
+impl From<ObservationWireChunk> for String {
+    fn from(chunk: ObservationWireChunk) -> Self {
+        chunk.0.into_inner()
+    }
+}
+
+/// Interactive widget classification shared across SQL, Rust AST, `Exo`, TUI, and JSON-RPC sessions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AskWidgetKind {
+    /// `[MODE: ASK]` conversational clarification (`<to_user>...</to_user>` -> free-text reply).
+    ConversationalClarify,
+    /// Out-of-context `[MODE: WRITE]` confirmation dock showing exact SQL (`Approve | Veto | Revise(note)`).
+    WriteSqlConfirm { sql: String },
+}
+
+impl AskWidgetKind {
+    #[must_use]
+    pub const fn slug(&self) -> &'static str {
+        match self {
+            Self::ConversationalClarify => "conversational_clarify",
+            Self::WriteSqlConfirm { .. } => "write_sql_confirm",
+        }
+    }
+}
+
+/// Exhaustive step disposition of a completed assistant turn (`Free TurnStepDisposition ()`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TurnStepDisposition {
+    /// Execute domain action, prefill observation, and continue OODA loop.
+    AutoContinueDb,
+    /// Suspend for interactive `WriteSqlConfirm` or `ConversationalClarify` dock.
+    SuspendForAsk {
+        lead_in_prose: String,
+        widget: AskWidgetKind,
+    },
+    /// Terminal turn (`Result`, `Abstain`, `Exo::Respond`, or chitchat `Ask`) yielding back to caller.
+    YieldToPrompt,
+}
+
+/// Domain-agnostic observation contract implemented by `DriverObservation` (`portia-sql`),
+/// `RustAstObservation` (`portia-rust-ast`), and `ExoToolOutcome` (`portia-exo`).
+pub trait EpisodeObservation<P: WireProtocol = QwenChatMlProtocol>:
+    Clone + std::fmt::Debug
+{
+    fn event_id(&self) -> &str;
+    fn mode(&self) -> P::ModeId;
+    fn is_ok(&self) -> bool;
+    fn error_message(&self) -> Option<&str>;
+    fn rows_affected(&self) -> usize;
+    fn has_ask_reply(&self) -> bool;
+    fn is_chat_continuation(&self) -> bool;
+    fn format_wire_chunk(&self) -> Result<ObservationWireChunk, BoxedEnvError>;
+}
+
+/// Snapshot-rollback + suffix-prefill demand emitted on `Fold` / `Rewind` (`ADR-08`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplayFromSnapshotDemand {
+    pub snapshot_id: SnapshotId,
+    pub prefix_unchanged_tokens: usize,
+    pub suffix_spans: Vec<ReplaySuffixSpan>,
+    pub save_post_replay_snapshot: Option<SnapshotId>,
+}
+
+/// Worker reply matching [`ReplayFromSnapshotDemand`] (`ADR-08`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplayFromSnapshotReply {
+    pub snapshot_id: SnapshotId,
+    pub prefix_unchanged_tokens: usize,
+    pub replayed_suffix_tokens: usize,
+    pub seq_len_after: usize,
+}
+
+/// Pure zero-I/O environment-state coalgebra implemented by `ExoEpisodeState` (`portia-exo`) and
+/// deterministic test models without requiring `portia-runtime` (`ADR-05`, `ADR-11`).
+pub trait CoalgebraDomainEnv<P: WireProtocol>: Sized {
+    type Observation: EpisodeObservation<P>;
+
+    fn state_version(&self) -> u64;
+
+    fn open_turn_spec(&self, turn_index: usize) -> Result<P::TurnSpec, BoxedEnvError>;
+
+    fn classify_turn(&self, completed: &CompletedRelayTurn<P>, turn_index: usize)
+        -> TurnStepDisposition;
+
+    fn take_pending_snapshot_replay(
+        &mut self,
+        _observation: &Self::Observation,
+    ) -> Option<ReplayFromSnapshotDemand> {
+        None
+    }
+
+    fn chitchat_turn_observation(&self, _ui_turn_index: usize) -> Option<Self::Observation> {
+        None
+    }
+}
 
 /// Linear continuation token accepting *only* the exact `Reply` type matching its emitted request.
 pub trait IndexedContinuation<Reply>: Sized {
@@ -29,13 +238,27 @@ pub struct PrefillDemand {
     pub resolved_bank: CartridgeBank,
     pub pen: PenOwner,
     pub chunk: LotlNormalizedWireChunk,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub token_batches: Vec<Vec<u32>>,
     pub kv_disposition: KvPrefillDisposition,
 }
 
-/// Reply token matching [`PrefillDemand`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Reply token matching [`PrefillDemand`] (`ADR-03`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PrefillReply {
     pub token_ids: Vec<u32>,
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        with = "crate::coords::keyed_by_layer"
+    )]
+    pub captured_layers: LayerMap<CapturedLayerState>,
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        with = "crate::coords::keyed_by_site"
+    )]
+    pub captured_sites: SiteMap<CapturedLayerState>,
 }
 
 /// Pure per-token sample demand emitted by [`TurnCoalgebraStep::SampleToken`].
@@ -66,22 +289,38 @@ pub struct ConsumeTokenDemand {
     pub token_id: u32,
 }
 
-/// Reply token matching [`ConsumeTokenDemand`].
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Reply token matching [`ConsumeTokenDemand`] (`ADR-03`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ConsumeTokenReply {
     pub token_ids: Vec<u32>,
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        with = "crate::coords::keyed_by_layer"
+    )]
+    pub captured_layers: LayerMap<CapturedLayerState>,
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        with = "crate::coords::keyed_by_site"
+    )]
+    pub captured_sites: SiteMap<CapturedLayerState>,
 }
 
 /// Pure 1-RTT span generation demand emitted by [`TurnCoalgebraStep::GenerateSpan`] (`ADR-01`, `ADR-03`, `ADR-06`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GenerateSpanDemand {
     pub orient_bank: CartridgeBank,
     pub thinking_phase: Option<ThinkingSpanSpec>,
     pub routed_branches: Vec<RoutedSpanBranch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u64>,
     pub save_pre_turn_snapshot: Option<SnapshotId>,
     pub save_post_turn_snapshot: Option<SnapshotId>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub capture_sites: Vec<crate::coords::LoopSiteCoord>,
+    pub capture_sites: Vec<LoopSiteCoord>,
     #[serde(default)]
     pub capture_residual: bool,
 }
@@ -90,28 +329,28 @@ pub struct GenerateSpanDemand {
 pub type GenerateSpanReply = InklingSpanTurnOutput;
 
 /// Stack-allocated continuation awaiting [`PrefillReply`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TurnPrefillCont<P: WireProtocol> {
     pub state: P::State,
     pub spec: P::TurnSpec,
 }
 
 /// Stack-allocated continuation awaiting [`SampleTokenReply`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TurnSampleCont<P: WireProtocol> {
     pub state: P::State,
     pub spec: P::TurnSpec,
 }
 
 /// Stack-allocated continuation awaiting [`ConsumeTokenReply`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TurnConsumeCont<P: WireProtocol> {
     pub state: P::State,
     pub spec: P::TurnSpec,
 }
 
 /// Stack-allocated continuation awaiting [`GenerateSpanReply`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TurnSpanCont<P: WireProtocol> {
     pub state: P::State,
     pub spec: P::TurnSpec,
@@ -155,7 +394,7 @@ impl<P: WireProtocol> IndexedContinuation<GenerateSpanReply> for TurnSpanCont<P>
 
 /// Pure, zero-I/O turn-level step frame parameterized over `P: WireProtocol` (`ADR-05`).
 #[must_use]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum TurnCoalgebraStep<P: WireProtocol> {
     Prefill {
         req: PrefillDemand,

@@ -17,18 +17,46 @@ pub const GUEST_STDERR_RING_CAPACITY_BYTES: usize = 8 * 1024;
 /// `exec_guest_op` future is dropped before its reply arrives (`ADR-09`).
 #[derive(Debug)]
 pub struct PendingRequestCancelGuard {
-    pub seq: u64,
-    pub armed: bool,
+    seq: u64,
+    armed: bool,
+    cancel_tx: Option<tokio::sync::mpsc::UnboundedSender<u64>>,
 }
 
 impl PendingRequestCancelGuard {
     #[must_use]
-    pub const fn new(seq: u64) -> Self {
-        Self { seq, armed: true }
+    pub const fn new(
+        seq: u64,
+        cancel_tx: Option<tokio::sync::mpsc::UnboundedSender<u64>>,
+    ) -> Self {
+        Self {
+            seq,
+            armed: true,
+            cancel_tx,
+        }
+    }
+
+    #[must_use]
+    pub const fn seq(&self) -> u64 {
+        self.seq
+    }
+
+    #[must_use]
+    pub const fn is_armed(&self) -> bool {
+        self.armed
     }
 
     pub fn disarm(&mut self) {
         self.armed = false;
+    }
+}
+
+impl Drop for PendingRequestCancelGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            if let Some(tx) = &self.cancel_tx {
+                let _ = tx.send(self.seq);
+            }
+        }
     }
 }
 

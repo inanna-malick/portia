@@ -2,7 +2,7 @@
 //! interactive `Ask` widget/step dispositions, and fail-closed `CachedTurnGrammar` (`ADR-01`).
 
 use crate::error::{BoxedEnvError, Result, RuntimeError};
-use crate::wire::ObservationWireChunk;
+pub use portia_core::{AskWidgetKind, EpisodeObservation, TurnStepDisposition};
 use portia_core::relay::protocol::{QwenChatMlProtocol, WireProtocol};
 use portia_core::{
     GrammarCartridgeSpec, LegalModeSet, Mode, NonEmptyLiterals, PayloadGrammarAutomaton,
@@ -10,26 +10,6 @@ use portia_core::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-
-/// Ground-truth interactive widget classification shared across SQL (`LiveSqlSessionDriver`),
-/// Rust AST (`LiveRustAstDailyDriver`), TUI, and JSON-RPC sessions with zero `portia-cli` dependency.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum AskWidgetKind {
-    /// `[MODE: ASK]` conversational clarification (`<to_user>...</to_user>` -> free-text reply).
-    ConversationalClarify,
-    /// Out-of-context `[MODE: WRITE]` confirmation dock showing exact SQL (`Approve | Veto | Revise(note)`).
-    WriteSqlConfirm { sql: String },
-}
-
-impl AskWidgetKind {
-    #[must_use]
-    pub const fn slug(&self) -> &'static str {
-        match self {
-            Self::ConversationalClarify => "conversational_clarify",
-            Self::WriteSqlConfirm { .. } => "write_sql_confirm",
-        }
-    }
-}
 
 /// Explicit policy governing how conversational chitchat `[MODE: ASK]` turns behave (`|Type| == |ValidStates|`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,35 +21,6 @@ pub enum AskChitchatPolicy {
     /// External coroutine / JSON-RPC mode: every `Mode::Ask` turn (including `ConversationalClarify`)
     /// suspends via `EpisodeYield::AwaitingAsk` so the caller can supply a reply in the same warm task.
     AlwaysSuspendAsk,
-}
-
-/// Exhaustive step disposition of a completed assistant turn (`Free TurnStepDisposition ()`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum TurnStepDisposition {
-    /// `Mode::Probe | Mode::Read`, or `--yolo` `Mode::Write`: execute domain action, prefill `<tool_response>`, continue OODA loop.
-    AutoContinueDb,
-    /// Out-of-context `Mode::Write` confirmation (`WriteSqlConfirm`) or suspended `Mode::Ask` clarification.
-    SuspendForAsk {
-        lead_in_prose: String,
-        widget: AskWidgetKind,
-    },
-    /// `Mode::Result | Mode::Abstain`, or conversational chitchat `Mode::Ask` yielding directly to the prompt.
-    YieldToPrompt,
-}
-
-/// Domain-agnostic observation contract implemented by `DriverObservation` (`portia-sql`),
-/// `RustAstObservation` (`portia-rust-ast`), and `ExoToolOutcome` (`portia-exo`).
-pub trait EpisodeObservation<P: WireProtocol = QwenChatMlProtocol>:
-    Clone + std::fmt::Debug
-{
-    fn event_id(&self) -> &str;
-    fn mode(&self) -> P::ModeId;
-    fn is_ok(&self) -> bool;
-    fn error_message(&self) -> Option<&str>;
-    fn rows_affected(&self) -> usize;
-    fn has_ask_reply(&self) -> bool;
-    fn is_chat_continuation(&self) -> bool;
-    fn format_wire_chunk(&self) -> std::result::Result<ObservationWireChunk, BoxedEnvError>;
 }
 
 /// Prompt-blind (`∀prompt` Free Theorem) coalgebra unifying external epistemic environments

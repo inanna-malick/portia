@@ -22,6 +22,7 @@ pub struct QwenTurnGrammarSpec {
 pub struct QwenRelayState {
     pub(crate) phase: RelayPhase,
     pub(crate) selected_mode: Option<Mode>,
+    pub(crate) grammar_mounted_for_phase: Option<RelayPhase>,
     pub(crate) mode_buf: String,
     pub(crate) plan_buf: String,
     pub(crate) payload_buf: String,
@@ -38,6 +39,7 @@ impl QwenRelayState {
         Self {
             phase: RelayPhase::TurnOpenPrefill,
             selected_mode: None,
+            grammar_mounted_for_phase: None,
             mode_buf: String::new(),
             plan_buf: String::new(),
             payload_buf: String::new(),

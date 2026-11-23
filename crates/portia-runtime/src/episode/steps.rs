@@ -71,6 +71,7 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs, QwenChatMlProtocol> {
                 text: seg.text,
                 token_ids: out.token_ids,
                 captured_layers: out.captured_layers,
+                captured_sites: out.captured_sites,
             });
         }
         on_event(EpisodeStreamEvent::UserPromptPrefilled {
@@ -295,6 +296,7 @@ impl<Obs: EpisodeObservation> EpisodeMachine<Obs, QwenChatMlProtocol> {
             text,
             token_ids: out.token_ids,
             captured_layers: out.captured_layers,
+            captured_sites: out.captured_sites,
         });
         Ok(())
     }

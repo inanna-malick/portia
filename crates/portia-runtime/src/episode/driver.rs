@@ -50,7 +50,8 @@ where
     todo!("@scaffold: Station 1")
 }
 
-/// Drive a pure [`EpisodeStep`] coalgebra synchronously against any [`WorkerTransport`].
+/// Drive a pure [`EpisodeStep`] coalgebra synchronously against any [`WorkerTransport`],
+/// optionally recording every effect reply into `tape` (`ADR-05`, `ADR-11`).
 pub fn drive_episode_sync<P, EnvState, W>(
     _initial: EpisodeStep<P, EnvState::Observation, EnvState>,
     _worker: &mut W,
@@ -59,6 +60,7 @@ pub fn drive_episode_sync<P, EnvState, W>(
         &ExecActionDemand<P>,
     ) -> Result<(EnvState, EnvState::Observation)>,
     _ask_handler: impl FnMut(&AskWidgetKind, &str) -> Result<SessionInterruptReply>,
+    _tape: Option<&mut EpisodeReplayTape<EnvState::Observation, EnvState>>,
 ) -> Result<(EnvState, SessionSummaryReceipt, Vec<EpisodeWireSpan>)>
 where
     P: WireProtocol,
@@ -68,16 +70,20 @@ where
     todo!("@scaffold: Station 1")
 }
 
-/// Drive a pure [`EpisodeStep`] coalgebra asynchronously (`tokio` / container sandbox callers).
-pub async fn drive_episode_async<P, Obs, EnvState, ExecFut, AskFut>(
+/// Drive a pure [`EpisodeStep`] coalgebra asynchronously (`tokio` / container sandbox callers),
+/// optionally recording every effect reply into `tape` (`ADR-05`, `ADR-11`).
+pub async fn drive_episode_async<P, Obs, EnvState, W, ExecFut, AskFut>(
     _initial: EpisodeStep<P, Obs, EnvState>,
-    _exec_fn: impl FnMut(EnvState, &P::Action) -> ExecFut,
+    _worker: &mut W,
+    _exec_fn: impl FnMut(EnvState, &ExecActionDemand<P>) -> ExecFut,
     _ask_fn: impl FnMut(AskWidgetKind, String) -> AskFut,
+    _tape: Option<&mut EpisodeReplayTape<Obs, EnvState>>,
 ) -> std::result::Result<(EnvState, SessionSummaryReceipt, Vec<EpisodeWireSpan>), RuntimeError>
 where
     P: WireProtocol,
     Obs: EpisodeObservation<P>,
     EnvState: EpisodeEnvCoalgebra<P, Observation = Obs>,
+    W: WorkerTransport + Send + ?Sized,
     ExecFut: Future<Output = std::result::Result<(EnvState, Obs), RuntimeError>>,
     AskFut: Future<Output = std::result::Result<SessionInterruptReply, RuntimeError>>,
 {

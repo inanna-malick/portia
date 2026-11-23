@@ -591,3 +591,78 @@ fn stdio_client_and_scripted_worker_select_clone_and_drop_kv_slots_with_branch_i
     assert!(mock.drop_kv_slot("b2").unwrap());
     assert_eq!(mock.active_kv_slot, "default");
 }
+
+#[test]
+fn inkling_launcher_defaults_and_site_aware_cartridge_probe_validate_cleanly() {
+    let (_py, argv) = portia_runtime::resolve_default_worker_argv("inkling-2-mini", None)
+        .expect("Inkling must default to unpatched Base W_0 without --cartridge");
+    assert!(
+        argv[0].ends_with("scripts/portia_inkling_stdio_worker.py"),
+        "expected Inkling stdio worker script, got {:?}",
+        argv
+    );
+    assert_eq!(argv[2], "thinkingmachines/Inkling-2-Mini");
+    assert_eq!(argv[4], "none");
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let valid_site_cart = dir.path().join("inkling_site_cart.json");
+    std::fs::write(
+        &valid_site_cart,
+        serde_json::json!({
+            "model_id": "thinkingmachines/Inkling-2-Mini",
+            "base_intermediate_size": 4,
+            "widened_slots": 2,
+            "banks": {
+                "OrientTrunk": {
+                    "17@2": [{
+                        "slot_lo": 4,
+                        "slot_hi": 5,
+                        "w_gate": [[1.0, 0.0, 0.0, 0.0]],
+                        "w_up": [[0.0, 1.0, 0.0, 0.0]],
+                        "w_down": [[0.0], [0.0], [1.0], [0.0]]
+                    }]
+                },
+                "ExoPayload:rg": {
+                    "5": [{
+                        "slot_lo": 5,
+                        "slot_hi": 6,
+                        "w_gate": [[0.5, 0.0, 0.0, 0.0]],
+                        "w_up": [[0.0, 0.5, 0.0, 0.0]],
+                        "w_down": [[0.0], [0.0], [0.5], [0.0]]
+                    }]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    portia_runtime::validate_explicit_cartridge_path(&valid_site_cart)
+        .expect("17@2 and ExoPayload:rg site manifest must validate cleanly");
+
+    let invalid_zero_visit = dir.path().join("bad_zero_visit.json");
+    std::fs::write(
+        &invalid_zero_visit,
+        serde_json::json!({
+            "model_id": "thinkingmachines/Inkling-2-Mini",
+            "base_intermediate_size": 4,
+            "widened_slots": 2,
+            "banks": {
+                "OrientTrunk": {
+                    "17@0": [{
+                        "slot_lo": 4,
+                        "slot_hi": 5,
+                        "w_gate": [[1.0, 0.0, 0.0, 0.0]],
+                        "w_up": [[0.0, 1.0, 0.0, 0.0]],
+                        "w_down": [[0.0], [0.0], [1.0], [0.0]]
+                    }]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert!(
+        portia_runtime::validate_explicit_cartridge_path(&invalid_zero_visit).is_err(),
+        "non-canonical 17@0 site key must fail closed"
+    );
+}

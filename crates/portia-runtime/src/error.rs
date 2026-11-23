@@ -7,8 +7,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 use thiserror::Error;
 
-/// Standard Send + Sync boxed error boundary for domain-environment callbacks.
-pub type BoxedEnvError = Box<dyn std::error::Error + Send + Sync + 'static>;
+pub use portia_core::BoxedEnvError;
 
 /// Crate-wide `Result` alias defaulting to [`RuntimeError`].
 pub type Result<T, E = RuntimeError> = std::result::Result<T, E>;

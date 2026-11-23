@@ -499,7 +499,7 @@ pub trait WorkerTransport {
         token_id: u32,
         capture: &CaptureRequest,
     ) -> Result<ConsumeTokenOutcome>;
-    /// Execute a 1-RTT `Inkling` `GenerateSpan` RPC (`ADR-01`, `ADR-06`).
+    /// Execute a 1-RTT `Inkling` `GenerateSpan` RPC (`ADR-01`, `ADR-03`, `ADR-06`).
     #[allow(clippy::too_many_arguments)]
     fn generate_span(
         &mut self,
@@ -510,6 +510,7 @@ pub trait WorkerTransport {
         _seed: Option<u64>,
         _save_pre_turn_snapshot: Option<SnapshotId>,
         _save_post_turn_snapshot: Option<SnapshotId>,
+        _capture: &CaptureRequest,
     ) -> Result<GeneratedSpanOutcome> {
         Err(WorkerFatalError::UnsupportedSpanRpc { op: "generate_span" }.into())
     }

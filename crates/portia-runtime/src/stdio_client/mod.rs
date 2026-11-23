@@ -641,7 +641,9 @@ impl WorkerTransport for StdioQwenWorkerClient {
         seed: Option<u64>,
         save_pre_turn_snapshot: Option<SnapshotId>,
         save_post_turn_snapshot: Option<SnapshotId>,
+        capture: &CaptureRequest,
     ) -> Result<GeneratedSpanOutcome> {
+        let eff = self.effective_capture(capture);
         let req = WorkerRequest::GenerateSpan {
             orient_bank,
             thinking_phase,
@@ -650,8 +652,8 @@ impl WorkerTransport for StdioQwenWorkerClient {
             seed,
             save_pre_turn_snapshot,
             save_post_turn_snapshot,
-            capture_sites: self.default_capture.sites.clone(),
-            capture_residual: self.default_capture.values.includes_residual(),
+            capture_sites: eff.sites.clone(),
+            capture_residual: eff.values.includes_residual(),
         };
         match self.query_stdio_worker(&req)? {
             WorkerResponse::GeneratedSpan {

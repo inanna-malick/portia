@@ -1,11 +1,11 @@
 //! Cartridge selection (`CartridgeSelection`), runtime mount state (`MountedCartridgeState`),
 //! manifest validation, and worker handshake provenance (`RuntimeProvenance`).
 
+use super::pipes::load_manifest_mode_grammars_and_banks;
 use crate::error::{Result, WorkerLaunchError};
 pub use portia_compiler::model_identity::{
     is_unpatched_base_cartridge_sentinel, RuntimeProvenance,
 };
-use portia_compiler::wire::WireCartridgeManifestJson;
 use portia_core::relay::BankResolutionPolicy;
 use portia_core::CartridgeBank;
 use std::collections::BTreeSet;
@@ -114,17 +114,6 @@ pub fn validate_explicit_cartridge_path(cartridge: &Path) -> Result<()> {
         }
         .into());
     }
-    let raw = std::fs::read_to_string(cartridge).map_err(|source| {
-        WorkerLaunchError::CartridgeReadFailed {
-            path: cartridge.to_path_buf(),
-            source,
-        }
-    })?;
-    WireCartridgeManifestJson::from_json_str(&raw).map_err(|err| {
-        WorkerLaunchError::InvalidCartridgeManifest {
-            path: cartridge.to_path_buf(),
-            detail: err.to_string(),
-        }
-    })?;
+    let _ = load_manifest_mode_grammars_and_banks(cartridge)?;
     Ok(())
 }

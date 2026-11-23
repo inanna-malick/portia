@@ -2,14 +2,17 @@
 //! worker launcher (`spawn_default`, `spawn_default_with_options`, `spawn_configured_worker`).
 
 use super::mount_state::{is_unpatched_base_cartridge_sentinel, MountedCartridgeState};
-use super::pipes::apply_runtime_ld_library_path;
+use super::pipes::{apply_runtime_ld_library_path, SiteAwareCartridgeProbe};
 use super::StdioQwenWorkerClient;
-use crate::error::{Result, RuntimeError};
+use crate::error::{Result, RuntimeError, WorkerLaunchError};
 use portia_compiler::model_identity::{
-    default_cartridge_filename, inspect_runtime_provenance_and_manifest,
+    default_cartridge_filename, inspect_runtime_provenance,
+    inspect_runtime_provenance_and_manifest, is_inkling_model_identifier,
     normalize_model_identifier, resolve_model_family, ModelIdentityError, RuntimeProvenance,
-    WorkerLaunchOptions,
+    SnapshotProvenanceError, WorkerLaunchOptions,
 };
+use portia_core::{CartridgeBank, GrammarCartridgeSpec, Mode};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -143,6 +146,11 @@ fn resolve_worker_cartridge_path_with_roots(
     {
         return Ok(found);
     }
+    if is_inkling_model_identifier(&normalized_model)
+        || family.as_deref().is_some_and(is_inkling_model_identifier)
+    {
+        return Ok(PathBuf::from("none"));
+    }
     Err(ModelIdentityError::missing_cartridge(normalized_model, family.as_deref(), None).into())
 }
 
@@ -167,6 +175,10 @@ pub fn resolve_default_cartridge_label_for_model(model: &str, cartridge: Option<
     let family = resolve_model_family(&normalized, None).ok().flatten();
     if let Some(default_file) = default_cartridge_filename(family.as_deref()) {
         format!("{default_file} (default)")
+    } else if is_inkling_model_identifier(&normalized)
+        || family.as_deref().is_some_and(is_inkling_model_identifier)
+    {
+        "none (Base W_0, default)".to_string()
     } else {
         "unconfigured (pass --cartridge)".to_string()
     }
@@ -196,12 +208,27 @@ fn build_worker_argv_with_resolved(
         .or_else(|| roots.iter().map(|r| r.join(".venv/bin/python")).find(|p| p.is_file()).map(|p| p.to_string_lossy().into_owned()))
         .or_else(|| std::env::var("VIRTUAL_ENV").ok().map(|v| PathBuf::from(v.trim()).join("bin/python")).filter(|p| p.is_file()).map(|p| p.to_string_lossy().into_owned()))
         .unwrap_or_else(|| "python3".to_string());
+    let default_script_rel = if is_inkling_model_identifier(&normalized_model)
+        || options
+            .model_family
+            .as_deref()
+            .is_some_and(is_inkling_model_identifier)
+    {
+        "scripts/portia_inkling_stdio_worker.py"
+    } else {
+        "scripts/portia_qwen_stdio_worker.py"
+    };
     let worker_script = std::env::var("PORTIA_WORKER_SCRIPT")
         .ok()
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from)
-        .or_else(|| roots.iter().map(|r| r.join("scripts/portia_qwen_stdio_worker.py")).find(|p| p.is_file()))
-        .unwrap_or_else(|| PathBuf::from("scripts/portia_qwen_stdio_worker.py"));
+        .or_else(|| {
+            roots
+                .iter()
+                .map(|r| r.join(default_script_rel))
+                .find(|p| p.is_file())
+        })
+        .unwrap_or_else(|| PathBuf::from(default_script_rel));
     let mut args = vec![
         worker_script.to_string_lossy().into_owned(),
         "--model-path".into(),
@@ -238,6 +265,99 @@ pub fn resolve_default_worker_command(model: &str, cartridge: Option<&Path>) -> 
     Ok(parts.join(" "))
 }
 
+pub(super) fn inspect_runtime_provenance_and_site_manifest(
+    model: &str,
+    cartridge: &Path,
+    options: &WorkerLaunchOptions,
+) -> Result<(
+    RuntimeProvenance,
+    BTreeMap<Mode, GrammarCartridgeSpec>,
+    BTreeSet<CartridgeBank>,
+)> {
+    match inspect_runtime_provenance_and_manifest(model, cartridge, options) {
+        Ok((prov, Some(bundle))) => {
+            let banks = bundle.banks.keys().map(|k| k.bank()).collect();
+            Ok((prov, bundle.mode_grammars, banks))
+        }
+        Ok((prov, None)) => Ok((prov, BTreeMap::new(), BTreeSet::new())),
+        Err(first_err) => {
+            if is_unpatched_base_cartridge_sentinel(cartridge) {
+                return Err(RuntimeError::from_env_error(first_err));
+            }
+            let Ok(bytes) = std::fs::read(cartridge) else {
+                return Err(RuntimeError::from_env_error(first_err));
+            };
+            let Ok(raw_str) = std::str::from_utf8(&bytes) else {
+                return Err(RuntimeError::from_env_error(first_err));
+            };
+            let Ok(probe) = SiteAwareCartridgeProbe::from_json_str(raw_str) else {
+                return Err(RuntimeError::from_env_error(first_err));
+            };
+            if !probe.has_nonzero_visit_sites() {
+                return Err(RuntimeError::from_env_error(first_err));
+            }
+            let mut prov = inspect_runtime_provenance(model, Path::new("none"), options)
+                .map_err(RuntimeError::from_env_error)?;
+            let artifact_family = probe
+                .model_family()
+                .map_err(|detail| WorkerLaunchError::InvalidCartridgeManifest {
+                    path: cartridge.to_path_buf(),
+                    detail,
+                })?
+                .map(str::to_string);
+            if !options.allow_cartridge_model_mismatch {
+                if prov.resolved_model_family.is_none() {
+                    return Err(ModelIdentityError::UnknownModelFamily {
+                        model: model.into(),
+                    }
+                    .into());
+                }
+                if artifact_family != prov.resolved_model_family {
+                    return Err(ModelIdentityError::CartridgeModelMismatch {
+                        requested: prov.resolved_model_family,
+                        cartridge: artifact_family,
+                        path: cartridge.display().to_string(),
+                    }
+                    .into());
+                }
+                if let (Some(runtime_rev), Some(cart_rev)) = (
+                    prov.checkpoint_revision.as_deref(),
+                    probe
+                        .header
+                        .as_ref()
+                        .and_then(|h| h.checkpoint_revision.as_deref()),
+                ) {
+                    if !cart_rev.trim().is_empty()
+                        && !runtime_rev.eq_ignore_ascii_case(cart_rev.trim())
+                    {
+                        return Err(RuntimeError::from_env_error(
+                            SnapshotProvenanceError::CartridgeRevisionMismatch {
+                                runtime_rev: runtime_rev.to_string(),
+                                cartridge_rev: cart_rev.to_string(),
+                                path: cartridge.display().to_string(),
+                            },
+                        ));
+                    }
+                }
+                if let (Some(runtime_key), Some(cart_key)) = (
+                    prov.compatibility_key.as_deref(),
+                    probe.checkpoint_compatibility.as_ref(),
+                ) {
+                    cart_key
+                        .verify_compatible_with(runtime_key)
+                        .map_err(SnapshotProvenanceError::CartridgeRuntimeMismatch)
+                        .map_err(RuntimeError::from_env_error)?;
+                }
+            }
+            prov.cartridge_path = Some(cartridge.display().to_string());
+            prov.cartridge_sha256 = Some(format!("{:x}", Sha256::digest(&bytes)));
+            prov.cartridge_model_family = artifact_family;
+            let banks = probe.available_banks();
+            Ok((prov, probe.mode_grammars, banks))
+        }
+    }
+}
+
 impl StdioQwenWorkerClient {
     pub fn spawn_default(model: &str, cartridge: Option<&Path>) -> Result<Self> {
         Self::spawn_default_with_options(model, cartridge, &WorkerLaunchOptions::default())
@@ -251,9 +371,8 @@ impl StdioQwenWorkerClient {
         let roots = candidate_asset_roots();
         let preflight_cart =
             resolve_worker_cartridge_path_with_roots(&roots, model, cartridge, options)?;
-        let (provenance, parsed_manifest) =
-            inspect_runtime_provenance_and_manifest(model, &preflight_cart, options)
-                .map_err(RuntimeError::from_env_error)?;
+        let (provenance, manifest_mode_grammars, manifest_available_banks) =
+            inspect_runtime_provenance_and_site_manifest(model, &preflight_cart, options)?;
         ensure_pinned_worker_venv_if_needed();
         let (python_bin, args) = build_worker_argv_with_resolved(
             &roots,
@@ -262,13 +381,6 @@ impl StdioQwenWorkerClient {
             options,
         );
         let unpatched_base_trunk = is_unpatched_base_cartridge_sentinel(&preflight_cart);
-        let (manifest_mode_grammars, manifest_available_banks) = match parsed_manifest {
-            Some(bundle) => {
-                let banks = bundle.banks.keys().map(|k| k.bank()).collect();
-                (bundle.mode_grammars, banks)
-            }
-            None => (BTreeMap::new(), BTreeSet::new()),
-        };
         let mounted_cartridge = if unpatched_base_trunk {
             MountedCartridgeState::UnpatchedBaseTrunk
         } else {

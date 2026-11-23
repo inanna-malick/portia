@@ -36,6 +36,7 @@ def main() -> int:
         default="thinkingmachines/Inkling-2-Mini",
     )
     parser.add_argument("--cartridge-json", "--cartridge", dest="cartridge_json", default=None)
+    parser.add_argument("--model-family", dest="model_family", default=None)
     parser.add_argument("--allow-cartridge-model-mismatch", action="store_true")
     parser.add_argument(
         "--self-test",
@@ -49,6 +50,7 @@ def main() -> int:
     engine = LiveInkling2LoopEngine(
         args.model_path,
         args.cartridge_json,
+        model_family=args.model_family,
         allow_cartridge_model_mismatch=args.allow_cartridge_model_mismatch,
     )
     for raw_line in sys.stdin:

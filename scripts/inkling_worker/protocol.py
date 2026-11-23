@@ -20,5 +20,24 @@ TOK_INVOKE_TOOL_TEXT: int = 200_057
 
 
 def handle_inkling_worker_request(engine: Any, req: dict[str, Any]) -> dict[str, Any]:
-    """Dispatch `runtime_metadata`, `prefill`, `generate_span`, `replay_from_snapshot`, and `capture_visit48_sidecar`."""
+    """Dispatch `Inkling` dumb-tensor JSON-over-stdio ops (`ADR-01`, `ADR-06`, `ADR-08`, `ADR-10`).
+
+    Supported `op`s:
+    - `runtime_metadata`
+    - `reset_session`
+    - `begin_task` (alias `reset_task_state`)
+    - `prefill` (including `token_batches` chunked replay)
+    - `generate_span`
+    - `replay_from_snapshot`
+    - `capture_visit48_sidecar`
+    - `clone_kv_slot`
+    - `drop_kv_slot`
+
+    `generate_span` must emit `spans` matching `InklingTmlV0Protocol::verify_pen_schedule`:
+    1. `TurnOpenPrefill` (`HarnessPen`, `OrientTrunk` or `Base`)
+    2. Optional `ThinkingBody` (`PayloadPen`, `Role:*` or `Base`) + `PostThinkingPrefill` (`HarnessPen`)
+    3. `ModeLabel` (`RouterPen`, `OrientTrunk` or `Base`) across `header_token_ids`
+    4. `PayloadBody` (`PayloadPen`, `ExoPayload:<tool>` or `Base`) across `payload_token_ids`
+    5. `TurnComplete` (`HarnessPen`, `Base`) across `<|end_message|><|model_end_sampling|>` (`200010, 200006`)
+    """
     raise NotImplementedError("@scaffold: Station 4")

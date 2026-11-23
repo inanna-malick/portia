@@ -6,10 +6,14 @@ import os
 from pathlib import Path
 from typing import Any
 
+from worker_common.banks import (
+    _canonicalize_mode_token,
+    canonical_manifest_bank,
+    normalize_bank_key,
+    resolve_fallback_bank_key,
+)
+
 _REPO_ROOT = Path(__file__).resolve().parents[2]
-_SIMPLE_BANKS = {"Base": "Base", "OrientTrunk": "OrientTrunk"}
-_CANONICAL_MODES = ("PROBE", "READ", "ASK", "WRITE", "RESULT", "ABSTAIN")
-_PREFILL_BANKS = {"Schema": "Prefill:Schema", "User": "Prefill:User", "ToolObs": "Prefill:ToolObs"}
 _MAX_WIRE_LAYER_INDEX = 1024
 
 
@@ -20,48 +24,6 @@ def _is_canonical_layer_key(raw: Any) -> bool:
     if len(raw) > 1 and raw.startswith("0"):
         return False
     return 0 <= int(raw) < _MAX_WIRE_LAYER_INDEX
-
-
-def _canonicalize_mode_token(raw_mode: str, prefix: str = "ModePayload") -> str | None:
-    mode = raw_mode.strip().upper()
-    return f"{prefix}:{mode.capitalize()}" if mode in _CANONICAL_MODES else None
-
-
-def canonical_manifest_bank(name: str) -> str:
-    """Match Rust `CartridgeBank::from_wire_key` strictly on canonical serialized dynamic bank names."""
-    text = name.strip()
-    if text in _SIMPLE_BANKS:
-        return _SIMPLE_BANKS[text]
-    for prefix in ("ModePayload", "ModePlan"):
-        if text.startswith(f"{prefix}:") and (res := _canonicalize_mode_token(text.split(":", 1)[1], prefix)) is not None:
-            return res
-    if text.startswith("Prefill:") and (seg := text.split(":", 1)[1].strip()) in _PREFILL_BANKS:
-        return _PREFILL_BANKS[seg]
-    raise ValueError(f"Unsupported cartridge bank {name!r}")
-
-
-def normalize_bank_key(bank: Any) -> str:
-    if isinstance(bank, dict):
-        for prefix in ("ModePayload", "ModePlan"):
-            if prefix in bank:
-                raw_mode = str(bank[prefix])
-                return _canonicalize_mode_token(raw_mode, prefix) or f"{prefix}:{raw_mode.strip().capitalize()}"
-        if "PrefillSegment" in bank:
-            return _PREFILL_BANKS.get(seg := str(bank["PrefillSegment"]).strip(), f"Prefill:{seg}")
-    s = str(bank).strip()
-    if s in _SIMPLE_BANKS:
-        return _SIMPLE_BANKS[s]
-    if s.startswith("ModePlan:"):
-        return _canonicalize_mode_token(s.split(":", 1)[1], "ModePlan") or s
-    if s.startswith("Prefill:"):
-        return _PREFILL_BANKS.get(s.split(":", 1)[1].strip(), s)
-    return _canonicalize_mode_token(s.split(":", 1)[1] if s.startswith("ModePayload:") else s, "ModePayload") or s
-
-
-def resolve_fallback_bank_key(bank: Any, available_banks: Any) -> str:
-    """Resolve `bank` to itself when mounted in `available_banks`; otherwise fall back strictly to `'Base'`."""
-    bank_key = normalize_bank_key(bank)
-    return bank_key if bank_key != "Base" and bank_key in available_banks else "Base"
 
 
 def cartridge_family(raw: dict[str, Any]) -> str | None:

@@ -9,12 +9,12 @@ PORTIA_INKLING_VISIT48_SCHEMA_V1: str = "portia-inkling-visit48-v1"
 
 def capture_visit48_safetensors(
     engine: Any,
-    output_path: Path,
+    output_safetensors_path: Path,
     *,
     site_steps: list[int] | None = None,
     spans: list[dict[str, Any]] | None = None,
     top_k_coda_logits: int = 16,
     kv_slot: str = "default",
 ) -> dict[str, Any]:
-    """Capture `48`-visit hidden states, router top-k indices/weights, MessageGate values, and BlockAttnRes weights to `output_path`."""
+    """Capture `48`-visit hidden states, router top-k indices/weights, MessageGate values, and BlockAttnRes weights to `output_safetensors_path`."""
     raise NotImplementedError("@scaffold: Station 4")

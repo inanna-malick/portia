@@ -11,7 +11,7 @@ pub mod jj_dag;
 
 pub use combinators::{
     exec_bash, exec_commit, exec_edit, exec_read, exec_respond, exec_rewind, exec_rg,
-    execute_exo_tool_call,
+    execute_exo_tool_call, ExoToolExecResult,
 };
 pub use guest_client::{ContainerGuestClient, PendingRequestCancelGuard};
 pub use guest_exec::{execute_guest_op, run_guest_stdio_main, InProcessGuestPort};
