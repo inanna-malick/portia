@@ -7,13 +7,21 @@ pub mod tml_v0_wire;
 pub use coalgebra::{advance, legal_tools};
 pub use tml_v0_wire::{build_routed_span_branches, parse_tool_invoke_json};
 
+use crate::dom::snapshot_cursor::{pending_tail_replay_plan, stamp_tail_post_replay_snapshot};
 use crate::dom::ContextTree;
+use crate::error::ModelVisibleToolError;
 use crate::types::{ExoTool, ExoToolOutcome};
-use portia_core::exo::TmlReasoningEffort;
+use portia_core::exo::{
+    ExoChannel, ExoRoleEnvelope, FramedWireTokens, PlainBpeTokens, SnapshotId, ThinkingSpanSpec,
+    TmlReasoningEffort, MAX_INKLING_THINKING_SPAN_TOKENS,
+};
 use portia_core::machine::ReplayFromSnapshotDemand;
-use portia_core::relay::protocol::{InklingTmlV0Protocol, InklingTurnSpec};
+use portia_core::relay::protocol::{InklingTmlV0Protocol, InklingTurnAction, InklingTurnSpec};
 use portia_core::relay::CompletedRelayTurn;
-use portia_core::{BoxedEnvError, CoalgebraDomainEnv, RoleStance, TurnStepDisposition};
+use portia_core::{
+    BoxedEnvError, CartridgeBank, CoalgebraDomainEnv, EpisodeObservation, RoleStance,
+    TurnStepDisposition,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -79,6 +87,40 @@ pub struct ExoEpisodeState {
     pub effort: TmlReasoningEffort,
 }
 
+impl ExoEpisodeState {
+    /// Canonical `tml_v0` Byte-0 thinking-effort system message body (`0` when `effort == 0`,
+    /// exact decimal otherwise).
+    #[must_use]
+    pub fn effort_system_body(effort: TmlReasoningEffort) -> String {
+        if effort.milli().get_milli() == 0 {
+            "Thinking effort level: 0".to_string()
+        } else {
+            format!("Thinking effort level: {effort}")
+        }
+    }
+
+    /// Canonical `tml_v0` Byte-0 thinking-effort system message wire text.
+    #[must_use]
+    pub fn format_effort_system_wire(effort: TmlReasoningEffort) -> String {
+        format!(
+            "<|message_system|><|content_text|>{}<|end_message|>",
+            Self::effort_system_body(effort)
+        )
+    }
+
+    /// Frame the canonical Byte-0 thinking-effort system message into [`FramedWireTokens`].
+    pub fn frame_effort_system_tokens(
+        effort: TmlReasoningEffort,
+        mut encode_plain: impl FnMut(&str) -> Result<PlainBpeTokens, ModelVisibleToolError>,
+    ) -> Result<FramedWireTokens, ModelVisibleToolError> {
+        let body_bpe = encode_plain(&Self::effort_system_body(effort))?;
+        Ok(FramedWireTokens::frame_role_text(
+            ExoRoleEnvelope::System,
+            &body_bpe,
+        ))
+    }
+}
+
 impl CoalgebraDomainEnv<InklingTmlV0Protocol> for ExoEpisodeState {
     type Observation = ExoToolOutcome;
 
@@ -86,23 +128,82 @@ impl CoalgebraDomainEnv<InklingTmlV0Protocol> for ExoEpisodeState {
         u64::from(self.epistemic.turns_elapsed)
     }
 
-    fn open_turn_spec(&self, _turn_index: usize) -> Result<InklingTurnSpec, BoxedEnvError> {
-        todo!("@scaffold: Station 2")
+    fn open_turn_spec(&self, turn_index: usize) -> Result<InklingTurnSpec, BoxedEnvError> {
+        let legal = legal_tools(&self.epistemic);
+        let routed_branches = build_routed_span_branches(&legal, |hdr| {
+            PlainBpeTokens::try_new(hdr.bytes().map(u32::from).collect()).map_err(|err| {
+                ModelVisibleToolError::InvalidToolJson {
+                    detail: err.to_string(),
+                }
+            })
+        })?;
+        let thinking_phase = Some(ThinkingSpanSpec::new(
+            CartridgeBank::RoleStance(self.epistemic.role_stance),
+            self.effort,
+            MAX_INKLING_THINKING_SPAN_TOKENS,
+        ));
+        Ok(InklingTurnSpec {
+            orient_bank: CartridgeBank::OrientTrunk,
+            thinking_phase,
+            routed_branches,
+            temperature: None,
+            seed: None,
+            save_pre_turn_snapshot: Some(SnapshotId::new(format!("pre_t{turn_index}"))),
+            save_post_turn_snapshot: Some(SnapshotId::new(format!("post_t{turn_index}"))),
+            capture_sites: Vec::new(),
+            capture_residual: false,
+        })
     }
 
     fn classify_turn(
         &self,
-        _completed: &CompletedRelayTurn<InklingTmlV0Protocol>,
+        completed: &CompletedRelayTurn<InklingTmlV0Protocol>,
         _turn_index: usize,
     ) -> TurnStepDisposition {
-        todo!("@scaffold: Station 2")
+        let legal = legal_tools(&self.epistemic);
+        match &completed.action {
+            InklingTurnAction::AssistantText { .. } => {
+                if legal.allows_content_text {
+                    TurnStepDisposition::YieldToPrompt
+                } else {
+                    TurnStepDisposition::AutoContinueDb
+                }
+            }
+            InklingTurnAction::ToolJson { channel, .. }
+            | InklingTurnAction::ToolText { channel, .. } => {
+                if *channel == ExoChannel::Respond && legal.contains(ExoTool::Respond) {
+                    TurnStepDisposition::YieldToPrompt
+                } else {
+                    TurnStepDisposition::AutoContinueDb
+                }
+            }
+        }
     }
 
     fn take_pending_snapshot_replay(
         &mut self,
-        _observation: &Self::Observation,
+        observation: &Self::Observation,
     ) -> Option<ReplayFromSnapshotDemand> {
-        todo!("@scaffold: Station 2")
+        if !observation.is_ok()
+            || !matches!(observation.tool(), ExoTool::Fold | ExoTool::Rewind)
+        {
+            return None;
+        }
+        let plan = pending_tail_replay_plan(&self.context_tree)?;
+        if plan.suffix_spans.is_empty() {
+            return None;
+        }
+        let post_snap = SnapshotId::new(format!(
+            "post_replay_t{}",
+            self.epistemic.turns_elapsed
+        ));
+        stamp_tail_post_replay_snapshot(&mut self.context_tree, post_snap.clone());
+        Some(ReplayFromSnapshotDemand {
+            snapshot_id: plan.snapshot_id,
+            prefix_unchanged_tokens: plan.prefix_unchanged_tokens,
+            suffix_spans: plan.suffix_spans,
+            save_post_replay_snapshot: Some(post_snap),
+        })
     }
 }
 
