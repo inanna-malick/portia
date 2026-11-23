@@ -440,8 +440,10 @@ pub fn validate_framed_wire(tokens: &[u32]) -> Result<(), TokenFramingError> {
         }
         if tok < INKLING_NATURAL_VOCAB_LIMIT {
             match cursor {
-                Cursor::InsideContent | Cursor::SystemHeaderLabel => {}
-                Cursor::Boundary | Cursor::RoleOpened => {
+                // `RoleOpened` permits native `tml_v0` header names (`<|message_model|>{fn.name}<|content_invoke_tool_json|>`
+                // and `<|message_tool|>{fn.name}<|content_text|>`); closing `<|end_message|>` still requires `InsideContent`.
+                Cursor::InsideContent | Cursor::SystemHeaderLabel | Cursor::RoleOpened => {}
+                Cursor::Boundary => {
                     return Err(TokenFramingError::InvalidFramedWire {
                         detail: format!(
                             "unframed plain BPE token {tok} outside content block at index {idx}"
@@ -667,12 +669,39 @@ impl FramedWireTokens {
     /// `[<|message_model|>]?<|content_invoke_tool_json|>{json_bpe}<|end_message|>`.
     #[must_use]
     pub fn frame_tool_invoke_json(open_model_envelope: bool, json_bpe: &PlainBpeTokens) -> Self {
-        let mut out = Vec::with_capacity(3 + json_bpe.len());
+        Self::frame_named_tool_invoke_json(open_model_envelope, &PlainBpeTokens::empty(), json_bpe)
+    }
+
+    /// Canonical `tml_v0` `[<|message_model|>]?{tool_name_bpe}<|content_invoke_tool_json|>{json_bpe}<|end_message|>`.
+    #[must_use]
+    pub fn frame_named_tool_invoke_json(
+        open_model_envelope: bool,
+        tool_name_bpe: &PlainBpeTokens,
+        json_bpe: &PlainBpeTokens,
+    ) -> Self {
+        let mut out =
+            Vec::with_capacity(3 + tool_name_bpe.len() + json_bpe.len());
         if open_model_envelope {
             out.push(TOK_MESSAGE_MODEL);
         }
+        out.extend_from_slice(tool_name_bpe.as_slice());
         out.push(TOK_INVOKE_TOOL_JSON);
         out.extend_from_slice(json_bpe.as_slice());
+        out.push(TOK_END_MESSAGE);
+        Self(out)
+    }
+
+    /// Canonical `tml_v0` `<|message_tool|>{tool_name_bpe}<|content_text|>{obs_bpe}<|end_message|>`.
+    #[must_use]
+    pub fn frame_named_tool_obs(
+        tool_name_bpe: &PlainBpeTokens,
+        obs_bpe: &PlainBpeTokens,
+    ) -> Self {
+        let mut out = Vec::with_capacity(3 + tool_name_bpe.len() + obs_bpe.len());
+        out.push(TOK_MESSAGE_TOOL);
+        out.extend_from_slice(tool_name_bpe.as_slice());
+        out.push(TOK_CONTENT_TEXT);
+        out.extend_from_slice(obs_bpe.as_slice());
         out.push(TOK_END_MESSAGE);
         Self(out)
     }
