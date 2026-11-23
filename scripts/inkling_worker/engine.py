@@ -75,6 +75,147 @@ _SPECIAL_TOKEN_STRINGS: dict[int, str] = {
     TOK_INVOKE_TOOL_TEXT: "<|content_invoke_tool_text|>",
 }
 
+_TML_ROLE_OPENERS: tuple[tuple[str, int], ...] = (
+    ("<|message_user|>", TOK_MESSAGE_USER),
+    ("<|message_model|>", TOK_MESSAGE_MODEL),
+    ("<|message_system|>", TOK_MESSAGE_SYSTEM),
+    ("<|message_tool|>", TOK_MESSAGE_TOOL),
+)
+
+_TML_ROLE_CONTENT_OPENERS: tuple[tuple[str, int], ...] = (
+    ("<|content_text|>", TOK_CONTENT_TEXT),
+    ("<|content_thinking|>", TOK_CONTENT_THINKING),
+    ("<|content_tool_error|>", TOK_CONTENT_TOOL_ERROR),
+    ("<|content_xml|>", TOK_CONTENT_XML),
+    ("<|content_invoke_tool_json|>", TOK_INVOKE_TOOL_JSON),
+    ("<|content_invoke_tool_text|>", TOK_INVOKE_TOOL_TEXT),
+)
+
+_TML_BOUNDARY_CONTINUATION_OPENERS: tuple[tuple[str, int], ...] = (
+    ("<|content_text|>", TOK_CONTENT_TEXT),
+    ("<|content_invoke_tool_json|>", TOK_INVOKE_TOOL_JSON),
+    ("<|content_invoke_tool_text|>", TOK_INVOKE_TOOL_TEXT),
+)
+
+_TML_BOUNDARY_SEALS: tuple[tuple[str, int], ...] = (
+    ("<|content_model_end_sampling|>", TOK_MODEL_END_SAMPLING),
+    ("<|model_end_sampling|>", TOK_MODEL_END_SAMPLING),
+    ("<|end_message|>", TOK_END_MESSAGE),
+)
+
+_END_MESSAGE_STR: str = "<|end_message|>"
+
+
+def _resolve_use_compile(use_compile: bool | None, device: Any) -> bool:
+    if use_compile is not None:
+        return bool(use_compile)
+    env_raw = os.environ.get("PORTIA_TORCH_COMPILE", "").strip().lower()
+    if env_raw in ("1", "true", "yes", "on"):
+        return True
+    if env_raw in ("0", "false", "no", "off"):
+        return False
+    return str(getattr(device, "type", device)).startswith("cuda")
+
+
+def tokenize_tml_v0_wire_text(text: str, plain_codec: PlainVocabCodec) -> list[int]:
+    """Tokenize `tml_v0` framed wire text into exact `200_000..200_057` envelope IDs while encoding inner bodies strictly via `PlainVocabCodec` (`< 199_998`, `ADR-12`)."""
+    if not text:
+        return []
+
+    starts_framed = any(
+        text.startswith(tag)
+        for group in (_TML_ROLE_OPENERS, _TML_BOUNDARY_CONTINUATION_OPENERS, _TML_BOUNDARY_SEALS)
+        for tag, _ in group
+    )
+    if not starts_framed:
+        return plain_codec.encode_plain(text)
+
+    n = len(text)
+    failed_offsets: set[int] = set()
+    memo_offsets: dict[int, list[int]] = {n: []}
+
+    def _parse_body_and_rest(body_start: int) -> tuple[list[int], list[int]] | None:
+        search_from = body_start
+        while True:
+            end_idx = text.find(_END_MESSAGE_STR, search_from)
+            if end_idx < 0:
+                return None
+            after_end = end_idx + len(_END_MESSAGE_STR)
+            rest_tokens = _parse_from(after_end)
+            if rest_tokens is not None:
+                body_ids = plain_codec.encode_plain(text[body_start:end_idx])
+                return body_ids, [TOK_END_MESSAGE, *rest_tokens]
+            search_from = end_idx + 1
+
+    def _parse_from(pos: int) -> list[int] | None:
+        if pos in memo_offsets:
+            return memo_offsets[pos]
+        if pos in failed_offsets:
+            return None
+
+        for seal_str, seal_tok in _TML_BOUNDARY_SEALS:
+            if text.startswith(seal_str, pos):
+                rest = _parse_from(pos + len(seal_str))
+                if rest is not None:
+                    out = [seal_tok, *rest]
+                    memo_offsets[pos] = out
+                    return out
+
+        for role_str, role_tok in _TML_ROLE_OPENERS:
+            if text.startswith(role_str, pos):
+                after_role = pos + len(role_str)
+                if after_role == n:
+                    out = [role_tok]
+                    memo_offsets[pos] = out
+                    return out
+                best: tuple[int, str, int] | None = None
+                for c_str, c_tok in _TML_ROLE_CONTENT_OPENERS:
+                    idx = text.find(c_str, after_role)
+                    if idx >= 0 and (best is None or idx < best[0]):
+                        best = (idx, c_str, c_tok)
+                if best is None:
+                    failed_offsets.add(pos)
+                    return None
+                c_idx, c_str, c_tok = best
+                hdr_ids = plain_codec.encode_plain(text[after_role:c_idx])
+                body_start = c_idx + len(c_str)
+                if body_start == n:
+                    out = [role_tok, *hdr_ids, c_tok]
+                    memo_offsets[pos] = out
+                    return out
+                parsed_body = _parse_body_and_rest(body_start)
+                if parsed_body is None:
+                    failed_offsets.add(pos)
+                    return None
+                body_ids, close_and_rest = parsed_body
+                out = [role_tok, *hdr_ids, c_tok, *body_ids, *close_and_rest]
+                memo_offsets[pos] = out
+                return out
+
+        for cont_str, cont_tok in _TML_BOUNDARY_CONTINUATION_OPENERS:
+            if text.startswith(cont_str, pos):
+                body_start = pos + len(cont_str)
+                if body_start == n:
+                    out = [cont_tok]
+                    memo_offsets[pos] = out
+                    return out
+                parsed_body = _parse_body_and_rest(body_start)
+                if parsed_body is None:
+                    failed_offsets.add(pos)
+                    return None
+                body_ids, close_and_rest = parsed_body
+                out = [cont_tok, *body_ids, *close_and_rest]
+                memo_offsets[pos] = out
+                return out
+
+        failed_offsets.add(pos)
+        return None
+
+    parsed = _parse_from(0)
+    if parsed is not None:
+        return parsed
+    return plain_codec.encode_plain(text)
+
 
 @dataclass(frozen=True, slots=True)
 class RoutedBranchSpec:
@@ -127,10 +268,11 @@ class LiveInkling2LoopEngine:
         model_family: str | None = None,
         allow_cartridge_model_mismatch: bool = False,
         device: str | None = None,
-        use_compile: bool = True,
+        use_compile: bool | None = None,
     ) -> None:
         os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
         os.environ.setdefault("TRANSFORMERS_NO_TORCHVISION", "1")
+        os.environ.setdefault("TRANSFORMERS_NO_TF", "1")
         import torch
         import transformers
         from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
@@ -187,6 +329,7 @@ class LiveInkling2LoopEngine:
             "device": str(self.device),
             "dtype": str(self.load_dtype),
         }
+        resolved_compile = _resolve_use_compile(use_compile, self.device)
         self._init_from_loaded_components(
             model=model,
             tokenizer=tokenizer,
@@ -194,7 +337,7 @@ class LiveInkling2LoopEngine:
             cartridge_bundle=raw_bundle,
             provenance=provenance,
             natural_vocab_limit=INKLING_NATURAL_VOCAB_LIMIT,
-            use_compile=use_compile,
+            use_compile=resolved_compile,
         )
 
     @classmethod
@@ -260,6 +403,12 @@ class LiveInkling2LoopEngine:
         self.tokenizer = tokenizer
         self.topology = RecurrentLoopTopology.from_text_config(self.text_config)
         self.d_model = int(self.text_config.hidden_size)
+        if (
+            str(getattr(self.device, "type", self.device)) == "cpu"
+            and self.d_model <= 256
+            and not os.environ.get("OMP_NUM_THREADS", "").strip()
+        ):
+            self.torch.set_num_threads(min(2, max(1, int(self.torch.get_num_threads()))))
         self.base_intermediate_size = int(self.text_config.moe_intermediate_size)
         self.unpadded_vocab_size = int(
             getattr(self.text_config, "unpadded_vocab_size", self.text_config.vocab_size)
@@ -751,8 +900,7 @@ class LiveInkling2LoopEngine:
         if token_batches is not None and len(token_batches) > 0:
             batches = [[int(t) for t in batch] for batch in token_batches]
         elif text:
-            enc = self.tokenizer.encode(text, add_special_tokens=False)
-            batches = [[int(t) for t in (enc.ids if hasattr(enc, "ids") else enc)]]
+            batches = [tokenize_tml_v0_wire_text(text, self.plain_codec)]
         else:
             batches = []
 
@@ -907,9 +1055,10 @@ class LiveInkling2LoopEngine:
                 mode_label_ids = raw_hdr_ids
                 ff_ids = raw_hdr_ids[1:]
             else:
-                self.plain_codec.validate_plain_ids(raw_hdr_ids)
-                mode_label_ids = (TOK_CONTENT_TEXT, *raw_hdr_ids)
-                ff_ids = raw_hdr_ids
+                hdr_plain = raw_hdr_ids if raw_hdr_ids else tuple(self.plain_codec.encode_plain(header_prefix_text))
+                self.plain_codec.validate_plain_ids(hdr_plain)
+                mode_label_ids = (TOK_CONTENT_TEXT, *hdr_plain)
+                ff_ids = hdr_plain
             mode_label_text = f"<|content_text|>{header_prefix_text}"
         else:
             raise ValueError(f"Unsupported TmlRouteTag {route!r}")
@@ -1074,14 +1223,51 @@ class LiveInkling2LoopEngine:
         payload_utf8 = IncrementalUtf8Decoder()
         payload_pieces: list[str] = []
         closed_with_end_msg = False
+        require_non_ws = matcher is None and chosen_branch.route in ("content_text", "invoke_tool_text")
+        has_non_ws_payload = bool(chosen_branch.header_prefix_text.strip())
 
-        for _ in range(chosen_branch.max_payload_tokens):
+        while len(payload_token_ids) < chosen_branch.max_payload_tokens:
+            if (
+                matcher is not None
+                and not matcher.is_accepting()
+                and hasattr(matcher, "compute_ff_tokens")
+            ):
+                rem_budget = chosen_branch.max_payload_tokens - len(payload_token_ids)
+                ff_tids = [int(t) for t in matcher.compute_ff_tokens()[:rem_budget]]
+                if ff_tids and all(0 <= t < self.natural_vocab_limit for t in ff_tids):
+                    if not matcher.consume_tokens(ff_tids):
+                        raise RuntimeError(
+                            f"llguidance matcher rejected ff_tokens {ff_tids}: {matcher.get_error()}"
+                        )
+                    for ft in ff_tids:
+                        piece = payload_utf8.push_token_bytes(self._raw_token_bytes(ft), final=False)
+                        if piece.strip():
+                            has_non_ws_payload = True
+                        payload_pieces.append(piece)
+                    payload_token_ids.extend(ff_tids)
+                    slot.session_token_ids.extend(ff_tids)
+                    self._forward_tokens(resolved_payload_bank, ff_tids)
+                    continue
+
+            step_idx = len(payload_token_ids)
             p_logits = slot.last_logits.detach().float().clone()
-            self.bitmask_buffer.apply_matcher_mask_inplace(
-                matcher,
-                p_logits,
-                legal_stop_token_ids=(TOK_END_MESSAGE,),
-            )
+            if require_non_ws and not has_non_ws_payload:
+                self.bitmask_buffer.apply_plain_and_stop_seal_inplace(
+                    p_logits,
+                    allow_stop=False,
+                    legal_stop_token_ids=(TOK_END_MESSAGE,),
+                )
+                if step_idx == chosen_branch.max_payload_tokens - 1:
+                    for ws_str in (" ", "\t", "\n", "\r"):
+                        for ws_tid in self.plain_codec.encode_plain(ws_str):
+                            if 0 <= ws_tid < int(p_logits.shape[-1]):
+                                p_logits[ws_tid] = float("-inf")
+            else:
+                self.bitmask_buffer.apply_matcher_mask_inplace(
+                    matcher,
+                    p_logits,
+                    legal_stop_token_ids=(TOK_END_MESSAGE,),
+                )
             if not bool(self.torch.isfinite(p_logits).any().item()):
                 raise RuntimeError("No legal payload tokens remain under grammar_spec")
             p_tid = self._sample_from_logits(p_logits, temperature=temperature, generator=generator)
@@ -1094,7 +1280,10 @@ class LiveInkling2LoopEngine:
                         f"llguidance matcher rejected payload token {p_tid}: {matcher.get_error()}"
                     )
             payload_token_ids.append(p_tid)
-            payload_pieces.append(payload_utf8.push_token_bytes(self._raw_token_bytes(p_tid), final=False))
+            piece = payload_utf8.push_token_bytes(self._raw_token_bytes(p_tid), final=False)
+            if piece.strip():
+                has_non_ws_payload = True
+            payload_pieces.append(piece)
             slot.session_token_ids.append(p_tid)
             self._forward_tokens(resolved_payload_bank, [p_tid])
 

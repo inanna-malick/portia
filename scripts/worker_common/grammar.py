@@ -22,6 +22,13 @@ def build_ll_tokenizer(tokenizer: Any) -> Any:
         return tokenizer.to_ll_tokenizer()
     if isinstance(tokenizer, str):
         return llguidance.LLTokenizer(tokenizer)
+    name_or_path = getattr(tokenizer, "name_or_path", None)
+    if isinstance(name_or_path, str) and name_or_path.strip():
+        from pathlib import Path
+
+        tok_json_path = Path(name_or_path) / "tokenizer.json"
+        if tok_json_path.is_file():
+            return llguidance.LLTokenizer(tok_json_path.read_text(encoding="utf-8"))
     backend = getattr(tokenizer, "backend_tokenizer", None)
     if backend is not None and hasattr(backend, "to_str"):
         return llguidance.LLTokenizer(backend.to_str())
@@ -146,11 +153,23 @@ class GrammarCache:
         tids = [int(t) for t in header_token_ids]
         if not tids and not header_prefix_text:
             return matcher
+        last_err = ""
         if tids:
             trial = matcher.deep_copy()
             if trial.consume_tokens(tids) and not trial.is_error():
                 return trial
+            last_err = str(trial.get_error() or last_err)
         if header_prefix_text:
+            if not tids and self.tokenizer is not None:
+                try:
+                    plain_tids = PlainVocabCodec(self.tokenizer).encode_plain(header_prefix_text)
+                except Exception:
+                    plain_tids = []
+                if plain_tids:
+                    trial = matcher.deep_copy()
+                    if trial.consume_tokens(plain_tids) and not trial.is_error():
+                        return trial
+                    last_err = str(trial.get_error() or last_err)
             ll_tok = self._resolve_ll_tokenizer(ll_tokenizer=ll_tokenizer)
             if hasattr(ll_tok, "tokenize_str"):
                 str_tids = [int(t) for t in ll_tok.tokenize_str(header_prefix_text)]
@@ -158,6 +177,7 @@ class GrammarCache:
                     trial = matcher.deep_copy()
                     if trial.consume_tokens(str_tids) and not trial.is_error():
                         return trial
+                    last_err = str(trial.get_error() or last_err)
             byte_tids: list[int] = []
             if hasattr(ll_tok, "tokenize_bytes"):
                 byte_tids = [int(t) for t in ll_tok.tokenize_bytes(header_prefix_text.encode("utf-8"))]
@@ -165,7 +185,8 @@ class GrammarCache:
                 trial = matcher.deep_copy()
                 if trial.consume_tokens(byte_tids) and not trial.is_error():
                     return trial
-        err = matcher.get_error()
+                last_err = str(trial.get_error() or last_err)
+        err = last_err or str(matcher.get_error() or "")
         raise ValueError(
             f"LLMatcher rejected fast-forward prefix {header_prefix_text!r} (tokens={tids}): {err}"
         )

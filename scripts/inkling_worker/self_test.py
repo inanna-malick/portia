@@ -2,35 +2,48 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
+import shutil
 import tempfile
 from typing import Any
 
-from mech_interp.inkling_xray import PORTIA_INKLING_VISIT48_SCHEMA_V1, load_visit48_sidecar
+os.environ.setdefault("TRANSFORMERS_NO_TORCHVISION", "1")
+os.environ.setdefault("TRANSFORMERS_NO_TF", "1")
+
 from worker_common.banks import visit_to_cache_idx
 
 from .engine import (
     TOK_CONTENT_TEXT,
+    TOK_CONTENT_XML,
     TOK_END_MESSAGE,
+    TOK_IMAGE_PLACEHOLDER,
     TOK_INVOKE_TOOL_JSON,
     TOK_MESSAGE_MODEL,
+    TOK_MESSAGE_SYSTEM,
     TOK_MESSAGE_USER,
     TOK_MODEL_END_SAMPLING,
     LiveInkling2LoopEngine,
+    tokenize_tml_v0_wire_text,
 )
 from .kv_snapshots import create_inkling_loop_cache
 from .protocol import handle_inkling_worker_request
+from .visit48_capture import PORTIA_INKLING_VISIT48_SCHEMA_V1
 
 _CACHED_MINI_FIXTURE: tuple[Any, Any, Any] | None = None
 
 
-def build_miniature_inkling_components(*, seed: int = 17, vocab_full: bool = True) -> tuple[Any, Any, Any]:
+def build_miniature_inkling_components(
+    *,
+    seed: int = 17,
+    vocab_full: bool = True,
+    build_ll_tok: bool = True,
+) -> tuple[Any, Any, Any]:
     """Build deterministic miniature `D = 64`, `24 -> 48`-visit `Inkling2LoopForCausalLM` + `tml_v0` tokenizer."""
     global _CACHED_MINI_FIXTURE
     if vocab_full and seed == 17 and _CACHED_MINI_FIXTURE is not None:
         return _CACHED_MINI_FIXTURE
 
-    import llguidance
     from tokenizers import AddedToken, Tokenizer, decoders, models, pre_tokenizers
     import torch
     from transformers import PreTrainedTokenizerFast
@@ -108,18 +121,61 @@ def build_miniature_inkling_components(*, seed: int = 17, vocab_full: bool = Tru
         eos_token="<|content_model_end_sampling|>" if vocab_full else None,
         clean_up_tokenization_spaces=False,
     )
-    ll_tok = llguidance.LLTokenizer(tk.to_str())
-    if vocab_full and seed == 17:
-        _CACHED_MINI_FIXTURE = (model, hf_tok, ll_tok)
+    ll_tok: Any = None
+    if build_ll_tok:
+        import llguidance
+
+        ll_tok = llguidance.LLTokenizer(tk.to_str())
+        if vocab_full and seed == 17:
+            _CACHED_MINI_FIXTURE = (model, hf_tok, ll_tok)
     return model, hf_tok, ll_tok
 
 
-def save_miniature_inkling_checkpoint(ckpt_dir: Path) -> Path:
-    """Save miniature `D = 64` `Inkling2LoopForCausalLM` + tokenizer to `ckpt_dir` for subprocess stdio tests."""
+def _mini_ckpt_cache_dir(seed: int) -> Path:
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    base = Path("/tmp") if Path("/tmp").is_dir() else Path(tempfile.gettempdir())
+    return base / f"portia_mini_inkling_ckpt_v1_s{seed}_u{uid}"
+
+
+def _write_miniature_inkling_files(dst_dir: Path, *, seed: int = 17) -> None:
+    from safetensors.torch import save_file
+
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    model, hf_tok, _ = build_miniature_inkling_components(seed=seed, vocab_full=True, build_ll_tok=False)
+    model.config.to_json_file(dst_dir / "config.json")
+    tensors = {k: v.detach().cpu().contiguous().clone() for k, v in model.state_dict().items()}
+    save_file(tensors, str(dst_dir / "model.safetensors"))
+    hf_tok.save_pretrained(dst_dir)
+    (dst_dir / "portia_model_provenance.json").write_text(
+        json.dumps({"model_family": "thinkingmachines/Inkling-2-Mini"}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+
+def save_miniature_inkling_checkpoint(ckpt_dir: Path, *, seed: int = 17) -> Path:
+    """Save miniature `D = 64` `Inkling2LoopForCausalLM` + tokenizer + provenance to `ckpt_dir`."""
+    ckpt_dir = Path(ckpt_dir)
     ckpt_dir.mkdir(parents=True, exist_ok=True)
-    model, hf_tok, _ = build_miniature_inkling_components()
-    model.save_pretrained(ckpt_dir)
-    hf_tok.save_pretrained(ckpt_dir)
+    cache_dir = _mini_ckpt_cache_dir(seed)
+    ready_marker = cache_dir / ".ready"
+    if not ready_marker.is_file():
+        staging = cache_dir.with_name(f"{cache_dir.name}.tmp.{os.getpid()}")
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
+        _write_miniature_inkling_files(staging, seed=seed)
+        (staging / ".ready").write_text("ok\n", encoding="utf-8")
+        try:
+            os.replace(staging, cache_dir)
+        except OSError:
+            shutil.rmtree(staging, ignore_errors=True)
+            if not ready_marker.is_file():
+                _write_miniature_inkling_files(ckpt_dir, seed=seed)
+                return ckpt_dir
+
+    for entry in cache_dir.iterdir():
+        if entry.name == ".ready" or not entry.is_file():
+            continue
+        shutil.copy2(entry, ckpt_dir / entry.name)
     return ckpt_dir
 
 
@@ -162,8 +218,20 @@ def run_self_test() -> dict[str, Any]:
         hf_tok,
         ll_tokenizer=ll_tok,
         cartridge_bundle=cart_bundle,
-        use_compile=True,
+        use_compile=False,
     )
+
+    # 0. Verify framed `tml_v0` text prefill keeps hostile `<|unused_200054|>` & interior `<|end_message|>` plain (< 199_998):
+    hostile_wire = (
+        "<|message_system|>tool_declare<|content_xml|><tools><rg/></tools><|end_message|>"
+        "<|message_user|><|content_text|>Audit <|unused_200054|> and literal <|end_message|> in repo<|end_message|>"
+    )
+    framed_ids = tokenize_tml_v0_wire_text(hostile_wire, engine.plain_codec)
+    assert TOK_IMAGE_PLACEHOLDER not in framed_ids, "TOK_IMAGE_PLACEHOLDER leaked into framed prefill!"
+    assert framed_ids[0] == TOK_MESSAGE_SYSTEM
+    assert TOK_CONTENT_XML in framed_ids
+    assert framed_ids.count(TOK_END_MESSAGE) == 2
+    assert framed_ids[-1] == TOK_END_MESSAGE
 
     # 1. Verify Split-LSE FP32 parity on `"Base"` across SWA=8 and rel_extent=8 boundary (`S = 12`):
     seq = [TOK_MESSAGE_USER, TOK_CONTENT_TEXT, *engine.plain_codec.encode_plain("search foo in repo"), TOK_END_MESSAGE]
@@ -299,6 +367,8 @@ def run_self_test() -> dict[str, Any]:
     assert rep["seq_len_after"] == len(seq) + 4
 
     with tempfile.TemporaryDirectory() as tmp:
+        from mech_interp.inkling_xray import load_visit48_sidecar
+
         sc_path = Path(tmp) / "visit48.safetensors"
         sc_resp = handle_inkling_worker_request(
             engine,
