@@ -68,7 +68,15 @@ pub(crate) fn linearize_dom_tree(tree: &ContextTree) -> LinearizedDom {
     tree.collapse_frames(|RoseFrame { label, children }| {
         let mut cur = LinearizedDom::default();
         match label {
-            ContextNode::RootSession | ContextNode::Tombstone(_) => {}
+            ContextNode::RootSession => {}
+            ContextNode::Tombstone(stub) => {
+                if let Some(pre) = stub.pre_node_snapshot {
+                    cur.checkpoints.push((cur.segments.len(), pre));
+                }
+                if let Some(post) = stub.post_node_snapshot {
+                    cur.checkpoints.push((cur.segments.len(), post));
+                }
+            }
             ContextNode::Byte0System { tokens, bank, .. } => {
                 cur.push_segment(bank, bank.default_pen_owner(), tokens.as_slice());
             }
@@ -97,20 +105,37 @@ pub(crate) fn linearize_dom_tree(tree: &ContextTree) -> LinearizedDom {
                     cur.checkpoints.push((cur.segments.len(), post));
                 }
             }
-            ContextNode::FoldedSection { tokens, .. }
-            | ContextNode::PinnedFileExcerpt { tokens, .. } => {
+            ContextNode::FoldedSection {
+                tokens,
+                post_node_snapshot,
+                ..
+            }
+            | ContextNode::PinnedFileExcerpt {
+                tokens,
+                post_node_snapshot,
+                ..
+            } => {
                 cur.push_segment(
                     CartridgeBank::Base,
                     PenOwner::HarnessPen,
                     tokens.as_slice(),
                 );
+                if let Some(post) = post_node_snapshot {
+                    cur.checkpoints.push((cur.segments.len(), post));
+                }
             }
             ContextNode::MutationReceipt(stub) => {
+                if let Some(pre) = stub.pre_node_snapshot {
+                    cur.checkpoints.push((cur.segments.len(), pre));
+                }
                 cur.push_segment(
                     CartridgeBank::Base,
                     PenOwner::HarnessPen,
                     stub.pre_encoded_tokens.as_slice(),
                 );
+                if let Some(post) = stub.post_node_snapshot {
+                    cur.checkpoints.push((cur.segments.len(), post));
+                }
             }
         }
         for child in children {
@@ -181,16 +206,49 @@ pub fn compute_snapshot_replay_plan(
     })
 }
 
-/// Compute a pending tail replay plan when `tree` has un-snapshotted suffix spans after its
-/// deepest retained [`SnapshotId`].
+fn tree_has_unsnapshotted_tail(tree: &ContextTree) -> bool {
+    let Some(last_child) = tree
+        .children
+        .iter()
+        .rev()
+        .find(|child| !matches!(child.label, ContextNode::RootSession))
+    else {
+        return false;
+    };
+    if !last_child.children.is_empty() {
+        return tree_has_unsnapshotted_tail(last_child);
+    }
+    match &last_child.label {
+        ContextNode::TurnRecord(rec) => rec.post_turn_snapshot.is_none(),
+        ContextNode::UserGoal {
+            post_goal_snapshot, ..
+        } => post_goal_snapshot.is_none(),
+        ContextNode::FoldedSection {
+            post_node_snapshot, ..
+        }
+        | ContextNode::PinnedFileExcerpt {
+            post_node_snapshot, ..
+        } => post_node_snapshot.is_none(),
+        ContextNode::MutationReceipt(stub) => stub.post_node_snapshot.is_none(),
+        ContextNode::Tombstone(stub) => stub.post_node_snapshot.is_none(),
+        ContextNode::RootSession | ContextNode::Byte0System { .. } => false,
+    }
+}
+
+/// Compute a pending snapshot rollback + suffix replay plan when `tree` has un-snapshotted
+/// suffix spans or an unacknowledged pure-tail rollback (`force_pure_tail_rollback`).
 #[must_use]
-pub(crate) fn pending_tail_replay_plan(tree: &ContextTree) -> Option<SnapshotReplayPlan> {
+pub(crate) fn pending_snapshot_replay_plan(
+    tree: &ContextTree,
+    force_pure_tail_rollback: bool,
+) -> Option<SnapshotReplayPlan> {
     let lin = linearize_dom_tree(tree);
     let (best_idx, snapshot_id) = lin
         .checkpoints
         .into_iter()
         .max_by_key(|(idx, _)| *idx)?;
-    if best_idx >= lin.segments.len() {
+    let has_suffix = best_idx < lin.segments.len();
+    if !has_suffix && !force_pure_tail_rollback && !tree_has_unsnapshotted_tail(tree) {
         return None;
     }
     let prefix_unchanged_tokens = lin.segments[..best_idx]
@@ -205,13 +263,23 @@ pub(crate) fn pending_tail_replay_plan(tree: &ContextTree) -> Option<SnapshotRep
     })
 }
 
-/// Stamp `post_replay_snapshot` onto the trailing token-bearing node of `tree` once consumed.
+/// Compute a pending tail replay plan when `tree` has un-snapshotted suffix spans or a
+/// pure-tail `Tombstone` after its deepest retained [`SnapshotId`].
+#[must_use]
+#[allow(dead_code)]
+pub(crate) fn pending_tail_replay_plan(tree: &ContextTree) -> Option<SnapshotReplayPlan> {
+    pending_snapshot_replay_plan(tree, false)
+}
+
+/// Stamp `post_replay_snapshot` onto the trailing node of `tree` once consumed so
+/// `take_pending_snapshot_replay` is idempotent across `TurnRecord`, `FoldedSection`,
+/// `PinnedFileExcerpt`, `MutationReceipt`, `Tombstone`, and `UserGoal`.
 pub(crate) fn stamp_tail_post_replay_snapshot(tree: &mut ContextTree, snap: SnapshotId) {
     if let Some(last_child) = tree
         .children
         .iter_mut()
         .rev()
-        .find(|child| !matches!(child.label, ContextNode::Tombstone(_)))
+        .find(|child| !matches!(child.label, ContextNode::RootSession))
     {
         if !last_child.children.is_empty() {
             stamp_tail_post_replay_snapshot(last_child, snap);
@@ -226,12 +294,21 @@ pub(crate) fn stamp_tail_post_replay_snapshot(tree: &mut ContextTree, snap: Snap
             } => {
                 *post_goal_snapshot = Some(snap);
             }
-            ContextNode::RootSession
-            | ContextNode::Byte0System { .. }
-            | ContextNode::FoldedSection { .. }
-            | ContextNode::PinnedFileExcerpt { .. }
-            | ContextNode::MutationReceipt(_)
-            | ContextNode::Tombstone(_) => {}
+            ContextNode::FoldedSection {
+                post_node_snapshot, ..
+            }
+            | ContextNode::PinnedFileExcerpt {
+                post_node_snapshot, ..
+            } => {
+                *post_node_snapshot = Some(snap);
+            }
+            ContextNode::MutationReceipt(stub) => {
+                stub.post_node_snapshot = Some(snap);
+            }
+            ContextNode::Tombstone(stub) => {
+                stub.post_node_snapshot = Some(snap);
+            }
+            ContextNode::RootSession | ContextNode::Byte0System { .. } => {}
         }
     }
 }

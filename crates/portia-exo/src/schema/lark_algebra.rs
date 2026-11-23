@@ -37,7 +37,7 @@ const PCHAR_ANY: &str = concat!(
 /// Path character excluding ASCII whitespace at segment/path boundaries.
 const PCHAR_NONSPACE: &str = concat!(
     r#"[^\x00-\x20"\\\/]"#,
-    r#"|\\(?:["\\bf]"#,
+    r#"|\\(?:["\\b]"#,
     r#"|u(?:000[1-8bcefBCEF]|001[0-9a-fA-F]|002[1-9a-eA-E]|00[3-9a-fA-F][0-9a-fA-F]|0[1-9a-fA-F][0-9a-fA-F][0-9a-fA-F]"#,
     r#"|[1-9a-ce-fA-CE-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]"#,
     r#"|[dD][0-7][0-9a-fA-F][0-9a-fA-F]"#,
@@ -47,7 +47,7 @@ const PCHAR_NONSPACE: &str = concat!(
 /// Path character excluding `.`, `/`, and ASCII whitespace.
 const PCHAR_NO_DOT_NONSPACE: &str = concat!(
     r#"[^\x00-\x20"\\\/.]"#,
-    r#"|\\(?:["\\bf]"#,
+    r#"|\\(?:["\\b]"#,
     r#"|u(?:000[1-8bcefBCEF]|001[0-9a-fA-F]|002[1-9a-dA-D]|00[3-9a-fA-F][0-9a-fA-F]|0[1-9a-fA-F][0-9a-fA-F][0-9a-fA-F]"#,
     r#"|[1-9a-ce-fA-CE-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]"#,
     r#"|[dD][0-7][0-9a-fA-F][0-9a-fA-F]"#,
@@ -254,12 +254,9 @@ pub fn compile_tool_unordered_lark(
                                 terminals,
                             })
                         } else {
-                            let inner = pat
-                                .strip_prefix('^')
-                                .unwrap_or(&pat)
-                                .strip_suffix('$')
-                                .unwrap_or(&pat)
-                                .replace('/', "\\/");
+                            let s = pat.strip_prefix('^').unwrap_or(&pat);
+                            let core = s.strip_suffix('$').unwrap_or(s);
+                            let inner = core.replace('/', "\\/");
                             let id = next_id;
                             next_id += 1;
                             let term_name = format!("CUSTOM_PAT_{id}");

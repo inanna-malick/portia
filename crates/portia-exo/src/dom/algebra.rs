@@ -92,6 +92,7 @@ fn prune_turn_record(
     reason: &str,
     encode_plain: &mut impl FnMut(&str) -> Result<PlainBpeTokens, ModelVisibleToolError>,
 ) -> Result<ContextNode, ModelVisibleToolError> {
+    let pre_node_snapshot = rec.pre_turn_snapshot;
     if let Some(stamp) = rec.mutation_stamp {
         let paths = stamp
             .touched_paths
@@ -109,12 +110,16 @@ fn prune_turn_record(
         Ok(ContextNode::MutationReceipt(MutationReceiptStub {
             stamp,
             pre_encoded_tokens,
+            pre_node_snapshot,
+            post_node_snapshot: None,
         }))
     } else {
         Ok(ContextNode::Tombstone(TombstoneStub {
             from_turn: rec.turn_id,
             to_turn: rec.turn_id,
             reason: reason.to_string(),
+            pre_node_snapshot,
+            post_node_snapshot: None,
         }))
     }
 }
@@ -126,12 +131,26 @@ fn coalesce_tombstones(nodes: Vec<ContextNode>) -> Vec<ContextNode> {
             if let Some(ContextNode::Tombstone(prev_tomb)) = out.last_mut() {
                 prev_tomb.from_turn = TurnId(prev_tomb.from_turn.0.min(next_tomb.from_turn.0));
                 prev_tomb.to_turn = TurnId(prev_tomb.to_turn.0.max(next_tomb.to_turn.0));
+                prev_tomb.post_node_snapshot = None;
                 continue;
             }
         }
         out.push(node);
     }
     out
+}
+
+fn node_pre_snapshot(node: &ContextNode) -> Option<&portia_core::exo::SnapshotId> {
+    match node {
+        ContextNode::TurnRecord(rec) => rec.pre_turn_snapshot.as_ref(),
+        ContextNode::MutationReceipt(stub) => stub.pre_node_snapshot.as_ref(),
+        ContextNode::Tombstone(stub) => stub.pre_node_snapshot.as_ref(),
+        ContextNode::RootSession
+        | ContextNode::Byte0System { .. }
+        | ContextNode::UserGoal { .. }
+        | ContextNode::FoldedSection { .. }
+        | ContextNode::PinnedFileExcerpt { .. } => None,
+    }
 }
 
 fn prune_matching_turns(
@@ -351,6 +370,7 @@ pub fn evaluate_fold_program(
                         markdown_body,
                         wire_text,
                         tokens,
+                        post_node_snapshot: None,
                     });
                 }
 
@@ -377,6 +397,7 @@ pub fn evaluate_fold_program(
                         numbered_excerpt: excerpt.numbered_text,
                         wire_text,
                         tokens,
+                        post_node_snapshot: None,
                     });
                 }
 
@@ -391,7 +412,7 @@ pub fn evaluate_fold_program(
         }
     }
 
-    // Prefix-dependent KV snapshot hygiene (`ADR-08`): invalidate downstream `TurnRecord`
+    // Prefix-dependent KV snapshot hygiene (`ADR-08`): invalidate downstream node
     // snapshots past the first modified DOM entry so subsequent folds never roll back to stale KV.
     let first_diff = before_nodes
         .iter()
@@ -400,17 +421,39 @@ pub fn evaluate_fold_program(
         .unwrap_or_else(|| before_nodes.len().min(working.len()));
 
     for (idx, node) in working.iter_mut().enumerate().skip(first_diff) {
-        if let ContextNode::TurnRecord(rec) = node {
-            let same_pre_boundary = idx == first_diff
-                && matches!(
-                    before_nodes.get(idx),
-                    Some(ContextNode::TurnRecord(prev_rec))
-                        if prev_rec.pre_turn_snapshot == rec.pre_turn_snapshot
-                );
-            if !same_pre_boundary {
-                rec.pre_turn_snapshot = None;
+        let same_pre_boundary = idx == first_diff
+            && node_pre_snapshot(node).is_some()
+            && before_nodes.get(idx).and_then(node_pre_snapshot) == node_pre_snapshot(node);
+        match node {
+            ContextNode::TurnRecord(rec) => {
+                if !same_pre_boundary {
+                    rec.pre_turn_snapshot = None;
+                }
+                rec.post_turn_snapshot = None;
             }
-            rec.post_turn_snapshot = None;
+            ContextNode::MutationReceipt(stub) => {
+                if !same_pre_boundary {
+                    stub.pre_node_snapshot = None;
+                }
+                stub.post_node_snapshot = None;
+            }
+            ContextNode::Tombstone(stub) => {
+                if !same_pre_boundary {
+                    stub.pre_node_snapshot = None;
+                }
+                stub.post_node_snapshot = None;
+            }
+            ContextNode::FoldedSection {
+                post_node_snapshot, ..
+            }
+            | ContextNode::PinnedFileExcerpt {
+                post_node_snapshot, ..
+            } => {
+                *post_node_snapshot = None;
+            }
+            ContextNode::RootSession
+            | ContextNode::Byte0System { .. }
+            | ContextNode::UserGoal { .. } => {}
         }
     }
 

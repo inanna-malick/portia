@@ -50,6 +50,13 @@ impl ObservationWireChunk {
         Self(chunk)
     }
 
+    /// Wrap a pre-sanitized wire envelope (such as `tml_v0` `<|message_tool|>...<|end_message|>`)
+    /// **verbatim** without running ChatML `<tool_response>` JSON normalization.
+    #[must_use]
+    pub fn from_verbatim_envelope(envelope: impl Into<String>) -> Self {
+        Self(LotlNormalizedWireChunk::from_user_prompt_envelope(envelope))
+    }
+
     /// Wrap a JSON `<tool_response>` body in `<|im_start|>user\n<tool_response>\n...` with `<`/`>` escaped.
     #[must_use]
     pub fn from_tool_response_json(mode: Mode, obs_json: &str) -> Self {

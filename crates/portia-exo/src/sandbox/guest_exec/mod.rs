@@ -14,7 +14,7 @@ use super::guest_protocol::{
     GuestEnvelope, GuestExecPort, GuestOp, GuestOpReply, GuestReplyEnvelope,
     GUEST_PROTOCOL_VERSION,
 };
-use super::guest_wire::{read_guest_frame_sync, write_guest_frame_sync};
+use super::guest_wire::{encode_guest_frame, read_guest_frame_sync};
 use crate::error::{HarnessInternalError, ModelVisibleToolError, RelPathError};
 use crate::types::WorkspaceRelPath;
 use std::borrow::Cow;
@@ -95,12 +95,16 @@ pub(super) fn resolve_write_target_in_workspace(
             None => break,
         }
     }
-    if let Ok(canon_probe) = probe.canonicalize() {
-        if !canon_probe.starts_with(ws_canon) {
-            return Err(ModelVisibleToolError::OutsideWorkspaceLease {
+    let canon_probe =
+        probe
+            .canonicalize()
+            .map_err(|_| ModelVisibleToolError::OutsideWorkspaceLease {
                 path: rel.to_string(),
-            });
-        }
+            })?;
+    if !canon_probe.starts_with(ws_canon) {
+        return Err(ModelVisibleToolError::OutsideWorkspaceLease {
+            path: rel.to_string(),
+        });
     }
     if std::fs::symlink_metadata(&joined).is_ok() {
         let canon =
@@ -215,7 +219,7 @@ fn execute_guest_op_internal(
             Err(reply) => reply,
         },
         GuestOp::Rg(req) => match canonical_workspace_root(workspace_root) {
-            Ok(ws_canon) => exec_rg_op(&ws_canon, bins_dir, req),
+            Ok(ws_canon) => exec_rg_op(&ws_canon, bins_dir, seq, registry, req),
             Err(reply) => reply,
         },
         GuestOp::Edit(req) => match canonical_workspace_root(workspace_root) {
@@ -326,10 +330,28 @@ pub fn run_guest_stdio_main() -> ExitCode {
     let mut worker_handles: Vec<std::thread::JoinHandle<()>> = Vec::new();
 
     let send_reply = |w: &Arc<Mutex<BufWriter<std::io::Stdout>>>,
-                      env: &GuestReplyEnvelope|
+                      seq: u64,
+                      reply: GuestOpReply|
      -> Result<(), HarnessInternalError> {
+        let frame = match encode_guest_frame(&GuestReplyEnvelope { seq, reply }) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                let fallback = GuestReplyEnvelope {
+                    seq,
+                    reply: GuestOpReply::OsError {
+                        op: Cow::Borrowed("guest_frame_overflow"),
+                        errno: None,
+                        path: None,
+                        message: err.to_string(),
+                    },
+                };
+                encode_guest_frame(&fallback)?
+            }
+        };
         let mut guard = lock_unpoisoned(w);
-        write_guest_frame_sync(&mut *guard, env)
+        guard.write_all(&frame)?;
+        guard.flush()?;
+        Ok(())
     };
 
     let mut exit_code = ExitCode::SUCCESS;
@@ -362,15 +384,7 @@ pub fn run_guest_stdio_main() -> ExitCode {
                     Some(&fs_write_lock),
                     GuestOp::Handshake { expected_version },
                 );
-                if send_reply(
-                    &writer,
-                    &GuestReplyEnvelope {
-                        seq: envelope.seq,
-                        reply,
-                    },
-                )
-                .is_err()
-                {
+                if send_reply(&writer, envelope.seq, reply).is_err() {
                     exit_code = ExitCode::from(1);
                     break;
                 }
@@ -379,10 +393,8 @@ pub fn run_guest_stdio_main() -> ExitCode {
                 lock_unpoisoned(&registry).cancel_seq(target_seq);
                 if send_reply(
                     &writer,
-                    &GuestReplyEnvelope {
-                        seq: envelope.seq,
-                        reply: GuestOpReply::Cancelled { target_seq },
-                    },
+                    envelope.seq,
+                    GuestOpReply::Cancelled { target_seq },
                 )
                 .is_err()
                 {
@@ -392,13 +404,7 @@ pub fn run_guest_stdio_main() -> ExitCode {
             }
             GuestOp::Shutdown => {
                 lock_unpoisoned(&registry).kill_all();
-                let _ = send_reply(
-                    &writer,
-                    &GuestReplyEnvelope {
-                        seq: envelope.seq,
-                        reply: GuestOpReply::ShuttingDown,
-                    },
-                );
+                let _ = send_reply(&writer, envelope.seq, GuestOpReply::ShuttingDown);
                 break;
             }
             other_op @ (GuestOp::Read(_)
@@ -421,8 +427,26 @@ pub fn run_guest_stdio_main() -> ExitCode {
                         Some(&fs_lock),
                         other_op,
                     );
+                    let frame = match encode_guest_frame(&GuestReplyEnvelope { seq, reply }) {
+                        Ok(bytes) => bytes,
+                        Err(err) => {
+                            let fallback = GuestReplyEnvelope {
+                                seq,
+                                reply: GuestOpReply::OsError {
+                                    op: Cow::Borrowed("guest_frame_overflow"),
+                                    errno: None,
+                                    path: None,
+                                    message: err.to_string(),
+                                },
+                            };
+                            match encode_guest_frame(&fallback) {
+                                Ok(bytes) => bytes,
+                                Err(_) => return,
+                            }
+                        }
+                    };
                     let mut guard = lock_unpoisoned(&out_writer);
-                    let _ = write_guest_frame_sync(&mut *guard, &GuestReplyEnvelope { seq, reply });
+                    let _ = guard.write_all(&frame).and_then(|()| guard.flush());
                 }));
             }
         }

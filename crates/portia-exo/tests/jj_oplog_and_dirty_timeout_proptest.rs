@@ -617,6 +617,23 @@ async fn workspace_lease_enforces_owned_paths_on_edit_and_rolls_back_bash_escape
         tmpl.base_files["src/lib.rs"]
     );
 
+    // 2b. `Bash` creating a non-ASCII filename outside `owned_paths` (`git diff -c core.quotePath=false -z`)
+    // MUST also be caught and rolled back rather than slipping past Git C-escaped quote paths!
+    let forbidden_unicode_bash = exec_bash(
+        &mut sandbox,
+        &BashRequest {
+            cmd: "printf 'pub const X: i32 = 1;\\n' > 'src/unowned_\u{03b1}.rs'".to_string(),
+            timeout_ms: Some(5_000),
+        },
+    )
+    .await
+    .expect("exec_bash unicode io");
+    assert!(matches!(
+        forbidden_unicode_bash,
+        Err(ModelVisibleToolError::OutsideWorkspaceLease { .. })
+    ));
+    assert!(!repo.join("src/unowned_\u{03b1}.rs").exists());
+
     // 3. `Read`, `Rg`, `checkout_workspace`, and `Respond` work cleanly without mutating tracked digest.
     let read_out = exec_read(
         &sandbox,

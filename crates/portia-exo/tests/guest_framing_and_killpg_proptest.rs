@@ -8,8 +8,8 @@ use portia_exo::sandbox::{
     MAX_GUEST_FRAME_BYTES,
 };
 use portia_exo::{
-    EditRequest, LineSpanSpec, ModelVisibleToolError, NonEmptyVec, ReadRequest, SingleFileEdit,
-    WorkspaceRelPath,
+    EditRequest, HarnessInternalError, LineSpanSpec, ModelVisibleToolError, NonEmptyVec,
+    ReadRequest, RgRequest, SingleFileEdit, WorkspaceRelPath,
 };
 use proptest::prelude::*;
 use std::collections::BTreeMap;
@@ -217,6 +217,214 @@ async fn cancel_guard_reaps_sigterm_ignoring_process_group_under_100ms() {
 
     assert!(!late_file.exists(), "reaped process group must never touch `late`");
     client.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn background_grandchild_inheriting_stdio_pipes_reaped_under_500ms_and_streams_spill() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let client = ContainerGuestClient::spawn_local_guest_process(&guest_bin_path(), tmp.path())
+        .await
+        .expect("spawn guest");
+
+    let started = Instant::now();
+    let reply = client
+        .exec_guest_op(GuestOp::RunCommand {
+            program: "/bin/sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                "(sleep 30 >/dev/stdout 2>/dev/stderr) & echo parent_done".to_string(),
+            ],
+            cwd: ".".to_string(),
+            env: BTreeMap::new(),
+            timeout_ms: 5_000,
+            spill_limit_bytes: 32 * 1024,
+        })
+        .await
+        .expect("background grandchild RunCommand");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "background-grandchild RunCommand took {elapsed:?} (>= 500 ms)"
+    );
+    match reply {
+        GuestOpReply::CommandDone(out) => {
+            assert!(!out.timed_out);
+            assert_eq!(out.exit_code, Some(0));
+            assert_eq!(out.stdout, "parent_done\n");
+        }
+        other => panic!("expected CommandDone, got {other:?}"),
+    }
+
+    // Verify streaming `.exo_spill_*` spills > spill_limit_bytes directly to disk with bounded preview.
+    let spill_reply = client
+        .exec_guest_op(GuestOp::RunCommand {
+            program: "/bin/sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                "i=0; while [ $i -lt 2048 ]; do printf 'LINE_%04d_0123456789abcdef_GHIJKLMNOP\\n' \"$i\"; i=$((i+1)); done".to_string(),
+            ],
+            cwd: ".".to_string(),
+            env: BTreeMap::new(),
+            timeout_ms: 10_000,
+            spill_limit_bytes: 1024,
+        })
+        .await
+        .expect("streaming spill RunCommand");
+    match spill_reply {
+        GuestOpReply::CommandDone(out) => {
+            assert_eq!(out.exit_code, Some(0));
+            let spill_rel = out.stdout_spilled_path.expect("expected stdout_spilled_path");
+            let on_disk = std::fs::read_to_string(tmp.path().join(&spill_rel)).expect("read spill");
+            assert_eq!(on_disk.lines().count(), 2048);
+            assert!(on_disk.starts_with("LINE_0000_"));
+            assert!(on_disk.ends_with("LINE_2047_0123456789abcdef_GHIJKLMNOP\n"));
+            assert!(out.stdout.contains("...[truncated "));
+            assert!(out.stdout.len() < 2048);
+        }
+        other => panic!("expected spilled CommandDone, got {other:?}"),
+    }
+
+    client.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oversized_8mib_guest_reply_returns_os_error_rapidly_and_preserves_pipe() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    // Write ~8.5 MiB (`86_000` lines * `104` bytes) so serialized `ReadDone` exceeds `MAX_GUEST_FRAME_BYTES` (8 MiB).
+    let line = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456\n";
+    let line_count = 86_000usize;
+    let huge_body = line.repeat(line_count);
+    assert!(huge_body.len() > MAX_GUEST_FRAME_BYTES);
+    std::fs::write(tmp.path().join("huge.txt"), huge_body.as_bytes()).expect("write huge.txt");
+    std::fs::write(tmp.path().join("small.txt"), b"hello_after_overflow\n").expect("write small.txt");
+
+    let client = ContainerGuestClient::spawn_local_guest_process(&guest_bin_path(), tmp.path())
+        .await
+        .expect("spawn guest");
+
+    // Warm page/process path with a tiny handshake, then time the > 8 MiB reply fallback.
+    let started = Instant::now();
+    let err = client
+        .exec_guest_op(GuestOp::Read(ReadRequest {
+            spans: NonEmptyVec::singleton(LineSpanSpec {
+                path: WorkspaceRelPath::new("huge.txt").expect("rel"),
+                lo: Some(1),
+                hi: Some(line_count),
+            }),
+        }))
+        .await
+        .expect_err("oversized >8 MiB Read reply must return GuestOs overflow error");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(200),
+        "oversized >8 MiB fallback took {elapsed:?} (>= 200 ms)"
+    );
+    match err {
+        HarnessInternalError::GuestOs { op, message, .. } => {
+            assert_eq!(op, "guest_frame_overflow");
+            assert!(message.contains("MAX_GUEST_FRAME_BYTES"));
+        }
+        other => panic!("expected GuestOs(guest_frame_overflow), got {other:?}"),
+    }
+
+    // Subsequent requests on the exact same stdio pipe MUST succeed cleanly!
+    let follow_up = client
+        .exec_guest_op(GuestOp::Read(ReadRequest {
+            spans: NonEmptyVec::singleton(LineSpanSpec {
+                path: WorkspaceRelPath::new("small.txt").expect("rel"),
+                lo: Some(1),
+                hi: Some(5),
+            }),
+        }))
+        .await
+        .expect("subsequent Read on same pipe must succeed");
+    match follow_up {
+        GuestOpReply::ReadDone { excerpts, .. } => {
+            assert_eq!(excerpts.len(), 1);
+            assert!(excerpts[0].numbered_text.contains("hello_after_overflow"));
+        }
+        other => panic!("expected ReadDone after overflow recovery, got {other:?}"),
+    }
+
+    client.shutdown().await.expect("shutdown");
+}
+
+#[test]
+fn dangling_symlinks_rejected_on_write_and_rg_preserves_non_utf8_base64_lines() {
+    let outer = tempfile::tempdir().expect("outer");
+    let ws = outer.path().join("ws");
+    let outside = outer.path().join("outside");
+    std::fs::create_dir_all(&ws).expect("mkdir ws");
+    std::fs::create_dir_all(&outside).expect("mkdir outside");
+
+    // 1. Dangling file symlink and dangling directory symlink escaping workspace must be rejected!
+    std::os::unix::fs::symlink(outside.join("nonexistent_escape.txt"), ws.join("dangling_file.txt"))
+        .expect("symlink file");
+    std::os::unix::fs::symlink(outside.join("nonexistent_subdir"), ws.join("dangling_dir"))
+        .expect("symlink dir");
+
+    for bad_rel in ["dangling_file.txt", "dangling_dir/evil.txt"] {
+        let reply = portia_exo::sandbox::execute_guest_op(
+            &ws,
+            GuestOp::Edit(EditRequest {
+                edits: NonEmptyVec::singleton(SingleFileEdit {
+                    path: WorkspaceRelPath::new(bad_rel).expect("rel"),
+                    old: String::new(),
+                    new: "pwned\n".to_string(),
+                    replace_all: false,
+                }),
+            }),
+        );
+        assert!(
+            matches!(
+                reply,
+                GuestOpReply::ModelError(ModelVisibleToolError::OutsideWorkspaceLease { .. })
+            ),
+            "expected OutsideWorkspaceLease on dangling symlink {bad_rel}, got {reply:?}"
+        );
+    }
+    assert!(!outside.join("nonexistent_escape.txt").exists());
+    assert!(!outside.join("nonexistent_subdir").exists());
+
+    // 2. Non-UTF-8 lines cause `rg --json` to emit `"lines": {"bytes": "<base64>"}` rather than `"text"`.
+    // Ensure `exec_rg_op` decodes base64 and preserves the lossy text instead of blanking lines!
+    let non_utf8_file = ws.join("latin1_notes.txt");
+    std::fs::write(
+        &non_utf8_file,
+        b"ctx_before \x80\nneedle_non_utf8_hit \xff\xfe value=42\nctx_after \xc0\n",
+    )
+    .expect("write non-utf8 file");
+
+    let rg_reply = portia_exo::sandbox::execute_guest_op(
+        &ws,
+        GuestOp::Rg(RgRequest {
+            pat: "(?-u)needle_non_utf8_hit".to_string(),
+            path: WorkspaceRelPath::new("latin1_notes.txt").expect("rel"),
+            max_hits: 10,
+            offset: 0,
+            glob: None,
+            case_insensitive: false,
+            context_lines: 1,
+        }),
+    );
+    match rg_reply {
+        GuestOpReply::RgDone {
+            formatted_matches,
+            match_count,
+            ..
+        } => {
+            assert_eq!(match_count, 1);
+            assert!(
+                formatted_matches.contains("needle_non_utf8_hit") && formatted_matches.contains("value=42"),
+                "non-UTF-8 match line was blanked: {formatted_matches:?}"
+            );
+            assert!(
+                formatted_matches.contains("ctx_before") && formatted_matches.contains("ctx_after"),
+                "non-UTF-8 context lines were blanked: {formatted_matches:?}"
+            );
+        }
+        other => panic!("expected RgDone on non-UTF-8 file, got {other:?}"),
+    }
 }
 
 proptest! {

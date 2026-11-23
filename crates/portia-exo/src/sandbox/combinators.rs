@@ -36,8 +36,11 @@ async fn changed_paths_between_commits<P: GuestExecPort>(
         .exec_guest_op(GuestOp::RunCommand {
             program: "git".to_string(),
             args: vec![
+                "-c".to_string(),
+                "core.quotePath=false".to_string(),
                 "diff".to_string(),
                 "--name-only".to_string(),
+                "-z".to_string(),
                 from_commit.to_string(),
                 to_commit.to_string(),
             ],
@@ -49,19 +52,26 @@ async fn changed_paths_between_commits<P: GuestExecPort>(
         .await?;
 
     match reply {
-        GuestOpReply::CommandDone(out) if out.exit_code == Some(0) => {
+        GuestOpReply::CommandDone(out) if !out.timed_out && out.exit_code == Some(0) => {
             let mut paths = Vec::new();
-            for line in out.stdout.lines() {
-                let trimmed = line.trim();
-                if !trimmed.is_empty() {
-                    if let Ok(rel) = WorkspaceRelPath::new(trimmed) {
-                        paths.push(rel);
-                    }
+            for raw_entry in out.stdout.split('\0') {
+                if !raw_entry.is_empty() {
+                    let rel = WorkspaceRelPath::new(raw_entry)
+                        .map_err(HarnessInternalError::RelPath)?;
+                    paths.push(rel);
                 }
             }
             Ok(paths)
         }
-        GuestOpReply::CommandDone(_) => Ok(Vec::new()),
+        GuestOpReply::CommandDone(out) => Err(HarnessInternalError::JjFailure {
+            op: std::borrow::Cow::Borrowed("git_diff_name_only"),
+            detail: format!(
+                "git diff --name-only -z failed (exit={:?}, timed_out={}): {}",
+                out.exit_code,
+                out.timed_out,
+                out.stderr.trim()
+            ),
+        }),
         GuestOpReply::Handshaken { .. }
         | GuestOpReply::ReadDone { .. }
         | GuestOpReply::RgDone { .. }

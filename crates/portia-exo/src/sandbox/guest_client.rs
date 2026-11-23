@@ -352,11 +352,23 @@ impl ContainerGuestClient {
     }
 
     pub async fn shutdown(&self) -> Result<(), HarnessInternalError> {
-        let _ = self.exec_guest_op(GuestOp::Shutdown).await;
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            self.exec_guest_op(GuestOp::Shutdown),
+        )
+        .await;
         let mut child_guard = self._child.lock().await;
         let _ = tokio::time::timeout(std::time::Duration::from_millis(250), child_guard.wait()).await;
         let _ = child_guard.kill().await;
         Ok(())
+    }
+}
+
+impl Drop for ContainerGuestClient {
+    fn drop(&mut self) {
+        self._reader_task.abort();
+        self._stderr_task.abort();
+        self._cancel_task.abort();
     }
 }
 

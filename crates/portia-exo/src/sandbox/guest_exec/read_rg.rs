@@ -1,18 +1,71 @@
 //! Pure-Rust workspace `Read` (1-based line ranges, directory listings, continuation cursors)
 //! and `Rg` (`ripgrep --json` excluding `.git`/`.jj`/caches) guest handlers (`ADR-09`).
 
+use super::run_cmd::{exec_run_command_op, ActiveRunRegistry};
 use super::{
-    build_augmented_path, format_numbered_slice, os_error_reply, resolve_existing_in_workspace,
-    resolve_tool_binary, split_display_lines,
+    format_numbered_slice, os_error_reply, resolve_existing_in_workspace, split_display_lines,
 };
 use crate::error::ModelVisibleToolError;
 use crate::sandbox::guest_protocol::GuestOpReply;
 use crate::types::{FileSpanExcerpt, ReadContinuation, ReadRequest, RgRequest};
+use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 
 const DEFAULT_READ_WINDOW_LINES: usize = 200;
 const DEFAULT_RG_MAX_HITS: usize = 50;
+const DEFAULT_RG_TIMEOUT_MS: u64 = 30_000;
+
+fn decode_base64_standard(encoded: &str) -> Option<Vec<u8>> {
+    let mut vals = Vec::with_capacity(encoded.len());
+    for b in encoded.bytes() {
+        if b.is_ascii_whitespace() || b == b'=' {
+            continue;
+        }
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        vals.push(v);
+    }
+    let mut out = Vec::with_capacity((vals.len() * 3) / 4);
+    let mut chunks = vals.chunks_exact(4);
+    for c in &mut chunks {
+        out.push((c[0] << 2) | (c[1] >> 4));
+        out.push((c[1] << 4) | (c[2] >> 2));
+        out.push((c[2] << 6) | c[3]);
+    }
+    let rem = chunks.remainder();
+    match rem.len() {
+        0 => {}
+        2 => {
+            out.push((rem[0] << 2) | (rem[1] >> 4));
+        }
+        3 => {
+            out.push((rem[0] << 2) | (rem[1] >> 4));
+            out.push((rem[1] << 4) | (rem[2] >> 2));
+        }
+        _ => return None,
+    }
+    Some(out)
+}
+
+fn extract_rg_arbitrary_text(field: &serde_json::Value) -> Cow<'_, str> {
+    if let Some(s) = field.get("text").and_then(serde_json::Value::as_str) {
+        return Cow::Borrowed(s);
+    }
+    if let Some(b64) = field.get("bytes").and_then(serde_json::Value::as_str) {
+        if let Some(raw) = decode_base64_standard(b64) {
+            return Cow::Owned(String::from_utf8_lossy(&raw).into_owned());
+        }
+    }
+    Cow::Borrowed("")
+}
 
 pub(super) fn exec_read_op(ws_canon: &Path, req: ReadRequest) -> GuestOpReply {
     let mut excerpts = Vec::with_capacity(req.spans.as_slice().len());
@@ -115,67 +168,111 @@ pub(super) fn exec_read_op(ws_canon: &Path, req: ReadRequest) -> GuestOpReply {
     }
 }
 
-pub(super) fn exec_rg_op(ws_canon: &Path, bins_dir: Option<&Path>, req: RgRequest) -> GuestOpReply {
+pub(super) fn exec_rg_op(
+    ws_canon: &Path,
+    bins_dir: Option<&Path>,
+    seq: Option<u64>,
+    registry: Option<&Arc<Mutex<ActiveRunRegistry>>>,
+    req: RgRequest,
+) -> GuestOpReply {
     if let Err(model_err) = resolve_existing_in_workspace(ws_canon, &req.path) {
         return GuestOpReply::ModelError(model_err);
     }
 
-    let rg_bin = resolve_tool_binary("rg", bins_dir);
-    let mut cmd = Command::new(&rg_bin);
-    cmd.current_dir(ws_canon)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .env("PATH", build_augmented_path(bins_dir, None))
-        .args([
-            "--json",
-            "--line-number",
-            "--color=never",
-            "--hidden",
-            "--sort=path",
-            "-g",
-            "!.git/",
-            "-g",
-            "!.jj/",
-            "-g",
-            "!.pytest_cache/",
-            "-g",
-            "!__pycache__/",
-            "-g",
-            "!.mypy_cache/",
-            "-g",
-            "!.ruff_cache/",
-            "-g",
-            "!.exo_*",
-            "-g",
-            "!*.pyc",
-        ]);
+    let mut rg_args: Vec<String> = [
+        "--json",
+        "--line-number",
+        "--color=never",
+        "--hidden",
+        "--sort=path",
+        "-g",
+        "!.git/",
+        "-g",
+        "!.jj/",
+        "-g",
+        "!.pytest_cache/",
+        "-g",
+        "!__pycache__/",
+        "-g",
+        "!.mypy_cache/",
+        "-g",
+        "!.ruff_cache/",
+        "-g",
+        "!.exo_*",
+        "-g",
+        "!*.pyc",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
 
     if req.case_insensitive {
-        cmd.arg("-i");
+        rg_args.push("-i".to_string());
     }
     if req.context_lines > 0 {
-        cmd.arg("-C").arg(req.context_lines.to_string());
+        rg_args.push("-C".to_string());
+        rg_args.push(req.context_lines.to_string());
     }
     if let Some(glob) = &req.glob {
         let trimmed = glob.trim();
         if !trimmed.is_empty() {
-            cmd.arg("-g").arg(trimmed);
+            rg_args.push("-g".to_string());
+            rg_args.push(trimmed.to_string());
         }
     }
-    cmd.arg("-e")
-        .arg(&req.pat)
-        .arg("--")
-        .arg(req.path.as_str());
+    rg_args.push("-e".to_string());
+    rg_args.push(req.pat.clone());
+    rg_args.push("--".to_string());
+    rg_args.push(req.path.as_str().to_string());
 
-    let output = match cmd.output() {
-        Ok(o) => o,
-        Err(err) => return os_error_reply("rg_spawn", Some(rg_bin.display().to_string()), &err),
+    let run_reply = exec_run_command_op(
+        ws_canon,
+        bins_dir,
+        seq,
+        registry,
+        "rg".to_string(),
+        rg_args,
+        ".".to_string(),
+        BTreeMap::new(),
+        DEFAULT_RG_TIMEOUT_MS,
+        0,
+    );
+
+    let exec_out = match run_reply {
+        GuestOpReply::CommandDone(o) => o,
+        GuestOpReply::OsError {
+            errno,
+            path,
+            message,
+            ..
+        } => {
+            return GuestOpReply::OsError {
+                op: Cow::Borrowed("rg_spawn"),
+                errno,
+                path,
+                message,
+            };
+        }
+        other @ (GuestOpReply::Handshaken { .. }
+        | GuestOpReply::ReadDone { .. }
+        | GuestOpReply::RgDone { .. }
+        | GuestOpReply::EditDone { .. }
+        | GuestOpReply::DirModesCaptured { .. }
+        | GuestOpReply::DirModesRestored
+        | GuestOpReply::Cancelled { .. }
+        | GuestOpReply::ShuttingDown
+        | GuestOpReply::ModelError(_)) => return other,
     };
 
-    let code = output.status.code();
+    if exec_out.timed_out {
+        return GuestOpReply::ModelError(ModelVisibleToolError::CommandTimedOut {
+            timeout_ms: DEFAULT_RG_TIMEOUT_MS,
+        });
+    }
+
+    let code = exec_out.exit_code;
     if code != Some(0) && code != Some(1) {
-        let stderr_txt = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stderr_txt = exec_out.stderr.trim().to_string();
         return GuestOpReply::ModelError(ModelVisibleToolError::InvalidRegex {
             pattern: req.pat,
             detail: if stderr_txt.is_empty() {
@@ -191,7 +288,7 @@ pub(super) fn exec_rg_op(ws_canon: &Path, bins_dir: Option<&Path>, req: RgReques
         formatted: String,
     }
 
-    let stdout_txt = String::from_utf8_lossy(&output.stdout);
+    let stdout_txt = exec_out.stdout.as_str();
     let mut pending_ctx: Vec<String> = Vec::new();
     let mut matches: Vec<RgMatchRecord> = Vec::new();
 
@@ -208,12 +305,10 @@ pub(super) fn exec_rg_op(ws_canon: &Path, bins_dir: Option<&Path>, req: RgReques
                 pending_ctx.clear();
             }
             "context" => {
-                let path = data["path"]["text"].as_str().unwrap_or("");
+                let path = extract_rg_arbitrary_text(&data["path"]);
                 let line_no = data["line_number"].as_u64().unwrap_or(0);
-                let line_txt = data["lines"]["text"]
-                    .as_str()
-                    .unwrap_or("")
-                    .trim_end_matches(['\r', '\n']);
+                let line_raw = extract_rg_arbitrary_text(&data["lines"]);
+                let line_txt = line_raw.trim_end_matches(['\r', '\n']);
                 let formatted_ctx = format!("{path}-{line_no}-{line_txt}");
                 if let Some(last) = matches.last_mut() {
                     if pending_ctx.is_empty() {
@@ -225,12 +320,10 @@ pub(super) fn exec_rg_op(ws_canon: &Path, bins_dir: Option<&Path>, req: RgReques
                 pending_ctx.push(formatted_ctx);
             }
             "match" => {
-                let path = data["path"]["text"].as_str().unwrap_or("");
+                let path = extract_rg_arbitrary_text(&data["path"]);
                 let line_no = data["line_number"].as_u64().unwrap_or(0);
-                let line_txt = data["lines"]["text"]
-                    .as_str()
-                    .unwrap_or("")
-                    .trim_end_matches(['\r', '\n']);
+                let line_raw = extract_rg_arbitrary_text(&data["lines"]);
+                let line_txt = line_raw.trim_end_matches(['\r', '\n']);
                 let mut block = String::new();
                 for ctx_line in pending_ctx.drain(..) {
                     block.push_str(&ctx_line);

@@ -281,12 +281,6 @@ impl InklingTmlV0Protocol {
                             .to_string(),
                     ));
                 }
-                if tp.strip_completed_thinking_from_kv && !output.thinking_truncated {
-                    let resolved_orient = bank_resolution.resolve(spec.orient_bank);
-                    output.spans =
-                        Self::strip_completed_thinking_spans(&output.spans, resolved_orient);
-                    output.thinking_stripped_from_kv = true;
-                }
             }
         }
 
@@ -328,7 +322,31 @@ impl InklingTmlV0Protocol {
             }
         }
 
+        // Verify the raw span schedule (including any ThinkingBody / PostThinkingPrefill spans)
+        // BEFORE stripping completed thinking spans so malformed thinking spans cannot escape verification.
         Self::verify_pen_schedule(&output.spans)?;
+        if let Some(tp) = &spec.thinking_phase {
+            for (idx, span) in output.spans.iter().enumerate() {
+                if span.phase == RelayPhase::ThinkingBody
+                    && !bank_matches_resolution(span.consumer_bank, tp.bank, bank_resolution)
+                {
+                    return Err(span_violation(
+                        idx,
+                        format!(
+                            "ThinkingBody bank {:?} incompatible with requested {:?}",
+                            span.consumer_bank, tp.bank
+                        ),
+                    ));
+                }
+            }
+            if tp.strip_completed_thinking_from_kv && !output.thinking_truncated {
+                let resolved_orient = bank_resolution.resolve(spec.orient_bank);
+                output.spans =
+                    Self::strip_completed_thinking_spans(&output.spans, resolved_orient);
+                output.thinking_stripped_from_kv = true;
+                Self::verify_pen_schedule(&output.spans)?;
+            }
+        }
 
         // Cross-check ModeLabel route token and resolved banks against `spec` and `branch`.
         let mut mode_label_tokens = Vec::new();

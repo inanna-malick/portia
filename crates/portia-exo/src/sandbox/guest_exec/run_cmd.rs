@@ -12,17 +12,21 @@ use nix::sys::signal::{killpg, Signal};
 use nix::unistd::Pid;
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
-use std::io::Read;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::io::{BufWriter, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 static SPILL_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+const POST_KILL_PIPE_JOIN_TIMEOUT: Duration = Duration::from_millis(200);
+const MAX_UNSPILLED_IN_MEMORY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_SPILL_FILE_BYTES: usize = 256 * 1024 * 1024;
 
 type DirModeEntryList = Vec<(String, u32)>;
 type DirModeSnapshotTable = BTreeMap<String, DirModeEntryList>;
@@ -73,49 +77,208 @@ impl ActiveRunRegistry {
     }
 }
 
-fn format_or_spill_stream(
-    ws_canon: &Path,
-    stream_label: &str,
-    raw: &[u8],
-    spill_limit_bytes: usize,
-) -> (String, Option<String>) {
-    let full_text = String::from_utf8_lossy(raw);
-    if spill_limit_bytes == 0 || raw.len() <= spill_limit_bytes {
-        return (full_text.into_owned(), None);
+fn trim_incomplete_utf8_suffix(bytes: &[u8]) -> &[u8] {
+    match std::str::from_utf8(bytes) {
+        Ok(_) => bytes,
+        Err(err) if err.error_len().is_none() => &bytes[..err.valid_up_to()],
+        Err(_) => bytes,
     }
-    let id = SPILL_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let rel_name = format!(".exo_spill_{pid}_{id}_{stream_label}.log");
-    let full_path = ws_canon.join(&rel_name);
-    let spilled_path = if std::fs::write(&full_path, raw).is_ok() {
-        Some(rel_name)
-    } else {
-        None
-    };
+}
 
-    let half = (spill_limit_bytes / 2).max(64);
-    let text_bytes = full_text.as_bytes();
-    let mut head_end = half.min(text_bytes.len());
-    while head_end > 0 && !full_text.is_char_boundary(head_end) {
-        head_end -= 1;
+fn trim_incomplete_utf8_prefix(bytes: &[u8]) -> &[u8] {
+    let mut start = 0usize;
+    while start < bytes.len() && start < 3 && (bytes[start] & 0b1100_0000) == 0b1000_0000 {
+        start += 1;
     }
-    let mut tail_start = text_bytes.len().saturating_sub(half);
-    while tail_start < text_bytes.len() && !full_text.is_char_boundary(tail_start) {
-        tail_start += 1;
+    &bytes[start..]
+}
+
+struct StreamingPipeCapture {
+    ws_canon: PathBuf,
+    stream_label: &'static str,
+    spill_limit_bytes: usize,
+    total_bytes: usize,
+    spilled: bool,
+    inline_buf: Vec<u8>,
+    head_buf: Vec<u8>,
+    tail_ring: VecDeque<u8>,
+    spill_writer: Option<BufWriter<std::fs::File>>,
+    spilled_rel_path: Option<String>,
+    disk_written: usize,
+}
+
+impl StreamingPipeCapture {
+    fn new(ws_canon: PathBuf, stream_label: &'static str, spill_limit_bytes: usize) -> Self {
+        Self {
+            ws_canon,
+            stream_label,
+            spill_limit_bytes,
+            total_bytes: 0,
+            spilled: false,
+            inline_buf: Vec::new(),
+            head_buf: Vec::new(),
+            tail_ring: VecDeque::new(),
+            spill_writer: None,
+            spilled_rel_path: None,
+            disk_written: 0,
+        }
     }
-    let omitted = text_bytes
-        .len()
-        .saturating_sub(head_end + (text_bytes.len() - tail_start));
-    let spill_note = match &spilled_path {
-        Some(p) => format!("\n...[truncated {omitted} bytes; full output in {p}]...\n"),
-        None => format!("\n...[truncated {omitted} bytes]...\n"),
-    };
-    let preview = format!(
-        "{}{spill_note}{}",
-        &full_text[..head_end],
-        &full_text[tail_start..]
-    );
-    (preview, spilled_path)
+
+    fn half_window(&self) -> usize {
+        (self.spill_limit_bytes / 2).max(64)
+    }
+
+    fn push_spilled_bytes(&mut self, chunk: &[u8]) {
+        let half = self.half_window();
+        let tail_cap = half + 4;
+        if self.head_buf.len() < half + 4 {
+            let need = (half + 4) - self.head_buf.len();
+            let take = need.min(chunk.len());
+            self.head_buf.extend_from_slice(&chunk[..take]);
+        }
+        if chunk.len() >= tail_cap {
+            self.tail_ring.clear();
+            self.tail_ring
+                .extend(chunk[chunk.len() - tail_cap..].iter().copied());
+        } else {
+            let overflow = (self.tail_ring.len() + chunk.len()).saturating_sub(tail_cap);
+            for _ in 0..overflow {
+                let _ = self.tail_ring.pop_front();
+            }
+            self.tail_ring.extend(chunk.iter().copied());
+        }
+        if let Some(writer) = self.spill_writer.as_mut() {
+            let budget = MAX_SPILL_FILE_BYTES.saturating_sub(self.disk_written);
+            if budget > 0 {
+                let to_write = &chunk[..chunk.len().min(budget)];
+                if writer.write_all(to_write).is_ok() {
+                    self.disk_written += to_write.len();
+                } else {
+                    self.spill_writer = None;
+                    self.spilled_rel_path = None;
+                }
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(chunk.len());
+    }
+
+    fn ingest(&mut self, chunk: &[u8]) {
+        if chunk.is_empty() {
+            return;
+        }
+        if self.spill_limit_bytes == 0 {
+            let room = MAX_UNSPILLED_IN_MEMORY_BYTES.saturating_sub(self.inline_buf.len());
+            if room > 0 {
+                let take = room.min(chunk.len());
+                self.inline_buf.extend_from_slice(&chunk[..take]);
+            }
+            self.total_bytes = self.total_bytes.saturating_add(chunk.len());
+            return;
+        }
+        if !self.spilled {
+            if self.inline_buf.len().saturating_add(chunk.len()) <= self.spill_limit_bytes {
+                self.inline_buf.extend_from_slice(chunk);
+                self.total_bytes = self.inline_buf.len();
+                return;
+            }
+            self.spilled = true;
+            let id = SPILL_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let pid = std::process::id();
+            let rel_name = format!(".exo_spill_{pid}_{id}_{}.log", self.stream_label);
+            let full_path = self.ws_canon.join(&rel_name);
+            if let Ok(file) = std::fs::File::create(&full_path) {
+                self.spill_writer = Some(BufWriter::new(file));
+                self.spilled_rel_path = Some(rel_name);
+            }
+            let prior = std::mem::take(&mut self.inline_buf);
+            self.total_bytes = 0;
+            self.push_spilled_bytes(&prior);
+        }
+        self.push_spilled_bytes(chunk);
+    }
+
+    fn flush_spill(&mut self) {
+        if let Some(writer) = self.spill_writer.as_mut() {
+            if writer.flush().is_err() {
+                self.spilled_rel_path = None;
+            }
+        }
+        self.spill_writer = None;
+    }
+
+    fn finalize(&mut self) -> (String, Option<String>) {
+        self.flush_spill();
+        if !self.spilled {
+            return (
+                String::from_utf8_lossy(&self.inline_buf).into_owned(),
+                None,
+            );
+        }
+        let half = self.half_window();
+        let head_raw = &self.head_buf[..half.min(self.head_buf.len())];
+        let head_slice = if self.total_bytes > head_raw.len() {
+            trim_incomplete_utf8_suffix(head_raw)
+        } else {
+            head_raw
+        };
+
+        let tail_vec: Vec<u8> = self.tail_ring.iter().copied().collect();
+        let tail_raw = if tail_vec.len() > half {
+            &tail_vec[tail_vec.len() - half..]
+        } else {
+            tail_vec.as_slice()
+        };
+        let tail_slice = if self.total_bytes > tail_raw.len() {
+            trim_incomplete_utf8_prefix(tail_raw)
+        } else {
+            tail_raw
+        };
+
+        let head_str = String::from_utf8_lossy(head_slice);
+        let tail_str = String::from_utf8_lossy(tail_slice);
+        let omitted = self
+            .total_bytes
+            .saturating_sub(head_slice.len().saturating_add(tail_slice.len()));
+        let spill_note = match &self.spilled_rel_path {
+            Some(p) => format!("\n...[truncated {omitted} bytes; full output in {p}]...\n"),
+            None => format!("\n...[truncated {omitted} bytes]...\n"),
+        };
+        let preview = format!("{head_str}{spill_note}{tail_str}");
+        (preview, self.spilled_rel_path.take())
+    }
+}
+
+fn spawn_pipe_reader<R: Read + Send + 'static>(
+    pipe: Option<R>,
+    ws_canon: PathBuf,
+    stream_label: &'static str,
+    spill_limit_bytes: usize,
+) -> (Arc<Mutex<StreamingPipeCapture>>, mpsc::Receiver<()>) {
+    let capture = Arc::new(Mutex::new(StreamingPipeCapture::new(
+        ws_canon,
+        stream_label,
+        spill_limit_bytes,
+    )));
+    let capture_thread = Arc::clone(&capture);
+    let (done_tx, done_rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        if let Some(mut reader) = pipe {
+            let mut chunk = [0u8; 8192];
+            loop {
+                match reader.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        lock_unpoisoned(&capture_thread).ingest(&chunk[..n]);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            lock_unpoisoned(&capture_thread).flush_spill();
+        }
+        let _ = done_tx.send(());
+    });
+    (capture, done_rx)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -237,24 +400,23 @@ pub(super) fn exec_run_command_op(
     let child_stdout = child.stdout.take();
     let child_stderr = child.stderr.take();
 
-    let stdout_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut out) = child_stdout {
-            let _ = out.read_to_end(&mut buf);
-        }
-        buf
-    });
-    let stderr_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut err) = child_stderr {
-            let _ = err.read_to_end(&mut buf);
-        }
-        buf
-    });
+    let (stdout_capture, stdout_done_rx) = spawn_pipe_reader(
+        child_stdout,
+        ws_canon.to_path_buf(),
+        "stdout",
+        spill_limit_bytes,
+    );
+    let (stderr_capture, stderr_done_rx) = spawn_pipe_reader(
+        child_stderr,
+        ws_canon.to_path_buf(),
+        "stderr",
+        spill_limit_bytes,
+    );
 
     let notify_waiter = Arc::clone(&notify);
     let waiter_handle = std::thread::spawn(move || {
         let code = child.wait().ok().and_then(|status| status.code());
+        let _ = killpg(Pid::from_raw(pgid), Signal::SIGKILL);
         let mut st = lock_unpoisoned(&notify_waiter.0);
         st.exited = true;
         st.exit_code = code;
@@ -290,10 +452,12 @@ pub(super) fn exec_run_command_op(
                 break;
             }
         }
-        if timed_out || st.cancelled {
-            let _ = killpg(Pid::from_raw(pgid), Signal::SIGKILL);
-        }
+        let _ = killpg(Pid::from_raw(pgid), Signal::SIGKILL);
     }
+
+    let _ = waiter_handle.join();
+    let _ = stdout_done_rx.recv_timeout(POST_KILL_PIPE_JOIN_TIMEOUT);
+    let _ = stderr_done_rx.recv_timeout(POST_KILL_PIPE_JOIN_TIMEOUT);
 
     if let (Some(req_seq), Some(reg)) = (seq, registry) {
         let mut guard = lock_unpoisoned(reg);
@@ -301,16 +465,10 @@ pub(super) fn exec_run_command_op(
         guard.cancelled_seqs.remove(&req_seq);
     }
 
-    let _ = waiter_handle.join();
-    let raw_stdout = stdout_handle.join().unwrap_or_default();
-    let raw_stderr = stderr_handle.join().unwrap_or_default();
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-
     let final_state = *lock_unpoisoned(&notify.0);
-    let (stdout, stdout_spilled_path) =
-        format_or_spill_stream(ws_canon, "stdout", &raw_stdout, spill_limit_bytes);
-    let (stderr, stderr_spilled_path) =
-        format_or_spill_stream(ws_canon, "stderr", &raw_stderr, spill_limit_bytes);
+    let (stdout, stdout_spilled_path) = lock_unpoisoned(&stdout_capture).finalize();
+    let (stderr, stderr_spilled_path) = lock_unpoisoned(&stderr_capture).finalize();
 
     GuestOpReply::CommandDone(ExecOutput {
         exit_code: if timed_out || final_state.cancelled {

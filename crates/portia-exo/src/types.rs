@@ -543,6 +543,29 @@ impl ExoToolOutcome {
             Self::Ok { tool, .. } | Self::ModelError { tool, .. } => *tool,
         }
     }
+
+    /// True when `self` is an `Ok` `Bash` outcome whose command exited with status `0`,
+    /// regardless of whether the command also mutated tracked files (`tracked_tree_mutated`).
+    #[must_use]
+    pub fn bash_command_succeeded(&self) -> bool {
+        match self {
+            Self::Ok {
+                tool: ExoTool::Bash,
+                rendered_wire_body,
+                verification_passed,
+                ..
+            } => *verification_passed || rendered_wire_body.starts_with("exit_code=Some(0)"),
+            Self::Ok { .. } | Self::ModelError { .. } => false,
+        }
+    }
+}
+
+fn neutralize_tml_control_markers(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.contains("<|") {
+        std::borrow::Cow::Owned(text.replace("<|", "<\u{200b}|"))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
 }
 
 impl EpisodeObservation<InklingTmlV0Protocol> for ExoToolOutcome {
@@ -605,16 +628,19 @@ impl EpisodeObservation<InklingTmlV0Protocol> for ExoToolOutcome {
                 tool,
                 rendered_wire_body,
                 ..
-            } => format!(
-                "<|message_tool|>{}<|content_text|>{rendered_wire_body}<|end_message|>",
-                tool.as_str()
-            ),
+            } => {
+                let safe_body = neutralize_tml_control_markers(rendered_wire_body);
+                format!(
+                    "<|message_tool|>{}<|content_text|>{safe_body}<|end_message|>",
+                    tool.as_str()
+                )
+            }
             Self::ModelError { tool: _, error } => {
-                format!("<|message_tool|><|content_tool_error|>{error}<|end_message|>")
+                let err_str = error.to_string();
+                let safe_err = neutralize_tml_control_markers(&err_str);
+                format!("<|message_tool|><|content_tool_error|>{safe_err}<|end_message|>")
             }
         };
-        Ok(ObservationWireChunk::from_normalized(
-            portia_core::LotlNormalizedWireChunk::normalize(&raw, None),
-        ))
+        Ok(ObservationWireChunk::from_verbatim_envelope(raw))
     }
 }

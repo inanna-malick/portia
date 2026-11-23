@@ -36,6 +36,10 @@ pub struct MutationStamp {
 pub struct MutationReceiptStub {
     pub stamp: MutationStamp,
     pub pre_encoded_tokens: FramedWireTokens,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_node_snapshot: Option<SnapshotId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_node_snapshot: Option<SnapshotId>,
 }
 
 /// Tombstone marker left when non-mutating history spans are pruned.
@@ -44,6 +48,10 @@ pub struct TombstoneStub {
     pub from_turn: TurnId,
     pub to_turn: TurnId,
     pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_node_snapshot: Option<SnapshotId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_node_snapshot: Option<SnapshotId>,
 }
 
 /// Completed single-turn action + observation record stored inside [`ContextNode::TurnRecord`] (`ADR-12`).
@@ -87,6 +95,8 @@ pub enum ContextNode {
         markdown_body: String,
         wire_text: String,
         tokens: FramedWireTokens,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        post_node_snapshot: Option<SnapshotId>,
     },
     PinnedFileExcerpt {
         path: WorkspaceRelPath,
@@ -95,6 +105,8 @@ pub enum ContextNode {
         numbered_excerpt: String,
         wire_text: String,
         tokens: FramedWireTokens,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        post_node_snapshot: Option<SnapshotId>,
     },
     MutationReceipt(MutationReceiptStub),
     Tombstone(TombstoneStub),

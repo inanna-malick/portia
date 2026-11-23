@@ -32,7 +32,11 @@ use serde::{Deserialize, Serialize};
 pub struct LotlNormalizedWireChunk(String);
 
 pub(super) fn is_user_prompt_envelope(raw: &str) -> bool {
-    raw.starts_with("<|im_start|>user\n") && !raw.starts_with("<|im_start|>user\n<tool_response>\n")
+    (raw.starts_with("<|im_start|>user\n") && !raw.starts_with("<|im_start|>user\n<tool_response>\n"))
+        || raw.starts_with("<|message_system|>")
+        || raw.starts_with("<|message_user|>")
+        || raw.starts_with("<|message_tool|>")
+        || raw.starts_with("<|message_model|>")
 }
 
 impl<'de> Deserialize<'de> for LotlNormalizedWireChunk {

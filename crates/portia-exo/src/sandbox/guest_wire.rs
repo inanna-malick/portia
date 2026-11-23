@@ -99,6 +99,7 @@ where
 }
 
 /// Write one `4`-byte BE length-prefixed frame synchronously and flush `writer`.
+#[allow(dead_code)]
 pub(crate) fn write_guest_frame_sync<W, T>(
     writer: &mut W,
     msg: &T,

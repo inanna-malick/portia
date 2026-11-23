@@ -64,6 +64,7 @@ pub fn advance(
             state.turns_elapsed = state.turns_elapsed.saturating_add(1);
             state.collapsible_turns = state.collapsible_turns.saturating_add(1);
             state.consecutive_folds = 0;
+            state.pending_kv_rollback = false;
             Ok(state)
         }
         ExoTransitionEvent::EditApplied {
@@ -83,8 +84,10 @@ pub fn advance(
                 WorktreePosture::Clean
             };
             state.turns_elapsed = state.turns_elapsed.saturating_add(1);
+            state.mutation_epoch = state.mutation_epoch.saturating_add(1);
             state.collapsible_turns = state.collapsible_turns.saturating_add(1);
             state.consecutive_folds = 0;
+            state.pending_kv_rollback = false;
             Ok(state)
         }
         ExoTransitionEvent::BashCompleted {
@@ -110,9 +113,13 @@ pub fn advance(
             } else {
                 WorktreePosture::VerifiedDiff
             };
+            if *tracked_tree_mutated_during_cmd {
+                state.mutation_epoch = state.mutation_epoch.saturating_add(1);
+            }
             state.turns_elapsed = state.turns_elapsed.saturating_add(1);
             state.collapsible_turns = state.collapsible_turns.saturating_add(1);
             state.consecutive_folds = 0;
+            state.pending_kv_rollback = false;
             Ok(state)
         }
         ExoTransitionEvent::FoldCompleted {
@@ -127,8 +134,10 @@ pub fn advance(
                 });
             }
             state.turns_elapsed = state.turns_elapsed.saturating_add(1);
+            state.mutation_epoch = state.mutation_epoch.saturating_add(1);
             state.collapsible_turns = *remaining_collapsible_turns;
             state.consecutive_folds = state.consecutive_folds.saturating_add(1);
+            state.pending_kv_rollback = true;
             Ok(state)
         }
         ExoTransitionEvent::CommitSealed {
@@ -155,8 +164,10 @@ pub fn advance(
             };
             state.sealed_checkpoints_available = *sealed_checkpoints_available;
             state.turns_elapsed = state.turns_elapsed.saturating_add(1);
+            state.mutation_epoch = state.mutation_epoch.saturating_add(1);
             state.collapsible_turns = state.collapsible_turns.saturating_add(1);
             state.consecutive_folds = 0;
+            state.pending_kv_rollback = false;
             Ok(state)
         }
         ExoTransitionEvent::RewindRestored {
@@ -186,7 +197,9 @@ pub fn advance(
             state.sealed_checkpoints_available = *sealed_checkpoints_available;
             state.collapsible_turns = *remaining_collapsible_turns;
             state.turns_elapsed = state.turns_elapsed.saturating_add(1);
+            state.mutation_epoch = state.mutation_epoch.saturating_add(1);
             state.consecutive_folds = 0;
+            state.pending_kv_rollback = true;
             Ok(state)
         }
         ExoTransitionEvent::RespondSubmitted => {
@@ -200,6 +213,7 @@ pub fn advance(
             }
             state.turns_elapsed = state.turns_elapsed.saturating_add(1);
             state.consecutive_folds = 0;
+            state.pending_kv_rollback = false;
             Ok(state)
         }
         ExoTransitionEvent::ModelVisibleError { tool } => {
@@ -208,6 +222,7 @@ pub fn advance(
             if *tool != ExoTool::Fold {
                 state.consecutive_folds = 0;
             }
+            state.pending_kv_rollback = false;
             // Clean-posture preservation: `Clean` (and `ReadOnly`) never transitions to `Dirty*` on error.
             if state.access_mode == SessionAccessMode::ReadWrite
                 && state.posture != WorktreePosture::Clean

@@ -295,12 +295,16 @@ fn reconstruct_span_reply_from_wire(
         format!("{}{}", selected_branch.header_prefix_text, raw_payload_text)
     };
 
+    let thinking_truncated = req
+        .thinking_phase
+        .as_ref()
+        .is_some_and(|tp| tp.strip_completed_thinking_from_kv && has_thinking_spans);
     let thinking_stripped_from_kv = req.thinking_phase.is_some() && !has_thinking_spans;
     Ok(InklingSpanTurnOutput {
         selected_branch_id: selected_branch.branch_id.clone(),
         thinking_token_ids,
         thinking_text,
-        thinking_truncated: false,
+        thinking_truncated,
         thinking_stripped_from_kv,
         header_token_ids: mode_label_tokens,
         payload_token_ids,
@@ -873,5 +877,127 @@ where
                 return Ok((env_state, *receipt));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use portia_core::exo::{
+        ThinkingSpanSpec, TmlReasoningEffort, TOK_CONTENT_THINKING, TOK_MESSAGE_MODEL,
+    };
+    use portia_core::{PenOwner, RoleStance};
+
+    #[test]
+    fn reconstruct_span_reply_preserves_truncated_thinking_under_strip_policy() {
+        let req = GenerateSpanDemand {
+            orient_bank: CartridgeBank::OrientTrunk,
+            thinking_phase: Some(ThinkingSpanSpec {
+                bank: CartridgeBank::RoleStance(RoleStance::Implementer),
+                effort: TmlReasoningEffort::HIGH,
+                max_tokens: 32,
+                strip_completed_thinking_from_kv: true,
+            }),
+            routed_branches: vec![RoutedSpanBranch {
+                branch_id: "content_text".to_string(),
+                route: TmlRouteTag::ContentText,
+                header_prefix_text: String::new(),
+                header_token_ids: Vec::new(),
+                payload_bank: CartridgeBank::Base,
+                grammar_spec: GrammarCartridgeSpec::Unconstrained,
+                max_payload_tokens: 64,
+            }],
+            temperature: None,
+            seed: None,
+            save_pre_turn_snapshot: None,
+            save_post_turn_snapshot: None,
+            capture_sites: Vec::new(),
+            capture_residual: false,
+        };
+
+        let mk_span = |idx: usize,
+                       phase: RelayPhase,
+                       pen: PenOwner,
+                       prod: Option<CartridgeBank>,
+                       cons: CartridgeBank,
+                       text: &str,
+                       tids: Vec<u32>| EpisodeWireSpan {
+            kind: EpisodeSpanKind::AssistantRelaySpan {
+                turn_index: 0,
+                span_index: idx,
+                phase,
+            },
+            pen,
+            requested_bank: cons,
+            resolved_bank: cons,
+            producer_bank: prod,
+            inferred_mode: None,
+            text: text.to_string(),
+            token_ids: tids,
+            captured_layers: BTreeMap::new(),
+            captured_sites: BTreeMap::new(),
+        };
+
+        let role_bank = CartridgeBank::RoleStance(RoleStance::Implementer);
+        let turn_spans = vec![
+            mk_span(
+                0,
+                RelayPhase::TurnOpenPrefill,
+                PenOwner::HarnessPen,
+                None,
+                role_bank,
+                "<|message_model|><|content_thinking|>",
+                vec![TOK_MESSAGE_MODEL, TOK_CONTENT_THINKING],
+            ),
+            mk_span(
+                1,
+                RelayPhase::ThinkingBody,
+                PenOwner::PayloadPen,
+                Some(role_bank),
+                role_bank,
+                "truncated cot",
+                vec![101, 102],
+            ),
+            mk_span(
+                2,
+                RelayPhase::PostThinkingPrefill,
+                PenOwner::HarnessPen,
+                None,
+                CartridgeBank::OrientTrunk,
+                "<|end_message|><|message_model|>",
+                vec![TOK_END_MESSAGE, TOK_MESSAGE_MODEL],
+            ),
+            mk_span(
+                3,
+                RelayPhase::ModeLabel,
+                PenOwner::RouterPen,
+                Some(CartridgeBank::OrientTrunk),
+                CartridgeBank::OrientTrunk,
+                "<|content_text|>",
+                vec![TOK_CONTENT_TEXT],
+            ),
+            mk_span(
+                4,
+                RelayPhase::PayloadBody,
+                PenOwner::PayloadPen,
+                Some(CartridgeBank::Base),
+                CartridgeBank::Base,
+                "done<|end_message|>",
+                vec![201, TOK_END_MESSAGE],
+            ),
+            mk_span(
+                5,
+                RelayPhase::TurnComplete,
+                PenOwner::HarnessPen,
+                None,
+                CartridgeBank::Base,
+                "<|model_end_sampling|>",
+                vec![TOK_MODEL_END_SAMPLING],
+            ),
+        ];
+
+        let reply = reconstruct_span_reply_from_wire(&req, &turn_spans).expect("reconstruct");
+        assert!(reply.thinking_truncated);
+        assert!(!reply.thinking_stripped_from_kv);
     }
 }

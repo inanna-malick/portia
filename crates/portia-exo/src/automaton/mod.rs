@@ -7,7 +7,7 @@ pub mod tml_v0_wire;
 pub use coalgebra::{advance, legal_tools};
 pub use tml_v0_wire::{build_routed_span_branches, parse_tool_invoke_json};
 
-use crate::dom::snapshot_cursor::{pending_tail_replay_plan, stamp_tail_post_replay_snapshot};
+use crate::dom::snapshot_cursor::{pending_snapshot_replay_plan, stamp_tail_post_replay_snapshot};
 use crate::dom::ContextTree;
 use crate::error::ModelVisibleToolError;
 use crate::types::{ExoTool, ExoToolOutcome};
@@ -58,9 +58,15 @@ pub struct ExoEpistemicState {
     pub role_stance: RoleStance,
     pub workspace_observed: bool,
     pub turns_elapsed: u32,
+    #[serde(default)]
+    pub mutation_epoch: u64,
     pub sealed_checkpoints_available: u32,
     pub collapsible_turns: u32,
     pub consecutive_folds: u32,
+    #[serde(default)]
+    pub pending_kv_rollback: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_snapshot_replay: Option<ReplayFromSnapshotDemand>,
 }
 
 impl Default for ExoEpistemicState {
@@ -71,9 +77,12 @@ impl Default for ExoEpistemicState {
             role_stance: RoleStance::Implementer,
             workspace_observed: false,
             turns_elapsed: 0,
+            mutation_epoch: 0,
             sealed_checkpoints_available: 0,
             collapsible_turns: 0,
             consecutive_folds: 0,
+            pending_kv_rollback: false,
+            pending_snapshot_replay: None,
         }
     }
 }
@@ -125,7 +134,7 @@ impl CoalgebraDomainEnv<InklingTmlV0Protocol> for ExoEpisodeState {
     type Observation = ExoToolOutcome;
 
     fn state_version(&self) -> u64 {
-        u64::from(self.epistemic.turns_elapsed)
+        self.epistemic.mutation_epoch
     }
 
     fn open_turn_spec(&self, turn_index: usize) -> Result<InklingTurnSpec, BoxedEnvError> {
@@ -186,10 +195,14 @@ impl CoalgebraDomainEnv<InklingTmlV0Protocol> for ExoEpisodeState {
         {
             return None;
         }
-        let plan = pending_tail_replay_plan(&self.context_tree)?;
-        if plan.suffix_spans.is_empty() {
-            return None;
+        let force_rollback = std::mem::take(&mut self.epistemic.pending_kv_rollback);
+        if let Some(explicit) = self.epistemic.pending_snapshot_replay.take() {
+            if let Some(ref post_snap) = explicit.save_post_replay_snapshot {
+                stamp_tail_post_replay_snapshot(&mut self.context_tree, post_snap.clone());
+            }
+            return Some(explicit);
         }
+        let plan = pending_snapshot_replay_plan(&self.context_tree, force_rollback)?;
         let post_snap = SnapshotId::new(format!(
             "post_replay_t{}",
             self.epistemic.turns_elapsed

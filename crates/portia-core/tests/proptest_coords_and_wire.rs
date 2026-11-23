@@ -650,6 +650,32 @@ proptest! {
         with_img_tok[1].token_ids.push(TOK_IMAGE_PLACEHOLDER);
         prop_assert!(verify_protocol_pen_schedule::<InklingTmlV0Protocol>(&with_img_tok).is_err());
 
+        // Even when `strip_completed_thinking_from_kv == true` (`!retain_thinking`),
+        // `finalize_span_output` MUST reject malformed `ThinkingBody` spans BEFORE stripping!
+        let bad_thinking_reply = InklingSpanTurnOutput {
+            selected_branch_id: selected_branch_id.clone(),
+            thinking_token_ids: cot_tokens.clone(),
+            thinking_text: "inspecting repository".to_string(),
+            thinking_truncated: false,
+            thinking_stripped_from_kv: false,
+            header_token_ids: mode_label_tids.clone(),
+            payload_token_ids: body_tokens.clone(),
+            payload_text: payload_text.clone(),
+            close_token_ids: vec![TOK_END_MESSAGE, TOK_MODEL_END_SAMPLING],
+            seq_len_after: 42,
+            spans: with_img_tok,
+            captured_sites: BTreeMap::new(),
+        };
+        prop_assert!(
+            InklingTmlV0Protocol::finalize_span_output(
+                &BankResolutionPolicy::AllRequestedMounted,
+                &spec,
+                bad_thinking_reply,
+            )
+            .is_err(),
+            "finalize_span_output must reject malformed ThinkingBody before stripping"
+        );
+
         let reply = InklingSpanTurnOutput {
             selected_branch_id,
             thinking_token_ids: cot_tokens,

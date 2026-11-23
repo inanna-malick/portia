@@ -530,13 +530,58 @@ fn negative_rejection_covers_duplicates_missing_unknown_surrogates_and_noop_edit
             r#"{"name":"rg","args":{"pat":"\udc00"}}"#.into(),
             r#"{"name":"rg","args":{"pat":"\ud800\u0041"}}"#.into(),
             r#"{"name":"rg","args":{"pat":"\u0000"}}"#.into(),
-            // Traversal / absolute path in `REL_PATH_STR`
+            // Traversal / absolute path / form-feed `\f` whitespace in `REL_PATH_STR`
             r#"{"name":"rg","args":{"pat":"x","path":"../etc/passwd"}}"#.into(),
             r#"{"name":"rg","args":{"pat":"x","path":"/etc/passwd"}}"#.into(),
+            r#"{"name":"rg","args":{"pat":"x","path":"\fa.py"}}"#.into(),
+            r#"{"name":"rg","args":{"pat":"x","path":"a.py\f"}}"#.into(),
         ],
         max_step_micros_budget: 100_000,
     };
     rg_verifier.verify_batch_suite(&rg_suite).unwrap();
+
+    // Custom regex patterns with `^`-only (no `$`) and `$`-only (no `^`) strip anchors cleanly.
+    for pat in ["^[a-z]+", "[a-z]+$", "^[a-z]+$"] {
+        let custom_def = portia_exo::schema::ToolSchemaDef {
+            tool: ExoTool::Respond,
+            description: "custom pattern test",
+            args_schema: portia_exo::schema::SchemaNode::new(
+                portia_exo::schema::JsonSchemaFrame::Object {
+                    description: None,
+                    properties: vec![portia_exo::schema::ObjectProperty {
+                        name: "slug".into(),
+                        description: None,
+                        required: true,
+                        schema: portia_exo::schema::SchemaNode::new(
+                            portia_exo::schema::JsonSchemaFrame::String {
+                                description: None,
+                                min_length: None,
+                                max_length: None,
+                                pattern: Some(pat.to_string()),
+                                enum_values: None,
+                            },
+                        ),
+                    }],
+                    min_properties: 1,
+                    additional_properties: false,
+                },
+            ),
+        };
+        let custom_lark = compile_tool_unordered_lark(&custom_def).unwrap().lark_source;
+        let v = GrammarVerifier::new(tok.clone(), GrammarUnderTest::Lark(custom_lark)).unwrap();
+        assert!(
+            v.verify_string_greedy(r#"{"name":"respond","args":{"slug":"alpha"}}"#)
+                .unwrap()
+                .is_accepted(),
+            "pattern {pat:?} should accept `alpha`"
+        );
+        assert!(
+            !v.verify_string_greedy(r#"{"name":"respond","args":{"slug":"123"}}"#)
+                .unwrap()
+                .is_accepted(),
+            "pattern {pat:?} should reject `123`"
+        );
+    }
 
     // Read & Edit XOR batch violations at GrammarVerifier AND parse_tool_invoke_json
     let read_lark = compile_tool_unordered_lark(&wave1_tool_schema(ExoTool::Read))
