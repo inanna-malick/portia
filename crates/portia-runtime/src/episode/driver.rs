@@ -64,7 +64,7 @@ pub fn drive_episode_sync<P, EnvState, W>(
 ) -> Result<(EnvState, SessionSummaryReceipt, Vec<EpisodeWireSpan>)>
 where
     P: WireProtocol,
-    EnvState: EpisodeEnvCoalgebra<P>,
+    EnvState: EpisodeEnvCoalgebra<P> + Clone,
     W: WorkerTransport + ?Sized,
 {
     todo!("@scaffold: Station 1")
@@ -82,7 +82,7 @@ pub async fn drive_episode_async<P, Obs, EnvState, W, ExecFut, AskFut>(
 where
     P: WireProtocol,
     Obs: EpisodeObservation<P>,
-    EnvState: EpisodeEnvCoalgebra<P, Observation = Obs>,
+    EnvState: EpisodeEnvCoalgebra<P, Observation = Obs> + Clone,
     W: WorkerTransport + Send + ?Sized,
     ExecFut: Future<Output = std::result::Result<(EnvState, Obs), RuntimeError>>,
     AskFut: Future<Output = std::result::Result<SessionInterruptReply, RuntimeError>>,
@@ -90,10 +90,13 @@ where
     todo!("@scaffold: Station 1")
 }
 
-/// Deterministically verify a recorded [`EpisodeWireSpan`] trace offline without spawning a GPU worker.
+/// Deterministically step a live domain environment against a recorded [`EpisodeWireSpan`] trace
+/// offline with `0` GPU worker calls, verifying span-by-span bank/pen/wire parity (`Option A`).
 pub fn drive_episode_replay<P, Obs, EnvState>(
     _initial: EpisodeStep<P, Obs, EnvState>,
     _recorded_spans: &[EpisodeWireSpan],
+    _exec_fn: impl FnMut(EnvState, &ExecActionDemand<P>) -> Result<(EnvState, Obs)>,
+    _ask_handler: impl FnMut(&AskWidgetKind, &str) -> Result<SessionInterruptReply>,
 ) -> std::result::Result<(EnvState, SessionSummaryReceipt), RuntimeError>
 where
     P: WireProtocol,
