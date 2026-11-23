@@ -1814,6 +1814,39 @@ def main() -> None:
         print(json.dumps(rows, indent=2, ensure_ascii=False))
         return
 
+    if len(sys.argv) >= 2 and sys.argv[1] == "visit48-xray":
+        from mech_interp.inkling_xray import load_visit48_sidecar, render_visit48_four_card_suite
+
+        vx = argparse.ArgumentParser(
+            prog="portia_mech_interp_workbench.py visit48-xray",
+            description="Render the 4-card (48 Visits x Token) Inkling2Loop .png X-ray suite from a portia-inkling-visit48-v1 .safetensors sidecar",
+        )
+        vx.add_argument("--sidecar", required=True, help="Path to portia-inkling-visit48-v1 .safetensors sidecar")
+        vx.add_argument("--sibling-fail-sidecar", default="", help="Optional sibling FAIL .safetensors sidecar for MoE Jaccard comparison")
+        vx.add_argument("--out-dir", required=True, help="Output directory for the 4 .png X-ray cards")
+        vx_args = vx.parse_args(sys.argv[2:])
+        bundle = load_visit48_sidecar(Path(vx_args.sidecar))
+        sib = load_visit48_sidecar(Path(vx_args.sibling_fail_sidecar)) if vx_args.sibling_fail_sidecar else None
+        plates = render_visit48_four_card_suite(bundle, Path(vx_args.out_dir), sibling_fail_bundle=sib)
+        print(
+            json.dumps(
+                {
+                    "schema_version": bundle.schema_version,
+                    "model_id": bundle.model_id,
+                    "num_tokens": len(bundle.token_ids),
+                    "num_visit_steps": len(bundle.visit_steps),
+                    "cards": [
+                        str(plates.card1_patchscopes_dla_png),
+                        str(plates.card2_loop_drift_gate_png),
+                        str(plates.card3_moe_jaccard_atp_png),
+                        str(plates.card4_block_attnres_sink_png),
+                    ],
+                },
+                indent=2,
+            )
+        )
+        return
+
     if len(sys.argv) >= 2 and sys.argv[1] == "branch-xray":
         from mech_interp.branch_tree_xray import run_branch_xray_cli
 

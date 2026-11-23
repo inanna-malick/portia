@@ -4,6 +4,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+MAX_WIRE_LAYER_INDEX: int = 1024
+MAX_WIRE_VISIT_INDEX: int = 64
 INKLING_2_MINI_TOTAL_VISITS: int = 48
 INKLING_2_MINI_GLOBAL_VISITS: tuple[int, ...] = (5, 11, 17, 23, 29, 35, 41, 47)
 
@@ -72,19 +74,31 @@ def canonical_manifest_bank(name: str) -> str:
 def normalize_bank_key(bank: Any) -> str:
     """Normalize canonical colon strings or legacy externally-tagged enum objects into `CartridgeBank::wire_key`."""
     if isinstance(bank, dict):
-        for prefix in ("ModePayload", "ModePlan"):
-            if prefix in bank:
-                raw_mode = str(bank[prefix])
+        for key_name, prefix in (
+            ("ModePayload", "ModePayload"),
+            ("mode_payload", "ModePayload"),
+            ("ModePlan", "ModePlan"),
+            ("mode_plan", "ModePlan"),
+        ):
+            if key_name in bank:
+                raw_mode = str(bank[key_name])
                 return _canonicalize_mode_token(raw_mode, prefix) or f"{prefix}:{raw_mode.strip().capitalize()}"
-        for prefix in ("ExoPayload", "ExoPlan"):
-            if prefix in bank:
-                raw_ch = str(bank[prefix])
+        for key_name, prefix in (
+            ("ExoPayload", "ExoPayload"),
+            ("exo_payload", "ExoPayload"),
+            ("ExoPlan", "ExoPlan"),
+            ("exo_plan", "ExoPlan"),
+        ):
+            if key_name in bank:
+                raw_ch = str(bank[key_name])
                 return _canonicalize_exo_channel(raw_ch, prefix) or f"{prefix}:{raw_ch.strip().lower()}"
-        if "RoleStance" in bank:
-            raw_role = str(bank["RoleStance"]).strip()
-            return _ROLE_BANKS.get(raw_role.lower(), f"Role:{raw_role}")
-        if "PrefillSegment" in bank:
-            return _PREFILL_BANKS.get(seg := str(bank["PrefillSegment"]).strip(), f"Prefill:{seg}")
+        for key_name in ("RoleStance", "role_stance"):
+            if key_name in bank:
+                raw_role = str(bank[key_name]).strip()
+                return _ROLE_BANKS.get(raw_role.lower(), f"Role:{raw_role}")
+        for key_name in ("PrefillSegment", "prefill_segment"):
+            if key_name in bank:
+                return _PREFILL_BANKS.get(seg := str(bank[key_name]).strip(), f"Prefill:{seg}")
     s = str(bank).strip()
     if s in _SIMPLE_BANKS:
         return _SIMPLE_BANKS[s]
@@ -117,27 +131,153 @@ class LoopSiteKey:
     layer: int
     visit: int = 0
 
+    def __post_init__(self) -> None:
+        if isinstance(self.layer, bool) or not isinstance(self.layer, int) or not 0 <= self.layer < MAX_WIRE_LAYER_INDEX:
+            raise ValueError(f"Invalid layer index {self.layer!r}")
+        if isinstance(self.visit, bool) or not isinstance(self.visit, int) or not 0 <= self.visit < MAX_WIRE_VISIT_INDEX:
+            raise ValueError(f"Invalid visit index {self.visit!r}")
+
     def to_canonical_wire_key(self) -> str:
         if self.visit == 0:
             return str(self.layer)
         return f"{self.layer}@{self.visit}"
 
 
-def parse_canonical_site_key(raw_key: str) -> LoopSiteKey:
+@dataclass(frozen=True, slots=True)
+class RecurrentLoopTopology:
+    """Prelude + middle-loop + coda transformer visit topology (`ADR-03`, `ADR-10`)."""
+
+    prelude_layers: int = 6
+    loop_layers: int = 12
+    loop_passes: int = 3
+    coda_layers: int = 6
+
+    @classmethod
+    def from_text_config(cls, text_cfg: Any) -> RecurrentLoopTopology:
+        n_layers = int(getattr(text_cfg, "num_hidden_layers", 24))
+        loop_start = int(getattr(text_cfg, "loop_layer_index_start", 6))
+        loop_end = int(getattr(text_cfg, "loop_layer_index_end", 18))
+        loop_passes = int(getattr(text_cfg, "loop_num_passes", 3))
+        return cls(
+            prelude_layers=loop_start,
+            loop_layers=loop_end - loop_start,
+            loop_passes=loop_passes,
+            coda_layers=n_layers - loop_end,
+        )
+
+    @property
+    def total_physical_layers(self) -> int:
+        return self.prelude_layers + self.loop_layers + self.coda_layers
+
+    @property
+    def total_visit_steps(self) -> int:
+        return self.prelude_layers + (self.loop_layers * self.loop_passes) + self.coda_layers
+
+
+INKLING_2_MINI_3PASS = RecurrentLoopTopology(6, 12, 3, 6)
+
+
+def _parse_canonical_decimal(raw_part: str, whole_key: str) -> int:
+    if not raw_part or not raw_part.isascii() or not raw_part.isdigit():
+        raise ValueError(f"Non-canonical coordinate key {whole_key!r}")
+    if len(raw_part) > 1 and raw_part.startswith("0"):
+        raise ValueError(f"Non-canonical leading-zero coordinate key {whole_key!r}")
+    return int(raw_part)
+
+
+def parse_canonical_site_key(
+    raw_key: str,
+    topology: RecurrentLoopTopology | None = None,
+) -> LoopSiteKey:
     """Parse `"22"` -> `(22, 0)` or `"17@2"` -> `(17, 2)`, rejecting `"17@0"` fail-closed (`ADR-03`)."""
-    raise NotImplementedError("@scaffold: Station 4")
+    if not isinstance(raw_key, str) or not raw_key:
+        raise ValueError(f"Empty or non-string coordinate key {raw_key!r}")
+    if "@" in raw_key:
+        layer_str, visit_str = raw_key.split("@", 1)
+        if "@" in visit_str:
+            raise ValueError(f"Multiple '@' separators in coordinate key {raw_key!r}")
+        layer_idx = _parse_canonical_decimal(layer_str, raw_key)
+        visit_idx = _parse_canonical_decimal(visit_str, raw_key)
+        if layer_idx >= MAX_WIRE_LAYER_INDEX:
+            raise ValueError(f"Layer index {layer_idx} out of range (< {MAX_WIRE_LAYER_INDEX})")
+        if visit_idx == 0:
+            raise ValueError(f"Redundant @0 visit suffix in {raw_key!r}; serialize visit 0 as {layer_idx!r}")
+        if visit_idx >= MAX_WIRE_VISIT_INDEX:
+            raise ValueError(f"Visit index {visit_idx} out of range (< {MAX_WIRE_VISIT_INDEX})")
+        site = LoopSiteKey(layer=layer_idx, visit=visit_idx)
+    else:
+        layer_idx = _parse_canonical_decimal(raw_key, raw_key)
+        if layer_idx >= MAX_WIRE_LAYER_INDEX:
+            raise ValueError(f"Layer index {layer_idx} out of range (< {MAX_WIRE_LAYER_INDEX})")
+        site = LoopSiteKey(layer=layer_idx, visit=0)
+    if topology is not None:
+        coord_to_visit_step(site, topology)
+    return site
 
 
-def coord_to_visit_step(coord: LoopSiteKey) -> int:
+def coord_to_visit_step(
+    coord: LoopSiteKey | str,
+    topology: RecurrentLoopTopology = INKLING_2_MINI_3PASS,
+) -> int:
     """Map `LoopSiteKey(layer, visit)` onto `0..47` under `INKLING_2_MINI_3PASS` (`ADR-03`)."""
-    raise NotImplementedError("@scaffold: Station 4")
+    site = parse_canonical_site_key(coord) if isinstance(coord, str) else coord
+    l, v = site.layer, site.visit
+    loop_end = topology.prelude_layers + topology.loop_layers
+    total_layers = loop_end + topology.coda_layers
+    if not 0 <= l < total_layers:
+        raise ValueError(f"Coordinate {site} layer out of topology range 0..{total_layers}")
+    if l < topology.prelude_layers:
+        if v != 0:
+            raise ValueError(f"Prelude layer {l} only visits once (visit=0), got visit={v}")
+        return l
+    if l < loop_end:
+        if not 0 <= v < topology.loop_passes:
+            raise ValueError(f"Loop layer {l} visit={v} out of range 0..{topology.loop_passes}")
+        return topology.prelude_layers + (v * topology.loop_layers) + (l - topology.prelude_layers)
+    if v != 0:
+        raise ValueError(f"Coda layer {l} only visits once (visit=0), got visit={v}")
+    return topology.prelude_layers + (topology.loop_layers * topology.loop_passes) + (l - loop_end)
 
 
-def visit_step_to_coord(visit_step: int) -> LoopSiteKey:
+def visit_step_to_coord(
+    visit_step: int,
+    topology: RecurrentLoopTopology = INKLING_2_MINI_3PASS,
+) -> LoopSiteKey:
     """Map unrolled `visit_step` (`0..47`) onto `LoopSiteKey(layer, visit)` (`ADR-03`)."""
-    raise NotImplementedError("@scaffold: Station 4")
+    if isinstance(visit_step, bool) or not isinstance(visit_step, int):
+        raise ValueError(f"visit_step must be int, got {visit_step!r}")
+    loop_span = topology.loop_layers * topology.loop_passes
+    total = topology.prelude_layers + loop_span + topology.coda_layers
+    if not 0 <= visit_step < total:
+        raise ValueError(f"visit_step {visit_step} out of range 0..{total}")
+    if visit_step < topology.prelude_layers:
+        return LoopSiteKey(layer=visit_step, visit=0)
+    after_prelude = visit_step - topology.prelude_layers
+    if after_prelude < loop_span and topology.loop_layers > 0:
+        return LoopSiteKey(
+            layer=topology.prelude_layers + (after_prelude % topology.loop_layers),
+            visit=after_prelude // topology.loop_layers,
+        )
+    coda_offset = after_prelude - loop_span
+    return LoopSiteKey(layer=topology.prelude_layers + topology.loop_layers + coda_offset, visit=0)
 
 
-def visit_to_cache_idx(visit_step: int) -> int:
+def visit_to_cache_idx(
+    visit_step: int,
+    topology: RecurrentLoopTopology = INKLING_2_MINI_3PASS,
+) -> int:
     """Map unrolled `visit_step` (`0..47`) onto HF `DynamicCache.layers` index (`ADR-08`, `ADR-10`)."""
-    raise NotImplementedError("@scaffold: Station 4")
+    if isinstance(visit_step, bool) or not isinstance(visit_step, int):
+        raise ValueError(f"visit_step must be int, got {visit_step!r}")
+    loop_span = topology.loop_layers * topology.loop_passes
+    total = topology.prelude_layers + loop_span + topology.coda_layers
+    if not 0 <= visit_step < total:
+        raise ValueError(f"visit_step {visit_step} out of range 0..{total}")
+    pass0_end = topology.prelude_layers + topology.loop_layers
+    loop_steps_end = topology.prelude_layers + loop_span
+    n_layers = topology.total_physical_layers
+    if visit_step < pass0_end:
+        return visit_step
+    if visit_step >= loop_steps_end:
+        return pass0_end + (visit_step - loop_steps_end)
+    return n_layers + (visit_step - pass0_end)

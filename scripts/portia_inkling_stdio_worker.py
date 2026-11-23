@@ -37,6 +37,7 @@ def main() -> int:
     )
     parser.add_argument("--cartridge-json", "--cartridge", dest="cartridge_json", default=None)
     parser.add_argument("--model-family", dest="model_family", default=None)
+    parser.add_argument("--device", dest="device", default=None)
     parser.add_argument("--allow-cartridge-model-mismatch", action="store_true")
     parser.add_argument(
         "--self-test",
@@ -52,6 +53,7 @@ def main() -> int:
         args.cartridge_json,
         model_family=args.model_family,
         allow_cartridge_model_mismatch=args.allow_cartridge_model_mismatch,
+        device=args.device,
     )
     for raw_line in sys.stdin:
         if not (line := raw_line.strip()):
