@@ -1,7 +1,7 @@
-//! Validated 2D edits with bounded conversion buffers and verbatim prefix copies.
+//! Validated 1D, 2D, and 3D edits with bounded conversion buffers and verbatim prefix copies.
 
 use crate::mmap::Reader;
-use crate::{ColFill, RowFill, SurgeonError, TensorEdit};
+use crate::{ColFill, RawSliceFill, RowFill, SurgeonError, TensorEdit};
 use half::{bf16, f16};
 use safetensors::{tensor::TensorInfo, Dtype};
 use std::io::Write;
@@ -105,6 +105,26 @@ fn validate_append(
     Ok((shape[0], shape[1]))
 }
 
+#[inline]
+const fn is_float_dtype(dtype: Dtype) -> bool {
+    matches!(dtype, Dtype::BF16 | Dtype::F16 | Dtype::F32)
+}
+
+#[inline]
+const fn is_f8_e4m3_nan(byte: u8) -> bool {
+    (byte & 0x7f) == 0x7f
+}
+
+fn require_float_dtype(name: &str, dtype: Dtype) -> Result<(), SurgeonError> {
+    if !is_float_dtype(dtype) {
+        return Err(SurgeonError::UnsupportedDtype {
+            name: name.into(),
+            dtype,
+        });
+    }
+    Ok(())
+}
+
 /// Return the output shape and its byte length as offsets `(0, length)`.
 pub(crate) fn validate(
     name: &str,
@@ -112,71 +132,209 @@ pub(crate) fn validate(
     edit: &TensorEdit,
     path: &Path,
 ) -> Result<TensorInfo, SurgeonError> {
-    let [rows, cols] = info.shape.as_slice() else {
-        return Err(SurgeonError::NotMatrix2D {
-            name: name.to_owned(),
-            actual: info.shape.clone(),
-        });
-    };
-    let (rows, cols) = (*rows, *cols);
-    if !matches!(info.dtype, Dtype::BF16 | Dtype::F16 | Dtype::F32) {
-        return Err(SurgeonError::UnsupportedDtype {
-            name: name.into(),
-            dtype: info.dtype,
-        });
-    }
     let overflow = || invalid(path, name, "dimension or byte-length arithmetic overflow");
-    let (new_rows, new_cols) = match edit {
-        TensorEdit::AddDense2D {
-            rows: expected_rows,
-            cols: expected_cols,
-            delta_row_major,
-        } => {
-            if (rows, cols) != (*expected_rows, *expected_cols) {
-                return Err(SurgeonError::DimensionMismatch {
+    match edit {
+        TensorEdit::AddDense2D { .. }
+        | TensorEdit::ReplaceRows2D { .. }
+        | TensorEdit::AppendRows2D { .. }
+        | TensorEdit::AppendCols2D { .. } => {
+            let [rows, cols] = info.shape.as_slice() else {
+                return Err(SurgeonError::NotMatrix2D {
                     name: name.to_owned(),
-                    expected: (*expected_rows, *expected_cols),
-                    actual: (rows, cols),
+                    actual: info.shape.clone(),
                 });
-            }
-            buffer_length(
-                name,
-                rows.checked_mul(cols).ok_or_else(overflow)?,
-                delta_row_major.len(),
-            )?;
-            for (index, value) in delta_row_major.iter().enumerate() {
-                if !value.is_finite() {
-                    let (row, col) = flat_index_to_row_col(&[rows, cols], index);
-                    return Err(nonfinite(name, row, col));
+            };
+            let (rows, cols) = (*rows, *cols);
+            require_float_dtype(name, info.dtype)?;
+            let (new_rows, new_cols) = match edit {
+                TensorEdit::AddDense2D {
+                    rows: expected_rows,
+                    cols: expected_cols,
+                    delta_row_major,
+                } => {
+                    if (rows, cols) != (*expected_rows, *expected_cols) {
+                        return Err(SurgeonError::DimensionMismatch {
+                            name: name.to_owned(),
+                            expected: (*expected_rows, *expected_cols),
+                            actual: (rows, cols),
+                        });
+                    }
+                    buffer_length(
+                        name,
+                        rows.checked_mul(cols).ok_or_else(overflow)?,
+                        delta_row_major.len(),
+                    )?;
+                    for (index, value) in delta_row_major.iter().enumerate() {
+                        if !value.is_finite() {
+                            let (row, col) = flat_index_to_row_col(&[rows, cols], index);
+                            return Err(nonfinite(name, row, col));
+                        }
+                    }
+                    (rows, cols)
+                }
+                TensorEdit::ReplaceRows2D { rows_by_index } => {
+                    for (&row_index, row_values) in rows_by_index {
+                        if row_index >= rows {
+                            return Err(SurgeonError::RowIndexOutOfBounds {
+                                name: name.to_owned(),
+                                row_index,
+                                num_rows: rows,
+                            });
+                        }
+                        buffer_length(name, cols, row_values.len())?;
+                        for (col, &value) in row_values.iter().enumerate() {
+                            encoded_finite(name, info.dtype, value, row_index, col)?;
+                        }
+                    }
+                    (rows, cols)
+                }
+                TensorEdit::AppendRows2D { fill } => {
+                    let (added, values) = match fill {
+                        RowFill::Zeros { added_rows } => (*added_rows, None),
+                        RowFill::Values { added_rows, data } => {
+                            (*added_rows, Some(data.as_slice()))
+                        }
+                    };
+                    validate_append(name, info, path, 0, added, values)?
+                }
+                TensorEdit::AppendCols2D { fill } => {
+                    let (added, values) = match fill {
+                        ColFill::Zeros { added_cols } => (*added_cols, None),
+                        ColFill::Values { added_cols, data } => {
+                            (*added_cols, Some(data.as_slice()))
+                        }
+                    };
+                    validate_append(name, info, path, 1, added, values)?
+                }
+                _ => unreachable!("outer match restricts to 2D variants"),
+            };
+            let length = new_rows
+                .checked_mul(new_cols)
+                .and_then(|n| n.checked_mul(info.dtype.bitsize()))
+                .map(|bits| bits / 8)
+                .ok_or_else(overflow)?;
+            Ok(TensorInfo {
+                dtype: info.dtype,
+                shape: vec![new_rows, new_cols],
+                data_offsets: (0, length),
+            })
+        }
+        TensorEdit::AppendVec1D { fill } => {
+            let [len] = info.shape.as_slice() else {
+                return Err(SurgeonError::UnexpectedRank {
+                    name: name.to_owned(),
+                    expected_rank: 1,
+                    actual: info.shape.clone(),
+                });
+            };
+            let len = *len;
+            require_float_dtype(name, info.dtype)?;
+            let added = fill.added_rows().get();
+            let new_len = len.checked_add(added).ok_or_else(overflow)?;
+            if let RowFill::Values { data, .. } = fill {
+                buffer_length(name, added, data.len())?;
+                for (idx, &value) in data.iter().enumerate() {
+                    encoded_finite(name, info.dtype, value, len + idx, 0)?;
                 }
             }
-            (rows, cols)
+            let length = new_len
+                .checked_mul(info.dtype.bitsize())
+                .map(|bits| bits / 8)
+                .ok_or_else(overflow)?;
+            Ok(TensorInfo {
+                dtype: info.dtype,
+                shape: vec![new_len],
+                data_offsets: (0, length),
+            })
         }
-        TensorEdit::AppendRows2D { fill } => {
-            let (added, values) = match fill {
-                RowFill::Zeros { added_rows } => (*added_rows, None),
-                RowFill::Values { added_rows, data } => (*added_rows, Some(data.as_slice())),
+        TensorEdit::AppendExperts3D { fill } => {
+            let [experts, d1, d2] = info.shape.as_slice() else {
+                return Err(SurgeonError::UnexpectedRank {
+                    name: name.to_owned(),
+                    expected_rank: 3,
+                    actual: info.shape.clone(),
+                });
             };
-            validate_append(name, info, path, 0, added, values)?
+            let (experts, d1, d2) = (*experts, *d1, *d2);
+            if !matches!(
+                info.dtype,
+                Dtype::BF16 | Dtype::F16 | Dtype::F32 | Dtype::F8_E4M3 | Dtype::U8
+            ) {
+                return Err(SurgeonError::UnsupportedDtype {
+                    name: name.into(),
+                    dtype: info.dtype,
+                });
+            }
+            let elem_size = info.dtype.bitsize() / 8;
+            let added = fill.added_experts().get();
+            let new_experts = experts.checked_add(added).ok_or_else(overflow)?;
+            let slice_elems = d1.checked_mul(d2).ok_or_else(overflow)?;
+            let added_elems = added.checked_mul(slice_elems).ok_or_else(overflow)?;
+            let added_bytes = added_elems.checked_mul(elem_size).ok_or_else(overflow)?;
+            let length = new_experts
+                .checked_mul(slice_elems)
+                .and_then(|n| n.checked_mul(info.dtype.bitsize()))
+                .map(|bits| bits / 8)
+                .ok_or_else(overflow)?;
+            let base_row_offset = experts.checked_mul(d1).ok_or_else(overflow)?;
+            match fill {
+                RawSliceFill::Zeros { .. } => {}
+                RawSliceFill::RepeatedByte { byte, .. } => {
+                    if added_elems > 0 {
+                        let sample = [*byte; 4];
+                        let bad = match info.dtype {
+                            Dtype::BF16 | Dtype::F16 | Dtype::F32 => {
+                                !decode(info.dtype, &sample[..elem_size]).is_finite()
+                            }
+                            Dtype::F8_E4M3 => is_f8_e4m3_nan(*byte),
+                            Dtype::U8 => false,
+                            _ => unreachable!("validated 3D dtype"),
+                        };
+                        if bad {
+                            return Err(nonfinite(name, base_row_offset, 0));
+                        }
+                    }
+                }
+                RawSliceFill::Bytes { data_bytes, .. } => {
+                    if data_bytes.len() != added_bytes {
+                        return Err(SurgeonError::BufferLengthMismatch {
+                            name: name.to_owned(),
+                            expected: added_bytes,
+                            actual: data_bytes.len(),
+                        });
+                    }
+                    match info.dtype {
+                        Dtype::BF16 | Dtype::F16 | Dtype::F32 => {
+                            for (elem_idx, chunk) in data_bytes.chunks_exact(elem_size).enumerate()
+                            {
+                                if !decode(info.dtype, chunk).is_finite() {
+                                    let (rel_row, col) =
+                                        flat_index_to_row_col(&[added, d1, d2], elem_idx);
+                                    return Err(nonfinite(name, base_row_offset + rel_row, col));
+                                }
+                            }
+                        }
+                        Dtype::F8_E4M3 => {
+                            for (elem_idx, &b) in data_bytes.iter().enumerate() {
+                                if is_f8_e4m3_nan(b) {
+                                    let (rel_row, col) =
+                                        flat_index_to_row_col(&[added, d1, d2], elem_idx);
+                                    return Err(nonfinite(name, base_row_offset + rel_row, col));
+                                }
+                            }
+                        }
+                        Dtype::U8 => {}
+                        _ => unreachable!("validated 3D dtype"),
+                    }
+                }
+            }
+            Ok(TensorInfo {
+                dtype: info.dtype,
+                shape: vec![new_experts, d1, d2],
+                data_offsets: (0, length),
+            })
         }
-        TensorEdit::AppendCols2D { fill } => {
-            let (added, values) = match fill {
-                ColFill::Zeros { added_cols } => (*added_cols, None),
-                ColFill::Values { added_cols, data } => (*added_cols, Some(data.as_slice())),
-            };
-            validate_append(name, info, path, 1, added, values)?
-        }
-    };
-    let length = new_rows
-        .checked_mul(new_cols)
-        .and_then(|n| n.checked_mul(info.dtype.bitsize()))
-        .map(|bits| bits / 8)
-        .ok_or_else(overflow)?;
-    Ok(TensorInfo {
-        dtype: info.dtype,
-        shape: vec![new_rows, new_cols],
-        data_offsets: (0, length),
-    })
+    }
 }
 
 fn output(writer: &mut dyn Write, bytes: &[u8], path: &Path) -> Result<(), SurgeonError> {
@@ -190,6 +348,26 @@ fn zeros(mut length: usize, writer: &mut dyn Write, path: &Path) -> Result<(), S
     while length != 0 {
         let count = length.min(ZEROES.len());
         output(writer, &ZEROES[..count], path)?;
+        length -= count;
+    }
+    Ok(())
+}
+
+fn repeated_byte(
+    byte: u8,
+    mut length: usize,
+    buffer: &mut [u8],
+    writer: &mut dyn Write,
+    path: &Path,
+) -> Result<(), SurgeonError> {
+    if byte == 0 {
+        return zeros(length, writer, path);
+    }
+    let fill_cap = length.min(buffer.len());
+    buffer[..fill_cap].fill(byte);
+    while length != 0 {
+        let count = length.min(fill_cap);
+        output(writer, &buffer[..count], path)?;
         length -= count;
     }
     Ok(())
@@ -233,8 +411,6 @@ pub(crate) fn write(
 ) -> Result<(), SurgeonError> {
     let path = reader.path();
     let size = info.dtype.bitsize() / 8;
-    let rows = info.shape[0];
-    let cols = info.shape[1];
     let start = data_start
         .checked_add(info.data_offsets.0 as u64)
         .ok_or_else(|| invalid(path, name, "input data offset overflow"))?;
@@ -242,6 +418,7 @@ pub(crate) fn write(
         TensorEdit::AddDense2D {
             delta_row_major, ..
         } => {
+            let (rows, cols) = (info.shape[0], info.shape[1]);
             if rows == 0 || cols == 0 {
                 return Ok(());
             }
@@ -266,7 +443,34 @@ pub(crate) fn write(
                 }
             }
         }
+        TensorEdit::ReplaceRows2D { rows_by_index } => {
+            let (rows, cols) = (info.shape[0], info.shape[1]);
+            if rows == 0 || cols == 0 {
+                return Ok(());
+            }
+            let row_bytes = cols * size;
+            let mut cursor_row = 0usize;
+            for (&row_index, row_values) in rows_by_index {
+                if row_index > cursor_row {
+                    reader.copy_range(
+                        start + (cursor_row * row_bytes) as u64,
+                        (row_index - cursor_row) * row_bytes,
+                        writer,
+                    )?;
+                }
+                values(info.dtype, row_values, buffer, writer, path)?;
+                cursor_row = row_index + 1;
+            }
+            if cursor_row < rows {
+                reader.copy_range(
+                    start + (cursor_row * row_bytes) as u64,
+                    (rows - cursor_row) * row_bytes,
+                    writer,
+                )?;
+            }
+        }
         TensorEdit::AppendRows2D { fill } => {
+            let cols = info.shape[1];
             reader.copy_range(start, info.data_offsets.1 - info.data_offsets.0, writer)?;
             match fill {
                 RowFill::Zeros { added_rows } => {
@@ -276,18 +480,36 @@ pub(crate) fn write(
             }
         }
         TensorEdit::AppendCols2D { fill } => {
+            let (rows, cols) = (info.shape[0], info.shape[1]);
             for row in 0..rows {
                 reader.copy_range(start + (row * cols * size) as u64, cols * size, writer)?;
                 match fill {
-                    ColFill::Zeros { added_cols } => {
-                        zeros(added_cols.get() * size, writer, path)?
-                    }
+                    ColFill::Zeros { added_cols } => zeros(added_cols.get() * size, writer, path)?,
                     ColFill::Values { added_cols, data } => {
                         let added = added_cols.get();
                         let appended = &data[row * added..(row + 1) * added];
                         values(info.dtype, appended, buffer, writer, path)?;
                     }
                 }
+            }
+        }
+        TensorEdit::AppendVec1D { fill } => {
+            reader.copy_range(start, info.data_offsets.1 - info.data_offsets.0, writer)?;
+            match fill {
+                RowFill::Zeros { added_rows } => zeros(added_rows.get() * size, writer, path)?,
+                RowFill::Values { data, .. } => values(info.dtype, data, buffer, writer, path)?,
+            }
+        }
+        TensorEdit::AppendExperts3D { fill } => {
+            let (d1, d2) = (info.shape[1], info.shape[2]);
+            reader.copy_range(start, info.data_offsets.1 - info.data_offsets.0, writer)?;
+            let appended_bytes = fill.added_experts().get() * d1 * d2 * size;
+            match fill {
+                RawSliceFill::Zeros { .. } => zeros(appended_bytes, writer, path)?,
+                RawSliceFill::RepeatedByte { byte, .. } => {
+                    repeated_byte(*byte, appended_bytes, buffer, writer, path)?
+                }
+                RawSliceFill::Bytes { data_bytes, .. } => output(writer, data_bytes, path)?,
             }
         }
     }

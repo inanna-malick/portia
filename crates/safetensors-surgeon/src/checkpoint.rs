@@ -103,43 +103,74 @@ fn destination(input: &Path, output: &Path) -> Result<(PathBuf, DestinationInit)
     Ok((path, init))
 }
 
+fn update_u64_keys(
+    root: &mut serde_json::Map<String, Value>,
+    keys: &[&str],
+    expected_old: usize,
+    new_value: usize,
+    mismatch_msg: &'static str,
+    missing_msg: &'static str,
+) -> Result<(), SurgeonError> {
+    let error = || SurgeonError::ConfigMismatch(mismatch_msg.into());
+    let mut found = false;
+    for &key in keys {
+        if let Some(slot) = root.get_mut(key) {
+            if slot.as_u64() != Some(expected_old as u64) {
+                return Err(error());
+            }
+            *slot = new_value.into();
+            found = true;
+        }
+    }
+    if let Some(text) = root.get_mut("text_config") {
+        let text = text.as_object_mut().ok_or_else(error)?;
+        for &key in keys {
+            if let Some(slot) = text.get_mut(key) {
+                if slot.as_u64() != Some(expected_old as u64) {
+                    return Err(error());
+                }
+                *slot = new_value.into();
+                found = true;
+            }
+        }
+    }
+    if !found {
+        return Err(SurgeonError::ConfigMismatch(missing_msg.into()));
+    }
+    Ok(())
+}
+
 fn config(input: &Path, plan: &CheckpointPatchPlan) -> Result<Option<Value>, SurgeonError> {
-    let Some(update) = &plan.config_intermediate_size else {
+    if plan.config_intermediate_size.is_none() && plan.config_num_experts.is_none() {
         return Ok(None);
-    };
+    }
     let path = input.join("config.json");
     if !exists(&path)? {
         return Err(SurgeonError::ConfigMismatch("missing config.json".into()));
     }
     let mut value = json(&path)?;
-    let error = || {
-        SurgeonError::ConfigMismatch(
-            "every present intermediate_size must match expected_old_size".into(),
-        )
-    };
-    let root = value.as_object_mut().ok_or_else(error)?;
-    let mut found = false;
-    if let Some(size) = root.get_mut("intermediate_size") {
-        if size.as_u64() != Some(update.expected_old_size as u64) {
-            return Err(error());
-        }
-        *size = update.new_size.into();
-        found = true;
+    let root = value
+        .as_object_mut()
+        .ok_or_else(|| SurgeonError::ConfigMismatch("config.json root must be an object".into()))?;
+    if let Some(update) = &plan.config_intermediate_size {
+        update_u64_keys(
+            root,
+            &["intermediate_size"],
+            update.expected_old_size,
+            update.new_size,
+            "every present intermediate_size must match expected_old_size",
+            "missing intermediate_size",
+        )?;
     }
-    if let Some(text) = root.get_mut("text_config") {
-        let text = text.as_object_mut().ok_or_else(error)?;
-        if let Some(size) = text.get_mut("intermediate_size") {
-            if size.as_u64() != Some(update.expected_old_size as u64) {
-                return Err(error());
-            }
-            *size = update.new_size.into();
-            found = true;
-        }
-    }
-    if !found {
-        return Err(SurgeonError::ConfigMismatch(
-            "missing intermediate_size".into(),
-        ));
+    if let Some(update) = &plan.config_num_experts {
+        update_u64_keys(
+            root,
+            &["num_local_experts", "n_routed_experts"],
+            update.expected_old_experts,
+            update.new_experts,
+            "every present num_local_experts / n_routed_experts must match expected_old_experts",
+            "missing num_local_experts or n_routed_experts",
+        )?;
     }
     Ok(Some(value))
 }

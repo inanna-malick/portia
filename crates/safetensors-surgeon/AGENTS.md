@@ -1,41 +1,58 @@
 # `safetensors-surgeon` — Agent Map (`crates/safetensors-surgeon/AGENTS.md`)
 
-`safetensors-surgeon` is a bounded-memory Rust library (`#![deny(unsafe_op_in_unsafe_fn)]`, `#![warn(clippy::undocumented_unsafe_blocks)]`) for reading, widening (`M -> M + K` SwiGLU MLP slots), and patching single-file (`model.safetensors`) or sharded (`model.safetensors.index.json`) HuggingFace `.safetensors` checkpoints (`BF16`, `F16`, `F32`) without PyTorch.
+`safetensors-surgeon` is a standalone, bounded-memory Rust library (`#![deny(unsafe_op_in_unsafe_fn)]`, `#![warn(clippy::undocumented_unsafe_blocks)]`) for reading, widening (`2D` `Qwen3.5` SwiGLU slots and `3D` `Inkling-2-Mini` `MXFP8` / `NVFP4` / `BF16` MoE experts), replacing untied vocabulary rows, and rewriting special-token tokenizers on single-file (`model.safetensors`) or sharded (`model.safetensors.index.json`) HuggingFace `.safetensors` checkpoints without PyTorch.
 
 ---
 
-## Public Surface (`src/lib.rs`)
+## Public Surface (`src/lib.rs`, `src/inkling/mod.rs`)
 
-- **Declarative Patch Plans:**
-  - `CheckpointPatchPlan` (`insert_edit` in `src/lib.rs` fails closed with `SurgeonError::DuplicateTensorTarget` on duplicate tensor names), `TensorEdit` (`AddDense2D`, `AppendRows2D`, `AppendCols2D`), `RowFill`, `ColFill`, `OutputStrategy` (`CopyUnmodifiedShards`, `HardlinkUnmodifiedShards`), and `ConfigIntermediateSizeUpdate`.
-- **High-Level MLP Widening (`MlpWidenPlan`):**
-  - `MlpWidenPlan`, `LayerMlpAppendSpec` (`gate_rows`, `up_rows`, `down_cols`), and `MlpWideningScope` (`UniformAllLayers` vs. `TargetLayersOnly`), lowered via `MlpWidenPlan::into_patch_plan()` (`src/plan.rs`) and consumed by `portia-compiler::export_safetensors`.
+- **Declarative Patch Plans & Streaming Tensor Edits:**
+  - `CheckpointPatchPlan` (`insert_edit` fails closed with `SurgeonError::DuplicateTensorTarget` on duplicate tensor names), `OutputStrategy` (`CopyUnmodifiedShards`, `HardlinkUnmodifiedShards`), `ConfigIntermediateSizeUpdate`, and `ConfigNumExpertsUpdate`.
+  - `TensorEdit`:
+    - `AddDense2D` (`[R, C] -> [R, C]` shape-preserving float delta)
+    - `ReplaceRows2D { rows_by_index: BTreeMap<usize, Vec<f32>> }` (`[R, C] -> [R, C]` streaming sparse row replacement over `BF16` / `F16` / `F32`, preserving untouched rows verbatim from the `8 MiB` mmap window)
+    - `AppendRows2D { fill: RowFill }` (`[R, C] -> [R + K, C]`)
+    - `AppendCols2D { fill: ColFill }` (`[R, C] -> [R, C + K]`)
+    - `AppendVec1D { fill: RowFill }` (`[N] -> [N + K]` 1D vector widening for post-sigmoid router biases and per-expert `amax` / `global_scale`)
+    - `AppendExperts3D { fill: RawSliceFill }` (`[E, D1, D2] -> [E + K, D1, D2]` axis-0 expert widening over `BF16`, `F16`, `F32`, `F8_E4M3`, and `U8`, with zero-allocation `RawSliceFill::Zeros` and `RawSliceFill::RepeatedByte` variants)
+- **2D SwiGLU MLP Widening (`MlpWidenPlan`):**
+  - `MlpWidenPlan`, `LayerMlpAppendSpec`, and `MlpWideningScope` (`UniformAllLayers` vs. `TargetLayersOnly`), lowered via `MlpWidenPlan::into_patch_plan()` (`src/plan.rs`).
+- **3D `Inkling-2-Mini` (`Inkling2Loop`) MoE Widening, `MXFP8` Codec, & Zero-Resize Tokenizer (`src/inkling/`):**
+  - `quantize_mxfp8_1x32`, `quantize_mxfp8_1x32_into`, `dequantize_mxfp8_1x32`, `encode_f8_e4m3fn`, `decode_f8_e4m3fn`, and `e8m0_to_f32` (`OCP MXFP8` `E4M3` max `448.0`, `1x32` trailing-axis blocks, `E8M0` `2^(scale - 127)`, neutral `scale = 127` / `0x00` on zero blocks).
+  - `InklingKeyLayout` (`TmlRaw`, `HfConditionalGen`, `HfCausalLm`), `detect_inkling_key_layout`, `GateUpPacking` (`AutoFromCheckpoint`, `ConcatenatedHalves`, `InterleavedPairs`), `VocabRowPatchSpec`, `InklingExpertPayload` (`SingleSlotPerExpert`, `MultiSlicePerExpert`), `InklingLayerExpertSpec`, and `InklingMoEWidenPlan::into_patch_plan(checkpoint_dir)`.
+  - `patch_inkling_tokenizer_dir(input_dir, output_dir, specs: &[SpecialTokenRewriteSpec])` — zero-resize special-token rewriter for `tokenizer.json`, `tokenizer_config.json`, and optional `special_tokens_map.json` (rejecting `INKLING_IMAGE_TOKEN_ID = 200_054`, `>= INKLING_UNPADDED_VOCAB_SIZE = 200_058`, collisions, and vocabulary length changes).
 - **Execution & Receipts:**
-  - `apply_checkpoint_patch(input_dir, output_dir, &plan) -> Result<PatchReceipt, SurgeonError>` returning `PatchReceipt`, `CheckpointTopology` (`SingleFile`, `ShardedIndex`), `ShardReceipt` (with per-shard SHA-256 and signed `byte_delta`), and `ShardDisposition`.
-  - `read_checkpoint_tensor_f64` (`src/read.rs`) for full-tensor `f64` inspection.
+  - `apply_checkpoint_patch(input_dir, output_dir, &plan) -> Result<PatchReceipt, SurgeonError>` returning `PatchReceipt`, `CheckpointTopology`, `ShardReceipt` (per-shard SHA-256 and signed `byte_delta`), and `ShardDisposition`.
+  - `read_checkpoint_tensor_f64` (`src/read.rs`) for offline `f64` tensor inspection.
 
 ---
 
-## Internal Module Map
+## Internal Module Map (`<= 8` `.rs` Files per Directory)
 
-- `src/plan.rs` — Lowers `MlpWidenPlan` into a validated `CheckpointPatchPlan` (overflow-checked dimensions, per-layer bounds, finite-value checks, and `config.json` `intermediate_size` update rules).
-- `src/read.rs` — Checkpoint topology discovery (`SingleFile` vs. `ShardedIndex`), path-traversal and duplicate-shard guards, 13-file `AUXILIARIES` copy allowlist (including `tokenizer.json`, `config.json`, and `portia_model_provenance.json`), and `read_checkpoint_tensor_f64`.
+- `src/plan.rs` — Lowers 2D `MlpWidenPlan` into a validated `CheckpointPatchPlan`.
+- `src/inkling/mod.rs` — Public surface for `Inkling-2-Mini` `MXFP8` quantization, 3D MoE lowering, and tokenizer surgery:
+  - `src/inkling/mxfp8.rs` — Bit-exact `OCP MXFP8` (`F8_E4M3` + `E8M0` `1x32`) encoder and decoder.
+  - `src/inkling/plan.rs` — Header-only discovery and lowering of `InklingMoEWidenPlan` across `TmlRaw` (`w13_weight` / `_scale` / `_amax` with `Interleave(dim=1)` row pairing) and HuggingFace (`.blocks` / `.scales` / `.global_scale` and dense `BF16` / `F16` / `F32`) checkpoints.
+  - `src/inkling/tokenizer.rs` — Zero-resize `patch_inkling_tokenizer_dir` with `image_token` (`200_054`) and collision guards.
+- `src/read.rs` — Checkpoint topology discovery (`SingleFile` vs. `ShardedIndex`), path-traversal and duplicate-shard guards, 14-file `AUXILIARIES` copy allowlist (including `tokenizer.json`, `tokenizer_config.json`, `special_tokens_map.json`, `processor_config.json`, `chat_template.jinja`, `config.json`, and `portia_model_provenance.json`), and `read_checkpoint_tensor_f64`.
 - `src/mmap.rs` — Bounded `8 MiB` windowed `memmap2` reader (`100 MiB` header cap; every `unsafe` mapping block documents its immutable-file precondition).
-- `src/tensor.rs` — Two-phase tensor validation (`tensor::validate` computes exact output shape and byte length for `data_offsets`) and `64 KiB`-chunked `bf16` / `f16` / `f32` payload writer (`tensor::write`, re-decoding encoded floats to reject target-dtype rounding to `±inf`).
-- `src/checkpoint.rs` — `weight_map` vs. on-disk shard ownership verification, header repacking & alignment (`100 MiB` header cap), dual top-level / `text_config.intermediate_size` `config.json` patching, and absent-vs-empty output directory orchestration.
+- `src/tensor.rs` — Two-phase tensor validation (`tensor::validate` computes exact 1D/2D/3D output shapes, byte lengths, `F8_E4M3` `0x7f`/`0xff` NaN checks, and float rounding finiteness) and `64 KiB`-chunked streaming payload writer (`tensor::write`).
+- `src/checkpoint.rs` — `weight_map` vs. on-disk shard ownership verification, header repacking & alignment (`100 MiB` header cap), `config.json` `intermediate_size` and `num_local_experts` / `n_routed_experts` patching, and absent-vs-empty output directory orchestration.
 - `src/output.rs` — `1 MiB` `BufWriter` shard streaming with live SHA-256 hashing, `CrossesDevices` (`EXDEV`) hardlink-to-copy fallback, and staged temp-dir atomic rename/rollback publishing.
-- `tests/` — `tests/checkpoints.rs` (single/sharded/VLM layouts, rollback, auxiliaries), `tests/operations.rs` (`256`-case `proptest` algebra), and `tests/memory.rs` (Linux `64 MiB` peak-RSS subprocess gate).
+- `tests/` — `tests/checkpoints.rs` (single/sharded/VLM layouts, rollback, auxiliaries), `tests/operations.rs` (`256`-case 2D `proptest` algebra), `tests/inkling.rs` (`MXFP8` `1x32` roundtrip, 1D/2D/3D streaming `proptest`, sharded `TmlRaw` `NVFP4 + MXFP8` & `HfConditionalGen` forward-oracle suite, and zero-resize tokenizer suite), and `tests/memory.rs` (Linux `64 MiB` peak-RSS subprocess gate including `201,024 x 2,304` `BF16` `ReplaceRows2D` streaming).
 
 ---
 
 ## Trunk-Grafting Guidance & Invariants
 
-- **Two-Phase `tensor::validate` <-> `tensor::write` Lockstep (`src/tensor.rs`):** `tensor::validate` determines the exact output shape and byte length written into the `.safetensors` header `data_offsets` before any payload bytes stream. Any new `TensorEdit` variant must update `tensor::validate`, `tensor::write`, and `encoded_finite` together so headers and payloads never desynchronize.
-- **Stage-Set & Auxiliary Publishing (`src/read.rs`, `src/output.rs`):** Absent `output_dir` publishes via a single directory rename, whereas an existing empty `output_dir` publishes file-by-file (`config.json` and `model.safetensors.index.json` last) with rollback. Any newly emitted metadata/sidecar file must be registered in `AUXILIARIES` (`src/read.rs`) and the stage set (`src/output.rs`), never copied via an external sidecar script.
-- **Memory Bound Scope:** Streaming `apply_checkpoint_patch` stays within an `8 MiB` mmap input window + `1 MiB` `BufWriter` (`tests/memory.rs` enforces `< 64 MiB` RSS), whereas `read_checkpoint_tensor_f64` intentionally materializes the full requested tensor in RAM for offline inspection.
+- **Two-Phase `tensor::validate` <-> `tensor::write` Lockstep (`src/tensor.rs`):** `tensor::validate` determines the exact output shape and byte length written into `.safetensors` header `data_offsets` before any payload bytes stream. Any new `TensorEdit` variant must update `tensor::validate` and `tensor::write` together so headers and payloads never desynchronize.
+- **Zero-Allocation Dead-Expert Streaming:** Untouched `NVFP4` (`layers.0..19`) and `MXFP8` (`layers.20..23`) padding uses `RawSliceFill::Zeros` and `RawSliceFill::RepeatedByte { byte: 127 }` rather than heap-allocated `Vec<u8>` buffers so `CheckpointPatchPlan` stays small regardless of layer count.
+- **Raw `TmlRaw` `w13_weight` Interleaving vs. `gate_up_proj` Concatenation:** `transformers` applies `Interleave(dim=1)` when loading raw `TmlRaw` `w13_weight` tensors (`[gate_0, up_0, gate_1, up_1, ...]`), whereas `gate_up_proj*` stores concatenated halves (`[gate_0..gate_{I-1}, up_0..up_{I-1}]`). `GateUpPacking::AutoFromCheckpoint` selects the matching row layout automatically from the checkpoint tensor key.
+- **Memory Bound Scope:** Streaming `apply_checkpoint_patch` stays within an `8 MiB` mmap input window + `1 MiB` `BufWriter` (`tests/memory.rs` enforces `< 64 MiB` RSS even across `926 MiB` `201,024 x 2,304` `BF16` embedding tables), whereas `read_checkpoint_tensor_f64` intentionally materializes the full requested tensor in RAM for offline inspection.
 
 ## Verification
 
 ```bash
+nix-shell --run "CARGO_BUILD_JOBS=2 cargo clippy -p safetensors-surgeon --all-targets -- -D warnings"
 nix-shell --run "CARGO_BUILD_JOBS=2 cargo test -p safetensors-surgeon"
 ```
