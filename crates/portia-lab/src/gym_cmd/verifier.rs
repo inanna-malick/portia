@@ -332,6 +332,54 @@ pub async fn ensure_cached_verifier_image(
     Ok(image_tag)
 }
 
+const VERIFIER_CONTAINER_RM_TIMEOUT: Duration = Duration::from_secs(30);
+
+struct VerifierContainerDropGuard {
+    container_name: String,
+    disarmed: bool,
+}
+
+impl VerifierContainerDropGuard {
+    fn new(container_name: String) -> Self {
+        Self {
+            container_name,
+            disarmed: false,
+        }
+    }
+
+    async fn disarm_and_remove(&mut self) {
+        self.disarmed = true;
+        let _ = tokio::time::timeout(
+            VERIFIER_CONTAINER_RM_TIMEOUT,
+            Command::new("docker")
+                .args(["rm", "-f", "-v", &self.container_name])
+                .kill_on_drop(true)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status(),
+        )
+        .await;
+    }
+}
+
+impl Drop for VerifierContainerDropGuard {
+    fn drop(&mut self) {
+        if !self.disarmed && !self.container_name.trim().is_empty() {
+            let cid = self.container_name.clone();
+            let handle = std::thread::spawn(move || {
+                let _ = std::process::Command::new("docker")
+                    .args(["rm", "-f", "-v", &cid])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            });
+            let _ = handle.join();
+        }
+    }
+}
+
 /// Mount `patch_path` into a fresh `--network none` verifier container, run `/tests/test.sh`,
 /// parse `reward.json` / `reward.txt`, and remove the verifier container (`0` `docker rmi`).
 pub async fn run_separate_verifier_container(
@@ -403,6 +451,7 @@ pub async fn run_separate_verifier_container(
     let verifier_mount = format!("{}:/logs/verifier", verifier_dir.display());
 
     let started = Instant::now();
+    let mut rm_guard = VerifierContainerDropGuard::new(container_name.clone());
     let run_fut = Command::new("docker")
         .args([
             "run",
@@ -424,6 +473,7 @@ pub async fn run_separate_verifier_container(
             "/bin/bash",
             "/tests/test.sh",
         ])
+        .kill_on_drop(true)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -433,30 +483,17 @@ pub async fn run_separate_verifier_container(
     let output_res = tokio::time::timeout(timeout_dur, run_fut).await;
 
     // Always remove the verifier container (`0` `docker rmi`).
-    let cleanup = async {
-        let _ = Command::new("docker")
-            .args(["rm", "-f", "-v", &container_name])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await;
-    };
+    rm_guard.disarm_and_remove().await;
 
     let out = match output_res {
-        Ok(Ok(o)) => {
-            cleanup.await;
-            o
-        }
+        Ok(Ok(o)) => o,
         Ok(Err(err)) => {
-            cleanup.await;
             return Err(GymVerifierError::ContainerExec {
                 task_id: task.task_id.clone(),
                 detail: format!("`docker run` verifier failed: {err}"),
             });
         }
         Err(_) => {
-            cleanup.await;
             return Err(GymVerifierError::ContainerExec {
                 task_id: task.task_id.clone(),
                 detail: format!(
