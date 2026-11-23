@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from .attention_kernels import SplitLseGlobalAttention, SwaRingAttention
-from .engine import InklingStdioWorker, LiveInkling2LoopEngine
+from .engine import InklingStdioWorker, LiveInkling2LoopEngine, tokenize_tml_v0_wire_text
 from .kv_snapshots import TurnBoundarySnapshot, TurnBoundarySnapshotStore
 from .protocol import handle_inkling_worker_request
 from .self_test import run_self_test
@@ -22,4 +22,5 @@ __all__ = [
     "capture_visit48_safetensors",
     "handle_inkling_worker_request",
     "run_self_test",
+    "tokenize_tml_v0_wire_text",
 ]

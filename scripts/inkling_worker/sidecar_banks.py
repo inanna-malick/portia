@@ -76,9 +76,11 @@ class VisitStepSidecarBank:
         if bank is None:
             return "Base"
         key = normalize_bank_key(bank)
-        if key == "Base":
+        if key == "Base" or not self.is_mounted:
             return "Base"
-        return key if key in self._by_bank else "Base"
+        if key in self._by_bank or key == "OrientTrunk" or key.startswith("ModePayload:"):
+            return key
+        return "Base"
 
     def has_active_sidecar(self, bank: Any) -> bool:
         if self._permanent_static:

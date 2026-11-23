@@ -400,10 +400,16 @@ def capture_visit48_safetensors(
 
         rms_h = torch.rsqrt(hidden_all.pow(2).mean(dim=-1, keepdim=True) + float(cfg.rms_norm_eps))
         normed_h = (hidden_all * rms_h) * norm_w_cpu
-        raw_coda = torch.matmul(normed_h, lm_w_cpu.T)
-        capped_coda = torch.tanh(raw_coda / softcap_val) * softcap_val
-        coda_top_logits, coda_top_ids_i64 = torch.topk(capped_coda, k=k_coda, dim=-1)
-        coda_top_ids = coda_top_ids_i64.to(torch.int32)
+        lm_w_t = lm_w_cpu.T
+        top_logits_list: list[torch.Tensor] = []
+        top_ids_list: list[torch.Tensor] = []
+        for v_idx in range(int(normed_h.shape[0])):
+            raw_v = torch.matmul(normed_h[v_idx], lm_w_t)
+            raw_top_vals, raw_top_i64 = torch.topk(raw_v, k=k_coda, dim=-1)
+            top_logits_list.append(torch.tanh(raw_top_vals / softcap_val) * softcap_val)
+            top_ids_list.append(raw_top_i64.to(torch.int32))
+        coda_top_logits = torch.stack(top_logits_list, dim=0)
+        coda_top_ids = torch.stack(top_ids_list, dim=0)
 
         final_step_h = torch.cat(per_step_hidden[total_steps - 1], dim=0)
         final_rms = torch.sqrt(final_step_h.pow(2).mean(dim=-1, keepdim=True) + float(cfg.rms_norm_eps))

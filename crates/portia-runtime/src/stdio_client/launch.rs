@@ -115,6 +115,31 @@ pub fn resolve_explicit_cartridge_against_roots(explicit: &Path) -> PathBuf {
         .unwrap_or_else(|| explicit.to_path_buf())
 }
 
+fn is_local_inkling_checkpoint_dir(path: &Path) -> bool {
+    let cfg_path = path.join("config.json");
+    let Ok(bytes) = std::fs::read(cfg_path) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return false;
+    };
+    if val
+        .get("model_type")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|mt| mt.trim().to_ascii_lowercase().starts_with("inkling"))
+    {
+        return true;
+    }
+    val.get("architectures")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter().any(|item| {
+                item.as_str()
+                    .is_some_and(|s| s.to_ascii_lowercase().contains("inkling"))
+            })
+        })
+}
+
 fn resolve_worker_cartridge_path_with_roots(
     roots: &[PathBuf],
     model: &str,
@@ -148,6 +173,7 @@ fn resolve_worker_cartridge_path_with_roots(
     }
     if is_inkling_model_identifier(&normalized_model)
         || family.as_deref().is_some_and(is_inkling_model_identifier)
+        || is_local_inkling_checkpoint_dir(Path::new(&normalized_model))
     {
         return Ok(PathBuf::from("none"));
     }
@@ -199,6 +225,7 @@ pub fn resolve_default_worker_argv(
 fn build_worker_argv_with_resolved(
     roots: &[PathBuf],
     normalized_model: String,
+    resolved_family: Option<&str>,
     resolved_cart: &Path,
     options: &WorkerLaunchOptions,
 ) -> (String, Vec<String>) {
@@ -213,6 +240,8 @@ fn build_worker_argv_with_resolved(
             .model_family
             .as_deref()
             .is_some_and(is_inkling_model_identifier)
+        || resolved_family.is_some_and(is_inkling_model_identifier)
+        || is_local_inkling_checkpoint_dir(Path::new(&normalized_model))
     {
         "scripts/portia_inkling_stdio_worker.py"
     } else {
@@ -252,8 +281,17 @@ fn resolve_worker_argv_with_options(
 ) -> Result<(String, Vec<String>)> {
     let roots = candidate_asset_roots();
     let normalized_model = normalize_model_identifier(model);
+    let resolved_family = resolve_model_family(&normalized_model, options.model_family.as_deref())
+        .ok()
+        .flatten();
     let resolved_cart = resolve_worker_cartridge_path_with_roots(&roots, model, cartridge, options)?;
-    Ok(build_worker_argv_with_resolved(&roots, normalized_model, &resolved_cart, options))
+    Ok(build_worker_argv_with_resolved(
+        &roots,
+        normalized_model,
+        resolved_family.as_deref(),
+        &resolved_cart,
+        options,
+    ))
 }
 
 pub fn resolve_default_worker_command(model: &str, cartridge: Option<&Path>) -> Result<String> {
@@ -377,6 +415,7 @@ impl StdioQwenWorkerClient {
         let (python_bin, args) = build_worker_argv_with_resolved(
             &roots,
             normalize_model_identifier(model),
+            provenance.resolved_model_family.as_deref(),
             &preflight_cart,
             options,
         );
