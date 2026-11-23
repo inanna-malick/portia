@@ -98,14 +98,52 @@ pub(super) struct SiteAwareCartridgeProbe {
     pub(super) bisimulation_receipt: Option<WireBisimulationReceipt>,
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(super) enum CartridgeProbeError {
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    #[error("conflicting or empty cartridge model identities")]
+    ConflictingModelIdentities,
+    #[error(transparent)]
+    Compatibility(#[from] portia_core::ProvenanceError),
+    #[error("widened_slots ({widened_slots}) must be in 1..={max_slots} and base_intermediate_size ({base_intermediate_size}) must be > 0")]
+    InvalidSlotWidths {
+        widened_slots: usize,
+        max_slots: usize,
+        base_intermediate_size: usize,
+    },
+    #[error("{scope} site {site} carries an empty slot entry list")]
+    EmptySiteEntries { scope: String, site: String },
+    #[error("{scope} slot [{slot_lo}, {slot_hi}) out of [{base_m}, {max_slot})")]
+    SlotRangeOutOfBounds {
+        scope: String,
+        slot_lo: usize,
+        slot_hi: usize,
+        base_m: usize,
+        max_slot: usize,
+    },
+    #[error(transparent)]
+    SlotDimensions(#[from] portia_compiler::error::V2CompilerError),
+    #[error("slot {slot} collision in {scope} site {site}")]
+    SlotCollision {
+        slot: usize,
+        scope: String,
+        site: String,
+    },
+    #[error("manifest must contain at least one non-empty slot entry in permanent_static or banks")]
+    EmptyManifestWithReceipt,
+    #[error("manifest carries a failing bisimulation_receipt (bisimulation_holds() == false)")]
+    FailingBisimulationReceipt,
+}
+
 impl SiteAwareCartridgeProbe {
-    pub(super) fn from_json_str(raw: &str) -> std::result::Result<Self, String> {
-        let parsed: Self = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+    pub(super) fn from_json_str(raw: &str) -> std::result::Result<Self, CartridgeProbeError> {
+        let parsed: Self = serde_json::from_str(raw)?;
         parsed.verify_schema_integrity()?;
         Ok(parsed)
     }
 
-    pub(super) fn model_family(&self) -> std::result::Result<Option<&str>, String> {
+    pub(super) fn model_family(&self) -> std::result::Result<Option<&str>, CartridgeProbeError> {
         let mut family = None;
         for id in [
             self.header.as_ref().map(|h| h.model_family.as_str()),
@@ -115,7 +153,7 @@ impl SiteAwareCartridgeProbe {
         .flatten()
         {
             if id.trim().is_empty() || family.is_some_and(|prev| prev != id) {
-                return Err("conflicting or empty cartridge model identities".to_string());
+                return Err(CartridgeProbeError::ConflictingModelIdentities);
             }
             family = Some(id);
         }
@@ -135,19 +173,20 @@ impl SiteAwareCartridgeProbe {
         self.banks.keys().map(|k| k.bank()).collect()
     }
 
-    fn verify_schema_integrity(&self) -> std::result::Result<(), String> {
+    fn verify_schema_integrity(&self) -> std::result::Result<(), CartridgeProbeError> {
         self.model_family()?;
         if let Some(compat) = &self.checkpoint_compatibility {
-            compat.validate().map_err(|e| e.to_string())?;
+            compat.validate()?;
         }
         if self.widened_slots == 0
             || self.widened_slots > MAX_WIDENED_SLOTS
             || self.base_intermediate_size == 0
         {
-            return Err(format!(
-                "widened_slots ({}) must be in 1..={MAX_WIDENED_SLOTS} and base_intermediate_size ({}) must be > 0",
-                self.widened_slots, self.base_intermediate_size
-            ));
+            return Err(CartridgeProbeError::InvalidSlotWidths {
+                widened_slots: self.widened_slots,
+                max_slots: MAX_WIDENED_SLOTS,
+                base_intermediate_size: self.base_intermediate_size,
+            });
         }
         let base_m = self.base_intermediate_size;
         let max_slot = base_m + self.widened_slots;
@@ -157,25 +196,31 @@ impl SiteAwareCartridgeProbe {
 
         for (s_key, entries) in &self.permanent_static {
             if entries.is_empty() {
-                return Err(format!(
-                    "permanent_static site {s_key} carries an empty slot entry list"
-                ));
+                return Err(CartridgeProbeError::EmptySiteEntries {
+                    scope: "permanent_static".to_string(),
+                    site: s_key.to_string(),
+                });
             }
             let used = static_by_site.entry(*s_key).or_default();
             for e in entries {
                 if e.slot_lo < base_m || e.slot_hi > max_slot || e.slot_lo >= e.slot_hi {
-                    return Err(format!(
-                        "permanent_static slot [{}, {}) out of [{base_m}, {max_slot})",
-                        e.slot_lo, e.slot_hi
-                    ));
+                    return Err(CartridgeProbeError::SlotRangeOutOfBounds {
+                        scope: "permanent_static".to_string(),
+                        slot_lo: e.slot_lo,
+                        slot_hi: e.slot_hi,
+                        base_m,
+                        max_slot,
+                    });
                 }
                 let d = *inferred_d.get_or_insert(e.w_down.len());
-                e.verify_dimensions(d).map_err(|err| err.to_string())?;
+                e.verify_dimensions(d)?;
                 for s in e.slot_lo..e.slot_hi {
                     if !used.insert(s) {
-                        return Err(format!(
-                            "overlapping permanent_static slot {s} on site {s_key}"
-                        ));
+                        return Err(CartridgeProbeError::SlotCollision {
+                            slot: s,
+                            scope: "permanent_static".to_string(),
+                            site: s_key.to_string(),
+                        });
                     }
                 }
                 total_slot_entries += 1;
@@ -183,28 +228,35 @@ impl SiteAwareCartridgeProbe {
         }
 
         for (bank_key, sites) in &self.banks {
+            let scope = format!("bank {bank_key}");
             for (s_key, entries) in sites {
                 if entries.is_empty() {
-                    return Err(format!(
-                        "bank {bank_key} site {s_key} carries an empty slot entry list"
-                    ));
+                    return Err(CartridgeProbeError::EmptySiteEntries {
+                        scope: scope.clone(),
+                        site: s_key.to_string(),
+                    });
                 }
                 let mut used = BTreeSet::new();
                 let st_slots = static_by_site.get(s_key);
                 for e in entries {
                     if e.slot_lo < base_m || e.slot_hi > max_slot || e.slot_lo >= e.slot_hi {
-                        return Err(format!(
-                            "bank {bank_key} slot [{}, {}) out of [{base_m}, {max_slot})",
-                            e.slot_lo, e.slot_hi
-                        ));
+                        return Err(CartridgeProbeError::SlotRangeOutOfBounds {
+                            scope: scope.clone(),
+                            slot_lo: e.slot_lo,
+                            slot_hi: e.slot_hi,
+                            base_m,
+                            max_slot,
+                        });
                     }
                     let d = *inferred_d.get_or_insert(e.w_down.len());
-                    e.verify_dimensions(d).map_err(|err| err.to_string())?;
+                    e.verify_dimensions(d)?;
                     for s in e.slot_lo..e.slot_hi {
                         if !used.insert(s) || st_slots.is_some_and(|st| st.contains(&s)) {
-                            return Err(format!(
-                                "slot {s} collision in bank {bank_key} site {s_key}"
-                            ));
+                            return Err(CartridgeProbeError::SlotCollision {
+                                slot: s,
+                                scope: scope.clone(),
+                                site: s_key.to_string(),
+                            });
                         }
                     }
                     total_slot_entries += 1;
@@ -214,16 +266,10 @@ impl SiteAwareCartridgeProbe {
 
         if let Some(rcpt) = &self.bisimulation_receipt {
             if total_slot_entries == 0 {
-                return Err(
-                    "manifest must contain at least one non-empty slot entry in permanent_static or banks"
-                        .to_string(),
-                );
+                return Err(CartridgeProbeError::EmptyManifestWithReceipt);
             }
             if !rcpt.compute_acceptance().all_passed() {
-                return Err(
-                    "manifest carries a failing bisimulation_receipt (bisimulation_holds() == false)"
-                        .to_string(),
-                );
+                return Err(CartridgeProbeError::FailingBisimulationReceipt);
             }
         }
         Ok(())
@@ -239,10 +285,10 @@ pub(super) fn load_manifest_mode_grammars_and_banks(
             source,
         }
     })?;
-    let probe = SiteAwareCartridgeProbe::from_json_str(&raw).map_err(|detail| {
+    let probe = SiteAwareCartridgeProbe::from_json_str(&raw).map_err(|err| {
         WorkerLaunchError::InvalidCartridgeManifest {
             path: cartridge_path.to_path_buf(),
-            detail,
+            detail: err.to_string(),
         }
     })?;
     let banks = probe.available_banks();

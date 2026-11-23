@@ -338,9 +338,9 @@ pub(super) fn inspect_runtime_provenance_and_site_manifest(
                 .map_err(RuntimeError::from_env_error)?;
             let artifact_family = probe
                 .model_family()
-                .map_err(|detail| WorkerLaunchError::InvalidCartridgeManifest {
+                .map_err(|err| WorkerLaunchError::InvalidCartridgeManifest {
                     path: cartridge.to_path_buf(),
-                    detail,
+                    detail: err.to_string(),
                 })?
                 .map(str::to_string);
             if !options.allow_cartridge_model_mismatch {
