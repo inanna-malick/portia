@@ -7,7 +7,13 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::process::Command;
+
+const TIER1_PATCH_EXPORT_TIMEOUT: Duration = Duration::from_secs(20);
+const GUEST_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+const TIER2_SALVAGE_TIMEOUT: Duration = Duration::from_secs(20);
+const CONTAINER_RM_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Patch salvage receipt emitted by [`GymEpisodeFinalizer::finalize_shielded`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,7 +30,7 @@ async fn run_tier2_docker_exec_salvage(
     container_id: &str,
     workdir: &str,
     base_git_rev: &str,
-) -> Result<String, String> {
+) -> Result<Vec<u8>, String> {
     let script = r#"
 set -eu
 BASE_REV="$1"
@@ -36,14 +42,34 @@ else
   git diff --binary HEAD
 fi
 "#;
-    let out = Command::new("docker")
-        .args(["exec", "-w", workdir, container_id, "sh", "-c", script, "exo-salvage", base_git_rev])
+    let fut = Command::new("docker")
+        .args([
+            "exec",
+            "-w",
+            workdir,
+            container_id,
+            "sh",
+            "-c",
+            script,
+            "exo-salvage",
+            base_git_rev,
+        ])
+        .kill_on_drop(true)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()
-        .await
-        .map_err(|err| format!("failed spawning `docker exec` salvage: {err}"))?;
+        .output();
+
+    let out = match tokio::time::timeout(TIER2_SALVAGE_TIMEOUT, fut).await {
+        Ok(Ok(o)) => o,
+        Ok(Err(err)) => return Err(format!("failed spawning `docker exec` salvage: {err}")),
+        Err(_) => {
+            return Err(format!(
+                "`docker exec` salvage timed out after {}s",
+                TIER2_SALVAGE_TIMEOUT.as_secs()
+            ));
+        }
+    };
 
     if !out.status.success() {
         let stderr_txt = String::from_utf8_lossy(&out.stderr);
@@ -53,21 +79,36 @@ fi
             stderr_txt.trim()
         ));
     }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    Ok(out.stdout)
 }
 
 async fn remove_container_strict(container_id: &str) -> Result<(), GymFinalizerError> {
-    let out = Command::new("docker")
+    let rm_fut = Command::new("docker")
         .args(["rm", "-f", "-v", container_id])
+        .kill_on_drop(true)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()
-        .await
-        .map_err(|err| GymFinalizerError::ContainerCleanupFailed {
-            container_id: container_id.to_string(),
-            detail: err.to_string(),
-        })?;
+        .output();
+
+    let out = match tokio::time::timeout(CONTAINER_RM_TIMEOUT, rm_fut).await {
+        Ok(Ok(o)) => o,
+        Ok(Err(err)) => {
+            return Err(GymFinalizerError::ContainerCleanupFailed {
+                container_id: container_id.to_string(),
+                detail: err.to_string(),
+            });
+        }
+        Err(_) => {
+            return Err(GymFinalizerError::ContainerCleanupFailed {
+                container_id: container_id.to_string(),
+                detail: format!(
+                    "`docker rm -f -v` timed out after {}s",
+                    CONTAINER_RM_TIMEOUT.as_secs()
+                ),
+            });
+        }
+    };
 
     if !out.status.success() {
         let stderr_txt = String::from_utf8_lossy(&out.stderr);
@@ -82,13 +123,13 @@ async fn remove_container_strict(container_id: &str) -> Result<(), GymFinalizerE
     Ok(())
 }
 
-fn write_patch_atomic(patch_path: &Path, content: &str) -> Result<(), String> {
+fn write_patch_atomic(patch_path: &Path, content: &[u8]) -> Result<(), String> {
     let parent = patch_path.parent().unwrap_or_else(|| Path::new("."));
     if !parent.as_os_str().is_empty() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("create_dir_all({}): {e}", parent.display()))?;
     }
-    std::fs::write(patch_path, content.as_bytes())
+    std::fs::write(patch_path, content)
         .map_err(|e| format!("write({}): {e}", patch_path.display()))
 }
 
@@ -183,26 +224,37 @@ impl GymEpisodeFinalizer {
         let join_res = tokio::spawn(async move {
             let mut tier1_err: Option<String> = None;
             let mut salvaged_via_fallback = false;
-            let mut exported_patch: Option<String> = None;
+            let mut exported_patch: Option<Vec<u8>> = None;
 
             if let Some(ref sb) = sandbox {
-                match sb.extract_git_patch_against_base().await {
-                    Ok(patch) => {
-                        exported_patch = Some(patch);
+                match tokio::time::timeout(
+                    TIER1_PATCH_EXPORT_TIMEOUT,
+                    sb.extract_git_patch_against_base(),
+                )
+                .await
+                {
+                    Ok(Ok(patch)) => {
+                        exported_patch = Some(patch.into_bytes());
                     }
-                    Err(err) => {
+                    Ok(Err(err)) => {
                         tier1_err = Some(err.to_string());
                     }
+                    Err(_) => {
+                        tier1_err = Some(format!(
+                            "extract_git_patch_against_base timed out after {}s",
+                            TIER1_PATCH_EXPORT_TIMEOUT.as_secs()
+                        ));
+                    }
                 }
-                let _ = sb.port().shutdown().await;
+                let _ = tokio::time::timeout(GUEST_SHUTDOWN_TIMEOUT, sb.port().shutdown()).await;
             }
             drop(sandbox);
 
             if exported_patch.is_none() {
                 match run_tier2_docker_exec_salvage(&container_id, &workdir, &base_git_rev).await {
-                    Ok(patch) => {
+                    Ok(patch_bytes) => {
                         salvaged_via_fallback = true;
-                        exported_patch = Some(patch);
+                        exported_patch = Some(patch_bytes);
                     }
                     Err(tier2_err) => {
                         // Always remove the container before returning the export error (`0` `docker rmi`).
@@ -219,8 +271,8 @@ impl GymEpisodeFinalizer {
                 }
             }
 
-            let patch_text = exported_patch.unwrap_or_default();
-            if let Err(write_err) = write_patch_atomic(&patch_output_path, &patch_text) {
+            let patch_bytes = exported_patch.unwrap_or_default();
+            if let Err(write_err) = write_patch_atomic(&patch_output_path, &patch_bytes) {
                 let _ = remove_container_strict(&container_id).await;
                 return Err(GymFinalizerError::PatchExportFailed {
                     container_id,
@@ -234,7 +286,7 @@ impl GymEpisodeFinalizer {
                 task_id,
                 container_id,
                 patch_path: patch_output_path,
-                patch_bytes: patch_text.len(),
+                patch_bytes: patch_bytes.len(),
                 salvaged_via_fallback,
                 container_removed: true,
             })
