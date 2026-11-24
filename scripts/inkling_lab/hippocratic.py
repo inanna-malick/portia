@@ -23,7 +23,8 @@ import torch.nn.functional as F
 
 from inkling_worker.deflation import shannon_entropy_weighted_kl
 from inkling_worker.sidecar_banks import VisitStepSidecarBank
-from worker_common.banks import INKLING_2_MINI_3PASS
+from worker_common.banks import BASE_BANK, INKLING_2_MINI_3PASS
+from worker_common.inkling_loop_pass import patch_inkling_experts_sync_free
 
 from .capture_runner import (
     RolloutResult,
@@ -388,7 +389,7 @@ def _teacher_forced_softcapped_logits(
     eval_start_pos: int,
     *,
     sidecar_bank: Any = None,
-    active_bank: str = "Base",
+    active_bank: str = BASE_BANK,
 ) -> torch.Tensor:
     """Compute `[T_eval, V_unpadded]` softcapped logits predicting `full_token_ids[eval_start_pos:]`."""
     tm, cfg = unwrap_inkling_text_model(model)
@@ -407,7 +408,7 @@ def _teacher_forced_softcapped_logits(
             role_bank=None,
             allow_exo_role_fallback=False,
         )
-        eff_bank = "Base"
+        eff_bank = BASE_BANK
 
     with torch.no_grad():
         inp = torch.tensor([list(full_token_ids)], dtype=torch.long, device=dev)
@@ -462,6 +463,9 @@ def run_hippocratic_preflight(
         if checkpoint_dir is None:
             raise ValueError("checkpoint_dir or pre-loaded (model, tokenizer) required")
         model, tokenizer = load_inkling_model_and_tokenizer(checkpoint_dir)
+        base_patch_handle = None
+    else:
+        base_patch_handle = patch_inkling_experts_sync_free(model)
 
     assert_zero_forward_hooks(model, "run_hippocratic_preflight::entry")
 
@@ -556,51 +560,59 @@ def run_hippocratic_preflight(
         overall_trunc_pct = (100.0 * total_cot_trunc / total_prompts) if total_prompts > 0 else 0.0
         return hab_results, overall_max_kl_h, overall_trunc_pct
 
-    if patched_model is not None:
-        habitats_out, max_kl_h, trunc_pct_all = _eval_against(patched_model)
-        assert_zero_forward_hooks(patched_model, "run_hippocratic_preflight::exit_patched")
-    elif patched_checkpoint_dir is not None:
-        assert_zero_forward_hooks(model, "run_hippocratic_preflight::pre_unload_base")
-        del model
-        model = None
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-        p_mod, _ = load_inkling_model_and_tokenizer(patched_checkpoint_dir)
-        try:
-            habitats_out, max_kl_h, trunc_pct_all = _eval_against(p_mod)
-            assert_zero_forward_hooks(p_mod, "run_hippocratic_preflight::exit_patched_ckpt")
-        finally:
-            del p_mod
+    try:
+        if patched_model is not None:
+            with patch_inkling_experts_sync_free(patched_model):
+                habitats_out, max_kl_h, trunc_pct_all = _eval_against(patched_model)
+            assert_zero_forward_hooks(patched_model, "run_hippocratic_preflight::exit_patched")
+        elif patched_checkpoint_dir is not None:
+            if base_patch_handle is not None:
+                base_patch_handle.unpatch()
+                base_patch_handle = None
+            assert_zero_forward_hooks(model, "run_hippocratic_preflight::pre_unload_base")
+            del model
+            model = None
             gc.collect()
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
-    elif patch_safetensors_path is not None:
-        with InMemorySafetensorsOverlayGuard(model, patch_safetensors_path, is_delta=is_delta):
-            habitats_out, max_kl_h, trunc_pct_all = _eval_against(model)
-    elif cartridge_manifest_path is not None:
-        tm, text_cfg = unwrap_inkling_text_model(model)
-        d_model = int(getattr(text_cfg, "hidden_size", 64))
-        base_moe_inter = int(getattr(text_cfg, "moe_intermediate_size", 32))
-        raw_cart = json.loads(Path(cartridge_manifest_path).read_text(encoding="utf-8"))
-        sc_bank = VisitStepSidecarBank.from_cartridge_manifest(
-            raw_cart,
-            d_model=d_model,
-            base_m=base_moe_inter,
-            topology=INKLING_2_MINI_3PASS,
-            device=next(tm.parameters()).device,
-        )
-        sc_bank.bind_model(model, tm)
-        try:
-            # Evaluate natural non-tool prose strictly under phase-aware `"OrientTrunk"` / `"Base"`
-            # (NEVER `available_banks[0]`, which could be an active tool bank like `"ExoPayload:edit"`!):
-            habitats_out, max_kl_h, trunc_pct_all = _eval_against(
-                model, sc_bank=sc_bank, act_bank="auto"
+            p_mod, _ = load_inkling_model_and_tokenizer(patched_checkpoint_dir)
+            try:
+                habitats_out, max_kl_h, trunc_pct_all = _eval_against(p_mod)
+                assert_zero_forward_hooks(p_mod, "run_hippocratic_preflight::exit_patched_ckpt")
+            finally:
+                del p_mod
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+        elif patch_safetensors_path is not None:
+            with InMemorySafetensorsOverlayGuard(model, patch_safetensors_path, is_delta=is_delta):
+                habitats_out, max_kl_h, trunc_pct_all = _eval_against(model)
+        elif cartridge_manifest_path is not None:
+            tm, text_cfg = unwrap_inkling_text_model(model)
+            d_model = int(getattr(text_cfg, "hidden_size", 64))
+            base_moe_inter = int(getattr(text_cfg, "moe_intermediate_size", 32))
+            raw_cart = json.loads(Path(cartridge_manifest_path).read_text(encoding="utf-8"))
+            sc_bank = VisitStepSidecarBank.from_cartridge_manifest(
+                raw_cart,
+                d_model=d_model,
+                base_m=base_moe_inter,
+                topology=INKLING_2_MINI_3PASS,
+                device=next(tm.parameters()).device,
             )
-        finally:
-            sc_bank.unbind_model()
-    else:
-        habitats_out, max_kl_h, trunc_pct_all = _eval_against(model)
+            sc_bank.bind_model(model, tm)
+            try:
+                # Evaluate natural non-tool prose strictly under phase-aware `"OrientTrunk"` / `"Base"`
+                # (NEVER `available_banks[0]`, which could be an active tool bank like `"ExoPayload:edit"`!):
+                habitats_out, max_kl_h, trunc_pct_all = _eval_against(
+                    model, sc_bank=sc_bank, act_bank="auto"
+                )
+            finally:
+                sc_bank.unbind_model()
+        else:
+            habitats_out, max_kl_h, trunc_pct_all = _eval_against(model)
+    finally:
+        if base_patch_handle is not None:
+            base_patch_handle.unpatch()
 
     if model is not None:
         assert_zero_forward_hooks(model, "run_hippocratic_preflight::exit")

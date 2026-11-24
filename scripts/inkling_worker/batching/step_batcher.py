@@ -9,10 +9,11 @@ own unpadded `bsz = 1, q_len = 1` `slot_b.cache`.
 from __future__ import annotations
 
 import atexit
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Generator
 from dataclasses import dataclass, field
 import json
+import math
 import os
 from pathlib import Path
 import threading
@@ -23,10 +24,20 @@ import torch.nn.functional as F
 
 from qwen_worker.kv_slot import _normalize_kv_slot_id
 from worker_common.banks import (
+    BASE_BANK,
+    ORIENT_TRUNK_BANK,
+    AnchorKind,
     LoopSiteKey,
     coord_to_visit_step,
     visit_step_to_coord,
-    visit_to_cache_idx,
+)
+from worker_common.inkling_loop_pass import (
+    LayerVisitResult,
+    VISIT_41_COMMITMENT_IDX,
+    VisitCallContext,
+    execute_visit_subblocks,
+    run_48_visit_pass,
+    upgrade_inkling_cache_inplace,
 )
 from worker_common.utf8_stream import IncrementalUtf8Decoder
 
@@ -38,9 +49,19 @@ from ..kv_snapshots import (
     enforce_no_record_past,
 )
 from ..sidecar_banks import SidecarMoEWrapper
+from .gpu_deflator import (
+    DEFAULT_DEFLATOR_STEM_TOKENS,
+    GpuVisit41DeflationStepper,
+    append_cgs2_orthonormal_column,
+    save_deflation_basis_safetensors,
+)
+from .radix_siblings import SharedPrefixRadixBranchCache
 
 L23_CLAUSE_ATTN_QUERY_CHUNK_TOKENS: int = 16
 STATES_SAFETENSORS_CACHE_CAP: int = 64
+MAX_DEFLATED_SIBLINGS: int = 8
+MAX_DEFLATED_SIBLING_STEM_TOKENS: int = 256
+DEFAULT_DEFLATED_SIBLING_GAMMA: float = 1.0
 
 _STATES_SAFETENSORS_LOCK = threading.Lock()
 
@@ -61,12 +82,12 @@ class _StatesStreamBuffer:
 _STATES_SAFETENSORS_CACHE: OrderedDict[Path, _StatesStreamBuffer] = OrderedDict()
 
 _CANONICAL_ANCHOR_KINDS: dict[str, str] = {
-    "turn_open_think": "turn_open_think",
-    "cot_mid_realization": "cot_mid_realization",
-    "cot_end_handoff": "cot_end_handoff",
-    "code_fence_hinge": "code_fence_hinge",
-    "post_probe_digest": "post_probe_digest",
-    "post_probe_turn": "post_probe_digest",
+    AnchorKind.TURN_OPEN_THINK.value: AnchorKind.TURN_OPEN_THINK.value,
+    AnchorKind.COT_MID_REALIZATION.value: AnchorKind.COT_MID_REALIZATION.value,
+    AnchorKind.COT_END_HANDOFF.value: AnchorKind.COT_END_HANDOFF.value,
+    AnchorKind.CODE_FENCE_HINGE.value: AnchorKind.CODE_FENCE_HINGE.value,
+    AnchorKind.POST_PROBE_DIGEST.value: AnchorKind.POST_PROBE_DIGEST.value,
+    "post_probe_turn": AnchorKind.POST_PROBE_DIGEST.value,
 }
 
 
@@ -354,6 +375,163 @@ def append_turn_anchor_states_safetensors(
     return base_id
 
 
+def _build_option_c_span_records(
+    *,
+    open_thinking_envelope: bool,
+    resolved_role_bank: str,
+    resolved_orient_bank: str,
+    resolved_plan_bank: str,
+    resolved_payload_bank: str,
+    orient_token_ids: list[int],
+    orient_thinking_md: str,
+    gear: Any,
+    plan_hdr_token_ids: list[int],
+    plan_body_token_ids: list[int],
+    plan_section_md: str | None,
+    chosen_branch: Any,
+    hud_token_ids: list[int],
+    injected_hud: str | None,
+    payload_token_ids: list[int],
+    raw_payload: str,
+    closed_with_end_msg: bool,
+    tok_message_model: int,
+    tok_content_thinking: int,
+    tok_end_message: int,
+    tok_model_end_sampling: int,
+) -> list[dict[str, Any]]:
+    """Construct canonical Option C `PenSpanRecord` dicts satisfying `InklingExoIsaProtocol::verify_pen_schedule`."""
+    spans: list[dict[str, Any]] = []
+
+    def _push_span(
+        phase: str,
+        pen: str,
+        prod_bank: str | None,
+        cons_bank: str,
+        text: str,
+        tids: list[int],
+    ) -> None:
+        spans.append(
+            {
+                "step_index": len(spans),
+                "phase": phase,
+                "pen": pen,
+                "producer_bank": prod_bank,
+                "consumer_bank": cons_bank,
+                "text": text,
+                "token_ids": list(tids),
+            }
+        )
+
+    if open_thinking_envelope:
+        _push_span(
+            "TurnOpenPrefill",
+            "HarnessPen",
+            None,
+            resolved_role_bank,
+            "<|message_model|><|content_thinking|>",
+            [tok_message_model, tok_content_thinking],
+        )
+        if orient_token_ids:
+            _push_span(
+                "ThinkingBody",
+                "PayloadPen",
+                resolved_role_bank,
+                resolved_role_bank,
+                orient_thinking_md,
+                orient_token_ids,
+            )
+        if plan_hdr_token_ids and gear is not None:
+            _push_span(
+                "PostModePrefill",
+                "HarnessPen",
+                None,
+                resolved_plan_bank,
+                gear.section_header_markdown,
+                plan_hdr_token_ids,
+            )
+        if plan_body_token_ids and plan_section_md is not None and gear is not None:
+            plan_body_only = plan_section_md[len(gear.section_header_markdown) :]
+            _push_span(
+                "PlanBody",
+                "PayloadPen",
+                resolved_plan_bank,
+                resolved_plan_bank,
+                plan_body_only,
+                plan_body_token_ids,
+            )
+        _push_span(
+            "PostThinkingPrefill",
+            "HarnessPen",
+            None,
+            resolved_orient_bank,
+            "<|end_message|><|message_model|>",
+            [tok_end_message, tok_message_model],
+        )
+    else:
+        _push_span(
+            "TurnOpenPrefill",
+            "HarnessPen",
+            None,
+            resolved_orient_bank,
+            "<|message_model|>",
+            [tok_message_model],
+        )
+
+    _push_span(
+        "ModeLabel",
+        "RouterPen",
+        resolved_orient_bank,
+        resolved_orient_bank,
+        chosen_branch.token_str,
+        [int(chosen_branch.token_id)],
+    )
+    if hud_token_ids and injected_hud is not None:
+        _push_span(
+            "PostPlanPrefill",
+            "HarnessPen",
+            None,
+            resolved_payload_bank,
+            injected_hud,
+            hud_token_ids,
+        )
+    if payload_token_ids:
+        _push_span(
+            "PayloadBody",
+            "PayloadPen",
+            resolved_payload_bank,
+            resolved_payload_bank,
+            raw_payload,
+            payload_token_ids,
+        )
+    if closed_with_end_msg or not payload_token_ids:
+        _push_span(
+            "PayloadBody",
+            "PayloadPen",
+            resolved_payload_bank,
+            BASE_BANK,
+            "<|end_message|>",
+            [tok_end_message],
+        )
+        _push_span(
+            "TurnComplete",
+            "HarnessPen",
+            None,
+            BASE_BANK,
+            "<|content_model_end_sampling|>",
+            [tok_model_end_sampling],
+        )
+    else:
+        _push_span(
+            "TurnComplete",
+            "HarnessPen",
+            None,
+            BASE_BANK,
+            "<|end_message|><|content_model_end_sampling|>",
+            [tok_end_message, tok_model_end_sampling],
+        )
+    return spans
+
+
 @dataclass(slots=True)
 class BatchStepCursor:
     """Single `q_len = 1` decode step demand for one active slot inside `ContinuousStepBatcher`."""
@@ -366,7 +544,7 @@ class BatchStepCursor:
     capture_layers: list[int] | None = None
     capture_residual: bool = False
     active_thinking: bool = False
-    deflator: Visit41DeflationStepper | None = None
+    deflator: GpuVisit41DeflationStepper | Visit41DeflationStepper | None = None
     observe_passive_v41: bool = False
     clause_token_spans: list[tuple[int, int]] | None = None
     clause_mass_acc: list[float] | None = None
@@ -465,7 +643,7 @@ class ContinuousStepBatcher:
         sb = self.engine.sidecar_bank
         if not sb.is_mounted:
             return post_mlp_batch
-        if all(b == "Base" and not sb._permanent_static for b in resolved_banks):
+        if all(b == BASE_BANK and not sb._permanent_static for b in resolved_banks):
             return post_mlp_batch
 
         coord = visit_step_to_coord(v_step, self.engine.topology)
@@ -478,19 +656,22 @@ class ContinuousStepBatcher:
 
         out = post_mlp_batch.clone()
         for b_key, indices in groups.items():
-            if b_key == "Base" and not sb._permanent_static:
+            if b_key == BASE_BANK and not sb._permanent_static:
                 continue
             if len(indices) == len(resolved_banks):
                 sub_post = post_mlp_batch
                 sub_z = z_pre_batch
             else:
-                idx_t = torch.tensor(indices, dtype=torch.long, device=post_mlp_batch.device)
+                idx_t = torch.cat(
+                    [torch.full((1,), i, dtype=torch.long, device=post_mlp_batch.device) for i in indices],
+                    dim=0,
+                )
                 sub_post = post_mlp_batch.index_select(0, idx_t)
                 sub_z = z_pre_batch.index_select(0, idx_t)
 
             if wrapper is not None:
                 swapped = wrapper.swap_bank(b_key)
-                if swapped == "Base":
+                if swapped == BASE_BANK:
                     patched = sub_post
                 else:
                     delta = wrapper.forward_sidecar_delta(sub_z, pass_idx=coord.visit)
@@ -510,14 +691,9 @@ class ContinuousStepBatcher:
             return []
 
         eng = self.engine
-        tm = eng.text_model
         cfg = eng.text_config
         topo = eng.topology
         dev = eng.device
-        dtype = next(tm.parameters()).dtype
-        loop_start = int(cfg.loop_layer_index_start)
-        loop_end = int(cfg.loop_layer_index_end)
-        n_layers = int(cfg.num_hidden_layers)
         total_steps = topo.total_visit_steps
         b_sz = len(cursors)
         if b_sz > self.max_observed_batch_size:
@@ -535,12 +711,14 @@ class ContinuousStepBatcher:
         for cur in cursors:
             eng._ensure_slot_resident(cur.slot)
             if cur.slot.cache is None:
-                cur.slot.cache = create_inkling_loop_cache(cfg)
+                cur.slot.cache = create_inkling_loop_cache(cfg, device=dev)
+            else:
+                upgrade_inkling_cache_inplace(cur.slot.cache, cfg, device=dev)
             enforce_no_record_past(cur.slot.cache)
             if cur.record_token:
                 eng._record_forwarded_tokens(cur.slot, cur.resolved_bank, [int(cur.token_id)])
             past_seen = int(cur.slot.cache.get_seq_length())
-            pos_ids_per_slot.append(torch.tensor([[past_seen]], dtype=torch.long, device=dev))
+            pos_ids_per_slot.append(torch.full((1, 1), past_seen, dtype=torch.long, device=dev))
             resolved_banks.append(cur.resolved_bank)
 
             st_map: dict[int, str] = {}
@@ -572,166 +750,137 @@ class ContinuousStepBatcher:
         def _vec_1d(t_1d: torch.Tensor) -> list[float]:
             return [float(x) for x in t_1d.detach().to("cpu", dtype=torch.float32).tolist()]
 
-        with torch.no_grad():
-            input_ids = torch.tensor([[int(c.token_id)] for c in cursors], dtype=torch.long, device=dev)
-            hidden = tm.embed_tokens(input_ids)  # [B, 1, D]
-            block_states = hidden.new_zeros(b_sz, 1, 0, int(cfg.hidden_size))
-
-            def _run_batched_visit(
-                v_step: int,
-                layer_idx: int,
-                h_in: torch.Tensor,
-                b_states: torch.Tensor,
-                messages: torch.Tensor | None = None,
-            ) -> tuple[torch.Tensor, torch.Tensor]:
-                lyr = tm.layers[layer_idx]
-                c_idx = visit_to_cache_idx(v_step, topo)
-                block_res = h_in
-                mlp_msg = None
-
-                if lyr.attention_type == "sliding_attention":
-                    h_a = lyr.attention_input(b_states, h_in)[0] if lyr.attention_input is not None else h_in
-                    if messages is None:
-                        q_in = k_in = v_in = lyr.input_layernorm(h_a).to(dtype)
-                    else:
-                        qm, km, vm, mlp_msg = messages.unbind(-2)
-                        q_in = lyr.input_layernorm(lyr.q_message_gate(h_a, qm)).to(dtype)
-                        k_in = lyr.input_layernorm(lyr.k_message_gate(h_a, km)).to(dtype)
-                        v_in = lyr.input_layernorm(lyr.v_message_gate(h_a, vm)).to(dtype)
-                else:
-                    if lyr.attention_input is None:
-                        qh = kh = vh = h_in
-                    else:
-                        qh, kh, vh = lyr.attention_input(b_states, h_in)
-                    if messages is not None:
-                        qm, km, vm, mlp_msg = messages.unbind(-2)
-                        qh = lyr.q_message_gate(qh, qm)
-                        kh = lyr.k_message_gate(kh, km)
-                        vh = lyr.v_message_gate(vh, vm)
-                    q_in = lyr.q_input_layernorm(qh).to(dtype)
-                    k_in = lyr.k_input_layernorm(kh).to(dtype)
-                    v_in = lyr.v_input_layernorm(vh).to(dtype)
-
-                # Subblock-split: step each slot's `self_attn` + `ShortConv` on its unpadded `bsz=1` cache!
-                attn_parts: list[torch.Tensor] = []
-                for b_i, cur in enumerate(cursors):
-                    q_b = q_in[b_i : b_i + 1]
-                    k_b = k_in[b_i : b_i + 1]
-                    v_b = v_in[b_i : b_i + 1]
-                    ac_b = eng.decode_kernels.forward_layer_attn_and_post_conv_1tok(
-                        lyr, q_b, k_b, v_b, pos_ids_per_slot[b_i], cur.slot.cache, c_idx
-                    )
-                    if (
-                        v_step == total_steps - 1
-                        and cur.clause_token_spans
-                        and cur.clause_mass_acc is not None
-                    ):
-                        full_k_b = cur.slot.cache.layers[c_idx].keys
-                        compute_l23_post_sink_clause_mass_step(
-                            lyr.self_attn,
-                            q_b,
-                            pos_ids_per_slot[b_i],
-                            full_k_b,
-                            cur.clause_token_spans,
-                            cur.clause_mass_acc,
-                        )
-                    attn_parts.append(ac_b)
-                attn_conv = attn_parts[0] if b_sz == 1 else torch.cat(attn_parts, dim=0)
-
-                res = h_m = attn_conv.float()
-                if lyr.is_block_boundary:
-                    b_next = torch.cat([b_states, block_res.unsqueeze(-2)], dim=-2)
-                else:
-                    b_next = b_states
-                    res = h_m = block_res.float() + h_m
-
-                h_m_pre = lyr.mlp_input(b_next, h_m)[0]
-                if mlp_msg is not None:
-                    h_m_pre = lyr.mlp_message_gate(h_m_pre, mlp_msg)
-                z_pre = lyr.post_attention_layernorm(h_m_pre).to(dtype)  # [B, 1, D]
-
-                for b_i, cur in enumerate(cursors):
-                    st_map = site_targets_per_slot[b_i]
-                    lt_map = layer_targets_per_slot[b_i]
-                    if v_step in st_map or v_step in lt_map:
-                        rec: dict[str, list[float]] = {"pre_mlp": _vec_1d(z_pre[b_i, 0])}
-                        if cur.capture_residual:
-                            rec["residual"] = _vec_1d(h_m_pre[b_i, 0])
-                        if v_step in st_map:
-                            results[b_i].captured_sites[st_map[v_step]] = rec
-                        if v_step in lt_map:
-                            results[b_i].captured_layers[lt_map[v_step]] = dict(rec)
-
-                # Shared `[B, 1, D]` `128`-expert `SparseMoeBlock` pass (reads MoE weights ONCE across all B!):
-                mlp_out = lyr.mlp(z_pre)
-
-                post_parts = [
-                    eng.decode_kernels.forward_post_mlp_conv_1tok(
-                        lyr, mlp_out[b_i : b_i + 1], cursors[b_i].slot.cache, c_idx
-                    )
-                    for b_i in range(b_sz)
-                ]
-                post_mlp = post_parts[0] if b_sz == 1 else torch.cat(post_parts, dim=0)
-                post_mlp = self._apply_batched_sidecar_at_visit(
-                    v_step, layer_idx, post_mlp, z_pre, resolved_banks
+        def _attn_and_post_conv_batched(
+            ctx: VisitCallContext,
+            q_in: torch.Tensor,
+            k_in: torch.Tensor,
+            v_in: torch.Tensor,
+        ) -> torch.Tensor:
+            lyr = ctx.decoder_layer
+            c_idx = ctx.cache_layer_idx
+            v_step = ctx.visit_idx
+            attn_parts: list[torch.Tensor] = []
+            for b_i, cur in enumerate(cursors):
+                q_b = q_in[b_i : b_i + 1]
+                k_b = k_in[b_i : b_i + 1]
+                v_b = v_in[b_i : b_i + 1]
+                ac_b = eng.decode_kernels.forward_layer_attn_and_post_conv_1tok(
+                    lyr, q_b, k_b, v_b, pos_ids_per_slot[b_i], cur.slot.cache, c_idx
                 )
-                h_out = (res + post_mlp).to(dtype)
-
-                if any(
-                    (c.active_thinking or c.observe_passive_v41) and c.deflator is not None and v_step == c.deflator.target_visit
-                    for c in cursors
+                if (
+                    v_step == total_steps - 1
+                    and cur.clause_token_spans
+                    and cur.clause_mass_acc is not None
                 ):
-                    h_cloned: torch.Tensor | None = None
-                    for b_i, cur in enumerate(cursors):
-                        if cur.deflator is None or v_step != cur.deflator.target_visit:
-                            continue
-                        if cur.active_thinking:
-                            upd = cur.deflator.step_visit(v_step, h_out[b_i : b_i + 1], active_thinking=True)
-                            if upd is not h_out[b_i : b_i + 1]:
-                                if h_cloned is None:
-                                    h_cloned = h_out.clone()
-                                h_cloned[b_i : b_i + 1] = upd
-                        elif cur.observe_passive_v41:
-                            cur.deflator.observe_passive_turn_vector(h_out[b_i : b_i + 1])
-                    if h_cloned is not None:
-                        h_out = h_cloned
+                    full_k_b = cur.slot.cache.layers[c_idx].keys
+                    compute_l23_post_sink_clause_mass_step(
+                        lyr.self_attn,
+                        q_b,
+                        pos_ids_per_slot[b_i],
+                        full_k_b,
+                        cur.clause_token_spans,
+                        cur.clause_mass_acc,
+                    )
+                attn_parts.append(ac_b)
+            return attn_parts[0] if b_sz == 1 else torch.cat(attn_parts, dim=0)
 
-                for b_i in range(b_sz):
-                    anc_map = anchor_step_pos_per_slot[b_i]
-                    if anc_map is not None and v_step in anc_map:
-                        anc_pos = anc_map[v_step]
-                        z_buf = anchor_z_per_slot[b_i]
-                        h_buf = anchor_h_per_slot[b_i]
-                        assert z_buf is not None and h_buf is not None
-                        z_buf[anc_pos].copy_(z_pre[b_i, 0].detach().to(device="cpu", dtype=torch.bfloat16))
-                        h_buf[anc_pos].copy_(h_out[b_i, 0].detach().to(device="cpu", dtype=torch.bfloat16))
+        def _post_mlp_conv_batched(ctx: VisitCallContext, mlp_out: torch.Tensor) -> torch.Tensor:
+            post_parts = [
+                eng.decode_kernels.forward_post_mlp_conv_1tok(
+                    ctx.decoder_layer, mlp_out[b_i : b_i + 1], cursors[b_i].slot.cache, ctx.cache_layer_idx
+                )
+                for b_i in range(b_sz)
+            ]
+            return post_parts[0] if b_sz == 1 else torch.cat(post_parts, dim=0)
 
-                return h_out, b_next
+        def _sidecar_hook(
+            v_step: int,
+            layer_idx: int,
+            post_mlp: torch.Tensor,
+            z_pre: torch.Tensor,
+        ) -> torch.Tensor:
+            return self._apply_batched_sidecar_at_visit(v_step, layer_idx, post_mlp, z_pre, resolved_banks)
 
-            v_cursor = 0
-            for l_i in range(loop_start):
-                hidden, block_states = _run_batched_visit(v_cursor, l_i, hidden, block_states)
-                v_cursor += 1
-            pre_h, pre_b = hidden, block_states
-            n_pre_b = int(pre_b.shape[-2])
-            for l_i in range(loop_start, loop_end):
-                hidden, block_states = _run_batched_visit(v_cursor, l_i, hidden, block_states)
-                v_cursor += 1
-            for _pass in range(1, int(cfg.loop_num_passes)):
-                prev_b = block_states[..., n_pre_b + 1 :, :]
-                prev_h = hidden
-                hidden, block_states = pre_h, pre_b
-                for loop_li, l_i in enumerate(range(loop_start, loop_end)):
-                    msgs = tm.message_input(prev_b, prev_h, loop_li)
-                    hidden, block_states = _run_batched_visit(v_cursor, l_i, hidden, block_states, msgs)
-                    v_cursor += 1
-            for l_i in range(loop_end, n_layers):
-                hidden, block_states = _run_batched_visit(v_cursor, l_i, hidden, block_states)
-                v_cursor += 1
+        def _execute_batched_visit(ctx: VisitCallContext) -> LayerVisitResult:
+            v_res = execute_visit_subblocks(
+                ctx,
+                attn_and_post_conv_fn=_attn_and_post_conv_batched,
+                post_mlp_conv_fn=_post_mlp_conv_batched,
+                post_mlp_hook=_sidecar_hook,
+            )
+            v_step = ctx.visit_idx
+            h_out = v_res.hidden_states
+            z_pre = v_res.mlp_in
+            assert z_pre is not None
 
-            final_last = tm.final_input(block_states, hidden)[0]
-            normed_last = tm.norm(final_last).to(dtype)
-            logits_batch = eng.model.logit_softcap(eng.model.lm_head(normed_last).float())  # [B, 1, V]
+            if any(
+                (c.active_thinking or c.observe_passive_v41)
+                and c.deflator is not None
+                and v_step == c.deflator.target_visit
+                for c in cursors
+            ):
+                h_cloned: torch.Tensor | None = None
+                for b_i, cur in enumerate(cursors):
+                    if cur.deflator is None or v_step != cur.deflator.target_visit:
+                        continue
+                    if cur.active_thinking:
+                        upd = cur.deflator.step_visit(v_step, h_out[b_i : b_i + 1], active_thinking=True)
+                        if upd is not h_out[b_i : b_i + 1]:
+                            if h_cloned is None:
+                                h_cloned = h_out.clone()
+                            h_cloned[b_i : b_i + 1] = upd
+                    elif cur.observe_passive_v41:
+                        cur.deflator.observe_passive_turn_vector(h_out[b_i : b_i + 1])
+                if h_cloned is not None:
+                    h_out = h_cloned
+                    v_res.hidden_states = h_out
+
+            for b_i, cur in enumerate(cursors):
+                st_map = site_targets_per_slot[b_i]
+                lt_map = layer_targets_per_slot[b_i]
+                if v_step in st_map or v_step in lt_map:
+                    rec: dict[str, list[float]] = {"pre_mlp": _vec_1d(z_pre[b_i, 0])}
+                    if cur.capture_residual:
+                        rec["residual"] = _vec_1d(h_out[b_i, 0])
+                    if v_step in st_map:
+                        results[b_i].captured_sites[st_map[v_step]] = rec
+                    if v_step in lt_map:
+                        results[b_i].captured_layers[lt_map[v_step]] = dict(rec)
+
+                anc_map = anchor_step_pos_per_slot[b_i]
+                if anc_map is not None and v_step in anc_map:
+                    anc_pos = anc_map[v_step]
+                    z_buf = anchor_z_per_slot[b_i]
+                    h_buf = anchor_h_per_slot[b_i]
+                    assert z_buf is not None and h_buf is not None
+                    z_buf[anc_pos].copy_(z_pre[b_i, 0].detach().to(device="cpu", dtype=torch.bfloat16))
+                    h_buf[anc_pos].copy_(h_out[b_i, 0].detach().to(device="cpu", dtype=torch.bfloat16))
+
+            return v_res
+
+        with torch.no_grad():
+            input_ids = (
+                torch.full((1, 1), int(cursors[0].token_id), dtype=torch.long, device=dev)
+                if b_sz == 1
+                else torch.cat(
+                    [torch.full((1, 1), int(c.token_id), dtype=torch.long, device=dev) for c in cursors],
+                    dim=0,
+                )
+            )
+            position_ids = pos_ids_per_slot[0] if b_sz == 1 else torch.cat(pos_ids_per_slot, dim=0)
+            pass_out = run_48_visit_pass(
+                eng.model,
+                input_ids,
+                position_ids=position_ids,
+                use_cache=False,
+                logits_to_keep=1,
+                return_logits=True,
+                layer_executor=_execute_batched_visit,
+                build_hf_masks=False,
+                topology=topo,
+            )
+            assert pass_out.logits is not None
+            logits_batch = pass_out.logits  # [B, 1, V]
 
             for b_i, cur in enumerate(cursors):
                 l_1d = logits_batch[b_i, 0, :].detach().float()
@@ -792,8 +941,8 @@ class ContinuousStepBatcher:
         if pre_snap_id is not None and str(pre_snap_id).strip():
             slot.snapshots.save_snapshot(str(pre_snap_id), slot)
 
-        resolved_role_bank = eng.sidecar_bank.resolve_bank_key(req.get("role_stance_bank", "Base"))
-        resolved_orient_bank = eng.sidecar_bank.resolve_bank_key(req.get("orient_bank", "OrientTrunk"))
+        resolved_role_bank = eng.sidecar_bank.resolve_bank_key(req.get("role_stance_bank", BASE_BANK))
+        resolved_orient_bank = eng.sidecar_bank.resolve_bank_key(req.get("orient_bank", ORIENT_TRUNK_BANK))
         if "role_stance_bank" in req and req.get("role_stance_bank") is not None:
             slot.role_bank = resolved_role_bank
 
@@ -863,30 +1012,33 @@ class ContinuousStepBatcher:
         orient_anchor_snapshots: list[tuple[torch.Tensor, torch.Tensor]] = []
 
         raw_deflator_spec = req.get("visit41_deflator")
-        max_plan_budget = max(
-            (b.plan_gear_shift.max_plan_tokens for b in branches if b.plan_gear_shift is not None),
-            default=0,
-        )
-        deflator_budget = max(64, max_orient_tokens + max_plan_budget + 4)
+        if isinstance(raw_deflator_spec, dict):
+            deflator_budget = max(0, int(raw_deflator_spec.get("stem_tokens", DEFAULT_DEFLATOR_STEM_TOKENS)))
+        else:
+            deflator_budget = DEFAULT_DEFLATOR_STEM_TOKENS
         prior_v41_hist = list(slot.visit41_turn_history)
         if raw_deflator_spec is not None:
-            deflator = Visit41DeflationStepper.from_wire_spec(
+            deflator = GpuVisit41DeflationStepper.from_wire_spec(
                 raw_deflator_spec,
                 d_model=eng.d_model,
                 device=eng.device,
                 max_tokens=deflator_budget,
+                stem_tokens=deflator_budget,
                 prior_turn_history=prior_v41_hist,
             )
         else:
-            deflator = Visit41DeflationStepper(
+            deflator = GpuVisit41DeflationStepper(
                 mu_bg=torch.zeros((eng.d_model,), dtype=torch.float64, device=eng.device),
                 q_k=torch.empty((eng.d_model, 0), dtype=torch.float64, device=eng.device),
                 gamma=1.0,
                 max_tokens=deflator_budget,
+                stem_tokens=deflator_budget,
                 rut_cosine_threshold=0.98,
                 auto_deflate_on_rut=True,
                 max_rut_lag=DEFAULT_MAX_RUT_LAG,
                 prior_turn_history=prior_v41_hist,
+                device=eng.device,
+                armed=False,
             )
 
         orient_token_ids: list[int] = []
@@ -894,9 +1046,8 @@ class ContinuousStepBatcher:
         plan_hdr_token_ids: list[int] = []
         plan_body_token_ids: list[int] = []
         plan_section_md: str | None = None
-        resolved_plan_bank = "Base"
+        resolved_plan_bank = BASE_BANK
         thinking_truncated = False
-        internal_rollback_key = "__internal_pre_thinking_rollback__"
 
         def _forward_chunk_on_slot(
             bank_key: str,
@@ -963,7 +1114,7 @@ class ContinuousStepBatcher:
 
         if open_thinking_envelope:
             if strip_thinking:
-                slot.snapshots.save_snapshot(internal_rollback_key, slot)
+                slot._pre_thinking_rollback_snap = slot.snapshots.capture_detached_snapshot(slot)
 
             # Beat 1 (Orient): prefill `<|message_model|><|content_thinking|>` under `role_stance_bank`
             open_think = [TOK_MESSAGE_MODEL, TOK_CONTENT_THINKING]
@@ -1077,13 +1228,9 @@ class ContinuousStepBatcher:
                 clause_mass_acc[:] = pre_lookahead_clause_mass
             resolved_plan_bank = eng.sidecar_bank.resolve_bank_key(gear.plan_bank)
             if gear.arm_visit41_deflator and deflator is not None:
-                deflator.arm()
-            elif (
-                raw_deflator_spec is None
-                and deflator is not None
-                and int(deflator._dynamic_rut_q.shape[1]) == 0
-            ):
-                deflator.disarm()
+                deflator.arm(reset_window_budget=(raw_deflator_spec is None))
+            elif raw_deflator_spec is None and deflator is not None:
+                deflator.disarm_explicit()
 
             plan_hdr_token_ids = eng.plain_codec.encode_plain(gear.section_header_markdown)
             if plan_hdr_token_ids:
@@ -1283,10 +1430,11 @@ class ContinuousStepBatcher:
             )
 
         close_tokens = [TOK_END_MESSAGE, TOK_MODEL_END_SAMPLING]
-        want_digest_anchor = need_anchors and "post_probe_digest" in parsed_anchor_kinds
+        want_digest_anchor = need_anchors and AnchorKind.POST_PROBE_DIGEST.value in parsed_anchor_kinds
         if open_thinking_envelope and strip_thinking and not thinking_truncated:
-            slot.snapshots.restore_snapshot(internal_rollback_key, slot)
-            slot.snapshots._snapshots.pop(internal_rollback_key, None)
+            if slot._pre_thinking_rollback_snap is not None:
+                slot.snapshots.restore_snapshot_object(slot._pre_thinking_rollback_snap, slot)
+                slot._pre_thinking_rollback_snap = None
 
             if capture_sites:
                 cs_re, _ = yield from _forward_chunk_on_slot(
@@ -1318,37 +1466,41 @@ class ContinuousStepBatcher:
                     track_clause_mass=False,
                 )
             _, anc_close = yield from _forward_chunk_on_slot(
-                "Base",
+                BASE_BANK,
                 close_tokens,
                 track_clause_mass=False,
                 want_anchor=want_digest_anchor,
             )
             if anc_close is not None:
-                captured_anchors_by_kind["post_probe_digest"] = anc_close
+                captured_anchors_by_kind[AnchorKind.POST_PROBE_DIGEST.value] = anc_close
         else:
-            if strip_thinking:
-                slot.snapshots._snapshots.pop(internal_rollback_key, None)
+            slot._pre_thinking_rollback_snap = None
             _, anc_close = yield from _forward_chunk_on_slot(
-                "Base",
+                BASE_BANK,
                 close_tokens,
                 want_anchor=want_digest_anchor,
             )
             if anc_close is not None:
-                captured_anchors_by_kind["post_probe_digest"] = anc_close
+                captured_anchors_by_kind[AnchorKind.POST_PROBE_DIGEST.value] = anc_close
 
         # Update per-slot whitened `Visit-41` turn history AFTER any internal thinking-strip restore:
         v41_max_lag4_cos: float | None = None
         if deflator is not None:
-            v41_max_lag4_cos = deflator.v41_whitened_max_lag4_cos
-            v_turn = deflator.finalized_turn_whitened_vector()
-            if v_turn is not None:
-                slot.visit41_turn_history.append(v_turn)
+            summary = deflator.read_turn_summary_cpu()
+            v41_max_lag4_cos = summary.prior_turn_max_lag4_cos
+            if summary.turn_vector_cpu is not None:
+                slot.visit41_turn_history.append(summary.turn_vector_cpu)
                 if len(slot.visit41_turn_history) > 16:
                     del slot.visit41_turn_history[: len(slot.visit41_turn_history) - 16]
             eng.last_visit41_telemetry = {
-                "steps_applied": deflator.steps_applied,
-                "rut_events": deflator.rut_events,
-                "max_adjacent_cosine": deflator.max_adjacent_cosine,
+                "steps_applied": summary.steps_applied,
+                "rut_events": summary.rut_events,
+                "max_adjacent_cosine": (
+                    summary.v41_whitened_max_lag4_cos
+                    if summary.v41_whitened_max_lag4_cos is not None
+                    else -1.0
+                ),
+                "intra_turn_max_lag4_cos": summary.intra_turn_max_lag4_cos,
                 "v41_whitened_max_lag4_cos": v41_max_lag4_cos,
             }
 
@@ -1360,8 +1512,8 @@ class ContinuousStepBatcher:
         visit41_anchor_id: int | None = None
         if need_anchors and anchor_site_steps is not None:
             fallback_anc = (
-                captured_anchors_by_kind.get("turn_open_think")
-                or captured_anchors_by_kind.get("cot_end_handoff")
+                captured_anchors_by_kind.get(AnchorKind.TURN_OPEN_THINK.value)
+                or captured_anchors_by_kind.get(AnchorKind.COT_END_HANDOFF.value)
                 or next(iter(captured_anchors_by_kind.values()), None)
             )
             if fallback_anc is not None:
@@ -1373,7 +1525,10 @@ class ContinuousStepBatcher:
                     pair = captured_anchors_by_kind.get(kind, fallback_anc)
                     z_rows.append(pair[0])
                     h_rows.append(pair[1])
-                    if not picked_v41_offset and kind in ("turn_open_think", "cot_end_handoff"):
+                    if not picked_v41_offset and kind in (
+                        AnchorKind.TURN_OPEN_THINK.value,
+                        AnchorKind.COT_END_HANDOFF.value,
+                    ):
                         v41_offset = idx_k
                         picked_v41_offset = True
                 if states_out_path is not None:
@@ -1384,135 +1539,29 @@ class ContinuousStepBatcher:
                     base_aid = eng._allocate_ephemeral_anchor_ids(len(z_rows))
                 visit41_anchor_id = int(base_aid + v41_offset)
 
-        spans: list[dict[str, Any]] = []
-
-        def _push_span(
-            phase: str,
-            pen: str,
-            prod_bank: str | None,
-            cons_bank: str,
-            text: str,
-            tids: list[int],
-        ) -> None:
-            spans.append(
-                {
-                    "step_index": len(spans),
-                    "phase": phase,
-                    "pen": pen,
-                    "producer_bank": prod_bank,
-                    "consumer_bank": cons_bank,
-                    "text": text,
-                    "token_ids": list(tids),
-                }
-            )
-
-        if open_thinking_envelope:
-            _push_span(
-                "TurnOpenPrefill",
-                "HarnessPen",
-                None,
-                resolved_role_bank,
-                "<|message_model|><|content_thinking|>",
-                [TOK_MESSAGE_MODEL, TOK_CONTENT_THINKING],
-            )
-            if orient_token_ids:
-                _push_span(
-                    "ThinkingBody",
-                    "PayloadPen",
-                    resolved_role_bank,
-                    resolved_role_bank,
-                    orient_thinking_md,
-                    orient_token_ids,
-                )
-            if plan_hdr_token_ids and gear is not None:
-                _push_span(
-                    "PostModePrefill",
-                    "HarnessPen",
-                    None,
-                    resolved_plan_bank,
-                    gear.section_header_markdown,
-                    plan_hdr_token_ids,
-                )
-            if plan_body_token_ids and plan_section_md is not None and gear is not None:
-                plan_body_only = plan_section_md[len(gear.section_header_markdown) :]
-                _push_span(
-                    "PlanBody",
-                    "PayloadPen",
-                    resolved_plan_bank,
-                    resolved_plan_bank,
-                    plan_body_only,
-                    plan_body_token_ids,
-                )
-            _push_span(
-                "PostThinkingPrefill",
-                "HarnessPen",
-                None,
-                resolved_orient_bank,
-                "<|end_message|><|message_model|>",
-                [TOK_END_MESSAGE, TOK_MESSAGE_MODEL],
-            )
-        else:
-            _push_span(
-                "TurnOpenPrefill",
-                "HarnessPen",
-                None,
-                resolved_orient_bank,
-                "<|message_model|>",
-                [TOK_MESSAGE_MODEL],
-            )
-
-        _push_span(
-            "ModeLabel",
-            "RouterPen",
-            resolved_orient_bank,
-            resolved_orient_bank,
-            chosen_branch.token_str,
-            [chosen_tok_id],
+        spans = _build_option_c_span_records(
+            open_thinking_envelope=open_thinking_envelope,
+            resolved_role_bank=resolved_role_bank,
+            resolved_orient_bank=resolved_orient_bank,
+            resolved_plan_bank=resolved_plan_bank,
+            resolved_payload_bank=resolved_payload_bank,
+            orient_token_ids=orient_token_ids,
+            orient_thinking_md=orient_thinking_md,
+            gear=gear,
+            plan_hdr_token_ids=plan_hdr_token_ids,
+            plan_body_token_ids=plan_body_token_ids,
+            plan_section_md=plan_section_md,
+            chosen_branch=chosen_branch,
+            hud_token_ids=hud_token_ids,
+            injected_hud=injected_hud,
+            payload_token_ids=payload_token_ids,
+            raw_payload=raw_payload,
+            closed_with_end_msg=closed_with_end_msg,
+            tok_message_model=TOK_MESSAGE_MODEL,
+            tok_content_thinking=TOK_CONTENT_THINKING,
+            tok_end_message=TOK_END_MESSAGE,
+            tok_model_end_sampling=TOK_MODEL_END_SAMPLING,
         )
-        if hud_token_ids and injected_hud is not None:
-            _push_span(
-                "PostPlanPrefill",
-                "HarnessPen",
-                None,
-                resolved_payload_bank,
-                injected_hud,
-                hud_token_ids,
-            )
-        if payload_token_ids:
-            _push_span(
-                "PayloadBody",
-                "PayloadPen",
-                resolved_payload_bank,
-                resolved_payload_bank,
-                raw_payload,
-                payload_token_ids,
-            )
-        if closed_with_end_msg:
-            _push_span(
-                "PayloadBody",
-                "PayloadPen",
-                resolved_payload_bank,
-                "Base",
-                "<|end_message|>",
-                [TOK_END_MESSAGE],
-            )
-            _push_span(
-                "TurnComplete",
-                "HarnessPen",
-                None,
-                "Base",
-                "<|content_model_end_sampling|>",
-                [TOK_MODEL_END_SAMPLING],
-            )
-        else:
-            _push_span(
-                "TurnComplete",
-                "HarnessPen",
-                None,
-                "Base",
-                "<|end_message|><|content_model_end_sampling|>",
-                [TOK_END_MESSAGE, TOK_MODEL_END_SAMPLING],
-            )
 
         out: dict[str, Any] = {
             "channel": chosen_branch.channel,
@@ -1616,3 +1665,1223 @@ class ContinuousStepBatcher:
             "status": "generated_span_batch",
             "outputs": final_outputs,
         }
+
+    def generate_deflated_siblings(
+        self,
+        req: dict[str, Any],
+        *,
+        default_kv_slot: str = "default",
+    ) -> dict[str, Any]:
+        """Execute two-stage `GenerateDeflatedSiblings` (`ADR-03`, `ADR-10`, `D1`, `D4`, `D5`) over
+        `SharedPrefixRadixBranchCache`:
+        - Stage A (`0..stem_tokens` sequential stems): harvest orthogonal `Visit-41` (`17@2` `resid_post`)
+          commitment vectors via `GpuVisit41DeflationStepper` + `fp64` `CGS2`, leaving `slot.cache` untouched.
+        - Stage B (`[B <= K, 1, D]` batched continuation): complete all `K` siblings' Option-C `4`-beat turns."""
+        from ..engine import (
+            DEFAULT_EXO_MAX_TURN_TOKENS,
+            DEFAULT_EXO_MIN_P,
+            DEFAULT_EXO_TEMPERATURE,
+            TOK_CONTENT_THINKING,
+            TOK_END_MESSAGE,
+            TOK_MESSAGE_MODEL,
+            TOK_MODEL_END_SAMPLING,
+            _parse_site_coord_item,
+        )
+
+        if not isinstance(req, dict):
+            raise ValueError("generate_deflated_siblings requires a JSON request object")
+        inner = req["request"] if isinstance(req.get("request"), dict) else req
+
+        base_turn = inner.get("base_turn")
+        if not isinstance(base_turn, dict):
+            raise ValueError("generate_deflated_siblings requires a JSON object in 'base_turn'")
+
+        if "k_siblings" not in inner or inner["k_siblings"] is None:
+            raise ValueError("generate_deflated_siblings requires 'k_siblings'")
+        k_siblings = int(inner["k_siblings"])
+        if not 1 <= k_siblings <= MAX_DEFLATED_SIBLINGS:
+            raise ValueError(
+                f"ExoDeflatedSiblingsRequest.k_siblings ({k_siblings}) must be in 1..={MAX_DEFLATED_SIBLINGS}"
+            )
+
+        stem_raw = inner.get("stem_tokens", DEFAULT_DEFLATOR_STEM_TOKENS)
+        stem_tokens = int(DEFAULT_DEFLATOR_STEM_TOKENS if stem_raw is None else stem_raw)
+        if not 1 <= stem_tokens <= MAX_DEFLATED_SIBLING_STEM_TOKENS:
+            raise ValueError(
+                f"ExoDeflatedSiblingsRequest.stem_tokens ({stem_tokens}) must be in 1..={MAX_DEFLATED_SIBLING_STEM_TOKENS}"
+            )
+
+        gamma_raw = inner.get("gamma", DEFAULT_DEFLATED_SIBLING_GAMMA)
+        gamma = float(DEFAULT_DEFLATED_SIBLING_GAMMA if gamma_raw is None else gamma_raw)
+        if not math.isfinite(gamma) or not 0.0 < gamma <= 2.0:
+            raise ValueError(f"ExoDeflatedSiblingsRequest.gamma ({gamma}) must be finite and in (0, 2]")
+
+        whitener_spec = inner.get("whitener_spec")
+        if whitener_spec is not None:
+            if not isinstance(whitener_spec, dict):
+                raise ValueError("ExoDeflatedSiblingsRequest.whitener_spec must be a JSON object or null")
+            ws_gamma = float(whitener_spec.get("gamma", 1.0))
+            if not math.isfinite(ws_gamma) or ws_gamma < 0.0:
+                raise ValueError(f"whitener_spec.gamma ({ws_gamma}) must be finite and >= 0.0")
+            ws_lag = int(whitener_spec.get("max_rut_lag", DEFAULT_MAX_RUT_LAG))
+            if ws_lag < 1:
+                raise ValueError("whitener_spec.max_rut_lag must be >= 1")
+            ws_thresh = whitener_spec.get("rut_cosine_threshold")
+            if ws_thresh is not None and not math.isfinite(float(ws_thresh)):
+                raise ValueError("whitener_spec.rut_cosine_threshold must be finite")
+            for row in whitener_spec.get("prior_whitened_vectors") or ():
+                if not isinstance(row, (list, tuple)) or any(not math.isfinite(float(v)) for v in row):
+                    raise ValueError("whitener_spec.prior_whitened_vectors contains non-finite value")
+
+        raw_branches = base_turn.get("branches")
+        if not isinstance(raw_branches, list) or not raw_branches:
+            raise ValueError("generate_deflated_siblings requires non-empty base_turn.branches")
+
+        eng = self.engine
+        branches = []
+        seen_channels: set[str] = set()
+        for raw_b in raw_branches:
+            parsed_b = eng._parse_exo_isa_branch(raw_b)
+            if parsed_b.channel in seen_channels:
+                raise ValueError(
+                    f"Duplicate ExoChannel {parsed_b.channel!r} in ExoDeflatedSiblingsRequest.base_turn.branches"
+                )
+            seen_channels.add(parsed_b.channel)
+            branches.append(parsed_b)
+        eng._guard_exo_isa_branches_ready(
+            branches,
+            allow_unpatched_override=bool(
+                base_turn.get("allow_unpatched_exo_isa", inner.get("allow_unpatched_exo_isa", False))
+            ),
+        )
+
+        sampling = base_turn.get("sampling") if isinstance(base_turn.get("sampling"), dict) else {}
+        temperature = float(
+            sampling["temperature"]
+            if "temperature" in sampling and sampling["temperature"] is not None
+            else (
+                base_turn["temperature"]
+                if "temperature" in base_turn and base_turn["temperature"] is not None
+                else DEFAULT_EXO_TEMPERATURE
+            )
+        )
+        if not math.isfinite(temperature) or temperature < 0.0:
+            raise ValueError(f"base_turn.sampling.temperature ({temperature}) must be finite and >= 0.0")
+        min_p_raw = sampling.get("min_p", base_turn.get("min_p", DEFAULT_EXO_MIN_P))
+        min_p: float | None = float(min_p_raw) if min_p_raw is not None else None
+        if min_p is not None and (not math.isfinite(min_p) or not 0.0 <= min_p <= 1.0):
+            raise ValueError(f"base_turn.sampling.min_p ({min_p}) must be finite and in 0.0..=1.0")
+
+        raw_slot = (
+            base_turn.get("kv_slot")
+            if base_turn.get("kv_slot") is not None
+            else (
+                inner.get("kv_slot")
+                if inner.get("kv_slot") is not None
+                else req.get("kv_slot", default_kv_slot)
+            )
+        )
+        slot_id = _normalize_kv_slot_id(raw_slot)
+        if slot_id not in eng._kv_slots:
+            eng._kv_slots[slot_id] = eng._new_slot_state()
+        slot = eng._kv_slots[slot_id]
+        eng._ensure_slot_resident(slot)
+        if slot.cache is None:
+            slot.cache = create_inkling_loop_cache(eng.text_config, device=eng.device)
+        else:
+            upgrade_inkling_cache_inplace(slot.cache, eng.text_config, device=eng.device)
+        enforce_no_record_past(slot.cache)
+
+        pre_snap_id = base_turn.get("save_pre_turn_snapshot")
+        if pre_snap_id is not None and str(pre_snap_id).strip():
+            slot.snapshots.save_snapshot(str(pre_snap_id), slot)
+
+        shared_prefix_seq_len = int(slot.cache.get_seq_length())
+        dev = eng.device
+        topo = eng.topology
+        total_steps = topo.total_visit_steps
+        d_model = eng.d_model
+        dtype = next(eng.text_model.parameters()).dtype
+
+        resolved_role_bank = eng.sidecar_bank.resolve_bank_key(base_turn.get("role_stance_bank", BASE_BANK))
+        resolved_orient_bank = eng.sidecar_bank.resolve_bank_key(
+            base_turn.get("orient_bank", ORIENT_TRUNK_BANK)
+        )
+
+        raw_open_env = base_turn.get("open_thinking_envelope")
+        if raw_open_env is False:
+            max_orient_tokens = 0
+            open_thinking_envelope = False
+        else:
+            max_orient_tokens = max(
+                0, int(base_turn.get("max_orient_thinking_tokens", DEFAULT_EXO_MAX_TURN_TOKENS))
+            )
+            open_thinking_envelope = (
+                bool(raw_open_env)
+                if raw_open_env is not None
+                else (max_orient_tokens > 0 or any(b.plan_gear_shift is not None for b in branches))
+            )
+        strip_thinking = bool(base_turn.get("strip_completed_thinking_from_kv", False))
+
+        capture_sites = [_parse_site_coord_item(x) for x in (base_turn.get("capture_sites") or [])]
+        site_target_map: dict[int, str] = {
+            coord_to_visit_step(coord, topo): coord.to_canonical_wire_key() for coord in capture_sites
+        }
+        capture_residual = bool(base_turn.get("capture_residual", False))
+        clause_spans = parse_clause_token_spans(base_turn.get("clause_token_spans"))
+
+        raw_anchor_kinds = base_turn.get("capture_anchor_kinds") or []
+        parsed_anchor_kinds = [normalize_anchor_kind(k) for k in raw_anchor_kinds]
+        raw_states_out = base_turn.get("states_safetensors_out")
+        states_out_path = (
+            Path(str(raw_states_out))
+            if raw_states_out is not None and str(raw_states_out).strip()
+            else None
+        )
+        need_anchors = bool(parsed_anchor_kinds) or (states_out_path is not None)
+        if need_anchors and not parsed_anchor_kinds:
+            parsed_anchor_kinds = [
+                AnchorKind.TURN_OPEN_THINK.value
+                if open_thinking_envelope
+                else AnchorKind.COT_END_HANDOFF.value
+            ]
+        anchor_site_steps: list[int] | None = (
+            resolve_anchor_site_steps(states_out_path, capture_sites, total_steps, topo)
+            if need_anchors
+            else None
+        )
+        anchor_step_pos: dict[int, int] | None = (
+            {int(s): i for i, s in enumerate(anchor_site_steps)} if anchor_site_steps else None
+        )
+        want_mid_anchor = need_anchors and AnchorKind.COT_MID_REALIZATION.value in parsed_anchor_kinds
+        want_hinge_anchor = need_anchors and AnchorKind.CODE_FENCE_HINGE.value in parsed_anchor_kinds
+        want_digest_anchor = need_anchors and AnchorKind.POST_PROBE_DIGEST.value in parsed_anchor_kinds
+
+        max_plan_hdr_len = 0
+        max_plan_budget = 0
+        max_hud_len = 0
+        max_payload_budget = 0
+        for b in branches:
+            if b.plan_gear_shift is not None:
+                max_plan_budget = max(max_plan_budget, b.plan_gear_shift.max_plan_tokens)
+                max_plan_hdr_len = max(
+                    max_plan_hdr_len,
+                    len(eng.plain_codec.encode_plain(b.plan_gear_shift.section_header_markdown)),
+                )
+            if b.prefill_hud_text is not None:
+                max_hud_len = max(max_hud_len, len(eng.plain_codec.encode_plain(b.prefill_hud_text)))
+            max_payload_budget = max(max_payload_budget, b.max_payload_tokens)
+
+        max_delta_tokens = max(
+            32,
+            2
+            + max_orient_tokens
+            + 2
+            + max_plan_hdr_len
+            + max_plan_budget
+            + 2
+            + 1
+            + max_hud_len
+            + max_payload_budget
+            + 4,
+        )
+
+        raw_seed_base = inner.get("seed_base")
+        if raw_seed_base is None:
+            raw_seed_base = sampling.get("seed", base_turn.get("seed"))
+        effective_seed_base = int(raw_seed_base) if raw_seed_base is not None else (int(torch.seed()) & 0x7FFF_FFFF)
+
+        generators: list[torch.Generator] = []
+        for k in range(k_siblings):
+            try:
+                g_k = torch.Generator(device=dev)
+            except RuntimeError:
+                g_k = torch.Generator(device="cpu")
+            g_k.manual_seed((effective_seed_base + k) & ((1 << 63) - 1))
+            generators.append(g_k)
+
+        prior_v41_hist = list(slot.visit41_turn_history)
+        has_custom_whitener = False
+        mu_dev = torch.zeros((d_model,), dtype=torch.float64, device=dev)
+        sigma_inv_sqrt_dev: torch.Tensor | None = None
+        sigma_inv_is_identity = True
+        explicit_outlier_coords: tuple[int, ...] | None = None
+        eff_max_rut_lag = DEFAULT_MAX_RUT_LAG
+        q_prior = torch.empty((d_model, 0), dtype=torch.float64, device=dev)
+
+        if whitener_spec is not None:
+            tmpl = GpuVisit41DeflationStepper.from_wire_spec(
+                whitener_spec,
+                d_model=d_model,
+                device=dev,
+                max_tokens=stem_tokens,
+                stem_tokens=stem_tokens,
+                prior_turn_history=prior_v41_hist,
+            )
+            assert tmpl is not None
+            mu_dev = tmpl.mu_bg
+            sigma_inv_sqrt_dev = tmpl.sigma_inv_sqrt
+            sigma_inv_is_identity = tmpl.sigma_inv_is_identity
+            explicit_outlier_coords = tmpl._explicit_outlier_coords
+            eff_max_rut_lag = tmpl.max_rut_lag
+            q_prior = tmpl.q_eff
+            has_custom_whitener = bool(
+                whitener_spec.get("safetensors_path") or whitener_spec.get("spec_sha16")
+            )
+
+        def _vec_1d(t_1d: torch.Tensor) -> list[float]:
+            return [float(x) for x in t_1d.detach().to("cpu", dtype=torch.float32).tolist()]
+
+        with torch.no_grad():
+            radix_cache = SharedPrefixRadixBranchCache.from_prefilled_cache(
+                slot.cache,
+                eng.text_config,
+                k_siblings=k_siblings,
+                max_delta_tokens=max_delta_tokens,
+                device=dev,
+                kv_dtype=dtype,
+                topology=topo,
+                max_crop_history=4,
+            )
+
+            cur_logits: list[torch.Tensor] = [
+                torch.zeros((eng.unpadded_vocab_size,), dtype=torch.float32, device=dev)
+                for _ in range(k_siblings)
+            ]
+            captured_sites_per_sib: list[dict[str, dict[str, list[float]]]] = [
+                {} for _ in range(k_siblings)
+            ]
+            clause_mass_per_sib: list[list[float]] | None = (
+                [[0.0] * len(clause_spans) for _ in range(k_siblings)] if clause_spans else None
+            )
+            captured_anchors_per_sib: list[dict[str, tuple[torch.Tensor, torch.Tensor]]] = [
+                {} for _ in range(k_siblings)
+            ]
+            orient_mid_snaps_per_sib: list[list[tuple[torch.Tensor, torch.Tensor]]] = [
+                [] for _ in range(k_siblings)
+            ]
+
+            def _step_radix_1tok(
+                active_sibs: list[int],
+                token_ids: list[int],
+                resolved_banks: list[str],
+                *,
+                active_steppers: list[GpuVisit41DeflationStepper | None] | None = None,
+                passive_steppers: list[GpuVisit41DeflationStepper | None] | None = None,
+                want_site_capture: bool = False,
+                track_clause_mass: bool = True,
+                anchor_mask: list[bool] | None = None,
+            ) -> tuple[
+                list[dict[str, dict[str, list[float]]]],
+                list[tuple[torch.Tensor, torch.Tensor] | None],
+            ]:
+                b_act = len(active_sibs)
+                if b_act == 0:
+                    return [], []
+                if b_act > self.max_observed_batch_size:
+                    self.max_observed_batch_size = b_act
+                self.total_batched_steps += 1
+
+                if b_act == 1:
+                    radix_cache.set_single_sibling_mode(active_sibs[0])
+                    inp_batch = torch.full((1, 1), int(token_ids[0]), dtype=torch.long, device=dev)
+                else:
+                    radix_cache.set_batched_siblings_mode(active_sibs)
+                    inp_batch = torch.cat(
+                        [torch.full((1, 1), int(tid), dtype=torch.long, device=dev) for tid in token_ids],
+                        dim=0,
+                    )
+
+                step_site_caps: list[dict[str, dict[str, list[float]]]] = [{} for _ in range(b_act)]
+                anc_z_list: list[torch.Tensor | None] = [None] * b_act
+                anc_h_list: list[torch.Tensor | None] = [None] * b_act
+                if anchor_step_pos is not None and anchor_mask is not None:
+                    n_anc = len(anchor_step_pos)
+                    for local_i, want_a in enumerate(anchor_mask):
+                        if want_a:
+                            anc_z_list[local_i] = torch.empty((n_anc, d_model), dtype=torch.bfloat16, device="cpu")
+                            anc_h_list[local_i] = torch.empty((n_anc, d_model), dtype=torch.bfloat16, device="cpu")
+
+                def _sidecar_hook(
+                    v_step: int,
+                    layer_idx: int,
+                    post_mlp: torch.Tensor,
+                    z_pre: torch.Tensor,
+                ) -> torch.Tensor:
+                    return self._apply_batched_sidecar_at_visit(
+                        v_step, layer_idx, post_mlp, z_pre, resolved_banks
+                    )
+
+                def _exec_radix_visit(ctx: VisitCallContext) -> LayerVisitResult:
+                    v_res = execute_visit_subblocks(
+                        ctx,
+                        attn_and_post_conv_fn=radix_cache._forward_attn_and_post_conv,
+                        post_mlp_conv_fn=radix_cache._forward_post_mlp_conv,
+                        post_mlp_hook=_sidecar_hook,
+                    )
+                    v_step = ctx.visit_idx
+                    h_out = v_res.hidden_states
+                    z_pre = v_res.mlp_in
+                    assert z_pre is not None
+
+                    if v_step == VISIT_41_COMMITMENT_IDX:
+                        if active_steppers is not None:
+                            h_cloned: torch.Tensor | None = None
+                            for local_i, stp in enumerate(active_steppers):
+                                if stp is None:
+                                    continue
+                                upd = stp.step_visit(v_step, h_out[local_i : local_i + 1], active_thinking=True)
+                                if upd is not h_out[local_i : local_i + 1]:
+                                    if h_cloned is None:
+                                        h_cloned = h_out.clone()
+                                    h_cloned[local_i : local_i + 1] = upd
+                            if h_cloned is not None:
+                                h_out = h_cloned
+                                v_res.hidden_states = h_out
+                        elif passive_steppers is not None:
+                            for local_i, stp in enumerate(passive_steppers):
+                                if stp is not None:
+                                    stp.observe_passive_turn_vector(h_out[local_i : local_i + 1])
+
+                    if want_site_capture and v_step in site_target_map:
+                        w_key = site_target_map[v_step]
+                        for local_i in range(b_act):
+                            rec: dict[str, list[float]] = {"pre_mlp": _vec_1d(z_pre[local_i, 0])}
+                            if capture_residual:
+                                rec["residual"] = _vec_1d(h_out[local_i, 0])
+                            step_site_caps[local_i][w_key] = rec
+
+                    if anchor_step_pos is not None and v_step in anchor_step_pos:
+                        anc_pos = anchor_step_pos[v_step]
+                        for local_i in range(b_act):
+                            z_b = anc_z_list[local_i]
+                            h_b = anc_h_list[local_i]
+                            if z_b is not None and h_b is not None:
+                                z_b[anc_pos].copy_(z_pre[local_i, 0].detach().to(device="cpu", dtype=torch.bfloat16))
+                                h_b[anc_pos].copy_(h_out[local_i, 0].detach().to(device="cpu", dtype=torch.bfloat16))
+
+                    if (
+                        v_step == total_steps - 1
+                        and track_clause_mass
+                        and clause_spans
+                        and clause_mass_per_sib is not None
+                        and v_res.q_in is not None
+                    ):
+                        gslot = radix_cache.global_slots[ctx.cache_layer_idx]
+                        for local_i, sib_k in enumerate(active_sibs):
+                            d_len = radix_cache.sibling_delta_len(sib_k)
+                            dk_sib = gslot.delta_k[sib_k : sib_k + 1, :, :d_len, :]
+                            full_k_sib = (
+                                torch.cat([gslot.prefix_k, dk_sib], dim=2)
+                                if int(gslot.prefix_k.shape[2]) > 0
+                                else dk_sib
+                            )
+                            compute_l23_post_sink_clause_mass_step(
+                                ctx.decoder_layer.self_attn,
+                                v_res.q_in[local_i : local_i + 1],
+                                ctx.position_ids[local_i : local_i + 1],
+                                full_k_sib,
+                                clause_spans,
+                                clause_mass_per_sib[sib_k],
+                            )
+
+                    return v_res
+
+                out_pass = run_48_visit_pass(
+                    eng.model,
+                    inp_batch,
+                    cache=radix_cache,
+                    use_cache=True,
+                    logits_to_keep=1,
+                    return_logits=True,
+                    layer_executor=_exec_radix_visit,
+                    build_hf_masks=False,
+                    topology=topo,
+                )
+                assert out_pass.logits is not None
+                for local_i, sib_k in enumerate(active_sibs):
+                    cur_logits[sib_k] = out_pass.logits[local_i, 0, :].detach().float()
+
+                anc_pairs: list[tuple[torch.Tensor, torch.Tensor] | None] = []
+                for local_i in range(b_act):
+                    z_b = anc_z_list[local_i]
+                    h_b = anc_h_list[local_i]
+                    anc_pairs.append((z_b, h_b) if (z_b is not None and h_b is not None) else None)
+                return step_site_caps, anc_pairs
+
+            q_deflate = q_prior.clone()
+            q_siblings = torch.empty((d_model, 0), dtype=torch.float64, device=dev)
+            steppers: list[GpuVisit41DeflationStepper] = []
+            commitment_vecs: list[torch.Tensor] = []
+            stem_counts: list[int] = [0 for _ in range(k_siblings)]
+
+            orient_token_ids: list[list[int]] = [[] for _ in range(k_siblings)]
+            think_utf8s: list[IncrementalUtf8Decoder] = [IncrementalUtf8Decoder() for _ in range(k_siblings)]
+            think_pieces: list[list[str]] = [[] for _ in range(k_siblings)]
+            orient_thinking_md: list[str] = ["" for _ in range(k_siblings)]
+            saw_end_orient: list[bool] = [max_orient_tokens == 0 for _ in range(k_siblings)]
+            thinking_truncated: list[bool] = [False for _ in range(k_siblings)]
+
+            all_sibs = list(range(k_siblings))
+            eff_stem = min(stem_tokens, max_orient_tokens) if open_thinking_envelope else 0
+
+            # ── Stage A (`0..stem_tokens` Sequential Orthogonal Stems on `SharedPrefixRadixBranchCache`) ──
+            if open_thinking_envelope:
+                # Forward `TOK_MESSAGE_MODEL` once across all `K` siblings (`[K, 1, D]`):
+                _step_radix_1tok(
+                    all_sibs,
+                    [TOK_MESSAGE_MODEL] * k_siblings,
+                    [resolved_role_bank] * k_siblings,
+                    track_clause_mass=True,
+                )
+
+                for k in range(k_siblings):
+                    stepper_k = GpuVisit41DeflationStepper(
+                        mu_bg=mu_dev,
+                        q_k=q_deflate,
+                        gamma=gamma,
+                        target_visit=VISIT_41_COMMITMENT_IDX,
+                        max_tokens=eff_stem + 1,
+                        stem_tokens=eff_stem + 1,
+                        outlier_coords=explicit_outlier_coords,
+                        sigma_inv_sqrt=sigma_inv_sqrt_dev,
+                        sigma_inv_is_identity=sigma_inv_is_identity,
+                        max_rut_lag=eff_max_rut_lag,
+                        prior_turn_history=prior_v41_hist,
+                        device=dev,
+                        armed=True,
+                        assume_orthonormal_q=True,
+                    )
+                    steppers.append(stepper_k)
+
+                    # Deflate right at `<|content_thinking|>` (`turn_open_think`) so sibling `k >= 1` diverges from token 0:
+                    _, anc_open_list = _step_radix_1tok(
+                        [k],
+                        [TOK_CONTENT_THINKING],
+                        [resolved_role_bank],
+                        active_steppers=[stepper_k],
+                        track_clause_mass=True,
+                        anchor_mask=[need_anchors],
+                    )
+                    if anc_open_list and anc_open_list[0] is not None:
+                        captured_anchors_per_sib[k][AnchorKind.TURN_OPEN_THINK.value] = anc_open_list[0]
+
+                    for _ in range(eff_stem):
+                        t_logits = cur_logits[k].clone()
+                        eng.bitmask_buffer.apply_plain_and_stop_seal_inplace(
+                            t_logits,
+                            allow_stop=True,
+                            legal_stop_token_ids=(TOK_END_MESSAGE,),
+                        )
+                        t_tid = eng._sample_from_logits(
+                            t_logits,
+                            temperature=temperature,
+                            min_p=min_p,
+                            generator=generators[k],
+                        )
+                        if t_tid == TOK_END_MESSAGE:
+                            saw_end_orient[k] = True
+                            break
+                        orient_token_ids[k].append(t_tid)
+                        stem_counts[k] += 1
+                        think_pieces[k].append(
+                            think_utf8s[k].push_token_bytes(eng._raw_token_bytes(t_tid), final=False)
+                        )
+                        _, anc_mid_list = _step_radix_1tok(
+                            [k],
+                            [t_tid],
+                            [resolved_role_bank],
+                            active_steppers=[stepper_k],
+                            track_clause_mass=True,
+                            anchor_mask=[want_mid_anchor],
+                        )
+                        if want_mid_anchor and anc_mid_list and anc_mid_list[0] is not None:
+                            orient_mid_snaps_per_sib[k].append(anc_mid_list[0])
+
+                    v_commit_k = stepper_k.harvest_commitment_unit_vector()
+                    commitment_vecs.append(v_commit_k)
+                    prev_deflate_cols = int(q_deflate.shape[1])
+                    q_deflate = append_cgs2_orthonormal_column(
+                        q_deflate,
+                        v_commit_k,
+                        outlier_keep_mask=stepper_k.outlier_keep_mask,
+                    )
+                    if int(q_deflate.shape[1]) > prev_deflate_cols:
+                        q_siblings = append_cgs2_orthonormal_column(
+                            q_siblings,
+                            q_deflate[:, -1],
+                            outlier_keep_mask=stepper_k.outlier_keep_mask,
+                        )
+
+                # ── Stage B Part 1: Batched `[B <= K, 1, D]` remaining OrientThinking + Beat 2 Lookahead ──
+                for _ in range(eff_stem, max_orient_tokens):
+                    active_orient = [k for k in range(k_siblings) if not saw_end_orient[k]]
+                    if not active_orient:
+                        break
+                    fwd_sibs: list[int] = []
+                    fwd_tids: list[int] = []
+                    for k in active_orient:
+                        t_logits = cur_logits[k].clone()
+                        eng.bitmask_buffer.apply_plain_and_stop_seal_inplace(
+                            t_logits,
+                            allow_stop=True,
+                            legal_stop_token_ids=(TOK_END_MESSAGE,),
+                        )
+                        t_tid = eng._sample_from_logits(
+                            t_logits,
+                            temperature=temperature,
+                            min_p=min_p,
+                            generator=generators[k],
+                        )
+                        if t_tid == TOK_END_MESSAGE:
+                            saw_end_orient[k] = True
+                        else:
+                            orient_token_ids[k].append(t_tid)
+                            think_pieces[k].append(
+                                think_utf8s[k].push_token_bytes(eng._raw_token_bytes(t_tid), final=False)
+                            )
+                            fwd_sibs.append(k)
+                            fwd_tids.append(t_tid)
+                    if not fwd_sibs:
+                        break
+                    _, anc_mids = _step_radix_1tok(
+                        fwd_sibs,
+                        fwd_tids,
+                        [resolved_role_bank] * len(fwd_sibs),
+                        passive_steppers=[steppers[k] for k in fwd_sibs],
+                        track_clause_mass=True,
+                        anchor_mask=[want_mid_anchor] * len(fwd_sibs),
+                    )
+                    if want_mid_anchor:
+                        for local_i, sib_k in enumerate(fwd_sibs):
+                            if anc_mids[local_i] is not None:
+                                orient_mid_snaps_per_sib[sib_k].append(anc_mids[local_i])  # type: ignore[arg-type]
+
+                for k in range(k_siblings):
+                    if want_mid_anchor and orient_mid_snaps_per_sib[k]:
+                        snaps_k = orient_mid_snaps_per_sib[k]
+                        captured_anchors_per_sib[k][AnchorKind.COT_MID_REALIZATION.value] = snaps_k[
+                            len(snaps_k) // 2
+                        ]
+                    think_pieces[k].append(think_utf8s[k].push_token_bytes(b"", final=True))
+                    orient_thinking_md[k] = "".join(think_pieces[k])
+                    thinking_truncated[k] = (not saw_end_orient[k]) and (max_orient_tokens > 0)
+
+                pre_lookahead_clause_mass: list[list[float]] | None = (
+                    [list(clause_mass_per_sib[k]) for k in range(k_siblings)]
+                    if clause_mass_per_sib is not None
+                    else None
+                )
+                _step_radix_1tok(
+                    all_sibs,
+                    [TOK_END_MESSAGE] * k_siblings,
+                    [resolved_orient_bank] * k_siblings,
+                    track_clause_mass=True,
+                )
+                cs_b2, anc_b2 = _step_radix_1tok(
+                    all_sibs,
+                    [TOK_MESSAGE_MODEL] * k_siblings,
+                    [resolved_orient_bank] * k_siblings,
+                    want_site_capture=bool(site_target_map),
+                    track_clause_mass=True,
+                    anchor_mask=[need_anchors] * k_siblings,
+                )
+                for k in range(k_siblings):
+                    if cs_b2[k]:
+                        captured_sites_per_sib[k].update(cs_b2[k])
+                    if anc_b2[k] is not None:
+                        captured_anchors_per_sib[k][AnchorKind.COT_END_HANDOFF.value] = anc_b2[k]  # type: ignore[assignment]
+            else:
+                pre_lookahead_clause_mass = None
+                for k in range(k_siblings):
+                    stepper_k = GpuVisit41DeflationStepper(
+                        mu_bg=mu_dev,
+                        q_k=q_deflate,
+                        gamma=gamma,
+                        target_visit=VISIT_41_COMMITMENT_IDX,
+                        max_tokens=1,
+                        stem_tokens=1,
+                        outlier_coords=explicit_outlier_coords,
+                        sigma_inv_sqrt=sigma_inv_sqrt_dev,
+                        sigma_inv_is_identity=sigma_inv_is_identity,
+                        max_rut_lag=eff_max_rut_lag,
+                        prior_turn_history=prior_v41_hist,
+                        device=dev,
+                        armed=True,
+                        assume_orthonormal_q=True,
+                    )
+                    steppers.append(stepper_k)
+                    cs_open_k, anc_open_k = _step_radix_1tok(
+                        [k],
+                        [TOK_MESSAGE_MODEL],
+                        [resolved_orient_bank],
+                        active_steppers=[stepper_k],
+                        want_site_capture=bool(site_target_map),
+                        track_clause_mass=True,
+                        anchor_mask=[need_anchors],
+                    )
+                    if cs_open_k and cs_open_k[0]:
+                        captured_sites_per_sib[k].update(cs_open_k[0])
+                    if anc_open_k and anc_open_k[0] is not None:
+                        captured_anchors_per_sib[k][AnchorKind.TURN_OPEN_THINK.value] = anc_open_k[0]
+                        captured_anchors_per_sib[k][AnchorKind.COT_END_HANDOFF.value] = anc_open_k[0]
+
+                    v_commit_k = stepper_k.harvest_commitment_unit_vector()
+                    commitment_vecs.append(v_commit_k)
+                    prev_deflate_cols = int(q_deflate.shape[1])
+                    q_deflate = append_cgs2_orthonormal_column(
+                        q_deflate,
+                        v_commit_k,
+                        outlier_keep_mask=stepper_k.outlier_keep_mask,
+                    )
+                    if int(q_deflate.shape[1]) > prev_deflate_cols:
+                        q_siblings = append_cgs2_orthonormal_column(
+                            q_siblings,
+                            q_deflate[:, -1],
+                            outlier_keep_mask=stepper_k.outlier_keep_mask,
+                        )
+
+            # ── Beat 2 Opcode Latch across `K` siblings ──────────────────────────────────────────────────
+            chosen_branches: list[Any] = []
+            for k in range(k_siblings):
+                if len(branches) == 1:
+                    chosen_branches.append(branches[0])
+                else:
+                    r_logits = cur_logits[k].clone()
+                    masked_op = r_logits.clone().fill_(float("-inf"))
+                    for b in branches:
+                        if 0 <= b.token_id < int(r_logits.shape[-1]):
+                            masked_op[b.token_id] = r_logits[b.token_id]
+                    picked_tid = eng._sample_from_logits(
+                        masked_op,
+                        temperature=temperature,
+                        min_p=min_p,
+                        generator=generators[k],
+                    )
+                    chosen_branches.append(next(b for b in branches if b.token_id == picked_tid))
+
+            # ── Beat 3 Conditional Intra-CoT Gear-Shift (`crop_sibling_tip(k, 2)`) ───────────────────────
+            plan_hdr_tokens_per_sib: list[list[int]] = [[] for _ in range(k_siblings)]
+            plan_body_tokens_per_sib: list[list[int]] = [[] for _ in range(k_siblings)]
+            plan_section_md_per_sib: list[str | None] = [None for _ in range(k_siblings)]
+            resolved_plan_bank_per_sib: list[str] = [BASE_BANK for _ in range(k_siblings)]
+
+            gear_sibs = [
+                k
+                for k in range(k_siblings)
+                if open_thinking_envelope and chosen_branches[k].plan_gear_shift is not None
+            ]
+            if gear_sibs:
+                for k in gear_sibs:
+                    radix_cache.crop_sibling_tip(k, 2)
+                    if clause_mass_per_sib is not None and pre_lookahead_clause_mass is not None:
+                        clause_mass_per_sib[k][:] = pre_lookahead_clause_mass[k]
+                    gear_k = chosen_branches[k].plan_gear_shift
+                    assert gear_k is not None
+                    resolved_plan_bank_per_sib[k] = eng.sidecar_bank.resolve_bank_key(gear_k.plan_bank)
+                    plan_hdr_tokens_per_sib[k] = eng.plain_codec.encode_plain(gear_k.section_header_markdown)
+                    if gear_k.max_plan_tokens > 0:
+                        thinking_truncated[k] = False
+
+                max_hdr_steps = max((len(plan_hdr_tokens_per_sib[k]) for k in gear_sibs), default=0)
+                for h_pos in range(max_hdr_steps):
+                    hdr_sibs = [k for k in gear_sibs if h_pos < len(plan_hdr_tokens_per_sib[k])]
+                    hdr_tids = [plan_hdr_tokens_per_sib[k][h_pos] for k in hdr_sibs]
+                    hdr_banks = [resolved_plan_bank_per_sib[k] for k in hdr_sibs]
+                    hdr_anc_mask = [
+                        need_anchors
+                        and (h_pos == len(plan_hdr_tokens_per_sib[k]) - 1)
+                        and (AnchorKind.COT_MID_REALIZATION.value not in captured_anchors_per_sib[k])
+                        for k in hdr_sibs
+                    ]
+                    _, anc_hdr = _step_radix_1tok(
+                        hdr_sibs,
+                        hdr_tids,
+                        hdr_banks,
+                        track_clause_mass=True,
+                        anchor_mask=hdr_anc_mask,
+                    )
+                    for local_i, sib_k in enumerate(hdr_sibs):
+                        if (
+                            anc_hdr[local_i] is not None
+                            and AnchorKind.COT_MID_REALIZATION.value not in captured_anchors_per_sib[sib_k]
+                        ):
+                            captured_anchors_per_sib[sib_k][AnchorKind.COT_MID_REALIZATION.value] = (
+                                anc_hdr[local_i]  # type: ignore[assignment]
+                            )
+
+                plan_utf8s = {k: IncrementalUtf8Decoder() for k in gear_sibs}
+                plan_pieces_map: dict[int, list[str]] = {k: [] for k in gear_sibs}
+                saw_end_plan = {
+                    k: (chosen_branches[k].plan_gear_shift.max_plan_tokens == 0) for k in gear_sibs
+                }
+                max_gear_budget = max(
+                    (chosen_branches[k].plan_gear_shift.max_plan_tokens for k in gear_sibs),
+                    default=0,
+                )
+                for _ in range(max_gear_budget):
+                    act_plan = [
+                        k
+                        for k in gear_sibs
+                        if not saw_end_plan[k]
+                        and len(plan_body_tokens_per_sib[k])
+                        < chosen_branches[k].plan_gear_shift.max_plan_tokens
+                    ]
+                    if not act_plan:
+                        break
+                    fwd_p_sibs: list[int] = []
+                    fwd_p_tids: list[int] = []
+                    for k in act_plan:
+                        p_logits = cur_logits[k].clone()
+                        eng.bitmask_buffer.apply_plain_and_stop_seal_inplace(
+                            p_logits,
+                            allow_stop=True,
+                            legal_stop_token_ids=(TOK_END_MESSAGE,),
+                        )
+                        pl_tid = eng._sample_from_logits(
+                            p_logits,
+                            temperature=temperature,
+                            min_p=min_p,
+                            generator=generators[k],
+                        )
+                        if pl_tid == TOK_END_MESSAGE:
+                            saw_end_plan[k] = True
+                        else:
+                            plan_body_tokens_per_sib[k].append(pl_tid)
+                            plan_pieces_map[k].append(
+                                plan_utf8s[k].push_token_bytes(eng._raw_token_bytes(pl_tid), final=False)
+                            )
+                            fwd_p_sibs.append(k)
+                            fwd_p_tids.append(pl_tid)
+                    if not fwd_p_sibs:
+                        break
+                    _step_radix_1tok(
+                        fwd_p_sibs,
+                        fwd_p_tids,
+                        [resolved_plan_bank_per_sib[k] for k in fwd_p_sibs],
+                        passive_steppers=[steppers[k] for k in fwd_p_sibs],
+                        track_clause_mass=True,
+                    )
+
+                for k in gear_sibs:
+                    gear_k = chosen_branches[k].plan_gear_shift
+                    assert gear_k is not None
+                    plan_pieces_map[k].append(plan_utf8s[k].push_token_bytes(b"", final=True))
+                    plan_body_txt = "".join(plan_pieces_map[k])
+                    if not saw_end_plan[k] and gear_k.max_plan_tokens > 0:
+                        thinking_truncated[k] = True
+                    if plan_hdr_tokens_per_sib[k] or plan_body_tokens_per_sib[k]:
+                        plan_section_md_per_sib[k] = gear_k.section_header_markdown + plan_body_txt
+
+                _step_radix_1tok(
+                    gear_sibs,
+                    [TOK_END_MESSAGE] * len(gear_sibs),
+                    [resolved_orient_bank] * len(gear_sibs),
+                    track_clause_mass=True,
+                )
+                cs_re_b3, anc_re_b3 = _step_radix_1tok(
+                    gear_sibs,
+                    [TOK_MESSAGE_MODEL] * len(gear_sibs),
+                    [resolved_orient_bank] * len(gear_sibs),
+                    want_site_capture=bool(site_target_map),
+                    track_clause_mass=True,
+                    anchor_mask=[need_anchors] * len(gear_sibs),
+                )
+                for local_i, sib_k in enumerate(gear_sibs):
+                    if cs_re_b3[local_i]:
+                        captured_sites_per_sib[sib_k].update(cs_re_b3[local_i])
+                    if anc_re_b3[local_i] is not None:
+                        captured_anchors_per_sib[sib_k][AnchorKind.COT_END_HANDOFF.value] = (
+                            anc_re_b3[local_i]  # type: ignore[assignment]
+                        )
+
+            # ── ModeLabel (`[K, 1, D]` Batched across all `K` siblings) ──────────────────────────────────
+            _, anc_mode = _step_radix_1tok(
+                all_sibs,
+                [int(chosen_branches[k].token_id) for k in range(k_siblings)],
+                [resolved_orient_bank] * k_siblings,
+                track_clause_mass=True,
+                anchor_mask=[want_hinge_anchor] * k_siblings,
+            )
+            for k in range(k_siblings):
+                if want_hinge_anchor and anc_mode[k] is not None:
+                    captured_anchors_per_sib[k][AnchorKind.CODE_FENCE_HINGE.value] = anc_mode[k]  # type: ignore[assignment]
+
+            # ── Beat 4 Direct Held-Karp Payload (`[B <= K, 1, D]` Batched across `K` siblings) ───────────
+            resolved_payload_banks = [
+                eng.sidecar_bank.resolve_bank_key(chosen_branches[k].payload_bank)
+                for k in range(k_siblings)
+            ]
+            matchers = [
+                eng.grammar_cache.acquire_matcher(chosen_branches[k].payload_grammar)
+                for k in range(k_siblings)
+            ]
+            hud_tokens_per_sib: list[list[int]] = [[] for _ in range(k_siblings)]
+            injected_hud_per_sib: list[str | None] = [None for _ in range(k_siblings)]
+            for k in range(k_siblings):
+                hud_txt = chosen_branches[k].prefill_hud_text
+                if hud_txt is not None:
+                    h_tids = eng.plain_codec.encode_plain(hud_txt)
+                    if h_tids:
+                        hud_tokens_per_sib[k] = h_tids
+                        injected_hud_per_sib[k] = hud_txt
+                        if matchers[k] is not None:
+                            matchers[k] = eng.grammar_cache.fast_forward_prefix(
+                                matchers[k],
+                                header_prefix_text=hud_txt,
+                                header_token_ids=h_tids,
+                                ll_tokenizer=eng.ll_tokenizer,
+                            )
+
+            max_hud_steps = max((len(hud_tokens_per_sib[k]) for k in range(k_siblings)), default=0)
+            for h_pos in range(max_hud_steps):
+                h_sibs = [k for k in range(k_siblings) if h_pos < len(hud_tokens_per_sib[k])]
+                h_tids = [hud_tokens_per_sib[k][h_pos] for k in h_sibs]
+                h_banks = [resolved_payload_banks[k] for k in h_sibs]
+                h_anc_mask = [want_hinge_anchor and (h_pos == len(hud_tokens_per_sib[k]) - 1) for k in h_sibs]
+                _, anc_hud_list = _step_radix_1tok(
+                    h_sibs,
+                    h_tids,
+                    h_banks,
+                    track_clause_mass=True,
+                    anchor_mask=h_anc_mask,
+                )
+                for local_i, sib_k in enumerate(h_sibs):
+                    if want_hinge_anchor and anc_hud_list[local_i] is not None:
+                        captured_anchors_per_sib[sib_k][AnchorKind.CODE_FENCE_HINGE.value] = (
+                            anc_hud_list[local_i]  # type: ignore[assignment]
+                        )
+
+            payload_tokens_per_sib: list[list[int]] = [[] for _ in range(k_siblings)]
+            payload_utf8s: list[IncrementalUtf8Decoder] = [
+                IncrementalUtf8Decoder() for _ in range(k_siblings)
+            ]
+            payload_pieces_per_sib: list[list[str]] = [[] for _ in range(k_siblings)]
+            closed_with_end_msg: list[bool] = [False for _ in range(k_siblings)]
+            payload_done: list[bool] = [False for _ in range(k_siblings)]
+            has_non_ws_payload: list[bool] = [False for _ in range(k_siblings)]
+            recorded_unforced_hinge: list[bool] = [False for _ in range(k_siblings)]
+            pending_ff_queues: list[deque[tuple[int, bool]]] = [deque() for _ in range(k_siblings)]
+
+            while True:
+                active_pay: list[int] = [
+                    k
+                    for k in range(k_siblings)
+                    if not payload_done[k]
+                    and (
+                        bool(pending_ff_queues[k])
+                        or len(payload_tokens_per_sib[k]) < chosen_branches[k].max_payload_tokens
+                    )
+                ]
+                if not active_pay:
+                    break
+
+                fwd_pay_sibs: list[int] = []
+                fwd_pay_tids: list[int] = []
+                fwd_pay_anc: list[bool] = []
+
+                for k in active_pay:
+                    if pending_ff_queues[k]:
+                        ff_tok, want_ff_anc = pending_ff_queues[k].popleft()
+                        fwd_pay_sibs.append(k)
+                        fwd_pay_tids.append(ff_tok)
+                        fwd_pay_anc.append(want_ff_anc)
+                        continue
+
+                    m_k = matchers[k]
+                    max_p_toks = chosen_branches[k].max_payload_tokens
+                    if (
+                        m_k is not None
+                        and not m_k.is_accepting()
+                        and hasattr(m_k, "compute_ff_tokens")
+                    ):
+                        rem_budget = max_p_toks - len(payload_tokens_per_sib[k])
+                        ff_tids = [int(t) for t in m_k.compute_ff_tokens()[:rem_budget]]
+                        if ff_tids and all(0 <= t < eng.natural_vocab_limit for t in ff_tids):
+                            if not m_k.consume_tokens(ff_tids):
+                                raise RuntimeError(
+                                    f"llguidance matcher rejected ff_tokens {ff_tids}: {m_k.get_error()}"
+                                )
+                            for ft in ff_tids:
+                                piece = payload_utf8s[k].push_token_bytes(
+                                    eng._raw_token_bytes(ft), final=False
+                                )
+                                if piece.strip():
+                                    has_non_ws_payload[k] = True
+                                payload_pieces_per_sib[k].append(piece)
+                            payload_tokens_per_sib[k].extend(ff_tids)
+                            want_last_ff_anc = want_hinge_anchor and not recorded_unforced_hinge[k]
+                            for idx_ff, ft in enumerate(ff_tids):
+                                is_last_ff = idx_ff == len(ff_tids) - 1
+                                if idx_ff == 0:
+                                    fwd_pay_sibs.append(k)
+                                    fwd_pay_tids.append(ft)
+                                    fwd_pay_anc.append(want_last_ff_anc and is_last_ff)
+                                else:
+                                    pending_ff_queues[k].append((ft, want_last_ff_anc and is_last_ff))
+                            continue
+
+                    step_idx = len(payload_tokens_per_sib[k])
+                    p_logits = cur_logits[k].clone()
+                    if m_k is None and not has_non_ws_payload[k]:
+                        eng.bitmask_buffer.apply_plain_and_stop_seal_inplace(
+                            p_logits,
+                            allow_stop=False,
+                            legal_stop_token_ids=(TOK_END_MESSAGE,),
+                        )
+                        if step_idx == max_p_toks - 1:
+                            for ws_str in (" ", "\t", "\n", "\r"):
+                                for ws_tid in eng.plain_codec.encode_plain(ws_str):
+                                    if 0 <= ws_tid < int(p_logits.shape[-1]):
+                                        p_logits[ws_tid] = float("-inf")
+                    else:
+                        eng.bitmask_buffer.apply_matcher_mask_inplace(
+                            m_k,
+                            p_logits,
+                            legal_stop_token_ids=(TOK_END_MESSAGE,),
+                        )
+                    if not bool(torch.isfinite(p_logits).any().item()):
+                        raise RuntimeError(f"No legal payload tokens remain under payload_grammar on sibling {k}")
+                    p_tid = eng._sample_from_logits(
+                        p_logits,
+                        temperature=temperature,
+                        min_p=min_p,
+                        generator=generators[k],
+                    )
+                    if p_tid == TOK_END_MESSAGE:
+                        closed_with_end_msg[k] = True
+                        payload_done[k] = True
+                        continue
+                    if m_k is not None and not m_k.consume_token(p_tid):
+                        raise RuntimeError(
+                            f"llguidance matcher rejected payload token {p_tid} on sibling {k}: {m_k.get_error()}"
+                        )
+                    recorded_unforced_hinge[k] = True
+                    payload_tokens_per_sib[k].append(p_tid)
+                    piece = payload_utf8s[k].push_token_bytes(eng._raw_token_bytes(p_tid), final=False)
+                    if piece.strip():
+                        has_non_ws_payload[k] = True
+                    payload_pieces_per_sib[k].append(piece)
+                    fwd_pay_sibs.append(k)
+                    fwd_pay_tids.append(p_tid)
+                    fwd_pay_anc.append(False)
+
+                if not fwd_pay_sibs:
+                    break
+                _, anc_pay = _step_radix_1tok(
+                    fwd_pay_sibs,
+                    fwd_pay_tids,
+                    [resolved_payload_banks[k] for k in fwd_pay_sibs],
+                    track_clause_mass=True,
+                    anchor_mask=fwd_pay_anc,
+                )
+                for local_i, sib_k in enumerate(fwd_pay_sibs):
+                    if fwd_pay_anc[local_i] and anc_pay[local_i] is not None:
+                        captured_anchors_per_sib[sib_k][AnchorKind.CODE_FENCE_HINGE.value] = (
+                            anc_pay[local_i]  # type: ignore[assignment]
+                        )
+
+            raw_payloads: list[str] = []
+            for k in range(k_siblings):
+                payload_pieces_per_sib[k].append(payload_utf8s[k].push_token_bytes(b"", final=True))
+                raw_payloads.append("".join(payload_pieces_per_sib[k]))
+                if (
+                    not closed_with_end_msg[k]
+                    and matchers[k] is not None
+                    and not matchers[k].is_accepting()
+                ):
+                    raise RuntimeError(
+                        f"max_payload_tokens ({chosen_branches[k].max_payload_tokens}) exhausted before payload_grammar accepted on sibling {k}"
+                    )
+
+            # ── TurnComplete & Optional `strip_completed_thinking_from_kv` ───────────────────────────────
+            strip_sibs = [
+                k
+                for k in range(k_siblings)
+                if open_thinking_envelope and strip_thinking and not thinking_truncated[k]
+            ]
+            keep_sibs = [k for k in range(k_siblings) if k not in strip_sibs]
+
+            if keep_sibs:
+                _step_radix_1tok(
+                    keep_sibs,
+                    [TOK_END_MESSAGE] * len(keep_sibs),
+                    [BASE_BANK] * len(keep_sibs),
+                    track_clause_mass=True,
+                )
+                _, anc_close_keep = _step_radix_1tok(
+                    keep_sibs,
+                    [TOK_MODEL_END_SAMPLING] * len(keep_sibs),
+                    [BASE_BANK] * len(keep_sibs),
+                    track_clause_mass=True,
+                    anchor_mask=[want_digest_anchor] * len(keep_sibs),
+                )
+                for local_i, sib_k in enumerate(keep_sibs):
+                    if want_digest_anchor and anc_close_keep[local_i] is not None:
+                        captured_anchors_per_sib[sib_k][AnchorKind.POST_PROBE_DIGEST.value] = (
+                            anc_close_keep[local_i]  # type: ignore[assignment]
+                        )
+
+            if strip_sibs:
+                for k in strip_sibs:
+                    radix_cache.reset_sibling_to_prefix(k)
+                cs_strip_re, _ = _step_radix_1tok(
+                    strip_sibs,
+                    [TOK_MESSAGE_MODEL] * len(strip_sibs),
+                    [resolved_orient_bank] * len(strip_sibs),
+                    want_site_capture=bool(site_target_map),
+                    track_clause_mass=False,
+                )
+                for local_i, sib_k in enumerate(strip_sibs):
+                    if cs_strip_re[local_i]:
+                        captured_sites_per_sib[sib_k].update(cs_strip_re[local_i])
+                _step_radix_1tok(
+                    strip_sibs,
+                    [int(chosen_branches[k].token_id) for k in strip_sibs],
+                    [resolved_orient_bank] * len(strip_sibs),
+                    track_clause_mass=False,
+                )
+                replay_payloads = {
+                    k: [*hud_tokens_per_sib[k], *payload_tokens_per_sib[k]] for k in strip_sibs
+                }
+                max_rep_len = max((len(v) for v in replay_payloads.values()), default=0)
+                for r_pos in range(max_rep_len):
+                    r_sibs = [k for k in strip_sibs if r_pos < len(replay_payloads[k])]
+                    _step_radix_1tok(
+                        r_sibs,
+                        [replay_payloads[k][r_pos] for k in r_sibs],
+                        [resolved_payload_banks[k] for k in r_sibs],
+                        track_clause_mass=False,
+                    )
+                _step_radix_1tok(
+                    strip_sibs,
+                    [TOK_END_MESSAGE] * len(strip_sibs),
+                    [BASE_BANK] * len(strip_sibs),
+                    track_clause_mass=False,
+                )
+                _, anc_close_strip = _step_radix_1tok(
+                    strip_sibs,
+                    [TOK_MODEL_END_SAMPLING] * len(strip_sibs),
+                    [BASE_BANK] * len(strip_sibs),
+                    track_clause_mass=False,
+                    anchor_mask=[want_digest_anchor] * len(strip_sibs),
+                )
+                for local_i, sib_k in enumerate(strip_sibs):
+                    if want_digest_anchor and anc_close_strip[local_i] is not None:
+                        captured_anchors_per_sib[sib_k][AnchorKind.POST_PROBE_DIGEST.value] = (
+                            anc_close_strip[local_i]  # type: ignore[assignment]
+                        )
+
+            commitment_mat = torch.stack(commitment_vecs, dim=0)  # [K, D] fp64
+            max_pair_cos = 0.0
+            if k_siblings >= 2:
+                gram = (commitment_mat @ commitment_mat.T).abs()
+                off_diag_mask = ~torch.eye(k_siblings, dtype=torch.bool, device=dev)
+                if bool(off_diag_mask.any().item()):
+                    raw_max_cos = float(gram.masked_select(off_diag_mask).amax().item())
+                    if math.isfinite(raw_max_cos):
+                        max_pair_cos = raw_max_cos
+
+            basis_rank = int(q_siblings.shape[1])
+            raw_basis_out = inner.get("basis_safetensors_out")
+            saved_basis_path: Path | None = None
+            if raw_basis_out is not None and str(raw_basis_out).strip():
+                saved_basis_path = save_deflation_basis_safetensors(
+                    Path(str(raw_basis_out)),
+                    q_siblings,
+                    mu_bg=mu_dev if has_custom_whitener else None,
+                    sigma_inv_sqrt=sigma_inv_sqrt_dev,
+                )
+
+            siblings_out: list[dict[str, Any]] = []
+            for k in range(k_siblings):
+                summary_k = steppers[k].read_turn_summary_cpu()
+                visit41_anchor_id_k: int | None = None
+                if need_anchors and anchor_site_steps is not None:
+                    caps_k = captured_anchors_per_sib[k]
+                    fallback_anc = (
+                        caps_k.get(AnchorKind.TURN_OPEN_THINK.value)
+                        or caps_k.get(AnchorKind.COT_END_HANDOFF.value)
+                        or next(iter(caps_k.values()), None)
+                    )
+                    if fallback_anc is not None:
+                        z_rows_k: list[torch.Tensor] = []
+                        h_rows_k: list[torch.Tensor] = []
+                        v41_off_k = 0
+                        picked_off_k = False
+                        for idx_a, kind in enumerate(parsed_anchor_kinds):
+                            pair_a = caps_k.get(kind, fallback_anc)
+                            z_rows_k.append(pair_a[0])
+                            h_rows_k.append(pair_a[1])
+                            if not picked_off_k and kind in (
+                                AnchorKind.TURN_OPEN_THINK.value,
+                                AnchorKind.COT_END_HANDOFF.value,
+                            ):
+                                v41_off_k = idx_a
+                                picked_off_k = True
+                        if states_out_path is not None:
+                            base_aid_k = append_turn_anchor_states_safetensors(
+                                states_out_path, z_rows_k, h_rows_k, anchor_site_steps
+                            )
+                        else:
+                            base_aid_k = eng._allocate_ephemeral_anchor_ids(len(z_rows_k))
+                        visit41_anchor_id_k = int(base_aid_k + v41_off_k)
+
+                gear_k = chosen_branches[k].plan_gear_shift
+                spans_k = _build_option_c_span_records(
+                    open_thinking_envelope=open_thinking_envelope,
+                    resolved_role_bank=resolved_role_bank,
+                    resolved_orient_bank=resolved_orient_bank,
+                    resolved_plan_bank=resolved_plan_bank_per_sib[k],
+                    resolved_payload_bank=resolved_payload_banks[k],
+                    orient_token_ids=orient_token_ids[k],
+                    orient_thinking_md=orient_thinking_md[k],
+                    gear=gear_k,
+                    plan_hdr_token_ids=plan_hdr_tokens_per_sib[k],
+                    plan_body_token_ids=plan_body_tokens_per_sib[k],
+                    plan_section_md=plan_section_md_per_sib[k],
+                    chosen_branch=chosen_branches[k],
+                    hud_token_ids=hud_tokens_per_sib[k],
+                    injected_hud=injected_hud_per_sib[k],
+                    payload_token_ids=payload_tokens_per_sib[k],
+                    raw_payload=raw_payloads[k],
+                    closed_with_end_msg=closed_with_end_msg[k],
+                    tok_message_model=TOK_MESSAGE_MODEL,
+                    tok_content_thinking=TOK_CONTENT_THINKING,
+                    tok_end_message=TOK_END_MESSAGE,
+                    tok_model_end_sampling=TOK_MODEL_END_SAMPLING,
+                )
+
+                sib_dict: dict[str, Any] = {
+                    "channel": chosen_branches[k].channel,
+                    "orient_thinking_md": orient_thinking_md[k],
+                    "raw_payload": raw_payloads[k],
+                    "thinking_truncated": thinking_truncated[k],
+                    "spans": spans_k,
+                    "seq_len_after": int(shared_prefix_seq_len + radix_cache.sibling_delta_len(k)),
+                }
+                if plan_section_md_per_sib[k] is not None:
+                    sib_dict["plan_section_md"] = plan_section_md_per_sib[k]
+                if injected_hud_per_sib[k] is not None:
+                    sib_dict["injected_hud"] = injected_hud_per_sib[k]
+                if captured_sites_per_sib[k]:
+                    sib_dict["captured_sites"] = captured_sites_per_sib[k]
+                if clause_mass_per_sib is not None:
+                    sib_dict["l23_clause_attn_mass"] = [float(v) for v in clause_mass_per_sib[k]]
+                if summary_k.v41_whitened_max_lag4_cos is not None:
+                    sib_dict["v41_whitened_max_lag4_cos"] = float(summary_k.v41_whitened_max_lag4_cos)
+                if visit41_anchor_id_k is not None:
+                    sib_dict["visit41_anchor_id"] = int(visit41_anchor_id_k)
+                siblings_out.append(sib_dict)
+
+            reply: dict[str, Any] = {
+                "status": "generated_deflated_siblings",
+                "siblings": siblings_out,
+                "stem_token_counts": [int(c) for c in stem_counts],
+                "basis_rank": int(basis_rank),
+                "shared_prefix_seq_len": int(shared_prefix_seq_len),
+                "max_pairwise_whitened_abs_cos": float(max_pair_cos),
+            }
+            if saved_basis_path is not None:
+                reply["basis_safetensors_path"] = str(saved_basis_path)
+            return reply

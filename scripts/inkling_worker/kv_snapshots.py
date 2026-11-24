@@ -10,26 +10,28 @@ from typing import Any
 import torch
 
 from worker_common.banks import (
+     BASE_BANK,
     INKLING_2_MINI_3PASS,
     RecurrentLoopTopology,
     visit_to_cache_idx,
+)
+from worker_common.inkling_loop_pass import (
+    VisitCallContext,
+    execute_visit_subblocks,
+    prepare_sync_free_inkling_cache,
+    run_48_visit_pass,
 )
 
 INKLING_COLLAR_TOKENS: int = 4
 
 
-def create_inkling_loop_cache(text_config: Any) -> Any:
+def create_inkling_loop_cache(
+    text_config: Any,
+    *,
+    device: torch.device | str | None = None,
+) -> Any:
     """Instantiate a `48`-visit HF `DynamicCache` with all loop pass layers pre-expanded and `record_past = False`."""
-    from transformers.cache_utils import DynamicCache
-
-    cache = DynamicCache(config=text_config)
-    n_layers = int(text_config.num_hidden_layers)
-    loop_start = int(text_config.loop_layer_index_start)
-    loop_end = int(text_config.loop_layer_index_end)
-    loop_passes = int(text_config.loop_num_passes)
-    if len(cache.layers) == n_layers and loop_passes > 1:
-        loop_cache_layers = cache.layers[loop_start:loop_end]
-        cache.layers += [copy.deepcopy(layer) for layer in loop_cache_layers * (loop_passes - 1)]
+    cache = prepare_sync_free_inkling_cache(text_config, device=device)
     enforce_no_record_past(cache)
     return cache
 
@@ -439,18 +441,15 @@ class TurnBoundarySnapshotStore:
             )
         return out
 
-    def save_snapshot(
+    def _build_snapshot_object(
         self,
-        snapshot_id: str,
+        sid: str,
         cache_state: Any,
         *,
         last_logits: Any = None,
         session_token_ids: list[int] | tuple[int, ...] = (),
         session_token_banks: list[str] | tuple[str, ...] = (),
     ) -> TurnBoundarySnapshot:
-        sid = str(snapshot_id).strip()
-        if not sid:
-            raise ValueError("snapshot_id must be non-empty")
         cache = getattr(cache_state, "cache", cache_state)
         origin_dev = _infer_cache_state_device(cache_state, self.target_device)
         if last_logits is None and hasattr(cache_state, "last_logits"):
@@ -459,7 +458,7 @@ class TurnBoundarySnapshotStore:
             session_token_ids = tuple(cache_state.session_token_ids)
         if not session_token_banks and hasattr(cache_state, "session_token_banks"):
             session_token_banks = tuple(cache_state.session_token_banks)
-        saved_role = str(getattr(cache_state, "role_bank", "Base"))
+        saved_role = str(getattr(cache_state, "role_bank", BASE_BANK))
         saved_v41_hist = tuple(
             v_cpu
             for v in getattr(cache_state, "visit41_turn_history", ())
@@ -467,7 +466,7 @@ class TurnBoundarySnapshotStore:
         )
 
         if cache is None or not getattr(cache, "layers", None):
-            snap = TurnBoundarySnapshot(
+            return TurnBoundarySnapshot(
                 snapshot_id=sid,
                 seq_len=0,
                 swa_rings={},
@@ -480,8 +479,6 @@ class TurnBoundarySnapshotStore:
                 visit41_turn_history=saved_v41_hist,
                 origin_device=str(origin_dev),
             )
-            self._insert_bounded(sid, snap)
-            return snap
 
         enforce_no_record_past(cache)
         total_steps = self.topology.total_visit_steps
@@ -526,7 +523,7 @@ class TurnBoundarySnapshotStore:
                 layer_convs[s_idx] = (t_cl, c_init, has_prev, k_sz)
             conv_states[v_step] = layer_convs
 
-        snap = TurnBoundarySnapshot(
+        return TurnBoundarySnapshot(
             snapshot_id=sid,
             seq_len=seq_len,
             swa_rings=swa_rings,
@@ -538,6 +535,30 @@ class TurnBoundarySnapshotStore:
             role_bank=saved_role,
             visit41_turn_history=saved_v41_hist,
             origin_device=str(origin_dev),
+        )
+
+    def capture_detached_snapshot(self, cache_state: Any) -> TurnBoundarySnapshot:
+        """Capture an offloaded `TurnBoundarySnapshot` without inserting into the user LRU store."""
+        return self._build_snapshot_object("__detached__", cache_state)
+
+    def save_snapshot(
+        self,
+        snapshot_id: str,
+        cache_state: Any,
+        *,
+        last_logits: Any = None,
+        session_token_ids: list[int] | tuple[int, ...] = (),
+        session_token_banks: list[str] | tuple[str, ...] = (),
+    ) -> TurnBoundarySnapshot:
+        sid = str(snapshot_id).strip()
+        if not sid:
+            raise ValueError("snapshot_id must be non-empty")
+        snap = self._build_snapshot_object(
+            sid,
+            cache_state,
+            last_logits=last_logits,
+            session_token_ids=session_token_ids,
+            session_token_banks=session_token_banks,
         )
         self._insert_bounded(sid, snap)
         return snap
@@ -694,24 +715,19 @@ def forward_swa_reused_tail_with_selective_global_refresh(
 ) -> None:
     """Reuse zero-RoPE SWA `K/V` tensors beyond the `4`-token `ShortConv` collar across the `40` SWA visits
     while running `SelectiveGlobalRefresh` across the `8` Global hub visits (`v5, 11, 17, 23, 29, 35, 41, 47`)."""
-    from transformers.masking_utils import (
-        create_causal_mask,
-        create_recurrent_attention_mask,
-        create_sliding_window_causal_mask,
-    )
     from transformers.models.inkling2_loop.modeling_inkling2_loop import (
         ALL_ATTENTION_FUNCTIONS,
         eager_attention_forward,
-        get_relative_distance,
     )
 
     if not tail_pairs:
         return
-    tm = engine.text_model
     cfg = engine.text_config
-    dtype = next(tm.parameters()).dtype
+    dtype = next(engine.text_model.parameters()).dtype
     loop_start = int(cfg.loop_layer_index_start)
-    loop_end = int(cfg.loop_layer_index_end)
+    attn_fn = ALL_ATTENTION_FUNCTIONS.get_interface(
+        getattr(cfg, "_attn_implementation", "eager"), eager_attention_forward
+    )
 
     runs = coalesce_bank_token_pairs(tail_pairs)
     offset = 0
@@ -719,176 +735,97 @@ def forward_swa_reused_tail_with_selective_global_refresh(
         for bank_key, chunk_ids in runs:
             s_len = len(chunk_ids)
             input_ids = torch.tensor([chunk_ids], dtype=torch.long, device=engine.device)
-            past_seen = int(slot.cache.get_seq_length())
-            pos_ids = (torch.arange(s_len, device=engine.device, dtype=torch.long) + past_seen).unsqueeze(0)
-            hidden = tm.embed_tokens(input_ids)
+            cur_offset = offset
 
-            mk = {
-                "config": cfg,
-                "inputs_embeds": hidden,
-                "attention_mask": None,
-                "cache": slot.cache,
-                "position_ids": pos_ids,
-            }
-            c_masks = {
-                "full_attention": create_causal_mask(**mk),
-                "sliding_attention": create_sliding_window_causal_mask(**mk),
-                "linear_attention": create_recurrent_attention_mask(**mk),
-            }
-            r_dists = {
-                "full_attention": get_relative_distance(hidden, slot.cache, is_sliding=False),
-                "sliding_attention": get_relative_distance(hidden, slot.cache, is_sliding=True),
-            }
-            attn_fn = ALL_ATTENTION_FUNCTIONS.get_interface(
-                getattr(cfg, "_attn_implementation", "eager"), eager_attention_forward
-            )
-
-            def _step_visit(
-                v_step: int,
-                layer_idx: int,
-                h_in: torch.Tensor,
-                b_states: torch.Tensor,
-                messages: torch.Tensor | None = None,
-            ) -> tuple[torch.Tensor, torch.Tensor]:
-                lyr = tm.layers[layer_idx]
-                c_idx = visit_to_cache_idx(v_step, engine.topology)
-                c_offset = c_idx - layer_idx
-                block_res = h_in
-                mlp_msg = None
-
+            def _attn_reused_or_default(
+                ctx: VisitCallContext,
+                q_in: torch.Tensor,
+                k_in: torch.Tensor,
+                v_in: torch.Tensor,
+                _off: int = cur_offset,
+                _slen: int = s_len,
+            ) -> torch.Tensor:
+                lyr = ctx.decoder_layer
+                c_idx = ctx.cache_layer_idx
                 if (
                     lyr.attention_type == "sliding_attention"
-                    and v_step < (loop_start - 1)
-                    and v_step in old_swa_tail
+                    and ctx.visit_idx < (loop_start - 1)
+                    and ctx.visit_idx in old_swa_tail
                 ):
-                    h_a = lyr.attention_input(b_states, h_in)[0] if lyr.attention_input is not None else h_in
-                    if messages is not None:
-                        qm, km, vm, mlp_msg = messages.unbind(-2)
-                        del km, vm
-                        q_in = lyr.input_layernorm(lyr.q_message_gate(h_a, qm)).to(dtype)
-                    else:
-                        q_in = lyr.input_layernorm(h_a).to(dtype)
-
-                    old_k_all, old_v_all, old_c0, old_c1 = old_swa_tail[v_step]
-                    k_seg = old_k_all[:, :, offset : offset + s_len, :].to(device=engine.device, dtype=dtype)
-                    v_seg = old_v_all[:, :, offset : offset + s_len, :].to(device=engine.device, dtype=dtype)
+                    old_k_all, old_v_all, old_c0, old_c1 = old_swa_tail[ctx.visit_idx]
+                    k_seg = old_k_all[:, :, _off : _off + _slen, :].to(device=engine.device, dtype=dtype)
+                    v_seg = old_v_all[:, :, _off : _off + _slen, :].to(device=engine.device, dtype=dtype)
                     c_layer = slot.cache.layers[c_idx]
                     full_k, full_v = slot.cache.update(k_seg, v_seg, c_idx)
-                    if offset + s_len == int(old_k_all.shape[-2]):
+                    if _off + _slen == int(old_k_all.shape[-2]):
                         for si, saved_ct in ((0, old_c0), (1, old_c1)):
                             if saved_ct is not None and c_layer.conv_states.get(si) is not None:
                                 c_layer.conv_states[si].copy_(saved_ct.to(device=engine.device))
 
-                    q_st = lyr.self_attn.q_proj(q_in, pos_ids)
-                    pos_bias = lyr.self_attn.relative_position_bias(q_in, r_dists["sliding_attention"], pos_ids)
+                    q_st = lyr.self_attn.q_proj(q_in, ctx.position_ids)
+                    pos_bias = lyr.self_attn.relative_position_bias(
+                        q_in, ctx.relative_distance, ctx.position_ids
+                    )
                     sinks = lyr.self_attn.sink_proj(q_in).transpose(1, 2).unsqueeze(-1)
                     ao, _ = attn_fn(
                         lyr.self_attn,
                         q_st,
                         full_k,
                         full_v,
-                        c_masks["sliding_attention"],
+                        ctx.attention_mask,
                         dropout=0.0,
                         scaling=lyr.self_attn.scaling,
                         sliding_window=lyr.self_attn.sliding_window,
                         position_bias=pos_bias,
                         sinks=sinks,
                     )
-                    attn_out = lyr.self_attn.o_proj(ao.reshape(1, s_len, -1).contiguous(), q_in)
-                elif lyr.attention_type == "sliding_attention":
-                    h_a = lyr.attention_input(b_states, h_in)[0] if lyr.attention_input is not None else h_in
-                    if messages is None:
-                        q_in = k_in = v_in = lyr.input_layernorm(h_a).to(dtype)
-                    else:
-                        qm, km, vm, mlp_msg = messages.unbind(-2)
-                        q_in = lyr.input_layernorm(lyr.q_message_gate(h_a, qm)).to(dtype)
-                        k_in = lyr.input_layernorm(lyr.k_message_gate(h_a, km)).to(dtype)
-                        v_in = lyr.input_layernorm(lyr.v_message_gate(h_a, vm)).to(dtype)
+                    attn_out = lyr.self_attn.o_proj(ao.reshape(1, _slen, -1).contiguous(), q_in)
+                else:
                     attn_out, _ = lyr.self_attn(
                         hidden_states=q_in,
                         key_hidden_states=k_in,
                         value_hidden_states=v_in,
-                        attention_mask=c_masks["sliding_attention"],
-                        relative_distance=r_dists["sliding_attention"],
-                        conv_mask=c_masks["linear_attention"],
-                        cache=slot.cache,
-                        cache_offset=c_offset,
-                        position_ids=pos_ids,
+                        attention_mask=ctx.attention_mask,
+                        relative_distance=ctx.relative_distance,
+                        conv_mask=ctx.conv_mask,
+                        cache=ctx.cache,
+                        cache_offset=ctx.cache_offset,
+                        position_ids=ctx.position_ids,
                     )
-                else:
-                    if lyr.attention_input is None:
-                        qh = kh = vh = h_in
-                    else:
-                        qh, kh, vh = lyr.attention_input(b_states, h_in)
-                    if messages is not None:
-                        qm, km, vm, mlp_msg = messages.unbind(-2)
-                        qh = lyr.q_message_gate(qh, qm)
-                        kh = lyr.k_message_gate(kh, km)
-                        vh = lyr.v_message_gate(vh, vm)
-                    q_in = lyr.q_input_layernorm(qh).to(dtype)
-                    k_in = lyr.k_input_layernorm(kh).to(dtype)
-                    v_in = lyr.v_input_layernorm(vh).to(dtype)
-                    attn_out, _ = lyr.self_attn(
-                        hidden_states=q_in,
-                        key_hidden_states=k_in,
-                        value_hidden_states=v_in,
-                        attention_mask=c_masks["full_attention"],
-                        relative_distance=r_dists["full_attention"],
-                        conv_mask=c_masks["linear_attention"],
-                        cache=slot.cache,
-                        cache_offset=c_offset,
-                        position_ids=pos_ids,
-                    )
-
-                attn_conv = lyr.post_attention_convolution(
-                    attn_out, cache=slot.cache, conv_mask=c_masks["linear_attention"], cache_offset=c_offset
+                return lyr.post_attention_convolution(
+                    attn_out,
+                    cache=ctx.cache,
+                    conv_mask=ctx.conv_mask,
+                    cache_offset=ctx.cache_offset,
                 )
-                res = h_m = attn_conv.float()
-                if lyr.is_block_boundary:
-                    b_next = torch.cat([b_states, block_res.unsqueeze(-2)], dim=-2)
-                else:
-                    b_next = b_states
-                    res = h_m = block_res.float() + h_m
 
-                h_m_pre = lyr.mlp_input(b_next, h_m)[0]
-                if mlp_msg is not None:
-                    h_m_pre = lyr.mlp_message_gate(h_m_pre, mlp_msg)
-                z_pre = lyr.post_attention_layernorm(h_m_pre).to(dtype)
-                mlp_out = lyr.mlp(z_pre)
-                post_mlp = lyr.post_mlp_convolution(
-                    mlp_out, cache=slot.cache, conv_mask=c_masks["linear_attention"], cache_offset=c_offset
-                )
-                post_mlp = engine.sidecar_bank.apply_visit_step(
-                    bank_key, v_step, post_mlp, pre_mlp_input=z_pre
-                )
-                return (res + post_mlp).to(dtype), b_next
+            def _sidecar_hook(
+                v_step: int,
+                _layer_idx: int,
+                post_mlp: torch.Tensor,
+                mlp_in: torch.Tensor,
+                _bk: str = bank_key,
+            ) -> torch.Tensor:
+                return engine.sidecar_bank.apply_visit_step(_bk, v_step, post_mlp, pre_mlp_input=mlp_in)
 
-            b_st = hidden.new_zeros(1, s_len, 0, int(cfg.hidden_size))
-            v_cursor = 0
-            for l_i in range(loop_start):
-                hidden, b_st = _step_visit(v_cursor, l_i, hidden, b_st)
-                v_cursor += 1
-            pre_h, pre_b = hidden, b_st
-            n_pre_b = int(pre_b.shape[-2])
-            for l_i in range(loop_start, loop_end):
-                hidden, b_st = _step_visit(v_cursor, l_i, hidden, b_st)
-                v_cursor += 1
-            for _pass in range(1, int(cfg.loop_num_passes)):
-                prev_b = b_st[..., n_pre_b + 1 :, :]
-                prev_h = hidden
-                hidden, b_st = pre_h, pre_b
-                for loop_li, l_i in enumerate(range(loop_start, loop_end)):
-                    msgs = tm.message_input(prev_b, prev_h, loop_li)
-                    hidden, b_st = _step_visit(v_cursor, l_i, hidden, b_st, msgs)
-                    v_cursor += 1
-            for l_i in range(loop_end, int(cfg.num_hidden_layers)):
-                hidden, b_st = _step_visit(v_cursor, l_i, hidden, b_st)
-                v_cursor += 1
-
-            final_last = tm.final_input(b_st[:, -1:, :, :], hidden[:, -1:, :])[0]
-            normed_last = tm.norm(final_last).to(dtype)
-            logits_last = engine.model.logit_softcap(engine.model.lm_head(normed_last).float())
-            slot.last_logits = logits_last[0, -1, :].detach().float()
+            out = run_48_visit_pass(
+                engine.model,
+                input_ids,
+                cache=slot.cache,
+                use_cache=True,
+                logits_to_keep=1,
+                return_logits=True,
+                slice_final_to_keep=True,
+                build_hf_masks=True,
+                layer_executor=lambda ctx, _af=_attn_reused_or_default, _sh=_sidecar_hook: execute_visit_subblocks(
+                    ctx,
+                    attn_and_post_conv_fn=_af,
+                    post_mlp_hook=_sh,
+                ),
+                topology=engine.topology,
+            )
+            assert out.logits is not None
+            slot.last_logits = out.logits[0, -1, :].detach().float()
             slot.session_token_ids.extend(chunk_ids)
             slot.session_token_banks.extend([bank_key] * s_len)
             offset += s_len

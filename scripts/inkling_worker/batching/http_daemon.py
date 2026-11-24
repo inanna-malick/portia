@@ -43,10 +43,23 @@ class _ActiveSpanCoroutine:
     demand: BatchStepCursor
 
 
+def _resolve_deflated_siblings_slot(req: dict[str, Any]) -> str:
+    inner = req["request"] if isinstance(req.get("request"), dict) else req
+    base_turn = inner.get("base_turn") if isinstance(inner.get("base_turn"), dict) else {}
+    raw_slot = (
+        base_turn.get("kv_slot")
+        if base_turn.get("kv_slot") is not None
+        else (inner.get("kv_slot") if inner.get("kv_slot") is not None else req.get("kv_slot"))
+    )
+    return _normalize_kv_slot_id(raw_slot)
+
+
 def _touched_slots_for_non_span_op(req: dict[str, Any]) -> set[str]:
     op = req.get("op")
     if op == "runtime_metadata":
         return set()
+    if op == "generate_deflated_siblings":
+        return {_resolve_deflated_siblings_slot(req)}
     if op == "clone_kv_slot":
         slots = {_normalize_kv_slot_id(req.get("src_kv_slot"))}
         raw_dst = req.get("dst_kv_slot")
@@ -209,7 +222,7 @@ class InklingHttpDaemon:
 
             def do_GET(self) -> None:  # noqa: N802
                 path = self.path.split("?", 1)[0]
-                if path in ("/", "/health", "/rpc"):
+                if path in ("/", "/health", "/v1/health", "/rpc", "/v1/rpc"):
                     with daemon_ref.lock:
                         avail = sorted(
                             b for b in getattr(daemon_ref.engine, "available_banks", []) if b != "Base"
@@ -231,7 +244,7 @@ class InklingHttpDaemon:
 
             def do_POST(self) -> None:  # noqa: N802
                 path = self.path.split("?", 1)[0]
-                if path not in ("/", "/rpc", "/jsonrpc"):
+                if path not in ("/", "/rpc", "/v1/rpc", "/jsonrpc"):
                     self._send_json(
                         int(HTTPStatus.NOT_FOUND),
                         {"status": "error", "message": f"Unknown endpoint {path!r}"},
@@ -368,6 +381,18 @@ class InklingHttpDaemon:
                 res = qi.future.result()
                 outputs.append({k: v for k, v in res.items() if k != "status"})
             return {"status": "generated_span_batch", "outputs": outputs}
+
+        if op == "generate_deflated_siblings":
+            sib_slot_id = _resolve_deflated_siblings_slot(req)
+            with self._sched_cond:
+                while sib_slot_id in self._active_slot_ids and not self._stop_scheduler:
+                    self._sched_cond.wait(timeout=0.05)
+                self._active_slot_ids.add(sib_slot_id)
+            try:
+                with self.lock:
+                    return self._handler_fn(self.engine, req)
+            finally:
+                self._release_slots([sib_slot_id])
 
         touched = _touched_slots_for_non_span_op(req)
         effective_req = req
@@ -511,6 +536,9 @@ class InklingHttpDaemon:
             self._sched_cond.notify_all()
         if self._sched_thread.is_alive():
             self._sched_thread.join(timeout=5.0)
+
+    def shutdown(self) -> None:
+        self.close()
 
 
 def run_inkling_http_daemon(

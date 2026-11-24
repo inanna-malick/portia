@@ -2,14 +2,37 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from enum import StrEnum
 from typing import Any
 
 MAX_WIRE_LAYER_INDEX: int = 1024
 MAX_WIRE_VISIT_INDEX: int = 64
 INKLING_2_MINI_TOTAL_VISITS: int = 48
+INKLING_2_MINI_HIDDEN_SIZE: int = 2304
 INKLING_2_MINI_GLOBAL_VISITS: tuple[int, ...] = (5, 11, 17, 23, 29, 35, 41, 47)
 
-_SIMPLE_BANKS: dict[str, str] = {"Base": "Base", "OrientTrunk": "OrientTrunk"}
+BASE_BANK: str = "Base"
+ORIENT_TRUNK_BANK: str = "OrientTrunk"
+
+
+class AnchorKind(StrEnum):
+    """Canonical `5` biological `ExoAnchorKind` discriminants (`ADR-03`, `D1`, `D2`)."""
+
+    TURN_OPEN_THINK = "turn_open_think"
+    COT_MID_REALIZATION = "cot_mid_realization"
+    COT_END_HANDOFF = "cot_end_handoff"
+    CODE_FENCE_HINGE = "code_fence_hinge"
+    POST_PROBE_DIGEST = "post_probe_digest"
+
+
+class SpliceRegime(StrEnum):
+    """Canonical `ExoSpliceRegime` wire discriminants (`ADR-08`)."""
+
+    TIP_OF_PHASE_EXACT = "tip_of_phase_exact"
+    INTERIOR_COLLARED_SPLICE = "interior_collared_splice"
+
+
+_SIMPLE_BANKS: dict[str, str] = {BASE_BANK: BASE_BANK, ORIENT_TRUNK_BANK: ORIENT_TRUNK_BANK}
 _CANONICAL_MODES: tuple[str, ...] = ("PROBE", "READ", "ASK", "WRITE", "RESULT", "ABSTAIN")
 _PREFILL_BANKS: dict[str, str] = {
     "Schema": "Prefill:Schema",
@@ -134,9 +157,9 @@ def normalize_bank_key(bank: Any) -> str:
 
 
 def resolve_fallback_bank_key(bank: Any, available_banks: Any) -> str:
-    """Resolve `bank` to itself when mounted in `available_banks`; otherwise fall back strictly to `'Base'`."""
+    """Resolve `bank` to itself when mounted in `available_banks`; otherwise fall back strictly to `BASE_BANK`."""
     bank_key = normalize_bank_key(bank)
-    return bank_key if bank_key != "Base" and bank_key in available_banks else "Base"
+    return bank_key if bank_key != BASE_BANK and bank_key in available_banks else BASE_BANK
 
 
 @dataclass(frozen=True, slots=True)

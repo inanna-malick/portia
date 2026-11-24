@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
+import sys
 import tempfile
+from unittest import mock
 import unittest
 
 from safetensors.torch import save_file
@@ -70,6 +73,46 @@ class SkeletonAndHippocraticSuite(unittest.TestCase):
             self.assertEqual(loaded["vocab_metadata"]["unpadded_vocab_size"], 200_058)
             self.assertEqual(len(loaded["vocab_metadata"]["embed_shape"]), 2)
             self.assertEqual(len(loaded["vocab_metadata"]["lm_head_shape"]), 2)
+
+            # Verify `PORTIA_CLI_BIN` Rust CLI delegation + `_force_python=True` fallback parity:
+            marker_path = tmp_path / "cli_invoked_args.json"
+            fake_cli = tmp_path / "fake_portia_cli"
+            scripts_root = str(Path(__file__).resolve().parents[2])
+            fake_cli.write_text(
+                f"#!{sys.executable}\n"
+                "import json, sys\n"
+                f"sys.path.insert(0, {scripts_root!r})\n"
+                "from inkling_lab.skeleton import extract_inkling_skeleton\n"
+                "args = sys.argv[1:]\n"
+                f"open({str(marker_path)!r}, 'w', encoding='utf-8').write(json.dumps(args))\n"
+                "ckpt = args[args.index('--checkpoint-dir') + 1]\n"
+                "out_p = args[args.index('--out-safetensors') + 1]\n"
+                "rec = extract_inkling_skeleton(ckpt, out_p, _force_python=True)\n"
+                "print(json.dumps({'ok': True, 'receipt': rec.to_dict()}))\n",
+                encoding="utf-8",
+            )
+            fake_cli.chmod(0o755)
+
+            delegated_skel = tmp_path / "delegated_skeleton.safetensors"
+            with mock.patch.dict(os.environ, {"PORTIA_CLI_BIN": str(fake_cli)}):
+                cli_receipt = extract_inkling_skeleton(ckpt_dir, delegated_skel)
+            self.assertTrue(marker_path.is_file())
+            recorded_args = json.loads(marker_path.read_text(encoding="utf-8"))
+            self.assertEqual(
+                recorded_args,
+                [
+                    "inkling",
+                    "extract-skeleton",
+                    "--checkpoint-dir",
+                    str(ckpt_dir),
+                    "--out-safetensors",
+                    str(delegated_skel),
+                ],
+            )
+            self.assertEqual(cli_receipt.tensors_extracted, receipt.tensors_extracted)
+            self.assertEqual(cli_receipt.num_router_layers, 24)
+            self.assertEqual(cli_receipt.num_shortconv_kernels, 48)
+            self.assertEqual(cli_receipt.expert_tensors_skipped, 48)
 
     def test_deepswe_113_firewall_exhaustively_blocks_all_113_tasks_and_all_repo_slugs(self) -> None:
         self.assertEqual(len(ALL_DEEPSWE_113_TASK_IDS), 113)

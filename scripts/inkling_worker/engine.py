@@ -8,6 +8,7 @@ import dataclasses
 from dataclasses import dataclass
 import gc
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -23,8 +24,11 @@ from qwen_worker.checkpoint import (
 )
 from qwen_worker.kv_slot import _GPT2_UNICODE_TO_BYTE, _normalize_kv_slot_id
 from worker_common.banks import (
+    BASE_BANK,
+    ORIENT_TRUNK_BANK,
     LoopSiteKey,
     RecurrentLoopTopology,
+    SpliceRegime,
     coord_to_visit_step,
     normalize_bank_key,
     parse_canonical_site_key,
@@ -38,9 +42,17 @@ from worker_common.grammar import (
     PlainVocabCodec,
     build_ll_tokenizer,
 )
+from worker_common.inkling_loop_pass import (
+    LayerVisitResult,
+    VisitCallContext,
+    execute_visit_subblocks,
+    run_48_visit_pass,
+    upgrade_inkling_cache_inplace,
+)
 from worker_common.utf8_stream import IncrementalUtf8Decoder
 
 from .attention_kernels import InklingCompiledDecodeKernels, patch_inkling_experts_sync_free
+from .batching.gpu_deflator import GpuVisit41DeflationStepper
 from .batching.step_batcher import (
     ContinuousStepBatcher,
     compute_l23_post_sink_clause_mass_step,
@@ -329,7 +341,7 @@ class _InklingKvSlotState:
     last_logits: Any = None
     session_token_ids: list[int] = dataclasses.field(default_factory=list)
     session_token_banks: list[str] = dataclasses.field(default_factory=list)
-    role_bank: str = "Base"
+    role_bank: str = BASE_BANK
     visit41_turn_history: list[Any] = dataclasses.field(default_factory=list)
     last_step_token_ids: list[int] = dataclasses.field(default_factory=list)
     last_captured_sites: dict[str, dict[str, list[float]]] = dataclasses.field(default_factory=dict)
@@ -339,6 +351,7 @@ class _InklingKvSlotState:
     utf8_decoder: IncrementalUtf8Decoder = dataclasses.field(default_factory=IncrementalUtf8Decoder)
     snapshots: TurnBoundarySnapshotStore = dataclasses.field(default_factory=TurnBoundarySnapshotStore)
     auto_snapshots: TurnBoundarySnapshotStore = dataclasses.field(default_factory=TurnBoundarySnapshotStore)
+    _pre_thinking_rollback_snap: TurnBoundarySnapshot | None = None
     is_paged_to_cpu: bool = False
 
 
@@ -904,6 +917,7 @@ class LiveInkling2LoopEngine:
             removed.active_ll_matcher = None
             removed.snapshots.clear()
             removed.auto_snapshots.clear()
+            removed._pre_thinking_rollback_snap = None
             removed.session_token_ids.clear()
             removed.session_token_banks.clear()
             removed.visit41_turn_history.clear()
@@ -927,6 +941,8 @@ class LiveInkling2LoopEngine:
                     slot.last_logits = slot.last_logits.to(device="cpu")
                 slot.snapshots.move_to_device("cpu")
                 slot.auto_snapshots.move_to_device("cpu")
+                if slot._pre_thinking_rollback_snap is not None:
+                    slot._pre_thinking_rollback_snap.origin_device = "cpu"
                 slot.is_paged_to_cpu = True
                 paged_to_cpu.append(slot_id)
 
@@ -952,15 +968,16 @@ class LiveInkling2LoopEngine:
         slot.last_logits = None
         slot.session_token_ids.clear()
         slot.session_token_banks.clear()
-        slot.role_bank = "Base"
+        slot.role_bank = BASE_BANK
         slot.visit41_turn_history.clear()
         slot.last_captured_sites.clear()
         slot.last_captured_layers.clear()
         slot.snapshots.clear()
         slot.auto_snapshots.clear()
+        slot._pre_thinking_rollback_snap = None
         slot.is_paged_to_cpu = False
         self.reset_task_execution_state()
-        self.active_bank = "Base"
+        self.active_bank = BASE_BANK
 
     def close(self) -> None:
         flush_turn_anchor_states_safetensors()
@@ -971,6 +988,7 @@ class LiveInkling2LoopEngine:
             slot.active_ll_matcher = None
             slot.snapshots.clear()
             slot.auto_snapshots.clear()
+            slot._pre_thinking_rollback_snap = None
         self._kv_slots.clear()
         gc.collect()
         if getattr(self.torch, "cuda", None) is not None and self.torch.cuda.is_available():
@@ -1034,7 +1052,7 @@ class LiveInkling2LoopEngine:
         capture_layers: list[int] | None = None,
         capture_residual: bool = False,
         active_thinking: bool = False,
-        deflator: Visit41DeflationStepper | None = None,
+        deflator: GpuVisit41DeflationStepper | Visit41DeflationStepper | None = None,
         deflator_last_token_only: bool = False,
         observe_passive_v41: bool = False,
         clause_token_spans: list[tuple[int, int]] | None = None,
@@ -1049,7 +1067,9 @@ class LiveInkling2LoopEngine:
         else:
             self._ensure_slot_resident(slot)
         if slot.cache is None:
-            slot.cache = create_inkling_loop_cache(self.text_config)
+            slot.cache = create_inkling_loop_cache(self.text_config, device=self.device)
+        else:
+            upgrade_inkling_cache_inplace(slot.cache, self.text_config, device=self.device)
         enforce_no_record_past(slot.cache)
 
         resolved_bank = self.sidecar_bank.resolve_bank_key(bank)
@@ -1079,20 +1099,19 @@ class LiveInkling2LoopEngine:
         has_deflator = deflator is not None and active_thinking
         has_passive_v41 = deflator is not None and observe_passive_v41 and not has_deflator
         total_steps = self.topology.total_visit_steps
+        s_len = len(ids)
 
         def _vec_last(t: Any) -> list[float]:
             return [float(x) for x in t[0, -1].detach().to("cpu", dtype=self.torch.float32).tolist()]
 
-        tm = self.text_model
-        cfg = self.text_config
-        dtype = next(tm.parameters()).dtype
-        loop_start = int(cfg.loop_layer_index_start)
-        loop_end = int(cfg.loop_layer_index_end)
-
         with self.torch.no_grad():
-            input_ids = self.torch.tensor([ids], dtype=self.torch.long, device=self.device)
+            input_ids = (
+                self.torch.full((1, 1), int(ids[0]), dtype=self.torch.long, device=self.device)
+                if s_len == 1
+                else self.torch.tensor([ids], dtype=self.torch.long, device=self.device)
+            )
             if (
-                len(ids) > 1
+                s_len > 1
                 and not self.sidecar_bank.has_active_sidecar(resolved_bank)
                 and not site_targets
                 and not layer_targets
@@ -1101,292 +1120,122 @@ class LiveInkling2LoopEngine:
                 and not clause_token_spans
                 and anc_pos_map is None
             ):
-                out = self.model(
-                    input_ids=input_ids,
+                out = run_48_visit_pass(
+                    self.model,
+                    input_ids,
                     cache=slot.cache,
                     use_cache=True,
                     logits_to_keep=1,
+                    slice_final_to_keep=True,
+                    return_logits=True,
+                    topology=self.topology,
                 )
+                assert out.logits is not None
                 slot.last_logits = out.logits[0, -1, :].detach().float()
                 return {}, {}
 
-            s_len = len(ids)
             past_seen = int(slot.cache.get_seq_length())
-            pos_ids = (self.torch.arange(s_len, device=self.device, dtype=self.torch.long) + past_seen).unsqueeze(0)
-            hidden = tm.embed_tokens(input_ids)
-            block_states = hidden.new_zeros(1, s_len, 0, int(cfg.hidden_size))
+            pos_ids = (
+                self.torch.full((1, 1), past_seen, dtype=self.torch.long, device=self.device)
+                if s_len == 1
+                else (self.torch.arange(s_len, device=self.device, dtype=self.torch.long) + past_seen).unsqueeze(0)
+            )
 
-            if s_len == 1:
-                def _run_1tok_visit(
-                    v_step: int,
-                    layer_idx: int,
-                    h_in: Any,
-                    b_states: Any,
-                    messages: Any = None,
-                ) -> tuple[Any, Any]:
-                    lyr = tm.layers[layer_idx]
-                    c_idx = visit_to_cache_idx(v_step, self.topology)
-                    block_res = h_in
-                    mlp_msg = None
-                    if lyr.attention_type == "sliding_attention":
-                        h_a = lyr.attention_input(b_states, h_in)[0] if lyr.attention_input is not None else h_in
-                        if messages is None:
-                            q_in = k_in = v_in = lyr.input_layernorm(h_a).to(dtype)
-                        else:
-                            qm, km, vm, mlp_msg = messages.unbind(-2)
-                            q_in = lyr.input_layernorm(lyr.q_message_gate(h_a, qm)).to(dtype)
-                            k_in = lyr.input_layernorm(lyr.k_message_gate(h_a, km)).to(dtype)
-                            v_in = lyr.input_layernorm(lyr.v_message_gate(h_a, vm)).to(dtype)
-                    else:
-                        if lyr.attention_input is None:
-                            qh = kh = vh = h_in
-                        else:
-                            qh, kh, vh = lyr.attention_input(b_states, h_in)
-                        if messages is not None:
-                            qm, km, vm, mlp_msg = messages.unbind(-2)
-                            qh = lyr.q_message_gate(qh, qm)
-                            kh = lyr.k_message_gate(kh, km)
-                            vh = lyr.v_message_gate(vh, vm)
-                        q_in = lyr.q_input_layernorm(qh).to(dtype)
-                        k_in = lyr.k_input_layernorm(kh).to(dtype)
-                        v_in = lyr.v_input_layernorm(vh).to(dtype)
+            def _attn_1tok(ctx: VisitCallContext, q_in: Any, k_in: Any, v_in: Any) -> Any:
+                return self.decode_kernels.forward_layer_attn_and_post_conv_1tok(
+                    ctx.decoder_layer, q_in, k_in, v_in, ctx.position_ids, slot.cache, ctx.cache_layer_idx
+                )
 
-                    attn_conv = self.decode_kernels.forward_layer_attn_and_post_conv_1tok(
-                        lyr, q_in, k_in, v_in, pos_ids, slot.cache, c_idx
+            def _post_mlp_1tok(ctx: VisitCallContext, mlp_out: Any) -> Any:
+                return self.decode_kernels.forward_post_mlp_conv_1tok(
+                    ctx.decoder_layer, mlp_out, slot.cache, ctx.cache_layer_idx
+                )
+
+            def _sidecar_hook(v_step: int, _layer_idx: int, post_mlp: Any, z_pre: Any) -> Any:
+                return self.sidecar_bank.apply_visit_step(
+                    resolved_bank, v_step, post_mlp, pre_mlp_input=z_pre
+                )
+
+            def _execute_engine_visit(ctx: VisitCallContext) -> LayerVisitResult:
+                v_res = execute_visit_subblocks(
+                    ctx,
+                    attn_and_post_conv_fn=_attn_1tok if s_len == 1 else None,
+                    post_mlp_conv_fn=_post_mlp_1tok if s_len == 1 else None,
+                    post_mlp_hook=_sidecar_hook,
+                )
+                v_step = ctx.visit_idx
+                h_out = v_res.hidden_states
+                z_pre = v_res.mlp_in
+                assert z_pre is not None
+
+                if (
+                    v_step == total_steps - 1
+                    and clause_token_spans
+                    and clause_mass_acc is not None
+                    and v_res.q_in is not None
+                ):
+                    compute_l23_post_sink_clause_mass_step(
+                        ctx.decoder_layer.self_attn,
+                        v_res.q_in,
+                        ctx.position_ids,
+                        slot.cache.layers[ctx.cache_layer_idx].keys,
+                        clause_token_spans,
+                        clause_mass_acc,
                     )
-                    if (
-                        v_step == total_steps - 1
-                        and clause_token_spans
-                        and clause_mass_acc is not None
-                    ):
-                        compute_l23_post_sink_clause_mass_step(
-                            lyr.self_attn,
-                            q_in,
-                            pos_ids,
-                            slot.cache.layers[c_idx].keys,
-                            clause_token_spans,
-                            clause_mass_acc,
+
+                if has_deflator and deflator is not None and v_step == deflator.target_visit:
+                    if s_len > 1 and deflator_last_token_only:
+                        upd_tail = deflator.step_visit(
+                            v_step,
+                            h_out[:, -1:, :],
+                            active_thinking=True,
+                            track_intra_step=False,
                         )
-                    res = h_m = attn_conv.float()
-                    if lyr.is_block_boundary:
-                        b_next = self.torch.cat([b_states, block_res.unsqueeze(-2)], dim=-2)
+                        if upd_tail is not h_out[:, -1:, :]:
+                            h_out = h_out.clone()
+                            h_out[:, -1:, :] = upd_tail
                     else:
-                        b_next = b_states
-                        res = h_m = block_res.float() + h_m
-
-                    h_m_pre = lyr.mlp_input(b_next, h_m)[0]
-                    if mlp_msg is not None:
-                        h_m_pre = lyr.mlp_message_gate(h_m_pre, mlp_msg)
-                    z_pre = lyr.post_attention_layernorm(h_m_pre).to(dtype)
-
-                    if v_step in site_targets or v_step in layer_targets:
-                        rec: dict[str, list[float]] = {"pre_mlp": _vec_last(z_pre)}
-                        if capture_residual:
-                            rec["residual"] = _vec_last(h_m_pre)
-                        if v_step in site_targets:
-                            captured_sites_out[site_targets[v_step]] = rec
-                        if v_step in layer_targets:
-                            captured_layers_out[layer_targets[v_step]] = dict(rec)
-
-                    mlp_out = lyr.mlp(z_pre)
-                    post_mlp = self.decode_kernels.forward_post_mlp_conv_1tok(lyr, mlp_out, slot.cache, c_idx)
-                    post_mlp = self.sidecar_bank.apply_visit_step(
-                        resolved_bank, v_step, post_mlp, pre_mlp_input=z_pre
-                    )
-                    h_out = (res + post_mlp).to(dtype)
-                    if has_deflator and deflator is not None:
                         h_out = deflator.step_visit(
                             v_step,
                             h_out,
                             active_thinking=True,
                             track_intra_step=not deflator_last_token_only,
                         )
-                    elif has_passive_v41 and deflator is not None and v_step == deflator.target_visit:
-                        deflator.observe_passive_turn_vector(h_out)
+                    v_res.hidden_states = h_out
+                elif has_passive_v41 and deflator is not None and v_step == deflator.target_visit:
+                    deflator.observe_passive_turn_vector(h_out[:, -1:, :])
 
-                    if anc_pos_map is not None and v_step in anc_pos_map:
-                        anc_idx = anc_pos_map[v_step]
-                        anc_z_buf[anc_idx].copy_(z_pre[0, -1].detach().to(device="cpu", dtype=self.torch.bfloat16))
-                        anc_h_buf[anc_idx].copy_(h_out[0, -1].detach().to(device="cpu", dtype=self.torch.bfloat16))
-                    return h_out, b_next
+                if v_step in site_targets or v_step in layer_targets:
+                    rec: dict[str, list[float]] = {"pre_mlp": _vec_last(z_pre)}
+                    if capture_residual:
+                        rec["residual"] = _vec_last(h_out)
+                    if v_step in site_targets:
+                        captured_sites_out[site_targets[v_step]] = rec
+                    if v_step in layer_targets:
+                        captured_layers_out[layer_targets[v_step]] = dict(rec)
 
-                visit_fn = _run_1tok_visit
-            else:
-                from transformers.masking_utils import (
-                    create_causal_mask,
-                    create_recurrent_attention_mask,
-                    create_sliding_window_causal_mask,
-                )
-                from transformers.models.inkling2_loop.modeling_inkling2_loop import get_relative_distance
+                if anc_pos_map is not None and v_step in anc_pos_map:
+                    anc_idx = anc_pos_map[v_step]
+                    anc_z_buf[anc_idx].copy_(z_pre[0, -1].detach().to(device="cpu", dtype=self.torch.bfloat16))
+                    anc_h_buf[anc_idx].copy_(h_out[0, -1].detach().to(device="cpu", dtype=self.torch.bfloat16))
 
-                mk = {
-                    "config": cfg,
-                    "inputs_embeds": hidden,
-                    "attention_mask": None,
-                    "cache": slot.cache,
-                    "position_ids": pos_ids,
-                }
-                c_masks = {
-                    "full_attention": create_causal_mask(**mk),
-                    "sliding_attention": create_sliding_window_causal_mask(**mk),
-                    "linear_attention": create_recurrent_attention_mask(**mk),
-                }
-                r_dists = {
-                    "full_attention": get_relative_distance(hidden, slot.cache, is_sliding=False),
-                    "sliding_attention": get_relative_distance(hidden, slot.cache, is_sliding=True),
-                }
+                return v_res
 
-                def _run_chunk_visit(
-                    v_step: int,
-                    layer_idx: int,
-                    h_in: Any,
-                    b_states: Any,
-                    messages: Any = None,
-                ) -> tuple[Any, Any]:
-                    lyr = tm.layers[layer_idx]
-                    c_idx = visit_to_cache_idx(v_step, self.topology)
-                    c_offset = c_idx - layer_idx
-                    block_res = h_in
-                    mlp_msg = None
-                    if lyr.attention_type == "sliding_attention":
-                        h_a = lyr.attention_input(b_states, h_in)[0] if lyr.attention_input is not None else h_in
-                        if messages is None:
-                            q_in = k_in = v_in = lyr.input_layernorm(h_a).to(dtype)
-                        else:
-                            qm, km, vm, mlp_msg = messages.unbind(-2)
-                            q_in = lyr.input_layernorm(lyr.q_message_gate(h_a, qm)).to(dtype)
-                            k_in = lyr.input_layernorm(lyr.k_message_gate(h_a, km)).to(dtype)
-                            v_in = lyr.input_layernorm(lyr.v_message_gate(h_a, vm)).to(dtype)
-                        attn_out, _ = lyr.self_attn(
-                            hidden_states=q_in,
-                            key_hidden_states=k_in,
-                            value_hidden_states=v_in,
-                            attention_mask=c_masks["sliding_attention"],
-                            relative_distance=r_dists["sliding_attention"],
-                            conv_mask=c_masks["linear_attention"],
-                            cache=slot.cache,
-                            cache_offset=c_offset,
-                            position_ids=pos_ids,
-                        )
-                    else:
-                        if lyr.attention_input is None:
-                            qh = kh = vh = h_in
-                        else:
-                            qh, kh, vh = lyr.attention_input(b_states, h_in)
-                        if messages is not None:
-                            qm, km, vm, mlp_msg = messages.unbind(-2)
-                            qh = lyr.q_message_gate(qh, qm)
-                            kh = lyr.k_message_gate(kh, km)
-                            vh = lyr.v_message_gate(vh, vm)
-                        q_in = lyr.q_input_layernorm(qh).to(dtype)
-                        k_in = lyr.k_input_layernorm(kh).to(dtype)
-                        v_in = lyr.v_input_layernorm(vh).to(dtype)
-                        attn_out, _ = lyr.self_attn(
-                            hidden_states=q_in,
-                            key_hidden_states=k_in,
-                            value_hidden_states=v_in,
-                            attention_mask=c_masks["full_attention"],
-                            relative_distance=r_dists["full_attention"],
-                            conv_mask=c_masks["linear_attention"],
-                            cache=slot.cache,
-                            cache_offset=c_offset,
-                            position_ids=pos_ids,
-                        )
-                        if (
-                            v_step == total_steps - 1
-                            and clause_token_spans
-                            and clause_mass_acc is not None
-                        ):
-                            compute_l23_post_sink_clause_mass_step(
-                                lyr.self_attn,
-                                q_in,
-                                pos_ids,
-                                slot.cache.layers[c_idx].keys,
-                                clause_token_spans,
-                                clause_mass_acc,
-                            )
-
-                    attn_conv = lyr.post_attention_convolution(
-                        attn_out, cache=slot.cache, conv_mask=c_masks["linear_attention"], cache_offset=c_offset
-                    )
-                    res = h_m = attn_conv.float()
-                    if lyr.is_block_boundary:
-                        b_next = self.torch.cat([b_states, block_res.unsqueeze(-2)], dim=-2)
-                    else:
-                        b_next = b_states
-                        res = h_m = block_res.float() + h_m
-
-                    h_m_pre = lyr.mlp_input(b_next, h_m)[0]
-                    if mlp_msg is not None:
-                        h_m_pre = lyr.mlp_message_gate(h_m_pre, mlp_msg)
-                    z_pre = lyr.post_attention_layernorm(h_m_pre).to(dtype)
-
-                    if v_step in site_targets or v_step in layer_targets:
-                        rec = {"pre_mlp": _vec_last(z_pre)}
-                        if capture_residual:
-                            rec["residual"] = _vec_last(h_m_pre)
-                        if v_step in site_targets:
-                            captured_sites_out[site_targets[v_step]] = rec
-                        if v_step in layer_targets:
-                            captured_layers_out[layer_targets[v_step]] = dict(rec)
-
-                    mlp_out = lyr.mlp(z_pre)
-                    post_mlp = lyr.post_mlp_convolution(
-                        mlp_out, cache=slot.cache, conv_mask=c_masks["linear_attention"], cache_offset=c_offset
-                    )
-                    post_mlp = self.sidecar_bank.apply_visit_step(
-                        resolved_bank, v_step, post_mlp, pre_mlp_input=z_pre
-                    )
-                    h_out = (res + post_mlp).to(dtype)
-                    if has_deflator and deflator is not None:
-                        if deflator_last_token_only and v_step == deflator.target_visit:
-                            upd_tail = deflator.step_visit(
-                                v_step,
-                                h_out[:, -1:, :],
-                                active_thinking=True,
-                                track_intra_step=False,
-                            )
-                            if upd_tail is not h_out[:, -1:, :]:
-                                h_out = h_out.clone()
-                                h_out[:, -1:, :] = upd_tail
-                        else:
-                            h_out = deflator.step_visit(v_step, h_out, active_thinking=True)
-                    elif has_passive_v41 and deflator is not None and v_step == deflator.target_visit:
-                        deflator.observe_passive_turn_vector(h_out[:, -1:, :])
-
-                    if anc_pos_map is not None and v_step in anc_pos_map:
-                        anc_idx = anc_pos_map[v_step]
-                        anc_z_buf[anc_idx].copy_(z_pre[0, -1].detach().to(device="cpu", dtype=self.torch.bfloat16))
-                        anc_h_buf[anc_idx].copy_(h_out[0, -1].detach().to(device="cpu", dtype=self.torch.bfloat16))
-                    return h_out, b_next
-
-                visit_fn = _run_chunk_visit
-
-            v_cursor = 0
-            for l_i in range(loop_start):
-                hidden, block_states = visit_fn(v_cursor, l_i, hidden, block_states)
-                v_cursor += 1
-            pre_h, pre_b = hidden, block_states
-            n_pre_b = int(pre_b.shape[-2])
-            for l_i in range(loop_start, loop_end):
-                hidden, block_states = visit_fn(v_cursor, l_i, hidden, block_states)
-                v_cursor += 1
-            for _pass in range(1, int(cfg.loop_num_passes)):
-                prev_b = block_states[..., n_pre_b + 1 :, :]
-                prev_h = hidden
-                hidden, block_states = pre_h, pre_b
-                for loop_li, l_i in enumerate(range(loop_start, loop_end)):
-                    msgs = tm.message_input(prev_b, prev_h, loop_li)
-                    hidden, block_states = visit_fn(v_cursor, l_i, hidden, block_states, msgs)
-                    v_cursor += 1
-            for l_i in range(loop_end, int(cfg.num_hidden_layers)):
-                hidden, block_states = visit_fn(v_cursor, l_i, hidden, block_states)
-                v_cursor += 1
-
-            final_last = tm.final_input(block_states[:, -1:, :, :], hidden[:, -1:, :])[0]
-            normed_last = tm.norm(final_last).to(dtype)
-            logits_last = self.model.logit_softcap(self.model.lm_head(normed_last).float())
-            slot.last_logits = logits_last[0, -1, :].detach().float()
+            pass_out = run_48_visit_pass(
+                self.model,
+                input_ids,
+                position_ids=pos_ids,
+                cache=slot.cache,
+                use_cache=True,
+                logits_to_keep=1,
+                slice_final_to_keep=True,
+                return_logits=True,
+                layer_executor=_execute_engine_visit,
+                build_hf_masks=(s_len > 1),
+                topology=self.topology,
+            )
+            assert pass_out.logits is not None
+            slot.last_logits = pass_out.logits[0, -1, :].detach().float()
 
         if anchor_out is not None and anc_z_buf is not None and anc_h_buf is not None:
             anchor_out["mlp_in"] = anc_z_buf
@@ -1417,13 +1266,14 @@ class LiveInkling2LoopEngine:
             slot.last_logits = None
             slot.session_token_ids.clear()
             slot.session_token_banks.clear()
-            slot.role_bank = "Base"
+            slot.role_bank = BASE_BANK
             slot.visit41_turn_history.clear()
             slot.last_step_token_ids.clear()
             slot.last_captured_sites.clear()
             slot.last_captured_layers.clear()
             slot.snapshots.clear()
             slot.auto_snapshots.clear()
+            slot._pre_thinking_rollback_snap = None
 
         if token_batches is not None and len(token_batches) > 0:
             batches = [[int(t) for t in batch] for batch in token_batches]
@@ -1625,6 +1475,15 @@ class LiveInkling2LoopEngine:
         """Execute concurrent `[B, 1, D]` subblock-split Option C turns across `specs` (`D4`)."""
         return self.step_batcher.generate_span_batch(specs, default_kv_slot=kv_slot)
 
+    def generate_deflated_siblings(
+        self,
+        req: dict[str, Any],
+        *,
+        kv_slot: str = "default",
+    ) -> dict[str, Any]:
+        """Execute two-stage `GenerateDeflatedSiblings` (`ADR-03`, `ADR-10`, `D1`, `D4`, `D5`)."""
+        return self.step_batcher.generate_deflated_siblings(req, default_kv_slot=kv_slot)
+
     def replay_from_snapshot(self, req: dict[str, Any], *, kv_slot: str = "default") -> dict[str, Any]:
         """Restore `snapshot_id` and chunk-prefill `suffix_spans` (`ADR-08`)."""
         self.select_kv_slot(kv_slot)
@@ -1679,7 +1538,10 @@ class LiveInkling2LoopEngine:
             raise ValueError("splice_kv_slot requires a splice specification object")
 
         regime = str(raw_splice.get("regime", "")).strip().lower()
-        if regime not in ("tip_of_phase_exact", "interior_collared_splice"):
+        if regime not in (
+            SpliceRegime.TIP_OF_PHASE_EXACT.value,
+            SpliceRegime.INTERIOR_COLLARED_SPLICE.value,
+        ):
             raise ValueError(f"Unsupported ExoSpliceRegime {regime!r}")
 
         old_len = len(slot.session_token_ids)
@@ -1721,7 +1583,7 @@ class LiveInkling2LoopEngine:
                     self._forward_tokens(b_key, c_ids)
             return target_len - start_idx
 
-        if regime == "tip_of_phase_exact":
+        if regime == SpliceRegime.TIP_OF_PHASE_EXACT.value:
             _restore_prefix(prefix_unchanged)
             self._save_auto_boundary_snapshot(slot)
             post_snap = req.get("save_post_splice_snapshot")
@@ -1730,7 +1592,7 @@ class LiveInkling2LoopEngine:
             seq_after = int(slot.cache.get_seq_length()) if slot.cache is not None else 0
             return {
                 "status": "kv_slot_spliced",
-                "regime": "tip_of_phase_exact",
+                "regime": SpliceRegime.TIP_OF_PHASE_EXACT.value,
                 "prefix_unchanged_tokens": prefix_unchanged,
                 "old_suffix_start_token": old_suffix_start,
                 "new_suffix_start_token": new_suffix_start,
@@ -1742,7 +1604,7 @@ class LiveInkling2LoopEngine:
         raw_rep = req.get("replacement_spans") or []
         rep_pairs: list[tuple[str, int]] = []
         for sp in raw_rep:
-            b_k = self.sidecar_bank.resolve_bank_key(sp.get("bank", "Base"))
+            b_k = self.sidecar_bank.resolve_bank_key(sp.get("bank", BASE_BANK))
             for t in sp.get("token_ids") or ():
                 rep_pairs.append((b_k, int(t)))
 
@@ -1762,13 +1624,13 @@ class LiveInkling2LoopEngine:
             tail_pairs = old_pairs[old_suffix_start:]
         else:
             old_cand_tail = old_pairs[old_suffix_start:]
-            common_tail = 0
-            max_common = min(len(post_prefix_rep), len(old_cand_tail))
-            while (
-                common_tail < max_common
-                and post_prefix_rep[-1 - common_tail] == old_cand_tail[-1 - common_tail]
-            ):
-                common_tail += 1
+            common_tail = sum(
+                1
+                for _ in itertools.takewhile(
+                    lambda ab: ab[0] == ab[1],
+                    zip(reversed(post_prefix_rep), reversed(old_cand_tail)),
+                )
+            )
             if common_tail > 0:
                 middle_pairs = post_prefix_rep[:-common_tail]
                 tail_pairs = post_prefix_rep[-common_tail:]
@@ -1956,6 +1818,9 @@ def handle_inkling_worker_request(engine: Any, req: dict[str, Any]) -> dict[str,
 
     if op == "generate_span_batch":
         return engine.generate_span_batch(req.get("specs"), kv_slot=slot_id)
+
+    if op == "generate_deflated_siblings":
+        return engine.generate_deflated_siblings(req, kv_slot=slot_id)
 
     if op == "drop_kv_slot":
         existed = bool(engine.drop_kv_slot(slot_id))

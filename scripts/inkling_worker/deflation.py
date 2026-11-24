@@ -17,6 +17,8 @@ import torch
 import torch.nn.functional as F
 from torch.utils.hooks import RemovableHandle
 
+from worker_common.banks import INKLING_2_MINI_HIDDEN_SIZE
+
 DEFAULT_MAX_RUT_LAG: int = 4
 DEFAULT_CARRIER_SPIKE_RMS_CLIP: float = 6.0
 DEFLATION_SAFETENSORS_LRU_CAP: int = 64
@@ -30,6 +32,7 @@ INKLING_CARRIER_OUTLIER_COORDS: tuple[int, ...] = (
     808,
     2117,
 )
+MAX_INKLING_CARRIER_OUTLIER_COORD: int = max(INKLING_CARRIER_OUTLIER_COORDS)
 
 
 @dataclass(frozen=True, slots=True)
@@ -291,8 +294,9 @@ def whiten_visit41_vector(
     carrier_spike_rms_clip: float | None = DEFAULT_CARRIER_SPIKE_RMS_CLIP,
 ) -> torch.Tensor | None:
     """Compute whitened unit vector `normalize(clip_6rms(Sigma_bg^{-1/2}(h_t - mu_bg)))`, applying
-    empirical carrier-outlier masking `INKLING_CARRIER_OUTLIER_COORDS` (`d > 2230`) and `6.0 * bulk_rms`
-    trimmed spike clipping matching Rust `trace_deck.rs` (`D5`)."""
+    empirical carrier-outlier masking `INKLING_CARRIER_OUTLIER_COORDS` (`max(INKLING_CARRIER_OUTLIER_COORDS) < d`,
+    e.g. `INKLING_2_MINI_HIDDEN_SIZE == 2304`) and `6.0 * bulk_rms` trimmed spike clipping matching Rust
+    `trace_deck.rs` (`D5`)."""
     vec = h_vec.detach().double().reshape(-1, int(h_vec.shape[-1]))[-1].clone()
     d = int(vec.shape[0])
     if d == 0 or not torch.isfinite(vec).all():
@@ -303,7 +307,7 @@ def whiten_visit41_vector(
     if sigma_inv_is_identity or sigma_inv_sqrt is None:
         if outlier_coords is not None:
             valid_mask = [int(c) for c in outlier_coords if 0 <= int(c) < d]
-        elif d > 2230:
+        elif MAX_INKLING_CARRIER_OUTLIER_COORD < d:
             valid_mask = [int(c) for c in INKLING_CARRIER_OUTLIER_COORDS if 0 <= int(c) < d]
         else:
             valid_mask = []
@@ -743,7 +747,7 @@ class Visit41DeflationStepper:
         )
         if self._explicit_outlier_coords is not None:
             self.outlier_coords = self._explicit_outlier_coords
-        elif self.sigma_inv_is_identity and d > 2230:
+        elif self.sigma_inv_is_identity and MAX_INKLING_CARRIER_OUTLIER_COORD < d:
             self.outlier_coords = tuple(c for c in INKLING_CARRIER_OUTLIER_COORDS if 0 <= c < d)
         else:
             self.outlier_coords = ()
