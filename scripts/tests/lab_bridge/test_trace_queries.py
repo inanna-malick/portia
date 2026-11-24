@@ -1,0 +1,417 @@
+"""Tests for unified DuckDB `turns_v` / `episodes_v` trace queries (`scripts/inkling_lab/trace_queries.py`).
+
+Verifies `status`, `tree`, `flares`, and `sql` across:
+1. Parquet-only (`anchors.parquet`, `expert_fires.parquet`, `attn_spans.parquet`)
+2. SQLite-only (`trace.sqlite` with `exo_episodes` and `exo_turns`)
+3. JSONL-only (`turns_stream.jsonl`)
+4. Combined `Parquet + SQLite` bundles (proving turn enrichment without duplicate counting).
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+
+import duckdb
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+SCRIPTS_DIR = Path(__file__).resolve().parents[2]
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from inkling_lab import trace_queries  # noqa: E402
+
+
+def _write_parquet_fixture(bundle_dir: Path) -> tuple[Path, Path, Path]:
+    bundle_dir.mkdir(parents=True, exist_ok=True)
+    anchors_pq = bundle_dir / "anchors.parquet"
+    expert_pq = bundle_dir / "expert_fires.parquet"
+    attn_pq = bundle_dir / "attn_spans.parquet"
+
+    anchors = pa.Table.from_pylist(
+        [
+            {
+                "anchor_id": 0,
+                "arm": "stock",
+                "task_id": "task-alpha",
+                "actor_id": "root",
+                "role_stance": "coordinator",
+                "turn_seq": 0,
+                "tok_idx": 8,
+                "channel": "fork",
+                "mutated": False,
+                "bounced": False,
+                "h0_pass": False,
+                "v41_whitened_max_lag4_cos": 0.40,
+                "obs_preview": "spawned workers",
+                "payload_preview": "",
+            },
+            {
+                "anchor_id": 1,
+                "arm": "stock",
+                "task_id": "task-alpha",
+                "actor_id": "impl/core",
+                "role_stance": "implementer",
+                "turn_seq": 1,
+                "tok_idx": 20,
+                "channel": "bash",
+                "mutated": True,
+                "bounced": False,
+                "h0_pass": False,
+                "v41_whitened_max_lag4_cos": 0.991,
+                "obs_preview": "pytest failed",
+                "payload_preview": "",
+            },
+            {
+                "anchor_id": 2,
+                "arm": "stock",
+                "task_id": "task-alpha",
+                "actor_id": "impl/core/sub",
+                "role_stance": "reviewer",
+                "turn_seq": 2,
+                "tok_idx": 30,
+                "channel": "respond",
+                "mutated": False,
+                "bounced": True,
+                "h0_pass": False,
+                "v41_whitened_max_lag4_cos": 0.35,
+                "obs_preview": "integration_unverified",
+                "payload_preview": "",
+            },
+            {
+                "anchor_id": 3,
+                "arm": "patch",
+                "task_id": "task-beta",
+                "actor_id": "root",
+                "role_stance": "coordinator",
+                "turn_seq": 0,
+                "tok_idx": 12,
+                "channel": "respond",
+                "mutated": True,
+                "bounced": False,
+                "h0_pass": True,
+                "v41_whitened_max_lag4_cos": 0.22,
+                "obs_preview": "all green",
+                "payload_preview": "",
+            },
+        ]
+    )
+    pq.write_table(anchors, anchors_pq)
+
+    experts = pa.Table.from_pylist(
+        [
+            {"anchor_id": 1, "visit_idx": 41, "expert_id": 19, "gate_weight": 0.77},
+            {"anchor_id": 3, "visit_idx": 47, "expert_id": 4, "gate_weight": 0.88},
+        ]
+    )
+    pq.write_table(experts, expert_pq)
+
+    attn = pa.Table.from_pylist(
+        [
+            {"anchor_id": 1, "visit_idx": 47, "span_kind": "goal_clause_0", "attn_mass": 0.015},
+            {"anchor_id": 3, "visit_idx": 47, "span_kind": "goal_clause_0", "attn_mass": 0.420},
+        ]
+    )
+    pq.write_table(attn, attn_pq)
+    return anchors_pq, expert_pq, attn_pq
+
+
+def _write_sqlite_fixture(
+    sqlite_path: Path, *, omit_telemetry_for_enrichment: bool = False
+) -> Path:
+    sqlite_path.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(str(sqlite_path))
+    try:
+        con.execute(
+            """
+            CREATE TABLE exo_episodes (
+                episode_id TEXT,
+                task_id TEXT,
+                model TEXT,
+                suite TEXT,
+                turns_executed INTEGER,
+                final_posture TEXT,
+                reward REAL,
+                verdict TEXT
+            )
+            """
+        )
+        con.execute(
+            """
+            CREATE TABLE exo_turns (
+                episode_id TEXT,
+                global_step INTEGER,
+                actor_id TEXT,
+                parent_actor_id TEXT,
+                turn_id INTEGER,
+                role_stance TEXT,
+                channel TEXT,
+                posture_after TEXT,
+                outcome_ok INTEGER,
+                deflation_spec_sha16 TEXT,
+                visit41_anchor_id INTEGER,
+                v41_whitened_max_lag4_cos REAL,
+                l23_clause_attn_mass_json TEXT
+            )
+            """
+        )
+        con.executemany(
+            "INSERT INTO exo_episodes VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                ("ep-1", "task-alpha", "Inkling-2-Mini", "canary5", 3, "clean", 0.0, "failed"),
+                ("ep-2", "task-gamma", "Inkling-2-Mini", "canary5", 1, "verified", 1.0, "passed"),
+            ],
+        )
+        cos_val = None if omit_telemetry_for_enrichment else 0.994
+        mass_js = None if omit_telemetry_for_enrichment else json.dumps([0.018, 0.30])
+        con.executemany(
+            "INSERT INTO exo_turns VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                ("ep-1", 0, "root", None, 0, "coordinator", "fork", "clean", 1, None, 0, 0.40, "[0.35]"),
+                ("ep-1", 1, "impl/core", "root", 1, "implementer", "bash", "clean", 1, None, 1, cos_val, mass_js),
+                (
+                    "ep-1",
+                    2,
+                    "impl/core/sub",
+                    "impl/core",
+                    2,
+                    "reviewer",
+                    "respond",
+                    "integration_unverified",
+                    0,
+                    None,
+                    2,
+                    0.35,
+                    "[0.25]",
+                ),
+                ("ep-2", 0, "root", None, 0, "coordinator", "respond", "verified", 1, None, None, 0.20, "[0.50]"),
+            ],
+        )
+        con.commit()
+    finally:
+        con.close()
+    return sqlite_path
+
+
+def _write_jsonl_fixture(jsonl_path: Path) -> Path:
+    jsonl_path.parent.mkdir(parents=True, exist_ok=True)
+    records = [
+        {
+            "episode_id": "ep-jl-1",
+            "global_step": 0,
+            "actor_id": "root",
+            "parent_actor_id": None,
+            "turn_id": 0,
+            "role_stance": "coordinator",
+            "channel": "fork",
+            "posture_after": "clean",
+            "outcome_ok": True,
+            "v41_whitened_max_lag4_cos": 0.30,
+            "l23_clause_attn_mass": [0.40, 0.50],
+        },
+        {
+            "episode_id": "ep-jl-1",
+            "global_step": 1,
+            "actor_id": "worker-a",
+            "parent_actor_id": "root",
+            "turn_id": 1,
+            "role_stance": "implementer",
+            "channel": "edit",
+            "posture_after": "clean",
+            "outcome_ok": True,
+            "v41_whitened_max_lag4_cos": 0.989,
+            "l23_clause_attn_mass": [0.02, 0.30],
+        },
+        {
+            "episode_id": "ep-jl-1",
+            "global_step": 2,
+            "actor_id": "root",
+            "parent_actor_id": None,
+            "turn_id": 2,
+            "role_stance": "coordinator",
+            "channel": "fold",
+            "posture_after": "integration_unverified",
+            "outcome_ok": True,
+            "v41_whitened_max_lag4_cos": 0.25,
+            "l23_clause_attn_mass": [],
+        },
+    ]
+    jsonl_path.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
+    return jsonl_path
+
+
+class TraceQueriesUnifiedViewSuite(unittest.TestCase):
+    def _assert_turns_v_schema(self, con: duckdb.DuckDBPyConnection) -> None:
+        cols = [str(r[0]) for r in con.execute("DESCRIBE turns_v").fetchall()]
+        self.assertEqual(tuple(cols), trace_queries.TURNS_V_COLUMNS)
+
+    def test_parquet_only_bundle_modes_and_raw_sql(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bdir = Path(tmp) / "pq_only"
+            anchors_pq, expert_pq, attn_pq = _write_parquet_fixture(bdir)
+
+            con = duckdb.connect(":memory:")
+            try:
+                flags = trace_queries.mount_trace_views(
+                    con, anchors_pq=anchors_pq, expert_pq=expert_pq, attn_pq=attn_pq
+                )
+                self._assert_turns_v_schema(con)
+
+                status = trace_queries.execute_trace_query(con, flags, "status")
+                arms = {r[0]: r for r in status["rows"]}
+                self.assertIn("stock", arms)
+                self.assertIn("patch", arms)
+
+                tree = trace_queries.execute_trace_query(con, flags, "tree", arg1="task-alpha")
+                actors = [r[0] for r in tree["rows"]]
+                self.assertEqual(actors, ["root", "+- impl/core", "  +- impl/core/sub"])
+
+                flares = trace_queries.execute_trace_query(con, flags, "flares", arg1="0.98", arg2="0.05")
+                self.assertEqual(
+                    flares["banner"],
+                    "[flares: v41_rut=1 l23_drop=1 unverified_merge=1]",
+                )
+                self.assertEqual(len(flares["rows"]), 3)
+
+                sql_res = trace_queries.execute_trace_query(
+                    con,
+                    flags,
+                    "sql",
+                    arg1="SELECT a.task_id, e.expert_id FROM expert_fires e JOIN anchors a USING (anchor_id) ORDER BY e.gate_weight DESC",
+                    arg2="8",
+                )
+                self.assertEqual(sql_res["rows"][0], ["task-beta", "4"])
+            finally:
+                con.close()
+
+    def test_sqlite_only_bundle_modes_and_raw_sql(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = _write_sqlite_fixture(Path(tmp) / "trace.sqlite")
+            con = duckdb.connect(":memory:")
+            try:
+                flags = trace_queries.mount_trace_views(con, sqlite_path=db_path)
+                self._assert_turns_v_schema(con)
+
+                status = trace_queries.execute_trace_query(con, flags, "status")
+                self.assertEqual(status["rows"][0][:3], ["canary5", "2", "1"])
+
+                # Both `task_id` ("task-alpha") and `episode_id` ("ep-1") resolve the supervision tree:
+                for query_key in ("task-alpha", "ep-1"):
+                    tree = trace_queries.execute_trace_query(con, flags, "tree", arg1=query_key)
+                    actors = [r[0] for r in tree["rows"]]
+                    self.assertEqual(actors, ["root", "+- impl/core", "  +- impl/core/sub"])
+
+                flares = trace_queries.execute_trace_query(con, flags, "flares", arg1="0.98", arg2="0.05")
+                self.assertEqual(
+                    flares["banner"],
+                    "[flares: v41_rut=1 l23_drop=1 unverified_merge=1]",
+                )
+
+                raw_sql = trace_queries.execute_trace_query(
+                    con,
+                    flags,
+                    "sql",
+                    arg1="SELECT episode_id, verdict FROM exo_episodes ORDER BY episode_id",
+                    arg2="8",
+                )
+                self.assertEqual(raw_sql["rows"], [["ep-1", "failed"], ["ep-2", "passed"]])
+            finally:
+                con.close()
+
+    def test_jsonl_only_bundle_modes_and_cli_entrypoint(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            jl_path = _write_jsonl_fixture(Path(tmp) / "turns_stream.jsonl")
+            con = duckdb.connect(":memory:")
+            try:
+                flags = trace_queries.mount_trace_views(con, jsonl_path=jl_path)
+                self._assert_turns_v_schema(con)
+
+                status = trace_queries.execute_trace_query(con, flags, "status")
+                self.assertEqual(status["rows"][0][:2], ["jsonl", "1"])
+
+                tree = trace_queries.execute_trace_query(con, flags, "tree", arg1="ep-jl-1")
+                actors = [r[0] for r in tree["rows"]]
+                self.assertEqual(actors, ["root", "+- worker-a"])
+
+                flares = trace_queries.execute_trace_query(con, flags, "flares", arg1="0.98", arg2="0.05")
+                self.assertEqual(
+                    flares["banner"],
+                    "[flares: v41_rut=1 l23_drop=1 unverified_merge=1]",
+                )
+            finally:
+                con.close()
+
+            # Verify standalone CLI invocation matches `trace_cli.rs` wire contract:
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPTS_DIR / "inkling_lab" / "trace_queries.py"),
+                    "sql",
+                    "",
+                    "",
+                    "",
+                    "",
+                    str(jl_path),
+                    "SELECT COUNT(*) AS n FROM turns_jsonl",
+                    "5",
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            out = json.loads(proc.stdout.strip())
+            self.assertEqual(out["rows"], [["3"]])
+
+    def test_combined_parquet_and_sqlite_coalesces_turns_without_double_counting(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bdir = Path(tmp) / "combined"
+            anchors_pq, expert_pq, attn_pq = _write_parquet_fixture(bdir)
+            db_path = _write_sqlite_fixture(
+                bdir / "trace.sqlite", omit_telemetry_for_enrichment=True
+            )
+
+            con = duckdb.connect(":memory:")
+            try:
+                flags = trace_queries.mount_trace_views(
+                    con,
+                    anchors_pq=anchors_pq,
+                    expert_pq=expert_pq,
+                    attn_pq=attn_pq,
+                    sqlite_path=db_path,
+                )
+                self._assert_turns_v_schema(con)
+
+                # `ep-1` ("task-alpha") has 3 turns in both SQLite and Parquet -> coalesced to 3 rows,
+                # plus 1 turn from SQLite-only `ep-2` ("task-gamma") and 1 turn from Parquet-only `task-beta` = 5 total!
+                total_turns = con.execute("SELECT COUNT(*) FROM turns_v").fetchone()[0]
+                self.assertEqual(total_turns, 5)
+
+                # Verify SQLite `ep-1` turn 1 was enriched with Parquet `v41_whitened_max_lag4_cos` (0.991)
+                # and `attn_spans` `min_clause_mass` (0.015) without duplicating the turn!
+                enriched = con.execute(
+                    """
+                    SELECT v41_whitened_max_lag4_cos, min_clause_mass
+                    FROM turns_v
+                    WHERE episode_id = 'ep-1' AND actor_id = 'impl/core' AND turn_id = 1
+                    """
+                ).fetchall()
+                self.assertEqual(len(enriched), 1)
+                self.assertAlmostEqual(float(enriched[0][0]), 0.991, places=3)
+                self.assertAlmostEqual(float(enriched[0][1]), 0.015, places=3)
+
+                flares = trace_queries.execute_trace_query(con, flags, "flares", arg1="0.98", arg2="0.05")
+                self.assertEqual(
+                    flares["banner"],
+                    "[flares: v41_rut=1 l23_drop=1 unverified_merge=1]",
+                )
+            finally:
+                con.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

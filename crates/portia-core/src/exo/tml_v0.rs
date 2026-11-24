@@ -4,6 +4,10 @@
 //! JSON object decoding.
 
 use super::{ExoChannel, ExoRoleEnvelope};
+pub use crate::relay::protocol::inkling_exo_isa::{
+    ExoDeflatedSiblingsReply, ExoDeflatedSiblingsRequest, DEFAULT_DEFLATED_SIBLING_GAMMA,
+    MAX_DEFLATED_SIBLINGS, MAX_DEFLATED_SIBLING_STEM_TOKENS,
+};
 use crate::{CartridgeBank, CoreProtocolError, GrammarCartridgeSpec, PenOwner};
 use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
@@ -266,6 +270,10 @@ impl Default for ExoSamplingParams {
 
 /// Default lag horizon (`1..=4`) for whitened `Visit-41` cosine rut detection.
 pub const DEFAULT_MAX_RUT_LAG: usize = 4;
+
+/// Default commitment stem window (`0..M` tokens inside `<|content_thinking|>`) harvested at
+/// `Visit-41` (`17@2` `resid_post`) during two-stage `GenerateDeflatedSiblings` fanout.
+pub const DEFAULT_DEFLATED_SIBLING_STEM_TOKENS: usize = 32;
 
 const fn default_max_rut_lag() -> usize {
     DEFAULT_MAX_RUT_LAG

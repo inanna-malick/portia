@@ -17,11 +17,12 @@ use portia_core::coords::{
     banks_keyed_by_layer, banks_keyed_by_site, keyed_by_layer, keyed_by_site,
 };
 use portia_core::exo::{
-    validate_framed_wire, ExoChannel, ExoIsaBranchSpec, ExoPlanGearShiftSpec, ExoRoleEnvelope,
-    ExoSamplingParams, FramedWireTokens, PlainBpeTokens, TmlReasoningEffort,
-    INKLING_NATURAL_VOCAB_LIMIT, INKLING_UNPADDED_VOCAB_SIZE, TOK_CONTENT_TEXT,
-    TOK_CONTENT_THINKING, TOK_END_MESSAGE, TOK_IMAGE_PLACEHOLDER, TOK_MESSAGE_MODEL,
-    TOK_MESSAGE_TOOL, TOK_MESSAGE_USER, TOK_MODEL_END_SAMPLING,
+    validate_framed_wire, ExoChannel, ExoDeflatedSiblingsReply, ExoDeflatedSiblingsRequest,
+    ExoIsaBranchSpec, ExoPlanGearShiftSpec, ExoRoleEnvelope, ExoSamplingParams, FramedWireTokens,
+    PlainBpeTokens, TmlReasoningEffort, Visit41DeflationWireSpec,
+    DEFAULT_DEFLATED_SIBLING_STEM_TOKENS, INKLING_NATURAL_VOCAB_LIMIT, INKLING_UNPADDED_VOCAB_SIZE,
+    TOK_CONTENT_TEXT, TOK_CONTENT_THINKING, TOK_END_MESSAGE, TOK_IMAGE_PLACEHOLDER,
+    TOK_MESSAGE_MODEL, TOK_MESSAGE_TOOL, TOK_MESSAGE_USER, TOK_MODEL_END_SAMPLING,
 };
 use portia_core::machine::{
     ConsumeTokenReply, IndexedContinuation, PrefillReply, SampleTokenReply, TurnCoalgebraStep,
@@ -895,5 +896,184 @@ proptest! {
         prop_assert!(
             INKLING_UNPADDED_VOCAB_SIZE > INKLING_NATURAL_VOCAB_LIMIT as usize
         );
+    }
+
+    #[test]
+    fn prop_exo_deflated_siblings_wire_round_trip_and_boundary_rejection(
+        k_siblings in 1usize..=8,
+        stem_tokens in 1usize..=256,
+        gamma_milli in 1u32..=5_000,
+        seed_base in proptest::option::of(any::<u64>()),
+        with_whitener in any::<bool>(),
+        with_spans in any::<bool>(),
+        shared_prefix_seq_len in 8usize..=512,
+        max_cos_milli in 0u16..=999,
+    ) {
+        let gamma = f64::from(gamma_milli) / 1_000.0;
+        let max_cos = f32::from(max_cos_milli) / 1_000.0;
+        let base_turn = ExoIsaTurnRequestSpec {
+            role_stance_bank: CartridgeBank::ExoRole(ExoRoleStance::Implementer),
+            orient_bank: CartridgeBank::OrientTrunk,
+            branches: vec![
+                ExoIsaBranchSpec {
+                    channel: ExoChannel::Rg,
+                    plan_gear_shift: None,
+                    payload_bank: CartridgeBank::ExoPayload(ExoChannel::Rg),
+                    payload_grammar: GrammarCartridgeSpec::Unconstrained,
+                    max_payload_tokens: 64,
+                    prefill_hud_text: None,
+                },
+                ExoIsaBranchSpec {
+                    channel: ExoChannel::Edit,
+                    plan_gear_shift: None,
+                    payload_bank: CartridgeBank::ExoPayload(ExoChannel::Edit),
+                    payload_grammar: GrammarCartridgeSpec::Unconstrained,
+                    max_payload_tokens: 64,
+                    prefill_hud_text: None,
+                },
+            ],
+            ..ExoIsaTurnRequestSpec::default()
+        };
+
+        let req = ExoDeflatedSiblingsRequest {
+            base_turn: base_turn.clone(),
+            k_siblings,
+            stem_tokens,
+            gamma,
+            whitener_spec: with_whitener.then(Visit41DeflationWireSpec::default),
+            basis_safetensors_out: Some("basis_v41.safetensors".into()),
+            seed_base,
+        };
+        prop_assert!(req.validate().is_ok());
+
+        let req_json = serde_json::to_string(&req).expect("serialize ExoDeflatedSiblingsRequest");
+        let req_rt: ExoDeflatedSiblingsRequest =
+            serde_json::from_str(&req_json).expect("deserialize ExoDeflatedSiblingsRequest");
+        prop_assert_eq!(&req_rt, &req);
+        prop_assert!(req_rt.validate().is_ok());
+
+        // Verify serde defaults (`stem_tokens = 32`, `gamma = 1.0`) when omitted from JSON.
+        let minimal_json = serde_json::json!({
+            "base_turn": base_turn,
+            "k_siblings": k_siblings,
+        })
+        .to_string();
+        let minimal_req: ExoDeflatedSiblingsRequest =
+            serde_json::from_str(&minimal_json).expect("deserialize minimal ExoDeflatedSiblingsRequest");
+        prop_assert_eq!(minimal_req.stem_tokens, DEFAULT_DEFLATED_SIBLING_STEM_TOKENS);
+        prop_assert_eq!(minimal_req.stem_tokens, 32);
+        prop_assert_eq!(minimal_req.gamma, 1.0);
+        prop_assert!(minimal_req.validate().is_ok());
+
+        // Boundary rejections on request fields.
+        for bad_k in [0usize, 9, 64] {
+            let mut bad = req.clone();
+            bad.k_siblings = bad_k;
+            prop_assert!(bad.validate().is_err());
+        }
+        for bad_stem in [0usize, 257, 1024] {
+            let mut bad = req.clone();
+            bad.stem_tokens = bad_stem;
+            prop_assert!(bad.validate().is_err());
+        }
+        for bad_gamma in [0.0f64, -0.5, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut bad = req.clone();
+            bad.gamma = bad_gamma;
+            prop_assert!(bad.validate().is_err());
+        }
+        let mut dup_branch_req = req.clone();
+        dup_branch_req.base_turn.branches.push(ExoIsaBranchSpec {
+            channel: ExoChannel::Rg,
+            plan_gear_shift: None,
+            payload_bank: CartridgeBank::ExoPayload(ExoChannel::Rg),
+            payload_grammar: GrammarCartridgeSpec::Unconstrained,
+            max_payload_tokens: 64,
+            prefill_hud_text: None,
+        });
+        prop_assert!(dup_branch_req.validate().is_err());
+
+        // Construct `k_siblings` valid Option C sibling outputs.
+        let mut siblings = Vec::with_capacity(k_siblings);
+        let mut stem_counts = Vec::with_capacity(k_siblings);
+        for idx in 0..k_siblings {
+            let ch = if idx % 2 == 0 { ExoChannel::Rg } else { ExoChannel::Edit };
+            let pbank = ch.payload_bank();
+            let spans = if with_spans {
+                InklingExoIsaProtocol::build_option_c_spans(
+                    CartridgeBank::ExoRole(ExoRoleStance::Implementer),
+                    CartridgeBank::OrientTrunk,
+                    ch,
+                    pbank,
+                    "stem reasoning",
+                    &[501, 502],
+                    None,
+                    None,
+                    r#"{"pat":"x"}"#,
+                    &[601, 602],
+                    false,
+                )
+                .expect("valid option C spans")
+            } else {
+                Vec::new()
+            };
+            siblings.push(ExoIsaTurnOutput {
+                channel: ch,
+                orient_thinking_md: "stem reasoning".to_string(),
+                plan_section_md: None,
+                raw_payload: r#"{"pat":"x"}"#.to_string(),
+                injected_hud: None,
+                thinking_truncated: false,
+                spans,
+                seq_len_after: shared_prefix_seq_len + 10,
+                captured_sites: BTreeMap::new(),
+                l23_clause_attn_mass: vec![0.4],
+                v41_whitened_max_lag4_cos: Some(max_cos),
+                visit41_anchor_id: Some(idx as i64),
+            });
+            stem_counts.push(stem_tokens.min(16));
+        }
+
+        let reply = ExoDeflatedSiblingsReply {
+            siblings,
+            stem_token_counts: stem_counts,
+            basis_rank: k_siblings,
+            shared_prefix_seq_len,
+            max_pairwise_whitened_abs_cos: max_cos,
+            basis_safetensors_path: Some("basis_v41.safetensors".into()),
+        };
+        prop_assert!(reply.validate_against(&req).is_ok());
+
+        let reply_json = serde_json::to_string(&reply).expect("serialize ExoDeflatedSiblingsReply");
+        let reply_rt: ExoDeflatedSiblingsReply =
+            serde_json::from_str(&reply_json).expect("deserialize ExoDeflatedSiblingsReply");
+        prop_assert_eq!(&reply_rt, &reply);
+        prop_assert!(reply_rt.validate_against(&req).is_ok());
+
+        // Boundary rejections on reply invariants.
+        let mut short_sibs = reply.clone();
+        short_sibs.siblings.pop();
+        prop_assert!(short_sibs.validate_against(&req).is_err());
+
+        let mut short_counts = reply.clone();
+        short_counts.stem_token_counts.pop();
+        prop_assert!(short_counts.validate_against(&req).is_err());
+
+        let mut over_rank = reply.clone();
+        over_rank.basis_rank = k_siblings + 1;
+        prop_assert!(over_rank.validate_against(&req).is_err());
+
+        for non_finite in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut bad_cos = reply.clone();
+            bad_cos.max_pairwise_whitened_abs_cos = non_finite;
+            prop_assert!(bad_cos.validate_against(&req).is_err());
+        }
+
+        if with_spans {
+            let mut bad_span_reply = reply.clone();
+            let last_payload = bad_span_reply.siblings[0].spans.len() - 2;
+            bad_span_reply.siblings[0].spans[last_payload].consumer_bank =
+                CartridgeBank::ExoPayload(ExoChannel::Rg);
+            prop_assert!(bad_span_reply.validate_against(&req).is_err());
+        }
     }
 }
