@@ -16,6 +16,7 @@ portia-runtime = { path = "../portia-runtime" }
 portia-sql = { path = "../portia-sql" }
 portia-rpc = { path = "../portia-rpc" }
 portia-tui = { path = "../portia-tui", optional = true }
+safetensors-surgeon = { path = "../safetensors-surgeon" }
 anyhow.workspace = true
 clap.workspace = true
 rustyline = "17.0.2"
@@ -25,6 +26,7 @@ serde_json.workspace = true
 [dev-dependencies]
 half.workspace = true
 proptest.workspace = true
+safetensors.workspace = true
 sqlx.workspace = true
 tempfile.workspace = true
 tokio.workspace = true

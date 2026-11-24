@@ -174,7 +174,15 @@ pub enum RuntimeError {
 impl RuntimeError {
     #[must_use]
     pub fn from_env_error(err: impl Into<BoxedEnvError>) -> Self {
-        Self::DomainEnv(err.into())
+        let boxed: BoxedEnvError = err.into();
+        let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(boxed.as_ref());
+        while let Some(e) = cur {
+            if let Some(id_err) = e.downcast_ref::<ModelIdentityError>() {
+                return Self::ModelIdentity(id_err.clone());
+            }
+            cur = e.source();
+        }
+        Self::DomainEnv(boxed)
     }
 
     #[must_use]

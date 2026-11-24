@@ -61,11 +61,12 @@ fn format_diagnostic_trace<E: EpistemicDomainEnv<Observation = DriverObservation
     partial_turn: &[RelayStreamEvent],
 ) -> serde_json::Value {
     let legal_modes = env.legal_modes().ok();
+    let run_err = err.chain().find_map(|c| c.downcast_ref::<SessionRunError>());
     if let Some(gen_turn) = pending_generated {
         serde_json::json!({
             "event": "diagnostic",
             "turn_index": active_turn_idx,
-            "error": err.downcast_ref::<SessionRunError>().map_or_else(
+            "error": run_err.map_or_else(
                 || serde_json::Value::String(format!("{err:#}")),
                 |e| serde_json::to_value(e).unwrap_or_default(),
             ),
@@ -85,7 +86,7 @@ fn format_diagnostic_trace<E: EpistemicDomainEnv<Observation = DriverObservation
             "turn_index": active_turn_idx,
             "error": format!("{err:#}"),
             "partial_turn": partial_turn,
-            "termination_reason": err.downcast_ref::<SessionRunError>(),
+            "termination_reason": run_err,
             "legal_modes": legal_modes,
             "state_version": env.state_version(),
         })
@@ -224,7 +225,7 @@ where
             let yielded = match step_res {
                 Ok(y) => y,
                 Err(err) => {
-                    let err = anyhow::Error::from(err);
+                    let err = crate::worker::runtime_error_into_anyhow(err);
                     let diag = format_diagnostic_trace(
                         &*env,
                         active_turn_idx,
@@ -255,32 +256,34 @@ where
                                     transcript_events.push(event.clone());
                                 }
                             });
-                            return Err(surfaced.into());
+                            return Err(crate::worker::runtime_error_into_anyhow(surfaced));
                         }
                     };
-                    machine.resume_ask_reply_with(env, worker, &reply, |ev| {
-                        if let EpisodeStreamEvent::TurnExecuted {
-                            turn_index,
-                            event,
-                            observation_span,
-                            ..
-                        } = ev
-                        {
-                            let state_before = last_state_version;
-                            last_state_version = event.observation.db_version;
-                            transcript_events.push(event.clone());
-                            if let Some(gen_turn) = pending_generated.take() {
-                                pending_turn_traces.push(make_turn_trace_json(
-                                    turn_index,
-                                    state_before,
-                                    event,
-                                    gen_turn,
-                                    &requested_banks,
-                                    observation_span,
-                                ));
+                    machine
+                        .resume_ask_reply_with(env, worker, &reply, |ev| {
+                            if let EpisodeStreamEvent::TurnExecuted {
+                                turn_index,
+                                event,
+                                observation_span,
+                                ..
+                            } = ev
+                            {
+                                let state_before = last_state_version;
+                                last_state_version = event.observation.db_version;
+                                transcript_events.push(event.clone());
+                                if let Some(gen_turn) = pending_generated.take() {
+                                    pending_turn_traces.push(make_turn_trace_json(
+                                        turn_index,
+                                        state_before,
+                                        event,
+                                        gen_turn,
+                                        &requested_banks,
+                                        observation_span,
+                                    ));
+                                }
                             }
-                        }
-                    })?;
+                        })
+                        .map_err(crate::worker::runtime_error_into_anyhow)?;
                     for rec in pending_turn_traces.drain(..) {
                         worker.trace_record(rec)?;
                     }

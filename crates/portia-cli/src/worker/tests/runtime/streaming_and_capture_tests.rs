@@ -257,7 +257,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
     assert_eq!(consume_reqs.len(), 7);
     assert_eq!(
         consume_reqs[5]["bank"],
-        serde_json::json!({"ModePayload": "Probe"})
+        serde_json::json!("ModePayload:Probe")
     );
     assert_eq!(consume_reqs[6]["bank"], serde_json::json!("Base"));
     assert!(step_reqs[0]["grammar_spec"].is_object());

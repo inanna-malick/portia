@@ -42,7 +42,9 @@ pub use sandbox::{
     TRACKED_GIT_EXCLUDE_PATTERNS,
 };
 pub use scheduler::{
-    ActorNodeId, ActorSchedulerConfig, ActorTurnOutcome, SchedulerError, SupervisorMailboxMsg,
+    resolve_tokenizer_json_for_model, resolve_tokenizer_json_in_cache_root, ActorNodeId,
+    ActorSchedulerConfig, ActorTurnOutcome, BytePlusOneBpeEncoder, HfPlainBpeEncoder,
+    PlainBpeEncoder, SchedulerError, SupervisorMailboxMsg,
 };
 #[cfg(any(test, feature = "proptest-support"))]
 pub use schema::proptest_support;

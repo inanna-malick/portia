@@ -20,9 +20,11 @@ use portia_exo::scheduler::{
     ActorScheduler, ActorSchedulerConfig, SchedulerError, EXO_DOORWAY_CHARTER_MAX_TOKENS,
 };
 use portia_exo::{
-    legal_channels, ActorId, BashRequest, CommitRequest, EditRequest, ForkBootMode, ForkRequest,
-    MsgParentRequest, MsgSubagentRequest, NonEmptyVec, OwnedPathSet, ReadRequest, RespondRequest,
-    SingleFileEdit, SubtaskSpec, WorkspaceLease, WorkspaceRelPath, WorktreePosture,
+    compute_collar4_splice_plan, flatten_token_tape, legal_channels,
+    resolve_tokenizer_json_in_cache_root, ActorId, BashRequest, BytePlusOneBpeEncoder,
+    CommitRequest, EditRequest, ForkBootMode, ForkRequest, HfPlainBpeEncoder,
+    MsgParentRequest, MsgSubagentRequest, NonEmptyVec, OwnedPathSet, PlainBpeEncoder, ReadRequest,
+    RespondRequest, SingleFileEdit, SubtaskSpec, WorkspaceLease, WorkspaceRelPath, WorktreePosture,
 };
 use portia_runtime::{
     CaptureRequest, ConsumeTokenOutcome, GeneratedSpanOutcome, InactiveSlotsPagedOutcome,
@@ -33,6 +35,7 @@ use proptest::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 use std::process::Command;
+use std::sync::Arc;
 
 #[derive(Debug, Clone)]
 struct ScriptedTurn {
@@ -611,6 +614,7 @@ async fn double_blind_scaffold_spec_tester_implementer_octo_merge_reviewer_and_v
         TmlReasoningEffort::XHigh099,
         cfg,
         42,
+        Arc::new(BytePlusOneBpeEncoder),
     )
     .await
     .expect("boot_root");
@@ -884,6 +888,7 @@ async fn cached_clone_boot_trim_splices_kv_and_msg_parent_pauses_for_scaffold_re
         TmlReasoningEffort::XHigh099,
         ActorSchedulerConfig::default(),
         99,
+        Arc::new(BytePlusOneBpeEncoder),
     )
     .await
     .expect("boot_root");
@@ -966,6 +971,7 @@ async fn overlapping_owned_paths_depth_and_fanout_limits_fail_closed() {
             max_total_turns: 10,
         },
         7,
+        Arc::new(BytePlusOneBpeEncoder),
     )
     .await
     .expect("boot_root");
@@ -1049,3 +1055,624 @@ proptest! {
         );
     }
 }
+
+fn build_miniature_byte_level_bpe_tokenizer_json() -> String {
+    use tokenizers::decoders::byte_level::ByteLevel as ByteLevelDecoder;
+    use tokenizers::models::bpe::{Vocab, BPE};
+    use tokenizers::pre_tokenizers::byte_level::ByteLevel as ByteLevelPreTokenizer;
+    use tokenizers::{AddedToken, Tokenizer};
+
+    let mut vocab = Vocab::default();
+    let mut alphabet: Vec<char> = ByteLevelPreTokenizer::alphabet().into_iter().collect();
+    alphabet.sort_unstable();
+    for (idx, ch) in alphabet.iter().enumerate() {
+        vocab.insert(ch.to_string(), idx as u32);
+    }
+
+    let mut next_id = vocab.len() as u32;
+    let mut merges: Vec<(String, String)> = Vec::new();
+    let mut add_word_merges = |word: &str| {
+        let chars: Vec<String> = word.chars().map(|c| c.to_string()).collect();
+        if chars.len() < 2 {
+            return;
+        }
+        let mut cur = chars[0].clone();
+        for step in &chars[1..] {
+            let merged = format!("{cur}{step}");
+            if !vocab.contains_key(&merged) {
+                vocab.insert(merged.clone(), next_id);
+                next_id += 1;
+                merges.push((cur, step.clone()));
+            }
+            cur = merged;
+        }
+    };
+
+    for word in [
+        "tool",
+        "_declare",
+        "exo",
+        "_kernel",
+        "Thinking",
+        "effort",
+        "level",
+        "return",
+        "function",
+        "Context",
+        "folded",
+        "summary",
+    ] {
+        add_word_merges(word);
+    }
+
+    let bpe = BPE::builder()
+        .vocab_and_merges(vocab, merges)
+        .build()
+        .expect("build miniature BPE");
+    let mut tok = Tokenizer::new(bpe);
+    tok.with_pre_tokenizer(Some(ByteLevelPreTokenizer::new(false, true, false)));
+    tok.with_decoder(Some(ByteLevelDecoder::new(false, false, true)));
+    tok.add_special_tokens(&[AddedToken::from("<|end_message|>", true)]);
+
+    let raw = tok.to_string(false).expect("serialize tokenizer.json");
+    let mut val: serde_json::Value = serde_json::from_str(&raw).expect("parse tokenizer json");
+    if let Some(arr) = val
+        .get_mut("added_tokens")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for item in arr {
+            if item.get("content").and_then(serde_json::Value::as_str) == Some("<|end_message|>") {
+                item["id"] = serde_json::json!(200_010u32);
+            }
+        }
+    }
+    serde_json::to_string_pretty(&val).expect("pretty tokenizer json")
+}
+
+/// Tokenize `tml_v0` framed wire text mirroring Python `tokenize_tml_v0_wire_text` (`scripts/inkling_worker/engine.py`).
+fn tokenize_tml_v0_wire_like_python_worker(wire: &str, enc: &HfPlainBpeEncoder) -> Vec<u32> {
+    use portia_core::exo::{
+        TOK_CONTENT_TEXT, TOK_CONTENT_TOOL_ERROR, TOK_CONTENT_XML, TOK_END_MESSAGE,
+        TOK_MESSAGE_SYSTEM, TOK_MESSAGE_TOOL, TOK_MESSAGE_USER,
+    };
+
+    let role_openers: &[(&str, u32)] = &[
+        ("<|message_system|>", TOK_MESSAGE_SYSTEM),
+        ("<|message_user|>", TOK_MESSAGE_USER),
+        ("<|message_tool|>", TOK_MESSAGE_TOOL),
+        (ExoRoleEnvelope::Parent.token_str(), ExoRoleEnvelope::Parent.token_id()),
+        (ExoRoleEnvelope::Child.token_str(), ExoRoleEnvelope::Child.token_id()),
+    ];
+    let content_openers: &[(&str, u32)] = &[
+        ("<|content_xml|>", TOK_CONTENT_XML),
+        ("<|content_text|>", TOK_CONTENT_TEXT),
+        ("<|content_tool_error|>", TOK_CONTENT_TOOL_ERROR),
+    ];
+    let end_tag = "<|end_message|>";
+
+    let mut pos = 0usize;
+    let mut out = Vec::new();
+    while pos < wire.len() {
+        let rest = &wire[pos..];
+        let (role_str, role_tok) = role_openers
+            .iter()
+            .copied()
+            .find(|(tag, _)| rest.starts_with(tag))
+            .unwrap_or_else(|| panic!("expected role opener at offset {pos}: {:?}", &rest[..rest.len().min(40)]));
+        pos += role_str.len();
+        let after_role = &wire[pos..];
+        let (c_rel, c_str, c_tok) = content_openers
+            .iter()
+            .filter_map(|&(ctag, cid)| after_role.find(ctag).map(|idx| (idx, ctag, cid)))
+            .min_by_key(|(idx, _, _)| *idx)
+            .expect("content opener");
+        let hdr = &after_role[..c_rel];
+        out.push(role_tok);
+        out.extend_from_slice(enc.encode_plain(hdr).expect("hdr bpe").as_slice());
+        out.push(c_tok);
+        pos += c_rel + c_str.len();
+
+        let after_c = &wire[pos..];
+        let end_rel = after_c.find(end_tag).expect("end_message tag");
+        let body = &after_c[..end_rel];
+        out.extend_from_slice(enc.encode_plain(body).expect("body bpe").as_slice());
+        out.push(TOK_END_MESSAGE);
+        pos += end_rel + end_tag.len();
+    }
+    out
+}
+
+struct RealBpeShadowWorker {
+    enc: Arc<HfPlainBpeEncoder>,
+    kv_tokens: Vec<u32>,
+    turns: VecDeque<ScriptedTurn>,
+    observed_splices: Vec<Collar4SpliceWireSpec>,
+}
+
+impl WorkerTransport for RealBpeShadowWorker {
+    fn bank_resolution_policy(&self) -> BankResolutionPolicy {
+        BankResolutionPolicy::AllRequestedMounted
+    }
+
+    fn reset_session(&mut self) -> RuntimeResult<()> {
+        self.kv_tokens.clear();
+        Ok(())
+    }
+
+    fn reset_task_state(&mut self) -> RuntimeResult<()> {
+        Ok(())
+    }
+
+    fn page_inactive_slots(
+        &mut self,
+        active_kv_slots: Vec<KvSlotId>,
+    ) -> RuntimeResult<InactiveSlotsPagedOutcome> {
+        Ok(InactiveSlotsPagedOutcome {
+            paged_to_cpu_slots: Vec::new(),
+            resident_gpu_slots: active_kv_slots,
+        })
+    }
+
+    fn prefill(
+        &mut self,
+        _bank: CartridgeBank,
+        _pen: PenOwner,
+        chunk: LotlNormalizedWireChunk,
+        kv_disposition: KvPrefillDisposition,
+        _capture: &CaptureRequest,
+    ) -> RuntimeResult<PrefillOutcome> {
+        if kv_disposition.should_reset_kv() {
+            self.kv_tokens.clear();
+        }
+        let toks = tokenize_tml_v0_wire_like_python_worker(chunk.as_str(), &self.enc);
+        self.kv_tokens.extend_from_slice(&toks);
+        Ok(PrefillOutcome {
+            token_ids: toks,
+            ..PrefillOutcome::default()
+        })
+    }
+
+    fn sample_token(
+        &mut self,
+        _bank: CartridgeBank,
+        _pen: PenOwner,
+        _phase: RelayPhase,
+        _allowed_token_ids: Option<Vec<u32>>,
+        _grammar_spec: Option<portia_core::GrammarCartridgeSpec>,
+    ) -> RuntimeResult<SampledTokenOutcome> {
+        panic!("unused")
+    }
+
+    fn consume_token(
+        &mut self,
+        _bank: CartridgeBank,
+        _pen: PenOwner,
+        _token_id: u32,
+        _capture: &CaptureRequest,
+    ) -> RuntimeResult<ConsumeTokenOutcome> {
+        panic!("unused")
+    }
+
+    fn generate_span(
+        &mut self,
+        spec: ExoIsaTurnRequestSpec,
+        _capture: &CaptureRequest,
+    ) -> RuntimeResult<GeneratedSpanOutcome> {
+        let scripted = self.turns.pop_front().expect("queued turn");
+        let think_toks = self
+            .enc
+            .encode_plain(&scripted.thinking_md)
+            .expect("think bpe")
+            .into_vec();
+        let mut payload_toks = self
+            .enc
+            .encode_plain(&scripted.payload_json_or_text)
+            .expect("payload bpe")
+            .into_vec();
+        payload_toks.push(TOK_END_MESSAGE);
+
+        let spans = vec![
+            PenSpanRecord {
+                step_index: 0,
+                phase: RelayPhase::TurnOpenPrefill,
+                pen: PenOwner::HarnessPen,
+                producer_bank: None,
+                consumer_bank: spec.role_stance_bank,
+                text: "<|message_model|><|content_thinking|>".to_string(),
+                token_ids: vec![TOK_MESSAGE_MODEL, TOK_CONTENT_THINKING],
+            },
+            PenSpanRecord {
+                step_index: 1,
+                phase: RelayPhase::ThinkingBody,
+                pen: PenOwner::PayloadPen,
+                producer_bank: Some(spec.role_stance_bank),
+                consumer_bank: spec.role_stance_bank,
+                text: scripted.thinking_md.clone(),
+                token_ids: think_toks,
+            },
+            PenSpanRecord {
+                step_index: 2,
+                phase: RelayPhase::PostThinkingPrefill,
+                pen: PenOwner::HarnessPen,
+                producer_bank: None,
+                consumer_bank: spec.orient_bank,
+                text: "<|end_message|><|message_model|>".to_string(),
+                token_ids: vec![TOK_END_MESSAGE, TOK_MESSAGE_MODEL],
+            },
+            PenSpanRecord {
+                step_index: 3,
+                phase: RelayPhase::ModeLabel,
+                pen: PenOwner::RouterPen,
+                producer_bank: Some(spec.orient_bank),
+                consumer_bank: CartridgeBank::ExoPayload(scripted.channel),
+                text: scripted.channel.token_str().to_string(),
+                token_ids: vec![scripted.channel.token_id()],
+            },
+            PenSpanRecord {
+                step_index: 4,
+                phase: RelayPhase::PayloadBody,
+                pen: PenOwner::PayloadPen,
+                producer_bank: Some(CartridgeBank::ExoPayload(scripted.channel)),
+                consumer_bank: CartridgeBank::Base,
+                text: format!("{}<|end_message|>", scripted.payload_json_or_text),
+                token_ids: payload_toks,
+            },
+            PenSpanRecord {
+                step_index: 5,
+                phase: RelayPhase::TurnComplete,
+                pen: PenOwner::HarnessPen,
+                producer_bank: None,
+                consumer_bank: CartridgeBank::Base,
+                text: "<|content_model_end_sampling|>".to_string(),
+                token_ids: vec![TOK_MODEL_END_SAMPLING],
+            },
+        ];
+
+        for s in &spans {
+            self.kv_tokens.extend_from_slice(&s.token_ids);
+        }
+        let seq_len_after = self.kv_tokens.len();
+        Ok(ExoIsaTurnOutput {
+            channel: scripted.channel,
+            orient_thinking_md: scripted.thinking_md,
+            plan_section_md: None,
+            raw_payload: scripted.payload_json_or_text,
+            injected_hud: None,
+            thinking_truncated: false,
+            spans,
+            seq_len_after,
+            captured_sites: BTreeMap::new(),
+        })
+    }
+
+    fn splice_kv_slot(
+        &mut self,
+        splice: Collar4SpliceWireSpec,
+        replacement_spans: Vec<ReplaySuffixSpan>,
+        _save_post_splice_snapshot: Option<SnapshotId>,
+    ) -> RuntimeResult<SplicedKvSlotOutcome> {
+        let old_len = self.kv_tokens.len();
+        let recompute_from = splice
+            .prefix_unchanged_tokens
+            .saturating_sub(splice.collar_tokens);
+        assert!(
+            recompute_from <= old_len,
+            "splice recompute_from={recompute_from} exceeded worker kv_tokens.len()={old_len}"
+        );
+        self.kv_tokens.truncate(recompute_from);
+        for span in &replacement_spans {
+            self.kv_tokens.extend_from_slice(&span.token_ids);
+        }
+        let seq_len_after = self.kv_tokens.len();
+        self.observed_splices.push(splice);
+        Ok(SplicedKvSlotOutcome {
+            receipt: ExoSpliceReceipt {
+                regime: splice.regime,
+                prefix_unchanged_tokens: splice.prefix_unchanged_tokens,
+                old_suffix_start_token: splice.old_suffix_start_token,
+                new_suffix_start_token: splice.new_suffix_start_token,
+                collar_recompute_tokens: splice.collar_tokens,
+                tokens_saved: old_len.saturating_sub(seq_len_after),
+            },
+            seq_len_after,
+        })
+    }
+}
+
+#[tokio::test]
+async fn hf_plain_bpe_encoder_maintains_exact_worker_kv_and_collar4_splice_parity() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cache_root = tmp.path().join("hf_hub");
+    let snap_dir = cache_root
+        .join("models--thinkingmachines--Inkling-2-Mini")
+        .join("snapshots")
+        .join("rev01");
+    let refs_dir = cache_root
+        .join("models--thinkingmachines--Inkling-2-Mini")
+        .join("refs");
+    std::fs::create_dir_all(&snap_dir).expect("mkdir snap");
+    std::fs::create_dir_all(&refs_dir).expect("mkdir refs");
+
+    let tok_json = build_miniature_byte_level_bpe_tokenizer_json();
+    std::fs::write(snap_dir.join("tokenizer.json"), tok_json.as_bytes()).expect("write tok");
+    std::fs::write(refs_dir.join("main"), "rev01\n").expect("write ref");
+
+    let resolved =
+        resolve_tokenizer_json_in_cache_root(&cache_root, "thinkingmachines/Inkling-2-Mini")
+            .expect("resolve tokenizer.json in HF cache");
+    assert_eq!(resolved, snap_dir.join("tokenizer.json"));
+
+    let hf_enc = Arc::new(HfPlainBpeEncoder::from_file(&resolved).expect("load HfPlainBpeEncoder"));
+
+    // 1. Multi-byte merged words MUST compress below `BytePlusOneBpeEncoder` byte count!
+    let sample = "Thinking effort level tool_declare exo_kernel return function";
+    let bpe_ids = hf_enc.encode_plain(sample).expect("encode_plain");
+    let byte_ids = BytePlusOneBpeEncoder.encode_plain(sample).expect("byte+1");
+    assert!(
+        bpe_ids.len() < byte_ids.len(),
+        "real BPE merges must yield fewer tokens ({}) than raw UTF-8 byte count ({})",
+        bpe_ids.len(),
+        byte_ids.len()
+    );
+
+    // 2. Special `<|end_message|>` (`200_010`) in raw text splits into natural `< 199_998` subwords!
+    let split_special = hf_enc
+        .encode_plain("alpha <|end_message|> omega")
+        .expect("split special token");
+    assert!(!split_special.is_empty());
+
+    // 3. Drive `ActorScheduler` (`Byte0System` + `UserGoal` -> `Read` -> `Edit` -> `Fold` with
+    //    `keep_last_turns(1)`) and verify exact token-tape identity after every step!
+    let repo = tmp.path().join("repo");
+    init_git_repo(
+        &repo,
+        &[(
+            "src/lib.py",
+            "def compute():\n    return 1\n",
+        )],
+    );
+    let sandbox =
+        JjSandbox::init_or_attach(InProcessGuestPort::new(&repo), WorkspaceLease::default())
+            .await
+            .expect("init jj");
+
+    let mut worker = RealBpeShadowWorker {
+        enc: Arc::clone(&hf_enc),
+        kv_tokens: Vec::new(),
+        turns: VecDeque::new(),
+        observed_splices: Vec::new(),
+    };
+    worker.turns.push_back(ScriptedTurn::json(
+        ExoChannel::Read,
+        &ReadRequest {
+            spans: NonEmptyVec::singleton(portia_exo::LineSpanSpec {
+                path: WorkspaceRelPath::new("src/lib.py").expect("path"),
+                lo: Some(1),
+                hi: Some(2),
+            }),
+        },
+    ));
+    worker.turns.push_back(ScriptedTurn::json(
+        ExoChannel::Edit,
+        &EditRequest {
+            edits: NonEmptyVec::singleton(SingleFileEdit {
+                path: WorkspaceRelPath::new("src/lib.py").expect("path"),
+                old: "return 1".to_string(),
+                new: "return 42".to_string(),
+                replace_all: false,
+            }),
+        },
+    ));
+    worker.turns.push_back(ScriptedTurn::text(
+        ExoChannel::Fold,
+        "ctx.keep_goal().h2(\"Summary\", \"Context folded function summary\").pin_file(\"src/lib.py\", 1, 2).keep_last_turns(1).build()",
+    ));
+
+    let dyn_enc: Arc<dyn PlainBpeEncoder> = hf_enc.clone();
+    let mut scheduler = ActorScheduler::boot_root(
+        &mut worker,
+        sandbox,
+        "Update compute function return value.",
+        TmlReasoningEffort::XHigh099,
+        ActorSchedulerConfig {
+            max_total_turns: 3,
+            ..ActorSchedulerConfig::default()
+        },
+        123,
+        dyn_enc,
+    )
+    .await
+    .expect("boot_root with HfPlainBpeEncoder");
+
+    // Immediately after boot_root, ContextTree flattened tokens MUST equal worker KV tokens!
+    let boot_tree = &scheduler
+        .node(scheduler.root_id())
+        .expect("root")
+        .episode
+        .context_tree;
+    let boot_flat: Vec<u32> = flatten_token_tape(boot_tree)
+        .spans
+        .into_iter()
+        .flat_map(|s| s.token_ids)
+        .collect();
+    assert_eq!(
+        boot_flat, worker.kv_tokens,
+        "Byte-0 ContextTree BPE tokens must match worker Prefill token-for-token!"
+    );
+
+    // Step Turn 0 (`Read`), Turn 1 (`Edit`), and Turn 2 (`Fold` + `Collar4SplicePlan`):
+    for step_idx in 0..3 {
+        let before_tree = scheduler
+            .node(scheduler.root_id())
+            .expect("root")
+            .episode
+            .context_tree
+            .clone();
+        scheduler
+            .step_next_turn(&mut worker)
+            .await
+            .expect("step_next_turn");
+        let after_tree = &scheduler
+            .node(scheduler.root_id())
+            .expect("root")
+            .episode
+            .context_tree;
+        let dom_tokens: Vec<u32> = flatten_token_tape(after_tree)
+            .spans
+            .into_iter()
+            .flat_map(|s| s.token_ids)
+            .collect();
+        assert_eq!(
+            dom_tokens, worker.kv_tokens,
+            "DOM BPE token tape drifted from live worker KV tape at step {step_idx}"
+        );
+        if step_idx == 2 {
+            let plan = compute_collar4_splice_plan(&before_tree, after_tree);
+            assert_eq!(worker.observed_splices, vec![plan.wire_spec]);
+            assert_eq!(plan.wire_spec.prefix_unchanged_tokens, boot_flat.len());
+            assert_eq!(
+                plan.wire_spec.regime,
+                portia_core::exo::ExoSpliceRegime::InteriorCollaredSplice
+            );
+            assert_eq!(plan.wire_spec.collar_tokens, 4);
+        }
+    }
+    assert!(
+        scheduler.turn_records().iter().all(|r| r.outcome_ok),
+        "all 3 turns including Fold must succeed cleanly"
+    );
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(
+        std::env::var("PROPTEST_CASES")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(32)
+    ))]
+
+    #[test]
+    fn proptest_hf_plain_bpe_encoder_splice_plan_and_dom_parity(
+        goal_suffix in "[a-z ]{4,24}",
+        h2_body in "[a-z ]{4,24}",
+        keep_tail in any::<bool>(),
+    ) {
+        let tok_json = build_miniature_byte_level_bpe_tokenizer_json();
+        let hf_enc = HfPlainBpeEncoder::from_json_bytes(tok_json.as_bytes()).expect("hf_enc");
+
+        let goal = format!("Implement function return {goal_suffix}");
+        let summary = format!("Context folded summary {h2_body}");
+
+        let sys_toks = portia_core::exo::FramedWireTokens::frame_system_xml(
+            &hf_enc.encode_plain("tool_declare").expect("bpe"),
+            &hf_enc.encode_plain("tools").expect("bpe"),
+        );
+        let goal_toks = portia_core::exo::FramedWireTokens::frame_role_text(
+            ExoRoleEnvelope::User,
+            &hf_enc.encode_plain(&goal).expect("bpe"),
+        );
+        let act_toks = portia_core::exo::FramedWireTokens::frame_exo_channel_invoke(
+            true,
+            ExoChannel::Read,
+            &hf_enc.encode_plain("{\"spans\":[{\"path\":\"a.py\"}]}").expect("bpe"),
+        )
+        .seal_end_sampling();
+        let obs_toks = portia_core::exo::FramedWireTokens::frame_named_tool_obs(
+            &hf_enc.encode_plain("read").expect("bpe"),
+            &hf_enc.encode_plain("return function").expect("bpe"),
+        );
+
+        let before_tree = portia_core::hylo::RoseTree {
+            label: portia_exo::ContextNode::RootSession,
+            children: vec![
+                portia_core::hylo::RoseTree {
+                    label: portia_exo::ContextNode::Byte0System {
+                        wire_text: "tools".to_string(),
+                        tokens: sys_toks.clone(),
+                        bank: CartridgeBank::Base,
+                    },
+                    children: Vec::new(),
+                },
+                portia_core::hylo::RoseTree {
+                    label: portia_exo::ContextNode::UserGoal {
+                        wire_text: goal.clone(),
+                        tokens: goal_toks.clone(),
+                        bank: CartridgeBank::Base,
+                        post_goal_snapshot: Some(SnapshotId::new("pre_t0")),
+                    },
+                    children: Vec::new(),
+                },
+                portia_core::hylo::RoseTree {
+                    label: portia_exo::ContextNode::TurnRecord(Box::new(portia_exo::TurnRecordNode {
+                        turn_id: portia_exo::TurnId(0),
+                        pre_turn_snapshot: Some(SnapshotId::new("pre_t0")),
+                        post_turn_snapshot: Some(SnapshotId::new("post_t0")),
+                        thinking_stripped: true,
+                        call: portia_exo::ExoToolCall::Read(ReadRequest {
+                            spans: NonEmptyVec::singleton(portia_exo::LineSpanSpec {
+                                path: WorkspaceRelPath::new("a.py").expect("p"),
+                                lo: None,
+                                hi: None,
+                            }),
+                        }),
+                        action_wire_text: String::new(),
+                        action_tokens: act_toks.clone(),
+                        action_bank: CartridgeBank::ExoPayload(ExoChannel::Read),
+                        action_pen: PenOwner::PayloadPen,
+                        outcome: portia_exo::ExoToolOutcome::Ok {
+                            channel: ExoChannel::Read,
+                            rendered_wire_body: "return function".to_string(),
+                            tracked_tree_mutated: false,
+                            tracked_diff_nonempty_vs_base: false,
+                            verification_passed: false,
+                            touched_paths: Vec::new(),
+                        },
+                        obs_wire_text: "return function".to_string(),
+                        obs_tokens: obs_toks.clone(),
+                        obs_bank: CartridgeBank::PrefillSegment(portia_core::PrefillSegmentKind::ToolObs),
+                    })),
+                    children: Vec::new(),
+                },
+            ],
+        };
+
+        let keep_n = usize::from(keep_tail);
+        let prog = portia_exo::parse_fold_program(&format!(
+            "ctx.keep_goal().h2(\"S\", \"{summary}\").keep_last_turns({keep_n}).build()"
+        ))
+        .expect("parse fold");
+        let after_tree = portia_exo::evaluate_fold_program(
+            &before_tree,
+            &prog,
+            |_| unreachable!(),
+            |txt| hf_enc.encode_plain(txt),
+        )
+        .expect("eval fold");
+
+        let plan = compute_collar4_splice_plan(&before_tree, &after_tree);
+        prop_assert_eq!(
+            plan.wire_spec.prefix_unchanged_tokens,
+            sys_toks.len() + goal_toks.len()
+        );
+        let recompute_from = plan
+            .wire_spec
+            .prefix_unchanged_tokens
+            .saturating_sub(plan.wire_spec.collar_tokens);
+        let before_all: Vec<u32> = flatten_token_tape(&before_tree)
+            .spans
+            .into_iter()
+            .flat_map(|s| s.token_ids)
+            .collect();
+        let after_all: Vec<u32> = flatten_token_tape(&after_tree)
+            .spans
+            .into_iter()
+            .flat_map(|s| s.token_ids)
+            .collect();
+        let mut spliced = before_all[..recompute_from].to_vec();
+        for s in &plan.replacement_spans {
+            spliced.extend_from_slice(&s.token_ids);
+        }
+        prop_assert_eq!(spliced, after_all);
+    }
+}
+

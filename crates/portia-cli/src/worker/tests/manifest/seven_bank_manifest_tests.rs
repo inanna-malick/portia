@@ -132,7 +132,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         .expect("expected dedicated <schema>...</schema> prefill chunk");
     assert_eq!(
         schema_prefill["bank"],
-        serde_json::json!({"PrefillSegment": "Schema"})
+        serde_json::json!("Prefill:Schema")
     );
 
     let user_body_prefill = logged
@@ -146,7 +146,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         .expect("expected user prompt body prefill chunk");
     assert_eq!(
         user_body_prefill["bank"],
-        serde_json::json!({"PrefillSegment": "User"})
+        serde_json::json!("Prefill:User")
     );
 
     // 2. Turn 0 (`PROBE`): `ModePlan:Probe` active during `PlanBody`, swapped at `</think>` to `ModePayload:Probe`:
@@ -157,7 +157,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
     assert_eq!(plan_samples.len(), 3);
     assert_eq!(
         plan_samples[0]["bank"],
-        serde_json::json!({"ModePlan": "Probe"})
+        serde_json::json!("ModePlan:Probe")
     );
     // Turns 1 (`READ`) and 2 (`RESULT`) omit `ModePlan:*` in manifest -> fall back cleanly to `Base`!
     assert_eq!(plan_samples[1]["bank"], serde_json::json!("Base"));
@@ -169,7 +169,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         .collect();
     assert_eq!(
         payload_samples[0]["bank"],
-        serde_json::json!({"ModePayload": "Probe"})
+        serde_json::json!("ModePayload:Probe")
     );
 
     // 3. `<tool_response>` observation prefilled under `Prefill:ToolObs`:
@@ -184,7 +184,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         .expect("expected <tool_response> observation prefill");
     assert_eq!(
         tool_obs_prefill["bank"],
-        serde_json::json!({"PrefillSegment": "ToolObs"})
+        serde_json::json!("Prefill:ToolObs")
     );
 }
 

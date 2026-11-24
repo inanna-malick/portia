@@ -14,10 +14,12 @@ pub use portia_sql::session as driver;
 pub use portia_tui as tui;
 
 pub use cli_commands::{
-    format_human_readable_session_events, parse_fingerprint_dtype, parse_repl_command,
-    read_interactive_ask_reply_from_reader, read_interactive_ask_reply_from_reader_with_mode,
-    session_subcommand, spawn_configured_worker, Cli, Commands, LineInputFrontend, ReplCommand,
-    SessionSubcommand, WorkerRuntimeArgs,
+    canonical_exo_isa_rewrite_specs, format_human_readable_session_events, inkling_subcommand,
+    parse_fingerprint_dtype, parse_repl_command, read_interactive_ask_reply_from_reader,
+    read_interactive_ask_reply_from_reader_with_mode, run_inkling_patch_alcoves,
+    session_subcommand, spawn_configured_worker, Cli, Commands, InklingAlcoveCliSpec,
+    InklingFullStackManifestSpec, InklingLayerRouterSpec, InklingManifestObligationSpec,
+    InklingSubcommand, LineInputFrontend, ReplCommand, SessionSubcommand, WorkerRuntimeArgs,
 };
 #[cfg(feature = "tui")]
 pub use cli_commands::{execute_session_command, SessionRenderMode};

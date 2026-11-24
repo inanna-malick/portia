@@ -27,13 +27,34 @@ pub use portia_runtime::{
     MAX_WIRE_OBSERVATION_ROWS, MAX_WIRE_PROBE_ROWS,
 };
 
+pub(crate) fn runtime_error_into_anyhow(err: portia_runtime::RuntimeError) -> anyhow::Error {
+    use portia_runtime::{RuntimeError, WorkerLaunchError};
+    match err {
+        RuntimeError::Protocol(e) => anyhow::Error::new(e),
+        RuntimeError::SessionRun(e) => anyhow::Error::new(e),
+        RuntimeError::ModelIdentity(e) => anyhow::Error::new(e),
+        RuntimeError::WorkerLaunch(WorkerLaunchError::ModelIdentity(e)) => anyhow::Error::new(e),
+        RuntimeError::WorkerFatal(e) => anyhow::Error::new(e),
+        RuntimeError::WorkerLaunch(e) => anyhow::Error::new(e),
+        RuntimeError::WireFormat(e) => anyhow::Error::new(e),
+        RuntimeError::Replay(e) => anyhow::Error::new(e),
+        RuntimeError::Calibration(e) => anyhow::Error::new(e),
+        RuntimeError::Io(e) => anyhow::Error::new(e),
+        RuntimeError::Json(e) => anyhow::Error::new(e),
+        RuntimeError::DomainEnv(boxed) => anyhow::Error::from_boxed(boxed),
+        other @ (RuntimeError::InvalidCoroutineTransition { .. }
+        | RuntimeError::ActionRejected { .. }) => anyhow::Error::new(other),
+    }
+}
+
 /// Resolve default Python worker `(python_bin, argv)` with `.venv/bin/python` auto-discovery
 /// relative to both `scripts/portia_qwen_stdio_worker.py`'s repo root and `current_dir()`.
 pub fn resolve_default_worker_argv(
     model: &str,
     cartridge: Option<&std::path::Path>,
 ) -> anyhow::Result<(String, Vec<String>)> {
-    let (python_bin, args) = portia_runtime::resolve_default_worker_argv(model, cartridge)?;
+    let (python_bin, args) = portia_runtime::resolve_default_worker_argv(model, cartridge)
+        .map_err(runtime_error_into_anyhow)?;
     let env_py_set = std::env::var("PORTIA_PYTHON")
         .ok()
         .is_some_and(|s| !s.trim().is_empty());

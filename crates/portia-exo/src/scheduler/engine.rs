@@ -7,9 +7,10 @@
 
 use super::boot::{
     boot_cached_clone_child, boot_doorway_fresh_child, boot_root_actor_slot, build_subagent_charter,
-    count_turn_records_in_tree, encode_plain_utf8_bytes, resolve_fold_pin_cache,
+    count_turn_records_in_tree, encode_plain_internal, resolve_fold_pin_cache,
     validate_disjoint_sibling_leases, DoorwayCharter,
 };
+use super::bpe_encoder::PlainBpeEncoder;
 use super::{
     ActorNodeId, ActorSchedulerConfig, ActorTurnOutcome, SchedulerError, SupervisorMailboxMsg,
 };
@@ -45,6 +46,7 @@ use portia_runtime::{CaptureRequest, SplicedKvSlotOutcome, WorkerTransport};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 /// Token-indexed `[token_lo, token_hi)` phase/bank span emitted inside [`ActorTurnStreamRecord`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -123,6 +125,8 @@ pub struct SchedulerRunReceipt {
     pub total_turns_executed: u32,
     pub turn_records: Vec<ActorTurnStreamRecord>,
     pub exhausted_turn_budget: bool,
+    pub last_turn_pre_state: Option<ExoEpisodeState>,
+    pub last_turn_tokens: Vec<u32>,
 }
 
 /// Deterministic SHA-256 turn seed derived from `(base_seed, actor_id, turn_id)`.
@@ -243,7 +247,8 @@ fn build_turn_record_for_completed(
     completed: &CompletedRelayTurn<InklingExoIsaProtocol>,
     call: ExoToolCall,
     outcome: ExoToolOutcome,
-) -> TurnRecordNode {
+    bpe_encoder: &dyn PlainBpeEncoder,
+) -> Result<TurnRecordNode, HarnessInternalError> {
     let thinking_stripped = !completed.spans.iter().any(|s| {
         matches!(
             s.phase,
@@ -271,7 +276,7 @@ fn build_turn_record_for_completed(
             FramedWireTokens::frame_exo_channel_invoke(
                 true,
                 *channel,
-                &encode_plain_utf8_bytes(raw_payload),
+                &encode_plain_internal(bpe_encoder, raw_payload)?,
             )
             .seal_end_sampling()
         }
@@ -290,8 +295,8 @@ fn build_turn_record_for_completed(
             ..
         } => {
             let normalized = normalize_exo_wire_body(rendered_wire_body);
-            let tool_bpe = encode_plain_utf8_bytes(channel.as_str());
-            let body_bpe = encode_plain_utf8_bytes(&normalized);
+            let tool_bpe = encode_plain_internal(bpe_encoder, channel.as_str())?;
+            let body_bpe = encode_plain_internal(bpe_encoder, &normalized)?;
             (
                 normalized,
                 FramedWireTokens::frame_named_tool_obs(&tool_bpe, &body_bpe),
@@ -299,12 +304,12 @@ fn build_turn_record_for_completed(
         }
         ExoToolOutcome::ModelError { error, .. } => {
             let msg = normalize_exo_wire_body(&error.to_string());
-            let err_bpe = encode_plain_utf8_bytes(&msg);
+            let err_bpe = encode_plain_internal(bpe_encoder, &msg)?;
             (msg, FramedWireTokens::frame_tool_error(&err_bpe))
         }
     };
 
-    TurnRecordNode {
+    Ok(TurnRecordNode {
         turn_id,
         pre_turn_snapshot,
         post_turn_snapshot,
@@ -318,13 +323,14 @@ fn build_turn_record_for_completed(
         obs_wire_text,
         obs_tokens,
         obs_bank: CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs),
-    }
+    })
 }
 
 async fn rewind_tree_to_turn_in_sandbox<P: GuestExecPort>(
     sandbox: &JjSandbox<P>,
     tree: &ContextTree,
     to_turn: TurnId,
+    bpe_encoder: &dyn PlainBpeEncoder,
 ) -> Result<ContextTree, HarnessInternalError> {
     let before_children = &tree.children;
     let mut after_children = Vec::with_capacity(before_children.len());
@@ -373,7 +379,7 @@ async fn rewind_tree_to_turn_in_sandbox<P: GuestExecPort>(
                             && excerpt.lo == *lo
                             && excerpt.hi == *hi
                             && excerpt.numbered_text == *numbered_excerpt;
-                        let plain = encode_plain_utf8_bytes(&wire_text);
+                        let plain = encode_plain_internal(bpe_encoder, &wire_text)?;
                         let tokens =
                             FramedWireTokens::frame_role_text(ExoRoleEnvelope::Tool, &plain);
                         after_children.push(RoseTree {
@@ -553,12 +559,15 @@ pub struct ActorScheduler<P: GuestExecPort> {
     base_seed: u64,
     root_id: ActorNodeId,
     sandbox: JjSandbox<P>,
+    bpe_encoder: Arc<dyn PlainBpeEncoder>,
     nodes: BTreeMap<ActorNodeId, ActorRuntimeNode>,
     spawn_order: Vec<ActorNodeId>,
     lru_gpu_slots: Vec<KvSlotId>,
     turn_records: Vec<ActorTurnStreamRecord>,
     total_turns_executed: u32,
     capture_request: CaptureRequest,
+    last_turn_pre_state: Option<ExoEpisodeState>,
+    last_turn_tokens: Vec<u32>,
 }
 
 type ActorRuntimeNode = ActorNodeState;
@@ -572,6 +581,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
         effort: TmlReasoningEffort,
         config: ActorSchedulerConfig,
         base_seed: u64,
+        bpe_encoder: Arc<dyn PlainBpeEncoder>,
     ) -> Result<Self, SchedulerError> {
         let root_actor = sandbox.lease().actor_id.clone();
         let root_id = ActorNodeId(root_actor.clone());
@@ -592,6 +602,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
             effort,
             ExoRoleStance::Coordinator,
             access_mode,
+            bpe_encoder.as_ref(),
         )?;
 
         let mut lru_gpu_slots = vec![root_slot.clone()];
@@ -625,12 +636,15 @@ impl<P: GuestExecPort> ActorScheduler<P> {
             base_seed,
             root_id: root_id.clone(),
             sandbox,
+            bpe_encoder,
             nodes,
             spawn_order: vec![root_id],
             lru_gpu_slots,
             turn_records: Vec::new(),
             total_turns_executed: 0,
             capture_request: CaptureRequest::none(),
+            last_turn_pre_state: None,
+            last_turn_tokens: Vec::new(),
         })
     }
 
@@ -826,8 +840,8 @@ impl<P: GuestExecPort> ActorScheduler<P> {
 
         for msg in pending {
             let (role, title, header_tag, body) = format_mailbox_envelope(&msg);
-            let header_bpe = encode_plain_utf8_bytes(&header_tag);
-            let body_bpe = encode_plain_utf8_bytes(&body);
+            let header_bpe = encode_plain_internal(self.bpe_encoder.as_ref(), &header_tag)?;
+            let body_bpe = encode_plain_internal(self.bpe_encoder.as_ref(), &body)?;
             let framed = FramedWireTokens::frame_exo_role_obs(role, &header_bpe, &body_bpe);
             let wire = format!(
                 "{}{header_tag}<|content_text|>{body}<|end_message|>",
@@ -1082,6 +1096,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                         subtask.role_stance,
                         access_mode,
                         initial_posture,
+                        self.bpe_encoder.as_ref(),
                     )?;
                     (ep, None)
                 }
@@ -1099,6 +1114,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                         subtask.role_stance,
                         access_mode,
                         initial_posture,
+                        self.bpe_encoder.as_ref(),
                     )
                     .await?
                 }
@@ -1382,7 +1398,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
         self.drain_actor_mailbox(worker, &actor_id)?;
 
         let pre_digest = self.sandbox.tracked_tree_digest().await?;
-        let (kv_slot, turn_idx_u32, role_stance, mut turn_spec) = {
+        let (kv_slot, turn_idx_u32, role_stance, pre_turn_episode_state, mut turn_spec) = {
             let Some(node) = self.nodes.get(&actor_id) else {
                 return Err(SchedulerError::UnknownActor { actor: actor_id });
             };
@@ -1405,6 +1421,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                 node.kv_slot.clone(),
                 t_u32,
                 node.episode.epistemic.role_stance,
+                node.episode.clone(),
                 spec,
             )
         };
@@ -1425,6 +1442,13 @@ impl<P: GuestExecPort> ActorScheduler<P> {
             raw_span_out,
         )
         .map_err(HarnessInternalError::CoreProtocol)?;
+
+        self.last_turn_pre_state = Some(pre_turn_episode_state);
+        self.last_turn_tokens = completed
+            .spans
+            .iter()
+            .flat_map(|s| s.token_ids.iter().copied())
+            .collect();
 
         let bank_spans = build_pen_span_windows(&completed.spans);
         let channel = completed.mode;
@@ -1453,6 +1477,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
         let mut defer_child_escalation: Option<EscalateRequest> = None;
         let mut should_prefill_obs = true;
 
+        let bpe_enc = Arc::clone(&self.bpe_encoder);
         let (parsed_call_opt, tool_outcome) = match parsed_res {
             Err(model_err) => {
                 let out = ExoToolOutcome::ModelError {
@@ -1467,7 +1492,8 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                         &completed,
                         placeholder_call_for_decode_failure(channel, &raw_payload),
                         out.clone(),
-                    );
+                        bpe_enc.as_ref(),
+                    )?;
                     node.episode.context_tree.children.push(RoseTree {
                         label: ContextNode::TurnRecord(Box::new(rec)),
                         children: Vec::new(),
@@ -1491,7 +1517,8 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                                 &completed,
                                 call_val.clone(),
                                 out.clone(),
-                            );
+                                bpe_enc.as_ref(),
+                            )?;
                             node.episode.context_tree.children.push(RoseTree {
                                 label: ContextNode::TurnRecord(Box::new(rec)),
                                 children: Vec::new(),
@@ -1524,7 +1551,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                                         })
                                     })
                             },
-                            |txt| Ok(encode_plain_utf8_bytes(txt)),
+                            |txt| bpe_enc.encode_plain(txt),
                         );
                         match eval_res {
                             Err(err) => {
@@ -1540,7 +1567,8 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                                         &completed,
                                         call_val.clone(),
                                         out.clone(),
-                                    );
+                                        bpe_enc.as_ref(),
+                                    )?;
                                     node.episode.context_tree.children.push(RoseTree {
                                         label: ContextNode::TurnRecord(Box::new(rec)),
                                         children: Vec::new(),
@@ -1595,7 +1623,8 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                                 &completed,
                                 call_val.clone(),
                                 out.clone(),
-                            );
+                                bpe_enc.as_ref(),
+                            )?;
                             node.episode.context_tree.children.push(RoseTree {
                                 label: ContextNode::TurnRecord(Box::new(rec)),
                                 children: Vec::new(),
@@ -1615,6 +1644,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                             &self.sandbox,
                             &before_tree,
                             rewind_req.to_turn,
+                            bpe_enc.as_ref(),
                         )
                         .await?;
                         let rec = build_turn_record_for_completed(
@@ -1626,7 +1656,8 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                             &completed,
                             call_val.clone(),
                             ok_out.clone(),
-                        );
+                            bpe_enc.as_ref(),
+                        )?;
                         rewound_tree.children.push(RoseTree {
                             label: ContextNode::TurnRecord(Box::new(rec)),
                             children: Vec::new(),
@@ -1675,7 +1706,8 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                         &completed,
                         call_val.clone(),
                         out.clone(),
-                    );
+                        bpe_enc.as_ref(),
+                    )?;
                     node.episode.context_tree.children.push(RoseTree {
                         label: ContextNode::TurnRecord(Box::new(rec)),
                         children: Vec::new(),
@@ -1784,7 +1816,8 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                         &completed,
                         call_val.clone(),
                         out.clone(),
-                    );
+                        bpe_enc.as_ref(),
+                    )?;
                     parent_node.episode.context_tree.children.push(RoseTree {
                         label: ContextNode::TurnRecord(Box::new(rec)),
                         children: Vec::new(),
@@ -1847,7 +1880,8 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                         &completed,
                         call_val.clone(),
                         out.clone(),
-                    );
+                        bpe_enc.as_ref(),
+                    )?;
                     child_node.episode.context_tree.children.push(RoseTree {
                         label: ContextNode::TurnRecord(Box::new(rec)),
                         children: Vec::new(),
@@ -1882,7 +1916,8 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                         &completed,
                         call_val.clone(),
                         out.clone(),
-                    );
+                        bpe_enc.as_ref(),
+                    )?;
                     node.episode.context_tree.children.push(RoseTree {
                         label: ContextNode::TurnRecord(Box::new(rec)),
                         children: Vec::new(),
@@ -1920,7 +1955,8 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                         &completed,
                         call_val.clone(),
                         out.clone(),
-                    );
+                        bpe_enc.as_ref(),
+                    )?;
                     node.episode.context_tree.children.push(RoseTree {
                         label: ContextNode::TurnRecord(Box::new(rec)),
                         children: Vec::new(),
@@ -1963,7 +1999,8 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                         &completed,
                         local_call.clone(),
                         out.clone(),
-                    );
+                        bpe_enc.as_ref(),
+                    )?;
                     node.episode.context_tree.children.push(RoseTree {
                         label: ContextNode::TurnRecord(Box::new(rec)),
                         children: Vec::new(),
@@ -2125,6 +2162,8 @@ impl<P: GuestExecPort> ActorScheduler<P> {
             total_turns_executed: self.total_turns_executed,
             turn_records: self.turn_records.clone(),
             exhausted_turn_budget,
+            last_turn_pre_state: self.last_turn_pre_state.clone(),
+            last_turn_tokens: self.last_turn_tokens.clone(),
         })
     }
 

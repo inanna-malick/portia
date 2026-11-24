@@ -7,12 +7,13 @@
 ## Module Map
 
 - `src/main.rs`, `src/lib.rs` — Binary entrypoint and re-exported daily-driver library facade.
-- `src/cli_commands/` (`5` files + `interactive/`) — `clap` subcommand definitions and dispatch:
+- `src/cli_commands/` (`6` files + `interactive/`) — `clap` subcommand definitions and dispatch:
   - `mod.rs` — `Cli`, `Commands`, per-subcommand `--db`, and shared `WorkerRuntimeArgs` (`--model`, `--isolate-copy`, `--read-only`, `--yolo`, `--model-family`, `--allow-cartridge-model-mismatch`, `--max-turns`, `--trace-jsonl`, `--max-write-rows`, `--ask-reply`, `--cartridge`, `--worker-cmd`).
   - `run_cmd.rs` — `portia-cli run` (`--summary-only`, `--tui`) and `portia-cli inspect` (read-only schema JSON dump).
   - `interactive/` — `repl_tui.rs` (`portia-cli repl` and `portia-cli tui --inline/--width/--height/--prompt` entrypoints), `repl_controller.rs` (shared slash-command executor), and `line_input.rs` (`rustyline` prompt reader).
   - `session_cmd.rs` — `portia-cli session {open,prompt,resume,inspect,query,list,reset,close,shutdown-daemon}` (`--socket`) Unix-socket client commands talking to `portia-rpc`.
   - `compile_cmds.rs` — `compile` (including `--emit-circuit-plan` lowering `ir::scale_recipe` to JSON), `compile-garak`, `export-safetensors` (`--include-bank`, `--copy-unmodified-shards`, `--static-only`), `fingerprint`, `verify-schedule`, and `rpc` subcommands.
+  - `inkling_cmd.rs` — `portia-cli inkling {verify-isa,patch-tokenizer,patch-alcoves,compile-manifest}` driving `portia_compiler::inkling` (`verify_exo_isa_in_bounds`, `build_inkling_alcove_patch_plan`, `compile_inkling_full_stack_exo_manifest`) and `safetensors_surgeon` (`patch_inkling_tokenizer_dir`, `apply_checkpoint_patch`).
   - `session_init.rs` — Shared worker spawn & SQL driver initialization helpers.
 - `src/batch_cmd.rs` — `portia-cli batch` running a JSONL task file over one warm worker process.
 - `src/compile.rs`, `src/compile_garak/` — CLI bridges into `portia_compiler::cartridge_compile` and `portia_garak` (`compile_garak_v2_command`).

@@ -222,7 +222,7 @@ fn cli_parse_supports_primary_subcommands_and_demo_nesting() {
     ])
     .is_err());
 
-    // Stripped legacy flags and redundant `visible_alias` barnacles (`Stụd #128`) are rejected:
+    // Stripped legacy flags and redundant `visible_alias` aliases are rejected:
     for removed in [
         vec!["portia-cli", "run", "--db", ":memory:", "--confirm-col", "g", "--prompt", "x"],
         vec!["portia-cli", "run", "--db", ":memory:", "--disambiguate-candidates", "--prompt", "x"],

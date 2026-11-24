@@ -180,11 +180,23 @@ struct DriverCellReply {
     stderr: String,
 }
 
+#[derive(Debug, thiserror::Error)]
+enum PythonReplDriverError {
+    #[error("Python REPL pipe read error: {0}")]
+    PipeRead(std::io::Error),
+    #[error("Python REPL reply length {len} outside 1..={max_bytes}")]
+    FrameLengthOutOfBounds { len: usize, max_bytes: usize },
+    #[error("Python REPL truncated body: {0}")]
+    TruncatedBody(std::io::Error),
+    #[error("invalid Python REPL JSON reply: {0}")]
+    InvalidJson(serde_json::Error),
+}
+
 struct PersistentPythonSession {
     pgid: i32,
     child: Child,
     stdin: ChildStdin,
-    reply_rx: Receiver<Result<DriverCellReply, String>>,
+    reply_rx: Receiver<Result<DriverCellReply, PythonReplDriverError>>,
 }
 
 impl std::fmt::Debug for PersistentPythonSession {
@@ -306,30 +318,32 @@ fn spawn_persistent_python_session(
         });
     };
 
-    let (reply_tx, reply_rx) = mpsc::sync_channel::<Result<DriverCellReply, String>>(1);
+    let (reply_tx, reply_rx) =
+        mpsc::sync_channel::<Result<DriverCellReply, PythonReplDriverError>>(1);
     std::thread::spawn(move || {
         loop {
             let mut hdr = [0u8; 4];
             if let Err(err) = stdout.read_exact(&mut hdr) {
                 if err.kind() != std::io::ErrorKind::UnexpectedEof {
-                    let _ = reply_tx.send(Err(format!("Python REPL pipe read error: {err}")));
+                    let _ = reply_tx.send(Err(PythonReplDriverError::PipeRead(err)));
                 }
                 break;
             }
             let len = u32::from_be_bytes(hdr) as usize;
             if len == 0 || len > MAX_GUEST_FRAME_BYTES {
-                let _ = reply_tx.send(Err(format!(
-                    "Python REPL reply length {len} outside 1..={MAX_GUEST_FRAME_BYTES}"
-                )));
+                let _ = reply_tx.send(Err(PythonReplDriverError::FrameLengthOutOfBounds {
+                    len,
+                    max_bytes: MAX_GUEST_FRAME_BYTES,
+                }));
                 break;
             }
             let mut body = vec![0u8; len];
             if let Err(err) = stdout.read_exact(&mut body) {
-                let _ = reply_tx.send(Err(format!("Python REPL truncated body: {err}")));
+                let _ = reply_tx.send(Err(PythonReplDriverError::TruncatedBody(err)));
                 break;
             }
             let parsed = serde_json::from_slice::<DriverCellReply>(&body)
-                .map_err(|err| format!("invalid Python REPL JSON reply: {err}"));
+                .map_err(PythonReplDriverError::InvalidJson);
             if reply_tx.send(parsed).is_err() {
                 break;
             }
@@ -585,7 +599,7 @@ impl PythonReplSessionManager {
                     op: Cow::Borrowed("python_repl_protocol"),
                     errno: None,
                     path: None,
-                    message: proto_err,
+                    message: proto_err.to_string(),
                 }
             }
         }

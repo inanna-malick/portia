@@ -1,4 +1,4 @@
-//! Live-fire PostgreSQL 17 end-to-end integration suite (`Stụd #106`) verifying
+//! Live-fire PostgreSQL 17 end-to-end integration suite verifying
 //! `SqlxMultiDbBackend` + `sea-schema` discovery + `portia-cli rpc --stdio` out-of-context
 //! `[MODE: WRITE]` confirmation (`ALLOW`, `DENY`, `REVISE`) and `MaxWriteRowsExceeded` rollback
 //! over a real local PostgreSQL server (`initdb` + `pg_ctl`). Skips cleanly when absent.

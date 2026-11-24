@@ -23,10 +23,12 @@ pub use partition::{
     LEAVE_REPO_OUT_FOLD_COUNT,
 };
 pub use trace_deck::{
-    append_orthonormal_visit41_direction, bisect_jj_milestones, compute_k_div_first_diff,
-    extract_jj_milestones_from_turns, mine_visit41_siblings_at_turn, visit41_site_coord,
-    ExoEpisodeRow, GymTraceDeck, JjBisectOutcome, JjMilestoneNode, MinedSiblingRollout,
-    SiblingMiningReceipt,
+    append_orthonormal_visit41_direction, append_orthonormal_visit41_direction_whitened,
+    bisect_jj_milestones, compute_k_div_first_diff, detect_turn_first_unforced_locus,
+    extract_jj_milestones_from_turns, mine_visit41_siblings_at_turn,
+    mine_visit41_siblings_at_turn_with_options, visit41_site_coord, ExoEpisodeRow, GymTraceDeck,
+    JjBisectOutcome, JjMilestoneNode, MinedSiblingRollout, SiblingMiningReceipt,
+    Visit41WhiteningSpec,
 };
 pub use verifier::{
     ensure_cached_verifier_image, extract_ctrf_failed_tests, parse_verifier_reward_strict,
@@ -36,7 +38,9 @@ pub use verifier::{
 use crate::worker_pool::{
     prewarm_workers, run_on_lab_runtime, run_with_prewarmed_workers, worker_slot_trace_jsonl,
 };
+use lark_bpe_proptest::TokenizerHarness;
 use portia_compiler::model_identity::WorkerLaunchOptions;
+use portia_compiler::numerics::hf_cache::find_latest_hf_snapshot;
 use portia_core::coords::VisitStepIndex;
 use portia_core::exo::{
     ExoChannel, ExoForkKind, ExoRoleEnvelope, FramedWireTokens, PlainBpeTokens, SnapshotId,
@@ -52,18 +56,18 @@ use portia_core::{
 };
 use portia_exo::sandbox::execute_exo_tool_call;
 use portia_exo::scheduler::{
-    ActorScheduler, ActorSchedulerConfig, ActorTurnStreamRecord, SchedulerRunReceipt,
+    ActorNodeId, ActorScheduler, ActorSchedulerConfig, ActorTurnStreamRecord, SchedulerRunReceipt,
 };
 use portia_exo::{
     advance, evaluate_fold_program, flatten_token_tape, parse_channel_payload, parse_fold_program,
-    ActorId, BashRequest, CommitRequest, ContainerGuestClient, ContextNode, ContextTree,
-    EditRequest, EscalateRequest, ExoEpisodeState, ExoEpistemicState, ExoToolCall, ExoToolOutcome,
-    ExoTransitionEvent, FileSpanExcerpt, FoldExpr, FoldRequest, FoldStmt, ForkBootMode,
-    ForkRequest, GuestExecPort, GuestOp, GuestOpReply, JjSandbox, LineSpanSpec,
-    ModelVisibleToolError, MsgParentRequest, MsgSubagentRequest, NonEmptyVec, OwnedPathSet,
-    PythonRequest, ReadRequest, RespondRequest, RewindRequest, RgRequest, SingleFileEdit,
-    SubtaskSpec, TurnId, TurnRecordNode, WorkspaceLease, WorkspaceRelPath, WorktreePosture,
-    DEFAULT_MAX_TOOL_PAYLOAD_TOKENS,
+    resolve_tokenizer_json_for_model, ActorId, BashRequest, CommitRequest, ContainerGuestClient,
+    ContextNode, ContextTree, EditRequest, EscalateRequest, ExoEpisodeState, ExoEpistemicState,
+    ExoToolCall, ExoToolOutcome, ExoTransitionEvent, FileSpanExcerpt, FoldExpr, FoldRequest,
+    FoldStmt, ForkBootMode, ForkRequest, GuestExecPort, GuestOp, GuestOpReply, HfPlainBpeEncoder,
+    JjSandbox, LineSpanSpec, ModelVisibleToolError, MsgParentRequest, MsgSubagentRequest,
+    NonEmptyVec, OwnedPathSet, PlainBpeEncoder, PythonRequest, ReadRequest, RespondRequest,
+    RewindRequest, RgRequest, SingleFileEdit, SubtaskSpec, TurnId, TurnRecordNode, WorkspaceLease,
+    WorkspaceRelPath, WorktreePosture, DEFAULT_MAX_TOOL_PAYLOAD_TOKENS,
 };
 use portia_runtime::{
     resolve_default_cartridge_label_for_model, spawn_configured_worker, EpisodeConfig,
@@ -166,9 +170,47 @@ fn resolve_exo_static_bins_dir() -> Option<PathBuf> {
     None
 }
 
-fn encode_plain_utf8_bytes(text: &str) -> PlainBpeTokens {
-    let ids: Vec<u32> = text.bytes().map(|b| u32::from(b) + 1).collect();
-    PlainBpeTokens::try_new(ids).unwrap_or_else(|_| PlainBpeTokens::empty())
+/// Resolve `tokenizer.json` for `model` from a local file/checkpoint directory or HuggingFace Hub
+/// cache and load [`HfPlainBpeEncoder`], failing closed with [`GymError::TokenizerResolution`] if
+/// `tokenizer.json` cannot be found or parsed.
+pub fn resolve_plain_bpe_encoder_for_model(
+    model: &str,
+) -> Result<(Arc<dyn PlainBpeEncoder>, PathBuf), GymError> {
+    let tok_path = resolve_tokenizer_json_for_model(model)
+        .or_else(|| find_latest_hf_snapshot(model).map(|dir| dir.join("tokenizer.json")))
+        .filter(|p| p.is_file())
+        .ok_or_else(|| GymError::TokenizerResolution {
+            model: model.to_string(),
+            detail: "no tokenizer.json found in local path or HuggingFace Hub cache".to_string(),
+        })?;
+    let encoder =
+        HfPlainBpeEncoder::from_file(&tok_path).map_err(|err| GymError::TokenizerResolution {
+            model: model.to_string(),
+            detail: err.to_string(),
+        })?;
+    Ok((Arc::new(encoder), tok_path))
+}
+
+fn encode_plain_gym(
+    bpe_encoder: &dyn PlainBpeEncoder,
+    text: &str,
+) -> Result<PlainBpeTokens, GymError> {
+    bpe_encoder.encode_plain(text).map_err(|err| {
+        GymError::ExoHarness(portia_exo::HarnessInternalError::Tokenizer {
+            detail: err.to_string(),
+        })
+    })
+}
+
+fn encode_plain_runtime(
+    bpe_encoder: &dyn PlainBpeEncoder,
+    text: &str,
+) -> Result<PlainBpeTokens, RuntimeError> {
+    bpe_encoder.encode_plain(text).map_err(|err| {
+        RuntimeError::DomainEnv(Box::new(portia_exo::HarnessInternalError::Tokenizer {
+            detail: err.to_string(),
+        }))
+    })
 }
 
 /// Default per-turn Inkling `Exo` token budget (`16,384` thinking + `4,096` payload + `64` framing margin = `20,544`).
@@ -195,31 +237,32 @@ pub fn sanitize_task_instruction_wire_text(raw: &str) -> String {
 
 /// Construct the canonical initial [`ExoEpisodeState`] (`Byte0System` + `UserGoal` with
 /// `rewrite_prompt_git_to_jj` applied, anchored to `"pre_t0"` saved by Turn 0's `GenerateSpan`)
-/// and Byte-0 [`PrefillDemand`] for a `DeepSWE` task.
-#[must_use]
+/// and Byte-0 [`PrefillDemand`] for a `DeepSWE` task using `bpe_encoder`.
 pub fn build_initial_exo_episode_state(
     task: &DeepSweTaskSpec,
     effort: TmlReasoningEffort,
-) -> (ExoEpisodeState, PrefillDemand) {
+    bpe_encoder: &dyn PlainBpeEncoder,
+) -> Result<(ExoEpisodeState, PrefillDemand), GymError> {
     let jj_instruction = rewrite_prompt_git_to_jj(&task.instruction_markdown);
     let safe_instruction = sanitize_task_instruction_wire_text(&jj_instruction);
     let effort_wire = ExoEpisodeState::format_effort_system_wire(effort);
     let sys_wire = format!("{EXO_TOOL_DECLARE_XML}\n{DEFAULT_EXO_KERNEL_CARD}\n{effort_wire}");
     let sys_tokens = FramedWireTokens::frame_system_xml(
-        &encode_plain_utf8_bytes("tool_declare"),
-        &encode_plain_utf8_bytes(EXO_TOOL_DECLARE_XML),
+        &encode_plain_gym(bpe_encoder, "tool_declare")?,
+        &encode_plain_gym(bpe_encoder, EXO_TOOL_DECLARE_XML)?,
     )
-    .concat_framed(&FramedWireTokens::frame_role_text(
+    .concat_framed(&FramedWireTokens::frame_exo_role_obs(
         ExoRoleEnvelope::System,
-        &encode_plain_utf8_bytes(DEFAULT_EXO_KERNEL_CARD),
+        &encode_plain_gym(bpe_encoder, "exo_kernel")?,
+        &encode_plain_gym(bpe_encoder, DEFAULT_EXO_KERNEL_CARD)?,
     ))
     .concat_framed(&FramedWireTokens::frame_role_text(
         ExoRoleEnvelope::System,
-        &encode_plain_utf8_bytes(&ExoEpisodeState::effort_system_body(effort)),
+        &encode_plain_gym(bpe_encoder, &ExoEpisodeState::effort_system_body(effort))?,
     ));
     let goal_tokens = FramedWireTokens::frame_role_text(
         ExoRoleEnvelope::User,
-        &encode_plain_utf8_bytes(&safe_instruction),
+        &encode_plain_gym(bpe_encoder, &safe_instruction)?,
     );
 
     let context_tree = RoseTree {
@@ -265,7 +308,7 @@ pub fn build_initial_exo_episode_state(
         token_batches: Vec::new(),
         kv_disposition: KvPrefillDisposition::ResetSessionKv,
     };
-    (env_state, prefill)
+    Ok((env_state, prefill))
 }
 
 /// Count collapsible live [`ContextNode::TurnRecord`] nodes inside `tree` (excluding
@@ -416,20 +459,69 @@ fn placeholder_call_for_failed_decode(channel: ExoChannel, raw_payload: &str) ->
     }
 }
 
+/// Strictly grade a `t - 1` counterfactual sibling turn as `passed` ONLY when it executes a
+/// verification-bearing opcode (`Commit`, `Bash`, `Python`, `Rewind`, or `Respond` — NEVER a plain
+/// `Read`, `Rg`, `Edit`, or `Fold`) and transitions `pre_epistemic` to
+/// [`WorktreePosture::VerifiedDiff`] on a non-empty tracked diff (`Spec 02 §3.2`).
+#[must_use]
+pub fn is_verified_nonempty_diff_sibling_outcome(
+    pre_epistemic: &ExoEpistemicState,
+    call: Option<&ExoToolCall>,
+    outcome: Option<&ExoToolOutcome>,
+) -> bool {
+    let (Some(call_val), Some(out_val)) = (call, outcome) else {
+        return false;
+    };
+    if !matches!(
+        call_val,
+        ExoToolCall::Commit(_)
+            | ExoToolCall::Bash(_)
+            | ExoToolCall::Python(_)
+            | ExoToolCall::Rewind(_)
+            | ExoToolCall::Respond(_)
+    ) {
+        return false;
+    }
+    let ExoToolOutcome::Ok {
+        tracked_diff_nonempty_vs_base: true,
+        ..
+    } = out_val
+    else {
+        return false;
+    };
+    let eff_sealed = if matches!(call_val, ExoToolCall::Commit(_)) {
+        pre_epistemic
+            .sealed_checkpoints_available
+            .saturating_add(1)
+            .max(1)
+    } else {
+        pre_epistemic.sealed_checkpoints_available
+    };
+    let event = outcome_to_transition_event(
+        call_val,
+        out_val,
+        eff_sealed,
+        pre_epistemic.collapsible_turns,
+    );
+    advance(pre_epistemic.clone(), &event)
+        .is_ok_and(|next| next.posture == WorktreePosture::VerifiedDiff)
+}
+
 fn fallback_frame_completed_action(
     completed: &CompletedRelayTurn<InklingExoIsaProtocol>,
-) -> FramedWireTokens {
+    bpe_encoder: &dyn PlainBpeEncoder,
+) -> Result<FramedWireTokens, RuntimeError> {
     let ExoIsaTurnAction {
         channel,
         raw_payload,
         ..
     } = &completed.action;
-    FramedWireTokens::frame_exo_channel_invoke(
+    Ok(FramedWireTokens::frame_exo_channel_invoke(
         true,
         *channel,
-        &encode_plain_utf8_bytes(raw_payload),
+        &encode_plain_runtime(bpe_encoder, raw_payload)?,
     )
-    .seal_end_sampling()
+    .seal_end_sampling())
 }
 
 fn build_turn_record_node(
@@ -438,7 +530,8 @@ fn build_turn_record_node(
     demand: &ExecActionDemand<InklingExoIsaProtocol>,
     call: ExoToolCall,
     outcome: ExoToolOutcome,
-) -> TurnRecordNode {
+    bpe_encoder: &dyn PlainBpeEncoder,
+) -> Result<TurnRecordNode, RuntimeError> {
     let thinking_stripped = !demand.completed_turn.spans.iter().any(|s| {
         matches!(
             s.phase,
@@ -458,7 +551,7 @@ fn build_turn_record_node(
         .collect();
     let action_tokens = match FramedWireTokens::try_from_validated(raw_span_tokens) {
         Ok(valid) => valid,
-        Err(_) => fallback_frame_completed_action(&demand.completed_turn),
+        Err(_) => fallback_frame_completed_action(&demand.completed_turn, bpe_encoder)?,
     };
     let action_bank = demand
         .completed_turn
@@ -475,8 +568,8 @@ fn build_turn_record_node(
             ..
         } => {
             let normalized = portia_exo::normalize_exo_wire_body(rendered_wire_body);
-            let tool_bpe = encode_plain_utf8_bytes(channel.as_str());
-            let body_bpe = encode_plain_utf8_bytes(&normalized);
+            let tool_bpe = encode_plain_runtime(bpe_encoder, channel.as_str())?;
+            let body_bpe = encode_plain_runtime(bpe_encoder, &normalized)?;
             (
                 normalized,
                 FramedWireTokens::frame_named_tool_obs(&tool_bpe, &body_bpe),
@@ -484,12 +577,12 @@ fn build_turn_record_node(
         }
         ExoToolOutcome::ModelError { error, .. } => {
             let msg = portia_exo::normalize_exo_wire_body(&error.to_string());
-            let err_bpe = encode_plain_utf8_bytes(&msg);
+            let err_bpe = encode_plain_runtime(bpe_encoder, &msg)?;
             (msg, FramedWireTokens::frame_tool_error(&err_bpe))
         }
     };
 
-    TurnRecordNode {
+    Ok(TurnRecordNode {
         turn_id,
         pre_turn_snapshot,
         post_turn_snapshot: None,
@@ -503,13 +596,14 @@ fn build_turn_record_node(
         obs_wire_text,
         obs_tokens,
         obs_bank: CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs),
-    }
+    })
 }
 
 async fn rewind_context_tree_to_turn<P: GuestExecPort>(
     sandbox: &JjSandbox<P>,
     tree: &ContextTree,
     to_turn: TurnId,
+    bpe_encoder: &dyn PlainBpeEncoder,
 ) -> Result<ContextTree, RuntimeError> {
     let before_children = &tree.children;
     let mut after_children: Vec<RoseTree<ContextNode>> = Vec::with_capacity(before_children.len());
@@ -560,7 +654,7 @@ async fn rewind_context_tree_to_turn<P: GuestExecPort>(
                             && excerpt.lo == *lo
                             && excerpt.hi == *hi
                             && excerpt.numbered_text == *numbered_excerpt;
-                        let plain = encode_plain_utf8_bytes(&wire_text);
+                        let plain = encode_plain_runtime(bpe_encoder, &wire_text)?;
                         let tokens = FramedWireTokens::frame_role_text(ExoRoleEnvelope::Tool, &plain);
                         after_children.push(RoseTree {
                             label: ContextNode::PinnedFileExcerpt {
@@ -656,6 +750,7 @@ pub async fn execute_gym_turn_step<P: GuestExecPort>(
     sandbox: &mut JjSandbox<P>,
     mut state: ExoEpisodeState,
     demand: &ExecActionDemand<InklingExoIsaProtocol>,
+    bpe_encoder: &dyn PlainBpeEncoder,
 ) -> Result<(ExoEpisodeState, ExoToolOutcome), RuntimeError> {
     let ExoIsaTurnAction {
         channel,
@@ -678,7 +773,8 @@ pub async fn execute_gym_turn_step<P: GuestExecPort>(
                 demand,
                 placeholder_call_for_failed_decode(channel, &raw_payload),
                 out.clone(),
-            );
+                bpe_encoder,
+            )?;
             state.context_tree.children.push(RoseTree {
                 label: ContextNode::TurnRecord(Box::new(rec)),
                 children: Vec::new(),
@@ -692,8 +788,14 @@ pub async fn execute_gym_turn_step<P: GuestExecPort>(
                     channel: ExoChannel::Fold,
                     error: err,
                 };
-                let rec =
-                    build_turn_record_node(turn_id, pre_snap, demand, call_val.clone(), out.clone());
+                let rec = build_turn_record_node(
+                    turn_id,
+                    pre_snap,
+                    demand,
+                    call_val.clone(),
+                    out.clone(),
+                    bpe_encoder,
+                )?;
                 state.context_tree.children.push(RoseTree {
                     label: ContextNode::TurnRecord(Box::new(rec)),
                     children: Vec::new(),
@@ -772,7 +874,7 @@ pub async fn execute_gym_turn_step<P: GuestExecPort>(
                                 })
                             })
                     },
-                    |txt| Ok(encode_plain_utf8_bytes(txt)),
+                    |txt| bpe_encoder.encode_plain(txt),
                 );
                 let call_val = ExoToolCall::Fold(fold_req);
                 match eval_res {
@@ -788,7 +890,7 @@ pub async fn execute_gym_turn_step<P: GuestExecPort>(
                             });
                         if !has_post_goal_tokens {
                             let wire_text = "## Folded\ncontext compacted".to_string();
-                            let plain = encode_plain_utf8_bytes(&wire_text);
+                            let plain = encode_plain_runtime(bpe_encoder, &wire_text)?;
                             let tokens =
                                 FramedWireTokens::frame_role_text(ExoRoleEnvelope::Tool, &plain);
                             new_tree.children.push(RoseTree {
@@ -830,7 +932,8 @@ pub async fn execute_gym_turn_step<P: GuestExecPort>(
                             demand,
                             call_val.clone(),
                             out.clone(),
-                        );
+                            bpe_encoder,
+                        )?;
                         state.context_tree.children.push(RoseTree {
                             label: ContextNode::TurnRecord(Box::new(rec)),
                             children: Vec::new(),
@@ -851,10 +954,17 @@ pub async fn execute_gym_turn_step<P: GuestExecPort>(
                         sandbox,
                         &state.context_tree,
                         rewind_req.to_turn,
+                        bpe_encoder,
                     )
                     .await?;
-                    let rec =
-                        build_turn_record_node(turn_id, None, demand, call_val.clone(), ok_out.clone());
+                    let rec = build_turn_record_node(
+                        turn_id,
+                        None,
+                        demand,
+                        call_val.clone(),
+                        ok_out.clone(),
+                        bpe_encoder,
+                    )?;
                     state.context_tree.children.push(RoseTree {
                         label: ContextNode::TurnRecord(Box::new(rec)),
                         children: Vec::new(),
@@ -872,7 +982,8 @@ pub async fn execute_gym_turn_step<P: GuestExecPort>(
                         demand,
                         call_val.clone(),
                         out.clone(),
-                    );
+                        bpe_encoder,
+                    )?;
                     state.context_tree.children.push(RoseTree {
                         label: ContextNode::TurnRecord(Box::new(rec)),
                         children: Vec::new(),
@@ -897,8 +1008,14 @@ pub async fn execute_gym_turn_step<P: GuestExecPort>(
                     ),
                 },
             };
-            let rec =
-                build_turn_record_node(turn_id, pre_snap, demand, call_val.clone(), out.clone());
+            let rec = build_turn_record_node(
+                turn_id,
+                pre_snap,
+                demand,
+                call_val.clone(),
+                out.clone(),
+                bpe_encoder,
+            )?;
             state.context_tree.children.push(RoseTree {
                 label: ContextNode::TurnRecord(Box::new(rec)),
                 children: Vec::new(),
@@ -917,8 +1034,14 @@ pub async fn execute_gym_turn_step<P: GuestExecPort>(
                     error: err,
                 },
             };
-            let rec =
-                build_turn_record_node(turn_id, pre_snap, demand, tool_call.clone(), out.clone());
+            let rec = build_turn_record_node(
+                turn_id,
+                pre_snap,
+                demand,
+                tool_call.clone(),
+                out.clone(),
+                bpe_encoder,
+            )?;
             state.context_tree.children.push(RoseTree {
                 label: ContextNode::TurnRecord(Box::new(rec)),
                 children: Vec::new(),
@@ -956,6 +1079,7 @@ pub async fn run_actor_scheduler_gym_episode<P, W>(
     episode_id: &str,
     task: &DeepSweTaskSpec,
     cfg: &GymRunConfig,
+    bpe_encoder: Arc<dyn PlainBpeEncoder>,
     trace_deck: Option<&GymTraceDeck>,
 ) -> Result<(JjSandbox<P>, SchedulerRunReceipt), GymError>
 where
@@ -995,6 +1119,7 @@ where
         cfg.effort,
         sched_cfg,
         cfg.seed,
+        bpe_encoder,
     )
     .await?;
 
@@ -1029,10 +1154,13 @@ where
     Ok((scheduler.into_sandbox(), receipt))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_single_gym_task_async(
     worker: &mut StdioQwenWorkerClient,
     task: DeepSweTaskSpec,
     cfg: &GymRunConfig,
+    bpe_encoder: Arc<dyn PlainBpeEncoder>,
+    tokenizer_harness: Option<&TokenizerHarness>,
     bins_dir: Option<&Path>,
     artifacts_root: &Path,
     trace_deck: Option<&GymTraceDeck>,
@@ -1117,7 +1245,8 @@ async fn run_single_gym_task_async(
         .with_workdir(&task.workdir);
     }
 
-    let (fallback_env, _) = build_initial_exo_episode_state(&task, cfg.effort);
+    let (fallback_env, _) =
+        build_initial_exo_episode_state(&task, cfg.effort, bpe_encoder.as_ref())?;
     let timeout_dur = Duration::from_secs(task.agent_timeout_secs.max(1));
 
     let run_res = tokio::time::timeout(
@@ -1128,57 +1257,87 @@ async fn run_single_gym_task_async(
             &episode_id,
             &task,
             cfg,
+            Arc::clone(&bpe_encoder),
             trace_deck,
         ),
     )
     .await;
 
-    let (mut reclaimed_sb_opt, final_epistemic, final_tree, turn_records, turns_executed) =
-        match run_res {
-            Ok(Ok((sb, receipt))) => (
-                Some(sb),
-                receipt.final_root_epistemic,
-                receipt.final_root_context_tree,
-                receipt.turn_records,
-                receipt.total_turns_executed,
-            ),
-            Err(_) => (
-                None,
-                fallback_env.epistemic,
-                fallback_env.context_tree,
-                Vec::new(),
-                0,
-            ),
-            Ok(Err(fatal_err)) => {
-                let _ = finalizer.finalize_shielded().await;
-                return Err(fatal_err);
-            }
-        };
+    let (
+        mut reclaimed_sb_opt,
+        final_epistemic,
+        final_tree,
+        turn_records,
+        turns_executed,
+        last_turn_pre_state,
+        last_turn_tokens,
+    ) = match run_res {
+        Ok(Ok((sb, receipt))) => (
+            Some(sb),
+            receipt.final_root_epistemic,
+            receipt.final_root_context_tree,
+            receipt.turn_records,
+            receipt.total_turns_executed,
+            receipt.last_turn_pre_state,
+            receipt.last_turn_tokens,
+        ),
+        Err(_) => (
+            None,
+            fallback_env.epistemic,
+            fallback_env.context_tree,
+            Vec::new(),
+            0,
+            None,
+            Vec::new(),
+        ),
+        Ok(Err(fatal_err)) => {
+            let _ = finalizer.finalize_shielded().await;
+            return Err(fatal_err);
+        }
+    };
 
     let mut sibling_mining: Option<SiblingMiningReceipt> = None;
     if cfg.mine_siblings_k > 0 {
-        if let (Some(sb), Some(last_turn)) = (reclaimed_sb_opt.as_mut(), turn_records.last()) {
+        if let (Some(sb), Some(last_turn), Some(pre_state)) = (
+            reclaimed_sb_opt.as_mut(),
+            turn_records.last(),
+            last_turn_pre_state.as_ref(),
+        ) {
             if !last_turn.outcome_ok
                 || last_turn.posture_after != WorktreePosture::VerifiedDiff
             {
-                let probe_state = ExoEpisodeState::new(final_epistemic.clone(), final_tree.clone());
-                if let Ok(mined) = mine_visit41_siblings_at_turn(
+                let _ = sb.select_actor(&last_turn.actor_id);
+                let slot = ActorNodeId(last_turn.actor_id.clone()).default_kv_slot_id();
+                worker.select_kv_slot(slot.as_str());
+                let pre_snap_id = SnapshotId::new(format!("{slot}_pre_t{}", last_turn.turn_id.0));
+                let prefix_unchanged_tokens =
+                    flatten_token_tape(&pre_state.context_tree).total_tokens;
+                let pre_epistemic = pre_state.epistemic.clone();
+                let mined = mine_visit41_siblings_at_turn_with_options(
                     sb,
                     worker,
-                    &probe_state,
+                    pre_state,
                     last_turn.turn_id,
                     &last_turn.pre_turn_jj_op_id,
-                    &[],
+                    &pre_snap_id,
+                    prefix_unchanged_tokens,
+                    &last_turn_tokens,
                     cfg.mine_siblings_k,
                     cfg.seed,
-                    |_idx, _ch, _payload, outcome_opt, _ws_root| async move {
-                        Ok(outcome_opt.is_some_and(|out| out.command_succeeded()))
+                    &Visit41WhiteningSpec::default(),
+                    tokenizer_harness,
+                    move |_idx, _ch, call_opt, _payload, outcome_opt, _ws_root| {
+                        let verified = is_verified_nonempty_diff_sibling_outcome(
+                            &pre_epistemic,
+                            call_opt.as_ref(),
+                            outcome_opt.as_ref(),
+                        );
+                        async move { Ok(verified) }
                     },
                 )
-                .await
-                {
-                    sibling_mining = Some(mined);
-                }
+                .await?;
+                let _ = sb.select_actor(&ActorId::root());
+                sibling_mining = Some(mined);
             }
         }
     }
@@ -1273,6 +1432,8 @@ pub fn run_gym_command(cfg: &GymRunConfig) -> Result<GymSweepReport, GymError> {
 
     let manifest = load_gym_manifest_json(manifest_path)?;
     let tasks = manifest.select_tasks_with_vault_guard(&cfg.suite, cfg.unseal_blind_83)?;
+    let (bpe_encoder, tok_path) = resolve_plain_bpe_encoder_for_model(&cfg.model)?;
+    let tok_harness_arc = Arc::new(TokenizerHarness::from_hf_tokenizer_json(&tok_path).ok());
     let eff_jobs = cfg.jobs.max(1).min(tasks.len().max(1));
     let bins_dir = resolve_exo_static_bins_dir();
 
@@ -1324,6 +1485,8 @@ pub fn run_gym_command(cfg: &GymRunConfig) -> Result<GymSweepReport, GymError> {
         .await?;
 
         let cfg_work = Arc::clone(&cfg_arc);
+        let bpe_work = Arc::clone(&bpe_encoder);
+        let tok_work = Arc::clone(&tok_harness_arc);
         let bins_work = Arc::clone(&bins_arc);
         let art_work = Arc::clone(&artifacts_arc);
         let deck_work = Arc::clone(&trace_deck);
@@ -1331,6 +1494,8 @@ pub fn run_gym_command(cfg: &GymRunConfig) -> Result<GymSweepReport, GymError> {
         let (results, _returned_workers) =
             run_with_prewarmed_workers(workers, tasks, move |worker, _slot, task| {
                 let cfg_ref = Arc::clone(&cfg_work);
+                let bpe_ref = Arc::clone(&bpe_work);
+                let tok_ref = Arc::clone(&tok_work);
                 let bins_ref = Arc::clone(&bins_work);
                 let art_ref = Arc::clone(&art_work);
                 let deck_ref = Arc::clone(&deck_work);
@@ -1339,6 +1504,8 @@ pub fn run_gym_command(cfg: &GymRunConfig) -> Result<GymSweepReport, GymError> {
                         worker,
                         task,
                         &cfg_ref,
+                        bpe_ref,
+                        tok_ref.as_ref().as_ref(),
                         bins_ref.as_deref(),
                         &art_ref,
                         Some(deck_ref.as_ref()),

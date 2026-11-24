@@ -24,7 +24,7 @@ pub fn is_unpatched_base_cartridge_sentinel(cartridge: &Path) -> bool {
         .is_some_and(|s| s.trim().eq_ignore_ascii_case("none"))
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ModelIdentityError {
     #[error("MissingCartridge: {detail}")]
     MissingCartridge { model: String, detail: String },

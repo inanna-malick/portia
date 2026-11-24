@@ -4,8 +4,8 @@ use anyhow::Result;
 use clap::Parser;
 use portia_cli::cli_commands::{
     compile_garak_subcommand, compile_subcommand, export_safetensors_subcommand,
-    fingerprint_subcommand, inspect_subcommand, repl_subcommand, rpc_subcommand, run_subcommand,
-    session_subcommand, tui_subcommand, verify_schedule_subcommand,
+    fingerprint_subcommand, inkling_subcommand, inspect_subcommand, repl_subcommand,
+    rpc_subcommand, run_subcommand, session_subcommand, tui_subcommand, verify_schedule_subcommand,
 };
 use portia_cli::{batch_cmd, Cli, Commands};
 
@@ -114,5 +114,6 @@ fn main() -> Result<()> {
             allow_cartridge_model_mismatch,
         ),
         Commands::Session { socket, action } => session_subcommand(socket, action),
+        Commands::Inkling { action } => inkling_subcommand(action),
     }
 }

@@ -8,35 +8,42 @@
 //! - `mine_visit41_siblings_at_turn` (`t - 1` `Visit-41` QR-deflated sibling rollouts + exact
 //!   `k_div = first_diff(Pass, Fail)`).
 
+use portia_compiler::inkling::{EMPIRICAL_OUTLIER_COORDS, INKLING_HIDDEN_SIZE};
 use portia_core::coords::CapturedLayerState;
 use portia_core::exo::{
-    ExoChannel, TOK_CONTENT_THINKING, TOK_END_MESSAGE, TOK_MESSAGE_MODEL, TOK_MODEL_END_SAMPLING,
+    ExoChannel, ReplaySuffixSpan, SnapshotId, TOK_CONTENT_THINKING, TOK_END_MESSAGE,
+    TOK_MESSAGE_MODEL, TOK_MODEL_END_SAMPLING,
 };
 use portia_core::relay::protocol::{ExoIsaTurnOutput, ExoIsaTurnRequestSpec};
 use portia_core::relay::{BankResolutionPolicy, PenSpanRecord, RelayPhase};
 use portia_core::{CartridgeBank, KvPrefillDisposition, LotlNormalizedWireChunk, PenOwner};
 use portia_exo::sandbox::{exec_commit, InProcessGuestPort, JjSandbox};
 use portia_exo::{
-    CommitRequest, EditRequest, ExoEpisodeState, ExoEpistemicState, NonEmptyVec, RespondRequest,
-    SingleFileEdit, TurnId, WorkspaceLease, WorkspaceRelPath,
+    flatten_token_tape, BashRequest, BytePlusOneBpeEncoder, CommitRequest, EditRequest,
+    ExoEpisodeState, ExoEpistemicState, ExoToolCall, ExoToolOutcome, LineSpanSpec, NonEmptyVec,
+    ReadRequest, RespondRequest, SingleFileEdit, TurnId, WorkspaceLease, WorkspaceRelPath,
+    WorktreePosture,
 };
 use portia_lab::{
-    append_orthonormal_visit41_direction, bisect_jj_milestones, canonical_deepswe_113_vault,
-    compute_k_div_first_diff, extract_jj_milestones_from_turns, extract_repo_slug,
-    mine_visit41_siblings_at_turn, partition_tasks_leave_repo_out, rewrite_prompt_git_to_jj,
-    run_actor_scheduler_gym_episode, visit41_site_coord, DeepSweTaskManifest, DeepSweTaskSpec,
-    GymManifestError, GymRunConfig, GymSuiteFilter, GymTraceDeck, ALL_DEEPSWE_113_TASK_IDS,
+    append_orthonormal_visit41_direction, append_orthonormal_visit41_direction_whitened,
+    bisect_jj_milestones, canonical_deepswe_113_vault, compute_k_div_first_diff,
+    extract_jj_milestones_from_turns, extract_repo_slug, is_verified_nonempty_diff_sibling_outcome,
+    mine_visit41_siblings_at_turn, partition_tasks_leave_repo_out,
+    resolve_plain_bpe_encoder_for_model, rewrite_prompt_git_to_jj, run_actor_scheduler_gym_episode,
+    visit41_site_coord, DeepSweTaskManifest, DeepSweTaskSpec, GymError, GymManifestError,
+    GymRunConfig, GymSuiteFilter, GymTraceDeck, Visit41WhiteningSpec, ALL_DEEPSWE_113_TASK_IDS,
     CANARY_5_TASK_IDS, DEEPSWE_MANIFEST_SCHEMA_VERSION, EXO_JJ_WORKSPACE_GUIDANCE,
     LEAVE_REPO_OUT_FOLD_COUNT,
 };
 use portia_runtime::{
     CaptureRequest, ConsumeTokenOutcome, GeneratedSpanOutcome, PrefillOutcome,
-    Result as RuntimeResult, SampledTokenOutcome, WorkerTransport,
+    ReplayedSnapshotOutcome, Result as RuntimeResult, SampledTokenOutcome, WorkerTransport,
 };
 use proptest::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 use std::process::Command;
+use std::sync::Arc;
 
 fn init_local_git_repo(root: &Path, files: &[(&str, &str)]) {
     std::fs::create_dir_all(root).expect("mkdir");
@@ -70,6 +77,7 @@ struct GymMockWorker {
     prefills: Vec<String>,
     turns: VecDeque<(ExoChannel, String, String, Vec<f32>)>,
     observed_visit41_ranks: Vec<usize>,
+    replayed_snapshots: Vec<(SnapshotId, usize)>,
 }
 
 impl GymMockWorker {
@@ -257,6 +265,24 @@ impl WorkerTransport for GymMockWorker {
             spans,
             seq_len_after,
             captured_sites,
+        })
+    }
+
+    fn replay_from_snapshot(
+        &mut self,
+        snapshot_id: SnapshotId,
+        prefix_unchanged_tokens: usize,
+        suffix_spans: Vec<ReplaySuffixSpan>,
+        _save_post_replay_snapshot: Option<SnapshotId>,
+    ) -> RuntimeResult<ReplayedSnapshotOutcome> {
+        let suffix_len: usize = suffix_spans.iter().map(|s| s.token_ids.len()).sum();
+        self.replayed_snapshots
+            .push((snapshot_id.clone(), prefix_unchanged_tokens));
+        Ok(ReplayedSnapshotOutcome {
+            snapshot_id,
+            prefix_unchanged_tokens,
+            replayed_suffix_tokens: suffix_len,
+            seq_len_after: prefix_unchanged_tokens + suffix_len,
         })
     }
 }
@@ -451,12 +477,15 @@ async fn trace_deck_streams_sqlite_bisects_jj_in_log2_and_mines_visit41_k_div_si
         "ep-trace-001",
         &task,
         &cfg,
+        Arc::new(BytePlusOneBpeEncoder),
         Some(&deck),
     )
     .await
     .expect("run_actor_scheduler_gym_episode");
 
     assert_eq!(receipt.total_turns_executed, 3);
+    assert!(receipt.last_turn_pre_state.is_some());
+    assert!(!receipt.last_turn_tokens.is_empty());
     assert!(
         worker.prefills[0].contains(EXO_JJ_WORKSPACE_GUIDANCE)
             && !worker.prefills[0].contains("new branch from main"),
@@ -611,12 +640,17 @@ async fn trace_deck_streams_sqlite_bisects_jj_in_log2_and_mines_visit41_k_div_si
     );
     sib_worker.observed_visit41_ranks.clear();
 
+    let pre_snap = SnapshotId::new("root_pre_t0");
+    let prefix_tokens = flatten_token_tape(&state_t0.context_tree).total_tokens;
+
     let mining = mine_visit41_siblings_at_turn(
         &mut sandbox,
         &mut sib_worker,
         &state_t0,
         TurnId(0),
         &pre_op,
+        &pre_snap,
+        prefix_tokens,
         &baseline_fail_tokens,
         3,
         42,
@@ -630,6 +664,15 @@ async fn trace_deck_streams_sqlite_bisects_jj_in_log2_and_mines_visit41_k_div_si
     .expect("mine_visit41_siblings_at_turn");
 
     assert_eq!(sib_worker.observed_visit41_ranks, vec![0, 1, 2]);
+    assert_eq!(
+        sib_worker.replayed_snapshots,
+        vec![
+            (pre_snap.clone(), prefix_tokens),
+            (pre_snap.clone(), prefix_tokens),
+            (pre_snap.clone(), prefix_tokens),
+        ],
+        "worker.replay_from_snapshot MUST reset to exact t - 1 KV snapshot before every sibling!"
+    );
     assert_eq!(mining.basis_rank, 3);
     assert!(!mining.siblings[0].passed);
     assert!(mining.siblings[1].passed);
@@ -639,6 +682,159 @@ async fn trace_deck_streams_sqlite_bisects_jj_in_log2_and_mines_visit41_k_div_si
         compute_k_div_first_diff(&mining.siblings[1].turn_tokens, &baseline_fail_tokens);
     assert!(expected_k_div.is_some_and(|k| k > 10));
     assert_eq!(mining.best_k_div, expected_k_div);
+    let locus = mining
+        .best_unforced_locus
+        .as_ref()
+        .expect("passing sibling must record FirstUnforcedLocus");
+    assert_eq!(Some(locus.raw_divergence_index), expected_k_div);
+    assert_eq!(Some(locus.locus_index), expected_k_div);
+    assert_eq!(locus.pass_token_id, Some(u32::from(b'2') + 1));
+    assert_eq!(locus.fail_token_id, Some(u32::from(b'3') + 1));
+
+    // 4. Missing or empty Visit-41 capture MUST fail closed with `GymError::MissingVisit41Capture` (`0` fake hash shims!):
+    let mut missing_worker = GymMockWorker::default();
+    missing_worker.queue_turn(ExoChannel::Edit, shared_thinking, pass_payload, Vec::new());
+    let missing_err = mine_visit41_siblings_at_turn(
+        &mut sandbox,
+        &mut missing_worker,
+        &state_t0,
+        TurnId(0),
+        &pre_op,
+        &pre_snap,
+        prefix_tokens,
+        &baseline_fail_tokens,
+        1,
+        42,
+        |_idx, _ch, _payload, _outcome_opt, _ws_root| async move { Ok(true) },
+    )
+    .await
+    .expect_err("missing Visit-41 site capture must fail closed");
+    assert!(
+        matches!(missing_err, GymError::MissingVisit41Capture { .. }),
+        "expected MissingVisit41Capture, got {missing_err:?}"
+    );
+}
+
+#[test]
+fn visit41_whitening_zeros_empirical_outliers_clips_carrier_spikes_and_verifies_sibling_outcomes() {
+    // 1. Verify `EMPIRICAL_OUTLIER_COORDS` (`dim = 2304 > 2230`), `(mu_bg, precision_scale)`, and
+    //    `+32.4` RMS carrier spike clipping on `append_orthonormal_visit41_direction_whitened`!
+    let d = INKLING_HIDDEN_SIZE;
+    let mut mu_bg = vec![1.0f32; d];
+    let mut precision_scale = vec![0.5f32; d];
+    mu_bg[10] = -2.0;
+    precision_scale[10] = 2.0;
+
+    let mut raw = vec![1.5f32; d]; // centered = +0.5, scaled = +0.25 -> bulk_rms ~= 0.25
+    raw[10] = -1.5; // centered = +0.5, scaled = +1.0
+    for &outlier_idx in &EMPIRICAL_OUTLIER_COORDS {
+        raw[outlier_idx] = 500.0; // must be strictly zeroed!
+    }
+    raw[500] = 1.0 + (32.4 * 0.25 / 0.5); // +32.4 * bulk_rms spike on non-empirical coordinate!
+
+    let spec = Visit41WhiteningSpec::with_background_whitening(mu_bg, precision_scale);
+    let mut basis = Vec::new();
+    assert!(append_orthonormal_visit41_direction_whitened(
+        &mut basis, &raw, &spec
+    ));
+    let q0 = &basis[0];
+    assert_eq!(q0.len(), d);
+    for &outlier_idx in &EMPIRICAL_OUTLIER_COORDS {
+        assert_eq!(
+            q0[outlier_idx], 0.0,
+            "empirical outlier coord {outlier_idx} must be identically 0.0 in Visit-41 basis"
+        );
+    }
+    // Carrier spike at coord 500 was clipped to `6.0 * bulk_rms`, so `(q0[500])^2 < 0.05` (never dominating `Q_k`)!
+    assert!(
+        (q0[500] * q0[500]) < 0.05,
+        "clipped carrier coordinate must not dominate unit basis vector: q0[500]={}",
+        q0[500]
+    );
+
+    // 2. Verify `is_verified_nonempty_diff_sibling_outcome` strictly rejects `Read` / `Edit` / empty diff!
+    let dirty_pre = ExoEpistemicState {
+        turns_elapsed: 2,
+        posture: WorktreePosture::DirtyUnverified,
+        ..ExoEpistemicState::default()
+    };
+    let read_call = ExoToolCall::Read(ReadRequest {
+        spans: NonEmptyVec::singleton(LineSpanSpec {
+            path: WorkspaceRelPath::new("calc.py").expect("p"),
+            lo: None,
+            hi: None,
+        }),
+    });
+    let read_ok = ExoToolOutcome::Ok {
+        channel: ExoChannel::Read,
+        rendered_wire_body: "1: x".to_string(),
+        tracked_tree_mutated: false,
+        tracked_diff_nonempty_vs_base: true,
+        verification_passed: false,
+        touched_paths: Vec::new(),
+    };
+    assert!(
+        !is_verified_nonempty_diff_sibling_outcome(&dirty_pre, Some(&read_call), Some(&read_ok)),
+        "plain Read must NEVER pass sibling grading even on non-empty diff!"
+    );
+
+    let bash_call = ExoToolCall::Bash(BashRequest {
+        cmd: "pytest -q".to_string(),
+        timeout_ms: None,
+    });
+    let bash_empty_diff = ExoToolOutcome::Ok {
+        channel: ExoChannel::Bash,
+        rendered_wire_body: "exit_code=Some(0)\n1 passed".to_string(),
+        tracked_tree_mutated: false,
+        tracked_diff_nonempty_vs_base: false,
+        verification_passed: true,
+        touched_paths: Vec::new(),
+    };
+    assert!(
+        !is_verified_nonempty_diff_sibling_outcome(
+            &dirty_pre,
+            Some(&bash_call),
+            Some(&bash_empty_diff)
+        ),
+        "Bash check on empty diff must NOT pass sibling grading!"
+    );
+
+    let bash_verified = ExoToolOutcome::Ok {
+        channel: ExoChannel::Bash,
+        rendered_wire_body: "exit_code=Some(0)\n1 passed".to_string(),
+        tracked_tree_mutated: false,
+        tracked_diff_nonempty_vs_base: true,
+        verification_passed: true,
+        touched_paths: Vec::new(),
+    };
+    assert!(is_verified_nonempty_diff_sibling_outcome(
+        &dirty_pre,
+        Some(&bash_call),
+        Some(&bash_verified)
+    ));
+
+    let commit_call = ExoToolCall::Commit(CommitRequest {
+        message: "seal fix".to_string(),
+        verify_cmd: NonEmptyVec::singleton("pytest".to_string()),
+    });
+    let commit_verified = ExoToolOutcome::Ok {
+        channel: ExoChannel::Commit,
+        rendered_wire_body: "committed".to_string(),
+        tracked_tree_mutated: false,
+        tracked_diff_nonempty_vs_base: true,
+        verification_passed: true,
+        touched_paths: vec![WorkspaceRelPath::new("calc.py").expect("p")],
+    };
+    assert!(is_verified_nonempty_diff_sibling_outcome(
+        &dirty_pre,
+        Some(&commit_call),
+        Some(&commit_verified)
+    ));
+
+    // 3. `resolve_plain_bpe_encoder_for_model` fails closed on missing tokenizer.json!
+    let err = resolve_plain_bpe_encoder_for_model("/nonexistent/inkling-checkpoint-missing")
+        .expect_err("missing tokenizer.json must fail closed");
+    assert!(matches!(err, GymError::TokenizerResolution { .. }));
 }
 
 proptest! {

@@ -185,11 +185,13 @@ where
                 }
             }
             Err(err) => {
-                if let Some(run_err) = err.downcast_ref::<SessionRunError>() {
+                if let Some(run_err) = err.chain().find_map(|c| c.downcast_ref::<SessionRunError>())
+                {
                     termination_error = Some(run_err.clone());
                 }
                 let is_core_protocol_failure = matches!(
-                    err.downcast_ref::<portia_core::CoreProtocolError>(),
+                    err.chain()
+                        .find_map(|c| c.downcast_ref::<portia_core::CoreProtocolError>()),
                     Some(
                         portia_core::CoreProtocolError::InvalidModeLabel(_)
                             | portia_core::CoreProtocolError::SinglePenViolation { .. }
@@ -198,7 +200,8 @@ where
                     )
                 );
                 let is_sql_grammar_failure = matches!(
-                    err.downcast_ref::<portia_sql::engine::EngineError>(),
+                    err.chain()
+                        .find_map(|c| c.downcast_ref::<portia_sql::engine::EngineError>()),
                     Some(portia_sql::engine::EngineError::GrammarTrieValidationError { .. })
                 );
                 let is_domain_failure = termination_error.is_some()

@@ -30,7 +30,7 @@ async fn run_tier2_docker_exec_salvage(
     container_id: &str,
     workdir: &str,
     base_git_rev: &str,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, GymFinalizerError> {
     let script = r#"
 set -eu
 BASE_REV="$1"
@@ -62,22 +62,33 @@ fi
 
     let out = match tokio::time::timeout(TIER2_SALVAGE_TIMEOUT, fut).await {
         Ok(Ok(o)) => o,
-        Ok(Err(err)) => return Err(format!("failed spawning `docker exec` salvage: {err}")),
+        Ok(Err(err)) => {
+            return Err(GymFinalizerError::PatchExportFailed {
+                container_id: container_id.to_string(),
+                detail: format!("failed spawning `docker exec` salvage: {err}"),
+            });
+        }
         Err(_) => {
-            return Err(format!(
-                "`docker exec` salvage timed out after {}s",
-                TIER2_SALVAGE_TIMEOUT.as_secs()
-            ));
+            return Err(GymFinalizerError::PatchExportFailed {
+                container_id: container_id.to_string(),
+                detail: format!(
+                    "`docker exec` salvage timed out after {}s",
+                    TIER2_SALVAGE_TIMEOUT.as_secs()
+                ),
+            });
         }
     };
 
     if !out.status.success() {
         let stderr_txt = String::from_utf8_lossy(&out.stderr);
-        return Err(format!(
-            "`docker exec` salvage exited with {:?}: {}",
-            out.status.code(),
-            stderr_txt.trim()
-        ));
+        return Err(GymFinalizerError::PatchExportFailed {
+            container_id: container_id.to_string(),
+            detail: format!(
+                "`docker exec` salvage exited with {:?}: {}",
+                out.status.code(),
+                stderr_txt.trim()
+            ),
+        });
     }
     Ok(out.stdout)
 }
@@ -123,14 +134,22 @@ async fn remove_container_strict(container_id: &str) -> Result<(), GymFinalizerE
     Ok(())
 }
 
-fn write_patch_atomic(patch_path: &Path, content: &[u8]) -> Result<(), String> {
+fn write_patch_atomic(
+    container_id: &str,
+    patch_path: &Path,
+    content: &[u8],
+) -> Result<(), GymFinalizerError> {
     let parent = patch_path.parent().unwrap_or_else(|| Path::new("."));
     if !parent.as_os_str().is_empty() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("create_dir_all({}): {e}", parent.display()))?;
+        std::fs::create_dir_all(parent).map_err(|e| GymFinalizerError::PatchExportFailed {
+            container_id: container_id.to_string(),
+            detail: format!("create_dir_all({}): {e}", parent.display()),
+        })?;
     }
-    std::fs::write(patch_path, content)
-        .map_err(|e| format!("write({}): {e}", patch_path.display()))
+    std::fs::write(patch_path, content).map_err(|e| GymFinalizerError::PatchExportFailed {
+        container_id: container_id.to_string(),
+        detail: format!("write({}): {e}", patch_path.display()),
+    })
 }
 
 /// Episode container lifecycle & timeout-proof `model.patch` finalizer (`ADR-04`).
@@ -259,25 +278,22 @@ impl GymEpisodeFinalizer {
                     Err(tier2_err) => {
                         // Always remove the container before returning the export error (`0` `docker rmi`).
                         let _ = remove_container_strict(&container_id).await;
-                        let detail = match tier1_err {
-                            Some(t1) => format!("tier1={t1}; tier2={tier2_err}"),
+                        return Err(match tier1_err {
+                            Some(t1) => GymFinalizerError::PatchExportFailed {
+                                container_id,
+                                detail: format!("tier1={t1}; tier2={tier2_err}"),
+                            },
                             None => tier2_err,
-                        };
-                        return Err(GymFinalizerError::PatchExportFailed {
-                            container_id,
-                            detail,
                         });
                     }
                 }
             }
 
             let patch_bytes = exported_patch.unwrap_or_default();
-            if let Err(write_err) = write_patch_atomic(&patch_output_path, &patch_bytes) {
+            if let Err(write_err) = write_patch_atomic(&container_id, &patch_output_path, &patch_bytes)
+            {
                 let _ = remove_container_strict(&container_id).await;
-                return Err(GymFinalizerError::PatchExportFailed {
-                    container_id,
-                    detail: write_err,
-                });
+                return Err(write_err);
             }
 
             remove_container_strict(&container_id).await?;

@@ -1,6 +1,7 @@
 //! Top-level CLI argument AST (`Cli`, `Commands`, `WorkerRuntimeArgs`) and subcommand modules.
 
 pub mod compile_cmds;
+pub mod inkling_cmd;
 pub mod interactive;
 pub mod run_cmd;
 pub mod session_cmd;
@@ -12,6 +13,11 @@ use std::path::PathBuf;
 pub use compile_cmds::{
     compile_garak_subcommand, compile_subcommand, export_safetensors_subcommand,
     fingerprint_subcommand, parse_fingerprint_dtype, rpc_subcommand, verify_schedule_subcommand,
+};
+pub use inkling_cmd::{
+    canonical_exo_isa_rewrite_specs, inkling_subcommand, run_inkling_patch_alcoves,
+    InklingAlcoveCliSpec, InklingFullStackManifestSpec, InklingLayerRouterSpec,
+    InklingManifestObligationSpec, InklingSubcommand,
 };
 pub use interactive::{
     parse_repl_command, read_interactive_ask_reply_from_reader,
@@ -239,5 +245,11 @@ pub enum Commands {
         socket: Option<PathBuf>,
         #[command(subcommand)]
         action: SessionSubcommand,
+    },
+    /// Compile two-tier `Inkling-2-Mini` `Exo` manifests, verify the `15`-token ISA, rewrite special-token `tokenizer.json`, or furnish native MoE alcoves in-place.
+    #[command(name = "inkling")]
+    Inkling {
+        #[command(subcommand)]
+        action: InklingSubcommand,
     },
 }

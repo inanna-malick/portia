@@ -63,6 +63,15 @@ pub enum GymError {
     ExoScheduler(#[from] portia_exo::SchedulerError),
     #[error(transparent)]
     Runtime(#[from] portia_runtime::RuntimeError),
+    #[error("missing or unreadable tokenizer.json for model {model:?}: {detail}")]
+    TokenizerResolution { model: String, detail: String },
+    #[error("Visit-41 capture ({site}) missing, empty, or non-finite at turn {turn_id} sibling {sibling_index}: {detail}")]
+    MissingVisit41Capture {
+        turn_id: portia_exo::TurnId,
+        sibling_index: usize,
+        site: portia_core::coords::LoopSiteCoord,
+        detail: String,
+    },
     #[error("SQLite trace deck error: {0}")]
     Sqlite(#[from] sqlx::Error),
     #[error("gym I/O error: {0}")]

@@ -723,15 +723,15 @@ proptest! {
 
         // Verify `build_option_c_spans` across HarnessPen `[200_010, 200_006]` detach & HUD prefill!
         let hud_pair = use_text_channel.then_some(("[kv=512 turns=t0]\n", &[301u32, 302u32][..]));
-        let plan_input = use_gear_shift.then(|| {
+        let plan_input = use_gear_shift.then_some(
             portia_core::relay::protocol::inkling_exo_isa::OptionCPlanSpanInput {
                 plan_bank: CartridgeBank::ExoPlan(selected_channel),
                 header_text: "\n\n## Plan\n",
                 header_tokens: &[201u32, 202u32],
                 body_text: "execute targeted check",
                 body_tokens: plan_tokens.as_slice(),
-            }
-        });
+            },
+        );
         let built_spans = InklingExoIsaProtocol::build_option_c_spans(
             CartridgeBank::ExoRole(ExoRoleStance::Implementer),
             CartridgeBank::OrientTrunk,

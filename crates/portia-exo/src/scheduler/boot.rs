@@ -1,6 +1,7 @@
 //! Dual `ForkBootMode` (`DoorwayFresh` `< 450`-token Charter ⊥ `CachedClone` + Turn-1 `BOOT_TRIM`
 //! `SpliceKvSlot`), Byte-0 root initialization, and disjoint sibling `OwnedPathSet` validation.
 
+use super::bpe_encoder::PlainBpeEncoder;
 use super::{ActorNodeId, SchedulerError};
 use crate::automaton::{
     ExoActorRole, ExoEpisodeState, ExoEpistemicState, SessionAccessMode, WorktreePosture,
@@ -29,11 +30,15 @@ pub const EXO_DOORWAY_CHARTER_MAX_TOKENS: usize = 450;
 /// Approximate character cap corresponding to `< 450` BPE tokens (`~3.4` chars/token with margin).
 const DOORWAY_CHARTER_MAX_CHARS: usize = 1_480;
 
-/// Encode UTF-8 bytes deterministically into `PlainBpeTokens` (`1..=256 < INKLING_NATURAL_VOCAB_LIMIT`).
-#[must_use]
-pub fn encode_plain_utf8_bytes(text: &str) -> PlainBpeTokens {
-    let ids: Vec<u32> = text.bytes().map(|b| u32::from(b) + 1).collect();
-    PlainBpeTokens::try_new(ids).unwrap_or_else(|_| PlainBpeTokens::empty())
+pub(crate) fn encode_plain_internal(
+    bpe_encoder: &dyn PlainBpeEncoder,
+    text: &str,
+) -> Result<PlainBpeTokens, HarnessInternalError> {
+    bpe_encoder
+        .encode_plain(text)
+        .map_err(|err| HarnessInternalError::Tokenizer {
+            detail: err.to_string(),
+        })
 }
 
 /// Count live collapsible [`ContextNode::TurnRecord`] nodes inside `tree`.
@@ -239,25 +244,27 @@ pub fn boot_root_actor_slot<W: WorkerTransport + ?Sized>(
     effort: TmlReasoningEffort,
     role_stance: ExoRoleStance,
     access_mode: SessionAccessMode,
+    bpe_encoder: &dyn PlainBpeEncoder,
 ) -> Result<ExoEpisodeState, SchedulerError> {
     let safe_goal = normalize_exo_wire_body(goal_markdown);
     let effort_wire = ExoEpisodeState::format_effort_system_wire(effort);
     let sys_wire = format!("{EXO_TOOL_DECLARE_XML}\n{DEFAULT_EXO_KERNEL_CARD}\n{effort_wire}");
     let sys_tokens = FramedWireTokens::frame_system_xml(
-        &encode_plain_utf8_bytes("tool_declare"),
-        &encode_plain_utf8_bytes(EXO_TOOL_DECLARE_XML),
+        &encode_plain_internal(bpe_encoder, "tool_declare")?,
+        &encode_plain_internal(bpe_encoder, EXO_TOOL_DECLARE_XML)?,
     )
-    .concat_framed(&FramedWireTokens::frame_role_text(
+    .concat_framed(&FramedWireTokens::frame_exo_role_obs(
         ExoRoleEnvelope::System,
-        &encode_plain_utf8_bytes(DEFAULT_EXO_KERNEL_CARD),
+        &encode_plain_internal(bpe_encoder, "exo_kernel")?,
+        &encode_plain_internal(bpe_encoder, DEFAULT_EXO_KERNEL_CARD)?,
     ))
     .concat_framed(&FramedWireTokens::frame_role_text(
         ExoRoleEnvelope::System,
-        &encode_plain_utf8_bytes(&ExoEpisodeState::effort_system_body(effort)),
+        &encode_plain_internal(bpe_encoder, &ExoEpisodeState::effort_system_body(effort))?,
     ));
     let goal_tokens = FramedWireTokens::frame_role_text(
         ExoRoleEnvelope::User,
-        &encode_plain_utf8_bytes(&safe_goal),
+        &encode_plain_internal(bpe_encoder, &safe_goal)?,
     );
 
     let context_tree = RoseTree {
@@ -319,26 +326,28 @@ pub fn boot_doorway_fresh_child<W: WorkerTransport + ?Sized>(
     role_stance: ExoRoleStance,
     access_mode: SessionAccessMode,
     initial_posture: WorktreePosture,
+    bpe_encoder: &dyn PlainBpeEncoder,
 ) -> Result<ExoEpisodeState, SchedulerError> {
     let effort = TmlReasoningEffort::XHigh099;
     let effort_wire = ExoEpisodeState::format_effort_system_wire(effort);
     let sys_wire = format!("{EXO_TOOL_DECLARE_XML}\n{DEFAULT_EXO_KERNEL_CARD}\n{effort_wire}");
     let sys_tokens = FramedWireTokens::frame_system_xml(
-        &encode_plain_utf8_bytes("tool_declare"),
-        &encode_plain_utf8_bytes(EXO_TOOL_DECLARE_XML),
+        &encode_plain_internal(bpe_encoder, "tool_declare")?,
+        &encode_plain_internal(bpe_encoder, EXO_TOOL_DECLARE_XML)?,
     )
-    .concat_framed(&FramedWireTokens::frame_role_text(
+    .concat_framed(&FramedWireTokens::frame_exo_role_obs(
         ExoRoleEnvelope::System,
-        &encode_plain_utf8_bytes(DEFAULT_EXO_KERNEL_CARD),
+        &encode_plain_internal(bpe_encoder, "exo_kernel")?,
+        &encode_plain_internal(bpe_encoder, DEFAULT_EXO_KERNEL_CARD)?,
     ))
     .concat_framed(&FramedWireTokens::frame_role_text(
         ExoRoleEnvelope::System,
-        &encode_plain_utf8_bytes(&ExoEpisodeState::effort_system_body(effort)),
+        &encode_plain_internal(bpe_encoder, &ExoEpisodeState::effort_system_body(effort))?,
     ));
 
     let charter_tokens = FramedWireTokens::frame_role_text(
         ExoRoleEnvelope::Parent,
-        &encode_plain_utf8_bytes(&charter.wire_body),
+        &encode_plain_internal(bpe_encoder, &charter.wire_body)?,
     );
     let context_tree = RoseTree {
         label: ContextNode::RootSession,
@@ -483,6 +492,7 @@ pub async fn boot_cached_clone_child<W, P>(
     role_stance: ExoRoleStance,
     access_mode: SessionAccessMode,
     initial_posture: WorktreePosture,
+    bpe_encoder: &dyn PlainBpeEncoder,
 ) -> Result<(ExoEpisodeState, Option<SplicedKvSlotOutcome>), SchedulerError>
 where
     W: WorkerTransport + ?Sized,
@@ -493,7 +503,7 @@ where
 
     let charter_tokens = FramedWireTokens::frame_role_text(
         ExoRoleEnvelope::Parent,
-        &encode_plain_utf8_bytes(&charter.wire_body),
+        &encode_plain_internal(bpe_encoder, &charter.wire_body)?,
     );
     let mut cloned_tree = parent_tree.clone();
     cloned_tree.children.push(RoseTree {
@@ -539,7 +549,7 @@ where
                         })
                     })
             },
-            |txt| Ok(encode_plain_utf8_bytes(txt)),
+            |txt| bpe_encoder.encode_plain(txt),
         )
         .map_err(|err| HarnessInternalError::InvalidStateTransition {
             detail: format!("failed evaluating boot_trim_script for `{child_id}`: {err}"),

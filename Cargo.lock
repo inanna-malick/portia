@@ -2349,6 +2349,8 @@ dependencies = [
  "portia-tui",
  "proptest",
  "rustyline",
+ "safetensors",
+ "safetensors-surgeon",
  "serde",
  "serde_json",
  "sqlx",
@@ -2410,6 +2412,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "thiserror 2.0.21",
+ "tokenizers",
  "tokio",
  "tokio-util",
 ]

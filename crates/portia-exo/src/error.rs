@@ -59,6 +59,8 @@ pub enum ModelVisibleToolError {
     UnknownRewindTarget { target: String },
     #[error("command timed out after {timeout_ms} ms")]
     CommandTimedOut { timeout_ms: u64 },
+    #[error("plain BPE encoding failure: {detail}")]
+    PlainBpeEncoding { detail: String },
 }
 
 /// Fail-closed harness, schema-lowering, guest-wire, or `jj` repository error aborting the episode.
@@ -72,6 +74,8 @@ pub enum HarnessInternalError {
     RelPath(#[from] RelPathError),
     #[error("schema or Held-Karp Lark lowering failure: {detail}")]
     SchemaLowering { detail: String },
+    #[error("tokenizer initialization or plain-BPE encoding failure: {detail}")]
+    Tokenizer { detail: String },
     #[error("invalid epistemic state transition: {detail}")]
     InvalidStateTransition { detail: String },
     #[error("guest frame error: {detail}")]

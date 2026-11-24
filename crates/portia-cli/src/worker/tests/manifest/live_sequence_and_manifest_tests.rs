@@ -177,7 +177,7 @@ with open(log_path, "w", encoding="utf-8") as log_f:
         let span = spans.iter().find(|s| s["token_ids"][0] == token).unwrap();
         &span["requested_bank"]
     };
-    assert_eq!(requested_for(522), &serde_json::json!({"ModePayload": "Probe"}));
+    assert_eq!(requested_for(522), &serde_json::json!("ModePayload:Probe"));
     assert_eq!(requested_for(998), "Base");
     assert_eq!(turn["observation_span"]["requested_bank"], "Base");
 
