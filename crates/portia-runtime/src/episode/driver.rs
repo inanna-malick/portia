@@ -909,6 +909,9 @@ mod tests {
             save_post_turn_snapshot: None,
             capture_sites: Vec::new(),
             capture_residual: false,
+            clause_token_spans: Vec::new(),
+            capture_anchor_kinds: Vec::new(),
+            states_safetensors_out: None,
         };
 
         let mk_span = |idx: usize,
