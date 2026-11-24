@@ -1,11 +1,16 @@
-//! `portia-lab` CLI command definition and execution (single unified `nursery` subcommand).
+//! `portia-lab` CLI command definition and execution (`nursery`, `gym`, and `trace`).
 
 mod runner;
 #[cfg(test)]
 mod tests;
+pub mod trace_cli;
 
 pub use self::runner::{
     CombinedNurseryAllReport, RustAstLiveSweepSummary, RustAstSweepRunConfig,
+};
+pub use self::trace_cli::{
+    render_trace_subcommand, TraceCliError, TraceDataSources, TraceSubcommand,
+    MAX_TRACE_CLI_TOKENS,
 };
 use self::runner::run_rust_ast_nursery_sweep_value;
 use crate::nursery_cmd::{
@@ -211,6 +216,11 @@ pub enum LabCommands {
         /// Base deterministic RNG seed for `ActorScheduler` and vault splits.
         #[arg(long, default_value_t = crate::gym_cmd::DEFAULT_VAULT_SPLIT_SEED)]
         seed: u64,
+    },
+    /// Explore `Parquet` (`anchors.parquet`, `expert_fires.parquet`, `attn_spans.parquet`), `trace.sqlite`, or `turns_stream.jsonl` run bundles in `<= 200` tokens (`D1`).
+    Trace {
+        #[command(subcommand)]
+        action: TraceSubcommand,
     },
 }
 
@@ -733,6 +743,10 @@ pub fn execute_lab_command(command: LabCommands) -> Result<()> {
                 std::fs::write(path, &json_txt)?;
             }
             println!("{json_txt}");
+        }
+        LabCommands::Trace { action } => {
+            let rendered = render_trace_subcommand(&action)?;
+            print!("{rendered}");
         }
     }
     Ok(())

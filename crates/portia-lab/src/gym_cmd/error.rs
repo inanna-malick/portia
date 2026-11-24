@@ -34,6 +34,8 @@ pub enum GymFinalizerError {
         container_id: String,
         detail: String,
     },
+    #[error("jj replay archive error at {path}: {detail}")]
+    ReplayArchiveFailed { path: String, detail: String },
 }
 
 #[derive(Debug, Error)]

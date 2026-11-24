@@ -94,6 +94,8 @@ pub enum HarnessInternalError {
         op: std::borrow::Cow<'static, str>,
         detail: String,
     },
+    #[error(".safetensors sidecar error at {path}: {detail}")]
+    SafetensorsSidecar { path: String, detail: String },
     #[error("JSON serialization failure: {0}")]
     Json(#[from] serde_json::Error),
 }

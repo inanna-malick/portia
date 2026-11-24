@@ -33,20 +33,139 @@ use crate::types::{
 };
 use portia_core::exo::{
     ExoChannel, ExoForkKind, ExoRoleEnvelope, FramedWireTokens, KvSlotId, SnapshotId,
-    TmlReasoningEffort,
+    TmlReasoningEffort, Visit41DeflationWireSpec, DEFAULT_MAX_RUT_LAG,
 };
 use portia_core::hylo::RoseTree;
-use portia_core::relay::protocol::{ExoIsaTurnAction, InklingExoIsaProtocol};
+use portia_core::relay::protocol::{
+    ExoIsaTurnAction, ExoIsaTurnOutput, ExoIsaTurnRequestSpec, InklingExoIsaProtocol,
+};
 use portia_core::relay::{CompletedRelayTurn, PenSpanRecord, RelayPhase};
 use portia_core::{
     CartridgeBank, CoalgebraDomainEnv, EpisodeObservation, ExoRoleStance, KvPrefillDisposition,
     LotlNormalizedWireChunk, PenOwner, PrefillSegmentKind,
 };
 use portia_runtime::{CaptureRequest, SplicedKvSlotOutcome, WorkerTransport};
+use safetensors::tensor::{Dtype, TensorView};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+/// Content-address `basis_rows` (`[k, D]` `f32` matrix) by SHA-256 (`spec_sha16` = first 16 hex
+/// chars) and write tensor `"basis"` (`Dtype::F32`, shape `[k, D]`) idempotently to
+/// `<vault_dir>/deflation_specs/<spec_sha16>.safetensors` (`D1`).
+pub fn persist_deflation_basis_safetensors(
+    vault_dir: &Path,
+    basis_rows: &[Vec<f32>],
+) -> Result<(String, PathBuf), HarnessInternalError> {
+    let k = basis_rows.len();
+    let d = basis_rows.first().map_or(0, Vec::len);
+    if k == 0 || d == 0 {
+        return Err(HarnessInternalError::SafetensorsSidecar {
+            path: vault_dir.display().to_string(),
+            detail: format!("cannot persist empty deflation basis of shape [{k}, {d}]"),
+        });
+    }
+
+    let total_elems = k
+        .checked_mul(d)
+        .ok_or_else(|| HarnessInternalError::SafetensorsSidecar {
+            path: vault_dir.display().to_string(),
+            detail: format!("deflation basis shape [{k}, {d}] overflows usize"),
+        })?;
+    let total_bytes =
+        total_elems
+            .checked_mul(4)
+            .ok_or_else(|| HarnessInternalError::SafetensorsSidecar {
+                path: vault_dir.display().to_string(),
+                detail: format!("deflation basis byte length overflows for [{k}, {d}]"),
+            })?;
+
+    let mut raw_bytes = Vec::with_capacity(total_bytes);
+    let mut hasher = Sha256::new();
+    hasher.update(b"exo-visit41-basis-f32-v1\0");
+    hasher.update((k as u64).to_le_bytes());
+    hasher.update((d as u64).to_le_bytes());
+
+    for (r_idx, row) in basis_rows.iter().enumerate() {
+        if row.len() != d {
+            return Err(HarnessInternalError::SafetensorsSidecar {
+                path: vault_dir.display().to_string(),
+                detail: format!(
+                    "ragged deflation basis row {r_idx}: expected dim {d}, got {}",
+                    row.len()
+                ),
+            });
+        }
+        for (c_idx, &val) in row.iter().enumerate() {
+            if !val.is_finite() {
+                return Err(HarnessInternalError::SafetensorsSidecar {
+                    path: vault_dir.display().to_string(),
+                    detail: format!("non-finite deflation basis element at ({r_idx}, {c_idx})"),
+                });
+            }
+            let canon = if val == 0.0 { 0.0_f32 } else { val };
+            raw_bytes.extend_from_slice(&canon.to_le_bytes());
+        }
+    }
+    hasher.update(&raw_bytes);
+    let digest_hex = hex::encode(hasher.finalize());
+    let spec_sha16 = digest_hex[..16].to_string();
+
+    let specs_dir = vault_dir.join("deflation_specs");
+    let target_path = specs_dir.join(format!("{spec_sha16}.safetensors"));
+    if target_path.is_file()
+        && std::fs::metadata(&target_path).is_ok_and(|meta| meta.len() > 0)
+    {
+        return Ok((spec_sha16, target_path));
+    }
+
+    std::fs::create_dir_all(&specs_dir)?;
+    let view = TensorView::new(Dtype::F32, vec![k, d], &raw_bytes).map_err(|err| {
+        HarnessInternalError::SafetensorsSidecar {
+            path: target_path.display().to_string(),
+            detail: format!("invalid TensorView [k={k}, d={d}]: {err}"),
+        }
+    })?;
+    let serialized = safetensors::serialize([("basis", view)], None).map_err(|err| {
+        HarnessInternalError::SafetensorsSidecar {
+            path: target_path.display().to_string(),
+            detail: format!("safetensors serialize failed: {err}"),
+        }
+    })?;
+
+    let tmp_path = specs_dir.join(format!(
+        ".{spec_sha16}.{}.{:?}.tmp",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    std::fs::write(&tmp_path, &serialized)?;
+    if let Err(rename_err) = std::fs::rename(&tmp_path, &target_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        if !target_path.is_file() {
+            return Err(HarnessInternalError::GuestIo(rename_err));
+        }
+    }
+    Ok((spec_sha16, target_path))
+}
+
+/// Persist `basis_rows` to `<vault_dir>/deflation_specs/<spec_sha16>.safetensors` and construct a
+/// zero-float-ferry [`Visit41DeflationWireSpec`] (`prior_whitened_vectors: Vec::new()`, `D1`).
+pub fn build_deflation_wire_spec_safetensors(
+    vault_dir: &Path,
+    basis_rows: &[Vec<f32>],
+) -> Result<Visit41DeflationWireSpec, HarnessInternalError> {
+    let (spec_sha16, safetensors_path) = persist_deflation_basis_safetensors(vault_dir, basis_rows)?;
+    Ok(Visit41DeflationWireSpec {
+        gamma: 1.0,
+        prior_whitened_vectors: Vec::new(),
+        rut_cosine_threshold: Some(0.98),
+        spec_sha16: Some(spec_sha16),
+        safetensors_path: Some(safetensors_path),
+        max_rut_lag: DEFAULT_MAX_RUT_LAG,
+    })
+}
 
 /// Token-indexed `[token_lo, token_hi)` phase/bank span emitted inside [`ActorTurnStreamRecord`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,11 +180,13 @@ pub struct PenSpanWindow {
 }
 
 /// Streaming per-turn telemetry record emitted by [`ActorScheduler`] into `turns_stream.jsonl` and
-/// SQLite (`exo_turns`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// SQLite (`exo_turns`) with zero `2,304`-float vectors (`D1`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ActorTurnStreamRecord {
     pub global_step: u32,
     pub actor_id: ActorId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_actor_id: Option<ActorId>,
     pub turn_id: TurnId,
     pub role_stance: ExoRoleStance,
     pub channel: ExoChannel,
@@ -76,6 +197,14 @@ pub struct ActorTurnStreamRecord {
     pub rng_seed: u64,
     pub posture_after: WorktreePosture,
     pub outcome_ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deflation_spec_sha16: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visit41_anchor_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v41_whitened_max_lag4_cos: Option<f32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub l23_clause_attn_mass: Vec<f32>,
 }
 
 /// Lifecycle state of an actor node inside [`ActorScheduler`].
@@ -566,11 +695,26 @@ pub struct ActorScheduler<P: GuestExecPort> {
     turn_records: Vec<ActorTurnStreamRecord>,
     total_turns_executed: u32,
     capture_request: CaptureRequest,
+    deflation_vault_dir: Option<PathBuf>,
     last_turn_pre_state: Option<ExoEpisodeState>,
     last_turn_tokens: Vec<u32>,
 }
 
 type ActorRuntimeNode = ActorNodeState;
+
+struct PreparedActorTurn {
+    actor_id: ActorNodeId,
+    parent_actor_id: Option<ActorId>,
+    kv_slot: KvSlotId,
+    turn_idx_u32: u32,
+    role_stance: ExoRoleStance,
+    pre_turn_episode_state: ExoEpisodeState,
+    pre_digest_op_id: String,
+    pre_digest_commit_id: String,
+    pre_snap: Option<SnapshotId>,
+    post_snap: Option<SnapshotId>,
+    turn_spec: ExoIsaTurnRequestSpec,
+}
 
 impl<P: GuestExecPort> ActorScheduler<P> {
     /// Boot the root actor on `worker` + `sandbox` and construct an [`ActorScheduler`].
@@ -643,6 +787,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
             turn_records: Vec::new(),
             total_turns_executed: 0,
             capture_request: CaptureRequest::none(),
+            deflation_vault_dir: None,
             last_turn_pre_state: None,
             last_turn_tokens: Vec::new(),
         })
@@ -651,6 +796,14 @@ impl<P: GuestExecPort> ActorScheduler<P> {
     #[must_use]
     pub fn with_capture_request(mut self, capture: CaptureRequest) -> Self {
         self.capture_request = capture;
+        self
+    }
+
+    /// Configure an episode vault directory where armed `Visit-41` deflation bases are
+    /// content-addressed to `deflation_specs/<spec_sha16>.safetensors` instead of inline JSON (`D1`).
+    #[must_use]
+    pub fn with_deflation_vault_dir(mut self, vault_dir: impl Into<PathBuf>) -> Self {
+        self.deflation_vault_dir = Some(vault_dir.into());
         self
     }
 
@@ -956,7 +1109,14 @@ impl<P: GuestExecPort> ActorScheduler<P> {
             });
         }
 
-        let (parent_depth, parent_slot, parent_tree, existing_active_children) = {
+        let (
+            parent_depth,
+            parent_slot,
+            parent_role_stance,
+            parent_clause_spans,
+            parent_tree,
+            existing_active_children,
+        ) = {
             let Some(parent) = self.nodes.get(parent_id) else {
                 return Err(SchedulerError::UnknownActor {
                     actor: parent_id.clone(),
@@ -965,6 +1125,8 @@ impl<P: GuestExecPort> ActorScheduler<P> {
             (
                 parent.depth,
                 parent.kv_slot.clone(),
+                parent.episode.epistemic.role_stance,
+                parent.episode.clause_token_spans.clone(),
                 parent.episode.context_tree.clone(),
                 parent.active_children.clone(),
             )
@@ -1106,6 +1268,8 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                         worker,
                         &mut self.sandbox,
                         &parent_slot,
+                        parent_role_stance,
+                        &parent_clause_spans,
                         &child_id,
                         &child_slot,
                         &parent_tree,
@@ -1381,26 +1545,115 @@ impl<P: GuestExecPort> ActorScheduler<P> {
         Ok(())
     }
 
-    /// Step a single scheduled actor turn, returning `Ok(None)` when root is terminal or
-    /// `max_total_turns` is reached.
-    pub async fn step_next_turn<W: WorkerTransport + ?Sized>(
+    fn select_runnable_sibling_leaf_batch(&mut self) -> Vec<ActorNodeId> {
+        if self.is_root_terminal() {
+            return Vec::new();
+        }
+        let remaining_budget =
+            usize::try_from(self.config.max_total_turns.saturating_sub(self.total_turns_executed))
+                .unwrap_or(usize::MAX);
+        let max_batch = self.config.max_concurrent_gpu_slots.min(remaining_budget);
+        if max_batch < 2 {
+            return Vec::new();
+        }
+
+        // Wake any `WaitingForChildren` supervisor that received an inbound mailbox message.
+        for id in &self.spawn_order {
+            if let Some(node) = self.nodes.get_mut(id) {
+                if node.status == ActorRunStatus::WaitingForChildren
+                    && !node.inbound_mailbox.is_empty()
+                {
+                    node.status = ActorRunStatus::Runnable;
+                }
+            }
+        }
+
+        // Yield to sequential `step_next_turn` if a runnable supervisor has pending mail or a child
+        // blocked on `SuspendedOnParent`.
+        for id in &self.spawn_order {
+            let Some(node) = self.nodes.get(id) else {
+                continue;
+            };
+            if node.status != ActorRunStatus::Runnable {
+                continue;
+            }
+            let has_suspended_child = node.active_children.iter().any(|cid| {
+                self.nodes
+                    .get(cid)
+                    .is_some_and(|c| c.status == ActorRunStatus::SuspendedOnParent)
+            });
+            if has_suspended_child
+                || (!node.active_children.is_empty() && !node.inbound_mailbox.is_empty())
+            {
+                return Vec::new();
+            }
+        }
+
+        // Group runnable leaf actors (`active_children.is_empty()`) by their parent supervisor.
+        let mut groups_by_parent: BTreeMap<ActorNodeId, (u32, usize, Vec<ActorNodeId>)> =
+            BTreeMap::new();
+        for (ord_idx, id) in self.spawn_order.iter().enumerate() {
+            let Some(node) = self.nodes.get(id) else {
+                continue;
+            };
+            if node.status != ActorRunStatus::Runnable || !node.active_children.is_empty() {
+                continue;
+            }
+            let Some(ref parent_id) = node.parent else {
+                continue;
+            };
+            let entry = groups_by_parent
+                .entry(parent_id.clone())
+                .or_insert_with(|| (node.depth, ord_idx, Vec::new()));
+            entry.2.push(id.clone());
+        }
+
+        let mut best_group: Option<(u32, usize, Vec<ActorNodeId>)> = None;
+        for (_, (depth, first_ord, members)) in groups_by_parent {
+            if members.len() < 2 {
+                continue;
+            }
+            let replace = match &best_group {
+                None => true,
+                Some((best_depth, best_ord, _)) => {
+                    depth > *best_depth || (depth == *best_depth && first_ord < *best_ord)
+                }
+            };
+            if replace {
+                best_group = Some((depth, first_ord, members));
+            }
+        }
+
+        match best_group {
+            Some((_, _, mut siblings)) => {
+                siblings.truncate(max_batch);
+                siblings
+            }
+            None => Vec::new(),
+        }
+    }
+
+    async fn prepare_actor_turn_spec<W: WorkerTransport + ?Sized>(
         &mut self,
         worker: &mut W,
-    ) -> Result<Option<ActorTurnOutcome>, SchedulerError> {
-        if self.total_turns_executed >= self.config.max_total_turns {
-            return Ok(None);
-        }
-        let Some(actor_id) = self.select_next_actor()? else {
-            return Ok(None);
-        };
-
+        actor_id: &ActorNodeId,
+    ) -> Result<PreparedActorTurn, SchedulerError> {
         self.sandbox.select_actor(actor_id.actor_id())?;
-        self.drain_actor_mailbox(worker, &actor_id)?;
+        self.drain_actor_mailbox(worker, actor_id)?;
 
         let pre_digest = self.sandbox.tracked_tree_digest().await?;
-        let (kv_slot, turn_idx_u32, role_stance, pre_turn_episode_state, mut turn_spec) = {
-            let Some(node) = self.nodes.get(&actor_id) else {
-                return Err(SchedulerError::UnknownActor { actor: actor_id });
+        let (
+            parent_actor_id,
+            kv_slot,
+            turn_idx_u32,
+            role_stance,
+            pre_turn_episode_state,
+            mut turn_spec,
+        ) = {
+            let Some(node) = self.nodes.get(actor_id) else {
+                return Err(SchedulerError::UnknownActor {
+                    actor: actor_id.clone(),
+                });
             };
             let t_u32 = node.episode.epistemic.turns_elapsed;
             let t_usize = usize::try_from(t_u32).unwrap_or(usize::MAX);
@@ -1418,6 +1671,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
             spec.save_post_turn_snapshot =
                 Some(SnapshotId::new(format!("{}_post_t{t_u32}", node.kv_slot)));
             (
+                node.parent.as_ref().map(|p| p.actor_id().clone()),
                 node.kv_slot.clone(),
                 t_u32,
                 node.episode.epistemic.role_stance,
@@ -1426,16 +1680,66 @@ impl<P: GuestExecPort> ActorScheduler<P> {
             )
         };
 
+        if let Some(ref vault_dir) = self.deflation_vault_dir {
+            if let Some(ref mut def) = turn_spec.visit41_deflator {
+                if !def.prior_whitened_vectors.is_empty() {
+                    let (sha16, st_path) =
+                        persist_deflation_basis_safetensors(vault_dir, &def.prior_whitened_vectors)?;
+                    def.prior_whitened_vectors.clear();
+                    def.spec_sha16 = Some(sha16);
+                    def.safetensors_path = Some(st_path);
+                }
+            }
+        }
+
+        let pre_snap = turn_spec.save_pre_turn_snapshot.clone();
+        let post_snap = turn_spec.save_post_turn_snapshot.clone();
+
+        Ok(PreparedActorTurn {
+            actor_id: actor_id.clone(),
+            parent_actor_id,
+            kv_slot,
+            turn_idx_u32,
+            role_stance,
+            pre_turn_episode_state,
+            pre_digest_op_id: pre_digest.jj_op_id,
+            pre_digest_commit_id: pre_digest.jj_commit_id,
+            pre_snap,
+            post_snap,
+            turn_spec,
+        })
+    }
+
+    async fn finish_actor_turn_output<W: WorkerTransport + ?Sized>(
+        &mut self,
+        worker: &mut W,
+        prepared: PreparedActorTurn,
+        raw_span_out: ExoIsaTurnOutput,
+    ) -> Result<ActorTurnOutcome, SchedulerError> {
+        let PreparedActorTurn {
+            actor_id,
+            parent_actor_id,
+            kv_slot,
+            turn_idx_u32,
+            role_stance,
+            pre_turn_episode_state,
+            pre_digest_op_id,
+            pre_digest_commit_id,
+            pre_snap,
+            post_snap,
+            turn_spec,
+        } = prepared;
+
         let turn_id = TurnId(turn_idx_u32);
         let rng_seed = turn_spec.sampling.seed.unwrap_or(self.base_seed);
-        let pre_snap = std::mem::take(&mut turn_spec.save_pre_turn_snapshot);
-        let post_snap = std::mem::take(&mut turn_spec.save_post_turn_snapshot);
-        turn_spec.save_pre_turn_snapshot = pre_snap.clone();
-        turn_spec.save_post_turn_snapshot = post_snap.clone();
+        let deflation_spec_sha16 = turn_spec
+            .visit41_deflator
+            .as_ref()
+            .and_then(|d| d.spec_sha16.clone());
+        let visit41_anchor_id = raw_span_out.visit41_anchor_id;
+        let v41_whitened_max_lag4_cos = raw_span_out.v41_whitened_max_lag4_cos;
+        let l23_clause_attn_mass = raw_span_out.l23_clause_attn_mass.clone();
 
-        self.touch_gpu_slots(worker, std::slice::from_ref(&kv_slot))?;
-        worker.select_kv_slot(kv_slot.as_str());
-        let raw_span_out = worker.generate_span(turn_spec.clone(), &self.capture_request)?;
         let completed = InklingExoIsaProtocol::finalize_span_output(
             &worker.bank_resolution_policy(),
             &turn_spec,
@@ -2087,7 +2391,14 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                 },
             };
             node.episode.epistemic = advance(node.episode.epistemic.clone(), &event)?;
-            node.episode.epistemic.posture
+            let next_posture = node.episode.epistemic.posture;
+            node.episode.update_uncommitted_dirty_state(
+                parsed_call_opt.as_ref(),
+                &tool_outcome,
+                next_posture,
+                Some(&pre_digest_commit_id),
+            );
+            next_posture
         };
 
         let post_digest = self.sandbox.tracked_tree_digest().await?;
@@ -2097,16 +2408,21 @@ impl<P: GuestExecPort> ActorScheduler<P> {
         self.turn_records.push(ActorTurnStreamRecord {
             global_step,
             actor_id: actor_id.actor_id().clone(),
+            parent_actor_id,
             turn_id,
             role_stance,
             channel,
             bank_spans,
-            pre_turn_jj_op_id: pre_digest.jj_op_id,
+            pre_turn_jj_op_id: pre_digest_op_id,
             jj_op_id: post_digest.jj_op_id,
             jj_commit_id: post_digest.jj_commit_id,
             rng_seed,
             posture_after,
             outcome_ok: tool_outcome.is_ok(),
+            deflation_spec_sha16,
+            visit41_anchor_id,
+            v41_whitened_max_lag4_cos,
+            l23_clause_attn_mass,
         });
 
         if let Some(resp_req) = defer_parent_integration {
@@ -2122,11 +2438,98 @@ impl<P: GuestExecPort> ActorScheduler<P> {
         // callers extracting patches from `sandbox` observe root's integrated workspace directly.
         let _ = self.sandbox.select_actor(self.root_id.actor_id());
 
-        Ok(Some(scheduler_turn_outcome))
+        Ok(scheduler_turn_outcome)
     }
 
-    /// Drive turns across the actor tree until `root` reaches `Completed` / `Escalated` or
-    /// `config.max_total_turns` is exhausted, streaming every turn to `on_turn`.
+    /// Step a single scheduled actor turn, returning `Ok(None)` when root is terminal or
+    /// `max_total_turns` is reached.
+    pub async fn step_next_turn<W: WorkerTransport + ?Sized>(
+        &mut self,
+        worker: &mut W,
+    ) -> Result<Option<ActorTurnOutcome>, SchedulerError> {
+        if self.total_turns_executed >= self.config.max_total_turns {
+            return Ok(None);
+        }
+        let Some(actor_id) = self.select_next_actor()? else {
+            return Ok(None);
+        };
+
+        let prepared = self.prepare_actor_turn_spec(worker, &actor_id).await?;
+        self.touch_gpu_slots(worker, std::slice::from_ref(&prepared.kv_slot))?;
+        worker.select_kv_slot(prepared.kv_slot.as_str());
+        let raw_span_out =
+            worker.generate_span(prepared.turn_spec.clone(), &self.capture_request)?;
+        let outcome = self
+            .finish_actor_turn_output(worker, prepared, raw_span_out)
+            .await?;
+        Ok(Some(outcome))
+    }
+
+    /// Step `>= 2` runnable sibling leaf actors concurrently in **1 batched GPU pass**
+    /// (`worker.generate_span_batch`, up to `config.max_concurrent_gpu_slots`), executing each
+    /// sibling's workspace tool on its disjoint `jj` workspace (`D4`).
+    ///
+    /// Returns `Ok(Vec::new())` when fewer than `2` runnable sibling leaf actors are eligible.
+    pub async fn step_runnable_siblings_batched<W: WorkerTransport + ?Sized>(
+        &mut self,
+        worker: &mut W,
+    ) -> Result<Vec<ActorTurnOutcome>, SchedulerError> {
+        let batch_ids = self.select_runnable_sibling_leaf_batch();
+        if batch_ids.len() < 2 {
+            return Ok(Vec::new());
+        }
+
+        let mut prepared_batch = Vec::with_capacity(batch_ids.len());
+        for actor_id in &batch_ids {
+            prepared_batch.push(self.prepare_actor_turn_spec(worker, actor_id).await?);
+        }
+
+        let batch_slots: Vec<KvSlotId> =
+            prepared_batch.iter().map(|p| p.kv_slot.clone()).collect();
+        self.touch_gpu_slots(worker, &batch_slots)?;
+
+        let specs: Vec<ExoIsaTurnRequestSpec> =
+            prepared_batch.iter().map(|p| p.turn_spec.clone()).collect();
+        let capture = if self.capture_request.is_empty() {
+            CaptureRequest::none()
+        } else {
+            self.capture_request.clone()
+        };
+        let raw_outputs = worker.generate_span_batch(specs, &capture)?;
+        if raw_outputs.len() != prepared_batch.len() {
+            return Err(SchedulerError::Harness(
+                HarnessInternalError::InvalidStateTransition {
+                    detail: format!(
+                        "generate_span_batch returned {} outputs for {} sibling requests",
+                        raw_outputs.len(),
+                        prepared_batch.len()
+                    ),
+                },
+            ));
+        }
+
+        let mut outcomes = Vec::with_capacity(prepared_batch.len());
+        for (prepared, raw_out) in prepared_batch.into_iter().zip(raw_outputs) {
+            if self
+                .nodes
+                .get(&prepared.actor_id)
+                .is_some_and(|n| n.status == ActorRunStatus::Cancelled)
+            {
+                continue;
+            }
+            let out = self
+                .finish_actor_turn_output(worker, prepared, raw_out)
+                .await?;
+            outcomes.push(out);
+        }
+
+        let _ = self.sandbox.select_actor(self.root_id.actor_id());
+        Ok(outcomes)
+    }
+
+    /// Drive turns across the actor tree (automatically batching `>= 2` runnable sibling leaf
+    /// actors via [`Self::step_runnable_siblings_batched`]) until `root` reaches `Completed` /
+    /// `Escalated` or `config.max_total_turns` is exhausted, streaming every turn to `on_turn`.
     pub async fn run_until_root_done_with<W: WorkerTransport + ?Sized>(
         &mut self,
         worker: &mut W,
@@ -2134,13 +2537,18 @@ impl<P: GuestExecPort> ActorScheduler<P> {
     ) -> Result<SchedulerRunReceipt, SchedulerError> {
         while !self.is_root_terminal() && self.total_turns_executed < self.config.max_total_turns {
             let prev_len = self.turn_records.len();
-            let stepped = self.step_next_turn(worker).await?;
+            let batched = self.step_runnable_siblings_batched(worker).await?;
+            let progressed = if !batched.is_empty() {
+                true
+            } else {
+                self.step_next_turn(worker).await?.is_some()
+            };
             if self.turn_records.len() > prev_len {
                 for rec in &self.turn_records[prev_len..] {
                     on_turn(rec);
                 }
             }
-            if stepped.is_none() {
+            if !progressed {
                 break;
             }
         }

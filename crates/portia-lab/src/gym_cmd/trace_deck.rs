@@ -20,6 +20,7 @@ use portia_exo::{
     WorktreePosture,
 };
 use portia_runtime::{CaptureRequest, CaptureValues, WorkerTransport};
+use safetensors::tensor::{Dtype, SafeTensors};
 use serde::{Deserialize, Serialize};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Row, SqlitePool};
@@ -34,6 +35,66 @@ use std::sync::OnceLock;
 #[must_use]
 pub const fn visit41_site_coord() -> LoopSiteCoord {
     LoopSiteCoord::new(LayerIndex::new(17), VisitIndex::new(2))
+}
+
+/// Content-address `basis_rows` (`[k, D]` `f32` matrix) by SHA-256 (`spec_sha16` = first 16 hex
+/// chars) and write tensor `"basis"` (`Dtype::F32`, shape `[k, D]`) idempotently to
+/// `<vault_dir>/deflation_specs/<spec_sha16>.safetensors` (`D1`).
+pub fn persist_deflation_basis_safetensors(
+    vault_dir: &Path,
+    basis_rows: &[Vec<f32>],
+) -> Result<(String, PathBuf), GymError> {
+    portia_exo::persist_deflation_basis_safetensors(vault_dir, basis_rows).map_err(GymError::from)
+}
+
+/// Persist `basis_rows` to `<vault_dir>/deflation_specs/<spec_sha16>.safetensors` and construct a
+/// zero-float-ferry [`Visit41DeflationWireSpec`] (`prior_whitened_vectors: Vec::new()`, `D1`).
+pub fn build_deflation_wire_spec_safetensors(
+    vault_dir: &Path,
+    basis_rows: &[Vec<f32>],
+) -> Result<Visit41DeflationWireSpec, GymError> {
+    portia_exo::build_deflation_wire_spec_safetensors(vault_dir, basis_rows).map_err(GymError::from)
+}
+
+/// Load a `[k, D]` `f32` `"basis"` matrix back from a content-addressed `.safetensors` file (`D1`).
+pub fn read_deflation_basis_safetensors(path: &Path) -> Result<Vec<Vec<f32>>, GymError> {
+    let bytes = std::fs::read(path)?;
+    let archive = SafeTensors::deserialize(&bytes).map_err(|e| {
+        portia_exo::HarnessInternalError::SafetensorsSidecar {
+            path: path.display().to_string(),
+            detail: format!("corrupt deflation .safetensors: {e}"),
+        }
+    })?;
+    let view = archive.tensor("basis").map_err(|e| {
+        portia_exo::HarnessInternalError::SafetensorsSidecar {
+            path: path.display().to_string(),
+            detail: format!("missing tensor `basis`: {e}"),
+        }
+    })?;
+    let &[k, d] = view.shape() else {
+        return Err(portia_exo::HarnessInternalError::SafetensorsSidecar {
+            path: path.display().to_string(),
+            detail: format!("expected 2D [k, D] `basis` tensor, got {:?}", view.shape()),
+        }
+        .into());
+    };
+    if view.dtype() != Dtype::F32 {
+        return Err(portia_exo::HarnessInternalError::SafetensorsSidecar {
+            path: path.display().to_string(),
+            detail: format!("expected Dtype::F32 on `basis`, got {:?}", view.dtype()),
+        }
+        .into());
+    }
+    let mut rows = Vec::with_capacity(k);
+    for row_bytes in view.data().chunks_exact(d * 4) {
+        let mut row = Vec::with_capacity(d);
+        for ch in row_bytes.chunks_exact(4) {
+            let arr: [u8; 4] = [ch[0], ch[1], ch[2], ch[3]];
+            row.push(f32::from_le_bytes(arr));
+        }
+        rows.push(row);
+    }
+    Ok(rows)
 }
 
 /// Episode metadata persisted into `exo_episodes`.
@@ -114,6 +175,7 @@ impl GymTraceDeck {
                         episode_id TEXT NOT NULL,
                         global_step INTEGER NOT NULL,
                         actor_id TEXT NOT NULL,
+                        parent_actor_id TEXT,
                         turn_id INTEGER NOT NULL,
                         role_stance TEXT NOT NULL,
                         channel TEXT NOT NULL,
@@ -124,6 +186,10 @@ impl GymTraceDeck {
                         rng_seed TEXT NOT NULL,
                         posture_after TEXT NOT NULL,
                         outcome_ok INTEGER NOT NULL,
+                        deflation_spec_sha16 TEXT,
+                        visit41_anchor_id INTEGER,
+                        v41_whitened_max_lag4_cos REAL,
+                        l23_clause_attn_mass_json TEXT NOT NULL DEFAULT '[]',
                         PRIMARY KEY (episode_id, global_step),
                         FOREIGN KEY (episode_id) REFERENCES exo_episodes(episode_id)
                     );
@@ -131,6 +197,16 @@ impl GymTraceDeck {
                 )
                 .execute(&pool)
                 .await?;
+
+                for alter_sql in [
+                    "ALTER TABLE exo_turns ADD COLUMN parent_actor_id TEXT;",
+                    "ALTER TABLE exo_turns ADD COLUMN deflation_spec_sha16 TEXT;",
+                    "ALTER TABLE exo_turns ADD COLUMN visit41_anchor_id INTEGER;",
+                    "ALTER TABLE exo_turns ADD COLUMN v41_whitened_max_lag4_cos REAL;",
+                    "ALTER TABLE exo_turns ADD COLUMN l23_clause_attn_mass_json TEXT NOT NULL DEFAULT '[]';",
+                ] {
+                    let _ = sqlx::query(alter_sql).execute(&pool).await;
+                }
 
                 Some(pool)
             }
@@ -205,6 +281,7 @@ impl GymTraceDeck {
 
         if let Some(pool) = &self.sqlite_pool {
             let spans_json = serde_json::to_string(&rec.bank_spans)?;
+            let clause_mass_json = serde_json::to_string(&rec.l23_clause_attn_mass)?;
             let role_txt = serde_json::to_value(rec.role_stance)?
                 .as_str()
                 .unwrap_or("implementer")
@@ -214,19 +291,22 @@ impl GymTraceDeck {
                 .unwrap_or("clean")
                 .to_string();
             let rng_seed_txt = rec.rng_seed.to_string();
+            let parent_actor_txt = rec.parent_actor_id.as_ref().map(ActorId::as_str);
 
             sqlx::query(
                 r#"
                 INSERT OR REPLACE INTO exo_turns (
-                    episode_id, global_step, actor_id, turn_id, role_stance, channel,
-                    bank_spans_json, pre_turn_jj_op_id, jj_op_id, jj_commit_id,
-                    rng_seed, posture_after, outcome_ok
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                    episode_id, global_step, actor_id, parent_actor_id, turn_id, role_stance,
+                    channel, bank_spans_json, pre_turn_jj_op_id, jj_op_id, jj_commit_id,
+                    rng_seed, posture_after, outcome_ok, deflation_spec_sha16,
+                    visit41_anchor_id, v41_whitened_max_lag4_cos, l23_clause_attn_mass_json
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
                 "#,
             )
             .bind(episode_id)
             .bind(i64::from(rec.global_step))
             .bind(rec.actor_id.as_str())
+            .bind(parent_actor_txt)
             .bind(i64::from(rec.turn_id.0))
             .bind(role_txt)
             .bind(rec.channel.as_str())
@@ -237,6 +317,10 @@ impl GymTraceDeck {
             .bind(rng_seed_txt)
             .bind(posture_txt)
             .bind(i64::from(u8::from(rec.outcome_ok)))
+            .bind(&rec.deflation_spec_sha16)
+            .bind(rec.visit41_anchor_id)
+            .bind(rec.v41_whitened_max_lag4_cos.map(f64::from))
+            .bind(clause_mass_json)
             .execute(pool)
             .await?;
         }
@@ -286,9 +370,10 @@ impl GymTraceDeck {
         };
         let rows = sqlx::query(
             r#"
-            SELECT global_step, actor_id, turn_id, role_stance, channel,
+            SELECT global_step, actor_id, parent_actor_id, turn_id, role_stance, channel,
                    bank_spans_json, pre_turn_jj_op_id, jj_op_id, jj_commit_id,
-                   rng_seed, posture_after, outcome_ok
+                   rng_seed, posture_after, outcome_ok, deflation_spec_sha16,
+                   visit41_anchor_id, v41_whitened_max_lag4_cos, l23_clause_attn_mass_json
             FROM exo_turns
             WHERE episode_id = ?1
             ORDER BY global_step ASC
@@ -303,6 +388,13 @@ impl GymTraceDeck {
             let global_step = u32::try_from(row.get::<i64, _>("global_step")).unwrap_or(0);
             let actor_raw: String = row.get("actor_id");
             let actor_id = ActorId::new(actor_raw).map_err(portia_exo::HarnessInternalError::from)?;
+            let parent_actor_raw: Option<String> = row.get("parent_actor_id");
+            let parent_actor_id = match parent_actor_raw {
+                Some(raw) if !raw.trim().is_empty() => {
+                    Some(ActorId::new(raw).map_err(portia_exo::HarnessInternalError::from)?)
+                }
+                _ => None,
+            };
             let turn_id = TurnId(u32::try_from(row.get::<i64, _>("turn_id")).unwrap_or(0));
             let role_raw: String = row.get("role_stance");
             let role_stance = serde_json::from_value(serde_json::Value::String(role_raw))?;
@@ -323,10 +415,20 @@ impl GymTraceDeck {
             let posture_raw: String = row.get("posture_after");
             let posture_after = serde_json::from_value(serde_json::Value::String(posture_raw))?;
             let outcome_ok = row.get::<i64, _>("outcome_ok") != 0;
+            let deflation_spec_sha16: Option<String> = row.get("deflation_spec_sha16");
+            let visit41_anchor_id: Option<i64> = row.get("visit41_anchor_id");
+            let v41_cos_f64: Option<f64> = row.get("v41_whitened_max_lag4_cos");
+            let v41_whitened_max_lag4_cos = v41_cos_f64.map(|x| x as f32);
+            let clause_mass_raw: String = row
+                .try_get("l23_clause_attn_mass_json")
+                .unwrap_or_else(|_| "[]".to_string());
+            let l23_clause_attn_mass: Vec<f32> =
+                serde_json::from_str(&clause_mass_raw).unwrap_or_default();
 
             out.push(ActorTurnStreamRecord {
                 global_step,
                 actor_id,
+                parent_actor_id,
                 turn_id,
                 role_stance,
                 channel,
@@ -337,6 +439,10 @@ impl GymTraceDeck {
                 rng_seed,
                 posture_after,
                 outcome_ok,
+                deflation_spec_sha16,
+                visit41_anchor_id,
+                v41_whitened_max_lag4_cos,
+                l23_clause_attn_mass,
             });
         }
         Ok(out)
@@ -812,6 +918,50 @@ pub async fn mine_visit41_siblings_at_turn_with_options<P, W, F, Fut>(
     base_seed: u64,
     whitening: &Visit41WhiteningSpec,
     tokenizer_harness: Option<&TokenizerHarness>,
+    evaluate_sibling: F,
+) -> Result<SiblingMiningReceipt, GymError>
+where
+    P: GuestExecPort,
+    W: WorkerTransport + ?Sized,
+    F: FnMut(usize, ExoChannel, Option<ExoToolCall>, String, Option<ExoToolOutcome>, PathBuf) -> Fut,
+    Fut: Future<Output = Result<bool, GymError>>,
+{
+    mine_visit41_siblings_at_turn_with_vault(
+        sandbox,
+        worker,
+        state_at_t_minus_1,
+        turn_id,
+        pre_turn_jj_op_id,
+        pre_turn_snapshot_id,
+        prefix_unchanged_tokens,
+        baseline_fail_tokens,
+        k_siblings,
+        base_seed,
+        whitening,
+        tokenizer_harness,
+        None,
+        evaluate_sibling,
+    )
+    .await
+}
+
+/// Variant of [`mine_visit41_siblings_at_turn_with_options`] optionally persisting cumulative
+/// `Visit-41` deflation bases to `<vault_dir>/deflation_specs/<spec_sha16>.safetensors` (`D1`).
+#[allow(clippy::too_many_arguments)]
+pub async fn mine_visit41_siblings_at_turn_with_vault<P, W, F, Fut>(
+    sandbox: &mut JjSandbox<P>,
+    worker: &mut W,
+    state_at_t_minus_1: &ExoEpisodeState,
+    turn_id: TurnId,
+    pre_turn_jj_op_id: &str,
+    pre_turn_snapshot_id: &SnapshotId,
+    prefix_unchanged_tokens: usize,
+    baseline_fail_tokens: &[u32],
+    k_siblings: usize,
+    base_seed: u64,
+    whitening: &Visit41WhiteningSpec,
+    tokenizer_harness: Option<&TokenizerHarness>,
+    deflation_vault_dir: Option<&Path>,
     mut evaluate_sibling: F,
 ) -> Result<SiblingMiningReceipt, GymError>
 where
@@ -864,6 +1014,8 @@ where
         }
         spec.visit41_deflator = if qr_basis.is_empty() {
             None
+        } else if let Some(vault_dir) = deflation_vault_dir {
+            Some(build_deflation_wire_spec_safetensors(vault_dir, &qr_basis)?)
         } else {
             Some(Visit41DeflationWireSpec {
                 gamma: 1.0,

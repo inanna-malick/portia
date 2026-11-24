@@ -14,9 +14,10 @@ pub mod schema;
 pub mod types;
 
 pub use automaton::{
-    advance, build_exo_isa_branches, legal_channels, parse_channel_payload, ExoActorRole,
-    ExoEpisodeState, ExoEpistemicState, ExoTransitionEvent, LegalExoChannelSet, SessionAccessMode,
-    WorktreePosture, DEFAULT_MAX_TOOL_PAYLOAD_TOKENS,
+    advance, build_exo_isa_branches, build_exo_isa_branches_with_hud, format_fold_kv_hud,
+    legal_channels, parse_channel_payload, ExoActorRole, ExoEpisodeState, ExoEpistemicState,
+    ExoTransitionEvent, FoldHudTelemetry, LegalExoChannelSet, SessionAccessMode, WorktreePosture,
+    DEFAULT_MAX_TOOL_PAYLOAD_TOKENS,
 };
 pub use dom::{
     compute_collar4_splice_plan, compute_snapshot_replay_plan, evaluate_fold_program,
@@ -45,6 +46,8 @@ pub use sandbox::{
     TRACKED_GIT_EXCLUDE_PATTERNS,
 };
 pub use scheduler::{
+    build_cross_role_reprefill_spans, build_deflation_wire_spec_safetensors,
+    extract_clause_token_spans, persist_deflation_basis_safetensors,
     resolve_tokenizer_json_for_model, resolve_tokenizer_json_in_cache_root, ActorNodeId,
     ActorSchedulerConfig, ActorTurnOutcome, BytePlusOneBpeEncoder, HfPlainBpeEncoder,
     PlainBpeEncoder, SchedulerError, SupervisorMailboxMsg,

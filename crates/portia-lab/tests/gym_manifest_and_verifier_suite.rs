@@ -334,6 +334,7 @@ fn forensic_packet_roundtrips_json_cleanly() {
             patch_bytes: 512,
             salvaged_via_fallback: false,
             container_removed: true,
+            jj_replay_archive_path: None,
         },
         None,
         None,

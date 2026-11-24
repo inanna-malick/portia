@@ -885,4 +885,302 @@ proptest! {
             }
         }
     }
+
+    #[test]
+    fn proptest_safetensors_deflation_basis_roundtrip_and_idempotence(
+        k in 1usize..=6usize,
+        d in prop::sample::select(vec![16usize, 64usize, 256usize]),
+        seed in any::<u64>(),
+    ) {
+        use portia_lab::{
+            build_deflation_wire_spec_safetensors, persist_deflation_basis_safetensors,
+            read_deflation_basis_safetensors,
+        };
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut basis = Vec::with_capacity(k);
+        for row_idx in 0..k {
+            let mut row = Vec::with_capacity(d);
+            for col_idx in 0..d {
+                let h = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(((row_idx * 4099 + col_idx) as u64).wrapping_mul(1442695040888963407));
+                let val = ((h >> 40) as f32) / 16_777_216.0 - 0.5;
+                row.push(val);
+            }
+            basis.push(row);
+        }
+
+        let (sha_a, path_a) =
+            persist_deflation_basis_safetensors(tmp.path(), &basis).expect("persist first");
+        let (sha_b, path_b) =
+            persist_deflation_basis_safetensors(tmp.path(), &basis).expect("persist idempotent");
+        prop_assert_eq!(&sha_a, &sha_b);
+        prop_assert_eq!(sha_a.len(), 16);
+        prop_assert_eq!(&path_a, &path_b);
+
+        let loaded = read_deflation_basis_safetensors(&path_a).expect("read back basis");
+        prop_assert_eq!(&loaded, &basis);
+
+        let wire =
+            build_deflation_wire_spec_safetensors(tmp.path(), &basis).expect("build wire spec");
+        prop_assert!(wire.prior_whitened_vectors.is_empty());
+        prop_assert_eq!(wire.spec_sha16.as_deref(), Some(sha_a.as_str()));
+        prop_assert_eq!(wire.safetensors_path.as_deref(), Some(path_a.as_path()));
+        prop_assert_eq!(wire.gamma, 1.0);
+        prop_assert_eq!(wire.max_rut_lag, 4);
+        prop_assert_eq!(wire.rut_cosine_threshold, Some(0.98));
+    }
+}
+
+#[tokio::test]
+async fn sustained_80_turn_safetensors_deflation_stream_stays_under_12_mib_with_zero_float_arrays()
+{
+    use portia_core::exo::TmlReasoningEffort;
+    use portia_core::CoalgebraDomainEnv;
+    use portia_exo::scheduler::ActorTurnStreamRecord;
+    use portia_exo::{ActorId, ExoRoleStance};
+    use portia_lab::{
+        build_deflation_wire_spec_safetensors, read_deflation_basis_safetensors, ExoEpisodeRow,
+        JJ_REPLAY_ARCHIVE_FILENAME,
+    };
+    use std::io::Write;
+
+    let _ = JJ_REPLAY_ARCHIVE_FILENAME;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let vault_dir = tmp.path().join("vault");
+    let jsonl_path = tmp.path().join("turns_stream.jsonl");
+    let sqlite_path = tmp.path().join("trace.sqlite");
+    let wire_stream_path = tmp.path().join("wire_requests.jsonl");
+
+    let deck = GymTraceDeck::open(Some(&jsonl_path), Some(&sqlite_path))
+        .await
+        .expect("open deck");
+    deck.begin_episode(&ExoEpisodeRow {
+        episode_id: "ep-80-turn-deflation".to_string(),
+        task_id: "bandit-sustained-deflation".to_string(),
+        model: "thinkingmachines/Inkling-2-Base".to_string(),
+        suite: "dev30".to_string(),
+        base_git_rev: "deadbeef".to_string(),
+        base_seed: 2026,
+        started_unix_ms: 1_700_000_000_000,
+        turns_executed: 80,
+        final_posture: Some("verified_diff".to_string()),
+        reward: Some(1.0),
+        verdict: Some("passed".to_string()),
+    })
+    .await
+    .expect("begin episode");
+
+    // Pre-generate up to `k = 8` `[k, 2304]` `Visit-41` directions (`INKLING_HIDDEN_SIZE == 2304`).
+    let mut growing_basis: Vec<Vec<f32>> = Vec::new();
+    let mut wire_file = std::fs::File::create(&wire_stream_path).expect("create wire jsonl");
+
+    let base_ep_tree = portia_core::hylo::RoseTree {
+        label: portia_exo::ContextNode::RootSession,
+        children: Vec::new(),
+    };
+
+    for turn_idx in 0..80u32 {
+        // Grow deflation basis every 10 turns up to rank `k = 8` (`[8, 2304]`), exercising both
+        // new `.safetensors` writes and idempotent content-addressed cache hits across 80 turns!
+        if turn_idx % 10 == 0 && growing_basis.len() < 8 {
+            let k_idx = growing_basis.len();
+            let row: Vec<f32> = (0..INKLING_HIDDEN_SIZE)
+                .map(|c| (((k_idx * 2304 + c) % 97) as f32 - 48.0) * 0.01)
+                .collect();
+            growing_basis.push(row);
+        }
+
+        let deflator_spec = build_deflation_wire_spec_safetensors(&vault_dir, &growing_basis)
+            .expect("build .safetensors deflation wire spec");
+        assert!(
+            deflator_spec.prior_whitened_vectors.is_empty(),
+            "prior_whitened_vectors MUST be empty on the wire"
+        );
+        let st_path = deflator_spec
+            .safetensors_path
+            .as_ref()
+            .expect("safetensors_path set");
+        let roundtrip = read_deflation_basis_safetensors(st_path).expect("read .safetensors");
+        assert_eq!(roundtrip.len(), growing_basis.len());
+        assert_eq!(roundtrip[0].len(), INKLING_HIDDEN_SIZE);
+
+        let mut ep_state = ExoEpisodeState::new(
+            ExoEpistemicState {
+                turns_elapsed: turn_idx,
+                collapsible_turns: turn_idx,
+                consecutive_check_failures: 3,
+                posture: WorktreePosture::DirtyCheckFailed,
+                ..ExoEpistemicState::default()
+            },
+            base_ep_tree.clone(),
+        );
+        ep_state.effort = TmlReasoningEffort::XHigh099;
+        ep_state.visit41_deflator_template = Some(deflator_spec.clone());
+
+        let turn_req_spec =
+            CoalgebraDomainEnv::<portia_core::InklingExoIsaProtocol>::open_turn_spec(
+                &ep_state,
+                turn_idx as usize,
+            )
+            .expect("open_turn_spec");
+        let wire_line = serde_json::to_string(&turn_req_spec).expect("serialize wire spec");
+        assert!(
+            !wire_line.contains("prior_whitened_vectors"),
+            "serialized wire spec must omit empty prior_whitened_vectors (`0` float-2304 arrays)!"
+        );
+        writeln!(wire_file, "{wire_line}").expect("write wire line");
+
+        let rec = ActorTurnStreamRecord {
+            global_step: turn_idx,
+            actor_id: ActorId::root(),
+            parent_actor_id: None,
+            turn_id: TurnId(turn_idx),
+            role_stance: ExoRoleStance::Coordinator,
+            channel: ExoChannel::Bash,
+            bank_spans: Vec::new(),
+            pre_turn_jj_op_id: format!("op_pre_{turn_idx}"),
+            jj_op_id: format!("op_post_{turn_idx}"),
+            jj_commit_id: format!("commit_{turn_idx:04x}"),
+            rng_seed: 1000 + u64::from(turn_idx),
+            posture_after: WorktreePosture::DirtyCheckFailed,
+            outcome_ok: false,
+            deflation_spec_sha16: deflator_spec.spec_sha16.clone(),
+            visit41_anchor_id: Some(i64::from(turn_idx) + 1),
+            v41_whitened_max_lag4_cos: Some(0.985),
+            l23_clause_attn_mass: vec![0.14, 0.03, 0.21],
+        };
+        deck.record_turn("ep-80-turn-deflation", &rec)
+            .await
+            .expect("record turn");
+    }
+    drop(wire_file);
+
+    let jsonl_bytes = std::fs::metadata(&jsonl_path).expect("jsonl meta").len();
+    let wire_bytes = std::fs::metadata(&wire_stream_path)
+        .expect("wire meta")
+        .len();
+    let mut safetensors_total_bytes = 0u64;
+    let mut safetensors_count = 0usize;
+    for entry in std::fs::read_dir(vault_dir.join("deflation_specs")).expect("read deflation_specs")
+    {
+        let entry = entry.expect("dir entry");
+        if entry.path().extension().and_then(|s| s.to_str()) == Some("safetensors") {
+            safetensors_count += 1;
+            safetensors_total_bytes += entry.metadata().expect("st meta").len();
+        }
+    }
+    assert_eq!(
+        safetensors_count, 8,
+        "8 distinct basis ranks across 80 turns must deduplicate to exactly 8 .safetensors files"
+    );
+
+    let combined_bytes = jsonl_bytes + wire_bytes + safetensors_total_bytes;
+    let max_budget_bytes: u64 = 12 * 1024 * 1024; // 12 MiB
+    assert!(
+        combined_bytes < max_budget_bytes,
+        "80-turn sustained deflation stream ({combined_bytes} bytes: jsonl={jsonl_bytes}, wire={wire_bytes}, safetensors={safetensors_total_bytes}) exceeded 12 MiB budget!"
+    );
+
+    let jsonl_text = std::fs::read_to_string(&jsonl_path).expect("read jsonl");
+    assert!(!jsonl_text.contains("prior_whitened_vectors"));
+
+    let loaded_turns = deck
+        .load_episode_turns("ep-80-turn-deflation")
+        .await
+        .expect("load 80 turns from sqlite");
+    assert_eq!(loaded_turns.len(), 80);
+    assert!(loaded_turns[79].deflation_spec_sha16.is_some());
+    assert_eq!(loaded_turns[79].visit41_anchor_id, Some(80));
+    assert_eq!(loaded_turns[79].l23_clause_attn_mass, vec![0.14, 0.03, 0.21]);
+}
+
+#[tokio::test]
+async fn finalizer_archives_vcs_replay_tar_gz_and_restores_offline_jj_op_time_travel() {
+    use portia_lab::{
+        restore_jj_replay_archive, GymEpisodeFinalizer, JJ_REPLAY_ARCHIVE_FILENAME,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("live_container_ws");
+    init_local_git_repo(&repo, &[("service.py", "MILESTONE = 0\n")]);
+
+    let mut sandbox =
+        JjSandbox::init_or_attach(InProcessGuestPort::new(&repo), WorkspaceLease::default())
+            .await
+            .expect("init colocated jj");
+    let base_rev = sandbox.base_git_rev().to_string();
+    let op_0 = sandbox.tracked_tree_digest().await.expect("op_0").jj_op_id;
+
+    let mut milestone_ops: Vec<(String, String)> = vec![(op_0, "MILESTONE = 0\n".to_string())];
+    for step in 1..=3u32 {
+        let body = format!("MILESTONE = {step}\n");
+        std::fs::write(repo.join("service.py"), body.as_bytes()).expect("write milestone");
+        exec_commit(
+            &mut sandbox,
+            TurnId(step),
+            &CommitRequest {
+                message: format!("seal milestone {step}"),
+                verify_cmd: NonEmptyVec::singleton("true".to_string()),
+            },
+        )
+        .await
+        .expect("commit io")
+        .expect("commit ok");
+        let _ = sandbox
+            .finalize_to_git_head()
+            .await
+            .expect("export to git head");
+        let dig = sandbox.tracked_tree_digest().await.expect("digest");
+        milestone_ops.push((dig.jj_op_id, body));
+    }
+    drop(sandbox);
+
+    // Finalize episode into `artifacts/patch/model.patch` + `vcs_replay.jj.tar.gz`, then tear down
+    // (`remove_dir_all`) the original workspace completely to simulate Docker container removal!
+    let patch_dir = tmp.path().join("artifacts").join("patch");
+    let patch_path = patch_dir.join("model.patch");
+    let receipt = GymEpisodeFinalizer::new("task-jj-replay-d5", "", &base_rev, &patch_path)
+        .with_local_workspace(&repo)
+        .finalize_shielded()
+        .await
+        .expect("finalize_shielded");
+
+    let archive_path = receipt
+        .jj_replay_archive_path
+        .expect("FinalizedPatchReceipt must record jj_replay_archive_path");
+    assert_eq!(
+        archive_path.file_name().and_then(|s| s.to_str()),
+        Some(JJ_REPLAY_ARCHIVE_FILENAME)
+    );
+    assert!(archive_path.is_file());
+    assert!(receipt.patch_bytes > 0);
+
+    // Destroy original workspace (`container teardown`)!
+    std::fs::remove_dir_all(&repo).expect("destroy original workspace");
+    assert!(!repo.exists());
+
+    // Restore `vcs_replay.jj.tar.gz` into a brand-new offline directory and time-travel across
+    // `op_3 -> op_1 -> op_2 -> op_0` via `jj op restore`!
+    let offline_ws = tmp.path().join("offline_replay_ws");
+    restore_jj_replay_archive(&archive_path, &offline_ws).expect("restore_jj_replay_archive");
+    assert_eq!(
+        std::fs::read_to_string(offline_ws.join("service.py")).expect("read head"),
+        "MILESTONE = 3\n"
+    );
+
+    let mut offline_sb =
+        JjSandbox::init_or_attach(InProcessGuestPort::new(&offline_ws), WorkspaceLease::default())
+            .await
+            .expect("re-attach JjSandbox to restored offline archive");
+    for (op_id, expected_body) in milestone_ops.iter().rev() {
+        offline_sb
+            .rewind_to_op(op_id)
+            .await
+            .expect("offline jj op restore must succeed without container");
+        let actual =
+            std::fs::read_to_string(offline_ws.join("service.py")).expect("read restored file");
+        assert_eq!(&actual, expected_body, "mismatch after restoring op {op_id}");
+    }
 }

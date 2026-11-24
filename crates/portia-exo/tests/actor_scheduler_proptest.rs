@@ -27,9 +27,9 @@ use portia_exo::{
     RespondRequest, SingleFileEdit, SubtaskSpec, WorkspaceLease, WorkspaceRelPath, WorktreePosture,
 };
 use portia_runtime::{
-    CaptureRequest, ConsumeTokenOutcome, GeneratedSpanOutcome, InactiveSlotsPagedOutcome,
-    PrefillOutcome, ReplayedSnapshotOutcome, Result as RuntimeResult, SampledTokenOutcome,
-    SplicedKvSlotOutcome, WorkerTransport,
+    CaptureRequest, ClonedKvSlotOutcome, ConsumeTokenOutcome, GeneratedSpanOutcome,
+    InactiveSlotsPagedOutcome, PrefillOutcome, ReplayedSnapshotOutcome, Result as RuntimeResult,
+    SampledTokenOutcome, SplicedKvSlotOutcome, WorkerTransport,
 };
 use proptest::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -67,11 +67,15 @@ struct MockExoWorker {
     active_slot: String,
     slot_prefills: BTreeMap<String, Vec<String>>,
     cloned_pairs: Vec<(String, String)>,
+    cloned_with_role_calls:
+        Vec<(String, String, Option<CartridgeBank>, Vec<ReplaySuffixSpan>)>,
+    batched_span_slots: Vec<Vec<String>>,
     dropped_slots: Vec<String>,
     spliced_calls: Vec<(String, Collar4SpliceWireSpec, usize)>,
     max_observed_resident_gpu_slots: usize,
     scripts_by_slot: BTreeMap<String, VecDeque<ScriptedTurn>>,
     observed_role_banks_by_slot: BTreeMap<String, Vec<CartridgeBank>>,
+    observed_fold_huds_by_slot: BTreeMap<String, Vec<String>>,
 }
 
 impl MockExoWorker {
@@ -130,6 +134,31 @@ impl WorkerTransport for MockExoWorker {
         self.cloned_pairs
             .push((src_slot.to_string(), dst_slot.to_string()));
         Ok(true)
+    }
+
+    fn clone_kv_slot_with_role(
+        &mut self,
+        src_slot: &str,
+        dst_slot: &str,
+        dst_role_bank: Option<CartridgeBank>,
+        reprefill_spans: Vec<ReplaySuffixSpan>,
+    ) -> RuntimeResult<ClonedKvSlotOutcome> {
+        let existed = self.clone_kv_slot(src_slot, dst_slot)?;
+        let seq_len: usize = reprefill_spans.iter().map(|s| s.token_ids.len()).sum();
+        let reprefilled = dst_role_bank.is_some() && !reprefill_spans.is_empty();
+        self.cloned_with_role_calls.push((
+            src_slot.to_string(),
+            dst_slot.to_string(),
+            dst_role_bank,
+            reprefill_spans,
+        ));
+        Ok(ClonedKvSlotOutcome {
+            src_kv_slot: src_slot.to_string(),
+            dst_kv_slot: dst_slot.to_string(),
+            existed,
+            reprefilled,
+            seq_len,
+        })
     }
 
     fn drop_kv_slot(&mut self, kv_slot: &str) -> RuntimeResult<bool> {
@@ -212,6 +241,17 @@ impl WorkerTransport for MockExoWorker {
             .entry(slot.clone())
             .or_default()
             .push(spec.role_stance_bank);
+        if let Some(fold_hud) = spec
+            .branches
+            .iter()
+            .find(|b| b.channel == ExoChannel::Fold)
+            .and_then(|b| b.prefill_hud_text.clone())
+        {
+            self.observed_fold_huds_by_slot
+                .entry(slot.clone())
+                .or_default()
+                .push(fold_hud);
+        }
 
         let scripted = self
             .scripts_by_slot
@@ -302,6 +342,29 @@ impl WorkerTransport for MockExoWorker {
             v41_whitened_max_lag4_cos: None,
             visit41_anchor_id: None,
         })
+    }
+
+    fn generate_span_batch(
+        &mut self,
+        specs: Vec<ExoIsaTurnRequestSpec>,
+        capture: &CaptureRequest,
+    ) -> RuntimeResult<Vec<GeneratedSpanOutcome>> {
+        let slots: Vec<String> = specs
+            .iter()
+            .map(|s| {
+                s.kv_slot
+                    .as_ref()
+                    .expect("batched sibling spec MUST carry explicit spec.kv_slot")
+                    .as_str()
+                    .to_string()
+            })
+            .collect();
+        self.batched_span_slots.push(slots);
+        let mut outs = Vec::with_capacity(specs.len());
+        for spec in specs {
+            outs.push(self.generate_span(spec, capture)?);
+        }
+        Ok(outs)
     }
 
     fn replay_from_snapshot(
@@ -1680,5 +1743,523 @@ proptest! {
         }
         prop_assert_eq!(spliced, after_all);
     }
+
+    #[test]
+    fn proptest_clause_token_spans_and_cross_role_reprefill_token_conservation(
+        clauses in proptest::collection::vec("[a-zA-Z0-9_ ]{6,28}", 2..=6),
+        prefix_offset in 0usize..256usize,
+        parent_role in prop::sample::select(ExoRoleStance::ALL.to_vec()),
+        child_role in prop::sample::select(ExoRoleStance::ALL.to_vec()),
+    ) {
+        use portia_exo::{build_cross_role_reprefill_spans, extract_clause_token_spans};
+
+        let mut goal = String::from("# Specification\n\n");
+        for (idx, c) in clauses.iter().enumerate() {
+            goal.push_str(&format!("{}. {}\n", idx + 1, c.trim()));
+        }
+        goal.push_str("\n```python\ndef example():\n    return 1\n```\n");
+
+        let enc = BytePlusOneBpeEncoder;
+        let full_bpe = enc.encode_plain(&goal).expect("encode goal");
+        let total_goal_tokens = full_bpe.len();
+        let spans = extract_clause_token_spans(prefix_offset, &goal, &enc);
+
+        prop_assert!(
+            spans.len() >= clauses.len(),
+            "expected at least {} clause spans for {:?}, got {:?}",
+            clauses.len(),
+            goal,
+            spans
+        );
+        let mut prev_hi = prefix_offset;
+        for &(lo, hi) in &spans {
+            prop_assert!(lo < hi);
+            prop_assert!(lo >= prev_hi);
+            prop_assert!(hi <= prefix_offset + total_goal_tokens);
+            prev_hi = hi;
+        }
+
+        // Build a parent `ContextTree` containing a retained-thinking `TurnRecord` (`!thinking_stripped`)
+        // and an explicit `ExoRole(parent_role)` node, then verify `build_cross_role_reprefill_spans`
+        // preserves exact flattened token-ID sequence while replacing all `ExoRole(_)` banks with `ExoRole(child_role)`!
+        let sys_toks = portia_core::exo::FramedWireTokens::frame_system_xml(
+            &enc.encode_plain("sys").expect("bpe"),
+            &enc.encode_plain("tools").expect("bpe"),
+        );
+        let goal_toks = portia_core::exo::FramedWireTokens::frame_role_text(
+            ExoRoleEnvelope::User,
+            &full_bpe,
+        );
+        let mut cot_and_invoke: Vec<u32> = vec![TOK_MESSAGE_MODEL, TOK_CONTENT_THINKING];
+        cot_and_invoke.extend(enc.encode_plain("reasoning trace").expect("bpe").into_vec());
+        cot_and_invoke.push(TOK_END_MESSAGE);
+        let invoke = portia_core::exo::FramedWireTokens::frame_exo_channel_invoke(
+            false,
+            ExoChannel::Read,
+            &enc.encode_plain("{\"spans\":[{\"path\":\"a.py\"}]}").expect("bpe"),
+        )
+        .seal_end_sampling();
+        cot_and_invoke.extend_from_slice(invoke.as_slice());
+        let act_toks =
+            portia_core::exo::FramedWireTokens::try_from_validated(cot_and_invoke)
+                .expect("valid framed turn action");
+        let obs_toks = portia_core::exo::FramedWireTokens::frame_named_tool_obs(
+            &enc.encode_plain("read").expect("bpe"),
+            &enc.encode_plain("1: x").expect("bpe"),
+        );
+
+        let parent_tree = portia_core::hylo::RoseTree {
+            label: portia_exo::ContextNode::RootSession,
+            children: vec![
+                portia_core::hylo::RoseTree {
+                    label: portia_exo::ContextNode::Byte0System {
+                        wire_text: "tools".to_string(),
+                        tokens: sys_toks,
+                        bank: CartridgeBank::ExoRole(parent_role),
+                    },
+                    children: Vec::new(),
+                },
+                portia_core::hylo::RoseTree {
+                    label: portia_exo::ContextNode::UserGoal {
+                        wire_text: goal,
+                        tokens: goal_toks,
+                        bank: CartridgeBank::Base,
+                        post_goal_snapshot: Some(SnapshotId::new("g0")),
+                    },
+                    children: Vec::new(),
+                },
+                portia_core::hylo::RoseTree {
+                    label: portia_exo::ContextNode::TurnRecord(Box::new(portia_exo::TurnRecordNode {
+                        turn_id: portia_exo::TurnId(0),
+                        pre_turn_snapshot: Some(SnapshotId::new("g0")),
+                        post_turn_snapshot: Some(SnapshotId::new("t0")),
+                        thinking_stripped: false,
+                        call: portia_exo::ExoToolCall::Read(ReadRequest {
+                            spans: NonEmptyVec::singleton(portia_exo::LineSpanSpec {
+                                path: WorkspaceRelPath::new("a.py").expect("p"),
+                                lo: None,
+                                hi: None,
+                            }),
+                        }),
+                        action_wire_text: String::new(),
+                        action_tokens: act_toks,
+                        action_bank: CartridgeBank::ExoPayload(ExoChannel::Read),
+                        action_pen: PenOwner::PayloadPen,
+                        outcome: portia_exo::ExoToolOutcome::Ok {
+                            channel: ExoChannel::Read,
+                            rendered_wire_body: "1: x".to_string(),
+                            tracked_tree_mutated: false,
+                            tracked_diff_nonempty_vs_base: false,
+                            verification_passed: false,
+                            touched_paths: Vec::new(),
+                        },
+                        obs_wire_text: "1: x".to_string(),
+                        obs_tokens: obs_toks,
+                        obs_bank: CartridgeBank::Base,
+                    })),
+                    children: Vec::new(),
+                },
+            ],
+        };
+
+        let expected_tokens: Vec<u32> = flatten_token_tape(&parent_tree)
+            .spans
+            .into_iter()
+            .flat_map(|s| s.token_ids)
+            .collect();
+        let reprefill = build_cross_role_reprefill_spans(&parent_tree, child_role);
+        let actual_tokens: Vec<u32> = reprefill
+            .iter()
+            .flat_map(|s| s.token_ids.iter().copied())
+            .collect();
+        prop_assert_eq!(actual_tokens, expected_tokens);
+
+        let role_span_count = reprefill
+            .iter()
+            .filter(|s| s.bank == CartridgeBank::ExoRole(child_role))
+            .count();
+        prop_assert!(
+            role_span_count >= 2,
+            "both Byte0 ExoRole span and Turn 0 CoT prefix must carry ExoRole(child_role)"
+        );
+        if parent_role != child_role {
+            prop_assert!(
+                !reprefill
+                    .iter()
+                    .any(|s| s.bank == CartridgeBank::ExoRole(parent_role)),
+                "zero leftover ExoRole(parent_role) spans allowed on cross-role CachedClone!"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn cross_role_cached_clone_batched_siblings_clause_spans_and_dirty_fold_hud_end_to_end() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    init_git_repo(
+        &repo,
+        &[
+            ("src/__init__.py", ""),
+            ("src/core.py", "def triple(x: int) -> int:\n    return 0\n"),
+            ("tests/__init__.py", ""),
+            ("docs/notes.md", "# Notes\n"),
+        ],
+    );
+
+    let sandbox =
+        JjSandbox::init_or_attach(InProcessGuestPort::new(&repo), WorkspaceLease::default())
+            .await
+            .expect("init colocated jj");
+
+    let mut worker = MockExoWorker::new();
+
+    // Root Turn 0: `Edit` `docs/notes.md` (dirty path #1).
+    worker.push_turn(
+        "root",
+        ScriptedTurn::json(
+            ExoChannel::Edit,
+            &EditRequest {
+                edits: NonEmptyVec::singleton(SingleFileEdit {
+                    path: WorkspaceRelPath::new("docs/notes.md").expect("path"),
+                    old: "# Notes".to_string(),
+                    new: "# Notes\nContract initialized.".to_string(),
+                    replace_all: false,
+                }),
+            },
+        ),
+    );
+    // Root Turn 1: `Fold` (`keep_last_turns(0)`) while `docs/notes.md` is uncommitted (`D6`)!
+    worker.push_turn(
+        "root",
+        ScriptedTurn::text(
+            ExoChannel::Fold,
+            "ctx.keep_goal().h2(\"Setup\", \"notes updated\").keep_last_turns(0).build()",
+        ),
+    );
+    // Root Turn 2: `Commit` seals `docs/notes.md` (`D6` clears dirty HUD; posture -> VerifiedDiff; Fork requires clean or sealed? Wait: Fork requires !posture.is_dirty(), and VerifiedDiff is !is_dirty()!).
+    worker.push_turn(
+        "root",
+        ScriptedTurn::json(
+            ExoChannel::Commit,
+            &CommitRequest {
+                message: "@scaffold notes".to_string(),
+                verify_cmd: NonEmptyVec::singleton("true".to_string()),
+            },
+        ),
+    );
+    // Root Turn 3: `Read` `src/core.py` so TurnRecord has live `<|content_thinking|>` before `CachedClone`!
+    worker.push_turn(
+        "root",
+        ScriptedTurn::json(
+            ExoChannel::Read,
+            &ReadRequest {
+                spans: NonEmptyVec::singleton(portia_exo::LineSpanSpec {
+                    path: WorkspaceRelPath::new("src/core.py").expect("path"),
+                    lo: Some(1),
+                    hi: Some(5),
+                }),
+            },
+        ),
+    );
+    // Root Turn 4: `Fork` 3 runnable leaf siblings simultaneously (`tests/spec` DoorwayFresh SpecTester,
+    // `impl/core` cross-role CachedClone Implementer, `coord/aux` same-role CachedClone Coordinator)!
+    worker.push_turn(
+        "root",
+        ScriptedTurn::json(
+            ExoChannel::Fork,
+            &ForkRequest {
+                kind: ExoForkKind::Subtasks,
+                subtasks: NonEmptyVec::from_head_tail(
+                    SubtaskSpec {
+                        name: "tests/spec".to_string(),
+                        role_stance: ExoRoleStance::SpecTester,
+                        boot_mode: ForkBootMode::DoorwayFresh,
+                        owned_paths: owned_prefixes(&["tests"]),
+                        contract: "1. Test triple(0) == 0.\n2. Test triple(7) == 21.".to_string(),
+                    },
+                    [
+                        SubtaskSpec {
+                            name: "impl/core".to_string(),
+                            role_stance: ExoRoleStance::Implementer,
+                            boot_mode: ForkBootMode::CachedClone {
+                                boot_trim_script: None,
+                            },
+                            owned_paths: owned_prefixes(&["src/core.py"]),
+                            contract: "Implement triple(x) -> x * 3 in src/core.py.".to_string(),
+                        },
+                        SubtaskSpec {
+                            name: "coord/aux".to_string(),
+                            role_stance: ExoRoleStance::Coordinator,
+                            boot_mode: ForkBootMode::CachedClone {
+                                boot_trim_script: None,
+                            },
+                            owned_paths: owned_prefixes(&["docs"]),
+                            contract: "Append release note to docs/notes.md.".to_string(),
+                        },
+                    ],
+                ),
+            },
+        ),
+    );
+
+    // All 3 siblings run 3 waves in lockstep (`Edit` -> `Python` -> `Respond`), exercising
+    // `step_runnable_siblings_batched` (`worker.generate_span_batch`) on all 3 waves!
+    worker.push_turn(
+        "tests/spec",
+        ScriptedTurn::json(
+            ExoChannel::Edit,
+            &EditRequest {
+                edits: NonEmptyVec::singleton(SingleFileEdit {
+                    path: WorkspaceRelPath::new("tests/test_core.py").expect("path"),
+                    old: String::new(),
+                    new: "from src.core import triple\ndef check():\n    assert triple(0) == 0\n    assert triple(7) == 21\n"
+                        .to_string(),
+                    replace_all: false,
+                }),
+            },
+        ),
+    );
+    worker.push_turn(
+        "tests/spec",
+        ScriptedTurn::text(
+            ExoChannel::Python,
+            "import py_compile; py_compile.compile('tests/test_core.py', doraise=True)\n",
+        ),
+    );
+    worker.push_turn(
+        "tests/spec",
+        ScriptedTurn::json(
+            ExoChannel::Respond,
+            &RespondRequest {
+                summary: "added tests/test_core.py".to_string(),
+                changed_paths: vec![WorkspaceRelPath::new("tests/test_core.py").expect("path")],
+            },
+        ),
+    );
+
+    worker.push_turn(
+        "impl/core",
+        ScriptedTurn::json(
+            ExoChannel::Edit,
+            &EditRequest {
+                edits: NonEmptyVec::singleton(SingleFileEdit {
+                    path: WorkspaceRelPath::new("src/core.py").expect("path"),
+                    old: "    return 0".to_string(),
+                    new: "    return x * 3".to_string(),
+                    replace_all: false,
+                }),
+            },
+        ),
+    );
+    worker.push_turn(
+        "impl/core",
+        ScriptedTurn::text(
+            ExoChannel::Python,
+            "from src.core import triple; assert triple(4) == 12\n",
+        ),
+    );
+    worker.push_turn(
+        "impl/core",
+        ScriptedTurn::json(
+            ExoChannel::Respond,
+            &RespondRequest {
+                summary: "implemented triple(x)".to_string(),
+                changed_paths: vec![WorkspaceRelPath::new("src/core.py").expect("path")],
+            },
+        ),
+    );
+
+    worker.push_turn(
+        "coord/aux",
+        ScriptedTurn::json(
+            ExoChannel::Edit,
+            &EditRequest {
+                edits: NonEmptyVec::singleton(SingleFileEdit {
+                    path: WorkspaceRelPath::new("docs/notes.md").expect("path"),
+                    old: "Contract initialized.".to_string(),
+                    new: "Contract initialized.\nTriple ready.".to_string(),
+                    replace_all: false,
+                }),
+            },
+        ),
+    );
+    worker.push_turn(
+        "coord/aux",
+        ScriptedTurn::text(
+            ExoChannel::Python,
+            "assert 'Triple ready.' in open('docs/notes.md').read()\n",
+        ),
+    );
+    worker.push_turn(
+        "coord/aux",
+        ScriptedTurn::json(
+            ExoChannel::Respond,
+            &RespondRequest {
+                summary: "updated docs/notes.md".to_string(),
+                changed_paths: vec![WorkspaceRelPath::new("docs/notes.md").expect("path")],
+            },
+        ),
+    );
+
+    // Root post-OctoMerge verification + `Respond`!
+    worker.push_turn(
+        "root",
+        ScriptedTurn::text(
+            ExoChannel::Python,
+            "from tests.test_core import check; check()\nassert 'Triple ready.' in open('docs/notes.md').read()\n",
+        ),
+    );
+    worker.push_turn(
+        "root",
+        ScriptedTurn::json(
+            ExoChannel::Respond,
+            &RespondRequest {
+                summary: "verified triple + tests + docs".to_string(),
+                changed_paths: vec![
+                    WorkspaceRelPath::new("src/core.py").expect("path"),
+                    WorkspaceRelPath::new("tests/test_core.py").expect("path"),
+                    WorkspaceRelPath::new("docs/notes.md").expect("path"),
+                ],
+            },
+        ),
+    );
+
+    let multi_clause_goal = concat!(
+        "# Triple Module Specification\n\n",
+        "1. Implement `triple(x: int) -> int` in `src/core.py`.\n",
+        "2. Add unit assertions in `tests/test_core.py`.\n",
+        "3. Document completion in `docs/notes.md`.\n"
+    );
+
+    let mut scheduler = ActorScheduler::boot_root(
+        &mut worker,
+        sandbox,
+        multi_clause_goal,
+        TmlReasoningEffort::XHigh099,
+        ActorSchedulerConfig {
+            max_tree_depth: 3,
+            max_concurrent_gpu_slots: 3,
+            max_children_per_fork: 4,
+            max_total_turns: 40,
+        },
+        2026,
+        Arc::new(BytePlusOneBpeEncoder),
+    )
+    .await
+    .expect("boot_root");
+
+    let root_clause_spans = scheduler
+        .node(scheduler.root_id())
+        .expect("root")
+        .episode
+        .clause_token_spans
+        .clone();
+    assert!(
+        root_clause_spans.len() >= 3,
+        "root clause_token_spans must segment numbered specification clauses: {:?}",
+        root_clause_spans
+    );
+
+    let receipt = scheduler
+        .run_until_root_done(&mut worker)
+        .await
+        .expect("run_until_root_done");
+    assert!(matches!(receipt.root_status, ActorRunStatus::Completed { .. }));
+    assert!(
+        receipt.turn_records.iter().all(|r| r.outcome_ok),
+        "all turns must succeed: {:?}",
+        receipt.turn_records
+    );
+
+    // Verify `D6`: Root Fold HUD on Turn 1 (`before Commit`) surfaced `dirty@<rev>=[docs/notes.md]`,
+    // and after `Commit` (Turn 3 `Read`) `dirty@` was cleared!
+    let root_huds = worker
+        .observed_fold_huds_by_slot
+        .get("root")
+        .expect("observed Fold HUDs on root");
+    assert!(
+        root_huds[0].contains("dirty@") && root_huds[0].contains("[docs/notes.md]"),
+        "expected dirty@<rev>=[docs/notes.md] in pre-Commit Fold HUD, got {:?}",
+        root_huds[0]
+    );
+    assert!(
+        root_huds.iter().skip(1).any(|h| !h.contains("dirty@")),
+        "expected dirty@ to clear after Commit in subsequent Fold HUDs: {:?}",
+        root_huds
+    );
+
+    // Verify `D3`: Cross-role `CachedClone` (`impl/core`: Coordinator -> Implementer) called
+    // `clone_kv_slot_with_role` with `Some(ExoRole(Implementer))` and non-empty `reprefill_spans`,
+    // while same-role `CachedClone` (`coord/aux`: Coordinator -> Coordinator) used plain `clone_kv_slot`!
+    assert_eq!(
+        worker.cloned_with_role_calls.len(),
+        1,
+        "only cross-role CachedClone (`impl/core`) should call clone_kv_slot_with_role, got {:?}",
+        worker.cloned_with_role_calls
+    );
+    let (src_slot, dst_slot, dst_role, reprefill_spans) = &worker.cloned_with_role_calls[0];
+    assert_eq!(src_slot, "root");
+    assert_eq!(dst_slot, "impl+core");
+    assert_eq!(
+        *dst_role,
+        Some(CartridgeBank::ExoRole(ExoRoleStance::Implementer))
+    );
+    assert!(!reprefill_spans.is_empty());
+    assert!(
+        reprefill_spans
+            .iter()
+            .any(|s| s.bank == CartridgeBank::ExoRole(ExoRoleStance::Implementer)),
+        "reprefill_spans must substitute ExoRole(Implementer) on retained CoT spans"
+    );
+    assert!(
+        !reprefill_spans
+            .iter()
+            .any(|s| s.bank == CartridgeBank::ExoRole(ExoRoleStance::Coordinator)),
+        "reprefill_spans must leave zero ExoRole(Coordinator) spans"
+    );
+    assert!(
+        worker
+            .cloned_pairs
+            .contains(&("root".to_string(), "coord+aux".to_string())),
+        "same-role CachedClone (`coord/aux`) must call plain clone_kv_slot"
+    );
+
+    // Verify `D4`: All 3 sibling waves executed via 1 batched `generate_span_batch` call of width 3!
+    let expected_batch = vec![
+        "tests+spec".to_string(),
+        "impl+core".to_string(),
+        "coord+aux".to_string(),
+    ];
+    assert_eq!(
+        worker.batched_span_slots,
+        vec![
+            expected_batch.clone(),
+            expected_batch.clone(),
+            expected_batch,
+        ],
+        "expected 3 batched sibling GPU passes across SpecTester ⋈ Implementer ⋈ Coordinator"
+    );
+    assert!(worker.max_observed_resident_gpu_slots <= 3);
+
+    // Verify `D5`: `CachedClone` children propagated `root.clause_token_spans`, while `DoorwayFresh`
+    // (`tests/spec`) computed fresh `clause_token_spans` over its `DoorwayCharter`!
+    let impl_node = scheduler
+        .node(&ActorNodeId(ActorId::new("impl/core").expect("id")))
+        .expect("impl/core");
+    let aux_node = scheduler
+        .node(&ActorNodeId(ActorId::new("coord/aux").expect("id")))
+        .expect("coord/aux");
+    let spec_node = scheduler
+        .node(&ActorNodeId(ActorId::new("tests/spec").expect("id")))
+        .expect("tests/spec");
+    assert_eq!(impl_node.episode.clause_token_spans, root_clause_spans);
+    assert_eq!(aux_node.episode.clause_token_spans, root_clause_spans);
+    assert!(
+        spec_node.episode.clause_token_spans.len() >= 2,
+        "DoorwayFresh child must extract clause_token_spans over its DoorwayCharter: {:?}",
+        spec_node.episode.clause_token_spans
+    );
+    assert_ne!(spec_node.episode.clause_token_spans, root_clause_spans);
 }
 

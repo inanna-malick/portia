@@ -468,3 +468,253 @@ fn three_act_portfolio_and_24_world_calibration_bank_save_verify_and_load_end_to
     assert_eq!(cal_bank.trees.len(), 24);
     crate::nursery_cmd::assert_bank_distribution(&eval_bank, &cal_bank);
 }
+
+#[test]
+fn trace_cli_queries_parquet_sqlite_and_jsonl_under_200_tokens() {
+    use crate::{render_trace_subcommand, MAX_TRACE_CLI_TOKENS};
+    use portia_compiler::model_identity::resolve_default_worker_python;
+    use portia_exo::scheduler::{estimate_charter_tokens, ActorTurnStreamRecord};
+    use portia_exo::{ActorId, ExoChannel, ExoRoleStance, TurnId, WorktreePosture};
+    use std::process::Command;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let parquet_dir = tmp.path().join("parquet_bundle");
+    std::fs::create_dir_all(&parquet_dir).expect("mkdir parquet_bundle");
+
+    let ws_script = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../scripts/portia_inkling_stdio_worker.py");
+    let python_bin = resolve_default_worker_python(Some(&ws_script));
+
+    // 1. Materialize real `{anchors.parquet, expert_fires.parquet, attn_spans.parquet}` via pyarrow!
+    let make_pq_py = r#"
+import os, sys
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+d = sys.argv[1]
+anchors = pa.Table.from_pylist([
+    {
+        "anchor_id": 1, "arm": "base", "task_id": "task-alpha", "actor_id": "root",
+        "actor_path": "/root", "role_stance": "coordinator", "turn_seq": 0, "tok_idx": 10,
+        "channel": "fork", "mutated": False, "bounced": False, "h0_pass": False,
+        "v41_whitened_max_lag4_cos": 0.42, "obs_preview": "spawned children", "payload_preview": ""
+    },
+    {
+        "anchor_id": 2, "arm": "base", "task_id": "task-alpha", "actor_id": "tests/spec",
+        "actor_path": "/root/tests/spec", "role_stance": "spec_tester", "turn_seq": 1, "tok_idx": 20,
+        "channel": "edit", "mutated": True, "bounced": False, "h0_pass": True,
+        "v41_whitened_max_lag4_cos": 0.55, "obs_preview": "wrote tests", "payload_preview": ""
+    },
+    {
+        "anchor_id": 3, "arm": "base", "task_id": "task-alpha", "actor_id": "impl/api",
+        "actor_path": "/root/impl/api", "role_stance": "implementer", "turn_seq": 1, "tok_idx": 24,
+        "channel": "bash", "mutated": True, "bounced": False, "h0_pass": False,
+        "v41_whitened_max_lag4_cos": 0.992, "obs_preview": "exit 1", "payload_preview": ""
+    },
+    {
+        "anchor_id": 4, "arm": "base", "task_id": "task-alpha", "actor_id": "impl/api/helper",
+        "actor_path": "/root/impl/api/helper", "role_stance": "reviewer", "turn_seq": 2, "tok_idx": 30,
+        "channel": "respond", "mutated": False, "bounced": True, "h0_pass": False,
+        "v41_whitened_max_lag4_cos": 0.31, "obs_preview": "integration_unverified", "payload_preview": ""
+    },
+    {
+        "anchor_id": 5, "arm": "patched", "task_id": "task-beta", "actor_id": "root",
+        "actor_path": "/root", "role_stance": "coordinator", "turn_seq": 0, "tok_idx": 12,
+        "channel": "respond", "mutated": True, "bounced": False, "h0_pass": True,
+        "v41_whitened_max_lag4_cos": 0.25, "obs_preview": "all green", "payload_preview": ""
+    },
+])
+pq.write_table(anchors, os.path.join(d, "anchors.parquet"))
+
+experts = pa.Table.from_pylist([
+    {"anchor_id": 3, "visit_idx": 41, "expert_id": 17, "gate_weight": 0.72},
+    {"anchor_id": 5, "visit_idx": 41, "expert_id": 4, "gate_weight": 0.81},
+])
+pq.write_table(experts, os.path.join(d, "expert_fires.parquet"))
+
+attn = pa.Table.from_pylist([
+    {"anchor_id": 3, "visit_idx": 23, "span_kind": "goal_clause_0", "attn_mass": 0.012},
+    {"anchor_id": 5, "visit_idx": 23, "span_kind": "goal_clause_0", "attn_mass": 0.340},
+])
+pq.write_table(attn, os.path.join(d, "attn_spans.parquet"))
+"#;
+    let pq_out = Command::new(&python_bin)
+        .args(["-c", make_pq_py, parquet_dir.to_str().expect("utf8")])
+        .output()
+        .expect("spawn python pyarrow writer");
+    assert!(
+        pq_out.status.success(),
+        "pyarrow writer failed: {}",
+        String::from_utf8_lossy(&pq_out.stderr)
+    );
+
+    // 2. Verify `portia-lab trace status --dir <parquet_dir>`:
+    let LabCommands::Trace { action: status_act } = LabCli::try_parse_from([
+        "portia-lab",
+        "trace",
+        "status",
+        "--dir",
+        parquet_dir.to_str().unwrap(),
+    ])
+    .expect("parse trace status")
+    .command
+    else {
+        panic!("expected Trace command");
+    };
+    let status_md = render_trace_subcommand(&status_act).expect("render status");
+    assert!(status_md.contains("base") && status_md.contains("patched"));
+    assert!(
+        estimate_charter_tokens(&status_md) <= MAX_TRACE_CLI_TOKENS,
+        "trace status exceeded 200 tokens ({}):\n{status_md}",
+        estimate_charter_tokens(&status_md)
+    );
+
+    // 3. Verify `portia-lab trace tree --task task-alpha --dir <parquet_dir>` recursive CTE:
+    let LabCommands::Trace { action: tree_act } = LabCli::try_parse_from([
+        "portia-lab",
+        "trace",
+        "tree",
+        "--task",
+        "task-alpha",
+        "--dir",
+        parquet_dir.to_str().unwrap(),
+    ])
+    .expect("parse trace tree")
+    .command
+    else {
+        panic!("expected Trace command");
+    };
+    let tree_md = render_trace_subcommand(&tree_act).expect("render tree");
+    assert!(tree_md.contains("root"), "tree_md:\n{tree_md}");
+    assert!(tree_md.contains("+- impl/api"), "tree_md:\n{tree_md}");
+    assert!(
+        tree_md.contains("  +- impl/api/helper"),
+        "expected depth-2 indentation in tree_md:\n{tree_md}"
+    );
+    assert!(tree_md.contains("+- tests/spec"), "tree_md:\n{tree_md}");
+    assert!(estimate_charter_tokens(&tree_md) <= MAX_TRACE_CLI_TOKENS);
+
+    // 4. Verify `portia-lab trace flares --dir <parquet_dir>` surfaces all 3 flare buckets:
+    let LabCommands::Trace { action: flares_act } = LabCli::try_parse_from([
+        "portia-lab",
+        "trace",
+        "flares",
+        "--dir",
+        parquet_dir.to_str().unwrap(),
+    ])
+    .expect("parse trace flares")
+    .command
+    else {
+        panic!("expected Trace command");
+    };
+    let flares_md = render_trace_subcommand(&flares_act).expect("render flares");
+    assert!(flares_md.contains("v41_rut=1"), "missing v41_rut in:\n{flares_md}");
+    assert!(flares_md.contains("l23_drop=1"), "missing l23_drop in:\n{flares_md}");
+    assert!(
+        flares_md.contains("unverified_merge=1"),
+        "missing unverified_merge in:\n{flares_md}"
+    );
+    assert!(estimate_charter_tokens(&flares_md) <= MAX_TRACE_CLI_TOKENS);
+
+    // 5. Verify `portia-lab trace sql` joins `anchors` + `expert_fires` AND caps huge 500-row queries <= 200 tokens!
+    let LabCommands::Trace { action: sql_join } = LabCli::try_parse_from([
+        "portia-lab",
+        "trace",
+        "sql",
+        "SELECT a.task_id, e.expert_id, e.gate_weight FROM expert_fires e JOIN anchors a USING (anchor_id) ORDER BY e.gate_weight DESC",
+        "--dir",
+        parquet_dir.to_str().unwrap(),
+    ])
+    .expect("parse trace sql join")
+    .command
+    else {
+        panic!("expected Trace command");
+    };
+    let join_md = render_trace_subcommand(&sql_join).expect("render sql join");
+    assert!(join_md.contains("task-beta") && join_md.contains("0.810"));
+    assert!(estimate_charter_tokens(&join_md) <= MAX_TRACE_CLI_TOKENS);
+
+    let LabCommands::Trace { action: sql_big } = LabCli::try_parse_from([
+        "portia-lab",
+        "trace",
+        "sql",
+        "SELECT i, 'very_long_diagnostic_payload_column_' || CAST(i AS VARCHAR) AS msg, i * 7 AS score FROM range(500) tbl(i)",
+        "--dir",
+        parquet_dir.to_str().unwrap(),
+        "--max-rows",
+        "120",
+    ])
+    .expect("parse trace sql big")
+    .command
+    else {
+        panic!("expected Trace command");
+    };
+    let big_md = render_trace_subcommand(&sql_big).expect("render big sql");
+    assert!(big_md.contains("... (+"));
+    assert!(
+        estimate_charter_tokens(&big_md) <= MAX_TRACE_CLI_TOKENS,
+        "huge SQL query exceeded 200-token cap ({}):\n{big_md}",
+        estimate_charter_tokens(&big_md)
+    );
+
+    // 6. Verify `turns_stream.jsonl`-only fallback (`status`, `tree`, `flares`) under 200 tokens!
+    let jsonl_dir = tmp.path().join("jsonl_bundle");
+    std::fs::create_dir_all(&jsonl_dir).expect("mkdir jsonl_bundle");
+    let jsonl_file = jsonl_dir.join("turns_stream.jsonl");
+    let sample_rec = serde_json::json!({
+        "episode_id": "ep-jsonl-1",
+        "global_step": 0,
+        "actor_id": "root",
+        "parent_actor_id": null,
+        "turn_id": 0,
+        "role_stance": "coordinator",
+        "channel": "fork",
+        "bank_spans": [],
+        "pre_turn_jj_op_id": "op0",
+        "jj_op_id": "op1",
+        "jj_commit_id": "c1",
+        "rng_seed": 1,
+        "posture_after": "integration_unverified",
+        "outcome_ok": true,
+        "deflation_spec_sha16": "0123456789abcdef",
+        "visit41_anchor_id": 1,
+        "v41_whitened_max_lag4_cos": 0.995,
+        "l23_clause_attn_mass": [0.01, 0.25]
+    });
+    let _ = ActorTurnStreamRecord {
+        global_step: 0,
+        actor_id: ActorId::root(),
+        parent_actor_id: None,
+        turn_id: TurnId(0),
+        role_stance: ExoRoleStance::Coordinator,
+        channel: ExoChannel::Fork,
+        bank_spans: Vec::new(),
+        pre_turn_jj_op_id: "op0".to_string(),
+        jj_op_id: "op1".to_string(),
+        jj_commit_id: "c1".to_string(),
+        rng_seed: 1,
+        posture_after: WorktreePosture::IntegrationUnverified,
+        outcome_ok: true,
+        deflation_spec_sha16: Some("0123456789abcdef".to_string()),
+        visit41_anchor_id: Some(1),
+        v41_whitened_max_lag4_cos: Some(0.995),
+        l23_clause_attn_mass: vec![0.01, 0.25],
+    };
+    std::fs::write(&jsonl_file, format!("{sample_rec}\n")).expect("write jsonl");
+
+    let LabCommands::Trace { action: jl_flares } = LabCli::try_parse_from([
+        "portia-lab",
+        "trace",
+        "flares",
+        "--jsonl",
+        jsonl_file.to_str().unwrap(),
+    ])
+    .expect("parse jsonl flares")
+    .command
+    else {
+        panic!("expected Trace command");
+    };
+    let jl_md = render_trace_subcommand(&jl_flares).expect("render jsonl flares");
+    assert!(jl_md.contains("v41_rut=1") && jl_md.contains("l23_drop=1") && jl_md.contains("unverified_merge=1"));
+    assert!(estimate_charter_tokens(&jl_md) <= MAX_TRACE_CLI_TOKENS);
+}

@@ -11,7 +11,7 @@ use crate::schema::{
 use crate::types::{
     BashRequest, CommitRequest, EditRequest, EscalateRequest, ExoToolCall, FoldRequest,
     ForkRequest, MsgParentRequest, MsgSubagentRequest, PythonRequest, ReadRequest, RespondRequest,
-    RewindRequest, RgRequest, TurnId,
+    RewindRequest, RgRequest, TurnId, WorkspaceRelPath,
 };
 use portia_core::exo::{
     decode_strict_json_object, ExoChannel, ExoIsaBranchSpec, ExoPlanGearShiftSpec,
@@ -85,13 +85,41 @@ fn default_plan_header_for_channel(channel: ExoChannel) -> Option<&'static str> 
     }
 }
 
-/// Format the live `[kv=...]` HUD banner injected on `ExoChannel::Fold` (`PostPlanPrefill`).
+/// Live context and uncommitted-edit telemetry rendered into the `ExoChannel::Fold` HUD (`D6`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FoldHudTelemetry<'a> {
+    pub context_tree: Option<&'a ContextTree>,
+    pub turns_elapsed: u32,
+    pub collapsible_turns: u32,
+    pub uncommitted_dirty_paths: &'a [WorkspaceRelPath],
+    pub dirty_base_rev_short: Option<&'a str>,
+}
+
+/// Format the live `[kv=...]` HUD banner injected on `ExoChannel::Fold` (`PostPlanPrefill`),
+/// appending `dirty@{rev}=[path1, path2]` whenever `uncommitted_dirty_paths` is non-empty (`D6`).
 #[must_use]
 pub fn format_fold_kv_hud(
     context_tree: Option<&ContextTree>,
     turns_elapsed: u32,
     collapsible_turns: u32,
+    uncommitted_dirty_paths: &[WorkspaceRelPath],
+    dirty_base_rev_short: Option<&str>,
 ) -> String {
+    let dirty_suffix = if uncommitted_dirty_paths.is_empty() {
+        String::new()
+    } else {
+        let rev = dirty_base_rev_short
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("HEAD");
+        let joined = uncommitted_dirty_paths
+            .iter()
+            .map(WorkspaceRelPath::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(" dirty@{rev}=[{joined}]")
+    };
+
     match context_tree {
         Some(tree) => {
             let total_tokens = flatten_token_tape(tree).total_tokens;
@@ -113,19 +141,21 @@ pub fn format_fold_kv_hud(
                 _ => "none".to_string(),
             };
             format!(
-                "[kv={total_tokens} turns={turns_desc} collapsible={collapsible_turns}]\n"
+                "[kv={total_tokens} turns={turns_desc} collapsible={collapsible_turns}{dirty_suffix}]\n"
             )
         }
-        None => format!("[kv=live turns_elapsed={turns_elapsed} collapsible={collapsible_turns}]\n"),
+        None => format!(
+            "[kv=live turns_elapsed={turns_elapsed} collapsible={collapsible_turns}{dirty_suffix}]\n"
+        ),
     }
 }
 
 /// Lower `legal` into per-opcode [`ExoIsaBranchSpec`] descriptors with optional live `[kv=...]`
-/// HUD telemetry injected onto `ExoChannel::Fold`.
+/// HUD telemetry (including `dirty@{rev}=[...]` uncommitted-edit awareness) injected onto `ExoChannel::Fold`.
 pub fn build_exo_isa_branches_with_hud(
     legal: &LegalExoChannelSet,
     arm_visit41_deflator: bool,
-    fold_hud_context: Option<(&ContextTree, u32, u32)>,
+    fold_hud_context: Option<FoldHudTelemetry<'_>>,
 ) -> Result<Vec<ExoIsaBranchSpec>, HarnessInternalError> {
     if legal.is_empty() {
         return Err(HarnessInternalError::SchemaLowering {
@@ -145,10 +175,14 @@ pub fn build_exo_isa_branches_with_hud(
                 arm_visit41_deflator: arm_for_channel,
             });
         let prefill_hud_text = (channel == ExoChannel::Fold).then(|| match fold_hud_context {
-            Some((tree, turns_elapsed, collapsible)) => {
-                format_fold_kv_hud(Some(tree), turns_elapsed, collapsible)
-            }
-            None => format_fold_kv_hud(None, 1, 1),
+            Some(hud) => format_fold_kv_hud(
+                hud.context_tree,
+                hud.turns_elapsed,
+                hud.collapsible_turns,
+                hud.uncommitted_dirty_paths,
+                hud.dirty_base_rev_short,
+            ),
+            None => format_fold_kv_hud(None, 1, 1, &[], None),
         });
         branches.push(ExoIsaBranchSpec {
             channel,

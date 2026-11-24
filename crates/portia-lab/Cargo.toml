@@ -10,6 +10,7 @@ hex.workspace = true
 nix.workspace = true
 portia-exo = { path = "../portia-exo" }
 portia-rust-ast = { path = "../portia-rust-ast" }
+safetensors.workspace = true
 sha2.workspace = true
 lark-bpe-proptest = { path = "../lark-bpe-proptest" }
 portia-core = { path = "../portia-core" }

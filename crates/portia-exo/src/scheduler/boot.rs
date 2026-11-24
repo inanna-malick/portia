@@ -17,11 +17,14 @@ use crate::types::{
     SubtaskSpec, WorkspaceLease, WorkspaceRelPath,
 };
 use portia_core::exo::{
-    ExoForkKind, ExoRoleEnvelope, FramedWireTokens, KvSlotId, PlainBpeTokens, SnapshotId,
-    TmlReasoningEffort, DEFAULT_EXO_KERNEL_CARD, EXO_TOOL_DECLARE_XML,
+    ExoForkKind, ExoRoleEnvelope, FramedWireTokens, KvSlotId, PlainBpeTokens, ReplaySuffixSpan,
+    SnapshotId, TmlReasoningEffort, DEFAULT_EXO_KERNEL_CARD, EXO_TOOL_DECLARE_XML,
+    TOK_CONTENT_THINKING, TOK_END_MESSAGE, TOK_MESSAGE_MODEL,
 };
 use portia_core::hylo::{CollapsibleExt, RoseFrame, RoseTree};
-use portia_core::{CartridgeBank, ExoRoleStance, KvPrefillDisposition, LotlNormalizedWireChunk, PenOwner};
+use portia_core::{
+    CartridgeBank, ExoRoleStance, KvPrefillDisposition, LotlNormalizedWireChunk, PenOwner,
+};
 use portia_runtime::{CaptureRequest, SplicedKvSlotOutcome, WorkerTransport};
 
 /// Hard upper bound (`< 450` tokens) on a `DoorwayFresh` subagent `Charter` (`Spec 01 §3`).
@@ -56,6 +59,288 @@ pub fn estimate_charter_tokens(text: &str) -> usize {
     let word_est = text.split_whitespace().count().saturating_mul(4).div_ceil(3);
     let byte_est = text.len().div_ceil(4);
     word_est.max(byte_est)
+}
+
+fn is_horizontal_rule_line(trimmed: &str) -> bool {
+    let bytes = trimmed.as_bytes();
+    bytes.len() >= 3
+        && (bytes.iter().all(|&b| b == b'-')
+            || bytes.iter().all(|&b| b == b'*')
+            || bytes.iter().all(|&b| b == b'='))
+}
+
+fn starts_numbered_or_lettered_clause(trimmed: &str) -> bool {
+    if let Some(rest) = trimmed.strip_prefix('(') {
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if (1..=4).contains(&digits) {
+            let after = &rest[digits..];
+            if after.starts_with(") ") || after.starts_with(")\t") {
+                return true;
+            }
+        }
+        if rest.len() >= 3
+            && rest.as_bytes()[0].is_ascii_alphabetic()
+            && (rest[1..].starts_with(") ") || rest[1..].starts_with(")\t"))
+        {
+            return true;
+        }
+        return false;
+    }
+
+    let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
+    if (1..=4).contains(&digits) {
+        let after = &trimmed[digits..];
+        if after.starts_with(". ")
+            || after.starts_with(".\t")
+            || after.starts_with(") ")
+            || after.starts_with(")\t")
+        {
+            return true;
+        }
+    }
+
+    trimmed.len() >= 3
+        && trimmed.as_bytes()[0].is_ascii_lowercase()
+        && (trimmed[1..].starts_with(") ") || trimmed[1..].starts_with(")\t"))
+}
+
+fn starts_new_clause_line(trimmed: &str) -> bool {
+    trimmed.starts_with('#')
+        || trimmed.starts_with("- ")
+        || trimmed.starts_with("* ")
+        || trimmed.starts_with("+ ")
+        || trimmed.starts_with("• ")
+        || starts_numbered_or_lettered_clause(trimmed)
+        || trimmed.starts_with("Charter from ")
+        || trimmed.starts_with("Stance: ")
+        || trimmed.starts_with("Owned paths: ")
+        || trimmed.starts_with("Contract: ")
+        || trimmed.starts_with("@scaffold diff:")
+}
+
+/// Segment `goal_or_charter_text` into specification clauses (headings, numbered/bulleted items,
+/// structured `DoorwayCharter` fields, and blank-line-separated paragraphs while keeping fenced
+/// code blocks intact) and return half-open `(start_tok, end_tok)` BPE token spans offset by
+/// `prefix_offset` (`D5`).
+#[must_use]
+pub fn extract_clause_token_spans(
+    prefix_offset: usize,
+    goal_or_charter_text: &str,
+    encoder: &dyn PlainBpeEncoder,
+) -> Vec<(usize, usize)> {
+    if goal_or_charter_text.trim().is_empty() {
+        return Vec::new();
+    }
+    let Ok(full_tokens) = encoder.encode_plain(goal_or_charter_text) else {
+        return Vec::new();
+    };
+    let full_tok_len = full_tokens.len();
+    if full_tok_len == 0 {
+        return Vec::new();
+    }
+
+    let mut raw_byte_spans: Vec<(usize, usize)> = Vec::new();
+    let mut open_span: Option<(usize, usize)> = None;
+    let mut active_fence: Option<&'static str> = None;
+    let mut byte_cursor = 0usize;
+
+    for raw_line in goal_or_charter_text.split_inclusive('\n') {
+        let line_start = byte_cursor;
+        let line_end = byte_cursor + raw_line.len();
+        byte_cursor = line_end;
+        let trimmed = raw_line.trim();
+
+        if let Some(fence_marker) = active_fence {
+            open_span = Some(match open_span {
+                Some((s, _)) => (s, line_end),
+                None => (line_start, line_end),
+            });
+            if trimmed.starts_with(fence_marker) {
+                active_fence = None;
+            }
+            continue;
+        }
+
+        if trimmed.starts_with("```") {
+            active_fence = Some("```");
+            open_span = Some(match open_span {
+                Some((s, _)) => (s, line_end),
+                None => (line_start, line_end),
+            });
+            continue;
+        }
+        if trimmed.starts_with("~~~") {
+            active_fence = Some("~~~");
+            open_span = Some(match open_span {
+                Some((s, _)) => (s, line_end),
+                None => (line_start, line_end),
+            });
+            continue;
+        }
+
+        if trimmed.is_empty() || is_horizontal_rule_line(trimmed) {
+            if let Some(span) = open_span.take() {
+                raw_byte_spans.push(span);
+            }
+            continue;
+        }
+
+        if starts_new_clause_line(trimmed) {
+            if let Some(span) = open_span.take() {
+                raw_byte_spans.push(span);
+            }
+            open_span = Some((line_start, line_end));
+        } else {
+            open_span = Some(match open_span {
+                Some((s, _)) => (s, line_end),
+                None => (line_start, line_end),
+            });
+        }
+    }
+    if let Some(span) = open_span.take() {
+        raw_byte_spans.push(span);
+    }
+
+    let mut token_spans: Vec<(usize, usize)> = Vec::with_capacity(raw_byte_spans.len());
+    let mut prev_hi = 0usize;
+
+    for (raw_s, raw_e) in raw_byte_spans {
+        let slice = &goal_or_charter_text[raw_s..raw_e];
+        let trimmed_start_slice = slice.trim_start();
+        if trimmed_start_slice.is_empty() {
+            continue;
+        }
+        let lead_ws = slice.len() - trimmed_start_slice.len();
+        let trimmed_both = trimmed_start_slice.trim_end();
+        let trail_ws = trimmed_start_slice.len() - trimmed_both.len();
+        let byte_lo = raw_s + lead_ws;
+        let byte_hi = raw_e.saturating_sub(trail_ws);
+        if byte_lo >= byte_hi {
+            continue;
+        }
+
+        let rel_lo = if byte_lo == 0 {
+            0
+        } else {
+            encoder
+                .encode_plain(&goal_or_charter_text[..byte_lo])
+                .map_or(0, |t| t.len())
+                .min(full_tok_len)
+        };
+        let rel_hi = if byte_hi >= goal_or_charter_text.len() {
+            full_tok_len
+        } else {
+            encoder
+                .encode_plain(&goal_or_charter_text[..byte_hi])
+                .map_or(full_tok_len, |t| t.len())
+                .min(full_tok_len)
+        };
+
+        let lo = rel_lo.max(prev_hi);
+        let hi = rel_hi.max(lo);
+        if hi > lo {
+            token_spans.push((prefix_offset + lo, prefix_offset + hi));
+            prev_hi = hi;
+        }
+    }
+
+    if token_spans.is_empty() {
+        token_spans.push((prefix_offset, prefix_offset + full_tok_len));
+    }
+    token_spans
+}
+
+/// Extract coalesced [`ReplaySuffixSpan`]s from `parent_context_tree`, substituting
+/// `CartridgeBank::ExoRole(child_role_stance)` onto `ExoRole(_)` spans (and retained
+/// `<|content_thinking|>` prefixes inside `TurnRecord`s) for cross-role `CachedClone` (`D3`).
+#[must_use]
+pub fn build_cross_role_reprefill_spans(
+    parent_context_tree: &ContextTree,
+    child_role_stance: ExoRoleStance,
+) -> Vec<ReplaySuffixSpan> {
+    let target_role_bank = CartridgeBank::ExoRole(child_role_stance);
+    let remap_bank = |bank: CartridgeBank| match bank {
+        CartridgeBank::ExoRole(_) => target_role_bank,
+        other @ (CartridgeBank::Base
+        | CartridgeBank::OrientTrunk
+        | CartridgeBank::ModePlan(_)
+        | CartridgeBank::ModePayload(_)
+        | CartridgeBank::ExoPlan(_)
+        | CartridgeBank::ExoPayload(_)
+        | CartridgeBank::PrefillSegment(_)) => other,
+    };
+
+    let raw_spans: Vec<ReplaySuffixSpan> =
+        parent_context_tree.collapse_frames(|RoseFrame { label, children }| {
+            let mut segs: Vec<ReplaySuffixSpan> = Vec::new();
+            let mut push_seg = |bank: CartridgeBank, pen: PenOwner, toks: &[u32]| {
+                if !toks.is_empty() {
+                    segs.push(ReplaySuffixSpan {
+                        bank,
+                        pen,
+                        token_ids: toks.to_vec(),
+                    });
+                }
+            };
+            match label {
+                ContextNode::RootSession => {}
+                ContextNode::Byte0System { tokens, bank, .. }
+                | ContextNode::UserGoal { tokens, bank, .. } => {
+                    let b = remap_bank(bank);
+                    push_seg(b, b.default_pen_owner(), tokens.as_slice());
+                }
+                ContextNode::FoldedSection { tokens, .. }
+                | ContextNode::PinnedFileExcerpt { tokens, .. } => {
+                    push_seg(
+                        CartridgeBank::Base,
+                        PenOwner::HarnessPen,
+                        tokens.as_slice(),
+                    );
+                }
+                ContextNode::TurnRecord(rec) => {
+                    let toks = rec.action_tokens.as_slice();
+                    if !rec.thinking_stripped
+                        && toks.len() >= 3
+                        && toks[0] == TOK_MESSAGE_MODEL
+                        && toks[1] == TOK_CONTENT_THINKING
+                    {
+                        if let Some(end_rel) =
+                            toks[2..].iter().position(|&t| t == TOK_END_MESSAGE)
+                        {
+                            let think_split = 2 + end_rel;
+                            push_seg(target_role_bank, PenOwner::PayloadPen, &toks[..think_split]);
+                            push_seg(
+                                remap_bank(rec.action_bank),
+                                rec.action_pen,
+                                &toks[think_split..],
+                            );
+                        } else {
+                            push_seg(remap_bank(rec.action_bank), rec.action_pen, toks);
+                        }
+                    } else {
+                        push_seg(remap_bank(rec.action_bank), rec.action_pen, toks);
+                    }
+                    let ob = remap_bank(rec.obs_bank);
+                    push_seg(ob, ob.default_pen_owner(), rec.obs_tokens.as_slice());
+                }
+            }
+            for child_segs in children {
+                segs.extend(child_segs);
+            }
+            segs
+        });
+
+    let mut coalesced: Vec<ReplaySuffixSpan> = Vec::with_capacity(raw_spans.len());
+    for span in raw_spans {
+        if let Some(last) = coalesced.last_mut() {
+            if last.bank == span.bank && last.pen == span.pen {
+                last.token_ids.extend_from_slice(&span.token_ids);
+                continue;
+            }
+        }
+        coalesced.push(span);
+    }
+    coalesced
 }
 
 fn truncate_to_token_budget(raw: &str, max_tokens: usize, max_chars: usize) -> String {
@@ -267,6 +552,7 @@ pub fn boot_root_actor_slot<W: WorkerTransport + ?Sized>(
         &encode_plain_internal(bpe_encoder, &safe_goal)?,
     );
 
+    let goal_body_offset = sys_tokens.len() + 2;
     let context_tree = RoseTree {
         label: ContextNode::RootSession,
         children: vec![
@@ -298,6 +584,8 @@ pub fn boot_root_actor_slot<W: WorkerTransport + ?Sized>(
     };
     let mut state = ExoEpisodeState::new(epistemic, context_tree);
     state.effort = effort;
+    state.clause_token_spans =
+        extract_clause_token_spans(goal_body_offset, &safe_goal, bpe_encoder);
 
     let initial_wire = format!(
         "<|message_system|>tool_declare<|content_xml|>{EXO_TOOL_DECLARE_XML}<|end_message|>\
@@ -349,6 +637,7 @@ pub fn boot_doorway_fresh_child<W: WorkerTransport + ?Sized>(
         ExoRoleEnvelope::Parent,
         &encode_plain_internal(bpe_encoder, &charter.wire_body)?,
     );
+    let charter_body_offset = sys_tokens.len() + 2;
     let context_tree = RoseTree {
         label: ContextNode::RootSession,
         children: vec![
@@ -381,6 +670,8 @@ pub fn boot_doorway_fresh_child<W: WorkerTransport + ?Sized>(
     };
     let mut state = ExoEpisodeState::new(epistemic, context_tree);
     state.effort = effort;
+    state.clause_token_spans =
+        extract_clause_token_spans(charter_body_offset, &charter.wire_body, bpe_encoder);
 
     let parent_tok = ExoRoleEnvelope::Parent.token_str();
     let initial_wire = format!(
@@ -477,13 +768,17 @@ pub async fn resolve_fold_pin_cache<P: GuestExecPort>(
     Ok(pin_cache)
 }
 
-/// Boot a `CachedClone` child actor via `worker.clone_kv_slot(parent_slot, child_slot)` +
-/// `<|message_parent|>` charter injection + optional Turn-1 `BOOT_TRIM` `fold` + `SpliceKvSlot`.
+/// Boot a `CachedClone` child actor via `worker.clone_kv_slot` / cross-role
+/// `worker.clone_kv_slot_with_role` (`D3`) + `<|message_parent|>` charter injection +
+/// `parent.episode.clause_token_spans` propagation (`D5`) + optional Turn-1 `BOOT_TRIM` `fold` +
+/// `SpliceKvSlot`.
 #[allow(clippy::too_many_arguments)]
 pub async fn boot_cached_clone_child<W, P>(
     worker: &mut W,
     sandbox: &mut JjSandbox<P>,
     parent_slot: &KvSlotId,
+    parent_role_stance: ExoRoleStance,
+    parent_clause_token_spans: &[(usize, usize)],
     child_id: &ActorNodeId,
     child_slot: &KvSlotId,
     parent_tree: &ContextTree,
@@ -498,7 +793,17 @@ where
     W: WorkerTransport + ?Sized,
     P: GuestExecPort,
 {
-    worker.clone_kv_slot(parent_slot.as_str(), child_slot.as_str())?;
+    if role_stance != parent_role_stance {
+        let reprefill_spans = build_cross_role_reprefill_spans(parent_tree, role_stance);
+        worker.clone_kv_slot_with_role(
+            parent_slot.as_str(),
+            child_slot.as_str(),
+            Some(CartridgeBank::ExoRole(role_stance)),
+            reprefill_spans,
+        )?;
+    } else {
+        worker.clone_kv_slot(parent_slot.as_str(), child_slot.as_str())?;
+    }
     worker.select_kv_slot(child_slot.as_str());
 
     let charter_tokens = FramedWireTokens::frame_role_text(
@@ -577,6 +882,7 @@ where
     };
     let mut state = ExoEpisodeState::new(epistemic, cloned_tree);
     state.effort = TmlReasoningEffort::XHigh099;
+    state.clause_token_spans = parent_clause_token_spans.to_vec();
 
     Ok((state, boot_splice_outcome))
 }

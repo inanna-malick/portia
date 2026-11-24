@@ -8,7 +8,8 @@ pub mod exo_isa_wire;
 pub use coalgebra::{advance, legal_channels};
 pub use exo_isa_wire::{
     build_exo_isa_branches, build_exo_isa_branches_with_hud, format_fold_kv_hud,
-    parse_channel_payload, DEFAULT_MAX_PLAN_GEAR_TOKENS, DEFAULT_MAX_TOOL_PAYLOAD_TOKENS,
+    parse_channel_payload, FoldHudTelemetry, DEFAULT_MAX_PLAN_GEAR_TOKENS,
+    DEFAULT_MAX_TOOL_PAYLOAD_TOKENS,
 };
 
 use crate::dom::snapshot_cursor::{
@@ -18,7 +19,7 @@ use crate::dom::{
     compute_collar4_splice_plan, evaluate_fold_program, Collar4SplicePlan, ContextTree, FoldProgram,
 };
 use crate::error::ModelVisibleToolError;
-use crate::types::{ExoToolOutcome, FileSpanExcerpt, LineSpanSpec, WorkspaceRelPath};
+use crate::types::{ExoToolCall, ExoToolOutcome, FileSpanExcerpt, LineSpanSpec, WorkspaceRelPath};
 use portia_core::exo::{
     ExoChannel, ExoRoleEnvelope, ExoSamplingParams, FramedWireTokens, PlainBpeTokens, SnapshotId,
     TmlReasoningEffort, Visit41DeflationWireSpec, DEFAULT_EXO_MAX_TURN_TOKENS,
@@ -217,6 +218,83 @@ impl ExoEpisodeState {
             &body_bpe,
         ))
     }
+
+    /// Track uncommitted working-tree dirty paths (`uncommitted_dirty_paths` and
+    /// `dirty_base_rev_short`) across `Edit`, mutating `Bash`, and mutating `Python` turns,
+    /// clearing on `Clean`, `Commit`, or `Rewind` while keeping `dom/` `100%` VCS-decoupled (`D6`).
+    pub fn update_uncommitted_dirty_state(
+        &mut self,
+        call: Option<&ExoToolCall>,
+        outcome: &ExoToolOutcome,
+        posture_after: WorktreePosture,
+        pre_turn_commit_id: Option<&str>,
+    ) {
+        if posture_after == WorktreePosture::Clean {
+            self.uncommitted_dirty_paths.clear();
+            self.dirty_base_rev_short = None;
+            return;
+        }
+        let ExoToolOutcome::Ok {
+            tracked_tree_mutated,
+            tracked_diff_nonempty_vs_base,
+            touched_paths,
+            ..
+        } = outcome
+        else {
+            return;
+        };
+        if !*tracked_diff_nonempty_vs_base {
+            self.uncommitted_dirty_paths.clear();
+            self.dirty_base_rev_short = None;
+            return;
+        }
+        match call {
+            Some(ExoToolCall::Commit(_) | ExoToolCall::Rewind(_)) => {
+                self.uncommitted_dirty_paths.clear();
+                self.dirty_base_rev_short = None;
+            }
+            Some(
+                mut_call @ (ExoToolCall::Edit(_) | ExoToolCall::Bash(_) | ExoToolCall::Python(_)),
+            ) => {
+                let mutated = *tracked_tree_mutated || matches!(mut_call, ExoToolCall::Edit(_));
+                if !mutated {
+                    return;
+                }
+                if self.dirty_base_rev_short.is_none() {
+                    if let Some(raw_rev) =
+                        pre_turn_commit_id.map(str::trim).filter(|s| !s.is_empty())
+                    {
+                        let short: String = raw_rev.chars().take(8).collect();
+                        self.dirty_base_rev_short = Some(short);
+                    }
+                }
+                let mut merged: BTreeSet<WorkspaceRelPath> =
+                    self.uncommitted_dirty_paths.iter().cloned().collect();
+                for p in touched_paths {
+                    merged.insert(p.clone());
+                }
+                if touched_paths.is_empty() {
+                    if let ExoToolCall::Edit(edit_req) = mut_call {
+                        for single in edit_req.edits.as_slice() {
+                            merged.insert(single.path.clone());
+                        }
+                    }
+                }
+                self.uncommitted_dirty_paths = merged.into_iter().collect();
+            }
+            Some(
+                ExoToolCall::Read(_)
+                | ExoToolCall::Rg(_)
+                | ExoToolCall::Fold(_)
+                | ExoToolCall::Fork(_)
+                | ExoToolCall::MsgSubagent(_)
+                | ExoToolCall::MsgParent(_)
+                | ExoToolCall::Escalate(_)
+                | ExoToolCall::Respond(_),
+            )
+            | None => {}
+        }
+    }
 }
 
 impl CoalgebraDomainEnv<InklingExoIsaProtocol> for ExoEpisodeState {
@@ -232,11 +310,13 @@ impl CoalgebraDomainEnv<InklingExoIsaProtocol> for ExoEpisodeState {
         let branches = build_exo_isa_branches_with_hud(
             &legal,
             arm_visit41,
-            Some((
-                &self.context_tree,
-                self.epistemic.turns_elapsed,
-                self.epistemic.collapsible_turns,
-            )),
+            Some(FoldHudTelemetry {
+                context_tree: Some(&self.context_tree),
+                turns_elapsed: self.epistemic.turns_elapsed,
+                collapsible_turns: self.epistemic.collapsible_turns,
+                uncommitted_dirty_paths: &self.uncommitted_dirty_paths,
+                dirty_base_rev_short: self.dirty_base_rev_short.as_deref(),
+            }),
         )?;
         let visit41_deflator = arm_visit41.then(|| {
             self.visit41_deflator_template

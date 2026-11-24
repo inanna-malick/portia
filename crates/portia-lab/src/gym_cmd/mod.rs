@@ -9,7 +9,10 @@ pub mod trace_deck;
 pub mod verifier;
 
 pub use error::{GymError, GymFinalizerError, GymManifestError, GymVerifierError};
-pub use finalizer::{FinalizedPatchReceipt, GymEpisodeFinalizer};
+pub use finalizer::{
+    archive_local_jj_replay, restore_jj_replay_archive, FinalizedPatchReceipt, GymEpisodeFinalizer,
+    JJ_REPLAY_ARCHIVE_FILENAME,
+};
 pub use forensics::{build_gym_forensic_packet, GymEpisodeForensicPacket};
 pub use manifest::{
     compute_dev_split_sha256, compute_tests_dir_sha16, import_deepswe_manifest,
@@ -24,9 +27,11 @@ pub use partition::{
 };
 pub use trace_deck::{
     append_orthonormal_visit41_direction, append_orthonormal_visit41_direction_whitened,
-    bisect_jj_milestones, compute_k_div_first_diff, detect_turn_first_unforced_locus,
-    extract_jj_milestones_from_turns, mine_visit41_siblings_at_turn,
-    mine_visit41_siblings_at_turn_with_options, visit41_site_coord, ExoEpisodeRow, GymTraceDeck,
+    bisect_jj_milestones, build_deflation_wire_spec_safetensors, compute_k_div_first_diff,
+    detect_turn_first_unforced_locus, extract_jj_milestones_from_turns,
+    mine_visit41_siblings_at_turn, mine_visit41_siblings_at_turn_with_options,
+    mine_visit41_siblings_at_turn_with_vault, persist_deflation_basis_safetensors,
+    read_deflation_basis_safetensors, visit41_site_coord, ExoEpisodeRow, GymTraceDeck,
     JjBisectOutcome, JjMilestoneNode, MinedSiblingRollout, SiblingMiningReceipt,
     Visit41WhiteningSpec,
 };
@@ -265,6 +270,7 @@ pub fn build_initial_exo_episode_state(
         &encode_plain_gym(bpe_encoder, &safe_instruction)?,
     );
 
+    let goal_body_offset = sys_tokens.len() + 2;
     let context_tree = RoseTree {
         label: ContextNode::RootSession,
         children: vec![
@@ -293,6 +299,8 @@ pub fn build_initial_exo_episode_state(
 
     let mut env_state = ExoEpisodeState::new(ExoEpistemicState::default(), context_tree);
     env_state.effort = effort;
+    env_state.clause_token_spans =
+        portia_exo::extract_clause_token_spans(goal_body_offset, &safe_instruction, bpe_encoder);
 
     let initial_wire = format!(
         "<|message_system|>tool_declare<|content_xml|>{EXO_TOOL_DECLARE_XML}<|end_message|>\
@@ -752,6 +760,11 @@ pub async fn execute_gym_turn_step<P: GuestExecPort>(
     demand: &ExecActionDemand<InklingExoIsaProtocol>,
     bpe_encoder: &dyn PlainBpeEncoder,
 ) -> Result<(ExoEpisodeState, ExoToolOutcome), RuntimeError> {
+    let pre_digest_commit = sandbox
+        .tracked_tree_digest()
+        .await
+        .ok()
+        .map(|d| d.jj_commit_id);
     let ExoIsaTurnAction {
         channel,
         raw_payload,
@@ -1060,6 +1073,13 @@ pub async fn execute_gym_turn_step<P: GuestExecPort>(
     };
     state.epistemic =
         advance(state.epistemic, &event).map_err(|e| RuntimeError::DomainEnv(Box::new(e)))?;
+    let next_posture = state.epistemic.posture;
+    state.update_uncommitted_dirty_state(
+        parsed_call_opt.as_ref(),
+        &outcome,
+        next_posture,
+        pre_digest_commit.as_deref(),
+    );
 
     Ok((state, outcome))
 }
@@ -1122,11 +1142,30 @@ where
         bpe_encoder,
     )
     .await?;
+    if let Some(vault_parent) = cfg
+        .turns_stream_jsonl
+        .as_deref()
+        .and_then(Path::parent)
+        .filter(|p| !p.as_os_str().is_empty())
+        .or_else(|| {
+            cfg.out_json
+                .as_deref()
+                .and_then(Path::parent)
+                .filter(|p| !p.as_os_str().is_empty())
+        })
+    {
+        scheduler = scheduler.with_deflation_vault_dir(vault_parent);
+    }
 
     while !scheduler.is_root_terminal() && scheduler.total_turns_executed() < sched_cfg.max_total_turns
     {
         let prev_count = scheduler.turn_records().len();
-        let stepped = scheduler.step_next_turn(worker).await?;
+        let batched = scheduler.step_runnable_siblings_batched(worker).await?;
+        let progressed = if !batched.is_empty() {
+            true
+        } else {
+            scheduler.step_next_turn(worker).await?.is_some()
+        };
         if let Some(deck) = trace_deck {
             let records: Vec<ActorTurnStreamRecord> =
                 scheduler.turn_records()[prev_count..].to_vec();
@@ -1134,7 +1173,7 @@ where
                 deck.record_turn(episode_id, rec).await?;
             }
         }
-        if stepped.is_none() {
+        if !progressed {
             break;
         }
     }
@@ -1313,7 +1352,7 @@ async fn run_single_gym_task_async(
                 let prefix_unchanged_tokens =
                     flatten_token_tape(&pre_state.context_tree).total_tokens;
                 let pre_epistemic = pre_state.epistemic.clone();
-                let mined = mine_visit41_siblings_at_turn_with_options(
+                let mined = mine_visit41_siblings_at_turn_with_vault(
                     sb,
                     worker,
                     pre_state,
@@ -1326,6 +1365,7 @@ async fn run_single_gym_task_async(
                     cfg.seed,
                     &Visit41WhiteningSpec::default(),
                     tokenizer_harness,
+                    Some(artifacts_root),
                     move |_idx, _ch, call_opt, _payload, outcome_opt, _ws_root| {
                         let verified = is_verified_nonempty_diff_sibling_outcome(
                             &pre_epistemic,

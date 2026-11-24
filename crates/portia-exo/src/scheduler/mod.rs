@@ -7,8 +7,9 @@ pub mod bpe_encoder;
 pub mod engine;
 
 pub use boot::{
-    boot_cached_clone_child, boot_doorway_fresh_child, boot_root_actor_slot, build_subagent_charter,
-    count_turn_records_in_tree, estimate_charter_tokens, find_overlapping_owned_path,
+    boot_cached_clone_child, boot_doorway_fresh_child, boot_root_actor_slot,
+    build_cross_role_reprefill_spans, build_subagent_charter, count_turn_records_in_tree,
+    estimate_charter_tokens, extract_clause_token_spans, find_overlapping_owned_path,
     resolve_fold_pin_cache, validate_disjoint_sibling_leases, DoorwayCharter,
     EXO_DOORWAY_CHARTER_MAX_TOKENS,
 };
@@ -17,8 +18,9 @@ pub use bpe_encoder::{
     HfPlainBpeEncoder, PlainBpeEncoder,
 };
 pub use engine::{
-    derive_turn_rng_seed, ActorNodeState, ActorRunStatus, ActorScheduler, ActorTurnStreamRecord,
-    PenSpanWindow, SchedulerRunReceipt,
+    build_deflation_wire_spec_safetensors, derive_turn_rng_seed,
+    persist_deflation_basis_safetensors, ActorNodeState, ActorRunStatus, ActorScheduler,
+    ActorTurnStreamRecord, PenSpanWindow, SchedulerRunReceipt,
 };
 
 use crate::error::HarnessInternalError;
