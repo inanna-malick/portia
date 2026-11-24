@@ -1,16 +1,18 @@
 //! Pure-Rust (`faer` `fp64`) weight-space compiler suite for `thinkingmachines/Inkling-2-Mini` (`Inkling2Loop`).
 //!
-//! Modules (`6 <= 8` files):
+//! Modules (`7 <= 8` files):
 //! - [`alcove`]: Zero-widening in-place native MoE alcove compiler (`L20.e33`, `L21.e8`, `L22.e113` Creek-Tinkerer, and `L23.{4, 39, 56, 122}` Law-7 Biorthogonal Quartet) + `safetensors-surgeon` `InklingAlcovePatchPlan` bridge.
 //! - [`jacobian`]: `BlockAttnRes` two-channel (`J_value + J_routing_tag`) single- and multi-query (`[3, d]` on Global `5, 11, 17, 23`) Jacobians, `collect_causal_downstream_queries`, dynamic top-$K$ RMS outlier discovery, `ShortConv` cursor precompensation (`(1 + w_conv[:, 3]) / sqrt(5)`), and `Coda` readout cotangents.
 //! - [`router_and_diode`]: Post-sigmoid `Inkling2LoopTopKRouter` (`b < b_(8) - eps_bg`), Vovk `(n + 1)` finite-sample `SplitConformalThreshold` (`alpha <= 0.005`, leave-repo-out group CV), Shannon-entropy-weighted $\overline{\mathrm{KL}}_H$, and full-rank (`rtol = 1e-12`) shrinkage-Fisher `SoftcappedSwiGLU` Zener diodes.
 //! - [`vocab_isa`]: Modula hypersphere ($S^{d-1}(1.0) \times S^{d-1}(\sqrt{d})$) multi-depth (`Turn 1 / 4 / 7+`) `15`-token Fisher ISA compiler (`< 200_058`, skipping `200_054`) with joint softmax partition conservation (`{200049, 200057}`).
 //! - [`recipe`]: Two-tier full-stack `Exo` `WireSiteCartridgeManifestJson` compiler (`L10..17` `[1, 1, 0]` Telegraph vs. `[0, 0, 1]` Readout + `L22/L23` Coda + `k_div` counterfactual sibling distillation) and `.safetensors` export plans.
+//! - [`skeleton`]: `~60 MB` `inkling_skeleton.safetensors` extractor, `safetensors` `mmap` reader, and `< 0.2s` `$0/hr` local CPU surgery verifier (`simulate_surgery_against_skeleton`).
 
 pub mod alcove;
 pub mod jacobian;
 pub mod recipe;
 pub mod router_and_diode;
+pub mod skeleton;
 pub mod vocab_isa;
 
 pub use alcove::{
@@ -57,6 +59,12 @@ pub use vocab_isa::{
     project_embed_to_modula_sphere, project_unembed_to_unit_sphere, verify_exo_isa_in_bounds,
     ChannelSeparabilityReport, ExoIsaBoundsReport, IsaDepthBucket, MultiDepthVocabMetadata,
     RewrittenTokenizerMap, VocabIsaCompileOptions, UNUSED_IN_BOUNDS_TOKEN_IDS,
+};
+pub use skeleton::{
+    canonicalize_skeleton_tensor_key, extract_inkling_skeleton, simulate_surgery_against_skeleton,
+    simulate_surgery_from_skeleton_path, HydratedInklingSkeleton, SkeletonExtractionReceipt,
+    SkeletonSimulationReport, SkeletonSiteAuditReport, SkeletonSiteAuditSpec, SkeletonSurgerySpec,
+    SkeletonVocabMetadata, DEFAULT_SKELETON_NULLSPACE_TOL, PORTIA_INKLING_SKELETON_SCHEMA_V1,
 };
 
 use crate::error::V2CompilerError;
@@ -138,6 +146,12 @@ pub enum InklingCompilerError {
 
     #[error("vocabulary ISA bounds violation: {reason}")]
     VocabBounds { reason: String },
+
+    #[error("skeleton I/O or format error at {path}: {detail}")]
+    SkeletonIo {
+        path: std::path::PathBuf,
+        detail: String,
+    },
 
     #[error(transparent)]
     Wire(#[from] V2CompilerError),

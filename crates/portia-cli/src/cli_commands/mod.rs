@@ -15,7 +15,8 @@ pub use compile_cmds::{
     fingerprint_subcommand, parse_fingerprint_dtype, rpc_subcommand, verify_schedule_subcommand,
 };
 pub use inkling_cmd::{
-    canonical_exo_isa_rewrite_specs, inkling_subcommand, run_inkling_patch_alcoves,
+    canonical_exo_isa_rewrite_specs, inkling_subcommand, parse_skeleton_surgery_spec_file,
+    run_inkling_extract_skeleton, run_inkling_patch_alcoves, run_inkling_simulate_skeleton,
     InklingAlcoveCliSpec, InklingFullStackManifestSpec, InklingLayerRouterSpec,
     InklingManifestObligationSpec, InklingSubcommand,
 };

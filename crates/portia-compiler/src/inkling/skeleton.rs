@@ -1,0 +1,1536 @@
+//! `~60 MB` `inkling_skeleton.safetensors` streaming extractor, `safetensors` `mmap` reader, and
+//! `< 0.2s` `$0/hr` local CPU surgery simulator (`portia_compiler::inkling::skeleton`, `D2`).
+//!
+//! Extracts and hydrates:
+//! - All `24` `mlp.gate.{weight, e_score_correction_bias}` router matrices and post-sigmoid biases,
+//! - All `RMSNorm` & attention head/pos-bias norm scale weights,
+//! - All `48` layer `ShortConv` `conv1d.weight` kernels (`24` `post_attention_convolution` + `24`
+//!   `post_mlp_convolution`, plus KV `sconv` kernels),
+//! - All `BlockAttnRes`, `MessageAttnRes`, and `final_input` query & norm tensors (`56` depth-wise
+//!   `InklingReaderQueryBank` rows + cross-loop `message_input` queries),
+//! - `lm_head.weight` and `embed_tokens.weight` header metadata (+ compact special-token ISA rows),
+//!
+//! while **strictly skipping** the `25 GB` 3D MoE `experts` tensors and dense attention projections.
+
+use super::alcove::{InklingAlcovePayload, InklingDormantAlcoveSpec};
+use super::jacobian::{
+    collect_causal_downstream_queries, compute_sconv_wake_profile, InklingReaderQueryBank,
+    ShortConvWeights,
+};
+use super::router_and_diode::{
+    audit_router_bias_candidate, kth_largest, simulate_inkling_topk_router, RouterBiasAudit,
+};
+use super::{
+    InklingCheckpointConfig, InklingCompilerError, EMPIRICAL_OUTLIER_COORDS,
+    INKLING_ROUTED_SCALING_FACTOR, SCONV_KERNEL_SIZE,
+};
+use crate::numerics::{dot_f64, l2_norm, normalize_unit_vec, StateMatrix};
+use crate::wire::WireSiteCartridgeManifestJson;
+use half::{bf16, f16};
+use memmap2::MmapOptions;
+use portia_core::coords::{LoopSiteCoord, RecurrentLoopTopology, VisitIndex};
+use portia_core::exo::INKLING_UNPADDED_VOCAB_SIZE;
+use portia_core::LayerIndex;
+use safetensors::tensor::{serialize_to_file, Dtype, Metadata, SafeTensors, TensorInfo, TensorView};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Component, Path, PathBuf};
+use std::time::Instant;
+
+/// Canonical `.safetensors` `__metadata__` schema tag shared between Rust and Python (`scripts/inkling_lab/skeleton.py`).
+pub const PORTIA_INKLING_SKELETON_SCHEMA_V1: &str = "portia-inkling-skeleton-v1";
+
+/// Default causal `BlockAttnRes` reader & outlier nullspace tolerance (`1e-12` in `fp64`).
+pub const DEFAULT_SKELETON_NULLSPACE_TOL: f64 = 1e-12;
+
+/// Maximum `.safetensors` JSON header size accepted when inspecting checkpoint shards (`64 MiB`).
+const MAX_SAFETENSORS_HEADER_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Vocabulary tensor metadata stored in `inkling_skeleton.safetensors` (`__metadata__["vocab_metadata_json"]`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkeletonVocabMetadata {
+    pub source_key_layout: String,
+    pub embed_key: String,
+    pub embed_shape: Vec<usize>,
+    pub embed_dtype: String,
+    pub lm_head_key: String,
+    pub lm_head_shape: Vec<usize>,
+    pub lm_head_dtype: String,
+    pub unpadded_vocab_size: usize,
+}
+
+/// Receipt emitted by [`extract_inkling_skeleton`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkeletonExtractionReceipt {
+    pub output_path: PathBuf,
+    pub tensors_extracted: usize,
+    pub tensors_skipped: usize,
+    pub expert_tensors_skipped: usize,
+    pub skeleton_bytes: u64,
+    pub skipped_bytes: u64,
+    pub hidden_size: usize,
+    pub num_layers: usize,
+    pub num_router_layers: usize,
+    pub num_shortconv_kernels: usize,
+    pub vocab_metadata: SkeletonVocabMetadata,
+}
+
+fn skel_io_err(path: &Path, detail: impl Into<String>) -> InklingCompilerError {
+    InklingCompilerError::SkeletonIo {
+        path: path.to_path_buf(),
+        detail: detail.into(),
+    }
+}
+
+fn validate_safe_shard_filename(name: &str, dir: &Path) -> Result<(), InklingCompilerError> {
+    let mut comps = Path::new(name).components();
+    let ok = matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none();
+    if !ok || name.contains(['/', '\\', '\0', ':']) || name.contains("..") {
+        return Err(skel_io_err(
+            dir,
+            format!("unsafe shard filename {name:?} in checkpoint index"),
+        ));
+    }
+    Ok(())
+}
+
+fn discover_checkpoint_shards(checkpoint_dir: &Path) -> Result<Vec<String>, InklingCompilerError> {
+    let index_path = checkpoint_dir.join("model.safetensors.index.json");
+    if index_path.is_file() {
+        let raw = std::fs::read_to_string(&index_path)
+            .map_err(|e| skel_io_err(&index_path, format!("reading index: {e}")))?;
+        let val: serde_json::Value = serde_json::from_str(&raw)
+            .map_err(|e| skel_io_err(&index_path, format!("parsing index JSON: {e}")))?;
+        let wmap = val
+            .get("weight_map")
+            .and_then(serde_json::Value::as_object)
+            .ok_or_else(|| skel_io_err(&index_path, "missing weight_map object in index"))?;
+        let mut shards = BTreeSet::new();
+        for v in wmap.values() {
+            let sname = v
+                .as_str()
+                .ok_or_else(|| skel_io_err(&index_path, "non-string shard name in weight_map"))?;
+            validate_safe_shard_filename(sname, checkpoint_dir)?;
+            shards.insert(sname.to_owned());
+        }
+        if shards.is_empty() {
+            return Err(skel_io_err(&index_path, "empty weight_map in index"));
+        }
+        return Ok(shards.into_iter().collect());
+    }
+    let single = checkpoint_dir.join("model.safetensors");
+    if single.is_file() {
+        return Ok(vec!["model.safetensors".to_owned()]);
+    }
+    Err(skel_io_err(
+        checkpoint_dir,
+        "neither model.safetensors.index.json nor model.safetensors found",
+    ))
+}
+
+#[derive(Debug, Clone)]
+struct ParsedShardHeader {
+    data_start: u64,
+    tensors: BTreeMap<String, TensorInfo>,
+}
+
+fn read_shard_header_only(shard_path: &Path) -> Result<ParsedShardHeader, InklingCompilerError> {
+    let mut file = File::open(shard_path)
+        .map_err(|e| skel_io_err(shard_path, format!("opening shard: {e}")))?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| skel_io_err(shard_path, format!("stat shard: {e}")))?
+        .len();
+    if file_len < 8 {
+        return Err(skel_io_err(shard_path, "file shorter than 8-byte safetensors header"));
+    }
+    let mut len_buf = [0u8; 8];
+    file.read_exact(&mut len_buf)
+        .map_err(|e| skel_io_err(shard_path, format!("reading header length: {e}")))?;
+    let header_len = u64::from_le_bytes(len_buf);
+    if header_len == 0 || header_len > MAX_SAFETENSORS_HEADER_BYTES {
+        return Err(skel_io_err(
+            shard_path,
+            format!("invalid safetensors header length {header_len}"),
+        ));
+    }
+    let data_start = 8u64
+        .checked_add(header_len)
+        .filter(|&end| end <= file_len)
+        .ok_or_else(|| skel_io_err(shard_path, "header length exceeds shard file size"))?;
+
+    let mut hdr_bytes = vec![0u8; header_len as usize];
+    file.read_exact(&mut hdr_bytes)
+        .map_err(|e| skel_io_err(shard_path, format!("reading header JSON: {e}")))?;
+    let st_meta: Metadata = serde_json::from_slice(&hdr_bytes)
+        .map_err(|e| skel_io_err(shard_path, format!("invalid safetensors metadata: {e}")))?;
+
+    let mut tensors = BTreeMap::new();
+    for (name, info) in st_meta.tensors() {
+        let end_off = data_start
+            .checked_add(info.data_offsets.1 as u64)
+            .ok_or_else(|| skel_io_err(shard_path, format!("offset overflow on {name}")))?;
+        if info.data_offsets.0 > info.data_offsets.1 || end_off > file_len {
+            return Err(skel_io_err(
+                shard_path,
+                format!("out-of-bounds data_offsets on tensor {name}"),
+            ));
+        }
+        tensors.insert(name, info.clone());
+    }
+    Ok(ParsedShardHeader {
+        data_start,
+        tensors,
+    })
+}
+
+fn dtype_label(dt: Dtype) -> &'static str {
+    match dt {
+        Dtype::BOOL => "BOOL",
+        Dtype::U8 => "U8",
+        Dtype::I8 => "I8",
+        Dtype::F8_E5M2 => "F8_E5M2",
+        Dtype::F8_E4M3 => "F8_E4M3",
+        Dtype::I16 => "I16",
+        Dtype::U16 => "U16",
+        Dtype::F16 => "F16",
+        Dtype::BF16 => "BF16",
+        Dtype::I32 => "I32",
+        Dtype::U32 => "U32",
+        Dtype::F32 => "F32",
+        Dtype::F64 => "F64",
+        Dtype::I64 => "I64",
+        Dtype::U64 => "U64",
+        _ => "OTHER",
+    }
+}
+
+/// Map a raw checkpoint tensor key to its canonical `model.*` skeleton tensor key, or `None`
+/// if the tensor must be skipped (such as `25 GB` 3D MoE `experts` or dense `q/k/v/o_proj` matrices).
+#[must_use]
+pub fn canonicalize_skeleton_tensor_key(raw_key: &str) -> Option<String> {
+    if raw_key.contains(".mlp.experts.") || raw_key.ends_with(".mlp.experts") {
+        return None;
+    }
+
+    let stripped = raw_key
+        .strip_prefix("model.language_model.")
+        .or_else(|| raw_key.strip_prefix("model.llm."))
+        .or_else(|| raw_key.strip_prefix("model."))
+        .unwrap_or(raw_key);
+
+    match stripped {
+        "norm.weight" | "final_norm.weight" => return Some("model.norm.weight".to_owned()),
+        "embed_tokens.embed_norm.weight" | "embed.embed_norm.weight" | "embed_norm.weight" => {
+            return Some("model.embed_tokens.embed_norm.weight".to_owned());
+        }
+        "final_input.query" | "message_input.query" => {
+            return Some(format!("model.{stripped}"));
+        }
+        _ if stripped.starts_with("final_input.norm.")
+            || stripped.starts_with("message_input.norm.") =>
+        {
+            return Some(format!("model.{stripped}"));
+        }
+        _ => {}
+    }
+
+    let after_layers = stripped.strip_prefix("layers.")?;
+    let (layer_str, rest) = after_layers.split_once('.')?;
+    if layer_str.is_empty() || !layer_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let layer_idx: usize = layer_str.parse().ok()?;
+
+    match rest {
+        "mlp.gate.weight" => Some(format!("model.layers.{layer_idx}.mlp.gate.weight")),
+        "mlp.gate.e_score_correction_bias" | "mlp.gate.bias" => Some(format!(
+            "model.layers.{layer_idx}.mlp.gate.e_score_correction_bias"
+        )),
+        "input_layernorm.weight"
+        | "post_attention_layernorm.weight"
+        | "q_input_layernorm.weight"
+        | "k_input_layernorm.weight"
+        | "v_input_layernorm.weight"
+        | "self_attn.q_proj.norm.scale"
+        | "self_attn.relative_position_bias.norm.scale"
+        | "self_attn.sink_proj.weight"
+        | "post_attention_convolution.conv1d.weight"
+        | "post_mlp_convolution.conv1d.weight"
+        | "self_attn.k_proj.sconv.conv1d.weight"
+        | "self_attn.v_proj.sconv.conv1d.weight"
+        | "self_attn.k_proj.sconv.static_weight"
+        | "self_attn.v_proj.sconv.static_weight"
+        | "attention_input.query"
+        | "mlp_input.query" => Some(format!("model.layers.{layer_idx}.{rest}")),
+        _ if rest.starts_with("attention_input.norm.")
+            || rest.starts_with("mlp_input.norm.")
+            || rest.starts_with("q_message_gate.")
+            || rest.starts_with("k_message_gate.")
+            || rest.starts_with("v_message_gate.")
+            || rest.starts_with("mlp_message_gate.") =>
+        {
+            Some(format!("model.layers.{layer_idx}.{rest}"))
+        }
+        _ => None,
+    }
+}
+
+fn detect_vocab_layout_and_keys(all_keys: &BTreeSet<String>) -> (&'static str, String, String) {
+    let (mut layout, mut e_key, mut u_key) = if all_keys
+        .iter()
+        .any(|k| k.starts_with("model.language_model.layers."))
+        || all_keys.contains("model.language_model.embed_tokens.weight")
+    {
+        (
+            "hf_conditional_gen",
+            "model.language_model.embed_tokens.weight".to_owned(),
+            "lm_head.weight".to_owned(),
+        )
+    } else if all_keys
+        .iter()
+        .any(|k| k.starts_with("model.llm.layers."))
+        || all_keys.contains("model.llm.embed.weight")
+    {
+        (
+            "tml_raw",
+            "model.llm.embed.weight".to_owned(),
+            "model.llm.unembed.weight".to_owned(),
+        )
+    } else if all_keys.iter().any(|k| k.starts_with("model.layers."))
+        || all_keys.contains("model.embed_tokens.weight")
+    {
+        (
+            "hf_causal_lm",
+            "model.embed_tokens.weight".to_owned(),
+            "lm_head.weight".to_owned(),
+        )
+    } else {
+        (
+            "bare_layers",
+            "embed_tokens.weight".to_owned(),
+            "lm_head.weight".to_owned(),
+        )
+    };
+
+    if !all_keys.contains(&e_key) {
+        for cand in [
+            "model.embed_tokens.weight",
+            "model.language_model.embed_tokens.weight",
+            "model.llm.embed.weight",
+            "embed_tokens.weight",
+            "embed.weight",
+        ] {
+            if all_keys.contains(cand) {
+                e_key = cand.to_owned();
+                break;
+            }
+        }
+    }
+    if !all_keys.contains(&u_key) {
+        for cand in ["lm_head.weight", "model.llm.unembed.weight", "unembed.weight"] {
+            if all_keys.contains(cand) {
+                u_key = cand.to_owned();
+                break;
+            }
+        }
+    }
+    let _ = &mut layout;
+    (layout, e_key, u_key)
+}
+
+fn read_exact_span(path: &Path, offset: u64, len: usize) -> Result<Vec<u8>, InklingCompilerError> {
+    let mut file =
+        File::open(path).map_err(|e| skel_io_err(path, format!("opening shard: {e}")))?;
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|e| skel_io_err(path, format!("seeking to {offset}: {e}")))?;
+    let mut buf = vec![0u8; len];
+    file.read_exact(&mut buf)
+        .map_err(|e| skel_io_err(path, format!("reading {len} bytes at {offset}: {e}")))?;
+    Ok(buf)
+}
+
+fn convert_dense_rows_to_bf16_bytes(
+    raw: &[u8],
+    dtype: Dtype,
+    path: &Path,
+    name: &str,
+) -> Result<Vec<u8>, InklingCompilerError> {
+    match dtype {
+        Dtype::BF16 => Ok(raw.to_vec()),
+        Dtype::F16 => {
+            let mut out = Vec::with_capacity(raw.len());
+            for ch in raw.chunks_exact(2) {
+                let v = f16::from_bits(u16::from_le_bytes([ch[0], ch[1]])).to_f32();
+                if !v.is_finite() {
+                    return Err(InklingCompilerError::NonFinite {
+                        context: "extract_inkling_skeleton::special_vocab_f16",
+                    });
+                }
+                out.extend_from_slice(&bf16::from_f32(v).to_le_bytes());
+            }
+            Ok(out)
+        }
+        Dtype::F32 => {
+            let mut out = Vec::with_capacity(raw.len() / 2);
+            for ch in raw.chunks_exact(4) {
+                let v = f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+                if !v.is_finite() {
+                    return Err(InklingCompilerError::NonFinite {
+                        context: "extract_inkling_skeleton::special_vocab_f32",
+                    });
+                }
+                out.extend_from_slice(&bf16::from_f32(v).to_le_bytes());
+            }
+            Ok(out)
+        }
+        other => Err(skel_io_err(
+            path,
+            format!("unsupported vocab dtype {other:?} on {name}"),
+        )),
+    }
+}
+
+/// Extract a compact `~60 MB` `inkling_skeleton.safetensors` shard from `checkpoint_dir`,
+/// streaming only router, `RMSNorm`, `ShortConv`, `BlockAttnRes`/`MessageAttnRes`/`final_input`
+/// query & norm tensors (+ `lm_head`/`embed_tokens` metadata) and skipping all `25 GB` MoE `experts` shards.
+pub fn extract_inkling_skeleton(
+    checkpoint_dir: &Path,
+    output_safetensors_path: &Path,
+) -> Result<SkeletonExtractionReceipt, InklingCompilerError> {
+    let mut cfg = InklingCheckpointConfig::from_checkpoint_dir(checkpoint_dir)
+        .unwrap_or_default();
+    let shard_names = discover_checkpoint_shards(checkpoint_dir)?;
+
+    let mut headers_by_shard: BTreeMap<String, ParsedShardHeader> = BTreeMap::new();
+    let mut owner_by_key: BTreeMap<String, (String, TensorInfo)> = BTreeMap::new();
+    let mut all_keys = BTreeSet::new();
+
+    for sname in &shard_names {
+        let spath = checkpoint_dir.join(sname);
+        let hdr = read_shard_header_only(&spath)?;
+        for (k, info) in &hdr.tensors {
+            all_keys.insert(k.clone());
+            owner_by_key.insert(k.clone(), (sname.clone(), info.clone()));
+        }
+        headers_by_shard.insert(sname.clone(), hdr);
+    }
+
+    let (layout_name, embed_key, lm_head_key) = detect_vocab_layout_and_keys(&all_keys);
+
+    #[allow(clippy::type_complexity)]
+    let mut by_shard: BTreeMap<String, Vec<(String, String, TensorInfo)>> = BTreeMap::new();
+    let mut skipped_cnt = 0usize;
+    let mut expert_skipped_cnt = 0usize;
+    let mut skipped_bytes = 0u64;
+
+    for (raw_k, (sname, info)) in &owner_by_key {
+        if let Some(canon_k) = canonicalize_skeleton_tensor_key(raw_k) {
+            by_shard
+                .entry(sname.clone())
+                .or_default()
+                .push((raw_k.clone(), canon_k, info.clone()));
+        } else {
+            skipped_cnt += 1;
+            if raw_k.contains(".mlp.experts.") || raw_k.ends_with(".mlp.experts") {
+                expert_skipped_cnt += 1;
+            }
+            skipped_bytes += (info.data_offsets.1 - info.data_offsets.0) as u64;
+        }
+    }
+
+    let mut extracted: BTreeMap<String, (Dtype, Vec<usize>, Vec<u8>)> = BTreeMap::new();
+    for (sname, entries) in &by_shard {
+        let spath = checkpoint_dir.join(sname);
+        let data_start = headers_by_shard[sname].data_start;
+        for (_, canon_k, info) in entries {
+            if extracted.contains_key(canon_k) {
+                continue;
+            }
+            let byte_len = info.data_offsets.1 - info.data_offsets.0;
+            let abs_off = data_start + (info.data_offsets.0 as u64);
+            let raw_bytes = read_exact_span(&spath, abs_off, byte_len)?;
+            if canon_k.ends_with(".mlp.gate.weight") && info.shape.len() == 2 {
+                cfg.n_routed_experts = info.shape[0];
+                cfg.hidden_size = info.shape[1];
+            }
+            extracted.insert(canon_k.clone(), (info.dtype, info.shape.clone(), raw_bytes));
+        }
+    }
+
+    let (embed_shape, embed_dtype) = owner_by_key
+        .get(&embed_key)
+        .map_or((Vec::new(), String::new()), |(_, info)| {
+            (info.shape.clone(), dtype_label(info.dtype).to_owned())
+        });
+    let (lm_head_shape, lm_head_dtype) = owner_by_key
+        .get(&lm_head_key)
+        .map_or((Vec::new(), String::new()), |(_, info)| {
+            (info.shape.clone(), dtype_label(info.dtype).to_owned())
+        });
+    if embed_shape.len() == 2 {
+        cfg.hidden_size = embed_shape[1];
+    }
+
+    // Extract compact special-token ISA slice (`<= 60` rows near `unpadded_vocab_size`, `< 600 KB`):
+    if let Some((e_shard, e_info)) = owner_by_key.get(&embed_key) {
+        if e_info.shape.len() == 2 {
+            let v_rows = e_info.shape[0];
+            let d = e_info.shape[1];
+            let hi = if v_rows >= cfg.unpadded_vocab_size {
+                cfg.unpadded_vocab_size.min(v_rows)
+            } else {
+                v_rows
+            };
+            let lo = if hi >= INKLING_UNPADDED_VOCAB_SIZE {
+                199_998usize
+            } else {
+                hi.saturating_sub(60.min(hi))
+            };
+            if hi > lo {
+                let ids_bytes: Vec<u8> = (lo..hi)
+                    .flat_map(|tid| (tid as i32).to_le_bytes())
+                    .collect();
+                extracted.insert(
+                    "vocab.special_token_ids".to_owned(),
+                    (Dtype::I32, vec![hi - lo], ids_bytes),
+                );
+                let elem_sz = e_info.dtype.bitsize() / 8;
+                let row_bytes = d * elem_sz;
+                let e_start = headers_by_shard[e_shard].data_start
+                    + (e_info.data_offsets.0 as u64)
+                    + ((lo * row_bytes) as u64);
+                let e_raw = read_exact_span(
+                    &checkpoint_dir.join(e_shard),
+                    e_start,
+                    (hi - lo) * row_bytes,
+                )?;
+                let e_bf16 = convert_dense_rows_to_bf16_bytes(
+                    &e_raw,
+                    e_info.dtype,
+                    &checkpoint_dir.join(e_shard),
+                    &embed_key,
+                )?;
+                extracted.insert(
+                    "vocab.special_embed_rows".to_owned(),
+                    (Dtype::BF16, vec![hi - lo, d], e_bf16),
+                );
+
+                if let Some((u_shard, u_info)) = owner_by_key.get(&lm_head_key) {
+                    if u_info.shape.len() == 2 && u_info.shape[0] >= hi && u_info.shape[1] == d {
+                        let u_elem_sz = u_info.dtype.bitsize() / 8;
+                        let u_row_bytes = d * u_elem_sz;
+                        let u_start = headers_by_shard[u_shard].data_start
+                            + (u_info.data_offsets.0 as u64)
+                            + ((lo * u_row_bytes) as u64);
+                        let u_raw = read_exact_span(
+                            &checkpoint_dir.join(u_shard),
+                            u_start,
+                            (hi - lo) * u_row_bytes,
+                        )?;
+                        let u_bf16 = convert_dense_rows_to_bf16_bytes(
+                            &u_raw,
+                            u_info.dtype,
+                            &checkpoint_dir.join(u_shard),
+                            &lm_head_key,
+                        )?;
+                        extracted.insert(
+                            "vocab.special_lm_head_rows".to_owned(),
+                            (Dtype::BF16, vec![hi - lo, d], u_bf16),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    if extracted.is_empty() {
+        return Err(skel_io_err(
+            checkpoint_dir,
+            "zero Inkling2Loop skeleton tensors discovered in checkpoint",
+        ));
+    }
+
+    let vocab_metadata = SkeletonVocabMetadata {
+        source_key_layout: layout_name.to_owned(),
+        embed_key,
+        embed_shape,
+        embed_dtype,
+        lm_head_key,
+        lm_head_shape,
+        lm_head_dtype,
+        unpadded_vocab_size: cfg.unpadded_vocab_size,
+    };
+
+    let cfg_json = serde_json::to_string(&cfg)
+        .map_err(|e| skel_io_err(output_safetensors_path, format!("serializing config: {e}")))?;
+    let vocab_json = serde_json::to_string(&vocab_metadata).map_err(|e| {
+        skel_io_err(
+            output_safetensors_path,
+            format!("serializing vocab_metadata: {e}"),
+        )
+    })?;
+
+    let mut meta_map = HashMap::new();
+    meta_map.insert(
+        "schema_version".to_owned(),
+        PORTIA_INKLING_SKELETON_SCHEMA_V1.to_owned(),
+    );
+    meta_map.insert("config_json".to_owned(), cfg_json);
+    meta_map.insert("vocab_metadata_json".to_owned(), vocab_json);
+
+    if let Some(parent) = output_safetensors_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| skel_io_err(parent, format!("creating parent dir: {e}")))?;
+    }
+
+    let views: Vec<(&str, TensorView<'_>)> = extracted
+        .iter()
+        .map(|(name, (dt, shape, bytes))| {
+            let tv = TensorView::new(*dt, shape.clone(), bytes).map_err(|e| {
+                skel_io_err(
+                    output_safetensors_path,
+                    format!("building TensorView for {name}: {e}"),
+                )
+            })?;
+            Ok((name.as_str(), tv))
+        })
+        .collect::<Result<Vec<_>, InklingCompilerError>>()?;
+
+    serialize_to_file(views, Some(meta_map), output_safetensors_path).map_err(|e| {
+        skel_io_err(
+            output_safetensors_path,
+            format!("writing skeleton safetensors: {e}"),
+        )
+    })?;
+
+    let skeleton_bytes = std::fs::metadata(output_safetensors_path)
+        .map_err(|e| skel_io_err(output_safetensors_path, format!("stat output: {e}")))?
+        .len();
+    let num_router_layers = extracted
+        .keys()
+        .filter(|k| k.ends_with(".mlp.gate.weight"))
+        .count();
+    let num_shortconv_kernels = extracted
+        .keys()
+        .filter(|k| {
+            k.ends_with(".post_attention_convolution.conv1d.weight")
+                || k.ends_with(".post_mlp_convolution.conv1d.weight")
+        })
+        .count();
+
+    Ok(SkeletonExtractionReceipt {
+        output_path: output_safetensors_path.to_path_buf(),
+        tensors_extracted: extracted.len(),
+        tensors_skipped: skipped_cnt,
+        expert_tensors_skipped: expert_skipped_cnt,
+        skeleton_bytes,
+        skipped_bytes,
+        hidden_size: cfg.hidden_size,
+        num_layers: cfg.num_hidden_layers,
+        num_router_layers,
+        num_shortconv_kernels,
+        vocab_metadata,
+    })
+}
+
+fn decode_tensor_f64(
+    view: &TensorView<'_>,
+    context: &'static str,
+) -> Result<(Vec<usize>, Vec<f64>), InklingCompilerError> {
+    let raw = view.data();
+    let vals: Vec<f64> = match view.dtype() {
+        Dtype::F64 => raw
+            .chunks_exact(8)
+            .map(|c| f64::from_le_bytes(c.try_into().expect("8B")))
+            .collect(),
+        Dtype::F32 => raw
+            .chunks_exact(4)
+            .map(|c| f64::from(f32::from_le_bytes(c.try_into().expect("4B"))))
+            .collect(),
+        Dtype::BF16 => raw
+            .chunks_exact(2)
+            .map(|c| bf16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f64())
+            .collect(),
+        Dtype::F16 => raw
+            .chunks_exact(2)
+            .map(|c| f16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f64())
+            .collect(),
+        other => {
+            return Err(InklingCompilerError::InvalidSpec {
+                context,
+                reason: format!("unsupported floating-point dtype {other:?}"),
+            });
+        }
+    };
+    if vals.iter().any(|v| !v.is_finite()) {
+        return Err(InklingCompilerError::NonFinite { context });
+    }
+    Ok((view.shape().to_vec(), vals))
+}
+
+/// Hydrated `Inkling2Loop` skeleton loaded via zero-copy `safetensors` `mmap` for `< 0.2s` CPU surgery simulation.
+#[derive(Debug, Clone)]
+pub struct HydratedInklingSkeleton {
+    pub config: InklingCheckpointConfig,
+    pub topology: RecurrentLoopTopology,
+    pub reader_query_bank: InklingReaderQueryBank,
+    pub post_attn_sconv: BTreeMap<usize, ShortConvWeights>,
+    pub post_mlp_sconv: BTreeMap<usize, ShortConvWeights>,
+    pub routers: BTreeMap<usize, (StateMatrix, Vec<f64>)>,
+    pub final_norm_weight: Vec<f64>,
+    pub post_attn_norm_weights: BTreeMap<usize, Vec<f64>>,
+    pub vocab_metadata: SkeletonVocabMetadata,
+}
+
+impl HydratedInklingSkeleton {
+    /// Mmap-open `inkling_skeleton.safetensors` and hydrate `InklingReaderQueryBank`, all `48`
+    /// `ShortConvWeights`, and all `24` `Inkling2LoopTopKRouter` tables in `fp64`.
+    pub fn from_safetensors_path(skeleton_path: &Path) -> Result<Self, InklingCompilerError> {
+        let file = File::open(skeleton_path)
+            .map_err(|e| skel_io_err(skeleton_path, format!("opening skeleton: {e}")))?;
+        // SAFETY: Read-only file mapping of an immutable `.safetensors` skeleton file; `st` borrows `mmap` strictly within this scope.
+        let mmap = unsafe { MmapOptions::new().map(&file) }
+            .map_err(|e| skel_io_err(skeleton_path, format!("mmap skeleton: {e}")))?;
+
+        let (_, hdr_meta) = SafeTensors::read_metadata(&mmap)
+            .map_err(|e| skel_io_err(skeleton_path, format!("reading skeleton metadata: {e}")))?;
+        let st = SafeTensors::deserialize(&mmap)
+            .map_err(|e| skel_io_err(skeleton_path, format!("deserializing skeleton: {e}")))?;
+
+        let meta_map = hdr_meta.metadata().as_ref();
+        let mut config = if let Some(cfg_str) = meta_map.and_then(|m| m.get("config_json")) {
+            serde_json::from_str::<InklingCheckpointConfig>(cfg_str).map_err(|e| {
+                skel_io_err(skeleton_path, format!("parsing skeleton config_json: {e}"))
+            })?
+        } else {
+            InklingCheckpointConfig::default()
+        };
+        let vocab_metadata =
+            if let Some(vm_str) = meta_map.and_then(|m| m.get("vocab_metadata_json")) {
+                serde_json::from_str::<SkeletonVocabMetadata>(vm_str).map_err(|e| {
+                    skel_io_err(
+                        skeleton_path,
+                        format!("parsing skeleton vocab_metadata_json: {e}"),
+                    )
+                })?
+            } else {
+                SkeletonVocabMetadata::default()
+            };
+
+        let mut canonical_views: BTreeMap<String, TensorView<'_>> = BTreeMap::new();
+        for (raw_name, view) in st.tensors() {
+            if let Some(canon) = canonicalize_skeleton_tensor_key(&raw_name) {
+                canonical_views.entry(canon).or_insert(view);
+            }
+        }
+
+        let fin_q_view = canonical_views
+            .get("model.final_input.query")
+            .ok_or_else(|| skel_io_err(skeleton_path, "missing model.final_input.query"))?;
+        let (fin_shape, fin_vals) =
+            decode_tensor_f64(fin_q_view, "HydratedInklingSkeleton::final_input_query")?;
+        let d = match fin_shape.as_slice() {
+            [d_len] => *d_len,
+            [1, d_len] => *d_len,
+            other => {
+                return Err(InklingCompilerError::InvalidSpec {
+                    context: "HydratedInklingSkeleton::final_input_query",
+                    reason: format!("expected [d] or [1, d], got {other:?}"),
+                });
+            }
+        };
+        config.hidden_size = d;
+        let topology = RecurrentLoopTopology::INKLING_2_MINI_3PASS;
+        let total_layers = topology.total_physical_layers();
+        config.num_hidden_layers = total_layers;
+
+        let final_input_query =
+            StateMatrix::try_new("skeleton::final_input_query", 1, d, fin_vals)?;
+
+        let mut attention_input_queries = BTreeMap::new();
+        let mut mlp_input_queries = BTreeMap::new();
+        let mut post_attn_sconv = BTreeMap::new();
+        let mut post_mlp_sconv = BTreeMap::new();
+        let mut routers = BTreeMap::new();
+        let mut post_attn_norm_weights = BTreeMap::new();
+
+        for l in 0..total_layers {
+            if l > 0 {
+                let aq_key = format!("model.layers.{l}.attention_input.query");
+                let aq_view = canonical_views
+                    .get(&aq_key)
+                    .ok_or_else(|| skel_io_err(skeleton_path, format!("missing {aq_key}")))?;
+                let (aq_shape, aq_vals) =
+                    decode_tensor_f64(aq_view, "HydratedInklingSkeleton::attention_input_query")?;
+                let q_rows = match aq_shape.as_slice() {
+                    [cols] if *cols == d => 1usize,
+                    [rows, cols] if *cols == d => *rows,
+                    other => {
+                        return Err(InklingCompilerError::InvalidSpec {
+                            context: "HydratedInklingSkeleton::attention_input_query",
+                            reason: format!("{aq_key} shape {other:?} incompatible with d={d}"),
+                        });
+                    }
+                };
+                attention_input_queries.insert(
+                    l,
+                    StateMatrix::try_new("skeleton::attention_input_query", q_rows, d, aq_vals)?,
+                );
+            }
+
+            let mq_key = format!("model.layers.{l}.mlp_input.query");
+            let mq_view = canonical_views
+                .get(&mq_key)
+                .ok_or_else(|| skel_io_err(skeleton_path, format!("missing {mq_key}")))?;
+            let (mq_shape, mq_vals) =
+                decode_tensor_f64(mq_view, "HydratedInklingSkeleton::mlp_input_query")?;
+            match mq_shape.as_slice() {
+                [cols] if *cols == d => {}
+                [1, cols] if *cols == d => {}
+                other => {
+                    return Err(InklingCompilerError::InvalidSpec {
+                        context: "HydratedInklingSkeleton::mlp_input_query",
+                        reason: format!("{mq_key} shape {other:?} incompatible with d={d}"),
+                    });
+                }
+            }
+            mlp_input_queries.insert(
+                l,
+                StateMatrix::try_new("skeleton::mlp_input_query", 1, d, mq_vals)?,
+            );
+
+            // Hydrate both `post_attention_convolution` and `post_mlp_convolution` (`48` total):
+            let pa_sc_key = format!("model.layers.{l}.post_attention_convolution.conv1d.weight");
+            if let Some(pa_view) = canonical_views.get(&pa_sc_key) {
+                let (sc_shape, sc_vals) =
+                    decode_tensor_f64(pa_view, "HydratedInklingSkeleton::post_attn_sconv")?;
+                if sc_vals.len() != d * SCONV_KERNEL_SIZE {
+                    return Err(InklingCompilerError::DimensionMismatch {
+                        context: "HydratedInklingSkeleton::post_attn_sconv",
+                        expected: d * SCONV_KERNEL_SIZE,
+                        actual: sc_vals.len(),
+                    });
+                }
+                let _ = sc_shape;
+                let kmat =
+                    StateMatrix::try_new("skeleton::post_attn_sconv", d, SCONV_KERNEL_SIZE, sc_vals)?;
+                post_attn_sconv.insert(l, ShortConvWeights::from_kernel_d_by_4(&kmat)?);
+            }
+
+            let pm_sc_key = format!("model.layers.{l}.post_mlp_convolution.conv1d.weight");
+            let pm_view = canonical_views
+                .get(&pm_sc_key)
+                .ok_or_else(|| skel_io_err(skeleton_path, format!("missing {pm_sc_key}")))?;
+            let (_, pm_vals) =
+                decode_tensor_f64(pm_view, "HydratedInklingSkeleton::post_mlp_sconv")?;
+            if pm_vals.len() != d * SCONV_KERNEL_SIZE {
+                return Err(InklingCompilerError::DimensionMismatch {
+                    context: "HydratedInklingSkeleton::post_mlp_sconv",
+                    expected: d * SCONV_KERNEL_SIZE,
+                    actual: pm_vals.len(),
+                });
+            }
+            let pm_mat =
+                StateMatrix::try_new("skeleton::post_mlp_sconv", d, SCONV_KERNEL_SIZE, pm_vals)?;
+            post_mlp_sconv.insert(l, ShortConvWeights::from_kernel_d_by_4(&pm_mat)?);
+
+            // Hydrate router `(mlp.gate.weight, e_score_correction_bias)`:
+            let rw_key = format!("model.layers.{l}.mlp.gate.weight");
+            let rb_key = format!("model.layers.{l}.mlp.gate.e_score_correction_bias");
+            let rw_view = canonical_views
+                .get(&rw_key)
+                .ok_or_else(|| skel_io_err(skeleton_path, format!("missing {rw_key}")))?;
+            let rb_view = canonical_views
+                .get(&rb_key)
+                .ok_or_else(|| skel_io_err(skeleton_path, format!("missing {rb_key}")))?;
+            let (rw_shape, rw_vals) =
+                decode_tensor_f64(rw_view, "HydratedInklingSkeleton::router_weight")?;
+            let (rb_shape, rb_vals) =
+                decode_tensor_f64(rb_view, "HydratedInklingSkeleton::router_bias")?;
+            let [e_cnt, rw_cols] = rw_shape.as_slice() else {
+                return Err(InklingCompilerError::InvalidSpec {
+                    context: "HydratedInklingSkeleton::router_weight",
+                    reason: format!("{rw_key} expected 2D [E, d], got {rw_shape:?}"),
+                });
+            };
+            if *rw_cols != d || rb_shape.as_slice() != [*e_cnt] {
+                return Err(InklingCompilerError::DimensionMismatch {
+                    context: "HydratedInklingSkeleton::router",
+                    expected: *e_cnt * d,
+                    actual: rb_vals.len() * *rw_cols,
+                });
+            }
+            config.n_routed_experts = *e_cnt;
+            if config.top_k_experts > *e_cnt {
+                config.top_k_experts = (*e_cnt).clamp(1, 2);
+            }
+            let rw_mat = StateMatrix::try_new("skeleton::router_weight", *e_cnt, d, rw_vals)?;
+            routers.insert(l, (rw_mat, rb_vals));
+
+            let pan_key = format!("model.layers.{l}.post_attention_layernorm.weight");
+            if let Some(pan_view) = canonical_views.get(&pan_key) {
+                let (_, pan_vals) =
+                    decode_tensor_f64(pan_view, "HydratedInklingSkeleton::post_attn_norm")?;
+                if pan_vals.len() == d {
+                    post_attn_norm_weights.insert(l, pan_vals);
+                }
+            }
+        }
+
+        let message_input_queries =
+            if let Some(mq_view) = canonical_views.get("model.message_input.query") {
+                let (m_shape, m_vals) =
+                    decode_tensor_f64(mq_view, "HydratedInklingSkeleton::message_input_query")?;
+                if m_shape.last().copied() != Some(d) || m_vals.is_empty() {
+                    return Err(InklingCompilerError::DimensionMismatch {
+                        context: "HydratedInklingSkeleton::message_input_query",
+                        expected: d,
+                        actual: m_shape.last().copied().unwrap_or(0),
+                    });
+                }
+                let q_rows = m_vals.len() / d;
+                Some(StateMatrix::try_new(
+                    "skeleton::message_input_query",
+                    q_rows,
+                    d,
+                    m_vals,
+                )?)
+            } else {
+                None
+            };
+
+        let final_norm_weight = if let Some(fn_view) = canonical_views.get("model.norm.weight") {
+            let (_, fn_vals) = decode_tensor_f64(fn_view, "HydratedInklingSkeleton::final_norm")?;
+            if fn_vals.len() != d {
+                return Err(InklingCompilerError::DimensionMismatch {
+                    context: "HydratedInklingSkeleton::final_norm",
+                    expected: d,
+                    actual: fn_vals.len(),
+                });
+            }
+            fn_vals
+        } else {
+            vec![1.0_f64; d]
+        };
+
+        let reader_query_bank = InklingReaderQueryBank::try_new(
+            topology,
+            d,
+            attention_input_queries,
+            mlp_input_queries,
+            final_input_query,
+            message_input_queries,
+        )?;
+
+        Ok(Self {
+            config,
+            topology,
+            reader_query_bank,
+            post_attn_sconv,
+            post_mlp_sconv,
+            routers,
+            final_norm_weight,
+            post_attn_norm_weights,
+            vocab_metadata,
+        })
+    }
+}
+
+/// Single surgical subunit / alcove input audited by [`simulate_surgery_against_skeleton`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SkeletonSiteAuditSpec {
+    pub label: String,
+    pub site: LoopSiteCoord,
+    #[serde(default)]
+    pub replaced_expert_index: Option<usize>,
+    #[serde(default)]
+    pub router_row: Option<Vec<f64>>,
+    #[serde(default)]
+    pub router_bias: Option<f64>,
+    pub w_gate: Vec<f64>,
+    pub w_up: Vec<f64>,
+    pub w_down: Vec<f64>,
+    #[serde(default)]
+    pub post_conv_calibrated: bool,
+    #[serde(default)]
+    pub include_cross_loop_messages: bool,
+    #[serde(default)]
+    pub x_pos_rows: Option<Vec<Vec<f64>>>,
+    #[serde(default)]
+    pub x_bg_rows: Option<Vec<Vec<f64>>>,
+}
+
+const fn default_nullspace_tol() -> f64 {
+    DEFAULT_SKELETON_NULLSPACE_TOL
+}
+
+const fn default_eps_bg() -> f64 {
+    0.005
+}
+
+/// Complete offline CPU surgery verification input consumed by [`simulate_surgery_against_skeleton`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SkeletonSurgerySpec {
+    pub sites: Vec<SkeletonSiteAuditSpec>,
+    #[serde(default = "default_nullspace_tol")]
+    pub nullspace_tol: f64,
+    #[serde(default = "default_eps_bg")]
+    pub eps_bg: f64,
+    #[serde(default)]
+    pub top_k_override: Option<usize>,
+}
+
+impl SkeletonSurgerySpec {
+    /// Lower native MoE `InklingDormantAlcoveSpec` entries into a [`SkeletonSurgerySpec`].
+    pub fn from_dormant_alcoves(
+        alcoves: &[InklingDormantAlcoveSpec],
+        nullspace_tol: f64,
+    ) -> Result<Self, InklingCompilerError> {
+        let mut sites = Vec::with_capacity(alcoves.len());
+        for a in alcoves {
+            let site = LoopSiteCoord::new(LayerIndex::new(a.layer_index), VisitIndex::new(0));
+            let r_row: Vec<f64> = a.router_row.iter().map(|&v| f64::from(v)).collect();
+            let r_bias = f64::from(a.router_bias);
+            match &a.payload {
+                InklingAlcovePayload::SingleSlot {
+                    w_gate,
+                    w_up,
+                    w_down,
+                } => {
+                    sites.push(SkeletonSiteAuditSpec {
+                        label: format!("L{}.e{}", a.layer_index, a.expert_index),
+                        site,
+                        replaced_expert_index: Some(a.expert_index),
+                        router_row: Some(r_row),
+                        router_bias: Some(r_bias),
+                        w_gate: w_gate.iter().map(|&v| f64::from(v)).collect(),
+                        w_up: w_up.iter().map(|&v| f64::from(v)).collect(),
+                        w_down: w_down.iter().map(|&v| f64::from(v)).collect(),
+                        post_conv_calibrated: false,
+                        include_cross_loop_messages: false,
+                        x_pos_rows: None,
+                        x_bg_rows: None,
+                    });
+                }
+                InklingAlcovePayload::MultiSlice {
+                    active_slices,
+                    w_gate,
+                    w_up,
+                    w_down,
+                } => {
+                    let s_cnt = active_slices.get();
+                    if s_cnt == 0 || !w_gate.len().is_multiple_of(s_cnt) {
+                        return Err(InklingCompilerError::InvalidSpec {
+                            context: "SkeletonSurgerySpec::from_dormant_alcoves",
+                            reason: "invalid MultiSlice buffer length".to_owned(),
+                        });
+                    }
+                    let d = w_gate.len() / s_cnt;
+                    for s in 0..s_cnt {
+                        let wg_s: Vec<f64> = w_gate[s * d..(s + 1) * d]
+                            .iter()
+                            .map(|&v| f64::from(v))
+                            .collect();
+                        let wu_s: Vec<f64> = w_up[s * d..(s + 1) * d]
+                            .iter()
+                            .map(|&v| f64::from(v))
+                            .collect();
+                        let wd_s: Vec<f64> = (0..d)
+                            .map(|r| f64::from(w_down[r * s_cnt + s]))
+                            .collect();
+                        sites.push(SkeletonSiteAuditSpec {
+                            label: format!("L{}.e{}[{}]", a.layer_index, a.expert_index, s),
+                            site,
+                            replaced_expert_index: Some(a.expert_index),
+                            router_row: Some(r_row.clone()),
+                            router_bias: Some(r_bias),
+                            w_gate: wg_s,
+                            w_up: wu_s,
+                            w_down: wd_s,
+                            post_conv_calibrated: false,
+                            include_cross_loop_messages: false,
+                            x_pos_rows: None,
+                            x_bg_rows: None,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            sites,
+            nullspace_tol,
+            eps_bg: default_eps_bg(),
+            top_k_override: None,
+        })
+    }
+
+    /// Lower a `WireSiteCartridgeManifestJson` into a [`SkeletonSurgerySpec`].
+    pub fn from_wire_site_manifest(
+        manifest: &WireSiteCartridgeManifestJson,
+        nullspace_tol: f64,
+    ) -> Result<Self, InklingCompilerError> {
+        let mut sites = Vec::new();
+        for (bank_key, smap) in &manifest.banks {
+            for (&site, entries) in smap {
+                for entry in entries {
+                    let span = entry.w_gate.len();
+                    for s in 0..span {
+                        let wg_s: Vec<f64> =
+                            entry.w_gate[s].iter().map(|&v| f64::from(v)).collect();
+                        let wu_s: Vec<f64> =
+                            entry.w_up[s].iter().map(|&v| f64::from(v)).collect();
+                        let wd_s: Vec<f64> =
+                            entry.w_down.iter().map(|row| f64::from(row[s])).collect();
+                        let r_row = entry
+                            .router_weights
+                            .as_ref()
+                            .map(|rw| rw[s].iter().map(|&v| f64::from(v)).collect());
+                        let r_bias = entry
+                            .router_biases
+                            .as_ref()
+                            .map(|rb| f64::from(rb[s]));
+                        sites.push(SkeletonSiteAuditSpec {
+                            label: format!("{}:{site}[slot={}]", bank_key.0.wire_key(), entry.slot_lo + s),
+                            site,
+                            replaced_expert_index: None,
+                            router_row: r_row,
+                            router_bias: r_bias,
+                            w_gate: wg_s,
+                            w_up: wu_s,
+                            w_down: wd_s,
+                            post_conv_calibrated: entry.post_conv_calibrated,
+                            include_cross_loop_messages: false,
+                            x_pos_rows: None,
+                            x_bg_rows: None,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            sites,
+            nullspace_tol,
+            eps_bg: default_eps_bg(),
+            top_k_override: None,
+        })
+    }
+}
+
+/// Per-site offline CPU verification metrics emitted by [`simulate_surgery_against_skeleton`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SkeletonSiteAuditReport {
+    pub label: String,
+    pub site: LoopSiteCoord,
+    pub causal_reader_count: usize,
+    pub max_causal_reader_abs_cos: f64,
+    pub max_causal_reader_abs_dot: f64,
+    pub max_outlier_coord_abs: f64,
+    pub causal_nullspace_passed: bool,
+    pub sconv_min_abs_cursor_gain: f64,
+    pub sconv_effective_step_l2: f64,
+    pub sconv_wake_lag_norms: [f64; 3],
+    pub sconv_wake_l2_bound: f64,
+    pub sconv_precomp_passed: bool,
+    pub router_bias_audit: Option<RouterBiasAudit>,
+    pub pos_top_k_entry_rate: Option<f64>,
+    pub bg_top_k_entry_rate: Option<f64>,
+    pub min_pos_top_k_margin: Option<f64>,
+    pub max_bg_top_k_margin: Option<f64>,
+    pub router_competition_passed: bool,
+    pub passed: bool,
+}
+
+/// Full `< 0.2s` `$0/hr` local CPU surgery simulation receipt.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SkeletonSimulationReport {
+    pub elapsed_micros: u64,
+    pub hidden_size: usize,
+    pub depthwise_reader_rows: usize,
+    pub nullspace_tol: f64,
+    pub max_causal_reader_abs_cos: f64,
+    pub max_outlier_coord_abs: f64,
+    pub min_pos_top_k_margin: Option<f64>,
+    pub max_bg_top_k_margin: Option<f64>,
+    pub sites: Vec<SkeletonSiteAuditReport>,
+    pub passed: bool,
+}
+
+fn build_synthetic_probe_matrices(
+    d: usize,
+    router_row: &[f64],
+    base_router_weight: &StateMatrix,
+) -> Result<(StateMatrix, StateMatrix), InklingCompilerError> {
+    let dir = normalize_unit_vec(router_row).ok_or(InklingCompilerError::DegenerateReadout {
+        context: "simulate_surgery_against_skeleton::router_row",
+        reason: "zero-norm router_row".to_owned(),
+    })?;
+    let r_norm = l2_norm(router_row).max(1.0);
+    let pos_amp = (16.0 / r_norm).max((d as f64).sqrt());
+
+    let mut pos_data = Vec::with_capacity(8 * d);
+    for k in 0..8usize {
+        let scale = pos_amp * (1.0 + 0.05 * (k as f64));
+        for (j, &dj) in dir.iter().enumerate() {
+            let ortho = if j == (k % d) { 0.02 } else { 0.0 };
+            let dot_corr = ortho * dj;
+            pos_data.push(scale * dj + (ortho - dot_corr * dj));
+        }
+    }
+
+    // Background probes: anti-aligned / orthogonal to `router_row` and aligned with top native base experts:
+    let mut bg_data = Vec::with_capacity(16 * d);
+    let e_cnt = base_router_weight.nrows();
+    for b in 0..16usize {
+        let base_row = base_router_weight.row(b % e_cnt);
+        let proj = dot_f64(base_row, &dir);
+        let mut v: Vec<f64> = base_row
+            .iter()
+            .zip(&dir)
+            .map(|(&br, &dr)| br - proj * dr)
+            .collect();
+        if l2_norm(&v) < 1e-9 {
+            v = vec![0.0_f64; d];
+            v[b % d] = 1.0;
+            let p2 = dot_f64(&v, &dir);
+            for j in 0..d {
+                v[j] -= p2 * dir[j];
+            }
+        }
+        let unit_bg = normalize_unit_vec(&v).unwrap_or_else(|| vec![0.0; d]);
+        let bg_scale = (d as f64).sqrt();
+        for j in 0..d {
+            bg_data.push(bg_scale * unit_bg[j] - pos_amp * dir[j]);
+        }
+    }
+
+    Ok((
+        StateMatrix::try_new("skeleton::synth_x_pos", 8, d, pos_data)?,
+        StateMatrix::try_new("skeleton::synth_x_bg", 16, d, bg_data)?,
+    ))
+}
+
+/// Verify causal `BlockAttnRes` reader nullspace (`< 1e-12`), `ShortConv` `(1 + w_conv[:, 3]) / sqrt(5)`
+/// cursor precompensation + 3-token wake bounds, and post-sigmoid `Inkling2LoopTopKRouter` top-`K`
+/// competition margins directly against `skeleton` on CPU (`< 0.2s`, `$0/hr`).
+pub fn simulate_surgery_against_skeleton(
+    skeleton: &HydratedInklingSkeleton,
+    spec: &SkeletonSurgerySpec,
+) -> Result<SkeletonSimulationReport, InklingCompilerError> {
+    let t0 = Instant::now();
+    if spec.sites.is_empty() {
+        return Err(InklingCompilerError::EmptyInput {
+            context: "simulate_surgery_against_skeleton::sites",
+        });
+    }
+    if !spec.nullspace_tol.is_finite() || spec.nullspace_tol < 0.0 {
+        return Err(InklingCompilerError::InvalidSpec {
+            context: "simulate_surgery_against_skeleton::nullspace_tol",
+            reason: format!("nullspace_tol must be finite and >= 0, got {}", spec.nullspace_tol),
+        });
+    }
+
+    let d = skeleton.config.hidden_size;
+    let mut site_reports = Vec::with_capacity(spec.sites.len());
+    let mut global_max_cos = 0.0_f64;
+    let mut global_max_outlier = 0.0_f64;
+    let mut global_min_pos_margin: Option<f64> = None;
+    let mut global_max_bg_margin: Option<f64> = None;
+
+    for item in &spec.sites {
+        if item.w_gate.len() != d || item.w_up.len() != d || item.w_down.len() != d {
+            return Err(InklingCompilerError::DimensionMismatch {
+                context: "simulate_surgery_against_skeleton::slot_weights",
+                expected: d,
+                actual: item.w_gate.len().min(item.w_up.len()).min(item.w_down.len()),
+            });
+        }
+        if item
+            .w_gate
+            .iter()
+            .chain(&item.w_up)
+            .chain(&item.w_down)
+            .any(|v| !v.is_finite())
+        {
+            return Err(InklingCompilerError::NonFinite {
+                context: "simulate_surgery_against_skeleton::slot_weights",
+            });
+        }
+
+        let layer_idx = item.site.layer.get();
+        let sconv = skeleton.post_mlp_sconv.get(&layer_idx).ok_or_else(|| {
+            InklingCompilerError::InvalidSpec {
+                context: "simulate_surgery_against_skeleton::post_mlp_sconv",
+                reason: format!("missing post_mlp_sconv for layer {layer_idx}"),
+            }
+        })?;
+
+        // 1. ShortConv cursor precompensation & 3-token causal wake audit:
+        let mut min_abs_cursor_gain = f64::INFINITY;
+        let mut effective_delta = Vec::with_capacity(d);
+        for i in 0..d {
+            let one_plus_w0 = 1.0 + sconv.w_conv0[i];
+            let cursor_gain = sconv.sconv_scale * one_plus_w0;
+            min_abs_cursor_gain = min_abs_cursor_gain.min(cursor_gain.abs());
+            if one_plus_w0.abs() < 1e-6 {
+                return Err(InklingCompilerError::SingularShortConvTap {
+                    coord: i,
+                    abs_denom: one_plus_w0.abs(),
+                });
+            }
+            if item.post_conv_calibrated {
+                effective_delta.push(item.w_down[i]);
+            } else {
+                effective_delta.push(cursor_gain * item.w_down[i]);
+            }
+        }
+        let step_l2 = l2_norm(&effective_delta);
+        let wd_l2 = l2_norm(&item.w_down);
+        let (wake_lags, wake_l2_bound) = if item.post_conv_calibrated {
+            ([0.0, 0.0, 0.0], 0.0)
+        } else {
+            compute_sconv_wake_profile(&item.w_down, sconv)
+        };
+        let sconv_precomp_passed =
+            min_abs_cursor_gain >= 1e-6 && (wd_l2 <= 1e-15 || step_l2 > 1e-15);
+
+        // 2. Causal BlockAttnRes reader & empirical outlier nullspace audit:
+        let causal_q = collect_causal_downstream_queries(
+            &skeleton.reader_query_bank,
+            item.site,
+            item.include_cross_loop_messages,
+        )?;
+        let mut max_reader_cos = 0.0_f64;
+        let mut max_reader_dot = 0.0_f64;
+        let causal_reader_count = causal_q.as_ref().map_or(0, StateMatrix::nrows);
+
+        if let Some(q_mat) = &causal_q {
+            for r in 0..q_mat.nrows() {
+                let q_row = q_mat.row(r);
+                let raw_dot = dot_f64(&effective_delta, q_row).abs();
+                max_reader_dot = max_reader_dot.max(raw_dot);
+                let denom = step_l2 * l2_norm(q_row);
+                if denom > 1e-15 {
+                    max_reader_cos = max_reader_cos.max(raw_dot / denom);
+                }
+            }
+        }
+
+        let mut max_outlier_abs = 0.0_f64;
+        for &c in &EMPIRICAL_OUTLIER_COORDS {
+            if c < d {
+                max_outlier_abs = max_outlier_abs
+                    .max(effective_delta[c].abs())
+                    .max(item.w_down[c].abs());
+            }
+        }
+        let causal_nullspace_passed =
+            max_reader_cos <= spec.nullspace_tol && max_outlier_abs <= spec.nullspace_tol;
+
+        global_max_cos = global_max_cos.max(max_reader_cos);
+        global_max_outlier = global_max_outlier.max(max_outlier_abs);
+
+        // 3. Post-sigmoid TopKRouter competition margin audit:
+        let (
+            router_bias_audit,
+            pos_entry_rate,
+            bg_entry_rate,
+            min_pos_margin,
+            max_bg_margin,
+            router_passed,
+        ) = if let (Some(r_row), Some(r_bias)) = (&item.router_row, item.router_bias) {
+            if r_row.len() != d {
+                return Err(InklingCompilerError::DimensionMismatch {
+                    context: "simulate_surgery_against_skeleton::router_row",
+                    expected: d,
+                    actual: r_row.len(),
+                });
+            }
+            let (base_rw, base_rb) = skeleton.routers.get(&layer_idx).ok_or_else(|| {
+                InklingCompilerError::InvalidSpec {
+                    context: "simulate_surgery_against_skeleton::routers",
+                    reason: format!("missing router for layer {layer_idx}"),
+                }
+            })?;
+            let e_base = base_rw.nrows();
+            let rival_indices: Vec<usize> = match item.replaced_expert_index {
+                Some(rep_e) => {
+                    if rep_e >= e_base {
+                        return Err(InklingCompilerError::InvalidSpec {
+                            context: "simulate_surgery_against_skeleton::replaced_expert_index",
+                            reason: format!(
+                                "replaced_expert_index {rep_e} >= n_routed_experts ({e_base})"
+                            ),
+                        });
+                    }
+                    (0..e_base).filter(|&e| e != rep_e).collect()
+                }
+                None => (0..e_base).collect(),
+            };
+            let top_k = spec
+                .top_k_override
+                .unwrap_or(skeleton.config.top_k_experts)
+                .min(rival_indices.len())
+                .max(1);
+
+            let rival_rb: Vec<f64> = rival_indices.iter().map(|&e| base_rb[e]).collect();
+            let mut rival_rw_data = Vec::with_capacity(rival_indices.len() * d);
+            for &e in &rival_indices {
+                rival_rw_data.extend_from_slice(base_rw.row(e));
+            }
+            let rival_rw = StateMatrix::try_new(
+                "skeleton::rival_router_weight",
+                rival_indices.len(),
+                d,
+                rival_rw_data,
+            )?;
+
+            let (x_pos, x_bg) = match (&item.x_pos_rows, &item.x_bg_rows) {
+                (Some(pr), Some(br)) => (
+                    StateMatrix::from_rows("skeleton::x_pos", pr)?,
+                    StateMatrix::from_rows("skeleton::x_bg", br)?,
+                ),
+                (Some(pr), None) => {
+                    let (_, synth_bg) = build_synthetic_probe_matrices(d, r_row, &rival_rw)?;
+                    (StateMatrix::from_rows("skeleton::x_pos", pr)?, synth_bg)
+                }
+                (None, Some(br)) => {
+                    let (synth_pos, _) = build_synthetic_probe_matrices(d, r_row, &rival_rw)?;
+                    (synth_pos, StateMatrix::from_rows("skeleton::x_bg", br)?)
+                }
+                (None, None) => build_synthetic_probe_matrices(d, r_row, &rival_rw)?,
+            };
+
+            let sim_pos_rivals = simulate_inkling_topk_router(
+                &x_pos,
+                &rival_rw,
+                &rival_rb,
+                top_k,
+                INKLING_ROUTED_SCALING_FACTOR,
+            )?;
+            let sim_bg_rivals = simulate_inkling_topk_router(
+                &x_bg,
+                &rival_rw,
+                &rival_rb,
+                top_k,
+                INKLING_ROUTED_SCALING_FACTOR,
+            )?;
+
+            let tau_pos: Vec<f64> = (0..x_pos.nrows())
+                .map(|r| kth_largest(sim_pos_rivals.selection_scores.row(r), top_k))
+                .collect();
+            let tau_bg: Vec<f64> = (0..x_bg.nrows())
+                .map(|r| kth_largest(sim_bg_rivals.selection_scores.row(r), top_k))
+                .collect();
+            let tau_pos_max = tau_pos.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+
+            let bias_audit = audit_router_bias_candidate(
+                r_bias,
+                &rival_rb,
+                Some(tau_pos_max),
+                top_k,
+                spec.eps_bg,
+            )?;
+
+            let mut pos_wins = 0usize;
+            let mut min_p_m = f64::INFINITY;
+            for (r, &tau_r) in tau_pos.iter().enumerate() {
+                let z = dot_f64(x_pos.row(r), r_row);
+                let sel = super::jacobian::sigmoid_f64(z) + r_bias;
+                let margin = sel - tau_r;
+                if margin > 0.0 {
+                    pos_wins += 1;
+                }
+                min_p_m = min_p_m.min(margin);
+            }
+
+            let mut bg_wins = 0usize;
+            let mut max_b_m = f64::NEG_INFINITY;
+            for (r, &tau_r) in tau_bg.iter().enumerate() {
+                let z = dot_f64(x_bg.row(r), r_row);
+                let sel = super::jacobian::sigmoid_f64(z) + r_bias;
+                let margin = sel - tau_r;
+                if margin > 0.0 {
+                    bg_wins += 1;
+                }
+                max_b_m = max_b_m.max(margin);
+            }
+
+            let p_rate = (pos_wins as f64) / (x_pos.nrows() as f64);
+            let b_rate = (bg_wins as f64) / (x_bg.nrows() as f64);
+            let r_ok = !bias_audit.is_deadlocked
+                && !bias_audit.exceeds_bg_ceiling
+                && bg_wins == 0
+                && pos_wins > 0;
+
+            global_min_pos_margin =
+                Some(global_min_pos_margin.map_or(min_p_m, |cur| cur.min(min_p_m)));
+            global_max_bg_margin =
+                Some(global_max_bg_margin.map_or(max_b_m, |cur| cur.max(max_b_m)));
+
+            (
+                Some(bias_audit),
+                Some(p_rate),
+                Some(b_rate),
+                Some(min_p_m),
+                Some(max_b_m),
+                r_ok,
+            )
+        } else {
+            (None, None, None, None, None, true)
+        };
+
+        let site_ok = causal_nullspace_passed && sconv_precomp_passed && router_passed;
+        site_reports.push(SkeletonSiteAuditReport {
+            label: item.label.clone(),
+            site: item.site,
+            causal_reader_count,
+            max_causal_reader_abs_cos: max_reader_cos,
+            max_causal_reader_abs_dot: max_reader_dot,
+            max_outlier_coord_abs: max_outlier_abs,
+            causal_nullspace_passed,
+            sconv_min_abs_cursor_gain: min_abs_cursor_gain,
+            sconv_effective_step_l2: step_l2,
+            sconv_wake_lag_norms: wake_lags,
+            sconv_wake_l2_bound: wake_l2_bound,
+            sconv_precomp_passed,
+            router_bias_audit,
+            pos_top_k_entry_rate: pos_entry_rate,
+            bg_top_k_entry_rate: bg_entry_rate,
+            min_pos_top_k_margin: min_pos_margin,
+            max_bg_top_k_margin: max_bg_margin,
+            router_competition_passed: router_passed,
+            passed: site_ok,
+        });
+    }
+
+    let elapsed_micros = t0.elapsed().as_micros() as u64;
+    let passed = site_reports.iter().all(|s| s.passed);
+    Ok(SkeletonSimulationReport {
+        elapsed_micros,
+        hidden_size: d,
+        depthwise_reader_rows: skeleton.reader_query_bank.total_depthwise_reader_count(),
+        nullspace_tol: spec.nullspace_tol,
+        max_causal_reader_abs_cos: global_max_cos,
+        max_outlier_coord_abs: global_max_outlier,
+        min_pos_top_k_margin: global_min_pos_margin,
+        max_bg_top_k_margin: global_max_bg_margin,
+        sites: site_reports,
+        passed,
+    })
+}
+
+/// Convenience helper loading [`HydratedInklingSkeleton`] from `skeleton_path` and running
+/// [`simulate_surgery_against_skeleton`] in a single call.
+pub fn simulate_surgery_from_skeleton_path(
+    skeleton_path: &Path,
+    spec: &SkeletonSurgerySpec,
+) -> Result<SkeletonSimulationReport, InklingCompilerError> {
+    let skeleton = HydratedInklingSkeleton::from_safetensors_path(skeleton_path)?;
+    simulate_surgery_against_skeleton(&skeleton, spec)
+}

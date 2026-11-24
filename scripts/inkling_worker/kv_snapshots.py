@@ -246,6 +246,8 @@ class TurnBoundarySnapshot:
     last_logits: Any = None
     session_token_ids: tuple[int, ...] = ()
     session_token_banks: tuple[str, ...] = ()
+    role_bank: str = "Base"
+    visit41_turn_history: tuple[torch.Tensor, ...] = ()
 
 
 class TurnBoundarySnapshotStore:
@@ -348,6 +350,8 @@ class TurnBoundarySnapshotStore:
                 last_logits=snap.last_logits.detach().clone() if snap.last_logits is not None else None,
                 session_token_ids=tuple(snap.session_token_ids),
                 session_token_banks=tuple(snap.session_token_banks),
+                role_bank=str(snap.role_bank),
+                visit41_turn_history=tuple(v.detach().clone() for v in snap.visit41_turn_history),
             )
         return out
 
@@ -370,6 +374,10 @@ class TurnBoundarySnapshotStore:
             session_token_ids = tuple(cache_state.session_token_ids)
         if not session_token_banks and hasattr(cache_state, "session_token_banks"):
             session_token_banks = tuple(cache_state.session_token_banks)
+        saved_role = str(getattr(cache_state, "role_bank", "Base"))
+        saved_v41_hist = tuple(
+            v.detach().clone() for v in getattr(cache_state, "visit41_turn_history", ())
+        )
 
         if cache is None or not getattr(cache, "layers", None):
             snap = TurnBoundarySnapshot(
@@ -381,6 +389,8 @@ class TurnBoundarySnapshotStore:
                 last_logits=last_logits.detach().clone() if last_logits is not None else None,
                 session_token_ids=tuple(int(t) for t in session_token_ids),
                 session_token_banks=tuple(str(b) for b in session_token_banks),
+                role_bank=saved_role,
+                visit41_turn_history=saved_v41_hist,
             )
             self._insert_bounded(sid, snap)
             return snap
@@ -429,6 +439,8 @@ class TurnBoundarySnapshotStore:
             last_logits=last_logits.detach().clone() if last_logits is not None else None,
             session_token_ids=tuple(int(t) for t in session_token_ids),
             session_token_banks=tuple(str(b) for b in session_token_banks),
+            role_bank=saved_role,
+            visit41_turn_history=saved_v41_hist,
         )
         self._insert_bounded(sid, snap)
         return snap
@@ -462,6 +474,12 @@ class TurnBoundarySnapshotStore:
                     cache_state.session_token_ids = list(snap.session_token_ids)
                 if hasattr(cache_state, "session_token_banks"):
                     cache_state.session_token_banks = list(snap.session_token_banks)
+                if hasattr(cache_state, "role_bank"):
+                    cache_state.role_bank = str(snap.role_bank)
+                if hasattr(cache_state, "visit41_turn_history"):
+                    cache_state.visit41_turn_history = [
+                        v.detach().clone() for v in snap.visit41_turn_history
+                    ]
             return 0
 
         if cache is None:
@@ -530,6 +548,12 @@ class TurnBoundarySnapshotStore:
                 cache_state.session_token_ids = list(snap.session_token_ids)
             if hasattr(cache_state, "session_token_banks"):
                 cache_state.session_token_banks = list(snap.session_token_banks)
+            if hasattr(cache_state, "role_bank"):
+                cache_state.role_bank = str(snap.role_bank)
+            if hasattr(cache_state, "visit41_turn_history"):
+                cache_state.visit41_turn_history = [
+                    v.detach().clone() for v in snap.visit41_turn_history
+                ]
         return snap.seq_len
 
 

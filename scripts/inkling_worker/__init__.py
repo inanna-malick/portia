@@ -2,17 +2,26 @@
 from __future__ import annotations
 
 from .attention_kernels import SplitLseGlobalAttention, SwaRingAttention
+from .batching import ContinuousStepBatcher, InklingHttpDaemon, run_inkling_http_daemon
 from .deflation import (
+    DEFAULT_MAX_RUT_LAG,
+    INKLING_CARRIER_OUTLIER_COORDS,
+    CachedDeflationBasis,
     ConformalGateSpec,
     Visit41DeflationStepper,
     WhitenerState,
     apply_qr_deflation,
     calibrate_conformal_threshold,
+    clear_deflation_safetensors_cache,
+    deflation_safetensors_cache_keys,
+    evaluate_multilag_whitened_rut,
     fit_conformal_fisher_gate,
     fit_ledoit_wolf,
     fit_symmetric_qr_deflator,
+    load_deflation_safetensors_cached,
     qr_deflation_spectral_norm,
     shannon_entropy_weighted_kl,
+    whiten_visit41_vector,
 )
 from .engine import (
     EXO_CHANNEL_TOKEN_IDS,
@@ -45,10 +54,15 @@ from .sidecar_banks import (
 from .visit48_capture import PORTIA_INKLING_VISIT48_SCHEMA_V1, capture_visit48_safetensors
 
 __all__ = [
+    "CachedDeflationBasis",
     "ConformalGateSpec",
+    "ContinuousStepBatcher",
+    "DEFAULT_MAX_RUT_LAG",
     "EXO_CHANNEL_TOKEN_IDS",
     "EXO_CHANNEL_TOKEN_STRINGS",
+    "INKLING_CARRIER_OUTLIER_COORDS",
     "INKLING_COLLAR_TOKENS",
+    "InklingHttpDaemon",
     "InklingStdioWorker",
     "LiveInkling2LoopEngine",
     "PORTIA_INKLING_VISIT48_SCHEMA_V1",
@@ -67,18 +81,24 @@ __all__ = [
     "calibrate_conformal_threshold",
     "capture_tip_crop_checkpoint",
     "capture_visit48_safetensors",
+    "clear_deflation_safetensors_cache",
     "compute_shortconv_cursor_gain",
     "crop_tip_exact",
+    "deflation_safetensors_cache_keys",
+    "evaluate_multilag_whitened_rut",
     "fit_conformal_fisher_gate",
     "fit_ledoit_wolf",
     "fit_symmetric_qr_deflator",
     "handle_inkling_worker_request",
+    "load_deflation_safetensors_cached",
     "precompensate_w_down_for_shortconv",
     "project_vocab_rows_to_inkling_hypersphere",
     "qr_deflation_spectral_norm",
+    "run_inkling_http_daemon",
     "run_self_test",
     "shannon_entropy_weighted_kl",
     "softcapped_gate_zener",
     "strip_completed_thinking_spans",
     "tokenize_tml_v0_wire_text",
+    "whiten_visit41_vector",
 ]

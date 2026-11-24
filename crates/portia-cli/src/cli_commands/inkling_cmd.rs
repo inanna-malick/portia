@@ -1,21 +1,28 @@
-//! `portia-cli inkling` subcommands driving `U1`'s pure-Rust `Inkling-2-Mini` ISA verifier,
-//! zero-resize special-token `tokenizer.json` patcher, two-tier `WireSiteCartridgeManifestJson`
-//! compiler, and zero-widening native MoE alcove `.safetensors` surgeon.
+//! `portia-cli inkling` subcommands driving pure-Rust `Inkling-2-Mini` ISA verification,
+//! zero-resize special-token `tokenizer.json` patching, two-tier `WireSiteCartridgeManifestJson`
+//! compilation, zero-widening native MoE alcove surgery, `~60 MB` `inkling_skeleton.safetensors`
+//! extraction & `< 0.2s` CPU surgery simulation, `10`-habitat Hippocratic preflight, and the
+//! Two-Ticket `CaptureSpec ⋈ PatchEvalSpec` Lab execution bridge (`D1 & D2`).
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use clap::Subcommand;
 use portia_compiler::inkling::vocab_isa::verify_exo_isa_in_bounds_with_limit;
 use portia_compiler::inkling::{
     build_inkling_alcove_patch_plan, compile_inkling_full_stack_exo_manifest,
-    verify_exo_isa_in_bounds, DiodeTargets, FullStackSiteDisposition, InklingCheckpointConfig,
-    InklingFullStackExoRecipe, InklingFullStackSiteObligation, INKLING_HIDDEN_SIZE,
-    INKLING_MOE_INTERMEDIATE_SIZE,
+    extract_inkling_skeleton, simulate_surgery_from_skeleton_path, verify_exo_isa_in_bounds,
+    DiodeTargets, FullStackSiteDisposition, InklingCheckpointConfig, InklingFullStackExoRecipe,
+    InklingFullStackSiteObligation, SkeletonExtractionReceipt, SkeletonSimulationReport,
+    SkeletonSurgerySpec, DEFAULT_HIPPOCRATIC_KL_H_BUDGET_NATS, DEFAULT_SKELETON_NULLSPACE_TOL,
+    INKLING_HIDDEN_SIZE, INKLING_MOE_INTERMEDIATE_SIZE,
 };
-use portia_compiler::model_identity::INKLING_2_MINI_MODEL_ID;
+use portia_compiler::model_identity::{resolve_default_worker_python, INKLING_2_MINI_MODEL_ID};
 use portia_compiler::numerics::StateMatrix;
-use portia_compiler::wire::WireVocabChannelPatchJson;
+use portia_compiler::wire::{WireSiteCartridgeManifestJson, WireVocabChannelPatchJson};
 use portia_core::coords::LoopSiteCoord;
-use portia_core::exo::{ExoChannel, ExoRoleEnvelope, INKLING_UNPADDED_VOCAB_SIZE};
+use portia_core::exo::{
+    CaptureSpecManifest, ExoChannel, ExoRoleEnvelope, HippocraticPreflightReport,
+    ParquetSafetensorsBundlePaths, PatchEvalSpecManifest, INKLING_UNPADDED_VOCAB_SIZE,
+};
 use portia_core::CartridgeBank;
 use safetensors_surgeon::inkling::{
     patch_inkling_tokenizer_dir, AlcoveRouterBiasGate, InklingDormantAlcoveSpec,
@@ -25,6 +32,7 @@ use safetensors_surgeon::{apply_checkpoint_patch, OutputStrategy, PatchReceipt};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 /// Sub-actions under `portia-cli inkling`.
 #[derive(Debug, Clone, Subcommand)]
@@ -69,6 +77,78 @@ pub enum InklingSubcommand {
         spec_json: PathBuf,
         #[arg(long)]
         out_json: PathBuf,
+    },
+    /// Extract a compact `~60 MB` `inkling_skeleton.safetensors` shard (skipping `25 GB` 3D MoE `experts` tensors) in pure Rust.
+    #[command(name = "extract-skeleton")]
+    ExtractSkeleton {
+        #[arg(long)]
+        checkpoint_dir: PathBuf,
+        #[arg(long, visible_alias = "output")]
+        out_safetensors: PathBuf,
+    },
+    /// Verify causal `BlockAttnRes` reader nullspace (`< 1e-12`), `ShortConv` cursor precompensation, and post-sigmoid `TopKRouter` competition margins offline against `inkling_skeleton.safetensors` (`< 0.2s` CPU).
+    #[command(name = "simulate-skeleton")]
+    SimulateSkeleton {
+        #[arg(long, visible_alias = "skeleton")]
+        skeleton_safetensors: PathBuf,
+        #[arg(long, visible_alias = "spec")]
+        spec_json: PathBuf,
+        #[arg(long)]
+        out_json: Option<PathBuf>,
+        #[arg(long)]
+        nullspace_tol: Option<f64>,
+    },
+    /// Run the `10`-habitat Hippocratic preflight (`KL_H <= 1e-3` nats + hard `0/113` `DeepSWE` repo-slug firewall) and emit `HippocraticPreflightReport` JSON.
+    #[command(name = "hippocratic-preflight")]
+    HippocraticPreflight {
+        #[arg(long)]
+        checkpoint_dir: PathBuf,
+        #[arg(long)]
+        patch_safetensors: Option<PathBuf>,
+        #[arg(long, default_value_t = false)]
+        is_delta: bool,
+        #[arg(long)]
+        cartridge_json: Option<PathBuf>,
+        #[arg(long)]
+        patched_checkpoint_dir: Option<PathBuf>,
+        #[arg(long)]
+        out_json: Option<PathBuf>,
+        #[arg(long, default_value_t = DEFAULT_HIPPOCRATIC_KL_H_BUDGET_NATS)]
+        kl_budget_nats: f64,
+        #[arg(long, default_value_t = 2)]
+        prompts_per_habitat: usize,
+        #[arg(long, default_value_t = 16)]
+        max_new_tokens: usize,
+        #[arg(long, default_value_t = 0.9)]
+        effort: f64,
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+    },
+    /// Ticket 1 (`CaptureSpec`): run `0`-hook rollout & `5`-hinge `48`-visit forward harvest into `{anchors, expert_fires, attn_spans}.parquet ⋈ states.safetensors`.
+    #[command(name = "lab-capture")]
+    LabCapture {
+        #[arg(long)]
+        checkpoint_dir: PathBuf,
+        #[arg(long, visible_alias = "spec")]
+        spec_json: PathBuf,
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+        #[arg(long, default_value = "stock")]
+        arm: String,
+        #[arg(long, default_value = "capture_v2_3")]
+        run_id: String,
+    },
+    /// Ticket 2 (`PatchEvalSpec`): evaluate `stock` vs `sham` vs `patch` arms via `0`-hook `InMemorySafetensorsOverlayGuard` (`max|W_restored - W_orig| == 0.0`).
+    #[command(name = "lab-eval-patch")]
+    LabEvalPatch {
+        #[arg(long)]
+        checkpoint_dir: PathBuf,
+        #[arg(long, visible_alias = "spec")]
+        spec_json: PathBuf,
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+        #[arg(long, default_value = "patch_eval_v2_3")]
+        run_id: String,
     },
 }
 
@@ -179,7 +259,7 @@ pub fn canonical_exo_isa_rewrite_specs() -> Result<Vec<SpecialTokenRewriteSpec>>
     Ok(specs)
 }
 
-/// Execute `portia-cli inkling patch-alcoves` programmatically and return the `(PatchReceipt, Option<RewrittenSpecialTokens>)`.
+/// Execute `portia-cli inkling patch-alcoves` programmatically and return `(PatchReceipt, Option<RewrittenSpecialTokens>)`.
 pub fn run_inkling_patch_alcoves(
     checkpoint_dir: &Path,
     spec_json: &Path,
@@ -232,6 +312,161 @@ pub fn run_inkling_patch_alcoves(
     Ok((receipt, rewritten_toks))
 }
 
+/// Parse a `SkeletonSurgerySpec` JSON file (auto-adapting `InklingAlcoveCliSpec` or `WireSiteCartridgeManifestJson`).
+pub fn parse_skeleton_surgery_spec_file(
+    spec_json: &Path,
+    nullspace_tol_override: Option<f64>,
+) -> Result<SkeletonSurgerySpec> {
+    let raw = std::fs::read_to_string(spec_json)
+        .with_context(|| format!("failed reading {}", spec_json.display()))?;
+    let root: serde_json::Value = serde_json::from_str(&raw)
+        .with_context(|| format!("invalid JSON in {}", spec_json.display()))?;
+
+    let default_tol = nullspace_tol_override.unwrap_or(DEFAULT_SKELETON_NULLSPACE_TOL);
+    let mut spec = if root.get("sites").is_some() {
+        serde_json::from_value::<SkeletonSurgerySpec>(root)
+            .with_context(|| format!("invalid SkeletonSurgerySpec in {}", spec_json.display()))?
+    } else if root.get("alcoves").is_some() {
+        let alcove_cli: InklingAlcoveCliSpec = serde_json::from_value(root)
+            .with_context(|| format!("invalid InklingAlcoveCliSpec in {}", spec_json.display()))?;
+        SkeletonSurgerySpec::from_dormant_alcoves(&alcove_cli.alcoves, default_tol)
+            .context("lowering InklingAlcoveCliSpec to SkeletonSurgerySpec failed")?
+    } else if root.get("banks").is_some() {
+        let manifest = WireSiteCartridgeManifestJson::from_json_str(&raw).with_context(|| {
+            format!(
+                "invalid WireSiteCartridgeManifestJson in {}",
+                spec_json.display()
+            )
+        })?;
+        SkeletonSurgerySpec::from_wire_site_manifest(&manifest, default_tol)
+            .context("lowering WireSiteCartridgeManifestJson to SkeletonSurgerySpec failed")?
+    } else {
+        bail!(
+            "unrecognized surgery spec schema in {}: expected `sites`, `alcoves`, or `banks`",
+            spec_json.display()
+        );
+    };
+
+    if let Some(tol) = nullspace_tol_override {
+        spec.nullspace_tol = tol;
+    }
+    Ok(spec)
+}
+
+/// Execute `portia-cli inkling extract-skeleton` programmatically.
+pub fn run_inkling_extract_skeleton(
+    checkpoint_dir: &Path,
+    out_safetensors: &Path,
+) -> Result<SkeletonExtractionReceipt> {
+    extract_inkling_skeleton(checkpoint_dir, out_safetensors)
+        .context("extract_inkling_skeleton failed")
+}
+
+/// Execute `portia-cli inkling simulate-skeleton` programmatically.
+pub fn run_inkling_simulate_skeleton(
+    skeleton_safetensors: &Path,
+    spec_json: &Path,
+    nullspace_tol_override: Option<f64>,
+    out_json: Option<&Path>,
+) -> Result<SkeletonSimulationReport> {
+    let spec = parse_skeleton_surgery_spec_file(spec_json, nullspace_tol_override)?;
+    let report = simulate_surgery_from_skeleton_path(skeleton_safetensors, &spec)
+        .context("simulate_surgery_against_skeleton failed")?;
+    if let Some(dst) = out_json {
+        if let Some(parent) = dst.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(dst, format!("{}\n", serde_json::to_string_pretty(&report)?))?;
+    }
+    Ok(report)
+}
+
+fn resolve_scripts_dir() -> Result<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(home) = std::env::var("PORTIA_HOME") {
+        if !home.trim().is_empty() {
+            candidates.push(PathBuf::from(home.trim()).join("scripts"));
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("scripts"));
+        if let Some(p1) = cwd.parent() {
+            candidates.push(p1.join("scripts"));
+            if let Some(p2) = p1.parent() {
+                candidates.push(p2.join("scripts"));
+            }
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for anc in exe.ancestors().take(5) {
+            candidates.push(anc.join("scripts"));
+        }
+    }
+    if let Some(manifest_root) = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+    {
+        candidates.push(manifest_root.join("scripts"));
+    }
+    for cand in candidates {
+        if cand.join("inkling_lab/__init__.py").is_file() {
+            return Ok(cand);
+        }
+    }
+    bail!("could not locate `scripts/inkling_lab/__init__.py` relative to workspace or PORTIA_HOME")
+}
+
+fn invoke_inkling_lab_python(args: &[String]) -> Result<String> {
+    let scripts_dir = resolve_scripts_dir()?;
+    let worker_anchor = scripts_dir.join("portia_inkling_stdio_worker.py");
+    let py_bin = resolve_default_worker_python(Some(&worker_anchor));
+
+    let py_path = match std::env::var("PYTHONPATH") {
+        Ok(existing) if !existing.trim().is_empty() => {
+            format!("{}:{existing}", scripts_dir.display())
+        }
+        _ => scripts_dir.display().to_string(),
+    };
+
+    let output = Command::new(&py_bin)
+        .arg("-m")
+        .arg("inkling_lab")
+        .args(args)
+        .env("PYTHONPATH", py_path)
+        .env("OMP_NUM_THREADS", "1")
+        .env("OPENBLAS_NUM_THREADS", "1")
+        .env("MKL_NUM_THREADS", "1")
+        .output()
+        .with_context(|| format!("failed spawning `{py_bin} -m inkling_lab`"))?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    if !output.status.success() {
+        bail!(
+            "`python -m inkling_lab` exited with status {}:\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            stdout,
+            stderr
+        );
+    }
+    Ok(stdout)
+}
+
+fn verify_bundle_files_exist(bundle_dir: &Path) -> Result<ParquetSafetensorsBundlePaths> {
+    let paths = ParquetSafetensorsBundlePaths::from_bundle_dir(bundle_dir);
+    for p in [
+        &paths.anchors_parquet,
+        &paths.expert_fires_parquet,
+        &paths.attn_spans_parquet,
+        &paths.states_safetensors,
+    ] {
+        if !p.is_file() {
+            bail!("expected bundle artifact missing after lab execution: {}", p.display());
+        }
+    }
+    Ok(paths)
+}
+
 /// Dispatch `portia-cli inkling <sub-action>`.
 pub fn inkling_subcommand(action: InklingSubcommand) -> Result<()> {
     match action {
@@ -262,8 +497,9 @@ pub fn inkling_subcommand(action: InklingSubcommand) -> Result<()> {
                 Some(ref p) => {
                     let raw = std::fs::read_to_string(p)
                         .with_context(|| format!("failed reading {}", p.display()))?;
-                    serde_json::from_str(&raw)
-                        .with_context(|| format!("invalid SpecialTokenRewriteSpec JSON in {}", p.display()))?
+                    serde_json::from_str(&raw).with_context(|| {
+                        format!("invalid SpecialTokenRewriteSpec JSON in {}", p.display())
+                    })?
                 }
                 None => canonical_exo_isa_rewrite_specs()?,
             };
@@ -399,6 +635,181 @@ pub fn inkling_subcommand(action: InklingSubcommand) -> Result<()> {
                     "obligations_compiled": compiled.slot_bundles.len(),
                 }))?
             );
+            Ok(())
+        }
+        InklingSubcommand::ExtractSkeleton {
+            checkpoint_dir,
+            out_safetensors,
+        } => {
+            let receipt = run_inkling_extract_skeleton(&checkpoint_dir, &out_safetensors)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "ok": true,
+                    "receipt": receipt,
+                }))?
+            );
+            Ok(())
+        }
+        InklingSubcommand::SimulateSkeleton {
+            skeleton_safetensors,
+            spec_json,
+            out_json,
+            nullspace_tol,
+        } => {
+            let report = run_inkling_simulate_skeleton(
+                &skeleton_safetensors,
+                &spec_json,
+                nullspace_tol,
+                out_json.as_deref(),
+            )?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            if !report.passed {
+                bail!(
+                    "skeleton surgery simulation failed closed (max_causal_reader_abs_cos={:.3e}, max_outlier={:.3e})",
+                    report.max_causal_reader_abs_cos,
+                    report.max_outlier_coord_abs
+                );
+            }
+            Ok(())
+        }
+        InklingSubcommand::HippocraticPreflight {
+            checkpoint_dir,
+            patch_safetensors,
+            is_delta,
+            cartridge_json,
+            patched_checkpoint_dir,
+            out_json,
+            kl_budget_nats,
+            prompts_per_habitat,
+            max_new_tokens,
+            effort,
+            seed,
+        } => {
+            let mut py_args = vec![
+                "hippocratic".to_string(),
+                "--checkpoint-dir".to_string(),
+                checkpoint_dir.display().to_string(),
+                "--kl-budget-nats".to_string(),
+                kl_budget_nats.to_string(),
+                "--prompts-per-habitat".to_string(),
+                prompts_per_habitat.to_string(),
+                "--max-new-tokens".to_string(),
+                max_new_tokens.to_string(),
+                "--effort".to_string(),
+                effort.to_string(),
+                "--seed".to_string(),
+                seed.to_string(),
+            ];
+            if let Some(ref p) = patch_safetensors {
+                py_args.push("--patch-safetensors".to_string());
+                py_args.push(p.display().to_string());
+            }
+            if is_delta {
+                py_args.push("--is-delta".to_string());
+            }
+            if let Some(ref c) = cartridge_json {
+                py_args.push("--cartridge-json".to_string());
+                py_args.push(c.display().to_string());
+            }
+            if let Some(ref pcd) = patched_checkpoint_dir {
+                py_args.push("--patched-checkpoint-dir".to_string());
+                py_args.push(pcd.display().to_string());
+            }
+            if let Some(ref oj) = out_json {
+                py_args.push("--out-json".to_string());
+                py_args.push(oj.display().to_string());
+            }
+
+            let stdout = invoke_inkling_lab_python(&py_args)?;
+            let report: HippocraticPreflightReport = serde_json::from_str(&stdout)
+                .context("invalid HippocraticPreflightReport JSON emitted by inkling_lab")?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            if !report.passed {
+                bail!(
+                    "Hippocratic preflight failed closed (max_weighted_kl_nats={:.4e}, firewall_clean={})",
+                    report.max_weighted_kl_nats,
+                    report.deepswe_firewall_clean
+                );
+            }
+            Ok(())
+        }
+        InklingSubcommand::LabCapture {
+            checkpoint_dir,
+            spec_json,
+            out_dir,
+            arm,
+            run_id,
+        } => {
+            let raw_spec = std::fs::read_to_string(&spec_json)
+                .with_context(|| format!("failed reading {}", spec_json.display()))?;
+            let parsed_spec: CaptureSpecManifest = serde_json::from_str(&raw_spec)
+                .with_context(|| format!("invalid CaptureSpecManifest JSON in {}", spec_json.display()))?;
+            let target_out = out_dir.unwrap_or_else(|| parsed_spec.out_dir.clone());
+
+            let py_args = vec![
+                "capture".to_string(),
+                "--checkpoint-dir".to_string(),
+                checkpoint_dir.display().to_string(),
+                "--spec".to_string(),
+                spec_json.display().to_string(),
+                "--out-dir".to_string(),
+                target_out.display().to_string(),
+                "--arm".to_string(),
+                arm,
+                "--run-id".to_string(),
+                run_id,
+            ];
+            let stdout = invoke_inkling_lab_python(&py_args)?;
+            let bundle_paths = verify_bundle_files_exist(&target_out)?;
+            let py_json: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_default();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "ok": true,
+                    "bundle_paths": bundle_paths,
+                    "worker_receipt": py_json,
+                }))?
+            );
+            Ok(())
+        }
+        InklingSubcommand::LabEvalPatch {
+            checkpoint_dir,
+            spec_json,
+            out_dir,
+            run_id,
+        } => {
+            let raw_spec = std::fs::read_to_string(&spec_json)
+                .with_context(|| format!("failed reading {}", spec_json.display()))?;
+            let parsed_spec: PatchEvalSpecManifest = serde_json::from_str(&raw_spec)
+                .with_context(|| {
+                    format!(
+                        "invalid PatchEvalSpecManifest JSON in {}",
+                        spec_json.display()
+                    )
+                })?;
+            let target_out = out_dir.or_else(|| parsed_spec.out_dir.clone());
+
+            let mut py_args = vec![
+                "eval-patch".to_string(),
+                "--checkpoint-dir".to_string(),
+                checkpoint_dir.display().to_string(),
+                "--spec".to_string(),
+                spec_json.display().to_string(),
+                "--run-id".to_string(),
+                run_id,
+            ];
+            if let Some(ref td) = target_out {
+                py_args.push("--out-dir".to_string());
+                py_args.push(td.display().to_string());
+            }
+            let stdout = invoke_inkling_lab_python(&py_args)?;
+            if let Some(ref td) = target_out {
+                let _ = verify_bundle_files_exist(td)?;
+            }
+            let py_json: serde_json::Value =
+                serde_json::from_str(&stdout).context("invalid JSON emitted by inkling_lab eval-patch")?;
+            println!("{}", serde_json::to_string_pretty(&py_json)?);
             Ok(())
         }
     }
