@@ -13,19 +13,11 @@ use portia_compiler::wire::WireCartridgeManifestJson;
 use portia_core::{CartridgeBank, Mode, MountPolicy, PrefillSegmentKind, WireBankKey};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[test]
-fn seven_phase_banks_time_multiplex_into_two_slots_and_verify_v1_wire_integrity() {
-    let d = 128usize;
-    let num_q_heads = 4usize;
-    let num_kv_heads = 2usize; // 2 KV groups!
-    let head_dim = 32usize;
-    let rotary_dim = 8usize;
-
+fn build_two_kv_group_gqa(d: usize) -> GqaPointerLayer {
+    let (num_q_heads, num_kv_heads, head_dim, rotary_dim) = (4usize, 2usize, 32usize, 8usize);
     let mut wq_rows = vec![vec![0.0; d]; 2 * num_q_heads * head_dim];
     let mut wk_rows = vec![vec![0.0; d]; num_kv_heads * head_dim];
     let mut wv_rows = vec![vec![0.0; d]; num_kv_heads * head_dim];
-
-    // W_V occupies [0..64) (`2 * 32`), W_U occupies [64..80), submerged W_K/W_Q occupies [80..128):
     for g in 0..num_kv_heads {
         for i in 0..head_dim {
             wv_rows[g * head_dim + i][(g * head_dim + i) % 64] = 1.3;
@@ -39,20 +31,7 @@ fn seven_phase_banks_time_multiplex_into_two_slots_and_verify_v1_wire_integrity(
             wq_rows[h * 2 * head_dim + head_dim + i][80 + ((h * 11 + i) % 48)] = 1.1;
         }
     }
-
-    let mut wu_rows = vec![vec![0.0; d]; 16];
-    for i in 0..16 {
-        wu_rows[i][64 + i] = 2.0;
-    }
-    let q_wu = OrthonormalSubspace::from_row_space_svd(
-        "wu16",
-        &StateMatrix::from_rows("wu", &wu_rows).unwrap(),
-        1e-5,
-        16,
-    )
-    .unwrap();
-
-    let gqa = GqaPointerLayer {
+    GqaPointerLayer {
         layer_idx: 19,
         hidden_dim: d,
         num_q_heads,
@@ -65,7 +44,24 @@ fn seven_phase_banks_time_multiplex_into_two_slots_and_verify_v1_wire_integrity(
         w_q_proj: StateMatrix::from_rows("wq", &wq_rows).unwrap(),
         w_k_proj: StateMatrix::from_rows("wk", &wk_rows).unwrap(),
         w_v_proj: StateMatrix::from_rows("wv", &wv_rows).unwrap(),
-    };
+    }
+}
+
+#[test]
+fn seven_phase_banks_time_multiplex_into_two_slots_and_verify_v1_wire_integrity() {
+    let (d, head_dim) = (128usize, 32usize);
+    let mut wu_rows = vec![vec![0.0; d]; 16];
+    for i in 0..16 {
+        wu_rows[i][64 + i] = 2.0;
+    }
+    let q_wu = OrthonormalSubspace::from_row_space_svd(
+        "wu16",
+        &StateMatrix::from_rows("wu", &wu_rows).unwrap(),
+        1e-5,
+        16,
+    )
+    .unwrap();
+    let gqa = build_two_kv_group_gqa(d);
 
     // Calibration DC carrier (`dim 0 = 4.0` across pre-MLP states):
     let mut cal_rows = Vec::new();
@@ -224,38 +220,7 @@ fn seven_phase_banks_time_multiplex_into_two_slots_and_verify_v1_wire_integrity(
 #[test]
 fn cursor_gated_seven_bank_phase_mmu_preserves_non_cursor_syntax_tokens() {
     let d = 128usize;
-    let head_dim = 32usize;
-    let rotary_dim = 8usize;
-    let mut wq_rows = vec![vec![0.0; d]; 2 * 4 * head_dim];
-    let mut wk_rows = vec![vec![0.0; d]; 2 * head_dim];
-    let mut wv_rows = vec![vec![0.0; d]; 2 * head_dim];
-    for g in 0..2 {
-        for i in 0..head_dim {
-            wv_rows[g * head_dim + i][(g * head_dim + i) % 64] = 1.3;
-            wk_rows[g * head_dim + i][80 + ((g * 7 + i) % 48)] = 1.25;
-        }
-    }
-    for h in 0..4 {
-        let g = h / 2;
-        for i in 0..head_dim {
-            wq_rows[h * 2 * head_dim + i][80 + ((g * 7 + i) % 48)] = 1.25;
-            wq_rows[h * 2 * head_dim + head_dim + i][80 + ((h * 11 + i) % 48)] = 1.1;
-        }
-    }
-    let gqa = GqaPointerLayer {
-        layer_idx: 19,
-        hidden_dim: d,
-        num_q_heads: 4,
-        num_kv_heads: 2,
-        head_dim,
-        rotary_dim,
-        input_norm_scale: vec![1.0; d],
-        q_norm_scale: vec![1.0; head_dim],
-        k_norm_scale: vec![1.0; head_dim],
-        w_q_proj: StateMatrix::from_rows("wq", &wq_rows).unwrap(),
-        w_k_proj: StateMatrix::from_rows("wk", &wk_rows).unwrap(),
-        w_v_proj: StateMatrix::from_rows("wv", &wv_rows).unwrap(),
-    };
+    let gqa = build_two_kv_group_gqa(d);
 
     // Each phase has its own distinct intra-phase cursor axis `dim_on` vs SQL/prose syntax tokens:
     let mk_cap = |dim_on: usize| -> IntraPhaseCursorCapture {

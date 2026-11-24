@@ -306,3 +306,260 @@ fn real_qwen35_08b_safetensors_compiles_all_six_isometric_organs_end_to_end() {
     assert_eq!(rcpt.deltanet_controls.len(), 2);
     assert_eq!(rcpt.reflex_clamps.len(), 1);
 }
+
+#[test]
+fn qwen35_checkpoint_reader_rmsnorm_1p_evaluators_and_safetensors_exporter_invariants() {
+    use half::bf16;
+    use portia_compiler::export_safetensors::{
+        export_cartridge_to_safetensors_dir, export_cartridge_to_safetensors_dir_with_options,
+        ExportSafetensorsOptions,
+    };
+    use portia_compiler::numerics::{dot_f64, l2_norm};
+    use portia_compiler::numerics::subspace::OrthonormalSubspace;
+    use portia_compiler::wire::WireSlotEntryJson;
+    use portia_compiler::{
+        apply_partial_rope_in_place, apply_qwen35_rmsnorm_1p_weight,
+        extract_compiler_weight_geometry_from_checkpoint, extract_compiler_weight_geometry_with_options,
+        find_latest_hf_snapshot, load_qwen35_gqa_eval_block, load_selective_bf16_rows,
+        qwen35_rmsnorm_1p_scale, rms_norm_qwen35_1p, rotate_chordal_submerged,
+        CheckpointGeometryOptions, LayerExtractionScope, Qwen35GatedDeltaNetLayer, Qwen35GqaEvalBlock,
+    };
+    use portia_core::{Mode, WireBankKey};
+    use safetensors::tensor::{serialize_to_file, Dtype, TensorView};
+    use serde_json::{json, Value};
+    use std::collections::BTreeMap;
+    use tempfile::TempDir;
+
+    // 1. `1 + w` RMSNorm, submerged chordal rotator, & partial RoPE:
+    let raw_w = vec![0.25, -0.5, 0.0, 1.0];
+    assert_eq!(qwen35_rmsnorm_1p_scale(&raw_w), vec![1.25, 0.5, 1.0, 2.0]);
+    let vec4 = vec![2.0, 4.0, -3.0, 1.5];
+    assert_eq!(apply_qwen35_rmsnorm_1p_weight(&vec4, &raw_w), vec![2.5, 2.0, -3.0, 3.0]);
+    assert!(rms_norm_qwen35_1p(&vec4, &raw_w, 1e-6).iter().all(|v| v.is_finite()));
+    let q_sub = OrthonormalSubspace::from_row_space_svd(
+        "q",
+        &StateMatrix::from_rows("q", &[vec![1.0, 0.0, 0.0, 0.0]]).unwrap(),
+        1e-8,
+        1,
+    )
+    .unwrap();
+    let h = vec![0.4, 1.2, -0.8, 0.6];
+    let (h_rot, delta_tan) = rotate_chordal_submerged(&h, &[0.9, -0.3, 0.5, 1.1], 0.35, Some(&q_sub));
+    assert!((l2_norm(&h_rot) - l2_norm(&h)).abs() < 1e-12 && dot_f64(&delta_tan, q_sub.basis_col(0)).abs() < 1e-12);
+    let mut rope_v = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+    let orig_norm = l2_norm(&rope_v);
+    apply_partial_rope_in_place(&mut rope_v, 4, 7, 10_000_000.0);
+    assert!((l2_norm(&rope_v) - orig_norm).abs() < 1e-12 && rope_v[4..6] == [5.0, 6.0]);
+
+    // 2. Streaming `.safetensors` exporter (`static_only`, model-family mismatch, dynamic-bank guard):
+    let exp_tmp = TempDir::new().unwrap();
+    let (in_dir, out_dir) = (exp_tmp.path().join("hf_in"), exp_tmp.path().join("hf_out"));
+    std::fs::create_dir_all(&in_dir).unwrap();
+    std::fs::write(
+        in_dir.join("config.json"),
+        r#"{"_name_or_path":"Qwen/Qwen3.5-0.8B-Base","model_type":"qwen3_5","text_config":{"num_hidden_layers":2,"hidden_size":4,"intermediate_size":6}}"#,
+    )
+    .unwrap();
+    let bf_buf = |n: usize| -> Vec<u8> {
+        vec![bf16::from_f32(0.5); n].into_iter().flat_map(|x| x.to_le_bytes()).collect()
+    };
+    let (g_buf, d_buf) = (bf_buf(24), bf_buf(24));
+    let mut exp_tensors = Vec::new();
+    for l in 0..2 {
+        exp_tensors.push((format!("model.language_model.layers.{l}.mlp.gate_proj.weight"), vec![6, 4], g_buf.clone()));
+        exp_tensors.push((format!("model.language_model.layers.{l}.mlp.up_proj.weight"), vec![6, 4], g_buf.clone()));
+        exp_tensors.push((format!("model.language_model.layers.{l}.mlp.down_proj.weight"), vec![4, 6], d_buf.clone()));
+    }
+    let views: Vec<(&str, TensorView<'_>)> = exp_tensors
+        .iter()
+        .map(|(k, sh, b)| (k.as_str(), TensorView::new(Dtype::BF16, sh.clone(), b).unwrap()))
+        .collect();
+    serialize_to_file(views, None, &in_dir.join("model.safetensors")).unwrap();
+
+    let slot_entry = WireSlotEntryJson {
+        slot_lo: 6,
+        slot_hi: 8,
+        w_gate: vec![vec![1.0; 4], vec![2.0; 4]],
+        w_up: vec![vec![0.5; 4], vec![-0.5; 4]],
+        w_down: vec![vec![0.25, -0.25]; 4],
+        ..Default::default()
+    };
+    let mut permanent_static = BTreeMap::new();
+    permanent_static.insert(LayerIndex::new(1), vec![slot_entry.clone()]);
+    let mut cart = WireCartridgeManifestJson {
+        model_id: Some("Qwen/Qwen3.5-0.8B-Base".into()),
+        base_intermediate_size: 6,
+        widened_slots: 2,
+        permanent_static,
+        ..Default::default()
+    };
+    let cart_path = exp_tmp.path().join("cart.json");
+    std::fs::write(&cart_path, cart.to_json_compact().unwrap()).unwrap();
+    let receipt = export_cartridge_to_safetensors_dir(&in_dir, &cart_path, &out_dir, &[], false).unwrap();
+    assert_eq!(receipt.tensors_modified, 6);
+    let patched_cfg: Value = serde_json::from_str(&std::fs::read_to_string(out_dir.join("config.json")).unwrap()).unwrap();
+    assert_eq!(patched_cfg["text_config"]["intermediate_size"], 8);
+
+    let instruct_dir = exp_tmp.path().join("hf_instruct");
+    std::fs::create_dir_all(&instruct_dir).unwrap();
+    std::fs::write(
+        instruct_dir.join("config.json"),
+        r#"{"_name_or_path":"Qwen/Qwen3.5-0.8B","model_type":"qwen3_5","text_config":{"num_hidden_layers":2,"hidden_size":4,"intermediate_size":6}}"#,
+    )
+    .unwrap();
+    std::fs::copy(in_dir.join("model.safetensors"), instruct_dir.join("model.safetensors")).unwrap();
+    assert!(export_cartridge_to_safetensors_dir(&instruct_dir, &cart_path, &exp_tmp.path().join("bad_inst"), &[], false).is_err());
+
+    cart.banks.insert(
+        WireBankKey(CartridgeBank::OrientTrunk),
+        BTreeMap::from([(LayerIndex::new(0), vec![slot_entry])]),
+    );
+    let dyn_cart_path = exp_tmp.path().join("dyn_cart.json");
+    std::fs::write(&dyn_cart_path, cart.to_json_compact().unwrap()).unwrap();
+    assert!(export_cartridge_to_safetensors_dir(&in_dir, &dyn_cart_path, &exp_tmp.path().join("bad_dyn"), &[], false)
+        .unwrap_err()
+        .to_string()
+        .contains("declares dynamic banks"));
+    let ok_static = export_cartridge_to_safetensors_dir_with_options(
+        &in_dir,
+        &dyn_cart_path,
+        &exp_tmp.path().join("ok_static"),
+        &[],
+        false,
+        &ExportSafetensorsOptions { static_only: true, ..Default::default() },
+    )
+    .unwrap();
+    assert_eq!(ok_static.tensors_modified, 6);
+
+    // 3. Synthetic untied sharded Qwen3.5 checkpoint geometry & evaluators:
+    let untied_tmp = TempDir::new().unwrap();
+    let dir = untied_tmp.path();
+    let (d, m, vocab) = (8usize, 12usize, 16usize);
+    std::fs::write(
+        dir.join("config.json"),
+        serde_json::to_vec(&json!({
+            "model_type": "qwen3_5",
+            "text_config": {
+                "hidden_size": d, "intermediate_size": m, "num_hidden_layers": 4, "vocab_size": vocab,
+                "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 4, "tie_word_embeddings": false,
+                "rope_parameters": { "rope_theta": 10000000.0, "partial_rotary_factor": 0.5 },
+                "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let det = |len: usize, seed: usize, sc: f64| -> Vec<f64> {
+        (0..len).map(|i| ((((i * 17 + seed * 31 + 5) % 53) as f64) - 26.0) * sc).collect()
+    };
+    let write_bf16 = |path: &std::path::Path, items: &[(&str, Vec<usize>, Vec<f64>)]| {
+        let enc: Vec<(&str, Vec<usize>, Vec<u8>)> = items
+            .iter()
+            .map(|(n, sh, vs)| (*n, sh.clone(), vs.iter().flat_map(|&v| bf16::from_f64(v).to_bits().to_le_bytes()).collect()))
+            .collect();
+        let tv: Vec<(&str, TensorView<'_>)> = enc
+            .iter()
+            .map(|(n, sh, b)| (*n, TensorView::new(Dtype::BF16, sh.clone(), b).unwrap()))
+            .collect();
+        serialize_to_file(tv, None, path).unwrap();
+    };
+    let mut tensors: Vec<(&str, Vec<usize>, Vec<f64>)> = vec![
+        ("model.language_model.norm.weight", vec![d], vec![0.125; d]),
+        ("model.language_model.embed_tokens.weight", vec![vocab, d], det(vocab * d, 1, 0.05)),
+        ("lm_head.weight", vec![vocab, d], det(vocab * d, 9, 0.08)),
+        ("model.language_model.layers.1.input_layernorm.weight", vec![d], vec![0.0; d]),
+        ("model.language_model.layers.1.linear_attn.in_proj_qkv.weight", vec![12, d], det(12 * d, 2, 0.04)),
+        ("model.language_model.layers.1.linear_attn.conv1d.weight", vec![12, 1, 4], det(48, 3, 0.05)),
+        ("model.language_model.layers.1.linear_attn.in_proj_z.weight", vec![4, d], det(4 * d, 4, 0.04)),
+        ("model.language_model.layers.1.linear_attn.in_proj_a.weight", vec![2, d], det(2 * d, 5, 0.05)),
+        ("model.language_model.layers.1.linear_attn.in_proj_b.weight", vec![2, d], det(2 * d, 6, 0.05)),
+        ("model.language_model.layers.1.linear_attn.A_log", vec![2], vec![0.5, 1.2]),
+        ("model.language_model.layers.1.linear_attn.dt_bias", vec![2], vec![-0.2, 0.3]),
+        ("model.language_model.layers.1.linear_attn.norm.weight", vec![2], vec![1.0, 1.0]),
+        ("model.language_model.layers.1.linear_attn.out_proj.weight", vec![d, 4], det(d * 4, 7, 0.04)),
+        ("model.language_model.layers.2.input_layernorm.weight", vec![d], vec![0.05; d]),
+        ("model.language_model.layers.2.post_attention_layernorm.weight", vec![d], vec![0.375; d]),
+        ("model.language_model.layers.2.linear_attn.in_proj_a.weight", vec![2, d], det(2 * d, 8, 0.05)),
+        ("model.language_model.layers.2.linear_attn.in_proj_b.weight", vec![2, d], det(2 * d, 10, 0.05)),
+        ("model.language_model.layers.2.linear_attn.in_proj_z.weight", vec![4, d], det(4 * d, 11, 0.04)),
+        ("model.language_model.layers.2.linear_attn.A_log", vec![2], vec![0.4, 0.9]),
+        ("model.language_model.layers.2.linear_attn.dt_bias", vec![2], vec![0.1, -0.1]),
+        ("model.language_model.layers.3.input_layernorm.weight", vec![d], vec![0.1; d]),
+        ("model.language_model.layers.3.self_attn.q_norm.weight", vec![4], vec![0.0; 4]),
+        ("model.language_model.layers.3.self_attn.k_norm.weight", vec![4], vec![0.0; 4]),
+        ("model.language_model.layers.3.self_attn.q_proj.weight", vec![16, d], det(16 * d, 12, 0.05)),
+        ("model.language_model.layers.3.self_attn.k_proj.weight", vec![4, d], det(4 * d, 13, 0.05)),
+        ("model.language_model.layers.3.self_attn.v_proj.weight", vec![4, d], det(4 * d, 14, 0.05)),
+        ("model.language_model.layers.3.self_attn.o_proj.weight", vec![d, 8], det(d * 8, 15, 0.05)),
+        ("model.language_model.layers.3.post_attention_layernorm.weight", vec![d], vec![0.25; d]),
+        ("model.language_model.layers.3.mlp.gate_proj.weight", vec![m, d], det(m * d, 16, 0.06)),
+        ("model.language_model.layers.3.mlp.up_proj.weight", vec![m, d], det(m * d, 17, 0.06)),
+        ("model.language_model.layers.3.mlp.down_proj.weight", vec![d, m], det(d * m, 18, 0.06)),
+    ];
+    let shard_a: Vec<_> = tensors.drain(..3).collect();
+    write_bf16(&dir.join("shard_a.safetensors"), &shard_a);
+    write_bf16(&dir.join("shard_b.safetensors"), &tensors);
+    let mut weight_map = BTreeMap::new();
+    for (k, _, _) in &shard_a {
+        weight_map.insert(*k, "shard_a.safetensors");
+    }
+    for (k, _, _) in &tensors {
+        weight_map.insert(*k, "shard_b.safetensors");
+    }
+    std::fs::write(dir.join("model.safetensors.index.json"), serde_json::to_vec(&json!({ "weight_map": weight_map })).unwrap()).unwrap();
+
+    let wu_row3 = load_selective_bf16_rows(dir, "lm_head.weight", &[3]).unwrap();
+    let emb_row3 = load_selective_bf16_rows(dir, "model.language_model.embed_tokens.weight", &[3]).unwrap();
+    assert_ne!(wu_row3[&3], emb_row3[&3]);
+    assert!(load_selective_bf16_rows(dir, "lm_head.weight", &[99]).is_err());
+
+    let default_geom = extract_compiler_weight_geometry_from_checkpoint(dir, None, &[2, 5, 9]).unwrap();
+    assert_eq!(default_geom.target_post_attention_layernorm_weight, vec![0.375; d]);
+    assert!(default_geom.gqa_layers.is_empty() && default_geom.deltanet_layers.is_empty());
+    let mut spec_geom = portia_compiler::cartridge_compile::CompilerWeightGeometrySpec::from_extracted(&default_geom);
+    let _ = spec_geom.take_safetensors_matrices();
+    assert_eq!(spec_geom.target_post_attention_layernorm_weight, vec![0.375; d]);
+
+    let full_geom = extract_compiler_weight_geometry_with_options(
+        dir,
+        &CheckpointGeometryOptions::new(None, &[2, 5, 9]).with_all_schedule_layers(),
+    )
+    .unwrap();
+    assert_eq!((full_geom.d_model, full_geom.base_intermediate_size, full_geom.resolved_router_layer), (d, m, 2));
+    assert_eq!(full_geom.gqa_layers.keys().copied().collect::<Vec<_>>(), vec![3]);
+    assert_eq!(full_geom.deltanet_layers.keys().copied().collect::<Vec<_>>(), vec![1, 2]);
+
+    let dn1 = Qwen35GatedDeltaNetLayer::load_from_safetensors(dir, 1).unwrap();
+    let mut dn_state = dn1.zero_state();
+    assert_eq!(dn1.step_token(&mut dn_state, &[0.2; 8]).unwrap().len(), d);
+    let gqa3 = Qwen35GqaEvalBlock::load_from_safetensors(dir, 3, 0.5, 10_000_000.0).unwrap();
+    let (copy_h, _, _) = gqa3.discover_ov_copy_and_distractor_heads(1, 1);
+    let fwd = gqa3.eval_multi_candidate_forward(&[0.3; 8], 4, &[(1, vec![0.1; 8]), (2, vec![-0.2; 8])], &copy_h, &[&wu_row3[&3]]);
+    assert!((fwd.mean_all_head_attn.iter().sum::<f64>() - 1.0).abs() < 1e-12);
+
+    // 4. Optional cached real `Qwen/Qwen3.5-0.8B-Base` extractor & evaluator check:
+    if let Some(snap) = find_latest_hf_snapshot("Qwen/Qwen3.5-0.8B-Base") {
+        if snap.join("config.json").exists() {
+            assert_eq!(CheckpointGeometryOptions::new(None, &[]).gqa_layers, LayerExtractionScope::None);
+            let geom = extract_compiler_weight_geometry_with_options(
+                &snap,
+                &CheckpointGeometryOptions::new(None, &[4463, 63373]).with_all_schedule_layers(),
+            )
+            .unwrap();
+            assert_eq!((geom.d_model, geom.base_intermediate_size, geom.num_hidden_layers, geom.w_u_top_basis.rank()), (1024, 3584, 24, 96));
+            for mode in Mode::ALL {
+                assert_eq!(geom.named_token_unembeddings[&format!("{mode:?}")].len(), 1024);
+            }
+            let gqa15 = load_qwen35_gqa_eval_block(&snap, 15, 1024, 8, 2, 10_000_000.0).unwrap();
+            let (ch15, _, _) = gqa15.discover_ov_copy_and_distractor_heads(2, 2);
+            let fwd15 = gqa15.eval_multi_candidate_forward(
+                &vec![0.02; 1024],
+                8,
+                &[(2, vec![0.01; 1024]), (5, vec![-0.01; 1024])],
+                &ch15,
+                &[&geom.named_token_unembeddings["4463"]],
+            );
+            assert!(fwd15.candidate_logits[0].is_finite());
+        }
+    }
+}

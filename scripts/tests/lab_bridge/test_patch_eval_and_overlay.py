@@ -356,11 +356,11 @@ class PatchEvalAndOverlaySuite(unittest.TestCase):
                 "OrientTrunk",
                 "OrientTrunk",
                 "OrientTrunk",
-                "Base",
+                "OrientTrunk",
+                "OrientTrunk",
                 "ExoPayload:edit",
-                "ExoPayload:edit",
                 "Base",
-                "Base",
+                "OrientTrunk",
                 "Base",
                 "Base",
             ],
@@ -400,6 +400,162 @@ class PatchEvalAndOverlaySuite(unittest.TestCase):
             summary = run_patch_eval_spec(spec, model=model, tokenizer=tokenizer)
             self.assertTrue(summary["ok"])
             self.assertIn("exomonad", summary["arms"])
+
+    def test_chunked_prefill_grouped_mm_bmm_cap_zero_and_ll_tokenizer_fallbacks(self) -> None:
+        from unittest import mock
+        from tokenizers import AddedToken, Tokenizer, decoders, models, pre_tokenizers
+        from worker_common.grammar import (
+            INKLING_NATURAL_VOCAB_LIMIT,
+            TOK_ENDOFTEXT_DEFAULT,
+            _strip_reserved_special_tokens_json,
+            build_ll_tokenizer,
+        )
+        import worker_common.inkling_loop_pass as loop_mod
+        from worker_common.inkling_loop_pass import (
+            patch_inkling_experts_sync_free,
+            prepare_sync_free_inkling_cache,
+            run_48_visit_pass,
+            unwrap_inkling_text_backbone,
+        )
+
+        model, _, _ = build_miniature_inkling_components()
+        backbone = unwrap_inkling_text_backbone(model)
+
+        # 1. `patch_inkling_experts_sync_free` defaults to `bmm_max_tokens == 0` and dispatches `grouped_mm` for B=1..8:
+        handle = patch_inkling_experts_sync_free(model)
+        try:
+            self.assertEqual(handle.bmm_max_tokens, 0)
+            exp0 = backbone.text_model.layers[0].mlp.experts
+            called_grouped: list[int] = []
+            orig_grouped = loop_mod.inkling_experts_grouped_mm_forward
+
+            def _spy_grouped(self_exp, hs, topk_i, topk_w):
+                called_grouped.append(int(hs.shape[0]))
+                return orig_grouped(self_exp, hs, topk_i, topk_w)
+
+            with mock.patch.object(loop_mod, "inkling_experts_grouped_mm_forward", side_effect=_spy_grouped):
+                for b_sz in (1, 4, 8):
+                    x_b = torch.randn(b_sz, backbone.text_config.hidden_size)
+                    idx_b = torch.zeros((b_sz, 2), dtype=torch.long)
+                    idx_b[:, 1] = 1
+                    w_b = torch.full((b_sz, 2), 0.5, dtype=torch.float32)
+                    _ = exp0(x_b, idx_b, w_b)
+            self.assertEqual(called_grouped, [1, 4, 8])
+        finally:
+            handle.unpatch()
+
+        # 2. `chunked_prefill` (`chunk_size=16` on `S=64`) matches unchunked `run_48_visit_pass` logits & KV cache `< 1e-5`:
+        torch.manual_seed(19)
+        ids_64 = torch.randint(0, 200, (1, 64), dtype=torch.long)
+        nxt_1 = torch.tensor([[37]], dtype=torch.long)
+        with torch.no_grad():
+            cache_full = prepare_sync_free_inkling_cache(backbone.text_config, device="cpu")
+            out_full = run_48_visit_pass(
+                backbone,
+                ids_64,
+                cache=cache_full,
+                use_cache=True,
+                prefill_chunk_size=0,
+            )
+            cache_chunked = prepare_sync_free_inkling_cache(backbone.text_config, device="cpu")
+            out_chunked = run_48_visit_pass(
+                backbone,
+                ids_64,
+                cache=cache_chunked,
+                use_cache=True,
+                prefill_chunk_size=16,
+            )
+            assert out_full.logits is not None and out_chunked.logits is not None
+            self.assertLess(
+                float((out_full.last_hidden_state - out_chunked.last_hidden_state).abs().max().item()),
+                1e-5,
+            )
+            self.assertLess(
+                float((out_full.logits - out_chunked.logits).abs().max().item()),
+                1e-5,
+            )
+            for l_f, l_c in zip(cache_full.layers, cache_chunked.layers):
+                if hasattr(l_f, "keys") and l_f.keys is not None and l_f.keys.numel() > 0:
+                    self.assertLess(float((l_f.keys - l_c.keys).abs().max().item()), 1e-5)
+                    self.assertLess(float((l_f.values - l_c.values).abs().max().item()), 1e-5)
+
+            # Next-step decode continuation from chunked vs unchunked KV + ShortConv cache:
+            dec_full = run_48_visit_pass(backbone, nxt_1, cache=cache_full, use_cache=True)
+            dec_chunked = run_48_visit_pass(backbone, nxt_1, cache=cache_chunked, use_cache=True)
+            assert dec_full.logits is not None and dec_chunked.logits is not None
+            self.assertLess(
+                float((dec_full.logits - dec_chunked.logits).abs().max().item()),
+                1e-5,
+            )
+
+            # Also verify `logits_to_keep=3, slice_final_to_keep=True` tail-only chunked prefill:
+            cache_tail = prepare_sync_free_inkling_cache(backbone.text_config, device="cpu")
+            out_tail = run_48_visit_pass(
+                backbone,
+                ids_64,
+                cache=cache_tail,
+                use_cache=True,
+                logits_to_keep=3,
+                slice_final_to_keep=True,
+                prefill_chunk_size=16,
+            )
+            assert out_tail.logits is not None
+            self.assertEqual(tuple(out_tail.logits.shape[:2]), (1, 3))
+            self.assertLess(
+                float((out_full.logits[:, -3:, :] - out_tail.logits).abs().max().item()),
+                1e-5,
+            )
+
+        # 3. `_strip_reserved_special_tokens_json` & `build_ll_tokenizer` strip `>= 199_998` from BOTH `model.vocab`
+        #    and `added_tokens` even when `len(model.vocab) == 200_058`, across all fallback branches:
+        vocab_small = {chr(97 + i): i for i in range(8)}
+        vocab_small["<|unused_199998|>"] = INKLING_NATURAL_VOCAB_LIMIT
+        vocab_small["<|endoftext|>"] = TOK_ENDOFTEXT_DEFAULT
+        vocab_small["<|unused_200050|>"] = 200_050
+        tk = Tokenizer(models.BPE(vocab=vocab_small, merges=[]))
+        tk.pre_tokenizer = pre_tokenizers.ByteLevel()
+        tk.decoder = decoders.ByteLevel()
+        tk.add_special_tokens(
+            [
+                AddedToken("<|unused_199998|>", special=True),
+                AddedToken("<|endoftext|>", special=True),
+                AddedToken("<|unused_200050|>", special=True),
+            ]
+        )
+        raw_tok_json = tk.to_str()
+        stripped_obj = json.loads(_strip_reserved_special_tokens_json(raw_tok_json))
+        self.assertNotIn("<|unused_199998|>", stripped_obj["model"]["vocab"])
+        self.assertNotIn("<|unused_200050|>", stripped_obj["model"]["vocab"])
+        self.assertIn("<|endoftext|>", stripped_obj["model"]["vocab"])
+        kept_added_ids = {int(e["id"]) for e in stripped_obj["added_tokens"]}
+        self.assertEqual(kept_added_ids, {TOK_ENDOFTEXT_DEFAULT})
+
+        # Fallback branch check: custom Python tokenizer without `.to_str()` or `.save_pretrained()`
+        class _SlowMockTokenizer:
+            vocab_size = 64
+            eos_token_id = 60
+
+            def encode(self, text: str, **_kw):
+                return [ord(ch) % 8 for ch in text]
+
+            def decode(self, ids, **_kw):
+                return "".join(chr(97 + (int(i) % 8)) for i in ids if int(i) < 56)
+
+        ll_slow = build_ll_tokenizer(
+            _SlowMockTokenizer(),
+            natural_vocab_limit=56,
+            keep_eos_token_id=60,
+        )
+        self.assertEqual(ll_slow.vocab_size, 61)
+        self.assertEqual(ll_slow.eos_token, 60)
+
+        # Also verify `_NaturalVocabTokenizerProxy` strips `>= natural_vocab_limit` directly:
+        from worker_common.grammar import _NaturalVocabTokenizerProxy
+
+        proxy = _NaturalVocabTokenizerProxy(_SlowMockTokenizer(), natural_vocab_limit=56, keep_eos_token_id=60)
+        self.assertEqual(len(proxy.tokens), 61)
+        self.assertEqual(proxy.eos_token_id, 60)
+        self.assertTrue(all(tid in proxy.special_token_ids for tid in range(56, 61)))
 
 
 if __name__ == "__main__":

@@ -6,8 +6,9 @@
 //!    compiled with `SoftcappedSwiGLU` Zener diodes + post-sigmoid `router_weights` / `router_biases`.
 
 use super::jacobian::{
-    compute_coda_l23_readout_target, merge_outlier_coords_with_empirical, weighted_rms_norm,
-    CodaReadoutOptions, ShortConvWeights,
+    compute_coda_l23_readout_target, merge_outlier_coords_with_empirical,
+    project_orthogonal_two_pass, unweighted_rms_norm, weighted_rms_norm, CodaReadoutOptions,
+    ShortConvWeights, MIN_STATIC_SCONV_CURSOR_GAIN,
 };
 use super::router_and_diode::{
     compile_inkling_zener_diode_slot, slice_rows, CompiledInklingSlotBundle, DiodeTargets,
@@ -92,7 +93,8 @@ impl ExoPayloadStarterContrast {
     }
 }
 
-/// Captured `layers.23` MLP activations and precompensated `w_down` target for an `ExoPayload(ch)` slot.
+/// Captured `layers.23` MLP activations and post-conv `w_down` target ($\Delta h \in \ker(Q_{\text{causal}})$)
+/// for an `ExoPayload(ch)` slot, plus optional `ShortConv` & reader-nullspace witnesses for static `.safetensors` lowering.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExoPayloadLayer23Capture {
     pub x23_pos: StateMatrix,
@@ -101,11 +103,14 @@ pub struct ExoPayloadLayer23Capture {
     pub pos_group_ids: Option<Vec<usize>>,
     pub readout_w_down: Vec<f64>,
     pub post_conv_calibrated: bool,
+    pub sconv: Option<ShortConvWeights>,
+    pub protected_queries: Option<StateMatrix>,
 }
 
 impl ExoPayloadLayer23Capture {
-    /// Compute `readout_w_down` directly via [`compute_coda_l23_readout_target`] (nullspace of
-    /// `protected_queries` + `outlier_coords`, `ShortConv` `(1 + w_conv[:, 3]) / sqrt(5)` cursor gain).
+    /// Compute post-conv `readout_w_down` ($\Delta h \in \ker(Q_{\text{causal}})$, `post_conv_calibrated = true`,
+    /// `0` `/ g_i` division) via [`compute_coda_l23_readout_target`], guarding `|g_i| < 1e-3` coordinates
+    /// before nullspace projection so downstream static `.safetensors` lowering matches post-conv sidecars `1:1`.
     #[allow(clippy::too_many_arguments)]
     pub fn from_coda_l23_states(
         x23_pos: StateMatrix,
@@ -131,9 +136,16 @@ impl ExoPayloadLayer23Capture {
         }
         let u_negs =
             StateMatrix::try_new("payload_u_negs", contrast.neg_token_ids.len(), d, neg_data)?;
+        let mut guarded_outliers: Vec<usize> = outlier_coords.to_vec();
+        for c in sconv.near_singular_coords(MIN_STATIC_SCONV_CURSOR_GAIN) {
+            if !guarded_outliers.contains(&c) {
+                guarded_outliers.push(c);
+            }
+        }
         let opts = CodaReadoutOptions {
             target_logit_delta: contrast.target_logit_delta,
-            outlier_coords: outlier_coords.to_vec(),
+            outlier_coords: guarded_outliers,
+            precompensate_sconv: false,
             ..CodaReadoutOptions::default()
         };
         let y_norm = weighted_rms_norm(h_final, norm_weight, opts.eps)?;
@@ -154,13 +166,23 @@ impl ExoPayloadLayer23Capture {
             protected_queries,
             &opts,
         )?;
+        let mut full_prot_data = unweighted_rms_norm(v4, opts.eps);
+        let mut full_prot_rows = 1usize;
+        if let Some(pq) = protected_queries {
+            full_prot_data.extend_from_slice(pq.as_slice());
+            full_prot_rows += pq.nrows();
+        }
+        let full_prot =
+            StateMatrix::try_new("payload_l23_protected", full_prot_rows, d, full_prot_data)?;
         Ok(Self {
             x23_pos,
             x23_neg,
             x23_bg,
             pos_group_ids,
             readout_w_down: target.w_down,
-            post_conv_calibrated: opts.precompensate_sconv,
+            post_conv_calibrated: target.post_conv_calibrated,
+            sconv: Some(sconv.clone()),
+            protected_queries: Some(full_prot),
         })
     }
 }
@@ -379,7 +401,36 @@ pub fn compile_inkling_two_tier_exo_manifest(
         .contains_key(&WireBankKey(CartridgeBank::OrientTrunk)));
     manifest.verify_schema_integrity()?;
 
-    let export_plan = build_inkling_export_plan(&manifest, pad_experts_to_multiple)?;
+    let mut sconv_by_layer: BTreeMap<usize, ShortConvWeights> = BTreeMap::new();
+    let mut prot_blocks_by_layer: BTreeMap<usize, Vec<StateMatrix>> = BTreeMap::new();
+    for ch in recipe.payload_starters.keys() {
+        if let Some(cap) = payload_captures.get(ch) {
+            if let Some(sc) = &cap.sconv {
+                sconv_by_layer
+                    .entry(recipe.payload_layer.get())
+                    .or_insert_with(|| sc.clone());
+            }
+            if let Some(pq) = &cap.protected_queries {
+                prot_blocks_by_layer
+                    .entry(recipe.payload_layer.get())
+                    .or_default()
+                    .push(pq.clone());
+            }
+        }
+    }
+    let mut prot_by_layer: BTreeMap<usize, StateMatrix> = BTreeMap::new();
+    for (l_idx, mats) in &prot_blocks_by_layer {
+        let refs: Vec<&StateMatrix> = mats.iter().collect();
+        prot_by_layer.insert(*l_idx, StateMatrix::vstack("export_prot_queries", &refs)?);
+    }
+
+    let export_plan = build_inkling_export_plan_with_shortconv(
+        &manifest,
+        (!sconv_by_layer.is_empty()).then_some(&sconv_by_layer),
+        (!prot_by_layer.is_empty()).then_some(&prot_by_layer),
+        &recipe.outlier_coords,
+        pad_experts_to_multiple,
+    )?;
     Ok(CompiledInklingExoManifest {
         manifest,
         payload_bundles,
@@ -388,9 +439,33 @@ pub fn compile_inkling_two_tier_exo_manifest(
 }
 
 /// Lower a validated `Inkling-2-Mini` [`WireCartridgeManifestJson`] into an [`InklingCheckpointExportPlan`]
-/// (`128 -> 128 + K` routed experts + untied `vocab_patches`) ready for `safetensors-surgeon`.
+/// (`128 -> 128 + K` routed experts + untied `vocab_patches`) when all routed entries are already pre-conv
+/// calibrated (`post_conv_calibrated == false`). Fails closed if any routed entry has `post_conv_calibrated == true`
+/// without `ShortConv` weights; use [`build_inkling_export_plan_with_shortconv`] to lower post-conv sidecars.
 pub fn build_inkling_export_plan(
     manifest: &WireCartridgeManifestJson,
+    pad_to_multiple: Option<usize>,
+) -> Result<InklingCheckpointExportPlan, InklingCompilerError> {
+    build_inkling_export_plan_with_shortconv(
+        manifest,
+        None,
+        None,
+        &EMPIRICAL_OUTLIER_COORDS,
+        pad_to_multiple,
+    )
+}
+
+/// Lower a validated `Inkling-2-Mini` [`WireCartridgeManifestJson`] into an [`InklingCheckpointExportPlan`]:
+/// - Pre-conv entries (`post_conv_calibrated == false`) already carry `/ g_i`-precompensated `w_down`.
+/// - Post-conv entries (`post_conv_calibrated == true`, storing $\Delta h \in \ker(Q_{\text{causal}})$ directly)
+///   guard/zero coordinates with `|g_i| < 1e-3` **before** nullspace projection against `protected_queries_by_layer`
+///   and divide remaining coordinates by `g_i = (1 + w_conv[:, 3]) / sqrt(5)`, emitting `post_conv_calibrated: false`
+///   static `.safetensors` MoE slots with `0` singular-tap blowup.
+pub fn build_inkling_export_plan_with_shortconv(
+    manifest: &WireCartridgeManifestJson,
+    sconv_by_layer: Option<&BTreeMap<usize, ShortConvWeights>>,
+    protected_queries_by_layer: Option<&BTreeMap<usize, StateMatrix>>,
+    outlier_coords: &[usize],
     pad_to_multiple: Option<usize>,
 ) -> Result<InklingCheckpointExportPlan, InklingCompilerError> {
     manifest.verify_schema_integrity()?;
@@ -433,7 +508,58 @@ pub fn build_inkling_export_plan(
             };
             for s in 0..entry.slot_span() {
                 let abs_slot = entry.slot_lo + s;
-                let w_down_col: Vec<f32> = (0..hidden_size).map(|r| entry.w_down[r][s]).collect();
+                let w_down_col: Vec<f32> = if entry.post_conv_calibrated {
+                    let sconv = sconv_by_layer
+                        .and_then(|m| m.get(&layer_idx))
+                        .ok_or_else(|| InklingCompilerError::InvalidSpec {
+                            context: "build_inkling_export_plan",
+                            reason: format!(
+                                "lowering post_conv_calibrated=true slot {bank_label}#{abs_slot} at layer {layer_idx} to static .safetensors requires post_mlp_sconv weights"
+                            ),
+                        })?;
+                    if sconv.w_conv0.len() != hidden_size {
+                        return Err(InklingCompilerError::DimensionMismatch {
+                            context: "build_inkling_export_plan::sconv",
+                            expected: hidden_size,
+                            actual: sconv.w_conv0.len(),
+                        });
+                    }
+                    let delta_post: Vec<f64> =
+                        (0..hidden_size).map(|r| f64::from(entry.w_down[r][s])).collect();
+                    let mut guarded: Vec<usize> = outlier_coords
+                        .iter()
+                        .copied()
+                        .filter(|&c| c < hidden_size)
+                        .collect();
+                    for c in sconv.near_singular_coords(MIN_STATIC_SCONV_CURSOR_GAIN) {
+                        if !guarded.contains(&c) {
+                            guarded.push(c);
+                        }
+                    }
+                    let q_rows: Vec<Vec<f64>> = protected_queries_by_layer
+                        .and_then(|pm| pm.get(&layer_idx))
+                        .map(|pq| (0..pq.nrows()).map(|r| pq.row(r).to_vec()).collect())
+                        .unwrap_or_default();
+                    let needs_reproj = guarded.iter().any(|&c| delta_post[c].abs() > 0.0);
+                    let delta_guarded = if needs_reproj && (!q_rows.is_empty() || !guarded.is_empty())
+                    {
+                        project_orthogonal_two_pass(&delta_post, &q_rows, &guarded, 1e-12)?
+                    } else {
+                        delta_post
+                    };
+                    (0..hidden_size)
+                        .map(|i| {
+                            let g_i = sconv.cursor_gain_at(i);
+                            if g_i.abs() < MIN_STATIC_SCONV_CURSOR_GAIN {
+                                0.0_f32
+                            } else {
+                                (delta_guarded[i] / g_i) as f32
+                            }
+                        })
+                        .collect()
+                } else {
+                    (0..hidden_size).map(|r| entry.w_down[r][s]).collect()
+                };
                 appended_experts.push(InklingWidenedExpertSpec {
                     expert_id: format!("L{layer_idx}_{}_{abs_slot}", bank_label.replace(':', "_")),
                     layer_idx,
@@ -444,7 +570,7 @@ pub fn build_inkling_export_plan(
                         w_gate: entry.w_gate[s].clone(),
                         w_up: entry.w_up[s].clone(),
                         w_down: w_down_col,
-                        post_conv_calibrated: entry.post_conv_calibrated,
+                        post_conv_calibrated: false,
                     }],
                 });
             }

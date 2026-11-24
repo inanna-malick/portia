@@ -4,8 +4,13 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
+import sys
 import tempfile
 import unittest
+
+_SCRIPTS_DIR = str(Path(__file__).resolve().parents[2])
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -461,6 +466,80 @@ class BundleIoAndCaptureSuite(unittest.TestCase):
             ltm, lcfg = unwrap_inkling_text_model(loaded_model)
             self.assertEqual(int(lcfg.hidden_size), 64)
             self.assertEqual(len(ltm.layers), 24)
+
+    def test_cot_end_handoff_at_message_model_effort_conditioning_and_control_masking(self) -> None:
+        from inkling_lab.capture_runner import (
+            _sample_next_token_seeded,
+            encode_prompt_for_inkling,
+            format_effort_scalar,
+            resolve_five_hinge_anchors,
+        )
+        from inkling_worker.engine import (
+            EXO_CHANNEL_TOKEN_IDS,
+            TOK_CONTENT_TEXT,
+            TOK_CONTENT_THINKING,
+            TOK_END_MESSAGE,
+            TOK_MESSAGE_MODEL,
+            TOK_MESSAGE_SYSTEM,
+            TOK_MESSAGE_USER,
+        )
+
+        _, tokenizer, _ = build_miniature_inkling_components()
+
+        # 1. `format_effort_scalar(0.0) == "0"` and `encode_prompt_for_inkling` injects mandatory effort
+        #    even when `<|message_system|>` (`tool_declare`) is already present without `"Thinking effort level:"`:
+        self.assertEqual(format_effort_scalar(0.0), "0")
+        self.assertEqual(format_effort_scalar(0.99), "0.99")
+        tool_decl_wire = (
+            "<|message_system|><|content_xml|>tool_declare<tools/><|end_message|>"
+            "<|message_user|><|content_text|>Fix parser<|end_message|>"
+        )
+        encoded_decl = encode_prompt_for_inkling(tokenizer, prompt_wire=tool_decl_wire, effort=0.0)
+        self.assertGreaterEqual(encoded_decl.count(TOK_MESSAGE_SYSTEM), 2)
+        natural_decoded = tokenizer.decode([t for t in encoded_decl if t < 199_998], skip_special_tokens=False)
+        self.assertIn("Thinking effort level: 0", natural_decoded)
+
+        # 2. `cot_end_handoff` anchors at `TOK_MESSAGE_MODEL` (`200001`), NOT 1 token early at `TOK_END_MESSAGE`:
+        edit_tok = EXO_CHANNEL_TOKEN_IDS["edit"]
+        seq = [
+            TOK_MESSAGE_USER,
+            TOK_CONTENT_TEXT,
+            10,
+            TOK_END_MESSAGE,
+            TOK_MESSAGE_MODEL,
+            TOK_CONTENT_THINKING,
+            11,
+            12,
+            TOK_END_MESSAGE,      # idx 8
+            TOK_MESSAGE_MODEL,    # idx 9 (predicts `edit_tok`!)
+            edit_tok,             # idx 10
+            13,
+            TOK_END_MESSAGE,
+        ]
+        hinges = dict(
+            resolve_five_hinge_anchors(
+                seq,
+                tokenizer,
+                ["turn_open_think", "cot_end_handoff", "code_fence_hinge"],
+                prompt_len=4,
+            )
+        )
+        self.assertEqual(hinges["turn_open_think"], 5)
+        self.assertEqual(hinges["cot_end_handoff"], 9)
+        self.assertEqual(seq[hinges["cot_end_handoff"]], TOK_MESSAGE_MODEL)
+        self.assertEqual(hinges["code_fence_hinge"], 10)
+
+        # 3. `_sample_next_token_seeded` masks control tokens `>= 199_998` except `TOK_END_MESSAGE`:
+        logits = torch.full((200_058,), -50.0, dtype=torch.float32)
+        logits[200_000] = 100.0  # `<|message_user|>` control token spike must be masked!
+        logits[200_050] = 100.0  # `<|content_invoke_*|>` spike must be masked in free body!
+        logits[42] = 5.0         # highest legal natural BPE token
+        gen = torch.Generator(device="cpu").manual_seed(1)
+        picked = _sample_next_token_seeded(logits, gen, temperature=0.0, unpadded_limit=200_058)
+        self.assertEqual(picked, 42)
+        logits[TOK_END_MESSAGE] = 20.0
+        picked_stop = _sample_next_token_seeded(logits, gen, temperature=0.0, unpadded_limit=200_058)
+        self.assertEqual(picked_stop, TOK_END_MESSAGE)
 
 
 if __name__ == "__main__":

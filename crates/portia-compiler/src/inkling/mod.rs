@@ -31,16 +31,17 @@ pub use jacobian::{
     project_orthogonal_two_pass, softcapped_gate_fn, softcapped_swiglu, softcapped_up_fn,
     unweighted_rms_jacobian, unweighted_rms_jvp, unweighted_rms_norm, unweighted_rms_scale,
     weighted_rms_norm, BlockAttnResForwardResult, BlockAttnResJacobianResult, CodaReadoutOptions,
-    CodaReadoutTarget, InklingReaderQueryBank, ShortConvWeights,
+    CodaReadoutTarget, InklingReaderQueryBank, ShortConvWeights, MIN_STATIC_SCONV_CURSOR_GAIN,
 };
 pub use recipe::{
-    build_inkling_export_plan, compile_inkling_full_stack_exo_manifest,
-    compile_inkling_two_tier_exo_manifest, distill_counterfactual_siblings_at_k_div,
-    first_token_divergence, CompiledInklingExoManifest, CompiledInklingFullStackManifest,
-    CorePassRegime, CounterfactualDistillationSplit, CounterfactualSiblingPair,
-    ExoPayloadLayer23Capture, ExoPayloadStarterContrast, FullStackSiteDisposition,
-    InklingFullStackExoRecipe, InklingFullStackSiteObligation, InklingTwoTierExoRecipe,
-    DEFAULT_EXO_PAYLOAD_CHANNELS, PASS_SCALE_READOUT_P3, PASS_SCALE_TELEGRAPH_P12,
+    build_inkling_export_plan, build_inkling_export_plan_with_shortconv,
+    compile_inkling_full_stack_exo_manifest, compile_inkling_two_tier_exo_manifest,
+    distill_counterfactual_siblings_at_k_div, first_token_divergence, CompiledInklingExoManifest,
+    CompiledInklingFullStackManifest, CorePassRegime, CounterfactualDistillationSplit,
+    CounterfactualSiblingPair, ExoPayloadLayer23Capture, ExoPayloadStarterContrast,
+    FullStackSiteDisposition, InklingFullStackExoRecipe, InklingFullStackSiteObligation,
+    InklingTwoTierExoRecipe, DEFAULT_EXO_PAYLOAD_CHANNELS, PASS_SCALE_READOUT_P3,
+    PASS_SCALE_TELEGRAPH_P12,
 };
 pub use router_and_diode::{
     audit_router_bias_candidate, compile_inkling_zener_diode_slot, compile_static_moe_router_row,

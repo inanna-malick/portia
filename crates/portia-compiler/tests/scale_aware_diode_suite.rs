@@ -322,3 +322,44 @@ fn intra_phase_chordal_cosine_measures_the_compiled_push_not_a_constant() {
     // A degenerate (zero) target measures nothing => honest `0.0`, never a credit.
     assert_eq!(intra_phase_min_positive_chordal_cosine(&slot(1.0), &on, &[0.0; 8]), 0.0);
 }
+
+#[test]
+fn test_class_balanced_quotas_and_stratified_prototypes_never_overshoot_budget() {
+    // `6` strata against `budget = 4`: one reserved prototype each would return `6` prototypes.
+    let mut strata: Vec<usize> = Vec::new();
+    for class in 0..6usize {
+        strata.extend(std::iter::repeat_n(class, 1 + class));
+    }
+    let quotas = class_balanced_quotas(&strata, 4);
+    assert_eq!(quotas.iter().map(|&(_, q)| q).sum::<usize>(), 4);
+    assert_eq!(
+        quotas.iter().map(|&(c, _)| c).collect::<Vec<_>>(),
+        vec![2, 3, 4, 5]
+    );
+
+    // `8` strata x `5` rows against `budget = 4` must compress to `4` rows while keeping `0` / fitting pass-throughs.
+    let mut wide: Vec<usize> = Vec::new();
+    for class in 0..8usize {
+        wide.extend(std::iter::repeat_n(class, 5));
+    }
+    let mat = StateMatrix::from_rows(
+        "eight_strata",
+        &(0..wide.len())
+            .map(|i| vec![1.0 + i as f64, (i % 3) as f64])
+            .collect::<Vec<_>>(),
+    )
+    .expect("eight strata rows");
+    let proto = stratified_centroid_prototypes("overshoot", &mat, &wide, 4).expect("compressed");
+    assert_eq!((proto.matrix.nrows(), proto.strata.len(), proto.quotas.len()), (4, 4, 4));
+    assert!(proto.compression_ratio > 1.0);
+    assert_eq!(
+        stratified_centroid_prototypes("nocompress", &mat, &wide, 0).unwrap().matrix.nrows(),
+        mat.nrows()
+    );
+    assert_eq!(
+        stratified_centroid_prototypes("fits", &mat, &wide, 40).unwrap().matrix.nrows(),
+        mat.nrows()
+    );
+    let fits = class_balanced_quotas(&wide, 40);
+    assert_eq!((fits.iter().map(|&(_, q)| q).sum::<usize>(), fits.len()), (40, 8));
+}

@@ -342,6 +342,51 @@ class SkeletonAndHippocraticSuite(unittest.TestCase):
             )
             self.assertTrue(report_cart["passed"])
             self.assertEqual(report_cart["max_weighted_kl_nats"], 0.0)
+            self.assertIn("exo_13_channel_logit_spread", report_cart)
+            self.assertGreaterEqual(report_cart["exo_13_channel_logit_spread"], 0.0)
+
+            # 3b. `CartridgeManifest` mounting `ExoRole:implementer` WITHOUT `OrientTrunk` MUST evaluate KL
+            #     under `ExoRole:implementer` (`KL_H > 0`, never vacuous `"Base"` `KL == 0.0`!), and
+            #     teacher-forced logits slice strictly `[prompt_len - 1 : -1]` (`num_tokens == max_new_tokens`):
+            cart_role_only = tmp_path / "cart_role_only.json"
+            cart_role_only.write_text(
+                json.dumps(
+                    {
+                        "model_id": "thinkingmachines/Inkling-2-Mini",
+                        "widened_slots": 1,
+                        "base_intermediate_size": 32,
+                        "header": {"hidden_dim": 64, "base_intermediate_size": 32},
+                        "banks": {
+                            "ExoRole:implementer": {
+                                "23": [
+                                    {
+                                        "slot_lo": 32,
+                                        "slot_hi": 33,
+                                        "w_gate": [[8.0] * 64],
+                                        "w_up": [[8.0] * 64],
+                                        "w_down": [[8.0] for _ in range(64)],
+                                        "post_conv_calibrated": True,
+                                    }
+                                ]
+                            }
+                        },
+                        "permanent_static": {},
+                        "vocab_patches": [],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            report_role = run_hippocratic_preflight(
+                model=model,
+                tokenizer=tokenizer,
+                cartridge_manifest_path=cart_role_only,
+                prompts_per_habitat=1,
+                max_new_tokens=4,
+                kl_budget_nats=1e-3,
+            )
+            self.assertGreater(report_role["max_weighted_kl_nats"], 1e-3)
+            self.assertFalse(report_role["passed"])
+            self.assertEqual(report_role["habitats"][0]["num_tokens"], 4)
 
             # 4. `--patched-checkpoint-dir` unloads base model cleanly before loading patched checkpoint (`Alpha P0-5`):
             base_ckpt = save_miniature_inkling_checkpoint(tmp_path / "hip_base_ckpt")

@@ -1131,11 +1131,11 @@ pub fn compile_inkling_zener_diode_slot(
         w_gates,
         w_ups,
     } = fit_subcone_bank(x_pos, &xn_eff, x_bg, diode, pair_midpoints)?;
-    let mut slots = Vec::with_capacity(subcones.len());
+    let mut xp_subs = Vec::with_capacity(subcones.len());
     let mut router_results = Vec::new();
     let router_opts = StaticRouterOptions::default();
 
-    for (sc_idx, ((idxs, wg), wu)) in subcones.iter().zip(&w_gates).zip(&w_ups).enumerate() {
+    for (sc_idx, idxs) in subcones.iter().enumerate() {
         let xp_sub = slice_rows(x_pos, idxs, "slot_xp_sub")?;
         let mut sib_mats = Vec::new();
         for (j, other) in subcones.iter().enumerate() {
@@ -1147,7 +1147,7 @@ pub fn compile_inkling_zener_diode_slot(
         xn_refs.extend(sib_mats.iter());
         let xn_sub = StateMatrix::vstack("slot_xn_sub", &xn_refs)?;
 
-        let sc_router = if let (Some(brw), Some(brb)) = (base_router_weight, base_router_bias) {
+        if let (Some(brw), Some(brb)) = (base_router_weight, base_router_bias) {
             let rr = compile_static_moe_router_row(
                 &xp_sub,
                 x_bg,
@@ -1156,11 +1156,108 @@ pub fn compile_inkling_zener_diode_slot(
                 Some(&xn_sub),
                 &router_opts,
             )?;
-            router_results.push(rr.clone());
-            Some(rr)
-        } else {
-            None
+            router_results.push(rr);
+        }
+        xp_subs.push(xp_sub);
+    }
+
+    // Joint `128 + R` Top-8 post-sigmoid router simulation across all `R = subcones.len()` sidecar slots
+    // (matching runtime `sidecar_banks.py` joint `128 + R` Top-K competition and weight normalization):
+    if let (Some(brw), Some(brb)) = (base_router_weight, base_router_bias) {
+        let e_base = brw.nrows();
+        let r_slots = router_results.len();
+        let mut joint_w_data = Vec::with_capacity((e_base + r_slots) * d);
+        joint_w_data.extend_from_slice(brw.as_slice());
+        let mut joint_b = brb.to_vec();
+        for rr in &router_results {
+            joint_w_data.extend(rr.router_weight.iter().map(|&v| f64::from(v)));
+            joint_b.push(rr.router_bias);
+        }
+        let joint_rw =
+            StateMatrix::try_new("joint_128_plus_r_router_w", e_base + r_slots, d, joint_w_data)?;
+        let joint_bg_sim = simulate_inkling_topk_router(
+            x_bg,
+            &joint_rw,
+            &joint_b,
+            router_opts.top_k,
+            router_opts.routed_scaling_factor,
+        )?;
+        let rival_kth = |scores: &[f64], self_e: usize, k: usize| -> f64 {
+            let mut rivals: Vec<f64> = scores
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, &s)| (idx != self_e).then_some(s))
+                .collect();
+            rivals.sort_by(|a, b| b.total_cmp(a));
+            rivals[k.min(rivals.len()) - 1]
         };
+
+        for (sc_idx, rr) in router_results.iter_mut().enumerate() {
+            let target_e = e_base + sc_idx;
+            let xp_sub = &xp_subs[sc_idx];
+            let joint_pos_sim = simulate_inkling_topk_router(
+                xp_sub,
+                &joint_rw,
+                &joint_b,
+                router_opts.top_k,
+                router_opts.routed_scaling_factor,
+            )?;
+
+            let mut pos_hits = 0usize;
+            let mut pos_rw_sum = 0.0_f64;
+            let mut pos_margins = Vec::with_capacity(xp_sub.nrows());
+            let mut tau8_pos_max = f64::NEG_INFINITY;
+            for r in 0..xp_sub.nrows() {
+                let sel_row = joint_pos_sim.selection_scores.row(r);
+                let tau_r = rival_kth(sel_row, target_e, router_opts.top_k);
+                tau8_pos_max = tau8_pos_max.max(tau_r);
+                pos_margins.push((sel_row[target_e] - tau_r) as f32);
+                if let Some(pos_slot) = joint_pos_sim.topk_indices[r]
+                    .iter()
+                    .position(|&e| e == target_e)
+                {
+                    pos_hits += 1;
+                    pos_rw_sum += joint_pos_sim.topk_weights[r][pos_slot];
+                }
+            }
+
+            let mut bg_hits = 0usize;
+            let mut bg_margins = Vec::with_capacity(x_bg.nrows());
+            let mut tau8_bg_min = f64::INFINITY;
+            let mut bound_ok = 0usize;
+            for r in 0..x_bg.nrows() {
+                let sel_row = joint_bg_sim.selection_scores.row(r);
+                let tau_r = rival_kth(sel_row, target_e, router_opts.top_k);
+                tau8_bg_min = tau8_bg_min.min(tau_r);
+                bg_margins.push((sel_row[target_e] - tau_r) as f32);
+                if joint_bg_sim.topk_indices[r].contains(&target_e) {
+                    bg_hits += 1;
+                }
+                if sel_row[target_e] < rr.b_kth {
+                    bound_ok += 1;
+                }
+            }
+
+            rr.tau8_pos_max = tau8_pos_max;
+            rr.tau8_bg_min = tau8_bg_min;
+            rr.pos_margins = pos_margins;
+            rr.bg_margins = bg_margins;
+            rr.pos_top8_entry_count = pos_hits;
+            rr.bg_top8_entry_count = bg_hits;
+            rr.pos_top8_entry_rate = (pos_hits as f64) / (xp_sub.nrows() as f64);
+            rr.bg_top8_entry_rate = (bg_hits as f64) / (x_bg.nrows() as f64);
+            rr.universal_bound_satisfied_rate = (bound_ok as f64) / (x_bg.nrows() as f64);
+            rr.mean_pos_route_weight = if pos_hits > 0 {
+                pos_rw_sum / (pos_hits as f64)
+            } else {
+                1.0
+            };
+        }
+    }
+
+    let mut slots = Vec::with_capacity(subcones.len());
+    for (sc_idx, ((xp_sub, wg), wu)) in xp_subs.iter().zip(&w_gates).zip(&w_ups).enumerate() {
+        let sc_router = router_results.get(sc_idx);
 
         let mut act_sum = 0.0_f64;
         for r in 0..xp_sub.nrows() {
@@ -1173,9 +1270,7 @@ pub fn compile_inkling_zener_diode_slot(
             );
         }
         let mean_act = (act_sum / (xp_sub.nrows() as f64)).max(1e-4);
-        let route_w = sc_router
-            .as_ref()
-            .map_or(1.0, |rr| rr.mean_pos_route_weight);
+        let route_w = sc_router.map_or(1.0, |rr| rr.mean_pos_route_weight);
         let wd_scale = 1.0 / (mean_act * route_w);
 
         let slot_id = if subcones.len() == 1 {
@@ -1191,8 +1286,8 @@ pub fn compile_inkling_zener_diode_slot(
             w_gate: wg.iter().map(|&v| v as f32).collect(),
             w_up: wu.iter().map(|&v| v as f32).collect(),
             w_down: w_down.iter().map(|&v| (v * wd_scale) as f32).collect(),
-            router_weight: sc_router.as_ref().map(|rr| rr.router_weight.clone()),
-            router_bias: sc_router.as_ref().map(|rr| rr.router_bias as f32),
+            router_weight: sc_router.map(|rr| rr.router_weight.clone()),
+            router_bias: sc_router.map(|rr| rr.router_bias as f32),
             post_conv_calibrated,
         });
     }

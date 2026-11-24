@@ -1532,6 +1532,42 @@ impl SkeletonSurgerySpec {
             top_k_override: None,
         })
     }
+
+    /// Lower an [`super::InklingCheckpointExportPlan`] (`128 -> 128 + K` static `.safetensors` MoE slots)
+    /// into a [`SkeletonSurgerySpec`].
+    pub fn from_export_plan(
+        plan: &super::InklingCheckpointExportPlan,
+        nullspace_tol: f64,
+    ) -> Result<Self, InklingCompilerError> {
+        let mut sites = Vec::new();
+        for exp in &plan.appended_experts {
+            let site = LoopSiteCoord::new(LayerIndex::new(exp.layer_idx), VisitIndex::new(0));
+            let r_row: Vec<f64> = exp.router_weight.iter().map(|&v| f64::from(v)).collect();
+            let r_bias = f64::from(exp.router_bias);
+            for slot in &exp.slots {
+                sites.push(SkeletonSiteAuditSpec {
+                    label: format!("{}:{}", exp.expert_id, slot.slot_id),
+                    site,
+                    replaced_expert_index: None,
+                    router_row: Some(r_row.clone()),
+                    router_bias: Some(r_bias),
+                    w_gate: slot.w_gate.iter().map(|&v| f64::from(v)).collect(),
+                    w_up: slot.w_up.iter().map(|&v| f64::from(v)).collect(),
+                    w_down: slot.w_down.iter().map(|&v| f64::from(v)).collect(),
+                    post_conv_calibrated: slot.post_conv_calibrated,
+                    include_cross_loop_messages: false,
+                    x_pos_rows: None,
+                    x_bg_rows: None,
+                });
+            }
+        }
+        Ok(Self {
+            sites,
+            nullspace_tol,
+            eps_bg: default_eps_bg(),
+            top_k_override: None,
+        })
+    }
 }
 
 /// Per-site offline CPU verification metrics emitted by [`simulate_surgery_against_skeleton`].
@@ -1684,21 +1720,29 @@ pub fn simulate_surgery_against_skeleton(
 
         // 1. ShortConv cursor precompensation & 3-token causal wake audit:
         let mut min_abs_cursor_gain = f64::INFINITY;
+        let mut min_active_abs_cursor_gain = f64::INFINITY;
         let mut effective_delta = Vec::with_capacity(d);
         for i in 0..d {
             let one_plus_w0 = 1.0 + sconv.w_conv0[i];
             let cursor_gain = sconv.sconv_scale * one_plus_w0;
             min_abs_cursor_gain = min_abs_cursor_gain.min(cursor_gain.abs());
-            if one_plus_w0.abs() < 1e-6 {
-                return Err(InklingCompilerError::SingularShortConvTap {
-                    coord: i,
-                    abs_denom: one_plus_w0.abs(),
-                });
-            }
             if item.post_conv_calibrated {
                 effective_delta.push(item.w_down[i]);
             } else {
-                effective_delta.push(cursor_gain * item.w_down[i]);
+                let wd_i = item.w_down[i];
+                if wd_i.abs() > 1e-12 {
+                    if one_plus_w0.abs() < 1e-6 {
+                        return Err(InklingCompilerError::SingularShortConvTap {
+                            coord: i,
+                            abs_denom: one_plus_w0.abs(),
+                        });
+                    }
+                    min_active_abs_cursor_gain =
+                        min_active_abs_cursor_gain.min(cursor_gain.abs());
+                    effective_delta.push(cursor_gain * wd_i);
+                } else {
+                    effective_delta.push(0.0);
+                }
             }
         }
         let step_l2 = l2_norm(&effective_delta);
@@ -1708,8 +1752,11 @@ pub fn simulate_surgery_against_skeleton(
         } else {
             compute_sconv_wake_profile(&item.w_down, sconv)
         };
-        let sconv_precomp_passed =
-            min_abs_cursor_gain >= 1e-6 && (wd_l2 <= 1e-15 || step_l2 > 1e-15);
+        let sconv_precomp_passed = if item.post_conv_calibrated {
+            wd_l2 <= 1e-15 || step_l2 > 1e-15
+        } else {
+            wd_l2 <= 1e-12 || (min_active_abs_cursor_gain >= 1e-6 && step_l2 > 1e-15)
+        };
 
         // 2. Causal BlockAttnRes reader & empirical outlier nullspace audit:
         let causal_q = collect_causal_downstream_queries(

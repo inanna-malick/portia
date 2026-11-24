@@ -214,3 +214,93 @@ fn indexed_shard_key_detects_swapped_tensor_header_offsets_with_identical_payloa
         compute_snapshot_compatibility_key(dir.path(), None, ComputeDtype::Bfloat16, None).unwrap();
     assert_ne!(k1.checkpoint_config_sha256(), k2.checkpoint_config_sha256());
 }
+
+#[test]
+fn checkpoint_provenance_rust_python_byte_framing_parity_and_missing_shard_guards() {
+    use portia_compiler::model_identity::SnapshotProvenanceError;
+    use std::process::Command;
+
+    let dir = tempfile::tempdir().unwrap();
+    write_snapshot_fixture(dir.path(), 0x3f, "{}");
+    let rust_key =
+        compute_snapshot_compatibility_key(dir.path(), None, ComputeDtype::Bfloat16, None).unwrap();
+    let key_json = serde_json::to_value(&rust_key).unwrap();
+    assert_eq!(key_json["canonical_model_family"], "Qwen/Qwen3.5-0.8B");
+    assert_eq!(key_json["compute_dtype"], "bfloat16");
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("workspace root");
+    let script_path = repo_root.join("scripts/garak_lab/eval_lib.py");
+    let mock_cli = dir.path().join("mock_portia_cli.sh");
+    let key_str = serde_json::to_string(&rust_key).unwrap();
+    std::fs::write(&mock_cli, format!("#!/bin/sh\nprintf '%s\\n' '{key_str}'\n")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&mock_cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let py_code = "import json, pathlib, runpy, sys\nlib = runpy.run_path(sys.argv[1])\nprint(json.dumps(lib['compute_checkpoint_compatibility_fingerprint'](pathlib.Path(sys.argv[2]), 'bfloat16')))\n";
+    let out = Command::new("python3")
+        .env("PORTIA_CLI_BIN", &mock_cli)
+        .args(["-c", py_code])
+        .arg(&script_path)
+        .arg(dir.path())
+        .output()
+        .expect("spawn python3");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(parsed["checkpoint_config_sha256"].as_str(), Some(rust_key.checkpoint_config_sha256()));
+    assert_eq!(parsed["tokenizer_sha256"].as_str(), Some(rust_key.tokenizer_sha256()));
+
+    let cart = dir.path().join("py_cart.json");
+    std::fs::write(
+        &cart,
+        serde_json::json!({
+            "model_id": "Qwen/Qwen3.5-0.8B",
+            "base_intermediate_size": 3584,
+            "widened_slots": 4,
+            "banks": {},
+            "checkpoint_compatibility": parsed
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let prov = inspect_runtime_provenance(
+        dir.path().to_str().unwrap(),
+        &cart,
+        &WorkerLaunchOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(prov.compatibility_key.as_deref(), Some(&rust_key));
+
+    // Missing indexed weight shard & deleted tokenizer metadata fail closed:
+    let dir_idx = tempfile::tempdir().unwrap();
+    write_snapshot_fixture(dir_idx.path(), 0x11, r#"{"version":"1.0"}"#);
+    std::fs::rename(dir_idx.path().join("model.safetensors"), dir_idx.path().join("s1.safetensors")).unwrap();
+    std::fs::write(
+        dir_idx.path().join("model.safetensors.index.json"),
+        r#"{"weight_map":{"lm_head.weight":"s1.safetensors","b":"missing_s2.safetensors"}}"#,
+    )
+    .unwrap();
+    let err = compute_snapshot_compatibility_key(dir_idx.path(), None, ComputeDtype::Bfloat16, None)
+        .unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<SnapshotProvenanceError>(),
+        Some(SnapshotProvenanceError::MissingWeightShard { shard, .. }) if shard == "missing_s2.safetensors"
+    ));
+
+    std::fs::remove_file(dir.path().join("tokenizer.json")).unwrap();
+    let att_err = inspect_runtime_provenance(
+        dir.path().to_str().unwrap(),
+        &cart,
+        &WorkerLaunchOptions::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        att_err.downcast_ref::<SnapshotProvenanceError>(),
+        Some(SnapshotProvenanceError::MissingTokenizerMetadata(_))
+    ));
+}

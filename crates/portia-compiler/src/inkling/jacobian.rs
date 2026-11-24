@@ -472,7 +472,26 @@ impl ShortConvWeights {
         self.sconv_scale = sconv_scale;
         Ok(self)
     }
+
+    /// Exact cursor-tap gain `g_i = sconv_scale * (1 + w_conv0[coord])` at lag `0`.
+    #[inline]
+    #[must_use]
+    pub fn cursor_gain_at(&self, coord: usize) -> f64 {
+        self.sconv_scale * (1.0 + self.w_conv0[coord])
+    }
+
+    /// Return all coordinate indices `i` where `|g_i| < min_abs_gain` (`g_i = sconv_scale * (1 + w_conv0[i])`).
+    #[must_use]
+    pub fn near_singular_coords(&self, min_abs_gain: f64) -> Vec<usize> {
+        (0..self.w_conv0.len())
+            .filter(|&i| self.cursor_gain_at(i).abs() < min_abs_gain)
+            .collect()
+    }
 }
+
+/// Minimum `|g_i|` (`g_i = (1 + w_conv[:, 3]) / sqrt(5)`) permitted for `/ g_i` static MoE precompensation;
+/// coordinates with `|g_i| < MIN_STATIC_SCONV_CURSOR_GAIN` (`1e-3`) are guarded/zeroed before nullspace projection.
+pub const MIN_STATIC_SCONV_CURSOR_GAIN: f64 = 1e-3;
 
 /// Compute 3-token causal ShortConv wake norms `||sconv_scale * (w_{conv,1..3} .* w_down)||_2` and total L2 bound.
 #[must_use]
@@ -676,6 +695,7 @@ impl Default for CodaReadoutOptions {
 pub struct CodaReadoutTarget {
     pub w_down: Vec<f64>,
     pub delta_v4: Vec<f64>,
+    pub post_conv_calibrated: bool,
     pub h_final_cotangent: Vec<f64>,
     pub projected_unit_dir: Vec<f64>,
     pub retained_grad_fraction: f64,
@@ -684,11 +704,14 @@ pub struct CodaReadoutTarget {
     pub wake_l2_bound: f64,
 }
 
-/// Compute routing-invariant, `ShortConv`-precompensated `layers.23` `w_down` readout vector:
-/// projects `h_final` cotangent into the joint nullspace of `unweighted_rms_norm(v4)`,
-/// `protected_queries` (`final_input.query` `[1, d]` at `layers.23` or arbitrary downstream readers),
-/// and `options.outlier_coords` (defaulting to all 8 `EMPIRICAL_OUTLIER_COORDS`), then divides
-/// coordinate-wise by the 4-tap `post_mlp_convolution` cursor gain `(1 + w_conv[:, 3]) / sqrt(5)`.
+/// Compute routing-invariant `layers.23` `w_down` readout vector:
+/// - When `options.precompensate_sconv == false` (`post_conv_calibrated == true`, dynamic sidecars),
+///   `w_down` stores the post-conv residual delta $\Delta h \in \ker(Q_{\text{causal}})$ directly
+///   (`0` `/ g_i` division).
+/// - When `options.precompensate_sconv == true` (`post_conv_calibrated == false`, static `.safetensors`
+///   MoE slots), coordinates with `|g_i| < 1e-3` are guarded/zeroed **before** nullspace projection
+///   so singular `ShortConv` taps never blow up while `g_i * w_down[i] == delta_v4[i]` stays exact in
+///   $\ker(Q_{\text{causal}})$.
 #[allow(clippy::too_many_arguments)]
 pub fn compute_coda_l23_readout_target(
     v4: &[f64],
@@ -764,7 +787,20 @@ pub fn compute_coda_l23_readout_target(
         }
     }
 
-    let d_perp = project_orthogonal_two_pass(&g_fin, &prot_rows, &options.outlier_coords, 1e-12)?;
+    let mut outlier_set: BTreeSet<usize> = options
+        .outlier_coords
+        .iter()
+        .copied()
+        .filter(|&c| c < d)
+        .collect();
+    if options.precompensate_sconv {
+        for c in sconv.near_singular_coords(MIN_STATIC_SCONV_CURSOR_GAIN) {
+            outlier_set.insert(c);
+        }
+    }
+    let effective_outliers: Vec<usize> = outlier_set.into_iter().collect();
+
+    let d_perp = project_orthogonal_two_pass(&g_fin, &prot_rows, &effective_outliers, 1e-12)?;
     let d_perp_norm = l2_norm(&d_perp);
     if d_perp_norm <= 1e-12 {
         return Err(InklingCompilerError::DegenerateReadout {
@@ -777,37 +813,33 @@ pub fn compute_coda_l23_readout_target(
     let eff_gain = alpha4_fin * unweighted_rms_scale(v4, options.eps);
     let dv_scale = options.target_logit_delta / (eff_gain * d_perp_norm * d_perp_norm);
     let mut delta_v4: Vec<f64> = d_perp.iter().map(|&x| dv_scale * x).collect();
+    for &c in &effective_outliers {
+        delta_v4[c] = 0.0;
+    }
 
-    let mut w_down = if options.precompensate_sconv {
+    let post_conv_calibrated = !options.precompensate_sconv;
+    let (w_down, (wake_lag_norms, wake_l2_bound)) = if options.precompensate_sconv {
         let mut out = Vec::with_capacity(d);
-        for (i, (&dv, &w0)) in delta_v4.iter().zip(&sconv.w_conv0).enumerate() {
-            let one_plus_w0 = 1.0 + w0;
-            if one_plus_w0.abs() < 1e-6 {
-                return Err(InklingCompilerError::SingularShortConvTap {
-                    coord: i,
-                    abs_denom: one_plus_w0.abs(),
-                });
+        for (i, &dv) in delta_v4.iter().enumerate() {
+            let cursor_gain = sconv.cursor_gain_at(i);
+            if cursor_gain.abs() < MIN_STATIC_SCONV_CURSOR_GAIN {
+                out.push(0.0);
+            } else {
+                out.push(dv / cursor_gain);
             }
-            let cursor_gain = sconv.sconv_scale * one_plus_w0;
-            out.push(dv / cursor_gain);
         }
-        out
+        let wake = compute_sconv_wake_profile(&out, sconv);
+        (out, wake)
     } else {
-        delta_v4.clone()
+        (delta_v4.clone(), ([0.0, 0.0, 0.0], 0.0))
     };
 
-    for &c in &options.outlier_coords {
-        if c < d {
-            delta_v4[c] = 0.0;
-            w_down[c] = 0.0;
-        }
-    }
-    let (wake_lag_norms, wake_l2_bound) = compute_sconv_wake_profile(&w_down, sconv);
     let projected_unit_dir = d_perp.iter().map(|&x| x / d_perp_norm).collect();
 
     Ok(CodaReadoutTarget {
         w_down,
         delta_v4,
+        post_conv_calibrated,
         h_final_cotangent: g_fin,
         projected_unit_dir,
         retained_grad_fraction: d_perp_norm / g_norm,
@@ -1074,6 +1106,14 @@ pub fn collect_causal_downstream_queries(
             reason: format!("site {site} is invalid for topology {:?}", bank.topology),
         });
     }
+    if include_cross_loop_messages && bank.message_input_queries.is_none() {
+        return Err(InklingCompilerError::InvalidSpec {
+            context: "collect_causal_downstream_queries",
+            reason:
+                "include_cross_loop_messages=true requires message_input_queries in InklingReaderQueryBank"
+                    .to_string(),
+        });
+    }
     let l = site.layer.get();
     let v = site.visit.get();
     let prelude_end = bank.topology.prelude_layers;
@@ -1096,9 +1136,11 @@ pub fn collect_causal_downstream_queries(
             }
         }
         if include_cross_loop_messages {
-            if let Some(msg_q) = &bank.message_input_queries {
-                blocks.push(msg_q);
-            }
+            let msg_q = bank
+                .message_input_queries
+                .as_ref()
+                .expect("checked message_input_queries is Some");
+            blocks.push(msg_q);
         }
     } else {
         for dl in (l + 1)..total_layers {

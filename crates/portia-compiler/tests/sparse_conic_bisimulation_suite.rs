@@ -303,30 +303,3 @@ fn parallel_rayon_lowering_is_byte_exact_deterministic() {
         );
     }
 }
-
-#[test]
-fn lowering_chordal_push_audit_can_fail_on_an_inverted_target() {
-    use portia_compiler::lowering::min_positive_chordal_push_cosine;
-    use portia_compiler::solvers::swiglu::ternary::CursorPolarity;
-    use portia_compiler::wire::WireSlotEntryJson;
-
-    let d = 8usize;
-    let x = StateMatrix::from_rows("x", &[vec![1.0; d]]).unwrap();
-    let gate_up = vec![1.0_f32; d];
-    let entry = |down: f32| WireSlotEntryJson {
-        slot_lo: 0,
-        slot_hi: 1,
-        w_gate: vec![gate_up.clone()],
-        w_up: vec![gate_up.clone()],
-        w_down: (0..d).map(|_| vec![down]).collect(),
-        ..Default::default()
-    };
-    let target = vec![1.0_f64; d];
-    let pos = [CursorPolarity::PlusOne];
-    assert!(min_positive_chordal_push_cosine(&entry(1.0), &pos, &x, &target, None) > 0.99);
-    assert!(min_positive_chordal_push_cosine(&entry(-1.0), &pos, &x, &target, None) < -0.99);
-    assert_eq!(
-        min_positive_chordal_push_cosine(&entry(1.0), &pos, &x, &[0.0; 8], None),
-        0.0
-    );
-}

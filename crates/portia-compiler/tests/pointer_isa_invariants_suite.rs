@@ -309,3 +309,116 @@ fn test_reflex_recoil_guard_and_deltanet_alpha_weighted_retention_jacobian() {
     let s_live = dn.retention_jacobian_slope(1, &vec![0.0; d]).unwrap();
     assert!(s_live > 10.0 * s_dead, "expected live memory head ({s_live}) >> dead fast head ({s_dead})");
 }
+
+#[test]
+fn polarity_conditioned_chordal_push_audit_invariants() {
+    use portia_compiler::lowering::min_positive_chordal_push_cosine;
+    use portia_compiler::wire::WireSlotEntryJson;
+
+    const D_POL: usize = 8;
+    let mut target = vec![0.0_f64; D_POL];
+    target[0] = 1.0;
+    let mk_entry = |gate_up: Vec<f32>, axis: usize, sign: f32| WireSlotEntryJson {
+        slot_lo: 0,
+        slot_hi: 1,
+        w_gate: vec![gate_up.clone()],
+        w_up: vec![gate_up],
+        w_down: (0..D_POL)
+            .map(|r| vec![if r == axis { sign } else { 0.0 }])
+            .collect(),
+        ..Default::default()
+    };
+    let entry = mk_entry(vec![1.0; D_POL], 0, 1.0);
+    let two_rows = StateMatrix::from_rows("ternary", &vec![vec![1.0_f64; D_POL]; 2]).unwrap();
+    let one_row = StateMatrix::from_rows("ask", &[vec![1.0_f64; D_POL]]).unwrap();
+
+    // 1. Signed fork (`+1/-1`) vs single-sign (`+1/+1`, `-1/-1`) and mismatched label length:
+    assert!(
+        min_positive_chordal_push_cosine(
+            &entry,
+            &[CursorPolarity::PlusOne, CursorPolarity::MinusOne],
+            &two_rows,
+            &target,
+            None,
+        ) < -0.99
+    );
+    assert!(
+        min_positive_chordal_push_cosine(
+            &entry,
+            &[CursorPolarity::PlusOne; 2],
+            &two_rows,
+            &target,
+            None,
+        ) > 0.99
+    );
+    let inline_entry = mk_entry(vec![1.0; D_POL], 0, -1.0);
+    assert!(
+        min_positive_chordal_push_cosine(
+            &entry,
+            &[CursorPolarity::MinusOne; 2],
+            &two_rows,
+            &target,
+            None,
+        ) < -0.99
+    );
+    assert!(
+        min_positive_chordal_push_cosine(
+            &inline_entry,
+            &[CursorPolarity::MinusOne; 2],
+            &two_rows,
+            &target,
+            None,
+        ) > 0.99
+    );
+    assert_eq!(
+        min_positive_chordal_push_cosine(
+            &entry,
+            &[CursorPolarity::PlusOne, CursorPolarity::MinusOne],
+            &one_row,
+            &target,
+            None,
+        ),
+        0.0
+    );
+
+    // 2. Neutral row rejects forked push unless explicit neutral leg matches, and ignores degenerate neutral legs:
+    let ask = [CursorPolarity::ZeroNeutral];
+    let suppressed = min_positive_chordal_push_cosine(&entry, &ask, &one_row, &target, None);
+    assert!(suppressed < 1e-9);
+    assert!(min_positive_chordal_push_cosine(&entry, &ask, &one_row, &target, Some(&target)) > 0.99);
+    for bad in [vec![0.0_f64; D_POL], vec![1.0_f64; 3]] {
+        assert_eq!(
+            min_positive_chordal_push_cosine(&entry, &ask, &one_row, &target, Some(&bad)),
+            suppressed
+        );
+    }
+
+    // 3. Orthogonal neutral push is credited for `ZeroNeutral` (`> 0.99`) and rejected for `PlusOne` (`< 0.01`):
+    let mut ask_x = vec![0.0_f64; D_POL];
+    ask_x[1] = 1.0;
+    let orth_rows = StateMatrix::from_rows("ask_orth", &[ask_x]).unwrap();
+    let orth = mk_entry(vec![1.0; D_POL], 1, 1.0);
+    assert!(min_positive_chordal_push_cosine(&orth, &ask, &orth_rows, &target, None) > 0.99);
+    assert!(
+        min_positive_chordal_push_cosine(&orth, &[CursorPolarity::PlusOne], &orth_rows, &target, None)
+            < 0.01
+    );
+
+    // 4. Zero-push row (`x ⟂ w_gate`) satisfies `ZeroNeutral` (`1.0`) and never active legs (`0.0`):
+    let mut x_row = vec![0.0_f64; D_POL];
+    x_row[5] = 1.0;
+    let mut gate = vec![0.0_f32; D_POL];
+    gate[6] = 1.0;
+    let silent = mk_entry(gate, 0, 1.0);
+    let silent_rows = StateMatrix::from_rows("silent", &[x_row]).unwrap();
+    assert_eq!(
+        min_positive_chordal_push_cosine(&silent, &ask, &silent_rows, &target, None),
+        1.0
+    );
+    for pol in [CursorPolarity::PlusOne, CursorPolarity::MinusOne] {
+        assert_eq!(
+            min_positive_chordal_push_cosine(&silent, &[pol], &silent_rows, &target, None),
+            0.0
+        );
+    }
+}
