@@ -1,17 +1,73 @@
-//! 256-case property test suite verifying [`portia_lab::nursery_cmd::NurseryTranscriptStepper`],
-//! [`portia_lab::nursery_cmd::WorkerTurnDecisionSource`] incremental delta framing,
-//! [`portia_runtime::validate_alternating_chatml_roles`], and fail-closed observation wire
-//! serialization (`0` mid-UTF-8 panics, `0` `<tool_response>` 36-byte truncations, `0` forged `"OK"`).
+//! 256-case property test suite verifying [`portia_rust_ast::offline_sweep::NurseryTranscriptStepper`],
+//! incremental delta framing, [`portia_runtime::validate_alternating_chatml_roles`], and fail-closed
+//! observation wire serialization (`0` mid-UTF-8 panics, `0` `<tool_response>` truncations, `0` forged `"OK"`).
 
-use portia_core::{Mode, WriteConfirmState};
-use portia_runtime::validate_alternating_chatml_roles;
+use portia_core::Mode;
+use portia_runtime::{
+    validate_alternating_chatml_roles, BoxedEnvError, EpisodeObservation, ObservationWireChunk,
+};
 use portia_rust_ast::offline_sweep::{
     format_completed_assistant_turn_chunk, format_observation_wire_or_ok, NurseryTranscriptStepper,
     FALLBACK_ERROR_OBSERVATION_WIRE, TURN_OPEN_SUFFIX,
 };
-use portia_sql::session::{DriverObservation, ObservationOperation, ReadPurpose};
 use proptest::prelude::*;
-use std::collections::BTreeMap;
+
+#[derive(Clone, Debug)]
+struct TestEpisodeObs {
+    event_id: String,
+    mode: Mode,
+    cell_text: String,
+    ok: bool,
+    force_wire_err: bool,
+}
+
+impl EpisodeObservation for TestEpisodeObs {
+    fn event_id(&self) -> &str {
+        &self.event_id
+    }
+    fn mode(&self) -> Mode {
+        self.mode
+    }
+    fn is_ok(&self) -> bool {
+        self.ok && !self.force_wire_err
+    }
+    fn error_message(&self) -> Option<&str> {
+        (!self.ok).then_some(self.cell_text.as_str())
+    }
+    fn rows_affected(&self) -> usize {
+        usize::from(self.mode == Mode::Write && self.is_ok())
+    }
+    fn has_ask_reply(&self) -> bool {
+        self.mode == Mode::Ask && self.is_ok()
+    }
+    fn is_chat_continuation(&self) -> bool {
+        false
+    }
+    fn format_wire_chunk(&self) -> Result<ObservationWireChunk, BoxedEnvError> {
+        if self.force_wire_err {
+            return Err("simulated serialization failure".into());
+        }
+        let body = if !self.ok {
+            serde_json::json!({
+                "status": "ERROR",
+                "event_id": self.event_id,
+                "mode": self.mode.as_str(),
+                "error": format!("domain error: {}", self.cell_text),
+            })
+        } else {
+            serde_json::json!({
+                "status": "OK",
+                "event_id": self.event_id,
+                "mode": self.mode.as_str(),
+                "note": self.cell_text,
+            })
+        };
+        Ok(ObservationWireChunk::from_tool_response_json(
+            self.mode,
+            &body.to_string(),
+        ))
+    }
+}
 
 fn arb_safe_multilingual_text() -> impl Strategy<Value = String> {
     prop::collection::vec(
@@ -38,84 +94,24 @@ fn arb_non_terminal_mode() -> impl Strategy<Value = Mode> {
     ]
 }
 
-fn build_observation_for_mode(
-    turn_idx: usize,
-    mode: Mode,
-    cell_text: &str,
-    ok: bool,
-) -> DriverObservation {
-    let event_id = format!("ev_{turn_idx}");
-    let versions = BTreeMap::new();
-    if !ok {
-        return DriverObservation::domain_err(
-            event_id,
-            mode,
-            turn_idx as u64,
-            versions,
-            format!("domain error: {cell_text}"),
-            None,
-            WriteConfirmState::Ready,
-        );
-    }
-    match mode {
-        Mode::Probe => DriverObservation::ok_probe(
-            event_id,
-            turn_idx as u64,
-            versions,
-            vec!["column_name".to_string(), "note".to_string()],
-            vec![vec![
-                serde_json::json!("metric_value"),
-                serde_json::json!(cell_text),
-            ]],
-            WriteConfirmState::Ready,
-        ),
-        Mode::Read => DriverObservation::ok_read(
-            event_id,
-            turn_idx as u64,
-            versions,
-            vec!["record_id".to_string(), "label".to_string()],
-            vec![vec![serde_json::json!(101), serde_json::json!(cell_text)]],
-            Some(ObservationOperation::SqlRead(ReadPurpose::Candidate)),
-            WriteConfirmState::Ready,
-        ),
-        Mode::Write => DriverObservation::ok_write(
-            event_id,
-            (turn_idx + 1) as u64,
-            versions,
-            1,
-            None,
-            WriteConfirmState::Ready,
-        ),
-        Mode::Ask => DriverObservation::ok_ask(
-            event_id,
-            turn_idx as u64,
-            versions,
-            Vec::new(),
-            Vec::new(),
-            0,
-            Some(format!("CLARIFIED: {cell_text}")),
-            None,
-            WriteConfirmState::Ready,
-        ),
-        Mode::Result | Mode::Abstain => DriverObservation::ok_terminal(
-            event_id,
-            mode,
-            turn_idx as u64,
-            versions,
-            Some(cell_text.to_string()),
-            WriteConfirmState::Ready,
-        ),
-    }
-}
-
 #[test]
 fn fallback_error_observation_wire_fails_closed_and_preserves_alternating_chatml() {
     assert!(FALLBACK_ERROR_OBSERVATION_WIRE.contains("\"status\":\"ERROR\""));
     assert!(!FALLBACK_ERROR_OBSERVATION_WIRE.contains("\"status\":\"OK\""));
+    let broken = TestEpisodeObs {
+        event_id: "ev_err".to_string(),
+        mode: Mode::Read,
+        cell_text: String::new(),
+        ok: false,
+        force_wire_err: true,
+    };
+    assert_eq!(
+        format_observation_wire_or_ok(&broken),
+        FALLBACK_ERROR_OBSERVATION_WIRE
+    );
     let mut stepper =
-        NurseryTranscriptStepper::new("<|im_start|>user\nInspect ledger.<|im_end|>\n".to_string());
-    stepper.append_assistant_turn(Mode::Read, "Read row.", "SELECT 1;");
-    stepper.transcript.push_str(FALLBACK_ERROR_OBSERVATION_WIRE);
+        NurseryTranscriptStepper::new("<|im_start|>user\nInspect module.<|im_end|>\n".to_string());
+    stepper.append_assistant_and_observation(Mode::Read, "Read fn.", "fn foo", &broken);
     validate_alternating_chatml_roles(&stepper.transcript)
         .expect("fallback error wire must form valid user ChatML block after assistant turn");
 }
@@ -133,6 +129,7 @@ proptest! {
                 arb_safe_multilingual_text(),
                 arb_safe_multilingual_text(),
                 any::<bool>(),
+                any::<bool>(),
             ),
             1..6,
         ),
@@ -144,11 +141,11 @@ proptest! {
         validate_alternating_chatml_roles(&initial_user_wire)
             .expect("initial user block must validate");
 
-        let mut stepper = NurseryTranscriptStepper::new(initial_user_wire.clone());
+        let mut stepper = NurseryTranscriptStepper::new(initial_user_wire);
         let mut simulated_prefilled_bytes = 0usize;
         let mut reconstructed_worker_kv = String::new();
 
-        for (turn_idx, (mode, plan, payload, obs_cell, ok)) in steps.iter().enumerate() {
+        for (turn_idx, (mode, plan, payload, obs_cell, ok, force_wire_err)) in steps.iter().enumerate() {
             let (prompt_prefix, decided_mode, decided_plan, decided_payload) = stepper
                 .step_decision(turn_idx, &mut |_idx: usize, prefix: &str, _legal: &[Mode]| {
                     let without_open = prefix
@@ -177,7 +174,13 @@ proptest! {
                 .expect("step_decision must succeed");
 
             prop_assert!(prompt_prefix.ends_with(TURN_OPEN_SUFFIX));
-            let obs = build_observation_for_mode(turn_idx, decided_mode, obs_cell, *ok);
+            let obs = TestEpisodeObs {
+                event_id: format!("ev_{turn_idx}"),
+                mode: decided_mode,
+                cell_text: obs_cell.clone(),
+                ok: *ok,
+                force_wire_err: *force_wire_err,
+            };
             let expected_obs_wire = format_observation_wire_or_ok(&obs);
             stepper.append_assistant_and_observation(
                 decided_mode,

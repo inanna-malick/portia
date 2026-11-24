@@ -175,6 +175,9 @@ pub enum LabCommands {
         /// Optional frozen split JSON path when importing from `DeepSWE`.
         #[arg(long)]
         deepswe_split_json: Option<PathBuf>,
+        /// Optional local `DeepSWE` checkout root or `tasks/` directory for Episode-0 verifier preflight & image builds (falls back to `PORTIA_DEEPSWE_TASKS_DIR`).
+        #[arg(long)]
+        deepswe_tasks_dir: Option<PathBuf>,
         /// Suite selector (`canary5`, `dev30`, or a single task ID such as `bandit-incremental-cache-control`).
         #[arg(long, default_value = "canary5")]
         suite: String,
@@ -190,12 +193,18 @@ pub enum LabCommands {
         /// Optional resident HTTP worker endpoint URL (e.g. `http://127.0.0.1:18880` or `http://.../v1/rpc`).
         #[arg(long)]
         worker_url: Option<String>,
+        /// Explicit HuggingFace `tokenizer.json` path (recommended for remote `--worker-url` / `--worker-cmd` runs).
+        #[arg(long)]
+        tokenizer_json: Option<PathBuf>,
         /// `tml_v0` reasoning effort preset (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `[0.0, 1.0)`).
-        #[arg(long, default_value = "high")]
+        #[arg(long, default_value = "xhigh")]
         effort: String,
-        /// Maximum turns per task episode.
-        #[arg(long, default_value_t = 40)]
+        /// Maximum turns per task episode (shared across parent and forked `SpecTester` / `Implementer` / `Reviewer` actors).
+        #[arg(long, default_value_t = crate::gym_cmd::DEFAULT_GYM_MAX_TURNS)]
         max_turns: usize,
+        /// Optional per-episode agent timeout override in seconds (overrides `task.agent_timeout_secs`).
+        #[arg(long)]
+        agent_timeout_secs: Option<u64>,
         /// Parallel container episode worker count.
         #[arg(long, default_value_t = 1)]
         jobs: usize,
@@ -702,61 +711,8 @@ pub fn execute_lab_command(command: LabCommands) -> Result<()> {
             }
             println!("{json_txt}");
         }
-        LabCommands::Gym {
-            manifest_json,
-            import_from_deepswe,
-            deepswe_split_json,
-            suite,
-            model,
-            cartridge,
-            worker_cmd,
-            worker_url,
-            effort,
-            max_turns,
-            jobs,
-            out_json,
-            failures_jsonl,
-            trace_jsonl,
-            visit48_sidecar_dir,
-            capture_bundle_dir,
-            unseal_blind_83,
-            turns_stream_jsonl,
-            sqlite_trace_db,
-            mine_siblings,
-            seed,
-            resume,
-        } => {
-            let parsed_effort = portia_core::TmlReasoningEffort::parse_preset_or_decimal(&effort)
-                .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "invalid --effort {effort:?}: expected none|minimal|low|medium|high|xhigh or float in [0.0, 1.0)"
-                )
-            })?;
-            let cfg = crate::gym_cmd::GymRunConfig {
-                manifest_json,
-                import_from_deepswe,
-                deepswe_split_json,
-                suite: crate::gym_cmd::GymSuiteFilter::parse_cli(&suite),
-                model,
-                cartridge,
-                worker_cmd,
-                worker_url,
-                effort: parsed_effort,
-                max_turns: max_turns.max(1),
-                jobs: jobs.max(1),
-                out_json,
-                failures_jsonl,
-                trace_jsonl,
-                visit48_sidecar_dir,
-                capture_bundle_dir,
-                unseal_blind_83,
-                turns_stream_jsonl,
-                sqlite_trace_db,
-                mine_siblings_k: mine_siblings,
-                seed,
-                resume,
-                sweep_id: None,
-            };
+        gym_cmd @ LabCommands::Gym { .. } => {
+            let cfg = build_gym_run_config_from_cli(gym_cmd)?;
             execute_gym_cli_command(cfg)?;
         }
         LabCommands::Trace { action } => {
@@ -765,4 +721,80 @@ pub fn execute_lab_command(command: LabCommands) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Lower a parsed [`LabCommands::Gym`] variant into [`crate::gym_cmd::GymRunConfig`], validating
+/// `--effort` and `--agent-timeout-secs`.
+pub fn build_gym_run_config_from_cli(
+    command: LabCommands,
+) -> Result<crate::gym_cmd::GymRunConfig> {
+    let LabCommands::Gym {
+        manifest_json,
+        import_from_deepswe,
+        deepswe_split_json,
+        deepswe_tasks_dir,
+        suite,
+        model,
+        cartridge,
+        worker_cmd,
+        worker_url,
+        tokenizer_json,
+        effort,
+        max_turns,
+        agent_timeout_secs,
+        jobs,
+        out_json,
+        failures_jsonl,
+        trace_jsonl,
+        visit48_sidecar_dir,
+        capture_bundle_dir,
+        unseal_blind_83,
+        turns_stream_jsonl,
+        sqlite_trace_db,
+        mine_siblings,
+        seed,
+        resume,
+    } = command
+    else {
+        bail!("expected `portia-lab gym` command");
+    };
+
+    let parsed_effort = portia_core::TmlReasoningEffort::parse_preset_or_decimal(&effort)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "invalid --effort {effort:?}: expected none|minimal|low|medium|high|xhigh or float in [0.0, 1.0)"
+            )
+        })?;
+    if let Some(secs) = agent_timeout_secs {
+        ensure!(secs > 0, "--agent-timeout-secs must be > 0");
+    }
+
+    Ok(crate::gym_cmd::GymRunConfig {
+        manifest_json,
+        import_from_deepswe,
+        deepswe_split_json,
+        deepswe_tasks_dir,
+        suite: crate::gym_cmd::GymSuiteFilter::parse_cli(&suite),
+        model,
+        cartridge,
+        worker_cmd,
+        worker_url,
+        tokenizer_json,
+        effort: parsed_effort,
+        max_turns: max_turns.max(1),
+        agent_timeout_secs_override: agent_timeout_secs,
+        jobs: jobs.max(1),
+        out_json,
+        failures_jsonl,
+        trace_jsonl,
+        visit48_sidecar_dir,
+        capture_bundle_dir,
+        unseal_blind_83,
+        turns_stream_jsonl,
+        sqlite_trace_db,
+        mine_siblings_k: mine_siblings,
+        seed,
+        resume,
+        sweep_id: None,
+    })
 }

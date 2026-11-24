@@ -5,7 +5,7 @@ use super::error::GymManifestError;
 use super::partition::canonical_deepswe_113_vault;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Schema version tag written into imported [`DeepSweTaskManifest`] JSON files.
 pub const DEEPSWE_MANIFEST_SCHEMA_VERSION: &str = "portia-deepswe-manifest-v1";
@@ -286,33 +286,75 @@ fn is_airgapped_network_mode(mode: &str) -> bool {
     matches!(mode.trim(), "no-network" | "none")
 }
 
-/// Compute a deterministic 16-hex-char content digest over `<task>/tests/` files for verifier image caching.
-pub fn compute_tests_dir_sha16(tests_dir: &Path) -> Result<String, GymManifestError> {
-    let rd = std::fs::read_dir(tests_dir).map_err(|source| GymManifestError::Io {
-        path: tests_dir.display().to_string(),
+/// Resolve `<task_id>/tests` canonically across both `<root>/<task_id>/tests` (when `root` points
+/// directly at `<deepswe_root>/tasks`) and `<root>/tasks/<task_id>/tests` (when `root` points at
+/// `<deepswe_root>`).
+#[must_use]
+pub fn resolve_deepswe_task_tests_dir(root: &Path, task_id: &str) -> Option<PathBuf> {
+    let trimmed = task_id.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+    {
+        return None;
+    }
+    let direct = root.join(trimmed).join("tests");
+    if direct.is_dir() {
+        return Some(direct);
+    }
+    let nested = root.join("tasks").join(trimmed).join("tests");
+    if nested.is_dir() {
+        return Some(nested);
+    }
+    None
+}
+
+fn collect_tests_files_recursive(
+    base: &Path,
+    dir: &Path,
+    out: &mut Vec<(String, PathBuf)>,
+) -> Result<(), GymManifestError> {
+    let rd = std::fs::read_dir(dir).map_err(|source| GymManifestError::Io {
+        path: dir.display().to_string(),
         source,
     })?;
-    let mut files = Vec::new();
     for entry_res in rd {
         let entry = entry_res.map_err(|source| GymManifestError::Io {
-            path: tests_dir.display().to_string(),
+            path: dir.display().to_string(),
             source,
         })?;
         let path = entry.path();
-        if path.is_file() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            files.push((name, path));
+        if path.is_dir() {
+            collect_tests_files_recursive(base, &path, out)?;
+        } else if path.is_file() {
+            let rel = path.strip_prefix(base).unwrap_or(&path);
+            let rel_key = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            out.push((rel_key, path));
         }
     }
+    Ok(())
+}
+
+/// Compute a deterministic 16-hex-char content digest recursively over all files under
+/// `<task>/tests/` (sorted by normalized relative path) for verifier image caching.
+pub fn compute_tests_dir_sha16(tests_dir: &Path) -> Result<String, GymManifestError> {
+    let mut files = Vec::new();
+    collect_tests_files_recursive(tests_dir, tests_dir, &mut files)?;
     files.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut hasher = Sha256::new();
-    for (name, path) in files {
+    for (rel_path, path) in files {
         let bytes = std::fs::read(&path).map_err(|source| GymManifestError::Io {
             path: path.display().to_string(),
             source,
         })?;
-        hasher.update(name.as_bytes());
+        hasher.update(rel_path.as_bytes());
         hasher.update([0u8]);
         hasher.update((bytes.len() as u64).to_be_bytes());
         hasher.update(&bytes);
@@ -369,7 +411,7 @@ pub fn import_deepswe_manifest(
     let mut sorted_ids = parsed_splits.dev_task_ids;
     sorted_ids.sort();
 
-    let tasks_dir = if deepswe_root.join("tasks").is_dir() {
+    let fallback_tasks_dir = if deepswe_root.join("tasks").is_dir() {
         deepswe_root.join("tasks")
     } else {
         deepswe_root.to_path_buf()
@@ -377,10 +419,14 @@ pub fn import_deepswe_manifest(
 
     let mut tasks = Vec::with_capacity(sorted_ids.len());
     for task_id in sorted_ids {
-        let task_dir = tasks_dir.join(&task_id);
+        let tests_dir = resolve_deepswe_task_tests_dir(deepswe_root, &task_id)
+            .unwrap_or_else(|| fallback_tasks_dir.join(&task_id).join("tests"));
+        let task_dir = tests_dir
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| fallback_tasks_dir.join(&task_id));
         let toml_path = task_dir.join("task.toml");
         let instruction_path = task_dir.join("instruction.md");
-        let tests_dir = task_dir.join("tests");
         let test_sh_path = tests_dir.join("test.sh");
 
         let raw_toml = std::fs::read_to_string(&toml_path).map_err(|source| {

@@ -1,10 +1,13 @@
 //! Separate-container `/tests/test.sh` + `grader.py` runner and fail-closed `reward.json` /
 //! `reward.txt` parser (`ADR-04`).
 
-use super::error::GymVerifierError;
-use super::manifest::{compute_tests_dir_sha16, DeepSweTaskSpec};
+use super::error::{GymError, GymVerifierError};
+use super::manifest::{
+    compute_tests_dir_sha16, resolve_deepswe_task_tests_dir, DeepSweTaskSpec,
+};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -380,11 +383,182 @@ impl Drop for VerifierContainerDropGuard {
     }
 }
 
+/// Resolve the effective `DeepSWE` checkout/tasks directory from `--deepswe-tasks-dir` (when
+/// provided) or `PORTIA_DEEPSWE_TASKS_DIR`.
+#[must_use]
+pub fn resolve_effective_deepswe_tasks_dir(deepswe_tasks_dir: Option<&Path>) -> Option<PathBuf> {
+    if let Some(explicit) = deepswe_tasks_dir.filter(|p| !p.as_os_str().is_empty()) {
+        return Some(explicit.to_path_buf());
+    }
+    let raw = std::env::var("PORTIA_DEEPSWE_TASKS_DIR").ok()?;
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+}
+
+async fn docker_image_exists_locally(image_ref: &str) -> Result<bool, String> {
+    let out = Command::new("docker")
+        .args(["image", "inspect", image_ref])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .map_err(|err| format!("failed invoking `docker image inspect {image_ref}`: {err}"))?;
+    Ok(out.status.success())
+}
+
+/// Episode-0 fail-closed container & verifier preflight (`ADR-04`):
+/// for every selected task, verify `docker image inspect <task_image>` succeeds AND ensure its
+/// `verifier_image` either already exists locally OR builds right now via
+/// [`ensure_cached_verifier_image`] from `--deepswe-tasks-dir` / `PORTIA_DEEPSWE_TASKS_DIR`.
+pub async fn preflight_gym_containers(
+    selected_tasks: &[DeepSweTaskSpec],
+    deepswe_tasks_dir: Option<&Path>,
+) -> Result<(), GymError> {
+    let eff_tasks_dir = resolve_effective_deepswe_tasks_dir(deepswe_tasks_dir);
+    let mut verified_images = BTreeSet::new();
+
+    for task in selected_tasks {
+        task.validate()?;
+
+        if !verified_images.contains(&task.task_image) {
+            match docker_image_exists_locally(&task.task_image).await {
+                Ok(true) => {
+                    verified_images.insert(task.task_image.clone());
+                }
+                Ok(false) => {
+                    return Err(GymVerifierError::ContainerExec {
+                        task_id: task.task_id.clone(),
+                        detail: format!(
+                            "Episode-0 preflight failed: task_image {:?} is not present locally (`docker image inspect` failed)",
+                            task.task_image
+                        ),
+                    }
+                    .into());
+                }
+                Err(detail) => {
+                    return Err(GymVerifierError::ContainerExec {
+                        task_id: task.task_id.clone(),
+                        detail: format!("Episode-0 preflight failed: {detail}"),
+                    }
+                    .into());
+                }
+            }
+        }
+
+        let resolved_tests = eff_tasks_dir
+            .as_deref()
+            .and_then(|root| resolve_deepswe_task_tests_dir(root, &task.task_id));
+
+        if let Some(tests_dir) = resolved_tests {
+            let test_sh = tests_dir.join("test.sh");
+            if !test_sh.is_file() {
+                return Err(GymVerifierError::ContainerExec {
+                    task_id: task.task_id.clone(),
+                    detail: format!(
+                        "Episode-0 preflight failed: missing verifier entrypoint {}",
+                        test_sh.display()
+                    ),
+                }
+                .into());
+            }
+            let built_tag =
+                ensure_cached_verifier_image(&task.task_id, &task.task_image, &tests_dir).await?;
+            verified_images.insert(built_tag);
+            continue;
+        }
+
+        if let Some(explicit_dir) = deepswe_tasks_dir.filter(|p| !p.as_os_str().is_empty()) {
+            return Err(GymVerifierError::ContainerExec {
+                task_id: task.task_id.clone(),
+                detail: format!(
+                    "Episode-0 preflight failed: `--deepswe-tasks-dir {}` contains neither `{}/tests` nor `tasks/{}/tests`",
+                    explicit_dir.display(),
+                    task.task_id,
+                    task.task_id
+                ),
+            }
+            .into());
+        }
+
+        match task.verifier_image.as_deref() {
+            Some(v_img) => {
+                if !verified_images.contains(v_img) {
+                    let exists = docker_image_exists_locally(v_img).await.map_err(|detail| {
+                        GymVerifierError::ContainerExec {
+                            task_id: task.task_id.clone(),
+                            detail: format!("Episode-0 preflight failed: {detail}"),
+                        }
+                    })?;
+                    if !exists {
+                        return Err(GymVerifierError::ContainerExec {
+                            task_id: task.task_id.clone(),
+                            detail: format!(
+                                "Episode-0 preflight failed: verifier_image {v_img:?} is missing locally and no DeepSWE `tests/` directory was resolved (pass `--deepswe-tasks-dir <PATH>` or set `PORTIA_DEEPSWE_TASKS_DIR`)"
+                            ),
+                        }
+                        .into());
+                    }
+                    verified_images.insert(v_img.to_string());
+                }
+            }
+            None => {
+                let probe_status = Command::new("docker")
+                    .args([
+                        "run",
+                        "--rm",
+                        "--network",
+                        "none",
+                        "--entrypoint",
+                        "sh",
+                        &task.task_image,
+                        "-c",
+                        "test -f /tests/test.sh",
+                    ])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .await
+                    .map_err(|err| GymVerifierError::ContainerExec {
+                        task_id: task.task_id.clone(),
+                        detail: format!(
+                            "Episode-0 preflight failed probing /tests/test.sh in {:?}: {err}",
+                            task.task_image
+                        ),
+                    })?;
+                if !probe_status.success() {
+                    return Err(GymVerifierError::ContainerExec {
+                        task_id: task.task_id.clone(),
+                        detail: format!(
+                            "Episode-0 preflight failed: verifier_image is None, task_image {:?} has no `/tests/test.sh`, and neither `--deepswe-tasks-dir` nor `PORTIA_DEEPSWE_TASKS_DIR` resolved `{}/tests`",
+                            task.task_image, task.task_id
+                        ),
+                    }
+                    .into());
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
 /// Mount `patch_path` into a fresh `--network none` verifier container, run `/tests/test.sh`,
 /// parse `reward.json` / `reward.txt`, and remove the verifier container (`0` `docker rmi`).
 pub async fn run_separate_verifier_container(
     task: &DeepSweTaskSpec,
     patch_path: &Path,
+) -> Result<GymVerifierReceipt, GymVerifierError> {
+    run_separate_verifier_container_with_tasks_dir(task, patch_path, None).await
+}
+
+/// Variant of [`run_separate_verifier_container`] accepting an optional explicit
+/// `--deepswe-tasks-dir` override (falling back to `PORTIA_DEEPSWE_TASKS_DIR`).
+pub async fn run_separate_verifier_container_with_tasks_dir(
+    task: &DeepSweTaskSpec,
+    patch_path: &Path,
+    deepswe_tasks_dir: Option<&Path>,
 ) -> Result<GymVerifierReceipt, GymVerifierError> {
     if task.workdir != "/app" {
         return Err(GymVerifierError::ContainerExec {
@@ -398,11 +572,8 @@ pub async fn run_separate_verifier_container(
         .clone()
         .unwrap_or_else(|| task.task_image.clone());
 
-    if let Ok(tasks_root) = std::env::var("PORTIA_DEEPSWE_TASKS_DIR") {
-        let candidate_tests = Path::new(tasks_root.trim())
-            .join(&task.task_id)
-            .join("tests");
-        if candidate_tests.is_dir() {
+    if let Some(tasks_root) = resolve_effective_deepswe_tasks_dir(deepswe_tasks_dir) {
+        if let Some(candidate_tests) = resolve_deepswe_task_tests_dir(&tasks_root, &task.task_id) {
             effective_image =
                 ensure_cached_verifier_image(&task.task_id, &task.task_image, &candidate_tests)
                     .await?;
