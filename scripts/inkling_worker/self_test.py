@@ -497,9 +497,90 @@ def run_self_test() -> dict[str, Any]:
         assert len(bundle.visit_steps) == 48
         assert tuple(bundle.tensors["msg_gate_loop3"].shape) == (3, len(bundle.token_ids), 4)
 
+        # 6. Verify V2 `GenerateSpanBatch` `[B=2, 1, D]` parity + `.safetensors` deflation + `l23_clause_attn_mass`:
+        from safetensors.torch import save_file
+
+        def_path = Path(tmp) / "v41_basis.safetensors"
+        save_file({"basis": torch.ones((1, 64), dtype=torch.float32) * 0.25}, str(def_path))
+        for pfx_name in ("sb_seq", "sb_bat"):
+            handle_inkling_worker_request(
+                engine,
+                {"op": "prefill", "kv_slot": f"{pfx_name}_0", "bank": "Base", "token_batches": [seq[:4]], "reset_kv": True},
+            )
+            handle_inkling_worker_request(
+                engine,
+                {"op": "prefill", "kv_slot": f"{pfx_name}_1", "bank": "Base", "token_batches": [seq], "reset_kv": True},
+            )
+        sb_lark = r'start: "{\"pattern\":\"foo\"}"'
+
+        def _sb_specs(pfx: str) -> list[dict[str, Any]]:
+            return [
+                {
+                    "kv_slot": f"{pfx}_0",
+                    "role_stance_bank": "ExoRole:coordinator",
+                    "orient_bank": "OrientTrunk",
+                    "max_orient_thinking_tokens": 2,
+                    "clause_token_spans": [[0, 3]],
+                    "visit41_deflator": {
+                        "gamma": 1.0,
+                        "prior_whitened_vectors": [],
+                        "safetensors_path": str(def_path),
+                        "spec_sha16": "selftest_sha0001",
+                    },
+                    "sampling": {"temperature": 0.0, "min_p": 0.02, "seed": 31},
+                    "branches": [
+                        {
+                            "channel": "rg",
+                            "plan_gear_shift": None,
+                            "payload_bank": "ExoPayload:rg",
+                            "payload_grammar": {"kind": "lark_grammar", "spec": sb_lark},
+                            "max_payload_tokens": 20,
+                        }
+                    ],
+                },
+                {
+                    "kv_slot": f"{pfx}_1",
+                    "role_stance_bank": "ExoRole:coordinator",
+                    "orient_bank": "OrientTrunk",
+                    "max_orient_thinking_tokens": 2,
+                    "sampling": {"temperature": 0.0, "min_p": 0.02, "seed": 32},
+                    "branches": [
+                        {
+                            "channel": "fork",
+                            "plan_gear_shift": {
+                                "plan_bank": "ExoPlan:fork",
+                                "section_header_markdown": "\n\n## Fork Plan\n",
+                                "max_plan_tokens": 2,
+                                "arm_visit41_deflator": True,
+                            },
+                            "payload_bank": "ExoPayload:fork",
+                            "payload_grammar": {"kind": "lark_grammar", "spec": fork_lark},
+                            "max_payload_tokens": 24,
+                        }
+                    ],
+                },
+            ]
+
+        for sp_s in _sb_specs("sb_seq"):
+            handle_inkling_worker_request(engine, {"op": "generate_span", **sp_s})
+        sb_resp = handle_inkling_worker_request(engine, {"op": "generate_span_batch", "specs": _sb_specs("sb_bat")})
+        assert sb_resp["status"] == "generated_span_batch" and len(sb_resp["outputs"]) == 2
+        assert len(sb_resp["outputs"][0]["l23_clause_attn_mass"]) == 1
+        max_batch_diff = max(
+            float(
+                (engine._kv_slots[f"sb_seq_{i}"].last_logits - engine._kv_slots[f"sb_bat_{i}"].last_logits)
+                .abs()
+                .max()
+                .item()
+            )
+            for i in range(2)
+        )
+        assert max_batch_diff < 5e-6, f"Expected ContinuousStepBatcher fp32 diff < 5e-6, got {max_batch_diff}"
+
     summary = {
         "status": "OK",
         "max_split_lse_fp32_diff": max_step_diff,
+        "max_step_batcher_fp32_diff": max_batch_diff,
         "conv3_bleed": conv3_bleed,
         "thinking_strip_diff": strip_diff,
         "workhorse_payload": gen["raw_payload"],

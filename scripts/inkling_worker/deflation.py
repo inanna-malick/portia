@@ -1,16 +1,259 @@
-"""`Visit-41` (`17@2`) `SymmetricQrDeflator`, Ledoit-Wolf shrinkage whitener, Vovk split-conformal
-threshold calibration, and Shannon-entropy-weighted chain-rule KL (`ADR-03`)."""
+"""`Visit-41` (`17@2`) `SymmetricQrDeflator`, `.safetensors` content-addressed basis LRU cache,
+period-`1..4` whitened rut detector, Ledoit-Wolf shrinkage whitener, Vovk split-conformal
+threshold calibration, and Shannon-entropy-weighted chain-rule KL (`ADR-03`, `D1`, `D5`)."""
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import dataclass
+import hashlib
 import math
 from operator import index
+from pathlib import Path
 from typing import Any
 
 import torch
 import torch.nn.functional as F
 from torch.utils.hooks import RemovableHandle
+
+DEFAULT_MAX_RUT_LAG: int = 4
+DEFLATION_SAFETENSORS_LRU_CAP: int = 64
+INKLING_CARRIER_OUTLIER_COORDS: tuple[int, ...] = (
+    2027,
+    1943,
+    1206,
+    2230,
+    1549,
+    378,
+    808,
+    2117,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class CachedDeflationBasis:
+    """Content-addressed `.safetensors` deflation basis + optional background whitener (`D1`)."""
+
+    cache_key: str
+    basis: torch.Tensor                  # float64 [k, d] on CPU
+    mu_bg: torch.Tensor | None           # float64 [d] on CPU
+    sigma_inv: torch.Tensor | None       # float64 [d, d] or [d] on CPU
+    sigma_inv_sqrt: torch.Tensor | None  # float64 [d, d] or [d] on CPU
+    sigma_inv_is_identity: bool
+
+
+_DEFLATION_SAFETENSORS_LRU: OrderedDict[str, CachedDeflationBasis] = OrderedDict()
+
+
+def clear_deflation_safetensors_cache() -> None:
+    """Clear the worker's in-memory `.safetensors` deflation basis LRU cache."""
+    _DEFLATION_SAFETENSORS_LRU.clear()
+
+
+def deflation_safetensors_cache_keys() -> list[str]:
+    """Return current `.safetensors` deflation LRU keys in least-to-most-recently-used order."""
+    return list(_DEFLATION_SAFETENSORS_LRU.keys())
+
+
+def _compute_sigma_inv_sqrt(sigma_inv_f64: torch.Tensor) -> tuple[torch.Tensor | None, bool]:
+    """Compute symmetric PSD matrix square root `Sigma_bg^{-1/2}` and detect identity precision."""
+    if sigma_inv_f64.ndim == 1:
+        is_ident = bool(torch.allclose(sigma_inv_f64, torch.ones_like(sigma_inv_f64), atol=1e-7, rtol=1e-5))
+        if is_ident:
+            return None, True
+        return sigma_inv_f64.clamp_min(0.0).sqrt().contiguous(), False
+    if sigma_inv_f64.ndim == 2 and sigma_inv_f64.shape[0] == sigma_inv_f64.shape[1]:
+        d = int(sigma_inv_f64.shape[0])
+        eye = torch.eye(d, dtype=torch.float64, device=sigma_inv_f64.device)
+        if bool(torch.allclose(sigma_inv_f64, eye, atol=1e-7, rtol=1e-5)):
+            return None, True
+        sym = 0.5 * (sigma_inv_f64 + sigma_inv_f64.T)
+        evals, evecs = torch.linalg.eigh(sym)
+        sqrt_mat = (evecs * evals.clamp_min(0.0).sqrt()) @ evecs.T
+        return sqrt_mat.contiguous(), False
+    raise ValueError(f"sigma_inv must have shape [d] or [d, d], got {tuple(sigma_inv_f64.shape)}")
+
+
+def load_deflation_safetensors_cached(
+    safetensors_path: Path | str | None,
+    *,
+    spec_sha16: str | None = None,
+    d_model: int | None = None,
+) -> CachedDeflationBasis:
+    """Load `"basis"` (`[k, D]`) and optional `"mu_bg"`, `"sigma_inv"` from `.safetensors`,
+    caching in an LRU dict keyed by `spec_sha16` for zero JSON float transmission (`D1`)."""
+    from safetensors.torch import load_file
+
+    sha_key = str(spec_sha16).strip() if spec_sha16 is not None else ""
+    if sha_key and sha_key in _DEFLATION_SAFETENSORS_LRU:
+        entry = _DEFLATION_SAFETENSORS_LRU[sha_key]
+        _DEFLATION_SAFETENSORS_LRU.move_to_end(sha_key)
+        if d_model is not None and int(entry.basis.shape[1]) != int(d_model):
+            raise ValueError(
+                f"Cached deflation basis for spec_sha16={sha_key!r} has dim {int(entry.basis.shape[1])} != d_model={d_model}"
+            )
+        return entry
+
+    if safetensors_path is None or not str(safetensors_path).strip():
+        raise ValueError("safetensors_path is required on cache miss for deflation basis load")
+    st_path = Path(safetensors_path)
+    if not st_path.is_file():
+        raise FileNotFoundError(f"Deflation safetensors file not found: {st_path}")
+
+    if not sha_key:
+        raw_bytes = st_path.read_bytes()
+        sha_key = f"{st_path.resolve()}#{hashlib.sha256(raw_bytes).hexdigest()[:16]}"
+        if sha_key in _DEFLATION_SAFETENSORS_LRU:
+            entry = _DEFLATION_SAFETENSORS_LRU[sha_key]
+            _DEFLATION_SAFETENSORS_LRU.move_to_end(sha_key)
+            if d_model is not None and int(entry.basis.shape[1]) != int(d_model):
+                raise ValueError(
+                    f"Cached deflation basis {sha_key!r} has dim {int(entry.basis.shape[1])} != d_model={d_model}"
+                )
+            return entry
+
+    tensors = load_file(str(st_path), device="cpu")
+
+    def _pick_tensor(base_name: str) -> torch.Tensor | None:
+        if spec_sha16:
+            sk = str(spec_sha16).strip()
+            for cand in (f"{sk}.{base_name}", f"{base_name}.{sk}"):
+                if cand in tensors:
+                    return tensors[cand]
+        return tensors.get(base_name)
+
+    raw_basis = _pick_tensor("basis")
+    raw_mu = _pick_tensor("mu_bg")
+    raw_sigma_inv = _pick_tensor("sigma_inv")
+    raw_sigma_inv_sqrt = _pick_tensor("sigma_inv_sqrt")
+
+    if raw_basis is None:
+        if d_model is None and raw_mu is not None and raw_mu.ndim == 1:
+            inferred_d = int(raw_mu.shape[0])
+        elif d_model is not None:
+            inferred_d = int(d_model)
+        else:
+            raise ValueError(f"Missing 'basis' tensor in deflation safetensors {st_path}")
+        basis_f64 = torch.empty((0, inferred_d), dtype=torch.float64)
+    else:
+        b_f = raw_basis.detach().to(device="cpu", dtype=torch.float64)
+        if b_f.ndim == 1:
+            b_f = b_f.unsqueeze(0)
+        if b_f.ndim != 2 or int(b_f.shape[1]) < 1:
+            raise ValueError(f"Deflation 'basis' must have shape [k, d], got {tuple(b_f.shape)}")
+        if not torch.isfinite(b_f).all():
+            raise ValueError("Deflation 'basis' contains non-finite values")
+        basis_f64 = b_f.contiguous()
+
+    dim = int(basis_f64.shape[1])
+    if d_model is not None and dim != int(d_model):
+        raise ValueError(f"Deflation 'basis' dim {dim} != d_model={d_model}")
+
+    mu_f64: torch.Tensor | None = None
+    if raw_mu is not None:
+        m_t = raw_mu.detach().to(device="cpu", dtype=torch.float64)
+        if m_t.shape != (dim,) or not torch.isfinite(m_t).all():
+            raise ValueError(f"Deflation 'mu_bg' must be finite [{dim}], got {tuple(m_t.shape)}")
+        mu_f64 = m_t.contiguous()
+
+    sigma_inv_f64: torch.Tensor | None = None
+    sigma_inv_sqrt_f64: torch.Tensor | None = None
+    is_identity = True
+
+    if raw_sigma_inv_sqrt is not None:
+        s_sq = raw_sigma_inv_sqrt.detach().to(device="cpu", dtype=torch.float64)
+        if s_sq.shape not in ((dim,), (dim, dim)) or not torch.isfinite(s_sq).all():
+            raise ValueError(f"Invalid 'sigma_inv_sqrt' shape {tuple(s_sq.shape)} for d={dim}")
+        if s_sq.ndim == 1:
+            is_identity = bool(torch.allclose(s_sq, torch.ones_like(s_sq), atol=1e-7, rtol=1e-5))
+        else:
+            is_identity = bool(torch.allclose(s_sq, torch.eye(dim, dtype=torch.float64), atol=1e-7, rtol=1e-5))
+        sigma_inv_sqrt_f64 = None if is_identity else s_sq.contiguous()
+    if raw_sigma_inv is not None:
+        s_inv = raw_sigma_inv.detach().to(device="cpu", dtype=torch.float64)
+        if s_inv.shape not in ((dim,), (dim, dim)) or not torch.isfinite(s_inv).all():
+            raise ValueError(f"Invalid 'sigma_inv' shape {tuple(s_inv.shape)} for d={dim}")
+        sigma_inv_f64 = s_inv.contiguous()
+        if raw_sigma_inv_sqrt is None:
+            sigma_inv_sqrt_f64, is_identity = _compute_sigma_inv_sqrt(sigma_inv_f64)
+
+    entry = CachedDeflationBasis(
+        cache_key=sha_key,
+        basis=basis_f64,
+        mu_bg=mu_f64,
+        sigma_inv=sigma_inv_f64,
+        sigma_inv_sqrt=sigma_inv_sqrt_f64,
+        sigma_inv_is_identity=is_identity,
+    )
+    _DEFLATION_SAFETENSORS_LRU[sha_key] = entry
+    _DEFLATION_SAFETENSORS_LRU.move_to_end(sha_key)
+    while len(_DEFLATION_SAFETENSORS_LRU) > DEFLATION_SAFETENSORS_LRU_CAP:
+        _DEFLATION_SAFETENSORS_LRU.popitem(last=False)
+    return entry
+
+
+def whiten_visit41_vector(
+    h_vec: torch.Tensor,
+    mu_bg: torch.Tensor | None = None,
+    sigma_inv_sqrt: torch.Tensor | None = None,
+    *,
+    sigma_inv_is_identity: bool = True,
+    outlier_coords: Sequence[int] | None = None,
+) -> torch.Tensor | None:
+    """Compute whitened unit vector `normalize(Sigma_bg^{-1/2}(h_t - mu_bg))`, applying empirical
+    carrier-outlier masking `INKLING_CARRIER_OUTLIER_COORDS` when `sigma_inv` is identity (`D5`)."""
+    vec = h_vec.detach().double().reshape(-1, int(h_vec.shape[-1]))[-1].clone()
+    d = int(vec.shape[0])
+    if mu_bg is not None:
+        vec = vec - mu_bg.to(device=vec.device, dtype=torch.float64)
+
+    if sigma_inv_is_identity or sigma_inv_sqrt is None:
+        raw_mask = (
+            INKLING_CARRIER_OUTLIER_COORDS
+            if outlier_coords is None
+            else outlier_coords
+        )
+        valid_mask = [int(c) for c in raw_mask if 0 <= int(c) < d]
+        if valid_mask:
+            vec[valid_mask] = 0.0
+    else:
+        sq = sigma_inv_sqrt.to(device=vec.device, dtype=torch.float64)
+        vec = (sq * vec) if sq.ndim == 1 else (sq @ vec)
+        if outlier_coords is not None:
+            valid_mask = [int(c) for c in outlier_coords if 0 <= int(c) < d]
+            if valid_mask:
+                vec = vec.clone()
+                vec[valid_mask] = 0.0
+
+    norm = float(torch.linalg.vector_norm(vec).item())
+    if not math.isfinite(norm) or norm <= 1e-12:
+        return None
+    return (vec / norm).contiguous()
+
+
+def evaluate_multilag_whitened_rut(
+    v_t: torch.Tensor,
+    history: Sequence[torch.Tensor],
+    *,
+    max_rut_lag: int = DEFAULT_MAX_RUT_LAG,
+    rut_cosine_threshold: float | None = 0.98,
+) -> tuple[float | None, int | None, torch.Tensor | None]:
+    """Compute `max_{1 <= lag <= max_rut_lag} dot(v_t, v_{t - lag})` and return
+    `(max_cos, best_lag_or_none, v_{t - lag*}_if_rut_else_none)` (`D5`)."""
+    max_k = min(max(0, int(max_rut_lag)), len(history))
+    if max_k <= 0:
+        return None, None, None
+    best_cos = -2.0
+    best_lag = 1
+    for lag in range(1, max_k + 1):
+        prev_v = history[-lag].to(device=v_t.device, dtype=torch.float64)
+        cos_val = float(torch.clamp(torch.dot(v_t, prev_v), -1.0, 1.0).item())
+        if cos_val > best_cos:
+            best_cos = cos_val
+            best_lag = lag
+    if rut_cosine_threshold is not None and best_cos >= rut_cosine_threshold:
+        return best_cos, best_lag, history[-best_lag]
+    return best_cos, None, None
 
 
 @dataclass(frozen=True, slots=True)
@@ -328,7 +571,8 @@ def shannon_entropy_weighted_kl(
 
 
 class Visit41DeflationStepper:
-    """Track `<|content_thinking|>` at `Visit 41` (`17@2`): detect `cos(h_t, h_{t-1}) > 0.98` ruts and apply QR deflation."""
+    """Track `<|content_thinking|>` at `Visit 41` (`17@2`): detect period-`1..max_rut_lag` whitened
+    cosine ruts (`>= rut_cosine_threshold`, default `0.98`) and apply symmetric QR deflation (`D1`, `D5`)."""
 
     def __init__(
         self,
@@ -342,7 +586,13 @@ class Visit41DeflationStepper:
         *,
         rut_cosine_threshold: float | None = None,
         auto_deflate_on_rut: bool = True,
-        outlier_coords: Sequence[int] = (),
+        outlier_coords: Sequence[int] | None = None,
+        sigma_inv: torch.Tensor | None = None,
+        sigma_inv_sqrt: torch.Tensor | None = None,
+        sigma_inv_is_identity: bool | None = None,
+        max_rut_lag: int = DEFAULT_MAX_RUT_LAG,
+        prior_turn_history: Sequence[torch.Tensor] = (),
+        spec_sha16: str | None = None,
     ) -> None:
         _check_gamma(gamma)
         d = int(mu_bg.shape[0]) if mu_bg.ndim == 1 else -1
@@ -359,17 +609,48 @@ class Visit41DeflationStepper:
         self.max_tokens = index(max_tokens)
         self.core_passes = index(core_passes)
         self.target_pass_0idx = index(target_pass_0idx)
+        self.max_rut_lag = max(1, index(max_rut_lag))
         if self.max_tokens < 0 or not 0 <= self.target_pass_0idx < self.core_passes:
             raise ValueError("invalid token budget or target pass")
         self.rut_cosine_threshold = rut_cosine_threshold
         self.auto_deflate_on_rut = bool(auto_deflate_on_rut)
-        self.outlier_coords = tuple(int(c) for c in outlier_coords if 0 <= int(c) < d)
+        self.spec_sha16 = str(spec_sha16).strip() if spec_sha16 else None
+
+        if sigma_inv_sqrt is not None:
+            self.sigma_inv_sqrt: torch.Tensor | None = sigma_inv_sqrt.detach().double()
+            self.sigma_inv_is_identity = bool(sigma_inv_is_identity) if sigma_inv_is_identity is not None else False
+        elif sigma_inv is not None:
+            sq, is_ident = _compute_sigma_inv_sqrt(sigma_inv.detach().double())
+            self.sigma_inv_sqrt = sq
+            self.sigma_inv_is_identity = is_ident if sigma_inv_is_identity is None else bool(sigma_inv_is_identity)
+        else:
+            self.sigma_inv_sqrt = None
+            self.sigma_inv_is_identity = True if sigma_inv_is_identity is None else bool(sigma_inv_is_identity)
+
+        self._explicit_outlier_coords: tuple[int, ...] | None = (
+            None
+            if outlier_coords is None
+            else tuple(int(c) for c in outlier_coords if 0 <= int(c) < d)
+        )
+        if self._explicit_outlier_coords is not None:
+            self.outlier_coords = self._explicit_outlier_coords
+        elif self.sigma_inv_is_identity:
+            self.outlier_coords = tuple(c for c in INKLING_CARRIER_OUTLIER_COORDS if 0 <= c < d)
+        else:
+            self.outlier_coords = ()
+
+        self._prior_turn_history: list[torch.Tensor] = [
+            v.detach().to(device="cpu", dtype=torch.float64) for v in prior_turn_history
+        ]
         self._armed = False
         self._steps_applied = 0
-        self._prev_cursor_h: torch.Tensor | None = None
+        self._cursor_v_history: list[torch.Tensor] = []
+        self._turn_v_sum: torch.Tensor | None = None
+        self._turn_v_count: int = 0
         self._rut_events = 0
         self._rut_streak = 0
         self._max_adjacent_cosine = -1.0
+        self._v41_whitened_max_lag4_cos: float | None = None
         self._dynamic_rut_q: torch.Tensor = self.mu_bg.new_empty((d, 0))
 
     @classmethod
@@ -380,24 +661,54 @@ class Visit41DeflationStepper:
         d_model: int,
         device: torch.device | str = "cpu",
         max_tokens: int = 64,
+        prior_turn_history: Sequence[torch.Tensor] = (),
     ) -> Visit41DeflationStepper | None:
-        """Construct an armed `Visit41DeflationStepper` from Rust `Visit41DeflationWireSpec` JSON."""
+        """Construct an armed `Visit41DeflationStepper` from `Visit41DeflationWireSpec` JSON or `.safetensors`."""
         if raw_spec is None:
             return None
         gamma = float(raw_spec.get("gamma", 1.0))
         raw_vecs = raw_spec.get("prior_whitened_vectors") or []
         rut_thresh_raw = raw_spec.get("rut_cosine_threshold", 0.98)
         rut_thresh = float(rut_thresh_raw) if rut_thresh_raw is not None else None
+        max_rut_lag = max(1, int(raw_spec.get("max_rut_lag", DEFAULT_MAX_RUT_LAG) or DEFAULT_MAX_RUT_LAG))
+        spec_sha16_raw = raw_spec.get("spec_sha16")
+        spec_sha16 = str(spec_sha16_raw).strip() if spec_sha16_raw is not None and str(spec_sha16_raw).strip() else None
+        st_path_raw = raw_spec.get("safetensors_path")
+        st_path = str(st_path_raw).strip() if st_path_raw is not None and str(st_path_raw).strip() else None
+
         mu_bg = torch.zeros((d_model,), dtype=torch.float64, device=device)
+        sigma_inv_sqrt: torch.Tensor | None = None
+        sigma_inv_is_identity = True
+        basis_rows_list: list[torch.Tensor] = []
+
+        if st_path is not None or (spec_sha16 is not None and spec_sha16 in _DEFLATION_SAFETENSORS_LRU):
+            cached = load_deflation_safetensors_cached(
+                st_path,
+                spec_sha16=spec_sha16,
+                d_model=d_model,
+            )
+            if cached.mu_bg is not None:
+                mu_bg = cached.mu_bg.to(device=device, dtype=torch.float64)
+            if cached.sigma_inv_sqrt is not None:
+                sigma_inv_sqrt = cached.sigma_inv_sqrt.to(device=device, dtype=torch.float64)
+            sigma_inv_is_identity = cached.sigma_inv_is_identity
+            if int(cached.basis.shape[0]) > 0:
+                basis_rows_list.append(cached.basis.to(device=device, dtype=torch.float64))
+
         if raw_vecs:
             mat = torch.tensor(raw_vecs, dtype=torch.float64, device=device)
             if mat.ndim != 2 or int(mat.shape[1]) != d_model:
                 raise ValueError(
                     f"prior_whitened_vectors shape {tuple(mat.shape)} incompatible with d_model={d_model}"
                 )
-            q_k = fit_symmetric_qr_deflator(mat, mu_bg, None)
+            basis_rows_list.append(mat)
+
+        if basis_rows_list:
+            all_rows = torch.cat(basis_rows_list, dim=0)
+            q_k = _orthonormalize_rows_mgs(all_rows)
         else:
             q_k = torch.empty((d_model, 0), dtype=torch.float64, device=device)
+
         stepper = cls(
             mu_bg=mu_bg,
             q_k=q_k,
@@ -405,6 +716,11 @@ class Visit41DeflationStepper:
             max_tokens=max_tokens,
             rut_cosine_threshold=rut_thresh,
             auto_deflate_on_rut=True,
+            sigma_inv_sqrt=sigma_inv_sqrt,
+            sigma_inv_is_identity=sigma_inv_is_identity,
+            max_rut_lag=max_rut_lag,
+            prior_turn_history=prior_turn_history,
+            spec_sha16=spec_sha16,
         )
         stepper.arm()
         return stepper
@@ -429,6 +745,10 @@ class Visit41DeflationStepper:
     def max_adjacent_cosine(self) -> float:
         return self._max_adjacent_cosine
 
+    @property
+    def v41_whitened_max_lag4_cos(self) -> float | None:
+        return self._v41_whitened_max_lag4_cos
+
     def arm(self) -> None:
         self._armed = True
 
@@ -438,9 +758,68 @@ class Visit41DeflationStepper:
     def reset(self) -> None:
         """Start a fresh token budget and clear transient rut-tracking state while preserving arming."""
         self._steps_applied = 0
-        self._prev_cursor_h = None
+        self._cursor_v_history.clear()
+        self._turn_v_sum = None
+        self._turn_v_count = 0
         self._rut_streak = 0
+        self._v41_whitened_max_lag4_cos = None
         self._dynamic_rut_q = self.mu_bg.new_empty((int(self.mu_bg.shape[0]), 0))
+
+    def whiten_vector(self, h_vec: torch.Tensor) -> torch.Tensor | None:
+        """Whiten and unit-normalize a `Visit-41` activation vector under this stepper's whitener."""
+        return whiten_visit41_vector(
+            h_vec,
+            self.mu_bg,
+            self.sigma_inv_sqrt,
+            sigma_inv_is_identity=self.sigma_inv_is_identity,
+            outlier_coords=self._explicit_outlier_coords,
+        )
+
+    def finalized_turn_whitened_vector(self) -> torch.Tensor | None:
+        """Return the unit-normalized whitened `Visit-41` vector summarized across this turn."""
+        if self._turn_v_sum is None or self._turn_v_count <= 0:
+            return None
+        avg = self._turn_v_sum / float(self._turn_v_count)
+        norm = float(torch.linalg.vector_norm(avg).item())
+        if not math.isfinite(norm) or norm <= 1e-12:
+            return None
+        return (avg / norm).detach().to(device="cpu", dtype=torch.float64).contiguous()
+
+    def observe_passive_turn_vector(self, h: torch.Tensor) -> None:
+        """Record `Visit-41` turn state and update `v41_whitened_max_lag4_cos` without deflating `h`."""
+        last_row = h.reshape(-1, int(h.shape[-1]))[-1]
+        v_cur = self.whiten_vector(last_row)
+        if v_cur is None:
+            return
+        v_cpu = v_cur.detach().to(device="cpu", dtype=torch.float64)
+        self._turn_v_sum = v_cpu.clone() if self._turn_v_sum is None else (self._turn_v_sum + v_cpu)
+        self._turn_v_count += 1
+        if self._prior_turn_history:
+            t_cos, _, _ = evaluate_multilag_whitened_rut(
+                v_cpu,
+                self._prior_turn_history,
+                max_rut_lag=self.max_rut_lag,
+                rut_cosine_threshold=self.rut_cosine_threshold,
+            )
+            if t_cos is not None:
+                self._v41_whitened_max_lag4_cos = (
+                    t_cos
+                    if self._v41_whitened_max_lag4_cos is None
+                    else max(self._v41_whitened_max_lag4_cos, t_cos)
+                )
+
+    def _append_dynamic_rut_direction(self, rut_vec: torch.Tensor, device: torch.device) -> None:
+        if int(self._dynamic_rut_q.shape[1]) >= 8:
+            return
+        vec_dev = rut_vec.to(device=device, dtype=torch.float64).clone()
+        if self.outlier_coords:
+            vec_dev[list(self.outlier_coords)] = 0.0
+        rows_cat = (
+            torch.cat([self._dynamic_rut_q.to(device).T, vec_dev.unsqueeze(0)], dim=0)
+            if int(self._dynamic_rut_q.shape[1]) > 0
+            else vec_dev.unsqueeze(0)
+        )
+        self._dynamic_rut_q = _orthonormalize_rows_mgs(rows_cat)
 
     def _effective_basis(self, device: torch.device) -> torch.Tensor:
         q_static = self.q_k.to(device=device, dtype=torch.float64)
@@ -452,43 +831,81 @@ class Visit41DeflationStepper:
         combined = torch.cat([q_static.T, q_dyn.T], dim=0)
         return _orthonormalize_rows_mgs(combined)
 
-    def _track_adjacent_cosine_and_rut(self, h: torch.Tensor) -> bool:
-        """Update `cos(h_t, h_{t-1})` across sequence steps at `target_visit`; return True if rut triggered."""
+    def _track_multilag_cosine_and_rut(
+        self,
+        h: torch.Tensor,
+        *,
+        track_intra_step: bool = True,
+    ) -> bool:
+        """Update period-`1..max_rut_lag` whitened cosine across prior turns and sequence steps."""
         seq_2d = h.reshape(-1, int(h.shape[-1])).detach().double()
-        mu = self.mu_bg.to(device=seq_2d.device, dtype=torch.float64)
         rut_hit = False
+        history_cap = max(8, self.max_rut_lag)
+
         for row in seq_2d.unbind(0):
-            cur = row.clone()
-            if self.outlier_coords:
-                cur[list(self.outlier_coords)] = 0.0
-            if self._prev_cursor_h is not None:
-                prev = self._prev_cursor_h.to(device=cur.device)
-                denom = float((torch.linalg.vector_norm(cur) * torch.linalg.vector_norm(prev)).item())
-                if denom > 1e-12:
-                    cos_val = float(torch.clamp(torch.dot(cur, prev) / denom, -1.0, 1.0).item())
-                    self._max_adjacent_cosine = max(self._max_adjacent_cosine, cos_val)
-                    if self.rut_cosine_threshold is not None and cos_val > self.rut_cosine_threshold:
-                        self._rut_events += 1
-                        self._rut_streak += 1
-                        rut_hit = True
-                        if self.auto_deflate_on_rut and int(self._dynamic_rut_q.shape[1]) < 8:
-                            centered_prev = prev - mu
-                            if self.outlier_coords:
-                                centered_prev = centered_prev.clone()
-                                centered_prev[list(self.outlier_coords)] = 0.0
-                            rows_cat = (
-                                torch.cat([self._dynamic_rut_q.to(cur.device).T, centered_prev.unsqueeze(0)], dim=0)
-                                if int(self._dynamic_rut_q.shape[1]) > 0
-                                else centered_prev.unsqueeze(0)
-                            )
-                            self._dynamic_rut_q = _orthonormalize_rows_mgs(rows_cat)
-                    else:
-                        self._rut_streak = 0
-            self._prev_cursor_h = cur
+            v_cur = self.whiten_vector(row)
+            if v_cur is None:
+                continue
+            v_cpu = v_cur.detach().to(device="cpu", dtype=torch.float64)
+            self._turn_v_sum = v_cpu.clone() if self._turn_v_sum is None else (self._turn_v_sum + v_cpu)
+            self._turn_v_count += 1
+
+            step_hit = False
+            if self._prior_turn_history:
+                turn_cos, _, turn_rut_vec = evaluate_multilag_whitened_rut(
+                    v_cpu,
+                    self._prior_turn_history,
+                    max_rut_lag=self.max_rut_lag,
+                    rut_cosine_threshold=self.rut_cosine_threshold,
+                )
+                if turn_cos is not None:
+                    self._v41_whitened_max_lag4_cos = (
+                        turn_cos
+                        if self._v41_whitened_max_lag4_cos is None
+                        else max(self._v41_whitened_max_lag4_cos, turn_cos)
+                    )
+                    self._max_adjacent_cosine = max(self._max_adjacent_cosine, turn_cos)
+                if turn_rut_vec is not None:
+                    step_hit = True
+                    if self.auto_deflate_on_rut:
+                        self._append_dynamic_rut_direction(turn_rut_vec, row.device)
+                        self._armed = True
+
+            if track_intra_step and self._cursor_v_history:
+                intra_cos, _, intra_rut_vec = evaluate_multilag_whitened_rut(
+                    v_cur,
+                    self._cursor_v_history,
+                    max_rut_lag=self.max_rut_lag,
+                    rut_cosine_threshold=self.rut_cosine_threshold,
+                )
+                if intra_cos is not None:
+                    self._max_adjacent_cosine = max(self._max_adjacent_cosine, intra_cos)
+                if intra_rut_vec is not None:
+                    step_hit = True
+                    if self.auto_deflate_on_rut:
+                        self._append_dynamic_rut_direction(intra_rut_vec, row.device)
+
+            if step_hit:
+                self._rut_events += 1
+                self._rut_streak += 1
+                rut_hit = True
+            elif track_intra_step and (self._cursor_v_history or self._prior_turn_history):
+                self._rut_streak = 0
+
+            if track_intra_step:
+                self._cursor_v_history.append(v_cur)
+                if len(self._cursor_v_history) > history_cap:
+                    del self._cursor_v_history[: len(self._cursor_v_history) - history_cap]
+
         return rut_hit
 
     def step_visit(
-        self, visit_idx: int, h: torch.Tensor, *, active_thinking: bool = True
+        self,
+        visit_idx: int,
+        h: torch.Tensor,
+        *,
+        active_thinking: bool = True,
+        track_intra_step: bool = True,
     ) -> torch.Tensor:
         """Spend one budget token per leading sequence position at `target_visit` during active thinking."""
         if not active_thinking or visit_idx != self.target_visit:
@@ -496,8 +913,8 @@ class Visit41DeflationStepper:
         if h.ndim not in (1, 2, 3):
             raise ValueError("expected a vector, sequence, or batch of sequences")
 
-        if self.rut_cosine_threshold is not None:
-            self._track_adjacent_cosine_and_rut(h)
+        if self.rut_cosine_threshold is not None or self._prior_turn_history:
+            self._track_multilag_cosine_and_rut(h, track_intra_step=track_intra_step)
 
         remaining = self.max_tokens - self._steps_applied
         if not self._armed or remaining <= 0:
@@ -524,6 +941,12 @@ class Visit41DeflationStepper:
                 outlier_coords=self.outlier_coords,
             )
         self._steps_applied += take
+        # Record post-deflation state in turn summary when deflation actively modified `h`:
+        last_post = out.reshape(-1, int(out.shape[-1]))[-1]
+        v_post = self.whiten_vector(last_post)
+        if v_post is not None:
+            self._turn_v_sum = v_post.detach().to(device="cpu", dtype=torch.float64)
+            self._turn_v_count = 1
         return out
 
     def attach_layer17_hook(self, layer_17_module: torch.nn.Module) -> RemovableHandle:
