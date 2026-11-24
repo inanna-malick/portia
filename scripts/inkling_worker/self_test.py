@@ -382,22 +382,26 @@ def run_self_test() -> dict[str, Any]:
                     "capture_residual": True,
                 },
             )
-            if not cand["thinking_truncated"] and any(sp["phase"] == "ThinkingBody" for sp in cand["spans"]):
+            if not cand["thinking_truncated"] and bool(cand.get("orient_thinking_md")):
                 gen = cand
                 break
-        assert gen is not None, "Expected completed non-empty ThinkingBody sample"
+        assert gen is not None, "Expected completed non-empty Orient thinking sample"
 
         assert gen["status"] == "generated_span"
         assert gen["channel"] == "rg"
         assert gen["thinking_truncated"] is False
+        assert gen["payload_truncated"] is False
         assert gen["raw_payload"] == '{"pattern":"foo"}'
-        assert any(sp["phase"] == "ThinkingBody" for sp in gen["spans"])
+        assert bool(gen["orient_thinking_md"])
+        assert not any(sp["phase"] == "ThinkingBody" for sp in gen["spans"])
+        assert gen["seq_len_after"] - len(seq) == sum(len(sp["token_ids"]) for sp in gen["spans"])
         mode_spans = [sp for sp in gen["spans"] if sp["phase"] == "ModeLabel"]
         assert len(mode_spans) == 1 and mode_spans[0]["token_ids"] == [EXO_CHANNEL_TOKEN_IDS["rg"]]
         assert "12@1" in gen["captured_sites"] and "17@2" in gen["captured_sites"]
         post_turn_logits = engine._current_slot().last_logits.clone()
 
         stripped_turn_spans = strip_completed_thinking_spans(gen["spans"], "OrientTrunk")
+        assert stripped_turn_spans == gen["spans"]
         stripped_spans = [
             {"bank": "Base", "pen": "HarnessPen", "token_ids": seq},
             *[

@@ -3,7 +3,7 @@ gear-shift), `T=1.0 / min_p=0.02` sampling, `Visit-41` QR deflation, `4`-token c
 splicing, and multi-actor KV slot paging (`ADR-01`, `ADR-02`, `ADR-03`, `ADR-06`, `ADR-08`, `ADR-10`)."""
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 import copy
 import dataclasses
 from dataclasses import dataclass
@@ -76,6 +76,7 @@ from .visit48_capture import capture_visit48_safetensors
 DEFAULT_EXO_MAX_TURN_TOKENS: int = 16_384
 DEFAULT_EXO_TEMPERATURE: float = 1.0
 DEFAULT_EXO_MIN_P: float = 0.02
+PREFILL_CHUNK_TOKENS: int = 512
 
 TOK_MESSAGE_USER: int = 200_000
 TOK_MESSAGE_MODEL: int = 200_001
@@ -544,6 +545,8 @@ class LiveInkling2LoopEngine:
         self.allow_unpatched_exo_isa = bool(allow_unpatched_exo_isa)
         self.blob_store: BlobStore = blob_store if blob_store is not None else BlobStore()
         self._slot_cancel_checker: Callable[[str], bool] | None = None
+        self._inter_chunk_yield_hook: Callable[[str], None] | None = None
+        self.prefill_chunk_tokens: int = PREFILL_CHUNK_TOKENS
         self.topology = RecurrentLoopTopology.from_text_config(self.text_config)
         self.d_model = int(self.text_config.hidden_size)
         if (
@@ -738,14 +741,16 @@ class LiveInkling2LoopEngine:
     def _new_slot_state(self) -> _InklingKvSlotState:
         return _InklingKvSlotState(
             snapshots=TurnBoundarySnapshotStore(
-                max_snapshots=12,
-                topology=self.topology,
-                target_device=self.device,
-            ),
-            auto_snapshots=TurnBoundarySnapshotStore(
                 max_snapshots=4,
                 topology=self.topology,
                 target_device=self.device,
+                pin_memory=False,
+            ),
+            auto_snapshots=TurnBoundarySnapshotStore(
+                max_snapshots=2,
+                topology=self.topology,
+                target_device=self.device,
+                pin_memory=False,
             ),
         )
 
@@ -824,7 +829,28 @@ class LiveInkling2LoopEngine:
             else self.sidecar_bank.resolve_bank_key(dst_role_bank)
         )
 
-        if dst_role_bank is None or resolved_dst == resolved_src:
+        reprefill_flat_ids: list[int] | None = None
+        if reprefill_spans:
+            reprefill_flat_ids = [
+                int(tid)
+                for sp in reprefill_spans
+                for tid in (
+                    (sp.get("token_ids") if isinstance(sp, dict) else getattr(sp, "token_ids", ()))
+                    or ()
+                )
+            ]
+
+        same_effective_weights = (
+            dst_role_bank is None
+            or resolved_dst == resolved_src
+            or self.sidecar_bank.banks_have_identical_weights(resolved_src, resolved_dst)
+        )
+        can_fast_clone = same_effective_weights and (
+            not reprefill_spans
+            or (src is not None and reprefill_flat_ids == src.session_token_ids)
+        )
+
+        if can_fast_clone:
             if src_id == dst_id:
                 existed = src is not None
                 seq_len = int(src.cache.get_seq_length()) if (src is not None and src.cache is not None) else 0
@@ -857,11 +883,24 @@ class LiveInkling2LoopEngine:
             if cloned_cache is not None:
                 enforce_no_record_past(cloned_cache)
             seq_len = int(cloned_cache.get_seq_length()) if cloned_cache is not None else 0
+            if resolved_dst == resolved_src:
+                cloned_banks = list(src.session_token_banks)
+            else:
+                cloned_banks = [
+                    resolved_dst
+                    if (
+                        normalize_bank_key(old_b).startswith("ExoRole:")
+                        or (resolved_src != BASE_BANK and old_b == resolved_src)
+                    )
+                    else old_b
+                    for old_b in src.session_token_banks
+                ]
+            fresh_child = self._new_slot_state()
             self._kv_slots[dst_id] = _InklingKvSlotState(
                 cache=cloned_cache,
                 last_logits=src.last_logits.detach().clone() if src.last_logits is not None else None,
                 session_token_ids=list(src.session_token_ids),
-                session_token_banks=list(src.session_token_banks),
+                session_token_banks=cloned_banks,
                 role_bank=resolved_dst,
                 visit41_turn_history=[v.detach().clone() for v in src.visit41_turn_history],
                 last_step_token_ids=list(src.last_step_token_ids),
@@ -870,8 +909,8 @@ class LiveInkling2LoopEngine:
                 active_ll_matcher=src.active_ll_matcher.deep_copy() if src.active_ll_matcher is not None else None,
                 active_grammar_span_key=src.active_grammar_span_key,
                 utf8_decoder=src.utf8_decoder.clone(),
-                snapshots=src.snapshots.clone_store(),
-                auto_snapshots=src.auto_snapshots.clone_store(),
+                snapshots=fresh_child.snapshots,
+                auto_snapshots=fresh_child.auto_snapshots,
                 is_paged_to_cpu=False,
             )
             return {
@@ -884,7 +923,7 @@ class LiveInkling2LoopEngine:
                 "seq_len": seq_len,
             }
 
-        # Cross-role switch (`resolved_dst != resolved_src`): rebuild `dst_slot.cache` under `resolved_dst`!
+        # Cross-role switch with distinct weights: rebuild `dst_slot.cache` under `resolved_dst`!
         pairs: list[tuple[str, int]] = []
         if reprefill_spans:
             for sp in reprefill_spans:
@@ -931,11 +970,11 @@ class LiveInkling2LoopEngine:
                 "seq_len": 0,
             }
 
-        dst.cache = create_inkling_loop_cache(self.text_config)
+        dst.cache = create_inkling_loop_cache(self.text_config, device=self.device)
         self._kv_slots[dst_id] = dst
         for bank_key, chunk_ids in coalesce_bank_token_pairs(pairs):
             self._record_forwarded_tokens(dst, bank_key, chunk_ids)
-            self._forward_tokens(bank_key, chunk_ids, slot=dst)
+            self._forward_tokens(bank_key, chunk_ids, slot=dst, slot_id=dst_id)
         dst.role_bank = resolved_dst
         self._save_auto_boundary_snapshot(dst)
         seq_len = int(dst.cache.get_seq_length())
@@ -1001,9 +1040,34 @@ class LiveInkling2LoopEngine:
             self.torch.cuda.empty_cache()
         return dropped
 
-    def page_inactive_slots(self, active_kv_slots: list[Any] | tuple[Any, ...]) -> dict[str, Any]:
-        """Page inactive actor `48`-visit `DynamicCache` + `conv_states` to CPU RAM (`ADR-02`, `ADR-09`)."""
+    @staticmethod
+    def _infer_job_slot_prefix(active_set: set[str]) -> str | None:
+        if not active_set or "default" in active_set:
+            return None
+        prefixes: set[str] = set()
+        for sid in active_set:
+            if "/" in sid:
+                prefixes.add(sid[: sid.index("/") + 1])
+            elif "_" in sid:
+                prefixes.add(sid[: sid.index("_") + 1])
+            else:
+                return None
+        if len(prefixes) == 1:
+            only = next(iter(prefixes))
+            return only if len(only) > 1 else None
+        return None
+
+    def page_inactive_slots(
+        self,
+        active_kv_slots: list[Any] | tuple[Any, ...],
+        *,
+        protected_kv_slots: Iterable[Any] = (),
+    ) -> dict[str, Any]:
+        """Page inactive actor `48`-visit `DynamicCache` + `conv_states` to CPU RAM (`ADR-02`, `ADR-09`),
+        scoping eviction to the caller's `<job_prefix>_` / `<job_prefix>/` namespace under `--jobs > 1`."""
         active_set = {_normalize_kv_slot_id(s) for s in active_kv_slots if str(s).strip()}
+        protected_set = {_normalize_kv_slot_id(s) for s in protected_kv_slots if str(s).strip()}
+        job_prefix = self._infer_job_slot_prefix(active_set)
         paged_to_cpu: list[str] = []
         resident_gpu: list[str] = []
 
@@ -1012,19 +1076,20 @@ class LiveInkling2LoopEngine:
             if slot_id in active_set:
                 self._ensure_slot_resident(slot)
                 resident_gpu.append(slot_id)
-            else:
-                move_cache_to_device(slot.cache, "cpu")
-                if slot.last_logits is not None:
-                    slot.last_logits = slot.last_logits.to(device="cpu")
-                slot.snapshots.move_to_device("cpu")
-                slot.auto_snapshots.move_to_device("cpu")
-                if slot._pre_thinking_rollback_snap is not None:
-                    slot._pre_thinking_rollback_snap.origin_device = "cpu"
-                slot.is_paged_to_cpu = True
-                paged_to_cpu.append(slot_id)
-
-        if paged_to_cpu and getattr(self.torch, "cuda", None) is not None and self.torch.cuda.is_available():
-            self.torch.cuda.empty_cache()
+                continue
+            if slot_id in protected_set or (job_prefix is not None and not slot_id.startswith(job_prefix)):
+                if not slot.is_paged_to_cpu:
+                    resident_gpu.append(slot_id)
+                continue
+            move_cache_to_device(slot.cache, "cpu")
+            if slot.last_logits is not None:
+                slot.last_logits = slot.last_logits.to(device="cpu")
+            slot.snapshots.move_to_device("cpu")
+            slot.auto_snapshots.move_to_device("cpu")
+            if slot._pre_thinking_rollback_snap is not None:
+                slot._pre_thinking_rollback_snap.origin_device = "cpu"
+            slot.is_paged_to_cpu = True
+            paged_to_cpu.append(slot_id)
 
         return {
             "status": "inactive_slots_paged",
@@ -1125,6 +1190,7 @@ class LiveInkling2LoopEngine:
         ids: list[int],
         *,
         slot: _InklingKvSlotState | None = None,
+        slot_id: str | None = None,
         capture_sites: list[LoopSiteKey] | None = None,
         capture_layers: list[int] | None = None,
         capture_residual: bool = False,
@@ -1133,23 +1199,58 @@ class LiveInkling2LoopEngine:
         deflator_last_token_only: bool = False,
         observe_passive_v41: bool = False,
         clause_token_spans: list[tuple[int, int]] | None = None,
-        clause_mass_acc: list[float] | None = None,
+        clause_mass_acc: list[float] | Any | None = None,
         anchor_site_steps: list[int] | None = None,
         anchor_out: dict[str, Any] | None = None,
     ) -> tuple[dict[str, dict[str, list[float]]], dict[str, dict[str, list[float]]]]:
         if not ids:
             return {}, {}
+        eff_slot_id = slot_id if slot_id is not None else self._active_kv_slot_id
+        self._check_slot_cancelled(eff_slot_id)
         if slot is None:
             slot = self._current_slot()
         else:
             self._ensure_slot_resident(slot)
+
+        resolved_bank = self.sidecar_bank.resolve_bank_key(bank)
+        chunk_sz = max(1, int(getattr(self, "prefill_chunk_tokens", PREFILL_CHUNK_TOKENS)))
+        if len(ids) > chunk_sz and deflator is None:
+            chunks = [ids[off : off + chunk_sz] for off in range(0, len(ids), chunk_sz)]
+            last_cs: dict[str, dict[str, list[float]]] = {}
+            last_cl: dict[str, dict[str, list[float]]] = {}
+            for c_idx, sub_ids in enumerate(chunks):
+                is_last_chunk = c_idx == len(chunks) - 1
+                cs, cl = self._forward_tokens(
+                    resolved_bank,
+                    sub_ids,
+                    slot=slot,
+                    slot_id=eff_slot_id,
+                    capture_sites=capture_sites if is_last_chunk else None,
+                    capture_layers=capture_layers if is_last_chunk else None,
+                    capture_residual=capture_residual,
+                    active_thinking=active_thinking,
+                    deflator=None,
+                    deflator_last_token_only=deflator_last_token_only,
+                    observe_passive_v41=observe_passive_v41 if is_last_chunk else False,
+                    clause_token_spans=clause_token_spans,
+                    clause_mass_acc=clause_mass_acc,
+                    anchor_site_steps=anchor_site_steps if is_last_chunk else None,
+                    anchor_out=anchor_out if is_last_chunk else None,
+                )
+                if is_last_chunk:
+                    last_cs, last_cl = cs, cl
+                else:
+                    if self._inter_chunk_yield_hook is not None:
+                        self._inter_chunk_yield_hook(eff_slot_id)
+                    self._check_slot_cancelled(eff_slot_id)
+            return last_cs, last_cl
+
         if slot.cache is None:
             slot.cache = create_inkling_loop_cache(self.text_config, device=self.device)
         else:
             upgrade_inkling_cache_inplace(slot.cache, self.text_config, device=self.device)
         enforce_no_record_past(slot.cache)
 
-        resolved_bank = self.sidecar_bank.resolve_bank_key(bank)
         self.active_bank = resolved_bank
 
         site_targets: dict[int, str] = {}
@@ -1168,8 +1269,12 @@ class LiveInkling2LoopEngine:
         anc_h_buf: Any = None
         if anchor_site_steps and anchor_out is not None:
             anc_pos_map = {int(s): i for i, s in enumerate(anchor_site_steps)}
-            anc_z_buf = self.torch.empty((len(anchor_site_steps), self.d_model), dtype=self.torch.bfloat16, device="cpu")
-            anc_h_buf = self.torch.empty((len(anchor_site_steps), self.d_model), dtype=self.torch.bfloat16, device="cpu")
+            anc_z_buf = self.torch.empty(
+                (len(anchor_site_steps), self.d_model), dtype=self.torch.bfloat16, device=self.device
+            )
+            anc_h_buf = self.torch.empty(
+                (len(anchor_site_steps), self.d_model), dtype=self.torch.bfloat16, device=self.device
+            )
 
         captured_sites_out: dict[str, dict[str, list[float]]] = {}
         captured_layers_out: dict[str, dict[str, list[float]]] = {}
@@ -1293,8 +1398,8 @@ class LiveInkling2LoopEngine:
 
                 if anc_pos_map is not None and v_step in anc_pos_map:
                     anc_idx = anc_pos_map[v_step]
-                    anc_z_buf[anc_idx].copy_(z_pre[0, -1].detach().to(device="cpu", dtype=self.torch.bfloat16))
-                    anc_h_buf[anc_idx].copy_(h_out[0, -1].detach().to(device="cpu", dtype=self.torch.bfloat16))
+                    anc_z_buf[anc_idx].copy_(z_pre[0, -1].detach().to(dtype=self.torch.bfloat16))
+                    anc_h_buf[anc_idx].copy_(h_out[0, -1].detach().to(dtype=self.torch.bfloat16))
 
                 return v_res
 
@@ -1315,8 +1420,12 @@ class LiveInkling2LoopEngine:
             slot.last_logits = pass_out.logits[0, -1, :].detach().float()
 
         if anchor_out is not None and anc_z_buf is not None and anc_h_buf is not None:
-            anchor_out["mlp_in"] = anc_z_buf
-            anchor_out["resid_post"] = anc_h_buf
+            if bool(anchor_out.get("_keep_on_device", False)):
+                anchor_out["mlp_in"] = anc_z_buf
+                anchor_out["resid_post"] = anc_h_buf
+            else:
+                anchor_out["mlp_in"] = anc_z_buf.to(device="cpu")
+                anchor_out["resid_post"] = anc_h_buf.to(device="cpu")
         slot.last_captured_sites = dict(captured_sites_out)
         slot.last_captured_layers = dict(captured_layers_out)
         return captured_sites_out, captured_layers_out
@@ -1334,6 +1443,7 @@ class LiveInkling2LoopEngine:
         capture_residual: bool = False,
     ) -> tuple[list[int], dict[str, dict[str, list[float]]], dict[str, dict[str, list[float]]]]:
         del _pen
+        cur_slot_id = self._active_kv_slot_id
         slot = self._current_slot()
         slot.active_ll_matcher = None
         slot.active_grammar_span_key = None
@@ -1370,14 +1480,17 @@ class LiveInkling2LoopEngine:
             cs, cl = self._forward_tokens(
                 resolved_b,
                 batch,
+                slot=slot,
+                slot_id=cur_slot_id,
                 capture_sites=capture_sites if is_last else None,
                 capture_layers=capture_layers if is_last else None,
                 capture_residual=capture_residual,
             )
             forwarded.extend(batch)
-            self._save_auto_boundary_snapshot(slot)
             if is_last:
                 cap_sites, cap_layers = cs, cl
+        if non_empty_batches:
+            self._save_auto_boundary_snapshot(slot)
         return forwarded, cap_sites, cap_layers
 
     def _sample_from_logits(
@@ -1388,12 +1501,20 @@ class LiveInkling2LoopEngine:
         min_p: float | None = None,
         top_p: float | None = None,
         generator: Any = None,
+        empty_error: str | None = None,
     ) -> int:
         temp = float(temperature) if temperature is not None else 0.0
         if not math.isfinite(temp) or temp < 0.0:
             raise ValueError(f"Invalid sampling temperature: {temperature!r}")
+        logits_f = logits_1d.float()
+        max_logit: Any = None
+        if empty_error is not None:
+            max_logit = logits_f.amax()
+            logits_f = self.torch.where(
+                self.torch.isfinite(max_logit), logits_f, self.torch.zeros_like(logits_f)
+            )
         if temp > 0.0:
-            scaled = logits_1d.float() / temp
+            scaled = logits_f / temp
             if top_p is not None and 0.0 < float(top_p) < 1.0:
                 sorted_logits, sorted_idx = self.torch.sort(scaled, descending=True)
                 drop = self.torch.cumsum(self.torch.softmax(sorted_logits, dim=-1), dim=-1) > float(top_p)
@@ -1409,8 +1530,21 @@ class LiveInkling2LoopEngine:
                 probs = self.torch.where(p_sum > 0.0, probs / p_sum.clamp_min(1e-20), probs)
             if generator is not None and getattr(generator, "device", probs.device) != probs.device:
                 probs = probs.to(device=generator.device)
-            return int(self.torch.multinomial(probs, num_samples=1, generator=generator).item())
-        return int(self.torch.argmax(logits_1d).item())
+            sampled_t = self.torch.multinomial(probs, num_samples=1, generator=generator).reshape(())
+        else:
+            sampled_t = self.torch.argmax(logits_f).reshape(())
+
+        if empty_error is not None:
+            pair_cpu = self.torch.stack(
+                [
+                    sampled_t.to(device=logits_f.device, dtype=self.torch.float64),
+                    max_logit.reshape(()).to(dtype=self.torch.float64),
+                ]
+            ).to(device="cpu")
+            if not math.isfinite(float(pair_cpu[1].item())):
+                raise RuntimeError(empty_error)
+            return int(pair_cpu[0].item())
+        return int(sampled_t.item())
 
     def sample_token(
         self,
@@ -1425,6 +1559,7 @@ class LiveInkling2LoopEngine:
         top_p: float | None = None,
     ) -> tuple[int, str]:
         del _pen
+        cur_slot_id = self._active_kv_slot_id
         slot = self._current_slot()
         if slot.last_logits is None:
             raise RuntimeError("sample_token called before any prefill")
@@ -1475,6 +1610,7 @@ class LiveInkling2LoopEngine:
         capture_layers: list[int] | None = None,
         capture_residual: bool = False,
     ) -> tuple[dict[str, dict[str, list[float]]], dict[str, dict[str, list[float]]]]:
+        cur_slot_id = self._active_kv_slot_id
         slot = self._current_slot()
         tid = int(token_id)
         resolved_b = self.sidecar_bank.resolve_bank_key(bank)
@@ -1482,6 +1618,8 @@ class LiveInkling2LoopEngine:
         return self._forward_tokens(
             resolved_b,
             [tid],
+            slot=slot,
+            slot_id=cur_slot_id,
             capture_sites=capture_sites,
             capture_layers=capture_layers,
             capture_residual=capture_residual,
@@ -1562,17 +1700,61 @@ class LiveInkling2LoopEngine:
         return self.step_batcher.generate_deflated_siblings(req, default_kv_slot=kv_slot)
 
     def replay_from_snapshot(self, req: dict[str, Any], *, kv_slot: str = "default") -> dict[str, Any]:
-        """Restore `snapshot_id` and chunk-prefill `suffix_spans` (`ADR-08`)."""
-        self.select_kv_slot(kv_slot)
+        """Restore `snapshot_id` (falling back to nearest prefix snapshot + `session_token_ids` recompute
+        when evicted from bounded `OrderedDict`) and chunk-prefill `suffix_spans` (`ADR-08`)."""
+        norm_slot_id = self.select_kv_slot(kv_slot)
         slot = self._current_slot()
         snapshot_id = str(req["snapshot_id"])
-        restored_len = slot.snapshots.restore_snapshot(snapshot_id, slot)
-        if "prefix_unchanged_tokens" in req and req["prefix_unchanged_tokens"] is not None:
-            expected_prefix = int(req["prefix_unchanged_tokens"])
-            if expected_prefix != restored_len:
-                raise ValueError(
-                    f"ReplayFromSnapshot prefix_unchanged_tokens ({expected_prefix}) != snapshot {snapshot_id!r} seq_len ({restored_len})"
-                )
+        raw_expected = req.get("prefix_unchanged_tokens")
+        if snapshot_id in slot.snapshots:
+            restored_len = slot.snapshots.restore_snapshot(snapshot_id, slot)
+            if raw_expected is not None:
+                expected_prefix = int(raw_expected)
+                if expected_prefix != restored_len:
+                    raise ValueError(
+                        f"ReplayFromSnapshot prefix_unchanged_tokens ({expected_prefix}) != snapshot {snapshot_id!r} seq_len ({restored_len})"
+                    )
+        elif raw_expected is not None and 0 <= int(raw_expected) <= len(slot.session_token_ids):
+            expected_prefix = int(raw_expected)
+            old_len = len(slot.session_token_ids)
+            old_banks = (
+                list(slot.session_token_banks)
+                if len(slot.session_token_banks) == old_len
+                else [BASE_BANK] * old_len
+            )
+            old_pairs = list(zip(old_banks, slot.session_token_ids))
+            if (
+                expected_prefix == old_len
+                and slot.cache is not None
+                and int(slot.cache.get_seq_length()) == expected_prefix
+            ):
+                slot.active_ll_matcher = None
+                slot.active_grammar_span_key = None
+                slot.utf8_decoder.reset()
+                restored_len = expected_prefix
+            else:
+                best_snap = self._find_best_prefix_snapshot(slot, expected_prefix)
+                if best_snap is not None:
+                    slot.snapshots.restore_snapshot_object(best_snap, slot)
+                    start_idx = best_snap.seq_len
+                else:
+                    slot.cache = create_inkling_loop_cache(self.text_config, device=self.device)
+                    slot.last_logits = None
+                    slot.session_token_ids.clear()
+                    slot.session_token_banks.clear()
+                    if expected_prefix == 0:
+                        slot.visit41_turn_history.clear()
+                    start_idx = 0
+                slot.active_ll_matcher = None
+                slot.active_grammar_span_key = None
+                slot.utf8_decoder.reset()
+                if start_idx < expected_prefix:
+                    for b_key, c_ids in coalesce_bank_token_pairs(old_pairs[start_idx:expected_prefix]):
+                        self._record_forwarded_tokens(slot, b_key, c_ids)
+                        self._forward_tokens(b_key, c_ids, slot=slot, slot_id=norm_slot_id)
+                restored_len = expected_prefix
+        else:
+            restored_len = slot.snapshots.restore_snapshot(snapshot_id, slot)
 
         raw_spans = req.get("suffix_spans") or []
         coalesced: list[tuple[str, list[int]]] = []
@@ -1590,7 +1772,7 @@ class LiveInkling2LoopEngine:
 
         for bank_key, chunk_ids in coalesced:
             self._record_forwarded_tokens(slot, bank_key, chunk_ids)
-            self._forward_tokens(bank_key, chunk_ids)
+            self._forward_tokens(bank_key, chunk_ids, slot=slot, slot_id=norm_slot_id)
 
         self._save_auto_boundary_snapshot(slot)
         seq_len_after = int(slot.cache.get_seq_length()) if slot.cache is not None else 0
@@ -1608,7 +1790,7 @@ class LiveInkling2LoopEngine:
 
     def splice_kv_slot(self, req: dict[str, Any], *, kv_slot: str = "default") -> dict[str, Any]:
         """Execute `TipOfPhaseExact` (`KL == 0.0`) or zero-RoPE `4`-token collared `InteriorCollaredSplice` (`ADR-08`)."""
-        self.select_kv_slot(kv_slot)
+        norm_slot_id = self.select_kv_slot(kv_slot)
         slot = self._current_slot()
         raw_splice = req.get("splice") if isinstance(req.get("splice"), dict) else req
         if not isinstance(raw_splice, dict) or "regime" not in raw_splice:
@@ -1649,7 +1831,7 @@ class LiveInkling2LoopEngine:
                 slot.snapshots.restore_snapshot_object(best_snap, slot)
                 start_idx = best_snap.seq_len
             else:
-                slot.cache = create_inkling_loop_cache(self.text_config)
+                slot.cache = create_inkling_loop_cache(self.text_config, device=self.device)
                 slot.last_logits = None
                 slot.session_token_ids.clear()
                 slot.session_token_banks.clear()
@@ -1657,11 +1839,22 @@ class LiveInkling2LoopEngine:
             if start_idx < target_len:
                 for b_key, c_ids in coalesce_bank_token_pairs(old_pairs[start_idx:target_len]):
                     self._record_forwarded_tokens(slot, b_key, c_ids)
-                    self._forward_tokens(b_key, c_ids)
+                    self._forward_tokens(b_key, c_ids, slot=slot, slot_id=norm_slot_id)
             return target_len - start_idx
+
+        raw_rep = req.get("replacement_spans") or []
+        rep_pairs: list[tuple[str, int]] = []
+        for sp in raw_rep:
+            b_k = self.sidecar_bank.resolve_bank_key(sp.get("bank", BASE_BANK))
+            for t in sp.get("token_ids") or ():
+                rep_pairs.append((b_k, int(t)))
 
         if regime == SpliceRegime.TIP_OF_PHASE_EXACT.value:
             _restore_prefix(prefix_unchanged)
+            if rep_pairs:
+                for b_key, c_ids in coalesce_bank_token_pairs(rep_pairs):
+                    self._record_forwarded_tokens(slot, b_key, c_ids)
+                    self._forward_tokens(b_key, c_ids, slot=slot, slot_id=norm_slot_id)
             self._save_auto_boundary_snapshot(slot)
             post_snap = req.get("save_post_splice_snapshot")
             if post_snap is not None and str(post_snap).strip():
@@ -1677,13 +1870,6 @@ class LiveInkling2LoopEngine:
                 "tokens_saved": prefix_unchanged,
                 "seq_len_after": seq_after,
             }
-
-        raw_rep = req.get("replacement_spans") or []
-        rep_pairs: list[tuple[str, int]] = []
-        for sp in raw_rep:
-            b_k = self.sidecar_bank.resolve_bank_key(sp.get("bank", BASE_BANK))
-            for t in sp.get("token_ids") or ():
-                rep_pairs.append((b_k, int(t)))
 
         pre_collar_len = min(collar_req, prefix_unchanged)
         if (
@@ -1718,9 +1904,10 @@ class LiveInkling2LoopEngine:
         tail_len = len(tail_pairs)
         collar_eff = collar_req if collar_req > 0 else INKLING_COLLAR_TOKENS
         max_ring = max(1, int(self.text_config.sliding_window_size) - 1)
+        swa_causal_cone = max(collar_eff, 4 * int(self.text_config.sliding_window_size))
         reused_swa_len = (
-            min(tail_len - collar_eff, max_ring)
-            if (slot.cache is not None and tail_len > collar_eff)
+            min(tail_len - swa_causal_cone, max_ring)
+            if (slot.cache is not None and tail_len > swa_causal_cone)
             else 0
         )
 
@@ -1752,7 +1939,7 @@ class LiveInkling2LoopEngine:
         recompute_tail_part = tail_pairs[: tail_len - reused_swa_len]
         for b_key, c_ids in coalesce_bank_token_pairs([*middle_pairs, *recompute_tail_part]):
             self._record_forwarded_tokens(slot, b_key, c_ids)
-            self._forward_tokens(b_key, c_ids)
+            self._forward_tokens(b_key, c_ids, slot=slot, slot_id=norm_slot_id)
 
         if reused_swa_len > 0:
             forward_swa_reused_tail_with_selective_global_refresh(
@@ -1942,6 +2129,9 @@ def handle_inkling_worker_request(engine: Any, req: dict[str, Any]) -> dict[str,
         raw_active = req.get("active_kv_slots") or []
         if not isinstance(raw_active, list):
             raise ValueError("page_inactive_slots requires a list of active_kv_slots")
+        raw_protected = req.get("protected_kv_slots")
+        if raw_protected:
+            return engine.page_inactive_slots(raw_active, protected_kv_slots=raw_protected)
         return engine.page_inactive_slots(raw_active)
 
     if op in (

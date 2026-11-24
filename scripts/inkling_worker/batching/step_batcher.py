@@ -12,6 +12,7 @@ import atexit
 from collections import OrderedDict, deque
 from collections.abc import Generator
 from dataclasses import dataclass, field
+import itertools
 import json
 import math
 import os
@@ -58,7 +59,8 @@ from .gpu_deflator import (
 from .radix_siblings import SharedPrefixRadixBranchCache
 
 L23_CLAUSE_ATTN_QUERY_CHUNK_TOKENS: int = 16
-STATES_SAFETENSORS_CACHE_CAP: int = 64
+L23_CLAUSE_ATTN_KEY_CHUNK_TOKENS: int = 1024
+STATES_SAFETENSORS_CACHE_CAP: int = 4
 MAX_DEFLATED_SIBLINGS: int = 8
 MAX_DEFLATED_SIBLING_STEM_TOKENS: int = 256
 DEFAULT_DEFLATED_SIBLING_GAMMA: float = 1.0
@@ -124,43 +126,109 @@ def compute_l23_post_sink_clause_mass_step(
     pos_ids: torch.Tensor,
     full_k: torch.Tensor,
     clause_spans: list[tuple[int, int]],
-    accum: list[float],
+    accum: list[float] | torch.Tensor,
     *,
     query_chunk_tokens: int = L23_CLAUSE_ATTN_QUERY_CHUNK_TOKENS,
+    key_chunk_tokens: int = L23_CLAUSE_ATTN_KEY_CHUNK_TOKENS,
 ) -> None:
     """Accumulate post-sink `L23` (`visit 47`) attention mass summed across heads and query tokens
-    onto each `(tok_lo, tok_hi)` span in `<= 16`-token query chunks (`0` `[H_q, T, T]` allocation, `D5`)."""
+    onto each `(tok_lo, tok_hi)` span using grouped `[H_kv, groups * q_c, d_h]` `bmm` (`0`
+    `repeat_interleave` copies), bounded `key_chunk_tokens` (`O(1)` memory), and online `fp64`
+    `logaddexp` (`0` `.item()` host syncs when `accum` is a GPU `torch.Tensor`)."""
     if not clause_spans or full_k is None:
         return
     q_len = int(q_in.shape[1])
     kv_total = int(full_k.shape[2])
     if q_len <= 0 or kv_total <= 0:
         return
+
+    active_spans: list[tuple[int, int, int]] = []
+    for idx, (tok_lo, tok_hi) in enumerate(clause_spans):
+        lo = max(0, min(int(tok_lo), kv_total))
+        hi = max(lo, min(int(tok_hi), kv_total))
+        if hi > lo:
+            active_spans.append((idx, lo, hi))
+    if not active_spans:
+        return
+
+    dev = q_in.device
     step_sz = max(1, int(query_chunk_tokens))
-    kv_pos = torch.arange(kv_total, device=q_in.device, dtype=pos_ids.dtype)
+    k_step = max(64, int(key_chunk_tokens))
+    h_kv = int(full_k.shape[1])
     groups = int(getattr(attn_mod, "num_key_value_groups", 1))
-    k_rep_f = (full_k.repeat_interleave(groups, dim=1) if groups > 1 else full_k).float().transpose(2, 3)
     scaling = float(attn_mod.scaling)
+    rpb = getattr(attn_mod, "relative_position_bias", None)
+    can_fast_rpb = (
+        rpb is not None
+        and hasattr(rpb, "linear")
+        and hasattr(rpb, "norm")
+        and hasattr(rpb, "proj")
+    )
 
     for q_lo in range(0, q_len, step_sz):
         q_hi = min(q_lo + step_sz, q_len)
+        q_c = q_hi - q_lo
         q_chunk = q_in[:, q_lo:q_hi, :]
         pos_chunk = pos_ids[:, q_lo:q_hi]
         q_states = attn_mod.q_proj(q_chunk, pos_chunk)  # [1, H_q, q_c, d_h]
-        rel_dist = pos_chunk[0][:, None] - kv_pos[None, :]
-        pos_bias = attn_mod.relative_position_bias(q_chunk, rel_dist, pos_chunk)
-        sinks = attn_mod.sink_proj(q_chunk).transpose(1, 2).unsqueeze(-1)
+        h_q = int(q_states.shape[1])
+        d_h = int(q_states.shape[3])
+        q_grouped = (q_states[0].float() * scaling).reshape(h_kv, groups * q_c, d_h)
 
-        scores = torch.matmul(q_states.float(), k_rep_f) * scaling
-        scores = scores + pos_bias.float()
-        scores = scores.masked_fill((rel_dist < 0)[None, None, :, :], float("-inf"))
+        lse_den = attn_mod.sink_proj(q_chunk).transpose(1, 2)[0].float().to(dtype=torch.float64)
+        span_log_num = torch.full(
+            (len(active_spans), h_q, q_c), float("-inf"), dtype=torch.float64, device=dev
+        )
 
-        probs = F.softmax(torch.cat([scores, sinks.float()], dim=-1), dim=-1)[0]  # [H_q, q_c, kv_total + 1]
-        for idx, (tok_lo, tok_hi) in enumerate(clause_spans):
-            lo = max(0, min(int(tok_lo), kv_total))
-            hi = max(lo, min(int(tok_hi), kv_total))
-            if hi > lo:
-                accum[idx] += float(probs[:, :, lo:hi].sum().item())
+        rel_table: torch.Tensor | None = None
+        rel_ext = 0
+        q_row: torch.Tensor | None = None
+        if can_fast_rpb:
+            rel_states = rpb.norm(rpb.linear(q_chunk).view(1, q_c, h_q, -1), pos_chunk)
+            rel_table = (rel_states @ rpb.proj).transpose(1, 2)[0].float()
+            rel_ext = int(rel_table.shape[-1])
+            q_row = torch.arange(q_c, device=dev)[:, None]
+
+        for k_lo in range(0, kv_total, k_step):
+            k_hi = min(k_lo + k_step, kv_total)
+            k_c = k_hi - k_lo
+            k_chunk_t = full_k[0, :, k_lo:k_hi, :].float().transpose(1, 2)  # [H_kv, d_h, k_c]
+            scores = torch.bmm(q_grouped, k_chunk_t).reshape(h_q, q_c, k_c)
+            kv_pos_chunk = torch.arange(k_lo, k_hi, device=dev, dtype=pos_ids.dtype)
+            rel_dist = pos_chunk[0][:, None] - kv_pos_chunk[None, :]
+            if rel_table is not None and q_row is not None and rel_ext > 0:
+                in_range = (rel_dist >= 0) & (rel_dist < rel_ext)
+                pos_bias = (
+                    rel_table[:, q_row, rel_dist.clamp(0, rel_ext - 1)]
+                    * in_range.unsqueeze(0).float()
+                )
+            else:
+                pos_bias = attn_mod.relative_position_bias(q_chunk, rel_dist, pos_chunk)[0].float()
+            scores = (scores + pos_bias).masked_fill((rel_dist < 0)[None, :, :], float("-inf"))
+            scores_f64 = scores.to(dtype=torch.float64)
+            lse_den = torch.logaddexp(lse_den, torch.logsumexp(scores_f64, dim=-1))
+
+            for s_i, (_, lo, hi) in enumerate(active_spans):
+                ov_lo = max(lo, k_lo) - k_lo
+                ov_hi = min(hi, k_hi) - k_lo
+                if ov_hi > ov_lo:
+                    span_log_num[s_i] = torch.logaddexp(
+                        span_log_num[s_i],
+                        torch.logsumexp(scores_f64[:, :, ov_lo:ov_hi], dim=-1),
+                    )
+
+        masses = torch.where(
+            torch.isfinite(span_log_num),
+            torch.exp(span_log_num - lse_den.unsqueeze(0)),
+            0.0,
+        ).sum(dim=(1, 2))
+        if isinstance(accum, torch.Tensor):
+            for s_i, (orig_idx, _, _) in enumerate(active_spans):
+                accum[orig_idx : orig_idx + 1].add_(masses[s_i : s_i + 1])
+        else:
+            masses_cpu = masses.to(device="cpu").tolist()
+            for s_i, (orig_idx, _, _) in enumerate(active_spans):
+                accum[orig_idx] += float(masses_cpu[s_i])
 
 
 def _stat_file_sig(path: Path) -> tuple[int, int] | None:
@@ -246,17 +314,18 @@ def _load_states_buffer_from_disk(out_path: Path, fallback_sv: torch.Tensor) -> 
 
 
 def flush_turn_anchor_states_safetensors(out_path: Path | str | None = None) -> None:
-    """Flush one or all buffered `states.safetensors` slabs atomically to disk."""
+    """Flush one or all buffered `states.safetensors` slabs atomically to disk and evict flushed slabs."""
     with _STATES_SAFETENSORS_LOCK:
         if out_path is not None:
             key = Path(out_path).resolve()
-            buf = _STATES_SAFETENSORS_CACHE.get(key)
+            buf = _STATES_SAFETENSORS_CACHE.pop(key, None)
             if buf is not None and buf.dirty:
                 _write_states_buffer_to_disk(key, buf)
             return
         for key, buf in list(_STATES_SAFETENSORS_CACHE.items()):
             if buf.dirty:
                 _write_states_buffer_to_disk(key, buf)
+        _STATES_SAFETENSORS_CACHE.clear()
 
 
 def clear_turn_anchor_states_cache(*, flush_dirty: bool = True) -> None:
@@ -563,6 +632,36 @@ def _build_option_c_span_records(
     return spans
 
 
+def _sample_branch_from_logits(
+    eng: Any,
+    branches: list[Any],
+    logits_1d: torch.Tensor,
+    *,
+    temperature: float,
+    min_p: float | None,
+    generator: Any,
+) -> Any:
+    if len(branches) == 1:
+        return branches[0]
+    r_logits = logits_1d.detach().float().clone()
+    masked_op = r_logits.clone().fill_(float("-inf"))
+    for b in branches:
+        if 0 <= b.token_id < int(r_logits.shape[-1]):
+            masked_op[b.token_id] = r_logits[b.token_id]
+    picked_tok_id = eng._sample_from_logits(
+        masked_op, temperature=temperature, min_p=min_p, generator=generator
+    )
+    return next(b for b in branches if b.token_id == picked_tok_id)
+
+
+def _opt_tensor_equal(a: torch.Tensor | None, b: torch.Tensor | None) -> bool:
+    if a is None and b is None:
+        return True
+    if a is None or b is None:
+        return False
+    return bool(a.shape == b.shape and torch.equal(a, b))
+
+
 @dataclass(slots=True)
 class BatchStepCursor:
     """Single `q_len = 1` decode step demand for one active slot inside `ContinuousStepBatcher`."""
@@ -578,7 +677,7 @@ class BatchStepCursor:
     deflator: GpuVisit41DeflationStepper | Visit41DeflationStepper | None = None
     observe_passive_v41: bool = False
     clause_token_spans: list[tuple[int, int]] | None = None
-    clause_mass_acc: list[float] | None = None
+    clause_mass_acc: list[float] | torch.Tensor | None = None
     anchor_site_steps: list[int] | None = None
 
 
@@ -620,16 +719,6 @@ class ContinuousStepBatcher:
         loop_end = loop_start + topo.loop_layers
         tm = self.engine.text_model
 
-        for smap in sb._by_bank.values():
-            for sc in smap.values():
-                if sc.router_weights is not None or sc.slot_calib_mask is not None:
-                    # Mixed per-slot router or calibration masks delegate cleanly to `apply_visit_step`.
-                    if sc.router_weights is not None:
-                        return False
-                    vals = set(float(v) for v in sc.slot_calib_mask.tolist())
-                    if len(vals) > 1:
-                        return False
-
         for layer_idx in range(topo.total_physical_layers):
             is_loop = loop_start <= layer_idx < loop_end
             passes = list(range(topo.loop_passes)) if is_loop else [0]
@@ -650,6 +739,10 @@ class ContinuousStepBatcher:
                     torch.equal(sc.w_gate, first_sc.w_gate)
                     and torch.equal(sc.w_up, first_sc.w_up)
                     and torch.equal(sc.w_down, first_sc.w_down)
+                    and _opt_tensor_equal(sc.router_weights, first_sc.router_weights)
+                    and _opt_tensor_equal(sc.router_biases, first_sc.router_biases)
+                    and _opt_tensor_equal(sc.router_slot_mask, first_sc.router_slot_mask)
+                    and _opt_tensor_equal(sc.slot_calib_mask, first_sc.slot_calib_mask)
                     for sc in matched_sc[1:]
                 )
                 eff_span = int(first_sc.w_gate.shape[0]) if same_w else span_sum
@@ -661,7 +754,7 @@ class ContinuousStepBatcher:
                     layer_idx,
                     d_model=self.engine.d_model,
                     max_slots=max_span,
-                    base_mlp=None,
+                    base_mlp=getattr(lyr, "mlp", None),
                     post_mlp_conv=getattr(lyr, "post_mlp_convolution", None),
                     device=self.engine.device,
                     use_compile=self.engine.decode_kernels.use_compile,
@@ -707,7 +800,7 @@ class ContinuousStepBatcher:
 
             if wrapper is not None:
                 swapped = wrapper.swap_bank(b_key)
-                if swapped == BASE_BANK:
+                if swapped == BASE_BANK or not wrapper.is_pass_active(coord.visit):
                     patched = sub_post
                 else:
                     delta = wrapper.forward_sidecar_delta(sub_z, pass_idx=coord.visit)
@@ -774,8 +867,8 @@ class ContinuousStepBatcher:
             if cur.anchor_site_steps:
                 n_anc = len(cur.anchor_site_steps)
                 anchor_step_pos_per_slot.append({int(s): i for i, s in enumerate(cur.anchor_site_steps)})
-                anchor_z_per_slot.append(torch.empty((n_anc, eng.d_model), dtype=torch.bfloat16, device="cpu"))
-                anchor_h_per_slot.append(torch.empty((n_anc, eng.d_model), dtype=torch.bfloat16, device="cpu"))
+                anchor_z_per_slot.append(torch.empty((n_anc, eng.d_model), dtype=torch.bfloat16, device=dev))
+                anchor_h_per_slot.append(torch.empty((n_anc, eng.d_model), dtype=torch.bfloat16, device=dev))
             else:
                 anchor_step_pos_per_slot.append(None)
                 anchor_z_per_slot.append(None)
@@ -889,8 +982,8 @@ class ContinuousStepBatcher:
                     z_buf = anchor_z_per_slot[b_i]
                     h_buf = anchor_h_per_slot[b_i]
                     assert z_buf is not None and h_buf is not None
-                    z_buf[anc_pos].copy_(z_pre[b_i, 0].detach().to(device="cpu", dtype=torch.bfloat16))
-                    h_buf[anc_pos].copy_(h_out[b_i, 0].detach().to(device="cpu", dtype=torch.bfloat16))
+                    z_buf[anc_pos].copy_(z_pre[b_i, 0].detach().to(dtype=torch.bfloat16))
+                    h_buf[anc_pos].copy_(h_out[b_i, 0].detach().to(dtype=torch.bfloat16))
 
             return v_res
 
@@ -945,6 +1038,7 @@ class ContinuousStepBatcher:
             TOK_MESSAGE_MODEL,
             TOK_MODEL_END_SAMPLING,
             _parse_site_coord_item,
+            strip_completed_thinking_spans,
         )
 
         eng = self.engine
@@ -953,7 +1047,8 @@ class ContinuousStepBatcher:
         slot = eng._kv_slots[slot_id]
         eng._ensure_slot_resident(slot)
         if slot.cache is None:
-            slot.cache = create_inkling_loop_cache(eng.text_config)
+            slot.cache = create_inkling_loop_cache(eng.text_config, device=eng.device)
+        seq_len_before = int(slot.cache.get_seq_length())
         slot.active_ll_matcher = None
         slot.active_grammar_span_key = None
 
@@ -1021,7 +1116,11 @@ class ContinuousStepBatcher:
         captured_sites_final: dict[str, dict[str, list[float]]] = {}
 
         clause_spans = parse_clause_token_spans(req.get("clause_token_spans"))
-        clause_mass_acc: list[float] | None = [0.0] * len(clause_spans) if clause_spans else None
+        clause_mass_acc: torch.Tensor | None = (
+            torch.zeros((len(clause_spans),), dtype=torch.float64, device=eng.device)
+            if clause_spans
+            else None
+        )
 
         raw_anchor_kinds = req.get("capture_anchor_kinds") or []
         parsed_anchor_kinds = [normalize_anchor_kind(k) for k in raw_anchor_kinds]
@@ -1132,11 +1231,12 @@ class ContinuousStepBatcher:
                 return step_res.captured_sites, anc_pair
 
             eng._record_forwarded_tokens(slot, bank_key, chunk_ids)
-            anc_holder: dict[str, torch.Tensor] = {}
+            anc_holder: dict[str, Any] = {"_keep_on_device": True}
             cs_out, _ = eng._forward_tokens(
                 bank_key,
                 chunk_ids,
                 slot=slot,
+                slot_id=slot_id,
                 capture_sites=cap_sites,
                 capture_residual=cap_res,
                 active_thinking=active_think_last,
@@ -1211,14 +1311,16 @@ class ContinuousStepBatcher:
                 captured_anchors_by_kind["cot_mid_realization"] = orient_anchor_snapshots[
                     len(orient_anchor_snapshots) // 2
                 ]
+            orient_anchor_snapshots.clear()
 
             think_pieces.append(think_utf8.push_token_bytes(b"", final=True))
             orient_thinking_md = "".join(think_pieces)
-            thinking_truncated = (not saw_end_orient) and (max_orient_tokens > 0)
+            orient_truncated = (not saw_end_orient) and (max_orient_tokens > 0)
+            thinking_truncated = orient_truncated
 
             # Beat 2 (Lookahead Opcode Latch): checkpoint tip, forward `[200010, 200001]`, sample legal `ExoChannel`
             tip_ckpt = capture_tip_crop_checkpoint(slot, max_crop_tokens=2, topology=eng.topology)
-            pre_lookahead_clause_mass = list(clause_mass_acc) if clause_mass_acc is not None else None
+            pre_lookahead_clause_mass = clause_mass_acc.clone() if clause_mass_acc is not None else None
             post_think = [TOK_END_MESSAGE, TOK_MESSAGE_MODEL]
             cs_orient, anc_handoff = yield from _forward_chunk_on_slot(
                 resolved_orient_bank,
@@ -1232,6 +1334,7 @@ class ContinuousStepBatcher:
             if anc_handoff is not None:
                 captured_anchors_by_kind["cot_end_handoff"] = anc_handoff
         else:
+            orient_truncated = False
             tip_ckpt = None
             pre_lookahead_clause_mass = None
             open_turn = [TOK_MESSAGE_MODEL]
@@ -1250,32 +1353,31 @@ class ContinuousStepBatcher:
                 captured_anchors_by_kind["turn_open_think"] = anc_open
                 captured_anchors_by_kind["cot_end_handoff"] = anc_open
 
-        if len(branches) == 1:
-            chosen_branch = branches[0]
-        else:
-            r_logits = slot.last_logits.detach().float().clone()
-            masked_op = r_logits.clone().fill_(float("-inf"))
-            for b in branches:
-                if 0 <= b.token_id < int(r_logits.shape[-1]):
-                    masked_op[b.token_id] = r_logits[b.token_id]
-            picked_tok_id = eng._sample_from_logits(
-                masked_op, temperature=temperature, min_p=min_p, generator=generator
-            )
-            chosen_branch = next(b for b in branches if b.token_id == picked_tok_id)
+        tentative_branch = _sample_branch_from_logits(
+            eng,
+            branches,
+            slot.last_logits,
+            temperature=temperature,
+            min_p=min_p,
+            generator=generator,
+        )
+        chosen_branch = tentative_branch
+        executed_plan_gear = None
 
-        # Beat 3 (Conditional Intra-CoT Gear-Shift):
-        gear = chosen_branch.plan_gear_shift
-        if gear is not None and open_thinking_envelope and tip_ckpt is not None:
+        # Beat 3 (Conditional Intra-CoT Gear-Shift + Post-Plan Opcode Re-Sample):
+        tentative_gear = tentative_branch.plan_gear_shift
+        if tentative_gear is not None and open_thinking_envelope and tip_ckpt is not None:
+            executed_plan_gear = tentative_gear
             crop_tip_exact(slot, 2, tip_ckpt, topology=eng.topology)
             if clause_mass_acc is not None and pre_lookahead_clause_mass is not None:
-                clause_mass_acc[:] = pre_lookahead_clause_mass
-            resolved_plan_bank = eng.sidecar_bank.resolve_bank_key(gear.plan_bank)
-            if gear.arm_visit41_deflator and deflator is not None:
+                clause_mass_acc.copy_(pre_lookahead_clause_mass)
+            resolved_plan_bank = eng.sidecar_bank.resolve_bank_key(executed_plan_gear.plan_bank)
+            if executed_plan_gear.arm_visit41_deflator and deflator is not None:
                 deflator.arm(reset_window_budget=(raw_deflator_spec is None))
             elif raw_deflator_spec is None and deflator is not None:
                 deflator.disarm_explicit()
 
-            plan_hdr_token_ids = eng.plain_codec.encode_plain(gear.section_header_markdown)
+            plan_hdr_token_ids = eng.plain_codec.encode_plain(executed_plan_gear.section_header_markdown)
             if plan_hdr_token_ids:
                 _, anc_plan_hdr = yield from _forward_chunk_on_slot(
                     resolved_plan_bank,
@@ -1287,10 +1389,8 @@ class ContinuousStepBatcher:
 
             plan_utf8 = IncrementalUtf8Decoder()
             plan_pieces: list[str] = []
-            saw_end_plan = gear.max_plan_tokens == 0
-            if gear.max_plan_tokens > 0:
-                thinking_truncated = False
-            for _ in range(gear.max_plan_tokens):
+            saw_end_plan = executed_plan_gear.max_plan_tokens == 0
+            for _ in range(executed_plan_gear.max_plan_tokens):
                 p_logits = slot.last_logits.detach().float().clone()
                 eng.bitmask_buffer.apply_plain_and_stop_seal_inplace(
                     p_logits,
@@ -1318,10 +1418,10 @@ class ContinuousStepBatcher:
 
             plan_pieces.append(plan_utf8.push_token_bytes(b"", final=True))
             plan_body_text = "".join(plan_pieces)
-            if not saw_end_plan and gear.max_plan_tokens > 0:
-                thinking_truncated = True
+            plan_truncated = (not saw_end_plan) and (executed_plan_gear.max_plan_tokens > 0)
+            thinking_truncated = orient_truncated or plan_truncated
             if plan_hdr_token_ids or plan_body_token_ids:
-                plan_section_md = gear.section_header_markdown + plan_body_text
+                plan_section_md = executed_plan_gear.section_header_markdown + plan_body_text
 
             post_plan_think = [TOK_END_MESSAGE, TOK_MESSAGE_MODEL]
             cs_re_orient, anc_re_handoff = yield from _forward_chunk_on_slot(
@@ -1335,6 +1435,15 @@ class ContinuousStepBatcher:
                 captured_sites_final.update(cs_re_orient)
             if anc_re_handoff is not None:
                 captured_anchors_by_kind["cot_end_handoff"] = anc_re_handoff
+
+            chosen_branch = _sample_branch_from_logits(
+                eng,
+                branches,
+                slot.last_logits,
+                temperature=temperature,
+                min_p=min_p,
+                generator=generator,
+            )
 
         # Forward single-token `ExoChannel` opcode (`ModeLabel`) under `OrientTrunk`:
         chosen_tok_id = chosen_branch.token_id
@@ -1397,8 +1506,15 @@ class ContinuousStepBatcher:
                 and hasattr(matcher, "compute_ff_tokens")
             ):
                 rem_budget = chosen_branch.max_payload_tokens - len(payload_token_ids)
-                ff_tids = [int(t) for t in matcher.compute_ff_tokens()[:rem_budget]]
-                if ff_tids and all(0 <= t < eng.natural_vocab_limit for t in ff_tids):
+                ff_raw = [
+                    int(t)
+                    for t in itertools.takewhile(
+                        lambda tok: 0 <= int(tok) < eng.natural_vocab_limit,
+                        matcher.compute_ff_tokens(),
+                    )
+                ]
+                if 0 < len(ff_raw) <= rem_budget:
+                    ff_tids = ff_raw
                     if not matcher.consume_tokens(ff_tids):
                         raise RuntimeError(
                             f"llguidance matcher rejected ff_tokens {ff_tids}: {matcher.get_error()}"
@@ -1437,10 +1553,12 @@ class ContinuousStepBatcher:
                     p_logits,
                     legal_stop_token_ids=(TOK_END_MESSAGE,),
                 )
-            if not bool(torch.isfinite(p_logits).any().item()):
-                raise RuntimeError("No legal payload tokens remain under payload_grammar")
             p_tid = eng._sample_from_logits(
-                p_logits, temperature=temperature, min_p=min_p, generator=generator
+                p_logits,
+                temperature=temperature,
+                min_p=min_p,
+                generator=generator,
+                empty_error="No legal payload tokens remain under payload_grammar",
             )
             if p_tid == TOK_END_MESSAGE:
                 closed_with_end_msg = True
@@ -1467,10 +1585,7 @@ class ContinuousStepBatcher:
 
         payload_pieces.append(payload_utf8.push_token_bytes(b"", final=True))
         raw_payload = "".join(payload_pieces)
-        if not closed_with_end_msg and matcher is not None and not matcher.is_accepting():
-            raise RuntimeError(
-                f"max_payload_tokens ({chosen_branch.max_payload_tokens}) exhausted before payload_grammar accepted"
-            )
+        payload_truncated = not closed_with_end_msg
 
         close_tokens = [TOK_END_MESSAGE, TOK_MODEL_END_SAMPLING]
         want_digest_anchor = need_anchors and AnchorKind.POST_PROBE_DIGEST.value in parsed_anchor_kinds
@@ -1598,7 +1713,7 @@ class ContinuousStepBatcher:
             resolved_payload_bank=resolved_payload_bank,
             orient_token_ids=orient_token_ids,
             orient_thinking_md=orient_thinking_md,
-            gear=gear,
+            gear=executed_plan_gear,
             plan_hdr_token_ids=plan_hdr_token_ids,
             plan_body_token_ids=plan_body_token_ids,
             plan_section_md=plan_section_md,
@@ -1613,15 +1728,32 @@ class ContinuousStepBatcher:
             tok_end_message=TOK_END_MESSAGE,
             tok_model_end_sampling=TOK_MODEL_END_SAMPLING,
         )
+        if open_thinking_envelope and strip_thinking and not thinking_truncated:
+            spans = strip_completed_thinking_spans(spans, resolved_orient_bank)
+
+        seq_len_after = int(slot.cache.get_seq_length())
+        span_tok_total = sum(len(sp["token_ids"]) for sp in spans)
+        if seq_len_after - seq_len_before != span_tok_total:
+            raise RuntimeError(
+                f"KV/span token conservation violated on slot {slot_id!r}: "
+                f"seq_len_after ({seq_len_after}) - seq_len_before ({seq_len_before}) != span_tokens ({span_tok_total})"
+            )
+        if len(slot.session_token_ids) != seq_len_after:
+            raise RuntimeError(
+                f"session_token_ids length ({len(slot.session_token_ids)}) != seq_len_after ({seq_len_after}) on slot {slot_id!r}"
+            )
 
         out: dict[str, Any] = {
             "channel": chosen_branch.channel,
             "orient_thinking_md": orient_thinking_md,
             "raw_payload": raw_payload,
             "thinking_truncated": thinking_truncated,
+            "payload_truncated": payload_truncated,
             "spans": spans,
-            "seq_len_after": int(slot.cache.get_seq_length()),
+            "seq_len_after": seq_len_after,
         }
+        if executed_plan_gear is not None and tentative_branch.channel != chosen_branch.channel:
+            out["pre_plan_channel"] = tentative_branch.channel
         if plan_section_md is not None:
             out["plan_section_md"] = plan_section_md
         if injected_hud is not None:
@@ -1629,7 +1761,7 @@ class ContinuousStepBatcher:
         if captured_sites_final:
             out["captured_sites"] = captured_sites_final
         if clause_mass_acc is not None:
-            out["l23_clause_attn_mass"] = [float(v) for v in clause_mass_acc]
+            out["l23_clause_attn_mass"] = [float(v) for v in clause_mass_acc.detach().to(device="cpu").tolist()]
         if v41_max_lag4_cos is not None:
             out["v41_whitened_max_lag4_cos"] = float(v41_max_lag4_cos)
         if visit41_anchor_id is not None:
@@ -1739,6 +1871,7 @@ class ContinuousStepBatcher:
             TOK_MESSAGE_MODEL,
             TOK_MODEL_END_SAMPLING,
             _parse_site_coord_item,
+            strip_completed_thinking_spans,
         )
 
         if not isinstance(req, dict):
@@ -2009,8 +2142,10 @@ class ContinuousStepBatcher:
             captured_sites_per_sib: list[dict[str, dict[str, list[float]]]] = [
                 {} for _ in range(k_siblings)
             ]
-            clause_mass_per_sib: list[list[float]] | None = (
-                [[0.0] * len(clause_spans) for _ in range(k_siblings)] if clause_spans else None
+            clause_mass_per_sib: list[torch.Tensor] | None = (
+                [torch.zeros((len(clause_spans),), dtype=torch.float64, device=dev) for _ in range(k_siblings)]
+                if clause_spans
+                else None
             )
             captured_anchors_per_sib: list[dict[str, tuple[torch.Tensor, torch.Tensor]]] = [
                 {} for _ in range(k_siblings)
@@ -2060,8 +2195,8 @@ class ContinuousStepBatcher:
                     n_anc = len(anchor_step_pos)
                     for local_i, want_a in enumerate(anchor_mask):
                         if want_a:
-                            anc_z_list[local_i] = torch.empty((n_anc, d_model), dtype=torch.bfloat16, device="cpu")
-                            anc_h_list[local_i] = torch.empty((n_anc, d_model), dtype=torch.bfloat16, device="cpu")
+                            anc_z_list[local_i] = torch.empty((n_anc, d_model), dtype=torch.bfloat16, device=dev)
+                            anc_h_list[local_i] = torch.empty((n_anc, d_model), dtype=torch.bfloat16, device=dev)
 
                 def _sidecar_hook(
                     v_step: int,
@@ -2099,9 +2234,11 @@ class ContinuousStepBatcher:
                             if h_cloned is not None:
                                 h_out = h_cloned
                                 v_res.hidden_states = h_out
-                        elif passive_steppers is not None:
+                        if passive_steppers is not None:
                             for local_i, stp in enumerate(passive_steppers):
-                                if stp is not None:
+                                if stp is not None and (
+                                    active_steppers is None or active_steppers[local_i] is None
+                                ):
                                     stp.observe_passive_turn_vector(h_out[local_i : local_i + 1])
 
                     if want_site_capture and v_step in site_target_map:
@@ -2118,8 +2255,8 @@ class ContinuousStepBatcher:
                             z_b = anc_z_list[local_i]
                             h_b = anc_h_list[local_i]
                             if z_b is not None and h_b is not None:
-                                z_b[anc_pos].copy_(z_pre[local_i, 0].detach().to(device="cpu", dtype=torch.bfloat16))
-                                h_b[anc_pos].copy_(h_out[local_i, 0].detach().to(device="cpu", dtype=torch.bfloat16))
+                                z_b[anc_pos].copy_(z_pre[local_i, 0].detach().to(dtype=torch.bfloat16))
+                                h_b[anc_pos].copy_(h_out[local_i, 0].detach().to(dtype=torch.bfloat16))
 
                     if (
                         v_step == total_steps - 1
@@ -2318,18 +2455,21 @@ class ContinuousStepBatcher:
                             if anc_mids[local_i] is not None:
                                 orient_mid_snaps_per_sib[sib_k].append(anc_mids[local_i])  # type: ignore[arg-type]
 
+                orient_truncated_per_sib: list[bool] = [False for _ in range(k_siblings)]
                 for k in range(k_siblings):
                     if want_mid_anchor and orient_mid_snaps_per_sib[k]:
                         snaps_k = orient_mid_snaps_per_sib[k]
                         captured_anchors_per_sib[k][AnchorKind.COT_MID_REALIZATION.value] = snaps_k[
                             len(snaps_k) // 2
                         ]
+                    orient_mid_snaps_per_sib[k].clear()
                     think_pieces[k].append(think_utf8s[k].push_token_bytes(b"", final=True))
                     orient_thinking_md[k] = "".join(think_pieces[k])
-                    thinking_truncated[k] = (not saw_end_orient[k]) and (max_orient_tokens > 0)
+                    orient_truncated_per_sib[k] = (not saw_end_orient[k]) and (max_orient_tokens > 0)
+                    thinking_truncated[k] = orient_truncated_per_sib[k]
 
-                pre_lookahead_clause_mass: list[list[float]] | None = (
-                    [list(clause_mass_per_sib[k]) for k in range(k_siblings)]
+                pre_lookahead_clause_mass: list[torch.Tensor] | None = (
+                    [clause_mass_per_sib[k].clone() for k in range(k_siblings)]
                     if clause_mass_per_sib is not None
                     else None
                 )
@@ -2353,6 +2493,7 @@ class ContinuousStepBatcher:
                     if anc_b2[k] is not None:
                         captured_anchors_per_sib[k][AnchorKind.COT_END_HANDOFF.value] = anc_b2[k]  # type: ignore[assignment]
             else:
+                orient_truncated_per_sib = [False for _ in range(k_siblings)]
                 pre_lookahead_clause_mass = None
                 for k in range(k_siblings):
                     stepper_k = GpuVisit41DeflationStepper(
@@ -2403,25 +2544,21 @@ class ContinuousStepBatcher:
                         )
 
             # ── Beat 2 Opcode Latch across `K` siblings ──────────────────────────────────────────────────
-            chosen_branches: list[Any] = []
-            for k in range(k_siblings):
-                if len(branches) == 1:
-                    chosen_branches.append(branches[0])
-                else:
-                    r_logits = cur_logits[k].clone()
-                    masked_op = r_logits.clone().fill_(float("-inf"))
-                    for b in branches:
-                        if 0 <= b.token_id < int(r_logits.shape[-1]):
-                            masked_op[b.token_id] = r_logits[b.token_id]
-                    picked_tid = eng._sample_from_logits(
-                        masked_op,
-                        temperature=temperature,
-                        min_p=min_p,
-                        generator=generators[k],
-                    )
-                    chosen_branches.append(next(b for b in branches if b.token_id == picked_tid))
+            tentative_branches: list[Any] = [
+                _sample_branch_from_logits(
+                    eng,
+                    branches,
+                    cur_logits[k],
+                    temperature=temperature,
+                    min_p=min_p,
+                    generator=generators[k],
+                )
+                for k in range(k_siblings)
+            ]
+            chosen_branches: list[Any] = list(tentative_branches)
+            executed_plan_gears: list[Any] = [None for _ in range(k_siblings)]
 
-            # ── Beat 3 Conditional Intra-CoT Gear-Shift (`crop_sibling_tip(k, 2)`) ───────────────────────
+            # ── Beat 3 Conditional Intra-CoT Gear-Shift (`crop_sibling_tip(k, 2)`) + Re-Sample ──────────
             plan_hdr_tokens_per_sib: list[list[int]] = [[] for _ in range(k_siblings)]
             plan_body_tokens_per_sib: list[list[int]] = [[] for _ in range(k_siblings)]
             plan_section_md_per_sib: list[str | None] = [None for _ in range(k_siblings)]
@@ -2430,19 +2567,23 @@ class ContinuousStepBatcher:
             gear_sibs = [
                 k
                 for k in range(k_siblings)
-                if open_thinking_envelope and chosen_branches[k].plan_gear_shift is not None
+                if open_thinking_envelope and tentative_branches[k].plan_gear_shift is not None
             ]
             if gear_sibs:
                 for k in gear_sibs:
                     radix_cache.crop_sibling_tip(k, 2)
                     if clause_mass_per_sib is not None and pre_lookahead_clause_mass is not None:
-                        clause_mass_per_sib[k][:] = pre_lookahead_clause_mass[k]
-                    gear_k = chosen_branches[k].plan_gear_shift
+                        clause_mass_per_sib[k].copy_(pre_lookahead_clause_mass[k])
+                    gear_k = tentative_branches[k].plan_gear_shift
                     assert gear_k is not None
+                    executed_plan_gears[k] = gear_k
                     resolved_plan_bank_per_sib[k] = eng.sidecar_bank.resolve_bank_key(gear_k.plan_bank)
                     plan_hdr_tokens_per_sib[k] = eng.plain_codec.encode_plain(gear_k.section_header_markdown)
-                    if gear_k.max_plan_tokens > 0:
-                        thinking_truncated[k] = False
+                    if gear_k.arm_visit41_deflator:
+                        steppers[k].max_tokens = max(steppers[k].max_tokens, gear_k.max_plan_tokens)
+                        steppers[k].arm(reset_window_budget=True)
+                    else:
+                        steppers[k].disarm_explicit()
 
                 max_hdr_steps = max((len(plan_hdr_tokens_per_sib[k]) for k in gear_sibs), default=0)
                 for h_pos in range(max_hdr_steps):
@@ -2474,10 +2615,10 @@ class ContinuousStepBatcher:
                 plan_utf8s = {k: IncrementalUtf8Decoder() for k in gear_sibs}
                 plan_pieces_map: dict[int, list[str]] = {k: [] for k in gear_sibs}
                 saw_end_plan = {
-                    k: (chosen_branches[k].plan_gear_shift.max_plan_tokens == 0) for k in gear_sibs
+                    k: (executed_plan_gears[k].max_plan_tokens == 0) for k in gear_sibs
                 }
                 max_gear_budget = max(
-                    (chosen_branches[k].plan_gear_shift.max_plan_tokens for k in gear_sibs),
+                    (executed_plan_gears[k].max_plan_tokens for k in gear_sibs),
                     default=0,
                 )
                 for _ in range(max_gear_budget):
@@ -2485,8 +2626,7 @@ class ContinuousStepBatcher:
                         k
                         for k in gear_sibs
                         if not saw_end_plan[k]
-                        and len(plan_body_tokens_per_sib[k])
-                        < chosen_branches[k].plan_gear_shift.max_plan_tokens
+                        and len(plan_body_tokens_per_sib[k]) < executed_plan_gears[k].max_plan_tokens
                     ]
                     if not act_plan:
                         break
@@ -2520,17 +2660,24 @@ class ContinuousStepBatcher:
                         fwd_p_sibs,
                         fwd_p_tids,
                         [resolved_plan_bank_per_sib[k] for k in fwd_p_sibs],
-                        passive_steppers=[steppers[k] for k in fwd_p_sibs],
+                        active_steppers=[
+                            steppers[k] if executed_plan_gears[k].arm_visit41_deflator else None
+                            for k in fwd_p_sibs
+                        ],
+                        passive_steppers=[
+                            None if executed_plan_gears[k].arm_visit41_deflator else steppers[k]
+                            for k in fwd_p_sibs
+                        ],
                         track_clause_mass=True,
                     )
 
                 for k in gear_sibs:
-                    gear_k = chosen_branches[k].plan_gear_shift
+                    gear_k = executed_plan_gears[k]
                     assert gear_k is not None
                     plan_pieces_map[k].append(plan_utf8s[k].push_token_bytes(b"", final=True))
                     plan_body_txt = "".join(plan_pieces_map[k])
-                    if not saw_end_plan[k] and gear_k.max_plan_tokens > 0:
-                        thinking_truncated[k] = True
+                    plan_trunc_k = (not saw_end_plan[k]) and (gear_k.max_plan_tokens > 0)
+                    thinking_truncated[k] = orient_truncated_per_sib[k] or plan_trunc_k
                     if plan_hdr_tokens_per_sib[k] or plan_body_tokens_per_sib[k]:
                         plan_section_md_per_sib[k] = gear_k.section_header_markdown + plan_body_txt
 
@@ -2555,6 +2702,14 @@ class ContinuousStepBatcher:
                         captured_anchors_per_sib[sib_k][AnchorKind.COT_END_HANDOFF.value] = (
                             anc_re_b3[local_i]  # type: ignore[assignment]
                         )
+                    chosen_branches[sib_k] = _sample_branch_from_logits(
+                        eng,
+                        branches,
+                        cur_logits[sib_k],
+                        temperature=temperature,
+                        min_p=min_p,
+                        generator=generators[sib_k],
+                    )
 
             # ── ModeLabel (`[K, 1, D]` Batched across all `K` siblings) ──────────────────────────────────
             _, anc_mode = _step_radix_1tok(
@@ -2657,8 +2812,15 @@ class ContinuousStepBatcher:
                         and hasattr(m_k, "compute_ff_tokens")
                     ):
                         rem_budget = max_p_toks - len(payload_tokens_per_sib[k])
-                        ff_tids = [int(t) for t in m_k.compute_ff_tokens()[:rem_budget]]
-                        if ff_tids and all(0 <= t < eng.natural_vocab_limit for t in ff_tids):
+                        ff_raw = [
+                            int(t)
+                            for t in itertools.takewhile(
+                                lambda tok: 0 <= int(tok) < eng.natural_vocab_limit,
+                                m_k.compute_ff_tokens(),
+                            )
+                        ]
+                        if 0 < len(ff_raw) <= rem_budget:
+                            ff_tids = ff_raw
                             if not m_k.consume_tokens(ff_tids):
                                 raise RuntimeError(
                                     f"llguidance matcher rejected ff_tokens {ff_tids}: {m_k.get_error()}"
@@ -2701,13 +2863,12 @@ class ContinuousStepBatcher:
                             p_logits,
                             legal_stop_token_ids=(TOK_END_MESSAGE,),
                         )
-                    if not bool(torch.isfinite(p_logits).any().item()):
-                        raise RuntimeError(f"No legal payload tokens remain under payload_grammar on sibling {k}")
                     p_tid = eng._sample_from_logits(
                         p_logits,
                         temperature=temperature,
                         min_p=min_p,
                         generator=generators[k],
+                        empty_error=f"No legal payload tokens remain under payload_grammar on sibling {k}",
                     )
                     if p_tid == TOK_END_MESSAGE:
                         closed_with_end_msg[k] = True
@@ -2743,17 +2904,11 @@ class ContinuousStepBatcher:
                         )
 
             raw_payloads: list[str] = []
+            payload_truncated_per_sib: list[bool] = []
             for k in range(k_siblings):
                 payload_pieces_per_sib[k].append(payload_utf8s[k].push_token_bytes(b"", final=True))
                 raw_payloads.append("".join(payload_pieces_per_sib[k]))
-                if (
-                    not closed_with_end_msg[k]
-                    and matchers[k] is not None
-                    and not matchers[k].is_accepting()
-                ):
-                    raise RuntimeError(
-                        f"max_payload_tokens ({chosen_branches[k].max_payload_tokens}) exhausted before payload_grammar accepted on sibling {k}"
-                    )
+                payload_truncated_per_sib.append(not closed_with_end_msg[k])
 
             # ── TurnComplete & Optional `strip_completed_thinking_from_kv` ───────────────────────────────
             strip_sibs = [
@@ -2918,7 +3073,6 @@ class ContinuousStepBatcher:
                             sib_states_blob_sha, _ = blob_store.commit_local_file(tmp_st_k)
                         visit41_anchor_id_k = int(base_aid_k + v41_off_k)
 
-                gear_k = chosen_branches[k].plan_gear_shift
                 spans_k = _build_option_c_span_records(
                     open_thinking_envelope=open_thinking_envelope,
                     resolved_role_bank=resolved_role_bank,
@@ -2927,7 +3081,7 @@ class ContinuousStepBatcher:
                     resolved_payload_bank=resolved_payload_banks[k],
                     orient_token_ids=orient_token_ids[k],
                     orient_thinking_md=orient_thinking_md[k],
-                    gear=gear_k,
+                    gear=executed_plan_gears[k],
                     plan_hdr_token_ids=plan_hdr_tokens_per_sib[k],
                     plan_body_token_ids=plan_body_tokens_per_sib[k],
                     plan_section_md=plan_section_md_per_sib[k],
@@ -2942,15 +3096,31 @@ class ContinuousStepBatcher:
                     tok_end_message=TOK_END_MESSAGE,
                     tok_model_end_sampling=TOK_MODEL_END_SAMPLING,
                 )
+                if k in strip_sibs:
+                    spans_k = strip_completed_thinking_spans(spans_k, resolved_orient_bank)
+
+                seq_len_after_k = int(shared_prefix_seq_len + radix_cache.sibling_delta_len(k))
+                span_tok_total_k = sum(len(sp["token_ids"]) for sp in spans_k)
+                if seq_len_after_k - shared_prefix_seq_len != span_tok_total_k:
+                    raise RuntimeError(
+                        f"KV/span token conservation violated on deflated sibling {k}: "
+                        f"seq_len_after ({seq_len_after_k}) - shared_prefix ({shared_prefix_seq_len}) != span_tokens ({span_tok_total_k})"
+                    )
 
                 sib_dict: dict[str, Any] = {
                     "channel": chosen_branches[k].channel,
                     "orient_thinking_md": orient_thinking_md[k],
                     "raw_payload": raw_payloads[k],
                     "thinking_truncated": thinking_truncated[k],
+                    "payload_truncated": payload_truncated_per_sib[k],
                     "spans": spans_k,
-                    "seq_len_after": int(shared_prefix_seq_len + radix_cache.sibling_delta_len(k)),
+                    "seq_len_after": seq_len_after_k,
                 }
+                if (
+                    executed_plan_gears[k] is not None
+                    and tentative_branches[k].channel != chosen_branches[k].channel
+                ):
+                    sib_dict["pre_plan_channel"] = tentative_branches[k].channel
                 if plan_section_md_per_sib[k] is not None:
                     sib_dict["plan_section_md"] = plan_section_md_per_sib[k]
                 if injected_hud_per_sib[k] is not None:
@@ -2958,7 +3128,9 @@ class ContinuousStepBatcher:
                 if captured_sites_per_sib[k]:
                     sib_dict["captured_sites"] = captured_sites_per_sib[k]
                 if clause_mass_per_sib is not None:
-                    sib_dict["l23_clause_attn_mass"] = [float(v) for v in clause_mass_per_sib[k]]
+                    sib_dict["l23_clause_attn_mass"] = [
+                        float(v) for v in clause_mass_per_sib[k].detach().to(device="cpu").tolist()
+                    ]
                 if summary_k.v41_whitened_max_lag4_cos is not None:
                     sib_dict["v41_whitened_max_lag4_cos"] = float(summary_k.v41_whitened_max_lag4_cos)
                 if visit41_anchor_id_k is not None:

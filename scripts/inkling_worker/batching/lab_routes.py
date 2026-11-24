@@ -16,14 +16,62 @@ from fastapi.responses import JSONResponse
 from ..sidecar_banks import VisitStepSidecarBank
 from .blob_store import BlobNotFoundError
 
+MAX_LAB_HTTP_BODY_BYTES: int = 16 * 1024 * 1024
 
-def _json_error(status: HTTPStatus | int, message: str) -> JSONResponse:
-    return JSONResponse({"status": "error", "message": message}, status_code=int(status))
+
+def _json_error(
+    status: HTTPStatus | int,
+    message: str,
+    *,
+    headers: dict[str, str] | None = None,
+) -> JSONResponse:
+    return JSONResponse(
+        {"status": "error", "message": message},
+        status_code=int(status),
+        headers=headers,
+    )
 
 
 async def _parse_json_object(request: Request) -> tuple[dict[str, Any] | None, JSONResponse | None]:
+    raw_cl = request.headers.get("content-length")
+    if raw_cl is not None:
+        try:
+            cl_val = int(raw_cl)
+        except ValueError:
+            return None, _json_error(
+                HTTPStatus.BAD_REQUEST,
+                "Invalid Content-Length",
+                headers={"Connection": "close"},
+            )
+        if cl_val < 0:
+            return None, _json_error(
+                HTTPStatus.BAD_REQUEST,
+                "Negative Content-Length",
+                headers={"Connection": "close"},
+            )
+        if cl_val > MAX_LAB_HTTP_BODY_BYTES:
+            return None, _json_error(
+                HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                f"Request body ({cl_val} bytes) exceeds 16 MiB limit ({MAX_LAB_HTTP_BODY_BYTES} bytes)",
+                headers={"Connection": "close"},
+            )
+
+    chunks: list[bytes] = []
+    read_total = 0
+    async for chunk in request.stream():
+        if not chunk:
+            continue
+        read_total += len(chunk)
+        if read_total > MAX_LAB_HTTP_BODY_BYTES:
+            return None, _json_error(
+                HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                f"Request body ({read_total} bytes) exceeds 16 MiB limit ({MAX_LAB_HTTP_BODY_BYTES} bytes)",
+                headers={"Connection": "close"},
+            )
+        chunks.append(bytes(chunk))
+    raw = b"".join(chunks)
+
     try:
-        raw = await request.body()
         parsed = json.loads(raw.decode("utf-8")) if raw else {}
     except Exception as exc:  # noqa: BLE001
         return None, _json_error(HTTPStatus.BAD_REQUEST, f"Invalid JSON request body: {exc}")

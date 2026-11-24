@@ -1,0 +1,626 @@
+#!/usr/bin/env python3
+"""Option-C 4-beat ISA, non-fatal `payload_truncated` `2x2x2` conservation, Beat-3 post-plan opcode
+re-sample (`pre_plan_channel`), `TurnBoundarySnapshotStore` (`pin_memory=False`, `4`/`2` caps, evicted
+replay fallback), causal-SWA `splice_kv_slot`, cross-role `clone_kv_slot`, and job-scoped `page_inactive_slots`."""
+from __future__ import annotations
+
+from pathlib import Path
+import sys
+from unittest import mock
+import unittest
+
+from hypothesis import Phase, given, settings
+from hypothesis import strategies as st
+import torch
+
+SCRIPTS_DIR = Path(__file__).resolve().parents[2]
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from inkling_worker.engine import (  # noqa: E402
+    EXO_CHANNEL_TOKEN_IDS,
+    EXO_CHANNEL_TOKEN_STRINGS,
+    TOK_CONTENT_TEXT,
+    TOK_CONTENT_THINKING,
+    TOK_END_MESSAGE,
+    TOK_IMAGE_PLACEHOLDER,
+    TOK_MESSAGE_CHILD,
+    TOK_MESSAGE_MODEL,
+    TOK_MESSAGE_PARENT,
+    TOK_MESSAGE_SYSTEM,
+    TOK_MESSAGE_TOOL,
+    TOK_MESSAGE_USER,
+    TOK_MODEL_END_SAMPLING,
+    LiveInkling2LoopEngine,
+    handle_inkling_worker_request,
+    strip_completed_thinking_spans,
+    tokenize_tml_v0_wire_text,
+)
+from inkling_worker.kv_snapshots import (  # noqa: E402
+    INKLING_COLLAR_TOKENS,
+    capture_tip_crop_checkpoint,
+    crop_tip_exact,
+)
+from inkling_worker.self_test import build_miniature_inkling_components  # noqa: E402
+from tests.inkling.fixtures import (  # noqa: E402
+    assert_all_snapshot_tensors_on_cpu,
+    assert_cache_ring_and_conv_bounds,
+    fresh_mini_engine,
+    kl_from_logits,
+    max_cache_and_conv_diff,
+    verify_option_c_pen_schedule,
+)
+from worker_common.banks import EXO_13_CHANNELS, canonical_manifest_bank  # noqa: E402
+from worker_common.grammar import GrammarCache  # noqa: E402
+
+
+class InklingOptionCSnapshotsAndSlotsTests(unittest.TestCase):
+    def test_isa_sampler_single_sync_empty_guard_crop_tip_and_ff_endoftext_strip(self) -> None:
+        self.assertEqual(len(EXO_CHANNEL_TOKEN_STRINGS), 13)
+        self.assertEqual(set(EXO_13_CHANNELS), set(EXO_CHANNEL_TOKEN_IDS.keys()))
+        self.assertEqual(TOK_MESSAGE_CHILD, 200_042)
+        self.assertEqual(TOK_MESSAGE_PARENT, 200_044)
+        self.assertEqual(TOK_IMAGE_PLACEHOLDER, 200_054)
+        self.assertNotIn("broadcast_peer", EXO_CHANNEL_TOKEN_IDS)
+        with self.assertRaises(ValueError):
+            canonical_manifest_bank("ExoPayload:broadcast_peer")
+
+        _, _, engine = fresh_mini_engine()
+        wire = "<|message_parent|><|content_text|>Task<|end_message|><|message_child|><|content_text|>Ok <|message_peer|><|end_message|>"
+        tids = tokenize_tml_v0_wire_text(wire, engine.plain_codec)
+        self.assertEqual(tids[0], TOK_MESSAGE_PARENT)
+        self.assertIn(TOK_MESSAGE_CHILD, tids)
+        self.assertNotIn(TOK_IMAGE_PLACEHOLDER, tids)
+
+        logits = torch.full((200_058,), -20.0, dtype=torch.float32)
+        logits[50], logits[51], logits[52] = 5.0, 4.35, 0.2
+        g1 = torch.Generator(device="cpu").manual_seed(12345)
+        g2 = torch.Generator(device="cpu").manual_seed(12345)
+        seq1 = [engine._sample_from_logits(logits, temperature=1.0, min_p=0.02, generator=g1) for _ in range(32)]
+        seq2 = [engine._sample_from_logits(logits, temperature=1.0, min_p=0.02, generator=g2) for _ in range(32)]
+        self.assertEqual(seq1, seq2)
+        self.assertEqual(set(seq1), {50, 51})
+        self.assertEqual(engine._sample_from_logits(logits, temperature=0.0, min_p=0.02, generator=g1), 50)
+
+        # Single-sync `empty_error` guard must safely reject all-`-inf` logits at both T=0.0 and T=1.0:
+        all_neg_inf = torch.full((200_058,), float("-inf"), dtype=torch.float32)
+        for temp in (0.0, 1.0):
+            with self.assertRaisesRegex(RuntimeError, "No legal payload"):
+                engine._sample_from_logits(
+                    all_neg_inf,
+                    temperature=temp,
+                    min_p=0.02,
+                    empty_error="No legal payload tokens remain under payload_grammar",
+                )
+
+        # `crop_tip_exact(2)` across SWA=8 ring boundary (`14 -> 16 -> crop(2) -> 14`):
+        long_prefix = [TOK_MESSAGE_USER, TOK_CONTENT_TEXT, *[40 + i for i in range(11)], TOK_END_MESSAGE]
+        handle_inkling_worker_request(
+            engine, {"op": "prefill", "bank": "Base", "token_batches": [long_prefix], "reset_kv": True}
+        )
+        slot = engine._current_slot()
+        ckpt = capture_tip_crop_checkpoint(slot, max_crop_tokens=2, topology=engine.topology)
+        handle_inkling_worker_request(
+            engine, {"op": "prefill", "bank": "OrientTrunk", "token_batches": [[TOK_END_MESSAGE, TOK_MESSAGE_MODEL]]}
+        )
+        crop_tip_exact(slot, 2, ckpt, topology=engine.topology)
+        handle_inkling_worker_request(
+            engine, {"op": "prefill", "kv_slot": "ref_uncropped", "bank": "Base", "token_batches": [long_prefix], "reset_kv": True}
+        )
+        handle_inkling_worker_request(engine, {"op": "consume_token", "kv_slot": "default", "bank": "Base", "token_id": 77})
+        handle_inkling_worker_request(engine, {"op": "consume_token", "kv_slot": "ref_uncropped", "bank": "Base", "token_id": 77})
+        self.assertEqual(kl_from_logits(engine._kv_slots["ref_uncropped"].last_logits, slot.last_logits), 0.0)
+
+        # Alpha #3: `matcher.compute_ff_tokens()` appending `<|endoftext|>` (`>= natural_vocab_limit`) tail
+        # must strip `<|endoftext|>` and still fast-forward the forced prefix tokens in one chunk:
+        real_matcher = engine.grammar_cache.acquire_matcher({"kind": "lark_grammar", "spec": r'start: "{\"ok\":1}"'})
+        assert real_matcher is not None
+        real_ff = [int(t) for t in real_matcher.compute_ff_tokens() if int(t) < engine.natural_vocab_limit]
+        self.assertGreater(len(real_ff), 1)
+        wrapped_matcher = mock.MagicMock(wraps=real_matcher)
+        ff_calls = 0
+
+        def _ff_with_eot() -> list[int]:
+            nonlocal ff_calls
+            ff_calls += 1
+            return [*real_ff, 200_000] if ff_calls == 1 else []
+
+        wrapped_matcher.compute_ff_tokens = _ff_with_eot
+        with mock.patch.object(GrammarCache, "acquire_matcher", return_value=wrapped_matcher):
+            ff_resp = handle_inkling_worker_request(
+                engine,
+                {
+                    "op": "generate_span",
+                    "open_thinking_envelope": False,
+                    "sampling": {"temperature": 0.0, "seed": 3},
+                    "branches": [
+                        {
+                            "channel": "rg",
+                            "payload_bank": "Base",
+                            "payload_grammar": {"kind": "lark_grammar", "spec": r'start: "{\"ok\":1}"'},
+                            "max_payload_tokens": 24,
+                        }
+                    ],
+                },
+            )
+        self.assertEqual(ff_resp["raw_payload"], '{"ok":1}')
+        self.assertFalse(ff_resp["payload_truncated"])
+        wrapped_matcher.consume_tokens.assert_called_once_with(real_ff)
+
+    def test_root_cause_1_payload_truncated_2x2x2_conservation_and_alpha3_orient_truncation(self) -> None:
+        """Root Cause 1 + Alpha #3: Exhaustively verify all `2 x 2 x 2` combinations of
+        `(strip_completed_thinking_from_kv, thinking_truncated, payload_truncated)` under a strict `.lark`
+        grammar, proving `0` `RuntimeError` on payload truncation, exact KV/span token conservation,
+        and preservation of Beat-1 `thinking_truncated` across Beat-3 completion."""
+        model, _, engine = fresh_mini_engine()
+        prompt_ids = [TOK_MESSAGE_USER, TOK_CONTENT_TEXT, 41, 42, 43, 44, TOK_END_MESSAGE]
+        long_lark = r'start: "{\"alpha\":\"abcdefghij\",\"beta\":\"klmnopqrst\"}"'
+
+        orig_end_row = model.lm_head.weight[TOK_END_MESSAGE].detach().clone()
+        orig_tok_row = model.lm_head.weight[65].detach().clone()
+        try:
+            for strip_thinking in (False, True):
+                for force_think_trunc in (False, True):
+                    for force_pay_trunc in (False, True):
+                        with self.subTest(
+                            strip_thinking=strip_thinking,
+                            thinking_truncated=force_think_trunc,
+                            payload_truncated=force_pay_trunc,
+                        ):
+                            handle_inkling_worker_request(
+                                engine,
+                                {
+                                    "op": "prefill",
+                                    "kv_slot": "rc1_slot",
+                                    "bank": "Base",
+                                    "token_batches": [prompt_ids],
+                                    "reset_kv": True,
+                                },
+                            )
+                            seq_before = int(engine._kv_slots["rc1_slot"].cache.get_seq_length())
+                            with torch.no_grad():
+                                if force_think_trunc:
+                                    model.lm_head.weight[TOK_END_MESSAGE].fill_(-100.0)
+                                    model.lm_head.weight[65].fill_(50.0)
+                                else:
+                                    model.lm_head.weight[TOK_END_MESSAGE].fill_(50.0)
+                                    model.lm_head.weight[65].copy_(orig_tok_row)
+
+                            out = handle_inkling_worker_request(
+                                engine,
+                                {
+                                    "op": "generate_span",
+                                    "kv_slot": "rc1_slot",
+                                    "role_stance_bank": "Base",
+                                    "orient_bank": "OrientTrunk",
+                                    "open_thinking_envelope": True,
+                                    "max_orient_thinking_tokens": 3,
+                                    "strip_completed_thinking_from_kv": strip_thinking,
+                                    "sampling": {"temperature": 0.0, "seed": 11},
+                                    "branches": [
+                                        {
+                                            "channel": "rg",
+                                            "plan_gear_shift": None,
+                                            "payload_bank": "ExoPayload:rg",
+                                            "payload_grammar": {"kind": "lark_grammar", "spec": long_lark},
+                                            "max_payload_tokens": 2 if force_pay_trunc else 64,
+                                        }
+                                    ],
+                                },
+                            )
+                            self.assertEqual(out["status"], "generated_span")
+                            self.assertEqual(out["thinking_truncated"], force_think_trunc)
+                            self.assertEqual(out["payload_truncated"], force_pay_trunc)
+                            verify_option_c_pen_schedule(out["spans"])
+
+                            slot = engine._kv_slots["rc1_slot"]
+                            span_tok_sum = sum(len(sp["token_ids"]) for sp in out["spans"])
+                            self.assertEqual(out["seq_len_after"] - seq_before, span_tok_sum)
+                            self.assertEqual(len(slot.session_token_ids), out["seq_len_after"])
+                            if strip_thinking and not force_think_trunc:
+                                self.assertFalse(any(sp["phase"] == "ThinkingBody" for sp in out["spans"]))
+                            if force_pay_trunc:
+                                self.assertEqual(
+                                    out["spans"][-1]["token_ids"],
+                                    [TOK_END_MESSAGE, TOK_MODEL_END_SAMPLING],
+                                )
+
+            # Alpha #3: Beat-1 `orient_truncated=True` + Beat-3 `plan` completing early (`saw_end_plan=True`)
+            # must STILL report `thinking_truncated == True` (and therefore NOT strip truncated CoT)!
+            handle_inkling_worker_request(
+                engine,
+                {"op": "prefill", "kv_slot": "alpha3_slot", "bank": "Base", "token_batches": [prompt_ids], "reset_kv": True},
+            )
+            call_idx = 0
+            orig_sample = engine._sample_from_logits
+
+            def _scripted_sample(logits_1d: torch.Tensor, **kwargs: object) -> int:
+                nonlocal call_idx
+                call_idx += 1
+                # Calls 1..2: Beat-1 orient tokens != TOK_END_MESSAGE -> orient_truncated = True
+                if call_idx in (1, 2):
+                    return 65
+                # Call 3: Beat-3 plan token == TOK_END_MESSAGE -> saw_end_plan = True
+                if call_idx == 3:
+                    return TOK_END_MESSAGE
+                return orig_sample(logits_1d, **kwargs)
+
+            with torch.no_grad():
+                model.lm_head.weight[TOK_END_MESSAGE].copy_(orig_end_row)
+                model.lm_head.weight[65].copy_(orig_tok_row)
+            with mock.patch.object(engine, "_sample_from_logits", side_effect=_scripted_sample):
+                out_a3 = handle_inkling_worker_request(
+                    engine,
+                    {
+                        "op": "generate_span",
+                        "kv_slot": "alpha3_slot",
+                        "open_thinking_envelope": True,
+                        "max_orient_thinking_tokens": 2,
+                        "strip_completed_thinking_from_kv": True,
+                        "sampling": {"temperature": 0.0, "seed": 7},
+                        "branches": [
+                            {
+                                "channel": "fold",
+                                "plan_gear_shift": {
+                                    "plan_bank": "ExoPlan:fold",
+                                    "section_header_markdown": "\n## Fold Plan\n",
+                                    "max_plan_tokens": 4,
+                                    "arm_visit41_deflator": False,
+                                },
+                                "payload_bank": "ExoPayload:fold",
+                                "payload_grammar": {"kind": "lark_grammar", "spec": r'start: "{\"s\":1}"'},
+                                "max_payload_tokens": 24,
+                            }
+                        ],
+                    },
+                )
+            self.assertTrue(out_a3["thinking_truncated"])
+            self.assertTrue(any(sp["phase"] == "ThinkingBody" for sp in out_a3["spans"]))
+        finally:
+            with torch.no_grad():
+                model.lm_head.weight[TOK_END_MESSAGE].copy_(orig_end_row)
+                model.lm_head.weight[65].copy_(orig_tok_row)
+
+    def test_root_cause_2_post_plan_opcode_resample_pivot_and_pre_plan_channel(self) -> None:
+        """Root Cause 2: When Beat-2 tentatively picks `edit` (`plan_gear_shift != None`) and Beat-3
+        plan thoughts shift post-plan `slot.last_logits` to favor `read`, Beat-3 re-samples `chosen_branch = read`,
+        executes Beat-4 under `read`'s grammar/bank, emits `pre_plan_channel = 'edit'`, and preserves `< 1e-5` KV parity."""
+        alt = [0.35 if i % 2 == 0 else -0.35 for i in range(64)]
+        cart = {
+            "model_id": "thinkingmachines/Inkling-2-Mini",
+            "base_intermediate_size": 32,
+            "widened_slots": 4,
+            "banks": {
+                "ExoPlan:edit": {
+                    "17@2": [{"slot_lo": 32, "slot_hi": 33, "w_gate": [alt], "w_up": [[0.3] * 64], "w_down": [[0.15] for _ in range(64)]}]
+                },
+                "ExoPayload:read": {
+                    "17@2": [{"slot_lo": 33, "slot_hi": 34, "w_gate": [[-x for x in alt]], "w_up": [[0.3] * 64], "w_down": [[0.12] for _ in range(64)]}]
+                },
+            },
+        }
+        model, _, engine = fresh_mini_engine(cartridge_bundle=cart)
+        prompt_ids = [TOK_MESSAGE_USER, TOK_CONTENT_TEXT, 45, 46, 47, TOK_END_MESSAGE]
+        handle_inkling_worker_request(
+            engine, {"op": "prefill", "kv_slot": "pivot_slot", "bank": "Base", "token_batches": [prompt_ids], "reset_kv": True}
+        )
+
+        tok_edit = EXO_CHANNEL_TOKEN_IDS["edit"]
+        tok_read = EXO_CHANNEL_TOKEN_IDS["read"]
+        orig_sample = engine._sample_from_logits
+        branch_sample_count = 0
+
+        def _pivot_sample(logits_1d: torch.Tensor, **kwargs: object) -> int:
+            nonlocal branch_sample_count
+            if torch.isfinite(logits_1d[tok_edit]) and torch.isfinite(logits_1d[tok_read]) and not torch.isfinite(logits_1d[40]):
+                branch_sample_count += 1
+                # Beat 2 tentative opcode = edit; post-Beat-3 re-sampled opcode = read!
+                return tok_edit if branch_sample_count == 1 else tok_read
+            return orig_sample(logits_1d, **kwargs)
+
+        with mock.patch.object(engine, "_sample_from_logits", side_effect=_pivot_sample):
+            out = handle_inkling_worker_request(
+                engine,
+                {
+                    "op": "generate_span",
+                    "kv_slot": "pivot_slot",
+                    "role_stance_bank": "Base",
+                    "orient_bank": "OrientTrunk",
+                    "open_thinking_envelope": True,
+                    "max_orient_thinking_tokens": 2,
+                    "strip_completed_thinking_from_kv": False,
+                    "sampling": {"temperature": 0.0, "seed": 29},
+                    "branches": [
+                        {
+                            "channel": "edit",
+                            "plan_gear_shift": {
+                                "plan_bank": "ExoPlan:edit",
+                                "section_header_markdown": "\n\n## Edit Plan\n",
+                                "max_plan_tokens": 2,
+                                "arm_visit41_deflator": False,
+                            },
+                            "payload_bank": "ExoPayload:edit",
+                            "payload_grammar": {"kind": "lark_grammar", "spec": r'start: "{\"edit_target\":\"x.rs\"}"'},
+                            "max_payload_tokens": 24,
+                        },
+                        {
+                            "channel": "read",
+                            "plan_gear_shift": None,
+                            "payload_bank": "ExoPayload:read",
+                            "payload_grammar": {"kind": "lark_grammar", "spec": r'start: "{\"read_path\":\"lib.rs\"}"'},
+                            "max_payload_tokens": 24,
+                        },
+                    ],
+                },
+            )
+
+        self.assertEqual(branch_sample_count, 2)
+        self.assertEqual(out["channel"], "read")
+        self.assertEqual(out["pre_plan_channel"], "edit")
+        self.assertEqual(out["raw_payload"], '{"read_path":"lib.rs"}')
+        self.assertTrue(out["plan_section_md"].startswith("\n\n## Edit Plan\n"))
+        verify_option_c_pen_schedule(out["spans"])
+
+        mode_sp = next(sp for sp in out["spans"] if sp["phase"] == "ModeLabel")
+        self.assertEqual(mode_sp["token_ids"], [tok_read])
+        plan_hdr_sp = next(sp for sp in out["spans"] if sp["phase"] == "PostModePrefill")
+        self.assertEqual(plan_hdr_sp["consumer_bank"], "ExoPlan:edit")
+        pay_sp = next(sp for sp in out["spans"] if sp["phase"] == "PayloadBody")
+        self.assertEqual(pay_sp["consumer_bank"], "ExoPayload:read")
+
+        # Verify post-turn KV matches fresh coalesced span prefill to < 1e-5:
+        handle_inkling_worker_request(
+            engine, {"op": "prefill", "kv_slot": "pivot_ref", "bank": "Base", "token_batches": [prompt_ids], "reset_kv": True}
+        )
+        for sp in out["spans"]:
+            handle_inkling_worker_request(
+                engine,
+                {"op": "prefill", "kv_slot": "pivot_ref", "bank": sp["consumer_bank"], "token_batches": [sp["token_ids"]]},
+            )
+        diff = float((engine._kv_slots["pivot_slot"].last_logits - engine._kv_slots["pivot_ref"].last_logits).abs().max().item())
+        self.assertLess(diff, 1e-5)
+
+    def test_alpha1_snapshot_caps_pageable_cpu_and_beta1_evicted_replay_fallback(self) -> None:
+        """Alpha #1 + Beta #1 + Oracle 4: Verify `pin_memory=False` (`0` pinned tensors), `max_snapshots=4` /
+        `auto_snapshots=2`, `0` child snapshot cloning, `< 1e-6` thinking-strip replay parity, and graceful
+        `replay_from_snapshot` prefix-recompute fallback when an older snapshot was LRU-evicted after `> 6` turns."""
+        _, _, engine = fresh_mini_engine()
+        slot = engine._kv_slots["default"]
+        self.assertEqual(slot.snapshots.max_snapshots, 4)
+        self.assertEqual(slot.auto_snapshots.max_snapshots, 2)
+        self.assertFalse(slot.snapshots.pin_memory)
+        self.assertFalse(slot.auto_snapshots.pin_memory)
+
+        eff_sys = [TOK_MESSAGE_SYSTEM, TOK_CONTENT_TEXT, *engine.plain_codec.encode_plain("Thinking effort level: 0.9"), TOK_END_MESSAGE]
+        p0 = [*eff_sys, TOK_MESSAGE_USER, TOK_CONTENT_TEXT, 40, 41, 42, TOK_END_MESSAGE]
+        handle_inkling_worker_request(engine, {"op": "prefill", "bank": "Base", "token_batches": [p0], "reset_kv": True})
+        snap_t0 = slot.snapshots.save_snapshot("snap_turn_0", slot)
+        ref_logits_t0 = slot.last_logits.detach().clone()
+        self.assertGreater(assert_all_snapshot_tensors_on_cpu(snap_t0), 48)
+        assert_cache_ring_and_conv_bounds(self, slot.cache, swa_limit=8)
+
+        # Clone `"default"` -> `"child_fork"` and verify `0` parent snapshots were copied onto child:
+        handle_inkling_worker_request(engine, {"op": "clone_kv_slot", "src_kv_slot": "default", "dst_kv_slot": "child_fork"})
+        self.assertEqual(len(engine._kv_slots["child_fork"].snapshots), 0)
+        self.assertEqual(len(engine._kv_slots["child_fork"].auto_snapshots), 0)
+
+        # Advance 6 more turns saving `snap_turn_1 .. snap_turn_6` so `snap_turn_0` is evicted from `max_snapshots=4`:
+        for turn_i in range(1, 7):
+            handle_inkling_worker_request(
+                engine,
+                {"op": "prefill", "bank": "Base", "token_batches": [[50 + turn_i, 60 + turn_i, TOK_END_MESSAGE]], "reset_kv": False},
+            )
+            slot.snapshots.save_snapshot(f"snap_turn_{turn_i}", slot)
+        self.assertLessEqual(len(slot.snapshots), 4)
+        self.assertLessEqual(len(slot.auto_snapshots), 2)
+        self.assertNotIn("snap_turn_0", slot.snapshots)
+
+        # Beta #1: `replay_from_snapshot` to evicted `"snap_turn_0"` succeeds via `session_token_ids` recompute (`KL == 0.0`)!
+        suffix_tokens = [TOK_MESSAGE_TOOL, TOK_CONTENT_TEXT, 71, 72, TOK_END_MESSAGE]
+        rep = handle_inkling_worker_request(
+            engine,
+            {
+                "op": "replay_from_snapshot",
+                "kv_slot": "default",
+                "snapshot_id": "snap_turn_0",
+                "prefix_unchanged_tokens": len(p0),
+                "suffix_spans": [{"bank": "Base", "pen": "HarnessPen", "token_ids": suffix_tokens}],
+            },
+        )
+        self.assertEqual(rep["status"], "replayed_from_snapshot")
+        self.assertEqual(rep["prefix_unchanged_tokens"], len(p0))
+        self.assertEqual(rep["seq_len_after"], len(p0) + len(suffix_tokens))
+
+        handle_inkling_worker_request(
+            engine,
+            {"op": "prefill", "kv_slot": "clean_ref", "bank": "Base", "token_batches": [[*p0, *suffix_tokens]], "reset_kv": True},
+        )
+        self.assertLess(
+            float((slot.last_logits - engine._kv_slots["clean_ref"].last_logits).abs().max().item()),
+            1e-6,
+        )
+
+        # Exact restore to `len(p0)` with empty suffix_spans also recovers `ref_logits_t0`:
+        handle_inkling_worker_request(
+            engine,
+            {
+                "op": "replay_from_snapshot",
+                "kv_slot": "default",
+                "snapshot_id": "snap_turn_0",
+                "prefix_unchanged_tokens": len(p0),
+                "suffix_spans": [],
+            },
+        )
+        self.assertLess(float((slot.last_logits - ref_logits_t0).abs().max().item()), 1e-6)
+        self.assertEqual(len(strip_completed_thinking_spans([], "OrientTrunk")), 0)
+
+    @settings(max_examples=6, deadline=None, phases=(Phase.explicit, Phase.reuse, Phase.generate))
+    @given(
+        prefix_body=st.lists(st.integers(min_value=35, max_value=95), min_size=4, max_size=8),
+        middle_old=st.lists(st.integers(min_value=40, max_value=100), min_size=4, max_size=8),
+        middle_new=st.lists(st.integers(min_value=45, max_value=105), min_size=2, max_size=6),
+        tail_body=st.lists(st.integers(min_value=50, max_value=110), min_size=10, max_size=40),
+    )
+    def test_splice_kv_slot_tip_replacement_spans_and_causal_swa_cone_isolation(
+        self,
+        prefix_body: list[int],
+        middle_old: list[int],
+        middle_new: list[int],
+        tail_body: list[int],
+    ) -> None:
+        """Verify `tip_of_phase_exact` forwards non-empty `replacement_spans` (`KL == 0.0` & exact
+        `seq_len_after`) and `interior_collared_splice` gates `old_swa_tail` reuse on `4 * sliding_window_size`."""
+        model, hf_tok, ll_tok = build_miniature_inkling_components()
+        engine = LiveInkling2LoopEngine.from_model_and_tokenizer(model, hf_tok, ll_tokenizer=ll_tok, use_compile=False)
+
+        prefix_ids = [TOK_MESSAGE_USER, TOK_CONTENT_TEXT, *prefix_body, TOK_END_MESSAGE]
+        old_mid_ids = [TOK_MESSAGE_TOOL, TOK_CONTENT_TEXT, *middle_old, TOK_END_MESSAGE]
+        new_mid_ids = [TOK_MESSAGE_TOOL, TOK_CONTENT_TEXT, *middle_new, TOK_END_MESSAGE]
+        tail_ids = [TOK_MESSAGE_USER, TOK_CONTENT_TEXT, *tail_body, TOK_END_MESSAGE]
+
+        handle_inkling_worker_request(engine, {"op": "prefill", "bank": "Base", "token_batches": [prefix_ids], "reset_kv": True})
+        handle_inkling_worker_request(engine, {"op": "prefill", "bank": "Base", "token_batches": [old_mid_ids, tail_ids]})
+        handle_inkling_worker_request(engine, {"op": "clone_kv_slot", "src_kv_slot": "default", "dst_kv_slot": "tip_slot"})
+
+        # (A) `tip_of_phase_exact` WITH non-empty `replacement_spans` (e.g. `Fold` `keep_last_turns(0)` + summary):
+        tip_rcpt = handle_inkling_worker_request(
+            engine,
+            {
+                "op": "splice_kv_slot",
+                "kv_slot": "tip_slot",
+                "splice": {
+                    "regime": "tip_of_phase_exact",
+                    "prefix_unchanged_tokens": len(prefix_ids),
+                    "old_suffix_start_token": len(prefix_ids) + len(old_mid_ids) + len(tail_ids),
+                    "new_suffix_start_token": len(prefix_ids) + len(new_mid_ids),
+                    "collar_tokens": 0,
+                },
+                "replacement_spans": [{"bank": "Base", "pen": "HarnessPen", "token_ids": new_mid_ids}],
+            },
+        )
+        self.assertEqual(tip_rcpt["seq_len_after"], len(prefix_ids) + len(new_mid_ids))
+        self.assertEqual(len(engine._kv_slots["tip_slot"].session_token_ids), len(prefix_ids) + len(new_mid_ids))
+        handle_inkling_worker_request(
+            engine,
+            {"op": "prefill", "kv_slot": "tip_ref", "bank": "Base", "token_batches": [prefix_ids + new_mid_ids], "reset_kv": True},
+        )
+        self.assertLess(
+            kl_from_logits(engine._kv_slots["tip_ref"].last_logits, engine._kv_slots["tip_slot"].last_logits),
+            1e-6,
+        )
+
+        # (B) `interior_collared_splice` (`collar = 4`) across both short (`<= 4*W`) and long (`> 4*W`) tails:
+        splice_rcpt = handle_inkling_worker_request(
+            engine,
+            {
+                "op": "splice_kv_slot",
+                "kv_slot": "default",
+                "splice": {
+                    "regime": "interior_collared_splice",
+                    "prefix_unchanged_tokens": len(prefix_ids),
+                    "old_suffix_start_token": len(prefix_ids) + len(old_mid_ids),
+                    "new_suffix_start_token": len(prefix_ids) + len(new_mid_ids),
+                    "collar_tokens": INKLING_COLLAR_TOKENS,
+                },
+                "replacement_spans": [{"bank": "Base", "pen": "HarnessPen", "token_ids": new_mid_ids}],
+            },
+        )
+        expected_total = len(prefix_ids) + len(new_mid_ids) + len(tail_ids)
+        self.assertEqual(splice_rcpt["seq_len_after"], expected_total)
+        self.assertGreater(splice_rcpt["tokens_saved"], 0)
+        if len(tail_ids) <= 4 * int(engine.text_config.sliding_window_size):
+            self.assertEqual(splice_rcpt["tokens_saved"], len(prefix_ids))
+
+        handle_inkling_worker_request(
+            engine,
+            {"op": "prefill", "kv_slot": "scratch_ref", "bank": "Base", "token_batches": [prefix_ids + new_mid_ids + tail_ids], "reset_kv": True},
+        )
+        self.assertLess(
+            kl_from_logits(engine._kv_slots["scratch_ref"].last_logits, engine._kv_slots["default"].last_logits),
+            1e-5,
+        )
+
+    def test_gamma3_cross_role_clone_identical_weights_skip_and_beta2_job_scoped_paging(self) -> None:
+        """Gamma #3 + Beta #2: Verify `clone_kv_slot` skips reprefill (`reprefilled == False`) when
+        switching `ExoRole:*` banks with identical/empty weights even when `reprefill_spans` is passed,
+        reprefills (`reprefilled == True`, `< 1e-6` diff) when weights differ, and `page_inactive_slots`
+        isolates `<job_prefix>_` slots under `--jobs > 1`."""
+        alt_pos = [0.6 if j % 2 == 0 else -0.6 for j in range(64)]
+        alt_neg = [-x for x in alt_pos]
+        cart_bundle = {
+            "model_id": "thinkingmachines/Inkling-2-Mini",
+            "base_intermediate_size": 32,
+            "widened_slots": 6,
+            "banks": {
+                "ExoRole:coordinator": {
+                    "11": [{"slot_lo": 32, "slot_hi": 34, "w_gate": [alt_pos, alt_neg], "w_up": [[0.5] * 64] * 2, "w_down": [[0.35, 0.35] for _ in range(64)]}]
+                },
+                "ExoRole:reviewer": {
+                    "11": [{"slot_lo": 32, "slot_hi": 34, "w_gate": [alt_pos, alt_neg], "w_up": [[0.5] * 64] * 2, "w_down": [[0.35, 0.35] for _ in range(64)]}]
+                },
+                "ExoRole:implementer": {
+                    "14": [{"slot_lo": 34, "slot_hi": 36, "w_gate": [alt_pos, alt_neg], "w_up": [[0.5] * 64] * 2, "w_down": [[-0.35, -0.35] for _ in range(64)]}]
+                },
+            },
+        }
+        _, _, engine = fresh_mini_engine(cartridge_bundle=cart_bundle)
+        sys_ids = [TOK_MESSAGE_USER, TOK_CONTENT_TEXT, 40, 41, 42, TOK_END_MESSAGE]
+        role_ids = [TOK_MESSAGE_TOOL, TOK_CONTENT_TEXT, 50, 51, 52, TOK_END_MESSAGE]
+        handle_inkling_worker_request(engine, {"op": "prefill", "kv_slot": "job0_root", "bank": "Base", "token_batches": [sys_ids], "reset_kv": True})
+        handle_inkling_worker_request(engine, {"op": "prefill", "kv_slot": "job0_root", "bank": "ExoRole:coordinator", "token_batches": [role_ids]})
+
+        # Gamma #3: `ExoRole:coordinator -> ExoRole:reviewer` have identical weights AND `reprefill_spans`
+        # matches `session_token_ids` (`boot_cached_clone_child` pattern) -> fast O(1) clone (`reprefilled == False`)!
+        c_ident = handle_inkling_worker_request(
+            engine,
+            {
+                "op": "clone_kv_slot",
+                "src_kv_slot": "job0_root",
+                "dst_kv_slot": "job0_reviewer",
+                "dst_role_bank": "ExoRole:reviewer",
+                "reprefill_spans": [
+                    {"bank": "Base", "pen": "HarnessPen", "token_ids": sys_ids},
+                    {"bank": "ExoRole:coordinator", "pen": "PayloadPen", "token_ids": role_ids},
+                ],
+            },
+        )
+        self.assertFalse(c_ident["reprefilled"])
+        self.assertEqual(engine._kv_slots["job0_reviewer"].role_bank, "ExoRole:reviewer")
+        self.assertTrue(torch.equal(engine._kv_slots["job0_root"].last_logits, engine._kv_slots["job0_reviewer"].last_logits))
+
+        # Distinct weights `ExoRole:coordinator -> ExoRole:implementer`: `reprefilled == True` & `< 1e-6` KV coherence:
+        c_diff = handle_inkling_worker_request(
+            engine,
+            {
+                "op": "clone_kv_slot",
+                "src_kv_slot": "job0_root",
+                "dst_kv_slot": "job1_impl",
+                "dst_role_bank": "ExoRole:implementer",
+                "reprefill_spans": [
+                    {"bank": "Base", "pen": "HarnessPen", "token_ids": sys_ids},
+                    {"bank": "ExoRole:coordinator", "pen": "PayloadPen", "token_ids": role_ids},
+                ],
+            },
+        )
+        self.assertTrue(c_diff["reprefilled"])
+        handle_inkling_worker_request(engine, {"op": "prefill", "kv_slot": "fresh_impl", "bank": "Base", "token_batches": [sys_ids], "reset_kv": True})
+        handle_inkling_worker_request(engine, {"op": "prefill", "kv_slot": "fresh_impl", "bank": "ExoRole:implementer", "token_batches": [role_ids]})
+        kv_d, conv_d = max_cache_and_conv_diff(engine._kv_slots["job1_impl"].cache, engine._kv_slots["fresh_impl"].cache)
+        self.assertLess(kv_d, 1e-6)
+        self.assertLess(conv_d, 1e-6)
+
+        # Beta #2: Job 0 calling `page_inactive_slots(["job0_root"])` pages ONLY `job0_reviewer`,
+        # leaving sibling job `"job1_impl"` untouched and resident on GPU!
+        paged = handle_inkling_worker_request(
+            engine,
+            {"op": "page_inactive_slots", "active_kv_slots": ["job0_root"]},
+        )
+        self.assertEqual(paged["paged_to_cpu_slots"], ["job0_reviewer"])
+        self.assertIn("job0_root", paged["resident_gpu_slots"])
+        self.assertIn("job1_impl", paged["resident_gpu_slots"])
+        self.assertTrue(engine._kv_slots["job0_reviewer"].is_paged_to_cpu)
+        self.assertFalse(engine._kv_slots["job1_impl"].is_paged_to_cpu)
+
+
+if __name__ == "__main__":
+    unittest.main()

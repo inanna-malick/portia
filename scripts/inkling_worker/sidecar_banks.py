@@ -123,33 +123,56 @@ def compute_router_scale_batch(
     mlp_module: nn.Module | None,
     router_weights: torch.Tensor,
     router_biases: torch.Tensor | None,
+    *,
+    active_slot_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Compute post-sigmoid `Inkling2LoopTopKRouter` top-k inclusion scale (`[B, T, span]`)."""
+    """Compute joint `128 + R` (`E + R`) post-sigmoid `Inkling2LoopTopKRouter` top-k competition scale (`[B, T, R]`)."""
     x_f32 = x_normed.to(torch.float32)
-    cand_logits = torch.matmul(x_f32, router_weights.to(device=x_f32.device, dtype=torch.float32).T)
-    cand_scores = torch.sigmoid(cand_logits)
+    rw_f32 = router_weights.to(device=x_f32.device, dtype=torch.float32)
+    r_slots = int(rw_f32.shape[0])
+    cand_logits = F.linear(x_f32, rw_f32)
     bias_vec = (
-        torch.zeros((int(router_weights.shape[0]),), dtype=torch.float32, device=x_f32.device)
+        torch.zeros((r_slots,), dtype=torch.float32, device=x_f32.device)
         if router_biases is None
         else router_biases.to(device=x_f32.device, dtype=torch.float32)
     )
     gate_mod = getattr(mlp_module, "gate", None) if mlp_module is not None else None
+    score_fn = getattr(gate_mod, "score_fn", torch.sigmoid) if gate_mod is not None else torch.sigmoid
+    cand_scores = score_fn(cand_logits)
+    cand_ranked = cand_scores + bias_vec
+
+    if active_slot_mask is not None:
+        act_bool = (active_slot_mask.to(device=x_f32.device, dtype=torch.float32) != 0.0)
+        cand_scores = torch.where(act_bool, cand_scores, torch.zeros_like(cand_scores))
+        cand_ranked = torch.where(act_bool, cand_ranked, torch.full_like(cand_ranked, float("-inf")))
+
     if gate_mod is not None and hasattr(gate_mod, "weight") and hasattr(gate_mod, "top_k"):
-        base_logits = torch.matmul(x_f32, gate_mod.weight.to(device=x_f32.device, dtype=torch.float32).T)
-        score_fn = getattr(gate_mod, "score_fn", torch.sigmoid)
+        base_logits = F.linear(x_f32, gate_mod.weight.to(device=x_f32.device, dtype=torch.float32))
         base_scores = score_fn(base_logits)
+        base_n = int(base_scores.shape[-1])
         corr = getattr(gate_mod, "e_score_correction_bias", 0.0)
         if isinstance(corr, torch.Tensor):
             corr = corr.to(device=x_f32.device, dtype=torch.float32)
-        ranked = base_scores + corr
-        k = min(int(gate_mod.top_k), int(ranked.shape[-1]))
-        topk_vals, topk_idx = torch.topk(ranked, k, dim=-1, sorted=True)
-        wins = (cand_scores + bias_vec) > topk_vals[..., -1:]
-        kept_raw = base_scores.gather(-1, topk_idx[..., :-1]).sum(dim=-1, keepdim=True) if k > 1 else 0.0
+        base_ranked = base_scores + corr
+
+        joint_scores = torch.cat([base_scores, cand_scores], dim=-1)
+        joint_ranked = torch.cat([base_ranked, cand_ranked], dim=-1)
+        k = min(int(gate_mod.top_k), int(joint_ranked.shape[-1]))
+        if k <= 0:
+            return torch.zeros_like(cand_scores)
+        topk_idx = torch.topk(joint_ranked, k, dim=-1, sorted=False).indices
+        topk_raw = joint_scores.gather(-1, topk_idx)
         scale = float(getattr(gate_mod, "routed_scaling_factor", 1.0))
-        norm_weight = (cand_scores / (kept_raw + cand_scores + 1e-20)) * scale
-        return torch.where(wins, norm_weight, torch.zeros_like(cand_scores))
-    return torch.sigmoid(cand_logits + bias_vec)
+        topk_norm = (topk_raw / (topk_raw.sum(dim=-1, keepdim=True) + 1e-20)) * scale
+        joint_out = torch.zeros_like(joint_scores)
+        joint_out.scatter_(-1, topk_idx, topk_norm)
+        return joint_out[..., base_n:]
+
+    out_unrouted = torch.sigmoid(cand_logits + bias_vec)
+    if active_slot_mask is not None:
+        act_f = (active_slot_mask.to(device=x_f32.device, dtype=torch.float32) != 0.0).to(torch.float32)
+        out_unrouted = out_unrouted * act_f
+    return out_unrouted
 
 
 def _sidecar_zener_swiglu_raw(
@@ -189,8 +212,26 @@ class SoftcappedSwiGLUSidecar:
     slot_pass_scales: torch.Tensor | None = None  # [3, span]
     router_weights: torch.Tensor | None = None    # [span, d_model]
     router_biases: torch.Tensor | None = None     # [span]
+    router_slot_mask: torch.Tensor | None = None  # [span] (1.0 when router-gated, 0.0 when unrouted)
     post_conv_calibrated: bool = False
     slot_calib_mask: torch.Tensor | None = None   # [span] (1.0 when needing sconv gain, 0.0 when post-conv calibrated)
+    active_passes: tuple[bool, bool, bool] = (True, True, True)
+
+    def __post_init__(self) -> None:
+        if self.slot_pass_scales is not None:
+            sm_cpu = self.slot_pass_scales.detach().to(device="cpu", dtype=torch.float32)
+            act = (
+                bool((sm_cpu[0] != 0.0).any().item()),
+                bool((sm_cpu[1] != 0.0).any().item()),
+                bool((sm_cpu[2] != 0.0).any().item()),
+            )
+        else:
+            act = (
+                float(self.pass_scale[0]) != 0.0,
+                float(self.pass_scale[1]) != 0.0,
+                float(self.pass_scale[2]) != 0.0,
+            )
+        object.__setattr__(self, "active_passes", act)
 
     def apply(
         self,
@@ -201,10 +242,13 @@ class SoftcappedSwiGLUSidecar:
         mlp_module: nn.Module | None = None,
         sconv_cursor_gain: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        p_clamped = min(max(int(pass_idx), 0), 2)
+        if not self.active_passes[p_clamped]:
+            return post_conv_hidden
+
         src = pre_mlp_input if pre_mlp_input is not None else post_conv_hidden
         x = src.float()
         dev = x.device
-        p_clamped = min(max(int(pass_idx), 0), 2)
 
         wg = self.w_gate if (self.w_gate.device == dev and self.w_gate.dtype == torch.float32) else self.w_gate.to(device=dev, dtype=torch.float32)
         wu = self.w_up if (self.w_up.device == dev and self.w_up.dtype == torch.float32) else self.w_up.to(device=dev, dtype=torch.float32)
@@ -214,9 +258,10 @@ class SoftcappedSwiGLUSidecar:
         up = F.linear(x, wu)
         gated = softcapped_gate_zener(gate, self.gate_cap) * (torch.tanh(up / self.up_cap) * self.up_cap)
 
+        sm_dev: torch.Tensor | None = None
         if self.slot_pass_scales is not None:
-            sm = self.slot_pass_scales[p_clamped].to(device=dev, dtype=torch.float32)
-            gated = gated * sm
+            sm_dev = self.slot_pass_scales[p_clamped].to(device=dev, dtype=torch.float32)
+            gated = gated * sm_dev
         else:
             p_mult = float(self.pass_scale[p_clamped])
             if p_mult == 0.0:
@@ -225,7 +270,23 @@ class SoftcappedSwiGLUSidecar:
                 gated = gated * p_mult
 
         if self.router_weights is not None:
-            r_scale = compute_router_scale_batch(x, mlp_module, self.router_weights, self.router_biases)
+            r_mask_dev = (
+                self.router_slot_mask.to(device=dev, dtype=torch.float32)
+                if self.router_slot_mask is not None
+                else None
+            )
+            eff_act_mask: torch.Tensor | None = sm_dev
+            if r_mask_dev is not None:
+                eff_act_mask = r_mask_dev if eff_act_mask is None else (eff_act_mask * r_mask_dev)
+            r_scale = compute_router_scale_batch(
+                x,
+                mlp_module,
+                self.router_weights,
+                self.router_biases,
+                active_slot_mask=eff_act_mask,
+            )
+            if r_mask_dev is not None:
+                r_scale = torch.where(r_mask_dev > 0.5, r_scale, torch.ones_like(r_scale))
             gated = gated * r_scale
 
         if sconv_cursor_gain is not None:
@@ -247,12 +308,19 @@ class SoftcappedSwiGLUSidecar:
 
 @dataclass(frozen=True, slots=True)
 class _BankLayerTensorPack:
-    w_gate: torch.Tensor          # [R, d_model]
-    w_up: torch.Tensor            # [R, d_model]
-    w_down: torch.Tensor          # [d_model, R]
-    pass_scale: torch.Tensor      # [3]
-    slot_pass_mask: torch.Tensor  # [3, R]
+    w_gate: torch.Tensor             # [R, d_model]
+    w_up: torch.Tensor               # [R, d_model]
+    w_down: torch.Tensor             # [d_model, R]
+    pass_scale: torch.Tensor         # [3]
+    slot_pass_mask: torch.Tensor     # [3, R]
     post_conv_calibrated: bool
+    slot_calib_mask: torch.Tensor    # [R]
+    mixed_calib: bool
+    has_router: bool
+    router_weights: torch.Tensor     # [R, d_model]
+    router_biases: torch.Tensor      # [R]
+    router_slot_mask: torch.Tensor   # [R]
+    active_passes: tuple[bool, bool, bool]
 
 
 class SidecarMoEWrapper(nn.Module):
@@ -287,6 +355,10 @@ class SidecarMoEWrapper(nn.Module):
         self.register_buffer("w_down_buf", torch.zeros((self.d_model, self.max_slots), dtype=torch.float32, device=dev), persistent=False)
         self.register_buffer("pass_scale_buf", torch.zeros((3,), dtype=torch.float32, device=dev), persistent=False)
         self.register_buffer("slot_pass_mask_buf", torch.zeros((3, self.max_slots), dtype=torch.float32, device=dev), persistent=False)
+        self.register_buffer("slot_calib_mask_buf", torch.ones((self.max_slots,), dtype=torch.float32, device=dev), persistent=False)
+        self.register_buffer("router_w_buf", torch.zeros((self.max_slots, self.d_model), dtype=torch.float32, device=dev), persistent=False)
+        self.register_buffer("router_b_buf", torch.zeros((self.max_slots,), dtype=torch.float32, device=dev), persistent=False)
+        self.register_buffer("router_slot_mask_buf", torch.zeros((self.max_slots,), dtype=torch.float32, device=dev), persistent=False)
 
         raw_gain = compute_shortconv_cursor_gain(post_mlp_conv, device=dev)
         init_gain = raw_gain if raw_gain is not None else torch.ones((self.d_model,), dtype=torch.float32, device=dev)
@@ -296,6 +368,9 @@ class SidecarMoEWrapper(nn.Module):
 
         self._bank_packs: dict[str, _BankLayerTensorPack] = {}
         self._active_bank: str = "Base"
+        self._active_has_router: bool = False
+        self._active_mixed_calib: bool = False
+        self._active_passes: tuple[bool, bool, bool] = (True, True, True)
 
     @property
     def active_bank(self) -> str:
@@ -304,6 +379,11 @@ class SidecarMoEWrapper(nn.Module):
     @property
     def available_banks(self) -> list[str]:
         return sorted(k for k in self._bank_packs if k != "Base")
+
+    def is_pass_active(self, pass_idx: int) -> bool:
+        if self._active_bank == "Base":
+            return False
+        return self._active_passes[min(max(int(pass_idx), 0), 2)]
 
     def register_bank_slots(
         self,
@@ -315,8 +395,12 @@ class SidecarMoEWrapper(nn.Module):
         pass_scale: Sequence[float] | tuple[float, float, float] = DEFAULT_PASS_SCALE,
         slot_pass_mask: torch.Tensor | None = None,
         post_conv_calibrated: bool = False,
+        slot_calib_mask: torch.Tensor | None = None,
+        router_weights: torch.Tensor | None = None,
+        router_biases: torch.Tensor | None = None,
+        router_slot_mask: torch.Tensor | None = None,
     ) -> None:
-        """Pre-pack `[span, d_model]` weights into `[max_slots, d_model]` staging tensors for `.copy_()` swaps."""
+        """Pre-pack `[span, d_model]` weights (and optional `router_weights`) into `[max_slots, d_model]` staging buffers."""
         canon = "Base" if bank_key == "Base" else canonical_manifest_bank(bank_key)
         if canon == "Base":
             raise ValueError("Dynamic SidecarMoEWrapper bank cannot be 'Base'")
@@ -338,12 +422,49 @@ class SidecarMoEWrapper(nn.Module):
         wu_pad[:span].copy_(w_up.to(device=dev, dtype=torch.float32))
         wd_pad[:, :span].copy_(w_down.to(device=dev, dtype=torch.float32))
 
-        ps_t = torch.tensor([float(v) for v in pass_scale], dtype=torch.float32, device=dev)
+        ps_list = [float(v) for v in pass_scale]
+        ps_t = torch.tensor(ps_list, dtype=torch.float32, device=dev)
         sm_pad = torch.zeros((3, self.max_slots), dtype=torch.float32, device=dev)
         if slot_pass_mask is not None:
             sm_pad[:, :span].copy_(slot_pass_mask.to(device=dev, dtype=torch.float32))
         else:
             sm_pad[:, :span] = 1.0
+
+        sm_cpu = sm_pad[:, :span].detach().to(device="cpu", dtype=torch.float32)
+        act_passes = (
+            ps_list[0] != 0.0 and bool((sm_cpu[0] != 0.0).any().item()),
+            ps_list[1] != 0.0 and bool((sm_cpu[1] != 0.0).any().item()),
+            ps_list[2] != 0.0 and bool((sm_cpu[2] != 0.0).any().item()),
+        )
+
+        cm_pad = torch.zeros((self.max_slots,), dtype=torch.float32, device=dev)
+        if slot_calib_mask is not None:
+            cm_sub = slot_calib_mask.to(device=dev, dtype=torch.float32)
+            cm_pad[:span].copy_(cm_sub)
+            cm_vals = set(float(v) for v in cm_sub.detach().cpu().tolist())
+            mixed_calib = len(cm_vals) > 1
+            eff_post_cal = (cm_vals == {0.0})
+        else:
+            eff_post_cal = bool(post_conv_calibrated)
+            cm_pad[:span] = 0.0 if eff_post_cal else 1.0
+            mixed_calib = False
+
+        rw_pad = torch.zeros((self.max_slots, self.d_model), dtype=torch.float32, device=dev)
+        rb_pad = torch.zeros((self.max_slots,), dtype=torch.float32, device=dev)
+        rm_pad = torch.zeros((self.max_slots,), dtype=torch.float32, device=dev)
+        has_router = router_weights is not None
+        if router_weights is not None:
+            if tuple(router_weights.shape) != (span, self.d_model):
+                raise ValueError("router_weights must have shape [span, d_model]")
+            rw_pad[:span].copy_(router_weights.to(device=dev, dtype=torch.float32))
+            if router_biases is not None:
+                rb_pad[:span].copy_(router_biases.to(device=dev, dtype=torch.float32))
+            if router_slot_mask is not None:
+                rm_sub = router_slot_mask.to(device=dev, dtype=torch.float32)
+                rm_pad[:span].copy_(rm_sub)
+                has_router = bool((rm_sub.detach().cpu() > 0.5).any().item())
+            else:
+                rm_pad[:span] = 1.0
 
         self._bank_packs[canon] = _BankLayerTensorPack(
             w_gate=wg_pad,
@@ -351,7 +472,14 @@ class SidecarMoEWrapper(nn.Module):
             w_down=wd_pad,
             pass_scale=ps_t,
             slot_pass_mask=sm_pad,
-            post_conv_calibrated=bool(post_conv_calibrated),
+            post_conv_calibrated=eff_post_cal,
+            slot_calib_mask=cm_pad,
+            mixed_calib=mixed_calib,
+            has_router=has_router,
+            router_weights=rw_pad,
+            router_biases=rb_pad,
+            router_slot_mask=rm_pad,
+            active_passes=act_passes,
         )
 
     @torch.no_grad()
@@ -365,18 +493,35 @@ class SidecarMoEWrapper(nn.Module):
             self.w_down_buf.zero_()
             self.pass_scale_buf.zero_()
             self.slot_pass_mask_buf.zero_()
+            self.slot_calib_mask_buf.zero_()
+            self.router_w_buf.zero_()
+            self.router_b_buf.zero_()
+            self.router_slot_mask_buf.zero_()
             self._active_bank = "Base"
+            self._active_has_router = False
+            self._active_mixed_calib = False
+            self._active_passes = (True, True, True)
             return "Base"
         self.w_gate_buf.copy_(pack.w_gate)
         self.w_up_buf.copy_(pack.w_up)
         self.w_down_buf.copy_(pack.w_down)
         self.pass_scale_buf.copy_(pack.pass_scale)
         self.slot_pass_mask_buf.copy_(pack.slot_pass_mask)
+        self.slot_calib_mask_buf.copy_(pack.slot_calib_mask)
+        if pack.has_router:
+            self.router_w_buf.copy_(pack.router_weights)
+            self.router_b_buf.copy_(pack.router_biases)
+            self.router_slot_mask_buf.copy_(pack.router_slot_mask)
+        else:
+            self.router_slot_mask_buf.zero_()
         if pack.post_conv_calibrated:
             self.sconv_gain_buf.copy_(self._ones_gain.to(self.sconv_gain_buf.device))
         else:
             self.sconv_gain_buf.copy_(self._raw_sconv_gain)
         self._active_bank = norm_key
+        self._active_has_router = pack.has_router
+        self._active_mixed_calib = pack.mixed_calib
+        self._active_passes = pack.active_passes
         return norm_key
 
     def forward_sidecar_delta(self, x_normed: torch.Tensor, pass_idx: int = 0) -> torch.Tensor:
@@ -384,23 +529,54 @@ class SidecarMoEWrapper(nn.Module):
         p_idx = min(max(int(pass_idx), 0), 2)
         pass_scale_0d = self.pass_scale_buf[p_idx]          # 0-D Tensor ()
         slot_mask_1d = self.slot_pass_mask_buf[p_idx]       # 1-D Tensor (R,)
-        fn = _get_compiled(
-            "sidecar_zener_swiglu",
-            _sidecar_zener_swiglu_raw,
-            x_normed.device,
-            enabled=self.use_compile,
-        )
-        return fn(
-            x_normed,
-            self.w_gate_buf,
-            self.w_up_buf,
-            self.w_down_buf,
-            pass_scale_0d,
-            slot_mask_1d,
-            self.sconv_gain_buf,
-            self.gate_cap,
-            self.up_cap,
-        )
+        if not self._active_has_router and not self._active_mixed_calib:
+            fn = _get_compiled(
+                "sidecar_zener_swiglu",
+                _sidecar_zener_swiglu_raw,
+                x_normed.device,
+                enabled=self.use_compile,
+            )
+            return fn(
+                x_normed,
+                self.w_gate_buf,
+                self.w_up_buf,
+                self.w_down_buf,
+                pass_scale_0d,
+                slot_mask_1d,
+                self.sconv_gain_buf,
+                self.gate_cap,
+                self.up_cap,
+            )
+
+        if self._active_bank != "Base" and not self._active_passes[p_idx]:
+            return torch.zeros_like(x_normed, dtype=torch.float32)
+
+        x_f = x_normed.float()
+        gate = F.linear(x_f, self.w_gate_buf)
+        up = F.linear(x_f, self.w_up_buf)
+        gated = softcapped_gate_zener(gate, self.gate_cap) * (torch.tanh(up / self.up_cap) * self.up_cap)
+        eff_slot_mult = slot_mask_1d * pass_scale_0d
+        gated = gated * eff_slot_mult
+
+        if self._active_has_router:
+            r_act = (eff_slot_mult != 0.0).to(torch.float32) * self.router_slot_mask_buf
+            r_scale = compute_router_scale_batch(
+                x_f,
+                self.base_mlp,
+                self.router_w_buf,
+                self.router_b_buf,
+                active_slot_mask=r_act,
+            )
+            r_scale = torch.where(self.router_slot_mask_buf > 0.5, r_scale, torch.ones_like(r_scale))
+            gated = gated * r_scale
+
+        if self._active_mixed_calib:
+            cm = self.slot_calib_mask_buf
+            return (
+                F.linear(gated * cm, self.w_down_buf) * self._raw_sconv_gain
+                + F.linear(gated * (1.0 - cm), self.w_down_buf)
+            )
+        return F.linear(gated, self.w_down_buf) * self.sconv_gain_buf
 
     def forward(self, hidden_states: torch.Tensor, pass_idx: int = 0) -> torch.Tensor:
         delta = self.forward_sidecar_delta(hidden_states, pass_idx=pass_idx)
@@ -484,6 +660,45 @@ class VisitStepSidecarBank:
             return True
         resolved = self.resolve_bank_key(bank)
         return resolved != "Base" and bool(self._by_bank.get(resolved))
+
+    def banks_have_identical_weights(self, bank_a: Any, bank_b: Any) -> bool:
+        """Return `True` when `bank_a` and `bank_b` resolve to identical per-visit sidecar weights (or both empty)."""
+        ra = self.resolve_bank_key(bank_a)
+        rb = self.resolve_bank_key(bank_b)
+        if ra == rb:
+            return True
+        map_a = {} if ra == "Base" else self._by_bank.get(ra, {})
+        map_b = {} if rb == "Base" else self._by_bank.get(rb, {})
+        if not map_a and not map_b:
+            return True
+        if set(map_a.keys()) != set(map_b.keys()):
+            return False
+
+        def _opt_eq(ta: torch.Tensor | None, tb: torch.Tensor | None) -> bool:
+            if ta is None and tb is None:
+                return True
+            if ta is None or tb is None or ta.shape != tb.shape:
+                return False
+            return bool(torch.equal(ta.detach().cpu(), tb.detach().cpu()))
+
+        for vs, sca in map_a.items():
+            scb = map_b[vs]
+            if (
+                sca.gate_cap != scb.gate_cap
+                or sca.up_cap != scb.up_cap
+                or sca.pass_scale != scb.pass_scale
+                or sca.post_conv_calibrated != scb.post_conv_calibrated
+                or not _opt_eq(sca.w_gate, scb.w_gate)
+                or not _opt_eq(sca.w_up, scb.w_up)
+                or not _opt_eq(sca.w_down, scb.w_down)
+                or not _opt_eq(sca.slot_pass_scales, scb.slot_pass_scales)
+                or not _opt_eq(sca.router_weights, scb.router_weights)
+                or not _opt_eq(sca.router_biases, scb.router_biases)
+                or not _opt_eq(sca.router_slot_mask, scb.router_slot_mask)
+                or not _opt_eq(sca.slot_calib_mask, scb.slot_calib_mask)
+            ):
+                return False
+        return True
 
     def bind_model(
         self,
@@ -604,6 +819,22 @@ class VisitStepSidecarBank:
                 torch.equal(sc.w_gate, first_sc.w_gate)
                 and torch.equal(sc.w_up, first_sc.w_up)
                 and torch.equal(sc.w_down, first_sc.w_down)
+                and (
+                    (sc.router_weights is None and first_sc.router_weights is None)
+                    or (
+                        sc.router_weights is not None
+                        and first_sc.router_weights is not None
+                        and torch.equal(sc.router_weights, first_sc.router_weights)
+                        and (
+                            (sc.router_biases is None and first_sc.router_biases is None)
+                            or (
+                                sc.router_biases is not None
+                                and first_sc.router_biases is not None
+                                and torch.equal(sc.router_biases, first_sc.router_biases)
+                            )
+                        )
+                    )
+                )
                 for _, sc in matched[1:]
             )
             if same_weights:
@@ -615,13 +846,35 @@ class VisitStepSidecarBank:
                     pass_scale=first_sc.pass_scale,
                     slot_pass_mask=first_sc.slot_pass_scales,
                     post_conv_calibrated=first_sc.post_conv_calibrated,
+                    slot_calib_mask=first_sc.slot_calib_mask,
+                    router_weights=first_sc.router_weights,
+                    router_biases=first_sc.router_biases,
+                    router_slot_mask=first_sc.router_slot_mask,
                 )
             else:
                 wg_cat = torch.cat([sc.w_gate for _, sc in matched], dim=0)
                 wu_cat = torch.cat([sc.w_up for _, sc in matched], dim=0)
                 wd_cat = torch.cat([sc.w_down for _, sc in matched], dim=1)
                 total_span = int(wg_cat.shape[0])
-                sm = torch.zeros((3, total_span), dtype=torch.float32, device=wg_cat.device)
+                cat_dev = wg_cat.device
+                sm = torch.zeros((3, total_span), dtype=torch.float32, device=cat_dev)
+                cm = torch.zeros((total_span,), dtype=torch.float32, device=cat_dev)
+                any_router = any(sc.router_weights is not None for _, sc in matched)
+                rw_cat = (
+                    torch.zeros((total_span, d_model), dtype=torch.float32, device=cat_dev)
+                    if any_router
+                    else None
+                )
+                rb_cat = (
+                    torch.zeros((total_span,), dtype=torch.float32, device=cat_dev)
+                    if any_router
+                    else None
+                )
+                rm_cat = (
+                    torch.zeros((total_span,), dtype=torch.float32, device=cat_dev)
+                    if any_router
+                    else None
+                )
                 offset = 0
                 for p_i, sc in matched:
                     sp = int(sc.w_gate.shape[0])
@@ -629,6 +882,19 @@ class VisitStepSidecarBank:
                         sm[p_i, offset : offset + sp] = sc.slot_pass_scales[p_i]
                     else:
                         sm[p_i, offset : offset + sp] = float(sc.pass_scale[p_i])
+                    if sc.slot_calib_mask is not None:
+                        cm[offset : offset + sp] = sc.slot_calib_mask.to(device=cat_dev, dtype=torch.float32)
+                    else:
+                        cm[offset : offset + sp] = 0.0 if sc.post_conv_calibrated else 1.0
+                    if any_router and sc.router_weights is not None:
+                        assert rw_cat is not None and rb_cat is not None and rm_cat is not None
+                        rw_cat[offset : offset + sp] = sc.router_weights.to(device=cat_dev, dtype=torch.float32)
+                        if sc.router_biases is not None:
+                            rb_cat[offset : offset + sp] = sc.router_biases.to(device=cat_dev, dtype=torch.float32)
+                        if sc.router_slot_mask is not None:
+                            rm_cat[offset : offset + sp] = sc.router_slot_mask.to(device=cat_dev, dtype=torch.float32)
+                        else:
+                            rm_cat[offset : offset + sp] = 1.0
                     offset += sp
                 wrapper.register_bank_slots(
                     bank_key,
@@ -638,6 +904,10 @@ class VisitStepSidecarBank:
                     pass_scale=(1.0, 1.0, 1.0),
                     slot_pass_mask=sm,
                     post_conv_calibrated=all(sc.post_conv_calibrated for _, sc in matched),
+                    slot_calib_mask=cm,
+                    router_weights=rw_cat,
+                    router_biases=rb_cat,
+                    router_slot_mask=rm_cat,
                 )
         return wrapper
 
@@ -657,6 +927,7 @@ class VisitStepSidecarBank:
             self._by_bank[canon][sidecar.visit_step] = sidecar
         else:
             dev = existing.w_gate.device
+            d_mod = int(existing.w_gate.shape[1])
             sp1, sp2 = int(existing.w_gate.shape[0]), int(sidecar.w_gate.shape[0])
             sm1 = (
                 existing.slot_pass_scales.to(dev)
@@ -680,11 +951,25 @@ class VisitStepSidecarBank:
             )
             rw_merged: torch.Tensor | None = None
             rb_merged: torch.Tensor | None = None
-            if existing.router_weights is not None and sidecar.router_weights is not None:
-                rw_merged = torch.cat([existing.router_weights.to(dev), sidecar.router_weights.to(dev)], dim=0)
-                b1 = existing.router_biases.to(dev) if existing.router_biases is not None else torch.zeros((sp1,), device=dev)
-                b2 = sidecar.router_biases.to(dev) if sidecar.router_biases is not None else torch.zeros((sp2,), device=dev)
+            rm_merged: torch.Tensor | None = None
+            if existing.router_weights is not None or sidecar.router_weights is not None:
+                rw1 = existing.router_weights.to(dev) if existing.router_weights is not None else torch.zeros((sp1, d_mod), dtype=torch.float32, device=dev)
+                rw2 = sidecar.router_weights.to(dev) if sidecar.router_weights is not None else torch.zeros((sp2, d_mod), dtype=torch.float32, device=dev)
+                b1 = existing.router_biases.to(dev) if existing.router_biases is not None else torch.zeros((sp1,), dtype=torch.float32, device=dev)
+                b2 = sidecar.router_biases.to(dev) if sidecar.router_biases is not None else torch.zeros((sp2,), dtype=torch.float32, device=dev)
+                m1 = (
+                    existing.router_slot_mask.to(dev)
+                    if existing.router_slot_mask is not None
+                    else torch.full((sp1,), 1.0 if existing.router_weights is not None else 0.0, dtype=torch.float32, device=dev)
+                )
+                m2 = (
+                    sidecar.router_slot_mask.to(dev)
+                    if sidecar.router_slot_mask is not None
+                    else torch.full((sp2,), 1.0 if sidecar.router_weights is not None else 0.0, dtype=torch.float32, device=dev)
+                )
+                rw_merged = torch.cat([rw1, rw2], dim=0)
                 rb_merged = torch.cat([b1, b2], dim=0)
+                rm_merged = torch.cat([m1, m2], dim=0)
             self._by_bank[canon][sidecar.visit_step] = SoftcappedSwiGLUSidecar(
                 visit_step=sidecar.visit_step,
                 w_gate=torch.cat([existing.w_gate, sidecar.w_gate.to(dev)], dim=0),
@@ -696,6 +981,7 @@ class VisitStepSidecarBank:
                 slot_pass_scales=torch.cat([sm1, sm2], dim=1),
                 router_weights=rw_merged,
                 router_biases=rb_merged,
+                router_slot_mask=rm_merged,
                 post_conv_calibrated=existing.post_conv_calibrated and sidecar.post_conv_calibrated,
                 slot_calib_mask=torch.cat([cm1, cm2], dim=0),
             )
@@ -715,6 +1001,7 @@ class VisitStepSidecarBank:
                 slot_pass_scales=sc.slot_pass_scales.to(device=dev, dtype=torch.float32) if sc.slot_pass_scales is not None else None,
                 router_weights=sc.router_weights.to(device=dev, dtype=torch.float32) if sc.router_weights is not None else None,
                 router_biases=sc.router_biases.to(device=dev, dtype=torch.float32) if sc.router_biases is not None else None,
+                router_slot_mask=sc.router_slot_mask.to(device=dev, dtype=torch.float32) if sc.router_slot_mask is not None else None,
                 post_conv_calibrated=sc.post_conv_calibrated,
                 slot_calib_mask=sc.slot_calib_mask.to(device=dev, dtype=torch.float32) if sc.slot_calib_mask is not None else None,
             )
@@ -896,11 +1183,13 @@ class VisitStepSidecarBank:
                     wu_t = torch.tensor(entry["w_up"], dtype=torch.float32, device=device)
                     wd_t = torch.tensor(entry["w_down"], dtype=torch.float32, device=device)
 
-                    # Expand bare looped-layer keys ("17") across passes 0..2 when explicit pass_scale is set:
+                    # Expand bare looped-layer keys ("16") ONLY onto passes `p_i` with `ps_tuple[p_i] != 0.0`
+                    # so `"16"` (`pass_scale=[1,0,0]`) never collides with `"16@1"` (`pass_scale=[0,1,0]`) or runs dead GEMMs:
                     if not has_explicit_at and has_explicit_ps and loop_start <= coord.layer < loop_end:
                         target_coords = [
                             LoopSiteKey(layer=coord.layer, visit=p_i)
                             for p_i in range(topology.loop_passes)
+                            if ps_tuple[p_i] != 0.0
                         ]
                     else:
                         target_coords = [coord]

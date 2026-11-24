@@ -636,14 +636,16 @@ class SplitLseGlobalAttention:
             and k_far.dtype in (torch.float16, torch.bfloat16)
             and _cuda_sm_major(q_f.device) >= 8
         ):
-            q_fa = q_f.to(k_far.dtype).contiguous()
-            k_fa = (k_far.repeat_interleave(groups, dim=1) if groups > 1 else k_far).contiguous()
-            v_fa = (v_far.repeat_interleave(groups, dim=1) if groups > 1 else v_far).contiguous()
+            # Reshape `q` as `[B, H_kv, groups, d_h]` so FlashAttention-2 runs equal-head `[H_kv == H_kv]`
+            # tiles directly over `k_far` / `v_far` with `0` `repeat_interleave` HBM copies (`is_causal=False`).
+            q_fa = q_f.to(k_far.dtype).reshape(b_sz, h_kv, groups, d_h).contiguous()
+            k_fa = k_far.contiguous()
+            v_fa = v_far.contiguous()
             fa_res = torch.ops.aten._scaled_dot_product_flash_attention(
                 q_fa, k_fa, v_fa, 0.0, False, False, scale=scaling
             )
-            out_fa = fa_res[0].float()
-            lse_fa = fa_res[1].float().reshape(b_sz, h_q, 1, 1)
+            out_fa = fa_res[0].float().reshape(b_sz, h_q, 1, d_h)
+            lse_fa = fa_res[1][:, :, :groups].float().reshape(b_sz, h_q, 1, 1)
             return out_fa, lse_fa
 
         q_grp = q_f.reshape(b_sz, h_kv, groups, d_h)

@@ -40,7 +40,38 @@ IDEMPOTENCY_CACHE_MAXSIZE: int = 2048
 
 
 class DaemonBusyError(RuntimeError):
-    """Raised when an exclusive mutation (`reload_cartridge_bundle`) collides with active decode spans."""
+    """Raised when an exclusive mutation (`reload_cartridge_bundle` or `/lab/*`) collides with active work."""
+
+
+class _OwnerTrackingLock:
+    """Thin wrapper around `threading.Lock` tracking current owner thread for safe inter-chunk yields."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._owner_ident: int | None = None
+
+    def acquire(self, blocking: bool = True, timeout: float = -1.0) -> bool:
+        ok = self._lock.acquire(blocking, timeout) if timeout >= 0.0 else self._lock.acquire(blocking)
+        if ok:
+            self._owner_ident = threading.get_ident()
+        return ok
+
+    def release(self) -> None:
+        self._owner_ident = None
+        self._lock.release()
+
+    def locked(self) -> bool:
+        return self._lock.locked()
+
+    def is_owned_by_current_thread(self) -> bool:
+        return self._owner_ident == threading.get_ident()
+
+    def __enter__(self) -> _OwnerTrackingLock:
+        self.acquire()
+        return self
+
+    def __exit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None:
+        self.release()
 
 
 class _NoSignalUvicornServer(uvicorn.Server):
@@ -116,7 +147,7 @@ def _is_error_worker_reply(status_code: int, resp_obj: Any) -> bool:
 
 def _dispatch_jsonrpc_or_worker_payload(
     engine: Any,
-    lock: threading.Lock,
+    lock: Any,
     handler_fn: Any,
     payload: Any,
     *,
@@ -233,7 +264,7 @@ class InklingHttpDaemon:
         self.engine = engine
         self.host = str(host)
         self.requested_port = int(port)
-        self.lock = threading.Lock()
+        self.lock = _OwnerTrackingLock()
         self._handler_fn = handle_inkling_worker_request
         self.coalesce_window_s = max(0.0, float(coalesce_window_s))
         self.coalesce_target_batch = max(1, int(coalesce_target_batch))
@@ -259,6 +290,10 @@ class InklingHttpDaemon:
         self._stop_scheduler = False
         self._closed = False
         self._max_scheduler_batch_size = 0
+        self._active_decode_coro_count: int = 0
+        self._decode_tick_epoch: int = 0
+        self._prefill_yield_waiters: int = 0
+        self.interleaved_prefill_yields: int = 0
 
         self._completed_replies: TTLCache[str, tuple[int, Any]] = TTLCache(
             maxsize=IDEMPOTENCY_CACHE_MAXSIZE,
@@ -272,7 +307,9 @@ class InklingHttpDaemon:
         self._last_activity_monotonic: float = now_mono
         self.watchdog_triggered_reason: str | None = None
 
+        self._sched_thread: threading.Thread | None = None
         self.engine._slot_cancel_checker = self.is_slot_cancelled
+        self.engine._inter_chunk_yield_hook = self._yield_between_prefill_chunks
 
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -339,6 +376,45 @@ class InklingHttpDaemon:
         with self._sched_cond:
             self._lab_active = False
             self._sched_cond.notify_all()
+
+    def _yield_between_prefill_chunks(self, _slot_id: str) -> None:
+        """Yield `self.lock` between `512`-token prefill chunks when admissible `StepBatcher` decode
+        work is queued or active on other slots, keeping `_slot_id` protected in `_active_slot_ids`."""
+        if not self.lock.is_owned_by_current_thread():
+            return
+        if self._sched_thread is not None and threading.get_ident() == self._sched_thread.ident:
+            return
+        with self._sched_cond:
+            has_admissible_decode = self._active_decode_coro_count > 0 or any(
+                q.slot_id not in self._active_slot_ids for q in self._pending_spans
+            )
+            if self._stop_scheduler or self._lab_active or not has_admissible_decode:
+                return
+            prev_epoch = self._decode_tick_epoch
+            self.interleaved_prefill_yields += 1
+            self._prefill_yield_waiters += 1
+            self._sched_cond.notify_all()
+
+        self.lock.release()
+        try:
+            with self._sched_cond:
+                self._sched_cond.notify_all()
+                self._sched_cond.wait_for(
+                    lambda: (
+                        self._decode_tick_epoch > prev_epoch
+                        or self._stop_scheduler
+                        or self._lab_active
+                        or (
+                            self._active_decode_coro_count == 0
+                            and not any(q.slot_id not in self._active_slot_ids for q in self._pending_spans)
+                        )
+                    ),
+                    timeout=0.05,
+                )
+        finally:
+            with self._sched_cond:
+                self._prefill_yield_waiters = max(0, self._prefill_yield_waiters - 1)
+            self.lock.acquire()
 
     def _is_busy(self) -> bool:
         if self._http_inflight_count > 0 or bool(self._inflight_requests):
@@ -716,6 +792,8 @@ class InklingHttpDaemon:
         with self._sched_cond:
             if self._stop_scheduler:
                 raise RuntimeError("InklingHttpDaemon continuous-batching scheduler is shutting down")
+            if self._lab_active:
+                raise DaemonBusyError("Cannot execute worker RPC while an exclusive /lab/* GPU job is active")
             if slot_id in self._cancelled_slot_ids or any(
                 slot_id.startswith(pfx) for pfx in self._cancelled_prefixes
             ):
@@ -726,14 +804,19 @@ class InklingHttpDaemon:
 
     def execute_worker_request(self, req: dict[str, Any]) -> dict[str, Any]:
         """Execute a worker `{op: ...}` payload, co-batching concurrent `generate_span` / `generate_span_batch`
-        requests across `[B, 1, D]` decode ticks while interleaving short slot ops per token step."""
+        requests across `[B, 1, D]` decode ticks while interleaving `512`-token prefill chunks."""
         op = req.get("op")
+        with self._sched_cond:
+            if self._lab_active:
+                raise DaemonBusyError(
+                    f"Cannot execute worker op {op!r} while an exclusive /lab/* GPU job is active"
+                )
+            if op == "reload_cartridge_bundle" and (self._active_slot_ids or self._pending_spans):
+                raise DaemonBusyError(
+                    "Cannot reload_cartridge_bundle while active decode spans or lab jobs are in flight"
+                )
+
         if op == "reload_cartridge_bundle":
-            with self._sched_cond:
-                if self._active_slot_ids or self._pending_spans or self._lab_active:
-                    raise DaemonBusyError(
-                        "Cannot reload_cartridge_bundle while active decode spans or lab jobs are in flight"
-                    )
             with self.lock:
                 return self._handler_fn(self.engine, req)
 
@@ -763,6 +846,10 @@ class InklingHttpDaemon:
             with self._sched_cond:
                 if self._stop_scheduler:
                     raise RuntimeError("InklingHttpDaemon continuous-batching scheduler is shutting down")
+                if self._lab_active:
+                    raise DaemonBusyError(
+                        "Cannot execute generate_span_batch while an exclusive /lab/* GPU job is active"
+                    )
                 self._pending_spans.extend(q_items)
                 self._sched_cond.notify_all()
             outputs: list[dict[str, Any]] = []
@@ -776,6 +863,10 @@ class InklingHttpDaemon:
             with self._sched_cond:
                 while sib_slot_id in self._active_slot_ids and not self._stop_scheduler:
                     self._sched_cond.wait(timeout=0.05)
+                if self._lab_active:
+                    raise DaemonBusyError(
+                        "Cannot execute generate_deflated_siblings while an exclusive /lab/* GPU job is active"
+                    )
                 if sib_slot_id in self._cancelled_slot_ids or any(
                     sib_slot_id.startswith(pfx) for pfx in self._cancelled_prefixes
                 ):
@@ -800,14 +891,29 @@ class InklingHttpDaemon:
                         self._sched_cond.wait(timeout=0.05)
             while touched and (touched & self._active_slot_ids) and not self._stop_scheduler:
                 self._sched_cond.wait(timeout=0.05)
+            if self._lab_active:
+                raise DaemonBusyError(
+                    f"Cannot execute worker op {op!r} while an exclusive /lab/* GPU job is active"
+                )
+            for t_sid in touched:
+                if t_sid in self._cancelled_slot_ids or any(
+                    t_sid.startswith(pfx) for pfx in self._cancelled_prefixes
+                ):
+                    raise RuntimeError(f"Cancelled kv_slot {t_sid}")
+            if touched:
+                self._active_slot_ids.update(touched)
             if op == "page_inactive_slots" and self._active_slot_ids:
-                raw_active = req.get("active_kv_slots")
-                if isinstance(raw_active, list):
+                other_active = sorted(self._active_slot_ids - touched)
+                if other_active:
                     effective_req = dict(req)
-                    effective_req["active_kv_slots"] = [*raw_active, *sorted(self._active_slot_ids)]
+                    effective_req["protected_kv_slots"] = other_active
 
-        with self.lock:
-            return self._handler_fn(self.engine, effective_req)
+        try:
+            with self.lock:
+                return self._handler_fn(self.engine, effective_req)
+        finally:
+            if touched:
+                self._release_slots(sorted(touched))
 
     def _pop_admissible_pending_locked(self) -> list[_QueuedSpanRequest]:
         admitted: list[_QueuedSpanRequest] = []
@@ -860,12 +966,18 @@ class InklingHttpDaemon:
         active_coros: list[_ActiveSpanCoroutine] = []
         while True:
             with self._sched_cond:
-                while not active_coros and not self._pending_spans and not self._stop_scheduler:
+                self._active_decode_coro_count = len(active_coros)
+                while (
+                    (not active_coros and (not self._pending_spans or self._lab_active))
+                    and not self._stop_scheduler
+                ):
                     self._sched_cond.wait()
                 if self._stop_scheduler and not active_coros and not self._pending_spans:
+                    self._active_decode_coro_count = 0
                     break
                 if (
                     not active_coros
+                    and self._prefill_yield_waiters == 0
                     and self.coalesce_window_s > 0.0
                     and 0 < len(self._pending_spans) < self.coalesce_target_batch
                     and not self._stop_scheduler
@@ -873,6 +985,7 @@ class InklingHttpDaemon:
                     deadline = time.monotonic() + self.coalesce_window_s
                     while (
                         len(self._pending_spans) < self.coalesce_target_batch
+                        and self._prefill_yield_waiters == 0
                         and not self._stop_scheduler
                     ):
                         rem = deadline - time.monotonic()
@@ -906,8 +1019,12 @@ class InklingHttpDaemon:
                 self._release_slots(early_released)
 
             active_coros = self._abort_cancelled_coros(active_coros)
-            if not active_coros:
-                continue
+            with self._sched_cond:
+                self._active_decode_coro_count = len(active_coros)
+                if not active_coros:
+                    self._decode_tick_epoch += 1
+                    self._sched_cond.notify_all()
+                    continue
 
             b_cur = len(active_coros)
             if b_cur > self._max_scheduler_batch_size:
@@ -928,6 +1045,10 @@ class InklingHttpDaemon:
                             ac.item.future.set_exception(exc)
                         finished_slots.append(ac.item.slot_id)
                     active_coros = []
+                    with self._sched_cond:
+                        self._active_decode_coro_count = 0
+                        self._decode_tick_epoch += 1
+                        self._sched_cond.notify_all()
                     self._release_slots(finished_slots)
                     continue
 
@@ -952,6 +1073,10 @@ class InklingHttpDaemon:
                         ac.item.future.set_exception(exc)
                         finished_slots.append(ac.item.slot_id)
             active_coros = next_active
+            with self._sched_cond:
+                self._active_decode_coro_count = len(active_coros)
+                self._decode_tick_epoch += 1
+                self._sched_cond.notify_all()
             self._release_slots(finished_slots)
 
     def _run_uvicorn(self) -> None:
@@ -990,6 +1115,8 @@ class InklingHttpDaemon:
             self._sock.close()
         if getattr(self.engine, "_slot_cancel_checker", None) == self.is_slot_cancelled:
             self.engine._slot_cancel_checker = None
+        if getattr(self.engine, "_inter_chunk_yield_hook", None) == self._yield_between_prefill_chunks:
+            self.engine._inter_chunk_yield_hook = None
         with self._sched_cond:
             self._stop_scheduler = True
             while self._pending_spans:
