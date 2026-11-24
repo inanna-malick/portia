@@ -4,12 +4,21 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator
 import copy
 from dataclasses import dataclass
+import os
+from pathlib import Path
+import sys
 from types import MethodType
 from typing import Any
 
 import torch
 import torch.nn as nn
 
+from qwen_worker.checkpoint import (
+    _load_causal_lm_checked,
+    _resolve_hf_repo_cache,
+    _resolve_startup_load_dtype,
+    _set_hf_download_progress,
+)
 from .banks import (
     BASE_BANK,
     INKLING_2_MINI_HIDDEN_SIZE,
@@ -19,6 +28,7 @@ from .banks import (
     SpliceRegime,
     visit_to_cache_idx,
 )
+from .checkpoint import resolve_local_or_hf_checkpoint
 
 VISIT_41_COMMITMENT_IDX: int = 41
 _CUDA_SM_MAJOR_CACHE: dict[int, int] = {}
@@ -324,6 +334,178 @@ def patch_inkling_experts_sync_free(
         patched_entries.append((experts, had_attr, prev_fwd))
 
     return ExpertsSyncFreePatchHandle(patched_entries, mode=mode, bmm_max_tokens=bmm_cap)
+
+
+def load_inkling_text_checkpoint(
+    checkpoint_dir: Path | str,
+    *,
+    device: str | torch.device | None = None,
+    dtype: torch.dtype | None = None,
+    local_files_only: bool | None = None,
+) -> tuple[Any, Any, str | None]:
+    """Load text-only `Inkling2LoopForCausalLM` (skipping unused `vision_tower` weights on VLM configs)
+    with `accelerate` meta-device GPU dispatch (`device_map={"": resolved_dev}`), sync-free MoE patching,
+    and fast `AutoTokenizer` resolution."""
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    os.environ.setdefault("TRANSFORMERS_NO_TORCHVISION", "1")
+    os.environ.setdefault("TRANSFORMERS_NO_TF", "1")
+
+    import transformers
+    from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
+    from transformers.models.inkling2_loop import Inkling2LoopForCausalLM, Inkling2LoopTextConfig
+    from transformers.utils.hub import cached_file
+
+    transformers.utils.logging.set_verbosity_error()
+    _set_hf_download_progress(False, transformers)
+
+    requested = str(checkpoint_dir).strip()
+    if not requested:
+        raise ValueError("checkpoint_dir must be non-empty")
+
+    if device is not None and str(device).strip():
+        resolved_dev = str(device).strip()
+    else:
+        env_dev = os.environ.get("PORTIA_DEVICE", "").strip().lower()
+        if env_dev in ("cpu", "mps") or env_dev.startswith("cuda"):
+            resolved_dev = env_dev
+        else:
+            use_cuda = bool(getattr(torch, "cuda", None) and torch.cuda.is_available())
+            resolved_dev = "cuda:0" if use_cuda else "cpu"
+
+    is_cuda = resolved_dev.startswith("cuda")
+    dm_dev = "cuda:0" if resolved_dev == "cuda" else resolved_dev
+    if is_cuda:
+        torch.set_float32_matmul_precision("high")
+
+    if dtype is not None:
+        eff_dtype: torch.dtype | None = dtype
+    elif os.environ.get("PORTIA_DTYPE", "").strip():
+        eff_dtype = _resolve_startup_load_dtype(torch)
+    elif is_cuda:
+        eff_dtype = torch.bfloat16
+    else:
+        eff_dtype = None
+
+    cand_path = Path(requested)
+    attempts: list[tuple[str, bool]] = []
+    if cand_path.exists():
+        if (cand_path / "snapshots").is_dir():
+            snap_dir = _resolve_hf_repo_cache(cand_path)
+            local_target = snap_dir if snap_dir is not None else str(cand_path.resolve())
+        elif cand_path.name == "snapshots" and cand_path.is_dir():
+            snap_dir = _resolve_hf_repo_cache(cand_path.parent)
+            local_target = snap_dir if snap_dir is not None else str(cand_path.resolve())
+        elif cand_path.is_file():
+            local_target = str(cand_path.parent.resolve())
+        else:
+            local_target = str(cand_path.resolve())
+        eff_local = True if local_files_only is None else bool(local_files_only)
+        attempts.append((local_target, eff_local))
+    else:
+        resolved_hint: str | None = None
+        try:
+            ckpt_spec = resolve_local_or_hf_checkpoint(requested, allow_remote_download=False)
+            resolved_hint = str(ckpt_spec.resolved_dir)
+        except FileNotFoundError:
+            resolved_hint = None
+
+        if local_files_only is True:
+            attempts.append((resolved_hint or requested, True))
+        elif local_files_only is False:
+            if resolved_hint is not None:
+                attempts.append((resolved_hint, True))
+            attempts.append((requested, False))
+        else:
+            attempts.append((resolved_hint or requested, True))
+            attempts.append((requested, False))
+
+    last_exc: Exception | None = None
+    for idx, (target_id, only_local) in enumerate(attempts):
+        is_last_attempt = idx == len(attempts) - 1
+        if not only_local:
+            sys.stderr.write(
+                f"[portia-worker] Downloading {requested} to HuggingFace cache (first-time setup)...\n"
+            )
+            sys.stderr.flush()
+            _set_hf_download_progress(True, transformers)
+        try:
+            target_path = Path(target_id)
+            if target_path.is_dir():
+                cfg_dir = target_path.resolve()
+            else:
+                cfg_file = cached_file(target_id, "config.json", local_files_only=only_local)
+                if cfg_file is None:
+                    raise FileNotFoundError(f"Unable to resolve config.json for {target_id!r}")
+                cfg_dir = Path(cfg_file).resolve().parent
+
+            auto_cfg = AutoConfig.from_pretrained(str(cfg_dir), local_files_only=True)
+            loaded_revision: str | None = (
+                cfg_dir.name
+                if cfg_dir.parent.name == "snapshots"
+                else getattr(auto_cfg, "_commit_hash", None)
+            )
+            is_local_dir = target_path.is_dir()
+
+            model_kwargs: dict[str, Any] = {
+                "local_files_only": only_local,
+                "low_cpu_mem_usage": True,
+            }
+            if loaded_revision is not None and not is_local_dir:
+                model_kwargs["revision"] = loaded_revision
+            if eff_dtype is not None:
+                model_kwargs["dtype"] = eff_dtype
+            if is_cuda:
+                model_kwargs["device_map"] = {"": dm_dev}
+
+            text_cfg = getattr(auto_cfg, "text_config", None)
+            if text_cfg is not None:
+                vlm_key_mapping = {
+                    r"^model\.language_model\.embed_tokens\.embed_norm\.": "model.embed_norm.",
+                    r"^model\.language_model\.(.*\.(?:convolution|sconv)\.weight_proj)\.weight$": r"model.\1",
+                    r"^model\.language_model\.": "model.",
+                }
+                model = _load_causal_lm_checked(
+                    Inkling2LoopForCausalLM,
+                    str(target_id),
+                    config=text_cfg,
+                    key_mapping=vlm_key_mapping,
+                    **model_kwargs,
+                )
+            elif isinstance(auto_cfg, Inkling2LoopTextConfig) or getattr(auto_cfg, "model_type", "") == "inkling2_loop_text":
+                model = _load_causal_lm_checked(
+                    Inkling2LoopForCausalLM,
+                    str(target_id),
+                    config=auto_cfg,
+                    **model_kwargs,
+                )
+            else:
+                model = _load_causal_lm_checked(
+                    AutoModelForCausalLM,
+                    str(target_id),
+                    config=auto_cfg,
+                    **model_kwargs,
+                )
+
+            if not is_cuda:
+                model = model.to(resolved_dev)
+            model.eval()
+            patch_inkling_experts_sync_free(model)
+
+            tok_kwargs: dict[str, Any] = {"local_files_only": only_local}
+            if loaded_revision is not None and not is_local_dir:
+                tok_kwargs["revision"] = loaded_revision
+            tokenizer = AutoTokenizer.from_pretrained(str(target_id), **tok_kwargs)
+            return model, tokenizer, loaded_revision
+        except Exception as exc:  # noqa: BLE001
+            last_exc = exc
+            if is_last_attempt:
+                raise
+        finally:
+            if not only_local:
+                _set_hf_download_progress(False, transformers)
+
+    assert last_exc is not None
+    raise last_exc
 
 
 def prepare_sync_free_inkling_cache(
@@ -955,6 +1137,7 @@ __all__ = [
     "execute_visit_subblocks",
     "inkling_experts_bmm_forward",
     "inkling_experts_grouped_mm_forward",
+    "load_inkling_text_checkpoint",
     "patch_inkling_experts_sync_free",
     "prepare_sync_free_inkling_cache",
     "run_48_visit_pass",

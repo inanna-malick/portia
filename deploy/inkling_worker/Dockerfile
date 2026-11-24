@@ -16,16 +16,29 @@ RUN apt-get update && apt-get install --no-install-recommends -y git ripgrep cur
     tar -C /usr/local/bin -xzf /tmp/jj.tgz ./jj && jj --version && rm -rf /var/lib/apt/lists/* /tmp/jj.tgz
 
 FROM dependencies
+COPY --from=ghcr.io/astral-sh/uv:0.6 /uv /bin/uv
+
 ENV TRANSFORMERS_NO_TORCHVISION=1 \
     TRANSFORMERS_NO_TF=1 \
     TOKENIZERS_PARALLELISM=false \
-    HF_XET_HIGH_PERFORMANCE=1
+    HF_XET_HIGH_PERFORMANCE=1 \
+    PYTHONPATH=/opt/portia/scripts \
+    PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+    TORCHINDUCTOR_FX_GRAPH_CACHE=1 \
+    TORCHINDUCTOR_CACHE_DIR=/workspace/.inductor_cache \
+    TRITON_CACHE_DIR=/workspace/.triton_cache
 
-# Pre-bake openssh-server so dstack-runner starts immediately with zero runtime apt-get.
+# Pre-bake openssh-server + tini so dstack-runner starts immediately with zero runtime apt-get.
 RUN apt-get update && \
-    DEBIAN_FRONTEND=noninteractive apt-get install --no-install-recommends -y openssh-server && \
-    mkdir -p /var/run/sshd && \
+    DEBIAN_FRONTEND=noninteractive apt-get install --no-install-recommends -y openssh-server tini && \
+    mkdir -p /var/run/sshd /tmp/portia_blobs && \
     rm -rf /var/lib/apt/lists/*
+
+RUN UV_COMPILE_BYTECODE=1 uv pip install --system --break-system-packages --no-cache \
+    'fastapi>=0.115.0,<1.0' \
+    'uvicorn>=0.34.0,<1.0' \
+    'cachetools>=5.5.0,<9.0' \
+    'httpx>=0.27.0,<1.0'
 
 WORKDIR /opt/portia
 COPY scripts /opt/portia/scripts
@@ -42,5 +55,7 @@ LABEL org.opencontainers.image.source="https://github.com/inanna-malick/portia" 
       org.opencontainers.image.revision="$SOURCE_REVISION"
 
 EXPOSE 18880
-ENTRYPOINT ["python", "/opt/portia/scripts/portia_inkling_stdio_worker.py"]
+HEALTHCHECK --interval=10s --timeout=5s --start-period=60s --retries=6 \
+    CMD curl -fsS http://127.0.0.1:18880/health >/dev/null || exit 1
+ENTRYPOINT ["/usr/bin/tini", "--", "python", "/opt/portia/scripts/portia_inkling_stdio_worker.py"]
 CMD ["--http-host", "0.0.0.0", "--http-port", "18880"]

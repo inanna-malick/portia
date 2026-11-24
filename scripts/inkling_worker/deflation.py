@@ -83,13 +83,18 @@ def load_deflation_safetensors_cached(
     safetensors_path: Path | str | None,
     *,
     spec_sha16: str | None = None,
+    cache_key_override: str | None = None,
     d_model: int | None = None,
 ) -> CachedDeflationBasis:
     """Load `"basis"` (`[k, D]`) and optional `"mu_bg"`, `"sigma_inv"` from `.safetensors`,
     caching in an LRU dict keyed by `spec_sha16` for zero JSON float transmission (`D1`)."""
     from safetensors.torch import load_file
 
-    sha_key = str(spec_sha16).strip() if spec_sha16 is not None else ""
+    sha_key = (
+        str(cache_key_override).strip()
+        if cache_key_override is not None and str(cache_key_override).strip()
+        else (str(spec_sha16).strip() if spec_sha16 is not None else "")
+    )
     if sha_key and sha_key in _DEFLATION_SAFETENSORS_LRU:
         entry = _DEFLATION_SAFETENSORS_LRU[sha_key]
         _DEFLATION_SAFETENSORS_LRU.move_to_end(sha_key)
@@ -128,6 +133,8 @@ def load_deflation_safetensors_cached(
         return tensors.get(base_name)
 
     raw_basis = _pick_tensor("basis")
+    if raw_basis is None:
+        raw_basis = _pick_tensor("prior_whitened_vectors")
     raw_mu = _pick_tensor("mu_bg")
     raw_sigma_inv = _pick_tensor("sigma_inv")
     raw_sigma_inv_sqrt = _pick_tensor("sigma_inv_sqrt")
@@ -775,6 +782,7 @@ class Visit41DeflationStepper:
         device: torch.device | str = "cpu",
         max_tokens: int = 64,
         prior_turn_history: Sequence[torch.Tensor] = (),
+        blob_store: Any = None,
     ) -> Visit41DeflationStepper | None:
         """Construct an armed `Visit41DeflationStepper` from `Visit41DeflationWireSpec` JSON or `.safetensors`."""
         if raw_spec is None:
@@ -788,18 +796,33 @@ class Visit41DeflationStepper:
         spec_sha16 = str(spec_sha16_raw).strip() if spec_sha16_raw is not None and str(spec_sha16_raw).strip() else None
         st_path_raw = raw_spec.get("safetensors_path")
         st_path = str(st_path_raw).strip() if st_path_raw is not None and str(st_path_raw).strip() else None
+        st_blob_raw = raw_spec.get("safetensors_blob_sha256")
+        st_blob_sha = str(st_blob_raw).strip() if st_blob_raw is not None and str(st_blob_raw).strip() else None
 
         mu_bg = torch.zeros((d_model,), dtype=torch.float64, device=device)
         sigma_inv_sqrt: torch.Tensor | None = None
         sigma_inv_is_identity = True
         basis_rows_list: list[torch.Tensor] = []
 
-        if st_path is not None or (spec_sha16 is not None and spec_sha16 in _DEFLATION_SAFETENSORS_LRU):
+        cached: CachedDeflationBasis | None = None
+        if st_blob_sha is not None:
+            if blob_store is None:
+                raise ValueError("safetensors_blob_sha256 requires an active BlobStore")
+            resolved_blob = blob_store.require_path(st_blob_sha)
+            cached = load_deflation_safetensors_cached(
+                resolved_blob,
+                spec_sha16=spec_sha16,
+                cache_key_override=f"blob:{st_blob_sha}",
+                d_model=d_model,
+            )
+        elif st_path is not None:
             cached = load_deflation_safetensors_cached(
                 st_path,
                 spec_sha16=spec_sha16,
                 d_model=d_model,
             )
+
+        if cached is not None:
             if cached.mu_bg is not None:
                 mu_bg = cached.mu_bg.to(device=device, dtype=torch.float64)
             if cached.sigma_inv_sqrt is not None:

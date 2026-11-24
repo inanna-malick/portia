@@ -32,6 +32,7 @@ from .grammar import (
     PlainVocabCodec,
     build_ll_tokenizer,
 )
+from .inkling_loop_pass import load_inkling_text_checkpoint
 from .utf8_stream import IncrementalUtf8Decoder
 
 __all__ = [
@@ -54,6 +55,7 @@ __all__ = [
     "build_ll_tokenizer",
     "canonical_manifest_bank",
     "coord_to_visit_step",
+    "load_inkling_text_checkpoint",
     "normalize_bank_key",
     "parse_canonical_site_key",
     "resolve_fallback_bank_key",

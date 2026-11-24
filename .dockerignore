@@ -1,0 +1,17 @@
+# Keep Docker build context lean (~3 MB: only scripts/ and deploy/inkling_worker/ are copied).
+*
+!/scripts/
+!/scripts/**
+!/deploy/
+!/deploy/inkling_worker/
+!/deploy/inkling_worker/**
+
+# Strip bytecode and scratch artifacts inside included trees
+**/__pycache__/
+**/*.py[cod]
+**/.pytest_cache/
+**/.ruff_cache/
+**/.mypy_cache/
+**/*.sqlite
+**/*.sqlite-shm
+**/*.sqlite-wal

@@ -1,6 +1,7 @@
 """Offline miniature `Inkling2Loop` (`D = 64`, `24 -> 48` visits) self-test entry point (`ADR-08`, `ADR-10`)."""
 from __future__ import annotations
 
+import copy
 import json
 import os
 from pathlib import Path
@@ -47,7 +48,8 @@ def build_miniature_inkling_components(
     """Build deterministic miniature `D = 64`, `24 -> 48`-visit `Inkling2LoopForCausalLM` + `15`-token `tml_v0` tokenizer."""
     global _CACHED_MINI_FIXTURE
     if vocab_full and seed == 17 and _CACHED_MINI_FIXTURE is not None:
-        return _CACHED_MINI_FIXTURE
+        cached_model, cached_hf_tok, cached_ll_tok = _CACHED_MINI_FIXTURE
+        return copy.deepcopy(cached_model), cached_hf_tok, cached_ll_tok
 
     from tokenizers import AddedToken, Tokenizer, decoders, models, pre_tokenizers
     import torch
@@ -134,7 +136,7 @@ def build_miniature_inkling_components(
 
         ll_tok = build_ll_tokenizer(hf_tok)
         if vocab_full and seed == 17:
-            _CACHED_MINI_FIXTURE = (model, hf_tok, ll_tok)
+            _CACHED_MINI_FIXTURE = (copy.deepcopy(model), hf_tok, ll_tok)
     return model, hf_tok, ll_tok
 
 

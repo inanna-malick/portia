@@ -926,6 +926,7 @@ def capture_visit48_safetensors(
         "visit_steps_json": json.dumps(selected_steps),
         "first_unforced_locus": str(first_unforced_locus),
     }
+    out_path.parent.mkdir(parents=True, exist_ok=True)
     save_file(tensors_to_save, str(out_path), metadata=metadata)
     sha256_hex = hashlib.sha256(out_path.read_bytes()).hexdigest()
     return {

@@ -11,7 +11,11 @@ from .attention_kernels import (
 )
 from .batching import (
     DEFAULT_DEFLATOR_STEM_TOKENS,
+    BlobDigestMismatchError,
+    BlobNotFoundError,
+    BlobStore,
     ContinuousStepBatcher,
+    DaemonBusyError,
     DeflationTurnSummary,
     GpuVisit41DeflationStepper,
     InklingHttpDaemon,
@@ -19,9 +23,11 @@ from .batching import (
     TwoStageDeflatedSiblingsResult,
     append_cgs2_orthonormal_column,
     combine_split_lse,
+    mount_lab_routes,
     run_deflated_siblings_two_stage,
     run_inkling_http_daemon,
     save_deflation_basis_safetensors,
+    validate_sha256_hex,
 )
 from .deflation import (
     DEFAULT_CARRIER_SPIKE_RMS_CLIP,
@@ -76,12 +82,16 @@ from .sidecar_banks import (
 from .visit48_capture import PORTIA_INKLING_VISIT48_SCHEMA_V1, capture_visit48_safetensors
 
 __all__ = [
+    "BlobDigestMismatchError",
+    "BlobNotFoundError",
+    "BlobStore",
     "CachedDeflationBasis",
     "ConformalGateSpec",
     "ContinuousStepBatcher",
     "DEFAULT_CARRIER_SPIKE_RMS_CLIP",
     "DEFAULT_DEFLATOR_STEM_TOKENS",
     "DEFAULT_MAX_RUT_LAG",
+    "DaemonBusyError",
     "DeflationTurnSummary",
     "EXO_CHANNEL_TOKEN_IDS",
     "EXO_CHANNEL_TOKEN_STRINGS",
@@ -124,6 +134,7 @@ __all__ = [
     "inkling_experts_bmm_forward",
     "inkling_experts_grouped_mm_forward",
     "load_deflation_safetensors_cached",
+    "mount_lab_routes",
     "patch_inkling_experts_sync_free",
     "precompensate_w_down_for_shortconv",
     "project_vocab_rows_to_inkling_hypersphere",
@@ -137,5 +148,6 @@ __all__ = [
     "softcapped_gate_zener",
     "strip_completed_thinking_spans",
     "tokenize_tml_v0_wire_text",
+    "validate_sha256_hex",
     "whiten_visit41_vector",
 ]

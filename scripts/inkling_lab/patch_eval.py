@@ -946,7 +946,10 @@ def run_patch_eval_spec(
         if w_kind == "unpatched_stock":
             p_cnt, t_cnt = _run_arm_prompts()
         elif w_kind == "safetensors_overlay":
-            st_path = Path(w_spec["safetensors_path"])
+            raw_st_path = w_spec.get("safetensors_path") or w_spec.get("path")
+            if not raw_st_path:
+                raise ValueError(f"safetensors_overlay arm {arm_name!r} missing 'safetensors_path'/'path'")
+            st_path = Path(raw_st_path)
             is_delta = bool(w_spec.get("is_delta", False))
             guard = InMemorySafetensorsOverlayGuard(model, st_path, is_delta=is_delta)
             with guard:
@@ -954,7 +957,10 @@ def run_patch_eval_spec(
             arm_restore_diff = guard.max_restore_abs_diff
             max_restore_err = max(max_restore_err, arm_restore_diff)
         elif w_kind == "cartridge_manifest":
-            m_path = Path(w_spec["manifest_path"])
+            raw_m_path = w_spec.get("manifest_path") or w_spec.get("path")
+            if not raw_m_path:
+                raise ValueError(f"cartridge_manifest arm {arm_name!r} missing 'manifest_path'/'path'")
+            m_path = Path(raw_m_path)
             raw_cart = json.loads(m_path.read_text(encoding="utf-8"))
             sc_bank = VisitStepSidecarBank.from_cartridge_manifest(
                 raw_cart,

@@ -375,6 +375,37 @@ def append_turn_anchor_states_safetensors(
     return base_id
 
 
+def write_turn_anchor_states_blob_file(
+    out_path: Path,
+    mlp_in_rows: list[torch.Tensor],
+    resid_post_rows: list[torch.Tensor],
+    site_steps: list[int],
+) -> Path:
+    """Write a standalone `[K, n_sites, D]` `bfloat16` `states.safetensors` file without polluting
+    the append-stream `_STATES_SAFETENSORS_CACHE`."""
+    if not mlp_in_rows or len(mlp_in_rows) != len(resid_post_rows):
+        raise ValueError("mlp_in_rows and resid_post_rows must be non-empty and equal length")
+    new_z = torch.stack([t.detach().to(device="cpu", dtype=torch.bfloat16) for t in mlp_in_rows], dim=0).contiguous()
+    new_h = torch.stack([t.detach().to(device="cpu", dtype=torch.bfloat16) for t in resid_post_rows], dim=0).contiguous()
+    if new_z.ndim != 3 or new_h.shape != new_z.shape:
+        raise ValueError(f"Invalid anchor tensor shapes mlp_in={tuple(new_z.shape)} resid_post={tuple(new_h.shape)}")
+    k_new, n_sites, d_model = int(new_z.shape[0]), int(new_z.shape[1]), int(new_z.shape[2])
+    site_visits_t = torch.tensor([int(s) for s in site_steps], dtype=torch.int16).contiguous()
+    buf = _StatesStreamBuffer(
+        n_rows=k_new,
+        n_sites=n_sites,
+        d_model=d_model,
+        site_visits_i16=site_visits_t,
+        sv_bytes=_tensor_raw_bytes(site_visits_t),
+        z_bytes=bytearray(_tensor_raw_bytes(new_z)),
+        h_bytes=bytearray(_tensor_raw_bytes(new_h)),
+        dirty=True,
+        file_sig=None,
+    )
+    _write_states_buffer_to_disk(Path(out_path), buf)
+    return Path(out_path)
+
+
 def _build_option_c_span_records(
     *,
     open_thinking_envelope: bool,
@@ -572,6 +603,11 @@ class ContinuousStepBatcher:
         self._can_use_layer_wrappers: bool = self._init_layer_wrappers()
         self.max_observed_batch_size: int = 0
         self.total_batched_steps: int = 0
+
+    def refresh_layer_wrappers(self) -> None:
+        """Rebuild cached `SidecarMoEWrapper` instances after a cartridge hot-swap (`reload_cartridge_bundle`)."""
+        self._layer_wrappers.clear()
+        self._can_use_layer_wrappers = self._init_layer_wrappers()
 
     def _init_layer_wrappers(self) -> bool:
         sb = self.engine.sidecar_bank
@@ -989,13 +1025,16 @@ class ContinuousStepBatcher:
 
         raw_anchor_kinds = req.get("capture_anchor_kinds") or []
         parsed_anchor_kinds = [normalize_anchor_kind(k) for k in raw_anchor_kinds]
+        emit_states_blob = bool(req.get("emit_states_blob", False))
         raw_states_out = req.get("states_safetensors_out")
         states_out_path = (
             Path(str(raw_states_out))
             if raw_states_out is not None and str(raw_states_out).strip()
             else None
         )
-        need_anchors = bool(parsed_anchor_kinds) or (states_out_path is not None)
+        if states_out_path is not None:
+            states_out_path.parent.mkdir(parents=True, exist_ok=True)
+        need_anchors = bool(parsed_anchor_kinds) or (states_out_path is not None) or emit_states_blob
         if need_anchors and not parsed_anchor_kinds:
             parsed_anchor_kinds = ["turn_open_think" if open_thinking_envelope else "cot_end_handoff"]
         anchor_site_steps: list[int] | None = (
@@ -1025,6 +1064,7 @@ class ContinuousStepBatcher:
                 max_tokens=deflator_budget,
                 stem_tokens=deflator_budget,
                 prior_turn_history=prior_v41_hist,
+                blob_store=getattr(eng, "blob_store", None),
             )
         else:
             deflator = GpuVisit41DeflationStepper(
@@ -1062,6 +1102,9 @@ class ContinuousStepBatcher:
         ) -> tuple[dict[str, dict[str, list[float]]], tuple[torch.Tensor, torch.Tensor] | None]:
             if not chunk_ids:
                 return {}, None
+            cancel_fn = getattr(eng, "_check_slot_cancelled", None)
+            if cancel_fn is not None:
+                cancel_fn(slot_id)
             if len(chunk_ids) == 1:
                 step_res = yield BatchStepCursor(
                     slot=slot,
@@ -1510,6 +1553,7 @@ class ContinuousStepBatcher:
             slot.snapshots.save_snapshot(str(post_snap_id), slot)
 
         visit41_anchor_id: int | None = None
+        states_blob_sha256: str | None = None
         if need_anchors and anchor_site_steps is not None:
             fallback_anc = (
                 captured_anchors_by_kind.get(AnchorKind.TURN_OPEN_THINK.value)
@@ -1537,6 +1581,13 @@ class ContinuousStepBatcher:
                     )
                 else:
                     base_aid = eng._allocate_ephemeral_anchor_ids(len(z_rows))
+                if emit_states_blob:
+                    blob_store = getattr(eng, "blob_store", None)
+                    if blob_store is None:
+                        raise RuntimeError("emit_states_blob requires an active BlobStore on engine")
+                    tmp_st = blob_store.new_temp_path(prefix=".turn_states_", suffix=".safetensors")
+                    write_turn_anchor_states_blob_file(tmp_st, z_rows, h_rows, anchor_site_steps)
+                    states_blob_sha256, _ = blob_store.commit_local_file(tmp_st)
                 visit41_anchor_id = int(base_aid + v41_offset)
 
         spans = _build_option_c_span_records(
@@ -1583,6 +1634,8 @@ class ContinuousStepBatcher:
             out["v41_whitened_max_lag4_cos"] = float(v41_max_lag4_cos)
         if visit41_anchor_id is not None:
             out["visit41_anchor_id"] = int(visit41_anchor_id)
+        if states_blob_sha256 is not None:
+            out["states_blob_sha256"] = states_blob_sha256
         return out
 
     def run_single_span(self, req: dict[str, Any], *, kv_slot: str = "default") -> dict[str, Any]:
@@ -1832,13 +1885,16 @@ class ContinuousStepBatcher:
 
         raw_anchor_kinds = base_turn.get("capture_anchor_kinds") or []
         parsed_anchor_kinds = [normalize_anchor_kind(k) for k in raw_anchor_kinds]
+        emit_states_blob = bool(base_turn.get("emit_states_blob", False))
         raw_states_out = base_turn.get("states_safetensors_out")
         states_out_path = (
             Path(str(raw_states_out))
             if raw_states_out is not None and str(raw_states_out).strip()
             else None
         )
-        need_anchors = bool(parsed_anchor_kinds) or (states_out_path is not None)
+        if states_out_path is not None:
+            states_out_path.parent.mkdir(parents=True, exist_ok=True)
+        need_anchors = bool(parsed_anchor_kinds) or (states_out_path is not None) or emit_states_blob
         if need_anchors and not parsed_anchor_kinds:
             parsed_anchor_kinds = [
                 AnchorKind.TURN_OPEN_THINK.value
@@ -1917,6 +1973,7 @@ class ContinuousStepBatcher:
                 max_tokens=stem_tokens,
                 stem_tokens=stem_tokens,
                 prior_turn_history=prior_v41_hist,
+                blob_store=getattr(eng, "blob_store", None),
             )
             assert tmpl is not None
             mu_dev = tmpl.mu_bg
@@ -1926,7 +1983,8 @@ class ContinuousStepBatcher:
             eff_max_rut_lag = tmpl.max_rut_lag
             q_prior = tmpl.q_eff
             has_custom_whitener = bool(
-                whitener_spec.get("safetensors_path") or whitener_spec.get("spec_sha16")
+                whitener_spec.get("safetensors_path")
+                or whitener_spec.get("safetensors_blob_sha256")
             )
 
         def _vec_1d(t_1d: torch.Tensor) -> list[float]:
@@ -1978,6 +2036,9 @@ class ContinuousStepBatcher:
                 b_act = len(active_sibs)
                 if b_act == 0:
                     return [], []
+                cancel_fn = getattr(eng, "_check_slot_cancelled", None)
+                if cancel_fn is not None:
+                    cancel_fn(slot_id)
                 if b_act > self.max_observed_batch_size:
                     self.max_observed_batch_size = b_act
                 self.total_batched_steps += 1
@@ -2783,20 +2844,43 @@ class ContinuousStepBatcher:
                         max_pair_cos = raw_max_cos
 
             basis_rank = int(q_siblings.shape[1])
+            basis_vectors: list[list[float]] = (
+                q_siblings.detach().T.to(device="cpu", dtype=torch.float32).tolist()
+                if basis_rank > 0
+                else []
+            )
             raw_basis_out = inner.get("basis_safetensors_out")
             saved_basis_path: Path | None = None
             if raw_basis_out is not None and str(raw_basis_out).strip():
+                out_bp = Path(str(raw_basis_out))
+                out_bp.parent.mkdir(parents=True, exist_ok=True)
                 saved_basis_path = save_deflation_basis_safetensors(
-                    Path(str(raw_basis_out)),
+                    out_bp,
                     q_siblings,
                     mu_bg=mu_dev if has_custom_whitener else None,
                     sigma_inv_sqrt=sigma_inv_sqrt_dev,
                 )
 
+            emit_basis_blob = bool(inner.get("emit_basis_blob", req.get("emit_basis_blob", False)))
+            basis_blob_sha256: str | None = None
+            if emit_basis_blob:
+                blob_store = getattr(eng, "blob_store", None)
+                if blob_store is None:
+                    raise RuntimeError("emit_basis_blob requires an active BlobStore on engine")
+                tmp_bp = blob_store.new_temp_path(prefix=".sib_basis_", suffix=".safetensors")
+                save_deflation_basis_safetensors(
+                    tmp_bp,
+                    q_siblings,
+                    mu_bg=mu_dev if has_custom_whitener else None,
+                    sigma_inv_sqrt=sigma_inv_sqrt_dev,
+                )
+                basis_blob_sha256, _ = blob_store.commit_local_file(tmp_bp)
+
             siblings_out: list[dict[str, Any]] = []
             for k in range(k_siblings):
                 summary_k = steppers[k].read_turn_summary_cpu()
                 visit41_anchor_id_k: int | None = None
+                sib_states_blob_sha: str | None = None
                 if need_anchors and anchor_site_steps is not None:
                     caps_k = captured_anchors_per_sib[k]
                     fallback_anc = (
@@ -2825,6 +2909,13 @@ class ContinuousStepBatcher:
                             )
                         else:
                             base_aid_k = eng._allocate_ephemeral_anchor_ids(len(z_rows_k))
+                        if emit_states_blob:
+                            blob_store = getattr(eng, "blob_store", None)
+                            if blob_store is None:
+                                raise RuntimeError("emit_states_blob requires an active BlobStore on engine")
+                            tmp_st_k = blob_store.new_temp_path(prefix=".sib_states_", suffix=".safetensors")
+                            write_turn_anchor_states_blob_file(tmp_st_k, z_rows_k, h_rows_k, anchor_site_steps)
+                            sib_states_blob_sha, _ = blob_store.commit_local_file(tmp_st_k)
                         visit41_anchor_id_k = int(base_aid_k + v41_off_k)
 
                 gear_k = chosen_branches[k].plan_gear_shift
@@ -2872,6 +2963,8 @@ class ContinuousStepBatcher:
                     sib_dict["v41_whitened_max_lag4_cos"] = float(summary_k.v41_whitened_max_lag4_cos)
                 if visit41_anchor_id_k is not None:
                     sib_dict["visit41_anchor_id"] = int(visit41_anchor_id_k)
+                if sib_states_blob_sha is not None:
+                    sib_dict["states_blob_sha256"] = sib_states_blob_sha
                 siblings_out.append(sib_dict)
 
             reply: dict[str, Any] = {
@@ -2879,9 +2972,12 @@ class ContinuousStepBatcher:
                 "siblings": siblings_out,
                 "stem_token_counts": [int(c) for c in stem_counts],
                 "basis_rank": int(basis_rank),
+                "basis_vectors": basis_vectors,
                 "shared_prefix_seq_len": int(shared_prefix_seq_len),
                 "max_pairwise_whitened_abs_cos": float(max_pair_cos),
             }
             if saved_basis_path is not None:
                 reply["basis_safetensors_path"] = str(saved_basis_path)
+            if basis_blob_sha256 is not None:
+                reply["basis_blob_sha256"] = basis_blob_sha256
             return reply

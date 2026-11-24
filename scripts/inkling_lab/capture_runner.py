@@ -62,6 +62,7 @@ from worker_common.grammar import PlainVocabCodec
 from worker_common.inkling_loop_pass import (
     VISIT_41_COMMITMENT_IDX,
     VisitStepTrace,
+    load_inkling_text_checkpoint,
     patch_inkling_experts_sync_free,
     run_48_visit_pass,
     unwrap_inkling_text_backbone,
@@ -178,43 +179,16 @@ def load_inkling_model_and_tokenizer(
     *,
     device: str | torch.device | None = None,
     dtype: torch.dtype | None = None,
+    local_files_only: bool | None = None,
 ) -> tuple[Any, Any]:
-    """Load text-only `Inkling2LoopForCausalLM` (skipping unused `vision_tower` weights when
-    `config.json` is VLM `Inkling2LoopConfig`) + fast tokenizer with single-thread BLAS hygiene."""
-    from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
-    from transformers.models.inkling2_loop import Inkling2LoopForCausalLM
-
-    ckpt = Path(checkpoint_dir)
-    local_only = ckpt.exists()
-    resolved_dev = (
-        str(device)
-        if device is not None
-        else ("cuda:0" if torch.cuda.is_available() else "cpu")
+    """Load text-only `Inkling2LoopForCausalLM` + fast tokenizer via the canonical
+    `load_inkling_text_checkpoint` loader (`device_map` GPU dispatch + sync-free MoE)."""
+    model, tokenizer, _ = load_inkling_text_checkpoint(
+        checkpoint_dir,
+        device=device,
+        dtype=dtype,
+        local_files_only=local_files_only,
     )
-    model_kwargs: dict[str, Any] = {"local_files_only": local_only}
-    if dtype is not None:
-        model_kwargs["dtype"] = dtype
-    elif resolved_dev.startswith("cuda"):
-        model_kwargs["dtype"] = torch.bfloat16
-    if resolved_dev.startswith("cuda"):
-        model_kwargs["device_map"] = {"": resolved_dev}
-
-    auto_cfg = AutoConfig.from_pretrained(str(ckpt), local_files_only=local_only)
-    if hasattr(auto_cfg, "text_config") and getattr(auto_cfg, "text_config") is not None:
-        model = Inkling2LoopForCausalLM.from_pretrained(
-            str(ckpt),
-            config=auto_cfg.text_config,
-            key_mapping={r"^model\.language_model\.": "model."},
-            **model_kwargs,
-        )
-    else:
-        model = AutoModelForCausalLM.from_pretrained(str(ckpt), config=auto_cfg, **model_kwargs)
-
-    if not resolved_dev.startswith("cuda"):
-        model = model.to(resolved_dev)
-    model.eval()
-    patch_inkling_experts_sync_free(model)
-    tokenizer = AutoTokenizer.from_pretrained(str(ckpt), local_files_only=local_only)
     assert_zero_forward_hooks(model, "load_inkling_model_and_tokenizer")
     return model, tokenizer
 

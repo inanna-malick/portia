@@ -3,6 +3,7 @@ gear-shift), `T=1.0 / min_p=0.02` sampling, `Visit-41` QR deflation, `4`-token c
 splicing, and multi-actor KV slot paging (`ADR-01`, `ADR-02`, `ADR-03`, `ADR-06`, `ADR-08`, `ADR-10`)."""
 from __future__ import annotations
 
+from collections.abc import Callable
 import copy
 import dataclasses
 from dataclasses import dataclass
@@ -13,15 +14,10 @@ import json
 import math
 import os
 from pathlib import Path
-import sys
 from typing import Any
 
 from qwen_worker.cartridge import _load_explicit_cartridge_file, cartridge_family
-from qwen_worker.checkpoint import (
-    _load_causal_lm_checked,
-    _resolve_startup_load_dtype,
-    _set_hf_download_progress,
-)
+from qwen_worker.checkpoint import _resolve_startup_load_dtype
 from qwen_worker.kv_slot import _GPT2_UNICODE_TO_BYTE, _normalize_kv_slot_id
 from worker_common.banks import (
     BASE_BANK,
@@ -46,14 +42,17 @@ from worker_common.inkling_loop_pass import (
     LayerVisitResult,
     VisitCallContext,
     execute_visit_subblocks,
+    load_inkling_text_checkpoint,
     run_48_visit_pass,
     upgrade_inkling_cache_inplace,
 )
 from worker_common.utf8_stream import IncrementalUtf8Decoder
 
 from .attention_kernels import InklingCompiledDecodeKernels, patch_inkling_experts_sync_free
+from .batching.blob_store import BlobStore
 from .batching.gpu_deflator import GpuVisit41DeflationStepper
 from .batching.step_batcher import (
+    BatchStepCursor,
     ContinuousStepBatcher,
     compute_l23_post_sink_clause_mass_step,
     flush_turn_anchor_states_safetensors,
@@ -391,67 +390,6 @@ def _tokenizer_has_unpatched_exo_isa(tokenizer: Any) -> bool:
     return tok_str == "<|unused_200050|>"
 
 
-def _load_inkling_text_checkpoint_local_first(
-    *,
-    requested_model: str,
-    resolved_model: str,
-    load_dtype: Any,
-    transformers_mod: Any,
-    cached_file_fn: Any,
-    auto_config_cls: Any,
-    auto_tokenizer_cls: Any,
-    auto_model_cls: Any,
-) -> tuple[Any, Any, str | None, str]:
-    """Load text-only `Inkling2LoopForCausalLM` when `config` carries `text_config` (`Alpha P0-3`)."""
-    from transformers.models.inkling2_loop import Inkling2LoopForCausalLM, Inkling2LoopTextConfig
-
-    _set_hf_download_progress(False, transformers_mod)
-    for local_only in (True, False):
-        target_id = resolved_model if local_only else requested_model
-        if not local_only:
-            sys.stderr.write(
-                f"[portia-worker] Downloading {requested_model} to HuggingFace cache (first-time setup)...\n"
-            )
-            sys.stderr.flush()
-            _set_hf_download_progress(True, transformers_mod)
-        try:
-            cfg_dir = Path(cached_file_fn(target_id, "config.json", local_files_only=local_only)).parent
-            cfg = auto_config_cls.from_pretrained(cfg_dir, local_files_only=True)
-            loaded_revision = (
-                cfg_dir.name if cfg_dir.parent.name == "snapshots" else getattr(cfg, "_commit_hash", None)
-            )
-            tokenizer = auto_tokenizer_cls.from_pretrained(
-                target_id, revision=loaded_revision, local_files_only=local_only
-            )
-            text_cfg = getattr(cfg, "text_config", None)
-            if text_cfg is not None:
-                model_cls = Inkling2LoopForCausalLM
-                load_cfg = text_cfg
-            elif isinstance(cfg, Inkling2LoopTextConfig) or getattr(cfg, "model_type", "") == "inkling2_loop_text":
-                model_cls = Inkling2LoopForCausalLM
-                load_cfg = cfg
-            else:
-                model_cls = auto_model_cls
-                load_cfg = cfg
-            model = _load_causal_lm_checked(
-                model_cls,
-                target_id,
-                config=load_cfg,
-                revision=loaded_revision,
-                local_files_only=local_only,
-                dtype=load_dtype,
-                low_cpu_mem_usage=True,
-            )
-            return tokenizer, model, loaded_revision, str(cfg_dir)
-        except Exception:
-            if not local_only:
-                raise
-        finally:
-            if not local_only:
-                _set_hf_download_progress(False, transformers_mod)
-    raise RuntimeError(f"unreachable checkpoint resolution state for {requested_model!r}")
-
-
 class LiveInkling2LoopEngine:
     """`48`-visit `Inkling2LoopForCausalLM` dumb-tensor worker engine (`ADR-01`, `ADR-06`, `ADR-08`, `ADR-10`)."""
 
@@ -465,23 +403,16 @@ class LiveInkling2LoopEngine:
         allow_unpatched_exo_isa: bool | None = None,
         device: str | None = None,
         use_compile: bool | None = None,
+        blob_dir: str | Path | None = None,
+        blob_store: BlobStore | None = None,
     ) -> None:
         os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
         os.environ.setdefault("TRANSFORMERS_NO_TORCHVISION", "1")
         os.environ.setdefault("TRANSFORMERS_NO_TF", "1")
         import torch
-        import transformers
-        from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
-        from transformers.utils.hub import cached_file
 
-        transformers.utils.logging.set_verbosity_error()
         self.torch = torch
         requested_model = model_path.strip()
-        try:
-            ckpt_spec = resolve_local_or_hf_checkpoint(requested_model, allow_remote_download=False)
-            resolved_hint = str(ckpt_spec.resolved_dir)
-        except FileNotFoundError:
-            resolved_hint = requested_model
 
         cpath = _load_explicit_cartridge_file(cartridge_json)
         cartridge_bytes = cpath.read_bytes() if cpath is not None else None
@@ -489,24 +420,27 @@ class LiveInkling2LoopEngine:
         artifact_family = cartridge_family(raw_bundle) if raw_bundle is not None else None
 
         req_dev = (device or os.environ.get("PORTIA_DEVICE", "")).strip().lower()
-        if req_dev in ("cpu", "mps"):
+        if req_dev in ("cpu", "mps") or req_dev.startswith("cuda"):
             self.device = torch.device(req_dev)
         else:
             use_cuda = bool(getattr(torch, "cuda", None) and torch.cuda.is_available())
             self.device = torch.device("cuda" if use_cuda else "cpu")
         self.load_dtype = _resolve_startup_load_dtype(torch)
 
-        tokenizer, model, loaded_revision, resolved = _load_inkling_text_checkpoint_local_first(
-            requested_model=requested_model,
-            resolved_model=resolved_hint,
-            load_dtype=self.load_dtype,
-            transformers_mod=transformers,
-            cached_file_fn=cached_file,
-            auto_config_cls=AutoConfig,
-            auto_tokenizer_cls=AutoTokenizer,
-            auto_model_cls=AutoModelForCausalLM,
+        model, tokenizer, loaded_revision = load_inkling_text_checkpoint(
+            requested_model,
+            device=self.device,
+            dtype=self.load_dtype,
         )
-        model.to(self.device).eval()
+        try:
+            ckpt_spec = resolve_local_or_hf_checkpoint(requested_model, allow_remote_download=False)
+            resolved_path_str = str(ckpt_spec.resolved_dir)
+        except FileNotFoundError:
+            resolved_path_str = (
+                str(Path(requested_model).resolve())
+                if Path(requested_model).exists()
+                else requested_model
+            )
 
         resolved_family = model_family or artifact_family or (
             requested_model if "/" in requested_model and not Path(requested_model).exists() else None
@@ -521,7 +455,7 @@ class LiveInkling2LoopEngine:
             "cartridge_mounted": False,
             "actual_model_loaded": True,
             "checkpoint_revision": loaded_revision,
-            "resolved_model_path": str(resolved),
+            "resolved_model_path": resolved_path_str,
             "device": str(self.device),
             "dtype": str(self.load_dtype),
         }
@@ -535,6 +469,7 @@ class LiveInkling2LoopEngine:
             natural_vocab_limit=INKLING_NATURAL_VOCAB_LIMIT,
             use_compile=resolved_compile,
             allow_unpatched_exo_isa=_resolve_allow_unpatched_exo_isa(allow_unpatched_exo_isa),
+            blob_store=blob_store if blob_store is not None else BlobStore(blob_dir),
         )
 
     @classmethod
@@ -549,6 +484,8 @@ class LiveInkling2LoopEngine:
         natural_vocab_limit: int = INKLING_NATURAL_VOCAB_LIMIT,
         use_compile: bool = True,
         allow_unpatched_exo_isa: bool | None = None,
+        blob_dir: str | Path | None = None,
+        blob_store: BlobStore | None = None,
     ) -> LiveInkling2LoopEngine:
         import torch
 
@@ -582,6 +519,7 @@ class LiveInkling2LoopEngine:
             natural_vocab_limit=natural_vocab_limit,
             use_compile=use_compile,
             allow_unpatched_exo_isa=_resolve_allow_unpatched_exo_isa(allow_unpatched_exo_isa),
+            blob_store=blob_store if blob_store is not None else BlobStore(blob_dir),
         )
         return inst
 
@@ -596,6 +534,7 @@ class LiveInkling2LoopEngine:
         natural_vocab_limit: int,
         use_compile: bool,
         allow_unpatched_exo_isa: bool = False,
+        blob_store: BlobStore | None = None,
     ) -> None:
         self.model = model
         self.text_model = unwrap_inkling_text_model(model)
@@ -603,6 +542,8 @@ class LiveInkling2LoopEngine:
         self.text_config = self.text_model.config
         self.tokenizer = tokenizer
         self.allow_unpatched_exo_isa = bool(allow_unpatched_exo_isa)
+        self.blob_store: BlobStore = blob_store if blob_store is not None else BlobStore()
+        self._slot_cancel_checker: Callable[[str], bool] | None = None
         self.topology = RecurrentLoopTopology.from_text_config(self.text_config)
         self.d_model = int(self.text_config.hidden_size)
         if (
@@ -669,6 +610,126 @@ class LiveInkling2LoopEngine:
         base = self._next_ephemeral_anchor_id
         self._next_ephemeral_anchor_id += max(0, int(count))
         return base
+
+    def _check_slot_cancelled(self, slot_id: str) -> None:
+        checker = getattr(self, "_slot_cancel_checker", None)
+        if checker is not None and checker(slot_id):
+            raise RuntimeError(f"Cancelled kv_slot {slot_id}")
+
+    def _clear_all_kv_slots_to_default(self) -> None:
+        for slot in self._kv_slots.values():
+            slot.cache = None
+            slot.last_logits = None
+            slot.active_ll_matcher = None
+            slot.snapshots.clear()
+            slot.auto_snapshots.clear()
+            slot._pre_thinking_rollback_snap = None
+            slot.session_token_ids.clear()
+            slot.session_token_banks.clear()
+            slot.visit41_turn_history.clear()
+        self._kv_slots.clear()
+        self._kv_slots["default"] = self._new_slot_state()
+        self._active_kv_slot_id = "default"
+        self.active_bank = BASE_BANK
+
+    def reload_cartridge_bundle(self, cartridge_blob_sha256: str | None) -> dict[str, Any]:
+        """Hot-swap or unmount the active `VisitStepSidecarBank` from `BlobStore` (`cartridge_blob_sha256`),
+        restoring base `embed_tokens` / `lm_head` rows, clearing KV slots, and refreshing `StepBatcher`."""
+        gate_cap = float(getattr(self.text_config, "mlp_gate_softcap", 4.0))
+        up_cap = float(getattr(self.text_config, "mlp_up_softcap", 25.0))
+
+        self.sidecar_bank.unbind_model()
+
+        if cartridge_blob_sha256 is None:
+            self.sidecar_bank = VisitStepSidecarBank(
+                topology=self.topology,
+                gate_cap=gate_cap,
+                up_cap=up_cap,
+            )
+            self.sidecar_bank.bind_model(self.model, self.text_model)
+            self._clear_all_kv_slots_to_default()
+            self.runtime_provenance["cartridge_mounted"] = False
+            self.runtime_provenance["cartridge_sha256"] = None
+            self.runtime_provenance["cartridge_path"] = None
+            self.runtime_provenance["cartridge_model_family"] = None
+            if getattr(self, "step_batcher", None) is not None:
+                self.step_batcher.refresh_layer_wrappers()
+            return {
+                "status": "runtime_metadata",
+                "provenance": self.runtime_provenance,
+                "available_banks": sorted(b for b in self.available_banks if b != "Base"),
+            }
+
+        sha = str(cartridge_blob_sha256).strip()
+        try:
+            blob_path = self.blob_store.require_path(sha)
+            raw_bundle = json.loads(blob_path.read_bytes())
+            new_bank = VisitStepSidecarBank.from_cartridge_manifest(
+                raw_bundle,
+                d_model=self.d_model,
+                base_m=self.base_intermediate_size,
+                topology=self.topology,
+                gate_cap=gate_cap,
+                up_cap=up_cap,
+                device=self.device,
+            )
+        except Exception:
+            self.sidecar_bank.bind_model(self.model, self.text_model)
+            raise
+
+        self.sidecar_bank = new_bank
+        self.sidecar_bank.bind_model(self.model, self.text_model)
+        self._clear_all_kv_slots_to_default()
+        self.runtime_provenance["cartridge_mounted"] = True
+        self.runtime_provenance["cartridge_sha256"] = sha
+        self.runtime_provenance["cartridge_path"] = str(blob_path)
+        self.runtime_provenance["cartridge_model_family"] = cartridge_family(raw_bundle)
+        if getattr(self, "step_batcher", None) is not None:
+            self.step_batcher.refresh_layer_wrappers()
+        return {
+            "status": "runtime_metadata",
+            "provenance": self.runtime_provenance,
+            "available_banks": sorted(b for b in self.available_banks if b != "Base"),
+        }
+
+    def warmup_cuda_step_batcher(
+        self,
+        batch_sizes: list[int] | tuple[int, ...] = (1, 2, 4),
+    ) -> list[int]:
+        """Run 1-step dummy `StepBatcher` passes across `batch_sizes` to warm Triton/Inductor caches."""
+        warmed: list[int] = []
+        valid_sizes = [int(b) for b in batch_sizes if int(b) >= 1]
+        if not valid_sizes or getattr(self, "step_batcher", None) is None:
+            return warmed
+        pfx = "__warmup_slot_"
+        try:
+            for b_sz in valid_sizes:
+                cursors: list[BatchStepCursor] = []
+                for idx in range(b_sz):
+                    sid = f"{pfx}{idx}"
+                    self._kv_slots[sid] = self._new_slot_state()
+                    cursors.append(
+                        BatchStepCursor(
+                            slot=self._kv_slots[sid],
+                            token_id=TOK_MESSAGE_MODEL,
+                            resolved_bank=BASE_BANK,
+                            record_token=False,
+                        )
+                    )
+                _ = self.step_batcher.step_decode_batch(cursors)
+                self.drop_kv_slots_prefix(pfx)
+                warmed.append(b_sz)
+        finally:
+            try:
+                self.drop_kv_slots_prefix(pfx)
+            except Exception:  # noqa: BLE001
+                pass
+            self.step_batcher.max_observed_batch_size = 0
+            self.step_batcher.total_batched_steps = 0
+            if getattr(self.torch, "cuda", None) is not None and self.torch.cuda.is_available():
+                self.torch.cuda.synchronize()
+                self.torch.cuda.empty_cache()
+        return warmed
 
     @property
     def available_banks(self) -> list[str]:
@@ -923,6 +984,22 @@ class LiveInkling2LoopEngine:
             removed.visit41_turn_history.clear()
             return True
         return False
+
+    def drop_kv_slots_prefix(self, prefix: str) -> list[str]:
+        """Drop all `kv_slot` entries (except `'default'`) matching `prefix` and clear their snapshots."""
+        if not isinstance(prefix, str) or not prefix.strip():
+            raise ValueError("drop_kv_slots_prefix requires a non-empty prefix")
+        pfx = prefix.strip()
+        matching = sorted(
+            sid for sid in list(self._kv_slots.keys()) if sid != "default" and sid.startswith(pfx)
+        )
+        dropped: list[str] = []
+        for sid in matching:
+            if self.drop_kv_slot(sid):
+                dropped.append(sid)
+        if dropped and getattr(self.torch, "cuda", None) is not None and self.torch.cuda.is_available():
+            self.torch.cuda.empty_cache()
+        return dropped
 
     def page_inactive_slots(self, active_kv_slots: list[Any] | tuple[Any, ...]) -> dict[str, Any]:
         """Page inactive actor `48`-visit `DynamicCache` + `conv_states` to CPU RAM (`ADR-02`, `ADR-09`)."""
@@ -1705,9 +1782,31 @@ class LiveInkling2LoopEngine:
         }
 
     def capture_visit48_sidecar(self, req: dict[str, Any], *, kv_slot: str = "default") -> dict[str, Any]:
+        emit_blob = bool(req.get("emit_output_blob", False))
+        if emit_blob:
+            tmp_out = self.blob_store.new_temp_path(prefix=".visit48_", suffix=".safetensors")
+            outcome = capture_visit48_safetensors(
+                self,
+                tmp_out,
+                site_steps=req.get("site_steps"),
+                spans=req.get("spans"),
+                top_k_coda_logits=int(req.get("top_k_coda_logits", 16) or 16),
+                kv_slot=kv_slot,
+                payload_grammar=req.get("payload_grammar"),
+            )
+            sha256, _ = self.blob_store.commit_local_file(tmp_out)
+            blob_path = self.blob_store.require_path(sha256)
+            outcome["output_safetensors_path"] = str(blob_path)
+            outcome["output_blob_sha256"] = sha256
+            outcome["sha256"] = sha256
+            return {"status": "captured_visit48_sidecar", **outcome}
+
+        raw_out_path = req.get("output_safetensors_path")
+        if raw_out_path is None or not str(raw_out_path).strip():
+            raise ValueError("capture_visit48_sidecar requires output_safetensors_path or emit_output_blob=True")
         outcome = capture_visit48_safetensors(
             self,
-            Path(req["output_safetensors_path"]),
+            Path(str(raw_out_path)),
             site_steps=req.get("site_steps"),
             spans=req.get("spans"),
             top_k_coda_logits=int(req.get("top_k_coda_logits", 16) or 16),
@@ -1791,6 +1890,19 @@ def handle_inkling_worker_request(engine: Any, req: dict[str, Any]) -> dict[str,
             "provenance": engine.runtime_provenance,
             "available_banks": sorted(b for b in getattr(engine, "available_banks", []) if b != "Base"),
         }
+
+    if op == "reload_cartridge_bundle":
+        raw_sha = req.get("cartridge_blob_sha256")
+        if raw_sha is not None and not isinstance(raw_sha, str):
+            raise ValueError("cartridge_blob_sha256 must be a 64-hex string or null")
+        return engine.reload_cartridge_bundle(raw_sha)
+
+    if op == "drop_kv_slots_prefix":
+        raw_pfx = req.get("prefix")
+        if not isinstance(raw_pfx, str) or not raw_pfx.strip():
+            raise ValueError("drop_kv_slots_prefix requires a non-empty string 'prefix'")
+        dropped = engine.drop_kv_slots_prefix(raw_pfx)
+        return {"status": "dropped_kv_slots", "dropped_slots": dropped}
 
     if op == "clone_kv_slot":
         raw_dst = req.get("dst_kv_slot")

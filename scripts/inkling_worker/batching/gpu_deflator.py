@@ -330,8 +330,9 @@ class GpuVisit41DeflationStepper:
         max_tokens: int = DEFAULT_DEFLATOR_STEM_TOKENS,
         stem_tokens: int | None = None,
         prior_turn_history: Sequence[torch.Tensor] | torch.Tensor = (),
+        blob_store: Any = None,
     ) -> GpuVisit41DeflationStepper | None:
-        """Construct an armed `GpuVisit41DeflationStepper` from `Visit41DeflationWireSpec` JSON or `.safetensors`."""
+        """Construct an armed `GpuVisit41DeflationStepper` from `Visit41DeflationWireSpec` JSON, CAS blob, or `.safetensors`."""
         if raw_spec is None:
             return None
         dev = torch.device(device)
@@ -348,18 +349,37 @@ class GpuVisit41DeflationStepper:
         )
         st_path_raw = raw_spec.get("safetensors_path")
         st_path = str(st_path_raw).strip() if st_path_raw is not None and str(st_path_raw).strip() else None
+        st_blob_raw = raw_spec.get("safetensors_blob_sha256")
+        st_blob_sha = (
+            str(st_blob_raw).strip()
+            if st_blob_raw is not None and str(st_blob_raw).strip()
+            else None
+        )
 
         mu_bg_cpu = torch.zeros((d_model,), dtype=torch.float64)
         sigma_inv_sqrt_cpu: torch.Tensor | None = None
         sigma_inv_is_identity = True
         basis_rows_cpu: list[torch.Tensor] = []
 
-        if st_path is not None or spec_sha16 is not None:
+        cached = None
+        if st_blob_sha is not None:
+            if blob_store is None:
+                raise ValueError("safetensors_blob_sha256 requires an active BlobStore")
+            resolved_blob = blob_store.require_path(st_blob_sha)
+            cached = load_deflation_safetensors_cached(
+                resolved_blob,
+                spec_sha16=spec_sha16,
+                cache_key_override=f"blob:{st_blob_sha}",
+                d_model=d_model,
+            )
+        elif st_path is not None:
             cached = load_deflation_safetensors_cached(
                 st_path,
                 spec_sha16=spec_sha16,
                 d_model=d_model,
             )
+
+        if cached is not None:
             if cached.mu_bg is not None:
                 mu_bg_cpu = cached.mu_bg
             if cached.sigma_inv_sqrt is not None:

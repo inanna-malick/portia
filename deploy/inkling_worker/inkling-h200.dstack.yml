@@ -1,28 +1,39 @@
 type: task
 name: portia-inkling-h200
 
-# Immutable GHCR image verified locally via `docker_inkling_worker_image_e2e` before push.
-image: ghcr.io/inanna-malick/portia-inkling-worker:566a633
+# Immutable GHCR image published by `.github/workflows/publish-inkling-worker.yml`.
+# Cartridges and tensors hot-upload via `/blobs/{sha256}` + `reload_cartridge_bundle` (zero baked manifests).
+image: ghcr.io/inanna-malick/portia-inkling-worker:latest
 
 env:
   - HF_HOME=/workspace/hf_cache
   - HF_XET_HIGH_PERFORMANCE=1
   - PORTIA_DTYPE=bfloat16
+  - PORTIA_BLOB_DIR=/workspace/portia_blobs
+  - PORTIA_SELF_TERMINATE_RUNPOD=1
+  - PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+  - TORCHINDUCTOR_FX_GRAPH_CACHE=1
+  - TORCHINDUCTOR_CACHE_DIR=/workspace/.inductor_cache
+  - TRITON_CACHE_DIR=/workspace/.triton_cache
   - OPENBLAS_NUM_THREADS=1
   - OMP_NUM_THREADS=1
   - MKL_NUM_THREADS=1
   - TOKENIZERS_PARALLELISM=false
 
 commands:
+  - mkdir -p /workspace/hf_cache /workspace/portia_blobs /workspace/.inductor_cache /workspace/.triton_cache
   - python /opt/portia/deploy/verify_env.py --cuda
   - >-
     python /opt/portia/scripts/portia_inkling_stdio_worker.py
     --model thinkingmachines/Inkling-2-Mini
-    --cartridge "${PORTIA_CARTRIDGE_JSON:-/opt/portia/manifests/exo_wave0_15tok_isa_v2_4roles.json}"
+    --blob-dir /workspace/portia_blobs
     --http-host 127.0.0.1
     --http-port 18880
+    --idle-shutdown-secs 900
+    --max-wall-secs 7200
 
-# Automatically forwards remote 127.0.0.1:18880 -> local localhost:18880 while `dstack apply` runs.
+# Automatically forwards remote 127.0.0.1:18880 -> local localhost:18880 while `dstack apply` stays attached.
+# IMPORTANT: Do NOT pass `-d` / `--detach` to `dstack apply`; `dstack 0.22.8` disables localhost port forwarding in detach mode.
 ports:
   - 18880
 
@@ -33,6 +44,8 @@ resources:
 backends:
   - runpod
 
-max_price: $5.60
+max_price: 5.60
 max_duration: 2h
-idle_duration: 15m
+# Disable dstack SSH-based idle timer (`0s`) so HTTP tunnel traffic is never mistaken for SSH idleness;
+# the worker's own `--idle-shutdown-secs 900` + `--max-wall-secs 7200` dead-man watchdog governs pod teardown.
+idle_duration: 0s
