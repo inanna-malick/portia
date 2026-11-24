@@ -4,12 +4,16 @@
 //! splice descriptors (`200_054` reserved as `TOK_IMAGE_PLACEHOLDER`).
 
 pub mod lab_bridge;
+pub mod resource_profile;
 pub mod tml_v0;
 
 pub use lab_bridge::{
     CaptureSpecItem, CaptureSpecManifest, ExoAnchorKind, HabitatKlResult,
     HippocraticPreflightReport, NamedTokenSpan, ParquetSafetensorsBundlePaths, PatchEvalArmSpec,
     PatchEvalArmWeights, PatchEvalPromptItem, PatchEvalSpecManifest, PatchEvalTargetSpec,
+};
+pub use resource_profile::{
+    FlightBreakpointPolicy, HardwareProfilePreset, ResourceProfileError, RunResourceProfile,
 };
 pub use tml_v0::{
     decode_strict_json_object, is_valid_lowercase_sha256_hex, validate_framed_wire,
@@ -54,9 +58,9 @@ pub const EXO_TOOL_DECLARE_XML: &str = concat!(
 pub const DEFAULT_EXO_KERNEL_CARD: &str = concat!(
     "Exo Parent-Hub Actor-VM (`jj` colocated workspace, 1024-tok SWA + 8 Global hubs). All 13 opcodes above are live single-token channels.\n",
     "- `read`: `{\"path\":\"dir_or_file\",\"lo\":1,\"hi\":80}` or `{\"spans\":[...]}` | `rg`: `{\"pat\":\"...\",\"path\":\".\"}`\n",
-    "- `bash`: `{\"cmd\":\"pytest -q\"}` | `python`: persistent CoW Python REPL statements | `edit`: `{\"path\":\"...\",\"old\":\"...\",\"new\":\"...\"}`\n",
-    "- `fold`: plain-text retention script (`ctx.keep_goal().h2(\"Title\",\"...\").pin_file(\"a.py\",1,60).keep_last_turns(3).build()` or `del ctx.t0..=t2`)\n",
-    "- `commit`: `{\"verify_cmd\":[\"pytest\",\"-q\"],\"message\":\"...\"}` (seals `jj` checkpoint) | `rewind`: `{\"to_turn\":\"t2\",\"lesson\":\"...\"}`\n",
+    "- `bash`: `{\"cmd\":\"<test_or_build_cmd>\"}` | `python`: per-actor Python REPL statements | `edit`: `{\"path\":\"...\",\"old\":\"...\",\"new\":\"...\"}`\n",
+    "- `fold`: plain-text retention script (`ctx.keep_goal().h2(\"Title\",\"...\").pin_file(\"src/lib.ext\",1,60).keep_last_turns(3).build()` or `del ctx.t0..=t2`; evict superseded same-path `read`s while sealed `edit`/`commit` receipts persist automatically)\n",
+    "- `commit`: `{\"verify_cmd\":[\"pytest\",\"-q\"],\"message\":\"...\"}` (run repo test runner e.g. pytest / go test / cargo test / pnpm test to seal `jj` checkpoint) | `rewind`: `{\"to_turn\":\"t2\",\"lesson\":\"...\"}`\n",
     "- `fork`: `{\"subtasks\":[{\"name\":\"...\",\"role_stance\":\"implementer\",\"boot_mode\":{\"mode\":\"cached_clone\"},\"owned_paths\":[\"src/a\"],\"contract\":\"...\"}]}` | `msg_parent` / `msg_subagent`\n",
     "- `escalate`: `{\"blocker\":\"...\",\"options\":[...]}` | `respond`: `{\"summary\":\"...\",\"changed_paths\":[...]}`\n",
     "End every thinking block with `Next: <opcode>` naming the single immediate opcode for this turn."
@@ -229,12 +233,13 @@ impl ExoChannel {
         }
     }
 
-    /// Input `embed.weight` donor token ID (`Fold` uses `<|content_text|>` `200_004` to avoid `200_057` header echo).
+    /// Input `embed.weight` donor token ID (`Fold` and `Python` share `<|content_invoke_tool_text|>`
+    /// `200_057` so `W_0`'s next-token prior aligns with Python-AST `ctx.` builder syntax rather than
+    /// `200_004` `'I'` conversational prose).
     #[must_use]
     pub const fn embed_donor_token_id(self) -> u32 {
         match self {
-            Self::Fold => TOK_CONTENT_TEXT,
-            Self::Python => TOK_INVOKE_TOOL_TEXT,
+            Self::Fold | Self::Python => TOK_INVOKE_TOOL_TEXT,
             Self::Fork
             | Self::Bash
             | Self::Rewind
@@ -263,7 +268,7 @@ impl ExoChannel {
             Self::Edit => "edit",
             Self::Commit => "commit",
             Self::Escalate => "conflict",
-            Self::Fold => "fold",
+            Self::Fold => "ctx",
             Self::Python => "python",
         }
     }

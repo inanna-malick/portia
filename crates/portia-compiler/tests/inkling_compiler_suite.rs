@@ -869,7 +869,7 @@ fn root_cause_2_multidepth_15_token_isa_norm268_anisotropic_embed_norm_softcap_a
     assert_eq!(isa_bounds.cloned_roles.len(), 2);
     assert_eq!(ExoRoleEnvelope::Child.donor_token_id(), TOK_MESSAGE_TOOL);
     assert_eq!(ExoRoleEnvelope::Parent.donor_token_id(), TOK_MESSAGE_USER);
-    assert_eq!(ExoChannel::Fold.embed_donor_token_id(), TOK_CONTENT_TEXT);
+    assert_eq!(ExoChannel::Fold.embed_donor_token_id(), TOK_INVOKE_TOOL_TEXT);
     assert_eq!(ExoChannel::Fold.unembed_donor_token_id(), TOK_INVOKE_TOOL_TEXT);
 
     let mut rng = DetRng::new(1009);

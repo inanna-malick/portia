@@ -132,7 +132,7 @@ impl TmlReasoningEffort {
             "low" => Some(Self::LOW),
             "medium" => Some(Self::MEDIUM),
             "high" => Some(Self::HIGH),
-            "xhigh" | "xhigh099" => Some(Self::XHigh099),
+            "xhigh" | "xhigh099" | "max" => Some(Self::XHigh099),
             other => {
                 let val: f64 = other.parse().ok()?;
                 if !val.is_finite() || !(0.0..1.0).contains(&val) {
@@ -148,6 +148,13 @@ impl TmlReasoningEffort {
     #[must_use]
     pub const fn milli(self) -> MilliScalar {
         self.0
+    }
+
+    /// Returns `true` when `<|content_thinking|>` should open on turn start (`effort > 0`).
+    #[inline]
+    #[must_use]
+    pub const fn opens_thinking_envelope(self) -> bool {
+        (self.0).0 > 0
     }
 }
 
