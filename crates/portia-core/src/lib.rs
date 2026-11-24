@@ -61,8 +61,8 @@ pub use exo::{
 pub use machine::{
     escape_json_angle_brackets_for_wire, AskWidgetKind, BoxedEnvError, CoalgebraDomainEnv,
     EpisodeObservation, GenerateSpanDemand, GenerateSpanReply, IndexedContinuation,
-    ObservationWireChunk, ReplayFromSnapshotDemand, ReplayFromSnapshotReply, TurnCoalgebraStep,
-    TurnStepDisposition,
+    ObservationWireChunk, ReplayFromSnapshotDemand, ReplayFromSnapshotReply, SpliceKvSlotDemand,
+    SpliceKvSlotReply, TurnCoalgebraStep, TurnStepDisposition,
 };
 pub use mount_policy::{
     CartridgeBank, ExoRoleStance, MountPolicy, PenOwner, PrefillSegmentKind, WireBankKey,

@@ -543,7 +543,7 @@ pub fn validate_framed_wire(tokens: &[u32]) -> Result<(), TokenFramingError> {
                 if cursor != Cursor::Boundary || idx == 0 {
                     return Err(TokenFramingError::InvalidFramedWire {
                         detail: format!(
-                            "<|model_end_sampling|> must follow <|end_message|> (index {idx})"
+                            "<|content_model_end_sampling|> must follow <|end_message|> (index {idx})"
                         ),
                     });
                 }
@@ -739,7 +739,7 @@ impl FramedWireTokens {
         Self::frame_exo_role_obs(ExoRoleEnvelope::Tool, tool_name_bpe, obs_bpe)
     }
 
-    /// Append `<|model_end_sampling|>` (`200_006`) if not already sealed at the tail.
+    /// Append `<|content_model_end_sampling|>` (`200_006`) if not already sealed at the tail.
     #[must_use]
     pub fn seal_end_sampling(mut self) -> Self {
         if self.0.last().copied() != Some(TOK_MODEL_END_SAMPLING) {

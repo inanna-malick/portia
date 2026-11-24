@@ -13,7 +13,11 @@ pub use fold_ast::{
     FoldExpr, FoldProgram, FoldStmt, RetainedContextSpec, TurnSelector, MAX_FOLD_AST_NODES,
 };
 pub use fold_parser::parse_fold_program;
-pub use markdown_ast::{BracketKey, MarkdownDoc, MarkdownSection, ThinkingLensOp};
+pub use markdown_ast::{
+    normalize_markdown_slug, parse_py_bracket_selector, resolve_py_index, resolve_py_slice,
+    split_markdown_paragraphs, BracketKey, MarkdownDoc, MarkdownSection, MarkdownSectionFrame,
+    PyBracketSelector, ThinkingLensOp,
+};
 pub use snapshot_cursor::{
     compute_collar4_splice_plan, compute_snapshot_replay_plan, Collar4SplicePlan,
     SnapshotReplayPlan,

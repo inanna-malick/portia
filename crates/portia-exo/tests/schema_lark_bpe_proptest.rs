@@ -5,12 +5,16 @@
 //! - Strict negative rejection (duplicate keys, missing required, unknown/XOR keys, lone UTF-16 surrogates, NUL, `old == new`, `lo > hi`, path traversal).
 
 use lark_bpe_proptest::strategies::arb_token_partition_for_bytes;
-use lark_bpe_proptest::{GrammarAuditSuite, GrammarUnderTest, GrammarVerifier, TokenizerHarness};
+use lark_bpe_proptest::{
+    shannon_entropy_weighted_kl_from_logits, GrammarAuditSuite, GrammarUnderTest, GrammarVerifier,
+    TokenLocusKind, TokenizerHarness,
+};
 use portia_core::proptest_support::arb_hostile_json_string;
+use portia_exo::schema::compile_fold_fluent_lark;
 use portia_exo::{
     all_exo_tool_schemas, compile_tool_unordered_lark, exo_tool_schema, parse_channel_payload,
-    render_exo_tool_declare_json, ActorId, BashRequest, CommitRequest, EditRequest,
-    EscalateRequest, ExoChannel, ExoForkKind, ExoRoleStance, ExoToolCall, FoldRequest,
+    parse_fold_program, render_exo_tool_declare_json, ActorId, BashRequest, CommitRequest,
+    EditRequest, EscalateRequest, ExoChannel, ExoForkKind, ExoRoleStance, ExoToolCall, FoldRequest,
     ForkBootMode, ForkRequest, LineSpanSpec, ModelVisibleToolError, MsgParentRequest,
     MsgSubagentRequest, NonEmptyVec, OwnedPathSet, PythonRequest, ReadRequest, RespondRequest,
     RewindRequest, RgRequest, SingleFileEdit, SubtaskSpec, TurnId, WorkspaceRelPath,
@@ -531,6 +535,125 @@ fn exo_declare_json_and_lark_counter_invariants_hold() {
             assert_eq!(compiled.subset_rule_count, 128);
         }
     }
+
+    let fold_lark = compile_fold_fluent_lark();
+    assert!(
+        !fold_lark.lark_source.contains("{0,"),
+        "forbidden bounded counter unrolling in FoldFluentLark:\n{}",
+        fold_lark.lark_source
+    );
+}
+
+#[test]
+fn fold_fluent_kleene_star_lark_and_first_unforced_locus_hold() {
+    let tok = TokenizerHarness::synthetic_byte_bpe(
+        &[
+            b"{\"pat\":\"".to_vec(),
+            b"ctx.".to_vec(),
+            b"keep_goal()".to_vec(),
+            b"keep_last_turns(".to_vec(),
+            b".build()".to_vec(),
+        ],
+        b"<eos>",
+    )
+    .expect("tok");
+
+    let fold_lark = compile_fold_fluent_lark().lark_source;
+    let fold_verifier =
+        GrammarVerifier::new(tok.clone(), GrammarUnderTest::Lark(fold_lark.clone())).unwrap();
+
+    let must_accept = vec![
+        "ctx.keep_goal().h2(\"Summary\", \"Fixed parser\").pin_file(\"src/lib.rs\", 10, 40).trim_thinking(t0, \"explore\", \"isolated bug\").drop_sections_except(\"t1\", [\"plan\"]).keep_last_turns(2).build()".to_string(),
+        "(ctx.keep_goal().h2(title=\"Plan\", body=\"Done\").pin_file(path=\"pkg/a.py\", lo=5, hi=25).keep_last_turns(keep_last=1).build())".to_string(),
+        "[kv=4820 turns=t0..=t4 collapsible=5]\nctx.keep_goal().trim_thinking(turn=t2, slug=\"dead_end\", summary=\"pruned\").keep_last_turns(turns=3).build()".to_string(),
+        "del ctx.t0..=t2; ctx.t3[\"src/lib.rs\"].slice(lo=1, hi=12); ctx.t3.trim_thinking(\"explore\", \"short\"); ctx.t4.drop_sections_except([\"plan\", \"diff\"])".to_string(),
+        "del ctx.before_last(turns=2)\ndel ctx.t3.thinking[\"scratch\"]\ndel ctx.t3.thinking[-2:]\ndel ctx.t4.thinking[:]".to_string(),
+    ];
+    let must_reject = vec![
+        String::new(),
+        "ctx.build()".to_string(),
+        "ctx.keep_goal()".to_string(),
+        "del ctx.goal".to_string(),
+        "del ctx.system".to_string(),
+        "ctx.pin_file(\"../escape.py\", 1, 5).build()".to_string(),
+        "ctx.pin_file(\"a.py\", 0, 5).build()".to_string(),
+        "ctx.keep_last_turns(-1).build()".to_string(),
+        "ctx.trim_thinking(t0, \"   \", \"x\").build()".to_string(),
+        r#"{"name":"fold","args":{"script":"ctx.keep_goal().build()"}}"#.to_string(),
+    ];
+    let fold_suite = GrammarAuditSuite {
+        name: "fold_fluent_kleene_star_audit".into(),
+        grammar: GrammarUnderTest::Lark(fold_lark),
+        must_accept: must_accept.clone(),
+        must_reject,
+        max_step_micros_budget: 100_000,
+    };
+    fold_verifier.verify_batch_suite(&fold_suite).unwrap();
+
+    for valid in &must_accept {
+        let call = parse_channel_payload(ExoChannel::Fold, valid).expect("fold channel payload");
+        let ExoToolCall::Fold(req) = call else {
+            panic!("expected ExoToolCall::Fold");
+        };
+        assert!(
+            parse_fold_program(&req.script).is_ok(),
+            "L(FoldFluentLark) must parse cleanly under parse_fold_program: {}",
+            req.script
+        );
+    }
+    let json_fold = parse_channel_payload(
+        ExoChannel::Fold,
+        r#"{"script":"ctx.keep_goal().keep_last_turns(0).build()"}"#,
+    )
+    .expect("permissive JSON fold payload");
+    assert_eq!(
+        json_fold,
+        ExoToolCall::Fold(FoldRequest {
+            script: "ctx.keep_goal().keep_last_turns(0).build()".to_string()
+        })
+    );
+
+    // Verify `FirstUnforcedLocus` on `Rg` (`{"pat":"alpha"}` vs `{"pat":"bravo"}`) and `Fold`!
+    let rg_lark = compile_tool_unordered_lark(&exo_tool_schema(ExoChannel::Rg))
+        .unwrap()
+        .lark_source;
+    let rg_verifier = GrammarVerifier::new(tok, GrammarUnderTest::Lark(rg_lark)).unwrap();
+    let rg_part = rg_verifier
+        .classify_string_unforced(r#"{"pat":"alpha"}"#)
+        .unwrap();
+    assert!(!rg_part.choice_indices.is_empty());
+    assert_eq!(
+        rg_part.steps[rg_part.choice_indices[0]].kind,
+        TokenLocusKind::UnforcedChoice
+    );
+    let rg_div = rg_verifier
+        .first_unforced_divergence_strings(r#"{"pat":"alpha"}"#, r#"{"pat":"bravo"}"#)
+        .unwrap()
+        .expect("divergent rg trajectories must report FirstUnforcedLocus");
+    assert!(rg_div.allowed_token_count >= 2);
+    assert_ne!(rg_div.pass_token_id, rg_div.fail_token_id);
+
+    let fold_div = fold_verifier
+        .first_unforced_divergence_strings(
+            "ctx.keep_goal().build()",
+            "ctx.keep_last_turns(2).build()",
+        )
+        .unwrap()
+        .expect("divergent fold builder trajectories must report FirstUnforcedLocus");
+    assert!(fold_div.allowed_token_count >= 2);
+    assert_ne!(fold_div.pass_token_id, fold_div.fail_token_id);
+
+    // Forced 1-token syntax steps (`[0.0, -inf]`) contribute exact zero weight to `\overline{KL}_H`.
+    let kl_unforced_only =
+        shannon_entropy_weighted_kl_from_logits(&[(&[0.0, 0.0], &[1.5, -1.5])]).unwrap();
+    let kl_with_forced_syntax = shannon_entropy_weighted_kl_from_logits(&[
+        (&[0.0, f64::NEG_INFINITY], &[0.0, f64::NEG_INFINITY]),
+        (&[0.0, 0.0], &[1.5, -1.5]),
+        (&[f64::NEG_INFINITY, 0.0], &[f64::NEG_INFINITY, 0.0]),
+    ])
+    .unwrap();
+    assert!((kl_unforced_only.weighted_kl_nats - kl_with_forced_syntax.weighted_kl_nats).abs() < 1e-12);
+    assert_eq!(kl_with_forced_syntax.active_unforced_steps, 1);
 }
 
 #[test]
@@ -871,6 +994,68 @@ proptest! {
             channel,
             full_wire,
             verdict
+        );
+    }
+
+    #[test]
+    fn prop_fold_fluent_lark_accepts_and_parses_across_straddled_bpe_partitions(
+        (fold_wire, partition) in (
+            any::<bool>(),
+            any::<bool>(),
+            arb_wire_str(false),
+            arb_wire_str(false),
+            arb_rel_path(),
+            1usize..=120,
+            1usize..=120,
+            0usize..=5,
+            prop::sample::select(vec!["", "k=", "keep_last=", "turns="]),
+        ).prop_flat_map(|(with_hud, with_parens, (_, title_w), (_, body_w), path, a, b, keep_k, kw_k)| {
+            let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+            let path_w = serde_json::to_string(path.as_str()).unwrap();
+            let core = format!(
+                "ctx.keep_goal().h2({title_w}, {body_w}).pin_file({path_w}, {lo}, {hi}).trim_thinking(t0, \"explore\", {body_w}).keep_last_turns({kw_k}{keep_k}).build()"
+            );
+            let wrapped = if with_parens { format!("({core})") } else { core };
+            let full = if with_hud {
+                format!("[kv=2048 turns=t0..=t3 collapsible=4]\n{wrapped}")
+            } else {
+                wrapped
+            };
+            let tok = adversarial_straddle_tokenizer();
+            arb_token_partition_for_bytes(tok, full.as_bytes().to_vec())
+                .prop_map(move |part| (full.clone(), part))
+        })
+    ) {
+        static FOLD_STRADDLE_VERIFIER: std::sync::OnceLock<GrammarVerifier> =
+            std::sync::OnceLock::new();
+        let verifier = FOLD_STRADDLE_VERIFIER.get_or_init(|| {
+            let tok = adversarial_straddle_tokenizer();
+            GrammarVerifier::new(
+                tok,
+                GrammarUnderTest::Lark(compile_fold_fluent_lark().lark_source),
+            )
+            .unwrap()
+        });
+
+        let verdict = verifier
+            .verify_string_under_partition(&fold_wire, &partition)
+            .unwrap();
+        prop_assert!(
+            verdict.is_accepted(),
+            "FoldFluentLark rejected straddled partition: {} -> {:?}",
+            fold_wire,
+            verdict
+        );
+
+        let decoded = parse_channel_payload(ExoChannel::Fold, &fold_wire)
+            .map_err(|e| TestCaseError::fail(format!("fold payload decode failed: {e}")))?;
+        let ExoToolCall::Fold(req) = decoded else {
+            return Err(TestCaseError::fail("expected ExoToolCall::Fold"));
+        };
+        prop_assert!(
+            parse_fold_program(&req.script).is_ok(),
+            "parse_fold_program rejected FoldFluentLark string: {}",
+            req.script
         );
     }
 }

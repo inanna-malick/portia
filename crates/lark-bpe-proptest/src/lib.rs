@@ -21,7 +21,14 @@ pub mod strategies;
 #[cfg(test)]
 mod tests;
 mod tokenizer;
+pub mod unforced_locus;
 mod verifier;
+
+pub use unforced_locus::{
+    shannon_entropy_weighted_kl_from_logits, shannon_entropy_weighted_kl_from_probs,
+    EntropyWeightedKlSummary, FirstUnforcedLocus, TokenLocusKind, TokenStepLocus,
+    UnforcedTracePartition,
+};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;

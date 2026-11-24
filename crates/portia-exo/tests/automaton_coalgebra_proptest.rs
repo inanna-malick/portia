@@ -8,15 +8,15 @@
 //!   `classify_turn`, `take_pending_snapshot_replay` idempotence, and `0.99` effort conditioning).
 
 use portia_core::exo::{
-    ExoChannel, ExoRoleEnvelope, FramedWireTokens, PlainBpeTokens, SnapshotId, TmlReasoningEffort,
-    Visit41DeflationWireSpec,
+    ExoChannel, ExoRoleEnvelope, ExoSpliceRegime, FramedWireTokens, PlainBpeTokens, SnapshotId,
+    TmlReasoningEffort, Visit41DeflationWireSpec, INKLING_COLLAR_TOKENS,
 };
 use portia_core::hylo::RoseTree;
 use portia_core::relay::protocol::{ExoIsaTurnAction, InklingExoIsaProtocol};
 use portia_core::relay::CompletedRelayTurn;
 use portia_core::{
-    CartridgeBank, CoalgebraDomainEnv, EpisodeObservation, ExoRoleStance, PrefillSegmentKind,
-    TurnStepDisposition,
+    CartridgeBank, CoalgebraDomainEnv, EpisodeObservation, ExoRoleStance, GrammarCartridgeSpec,
+    PrefillSegmentKind, TurnStepDisposition,
 };
 use portia_exo::{
     advance, build_exo_isa_branches, legal_channels, ContextNode, ExoActorRole, ExoEpisodeState,
@@ -58,11 +58,17 @@ impl ShadowEpistemicOracle {
     }
 
     fn expected_can_rewind(&self) -> bool {
-        self.access_mode == SessionAccessMode::ReadWrite && self.sealed_checkpoints > 0
+        self.access_mode == SessionAccessMode::ReadWrite
+            && self.turns_elapsed >= 1
+            && self.sealed_checkpoints > 0
     }
 
     fn expected_can_fold(&self) -> bool {
-        self.collapsible_turns > 0 && self.consecutive_folds == 0
+        self.turns_elapsed >= 1 && self.collapsible_turns > 0 && self.consecutive_folds == 0
+    }
+
+    fn expected_can_fork(&self) -> bool {
+        self.access_mode == SessionAccessMode::ReadWrite && !self.posture.is_dirty()
     }
 
     fn expected_can_msg_subagent(&self) -> bool {
@@ -184,6 +190,23 @@ fn episode_state_coalgebra_freeform_turn0_visit41_and_pending_replay_are_exact()
     assert!(!legal_t0.contains(ExoChannel::Respond));
     assert!(!legal_t0.contains(ExoChannel::MsgParent));
     assert!(!legal_t0.contains(ExoChannel::MsgSubagent));
+    assert!(!legal_t0.contains(ExoChannel::Fold));
+    assert!(!legal_t0.contains(ExoChannel::Rewind));
+
+    // Turn 0 (`turns_elapsed == 0`) seals Fold & Rewind even if counters are synthetic > 0,
+    // and dirty postures (`DirtyUnverified | DirtyCheckFailed`) seal Fork & Respond:
+    let synthetic_t0 = ExoEpistemicState {
+        turns_elapsed: 0,
+        collapsible_turns: 2,
+        sealed_checkpoints_available: 1,
+        posture: WorktreePosture::DirtyUnverified,
+        ..ExoEpistemicState::default()
+    };
+    let legal_syn_t0 = legal_channels(&synthetic_t0);
+    assert!(!legal_syn_t0.contains(ExoChannel::Fold));
+    assert!(!legal_syn_t0.contains(ExoChannel::Rewind));
+    assert!(!legal_syn_t0.contains(ExoChannel::Fork));
+    assert!(!legal_syn_t0.contains(ExoChannel::Respond));
 
     assert_eq!(
         ExoEpisodeState::effort_system_body(TmlReasoningEffort::NONE),
@@ -346,6 +369,7 @@ fn episode_state_coalgebra_freeform_turn0_visit41_and_pending_replay_are_exact()
     let mut pure_tail_ep = ExoEpisodeState::new(
         advance(
             ExoEpistemicState {
+                turns_elapsed: 1,
                 collapsible_turns: 1,
                 ..ExoEpistemicState::default()
             },
@@ -362,6 +386,62 @@ fn episode_state_coalgebra_freeform_turn0_visit41_and_pending_replay_are_exact()
     assert_eq!(pure_demand.snapshot_id, SnapshotId::new("snap_goal"));
     assert!(pure_demand.suffix_spans.is_empty());
     assert!(pure_tail_ep.take_pending_snapshot_replay(&ok_obs).is_none());
+
+    // Verify `apply_fold_program` + `take_pending_kv_splice` (`TipOfPhaseExact` vs `InteriorCollaredSplice`),
+    // live `[kv=...]` HUD injection on `Fold`, and default `Visit41DeflationWireSpec` arming!
+    let mut splice_ep = ExoEpisodeState::new(
+        ExoEpistemicState {
+            turns_elapsed: 2,
+            collapsible_turns: 2,
+            consecutive_check_failures: 2,
+            ..ExoEpistemicState::default()
+        },
+        tree_with_read.clone(),
+    );
+    let turn_spec_with_fold = splice_ep.open_turn_spec(2).expect("open_turn_spec");
+    assert_eq!(
+        turn_spec_with_fold.visit41_deflator,
+        Some(Visit41DeflationWireSpec::default())
+    );
+    let fold_branch = turn_spec_with_fold
+        .branches
+        .iter()
+        .find(|b| b.channel == ExoChannel::Fold)
+        .expect("Fold branch open");
+    assert!(fold_branch
+        .prefill_hud_text
+        .as_deref()
+        .is_some_and(|hud| hud.starts_with("[kv=") && hud.contains("turns=t0")));
+    assert!(fold_branch
+        .plan_gear_shift
+        .as_ref()
+        .is_some_and(|g| g.arm_visit41_deflator));
+
+    let keep1_prog = portia_exo::parse_fold_program(
+        "ctx.keep_goal().h2(\"Done\", \"verified\").keep_last_turns(1).build()",
+    )
+    .expect("parse keep1");
+    let collar_plan = splice_ep
+        .apply_fold_program(&keep1_prog, |_spec| unreachable!(), encode_ascii_bytes)
+        .expect("apply_fold_program");
+    assert_eq!(
+        collar_plan.wire_spec.regime,
+        ExoSpliceRegime::InteriorCollaredSplice
+    );
+    assert_eq!(collar_plan.wire_spec.collar_tokens, INKLING_COLLAR_TOKENS);
+    splice_ep.epistemic = advance(
+        splice_ep.epistemic,
+        &ExoTransitionEvent::FoldCompleted {
+            remaining_collapsible_turns: 1,
+        },
+    )
+    .expect("advance fold completed");
+    let kv_splice = splice_ep
+        .take_pending_kv_splice(&ok_obs)
+        .expect("pending SpliceKvSlotDemand");
+    assert_eq!(kv_splice.splice, collar_plan.wire_spec);
+    assert_eq!(kv_splice.replacement_spans, collar_plan.replacement_spans);
+    assert!(splice_ep.take_pending_kv_splice(&ok_obs).is_none());
 }
 
 proptest! {
@@ -404,6 +484,7 @@ proptest! {
             );
             prop_assert_eq!(legal.contains(ExoChannel::Rewind), shadow.expected_can_rewind());
             prop_assert_eq!(legal.contains(ExoChannel::Fold), shadow.expected_can_fold());
+            prop_assert_eq!(legal.contains(ExoChannel::Fork), shadow.expected_can_fork());
             prop_assert_eq!(
                 legal.contains(ExoChannel::MsgSubagent),
                 shadow.expected_can_msg_subagent()
@@ -414,12 +495,38 @@ proptest! {
             );
             prop_assert_eq!(legal.contains(ExoChannel::Respond), shadow.expected_can_respond());
 
+            let arm_failures = state.consecutive_check_failures >= 2;
             let branches =
-                build_exo_isa_branches(&legal, state.consecutive_check_failures >= 2)
+                build_exo_isa_branches(&legal, arm_failures)
                     .expect("build_exo_isa_branches");
             let unique_chs: std::collections::BTreeSet<ExoChannel> =
                 branches.iter().map(|b| b.channel).collect();
             prop_assert_eq!(unique_chs.len(), branches.len());
+            for b in &branches {
+                let expects_gear = matches!(
+                    b.channel,
+                    ExoChannel::Fork
+                        | ExoChannel::Fold
+                        | ExoChannel::Rewind
+                        | ExoChannel::Commit
+                        | ExoChannel::MsgParent
+                        | ExoChannel::MsgSubagent
+                );
+                prop_assert_eq!(b.plan_gear_shift.is_some(), expects_gear);
+                if let Some(gear) = &b.plan_gear_shift {
+                    prop_assert_eq!(gear.plan_bank, CartridgeBank::ExoPlan(b.channel));
+                    prop_assert_eq!(
+                        gear.arm_visit41_deflator,
+                        arm_failures || b.channel == ExoChannel::Rewind
+                    );
+                }
+                prop_assert_eq!(b.prefill_hud_text.is_some(), b.channel == ExoChannel::Fold);
+                if b.channel == ExoChannel::Python {
+                    prop_assert!(matches!(b.payload_grammar, GrammarCartridgeSpec::Unconstrained));
+                } else {
+                    prop_assert!(matches!(b.payload_grammar, GrammarCartridgeSpec::LarkGrammar(_)));
+                }
+            }
 
             let pre_posture = state.posture;
             let res = advance(state.clone(), &ev);
@@ -559,7 +666,7 @@ proptest! {
                     }
                 }
                 ExoTransitionEvent::ForkSpawned { spawned_children } => {
-                    if shadow.access_mode == SessionAccessMode::ReadOnly || *spawned_children == 0 {
+                    if !shadow.expected_can_fork() || *spawned_children == 0 {
                         prop_assert!(res.is_err());
                     } else {
                         let next = res.expect("Fork legal in ReadWrite");

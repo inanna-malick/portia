@@ -17,12 +17,13 @@ use common::{MockDomainEnv, MockObs, ScriptedWorker};
 use portia_core::coords::proptest_support::{arb_hostile_json_string, arb_loop_site_coord};
 use portia_core::coords::{CapturedLayerState, SiteMap};
 use portia_core::exo::{
-    ExoChannel, ExoIsaBranchSpec, ExoPlanGearShiftSpec, ExoSamplingParams, FramedWireTokens,
-    PlainBpeTokens, ReplaySuffixSpan, SnapshotId, TmlReasoningEffort, DEFAULT_EXO_MAX_TURN_TOKENS,
+    Collar4SpliceWireSpec, ExoChannel, ExoIsaBranchSpec, ExoPlanGearShiftSpec, ExoSamplingParams,
+    ExoSpliceReceipt, ExoSpliceRegime, FramedWireTokens, PlainBpeTokens, ReplaySuffixSpan,
+    SnapshotId, TmlReasoningEffort, DEFAULT_EXO_MAX_TURN_TOKENS, INKLING_COLLAR_TOKENS,
     TOK_CONTENT_TEXT, TOK_CONTENT_THINKING, TOK_END_MESSAGE, TOK_MESSAGE_MODEL, TOK_MESSAGE_SYSTEM,
-    TOK_MESSAGE_USER, TOK_MODEL_END_SAMPLING,
+    TOK_MESSAGE_TOOL, TOK_MESSAGE_USER, TOK_MODEL_END_SAMPLING,
 };
-use portia_core::machine::{CoalgebraDomainEnv, PrefillDemand};
+use portia_core::machine::{CoalgebraDomainEnv, PrefillDemand, SpliceKvSlotDemand};
 use portia_core::relay::protocol::{
     ExoIsaTurnOutput, ExoIsaTurnRequestSpec, InklingExoIsaProtocol, QwenChatMlProtocol,
     QwenTurnGrammarSpec,
@@ -38,9 +39,9 @@ use portia_runtime::{
     partition_user_prompt_prefill_spans, replay_episode_from_tape, AskChitchatPolicy,
     CaptureRequest, ConsumeTokenOutcome, EpistemicDomainEnv, EpisodeConfig, EpisodeObservation,
     EpisodeReplayTape, EpisodeSpanKind, EpisodeStep, ExecActionDemand, GeneratedSpanOutcome,
-    PrefillOutcome, ReplayedSnapshotOutcome, Result, RuntimeError, RuntimeProvenance,
-    SampledTokenOutcome, SessionOutcomeStatus, SessionResetPolicy, SessionRunError,
-    WorkerFatalError, WorkerTransport,
+    PrefillOutcome, RecordedEffectReply, ReplayedSnapshotOutcome, Result, RuntimeError,
+    RuntimeProvenance, SampledTokenOutcome, SessionOutcomeStatus, SessionResetPolicy,
+    SessionRunError, SplicedKvSlotOutcome, WorkerFatalError, WorkerTransport,
 };
 use proptest::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -232,6 +233,7 @@ struct MockInklingEnv {
     strip_completed_thinking: bool,
     effort: TmlReasoningEffort,
     capture_sites: Vec<portia_core::LoopSiteCoord>,
+    pending_splice: Option<SpliceKvSlotDemand>,
     pending_replay: Option<portia_core::ReplayFromSnapshotDemand>,
 }
 
@@ -261,7 +263,39 @@ impl MockInklingEnv {
                 self.checks_green = true;
                 serde_json::json!({"tool": name, "exit_code": 0}).to_string()
             }
-            ExoChannel::Fold | ExoChannel::Rewind => {
+            ExoChannel::Fold => {
+                self.folds_completed += 1;
+                let collar = INKLING_COLLAR_TOKENS;
+                self.pending_splice = Some(SpliceKvSlotDemand {
+                    splice: Collar4SpliceWireSpec {
+                        regime: ExoSpliceRegime::InteriorCollaredSplice,
+                        prefix_unchanged_tokens: 32,
+                        old_suffix_start_token: 64,
+                        new_suffix_start_token: 40,
+                        collar_tokens: collar,
+                    },
+                    replacement_spans: vec![ReplaySuffixSpan {
+                        bank: CartridgeBank::Base,
+                        pen: PenOwner::HarnessPen,
+                        token_ids: vec![
+                            TOK_MESSAGE_TOOL,
+                            TOK_CONTENT_TEXT,
+                            777,
+                            TOK_END_MESSAGE,
+                            TOK_MESSAGE_USER,
+                            TOK_CONTENT_TEXT,
+                            778,
+                            TOK_END_MESSAGE,
+                        ],
+                    }],
+                    save_post_splice_snapshot: Some(SnapshotId::new(format!(
+                        "snap-post-splice-{}",
+                        req.turn_index
+                    ))),
+                });
+                serde_json::json!({"tool": name, "compacted": true}).to_string()
+            }
+            ExoChannel::Rewind => {
                 self.folds_completed += 1;
                 self.pending_replay = Some(portia_core::ReplayFromSnapshotDemand {
                     snapshot_id: SnapshotId::new(format!("snap-t{}", req.turn_index)),
@@ -325,11 +359,17 @@ impl CoalgebraDomainEnv<InklingExoIsaProtocol> for MockInklingEnv {
             ExoChannel::Commit,
             ExoChannel::Respond,
         ] {
-            let plan_gear_shift = (ch == ExoChannel::Fold).then(|| ExoPlanGearShiftSpec {
-                plan_bank: CartridgeBank::ExoPlan(ch),
-                section_header_markdown: "## Fold Plan\n".to_string(),
-                max_plan_tokens: 128,
-                arm_visit41_deflator: false,
+            let plan_gear_shift = matches!(ch, ExoChannel::Fold | ExoChannel::Rewind).then(|| {
+                ExoPlanGearShiftSpec {
+                    plan_bank: CartridgeBank::ExoPlan(ch),
+                    section_header_markdown: if ch == ExoChannel::Fold {
+                        "## Fold Plan\n".to_string()
+                    } else {
+                        "## Rewind Plan\n".to_string()
+                    },
+                    max_plan_tokens: 128,
+                    arm_visit41_deflator: ch == ExoChannel::Rewind,
+                }
             });
             branches.push(ExoIsaBranchSpec {
                 channel: ch,
@@ -374,6 +414,13 @@ impl CoalgebraDomainEnv<InklingExoIsaProtocol> for MockInklingEnv {
         }
     }
 
+    fn take_pending_kv_splice(
+        &mut self,
+        _observation: &Self::Observation,
+    ) -> Option<SpliceKvSlotDemand> {
+        self.pending_splice.take()
+    }
+
     fn take_pending_snapshot_replay(
         &mut self,
         _observation: &Self::Observation,
@@ -388,6 +435,7 @@ struct MockInklingWorker {
     pub sample_token_calls: usize,
     pub consume_token_calls: usize,
     pub replay_from_snapshot_calls: usize,
+    pub splice_kv_slot_calls: usize,
     pub prefill_calls: usize,
 }
 
@@ -399,6 +447,7 @@ impl MockInklingWorker {
             sample_token_calls: 0,
             consume_token_calls: 0,
             replay_from_snapshot_calls: 0,
+            splice_kv_slot_calls: 0,
             prefill_calls: 0,
         }
     }
@@ -440,15 +489,20 @@ impl MockInklingWorker {
             },
         ];
 
-        let plan_section_md = if ch == ExoChannel::Fold {
+        let plan_section_md = if matches!(ch, ExoChannel::Fold | ExoChannel::Rewind) {
             let plan_bank = CartridgeBank::ExoPlan(ch);
+            let hdr = if ch == ExoChannel::Fold {
+                "## Fold Plan\n"
+            } else {
+                "## Rewind Plan\n"
+            };
             spans.push(PenSpanRecord {
                 step_index: spans.len(),
                 phase: RelayPhase::PostModePrefill,
                 pen: PenOwner::HarnessPen,
                 producer_bank: None,
                 consumer_bank: plan_bank,
-                text: "## Fold Plan\n".to_string(),
+                text: hdr.to_string(),
                 token_ids: vec![701, 702],
             });
             spans.push(PenSpanRecord {
@@ -460,7 +514,7 @@ impl MockInklingWorker {
                 text: "keep goal and latest turn".to_string(),
                 token_ids: vec![703, 704],
             });
-            Some("## Fold Plan\nkeep goal and latest turn".to_string())
+            Some(format!("{hdr}keep goal and latest turn"))
         } else {
             None
         };
@@ -498,7 +552,7 @@ impl MockInklingWorker {
             pen: PenOwner::HarnessPen,
             producer_bank: None,
             consumer_bank: CartridgeBank::Base,
-            text: "<|model_end_sampling|>".to_string(),
+            text: "<|content_model_end_sampling|>".to_string(),
             token_ids: vec![TOK_MODEL_END_SAMPLING],
         });
 
@@ -573,7 +627,7 @@ impl MockInklingWorker {
                 pen: PenOwner::HarnessPen,
                 producer_bank: None,
                 consumer_bank: CartridgeBank::Base,
-                text: "<|model_end_sampling|>".to_string(),
+                text: "<|content_model_end_sampling|>".to_string(),
                 token_ids: vec![TOK_MODEL_END_SAMPLING],
             },
         ];
@@ -691,6 +745,35 @@ impl WorkerTransport for MockInklingWorker {
             prefix_unchanged_tokens,
             replayed_suffix_tokens,
             seq_len_after: prefix_unchanged_tokens + replayed_suffix_tokens,
+        })
+    }
+
+    fn splice_kv_slot(
+        &mut self,
+        splice: Collar4SpliceWireSpec,
+        replacement_spans: Vec<ReplaySuffixSpan>,
+        _save_post_splice_snapshot: Option<SnapshotId>,
+    ) -> Result<SplicedKvSlotOutcome> {
+        self.splice_kv_slot_calls += 1;
+        let recompute_from = splice
+            .prefix_unchanged_tokens
+            .saturating_sub(splice.collar_tokens);
+        let replacement_tokens: usize =
+            replacement_spans.iter().map(|s| s.token_ids.len()).sum();
+        let seq_len_after = recompute_from + replacement_tokens;
+        let tokens_saved = splice
+            .old_suffix_start_token
+            .saturating_sub(splice.new_suffix_start_token);
+        Ok(SplicedKvSlotOutcome {
+            receipt: ExoSpliceReceipt {
+                regime: splice.regime,
+                prefix_unchanged_tokens: splice.prefix_unchanged_tokens,
+                old_suffix_start_token: splice.old_suffix_start_token,
+                new_suffix_start_token: splice.new_suffix_start_token,
+                collar_recompute_tokens: splice.collar_tokens,
+                tokens_saved,
+            },
+            seq_len_after,
         })
     }
 }
@@ -952,6 +1035,13 @@ proptest! {
                 body_tids.clone(),
                 SiteMap::new(),
             );
+            worker.push_tool_turn(
+                ExoChannel::Rewind,
+                serde_json::json!({"to_turn": "t0", "lesson": "avoid dead-end"}),
+                cot_tids.clone(),
+                body_tids.clone(),
+                SiteMap::new(),
+            );
         }
         if include_python {
             worker.push_python_turn("print(1 + 1)", cot_tids.clone(), body_tids.clone());
@@ -998,6 +1088,7 @@ proptest! {
             strip_completed_thinking: strip_thinking,
             effort: TmlReasoningEffort::XHigh099,
             capture_sites: vec![site_coord],
+            pending_splice: None,
             pending_replay: None,
         };
         let cfg = EpisodeConfig {
@@ -1021,17 +1112,25 @@ proptest! {
             Some(&mut tape),
         ).expect("Inkling episode succeeds");
 
-        let expected_turns = 4 + usize::from(include_fold) + usize::from(include_python);
+        let expected_turns = 4 + 2 * usize::from(include_fold) + usize::from(include_python);
         prop_assert_eq!(live_receipt.status, SessionOutcomeStatus::Completed);
         prop_assert_eq!(live_receipt.turns_executed, expected_turns);
         prop_assert_eq!(live_receipt.writes_attempted, 2);
         prop_assert_eq!(live_receipt.writes_committed, 2);
 
-        // ADR-01: Strictly 1 GenerateSpan call per turn and 0 SampleToken / ConsumeToken calls!
+        // ADR-01 / ADR-08: Strictly 1 GenerateSpan call per turn, 0 SampleToken / ConsumeToken calls,
+        // `SpliceKvSlot` emitted on `Fold`, and `ReplayFromSnapshot` emitted on `Rewind`!
         prop_assert_eq!(worker.generate_span_calls, expected_turns);
         prop_assert_eq!(worker.sample_token_calls, 0);
         prop_assert_eq!(worker.consume_token_calls, 0);
+        prop_assert_eq!(worker.splice_kv_slot_calls, usize::from(include_fold));
         prop_assert_eq!(worker.replay_from_snapshot_calls, usize::from(include_fold));
+        let recorded_splices = tape
+            .0
+            .iter()
+            .filter(|e| matches!(e, RecordedEffectReply::SpliceKvSlot(_)))
+            .count();
+        prop_assert_eq!(recorded_splices, usize::from(include_fold));
 
         // ADR-01 / ADR-08: Verify thinking strip vs retention on EpisodeWireSpans.
         let has_thinking_wire = live_spans.iter().any(|s| {
@@ -1064,8 +1163,8 @@ proptest! {
         let replay_elapsed = t0.elapsed();
 
         prop_assert!(
-            replay_elapsed < Duration::from_millis(2),
-            "replay_episode_from_tape took {:?} (>= 2ms)",
+            replay_elapsed < Duration::from_millis(1),
+            "replay_episode_from_tape took {:?} (>= 1ms)",
             replay_elapsed
         );
         prop_assert_eq!(&replayed_env, &live_env);
@@ -1104,6 +1203,7 @@ fn coalgebra_enforces_token_budget_exo_cycle_detector_turn_limit_and_tape_integr
         strip_completed_thinking: true,
         effort: TmlReasoningEffort::MEDIUM,
         capture_sites: Vec::new(),
+        pending_splice: None,
         pending_replay: None,
     };
 

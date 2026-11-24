@@ -3,7 +3,7 @@
 //! `|Type| == |ValidStates|`).
 
 use crate::coords::{CapturedLayerState, LayerMap, SiteMap};
-use crate::exo::{ReplaySuffixSpan, SnapshotId};
+use crate::exo::{Collar4SpliceWireSpec, ExoSpliceReceipt, ReplaySuffixSpan, SnapshotId};
 use crate::relay::protocol::{
     ExoIsaTurnOutput, ExoIsaTurnRequestSpec, QwenChatMlProtocol, WireProtocol,
 };
@@ -208,6 +208,23 @@ pub struct ReplayFromSnapshotReply {
     pub seq_len_after: usize,
 }
 
+/// `4`-token `ShortConv`-collared KV splice demand emitted on `Fold` (`ADR-08`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpliceKvSlotDemand {
+    pub splice: Collar4SpliceWireSpec,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replacement_spans: Vec<ReplaySuffixSpan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub save_post_splice_snapshot: Option<SnapshotId>,
+}
+
+/// Worker reply matching [`SpliceKvSlotDemand`] (`ADR-08`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpliceKvSlotReply {
+    pub receipt: ExoSpliceReceipt,
+    pub seq_len_after: usize,
+}
+
 /// Pure zero-I/O environment-state coalgebra implemented by `ExoEpisodeState` (`portia-exo`) and
 /// deterministic test models without requiring `portia-runtime` (`ADR-05`, `ADR-11`).
 pub trait CoalgebraDomainEnv<P: WireProtocol>: Sized {
@@ -223,6 +240,13 @@ pub trait CoalgebraDomainEnv<P: WireProtocol>: Sized {
 
     fn classify_turn(&self, completed: &CompletedRelayTurn<P>, turn_index: usize)
         -> TurnStepDisposition;
+
+    fn take_pending_kv_splice(
+        &mut self,
+        _observation: &Self::Observation,
+    ) -> Option<SpliceKvSlotDemand> {
+        None
+    }
 
     fn take_pending_snapshot_replay(
         &mut self,

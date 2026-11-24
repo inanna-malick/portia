@@ -4,6 +4,7 @@
 
 use super::coalgebra::{
     EpisodeEnvCoalgebra, EpisodeStep, ExecActionDemand, ExecActionReply, ReplayFromSnapshotReply,
+    SpliceKvSlotReply,
 };
 use super::types::SessionResetPolicy;
 use super::SessionSummaryReceipt;
@@ -11,6 +12,7 @@ use crate::env::{AskWidgetKind, EpisodeObservation};
 use crate::error::{Result, RuntimeError};
 use crate::stdio_client::{CaptureRequest, CaptureValues, WorkerTransport};
 use crate::wire::{EpisodeSpanKind, EpisodeWireSpan};
+use portia_core::exo::ExoSpliceReceipt;
 use portia_core::machine::{
     ConsumeTokenReply, GenerateSpanDemand, GenerateSpanReply, IndexedContinuation, PrefillDemand,
     PrefillReply, SampleTokenReply,
@@ -33,6 +35,7 @@ pub enum RecordedEffectReply<Obs, EnvState> {
     ConsumeToken(ConsumeTokenReply),
     GenerateSpan(GenerateSpanReply),
     ReplayFromSnapshot(ReplayFromSnapshotReply),
+    SpliceKvSlot(SpliceKvSlotReply),
     ExecAction(ExecActionReply<Obs, EnvState>),
     Interrupt(SessionInterruptReply),
 }
@@ -161,12 +164,22 @@ fn reconstruct_span_reply_from_wire(
         match phase {
             RelayPhase::ThinkingBody => {
                 has_thinking_spans = true;
-                orient_thinking_md.push_str(&ws.text);
+                let body_str = if ws.token_ids.last() == Some(&TOK_END_MESSAGE) {
+                    ws.text.strip_suffix("<|end_message|>").unwrap_or(&ws.text)
+                } else {
+                    &ws.text
+                };
+                orient_thinking_md.push_str(body_str);
             }
             RelayPhase::PostModePrefill | RelayPhase::PlanBody => {
                 has_thinking_spans = true;
                 saw_plan = true;
-                plan_buf.push_str(&ws.text);
+                let body_str = if ws.token_ids.last() == Some(&TOK_END_MESSAGE) {
+                    ws.text.strip_suffix("<|end_message|>").unwrap_or(&ws.text)
+                } else {
+                    &ws.text
+                };
+                plan_buf.push_str(body_str);
             }
             RelayPhase::PostThinkingPrefill => {
                 has_thinking_spans = true;
@@ -284,6 +297,9 @@ where
                 EpisodeStep::ReplayFromSnapshot { cont, .. },
                 RecordedEffectReply::ReplayFromSnapshot(r),
             ) => cont.resume(r.clone())?,
+            (EpisodeStep::SpliceKvSlot { cont, .. }, RecordedEffectReply::SpliceKvSlot(r)) => {
+                cont.resume(r.clone())?
+            }
             (EpisodeStep::ExecAction { cont, .. }, RecordedEffectReply::ExecAction(r)) => {
                 cont.resume(r.clone())?
             }
@@ -297,6 +313,7 @@ where
                     RecordedEffectReply::ConsumeToken(_) => "consume_token",
                     RecordedEffectReply::GenerateSpan(_) => "generate_span",
                     RecordedEffectReply::ReplayFromSnapshot(_) => "replay_from_snapshot",
+                    RecordedEffectReply::SpliceKvSlot(_) => "splice_kv_slot",
                     RecordedEffectReply::ExecAction(_) => "exec_action",
                     RecordedEffectReply::Interrupt(_) => "interrupt",
                 };
@@ -413,6 +430,21 @@ where
                 };
                 if let Some(t) = tape.as_deref_mut() {
                     t.0.push(RecordedEffectReply::ReplayFromSnapshot(reply.clone()));
+                }
+                cur = cont.resume(reply)?;
+            }
+            EpisodeStep::SpliceKvSlot { req, cont } => {
+                let out = worker.splice_kv_slot(
+                    req.splice,
+                    req.replacement_spans,
+                    req.save_post_splice_snapshot,
+                )?;
+                let reply = SpliceKvSlotReply {
+                    receipt: out.receipt,
+                    seq_len_after: out.seq_len_after,
+                };
+                if let Some(t) = tape.as_deref_mut() {
+                    t.0.push(RecordedEffectReply::SpliceKvSlot(reply.clone()));
                 }
                 cur = cont.resume(reply)?;
             }
@@ -557,6 +589,21 @@ where
                 };
                 if let Some(t) = tape.as_deref_mut() {
                     t.0.push(RecordedEffectReply::ReplayFromSnapshot(reply.clone()));
+                }
+                cur = cont.resume(reply)?;
+            }
+            EpisodeStep::SpliceKvSlot { req, cont } => {
+                let out = worker.splice_kv_slot(
+                    req.splice,
+                    req.replacement_spans,
+                    req.save_post_splice_snapshot,
+                )?;
+                let reply = SpliceKvSlotReply {
+                    receipt: out.receipt,
+                    seq_len_after: out.seq_len_after,
+                };
+                if let Some(t) = tape.as_deref_mut() {
+                    t.0.push(RecordedEffectReply::SpliceKvSlot(reply.clone()));
                 }
                 cur = cont.resume(reply)?;
             }
@@ -762,6 +809,33 @@ where
                     seq_len_after,
                 })?;
             }
+            EpisodeStep::SpliceKvSlot { req, cont } => {
+                let recompute_from = req
+                    .splice
+                    .prefix_unchanged_tokens
+                    .saturating_sub(req.splice.collar_tokens);
+                let replacement_tokens: usize = req
+                    .replacement_spans
+                    .iter()
+                    .map(|s| s.token_ids.len())
+                    .sum();
+                let seq_len_after = recompute_from + replacement_tokens;
+                let tokens_saved = req
+                    .splice
+                    .old_suffix_start_token
+                    .saturating_sub(req.splice.new_suffix_start_token);
+                cur = cont.resume(SpliceKvSlotReply {
+                    receipt: ExoSpliceReceipt {
+                        regime: req.splice.regime,
+                        prefix_unchanged_tokens: req.splice.prefix_unchanged_tokens,
+                        old_suffix_start_token: req.splice.old_suffix_start_token,
+                        new_suffix_start_token: req.splice.new_suffix_start_token,
+                        collar_recompute_tokens: req.splice.collar_tokens,
+                        tokens_saved,
+                    },
+                    seq_len_after,
+                })?;
+            }
             EpisodeStep::ExecAction {
                 req,
                 env_state,
@@ -908,7 +982,7 @@ mod tests {
                 PenOwner::HarnessPen,
                 None,
                 CartridgeBank::Base,
-                "<|model_end_sampling|>",
+                "<|content_model_end_sampling|>",
                 vec![TOK_MODEL_END_SAMPLING],
             ),
         ];

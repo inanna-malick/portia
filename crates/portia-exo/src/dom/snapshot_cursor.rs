@@ -19,11 +19,14 @@ pub struct SnapshotReplayPlan {
 }
 
 /// `4`-token `ShortConv`-collared KV splice plan pairing [`Collar4SpliceWireSpec`] with the
-/// coalesced replacement spans starting from `prefix_unchanged_tokens - collar_tokens`.
+/// coalesced replacement spans starting from `prefix_unchanged_tokens - collar_tokens` (`ADR-08`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Collar4SplicePlan {
     pub wire_spec: Collar4SpliceWireSpec,
     pub replacement_spans: Vec<ReplaySuffixSpan>,
+    pub old_total_tokens: usize,
+    pub new_total_tokens: usize,
+    pub tokens_saved: usize,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -135,7 +138,110 @@ pub(crate) fn linearize_dom_tree(tree: &ContextTree) -> LinearizedDom {
     })
 }
 
-fn slice_spans_from_token_offset(spans: &[ReplaySuffixSpan], start_token: usize) -> Vec<ReplaySuffixSpan> {
+fn flatten_non_root_nodes(tree: &ContextTree) -> Vec<ContextNode> {
+    tree.collapse_frames(|RoseFrame { label, children }| {
+        let mut out = Vec::new();
+        if !matches!(label, ContextNode::RootSession) {
+            out.push(label);
+        }
+        for child in children {
+            out.extend(child);
+        }
+        out
+    })
+}
+
+fn node_token_len(node: &ContextNode) -> usize {
+    match node {
+        ContextNode::RootSession => 0,
+        ContextNode::Byte0System { tokens, .. }
+        | ContextNode::UserGoal { tokens, .. }
+        | ContextNode::FoldedSection { tokens, .. }
+        | ContextNode::PinnedFileExcerpt { tokens, .. } => tokens.len(),
+        ContextNode::TurnRecord(rec) => rec.action_tokens.len() + rec.obs_tokens.len(),
+    }
+}
+
+/// Compare two `ContextNode`s by their wire token spans & turn identity (ignoring snapshot stamps).
+fn node_same_wire_span(a: &ContextNode, b: &ContextNode) -> bool {
+    match (a, b) {
+        (ContextNode::RootSession, ContextNode::RootSession) => true,
+        (
+            ContextNode::Byte0System {
+                tokens: ta,
+                bank: ba,
+                ..
+            },
+            ContextNode::Byte0System {
+                tokens: tb,
+                bank: bb,
+                ..
+            },
+        )
+        | (
+            ContextNode::UserGoal {
+                tokens: ta,
+                bank: ba,
+                ..
+            },
+            ContextNode::UserGoal {
+                tokens: tb,
+                bank: bb,
+                ..
+            },
+        ) => ta == tb && ba == bb,
+        (ContextNode::TurnRecord(ra), ContextNode::TurnRecord(rb)) => {
+            ra.turn_id == rb.turn_id
+                && ra.action_bank == rb.action_bank
+                && ra.action_pen == rb.action_pen
+                && ra.action_tokens == rb.action_tokens
+                && ra.obs_bank == rb.obs_bank
+                && ra.obs_tokens == rb.obs_tokens
+        }
+        (
+            ContextNode::FoldedSection {
+                title: ta,
+                tokens: toka,
+                ..
+            },
+            ContextNode::FoldedSection {
+                title: tb,
+                tokens: tokb,
+                ..
+            },
+        ) => ta == tb && toka == tokb,
+        (
+            ContextNode::PinnedFileExcerpt {
+                path: pa,
+                lo: loa,
+                hi: hia,
+                tokens: toka,
+                ..
+            },
+            ContextNode::PinnedFileExcerpt {
+                path: pb,
+                lo: lob,
+                hi: hib,
+                tokens: tokb,
+                ..
+            },
+        ) => pa == pb && loa == lob && hia == hib && toka == tokb,
+        (
+            ContextNode::RootSession
+            | ContextNode::Byte0System { .. }
+            | ContextNode::UserGoal { .. }
+            | ContextNode::TurnRecord(_)
+            | ContextNode::FoldedSection { .. }
+            | ContextNode::PinnedFileExcerpt { .. },
+            _,
+        ) => false,
+    }
+}
+
+fn slice_spans_from_token_offset(
+    spans: &[ReplaySuffixSpan],
+    start_token: usize,
+) -> Vec<ReplaySuffixSpan> {
     let mut skipped = 0usize;
     let mut raw = Vec::new();
     for span in spans {
@@ -155,9 +261,11 @@ fn slice_spans_from_token_offset(spans: &[ReplaySuffixSpan], start_token: usize)
     coalesce_replay_spans(&raw)
 }
 
-/// Compute a `4`-token `ShortConv`-collared KV splice plan between `before_tree` and `after_tree`
-/// (`TipOfPhaseExact` when pure tail truncation occurs with zero new suffix tokens,
-/// `InteriorCollaredSplice` with `collar_tokens = min(4, prefix_unchanged_tokens)` otherwise).
+/// Compute a `4`-token `ShortConv`-collared KV splice plan between `before_tree` and `after_tree`:
+/// - `TipOfPhaseExact` (`collar_tokens = 0`, `new_suffix_start_token == new_total_tokens`) when no
+///   trailing turns are retained (`keep_last_turns == 0`),
+/// - `InteriorCollaredSplice` (`collar_tokens = min(INKLING_COLLAR_TOKENS, prefix_unchanged_tokens)`)
+///   when `keep_last_turns > 0` (`kept_tail_tokens > 0`, `new_suffix_start_token < new_total_tokens`).
 #[must_use]
 pub fn compute_collar4_splice_plan(
     before_tree: &ContextTree,
@@ -175,14 +283,45 @@ pub fn compute_collar4_splice_plan(
         .flat_map(|s| s.token_ids.iter().map(move |&t| (s.bank, s.pen, t)))
         .collect();
 
+    let old_total_tokens = before_flat.len();
+    let new_total_tokens = after_flat.len();
+    let tokens_saved = old_total_tokens.saturating_sub(new_total_tokens);
+
     let prefix_unchanged_tokens = before_flat
         .iter()
         .zip(after_flat.iter())
         .take_while(|(a, b)| a == b)
         .count();
 
-    let has_new_suffix = prefix_unchanged_tokens < after_flat.len();
-    let (regime, collar_tokens) = if !has_new_suffix {
+    let before_nodes = flatten_non_root_nodes(before_tree);
+    let after_nodes = flatten_non_root_nodes(after_tree);
+    let prefix_node_lcp = before_nodes
+        .iter()
+        .zip(after_nodes.iter())
+        .take_while(|(a, b)| node_same_wire_span(a, b))
+        .count();
+
+    let before_rem = &before_nodes[prefix_node_lcp..];
+    let after_rem = &after_nodes[prefix_node_lcp..];
+    let kept_tail_node_count = before_rem
+        .iter()
+        .rev()
+        .zip(after_rem.iter().rev())
+        .take_while(|(a, b)| matches!(b, ContextNode::TurnRecord(_)) && node_same_wire_span(a, b))
+        .count();
+    let raw_kept_tail_tokens: usize = after_rem[after_rem.len() - kept_tail_node_count..]
+        .iter()
+        .map(node_token_len)
+        .sum();
+    let max_suffix_budget = old_total_tokens
+        .saturating_sub(prefix_unchanged_tokens)
+        .min(new_total_tokens.saturating_sub(prefix_unchanged_tokens));
+    let kept_tail_tokens = raw_kept_tail_tokens.min(max_suffix_budget);
+
+    let old_suffix_start_token = old_total_tokens.saturating_sub(kept_tail_tokens);
+    let new_suffix_start_token = new_total_tokens.saturating_sub(kept_tail_tokens);
+
+    let (regime, collar_tokens) = if kept_tail_tokens == 0 {
         (ExoSpliceRegime::TipOfPhaseExact, 0)
     } else {
         (
@@ -190,8 +329,9 @@ pub fn compute_collar4_splice_plan(
             INKLING_COLLAR_TOKENS.min(prefix_unchanged_tokens),
         )
     };
+
     let recompute_from = prefix_unchanged_tokens.saturating_sub(collar_tokens);
-    let replacement_spans = if !has_new_suffix {
+    let replacement_spans = if recompute_from >= new_total_tokens {
         Vec::new()
     } else {
         slice_spans_from_token_offset(&after_spans, recompute_from)
@@ -201,12 +341,80 @@ pub fn compute_collar4_splice_plan(
         wire_spec: Collar4SpliceWireSpec {
             regime,
             prefix_unchanged_tokens,
-            old_suffix_start_token: prefix_unchanged_tokens,
-            new_suffix_start_token: prefix_unchanged_tokens,
+            old_suffix_start_token,
+            new_suffix_start_token,
             collar_tokens,
         },
         replacement_spans,
+        old_total_tokens,
+        new_total_tokens,
+        tokens_saved,
     }
+}
+
+/// Derive a [`Collar4SplicePlan`] directly from an already-folded `ContextTree` when a caller
+/// invoked `evaluate_fold_program` without retaining `before_tree`.
+#[must_use]
+pub(crate) fn pending_collar4_splice_from_tree(
+    tree: &ContextTree,
+    force_pure_tail_rollback: bool,
+) -> Option<Collar4SplicePlan> {
+    let lin = linearize_dom_tree(tree);
+    let (best_idx, _) = lin
+        .checkpoints
+        .iter()
+        .max_by_key(|(idx, _)| *idx)
+        .cloned()?;
+    let has_suffix = best_idx < lin.segments.len();
+    if !has_suffix && !force_pure_tail_rollback && !tree_has_unsnapshotted_tail(tree) {
+        return None;
+    }
+
+    let after_spans = coalesce_replay_spans(&lin.segments);
+    let new_total_tokens: usize = after_spans.iter().map(|s| s.token_ids.len()).sum();
+    let prefix_unchanged_tokens: usize = lin.segments[..best_idx]
+        .iter()
+        .map(|s| s.token_ids.len())
+        .sum();
+
+    let nodes = flatten_non_root_nodes(tree);
+    let kept_tail_tokens: usize = nodes
+        .iter()
+        .rev()
+        .take_while(|n| matches!(n, ContextNode::TurnRecord(_)))
+        .map(node_token_len)
+        .sum::<usize>()
+        .min(new_total_tokens.saturating_sub(prefix_unchanged_tokens));
+
+    let new_suffix_start_token = new_total_tokens.saturating_sub(kept_tail_tokens);
+    let (regime, collar_tokens) = if kept_tail_tokens == 0 {
+        (ExoSpliceRegime::TipOfPhaseExact, 0)
+    } else {
+        (
+            ExoSpliceRegime::InteriorCollaredSplice,
+            INKLING_COLLAR_TOKENS.min(prefix_unchanged_tokens),
+        )
+    };
+    let recompute_from = prefix_unchanged_tokens.saturating_sub(collar_tokens);
+    let replacement_spans = if recompute_from >= new_total_tokens {
+        Vec::new()
+    } else {
+        slice_spans_from_token_offset(&after_spans, recompute_from)
+    };
+
+    Some(Collar4SplicePlan {
+        wire_spec: Collar4SpliceWireSpec {
+            regime,
+            prefix_unchanged_tokens,
+            old_suffix_start_token: new_suffix_start_token,
+            new_suffix_start_token,
+            collar_tokens,
+        },
+        replacement_spans,
+        old_total_tokens: new_total_tokens,
+        new_total_tokens,
+        tokens_saved: 0,
+    })
 }
 
 /// Locate the deepest unchanged node-aligned [`SnapshotId`] shared between `before_tree` and
@@ -326,8 +534,8 @@ pub(crate) fn pending_snapshot_replay_plan(
 }
 
 /// Stamp `post_replay_snapshot` onto the trailing node of `tree` once consumed so
-/// `take_pending_snapshot_replay` is idempotent across `TurnRecord`, `FoldedSection`,
-/// `PinnedFileExcerpt`, and `UserGoal`.
+/// `take_pending_snapshot_replay` / `take_pending_kv_splice` are idempotent across `TurnRecord`,
+/// `FoldedSection`, `PinnedFileExcerpt`, and `UserGoal`.
 pub(crate) fn stamp_tail_post_replay_snapshot(tree: &mut ContextTree, snap: SnapshotId) {
     if let Some(last_child) = tree
         .children

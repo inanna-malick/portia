@@ -26,10 +26,11 @@ pub use episode::{
     drive_episode_with_worker, drive_single_relay_turn, emit_session_outcome_stderr,
     replay_episode_from_tape, summarize_session_outcome, CycleModePolicy, EpisodeConfig,
     EpisodeEnvCoalgebra, EpisodeLedger, EpisodeMachine, EpisodeReplayTape, EpisodeRunOutput,
-    EpisodeStep, EpisodeStreamEvent, EpisodeYield, ExecActionDemand, ExecActionReply,
-    RecordedEffectReply, ReplayFromSnapshotDemand, ReplayFromSnapshotReply, RunCompletionState,
-    SessionEvent, SessionOutcomeStatus, SessionResetPolicy, SessionRunError, SessionSummaryReceipt,
-    TurnCycleDetector, DEFAULT_MAX_TOKENS_PER_TURN,
+    EpisodeSpliceCont, EpisodeStep, EpisodeStreamEvent, EpisodeYield, ExecActionDemand,
+    ExecActionReply, RecordedEffectReply, ReplayFromSnapshotDemand, ReplayFromSnapshotReply,
+    RunCompletionState, SessionEvent, SessionOutcomeStatus, SessionResetPolicy, SessionRunError,
+    SessionSummaryReceipt, SpliceKvSlotDemand, SpliceKvSlotReply, TurnCycleDetector,
+    DEFAULT_MAX_TOKENS_PER_TURN,
 };
 pub use portia_core::CoalgebraDomainEnv;
 pub use error::{
