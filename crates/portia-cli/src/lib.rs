@@ -15,8 +15,9 @@ pub use portia_tui as tui;
 
 pub use cli_commands::{
     canonical_exo_isa_rewrite_specs, format_human_readable_session_events, inkling_subcommand,
-    parse_fingerprint_dtype, parse_repl_command, read_interactive_ask_reply_from_reader,
-    read_interactive_ask_reply_from_reader_with_mode, run_inkling_patch_alcoves,
+    parse_fingerprint_dtype, parse_repl_command, parse_skeleton_surgery_spec_file,
+    read_interactive_ask_reply_from_reader, read_interactive_ask_reply_from_reader_with_mode,
+    run_inkling_extract_skeleton, run_inkling_patch_alcoves, run_inkling_simulate_skeleton,
     session_subcommand, spawn_configured_worker, Cli, Commands, InklingAlcoveCliSpec,
     InklingFullStackManifestSpec, InklingLayerRouterSpec, InklingManifestObligationSpec,
     InklingSubcommand, LineInputFrontend, ReplCommand, SessionSubcommand, WorkerRuntimeArgs,

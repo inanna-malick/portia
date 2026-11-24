@@ -2334,3 +2334,294 @@ fn law7_l23_biorthogonal_quartet_and_creek_tinkerer_end_to_end_mxfp8_alcove_roun
         assert_eq!(dn_exp[0], 0.0);
     }
 }
+
+#[test]
+fn inkling_skeleton_extraction_mmap_hydration_and_cpu_surgery_simulator() {
+    use portia_compiler::inkling::{
+        extract_inkling_skeleton, simulate_surgery_against_skeleton, HydratedInklingSkeleton,
+        SkeletonSiteAuditSpec, SkeletonSurgerySpec, DEFAULT_SKELETON_NULLSPACE_TOL,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ckpt_dir = tmp.path().join("sharded_ckpt");
+    std::fs::create_dir_all(&ckpt_dir).unwrap();
+
+    let d = 64usize;
+    let base_e = 16usize;
+    let moe_inter = 32usize;
+    let vocab_rows = 128usize;
+    let mut rng = DetRng::new(0x5CE1_E704);
+
+    let cfg_json = serde_json::json!({
+        "model_type": "inkling2_loop",
+        "text_config": {
+            "hidden_size": d,
+            "moe_intermediate_size": moe_inter,
+            "num_hidden_layers": 24,
+            "n_routed_experts": base_e,
+            "num_experts_per_tok": 8,
+            "conv_kernel_size": 4,
+            "unpadded_vocab_size": vocab_rows
+        }
+    });
+    std::fs::write(
+        ckpt_dir.join("config.json"),
+        serde_json::to_vec_pretty(&cfg_json).unwrap(),
+    )
+    .unwrap();
+
+    let f32_bytes = |vals: &[f64]| -> Vec<u8> {
+        vals.iter()
+            .flat_map(|&v| (v as f32).to_le_bytes())
+            .collect()
+    };
+    let bf16_bytes = |vals: &[f64]| -> Vec<u8> {
+        vals.iter()
+            .flat_map(|&v| bf16::from_f32(v as f32).to_le_bytes())
+            .collect()
+    };
+
+    // Shard 1: skeleton tensors + vocab; Shard 2: heavy 3D MoE `experts` (must be skipped!)
+    let mut shard1_owned: Vec<(String, Dtype, Vec<usize>, Vec<u8>)> = Vec::new();
+    let mut shard2_owned: Vec<(String, Dtype, Vec<usize>, Vec<u8>)> = Vec::new();
+
+    shard1_owned.push((
+        "model.embed_tokens.weight".into(),
+        Dtype::BF16,
+        vec![vocab_rows, d],
+        bf16_bytes(&rng.randn_vec(vocab_rows * d, 0.2)),
+    ));
+    shard1_owned.push((
+        "lm_head.weight".into(),
+        Dtype::BF16,
+        vec![vocab_rows, d],
+        bf16_bytes(&rng.randn_vec(vocab_rows * d, 0.2)),
+    ));
+    shard1_owned.push((
+        "model.norm.weight".into(),
+        Dtype::F32,
+        vec![d],
+        f32_bytes(&vec![1.0; d]),
+    ));
+    shard1_owned.push((
+        "model.final_input.query".into(),
+        Dtype::F32,
+        vec![d],
+        f32_bytes(&rng.randn_vec(d, 0.3)),
+    ));
+    shard1_owned.push((
+        "model.message_input.query".into(),
+        Dtype::F32,
+        vec![12, 4, d],
+        f32_bytes(&rng.randn_vec(12 * 4 * d, 0.25)),
+    ));
+
+    for l in 0..24usize {
+        if l > 0 {
+            let q_rows = if l % 6 == 5 { 3 } else { 1 };
+            let shape = if q_rows == 1 { vec![d] } else { vec![q_rows, d] };
+            shard1_owned.push((
+                format!("model.layers.{l}.attention_input.query"),
+                Dtype::F32,
+                shape,
+                f32_bytes(&rng.randn_vec(q_rows * d, 0.3)),
+            ));
+        }
+        shard1_owned.push((
+            format!("model.layers.{l}.mlp_input.query"),
+            Dtype::F32,
+            vec![d],
+            f32_bytes(&rng.randn_vec(d, 0.3)),
+        ));
+        shard1_owned.push((
+            format!("model.layers.{l}.post_attention_layernorm.weight"),
+            Dtype::F32,
+            vec![d],
+            f32_bytes(&vec![1.0; d]),
+        ));
+        shard1_owned.push((
+            format!("model.layers.{l}.post_attention_convolution.conv1d.weight"),
+            Dtype::F32,
+            vec![d, 1, 4],
+            f32_bytes(&rng.randn_vec(d * 4, 0.1)),
+        ));
+        shard1_owned.push((
+            format!("model.layers.{l}.post_mlp_convolution.conv1d.weight"),
+            Dtype::F32,
+            vec![d, 1, 4],
+            f32_bytes(&rng.randn_vec(d * 4, 0.1)),
+        ));
+        shard1_owned.push((
+            format!("model.layers.{l}.mlp.gate.weight"),
+            Dtype::F32,
+            vec![base_e, d],
+            f32_bytes(&rng.randn_vec(base_e * d, 0.25)),
+        ));
+        let mut biases = vec![-0.02_f64; base_e];
+        biases[4] = -0.35;
+        shard1_owned.push((
+            format!("model.layers.{l}.mlp.gate.e_score_correction_bias"),
+            Dtype::F32,
+            vec![base_e],
+            f32_bytes(&biases),
+        ));
+
+        shard2_owned.push((
+            format!("model.layers.{l}.mlp.experts.gate_up_proj"),
+            Dtype::BF16,
+            vec![base_e, 2 * moe_inter, d],
+            vec![0u8; base_e * 2 * moe_inter * d * 2],
+        ));
+        shard2_owned.push((
+            format!("model.layers.{l}.mlp.experts.down_proj"),
+            Dtype::BF16,
+            vec![base_e, d, moe_inter],
+            vec![0u8; base_e * d * moe_inter * 2],
+        ));
+    }
+
+    let write_shard = |fname: &str, items: &[(String, Dtype, Vec<usize>, Vec<u8>)]| {
+        let views: Vec<(&str, TensorView<'_>)> = items
+            .iter()
+            .map(|(k, dt, sh, b)| (k.as_str(), TensorView::new(*dt, sh.clone(), b).unwrap()))
+            .collect();
+        safetensors::tensor::serialize_to_file(views, None, &ckpt_dir.join(fname)).unwrap();
+    };
+    write_shard("model-00001-of-00002.safetensors", &shard1_owned);
+    write_shard("model-00002-of-00002.safetensors", &shard2_owned);
+
+    let mut weight_map = serde_json::Map::new();
+    for (k, _, _, _) in &shard1_owned {
+        weight_map.insert(k.clone(), serde_json::json!("model-00001-of-00002.safetensors"));
+    }
+    for (k, _, _, _) in &shard2_owned {
+        weight_map.insert(k.clone(), serde_json::json!("model-00002-of-00002.safetensors"));
+    }
+    std::fs::write(
+        ckpt_dir.join("model.safetensors.index.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({ "weight_map": weight_map })).unwrap(),
+    )
+    .unwrap();
+
+    // 1. Extract compact `inkling_skeleton.safetensors` skipping all 48 3D expert tensors:
+    let skel_path = tmp.path().join("inkling_skeleton.safetensors");
+    let receipt = extract_inkling_skeleton(&ckpt_dir, &skel_path).unwrap();
+    assert_eq!(receipt.num_layers, 24);
+    assert_eq!(receipt.num_router_layers, 24);
+    assert_eq!(receipt.num_shortconv_kernels, 48);
+    assert_eq!(receipt.expert_tensors_skipped, 48);
+    assert!(receipt.skipped_bytes > receipt.skeleton_bytes);
+
+    // 2. Hydrate `HydratedInklingSkeleton` via mmap and compile a causal `L22` (`5` downstream readers) surgery:
+    let skeleton = HydratedInklingSkeleton::from_safetensors_path(&skel_path).unwrap();
+    assert_eq!(skeleton.reader_query_bank.total_depthwise_reader_count(), 56);
+    assert_eq!(skeleton.post_attn_sconv.len(), 24);
+    assert_eq!(skeleton.post_mlp_sconv.len(), 24);
+    assert_eq!(skeleton.routers.len(), 24);
+
+    let site_l22 = LoopSiteCoord::new(LayerIndex::new(22), VisitIndex::new(0));
+    let cal_states = rng.randn_mat(24, d, 1.0);
+    let v_blk = rng.randn_vec(d, 1.0);
+    let h_fin = rng.randn_vec(d, 1.0);
+    let u_pos = rng.unit_vec(d);
+    let u_negs = rng.randn_mat(3, d, 1.0);
+    let readout = compute_causal_site_readout_target(
+        site_l22,
+        &skeleton.reader_query_bank,
+        &cal_states,
+        4,
+        &v_blk,
+        &h_fin,
+        0.35,
+        &skeleton.final_norm_weight,
+        &u_pos,
+        &u_negs,
+        0.5,
+        &[-0.2, -0.4, -0.6],
+        &skeleton.post_mlp_sconv[&22],
+        4.0,
+    )
+    .unwrap();
+
+    let (base_rw_22, base_rb_22) = &skeleton.routers[&22];
+    let dir_pos = rng.unit_vec(d);
+    let x_pos_data: Vec<f64> = (0..12)
+        .flat_map(|r| {
+            dir_pos
+                .iter()
+                .enumerate()
+                .map(|(j, & dj)| 8.0 * dj + if j == (r % d) { 0.05 } else { 0.0 })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let x_bg_data: Vec<f64> = (0..24)
+        .flat_map(|r| {
+            let mut row = rng.randn_vec(d, 1.0);
+            let p = dot_f64(&row, &dir_pos);
+            for j in 0..d {
+                row[j] -= (p + 4.0) * dir_pos[j];
+            }
+            let _ = r;
+            row
+        })
+        .collect();
+    let x_pos = StateMatrix::try_new("x_pos_l22", 12, d, x_pos_data).unwrap();
+    let x_bg = StateMatrix::try_new("x_bg_l22", 24, d, x_bg_data).unwrap();
+    let router_res = compile_static_moe_router_row(
+        &x_pos,
+        &x_bg,
+        base_rw_22,
+        base_rb_22,
+        None,
+        &StaticRouterOptions::default(),
+    )
+    .unwrap();
+
+    let x_pos_rows: Vec<Vec<f64>> = (0..x_pos.nrows()).map(|r| x_pos.row(r).to_vec()).collect();
+    let x_bg_rows: Vec<Vec<f64>> = (0..x_bg.nrows()).map(|r| x_bg.row(r).to_vec()).collect();
+    let good_spec = SkeletonSurgerySpec {
+        sites: vec![SkeletonSiteAuditSpec {
+            label: "L22.creek_tinkerer".into(),
+            site: site_l22,
+            replaced_expert_index: None,
+            router_row: Some(router_res.router_weight.iter().map(|&v| f64::from(v)).collect()),
+            router_bias: Some(router_res.router_bias),
+            w_gate: dir_pos.clone(),
+            w_up: dir_pos,
+            w_down: readout.w_down.clone(),
+            post_conv_calibrated: false,
+            include_cross_loop_messages: false,
+            x_pos_rows: Some(x_pos_rows.clone()),
+            x_bg_rows: Some(x_bg_rows.clone()),
+        }],
+        nullspace_tol: DEFAULT_SKELETON_NULLSPACE_TOL,
+        eps_bg: 0.005,
+        top_k_override: None,
+    };
+
+    let sim_report = simulate_surgery_against_skeleton(&skeleton, &good_spec).unwrap();
+    assert!(
+        sim_report.elapsed_micros < 200_000,
+        "CPU skeleton surgery simulator must finish in < 0.2s, took {} us",
+        sim_report.elapsed_micros
+    );
+    assert!(sim_report.passed, "expected valid L22 surgery to pass: {sim_report:?}");
+    assert_eq!(sim_report.sites[0].causal_reader_count, 5);
+    assert!(
+        sim_report.max_causal_reader_abs_cos < 1e-12,
+        "expected < 1e-12 causal reader nullspace, got {:.3e}",
+        sim_report.max_causal_reader_abs_cos
+    );
+    assert_eq!(sim_report.sites[0].bg_top_k_entry_rate, Some(0.0));
+    assert_eq!(sim_report.sites[0].pos_top_k_entry_rate, Some(1.0));
+
+    // 3. Falsifier: deadlocked `-8.0` router bias + unprojected `final_input.query` leak must fail closed:
+    let mut bad_spec = good_spec;
+    bad_spec.sites[0].router_bias = Some(-8.0);
+    bad_spec.sites[0].w_down = skeleton.reader_query_bank.final_input_query.row(0).to_vec();
+    let bad_report = simulate_surgery_against_skeleton(&skeleton, &bad_spec).unwrap();
+    assert!(!bad_report.passed);
+    assert!(!bad_report.sites[0].causal_nullspace_passed);
+    assert!(!bad_report.sites[0].router_competition_passed);
+    assert!(bad_report.sites[0].router_bias_audit.as_ref().unwrap().is_deadlocked);
+}

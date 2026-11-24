@@ -1,0 +1,885 @@
+"""Ticket-2 (`PatchEvalSpec`, `D2`) `0`-hook `.safetensors` weight-overlay evaluator (`stock` vs `sham` vs `patch`).
+
+Implements `InMemorySafetensorsOverlayGuard`:
+- Clones **only** touched base parameters / expert slices before applying `SafetensorsOverlay`
+  (`is_delta = True` additive or `is_delta = False` replacement).
+- Supports dense `bf16`/`fp16`/`fp32`, per-expert 2D slice keys (`layers.23.mlp.experts.4.gate_up_proj`),
+  `TmlRaw` interleaved `w13_weight` <-> `HfCausalLm` `gate_up_proj`, and `OCP MXFP8` `1x32`
+  (`F8_E4M3` `blocks` + `E8M0` `uint8` `scales`) dequant/requant with **`0` PyTorch forward hooks**.
+- Restores base weights on exit and asserts bit-exact `max|W_restored - W_orig| == 0.0` between arms.
+"""
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+import json
+from pathlib import Path
+import re
+from typing import Any
+
+from safetensors import safe_open
+import torch
+
+from inkling_worker.sidecar_banks import VisitStepSidecarBank
+from worker_common.banks import INKLING_2_MINI_3PASS, visit_step_to_coord
+
+from .bundle_io import (
+    VALID_ANCHOR_KINDS,
+    VALID_ARMS,
+    AnchorRecord,
+    AttnSpanRecord,
+    BundlePaths,
+    ExpertFireRecord,
+    normalize_anchor_kind,
+    write_unified_bundle,
+)
+from .capture_runner import (
+    assert_zero_forward_hooks,
+    capture_sequence_48_visits_zero_hooks,
+    encode_prompt_for_inkling,
+    load_inkling_model_and_tokenizer,
+    parse_tml_effort,
+    resolve_five_hinge_anchors,
+    resolve_semantic_spans,
+    run_zero_hook_rollout,
+)
+
+MXFP8_BLOCK_SIZE: int = 32
+MXFP8_E4M3_MAX: float = 448.0
+MXFP8_NEUTRAL_SCALE_E8M0: int = 127
+
+_PER_EXPERT_KEY_RE = re.compile(
+    r"^(?:model\.(?:language_model\.|llm\.)?)?layers\.(\d+)\.mlp\.experts\.(\d+)\."
+    r"(gate_up_proj|down_proj|w13_weight|w2_weight|gate_proj|up_proj)(?:\.(blocks|scales))?$"
+)
+
+
+def _build_f8_e4m3fn_lut() -> torch.Tensor:
+    """Build exact 256-entry `OCP E4M3` (`float8_e4m3fn`) byte-to-`float32` lookup table."""
+    lut = torch.zeros((256,), dtype=torch.float32)
+    for bits in range(256):
+        sign = -1.0 if (bits & 0x80) else 1.0
+        exp = (bits >> 3) & 0x0F
+        mant = bits & 0x07
+        if exp == 15 and mant == 7:
+            lut[bits] = float("nan")
+        elif exp == 0:
+            lut[bits] = sign * (mant / 512.0) if mant != 0 else (0.0 if sign > 0 else -0.0)
+        else:
+            lut[bits] = sign * (1.0 + mant / 8.0) * (2.0 ** (exp - 7))
+    return lut
+
+
+_F8_E4M3FN_LUT: torch.Tensor = _build_f8_e4m3fn_lut()
+
+
+def dequantize_mxfp8_1x32_torch(blocks: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
+    """Dequantize `OCP MXFP8` `1x32` `(blocks [..., C], scales [..., C // 32])` to `float32`."""
+    orig_shape = tuple(int(x) for x in blocks.shape)
+    if not orig_shape or orig_shape[-1] % MXFP8_BLOCK_SIZE != 0:
+        raise ValueError(f"MXFP8 blocks shape {orig_shape} trailing dim must be divisible by 32")
+    raw_u8 = (
+        blocks.view(torch.uint8)
+        if blocks.dtype == torch.float8_e4m3fn
+        else blocks.to(torch.uint8)
+    ).cpu()
+    sc_u8 = scales.to(torch.uint8).cpu()
+    expected_sc_shape = (*orig_shape[:-1], orig_shape[-1] // MXFP8_BLOCK_SIZE)
+    if tuple(int(x) for x in sc_u8.shape) != expected_sc_shape:
+        raise ValueError(f"MXFP8 scales shape {tuple(sc_u8.shape)} != expected {expected_sc_shape}")
+    if bool((sc_u8 == 255).any().item()):
+        raise ValueError("MXFP8 E8M0 scale contains reserved NaN code 255")
+
+    vals = _F8_E4M3FN_LUT[raw_u8.long()].view(*orig_shape[:-1], -1, MXFP8_BLOCK_SIZE)
+    exp_f32 = torch.ldexp(torch.ones_like(sc_u8, dtype=torch.float32), sc_u8.to(torch.int32) - 127)
+    out = (vals * exp_f32.unsqueeze(-1)).reshape(orig_shape)
+    if not torch.isfinite(out).all():
+        raise ValueError("Non-finite value encountered while dequantizing MXFP8 tensor")
+    return out
+
+
+def quantize_mxfp8_1x32_torch(
+    values: torch.Tensor,
+    *,
+    return_float8_dtype: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize `float32`/`bfloat16` `[..., C]` (`C % 32 == 0`) to `OCP MXFP8` `(blocks, scales)`."""
+    orig_shape = tuple(int(x) for x in values.shape)
+    if not orig_shape or orig_shape[-1] % MXFP8_BLOCK_SIZE != 0:
+        raise ValueError(f"MXFP8 input shape {orig_shape} trailing dim must be divisible by 32")
+    x = values.detach().float().cpu()
+    if not torch.isfinite(x).all():
+        raise ValueError("Cannot quantize non-finite tensor to MXFP8")
+
+    grouped = x.reshape(-1, MXFP8_BLOCK_SIZE)
+    amax = grouped.abs().amax(dim=-1)
+    zero_mask = amax == 0.0
+
+    ratio = (amax.double() / MXFP8_E4M3_MAX).clamp_min(2.0**-126)
+    _, raw_exp = torch.frexp(ratio)
+    # frexp returns m in [0.5, 1.0) with ratio = m * 2^raw_exp; exact power of two has m == 0.5 -> ceil_log2 = raw_exp - 1, else raw_exp
+    mant, _ = torch.frexp(ratio)
+    ceil_log2 = torch.where(mant == 0.5, raw_exp - 1, raw_exp)
+    biased_exp = (ceil_log2 + 127).clamp(0, 254).to(torch.uint8)
+    scales_flat = torch.where(
+        zero_mask,
+        torch.full_like(biased_exp, MXFP8_NEUTRAL_SCALE_E8M0),
+        biased_exp,
+    )
+
+    scale_f32 = torch.ldexp(
+        torch.ones_like(scales_flat, dtype=torch.float32),
+        scales_flat.to(torch.int32) - 127,
+    )
+    q_scaled = (grouped / scale_f32.unsqueeze(-1)).clamp(-MXFP8_E4M3_MAX, MXFP8_E4M3_MAX)
+    q_f8 = q_scaled.to(torch.float8_e4m3fn)
+    q_u8 = torch.where(
+        zero_mask.unsqueeze(-1),
+        torch.zeros_like(q_f8.view(torch.uint8)),
+        q_f8.view(torch.uint8),
+    )
+
+    blocks_out = q_u8.reshape(orig_shape)
+    if return_float8_dtype:
+        blocks_out = blocks_out.view(torch.float8_e4m3fn)
+    scales_out = scales_flat.reshape(*orig_shape[:-1], orig_shape[-1] // MXFP8_BLOCK_SIZE)
+    return blocks_out, scales_out
+
+
+def deinterleave_w13_to_gate_up(w13: torch.Tensor) -> torch.Tensor:
+    """Convert `TmlRaw` interleaved `[..., 2*I, D]` (`[g0, u0, g1, u1, ...]`) to `[g0..g_{I-1}, u0..u_{I-1}]`."""
+    if int(w13.shape[-2]) % 2 != 0:
+        raise ValueError(f"w13_weight axis -2 must be even, got {tuple(w13.shape)}")
+    gate = w13[..., 0::2, :]
+    up = w13[..., 1::2, :]
+    return torch.cat([gate, up], dim=-2).contiguous()
+
+
+def interleave_gate_up_to_w13(gate_up: torch.Tensor) -> torch.Tensor:
+    """Convert `[..., 2*I, D]` concatenated halves `[gate; up]` to interleaved `w13_weight`."""
+    two_i = int(gate_up.shape[-2])
+    if two_i % 2 != 0:
+        raise ValueError(f"gate_up_proj axis -2 must be even, got {tuple(gate_up.shape)}")
+    half = two_i // 2
+    gate = gate_up[..., :half, :]
+    up = gate_up[..., half:, :]
+    stacked = torch.stack([gate, up], dim=-2)
+    return stacked.reshape(*gate_up.shape[:-2], two_i, int(gate_up.shape[-1])).contiguous()
+
+
+def _bytes_view(t: torch.Tensor) -> torch.Tensor:
+    return t.detach().contiguous().view(torch.uint8)
+
+
+def _candidate_model_keys(overlay_key: str) -> list[tuple[str, bool]]:
+    """Map an overlay `.safetensors` tensor key to `(candidate_param_name, needs_w13_gate_up_swap)`."""
+    stripped = overlay_key
+    for pfx in ("model.language_model.", "model.llm.", "model."):
+        if stripped.startswith(pfx):
+            stripped = stripped[len(pfx) :]
+            break
+
+    vocab_aliases: dict[str, list[str]] = {
+        "embed.weight": [
+            "model.embed_tokens.weight",
+            "model.language_model.embed_tokens.weight",
+            "model.llm.embed.weight",
+            "embed_tokens.weight",
+        ],
+        "embed_tokens.weight": [
+            "model.embed_tokens.weight",
+            "model.language_model.embed_tokens.weight",
+            "model.llm.embed.weight",
+            "embed_tokens.weight",
+        ],
+        "unembed.weight": ["lm_head.weight", "model.llm.unembed.weight"],
+        "lm_head.weight": ["lm_head.weight", "model.llm.unembed.weight"],
+    }
+    if stripped in vocab_aliases:
+        return [(c, False) for c in vocab_aliases[stripped]]
+
+    variants: list[tuple[str, bool]] = [(stripped, False)]
+    if stripped.endswith(".mlp.gate.bias"):
+        variants.append((stripped[: -len(".bias")] + ".e_score_correction_bias", False))
+    elif stripped.endswith(".mlp.gate.e_score_correction_bias"):
+        variants.append((stripped[: -len(".e_score_correction_bias")] + ".bias", False))
+
+    if ".mlp.experts.w13_weight" in stripped:
+        variants.append((stripped.replace(".mlp.experts.w13_weight", ".mlp.experts.gate_up_proj"), True))
+    elif ".mlp.experts.gate_up_proj" in stripped:
+        variants.append((stripped.replace(".mlp.experts.gate_up_proj", ".mlp.experts.w13_weight"), True))
+
+    if ".mlp.experts.w2_weight" in stripped:
+        variants.append((stripped.replace(".mlp.experts.w2_weight", ".mlp.experts.down_proj"), False))
+    elif ".mlp.experts.down_proj" in stripped:
+        variants.append((stripped.replace(".mlp.experts.down_proj", ".mlp.experts.w2_weight"), False))
+
+    out: list[tuple[str, bool]] = []
+    seen: set[str] = set()
+    for base, swap in variants:
+        for prefix in ("", "model.", "model.language_model.", "model.llm."):
+            cand = f"{prefix}{base}"
+            if cand not in seen:
+                seen.add(cand)
+                out.append((cand, swap))
+    if overlay_key not in seen:
+        out.insert(0, (overlay_key, False))
+    return out
+
+
+@dataclass(slots=True)
+class _SavedFullTensor:
+    target: torch.Tensor
+    orig: torch.Tensor
+    name: str
+
+
+@dataclass(slots=True)
+class _SavedExpertSlice:
+    target_3d: torch.Tensor
+    expert_idx: int
+    orig_2d: torch.Tensor
+    name: str
+
+
+class InMemorySafetensorsOverlayGuard:
+    """Zero-hook context manager applying `.safetensors` overlays directly onto in-memory parameters
+    and asserting `max|W_restored - W_orig| == 0.0` bit-exact restoration on exit."""
+
+    def __init__(
+        self,
+        model: torch.nn.Module,
+        safetensors_path: Path | str,
+        *,
+        is_delta: bool = False,
+    ) -> None:
+        self.model = model
+        self.safetensors_path = Path(safetensors_path)
+        self.is_delta = bool(is_delta)
+        self._saved_full: dict[int, _SavedFullTensor] = {}
+        self._saved_slices: dict[tuple[int, int], _SavedExpertSlice] = {}
+        self.applied_keys: list[str] = []
+        self.max_restore_abs_diff: float = 0.0
+        self.bit_exact_restored: bool = False
+
+    def _save_full_once(self, target: torch.Tensor, name: str) -> None:
+        ptr = int(target.data_ptr())
+        if ptr not in self._saved_full:
+            self._saved_full[ptr] = _SavedFullTensor(
+                target=target,
+                orig=target.detach().clone(),
+                name=name,
+            )
+
+    def _save_slice_once(self, target_3d: torch.Tensor, expert_idx: int, name: str) -> None:
+        ptr = int(target_3d.data_ptr())
+        if ptr in self._saved_full:
+            return
+        key = (ptr, int(expert_idx))
+        if key not in self._saved_slices:
+            self._saved_slices[key] = _SavedExpertSlice(
+                target_3d=target_3d,
+                expert_idx=int(expert_idx),
+                orig_2d=target_3d[expert_idx].detach().clone(),
+                name=name,
+            )
+
+    def _resolve_experts_module(self, layer_idx: int) -> torch.nn.Module:
+        tm = getattr(self.model, "model", self.model)
+        if hasattr(tm, "language_model"):
+            tm = tm.language_model
+        elif hasattr(tm, "llm"):
+            tm = tm.llm
+        layers = getattr(tm, "layers", None)
+        if layers is None or not 0 <= layer_idx < len(layers):
+            raise KeyError(f"Layer index {layer_idx} out of bounds on model")
+        return layers[layer_idx].mlp.experts
+
+    def _apply_dense_update(self, dst: torch.Tensor, src: torch.Tensor) -> None:
+        if tuple(int(x) for x in dst.shape) != tuple(int(x) for x in src.shape):
+            raise ValueError(
+                f"Overlay tensor shape {tuple(src.shape)} != model parameter shape {tuple(dst.shape)}"
+            )
+        if self.is_delta:
+            updated = (dst.float() + src.to(device=dst.device, dtype=torch.float32)).to(dst.dtype)
+            dst.copy_(updated)
+        else:
+            dst.copy_(src.to(device=dst.device, dtype=dst.dtype))
+
+    def _apply_mxfp8_pair_onto_module_buffers(
+        self,
+        dst_blocks: torch.Tensor,
+        dst_scales: torch.Tensor,
+        src_f32: torch.Tensor,
+        *,
+        expert_idx: int | None = None,
+        label: str,
+    ) -> None:
+        is_f8 = dst_blocks.dtype == torch.float8_e4m3fn
+        if expert_idx is None:
+            self._save_full_once(dst_blocks, f"{label}.blocks")
+            self._save_full_once(dst_scales, f"{label}.scales")
+            base_f32 = dequantize_mxfp8_1x32_torch(dst_blocks, dst_scales) if self.is_delta else None
+            target_f32 = (base_f32 + src_f32.float().cpu()) if base_f32 is not None else src_f32.float().cpu()
+            q_blk, q_sc = quantize_mxfp8_1x32_torch(target_f32, return_float8_dtype=is_f8)
+            dst_blocks.copy_(q_blk.to(device=dst_blocks.device))
+            dst_scales.copy_(q_sc.to(device=dst_scales.device, dtype=dst_scales.dtype))
+        else:
+            self._save_slice_once(dst_blocks, expert_idx, f"{label}[{expert_idx}].blocks")
+            self._save_slice_once(dst_scales, expert_idx, f"{label}[{expert_idx}].scales")
+            base_f32 = (
+                dequantize_mxfp8_1x32_torch(dst_blocks[expert_idx], dst_scales[expert_idx])
+                if self.is_delta
+                else None
+            )
+            target_f32 = (base_f32 + src_f32.float().cpu()) if base_f32 is not None else src_f32.float().cpu()
+            q_blk, q_sc = quantize_mxfp8_1x32_torch(target_f32, return_float8_dtype=is_f8)
+            dst_blocks[expert_idx].copy_(q_blk.to(device=dst_blocks.device))
+            dst_scales[expert_idx].copy_(q_sc.to(device=dst_scales.device, dtype=dst_scales.dtype))
+
+    def __enter__(self) -> InMemorySafetensorsOverlayGuard:
+        assert_zero_forward_hooks(self.model, "InMemorySafetensorsOverlayGuard::__enter__")
+        if not self.safetensors_path.is_file():
+            raise FileNotFoundError(f"Missing overlay safetensors shard: {self.safetensors_path}")
+
+        state_tensors: dict[str, torch.Tensor] = {}
+        for name, param in self.model.named_parameters():
+            state_tensors[name] = param
+        for name, buf in self.model.named_buffers():
+            state_tensors[name] = buf
+
+        with torch.no_grad(), safe_open(str(self.safetensors_path), framework="pt", device="cpu") as sf:
+            all_keys = sorted(sf.keys())
+            consumed_scales: set[str] = set()
+
+            for key in all_keys:
+                if key in consumed_scales:
+                    continue
+                if key.endswith(".scales"):
+                    blk_mate = key[: -len(".scales")] + ".blocks"
+                    if blk_mate in all_keys:
+                        continue
+
+                # Check if this is an MXFP8 `.blocks` tensor paired with `.scales` in the overlay shard:
+                if key.endswith(".blocks"):
+                    scale_key = key[: -len(".blocks")] + ".scales"
+                    if scale_key not in all_keys:
+                        raise ValueError(f"MXFP8 overlay key {key!r} missing companion {scale_key!r}")
+                    consumed_scales.add(scale_key)
+                    ov_blocks = sf.get_tensor(key)
+                    ov_scales = sf.get_tensor(scale_key)
+                    base_logical_key = key[: -len(".blocks")]
+
+                    # Direct MXFP8 `(blocks, scales)` match on model?
+                    matched_direct_mxfp8 = False
+                    for cand_logical, swap_w13 in _candidate_model_keys(base_logical_key):
+                        cand_blk = f"{cand_logical}.blocks"
+                        cand_sc = f"{cand_logical}.scales"
+                        cand_blk_u = f"{cand_logical}_blocks"
+                        cand_sc_u = f"{cand_logical}_scales"
+                        for bk_name, sk_name in ((cand_blk, cand_sc), (cand_blk_u, cand_sc_u)):
+                            if bk_name in state_tensors and sk_name in state_tensors:
+                                dst_b = state_tensors[bk_name]
+                                dst_s = state_tensors[sk_name]
+                                if not self.is_delta and not swap_w13:
+                                    self._save_full_once(dst_b, bk_name)
+                                    self._save_full_once(dst_s, sk_name)
+                                    if dst_b.dtype == torch.float8_e4m3fn and ov_blocks.dtype == torch.uint8:
+                                        dst_b.copy_(ov_blocks.view(torch.float8_e4m3fn).to(dst_b.device))
+                                    elif dst_b.dtype == torch.uint8 and ov_blocks.dtype == torch.float8_e4m3fn:
+                                        dst_b.copy_(ov_blocks.view(torch.uint8).to(dst_b.device))
+                                    else:
+                                        dst_b.copy_(ov_blocks.to(device=dst_b.device, dtype=dst_b.dtype))
+                                    dst_s.copy_(ov_scales.to(device=dst_s.device, dtype=dst_s.dtype))
+                                else:
+                                    deq = dequantize_mxfp8_1x32_torch(ov_blocks, ov_scales)
+                                    if swap_w13:
+                                        deq = (
+                                            deinterleave_w13_to_gate_up(deq)
+                                            if "w13_weight" in base_logical_key
+                                            else interleave_gate_up_to_w13(deq)
+                                        )
+                                    self._apply_mxfp8_pair_onto_module_buffers(
+                                        dst_b, dst_s, deq, label=cand_logical
+                                    )
+                                self.applied_keys.append(key)
+                                matched_direct_mxfp8 = True
+                                break
+                        if matched_direct_mxfp8:
+                            break
+                    if matched_direct_mxfp8:
+                        continue
+
+                    # Otherwise dequantize overlay MXFP8 and apply onto dense model parameter / slice:
+                    ov_tensor = dequantize_mxfp8_1x32_torch(ov_blocks, ov_scales)
+                    logical_key = base_logical_key
+                else:
+                    ov_tensor = sf.get_tensor(key)
+                    logical_key = key
+
+                # 1. Try full-parameter match (or full-layer MXFP8 target on model):
+                matched_full = False
+                for cand, swap_w13 in _candidate_model_keys(logical_key):
+                    if cand in state_tensors:
+                        dst = state_tensors[cand]
+                        src = ov_tensor
+                        if swap_w13:
+                            src = (
+                                deinterleave_w13_to_gate_up(src)
+                                if "w13_weight" in logical_key
+                                else interleave_gate_up_to_w13(src)
+                            )
+                        self._save_full_once(dst, cand)
+                        self._apply_dense_update(dst, src)
+                        self.applied_keys.append(key)
+                        matched_full = True
+                        break
+                    for bk_name, sk_name in (
+                        (f"{cand}.blocks", f"{cand}.scales"),
+                        (f"{cand}_blocks", f"{cand}_scales"),
+                    ):
+                        if bk_name in state_tensors and sk_name in state_tensors:
+                            src = ov_tensor
+                            if swap_w13:
+                                src = (
+                                    deinterleave_w13_to_gate_up(src)
+                                    if "w13_weight" in logical_key
+                                    else interleave_gate_up_to_w13(src)
+                                )
+                            self._apply_mxfp8_pair_onto_module_buffers(
+                                state_tensors[bk_name], state_tensors[sk_name], src, label=cand
+                            )
+                            self.applied_keys.append(key)
+                            matched_full = True
+                            break
+                    if matched_full:
+                        break
+                if matched_full:
+                    continue
+
+                # 2. Try per-expert 2D slice match (`layers.{L}.mlp.experts.{e}.{gate_up_proj,down_proj,...}`):
+                m_exp = _PER_EXPERT_KEY_RE.match(logical_key)
+                if m_exp is not None:
+                    layer_idx = int(m_exp.group(1))
+                    expert_idx = int(m_exp.group(2))
+                    proj_kind = m_exp.group(3)
+                    exp_mod = self._resolve_experts_module(layer_idx)
+
+                    if proj_kind in ("gate_up_proj", "w13_weight", "gate_proj", "up_proj"):
+                        has_mxfp8 = hasattr(exp_mod, "gate_up_proj_blocks") or hasattr(exp_mod, "w13_weight_blocks")
+                        if has_mxfp8:
+                            is_w13_mod = hasattr(exp_mod, "w13_weight_blocks")
+                            dst_b = exp_mod.w13_weight_blocks if is_w13_mod else exp_mod.gate_up_proj_blocks
+                            dst_s = exp_mod.w13_weight_scales if is_w13_mod else exp_mod.gate_up_proj_scales
+                            src = ov_tensor
+                            if proj_kind == "w13_weight" and not is_w13_mod:
+                                src = deinterleave_w13_to_gate_up(src)
+                            elif proj_kind == "gate_up_proj" and is_w13_mod:
+                                src = interleave_gate_up_to_w13(src)
+                            self._apply_mxfp8_pair_onto_module_buffers(
+                                dst_b,
+                                dst_s,
+                                src,
+                                expert_idx=expert_idx,
+                                label=f"layers.{layer_idx}.mlp.experts.gate_up",
+                            )
+                        else:
+                            is_w13_mod = hasattr(exp_mod, "w13_weight") and not hasattr(exp_mod, "gate_up_proj")
+                            dst_3d = exp_mod.w13_weight if is_w13_mod else exp_mod.gate_up_proj
+                            self._save_slice_once(
+                                dst_3d, expert_idx, f"layers.{layer_idx}.mlp.experts[{expert_idx}].gate_up_proj"
+                            )
+                            if proj_kind in ("gate_proj", "up_proj"):
+                                half = int(dst_3d.shape[1]) // 2
+                                dst_sub = (
+                                    dst_3d[expert_idx, :half, :]
+                                    if proj_kind == "gate_proj"
+                                    else dst_3d[expert_idx, half:, :]
+                                )
+                                self._apply_dense_update(dst_sub, ov_tensor)
+                            else:
+                                src = ov_tensor
+                                if proj_kind == "w13_weight" and not is_w13_mod:
+                                    src = deinterleave_w13_to_gate_up(src)
+                                elif proj_kind == "gate_up_proj" and is_w13_mod:
+                                    src = interleave_gate_up_to_w13(src)
+                                self._apply_dense_update(dst_3d[expert_idx], src)
+                        self.applied_keys.append(key)
+                        continue
+
+                    if proj_kind in ("down_proj", "w2_weight"):
+                        has_mxfp8 = hasattr(exp_mod, "down_proj_blocks") or hasattr(exp_mod, "w2_weight_blocks")
+                        if has_mxfp8:
+                            is_w2_mod = hasattr(exp_mod, "w2_weight_blocks")
+                            dst_b = exp_mod.w2_weight_blocks if is_w2_mod else exp_mod.down_proj_blocks
+                            dst_s = exp_mod.w2_weight_scales if is_w2_mod else exp_mod.down_proj_scales
+                            self._apply_mxfp8_pair_onto_module_buffers(
+                                dst_b,
+                                dst_s,
+                                ov_tensor,
+                                expert_idx=expert_idx,
+                                label=f"layers.{layer_idx}.mlp.experts.down",
+                            )
+                        else:
+                            dst_3d = (
+                                exp_mod.w2_weight
+                                if (hasattr(exp_mod, "w2_weight") and not hasattr(exp_mod, "down_proj"))
+                                else exp_mod.down_proj
+                            )
+                            self._save_slice_once(
+                                dst_3d, expert_idx, f"layers.{layer_idx}.mlp.experts[{expert_idx}].down_proj"
+                            )
+                            self._apply_dense_update(dst_3d[expert_idx], ov_tensor)
+                        self.applied_keys.append(key)
+                        continue
+
+                raise KeyError(
+                    f"Overlay key {key!r} could not be resolved against Inkling2Loop model parameters"
+                )
+
+        assert_zero_forward_hooks(self.model, "InMemorySafetensorsOverlayGuard::__enter__::post")
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> bool:
+        max_diff = 0.0
+        with torch.no_grad():
+            for saved in reversed(list(self._saved_slices.values())):
+                dst_slice = saved.target_3d[saved.expert_idx]
+                dst_slice.copy_(saved.orig_2d)
+                if dst_slice.is_floating_point() and dst_slice.dtype != torch.float8_e4m3fn:
+                    diff = float((dst_slice.float() - saved.orig_2d.float()).abs().max().item())
+                else:
+                    diff = float(
+                        (_bytes_view(dst_slice).to(torch.int16) - _bytes_view(saved.orig_2d).to(torch.int16))
+                        .abs()
+                        .max()
+                        .item()
+                    )
+                max_diff = max(max_diff, diff)
+                if not torch.equal(_bytes_view(dst_slice), _bytes_view(saved.orig_2d)):
+                    raise RuntimeError(
+                        f"Bit-exact restore failed on expert slice {saved.name}: raw byte mismatch"
+                    )
+
+            for saved in reversed(list(self._saved_full.values())):
+                saved.target.copy_(saved.orig)
+                if saved.target.is_floating_point() and saved.target.dtype != torch.float8_e4m3fn:
+                    diff = float((saved.target.float() - saved.orig.float()).abs().max().item())
+                else:
+                    diff = float(
+                        (_bytes_view(saved.target).to(torch.int16) - _bytes_view(saved.orig).to(torch.int16))
+                        .abs()
+                        .max()
+                        .item()
+                    )
+                max_diff = max(max_diff, diff)
+                if not torch.equal(_bytes_view(saved.target), _bytes_view(saved.orig)):
+                    raise RuntimeError(
+                        f"Bit-exact restore failed on parameter {saved.name}: raw byte mismatch"
+                    )
+
+        self.max_restore_abs_diff = max_diff
+        if max_diff != 0.0:
+            raise RuntimeError(
+                f"Weight restoration violated bit-exactness: max|W_restored - W_orig| = {max_diff} != 0.0"
+            )
+        self.bit_exact_restored = True
+        self._saved_full.clear()
+        self._saved_slices.clear()
+        assert_zero_forward_hooks(self.model, "InMemorySafetensorsOverlayGuard::__exit__")
+        return False
+
+
+def _grade_prompt_rollout_h0(prompt_item: Mapping[str, Any], decoded_text: str, cot_truncated: bool, gen_count: int) -> bool:
+    """Deterministic `h0_pass` grader for `PatchEvalTargetSpec::Prompts`."""
+    if gen_count <= 0 or cot_truncated:
+        return False
+    exp_sub = prompt_item.get("expected_substring")
+    if exp_sub is not None and str(exp_sub) not in decoded_text:
+        return False
+    exp_any = prompt_item.get("expected_any_substrings")
+    if exp_any and not any(str(s) in decoded_text for s in exp_any):
+        return False
+    forb = prompt_item.get("forbidden_substring")
+    if forb is not None and str(forb) in decoded_text:
+        return False
+    return True
+
+
+def _canonical_bundle_arm(arm_name: str, weights_kind: str) -> str:
+    low = arm_name.strip().lower()
+    if low in VALID_ARMS:
+        return low
+    if weights_kind == "unpatched_stock":
+        return "stock"
+    if weights_kind == "cartridge_manifest":
+        return "exomonad"
+    if "sham" in low:
+        return "sham"
+    return "patch"
+
+
+def run_patch_eval_spec(
+    spec: Mapping[str, Any] | Path | str,
+    *,
+    checkpoint_dir: Path | str | None = None,
+    model: torch.nn.Module | None = None,
+    tokenizer: Any = None,
+    out_dir_override: Path | str | None = None,
+    run_id: str = "patch_eval_v2_3",
+) -> dict[str, Any]:
+    """Execute a `PatchEvalSpecManifest` (`Ticket 2`) across `stock / sham / patch` arms with `0` hooks."""
+    if isinstance(spec, (Path, str)):
+        manifest = json.loads(Path(spec).read_text(encoding="utf-8"))
+    else:
+        manifest = dict(spec)
+
+    if model is None or tokenizer is None:
+        ckpt = checkpoint_dir or manifest.get("checkpoint_dir")
+        if not ckpt:
+            raise ValueError("checkpoint_dir or pre-loaded (model, tokenizer) is required for run_patch_eval_spec")
+        model, tokenizer = load_inkling_model_and_tokenizer(ckpt)
+
+    assert_zero_forward_hooks(model, "run_patch_eval_spec::entry")
+
+    arms_map = manifest.get("arms") or {}
+    if not arms_map:
+        raise ValueError("PatchEvalSpecManifest.arms must be non-empty")
+
+    target = manifest.get("tasks_or_prompts") or {}
+    target_kind = str(target.get("kind") or "prompts").lower()
+    if target_kind != "prompts":
+        raise ValueError(
+            f"Unsupported PatchEvalTargetSpec kind={target_kind!r} in standalone lab runner; "
+            "use kind='prompts' or invoke 'portia-lab gym' for containerized DeepSWE tasks"
+        )
+    prompts = target.get("prompts") or []
+    if not prompts:
+        raise ValueError("PatchEvalTargetSpec::Prompts.prompts must be non-empty")
+
+    base_seed = int(manifest.get("seed", 42))
+    req_kinds = [normalize_anchor_kind(k) for k in (manifest.get("anchor_kinds") or VALID_ANCHOR_KINDS)]
+    topology = INKLING_2_MINI_3PASS
+    raw_steps = manifest.get("site_steps") or []
+    site_steps = (
+        [int(s["step"] if isinstance(s, Mapping) else s) for s in raw_steps]
+        if raw_steps
+        else list(range(topology.total_visit_steps))
+    )
+    _ = [visit_step_to_coord(s, topology) for s in site_steps]
+
+    # Order `"stock"` first when present so sibling `"sham"` / `"patch"` anchors link `parent_anchor_id` to `"stock"`:
+    ordered_arm_names = sorted(
+        arms_map.keys(),
+        key=lambda k: (0 if k.strip().lower() == "stock" else 1, k),
+    )
+
+    anchors_out: list[AnchorRecord] = []
+    ef_out: list[ExpertFireRecord] = []
+    as_out: list[AttnSpanRecord] = []
+    mlp_chunks: list[torch.Tensor] = []
+    res_chunks: list[torch.Tensor] = []
+
+    stock_anchor_by_item_kind: dict[tuple[str, str], int] = {}
+    arm_summaries: dict[str, dict[str, Any]] = {}
+    max_restore_err = 0.0
+    tm = getattr(model, "model", model)
+    d_model = int(getattr(getattr(tm, "config", model.config), "hidden_size", 64))
+
+    # Capture a reference byte digest of all parameters before running any arm:
+    baseline_param_Digests = {
+        name: _bytes_view(p).clone() for name, p in model.named_parameters()
+    }
+
+    for arm_name in ordered_arm_names:
+        arm_spec = arms_map[arm_name] or {}
+        w_spec = arm_spec.get("weights") or {"kind": "unpatched_stock"}
+        w_kind = str(w_spec.get("kind") or "unpatched_stock").lower()
+        arm_col = _canonical_bundle_arm(arm_name, w_kind)
+
+        def _run_arm_prompts(sidecar_bank: Any = None, active_bank: str = "Base") -> tuple[int, int]:
+            passed_cnt = 0
+            total_cnt = 0
+            for p_idx, p_item in enumerate(prompts):
+                assert_zero_forward_hooks(model, f"run_patch_eval_spec::arm={arm_name}")
+                item_id = str(p_item["item_id"])
+                habitat = str(p_item.get("habitat") or "default")
+                effort = parse_tml_effort(p_item.get("effort"))
+                max_new = int(p_item["max_new_tokens"]) if p_item.get("max_new_tokens") is not None else 16
+                prompt_ids = encode_prompt_for_inkling(
+                    tokenizer,
+                    prompt_wire=str(p_item["prompt_wire"]),
+                    effort=effort,
+                )
+                rollout = run_zero_hook_rollout(
+                    model,
+                    tokenizer,
+                    prompt_ids,
+                    max_new_tokens=max_new,
+                    seed=base_seed + p_idx,
+                    effort=effort,
+                )
+                h0_ok = _grade_prompt_rollout_h0(
+                    p_item,
+                    rollout.decoded_assistant_text,
+                    rollout.cot_truncated,
+                    len(rollout.generated_token_ids),
+                )
+                passed_cnt += int(h0_ok)
+                total_cnt += 1
+
+                hinge_pairs = resolve_five_hinge_anchors(
+                    rollout.full_token_ids,
+                    tokenizer,
+                    req_kinds,
+                    prompt_len=len(rollout.prompt_token_ids),
+                )
+                spans = resolve_semantic_spans(
+                    rollout.full_token_ids,
+                    p_item.get("named_token_spans") or (),
+                    prompt_len=len(rollout.prompt_token_ids),
+                )
+                harvest = capture_sequence_48_visits_zero_hooks(
+                    model,
+                    rollout.full_token_ids,
+                    site_steps=site_steps,
+                    anchor_positions=[pos for _, pos in hinge_pairs],
+                    named_spans=spans,
+                    topology=topology,
+                    sidecar_bank=sidecar_bank,
+                    active_bank=active_bank,
+                )
+                mlp_chunks.append(harvest.mlp_in_anchors)
+                res_chunks.append(harvest.resid_post_anchors)
+
+                prev_aid_in_seq: int | None = None
+                for local_i, (akind, tok_pos) in enumerate(hinge_pairs):
+                    aid = len(anchors_out)
+                    if arm_col == "stock":
+                        pid = prev_aid_in_seq
+                        stock_anchor_by_item_kind[(item_id, akind)] = aid
+                    else:
+                        pid = stock_anchor_by_item_kind.get((item_id, akind), prev_aid_in_seq)
+                    prev_aid_in_seq = aid
+
+                    anchors_out.append(
+                        AnchorRecord(
+                            anchor_id=aid,
+                            parent_anchor_id=pid,
+                            run_id=run_id,
+                            task_id=item_id,
+                            arm=arm_col,
+                            habitat=habitat,
+                            actor_id=arm_name,
+                            role_stance="implementer",
+                            turn_seq=0,
+                            anchor_kind=akind,
+                            tok_idx=tok_pos,
+                            channel=harvest.channel_by_anchor[local_i],
+                            exit_code=0 if h0_ok else 1,
+                            mutated=False,
+                            bounced=bool(rollout.cot_truncated),
+                            kv_tokens=len(rollout.full_token_ids),
+                            orient_entropy_nats=harvest.orient_entropy_by_anchor[local_i],
+                            opcode_margin_logits=harvest.opcode_margin_by_anchor[local_i],
+                            v41_whitened_max_lag4_cos=harvest.v41_lag4_cos_by_anchor[local_i],
+                            h0_pass=h0_ok,
+                            payload_preview=rollout.decoded_assistant_text[:160],
+                            obs_preview="",
+                        )
+                    )
+                    for v_idx, l_idx, ids8, w8 in harvest.expert_fires_by_anchor[local_i]:
+                        ef_out.append(
+                            ExpertFireRecord(
+                                anchor_id=aid,
+                                visit_idx=v_idx,
+                                layer=l_idx,
+                                top8_ids=ids8,
+                                top8_weights=w8,
+                            )
+                        )
+                    for v_idx, h_id, skind, mass in harvest.attn_spans_by_anchor[local_i]:
+                        as_out.append(
+                            AttnSpanRecord(
+                                anchor_id=aid,
+                                visit_idx=v_idx,
+                                head_id=h_id,
+                                span_kind=skind,
+                                attn_mass=mass,
+                            )
+                        )
+            return passed_cnt, total_cnt
+
+        arm_restore_diff = 0.0
+        if w_kind == "unpatched_stock":
+            p_cnt, t_cnt = _run_arm_prompts()
+        elif w_kind == "safetensors_overlay":
+            st_path = Path(w_spec["safetensors_path"])
+            is_delta = bool(w_spec.get("is_delta", False))
+            guard = InMemorySafetensorsOverlayGuard(model, st_path, is_delta=is_delta)
+            with guard:
+                p_cnt, t_cnt = _run_arm_prompts()
+            arm_restore_diff = guard.max_restore_abs_diff
+            max_restore_err = max(max_restore_err, arm_restore_diff)
+        elif w_kind == "cartridge_manifest":
+            m_path = Path(w_spec["manifest_path"])
+            raw_cart = json.loads(m_path.read_text(encoding="utf-8"))
+            sc_bank = VisitStepSidecarBank.from_cartridge_manifest(
+                raw_cart,
+                d_model=d_model,
+                topology=topology,
+                device=next(model.parameters()).device,
+            )
+            sc_bank.bind_model(model, tm)
+            try:
+                avail = sc_bank.available_banks
+                act_bk = avail[0] if avail else "Base"
+                p_cnt, t_cnt = _run_arm_prompts(sidecar_bank=sc_bank, active_bank=act_bk)
+            finally:
+                sc_bank.unbind_model()
+        else:
+            raise ValueError(f"Unsupported PatchEvalArmWeights kind={w_kind!r} on arm {arm_name!r}")
+
+        # Verify entire model matches pre-run baseline byte-for-byte after every arm:
+        for pname, p_cur in model.named_parameters():
+            if not torch.equal(_bytes_view(p_cur), baseline_param_Digests[pname]):
+                raise RuntimeError(f"Post-arm={arm_name!r} parameter drift detected on {pname!r}")
+        assert_zero_forward_hooks(model, f"run_patch_eval_spec::post_arm={arm_name}")
+
+        arm_summaries[arm_name] = {
+            "arm_column": arm_col,
+            "weights_kind": w_kind,
+            "num_prompts": t_cnt,
+            "h0_passed": p_cnt,
+            "h0_pass_rate": (p_cnt / t_cnt) if t_cnt > 0 else 0.0,
+            "max_restore_abs_diff": arm_restore_diff,
+        }
+
+    resolved_out = (
+        Path(out_dir_override)
+        if out_dir_override is not None
+        else (Path(manifest["out_dir"]) if manifest.get("out_dir") else None)
+    )
+    bundle_dict: dict[str, str] | None = None
+    if resolved_out is not None:
+        b_paths = write_unified_bundle(
+            resolved_out,
+            anchors=anchors_out,
+            mlp_in=torch.cat(mlp_chunks, dim=0),
+            resid_post=torch.cat(res_chunks, dim=0),
+            site_visits=site_steps,
+            expert_fires=ef_out,
+            attn_spans=as_out,
+            extra_metadata={"ticket": "PatchEvalSpec", "run_id": run_id},
+        )
+        bundle_dict = b_paths.to_dict()
+
+    return {
+        "ok": True,
+        "run_id": run_id,
+        "seed": base_seed,
+        "zero_hooks_verified": True,
+        "max_weight_restore_abs_diff": max_restore_err,
+        "arms": arm_summaries,
+        "bundle_paths": bundle_dict,
+    }

@@ -341,3 +341,253 @@ fn inkling_cli_subcommands_verify_isa_patch_tokenizer_compile_manifest_and_patch
         std::fs::read_to_string(alcove_out.join("tokenizer.json")).expect("read out tok");
     assert!(out_tok_txt.contains(ExoChannel::Fork.token_str()));
 }
+
+#[test]
+fn inkling_cli_skeleton_extract_simulate_and_python_lab_bridge_roundtrip() {
+    use portia_compiler::inkling::{
+        compute_coda_l23_readout_target, CodaReadoutOptions, HydratedInklingSkeleton,
+        SkeletonSiteAuditSpec, SkeletonSurgerySpec,
+    };
+    use portia_compiler::numerics::StateMatrix;
+    use portia_core::exo::{
+        CaptureSpecItem, CaptureSpecManifest, ExoAnchorKind, HippocraticPreflightReport,
+        ParquetSafetensorsBundlePaths, PatchEvalArmSpec, PatchEvalArmWeights, PatchEvalPromptItem,
+        PatchEvalSpecManifest, PatchEvalTargetSpec, TmlReasoningEffort,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ckpt_dir = tmp.path().join("full24_ckpt");
+
+    // Materialize a genuine 24-layer D=64 miniature Inkling2Loop checkpoint via `inkling_worker.self_test`
+    // so both Rust pure-mmap `extract-skeleton` / `simulate-skeleton` and Python `lab-capture` /
+    // `lab-eval-patch` / `hippocratic-preflight` execute against a real HuggingFace checkpoint!
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("repo root");
+    let scripts_dir = repo_root.join("scripts");
+    let py_bin = portia_compiler::model_identity::resolve_default_worker_python(Some(
+        &scripts_dir.join("portia_inkling_stdio_worker.py"),
+    ));
+    let init_status = std::process::Command::new(&py_bin)
+        .arg("-c")
+        .arg(format!(
+            "from pathlib import Path; from inkling_worker.self_test import save_miniature_inkling_checkpoint; save_miniature_inkling_checkpoint(Path({:?}))",
+            ckpt_dir.display().to_string()
+        ))
+        .env("PYTHONPATH", &scripts_dir)
+        .env("OMP_NUM_THREADS", "1")
+        .status()
+        .expect("spawn mini ckpt builder");
+    assert!(init_status.success(), "save_miniature_inkling_checkpoint failed");
+
+    // 1. `portia-cli inkling extract-skeleton`
+    let skel_out = tmp.path().join("inkling_skeleton.safetensors");
+    let cli_ext = Cli::try_parse_from([
+        "portia-cli",
+        "inkling",
+        "extract-skeleton",
+        "--checkpoint-dir",
+        ckpt_dir.to_str().expect("utf8"),
+        "--out-safetensors",
+        skel_out.to_str().expect("utf8"),
+    ])
+    .expect("parse extract-skeleton");
+    match cli_ext.command {
+        Commands::Inkling { action } => inkling_subcommand(action).expect("extract-skeleton ok"),
+        other => panic!("expected Inkling, got {other:?}"),
+    }
+    assert!(skel_out.is_file());
+
+    // 2. `portia-cli inkling simulate-skeleton` (`< 0.2s` CPU nullspace + ShortConv + TopKRouter check)
+    let hydrated = HydratedInklingSkeleton::from_safetensors_path(&skel_out).expect("hydrate skel");
+    let d = hydrated.config.hidden_size;
+    let v4: Vec<f64> = (0..d).map(|i| 0.2 + 0.01 * (i as f64)).collect();
+    let h_fin: Vec<f64> = (0..d).map(|i| -0.1 + 0.02 * (i as f64)).collect();
+    let mut u_pos = vec![0.0_f64; d];
+    u_pos[3] = 1.0;
+    let mut u_neg_row = vec![0.0_f64; d];
+    u_neg_row[5] = 1.0;
+    let u_negs = StateMatrix::try_new("u_negs", 1, d, u_neg_row).expect("u_negs");
+    let readout = compute_coda_l23_readout_target(
+        &v4,
+        &h_fin,
+        0.5,
+        &hydrated.final_norm_weight,
+        &u_pos,
+        &u_negs,
+        0.2,
+        &[-0.1],
+        &hydrated.post_mlp_sconv[&23],
+        Some(&hydrated.reader_query_bank.final_input_query),
+        &CodaReadoutOptions::default(),
+    )
+    .expect("coda l23 readout");
+
+    let mut r_row = vec![0.0_f64; d];
+    r_row[7] = 1.0;
+    let sim_spec = SkeletonSurgerySpec {
+        sites: vec![SkeletonSiteAuditSpec {
+            label: "L23.e4_cli_test".into(),
+            site: LoopSiteCoord::new(LayerIndex::new(23), VisitIndex::new(0)),
+            replaced_expert_index: Some(4),
+            router_row: Some(r_row.clone()),
+            router_bias: Some(-0.15),
+            w_gate: r_row.clone(),
+            w_up: r_row,
+            w_down: readout.w_down,
+            post_conv_calibrated: false,
+            include_cross_loop_messages: false,
+            x_pos_rows: None,
+            x_bg_rows: None,
+        }],
+        nullspace_tol: 1e-12,
+        eps_bg: 0.005,
+        top_k_override: None,
+    };
+    let sim_spec_path = tmp.path().join("sim_spec.json");
+    let sim_report_path = tmp.path().join("sim_report.json");
+    std::fs::write(
+        &sim_spec_path,
+        serde_json::to_vec_pretty(&sim_spec).expect("sim_spec json"),
+    )
+    .expect("write sim_spec");
+
+    let cli_sim = Cli::try_parse_from([
+        "portia-cli",
+        "inkling",
+        "simulate-skeleton",
+        "--skeleton-safetensors",
+        skel_out.to_str().expect("utf8"),
+        "--spec-json",
+        sim_spec_path.to_str().expect("utf8"),
+        "--out-json",
+        sim_report_path.to_str().expect("utf8"),
+    ])
+    .expect("parse simulate-skeleton");
+    match cli_sim.command {
+        Commands::Inkling { action } => inkling_subcommand(action).expect("simulate-skeleton ok"),
+        other => panic!("expected Inkling, got {other:?}"),
+    }
+    assert!(sim_report_path.is_file());
+
+    // 3. `portia-cli inkling lab-capture`
+    let cap_bundle_dir = tmp.path().join("cli_lab_capture_bundle");
+    let cap_manifest = CaptureSpecManifest {
+        items: vec![CaptureSpecItem {
+            item_id: "cli_cap_1".into(),
+            habitat: "Rust".into(),
+            prompt_wire: Some("Implement FixedRing cleanly.".into()),
+            prompt_token_ids: Vec::new(),
+            named_token_spans: Vec::new(),
+            anchor_kinds: vec![ExoAnchorKind::TurnOpenThink, ExoAnchorKind::CotEndHandoff],
+            anchor_token_offsets: Vec::new(),
+            rollout_max_tokens: Some(4),
+            effort: TmlReasoningEffort::HIGH,
+        }],
+        anchor_kinds: Vec::new(),
+        out_dir: cap_bundle_dir.clone(),
+        site_steps: Vec::new(),
+        seed: Some(19),
+    };
+    let cap_spec_path = tmp.path().join("cap_manifest.json");
+    std::fs::write(
+        &cap_spec_path,
+        serde_json::to_vec_pretty(&cap_manifest).expect("cap json"),
+    )
+    .expect("write cap_manifest");
+
+    let cli_cap = Cli::try_parse_from([
+        "portia-cli",
+        "inkling",
+        "lab-capture",
+        "--checkpoint-dir",
+        ckpt_dir.to_str().expect("utf8"),
+        "--spec-json",
+        cap_spec_path.to_str().expect("utf8"),
+    ])
+    .expect("parse lab-capture");
+    match cli_cap.command {
+        Commands::Inkling { action } => inkling_subcommand(action).expect("lab-capture ok"),
+        other => panic!("expected Inkling, got {other:?}"),
+    }
+    let cap_paths = ParquetSafetensorsBundlePaths::from_bundle_dir(&cap_bundle_dir);
+    assert!(cap_paths.anchors_parquet.is_file());
+    assert!(cap_paths.states_safetensors.is_file());
+
+    // 4. `portia-cli inkling lab-eval-patch` + `portia-cli inkling hippocratic-preflight`
+    let eval_bundle_dir = tmp.path().join("cli_eval_bundle");
+    let mut arms = BTreeMap::new();
+    arms.insert(
+        "stock".to_string(),
+        PatchEvalArmSpec {
+            weights: PatchEvalArmWeights::UnpatchedStock,
+            description: Some("stock arm".into()),
+        },
+    );
+    let eval_manifest = PatchEvalSpecManifest {
+        arms,
+        tasks_or_prompts: PatchEvalTargetSpec::Prompts {
+            prompts: vec![PatchEvalPromptItem {
+                item_id: "cli_p1".into(),
+                habitat: "Python".into(),
+                prompt_wire: "Write merge_sorted_intervals.".into(),
+                max_new_tokens: Some(4),
+            }],
+        },
+        seed: 23,
+        out_dir: Some(eval_bundle_dir.clone()),
+        anchor_kinds: vec![ExoAnchorKind::TurnOpenThink],
+    };
+    let eval_spec_path = tmp.path().join("eval_manifest.json");
+    std::fs::write(
+        &eval_spec_path,
+        serde_json::to_vec_pretty(&eval_manifest).expect("eval json"),
+    )
+    .expect("write eval_manifest");
+
+    let cli_eval = Cli::try_parse_from([
+        "portia-cli",
+        "inkling",
+        "lab-eval-patch",
+        "--checkpoint-dir",
+        ckpt_dir.to_str().expect("utf8"),
+        "--spec-json",
+        eval_spec_path.to_str().expect("utf8"),
+    ])
+    .expect("parse lab-eval-patch");
+    match cli_eval.command {
+        Commands::Inkling { action } => inkling_subcommand(action).expect("lab-eval-patch ok"),
+        other => panic!("expected Inkling, got {other:?}"),
+    }
+    assert!(eval_bundle_dir.join("states.safetensors").is_file());
+
+    let hip_json_path = tmp.path().join("hip_report.json");
+    let cli_hip = Cli::try_parse_from([
+        "portia-cli",
+        "inkling",
+        "hippocratic-preflight",
+        "--checkpoint-dir",
+        ckpt_dir.to_str().expect("utf8"),
+        "--prompts-per-habitat",
+        "1",
+        "--max-new-tokens",
+        "3",
+        "--out-json",
+        hip_json_path.to_str().expect("utf8"),
+    ])
+    .expect("parse hippocratic-preflight");
+    match cli_hip.command {
+        Commands::Inkling { action } => {
+            inkling_subcommand(action).expect("hippocratic-preflight ok")
+        }
+        other => panic!("expected Inkling, got {other:?}"),
+    }
+    let parsed_hip: HippocraticPreflightReport = serde_json::from_str(
+        &std::fs::read_to_string(&hip_json_path).expect("read hip_report.json"),
+    )
+    .expect("deserialize HippocraticPreflightReport");
+    assert!(parsed_hip.passed);
+    assert!(parsed_hip.deepswe_firewall_clean);
+    assert_eq!(parsed_hip.habitats.len(), 10);
+}
