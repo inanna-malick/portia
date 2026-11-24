@@ -30,23 +30,26 @@ pub use pipes::{
 };
 pub use protocol::{
     CaptureRequest, CaptureValues, CapturedLayerState, ClonedKvSlotOutcome, ConsumeTokenOutcome,
-    GeneratedSpanOutcome, InactiveSlotsPagedOutcome, PrefillOutcome, ReplayedSnapshotOutcome,
-    SampledTokenOutcome, SplicedKvSlotOutcome, Visit48SidecarOutcome, WorkerRequest,
-    WorkerResponse, WorkerTransport,
+    GeneratedDeflatedSiblingsOutcome, GeneratedSpanOutcome, InactiveSlotsPagedOutcome,
+    PrefillOutcome, ReplayedSnapshotOutcome, SampledTokenOutcome, SplicedKvSlotOutcome,
+    Visit48SidecarOutcome, WorkerRequest, WorkerResponse, WorkerTransport,
 };
 
 use crate::error::{Result, RuntimeError, WorkerLaunchError};
 use pipes::{
     apply_runtime_ld_library_path, default_worker_rpc_timeout_with_flag,
-    effective_timeout_for_request, merge_legacy_capture, spawn_stderr_drain,
-    spawn_stdout_line_reader,
+    effective_timeout_for_request, merge_legacy_capture,
+    prepare_remote_safe_deflated_siblings_request, prepare_remote_safe_turn_spec,
+    spawn_stderr_drain, spawn_stdout_line_reader,
 };
 use portia_compiler::model_identity::{
     is_executable_python_candidate, resolve_default_worker_python,
 };
 use portia_compiler::wire_layer::LayerMap;
 use portia_core::coords::VisitStepIndex;
-use portia_core::exo::{Collar4SpliceWireSpec, KvSlotId, ReplaySuffixSpan, SnapshotId};
+use portia_core::exo::{
+    Collar4SpliceWireSpec, ExoDeflatedSiblingsRequest, KvSlotId, ReplaySuffixSpan, SnapshotId,
+};
 use portia_core::relay::protocol::ExoIsaTurnRequestSpec;
 use portia_core::relay::{BankResolutionPolicy, RelayPhase};
 use portia_core::{
@@ -71,6 +74,7 @@ pub struct StdioQwenWorkerClient {
     rpc_timeout: Duration,
     rpc_timeout_explicit: bool,
     own_process_group: bool,
+    is_remote: bool,
     active_kv_slot: Option<String>,
     default_capture: CaptureRequest,
     captured_layer_trace: Vec<LayerMap<CapturedLayerState>>,
@@ -132,6 +136,7 @@ impl StdioQwenWorkerClient {
             rpc_timeout,
             rpc_timeout_explicit,
             own_process_group: false,
+            is_remote: is_remote_worker_target(None, None),
             active_kv_slot: None,
             default_capture: CaptureRequest::none(),
             captured_layer_trace: Vec::new(),
@@ -168,6 +173,7 @@ impl StdioQwenWorkerClient {
             RuntimeProvenance::default(),
         )?;
         client.own_process_group = cfg!(unix);
+        client.is_remote = is_remote_worker_target(Some(cmd_line), None);
         Ok(client)
     }
 
@@ -230,6 +236,13 @@ impl StdioQwenWorkerClient {
     pub fn set_rpc_timeout(&mut self, timeout: Duration) {
         self.rpc_timeout = timeout;
         self.rpc_timeout_explicit = true;
+    }
+    pub fn set_remote_worker(&mut self, is_remote: bool) {
+        self.is_remote = is_remote;
+    }
+    #[must_use]
+    pub fn is_remote(&self) -> bool {
+        self.is_remote || is_remote_worker_target(None, None)
     }
     pub fn set_default_capture(&mut self, capture: CaptureRequest) {
         self.default_capture = capture;
@@ -757,6 +770,7 @@ impl WorkerTransport for StdioQwenWorkerClient {
             spec.capture_sites = eff.sites.clone();
             spec.capture_residual = eff.values.includes_residual();
         }
+        prepare_remote_safe_turn_spec(&mut spec, self.is_remote())?;
         let req = WorkerRequest::GenerateSpan { spec };
         match self.query_stdio_worker(&req)? {
             WorkerResponse::GeneratedSpan { output } => Ok(output),
@@ -786,11 +800,40 @@ impl WorkerTransport for StdioQwenWorkerClient {
                 }
             }
         }
+        let is_remote = self.is_remote();
+        for spec in &mut specs {
+            prepare_remote_safe_turn_spec(spec, is_remote)?;
+        }
         let req = WorkerRequest::GenerateSpanBatch { specs };
         match self.query_stdio_worker(&req)? {
             WorkerResponse::GeneratedSpanBatch { outputs } => Ok(outputs),
             other => Err(WorkerFatalError::ProtocolMismatch(format!(
                 "expected GeneratedSpanBatch response, got {other:?}"
+            ))
+            .into()),
+        }
+    }
+
+    fn generate_deflated_siblings(
+        &mut self,
+        mut request: ExoDeflatedSiblingsRequest,
+    ) -> Result<GeneratedDeflatedSiblingsOutcome> {
+        request.validate()?;
+        if request.base_turn.capture_sites.is_empty() && !self.default_capture.sites.is_empty() {
+            request.base_turn.capture_sites = self.default_capture.sites.clone();
+            request.base_turn.capture_residual = self.default_capture.values.includes_residual();
+        }
+        prepare_remote_safe_deflated_siblings_request(&mut request, self.is_remote())?;
+        let req = WorkerRequest::GenerateDeflatedSiblings {
+            request: request.clone(),
+        };
+        match self.query_stdio_worker(&req)? {
+            WorkerResponse::GeneratedDeflatedSiblings { reply } => {
+                reply.validate_against(&request)?;
+                Ok(reply)
+            }
+            other => Err(WorkerFatalError::ProtocolMismatch(format!(
+                "expected GeneratedDeflatedSiblings response, got {other:?}"
             ))
             .into()),
         }

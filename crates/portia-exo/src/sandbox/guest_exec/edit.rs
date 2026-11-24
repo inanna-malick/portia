@@ -45,16 +45,25 @@ fn count_and_replace_bytes(
     if needle.is_empty() {
         return Ok(None);
     }
-    let mut positions = Vec::new();
-    let mut idx = 0usize;
-    while idx + needle.len() <= haystack.len() {
-        if &haystack[idx..idx + needle.len()] == needle {
-            positions.push(idx);
-            idx += needle.len();
-        } else {
-            idx += 1;
-        }
-    }
+    let positions: Vec<usize> = match (std::str::from_utf8(haystack), std::str::from_utf8(needle)) {
+        (Ok(hay_str), Ok(needle_str)) => hay_str
+            .match_indices(needle_str)
+            .map(|(idx, _)| idx)
+            .collect(),
+        _ => haystack
+            .windows(needle.len())
+            .enumerate()
+            .scan(0usize, |next_allowed, (idx, win)| {
+                if idx >= *next_allowed && win == needle {
+                    *next_allowed = idx + needle.len();
+                    Some(Some(idx))
+                } else {
+                    Some(None)
+                }
+            })
+            .flatten()
+            .collect(),
+    };
     if positions.is_empty() {
         return Ok(None);
     }

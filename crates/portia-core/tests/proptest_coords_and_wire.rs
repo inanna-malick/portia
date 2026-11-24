@@ -1076,4 +1076,50 @@ proptest! {
             prop_assert!(bad_span_reply.validate_against(&req).is_err());
         }
     }
+
+    #[test]
+    fn prop_lab_bridge_capture_spec_role_stance_and_named_token_span_bounds(
+        role_idx in 0usize..4,
+        lo in 0usize..2048,
+        delta in 0usize..512,
+        bad_gap in 1usize..256,
+    ) {
+        use portia_core::exo::{
+            CaptureSpecItem, NamedTokenSpan, INKLING_2_MINI_HIDDEN_SIZE,
+        };
+        use portia_core::ExoRoleStance;
+
+        prop_assert_eq!(INKLING_2_MINI_HIDDEN_SIZE, 2_304);
+        let stance = ExoRoleStance::ALL[role_idx];
+        let hi = lo + delta;
+        let span = NamedTokenSpan::try_new("goal_clause_0", lo, hi).expect("valid NamedTokenSpan");
+        prop_assert_eq!(span.len(), delta);
+        prop_assert_eq!(span.is_empty(), delta == 0);
+
+        let item = CaptureSpecItem {
+            item_id: "item-0".to_string(),
+            habitat: "rust".to_string(),
+            named_token_spans: vec![span.clone()],
+            role_stance: Some(stance),
+            ..CaptureSpecItem::default()
+        };
+        let raw_json = serde_json::to_string(&item).expect("serialize CaptureSpecItem");
+        let val: serde_json::Value = serde_json::from_str(&raw_json).expect("parse Value");
+        prop_assert_eq!(
+            val.get("role_stance").and_then(serde_json::Value::as_str),
+            Some(stance.as_str())
+        );
+        let rt: CaptureSpecItem = serde_json::from_str(&raw_json).expect("round-trip CaptureSpecItem");
+        prop_assert_eq!(rt, item);
+
+        let bad_lo = hi + bad_gap;
+        prop_assert!(NamedTokenSpan::try_new("inverted", bad_lo, hi).is_err());
+        let bad_json = serde_json::json!({
+            "span_kind": "inverted",
+            "start_token": bad_lo,
+            "end_token": hi,
+        })
+        .to_string();
+        prop_assert!(serde_json::from_str::<NamedTokenSpan>(&bad_json).is_err());
+    }
 }

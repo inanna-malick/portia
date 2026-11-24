@@ -38,7 +38,10 @@ pub struct TurnRecordNode {
     pub turn_id: TurnId,
     pub pre_turn_snapshot: Option<SnapshotId>,
     pub post_turn_snapshot: Option<SnapshotId>,
-    pub thinking_stripped: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retained_thinking_md: Option<String>,
+    #[serde(default)]
+    pub raw_payload: String,
     pub call: ExoToolCall,
     pub action_wire_text: String,
     pub action_tokens: FramedWireTokens,
@@ -48,6 +51,13 @@ pub struct TurnRecordNode {
     pub obs_wire_text: String,
     pub obs_tokens: FramedWireTokens,
     pub obs_bank: CartridgeBank,
+}
+
+impl TurnRecordNode {
+    #[must_use]
+    pub const fn is_thinking_stripped(&self) -> bool {
+        self.retained_thinking_md.is_none()
+    }
 }
 
 /// Node payload inside [`ContextTree`] (`RoseTree<ContextNode>`, `0` I/O).

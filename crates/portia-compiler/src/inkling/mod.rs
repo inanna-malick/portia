@@ -63,8 +63,8 @@ pub use vocab_isa::{
 pub use skeleton::{
     canonicalize_skeleton_tensor_key, extract_inkling_skeleton, simulate_surgery_against_skeleton,
     simulate_surgery_from_skeleton_path, HydratedInklingSkeleton, HydratedLabStatesBundle,
-    SkeletonExtractionReceipt, SkeletonSimulationReport, SkeletonSiteAuditReport,
-    SkeletonSiteAuditSpec, SkeletonSurgerySpec, SkeletonVocabMetadata,
+    SkeletonExtractionReceipt, SkeletonKeyLayout, SkeletonSimulationReport,
+    SkeletonSiteAuditReport, SkeletonSiteAuditSpec, SkeletonSurgerySpec, SkeletonVocabMetadata,
     DEFAULT_SKELETON_NULLSPACE_TOL, PORTIA_INKLING_SKELETON_SCHEMA_V1,
 };
 
@@ -75,11 +75,13 @@ use crate::wire::WireVocabChannelPatchJson;
 use faer::linalg::matmul::matmul;
 use faer::prelude::Solve;
 use faer::{Accum, Mat, Par};
-use portia_core::exo::INKLING_UNPADDED_VOCAB_SIZE;
+pub use portia_core::exo::INKLING_2_MINI_HIDDEN_SIZE;
+use portia_core::exo::{Visit41DeflationWireSpec, INKLING_UNPADDED_VOCAB_SIZE};
+use safetensors::tensor::{Dtype, SafeTensors};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-pub const INKLING_HIDDEN_SIZE: usize = 2_304;
+pub const INKLING_HIDDEN_SIZE: usize = INKLING_2_MINI_HIDDEN_SIZE;
 pub const INKLING_MOE_INTERMEDIATE_SIZE: usize = 1_152;
 pub const INKLING_NUM_LAYERS: usize = 24;
 pub const INKLING_BLOCK_SIZE: usize = 6;
@@ -100,6 +102,102 @@ pub const SCONV_KERNEL_SIZE: usize = 4;
 /// Empirical top-8 pass-3 / BlockAttnRes outlier relay coordinates on `thinkingmachines/Inkling-2-Mini`
 /// (`d_2027` + 7 secondary relay spikes), strictly zeroed on compiled `layers.23` `w_down` readouts.
 pub const EMPIRICAL_OUTLIER_COORDS: [usize; 8] = [2027, 1943, 1206, 2230, 1549, 378, 808, 2117];
+
+/// Return [`EMPIRICAL_OUTLIER_COORDS`] iff `dim == INKLING_2_MINI_HIDDEN_SIZE` (`2_304`), and `&[]`
+/// on miniature or non-`2,304` hidden dimensions (`0` magic `dim > 2230` thresholds).
+#[must_use]
+pub const fn empirical_outlier_coords_for_dim(dim: usize) -> &'static [usize] {
+    if dim == INKLING_2_MINI_HIDDEN_SIZE {
+        &EMPIRICAL_OUTLIER_COORDS
+    } else {
+        &[]
+    }
+}
+
+/// Typed outlier-coordinate zeroing policy replacing raw boolean / magic-dimension checks.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "policy", content = "coords", rename_all = "snake_case")]
+pub enum OutlierMaskPolicy {
+    Disabled,
+    #[default]
+    Inkling2MiniEmpirical2304,
+    ExplicitCoords(Vec<usize>),
+}
+
+impl OutlierMaskPolicy {
+    #[must_use]
+    pub fn coords_for_dim(&self, dim: usize) -> &[usize] {
+        match self {
+            Self::Disabled => &[],
+            Self::Inkling2MiniEmpirical2304 => empirical_outlier_coords_for_dim(dim),
+            Self::ExplicitCoords(coords) => coords.as_slice(),
+        }
+    }
+}
+
+/// Load a `[k, D]` `Dtype::F32` `"basis"` matrix from a content-addressed `Visit-41` `.safetensors` file.
+pub fn read_visit41_basis_safetensors(path: &Path) -> Result<Vec<Vec<f32>>, InklingCompilerError> {
+    let bytes = std::fs::read(path).map_err(|e| InklingCompilerError::SkeletonIo {
+        path: path.to_path_buf(),
+        detail: format!("reading Visit-41 basis safetensors: {e}"),
+    })?;
+    let archive =
+        SafeTensors::deserialize(&bytes).map_err(|e| InklingCompilerError::SkeletonIo {
+            path: path.to_path_buf(),
+            detail: format!("corrupt deflation .safetensors: {e}"),
+        })?;
+    let view = archive
+        .tensor("basis")
+        .map_err(|e| InklingCompilerError::SkeletonIo {
+            path: path.to_path_buf(),
+            detail: format!("missing tensor `basis`: {e}"),
+        })?;
+    let &[k, d] = view.shape() else {
+        return Err(InklingCompilerError::SkeletonIo {
+            path: path.to_path_buf(),
+            detail: format!("expected 2D [k, D] `basis` tensor, got {:?}", view.shape()),
+        });
+    };
+    if view.dtype() != Dtype::F32 {
+        return Err(InklingCompilerError::SkeletonIo {
+            path: path.to_path_buf(),
+            detail: format!("expected Dtype::F32 on `basis`, got {:?}", view.dtype()),
+        });
+    }
+    let mut rows = Vec::with_capacity(k);
+    if d == 0 {
+        rows.resize(k, Vec::new());
+        return Ok(rows);
+    }
+    for row_bytes in view.data().chunks_exact(d * 4) {
+        let mut row = Vec::with_capacity(d);
+        for ch in row_bytes.chunks_exact(4) {
+            let val = f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+            if !val.is_finite() {
+                return Err(InklingCompilerError::NonFinite {
+                    context: "read_visit41_basis_safetensors",
+                });
+            }
+            row.push(val);
+        }
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
+/// Hydrate `spec.prior_whitened_vectors` inline from `spec.safetensors_path` and clear the
+/// host-local `safetensors_path` so SSH / remote-HTTP workers receive self-contained wire JSON.
+pub fn hydrate_visit41_wire_spec_inline(
+    spec: &mut Visit41DeflationWireSpec,
+) -> Result<(), InklingCompilerError> {
+    if spec.prior_whitened_vectors.is_empty() {
+        if let Some(ref st_path) = spec.safetensors_path {
+            spec.prior_whitened_vectors = read_visit41_basis_safetensors(st_path)?;
+        }
+    }
+    spec.safetensors_path = None;
+    Ok(())
+}
 
 /// Errors emitted by the `Inkling2Loop` weight-space compiler suite.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]

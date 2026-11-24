@@ -517,6 +517,8 @@ pub enum ExoToolOutcome {
     Ok {
         channel: ExoChannel,
         rendered_wire_body: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
         tracked_tree_mutated: bool,
         tracked_diff_nonempty_vs_base: bool,
         verification_passed: bool,
@@ -539,14 +541,14 @@ impl ExoToolOutcome {
     /// True when `self` is an `Ok` `Bash` or `Python` outcome whose process exited with status `0`,
     /// regardless of whether the process also mutated tracked files (`tracked_tree_mutated`).
     #[must_use]
-    pub fn command_succeeded(&self) -> bool {
+    pub const fn command_succeeded(&self) -> bool {
         match self {
             Self::Ok {
                 channel: ExoChannel::Bash | ExoChannel::Python,
-                rendered_wire_body,
+                exit_code,
                 verification_passed,
                 ..
-            } => *verification_passed || rendered_wire_body.starts_with("exit_code=Some(0)"),
+            } => matches!(exit_code, Some(0)) || *verification_passed,
             Self::Ok {
                 channel:
                     ExoChannel::Fork

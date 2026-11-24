@@ -4,15 +4,22 @@
 
 use super::error::GymError;
 use lark_bpe_proptest::{FirstUnforcedLocus, GrammarUnderTest, GrammarVerifier, TokenizerHarness};
-use portia_compiler::inkling::EMPIRICAL_OUTLIER_COORDS;
+use portia_compiler::inkling::{
+    empirical_outlier_coords_for_dim, read_visit41_basis_safetensors, InklingCompilerError,
+    OutlierMaskPolicy,
+};
 use portia_compiler::model_identity::resolve_default_worker_python;
 use portia_core::coords::{LoopSiteCoord, VisitIndex};
 use portia_core::exo::{
-    ExoAnchorKind, ExoChannel, ExoIsaBranchSpec, ParquetSafetensorsBundlePaths, SnapshotId,
-    Visit41DeflationWireSpec, INKLING_NATURAL_VOCAB_LIMIT, TOK_CONTENT_THINKING, TOK_END_MESSAGE,
+    ExoAnchorKind, ExoChannel, ExoDeflatedSiblingsRequest, ExoIsaBranchSpec,
+    ParquetSafetensorsBundlePaths, SnapshotId, Visit41DeflationWireSpec,
+    DEFAULT_DEFLATED_SIBLING_GAMMA, DEFAULT_DEFLATED_SIBLING_STEM_TOKENS,
+    INKLING_NATURAL_VOCAB_LIMIT, MAX_DEFLATED_SIBLINGS, TOK_CONTENT_THINKING, TOK_END_MESSAGE,
     TOK_MESSAGE_MODEL, TOK_MODEL_END_SAMPLING,
 };
-use portia_core::relay::protocol::InklingExoIsaProtocol;
+use portia_core::relay::protocol::{
+    ExoIsaTurnOutput, ExoIsaTurnRequestSpec, InklingExoIsaProtocol,
+};
 use portia_core::relay::RelayPhase;
 use portia_core::{CoalgebraDomainEnv, GrammarCartridgeSpec, LayerIndex};
 use portia_exo::sandbox::{execute_exo_tool_call, GuestExecPort, JjSandbox};
@@ -21,8 +28,7 @@ use portia_exo::{
     parse_channel_payload, ActorId, ExoEpisodeState, ExoToolCall, ExoToolOutcome, TurnId,
     WorktreePosture,
 };
-use portia_runtime::{CaptureRequest, CaptureValues, WorkerTransport};
-use safetensors::tensor::{Dtype, SafeTensors};
+use portia_runtime::{CaptureRequest, CaptureValues, WorkerFatalError, WorkerTransport};
 use serde::{Deserialize, Serialize};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Row, SqlitePool};
@@ -60,43 +66,27 @@ pub fn build_deflation_wire_spec_safetensors(
 
 /// Load a `[k, D]` `f32` `"basis"` matrix back from a content-addressed `.safetensors` file (`D1`).
 pub fn read_deflation_basis_safetensors(path: &Path) -> Result<Vec<Vec<f32>>, GymError> {
-    let bytes = std::fs::read(path)?;
-    let archive = SafeTensors::deserialize(&bytes).map_err(|e| {
-        portia_exo::HarnessInternalError::SafetensorsSidecar {
-            path: path.display().to_string(),
-            detail: format!("corrupt deflation .safetensors: {e}"),
-        }
-    })?;
-    let view = archive.tensor("basis").map_err(|e| {
-        portia_exo::HarnessInternalError::SafetensorsSidecar {
-            path: path.display().to_string(),
-            detail: format!("missing tensor `basis`: {e}"),
-        }
-    })?;
-    let &[k, d] = view.shape() else {
-        return Err(portia_exo::HarnessInternalError::SafetensorsSidecar {
-            path: path.display().to_string(),
-            detail: format!("expected 2D [k, D] `basis` tensor, got {:?}", view.shape()),
-        }
-        .into());
-    };
-    if view.dtype() != Dtype::F32 {
-        return Err(portia_exo::HarnessInternalError::SafetensorsSidecar {
-            path: path.display().to_string(),
-            detail: format!("expected Dtype::F32 on `basis`, got {:?}", view.dtype()),
-        }
+    if !path.exists() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("deflation basis safetensors not found: {}", path.display()),
+        )
         .into());
     }
-    let mut rows = Vec::with_capacity(k);
-    for row_bytes in view.data().chunks_exact(d * 4) {
-        let mut row = Vec::with_capacity(d);
-        for ch in row_bytes.chunks_exact(4) {
-            let arr: [u8; 4] = [ch[0], ch[1], ch[2], ch[3]];
-            row.push(f32::from_le_bytes(arr));
+    read_visit41_basis_safetensors(path).map_err(|err| match err {
+        InklingCompilerError::SkeletonIo { path, detail } => {
+            portia_exo::HarnessInternalError::SafetensorsSidecar {
+                path: path.display().to_string(),
+                detail,
+            }
+            .into()
         }
-        rows.push(row);
-    }
-    Ok(rows)
+        other => portia_exo::HarnessInternalError::SafetensorsSidecar {
+            path: path.display().to_string(),
+            detail: other.to_string(),
+        }
+        .into(),
+    })
 }
 
 /// Episode metadata persisted into `exo_episodes`.
@@ -577,8 +567,9 @@ pub fn compute_k_div_first_diff(tokens_pass: &[u32], tokens_fail: &[u32]) -> Opt
     }
 }
 
-/// Background centering, diagonal precision whitening, `EMPIRICAL_OUTLIER_COORDS` zeroing, and
-/// carrier-spike clipping configuration applied before `Visit-41` Modified Gram-Schmidt (`Spec 02 §3.2`).
+/// Background centering, diagonal precision whitening, `OutlierMaskPolicy` /
+/// `INKLING_2_MINI_HIDDEN_SIZE` (`2_304`) empirical outlier zeroing, and carrier-spike clipping
+/// configuration applied before `Visit-41` Modified Gram-Schmidt (`Spec 02 §3.2`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Visit41WhiteningSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -586,6 +577,8 @@ pub struct Visit41WhiteningSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub precision_scale: Option<Vec<f32>>,
     pub zero_empirical_outliers: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outlier_policy: Option<OutlierMaskPolicy>,
     pub carrier_spike_rms_clip: Option<f64>,
 }
 
@@ -595,6 +588,7 @@ impl Default for Visit41WhiteningSpec {
             mu_bg: None,
             precision_scale: None,
             zero_empirical_outliers: true,
+            outlier_policy: None,
             carrier_spike_rms_clip: Some(6.0),
         }
     }
@@ -609,11 +603,18 @@ impl Visit41WhiteningSpec {
             ..Self::default()
         }
     }
+
+    #[must_use]
+    pub fn with_outlier_policy(mut self, policy: OutlierMaskPolicy) -> Self {
+        self.outlier_policy = Some(policy);
+        self
+    }
 }
 
-/// Center, precision-whiten, zero `EMPIRICAL_OUTLIER_COORDS` (`dim > 2230`), clip `+32.4` RMS
-/// carrier spikes against trimmed bulk RMS, and append `candidate` into an orthonormal `Visit-41`
-/// basis (`Q_k`) via two-pass `f64` Modified Gram-Schmidt (`||I - gamma Q_k Q_k^T||_2 == 1.0`).
+/// Center, precision-whiten, zero `EMPIRICAL_OUTLIER_COORDS` (`dim == INKLING_2_MINI_HIDDEN_SIZE`),
+/// clip `+32.4` RMS carrier spikes against trimmed bulk RMS, and append `candidate` into an
+/// orthonormal `Visit-41` basis (`Q_k`) via two-pass `f64` Modified Gram-Schmidt
+/// (`||I - gamma Q_k Q_k^T||_2 == 1.0`).
 pub fn append_orthonormal_visit41_direction_whitened(
     basis: &mut Vec<Vec<f32>>,
     candidate: &[f32],
@@ -643,11 +644,14 @@ pub fn append_orthonormal_visit41_direction_whitened(
         }
     }
 
-    if whitening.zero_empirical_outliers && dim > 2230 {
-        for &coord in &EMPIRICAL_OUTLIER_COORDS {
-            if coord < dim {
-                v[coord] = 0.0;
-            }
+    let outlier_coords: &[usize] = match &whitening.outlier_policy {
+        Some(policy) => policy.coords_for_dim(dim),
+        None if whitening.zero_empirical_outliers => empirical_outlier_coords_for_dim(dim),
+        None => &[],
+    };
+    for &coord in outlier_coords {
+        if coord < dim {
+            v[coord] = 0.0;
         }
     }
 
@@ -699,8 +703,8 @@ pub fn append_orthonormal_visit41_direction_whitened(
 }
 
 /// Append `candidate` into an orthonormal `Visit-41` basis (`Q_k`) using default carrier-spike
-/// filtering (`EMPIRICAL_OUTLIER_COORDS` zeroed when `dim > 2230` + trimmed bulk-RMS spike clip)
-/// and two-pass `f64` Modified Gram-Schmidt (`Spec 02 §3.2`).
+/// filtering (`EMPIRICAL_OUTLIER_COORDS` zeroed when `dim == INKLING_2_MINI_HIDDEN_SIZE` + trimmed
+/// bulk-RMS spike clip) and two-pass `f64` Modified Gram-Schmidt (`Spec 02 §3.2`).
 pub fn append_orthonormal_visit41_direction(basis: &mut Vec<Vec<f32>>, candidate: &[f32]) -> bool {
     append_orthonormal_visit41_direction_whitened(
         basis,
@@ -746,26 +750,32 @@ fn rebase_payload_unforced_locus(
     }
 }
 
-fn count_turn_prefix_choices(tokens: &[u32], up_to_exclusive: usize, num_branches: usize) -> Vec<usize> {
-    let mut choices = Vec::new();
+fn count_turn_prefix_choices(
+    tokens: &[u32],
+    up_to_exclusive: usize,
+    num_branches: usize,
+) -> Vec<usize> {
     let limit = up_to_exclusive.min(tokens.len());
-    for (idx, &tok) in tokens[..limit].iter().enumerate() {
-        let is_forced_framing = (idx == 0 && tok == TOK_MESSAGE_MODEL)
-            || (idx == 1 && tok == TOK_CONTENT_THINKING)
-            || (tok == TOK_MESSAGE_MODEL && idx > 0 && tokens[idx - 1] == TOK_END_MESSAGE)
-            || tok == TOK_MODEL_END_SAMPLING;
-        if is_forced_framing {
-            continue;
-        }
-        if ExoChannel::from_token_id(tok).is_some() {
-            if num_branches >= 2 {
-                choices.push(idx);
-            }
-            continue;
-        }
-        choices.push(idx);
-    }
-    choices
+    tokens[..limit]
+        .iter()
+        .enumerate()
+        .scan(None, |prev: &mut Option<u32>, (idx, &tok)| {
+            let prev_tok = prev.replace(tok);
+            let is_forced_framing = (idx == 0 && tok == TOK_MESSAGE_MODEL)
+                || (idx == 1 && tok == TOK_CONTENT_THINKING)
+                || (tok == TOK_MESSAGE_MODEL && prev_tok == Some(TOK_END_MESSAGE))
+                || tok == TOK_MODEL_END_SAMPLING;
+            let keep = if is_forced_framing {
+                false
+            } else if ExoChannel::from_token_id(tok).is_some() {
+                num_branches >= 2
+            } else {
+                true
+            };
+            Some(keep.then_some(idx))
+        })
+        .flatten()
+        .collect()
 }
 
 fn cached_synthetic_byte_harness() -> Option<&'static TokenizerHarness> {
@@ -899,6 +909,125 @@ pub struct SiblingMiningReceipt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub best_unforced_locus: Option<FirstUnforcedLocus>,
     pub basis_rank: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stem_token_counts: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_pairwise_whitened_abs_cos: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub basis_safetensors_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub basis_spec_sha16: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn grade_completed_sibling_turn<P, F, Fut>(
+    sandbox: &mut JjSandbox<P>,
+    ws_root: &Path,
+    tip_jj_op_id: &str,
+    pre_turn_jj_op_id: &str,
+    turn_id: TurnId,
+    sib_idx: usize,
+    sib_seed: u64,
+    bank_policy: &portia_core::relay::BankResolutionPolicy,
+    spec: &ExoIsaTurnRequestSpec,
+    span_out: ExoIsaTurnOutput,
+    baseline_fail_tokens: &[u32],
+    tokenizer_harness: Option<&TokenizerHarness>,
+    best_k_div: &mut Option<usize>,
+    best_unforced_locus: &mut Option<FirstUnforcedLocus>,
+    evaluate_sibling: &mut F,
+) -> Result<MinedSiblingRollout, GymError>
+where
+    P: GuestExecPort,
+    F: FnMut(usize, ExoChannel, Option<ExoToolCall>, String, Option<ExoToolOutcome>, PathBuf) -> Fut,
+    Fut: Future<Output = Result<bool, GymError>>,
+{
+    sandbox.rewind_to_op(pre_turn_jj_op_id).await?;
+
+    let completed = match InklingExoIsaProtocol::finalize_span_output(bank_policy, spec, span_out) {
+        Ok(c) => c,
+        Err(core_err) => {
+            let _ = sandbox.rewind_to_op(tip_jj_op_id).await;
+            return Err(portia_exo::HarnessInternalError::CoreProtocol(core_err).into());
+        }
+    };
+
+    let turn_tokens: Vec<u32> = completed
+        .spans
+        .iter()
+        .flat_map(|s| s.token_ids.iter().copied())
+        .collect();
+
+    let (parsed_call_opt, tool_outcome_opt) =
+        match parse_channel_payload(completed.mode, &completed.action.raw_payload) {
+            Ok(call) => match execute_exo_tool_call(sandbox, turn_id, &call).await {
+                Ok(Ok(ok_out)) => (Some(call), Some(ok_out)),
+                Ok(Err(model_err)) => (
+                    Some(call),
+                    Some(ExoToolOutcome::ModelError {
+                        channel: completed.mode,
+                        error: model_err,
+                    }),
+                ),
+                Err(harness_err) => {
+                    let _ = sandbox.rewind_to_op(tip_jj_op_id).await;
+                    return Err(GymError::ExoHarness(harness_err));
+                }
+            },
+            Err(_) => (None, None),
+        };
+
+    let passed = match evaluate_sibling(
+        sib_idx,
+        completed.mode,
+        parsed_call_opt,
+        completed.action.raw_payload.clone(),
+        tool_outcome_opt,
+        ws_root.to_path_buf(),
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(eval_err) => {
+            let _ = sandbox.rewind_to_op(tip_jj_op_id).await;
+            return Err(eval_err);
+        }
+    };
+
+    let (k_div_vs_baseline_fail, first_unforced_locus) = if passed {
+        let kd = compute_k_div_first_diff(&turn_tokens, baseline_fail_tokens);
+        if let Some(k_val) = kd {
+            *best_k_div = Some(best_k_div.map_or(k_val, |prev| prev.min(k_val)));
+        }
+        let locus = detect_turn_first_unforced_locus(
+            &turn_tokens,
+            baseline_fail_tokens,
+            &spec.branches,
+            tokenizer_harness,
+        );
+        if let Some(ref loc) = locus {
+            let replace_best = best_unforced_locus
+                .as_ref()
+                .is_none_or(|prev| loc.locus_index < prev.locus_index);
+            if replace_best {
+                *best_unforced_locus = Some(loc.clone());
+            }
+        }
+        (kd, locus)
+    } else {
+        (None, None)
+    };
+
+    Ok(MinedSiblingRollout {
+        sibling_index: sib_idx,
+        seed: sib_seed,
+        channel: completed.mode,
+        raw_payload: completed.action.raw_payload,
+        turn_tokens,
+        passed,
+        k_div_vs_baseline_fail,
+        first_unforced_locus,
+    })
 }
 
 /// Rewind `sandbox` to `pre_turn_jj_op_id` AND roll `worker` KV cache back to
@@ -972,6 +1101,24 @@ where
     F: FnMut(usize, ExoChannel, Option<ExoToolCall>, String, Option<ExoToolOutcome>, PathBuf) -> Fut,
     Fut: Future<Output = Result<bool, GymError>>,
 {
+    if k_siblings == 0 {
+        return Ok(SiblingMiningReceipt {
+            target_turn_id: turn_id,
+            restored_pre_turn_jj_op_id: pre_turn_jj_op_id.to_string(),
+            restored_pre_turn_snapshot_id: pre_turn_snapshot_id.clone(),
+            prefix_unchanged_tokens,
+            baseline_fail_tokens: baseline_fail_tokens.to_vec(),
+            siblings: Vec::new(),
+            best_k_div: None,
+            best_unforced_locus: None,
+            basis_rank: 0,
+            stem_token_counts: Vec::new(),
+            max_pairwise_whitened_abs_cos: None,
+            basis_safetensors_path: None,
+            basis_spec_sha16: None,
+        });
+    }
+
     let tip_digest = sandbox.tracked_tree_digest().await?;
     let ws_root = sandbox.port().workspace_root().to_path_buf();
     let t_usize = usize::try_from(turn_id.0).unwrap_or(0);
@@ -982,25 +1129,201 @@ where
         })?;
 
     let v41_site = visit41_site_coord();
+    let bank_policy = worker.bank_resolution_policy();
+    let mut siblings = Vec::with_capacity(k_siblings);
+    let mut best_k_div: Option<usize> = None;
+    let mut best_unforced_locus: Option<FirstUnforcedLocus> = None;
+
+    // Restore `pre_turn_snapshot_id` once so `slot` sits at exact `prefix_unchanged_tokens` (`ΔPrefix == 0`).
+    worker.replay_from_snapshot(
+        pre_turn_snapshot_id.clone(),
+        prefix_unchanged_tokens,
+        Vec::new(),
+        None,
+    )?;
+
+    let mut base_turn = base_spec.clone();
+    base_turn.sampling.seed = Some(base_seed);
+    base_turn.capture_sites = vec![v41_site];
+    base_turn.capture_residual = true;
+
+    let whitener_spec = match base_turn.visit41_deflator.take() {
+        Some(mut ws) => {
+            if let Some(vault_dir) = deflation_vault_dir {
+                if !ws.prior_whitened_vectors.is_empty() {
+                    ws = build_deflation_wire_spec_safetensors(vault_dir, &ws.prior_whitened_vectors)?;
+                }
+            }
+            Some(ws)
+        }
+        None => None,
+    };
+
+    let temp_basis_dir = if deflation_vault_dir.is_none() {
+        Some(tempfile::tempdir()?)
+    } else {
+        None
+    };
+    let requested_basis_out: Option<PathBuf> = if let Some(vault_dir) = deflation_vault_dir {
+        let specs_dir = vault_dir.join("deflation_specs");
+        std::fs::create_dir_all(&specs_dir)?;
+        Some(specs_dir.join(format!(
+            ".mined_siblings_t{}_seed{:016x}.{}.safetensors",
+            turn_id.0,
+            base_seed,
+            std::process::id()
+        )))
+    } else {
+        temp_basis_dir
+            .as_ref()
+            .map(|td| td.path().join("mined_siblings_basis.safetensors"))
+    };
+
+    let one_rtt_outcome = if k_siblings <= MAX_DEFLATED_SIBLINGS {
+        let deflated_req = ExoDeflatedSiblingsRequest {
+            base_turn: base_turn.clone(),
+            k_siblings,
+            stem_tokens: DEFAULT_DEFLATED_SIBLING_STEM_TOKENS,
+            gamma: DEFAULT_DEFLATED_SIBLING_GAMMA,
+            whitener_spec,
+            basis_safetensors_out: requested_basis_out.clone(),
+            seed_base: Some(base_seed),
+        };
+        match worker.generate_deflated_siblings(deflated_req) {
+            Ok(reply) => Some(reply),
+            Err(err)
+                if err
+                    .downcast_ref::<WorkerFatalError>()
+                    .is_some_and(|wfe| matches!(wfe, WorkerFatalError::UnknownOp { .. })) =>
+            {
+                None
+            }
+            Err(other_err) => {
+                if let Some(ref tmp_out) = requested_basis_out {
+                    let _ = std::fs::remove_file(tmp_out);
+                }
+                let _ = sandbox.rewind_to_op(&tip_digest.jj_op_id).await;
+                return Err(other_err.into());
+            }
+        }
+    } else {
+        None
+    };
+
+    if let Some(reply) = one_rtt_outcome {
+        let mut persisted_basis_path: Option<PathBuf> = None;
+        let mut persisted_spec_sha16: Option<String> = None;
+
+        let disk_basis_candidate = reply
+            .basis_safetensors_path
+            .as_ref()
+            .or(requested_basis_out.as_ref())
+            .filter(|p| p.is_file());
+
+        if let Some(st_path) = disk_basis_candidate {
+            let loaded_basis = match read_deflation_basis_safetensors(st_path) {
+                Ok(rows) => rows,
+                Err(read_err) => {
+                    if let Some(ref tmp_out) = requested_basis_out {
+                        let _ = std::fs::remove_file(tmp_out);
+                    }
+                    let _ = sandbox.rewind_to_op(&tip_digest.jj_op_id).await;
+                    return Err(read_err);
+                }
+            };
+            if reply.basis_rank > 0 && loaded_basis.len() != reply.basis_rank {
+                if let Some(ref tmp_out) = requested_basis_out {
+                    let _ = std::fs::remove_file(tmp_out);
+                }
+                let _ = sandbox.rewind_to_op(&tip_digest.jj_op_id).await;
+                return Err(portia_exo::HarnessInternalError::SafetensorsSidecar {
+                    path: st_path.display().to_string(),
+                    detail: format!(
+                        "loaded Visit-41 basis row count ({}) != reply.basis_rank ({})",
+                        loaded_basis.len(),
+                        reply.basis_rank
+                    ),
+                }
+                .into());
+            }
+            if let Some(vault_dir) = deflation_vault_dir {
+                if !loaded_basis.is_empty() {
+                    let (sha16, canon_path) =
+                        persist_deflation_basis_safetensors(vault_dir, &loaded_basis)?;
+                    persisted_spec_sha16 = Some(sha16);
+                    persisted_basis_path = Some(canon_path);
+                }
+            }
+        }
+        if let Some(ref tmp_out) = requested_basis_out {
+            if persisted_basis_path.as_ref() != Some(tmp_out) {
+                let _ = std::fs::remove_file(tmp_out);
+            }
+        }
+
+        for (sib_idx, span_out) in reply.siblings.into_iter().enumerate() {
+            let sib_seed = base_seed.wrapping_add(sib_idx as u64);
+            let rollout = grade_completed_sibling_turn(
+                sandbox,
+                &ws_root,
+                &tip_digest.jj_op_id,
+                pre_turn_jj_op_id,
+                turn_id,
+                sib_idx,
+                sib_seed,
+                &bank_policy,
+                &base_turn,
+                span_out,
+                baseline_fail_tokens,
+                tokenizer_harness,
+                &mut best_k_div,
+                &mut best_unforced_locus,
+                &mut evaluate_sibling,
+            )
+            .await?;
+            siblings.push(rollout);
+        }
+
+        sandbox.rewind_to_op(&tip_digest.jj_op_id).await?;
+        return Ok(SiblingMiningReceipt {
+            target_turn_id: turn_id,
+            restored_pre_turn_jj_op_id: pre_turn_jj_op_id.to_string(),
+            restored_pre_turn_snapshot_id: pre_turn_snapshot_id.clone(),
+            prefix_unchanged_tokens,
+            baseline_fail_tokens: baseline_fail_tokens.to_vec(),
+            siblings,
+            best_k_div,
+            best_unforced_locus,
+            basis_rank: reply.basis_rank,
+            stem_token_counts: reply.stem_token_counts,
+            max_pairwise_whitened_abs_cos: Some(reply.max_pairwise_whitened_abs_cos),
+            basis_safetensors_path: persisted_basis_path.or(reply.basis_safetensors_path),
+            basis_spec_sha16: persisted_spec_sha16,
+        });
+    }
+
+    if let Some(ref tmp_out) = requested_basis_out {
+        let _ = std::fs::remove_file(tmp_out);
+    }
+
+    // Legacy unit-test mock fallback (`WorkerFatalError::UnknownOp` only): sequential `generate_span`
+    // turns reading `st.residual` (`resid_post`) strictly.
     let capture_req = CaptureRequest {
         layers: Vec::new(),
         sites: vec![v41_site],
         values: CaptureValues::PreMlpAndResidual,
     };
-
     let mut qr_basis: Vec<Vec<f32>> = Vec::new();
-    let mut siblings = Vec::with_capacity(k_siblings);
-    let mut best_k_div: Option<usize> = None;
-    let mut best_unforced_locus: Option<FirstUnforcedLocus> = None;
 
     for sib_idx in 0..k_siblings {
-        sandbox.rewind_to_op(pre_turn_jj_op_id).await?;
-        worker.replay_from_snapshot(
-            pre_turn_snapshot_id.clone(),
-            prefix_unchanged_tokens,
-            Vec::new(),
-            None,
-        )?;
+        if sib_idx > 0 {
+            worker.replay_from_snapshot(
+                pre_turn_snapshot_id.clone(),
+                prefix_unchanged_tokens,
+                Vec::new(),
+                None,
+            )?;
+        }
 
         let mut spec = base_spec.clone();
         let sib_seed = base_seed
@@ -1040,7 +1363,16 @@ where
                 });
             }
             Some(st) => {
-                let src = st.residual.as_deref().unwrap_or(&st.pre_mlp);
+                let Some(src) = st.residual.as_deref() else {
+                    let _ = sandbox.rewind_to_op(&tip_digest.jj_op_id).await;
+                    return Err(GymError::MissingVisit41Capture {
+                        turn_id,
+                        sibling_index: sib_idx,
+                        site: v41_site,
+                        detail: "worker returned no Visit-41 residual (`resid_post`) for site 17@2"
+                            .to_string(),
+                    });
+                };
                 if src.is_empty() || src.iter().any(|x| !x.is_finite()) {
                     let _ = sandbox.rewind_to_op(&tip_digest.jj_op_id).await;
                     return Err(GymError::MissingVisit41Capture {
@@ -1048,7 +1380,7 @@ where
                         sibling_index: sib_idx,
                         site: v41_site,
                         detail: format!(
-                            "captured Visit-41 vector is empty or non-finite (len={})",
+                            "captured Visit-41 resid_post vector is empty or non-finite (len={})",
                             src.len()
                         ),
                     });
@@ -1057,88 +1389,36 @@ where
             }
         };
 
-        let completed = InklingExoIsaProtocol::finalize_span_output(
-            &worker.bank_resolution_policy(),
-            &spec,
-            span_out,
-        )
-        .map_err(portia_exo::HarnessInternalError::CoreProtocol)?;
-
-        let turn_tokens: Vec<u32> = completed
-            .spans
-            .iter()
-            .flat_map(|s| s.token_ids.iter().copied())
-            .collect();
-
         let _ = append_orthonormal_visit41_direction_whitened(&mut qr_basis, &raw_dir, whitening);
 
-        let (parsed_call_opt, tool_outcome_opt) =
-            match parse_channel_payload(completed.mode, &completed.action.raw_payload) {
-                Ok(call) => {
-                    let exec_res = execute_exo_tool_call(sandbox, turn_id, &call).await;
-                    match exec_res {
-                        Ok(Ok(ok_out)) => (Some(call), Some(ok_out)),
-                        Ok(Err(model_err)) => (
-                            Some(call),
-                            Some(ExoToolOutcome::ModelError {
-                                channel: completed.mode,
-                                error: model_err,
-                            }),
-                        ),
-                        Err(harness_err) => {
-                            let _ = sandbox.rewind_to_op(&tip_digest.jj_op_id).await;
-                            return Err(GymError::ExoHarness(harness_err));
-                        }
-                    }
-                }
-                Err(_) => (None, None),
-            };
-
-        let passed = evaluate_sibling(
+        let rollout = grade_completed_sibling_turn(
+            sandbox,
+            &ws_root,
+            &tip_digest.jj_op_id,
+            pre_turn_jj_op_id,
+            turn_id,
             sib_idx,
-            completed.mode,
-            parsed_call_opt,
-            completed.action.raw_payload.clone(),
-            tool_outcome_opt,
-            ws_root.clone(),
+            sib_seed,
+            &bank_policy,
+            &spec,
+            span_out,
+            baseline_fail_tokens,
+            tokenizer_harness,
+            &mut best_k_div,
+            &mut best_unforced_locus,
+            &mut evaluate_sibling,
         )
         .await?;
-
-        let (k_div_vs_baseline_fail, first_unforced_locus) = if passed {
-            let kd = compute_k_div_first_diff(&turn_tokens, baseline_fail_tokens);
-            if let Some(k_val) = kd {
-                best_k_div = Some(best_k_div.map_or(k_val, |prev| prev.min(k_val)));
-            }
-            let locus = detect_turn_first_unforced_locus(
-                &turn_tokens,
-                baseline_fail_tokens,
-                &spec.branches,
-                tokenizer_harness,
-            );
-            if let Some(ref loc) = locus {
-                let replace_best = best_unforced_locus
-                    .as_ref()
-                    .is_none_or(|prev| loc.locus_index < prev.locus_index);
-                if replace_best {
-                    best_unforced_locus = Some(loc.clone());
-                }
-            }
-            (kd, locus)
-        } else {
-            (None, None)
-        };
-
-        siblings.push(MinedSiblingRollout {
-            sibling_index: sib_idx,
-            seed: sib_seed,
-            channel: completed.mode,
-            raw_payload: completed.action.raw_payload,
-            turn_tokens,
-            passed,
-            k_div_vs_baseline_fail,
-            first_unforced_locus,
-        });
+        siblings.push(rollout);
     }
+
+    let (basis_spec_sha16, basis_safetensors_path) = match deflation_vault_dir {
+        Some(vault_dir) if !qr_basis.is_empty() => {
+            let (sha16, path) = persist_deflation_basis_safetensors(vault_dir, &qr_basis)?;
+            (Some(sha16), Some(path))
+        }
+        _ => (None, None),
+    };
 
     sandbox.rewind_to_op(&tip_digest.jj_op_id).await?;
 
@@ -1152,6 +1432,10 @@ where
         best_k_div,
         best_unforced_locus,
         basis_rank: qr_basis.len(),
+        stem_token_counts: Vec::new(),
+        max_pairwise_whitened_abs_cos: None,
+        basis_safetensors_path,
+        basis_spec_sha16,
     })
 }
 

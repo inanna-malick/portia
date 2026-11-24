@@ -250,6 +250,7 @@ fn episode_state_coalgebra_freeform_turn0_visit41_and_pending_replay_are_exact()
     let ok_obs = ExoToolOutcome::Ok {
         channel: ExoChannel::Fold,
         rendered_wire_body: "folded 3 turns".to_string(),
+        exit_code: None,
         tracked_tree_mutated: false,
         tracked_diff_nonempty_vs_base: false,
         verification_passed: false,
@@ -359,7 +360,8 @@ fn episode_state_coalgebra_freeform_turn0_visit41_and_pending_replay_are_exact()
                 turn_id: portia_exo::TurnId(0),
                 pre_turn_snapshot: Some(SnapshotId::new("pre_t0")),
                 post_turn_snapshot: Some(SnapshotId::new("post_t0")),
-                thinking_stripped: false,
+                retained_thinking_md: None,
+                raw_payload: "{\"path\":\"a.py\"}".to_string(),
                 call: portia_exo::ExoToolCall::Read(portia_exo::ReadRequest {
                     spans: portia_exo::NonEmptyVec::singleton(portia_exo::LineSpanSpec {
                         path: portia_exo::WorkspaceRelPath::new("a.py").unwrap(),
@@ -509,7 +511,8 @@ fn dirty_fold_hud_surfaces_uncommitted_paths_preserves_across_keep0_fold_and_cle
                     turn_id: portia_exo::TurnId(0),
                     pre_turn_snapshot: Some(SnapshotId::new("snap_0")),
                     post_turn_snapshot: Some(SnapshotId::new("snap_1")),
-                    thinking_stripped: true,
+                    retained_thinking_md: None,
+                    raw_payload: "{\"edits\":[]}".to_string(),
                     call: ExoToolCall::Edit(EditRequest {
                         edits: NonEmptyVec::singleton(SingleFileEdit {
                             path: WorkspaceRelPath::new("src/parser.rs").expect("path"),
@@ -530,6 +533,7 @@ fn dirty_fold_hud_surfaces_uncommitted_paths_preserves_across_keep0_fold_and_cle
                     outcome: ExoToolOutcome::Ok {
                         channel: ExoChannel::Edit,
                         rendered_wire_body: "edited".to_string(),
+                        exit_code: None,
                         tracked_tree_mutated: true,
                         tracked_diff_nonempty_vs_base: true,
                         verification_passed: false,
@@ -570,6 +574,7 @@ fn dirty_fold_hud_surfaces_uncommitted_paths_preserves_across_keep0_fold_and_cle
     let edit_ok = ExoToolOutcome::Ok {
         channel: ExoChannel::Edit,
         rendered_wire_body: "edited".to_string(),
+        exit_code: None,
         tracked_tree_mutated: true,
         tracked_diff_nonempty_vs_base: true,
         verification_passed: false,
@@ -595,6 +600,7 @@ fn dirty_fold_hud_surfaces_uncommitted_paths_preserves_across_keep0_fold_and_cle
     let bash_ok = ExoToolOutcome::Ok {
         channel: ExoChannel::Bash,
         rendered_wire_body: "ok".to_string(),
+        exit_code: Some(0),
         tracked_tree_mutated: true,
         tracked_diff_nonempty_vs_base: true,
         verification_passed: true,
@@ -660,6 +666,7 @@ fn dirty_fold_hud_surfaces_uncommitted_paths_preserves_across_keep0_fold_and_cle
     let fold_ok = ExoToolOutcome::Ok {
         channel: ExoChannel::Fold,
         rendered_wire_body: "folded".to_string(),
+        exit_code: None,
         tracked_tree_mutated: false,
         tracked_diff_nonempty_vs_base: true,
         verification_passed: false,
@@ -682,6 +689,7 @@ fn dirty_fold_hud_surfaces_uncommitted_paths_preserves_across_keep0_fold_and_cle
     let commit_ok = ExoToolOutcome::Ok {
         channel: ExoChannel::Commit,
         rendered_wire_body: "committed".to_string(),
+        exit_code: None,
         tracked_tree_mutated: false,
         tracked_diff_nonempty_vs_base: true,
         verification_passed: true,
@@ -704,6 +712,7 @@ fn dirty_fold_hud_surfaces_uncommitted_paths_preserves_across_keep0_fold_and_cle
     let py_ok = ExoToolOutcome::Ok {
         channel: ExoChannel::Python,
         rendered_wire_body: "ok".to_string(),
+        exit_code: Some(0),
         tracked_tree_mutated: true,
         tracked_diff_nonempty_vs_base: true,
         verification_passed: true,
@@ -725,6 +734,7 @@ fn dirty_fold_hud_surfaces_uncommitted_paths_preserves_across_keep0_fold_and_cle
     let rewind_ok = ExoToolOutcome::Ok {
         channel: ExoChannel::Rewind,
         rendered_wire_body: "rewound".to_string(),
+        exit_code: None,
         tracked_tree_mutated: true,
         tracked_diff_nonempty_vs_base: true,
         verification_passed: true,
@@ -1133,6 +1143,7 @@ proptest! {
                     let out = ExoToolOutcome::Ok {
                         channel: ExoChannel::Edit,
                         rendered_wire_body: "ok".to_string(),
+                        exit_code: None,
                         tracked_tree_mutated: true,
                         tracked_diff_nonempty_vs_base: true,
                         verification_passed: false,
@@ -1160,6 +1171,7 @@ proptest! {
                     let out = ExoToolOutcome::Ok {
                         channel: ExoChannel::Bash,
                         rendered_wire_body: "ok".to_string(),
+                        exit_code: Some(0),
                         tracked_tree_mutated: true,
                         tracked_diff_nonempty_vs_base: true,
                         verification_passed: true,
@@ -1186,6 +1198,7 @@ proptest! {
                     let out = ExoToolOutcome::Ok {
                         channel: ExoChannel::Fold,
                         rendered_wire_body: "folded".to_string(),
+                        exit_code: None,
                         tracked_tree_mutated: false,
                         tracked_diff_nonempty_vs_base: !shadow_paths.is_empty(),
                         verification_passed: false,
@@ -1207,6 +1220,7 @@ proptest! {
                     let out = ExoToolOutcome::Ok {
                         channel: ExoChannel::Commit,
                         rendered_wire_body: "sealed".to_string(),
+                        exit_code: None,
                         tracked_tree_mutated: false,
                         tracked_diff_nonempty_vs_base: true,
                         verification_passed: true,
@@ -1230,6 +1244,7 @@ proptest! {
                     let out = ExoToolOutcome::Ok {
                         channel: ExoChannel::Rewind,
                         rendered_wire_body: "rewound".to_string(),
+                        exit_code: None,
                         tracked_tree_mutated: true,
                         tracked_diff_nonempty_vs_base: true,
                         verification_passed: true,
@@ -1249,6 +1264,7 @@ proptest! {
                     let out = ExoToolOutcome::Ok {
                         channel: ExoChannel::Bash,
                         rendered_wire_body: "clean".to_string(),
+                        exit_code: Some(0),
                         tracked_tree_mutated: true,
                         tracked_diff_nonempty_vs_base: false,
                         verification_passed: true,

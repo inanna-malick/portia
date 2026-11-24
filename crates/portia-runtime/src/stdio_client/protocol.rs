@@ -9,7 +9,8 @@ use crate::error::{Result, WorkerFatalError};
 use portia_compiler::wire_layer::{LayerMap, SiteMap};
 use portia_core::coords::{LoopSiteCoord, VisitStepIndex};
 use portia_core::exo::{
-    Collar4SpliceWireSpec, ExoSpliceReceipt, KvSlotId, ReplaySuffixSpan, SnapshotId,
+    Collar4SpliceWireSpec, ExoDeflatedSiblingsReply, ExoDeflatedSiblingsRequest, ExoSpliceReceipt,
+    KvSlotId, ReplaySuffixSpan, SnapshotId,
 };
 use portia_core::relay::protocol::{ExoIsaTurnOutput, ExoIsaTurnRequestSpec};
 use portia_core::relay::{BankResolutionPolicy, RelayPhase};
@@ -141,6 +142,11 @@ pub enum WorkerRequest {
     GenerateSpanBatch {
         specs: Vec<ExoIsaTurnRequestSpec>,
     },
+    /// Two-stage 1-RTT `Inkling` `Visit-41` (`17@2` `resid_post`) QR-deflated sibling turn fanout.
+    GenerateDeflatedSiblings {
+        #[serde(flatten)]
+        request: ExoDeflatedSiblingsRequest,
+    },
     /// Exact `TurnBoundarySnapshot` rollback + chunked suffix prefill (`ADR-08`).
     ReplayFromSnapshot {
         snapshot_id: SnapshotId,
@@ -201,6 +207,9 @@ impl WorkerRequest {
             | Self::DropKvSlot { .. }
             | Self::PageInactiveSlots { .. } => None,
             Self::GenerateSpan { spec } if spec.kv_slot.is_some() => None,
+            Self::GenerateDeflatedSiblings { request } if request.base_turn.kv_slot.is_some() => {
+                None
+            }
             Self::GenerateSpanBatch { specs }
                 if !specs.is_empty() && specs.iter().all(|s| s.kv_slot.is_some()) =>
             {
@@ -213,6 +222,7 @@ impl WorkerRequest {
             | Self::ConsumeToken { .. }
             | Self::GenerateSpan { .. }
             | Self::GenerateSpanBatch { .. }
+            | Self::GenerateDeflatedSiblings { .. }
             | Self::ReplayFromSnapshot { .. }
             | Self::SpliceKvSlot { .. }
             | Self::CaptureVisit48Sidecar { .. } => {
@@ -337,6 +347,10 @@ pub enum WorkerResponse {
     GeneratedSpanBatch {
         outputs: Vec<ExoIsaTurnOutput>,
     },
+    GeneratedDeflatedSiblings {
+        #[serde(flatten)]
+        reply: ExoDeflatedSiblingsReply,
+    },
     ReplayedFromSnapshot {
         snapshot_id: SnapshotId,
         prefix_unchanged_tokens: usize,
@@ -411,6 +425,9 @@ pub struct ConsumeTokenOutcome {
 
 /// Outcome of `WorkerRequest::GenerateSpan` (`ExoIsaTurnOutput`).
 pub type GeneratedSpanOutcome = ExoIsaTurnOutput;
+
+/// Outcome of `WorkerRequest::GenerateDeflatedSiblings` (`ExoDeflatedSiblingsReply`).
+pub type GeneratedDeflatedSiblingsOutcome = ExoDeflatedSiblingsReply;
 
 /// Outcome of `WorkerRequest::ReplayFromSnapshot` (`ADR-08`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -574,6 +591,18 @@ pub trait WorkerTransport {
             .into_iter()
             .map(|spec| self.generate_span(spec, capture))
             .collect()
+    }
+    /// Execute a two-stage 1-RTT `Inkling` `GenerateDeflatedSiblings` RPC (`Visit-41` `17@2`
+    /// `resid_post[0..stem_tokens]` QR deflation + full Option C completion).
+    fn generate_deflated_siblings(
+        &mut self,
+        request: ExoDeflatedSiblingsRequest,
+    ) -> Result<ExoDeflatedSiblingsReply> {
+        request.validate()?;
+        Err(WorkerFatalError::UnknownOp {
+            op: "generate_deflated_siblings".to_string(),
+        }
+        .into())
     }
     /// Roll back to `snapshot_id` and chunk-prefill `suffix_spans` (`ADR-08`).
     fn replay_from_snapshot(

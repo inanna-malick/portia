@@ -2900,7 +2900,18 @@ fn inkling_tml_raw_skeleton_extraction_unpadded_f8_vocab_and_simulation() {
 
     let skel_path = tmp.path().join("tml_raw_skeleton.safetensors");
     let receipt = extract_inkling_skeleton(&ckpt_dir, &skel_path).unwrap();
-    assert_eq!(receipt.vocab_metadata.source_key_layout, "tml_raw");
+    assert_eq!(
+        receipt.vocab_metadata.source_key_layout,
+        portia_compiler::inkling::SkeletonKeyLayout::TmlRaw
+    );
+    assert_eq!(
+        serde_json::to_string(&receipt.vocab_metadata.source_key_layout).unwrap(),
+        "\"tml_raw\""
+    );
+    assert_eq!(
+        serde_json::from_str::<portia_compiler::inkling::SkeletonKeyLayout>("\"hf\"").unwrap(),
+        portia_compiler::inkling::SkeletonKeyLayout::Hf
+    );
     assert_eq!(receipt.vocab_metadata.lm_head_dtype, "F8_E4M3");
     assert_eq!(receipt.vocab_metadata.lm_head_shape, vec![unpadded_vocab, d]);
     assert_eq!(receipt.num_router_layers, 24);

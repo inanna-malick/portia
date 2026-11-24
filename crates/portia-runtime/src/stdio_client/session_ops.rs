@@ -96,6 +96,7 @@ impl StdioQwenWorkerClient {
                 | WorkerResponse::ConsumedToken { .. }
                 | WorkerResponse::GeneratedSpan { .. }
                 | WorkerResponse::GeneratedSpanBatch { .. }
+                | WorkerResponse::GeneratedDeflatedSiblings { .. }
                 | WorkerResponse::ReplayedFromSnapshot { .. }
                 | WorkerResponse::KvSlotSpliced { .. }
                 | WorkerResponse::CapturedVisit48Sidecar { .. }

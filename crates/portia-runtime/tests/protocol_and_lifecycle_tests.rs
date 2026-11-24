@@ -921,3 +921,318 @@ fn stdio_spawn_shell_process_group_reaps_spawned_grandchild_on_drop() {
         "process_group(0) + killpg(SIGKILL) must reap grandchild pid {gc_pid} on Drop"
     );
 }
+
+#[test]
+fn generate_deflated_siblings_wire_contract_slot_binding_remote_hydration_and_transports() {
+    use portia_core::exo::{
+        ExoChannel, ExoDeflatedSiblingsReply, ExoDeflatedSiblingsRequest, ExoIsaBranchSpec,
+        KvSlotId, Visit41DeflationWireSpec, DEFAULT_DEFLATED_SIBLING_STEM_TOKENS,
+        TOK_CONTENT_THINKING, TOK_END_MESSAGE, TOK_MESSAGE_MODEL, TOK_MODEL_END_SAMPLING,
+    };
+    use portia_core::relay::protocol::{ExoIsaTurnOutput, ExoIsaTurnRequestSpec};
+    use portia_core::relay::PenSpanRecord;
+    use portia_core::GrammarCartridgeSpec;
+    use portia_runtime::{ConfiguredWorkerClient, HttpInklingWorkerClient};
+    use std::collections::BTreeMap;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // 1. Exact JSON wire contract (`"op": "generate_deflated_siblings"`, outer `"kv_slot"` iff
+    //    `request.base_turn.kv_slot.is_none()`, and `"status": "generated_deflated_siblings"`):
+    let make_valid_spans = |ch: ExoChannel, payload_txt: &str, payload_tok: u32| -> Vec<PenSpanRecord> {
+        vec![
+            PenSpanRecord {
+                step_index: 0,
+                phase: RelayPhase::TurnOpenPrefill,
+                pen: PenOwner::HarnessPen,
+                producer_bank: None,
+                consumer_bank: CartridgeBank::Base,
+                text: "<|message_model|><|content_thinking|>".to_string(),
+                token_ids: vec![TOK_MESSAGE_MODEL, TOK_CONTENT_THINKING],
+            },
+            PenSpanRecord {
+                step_index: 1,
+                phase: RelayPhase::ThinkingBody,
+                pen: PenOwner::PayloadPen,
+                producer_bank: Some(CartridgeBank::Base),
+                consumer_bank: CartridgeBank::Base,
+                text: "stem".to_string(),
+                token_ids: vec![101, 102],
+            },
+            PenSpanRecord {
+                step_index: 2,
+                phase: RelayPhase::PostThinkingPrefill,
+                pen: PenOwner::HarnessPen,
+                producer_bank: None,
+                consumer_bank: CartridgeBank::OrientTrunk,
+                text: "<|end_message|><|message_model|>".to_string(),
+                token_ids: vec![TOK_END_MESSAGE, TOK_MESSAGE_MODEL],
+            },
+            PenSpanRecord {
+                step_index: 3,
+                phase: RelayPhase::ModeLabel,
+                pen: PenOwner::RouterPen,
+                producer_bank: Some(CartridgeBank::OrientTrunk),
+                consumer_bank: CartridgeBank::ExoPayload(ch),
+                text: ch.token_str().to_string(),
+                token_ids: vec![ch.token_id()],
+            },
+            PenSpanRecord {
+                step_index: 4,
+                phase: RelayPhase::PayloadBody,
+                pen: PenOwner::PayloadPen,
+                producer_bank: Some(CartridgeBank::ExoPayload(ch)),
+                consumer_bank: CartridgeBank::Base,
+                text: format!("{payload_txt}<|end_message|>"),
+                token_ids: vec![payload_tok, TOK_END_MESSAGE],
+            },
+            PenSpanRecord {
+                step_index: 5,
+                phase: RelayPhase::TurnComplete,
+                pen: PenOwner::HarnessPen,
+                producer_bank: None,
+                consumer_bank: CartridgeBank::Base,
+                text: "<|content_model_end_sampling|>".to_string(),
+                token_ids: vec![TOK_MODEL_END_SAMPLING],
+            },
+        ]
+    };
+
+    let base_turn = ExoIsaTurnRequestSpec {
+        role_stance_bank: CartridgeBank::Base,
+        orient_bank: CartridgeBank::OrientTrunk,
+        branches: vec![ExoIsaBranchSpec {
+            channel: ExoChannel::Rg,
+            plan_gear_shift: None,
+            payload_bank: CartridgeBank::ExoPayload(ExoChannel::Rg),
+            payload_grammar: GrammarCartridgeSpec::Unconstrained,
+            max_payload_tokens: 64,
+            prefill_hud_text: None,
+        }],
+        ..ExoIsaTurnRequestSpec::default()
+    };
+
+    let basis_in_path = tmp.path().join("prior_v41.safetensors");
+    let raw_f32: Vec<u8> = [1.0_f32, 0.0, 0.0, 1.0]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    let hdr = br#"{"basis":{"dtype":"F32","shape":[2,2],"data_offsets":[0,16]}}"#;
+    let mut st_bytes = Vec::with_capacity(8 + hdr.len() + raw_f32.len());
+    st_bytes.extend_from_slice(&(hdr.len() as u64).to_le_bytes());
+    st_bytes.extend_from_slice(hdr);
+    st_bytes.extend_from_slice(&raw_f32);
+    std::fs::write(&basis_in_path, st_bytes).expect("write prior_v41.safetensors");
+
+    let req_spec = ExoDeflatedSiblingsRequest {
+        base_turn: ExoIsaTurnRequestSpec {
+            visit41_deflator: Some(Visit41DeflationWireSpec {
+                gamma: 1.0,
+                prior_whitened_vectors: Vec::new(),
+                safetensors_path: Some(basis_in_path.clone()),
+                spec_sha16: Some("0123456789abcdef".to_string()),
+                ..Visit41DeflationWireSpec::default()
+            }),
+            ..base_turn.clone()
+        },
+        k_siblings: 2,
+        stem_tokens: DEFAULT_DEFLATED_SIBLING_STEM_TOKENS,
+        gamma: 1.0,
+        whitener_spec: Some(Visit41DeflationWireSpec {
+            gamma: 1.0,
+            prior_whitened_vectors: Vec::new(),
+            safetensors_path: Some(basis_in_path.clone()),
+            spec_sha16: Some("0123456789abcdef".to_string()),
+            ..Visit41DeflationWireSpec::default()
+        }),
+        basis_safetensors_out: Some(tmp.path().join("host_local_out.safetensors")),
+        seed_base: Some(777),
+    };
+
+    let wire_outer_slot = WorkerRequest::GenerateDeflatedSiblings {
+        request: req_spec.clone(),
+    }
+    .to_wire_json_with_slot(Some("job3_root"))
+    .expect("serialize with outer slot");
+    let wire_val: serde_json::Value = serde_json::from_str(&wire_outer_slot).expect("json");
+    assert_eq!(wire_val["op"], "generate_deflated_siblings");
+    assert_eq!(wire_val["kv_slot"], "job3_root");
+    assert_eq!(wire_val["k_siblings"], 2);
+    assert_eq!(wire_val["stem_tokens"], 32);
+
+    let mut inner_slotted = req_spec.clone();
+    inner_slotted.base_turn.kv_slot = Some(KvSlotId::new("explicit_inner"));
+    let wire_inner_only = WorkerRequest::GenerateDeflatedSiblings {
+        request: inner_slotted,
+    }
+    .to_wire_json_with_slot(Some("job3_root"))
+    .expect("serialize with inner slot");
+    let inner_val: serde_json::Value = serde_json::from_str(&wire_inner_only).expect("json");
+    assert!(
+        inner_val.get("kv_slot").is_none(),
+        "outer kv_slot must be omitted when base_turn.kv_slot is already populated: {inner_val}"
+    );
+    assert_eq!(inner_val["base_turn"]["kv_slot"], "explicit_inner");
+
+    let valid_reply = ExoDeflatedSiblingsReply {
+        siblings: vec![
+            ExoIsaTurnOutput {
+                channel: ExoChannel::Rg,
+                orient_thinking_md: "stem".to_string(),
+                plan_section_md: None,
+                raw_payload: r#"{"pat":"a"}"#.to_string(),
+                injected_hud: None,
+                thinking_truncated: false,
+                spans: make_valid_spans(ExoChannel::Rg, r#"{"pat":"a"}"#, 201),
+                seq_len_after: 40,
+                captured_sites: BTreeMap::new(),
+                l23_clause_attn_mass: Vec::new(),
+                v41_whitened_max_lag4_cos: Some(0.12),
+                visit41_anchor_id: Some(0),
+            },
+            ExoIsaTurnOutput {
+                channel: ExoChannel::Rg,
+                orient_thinking_md: "stem".to_string(),
+                plan_section_md: None,
+                raw_payload: r#"{"pat":"b"}"#.to_string(),
+                injected_hud: None,
+                thinking_truncated: false,
+                spans: make_valid_spans(ExoChannel::Rg, r#"{"pat":"b"}"#, 202),
+                seq_len_after: 40,
+                captured_sites: BTreeMap::new(),
+                l23_clause_attn_mass: Vec::new(),
+                v41_whitened_max_lag4_cos: Some(0.05),
+                visit41_anchor_id: Some(1),
+            },
+        ],
+        stem_token_counts: vec![16, 16],
+        basis_rank: 2,
+        shared_prefix_seq_len: 32,
+        max_pairwise_whitened_abs_cos: 0.05,
+        basis_safetensors_path: None,
+    };
+    let resp_json = serde_json::to_string(&WorkerResponse::GeneratedDeflatedSiblings {
+        reply: valid_reply.clone(),
+    })
+    .expect("serialize response");
+    let resp_val: serde_json::Value = serde_json::from_str(&resp_json).expect("resp json");
+    assert_eq!(resp_val["status"], "generated_deflated_siblings");
+    let resp_rt: WorkerResponse = serde_json::from_str(&resp_json).expect("deserialize response");
+    assert_eq!(
+        resp_rt,
+        WorkerResponse::GeneratedDeflatedSiblings {
+            reply: valid_reply.clone()
+        }
+    );
+
+    // 2. End-to-end `StdioQwenWorkerClient` (`spawn_shell` -> `is_remote == true`) + `SharedStdioWorkerHandle`
+    //    verifying remote `.safetensors` inline-vector hydration, clearing `basis_safetensors_out`,
+    //    and `request.validate()` / `reply.validate_against()` guards:
+    let mock_py = tmp.path().join("mock_deflated_worker.py");
+    let reply_payload_str = resp_json.clone();
+    std::fs::write(
+        &mock_py,
+        format!(
+            concat!(
+                "import json, sys\n",
+                "CANNED = json.loads({:?})\n",
+                "for raw in sys.stdin:\n",
+                "    msg = json.loads(raw)\n",
+                "    assert msg['op'] == 'generate_deflated_siblings', msg\n",
+                "    assert 'basis_safetensors_out' not in msg, f'remote request leaked local path: {{msg}}'\n",
+                "    ws = msg.get('whitener_spec') or {{}}\n",
+                "    assert ws.get('prior_whitened_vectors') == [[1.0, 0.0], [0.0, 1.0]], ws\n",
+                "    assert 'safetensors_path' not in ws, ws\n",
+                "    vd = (msg.get('base_turn') or {{}}).get('visit41_deflator') or {{}}\n",
+                "    assert vd.get('prior_whitened_vectors') == [[1.0, 0.0], [0.0, 1.0]], vd\n",
+                "    assert 'safetensors_path' not in vd, vd\n",
+                "    out = dict(CANNED)\n",
+                "    if msg.get('seed_base') == 999:\n",
+                "        out['basis_rank'] = 99\n",
+                "    print(json.dumps(out), flush=True)\n"
+            ),
+            reply_payload_str
+        ),
+    )
+    .expect("write mock_deflated_worker.py");
+
+    let stdio_client =
+        StdioQwenWorkerClient::spawn_shell(&format!("python3 -u {:?}", mock_py)).expect("spawn");
+    assert!(stdio_client.is_remote());
+    let shared = Arc::new(Mutex::new(stdio_client));
+    let mut shared_handle = ConfiguredWorkerClient::SharedStdio(SharedStdioWorkerHandle::new(
+        Arc::clone(&shared),
+        "slot_sib",
+    ));
+
+    let got_reply = shared_handle
+        .generate_deflated_siblings(req_spec.clone())
+        .expect("SharedStdio generate_deflated_siblings with remote hydration");
+    assert_eq!(got_reply, valid_reply);
+
+    // Invalid `k_siblings = 0` rejected client-side BEFORE send:
+    let mut bad_req = req_spec.clone();
+    bad_req.k_siblings = 0;
+    assert!(shared_handle.generate_deflated_siblings(bad_req).is_err());
+
+    // Invalid `reply.basis_rank = 99 > k_siblings` rejected fail-closed on receipt:
+    let mut trigger_bad_reply = req_spec.clone();
+    trigger_bad_reply.seed_base = Some(999);
+    assert!(shared_handle
+        .generate_deflated_siblings(trigger_bad_reply)
+        .is_err());
+
+    // 3. `HttpInklingWorkerClient` over `ConfiguredWorkerClient::Http`:
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let reply_http_str = resp_json;
+    let http_srv = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut reader = BufReader::new(&stream);
+            let mut req_line = String::new();
+            let _ = reader.read_line(&mut req_line);
+            let mut content_len = 0usize;
+            loop {
+                let mut hdr = String::new();
+                if reader.read_line(&mut hdr).unwrap_or(0) == 0 || hdr == "\r\n" || hdr == "\n" {
+                    break;
+                }
+                if let Some((k, v)) = hdr.split_once(':') {
+                    if k.trim().eq_ignore_ascii_case("content-length") {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+            }
+            let mut body = vec![0u8; content_len];
+            let _ = reader.read_exact(&mut body);
+            let msg: serde_json::Value = serde_json::from_slice(&body).expect("req json");
+            assert_eq!(msg["op"], "generate_deflated_siblings");
+            assert_eq!(msg["kv_slot"], "http_slot_0");
+            let hdr_resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                reply_http_str.len(),
+                reply_http_str
+            );
+            let _ = stream.write_all(hdr_resp.as_bytes());
+        }
+    });
+
+    let http_base = HttpInklingWorkerClient::new_unhandshaken(
+        &format!("http://{addr}/rpc"),
+        MountedCartridgeState::UnpatchedBaseTrunk,
+        BTreeMap::new(),
+        portia_runtime::RuntimeProvenance::default(),
+    )
+    .expect("http client");
+    let mut http_forked = ConfiguredWorkerClient::Http(http_base.fork_kv_slot("http_slot_0"));
+    let mut local_http_req = req_spec;
+    local_http_req.whitener_spec = None;
+    local_http_req.base_turn.visit41_deflator = None;
+    let http_reply = http_forked
+        .generate_deflated_siblings(local_http_req)
+        .expect("HTTP generate_deflated_siblings");
+    assert_eq!(http_reply.siblings.len(), 2);
+    let _ = http_srv.join();
+}

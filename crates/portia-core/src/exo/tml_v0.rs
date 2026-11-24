@@ -16,6 +16,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::path::PathBuf;
 
+pub const INKLING_2_MINI_HIDDEN_SIZE: usize = 2_304;
 pub const INKLING_VOCAB_SIZE: usize = 201_024;
 pub const INKLING_UNPADDED_VOCAB_SIZE: usize = 200_058;
 pub const INKLING_NATURAL_VOCAB_LIMIT: u32 = 199_998;

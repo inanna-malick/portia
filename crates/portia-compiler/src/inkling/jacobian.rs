@@ -546,18 +546,34 @@ pub fn project_orthogonal_two_pass(
                 .filter(|&k| s_diag[k] > cutoff)
                 .collect();
             for _pass in 0..2 {
-                let mut coeffs = vec![0.0_f64; kept.len()];
-                for (bi, &col_k) in kept.iter().enumerate() {
-                    let mut dot = 0.0_f64;
-                    for j in 0..d {
-                        dot += v_mat[(j, col_k)] * v[j];
-                    }
-                    coeffs[bi] = dot;
-                }
-                for (bi, &col_k) in kept.iter().enumerate() {
-                    let c_val = coeffs[bi];
-                    for j in 0..d {
-                        v[j] -= c_val * v_mat[(j, col_k)];
+                let coeffs: Vec<f64> = kept
+                    .iter()
+                    .map(|&col_k| {
+                        let col = v_mat.col(col_k);
+                        match col.try_as_col_major() {
+                            Some(contig) => contig
+                                .as_slice()
+                                .iter()
+                                .zip(&v)
+                                .map(|(&q_j, &v_j)| q_j * v_j)
+                                .sum(),
+                            None => col.iter().zip(&v).map(|(&q_j, &v_j)| q_j * v_j).sum(),
+                        }
+                    })
+                    .collect();
+                for (&col_k, &c_val) in kept.iter().zip(&coeffs) {
+                    let col = v_mat.col(col_k);
+                    match col.try_as_col_major() {
+                        Some(contig) => {
+                            for (v_j, &q_j) in v.iter_mut().zip(contig.as_slice()) {
+                                *v_j -= c_val * q_j;
+                            }
+                        }
+                        None => {
+                            for (v_j, &q_j) in v.iter_mut().zip(col.iter()) {
+                                *v_j -= c_val * q_j;
+                            }
+                        }
                     }
                 }
             }
@@ -617,15 +633,12 @@ pub fn coda_h_final_cotangent(
     };
     let s_pos = sech_sq(raw_logit_pos);
     let inv_k = 1.0 / (unembed_negs.nrows() as f64);
-    let mut u_contrast = vec![0.0_f64; d];
-    for j in 0..d {
-        u_contrast[j] = s_pos * unembed_pos[j];
-    }
+    let mut u_contrast: Vec<f64> = unembed_pos.iter().map(|&u_j| s_pos * u_j).collect();
     for (k, &z_neg) in raw_logits_neg.iter().enumerate() {
         let w_k = sech_sq(z_neg) * inv_k;
         let row = unembed_negs.row(k);
-        for j in 0..d {
-            u_contrast[j] -= w_k * row[j];
+        for (uc_j, &r_j) in u_contrast.iter_mut().zip(row) {
+            *uc_j -= w_k * r_j;
         }
     }
     let nw_u: Vec<f64> = norm_weight

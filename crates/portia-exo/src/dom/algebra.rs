@@ -4,17 +4,13 @@
 use super::markdown_ast::{BracketKey, MarkdownDoc, ThinkingLensOp};
 use super::snapshot_cursor::{coalesce_replay_spans, linearize_dom_tree};
 use super::{
-    ContextNode, ContextTree, FoldExpr, FoldProgram, FoldStmt, RetainedContextSpec, TurnRecordNode,
-    TurnSelector,
+    ContextNode, ContextTree, FoldExpr, FoldProgram, FoldStmt, RetainedContextSpec, TurnSelector,
 };
 use crate::error::ModelVisibleToolError;
 use crate::types::{FileSpanExcerpt, LineSpanSpec, TurnId};
 use portia_core::exo::{ExoRoleEnvelope, FramedWireTokens, PlainBpeTokens, ReplaySuffixSpan};
 use portia_core::hylo::{CollapsibleExt, RoseFrame, RoseTree};
 use serde::{Deserialize, Serialize};
-
-const THINKING_OPEN_TAG: &str = "<|content_thinking|>";
-const END_MSG_TAG: &str = "<|end_message|>";
 
 /// Linearized token tape produced by collapsing a [`ContextTree`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,29 +89,6 @@ fn lower_retention_spec(steps: &[FoldExpr]) -> RetainedContextSpec {
     spec
 }
 
-fn extract_thinking_and_payload_from_wire(
-    rec: &TurnRecordNode,
-) -> Option<(String, String)> {
-    let wire = &rec.action_wire_text;
-    let think_start = wire.find(THINKING_OPEN_TAG)?;
-    let after_open = &wire[think_start + THINKING_OPEN_TAG.len()..];
-    let think_end_rel = after_open.find(END_MSG_TAG)?;
-    let thinking_md = after_open[..think_end_rel].to_string();
-    let remainder = &after_open[think_end_rel + END_MSG_TAG.len()..];
-
-    let ch_tag = rec.call.channel().token_str();
-    let payload = if let Some(ch_pos) = remainder.find(ch_tag) {
-        let after_ch = &remainder[ch_pos + ch_tag.len()..];
-        match after_ch.find(END_MSG_TAG) {
-            Some(end_pos) => after_ch[..end_pos].to_string(),
-            None => after_ch.to_string(),
-        }
-    } else {
-        remainder.to_string()
-    };
-    Some((thinking_md, payload))
-}
-
 fn apply_turn_thinking_lens(
     working: &mut [ContextNode],
     target_turn: TurnId,
@@ -136,7 +109,7 @@ fn apply_turn_thinking_lens(
         });
     };
 
-    let Some((raw_thinking, raw_payload)) = extract_thinking_and_payload_from_wire(rec) else {
+    let Some(raw_thinking) = rec.retained_thinking_md.as_deref() else {
         return Err(ModelVisibleToolError::InvalidFoldScript {
             detail: format!(
                 "turn `{target_turn}` has no retained `<|content_thinking|>` block to edit"
@@ -144,7 +117,7 @@ fn apply_turn_thinking_lens(
         });
     };
 
-    let doc = MarkdownDoc::parse(&raw_thinking);
+    let doc = MarkdownDoc::parse(raw_thinking);
     let updated_doc = match lens {
         ThinkingLensOp::ReplaceSection {
             slug,
@@ -182,12 +155,12 @@ fn apply_turn_thinking_lens(
     };
 
     let rendered_cot = crate::types::normalize_exo_wire_body(&updated_doc.render());
-    let safe_payload = crate::types::normalize_exo_wire_body(&raw_payload);
+    let safe_payload = crate::types::normalize_exo_wire_body(&rec.raw_payload);
     let payload_bpe = encode_plain(&safe_payload)?;
     let ch = rec.call.channel();
 
     if rendered_cot.trim().is_empty() {
-        rec.thinking_stripped = true;
+        rec.retained_thinking_md = None;
         rec.action_wire_text = format!(
             "<|message_model|>{}{safe_payload}<|end_message|><|content_model_end_sampling|>",
             ch.token_str()
@@ -195,8 +168,8 @@ fn apply_turn_thinking_lens(
         rec.action_tokens =
             FramedWireTokens::frame_exo_channel_invoke(true, ch, &payload_bpe).seal_end_sampling();
     } else {
-        rec.thinking_stripped = false;
         let cot_bpe = encode_plain(&rendered_cot)?;
+        rec.retained_thinking_md = Some(rendered_cot.clone());
         rec.action_wire_text = format!(
             "<|message_model|><|content_thinking|>{rendered_cot}<|end_message|><|message_model|>{}{safe_payload}<|end_message|><|content_model_end_sampling|>",
             ch.token_str()
@@ -332,15 +305,14 @@ pub fn evaluate_fold_program(
                             detail: format!("unknown live turn `{turn}` in `del` thinking slice"),
                         });
                     };
-                    let Some((raw_thinking, _)) = extract_thinking_and_payload_from_wire(rec)
-                    else {
+                    let Some(raw_thinking) = rec.retained_thinking_md.as_deref() else {
                         return Err(ModelVisibleToolError::InvalidFoldScript {
                             detail: format!(
                                 "turn `{turn}` has no retained `<|content_thinking|>` block"
                             ),
                         });
                     };
-                    let doc = MarkdownDoc::parse(&raw_thinking);
+                    let doc = MarkdownDoc::parse(raw_thinking);
                     let (start, end) =
                         super::markdown_ast::resolve_py_slice(doc.sections.len(), *lo, *hi);
                     let mut kept_slugs = Vec::new();

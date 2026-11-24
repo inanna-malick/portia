@@ -4,6 +4,7 @@
 
 use super::TmlReasoningEffort;
 use crate::coords::VisitStepIndex;
+use crate::{CoreProtocolError, ExoRoleStance};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -78,13 +79,67 @@ impl ParquetSafetensorsBundlePaths {
     }
 }
 
+#[derive(Deserialize)]
+struct RawNamedTokenSpan {
+    span_kind: String,
+    start_token: usize,
+    end_token: usize,
+}
+
 /// Named `[start_token, end_token)` BPE token span (`goal_clause_0`, `self_prev_edits`,
 /// `live_traceback`, etc.) pre-summed into `attn_spans.parquet` at Global hubs (`L5, L11, L17, L23`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawNamedTokenSpan")]
 pub struct NamedTokenSpan {
     pub span_kind: String,
     pub start_token: usize,
     pub end_token: usize,
+}
+
+impl NamedTokenSpan {
+    /// Construct a validated `[start_token, end_token)` span enforcing `start_token <= end_token`.
+    pub fn try_new(
+        span_kind: impl Into<String>,
+        start_token: usize,
+        end_token: usize,
+    ) -> Result<Self, CoreProtocolError> {
+        let span = Self {
+            span_kind: span_kind.into(),
+            start_token,
+            end_token,
+        };
+        span.validate()?;
+        Ok(span)
+    }
+
+    /// Validate that `start_token <= end_token`.
+    pub fn validate(&self) -> Result<(), CoreProtocolError> {
+        if self.start_token > self.end_token {
+            return Err(CoreProtocolError::BoundaryViolation(format!(
+                "NamedTokenSpan {:?} has start_token ({}) > end_token ({})",
+                self.span_kind, self.start_token, self.end_token
+            )));
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.end_token.saturating_sub(self.start_token)
+    }
+
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.start_token >= self.end_token
+    }
+}
+
+impl TryFrom<RawNamedTokenSpan> for NamedTokenSpan {
+    type Error = CoreProtocolError;
+
+    fn try_from(raw: RawNamedTokenSpan) -> Result<Self, Self::Error> {
+        Self::try_new(raw.span_kind, raw.start_token, raw.end_token)
+    }
 }
 
 /// Single prompt/trajectory harvest item inside [`CaptureSpecManifest`] (`Ticket 1: CaptureSpec`).
@@ -112,7 +167,7 @@ pub struct CaptureSpecItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actor_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub role_stance: Option<String>,
+    pub role_stance: Option<ExoRoleStance>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_seq: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

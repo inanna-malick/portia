@@ -5,16 +5,18 @@
 use super::mount_state::{MountedCartridgeState, RuntimeProvenance};
 use super::protocol::{
     CaptureRequest, CapturedLayerState, ClonedKvSlotOutcome, ConsumeTokenOutcome,
-    GeneratedSpanOutcome, InactiveSlotsPagedOutcome, PrefillOutcome, ReplayedSnapshotOutcome,
-    SampledTokenOutcome, SplicedKvSlotOutcome, Visit48SidecarOutcome, WorkerRequest,
-    WorkerResponse, WorkerTransport,
+    GeneratedDeflatedSiblingsOutcome, GeneratedSpanOutcome, InactiveSlotsPagedOutcome,
+    PrefillOutcome, ReplayedSnapshotOutcome, SampledTokenOutcome, SplicedKvSlotOutcome,
+    Visit48SidecarOutcome, WorkerRequest, WorkerResponse, WorkerTransport,
 };
 use super::StdioQwenWorkerClient;
 use crate::error::{Result, WorkerFatalError, WorkerLaunchError};
 use portia_compiler::wire::WireSiteCartridgeManifestJson;
 use portia_compiler::wire_layer::LayerMap;
 use portia_core::coords::VisitStepIndex;
-use portia_core::exo::{Collar4SpliceWireSpec, KvSlotId, ReplaySuffixSpan, SnapshotId};
+use portia_core::exo::{
+    Collar4SpliceWireSpec, ExoDeflatedSiblingsRequest, KvSlotId, ReplaySuffixSpan, SnapshotId,
+};
 use portia_core::relay::protocol::ExoIsaTurnRequestSpec;
 use portia_core::relay::{BankResolutionPolicy, RelayPhase};
 use portia_core::{
@@ -61,6 +63,7 @@ pub(super) fn effective_timeout_for_request(
     match req {
         WorkerRequest::GenerateSpan { .. }
         | WorkerRequest::GenerateSpanBatch { .. }
+        | WorkerRequest::GenerateDeflatedSiblings { .. }
         | WorkerRequest::CaptureVisit48Sidecar { .. } => {
             base_timeout.max(Duration::from_secs(DEFAULT_INKLING_SPAN_RPC_TIMEOUT_SECS))
         }
@@ -76,6 +79,43 @@ pub(super) fn effective_timeout_for_request(
         | WorkerRequest::DropKvSlot { .. }
         | WorkerRequest::PageInactiveSlots { .. } => base_timeout,
     }
+}
+
+pub(super) fn prepare_remote_safe_turn_spec(
+    spec: &mut ExoIsaTurnRequestSpec,
+    is_remote: bool,
+) -> Result<()> {
+    if !is_remote {
+        return Ok(());
+    }
+    if let Some(ref mut def) = spec.visit41_deflator {
+        portia_compiler::inkling::hydrate_visit41_wire_spec_inline(def).map_err(|e| {
+            WorkerFatalError::ProtocolMismatch(format!(
+                "remote Visit-41 deflation .safetensors hydration failed: {e}"
+            ))
+        })?;
+    }
+    spec.states_safetensors_out = None;
+    Ok(())
+}
+
+pub(super) fn prepare_remote_safe_deflated_siblings_request(
+    req: &mut ExoDeflatedSiblingsRequest,
+    is_remote: bool,
+) -> Result<()> {
+    if !is_remote {
+        return Ok(());
+    }
+    if let Some(ref mut ws) = req.whitener_spec {
+        portia_compiler::inkling::hydrate_visit41_wire_spec_inline(ws).map_err(|e| {
+            WorkerFatalError::ProtocolMismatch(format!(
+                "remote whitener_spec .safetensors hydration failed: {e}"
+            ))
+        })?;
+    }
+    prepare_remote_safe_turn_spec(&mut req.base_turn, true)?;
+    req.basis_safetensors_out = None;
+    Ok(())
 }
 
 pub(super) fn apply_runtime_ld_library_path(cmd: &mut Command) {
@@ -722,12 +762,13 @@ impl WorkerTransport for SharedStdioWorkerHandle {
             spec.capture_sites = eff.sites.clone();
             spec.capture_residual = eff.values.includes_residual();
         }
-        let req = WorkerRequest::GenerateSpan { spec };
         let resp = {
             let mut guard = self
                 .inner
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            prepare_remote_safe_turn_spec(&mut spec, guard.is_remote())?;
+            let req = WorkerRequest::GenerateSpan { spec };
             guard.query_stdio_worker_on_slot(Some(&self.kv_slot), &req)?
         };
         match resp {
@@ -762,18 +803,54 @@ impl WorkerTransport for SharedStdioWorkerHandle {
                 }
             }
         }
-        let req = WorkerRequest::GenerateSpanBatch { specs };
         let resp = {
             let mut guard = self
                 .inner
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let is_remote = guard.is_remote();
+            for spec in &mut specs {
+                prepare_remote_safe_turn_spec(spec, is_remote)?;
+            }
+            let req = WorkerRequest::GenerateSpanBatch { specs };
             guard.query_stdio_worker_on_slot(Some(&self.kv_slot), &req)?
         };
         match resp {
             WorkerResponse::GeneratedSpanBatch { outputs } => Ok(outputs),
             other => Err(WorkerFatalError::ProtocolMismatch(format!(
                 "expected GeneratedSpanBatch response, got {other:?}"
+            ))
+            .into()),
+        }
+    }
+
+    fn generate_deflated_siblings(
+        &mut self,
+        mut request: ExoDeflatedSiblingsRequest,
+    ) -> Result<GeneratedDeflatedSiblingsOutcome> {
+        request.validate()?;
+        if request.base_turn.capture_sites.is_empty() && !self.default_capture.sites.is_empty() {
+            request.base_turn.capture_sites = self.default_capture.sites.clone();
+            request.base_turn.capture_residual = self.default_capture.values.includes_residual();
+        }
+        let resp = {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            prepare_remote_safe_deflated_siblings_request(&mut request, guard.is_remote())?;
+            let req = WorkerRequest::GenerateDeflatedSiblings {
+                request: request.clone(),
+            };
+            guard.query_stdio_worker_on_slot(Some(&self.kv_slot), &req)?
+        };
+        match resp {
+            WorkerResponse::GeneratedDeflatedSiblings { reply } => {
+                reply.validate_against(&request)?;
+                Ok(reply)
+            }
+            other => Err(WorkerFatalError::ProtocolMismatch(format!(
+                "expected GeneratedDeflatedSiblings response, got {other:?}"
             ))
             .into()),
         }

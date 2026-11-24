@@ -771,6 +771,7 @@ fn visit41_whitening_zeros_empirical_outliers_clips_carrier_spikes_and_verifies_
     let read_ok = ExoToolOutcome::Ok {
         channel: ExoChannel::Read,
         rendered_wire_body: "1: x".to_string(),
+        exit_code: None,
         tracked_tree_mutated: false,
         tracked_diff_nonempty_vs_base: true,
         verification_passed: false,
@@ -787,7 +788,8 @@ fn visit41_whitening_zeros_empirical_outliers_clips_carrier_spikes_and_verifies_
     });
     let bash_empty_diff = ExoToolOutcome::Ok {
         channel: ExoChannel::Bash,
-        rendered_wire_body: "exit_code=Some(0)\n1 passed".to_string(),
+        rendered_wire_body: "1 passed".to_string(),
+        exit_code: Some(0),
         tracked_tree_mutated: false,
         tracked_diff_nonempty_vs_base: false,
         verification_passed: true,
@@ -804,7 +806,8 @@ fn visit41_whitening_zeros_empirical_outliers_clips_carrier_spikes_and_verifies_
 
     let bash_verified = ExoToolOutcome::Ok {
         channel: ExoChannel::Bash,
-        rendered_wire_body: "exit_code=Some(0)\n1 passed".to_string(),
+        rendered_wire_body: "1 passed".to_string(),
+        exit_code: Some(0),
         tracked_tree_mutated: false,
         tracked_diff_nonempty_vs_base: true,
         verification_passed: true,
@@ -823,6 +826,7 @@ fn visit41_whitening_zeros_empirical_outliers_clips_carrier_spikes_and_verifies_
     let commit_verified = ExoToolOutcome::Ok {
         channel: ExoChannel::Commit,
         rendered_wire_body: "committed".to_string(),
+        exit_code: None,
         tracked_tree_mutated: false,
         tracked_diff_nonempty_vs_base: true,
         verification_passed: true,
@@ -1183,4 +1187,363 @@ async fn finalizer_archives_vcs_replay_tar_gz_and_restores_offline_jj_op_time_tr
             std::fs::read_to_string(offline_ws.join("service.py")).expect("read restored file");
         assert_eq!(&actual, expected_body, "mismatch after restoring op {op_id}");
     }
+}
+
+#[tokio::test]
+async fn mine_visit41_siblings_one_rtt_generate_deflated_siblings_persists_safetensors_basis_and_grades_k_div()
+{
+    use portia_core::relay::protocol::{
+        ExoDeflatedSiblingsReply, ExoDeflatedSiblingsRequest, DEFAULT_DEFLATED_SIBLING_STEM_TOKENS,
+    };
+    use portia_core::CoalgebraDomainEnv;
+    use portia_lab::{
+        mine_visit41_siblings_at_turn_with_vault, persist_deflation_basis_safetensors,
+        read_deflation_basis_safetensors,
+    };
+
+    #[derive(Debug, Default)]
+    struct OneRttDeflatedWorker {
+        replayed_snapshots: Vec<(SnapshotId, usize)>,
+        deflated_requests: Vec<ExoDeflatedSiblingsRequest>,
+        generate_span_calls: usize,
+        planned_siblings: Vec<(ExoChannel, String, String)>,
+        basis_rows_to_write: Vec<Vec<f32>>,
+        reported_basis_rank: usize,
+    }
+
+    impl WorkerTransport for OneRttDeflatedWorker {
+        fn bank_resolution_policy(&self) -> BankResolutionPolicy {
+            BankResolutionPolicy::AllRequestedMounted
+        }
+        fn reset_session(&mut self) -> RuntimeResult<()> {
+            Ok(())
+        }
+        fn reset_task_state(&mut self) -> RuntimeResult<()> {
+            Ok(())
+        }
+        fn prefill(
+            &mut self,
+            _bank: CartridgeBank,
+            _pen: PenOwner,
+            chunk: LotlNormalizedWireChunk,
+            _kv_disposition: KvPrefillDisposition,
+            _capture: &CaptureRequest,
+        ) -> RuntimeResult<PrefillOutcome> {
+            Ok(PrefillOutcome {
+                token_ids: ascii_bpe(chunk.as_str()),
+                ..PrefillOutcome::default()
+            })
+        }
+        fn sample_token(
+            &mut self,
+            _bank: CartridgeBank,
+            _pen: PenOwner,
+            _phase: RelayPhase,
+            _allowed_token_ids: Option<Vec<u32>>,
+            _grammar_spec: Option<portia_core::GrammarCartridgeSpec>,
+        ) -> RuntimeResult<SampledTokenOutcome> {
+            panic!("unused")
+        }
+        fn consume_token(
+            &mut self,
+            _bank: CartridgeBank,
+            _pen: PenOwner,
+            _token_id: u32,
+            _capture: &CaptureRequest,
+        ) -> RuntimeResult<ConsumeTokenOutcome> {
+            panic!("unused")
+        }
+        fn generate_span(
+            &mut self,
+            _spec: ExoIsaTurnRequestSpec,
+            _capture: &CaptureRequest,
+        ) -> RuntimeResult<GeneratedSpanOutcome> {
+            self.generate_span_calls += 1;
+            panic!("1-RTT GenerateDeflatedSiblings path must not fall back to sequential generate_span")
+        }
+        fn replay_from_snapshot(
+            &mut self,
+            snapshot_id: SnapshotId,
+            prefix_unchanged_tokens: usize,
+            suffix_spans: Vec<ReplaySuffixSpan>,
+            _save_post_replay_snapshot: Option<SnapshotId>,
+        ) -> RuntimeResult<ReplayedSnapshotOutcome> {
+            assert!(
+                suffix_spans.is_empty(),
+                "1-RTT sibling root restore must replay empty suffix_spans"
+            );
+            self.replayed_snapshots
+                .push((snapshot_id.clone(), prefix_unchanged_tokens));
+            Ok(ReplayedSnapshotOutcome {
+                snapshot_id,
+                prefix_unchanged_tokens,
+                replayed_suffix_tokens: 0,
+                seq_len_after: prefix_unchanged_tokens,
+            })
+        }
+        fn generate_deflated_siblings(
+            &mut self,
+            request: ExoDeflatedSiblingsRequest,
+        ) -> RuntimeResult<ExoDeflatedSiblingsReply> {
+            request.validate()?;
+            let spec = request.base_turn.clone();
+            if let Some(ref out_path) = request.basis_safetensors_out {
+                let tmp_vault = tempfile::tempdir().expect("tmp vault");
+                let (_sha, written_path) =
+                    persist_deflation_basis_safetensors(tmp_vault.path(), &self.basis_rows_to_write)
+                        .expect("write basis safetensors");
+                if let Some(parent) = out_path.parent() {
+                    std::fs::create_dir_all(parent).expect("mkdir basis parent");
+                }
+                std::fs::copy(&written_path, out_path).expect("copy basis safetensors");
+            }
+
+            let mut siblings = Vec::with_capacity(self.planned_siblings.len());
+            for (sib_idx, (channel, thinking_md, raw_payload)) in
+                self.planned_siblings.iter().cloned().enumerate()
+            {
+                let think_toks = ascii_bpe(&thinking_md);
+                let mut payload_toks = ascii_bpe(&raw_payload);
+                payload_toks.push(TOK_END_MESSAGE);
+                let spans = vec![
+                    PenSpanRecord {
+                        step_index: 0,
+                        phase: RelayPhase::TurnOpenPrefill,
+                        pen: PenOwner::HarnessPen,
+                        producer_bank: None,
+                        consumer_bank: spec.role_stance_bank,
+                        text: "<|message_model|><|content_thinking|>".to_string(),
+                        token_ids: vec![TOK_MESSAGE_MODEL, TOK_CONTENT_THINKING],
+                    },
+                    PenSpanRecord {
+                        step_index: 1,
+                        phase: RelayPhase::ThinkingBody,
+                        pen: PenOwner::PayloadPen,
+                        producer_bank: Some(spec.role_stance_bank),
+                        consumer_bank: spec.role_stance_bank,
+                        text: thinking_md.clone(),
+                        token_ids: think_toks,
+                    },
+                    PenSpanRecord {
+                        step_index: 2,
+                        phase: RelayPhase::PostThinkingPrefill,
+                        pen: PenOwner::HarnessPen,
+                        producer_bank: None,
+                        consumer_bank: spec.orient_bank,
+                        text: "<|end_message|><|message_model|>".to_string(),
+                        token_ids: vec![TOK_END_MESSAGE, TOK_MESSAGE_MODEL],
+                    },
+                    PenSpanRecord {
+                        step_index: 3,
+                        phase: RelayPhase::ModeLabel,
+                        pen: PenOwner::RouterPen,
+                        producer_bank: Some(spec.orient_bank),
+                        consumer_bank: CartridgeBank::ExoPayload(channel),
+                        text: channel.token_str().to_string(),
+                        token_ids: vec![channel.token_id()],
+                    },
+                    PenSpanRecord {
+                        step_index: 4,
+                        phase: RelayPhase::PayloadBody,
+                        pen: PenOwner::PayloadPen,
+                        producer_bank: Some(CartridgeBank::ExoPayload(channel)),
+                        consumer_bank: CartridgeBank::Base,
+                        text: format!("{raw_payload}<|end_message|>"),
+                        token_ids: payload_toks,
+                    },
+                    PenSpanRecord {
+                        step_index: 5,
+                        phase: RelayPhase::TurnComplete,
+                        pen: PenOwner::HarnessPen,
+                        producer_bank: None,
+                        consumer_bank: CartridgeBank::Base,
+                        text: "<|model_end_sampling|>".to_string(),
+                        token_ids: vec![TOK_MODEL_END_SAMPLING],
+                    },
+                ];
+                let seq_len_after = spans.iter().map(|s| s.token_ids.len()).sum();
+                siblings.push(ExoIsaTurnOutput {
+                    channel,
+                    orient_thinking_md: thinking_md,
+                    plan_section_md: None,
+                    raw_payload,
+                    injected_hud: None,
+                    thinking_truncated: false,
+                    spans,
+                    seq_len_after,
+                    captured_sites: BTreeMap::new(),
+                    l23_clause_attn_mass: Vec::new(),
+                    v41_whitened_max_lag4_cos: Some(0.08),
+                    visit41_anchor_id: Some(sib_idx as i64),
+                });
+            }
+
+            let out_path = request.basis_safetensors_out.clone();
+            let k = siblings.len();
+            self.deflated_requests.push(request);
+            Ok(ExoDeflatedSiblingsReply {
+                siblings,
+                stem_token_counts: vec![24; k],
+                basis_rank: self.reported_basis_rank,
+                shared_prefix_seq_len: 19,
+                max_pairwise_whitened_abs_cos: 0.04,
+                basis_safetensors_path: out_path,
+            })
+        }
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo_1rtt");
+    init_local_git_repo(&repo, &[("calc.py", "def double(x):\n    return x\n")]);
+    let mut sandbox = JjSandbox::init_or_attach(InProcessGuestPort::new(&repo), WorkspaceLease::default())
+        .await
+        .expect("init JjSandbox");
+    let pre_op = sandbox.tracked_tree_digest().await.expect("digest").jj_op_id;
+
+    let shared_thinking = "Inspect calc.\nNext: edit";
+    let fail_payload = serde_json::to_string(&EditRequest {
+        edits: NonEmptyVec::singleton(SingleFileEdit {
+            path: WorkspaceRelPath::new("calc.py").expect("path"),
+            old: "    return x".to_string(),
+            new: "    return x * 3".to_string(),
+            replace_all: false,
+        }),
+    })
+    .expect("fail json");
+    let pass_payload = serde_json::to_string(&EditRequest {
+        edits: NonEmptyVec::singleton(SingleFileEdit {
+            path: WorkspaceRelPath::new("calc.py").expect("path"),
+            old: "    return x".to_string(),
+            new: "    return x * 2".to_string(),
+            replace_all: false,
+        }),
+    })
+    .expect("pass json");
+
+    let mut seed_worker = GymMockWorker::default();
+    seed_worker.queue_turn(
+        ExoChannel::Edit,
+        shared_thinking,
+        fail_payload.clone(),
+        vec![1.0, 0.0, 0.0, 0.0],
+    );
+    let state_t0 = ExoEpisodeState::new(
+        ExoEpistemicState::default(),
+        portia_core::hylo::RoseTree {
+            label: portia_exo::ContextNode::RootSession,
+            children: Vec::new(),
+        },
+    );
+    let base_spec =
+        CoalgebraDomainEnv::<portia_core::InklingExoIsaProtocol>::open_turn_spec(&state_t0, 0)
+            .expect("open_turn_spec");
+    let baseline_out = seed_worker
+        .generate_span(base_spec, &CaptureRequest::none())
+        .expect("baseline span");
+    let baseline_fail_tokens: Vec<u32> = baseline_out
+        .spans
+        .iter()
+        .flat_map(|s| s.token_ids.iter().copied())
+        .collect();
+
+    let expected_basis = vec![vec![1.0_f32, 0.0, 0.0, 0.0], vec![0.0_f32, 1.0, 0.0, 0.0]];
+    let mut one_rtt_worker = OneRttDeflatedWorker {
+        replayed_snapshots: Vec::new(),
+        deflated_requests: Vec::new(),
+        generate_span_calls: 0,
+        planned_siblings: vec![
+            (
+                ExoChannel::Edit,
+                shared_thinking.to_string(),
+                fail_payload.replace("x * 3", "x * 5"),
+            ),
+            (
+                ExoChannel::Edit,
+                shared_thinking.to_string(),
+                pass_payload.clone(),
+            ),
+        ],
+        basis_rows_to_write: expected_basis.clone(),
+        reported_basis_rank: 2,
+    };
+
+    let vault_dir = tmp.path().join("vault_d1");
+    let pre_snap = SnapshotId::new("snap_1rtt_t0");
+    let receipt = mine_visit41_siblings_at_turn_with_vault(
+        &mut sandbox,
+        &mut one_rtt_worker,
+        &state_t0,
+        TurnId(0),
+        &pre_op,
+        &pre_snap,
+        19,
+        &baseline_fail_tokens,
+        2,
+        1234,
+        &Visit41WhiteningSpec::default(),
+        None,
+        Some(&vault_dir),
+        |_idx, _ch, _call_opt, _payload, outcome_opt, ws_root| async move {
+            assert!(outcome_opt.is_some_and(|o| matches!(o, ExoToolOutcome::Ok { .. })));
+            let body = std::fs::read_to_string(ws_root.join("calc.py"))?;
+            Ok(body.contains("return x * 2"))
+        },
+    )
+    .await
+    .expect("1-RTT mine_visit41_siblings_at_turn_with_vault");
+
+    assert_eq!(one_rtt_worker.generate_span_calls, 0);
+    assert_eq!(
+        one_rtt_worker.replayed_snapshots,
+        vec![(pre_snap.clone(), 19)],
+        "1-RTT path must restore root KV snapshot exactly ONCE before generate_deflated_siblings"
+    );
+    assert_eq!(one_rtt_worker.deflated_requests.len(), 1);
+    assert_eq!(
+        one_rtt_worker.deflated_requests[0].stem_tokens,
+        DEFAULT_DEFLATED_SIBLING_STEM_TOKENS
+    );
+    assert_eq!(one_rtt_worker.deflated_requests[0].seed_base, Some(1234));
+    assert_eq!(receipt.basis_rank, 2);
+    assert_eq!(receipt.stem_token_counts, vec![24, 24]);
+    assert!(!receipt.siblings[0].passed);
+    assert!(receipt.siblings[1].passed);
+    let expected_k_div =
+        compute_k_div_first_diff(&receipt.siblings[1].turn_tokens, &baseline_fail_tokens);
+    assert_eq!(receipt.best_k_div, expected_k_div);
+    assert!(receipt.best_unforced_locus.is_some());
+    let persisted_path = receipt
+        .basis_safetensors_path
+        .as_ref()
+        .expect("persisted basis_safetensors_path");
+    assert!(persisted_path.is_file());
+    assert!(receipt.basis_spec_sha16.is_some());
+    let loaded_rows =
+        read_deflation_basis_safetensors(persisted_path).expect("read persisted safetensors");
+    assert_eq!(loaded_rows, expected_basis);
+
+    // Mismatched `loaded_basis.len() != reply.basis_rank` must fail closed (never silently fall back):
+    one_rtt_worker.reported_basis_rank = 1;
+    let mismatch_err = mine_visit41_siblings_at_turn_with_vault(
+        &mut sandbox,
+        &mut one_rtt_worker,
+        &state_t0,
+        TurnId(0),
+        &pre_op,
+        &pre_snap,
+        19,
+        &baseline_fail_tokens,
+        2,
+        5678,
+        &Visit41WhiteningSpec::default(),
+        None,
+        Some(&vault_dir),
+        |_idx, _ch, _call_opt, _payload, _outcome_opt, _ws_root| async move { Ok(true) },
+    )
+    .await
+    .expect_err("basis row count mismatch must fail closed");
+    assert!(
+        mismatch_err.to_string().contains("basis_rank"),
+        "unexpected error: {mismatch_err}"
+    );
 }

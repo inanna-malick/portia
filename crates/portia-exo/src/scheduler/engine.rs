@@ -382,12 +382,36 @@ fn build_turn_record_for_completed(
     outcome: ExoToolOutcome,
     bpe_encoder: &dyn PlainBpeEncoder,
 ) -> Result<TurnRecordNode, HarnessInternalError> {
-    let thinking_stripped = !completed.spans.iter().any(|s| {
+    let has_retained_thinking = completed.spans.iter().any(|s| {
         matches!(
             s.phase,
-            RelayPhase::ThinkingBody | RelayPhase::PostThinkingPrefill
+            RelayPhase::ThinkingBody
+                | RelayPhase::PostModePrefill
+                | RelayPhase::PlanBody
+                | RelayPhase::PostThinkingPrefill
         )
     });
+    let retained_thinking_md = if has_retained_thinking {
+        let span_cot: String = completed
+            .spans
+            .iter()
+            .filter(|s| {
+                matches!(
+                    s.phase,
+                    RelayPhase::ThinkingBody | RelayPhase::PostModePrefill | RelayPhase::PlanBody
+                )
+            })
+            .map(|s| s.text.strip_suffix("<|end_message|>").unwrap_or(&s.text))
+            .collect();
+        if span_cot.is_empty() {
+            Some(completed.plan.clone())
+        } else {
+            Some(span_cot)
+        }
+    } else {
+        None
+    };
+    let raw_payload = completed.action.raw_payload.clone();
     let action_wire_text = if completed.full_wire_text.is_empty() {
         completed.payload.clone()
     } else {
@@ -432,7 +456,8 @@ fn build_turn_record_for_completed(
         turn_id,
         pre_turn_snapshot,
         post_turn_snapshot,
-        thinking_stripped,
+        retained_thinking_md,
+        raw_payload,
         call,
         action_wire_text,
         action_tokens,
@@ -2028,6 +2053,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                                     ExoToolOutcome::Ok {
                                         channel: ExoChannel::Fold,
                                         rendered_wire_body: "context folded".to_string(),
+                                        exit_code: None,
                                         tracked_tree_mutated: false,
                                         tracked_diff_nonempty_vs_base: digest.non_empty_vs_base,
                                         verification_passed: false,
@@ -2128,6 +2154,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                         let out = ExoToolOutcome::Ok {
                             channel: ExoChannel::Fork,
                             rendered_wire_body: summary_body,
+                            exit_code: None,
                             tracked_tree_mutated: false,
                             tracked_diff_nonempty_vs_base: digest.non_empty_vs_base,
                             verification_passed: false,
@@ -2330,6 +2357,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                             "dispatched directive to {} subagent(s)",
                             resolved_targets.len()
                         ),
+                        exit_code: None,
                         tracked_tree_mutated: false,
                         tracked_diff_nonempty_vs_base: digest.non_empty_vs_base,
                         verification_passed: false,
@@ -2397,6 +2425,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                         "delivered message to supervisor `{parent_id}` (blocking={})",
                         msg_req.blocking
                     ),
+                    exit_code: None,
                     tracked_tree_mutated: false,
                     tracked_diff_nonempty_vs_base: digest.non_empty_vs_base,
                     verification_passed: false,
@@ -2433,6 +2462,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                 let out = ExoToolOutcome::Ok {
                     channel: ExoChannel::Escalate,
                     rendered_wire_body: esc_req.blocker.clone(),
+                    exit_code: None,
                     tracked_tree_mutated: false,
                     tracked_diff_nonempty_vs_base: digest.non_empty_vs_base,
                     verification_passed: false,

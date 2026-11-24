@@ -5,8 +5,9 @@ pub mod inkling_exo_isa;
 pub mod qwen_chatml;
 
 pub use inkling_exo_isa::{
-    ExoIsaTurnAction, ExoIsaTurnOutput, ExoIsaTurnRequestSpec, InklingExoIsaProtocol,
-    InklingExoRelayState,
+    ExoDeflatedSiblingsReply, ExoDeflatedSiblingsRequest, ExoIsaTurnAction, ExoIsaTurnOutput,
+    ExoIsaTurnRequestSpec, InklingExoIsaProtocol, InklingExoRelayState,
+    DEFAULT_DEFLATED_SIBLING_GAMMA, DEFAULT_DEFLATED_SIBLING_STEM_TOKENS, MAX_DEFLATED_SIBLINGS,
 };
 pub use qwen_chatml::{QwenChatMlProtocol, QwenTurnGrammarSpec};
 

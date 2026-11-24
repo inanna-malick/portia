@@ -1306,14 +1306,16 @@ pub fn run_gym_command(cfg: &GymRunConfig) -> Result<GymSweepReport, GymError> {
                         cmd_str.push(' ');
                         cmd_str.push_str(&format!("{arg:?}"));
                     }
-                    spawn_configured_worker(
+                    let mut w = spawn_configured_worker(
                         &cfg_spawn.model,
                         cfg_spawn.cartridge.as_deref(),
                         Some(&cmd_str),
                         &cart_label,
                         false,
                         &launch_opts,
-                    )?
+                    )?;
+                    w.set_remote_worker(false);
+                    w
                 } else {
                     spawn_configured_worker(
                         &cfg_spawn.model,

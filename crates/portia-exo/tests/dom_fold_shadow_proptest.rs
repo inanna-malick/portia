@@ -234,7 +234,8 @@ fn make_turn_node(turn_id: TurnId, call: ExoToolCall, obs_body: &str, mutated: b
         turn_id,
         pre_turn_snapshot: Some(SnapshotId::new(format!("pre_{turn_id}"))),
         post_turn_snapshot: Some(SnapshotId::new(format!("post_{turn_id}"))),
-        thinking_stripped: false,
+        retained_thinking_md: Some(cot_md),
+        raw_payload: action_json,
         call,
         action_wire_text,
         action_tokens,
@@ -243,6 +244,7 @@ fn make_turn_node(turn_id: TurnId, call: ExoToolCall, obs_body: &str, mutated: b
         outcome: ExoToolOutcome::Ok {
             channel,
             rendered_wire_body: obs_body.to_string(),
+            exit_code: None,
             tracked_tree_mutated: mutated,
             tracked_diff_nonempty_vs_base: mutated,
             verification_passed: false,
@@ -761,4 +763,153 @@ proptest! {
         let parsed = MarkdownDoc::parse(&raw);
         prop_assert_eq!(parsed.render(), raw);
     }
+}
+
+#[tokio::test]
+async fn turn_record_structured_thinking_exit_code_and_utf8_binary_edit_roundtrip() {
+    use portia_exo::sandbox::{exec_edit, InProcessGuestPort, JjSandbox};
+    use portia_exo::WorkspaceLease;
+
+    // 1. `ExoToolOutcome::command_succeeded()` relies strictly on typed `exit_code` / `verification_passed`,
+    //    never string-prefix matching on `rendered_wire_body`:
+    let spoofed_fail = ExoToolOutcome::Ok {
+        channel: ExoChannel::Bash,
+        rendered_wire_body: "exit_code=Some(0) duration_ms=1\nspoofed".to_string(),
+        exit_code: Some(1),
+        tracked_tree_mutated: false,
+        tracked_diff_nonempty_vs_base: false,
+        verification_passed: false,
+        touched_paths: Vec::new(),
+    };
+    assert!(!spoofed_fail.command_succeeded());
+
+    let mutating_exit_zero = ExoToolOutcome::Ok {
+        channel: ExoChannel::Python,
+        rendered_wire_body: "custom body without prefix".to_string(),
+        exit_code: Some(0),
+        tracked_tree_mutated: true,
+        tracked_diff_nonempty_vs_base: true,
+        verification_passed: false,
+        touched_paths: Vec::new(),
+    };
+    assert!(mutating_exit_zero.command_succeeded());
+
+    // 2. `TurnRecordNode` lens editing reads `retained_thinking_md` + `raw_payload` directly
+    //    even if `action_wire_text` is empty (zero `<|content_thinking|>` tag scraping!):
+    let mut node = make_turn_node(
+        TurnId(0),
+        ExoToolCall::Read(ReadRequest {
+            spans: NonEmptyVec::singleton(LineSpanSpec {
+                path: WorkspaceRelPath::new("src/lib.rs").unwrap(),
+                lo: Some(1),
+                hi: Some(5),
+            }),
+        }),
+        "1: fn f() {}",
+        false,
+    );
+    node.action_wire_text.clear();
+    node.retained_thinking_md = Some("## [explore] Scan\nInitial scan.\n\n## [plan] Plan\nRead file.".to_string());
+    node.raw_payload = "{\"path\":\"src/lib.rs\"}".to_string();
+    assert!(!node.is_thinking_stripped());
+
+    let mut tree = initial_context_tree();
+    tree.children.push(RoseTree {
+        label: ContextNode::TurnRecord(Box::new(node)),
+        children: Vec::new(),
+    });
+
+    let trim_prog = parse_fold_program("del ctx.t0.thinking[\"explore\"]").expect("parse del section");
+    let trimmed_tree = evaluate_fold_program(
+        &tree,
+        &trim_prog,
+        |_| unreachable!(),
+        synthetic_encode_plain,
+    )
+    .expect("evaluate lens without action_wire_text scraping");
+    let ContextNode::TurnRecord(ref updated_rec) = trimmed_tree.children[2].label else {
+        panic!("expected TurnRecord");
+    };
+    assert!(!updated_rec.is_thinking_stripped());
+    assert!(updated_rec
+        .retained_thinking_md
+        .as_deref()
+        .is_some_and(|md| !md.contains("Initial scan") && md.contains("Read file.")));
+
+    let strip_all_prog = parse_fold_program("del ctx.t0.thinking[\"plan\"]").expect("parse del plan");
+    let stripped_tree = evaluate_fold_program(
+        &trimmed_tree,
+        &strip_all_prog,
+        |_| unreachable!(),
+        synthetic_encode_plain,
+    )
+    .expect("strip remaining section");
+    let ContextNode::TurnRecord(ref stripped_rec) = stripped_tree.children[2].label else {
+        panic!("expected TurnRecord");
+    };
+    assert!(stripped_rec.is_thinking_stripped());
+    assert!(stripped_rec.retained_thinking_md.is_none());
+
+    // 3. Verify `edit.rs` UTF-8 `match_indices` non-overlapping replacement AND non-UTF-8 binary buffer fallback!
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).expect("mkdir");
+    std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&ws)
+        .status()
+        .expect("git init");
+    std::process::Command::new("git")
+        .args(["config", "user.email", "exo@local"])
+        .current_dir(&ws)
+        .status()
+        .expect("git email");
+    std::process::Command::new("git")
+        .args(["config", "user.name", "exo"])
+        .current_dir(&ws)
+        .status()
+        .expect("git name");
+    std::fs::write(ws.join("overlap.txt"), b"aaaa\n").expect("write overlap.txt");
+    // Non-UTF-8 prefix (`0xff 0xfe`) + ASCII marker so `std::str::from_utf8(haystack)` exercises binary `.windows()` fallback!
+    std::fs::write(ws.join("binary.dat"), b"\xff\xfeaaaa\n").expect("write binary.dat");
+    std::process::Command::new("git")
+        .args(["add", "."])
+        .current_dir(&ws)
+        .status()
+        .expect("git add");
+    std::process::Command::new("git")
+        .args(["commit", "-q", "-m", "init"])
+        .current_dir(&ws)
+        .status()
+        .expect("git commit");
+
+    let mut sb = JjSandbox::init_or_attach(InProcessGuestPort::new(&ws), WorkspaceLease::default())
+        .await
+        .expect("attach jj");
+
+    exec_edit(
+        &mut sb,
+        &EditRequest {
+            edits: NonEmptyVec::from_head_tail(
+                SingleFileEdit {
+                    path: WorkspaceRelPath::new("overlap.txt").unwrap(),
+                    old: "aa".to_string(),
+                    new: "b".to_string(),
+                    replace_all: true,
+                },
+                [SingleFileEdit {
+                    path: WorkspaceRelPath::new("binary.dat").unwrap(),
+                    old: "aa".to_string(),
+                    new: "b".to_string(),
+                    replace_all: true,
+                }],
+            ),
+        },
+    )
+    .await
+    .expect("io")
+    .expect("non-overlapping replace_all on UTF-8 and binary buffers");
+
+    assert_eq!(std::fs::read(ws.join("overlap.txt")).unwrap(), b"bb\n");
+    assert_eq!(std::fs::read(ws.join("binary.dat")).unwrap(), b"\xff\xfebb\n");
 }

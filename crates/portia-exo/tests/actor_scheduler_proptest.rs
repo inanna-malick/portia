@@ -1861,7 +1861,8 @@ proptest! {
                         turn_id: portia_exo::TurnId(0),
                         pre_turn_snapshot: Some(SnapshotId::new("pre_t0")),
                         post_turn_snapshot: Some(SnapshotId::new("post_t0")),
-                        thinking_stripped: true,
+                        retained_thinking_md: None,
+                        raw_payload: String::new(),
                         call: portia_exo::ExoToolCall::Read(ReadRequest {
                             spans: NonEmptyVec::singleton(portia_exo::LineSpanSpec {
                                 path: WorkspaceRelPath::new("a.py").expect("p"),
@@ -1876,6 +1877,7 @@ proptest! {
                         outcome: portia_exo::ExoToolOutcome::Ok {
                             channel: ExoChannel::Read,
                             rendered_wire_body: "return function".to_string(),
+                            exit_code: None,
                             tracked_tree_mutated: false,
                             tracked_diff_nonempty_vs_base: false,
                             verification_passed: false,
@@ -2018,7 +2020,8 @@ proptest! {
                         turn_id: portia_exo::TurnId(0),
                         pre_turn_snapshot: Some(SnapshotId::new("g0")),
                         post_turn_snapshot: Some(SnapshotId::new("t0")),
-                        thinking_stripped: false,
+                        retained_thinking_md: Some("reasoning trace".to_string()),
+                        raw_payload: "{\"spans\":[{\"path\":\"a.py\"}]}".to_string(),
                         call: portia_exo::ExoToolCall::Read(ReadRequest {
                             spans: NonEmptyVec::singleton(portia_exo::LineSpanSpec {
                                 path: WorkspaceRelPath::new("a.py").expect("p"),
@@ -2033,6 +2036,7 @@ proptest! {
                         outcome: portia_exo::ExoToolOutcome::Ok {
                             channel: ExoChannel::Read,
                             rendered_wire_body: "1: x".to_string(),
+                            exit_code: None,
                             tracked_tree_mutated: false,
                             tracked_diff_nonempty_vs_base: false,
                             verification_passed: false,

@@ -175,6 +175,7 @@ pub async fn exec_read<P: GuestExecPort>(
     Ok(Ok(ExoToolOutcome::Ok {
         channel: ExoChannel::Read,
         rendered_wire_body: blocks.join("\n"),
+        exit_code: None,
         tracked_tree_mutated: false,
         tracked_diff_nonempty_vs_base: digest.non_empty_vs_base,
         verification_passed: false,
@@ -234,6 +235,7 @@ pub async fn exec_rg<P: GuestExecPort>(
     Ok(Ok(ExoToolOutcome::Ok {
         channel: ExoChannel::Rg,
         rendered_wire_body: rendered,
+        exit_code: None,
         tracked_tree_mutated: false,
         tracked_diff_nonempty_vs_base: digest.non_empty_vs_base,
         verification_passed: false,
@@ -298,6 +300,7 @@ pub async fn exec_edit<P: GuestExecPort>(
     Ok(Ok(ExoToolOutcome::Ok {
         channel: ExoChannel::Edit,
         rendered_wire_body: context_preview,
+        exit_code: None,
         tracked_tree_mutated: digest_before.diff_sha256 != digest_after.diff_sha256,
         tracked_diff_nonempty_vs_base: digest_after.non_empty_vs_base,
         verification_passed: false,
@@ -418,6 +421,7 @@ pub async fn exec_bash_at_turn<P: GuestExecPort>(
     Ok(Ok(ExoToolOutcome::Ok {
         channel: ExoChannel::Bash,
         rendered_wire_body: rendered,
+        exit_code: exec_out.exit_code,
         tracked_tree_mutated,
         tracked_diff_nonempty_vs_base: digest_after.non_empty_vs_base,
         verification_passed: exit_ok && !tracked_tree_mutated,
@@ -533,6 +537,7 @@ pub async fn exec_python_with_reset<P: GuestExecPort>(
     Ok(Ok(ExoToolOutcome::Ok {
         channel: ExoChannel::Python,
         rendered_wire_body: rendered,
+        exit_code: py_out.exit_code,
         tracked_tree_mutated,
         tracked_diff_nonempty_vs_base: digest_after.non_empty_vs_base,
         verification_passed: exit_ok && !tracked_tree_mutated,
@@ -565,6 +570,7 @@ pub async fn exec_commit<P: GuestExecPort>(
             Ok(Ok(ExoToolOutcome::Ok {
                 channel: ExoChannel::Commit,
                 rendered_wire_body: rendered,
+                exit_code: None,
                 tracked_tree_mutated: false,
                 tracked_diff_nonempty_vs_base: sealed.tree_digest.non_empty_vs_base,
                 verification_passed: true,
@@ -605,6 +611,7 @@ pub async fn exec_rewind<P: GuestExecPort>(
             Ok(Ok(ExoToolOutcome::Ok {
                 channel: ExoChannel::Rewind,
                 rendered_wire_body: rendered,
+                exit_code: None,
                 tracked_tree_mutated: digest_before.diff_sha256 != restored.tree_digest.diff_sha256,
                 tracked_diff_nonempty_vs_base: restored.tree_digest.non_empty_vs_base,
                 verification_passed: restored.tree_digest.non_empty_vs_base,
@@ -622,6 +629,7 @@ pub async fn exec_respond<P: GuestExecPort>(
     Ok(Ok(ExoToolOutcome::Ok {
         channel: ExoChannel::Respond,
         rendered_wire_body: req.summary.clone(),
+        exit_code: None,
         tracked_tree_mutated: false,
         tracked_diff_nonempty_vs_base: digest.non_empty_vs_base,
         verification_passed: false,

@@ -7,19 +7,22 @@ use super::mount_state::{
 };
 use super::pipes::{
     default_worker_rpc_timeout_with_flag, effective_timeout_for_request, merge_legacy_capture,
+    prepare_remote_safe_deflated_siblings_request, prepare_remote_safe_turn_spec,
     SharedStdioWorkerHandle,
 };
 use super::protocol::{
     CaptureRequest, CapturedLayerState, ClonedKvSlotOutcome, ConsumeTokenOutcome,
-    GeneratedSpanOutcome, InactiveSlotsPagedOutcome, PrefillOutcome, ReplayedSnapshotOutcome,
-    SampledTokenOutcome, SplicedKvSlotOutcome, Visit48SidecarOutcome, WorkerRequest,
-    WorkerResponse, WorkerTransport,
+    GeneratedDeflatedSiblingsOutcome, GeneratedSpanOutcome, InactiveSlotsPagedOutcome,
+    PrefillOutcome, ReplayedSnapshotOutcome, SampledTokenOutcome, SplicedKvSlotOutcome,
+    Visit48SidecarOutcome, WorkerRequest, WorkerResponse, WorkerTransport,
 };
 use super::StdioQwenWorkerClient;
 use crate::error::{Result, RuntimeError, WorkerFatalError, WorkerLaunchError};
 use portia_compiler::wire_layer::LayerMap;
 use portia_core::coords::VisitStepIndex;
-use portia_core::exo::{Collar4SpliceWireSpec, KvSlotId, ReplaySuffixSpan, SnapshotId};
+use portia_core::exo::{
+    Collar4SpliceWireSpec, ExoDeflatedSiblingsRequest, KvSlotId, ReplaySuffixSpan, SnapshotId,
+};
 use portia_core::relay::protocol::ExoIsaTurnRequestSpec;
 use portia_core::relay::{BankResolutionPolicy, RelayPhase};
 use portia_core::{
@@ -287,7 +290,7 @@ impl HttpInklingWorkerClient {
         provenance: RuntimeProvenance,
     ) -> Result<Self> {
         let (primary, fallback) = normalize_worker_rpc_endpoints(raw_url)?;
-        let is_remote = is_remote_http_worker_url(raw_url);
+        let is_remote = is_remote_worker_target(None, Some(raw_url));
         let (rpc_timeout, rpc_timeout_explicit) = default_worker_rpc_timeout_with_flag();
         let client = reqwest::Client::builder()
             .pool_max_idle_per_host(8)
@@ -351,7 +354,7 @@ impl HttpInklingWorkerClient {
 
     #[must_use]
     pub fn is_remote(&self) -> bool {
-        self.core.is_remote
+        self.core.is_remote || is_remote_worker_target(None, None)
     }
 
     #[must_use]
@@ -959,6 +962,7 @@ impl WorkerTransport for HttpInklingWorkerClient {
             spec.capture_sites = eff.sites.clone();
             spec.capture_residual = eff.values.includes_residual();
         }
+        prepare_remote_safe_turn_spec(&mut spec, self.is_remote())?;
         let req = WorkerRequest::GenerateSpan { spec };
         let slot = self.active_kv_slot.clone();
         match self.query_http_worker_on_slot(slot.as_deref(), &req)? {
@@ -989,12 +993,42 @@ impl WorkerTransport for HttpInklingWorkerClient {
                 }
             }
         }
+        let is_remote = self.is_remote();
+        for spec in &mut specs {
+            prepare_remote_safe_turn_spec(spec, is_remote)?;
+        }
         let req = WorkerRequest::GenerateSpanBatch { specs };
         let slot = self.active_kv_slot.clone();
         match self.query_http_worker_on_slot(slot.as_deref(), &req)? {
             WorkerResponse::GeneratedSpanBatch { outputs } => Ok(outputs),
             other => Err(WorkerFatalError::ProtocolMismatch(format!(
                 "expected GeneratedSpanBatch response, got {other:?}"
+            ))
+            .into()),
+        }
+    }
+
+    fn generate_deflated_siblings(
+        &mut self,
+        mut request: ExoDeflatedSiblingsRequest,
+    ) -> Result<GeneratedDeflatedSiblingsOutcome> {
+        request.validate()?;
+        if request.base_turn.capture_sites.is_empty() && !self.default_capture.sites.is_empty() {
+            request.base_turn.capture_sites = self.default_capture.sites.clone();
+            request.base_turn.capture_residual = self.default_capture.values.includes_residual();
+        }
+        prepare_remote_safe_deflated_siblings_request(&mut request, self.is_remote())?;
+        let req = WorkerRequest::GenerateDeflatedSiblings {
+            request: request.clone(),
+        };
+        let slot = self.active_kv_slot.clone();
+        match self.query_http_worker_on_slot(slot.as_deref(), &req)? {
+            WorkerResponse::GeneratedDeflatedSiblings { reply } => {
+                reply.validate_against(&request)?;
+                Ok(reply)
+            }
+            other => Err(WorkerFatalError::ProtocolMismatch(format!(
+                "expected GeneratedDeflatedSiblings response, got {other:?}"
             ))
             .into()),
         }
@@ -1310,6 +1344,17 @@ impl WorkerTransport for ConfiguredWorkerClient {
             Self::Stdio(w) => WorkerTransport::generate_span_batch(w, specs, capture),
             Self::SharedStdio(w) => WorkerTransport::generate_span_batch(w, specs, capture),
             Self::Http(w) => WorkerTransport::generate_span_batch(w, specs, capture),
+        }
+    }
+
+    fn generate_deflated_siblings(
+        &mut self,
+        request: ExoDeflatedSiblingsRequest,
+    ) -> Result<GeneratedDeflatedSiblingsOutcome> {
+        match self {
+            Self::Stdio(w) => WorkerTransport::generate_deflated_siblings(w, request),
+            Self::SharedStdio(w) => WorkerTransport::generate_deflated_siblings(w, request),
+            Self::Http(w) => WorkerTransport::generate_deflated_siblings(w, request),
         }
     }
 

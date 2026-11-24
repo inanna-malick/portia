@@ -299,7 +299,7 @@ pub fn build_cross_role_reprefill_spans(
                 }
                 ContextNode::TurnRecord(rec) => {
                     let toks = rec.action_tokens.as_slice();
-                    if !rec.thinking_stripped
+                    if !rec.is_thinking_stripped()
                         && toks.len() >= 3
                         && toks[0] == TOK_MESSAGE_MODEL
                         && toks[1] == TOK_CONTENT_THINKING

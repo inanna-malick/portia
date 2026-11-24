@@ -48,10 +48,45 @@ pub const DEFAULT_SKELETON_NULLSPACE_TOL: f64 = 1e-12;
 /// Maximum `.safetensors` JSON header size accepted when inspecting checkpoint shards (`64 MiB`).
 const MAX_SAFETENSORS_HEADER_BYTES: u64 = 64 * 1024 * 1024;
 
+/// Checkpoint parameter-key namespace discovered when extracting `inkling_skeleton.safetensors`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkeletonKeyLayout {
+    Hf,
+    HfConditionalGen,
+    #[default]
+    HfCausalLm,
+    TmlRaw,
+    BareLayers,
+    #[serde(other)]
+    Unknown,
+}
+
+impl SkeletonKeyLayout {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Hf => "hf",
+            Self::HfConditionalGen => "hf_conditional_gen",
+            Self::HfCausalLm => "hf_causal_lm",
+            Self::TmlRaw => "tml_raw",
+            Self::BareLayers => "bare_layers",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+impl std::fmt::Display for SkeletonKeyLayout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Vocabulary tensor metadata stored in `inkling_skeleton.safetensors` (`__metadata__["vocab_metadata_json"]`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkeletonVocabMetadata {
-    pub source_key_layout: String,
+    #[serde(default)]
+    pub source_key_layout: SkeletonKeyLayout,
     pub embed_key: String,
     pub embed_shape: Vec<usize>,
     pub embed_dtype: String,
@@ -384,14 +419,16 @@ pub fn canonicalize_skeleton_tensor_key(raw_key: &str) -> Option<String> {
     Some(format!("model.layers.{layer_idx}.{canon_rest}"))
 }
 
-fn detect_vocab_layout_and_keys(all_keys: &BTreeSet<String>) -> (&'static str, String, String) {
-    let (mut layout, mut e_key, mut u_key) = if all_keys
+fn detect_vocab_layout_and_keys(
+    all_keys: &BTreeSet<String>,
+) -> (SkeletonKeyLayout, String, String) {
+    let (layout, mut e_key, mut u_key) = if all_keys
         .iter()
         .any(|k| k.starts_with("model.language_model.layers."))
         || all_keys.contains("model.language_model.embed_tokens.weight")
     {
         (
-            "hf_conditional_gen",
+            SkeletonKeyLayout::HfConditionalGen,
             "model.language_model.embed_tokens.weight".to_owned(),
             "lm_head.weight".to_owned(),
         )
@@ -401,7 +438,7 @@ fn detect_vocab_layout_and_keys(all_keys: &BTreeSet<String>) -> (&'static str, S
         || all_keys.contains("model.llm.embed.weight")
     {
         (
-            "tml_raw",
+            SkeletonKeyLayout::TmlRaw,
             "model.llm.embed.weight".to_owned(),
             "model.llm.unembed.weight".to_owned(),
         )
@@ -409,13 +446,13 @@ fn detect_vocab_layout_and_keys(all_keys: &BTreeSet<String>) -> (&'static str, S
         || all_keys.contains("model.embed_tokens.weight")
     {
         (
-            "hf_causal_lm",
+            SkeletonKeyLayout::HfCausalLm,
             "model.embed_tokens.weight".to_owned(),
             "lm_head.weight".to_owned(),
         )
     } else {
         (
-            "bare_layers",
+            SkeletonKeyLayout::BareLayers,
             "embed_tokens.weight".to_owned(),
             "lm_head.weight".to_owned(),
         )
@@ -443,7 +480,6 @@ fn detect_vocab_layout_and_keys(all_keys: &BTreeSet<String>) -> (&'static str, S
             }
         }
     }
-    let _ = &mut layout;
     (layout, e_key, u_key)
 }
 
@@ -926,7 +962,7 @@ pub fn extract_inkling_skeleton(
     }
 
     let vocab_metadata = SkeletonVocabMetadata {
-        source_key_layout: layout_name.to_owned(),
+        source_key_layout: layout_name,
         embed_key,
         embed_shape,
         embed_dtype,

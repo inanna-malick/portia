@@ -45,10 +45,11 @@ pub use stdio_client::{
     resolve_default_worker_command, resolve_explicit_cartridge_against_roots,
     spawn_configured_worker, spawn_configured_worker_any, validate_explicit_cartridge_path,
     CaptureRequest, CaptureValues, CapturedLayerState, CartridgeSelection, ClonedKvSlotOutcome,
-    ConfiguredWorkerClient, ConsumeTokenOutcome, GeneratedSpanOutcome, HttpInklingWorkerClient,
-    InactiveSlotsPagedOutcome, MountedCartridgeState, PrefillOutcome, ReplayedSnapshotOutcome,
-    RuntimeProvenance, SampledTokenOutcome, SharedStdioWorkerHandle, SplicedKvSlotOutcome,
-    StdioQwenWorkerClient, Visit48SidecarOutcome, WorkerRequest, WorkerResponse, WorkerTransport,
+    ConfiguredWorkerClient, ConsumeTokenOutcome, GeneratedDeflatedSiblingsOutcome,
+    GeneratedSpanOutcome, HttpInklingWorkerClient, InactiveSlotsPagedOutcome,
+    MountedCartridgeState, PrefillOutcome, ReplayedSnapshotOutcome, RuntimeProvenance,
+    SampledTokenOutcome, SharedStdioWorkerHandle, SplicedKvSlotOutcome, StdioQwenWorkerClient,
+    Visit48SidecarOutcome, WorkerRequest, WorkerResponse, WorkerTransport,
     DEFAULT_INKLING_SPAN_RPC_TIMEOUT_SECS, DEFAULT_WORKER_RPC_TIMEOUT_SECS, MAX_WORKER_LINE_BYTES,
 };
 pub use wire::{
