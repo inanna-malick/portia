@@ -2,16 +2,21 @@
 //! host-side [`InProcessGuestPort`] (`ADR-09`).
 
 mod edit;
+mod python_repl;
 mod read_rg;
 mod run_cmd;
 
+pub use self::edit::EDIT_CONTEXT_RADIUS_LINES;
+
 use self::edit::exec_edit_op;
+use self::python_repl::PythonReplSessionManager;
 use self::read_rg::{exec_read_op, exec_rg_op};
 use self::run_cmd::{
-    exec_capture_dir_modes, exec_restore_dir_modes, exec_run_command_op, ActiveRunRegistry,
+    exec_bash_command_op, exec_capture_dir_modes, exec_restore_dir_modes, exec_run_command_op,
+    ActiveRunRegistry,
 };
 use super::guest_protocol::{
-    GuestEnvelope, GuestExecPort, GuestOp, GuestOpReply, GuestReplyEnvelope, PythonReplOutput,
+    GuestEnvelope, GuestExecPort, GuestOp, GuestOpReply, GuestReplyEnvelope,
     GUEST_PROTOCOL_VERSION,
 };
 use super::guest_wire::{encode_guest_frame, read_guest_frame_sync};
@@ -196,6 +201,7 @@ fn execute_guest_op_internal(
     bins_dir: Option<&Path>,
     seq: Option<u64>,
     registry: Option<&Arc<Mutex<ActiveRunRegistry>>>,
+    python_sessions: &PythonReplSessionManager,
     fs_write_lock: Option<&Mutex<()>>,
     op: GuestOp,
 ) -> GuestOpReply {
@@ -217,6 +223,40 @@ fn execute_guest_op_internal(
                 }
             }
         }
+        GuestOp::Scoped { cwd, op: inner_op } => match canonical_workspace_root(workspace_root) {
+            Ok(ws_canon) => {
+                let trimmed = cwd.trim();
+                let scoped_root = if trimmed.is_empty() || trimmed == "." {
+                    ws_canon
+                } else {
+                    let rel = match WorkspaceRelPath::new(trimmed) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            return GuestOpReply::ModelError(ModelVisibleToolError::InvalidPath(e));
+                        }
+                    };
+                    match resolve_existing_in_workspace(&ws_canon, &rel) {
+                        Ok(p) if p.is_dir() => p,
+                        Ok(_) => {
+                            return GuestOpReply::ModelError(ModelVisibleToolError::PathNotFound {
+                                path: trimmed.to_string(),
+                            });
+                        }
+                        Err(model_err) => return GuestOpReply::ModelError(model_err),
+                    }
+                };
+                execute_guest_op_internal(
+                    &scoped_root,
+                    bins_dir,
+                    seq,
+                    registry,
+                    python_sessions,
+                    fs_write_lock,
+                    *inner_op,
+                )
+            }
+            Err(reply) => reply,
+        },
         GuestOp::Read(req) => match canonical_workspace_root(workspace_root) {
             Ok(ws_canon) => exec_read_op(&ws_canon, req),
             Err(reply) => reply,
@@ -233,41 +273,11 @@ fn execute_guest_op_internal(
             Err(reply) => reply,
         },
         GuestOp::PythonRepl(req) => match canonical_workspace_root(workspace_root) {
-            Ok(ws_canon) => {
-                let timeout_ms = req.timeout_ms.unwrap_or(120_000).max(1);
-                let run_reply = exec_run_command_op(
-                    &ws_canon,
-                    bins_dir,
-                    seq,
-                    registry,
-                    "python3".to_string(),
-                    vec!["-c".to_string(), req.source],
-                    ".".to_string(),
-                    std::collections::BTreeMap::new(),
-                    timeout_ms,
-                    32 * 1024,
-                );
-                match run_reply {
-                    GuestOpReply::CommandDone(out) => GuestOpReply::PythonDone(PythonReplOutput {
-                        exit_code: out.exit_code,
-                        timed_out: out.timed_out,
-                        stdout: out.stdout,
-                        stderr: out.stderr,
-                        duration_ms: out.duration_ms,
-                    }),
-                    other @ (GuestOpReply::Handshaken { .. }
-                    | GuestOpReply::ReadDone { .. }
-                    | GuestOpReply::RgDone { .. }
-                    | GuestOpReply::EditDone { .. }
-                    | GuestOpReply::PythonDone(_)
-                    | GuestOpReply::DirModesCaptured { .. }
-                    | GuestOpReply::DirModesRestored
-                    | GuestOpReply::Cancelled { .. }
-                    | GuestOpReply::ShuttingDown
-                    | GuestOpReply::ModelError(_)
-                    | GuestOpReply::OsError { .. }) => other,
-                }
-            }
+            Ok(ws_canon) => python_sessions.exec_python_repl(&ws_canon, bins_dir, seq, registry, req),
+            Err(reply) => reply,
+        },
+        GuestOp::BashCommand(req) => match canonical_workspace_root(workspace_root) {
+            Ok(ws_canon) => exec_bash_command_op(&ws_canon, bins_dir, seq, registry, req),
             Err(reply) => reply,
         },
         GuestOp::RunCommand {
@@ -318,15 +328,25 @@ fn execute_guest_op_internal(
             if let Some(reg) = registry {
                 lock_unpoisoned(reg).kill_all();
             }
+            python_sessions.kill_all();
             GuestOpReply::ShuttingDown
         }
     }
 }
 
-/// Execute a single [`GuestOp`] rooted at `workspace_root`.
+/// Execute a single one-shot [`GuestOp`] rooted at `workspace_root`.
 #[must_use]
 pub fn execute_guest_op(workspace_root: &Path, op: GuestOp) -> GuestOpReply {
-    execute_guest_op_internal(workspace_root, None, None, None, None, op)
+    let ephemeral_python = PythonReplSessionManager::default();
+    execute_guest_op_internal(
+        workspace_root,
+        None,
+        None,
+        None,
+        &ephemeral_python,
+        None,
+        op,
+    )
 }
 
 fn parse_guest_cli_workspace_root() -> Result<PathBuf, std::io::Error> {
@@ -367,6 +387,7 @@ pub fn run_guest_stdio_main() -> ExitCode {
     let mut reader = BufReader::new(stdin.lock());
     let writer = Arc::new(Mutex::new(BufWriter::new(std::io::stdout())));
     let registry = Arc::new(Mutex::new(ActiveRunRegistry::default()));
+    let python_sessions = Arc::new(PythonReplSessionManager::default());
     let fs_write_lock = Arc::new(Mutex::new(()));
     let mut worker_handles: Vec<std::thread::JoinHandle<()>> = Vec::new();
 
@@ -403,11 +424,13 @@ pub fn run_guest_stdio_main() -> ExitCode {
             Ok(Some(env)) => env,
             Ok(None) => {
                 lock_unpoisoned(&registry).kill_all();
+                python_sessions.kill_all();
                 break;
             }
             Err(err) => {
                 let _ = writeln!(std::io::stderr(), "[portia-exo-guest] frame error: {err}");
                 lock_unpoisoned(&registry).kill_all();
+                python_sessions.kill_all();
                 exit_code = ExitCode::from(1);
                 break;
             }
@@ -422,6 +445,7 @@ pub fn run_guest_stdio_main() -> ExitCode {
                     None,
                     Some(envelope.seq),
                     Some(&registry),
+                    &python_sessions,
                     Some(&fs_write_lock),
                     GuestOp::Handshake { expected_version },
                 );
@@ -445,18 +469,22 @@ pub fn run_guest_stdio_main() -> ExitCode {
             }
             GuestOp::Shutdown => {
                 lock_unpoisoned(&registry).kill_all();
+                python_sessions.kill_all();
                 let _ = send_reply(&writer, envelope.seq, GuestOpReply::ShuttingDown);
                 break;
             }
-            other_op @ (GuestOp::Read(_)
+            other_op @ (GuestOp::Scoped { .. }
+            | GuestOp::Read(_)
             | GuestOp::Rg(_)
             | GuestOp::Edit(_)
             | GuestOp::PythonRepl(_)
+            | GuestOp::BashCommand(_)
             | GuestOp::RunCommand { .. }
             | GuestOp::CaptureDirModes { .. }
             | GuestOp::RestoreDirModes { .. }) => {
                 let ws = workspace_root.clone();
                 let reg = Arc::clone(&registry);
+                let py_mgr = Arc::clone(&python_sessions);
                 let fs_lock = Arc::clone(&fs_write_lock);
                 let out_writer = Arc::clone(&writer);
                 let seq = envelope.seq;
@@ -466,6 +494,7 @@ pub fn run_guest_stdio_main() -> ExitCode {
                         None,
                         Some(seq),
                         Some(&reg),
+                        &py_mgr,
                         Some(&fs_lock),
                         other_op,
                     );
@@ -497,15 +526,20 @@ pub fn run_guest_stdio_main() -> ExitCode {
     for handle in worker_handles {
         let _ = handle.join();
     }
+    python_sessions.kill_all();
     exit_code
 }
 
-/// Zero-Docker in-process [`GuestExecPort`] calling [`execute_guest_op`] directly against a host
-/// directory (`tempfile::TempDir`) for `< 1s` `cargo test` execution (`ADR-09`).
+/// Zero-Docker in-process [`GuestExecPort`] calling [`execute_guest_op_internal`] with persistent
+/// per-actor Python REPL sessions against a host directory (`tempfile::TempDir`) for `< 1s`
+/// `cargo test` execution (`ADR-09`).
 #[derive(Debug, Clone)]
 pub struct InProcessGuestPort {
     workspace_root: PathBuf,
     static_bins_dir: Option<PathBuf>,
+    active_runs: Arc<Mutex<ActiveRunRegistry>>,
+    python_sessions: Arc<PythonReplSessionManager>,
+    fs_write_lock: Arc<Mutex<()>>,
 }
 
 impl InProcessGuestPort {
@@ -514,6 +548,9 @@ impl InProcessGuestPort {
         Self {
             workspace_root: workspace_root.into(),
             static_bins_dir: None,
+            active_runs: Arc::new(Mutex::new(ActiveRunRegistry::default())),
+            python_sessions: Arc::new(PythonReplSessionManager::default()),
+            fs_write_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -533,8 +570,9 @@ impl InProcessGuestPort {
             &self.workspace_root,
             self.static_bins_dir.as_deref(),
             None,
-            None,
-            None,
+            Some(&self.active_runs),
+            &self.python_sessions,
+            Some(&self.fs_write_lock),
             op,
         );
         if let GuestOpReply::OsError {

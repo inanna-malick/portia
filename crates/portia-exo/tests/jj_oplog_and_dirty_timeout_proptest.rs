@@ -765,3 +765,333 @@ async fn workspace_lease_enforces_owned_paths_on_edit_and_rolls_back_bash_escape
         }
     ));
 }
+
+#[tokio::test]
+async fn multi_actor_jj_workspaces_auto_rebase_octo_merge_conflicts_and_rewind_repl_reset() {
+    let tmpl = template_repo();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    copy_dir_recursive(&tmpl.git_only_path, &repo);
+    std::fs::create_dir_all(repo.join("node_modules/.bin")).expect("mkdir node_modules/.bin");
+    std::fs::write(repo.join("node_modules/.bin/mock_tool"), b"#!/bin/sh\necho ok\n")
+        .expect("write mock_tool");
+
+    let mut sandbox = JjSandbox::init_or_attach(InProcessGuestPort::new(&repo), WorkspaceLease::default())
+        .await
+        .expect("init colocated jj");
+
+    // 1. Verify `Rewind` auto-resets the actor's persistent Python REPL session!
+    exec_edit(
+        &mut sandbox,
+        &EditRequest {
+            edits: NonEmptyVec::singleton(SingleFileEdit {
+                path: WorkspaceRelPath::new("src/cancel.rs").expect("path"),
+                old: "\"initial\"".to_string(),
+                new: "\"scaffold_v1\"".to_string(),
+                replace_all: false,
+            }),
+        },
+    )
+    .await
+    .expect("edit v1")
+    .expect("edit v1 ok");
+    exec_commit(
+        &mut sandbox,
+        TurnId(0),
+        &CommitRequest {
+            message: "scaffold v1".to_string(),
+            verify_cmd: NonEmptyVec::singleton("true".to_string()),
+        },
+    )
+    .await
+    .expect("commit t0")
+    .expect("commit t0 ok");
+
+    exec_python(
+        &mut sandbox,
+        &PythonRequest {
+            source: "ephemeral_state = 'mutated_after_t0'".to_string(),
+            timeout_ms: Some(5_000),
+        },
+    )
+    .await
+    .expect("py bind")
+    .expect("py bind ok");
+
+    exec_rewind(
+        &mut sandbox,
+        &RewindRequest {
+            to_turn: TurnId(0),
+            lesson: "verify repl session auto-reset on rewind".to_string(),
+        },
+    )
+    .await
+    .expect("rewind t0")
+    .expect("rewind t0 ok");
+
+    let py_after_rewind = exec_python(
+        &mut sandbox,
+        &PythonRequest {
+            source: "print('HAS_STATE=', 'ephemeral_state' in globals())".to_string(),
+            timeout_ms: Some(5_000),
+        },
+    )
+    .await
+    .expect("py check")
+    .expect("py check ok");
+    match py_after_rewind {
+        ExoToolOutcome::Ok {
+            rendered_wire_body, ..
+        } => assert!(
+            rendered_wire_body.contains("HAS_STATE= False"),
+            "Rewind must reset persistent Python REPL state, got: {rendered_wire_body}"
+        ),
+        other => panic!("unexpected python outcome: {other:?}"),
+    }
+
+    // 2. Spawn 2 disjoint secondary `jj` child workspaces (`tests/spec` ⋈ `impl/lib`) off `@scaffold`.
+    let spec_actor = ActorId::new("tests/spec").expect("spec_actor");
+    let impl_actor = ActorId::new("impl/lib").expect("impl_actor");
+    let mut spec_paths = BTreeSet::new();
+    spec_paths.insert(WorkspaceRelPath::new("tests").expect("tests"));
+    let mut impl_paths = BTreeSet::new();
+    impl_paths.insert(WorkspaceRelPath::new("src/lib.rs").expect("src/lib.rs"));
+
+    let spawned_spec = sandbox
+        .spawn_child_workspace(
+            &ActorId::root(),
+            &spec_actor,
+            WorkspaceLease {
+                actor_id: spec_actor.clone(),
+                owned_paths: OwnedPathSet::Prefixes(spec_paths),
+                read_only: false,
+            },
+        )
+        .await
+        .expect("spawn spec workspace");
+    let spawned_impl = sandbox
+        .spawn_child_workspace(
+            &ActorId::root(),
+            &impl_actor,
+            WorkspaceLease {
+                actor_id: impl_actor.clone(),
+                owned_paths: OwnedPathSet::Prefixes(impl_paths),
+                read_only: false,
+            },
+        )
+        .await
+        .expect("spawn impl workspace");
+
+    assert!(spawned_spec.wired_env["PATH"].contains("/opt/exo/bin"));
+    assert!(spawned_spec.wired_env["PATH"].contains("node_modules/.bin"));
+    assert!(spawned_spec.wired_env["PYTHONPATH"].contains("tests+spec"));
+    assert!(spawned_spec.wired_env["CARGO_TARGET_DIR"].starts_with("/tmp/exo-cargo-"));
+    assert_eq!(spawned_spec.wired_env["CUDA_VISIBLE_DEVICES"], "");
+    assert!(repo.join(&spawned_spec.workspace_rel_dir).join("node_modules").exists());
+
+    // 3. Each child edits its owned path inside its isolated secondary workspace.
+    sandbox.select_actor(&spec_actor).expect("select spec");
+    exec_edit(
+        &mut sandbox,
+        &EditRequest {
+            edits: NonEmptyVec::singleton(SingleFileEdit {
+                path: WorkspaceRelPath::new("tests/test_compute.rs").expect("path"),
+                old: String::new(),
+                new: "#[test]\nfn check_42() { assert_eq!(42, 42); }\n".to_string(),
+                replace_all: false,
+            }),
+        },
+    )
+    .await
+    .expect("spec edit io")
+    .expect("spec edit ok");
+
+    sandbox.select_actor(&impl_actor).expect("select impl");
+    exec_edit(
+        &mut sandbox,
+        &EditRequest {
+            edits: NonEmptyVec::singleton(SingleFileEdit {
+                path: WorkspaceRelPath::new("src/lib.rs").expect("path"),
+                old: "    1".to_string(),
+                new: "    42".to_string(),
+                replace_all: false,
+            }),
+        },
+    )
+    .await
+    .expect("impl edit io")
+    .expect("impl edit ok");
+
+    // 4. Parent updates `@scaffold` (`src/cancel.rs` -> `scaffold_v2`) and auto-rebases active children!
+    sandbox.select_actor(&ActorId::root()).expect("select root");
+    exec_edit(
+        &mut sandbox,
+        &EditRequest {
+            edits: NonEmptyVec::singleton(SingleFileEdit {
+                path: WorkspaceRelPath::new("src/cancel.rs").expect("path"),
+                old: "\"scaffold_v1\"".to_string(),
+                new: "\"scaffold_v2\"".to_string(),
+                replace_all: false,
+            }),
+        },
+    )
+    .await
+    .expect("root v2 edit")
+    .expect("root v2 ok");
+    exec_commit(
+        &mut sandbox,
+        TurnId(1),
+        &CommitRequest {
+            message: "scaffold v2".to_string(),
+            verify_cmd: NonEmptyVec::singleton("true".to_string()),
+        },
+    )
+    .await
+    .expect("root v2 commit")
+    .expect("root v2 commit ok");
+
+    let parent_v2_commit = sandbox
+        .actor_effective_commit(&ActorId::root())
+        .await
+        .expect("parent_v2_commit");
+    let rebased = sandbox
+        .rebase_children_onto_updated_scaffold(
+            &parent_v2_commit,
+            &[spec_actor.clone(), impl_actor.clone()],
+        )
+        .await
+        .expect("rebase children");
+    assert_eq!(rebased.len(), 2);
+    assert!(rebased.iter().all(|r| !r.has_conflicts));
+
+    // Both children see `scaffold_v2` in their secondary workspaces while keeping their own diffs!
+    let child_cancel = std::fs::read_to_string(
+        repo.join(&spawned_impl.workspace_rel_dir)
+            .join("src/cancel.rs"),
+    )
+    .expect("read rebased cancel.rs");
+    assert!(child_cancel.contains("scaffold_v2"));
+
+    // 5. Clean `OctoMerge` integrates both child commits into `root`!
+    let spec_commit = sandbox
+        .actor_effective_commit(&spec_actor)
+        .await
+        .expect("spec commit");
+    let impl_commit = sandbox
+        .actor_effective_commit(&impl_actor)
+        .await
+        .expect("impl commit");
+    let octo = sandbox
+        .octo_merge_children(
+            &ActorId::root(),
+            &[(spec_actor.clone(), spec_commit), (impl_actor.clone(), impl_commit)],
+            "octo-merge spec + impl",
+        )
+        .await
+        .expect("octo_merge_children");
+    assert!(!octo.has_conflicts, "conflicts: {:?}", octo.conflicted_paths);
+    assert!(repo.join("tests/test_compute.rs").is_file());
+    assert!(
+        std::fs::read_to_string(repo.join("src/lib.rs"))
+            .expect("read merged lib.rs")
+            .contains("42")
+    );
+
+    // 6. Conflicting child commits are detected cleanly by `octo_merge_children` without panicking,
+    // and restored in milliseconds via `rewind_to_op` before `finalize_to_git_head`!
+    let c1 = ActorId::new("conflict/left").expect("c1");
+    let c2 = ActorId::new("conflict/right").expect("c2");
+    sandbox
+        .spawn_child_workspace(
+            &ActorId::root(),
+            &c1,
+            WorkspaceLease {
+                actor_id: c1.clone(),
+                owned_paths: OwnedPathSet::Unrestricted,
+                read_only: false,
+            },
+        )
+        .await
+        .expect("spawn c1");
+    sandbox
+        .spawn_child_workspace(
+            &ActorId::root(),
+            &c2,
+            WorkspaceLease {
+                actor_id: c2.clone(),
+                owned_paths: OwnedPathSet::Unrestricted,
+                read_only: false,
+            },
+        )
+        .await
+        .expect("spawn c2");
+
+    sandbox.select_actor(&c1).expect("select c1");
+    exec_edit(
+        &mut sandbox,
+        &EditRequest {
+            edits: NonEmptyVec::singleton(SingleFileEdit {
+                path: WorkspaceRelPath::new("src/lib.rs").expect("path"),
+                old: "    42".to_string(),
+                new: "    101".to_string(),
+                replace_all: false,
+            }),
+        },
+    )
+    .await
+    .expect("c1 edit")
+    .expect("c1 ok");
+
+    sandbox.select_actor(&c2).expect("select c2");
+    exec_edit(
+        &mut sandbox,
+        &EditRequest {
+            edits: NonEmptyVec::singleton(SingleFileEdit {
+                path: WorkspaceRelPath::new("src/lib.rs").expect("path"),
+                old: "    42".to_string(),
+                new: "    202".to_string(),
+                replace_all: false,
+            }),
+        },
+    )
+    .await
+    .expect("c2 edit")
+    .expect("c2 ok");
+
+    sandbox.select_actor(&ActorId::root()).expect("select root");
+    let c1_sha = sandbox.actor_effective_commit(&c1).await.expect("c1 sha");
+    let c2_sha = sandbox.actor_effective_commit(&c2).await.expect("c2 sha");
+    let conflict_merge = sandbox
+        .octo_merge_children(
+            &ActorId::root(),
+            &[(c1.clone(), c1_sha), (c2.clone(), c2_sha)],
+            "conflict merge",
+        )
+        .await
+        .expect("conflict octo_merge_children");
+    assert!(conflict_merge.has_conflicts, "expected jj conflict detection");
+    assert!(
+        conflict_merge
+            .conflicted_paths
+            .contains(&WorkspaceRelPath::new("src/lib.rs").expect("path")),
+        "expected src/lib.rs in {:?}",
+        conflict_merge.conflicted_paths
+    );
+
+    // Restore pre-conflict op and finalize clean Git `HEAD`.
+    sandbox
+        .rewind_to_op(&conflict_merge.pre_merge_op_id)
+        .await
+        .expect("rewind pre-conflict op");
+    let final_head = sandbox
+        .finalize_to_git_head()
+        .await
+        .expect("finalize_to_git_head");
+    assert_ne!(final_head, sandbox.base_git_rev());
+    let git_head = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(&repo)
+        .output()
+        .expect("git rev-parse HEAD");
+    assert_eq!(String::from_utf8_lossy(&git_head.stdout).trim(), final_head);
+}

@@ -236,18 +236,9 @@ fn deepswe_manifest_importer_verifies_frozen_sha256_contracts_and_canary5_filter
     let cfg = GymRunConfig {
         manifest_json: Some(manifest_out.clone()),
         import_from_deepswe: Some(tmp.path().to_path_buf()),
-        deepswe_split_json: None,
         suite: GymSuiteFilter::Canary5,
-        model: "thinkingmachines/Inkling-2-Mini".to_string(),
-        cartridge: None,
-        worker_cmd: None,
         effort: TmlReasoningEffort::HIGH,
-        max_turns: 40,
-        jobs: 1,
-        out_json: None,
-        failures_jsonl: None,
-        trace_jsonl: None,
-        visit48_sidecar_dir: None,
+        ..GymRunConfig::default()
     };
 
     let report = run_gym_command(&cfg).expect("offline --import-from-deepswe");

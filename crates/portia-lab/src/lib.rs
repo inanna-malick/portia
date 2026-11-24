@@ -10,14 +10,21 @@ pub mod synth_user;
 pub(crate) mod worker_pool;
 
 pub use gym_cmd::{
-    build_gym_forensic_packet, compute_dev_split_sha256, compute_tests_dir_sha16,
-    ensure_cached_verifier_image, extract_ctrf_failed_tests, import_deepswe_manifest,
-    load_gym_manifest_json, parse_verifier_reward_strict, run_gym_command,
-    run_separate_verifier_container, CtrfFailedTest, DeepSweTaskManifest, DeepSweTaskSpec,
+    append_orthonormal_visit41_direction, bisect_jj_milestones, build_gym_forensic_packet,
+    canonical_deepswe_113_vault, classify_repo_ecosystem, compute_dev_split_sha256,
+    compute_k_div_first_diff, compute_tests_dir_sha16, ensure_cached_verifier_image,
+    extract_ctrf_failed_tests, extract_jj_milestones_from_turns, extract_repo_slug,
+    import_deepswe_manifest, load_gym_manifest_json, mine_visit41_siblings_at_turn,
+    parse_verifier_reward_strict, partition_tasks_leave_repo_out, rewrite_prompt_git_to_jj,
+    run_actor_scheduler_gym_episode, run_gym_command, run_separate_verifier_container,
+    visit41_site_coord, CtrfFailedTest, DeepSweTaskManifest, DeepSweTaskSpec, ExoEpisodeRow,
     FinalizedPatchReceipt, GymEpisodeFinalizer, GymEpisodeForensicPacket, GymError,
     GymFinalizerError, GymManifestError, GymRunConfig, GymSuiteFilter, GymSweepReport,
-    GymVerifierError, GymVerifierReceipt, GymVerifierVerdict, CANARY_5_TASK_IDS,
-    DEEPSWE_MANIFEST_SCHEMA_VERSION, FROZEN_DEEPSWE_DEV30_SHA256, GYM_SWEEP_REPORT_SCHEMA_VERSION,
+    GymTraceDeck, GymVerifierError, GymVerifierReceipt, GymVerifierVerdict, JjBisectOutcome,
+    JjMilestoneNode, MinedSiblingRollout, RepoDisjointVaultPartition, RepoEcosystem,
+    SiblingMiningReceipt, ALL_DEEPSWE_113_TASK_IDS, CANARY_5_TASK_IDS,
+    DEEPSWE_MANIFEST_SCHEMA_VERSION, DEFAULT_VAULT_SPLIT_SEED, EXO_JJ_WORKSPACE_GUIDANCE,
+    FROZEN_DEEPSWE_DEV30_SHA256, GYM_SWEEP_REPORT_SCHEMA_VERSION, LEAVE_REPO_OUT_FOLD_COUNT,
 };
 
 pub use lab_cli::{

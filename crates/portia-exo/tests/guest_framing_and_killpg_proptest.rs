@@ -4,11 +4,12 @@
 
 use portia_exo::sandbox::{
     decode_guest_frame, encode_guest_frame, read_guest_frame_async, ContainerGuestClient,
-    GuestEnvelope, GuestExecPort, GuestOp, GuestOpReply, GUEST_PROTOCOL_VERSION,
-    MAX_GUEST_FRAME_BYTES,
+    GuestBashRequest, GuestEnvelope, GuestExecPort, GuestOp, GuestOpReply, GuestPythonReplRequest,
+    DEFAULT_BASH_MAX_INLINE_LINES, DEFAULT_BASH_PREVIEW_EDGE_LINES, EDIT_CONTEXT_RADIUS_LINES,
+    GUEST_PROTOCOL_VERSION, MAX_GUEST_FRAME_BYTES,
 };
 use portia_exo::{
-    EditRequest, HarnessInternalError, LineSpanSpec, ModelVisibleToolError, NonEmptyVec,
+    ActorId, EditRequest, HarnessInternalError, LineSpanSpec, ModelVisibleToolError, NonEmptyVec,
     ReadRequest, RgRequest, SingleFileEdit, WorkspaceRelPath,
 };
 use proptest::prelude::*;
@@ -556,4 +557,284 @@ fn guest_wire_rejects_oversized_and_truncated_frames() {
         assert!(read_guest_frame_async::<_, GuestEnvelope>(&mut r_trunc).await.is_err());
     });
     let _ = Path::new("");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stateful_python_repl_persists_globals_scrubs_cuda_and_recovers_after_killpg_timeout() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(ws.join("src")).expect("mkdir src");
+    std::fs::write(
+        ws.join("src/helper_mod.py"),
+        b"def triple(val: int) -> int:\n    return val * 3\n",
+    )
+    .expect("write helper_mod.py");
+
+    let client = ContainerGuestClient::spawn_local_guest_process(&guest_bin_path(), &ws)
+        .await
+        .expect("spawn guest");
+
+    // 1. Turn 1 on `root`: import from `<ws>/src`, verify CUDA scrub, bind `acc = 42`, tail-eval `acc`.
+    let r1 = client
+        .exec_guest_op(GuestOp::PythonRepl(GuestPythonReplRequest {
+            actor_id: ActorId::root(),
+            cwd: ".".to_string(),
+            source: concat!(
+                "import os, helper_mod\n",
+                "acc = helper_mod.triple(14)\n",
+                "cuda_vis = os.environ.get('CUDA_VISIBLE_DEVICES')\n",
+                "cuda_leaks = [k for k in os.environ if k.startswith(('CUDA_', 'NVIDIA_', 'PYTORCH_CUDA_')) and k != 'CUDA_VISIBLE_DEVICES']\n",
+                "print(f'vis={cuda_vis!r} leaks={cuda_leaks}')\n",
+                "acc\n"
+            )
+            .to_string(),
+            timeout_ms: Some(5_000),
+            reset_session: false,
+        }))
+        .await
+        .expect("turn 1 python");
+    match r1 {
+        GuestOpReply::PythonDone(out) => {
+            assert!(!out.timed_out);
+            assert_eq!(out.exit_code, Some(0), "stderr: {}", out.stderr);
+            assert!(out.stdout.contains("vis='' leaks=[]"), "stdout: {:?}", out.stdout);
+            assert!(out.stdout.trim_end().ends_with("42"), "stdout: {:?}", out.stdout);
+        }
+        other => panic!("expected PythonDone, got {other:?}"),
+    }
+
+    // 2. Turn 2 on `root`: `acc` and `helper_mod` persist across turns without re-importing!
+    let r2 = client
+        .exec_guest_op(GuestOp::PythonRepl(GuestPythonReplRequest {
+            actor_id: ActorId::root(),
+            cwd: ".".to_string(),
+            source: "acc += helper_mod.triple(3)\nacc".to_string(),
+            timeout_ms: Some(5_000),
+            reset_session: false,
+        }))
+        .await
+        .expect("turn 2 python");
+    match r2 {
+        GuestOpReply::PythonDone(out) => {
+            assert_eq!(out.exit_code, Some(0));
+            assert_eq!(out.stdout.trim(), "51");
+        }
+        other => panic!("expected PythonDone, got {other:?}"),
+    }
+
+    // 3. Separate `ActorId` (`spec/tester`) gets a completely isolated Python REPL process!
+    let child_actor = ActorId::new("spec/tester").expect("child actor");
+    let r_child = client
+        .exec_guest_op(GuestOp::PythonRepl(GuestPythonReplRequest {
+            actor_id: child_actor.clone(),
+            cwd: ".".to_string(),
+            source: "'acc' in globals()".to_string(),
+            timeout_ms: Some(5_000),
+            reset_session: false,
+        }))
+        .await
+        .expect("child python");
+    match r_child {
+        GuestOpReply::PythonDone(out) => {
+            assert_eq!(out.exit_code, Some(0));
+            assert_eq!(out.stdout.trim(), "False");
+        }
+        other => panic!("expected PythonDone, got {other:?}"),
+    }
+
+    // 4. Hung cell spawning SIGTERM-ignoring grandchild times out via `killpg(SIGKILL)` without
+    // hanging the `portia-exo-guest` stdio pipe, and cleanly respawns on the next turn!
+    let late_sentinel = ws.join("late_py_child");
+    let hang_started = Instant::now();
+    let r_hang = client
+        .exec_guest_op(GuestOp::PythonRepl(GuestPythonReplRequest {
+            actor_id: ActorId::root(),
+            cwd: ".".to_string(),
+            source: format!(
+                "import signal, subprocess, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\nsubprocess.Popen(['sh', '-c', 'trap \"\" TERM; sleep 10; touch {}'])\ntime.sleep(10)\n",
+                late_sentinel.display()
+            ),
+            timeout_ms: Some(50),
+            reset_session: false,
+        }))
+        .await
+        .expect("hung python");
+    let hang_elapsed = hang_started.elapsed();
+    assert!(
+        hang_elapsed < Duration::from_millis(400),
+        "PythonRepl timeout + killpg took {hang_elapsed:?}"
+    );
+    match r_hang {
+        GuestOpReply::PythonDone(out) => assert!(out.timed_out),
+        other => panic!("expected timed_out PythonDone, got {other:?}"),
+    }
+
+    // 5. Same guest pipe immediately executes a fresh respawned `root` session (`acc` cleared),
+    // while `spec/tester` remained untouched; then `reset_session: true` clears `fresh_var`.
+    let r_recover = client
+        .exec_guest_op(GuestOp::PythonRepl(GuestPythonReplRequest {
+            actor_id: ActorId::root(),
+            cwd: ".".to_string(),
+            source: "fresh_var = 77\n('acc' in globals(), fresh_var)".to_string(),
+            timeout_ms: Some(5_000),
+            reset_session: false,
+        }))
+        .await
+        .expect("recovered python");
+    match r_recover {
+        GuestOpReply::PythonDone(out) => {
+            assert!(!out.timed_out);
+            assert_eq!(out.exit_code, Some(0));
+            assert_eq!(out.stdout.trim(), "(False, 77)");
+        }
+        other => panic!("expected recovered PythonDone, got {other:?}"),
+    }
+
+    let r_reset = client
+        .exec_guest_op(GuestOp::PythonRepl(GuestPythonReplRequest {
+            actor_id: ActorId::root(),
+            cwd: ".".to_string(),
+            source: "'fresh_var' in globals()".to_string(),
+            timeout_ms: Some(5_000),
+            reset_session: true,
+        }))
+        .await
+        .expect("reset python");
+    match r_reset {
+        GuestOpReply::PythonDone(out) => {
+            assert_eq!(out.exit_code, Some(0));
+            assert_eq!(out.stdout.trim(), "False");
+        }
+        other => panic!("expected reset PythonDone, got {other:?}"),
+    }
+
+    assert!(!late_sentinel.exists(), "killpg must reap Python grandchild");
+    client.shutdown().await.expect("shutdown");
+}
+
+#[test]
+fn edit_returns_plus_minus_15_numbered_context_and_bash_spills_over_500_lines() {
+    assert_eq!(EDIT_CONTEXT_RADIUS_LINES, 15);
+    assert_eq!(DEFAULT_BASH_MAX_INLINE_LINES, 500);
+    assert_eq!(DEFAULT_BASH_PREVIEW_EDGE_LINES, 40);
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut initial = String::new();
+    for idx in 1..=100usize {
+        initial.push_str(&format!("orig_line_{idx:03}\n"));
+    }
+    std::fs::write(tmp.path().join("module.py"), initial.as_bytes()).expect("write module.py");
+
+    // Multi-hunk edit: hunk 1 expands line 25 into 2 lines (25..=26), shifting line 80 -> line 81!
+    let edit_reply = portia_exo::sandbox::execute_guest_op(
+        tmp.path(),
+        GuestOp::Edit(EditRequest {
+            edits: NonEmptyVec::from_head_tail(
+                SingleFileEdit {
+                    path: WorkspaceRelPath::new("module.py").expect("path"),
+                    old: "orig_line_025".to_string(),
+                    new: "patched_025_a\npatched_025_b".to_string(),
+                    replace_all: false,
+                },
+                [SingleFileEdit {
+                    path: WorkspaceRelPath::new("module.py").expect("path"),
+                    old: "orig_line_080".to_string(),
+                    new: "patched_080_shifted".to_string(),
+                    replace_all: false,
+                }],
+            ),
+        }),
+    );
+
+    match edit_reply {
+        GuestOpReply::EditDone {
+            touched_paths,
+            context_preview,
+        } => {
+            assert_eq!(touched_paths.as_slice().len(), 1);
+            assert!(context_preview.starts_with("=== module.py ===\n"));
+            // Hunk 1 at lines 25..=26 -> ±15 window is lines 10..=41.
+            assert!(context_preview.contains("    10\torig_line_010"));
+            assert!(context_preview.contains("    25\tpatched_025_a"));
+            assert!(context_preview.contains("    26\tpatched_025_b"));
+            assert!(context_preview.contains("    41\torig_line_040"));
+            // Hunk 2 shifted to line 81 -> ±15 window is lines 66..=96, separated by `...`.
+            assert!(context_preview.contains("\n...\n    66\torig_line_065"));
+            assert!(context_preview.contains("    81\tpatched_080_shifted"));
+            assert!(context_preview.contains("    96\torig_line_095"));
+            assert!(!context_preview.contains("     9\t"));
+            assert!(!context_preview.contains("    42\t"));
+            assert!(!context_preview.contains("    65\t"));
+            assert!(!context_preview.contains("    97\t"));
+        }
+        other => panic!("expected EditDone, got {other:?}"),
+    }
+
+    // `bash` <= 500 lines returns intact without spilling.
+    let inline_reply = portia_exo::sandbox::execute_guest_op(
+        tmp.path(),
+        GuestOp::BashCommand(GuestBashRequest {
+            cmd: "i=1; while [ $i -le 500 ]; do printf 'OK_%04d\\n' \"$i\"; i=$((i+1)); done"
+                .to_string(),
+            cwd: ".".to_string(),
+            env: BTreeMap::new(),
+            timeout_ms: 10_000,
+            turn_index: 701,
+            max_inline_lines: DEFAULT_BASH_MAX_INLINE_LINES,
+            preview_edge_lines: DEFAULT_BASH_PREVIEW_EDGE_LINES,
+        }),
+    );
+    match inline_reply {
+        GuestOpReply::CommandDone(out) => {
+            assert_eq!(out.exit_code, Some(0));
+            assert!(out.stdout_spilled_path.is_none());
+            assert_eq!(out.stdout.lines().count(), 500);
+            assert!(out.stdout.contains("OK_0250"));
+        }
+        other => panic!("expected inline CommandDone, got {other:?}"),
+    }
+
+    // `bash` > 500 lines spills to `/tmp/exo_cmd_t{N}.log` and returns 40 header + 40 tail lines!
+    let spill_turn = 702_991u32;
+    let expected_spill_path = format!("/tmp/exo_cmd_t{spill_turn}.log");
+    let _ = std::fs::remove_file(&expected_spill_path);
+    let spilled_reply = portia_exo::sandbox::execute_guest_op(
+        tmp.path(),
+        GuestOp::BashCommand(GuestBashRequest {
+            cmd: "i=1; while [ $i -le 620 ]; do printf 'SP_%04d\\n' \"$i\"; i=$((i+1)); done"
+                .to_string(),
+            cwd: ".".to_string(),
+            env: BTreeMap::new(),
+            timeout_ms: 10_000,
+            turn_index: spill_turn,
+            max_inline_lines: DEFAULT_BASH_MAX_INLINE_LINES,
+            preview_edge_lines: DEFAULT_BASH_PREVIEW_EDGE_LINES,
+        }),
+    );
+    match spilled_reply {
+        GuestOpReply::CommandDone(out) => {
+            assert_eq!(out.exit_code, Some(0));
+            assert_eq!(
+                out.stdout_spilled_path.as_deref(),
+                Some(expected_spill_path.as_str())
+            );
+            let preview_lines: Vec<&str> = out.stdout.lines().collect();
+            assert_eq!(preview_lines.len(), 81, "40 header + 1 pointer + 40 tail");
+            assert_eq!(preview_lines[0], "SP_0001");
+            assert_eq!(preview_lines[39], "SP_0040");
+            assert!(
+                preview_lines[40].contains(&expected_spill_path)
+                    && preview_lines[40].contains("620 lines"),
+                "pointer line: {}",
+                preview_lines[40]
+            );
+            assert_eq!(preview_lines[41], "SP_0581");
+            assert_eq!(preview_lines[80], "SP_0620");
+
+            let full_log = std::fs::read_to_string(&expected_spill_path).expect("read spill log");
+            assert_eq!(full_log.lines().count(), 620);
+            let _ = std::fs::remove_file(&expected_spill_path);
+        }
+        other => panic!("expected spilled CommandDone, got {other:?}"),
+    }
 }

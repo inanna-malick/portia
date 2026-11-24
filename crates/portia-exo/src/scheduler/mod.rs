@@ -1,6 +1,20 @@
 //! Typed `ActorScheduler` rail couplers (`ActorNodeId`, `SupervisorMailboxMsg`,
-//! `ActorTurnOutcome`, `ActorSchedulerConfig`, `SchedulerError`) for recursive `jj`-isolated
-//! Parent-Hub supervision (Station `U3`).
+//! `ActorTurnOutcome`, `ActorSchedulerConfig`, `SchedulerError`) and coalgebraic Parent-Hub
+//! execution engine for recursive `jj`-isolated supervision (Station `U3`).
+
+pub mod boot;
+pub mod engine;
+
+pub use boot::{
+    boot_cached_clone_child, boot_doorway_fresh_child, boot_root_actor_slot, build_subagent_charter,
+    count_turn_records_in_tree, encode_plain_utf8_bytes, estimate_charter_tokens,
+    find_overlapping_owned_path, resolve_fold_pin_cache, validate_disjoint_sibling_leases,
+    DoorwayCharter, EXO_DOORWAY_CHARTER_MAX_TOKENS,
+};
+pub use engine::{
+    derive_turn_rng_seed, ActorNodeState, ActorRunStatus, ActorScheduler, ActorTurnStreamRecord,
+    PenSpanWindow, SchedulerRunReceipt,
+};
 
 use crate::error::HarnessInternalError;
 use crate::types::{

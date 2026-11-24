@@ -1,6 +1,9 @@
 //! Tool execution combinators over [`super::JjSandbox`] and [`super::GuestExecPort`].
 
-use super::guest_protocol::{GuestExecPort, GuestOp, GuestOpReply};
+use super::guest_protocol::{
+    GuestBashRequest, GuestExecPort, GuestOp, GuestOpReply, GuestPythonReplRequest,
+    DEFAULT_BASH_MAX_INLINE_LINES, DEFAULT_BASH_PREVIEW_EDGE_LINES,
+};
 use super::jj_dag::JjSandbox;
 use crate::error::{HarnessInternalError, ModelVisibleToolError};
 use crate::types::{
@@ -11,7 +14,6 @@ use portia_core::exo::ExoChannel;
 use std::collections::BTreeMap;
 
 const DEFAULT_BASH_TIMEOUT_MS: u64 = 120_000;
-const DEFAULT_BASH_SPILL_LIMIT_BYTES: usize = 32 * 1024;
 
 /// Recoverable tool execution outcome (`Ok(ExoToolOutcome)` or `Err(ModelVisibleToolError)`
 /// rendered into `<|message_tool|>`), distinct from fail-closed [`HarnessInternalError`].
@@ -98,7 +100,7 @@ pub async fn execute_exo_tool_call<P: GuestExecPort>(
         ExoToolCall::Read(req) => exec_read(sandbox, req).await,
         ExoToolCall::Rg(req) => exec_rg(sandbox, req).await,
         ExoToolCall::Edit(req) => exec_edit(sandbox, req).await,
-        ExoToolCall::Bash(req) => exec_bash(sandbox, req).await,
+        ExoToolCall::Bash(req) => exec_bash_at_turn(sandbox, turn_id, req).await,
         ExoToolCall::Python(req) => exec_python(sandbox, req).await,
         ExoToolCall::Commit(req) => exec_commit(sandbox, turn_id, req).await,
         ExoToolCall::Rewind(req) => exec_rewind(sandbox, req).await,
@@ -123,8 +125,7 @@ pub async fn exec_read<P: GuestExecPort>(
     req: &ReadRequest,
 ) -> Result<ExoToolExecResult, HarnessInternalError> {
     let reply = sandbox
-        .port()
-        .exec_guest_op(GuestOp::Read(req.clone()))
+        .exec_active_guest_op(GuestOp::Read(req.clone()))
         .await?;
 
     let (excerpts, continuation) = match reply {
@@ -187,8 +188,7 @@ pub async fn exec_rg<P: GuestExecPort>(
     req: &RgRequest,
 ) -> Result<ExoToolExecResult, HarnessInternalError> {
     let reply = sandbox
-        .port()
-        .exec_guest_op(GuestOp::Rg(req.clone()))
+        .exec_active_guest_op(GuestOp::Rg(req.clone()))
         .await?;
 
     let (formatted_matches, match_count, next_offset) = match reply {
@@ -262,8 +262,7 @@ pub async fn exec_edit<P: GuestExecPort>(
 
     let digest_before = sandbox.tracked_tree_digest().await?;
     let reply = sandbox
-        .port()
-        .exec_guest_op(GuestOp::Edit(req.clone()))
+        .exec_active_guest_op(GuestOp::Edit(req.clone()))
         .await?;
 
     let (touched_paths, context_preview) = match reply {
@@ -311,6 +310,14 @@ pub async fn exec_bash<P: GuestExecPort>(
     sandbox: &mut JjSandbox<P>,
     req: &BashRequest,
 ) -> Result<ExoToolExecResult, HarnessInternalError> {
+    exec_bash_at_turn(sandbox, TurnId(0), req).await
+}
+
+pub async fn exec_bash_at_turn<P: GuestExecPort>(
+    sandbox: &mut JjSandbox<P>,
+    turn_id: TurnId,
+    req: &BashRequest,
+) -> Result<ExoToolExecResult, HarnessInternalError> {
     if sandbox.lease().read_only {
         return Ok(Err(ModelVisibleToolError::IllegalToolCall {
             tool: ExoChannel::Bash.as_str().to_string(),
@@ -322,15 +329,15 @@ pub async fn exec_bash<P: GuestExecPort>(
     let timeout_ms = req.timeout_ms.unwrap_or(DEFAULT_BASH_TIMEOUT_MS).max(1);
 
     let reply = sandbox
-        .port()
-        .exec_guest_op(GuestOp::RunCommand {
-            program: "sh".to_string(),
-            args: vec!["-c".to_string(), req.cmd.clone()],
+        .exec_active_guest_op(GuestOp::BashCommand(GuestBashRequest {
+            cmd: req.cmd.clone(),
             cwd: ".".to_string(),
-            env: BTreeMap::new(),
+            env: sandbox.active_wired_env(),
             timeout_ms,
-            spill_limit_bytes: DEFAULT_BASH_SPILL_LIMIT_BYTES,
-        })
+            turn_index: turn_id.0,
+            max_inline_lines: DEFAULT_BASH_MAX_INLINE_LINES,
+            preview_edge_lines: DEFAULT_BASH_PREVIEW_EDGE_LINES,
+        }))
         .await?;
 
     let exec_out = match reply {
@@ -418,6 +425,14 @@ pub async fn exec_python<P: GuestExecPort>(
     sandbox: &mut JjSandbox<P>,
     req: &PythonRequest,
 ) -> Result<ExoToolExecResult, HarnessInternalError> {
+    exec_python_with_reset(sandbox, req, false).await
+}
+
+pub async fn exec_python_with_reset<P: GuestExecPort>(
+    sandbox: &mut JjSandbox<P>,
+    req: &PythonRequest,
+    reset_session: bool,
+) -> Result<ExoToolExecResult, HarnessInternalError> {
     if sandbox.lease().read_only {
         return Ok(Err(ModelVisibleToolError::IllegalToolCall {
             tool: ExoChannel::Python.as_str().to_string(),
@@ -428,10 +443,12 @@ pub async fn exec_python<P: GuestExecPort>(
     let digest_before = sandbox.tracked_tree_digest().await?;
     let timeout_ms = req.timeout_ms.unwrap_or(DEFAULT_BASH_TIMEOUT_MS).max(1);
     let reply = sandbox
-        .port()
-        .exec_guest_op(GuestOp::PythonRepl(PythonRequest {
+        .exec_active_guest_op(GuestOp::PythonRepl(GuestPythonReplRequest {
+            actor_id: sandbox.active_actor().clone(),
+            cwd: ".".to_string(),
             source: req.source.clone(),
             timeout_ms: Some(timeout_ms),
+            reset_session,
         }))
         .await?;
 
@@ -565,6 +582,12 @@ pub async fn exec_rewind<P: GuestExecPort>(
     match sandbox.rewind_workspace(req.to_turn).await? {
         Err(model_err) => Ok(Err(model_err)),
         Ok(restored) => {
+            let actor_id = sandbox.active_actor().clone();
+            let _ = sandbox
+                .exec_active_guest_op(GuestOp::PythonRepl(GuestPythonReplRequest::reset_only(
+                    actor_id, ".",
+                )))
+                .await?;
             let rendered = format!(
                 "rewound workspace to {} (change_id={}, op_id={}); lesson: {}",
                 restored.id.turn_id,

@@ -196,6 +196,21 @@ pub enum LabCommands {
         /// Optional output directory for `48`-visit `.safetensors` activation sidecars (`ADR-03`, `ADR-10`).
         #[arg(long)]
         visit48_sidecar_dir: Option<PathBuf>,
+        /// Explicit cliff guard unsealing the `Blind-83` holdout vault (`Spec 02 §1`).
+        #[arg(long)]
+        unseal_blind_83: bool,
+        /// Optional streaming `turns_stream.jsonl` output path recording `(actor_id, turn_id, channel, bank_spans, jj_op_id, rng_seed)`.
+        #[arg(long)]
+        turns_stream_jsonl: Option<PathBuf>,
+        /// Optional SQLite trace deck path (`exo_episodes` + `exo_turns` via `sqlx`).
+        #[arg(long)]
+        sqlite_trace_db: Option<PathBuf>,
+        /// Number of `Visit-41` QR-deflated sibling rollouts to mine at `t - 1` on failed episodes (`0` disables).
+        #[arg(long = "mine-siblings", default_value_t = 0)]
+        mine_siblings: usize,
+        /// Base deterministic RNG seed for `ActorScheduler` and vault splits.
+        #[arg(long, default_value_t = crate::gym_cmd::DEFAULT_VAULT_SPLIT_SEED)]
+        seed: u64,
     },
 }
 
@@ -676,6 +691,11 @@ pub fn execute_lab_command(command: LabCommands) -> Result<()> {
             failures_jsonl,
             trace_jsonl,
             visit48_sidecar_dir,
+            unseal_blind_83,
+            turns_stream_jsonl,
+            sqlite_trace_db,
+            mine_siblings,
+            seed,
         } => {
             let parsed_effort = portia_core::TmlReasoningEffort::parse_preset_or_decimal(&effort)
                 .ok_or_else(|| {
@@ -698,6 +718,11 @@ pub fn execute_lab_command(command: LabCommands) -> Result<()> {
                 failures_jsonl,
                 trace_jsonl,
                 visit48_sidecar_dir,
+                unseal_blind_83,
+                turns_stream_jsonl,
+                sqlite_trace_db,
+                mine_siblings_k: mine_siblings,
+                seed,
             };
             let report = crate::gym_cmd::run_gym_command(&cfg)?;
             let json_txt = serde_json::to_string_pretty(&report)?;

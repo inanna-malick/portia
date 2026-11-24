@@ -18,6 +18,8 @@ pub enum GymManifestError {
     InvalidTaskContract { task_id: String, detail: String },
     #[error("suite filter {filter:?} matched zero tasks")]
     EmptySuiteSelection { filter: String },
+    #[error("Blind-83 holdout vault is sealed for {target:?} (pass `--unseal-blind-83` explicitly to unseal)")]
+    BlindVaultSealed { target: String },
 }
 
 #[derive(Debug, Error)]
@@ -58,7 +60,11 @@ pub enum GymError {
     #[error(transparent)]
     ExoHarness(#[from] portia_exo::HarnessInternalError),
     #[error(transparent)]
+    ExoScheduler(#[from] portia_exo::SchedulerError),
+    #[error(transparent)]
     Runtime(#[from] portia_runtime::RuntimeError),
+    #[error("SQLite trace deck error: {0}")]
+    Sqlite(#[from] sqlx::Error),
     #[error("gym I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("JSON serialization error: {0}")]

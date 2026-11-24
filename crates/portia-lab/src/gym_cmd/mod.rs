@@ -4,6 +4,8 @@ pub mod error;
 pub mod finalizer;
 pub mod forensics;
 pub mod manifest;
+pub mod partition;
+pub mod trace_deck;
 pub mod verifier;
 
 pub use error::{GymError, GymFinalizerError, GymManifestError, GymVerifierError};
@@ -13,6 +15,18 @@ pub use manifest::{
     compute_dev_split_sha256, compute_tests_dir_sha16, import_deepswe_manifest,
     load_gym_manifest_json, DeepSweTaskManifest, DeepSweTaskSpec, GymSuiteFilter,
     CANARY_5_TASK_IDS, DEEPSWE_MANIFEST_SCHEMA_VERSION, FROZEN_DEEPSWE_DEV30_SHA256,
+};
+pub use partition::{
+    canonical_deepswe_113_vault, classify_repo_ecosystem, extract_repo_slug,
+    partition_tasks_leave_repo_out, rewrite_prompt_git_to_jj, RepoDisjointVaultPartition,
+    RepoEcosystem, ALL_DEEPSWE_113_TASK_IDS, DEFAULT_VAULT_SPLIT_SEED, EXO_JJ_WORKSPACE_GUIDANCE,
+    LEAVE_REPO_OUT_FOLD_COUNT,
+};
+pub use trace_deck::{
+    append_orthonormal_visit41_direction, bisect_jj_milestones, compute_k_div_first_diff,
+    extract_jj_milestones_from_turns, mine_visit41_siblings_at_turn, visit41_site_coord,
+    ExoEpisodeRow, GymTraceDeck, JjBisectOutcome, JjMilestoneNode, MinedSiblingRollout,
+    SiblingMiningReceipt,
 };
 pub use verifier::{
     ensure_cached_verifier_image, extract_ctrf_failed_tests, parse_verifier_reward_strict,
@@ -34,9 +48,12 @@ use portia_core::relay::protocol::{ExoIsaTurnAction, InklingExoIsaProtocol};
 use portia_core::relay::{CompletedRelayTurn, RelayPhase};
 use portia_core::{
     CartridgeBank, ExoRoleStance, KvPrefillDisposition, LotlNormalizedWireChunk, PenOwner,
-    PrefillSegmentKind, SessionInterruptReply, TmlReasoningEffort,
+    PrefillSegmentKind, TmlReasoningEffort,
 };
 use portia_exo::sandbox::execute_exo_tool_call;
+use portia_exo::scheduler::{
+    ActorScheduler, ActorSchedulerConfig, ActorTurnStreamRecord, SchedulerRunReceipt,
+};
 use portia_exo::{
     advance, evaluate_fold_program, flatten_token_tape, parse_channel_payload, parse_fold_program,
     ActorId, BashRequest, CommitRequest, ContainerGuestClient, ContextNode, ContextTree,
@@ -49,9 +66,8 @@ use portia_exo::{
     DEFAULT_MAX_TOOL_PAYLOAD_TOKENS,
 };
 use portia_runtime::{
-    drive_episode_async, resolve_default_cartridge_label_for_model, spawn_configured_worker,
-    EpisodeConfig, EpisodeReplayTape, EpisodeStep, ExecActionDemand, RuntimeError,
-    SessionResetPolicy, StdioQwenWorkerClient, WorkerTransport,
+    resolve_default_cartridge_label_for_model, spawn_configured_worker, EpisodeConfig,
+    ExecActionDemand, RuntimeError, SessionResetPolicy, StdioQwenWorkerClient, WorkerTransport,
 };
 use serde::{Deserialize, Serialize};
 use std::io::Write;
@@ -66,6 +82,10 @@ use tokio::process::Command;
 pub const GYM_SWEEP_REPORT_SCHEMA_VERSION: &str = "portia-gym-report-v1";
 
 static GYM_CONTAINER_SEQ: AtomicU64 = AtomicU64::new(1);
+
+const fn default_gym_seed() -> u64 {
+    DEFAULT_VAULT_SPLIT_SEED
+}
 
 /// CLI execution configuration for `portia-lab gym`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,6 +104,42 @@ pub struct GymRunConfig {
     pub failures_jsonl: Option<PathBuf>,
     pub trace_jsonl: Option<PathBuf>,
     pub visit48_sidecar_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub unseal_blind_83: bool,
+    #[serde(default)]
+    pub turns_stream_jsonl: Option<PathBuf>,
+    #[serde(default)]
+    pub sqlite_trace_db: Option<PathBuf>,
+    #[serde(default)]
+    pub mine_siblings_k: usize,
+    #[serde(default = "default_gym_seed")]
+    pub seed: u64,
+}
+
+impl Default for GymRunConfig {
+    fn default() -> Self {
+        Self {
+            manifest_json: None,
+            import_from_deepswe: None,
+            deepswe_split_json: None,
+            suite: GymSuiteFilter::Canary5,
+            model: "thinkingmachines/Inkling-2-Mini".to_string(),
+            cartridge: None,
+            worker_cmd: None,
+            effort: TmlReasoningEffort::XHigh099,
+            max_turns: 40,
+            jobs: 1,
+            out_json: None,
+            failures_jsonl: None,
+            trace_jsonl: None,
+            visit48_sidecar_dir: None,
+            unseal_blind_83: false,
+            turns_stream_jsonl: None,
+            sqlite_trace_db: None,
+            mine_siblings_k: 0,
+            seed: DEFAULT_VAULT_SPLIT_SEED,
+        }
+    }
 }
 
 /// Aggregate `portia-lab gym` sweep report.
@@ -137,14 +193,16 @@ pub fn sanitize_task_instruction_wire_text(raw: &str) -> String {
     portia_exo::normalize_exo_wire_body(raw)
 }
 
-/// Construct the canonical initial [`ExoEpisodeState`] (`Byte0System` + `UserGoal` anchored to
-/// `"pre_t0"` saved by Turn 0's `GenerateSpan`) and Byte-0 [`PrefillDemand`] for a `DeepSWE` task.
+/// Construct the canonical initial [`ExoEpisodeState`] (`Byte0System` + `UserGoal` with
+/// `rewrite_prompt_git_to_jj` applied, anchored to `"pre_t0"` saved by Turn 0's `GenerateSpan`)
+/// and Byte-0 [`PrefillDemand`] for a `DeepSWE` task.
 #[must_use]
 pub fn build_initial_exo_episode_state(
     task: &DeepSweTaskSpec,
     effort: TmlReasoningEffort,
 ) -> (ExoEpisodeState, PrefillDemand) {
-    let safe_instruction = sanitize_task_instruction_wire_text(&task.instruction_markdown);
+    let jj_instruction = rewrite_prompt_git_to_jj(&task.instruction_markdown);
+    let safe_instruction = sanitize_task_instruction_wire_text(&jj_instruction);
     let effort_wire = ExoEpisodeState::format_effort_system_wire(effort);
     let sys_wire = format!("{EXO_TOOL_DECLARE_XML}\n{DEFAULT_EXO_KERNEL_CARD}\n{effort_wire}");
     let sys_tokens = FramedWireTokens::frame_system_xml(
@@ -883,21 +941,117 @@ pub async fn execute_gym_turn_step<P: GuestExecPort>(
     Ok((state, outcome))
 }
 
+fn current_unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+/// Drive a multi-actor `Exo` coding episode via [`ActorScheduler`] over any [`GuestExecPort`] and
+/// [`WorkerTransport`], rewriting trailing Git instructions to `jj` and streaming every turn to
+/// `turns_stream.jsonl` + SQLite (`exo_episodes`, `exo_turns`).
+pub async fn run_actor_scheduler_gym_episode<P, W>(
+    worker: &mut W,
+    sandbox: JjSandbox<P>,
+    episode_id: &str,
+    task: &DeepSweTaskSpec,
+    cfg: &GymRunConfig,
+    trace_deck: Option<&GymTraceDeck>,
+) -> Result<(JjSandbox<P>, SchedulerRunReceipt), GymError>
+where
+    P: GuestExecPort,
+    W: WorkerTransport + ?Sized,
+{
+    let rewritten_goal = rewrite_prompt_git_to_jj(&task.instruction_markdown);
+    let base_rev = sandbox.base_git_rev().to_string();
+
+    if let Some(deck) = trace_deck {
+        deck.begin_episode(&ExoEpisodeRow {
+            episode_id: episode_id.to_string(),
+            task_id: task.task_id.clone(),
+            model: cfg.model.clone(),
+            suite: cfg.suite.label(),
+            base_git_rev: base_rev,
+            base_seed: cfg.seed,
+            started_unix_ms: current_unix_ms(),
+            turns_executed: 0,
+            final_posture: None,
+            reward: None,
+            verdict: None,
+        })
+        .await?;
+    }
+
+    let max_total_turns = u32::try_from(cfg.max_turns.max(1)).unwrap_or(u32::MAX);
+    let sched_cfg = ActorSchedulerConfig {
+        max_total_turns,
+        ..ActorSchedulerConfig::default()
+    };
+
+    let mut scheduler = ActorScheduler::boot_root(
+        worker,
+        sandbox,
+        &rewritten_goal,
+        cfg.effort,
+        sched_cfg,
+        cfg.seed,
+    )
+    .await?;
+
+    while !scheduler.is_root_terminal() && scheduler.total_turns_executed() < sched_cfg.max_total_turns
+    {
+        let prev_count = scheduler.turn_records().len();
+        let stepped = scheduler.step_next_turn(worker).await?;
+        if let Some(deck) = trace_deck {
+            let records: Vec<ActorTurnStreamRecord> =
+                scheduler.turn_records()[prev_count..].to_vec();
+            for rec in &records {
+                deck.record_turn(episode_id, rec).await?;
+            }
+        }
+        if stepped.is_none() {
+            break;
+        }
+    }
+
+    let receipt = scheduler.run_until_root_done(worker).await?;
+    if let Some(deck) = trace_deck {
+        deck.finish_episode(
+            episode_id,
+            receipt.total_turns_executed,
+            receipt.final_root_epistemic.posture,
+            None,
+            None,
+        )
+        .await?;
+    }
+
+    Ok((scheduler.into_sandbox(), receipt))
+}
+
 async fn run_single_gym_task_async(
     worker: &mut StdioQwenWorkerClient,
     task: DeepSweTaskSpec,
     cfg: &GymRunConfig,
     bins_dir: Option<&Path>,
     artifacts_root: &Path,
+    trace_deck: Option<&GymTraceDeck>,
 ) -> Result<GymEpisodeForensicPacket, GymError> {
     let seq = GYM_CONTAINER_SEQ.fetch_add(1, Ordering::Relaxed);
     let slug: String = task
         .task_id
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
         .take(36)
         .collect();
     let container_id = format!("portia-exo-task-{slug}-{}-{seq}", std::process::id());
+    let episode_id = format!("{}-{seq}", task.task_id);
     let patch_path = artifacts_root.join(&task.task_id).join("model.patch");
 
     let cpus_str = task.cpus.max(1).to_string();
@@ -920,7 +1074,9 @@ async fn run_single_gym_task_async(
         &task.workdir,
     ]);
     if let Some(host_bins) = bins_dir {
-        run_cmd.arg("-v").arg(format!("{}:/opt/exo/bin:ro", host_bins.display()));
+        run_cmd
+            .arg("-v")
+            .arg(format!("{}:/opt/exo/bin:ro", host_bins.display()));
     }
     run_cmd
         .arg(&task.task_image)
@@ -934,7 +1090,10 @@ async fn run_single_gym_task_async(
         let stderr_txt = String::from_utf8_lossy(&launch_out.stderr);
         return Err(GymVerifierError::ContainerExec {
             task_id: task.task_id.clone(),
-            detail: format!("failed launching task container {container_id}: {}", stderr_txt.trim()),
+            detail: format!(
+                "failed launching task container {container_id}: {}",
+                stderr_txt.trim()
+            ),
         }
         .into());
     }
@@ -958,74 +1117,78 @@ async fn run_single_gym_task_async(
         .with_workdir(&task.workdir);
     }
 
-    let sandbox_slot = Arc::new(tokio::sync::Mutex::new(Some(sandbox)));
-    let (initial_env, initial_prefill) = build_initial_exo_episode_state(&task, cfg.effort);
-    let ep_cfg = default_exo_episode_config(cfg.max_turns);
-
-    let initial_step = EpisodeStep::<InklingExoIsaProtocol, ExoToolOutcome, ExoEpisodeState>::begin_with_bank_resolution(
-        initial_env.clone(),
-        initial_prefill,
-        ep_cfg,
-        worker.bank_resolution_policy(),
-    )?;
-
-    let mut replay_tape: EpisodeReplayTape<ExoToolOutcome, ExoEpisodeState> =
-        EpisodeReplayTape(Vec::new());
-    let sandbox_for_exec = Arc::clone(&sandbox_slot);
-    let latest_env_slot = Arc::new(std::sync::Mutex::new(initial_env.clone()));
-    let latest_env_for_exec = Arc::clone(&latest_env_slot);
-
-    let drive_fut = drive_episode_async(
-        initial_step,
-        worker,
-        move |state, demand| {
-            let sb_arc = Arc::clone(&sandbox_for_exec);
-            let latest_arc = Arc::clone(&latest_env_for_exec);
-            let demand_owned = demand.clone();
-            async move {
-                let mut sb_guard = sb_arc.lock().await;
-                let Some(sb) = sb_guard.as_mut() else {
-                    return Err(RuntimeError::invalid_transition(
-                        "JjSandbox missing during ExecAction",
-                    ));
-                };
-                let (next_state, out) = execute_gym_turn_step(sb, state, &demand_owned).await?;
-                if let Ok(mut guard) = latest_arc.lock() {
-                    *guard = next_state.clone();
-                }
-                Ok((next_state, out))
-            }
-        },
-        |_widget, _ask| async { Ok(SessionInterruptReply::VetoWrite) },
-        Some(&mut replay_tape),
-    );
-
+    let (fallback_env, _) = build_initial_exo_episode_state(&task, cfg.effort);
     let timeout_dur = Duration::from_secs(task.agent_timeout_secs.max(1));
-    let final_env = match tokio::time::timeout(timeout_dur, drive_fut).await {
-        Ok(Ok((state, _receipt, _spans))) => state,
-        // Episode-level turn budget / cycle stops and wall-clock timeouts salvage the latest
-        // in-flight `ExoEpisodeState` + `JjSandbox` patch cleanly.
-        Ok(Err(RuntimeError::SessionRun(_))) | Err(_) => latest_env_slot
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or(initial_env),
-        // Worker pipe crashes, protocol violations, and internal harness errors fail closed
-        // immediately after shielded container cleanup so broken workers never re-enter `worker_pool`.
-        Ok(Err(fatal_err)) => {
-            if let Some(sb) = sandbox_slot.lock().await.take() {
-                finalizer = finalizer.with_sandbox(Arc::new(sb));
+
+    let run_res = tokio::time::timeout(
+        timeout_dur,
+        run_actor_scheduler_gym_episode(
+            worker,
+            sandbox,
+            &episode_id,
+            &task,
+            cfg,
+            trace_deck,
+        ),
+    )
+    .await;
+
+    let (mut reclaimed_sb_opt, final_epistemic, final_tree, turn_records, turns_executed) =
+        match run_res {
+            Ok(Ok((sb, receipt))) => (
+                Some(sb),
+                receipt.final_root_epistemic,
+                receipt.final_root_context_tree,
+                receipt.turn_records,
+                receipt.total_turns_executed,
+            ),
+            Err(_) => (
+                None,
+                fallback_env.epistemic,
+                fallback_env.context_tree,
+                Vec::new(),
+                0,
+            ),
+            Ok(Err(fatal_err)) => {
+                let _ = finalizer.finalize_shielded().await;
+                return Err(fatal_err);
             }
-            let _ = finalizer.finalize_shielded().await;
-            return Err(fatal_err.into());
+        };
+
+    let mut sibling_mining: Option<SiblingMiningReceipt> = None;
+    if cfg.mine_siblings_k > 0 {
+        if let (Some(sb), Some(last_turn)) = (reclaimed_sb_opt.as_mut(), turn_records.last()) {
+            if !last_turn.outcome_ok
+                || last_turn.posture_after != WorktreePosture::VerifiedDiff
+            {
+                let probe_state = ExoEpisodeState::new(final_epistemic.clone(), final_tree.clone());
+                if let Ok(mined) = mine_visit41_siblings_at_turn(
+                    sb,
+                    worker,
+                    &probe_state,
+                    last_turn.turn_id,
+                    &last_turn.pre_turn_jj_op_id,
+                    &[],
+                    cfg.mine_siblings_k,
+                    cfg.seed,
+                    |_idx, _ch, _payload, outcome_opt, _ws_root| async move {
+                        Ok(outcome_opt.is_some_and(|out| out.command_succeeded()))
+                    },
+                )
+                .await
+                {
+                    sibling_mining = Some(mined);
+                }
+            }
         }
-    };
+    }
 
     let mut visit48_sidecar_path: Option<PathBuf> = None;
     if let Some(ref sidecar_dir) = cfg.visit48_sidecar_dir {
         std::fs::create_dir_all(sidecar_dir)?;
         let sidecar_target = sidecar_dir.join(format!("{}.visit48.safetensors", task.task_id));
         let all_visits: Vec<VisitStepIndex> = (0usize..48).map(VisitStepIndex::new).collect();
-        let flattened = flatten_token_tape(&final_env.context_tree);
+        let flattened = flatten_token_tape(&final_tree);
         if worker
             .capture_visit48_sidecar(sidecar_target.clone(), all_visits, flattened.spans, 16)
             .is_ok()
@@ -1034,8 +1197,7 @@ async fn run_single_gym_task_async(
         }
     }
 
-    let reclaimed_sb = sandbox_slot.lock().await.take();
-    if let Some(sb) = reclaimed_sb {
+    if let Some(sb) = reclaimed_sb_opt {
         finalizer = finalizer.with_sandbox(Arc::new(sb));
     }
 
@@ -1043,15 +1205,37 @@ async fn run_single_gym_task_async(
     let verifier_receipt =
         Some(run_separate_verifier_container(&task, &patch_receipt.patch_path).await?);
 
+    if let Some(deck) = trace_deck {
+        let (reward_opt, verdict_str) = match &verifier_receipt {
+            Some(vr) => (
+                Some(vr.reward),
+                Some(match vr.verdict {
+                    GymVerifierVerdict::Passed => "passed",
+                    GymVerifierVerdict::Failed => "failed",
+                }),
+            ),
+            None => (None, None),
+        };
+        deck.finish_episode(
+            &episode_id,
+            turns_executed,
+            final_epistemic.posture,
+            reward_opt,
+            verdict_str,
+        )
+        .await?;
+    }
+
     let mut packet = build_gym_forensic_packet(
         &task.task_id,
-        final_env.epistemic.turns_elapsed,
-        final_env.epistemic,
+        turns_executed,
+        final_epistemic,
         patch_receipt,
         verifier_receipt,
         visit48_sidecar_path,
     );
-    packet.replay_tape = Some(replay_tape);
+    packet.actor_turn_records = turn_records;
+    packet.sibling_mining = sibling_mining;
     Ok(packet)
 }
 
@@ -1067,7 +1251,7 @@ pub fn run_gym_command(cfg: &GymRunConfig) -> Result<GymSweepReport, GymError> {
             let pretty = serde_json::to_string_pretty(&manifest)?;
             std::fs::write(manifest_out, pretty)?;
         }
-        let selected = manifest.select_tasks(&cfg.suite)?;
+        let selected = manifest.select_tasks_with_vault_guard(&cfg.suite, cfg.unseal_blind_83)?;
         return Ok(GymSweepReport {
             schema_version: GYM_SWEEP_REPORT_SCHEMA_VERSION.to_string(),
             model: cfg.model.clone(),
@@ -1088,7 +1272,7 @@ pub fn run_gym_command(cfg: &GymRunConfig) -> Result<GymSweepReport, GymError> {
     })?;
 
     let manifest = load_gym_manifest_json(manifest_path)?;
-    let tasks = manifest.select_tasks(&cfg.suite)?;
+    let tasks = manifest.select_tasks_with_vault_guard(&cfg.suite, cfg.unseal_blind_83)?;
     let eff_jobs = cfg.jobs.max(1).min(tasks.len().max(1));
     let bins_dir = resolve_exo_static_bins_dir();
 
@@ -1107,6 +1291,13 @@ pub fn run_gym_command(cfg: &GymRunConfig) -> Result<GymSweepReport, GymError> {
     let artifacts_arc = Arc::new(artifacts_root);
 
     let episodes: Vec<GymEpisodeForensicPacket> = run_on_lab_runtime(async {
+        let trace_deck = Arc::new(
+            GymTraceDeck::open(
+                cfg_arc.turns_stream_jsonl.as_deref(),
+                cfg_arc.sqlite_trace_db.as_deref(),
+            )
+            .await?,
+        );
         let cfg_spawn = Arc::clone(&cfg_arc);
         let workers = prewarm_workers(eff_jobs, move |slot, total_jobs| {
             let slot_trace =
@@ -1135,12 +1326,14 @@ pub fn run_gym_command(cfg: &GymRunConfig) -> Result<GymSweepReport, GymError> {
         let cfg_work = Arc::clone(&cfg_arc);
         let bins_work = Arc::clone(&bins_arc);
         let art_work = Arc::clone(&artifacts_arc);
+        let deck_work = Arc::clone(&trace_deck);
 
         let (results, _returned_workers) =
             run_with_prewarmed_workers(workers, tasks, move |worker, _slot, task| {
                 let cfg_ref = Arc::clone(&cfg_work);
                 let bins_ref = Arc::clone(&bins_work);
                 let art_ref = Arc::clone(&art_work);
+                let deck_ref = Arc::clone(&deck_work);
                 run_on_lab_runtime(async move {
                     let pkt = run_single_gym_task_async(
                         worker,
@@ -1148,6 +1341,7 @@ pub fn run_gym_command(cfg: &GymRunConfig) -> Result<GymSweepReport, GymError> {
                         &cfg_ref,
                         bins_ref.as_deref(),
                         &art_ref,
+                        Some(deck_ref.as_ref()),
                     )
                     .await?;
                     Ok(pkt)
