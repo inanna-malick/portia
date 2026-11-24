@@ -305,6 +305,8 @@ pub async fn exec_edit<P: GuestExecPort>(
     }))
 }
 
+const MUTATING_CHECK_POSTURE_NOTE: &str = "\n[note: command modified tracked workspace files -> posture=dirty_unverified; run a non-mutating check (e.g. pytest) or commit verify_cmd before respond]";
+
 pub async fn exec_bash<P: GuestExecPort>(
     sandbox: &mut JjSandbox<P>,
     req: &BashRequest,
@@ -408,6 +410,9 @@ pub async fn exec_bash_at_turn<P: GuestExecPort>(
     if !exec_out.stderr.is_empty() {
         rendered.push_str("\n[stderr]\n");
         rendered.push_str(&exec_out.stderr);
+    }
+    if exit_ok && tracked_tree_mutated && digest_after.non_empty_vs_base {
+        rendered.push_str(MUTATING_CHECK_POSTURE_NOTE);
     }
 
     Ok(Ok(ExoToolOutcome::Ok {
@@ -520,6 +525,9 @@ pub async fn exec_python_with_reset<P: GuestExecPort>(
     if !py_out.stderr.is_empty() {
         rendered.push_str("\n[stderr]\n");
         rendered.push_str(&py_out.stderr);
+    }
+    if exit_ok && tracked_tree_mutated && digest_after.non_empty_vs_base {
+        rendered.push_str(MUTATING_CHECK_POSTURE_NOTE);
     }
 
     Ok(Ok(ExoToolOutcome::Ok {

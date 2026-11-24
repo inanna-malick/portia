@@ -97,6 +97,13 @@ pub enum SupervisorMailboxMsg {
         child: ActorNodeId,
         escalation: EscalateRequest,
     },
+    /// Inbound `<|message_child|>` conflict notice when `octo_merge_children` rewinds cleanly to
+    /// `pre_merge_op_id`, preserving unmerged child commit SHAs for supervisor inspection/cherry-pick.
+    ChildMergeConflict {
+        children: Vec<(ActorNodeId, String, String)>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        conflicted_paths: Vec<WorkspaceRelPath>,
+    },
 }
 
 /// Scheduler-level outcome of executing a single actor turn.

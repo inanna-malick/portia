@@ -226,6 +226,8 @@ pub enum ActorRunStatus {
     Cancelled,
 }
 
+const SUPERVISOR_AWAKE_TURN_BUDGET: u32 = 6;
+
 /// Inspection snapshot of a single actor node inside [`ActorScheduler`].
 #[derive(Debug, Clone)]
 pub struct ActorNodeState {
@@ -241,6 +243,7 @@ pub struct ActorNodeState {
     pub active_children: Vec<ActorNodeId>,
     pub completed_unmerged_children: Vec<(ActorNodeId, RespondRequest, String)>,
     pub last_rebased_scaffold_commit: String,
+    pub supervisor_awake_turn_budget: u32,
     pub charter: Option<DoorwayCharter>,
     pub boot_splice_outcome: Option<SplicedKvSlotOutcome>,
 }
@@ -666,6 +669,58 @@ fn format_mailbox_envelope(msg: &SupervisorMailboxMsg) -> (ExoRoleEnvelope, Stri
                 normalize_exo_wire_body(&body),
             )
         }
+        SupervisorMailboxMsg::ChildMergeConflict {
+            children,
+            conflicted_paths,
+        } => {
+            let paths_txt = if conflicted_paths.is_empty() {
+                "[]".to_string()
+            } else {
+                conflicted_paths
+                    .iter()
+                    .map(WorkspaceRelPath::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let commits_txt = children
+                .iter()
+                .map(|(cid, sha, _)| format!("{cid}={sha}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let summaries_txt = children
+                .iter()
+                .map(|(cid, sha, summary)| format!("- `{cid}` (commit `{sha}`): {}", summary.trim()))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let body = format!(
+                "[octo-merge conflict — parent workspace rewound cleanly; conflicted_paths=[{paths_txt}]; unmerged_commits=[{commits_txt}]]\nInspect unmerged child commits (e.g. `jj show <commit>`) or apply changes manually before running checks:\n{summaries_txt}"
+            );
+            (
+                ExoRoleEnvelope::Child,
+                "child_merge_conflict".to_string(),
+                "child_merge_conflict".to_string(),
+                normalize_exo_wire_body(&body),
+            )
+        }
+    }
+}
+
+fn format_recoverable_fork_error(err: &SchedulerError) -> String {
+    match err {
+        SchedulerError::OverlappingOwnedPaths { left, right, path } => format!(
+            "{err}; assign disjoint `owned_paths` prefixes to `{left}` and `{right}` (collided on `{path}`) or use `kind: \"speculative\"`"
+        ),
+        SchedulerError::DuplicateActor { actor } => format!(
+            "{err}; choose a fresh subtask `name` not already spawned under `{actor}`"
+        ),
+        SchedulerError::MaxForkFanoutExceeded { .. } | SchedulerError::MaxTreeDepthExceeded { .. } => {
+            format!("{err}; reduce subtask fanout/depth or execute the remaining steps directly")
+        }
+        SchedulerError::UnknownActor { .. }
+        | SchedulerError::DeadlockedActors { .. }
+        | SchedulerError::IntegrationConflict { .. }
+        | SchedulerError::Harness(_)
+        | SchedulerError::Runtime(_) => err.to_string(),
     }
 }
 
@@ -726,7 +781,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
 
         sandbox.select_actor(&root_actor)?;
         let initial_scaffold = sandbox.actor_effective_commit(&root_actor).await?;
-        let root_episode = boot_root_actor_slot(
+        let mut root_episode = boot_root_actor_slot(
             worker,
             &root_slot,
             goal_markdown,
@@ -735,6 +790,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
             access_mode,
             bpe_encoder.as_ref(),
         )?;
+        root_episode.epistemic.has_writable_paths = root_lease.has_writable_paths();
 
         let mut lru_gpu_slots = vec![root_slot.clone()];
         let max_gpu = config.max_concurrent_gpu_slots.max(1);
@@ -757,6 +813,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                 active_children: Vec::new(),
                 completed_unmerged_children: Vec::new(),
                 last_rebased_scaffold_commit: initial_scaffold,
+                supervisor_awake_turn_budget: 0,
                 charter: None,
                 boot_splice_outcome: None,
             },
@@ -901,11 +958,16 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                     && !node.inbound_mailbox.is_empty()
                 {
                     node.status = ActorRunStatus::Runnable;
+                    if !node.active_children.is_empty() {
+                        node.supervisor_awake_turn_budget =
+                            node.supervisor_awake_turn_budget.max(SUPERVISOR_AWAKE_TURN_BUDGET);
+                    }
                 }
             }
         }
 
-        // Priority 1: Runnable supervisor with pending inbound mailbox or a child suspended on it.
+        // Priority 1: Runnable supervisor with active children (`!active_children.is_empty()`),
+        // pending inbound mailbox, or a child suspended on it (`blocking=true`).
         for id in &self.spawn_order {
             let Some(node) = self.nodes.get(id) else {
                 continue;
@@ -918,7 +980,10 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                     .get(cid)
                     .is_some_and(|c| c.status == ActorRunStatus::SuspendedOnParent)
             });
-            if !node.inbound_mailbox.is_empty() || has_suspended_child {
+            if !node.active_children.is_empty()
+                || !node.inbound_mailbox.is_empty()
+                || has_suspended_child
+            {
                 return Ok(Some(id.clone()));
             }
         }
@@ -1037,6 +1102,19 @@ impl<P: GuestExecPort> ActorScheduler<P> {
             return Ok(());
         }
 
+        self.sandbox.select_actor(parent_id.actor_id())?;
+        let pre_rebase_op_id = self.sandbox.tracked_tree_digest().await?.jj_op_id;
+        let child_stances: Vec<(ActorNodeId, bool)> = active_children
+            .iter()
+            .map(|cid| {
+                let is_reviewer = self
+                    .nodes
+                    .get(cid)
+                    .is_some_and(|n| n.episode.epistemic.role_stance == ExoRoleStance::Reviewer);
+                (cid.clone(), !is_reviewer)
+            })
+            .collect();
+
         let child_actors: Vec<ActorId> = active_children
             .iter()
             .map(|cid| cid.actor_id().clone())
@@ -1046,20 +1124,43 @@ impl<P: GuestExecPort> ActorScheduler<P> {
             .rebase_children_onto_updated_scaffold(&current_parent_commit, &child_actors)
             .await?;
 
-        for rebase in outcomes {
-            if rebase.has_conflicts {
-                let paths = rebase
-                    .conflicted_paths
-                    .iter()
-                    .map(WorkspaceRelPath::as_str)
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                return Err(SchedulerError::IntegrationConflict {
-                    parent: parent_id.clone(),
-                    child: ActorNodeId(rebase.child_actor),
-                    detail: format!("descendant rebase onto updated @scaffold conflicted on [{paths}]"),
-                });
+        if let Some(conflicted) = outcomes.iter().find(|r| r.has_conflicts) {
+            let paths = conflicted
+                .conflicted_paths
+                .iter()
+                .map(WorkspaceRelPath::as_str)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let conflict_child = ActorNodeId(conflicted.child_actor.clone());
+            self.sandbox.rewind_to_op(&pre_rebase_op_id).await?;
+            for (cid, restore_cmp) in child_stances {
+                let _ = self.sandbox.restore_actor_scaffold_rev(
+                    cid.actor_id(),
+                    prev_scaffold.clone(),
+                    restore_cmp,
+                );
             }
+            if let Some(parent_node) = self.nodes.get_mut(parent_id) {
+                parent_node.last_rebased_scaffold_commit = current_parent_commit.clone();
+                parent_node
+                    .inbound_mailbox
+                    .push(SupervisorMailboxMsg::FromChild {
+                        child: conflict_child,
+                        request: MsgParentRequest {
+                            intent: format!(
+                                "[auto-rebase onto updated @scaffold `{current_parent_commit}` conflicted on [{paths}] and was rewound cleanly; coordinate via msg_subagent or resolve at merge time]"
+                            ),
+                            symbol: None,
+                            sig: None,
+                            blocking: false,
+                        },
+                    });
+                parent_node.supervisor_awake_turn_budget = SUPERVISOR_AWAKE_TURN_BUDGET;
+                if parent_node.status == ActorRunStatus::WaitingForChildren {
+                    parent_node.status = ActorRunStatus::Runnable;
+                }
+            }
+            return Ok(());
         }
 
         if let Some(parent_node) = self.nodes.get_mut(parent_id) {
@@ -1235,7 +1336,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
             );
             let child_slot = self.config.resolve_actor_kv_slot(&child_id);
 
-            let (child_episode, boot_splice_outcome) = match &subtask.boot_mode {
+            let (mut child_episode, boot_splice_outcome) = match &subtask.boot_mode {
                 ForkBootMode::DoorwayFresh => {
                     self.touch_gpu_slots(worker, std::slice::from_ref(&child_slot))?;
                     let ep = boot_doorway_fresh_child(
@@ -1270,6 +1371,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                     .await?
                 }
             };
+            child_episode.epistemic.has_writable_paths = child_lease.has_writable_paths();
 
             spawned_labels.push(format!("{} ({:?})", child_id, subtask.role_stance));
             spawned_ids.push(child_id.clone());
@@ -1289,6 +1391,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                     active_children: Vec::new(),
                     completed_unmerged_children: Vec::new(),
                     last_rebased_scaffold_commit: spawned_ws.scaffold_commit_id,
+                    supervisor_awake_turn_budget: 0,
                     charter: Some(charter),
                     boot_splice_outcome,
                 },
@@ -1412,20 +1515,31 @@ impl<P: GuestExecPort> ActorScheduler<P> {
 
             if merge_out.has_conflicts {
                 self.sandbox.rewind_to_op(&merge_out.pre_merge_op_id).await?;
-                let paths = merge_out
-                    .conflicted_paths
-                    .iter()
-                    .map(WorkspaceRelPath::as_str)
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let blame_child = batch
-                    .first()
-                    .map_or_else(|| child_id.clone(), |(cid, _, _)| cid.clone());
-                return Err(SchedulerError::IntegrationConflict {
-                    parent: parent_id,
-                    child: blame_child,
-                    detail: format!("octo-merge conflicted on [{paths}]"),
-                });
+                self.sandbox.select_actor(parent_id.actor_id())?;
+                let parent_digest = self.sandbox.tracked_tree_digest().await?;
+                let unmerged_children: Vec<(ActorNodeId, String, String)> = batch
+                    .into_iter()
+                    .map(|(cid, resp, sha)| (cid, sha, resp.summary))
+                    .collect();
+                if let Some(parent_node) = self.nodes.get_mut(&parent_id) {
+                    parent_node.episode.epistemic = advance(
+                        parent_node.episode.epistemic.clone(),
+                        &ExoTransitionEvent::SubagentIntegrated {
+                            remaining_active_children: 0,
+                            tracked_diff_nonempty_vs_base: true,
+                        },
+                    )?;
+                    parent_node.last_rebased_scaffold_commit = parent_digest.jj_commit_id;
+                    parent_node
+                        .inbound_mailbox
+                        .push(SupervisorMailboxMsg::ChildMergeConflict {
+                            children: unmerged_children,
+                            conflicted_paths: merge_out.conflicted_paths,
+                        });
+                    parent_node.supervisor_awake_turn_budget = 0;
+                    parent_node.status = ActorRunStatus::Runnable;
+                }
+                return Ok(());
             }
 
             self.sandbox.select_actor(parent_id.actor_id())?;
@@ -1506,6 +1620,11 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                         && !parent_node.completed_unmerged_children.is_empty(),
                 },
             )?;
+            parent_node.supervisor_awake_turn_budget = if remaining_active > 0 {
+                SUPERVISOR_AWAKE_TURN_BUDGET
+            } else {
+                0
+            };
             parent_node.status = ActorRunStatus::Runnable;
         }
         Ok(())
@@ -1551,12 +1670,17 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                     && !node.inbound_mailbox.is_empty()
                 {
                     node.status = ActorRunStatus::Runnable;
+                    if !node.active_children.is_empty() {
+                        node.supervisor_awake_turn_budget =
+                            node.supervisor_awake_turn_budget.max(SUPERVISOR_AWAKE_TURN_BUDGET);
+                    }
                 }
             }
         }
 
-        // Yield to sequential `step_next_turn` if a runnable supervisor has pending mail or a child
-        // blocked on `SuspendedOnParent`.
+        // Yield to sequential `step_next_turn` whenever a runnable supervisor has active children
+        // (e.g. processing `msg_parent(blocking=false)` across `Read -> Edit -> Commit -> MsgSubagent`),
+        // pending mail, or a child blocked on `SuspendedOnParent`.
         for id in &self.spawn_order {
             let Some(node) = self.nodes.get(id) else {
                 continue;
@@ -1569,8 +1693,9 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                     .get(cid)
                     .is_some_and(|c| c.status == ActorRunStatus::SuspendedOnParent)
             });
-            if has_suspended_child
-                || (!node.active_children.is_empty() && !node.inbound_mailbox.is_empty())
+            if !node.active_children.is_empty()
+                || !node.inbound_mailbox.is_empty()
+                || has_suspended_child
             {
                 return Vec::new();
             }
@@ -1992,41 +2117,77 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                 }
             }
             Ok(ExoToolCall::Fork(fork_req)) => {
-                let summary_body = self
-                    .handle_fork_request(worker, &actor_id, &fork_req)
-                    .await?;
-                self.sandbox.select_actor(actor_id.actor_id())?;
-                let digest = self.sandbox.tracked_tree_digest().await?;
                 let call_val = ExoToolCall::Fork(fork_req.clone());
-                let out = ExoToolOutcome::Ok {
-                    channel: ExoChannel::Fork,
-                    rendered_wire_body: summary_body,
-                    tracked_tree_mutated: false,
-                    tracked_diff_nonempty_vs_base: digest.non_empty_vs_base,
-                    verification_passed: false,
-                    touched_paths: Vec::new(),
-                };
-                if let Some(node) = self.nodes.get_mut(&actor_id) {
-                    let rec = build_turn_record_for_completed(
-                        turn_id,
-                        pre_snap,
-                        post_snap,
-                        &completed,
-                        call_val.clone(),
-                        out.clone(),
-                        bpe_enc.as_ref(),
-                    )?;
-                    node.episode.context_tree.children.push(RoseTree {
-                        label: ContextNode::TurnRecord(Box::new(rec)),
-                        children: Vec::new(),
-                    });
-                    node.status = ActorRunStatus::WaitingForChildren;
+                match self
+                    .handle_fork_request(worker, &actor_id, &fork_req)
+                    .await
+                {
+                    Ok(summary_body) => {
+                        self.sandbox.select_actor(actor_id.actor_id())?;
+                        let digest = self.sandbox.tracked_tree_digest().await?;
+                        let out = ExoToolOutcome::Ok {
+                            channel: ExoChannel::Fork,
+                            rendered_wire_body: summary_body,
+                            tracked_tree_mutated: false,
+                            tracked_diff_nonempty_vs_base: digest.non_empty_vs_base,
+                            verification_passed: false,
+                            touched_paths: Vec::new(),
+                        };
+                        if let Some(node) = self.nodes.get_mut(&actor_id) {
+                            let rec = build_turn_record_for_completed(
+                                turn_id,
+                                pre_snap,
+                                post_snap,
+                                &completed,
+                                call_val.clone(),
+                                out.clone(),
+                                bpe_enc.as_ref(),
+                            )?;
+                            node.episode.context_tree.children.push(RoseTree {
+                                label: ContextNode::TurnRecord(Box::new(rec)),
+                                children: Vec::new(),
+                            });
+                            node.supervisor_awake_turn_budget = 0;
+                            node.status = ActorRunStatus::WaitingForChildren;
+                        }
+                        scheduler_turn_outcome = ActorTurnOutcome::RequestedFork {
+                            parent: actor_id.clone(),
+                            request: fork_req,
+                        };
+                        (Some(call_val), out)
+                    }
+                    Err(
+                        recoverable_err @ (SchedulerError::OverlappingOwnedPaths { .. }
+                        | SchedulerError::DuplicateActor { .. }
+                        | SchedulerError::MaxForkFanoutExceeded { .. }
+                        | SchedulerError::MaxTreeDepthExceeded { .. }),
+                    ) => {
+                        let out = ExoToolOutcome::ModelError {
+                            channel: ExoChannel::Fork,
+                            error: ModelVisibleToolError::SupervisionRejected {
+                                tool: ExoChannel::Fork.as_str().to_string(),
+                                detail: format_recoverable_fork_error(&recoverable_err),
+                            },
+                        };
+                        if let Some(node) = self.nodes.get_mut(&actor_id) {
+                            let rec = build_turn_record_for_completed(
+                                turn_id,
+                                pre_snap,
+                                post_snap,
+                                &completed,
+                                call_val.clone(),
+                                out.clone(),
+                                bpe_enc.as_ref(),
+                            )?;
+                            node.episode.context_tree.children.push(RoseTree {
+                                label: ContextNode::TurnRecord(Box::new(rec)),
+                                children: Vec::new(),
+                            });
+                        }
+                        (Some(call_val), out)
+                    }
+                    Err(fatal_err) => return Err(fatal_err),
                 }
-                scheduler_turn_outcome = ActorTurnOutcome::RequestedFork {
-                    parent: actor_id.clone(),
-                    request: fork_req,
-                };
-                (Some(call_val), out)
             }
             Ok(ExoToolCall::MsgSubagent(msg_req)) => {
                 // First rebase active children if parent sealed an updated `@scaffold` commit!
@@ -2040,15 +2201,39 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                         actor: actor_id.clone(),
                     })?;
 
+                let call_val = ExoToolCall::MsgSubagent(msg_req.clone());
+                let mut resolved_targets: Vec<ActorNodeId> =
+                    Vec::with_capacity(msg_req.to.as_slice().len());
+                let mut target_err: Option<ModelVisibleToolError> = None;
+
                 for target_raw in msg_req.to.as_slice() {
-                    let target_id = ActorNodeId(target_raw.clone());
-                    if !active_children.contains(&target_id) {
-                        return Err(SchedulerError::UnknownActor { actor: target_id });
+                    let exact = ActorNodeId(target_raw.clone());
+                    if active_children.contains(&exact) {
+                        resolved_targets.push(exact);
+                        continue;
                     }
+                    if let Ok(rel_child) = Self::resolve_child_actor_id(&actor_id, target_raw.as_str()) {
+                        if active_children.contains(&rel_child) {
+                            resolved_targets.push(rel_child);
+                            continue;
+                        }
+                    }
+                    let active_list = active_children
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    target_err = Some(ModelVisibleToolError::SupervisionRejected {
+                        tool: ExoChannel::MsgSubagent.as_str().to_string(),
+                        detail: format!(
+                            "unknown or inactive child subagent `{target_raw}`; active_children=[{active_list}]"
+                        ),
+                    });
+                    break;
                 }
 
-                // Apply `grant_paths` lease widening and validate disjointness across siblings!
-                if !msg_req.grant_paths.is_empty() {
+                // Validate `grant_paths` disjointness before mutating any leases or mailboxes!
+                if target_err.is_none() && !msg_req.grant_paths.is_empty() {
                     let mut updated_leases: Vec<(ActorNodeId, WorkspaceLease)> = Vec::new();
                     let mut fork_kind = ExoForkKind::Subtasks;
                     for sib_id in &active_children {
@@ -2057,7 +2242,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                         };
                         fork_kind = sib_node.fork_kind;
                         let mut next_lease = sib_node.lease.clone();
-                        if msg_req.to.as_slice().contains(sib_id.actor_id()) {
+                        if resolved_targets.contains(sib_id) {
                             next_lease.read_only = false;
                             match &mut next_lease.owned_paths {
                                 OwnedPathSet::Unrestricted => {}
@@ -2070,78 +2255,114 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                         }
                         updated_leases.push((sib_id.clone(), next_lease));
                     }
-                    validate_disjoint_sibling_leases(fork_kind, &updated_leases)?;
-                    for (sib_id, next_lease) in updated_leases {
-                        self.sandbox
-                            .set_actor_lease(sib_id.actor_id(), next_lease.clone())?;
-                        if let Some(sib_node) = self.nodes.get_mut(&sib_id) {
-                            sib_node.lease = next_lease;
+                    match validate_disjoint_sibling_leases(fork_kind, &updated_leases) {
+                        Ok(()) => {
+                            for (sib_id, next_lease) in updated_leases {
+                                self.sandbox
+                                    .set_actor_lease(sib_id.actor_id(), next_lease.clone())?;
+                                if let Some(sib_node) = self.nodes.get_mut(&sib_id) {
+                                    sib_node.episode.epistemic.has_writable_paths =
+                                        next_lease.has_writable_paths();
+                                    sib_node.lease = next_lease;
+                                }
+                            }
                         }
-                    }
-                }
-
-                for target_raw in msg_req.to.as_slice() {
-                    let target_id = ActorNodeId(target_raw.clone());
-                    if let Some(child_node) = self.nodes.get_mut(&target_id) {
-                        child_node
-                            .inbound_mailbox
-                            .push(SupervisorMailboxMsg::FromParent {
-                                from: actor_id.clone(),
-                                directive: msg_req.directive.clone(),
-                                granted_paths: msg_req.grant_paths.clone(),
+                        Err(SchedulerError::OverlappingOwnedPaths { left, right, path }) => {
+                            target_err = Some(ModelVisibleToolError::SupervisionRejected {
+                                tool: ExoChannel::MsgSubagent.as_str().to_string(),
+                                detail: format!(
+                                    "`grant_paths` creates overlapping `owned_paths` between `{left}` and `{right}` on `{path}`"
+                                ),
                             });
-                        if child_node.status == ActorRunStatus::SuspendedOnParent {
-                            child_node.status = ActorRunStatus::Runnable;
                         }
+                        Err(other) => return Err(other),
                     }
                 }
 
-                // If parent still has active children and none remain suspended on parent, yield back to children.
-                let still_has_suspended = active_children.iter().any(|cid| {
-                    self.nodes
-                        .get(cid)
-                        .is_some_and(|c| c.status == ActorRunStatus::SuspendedOnParent)
-                });
-                self.sandbox.select_actor(actor_id.actor_id())?;
-                let digest = self.sandbox.tracked_tree_digest().await?;
-                let call_val = ExoToolCall::MsgSubagent(msg_req.clone());
-                let out = ExoToolOutcome::Ok {
-                    channel: ExoChannel::MsgSubagent,
-                    rendered_wire_body: format!(
-                        "dispatched directive to {} subagent(s)",
-                        msg_req.to.as_slice().len()
-                    ),
-                    tracked_tree_mutated: false,
-                    tracked_diff_nonempty_vs_base: digest.non_empty_vs_base,
-                    verification_passed: false,
-                    touched_paths: Vec::new(),
-                };
-                if let Some(parent_node) = self.nodes.get_mut(&actor_id) {
-                    let rec = build_turn_record_for_completed(
-                        turn_id,
-                        pre_snap,
-                        post_snap,
-                        &completed,
-                        call_val.clone(),
-                        out.clone(),
-                        bpe_enc.as_ref(),
-                    )?;
-                    parent_node.episode.context_tree.children.push(RoseTree {
-                        label: ContextNode::TurnRecord(Box::new(rec)),
-                        children: Vec::new(),
-                    });
-                    if !parent_node.active_children.is_empty()
-                        && !still_has_suspended
-                        && parent_node.inbound_mailbox.is_empty()
-                    {
-                        parent_node.status = ActorRunStatus::WaitingForChildren;
+                if let Some(rej_err) = target_err {
+                    let out = ExoToolOutcome::ModelError {
+                        channel: ExoChannel::MsgSubagent,
+                        error: rej_err,
+                    };
+                    if let Some(parent_node) = self.nodes.get_mut(&actor_id) {
+                        let rec = build_turn_record_for_completed(
+                            turn_id,
+                            pre_snap,
+                            post_snap,
+                            &completed,
+                            call_val.clone(),
+                            out.clone(),
+                            bpe_enc.as_ref(),
+                        )?;
+                        parent_node.episode.context_tree.children.push(RoseTree {
+                            label: ContextNode::TurnRecord(Box::new(rec)),
+                            children: Vec::new(),
+                        });
                     }
+                    (Some(call_val), out)
+                } else {
+                    for target_id in &resolved_targets {
+                        if let Some(child_node) = self.nodes.get_mut(target_id) {
+                            child_node
+                                .inbound_mailbox
+                                .push(SupervisorMailboxMsg::FromParent {
+                                    from: actor_id.clone(),
+                                    directive: msg_req.directive.clone(),
+                                    granted_paths: msg_req.grant_paths.clone(),
+                                });
+                            if child_node.status == ActorRunStatus::SuspendedOnParent {
+                                child_node.status = ActorRunStatus::Runnable;
+                            }
+                        }
+                    }
+
+                    // If parent still has active children and none remain suspended on parent, yield back to children.
+                    let still_has_suspended = active_children.iter().any(|cid| {
+                        self.nodes
+                            .get(cid)
+                            .is_some_and(|c| c.status == ActorRunStatus::SuspendedOnParent)
+                    });
+                    self.sandbox.select_actor(actor_id.actor_id())?;
+                    let digest = self.sandbox.tracked_tree_digest().await?;
+                    let out = ExoToolOutcome::Ok {
+                        channel: ExoChannel::MsgSubagent,
+                        rendered_wire_body: format!(
+                            "dispatched directive to {} subagent(s)",
+                            resolved_targets.len()
+                        ),
+                        tracked_tree_mutated: false,
+                        tracked_diff_nonempty_vs_base: digest.non_empty_vs_base,
+                        verification_passed: false,
+                        touched_paths: Vec::new(),
+                    };
+                    if let Some(parent_node) = self.nodes.get_mut(&actor_id) {
+                        let rec = build_turn_record_for_completed(
+                            turn_id,
+                            pre_snap,
+                            post_snap,
+                            &completed,
+                            call_val.clone(),
+                            out.clone(),
+                            bpe_enc.as_ref(),
+                        )?;
+                        parent_node.episode.context_tree.children.push(RoseTree {
+                            label: ContextNode::TurnRecord(Box::new(rec)),
+                            children: Vec::new(),
+                        });
+                        parent_node.supervisor_awake_turn_budget = 0;
+                        if !parent_node.active_children.is_empty()
+                            && !still_has_suspended
+                            && parent_node.inbound_mailbox.is_empty()
+                        {
+                            parent_node.status = ActorRunStatus::WaitingForChildren;
+                        }
+                    }
+                    scheduler_turn_outcome = ActorTurnOutcome::SentSubagentMessages {
+                        parent: actor_id.clone(),
+                        request: msg_req,
+                    };
+                    (Some(call_val), out)
                 }
-                scheduler_turn_outcome = ActorTurnOutcome::SentSubagentMessages {
-                    parent: actor_id.clone(),
-                    request: msg_req,
-                };
-                (Some(call_val), out)
             }
             Ok(ExoToolCall::MsgParent(msg_req)) => {
                 let parent_id = self
@@ -2161,6 +2382,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                             child: actor_id.clone(),
                             request: msg_req.clone(),
                         });
+                    parent_node.supervisor_awake_turn_budget = SUPERVISOR_AWAKE_TURN_BUDGET;
                     if parent_node.status == ActorRunStatus::WaitingForChildren {
                         parent_node.status = ActorRunStatus::Runnable;
                     }
@@ -2404,6 +2626,39 @@ impl<P: GuestExecPort> ActorScheduler<P> {
             );
             next_posture
         };
+
+        // Bound woken `blocking=false` supervisor local turns (`SUPERVISOR_AWAKE_TURN_BUDGET`) so a
+        // supervisor that forgets `msg_subagent` yields back to its active children instead of
+        // starving them indefinitely (while never capping when a child is `SuspendedOnParent`).
+        if !matches!(
+            scheduler_turn_outcome,
+            ActorTurnOutcome::RequestedFork { .. } | ActorTurnOutcome::SentSubagentMessages { .. }
+        ) {
+            let has_suspended_child = self
+                .nodes
+                .get(&actor_id)
+                .map(|n| n.active_children.clone())
+                .unwrap_or_default()
+                .iter()
+                .any(|cid| {
+                    self.nodes
+                        .get(cid)
+                        .is_some_and(|c| c.status == ActorRunStatus::SuspendedOnParent)
+                });
+            if let Some(node) = self.nodes.get_mut(&actor_id) {
+                if node.status == ActorRunStatus::Runnable
+                    && !node.active_children.is_empty()
+                    && !has_suspended_child
+                    && node.inbound_mailbox.is_empty()
+                {
+                    node.supervisor_awake_turn_budget =
+                        node.supervisor_awake_turn_budget.saturating_sub(1);
+                    if node.supervisor_awake_turn_budget == 0 {
+                        node.status = ActorRunStatus::WaitingForChildren;
+                    }
+                }
+            }
+        }
 
         let post_digest = self.sandbox.tracked_tree_digest().await?;
         let global_step = self.total_turns_executed;

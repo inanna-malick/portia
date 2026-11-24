@@ -9,15 +9,22 @@ use crate::error::HarnessInternalError;
 use portia_core::exo::ExoChannel;
 
 /// Compute the admissible [`ExoChannel`] opcodes for `state`:
-/// - Freeform coding in `ReadWrite`: `Read, Rg, Bash, Python, Edit, Commit, Escalate` (and `Fork`
-///   whenever `!state.posture.is_dirty()`) are open from Turn 0 (`0` `workspace_observed` nanny locks),
-/// - Seals `Fork` when `state.posture.is_dirty()` (`DirtyUnverified | DirtyCheckFailed`) or `ReadOnly`,
+/// - Freeform coding in `ReadWrite`: `Read, Rg, Bash, Python, Escalate` (plus `Edit, Commit` and
+///   non-dirty `Fork` when `state.has_writable_paths`) are open from Turn 0 (`0` `workspace_observed`
+///   nanny locks),
+/// - Seals `Edit, Commit, Rewind, Fork` when `!state.has_writable_paths` (e.g. a 0-owned-path `Reviewer`)
+///   or `ReadOnly`, and seals `Fork` when `state.posture.is_dirty()`,
 /// - Seals `Fold` when `turns_elapsed == 0 || collapsible_turns == 0 || consecutive_folds >= 1`,
-/// - Seals `Rewind` when `turns_elapsed == 0 || sealed_checkpoints_available == 0` (or `ReadOnly`),
+/// - Seals `Rewind` when `turns_elapsed == 0 || sealed_checkpoints_available == 0` (or `!has_writable_paths`),
 /// - Seals `MsgSubagent` when `active_children == 0`,
 /// - Seals `MsgParent` when `actor_role != Subagent`,
-/// - Seals `Respond` on `DirtyUnverified | DirtyCheckFailed | IntegrationUnverified` (and in
-///   `ReadWrite` until `posture == VerifiedDiff && active_children == 0`).
+/// - Allows `Respond` (when `active_children == 0`):
+///   * in `ReadOnly`: immediately,
+///   * in `ReadWrite` for a 0-write-lease `Subagent` (`!has_writable_paths`): once `turns_elapsed >= 1`
+///     regardless of `DirtyUnverified` / `DirtyCheckFailed` so `Reviewer`s can report failing tests,
+///   * in `ReadWrite` for a writable `Subagent`: at `VerifiedDiff`, OR at `Clean` once
+///     `turns_elapsed >= 1 && consecutive_check_failures == 0`,
+///   * in `ReadWrite` for `RootSupervisor`: strictly at `VerifiedDiff`.
 #[must_use]
 pub fn legal_channels(state: &ExoEpistemicState) -> LegalExoChannelSet {
     let mut channels = Vec::with_capacity(13);
@@ -44,16 +51,31 @@ pub fn legal_channels(state: &ExoEpistemicState) -> LegalExoChannelSet {
         SessionAccessMode::ReadWrite => {
             channels.push(ExoChannel::Bash);
             channels.push(ExoChannel::Python);
-            channels.push(ExoChannel::Edit);
-            channels.push(ExoChannel::Commit);
-            if !state.posture.is_dirty() {
-                channels.push(ExoChannel::Fork);
+            if state.has_writable_paths {
+                channels.push(ExoChannel::Edit);
+                channels.push(ExoChannel::Commit);
+                if !state.posture.is_dirty() {
+                    channels.push(ExoChannel::Fork);
+                }
+                if state.turns_elapsed >= 1 && state.sealed_checkpoints_available > 0 {
+                    channels.push(ExoChannel::Rewind);
+                }
             }
-            if state.turns_elapsed >= 1 && state.sealed_checkpoints_available > 0 {
-                channels.push(ExoChannel::Rewind);
-            }
-            if state.posture == WorktreePosture::VerifiedDiff && state.active_children == 0 {
-                channels.push(ExoChannel::Respond);
+            if state.active_children == 0 {
+                let can_respond =
+                    if !state.has_writable_paths && state.actor_role == ExoActorRole::Subagent {
+                        state.turns_elapsed >= 1
+                    } else {
+                        state.posture == WorktreePosture::VerifiedDiff
+                            || (state.actor_role == ExoActorRole::Subagent
+                                && state.has_writable_paths
+                                && state.posture == WorktreePosture::Clean
+                                && state.turns_elapsed >= 1
+                                && state.consecutive_check_failures == 0)
+                    };
+                if can_respond {
+                    channels.push(ExoChannel::Respond);
+                }
             }
         }
     }

@@ -303,9 +303,9 @@ async fn oversized_8mib_guest_reply_returns_os_error_rapidly_and_preserves_pipe(
         .await
         .expect("spawn guest");
 
-    // Warm page/process path with a tiny handshake, then time the > 8 MiB reply fallback.
-    let started = Instant::now();
-    let err = client
+    // 1. `Read` on > 8 MiB `huge.txt` MUST NOT crash with `OsError`: it shrinks `eff_hi` to fit
+    //    within `MAX_GUEST_FRAME_BYTES / 2` and populates `continuation` cleanly!
+    let read_huge = client
         .exec_guest_op(GuestOp::Read(ReadRequest {
             spans: NonEmptyVec::singleton(LineSpanSpec {
                 path: WorkspaceRelPath::new("huge.txt").expect("rel"),
@@ -314,7 +314,57 @@ async fn oversized_8mib_guest_reply_returns_os_error_rapidly_and_preserves_pipe(
             }),
         }))
         .await
-        .expect_err("oversized >8 MiB Read reply must return GuestOs overflow error");
+        .expect("large Read must paginate via continuation without OsError");
+    match read_huge {
+        GuestOpReply::ReadDone {
+            excerpts,
+            continuation,
+        } => {
+            assert_eq!(excerpts.len(), 1);
+            assert!(excerpts[0].hi >= 1 && excerpts[0].hi < line_count);
+            assert!(excerpts[0].numbered_text.len() <= MAX_GUEST_FRAME_BYTES / 2);
+            let cont = continuation.expect("continuation cursor must be populated");
+            assert_eq!(cont.next_lo, excerpts[0].hi + 1);
+            assert_eq!(cont.total_lines, line_count);
+        }
+        other => panic!("expected paginated ReadDone, got {other:?}"),
+    }
+
+    // Also verify a single 600 KiB minified line truncates cleanly at a UTF-8 boundary without OsError.
+    let minified = "x".repeat(600 * 1024);
+    std::fs::write(tmp.path().join("minified.js"), minified.as_bytes()).expect("write minified");
+    let read_min = client
+        .exec_guest_op(GuestOp::Read(ReadRequest {
+            spans: NonEmptyVec::singleton(LineSpanSpec {
+                path: WorkspaceRelPath::new("minified.js").expect("rel"),
+                lo: Some(1),
+                hi: Some(10),
+            }),
+        }))
+        .await
+        .expect("minified single-line Read must succeed cleanly");
+    match read_min {
+        GuestOpReply::ReadDone { excerpts, .. } => {
+            assert_eq!(excerpts.len(), 1);
+            assert!(excerpts[0].numbered_text.contains("...[line truncated at "));
+        }
+        other => panic!("expected clipped ReadDone, got {other:?}"),
+    }
+
+    // 2. Unspilled > 8 MiB `RunCommand` (`spill_limit_bytes: 0`) exercises `run_guest_stdio_main`'s
+    //    wire-level `encode_guest_frame` `guest_frame_overflow` fallback rapidly while preserving the pipe!
+    let started = Instant::now();
+    let err = client
+        .exec_guest_op(GuestOp::RunCommand {
+            program: "cat".to_string(),
+            args: vec!["huge.txt".to_string()],
+            cwd: ".".to_string(),
+            env: BTreeMap::new(),
+            timeout_ms: 10_000,
+            spill_limit_bytes: 0,
+        })
+        .await
+        .expect_err("oversized >8 MiB unspilled reply must return GuestOs overflow error");
     let elapsed = started.elapsed();
     assert!(
         elapsed < Duration::from_millis(200),

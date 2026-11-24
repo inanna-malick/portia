@@ -17,7 +17,8 @@ use portia_core::{
 use portia_exo::sandbox::{InProcessGuestPort, JjSandbox};
 use portia_exo::scheduler::{
     find_overlapping_owned_path, validate_disjoint_sibling_leases, ActorNodeId, ActorRunStatus,
-    ActorScheduler, ActorSchedulerConfig, SchedulerError, EXO_DOORWAY_CHARTER_MAX_TOKENS,
+    ActorScheduler, ActorSchedulerConfig, ActorTurnOutcome, SchedulerError,
+    EXO_DOORWAY_CHARTER_MAX_TOKENS,
 };
 use portia_exo::{
     compute_collar4_splice_plan, flatten_token_tape, legal_channels,
@@ -998,8 +999,43 @@ async fn overlapping_owned_paths_depth_and_fanout_limits_fail_closed() {
         .await
         .expect("init jj");
 
+    // 1. Direct `validate_disjoint_sibling_leases` rejects overlapping sibling prefixes fail-closed:
+    let direct_err = validate_disjoint_sibling_leases(
+        ExoForkKind::Subtasks,
+        &[
+            (
+                ActorNodeId(ActorId::new("impl/broad").expect("id")),
+                WorkspaceLease {
+                    actor_id: ActorId::new("impl/broad").expect("id"),
+                    owned_paths: owned_prefixes(&["src"]),
+                    read_only: false,
+                },
+            ),
+            (
+                ActorNodeId(ActorId::new("impl/narrow").expect("id")),
+                WorkspaceLease {
+                    actor_id: ActorId::new("impl/narrow").expect("id"),
+                    owned_paths: owned_prefixes(&["src/a.py"]),
+                    read_only: false,
+                },
+            ),
+        ],
+    )
+    .expect_err("overlapping owned_paths must fail validate_disjoint_sibling_leases");
+    match direct_err {
+        SchedulerError::OverlappingOwnedPaths { left, right, path } => {
+            assert_eq!(left.to_string(), "impl/broad");
+            assert_eq!(right.to_string(), "impl/narrow");
+            assert_eq!(path.as_str(), "src/a.py");
+        }
+        other => panic!("expected OverlappingOwnedPaths, got {other:?}"),
+    }
+
+    // 2. Inside `ActorScheduler`, recoverable `Fork` errors (`OverlappingOwnedPaths`, `MaxForkFanoutExceeded`,
+    //    `DuplicateActor`, `MaxTreeDepthExceeded`) return `ExoToolOutcome::ModelError` (`outcome_ok == false`)
+    //    without aborting the episode so `root` can fix its `Fork` args and complete on subsequent turns!
     let mut worker = MockExoWorker::new();
-    // Attempt to spawn two siblings with overlapping `src` and `src/a.py` leases!
+    // Turn 0: overlapping `src` vs `src/a.py` -> recoverable `<|content_tool_error|>`.
     worker.push_turn(
         "root",
         ScriptedTurn::json(
@@ -1025,17 +1061,144 @@ async fn overlapping_owned_paths_depth_and_fanout_limits_fail_closed() {
             },
         ),
     );
+    // Turn 1: fanout 3 > max_children_per_fork (2) -> recoverable `<|content_tool_error|>`.
+    worker.push_turn(
+        "root",
+        ScriptedTurn::json(
+            ExoChannel::Fork,
+            &ForkRequest {
+                kind: ExoForkKind::Subtasks,
+                subtasks: NonEmptyVec::from_head_tail(
+                    SubtaskSpec {
+                        name: "s1".to_string(),
+                        role_stance: ExoRoleStance::Implementer,
+                        boot_mode: ForkBootMode::DoorwayFresh,
+                        owned_paths: owned_prefixes(&["src/a.py"]),
+                        contract: "s1".to_string(),
+                    },
+                    [
+                        SubtaskSpec {
+                            name: "s2".to_string(),
+                            role_stance: ExoRoleStance::Implementer,
+                            boot_mode: ForkBootMode::DoorwayFresh,
+                            owned_paths: owned_prefixes(&["src/b.py"]),
+                            contract: "s2".to_string(),
+                        },
+                        SubtaskSpec {
+                            name: "s3".to_string(),
+                            role_stance: ExoRoleStance::Implementer,
+                            boot_mode: ForkBootMode::DoorwayFresh,
+                            owned_paths: owned_prefixes(&["docs"]),
+                            contract: "s3".to_string(),
+                        },
+                    ],
+                ),
+            },
+        ),
+    );
+    // Turn 2: corrected disjoint `Fork` (`src/a.py` ⋈ `src/b.py`) succeeds!
+    worker.push_turn(
+        "root",
+        ScriptedTurn::json(
+            ExoChannel::Fork,
+            &ForkRequest {
+                kind: ExoForkKind::Subtasks,
+                subtasks: NonEmptyVec::from_head_tail(
+                    SubtaskSpec {
+                        name: "impl/a".to_string(),
+                        role_stance: ExoRoleStance::Implementer,
+                        boot_mode: ForkBootMode::DoorwayFresh,
+                        owned_paths: owned_prefixes(&["src/a.py"]),
+                        contract: "set A = 10".to_string(),
+                    },
+                    [SubtaskSpec {
+                        name: "impl/b".to_string(),
+                        role_stance: ExoRoleStance::Implementer,
+                        boot_mode: ForkBootMode::DoorwayFresh,
+                        owned_paths: owned_prefixes(&["src/b.py"]),
+                        contract: "keep B = 2 unchanged".to_string(),
+                    }],
+                ),
+            },
+        ),
+    );
+    worker.push_turn(
+        "impl/a",
+        ScriptedTurn::json(
+            ExoChannel::Edit,
+            &EditRequest {
+                edits: NonEmptyVec::singleton(SingleFileEdit {
+                    path: WorkspaceRelPath::new("src/a.py").expect("p"),
+                    old: "A = 1".to_string(),
+                    new: "A = 10".to_string(),
+                    replace_all: false,
+                }),
+            },
+        ),
+    );
+    worker.push_turn(
+        "impl/a",
+        ScriptedTurn::text(ExoChannel::Python, "import py_compile; py_compile.compile('src/a.py', doraise=True)\n"),
+    );
+    worker.push_turn(
+        "impl/a",
+        ScriptedTurn::json(
+            ExoChannel::Respond,
+            &RespondRequest {
+                summary: "updated src/a.py".to_string(),
+                changed_paths: vec![WorkspaceRelPath::new("src/a.py").expect("p")],
+            },
+        ),
+    );
+    // Zero-diff subagent (`impl/b`): runs `Read` finding `B = 2` already satisfies contract and `Respond`s at `Clean`!
+    worker.push_turn(
+        "impl/b",
+        ScriptedTurn::json(
+            ExoChannel::Read,
+            &ReadRequest {
+                spans: NonEmptyVec::singleton(portia_exo::LineSpanSpec {
+                    path: WorkspaceRelPath::new("src/b.py").expect("p"),
+                    lo: Some(1),
+                    hi: Some(5),
+                }),
+            },
+        ),
+    );
+    worker.push_turn(
+        "impl/b",
+        ScriptedTurn::json(
+            ExoChannel::Respond,
+            &RespondRequest {
+                summary: "verified src/b.py already has B = 2".to_string(),
+                changed_paths: Vec::new(),
+            },
+        ),
+    );
+    worker.push_turn(
+        "root",
+        ScriptedTurn::text(ExoChannel::Python, "import py_compile; py_compile.compile('src/a.py', doraise=True)\n"),
+    );
+    worker.push_turn(
+        "root",
+        ScriptedTurn::json(
+            ExoChannel::Respond,
+            &RespondRequest {
+                summary: "completed after recovering from overlapping and oversized fork calls".to_string(),
+                changed_paths: vec![WorkspaceRelPath::new("src/a.py").expect("p")],
+            },
+        ),
+    );
 
     let mut scheduler = ActorScheduler::boot_root(
         &mut worker,
         sandbox,
-        "Trigger overlapping lease guard.",
+        "Trigger overlapping lease guard and recover.",
         TmlReasoningEffort::XHigh099,
         ActorSchedulerConfig {
             max_tree_depth: 2,
             max_concurrent_gpu_slots: 2,
             max_children_per_fork: 2,
-            max_total_turns: 10,
+            max_total_turns: 16,
             ..ActorSchedulerConfig::default()
         },
         7,
@@ -1044,18 +1207,38 @@ async fn overlapping_owned_paths_depth_and_fanout_limits_fail_closed() {
     .await
     .expect("boot_root");
 
-    let err = scheduler
+    let first_step = scheduler
         .step_next_turn(&mut worker)
         .await
-        .expect_err("overlapping owned_paths must fail with OverlappingOwnedPaths");
-    match err {
-        SchedulerError::OverlappingOwnedPaths { left, right, path } => {
-            assert_eq!(left.to_string(), "impl/broad");
-            assert_eq!(right.to_string(), "impl/narrow");
-            assert_eq!(path.as_str(), "src/a.py");
-        }
-        other => panic!("expected OverlappingOwnedPaths, got {other:?}"),
-    }
+        .expect("overlapping Fork must return recoverable ModelError, not abort episode")
+        .expect("turn 0 outcome");
+    assert!(matches!(first_step, ActorTurnOutcome::Continued { .. }));
+    assert!(!scheduler.turn_records()[0].outcome_ok);
+    assert_eq!(
+        scheduler.node(scheduler.root_id()).expect("root").status,
+        ActorRunStatus::Runnable
+    );
+
+    let second_step = scheduler
+        .step_next_turn(&mut worker)
+        .await
+        .expect("fanout-exceeded Fork must return recoverable ModelError")
+        .expect("turn 1 outcome");
+    assert!(matches!(second_step, ActorTurnOutcome::Continued { .. }));
+    assert!(!scheduler.turn_records()[1].outcome_ok);
+
+    let receipt = scheduler
+        .run_until_root_done(&mut worker)
+        .await
+        .expect("episode must recover and finish cleanly");
+    assert!(matches!(receipt.root_status, ActorRunStatus::Completed { .. }));
+    let root_prefills = worker.slot_prefills.get("root").expect("root prefills");
+    assert!(
+        root_prefills
+            .iter()
+            .any(|c| c.contains("<|content_tool_error|>") && c.contains("impl/broad") && c.contains("src/a.py")),
+        "overlapping Fork error must name conflicting actors and path on wire: {root_prefills:?}"
+    );
 }
 
 proptest! {
@@ -2265,4 +2448,580 @@ async fn cross_role_cached_clone_batched_siblings_clause_spans_and_dirty_fold_hu
     );
     assert_ne!(spec_node.episode.clause_token_spans, root_clause_spans);
 }
+
+#[tokio::test]
+async fn reviewer_dirty_check_failure_respond_nonblocking_supervisor_priority_and_cache_excludes() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    init_git_repo(
+        &repo,
+        &[
+            ("src/a.py", "VAL = 1\n"),
+            ("src/b.py", "HELPER = 0\n"),
+            ("docs/notes.md", "# notes\n"),
+        ],
+    );
+
+    let sandbox = JjSandbox::init_or_attach(InProcessGuestPort::new(&repo), WorkspaceLease::default())
+        .await
+        .expect("init jj");
+
+    let mut worker = MockExoWorker::new();
+
+    // 1. Root Turn 0: mutating `Bash` triggers explicit `posture=dirty_unverified` footer note!
+    worker.push_turn(
+        "root",
+        ScriptedTurn::json(
+            ExoChannel::Bash,
+            &BashRequest {
+                cmd: "python3 -c \"open('src/a.py', 'w').write('VAL = 2\\n')\"".to_string(),
+                timeout_ms: Some(10_000),
+            },
+        ),
+    );
+    // Root Turn 1: seal `@scaffold` commit (`VAL = 2` is non-empty vs `base_git_rev`).
+    worker.push_turn(
+        "root",
+        ScriptedTurn::json(
+            ExoChannel::Commit,
+            &CommitRequest {
+                message: "@scaffold set VAL = 2".to_string(),
+                verify_cmd: NonEmptyVec::from_head_tail(
+                    "python3".to_string(),
+                    ["-m".to_string(), "py_compile".to_string(), "src/a.py".to_string()],
+                ),
+            },
+        ),
+    );
+    // Root Turn 2: fork 0-write-lease `Reviewer` (`audit/rev`): runs failing check -> `DirtyCheckFailed` -> `Respond`!
+    worker.push_turn(
+        "root",
+        ScriptedTurn::json(
+            ExoChannel::Fork,
+            &ForkRequest {
+                kind: ExoForkKind::Helper,
+                subtasks: NonEmptyVec::singleton(SubtaskSpec {
+                    name: "audit/rev".to_string(),
+                    role_stance: ExoRoleStance::Reviewer,
+                    boot_mode: ForkBootMode::DoorwayFresh,
+                    owned_paths: OwnedPathSet::Unrestricted,
+                    contract: "Run strict audit expecting VAL == 42.".to_string(),
+                }),
+            },
+        ),
+    );
+    worker.push_turn(
+        "audit/rev",
+        ScriptedTurn::json(
+            ExoChannel::Bash,
+            &BashRequest {
+                cmd: "python3 -c \"import src.a, sys; sys.exit(0 if src.a.VAL == 42 else 1)\""
+                    .to_string(),
+                timeout_ms: Some(10_000),
+            },
+        ),
+    );
+    worker.push_turn(
+        "audit/rev",
+        ScriptedTurn::json(
+            ExoChannel::Respond,
+            &RespondRequest {
+                summary: "audit caught regression: src.a.VAL is 2 instead of 42".to_string(),
+                changed_paths: Vec::new(),
+            },
+        ),
+    );
+
+    // 2. Root Turn 3 (after `audit/rev` responds, root is in `IntegrationUnverified`): fork depth-1
+    //    `coord` (`src`) alongside `docs/leaf` (`docs`) to verify `msg_parent(blocking=false)`
+    //    supervisor priority, relative `MsgSubagent` (`"worker"` -> `"coord/worker"`), and
+    //    `.hypothesis/` / `*.egg-info/` / `.tox/` / `.nox/` / `htmlcov/` cache excludes!
+    worker.push_turn(
+        "root",
+        ScriptedTurn::json(
+            ExoChannel::Fork,
+            &ForkRequest {
+                kind: ExoForkKind::Subtasks,
+                subtasks: NonEmptyVec::from_head_tail(
+                    SubtaskSpec {
+                        name: "coord".to_string(),
+                        role_stance: ExoRoleStance::Coordinator,
+                        boot_mode: ForkBootMode::DoorwayFresh,
+                        owned_paths: owned_prefixes(&["src"]),
+                        contract: "Coordinate VAL = 42 and HELPER = 7 under src/.".to_string(),
+                    },
+                    [SubtaskSpec {
+                        name: "docs/leaf".to_string(),
+                        role_stance: ExoRoleStance::Implementer,
+                        boot_mode: ForkBootMode::DoorwayFresh,
+                        owned_paths: owned_prefixes(&["docs"]),
+                        contract: "Verify docs/notes.md.".to_string(),
+                    }],
+                ),
+            },
+        ),
+    );
+
+    // `coord` spawns depth-2 `coord/worker` (`owned_paths = ["src/a.py"]`).
+    worker.push_turn(
+        "coord",
+        ScriptedTurn::json(
+            ExoChannel::Fork,
+            &ForkRequest {
+                kind: ExoForkKind::Subtasks,
+                subtasks: NonEmptyVec::singleton(SubtaskSpec {
+                    name: "worker".to_string(),
+                    role_stance: ExoRoleStance::Implementer,
+                    boot_mode: ForkBootMode::DoorwayFresh,
+                    owned_paths: owned_prefixes(&["src/a.py"]),
+                    contract: "Set VAL = 35 + HELPER in src/a.py.".to_string(),
+                }),
+            },
+        ),
+    );
+
+    // `docs/leaf`: runs `Read` and `Respond`s cleanly at `Clean`.
+    worker.push_turn(
+        "docs/leaf",
+        ScriptedTurn::json(
+            ExoChannel::Read,
+            &ReadRequest {
+                spans: NonEmptyVec::singleton(portia_exo::LineSpanSpec {
+                    path: WorkspaceRelPath::new("docs/notes.md").expect("p"),
+                    lo: Some(1),
+                    hi: Some(5),
+                }),
+            },
+        ),
+    );
+    worker.push_turn(
+        "docs/leaf",
+        ScriptedTurn::json(
+            ExoChannel::Respond,
+            &RespondRequest {
+                summary: "docs/notes.md verified".to_string(),
+                changed_paths: Vec::new(),
+            },
+        ),
+    );
+
+    // `coord/worker` Turn 0: sends `msg_parent(blocking=false)`!
+    // Without Priority-1 supervisor protection, `coord/worker` (depth 2) would preempt `coord` (depth 1)
+    // after `coord`'s first `Read` turn! Here `coord` MUST run all 4 turns (`Read -> Edit -> Commit -> MsgSubagent("worker")`)
+    // BEFORE `coord/worker` runs its Turn 1!
+    worker.push_turn(
+        "coord/worker",
+        ScriptedTurn::json(
+            ExoChannel::MsgParent,
+            &MsgParentRequest {
+                intent: "Please set HELPER = 7 in src/b.py so VAL = 35 + HELPER == 42.".to_string(),
+                symbol: Some("HELPER".to_string()),
+                sig: Some("int".to_string()),
+                blocking: false,
+            },
+        ),
+    );
+
+    // `coord` 4-turn uninterrupted sequence (`Read -> Edit -> Commit -> MsgSubagent` with relative `"worker"`!):
+    worker.push_turn(
+        "coord",
+        ScriptedTurn::json(
+            ExoChannel::Read,
+            &ReadRequest {
+                spans: NonEmptyVec::singleton(portia_exo::LineSpanSpec {
+                    path: WorkspaceRelPath::new("src/b.py").expect("p"),
+                    lo: Some(1),
+                    hi: Some(5),
+                }),
+            },
+        ),
+    );
+    worker.push_turn(
+        "coord",
+        ScriptedTurn::json(
+            ExoChannel::Edit,
+            &EditRequest {
+                edits: NonEmptyVec::singleton(SingleFileEdit {
+                    path: WorkspaceRelPath::new("src/b.py").expect("p"),
+                    old: "HELPER = 0".to_string(),
+                    new: "HELPER = 7".to_string(),
+                    replace_all: false,
+                }),
+            },
+        ),
+    );
+    worker.push_turn(
+        "coord",
+        ScriptedTurn::json(
+            ExoChannel::Commit,
+            &CommitRequest {
+                message: "@scaffold set HELPER = 7".to_string(),
+                verify_cmd: NonEmptyVec::from_head_tail(
+                    "python3".to_string(),
+                    ["-m".to_string(), "py_compile".to_string(), "src/b.py".to_string()],
+                ),
+            },
+        ),
+    );
+    worker.push_turn(
+        "coord",
+        ScriptedTurn::json(
+            ExoChannel::MsgSubagent,
+            &MsgSubagentRequest {
+                // Relative child name `"worker"` under depth-1 `"coord"` MUST resolve to `"coord/worker"`!
+                to: NonEmptyVec::singleton(ActorId::new("worker").expect("rel id")),
+                directive: "HELPER = 7 is committed and rebased into your workspace.".to_string(),
+                grant_paths: Vec::new(),
+            },
+        ),
+    );
+
+    // Now `coord/worker` runs Turn 1..3: `Edit` `src/a.py`, `Bash` creating `.hypothesis/`, `*.egg-info/`,
+    // `.tox/`, `.nox/`, `htmlcov/` caches (MUST NOT fail `OutsideWorkspaceLease` even though `coord/worker`
+    // only owns `src/a.py`!) + asserting `HELPER == 7` from `coord`'s rebased commit, then `Respond`!
+    worker.push_turn(
+        "coord/worker",
+        ScriptedTurn::json(
+            ExoChannel::Edit,
+            &EditRequest {
+                edits: NonEmptyVec::singleton(SingleFileEdit {
+                    path: WorkspaceRelPath::new("src/a.py").expect("p"),
+                    old: "VAL = 2".to_string(),
+                    new: "from src.b import HELPER\nVAL = 35 + HELPER".to_string(),
+                    replace_all: false,
+                }),
+            },
+        ),
+    );
+    worker.push_turn(
+        "coord/worker",
+        ScriptedTurn::json(
+            ExoChannel::Bash,
+            &BashRequest {
+                cmd: concat!(
+                    "mkdir -p .hypothesis/examples demo.egg-info .tox/py3 .nox/test htmlcov && ",
+                    "echo h > .hypothesis/examples/1 && echo e > demo.egg-info/PKG-INFO && ",
+                    "echo t > .tox/py3/log && echo n > .nox/test/log && echo c > htmlcov/index.html && ",
+                    "PYTHONPATH=. python3 -c \"import src.a; assert src.a.VAL == 42\""
+                )
+                .to_string(),
+                timeout_ms: Some(15_000),
+            },
+        ),
+    );
+    worker.push_turn(
+        "coord/worker",
+        ScriptedTurn::json(
+            ExoChannel::Respond,
+            &RespondRequest {
+                summary: "implemented VAL = 35 + HELPER == 42".to_string(),
+                changed_paths: vec![WorkspaceRelPath::new("src/a.py").expect("p")],
+            },
+        ),
+    );
+
+    // `coord` post-merge check + `Respond`:
+    worker.push_turn(
+        "coord",
+        ScriptedTurn::json(
+            ExoChannel::Bash,
+            &BashRequest {
+                cmd: "PYTHONPATH=. python3 -c \"import src.a; assert src.a.VAL == 42\"".to_string(),
+                timeout_ms: Some(10_000),
+            },
+        ),
+    );
+    worker.push_turn(
+        "coord",
+        ScriptedTurn::json(
+            ExoChannel::Respond,
+            &RespondRequest {
+                summary: "coord verified VAL == 42".to_string(),
+                changed_paths: vec![
+                    WorkspaceRelPath::new("src/a.py").expect("p"),
+                    WorkspaceRelPath::new("src/b.py").expect("p"),
+                ],
+            },
+        ),
+    );
+
+    // `root` post-merge check + `Respond`:
+    worker.push_turn(
+        "root",
+        ScriptedTurn::json(
+            ExoChannel::Bash,
+            &BashRequest {
+                cmd: "PYTHONPATH=. python3 -c \"import src.a; assert src.a.VAL == 42\"".to_string(),
+                timeout_ms: Some(10_000),
+            },
+        ),
+    );
+    worker.push_turn(
+        "root",
+        ScriptedTurn::json(
+            ExoChannel::Respond,
+            &RespondRequest {
+                summary: "all checks green".to_string(),
+                changed_paths: vec![
+                    WorkspaceRelPath::new("src/a.py").expect("p"),
+                    WorkspaceRelPath::new("src/b.py").expect("p"),
+                ],
+            },
+        ),
+    );
+
+    let mut scheduler = ActorScheduler::boot_root(
+        &mut worker,
+        sandbox,
+        "Ensure src.a.VAL == 42.",
+        TmlReasoningEffort::XHigh099,
+        ActorSchedulerConfig {
+            max_tree_depth: 3,
+            max_concurrent_gpu_slots: 2,
+            max_children_per_fork: 4,
+            max_total_turns: 40,
+            ..ActorSchedulerConfig::default()
+        },
+        123,
+        Arc::new(BytePlusOneBpeEncoder),
+    )
+    .await
+    .expect("boot_root");
+
+    let receipt = scheduler
+        .run_until_root_done(&mut worker)
+        .await
+        .expect("full Pass-2 supervision episode must succeed");
+    assert!(matches!(receipt.root_status, ActorRunStatus::Completed { .. }));
+
+    // Verify mutating `Bash` posture footer appeared on `root` Turn 0:
+    let root_prefills = worker.slot_prefills.get("root").expect("root prefills");
+    assert!(
+        root_prefills
+            .iter()
+            .any(|c| c.contains("posture=dirty_unverified; run a non-mutating check")),
+        "mutating Bash turn must emit explicit dirty_unverified footer note: {root_prefills:?}"
+    );
+
+    // Verify 0-write-lease `Reviewer` (`audit/rev`) sealed `Edit` and responded cleanly from `DirtyCheckFailed`:
+    let rev_nid = ActorNodeId(ActorId::new("audit/rev").expect("id"));
+    let rev_node = scheduler.node(&rev_nid).expect("audit/rev node");
+    assert!(!rev_node.episode.epistemic.has_writable_paths);
+    assert!(!legal_channels(&rev_node.episode.epistemic).contains(ExoChannel::Edit));
+    let rev_turns: Vec<_> = receipt
+        .turn_records
+        .iter()
+        .filter(|r| r.actor_id.as_str() == "audit/rev")
+        .collect();
+    assert_eq!(rev_turns.len(), 2);
+    assert_eq!(rev_turns[0].posture_after, WorktreePosture::DirtyCheckFailed);
+    assert_eq!(rev_turns[1].channel, ExoChannel::Respond);
+    assert!(rev_turns[1].outcome_ok);
+}
+
+#[tokio::test]
+async fn octo_merge_conflict_and_invalid_msg_subagent_recover_without_crashing_episode() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    init_git_repo(&repo, &[("src/shared.py", "X = 0\n")]);
+
+    let sandbox = JjSandbox::init_or_attach(InProcessGuestPort::new(&repo), WorkspaceLease::default())
+        .await
+        .expect("init jj");
+
+    let mut worker = MockExoWorker::new();
+
+    // Root forks `impl/child` owning `src/shared.py`.
+    worker.push_turn(
+        "root",
+        ScriptedTurn::json(
+            ExoChannel::Fork,
+            &ForkRequest {
+                kind: ExoForkKind::Subtasks,
+                subtasks: NonEmptyVec::singleton(SubtaskSpec {
+                    name: "impl/child".to_string(),
+                    role_stance: ExoRoleStance::Implementer,
+                    boot_mode: ForkBootMode::DoorwayFresh,
+                    owned_paths: owned_prefixes(&["src/shared.py"]),
+                    contract: "Set X = 20 in src/shared.py.".to_string(),
+                }),
+            },
+        ),
+    );
+
+    // `impl/child` edits `src/shared.py` to `X = 20`, commits, and sends `msg_parent(blocking=false)`!
+    worker.push_turn(
+        "impl/child",
+        ScriptedTurn::json(
+            ExoChannel::Edit,
+            &EditRequest {
+                edits: NonEmptyVec::singleton(SingleFileEdit {
+                    path: WorkspaceRelPath::new("src/shared.py").expect("p"),
+                    old: "X = 0".to_string(),
+                    new: "X = 20".to_string(),
+                    replace_all: false,
+                }),
+            },
+        ),
+    );
+    worker.push_turn(
+        "impl/child",
+        ScriptedTurn::json(
+            ExoChannel::Commit,
+            &CommitRequest {
+                message: "child sets X = 20".to_string(),
+                verify_cmd: NonEmptyVec::from_head_tail(
+                    "python3".to_string(),
+                    ["-m".to_string(), "py_compile".to_string(), "src/shared.py".to_string()],
+                ),
+            },
+        ),
+    );
+    worker.push_turn(
+        "impl/child",
+        ScriptedTurn::json(
+            ExoChannel::MsgParent,
+            &MsgParentRequest {
+                intent: "Ready to finish X = 20.".to_string(),
+                symbol: None,
+                sig: None,
+                blocking: false,
+            },
+        ),
+    );
+
+    // `root` wakes up:
+    // 1) Calls `MsgSubagent` with bogus target `"missing/child"` -> recoverable `ModelError` (does NOT crash!),
+    // 2) Conflictingly edits `src/shared.py` to `X = 10` and `Commit`s (triggers recoverable rebase-conflict rewind!),
+    // 3) Calls valid `MsgSubagent` to `"impl/child"` so child finishes!
+    worker.push_turn(
+        "root",
+        ScriptedTurn::json(
+            ExoChannel::MsgSubagent,
+            &MsgSubagentRequest {
+                to: NonEmptyVec::singleton(ActorId::new("missing/child").expect("id")),
+                directive: "wrong target".to_string(),
+                grant_paths: Vec::new(),
+            },
+        ),
+    );
+    worker.push_turn(
+        "root",
+        ScriptedTurn::json(
+            ExoChannel::Edit,
+            &EditRequest {
+                edits: NonEmptyVec::singleton(SingleFileEdit {
+                    path: WorkspaceRelPath::new("src/shared.py").expect("p"),
+                    old: "X = 0".to_string(),
+                    new: "X = 10".to_string(),
+                    replace_all: false,
+                }),
+            },
+        ),
+    );
+    worker.push_turn(
+        "root",
+        ScriptedTurn::json(
+            ExoChannel::Commit,
+            &CommitRequest {
+                message: "parent conflictingly sets X = 10".to_string(),
+                verify_cmd: NonEmptyVec::from_head_tail(
+                    "python3".to_string(),
+                    ["-m".to_string(), "py_compile".to_string(), "src/shared.py".to_string()],
+                ),
+            },
+        ),
+    );
+    worker.push_turn(
+        "root",
+        ScriptedTurn::json(
+            ExoChannel::MsgSubagent,
+            &MsgSubagentRequest {
+                to: NonEmptyVec::singleton(ActorId::new("impl/child").expect("id")),
+                directive: "proceed".to_string(),
+                grant_paths: Vec::new(),
+            },
+        ),
+    );
+
+    // `impl/child` submits `Respond` -> `octo_merge_children` detects conflict on `src/shared.py`,
+    // rewinds `root` cleanly to `X = 10`, delivers `child_merge_conflict` naming `impl/child` commit SHA,
+    // and wakes `root` in `IntegrationUnverified` WITHOUT crashing the episode!
+    worker.push_turn(
+        "impl/child",
+        ScriptedTurn::json(
+            ExoChannel::Respond,
+            &RespondRequest {
+                summary: "set X = 20".to_string(),
+                changed_paths: vec![WorkspaceRelPath::new("src/shared.py").expect("p")],
+            },
+        ),
+    );
+
+    // `root` resolves `src/shared.py` to `X = 30`, verifies via `Python`, and `Respond`s!
+    worker.push_turn(
+        "root",
+        ScriptedTurn::json(
+            ExoChannel::Edit,
+            &EditRequest {
+                edits: NonEmptyVec::singleton(SingleFileEdit {
+                    path: WorkspaceRelPath::new("src/shared.py").expect("p"),
+                    old: "X = 10".to_string(),
+                    new: "X = 30".to_string(),
+                    replace_all: false,
+                }),
+            },
+        ),
+    );
+    worker.push_turn(
+        "root",
+        ScriptedTurn::text(
+            ExoChannel::Python,
+            "import src.shared\nassert src.shared.X == 30\n",
+        ),
+    );
+    worker.push_turn(
+        "root",
+        ScriptedTurn::json(
+            ExoChannel::Respond,
+            &RespondRequest {
+                summary: "resolved merge conflict to X = 30".to_string(),
+                changed_paths: vec![WorkspaceRelPath::new("src/shared.py").expect("p")],
+            },
+        ),
+    );
+
+    let mut scheduler = ActorScheduler::boot_root(
+        &mut worker,
+        sandbox,
+        "Resolve shared.py cleanly.",
+        TmlReasoningEffort::XHigh099,
+        ActorSchedulerConfig::default(),
+        77,
+        Arc::new(BytePlusOneBpeEncoder),
+    )
+    .await
+    .expect("boot_root");
+
+    let receipt = scheduler
+        .run_until_root_done(&mut worker)
+        .await
+        .expect("octo-merge conflict and invalid msg_subagent must recover without crashing");
+    assert!(matches!(receipt.root_status, ActorRunStatus::Completed { .. }));
+
+    let root_prefills = worker.slot_prefills.get("root").expect("root prefills");
+    assert!(
+        root_prefills
+            .iter()
+            .any(|c| c.contains("<|content_tool_error|>") && c.contains("missing/child")),
+        "invalid MsgSubagent target must surface <|content_tool_error|>: {root_prefills:?}"
+    );
+    assert!(
+        root_prefills
+            .iter()
+            .any(|c| c.contains("child_merge_conflict") && c.contains("src/shared.py") && c.contains("impl/child=")),
+        "octo-merge conflict must deliver child_merge_conflict with unmerged SHA and path: {root_prefills:?}"
+    );
+}
+
 

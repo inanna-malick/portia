@@ -79,6 +79,10 @@ impl WorktreePosture {
     }
 }
 
+const fn default_has_writable_paths() -> bool {
+    true
+}
+
 /// Complete prompt-free (`∀prompt`) epistemic & topological state of an `Exo` actor node.
 ///
 /// Freeform coding (`Read, Rg, Bash, Python, Edit, Commit, Escalate`, plus `Fork` when non-dirty)
@@ -88,6 +92,8 @@ pub struct ExoEpistemicState {
     pub access_mode: SessionAccessMode,
     pub actor_role: ExoActorRole,
     pub role_stance: ExoRoleStance,
+    #[serde(default = "default_has_writable_paths")]
+    pub has_writable_paths: bool,
     pub active_children: u32,
     pub posture: WorktreePosture,
     pub turns_elapsed: u32,
@@ -112,6 +118,7 @@ impl Default for ExoEpistemicState {
             access_mode: SessionAccessMode::ReadWrite,
             actor_role: ExoActorRole::RootSupervisor,
             role_stance: ExoRoleStance::Implementer,
+            has_writable_paths: true,
             active_children: 0,
             posture: WorktreePosture::Clean,
             turns_elapsed: 0,

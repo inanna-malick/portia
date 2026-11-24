@@ -29,6 +29,7 @@ use proptest::prelude::*;
 struct ShadowEpistemicOracle {
     access_mode: SessionAccessMode,
     actor_role: ExoActorRole,
+    has_writable_paths: bool,
     active_children: u32,
     posture: WorktreePosture,
     turns_elapsed: u32,
@@ -41,10 +42,15 @@ struct ShadowEpistemicOracle {
 }
 
 impl ShadowEpistemicOracle {
-    fn from_init(access_mode: SessionAccessMode, actor_role: ExoActorRole) -> Self {
+    fn from_init(
+        access_mode: SessionAccessMode,
+        actor_role: ExoActorRole,
+        has_writable_paths: bool,
+    ) -> Self {
         Self {
             access_mode,
             actor_role,
+            has_writable_paths,
             active_children: 0,
             posture: WorktreePosture::Clean,
             turns_elapsed: 0,
@@ -57,8 +63,12 @@ impl ShadowEpistemicOracle {
         }
     }
 
+    fn expected_can_edit_or_commit(&self) -> bool {
+        self.access_mode == SessionAccessMode::ReadWrite && self.has_writable_paths
+    }
+
     fn expected_can_rewind(&self) -> bool {
-        self.access_mode == SessionAccessMode::ReadWrite
+        self.expected_can_edit_or_commit()
             && self.turns_elapsed >= 1
             && self.sealed_checkpoints > 0
     }
@@ -68,7 +78,7 @@ impl ShadowEpistemicOracle {
     }
 
     fn expected_can_fork(&self) -> bool {
-        self.access_mode == SessionAccessMode::ReadWrite && !self.posture.is_dirty()
+        self.expected_can_edit_or_commit() && !self.posture.is_dirty()
     }
 
     fn expected_can_msg_subagent(&self) -> bool {
@@ -83,7 +93,19 @@ impl ShadowEpistemicOracle {
         match self.access_mode {
             SessionAccessMode::ReadOnly => self.active_children == 0,
             SessionAccessMode::ReadWrite => {
-                self.posture == WorktreePosture::VerifiedDiff && self.active_children == 0
+                if self.active_children != 0 {
+                    return false;
+                }
+                if !self.has_writable_paths && self.actor_role == ExoActorRole::Subagent {
+                    self.turns_elapsed >= 1
+                } else {
+                    self.posture == WorktreePosture::VerifiedDiff
+                        || (self.actor_role == ExoActorRole::Subagent
+                            && self.has_writable_paths
+                            && self.posture == WorktreePosture::Clean
+                            && self.turns_elapsed >= 1
+                            && self.consecutive_check_failures == 0)
+                }
             }
         }
     }
@@ -735,6 +757,7 @@ proptest! {
             ExoActorRole::RootSupervisor,
             ExoActorRole::Subagent,
         ]),
+        has_writable_paths in any::<bool>(),
         role_stance in prop::sample::select(ExoRoleStance::ALL.to_vec()),
         events in proptest::collection::vec(arb_transition_event(), 1..=32),
     ) {
@@ -742,9 +765,11 @@ proptest! {
             access_mode,
             actor_role,
             role_stance,
+            has_writable_paths,
             ..ExoEpistemicState::default()
         };
-        let mut shadow = ShadowEpistemicOracle::from_init(access_mode, actor_role);
+        let mut shadow =
+            ShadowEpistemicOracle::from_init(access_mode, actor_role, has_writable_paths);
 
         for ev in events {
             let legal = legal_channels(&state);
@@ -754,7 +779,11 @@ proptest! {
             prop_assert!(legal.contains(ExoChannel::Escalate));
             prop_assert_eq!(
                 legal.contains(ExoChannel::Edit),
-                access_mode == SessionAccessMode::ReadWrite
+                shadow.expected_can_edit_or_commit()
+            );
+            prop_assert_eq!(
+                legal.contains(ExoChannel::Commit),
+                shadow.expected_can_edit_or_commit()
             );
             prop_assert_eq!(legal.contains(ExoChannel::Rewind), shadow.expected_can_rewind());
             prop_assert_eq!(legal.contains(ExoChannel::Fold), shadow.expected_can_fold());
@@ -817,7 +846,7 @@ proptest! {
                 ExoTransitionEvent::EditApplied {
                     tracked_diff_nonempty_vs_base,
                 } => {
-                    if shadow.access_mode == SessionAccessMode::ReadOnly {
+                    if !shadow.expected_can_edit_or_commit() {
                         prop_assert!(res.is_err());
                     } else {
                         let next = res.expect("Edit legal in ReadWrite");
@@ -892,7 +921,7 @@ proptest! {
                     tracked_diff_nonempty_vs_base,
                     sealed_checkpoints_available,
                 } => {
-                    if shadow.access_mode == SessionAccessMode::ReadOnly
+                    if !shadow.expected_can_edit_or_commit()
                         || *sealed_checkpoints_available == 0
                     {
                         prop_assert!(res.is_err());

@@ -31,7 +31,7 @@ pub use jj_dag::{
 
 /// Scratch/cache patterns seeded into `.git/info/exclude` so `JjSandbox::tracked_tree_digest`
 /// measures strictly tracked/source modifications.
-pub const TRACKED_GIT_EXCLUDE_PATTERNS: [&str; 8] = [
+pub const TRACKED_GIT_EXCLUDE_PATTERNS: [&str; 13] = [
     "/.jj/",
     ".exo_*",
     ".coverage*",
@@ -39,5 +39,10 @@ pub const TRACKED_GIT_EXCLUDE_PATTERNS: [&str; 8] = [
     "__pycache__/",
     ".mypy_cache/",
     ".ruff_cache/",
+    ".hypothesis/",
+    "*.egg-info/",
+    ".tox/",
+    ".nox/",
+    "htmlcov/",
     "*.pyc",
 ];

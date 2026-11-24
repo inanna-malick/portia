@@ -36,6 +36,8 @@ pub enum ModelVisibleToolError {
     InvalidToolJson { detail: String },
     #[error("unknown or sealed tool {tool:?}: {detail}")]
     IllegalToolCall { tool: String, detail: String },
+    #[error("{tool} rejected: {detail}")]
+    SupervisionRejected { tool: String, detail: String },
     #[error("path {path:?} lies outside actor workspace lease")]
     OutsideWorkspaceLease { path: String },
     #[error("invalid relative path: {0}")]

@@ -2,9 +2,7 @@
 //! and `Rg` (`ripgrep --json` excluding `.git`/`.jj`/caches) guest handlers (`ADR-09`).
 
 use super::run_cmd::{exec_run_command_op, ActiveRunRegistry};
-use super::{
-    format_numbered_slice, os_error_reply, resolve_existing_in_workspace,
-};
+use super::{os_error_reply, resolve_existing_in_workspace};
 use crate::error::ModelVisibleToolError;
 use crate::sandbox::guest_protocol::{GuestOpReply, MAX_GUEST_FRAME_BYTES};
 use crate::types::{FileSpanExcerpt, ReadContinuation, ReadRequest, RgRequest};
@@ -14,8 +12,61 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 const DEFAULT_READ_WINDOW_LINES: usize = 200;
+const MAX_READ_TOTAL_PAYLOAD_BYTES: usize = MAX_GUEST_FRAME_BYTES / 2;
+const MAX_SINGLE_READ_LINE_BYTES: usize = 256 * 1024;
+const MIN_SPAN_BUDGET_BYTES: usize = 256;
 const DEFAULT_RG_MAX_HITS: usize = 50;
 const DEFAULT_RG_TIMEOUT_MS: u64 = 30_000;
+
+fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn format_bounded_numbered_slice<S: AsRef<str>>(
+    lines: &[S],
+    eff_lo: usize,
+    requested_hi: usize,
+    byte_budget: usize,
+) -> (usize, String) {
+    let mut out = String::new();
+    let mut actual_hi = eff_lo;
+    for line_no in eff_lo..=requested_hi {
+        let raw = lines[line_no - 1].as_ref();
+        let prefix = format!("{line_no:>6}\t");
+        let sep = if out.is_empty() { "" } else { "\n" };
+        let needed_unclipped = sep.len() + prefix.len() + raw.len();
+        if raw.len() <= MAX_SINGLE_READ_LINE_BYTES && out.len() + needed_unclipped <= byte_budget {
+            out.push_str(sep);
+            out.push_str(&prefix);
+            out.push_str(raw);
+            actual_hi = line_no;
+        } else if out.is_empty() {
+            let max_line = MAX_SINGLE_READ_LINE_BYTES
+                .min(byte_budget.saturating_sub(prefix.len() + 64))
+                .max(64);
+            let clipped = truncate_utf8_prefix(raw, max_line);
+            out.push_str(&prefix);
+            out.push_str(clipped);
+            out.push_str(&format!(
+                "...[line truncated at {} of {} bytes]",
+                clipped.len(),
+                raw.len()
+            ));
+            actual_hi = line_no;
+            break;
+        } else {
+            break;
+        }
+    }
+    (actual_hi, out)
+}
 
 fn decode_base64_standard(encoded: &str) -> Option<Vec<u8>> {
     let mut vals = Vec::with_capacity(encoded.len());
@@ -134,19 +185,22 @@ pub(super) fn exec_read_op(ws_canon: &Path, req: ReadRequest) -> GuestOpReply {
             let requested_hi = spec
                 .hi
                 .unwrap_or_else(|| eff_lo.saturating_add(DEFAULT_READ_WINDOW_LINES - 1));
-            let eff_hi = requested_hi.max(eff_lo).min(total_lines);
-            let numbered_text = format_numbered_slice(&entries, eff_lo, eff_hi);
-            total_payload_bytes = total_payload_bytes.saturating_add(numbered_text.len());
-            if total_payload_bytes > MAX_GUEST_FRAME_BYTES {
-                return GuestOpReply::OsError {
-                    op: Cow::Borrowed("guest_frame_overflow"),
-                    errno: None,
-                    path: Some(spec.path.to_string()),
-                    message: format!(
-                        "read reply exceeds MAX_GUEST_FRAME_BYTES ({MAX_GUEST_FRAME_BYTES})"
-                    ),
-                };
+            let target_hi = requested_hi.max(eff_lo).min(total_lines);
+            let remaining_budget =
+                MAX_READ_TOTAL_PAYLOAD_BYTES.saturating_sub(total_payload_bytes);
+            if remaining_budget < MIN_SPAN_BUDGET_BYTES {
+                if continuation.is_none() {
+                    continuation = Some(ReadContinuation {
+                        path: spec.path.clone(),
+                        next_lo: eff_lo,
+                        total_lines,
+                    });
+                }
+                break;
             }
+            let (eff_hi, numbered_text) =
+                format_bounded_numbered_slice(&entries, eff_lo, target_hi, remaining_budget);
+            total_payload_bytes = total_payload_bytes.saturating_add(numbered_text.len());
             if eff_hi < total_lines && continuation.is_none() {
                 continuation = Some(ReadContinuation {
                     path: spec.path.clone(),
@@ -197,23 +251,21 @@ pub(super) fn exec_read_op(ws_canon: &Path, req: ReadRequest) -> GuestOpReply {
             let requested_hi = spec
                 .hi
                 .unwrap_or_else(|| eff_lo.saturating_add(DEFAULT_READ_WINDOW_LINES - 1));
-            let eff_hi = requested_hi.max(eff_lo).min(total_lines);
-            let approx_slice_bytes: usize = line_slices[(eff_lo - 1)..eff_hi]
-                .iter()
-                .map(|l| l.len() + 8)
-                .sum();
-            if total_payload_bytes.saturating_add(approx_slice_bytes) > MAX_GUEST_FRAME_BYTES {
-                return GuestOpReply::OsError {
-                    op: Cow::Borrowed("guest_frame_overflow"),
-                    errno: None,
-                    path: Some(spec.path.to_string()),
-                    message: format!(
-                        "read reply ({} bytes) exceeds MAX_GUEST_FRAME_BYTES ({MAX_GUEST_FRAME_BYTES})",
-                        total_payload_bytes.saturating_add(approx_slice_bytes)
-                    ),
-                };
+            let target_hi = requested_hi.max(eff_lo).min(total_lines);
+            let remaining_budget =
+                MAX_READ_TOTAL_PAYLOAD_BYTES.saturating_sub(total_payload_bytes);
+            if remaining_budget < MIN_SPAN_BUDGET_BYTES {
+                if continuation.is_none() {
+                    continuation = Some(ReadContinuation {
+                        path: spec.path.clone(),
+                        next_lo: eff_lo,
+                        total_lines,
+                    });
+                }
+                break;
             }
-            let numbered_text = format_numbered_slice(&line_slices, eff_lo, eff_hi);
+            let (eff_hi, numbered_text) =
+                format_bounded_numbered_slice(&line_slices, eff_lo, target_hi, remaining_budget);
             total_payload_bytes = total_payload_bytes.saturating_add(numbered_text.len());
             if eff_hi < total_lines && continuation.is_none() {
                 continuation = Some(ReadContinuation {
@@ -267,6 +319,16 @@ pub(super) fn exec_rg_op(
         "!.mypy_cache/",
         "-g",
         "!.ruff_cache/",
+        "-g",
+        "!.hypothesis/",
+        "-g",
+        "!*.egg-info/",
+        "-g",
+        "!.tox/",
+        "-g",
+        "!.nox/",
+        "-g",
+        "!htmlcov/",
         "-g",
         "!.exo_*",
         "-g",

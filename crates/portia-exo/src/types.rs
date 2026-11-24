@@ -279,6 +279,14 @@ pub enum OwnedPathSet {
 
 impl OwnedPathSet {
     #[must_use]
+    pub fn has_any_writable_path(&self) -> bool {
+        match self {
+            Self::Unrestricted => true,
+            Self::Prefixes(prefixes) => !prefixes.is_empty(),
+        }
+    }
+
+    #[must_use]
     pub fn permits_write(&self, candidate: &WorkspaceRelPath) -> bool {
         match self {
             Self::Unrestricted => true,
@@ -300,6 +308,15 @@ pub struct WorkspaceLease {
     pub actor_id: ActorId,
     pub owned_paths: OwnedPathSet,
     pub read_only: bool,
+}
+
+impl WorkspaceLease {
+    /// True when this actor lease permits writing at least one workspace path (`!read_only` and
+    /// `owned_paths` is not `Prefixes({})`).
+    #[must_use]
+    pub fn has_writable_paths(&self) -> bool {
+        !self.read_only && self.owned_paths.has_any_writable_path()
+    }
 }
 
 impl Default for WorkspaceLease {

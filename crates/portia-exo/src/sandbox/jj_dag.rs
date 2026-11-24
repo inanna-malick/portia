@@ -490,6 +490,28 @@ printf '%s\n' "$BASE_REV"
         Ok(())
     }
 
+    /// Restore an actor's `scaffold_commit_id` (and optionally `comparison_base_rev`) after
+    /// rewinding a conflicted scaffold rebase.
+    pub fn restore_actor_scaffold_rev(
+        &mut self,
+        actor_id: &ActorId,
+        scaffold_rev: impl Into<String>,
+        restore_comparison_base: bool,
+    ) -> Result<(), HarnessInternalError> {
+        let Some(entry) = self.actors.get_mut(actor_id) else {
+            return Err(HarnessInternalError::JjFailure {
+                op: Cow::Borrowed("restore_actor_scaffold_rev"),
+                detail: format!("unknown actor workspace `{actor_id}`"),
+            });
+        };
+        let rev = scaffold_rev.into();
+        entry.scaffold_commit_id = rev.clone();
+        if restore_comparison_base {
+            entry.comparison_base_rev = rev;
+        }
+        Ok(())
+    }
+
     #[must_use]
     pub fn actor_lease(&self, actor_id: &ActorId) -> Option<&WorkspaceLease> {
         if &self.active_actor == actor_id {
