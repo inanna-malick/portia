@@ -25,11 +25,11 @@ use portia_core::{
     LotlNormalizedWireChunk, ObservationWireChunk, PenOwner, TurnStepDisposition,
 };
 use portia_runtime::{
-    drive_episode_replay, drive_episode_sync, replay_episode_from_tape, spawn_configured_worker,
-    CaptureRequest, ConsumeTokenOutcome, EpisodeConfig, EpisodeObservation, EpisodeReplayTape,
-    EpisodeStep, ExecActionDemand, GeneratedSpanOutcome, PrefillOutcome, RecordedEffectReply,
-    Result, SampledTokenOutcome, SessionOutcomeStatus, SessionResetPolicy, WorkerFatalError,
-    WorkerTransport,
+    connect_configured_http_worker, drive_episode_replay, drive_episode_sync,
+    replay_episode_from_tape, spawn_configured_worker, CaptureRequest, ConsumeTokenOutcome,
+    EpisodeConfig, EpisodeObservation, EpisodeReplayTape, EpisodeStep, ExecActionDemand,
+    GeneratedSpanOutcome, PrefillOutcome, RecordedEffectReply, Result, SampledTokenOutcome,
+    SessionOutcomeStatus, SessionResetPolicy, WorkerFatalError, WorkerTransport,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -1044,7 +1044,9 @@ fn live_rust_stdio_client_to_python_inkling_worker_end_to_end_seam() {
         assert_eq!(finalized.mode, ExoChannel::Rg);
         let parsed = decode_strict_json_object(&finalized.action.raw_payload)
             .unwrap_or_else(|e| panic!("sibling {sib_i} invalid Held-Karp JSON: {e}"));
-        assert!(parsed.contains_key("pat") && parsed.contains_key("path"));
+        assert!(
+            parsed.contains_key("pat") && parsed.keys().all(|k| k == "pat" || k == "path")
+        );
     }
 
     let rpc_elapsed = rpc_t0.elapsed();
@@ -1061,4 +1063,186 @@ fn live_rust_stdio_client_to_python_inkling_worker_end_to_end_seam() {
         "live worker RPC sequence stalled (took {:.2}s)",
         rpc_elapsed.as_secs_f64()
     );
+}
+
+struct DockerWorkerGuard(String);
+
+impl Drop for DockerWorkerGuard {
+    fn drop(&mut self) {
+        let _ = Command::new("docker")
+            .args(["rm", "-f", &self.0])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+}
+
+#[test]
+fn live_docker_ghcr_inkling_worker_image_http_e2e() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let image = std::env::var("PORTIA_INKLING_WORKER_IMAGE")
+        .unwrap_or_else(|_| "ghcr.io/inanna-malick/portia-inkling-worker:latest".to_string());
+    let inspect = Command::new("docker")
+        .args(["image", "inspect", &image])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    if !inspect.is_ok_and(|s| s.success()) {
+        if std::env::var("PORTIA_REQUIRE_DOCKER_WORKER_E2E")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        {
+            panic!("required Docker worker image {image:?} is not built locally");
+        }
+        eprintln!("skipping live_docker_ghcr_inkling_worker_image_http_e2e ({image} not built)");
+        return;
+    }
+
+    let temp = tempfile::tempdir().expect("create tempdir");
+    std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o755))
+        .expect("chmod 0755 tempdir");
+    let (_ckpt_dir, cart_path) = materialize_miniature_inkling_fixture(temp.path());
+
+    let cname = format!("portia-inkling-worker-e2e-{}", std::process::id());
+    let _guard = DockerWorkerGuard(cname.clone());
+
+    let mount_arg = format!("{}:/fixture:ro", temp.path().display());
+    let run_out = Command::new("docker")
+        .args([
+            "run",
+            "-d",
+            "--rm",
+            "--name",
+            &cname,
+            "-p",
+            "127.0.0.1::18880",
+            "-e",
+            "PORTIA_TORCH_COMPILE=0",
+            "-e",
+            "PORTIA_DTYPE=float32",
+            "-v",
+            &mount_arg,
+            &image,
+            "--model",
+            "/fixture/mini_inkling_ckpt",
+            "--cartridge",
+            "/fixture/cartridge_12at1.json",
+            "--device",
+            "cpu",
+            "--http-host",
+            "0.0.0.0",
+            "--http-port",
+            "18880",
+        ])
+        .output()
+        .expect("docker run portia-inkling-worker");
+    assert!(
+        run_out.status.success(),
+        "docker run failed: {}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+
+    let port_out = Command::new("docker")
+        .args(["port", &cname, "18880/tcp"])
+        .output()
+        .expect("docker port");
+    assert!(port_out.status.success(), "docker port failed");
+    let port_line = String::from_utf8_lossy(&port_out.stdout)
+        .lines()
+        .next()
+        .expect("port line")
+        .trim()
+        .to_string();
+    let url = format!("http://{port_line}");
+
+    let launch_opts = WorkerLaunchOptions::default();
+    let deadline = Instant::now() + std::time::Duration::from_secs(45);
+    let http_worker = loop {
+        match connect_configured_http_worker(
+            "thinkingmachines/Inkling-2-Mini",
+            Some(&cart_path),
+            &url,
+            "cartridge_12at1.json",
+            false,
+            &launch_opts,
+        ) {
+            Ok(w) => break w,
+            Err(err) => {
+                if Instant::now() >= deadline {
+                    let logs = Command::new("docker").args(["logs", &cname]).output().ok();
+                    let log_txt = logs
+                        .map(|o| {
+                            format!(
+                                "{}{}",
+                                String::from_utf8_lossy(&o.stdout),
+                                String::from_utf8_lossy(&o.stderr)
+                            )
+                        })
+                        .unwrap_or_default();
+                    panic!("container HTTP worker at {url} never became ready: {err}\nLOGS:\n{log_txt}");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(400));
+            }
+        }
+    };
+
+    let mut slot_worker = http_worker.fork_kv_slot("docker_e2e_slot");
+    let mini_tool_declare_xml = r#"<tools><tool name="rg"><param name="pat" type="string"/><param name="path" type="string"/></tool></tools>"#;
+    let boot_wire = format!(
+        "<|message_system|>tool_declare<|content_xml|>{mini_tool_declare_xml}<|end_message|>\
+         <|message_system|><|content_text|>Thinking effort level: {}<|end_message|>\
+         <|message_user|><|content_text|>Search src via Docker HTTP worker<|end_message|>",
+        TmlReasoningEffort::XHigh099
+    );
+    let prefill_out = slot_worker
+        .prefill(
+            CartridgeBank::Base,
+            PenOwner::HarnessPen,
+            LotlNormalizedWireChunk::normalize(&boot_wire, None),
+            KvPrefillDisposition::ResetSessionKv,
+            &CaptureRequest::none(),
+        )
+        .expect("HTTP container prefill");
+    assert!(!prefill_out.token_ids.is_empty());
+
+    let site_12_1 = LoopSiteCoord {
+        layer: LayerIndex(12),
+        visit: VisitIndex::new(1),
+    };
+    let env = LiveSeamExoEnv {
+        turns_elapsed: 0,
+        rg_completed: false,
+        capture_sites: vec![site_12_1],
+    };
+    let mut base_turn = env.open_turn_spec(0).expect("open_turn_spec");
+    base_turn.save_pre_turn_snapshot = None;
+    base_turn.save_post_turn_snapshot = None;
+    base_turn.max_orient_thinking_tokens = 6;
+    base_turn.sampling.temperature = 0.8;
+
+    let deflated_reply = slot_worker
+        .generate_deflated_siblings(ExoDeflatedSiblingsRequest {
+            base_turn: base_turn.clone(),
+            k_siblings: 3,
+            stem_tokens: 4,
+            gamma: 1.0,
+            whitener_spec: None,
+            basis_safetensors_out: None,
+            seed_base: Some(77),
+        })
+        .expect("HTTP container 1-RTT GenerateDeflatedSiblings");
+    assert_eq!(deflated_reply.siblings.len(), 3);
+    assert_eq!(deflated_reply.shared_prefix_seq_len, prefill_out.token_ids.len());
+    assert!(deflated_reply.max_pairwise_whitened_abs_cos < 1e-4);
+
+    let policy = slot_worker.bank_resolution_policy();
+    for sib in deflated_reply.siblings {
+        let fin = InklingExoIsaProtocol::finalize_span_output(&policy, &base_turn, sib)
+            .expect("finalize sibling over HTTP container");
+        assert_eq!(fin.mode, ExoChannel::Rg);
+        let obj = decode_strict_json_object(&fin.action.raw_payload).expect("valid Held-Karp JSON");
+        assert!(obj.contains_key("pat") && obj.keys().all(|k| k == "pat" || k == "path"));
+    }
+    eprintln!("[docker-worker-e2e] PASS image={image} url={url} siblings=3");
 }

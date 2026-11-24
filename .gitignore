@@ -21,5 +21,6 @@ artifacts/gate2_*/
 
 # Rust build artifacts
 target/
+scratch/
 
 .cargo/config.toml

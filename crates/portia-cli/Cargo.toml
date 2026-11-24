@@ -19,9 +19,13 @@ portia-tui = { path = "../portia-tui", optional = true }
 safetensors-surgeon = { path = "../safetensors-surgeon" }
 anyhow.workspace = true
 clap.workspace = true
+hex.workspace = true
+reqwest.workspace = true
 rustyline = "17.0.2"
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
 
 [dev-dependencies]
 half.workspace = true

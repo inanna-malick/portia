@@ -51,10 +51,25 @@ def _install_inkling_causal_conv1d_dtype_guard() -> None:
             activation: str | None = None,
             **kwargs: Any,
         ) -> Any:
+            import torch.nn.functional as F
+
             orig_dtype = hidden_states.dtype
             w_dtype = weight.dtype
             x_in = hidden_states.to(dtype=w_dtype) if orig_dtype != w_dtype else hidden_states
             b_in = bias.to(dtype=w_dtype) if (bias is not None and bias.dtype != w_dtype) else bias
+            if not bool(getattr(x_in, "is_cuda", False)):
+                _, hidden_size, seq_len = x_in.shape
+                padding = int(weight.shape[-1]) - 1
+                out = F.conv1d(
+                    x_in.float(),
+                    weight=weight.float().unsqueeze(1),
+                    bias=b_in.float() if b_in is not None else None,
+                    padding=padding,
+                    groups=int(hidden_size),
+                )[:, :, : int(seq_len)]
+                if activation is not None:
+                    out = m_ink.ACT2FN[activation](out)
+                return out.to(dtype=orig_dtype)
             out = raw_fn(x_in, weight, b_in, activation=activation, **kwargs)
             return out.to(dtype=orig_dtype) if out.dtype != orig_dtype else out
 
@@ -71,9 +86,31 @@ def _install_inkling_causal_conv1d_dtype_guard() -> None:
             bias: Any = None,
             activation: str | None = None,
         ) -> Any:
+            import torch
+            import torch.nn.functional as F
+
             orig_dtype = hidden_states.dtype
             w_dtype = weight.dtype
             b_in = bias.to(dtype=w_dtype) if (bias is not None and bias.dtype != w_dtype) else bias
+            if not bool(getattr(hidden_states, "is_cuda", False)):
+                is_2d = hidden_states.ndim == 2
+                hs_3d = hidden_states.unsqueeze(-1) if is_2d else hidden_states
+                _, hidden_size, seq_len = hs_3d.shape
+                state_len = int(conv_state.shape[-1])
+                hs_new = torch.cat([conv_state.float(), hs_3d.float()], dim=-1)
+                conv_state.copy_(hs_new[:, :, -state_len:].to(dtype=conv_state.dtype))
+                out = F.conv1d(
+                    hs_new,
+                    weight=weight.float().unsqueeze(1),
+                    bias=b_in.float() if b_in is not None else None,
+                    padding=0,
+                    groups=int(hidden_size),
+                )[:, :, -int(seq_len) :]
+                if activation is not None:
+                    out = m_ink.ACT2FN[activation](out)
+                if is_2d:
+                    out = out.squeeze(-1)
+                return out.to(dtype=orig_dtype)
             if conv_state.dtype == w_dtype:
                 x_in = hidden_states.to(dtype=w_dtype) if orig_dtype != w_dtype else hidden_states
                 out = raw_update(x_in, conv_state, weight, b_in, activation=activation)

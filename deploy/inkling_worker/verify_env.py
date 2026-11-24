@@ -1,0 +1,78 @@
+#!/usr/bin/env python3
+"""Build-time and boot-time environment verifier for the immutable `portia-inkling-worker` image."""
+from __future__ import annotations
+
+import argparse
+from importlib import import_module
+import json
+import os
+import shutil
+import sys
+
+
+def verify(*, check_cuda: bool = False) -> dict[str, object]:
+    for mod in (
+        "duckdb",
+        "einops",
+        "huggingface_hub",
+        "llguidance",
+        "pyarrow",
+        "safetensors",
+        "transformers",
+    ):
+        import_module(mod)
+
+    import torch
+    import causal_conv1d  # noqa: F401
+    from transformers.models.inkling2_loop import (  # noqa: F401
+        Inkling2LoopForCausalLM,
+        modeling_inkling2_loop as m_ink,
+    )
+
+    if not hasattr(torch, "_grouped_mm"):
+        raise RuntimeError(f"torch {torch.__version__} lacks torch._grouped_mm")
+    if shutil.which("sshd") is None:
+        raise RuntimeError("sshd binary missing from image (required for zero-apt dstack boot)")
+    for env_key in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
+        if os.environ.get(env_key) != "1":
+            raise RuntimeError(f"Expected {env_key}=1, got {os.environ.get(env_key)!r}")
+
+    report: dict[str, object] = {
+        "ok": True,
+        "python": sys.version.split()[0],
+        "torch": torch.__version__,
+        "cuda_compiled": torch.version.cuda,
+        "has_grouped_mm": True,
+        "has_causal_conv1d_fn": callable(getattr(m_ink, "causal_conv1d_fn", None)),
+        "sshd": shutil.which("sshd"),
+    }
+
+    if check_cuda:
+        if not torch.cuda.is_available():
+            raise RuntimeError("CUDA requested (--cuda) but torch.cuda.is_available() is False")
+        dev = torch.device("cuda:0")
+        x = torch.arange(64, device=dev, dtype=torch.float32).reshape(1, 8, 8) / 64.0
+        w = torch.arange(32, device=dev, dtype=torch.float32).reshape(8, 4) / 32.0
+        expected = torch.nn.functional.conv1d(
+            torch.nn.functional.pad(x, (3, 0)), w[:, None, :], groups=8
+        )
+        got = m_ink.causal_conv1d_fn(x, w)
+        torch.testing.assert_close(got, expected, rtol=1e-5, atol=1e-6)
+        report["gpu_name"] = torch.cuda.get_device_name(0)
+        report["gpu_capability"] = list(torch.cuda.get_device_capability(0))
+
+    return report
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--imports", action="store_true", help="Verify imports & ABI at docker build time")
+    parser.add_argument("--cuda", action="store_true", help="Verify live CUDA + causal-conv1d kernel on cuda:0")
+    args = parser.parse_args()
+    report = verify(check_cuda=args.cuda and not args.imports)
+    print(json.dumps(report), flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

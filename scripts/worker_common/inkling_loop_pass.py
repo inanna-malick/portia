@@ -128,6 +128,10 @@ def inkling_experts_bmm_forward(
 
     gate_up_proj = experts_mod.gate_up_proj
     down_proj = experts_mod.down_proj
+    if gate_up_proj.data_ptr() % 16 != 0:
+        gate_up_proj = gate_up_proj.clone()
+    if down_proj.data_ptr() % 16 != 0:
+        down_proj = down_proj.clone()
     num_experts = int(getattr(experts_mod, "num_experts", gate_up_proj.shape[0]))
     flat_idx = top_k_index.reshape(-1).long()
     valid = (flat_idx >= 0) & (flat_idx < num_experts)
@@ -168,6 +172,10 @@ def inkling_experts_grouped_mm_forward(
 
     gate_up_proj = experts_mod.gate_up_proj
     down_proj = experts_mod.down_proj
+    if gate_up_proj.data_ptr() % 16 != 0:
+        gate_up_proj = gate_up_proj.clone()
+    if down_proj.data_ptr() % 16 != 0:
+        down_proj = down_proj.clone()
     num_experts = int(getattr(experts_mod, "num_experts", gate_up_proj.shape[0]))
     total_assign = n_tokens * top_k
     flat_idx = top_k_index.reshape(-1).long()
@@ -273,7 +281,17 @@ def patch_inkling_experts_sync_free(
                 return inkling_experts_bmm_forward(self_exp, hidden_states, top_k_index, top_k_weights)
 
             dev = hidden_states.device
-            w_dtype = self_exp.gate_up_proj.dtype
+            gu_ref = self_exp.gate_up_proj
+            dn_ref = self_exp.down_proj
+            w_dtype = gu_ref.dtype
+            aligned_16 = (
+                gu_ref.data_ptr() % 16 == 0
+                and dn_ref.data_ptr() % 16 == 0
+                and (int(gu_ref.shape[-1]) * gu_ref.element_size()) % 16 == 0
+                and (int(dn_ref.shape[-1]) * dn_ref.element_size()) % 16 == 0
+            )
+            if not aligned_16:
+                return inkling_experts_bmm_forward(self_exp, hidden_states, top_k_index, top_k_weights)
             if dev.type == "cuda":
                 if w_dtype in (torch.bfloat16, torch.float16) and _cuda_sm_major(dev) >= 8:
                     return inkling_experts_grouped_mm_forward(self_exp, hidden_states, top_k_index, top_k_weights)
