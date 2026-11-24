@@ -139,14 +139,33 @@ pub enum ActorTurnOutcome {
     },
 }
 
+/// Default soft context high-water mark (`24,576` tokens) injecting a 1-line fold warning.
+pub const DEFAULT_SOFT_FOLD_CONTEXT_TOKENS: usize = 24_576;
+
+/// Default hard context high-water mark (`32,768` tokens) narrowing `legal_channels` to `Fold` at `H = 0`.
+pub const DEFAULT_HARD_FOLD_CONTEXT_TOKENS: usize = 32_768;
+
+const fn default_soft_fold_context_tokens() -> usize {
+    DEFAULT_SOFT_FOLD_CONTEXT_TOKENS
+}
+
+const fn default_hard_fold_context_tokens() -> usize {
+    DEFAULT_HARD_FOLD_CONTEXT_TOKENS
+}
+
 /// Bounds governing recursive `jj` `ActorScheduler` fanout, tree depth, VRAM KV-slot residency,
-/// shared-worker `kv_slot` prefixing, and per-episode `D1` capture bundle emission.
+/// context-pressure fold thresholds, shared-worker `kv_slot` prefixing, and per-episode `D1`
+/// capture bundle emission.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActorSchedulerConfig {
     pub max_tree_depth: u32,
     pub max_concurrent_gpu_slots: usize,
     pub max_children_per_fork: usize,
     pub max_total_turns: u32,
+    #[serde(default = "default_soft_fold_context_tokens")]
+    pub soft_fold_context_tokens: usize,
+    #[serde(default = "default_hard_fold_context_tokens")]
+    pub hard_fold_context_tokens: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kv_slot_prefix: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -175,6 +194,8 @@ impl Default for ActorSchedulerConfig {
             max_concurrent_gpu_slots: 2,
             max_children_per_fork: 6,
             max_total_turns: 96,
+            soft_fold_context_tokens: DEFAULT_SOFT_FOLD_CONTEXT_TOKENS,
+            hard_fold_context_tokens: DEFAULT_HARD_FOLD_CONTEXT_TOKENS,
             kv_slot_prefix: None,
             capture_bundle_dir: None,
             capture_anchor_kinds: Vec::new(),

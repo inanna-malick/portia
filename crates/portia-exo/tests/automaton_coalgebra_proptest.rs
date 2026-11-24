@@ -306,6 +306,7 @@ fn episode_state_coalgebra_freeform_turn0_visit41_and_pending_replay_are_exact()
         effort: TmlReasoningEffort::XHigh099,
         strip_completed_thinking_from_kv: false,
         visit41_deflator_template: Some(deflator_template.clone()),
+        force_visit41_deflator: false,
         clause_token_spans: Vec::new(),
         uncommitted_dirty_paths: Vec::new(),
         dirty_base_rev_short: None,
@@ -330,6 +331,7 @@ fn episode_state_coalgebra_freeform_turn0_visit41_and_pending_replay_are_exact()
             channel: ExoChannel::Respond,
             plan_section_md: None,
             raw_payload: r#"{"summary":"ok"}"#.to_string(),
+            payload_truncated: false,
         },
         full_wire_text: String::new(),
         spans: Vec::new(),
@@ -378,6 +380,7 @@ fn episode_state_coalgebra_freeform_turn0_visit41_and_pending_replay_are_exact()
                 .seal_end_sampling(),
                 action_bank: CartridgeBank::ExoPayload(ExoChannel::Read),
                 action_pen: portia_core::PenOwner::PayloadPen,
+                action_spans: Vec::new(),
                 outcome: ok_obs.clone(),
                 obs_wire_text: "ok".to_string(),
                 obs_tokens: FramedWireTokens::frame_named_tool_obs(&tool_bpe, &obs_bpe),
@@ -530,6 +533,7 @@ fn dirty_fold_hud_surfaces_uncommitted_paths_preserves_across_keep0_fold_and_cle
                     .seal_end_sampling(),
                     action_bank: CartridgeBank::ExoPayload(ExoChannel::Edit),
                     action_pen: portia_core::PenOwner::PayloadPen,
+                    action_spans: Vec::new(),
                     outcome: ExoToolOutcome::Ok {
                         channel: ExoChannel::Edit,
                         rendered_wire_body: "edited".to_string(),
@@ -748,6 +752,77 @@ fn dirty_fold_hud_surfaces_uncommitted_paths_preserves_across_keep0_fold_and_cle
     );
     assert!(ep.uncommitted_dirty_paths.is_empty());
     assert!(ep.dirty_base_rev_short.is_none());
+
+    // 6. Verify `ContextPressure` (`Normal -> SoftHighWater -> HardFoldRequired -> cooldown`),
+    //    `has_suspended_children` `Fork` seal, and `force_visit41_deflator` Turn-1+ arming!
+    use portia_exo::{classify_context_pressure, ContextPressure};
+    assert_eq!(
+        classify_context_pressure(10_000, 3, 3, 0, 24_576, 32_768),
+        ContextPressure::Normal
+    );
+    assert_eq!(
+        classify_context_pressure(26_000, 3, 3, 0, 24_576, 32_768),
+        ContextPressure::SoftHighWater
+    );
+    assert_eq!(
+        classify_context_pressure(33_000, 3, 3, 0, 24_576, 32_768),
+        ContextPressure::HardFoldRequired
+    );
+    // `consecutive_folds >= 1` cools `>= hard` down to `SoftHighWater` so the actor never deadlocks!
+    assert_eq!(
+        classify_context_pressure(33_000, 3, 3, 1, 24_576, 32_768),
+        ContextPressure::SoftHighWater
+    );
+
+    let hard_state = ExoEpistemicState {
+        turns_elapsed: 4,
+        collapsible_turns: 3,
+        posture: WorktreePosture::VerifiedDiff,
+        sealed_checkpoints_available: 1,
+        actor_role: ExoActorRole::Subagent,
+        context_pressure: ContextPressure::HardFoldRequired,
+        ..ExoEpistemicState::default()
+    };
+    let hard_legal = legal_channels(&hard_state);
+    assert!(hard_legal.contains(ExoChannel::Fold));
+    assert!(hard_legal.contains(ExoChannel::Escalate));
+    assert!(hard_legal.contains(ExoChannel::Rewind));
+    assert!(hard_legal.contains(ExoChannel::Respond));
+    assert!(hard_legal.contains(ExoChannel::MsgParent));
+    for sealed_in_hard in [
+        ExoChannel::Read,
+        ExoChannel::Rg,
+        ExoChannel::Edit,
+        ExoChannel::Bash,
+        ExoChannel::Python,
+        ExoChannel::Commit,
+        ExoChannel::Fork,
+    ] {
+        assert!(
+            !hard_legal.contains(sealed_in_hard),
+            "{sealed_in_hard} MUST be sealed at H=0 in HardFoldRequired"
+        );
+    }
+
+    let suspended_sup = ExoEpistemicState {
+        has_suspended_children: true,
+        active_children: 1,
+        ..ExoEpistemicState::default()
+    };
+    assert!(
+        !legal_channels(&suspended_sup).contains(ExoChannel::Fork),
+        "Fork MUST be sealed while a child is SuspendedOnParent"
+    );
+
+    ep.force_visit41_deflator = true;
+    ep.visit41_deflator_template = Some(Visit41DeflationWireSpec::default());
+    ep.epistemic.consecutive_check_failures = 0;
+    ep.epistemic.turns_elapsed = 1;
+    let forced_spec = ep.open_turn_spec(1).expect("open_turn_spec forced deflator");
+    assert!(
+        forced_spec.visit41_deflator.is_some(),
+        "force_visit41_deflator must arm visit41_deflator on Turn 1+ even with 0 check failures"
+    );
 }
 
 proptest! {

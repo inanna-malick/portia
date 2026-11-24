@@ -6,24 +6,30 @@
 //! for its children.
 
 use super::boot::{
-    boot_cached_clone_child, boot_doorway_fresh_child, boot_root_actor_slot, build_subagent_charter,
-    count_turn_records_in_tree, encode_plain_internal, resolve_fold_pin_cache,
-    validate_disjoint_sibling_leases, DoorwayCharter,
+    boot_cached_clone_child, boot_doorway_fresh_child, boot_root_actor_slot,
+    build_subagent_charter_for_fork, count_turn_records_in_tree, encode_plain_internal,
+    resolve_fold_pin_cache, validate_disjoint_sibling_leases, DoorwayCharter,
 };
 use super::bpe_encoder::PlainBpeEncoder;
 use super::{
     ActorNodeId, ActorSchedulerConfig, ActorTurnOutcome, SchedulerError, SupervisorMailboxMsg,
 };
 use crate::automaton::{
-    advance, legal_channels, parse_channel_payload, ExoEpisodeState, ExoEpistemicState,
-    ExoTransitionEvent, SessionAccessMode, WorktreePosture,
+    advance, classify_context_pressure, legal_channels, parse_channel_payload, ExoEpisodeState,
+    ExoEpistemicState, ExoTransitionEvent, SessionAccessMode, WorktreePosture,
+    DEFAULT_MAX_TOOL_PAYLOAD_TOKENS,
 };
+use crate::dom::snapshot_cursor::stamp_tail_post_replay_snapshot;
 use crate::dom::{
     compute_collar4_splice_plan, compute_snapshot_replay_plan, evaluate_fold_program,
-    parse_fold_program, ContextNode, ContextTree, TurnRecordNode,
+    flatten_token_tape, parse_fold_program, pen_spans_to_replay_spans, ContextNode, ContextTree,
+    TurnRecordNode,
 };
 use crate::error::{HarnessInternalError, ModelVisibleToolError};
-use crate::sandbox::{execute_exo_tool_call, GuestExecPort, GuestOp, GuestOpReply, JjSandbox};
+use crate::sandbox::{
+    execute_exo_tool_call, GuestExecPort, GuestOp, GuestOpReply, JjSandbox, ObservationBudgeter,
+    MAX_OBSERVATION_BYTES, MAX_SINGLE_READ_LINE_BYTES,
+};
 use crate::types::{
     normalize_exo_wire_body, ActorId, BashRequest, CommitRequest, EditRequest, EscalateRequest,
     ExoToolCall, ExoToolOutcome, FoldRequest, ForkBootMode, ForkRequest, LineSpanSpec,
@@ -32,9 +38,10 @@ use crate::types::{
     WorkspaceRelPath,
 };
 use portia_core::exo::{
-    ExoAnchorKind, ExoChannel, ExoForkKind, ExoRoleEnvelope, FramedWireTokens, KvSlotId,
-    ParquetSafetensorsBundlePaths, SnapshotId, TmlReasoningEffort, Visit41DeflationWireSpec,
-    DEFAULT_MAX_RUT_LAG,
+    Collar4SpliceWireSpec, ExoAnchorKind, ExoChannel, ExoDeflatedSiblingsRequest, ExoForkKind,
+    ExoRoleEnvelope, ExoSpliceRegime, FramedWireTokens, KvSlotId, ParquetSafetensorsBundlePaths,
+    SnapshotId, TmlReasoningEffort, Visit41DeflationWireSpec, DEFAULT_DEFLATED_SIBLING_GAMMA,
+    DEFAULT_DEFLATED_SIBLING_STEM_TOKENS, DEFAULT_MAX_RUT_LAG, MAX_DEFLATED_SIBLINGS,
 };
 use portia_core::hylo::RoseTree;
 use portia_core::relay::protocol::{
@@ -45,7 +52,9 @@ use portia_core::{
     CartridgeBank, CoalgebraDomainEnv, EpisodeObservation, ExoRoleStance, KvPrefillDisposition,
     LotlNormalizedWireChunk, PenOwner, PrefillSegmentKind,
 };
-use portia_runtime::{CaptureRequest, SplicedKvSlotOutcome, WorkerTransport};
+use portia_runtime::{
+    CaptureRequest, RuntimeError, SplicedKvSlotOutcome, WorkerFatalError, WorkerTransport,
+};
 use safetensors::tensor::{Dtype, TensorView};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -453,6 +462,8 @@ fn build_turn_record_for_completed(
         }
     };
 
+    let action_spans = pen_spans_to_replay_spans(&completed.spans);
+
     Ok(TurnRecordNode {
         turn_id,
         pre_turn_snapshot,
@@ -464,6 +475,7 @@ fn build_turn_record_for_completed(
         action_tokens,
         action_bank,
         action_pen: PenOwner::PayloadPen,
+        action_spans,
         outcome,
         obs_wire_text,
         obs_tokens,
@@ -478,9 +490,17 @@ async fn rewind_tree_to_turn_in_sandbox<P: GuestExecPort>(
     bpe_encoder: &dyn PlainBpeEncoder,
 ) -> Result<ContextTree, HarnessInternalError> {
     let before_children = &tree.children;
+    let last_charter_idx = before_children
+        .iter()
+        .rposition(|c| matches!(c.label, ContextNode::UserGoal { .. }))
+        .unwrap_or(0);
     let mut after_children = Vec::with_capacity(before_children.len());
 
-    for child in before_children {
+    for (idx, child) in before_children.iter().enumerate() {
+        if idx <= last_charter_idx {
+            after_children.push(child.clone());
+            continue;
+        }
         match &child.label {
             ContextNode::RootSession
             | ContextNode::Byte0System { .. }
@@ -615,7 +635,7 @@ async fn rewind_tree_to_turn_in_sandbox<P: GuestExecPort>(
 }
 
 fn format_mailbox_envelope(msg: &SupervisorMailboxMsg) -> (ExoRoleEnvelope, String, String, String) {
-    match msg {
+    let (role, title, tag, raw_body) = match msg {
         SupervisorMailboxMsg::FromParent {
             from,
             directive,
@@ -634,7 +654,7 @@ fn format_mailbox_envelope(msg: &SupervisorMailboxMsg) -> (ExoRoleEnvelope, Stri
                 ExoRoleEnvelope::Parent,
                 format!("parent:{from}"),
                 "msg_parent_directive".to_string(),
-                normalize_exo_wire_body(&body),
+                body,
             )
         }
         SupervisorMailboxMsg::FromChild { child, request } => {
@@ -653,7 +673,7 @@ fn format_mailbox_envelope(msg: &SupervisorMailboxMsg) -> (ExoRoleEnvelope, Stri
                 ExoRoleEnvelope::Child,
                 format!("child:{child}"),
                 "msg_child_request".to_string(),
-                normalize_exo_wire_body(&body),
+                body,
             )
         }
         SupervisorMailboxMsg::ChildCompleted {
@@ -679,7 +699,7 @@ fn format_mailbox_envelope(msg: &SupervisorMailboxMsg) -> (ExoRoleEnvelope, Stri
                 ExoRoleEnvelope::Child,
                 format!("child_done:{child}"),
                 "child_completed".to_string(),
-                normalize_exo_wire_body(&body),
+                body,
             )
         }
         SupervisorMailboxMsg::ChildEscalated { child, escalation } => {
@@ -692,7 +712,7 @@ fn format_mailbox_envelope(msg: &SupervisorMailboxMsg) -> (ExoRoleEnvelope, Stri
                 ExoRoleEnvelope::Child,
                 format!("child_escalated:{child}"),
                 "child_escalated".to_string(),
-                normalize_exo_wire_body(&body),
+                body,
             )
         }
         SupervisorMailboxMsg::ChildMergeConflict {
@@ -725,10 +745,16 @@ fn format_mailbox_envelope(msg: &SupervisorMailboxMsg) -> (ExoRoleEnvelope, Stri
                 ExoRoleEnvelope::Child,
                 "child_merge_conflict".to_string(),
                 "child_merge_conflict".to_string(),
-                normalize_exo_wire_body(&body),
+                body,
             )
         }
-    }
+    };
+    let budgeted = ObservationBudgeter::budget_inline_text(
+        &raw_body,
+        MAX_OBSERVATION_BYTES.saturating_sub(256),
+        MAX_SINGLE_READ_LINE_BYTES,
+    );
+    (role, title, tag, normalize_exo_wire_body(&budgeted))
 }
 
 fn format_recoverable_fork_error(err: &SchedulerError) -> String {
@@ -821,7 +847,14 @@ impl<P: GuestExecPort> ActorScheduler<P> {
         let mut lru_gpu_slots = vec![root_slot.clone()];
         let max_gpu = config.max_concurrent_gpu_slots.max(1);
         lru_gpu_slots.truncate(max_gpu);
-        worker.page_inactive_slots(lru_gpu_slots.clone())?;
+        if config
+            .kv_slot_prefix
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+        {
+            worker.page_inactive_slots(lru_gpu_slots.clone())?;
+        }
 
         let mut nodes = BTreeMap::new();
         nodes.insert(
@@ -958,8 +991,46 @@ impl<P: GuestExecPort> ActorScheduler<P> {
         self.lru_gpu_slots.retain(|s| live_slots.contains(s));
         let budget = self.config.max_concurrent_gpu_slots.max(1).max(pinned.len());
         let resident: Vec<KvSlotId> = self.lru_gpu_slots.iter().take(budget).cloned().collect();
-        worker.page_inactive_slots(resident)?;
+        if self
+            .config
+            .kv_slot_prefix
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+        {
+            worker.page_inactive_slots(resident)?;
+        }
         Ok(())
+    }
+
+    fn refresh_actor_epistemic_pressure(&mut self, actor_id: &ActorNodeId) {
+        let has_suspended = self
+            .nodes
+            .get(actor_id)
+            .map(|n| n.active_children.clone())
+            .unwrap_or_default()
+            .iter()
+            .any(|cid| {
+                self.nodes
+                    .get(cid)
+                    .is_some_and(|c| c.status == ActorRunStatus::SuspendedOnParent)
+            });
+        let soft_cap = self.config.soft_fold_context_tokens;
+        let hard_cap = self.config.hard_fold_context_tokens;
+        if let Some(node) = self.nodes.get_mut(actor_id) {
+            let total_tokens = flatten_token_tape(&node.episode.context_tree).total_tokens;
+            let collapsible = count_turn_records_in_tree(&node.episode.context_tree);
+            node.episode.epistemic.collapsible_turns = collapsible;
+            node.episode.epistemic.has_suspended_children = has_suspended;
+            node.episode.epistemic.context_pressure = classify_context_pressure(
+                total_tokens,
+                node.episode.epistemic.turns_elapsed,
+                collapsible,
+                node.episode.epistemic.consecutive_folds,
+                soft_cap,
+                hard_cap,
+            );
+        }
     }
 
     fn drop_actor_kv_slot<W: WorkerTransport + ?Sized>(
@@ -970,6 +1041,92 @@ impl<P: GuestExecPort> ActorScheduler<P> {
         self.lru_gpu_slots.retain(|s| s != slot);
         let _ = worker.drop_kv_slot(slot.as_str())?;
         Ok(())
+    }
+
+    fn cancel_descendant_subtree<W: WorkerTransport + ?Sized>(
+        &mut self,
+        worker: &mut W,
+        supervisor_id: &ActorNodeId,
+    ) -> Result<(), SchedulerError> {
+        let children = self
+            .nodes
+            .get_mut(supervisor_id)
+            .map(|n| std::mem::take(&mut n.active_children))
+            .unwrap_or_default();
+        for cid in children {
+            self.cancel_descendant_subtree(worker, &cid)?;
+            let slot_opt = self.nodes.get_mut(&cid).map(|c| {
+                c.status = ActorRunStatus::Cancelled;
+                c.kv_slot.clone()
+            });
+            if let Some(slot) = slot_opt {
+                self.drop_actor_kv_slot(worker, &slot)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn maybe_inject_soft_high_water_warning(
+        &self,
+        actor_id: &ActorNodeId,
+        completed: &CompletedRelayTurn<InklingExoIsaProtocol>,
+        outcome: &mut ExoToolOutcome,
+    ) {
+        let soft_cap = self.config.soft_fold_context_tokens;
+        let hard_cap = self.config.hard_fold_context_tokens;
+        if soft_cap == 0 {
+            return;
+        }
+        let ExoToolOutcome::Ok {
+            channel,
+            rendered_wire_body,
+            ..
+        } = outcome
+        else {
+            return;
+        };
+        let Some(node) = self.nodes.get(actor_id) else {
+            return;
+        };
+        let next_collapsible = count_turn_records_in_tree(&node.episode.context_tree) + 1;
+        if next_collapsible < 2 {
+            return;
+        }
+        let existing_tokens = flatten_token_tape(&node.episode.context_tree).total_tokens;
+        let action_tokens: usize = completed.spans.iter().map(|s| s.token_ids.len()).sum();
+        let normalized_obs = normalize_exo_wire_body(rendered_wire_body);
+        let obs_tokens_est = match (
+            encode_plain_internal(self.bpe_encoder.as_ref(), channel.as_str()),
+            encode_plain_internal(self.bpe_encoder.as_ref(), &normalized_obs),
+        ) {
+            (Ok(t_bpe), Ok(b_bpe)) => {
+                FramedWireTokens::frame_named_tool_obs(&t_bpe, &b_bpe).len()
+            }
+            _ => normalized_obs.len() / 3 + 6,
+        };
+        let projected = existing_tokens + action_tokens + obs_tokens_est;
+        if projected < soft_cap {
+            return;
+        }
+        let footer = if hard_cap > 0 && projected >= hard_cap {
+            format!(
+                "[context_pressure=hard_fold_required tokens={projected}/{hard_cap} -- next turn requires fold to compact stale turns]"
+            )
+        } else if hard_cap > 0 {
+            format!(
+                "[context_pressure=soft_high_water tokens={projected}/{hard_cap} -- run fold soon to compact stale turns]"
+            )
+        } else {
+            format!(
+                "[context_pressure=soft_high_water tokens={projected} -- run fold soon to compact stale turns]"
+            )
+        };
+        *rendered_wire_body = ObservationBudgeter::budget_with_preserved_footer(
+            rendered_wire_body,
+            &footer,
+            MAX_OBSERVATION_BYTES,
+            MAX_SINGLE_READ_LINE_BYTES,
+        );
     }
 
     fn select_next_actor(&mut self) -> Result<Option<ActorNodeId>, SchedulerError> {
@@ -1214,6 +1371,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
         worker: &mut W,
         parent_id: &ActorNodeId,
         fork_req: &ForkRequest,
+        parent_pre_fork_snapshot: Option<&SnapshotId>,
     ) -> Result<String, SchedulerError> {
         let subtasks = fork_req.subtasks.as_slice();
         if subtasks.len() > self.config.max_children_per_fork {
@@ -1273,17 +1431,16 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                 return Err(SchedulerError::DuplicateActor { actor: child_id });
             }
 
-            let effective_owned = match (&sub.role_stance, &sub.owned_paths) {
-                (ExoRoleStance::Reviewer, OwnedPathSet::Unrestricted) => {
-                    OwnedPathSet::Prefixes(BTreeSet::new())
-                }
-                (_, owned) => owned.clone(),
+            let is_reviewer = sub.role_stance == ExoRoleStance::Reviewer;
+            let effective_owned = if is_reviewer {
+                OwnedPathSet::Prefixes(BTreeSet::new())
+            } else {
+                sub.owned_paths.clone()
             };
             let lease_for_disjoint_check = WorkspaceLease {
                 actor_id: child_id.actor_id().clone(),
                 owned_paths: effective_owned.clone(),
-                read_only: sub.role_stance == ExoRoleStance::Reviewer
-                    && matches!(&effective_owned, OwnedPathSet::Prefixes(s) if s.is_empty()),
+                read_only: is_reviewer,
             };
             lease_check_list.push((child_id.clone(), lease_for_disjoint_check));
 
@@ -1306,7 +1463,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
         let mut spawned_labels = Vec::with_capacity(planned_children.len());
         let mut spawned_ids = Vec::with_capacity(planned_children.len());
 
-        for (idx, (child_id, mut child_lease, subtask)) in planned_children.into_iter().enumerate() {
+        for (idx, (child_id, child_lease, subtask)) in planned_children.into_iter().enumerate() {
             let spawned_ws = self
                 .sandbox
                 .spawn_child_workspace(
@@ -1339,24 +1496,35 @@ impl<P: GuestExecPort> ActorScheduler<P> {
             let (access_mode, initial_posture) = if subtask.role_stance == ExoRoleStance::Reviewer {
                 self.sandbox
                     .set_actor_comparison_base(child_id.actor_id(), base_git_rev.clone())?;
+                self.sandbox
+                    .set_actor_lease(child_id.actor_id(), child_lease.clone())?;
                 self.sandbox.select_actor(child_id.actor_id())?;
                 let rev_digest = self.sandbox.tracked_tree_digest().await?;
-                if rev_digest.non_empty_vs_base {
-                    (SessionAccessMode::ReadWrite, WorktreePosture::DirtyUnverified)
+                let posture = if rev_digest.non_empty_vs_base {
+                    WorktreePosture::DirtyUnverified
                 } else {
-                    child_lease.read_only = true;
-                    self.sandbox
-                        .set_actor_lease(child_id.actor_id(), child_lease.clone())?;
-                    (SessionAccessMode::ReadOnly, WorktreePosture::Clean)
-                }
+                    WorktreePosture::Clean
+                };
+                (SessionAccessMode::ReadWrite, posture)
             } else {
                 (SessionAccessMode::ReadWrite, WorktreePosture::Clean)
             };
 
-            let charter = build_subagent_charter(
+            let mut charter_subtask = subtask.clone();
+            if fork_req.kind == ExoForkKind::Speculative {
+                if let Some(first_sub) = subtasks.first() {
+                    if first_sub.role_stance == subtask.role_stance
+                        && first_sub.owned_paths == subtask.owned_paths
+                    {
+                        charter_subtask.contract = first_sub.contract.clone();
+                    }
+                }
+            }
+            let charter = build_subagent_charter_for_fork(
                 parent_id,
                 &child_id,
-                &subtask,
+                &charter_subtask,
+                fork_req.kind,
                 child_lease.read_only,
                 &filtered_diff,
             );
@@ -1384,6 +1552,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                         &parent_slot,
                         parent_role_stance,
                         &parent_clause_spans,
+                        parent_pre_fork_snapshot,
                         &child_id,
                         &child_slot,
                         &parent_tree,
@@ -1490,6 +1659,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                     .collect()
             };
             for (loser_id, loser_slot) in sibling_losers {
+                self.cancel_descendant_subtree(worker, &loser_id)?;
                 self.drop_actor_kv_slot(worker, &loser_slot)?;
                 if let Some(loser_node) = self.nodes.get_mut(&loser_id) {
                     loser_node.status = ActorRunStatus::Cancelled;
@@ -1565,6 +1735,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                     parent_node.supervisor_awake_turn_budget = 0;
                     parent_node.status = ActorRunStatus::Runnable;
                 }
+                self.refresh_actor_epistemic_pressure(&parent_id);
                 return Ok(());
             }
 
@@ -1594,6 +1765,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
             }
         }
 
+        self.refresh_actor_epistemic_pressure(&parent_id);
         Ok(())
     }
 
@@ -1614,6 +1786,8 @@ impl<P: GuestExecPort> ActorScheduler<P> {
             };
             (child_node.parent.clone(), child_node.kv_slot.clone())
         };
+
+        self.cancel_descendant_subtree(worker, child_id)?;
 
         let Some(parent_id) = parent_id_opt else {
             return Ok(());
@@ -1653,6 +1827,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
             };
             parent_node.status = ActorRunStatus::Runnable;
         }
+        self.refresh_actor_epistemic_pressure(&parent_id);
         Ok(())
     }
 
@@ -1778,6 +1953,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
     ) -> Result<PreparedActorTurn, SchedulerError> {
         self.sandbox.select_actor(actor_id.actor_id())?;
         self.drain_actor_mailbox(worker, actor_id)?;
+        self.refresh_actor_epistemic_pressure(actor_id);
 
         let pre_digest = self.sandbox.tracked_tree_digest().await?;
         let (
@@ -1806,8 +1982,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
             spec.sampling.seed = Some(rng_seed);
             spec.save_pre_turn_snapshot =
                 Some(SnapshotId::new(format!("{}_pre_t{t_u32}", node.kv_slot)));
-            spec.save_post_turn_snapshot =
-                Some(SnapshotId::new(format!("{}_post_t{t_u32}", node.kv_slot)));
+            spec.save_post_turn_snapshot = None;
             (
                 node.parent.as_ref().map(|p| p.actor_id().clone()),
                 node.kv_slot.clone(),
@@ -1919,11 +2094,22 @@ impl<P: GuestExecPort> ActorScheduler<P> {
             };
             legal_channels(&node.episode.epistemic)
         };
+        let branch_max_payload = turn_spec
+            .branches
+            .iter()
+            .find(|b| b.channel == channel)
+            .map(|b| b.max_payload_tokens)
+            .unwrap_or(DEFAULT_MAX_TOOL_PAYLOAD_TOKENS);
 
         let parsed_res = if !legal_now.contains(channel) {
             Err(ModelVisibleToolError::IllegalToolCall {
                 tool: channel.as_str().to_string(),
                 detail: "channel is epistemically sealed in current state".to_string(),
+            })
+        } else if completed.action.payload_truncated {
+            Err(ModelVisibleToolError::PayloadTruncated {
+                channel: channel.as_str().to_string(),
+                max_tokens: branch_max_payload,
             })
         } else {
             parse_channel_payload(channel, &raw_payload)
@@ -1935,56 +2121,27 @@ impl<P: GuestExecPort> ActorScheduler<P> {
         let mut defer_parent_integration: Option<RespondRequest> = None;
         let mut defer_child_escalation: Option<EscalateRequest> = None;
         let mut should_prefill_obs = true;
+        let mut append_turn_record = true;
 
         let bpe_enc = Arc::clone(&self.bpe_encoder);
-        let (parsed_call_opt, tool_outcome) = match parsed_res {
-            Err(model_err) => {
-                let out = ExoToolOutcome::ModelError {
+        let (parsed_call_opt, mut tool_outcome) = match parsed_res {
+            Err(model_err) => (
+                None,
+                ExoToolOutcome::ModelError {
                     channel,
                     error: model_err,
-                };
-                if let Some(node) = self.nodes.get_mut(&actor_id) {
-                    let rec = build_turn_record_for_completed(
-                        turn_id,
-                        pre_snap,
-                        post_snap,
-                        &completed,
-                        placeholder_call_for_decode_failure(channel, &raw_payload),
-                        out.clone(),
-                        bpe_enc.as_ref(),
-                    )?;
-                    node.episode.context_tree.children.push(RoseTree {
-                        label: ContextNode::TurnRecord(Box::new(rec)),
-                        children: Vec::new(),
-                    });
-                }
-                (None, out)
-            }
+                },
+            ),
             Ok(ExoToolCall::Fold(fold_req)) => {
                 let call_val = ExoToolCall::Fold(fold_req.clone());
                 match parse_fold_program(&fold_req.script) {
-                    Err(err) => {
-                        let out = ExoToolOutcome::ModelError {
+                    Err(err) => (
+                        Some(call_val),
+                        ExoToolOutcome::ModelError {
                             channel: ExoChannel::Fold,
                             error: err,
-                        };
-                        if let Some(node) = self.nodes.get_mut(&actor_id) {
-                            let rec = build_turn_record_for_completed(
-                                turn_id,
-                                pre_snap,
-                                post_snap,
-                                &completed,
-                                call_val.clone(),
-                                out.clone(),
-                                bpe_enc.as_ref(),
-                            )?;
-                            node.episode.context_tree.children.push(RoseTree {
-                                label: ContextNode::TurnRecord(Box::new(rec)),
-                                children: Vec::new(),
-                            });
-                        }
-                        (Some(call_val), out)
-                    }
+                        },
+                    ),
                     Ok(prog) => {
                         self.sandbox.select_actor(actor_id.actor_id())?;
                         let pin_cache =
@@ -2013,38 +2170,35 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                             |txt| bpe_enc.encode_plain(txt),
                         );
                         match eval_res {
-                            Err(err) => {
-                                let out = ExoToolOutcome::ModelError {
+                            Err(err) => (
+                                Some(call_val),
+                                ExoToolOutcome::ModelError {
                                     channel: ExoChannel::Fold,
                                     error: err,
-                                };
-                                if let Some(node) = self.nodes.get_mut(&actor_id) {
-                                    let rec = build_turn_record_for_completed(
-                                        turn_id,
-                                        pre_snap,
-                                        post_snap,
-                                        &completed,
-                                        call_val.clone(),
-                                        out.clone(),
-                                        bpe_enc.as_ref(),
-                                    )?;
-                                    node.episode.context_tree.children.push(RoseTree {
-                                        label: ContextNode::TurnRecord(Box::new(rec)),
-                                        children: Vec::new(),
-                                    });
-                                }
-                                (Some(call_val), out)
-                            }
-                            Ok(after_tree) => {
+                                },
+                            ),
+                            Ok(mut after_tree) => {
                                 let splice_plan =
                                     compute_collar4_splice_plan(&before_tree, &after_tree);
+                                let fold_snap =
+                                    SnapshotId::new(format!("{kv_slot}_fold_t{turn_idx_u32}"));
                                 worker.select_kv_slot(kv_slot.as_str());
+                                if let Some(ref ps) = pre_snap {
+                                    worker.replay_from_snapshot(
+                                        ps.clone(),
+                                        splice_plan.old_total_tokens,
+                                        Vec::new(),
+                                        None,
+                                    )?;
+                                }
                                 worker.splice_kv_slot(
                                     splice_plan.wire_spec,
                                     splice_plan.replacement_spans,
-                                    Some(SnapshotId::new(format!("{kv_slot}_fold_t{turn_idx_u32}"))),
+                                    Some(fold_snap.clone()),
                                 )?;
+                                stamp_tail_post_replay_snapshot(&mut after_tree, fold_snap);
                                 should_prefill_obs = false;
+                                append_turn_record = false;
                                 if let Some(node) = self.nodes.get_mut(&actor_id) {
                                     node.episode.context_tree = after_tree;
                                 }
@@ -2070,36 +2224,24 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                 let call_val = ExoToolCall::Rewind(rewind_req.clone());
                 self.sandbox.select_actor(actor_id.actor_id())?;
                 match execute_exo_tool_call(&mut self.sandbox, turn_id, &call_val).await? {
-                    Err(err) => {
-                        let out = ExoToolOutcome::ModelError {
+                    Err(err) => (
+                        Some(call_val),
+                        ExoToolOutcome::ModelError {
                             channel: ExoChannel::Rewind,
                             error: err,
-                        };
-                        if let Some(node) = self.nodes.get_mut(&actor_id) {
-                            let rec = build_turn_record_for_completed(
-                                turn_id,
-                                pre_snap,
-                                post_snap,
-                                &completed,
-                                call_val.clone(),
-                                out.clone(),
-                                bpe_enc.as_ref(),
-                            )?;
-                            node.episode.context_tree.children.push(RoseTree {
-                                label: ContextNode::TurnRecord(Box::new(rec)),
-                                children: Vec::new(),
-                            });
-                        }
-                        (Some(call_val), out)
-                    }
+                        },
+                    ),
                     Ok(ok_out) => {
-                        let before_tree = self
+                        let mut before_tree = self
                             .nodes
                             .get(&actor_id)
                             .map(|n| n.episode.context_tree.clone())
                             .ok_or_else(|| SchedulerError::UnknownActor {
                                 actor: actor_id.clone(),
                             })?;
+                        if let Some(ref ps) = pre_snap {
+                            stamp_tail_post_replay_snapshot(&mut before_tree, ps.clone());
+                        }
                         let mut rewound_tree = rewind_tree_to_turn_in_sandbox(
                             &self.sandbox,
                             &before_tree,
@@ -2107,12 +2249,12 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                             bpe_enc.as_ref(),
                         )
                         .await?;
+                        let rewind_snap =
+                            SnapshotId::new(format!("{kv_slot}_rewind_t{turn_idx_u32}"));
                         let rec = build_turn_record_for_completed(
                             turn_id,
                             None,
-                            Some(SnapshotId::new(format!(
-                                "{kv_slot}_rewind_t{turn_idx_u32}"
-                            ))),
+                            Some(rewind_snap.clone()),
                             &completed,
                             call_val.clone(),
                             ok_out.clone(),
@@ -2130,12 +2272,27 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                                 replay_plan.snapshot_id,
                                 replay_plan.prefix_unchanged_tokens,
                                 replay_plan.suffix_spans,
-                                Some(SnapshotId::new(format!(
-                                    "{kv_slot}_rewind_t{turn_idx_u32}"
-                                ))),
+                                Some(rewind_snap),
                             )?;
-                            should_prefill_obs = false;
+                        } else {
+                            let splice_plan =
+                                compute_collar4_splice_plan(&before_tree, &rewound_tree);
+                            if let Some(ref ps) = pre_snap {
+                                worker.replay_from_snapshot(
+                                    ps.clone(),
+                                    splice_plan.old_total_tokens,
+                                    Vec::new(),
+                                    None,
+                                )?;
+                            }
+                            worker.splice_kv_slot(
+                                splice_plan.wire_spec,
+                                splice_plan.replacement_spans,
+                                Some(rewind_snap),
+                            )?;
                         }
+                        should_prefill_obs = false;
+                        append_turn_record = false;
                         if let Some(node) = self.nodes.get_mut(&actor_id) {
                             node.episode.context_tree = rewound_tree;
                         }
@@ -2146,7 +2303,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
             Ok(ExoToolCall::Fork(fork_req)) => {
                 let call_val = ExoToolCall::Fork(fork_req.clone());
                 match self
-                    .handle_fork_request(worker, &actor_id, &fork_req)
+                    .handle_fork_request(worker, &actor_id, &fork_req, pre_snap.as_ref())
                     .await
                 {
                     Ok(summary_body) => {
@@ -2162,19 +2319,6 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                             touched_paths: Vec::new(),
                         };
                         if let Some(node) = self.nodes.get_mut(&actor_id) {
-                            let rec = build_turn_record_for_completed(
-                                turn_id,
-                                pre_snap,
-                                post_snap,
-                                &completed,
-                                call_val.clone(),
-                                out.clone(),
-                                bpe_enc.as_ref(),
-                            )?;
-                            node.episode.context_tree.children.push(RoseTree {
-                                label: ContextNode::TurnRecord(Box::new(rec)),
-                                children: Vec::new(),
-                            });
                             node.supervisor_awake_turn_budget = 0;
                             node.status = ActorRunStatus::WaitingForChildren;
                         }
@@ -2189,31 +2333,16 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                         | SchedulerError::DuplicateActor { .. }
                         | SchedulerError::MaxForkFanoutExceeded { .. }
                         | SchedulerError::MaxTreeDepthExceeded { .. }),
-                    ) => {
-                        let out = ExoToolOutcome::ModelError {
+                    ) => (
+                        Some(call_val),
+                        ExoToolOutcome::ModelError {
                             channel: ExoChannel::Fork,
                             error: ModelVisibleToolError::SupervisionRejected {
                                 tool: ExoChannel::Fork.as_str().to_string(),
                                 detail: format_recoverable_fork_error(&recoverable_err),
                             },
-                        };
-                        if let Some(node) = self.nodes.get_mut(&actor_id) {
-                            let rec = build_turn_record_for_completed(
-                                turn_id,
-                                pre_snap,
-                                post_snap,
-                                &completed,
-                                call_val.clone(),
-                                out.clone(),
-                                bpe_enc.as_ref(),
-                            )?;
-                            node.episode.context_tree.children.push(RoseTree {
-                                label: ContextNode::TurnRecord(Box::new(rec)),
-                                children: Vec::new(),
-                            });
-                        }
-                        (Some(call_val), out)
-                    }
+                        },
+                    ),
                     Err(fatal_err) => return Err(fatal_err),
                 }
             }
@@ -2240,7 +2369,9 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                         resolved_targets.push(exact);
                         continue;
                     }
-                    if let Ok(rel_child) = Self::resolve_child_actor_id(&actor_id, target_raw.as_str()) {
+                    if let Ok(rel_child) =
+                        Self::resolve_child_actor_id(&actor_id, target_raw.as_str())
+                    {
                         if active_children.contains(&rel_child) {
                             resolved_targets.push(rel_child);
                             continue;
@@ -2308,26 +2439,13 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                 }
 
                 if let Some(rej_err) = target_err {
-                    let out = ExoToolOutcome::ModelError {
-                        channel: ExoChannel::MsgSubagent,
-                        error: rej_err,
-                    };
-                    if let Some(parent_node) = self.nodes.get_mut(&actor_id) {
-                        let rec = build_turn_record_for_completed(
-                            turn_id,
-                            pre_snap,
-                            post_snap,
-                            &completed,
-                            call_val.clone(),
-                            out.clone(),
-                            bpe_enc.as_ref(),
-                        )?;
-                        parent_node.episode.context_tree.children.push(RoseTree {
-                            label: ContextNode::TurnRecord(Box::new(rec)),
-                            children: Vec::new(),
-                        });
-                    }
-                    (Some(call_val), out)
+                    (
+                        Some(call_val),
+                        ExoToolOutcome::ModelError {
+                            channel: ExoChannel::MsgSubagent,
+                            error: rej_err,
+                        },
+                    )
                 } else {
                     for target_id in &resolved_targets {
                         if let Some(child_node) = self.nodes.get_mut(target_id) {
@@ -2365,19 +2483,6 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                         touched_paths: Vec::new(),
                     };
                     if let Some(parent_node) = self.nodes.get_mut(&actor_id) {
-                        let rec = build_turn_record_for_completed(
-                            turn_id,
-                            pre_snap,
-                            post_snap,
-                            &completed,
-                            call_val.clone(),
-                            out.clone(),
-                            bpe_enc.as_ref(),
-                        )?;
-                        parent_node.episode.context_tree.children.push(RoseTree {
-                            label: ContextNode::TurnRecord(Box::new(rec)),
-                            children: Vec::new(),
-                        });
                         parent_node.supervisor_awake_turn_budget = 0;
                         if !parent_node.active_children.is_empty()
                             && !still_has_suspended
@@ -2433,23 +2538,11 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                     touched_paths: Vec::new(),
                 };
                 if let Some(child_node) = self.nodes.get_mut(&actor_id) {
-                    let rec = build_turn_record_for_completed(
-                        turn_id,
-                        pre_snap,
-                        post_snap,
-                        &completed,
-                        call_val.clone(),
-                        out.clone(),
-                        bpe_enc.as_ref(),
-                    )?;
-                    child_node.episode.context_tree.children.push(RoseTree {
-                        label: ContextNode::TurnRecord(Box::new(rec)),
-                        children: Vec::new(),
-                    });
                     if msg_req.blocking {
                         child_node.status = ActorRunStatus::SuspendedOnParent;
                     }
                 }
+                self.refresh_actor_epistemic_pressure(&parent_id);
                 scheduler_turn_outcome = ActorTurnOutcome::SentParentMessage {
                     child: actor_id.clone(),
                     request: msg_req,
@@ -2469,21 +2562,6 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                     verification_passed: false,
                     touched_paths: Vec::new(),
                 };
-                if let Some(node) = self.nodes.get_mut(&actor_id) {
-                    let rec = build_turn_record_for_completed(
-                        turn_id,
-                        pre_snap,
-                        post_snap,
-                        &completed,
-                        call_val.clone(),
-                        out.clone(),
-                        bpe_enc.as_ref(),
-                    )?;
-                    node.episode.context_tree.children.push(RoseTree {
-                        label: ContextNode::TurnRecord(Box::new(rec)),
-                        children: Vec::new(),
-                    });
-                }
                 should_prefill_obs = false;
                 defer_child_escalation = Some(esc_req.clone());
                 scheduler_turn_outcome = ActorTurnOutcome::Escalated {
@@ -2508,23 +2586,8 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                         error: err,
                     },
                 };
-                if let Some(node) = self.nodes.get_mut(&actor_id) {
-                    let rec = build_turn_record_for_completed(
-                        turn_id,
-                        pre_snap,
-                        post_snap,
-                        &completed,
-                        call_val.clone(),
-                        out.clone(),
-                        bpe_enc.as_ref(),
-                    )?;
-                    node.episode.context_tree.children.push(RoseTree {
-                        label: ContextNode::TurnRecord(Box::new(rec)),
-                        children: Vec::new(),
-                    });
-                }
-                should_prefill_obs = false;
                 if matches!(out, ExoToolOutcome::Ok { .. }) {
+                    should_prefill_obs = false;
                     defer_parent_integration = Some(resp_req.clone());
                     scheduler_turn_outcome = ActorTurnOutcome::Responded {
                         actor: actor_id.clone(),
@@ -2552,21 +2615,6 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                         error: err,
                     },
                 };
-                if let Some(node) = self.nodes.get_mut(&actor_id) {
-                    let rec = build_turn_record_for_completed(
-                        turn_id,
-                        pre_snap,
-                        post_snap,
-                        &completed,
-                        local_call.clone(),
-                        out.clone(),
-                        bpe_enc.as_ref(),
-                    )?;
-                    node.episode.context_tree.children.push(RoseTree {
-                        label: ContextNode::TurnRecord(Box::new(rec)),
-                        children: Vec::new(),
-                    });
-                }
                 // Auto-rebase active children whenever supervisor seals a `Commit`!
                 if matches!(local_call, ExoToolCall::Commit(_))
                     && matches!(out, ExoToolOutcome::Ok { .. })
@@ -2576,6 +2624,30 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                 (Some(local_call), out)
             }
         };
+
+        if append_turn_record {
+            if should_prefill_obs {
+                self.maybe_inject_soft_high_water_warning(&actor_id, &completed, &mut tool_outcome);
+            }
+            let call_for_record = parsed_call_opt
+                .clone()
+                .unwrap_or_else(|| placeholder_call_for_decode_failure(channel, &raw_payload));
+            if let Some(node) = self.nodes.get_mut(&actor_id) {
+                let rec = build_turn_record_for_completed(
+                    turn_id,
+                    pre_snap,
+                    post_snap,
+                    &completed,
+                    call_for_record,
+                    tool_outcome.clone(),
+                    bpe_enc.as_ref(),
+                )?;
+                node.episode.context_tree.children.push(RoseTree {
+                    label: ContextNode::TurnRecord(Box::new(rec)),
+                    children: Vec::new(),
+                });
+            }
+        }
 
         if should_prefill_obs {
             Self::prefill_tool_observation_on_slot(worker, &kv_slot, &tool_outcome)?;
@@ -2657,37 +2729,61 @@ impl<P: GuestExecPort> ActorScheduler<P> {
             );
             next_posture
         };
+        self.refresh_actor_epistemic_pressure(&actor_id);
 
-        // Bound woken `blocking=false` supervisor local turns (`SUPERVISOR_AWAKE_TURN_BUDGET`) so a
-        // supervisor that forgets `msg_subagent` yields back to its active children instead of
-        // starving them indefinitely (while never capping when a child is `SuspendedOnParent`).
+        // Bound woken supervisor local turns (`SUPERVISOR_AWAKE_TURN_BUDGET`) so a supervisor that
+        // forgets `msg_subagent` yields back to its active children (auto-resuming any
+        // `SuspendedOnParent` children on budget exhaustion so neither side can deadlock).
         if !matches!(
             scheduler_turn_outcome,
             ActorTurnOutcome::RequestedFork { .. } | ActorTurnOutcome::SentSubagentMessages { .. }
         ) {
-            let has_suspended_child = self
+            let suspended_children: Vec<ActorNodeId> = self
                 .nodes
                 .get(&actor_id)
                 .map(|n| n.active_children.clone())
                 .unwrap_or_default()
-                .iter()
-                .any(|cid| {
+                .into_iter()
+                .filter(|cid| {
                     self.nodes
                         .get(cid)
                         .is_some_and(|c| c.status == ActorRunStatus::SuspendedOnParent)
-                });
-            if let Some(node) = self.nodes.get_mut(&actor_id) {
+                })
+                .collect();
+            let exhausted_awake_budget = if let Some(node) = self.nodes.get_mut(&actor_id) {
                 if node.status == ActorRunStatus::Runnable
                     && !node.active_children.is_empty()
-                    && !has_suspended_child
                     && node.inbound_mailbox.is_empty()
                 {
                     node.supervisor_awake_turn_budget =
                         node.supervisor_awake_turn_budget.saturating_sub(1);
-                    if node.supervisor_awake_turn_budget == 0 {
-                        node.status = ActorRunStatus::WaitingForChildren;
+                    node.supervisor_awake_turn_budget == 0
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if exhausted_awake_budget {
+                if !suspended_children.is_empty() {
+                    self.rebase_children_if_parent_advanced(&actor_id).await?;
+                    for cid in &suspended_children {
+                        if let Some(child_node) = self.nodes.get_mut(cid) {
+                            child_node
+                                .inbound_mailbox
+                                .push(SupervisorMailboxMsg::FromParent {
+                                    from: actor_id.clone(),
+                                    directive: "[supervisor awake turn budget elapsed without msg_subagent; workspace rebased onto latest supervisor state -- continue]".to_string(),
+                                    granted_paths: Vec::new(),
+                                });
+                            child_node.status = ActorRunStatus::Runnable;
+                        }
                     }
                 }
+                if let Some(node) = self.nodes.get_mut(&actor_id) {
+                    node.status = ActorRunStatus::WaitingForChildren;
+                }
+                self.refresh_actor_epistemic_pressure(&actor_id);
             }
         }
 
@@ -2756,8 +2852,9 @@ impl<P: GuestExecPort> ActorScheduler<P> {
     }
 
     /// Step `>= 2` runnable sibling leaf actors concurrently in **1 batched GPU pass**
-    /// (`worker.generate_span_batch`, up to `config.max_concurrent_gpu_slots`), executing each
-    /// sibling's workspace tool on its disjoint `jj` workspace (`D4`).
+    /// (`worker.generate_deflated_siblings` on homogeneous Turn-0 `Fork(Speculative)` batches, or
+    /// `worker.generate_span_batch` otherwise, up to `config.max_concurrent_gpu_slots`), executing
+    /// each sibling's workspace tool on its disjoint `jj` workspace (`D4`).
     ///
     /// Returns `Ok(Vec::new())` when fewer than `2` runnable sibling leaf actors are eligible.
     pub async fn step_runnable_siblings_batched<W: WorkerTransport + ?Sized>(
@@ -2778,19 +2875,103 @@ impl<P: GuestExecPort> ActorScheduler<P> {
             prepared_batch.iter().map(|p| p.kv_slot.clone()).collect();
         self.touch_gpu_slots(worker, &batch_slots)?;
 
-        let specs: Vec<ExoIsaTurnRequestSpec> =
-            prepared_batch.iter().map(|p| p.turn_spec.clone()).collect();
         let capture = if self.capture_request.is_empty() {
             CaptureRequest::none()
         } else {
             self.capture_request.clone()
         };
-        let raw_outputs = worker.generate_span_batch(specs, &capture)?;
+
+        let eligible_turn0_speculative = prepared_batch.len() <= MAX_DEFLATED_SIBLINGS
+            && prepared_batch.iter().all(|p| {
+                p.turn_idx_u32 == 0
+                    && self
+                        .nodes
+                        .get(&p.actor_id)
+                        .is_some_and(|n| n.fork_kind == ExoForkKind::Speculative)
+            })
+            && {
+                let first = &prepared_batch[0];
+                let first_prefix =
+                    flatten_token_tape(&first.pre_turn_episode_state.context_tree).spans;
+                prepared_batch[1..].iter().all(|p| {
+                    p.turn_spec.role_stance_bank == first.turn_spec.role_stance_bank
+                        && p.turn_spec.orient_bank == first.turn_spec.orient_bank
+                        && p.turn_spec.effort == first.turn_spec.effort
+                        && p.turn_spec.strip_completed_thinking_from_kv
+                            == first.turn_spec.strip_completed_thinking_from_kv
+                        && p.turn_spec.branches == first.turn_spec.branches
+                        && flatten_token_tape(&p.pre_turn_episode_state.context_tree).spans
+                            == first_prefix
+                })
+            };
+
+        let mut needs_deflated_kv_sync = false;
+        let raw_outputs = if eligible_turn0_speculative {
+            let mut base_turn = prepared_batch[0].turn_spec.clone();
+            base_turn.save_pre_turn_snapshot = None;
+            base_turn.save_post_turn_snapshot = None;
+            if !capture.sites.is_empty() && base_turn.capture_sites.is_empty() {
+                base_turn.capture_sites = capture.sites.clone();
+                base_turn.capture_residual = capture.values.includes_residual();
+            }
+            let whitener_spec = base_turn.visit41_deflator.take();
+            let seed_base = base_turn.sampling.seed;
+            let deflated_req = ExoDeflatedSiblingsRequest {
+                base_turn,
+                k_siblings: prepared_batch.len(),
+                stem_tokens: DEFAULT_DEFLATED_SIBLING_STEM_TOKENS,
+                gamma: DEFAULT_DEFLATED_SIBLING_GAMMA,
+                whitener_spec,
+                basis_safetensors_out: None,
+                emit_basis_blob: false,
+                seed_base,
+            };
+            worker.select_kv_slot(prepared_batch[0].kv_slot.as_str());
+            match worker.generate_deflated_siblings(deflated_req) {
+                Ok(reply) => {
+                    needs_deflated_kv_sync = true;
+                    if !reply.basis_vectors.is_empty() {
+                        let def_spec = if let Some(ref vault_dir) = self.deflation_vault_dir {
+                            build_deflation_wire_spec_safetensors(vault_dir, &reply.basis_vectors)?
+                        } else {
+                            Visit41DeflationWireSpec {
+                                gamma: DEFAULT_DEFLATED_SIBLING_GAMMA,
+                                prior_whitened_vectors: reply.basis_vectors,
+                                rut_cosine_threshold: Some(0.98),
+                                spec_sha16: None,
+                                safetensors_path: None,
+                                safetensors_blob_sha256: reply.basis_blob_sha256,
+                                max_rut_lag: DEFAULT_MAX_RUT_LAG,
+                            }
+                        };
+                        for p in &mut prepared_batch {
+                            p.turn_spec.visit41_deflator = Some(def_spec.clone());
+                            if let Some(node) = self.nodes.get_mut(&p.actor_id) {
+                                node.episode.visit41_deflator_template = Some(def_spec.clone());
+                                node.episode.force_visit41_deflator = true;
+                            }
+                        }
+                    }
+                    reply.siblings
+                }
+                Err(RuntimeError::WorkerFatal(WorkerFatalError::UnknownOp { .. })) => {
+                    let specs: Vec<ExoIsaTurnRequestSpec> =
+                        prepared_batch.iter().map(|p| p.turn_spec.clone()).collect();
+                    worker.generate_span_batch(specs, &capture)?
+                }
+                Err(other_err) => return Err(other_err.into()),
+            }
+        } else {
+            let specs: Vec<ExoIsaTurnRequestSpec> =
+                prepared_batch.iter().map(|p| p.turn_spec.clone()).collect();
+            worker.generate_span_batch(specs, &capture)?
+        };
+
         if raw_outputs.len() != prepared_batch.len() {
             return Err(SchedulerError::Harness(
                 HarnessInternalError::InvalidStateTransition {
                     detail: format!(
-                        "generate_span_batch returned {} outputs for {} sibling requests",
+                        "batched sibling generation returned {} outputs for {} sibling requests",
                         raw_outputs.len(),
                         prepared_batch.len()
                     ),
@@ -2806,6 +2987,44 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                 .is_some_and(|n| n.status == ActorRunStatus::Cancelled)
             {
                 continue;
+            }
+            if needs_deflated_kv_sync {
+                let prefix_len =
+                    flatten_token_tape(&prepared.pre_turn_episode_state.context_tree).total_tokens;
+                let resolved_orient = worker
+                    .bank_resolution_policy()
+                    .resolve(prepared.turn_spec.orient_bank);
+                let effective_spans = if prepared.turn_spec.strip_completed_thinking_from_kv
+                    && !raw_out.thinking_truncated
+                {
+                    InklingExoIsaProtocol::strip_completed_thinking_spans(
+                        &raw_out.spans,
+                        resolved_orient,
+                    )
+                } else {
+                    raw_out.spans.clone()
+                };
+                let action_replay_spans = pen_spans_to_replay_spans(&effective_spans);
+                worker.select_kv_slot(prepared.kv_slot.as_str());
+                worker.splice_kv_slot(
+                    Collar4SpliceWireSpec {
+                        regime: ExoSpliceRegime::TipOfPhaseExact,
+                        prefix_unchanged_tokens: prefix_len,
+                        old_suffix_start_token: prefix_len,
+                        new_suffix_start_token: prefix_len,
+                        collar_tokens: 0,
+                    },
+                    Vec::new(),
+                    prepared.pre_snap.clone(),
+                )?;
+                if let Some(ref ps) = prepared.pre_snap {
+                    worker.replay_from_snapshot(
+                        ps.clone(),
+                        prefix_len,
+                        action_replay_spans,
+                        None,
+                    )?;
+                }
             }
             let out = self
                 .finish_actor_turn_output(worker, prepared, raw_out)

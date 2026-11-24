@@ -2,8 +2,8 @@
 //! equations (`0` I/O, `user_prompt` structurally absent, `0` Turn-0 `Edit` nanny locks).
 
 use super::{
-    ExoActorRole, ExoEpistemicState, ExoTransitionEvent, LegalExoChannelSet, SessionAccessMode,
-    WorktreePosture,
+    ContextPressure, ExoActorRole, ExoEpistemicState, ExoTransitionEvent, LegalExoChannelSet,
+    SessionAccessMode, WorktreePosture,
 };
 use crate::error::HarnessInternalError;
 use portia_core::exo::ExoChannel;
@@ -27,12 +27,39 @@ use portia_core::exo::ExoChannel;
 ///   * in `ReadWrite` for `RootSupervisor`: strictly at `VerifiedDiff`.
 #[must_use]
 pub fn legal_channels(state: &ExoEpistemicState) -> LegalExoChannelSet {
+    let can_fold =
+        state.turns_elapsed >= 1 && state.collapsible_turns > 0 && state.consecutive_folds == 0;
+    let can_rewind = state.access_mode == SessionAccessMode::ReadWrite
+        && state.has_writable_paths
+        && state.turns_elapsed >= 1
+        && state.sealed_checkpoints_available > 0
+        && !state.has_suspended_children;
+
+    if state.context_pressure == ContextPressure::HardFoldRequired && can_fold {
+        let mut hard_channels = Vec::with_capacity(6);
+        hard_channels.push(ExoChannel::Fold);
+        hard_channels.push(ExoChannel::Escalate);
+        if can_rewind {
+            hard_channels.push(ExoChannel::Rewind);
+        }
+        if state.can_respond_cleanly() {
+            hard_channels.push(ExoChannel::Respond);
+        }
+        if state.actor_role == ExoActorRole::Subagent {
+            hard_channels.push(ExoChannel::MsgParent);
+        }
+        if state.has_suspended_children {
+            hard_channels.push(ExoChannel::MsgSubagent);
+        }
+        return LegalExoChannelSet::new(hard_channels);
+    }
+
     let mut channels = Vec::with_capacity(13);
     channels.push(ExoChannel::Read);
     channels.push(ExoChannel::Rg);
     channels.push(ExoChannel::Escalate);
 
-    if state.turns_elapsed >= 1 && state.collapsible_turns > 0 && state.consecutive_folds == 0 {
+    if can_fold {
         channels.push(ExoChannel::Fold);
     }
     if state.active_children > 0 {
@@ -44,7 +71,7 @@ pub fn legal_channels(state: &ExoEpistemicState) -> LegalExoChannelSet {
 
     match state.access_mode {
         SessionAccessMode::ReadOnly => {
-            if state.active_children == 0 {
+            if state.can_respond_cleanly() {
                 channels.push(ExoChannel::Respond);
             }
         }
@@ -54,28 +81,15 @@ pub fn legal_channels(state: &ExoEpistemicState) -> LegalExoChannelSet {
             if state.has_writable_paths {
                 channels.push(ExoChannel::Edit);
                 channels.push(ExoChannel::Commit);
-                if !state.posture.is_dirty() {
+                if !state.posture.is_dirty() && !state.has_suspended_children {
                     channels.push(ExoChannel::Fork);
                 }
-                if state.turns_elapsed >= 1 && state.sealed_checkpoints_available > 0 {
+                if can_rewind {
                     channels.push(ExoChannel::Rewind);
                 }
             }
-            if state.active_children == 0 {
-                let can_respond =
-                    if !state.has_writable_paths && state.actor_role == ExoActorRole::Subagent {
-                        state.turns_elapsed >= 1
-                    } else {
-                        state.posture == WorktreePosture::VerifiedDiff
-                            || (state.actor_role == ExoActorRole::Subagent
-                                && state.has_writable_paths
-                                && state.posture == WorktreePosture::Clean
-                                && state.turns_elapsed >= 1
-                                && state.consecutive_check_failures == 0)
-                    };
-                if can_respond {
-                    channels.push(ExoChannel::Respond);
-                }
+            if state.can_respond_cleanly() {
+                channels.push(ExoChannel::Respond);
             }
         }
     }
@@ -198,6 +212,7 @@ pub fn advance(
             state.mutation_epoch = state.mutation_epoch.saturating_add(1);
             state.collapsible_turns = *remaining_collapsible_turns;
             state.consecutive_folds = state.consecutive_folds.saturating_add(1);
+            state.context_pressure = ContextPressure::Normal;
             state.pending_kv_rollback = true;
             Ok(state)
         }
@@ -264,6 +279,7 @@ pub fn advance(
             state.turns_elapsed = state.turns_elapsed.saturating_add(1);
             state.mutation_epoch = state.mutation_epoch.saturating_add(1);
             state.consecutive_folds = 0;
+            state.context_pressure = ContextPressure::Normal;
             state.pending_kv_rollback = true;
             Ok(state)
         }

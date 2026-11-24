@@ -128,8 +128,28 @@ fn rel_path_lark_regex() -> String {
     let nd = format!("(?:{PCHAR_NO_DOT_NONSPACE})");
     let any = format!("(?:{PCHAR_ANY})");
     let ns = format!("(?:{PCHAR_NONSPACE})");
-    let seg = format!("(?:\\.|\\.{nd}(?:{any}*{ns})?|\\.\\.(?:{any}*{ns})|{nd}(?:{any}*{ns})?)");
-    format!("/\"{seg}(?:\\/{seg})*\"/")
+    let normal_seg =
+        format!("(?:\\.{nd}(?:{any}*{ns})?|\\.\\.(?:{any}*{ns})|{nd}(?:{any}*{ns})?)");
+    format!("/\"(?:\\.\\/)*(?:\\.\\/?|{normal_seg}(?:\\/{normal_seg})*\\/?)\"/")
+}
+
+fn fold_rel_path_lark_regex() -> String {
+    let esc_nd = r#"\\(?:["'\\b]|u(?:000[1-8eEfF]|001[0-9a-fA-F]|002[1-9a-dA-D]|00[3-9a-fA-F][0-9a-fA-F]|0[1-9a-fA-F][0-9a-fA-F][0-9a-fA-F]|[1-9a-ce-fA-CE-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]|[dD][0-7][0-9a-fA-F][0-9a-fA-F]|[dD][89abAB][0-9a-fA-F][0-9a-fA-F]\\u[dD][c-fC-F][0-9a-fA-F][0-9a-fA-F]))"#;
+    let esc_any = r#"\\(?:["'\\bfnrt]|u(?:000[1-9a-fA-F]|00[13-9a-fA-F][0-9a-fA-F]|002[0-9a-eA-E]|0[1-9a-fA-F][0-9a-fA-F][0-9a-fA-F]|[1-9a-ce-fA-CE-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]|[dD][0-7][0-9a-fA-F][0-9a-fA-F]|[dD][89abAB][0-9a-fA-F][0-9a-fA-F]\\u[dD][c-fC-F][0-9a-fA-F][0-9a-fA-F]))"#;
+    let esc_ns = r#"\\(?:["'\\b]|u(?:000[1-8eEfF]|001[0-9a-fA-F]|002[1-9a-eA-E]|00[3-9a-fA-F][0-9a-fA-F]|0[1-9a-fA-F][0-9a-fA-F][0-9a-fA-F]|[1-9a-ce-fA-CE-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]|[dD][0-7][0-9a-fA-F][0-9a-fA-F]|[dD][89abAB][0-9a-fA-F][0-9a-fA-F]\\u[dD][c-fC-F][0-9a-fA-F][0-9a-fA-F]))"#;
+
+    let d_nd = format!(r#"(?:[^\x00-\x20"\\\/.]|{esc_nd})"#);
+    let d_any = format!(r#"(?:[^\x00\n\r"\\\/]|{esc_any})"#);
+    let d_ns = format!(r#"(?:[^\x00-\x20"\\\/]|{esc_ns})"#);
+    let d_seg = format!("(?:\\.{d_nd}(?:{d_any}*{d_ns})?|\\.\\.(?:{d_any}*{d_ns})|{d_nd}(?:{d_any}*{d_ns})?)");
+    let d_full = format!("\"(?:\\.\\/)*(?:\\.\\/?|{d_seg}(?:\\/{d_seg})*\\/?)\"");
+
+    let s_nd = format!(r#"(?:[^\x00-\x20'\\\/.]|{esc_nd})"#);
+    let s_any = format!(r#"(?:[^\x00\n\r'\\\/]|{esc_any})"#);
+    let s_ns = format!(r#"(?:[^\x00-\x20'\\\/]|{esc_ns})"#);
+    let s_seg = format!("(?:\\.{s_nd}(?:{s_any}*{s_ns})?|\\.\\.(?:{s_any}*{s_ns})|{s_nd}(?:{s_any}*{s_ns})?)");
+    let s_full = format!("'(?:\\.\\/)*(?:\\.\\/?|{s_seg}(?:\\/{s_seg})*\\/?)'");
+    format!("/(?:{d_full}|{s_full})/")
 }
 
 /// Compiled Kleene-`*` (`O(1)` cyclic DFA, `0` `{0,N}` counter unrolling) `.lark` grammar for
@@ -152,11 +172,41 @@ impl FoldFluentLark {
 /// chains (with optional Python keyword arguments), and imperative `del ctx...` / `.slice(...)` lenses.
 #[must_use]
 pub fn compile_fold_fluent_lark() -> FoldFluentLark {
-    let rel_path_rx = rel_path_lark_regex();
-    let mut out = String::with_capacity(2_048);
+    let rel_path_rx = fold_rel_path_lark_regex();
+    let hex_uni = concat!(
+        r#"u(?:000[1-9a-fA-F]|00[1-9a-fA-F][0-9a-fA-F]|0[1-9a-fA-F][0-9a-fA-F][0-9a-fA-F]"#,
+        r#"|[1-9a-ce-fA-CE-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]"#,
+        r#"|[dD][0-7][0-9a-fA-F][0-9a-fA-F]"#,
+        r#"|[dD][89abAB][0-9a-fA-F][0-9a-fA-F]\\u[dD][c-fC-F][0-9a-fA-F][0-9a-fA-F])"#,
+    );
+    let fold_dchar = format!(r#"[^\x00\n\r"\\]|\\(?:["'\\\/bfnrt]|{hex_uni})"#);
+    let fold_schar = format!(r#"[^\x00\n\r'\\]|\\(?:["'\\\/bfnrt]|{hex_uni})"#);
+    let fold_d_ws = r#"[ \t]|\\[fnrt]|\\u00(?:0[9a-dA-D]|20|a0|A0)"#;
+    let fold_s_ws = fold_d_ws;
+    let nonws_uni = concat!(
+        r#"u(?:000[1-8eEfF]|001[0-9a-fA-F]|002[1-9a-fA-F]|00[3-7][0-9a-fA-F]"#,
+        r#"|008[0-46-9a-fA-F]|009[0-9a-fA-F]|00[b-fB-F][0-9a-fA-F]"#,
+        r#"|0[1-9a-fA-F][0-9a-fA-F][0-9a-fA-F]"#,
+        r#"|[1-9a-ce-fA-CE-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]"#,
+        r#"|[dD][0-7][0-9a-fA-F][0-9a-fA-F]"#,
+        r#"|[dD][89abAB][0-9a-fA-F][0-9a-fA-F]\\u[dD][c-fC-F][0-9a-fA-F][0-9a-fA-F])"#,
+    );
+    let fold_d_nonws = format!(r#"[^\x00-\x20"\\]|\\(?:["'\\\/b]|{nonws_uni})"#);
+    let fold_s_nonws = format!(r#"[^\x00-\x20'\\]|\\(?:["'\\\/b]|{nonws_uni})"#);
+
+    let mut out = String::with_capacity(3_072);
     let _ = writeln!(out, "start: ws ( HUD_BANNER ws )? stmt_list");
-    let _ = writeln!(out, "stmt_list: stmt inline_ws ( SEP_RUN stmt_tail )?");
-    let _ = writeln!(out, "stmt_tail: stmt_list |");
+    let _ = writeln!(out, "stmt_list: stmt inline_ws stmt_after");
+    let _ = writeln!(
+        out,
+        "stmt_after: \"#\" comment_chars ( \"\\n\" post_sep )? | SEP_CHAR post_sep |"
+    );
+    let _ = writeln!(out, "post_sep: WS_TOK? post_sep_after");
+    let _ = writeln!(
+        out,
+        "post_sep_after: \"#\" comment_chars ( \"\\n\" post_sep )? | \";\" post_sep | stmt_list |"
+    );
+    let _ = writeln!(out, "comment_chars: COMMENT_CH comment_chars |");
     let _ = writeln!(
         out,
         "stmt: ctx_expr | \"(\" ws ctx_expr ws \")\" | del_stmt"
@@ -198,7 +248,7 @@ pub fn compile_fold_fluent_lark() -> FoldFluentLark {
     let _ = writeln!(out, "del_stmt: \"del\" req_inline_ws \"ctx\" del_target");
     let _ = writeln!(
         out,
-        "del_target: ws \".\" ws del_dot_member | ws \"[\" ws del_bracket_inner ws \"]\" ( inline_ws \".\" ws \"thinking\" ws \"[\" ws thinking_del_key ws \"]\" )?"
+        "del_target: ws \".\" ws del_dot_member | ws \"[\" ws del_bracket_body"
     );
     let _ = writeln!(
         out,
@@ -206,11 +256,19 @@ pub fn compile_fold_fluent_lark() -> FoldFluentLark {
     );
     let _ = writeln!(
         out,
-        "del_turn_tail: ( \"..=\" | \":\" ) TURN_ID_IDENT | inline_ws \".\" ws \"thinking\" ws \"[\" ws thinking_del_key ws \"]\" |"
+        "del_turn_tail: ( \"..=\" | \":\" ) ws TURN_ID_IDENT | inline_ws \".\" ws \"thinking\" ws \"[\" ws thinking_del_key ws \"]\" |"
     );
     let _ = writeln!(
         out,
-        "del_bracket_inner: \":-\" INT_NONNEG | TURN_ID_STR ( ws \":\" ws TURN_ID_STR )?"
+        "del_bracket_body: \":-\" ws INT_NONNEG ws \"]\" | TURN_ID_STR ws del_str_bracket_tail | TURN_ID_IDENT ws del_ident_bracket_tail"
+    );
+    let _ = writeln!(
+        out,
+        "del_str_bracket_tail: \":\" ws TURN_ID_STR ws \"]\" | \"]\" ( inline_ws \".\" ws \"thinking\" ws \"[\" ws thinking_del_key ws \"]\" )?"
+    );
+    let _ = writeln!(
+        out,
+        "del_ident_bracket_tail: ( \":\" | \"..=\" ) ws TURN_ID_IDENT ws \"]\" | \"]\" ( inline_ws \".\" ws \"thinking\" ws \"[\" ws thinking_del_key ws \"]\" )?"
     );
     let _ = writeln!(
         out,
@@ -223,12 +281,16 @@ pub fn compile_fold_fluent_lark() -> FoldFluentLark {
     let _ = writeln!(out, "turn_arg: TURN_ID_STR | TURN_ID_IDENT");
     let _ = writeln!(
         out,
-        "str_list: \"[\" ws ( FOLD_STR ( ws \",\" ws FOLD_STR )* ws )? \"]\""
+        "str_list: \"[\" ws ( FOLD_STR ( ws \",\" ws FOLD_STR )* ( ws \",\" )? ws )? \"]\""
     );
-    let _ = writeln!(out, "ws: /[ \\t\\r\\n]*/");
-    let _ = writeln!(out, "inline_ws: /[ \\t\\r]*/");
-    let _ = writeln!(out, "req_inline_ws: /[ \\t\\r]+/");
-    let _ = writeln!(out, "SEP_RUN: /[;\\n][ \\t\\r\\n;]*/");
+    let _ = writeln!(out, "ws: ws_step*");
+    let _ = writeln!(out, "ws_step: WS_TOK | \"#\" comment_chars \"\\n\"");
+    let _ = writeln!(out, "inline_ws: INLINE_WS?");
+    let _ = writeln!(out, "req_inline_ws: INLINE_WS");
+    let _ = writeln!(out, "WS_TOK: /[ \\t\\r\\n]+/");
+    let _ = writeln!(out, "INLINE_WS: /[ \\t\\r]+/");
+    let _ = writeln!(out, "SEP_CHAR: /[;\\n]/");
+    let _ = writeln!(out, "COMMENT_CH: /[^\\x00\\n]/");
     let _ = writeln!(out, "HUD_BANNER: /\\[kv=[^\\x00\\r\\n\\]]+\\]/");
     let _ = writeln!(out, "KW_TITLE: /(?:title|heading)[ \\t]*=/");
     let _ = writeln!(out, "KW_BODY: /(?:body|markdown_body|summary)[ \\t]*=/");
@@ -244,13 +306,19 @@ pub fn compile_fold_fluent_lark() -> FoldFluentLark {
     let _ = writeln!(out, "INT_NONNEG: /(?:0|[1-9][0-9]*)/");
     let _ = writeln!(out, "INT_SIGNED: /-?(?:0|[1-9][0-9]*)/");
     let _ = writeln!(out, "TURN_ID_IDENT: /t(?:0|[1-9][0-9]*)/");
-    let _ = writeln!(out, "TURN_ID_STR: /\"t(?:0|[1-9][0-9]*)\"/");
+    let _ = writeln!(
+        out,
+        "TURN_ID_STR: /(?:\"t(?:0|[1-9][0-9]*)\"|'t(?:0|[1-9][0-9]*)')/"
+    );
     let _ = writeln!(out, "REL_PATH_STR: {rel_path_rx}");
     let _ = writeln!(
         out,
-        "FOLD_STR_NONEMPTY: /\"[ \\t]*(?:[^\\x00-\\x20\"\\\\]|\\\\(?:[\"\\\\\\/bf]|u(?:000[1-8bcefBCEF]|001[0-9a-fA-F]|002[1-9a-fA-F]|00[3-9a-fA-F][0-9a-fA-F]|0[1-9a-fA-F][0-9a-fA-F][0-9a-fA-F]|[1-9a-ce-fA-CE-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]|[dD][0-7][0-9a-fA-F][0-9a-fA-F]|[dD][89abAB][0-9a-fA-F][0-9a-fA-F]\\\\u[dD][c-fC-F][0-9a-fA-F][0-9a-fA-F])))(?:{JCHAR_CORE})*\"/"
+        "FOLD_STR_NONEMPTY: /(?:\"(?:{fold_d_ws})*(?:{fold_d_nonws})(?:{fold_dchar})*\"|'(?:{fold_s_ws})*(?:{fold_s_nonws})(?:{fold_schar})*')/"
     );
-    let _ = writeln!(out, "FOLD_STR: /\"(?:{JCHAR_CORE})*\"/");
+    let _ = writeln!(
+        out,
+        "FOLD_STR: /(?:\"(?:{fold_dchar})*\"|'(?:{fold_schar})*')/"
+    );
 
     FoldFluentLark { lark_source: out }
 }
@@ -502,9 +570,13 @@ pub fn compile_tool_unordered_lark(
                         terminals.merge(prop.schema.terminals);
 
                         let key_lit = json_quoted_lark_literal(&prop.name)?;
+                        let val_expr = if prop.required {
+                            prop.schema.expr.clone()
+                        } else {
+                            format!("( {} | \"null\" )", prop.schema.expr)
+                        };
                         rules.push(format!(
-                            "prop_{obj_id}_{idx}: {key_lit} ws \":\" ws {}",
-                            prop.schema.expr
+                            "prop_{obj_id}_{idx}: {key_lit} ws \":\" ws {val_expr}"
                         ));
                     }
 

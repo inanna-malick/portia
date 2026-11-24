@@ -241,6 +241,7 @@ fn make_turn_node(turn_id: TurnId, call: ExoToolCall, obs_body: &str, mutated: b
         action_tokens,
         action_bank: CartridgeBank::ExoPayload(channel),
         action_pen: PenOwner::PayloadPen,
+        action_spans: Vec::new(),
         outcome: ExoToolOutcome::Ok {
             channel,
             rendered_wire_body: obs_body.to_string(),
@@ -912,4 +913,192 @@ async fn turn_record_structured_thinking_exit_code_and_utf8_binary_edit_roundtri
 
     assert_eq!(std::fs::read(ws.join("overlap.txt")).unwrap(), b"bb\n");
     assert_eq!(std::fs::read(ws.join("binary.dat")).unwrap(), b"\xff\xfebb\n");
+
+    // 4. Verify `pen_spans_to_replay_spans` multi-bank preservation AND causal preservation of
+    //    `CachedClone` `<|message_parent|>` charters + `Parent`/`Child` mailbox envelopes across `Fold`!
+    use portia_core::exo::{
+        TOK_CONTENT_THINKING, TOK_END_MESSAGE, TOK_MESSAGE_MODEL, TOK_MODEL_END_SAMPLING,
+    };
+    use portia_core::relay::{PenSpanRecord, RelayPhase};
+    use portia_core::ExoRoleStance;
+    use portia_exo::pen_spans_to_replay_spans;
+
+    let multi_spans = vec![
+        PenSpanRecord {
+            step_index: 0,
+            phase: RelayPhase::TurnOpenPrefill,
+            pen: PenOwner::HarnessPen,
+            producer_bank: None,
+            consumer_bank: CartridgeBank::ExoRole(ExoRoleStance::Implementer),
+            text: "<|message_model|><|content_thinking|>".to_string(),
+            token_ids: vec![TOK_MESSAGE_MODEL, TOK_CONTENT_THINKING],
+        },
+        PenSpanRecord {
+            step_index: 1,
+            phase: RelayPhase::ThinkingBody,
+            pen: PenOwner::PayloadPen,
+            producer_bank: Some(CartridgeBank::ExoRole(ExoRoleStance::Implementer)),
+            consumer_bank: CartridgeBank::ExoRole(ExoRoleStance::Implementer),
+            text: "## [plan] Step\nEdit.".to_string(),
+            token_ids: synthetic_encode_plain("## [plan] Step\nEdit.").unwrap().into_vec(),
+        },
+        PenSpanRecord {
+            step_index: 2,
+            phase: RelayPhase::PostModePrefill,
+            pen: PenOwner::HarnessPen,
+            producer_bank: None,
+            consumer_bank: CartridgeBank::ExoPlan(ExoChannel::Edit),
+            text: "\n\n## Edit Plan\n".to_string(),
+            token_ids: synthetic_encode_plain("\n\n## Edit Plan\n").unwrap().into_vec(),
+        },
+        PenSpanRecord {
+            step_index: 3,
+            phase: RelayPhase::PlanBody,
+            pen: PenOwner::PayloadPen,
+            producer_bank: Some(CartridgeBank::ExoPlan(ExoChannel::Edit)),
+            consumer_bank: CartridgeBank::ExoPlan(ExoChannel::Edit),
+            text: "Patch line 1.".to_string(),
+            token_ids: synthetic_encode_plain("Patch line 1.").unwrap().into_vec(),
+        },
+        PenSpanRecord {
+            step_index: 4,
+            phase: RelayPhase::PostThinkingPrefill,
+            pen: PenOwner::HarnessPen,
+            producer_bank: None,
+            consumer_bank: CartridgeBank::OrientTrunk,
+            text: "<|end_message|><|message_model|>".to_string(),
+            token_ids: vec![TOK_END_MESSAGE, TOK_MESSAGE_MODEL],
+        },
+        PenSpanRecord {
+            step_index: 5,
+            phase: RelayPhase::ModeLabel,
+            pen: PenOwner::RouterPen,
+            producer_bank: Some(CartridgeBank::OrientTrunk),
+            consumer_bank: CartridgeBank::ExoPayload(ExoChannel::Edit),
+            text: "<|content_invoke_tool_edit|>".to_string(),
+            token_ids: vec![ExoChannel::Edit.token_id()],
+        },
+        PenSpanRecord {
+            step_index: 6,
+            phase: RelayPhase::PayloadBody,
+            pen: PenOwner::PayloadPen,
+            producer_bank: Some(CartridgeBank::ExoPayload(ExoChannel::Edit)),
+            consumer_bank: CartridgeBank::Base,
+            text: "{}<|end_message|>".to_string(),
+            token_ids: vec![124, 126, TOK_END_MESSAGE],
+        },
+        PenSpanRecord {
+            step_index: 7,
+            phase: RelayPhase::TurnComplete,
+            pen: PenOwner::HarnessPen,
+            producer_bank: None,
+            consumer_bank: CartridgeBank::Base,
+            text: "<|content_model_end_sampling|>".to_string(),
+            token_ids: vec![TOK_MODEL_END_SAMPLING],
+        },
+    ];
+    let replay_spans = pen_spans_to_replay_spans(&multi_spans);
+    let banks: Vec<CartridgeBank> = replay_spans.iter().map(|s| s.bank).collect();
+    assert!(banks.contains(&CartridgeBank::ExoRole(ExoRoleStance::Implementer)));
+    assert!(banks.contains(&CartridgeBank::ExoPlan(ExoChannel::Edit)));
+    assert!(banks.contains(&CartridgeBank::OrientTrunk));
+    assert!(banks.contains(&CartridgeBank::ExoPayload(ExoChannel::Edit)));
+    assert_eq!(banks.last(), Some(&CartridgeBank::Base));
+
+    let mut causal_tree = initial_context_tree();
+    let read_call = ExoToolCall::Read(ReadRequest {
+        spans: NonEmptyVec::singleton(LineSpanSpec {
+            path: WorkspaceRelPath::new("src/lib.rs").unwrap(),
+            lo: Some(1),
+            hi: Some(5),
+        }),
+    });
+    causal_tree.children.push(RoseTree {
+        label: ContextNode::TurnRecord(Box::new(make_turn_node(
+            TurnId(0),
+            read_call.clone(),
+            "parent turn 0",
+            false,
+        ))),
+        children: Vec::new(),
+    });
+    let charter_tokens = FramedWireTokens::frame_role_text(
+        ExoRoleEnvelope::Parent,
+        &synthetic_encode_plain("Subagent Charter").unwrap(),
+    );
+    causal_tree.children.push(RoseTree {
+        label: ContextNode::UserGoal {
+            wire_text: "Subagent Charter".to_string(),
+            tokens: charter_tokens,
+            bank: CartridgeBank::Base,
+            post_goal_snapshot: None,
+        },
+        children: Vec::new(),
+    });
+    causal_tree.children.push(RoseTree {
+        label: ContextNode::TurnRecord(Box::new(make_turn_node(
+            TurnId(1),
+            read_call.clone(),
+            "child turn 1",
+            false,
+        ))),
+        children: Vec::new(),
+    });
+    let directive_tokens = FramedWireTokens::frame_exo_role_obs(
+        ExoRoleEnvelope::Parent,
+        &synthetic_encode_plain("msg_parent_directive").unwrap(),
+        &synthetic_encode_plain("granted src/extra.py").unwrap(),
+    );
+    causal_tree.children.push(RoseTree {
+        label: ContextNode::FoldedSection {
+            title: "parent:root".to_string(),
+            markdown_body: "granted src/extra.py".to_string(),
+            wire_text: "<|message_parent|>msg_parent_directive<|content_text|>granted src/extra.py<|end_message|>"
+                .to_string(),
+            tokens: directive_tokens,
+            post_node_snapshot: None,
+        },
+        children: Vec::new(),
+    });
+    causal_tree.children.push(RoseTree {
+        label: ContextNode::TurnRecord(Box::new(make_turn_node(
+            TurnId(2),
+            read_call,
+            "child turn 2",
+            false,
+        ))),
+        children: Vec::new(),
+    });
+
+    let fold_keep2 =
+        parse_fold_program("ctx.keep_goal().h2(\"Compacted\", \"trimmed t0\").keep_last_turns(2).build()")
+            .unwrap();
+    let folded_causal = evaluate_fold_program(
+        &causal_tree,
+        &fold_keep2,
+        synthetic_pin_resolver,
+        synthetic_encode_plain,
+    )
+    .unwrap();
+    let kinds: Vec<&str> = folded_causal
+        .children
+        .iter()
+        .map(|c| match &c.label {
+            ContextNode::Byte0System { .. } => "sys",
+            ContextNode::UserGoal { wire_text, .. } if wire_text.contains("Subagent Charter") => {
+                "child_charter"
+            }
+            ContextNode::UserGoal { .. } => "root_goal",
+            ContextNode::FoldedSection { title, .. } if title == "Compacted" => "fold_h2",
+            ContextNode::FoldedSection { title, .. } if title == "parent:root" => "parent_ipc",
+            ContextNode::TurnRecord(r) if r.turn_id == TurnId(1) => "t1",
+            ContextNode::TurnRecord(r) if r.turn_id == TurnId(2) => "t2",
+            _ => "other",
+        })
+        .collect();
+    assert_eq!(
+        kinds,
+        vec!["sys", "root_goal", "fold_h2", "child_charter", "t1", "parent_ipc", "t2"],
+        "CachedClone charter and Parent IPC must stay in strict causal order across fold!"
+    );
 }

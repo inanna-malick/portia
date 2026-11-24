@@ -252,7 +252,9 @@ pub fn parse_channel_payload(
         }
         if raw_payload.trim_start().starts_with('{') {
             if let Ok(args) = decode_strict_json_object(raw_payload) {
-                return PythonRequest::decode_strict(&args).map(ExoToolCall::Python);
+                if args.contains_key("source") {
+                    return PythonRequest::decode_strict(&args).map(ExoToolCall::Python);
+                }
             }
         }
         if raw_payload.trim().is_empty() {

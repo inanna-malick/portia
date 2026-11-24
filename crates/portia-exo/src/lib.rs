@@ -14,17 +14,17 @@ pub mod schema;
 pub mod types;
 
 pub use automaton::{
-    advance, build_exo_isa_branches, build_exo_isa_branches_with_hud, format_fold_kv_hud,
-    legal_channels, parse_channel_payload, ExoActorRole, ExoEpisodeState, ExoEpistemicState,
-    ExoTransitionEvent, FoldHudTelemetry, LegalExoChannelSet, SessionAccessMode, WorktreePosture,
-    DEFAULT_MAX_TOOL_PAYLOAD_TOKENS,
+    advance, build_exo_isa_branches, build_exo_isa_branches_with_hud, classify_context_pressure,
+    format_fold_kv_hud, legal_channels, parse_channel_payload, ContextPressure, ExoActorRole,
+    ExoEpisodeState, ExoEpistemicState, ExoTransitionEvent, FoldHudTelemetry, LegalExoChannelSet,
+    SessionAccessMode, WorktreePosture, DEFAULT_MAX_TOOL_PAYLOAD_TOKENS,
 };
 pub use dom::{
     compute_collar4_splice_plan, compute_snapshot_replay_plan, evaluate_fold_program,
-    flatten_token_tape, parse_fold_program, BracketKey, Collar4SplicePlan, ContextNode,
-    ContextTree, FlattenedTokenTape, FoldExpr, FoldProgram, FoldStmt, MarkdownDoc, MarkdownSection,
-    RetainedContextSpec, SnapshotReplayPlan, ThinkingLensOp, TurnRecordNode, TurnSelector,
-    MAX_FOLD_AST_NODES,
+    flatten_token_tape, parse_fold_program, pen_spans_to_replay_spans, BracketKey,
+    Collar4SplicePlan, ContextNode, ContextTree, FlattenedTokenTape, FoldExpr, FoldProgram,
+    FoldStmt, MarkdownDoc, MarkdownSection, RetainedContextSpec, SnapshotReplayPlan,
+    ThinkingLensOp, TurnRecordNode, TurnSelector, MAX_FOLD_AST_NODES,
 };
 pub use error::{ActorIdError, HarnessInternalError, ModelVisibleToolError, RelPathError};
 pub use portia_core::exo::{
@@ -41,16 +41,18 @@ pub use portia_core::exo::{
 pub use portia_core::ExoRoleStance;
 pub use sandbox::{
     ContainerGuestClient, ExecOutput, ExoToolExecResult, GuestEnvelope, GuestExecPort, GuestOp,
-    GuestOpReply, GuestReplyEnvelope, InProcessGuestPort, JjSandbox, PythonReplOutput,
-    SealedCheckpoint, TrackedTreeDigest, GUEST_PROTOCOL_VERSION, MAX_GUEST_FRAME_BYTES,
-    TRACKED_GIT_EXCLUDE_PATTERNS,
+    GuestOpReply, GuestReplyEnvelope, InProcessGuestPort, JjSandbox, ObservationBudgeter,
+    PythonReplOutput, SealedCheckpoint, TrackedTreeDigest, GUEST_PROTOCOL_VERSION,
+    MAX_GUEST_FRAME_BYTES, MAX_OBSERVATION_BYTES, MAX_READ_TOTAL_PAYLOAD_BYTES,
+    MAX_SINGLE_READ_LINE_BYTES, TRACKED_GIT_EXCLUDE_PATTERNS,
 };
 pub use scheduler::{
     build_cross_role_reprefill_spans, build_deflation_wire_spec_safetensors,
     extract_clause_token_spans, persist_deflation_basis_safetensors,
     resolve_tokenizer_json_for_model, resolve_tokenizer_json_in_cache_root, ActorNodeId,
     ActorSchedulerConfig, ActorTurnOutcome, BytePlusOneBpeEncoder, HfPlainBpeEncoder,
-    PlainBpeEncoder, SchedulerError, SupervisorMailboxMsg,
+    PlainBpeEncoder, SchedulerError, SupervisorMailboxMsg, DEFAULT_HARD_FOLD_CONTEXT_TOKENS,
+    DEFAULT_SOFT_FOLD_CONTEXT_TOKENS,
 };
 #[cfg(any(test, feature = "proptest-support"))]
 pub use schema::proptest_support;

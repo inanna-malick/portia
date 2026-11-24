@@ -77,6 +77,47 @@ impl WorktreePosture {
     pub const fn is_dirty(self) -> bool {
         matches!(self, Self::DirtyUnverified | Self::DirtyCheckFailed)
     }
+
+    /// True when the working copy is verified ready for clean `Respond` (`VerifiedDiff`).
+    #[must_use]
+    pub const fn can_respond_cleanly(self) -> bool {
+        matches!(self, Self::VerifiedDiff)
+    }
+}
+
+/// Live context-window occupancy band steering soft fold warnings and hard `H = 0` fold gates.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextPressure {
+    #[default]
+    Normal,
+    SoftHighWater,
+    HardFoldRequired,
+}
+
+/// Classify live context pressure from flattened token tape length and collapsible turn count.
+#[must_use]
+pub const fn classify_context_pressure(
+    total_tokens: usize,
+    turns_elapsed: u32,
+    collapsible_turns: u32,
+    consecutive_folds: u32,
+    soft_fold_context_tokens: usize,
+    hard_fold_context_tokens: usize,
+) -> ContextPressure {
+    if turns_elapsed == 0 || collapsible_turns < 2 {
+        return ContextPressure::Normal;
+    }
+    if hard_fold_context_tokens > 0 && total_tokens >= hard_fold_context_tokens {
+        if consecutive_folds == 0 {
+            return ContextPressure::HardFoldRequired;
+        }
+        return ContextPressure::SoftHighWater;
+    }
+    if soft_fold_context_tokens > 0 && total_tokens >= soft_fold_context_tokens {
+        return ContextPressure::SoftHighWater;
+    }
+    ContextPressure::Normal
 }
 
 const fn default_has_writable_paths() -> bool {
@@ -95,6 +136,8 @@ pub struct ExoEpistemicState {
     #[serde(default = "default_has_writable_paths")]
     pub has_writable_paths: bool,
     pub active_children: u32,
+    #[serde(default)]
+    pub has_suspended_children: bool,
     pub posture: WorktreePosture,
     pub turns_elapsed: u32,
     #[serde(default)]
@@ -105,11 +148,39 @@ pub struct ExoEpistemicState {
     #[serde(default)]
     pub consecutive_check_failures: u32,
     #[serde(default)]
+    pub context_pressure: ContextPressure,
+    #[serde(default)]
     pub pending_kv_rollback: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_kv_splice: Option<SpliceKvSlotDemand>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_snapshot_replay: Option<ReplayFromSnapshotDemand>,
+}
+
+impl ExoEpistemicState {
+    /// True when `Respond` is epistemically admissible for `self` (`active_children == 0` and
+    /// verified posture or eligible subagent completion).
+    #[must_use]
+    pub const fn can_respond_cleanly(&self) -> bool {
+        if self.active_children > 0 {
+            return false;
+        }
+        match self.access_mode {
+            SessionAccessMode::ReadOnly => true,
+            SessionAccessMode::ReadWrite => {
+                if !self.has_writable_paths && matches!(self.actor_role, ExoActorRole::Subagent) {
+                    self.turns_elapsed >= 1
+                } else {
+                    self.posture.can_respond_cleanly()
+                        || (matches!(self.actor_role, ExoActorRole::Subagent)
+                            && self.has_writable_paths
+                            && matches!(self.posture, WorktreePosture::Clean)
+                            && self.turns_elapsed >= 1
+                            && self.consecutive_check_failures == 0)
+                }
+            }
+        }
+    }
 }
 
 impl Default for ExoEpistemicState {
@@ -120,6 +191,7 @@ impl Default for ExoEpistemicState {
             role_stance: ExoRoleStance::Implementer,
             has_writable_paths: true,
             active_children: 0,
+            has_suspended_children: false,
             posture: WorktreePosture::Clean,
             turns_elapsed: 0,
             mutation_epoch: 0,
@@ -127,6 +199,7 @@ impl Default for ExoEpistemicState {
             consecutive_folds: 0,
             sealed_checkpoints_available: 0,
             consecutive_check_failures: 0,
+            context_pressure: ContextPressure::Normal,
             pending_kv_rollback: false,
             pending_kv_splice: None,
             pending_snapshot_replay: None,
@@ -147,6 +220,8 @@ pub struct ExoEpisodeState {
     pub strip_completed_thinking_from_kv: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visit41_deflator_template: Option<Visit41DeflationWireSpec>,
+    #[serde(default)]
+    pub force_visit41_deflator: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub clause_token_spans: Vec<(usize, usize)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -164,6 +239,7 @@ impl ExoEpisodeState {
             effort: TmlReasoningEffort::XHigh099,
             strip_completed_thinking_from_kv: false,
             visit41_deflator_template: None,
+            force_visit41_deflator: false,
             clause_token_spans: Vec::new(),
             uncommitted_dirty_paths: Vec::new(),
             dirty_base_rev_short: None,
@@ -313,7 +389,8 @@ impl CoalgebraDomainEnv<InklingExoIsaProtocol> for ExoEpisodeState {
 
     fn open_turn_spec(&self, turn_index: usize) -> Result<ExoIsaTurnRequestSpec, BoxedEnvError> {
         let legal = legal_channels(&self.epistemic);
-        let arm_visit41 = self.epistemic.consecutive_check_failures >= 2;
+        let arm_visit41 =
+            self.epistemic.consecutive_check_failures >= 2 || self.force_visit41_deflator;
         let branches = build_exo_isa_branches_with_hud(
             &legal,
             arm_visit41,
@@ -341,7 +418,7 @@ impl CoalgebraDomainEnv<InklingExoIsaProtocol> for ExoEpisodeState {
             sampling: ExoSamplingParams::default(),
             kv_slot: None,
             save_pre_turn_snapshot: Some(SnapshotId::new(format!("pre_t{turn_index}"))),
-            save_post_turn_snapshot: Some(SnapshotId::new(format!("post_t{turn_index}"))),
+            save_post_turn_snapshot: None,
             capture_sites: Vec::new(),
             capture_residual: false,
             clause_token_spans: self.clause_token_spans.clone(),

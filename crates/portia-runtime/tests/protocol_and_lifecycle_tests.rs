@@ -1081,11 +1081,13 @@ fn generate_deflated_siblings_wire_contract_slot_binding_remote_hydration_and_tr
         siblings: vec![
             ExoIsaTurnOutput {
                 channel: ExoChannel::Rg,
+                pre_plan_channel: None,
                 orient_thinking_md: "stem".to_string(),
                 plan_section_md: None,
                 raw_payload: r#"{"pat":"a"}"#.to_string(),
                 injected_hud: None,
                 thinking_truncated: false,
+                payload_truncated: false,
                 spans: make_valid_spans(ExoChannel::Rg, r#"{"pat":"a"}"#, 201),
                 seq_len_after: 40,
                 captured_sites: BTreeMap::new(),
@@ -1096,11 +1098,13 @@ fn generate_deflated_siblings_wire_contract_slot_binding_remote_hydration_and_tr
             },
             ExoIsaTurnOutput {
                 channel: ExoChannel::Rg,
+                pre_plan_channel: None,
                 orient_thinking_md: "stem".to_string(),
                 plan_section_md: None,
                 raw_payload: r#"{"pat":"b"}"#.to_string(),
                 injected_hud: None,
                 thinking_truncated: false,
+                payload_truncated: false,
                 spans: make_valid_spans(ExoChannel::Rg, r#"{"pat":"b"}"#, 202),
                 seq_len_after: 40,
                 captured_sites: BTreeMap::new(),
@@ -1585,11 +1589,13 @@ mod http_cas_and_resilience_suite {
                                 .unwrap_or(false);
                             let out = ExoIsaTurnOutput {
                                 channel: ExoChannel::Rg,
+                                pre_plan_channel: None,
                                 orient_thinking_md: "check".to_string(),
                                 plan_section_md: None,
                                 raw_payload: r#"{"pat":"x"}"#.to_string(),
                                 injected_hud: None,
                                 thinking_truncated: false,
+                                payload_truncated: false,
                                 spans: valid_option_c_spans(r#"{"pat":"x"}"#),
                                 seq_len_after: 24,
                                 captured_sites: BTreeMap::new(),
@@ -1609,11 +1615,13 @@ mod http_cas_and_resilience_suite {
                             assert_eq!(val["emit_basis_blob"], true);
                             let sib = ExoIsaTurnOutput {
                                 channel: ExoChannel::Rg,
+                                pre_plan_channel: None,
                                 orient_thinking_md: "check".to_string(),
                                 plan_section_md: None,
                                 raw_payload: r#"{"pat":"a"}"#.to_string(),
                                 injected_hud: None,
                                 thinking_truncated: false,
+                                payload_truncated: false,
                                 spans: valid_option_c_spans(r#"{"pat":"a"}"#),
                                 seq_len_after: 24,
                                 captured_sites: BTreeMap::new(),

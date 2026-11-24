@@ -4,7 +4,7 @@
 use super::run_cmd::{exec_run_command_op, ActiveRunRegistry};
 use super::{os_error_reply, resolve_existing_in_workspace};
 use crate::error::ModelVisibleToolError;
-use crate::sandbox::guest_protocol::{GuestOpReply, MAX_GUEST_FRAME_BYTES};
+use crate::sandbox::guest_protocol::GuestOpReply;
 use crate::types::{FileSpanExcerpt, ReadContinuation, ReadRequest, RgRequest};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -12,13 +12,18 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 const DEFAULT_READ_WINDOW_LINES: usize = 200;
-const MAX_READ_TOTAL_PAYLOAD_BYTES: usize = MAX_GUEST_FRAME_BYTES / 2;
-const MAX_SINGLE_READ_LINE_BYTES: usize = 256 * 1024;
+/// Hard per-observation payload cap (`32 KiB`, `~8k` BPE tokens max per tool turn).
+pub const MAX_READ_TOTAL_PAYLOAD_BYTES: usize = 32 * 1024;
+/// Unified single-observation ceiling shared across `Read`, `Rg`, `Edit`, `Bash`, `Python`, and mailbox envelopes.
+pub const MAX_OBSERVATION_BYTES: usize = MAX_READ_TOTAL_PAYLOAD_BYTES;
+/// Hard per-line width cap (`4 KiB`, truncating minified single-line JS/JSON bundles cleanly).
+pub const MAX_SINGLE_READ_LINE_BYTES: usize = 4 * 1024;
+const READ_WRAPPER_RESERVE_BYTES: usize = 256;
 const MIN_SPAN_BUDGET_BYTES: usize = 256;
 const DEFAULT_RG_MAX_HITS: usize = 50;
 const DEFAULT_RG_TIMEOUT_MS: u64 = 30_000;
 
-fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> &str {
+pub(crate) fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {
         return s;
     }
@@ -121,6 +126,7 @@ fn extract_rg_arbitrary_text(field: &serde_json::Value) -> Cow<'_, str> {
 pub(super) fn exec_read_op(ws_canon: &Path, req: ReadRequest) -> GuestOpReply {
     let mut excerpts = Vec::with_capacity(req.spans.as_slice().len());
     let mut continuation: Option<ReadContinuation> = None;
+    let effective_total_cap = MAX_READ_TOTAL_PAYLOAD_BYTES.saturating_sub(READ_WRAPPER_RESERVE_BYTES);
     let mut total_payload_bytes = 0usize;
 
     for spec in req.spans.as_slice() {
@@ -134,6 +140,7 @@ pub(super) fn exec_read_op(ws_canon: &Path, req: ReadRequest) -> GuestOpReply {
                 return os_error_reply("read_metadata", Some(spec.path.to_string()), &err);
             }
         };
+        let header_cost = 64usize.saturating_add(spec.path.as_str().len());
 
         if meta.is_dir() {
             let rd = match std::fs::read_dir(&target) {
@@ -149,7 +156,7 @@ pub(super) fn exec_read_op(ws_canon: &Path, req: ReadRequest) -> GuestOpReply {
                     }
                 };
                 let name = entry.file_name().to_string_lossy().into_owned();
-                if matches!(name.as_str(), ".git" | ".jj") {
+                if matches!(name.as_str(), ".git" | ".jj" | ".exo_workspaces") {
                     continue;
                 }
                 let is_dir = entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
@@ -186,8 +193,9 @@ pub(super) fn exec_read_op(ws_canon: &Path, req: ReadRequest) -> GuestOpReply {
                 .hi
                 .unwrap_or_else(|| eff_lo.saturating_add(DEFAULT_READ_WINDOW_LINES - 1));
             let target_hi = requested_hi.max(eff_lo).min(total_lines);
-            let remaining_budget =
-                MAX_READ_TOTAL_PAYLOAD_BYTES.saturating_sub(total_payload_bytes);
+            let remaining_budget = effective_total_cap
+                .saturating_sub(total_payload_bytes)
+                .saturating_sub(header_cost);
             if remaining_budget < MIN_SPAN_BUDGET_BYTES {
                 if continuation.is_none() {
                     continuation = Some(ReadContinuation {
@@ -200,7 +208,9 @@ pub(super) fn exec_read_op(ws_canon: &Path, req: ReadRequest) -> GuestOpReply {
             }
             let (eff_hi, numbered_text) =
                 format_bounded_numbered_slice(&entries, eff_lo, target_hi, remaining_budget);
-            total_payload_bytes = total_payload_bytes.saturating_add(numbered_text.len());
+            total_payload_bytes = total_payload_bytes
+                .saturating_add(header_cost)
+                .saturating_add(numbered_text.len());
             if eff_hi < total_lines && continuation.is_none() {
                 continuation = Some(ReadContinuation {
                     path: spec.path.clone(),
@@ -252,8 +262,9 @@ pub(super) fn exec_read_op(ws_canon: &Path, req: ReadRequest) -> GuestOpReply {
                 .hi
                 .unwrap_or_else(|| eff_lo.saturating_add(DEFAULT_READ_WINDOW_LINES - 1));
             let target_hi = requested_hi.max(eff_lo).min(total_lines);
-            let remaining_budget =
-                MAX_READ_TOTAL_PAYLOAD_BYTES.saturating_sub(total_payload_bytes);
+            let remaining_budget = effective_total_cap
+                .saturating_sub(total_payload_bytes)
+                .saturating_sub(header_cost);
             if remaining_budget < MIN_SPAN_BUDGET_BYTES {
                 if continuation.is_none() {
                     continuation = Some(ReadContinuation {
@@ -266,7 +277,9 @@ pub(super) fn exec_read_op(ws_canon: &Path, req: ReadRequest) -> GuestOpReply {
             }
             let (eff_hi, numbered_text) =
                 format_bounded_numbered_slice(&line_slices, eff_lo, target_hi, remaining_budget);
-            total_payload_bytes = total_payload_bytes.saturating_add(numbered_text.len());
+            total_payload_bytes = total_payload_bytes
+                .saturating_add(header_cost)
+                .saturating_add(numbered_text.len());
             if eff_hi < total_lines && continuation.is_none() {
                 continuation = Some(ReadContinuation {
                     path: spec.path.clone(),
@@ -330,13 +343,16 @@ pub(super) fn exec_rg_op(
         "-g",
         "!htmlcov/",
         "-g",
-        "!.exo_*",
-        "-g",
         "!*.pyc",
     ]
     .into_iter()
     .map(str::to_owned)
     .collect();
+
+    if !req.path.as_str().starts_with(".exo_spill") {
+        rg_args.push("-g".to_string());
+        rg_args.push("!.exo_*".to_string());
+    }
 
     if req.case_insensitive {
         rg_args.push("-i".to_string());
@@ -386,6 +402,7 @@ pub(super) fn exec_rg_op(
             };
         }
         other @ (GuestOpReply::Handshaken { .. }
+        | GuestOpReply::EchoFrame { .. }
         | GuestOpReply::ReadDone { .. }
         | GuestOpReply::RgDone { .. }
         | GuestOpReply::EditDone { .. }
@@ -421,6 +438,19 @@ pub(super) fn exec_rg_op(
         formatted: String,
     }
 
+    let clip_rg_line = |raw: &str| -> String {
+        if raw.len() <= MAX_SINGLE_READ_LINE_BYTES {
+            raw.to_string()
+        } else {
+            let clipped = truncate_utf8_prefix(raw, MAX_SINGLE_READ_LINE_BYTES);
+            format!(
+                "{clipped}...[line truncated at {} of {} bytes]",
+                clipped.len(),
+                raw.len()
+            )
+        }
+    };
+
     let stdout_txt = exec_out.stdout.as_str();
     let mut pending_ctx: Vec<String> = Vec::new();
     let mut matches: Vec<RgMatchRecord> = Vec::new();
@@ -441,7 +471,7 @@ pub(super) fn exec_rg_op(
                 let path = extract_rg_arbitrary_text(&data["path"]);
                 let line_no = data["line_number"].as_u64().unwrap_or(0);
                 let line_raw = extract_rg_arbitrary_text(&data["lines"]);
-                let line_txt = line_raw.trim_end_matches(['\r', '\n']);
+                let line_txt = clip_rg_line(line_raw.trim_end_matches(['\r', '\n']));
                 let formatted_ctx = format!("{path}-{line_no}-{line_txt}");
                 if let Some(last) = matches.last_mut() {
                     if pending_ctx.is_empty() {
@@ -456,7 +486,7 @@ pub(super) fn exec_rg_op(
                 let path = extract_rg_arbitrary_text(&data["path"]);
                 let line_no = data["line_number"].as_u64().unwrap_or(0);
                 let line_raw = extract_rg_arbitrary_text(&data["lines"]);
-                let line_txt = line_raw.trim_end_matches(['\r', '\n']);
+                let line_txt = clip_rg_line(line_raw.trim_end_matches(['\r', '\n']));
                 let mut block = String::new();
                 for ctx_line in pending_ctx.drain(..) {
                     block.push_str(&ctx_line);
@@ -482,18 +512,31 @@ pub(super) fn exec_rg_op(
             next_offset: None,
         };
     }
-    let end = req.offset.saturating_add(eff_max).min(total_matches);
-    let slice = &matches[req.offset..end];
-    let formatted_matches = slice
-        .iter()
-        .map(|m| m.formatted.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
-    let next_offset = (end < total_matches).then_some(end);
+    let max_end = req.offset.saturating_add(eff_max).min(total_matches);
+    let rg_byte_budget = MAX_READ_TOTAL_PAYLOAD_BYTES.saturating_sub(READ_WRAPPER_RESERVE_BYTES);
+    let mut formatted_matches = String::new();
+    let mut actual_end = req.offset;
+    for m in &matches[req.offset..max_end] {
+        let sep = if formatted_matches.is_empty() { "" } else { "\n" };
+        if formatted_matches.len() + sep.len() + m.formatted.len() <= rg_byte_budget {
+            formatted_matches.push_str(sep);
+            formatted_matches.push_str(&m.formatted);
+            actual_end += 1;
+        } else if formatted_matches.is_empty() {
+            let clipped = truncate_utf8_prefix(&m.formatted, rg_byte_budget.saturating_sub(64));
+            formatted_matches.push_str(clipped);
+            formatted_matches.push_str("\n...[rg match context truncated at 32 KiB]");
+            actual_end += 1;
+            break;
+        } else {
+            break;
+        }
+    }
+    let next_offset = (actual_end < total_matches).then_some(actual_end);
 
     GuestOpReply::RgDone {
         formatted_matches,
-        match_count: slice.len(),
+        match_count: actual_end.saturating_sub(req.offset),
         next_offset,
     }
 }

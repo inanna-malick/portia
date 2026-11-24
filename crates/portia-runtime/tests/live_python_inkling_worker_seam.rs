@@ -432,11 +432,13 @@ fn build_synthetic_option_c_turns(
 
     let t0 = ExoIsaTurnOutput {
         channel: ExoChannel::Rg,
+        pre_plan_channel: None,
         orient_thinking_md: "search x".to_string(),
         plan_section_md: None,
         raw_payload: r#"{"pat":"x","path":"."}"#.to_string(),
         injected_hud: None,
         thinking_truncated: false,
+        payload_truncated: false,
         spans: vec![
             PenSpanRecord {
                 step_index: 0,
@@ -503,11 +505,13 @@ fn build_synthetic_option_c_turns(
 
     let t1 = ExoIsaTurnOutput {
         channel: ExoChannel::Respond,
+        pre_plan_channel: None,
         orient_thinking_md: "done".to_string(),
         plan_section_md: None,
         raw_payload: r#"{"summary":"ok"}"#.to_string(),
         injected_hud: None,
         thinking_truncated: false,
+        payload_truncated: false,
         spans: vec![
             PenSpanRecord {
                 step_index: 0,

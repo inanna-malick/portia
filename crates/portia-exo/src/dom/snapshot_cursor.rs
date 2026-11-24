@@ -4,9 +4,11 @@
 use super::{ContextNode, ContextTree};
 use crate::error::HarnessInternalError;
 use portia_core::exo::{
-    Collar4SpliceWireSpec, ExoSpliceRegime, ReplaySuffixSpan, SnapshotId, INKLING_COLLAR_TOKENS,
+    Collar4SpliceWireSpec, ExoRoleEnvelope, ExoSpliceRegime, ReplaySuffixSpan, SnapshotId,
+    INKLING_COLLAR_TOKENS, TOK_END_MESSAGE,
 };
 use portia_core::hylo::{CollapsibleExt, RoseFrame};
+use portia_core::relay::PenSpanRecord;
 use portia_core::{CartridgeBank, PenOwner};
 use serde::{Deserialize, Serialize};
 
@@ -76,6 +78,70 @@ pub(crate) fn coalesce_replay_spans(spans: &[ReplaySuffixSpan]) -> Vec<ReplaySuf
     out
 }
 
+/// Convert Option C [`PenSpanRecord`]s into coalesced worker [`ReplaySuffixSpan`]s, preserving
+/// per-phase `ExoRole` / `ExoPlan` / `OrientTrunk` / `ExoPayload` / `Base` banks and detaching
+/// closing `TOK_END_MESSAGE` (`200_010`) onto `consumer_bank`.
+#[must_use]
+pub fn pen_spans_to_replay_spans(spans: &[PenSpanRecord]) -> Vec<ReplaySuffixSpan> {
+    let mut raw = Vec::with_capacity(spans.len() + 2);
+    for span in spans {
+        if span.token_ids.is_empty() {
+            continue;
+        }
+        match span.pen {
+            PenOwner::HarnessPen | PenOwner::RouterPen => {
+                raw.push(ReplaySuffixSpan {
+                    bank: span.consumer_bank,
+                    pen: span.pen,
+                    token_ids: span.token_ids.clone(),
+                });
+            }
+            PenOwner::PayloadPen => {
+                let prod = span.producer_bank.unwrap_or(span.consumer_bank);
+                if span.token_ids.last() == Some(&TOK_END_MESSAGE) && prod != span.consumer_bank {
+                    let body_len = span.token_ids.len() - 1;
+                    if body_len > 0 {
+                        raw.push(ReplaySuffixSpan {
+                            bank: prod,
+                            pen: PenOwner::PayloadPen,
+                            token_ids: span.token_ids[..body_len].to_vec(),
+                        });
+                    }
+                    raw.push(ReplaySuffixSpan {
+                        bank: span.consumer_bank,
+                        pen: PenOwner::HarnessPen,
+                        token_ids: vec![TOK_END_MESSAGE],
+                    });
+                } else {
+                    raw.push(ReplaySuffixSpan {
+                        bank: prod,
+                        pen: PenOwner::PayloadPen,
+                        token_ids: span.token_ids.clone(),
+                    });
+                }
+            }
+        }
+    }
+    coalesce_replay_spans(&raw)
+}
+
+#[must_use]
+pub(crate) fn is_preserved_ipc_node(node: &ContextNode) -> bool {
+    match node {
+        ContextNode::FoldedSection { tokens, .. } => matches!(
+            tokens.as_slice().first().copied(),
+            Some(tid)
+                if tid == ExoRoleEnvelope::Parent.token_id()
+                    || tid == ExoRoleEnvelope::Child.token_id()
+        ),
+        ContextNode::RootSession
+        | ContextNode::Byte0System { .. }
+        | ContextNode::UserGoal { .. }
+        | ContextNode::TurnRecord(_)
+        | ContextNode::PinnedFileExcerpt { .. } => false,
+    }
+}
+
 /// Collapse `tree` via `collapse_frames` into atomic token segments and boundary snapshot markers.
 #[must_use]
 pub(crate) fn linearize_dom_tree(tree: &ContextTree) -> LinearizedDom {
@@ -101,7 +167,13 @@ pub(crate) fn linearize_dom_tree(tree: &ContextTree) -> LinearizedDom {
                 if let Some(pre) = rec.pre_turn_snapshot {
                     cur.checkpoints.push((cur.segments.len(), pre));
                 }
-                cur.push_segment(rec.action_bank, rec.action_pen, rec.action_tokens.as_slice());
+                if rec.action_spans.is_empty() {
+                    cur.push_segment(rec.action_bank, rec.action_pen, rec.action_tokens.as_slice());
+                } else {
+                    for sp in &rec.action_spans {
+                        cur.push_segment(sp.bank, sp.pen, &sp.token_ids);
+                    }
+                }
                 cur.push_segment(
                     rec.obs_bank,
                     rec.obs_bank.default_pen_owner(),
@@ -195,6 +267,7 @@ fn node_same_wire_span(a: &ContextNode, b: &ContextNode) -> bool {
                 && ra.action_bank == rb.action_bank
                 && ra.action_pen == rb.action_pen
                 && ra.action_tokens == rb.action_tokens
+                && ra.action_spans == rb.action_spans
                 && ra.obs_bank == rb.obs_bank
                 && ra.obs_tokens == rb.obs_tokens
         }
@@ -307,7 +380,11 @@ pub fn compute_collar4_splice_plan(
         .iter()
         .rev()
         .zip(after_rem.iter().rev())
-        .take_while(|(a, b)| matches!(b, ContextNode::TurnRecord(_)) && node_same_wire_span(a, b))
+        .take_while(|(a, b)| {
+            (matches!(b, ContextNode::TurnRecord(_) | ContextNode::UserGoal { .. })
+                || is_preserved_ipc_node(b))
+                && node_same_wire_span(a, b)
+        })
         .count();
     let raw_kept_tail_tokens: usize = after_rem[after_rem.len() - kept_tail_node_count..]
         .iter()
@@ -531,6 +608,35 @@ pub(crate) fn pending_snapshot_replay_plan(
         prefix_unchanged_tokens,
         suffix_spans,
     })
+}
+
+/// Clear all inherited `SnapshotId` handles across `tree` (used when `CachedClone` forks a
+/// parent's `ContextTree` onto a new child `KvSlotId` whose snapshot map starts independent of
+/// parent-only post-role/post-fold snapshots).
+pub(crate) fn clear_all_tree_snapshots(tree: &mut ContextTree) {
+    match &mut tree.label {
+        ContextNode::TurnRecord(rec) => {
+            rec.pre_turn_snapshot = None;
+            rec.post_turn_snapshot = None;
+        }
+        ContextNode::UserGoal {
+            post_goal_snapshot, ..
+        } => {
+            *post_goal_snapshot = None;
+        }
+        ContextNode::FoldedSection {
+            post_node_snapshot, ..
+        }
+        | ContextNode::PinnedFileExcerpt {
+            post_node_snapshot, ..
+        } => {
+            *post_node_snapshot = None;
+        }
+        ContextNode::RootSession | ContextNode::Byte0System { .. } => {}
+    }
+    for child in &mut tree.children {
+        clear_all_tree_snapshots(child);
+    }
 }
 
 /// Stamp `post_replay_snapshot` onto the trailing node of `tree` once consumed so

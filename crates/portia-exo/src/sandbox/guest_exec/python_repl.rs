@@ -25,8 +25,8 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// Cap per-stream output inside the REPL driver (`3 MiB` stdout + `3 MiB` stderr < `8 MiB` wire cap).
-const MAX_REPL_STREAM_BYTES: usize = 3 * 1024 * 1024;
+/// Cap per-stream output inside the REPL driver (`15 KiB` stdout + `15 KiB` stderr <= `32 KiB` observation cap).
+const MAX_REPL_STREAM_BYTES: usize = 15 * 1024;
 const DEFAULT_PYTHON_TIMEOUT_MS: u64 = 120_000;
 
 const EMBEDDED_PYTHON_REPL_DRIVER: &str = r#"

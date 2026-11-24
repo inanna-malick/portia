@@ -1090,15 +1090,110 @@ async fn multi_actor_jj_workspaces_auto_rebase_octo_merge_conflicts_and_rewind_r
         .rewind_to_op(&conflict_merge.pre_merge_op_id)
         .await
         .expect("rewind pre-conflict op");
+
+    // 7. Mutating `verify_cmd` inside `Commit` (`digest_before != digest_after_verify`) MUST fail closed
+    //    with `CommitVerificationFailed` and roll back the side-effect via `jj op restore`!
+    let before_lib = std::fs::read_to_string(repo.join("src/lib.rs")).expect("read lib before");
+    let mutating_commit = exec_commit(
+        &mut sandbox,
+        TurnId(90),
+        &CommitRequest {
+            message: "mutating verify_cmd must not seal".to_string(),
+            verify_cmd: NonEmptyVec::from_head_tail(
+                "sh".to_string(),
+                [
+                    "-c".to_string(),
+                    "echo '//verify-side-effect' >> src/lib.rs".to_string(),
+                ],
+            ),
+        },
+    )
+    .await
+    .expect("mutating commit io");
+    assert!(
+        matches!(
+            mutating_commit,
+            Err(ModelVisibleToolError::CommitVerificationFailed { .. })
+        ),
+        "mutating verify_cmd must fail closed: {mutating_commit:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("src/lib.rs")).expect("read lib after"),
+        before_lib,
+        "mutating verify_cmd side-effect must be rolled back"
+    );
+
+    // 8. `> 1 MiB` (`2 MiB`) binary artifact created in `Bash` survives `jj` auto-snapshot (`64MiB` cap),
+    //    and `.exo_spill/` never spoofs `tracked_tree_mutated`!
+    let spill_and_bin = exec_bash(
+        &mut sandbox,
+        &BashRequest {
+            cmd: "mkdir -p .exo_spill && echo spill > .exo_spill/cmd_t9.log && python3 -c \"open('.pytest_cache_bin_check', 'wb').write(b'\\\\x7fELF' + b'\\\\x00' * (2 * 1024 * 1024)); import os; os.remove('.pytest_cache_bin_check')\""
+                .to_string(),
+            timeout_ms: Some(15_000),
+        },
+    )
+    .await
+    .expect("spill_and_bin io")
+    .expect("spill_and_bin ok");
+    assert!(matches!(
+        spill_and_bin,
+        ExoToolOutcome::Ok {
+            tracked_tree_mutated: false,
+            ..
+        }
+    ));
+
+    // Also verify a tracked `2 MiB` file created in `Bash` snapshots cleanly under `64MiB` limit, then rewind!
+    let pre_2mb_op = sandbox.tracked_tree_digest().await.expect("op").jj_op_id;
+    let create_2mb = exec_bash(
+        &mut sandbox,
+        &BashRequest {
+            cmd: "python3 -c \"open('big_tool.bin', 'wb').write(b'A' * (2 * 1024 * 1024))\""
+                .to_string(),
+            timeout_ms: Some(15_000),
+        },
+    )
+    .await
+    .expect("2 MiB jj snapshot must succeed under 64MiB limit")
+    .expect("2 MiB bash ok");
+    assert!(matches!(
+        create_2mb,
+        ExoToolOutcome::Ok {
+            tracked_tree_mutated: true,
+            ..
+        }
+    ));
+    sandbox
+        .rewind_to_op(&pre_2mb_op)
+        .await
+        .expect("rewind 2 MiB file");
+
+    let original_base = sandbox.base_git_rev().to_string();
     let final_head = sandbox
         .finalize_to_git_head()
         .await
         .expect("finalize_to_git_head");
-    assert_ne!(final_head, sandbox.base_git_rev());
+    assert_ne!(final_head, original_base);
     let git_head = Command::new("git")
         .args(["rev-parse", "HEAD"])
         .current_dir(&repo)
         .output()
         .expect("git rev-parse HEAD");
     assert_eq!(String::from_utf8_lossy(&git_head.stdout).trim(), final_head);
+
+    // 9. `init_or_attach_with_base` preserves explicit `original_base` even after `HEAD` advanced!
+    let reattached = JjSandbox::init_or_attach_with_base(
+        InProcessGuestPort::new(&repo),
+        WorkspaceLease::default(),
+        Some(&original_base),
+    )
+    .await
+    .expect("init_or_attach_with_base");
+    assert_eq!(reattached.base_git_rev(), original_base);
+    let reattached_patch = reattached
+        .extract_git_patch_against_base()
+        .await
+        .expect("patch vs original base");
+    assert!(!reattached_patch.trim().is_empty());
 }

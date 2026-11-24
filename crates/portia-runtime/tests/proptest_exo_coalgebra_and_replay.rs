@@ -562,11 +562,13 @@ impl MockInklingWorker {
 
         self.queued_turns.push_back(ExoIsaTurnOutput {
             channel: ch,
+            pre_plan_channel: None,
             orient_thinking_md: format!("plan {name}"),
             plan_section_md,
             raw_payload,
             injected_hud: None,
             thinking_truncated: false,
+            payload_truncated: false,
             spans,
             seq_len_after: 64,
             captured_sites,
@@ -641,11 +643,13 @@ impl MockInklingWorker {
         ];
         self.queued_turns.push_back(ExoIsaTurnOutput {
             channel: ch,
+            pre_plan_channel: None,
             orient_thinking_md: "probe via python".to_string(),
             plan_section_md: None,
             raw_payload: source.to_string(),
             injected_hud: None,
             thinking_truncated: false,
+            payload_truncated: false,
             spans,
             seq_len_after: 80,
             captured_sites: BTreeMap::new(),

@@ -7,10 +7,13 @@ mod read_rg;
 mod run_cmd;
 
 pub use self::edit::EDIT_CONTEXT_RADIUS_LINES;
+pub use self::read_rg::{
+    MAX_OBSERVATION_BYTES, MAX_READ_TOTAL_PAYLOAD_BYTES, MAX_SINGLE_READ_LINE_BYTES,
+};
 
 use self::edit::exec_edit_op;
 use self::python_repl::PythonReplSessionManager;
-use self::read_rg::{exec_read_op, exec_rg_op};
+use self::read_rg::{exec_read_op, exec_rg_op, truncate_utf8_prefix};
 use self::run_cmd::{
     exec_bash_command_op, exec_capture_dir_modes, exec_restore_dir_modes, exec_run_command_op,
     ActiveRunRegistry,
@@ -250,16 +253,116 @@ pub(super) fn format_numbered_slice<S: AsRef<str>>(lines: &[S], lo: usize, hi: u
     }
     let clamped_hi = hi.min(lines.len());
     let slice = &lines[(lo - 1)..clamped_hi];
-    let approx_cap: usize = slice.iter().map(|l| l.as_ref().len() + 8).sum();
+    let approx_cap: usize = slice.iter().map(|l| l.as_ref().len().min(MAX_SINGLE_READ_LINE_BYTES) + 8).sum();
     let mut out = String::with_capacity(approx_cap);
     for (offset, line) in slice.iter().enumerate() {
         if offset > 0 {
             out.push('\n');
         }
         let line_no = lo + offset;
-        let _ = write!(out, "{line_no:>6}\t{}", line.as_ref());
+        let raw = line.as_ref();
+        if raw.len() <= MAX_SINGLE_READ_LINE_BYTES {
+            let _ = write!(out, "{line_no:>6}\t{raw}");
+        } else {
+            let clipped = truncate_utf8_prefix(raw, MAX_SINGLE_READ_LINE_BYTES);
+            let _ = write!(
+                out,
+                "{line_no:>6}\t{clipped}...[line truncated at {} of {} bytes]",
+                clipped.len(),
+                raw.len()
+            );
+        }
     }
     out
+}
+
+/// Unified doorway budgeter enforcing `<= 32 KiB` per observation and `<= 4 KiB` per line across
+/// all tool and mailbox producers (`RC-1` / `RC-2`).
+pub struct ObservationBudgeter;
+
+impl ObservationBudgeter {
+    #[must_use]
+    pub fn truncate_utf8_suffix(s: &str, max_bytes: usize) -> &str {
+        if s.len() <= max_bytes {
+            return s;
+        }
+        let mut start = s.len() - max_bytes;
+        while start < s.len() && !s.is_char_boundary(start) {
+            start += 1;
+        }
+        &s[start..]
+    }
+
+    #[must_use]
+    pub fn budget_inline_text(raw: &str, max_bytes: usize, max_line_bytes: usize) -> String {
+        let eff_max = max_bytes.max(128);
+        let eff_line = max_line_bytes.max(64);
+        let needs_line_clip = raw.lines().any(|l| l.len() > eff_line);
+        let line_bounded = if needs_line_clip {
+            let mut buf = String::with_capacity(raw.len().min(eff_max));
+            for (idx, line) in raw.split('\n').enumerate() {
+                if idx > 0 {
+                    buf.push('\n');
+                }
+                if line.len() <= eff_line {
+                    buf.push_str(line);
+                } else {
+                    let clipped = truncate_utf8_prefix(line, eff_line);
+                    buf.push_str(clipped);
+                    buf.push_str(&format!(
+                        "...[line truncated at {} of {} bytes]",
+                        clipped.len(),
+                        line.len()
+                    ));
+                }
+            }
+            std::borrow::Cow::Owned(buf)
+        } else {
+            std::borrow::Cow::Borrowed(raw)
+        };
+
+        if line_bounded.len() <= eff_max {
+            return line_bounded.into_owned();
+        }
+
+        let marker_reserve = 96usize;
+        let body_budget = eff_max.saturating_sub(marker_reserve).max(64);
+        let half = body_budget / 2;
+        let head = truncate_utf8_prefix(&line_bounded, half);
+        let tail = Self::truncate_utf8_suffix(&line_bounded, body_budget.saturating_sub(head.len()));
+        let omitted = line_bounded
+            .len()
+            .saturating_sub(head.len().saturating_add(tail.len()));
+        let joined = format!("{head}\n...[truncated {omitted} bytes]...\n{tail}");
+        if joined.len() <= eff_max {
+            joined
+        } else {
+            truncate_utf8_prefix(&joined, eff_max).to_string()
+        }
+    }
+
+    #[must_use]
+    pub fn budget_with_preserved_footer(
+        body: &str,
+        footer: &str,
+        max_bytes: usize,
+        max_line_bytes: usize,
+    ) -> String {
+        if footer.is_empty() {
+            return Self::budget_inline_text(body, max_bytes, max_line_bytes);
+        }
+        let eff_max = max_bytes.max(256);
+        let safe_footer = truncate_utf8_prefix(footer, eff_max / 2);
+        let body_budget = eff_max.saturating_sub(safe_footer.len() + 1).max(128);
+        let budgeted_body = Self::budget_inline_text(body, body_budget, max_line_bytes);
+        if budgeted_body.is_empty() {
+            safe_footer.to_string()
+        } else if safe_footer.starts_with('\n') {
+            format!("{budgeted_body}{safe_footer}")
+        } else {
+            format!("{budgeted_body}\n{safe_footer}")
+        }
+    }
 }
 
 fn execute_guest_op_internal(
@@ -289,6 +392,7 @@ fn execute_guest_op_internal(
                 }
             }
         }
+        GuestOp::EchoFrame { payload } => GuestOpReply::EchoFrame { payload },
         GuestOp::Scoped { cwd, op: inner_op } => match canonical_workspace_root(workspace_root) {
             Ok(ws_canon) => {
                 let trimmed = cwd.trim();
@@ -541,7 +645,8 @@ pub fn run_guest_stdio_main() -> ExitCode {
                 let _ = send_reply(&writer, envelope.seq, GuestOpReply::ShuttingDown);
                 break;
             }
-            other_op @ (GuestOp::Scoped { .. }
+            other_op @ (GuestOp::EchoFrame { .. }
+            | GuestOp::Scoped { .. }
             | GuestOp::Read(_)
             | GuestOp::Rg(_)
             | GuestOp::Edit(_)

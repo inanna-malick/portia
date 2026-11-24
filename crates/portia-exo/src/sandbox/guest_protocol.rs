@@ -17,10 +17,10 @@ pub const GUEST_PROTOCOL_VERSION: u32 = 1;
 /// Maximum serialized byte length of a `4`-byte BE length-prefixed guest frame (`8 MiB`).
 pub const MAX_GUEST_FRAME_BYTES: usize = 8 * 1024 * 1024;
 
-/// Default inline line threshold for `bash` before spilling to `/tmp/exo_cmd_t{N}.log` (`Spec 01 §1`).
+/// Default inline line threshold for `bash` before spilling to `.exo_spill/cmd_t{N}.log` (`Spec 01 §1`).
 pub const DEFAULT_BASH_MAX_INLINE_LINES: usize = 500;
 
-/// Default header and tail line count returned when `bash` spills to `/tmp/exo_cmd_t{N}.log` (`Spec 01 §1`).
+/// Default header and tail line count returned when `bash` spills to `.exo_spill/cmd_t{N}.log` (`Spec 01 §1`).
 pub const DEFAULT_BASH_PREVIEW_EDGE_LINES: usize = 40;
 
 fn default_dot_cwd() -> String {
@@ -136,6 +136,9 @@ pub enum GuestOp {
     Handshake {
         expected_version: u32,
     },
+    EchoFrame {
+        payload: Vec<u8>,
+    },
     Read(ReadRequest),
     Rg(RgRequest),
     Edit(EditRequest),
@@ -173,6 +176,9 @@ pub enum GuestOpReply {
     Handshaken {
         protocol_version: u32,
         pid: u32,
+    },
+    EchoFrame {
+        payload: Vec<u8>,
     },
     ReadDone {
         excerpts: Vec<FileSpanExcerpt>,

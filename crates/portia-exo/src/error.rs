@@ -34,6 +34,8 @@ pub enum RelPathError {
 pub enum ModelVisibleToolError {
     #[error("invalid tool invocation JSON: {detail}")]
     InvalidToolJson { detail: String },
+    #[error("{channel} payload truncated (exhausted max_payload_tokens={max_tokens}) before closing; split large edits or scripts into smaller incremental steps")]
+    PayloadTruncated { channel: String, max_tokens: usize },
     #[error("unknown or sealed tool {tool:?}: {detail}")]
     IllegalToolCall { tool: String, detail: String },
     #[error("{tool} rejected: {detail}")]

@@ -14,7 +14,9 @@ pub use combinators::{
 };
 pub use guest_client::{ContainerGuestClient, PendingRequestCancelGuard};
 pub use guest_exec::{
-    execute_guest_op, run_guest_stdio_main, InProcessGuestPort, EDIT_CONTEXT_RADIUS_LINES,
+    execute_guest_op, run_guest_stdio_main, InProcessGuestPort, ObservationBudgeter,
+    EDIT_CONTEXT_RADIUS_LINES, MAX_OBSERVATION_BYTES, MAX_READ_TOTAL_PAYLOAD_BYTES,
+    MAX_SINGLE_READ_LINE_BYTES,
 };
 pub use guest_protocol::{
     ExecOutput, GuestBashRequest, GuestEnvelope, GuestExecPort, GuestOp, GuestOpReply,
@@ -31,10 +33,12 @@ pub use jj_dag::{
 
 /// Scratch/cache patterns seeded into `.git/info/exclude` so `JjSandbox::tracked_tree_digest`
 /// measures strictly tracked/source modifications.
-pub const TRACKED_GIT_EXCLUDE_PATTERNS: [&str; 13] = [
+pub const TRACKED_GIT_EXCLUDE_PATTERNS: [&str; 19] = [
     "/.jj/",
     ".exo_*",
+    ".exo_spill/",
     ".coverage*",
+    "coverage.out",
     ".pytest_cache/",
     "__pycache__/",
     ".mypy_cache/",
@@ -44,5 +48,9 @@ pub const TRACKED_GIT_EXCLUDE_PATTERNS: [&str; 13] = [
     ".tox/",
     ".nox/",
     "htmlcov/",
+    "node_modules/",
+    "dist/",
+    "build/",
+    "*.test",
     "*.pyc",
 ];
