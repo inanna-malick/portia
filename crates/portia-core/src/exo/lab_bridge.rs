@@ -88,7 +88,7 @@ pub struct NamedTokenSpan {
 }
 
 /// Single prompt/trajectory harvest item inside [`CaptureSpecManifest`] (`Ticket 1: CaptureSpec`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct CaptureSpecItem {
     pub item_id: String,
     #[serde(default)]
@@ -107,6 +107,22 @@ pub struct CaptureSpecItem {
     pub rollout_max_tokens: Option<usize>,
     #[serde(default)]
     pub effort: TmlReasoningEffort,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_item_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_stance: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_seq: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mutated: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub h0_pass: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub obs_preview: Option<String>,
 }
 
 /// Ticket-1 declarative `0`-hook anchor capture manifest (`CaptureSpec`, `D2`).
@@ -152,7 +168,7 @@ pub struct PatchEvalArmSpec {
 }
 
 /// Single rollout prompt evaluated under [`PatchEvalTargetSpec::Prompts`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PatchEvalPromptItem {
     pub item_id: String,
     #[serde(default)]
@@ -160,6 +176,16 @@ pub struct PatchEvalPromptItem {
     pub prompt_wire: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_new_tokens: Option<usize>,
+    #[serde(default)]
+    pub effort: TmlReasoningEffort,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_substring: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expected_any_substrings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forbidden_substring: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub named_token_spans: Vec<NamedTokenSpan>,
 }
 
 /// Workload target specification shared across all arms of [`PatchEvalSpecManifest`].
@@ -196,6 +222,8 @@ pub struct PatchEvalSpecManifest {
     pub out_dir: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub anchor_kinds: Vec<ExoAnchorKind>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub site_steps: Vec<VisitStepIndex>,
 }
 
 /// Per-habitat entropy-weighted chain-rule KL and CoT truncation metrics in [`HippocraticPreflightReport`].

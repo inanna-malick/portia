@@ -484,6 +484,7 @@ fn inkling_cli_skeleton_extract_simulate_and_python_lab_bridge_roundtrip() {
             anchor_token_offsets: Vec::new(),
             rollout_max_tokens: Some(4),
             effort: TmlReasoningEffort::HIGH,
+            ..CaptureSpecItem::default()
         }],
         anchor_kinds: Vec::new(),
         out_dir: cap_bundle_dir.clone(),
@@ -533,11 +534,13 @@ fn inkling_cli_skeleton_extract_simulate_and_python_lab_bridge_roundtrip() {
                 habitat: "Python".into(),
                 prompt_wire: "Write merge_sorted_intervals.".into(),
                 max_new_tokens: Some(4),
+                ..PatchEvalPromptItem::default()
             }],
         },
         seed: 23,
         out_dir: Some(eval_bundle_dir.clone()),
         anchor_kinds: vec![ExoAnchorKind::TurnOpenThink],
+        site_steps: Vec::new(),
     };
     let eval_spec_path = tmp.path().join("eval_manifest.json");
     std::fs::write(
