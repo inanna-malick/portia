@@ -206,7 +206,13 @@ pub(crate) fn validate(
                     };
                     validate_append(name, info, path, 1, added, values)?
                 }
-                _ => unreachable!("outer match restricts to 2D variants"),
+                TensorEdit::ReplaceMatrix2D { .. }
+                | TensorEdit::ReplaceVec1D { .. }
+                | TensorEdit::ReplaceExperts3D { .. }
+                | TensorEdit::AppendVec1D { .. }
+                | TensorEdit::AppendExperts3D { .. } => {
+                    unreachable!("outer match restricts to float 2D variants")
+                }
             };
             let length = new_rows
                 .checked_mul(new_cols)
@@ -217,6 +223,165 @@ pub(crate) fn validate(
                 dtype: info.dtype,
                 shape: vec![new_rows, new_cols],
                 data_offsets: (0, length),
+            })
+        }
+        TensorEdit::ReplaceMatrix2D {
+            rows: expected_rows,
+            cols: expected_cols,
+            data_bytes,
+        } => {
+            let [rows, cols] = info.shape.as_slice() else {
+                return Err(SurgeonError::NotMatrix2D {
+                    name: name.to_owned(),
+                    actual: info.shape.clone(),
+                });
+            };
+            let (rows, cols) = (*rows, *cols);
+            if (rows, cols) != (*expected_rows, *expected_cols) {
+                return Err(SurgeonError::DimensionMismatch {
+                    name: name.to_owned(),
+                    expected: (*expected_rows, *expected_cols),
+                    actual: (rows, cols),
+                });
+            }
+            if !matches!(
+                info.dtype,
+                Dtype::BF16 | Dtype::F16 | Dtype::F32 | Dtype::F8_E4M3 | Dtype::U8
+            ) {
+                return Err(SurgeonError::UnsupportedDtype {
+                    name: name.into(),
+                    dtype: info.dtype,
+                });
+            }
+            let elem_size = info.dtype.bitsize() / 8;
+            let total_elems = rows.checked_mul(cols).ok_or_else(overflow)?;
+            let expected_bytes = total_elems.checked_mul(elem_size).ok_or_else(overflow)?;
+            if data_bytes.len() != expected_bytes {
+                return Err(SurgeonError::BufferLengthMismatch {
+                    name: name.to_owned(),
+                    expected: expected_bytes,
+                    actual: data_bytes.len(),
+                });
+            }
+            match info.dtype {
+                Dtype::BF16 | Dtype::F16 | Dtype::F32 => {
+                    for (elem_idx, chunk) in data_bytes.chunks_exact(elem_size).enumerate() {
+                        if !decode(info.dtype, chunk).is_finite() {
+                            let (r, c) = flat_index_to_row_col(&[rows, cols], elem_idx);
+                            return Err(nonfinite(name, r, c));
+                        }
+                    }
+                }
+                Dtype::F8_E4M3 => {
+                    for (elem_idx, &b) in data_bytes.iter().enumerate() {
+                        if is_f8_e4m3_nan(b) {
+                            let (r, c) = flat_index_to_row_col(&[rows, cols], elem_idx);
+                            return Err(nonfinite(name, r, c));
+                        }
+                    }
+                }
+                Dtype::U8 => {}
+                _ => unreachable!("validated 2D raw dtype"),
+            }
+            Ok(TensorInfo {
+                dtype: info.dtype,
+                shape: vec![rows, cols],
+                data_offsets: (0, expected_bytes),
+            })
+        }
+        TensorEdit::ReplaceVec1D { values_by_index } => {
+            let [len] = info.shape.as_slice() else {
+                return Err(SurgeonError::UnexpectedRank {
+                    name: name.to_owned(),
+                    expected_rank: 1,
+                    actual: info.shape.clone(),
+                });
+            };
+            let len = *len;
+            require_float_dtype(name, info.dtype)?;
+            for (&idx, &val) in values_by_index {
+                if idx >= len {
+                    return Err(SurgeonError::RowIndexOutOfBounds {
+                        name: name.to_owned(),
+                        row_index: idx,
+                        num_rows: len,
+                    });
+                }
+                encoded_finite(name, info.dtype, val, idx, 0)?;
+            }
+            let length = len
+                .checked_mul(info.dtype.bitsize())
+                .map(|bits| bits / 8)
+                .ok_or_else(overflow)?;
+            Ok(TensorInfo {
+                dtype: info.dtype,
+                shape: vec![len],
+                data_offsets: (0, length),
+            })
+        }
+        TensorEdit::ReplaceExperts3D { slices_by_index } => {
+            let [experts, d1, d2] = info.shape.as_slice() else {
+                return Err(SurgeonError::UnexpectedRank {
+                    name: name.to_owned(),
+                    expected_rank: 3,
+                    actual: info.shape.clone(),
+                });
+            };
+            let (experts, d1, d2) = (*experts, *d1, *d2);
+            if !matches!(
+                info.dtype,
+                Dtype::BF16 | Dtype::F16 | Dtype::F32 | Dtype::F8_E4M3 | Dtype::U8
+            ) {
+                return Err(SurgeonError::UnsupportedDtype {
+                    name: name.into(),
+                    dtype: info.dtype,
+                });
+            }
+            let elem_size = info.dtype.bitsize() / 8;
+            let slice_elems = d1.checked_mul(d2).ok_or_else(overflow)?;
+            let slice_bytes = slice_elems.checked_mul(elem_size).ok_or_else(overflow)?;
+            let total_bytes = experts.checked_mul(slice_bytes).ok_or_else(overflow)?;
+            for (&expert_idx, bytes) in slices_by_index {
+                if expert_idx >= experts {
+                    return Err(SurgeonError::RowIndexOutOfBounds {
+                        name: name.to_owned(),
+                        row_index: expert_idx,
+                        num_rows: experts,
+                    });
+                }
+                if bytes.len() != slice_bytes {
+                    return Err(SurgeonError::BufferLengthMismatch {
+                        name: name.to_owned(),
+                        expected: slice_bytes,
+                        actual: bytes.len(),
+                    });
+                }
+                let row_offset = expert_idx.checked_mul(d1).ok_or_else(overflow)?;
+                match info.dtype {
+                    Dtype::BF16 | Dtype::F16 | Dtype::F32 => {
+                        for (elem_idx, chunk) in bytes.chunks_exact(elem_size).enumerate() {
+                            if !decode(info.dtype, chunk).is_finite() {
+                                let (rel_r, c) = flat_index_to_row_col(&[1, d1, d2], elem_idx);
+                                return Err(nonfinite(name, row_offset + rel_r, c));
+                            }
+                        }
+                    }
+                    Dtype::F8_E4M3 => {
+                        for (elem_idx, &b) in bytes.iter().enumerate() {
+                            if is_f8_e4m3_nan(b) {
+                                let (rel_r, c) = flat_index_to_row_col(&[1, d1, d2], elem_idx);
+                                return Err(nonfinite(name, row_offset + rel_r, c));
+                            }
+                        }
+                    }
+                    Dtype::U8 => {}
+                    _ => unreachable!("validated 3D dtype"),
+                }
+            }
+            Ok(TensorInfo {
+                dtype: info.dtype,
+                shape: vec![experts, d1, d2],
+                data_offsets: (0, total_bytes),
             })
         }
         TensorEdit::AppendVec1D { fill } => {
@@ -465,6 +630,60 @@ pub(crate) fn write(
                 reader.copy_range(
                     start + (cursor_row * row_bytes) as u64,
                     (rows - cursor_row) * row_bytes,
+                    writer,
+                )?;
+            }
+        }
+        TensorEdit::ReplaceMatrix2D { data_bytes, .. } => {
+            output(writer, data_bytes, path)?;
+        }
+        TensorEdit::ReplaceVec1D { values_by_index } => {
+            let len = info.shape[0];
+            if len == 0 {
+                return Ok(());
+            }
+            let mut cursor_idx = 0usize;
+            for (&idx, &val) in values_by_index {
+                if idx > cursor_idx {
+                    reader.copy_range(
+                        start + (cursor_idx * size) as u64,
+                        (idx - cursor_idx) * size,
+                        writer,
+                    )?;
+                }
+                values(info.dtype, &[val], buffer, writer, path)?;
+                cursor_idx = idx + 1;
+            }
+            if cursor_idx < len {
+                reader.copy_range(
+                    start + (cursor_idx * size) as u64,
+                    (len - cursor_idx) * size,
+                    writer,
+                )?;
+            }
+        }
+        TensorEdit::ReplaceExperts3D { slices_by_index } => {
+            let (experts, d1, d2) = (info.shape[0], info.shape[1], info.shape[2]);
+            let slice_bytes = d1 * d2 * size;
+            if experts == 0 || slice_bytes == 0 {
+                return Ok(());
+            }
+            let mut cursor_e = 0usize;
+            for (&expert_idx, bytes) in slices_by_index {
+                if expert_idx > cursor_e {
+                    reader.copy_range(
+                        start + (cursor_e * slice_bytes) as u64,
+                        (expert_idx - cursor_e) * slice_bytes,
+                        writer,
+                    )?;
+                }
+                output(writer, bytes, path)?;
+                cursor_e = expert_idx + 1;
+            }
+            if cursor_e < experts {
+                reader.copy_range(
+                    start + (cursor_e * slice_bytes) as u64,
+                    (experts - cursor_e) * slice_bytes,
                     writer,
                 )?;
             }

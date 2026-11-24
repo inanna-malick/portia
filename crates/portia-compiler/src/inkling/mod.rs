@@ -1,40 +1,62 @@
 //! Pure-Rust (`faer` `fp64`) weight-space compiler suite for `thinkingmachines/Inkling-2-Mini` (`Inkling2Loop`).
 //!
-//! Modules (`<= 8` files):
-//! - [`jacobian`]: `BlockAttnRes` two-channel (`J_value + J_routing_tag`) Jacobians, `UnweightedRMSNorm` / `WeightedRMSNorm` pullbacks, `SoftcappedSwiGLU`, `ShortConv` cursor precompensation (`(1 + w_conv[:, 3]) / sqrt(5)`), and `layers.23` `Coda` readout cotangents.
-//! - [`router_and_diode`]: Post-sigmoid `Inkling2LoopTopKRouter` (`b < b_(8) - eps_bg`, rejecting `-8.0` deadlocks) and full-rank (`rtol = 1e-12`) shrinkage-Fisher `SoftcappedSwiGLU` Zener diodes with Leave-Group-Out CV Gate-1 diagnostics.
-//! - [`vocab_isa`]: Zero-resize untied `15`-token `ExoChannel` (`13` opcodes) + `ExoRoleEnvelope` (`Child`, `Parent`) vocabulary row compiler (`< 200_058`, skipping `200_054` `TOK_IMAGE_PLACEHOLDER`) with `0.35` semantic tool-name contrast prior and `conserve_joint_mass` across `{200049, 200057}`.
-//! - [`recipe`]: Inkling's two-tier `Exo` `WireCartridgeManifestJson` builder (laminar `W_0` `OrientTrunk` + `layers.23` `ExoPayload:<op>` Zener-diode / post-sigmoid-router banks) and `.safetensors` widening plan DTOs.
+//! Modules (`6 <= 8` files):
+//! - [`alcove`]: Zero-widening in-place native MoE alcove compiler (`L20.e33`, `L21.e8`, `L22.e113` Creek-Tinkerer, and `L23.{4, 39, 56, 122}` Law-7 Biorthogonal Quartet) + `safetensors-surgeon` `InklingAlcovePatchPlan` bridge.
+//! - [`jacobian`]: `BlockAttnRes` two-channel (`J_value + J_routing_tag`) single- and multi-query (`[3, d]` on Global `5, 11, 17, 23`) Jacobians, `collect_causal_downstream_queries`, dynamic top-$K$ RMS outlier discovery, `ShortConv` cursor precompensation (`(1 + w_conv[:, 3]) / sqrt(5)`), and `Coda` readout cotangents.
+//! - [`router_and_diode`]: Post-sigmoid `Inkling2LoopTopKRouter` (`b < b_(8) - eps_bg`), Vovk `(n + 1)` finite-sample `SplitConformalThreshold` (`alpha <= 0.005`, leave-repo-out group CV), Shannon-entropy-weighted $\overline{\mathrm{KL}}_H$, and full-rank (`rtol = 1e-12`) shrinkage-Fisher `SoftcappedSwiGLU` Zener diodes.
+//! - [`vocab_isa`]: Modula hypersphere ($S^{d-1}(1.0) \times S^{d-1}(\sqrt{d})$) multi-depth (`Turn 1 / 4 / 7+`) `15`-token Fisher ISA compiler (`< 200_058`, skipping `200_054`) with joint softmax partition conservation (`{200049, 200057}`).
+//! - [`recipe`]: Two-tier full-stack `Exo` `WireSiteCartridgeManifestJson` compiler (`L10..17` `[1, 1, 0]` Telegraph vs. `[0, 0, 1]` Readout + `L22/L23` Coda + `k_div` counterfactual sibling distillation) and `.safetensors` export plans.
 
+pub mod alcove;
 pub mod jacobian;
 pub mod recipe;
 pub mod router_and_diode;
 pub mod vocab_isa;
 
+pub use alcove::{
+    build_inkling_alcove_patch_plan, compile_biorthogonal_layer_alcoves, compile_law7_l23_quartet,
+    AlcoveRoomObligation, AlcoveRouterBiasGate, CompiledBiorthogonalLayerAlcoves,
+    InklingAlcovePatchPlan, InklingAlcovePayload, InklingDormantAlcoveSpec,
+    Law7BiorthogonalLayerAudit, VerifiedQuietAlcove, L23_LAW7_QUARTET_ALCOVES,
+    L23_LAW7_QUARTET_EXPERT_INDICES, UPSTREAM_QUIET_ALCOVES,
+};
 pub use jacobian::{
-    block_attn_res_forward, block_attn_res_jacobian, coda_direct_readout_forward,
-    coda_h_final_cotangent, compute_coda_l23_readout_target, compute_sconv_wake_profile,
+    block_attn_res_forward, block_attn_res_jacobian, block_attn_res_multi_query_forward,
+    block_attn_res_multi_query_jacobian, coda_direct_readout_forward, coda_h_final_cotangent,
+    collect_causal_downstream_queries, compute_causal_site_readout_target,
+    compute_coda_l23_readout_target, compute_sconv_wake_profile, discover_top_k_rms_outlier_coords,
+    discover_top_k_rms_outlier_coords_with_eps, merge_outlier_coords_with_empirical,
     project_orthogonal_two_pass, softcapped_gate_fn, softcapped_swiglu, softcapped_up_fn,
     unweighted_rms_jacobian, unweighted_rms_jvp, unweighted_rms_norm, unweighted_rms_scale,
     weighted_rms_norm, BlockAttnResForwardResult, BlockAttnResJacobianResult, CodaReadoutOptions,
-    CodaReadoutTarget, ShortConvWeights,
+    CodaReadoutTarget, InklingReaderQueryBank, ShortConvWeights,
 };
 pub use recipe::{
-    build_inkling_export_plan, compile_inkling_two_tier_exo_manifest, CompiledInklingExoManifest,
-    ExoPayloadLayer23Capture, ExoPayloadStarterContrast, InklingTwoTierExoRecipe,
-    DEFAULT_EXO_PAYLOAD_CHANNELS,
+    build_inkling_export_plan, compile_inkling_full_stack_exo_manifest,
+    compile_inkling_two_tier_exo_manifest, distill_counterfactual_siblings_at_k_div,
+    first_token_divergence, CompiledInklingExoManifest, CompiledInklingFullStackManifest,
+    CorePassRegime, CounterfactualDistillationSplit, CounterfactualSiblingPair,
+    ExoPayloadLayer23Capture, ExoPayloadStarterContrast, FullStackSiteDisposition,
+    InklingFullStackExoRecipe, InklingFullStackSiteObligation, InklingTwoTierExoRecipe,
+    DEFAULT_EXO_PAYLOAD_CHANNELS, PASS_SCALE_READOUT_P3, PASS_SCALE_TELEGRAPH_P12,
 };
 pub use router_and_diode::{
     audit_router_bias_candidate, compile_inkling_zener_diode_slot, compile_static_moe_router_row,
-    simulate_inkling_topk_router, split_spherical_subcones, CompiledInklingSlot,
-    CompiledInklingSlotBundle, DeadlockedRouterBiasError, DiodeTargets, Gate1SlotDiagnostics,
-    InklingRouterSimulation, RouterBiasAudit, StaticRouterOptions, StaticRouterRowResult,
+    evaluate_conformal_diode_repo_cv, shannon_entropy_weighted_kl_from_logits,
+    shannon_entropy_weighted_kl_from_probs, simulate_inkling_topk_router, split_spherical_subcones,
+    verify_disjoint_repo_groups, CompiledInklingSlot, CompiledInklingSlotBundle,
+    ConformalRepoCvReport, DeadlockedRouterBiasError, DiodeTargets, EntropyWeightedKlReport,
+    Gate1SlotDiagnostics, InklingRouterSimulation, RouterBiasAudit, SplitConformalThreshold,
+    StaticRouterOptions, StaticRouterRowResult, DEFAULT_CONFORMAL_ALPHA,
+    DEFAULT_HIPPOCRATIC_KL_H_BUDGET_NATS, MAX_GATE1_CONFORMAL_ALPHA,
 };
 pub use vocab_isa::{
-    compile_channel_embed_row, compile_exo_isa_vocab_patches, compile_role_envelope_vocab_patches,
-    patch_inkling_tokenizer_files, probe_h_final_channel_separability, verify_exo_isa_in_bounds,
-    ChannelSeparabilityReport, ExoIsaBoundsReport, RewrittenTokenizerMap, VocabIsaCompileOptions,
-    UNUSED_IN_BOUNDS_TOKEN_IDS,
+    compile_channel_embed_row, compile_exo_isa_vocab_patches,
+    compile_exo_isa_vocab_patches_multidepth, compile_role_envelope_vocab_patches,
+    patch_inkling_tokenizer_files, probe_h_final_channel_separability,
+    project_embed_to_modula_sphere, project_unembed_to_unit_sphere, verify_exo_isa_in_bounds,
+    ChannelSeparabilityReport, ExoIsaBoundsReport, IsaDepthBucket, MultiDepthVocabMetadata,
+    RewrittenTokenizerMap, VocabIsaCompileOptions, UNUSED_IN_BOUNDS_TOKEN_IDS,
 };
 
 use crate::error::V2CompilerError;

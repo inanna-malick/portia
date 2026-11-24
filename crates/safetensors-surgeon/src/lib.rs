@@ -20,10 +20,13 @@ mod tensor;
 
 pub use inkling::{
     decode_f8_e4m3fn, dequantize_mxfp8_1x32, detect_inkling_key_layout, encode_f8_e4m3fn,
-    patch_inkling_tokenizer_dir, quantize_mxfp8_1x32, GateUpPacking, InklingExpertPayload,
+    patch_inkling_tokenizer_dir, project_modula_embed_row, project_modula_unembed_row,
+    quantize_mxfp8_1x32, verify_modula_vocab_patch_norms, AlcoveRouterBiasGate, GateUpPacking,
+    InklingAlcovePatchPlan, InklingAlcovePayload, InklingDormantAlcoveSpec, InklingExpertPayload,
     InklingKeyLayout, InklingLayerExpertSpec, InklingMoEWidenPlan, SpecialTokenRewriteSpec,
-    VocabRowPatchSpec, INKLING_IMAGE_TOKEN_ID, INKLING_UNPADDED_VOCAB_SIZE, INKLING_VOCAB_SIZE,
-    MXFP8_BLOCK_SIZE, MXFP8_E4M3_MAX, MXFP8_NEUTRAL_SCALE_E8M0,
+    VerifiedQuietAlcove, VocabRowPatchSpec, INKLING_IMAGE_TOKEN_ID, INKLING_UNPADDED_VOCAB_SIZE,
+    INKLING_VOCAB_SIZE, L23_LAW7_QUARTET_ALCOVES, MXFP8_BLOCK_SIZE, MXFP8_E4M3_MAX,
+    MXFP8_NEUTRAL_SCALE_E8M0, UPSTREAM_QUIET_ALCOVES,
 };
 pub use read::read_checkpoint_tensor_f64;
 
@@ -186,6 +189,20 @@ pub enum TensorEdit {
     /// Shape-preserving 2D row replacement: copies unmodified rows verbatim from mmap and encodes only `rows_by_index`.
     ReplaceRows2D {
         rows_by_index: BTreeMap<usize, Vec<f32>>,
+    },
+    /// Shape-preserving 2D full-matrix raw-byte replacement (`BF16`, `F16`, `F32`, `F8_E4M3`, or `U8`).
+    ReplaceMatrix2D {
+        rows: usize,
+        cols: usize,
+        data_bytes: Vec<u8>,
+    },
+    /// Shape-preserving 1D sparse element replacement: copies unmodified spans verbatim from mmap.
+    ReplaceVec1D {
+        values_by_index: BTreeMap<usize, f32>,
+    },
+    /// Shape-preserving 3D axis-0 sparse expert replacement (`[E, D1, D2] -> [E, D1, D2]` over `BF16`, `F16`, `F32`, `F8_E4M3`, or `U8`).
+    ReplaceExperts3D {
+        slices_by_index: BTreeMap<usize, Vec<u8>>,
     },
     /// Row-widening edit: `[R, C] -> [R + K, C]` (preserves `[0..R, 0..C]` bytes verbatim).
     AppendRows2D { fill: RowFill },

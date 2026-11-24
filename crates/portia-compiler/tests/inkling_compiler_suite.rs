@@ -10,26 +10,41 @@
 //!    `conserve_joint_mass = true`), two-tier `Exo` recipe (`0` `OrientTrunk` MLP slots + `layers.23`
 //!    `ExoPayload:<op>`), and `WireCartridgeManifestJson` JSON roundtrip.
 
+use half::bf16;
 use portia_compiler::inkling::{
     audit_router_bias_candidate, block_attn_res_forward, block_attn_res_jacobian,
-    coda_direct_readout_forward, coda_h_final_cotangent, compile_exo_isa_vocab_patches,
-    compile_inkling_two_tier_exo_manifest, compile_inkling_zener_diode_slot,
-    compile_static_moe_router_row, compute_coda_l23_readout_target, patch_inkling_tokenizer_files,
-    probe_h_final_channel_separability, simulate_inkling_topk_router, softcapped_gate_fn,
-    softcapped_swiglu, softcapped_up_fn, unweighted_rms_jacobian, unweighted_rms_jvp,
-    unweighted_rms_norm, verify_exo_isa_in_bounds, weighted_rms_norm, CodaReadoutOptions,
-    DiodeTargets, ExoPayloadLayer23Capture, ExoPayloadStarterContrast, InklingCheckpointConfig,
-    InklingCompilerError, InklingTwoTierExoRecipe, ShortConvWeights, StaticRouterOptions,
-    VocabIsaCompileOptions, DEFAULT_EXO_PAYLOAD_CHANNELS, EMPIRICAL_OUTLIER_COORDS,
-    INKLING_GATE_SOFTCAP, INKLING_HIDDEN_SIZE, INKLING_LOGIT_SOFTCAP,
-    INKLING_MOE_INTERMEDIATE_SIZE, INKLING_RMS_EPS, INKLING_ROUTED_SCALING_FACTOR,
-    INKLING_TOP_K_EXPERTS, INKLING_UP_SOFTCAP,
+    block_attn_res_multi_query_forward, block_attn_res_multi_query_jacobian,
+    build_inkling_alcove_patch_plan, coda_direct_readout_forward, coda_h_final_cotangent,
+    collect_causal_downstream_queries, compile_biorthogonal_layer_alcoves,
+    compile_exo_isa_vocab_patches, compile_exo_isa_vocab_patches_multidepth,
+    compile_inkling_full_stack_exo_manifest, compile_inkling_two_tier_exo_manifest,
+    compile_inkling_zener_diode_slot, compile_law7_l23_quartet, compile_static_moe_router_row,
+    compute_causal_site_readout_target, compute_coda_l23_readout_target,
+    discover_top_k_rms_outlier_coords, distill_counterfactual_siblings_at_k_div,
+    evaluate_conformal_diode_repo_cv, first_token_divergence, merge_outlier_coords_with_empirical,
+    patch_inkling_tokenizer_files, probe_h_final_channel_separability,
+    project_embed_to_modula_sphere, project_unembed_to_unit_sphere,
+    shannon_entropy_weighted_kl_from_logits, shannon_entropy_weighted_kl_from_probs,
+    simulate_inkling_topk_router, softcapped_gate_fn, softcapped_swiglu, softcapped_up_fn,
+    unweighted_rms_jacobian, unweighted_rms_jvp, unweighted_rms_norm, verify_disjoint_repo_groups,
+    verify_exo_isa_in_bounds, weighted_rms_norm, AlcoveRoomObligation, CodaReadoutOptions,
+    CorePassRegime, CounterfactualSiblingPair, DiodeTargets, ExoPayloadLayer23Capture,
+    ExoPayloadStarterContrast, FullStackSiteDisposition, InklingCheckpointConfig,
+    InklingCompilerError, InklingFullStackExoRecipe, InklingFullStackSiteObligation,
+    InklingReaderQueryBank, InklingTwoTierExoRecipe, IsaDepthBucket, MultiDepthVocabMetadata,
+    ShortConvWeights, SplitConformalThreshold, StaticRouterOptions, VerifiedQuietAlcove,
+    VocabIsaCompileOptions, DEFAULT_CONFORMAL_ALPHA, DEFAULT_EXO_PAYLOAD_CHANNELS,
+    DEFAULT_HIPPOCRATIC_KL_H_BUDGET_NATS, EMPIRICAL_OUTLIER_COORDS, INKLING_GATE_SOFTCAP,
+    INKLING_HIDDEN_SIZE, INKLING_LOGIT_SOFTCAP, INKLING_MOE_INTERMEDIATE_SIZE, INKLING_RMS_EPS,
+    INKLING_ROUTED_SCALING_FACTOR, INKLING_TOP_K_EXPERTS, INKLING_UP_SOFTCAP,
+    L23_LAW7_QUARTET_ALCOVES, MAX_GATE1_CONFORMAL_ALPHA, PASS_SCALE_READOUT_P3,
+    PASS_SCALE_TELEGRAPH_P12,
 };
 use portia_compiler::model_identity::{
     canonical_family_for_model_type, compute_snapshot_compatibility_key, is_inkling2_model_type,
     normalize_model_identifier, resolve_model_family, INKLING_2_MINI_MODEL_ID,
 };
-use portia_compiler::numerics::{dot_f64, normalize_unit_vec, StateMatrix};
+use portia_compiler::numerics::{dot_f64, l2_norm, normalize_unit_vec, StateMatrix};
 use portia_compiler::wire::{
     WireCartridgeManifestJson, WireSiteCartridgeManifestJson, WireSlotEntryJson, WireSoftcapSpec,
     WireVocabChannelPatchJson, DEFAULT_PASS_SCALE,
@@ -39,7 +54,14 @@ use portia_core::exo::{
     TOK_IMAGE_PLACEHOLDER, TOK_INVOKE_TOOL_JSON, TOK_INVOKE_TOOL_TEXT, TOK_MESSAGE_MODEL,
 };
 use portia_core::{
-    CartridgeBank, ComputeDtype, ExoRoleStance, LayerIndex, LoopSiteCoord, VisitIndex, WireBankKey,
+    CartridgeBank, ComputeDtype, ExoRoleStance, LayerIndex, LoopSiteCoord, RecurrentLoopTopology,
+    VisitIndex, WireBankKey,
+};
+use proptest::prelude::*;
+use safetensors::{tensor::TensorView, Dtype, SafeTensors};
+use safetensors_surgeon::{
+    apply_checkpoint_patch, dequantize_mxfp8_1x32, quantize_mxfp8_1x32,
+    verify_modula_vocab_patch_norms, VocabRowPatchSpec,
 };
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -1063,4 +1085,1252 @@ fn multidepth_13_opcode_vocab_isa_joint_mass_14db_handicap_and_two_tier_manifest
     let rewritten = patch_inkling_tokenizer_files(&tok_in, &tok_out).unwrap();
     assert_eq!(rewritten.len(), 14);
     assert!(!rewritten.contains_key(&TOK_IMAGE_PLACEHOLDER));
+}
+
+#[test]
+fn modula_hypersphere_2304_norms_and_multidepth_turn1_4_7plus_fisher_isa() {
+    let mut rng = DetRng::new(1009);
+
+    // 1. Direct `d = 2304` (`INKLING_HIDDEN_SIZE`) Modula hypersphere norm check (`Plate 7A`):
+    let raw_2304 = rng.randn_vec(INKLING_HIDDEN_SIZE, 0.37);
+    let e_2304 = project_embed_to_modula_sphere(&raw_2304).unwrap();
+    let u_2304 = project_unembed_to_unit_sphere(&raw_2304).unwrap();
+    assert!((l2_norm(&e_2304) - 48.0).abs() < 1e-12);
+    assert!((l2_norm(&u_2304) - 1.0).abs() < 1e-12);
+
+    // 2. Multi-depth (`Turn 1 / 4 / 7+`) 15-token Fisher ISA with strong confounding `v_depth` drift:
+    let d = 48usize;
+    let mut embed_data = vec![0.0_f64; INKLING_UNPADDED_VOCAB_SIZE * d];
+    let mut unembed_data = vec![0.0_f64; INKLING_UNPADDED_VOCAB_SIZE * d];
+    for row in (0..400).chain(199_998..INKLING_UNPADDED_VOCAB_SIZE) {
+        let re = project_embed_to_modula_sphere(&rng.randn_vec(d, 1.0)).unwrap();
+        let ru = project_unembed_to_unit_sphere(&rng.randn_vec(d, 1.0)).unwrap();
+        embed_data[row * d..(row + 1) * d].copy_from_slice(&re);
+        unembed_data[row * d..(row + 1) * d].copy_from_slice(&ru);
+    }
+    for row in 400..199_998 {
+        let col = row % d;
+        embed_data[row * d + col] = (d as f64).sqrt();
+        unembed_data[row * d + col] = -0.5;
+    }
+
+    let mut cursor_axis = vec![0.0_f64; d];
+    cursor_axis[0] = 3.0;
+    let mut bg_axis = vec![0.0_f64; d];
+    bg_axis[1] = 3.0;
+    let mut v_depth = vec![0.0_f64; d];
+    v_depth[2] = 2.6; // strong confounding sequence-depth drift axis
+
+    let norm_w: Vec<f64> = (0..d).map(|j| 1.0 + 0.03 * ((j % 5) as f64 - 2.0)).collect();
+    let embed_norm_w: Vec<f64> = (0..d).map(|j| 1.0 + 0.02 * ((j % 7) as f64 - 3.0)).collect();
+
+    // Place unit-sphere donors `200049` and `200057` on `S^{d-1}(1.0)` with distinct neutral logits:
+    let y_cursor_ref = weighted_rms_norm(&cursor_axis, &norm_w, INKLING_RMS_EPS).unwrap();
+    let mu_hat = normalize_unit_vec(&y_cursor_ref).unwrap();
+    let mut perp_a = vec![0.0_f64; d];
+    perp_a[30] = 1.0;
+    let perp_a = normalize_unit_vec(
+        &(0..d)
+            .map(|j| perp_a[j] - dot_f64(&perp_a, &mu_hat) * mu_hat[j])
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    // Choose unit-sphere donors with alpha_200049 = -0.15, alpha_200057 = -0.55:
+    for (tok_id, alpha_d) in [(TOK_INVOKE_TOOL_JSON, -0.15_f64), (TOK_INVOKE_TOOL_TEXT, -0.55_f64)]
+    {
+        let p_sc = (1.0 - alpha_d * alpha_d).sqrt();
+        for j in 0..d {
+            unembed_data[(tok_id as usize) * d + j] = p_sc * perp_a[j] + alpha_d * mu_hat[j];
+        }
+        let u_slice = &unembed_data[(tok_id as usize) * d..(tok_id as usize + 1) * d];
+        assert!((l2_norm(u_slice) - 1.0).abs() < 1e-12);
+    }
+
+    let embed_w =
+        StateMatrix::try_new("md_embed_w", INKLING_UNPADDED_VOCAB_SIZE, d, embed_data).unwrap();
+    let unembed_w =
+        StateMatrix::try_new("md_unembed_w", INKLING_UNPADDED_VOCAB_SIZE, d, unembed_data).unwrap();
+
+    let mut tint_ch = BTreeMap::new();
+    for (i, ch) in ExoChannel::ALL.into_iter().enumerate() {
+        tint_ch.insert(ch, vec![50 + (2 * i as u32), 51 + (2 * i as u32)]);
+    }
+    let mut tint_ro = BTreeMap::new();
+    for (i, r) in ExoRoleEnvelope::ALL.into_iter().enumerate() {
+        tint_ro.insert(r, vec![200 + (2 * i as u32)]);
+    }
+
+    let mut ch_dirs = BTreeMap::new();
+    for (idx, ch) in ExoChannel::ALL.into_iter().enumerate() {
+        let mut dir = vec![0.0_f64; d];
+        dir[4 + idx] = 2.5;
+        ch_dirs.insert(ch, dir);
+    }
+
+    let depth_levels = [
+        (IsaDepthBucket::Turn1, -1.0_f64),
+        (IsaDepthBucket::Turn4, 0.0_f64),
+        (IsaDepthBucket::Turn7Plus, 1.25_f64),
+    ];
+    let mut h_pos_map = BTreeMap::new();
+    let mut depth_buckets_by_ch = BTreeMap::new();
+    let mut group_ids_by_ch = BTreeMap::new();
+    for ch in ExoChannel::ALL {
+        let mut rows = Vec::with_capacity(18 * d);
+        let mut buckets = Vec::with_capacity(18);
+        let mut groups = Vec::with_capacity(18);
+        for grp in 0..6usize {
+            for &(bucket, d_mult) in &depth_levels {
+                for j in 0..d {
+                    rows.push(
+                        cursor_axis[j]
+                            + ch_dirs[&ch][j]
+                            + d_mult * v_depth[j]
+                            + rng.randn() * 0.06,
+                    );
+                }
+                buckets.push(bucket);
+                groups.push(grp);
+            }
+        }
+        h_pos_map.insert(ch, StateMatrix::try_new("md_pos", 18, d, rows).unwrap());
+        depth_buckets_by_ch.insert(ch, buckets);
+        group_ids_by_ch.insert(ch, groups);
+    }
+
+    let mut bg_rows = Vec::with_capacity(180 * d);
+    for r in 0..180 {
+        let d_mult = depth_levels[r % 3].1;
+        for j in 0..d {
+            bg_rows.push(bg_axis[j] + d_mult * v_depth[j] + rng.randn() * 0.12);
+        }
+    }
+    let h_bg = StateMatrix::try_new("md_bg", 180, d, bg_rows).unwrap();
+
+    let mut carrier_rows = Vec::with_capacity(60 * d);
+    for r in 0..60 {
+        let d_mult = depth_levels[r % 3].1;
+        for j in 0..d {
+            carrier_rows.push(cursor_axis[j] + d_mult * v_depth[j] + rng.randn() * 0.05);
+        }
+    }
+    let carrier_states = StateMatrix::try_new("md_carrier", 60, d, carrier_rows).unwrap();
+
+    let mut md_meta = MultiDepthVocabMetadata::new(depth_buckets_by_ch);
+    md_meta.group_ids_by_channel = Some(group_ids_by_ch);
+
+    let patches = compile_exo_isa_vocab_patches_multidepth(
+        &embed_w,
+        &unembed_w,
+        &tint_ch,
+        &tint_ro,
+        Some(&h_pos_map),
+        Some(&h_bg),
+        Some(&norm_w),
+        Some(&embed_norm_w),
+        Some(&carrier_states),
+        Some(&md_meta),
+        &VocabIsaCompileOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(patches.len(), 15);
+
+    // Every patch must satisfy exact Modula hypersphere norms (`||w_E||_2 == sqrt(d)`, `||w_U||_2 == 1.0000`):
+    let mut ch_unembed = BTreeMap::new();
+    for vp in &patches {
+        let surgeon_spec = VocabRowPatchSpec {
+            token_id: vp.token_id as usize,
+            embed_row: vp.embed_row.clone(),
+            unembed_row: vp.unembed_row.clone(),
+        };
+        verify_modula_vocab_patch_norms(&surgeon_spec, d, 1e-5).unwrap();
+        if let Some(ch_name) = vp.label.strip_prefix("channel:") {
+            let ch = ExoChannel::parse_flexible(ch_name).unwrap();
+            let u_f64: Vec<f64> = vp
+                .unembed_row
+                .as_ref()
+                .unwrap()
+                .iter()
+                .map(|&v| f64::from(v))
+                .collect();
+            assert!((l2_norm(&u_f64) - 1.0).abs() < 1e-6);
+            ch_unembed.insert(ch, u_f64);
+        } else {
+            assert!(vp.unembed_row.is_none());
+        }
+    }
+    assert_eq!(ch_unembed.len(), 13);
+
+    // Verify joint softmax partition conservation (`logsumexp_{c in 13}(y_neut . u_c) == logsumexp(u_200049, u_200057)`):
+    let mut y_neut_mean = vec![0.0_f64; d];
+    for r in 0..carrier_states.nrows() {
+        let yn = weighted_rms_norm(carrier_states.row(r), &norm_w, INKLING_RMS_EPS).unwrap();
+        for j in 0..d {
+            y_neut_mean[j] += yn[j] / (carrier_states.nrows() as f64);
+        }
+    }
+    let z_don_json = dot_f64(&y_neut_mean, unembed_w.row(TOK_INVOKE_TOOL_JSON as usize));
+    let z_don_text = dot_f64(&y_neut_mean, unembed_w.row(TOK_INVOKE_TOOL_TEXT as usize));
+    let max_d = z_don_json.max(z_don_text);
+    let lse_donors = max_d + ((z_don_json - max_d).exp() + (z_don_text - max_d).exp()).ln();
+
+    let ch_logits: Vec<f64> = ch_unembed
+        .values()
+        .map(|u| dot_f64(&y_neut_mean, u))
+        .collect();
+    let max_c = ch_logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let lse_isa = max_c
+        + ch_logits
+            .iter()
+            .map(|&z| (z - max_c).exp())
+            .sum::<f64>()
+            .ln();
+    assert!(
+        (lse_isa - lse_donors).abs() < 1e-4,
+        "joint softmax partition mass drifted on S^{{d-1}}(1.0): lse_isa={lse_isa:.6} vs lse_donors={lse_donors:.6}"
+    );
+
+    // Verify 13/13 held-out top-1 accuracy across extreme Turn 1 / 4 / 7+ sequence-depth drift:
+    for target_ch in ExoChannel::ALL {
+        for &(_, d_mult) in &[
+            (IsaDepthBucket::Turn1, -1.6_f64),
+            (IsaDepthBucket::Turn4, 0.0_f64),
+            (IsaDepthBucket::Turn7Plus, 1.8_f64),
+        ] {
+            for _ in 0..8 {
+                let h: Vec<f64> = (0..d)
+                    .map(|j| {
+                        cursor_axis[j]
+                            + ch_dirs[&target_ch][j]
+                            + d_mult * v_depth[j]
+                            + rng.randn() * 0.06
+                    })
+                    .collect();
+                let y = weighted_rms_norm(&h, &norm_w, INKLING_RMS_EPS).unwrap();
+                let pred = ExoChannel::ALL
+                    .into_iter()
+                    .max_by(|a, b| dot_f64(&y, &ch_unembed[a]).total_cmp(&dot_f64(&y, &ch_unembed[b])))
+                    .unwrap();
+                assert_eq!(pred, target_ch);
+            }
+        }
+    }
+
+    // Also verify `suppress_role_unembed = true` projects role unembed rows onto S^{d-1}(1.0):
+    let suppressed_patches = compile_exo_isa_vocab_patches_multidepth(
+        &embed_w,
+        &unembed_w,
+        &tint_ch,
+        &tint_ro,
+        Some(&h_pos_map),
+        Some(&h_bg),
+        Some(&norm_w),
+        Some(&embed_norm_w),
+        Some(&carrier_states),
+        Some(&md_meta),
+        &VocabIsaCompileOptions {
+            suppress_role_unembed: true,
+            ..VocabIsaCompileOptions::default()
+        },
+    )
+    .unwrap();
+    for vp in suppressed_patches.iter().filter(|p| p.label.starts_with("role:")) {
+        assert!(vp.unembed_row.is_some());
+        verify_modula_vocab_patch_norms(
+            &VocabRowPatchSpec {
+                token_id: vp.token_id as usize,
+                embed_row: vp.embed_row.clone(),
+                unembed_row: vp.unembed_row.clone(),
+            },
+            d,
+            1e-5,
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn causal_reader_nullspace_56_queries_multi_query_fd_and_dynamic_outliers() {
+    let mut rng = DetRng::new(2027);
+    let d = 32usize;
+
+    // 1. Central finite-difference check (`< 1e-8`) on `block_attn_res_multi_query_jacobian` (`[3, d]` Global queries):
+    let blocks = rng.randn_mat(5, d, 0.9);
+    let global_queries = rng.randn_mat(3, d, 0.7);
+    let cotangents = rng.randn_mat(3, d, 0.6);
+    let delta_blocks = rng.randn_mat(5, d, 0.35);
+
+    let mq_fwd = block_attn_res_multi_query_forward(&blocks, &global_queries, INKLING_RMS_EPS).unwrap();
+    assert_eq!(mq_fwd.len(), 3);
+    let mq_jac = block_attn_res_multi_query_jacobian(
+        &blocks,
+        &global_queries,
+        Some(&cotangents),
+        Some(&delta_blocks),
+        INKLING_RMS_EPS,
+        true,
+    )
+    .unwrap();
+    assert_eq!(mq_jac.len(), 3);
+
+    let eps_fd = 1e-6;
+    let b_plus = StateMatrix::try_new(
+        "b_plus",
+        5,
+        d,
+        blocks
+            .as_slice()
+            .iter()
+            .zip(delta_blocks.as_slice())
+            .map(|(b, db)| b + eps_fd * db)
+            .collect(),
+    )
+    .unwrap();
+    let b_minus = StateMatrix::try_new(
+        "b_minus",
+        5,
+        d,
+        blocks
+            .as_slice()
+            .iter()
+            .zip(delta_blocks.as_slice())
+            .map(|(b, db)| b - eps_fd * db)
+            .collect(),
+    )
+    .unwrap();
+    let fwd_p = block_attn_res_multi_query_forward(&b_plus, &global_queries, INKLING_RMS_EPS).unwrap();
+    let fwd_m = block_attn_res_multi_query_forward(&b_minus, &global_queries, INKLING_RMS_EPS).unwrap();
+
+    for q_idx in 0..3 {
+        let j_tot = mq_jac[q_idx].jacobian_total.as_ref().unwrap();
+        let mut jvp = vec![0.0_f64; d];
+        for (s, js) in j_tot.iter().enumerate() {
+            let db_row = delta_blocks.row(s);
+            for (r, jvp_r) in jvp.iter_mut().enumerate() {
+                for (c, &dbc) in db_row.iter().enumerate() {
+                    *jvp_r += js[(r, c)] * dbc;
+                }
+            }
+        }
+        for (j, &jvp_j) in jvp.iter().enumerate() {
+            let fd = (fwd_p[q_idx].output[j] - fwd_m[q_idx].output[j]) / (2.0 * eps_fd);
+            assert!((fd - jvp_j).abs() < 1e-8);
+        }
+        let vjp = mq_jac[q_idx].pullback_total.as_ref().unwrap();
+        let cot = cotangents.row(q_idx);
+        let lhs = dot_f64(cot, &jvp);
+        let rhs: f64 = vjp
+            .as_slice()
+            .iter()
+            .zip(delta_blocks.as_slice())
+            .map(|(a, b)| a * b)
+            .sum();
+        assert!((lhs - rhs).abs() < 1e-11);
+        let attr_sum: f64 = mq_jac[q_idx].total_attr.iter().sum();
+        assert!((attr_sum - rhs).abs() < 1e-11);
+    }
+
+    // 2. Full 24-layer `INKLING_2_MINI_3PASS` `InklingReaderQueryBank` (`56` depth-wise rows):
+    let mut attn_q = BTreeMap::new();
+    let mut mlp_q = BTreeMap::new();
+    for l in 0..24usize {
+        if l > 0 {
+            let n_q = if l % 6 == 5 { 3 } else { 1 };
+            attn_q.insert(l, rng.randn_mat(n_q, d, 0.4));
+        }
+        mlp_q.insert(l, rng.randn_mat(1, d, 0.4));
+    }
+    let final_q = rng.randn_mat(1, d, 0.5);
+    let msg_q = rng.randn_mat(12, d, 0.4);
+
+    // Reject `layers.0` having `attention_input`:
+    let mut bad_attn = attn_q.clone();
+    bad_attn.insert(0, rng.randn_mat(1, d, 0.4));
+    assert!(InklingReaderQueryBank::try_new(
+        RecurrentLoopTopology::INKLING_2_MINI_3PASS,
+        d,
+        bad_attn,
+        mlp_q.clone(),
+        final_q.clone(),
+        None,
+    )
+    .is_err());
+
+    // Reject Global `layers.23` having `[1, d]` instead of `[3, d]`:
+    let mut bad_global = attn_q.clone();
+    bad_global.insert(23, rng.randn_mat(1, d, 0.4));
+    assert!(InklingReaderQueryBank::try_new(
+        RecurrentLoopTopology::INKLING_2_MINI_3PASS,
+        d,
+        bad_global,
+        mlp_q.clone(),
+        final_q.clone(),
+        None,
+    )
+    .is_err());
+
+    let reader_bank = InklingReaderQueryBank::try_new(
+        RecurrentLoopTopology::INKLING_2_MINI_3PASS,
+        d,
+        attn_q,
+        mlp_q,
+        final_q.clone(),
+        Some(msg_q),
+    )
+    .unwrap();
+    assert_eq!(reader_bank.total_depthwise_reader_count(), 56);
+
+    let site = |l: usize, v: usize| LoopSiteCoord {
+        layer: LayerIndex::new(l),
+        visit: VisitIndex::new(v),
+    };
+    let q_23 = collect_causal_downstream_queries(&reader_bank, site(23, 0), false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(q_23.nrows(), 1);
+    let q_22 = collect_causal_downstream_queries(&reader_bank, site(22, 0), false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(q_22.nrows(), 5);
+    let q_17_p2 = collect_causal_downstream_queries(&reader_bank, site(17, 2), false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(q_17_p2.nrows(), 15);
+    let q_16_p2 = collect_causal_downstream_queries(&reader_bank, site(16, 2), false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(q_16_p2.nrows(), 19);
+    assert!(
+        collect_causal_downstream_queries(&reader_bank, site(17, 1), false)
+            .unwrap()
+            .is_none(),
+        "Pass-2 L17 has 0 depth-wise BlockAttnRes readers because b_states resets before Coda"
+    );
+    let q_17_p1_msg = collect_causal_downstream_queries(&reader_bank, site(17, 1), true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(q_17_p1_msg.nrows(), 12);
+    let q_16_p1 = collect_causal_downstream_queries(&reader_bank, site(16, 1), false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(q_16_p1.nrows(), 4); // L17.attn[3] + L17.mlp[1]
+
+    // 3. Dynamic top-K (`K = 8`) outlier discovery + causal site readout nullspace `< 1e-12`:
+    let d_site = 48usize;
+    let mut attn_site = BTreeMap::new();
+    let mut mlp_site = BTreeMap::new();
+    for l in 0..24usize {
+        if l > 0 {
+            let n_q = if l % 6 == 5 { 3 } else { 1 };
+            attn_site.insert(l, rng.randn_mat(n_q, d_site, 0.35));
+        }
+        mlp_site.insert(l, rng.randn_mat(1, d_site, 0.35));
+    }
+    let final_site_q = rng.randn_mat(1, d_site, 0.5);
+    let bank_site = InklingReaderQueryBank::try_new(
+        RecurrentLoopTopology::INKLING_2_MINI_3PASS,
+        d_site,
+        attn_site,
+        mlp_site,
+        final_site_q.clone(),
+        None,
+    )
+    .unwrap();
+
+    // Inject dominant carrier spikes at coords `[3, 7, 11]` in `cal_states`:
+    let mut cal_data = rng.randn_vec(32 * d_site, 0.15);
+    for r in 0..32 {
+        cal_data[r * d_site + 3] = 18.0;
+        cal_data[r * d_site + 7] = -14.0;
+        cal_data[r * d_site + 11] = 11.0;
+    }
+    let cal_states = StateMatrix::try_new("cal_states", 32, d_site, cal_data).unwrap();
+    let top8 = discover_top_k_rms_outlier_coords(&cal_states, 8).unwrap();
+    assert_eq!(&top8[..3], &[3, 7, 11]);
+    let merged = merge_outlier_coords_with_empirical(&cal_states, 8).unwrap();
+    assert!(merged.contains(&3) && merged.contains(&7) && merged.contains(&11));
+
+    let prior_blocks = rng.randn_mat(4, d_site, 0.8);
+    let v_block = rng.randn_vec(d_site, 0.9);
+    let mut stacked_v = prior_blocks.as_slice().to_vec();
+    stacked_v.extend_from_slice(&v_block);
+    let stacked_mat = StateMatrix::try_new("stacked_v", 5, d_site, stacked_v).unwrap();
+    let fin_fwd = block_attn_res_forward(&stacked_mat, final_site_q.row(0), INKLING_RMS_EPS).unwrap();
+    let norm_w: Vec<f64> = (0..d_site).map(|j| 1.0 + 0.02 * (j as f64 % 5.0)).collect();
+    let u_pos = rng.unit_vec(d_site);
+    let u_negs = rng.randn_mat(3, d_site, 0.4);
+    let y_fin = weighted_rms_norm(&fin_fwd.output, &norm_w, INKLING_RMS_EPS).unwrap();
+    let raw_pos = dot_f64(&y_fin, &u_pos);
+    let raw_negs: Vec<f64> = (0..3).map(|k| dot_f64(&y_fin, u_negs.row(k))).collect();
+    let sconv = ShortConvWeights::from_cursor_tap(
+        vec![0.15; d_site],
+        Some([
+            vec![0.02; d_site],
+            vec![-0.01; d_site],
+            vec![0.005; d_site],
+        ]),
+        4,
+    )
+    .unwrap();
+
+    for target_site in [site(22, 0), site(17, 2)] {
+        let causal_q = collect_causal_downstream_queries(&bank_site, target_site, false)
+            .unwrap()
+            .unwrap();
+        let target = compute_causal_site_readout_target(
+            target_site,
+            &bank_site,
+            &cal_states,
+            8,
+            &v_block,
+            &fin_fwd.output,
+            fin_fwd.alpha[4],
+            &norm_w,
+            &u_pos,
+            &u_negs,
+            raw_pos,
+            &raw_negs,
+            &sconv,
+            3.75,
+        )
+        .unwrap();
+
+        // Exact `< 1e-12` nullspace on ALL causal downstream queries AND `unweighted_rms_norm(v_block)`:
+        let v_hat = unweighted_rms_norm(&v_block, INKLING_RMS_EPS);
+        assert!(dot_f64(&v_hat, &target.delta_v4).abs() < 1e-12);
+        for r in 0..causal_q.nrows() {
+            let leak = dot_f64(causal_q.row(r), &target.delta_v4).abs();
+            assert!(
+                leak < 1e-12,
+                "site {target_site} reader row {r} leaked {leak:.3e} >= 1e-12"
+            );
+        }
+        for &c in &merged {
+            assert_eq!(target.w_down[c], 0.0);
+            assert_eq!(target.delta_v4[c], 0.0);
+        }
+
+        // Central finite-difference check through `coda_direct_readout_forward`:
+        let eps_c = 1e-6;
+        let dp: Vec<f64> = target.w_down.iter().map(|&w| eps_c * w).collect();
+        let dm: Vec<f64> = target.w_down.iter().map(|&w| -eps_c * w).collect();
+        let (mp, ap) = coda_direct_readout_forward(
+            &dp,
+            &prior_blocks,
+            &v_block,
+            final_site_q.row(0),
+            &norm_w,
+            &u_pos,
+            &u_negs,
+            &sconv,
+            INKLING_LOGIT_SOFTCAP,
+            INKLING_RMS_EPS,
+        )
+        .unwrap();
+        let (mm, am) = coda_direct_readout_forward(
+            &dm,
+            &prior_blocks,
+            &v_block,
+            final_site_q.row(0),
+            &norm_w,
+            &u_pos,
+            &u_negs,
+            &sconv,
+            INKLING_LOGIT_SOFTCAP,
+            INKLING_RMS_EPS,
+        )
+        .unwrap();
+        let fd_delta = (mp - mm) / (2.0 * eps_c);
+        assert!((fd_delta - 3.75).abs() < 1e-8);
+        for s in 0..5 {
+            assert!(((ap[s] - am[s]) / (2.0 * eps_c)).abs() < 1e-8);
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 48, failure_persistence: None, ..ProptestConfig::default() })]
+
+    #[test]
+    fn vovk_conformal_threshold_and_shannon_entropy_weighted_kl_proptest(
+        n_bg in 200usize..420,
+        alpha_milli in 3usize..=5,
+        seed in 1u64..10_000,
+    ) {
+        let mut rng = DetRng::new(seed);
+        let alpha = (alpha_milli as f64) * 0.001; // in [0.003, 0.005] <= MAX_GATE1_CONFORMAL_ALPHA
+        let bg_scores: Vec<f64> = (0..n_bg).map(|_| -9.5 + rng.randn() * 0.35).collect();
+        let pos_scores: Vec<f64> = (0..24).map(|_| 6.8 + rng.randn() * 0.25).collect();
+
+        let conf = SplitConformalThreshold::calibrate(&bg_scores, Some(&pos_scores), alpha, false).unwrap();
+        let m = n_bg + 1;
+        let expected_fpr_bound = ((m - conf.rank_index_1based.min(m)) as f64) / (m as f64);
+        prop_assert!((conf.certified_fpr_bound - expected_fpr_bound).abs() < 1e-15);
+
+        if m as f64 * alpha >= 1.0 {
+            prop_assert!(conf.certified_fpr_bound <= alpha + 1e-15);
+            prop_assert!(conf.verify_gate1().is_ok());
+            prop_assert_eq!(conf.empirical_tpr, Some(1.0));
+            prop_assert!(conf.min_pos_margin.unwrap() > 0.0);
+        }
+    }
+}
+
+#[test]
+fn conformal_repo_cv_and_hippocratic_entropy_weighted_kl_catches_syntax_dilution() {
+    // 1. Disjoint repo-group enforcement + Leave-Repo-Out conformal CV (`alpha = 0.005`):
+    assert!(verify_disjoint_repo_groups(&[0, 1, 2], &[3, 4]).is_ok());
+    assert!(verify_disjoint_repo_groups(&[0, 1, 2], &[2, 4]).is_err());
+    let loose_alpha_conf = SplitConformalThreshold::calibrate(
+        &vec![-9.0; 400],
+        None,
+        MAX_GATE1_CONFORMAL_ALPHA + 0.001,
+        false,
+    )
+    .unwrap();
+    assert!(loose_alpha_conf.verify_gate1().is_err());
+
+    // Under-sampled `n_bg = 50` at `alpha = 0.005` must fail `verify_gate1()`:
+    let small_conf =
+        SplitConformalThreshold::calibrate(&vec![-9.0; 50], None, DEFAULT_CONFORMAL_ALPHA, false)
+            .unwrap();
+    assert!(small_conf.verify_gate1().is_err());
+
+    let mut rng = DetRng::new(313);
+    let d = 32usize;
+    let mut pos_rows = Vec::with_capacity(40 * d);
+    let mut pos_repos = Vec::with_capacity(40);
+    let mut neg_rows = Vec::with_capacity(40 * d);
+    let mut bg_rows = Vec::with_capacity(400 * d);
+    let mut bg_repos = Vec::with_capacity(400);
+
+    for r in 0..40 {
+        let mut v = rng.randn_vec(d, 0.08);
+        v[0] += 2.6;
+        v[1] += 2.4;
+        pos_rows.extend_from_slice(&unweighted_rms_norm(&v, INKLING_RMS_EPS));
+        pos_repos.push(r % 4);
+
+        let mut vn = rng.randn_vec(d, 0.08);
+        vn[0] += 2.6;
+        vn[2] += 2.4;
+        neg_rows.extend_from_slice(&unweighted_rms_norm(&vn, INKLING_RMS_EPS));
+    }
+    for r in 0..400 {
+        let mut vb = rng.randn_vec(d, 0.10);
+        vb[0] += 2.6;
+        bg_rows.extend_from_slice(&unweighted_rms_norm(&vb, INKLING_RMS_EPS));
+        bg_repos.push(r % 4);
+    }
+
+    let x_pos = StateMatrix::try_new("cv_pos", 40, d, pos_rows).unwrap();
+    let x_neg = StateMatrix::try_new("cv_neg", 40, d, neg_rows).unwrap();
+    let x_bg = StateMatrix::try_new("cv_bg", 400, d, bg_rows).unwrap();
+
+    let cv_rep = evaluate_conformal_diode_repo_cv(
+        &x_pos,
+        &pos_repos,
+        &x_neg,
+        &x_bg,
+        &bg_repos,
+        &DiodeTargets::default(),
+        DEFAULT_CONFORMAL_ALPHA,
+    )
+    .unwrap();
+    assert_eq!(cv_rep.num_repo_groups, 4);
+    assert!(cv_rep.gate1_conformal_passed, "{cv_rep:?}");
+    assert!(cv_rep.pooled_conformal.certified_fpr_bound <= DEFAULT_CONFORMAL_ALPHA + 1e-15);
+    assert!((cv_rep.out_of_fold_pos_tpr - 1.0).abs() < 1e-12);
+    assert!(cv_rep.min_out_of_fold_pos_margin > 0.0);
+    cv_rep.pooled_conformal.verify_gate1().unwrap();
+
+    // 2. Shannon-entropy-weighted KL_H vs unweighted syntax-token dilution:
+    // 99 deterministic syntax steps (`P = [1 - 3e-12, 1e-12, 1e-12, 1e-12]`, `H ~ 0`, `KL = 0`)
+    // + 1 high-entropy semantic decision step (`P = [0.25; 4]`, `Q = [0.45, 0.15, 0.20, 0.20]` -> `KL ~ 0.095` nats):
+    let mut p_data = Vec::with_capacity(100 * 4);
+    let mut q_bad_data = Vec::with_capacity(100 * 4);
+    let mut q_good_data = Vec::with_capacity(100 * 4);
+    for _ in 0..99 {
+        let syn = [1.0 - 3e-12, 1e-12, 1e-12, 1e-12];
+        p_data.extend_from_slice(&syn);
+        q_bad_data.extend_from_slice(&syn);
+        q_good_data.extend_from_slice(&syn);
+    }
+    p_data.extend_from_slice(&[0.25, 0.25, 0.25, 0.25]);
+    q_bad_data.extend_from_slice(&[0.45, 0.15, 0.20, 0.20]);
+    q_good_data.extend_from_slice(&[0.255, 0.245, 0.250, 0.250]);
+
+    let p_mat = StateMatrix::try_new("p_mat", 100, 4, p_data).unwrap();
+    let q_bad_mat = StateMatrix::try_new("q_bad_mat", 100, 4, q_bad_data).unwrap();
+    let q_good_mat = StateMatrix::try_new("q_good_mat", 100, 4, q_good_data).unwrap();
+
+    let bad_kl = shannon_entropy_weighted_kl_from_probs(
+        &p_mat,
+        &q_bad_mat,
+        DEFAULT_HIPPOCRATIC_KL_H_BUDGET_NATS,
+    )
+    .unwrap();
+    // Unweighted mean KL is diluted 100x (`~ 0.00095 < 1e-3`), whereas `kl_h_nats ~ 0.095` catches it!
+    assert!(bad_kl.unweighted_mean_kl_nats < DEFAULT_HIPPOCRATIC_KL_H_BUDGET_NATS);
+    assert!(bad_kl.kl_h_nats > 0.08);
+    assert!(!bad_kl.within_budget);
+
+    let good_kl = shannon_entropy_weighted_kl_from_probs(
+        &p_mat,
+        &q_good_mat,
+        DEFAULT_HIPPOCRATIC_KL_H_BUDGET_NATS,
+    )
+    .unwrap();
+    assert!(good_kl.within_budget);
+    assert!(good_kl.kl_h_nats <= DEFAULT_HIPPOCRATIC_KL_H_BUDGET_NATS);
+
+    // Also verify `shannon_entropy_weighted_kl_from_logits` with `Some(30.0)` logit softcap:
+    let base_logits = rng.randn_mat(16, 12, 1.5);
+    let tiny_pert = StateMatrix::try_new(
+        "tiny_pert",
+        16,
+        12,
+        base_logits
+            .as_slice()
+            .iter()
+            .map(|&z| z + 1e-3)
+            .collect(),
+    )
+    .unwrap();
+    let shift_kl = shannon_entropy_weighted_kl_from_logits(
+        &base_logits,
+        &base_logits,
+        Some(INKLING_LOGIT_SOFTCAP),
+        DEFAULT_HIPPOCRATIC_KL_H_BUDGET_NATS,
+    )
+    .unwrap();
+    assert!(shift_kl.kl_h_nats < 1e-14 && shift_kl.within_budget);
+    let _ = shannon_entropy_weighted_kl_from_logits(
+        &base_logits,
+        &tiny_pert,
+        None,
+        DEFAULT_HIPPOCRATIC_KL_H_BUDGET_NATS,
+    )
+    .unwrap();
+}
+
+#[test]
+fn full_stack_two_tier_pass_bifurcated_core_and_k_div_counterfactual_manifest() {
+    let mut rng = DetRng::new(509);
+    let d = 48usize;
+    let site = |l: usize, v: usize| LoopSiteCoord {
+        layer: LayerIndex::new(l),
+        visit: VisitIndex::new(v),
+    };
+
+    // 1. Validate pass-regime bifurcation guards (`[1, 1, 0]` Telegraph vs `[0, 0, 1]` Readout):
+    assert_eq!(CorePassRegime::TelegraphP12.pass_scale(), [1.0, 1.0, 0.0]);
+    assert_eq!(CorePassRegime::ReadoutP3.pass_scale(), [0.0, 0.0, 1.0]);
+    assert!(CorePassRegime::TelegraphP12.validate_core_site(site(15, 0)).is_ok());
+    assert!(CorePassRegime::TelegraphP12.validate_core_site(site(17, 1)).is_ok());
+    assert!(CorePassRegime::TelegraphP12.validate_core_site(site(17, 2)).is_err());
+    assert!(CorePassRegime::ReadoutP3.validate_core_site(site(17, 2)).is_ok());
+    assert!(CorePassRegime::ReadoutP3.validate_core_site(site(17, 1)).is_err());
+    assert!(CorePassRegime::ReadoutP3.validate_core_site(site(9, 2)).is_err());
+    assert!(FullStackSiteDisposition::Coda.validate_site(site(22, 0)).is_ok());
+    assert!(FullStackSiteDisposition::Coda.validate_site(site(23, 0)).is_ok());
+    assert!(FullStackSiteDisposition::Coda.validate_site(site(20, 0)).is_err());
+
+    // 2. Counterfactual `k_div = first_token_divergence` sibling distillation (`ΔPrefix == 0`):
+    assert_eq!(first_token_divergence(&[10, 20, 30, 40], &[10, 20, 99, 40]), Some(2));
+    assert_eq!(first_token_divergence(&[10, 20], &[10, 20]), None);
+
+    let mut pairs = Vec::new();
+    for pair_idx in 0..8usize {
+        // Shared 3-token prefix (`k = 0, 1, 2`, so `k_div = 3`, commitment cursor `k = 2`):
+        let tok_p = vec![100, 101, 102, 200_056, 300 + pair_idx as u32];
+        let tok_f = vec![100, 101, 102, 200_057, 400 + pair_idx as u32];
+
+        let mut sp_rows = Vec::with_capacity(5 * d);
+        let mut sf_rows = Vec::with_capacity(5 * d);
+        // k = 0, 1: shared opener tokens (`Δh == 0`) with confounding opener feature on coord 20:
+        for k in 0..3 {
+            let mut row = rng.randn_vec(d, 0.05);
+            if k < 2 {
+                row[20] = 5.0; // shared opener feature that MUST NOT enter post_divergence_pass!
+            } else {
+                // k = 2 (`k_div - 1`): pre-divergence `cot_end_handoff` readiness cursor on coord 4!
+                row[4] = 2.8;
+            }
+            let normed = unweighted_rms_norm(&row, INKLING_RMS_EPS);
+            sp_rows.extend_from_slice(&normed);
+            sf_rows.extend_from_slice(&normed);
+        }
+        // k >= 3 (`k >= k_div`): post-divergence pass on coord 5 vs fail on coord 6!
+        for _ in 3..5 {
+            let mut rp = rng.randn_vec(d, 0.05);
+            rp[5] = 2.8;
+            let mut rf = rng.randn_vec(d, 0.05);
+            rf[6] = 2.8;
+            sp_rows.extend_from_slice(&unweighted_rms_norm(&rp, INKLING_RMS_EPS));
+            sf_rows.extend_from_slice(&unweighted_rms_norm(&rf, INKLING_RMS_EPS));
+        }
+
+        pairs.push(CounterfactualSiblingPair {
+            tokens_pass: tok_p,
+            tokens_fail: tok_f,
+            states_pass: StateMatrix::try_new("sp", 5, d, sp_rows).unwrap(),
+            states_fail: StateMatrix::try_new("sf", 5, d, sf_rows).unwrap(),
+            repo_group_id: pair_idx % 4,
+        });
+    }
+
+    let split = distill_counterfactual_siblings_at_k_div(&pairs).unwrap();
+    assert_eq!(split.k_divs, vec![3; 8]);
+    assert_eq!(split.pre_divergence_cursors.as_ref().unwrap().nrows(), 8);
+    assert_eq!(split.post_divergence_pass.nrows(), 16);
+    assert_eq!(split.post_divergence_fail.nrows(), 16);
+    assert_eq!(split.pair_midpoints.nrows(), 8);
+    // Shared opener spike on coord 20 (`~ 6.9` in `pre_divergence_prefix`) must be absent from `post_divergence_pass`!
+    assert!(split.pre_divergence_prefix.as_ref().unwrap().row(0)[20] > 6.0);
+    for r in 0..split.post_divergence_pass.nrows() {
+        assert!(split.post_divergence_pass.row(r)[20].abs() < 0.85);
+    }
+
+    // 3. Build Tier-1 (`ExoRole:{Coordinator, SpecTester, Implementer, Reviewer}`) + Tier-2 obligations:
+    let make_cluster = |rng: &mut DetRng, n: usize, coord: usize| -> StateMatrix {
+        let mut data = Vec::with_capacity(n * d);
+        for _ in 0..n {
+            let mut v = rng.randn_vec(d, 0.05);
+            v[coord] = 2.8;
+            data.extend_from_slice(&unweighted_rms_norm(&v, INKLING_RMS_EPS));
+        }
+        StateMatrix::try_new("cluster", n, d, data).unwrap()
+    };
+
+    let x_bg = make_cluster(&mut rng, 96, 0);
+    let x_neg_generic = make_cluster(&mut rng, 24, 1);
+    let mut wd = vec![0.0_f64; d];
+    for slot in &mut wd[22..36] {
+        *slot = 0.45;
+    }
+
+    let mut obligations = vec![
+        // Tier 1 Coordinator: L15@0 Telegraph `[1, 1, 0]` + L17@2 Readout `[0, 0, 1]` + L23 Coda `[1, 1, 1]`
+        InklingFullStackSiteObligation::role_slot(
+            ExoRoleStance::Coordinator,
+            site(15, 0),
+            FullStackSiteDisposition::Core(CorePassRegime::TelegraphP12),
+            make_cluster(&mut rng, 24, 8),
+            x_neg_generic.clone(),
+            x_bg.clone(),
+            Some(make_cluster(&mut rng, 16, 2)),
+            None,
+            wd.clone(),
+            Some(8),
+            true,
+        ),
+        InklingFullStackSiteObligation::role_slot(
+            ExoRoleStance::SpecTester,
+            site(16, 1),
+            FullStackSiteDisposition::Core(CorePassRegime::TelegraphP12),
+            make_cluster(&mut rng, 24, 9),
+            x_neg_generic.clone(),
+            x_bg.clone(),
+            None,
+            None,
+            wd.clone(),
+            Some(8),
+            true,
+        ),
+        InklingFullStackSiteObligation::role_slot(
+            ExoRoleStance::Implementer,
+            site(17, 2),
+            FullStackSiteDisposition::Core(CorePassRegime::ReadoutP3),
+            make_cluster(&mut rng, 24, 10),
+            x_neg_generic.clone(),
+            x_bg.clone(),
+            Some(make_cluster(&mut rng, 16, 3)),
+            None,
+            wd.clone(),
+            Some(8),
+            true,
+        ),
+        InklingFullStackSiteObligation::role_slot(
+            ExoRoleStance::Reviewer,
+            site(22, 0),
+            FullStackSiteDisposition::Coda,
+            make_cluster(&mut rng, 24, 11),
+            x_neg_generic.clone(),
+            x_bg.clone(),
+            None,
+            None,
+            wd.clone(),
+            Some(8),
+            true,
+        ),
+    ];
+
+    let tier2_obs = InklingFullStackSiteObligation::tier2_from_counterfactual_pairs(
+        ExoChannel::Fold,
+        &pairs,
+        site(23, 0),
+        FullStackSiteDisposition::Coda,
+        wd.clone(),
+        x_bg.clone(),
+        Some((
+            site(17, 2),
+            FullStackSiteDisposition::Core(CorePassRegime::ReadoutP3),
+            x_neg_generic.clone(),
+            x_bg.clone(),
+            wd.clone(),
+        )),
+        Some((
+            site(16, 1),
+            FullStackSiteDisposition::Core(CorePassRegime::TelegraphP12),
+            x_neg_generic,
+            x_bg.clone(),
+            wd,
+        )),
+        Some(8),
+        true,
+    )
+    .unwrap();
+    assert_eq!(tier2_obs.len(), 3);
+    obligations.extend(tier2_obs);
+
+    let mut routers = BTreeMap::new();
+    let mut base_rb = vec![-0.04_f64; 128];
+    for b in &mut base_rb[10..22] {
+        *b = -0.002;
+    }
+    for layer_idx in [15usize, 16, 17, 22, 23] {
+        let mut rw_data = Vec::with_capacity(128 * d);
+        for _ in 0..128 {
+            rw_data.extend_from_slice(&rng.unit_vec(d));
+        }
+        routers.insert(
+            layer_idx,
+            (
+                StateMatrix::try_new("rw", 128, d, rw_data).unwrap(),
+                base_rb.clone(),
+            ),
+        );
+    }
+
+    let recipe = InklingFullStackExoRecipe::new(d, 64, obligations);
+    let compiled =
+        compile_inkling_full_stack_exo_manifest(&recipe, Vec::new(), Some(&routers)).unwrap();
+
+    // Verify `[1, 1, 0]` vs `[0, 0, 1]` vs `[1, 1, 1]` pass_scale in `WireSiteCartridgeManifestJson`:
+    let coord_entry = &compiled.manifest.banks[&WireBankKey(CartridgeBank::ExoRole(
+        ExoRoleStance::Coordinator,
+    ))][&site(15, 0)][0];
+    assert_eq!(coord_entry.pass_scale, PASS_SCALE_TELEGRAPH_P12);
+
+    let impl_entry = &compiled.manifest.banks[&WireBankKey(CartridgeBank::ExoRole(
+        ExoRoleStance::Implementer,
+    ))][&site(17, 2)][0];
+    assert_eq!(impl_entry.pass_scale, PASS_SCALE_READOUT_P3);
+
+    let orient_entry =
+        &compiled.manifest.banks[&WireBankKey(CartridgeBank::OrientTrunk)][&site(17, 2)][0];
+    assert_eq!(orient_entry.pass_scale, PASS_SCALE_READOUT_P3);
+
+    let plan_entry = &compiled.manifest.banks
+        [&WireBankKey(CartridgeBank::ExoPlan(ExoChannel::Fold))][&site(16, 1)][0];
+    assert_eq!(plan_entry.pass_scale, PASS_SCALE_TELEGRAPH_P12);
+
+    let payload_entry = &compiled.manifest.banks
+        [&WireBankKey(CartridgeBank::ExoPayload(ExoChannel::Fold))][&site(23, 0)][0];
+    assert_eq!(payload_entry.pass_scale, DEFAULT_PASS_SCALE);
+
+    for bundle in compiled.slot_bundles.values() {
+        assert!(bundle.diagnostics.gate1_passed, "{:?}", bundle.diagnostics);
+    }
+
+    // Roundtrip `WireSiteCartridgeManifestJson` through JSON consumed by `portia-runtime`:
+    let wire_json = compiled.manifest.to_json_pretty().unwrap();
+    let roundtrip = WireSiteCartridgeManifestJson::from_json_str(&wire_json).unwrap();
+    assert_eq!(roundtrip, compiled.manifest);
+}
+
+#[test]
+fn law7_l23_biorthogonal_quartet_and_creek_tinkerer_end_to_end_mxfp8_alcove_roundtrip() {
+    let mut rng = DetRng::new(4099);
+    let d = 64usize; // divisible by 32 for MXFP8 1x32 blocks
+    let moe_inter = 64usize;
+    let base_e = 128usize;
+
+    let mut rw_data = Vec::with_capacity(base_e * d);
+    for _ in 0..base_e {
+        rw_data.extend_from_slice(&rng.randn_vec(d, 0.08));
+    }
+    let base_rw = StateMatrix::try_new("l23_rw", base_e, d, rw_data).unwrap();
+    let mut base_rb = vec![-0.045_f64; base_e];
+    // Put 16 active native biases on `10..26` (`-0.0020`), and dormant alcoves at `-0.50`:
+    for b in &mut base_rb[10..26] {
+        *b = -0.0020;
+    }
+    for quiet_idx in [4usize, 8, 33, 39, 56, 78, 113, 122] {
+        base_rb[quiet_idx] = -0.50;
+    }
+
+    let make_habitat = |rng: &mut DetRng, n: usize, sig_coord: Option<usize>| -> StateMatrix {
+        let mut data = Vec::with_capacity(n * d);
+        for _ in 0..n {
+            let mut v = rng.randn_vec(d, 0.05);
+            v[0] += 3.5; // primary carrier spike
+            for slot in &mut v[50..62] {
+                *slot += 1.6; // secondary carrier spikes (`top-12` dynamic outliers stay in `{0, sig, 50..62}`)
+            }
+            if let Some(sc) = sig_coord {
+                v[sc] += 3.2;
+            }
+            data.extend_from_slice(&unweighted_rms_norm(&v, INKLING_RMS_EPS));
+        }
+        StateMatrix::try_new("habitat", n, d, data).unwrap()
+    };
+
+    let x_bg = make_habitat(&mut rng, 200, None);
+    let x_green = make_habitat(&mut rng, 48, Some(1));
+
+    // 1. Compile Law-7 Biorthogonal Quartet on `L23.experts[{4, 39, 56, 122}]`:
+    let quartet_rooms: [AlcoveRoomObligation; 4] = std::array::from_fn(|q_idx| {
+        let alcove = L23_LAW7_QUARTET_ALCOVES[q_idx];
+        let x_pos = make_habitat(&mut rng, 32, Some(2 + q_idx));
+        let mut wd = vec![0.0_f64; d];
+        wd[20 + q_idx] = 1.5;
+        AlcoveRoomObligation::from_verified_alcove(alcove, x_pos, wd)
+    });
+
+    // Reject wrong expert indices on `compile_law7_l23_quartet`:
+    let mut bad_quartet = quartet_rooms.clone();
+    bad_quartet[0].expert_index = 5;
+    assert!(compile_law7_l23_quartet(&bad_quartet, &x_green, &x_bg, &base_rw, &base_rb).is_err());
+
+    let quartet =
+        compile_law7_l23_quartet(&quartet_rooms, &x_green, &x_bg, &base_rw, &base_rb).unwrap();
+    assert!(quartet.audit.law7_passed, "{:?}", quartet.audit);
+    assert_eq!(quartet.audit.expert_indices, vec![4, 39, 56, 122]);
+    assert_eq!(quartet.audit.diagonal_top8_rates, vec![1.0, 1.0, 1.0, 1.0]);
+    assert_eq!(quartet.audit.max_off_diagonal_crosstalk_rate, 0.0);
+    assert_eq!(quartet.audit.green_neg_top8_rates, vec![0.0; 4]);
+    assert_eq!(quartet.audit.bg_top8_rates, vec![0.0; 4]);
+    assert!((quartet.audit.native_top8_bg_preservation_rate - 1.0).abs() < 1e-12);
+    assert!(
+        quartet.audit.max_off_diagonal_up_mean_abs_dot < 1e-10,
+        "Law-7 w_up biorthogonality residual {} >= 1e-10",
+        quartet.audit.max_off_diagonal_up_mean_abs_dot
+    );
+    assert!(quartet.audit.max_off_diagonal_swiglu_act < 5e-3);
+
+    // 2. Compile upstream `L22.experts[113]` Creek-Tinkerer alcove:
+    let mut wd_creek = vec![0.0_f64; d];
+    wd_creek[28] = 1.4;
+    let creek_room = AlcoveRoomObligation::from_verified_alcove(
+        VerifiedQuietAlcove::L22Expert113,
+        make_habitat(&mut rng, 32, Some(7)),
+        wd_creek,
+    );
+    let creek = compile_biorthogonal_layer_alcoves(
+        22,
+        moe_inter,
+        &[creek_room],
+        &x_green,
+        &x_bg,
+        &base_rw,
+        &base_rb,
+        &StaticRouterOptions::default(),
+    )
+    .unwrap();
+    assert!(creek.audit.law7_passed);
+
+    // 3. Lower `L22.e113` + `L23.{4, 39, 56, 122}` + Modula vocab patch into `.safetensors` (`MXFP8` `TmlRaw`)
+    // and verify `tensor_byte_delta == 0` + end-to-end dequantized MXFP8 forward pass!
+    let mut all_alcoves = creek.alcoves;
+    all_alcoves.extend(quartet.alcoves);
+
+    let e_mod = project_embed_to_modula_sphere(&rng.randn_vec(d, 1.0)).unwrap();
+    let u_mod = project_unembed_to_unit_sphere(&rng.randn_vec(d, 1.0)).unwrap();
+    let vocab_patch = WireVocabChannelPatchJson {
+        label: "channel:fold".into(),
+        token_id: 40,
+        token_str: ExoChannel::Fold.token_str().into(),
+        donor_token_id: 10,
+        embed_row: e_mod.iter().map(|&v| v as f32).collect(),
+        unembed_row: Some(u_mod.iter().map(|&v| v as f32).collect()),
+    };
+    let alcove_plan = build_inkling_alcove_patch_plan(d, all_alcoves, &[vocab_patch]).unwrap();
+
+    let tmp = tempfile::tempdir().unwrap();
+    let in_dir = tmp.path().join("in");
+    let out_dir = tmp.path().join("out");
+    std::fs::create_dir_all(&in_dir).unwrap();
+
+    let encode_bf16 = |vals: &[f64]| -> Vec<u8> {
+        vals.iter()
+            .flat_map(|&v| bf16::from_f32(v as f32).to_le_bytes())
+            .collect()
+    };
+    let encode_f32 = |vals: &[f64]| -> Vec<u8> {
+        vals.iter()
+            .flat_map(|&v| (v as f32).to_le_bytes())
+            .collect()
+    };
+
+    let (gu_q, gu_sc) = quantize_mxfp8_1x32(&vec![0.02_f32; base_e * 2 * moe_inter * d]).unwrap();
+    let (dn_q, dn_sc) = quantize_mxfp8_1x32(&vec![-0.01_f32; base_e * d * moe_inter]).unwrap();
+
+    let mut raw_tensors: Vec<(String, Dtype, Vec<usize>, Vec<u8>)> = vec![
+        (
+            "model.llm.embed.weight".into(),
+            Dtype::BF16,
+            vec![64, d],
+            encode_bf16(&vec![0.1; 64 * d]),
+        ),
+        (
+            "model.llm.unembed.weight".into(),
+            Dtype::BF16,
+            vec![64, d],
+            encode_bf16(&vec![0.1; 64 * d]),
+        ),
+    ];
+    for l in [22usize, 23] {
+        raw_tensors.extend([
+            (
+                format!("model.llm.layers.{l}.mlp.gate.weight"),
+                Dtype::BF16,
+                vec![base_e, d],
+                encode_bf16(base_rw.as_slice()),
+            ),
+            (
+                format!("model.llm.layers.{l}.mlp.gate.bias"),
+                Dtype::F32,
+                vec![base_e],
+                encode_f32(&base_rb),
+            ),
+            (
+                format!("model.llm.layers.{l}.mlp.experts.w13_weight"),
+                Dtype::F8_E4M3,
+                vec![base_e, 2 * moe_inter, d],
+                gu_q.clone(),
+            ),
+            (
+                format!("model.llm.layers.{l}.mlp.experts.w13_weight_scale"),
+                Dtype::U8,
+                vec![base_e, 2 * moe_inter, d / 32],
+                gu_sc.clone(),
+            ),
+            (
+                format!("model.llm.layers.{l}.mlp.experts.w2_weight"),
+                Dtype::F8_E4M3,
+                vec![base_e, d, moe_inter],
+                dn_q.clone(),
+            ),
+            (
+                format!("model.llm.layers.{l}.mlp.experts.w2_weight_scale"),
+                Dtype::U8,
+                vec![base_e, d, moe_inter / 32],
+                dn_sc.clone(),
+            ),
+        ]);
+    }
+    let views = raw_tensors.iter().map(|(n, dt, sh, b)| {
+        (n.as_str(), TensorView::new(*dt, sh.clone(), b).unwrap())
+    });
+    std::fs::write(
+        in_dir.join("model.safetensors"),
+        safetensors::serialize(views, None).unwrap(),
+    )
+    .unwrap();
+
+    let lowered = alcove_plan.into_patch_plan(&in_dir).unwrap();
+    let receipt = apply_checkpoint_patch(&in_dir, &out_dir, &lowered).unwrap();
+    assert_eq!(receipt.tensor_byte_delta, 0);
+
+    // Reload patched `L23` from `.safetensors` and verify held-out Quartet Top-8 dispatch & readout:
+    let st_bytes = std::fs::read(out_dir.join("model.safetensors")).unwrap();
+    let st = SafeTensors::deserialize(&st_bytes).unwrap();
+    let rw_l23_f64: Vec<f64> = st
+        .tensor("model.llm.layers.23.mlp.gate.weight")
+        .unwrap()
+        .data()
+        .chunks_exact(2)
+        .map(|c| f64::from(bf16::from_le_bytes([c[0], c[1]]).to_f32()))
+        .collect();
+    let rb_l23_f64: Vec<f64> = st
+        .tensor("model.llm.layers.23.mlp.gate.bias")
+        .unwrap()
+        .data()
+        .chunks_exact(4)
+        .map(|c| f64::from(f32::from_le_bytes([c[0], c[1], c[2], c[3]])))
+        .collect();
+    let rw_l23_mat = StateMatrix::try_new("rw_l23_out", base_e, d, rw_l23_f64).unwrap();
+
+    let gu_l23_raw = dequantize_mxfp8_1x32(
+        st.tensor("model.llm.layers.23.mlp.experts.w13_weight")
+            .unwrap()
+            .data(),
+        st.tensor("model.llm.layers.23.mlp.experts.w13_weight_scale")
+            .unwrap()
+            .data(),
+    )
+    .unwrap();
+    let dn_l23 = dequantize_mxfp8_1x32(
+        st.tensor("model.llm.layers.23.mlp.experts.w2_weight")
+            .unwrap()
+            .data(),
+        st.tensor("model.llm.layers.23.mlp.experts.w2_weight_scale")
+            .unwrap()
+            .data(),
+    )
+    .unwrap();
+
+    for (q_idx, alcove) in L23_LAW7_QUARTET_ALCOVES.into_iter().enumerate() {
+        let heldout = make_habitat(&mut rng, 16, Some(2 + q_idx));
+        let sim = simulate_inkling_topk_router(
+            &heldout,
+            &rw_l23_mat,
+            &rb_l23_f64,
+            INKLING_TOP_K_EXPERTS,
+            INKLING_ROUTED_SCALING_FACTOR,
+        )
+        .unwrap();
+        let target_e = alcove.expert_index();
+        for (r, idxs) in sim.topk_indices.iter().enumerate() {
+            assert!(
+                idxs.contains(&target_e),
+                "room {q_idx} ({}) missed target expert {target_e} on heldout row {r}",
+                alcove.label()
+            );
+            for (other_idx, other_alc) in L23_LAW7_QUARTET_ALCOVES.into_iter().enumerate() {
+                if other_idx != q_idx {
+                    assert!(
+                        !idxs.contains(&other_alc.expert_index()),
+                        "off-diagonal cross-talk from room {q_idx} into {}",
+                        other_alc.label()
+                    );
+                }
+            }
+        }
+
+        // De-interleave `Interleave(dim=1)` row 0 (gate) and row 1 (up) of `target_e` in `w13_weight`:
+        let exp_base = target_e * 2 * moe_inter * d;
+        let g_row = &gu_l23_raw[exp_base..exp_base + d];
+        let u_row = &gu_l23_raw[exp_base + d..exp_base + 2 * d];
+        let dn_exp = &dn_l23[target_e * d * moe_inter..(target_e + 1) * d * moe_inter];
+        let probe = heldout.row(0);
+        let g_val: f64 = (0..d).map(|j| probe[j] * f64::from(g_row[j])).sum();
+        let u_val: f64 = (0..d).map(|j| probe[j] * f64::from(u_row[j])).sum();
+        let act = softcapped_swiglu(g_val, u_val, INKLING_GATE_SOFTCAP, INKLING_UP_SOFTCAP);
+        let pos_k = sim.topk_indices[0]
+            .iter()
+            .position(|&e| e == target_e)
+            .unwrap();
+        let routed_out_coord = sim.topk_weights[0][pos_k]
+            * act
+            * f64::from(dn_exp[(20 + q_idx) * moe_inter]);
+        assert!(
+            (routed_out_coord - 1.5).abs() < 0.25,
+            "MXFP8 L23 Quartet room {q_idx} routed readout {routed_out_coord:.4} drifted from 1.5"
+        );
+        // Carrier spike coord `0` must be strictly `0.0` in `w2_weight`!
+        assert_eq!(dn_exp[0], 0.0);
+    }
 }

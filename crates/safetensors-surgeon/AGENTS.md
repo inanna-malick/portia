@@ -1,6 +1,6 @@
 # `safetensors-surgeon` — Agent Map (`crates/safetensors-surgeon/AGENTS.md`)
 
-`safetensors-surgeon` is a standalone, bounded-memory Rust library (`#![deny(unsafe_op_in_unsafe_fn)]`, `#![warn(clippy::undocumented_unsafe_blocks)]`) for reading, widening (`2D` `Qwen3.5` SwiGLU slots and `3D` `Inkling-2-Mini` `MXFP8` / `NVFP4` / `BF16` MoE experts), replacing untied vocabulary rows, and rewriting special-token tokenizers on single-file (`model.safetensors`) or sharded (`model.safetensors.index.json`) HuggingFace `.safetensors` checkpoints without PyTorch.
+`safetensors-surgeon` is a standalone, bounded-memory Rust library (`#![deny(unsafe_op_in_unsafe_fn)]`, `#![warn(clippy::undocumented_unsafe_blocks)]`) for reading, widening (`2D` `Qwen3.5` SwiGLU slots and `3D` `Inkling-2-Mini` `MXFP8` / `NVFP4` / `BF16` MoE experts), furnishing native dormant MoE alcoves in-place with zero parameter widening (`tensor_byte_delta == 0`), replacing Modula-projected untied vocabulary rows ($S^{d-1}(\sqrt{d}) \times S^{d-1}(1.0)$), and rewriting special-token tokenizers on single-file (`model.safetensors`) or sharded (`model.safetensors.index.json`) HuggingFace `.safetensors` checkpoints without PyTorch.
 
 ---
 
@@ -11,14 +11,19 @@
   - `TensorEdit`:
     - `AddDense2D` (`[R, C] -> [R, C]` shape-preserving float delta)
     - `ReplaceRows2D { rows_by_index: BTreeMap<usize, Vec<f32>> }` (`[R, C] -> [R, C]` streaming sparse row replacement over `BF16` / `F16` / `F32`, preserving untouched rows verbatim from the `8 MiB` mmap window)
+    - `ReplaceMatrix2D { rows, cols, data_bytes }` (`[R, C] -> [R, C]` raw-byte 2D replacement over `BF16`, `F16`, `F32`, `F8_E4M3`, and `U8` for `HfSplit` 2D per-expert weights and `MXFP8` scales)
+    - `ReplaceVec1D { values_by_index: BTreeMap<usize, f32> }` (`[N] -> [N]` streaming sparse 1D element replacement for post-sigmoid `router_bias` / `amax`)
+    - `ReplaceExperts3D { slices_by_index: BTreeMap<usize, Vec<u8>> }` (`[E, D1, D2] -> [E, D1, D2]` zero-widening sparse 3D expert slice replacement over `BF16`, `F16`, `F32`, `F8_E4M3`, and `U8`)
     - `AppendRows2D { fill: RowFill }` (`[R, C] -> [R + K, C]`)
     - `AppendCols2D { fill: ColFill }` (`[R, C] -> [R, C + K]`)
     - `AppendVec1D { fill: RowFill }` (`[N] -> [N + K]` 1D vector widening for post-sigmoid router biases and per-expert `amax` / `global_scale`)
     - `AppendExperts3D { fill: RawSliceFill }` (`[E, D1, D2] -> [E + K, D1, D2]` axis-0 expert widening over `BF16`, `F16`, `F32`, `F8_E4M3`, and `U8`, with zero-allocation `RawSliceFill::Zeros` and `RawSliceFill::RepeatedByte` variants)
 - **2D SwiGLU MLP Widening (`MlpWidenPlan`):**
   - `MlpWidenPlan`, `LayerMlpAppendSpec`, and `MlpWideningScope` (`UniformAllLayers` vs. `TargetLayersOnly`), lowered via `MlpWidenPlan::into_patch_plan()` (`src/plan.rs`).
-- **3D `Inkling-2-Mini` (`Inkling2Loop`) MoE Widening, `MXFP8` Codec, & Zero-Resize Tokenizer (`src/inkling/`):**
+- **3D `Inkling-2-Mini` (`Inkling2Loop`) MoE Widening, Dormant Alcove Surgery, Modula Projection, `MXFP8` Codec, & Zero-Resize Tokenizer (`src/inkling/`):**
   - `quantize_mxfp8_1x32`, `quantize_mxfp8_1x32_into`, `dequantize_mxfp8_1x32`, `encode_f8_e4m3fn`, `decode_f8_e4m3fn`, and `e8m0_to_f32` (`OCP MXFP8` `E4M3` max `448.0`, `1x32` trailing-axis blocks, `E8M0` `2^(scale - 127)`, neutral `scale = 127` / `0x00` on zero blocks).
+  - `project_modula_embed_row` ($S^{d-1}(\sqrt{d})$, `48.0000` at $d = 2304$), `project_modula_unembed_row` ($S^{d-1}(1.0)$), `verify_modula_vocab_patch_norms`, and `VocabRowPatchSpec::new_modula_projected`.
+  - `VerifiedQuietAlcove` (`L18.e4`, `L18.e78`, `L20.e33`, `L21.e8`, `L22.e113`, and `L23.{4, 39, 56, 122}`), `L23_LAW7_QUARTET_ALCOVES`, `UPSTREAM_QUIET_ALCOVES`, `InklingAlcovePayload` (`SingleSlot`, `MultiSlice`), `InklingDormantAlcoveSpec`, `AlcoveRouterBiasGate` ($-1.0 < b_e < b_{(8),\text{untouched}} - \varepsilon_{\text{bg}}$), and `InklingAlcovePatchPlan::into_patch_plan(checkpoint_dir)` (`tensor_byte_delta == 0` across `Stacked3D`, `HfSplitFused2D`, and `HfSplitSeparate2D` in `MXFP8` and `BF16`/`F16`/`F32`).
   - `InklingKeyLayout` (`TmlRaw`, `HfConditionalGen`, `HfCausalLm`), `detect_inkling_key_layout`, `GateUpPacking` (`AutoFromCheckpoint`, `ConcatenatedHalves`, `InterleavedPairs`), `VocabRowPatchSpec`, `InklingExpertPayload` (`SingleSlotPerExpert`, `MultiSlicePerExpert`), `InklingLayerExpertSpec`, and `InklingMoEWidenPlan::into_patch_plan(checkpoint_dir)`.
   - `patch_inkling_tokenizer_dir(input_dir, output_dir, specs: &[SpecialTokenRewriteSpec]) -> Result<RewrittenSpecialTokens, SurgeonError>` — zero-resize special-token rewriter for `tokenizer.json`, `tokenizer_config.json`, and optional `special_tokens_map.json` (`14` rewritten unused special tokens in the `15`-token Parent-Hub ISA; rejecting `INKLING_IMAGE_TOKEN_ID = 200_054`, `>= INKLING_UNPADDED_VOCAB_SIZE = 200_058`, collisions, and vocabulary length changes).
 - **Execution & Receipts:**
@@ -30,7 +35,8 @@
 ## Internal Module Map (`<= 8` `.rs` Files per Directory)
 
 - `src/plan.rs` — Lowers 2D `MlpWidenPlan` into a validated `CheckpointPatchPlan`.
-- `src/inkling/mod.rs` — Public surface for `Inkling-2-Mini` `MXFP8` quantization, 3D MoE lowering, and tokenizer surgery:
+- `src/inkling/mod.rs` — Public surface for `Inkling-2-Mini` `MXFP8` quantization, 3D MoE lowering, zero-widening alcove surgery, Modula hypersphere projection, and tokenizer surgery (`5 <= 8` `.rs` files):
+  - `src/inkling/alcove.rs` — Modula hypersphere projections ($S^{d-1}(\sqrt{d}) \times S^{d-1}(1.0)$), `VerifiedQuietAlcove`, `AlcoveRouterBiasGate`, and zero-widening `InklingAlcovePatchPlan` across `Stacked3D` and `HfSplit` (`MXFP8` and `BF16`/`F16`/`F32`).
   - `src/inkling/mxfp8.rs` — Bit-exact `OCP MXFP8` (`F8_E4M3` + `E8M0` `1x32`) encoder and decoder.
   - `src/inkling/plan.rs` — Header-only discovery and lowering of `InklingMoEWidenPlan` across `TmlRaw` (`w13_weight` / `_scale` / `_amax` with `Interleave(dim=1)` row pairing) and HuggingFace (`.blocks` / `.scales` / `.global_scale` and dense `BF16` / `F16` / `F32`) checkpoints.
   - `src/inkling/tokenizer.rs` — Zero-resize `patch_inkling_tokenizer_dir` with `image_token` (`200_054`) and collision guards.

@@ -95,7 +95,7 @@ pub enum GateUpPacking {
 impl GateUpPacking {
     #[inline]
     #[must_use]
-    fn resolve(self, gu_data_key: &str) -> ResolvedGateUpPacking {
+    pub(super) fn resolve(self, gu_data_key: &str) -> ResolvedGateUpPacking {
         match self {
             Self::ConcatenatedHalves => ResolvedGateUpPacking::ConcatenatedHalves,
             Self::InterleavedPairs => ResolvedGateUpPacking::InterleavedPairs,
@@ -111,7 +111,7 @@ impl GateUpPacking {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ResolvedGateUpPacking {
+pub(super) enum ResolvedGateUpPacking {
     ConcatenatedHalves,
     InterleavedPairs,
 }
@@ -272,7 +272,7 @@ struct ResolvedLayerKeys {
     per_expert_aux: Vec<String>,
 }
 
-fn load_checkpoint_headers(
+pub(super) fn load_checkpoint_headers(
     checkpoint_dir: &Path,
 ) -> Result<BTreeMap<String, TensorInfo>, SurgeonError> {
     let (index, weight_map, shard_names) = discover(checkpoint_dir)?;
@@ -424,7 +424,7 @@ fn resolve_layer_keys(
     })
 }
 
-fn check_finite_slice(
+pub(super) fn check_finite_slice(
     name: &str,
     values: &[f32],
     cols: usize,
@@ -441,7 +441,7 @@ fn check_finite_slice(
     Ok(())
 }
 
-fn encode_dense_row_into(
+pub(super) fn encode_dense_row_into(
     name: &str,
     dtype: Dtype,
     row_values: &[f32],
@@ -971,7 +971,7 @@ fn lower_inkling_plan(
     Ok(patch_plan)
 }
 
-fn validate_mxfp8_scale_header(
+pub(super) fn validate_mxfp8_scale_header(
     name: &str,
     info: &TensorInfo,
     expected_e: usize,

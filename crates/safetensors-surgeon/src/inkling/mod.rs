@@ -1,10 +1,17 @@
 //! `Inkling-2-Mini` (`Inkling2Loop`) `MXFP8` `1x32` codec, 3D MoE widening planner,
-//! untied vocabulary row surgery, and zero-resize special-token tokenizer rewriter.
+//! zero-widening in-place native MoE alcove surgeon, Modula hypersphere vocabulary
+//! row projection, and zero-resize special-token tokenizer rewriter.
 
+mod alcove;
 mod mxfp8;
 mod plan;
 mod tokenizer;
 
+pub use alcove::{
+    project_modula_embed_row, project_modula_unembed_row, verify_modula_vocab_patch_norms,
+    AlcoveRouterBiasGate, InklingAlcovePatchPlan, InklingAlcovePayload, InklingDormantAlcoveSpec,
+    VerifiedQuietAlcove, L23_LAW7_QUARTET_ALCOVES, UPSTREAM_QUIET_ALCOVES,
+};
 pub use mxfp8::{
     decode_f8_e4m3fn, dequantize_mxfp8_1x32, e8m0_to_f32, encode_f8_e4m3fn, quantize_mxfp8_1x32,
     quantize_mxfp8_1x32_into, MXFP8_BLOCK_SIZE, MXFP8_E4M3_MAX, MXFP8_NEUTRAL_SCALE_E8M0,

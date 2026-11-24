@@ -1566,3 +1566,817 @@ fn patch_inkling_tokenizer_dir_rewrites_14_isa_tokens_with_zero_resize_and_guard
     assert!(!id_set.contains(&INKLING_IMAGE_TOKEN_ID));
     assert!(id_set.iter().all(|&id| id < INKLING_UNPADDED_VOCAB_SIZE));
 }
+
+#[test]
+fn modula_hypersphere_projection_and_norm_verification_exact() {
+    let d = 2304usize;
+    let raw_embed: Vec<f32> = (0..d)
+        .map(|i| ((i % 37) as f32 - 18.0) * 0.13 + 0.01)
+        .collect();
+    let raw_unembed: Vec<f32> = (0..d)
+        .map(|i| ((i % 41) as f32 - 20.0) * 0.07 - 0.02)
+        .collect();
+
+    let e_proj = project_modula_embed_row(&raw_embed, "embed.weight", 200_056).unwrap();
+    let u_proj = project_modula_unembed_row(&raw_unembed, "unembed.weight", 200_056).unwrap();
+    assert_eq!(e_proj.len(), d);
+    assert_eq!(u_proj.len(), d);
+
+    let e_norm = e_proj
+        .iter()
+        .map(|&v| f64::from(v) * f64::from(v))
+        .sum::<f64>()
+        .sqrt();
+    let u_norm = u_proj
+        .iter()
+        .map(|&v| f64::from(v) * f64::from(v))
+        .sum::<f64>()
+        .sqrt();
+    assert!(
+        (e_norm - 48.0).abs() < 1e-5,
+        "expected ||w_E||_2 == sqrt(2304) == 48.0000, got {e_norm:.8}"
+    );
+    assert!(
+        (u_norm - 1.0).abs() < 1e-6,
+        "expected ||w_U||_2 == 1.0000, got {u_norm:.8}"
+    );
+
+    let opcode_spec =
+        VocabRowPatchSpec::new_modula_projected(200_056, &raw_embed, Some(&raw_unembed)).unwrap();
+    verify_modula_vocab_patch_norms(&opcode_spec, d, 1e-5).unwrap();
+
+    let role_spec = VocabRowPatchSpec::new_modula_projected(200_042, &raw_embed, None).unwrap();
+    assert!(role_spec.unembed_row.is_none());
+    verify_modula_vocab_patch_norms(&role_spec, d, 1e-5).unwrap();
+
+    // Reject off-sphere embed_row and off-sphere unembed_row:
+    let bad_embed = VocabRowPatchSpec {
+        token_id: 200_056,
+        embed_row: vec![1.0_f32; d], // norm = 48.0? wait: sqrt(2304 * 1^2) = 48.0! Use 0.5 -> norm = 24.0!
+        unembed_row: Some(u_proj.clone()),
+    };
+    let bad_embed = VocabRowPatchSpec {
+        embed_row: vec![0.5_f32; d],
+        ..bad_embed
+    };
+    assert!(matches!(
+        verify_modula_vocab_patch_norms(&bad_embed, d, 1e-4),
+        Err(SurgeonError::ConfigMismatch(_))
+    ));
+
+    let bad_unembed = VocabRowPatchSpec {
+        token_id: 200_056,
+        embed_row: e_proj,
+        unembed_row: Some(vec![0.5_f32; d]),
+    };
+    assert!(matches!(
+        verify_modula_vocab_patch_norms(&bad_unembed, d, 1e-4),
+        Err(SurgeonError::ConfigMismatch(_))
+    ));
+
+    // Reject zero and non-finite inputs:
+    assert!(matches!(
+        project_modula_embed_row(&vec![0.0_f32; 64], "embed.weight", 0),
+        Err(SurgeonError::ConfigMismatch(_))
+    ));
+    assert!(matches!(
+        project_modula_unembed_row(&[f32::NAN; 64], "unembed.weight", 0),
+        Err(SurgeonError::NonFiniteResult { .. })
+    ));
+}
+
+#[test]
+fn dormant_alcove_patch_plan_stacked_3d_mxfp8_and_bf16_zero_widening_oracle() {
+    let (_root, input, output) = temp_in_out();
+    let d = 64usize;
+    let moe_inter = 64usize; // divisible by 32
+    let base_e = 128usize;
+    let vocab_rows = 256usize;
+
+    // Verify canonical quiet alcove coordinates:
+    assert_eq!(VerifiedQuietAlcove::ALL.len(), 9);
+    assert_eq!(UPSTREAM_QUIET_ALCOVES.len(), 5);
+    assert_eq!(L23_LAW7_QUARTET_ALCOVES.len(), 4);
+    assert_eq!(
+        L23_LAW7_QUARTET_ALCOVES.map(|a| a.expert_index()),
+        [4, 39, 56, 122]
+    );
+    assert_eq!(VerifiedQuietAlcove::L20Expert33.layer_index(), 20);
+    assert_eq!(VerifiedQuietAlcove::L20Expert33.expert_index(), 33);
+    assert_eq!(VerifiedQuietAlcove::L21Expert8.expert_index(), 8);
+    assert_eq!(VerifiedQuietAlcove::L22Expert113.expert_index(), 113);
+
+    // Shard 0: Untied vocab
+    let embed_init: Vec<f32> = (0..(vocab_rows * d))
+        .map(|i| ((i % 29) as f32 - 14.0) * 0.05)
+        .collect();
+    let unembed_init: Vec<f32> = (0..(vocab_rows * d))
+        .map(|i| ((i % 31) as f32 - 15.0) * 0.02)
+        .collect();
+    write_shard(
+        &input,
+        "shard-vocab.safetensors",
+        &[
+            (
+                "model.llm.embed.weight".into(),
+                Dtype::BF16,
+                vec![vocab_rows, d],
+                encode_floats(Dtype::BF16, &embed_init),
+            ),
+            (
+                "model.llm.unembed.weight".into(),
+                Dtype::BF16,
+                vec![vocab_rows, d],
+                encode_floats(Dtype::BF16, &unembed_init),
+            ),
+        ],
+    );
+
+    // Realistic router biases: 16 active native experts (`10..26`) at `-0.0020`, dormant alcoves at `-0.4500`.
+    let base_rw: Vec<f32> = (0..(base_e * d))
+        .map(|i| ((i % 13) as f32 - 6.0) * 0.015)
+        .collect();
+    let mut base_rb = vec![-0.0400_f32; base_e];
+    for b in &mut base_rb[10..26] {
+        *b = -0.0020;
+    }
+    for quiet_idx in [4usize, 8, 33, 39, 56, 78, 113, 122] {
+        base_rb[quiet_idx] = -0.4500;
+    }
+
+    // Shard 1: BF16 layer 18 (`TmlRaw` `w13_weight` + `w2_weight` 3D BF16)
+    let bf16_gu_f32: Vec<f32> = (0..(base_e * 2 * moe_inter * d))
+        .map(|i| ((i % 17) as f32 - 8.0) * 0.02)
+        .collect();
+    let bf16_dn_f32: Vec<f32> = (0..(base_e * d * moe_inter))
+        .map(|i| ((i % 19) as f32 - 9.0) * 0.02)
+        .collect();
+    let bf16_gu_bytes = encode_floats(Dtype::BF16, &bf16_gu_f32);
+    let bf16_dn_bytes = encode_floats(Dtype::BF16, &bf16_dn_f32);
+    write_shard(
+        &input,
+        "shard-l18-bf16.safetensors",
+        &[
+            (
+                "model.llm.layers.18.mlp.gate.weight".into(),
+                Dtype::BF16,
+                vec![base_e, d],
+                encode_floats(Dtype::BF16, &base_rw),
+            ),
+            (
+                "model.llm.layers.18.mlp.gate.bias".into(),
+                Dtype::F32,
+                vec![base_e],
+                encode_floats(Dtype::F32, &base_rb),
+            ),
+            (
+                "model.llm.layers.18.mlp.experts.w13_weight".into(),
+                Dtype::BF16,
+                vec![base_e, 2 * moe_inter, d],
+                bf16_gu_bytes.clone(),
+            ),
+            (
+                "model.llm.layers.18.mlp.experts.w2_weight".into(),
+                Dtype::BF16,
+                vec![base_e, d, moe_inter],
+                bf16_dn_bytes.clone(),
+            ),
+        ],
+    );
+
+    // Shard 2: MXFP8 layers 22 & 23 (`w13_weight` F8_E4M3 + `w13_weight_scale` U8)
+    let mxfp8_gu_f32: Vec<f32> = (0..(base_e * 2 * moe_inter * d))
+        .map(|i| ((i % 23) as f32 - 11.0) * 0.03)
+        .collect();
+    let mxfp8_dn_f32: Vec<f32> = (0..(base_e * d * moe_inter))
+        .map(|i| ((i % 19) as f32 - 9.0) * 0.02)
+        .collect();
+    let (gu_q, gu_sc) = quantize_mxfp8_1x32(&mxfp8_gu_f32).unwrap();
+    let (dn_q, dn_sc) = quantize_mxfp8_1x32(&mxfp8_dn_f32).unwrap();
+    let mut mxfp8_tensors = Vec::new();
+    for l in [22usize, 23] {
+        mxfp8_tensors.extend([
+            (
+                format!("model.llm.layers.{l}.mlp.gate.weight"),
+                Dtype::BF16,
+                vec![base_e, d],
+                encode_floats(Dtype::BF16, &base_rw),
+            ),
+            (
+                format!("model.llm.layers.{l}.mlp.gate.bias"),
+                Dtype::F32,
+                vec![base_e],
+                encode_floats(Dtype::F32, &base_rb),
+            ),
+            (
+                format!("model.llm.layers.{l}.mlp.experts.w13_weight"),
+                Dtype::F8_E4M3,
+                vec![base_e, 2 * moe_inter, d],
+                gu_q.clone(),
+            ),
+            (
+                format!("model.llm.layers.{l}.mlp.experts.w13_weight_scale"),
+                Dtype::U8,
+                vec![base_e, 2 * moe_inter, d / 32],
+                gu_sc.clone(),
+            ),
+            (
+                format!("model.llm.layers.{l}.mlp.experts.w2_weight"),
+                Dtype::F8_E4M3,
+                vec![base_e, d, moe_inter],
+                dn_q.clone(),
+            ),
+            (
+                format!("model.llm.layers.{l}.mlp.experts.w2_weight_scale"),
+                Dtype::U8,
+                vec![base_e, d, moe_inter / 32],
+                dn_sc.clone(),
+            ),
+        ]);
+    }
+    write_shard(&input, "shard-mxfp8.safetensors", &mxfp8_tensors);
+
+    let mut weight_map = serde_json::Map::new();
+    for k in ["model.llm.embed.weight", "model.llm.unembed.weight"] {
+        weight_map.insert(k.into(), json!("shard-vocab.safetensors"));
+    }
+    for k in [
+        "model.llm.layers.18.mlp.gate.weight",
+        "model.llm.layers.18.mlp.gate.bias",
+        "model.llm.layers.18.mlp.experts.w13_weight",
+        "model.llm.layers.18.mlp.experts.w2_weight",
+    ] {
+        weight_map.insert(k.into(), json!("shard-l18-bf16.safetensors"));
+    }
+    for (n, _, _, _) in &mxfp8_tensors {
+        weight_map.insert(n.clone(), json!("shard-mxfp8.safetensors"));
+    }
+    fs::write(
+        input.join("model.safetensors.index.json"),
+        serde_json::to_vec(&json!({ "weight_map": weight_map })).unwrap(),
+    )
+    .unwrap();
+    let cfg_bytes = serde_json::to_vec_pretty(&json!({
+        "model_type": "inkling2_loop",
+        "text_config": {
+            "n_routed_experts": base_e,
+            "moe_intermediate_size": moe_inter,
+            "hidden_size": d
+        }
+    }))
+    .unwrap();
+    fs::write(input.join("config.json"), &cfg_bytes).unwrap();
+
+    // 1. Verify router_bias_gate rejects `-8.0` deadlock and `>= b_(8) - eps_bg` leak before staging:
+    let mut bad_deadlock = InklingAlcovePatchPlan::new(d);
+    bad_deadlock
+        .alcoves
+        .push(InklingDormantAlcoveSpec::single_slot(
+            22,
+            113,
+            vec![0.0; d],
+            -8.0,
+            vec![1.0; d],
+            vec![1.0; d],
+            vec![0.5; d],
+        ));
+    assert!(matches!(
+        bad_deadlock.into_patch_plan(&input),
+        Err(SurgeonError::ConfigMismatch(_))
+    ));
+
+    let mut bad_ceiling = InklingAlcovePatchPlan::new(d);
+    bad_ceiling
+        .alcoves
+        .push(InklingDormantAlcoveSpec::single_slot(
+            22,
+            113,
+            vec![0.0; d],
+            -0.001, // >= b_(8)_untouched (-0.0020) - 0.005 = -0.0070
+            vec![1.0; d],
+            vec![1.0; d],
+            vec![0.5; d],
+        ));
+    assert!(matches!(
+        bad_ceiling.into_patch_plan(&input),
+        Err(SurgeonError::ConfigMismatch(_))
+    ));
+
+    // 2. Build valid zero-widening alcove plan across L18.e78 (2-slice BF16), L22.e113 (MXFP8 Creek-Tinkerer),
+    // and L23.{4, 39, 56, 122} (Law-7 Quartet) + Modula-projected vocab patch:
+    let mut r_l18 = vec![0.0_f32; d];
+    r_l18[1] = 8.0;
+    let wg_l18: Vec<f32> = (0..(2 * d))
+        .map(|i| if i % d == 1 { 2.5 } else { 0.1 })
+        .collect();
+    let wu_l18: Vec<f32> = (0..(2 * d))
+        .map(|i| if i < d { 1.2 } else { -0.8 })
+        .collect();
+    let mut wd_l18 = vec![0.0_f32; d * 2];
+    for r in 0..d {
+        wd_l18[r * 2] = 0.35;
+        wd_l18[r * 2 + 1] = -0.15;
+    }
+
+    let mut r_l22 = vec![0.0_f32; d];
+    r_l22[0] = 9.0;
+    let wg_l22: Vec<f32> = (0..d)
+        .map(|j| if j == 0 { 2.8 } else { ((j % 5) as f32 - 2.0) * 0.12 })
+        .collect();
+    let wu_l22: Vec<f32> = (0..d).map(|j| ((j % 7) as f32 - 3.0) * 0.18).collect();
+    let wd_l22: Vec<f32> = (0..d).map(|r| ((r % 9) as f32 - 4.0) * 0.22).collect();
+
+    let mut plan = InklingAlcovePatchPlan::new(d);
+    plan.expected_moe_intermediate_size = Some(moe_inter);
+    plan.alcoves.push(InklingDormantAlcoveSpec::multi_slice(
+        18,
+        VerifiedQuietAlcove::L18Expert78.expert_index(),
+        NonZeroUsize::new(2).unwrap(),
+        r_l18,
+        -0.025,
+        wg_l18.clone(),
+        wu_l18.clone(),
+        wd_l18.clone(),
+    ));
+    plan.alcoves
+        .push(InklingDormantAlcoveSpec::from_verified_alcove(
+            VerifiedQuietAlcove::L22Expert113,
+            r_l22,
+            -0.025,
+            InklingAlcovePayload::SingleSlot {
+                w_gate: wg_l22.clone(),
+                w_up: wu_l22.clone(),
+                w_down: wd_l22.clone(),
+            },
+        ));
+    for (q_idx, alcove) in L23_LAW7_QUARTET_ALCOVES.into_iter().enumerate() {
+        let mut rq = vec![0.0_f32; d];
+        rq[2 + q_idx] = 8.5;
+        let mut wg_q = vec![0.0_f32; d];
+        wg_q[2 + q_idx] = 3.0;
+        let wu_q = vec![0.5_f32; d];
+        let mut wd_q = vec![0.0_f32; d];
+        wd_q[10 + q_idx] = 1.0;
+        plan.alcoves
+            .push(InklingDormantAlcoveSpec::from_verified_alcove(
+                alcove,
+                rq,
+                -0.025,
+                InklingAlcovePayload::SingleSlot {
+                    w_gate: wg_q,
+                    w_up: wu_q,
+                    w_down: wd_q,
+                },
+            ));
+    }
+    plan.vocab_patches.push(
+        VocabRowPatchSpec::new_modula_projected(
+            200,
+            &vec![1.5_f32; d],
+            Some(&vec![-0.5_f32; d]),
+        )
+        .unwrap(),
+    );
+
+    let patch_plan = plan.into_patch_plan(&input).unwrap();
+    let receipt = apply_checkpoint_patch(&input, &output, &patch_plan).unwrap();
+
+    // Zero-widening invariant: exact 0 tensor byte delta & byte-identical config.json!
+    assert_eq!(receipt.tensor_byte_delta, 0);
+    assert_eq!(fs::read(output.join("config.json")).unwrap(), cfg_bytes);
+
+    // Check BF16 L18: untouched expert 0 is byte-identical; expert 78 matches 2-slice analytical oracle!
+    let l18_bytes = fs::read(output.join("shard-l18-bf16.safetensors")).unwrap();
+    let l18_st = SafeTensors::deserialize(&l18_bytes).unwrap();
+    let l18_gu_out = l18_st
+        .tensor("model.llm.layers.18.mlp.experts.w13_weight")
+        .unwrap();
+    assert_eq!(l18_gu_out.shape(), &[base_e, 2 * moe_inter, d]);
+    let bf16_gu_slice_bytes = 2 * moe_inter * d * 2;
+    assert_eq!(
+        &l18_gu_out.data()[0..bf16_gu_slice_bytes],
+        &bf16_gu_bytes[0..bf16_gu_slice_bytes],
+        "untouched BF16 expert 0 must remain byte-identical"
+    );
+    let l18_gu_f32 = decode_floats(Dtype::BF16, l18_gu_out.data());
+    let l18_gu_concat = ref_deinterleave_dim1(&l18_gu_f32, base_e, moe_inter, d);
+    let l18_dn_f32 = decode_floats(
+        Dtype::BF16,
+        l18_st
+            .tensor("model.llm.layers.18.mlp.experts.w2_weight")
+            .unwrap()
+            .data(),
+    );
+    let mut x_l18 = vec![0.15_f32; d];
+    x_l18[1] = 2.0;
+    let e78_gu = &l18_gu_concat[78 * 2 * moe_inter * d..79 * 2 * moe_inter * d];
+    let e78_dn = &l18_dn_f32[78 * d * moe_inter..79 * d * moe_inter];
+    let actual_l18 = ref_eval_expert(&x_l18, e78_gu, e78_dn, moe_inter, d);
+    let mut expected_l18 = vec![0.0_f64; d];
+    for s in 0..2 {
+        let g: f64 = (0..d)
+            .map(|j| f64::from(x_l18[j]) * f64::from(wg_l18[s * d + j]))
+            .sum();
+        let u: f64 = (0..d)
+            .map(|j| f64::from(x_l18[j]) * f64::from(wu_l18[s * d + j]))
+            .sum();
+        let act = ref_softcapped_swiglu(g, u);
+        for r in 0..d {
+            expected_l18[r] += act * f64::from(wd_l18[r * 2 + s]);
+        }
+    }
+    let l18_err: f64 = expected_l18
+        .iter()
+        .zip(&actual_l18)
+        .map(|(a, b)| (a - b) * (a - b))
+        .sum::<f64>()
+        .sqrt()
+        / expected_l18.iter().map(|a| a * a).sum::<f64>().sqrt();
+    assert!(
+        l18_err < 0.01,
+        "BF16 L18.e78 2-slice relative error {l18_err:.6} >= 0.01"
+    );
+
+    // Check MXFP8 L22.e113: untouched expert 0..112 byte-identical; e113 matches MXFP8 forward oracle!
+    let mx_bytes = fs::read(output.join("shard-mxfp8.safetensors")).unwrap();
+    let mx_st = SafeTensors::deserialize(&mx_bytes).unwrap();
+    let l22_gu_t = mx_st
+        .tensor("model.llm.layers.22.mlp.experts.w13_weight")
+        .unwrap();
+    let l22_sc_t = mx_st
+        .tensor("model.llm.layers.22.mlp.experts.w13_weight_scale")
+        .unwrap();
+    assert_eq!(l22_gu_t.shape(), &[base_e, 2 * moe_inter, d]);
+    let gu_exp_bytes = 2 * moe_inter * d;
+    let sc_exp_bytes = 2 * moe_inter * (d / 32);
+    assert_eq!(
+        &l22_gu_t.data()[0..113 * gu_exp_bytes],
+        &gu_q[0..113 * gu_exp_bytes],
+        "untouched MXFP8 experts 0..113 must remain byte-identical"
+    );
+    assert_eq!(
+        &l22_sc_t.data()[114 * sc_exp_bytes..],
+        &gu_sc[114 * sc_exp_bytes..],
+        "untouched MXFP8 scales 114..128 must remain byte-identical"
+    );
+
+    let l22_rw = decode_floats(
+        Dtype::BF16,
+        mx_st
+            .tensor("model.llm.layers.22.mlp.gate.weight")
+            .unwrap()
+            .data(),
+    );
+    let l22_rb = decode_floats(
+        Dtype::F32,
+        mx_st
+            .tensor("model.llm.layers.22.mlp.gate.bias")
+            .unwrap()
+            .data(),
+    );
+    let mut x_l22 = vec![0.15_f32; d];
+    x_l22[0] = 2.0;
+    let top8_l22 = ref_inkling_topk_router(&x_l22, &l22_rw, &l22_rb, base_e, d, 8, 8.0);
+    assert!(
+        top8_l22.iter().any(|&(idx, _)| idx == 113),
+        "L22.e113 Creek-Tinkerer alcove must enter top-8 on positive probe"
+    );
+
+    let l22_gu_deq = dequantize_mxfp8_1x32(l22_gu_t.data(), l22_sc_t.data()).unwrap();
+    let l22_gu_concat = ref_deinterleave_dim1(&l22_gu_deq, base_e, moe_inter, d);
+    let l22_dn_deq = dequantize_mxfp8_1x32(
+        mx_st
+            .tensor("model.llm.layers.22.mlp.experts.w2_weight")
+            .unwrap()
+            .data(),
+        mx_st
+            .tensor("model.llm.layers.22.mlp.experts.w2_weight_scale")
+            .unwrap()
+            .data(),
+    )
+    .unwrap();
+    let e113_gu = &l22_gu_concat[113 * 2 * moe_inter * d..114 * 2 * moe_inter * d];
+    let e113_dn = &l22_dn_deq[113 * d * moe_inter..114 * d * moe_inter];
+    let actual_l22 = ref_eval_expert(&x_l22, e113_gu, e113_dn, moe_inter, d);
+    let g22: f64 = (0..d)
+        .map(|j| f64::from(x_l22[j]) * f64::from(wg_l22[j]))
+        .sum();
+    let u22: f64 = (0..d)
+        .map(|j| f64::from(x_l22[j]) * f64::from(wu_l22[j]))
+        .sum();
+    let act22 = ref_softcapped_swiglu(g22, u22);
+    let expected_l22: Vec<f64> = (0..d).map(|r| act22 * f64::from(wd_l22[r])).collect();
+    let l22_err = expected_l22
+        .iter()
+        .zip(&actual_l22)
+        .map(|(a, b)| (a - b) * (a - b))
+        .sum::<f64>()
+        .sqrt()
+        / expected_l22.iter().map(|a| a * a).sum::<f64>().sqrt();
+    assert!(
+        l22_err < 0.05,
+        "MXFP8 L22.e113 forward relative error {l22_err:.5} >= 0.05"
+    );
+}
+
+#[test]
+fn dormant_alcove_patch_plan_hf_split_2d_fused_separate_and_bare_layers() {
+    // Part A: Bare `layers.23.mlp.experts.{e}.gate_up_proj.blocks` + `.scales` (`HfSplitFused2D` MXFP8)
+    let (_root, in_a, out_a) = temp_in_out();
+    let d = 64usize;
+    let moe_inter = 64usize;
+    let base_e = 16usize;
+    let mut rb = vec![-0.05_f32; base_e];
+    for (idx, b) in rb.iter_mut().enumerate() {
+        if idx != 4 && idx < 10 {
+            *b = -0.002;
+        }
+    }
+    let mut tensors_a: Vec<RawTensor> = vec![
+        (
+            "layers.23.mlp.gate.weight".into(),
+            Dtype::BF16,
+            vec![base_e, d],
+            encode_floats(Dtype::BF16, &vec![0.0; base_e * d]),
+        ),
+        (
+            "layers.23.mlp.gate.e_score_correction_bias".into(),
+            Dtype::F32,
+            vec![base_e],
+            encode_floats(Dtype::F32, &rb),
+        ),
+    ];
+    let orig_e0_gu = vec![0x18u8; 2 * moe_inter * d];
+    for e in 0..base_e {
+        tensors_a.extend([
+            (
+                format!("layers.23.mlp.experts.{e}.gate_up_proj.blocks"),
+                Dtype::F8_E4M3,
+                vec![2 * moe_inter, d],
+                orig_e0_gu.clone(),
+            ),
+            (
+                format!("layers.23.mlp.experts.{e}.gate_up_proj.scales"),
+                Dtype::U8,
+                vec![2 * moe_inter, d / 32],
+                vec![MXFP8_NEUTRAL_SCALE_E8M0; 2 * moe_inter * (d / 32)],
+            ),
+            (
+                format!("layers.23.mlp.experts.{e}.down_proj.blocks"),
+                Dtype::F8_E4M3,
+                vec![d, moe_inter],
+                vec![0u8; d * moe_inter],
+            ),
+            (
+                format!("layers.23.mlp.experts.{e}.down_proj.scales"),
+                Dtype::U8,
+                vec![d, moe_inter / 32],
+                vec![MXFP8_NEUTRAL_SCALE_E8M0; d * (moe_inter / 32)],
+            ),
+        ]);
+    }
+    write_shard(&in_a, "model.safetensors", &tensors_a);
+
+    let mut plan_a = InklingAlcovePatchPlan::new(d);
+    let mut wg = vec![0.0_f32; d];
+    wg[0] = 3.0;
+    let wu = vec![0.5_f32; d];
+    let mut wd = vec![0.0_f32; d];
+    wd[2] = 1.25;
+    plan_a.alcoves.push(InklingDormantAlcoveSpec::single_slot(
+        23,
+        4,
+        vec![1.0_f32; d],
+        -0.020,
+        wg.clone(),
+        wu.clone(),
+        wd.clone(),
+    ));
+    let lowered_a = plan_a.into_patch_plan(&in_a).unwrap();
+    let rec_a = apply_checkpoint_patch(&in_a, &out_a, &lowered_a).unwrap();
+    assert_eq!(rec_a.tensor_byte_delta, 0);
+
+    let st_a_bytes = fs::read(out_a.join("model.safetensors")).unwrap();
+    let st_a = SafeTensors::deserialize(&st_a_bytes).unwrap();
+    assert_eq!(
+        st_a.tensor("layers.23.mlp.experts.0.gate_up_proj.blocks")
+            .unwrap()
+            .data(),
+        orig_e0_gu.as_slice()
+    );
+    let e4_gu = dequantize_mxfp8_1x32(
+        st_a.tensor("layers.23.mlp.experts.4.gate_up_proj.blocks")
+            .unwrap()
+            .data(),
+        st_a.tensor("layers.23.mlp.experts.4.gate_up_proj.scales")
+            .unwrap()
+            .data(),
+    )
+    .unwrap();
+    let e4_dn = dequantize_mxfp8_1x32(
+        st_a.tensor("layers.23.mlp.experts.4.down_proj.blocks")
+            .unwrap()
+            .data(),
+        st_a.tensor("layers.23.mlp.experts.4.down_proj.scales")
+            .unwrap()
+            .data(),
+    )
+    .unwrap();
+    let mut xp = vec![0.1_f32; d];
+    xp[0] = 1.5;
+    let out_vec = ref_eval_expert(&xp, &e4_gu, &e4_dn, moe_inter, d);
+    let g_ref: f64 = (0..d).map(|j| f64::from(xp[j]) * f64::from(wg[j])).sum();
+    let u_ref: f64 = (0..d).map(|j| f64::from(xp[j]) * f64::from(wu[j])).sum();
+    let expected_2 = ref_softcapped_swiglu(g_ref, u_ref) * 1.25;
+    assert!((out_vec[2] - expected_2).abs() / expected_2.abs() < 0.05);
+
+    // Part B: `HfSplitSeparate2D` (`model.layers.18.mlp.experts.{e}.{gate_proj,up_proj,down_proj}` BF16)
+    let (_root_b, in_b, out_b) = temp_in_out();
+    let d_b = 16usize;
+    let inter_b = 8usize;
+    let mut tensors_b: Vec<RawTensor> = vec![
+        (
+            "model.embed_tokens.weight".into(),
+            Dtype::BF16,
+            vec![32, d_b],
+            encode_floats(Dtype::BF16, &vec![0.1; 32 * d_b]),
+        ),
+        (
+            "lm_head.weight".into(),
+            Dtype::BF16,
+            vec![32, d_b],
+            encode_floats(Dtype::BF16, &vec![0.1; 32 * d_b]),
+        ),
+        (
+            "model.layers.18.mlp.gate.weight".into(),
+            Dtype::BF16,
+            vec![12, d_b],
+            encode_floats(Dtype::BF16, &vec![0.0; 12 * d_b]),
+        ),
+        (
+            "model.layers.18.mlp.gate.e_score_correction_bias".into(),
+            Dtype::F32,
+            vec![12],
+            encode_floats(Dtype::F32, &rb[..12]),
+        ),
+    ];
+    for e in 0..12 {
+        for (proj, shape) in [
+            ("gate_proj", vec![inter_b, d_b]),
+            ("up_proj", vec![inter_b, d_b]),
+            ("down_proj", vec![d_b, inter_b]),
+        ] {
+            tensors_b.push((
+                format!("model.layers.18.mlp.experts.{e}.{proj}"),
+                Dtype::BF16,
+                shape,
+                encode_floats(Dtype::BF16, &vec![0.25; inter_b * d_b]),
+            ));
+        }
+    }
+    write_shard(&in_b, "model.safetensors", &tensors_b);
+
+    let mut plan_b = InklingAlcovePatchPlan::new(d_b);
+    plan_b.alcoves.push(InklingDormantAlcoveSpec::single_slot(
+        18,
+        4,
+        vec![0.5; d_b],
+        -0.025,
+        vec![2.0; d_b],
+        vec![1.0; d_b],
+        vec![0.75; d_b],
+    ));
+    let lowered_b = plan_b.into_patch_plan(&in_b).unwrap();
+    let rec_b = apply_checkpoint_patch(&in_b, &out_b, &lowered_b).unwrap();
+    assert_eq!(rec_b.tensor_byte_delta, 0);
+    let st_b_bytes = fs::read(out_b.join("model.safetensors")).unwrap();
+    let st_b = SafeTensors::deserialize(&st_b_bytes).unwrap();
+    let gp4 = decode_floats(
+        Dtype::BF16,
+        st_b.tensor("model.layers.18.mlp.experts.4.gate_proj")
+            .unwrap()
+            .data(),
+    );
+    assert_eq!(&gp4[0..d_b], vec![2.0_f32; d_b].as_slice());
+    assert!(gp4[d_b..].iter().all(|&v| v == 0.0));
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 64, failure_persistence: None, ..ProptestConfig::default() })]
+
+    #[test]
+    fn streaming_replace_vec_1d_replace_matrix_2d_and_replace_experts_3d_zero_delta_proptest(
+        f_tag in 0u8..3,
+        vec_len in 2usize..24,
+        vec_mask in any::<u16>(),
+        mat_rows in 1usize..8,
+        mat_cols in 1usize..9,
+        exp_e in 2usize..7,
+        exp_d1 in 1usize..5,
+        exp_d2 in 1usize..5,
+        exp_dtype_tag in 0u8..5,
+        exp_mask in any::<u8>(),
+    ) {
+        let (_root, input, output) = temp_in_out();
+        let f_dtype = float_dtype(f_tag);
+        let f_width = f_dtype.bitsize() / 8;
+
+        // 1D vector with NaN bit patterns on untouched elements to verify verbatim copy:
+        let mut base_vec_bytes = Vec::with_capacity(vec_len * f_width);
+        let mut values_by_index = BTreeMap::new();
+        for i in 0..vec_len {
+            let chunk: Vec<u8> = match f_dtype {
+                Dtype::BF16 => 0x7fc1_u16.to_le_bytes().to_vec(),
+                Dtype::F16 => 0x7e01_u16.to_le_bytes().to_vec(),
+                Dtype::F32 => 0x7fc0_0001_u32.to_le_bytes().to_vec(),
+                _ => unreachable!(),
+            };
+            base_vec_bytes.extend_from_slice(&chunk);
+            if (vec_mask >> (i % 16)) & 1 == 1 {
+                values_by_index.insert(i, -0.5 + (i as f32) * 0.125);
+            }
+        }
+
+        // 2D matrix raw replacement across BF16/F16/F32/F8_E4M3/U8:
+        let exp_dtype = [Dtype::BF16, Dtype::F16, Dtype::F32, Dtype::F8_E4M3, Dtype::U8][usize::from(exp_dtype_tag)];
+        let exp_elem = exp_dtype.bitsize() / 8;
+        let mat_bytes_in = vec![0x24u8; mat_rows * mat_cols * exp_elem];
+        let mat_bytes_rep: Vec<u8> = match exp_dtype {
+            Dtype::BF16 | Dtype::F16 | Dtype::F32 => {
+                encode_floats(exp_dtype, &vec![-1.25_f32; mat_rows * mat_cols])
+            }
+            Dtype::F8_E4M3 => vec![encode_f8_e4m3fn(1.5); mat_rows * mat_cols],
+            Dtype::U8 => (0..(mat_rows * mat_cols)).map(|k| (k % 251) as u8).collect(),
+            _ => unreachable!(),
+        };
+
+        // 3D experts sparse slice replacement:
+        let slice_bytes = exp_d1 * exp_d2 * exp_elem;
+        let base_exp_bytes: Vec<u8> = (0..(exp_e * slice_bytes)).map(|k| (k % 113) as u8).collect();
+        let mut slices_by_index = BTreeMap::new();
+        for e in 0..exp_e {
+            if (exp_mask >> (e % 8)) & 1 == 1 {
+                let rep_slice: Vec<u8> = match exp_dtype {
+                    Dtype::BF16 | Dtype::F16 | Dtype::F32 => {
+                        encode_floats(exp_dtype, &vec![0.75_f32 + e as f32 * 0.25; exp_d1 * exp_d2])
+                    }
+                    Dtype::F8_E4M3 => vec![encode_f8_e4m3fn(-2.0); slice_bytes],
+                    Dtype::U8 => vec![(127 + e) as u8; slice_bytes],
+                    _ => unreachable!(),
+                };
+                slices_by_index.insert(e, rep_slice);
+            }
+        }
+
+        write_shard(
+            &input,
+            "model.safetensors",
+            &[
+                ("vec1d".into(), f_dtype, vec![vec_len], base_vec_bytes.clone()),
+                ("mat2d".into(), exp_dtype, vec![mat_rows, mat_cols], mat_bytes_in),
+                ("exp3d".into(), exp_dtype, vec![exp_e, exp_d1, exp_d2], base_exp_bytes.clone()),
+            ],
+        );
+
+        let mut plan = CheckpointPatchPlan::default();
+        plan.insert_edit("vec1d", TensorEdit::ReplaceVec1D { values_by_index: values_by_index.clone() }).unwrap();
+        plan.insert_edit(
+            "mat2d",
+            TensorEdit::ReplaceMatrix2D {
+                rows: mat_rows,
+                cols: mat_cols,
+                data_bytes: mat_bytes_rep.clone(),
+            },
+        ).unwrap();
+        plan.insert_edit("exp3d", TensorEdit::ReplaceExperts3D { slices_by_index: slices_by_index.clone() }).unwrap();
+
+        let receipt = apply_checkpoint_patch(&input, &output, &plan).unwrap();
+        prop_assert_eq!(receipt.tensor_byte_delta, 0);
+
+        let out_bytes = fs::read(output.join("model.safetensors")).unwrap();
+        let st = SafeTensors::deserialize(&out_bytes).unwrap();
+
+        let out_vec = st.tensor("vec1d").unwrap().data();
+        for i in 0..vec_len {
+            let actual = &out_vec[i * f_width..(i + 1) * f_width];
+            if let Some(&val) = values_by_index.get(&i) {
+                let expected_elem = encode_floats(f_dtype, &[val]);
+                prop_assert_eq!(actual, expected_elem.as_slice());
+            } else {
+                prop_assert_eq!(actual, &base_vec_bytes[i * f_width..(i + 1) * f_width]);
+            }
+        }
+
+        prop_assert_eq!(st.tensor("mat2d").unwrap().data(), mat_bytes_rep.as_slice());
+
+        let out_exp = st.tensor("exp3d").unwrap().data();
+        for e in 0..exp_e {
+            let actual = &out_exp[e * slice_bytes..(e + 1) * slice_bytes];
+            if let Some(rep) = slices_by_index.get(&e) {
+                prop_assert_eq!(actual, rep.as_slice());
+            } else {
+                prop_assert_eq!(actual, &base_exp_bytes[e * slice_bytes..(e + 1) * slice_bytes]);
+            }
+        }
+    }
+}

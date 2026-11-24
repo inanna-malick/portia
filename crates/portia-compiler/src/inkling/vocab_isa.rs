@@ -432,7 +432,137 @@ pub fn probe_h_final_channel_separability(
     })
 }
 
-/// Compile a norm-matched `fp64` embedding row (`||e_new||_2 == ||e_donor||_2`) and return
+/// Sequence-depth bucket (`Turn 1`, `Turn 4`, `Turn 7+`) for multi-depth Fisher whitening (`Spec 02 §2`),
+/// cancelling sequence-depth drift (`v_depth`) across long coding episodes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IsaDepthBucket {
+    Turn1,
+    Turn4,
+    Turn7Plus,
+}
+
+impl IsaDepthBucket {
+    pub const ALL: [Self; 3] = [Self::Turn1, Self::Turn4, Self::Turn7Plus];
+
+    /// Classify a 1-based episode turn index (`1..=3` -> `Turn1`, `4..=6` -> `Turn4`, `>= 7` -> `Turn7Plus`).
+    #[inline]
+    #[must_use]
+    pub const fn from_turn_1based(turn_1based: usize) -> Self {
+        if turn_1based <= 3 {
+            Self::Turn1
+        } else if turn_1based <= 6 {
+            Self::Turn4
+        } else {
+            Self::Turn7Plus
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Turn1 => "turn_1",
+            Self::Turn4 => "turn_4",
+            Self::Turn7Plus => "turn_7_plus",
+        }
+    }
+}
+
+/// Optional per-channel depth-bucket (`Turn 1 / 4 / 7+`) and repo-group metadata for multi-depth
+/// Fisher whitening (`compile_exo_isa_vocab_patches_multidepth`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MultiDepthVocabMetadata {
+    pub depth_buckets_by_channel: BTreeMap<ExoChannel, Vec<IsaDepthBucket>>,
+    pub group_ids_by_channel: Option<BTreeMap<ExoChannel, Vec<usize>>>,
+    pub depth_drift_weight: f64,
+}
+
+impl MultiDepthVocabMetadata {
+    #[must_use]
+    pub fn new(depth_buckets_by_channel: BTreeMap<ExoChannel, Vec<IsaDepthBucket>>) -> Self {
+        Self {
+            depth_buckets_by_channel,
+            group_ids_by_channel: None,
+            depth_drift_weight: 8.0,
+        }
+    }
+}
+
+/// Project an `fp64` vector onto the Modula hypersphere $S^{d-1}(\sqrt{d})$ ($\|\mathbf{w}_E\|_2 = \sqrt{d}$).
+pub fn project_embed_to_modula_sphere(v: &[f64]) -> Result<Vec<f64>, InklingCompilerError> {
+    if v.is_empty() {
+        return Err(InklingCompilerError::EmptyInput {
+            context: "project_embed_to_modula_sphere",
+        });
+    }
+    if v.iter().any(|x| !x.is_finite()) {
+        return Err(InklingCompilerError::NonFinite {
+            context: "project_embed_to_modula_sphere",
+        });
+    }
+    let norm = l2_norm(v);
+    if norm <= 1e-12 {
+        return Err(InklingCompilerError::DegenerateReadout {
+            context: "project_embed_to_modula_sphere",
+            reason: "near-zero embedding vector cannot be projected onto S^{d-1}(sqrt(d))"
+                .to_string(),
+        });
+    }
+    let scale = (v.len() as f64).sqrt() / norm;
+    Ok(v.iter().map(|&x| x * scale).collect())
+}
+
+/// Project an `fp64` vector onto the exact unit hypersphere $S^{d-1}(1.0)$ ($\|\mathbf{w}_U\|_2 = 1.0000$).
+pub fn project_unembed_to_unit_sphere(v: &[f64]) -> Result<Vec<f64>, InklingCompilerError> {
+    if v.is_empty() {
+        return Err(InklingCompilerError::EmptyInput {
+            context: "project_unembed_to_unit_sphere",
+        });
+    }
+    if v.iter().any(|x| !x.is_finite()) {
+        return Err(InklingCompilerError::NonFinite {
+            context: "project_unembed_to_unit_sphere",
+        });
+    }
+    normalize_unit_vec(v).ok_or_else(|| InklingCompilerError::DegenerateReadout {
+        context: "project_unembed_to_unit_sphere",
+        reason: "near-zero unembedding vector cannot be projected onto S^{d-1}(1.0)".to_string(),
+    })
+}
+
+fn to_sphere_polished_f32(
+    v: &[f64],
+    target_radius: f64,
+    context: &'static str,
+) -> Result<Vec<f32>, InklingCompilerError> {
+    if v.is_empty() {
+        return Err(InklingCompilerError::EmptyInput { context });
+    }
+    let nrm = l2_norm(v);
+    if !nrm.is_finite() || nrm <= 1e-12 {
+        return Err(InklingCompilerError::DegenerateReadout {
+            context,
+            reason: "near-zero vector during Modula hypersphere f32 projection".to_string(),
+        });
+    }
+    let scale = target_radius / nrm;
+    let mut out: Vec<f32> = v.iter().map(|&x| (x * scale) as f32).collect();
+    let nrm2 = out
+        .iter()
+        .map(|&x| f64::from(x) * f64::from(x))
+        .sum::<f64>()
+        .sqrt();
+    if nrm2 > 1e-12 {
+        let polish = target_radius / nrm2;
+        for x in &mut out {
+            *x = (f64::from(*x) * polish) as f32;
+        }
+    }
+    Ok(out)
+}
+
+/// Compile a Modula-projected `fp64` embedding row (`||e_new||_2 == sqrt(d)`) and return
 /// `(e_new, post_norm_donor_cos)`.
 pub fn compile_channel_embed_row(
     embed_weight: &StateMatrix,
@@ -490,7 +620,11 @@ pub fn compile_channel_embed_row(
             reason: "cancellation between donor and tint unit vectors".to_string(),
         });
     }
-    let e_new: Vec<f64> = blended.iter().map(|&b| donor_norm * (b / b_norm)).collect();
+    let target_embed_norm = (d as f64).sqrt();
+    let e_new: Vec<f64> = blended
+        .iter()
+        .map(|&b| target_embed_norm * (b / b_norm))
+        .collect();
     let y_new = match embed_norm_weight {
         Some(nw) => weighted_rms_norm(&e_new, nw, eps)?,
         None => unweighted_rms_norm(&e_new, eps),
@@ -542,8 +676,9 @@ fn max_base_logits_against_kept(y_mat: &StateMatrix, u_kept: Option<&Mat<f64>>) 
         .collect()
 }
 
-/// Full-rank (`rtol = 1e-12`) Fisher-whitened unembed row solver with `0.35` normalized semantic
-/// tool-name contrast prior (`u_semantic_prior`), Gaussian tail calibration, and 64-step worst-violator polish.
+/// Full-rank (`rtol = 1e-12`) multi-depth Fisher-whitened unembed row solver with `0.35` normalized
+/// semantic tool-name contrast prior (`u_semantic_prior`), depth-bucket (`Turn 1 / 4 / 7+`) drift
+/// cancellation, Gaussian tail calibration, and 64-step worst-violator polish.
 #[allow(clippy::too_many_arguments)]
 fn solve_calibrated_unembed_row(
     y_pos: &StateMatrix,
@@ -551,6 +686,9 @@ fn solve_calibrated_unembed_row(
     u_donor: &[f64],
     pos_floor: f64,
     u_semantic_prior: Option<&[f64]>,
+    pos_depth_buckets: Option<&[IsaDepthBucket]>,
+    pos_group_ids: Option<&[usize]>,
+    depth_drift_weight: f64,
     tail_z_pos: f64,
     tail_z_neg: f64,
     within_weight: f64,
@@ -625,13 +763,100 @@ fn solve_calibrated_unembed_row(
 
     let mut cov_w = Mat::<f64>::zeros(r, r);
     let mut total_n = 0usize;
+    let mut cov_terms = 0usize;
+    if zp_all.nrows() > 1 {
+        add_centered_cov_scaled(&mut cov_w, &zp_all, 1.0 / ((zp_all.nrows() - 1) as f64));
+        cov_terms += 1;
+    }
     for z_blk in zp_list.iter().chain(zn_list.iter()) {
         total_n += z_blk.nrows();
         if z_blk.nrows() > 1 {
             add_centered_cov_scaled(&mut cov_w, z_blk, 1.0 / ((z_blk.nrows() - 1) as f64));
+            cov_terms += 1;
         }
     }
-    let inv_blks = 1.0 / ((zp_list.len() + zn_list.len()) as f64);
+
+    let mut cov_depth = Mat::<f64>::zeros(r, r);
+    if let Some(buckets) = pos_depth_buckets {
+        if buckets.len() != zp_all.nrows() {
+            return Err(InklingCompilerError::DimensionMismatch {
+                context: "solve_calibrated_unembed_row::pos_depth_buckets",
+                expected: zp_all.nrows(),
+                actual: buckets.len(),
+            });
+        }
+        if let Some(gids) = pos_group_ids {
+            if gids.len() != zp_all.nrows() {
+                return Err(InklingCompilerError::DimensionMismatch {
+                    context: "solve_calibrated_unembed_row::pos_group_ids",
+                    expected: zp_all.nrows(),
+                    actual: gids.len(),
+                });
+            }
+            // Depth-bucketed within-group covariance + per-group depth-drift deltas (`Turn 1 / 4 / 7+`):
+            let mut unique_g: Vec<usize> = gids.to_vec();
+            unique_g.sort_unstable();
+            unique_g.dedup();
+            let mut drift_rows: Vec<Vec<f64>> = Vec::new();
+            for &gid in &unique_g {
+                let g_idxs: Vec<usize> = (0..zp_all.nrows()).filter(|&i| gids[i] == gid).collect();
+                if g_idxs.is_empty() {
+                    continue;
+                }
+                let zg = Mat::from_fn(g_idxs.len(), r, |i, j| zp_all[(g_idxs[i], j)]);
+                let mu_g = mat_row_mean(&zg);
+                for b in IsaDepthBucket::ALL {
+                    let gb_idxs: Vec<usize> = g_idxs
+                        .iter()
+                        .copied()
+                        .filter(|&i| buckets[i] == b)
+                        .collect();
+                    if gb_idxs.is_empty() {
+                        continue;
+                    }
+                    let zgb = Mat::from_fn(gb_idxs.len(), r, |i, j| zp_all[(gb_idxs[i], j)]);
+                    if zgb.nrows() > 1 {
+                        add_centered_cov_scaled(
+                            &mut cov_w,
+                            &zgb,
+                            1.0 / ((zgb.nrows() - 1) as f64),
+                        );
+                        cov_terms += 1;
+                    }
+                    let mu_gb = mat_row_mean(&zgb);
+                    drift_rows.push((0..r).map(|j| mu_gb[j] - mu_g[j]).collect());
+                }
+            }
+            if !drift_rows.is_empty() {
+                let d_mat = Mat::from_fn(drift_rows.len(), r, |i, j| drift_rows[i][j]);
+                add_outer_gram_scaled(&mut cov_depth, &d_mat, 1.0 / (drift_rows.len() as f64));
+            }
+        } else {
+            let mu_all = mat_row_mean(&zp_all);
+            let mut drift_rows: Vec<Vec<f64>> = Vec::new();
+            for b in IsaDepthBucket::ALL {
+                let b_idxs: Vec<usize> = (0..zp_all.nrows())
+                    .filter(|&i| buckets[i] == b)
+                    .collect();
+                if b_idxs.is_empty() {
+                    continue;
+                }
+                let zb = Mat::from_fn(b_idxs.len(), r, |i, j| zp_all[(b_idxs[i], j)]);
+                if zb.nrows() > 1 {
+                    add_centered_cov_scaled(&mut cov_w, &zb, 1.0 / ((zb.nrows() - 1) as f64));
+                    cov_terms += 1;
+                }
+                let mu_b = mat_row_mean(&zb);
+                drift_rows.push((0..r).map(|j| mu_b[j] - mu_all[j]).collect());
+            }
+            if !drift_rows.is_empty() {
+                let d_mat = Mat::from_fn(drift_rows.len(), r, |i, j| drift_rows[i][j]);
+                add_outer_gram_scaled(&mut cov_depth, &d_mat, 1.0 / (drift_rows.len() as f64));
+            }
+        }
+    }
+
+    let inv_blks = 1.0 / (cov_terms.max(1) as f64);
     for i in 0..r {
         for j in 0..r {
             cov_w[(i, j)] *= inv_blks;
@@ -644,9 +869,10 @@ fn solve_calibrated_unembed_row(
     let mut gram = Mat::<f64>::zeros(r, r);
     add_outer_gram_scaled(&mut gram, &zp_all, 1.0 / (zp_all.nrows() as f64));
     add_outer_gram_scaled(&mut gram, &zn_all, 1.0 / (zn_all.nrows() as f64));
+    let d_weight = depth_drift_weight.max(0.0);
     for i in 0..r {
         for j in 0..r {
-            gram[(i, j)] += within_weight * cov_w[(i, j)];
+            gram[(i, j)] += within_weight * cov_w[(i, j)] + d_weight * cov_depth[(i, j)];
         }
         gram[(i, i)] += ridge;
     }
@@ -761,38 +987,6 @@ fn solve_calibrated_unembed_row(
     Ok(lift_from_basis(&basis, &theta))
 }
 
-fn shift_group_mass(
-    unembed_rows: &mut BTreeMap<ExoChannel, Vec<f64>>,
-    u_don: &[f64],
-    g_channels: &[ExoChannel],
-    y_neut: &[f64],
-    mu_hat_in: &[f64],
-) {
-    let mut mu_hat = mu_hat_in.to_vec();
-    let mut dot = dot_f64(y_neut, &mu_hat);
-    if dot.abs() <= 1e-8 {
-        if let Some(nh) = normalize_unit_vec(y_neut) {
-            dot = l2_norm(y_neut);
-            mu_hat = nh;
-        } else {
-            return;
-        }
-    }
-    let vals: Vec<f64> = g_channels
-        .iter()
-        .map(|ch| dot_f64(y_neut, &unembed_rows[ch]))
-        .collect();
-    let z_lse = logsumexp_f64(&vals);
-    let scale = (z_lse - dot_f64(y_neut, u_don)) / dot;
-    for ch in g_channels {
-        if let Some(row) = unembed_rows.get_mut(ch) {
-            for (v, &m) in row.iter_mut().zip(&mu_hat) {
-                *v -= scale * m;
-            }
-        }
-    }
-}
-
 /// Compile inbound `<|message_{child,peer,parent}|>` (`200042..200044`) vocabulary patches
 /// (`unembed_row = None` by default, or suppressed `<= role_bg_logit_ceiling`).
 #[allow(clippy::too_many_arguments)]
@@ -888,16 +1082,25 @@ pub fn compile_role_envelope_vocab_patches(
                     / dot_f64(y_don.row(0), &u_hat).abs().max(1e-3);
                 u_hat.iter().map(|&u| -scale * u).collect()
             };
-            Some(u_vec.into_iter().map(|v| v as f32).collect())
+            Some(to_sphere_polished_f32(
+                &u_vec,
+                1.0,
+                "compile_role_envelope_vocab_patches::unembed_row",
+            )?)
         } else {
             None
         };
+        let embed_f32 = to_sphere_polished_f32(
+            &e_row,
+            (d as f64).sqrt(),
+            "compile_role_envelope_vocab_patches::embed_row",
+        )?;
         out.push(WireVocabChannelPatchJson {
             label: format!("role:{}", role.as_str()),
             token_id: role.token_id(),
             token_str: role.token_str().to_string(),
             donor_token_id: role.donor_token_id(),
-            embed_row: e_row.into_iter().map(|v| v as f32).collect(),
+            embed_row: embed_f32,
             unembed_row,
         });
     }
@@ -936,12 +1139,11 @@ impl Default for VocabIsaCompileOptions {
     }
 }
 
-/// Compile untied `WireVocabChannelPatchJson` rows for the `16+1` `Exo` ISA (`13` cloned `ExoChannel`s
-/// + optional native `Python` `200057` + `3` cloned `ExoRoleEnvelope`s `< 200_058`):
-/// - `embed_row` uses `ExoChannel::embed_donor_token_id` (`Fold` clones `<|content_text|>` `200004`!).
-/// - `unembed_row` solves full-rank Fisher-whitened hyperplanes with `0.35` normalized semantic
-///   tool-name contrast prior (`use_semantic_prior`) and `conserve_joint_mass` (`logsumexp` across
-///   all 14 opcodes anchored to joint `{200049, 200057}` donor mass, eliminating the `-10.4` vs `-24.0` donor handicap).
+/// Compile untied `WireVocabChannelPatchJson` rows for the `15`-token `Exo` ISA (`12` cloned `ExoChannel`s
+/// + native `Python` `200057` + `2` cloned `ExoRoleEnvelope`s `< 200_058`):
+/// - Every `embed_row` lies on the exact Modula hypersphere $S^{d-1}(\sqrt{d})$ (`48.0000` at $d = 2304$).
+/// - Every calibrated `unembed_row` lies on the exact unit hypersphere $S^{d-1}(1.0)$ (`1.0000`) while
+///   preserving joint softmax partition mass (`conserve_joint_mass`) across `{200049, 200057}`.
 #[allow(clippy::too_many_arguments)]
 pub fn compile_exo_isa_vocab_patches(
     embed_weight: &StateMatrix,
@@ -953,6 +1155,58 @@ pub fn compile_exo_isa_vocab_patches(
     norm_weight: Option<&[f64]>,
     embed_norm_weight: Option<&[f64]>,
     carrier_states: Option<&StateMatrix>,
+    options: &VocabIsaCompileOptions,
+) -> Result<Vec<WireVocabChannelPatchJson>, InklingCompilerError> {
+    compile_exo_isa_vocab_patches_multidepth(
+        embed_weight,
+        unembed_weight,
+        tint_ids_by_channel,
+        tint_ids_by_role,
+        h_pos_by_channel,
+        h_bg,
+        norm_weight,
+        embed_norm_weight,
+        carrier_states,
+        None,
+        options,
+    )
+}
+
+fn project_orth_unit_against_axis(v: &[f64], axis_unit: &[f64]) -> Vec<f64> {
+    let d = v.len();
+    let proj = dot_f64(v, axis_unit);
+    let perp: Vec<f64> = (0..d).map(|j| v[j] - proj * axis_unit[j]).collect();
+    if let Some(u) = normalize_unit_vec(&perp) {
+        return u;
+    }
+    for basis_idx in 0..d {
+        let mut cand = vec![0.0_f64; d];
+        cand[basis_idx] = 1.0;
+        let cp = dot_f64(&cand, axis_unit);
+        for j in 0..d {
+            cand[j] -= cp * axis_unit[j];
+        }
+        if let Some(u) = normalize_unit_vec(&cand) {
+            return u;
+        }
+    }
+    vec![0.0_f64; d]
+}
+
+/// Multi-depth (`Turn 1 / 4 / 7+` depth-bucketed within-group covariance) Fisher ISA compiler
+/// projecting all `embed_row`s onto $S^{d-1}(\sqrt{d})$ and all `unembed_row`s onto $S^{d-1}(1.0)$.
+#[allow(clippy::too_many_arguments)]
+pub fn compile_exo_isa_vocab_patches_multidepth(
+    embed_weight: &StateMatrix,
+    unembed_weight: &StateMatrix,
+    tint_ids_by_channel: &BTreeMap<ExoChannel, Vec<u32>>,
+    tint_ids_by_role: &BTreeMap<ExoRoleEnvelope, Vec<u32>>,
+    h_pos_by_channel: Option<&BTreeMap<ExoChannel, StateMatrix>>,
+    h_bg: Option<&StateMatrix>,
+    norm_weight: Option<&[f64]>,
+    embed_norm_weight: Option<&[f64]>,
+    carrier_states: Option<&StateMatrix>,
+    multidepth: Option<&MultiDepthVocabMetadata>,
     options: &VocabIsaCompileOptions,
 ) -> Result<Vec<WireVocabChannelPatchJson>, InklingCompilerError> {
     let d = embed_weight.hidden_dim();
@@ -1021,7 +1275,7 @@ pub fn compile_exo_isa_vocab_patches(
             )?
             .0
         } else {
-            embed_weight.row(ch.token_id() as usize).to_vec()
+            project_embed_to_modula_sphere(embed_weight.row(ch.token_id() as usize))?
         };
         embed_rows.insert(ch, e_row);
     }
@@ -1155,12 +1409,21 @@ pub fn compile_exo_isa_vocab_patches(
                 }
             }
 
+            let ch_depths = multidepth.and_then(|md| md.depth_buckets_by_channel.get(&ch).map(Vec::as_slice));
+            let ch_groups = multidepth
+                .and_then(|md| md.group_ids_by_channel.as_ref())
+                .and_then(|gm| gm.get(&ch).map(Vec::as_slice));
+            let drift_w = multidepth.map_or(0.0, |md| md.depth_drift_weight);
+
             let row_solved = solve_calibrated_unembed_row(
                 &y_pos_map[&ch],
                 &neg_list,
                 &u_donor,
                 pos_floors[&ch],
                 sem_priors.get(&ch).map(Vec::as_slice),
+                ch_depths,
+                ch_groups,
+                drift_w,
                 3.2,
                 4.5,
                 2.5,
@@ -1169,70 +1432,124 @@ pub fn compile_exo_isa_vocab_patches(
         }
 
         // Compute `y_neut_cal` from `carrier_states` if supplied, or default to stacked `y_pos_map` cursors
-        // when `conserve_joint_mass` is enabled so all 14 opcodes share one rank-1 joint-donor shift:
+        // so all calibrated opcodes project onto $S^{d-1}(1.0)$ while conserving joint/donor partition mass:
         let y_neut_opt: Option<Vec<f64>> =
             if options.conserve_donor_mass || options.conserve_joint_mass {
                 if let Some(cs) = carrier_states {
                     Some(normalize_final_states(cs, norm_weight, options.eps)?.mean_row())
-                } else if options.conserve_joint_mass {
+                } else {
                     let y_refs: Vec<&StateMatrix> = y_pos_map.values().collect();
                     Some(StateMatrix::vstack("all_cursor_carrier", &y_refs)?.mean_row())
-                } else {
-                    None
                 }
             } else {
                 None
             };
 
         if let Some(y_neut_cal) = y_neut_opt {
-            let bg_mean = y_bg_norm.mean_row();
-            let bg_hat = normalize_unit_vec(&bg_mean).unwrap_or_else(|| vec![0.0_f64; d]);
-            let proj_bg = dot_f64(&y_neut_cal, &bg_hat);
-            let mu_perp: Vec<f64> = (0..d)
-                .map(|j| y_neut_cal[j] - proj_bg * bg_hat[j])
-                .collect();
-            let mut mu_hat = normalize_unit_vec(&mu_perp)
-                .or_else(|| normalize_unit_vec(&y_neut_cal))
-                .unwrap_or_else(|| vec![0.0_f64; d]);
-
-            if options.conserve_joint_mass {
-                let mut dot = dot_f64(&y_neut_cal, &mu_hat);
-                if dot.abs() <= 1e-8 {
-                    if let Some(nh) = normalize_unit_vec(&y_neut_cal) {
-                        dot = l2_norm(&y_neut_cal);
-                        mu_hat = nh;
-                    }
+            let y_neut_norm = l2_norm(&y_neut_cal);
+            if y_neut_norm > 1e-8 {
+                let mu_hat: Vec<f64> = y_neut_cal.iter().map(|&v| v / y_neut_norm).collect();
+                let mut v_perp_by_ch: BTreeMap<ExoChannel, Vec<f64>> = BTreeMap::new();
+                for &ch in &target_channels {
+                    let v_p = project_orth_unit_against_axis(&unembed_rows[&ch], &mu_hat);
+                    v_perp_by_ch.insert(ch, v_p);
                 }
-                if dot.abs() > 1e-8 {
-                    let don_logits: Vec<f64> = donor_groups
-                        .keys()
-                        .map(|&d_id| dot_f64(&y_neut_cal, u_sliced.row(d_id as usize)))
-                        .collect();
-                    let all_logits: Vec<f64> = target_channels
-                        .iter()
-                        .map(|ch| dot_f64(&y_neut_cal, &unembed_rows[ch]))
-                        .collect();
-                    let z_joint_don = logsumexp_f64(&don_logits);
-                    let z_lse_all = logsumexp_f64(&all_logits);
-                    let shift_scale = (z_lse_all - z_joint_don) / dot;
-                    for &ch in &target_channels {
-                        if let Some(r_vec) = unembed_rows.get_mut(&ch) {
-                            for j in 0..d {
-                                r_vec[j] -= shift_scale * mu_hat[j];
+
+                // Multi-class margin polish on $S^{d-1}(1.0) \cap \hat{\mu}^\perp$ so unit-norm projection
+                // eliminates unequal unconstrained norms while keeping 100% 13-way margin:
+                if target_channels.len() >= 2 {
+                    let sample_norm = l2_norm(y_pos_map[&target_channels[0]].row(0)).max(1.0);
+                    let margin_target =
+                        0.22 * sample_norm / (target_channels.len() as f64).sqrt();
+                    for step_idx in 0..48 {
+                        let mut worst_def = 0.0_f64;
+                        let mut worst_pair: Option<(ExoChannel, ExoChannel, Vec<f64>)> = None;
+                        for &ch in &target_channels {
+                            let ym = &y_pos_map[&ch];
+                            for r in 0..ym.nrows() {
+                                let yr = ym.row(r);
+                                let s_self = dot_f64(yr, &v_perp_by_ch[&ch]);
+                                let mut best_rival = f64::NEG_INFINITY;
+                                let mut rival_ch = ch;
+                                for &oth in &target_channels {
+                                    if oth != ch {
+                                        let s_oth = dot_f64(yr, &v_perp_by_ch[&oth]);
+                                        if s_oth > best_rival {
+                                            best_rival = s_oth;
+                                            rival_ch = oth;
+                                        }
+                                    }
+                                }
+                                let def = margin_target - (s_self - best_rival);
+                                if def > worst_def {
+                                    worst_def = def;
+                                    worst_pair = Some((ch, rival_ch, yr.to_vec()));
+                                }
+                            }
+                        }
+                        if worst_def <= 0.0 {
+                            break;
+                        }
+                        if let Some((win_ch, riv_ch, yr)) = worst_pair {
+                            let y_perp = project_orth_unit_against_axis(&yr, &mu_hat);
+                            let lr = 0.12 / (1.0 + 0.03 * (step_idx as f64));
+                            if let Some(vw) = v_perp_by_ch.get_mut(&win_ch) {
+                                let nudged: Vec<f64> =
+                                    (0..d).map(|j| vw[j] + lr * y_perp[j]).collect();
+                                *vw = project_orth_unit_against_axis(&nudged, &mu_hat);
+                            }
+                            if riv_ch != win_ch {
+                                if let Some(vr) = v_perp_by_ch.get_mut(&riv_ch) {
+                                    let nudged: Vec<f64> =
+                                        (0..d).map(|j| vr[j] - 0.5 * lr * y_perp[j]).collect();
+                                    *vr = project_orth_unit_against_axis(&nudged, &mu_hat);
+                                }
                             }
                         }
                     }
                 }
-            } else {
-                for (&don_id, g_chs) in &donor_groups {
-                    shift_group_mass(
-                        &mut unembed_rows,
-                        u_sliced.row(don_id as usize),
-                        g_chs,
-                        &y_neut_cal,
-                        &mu_hat,
-                    );
+
+                if options.conserve_joint_mass {
+                    let don_logits: Vec<f64> = donor_groups
+                        .keys()
+                        .map(|&d_id| dot_f64(&y_neut_cal, u_sliced.row(d_id as usize)))
+                        .collect();
+                    let z_joint_don = logsumexp_f64(&don_logits);
+                    let alpha = ((z_joint_don - (target_channels.len() as f64).ln()) / y_neut_norm)
+                        .clamp(-0.992, 0.992);
+                    let perp_scale = (1.0 - alpha * alpha).sqrt();
+                    for &ch in &target_channels {
+                        let vp = &v_perp_by_ch[&ch];
+                        let spherical: Vec<f64> = (0..d)
+                            .map(|j| perp_scale * vp[j] + alpha * mu_hat[j])
+                            .collect();
+                        unembed_rows.insert(ch, project_unembed_to_unit_sphere(&spherical)?);
+                    }
+                } else {
+                    for (&don_id, g_chs) in &donor_groups {
+                        let z_don = dot_f64(&y_neut_cal, u_sliced.row(don_id as usize));
+                        let alpha = ((z_don - (g_chs.len() as f64).ln()) / y_neut_norm)
+                            .clamp(-0.992, 0.992);
+                        let perp_scale = (1.0 - alpha * alpha).sqrt();
+                        for &ch in g_chs {
+                            let vp = &v_perp_by_ch[&ch];
+                            let spherical: Vec<f64> = (0..d)
+                                .map(|j| perp_scale * vp[j] + alpha * mu_hat[j])
+                                .collect();
+                            unembed_rows.insert(ch, project_unembed_to_unit_sphere(&spherical)?);
+                        }
+                    }
                 }
+            } else {
+                for &ch in &target_channels {
+                    let u_unit = project_unembed_to_unit_sphere(&unembed_rows[&ch])?;
+                    unembed_rows.insert(ch, u_unit);
+                }
+            }
+        } else {
+            for &ch in &target_channels {
+                let u_unit = project_unembed_to_unit_sphere(&unembed_rows[&ch])?;
+                unembed_rows.insert(ch, u_unit);
             }
         }
     } else {
@@ -1270,43 +1587,60 @@ pub fn compile_exo_isa_vocab_patches(
                     (1.0 - options.tint_alpha) * (u_donor[j] / u_norm) + options.tint_alpha * c_unit
                 })
                 .collect();
-            let mix_norm = l2_norm(&mix).max(1e-12);
-            unembed_rows.insert(
-                ch,
-                mix.into_iter().map(|m| u_norm * (m / mix_norm)).collect(),
-            );
+            unembed_rows.insert(ch, project_unembed_to_unit_sphere(&mix)?);
         }
 
         if options.conserve_donor_mass {
             let src_opt = carrier_states.or(h_bg);
             for (&don_id, g_chs) in &donor_groups {
                 let u_don = u_sliced.row(don_id as usize);
-                let (y_neut, mu_src) = if let Some(src) = src_opt {
-                    let yn = normalize_final_states(src, norm_weight, options.eps)?.mean_row();
-                    (yn.clone(), yn)
+                let y_neut = if let Some(src) = src_opt {
+                    normalize_final_states(src, norm_weight, options.eps)?.mean_row()
                 } else {
                     let dm = StateMatrix::try_new("cold_u_don", 1, d, u_don.to_vec())?;
-                    let yn = normalize_final_states(&dm, norm_weight, options.eps)?
+                    normalize_final_states(&dm, norm_weight, options.eps)?
                         .row(0)
-                        .to_vec();
-                    (yn, u_don.to_vec())
+                        .to_vec()
                 };
-                if let Some(mu_hat) = normalize_unit_vec(&mu_src) {
-                    shift_group_mass(&mut unembed_rows, u_don, g_chs, &y_neut, &mu_hat);
+                let yn_norm = l2_norm(&y_neut);
+                if yn_norm > 1e-8 && g_chs.len() > 1 {
+                    let mu_hat: Vec<f64> = y_neut.iter().map(|&v| v / yn_norm).collect();
+                    let z_don = dot_f64(&y_neut, u_don);
+                    let alpha =
+                        ((z_don - (g_chs.len() as f64).ln()) / yn_norm).clamp(-0.992, 0.992);
+                    let perp_scale = (1.0 - alpha * alpha).sqrt();
+                    for &ch in g_chs {
+                        let vp = project_orth_unit_against_axis(&unembed_rows[&ch], &mu_hat);
+                        let spherical: Vec<f64> = (0..d)
+                            .map(|j| perp_scale * vp[j] + alpha * mu_hat[j])
+                            .collect();
+                        unembed_rows.insert(ch, project_unembed_to_unit_sphere(&spherical)?);
+                    }
                 }
             }
         }
     }
 
+    let target_embed_radius = (d as f64).sqrt();
     let mut patches = Vec::with_capacity(target_channels.len() + 2);
     for &ch in &target_channels {
+        let embed_f32 = to_sphere_polished_f32(
+            &embed_rows[&ch],
+            target_embed_radius,
+            "compile_exo_isa_vocab_patches::embed_row",
+        )?;
+        let unembed_f32 = to_sphere_polished_f32(
+            &unembed_rows[&ch],
+            1.0,
+            "compile_exo_isa_vocab_patches::unembed_row",
+        )?;
         patches.push(WireVocabChannelPatchJson {
             label: format!("channel:{}", ch.as_str()),
             token_id: ch.token_id(),
             token_str: ch.token_str().to_string(),
             donor_token_id: ch.unembed_donor_token_id(),
-            embed_row: embed_rows[&ch].iter().map(|&v| v as f32).collect(),
-            unembed_row: Some(unembed_rows[&ch].iter().map(|&v| v as f32).collect()),
+            embed_row: embed_f32,
+            unembed_row: Some(unembed_f32),
         });
     }
     let role_patches = compile_role_envelope_vocab_patches(
