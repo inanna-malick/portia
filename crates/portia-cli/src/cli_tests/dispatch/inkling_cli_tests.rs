@@ -553,6 +553,71 @@ fn inkling_cli_skeleton_extract_simulate_and_python_lab_bridge_roundtrip() {
     }
     assert!(bundle_compiled_manifest_path.is_file());
 
+    // 4b. Fail-closed check: a capture bundle lacking `h0_pass == false` negative contrast MUST error
+    //     instead of fabricating `anchors[..mid]` or `[+1.0, -0.5, ...]`:
+    let no_contrast_dir = tmp.path().join("cli_no_contrast_bundle");
+    let no_contrast_spec = CaptureSpecManifest {
+        items: vec![CaptureSpecItem {
+            item_id: "only_pass".into(),
+            habitat: "Rust".into(),
+            prompt_wire: Some("Implement FixedRing cleanly.".into()),
+            anchor_kinds: vec![ExoAnchorKind::TurnOpenThink, ExoAnchorKind::CotEndHandoff],
+            rollout_max_tokens: Some(4),
+            effort: TmlReasoningEffort::HIGH,
+            h0_pass: Some(true),
+            ..CaptureSpecItem::default()
+        }],
+        anchor_kinds: Vec::new(),
+        out_dir: no_contrast_dir.clone(),
+        site_steps: Vec::new(),
+        seed: Some(19),
+    };
+    let no_contrast_spec_path = tmp.path().join("no_contrast_cap.json");
+    std::fs::write(
+        &no_contrast_spec_path,
+        serde_json::to_vec_pretty(&no_contrast_spec).expect("json"),
+    )
+    .expect("write");
+    if let Commands::Inkling { action } = Cli::try_parse_from([
+        "portia-cli",
+        "inkling",
+        "lab-capture",
+        "--checkpoint-dir",
+        ckpt_dir.to_str().unwrap(),
+        "--spec-json",
+        no_contrast_spec_path.to_str().unwrap(),
+    ])
+    .unwrap()
+    .command
+    {
+        inkling_subcommand(action).expect("lab-capture single-class ok");
+    }
+    if let Commands::Inkling { action } = Cli::try_parse_from([
+        "portia-cli",
+        "inkling",
+        "compile-manifest",
+        "--bundle-dir",
+        no_contrast_dir.to_str().unwrap(),
+        "--skeleton-safetensors",
+        skel_out.to_str().unwrap(),
+        "--target-bank",
+        "ExoPayload:edit",
+        "--target-visit-step",
+        "47",
+        "--out-json",
+        tmp.path().join("should_not_exist.json").to_str().unwrap(),
+    ])
+    .unwrap()
+    .command
+    {
+        let err = inkling_subcommand(action)
+            .expect_err("bundle without positive/negative contrast must fail closed");
+        assert!(
+            err.to_string().contains("contrast"),
+            "expected explicit contrast error, got: {err}"
+        );
+    }
+
     // 5. `portia-cli inkling simulate-skeleton` directly against the bundle-compiled `WireSiteCartridgeManifestJson`!
     let bundle_sim_report_path = tmp.path().join("bundle_sim_report.json");
     let cli_bundle_sim = Cli::try_parse_from([

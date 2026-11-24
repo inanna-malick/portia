@@ -15,7 +15,7 @@ use serde_json::{Map, Value};
 use std::collections::BTreeSet;
 
 /// Schema pattern tag identifying validated [`WorkspaceRelPath`] string fields across `.lark` and `proptest` algebras.
-pub const WORKSPACE_REL_PATH_PATTERN: &str = r"^(?:\.|[^\x00/]+(?:/[^\x00/]+)*)$";
+pub const WORKSPACE_REL_PATH_PATTERN: &str = r"^(?:\./)*(?:\./?|[^\x00/]+(?:/[^\x00/]+)*/?)$";
 
 /// Schema pattern tag identifying canonical [`TurnId`] slugs (`"t0"`, `"t1"`, ...).
 pub const TURN_ID_SLUG_PATTERN: &str = r"^t(?:0|[1-9][0-9]*)$";
@@ -177,6 +177,15 @@ fn fork_boot_mode_schema() -> SchemaNode {
 }
 
 fn owned_path_set_schema() -> SchemaNode {
+    let plain_array = SchemaNode::new(JsonSchemaFrame::Array {
+        items: rel_path_schema("Owned path prefix."),
+        min_items: None,
+        max_items: None,
+        description: Some("Owned path prefix list (empty `[]` = read-only, `[\".\"]` = unrestricted).".to_string()),
+    });
+    let star_wildcard = SchemaNode::new(JsonSchemaFrame::ConstString {
+        value: "*".to_string(),
+    });
     let unrestricted = SchemaNode::new(JsonSchemaFrame::Object {
         properties: vec![prop(
             "kind",
@@ -203,9 +212,9 @@ fn owned_path_set_schema() -> SchemaNode {
                 true,
                 SchemaNode::new(JsonSchemaFrame::Array {
                     items: rel_path_schema("Owned path prefix."),
-                    min_items: Some(1),
+                    min_items: None,
                     max_items: None,
-                    description: Some("Non-empty owned path prefixes.".to_string()),
+                    description: Some("Owned path prefixes.".to_string()),
                 }),
             ),
         ],
@@ -214,7 +223,7 @@ fn owned_path_set_schema() -> SchemaNode {
         description: Some("Prefix-scoped workspace write lease.".to_string()),
     });
     SchemaNode::new(JsonSchemaFrame::AnyOf {
-        variants: vec![unrestricted, prefixes],
+        variants: vec![plain_array, star_wildcard, unrestricted, prefixes],
         description: Some("Subagent write-lease path scope.".to_string()),
     })
 }
@@ -279,7 +288,7 @@ fn decode_optional_string(
     require_nonempty: bool,
 ) -> Result<Option<String>, ModelVisibleToolError> {
     match args.get(field) {
-        None => Ok(None),
+        None | Some(Value::Null) => Ok(None),
         Some(val) => decode_string_value(val, field, require_nonempty).map(Some),
     }
 }
@@ -337,6 +346,9 @@ fn decode_optional_u64(
     let Some(val) = args.get(field) else {
         return Ok(None);
     };
+    if val.is_null() {
+        return Ok(None);
+    }
     let n = val
         .as_u64()
         .ok_or_else(|| ModelVisibleToolError::InvalidToolJson {
@@ -372,6 +384,9 @@ fn decode_optional_bool(
     let Some(val) = args.get(field) else {
         return Ok(None);
     };
+    if val.is_null() {
+        return Ok(None);
+    }
     val.as_bool()
         .map(Some)
         .ok_or_else(|| ModelVisibleToolError::InvalidToolJson {
@@ -448,45 +463,71 @@ fn decode_fork_boot_mode_strict(val: &Value) -> Result<ForkBootMode, ModelVisibl
     }
 }
 
+fn decode_owned_path_array(
+    arr: &[Value],
+    field: &str,
+) -> Result<OwnedPathSet, ModelVisibleToolError> {
+    let mut set = BTreeSet::new();
+    let mut has_wildcard = false;
+    for item in arr {
+        if item.as_str() == Some("*") {
+            has_wildcard = true;
+            continue;
+        }
+        let rel = decode_rel_path_value(item, field)?;
+        if rel.as_str() == "." || rel.as_str() == "*" {
+            has_wildcard = true;
+        } else {
+            set.insert(rel);
+        }
+    }
+    if has_wildcard {
+        Ok(OwnedPathSet::Unrestricted)
+    } else {
+        Ok(OwnedPathSet::Prefixes(set))
+    }
+}
+
 fn decode_owned_paths_strict(val: &Value) -> Result<OwnedPathSet, ModelVisibleToolError> {
-    let obj = val
-        .as_object()
-        .ok_or_else(|| ModelVisibleToolError::InvalidToolJson {
-            detail: "fork \"owned_paths\" must be a JSON object".to_string(),
-        })?;
-    let kind = decode_required_string(obj, "kind", true)?;
-    match kind.as_str() {
-        "unrestricted" => {
-            ensure_only_allowed_keys(obj, ExoChannel::Fork, &["kind"])?;
-            Ok(OwnedPathSet::Unrestricted)
-        }
-        "prefixes" => {
-            ensure_only_allowed_keys(obj, ExoChannel::Fork, &["kind", "paths"])?;
-            let paths_val =
-                obj.get("paths")
-                    .ok_or_else(|| ModelVisibleToolError::InvalidToolJson {
-                        detail: "owned_paths kind=\"prefixes\" requires \"paths\" array".to_string(),
+    match val {
+        Value::String(s) if s == "*" => Ok(OwnedPathSet::Unrestricted),
+        Value::Array(arr) => decode_owned_path_array(arr, "owned_paths[]"),
+        Value::Object(obj) => {
+            let kind = decode_required_string(obj, "kind", true)?;
+            match kind.as_str() {
+                "unrestricted" => {
+                    ensure_only_allowed_keys(obj, ExoChannel::Fork, &["kind"])?;
+                    Ok(OwnedPathSet::Unrestricted)
+                }
+                "prefixes" => {
+                    ensure_only_allowed_keys(obj, ExoChannel::Fork, &["kind", "paths"])?;
+                    let paths_val =
+                        obj.get("paths")
+                            .ok_or_else(|| ModelVisibleToolError::InvalidToolJson {
+                                detail: "owned_paths kind=\"prefixes\" requires \"paths\" array"
+                                    .to_string(),
+                            })?;
+                    let arr = paths_val.as_array().ok_or_else(|| {
+                        ModelVisibleToolError::InvalidToolJson {
+                            detail: "owned_paths \"paths\" must be a JSON array".to_string(),
+                        }
                     })?;
-            let arr =
-                paths_val
-                    .as_array()
-                    .ok_or_else(|| ModelVisibleToolError::InvalidToolJson {
-                        detail: "owned_paths \"paths\" must be a JSON array".to_string(),
-                    })?;
-            if arr.is_empty() {
-                return Err(ModelVisibleToolError::InvalidToolJson {
-                    detail: "owned_paths \"paths\" must contain at least one path".to_string(),
-                });
+                    decode_owned_path_array(arr, "owned_paths.paths[]")
+                }
+                other => Err(ModelVisibleToolError::InvalidToolJson {
+                    detail: format!(
+                        "unknown owned_paths kind {other:?}; expected unrestricted or prefixes"
+                    ),
+                }),
             }
-            let mut set = BTreeSet::new();
-            for item in arr {
-                set.insert(decode_rel_path_value(item, "owned_paths.paths[]")?);
-            }
-            Ok(OwnedPathSet::Prefixes(set))
         }
-        other => Err(ModelVisibleToolError::InvalidToolJson {
-            detail: format!("unknown owned_paths kind {other:?}; expected unrestricted or prefixes"),
-        }),
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {
+            Err(ModelVisibleToolError::InvalidToolJson {
+                detail:
+                    "fork \"owned_paths\" must be a path array, \"*\", or {\"kind\":...} object"
+                        .to_string(),
+            })
+        }
     }
 }
 
@@ -508,11 +549,11 @@ fn decode_subtask_strict(args: &Map<String, Value>) -> Result<SubtaskSpec, Model
             detail: format!("invalid fork subtask role_stance {raw_stance:?}"),
         })?;
     let boot_mode = match args.get("boot_mode") {
-        None => ForkBootMode::DoorwayFresh,
+        None | Some(Value::Null) => ForkBootMode::DoorwayFresh,
         Some(v) => decode_fork_boot_mode_strict(v)?,
     };
     let owned_paths = match args.get("owned_paths") {
-        None => OwnedPathSet::Unrestricted,
+        None | Some(Value::Null) => OwnedPathSet::Unrestricted,
         Some(v) => decode_owned_paths_strict(v)?,
     };
     let contract = decode_required_string(args, "contract", true)?;
@@ -633,7 +674,7 @@ impl ExoToolSpec for RgRequest {
         )?;
         let pat = decode_required_string(args, "pat", true)?;
         let path = match args.get("path") {
-            None => WorkspaceRelPath::root_dot(),
+            None | Some(Value::Null) => WorkspaceRelPath::root_dot(),
             Some(val) => decode_rel_path_value(val, "path")?,
         };
         let max_hits = decode_optional_usize(args, "max_hits", 1)?.unwrap_or(DEFAULT_RG_MAX_HITS);
@@ -770,7 +811,8 @@ impl ExoToolSpec for PythonRequest {
 
 impl ExoToolSpec for FoldRequest {
     const CHANNEL: ExoChannel = ExoChannel::Fold;
-    const DESCRIPTION: &'static str = "Prune stale context spans via fold retention lenses.";
+    const DESCRIPTION: &'static str =
+        "Prune stale context spans via plain-text fold retention syntax (ctx.keep_goal()...build() or del ctx.t0..=t2).";
 
     fn args_schema() -> SchemaNode {
         SchemaNode::new(JsonSchemaFrame::Object {
@@ -1036,7 +1078,7 @@ impl ExoToolSpec for MsgSubagentRequest {
             })?;
         let directive = decode_required_string(args, "directive", true)?;
         let grant_paths = match args.get("grant_paths") {
-            None => Vec::new(),
+            None | Some(Value::Null) => Vec::new(),
             Some(val) => {
                 let g_arr =
                     val.as_array()
@@ -1193,7 +1235,7 @@ impl ExoToolSpec for RespondRequest {
         ensure_only_allowed_keys(args, Self::CHANNEL, &["summary", "changed_paths"])?;
         let summary = decode_required_string(args, "summary", true)?;
         let changed_paths = match args.get("changed_paths") {
-            None => Vec::new(),
+            None | Some(Value::Null) => Vec::new(),
             Some(val) => {
                 let arr = val
                     .as_array()

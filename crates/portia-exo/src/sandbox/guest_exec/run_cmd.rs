@@ -534,7 +534,7 @@ pub(super) fn exec_run_command_op(
     })
 }
 
-const MAX_BASH_INLINE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_BASH_INLINE_BYTES: usize = 30 * 1024;
 
 pub(super) fn exec_bash_command_op(
     ws_canon: &Path,
@@ -546,6 +546,7 @@ pub(super) fn exec_bash_command_op(
     let max_inline_lines = req.max_inline_lines.max(1);
     let edge_lines = req.preview_edge_lines.max(1);
     let turn_index = req.turn_index;
+    let req_cwd = req.cwd.clone();
 
     let raw_reply = exec_run_command_op(
         ws_canon,
@@ -568,13 +569,25 @@ pub(super) fn exec_bash_command_op(
     let stderr_lines = split_display_lines(out.stderr.as_bytes());
     let total_lines = stdout_lines.len().saturating_add(stderr_lines.len());
     let total_bytes = out.stdout.len().saturating_add(out.stderr.len());
+    let has_oversized_line = stdout_lines
+        .iter()
+        .chain(stderr_lines.iter())
+        .any(|l| l.len() > super::MAX_SINGLE_READ_LINE_BYTES);
 
-    if total_lines <= max_inline_lines && total_bytes <= MAX_BASH_INLINE_BYTES {
+    if total_lines <= max_inline_lines && total_bytes <= MAX_BASH_INLINE_BYTES && !has_oversized_line
+    {
         return GuestOpReply::CommandDone(out);
     }
 
-    let spill_path_str = format!("/tmp/exo_cmd_t{turn_index}.log");
-    let spill_path = PathBuf::from(&spill_path_str);
+    let base_spill_root = if req_cwd.trim().is_empty() || req_cwd.trim() == "." {
+        ws_canon.to_path_buf()
+    } else {
+        ws_canon.join(req_cwd.trim())
+    };
+    let spill_dir = base_spill_root.join(".exo_spill");
+    let _ = std::fs::create_dir_all(&spill_dir);
+    let spill_path_str = format!(".exo_spill/cmd_t{turn_index}.log");
+    let spill_path = spill_dir.join(format!("cmd_t{turn_index}.log"));
     let mut combined_full = String::with_capacity(total_bytes + 16);
     combined_full.push_str(&out.stdout);
     if !out.stderr.is_empty() {
@@ -584,8 +597,7 @@ pub(super) fn exec_bash_command_op(
         combined_full.push_str(&out.stderr);
     }
 
-    let tmp_dir = Path::new("/tmp");
-    let wrote_spill = match tempfile::NamedTempFile::new_in(tmp_dir) {
+    let wrote_spill = match tempfile::NamedTempFile::new_in(&spill_dir) {
         Ok(mut tmp) => tmp
             .write_all(combined_full.as_bytes())
             .and_then(|()| tmp.flush())
@@ -594,13 +606,34 @@ pub(super) fn exec_bash_command_op(
         Err(_) => std::fs::write(&spill_path, combined_full.as_bytes()).is_ok(),
     };
 
+    let clip_line = |s: &str| -> String {
+        if s.len() <= super::MAX_SINGLE_READ_LINE_BYTES {
+            s.to_string()
+        } else {
+            let clipped = super::read_rg::truncate_utf8_prefix(s, super::MAX_SINGLE_READ_LINE_BYTES);
+            format!(
+                "{clipped}...[line truncated at {} of {} bytes]",
+                clipped.len(),
+                s.len()
+            )
+        }
+    };
+
     let mut all_lines = stdout_lines;
     all_lines.extend(stderr_lines);
     let line_total = all_lines.len();
 
-    let preview = if line_total > edge_lines.saturating_mul(2) {
-        let header = all_lines[..edge_lines].join("\n");
-        let tail = all_lines[line_total - edge_lines..].join("\n");
+    let raw_preview = if line_total > edge_lines.saturating_mul(2) {
+        let header = all_lines[..edge_lines]
+            .iter()
+            .map(|s| clip_line(s))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let tail = all_lines[line_total - edge_lines..]
+            .iter()
+            .map(|s| clip_line(s))
+            .collect::<Vec<_>>()
+            .join("\n");
         let omitted = line_total - edge_lines * 2;
         if wrote_spill {
             format!(
@@ -610,7 +643,7 @@ pub(super) fn exec_bash_command_op(
             format!("{header}\n...[truncated {line_total} lines ({omitted} omitted)]...\n{tail}\n")
         }
     } else {
-        let half_bytes = 16 * 1024;
+        let half_bytes = 14 * 1024;
         let raw_bytes = combined_full.as_bytes();
         let head_b = trim_incomplete_utf8_suffix(&raw_bytes[..half_bytes.min(raw_bytes.len())]);
         let tail_start = raw_bytes.len().saturating_sub(half_bytes);
@@ -623,6 +656,11 @@ pub(super) fn exec_bash_command_op(
             format!("{head_s}\n...[truncated {total_bytes} bytes]...\n{tail_s}")
         }
     };
+    let preview = super::ObservationBudgeter::budget_inline_text(
+        &raw_preview,
+        MAX_BASH_INLINE_BYTES,
+        super::MAX_SINGLE_READ_LINE_BYTES,
+    );
 
     out.stdout = preview;
     out.stderr = String::new();

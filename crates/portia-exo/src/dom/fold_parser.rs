@@ -213,6 +213,9 @@ impl<'a> FoldParser<'a> {
             if ch == '\0' {
                 return Err(self.err("NUL byte forbidden in fold string literal"));
             }
+            if matches!(ch, '\n' | '\r') {
+                return Err(self.err("unescaped newline forbidden in fold string literal"));
+            }
             if ch == '\\' {
                 let esc = self
                     .peek_char()
@@ -223,6 +226,8 @@ impl<'a> FoldParser<'a> {
                     '\'' => out.push('\''),
                     '\\' => out.push('\\'),
                     '/' => out.push('/'),
+                    'b' => out.push('\u{0008}'),
+                    'f' => out.push('\u{000C}'),
                     'n' => out.push('\n'),
                     'r' => out.push('\r'),
                     't' => out.push('\t'),

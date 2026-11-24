@@ -22,6 +22,7 @@ import torch
 import torch.nn.functional as F
 
 from inkling_worker.deflation import shannon_entropy_weighted_kl
+from inkling_worker.engine import EXO_CHANNEL_TOKEN_IDS
 from inkling_worker.sidecar_banks import VisitStepSidecarBank
 from worker_common.banks import BASE_BANK, INKLING_2_MINI_3PASS
 from worker_common.inkling_loop_pass import patch_inkling_experts_sync_free
@@ -390,37 +391,48 @@ def _teacher_forced_softcapped_logits(
     *,
     sidecar_bank: Any = None,
     active_bank: str = BASE_BANK,
+    role_bank: str | None = None,
 ) -> torch.Tensor:
-    """Compute `[T_eval, V_unpadded]` softcapped logits predicting `full_token_ids[eval_start_pos:]`."""
+    """Compute `[T_eval, V_unpadded]` softcapped logits at `[eval_start_pos - 1 : -1]` predicting
+    `full_token_ids[eval_start_pos:]` without materializing `[1, S, V]` prompt logits."""
     tm, cfg = unwrap_inkling_text_model(model)
     dev = next(tm.parameters()).device
     s_len = len(full_token_ids)
-    pred_start = max(0, min(s_len - 1, eval_start_pos - 1))
-
     unpadded_v = int(getattr(cfg, "unpadded_vocab_size", getattr(cfg, "vocab_size", 200_058)))
+
+    if s_len == 0 or eval_start_pos >= s_len:
+        return torch.empty((0, unpadded_v), dtype=torch.float32)
+
+    pred_start = max(0, eval_start_pos - 1)
+    eval_ids = list(full_token_ids[:-1]) if eval_start_pos >= 1 else list(full_token_ids)
+    keep_n = len(eval_ids) - pred_start
+    if keep_n <= 0:
+        return torch.empty((0, unpadded_v), dtype=torch.float32)
 
     per_tok_banks: list[str] | None = None
     eff_bank = active_bank
     if sidecar_bank is not None and active_bank == "auto":
         per_tok_banks = resolve_phase_banks_for_tokens(
-            full_token_ids,
+            eval_ids,
             sidecar_bank=sidecar_bank,
-            role_bank=None,
-            allow_exo_role_fallback=False,
+            role_bank=role_bank,
+            allow_exo_role_fallback=True,
         )
         eff_bank = BASE_BANK
 
     with torch.no_grad():
-        inp = torch.tensor([list(full_token_ids)], dtype=torch.long, device=dev)
+        inp = torch.tensor([eval_ids], dtype=torch.long, device=dev)
         logits = _forward_48_visits_with_sidecar(
             model,
             inp,
-            use_cache=False,
+            use_cache=True,
+            logits_to_keep=keep_n,
+            slice_final_to_keep=True,
             sidecar_bank=sidecar_bank,
             active_bank=eff_bank,
             per_token_banks=per_tok_banks,
         )
-        return logits[0, pred_start:, :unpadded_v].detach().float().cpu()
+        return logits[0, :, :unpadded_v].detach().float().cpu()
 
 
 def _max_step_kl_nats(logits_p: torch.Tensor, logits_q: torch.Tensor) -> float:
@@ -444,7 +456,7 @@ def run_hippocratic_preflight(
     habitat_prompts: Mapping[str, Sequence[str]] | None = None,
     prompts_per_habitat: int = 2,
     max_new_tokens: int = 16,
-    effort: float = 0.9,
+    effort: float = 0.99,
     seed: int = 42,
     kl_budget_nats: float = DEFAULT_KL_H_BUDGET_NATS,
     out_json_path: Path | str | None = None,
@@ -492,12 +504,17 @@ def run_hippocratic_preflight(
         base_traces[hab_name] = hab_list
 
     # Step 2: Evaluate patched model / overlay / cartridge under matched seeds:
-    def _eval_against(target_model: torch.nn.Module, sc_bank: Any = None, act_bank: str = "Base") -> tuple[list[dict[str, Any]], float, float]:
+    def _eval_against(
+        target_model: torch.nn.Module,
+        sc_bank: Any = None,
+        act_bank: str = "Base",
+    ) -> tuple[list[dict[str, Any]], float, float, float]:
         hab_results: list[dict[str, Any]] = []
         overall_max_kl_h = 0.0
         total_prompts = 0
         total_cot_trunc = 0
         p_cursor = 0
+        all_coda_patch_logits: list[torch.Tensor] = []
 
         for hab_name, traces in base_traces.items():
             hab_base_cat: list[torch.Tensor] = []
@@ -519,6 +536,7 @@ def run_hippocratic_preflight(
                 hab_max_kl = max(hab_max_kl, prompt_kl_h, step_max)
                 hab_base_cat.append(base_logits)
                 hab_patch_cat.append(patch_logits)
+                all_coda_patch_logits.append(patch_logits)
                 hab_toks += int(base_logits.shape[0])
 
                 patch_roll = run_zero_hook_rollout(
@@ -530,7 +548,7 @@ def run_hippocratic_preflight(
                     effort=effort,
                     sidecar_bank=sc_bank,
                     role_bank=(act_bank if act_bank not in ("Base", "auto") else None),
-                    allow_exo_role_fallback=False,
+                    allow_exo_role_fallback=True,
                 )
                 p_cursor += 1
                 if patch_roll.cot_truncated:
@@ -557,13 +575,22 @@ def run_hippocratic_preflight(
                 }
             )
 
+        exo_spread = 0.0
+        if all_coda_patch_logits:
+            cat_all = torch.cat(all_coda_patch_logits, dim=0)
+            v_dim = int(cat_all.shape[-1])
+            exo_ids = sorted(int(tid) for tid in EXO_CHANNEL_TOKEN_IDS.values() if 0 <= int(tid) < v_dim)
+            if int(cat_all.shape[0]) > 0 and len(exo_ids) >= 2:
+                coda_exo = cat_all[:, exo_ids].double().mean(dim=0)
+                exo_spread = float((coda_exo.max() - coda_exo.min()).item())
+
         overall_trunc_pct = (100.0 * total_cot_trunc / total_prompts) if total_prompts > 0 else 0.0
-        return hab_results, overall_max_kl_h, overall_trunc_pct
+        return hab_results, overall_max_kl_h, overall_trunc_pct, exo_spread
 
     try:
         if patched_model is not None:
             with patch_inkling_experts_sync_free(patched_model):
-                habitats_out, max_kl_h, trunc_pct_all = _eval_against(patched_model)
+                habitats_out, max_kl_h, trunc_pct_all, exo_13_spread = _eval_against(patched_model)
             assert_zero_forward_hooks(patched_model, "run_hippocratic_preflight::exit_patched")
         elif patched_checkpoint_dir is not None:
             if base_patch_handle is not None:
@@ -577,7 +604,7 @@ def run_hippocratic_preflight(
                 torch.cuda.empty_cache()
             p_mod, _ = load_inkling_model_and_tokenizer(patched_checkpoint_dir)
             try:
-                habitats_out, max_kl_h, trunc_pct_all = _eval_against(p_mod)
+                habitats_out, max_kl_h, trunc_pct_all, exo_13_spread = _eval_against(p_mod)
                 assert_zero_forward_hooks(p_mod, "run_hippocratic_preflight::exit_patched_ckpt")
             finally:
                 del p_mod
@@ -586,7 +613,7 @@ def run_hippocratic_preflight(
                     torch.cuda.empty_cache()
         elif patch_safetensors_path is not None:
             with InMemorySafetensorsOverlayGuard(model, patch_safetensors_path, is_delta=is_delta):
-                habitats_out, max_kl_h, trunc_pct_all = _eval_against(model)
+                habitats_out, max_kl_h, trunc_pct_all, exo_13_spread = _eval_against(model)
         elif cartridge_manifest_path is not None:
             tm, text_cfg = unwrap_inkling_text_model(model)
             d_model = int(getattr(text_cfg, "hidden_size", 64))
@@ -601,15 +628,15 @@ def run_hippocratic_preflight(
             )
             sc_bank.bind_model(model, tm)
             try:
-                # Evaluate natural non-tool prose strictly under phase-aware `"OrientTrunk"` / `"Base"`
+                # Evaluate natural non-tool prose strictly under phase-aware `"OrientTrunk"` / `"ExoRole:*"` / `"Base"`
                 # (NEVER `available_banks[0]`, which could be an active tool bank like `"ExoPayload:edit"`!):
-                habitats_out, max_kl_h, trunc_pct_all = _eval_against(
+                habitats_out, max_kl_h, trunc_pct_all, exo_13_spread = _eval_against(
                     model, sc_bank=sc_bank, act_bank="auto"
                 )
             finally:
                 sc_bank.unbind_model()
         else:
-            habitats_out, max_kl_h, trunc_pct_all = _eval_against(model)
+            habitats_out, max_kl_h, trunc_pct_all, exo_13_spread = _eval_against(model)
     finally:
         if base_patch_handle is not None:
             base_patch_handle.unpatch()
@@ -626,6 +653,7 @@ def run_hippocratic_preflight(
         "habitats": habitats_out,
         "max_weighted_kl_nats": max_kl_h,
         "cot_truncated_pct": trunc_pct_all,
+        "exo_13_channel_logit_spread": exo_13_spread,
         "deepswe_firewall_clean": fw_audit.clean,
         "passed": passed_all,
     }

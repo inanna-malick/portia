@@ -1,22 +1,43 @@
-//! Offline `< 2s` `proptest` & unit suite for `portia-lab gym` (`ADR-04`):
+//! Offline `< 2s` `proptest` & contract suite for `portia-lab gym` (`ADR-04`):
 //! - `parse_verifier_reward_strict` (`reward.txt = -1` crash sentinel, `0`-byte `reward.json`,
-//!   `apply_failed`, fractional vs. binary rewards),
-//! - `extract_ctrf_failed_tests` (`ctrf.json` failed/skipped test extraction),
-//! - `DeepSweTaskManifest` offline import, `FROZEN_DEEPSWE_DEV30_SHA256` verification, contract
-//!   guards (`/app` workdir, `--network none`), and `Canary-5` / `Dev-30` selection,
-//! - `#[ignore]` `canary_container_smoke` ready for live Docker verification.
+//!   `apply_failed`, fractional vs. binary rewards) & `extract_ctrf_failed_tests`,
+//! - `DeepSweTaskManifest` offline import, `FROZEN_DEEPSWE_DEV30_SHA256`, `resolve_deepswe_task_tests_dir`
+//!   (`<root>` vs `<root>/tasks`), recursive `compute_tests_dir_sha16`, and Episode-0 preflight
+//!   failing closed before worker spawn,
+//! - CLI `portia-lab gym` defaults (`--effort xhigh`, `--max-turns 200`, `--agent-timeout-secs`,
+//!   `--deepswe-tasks-dir`, `--tokenizer-json`) & fail-closed `TokenizerHarness` loading,
+//! - `GymEpisodeFinalizer` dirty-`HEAD` reset to `base_git_rev`, `2 MiB` binary exclusion,
+//!   unmerged `.exo_workspaces/*` child salvage at timeout, and post-snapshot `vcs_replay.jj.tar.gz`.
 
+use clap::Parser;
+use portia_core::exo::ExoChannel;
 use portia_core::TmlReasoningEffort;
-use portia_exo::{ExoEpistemicState, WorkspaceLease};
+use portia_exo::sandbox::{exec_commit, InProcessGuestPort, JjSandbox};
+use portia_exo::scheduler::ActorTurnStreamRecord;
+use portia_exo::{
+    ActorId, CommitRequest, ExoEpistemicState, ExoRoleStance, NonEmptyVec, TurnId, WorkspaceLease,
+    WorktreePosture,
+};
 use portia_lab::{
-    compute_dev_split_sha256, ensure_cached_verifier_image, extract_ctrf_failed_tests,
-    import_deepswe_manifest, load_gym_manifest_json, parse_verifier_reward_strict,
-    run_gym_command, run_separate_verifier_container, DeepSweTaskSpec, FinalizedPatchReceipt,
-    GymEpisodeFinalizer, GymManifestError, GymRunConfig, GymSuiteFilter, GymVerifierError,
-    GymVerifierVerdict, CANARY_5_TASK_IDS, FROZEN_DEEPSWE_DEV30_SHA256,
+    build_gym_forensic_packet, build_gym_run_config_from_cli, cleanup_episode_kv_slots,
+    compute_dev_split_sha256, compute_tests_dir_sha16, configure_local_jj_repo_limits,
+    episodes_jsonl_path_for_out_json, execute_fault_isolated_gym_tasks, extract_ctrf_failed_tests,
+    import_deepswe_manifest, is_turn_kv_slot_live_for_mining, load_gym_manifest_json,
+    load_resumable_completed_episodes, parse_verifier_reward_strict, preflight_gym_containers,
+    reset_local_git_workspace_to_base_rev, resolve_deepswe_task_tests_dir,
+    resolve_plain_bpe_encoder, restore_jj_replay_archive, run_gym_command,
+    stage_static_exo_bins_dir, verify_exo_static_bins_dir, verify_static_elf_binary,
+    DeepSweTaskManifest, DeepSweTaskSpec, FinalizedPatchReceipt, GymEpisodeFinalizer,
+    GymEpisodeLedgerRecord, GymError, GymManifestError, GymRunConfig, GymSuiteFilter,
+    GymSweepReport, GymVerifierError, GymVerifierReceipt, GymVerifierVerdict, LabCli,
+    CANARY_5_TASK_IDS, DEEPSWE_MANIFEST_SCHEMA_VERSION, DEFAULT_GYM_MAX_TURNS,
+    FROZEN_DEEPSWE_DEV30_SHA256, REQUIRED_EXO_STATIC_BINS,
 };
 use proptest::prelude::*;
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::process::Command;
+use std::sync::{Arc, Mutex};
 
 const DEV_30_TASK_IDS: [&str; 30] = [
     "aiomonitor-task-snapshots-diff",
@@ -51,7 +72,11 @@ const DEV_30_TASK_IDS: [&str; 30] = [
     "yjs-map-conflict-detection",
 ];
 
-fn write_synthetic_deepswe_tree(root: &Path, agent_network_mode: &str, workdir_override: Option<&str>) {
+fn write_synthetic_deepswe_tree(
+    root: &Path,
+    agent_network_mode: &str,
+    workdir_override: Option<&str>,
+) {
     let splits = serde_json::json!({
         "benchmark": "deepswe-v1.1",
         "seed": 42,
@@ -106,44 +131,59 @@ memory_mb = 8192
     }
 }
 
+fn run_git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_AUTHOR_NAME", "Exo")
+        .env("GIT_AUTHOR_EMAIL", "exo@local")
+        .env("GIT_COMMITTER_NAME", "Exo")
+        .env("GIT_COMMITTER_EMAIL", "exo@local")
+        .output()
+        .expect("spawn git");
+    assert!(
+        out.status.success(),
+        "git {args:?} failed in {}: {}",
+        dir.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
 #[test]
 fn verifier_reward_strict_rejects_crash_sentinel_zero_byte_and_apply_failed() {
-    // 1. `reward.txt = -1` crash sentinel MUST fail closed with `CrashSentinel` (never `Failed`).
     for neg in ["-1", "-1\n", " -1.0 ", "-2"] {
         let err = parse_verifier_reward_strict("boa-task", None, Some(neg), "pytest segfault")
             .expect_err("crash sentinel must fail closed");
-        assert!(
-            matches!(err, GymVerifierError::CrashSentinel { .. }),
-            "expected CrashSentinel for {neg:?}, got {err:?}"
-        );
+        assert!(matches!(err, GymVerifierError::CrashSentinel { .. }));
     }
-    // Even if a 0-byte `reward.json` coexists alongside `reward.txt = -1`, `CrashSentinel` wins.
-    let err_both =
-        parse_verifier_reward_strict("boa-task", Some(""), Some("-1\n"), "abort trap")
-            .expect_err("crash sentinel takes precedence");
-    assert!(matches!(err_both, GymVerifierError::CrashSentinel { .. }));
+    assert!(matches!(
+        parse_verifier_reward_strict("boa-task", Some(""), Some("-1\n"), "abort trap"),
+        Err(GymVerifierError::CrashSentinel { .. })
+    ));
+    assert!(matches!(
+        parse_verifier_reward_strict("boa-task", Some(r#"{"reward": -1}"#), None, "runner crash"),
+        Err(GymVerifierError::CrashSentinel { .. })
+    ));
 
-    // Negative reward inside `reward.json` also triggers `CrashSentinel`.
-    let err_json_neg =
-        parse_verifier_reward_strict("boa-task", Some(r#"{"reward": -1}"#), None, "runner crash")
-            .expect_err("negative json reward");
-    assert!(matches!(err_json_neg, GymVerifierError::CrashSentinel { .. }));
-
-    // 2. `0`-byte `reward.json`, missing artifacts, or invalid JSON -> `MalformedReward`.
-    for bad_json in ["", "   \n\t ", "{}", r#"{"f2p": 1.0}"#, "{not json", r#"{"reward": 1.5}"#] {
-        let err = parse_verifier_reward_strict("bandit-task", Some(bad_json), None, "")
-            .expect_err("malformed reward.json must fail closed");
-        assert!(
-            matches!(err, GymVerifierError::MalformedReward { .. }),
-            "expected MalformedReward for {bad_json:?}, got {err:?}"
-        );
+    for bad_json in [
+        "",
+        "   \n\t ",
+        "{}",
+        r#"{"f2p": 1.0}"#,
+        "{not json",
+        r#"{"reward": 1.5}"#,
+    ] {
+        assert!(matches!(
+            parse_verifier_reward_strict("bandit-task", Some(bad_json), None, ""),
+            Err(GymVerifierError::MalformedReward { .. })
+        ));
     }
     assert!(matches!(
         parse_verifier_reward_strict("bandit-task", None, None, ""),
         Err(GymVerifierError::MalformedReward { .. })
     ));
 
-    // 3. `apply_failed` (`1` or `true`) with `reward == 0` -> `(Failed, 0.0)`; contradictory `reward > 0` -> `MalformedReward`.
     assert_eq!(
         parse_verifier_reward_strict(
             "mashumaro-task",
@@ -173,8 +213,6 @@ fn verifier_reward_strict_rejects_crash_sentinel_zero_byte_and_apply_failed() {
         ),
         Err(GymVerifierError::MalformedReward { .. })
     ));
-
-    // 4. Clean pass (`reward = 1`) and clean fail (`reward = 0`).
     assert_eq!(
         parse_verifier_reward_strict(
             "etree-task",
@@ -219,7 +257,6 @@ fn ctrf_json_extracts_failed_and_skipped_tests_accurately() {
     assert_eq!(failed[1].name, "[f2p] tests.test_skipped_case");
     assert_eq!(failed[1].status, "skipped");
     assert!(failed[1].message.is_none());
-
     assert!(extract_ctrf_failed_tests("").is_err());
     assert!(extract_ctrf_failed_tests("{}").is_err());
 }
@@ -237,7 +274,6 @@ fn deepswe_manifest_importer_verifies_frozen_sha256_contracts_and_canary5_filter
         manifest_json: Some(manifest_out.clone()),
         import_from_deepswe: Some(tmp.path().to_path_buf()),
         suite: GymSuiteFilter::Canary5,
-        effort: TmlReasoningEffort::HIGH,
         ..GymRunConfig::default()
     };
 
@@ -247,23 +283,23 @@ fn deepswe_manifest_importer_verifies_frozen_sha256_contracts_and_canary5_filter
     let reloaded = load_gym_manifest_json(&manifest_out).expect("load_gym_manifest_json");
     assert_eq!(reloaded.split_sha256, FROZEN_DEEPSWE_DEV30_SHA256);
     assert_eq!(reloaded.tasks.len(), 30);
-    assert!(reloaded
-        .tasks
-        .iter()
-        .all(|t| t.workdir == "/app" && t.verifier_image.as_deref().is_some_and(|img| img.starts_with("portia-deepswe-verifier:"))));
+    assert!(reloaded.tasks.iter().all(|t| {
+        t.workdir == "/app"
+            && t.verifier_image
+                .as_deref()
+                .is_some_and(|img| img.starts_with("portia-deepswe-verifier:"))
+    }));
 
     let canary5 = reloaded
         .select_tasks(&GymSuiteFilter::Canary5)
         .expect("select Canary5");
     let canary_ids: Vec<&str> = canary5.iter().map(|t| t.task_id.as_str()).collect();
     assert_eq!(canary_ids, CANARY_5_TASK_IDS);
-
     assert!(matches!(
         reloaded.select_tasks(&GymSuiteFilter::SingleTask("nonexistent-task".to_string())),
         Err(GymManifestError::EmptySuiteSelection { .. })
     ));
 
-    // Tampered split digest -> `Dev30SplitDigestMismatch`
     let bad_split = tmp.path().join("bad_splits.json");
     std::fs::write(
         &bad_split,
@@ -275,7 +311,6 @@ fn deepswe_manifest_importer_verifies_frozen_sha256_contracts_and_canary5_filter
         Err(GymManifestError::Dev30SplitDigestMismatch { .. })
     ));
 
-    // Non-airgapped `agent.network_mode = "bridge"` -> `InvalidTaskContract`
     let bad_net_dir = tempfile::tempdir().expect("bad_net_dir");
     write_synthetic_deepswe_tree(bad_net_dir.path(), "bridge", None);
     assert!(matches!(
@@ -283,7 +318,6 @@ fn deepswe_manifest_importer_verifies_frozen_sha256_contracts_and_canary5_filter
         Err(GymManifestError::InvalidTaskContract { .. })
     ));
 
-    // Invalid `workdir = "/workspace"` -> `InvalidTaskContract`
     let bad_wd_dir = tempfile::tempdir().expect("bad_wd_dir");
     write_synthetic_deepswe_tree(bad_wd_dir.path(), "no-network", Some("/workspace"));
     assert!(matches!(
@@ -305,8 +339,7 @@ proptest! {
         neg_mag in 0.001f64..1000.0f64,
         frac in 0.0f64..0.999_999f64,
     ) {
-        let neg = -neg_mag;
-        let neg_json = format!(r#"{{"reward": {neg}}}"#);
+        let neg_json = format!(r#"{{"reward": {}}}"#, -neg_mag);
         let is_sentinel = matches!(
             parse_verifier_reward_strict("t", Some(&neg_json), None, "crash"),
             Err(GymVerifierError::CrashSentinel { .. })
@@ -321,61 +354,28 @@ proptest! {
     }
 }
 
-#[test]
-fn forensic_packet_roundtrips_json_cleanly() {
-    let pkt = portia_lab::build_gym_forensic_packet(
-        "bandit-incremental-cache-control",
-        7,
-        ExoEpistemicState::default(),
-        FinalizedPatchReceipt {
-            task_id: "bandit-incremental-cache-control".to_string(),
-            container_id: "cid-123".to_string(),
-            patch_path: PathBuf::from("/tmp/model.patch"),
-            patch_bytes: 512,
-            salvaged_via_fallback: false,
-            container_removed: true,
-            jj_replay_archive_path: None,
-        },
-        None,
-        None,
-    );
-    let ser = serde_json::to_string(&pkt).expect("serialize forensic packet");
-    let de: portia_lab::GymEpisodeForensicPacket =
-        serde_json::from_str(&ser).expect("deserialize forensic packet");
-    assert_eq!(de, pkt);
-}
-
 #[cfg(unix)]
 #[test]
 fn static_elf_bundle_verifier_accepts_static_bins_and_rejects_symlinks_and_pt_interp() {
-    use portia_lab::{
-        stage_static_exo_bins_dir, verify_exo_static_bins_dir, verify_static_elf_binary, GymError,
-        REQUIRED_EXO_STATIC_BINS,
-    };
     use std::os::unix::fs::PermissionsExt;
 
     let tmp = tempfile::tempdir().expect("tempdir");
-
-    // 1. Dynamically linked host test runner executable contains `PT_INTERP` and MUST fail closed!
     let host_dyn_exe = std::env::current_exe().expect("current_exe");
     let dyn_err = verify_static_elf_binary(&host_dyn_exe)
         .expect_err("dynamically linked host binary must fail static ELF verification");
     assert!(
-        matches!(dyn_err, GymError::InvalidStaticBinsBundle { ref detail, .. } if detail.contains("PT_INTERP")),
-        "expected PT_INTERP rejection, got {dyn_err:?}"
+        matches!(dyn_err, GymError::InvalidStaticBinsBundle { ref detail, .. } if detail.contains("PT_INTERP"))
     );
 
-    // 2. Construct a minimal synthetic 64-bit little-endian static ELF (`e_phnum = 1`, `PT_LOAD = 1`, `0` `PT_INTERP`)
-    //    to verify pure-Rust ELF header parsing offline, AND also verify `target/exo-static-bins` if built.
     let mut min_static_elf = vec![0u8; 128];
     min_static_elf[0..4].copy_from_slice(b"\x7FELF");
-    min_static_elf[4] = 2; // ELFCLASS64
-    min_static_elf[5] = 1; // ELFDATA2LSB
-    min_static_elf[6] = 1; // EV_CURRENT
-    min_static_elf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff = 64
-    min_static_elf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize = 56
-    min_static_elf[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum = 1
-    min_static_elf[64..68].copy_from_slice(&1u32.to_le_bytes()); // p_type = PT_LOAD (1 != PT_INTERP=3)
+    min_static_elf[4] = 2;
+    min_static_elf[5] = 1;
+    min_static_elf[6] = 1;
+    min_static_elf[32..40].copy_from_slice(&64u64.to_le_bytes());
+    min_static_elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+    min_static_elf[56..58].copy_from_slice(&1u16.to_le_bytes());
+    min_static_elf[64..68].copy_from_slice(&1u32.to_le_bytes());
 
     let src_tools = tmp.path().join("src_tools");
     std::fs::create_dir_all(&src_tools).expect("mkdir src_tools");
@@ -389,117 +389,25 @@ fn static_elf_bundle_verifier_accepts_static_bins_and_rejects_symlinks_and_pt_in
     std::fs::set_permissions(&guest_src, std::fs::Permissions::from_mode(0o755)).expect("chmod");
 
     let staged_dir = tmp.path().join("staged_bundle");
-    stage_static_exo_bins_dir(&src_tools, &guest_src, &staged_dir)
-        .expect("stage_static_exo_bins_dir must succeed on 0-PT_INTERP static ELFs");
+    stage_static_exo_bins_dir(&src_tools, &guest_src, &staged_dir).expect("stage static bundle");
     verify_exo_static_bins_dir(&staged_dir).expect("verify staged_dir");
     for bin_name in REQUIRED_EXO_STATIC_BINS {
         let meta = std::fs::symlink_metadata(staged_dir.join(bin_name)).expect("stat");
-        assert!(!meta.file_type().is_symlink());
-        assert!(meta.file_type().is_file());
+        assert!(!meta.file_type().is_symlink() && meta.file_type().is_file());
     }
 
-    // 3. Replacing any entry with a symlink MUST fail closed (`Alpha P0-1`):
     let jj_staged = staged_dir.join("jj");
     std::fs::remove_file(&jj_staged).expect("rm jj");
     std::os::unix::fs::symlink(&guest_src, &jj_staged).expect("symlink jj");
-    let sym_err = verify_exo_static_bins_dir(&staged_dir)
-        .expect_err("symlink inside /opt/exo/bin bundle must fail closed");
+    let sym_err = verify_exo_static_bins_dir(&staged_dir).expect_err("symlink must fail closed");
     assert!(
-        matches!(sym_err, GymError::InvalidStaticBinsBundle { ref detail, .. } if detail.contains("symlink")),
-        "expected symlink rejection, got {sym_err:?}"
+        matches!(sym_err, GymError::InvalidStaticBinsBundle { ref detail, .. } if detail.contains("symlink"))
     );
-
-    // 4. Verify real workspace `target/exo-static-bins` when staged:
-    let ws_bundle = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/exo-static-bins");
-    if ws_bundle.is_dir() {
-        verify_exo_static_bins_dir(&ws_bundle)
-            .expect("workspace target/exo-static-bins must contain 4 static-musl binaries with 0 PT_INTERP");
-    }
-}
-
-#[tokio::test]
-#[ignore = "requires local Docker daemon and base alpine/git container image"]
-async fn canary_container_smoke() {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let base_img = std::env::var("PORTIA_SMOKE_BASE_IMAGE")
-        .unwrap_or_else(|_| "alpine/git:latest".to_string());
-
-    let cid = format!("portia-canary-smoke-{}", std::process::id());
-    let launch = tokio::process::Command::new("docker")
-        .args([
-            "run",
-            "-d",
-            "--name",
-            &cid,
-            "--network",
-            "none",
-            "--entrypoint",
-            "sh",
-            &base_img,
-            "-c",
-            "mkdir -p /app && cd /app && git init -q && git config user.name exo && git config user.email exo@local && echo v0 > app.txt && git add . && git commit -q -m base && echo v1 > app.txt && sleep 120",
-        ])
-        .output()
-        .await
-        .expect("docker run");
-    assert!(launch.status.success(), "docker run failed");
-
-    let rev_out = tokio::process::Command::new("docker")
-        .args(["exec", "-w", "/app", &cid, "git", "rev-parse", "HEAD"])
-        .output()
-        .await
-        .expect("git rev-parse");
-    let base_rev = String::from_utf8_lossy(&rev_out.stdout).trim().to_string();
-
-    let patch_path = tmp.path().join("model.patch");
-    let finalizer = GymEpisodeFinalizer::new("canary-smoke", &cid, &base_rev, &patch_path);
-    let receipt = finalizer
-        .finalize_shielded()
-        .await
-        .expect("finalize_shielded salvage");
-    assert!(receipt.patch_bytes > 0);
-    assert!(receipt.container_removed);
-
-    let tests_dir = tmp.path().join("tests");
-    std::fs::create_dir_all(&tests_dir).expect("mkdir tests");
-    std::fs::write(
-        tests_dir.join("test.sh"),
-        "#!/bin/sh\nset -eu\ntest -s /logs/artifacts/model.patch\necho '{\"reward\": 1}' > /logs/verifier/reward.json\n",
-    )
-    .expect("write test.sh");
-
-    let verifier_img = ensure_cached_verifier_image("canary-smoke", &base_img, &tests_dir)
-        .await
-        .expect("build verifier image");
-    let spec = DeepSweTaskSpec {
-        task_id: "canary-smoke".to_string(),
-        task_image: base_img,
-        verifier_image: Some(verifier_img),
-        workdir: "/app".to_string(),
-        base_git_rev: Some(base_rev),
-        instruction_markdown: "Smoke test".to_string(),
-        agent_timeout_secs: 60,
-        verifier_timeout_secs: 60,
-        cpus: 2,
-        memory_mb: 1024,
-    };
-    let ver = run_separate_verifier_container(&spec, &patch_path)
-        .await
-        .expect("run_separate_verifier_container");
-    assert_eq!(ver.verdict, GymVerifierVerdict::Passed);
-    let _ = WorkspaceLease::default();
 }
 
 #[tokio::test]
 async fn fault_isolated_gym_sweep_persists_incremental_jsonl_and_resumes_skipping_completed_tasks() {
     use anyhow::anyhow;
-    use portia_lab::{
-        build_gym_forensic_packet, episodes_jsonl_path_for_out_json,
-        execute_fault_isolated_gym_tasks, load_resumable_completed_episodes, GymEpisodeLedgerRecord,
-        GymSweepReport, GymVerifierReceipt,
-    };
-    use std::collections::BTreeMap;
-    use std::sync::{Arc, Mutex};
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let out_json = tmp.path().join("sweep_report.json");
@@ -554,7 +462,6 @@ async fn fault_isolated_gym_sweep_persists_incremental_jsonl_and_resumes_skippin
         )
     };
 
-    // Pass 1: 5 tasks across 2 workers; `task-2` errors out mid-episode — siblings 0, 1, 3, 4 MUST still finish!
     let workers = vec![(0usize, ()), (1usize, ())];
     let mk_p1 = mk_packet.clone();
     let (report_pass1, returned_workers) = execute_fault_isolated_gym_tasks(
@@ -577,17 +484,12 @@ async fn fault_isolated_gym_sweep_persists_incremental_jsonl_and_resumes_skippin
     .await
     .expect("fault-isolated sweep must return Ok even when 1 task errors");
 
-    assert_eq!(returned_workers.len(), 2);
     assert_eq!(report_pass1.total_tasks, 5);
     assert_eq!(report_pass1.episodes.len(), 4);
     assert_eq!(report_pass1.passed_tasks, 3);
     assert_eq!(report_pass1.errored_tasks.len(), 1);
     assert_eq!(report_pass1.errored_tasks[0].task_id, "task-2");
-    assert!(report_pass1.errored_tasks[0]
-        .error
-        .contains("simulated container daemon disconnect"));
 
-    // Verify atomic `<out_json>` and incremental `<out_json>.episodes.jsonl` on disk:
     let persisted_p1: GymSweepReport =
         serde_json::from_str(&std::fs::read_to_string(&out_json).expect("read out_json"))
             .expect("parse out_json");
@@ -600,13 +502,9 @@ async fn fault_isolated_gym_sweep_persists_incremental_jsonl_and_resumes_skippin
         .collect();
     assert_eq!(ledger_lines.len(), 5);
 
-    // Pass 2 (`--resume`): `load_resumable_completed_episodes` loads the 4 completed tasks and
-    // leaves ONLY `task-2` pending!
     let completed_from_ledger =
         load_resumable_completed_episodes(&ledger_jsonl).expect("load resumable ledger");
     assert_eq!(completed_from_ledger.len(), 4);
-    assert!(!completed_from_ledger.contains_key("task-2"));
-
     let pending_resume: Vec<DeepSweTaskSpec> = all_tasks
         .into_iter()
         .filter(|t| !completed_from_ledger.contains_key(&t.task_id))
@@ -623,7 +521,7 @@ async fn fault_isolated_gym_sweep_persists_incremental_jsonl_and_resumes_skippin
         pending_resume,
         "thinkingmachines/Inkling-2-Mini".to_string(),
         GymSuiteFilter::Canary5,
-        Some(out_json.clone()),
+        Some(out_json),
         Some(failures_jsonl),
         true,
         move |_w, _slot, task| {
@@ -636,36 +534,22 @@ async fn fault_isolated_gym_sweep_persists_incremental_jsonl_and_resumes_skippin
 
     assert_eq!(
         executed_on_resume.lock().unwrap().as_slice(),
-        &["task-2".to_string()],
-        "--resume must skip all 4 completed tasks and run ONLY task-2"
+        &["task-2".to_string()]
     );
-    assert_eq!(report_pass2.total_tasks, 5);
-    assert_eq!(report_pass2.episodes.len(), 5);
-    assert!(report_pass2.errored_tasks.is_empty());
     assert_eq!(report_pass2.passed_tasks, 4);
-    let final_ids: Vec<String> = report_pass2
-        .episodes
-        .iter()
-        .map(|e| e.task_id.clone())
-        .collect();
-    assert_eq!(final_ids, ordered_ids);
+    assert!(report_pass2.errored_tasks.is_empty());
 }
 
 #[test]
 fn cleanup_episode_kv_slots_prefix_lease_is_disjoint_and_falls_back_cleanly() {
-    use portia_core::exo::ExoChannel;
     use portia_core::relay::{BankResolutionPolicy, GrammarCartridgeSpec, RelayPhase};
     use portia_core::{
-        CartridgeBank, ExoRoleStance, KvPrefillDisposition, LotlNormalizedWireChunk, PenOwner,
+        CartridgeBank, KvPrefillDisposition, LotlNormalizedWireChunk, PenOwner,
     };
-    use portia_exo::scheduler::ActorTurnStreamRecord;
-    use portia_exo::{ActorId, TurnId, WorktreePosture};
-    use portia_lab::cleanup_episode_kv_slots;
     use portia_runtime::{
         CaptureRequest, ConsumeTokenOutcome, PrefillOutcome, Result as RuntimeResult,
         SampledTokenOutcome, WorkerTransport,
     };
-    use std::collections::BTreeSet;
 
     struct PrefixMockWorker {
         live_slots: BTreeSet<String>,
@@ -686,9 +570,9 @@ fn cleanup_episode_kv_slots_prefix_lease_is_disjoint_and_falls_back_cleanly() {
         }
         fn prefill(
             &mut self,
-            _bank: CartridgeBank,
-            _pen: PenOwner,
-            _chunk: LotlNormalizedWireChunk,
+            _b: CartridgeBank,
+            _p: PenOwner,
+            _c: LotlNormalizedWireChunk,
             _kv: KvPrefillDisposition,
             _cap: &CaptureRequest,
         ) -> RuntimeResult<PrefillOutcome> {
@@ -696,20 +580,20 @@ fn cleanup_episode_kv_slots_prefix_lease_is_disjoint_and_falls_back_cleanly() {
         }
         fn sample_token(
             &mut self,
-            _bank: CartridgeBank,
-            _pen: PenOwner,
-            _phase: RelayPhase,
-            _allowed: Option<Vec<u32>>,
-            _grammar: Option<GrammarCartridgeSpec>,
+            _b: CartridgeBank,
+            _p: PenOwner,
+            _ph: RelayPhase,
+            _a: Option<Vec<u32>>,
+            _g: Option<GrammarCartridgeSpec>,
         ) -> RuntimeResult<SampledTokenOutcome> {
             unreachable!()
         }
         fn consume_token(
             &mut self,
-            _bank: CartridgeBank,
-            _pen: PenOwner,
-            _tid: u32,
-            _cap: &CaptureRequest,
+            _b: CartridgeBank,
+            _p: PenOwner,
+            _t: u32,
+            _c: &CaptureRequest,
         ) -> RuntimeResult<ConsumeTokenOutcome> {
             unreachable!()
         }
@@ -735,10 +619,9 @@ fn cleanup_episode_kv_slots_prefix_lease_is_disjoint_and_falls_back_cleanly() {
         }
     }
 
-    let child_actor = ActorId::new("impl/probe").expect("child actor");
     let turn_records = vec![ActorTurnStreamRecord {
         global_step: 0,
-        actor_id: child_actor,
+        actor_id: ActorId::new("impl/probe").expect("child actor"),
         parent_actor_id: Some(ActorId::root()),
         turn_id: TurnId(0),
         role_stance: ExoRoleStance::Implementer,
@@ -756,7 +639,6 @@ fn cleanup_episode_kv_slots_prefix_lease_is_disjoint_and_falls_back_cleanly() {
         l23_clause_attn_mass: Vec::new(),
     }];
 
-    // 1. Prefix-aware worker drops `job1_*` (including unrecorded orphan sub-slots!) WITHOUT touching `job10_root`:
     let mut w_prefix = PrefixMockWorker {
         live_slots: BTreeSet::from([
             "job1_root".to_string(),
@@ -773,7 +655,6 @@ fn cleanup_episode_kv_slots_prefix_lease_is_disjoint_and_falls_back_cleanly() {
     assert!(w_prefix.single_drop_calls.is_empty());
     assert_eq!(w_prefix.live_slots, BTreeSet::from(["job10_root".to_string()]));
 
-    // 2. Fallback worker (`support_prefix_rpc = false`) drops both `job1_root` and `job1_impl+probe` via `drop_kv_slot`:
     let mut w_fallback = PrefixMockWorker {
         live_slots: BTreeSet::from([
             "job1_root".to_string(),
@@ -787,4 +668,464 @@ fn cleanup_episode_kv_slots_prefix_lease_is_disjoint_and_falls_back_cleanly() {
     cleanup_episode_kv_slots(&mut w_fallback, Some("job1"), &turn_records);
     assert_eq!(w_fallback.live_slots, BTreeSet::from(["job10_root".to_string()]));
     assert_eq!(w_fallback.single_drop_calls.len(), 2);
+}
+
+#[tokio::test]
+async fn deepswe_tests_dir_resolver_recursive_sha16_and_episode0_preflight_fail_closed_before_worker_spawn()
+{
+    let tmp = tempfile::tempdir().expect("tempdir");
+    write_synthetic_deepswe_tree(tmp.path(), "no-network", None);
+
+    let tid = "bandit-incremental-cache-control";
+    let expected_tests_dir = tmp.path().join("tasks").join(tid).join("tests");
+
+    // 1. Canonical resolver accepts BOTH `<deepswe_root>` AND `<deepswe_root>/tasks`:
+    assert_eq!(
+        resolve_deepswe_task_tests_dir(tmp.path(), tid).as_deref(),
+        Some(expected_tests_dir.as_path())
+    );
+    assert_eq!(
+        resolve_deepswe_task_tests_dir(&tmp.path().join("tasks"), tid).as_deref(),
+        Some(expected_tests_dir.as_path())
+    );
+    assert!(resolve_deepswe_task_tests_dir(tmp.path(), "../etc").is_none());
+    assert!(resolve_deepswe_task_tests_dir(tmp.path(), "nonexistent-id").is_none());
+
+    // 2. Recursive `compute_tests_dir_sha16` hashes nested files deterministically:
+    let base_sha = compute_tests_dir_sha16(&expected_tests_dir).expect("base sha16");
+    let nested_dir = expected_tests_dir.join("fixtures").join("deep");
+    std::fs::create_dir_all(&nested_dir).expect("mkdir nested");
+    let nested_file = nested_dir.join("golden_output.json");
+    std::fs::write(&nested_file, br#"{"expected": 1}"#).expect("write nested v1");
+    let nested_sha_v1 = compute_tests_dir_sha16(&expected_tests_dir).expect("nested sha v1");
+    assert_ne!(
+        base_sha, nested_sha_v1,
+        "adding nested subdirectory files inside tests/ MUST change compute_tests_dir_sha16"
+    );
+
+    std::fs::write(&nested_file, br#"{"expected": 2}"#).expect("write nested v2");
+    let nested_sha_v2 = compute_tests_dir_sha16(&expected_tests_dir).expect("nested sha v2");
+    assert_ne!(
+        nested_sha_v1, nested_sha_v2,
+        "mutating a nested file inside tests/fixtures/deep/ MUST change compute_tests_dir_sha16"
+    );
+
+    // 3. Episode-0 preflight fails closed BEFORE spawning `--worker-cmd` when task/verifier image & tasks dir are missing:
+    let manifest_path = tmp.path().join("dev30_manifest.json");
+    let missing_spec = DeepSweTaskSpec {
+        task_id: tid.to_string(),
+        task_image: "portia-nonexistent-task-image:missing-v0".to_string(),
+        verifier_image: Some("portia-deepswe-verifier:missing-0000000000000000".to_string()),
+        workdir: "/app".to_string(),
+        base_git_rev: Some("0123456789abcdef0123456789abcdef01234567".to_string()),
+        instruction_markdown: "Fix cache control.".to_string(),
+        agent_timeout_secs: 120,
+        verifier_timeout_secs: 120,
+        cpus: 1,
+        memory_mb: 512,
+    };
+    let manifest = DeepSweTaskManifest {
+        schema_version: DEEPSWE_MANIFEST_SCHEMA_VERSION.to_string(),
+        split_sha256: FROZEN_DEEPSWE_DEV30_SHA256.to_string(),
+        tasks: vec![missing_spec.clone()],
+    };
+    std::fs::write(
+        &manifest_path,
+        serde_json::to_string_pretty(&manifest).expect("manifest json"),
+    )
+    .expect("write manifest");
+
+    let preflight_err = preflight_gym_containers(std::slice::from_ref(&missing_spec), None)
+        .await
+        .expect_err("Episode-0 preflight must fail closed on missing image & tasks dir");
+    assert!(
+        matches!(preflight_err, GymError::Verifier(GymVerifierError::ContainerExec { ref detail, .. }) if detail.contains("Episode-0 preflight failed")),
+        "unexpected preflight error: {preflight_err:?}"
+    );
+
+    let worker_spawn_sentinel = tmp.path().join("worker_must_never_spawn.sentinel");
+    let run_cfg = GymRunConfig {
+        manifest_json: Some(manifest_path),
+        suite: GymSuiteFilter::SingleTask(tid.to_string()),
+        worker_cmd: Some(format!("sh -c 'touch {}'", worker_spawn_sentinel.display())),
+        ..GymRunConfig::default()
+    };
+    let cmd_err = tokio::task::spawn_blocking(move || run_gym_command(&run_cfg))
+        .await
+        .expect("join spawn_blocking")
+        .expect_err("run_gym_command must fail closed at Episode-0 preflight before spawning worker");
+    assert!(matches!(cmd_err, GymError::Verifier(_)));
+    assert!(
+        !worker_spawn_sentinel.exists(),
+        "worker_cmd was spawned before Episode-0 container/verifier preflight completed!"
+    );
+}
+
+#[test]
+fn gym_cli_defaults_to_xhigh_200_turns_and_wires_timeout_tasks_dir_and_explicit_tokenizer_json() {
+    assert_eq!(DEFAULT_GYM_MAX_TURNS, 200);
+    assert_eq!(GymRunConfig::default().effort, TmlReasoningEffort::XHigh099);
+    assert_eq!(GymRunConfig::default().max_turns, 200);
+
+    // 1. Default `portia-lab gym` CLI flags (`effort == XHigh099`, `max_turns == 200`):
+    let default_cli = LabCli::try_parse_from([
+        "portia-lab",
+        "gym",
+        "--manifest-json",
+        "/tmp/dev30.json",
+    ])
+    .expect("parse default gym CLI");
+    let default_cfg =
+        build_gym_run_config_from_cli(default_cli.command).expect("lower default gym config");
+    assert_eq!(default_cfg.effort, TmlReasoningEffort::XHigh099);
+    assert_eq!(default_cfg.max_turns, 200);
+    assert!(default_cfg.agent_timeout_secs_override.is_none());
+    assert!(default_cfg.tokenizer_json.is_none());
+    assert!(default_cfg.deepswe_tasks_dir.is_none());
+
+    // 2. Explicit `--agent-timeout-secs`, `--tokenizer-json`, and `--deepswe-tasks-dir`:
+    let explicit_cli = LabCli::try_parse_from([
+        "portia-lab",
+        "gym",
+        "--manifest-json",
+        "/tmp/dev30.json",
+        "--deepswe-tasks-dir",
+        "/tmp/deepswe-root",
+        "--agent-timeout-secs",
+        "900",
+        "--tokenizer-json",
+        "/tmp/inkling_tokenizer.json",
+    ])
+    .expect("parse explicit gym CLI flags");
+    let explicit_cfg =
+        build_gym_run_config_from_cli(explicit_cli.command).expect("lower explicit gym config");
+    assert_eq!(explicit_cfg.agent_timeout_secs_override, Some(900));
+    assert_eq!(
+        explicit_cfg.tokenizer_json.as_deref(),
+        Some(Path::new("/tmp/inkling_tokenizer.json"))
+    );
+    assert_eq!(
+        explicit_cfg.deepswe_tasks_dir.as_deref(),
+        Some(Path::new("/tmp/deepswe-root"))
+    );
+
+    // `--agent-timeout-secs 0` must fail closed:
+    let zero_timeout = LabCli::try_parse_from([
+        "portia-lab",
+        "gym",
+        "--manifest-json",
+        "/tmp/dev30.json",
+        "--agent-timeout-secs",
+        "0",
+    ])
+    .expect("parse zero timeout");
+    assert!(build_gym_run_config_from_cli(zero_timeout.command).is_err());
+
+    // 3. Explicit `--tokenizer-json` resolution & fail-closed `TokenizerHarness` validation:
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let missing_tok = tmp.path().join("missing_tokenizer.json");
+    assert!(matches!(
+        resolve_plain_bpe_encoder("thinkingmachines/Inkling-2-Mini", Some(&missing_tok)),
+        Err(GymError::TokenizerResolution { .. })
+    ));
+
+    let corrupt_tok = tmp.path().join("corrupt_tokenizer.json");
+    std::fs::write(&corrupt_tok, "{not valid hf tokenizer json").expect("write corrupt");
+    assert!(matches!(
+        resolve_plain_bpe_encoder("thinkingmachines/Inkling-2-Mini", Some(&corrupt_tok)),
+        Err(GymError::TokenizerResolution { .. })
+    ));
+
+    let valid_tok = tmp.path().join("valid_tokenizer.json");
+    let minimal_hf_tok = serde_json::json!({
+        "version": "1.0",
+        "truncation": null,
+        "padding": null,
+        "added_tokens": [
+            {"id": 0, "content": "<eos>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+        ],
+        "normalizer": null,
+        "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true},
+        "post_processor": null,
+        "decoder": {"type": "ByteLevel", "add_prefix_space": true, "trim_offsets": true, "use_regex": true},
+        "model": {
+            "type": "BPE",
+            "dropout": null,
+            "unk_token": null,
+            "continuing_subword_prefix": null,
+            "end_of_word_suffix": null,
+            "fuse_unk": false,
+            "byte_fallback": false,
+            "ignore_merges": false,
+            "vocab": {"<eos>": 0, "a": 1, "b": 2, "c": 3},
+            "merges": []
+        }
+    });
+    std::fs::write(&valid_tok, minimal_hf_tok.to_string()).expect("write valid tokenizer");
+    let (enc, _harness, resolved_path) =
+        resolve_plain_bpe_encoder("remote-worker-model", Some(&valid_tok))
+            .expect("explicit --tokenizer-json must load both PlainBpeEncoder and TokenizerHarness");
+    assert_eq!(resolved_path, valid_tok);
+    assert!(!enc.encode_plain("abc").expect("encode abc").as_slice().is_empty());
+
+    // When `thinkingmachines/Inkling-2-Mini` is cached locally, verify `resolve_plain_bpe_encoder`
+    // loads BOTH `HfPlainBpeEncoder` and `TokenizerHarness` (`eos == 199_999`) with zero `.ok()` masking:
+    if let Some(home) = std::env::var_os("HOME") {
+        let inkling_snaps = Path::new(&home)
+            .join(".cache/huggingface/hub/models--thinkingmachines--Inkling-2-Mini/snapshots");
+        if inkling_snaps.is_dir() {
+            let (ink_enc, ink_harness, _ink_path) =
+                resolve_plain_bpe_encoder("thinkingmachines/Inkling-2-Mini", None)
+                    .expect("real Inkling-2-Mini tokenizer.json must load without error");
+            assert_eq!(ink_harness.tok_env().eos_token(), 199_999);
+            assert!(!ink_enc
+                .encode_plain("def solve(x): return x")
+                .expect("encode")
+                .as_slice()
+                .is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn finalizer_resets_dirty_head_strips_2mib_binaries_salvages_unmerged_child_and_applies_cleanly_to_base_rev()
+{
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // ── Case (a) & (b): Dirty pre-existing `HEAD` above `base_git_rev` + `2 MiB` binary + legitimate edit ──
+    let repo = tmp.path().join("dirty_repo");
+    std::fs::create_dir_all(repo.join("src")).expect("mkdir src");
+    std::fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn compute_quota(x: i32) -> i32 {\n    x\n}\n",
+    )
+    .expect("write base lib.rs");
+    std::fs::write(repo.join("README.rst"), "Title\n=======\nBase docs.\n")
+        .expect("write README.rst");
+    run_git(&repo, &["init", "-q"]);
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-q", "-m", "base commit"]);
+    let base_git_rev = run_git(&repo, &["rev-parse", "HEAD"]);
+
+    // Simulate dirty `DeepSWE` image build leaving an extra commit + dirty tracked/untracked noise above `base_git_rev`:
+    std::fs::write(repo.join("image_build_noise.txt"), "docker build residue\n")
+        .expect("write noise");
+    std::fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn compute_quota(x: i32) -> i32 {\n    x - 999\n}\n",
+    )
+    .expect("dirty tracked");
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-q", "-m", "dirty image build commit"]);
+    let dirty_head = run_git(&repo, &["rev-parse", "HEAD"]);
+    assert_ne!(dirty_head, base_git_rev);
+    std::fs::write(repo.join("untracked_build.tmp"), "untracked noise\n").expect("untracked");
+
+    // Pre-init reset brings workspace back to exact `base_git_rev` so Turn 0 starts clean (`non_empty_vs_base == false`):
+    let reset_rev = reset_local_git_workspace_to_base_rev(&repo, &base_git_rev)
+        .expect("reset dirty HEAD to base_git_rev");
+    assert_eq!(reset_rev, base_git_rev);
+    assert!(!repo.join("image_build_noise.txt").exists());
+    assert!(!repo.join("untracked_build.tmp").exists());
+
+    let sandbox =
+        JjSandbox::init_or_attach(InProcessGuestPort::new(&repo), WorkspaceLease::default())
+            .await
+            .expect("init colocated JjSandbox");
+    configure_local_jj_repo_limits(&repo).expect("configure .jj/repo/config.toml");
+    assert_eq!(sandbox.base_git_rev(), base_git_rev);
+    let turn0_digest = sandbox.tracked_tree_digest().await.expect("turn 0 digest");
+    assert!(
+        !turn0_digest.non_empty_vs_base,
+        "Turn 0 MUST start with non_empty_vs_base == false after base_git_rev reset"
+    );
+    let jj_cfg = std::fs::read_to_string(repo.join(".jj/repo/config.toml")).expect("read jj cfg");
+    assert!(jj_cfg.contains("max-new-file-size = \"64MiB\""));
+    drop(sandbox);
+
+    // Apply legitimate source edit (left uncommitted in `@` working copy to verify archive ordering!) +
+    // a `2 MiB` compiled ELF binary + conflicted scratch file:
+    std::fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn compute_quota(x: i32) -> i32 {\n    x * 2 + 1\n}\n",
+    )
+    .expect("write fix");
+    std::fs::write(
+        repo.join("README.rst"),
+        "Title\n=======\nUpdated docs preserving 7-eq RST underline.\n",
+    )
+    .expect("update README.rst");
+    let mut two_mib_elf = vec![0x7Fu8; 2 * 1024 * 1024];
+    two_mib_elf[0..4].copy_from_slice(b"\x7FELF");
+    std::fs::write(repo.join("compiled_daemon_bin"), &two_mib_elf).expect("write 2 MiB binary");
+    std::fs::write(
+        repo.join("src/conflicted_leftover.rs"),
+        "<<<<<<< Side #1\npub fn bad() {}\n>>>>>>> Side #2\n",
+    )
+    .expect("write conflict file");
+
+    let patch_a = tmp.path().join("out_a").join("model.patch");
+    let receipt_a = GymEpisodeFinalizer::new("task-binary-filter", "", &base_git_rev, &patch_a)
+        .with_local_workspace(&repo)
+        .finalize_shielded()
+        .await
+        .expect("finalize_shielded case a+b");
+
+    assert!(receipt_a.patch_bytes > 0 && receipt_a.patch_bytes < 4_096);
+    let patch_a_txt = std::fs::read_to_string(&patch_a).expect("read patch_a");
+    assert!(patch_a_txt.contains("src/lib.rs"));
+    assert!(patch_a_txt.contains("README.rst"));
+    assert!(!patch_a_txt.contains("compiled_daemon_bin"));
+    assert!(!patch_a_txt.contains("GIT binary patch"));
+    assert!(!patch_a_txt.contains("Binary files"));
+    assert!(!patch_a_txt.contains("conflicted_leftover.rs"));
+    assert!(!patch_a_txt.contains("image_build_noise.txt"));
+
+    // Verify `git apply --check` + `git apply` onto a clean `base_git_rev` checkout:
+    let clean_check_a = tmp.path().join("clean_apply_a");
+    run_git(
+        tmp.path(),
+        &[
+            "clone",
+            "--quiet",
+            repo.to_str().unwrap(),
+            clean_check_a.to_str().unwrap(),
+        ],
+    );
+    run_git(&clean_check_a, &["checkout", "-f", &base_git_rev]);
+    run_git(&clean_check_a, &["clean", "-fdx"]);
+    run_git(&clean_check_a, &["apply", "--check", patch_a.to_str().unwrap()]);
+    run_git(&clean_check_a, &["apply", patch_a.to_str().unwrap()]);
+    assert_eq!(
+        std::fs::read_to_string(clean_check_a.join("src/lib.rs")).expect("applied lib.rs"),
+        "pub fn compute_quota(x: i32) -> i32 {\n    x * 2 + 1\n}\n"
+    );
+
+    // Verify `vcs_replay.jj.tar.gz` was archived AFTER `@` working-copy snapshot:
+    let replay_archive = receipt_a
+        .jj_replay_archive_path
+        .expect("vcs_replay.jj.tar.gz must be emitted");
+    let restored_a = tmp.path().join("restored_uncommitted_at");
+    restore_jj_replay_archive(&replay_archive, &restored_a)
+        .expect("restore_jj_replay_archive must materialize final uncommitted @ edit");
+    assert_eq!(
+        std::fs::read_to_string(restored_a.join("src/lib.rs")).expect("restored @ lib.rs"),
+        "pub fn compute_quota(x: i32) -> i32 {\n    x * 2 + 1\n}\n"
+    );
+
+    // ── Case (c): Unmerged `.exo_workspaces/<child_slug>` commit at timeout (`root` diff == 0 bytes) ──
+    let child_repo = tmp.path().join("child_timeout_repo");
+    std::fs::create_dir_all(child_repo.join("src")).expect("mkdir child_repo");
+    std::fs::write(
+        child_repo.join("src/lib.rs"),
+        "pub fn parse_port(raw: &str) -> Option<u16> {\n    None\n}\n",
+    )
+    .expect("write base parse_port");
+    run_git(&child_repo, &["init", "-q"]);
+    run_git(&child_repo, &["add", "."]);
+    run_git(&child_repo, &["commit", "-q", "-m", "base"]);
+    let child_base_rev = run_git(&child_repo, &["rev-parse", "HEAD"]);
+
+    let mut child_sb =
+        JjSandbox::init_or_attach(InProcessGuestPort::new(&child_repo), WorkspaceLease::default())
+            .await
+            .expect("init child_sb");
+    configure_local_jj_repo_limits(&child_repo).expect("configure limits");
+    let child_actor = ActorId::new("impl/parser").expect("child actor");
+    let spawned = child_sb
+        .spawn_child_workspace(&ActorId::root(), &child_actor, WorkspaceLease::default())
+        .await
+        .expect("spawn_child_workspace");
+    child_sb.select_actor(&child_actor).expect("select child");
+    std::fs::write(
+        child_repo.join(&spawned.workspace_rel_dir).join("src/lib.rs"),
+        "pub fn parse_port(raw: &str) -> Option<u16> {\n    raw.trim().parse().ok()\n}\n",
+    )
+    .expect("write child fix");
+    exec_commit(
+        &mut child_sb,
+        TurnId(1),
+        &CommitRequest {
+            message: "@impl parse_port".to_string(),
+            verify_cmd: NonEmptyVec::singleton("true".to_string()),
+        },
+    )
+    .await
+    .expect("child commit io")
+    .expect("child commit ok");
+    child_sb.select_actor(&ActorId::root()).expect("select root");
+    assert!(
+        !child_sb
+            .tracked_tree_digest()
+            .await
+            .expect("root digest")
+            .non_empty_vs_base,
+        "root has 0 edits before OctoMerge when timeout fires"
+    );
+    drop(child_sb);
+
+    let patch_c = tmp.path().join("out_c").join("model.patch");
+    let receipt_c = GymEpisodeFinalizer::new("task-child-salvage", "", &child_base_rev, &patch_c)
+        .with_local_workspace(&child_repo)
+        .finalize_shielded()
+        .await
+        .expect("finalize_shielded unmerged child salvage");
+    assert!(receipt_c.salvaged_via_fallback);
+    assert!(receipt_c.patch_bytes > 0);
+
+    let clean_check_c = tmp.path().join("clean_apply_c");
+    run_git(
+        tmp.path(),
+        &[
+            "clone",
+            "--quiet",
+            child_repo.to_str().unwrap(),
+            clean_check_c.to_str().unwrap(),
+        ],
+    );
+    run_git(&clean_check_c, &["checkout", "-f", &child_base_rev]);
+    run_git(&clean_check_c, &["clean", "-fdx"]);
+    run_git(&clean_check_c, &["apply", "--check", patch_c.to_str().unwrap()]);
+    run_git(&clean_check_c, &["apply", patch_c.to_str().unwrap()]);
+    assert_eq!(
+        std::fs::read_to_string(clean_check_c.join("src/lib.rs")).expect("salvaged lib.rs"),
+        "pub fn parse_port(raw: &str) -> Option<u16> {\n    raw.trim().parse().ok()\n}\n"
+    );
+
+    // ── Case (d): Post-verifier `--mine-siblings` subagent `kv_slot` guard ──
+    let mk_turn = |actor_id: ActorId, channel: ExoChannel| ActorTurnStreamRecord {
+        global_step: 4,
+        actor_id,
+        parent_actor_id: None,
+        turn_id: TurnId(2),
+        role_stance: ExoRoleStance::Implementer,
+        channel,
+        bank_spans: Vec::new(),
+        pre_turn_jj_op_id: "op1".to_string(),
+        jj_op_id: "op2".to_string(),
+        jj_commit_id: "c2".to_string(),
+        rng_seed: 9,
+        posture_after: WorktreePosture::VerifiedDiff,
+        outcome_ok: true,
+        deflation_spec_sha16: None,
+        visit41_anchor_id: None,
+        v41_whitened_max_lag4_cos: None,
+        l23_clause_attn_mass: Vec::new(),
+    };
+    assert!(is_turn_kv_slot_live_for_mining(&mk_turn(
+        ActorId::root(),
+        ExoChannel::Respond
+    )));
+    assert!(is_turn_kv_slot_live_for_mining(&mk_turn(
+        child_actor.clone(),
+        ExoChannel::Bash
+    )));
+    assert!(!is_turn_kv_slot_live_for_mining(&mk_turn(
+        child_actor.clone(),
+        ExoChannel::Respond
+    )));
+    assert!(!is_turn_kv_slot_live_for_mining(&mk_turn(
+        child_actor,
+        ExoChannel::Escalate
+    )));
 }

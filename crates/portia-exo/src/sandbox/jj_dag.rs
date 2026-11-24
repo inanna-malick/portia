@@ -203,6 +203,7 @@ impl<P: GuestExecPort> JjSandbox<P> {
         match reply {
             GuestOpReply::CommandDone(out) => Ok(out),
             other @ (GuestOpReply::Handshaken { .. }
+            | GuestOpReply::EchoFrame { .. }
             | GuestOpReply::ReadDone { .. }
             | GuestOpReply::RgDone { .. }
             | GuestOpReply::EditDone { .. }
@@ -249,6 +250,16 @@ impl<P: GuestExecPort> JjSandbox<P> {
         port: P,
         lease: WorkspaceLease,
     ) -> Result<Self, HarnessInternalError> {
+        Self::init_or_attach_with_base(port, lease, None).await
+    }
+
+    /// Initialize or attach a colocated `jj git init --colocate` repo, optionally anchoring
+    /// `base_git_rev` to `explicit_base_git_rev` even when container `HEAD` has build-time commits.
+    pub async fn init_or_attach_with_base(
+        port: P,
+        lease: WorkspaceLease,
+        explicit_base_git_rev: Option<&str>,
+    ) -> Result<Self, HarnessInternalError> {
         let initial_actor = lease.actor_id.clone();
         let sandbox_probe = Self {
             port,
@@ -260,9 +271,11 @@ impl<P: GuestExecPort> JjSandbox<P> {
             checkpoints_by_actor: BTreeMap::new(),
         };
 
+        let explicit_base = explicit_base_git_rev.map(str::trim).unwrap_or("");
         let bookmark = sandbox_probe.lease.actor_id.to_jj_bookmark();
-        let mut script_args = Vec::with_capacity(1 + TRACKED_GIT_EXCLUDE_PATTERNS.len());
+        let mut script_args = Vec::with_capacity(2 + TRACKED_GIT_EXCLUDE_PATTERNS.len());
         script_args.push(bookmark);
+        script_args.push(explicit_base.to_string());
         for pat in TRACKED_GIT_EXCLUDE_PATTERNS {
             script_args.push(pat.to_string());
         }
@@ -275,25 +288,41 @@ mkdir -p "$GIT_DIR/info"
 EXCLUDE_FILE="$GIT_DIR/info/exclude"
 touch "$EXCLUDE_FILE"
 BOOKMARK="$1"
-shift
+EXPLICIT_BASE="$2"
+shift 2
 for PAT in "$@"; do
   if ! grep -Fqx "$PAT" "$EXCLUDE_FILE" 2>/dev/null; then
     printf '\n%s\n' "$PAT" >> "$EXCLUDE_FILE"
   fi
 done
-if [ ! -d .jj ]; then
-  BASE_REV=$(git rev-parse HEAD)
+if [ -n "$EXPLICIT_BASE" ]; then
+  BASE_REV=$(git rev-parse --verify "${EXPLICIT_BASE}^{commit}")
   printf '%s\n' "$BASE_REV" > "$GIT_DIR/info/exo_base_rev"
-  jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' git init --colocate --quiet
-else
-  if [ -f "$GIT_DIR/info/exo_base_rev" ]; then
-    BASE_REV=$(tr -d ' \t\r\n' < "$GIT_DIR/info/exo_base_rev")
-  else
+fi
+if [ ! -d .jj ]; then
+  if [ -z "${BASE_REV:-}" ]; then
     BASE_REV=$(git rev-parse HEAD)
     printf '%s\n' "$BASE_REV" > "$GIT_DIR/info/exo_base_rev"
   fi
+  jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --config 'snapshot.max-new-file-size="64MiB"' git init --colocate --quiet
+else
+  if [ -z "${BASE_REV:-}" ]; then
+    if [ -f "$GIT_DIR/info/exo_base_rev" ]; then
+      BASE_REV=$(tr -d ' \t\r\n' < "$GIT_DIR/info/exo_base_rev")
+    else
+      BASE_REV=$(git rev-parse HEAD)
+      printf '%s\n' "$BASE_REV" > "$GIT_DIR/info/exo_base_rev"
+    fi
+  fi
 fi
-jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --ignore-working-copy bookmark set --revision=@ --allow-backwards --quiet -- "$BOOKMARK"
+if [ -d .jj/repo ]; then
+  JJ_CFG=".jj/repo/config.toml"
+  touch "$JJ_CFG"
+  if ! grep -Fq 'max-new-file-size' "$JJ_CFG" 2>/dev/null; then
+    printf '\n[snapshot]\nmax-new-file-size = "64MiB"\n' >> "$JJ_CFG"
+  fi
+fi
+jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --config 'snapshot.max-new-file-size="64MiB"' --ignore-working-copy bookmark set --revision=@ --allow-backwards --quiet -- "$BOOKMARK"
 printf '%s\n' "$BASE_REV"
 "#;
 
@@ -532,7 +561,7 @@ printf '%s\n' "$BASE_REV"
 set -eu
 BASE_REV="$1"
 WS_DIR="$2"
-META=$(cd "$WS_DIR" && jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' log --no-graph -r @ -T 'change_id ++ "|" ++ commit_id ++ "|" ++ if(conflict, "1", "0")')
+META=$(cd "$WS_DIR" && jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --config 'snapshot.max-new-file-size="64MiB"' log --no-graph -r @ -T 'change_id ++ "|" ++ commit_id ++ "|" ++ if(conflict, "1", "0")')
 OP_ID=""
 if [ -d .jj/repo/op_heads/heads ]; then
   set -- .jj/repo/op_heads/heads/*
@@ -541,18 +570,18 @@ if [ -d .jj/repo/op_heads/heads ]; then
   fi
 fi
 if [ -z "$OP_ID" ]; then
-  OP_ID=$(jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --ignore-working-copy op log --no-graph --limit 1 -T 'self.id()')
+  OP_ID=$(jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --config 'snapshot.max-new-file-size="64MiB"' --ignore-working-copy op log --no-graph --limit 1 -T 'self.id()')
 fi
 printf 'EXO_META:%s|%s\n' "$META" "$OP_ID"
 AT_COMMIT=$(printf '%s' "$META" | cut -d'|' -f2)
 IS_CONFLICT=$(printf '%s' "$META" | cut -d'|' -f3)
 if [ "$IS_CONFLICT" = "0" ]; then
   if ! git cat-file -e "${AT_COMMIT}^{commit}" 2>/dev/null; then
-    jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --ignore-working-copy git export --quiet || true
+    jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --config 'snapshot.max-new-file-size="64MiB"' --ignore-working-copy git export --quiet || true
   fi
   git diff --binary "$BASE_REV" "$AT_COMMIT"
 else
-  (cd "$WS_DIR" && jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --ignore-working-copy diff --git --from="$BASE_REV" --to=@)
+  (cd "$WS_DIR" && jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --config 'snapshot.max-new-file-size="64MiB"' --ignore-working-copy diff --git --from="$BASE_REV" --to=@)
 fi
 "#;
 
@@ -617,7 +646,7 @@ fi
         let script = r#"
 set -eu
 WS_DIR="$1"
-EFF=$(cd "$WS_DIR" && jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' log --no-graph -r @ -T 'if(empty && !description && parents.len() == 1, parents.map(|p| p.commit_id()).join(""), commit_id)')
+EFF=$(cd "$WS_DIR" && jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --config 'snapshot.max-new-file-size="64MiB"' log --no-graph -r @ -T 'if(empty && !description && parents.len() == 1, parents.map(|p| p.commit_id()).join(""), commit_id)')
 printf '%s\n' "$EFF"
 "#;
         let out = self
@@ -654,6 +683,7 @@ printf '%s\n' "$EFF"
         message: &str,
         verify_cmd: &NonEmptyVec<String>,
     ) -> Result<Result<SealedCheckpoint, ModelVisibleToolError>, HarnessInternalError> {
+        let digest_before = self.tracked_tree_digest().await?;
         let slice = verify_cmd.as_slice();
         let (program, args) = if slice.len() == 1
             && slice[0].chars().any(|c| {
@@ -682,6 +712,7 @@ printf '%s\n' "$EFF"
             GuestOpReply::CommandDone(out) => out,
             GuestOpReply::ModelError(err) => return Ok(Err(err)),
             other @ (GuestOpReply::Handshaken { .. }
+            | GuestOpReply::EchoFrame { .. }
             | GuestOpReply::ReadDone { .. }
             | GuestOpReply::RgDone { .. }
             | GuestOpReply::EditDone { .. }
@@ -699,9 +730,19 @@ printf '%s\n' "$EFF"
         };
 
         if verify_out.timed_out {
+            let post_timeout = self.tracked_tree_digest().await?;
+            if post_timeout.diff_sha256 != digest_before.diff_sha256 {
+                self.rewind_to_op(&digest_before.jj_op_id).await?;
+            }
             return Ok(Err(ModelVisibleToolError::CommandTimedOut {
                 timeout_ms: DEFAULT_VERIFY_TIMEOUT_MS,
             }));
+        }
+
+        let digest_after_verify = self.tracked_tree_digest().await?;
+        let verify_mutated_tracked = digest_after_verify.diff_sha256 != digest_before.diff_sha256;
+        if verify_mutated_tracked {
+            self.rewind_to_op(&digest_before.jj_op_id).await?;
         }
 
         if verify_out.exit_code != Some(0) {
@@ -718,6 +759,13 @@ printf '%s\n' "$EFF"
             }));
         }
 
+        if verify_mutated_tracked {
+            return Ok(Err(ModelVisibleToolError::CommitVerificationFailed {
+                exit_code: verify_out.exit_code,
+                output_preview: "verify_cmd modified tracked workspace files during verification; apply mutations via edit/bash first, then pass a non-mutating test command to commit".to_string(),
+            }));
+        }
+
         let bookmark = self.lease.actor_id.to_jj_bookmark();
         let active_dir = self.active_rel_dir().to_string();
         let commit_script = r#"
@@ -727,11 +775,11 @@ BOOKMARK="$2"
 WS_DIR="$3"
 (
   cd "$WS_DIR"
-  jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' commit --message="$MSG" --quiet
-  SEALED=$(jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --ignore-working-copy log --no-graph -r @- -T 'commit_id')
-  jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --ignore-working-copy bookmark set --revision="$SEALED" --allow-backwards --quiet -- "$BOOKMARK"
+  jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --config 'snapshot.max-new-file-size="64MiB"' commit --message="$MSG" --quiet
+  SEALED=$(jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --config 'snapshot.max-new-file-size="64MiB"' --ignore-working-copy log --no-graph -r @- -T 'commit_id')
+  jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --config 'snapshot.max-new-file-size="64MiB"' --ignore-working-copy bookmark set --revision="$SEALED" --allow-backwards --quiet -- "$BOOKMARK"
 )
-jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --ignore-working-copy git export --quiet || true
+jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --config 'snapshot.max-new-file-size="64MiB"' --ignore-working-copy git export --quiet || true
 "#;
         self.run_vcs_script_checked(
             "seal_checkpoint_commit",
@@ -793,11 +841,11 @@ jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --ignore-
 set -eu
 OP_ID="$1"
 shift
-jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' op restore --quiet -- "$OP_ID"
-jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' workspace update-stale --quiet >/dev/null 2>&1 || true
+jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --config 'snapshot.max-new-file-size="64MiB"' op restore --quiet -- "$OP_ID"
+jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --config 'snapshot.max-new-file-size="64MiB"' workspace update-stale --quiet >/dev/null 2>&1 || true
 for WS in "$@"; do
   if [ -d "$WS/.jj" ]; then
-    (cd "$WS" && jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' workspace update-stale --quiet >/dev/null 2>&1 || true)
+    (cd "$WS" && jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --config 'snapshot.max-new-file-size="64MiB"' workspace update-stale --quiet >/dev/null 2>&1 || true)
   fi
 done
 "#;
@@ -833,16 +881,32 @@ done
         let bookmark = child_actor.to_jj_bookmark();
         let ws_rel_dir = format!(".exo_workspaces/{slug}");
 
+        let mut spawn_args = Vec::with_capacity(4 + TRACKED_GIT_EXCLUDE_PATTERNS.len());
+        spawn_args.push(parent_dir);
+        spawn_args.push(slug);
+        spawn_args.push(bookmark);
+        spawn_args.push(ws_rel_dir.clone());
+        for pat in TRACKED_GIT_EXCLUDE_PATTERNS {
+            spawn_args.push(pat.to_string());
+        }
+
         let script = r#"
 set -eu
 PARENT_DIR="$1"
 SLUG="$2"
 BOOKMARK="$3"
 WS_DIR="$4"
+shift 4
 REPO_ROOT="$PWD"
 
 GIT_DIR=$(git rev-parse --git-dir)
 EXCLUDE_FILE="$GIT_DIR/info/exclude"
+touch "$EXCLUDE_FILE"
+for PAT in "$@"; do
+  if ! grep -Fqx "$PAT" "$EXCLUDE_FILE" 2>/dev/null; then
+    printf '\n%s\n' "$PAT" >> "$EXCLUDE_FILE"
+  fi
+done
 if ! git ls-files --error-unmatch node_modules >/dev/null 2>&1; then
   for PAT in "node_modules" "**/node_modules"; do
     if ! grep -Fqx "$PAT" "$EXCLUDE_FILE" 2>/dev/null; then
@@ -853,25 +917,25 @@ fi
 
 SCAFFOLD_COMMIT=$(
   cd "$PARENT_DIR"
-  IS_EMPTY_CURSOR=$(jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' log --no-graph -r @ -T 'if(empty && !description && parents.len() == 1, "1", "0")')
+  IS_EMPTY_CURSOR=$(jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --config 'snapshot.max-new-file-size="64MiB"' log --no-graph -r @ -T 'if(empty && !description && parents.len() == 1, "1", "0")')
   if [ "$IS_EMPTY_CURSOR" = "1" ]; then
-    jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --ignore-working-copy log --no-graph -r @- -T 'commit_id'
+    jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --config 'snapshot.max-new-file-size="64MiB"' --ignore-working-copy log --no-graph -r @- -T 'commit_id'
   else
-    PINNED=$(jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --ignore-working-copy log --no-graph -r @ -T 'commit_id')
-    jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' new --quiet
+    PINNED=$(jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --config 'snapshot.max-new-file-size="64MiB"' --ignore-working-copy log --no-graph -r @ -T 'commit_id')
+    jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --config 'snapshot.max-new-file-size="64MiB"' new --quiet
     printf '%s' "$PINNED"
   fi
 )
 
-EXISTING_WS=$(jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --ignore-working-copy workspace list -T 'name ++ "\n"')
+EXISTING_WS=$(jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --config 'snapshot.max-new-file-size="64MiB"' --ignore-working-copy workspace list -T 'name ++ "\n"')
 if printf '%s\n' "$EXISTING_WS" | grep -Fqx "$SLUG"; then
-  jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --ignore-working-copy workspace forget --quiet -- "$SLUG" || true
+  jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --config 'snapshot.max-new-file-size="64MiB"' --ignore-working-copy workspace forget --quiet -- "$SLUG" || true
 fi
 rm -rf -- "$WS_DIR"
 mkdir -p .exo_workspaces
 
-jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' workspace add --name="$SLUG" -r "$SCAFFOLD_COMMIT" --quiet -- "$WS_DIR"
-jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --ignore-working-copy bookmark set --revision="$SCAFFOLD_COMMIT" --allow-backwards --quiet -- "$BOOKMARK"
+jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --config 'snapshot.max-new-file-size="64MiB"' workspace add --name="$SLUG" -r "$SCAFFOLD_COMMIT" --quiet -- "$WS_DIR"
+jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --config 'snapshot.max-new-file-size="64MiB"' --ignore-working-copy bookmark set --revision="$SCAFFOLD_COMMIT" --allow-backwards --quiet -- "$BOOKMARK"
 
 for SRC_NM in "$REPO_ROOT/node_modules" "$REPO_ROOT"/packages/*/node_modules; do
   if [ -d "$SRC_NM" ]; then
@@ -884,17 +948,13 @@ for SRC_NM in "$REPO_ROOT/node_modules" "$REPO_ROOT"/packages/*/node_modules; do
   fi
 done
 
-CHILD_WC=$(cd "$WS_DIR" && jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --ignore-working-copy log --no-graph -r @ -T 'commit_id')
-OP_ID=$(jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --ignore-working-copy op log --no-graph --limit 1 -T 'self.id()')
+CHILD_WC=$(cd "$WS_DIR" && jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --config 'snapshot.max-new-file-size="64MiB"' --ignore-working-copy log --no-graph -r @ -T 'commit_id')
+OP_ID=$(jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --config 'snapshot.max-new-file-size="64MiB"' --ignore-working-copy op log --no-graph --limit 1 -T 'self.id()')
 printf 'EXO_SPAWN:%s|%s|%s\n' "$SCAFFOLD_COMMIT" "$CHILD_WC" "$OP_ID"
 "#;
 
         let out = self
-            .run_vcs_script_checked(
-                "spawn_child_workspace",
-                script,
-                vec![parent_dir, slug, bookmark, ws_rel_dir.clone()],
-            )
+            .run_vcs_script_checked("spawn_child_workspace", script, spawn_args)
             .await?;
 
         let meta_line = out
@@ -971,32 +1031,32 @@ PARENT_COMMIT="$1"
 WS_DIR="$2"
 BOOKMARK="$3"
 
-CHILD_AT=$(cd "$WS_DIR" && jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' log --no-graph -r @ -T 'commit_id')
-ROOTS=$(jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --ignore-working-copy log --no-graph -r "roots(${PARENT_COMMIT}..${CHILD_AT})" -T 'commit_id ++ "\n"')
+CHILD_AT=$(cd "$WS_DIR" && jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --config 'snapshot.max-new-file-size="64MiB"' log --no-graph -r @ -T 'commit_id')
+ROOTS=$(jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --config 'snapshot.max-new-file-size="64MiB"' --ignore-working-copy log --no-graph -r "roots(${PARENT_COMMIT}..${CHILD_AT})" -T 'commit_id ++ "\n"')
 
 if [ -z "$ROOTS" ]; then
-  (cd "$WS_DIR" && jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' new "$PARENT_COMMIT" --quiet)
+  (cd "$WS_DIR" && jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --config 'snapshot.max-new-file-size="64MiB"' new "$PARENT_COMMIT" --quiet)
 else
   set --
   for R in $ROOTS; do
     set -- "$@" -s "$R"
   done
-  jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --ignore-working-copy rebase "$@" -d "$PARENT_COMMIT" --quiet
-  (cd "$WS_DIR" && jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' workspace update-stale --quiet >/dev/null 2>&1 || true)
+  jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --config 'snapshot.max-new-file-size="64MiB"' --ignore-working-copy rebase "$@" -d "$PARENT_COMMIT" --quiet
+  (cd "$WS_DIR" && jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --config 'snapshot.max-new-file-size="64MiB"' workspace update-stale --quiet >/dev/null 2>&1 || true)
 fi
 
-NEW_META=$(cd "$WS_DIR" && jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' log --no-graph -r @ -T 'commit_id ++ "|" ++ if(conflict, "1", "0")')
+NEW_META=$(cd "$WS_DIR" && jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --config 'snapshot.max-new-file-size="64MiB"' log --no-graph -r @ -T 'commit_id ++ "|" ++ if(conflict, "1", "0")')
 NEW_COMMIT=$(printf '%s' "$NEW_META" | cut -d'|' -f1)
-STACK_CONFLICTS=$(jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --ignore-working-copy log --no-graph -r "(${PARENT_COMMIT}..${NEW_COMMIT}) & conflicts()" -T 'commit_id ++ "\n"')
+STACK_CONFLICTS=$(jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --config 'snapshot.max-new-file-size="64MiB"' --ignore-working-copy log --no-graph -r "(${PARENT_COMMIT}..${NEW_COMMIT}) & conflicts()" -T 'commit_id ++ "\n"')
 HAS_CONFLICT="0"
 if [ "$(printf '%s' "$NEW_META" | cut -d'|' -f2)" = "1" ] || [ -n "$STACK_CONFLICTS" ]; then
   HAS_CONFLICT="1"
 fi
-jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --ignore-working-copy bookmark set --revision="$NEW_COMMIT" --allow-backwards --quiet -- "$BOOKMARK"
-OP_ID=$(jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --ignore-working-copy op log --no-graph --limit 1 -T 'self.id()')
+jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --config 'snapshot.max-new-file-size="64MiB"' --ignore-working-copy bookmark set --revision="$NEW_COMMIT" --allow-backwards --quiet -- "$BOOKMARK"
+OP_ID=$(jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --config 'snapshot.max-new-file-size="64MiB"' --ignore-working-copy op log --no-graph --limit 1 -T 'self.id()')
 printf 'EXO_REBASE:%s|%s|%s\n' "$NEW_COMMIT" "$OP_ID" "$HAS_CONFLICT"
 if [ "$HAS_CONFLICT" = "1" ]; then
-  jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --ignore-working-copy resolve --list -r "$NEW_COMMIT" || true
+  jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --config 'snapshot.max-new-file-size="64MiB"' --ignore-working-copy resolve --list -r "$NEW_COMMIT" || true
 fi
 "#;
             let out = self
@@ -1096,27 +1156,27 @@ PARENT_BM="$2"
 MSG="$3"
 shift 3
 
-PRE_OP=$(jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --ignore-working-copy op log --no-graph --limit 1 -T 'self.id()')
+PRE_OP=$(jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --config 'snapshot.max-new-file-size="64MiB"' --ignore-working-copy op log --no-graph --limit 1 -T 'self.id()')
 PARENT_EFF=$(
   cd "$PARENT_DIR"
-  jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' log --no-graph -r @ -T 'if(empty && !description && parents.len() == 1, parents.map(|p| p.commit_id()).join(""), commit_id)'
+  jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --config 'snapshot.max-new-file-size="64MiB"' log --no-graph -r @ -T 'if(empty && !description && parents.len() == 1, parents.map(|p| p.commit_id()).join(""), commit_id)'
 )
 
 (
   cd "$PARENT_DIR"
-  jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' new "$PARENT_EFF" "$@" -m "$MSG" --quiet
+  jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --config 'snapshot.max-new-file-size="64MiB"' new "$PARENT_EFF" "$@" -m "$MSG" --quiet
 )
 
 MERGE_META=$(
   cd "$PARENT_DIR"
-  jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --ignore-working-copy log --no-graph -r @ -T 'commit_id ++ "|" ++ if(conflict, "1", "0")'
+  jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --config 'snapshot.max-new-file-size="64MiB"' --ignore-working-copy log --no-graph -r @ -T 'commit_id ++ "|" ++ if(conflict, "1", "0")'
 )
 MERGE_COMMIT=$(printf '%s' "$MERGE_META" | cut -d'|' -f1)
 IS_CONFLICT=$(printf '%s' "$MERGE_META" | cut -d'|' -f2)
 
 MARKER_CONFLICT="0"
 if [ "$IS_CONFLICT" = "0" ]; then
-  jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --ignore-working-copy git export --quiet || true
+  jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --config 'snapshot.max-new-file-size="64MiB"' --ignore-working-copy git export --quiet || true
   if git cat-file -e "${MERGE_COMMIT}^{commit}" 2>/dev/null; then
     MARKER_OUT=$(git diff --check "$PARENT_EFF" "$MERGE_COMMIT" 2>/dev/null || true)
     if printf '%s\n' "$MARKER_OUT" | grep -Fq "leftover conflict marker"; then
@@ -1126,14 +1186,14 @@ if [ "$IS_CONFLICT" = "0" ]; then
 fi
 
 if [ "$IS_CONFLICT" = "0" ] && [ "$MARKER_CONFLICT" = "0" ]; then
-  jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --ignore-working-copy bookmark set --revision="$MERGE_COMMIT" --allow-backwards --quiet -- "$PARENT_BM"
-  (cd "$PARENT_DIR" && jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' new "$MERGE_COMMIT" --quiet)
-  POST_OP=$(jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --ignore-working-copy op log --no-graph --limit 1 -T 'self.id()')
+  jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --config 'snapshot.max-new-file-size="64MiB"' --ignore-working-copy bookmark set --revision="$MERGE_COMMIT" --allow-backwards --quiet -- "$PARENT_BM"
+  (cd "$PARENT_DIR" && jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --config 'snapshot.max-new-file-size="64MiB"' new "$MERGE_COMMIT" --quiet)
+  POST_OP=$(jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --config 'snapshot.max-new-file-size="64MiB"' --ignore-working-copy op log --no-graph --limit 1 -T 'self.id()')
   printf 'EXO_MERGE:%s|%s|%s|0\n' "$MERGE_COMMIT" "$PRE_OP" "$POST_OP"
 else
-  POST_OP=$(jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --ignore-working-copy op log --no-graph --limit 1 -T 'self.id()')
+  POST_OP=$(jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --config 'snapshot.max-new-file-size="64MiB"' --ignore-working-copy op log --no-graph --limit 1 -T 'self.id()')
   printf 'EXO_MERGE:%s|%s|%s|1\n' "$MERGE_COMMIT" "$PRE_OP" "$POST_OP"
-  jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --ignore-working-copy resolve --list -r "$MERGE_COMMIT" || true
+  jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --config 'snapshot.max-new-file-size="64MiB"' --ignore-working-copy resolve --list -r "$MERGE_COMMIT" || true
 fi
 "#;
 
@@ -1198,7 +1258,7 @@ fi
 set -eu
 FROM_REV="$1"
 TO_REV="$2"
-jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --ignore-working-copy git export --quiet || true
+jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --config 'snapshot.max-new-file-size="64MiB"' --ignore-working-copy git export --quiet || true
 git -c core.quotePath=false diff --name-only -z "$FROM_REV" "$TO_REV"
 "#;
         let names_out = self
@@ -1261,6 +1321,7 @@ git -c core.quotePath=false diff --name-only -z "$FROM_REV" "$TO_REV"
                 ),
             }),
             other @ (GuestOpReply::Handshaken { .. }
+            | GuestOpReply::EchoFrame { .. }
             | GuestOpReply::ReadDone { .. }
             | GuestOpReply::RgDone { .. }
             | GuestOpReply::EditDone { .. }
@@ -1283,7 +1344,7 @@ git -c core.quotePath=false diff --name-only -z "$FROM_REV" "$TO_REV"
     pub async fn finalize_to_git_head(&mut self) -> Result<String, HarnessInternalError> {
         let script = r#"
 set -eu
-EFF_META=$(jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' log --no-graph -r @ -T 'if(empty && !description && parents.len() == 1, parents.map(|p| p.commit_id()).join(""), commit_id) ++ "|" ++ if(conflict, "1", "0")')
+EFF_META=$(jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --config 'snapshot.max-new-file-size="64MiB"' log --no-graph -r @ -T 'if(empty && !description && parents.len() == 1, parents.map(|p| p.commit_id()).join(""), commit_id) ++ "|" ++ if(conflict, "1", "0")')
 FINAL_SHA=$(printf '%s' "$EFF_META" | cut -d'|' -f1)
 IS_CONFLICT=$(printf '%s' "$EFF_META" | cut -d'|' -f2)
 if [ "$IS_CONFLICT" = "1" ]; then
@@ -1291,16 +1352,16 @@ if [ "$IS_CONFLICT" = "1" ]; then
   exit 12
 fi
 
-WS_LIST=$(jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --ignore-working-copy workspace list -T 'name ++ "\n"')
+WS_LIST=$(jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --config 'snapshot.max-new-file-size="64MiB"' --ignore-working-copy workspace list -T 'name ++ "\n"')
 for WS in $WS_LIST; do
   if [ "$WS" != "default" ]; then
-    jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --ignore-working-copy workspace forget --quiet -- "$WS" || true
+    jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --config 'snapshot.max-new-file-size="64MiB"' --ignore-working-copy workspace forget --quiet -- "$WS" || true
   fi
 done
 rm -rf -- .exo_workspaces
 
-jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --ignore-working-copy bookmark delete 'glob:exo/**' --quiet 2>/dev/null || true
-jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --ignore-working-copy git export --quiet || true
+jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --config 'snapshot.max-new-file-size="64MiB"' --ignore-working-copy bookmark delete 'glob:exo/**' --quiet 2>/dev/null || true
+jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --config 'snapshot.max-new-file-size="64MiB"' --ignore-working-copy git export --quiet || true
 git reset --hard "$FINAL_SHA" >/dev/null
 printf 'EXO_FINAL_HEAD:%s\n' "$(git rev-parse HEAD)"
 "#;
@@ -1342,11 +1403,11 @@ printf 'EXO_FINAL_HEAD:%s\n' "$(git rev-parse HEAD)"
             let script = r#"
 set -eu
 BOOKMARK="$1"
-EXISTING=$(jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' bookmark list -T 'name ++ "\n"')
+EXISTING=$(jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --config 'snapshot.max-new-file-size="64MiB"' bookmark list -T 'name ++ "\n"')
 if printf '%s\n' "$EXISTING" | grep -Fqx "$BOOKMARK"; then
-  jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' edit --quiet -- "$BOOKMARK" || true
+  jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --config 'snapshot.max-new-file-size="64MiB"' edit --quiet -- "$BOOKMARK" || true
 else
-  jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' bookmark set --revision=@ --allow-backwards --quiet -- "$BOOKMARK"
+  jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --config 'snapshot.max-new-file-size="64MiB"' bookmark set --revision=@ --allow-backwards --quiet -- "$BOOKMARK"
 fi
 "#;
             self.run_vcs_script_checked("checkout_root_workspace", script, vec![bookmark])
@@ -1374,14 +1435,14 @@ set -eu
 BOOKMARK="$1"
 SLUG="$2"
 WS_DIR="$3"
-EXISTING_BM=$(jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' bookmark list -T 'name ++ "\n"')
+EXISTING_BM=$(jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --config 'snapshot.max-new-file-size="64MiB"' bookmark list -T 'name ++ "\n"')
 if ! printf '%s\n' "$EXISTING_BM" | grep -Fqx "$BOOKMARK"; then
-  jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' bookmark set --revision=@ --allow-backwards --quiet -- "$BOOKMARK"
+  jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --config 'snapshot.max-new-file-size="64MiB"' bookmark set --revision=@ --allow-backwards --quiet -- "$BOOKMARK"
 fi
-EXISTING_WS=$(jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' workspace list -T 'name ++ "\n"')
+EXISTING_WS=$(jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --config 'snapshot.max-new-file-size="64MiB"' workspace list -T 'name ++ "\n"')
 if ! printf '%s\n' "$EXISTING_WS" | grep -Fqx "$SLUG"; then
   mkdir -p .exo_workspaces
-  jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' workspace add --name="$SLUG" --revision="$BOOKMARK" --quiet -- "$WS_DIR"
+  jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --config 'snapshot.max-new-file-size="64MiB"' workspace add --name="$SLUG" --revision="$BOOKMARK" --quiet -- "$WS_DIR"
 fi
 "#;
         self.run_vcs_script_checked(
@@ -1411,11 +1472,11 @@ fi
         let tier1_script = r#"
 set -eu
 BASE_REV="$1"
-STATE=$(jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' log --no-graph -r @ -T 'if(conflict, "CONFLICT", commit_id)')
+STATE=$(jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --config 'snapshot.max-new-file-size="64MiB"' log --no-graph -r @ -T 'if(conflict, "CONFLICT", commit_id)')
 if [ "$STATE" = "CONFLICT" ] || [ -z "$STATE" ]; then
   exit 11
 fi
-jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --ignore-working-copy git export --quiet || true
+jj --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --config 'snapshot.max-new-file-size="64MiB"' --ignore-working-copy git export --quiet || true
 git diff --binary "$BASE_REV" "$STATE"
 "#;
         let tier1_res = self

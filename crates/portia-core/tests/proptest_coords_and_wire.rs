@@ -677,11 +677,13 @@ proptest! {
 
         let bad_thinking_reply = ExoIsaTurnOutput {
             channel: selected_channel,
+            pre_plan_channel: None,
             orient_thinking_md: "inspecting repository".to_string(),
             plan_section_md: use_gear_shift.then(|| "execute targeted check".to_string()),
             raw_payload: payload_text.clone(),
             injected_hud: None,
             thinking_truncated: false,
+            payload_truncated: false,
             spans: with_img_tok,
             seq_len_after: 42,
             captured_sites: BTreeMap::new(),
@@ -702,11 +704,13 @@ proptest! {
 
         let reply = ExoIsaTurnOutput {
             channel: selected_channel,
+            pre_plan_channel: None,
             orient_thinking_md: "inspecting repository".to_string(),
             plan_section_md: use_gear_shift.then(|| "execute targeted check".to_string()),
             raw_payload: payload_text.clone(),
             injected_hud: None,
             thinking_truncated: false,
+            payload_truncated: false,
             spans,
             seq_len_after: 42,
             captured_sites: BTreeMap::new(),
@@ -731,6 +735,7 @@ proptest! {
                 channel: selected_channel,
                 plan_section_md: use_gear_shift.then(|| "execute targeted check".to_string()),
                 raw_payload: payload_text.clone(),
+                payload_truncated: false,
             }
         );
 
@@ -761,11 +766,13 @@ proptest! {
         .expect("build_option_c_spans must satisfy verify_pen_schedule");
         let built_reply = ExoIsaTurnOutput {
             channel: selected_channel,
+            pre_plan_channel: None,
             orient_thinking_md: "inspecting repository".to_string(),
             plan_section_md: use_gear_shift.then(|| "execute targeted check".to_string()),
             raw_payload: payload_text,
             injected_hud: use_text_channel.then(|| "[kv=512 turns=t0]\n".to_string()),
             thinking_truncated: false,
+            payload_truncated: false,
             spans: built_spans,
             seq_len_after: 48,
             captured_sites: BTreeMap::new(),
@@ -1023,11 +1030,13 @@ proptest! {
             };
             siblings.push(ExoIsaTurnOutput {
                 channel: ch,
+                pre_plan_channel: None,
                 orient_thinking_md: "stem reasoning".to_string(),
                 plan_section_md: None,
                 raw_payload: r#"{"pat":"x"}"#.to_string(),
                 injected_hud: None,
                 thinking_truncated: false,
+                payload_truncated: false,
                 spans,
                 seq_len_after: shared_prefix_seq_len + 10,
                 captured_sites: BTreeMap::new(),
@@ -1181,4 +1190,233 @@ fn bad_blob_sha_signals_check(
 ) {
     reply.basis_blob_sha256 = Some("not-a-64-char-hex-sha".to_string());
     assert!(reply.validate_against(req).is_err());
+}
+
+#[test]
+fn finalize_span_output_accepts_edit_to_read_pivot_prestripped_spans_and_payload_truncated() {
+    use portia_core::exo::{ExoChannel, ExoIsaBranchSpec, ExoPlanGearShiftSpec};
+    use portia_core::relay::protocol::inkling_exo_isa::{
+        ExoIsaTurnOutput, ExoIsaTurnRequestSpec, InklingExoIsaProtocol, OptionCPlanSpanInput,
+    };
+    use portia_core::relay::BankResolutionPolicy;
+    use portia_core::{CartridgeBank, ExoRoleStance, GrammarCartridgeSpec};
+
+    let spec = ExoIsaTurnRequestSpec {
+        role_stance_bank: CartridgeBank::ExoRole(ExoRoleStance::Implementer),
+        orient_bank: CartridgeBank::OrientTrunk,
+        strip_completed_thinking_from_kv: false,
+        branches: vec![
+            ExoIsaBranchSpec {
+                channel: ExoChannel::Edit,
+                plan_gear_shift: Some(ExoPlanGearShiftSpec {
+                    plan_bank: CartridgeBank::ExoPlan(ExoChannel::Edit),
+                    section_header_markdown: "\n\n## Edit Plan\n".to_string(),
+                    max_plan_tokens: 128,
+                    arm_visit41_deflator: false,
+                }),
+                payload_bank: CartridgeBank::ExoPayload(ExoChannel::Edit),
+                prefill_hud_text: None,
+                payload_grammar: GrammarCartridgeSpec::Unconstrained,
+                max_payload_tokens: 64,
+            },
+            ExoIsaBranchSpec {
+                channel: ExoChannel::Read,
+                plan_gear_shift: None,
+                payload_bank: CartridgeBank::ExoPayload(ExoChannel::Read),
+                prefill_hud_text: None,
+                payload_grammar: GrammarCartridgeSpec::Unconstrained,
+                max_payload_tokens: 64,
+            },
+        ],
+        ..ExoIsaTurnRequestSpec::default()
+    };
+
+    let pivot_spans = InklingExoIsaProtocol::build_option_c_spans(
+        CartridgeBank::ExoRole(ExoRoleStance::Implementer),
+        CartridgeBank::OrientTrunk,
+        ExoChannel::Read,
+        CartridgeBank::ExoPayload(ExoChannel::Read),
+        "orienting on target file",
+        &[101, 102],
+        Some(OptionCPlanSpanInput {
+            plan_bank: CartridgeBank::ExoPlan(ExoChannel::Edit),
+            header_text: "\n\n## Edit Plan\n",
+            header_tokens: &[201, 202],
+            body_text: "need to inspect lines 1..40 before editing",
+            body_tokens: &[203, 204],
+        }),
+        None,
+        r#"{"path":"src/lib.rs","lo":1,"hi":40}"#,
+        &[301, 302],
+        false,
+    )
+    .expect("build pivot spans");
+
+    // 1. Without pre_plan_channel, Read (`plan_gear_shift == None`) rejects Edit's PlanBody spans.
+    let missing_pivot = ExoIsaTurnOutput {
+        channel: ExoChannel::Read,
+        pre_plan_channel: None,
+        orient_thinking_md: "orienting on target file".to_string(),
+        plan_section_md: Some("need to inspect lines 1..40 before editing".to_string()),
+        raw_payload: r#"{"path":"src/lib.rs","lo":1,"hi":40}"#.to_string(),
+        injected_hud: None,
+        thinking_truncated: false,
+        payload_truncated: false,
+        spans: pivot_spans.clone(),
+        seq_len_after: 42,
+        captured_sites: BTreeMap::new(),
+        l23_clause_attn_mass: Vec::new(),
+        v41_whitened_max_lag4_cos: None,
+        visit41_anchor_id: None,
+        states_blob_sha256: None,
+    };
+    assert!(
+        InklingExoIsaProtocol::finalize_span_output(
+            &BankResolutionPolicy::AllRequestedMounted,
+            &spec,
+            missing_pivot
+        )
+        .is_err(),
+        "Read without pre_plan_channel must reject PostModePrefill/PlanBody spans"
+    );
+
+    // 2. With pre_plan_channel: Some(Edit), Edit -> Read pivot validates cleanly.
+    let valid_pivot = ExoIsaTurnOutput {
+        pre_plan_channel: Some(ExoChannel::Edit),
+        ..ExoIsaTurnOutput {
+            channel: ExoChannel::Read,
+            pre_plan_channel: None,
+            orient_thinking_md: "orienting on target file".to_string(),
+            plan_section_md: Some("need to inspect lines 1..40 before editing".to_string()),
+            raw_payload: r#"{"path":"src/lib.rs","lo":1,"hi":40}"#.to_string(),
+            injected_hud: None,
+            thinking_truncated: false,
+            payload_truncated: false,
+            spans: pivot_spans.clone(),
+            seq_len_after: 42,
+            captured_sites: BTreeMap::new(),
+            l23_clause_attn_mass: Vec::new(),
+            v41_whitened_max_lag4_cos: None,
+            visit41_anchor_id: None,
+            states_blob_sha256: None,
+        }
+    };
+    let done_pivot = InklingExoIsaProtocol::finalize_span_output(
+        &BankResolutionPolicy::AllRequestedMounted,
+        &spec,
+        valid_pivot,
+    )
+    .expect("Edit -> Read post-plan pivot must succeed");
+    assert_eq!(done_pivot.action.channel, ExoChannel::Read);
+    assert!(!done_pivot.action.payload_truncated);
+
+    // 3. Pre-stripped spans idempotency when strip_completed_thinking_from_kv && !thinking_truncated.
+    let mut strip_spec = spec.clone();
+    strip_spec.strip_completed_thinking_from_kv = true;
+    let prestripped_spans = InklingExoIsaProtocol::strip_completed_thinking_spans(
+        &pivot_spans,
+        CartridgeBank::OrientTrunk,
+    );
+    let prestripped_reply = ExoIsaTurnOutput {
+        channel: ExoChannel::Read,
+        pre_plan_channel: Some(ExoChannel::Edit),
+        orient_thinking_md: "orienting on target file".to_string(),
+        plan_section_md: Some("need to inspect lines 1..40 before editing".to_string()),
+        raw_payload: r#"{"path":"src/lib.rs","lo":1,"hi":40}"#.to_string(),
+        injected_hud: None,
+        thinking_truncated: false,
+        payload_truncated: false,
+        spans: prestripped_spans.clone(),
+        seq_len_after: 12,
+        captured_sites: BTreeMap::new(),
+        l23_clause_attn_mass: Vec::new(),
+        v41_whitened_max_lag4_cos: None,
+        visit41_anchor_id: None,
+        states_blob_sha256: None,
+    };
+    let done_prestripped = InklingExoIsaProtocol::finalize_span_output(
+        &BankResolutionPolicy::AllRequestedMounted,
+        &strip_spec,
+        prestripped_reply,
+    )
+    .expect("pre-stripped spans must finalize idempotently");
+    assert_eq!(done_prestripped.spans, prestripped_spans);
+
+    // 4. payload_truncated: true allows incomplete JSON through finalize_span_output so scheduler
+    //    can emit recoverable ModelVisibleToolError::PayloadTruncated.
+    let truncated_spans = InklingExoIsaProtocol::build_option_c_spans(
+        CartridgeBank::ExoRole(ExoRoleStance::Implementer),
+        CartridgeBank::OrientTrunk,
+        ExoChannel::Edit,
+        CartridgeBank::ExoPayload(ExoChannel::Edit),
+        "applying large edit",
+        &[101],
+        Some(OptionCPlanSpanInput {
+            plan_bank: CartridgeBank::ExoPlan(ExoChannel::Edit),
+            header_text: "\n\n## Edit Plan\n",
+            header_tokens: &[201],
+            body_text: "patch file",
+            body_tokens: &[202],
+        }),
+        None,
+        r#"{"path":"src/lib.rs","old":"unterminated"#,
+        &[301, 302, 303],
+        false,
+    )
+    .expect("build truncated spans");
+    let unflagged_trunc = ExoIsaTurnOutput {
+        channel: ExoChannel::Edit,
+        pre_plan_channel: None,
+        orient_thinking_md: "applying large edit".to_string(),
+        plan_section_md: Some("patch file".to_string()),
+        raw_payload: r#"{"path":"src/lib.rs","old":"unterminated"#.to_string(),
+        injected_hud: None,
+        thinking_truncated: false,
+        payload_truncated: false,
+        spans: truncated_spans.clone(),
+        seq_len_after: 20,
+        captured_sites: BTreeMap::new(),
+        l23_clause_attn_mass: Vec::new(),
+        v41_whitened_max_lag4_cos: None,
+        visit41_anchor_id: None,
+        states_blob_sha256: None,
+    };
+    assert!(
+        InklingExoIsaProtocol::finalize_span_output(
+            &BankResolutionPolicy::AllRequestedMounted,
+            &spec,
+            unflagged_trunc
+        )
+        .is_err(),
+        "unflagged truncated JSON must still fail strict object check"
+    );
+
+    let flagged_trunc = ExoIsaTurnOutput {
+        payload_truncated: true,
+        spans: truncated_spans,
+        ..ExoIsaTurnOutput {
+            channel: ExoChannel::Edit,
+            pre_plan_channel: None,
+            orient_thinking_md: "applying large edit".to_string(),
+            plan_section_md: Some("patch file".to_string()),
+            raw_payload: r#"{"path":"src/lib.rs","old":"unterminated"#.to_string(),
+            injected_hud: None,
+            thinking_truncated: false,
+            payload_truncated: false,
+            spans: Vec::new(),
+            seq_len_after: 20,
+            captured_sites: BTreeMap::new(),
+            l23_clause_attn_mass: Vec::new(),
+            v41_whitened_max_lag4_cos: None,
+            visit41_anchor_id: None,
+            states_blob_sha256: None,
+        }
+    };
+    let done_trunc = InklingExoIsaProtocol::finalize_span_output(
+        &BankResolutionPolicy::AllRequestedMounted,
+        &spec,
+        flagged_trunc,
+    )
+    .expect("flagged payload_truncated must pass finalize_span_output");
+    assert!(done_trunc.action.payload_truncated);
 }

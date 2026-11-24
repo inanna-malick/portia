@@ -34,6 +34,8 @@ pub struct ExoIsaTurnAction {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_section_md: Option<String>,
     pub raw_payload: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub payload_truncated: bool,
 }
 
 const fn is_false(b: &bool) -> bool {
@@ -105,6 +107,8 @@ impl Default for ExoIsaTurnRequestSpec {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExoIsaTurnOutput {
     pub channel: ExoChannel,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_plan_channel: Option<ExoChannel>,
     #[serde(default)]
     pub orient_thinking_md: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -114,6 +118,8 @@ pub struct ExoIsaTurnOutput {
     pub injected_hud: Option<String>,
     #[serde(default)]
     pub thinking_truncated: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub payload_truncated: bool,
     #[serde(default)]
     pub spans: Vec<PenSpanRecord>,
     #[serde(default)]
@@ -662,6 +668,17 @@ impl InklingExoIsaProtocol {
                     output.channel
                 ))
             })?;
+        let plan_channel = output.pre_plan_channel.unwrap_or(output.channel);
+        let plan_branch = spec
+            .branches
+            .iter()
+            .find(|b| b.channel == plan_channel)
+            .ok_or_else(|| {
+                CoreProtocolError::BoundaryViolation(format!(
+                    "pre_plan_channel {:?} is not present in ExoIsaTurnRequestSpec branches",
+                    plan_channel
+                ))
+            })?;
 
         // Verify the raw span schedule BEFORE any optional thinking rollback.
         Self::verify_pen_schedule(&output.spans)?;
@@ -703,10 +720,10 @@ impl InklingExoIsaProtocol {
                     }
                 }
                 RelayPhase::PostModePrefill => {
-                    let Some(gear) = &branch.plan_gear_shift else {
+                    let Some(gear) = &plan_branch.plan_gear_shift else {
                         return Err(span_violation(
                             idx,
-                            "PostModePrefill span emitted when branch.plan_gear_shift is None",
+                            "PostModePrefill span emitted when plan_branch.plan_gear_shift is None",
                         ));
                     };
                     if !bank_matches_resolution(
@@ -729,10 +746,10 @@ impl InklingExoIsaProtocol {
                         _ => span.token_ids.len(),
                     };
                     plan_cot_tokens += plain_n;
-                    let Some(gear) = &branch.plan_gear_shift else {
+                    let Some(gear) = &plan_branch.plan_gear_shift else {
                         return Err(span_violation(
                             idx,
-                            "PlanBody span emitted when branch.plan_gear_shift is None",
+                            "PlanBody span emitted when plan_branch.plan_gear_shift is None",
                         ));
                     };
                     let expected_valid = if span.token_ids.last().copied() == Some(TOK_END_MESSAGE)
@@ -824,7 +841,7 @@ impl InklingExoIsaProtocol {
             }
         }
 
-        if branch.plan_gear_shift.is_none()
+        if plan_branch.plan_gear_shift.is_none()
             && output
                 .plan_section_md
                 .as_deref()
@@ -832,7 +849,7 @@ impl InklingExoIsaProtocol {
         {
             return Err(CoreProtocolError::BoundaryViolation(format!(
                 "non-empty plan_section_md returned for workhorse fast-path channel {:?} (`plan_gear_shift == None`)",
-                output.channel
+                plan_channel
             )));
         }
 
@@ -844,7 +861,7 @@ impl InklingExoIsaProtocol {
                 spec.max_orient_thinking_tokens
             )));
         }
-        if let Some(gear) = &branch.plan_gear_shift {
+        if let Some(gear) = &plan_branch.plan_gear_shift {
             if gear.max_plan_tokens > 0 && plan_cot_tokens > gear.max_plan_tokens {
                 return Err(CoreProtocolError::BoundaryViolation(format!(
                     "PlanBody token count {plan_cot_tokens} exceeds max_plan_tokens {}",
@@ -878,13 +895,15 @@ impl InklingExoIsaProtocol {
             _ => output.raw_payload.as_str(),
         };
 
-        if output.channel.uses_json_payload() {
-            let _ = decode_strict_json_object(effective_payload)?;
-        } else if effective_payload.trim().is_empty() {
-            return Err(CoreProtocolError::BoundaryViolation(format!(
-                "empty text payload on ExoChannel {:?}",
-                output.channel
-            )));
+        if !output.payload_truncated {
+            if output.channel.uses_json_payload() {
+                let _ = decode_strict_json_object(effective_payload)?;
+            } else if effective_payload.trim().is_empty() {
+                return Err(CoreProtocolError::BoundaryViolation(format!(
+                    "empty text payload on ExoChannel {:?}",
+                    output.channel
+                )));
+            }
         }
 
         let combined_plan = match &output.plan_section_md {
@@ -908,6 +927,7 @@ impl InklingExoIsaProtocol {
                 channel: output.channel,
                 plan_section_md: output.plan_section_md,
                 raw_payload: output.raw_payload,
+                payload_truncated: output.payload_truncated,
             },
             full_wire_text,
             spans: output.spans,

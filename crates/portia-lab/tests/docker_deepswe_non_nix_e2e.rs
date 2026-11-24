@@ -35,10 +35,10 @@ use portia_lab::lab_cli::trace_cli::{
     render_trace_subcommand, TraceSubcommand, MAX_TRACE_CLI_TOKENS,
 };
 use portia_lab::{
-    ensure_cached_verifier_image, restore_jj_replay_archive, run_single_gym_task_with_worker,
-    stage_static_exo_bins_dir, verify_exo_static_bins_dir, verify_static_elf_binary,
-    DeepSweTaskSpec, GymRunConfig, GymSuiteFilter, GymTraceDeck, GymVerifierVerdict,
-    REQUIRED_EXO_STATIC_BINS,
+    ensure_cached_verifier_image, preflight_gym_containers, restore_jj_replay_archive,
+    run_single_gym_task_with_worker, stage_static_exo_bins_dir, verify_exo_static_bins_dir,
+    verify_static_elf_binary, DeepSweTaskSpec, GymRunConfig, GymSuiteFilter, GymTraceDeck,
+    GymVerifierVerdict, REQUIRED_EXO_STATIC_BINS,
 };
 use portia_runtime::{
     CaptureRequest, ClonedKvSlotOutcome, ConsumeTokenOutcome, GeneratedSpanOutcome,
@@ -564,8 +564,10 @@ async fn live_non_nix_deepswe_docker_e2e_full_trajectory_and_verifier_gate() {
         verify_static_elf_binary(&p).expect("0 PT_INTERP static ELF");
     }
 
-    // 2. Build a synthetic non-Nix verifier image layered on `NON_NIX_DEEPSWE_IMAGE` (`0` Blind-83 holdout access!):
-    let verifier_tests_dir = tmp.path().join("synthetic_verifier_tests");
+    // 2. Build & preflight a synthetic non-Nix verifier image under `<deepswe_root>/tasks/<task_id>/tests` (`0` Blind-83 holdout access!):
+    let task_id = "e2e-non-nix-httpx-probe";
+    let deepswe_root = tmp.path().join("synthetic_deepswe_root");
+    let verifier_tests_dir = deepswe_root.join("tasks").join(task_id).join("tests");
     std::fs::create_dir_all(&verifier_tests_dir).expect("mkdir synthetic_verifier_tests");
     std::fs::write(
         verifier_tests_dir.join("test.sh"),
@@ -584,7 +586,6 @@ async fn live_non_nix_deepswe_docker_e2e_full_trajectory_and_verifier_gate() {
     )
     .expect("write synthetic verifier test.sh");
 
-    let task_id = "e2e-non-nix-httpx-probe";
     let verifier_image =
         ensure_cached_verifier_image(task_id, NON_NIX_DEEPSWE_IMAGE, &verifier_tests_dir)
             .await
@@ -888,6 +889,7 @@ async fn live_non_nix_deepswe_docker_e2e_full_trajectory_and_verifier_gate() {
     let artifacts_root = tmp.path().join("artifacts");
 
     let cfg = GymRunConfig {
+        deepswe_tasks_dir: Some(deepswe_root.clone()),
         suite: GymSuiteFilter::SingleTask(task_id.to_string()),
         model: "thinkingmachines/Inkling-2-Mini".to_string(),
         effort: TmlReasoningEffort::XHigh099,
@@ -904,13 +906,23 @@ async fn live_non_nix_deepswe_docker_e2e_full_trajectory_and_verifier_gate() {
         task_image: NON_NIX_DEEPSWE_IMAGE.to_string(),
         verifier_image: Some(verifier_image),
         workdir: "/app".to_string(),
-        base_git_rev: None,
+        base_git_rev: Some("b5addb6".to_string()),
         instruction_markdown: "Implement `parse_boundary_params(header_value: str) -> dict[str, str]` in `httpx/_exo_non_nix_probe.py` and unit tests in `tests/test_exo_non_nix_probe.py`.".to_string(),
         agent_timeout_secs: 180,
         verifier_timeout_secs: 180,
         cpus: 2,
         memory_mb: 4096,
     };
+
+    preflight_gym_containers(std::slice::from_ref(&task_spec), Some(&deepswe_root))
+        .await
+        .expect("Episode-0 preflight must resolve <deepswe_root>/tasks/<task_id>/tests");
+    preflight_gym_containers(
+        std::slice::from_ref(&task_spec),
+        Some(&deepswe_root.join("tasks")),
+    )
+    .await
+    .expect("Episode-0 preflight must also resolve <deepswe_root>/tasks");
 
     let trace_deck = GymTraceDeck::open(Some(&turns_jsonl), Some(&sqlite_db))
         .await

@@ -1,5 +1,8 @@
 //! Tool execution combinators over [`super::JjSandbox`] and [`super::GuestExecPort`].
 
+use super::guest_exec::{
+    ObservationBudgeter, MAX_OBSERVATION_BYTES, MAX_SINGLE_READ_LINE_BYTES,
+};
 use super::guest_protocol::{
     GuestBashRequest, GuestExecPort, GuestOp, GuestOpReply, GuestPythonReplRequest,
     DEFAULT_BASH_MAX_INLINE_LINES, DEFAULT_BASH_PREVIEW_EDGE_LINES,
@@ -74,6 +77,7 @@ async fn changed_paths_between_commits<P: GuestExecPort>(
             ),
         }),
         GuestOpReply::Handshaken { .. }
+        | GuestOpReply::EchoFrame { .. }
         | GuestOpReply::ReadDone { .. }
         | GuestOpReply::RgDone { .. }
         | GuestOpReply::EditDone { .. }
@@ -147,6 +151,7 @@ pub async fn exec_read<P: GuestExecPort>(
             });
         }
         GuestOpReply::Handshaken { .. }
+        | GuestOpReply::EchoFrame { .. }
         | GuestOpReply::RgDone { .. }
         | GuestOpReply::EditDone { .. }
         | GuestOpReply::PythonDone(_)
@@ -158,23 +163,31 @@ pub async fn exec_read<P: GuestExecPort>(
     };
 
     let digest = sandbox.tracked_tree_digest().await?;
-    let mut blocks = Vec::with_capacity(excerpts.len() + 1);
+    let mut blocks = Vec::with_capacity(excerpts.len());
     for ex in &excerpts {
         blocks.push(format!(
             "=== {} (lines {}..{} of {}) ===\n{}",
             ex.path, ex.lo, ex.hi, ex.total_lines, ex.numbered_text
         ));
     }
-    if let Some(cont) = continuation {
-        blocks.push(format!(
-            "[continuation: path={} next_lo={} total_lines={}]",
-            cont.path, cont.next_lo, cont.total_lines
-        ));
-    }
+    let cont_footer = continuation
+        .map(|cont| {
+            format!(
+                "[continuation: path={} next_lo={} total_lines={}]",
+                cont.path, cont.next_lo, cont.total_lines
+            )
+        })
+        .unwrap_or_default();
+    let rendered_wire_body = ObservationBudgeter::budget_with_preserved_footer(
+        &blocks.join("\n"),
+        &cont_footer,
+        MAX_OBSERVATION_BYTES,
+        MAX_SINGLE_READ_LINE_BYTES,
+    );
 
     Ok(Ok(ExoToolOutcome::Ok {
         channel: ExoChannel::Read,
-        rendered_wire_body: blocks.join("\n"),
+        rendered_wire_body,
         exit_code: None,
         tracked_tree_mutated: false,
         tracked_diff_nonempty_vs_base: digest.non_empty_vs_base,
@@ -212,6 +225,7 @@ pub async fn exec_rg<P: GuestExecPort>(
             });
         }
         GuestOpReply::Handshaken { .. }
+        | GuestOpReply::EchoFrame { .. }
         | GuestOpReply::ReadDone { .. }
         | GuestOpReply::EditDone { .. }
         | GuestOpReply::PythonDone(_)
@@ -223,14 +237,20 @@ pub async fn exec_rg<P: GuestExecPort>(
     };
 
     let digest = sandbox.tracked_tree_digest().await?;
-    let mut rendered = if match_count == 0 {
+    let base_rendered = if match_count == 0 {
         format!("0 matches for pattern {:?}", req.pat)
     } else {
         format!("{match_count} match(es):\n{formatted_matches}")
     };
-    if let Some(next) = next_offset {
-        rendered.push_str(&format!("\n[next_offset={next}]"));
-    }
+    let next_footer = next_offset
+        .map(|next| format!("[next_offset={next}]"))
+        .unwrap_or_default();
+    let rendered = ObservationBudgeter::budget_with_preserved_footer(
+        &base_rendered,
+        &next_footer,
+        MAX_OBSERVATION_BYTES,
+        MAX_SINGLE_READ_LINE_BYTES,
+    );
 
     Ok(Ok(ExoToolOutcome::Ok {
         channel: ExoChannel::Rg,
@@ -286,6 +306,7 @@ pub async fn exec_edit<P: GuestExecPort>(
             });
         }
         GuestOpReply::Handshaken { .. }
+        | GuestOpReply::EchoFrame { .. }
         | GuestOpReply::ReadDone { .. }
         | GuestOpReply::RgDone { .. }
         | GuestOpReply::PythonDone(_)
@@ -361,6 +382,7 @@ pub async fn exec_bash_at_turn<P: GuestExecPort>(
             });
         }
         GuestOpReply::Handshaken { .. }
+        | GuestOpReply::EchoFrame { .. }
         | GuestOpReply::ReadDone { .. }
         | GuestOpReply::RgDone { .. }
         | GuestOpReply::EditDone { .. }
@@ -414,9 +436,17 @@ pub async fn exec_bash_at_turn<P: GuestExecPort>(
         rendered.push_str("\n[stderr]\n");
         rendered.push_str(&exec_out.stderr);
     }
-    if exit_ok && tracked_tree_mutated && digest_after.non_empty_vs_base {
-        rendered.push_str(MUTATING_CHECK_POSTURE_NOTE);
-    }
+    let posture_note = if exit_ok && tracked_tree_mutated && digest_after.non_empty_vs_base {
+        MUTATING_CHECK_POSTURE_NOTE
+    } else {
+        ""
+    };
+    let rendered = ObservationBudgeter::budget_with_preserved_footer(
+        &rendered,
+        posture_note,
+        MAX_OBSERVATION_BYTES,
+        MAX_SINGLE_READ_LINE_BYTES,
+    );
 
     Ok(Ok(ExoToolOutcome::Ok {
         channel: ExoChannel::Bash,
@@ -477,6 +507,7 @@ pub async fn exec_python_with_reset<P: GuestExecPort>(
             });
         }
         GuestOpReply::Handshaken { .. }
+        | GuestOpReply::EchoFrame { .. }
         | GuestOpReply::ReadDone { .. }
         | GuestOpReply::RgDone { .. }
         | GuestOpReply::EditDone { .. }
@@ -530,9 +561,17 @@ pub async fn exec_python_with_reset<P: GuestExecPort>(
         rendered.push_str("\n[stderr]\n");
         rendered.push_str(&py_out.stderr);
     }
-    if exit_ok && tracked_tree_mutated && digest_after.non_empty_vs_base {
-        rendered.push_str(MUTATING_CHECK_POSTURE_NOTE);
-    }
+    let posture_note = if exit_ok && tracked_tree_mutated && digest_after.non_empty_vs_base {
+        MUTATING_CHECK_POSTURE_NOTE
+    } else {
+        ""
+    };
+    let rendered = ObservationBudgeter::budget_with_preserved_footer(
+        &rendered,
+        posture_note,
+        MAX_OBSERVATION_BYTES,
+        MAX_SINGLE_READ_LINE_BYTES,
+    );
 
     Ok(Ok(ExoToolOutcome::Ok {
         channel: ExoChannel::Python,
@@ -563,9 +602,13 @@ pub async fn exec_commit<P: GuestExecPort>(
     {
         Err(model_err) => Ok(Err(model_err)),
         Ok(sealed) => {
-            let rendered = format!(
-                "sealed checkpoint {} (change_id={}, op_id={}): {}",
-                sealed.id.turn_id, sealed.id.jj_change_id, sealed.id.jj_op_id, sealed.message
+            let rendered = ObservationBudgeter::budget_inline_text(
+                &format!(
+                    "sealed checkpoint {} (change_id={}, op_id={}): {}",
+                    sealed.id.turn_id, sealed.id.jj_change_id, sealed.id.jj_op_id, sealed.message
+                ),
+                MAX_OBSERVATION_BYTES,
+                MAX_SINGLE_READ_LINE_BYTES,
             );
             Ok(Ok(ExoToolOutcome::Ok {
                 channel: ExoChannel::Commit,
@@ -601,12 +644,16 @@ pub async fn exec_rewind<P: GuestExecPort>(
                     actor_id, ".",
                 )))
                 .await?;
-            let rendered = format!(
-                "rewound workspace to {} (change_id={}, op_id={}); lesson: {}",
-                restored.id.turn_id,
-                restored.id.jj_change_id,
-                restored.id.jj_op_id,
-                req.lesson
+            let rendered = ObservationBudgeter::budget_inline_text(
+                &format!(
+                    "rewound workspace to {} (change_id={}, op_id={}); lesson: {}",
+                    restored.id.turn_id,
+                    restored.id.jj_change_id,
+                    restored.id.jj_op_id,
+                    req.lesson
+                ),
+                MAX_OBSERVATION_BYTES,
+                MAX_SINGLE_READ_LINE_BYTES,
             );
             Ok(Ok(ExoToolOutcome::Ok {
                 channel: ExoChannel::Rewind,

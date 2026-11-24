@@ -408,8 +408,14 @@ pub(super) fn exec_edit_op(ws_canon: &Path, req: EditRequest) -> GuestOpReply {
         };
     };
     let touched_paths = NonEmptyVec::from_head_tail(first.clone(), rest.iter().cloned());
+    let raw_preview = previews.join("\n");
+    let context_preview = super::ObservationBudgeter::budget_inline_text(
+        &raw_preview,
+        super::MAX_OBSERVATION_BYTES.saturating_sub(128),
+        super::MAX_SINGLE_READ_LINE_BYTES,
+    );
     GuestOpReply::EditDone {
         touched_paths,
-        context_preview: previews.join("\n"),
+        context_preview,
     }
 }

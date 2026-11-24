@@ -7,8 +7,8 @@ use crate::automaton::{
     ExoActorRole, ExoEpisodeState, ExoEpistemicState, SessionAccessMode, WorktreePosture,
 };
 use crate::dom::{
-    compute_collar4_splice_plan, evaluate_fold_program, parse_fold_program, ContextNode,
-    ContextTree, FoldExpr, FoldStmt,
+    compute_collar4_splice_plan, evaluate_fold_program, flatten_token_tape, parse_fold_program,
+    ContextNode, ContextTree, FoldExpr, FoldStmt,
 };
 use crate::error::{HarnessInternalError, ModelVisibleToolError};
 use crate::sandbox::{GuestExecPort, GuestOp, GuestOpReply, JjSandbox};
@@ -298,27 +298,37 @@ pub fn build_cross_role_reprefill_spans(
                     );
                 }
                 ContextNode::TurnRecord(rec) => {
-                    let toks = rec.action_tokens.as_slice();
-                    if !rec.is_thinking_stripped()
-                        && toks.len() >= 3
-                        && toks[0] == TOK_MESSAGE_MODEL
-                        && toks[1] == TOK_CONTENT_THINKING
-                    {
-                        if let Some(end_rel) =
-                            toks[2..].iter().position(|&t| t == TOK_END_MESSAGE)
+                    if !rec.action_spans.is_empty() {
+                        for sp in &rec.action_spans {
+                            push_seg(remap_bank(sp.bank), sp.pen, &sp.token_ids);
+                        }
+                    } else {
+                        let toks = rec.action_tokens.as_slice();
+                        if !rec.is_thinking_stripped()
+                            && toks.len() >= 3
+                            && toks[0] == TOK_MESSAGE_MODEL
+                            && toks[1] == TOK_CONTENT_THINKING
                         {
-                            let think_split = 2 + end_rel;
-                            push_seg(target_role_bank, PenOwner::PayloadPen, &toks[..think_split]);
-                            push_seg(
-                                remap_bank(rec.action_bank),
-                                rec.action_pen,
-                                &toks[think_split..],
-                            );
+                            if let Some(end_rel) =
+                                toks[2..].iter().position(|&t| t == TOK_END_MESSAGE)
+                            {
+                                let think_split = 2 + end_rel;
+                                push_seg(
+                                    target_role_bank,
+                                    PenOwner::PayloadPen,
+                                    &toks[..think_split],
+                                );
+                                push_seg(
+                                    remap_bank(rec.action_bank),
+                                    rec.action_pen,
+                                    &toks[think_split..],
+                                );
+                            } else {
+                                push_seg(remap_bank(rec.action_bank), rec.action_pen, toks);
+                            }
                         } else {
                             push_seg(remap_bank(rec.action_bank), rec.action_pen, toks);
                         }
-                    } else {
-                        push_seg(remap_bank(rec.action_bank), rec.action_pen, toks);
                     }
                     let ob = remap_bank(rec.obs_bank);
                     push_seg(ob, ob.default_pen_owner(), rec.obs_tokens.as_slice());
@@ -477,6 +487,27 @@ pub fn build_subagent_charter(
     read_only: bool,
     filtered_scaffold_diff: &str,
 ) -> DoorwayCharter {
+    build_subagent_charter_for_fork(
+        parent_id,
+        child_id,
+        subtask,
+        ExoForkKind::Subtasks,
+        read_only,
+        filtered_scaffold_diff,
+    )
+}
+
+/// Build a `< 450`-token `Charter`, keeping `ExoForkKind::Speculative` candidate headers uniform
+/// across siblings so `GenerateDeflatedSiblings` shares a bit-identical `<|message_parent|>` KV prefix.
+#[must_use]
+pub fn build_subagent_charter_for_fork(
+    parent_id: &ActorNodeId,
+    child_id: &ActorNodeId,
+    subtask: &SubtaskSpec,
+    fork_kind: ExoForkKind,
+    read_only: bool,
+    filtered_scaffold_diff: &str,
+) -> DoorwayCharter {
     let stance_directive = match subtask.role_stance {
         ExoRoleStance::SpecTester => {
             "Stance: SpecTester (blind to sibling implementation; author executable tests against @scaffold)."
@@ -492,12 +523,16 @@ pub fn build_subagent_charter(
         }
     };
 
+    let target_desc = if fork_kind == ExoForkKind::Speculative {
+        "speculative candidate".to_string()
+    } else {
+        format!("subagent `{child_id}` ({})", subtask.name)
+    };
     let header = format!(
-        "Charter from supervisor `{parent_id}` -> subagent `{child_id}` ({}):\n\
+        "Charter from supervisor `{parent_id}` -> {target_desc}:\n\
          {stance_directive}\n\
          Owned paths: {}\n\
          Contract: {}",
-        subtask.name,
         format_owned_paths_summary(&subtask.owned_paths, read_only),
         subtask.contract.trim()
     );
@@ -569,7 +604,7 @@ pub fn boot_root_actor_slot<W: WorkerTransport + ?Sized>(
                     wire_text: safe_goal.clone(),
                     tokens: goal_tokens,
                     bank: CartridgeBank::Base,
-                    post_goal_snapshot: Some(SnapshotId::new(format!("{root_slot}_pre_t0"))),
+                    post_goal_snapshot: None,
                 },
                 children: Vec::new(),
             },
@@ -654,7 +689,7 @@ pub fn boot_doorway_fresh_child<W: WorkerTransport + ?Sized>(
                     wire_text: charter.wire_body.clone(),
                     tokens: charter_tokens,
                     bank: CartridgeBank::Base,
-                    post_goal_snapshot: Some(SnapshotId::new(format!("{child_slot}_pre_t0"))),
+                    post_goal_snapshot: None,
                 },
                 children: Vec::new(),
             },
@@ -755,6 +790,7 @@ pub async fn resolve_fold_pin_cache<P: GuestExecPort>(
                 });
             }
             GuestOpReply::Handshaken { .. }
+            | GuestOpReply::EchoFrame { .. }
             | GuestOpReply::RgDone { .. }
             | GuestOpReply::EditDone { .. }
             | GuestOpReply::PythonDone(_)
@@ -779,6 +815,7 @@ pub async fn boot_cached_clone_child<W, P>(
     parent_slot: &KvSlotId,
     parent_role_stance: ExoRoleStance,
     parent_clause_token_spans: &[(usize, usize)],
+    parent_pre_fork_snapshot: Option<&SnapshotId>,
     child_id: &ActorNodeId,
     child_slot: &KvSlotId,
     parent_tree: &ContextTree,
@@ -801,22 +838,28 @@ where
             Some(CartridgeBank::ExoRole(role_stance)),
             reprefill_spans,
         )?;
+        worker.select_kv_slot(child_slot.as_str());
     } else {
         worker.clone_kv_slot(parent_slot.as_str(), child_slot.as_str())?;
+        worker.select_kv_slot(child_slot.as_str());
+        if let Some(snap) = parent_pre_fork_snapshot {
+            let prefix_len = flatten_token_tape(parent_tree).total_tokens;
+            worker.replay_from_snapshot(snap.clone(), prefix_len, Vec::new(), None)?;
+        }
     }
-    worker.select_kv_slot(child_slot.as_str());
 
     let charter_tokens = FramedWireTokens::frame_role_text(
         ExoRoleEnvelope::Parent,
         &encode_plain_internal(bpe_encoder, &charter.wire_body)?,
     );
     let mut cloned_tree = parent_tree.clone();
+    crate::dom::snapshot_cursor::clear_all_tree_snapshots(&mut cloned_tree);
     cloned_tree.children.push(RoseTree {
         label: ContextNode::UserGoal {
             wire_text: charter.wire_body.clone(),
             tokens: charter_tokens,
             bank: CartridgeBank::Base,
-            post_goal_snapshot: Some(SnapshotId::new(format!("{child_slot}_post_charter"))),
+            post_goal_snapshot: None,
         },
         children: Vec::new(),
     });
@@ -840,7 +883,7 @@ where
         })?;
         sandbox.select_actor(child_id.actor_id())?;
         let pin_cache = resolve_fold_pin_cache(sandbox, &prog.statements).await?;
-        let trimmed_tree = evaluate_fold_program(
+        let mut trimmed_tree = evaluate_fold_program(
             &cloned_tree,
             &prog,
             |spec| {
@@ -862,11 +905,13 @@ where
 
         let splice_plan = compute_collar4_splice_plan(&cloned_tree, &trimmed_tree);
         worker.select_kv_slot(child_slot.as_str());
+        let boot_snap = SnapshotId::new(format!("{child_slot}_boot_trim"));
         let spliced = worker.splice_kv_slot(
             splice_plan.wire_spec,
             splice_plan.replacement_spans,
-            Some(SnapshotId::new(format!("{child_slot}_boot_trim"))),
+            Some(boot_snap.clone()),
         )?;
+        crate::dom::snapshot_cursor::stamp_tail_post_replay_snapshot(&mut trimmed_tree, boot_snap);
         cloned_tree = trimmed_tree;
         boot_splice_outcome = Some(spliced);
     }

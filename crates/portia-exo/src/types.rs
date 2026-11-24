@@ -227,14 +227,38 @@ impl WorkspaceRelPath {
         if trimmed.starts_with('/') {
             return Err(RelPathError::AbsolutePath { raw: s });
         }
-        if trimmed.contains('\0')
-            || trimmed
-                .split('/')
-                .any(|seg| seg == ".." || (seg.is_empty() && trimmed != "."))
-        {
+        if trimmed.contains('\0') {
             return Err(RelPathError::TraversalOrNul { raw: s });
         }
-        Ok(Self(trimmed.to_string()))
+        let without_trailing = if trimmed.len() > 1 {
+            trimmed.strip_suffix('/').unwrap_or(trimmed)
+        } else {
+            trimmed
+        };
+        if without_trailing.ends_with('/') {
+            return Err(RelPathError::TraversalOrNul { raw: s });
+        }
+        let mut normalized_segs = Vec::new();
+        let mut allow_leading_dot = true;
+        for seg in without_trailing.split('/') {
+            if seg.is_empty() || seg == ".." {
+                return Err(RelPathError::TraversalOrNul { raw: s });
+            }
+            if seg == "." {
+                if allow_leading_dot {
+                    continue;
+                }
+                return Err(RelPathError::TraversalOrNul { raw: s });
+            }
+            allow_leading_dot = false;
+            normalized_segs.push(seg);
+        }
+        let canon = if normalized_segs.is_empty() {
+            ".".to_string()
+        } else {
+            normalized_segs.join("/")
+        };
+        Ok(Self(canon))
     }
 
     #[must_use]
@@ -458,8 +482,34 @@ pub struct CommitRequest {
     pub verify_cmd: NonEmptyVec<String>,
 }
 
+mod rewind_turn_id_serde {
+    use super::TurnId;
+    use serde::{de, Deserialize, Deserializer, Serializer};
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum RewindTurnIdWire {
+        Slug(String),
+        Index(u32),
+    }
+
+    pub fn serialize<S: Serializer>(turn_id: &TurnId, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&turn_id.to_slug())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<TurnId, D::Error> {
+        match RewindTurnIdWire::deserialize(deserializer)? {
+            RewindTurnIdWire::Slug(raw) => TurnId::parse_slug(&raw).ok_or_else(|| {
+                de::Error::custom(format!("invalid rewind turn slug {raw:?}; expected t0, t1, ..."))
+            }),
+            RewindTurnIdWire::Index(idx) => Ok(TurnId(idx)),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RewindRequest {
+    #[serde(with = "rewind_turn_id_serde")]
     pub to_turn: TurnId,
     pub lesson: String,
 }

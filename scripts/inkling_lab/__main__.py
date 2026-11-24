@@ -47,7 +47,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_hip.add_argument("--kl-budget-nats", type=float, default=DEFAULT_KL_H_BUDGET_NATS)
     p_hip.add_argument("--prompts-per-habitat", type=int, default=2)
     p_hip.add_argument("--max-new-tokens", type=int, default=16)
-    p_hip.add_argument("--effort", type=float, default=0.9)
+    p_hip.add_argument("--effort", type=float, default=0.99)
     p_hip.add_argument("--seed", type=int, default=42)
 
     p_ins = sub.add_parser(

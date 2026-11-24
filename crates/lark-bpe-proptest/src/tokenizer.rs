@@ -5,6 +5,8 @@ use toktrie::{TokRxInfo, TokTrie, TokenizerEnv};
 use toktrie_hf_tokenizers::ByteTokenizer;
 
 const EOS_ID: u32 = 256;
+const INKLING_NATURAL_VOCAB_LIMIT: u64 = 199_998;
+const INKLING_ENDOFTEXT_ID: u64 = 199_999;
 const EOS_NAMES: &[&str] = &[
     "</s>",
     "<|endoftext|>",
@@ -91,6 +93,39 @@ fn identified_eos(json: &Value) -> Result<u32, GrammarHarnessError> {
     eos.ok_or_else(|| init_error("tokenizer has no recognized EOS added token"))
 }
 
+/// Strip Inkling `tml_v0` control tokens above `<|endoftext|>` (`special == true && id > 199_999`),
+/// keeping `0..=199_999` contiguous (`199_998` `<|unused|>` special placeholder + `199_999`
+/// `<|endoftext|>` EOS) so `ByteTokenizer::tokrx_info()` reports `vocab_size == 200_000` and
+/// `tok_eos == 199_999` (`ADR-06`, `ADR-12`).
+fn normalize_inkling_reserved_special_tokens(json: &mut Value) -> Option<Vec<u8>> {
+    let base_vocab_len = json
+        .get("model")
+        .and_then(|m| m.get("vocab"))
+        .and_then(Value::as_object)
+        .map_or(0, |v| v.len() as u64);
+    let has_inkling_eos = json["added_tokens"].as_array().is_some_and(|arr| {
+        arr.iter().any(|entry| {
+            entry.get("id").and_then(Value::as_u64) == Some(INKLING_ENDOFTEXT_ID)
+                && entry.get("content").and_then(Value::as_str) == Some("<|endoftext|>")
+        })
+    });
+    if base_vocab_len != INKLING_NATURAL_VOCAB_LIMIT || !has_inkling_eos {
+        return None;
+    }
+
+    let added = json.get_mut("added_tokens")?.as_array_mut()?;
+    let before_len = added.len();
+    added.retain(|entry| {
+        let is_special = entry.get("special").and_then(Value::as_bool).unwrap_or(false);
+        let id = entry.get("id").and_then(Value::as_u64);
+        !(is_special && id.is_some_and(|tid| tid > INKLING_ENDOFTEXT_ID))
+    });
+    if added.len() == before_len {
+        return None;
+    }
+    serde_json::to_vec(json).ok()
+}
+
 impl TokenizerHarness {
     /// Access the underlying `TokEnv`.
     #[must_use]
@@ -102,10 +137,13 @@ impl TokenizerHarness {
     /// Padding and truncation are disabled so verification sees the complete input.
     pub fn from_hf_tokenizer_json(path: &Path) -> Result<Self, GrammarHarnessError> {
         let bytes = std::fs::read(path).map_err(init_error)?;
-        let json: Value = serde_json::from_slice(&bytes).map_err(init_error)?;
+        let mut json: Value = serde_json::from_slice(&bytes).map_err(init_error)?;
+        let normalized_bytes = normalize_inkling_reserved_special_tokens(&mut json);
+        let effective_bytes = normalized_bytes.as_deref().unwrap_or(&bytes);
         let eos = identified_eos(&json)?;
         initialize(|| {
-            let mut tokenizer = ByteTokenizer::from_json_bytes(&bytes).map_err(init_error)?;
+            let mut tokenizer =
+                ByteTokenizer::from_json_bytes(effective_bytes).map_err(init_error)?;
             let info = tokenizer.tokrx_info();
             if eos >= info.vocab_size || info.tok_eos != eos {
                 return Err(init_error("tokenizer EOS metadata is inconsistent"));
@@ -403,5 +441,47 @@ mod tests {
             TokenizerHarness::from_hf_tokenizer_json(Path::new("/nonexistent/tokenizer.json")),
             Err(GrammarHarnessError::TokenizerInit(_))
         ));
+    }
+
+    #[test]
+    fn hf_strips_inkling_tml_v0_reserved_specials_retaining_199999_endoftext_eos() {
+        let mut vocab = serde_json::Map::with_capacity(INKLING_NATURAL_VOCAB_LIMIT as usize);
+        for idx in 0..INKLING_NATURAL_VOCAB_LIMIT {
+            vocab.insert(format!("tok_{idx}"), json!(idx));
+        }
+        let mut json = hf_fixture();
+        json["model"]["vocab"] = Value::Object(vocab);
+        json["model"]["merges"] = json!([]);
+        json["added_tokens"] = json!([
+            {"id": 199_998, "content": "<|unused|>", "special": true,
+                "single_word": false, "lstrip": false, "rstrip": false, "normalized": false},
+            {"id": 199_999, "content": "<|endoftext|>", "special": true,
+                "single_word": false, "lstrip": false, "rstrip": false, "normalized": false},
+            {"id": 200_006, "content": "<|content_model_end_sampling|>", "special": true,
+                "single_word": false, "lstrip": false, "rstrip": false, "normalized": false},
+            {"id": 200_028, "content": "<|begin_of_text|>", "special": true,
+                "single_word": false, "lstrip": false, "rstrip": false, "normalized": false}
+        ]);
+        let harness = load_json(&json).expect("load Inkling-shaped 200k tokenizer");
+        assert_eq!(harness.tok_env().eos_token(), 199_999);
+        assert!(!is_ordinary_payload_token(
+            harness.tok_env().tok_trie(),
+            199_998
+        ));
+
+        if let Some(home) = std::env::var_os("HOME") {
+            let snapshots_dir = Path::new(&home)
+                .join(".cache/huggingface/hub/models--thinkingmachines--Inkling-2-Mini/snapshots");
+            if let Ok(entries) = std::fs::read_dir(snapshots_dir) {
+                for entry in entries.flatten() {
+                    let real_tok = entry.path().join("tokenizer.json");
+                    if real_tok.is_file() {
+                        let real_harness = TokenizerHarness::from_hf_tokenizer_json(&real_tok)
+                            .expect("real Inkling-2-Mini tokenizer.json must load cleanly");
+                        assert_eq!(real_harness.tok_env().eos_token(), 199_999);
+                    }
+                }
+            }
+        }
     }
 }

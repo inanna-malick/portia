@@ -21,7 +21,8 @@ def _strip_reserved_special_tokens_json(
     natural_vocab_limit: int = INKLING_NATURAL_VOCAB_LIMIT,
     keep_eos_token_id: int = TOK_ENDOFTEXT_DEFAULT,
 ) -> str:
-    """Strip `added_tokens` entries with `special == True and id >= natural_vocab_limit` (retaining `<|endoftext|>` as EOS)."""
+    """Strip reserved tokens with `id >= natural_vocab_limit` (retaining `<|endoftext|>` as EOS)
+    from both `added_tokens` and `model.vocab`."""
     if not isinstance(raw_json_str, str) or not raw_json_str.lstrip().startswith("{"):
         return raw_json_str
     try:
@@ -30,65 +31,203 @@ def _strip_reserved_special_tokens_json(
         return raw_json_str
     if not isinstance(payload, dict):
         return raw_json_str
-    added = payload.get("added_tokens")
-    if not isinstance(added, list):
-        return raw_json_str
-    model_vocab = payload.get("model", {}).get("vocab") if isinstance(payload.get("model"), dict) else None
-    base_vocab_len = len(model_vocab) if isinstance(model_vocab, dict) else 0
-    limit = max(int(natural_vocab_limit), base_vocab_len)
+
+    limit = int(natural_vocab_limit)
     keep_eos = int(keep_eos_token_id)
-    filtered = [
-        entry
-        for entry in added
-        if not (
-            isinstance(entry, dict)
-            and bool(entry.get("special"))
-            and int(entry.get("id", -1)) >= limit
-            and int(entry.get("id", -1)) != keep_eos
-            and entry.get("content") != "<|endoftext|>"
+    changed = False
+
+    added = payload.get("added_tokens")
+    if isinstance(added, list):
+        filtered_added = [
+            entry
+            for entry in added
+            if not (
+                isinstance(entry, dict)
+                and int(entry.get("id", -1)) >= limit
+                and int(entry.get("id", -1)) != keep_eos
+                and entry.get("content") != "<|endoftext|>"
+            )
+        ]
+        if len(filtered_added) != len(added):
+            payload["added_tokens"] = filtered_added
+            changed = True
+
+    model_obj = payload.get("model")
+    if isinstance(model_obj, dict):
+        model_vocab = model_obj.get("vocab")
+        if isinstance(model_vocab, dict):
+            filtered_vocab = {
+                tok_str: tid
+                for tok_str, tid in model_vocab.items()
+                if not (
+                    isinstance(tid, int)
+                    and not isinstance(tid, bool)
+                    and tid >= limit
+                    and tid != keep_eos
+                    and tok_str != "<|endoftext|>"
+                )
+            }
+            if len(filtered_vocab) != len(model_vocab):
+                model_obj["vocab"] = filtered_vocab
+                changed = True
+
+    return json.dumps(payload) if changed else raw_json_str
+
+
+class _NaturalVocabTokenizerProxy:
+    """Fallback `llguidance.TokenizerWrapper` adapter stripping reserved special tokens `>= 199_998`."""
+
+    def __init__(
+        self,
+        inner: Any,
+        *,
+        natural_vocab_limit: int = INKLING_NATURAL_VOCAB_LIMIT,
+        keep_eos_token_id: int = TOK_ENDOFTEXT_DEFAULT,
+    ) -> None:
+        self._inner = inner
+        self._limit = int(natural_vocab_limit)
+        self._keep_eos = int(keep_eos_token_id)
+
+        raw_tokens = getattr(inner, "tokens", None)
+        if isinstance(raw_tokens, (list, tuple)):
+            raw_v = len(raw_tokens)
+        elif hasattr(inner, "get_vocab"):
+            vocab_map = inner.get_vocab()
+            raw_v = (max(int(v) for v in vocab_map.values()) + 1) if vocab_map else 0
+        else:
+            raw_v = int(getattr(inner, "vocab_size", len(inner) if hasattr(inner, "__len__") else self._limit))
+
+        eff_v = min(raw_v, self._limit)
+        raw_eos = getattr(inner, "eos_token_id", None)
+        if isinstance(raw_eos, int) and 0 <= raw_eos < eff_v:
+            self.eos_token_id = int(raw_eos)
+        elif raw_v > self._keep_eos:
+            # Retain `<|endoftext|>` as EOS while marking any gap slots `[limit..keep_eos]` special so
+            # natural BPE grammars never match `>= 199_998`.
+            eff_v = self._keep_eos + 1
+            self.eos_token_id = self._keep_eos
+        else:
+            eff_v = max(1, eff_v)
+            self.eos_token_id = eff_v - 1
+
+        raw_bos = getattr(inner, "bos_token_id", None)
+        self.bos_token_id: int | None = (
+            int(raw_bos) if isinstance(raw_bos, int) and 0 <= raw_bos < self._limit else None
         )
-    ]
-    if len(filtered) == len(added):
-        return raw_json_str
-    payload["added_tokens"] = filtered
-    return json.dumps(payload)
+
+        tokens_out: list[bytes] = []
+        special_ids: set[int] = {
+            int(s)
+            for s in (getattr(inner, "special_token_ids", None) or getattr(inner, "all_special_ids", None) or ())
+            if 0 <= int(s) < eff_v
+        }
+        for tid in range(eff_v):
+            if tid >= self._limit:
+                special_ids.add(tid)
+                if tid == self.eos_token_id:
+                    tokens_out.append(b"<|endoftext|>")
+                else:
+                    tokens_out.append(f"\xff<|reserved_{tid}|>".encode("latin1", errors="ignore"))
+                continue
+            if isinstance(raw_tokens, (list, tuple)) and tid < len(raw_tokens):
+                item = raw_tokens[tid]
+                tokens_out.append(item if isinstance(item, bytes) else str(item).encode("utf-8"))
+            else:
+                try:
+                    piece = inner.decode([tid], skip_special_tokens=False)
+                except TypeError:
+                    piece = inner.decode([tid])
+                tokens_out.append(str(piece).encode("utf-8"))
+        special_ids.add(self.eos_token_id)
+        self.tokens = tokens_out
+        self.special_token_ids = sorted(special_ids)
+
+    def __call__(self, text_or_bytes: str | bytes) -> list[int]:
+        text = text_or_bytes.decode("utf-8", errors="replace") if isinstance(text_or_bytes, bytes) else str(text_or_bytes)
+        if hasattr(self._inner, "encode"):
+            try:
+                raw_ids = self._inner.encode(text, add_special_tokens=False)
+            except TypeError:
+                raw_ids = self._inner.encode(text)
+            if hasattr(raw_ids, "ids"):
+                raw_ids = raw_ids.ids
+            return [int(t) for t in raw_ids if 0 <= int(t) < self._limit]
+        res = self._inner(text)
+        if isinstance(res, dict) and "input_ids" in res:
+            res = res["input_ids"]
+        return [int(t) for t in res if 0 <= int(t) < self._limit]
 
 
-def build_ll_tokenizer(tokenizer: Any) -> Any:
+def build_ll_tokenizer(
+    tokenizer: Any,
+    *,
+    natural_vocab_limit: int = INKLING_NATURAL_VOCAB_LIMIT,
+    keep_eos_token_id: int = TOK_ENDOFTEXT_DEFAULT,
+) -> Any:
     """Construct an `llguidance.LLTokenizer` with reserved special tokens `>= 199_998` stripped (`ADR-06`, `ADR-12`)."""
     if llguidance is None:
         raise RuntimeError("llguidance is required to build LLTokenizer")
     if isinstance(tokenizer, llguidance.LLTokenizer):
         return tokenizer
-    if hasattr(tokenizer, "to_ll_tokenizer"):
-        return tokenizer.to_ll_tokenizer()
+
+    def _strip(raw: str) -> str:
+        return _strip_reserved_special_tokens_json(
+            raw,
+            natural_vocab_limit=natural_vocab_limit,
+            keep_eos_token_id=keep_eos_token_id,
+        )
+
     if isinstance(tokenizer, Path):
         tok_file = tokenizer / "tokenizer.json" if tokenizer.is_dir() else tokenizer
         if tok_file.is_file():
-            return llguidance.LLTokenizer(_strip_reserved_special_tokens_json(tok_file.read_text(encoding="utf-8")))
+            return llguidance.LLTokenizer(_strip(tok_file.read_text(encoding="utf-8")))
         tokenizer = str(tokenizer)
     if isinstance(tokenizer, str):
         if tokenizer.lstrip().startswith("{"):
-            return llguidance.LLTokenizer(_strip_reserved_special_tokens_json(tokenizer))
+            return llguidance.LLTokenizer(_strip(tokenizer))
         cand_path = Path(tokenizer)
         cand_file = cand_path / "tokenizer.json" if cand_path.is_dir() else cand_path
         if cand_file.is_file():
-            return llguidance.LLTokenizer(_strip_reserved_special_tokens_json(cand_file.read_text(encoding="utf-8")))
-        return llguidance.LLTokenizer(tokenizer)
+            return llguidance.LLTokenizer(_strip(cand_file.read_text(encoding="utf-8")))
+        try:
+            from transformers.utils.hub import cached_file
+
+            cf = cached_file(tokenizer, "tokenizer.json", local_files_only=True)
+            if cf is not None and Path(cf).is_file():
+                return llguidance.LLTokenizer(_strip(Path(cf).read_text(encoding="utf-8")))
+        except Exception:
+            pass
+        return llguidance.LLTokenizer(_strip(tokenizer))
     backend = getattr(tokenizer, "backend_tokenizer", None)
     if backend is not None and hasattr(backend, "to_str"):
-        return llguidance.LLTokenizer(_strip_reserved_special_tokens_json(backend.to_str()))
+        return llguidance.LLTokenizer(_strip(backend.to_str()))
     if hasattr(tokenizer, "to_str"):
-        return llguidance.LLTokenizer(_strip_reserved_special_tokens_json(tokenizer.to_str()))
+        return llguidance.LLTokenizer(_strip(tokenizer.to_str()))
     name_or_path = getattr(tokenizer, "name_or_path", None)
     if isinstance(name_or_path, str) and name_or_path.strip():
         tok_json_path = Path(name_or_path) / "tokenizer.json"
         if tok_json_path.is_file():
-            return llguidance.LLTokenizer(_strip_reserved_special_tokens_json(tok_json_path.read_text(encoding="utf-8")))
-    try:
-        return llguidance.hf.from_tokenizer(tokenizer)
-    except Exception:
-        return llguidance.LLTokenizer(llguidance.TokenizerWrapper(tokenizer))
+            return llguidance.LLTokenizer(_strip(tok_json_path.read_text(encoding="utf-8")))
+    if hasattr(tokenizer, "save_pretrained"):
+        import tempfile
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                tokenizer.save_pretrained(tmp_dir)
+                saved_json = Path(tmp_dir) / "tokenizer.json"
+                if saved_json.is_file():
+                    return llguidance.LLTokenizer(_strip(saved_json.read_text(encoding="utf-8")))
+        except Exception:
+            pass
+    return llguidance.LLTokenizer(
+        llguidance.TokenizerWrapper(
+            _NaturalVocabTokenizerProxy(
+                tokenizer,
+                natural_vocab_limit=natural_vocab_limit,
+                keep_eos_token_id=keep_eos_token_id,
+            )
+        )
+    )
 
 
 @dataclass(slots=True)

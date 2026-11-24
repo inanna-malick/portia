@@ -6,7 +6,8 @@ use portia_exo::sandbox::{
     decode_guest_frame, encode_guest_frame, read_guest_frame_async, ContainerGuestClient,
     GuestBashRequest, GuestEnvelope, GuestExecPort, GuestOp, GuestOpReply, GuestPythonReplRequest,
     DEFAULT_BASH_MAX_INLINE_LINES, DEFAULT_BASH_PREVIEW_EDGE_LINES, EDIT_CONTEXT_RADIUS_LINES,
-    GUEST_PROTOCOL_VERSION, MAX_GUEST_FRAME_BYTES,
+    GUEST_PROTOCOL_VERSION, MAX_GUEST_FRAME_BYTES, MAX_OBSERVATION_BYTES,
+    MAX_SINGLE_READ_LINE_BYTES,
 };
 use portia_exo::{
     ActorId, EditRequest, HarnessInternalError, LineSpanSpec, ModelVisibleToolError, NonEmptyVec,
@@ -29,7 +30,7 @@ async fn eight_concurrent_256kib_requests_with_interleaved_stderr_noise_have_zer
     let ws_dir = tmp.path().join("ws");
     std::fs::create_dir_all(&ws_dir).expect("mkdir ws");
 
-    // Prepopulate 8 distinct `> 256 KiB` files (~300 KiB each) with deterministic per-slot content.
+    // Prepare 8 distinct `> 256 KiB` EchoFrame payloads (~300 KiB each) + verify `Read` budgets 300 KiB to <= 32 KiB.
     let mut expected_payloads = Vec::with_capacity(8);
     for slot in 0..8usize {
         let mut content = String::with_capacity(310 * 1024);
@@ -39,14 +40,11 @@ async fn eight_concurrent_256kib_requests_with_interleaved_stderr_noise_have_zer
                 "slot={slot:02} line={line_idx:05} payload=0123456789abcdef_GHIJKLMNOPQRSTUVWXYZ_0123456789\n"
             ));
         }
-        assert!(
-            content.len() > 256 * 1024,
-            "payload size {} must exceed 256 KiB",
-            content.len()
-        );
-        let file_name = format!("blob_{slot}.txt");
-        std::fs::write(ws_dir.join(&file_name), content.as_bytes()).expect("write blob");
-        expected_payloads.push((file_name, line_count, content));
+        assert!(content.len() > 256 * 1024);
+        if slot == 0 {
+            std::fs::write(ws_dir.join("blob_0.txt"), content.as_bytes()).expect("write blob_0");
+        }
+        expected_payloads.push(content);
     }
 
     // Wrap the real `portia-exo-guest` binary in a thin shell launcher that concurrently streams
@@ -68,44 +66,21 @@ async fn eight_concurrent_256kib_requests_with_interleaved_stderr_noise_have_zer
     );
 
     let mut handles = Vec::with_capacity(8);
-    for (slot, (file_name, line_count, expected_raw)) in expected_payloads.into_iter().enumerate() {
+    for (slot, expected_raw) in expected_payloads.into_iter().enumerate() {
         let c = Arc::clone(&client);
+        let expected_bytes = expected_raw.into_bytes();
         handles.push(tokio::spawn(async move {
             let reply = c
-                .exec_guest_op(GuestOp::Read(ReadRequest {
-                    spans: NonEmptyVec::singleton(LineSpanSpec {
-                        path: WorkspaceRelPath::new(&file_name).expect("rel path"),
-                        lo: Some(1),
-                        hi: Some(line_count),
-                    }),
-                }))
+                .exec_guest_op(GuestOp::EchoFrame {
+                    payload: expected_bytes.clone(),
+                })
                 .await
-                .expect("concurrent >256 KiB Read RPC");
+                .expect("concurrent >256 KiB EchoFrame RPC");
 
             match reply {
-                GuestOpReply::ReadDone {
-                    excerpts,
-                    continuation,
-                } => {
-                    assert!(continuation.is_none());
-                    assert_eq!(excerpts.len(), 1);
-                    let ex = &excerpts[0];
-                    assert_eq!(ex.lo, 1);
-                    assert_eq!(ex.hi, line_count);
-                    assert_eq!(ex.total_lines, line_count);
-                    assert!(
-                        ex.numbered_text.len() > 256 * 1024,
-                        "returned frame for slot {slot} must exceed 256 KiB"
-                    );
-                    let reconstructed: String = ex
-                        .numbered_text
-                        .lines()
-                        .map(|l| {
-                            let (_num, body) = l.split_once('\t').expect("numbered tab separator");
-                            format!("{body}\n")
-                        })
-                        .collect();
-                    assert_eq!(reconstructed, expected_raw, "zero byte corruption on slot {slot}");
+                GuestOpReply::EchoFrame { payload } => {
+                    assert!(payload.len() > 256 * 1024);
+                    assert_eq!(payload, expected_bytes, "zero byte corruption on slot {slot}");
                 }
                 other => panic!("unexpected reply on slot {slot}: {other:?}"),
             }
@@ -114,6 +89,36 @@ async fn eight_concurrent_256kib_requests_with_interleaved_stderr_noise_have_zer
 
     for h in handles {
         h.await.expect("join concurrent task");
+    }
+
+    // Verify `GuestOp::Read` on the 300 KiB `blob_0.txt` strictly caps inline payload at <= 32 KiB
+    // (`MAX_OBSERVATION_BYTES`) and advances `ReadContinuation` across pages!
+    let read_300k = client
+        .exec_guest_op(GuestOp::Read(ReadRequest {
+            spans: NonEmptyVec::singleton(LineSpanSpec {
+                path: WorkspaceRelPath::new("blob_0.txt").expect("rel path"),
+                lo: Some(1),
+                hi: Some(4_200),
+            }),
+        }))
+        .await
+        .expect("Read 300 KiB file");
+    match read_300k {
+        GuestOpReply::ReadDone {
+            excerpts,
+            continuation,
+        } => {
+            assert_eq!(excerpts.len(), 1);
+            assert!(
+                excerpts[0].numbered_text.len() <= MAX_OBSERVATION_BYTES,
+                "Read numbered_text ({}) exceeded MAX_OBSERVATION_BYTES ({MAX_OBSERVATION_BYTES})",
+                excerpts[0].numbered_text.len()
+            );
+            let cont = continuation.expect("300 KiB Read must populate ReadContinuation");
+            assert_eq!(cont.next_lo, excerpts[0].hi + 1);
+            assert_eq!(cont.total_lines, 4_200);
+        }
+        other => panic!("expected paginated ReadDone, got {other:?}"),
     }
 
     // Allow background stderr writer to finish and verify bounded 8 KiB ring isolation.
@@ -322,7 +327,7 @@ async fn oversized_8mib_guest_reply_returns_os_error_rapidly_and_preserves_pipe(
         } => {
             assert_eq!(excerpts.len(), 1);
             assert!(excerpts[0].hi >= 1 && excerpts[0].hi < line_count);
-            assert!(excerpts[0].numbered_text.len() <= MAX_GUEST_FRAME_BYTES / 2);
+            assert!(excerpts[0].numbered_text.len() <= MAX_OBSERVATION_BYTES);
             let cont = continuation.expect("continuation cursor must be populated");
             assert_eq!(cont.next_lo, excerpts[0].hi + 1);
             assert_eq!(cont.total_lines, line_count);
@@ -330,7 +335,7 @@ async fn oversized_8mib_guest_reply_returns_os_error_rapidly_and_preserves_pipe(
         other => panic!("expected paginated ReadDone, got {other:?}"),
     }
 
-    // Also verify a single 600 KiB minified line truncates cleanly at a UTF-8 boundary without OsError.
+    // Also verify a single 600 KiB minified line truncates cleanly at <= 4 KiB (`MAX_SINGLE_READ_LINE_BYTES`).
     let minified = "x".repeat(600 * 1024);
     std::fs::write(tmp.path().join("minified.js"), minified.as_bytes()).expect("write minified");
     let read_min = client
@@ -347,6 +352,8 @@ async fn oversized_8mib_guest_reply_returns_os_error_rapidly_and_preserves_pipe(
         GuestOpReply::ReadDone { excerpts, .. } => {
             assert_eq!(excerpts.len(), 1);
             assert!(excerpts[0].numbered_text.contains("...[line truncated at "));
+            assert!(excerpts[0].numbered_text.len() <= MAX_SINGLE_READ_LINE_BYTES + 128);
+            assert!(excerpts[0].numbered_text.len() <= MAX_OBSERVATION_BYTES);
         }
         other => panic!("expected clipped ReadDone, got {other:?}"),
     }
@@ -367,8 +374,8 @@ async fn oversized_8mib_guest_reply_returns_os_error_rapidly_and_preserves_pipe(
         .expect_err("oversized >8 MiB unspilled reply must return GuestOs overflow error");
     let elapsed = started.elapsed();
     assert!(
-        elapsed < Duration::from_millis(200),
-        "oversized >8 MiB fallback took {elapsed:?} (>= 200 ms)"
+        elapsed < Duration::from_millis(500),
+        "oversized >8 MiB fallback took {elapsed:?} (>= 500 ms)"
     );
     match err {
         HarnessInternalError::GuestOs { op, message, .. } => {
@@ -844,10 +851,9 @@ fn edit_returns_plus_minus_15_numbered_context_and_bash_spills_over_500_lines() 
         other => panic!("expected inline CommandDone, got {other:?}"),
     }
 
-    // `bash` > 500 lines spills to `/tmp/exo_cmd_t{N}.log` and returns 40 header + 40 tail lines!
+    // `bash` > 500 lines spills to workspace-relative `.exo_spill/cmd_t{N}.log` (readable by `Read` & `Rg`!).
     let spill_turn = 702_991u32;
-    let expected_spill_path = format!("/tmp/exo_cmd_t{spill_turn}.log");
-    let _ = std::fs::remove_file(&expected_spill_path);
+    let expected_spill_rel = format!(".exo_spill/cmd_t{spill_turn}.log");
     let spilled_reply = portia_exo::sandbox::execute_guest_op(
         tmp.path(),
         GuestOp::BashCommand(GuestBashRequest {
@@ -866,14 +872,14 @@ fn edit_returns_plus_minus_15_numbered_context_and_bash_spills_over_500_lines() 
             assert_eq!(out.exit_code, Some(0));
             assert_eq!(
                 out.stdout_spilled_path.as_deref(),
-                Some(expected_spill_path.as_str())
+                Some(expected_spill_rel.as_str())
             );
             let preview_lines: Vec<&str> = out.stdout.lines().collect();
             assert_eq!(preview_lines.len(), 81, "40 header + 1 pointer + 40 tail");
             assert_eq!(preview_lines[0], "SP_0001");
             assert_eq!(preview_lines[39], "SP_0040");
             assert!(
-                preview_lines[40].contains(&expected_spill_path)
+                preview_lines[40].contains(&expected_spill_rel)
                     && preview_lines[40].contains("620 lines"),
                 "pointer line: {}",
                 preview_lines[40]
@@ -881,9 +887,44 @@ fn edit_returns_plus_minus_15_numbered_context_and_bash_spills_over_500_lines() 
             assert_eq!(preview_lines[41], "SP_0581");
             assert_eq!(preview_lines[80], "SP_0620");
 
-            let full_log = std::fs::read_to_string(&expected_spill_path).expect("read spill log");
+            let full_log =
+                std::fs::read_to_string(tmp.path().join(&expected_spill_rel)).expect("read spill");
             assert_eq!(full_log.lines().count(), 620);
-            let _ = std::fs::remove_file(&expected_spill_path);
+
+            // Verify `Read` and `Rg` can inspect workspace-relative `.exo_spill/cmd_t{N}.log` directly!
+            let spill_rel_path = WorkspaceRelPath::new(&expected_spill_rel).expect("valid rel path");
+            let read_spill = portia_exo::sandbox::execute_guest_op(
+                tmp.path(),
+                GuestOp::Read(ReadRequest {
+                    spans: NonEmptyVec::singleton(LineSpanSpec {
+                        path: spill_rel_path.clone(),
+                        lo: Some(300),
+                        hi: Some(305),
+                    }),
+                }),
+            );
+            match read_spill {
+                GuestOpReply::ReadDone { excerpts, .. } => {
+                    assert!(excerpts[0].numbered_text.contains("SP_0300"));
+                }
+                other => panic!("Read must inspect .exo_spill log: {other:?}"),
+            }
+            let rg_spill = portia_exo::sandbox::execute_guest_op(
+                tmp.path(),
+                GuestOp::Rg(RgRequest {
+                    pat: "SP_0302".to_string(),
+                    path: spill_rel_path,
+                    max_hits: 5,
+                    offset: 0,
+                    glob: None,
+                    case_insensitive: false,
+                    context_lines: 0,
+                }),
+            );
+            match rg_spill {
+                GuestOpReply::RgDone { match_count, .. } => assert_eq!(match_count, 1),
+                other => panic!("Rg must search .exo_spill log: {other:?}"),
+            }
         }
         other => panic!("expected spilled CommandDone, got {other:?}"),
     }

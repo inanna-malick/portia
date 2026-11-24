@@ -262,7 +262,8 @@ impl ContainerGuestClient {
                     "handshake version mismatch: expected {GUEST_PROTOCOL_VERSION}, got {protocol_version}"
                 ),
             }),
-            other @ (GuestOpReply::ReadDone { .. }
+            other @ (GuestOpReply::EchoFrame { .. }
+            | GuestOpReply::ReadDone { .. }
             | GuestOpReply::RgDone { .. }
             | GuestOpReply::EditDone { .. }
             | GuestOpReply::PythonDone(_)

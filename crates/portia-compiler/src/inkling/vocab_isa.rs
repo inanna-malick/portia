@@ -8,7 +8,8 @@ use super::router_and_diode::{
 };
 use super::{
     lift_from_basis, project_rows_onto_basis, project_vec_onto_basis, row_subspace_basis,
-    solve_linear_mat, solve_linear_vec, InklingCompilerError, INKLING_RMS_EPS,
+    solve_linear_mat, solve_linear_vec, InklingCompilerError, INKLING_LOGIT_SOFTCAP,
+    INKLING_RMS_EPS,
 };
 use crate::numerics::{dot_f64, l2_norm, normalize_unit_vec, StateMatrix};
 use crate::wire::WireVocabChannelPatchJson;
@@ -16,6 +17,7 @@ use faer::linalg::matmul::matmul;
 use faer::{Accum, Mat, Par};
 use portia_core::exo::{
     ExoChannel, ExoRoleEnvelope, INKLING_UNPADDED_VOCAB_SIZE, TOK_IMAGE_PLACEHOLDER,
+    TOK_MESSAGE_TOOL, TOK_MESSAGE_USER,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -140,6 +142,20 @@ pub fn verify_exo_isa_in_bounds_with_limit(
             if !allowed_unused.contains(&tid) || tid == don || !seen_unused.insert(orig) {
                 return Err(InklingCompilerError::VocabBounds {
                     reason: format!("invalid cloned role slot {} (tid={tid})", role.as_str()),
+                });
+            }
+            let expected_don = match role {
+                ExoRoleEnvelope::Child => TOK_MESSAGE_TOOL,
+                ExoRoleEnvelope::Parent => TOK_MESSAGE_USER,
+                _ => don,
+            };
+            if don != expected_don {
+                return Err(InklingCompilerError::VocabBounds {
+                    reason: format!(
+                        "role {} donor_token_id={} != expected {expected_don}",
+                        role.as_str(),
+                        don
+                    ),
                 });
             }
             cloned_ids.insert(tid);
@@ -562,8 +578,10 @@ fn to_sphere_polished_f32(
     Ok(out)
 }
 
-/// Compile a Modula-projected `fp64` embedding row (`||e_new||_2 == sqrt(d)`) and return
-/// `(e_new, post_norm_donor_cos)`.
+/// Compile a Modula-projected `fp64` embedding row (`||e_new||_2 == sqrt(d)`):
+/// blends and QR-orthogonalizes donor + tint in post-`embed_norm` space `z = w_embed_norm * (e / rms(e))`,
+/// inverts via `e_raw_i = z_i / w_embed_norm_i` (guarding `|w_embed_norm_i| < 1e-4`), and projects onto
+/// $S^{d-1}(\sqrt{d})$, returning `(e_new, post_norm_donor_cos)`.
 pub fn compile_channel_embed_row(
     embed_weight: &StateMatrix,
     donor_token_id: u32,
@@ -591,6 +609,21 @@ pub fn compile_channel_embed_row(
             ),
         });
     }
+    if let Some(nw) = embed_norm_weight {
+        if nw.len() != d {
+            return Err(InklingCompilerError::DimensionMismatch {
+                context: "compile_channel_embed_row::embed_norm_weight",
+                expected: d,
+                actual: nw.len(),
+            });
+        }
+        if nw.iter().any(|v| !v.is_finite()) {
+            return Err(InklingCompilerError::NonFinite {
+                context: "compile_channel_embed_row::embed_norm_weight",
+            });
+        }
+    }
+
     let e_donor = embed_weight.row(don_idx);
     let donor_norm = l2_norm(e_donor);
     let mut e_tint = vec![0.0_f64; d];
@@ -608,32 +641,60 @@ pub fn compile_channel_embed_row(
             reason: "near-zero donor or tint embedding vector".to_string(),
         });
     }
-    let blended: Vec<f64> = (0..d)
-        .map(|j| {
-            (1.0 - tint_alpha) * (e_donor[j] / donor_norm) + tint_alpha * (e_tint[j] / tint_norm)
-        })
-        .collect();
-    let b_norm = l2_norm(&blended);
-    if b_norm <= 1e-12 {
-        return Err(InklingCompilerError::DegenerateReadout {
-            context: "compile_channel_embed_row",
-            reason: "cancellation between donor and tint unit vectors".to_string(),
-        });
-    }
-    let target_embed_norm = (d as f64).sqrt();
-    let e_new: Vec<f64> = blended
-        .iter()
-        .map(|&b| target_embed_norm * (b / b_norm))
-        .collect();
+
+    // 1. Map donor and tint into post-`embed_norm` metric space `z = w_embed_norm * (e / rms(e))`:
+    let z_don = match embed_norm_weight {
+        Some(nw) => weighted_rms_norm(e_donor, nw, eps)?,
+        None => unweighted_rms_norm(e_donor, eps),
+    };
+    let z_tint = match embed_norm_weight {
+        Some(nw) => weighted_rms_norm(&e_tint, nw, eps)?,
+        None => unweighted_rms_norm(&e_tint, eps),
+    };
+    let q_don = normalize_unit_vec(&z_don).ok_or_else(|| InklingCompilerError::DegenerateReadout {
+        context: "compile_channel_embed_row",
+        reason: "near-zero post-embed_norm donor vector".to_string(),
+    })?;
+
+    // 2. 2-pass QR orthogonalization of `z_tint` against `q_don` and blend in post-`embed_norm` space:
+    let z_target = if tint_alpha > 0.0 {
+        let p1 = dot_f64(&z_tint, &q_don);
+        let mut r_tint: Vec<f64> = (0..d).map(|j| z_tint[j] - p1 * q_don[j]).collect();
+        let p2 = dot_f64(&r_tint, &q_don);
+        for j in 0..d {
+            r_tint[j] -= p2 * q_don[j];
+        }
+        if let Some(q_tint) = normalize_unit_vec(&r_tint) {
+            let blended_z: Vec<f64> = (0..d)
+                .map(|j| (1.0 - tint_alpha) * q_don[j] + tint_alpha * q_tint[j])
+                .collect();
+            normalize_unit_vec(&blended_z).ok_or_else(|| {
+                InklingCompilerError::DegenerateReadout {
+                    context: "compile_channel_embed_row",
+                    reason: "degenerate QR blend in post-embed_norm space".to_string(),
+                }
+            })?
+        } else {
+            q_don.clone()
+        }
+    } else {
+        q_don.clone()
+    };
+
+    // 3. Invert `e_raw_i = z_target_i / w_embed_norm_i` guarding `|w_embed_norm_i| < 1e-4` and project onto S^{d-1}(sqrt(d)):
+    let e_raw: Vec<f64> = match embed_norm_weight {
+        Some(nw) => (0..d)
+            .map(|i| if nw[i].abs() < 1e-4 { 0.0 } else { z_target[i] / nw[i] })
+            .collect(),
+        None => z_target,
+    };
+    let e_new = project_embed_to_modula_sphere(&e_raw)?;
+
     let y_new = match embed_norm_weight {
         Some(nw) => weighted_rms_norm(&e_new, nw, eps)?,
         None => unweighted_rms_norm(&e_new, eps),
     };
-    let y_don = match embed_norm_weight {
-        Some(nw) => weighted_rms_norm(e_donor, nw, eps)?,
-        None => unweighted_rms_norm(e_donor, eps),
-    };
-    let cos = dot_f64(&y_new, &y_don) / (l2_norm(&y_new) * l2_norm(&y_don)).max(1e-15);
+    let cos = dot_f64(&y_new, &z_don) / (l2_norm(&y_new) * l2_norm(&z_don)).max(1e-15);
     Ok((e_new, cos))
 }
 
@@ -987,36 +1048,19 @@ fn solve_calibrated_unembed_row(
     Ok(lift_from_basis(&basis, &theta))
 }
 
-/// Compile inbound `<|message_{child,peer,parent}|>` (`200042..200044`) vocabulary patches
-/// (`unembed_row = None` by default, or suppressed `<= role_bg_logit_ceiling`).
-#[allow(clippy::too_many_arguments)]
+/// Compile inbound `<|message_{child,parent}|>` (`200042` from donor `200003` `TOK_MESSAGE_TOOL`,
+/// `200044` from donor `200000` `TOK_MESSAGE_USER`) vocabulary patches with `unembed_row = None`.
 pub fn compile_role_envelope_vocab_patches(
     embed_weight: &StateMatrix,
     tint_ids_by_role: &BTreeMap<ExoRoleEnvelope, Vec<u32>>,
-    unembed_weight: Option<&StateMatrix>,
-    suppress_unembed: bool,
-    carrier_or_bg_states: Option<&StateMatrix>,
-    norm_weight: Option<&[f64]>,
+    unembed_limit: usize,
     embed_norm_weight: Option<&[f64]>,
     tint_alpha: f64,
-    role_bg_logit_ceiling: f64,
     eps: f64,
 ) -> Result<Vec<WireVocabChannelPatchJson>, InklingCompilerError> {
-    if suppress_unembed && unembed_weight.is_none() {
-        return Err(InklingCompilerError::InvalidSpec {
-            context: "compile_role_envelope_vocab_patches",
-            reason: "suppress_unembed=true requires unembed_weight".to_string(),
-        });
-    }
     let d = embed_weight.hidden_dim();
-    let limit = unembed_weight.map_or(INKLING_UNPADDED_VOCAB_SIZE, |u| {
-        u.nrows().min(INKLING_UNPADDED_VOCAB_SIZE)
-    }) as u32;
+    let limit = unembed_limit.min(INKLING_UNPADDED_VOCAB_SIZE) as u32;
     let bounds = verify_exo_isa_in_bounds_with_limit(limit)?;
-    let y_ref = match (suppress_unembed, carrier_or_bg_states) {
-        (true, Some(st)) => Some(normalize_final_states(st, norm_weight, eps)?),
-        _ => None,
-    };
 
     let mut out = Vec::with_capacity(bounds.cloned_roles.len());
     for role in bounds.cloned_roles {
@@ -1026,70 +1070,19 @@ pub fn compile_role_envelope_vocab_patches(
                 reason: format!("missing tint_ids_by_role for {}", role.as_str()),
             });
         };
+        let donor_id = match role {
+            ExoRoleEnvelope::Child => TOK_MESSAGE_TOOL,
+            ExoRoleEnvelope::Parent => TOK_MESSAGE_USER,
+            other => other.donor_token_id(),
+        };
         let (e_row, _) = compile_channel_embed_row(
             embed_weight,
-            role.donor_token_id(),
+            donor_id,
             tids,
             tint_alpha,
             embed_norm_weight,
             eps,
         )?;
-        let unembed_row = if suppress_unembed {
-            let uw = unembed_weight.expect("checked Some");
-            let u_vec = if let Some(yr) = &y_ref {
-                let mu = yr.mean_row();
-                let mu_hat =
-                    normalize_unit_vec(&mu).ok_or(InklingCompilerError::DegenerateReadout {
-                        context: "compile_role_envelope_vocab_patches",
-                        reason: "zero mean reference state".to_string(),
-                    })?;
-                let mut min_proj = f64::INFINITY;
-                for r in 0..yr.nrows() {
-                    min_proj = min_proj.min(dot_f64(yr.row(r), &mu_hat));
-                }
-                let init_scale = (role_bg_logit_ceiling - 1.0).abs() / min_proj.max(1e-3);
-                let mut u_v: Vec<f64> = mu_hat.iter().map(|&m| -init_scale * m).collect();
-                for _ in 0..32 {
-                    let mut worst_exc = 0.0_f64;
-                    let mut worst_r = 0usize;
-                    for r in 0..yr.nrows() {
-                        let exc = dot_f64(yr.row(r), &u_v) - (role_bg_logit_ceiling - 0.1);
-                        if exc > worst_exc {
-                            worst_exc = exc;
-                            worst_r = r;
-                        }
-                    }
-                    if worst_exc <= 0.0 {
-                        break;
-                    }
-                    let yv = yr.row(worst_r);
-                    let step = worst_exc / dot_f64(yv, yv).max(1e-8);
-                    for j in 0..d {
-                        u_v[j] -= step * yv[j];
-                    }
-                }
-                u_v
-            } else {
-                let u_don = uw.row(role.donor_token_id() as usize);
-                let u_hat =
-                    normalize_unit_vec(u_don).ok_or(InklingCompilerError::DegenerateReadout {
-                        context: "compile_role_envelope_vocab_patches",
-                        reason: "zero donor unembed row".to_string(),
-                    })?;
-                let don_mat = StateMatrix::try_new("role_u_don", 1, d, u_don.to_vec())?;
-                let y_don = normalize_final_states(&don_mat, norm_weight, eps)?;
-                let scale = (role_bg_logit_ceiling - 1.0).abs()
-                    / dot_f64(y_don.row(0), &u_hat).abs().max(1e-3);
-                u_hat.iter().map(|&u| -scale * u).collect()
-            };
-            Some(to_sphere_polished_f32(
-                &u_vec,
-                1.0,
-                "compile_role_envelope_vocab_patches::unembed_row",
-            )?)
-        } else {
-            None
-        };
         let embed_f32 = to_sphere_polished_f32(
             &e_row,
             (d as f64).sqrt(),
@@ -1099,9 +1092,9 @@ pub fn compile_role_envelope_vocab_patches(
             label: format!("role:{}", role.as_str()),
             token_id: role.token_id(),
             token_str: role.token_str().to_string(),
-            donor_token_id: role.donor_token_id(),
+            donor_token_id: donor_id,
             embed_row: embed_f32,
-            unembed_row,
+            unembed_row: None,
         });
     }
     Ok(out)
@@ -1113,12 +1106,11 @@ pub struct VocabIsaCompileOptions {
     pub tint_alpha: f64,
     pub target_logit_delta: f64,
     pub bg_logit_ceiling: f64,
+    pub logit_softcap: f64,
     pub conserve_donor_mass: bool,
     pub conserve_joint_mass: bool,
     pub patch_native_text_unembed: bool,
     pub use_semantic_prior: bool,
-    pub suppress_role_unembed: bool,
-    pub role_bg_logit_ceiling: f64,
     pub eps: f64,
 }
 
@@ -1128,12 +1120,11 @@ impl Default for VocabIsaCompileOptions {
             tint_alpha: 0.18,
             target_logit_delta: 5.5,
             bg_logit_ceiling: -6.0,
+            logit_softcap: INKLING_LOGIT_SOFTCAP,
             conserve_donor_mass: true,
             conserve_joint_mass: true,
             patch_native_text_unembed: true,
             use_semantic_prior: true,
-            suppress_role_unembed: false,
-            role_bg_logit_ceiling: -12.0,
             eps: INKLING_RMS_EPS,
         }
     }
@@ -1174,23 +1165,143 @@ pub fn compile_exo_isa_vocab_patches(
 
 fn project_orth_unit_against_axis(v: &[f64], axis_unit: &[f64]) -> Vec<f64> {
     let d = v.len();
-    let proj = dot_f64(v, axis_unit);
-    let perp: Vec<f64> = (0..d).map(|j| v[j] - proj * axis_unit[j]).collect();
+    let p1 = dot_f64(v, axis_unit);
+    let mut perp: Vec<f64> = (0..d).map(|j| v[j] - p1 * axis_unit[j]).collect();
+    let p2 = dot_f64(&perp, axis_unit);
+    for j in 0..d {
+        perp[j] -= p2 * axis_unit[j];
+    }
     if let Some(u) = normalize_unit_vec(&perp) {
         return u;
     }
     for basis_idx in 0..d {
         let mut cand = vec![0.0_f64; d];
         cand[basis_idx] = 1.0;
-        let cp = dot_f64(&cand, axis_unit);
+        let cp1 = dot_f64(&cand, axis_unit);
         for j in 0..d {
-            cand[j] -= cp * axis_unit[j];
+            cand[j] -= cp1 * axis_unit[j];
+        }
+        let cp2 = dot_f64(&cand, axis_unit);
+        for j in 0..d {
+            cand[j] -= cp2 * axis_unit[j];
         }
         if let Some(u) = normalize_unit_vec(&cand) {
             return u;
         }
     }
     vec![0.0_f64; d]
+}
+
+#[inline]
+fn softcap_logit(raw: f64, cap: f64) -> f64 {
+    if cap > 0.0 && cap.is_finite() {
+        cap * (raw / cap).tanh()
+    } else {
+        raw
+    }
+}
+
+/// Bisect shared polar angle `theta_0` in `[theta_min, theta_max]` under exact `30 * tanh((y @ u) / 30)`
+/// softcapping so `u_c = cos(theta_0) * y_neut_hat + sin(theta_0) * v_perp_c` has **identical** intrinsic
+/// carrier cosine across all `13` opcodes while conserving donor partition mass and background-state margins.
+#[allow(clippy::too_many_arguments)]
+fn bisect_shared_carrier_theta0(
+    y_neut_cal: &[f64],
+    y_neut_hat: &[f64],
+    y_neut_norm: f64,
+    donor_soft_lse: f64,
+    target_channels: &[ExoChannel],
+    v_perp_by_ch: &BTreeMap<ExoChannel, Vec<f64>>,
+    y_bg_and_ceils: Option<(&StateMatrix, &[f64])>,
+    logit_softcap: f64,
+) -> f64 {
+    let theta_min = 0.05_f64;
+    let theta_max = std::f64::consts::PI - 0.05_f64;
+    let target_single_soft = donor_soft_lse - (target_channels.len() as f64).ln();
+
+    // `g_part(theta)` is strictly monotonically decreasing on `[theta_min, theta_max]`:
+    let g_part = |theta: f64| -> f64 {
+        softcap_logit(y_neut_norm * theta.cos(), logit_softcap) - target_single_soft
+    };
+
+    let theta_part = if g_part(theta_min) <= 0.0 {
+        theta_min
+    } else if g_part(theta_max) >= 0.0 {
+        theta_max
+    } else {
+        let (mut lo, mut hi) = (theta_min, theta_max);
+        for _ in 0..64 {
+            let mid = 0.5 * (lo + hi);
+            if g_part(mid) > 0.0 {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        0.5 * (lo + hi)
+    };
+
+    let Some((y_bg, bg_soft_ceils)) = y_bg_and_ceils else {
+        return theta_part;
+    };
+    if y_bg.nrows() == 0 {
+        return theta_part;
+    }
+
+    let bg_c_dots: Vec<f64> = (0..y_bg.nrows())
+        .map(|r| dot_f64(y_bg.row(r), y_neut_hat))
+        .collect();
+    let bg_p_max: Vec<f64> = (0..y_bg.nrows())
+        .map(|r| {
+            let yr = y_bg.row(r);
+            target_channels
+                .iter()
+                .map(|ch| dot_f64(yr, &v_perp_by_ch[ch]))
+                .fold(f64::NEG_INFINITY, f64::max)
+        })
+        .collect();
+
+    let bg_violation = |theta: f64| -> f64 {
+        let (ct, st) = (theta.cos(), theta.sin());
+        let mut worst = f64::NEG_INFINITY;
+        for r in 0..y_bg.nrows() {
+            let z = ct * bg_c_dots[r] + st * bg_p_max[r];
+            worst = worst.max(softcap_logit(z, logit_softcap) - bg_soft_ceils[r]);
+        }
+        worst
+    };
+
+    if bg_violation(theta_part) <= 0.0 {
+        let _ = y_neut_cal;
+        return theta_part;
+    }
+
+    // Search outward from `theta_part` for the closest feasible `theta_0` satisfying `bg_violation(theta_0) <= 0.0`:
+    let half_pi = 0.5 * std::f64::consts::PI;
+    let mut best_feasible: Option<f64> = None;
+    for &(end_a, end_b) in &[
+        (theta_part, half_pi),
+        (theta_part, theta_max),
+        (theta_part, theta_min),
+    ] {
+        if (end_b - end_a).abs() < 1e-9 || bg_violation(end_b) > 0.0 {
+            continue;
+        }
+        // `end_a == theta_part` has `> 0.0`, `end_b` has `<= 0.0`: bisect toward `theta_part`!
+        let (mut bad_t, mut ok_t) = (end_a, end_b);
+        for _ in 0..64 {
+            let mid = 0.5 * (bad_t + ok_t);
+            if bg_violation(mid) > 0.0 {
+                bad_t = mid;
+            } else {
+                ok_t = mid;
+            }
+        }
+        if best_feasible.is_none_or(|prev| (ok_t - theta_part).abs() < (prev - theta_part).abs()) {
+            best_feasible = Some(ok_t);
+        }
+    }
+    best_feasible.unwrap_or(theta_part)
 }
 
 /// Multi-depth (`Turn 1 / 4 / 7+` depth-bucketed within-group covariance) Fisher ISA compiler
@@ -1217,12 +1328,24 @@ pub fn compile_exo_isa_vocab_patches_multidepth(
             actual: unembed_weight.hidden_dim(),
         });
     }
-    if options.target_logit_delta <= 0.0 || (h_pos_by_channel.is_some() && h_bg.is_none()) {
+    if !options.target_logit_delta.is_finite()
+        || options.target_logit_delta <= 0.0
+        || (h_pos_by_channel.is_some() && h_bg.is_none())
+    {
         return Err(InklingCompilerError::InvalidSpec {
             context: "compile_exo_isa_vocab_patches",
             reason:
                 "target_logit_delta must be > 0 and h_bg is required when h_pos_by_channel is Some"
                     .to_string(),
+        });
+    }
+    if !options.logit_softcap.is_finite() || options.logit_softcap <= 0.0 {
+        return Err(InklingCompilerError::InvalidSpec {
+            context: "compile_exo_isa_vocab_patches",
+            reason: format!(
+                "logit_softcap ({}) must be finite and > 0",
+                options.logit_softcap
+            ),
         });
     }
 
@@ -1326,8 +1449,16 @@ pub fn compile_exo_isa_vocab_patches_multidepth(
         let u_kept = build_non_cloned_unembed_faer(&u_sliced, &patched_ids);
 
         let bg_base_max = max_base_logits_against_kept(&y_bg_norm, u_kept.as_ref());
-        let min_bg_base = bg_base_max.into_iter().fold(f64::INFINITY, f64::min);
+        let min_bg_base = bg_base_max
+            .iter()
+            .copied()
+            .fold(f64::INFINITY, f64::min);
         let bg_ceil_eff = options.bg_logit_ceiling.min(min_bg_base - 2.0) - 1.5;
+        let bg_soft_ceil_cap = softcap_logit(options.bg_logit_ceiling, options.logit_softcap);
+        let bg_soft_ceils: Vec<f64> = bg_base_max
+            .iter()
+            .map(|&bm| (softcap_logit(bm, options.logit_softcap) - 1.5).min(bg_soft_ceil_cap))
+            .collect();
 
         let bg_subcone_mats: Vec<StateMatrix> = split_spherical_subcones(&y_bg_norm, 4, 0.85, 2)?
             .into_iter()
@@ -1431,12 +1562,37 @@ pub fn compile_exo_isa_vocab_patches_multidepth(
             unembed_rows.insert(ch, row_solved);
         }
 
-        // Compute `y_neut_cal` from `carrier_states` if supplied, or default to stacked `y_pos_map` cursors
-        // so all calibrated opcodes project onto $S^{d-1}(1.0)$ while conserving joint/donor partition mass:
+        // Compute `y_neut_cal` from `carrier_states` if supplied, or neutral Turn-1 / cursor mean
+        // so all calibrated opcodes share `u_c = cos(theta_0) * y_neut_hat + sin(theta_0) * v_perp_c`
+        // on $S^{d-1}(1.0)$ under exact `30 * tanh((y @ u) / 30)` softcapping:
         let y_neut_opt: Option<Vec<f64>> =
             if options.conserve_donor_mass || options.conserve_joint_mass {
                 if let Some(cs) = carrier_states {
                     Some(normalize_final_states(cs, norm_weight, options.eps)?.mean_row())
+                } else if let Some(md) = multidepth {
+                    let mut turn1_sum = vec![0.0_f64; d];
+                    let mut turn1_cnt = 0usize;
+                    for &ch in &target_channels {
+                        if let Some(buckets) = md.depth_buckets_by_channel.get(&ch) {
+                            let ym = &y_pos_map[&ch];
+                            for (r, &b) in buckets.iter().enumerate() {
+                                if b == IsaDepthBucket::Turn1 && r < ym.nrows() {
+                                    let row = ym.row(r);
+                                    for j in 0..d {
+                                        turn1_sum[j] += row[j];
+                                    }
+                                    turn1_cnt += 1;
+                                }
+                            }
+                        }
+                    }
+                    if turn1_cnt > 0 {
+                        let inv = 1.0 / (turn1_cnt as f64);
+                        Some(turn1_sum.into_iter().map(|v| v * inv).collect())
+                    } else {
+                        let y_refs: Vec<&StateMatrix> = y_pos_map.values().collect();
+                        Some(StateMatrix::vstack("all_cursor_carrier", &y_refs)?.mean_row())
+                    }
                 } else {
                     let y_refs: Vec<&StateMatrix> = y_pos_map.values().collect();
                     Some(StateMatrix::vstack("all_cursor_carrier", &y_refs)?.mean_row())
@@ -1455,8 +1611,7 @@ pub fn compile_exo_isa_vocab_patches_multidepth(
                     v_perp_by_ch.insert(ch, v_p);
                 }
 
-                // Multi-class margin polish on $S^{d-1}(1.0) \cap \hat{\mu}^\perp$ so unit-norm projection
-                // eliminates unequal unconstrained norms while keeping 100% 13-way margin:
+                // Multi-class margin + background suppression polish on $S^{d-1}(1.0) \cap \hat{y}_{\text{neut}}^\perp$:
                 if target_channels.len() >= 2 {
                     let sample_norm = l2_norm(y_pos_map[&target_channels[0]].row(0)).max(1.0);
                     let margin_target =
@@ -1487,54 +1642,107 @@ pub fn compile_exo_isa_vocab_patches_multidepth(
                                 }
                             }
                         }
-                        if worst_def <= 0.0 {
+
+                        let mut worst_bg_exc = 0.0_f64;
+                        let mut worst_bg_item: Option<(ExoChannel, Vec<f64>)> = None;
+                        for r in 0..y_bg_norm.nrows() {
+                            let yr = y_bg_norm.row(r);
+                            let c_proj = dot_f64(yr, &mu_hat);
+                            let yr_perp_sq = (dot_f64(yr, yr) - c_proj * c_proj).max(0.0);
+                            if yr_perp_sq <= 1e-8 {
+                                continue;
+                            }
+                            let bg_perp_ceil = -0.05 * yr_perp_sq.sqrt();
+                            for &ch in &target_channels {
+                                let exc = dot_f64(yr, &v_perp_by_ch[&ch]) - bg_perp_ceil;
+                                if exc > worst_bg_exc {
+                                    worst_bg_exc = exc;
+                                    worst_bg_item = Some((ch, yr.to_vec()));
+                                }
+                            }
+                        }
+
+                        if worst_def <= 0.0 && worst_bg_exc <= 0.0 {
                             break;
                         }
-                        if let Some((win_ch, riv_ch, yr)) = worst_pair {
-                            let y_perp = project_orth_unit_against_axis(&yr, &mu_hat);
-                            let lr = 0.12 / (1.0 + 0.03 * (step_idx as f64));
-                            if let Some(vw) = v_perp_by_ch.get_mut(&win_ch) {
-                                let nudged: Vec<f64> =
-                                    (0..d).map(|j| vw[j] + lr * y_perp[j]).collect();
-                                *vw = project_orth_unit_against_axis(&nudged, &mu_hat);
-                            }
-                            if riv_ch != win_ch {
-                                if let Some(vr) = v_perp_by_ch.get_mut(&riv_ch) {
+                        let lr = 0.12 / (1.0 + 0.03 * (step_idx as f64));
+                        if worst_def >= worst_bg_exc {
+                            if let Some((win_ch, riv_ch, yr)) = worst_pair {
+                                let y_perp = project_orth_unit_against_axis(&yr, &mu_hat);
+                                if let Some(vw) = v_perp_by_ch.get_mut(&win_ch) {
                                     let nudged: Vec<f64> =
-                                        (0..d).map(|j| vr[j] - 0.5 * lr * y_perp[j]).collect();
-                                    *vr = project_orth_unit_against_axis(&nudged, &mu_hat);
+                                        (0..d).map(|j| vw[j] + lr * y_perp[j]).collect();
+                                    *vw = project_orth_unit_against_axis(&nudged, &mu_hat);
                                 }
+                                if riv_ch != win_ch {
+                                    if let Some(vr) = v_perp_by_ch.get_mut(&riv_ch) {
+                                        let nudged: Vec<f64> =
+                                            (0..d).map(|j| vr[j] - 0.5 * lr * y_perp[j]).collect();
+                                        *vr = project_orth_unit_against_axis(&nudged, &mu_hat);
+                                    }
+                                }
+                            }
+                        } else if let Some((bad_ch, bg_r)) = worst_bg_item {
+                            let bg_perp = project_orth_unit_against_axis(&bg_r, &mu_hat);
+                            if let Some(vb) = v_perp_by_ch.get_mut(&bad_ch) {
+                                let nudged: Vec<f64> =
+                                    (0..d).map(|j| vb[j] - 0.6 * lr * bg_perp[j]).collect();
+                                *vb = project_orth_unit_against_axis(&nudged, &mu_hat);
                             }
                         }
                     }
                 }
 
                 if options.conserve_joint_mass {
-                    let don_logits: Vec<f64> = donor_groups
+                    let don_soft_logits: Vec<f64> = donor_groups
                         .keys()
-                        .map(|&d_id| dot_f64(&y_neut_cal, u_sliced.row(d_id as usize)))
+                        .map(|&d_id| {
+                            softcap_logit(
+                                dot_f64(&y_neut_cal, u_sliced.row(d_id as usize)),
+                                options.logit_softcap,
+                            )
+                        })
                         .collect();
-                    let z_joint_don = logsumexp_f64(&don_logits);
-                    let alpha = ((z_joint_don - (target_channels.len() as f64).ln()) / y_neut_norm)
-                        .clamp(-0.992, 0.992);
-                    let perp_scale = (1.0 - alpha * alpha).sqrt();
+                    let lse_donors_soft = logsumexp_f64(&don_soft_logits);
+                    let theta_0 = bisect_shared_carrier_theta0(
+                        &y_neut_cal,
+                        &mu_hat,
+                        y_neut_norm,
+                        lse_donors_soft,
+                        &target_channels,
+                        &v_perp_by_ch,
+                        Some((&y_bg_norm, &bg_soft_ceils)),
+                        options.logit_softcap,
+                    );
+                    let (cos_t0, sin_t0) = (theta_0.cos(), theta_0.sin());
                     for &ch in &target_channels {
                         let vp = &v_perp_by_ch[&ch];
                         let spherical: Vec<f64> = (0..d)
-                            .map(|j| perp_scale * vp[j] + alpha * mu_hat[j])
+                            .map(|j| cos_t0 * mu_hat[j] + sin_t0 * vp[j])
                             .collect();
                         unembed_rows.insert(ch, project_unembed_to_unit_sphere(&spherical)?);
                     }
                 } else {
                     for (&don_id, g_chs) in &donor_groups {
-                        let z_don = dot_f64(&y_neut_cal, u_sliced.row(don_id as usize));
-                        let alpha = ((z_don - (g_chs.len() as f64).ln()) / y_neut_norm)
-                            .clamp(-0.992, 0.992);
-                        let perp_scale = (1.0 - alpha * alpha).sqrt();
+                        let s_don = softcap_logit(
+                            dot_f64(&y_neut_cal, u_sliced.row(don_id as usize)),
+                            options.logit_softcap,
+                        );
+                        let theta_g = bisect_shared_carrier_theta0(
+                            &y_neut_cal,
+                            &mu_hat,
+                            y_neut_norm,
+                            s_don,
+                            g_chs,
+                            &v_perp_by_ch,
+                            Some((&y_bg_norm, &bg_soft_ceils)),
+                            options.logit_softcap,
+                        );
+                        let (cos_tg, sin_tg) = (theta_g.cos(), theta_g.sin());
                         for &ch in g_chs {
                             let vp = &v_perp_by_ch[&ch];
                             let spherical: Vec<f64> = (0..d)
-                                .map(|j| perp_scale * vp[j] + alpha * mu_hat[j])
+                                .map(|j| cos_tg * mu_hat[j] + sin_tg * vp[j])
                                 .collect();
                             unembed_rows.insert(ch, project_unembed_to_unit_sphere(&spherical)?);
                         }
@@ -1590,31 +1798,80 @@ pub fn compile_exo_isa_vocab_patches_multidepth(
             unembed_rows.insert(ch, project_unembed_to_unit_sphere(&mix)?);
         }
 
-        if options.conserve_donor_mass {
+        if options.conserve_joint_mass || options.conserve_donor_mass {
             let src_opt = carrier_states.or(h_bg);
-            for (&don_id, g_chs) in &donor_groups {
-                let u_don = u_sliced.row(don_id as usize);
-                let y_neut = if let Some(src) = src_opt {
-                    normalize_final_states(src, norm_weight, options.eps)?.mean_row()
-                } else {
-                    let dm = StateMatrix::try_new("cold_u_don", 1, d, u_don.to_vec())?;
-                    normalize_final_states(&dm, norm_weight, options.eps)?
-                        .row(0)
-                        .to_vec()
-                };
-                let yn_norm = l2_norm(&y_neut);
-                if yn_norm > 1e-8 && g_chs.len() > 1 {
-                    let mu_hat: Vec<f64> = y_neut.iter().map(|&v| v / yn_norm).collect();
-                    let z_don = dot_f64(&y_neut, u_don);
-                    let alpha =
-                        ((z_don - (g_chs.len() as f64).ln()) / yn_norm).clamp(-0.992, 0.992);
-                    let perp_scale = (1.0 - alpha * alpha).sqrt();
-                    for &ch in g_chs {
-                        let vp = project_orth_unit_against_axis(&unembed_rows[&ch], &mu_hat);
+            let y_neut = if let Some(src) = src_opt {
+                normalize_final_states(src, norm_weight, options.eps)?.mean_row()
+            } else {
+                let mut don_rows = Vec::with_capacity(donor_groups.len() * d);
+                for &don_id in donor_groups.keys() {
+                    don_rows.extend_from_slice(u_sliced.row(don_id as usize));
+                }
+                let dm = StateMatrix::try_new("cold_u_dons", donor_groups.len(), d, don_rows)?;
+                normalize_final_states(&dm, norm_weight, options.eps)?.mean_row()
+            };
+            let yn_norm = l2_norm(&y_neut);
+            if yn_norm > 1e-8 {
+                let mu_hat: Vec<f64> = y_neut.iter().map(|&v| v / yn_norm).collect();
+                let mut v_perp_by_ch: BTreeMap<ExoChannel, Vec<f64>> = BTreeMap::new();
+                for &ch in &target_channels {
+                    v_perp_by_ch.insert(ch, project_orth_unit_against_axis(&unembed_rows[&ch], &mu_hat));
+                }
+                if options.conserve_joint_mass {
+                    let don_soft: Vec<f64> = donor_groups
+                        .keys()
+                        .map(|&d_id| {
+                            softcap_logit(
+                                dot_f64(&y_neut, u_sliced.row(d_id as usize)),
+                                options.logit_softcap,
+                            )
+                        })
+                        .collect();
+                    let lse_don = logsumexp_f64(&don_soft);
+                    let theta_0 = bisect_shared_carrier_theta0(
+                        &y_neut,
+                        &mu_hat,
+                        yn_norm,
+                        lse_don,
+                        &target_channels,
+                        &v_perp_by_ch,
+                        None,
+                        options.logit_softcap,
+                    );
+                    let (cos_t0, sin_t0) = (theta_0.cos(), theta_0.sin());
+                    for &ch in &target_channels {
+                        let vp = &v_perp_by_ch[&ch];
                         let spherical: Vec<f64> = (0..d)
-                            .map(|j| perp_scale * vp[j] + alpha * mu_hat[j])
+                            .map(|j| cos_t0 * mu_hat[j] + sin_t0 * vp[j])
                             .collect();
                         unembed_rows.insert(ch, project_unembed_to_unit_sphere(&spherical)?);
+                    }
+                } else {
+                    for (&don_id, g_chs) in &donor_groups {
+                        if g_chs.len() > 1 {
+                            let s_don = softcap_logit(
+                                dot_f64(&y_neut, u_sliced.row(don_id as usize)),
+                                options.logit_softcap,
+                            );
+                            let theta_g = bisect_shared_carrier_theta0(
+                                &y_neut,
+                                &mu_hat,
+                                yn_norm,
+                                s_don,
+                                g_chs,
+                                &v_perp_by_ch,
+                                None,
+                                options.logit_softcap,
+                            );
+                            let (cos_tg, sin_tg) = (theta_g.cos(), theta_g.sin());
+                            for &ch in g_chs {
+                                let vp = &v_perp_by_ch[&ch];
+                                let spherical: Vec<f64> = (0..d)
+                                    .map(|j| cos_tg * mu_hat[j] + sin_tg * vp[j])
+                                    .collect();
+                                unembed_rows.insert(ch, project_unembed_to_unit_sphere(&spherical)?);
+                            }
+                        }
                     }
                 }
             }
@@ -1646,13 +1903,9 @@ pub fn compile_exo_isa_vocab_patches_multidepth(
     let role_patches = compile_role_envelope_vocab_patches(
         embed_weight,
         tint_ids_by_role,
-        Some(&u_sliced),
-        options.suppress_role_unembed,
-        h_bg.or(carrier_states),
-        norm_weight,
+        unpadded_v,
         embed_norm_weight,
         options.tint_alpha,
-        options.role_bg_logit_ceiling,
         options.eps,
     )?;
     patches.extend(role_patches);

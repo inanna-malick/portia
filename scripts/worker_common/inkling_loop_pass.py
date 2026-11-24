@@ -255,16 +255,17 @@ def patch_inkling_experts_sync_free(
     model_or_text_model: Any,
     *,
     mode: str = "auto",
-    bmm_max_tokens: int = 8,
+    bmm_max_tokens: int = 0,
 ) -> ExpertsSyncFreePatchHandle:
     """Patch all `Inkling2LoopExperts` modules on `model_or_text_model` to eliminate `.nonzero()` / `torch.where` syncs.
 
     Modes:
     - `"bmm"`: always dispatch `inkling_experts_bmm_forward` (`index_select + torch.bmm`).
     - `"grouped_mm"`: always dispatch `inkling_experts_grouped_mm_forward` (`argsort + histc + torch._grouped_mm`).
-    - `"auto"` (default): use `bmm` at small decode batches (`N <= bmm_max_tokens`) or when CUDA `< SM80` / `fp32`
-      would cause ATen's `_grouped_mm` fallback to copy `offs` to host; use `grouped_mm` (`0` HBM weight copies)
-      when `N > bmm_max_tokens` on `SM80+` `bf16`/`fp16` or CPU.
+    - `"auto"` (default, `bmm_max_tokens = 0`): dispatch zero-copy `grouped_mm` (`0` HBM weight copies) whenever
+      `torch._grouped_mm` is available with `16`-byte aligned weights on `SM >= 8.0` `bf16`/`fp16` CUDA or
+      `bf16`/`fp32` CPU (`N > bmm_max_tokens`), falling back to `bmm` only when `N <= bmm_max_tokens`, unaligned,
+      or `< SM80` / `fp32` CUDA.
     """
     if mode not in ("auto", "bmm", "grouped_mm"):
         raise ValueError(f"Unsupported sync-free expert mode {mode!r}; expected 'auto', 'bmm', or 'grouped_mm'")
@@ -879,6 +880,7 @@ def run_48_visit_pass(
     capture_router_in_observer: bool = False,
     build_hf_masks: bool | None = None,
     topology: RecurrentLoopTopology | None = None,
+    prefill_chunk_size: int = 2048,
 ) -> LoopPassOutput:
     """Execute one canonical `48`-visit `Inkling2Loop` forward pass (`< 1e-6` `fp32` parity with HF `forward`)."""
     if (input_ids is None) == (inputs_embeds is None):
@@ -902,6 +904,99 @@ def run_48_visit_pass(
         cache = prepare_sync_free_inkling_cache(text_config, device=dev)
     elif cache is not None and hasattr(cache, "layers"):
         upgrade_inkling_cache_inplace(cache, text_config, device=dev)
+
+    chunk_sz = int(prefill_chunk_size) if prefill_chunk_size is not None else 0
+    if (
+        cache is not None
+        and chunk_sz > 0
+        and seq_len > chunk_sz
+        and visit_observer is None
+        and layer_executor is None
+        and post_mlp_hook is None
+        and visit41_resid_post_hook is None
+        and not isinstance(attention_mask, dict)
+    ):
+        past_base = int(cache.get_seq_length()) if hasattr(cache, "get_seq_length") else 0
+        want_logits = (backbone.lm_head is not None) if return_logits is None else bool(return_logits)
+        tail_only = (
+            slice_final_to_keep
+            and not capture_coda_norm_input
+            and isinstance(logits_to_keep, int)
+            and logits_to_keep > 0
+        )
+        keep_from = max(0, seq_len - int(logits_to_keep)) if tail_only else 0
+
+        lhs_chunks: list[torch.Tensor] = []
+        coda_chunks: list[torch.Tensor] = []
+        for c_lo in range(0, seq_len, chunk_sz):
+            c_hi = min(seq_len, c_lo + chunk_sz)
+            c_pos = position_ids[:, c_lo:c_hi] if position_ids is not None else None
+            c_mask = (
+                attention_mask[:, : past_base + c_hi]
+                if isinstance(attention_mask, torch.Tensor)
+                else None
+            )
+            need_chunk_lhs = c_hi > keep_from
+            c_out = run_48_visit_pass(
+                backbone,
+                inputs_embeds=inputs_embeds[:, c_lo:c_hi, :],
+                position_ids=c_pos,
+                attention_mask=c_mask,
+                cache=cache,
+                use_cache=True,
+                logits_to_keep=0,
+                return_logits=False,
+                capture_coda_norm_input=capture_coda_norm_input,
+                slice_final_to_keep=False,
+                build_hf_masks=build_hf_masks,
+                topology=topo,
+                prefill_chunk_size=0,
+            )
+            if need_chunk_lhs:
+                lhs_chunks.append(c_out.last_hidden_state)
+            if capture_coda_norm_input and c_out.coda_block4_norm_input is not None:
+                coda_chunks.append(c_out.coda_block4_norm_input)
+
+        cat_lhs = torch.cat(lhs_chunks, dim=1)
+        if tail_only:
+            last_hidden_state = cat_lhs[:, -int(logits_to_keep) :, :]
+            sliced_for_logits = last_hidden_state
+            coda_out = None
+        else:
+            last_hidden_state = cat_lhs
+            coda_out = torch.cat(coda_chunks, dim=1) if capture_coda_norm_input else None
+            if isinstance(logits_to_keep, int):
+                sliced_for_logits = (
+                    last_hidden_state[:, -logits_to_keep:, :]
+                    if logits_to_keep > 0
+                    else last_hidden_state
+                )
+            else:
+                sliced_for_logits = last_hidden_state.index_select(
+                    1, logits_to_keep.to(last_hidden_state.device)
+                )
+
+        if want_logits:
+            t_proj = int(sliced_for_logits.shape[1])
+            if t_proj <= chunk_sz:
+                logits = backbone.project_logits(sliced_for_logits)
+            else:
+                logits = torch.cat(
+                    [
+                        backbone.project_logits(sliced_for_logits[:, p_lo : p_lo + chunk_sz, :])
+                        for p_lo in range(0, t_proj, chunk_sz)
+                    ],
+                    dim=1,
+                )
+        else:
+            logits = None
+
+        return LoopPassOutput(
+            last_hidden_state=last_hidden_state,
+            logits=logits,
+            cache=cache,
+            coda_block4_norm_input=coda_out,
+        )
 
     if position_ids is None:
         if cache is not None and hasattr(cache, "get_position_ids"):

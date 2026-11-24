@@ -163,10 +163,10 @@ def parse_tml_effort(raw: Any) -> float:
 
 
 def format_effort_scalar(effort: float) -> str:
-    """Format continuous thinking effort cleanly (`0.99`, `0.9`, `0.0`)."""
+    """Format continuous thinking effort cleanly (`0.99`, `0.9`, `0`), matching Rust `ExoEpisodeState::effort_system_body`."""
     milli = round(effort * 1000.0)
     if milli == 0:
-        return "0.0"
+        return "0"
     if milli % 100 == 0:
         return f"0.{milli // 100}"
     if milli % 10 == 0:
@@ -214,10 +214,22 @@ def encode_prompt_for_inkling(
 
     if "<|message_" in text:
         wire_text = text
-        if "<|message_system|>" not in wire_text:
+        if "Thinking effort level:" not in wire_text:
             eff_str = format_effort_scalar(effort)
             sys_hdr = f"<|message_system|><|content_text|>Thinking effort level: {eff_str}<|end_message|>"
-            wire_text = sys_hdr + wire_text
+            non_sys_tags = (
+                "<|message_user|>",
+                "<|message_parent|>",
+                "<|message_model|>",
+                "<|message_tool|>",
+                "<|message_child|>",
+            )
+            insert_positions = [wire_text.find(tag) for tag in non_sys_tags if tag in wire_text]
+            if insert_positions:
+                pos = min(insert_positions)
+                wire_text = wire_text[:pos] + sys_hdr + wire_text[pos:]
+            else:
+                wire_text = wire_text + sys_hdr
         return tokenize_tml_v0_wire_text(wire_text, codec)
 
     eff_str = format_effort_scalar(effort)
@@ -235,12 +247,26 @@ def _sample_next_token_seeded(
     temperature: float = 1.0,
     min_p: float = 0.02,
     unpadded_limit: int | None = None,
+    natural_vocab_limit: int = 199_998,
+    legal_special_token_ids: Sequence[int] = (TOK_END_MESSAGE,),
 ) -> int:
-    """Sample 1 token reproducibly on CPU from `logits_1d` (`T=1.0`, `min_p=0.02` default)."""
-    scores = logits_1d.detach().float().cpu()
+    """Sample 1 token reproducibly on CPU from `logits_1d` (`T=1.0`, `min_p=0.02` default),
+    masking reserved control tokens `>= 199_998` except `legal_special_token_ids`."""
+    scores = logits_1d.detach().float().cpu().clone()
     if unpadded_limit is not None and 0 < unpadded_limit < int(scores.shape[0]):
-        scores = scores[:unpadded_limit].clone()
-    if int(scores.shape[0]) > 200_054:
+        scores = scores[:unpadded_limit]
+    v_len = int(scores.shape[0])
+    limit = min(int(natural_vocab_limit), v_len)
+    if limit < v_len:
+        saved_specials: list[tuple[int, float]] = []
+        for raw_tid in legal_special_token_ids:
+            tid = int(raw_tid)
+            if 0 <= tid < v_len and tid != 200_054:
+                saved_specials.append((tid, float(scores[tid].item())))
+        scores[limit:] = float("-inf")
+        for tid, val in saved_specials:
+            scores[tid] = val
+    if v_len > 200_054:
         scores[200_054] = float("-inf")
     if temperature <= 1e-8:
         return int(torch.argmax(scores).item())
@@ -256,10 +282,12 @@ def _sample_next_token_seeded(
 
 
 class PhaseBankTracker:
-    """Stateful `tml_v0` cursor phase tracker mapping each fed token to its active sidecar bank:
-    - `<|content_thinking|>` .. `<|end_message|>` -> `ExoRole:*` / `OrientTrunk`
-    - `<|content_invoke_<op>|>` .. `<|end_message|>` -> `ExoPayload:<op>`
-    - `<|content_text|>` / plain text / prompt envelopes -> `Base`
+    """Stateful `tml_v0` cursor phase tracker matching `StepBatcher` identically:
+    - `<|content_thinking|>` .. thinking body -> `ExoRole:*` / `OrientTrunk`
+    - `<|end_message|>` (closing thinking), `<|message_model|>` (after `<|end_message|>`),
+      and `ModeLabel` (`200039..200057`) -> `OrientTrunk` (`handoff_bank`)
+    - Payload tokens `0..N-1` after `ModeLabel` -> `ExoPayload:<op>`
+    - `<|content_text|>` / plain text / prompt envelopes / closing `<|end_message|>` -> `Base`
     """
 
     def __init__(
@@ -283,29 +311,45 @@ class PhaseBankTracker:
             elif orient_ok:
                 chosen_think = ORIENT_TRUNK_BANK
             elif allow_exo_role_fallback:
-                for cand in getattr(sidecar_bank, "available_banks", ()):
-                    if str(cand).startswith("ExoRole:") and sidecar_bank.has_active_sidecar(cand):
-                        chosen_think = str(cand)
+                avail = [str(c) for c in getattr(sidecar_bank, "available_banks", ())]
+                preferred_roles = ("ExoRole:implementer", "ExoRole:coordinator")
+                for pref in preferred_roles:
+                    if pref in avail and sidecar_bank.has_active_sidecar(pref):
+                        chosen_think = str(sidecar_bank.resolve_bank_key(pref))
                         break
+                if chosen_think == BASE_BANK:
+                    for cand in avail:
+                        if cand.startswith("ExoRole:") and sidecar_bank.has_active_sidecar(cand):
+                            chosen_think = str(sidecar_bank.resolve_bank_key(cand))
+                            break
             self.thinking_bank = chosen_think
             self.handoff_bank = ORIENT_TRUNK_BANK if orient_ok else chosen_think
 
     def step_token(self, token_id: int) -> str:
         tid = int(token_id)
         sb = self.sidecar_bank
-        if sb is None or not getattr(sb, "is_mounted", False):
-            return "Base"
+        mounted = sb is not None and bool(getattr(sb, "is_mounted", False))
 
         if tid == TOK_CONTENT_THINKING:
             self.phase = "thinking"
             self.tool_op = None
-            return self.thinking_bank
+            return self.thinking_bank if mounted else "Base"
 
         if tid == TOK_END_MESSAGE:
             was_thinking = self.phase == "thinking"
-            self.phase = "other"
+            self.phase = "after_thinking_end" if was_thinking else "after_end_message"
             self.tool_op = None
+            if not mounted:
+                return "Base"
             return self.handoff_bank if was_thinking else "Base"
+
+        if tid == TOK_MESSAGE_MODEL:
+            after_end = self.phase in ("after_thinking_end", "after_end_message")
+            self.phase = "model_open"
+            self.tool_op = None
+            if not mounted:
+                return "Base"
+            return self.handoff_bank if after_end else "Base"
 
         if tid in (
             TOK_MESSAGE_USER,
@@ -313,7 +357,6 @@ class PhaseBankTracker:
             TOK_MESSAGE_TOOL,
             TOK_MESSAGE_PARENT,
             TOK_MESSAGE_CHILD,
-            TOK_MESSAGE_MODEL,
         ):
             self.phase = "other"
             self.tool_op = None
@@ -328,13 +371,15 @@ class PhaseBankTracker:
             op_name = _ID_TO_EXO_OP[tid]
             self.phase = "tool"
             self.tool_op = op_name
-            return str(sb.resolve_bank_key(f"ExoPayload:{op_name}"))
+            return self.handoff_bank if mounted else "Base"
 
         if tid == TOK_INVOKE_TOOL_JSON:
             self.phase = "tool"
             self.tool_op = "json"
-            return str(sb.resolve_bank_key("ExoPayload:json"))
+            return self.handoff_bank if mounted else "Base"
 
+        if not mounted:
+            return "Base"
         if self.phase == "thinking":
             return self.thinking_bank
         if self.phase == "tool" and self.tool_op is not None:
@@ -409,10 +454,12 @@ def _forward_48_visits_with_sidecar(
     cache: Any = None,
     use_cache: bool = True,
     logits_to_keep: int = 0,
+    slice_final_to_keep: bool = False,
     sidecar_bank: Any = None,
     active_bank: str = BASE_BANK,
     per_token_banks: Sequence[str] | None = None,
     topology: RecurrentLoopTopology = INKLING_2_MINI_3PASS,
+    prefill_chunk_size: int = 2048,
 ) -> torch.Tensor:
     """Execute one `0`-hook `48`-visit forward step (`[1, S] -> [1, T_out, V_raw]` softcapped logits)
     via `worker_common.inkling_loop_pass.run_48_visit_pass`, applying `sidecar_bank` post-`post_mlp_convolution`."""
@@ -425,6 +472,54 @@ def _forward_48_visits_with_sidecar(
     any_active = sidecar_bank is not None and any(
         sidecar_bank.has_active_sidecar(b) for b, _, _ in bank_spans
     )
+
+    chunk_sz = int(prefill_chunk_size) if prefill_chunk_size is not None else 0
+    if any_active and (use_cache or cache is not None) and chunk_sz > 0 and s_len > chunk_sz:
+        backbone = unwrap_inkling_text_backbone(model)
+        if cache is None:
+            cache = create_inkling_loop_cache(backbone.text_config, device=input_ids.device)
+        keep_from = max(0, s_len - logits_to_keep) if logits_to_keep > 0 else 0
+        lhs_tail: list[torch.Tensor] = []
+        for c_lo in range(0, s_len, chunk_sz):
+            c_hi = min(s_len, c_lo + chunk_sz)
+            c_banks = (
+                per_token_banks[c_lo:c_hi]
+                if per_token_banks is not None
+                else [active_bank] * (c_hi - c_lo)
+            )
+            c_spans = _coalesce_bank_spans(c_banks)
+            c_active = any(sidecar_bank.has_active_sidecar(b) for b, _, _ in c_spans)
+            c_hook = (
+                (lambda v_step, _l_idx, pm, zp, sp=c_spans: _apply_sidecar_spans(sidecar_bank, v_step, pm, zp, sp))
+                if c_active
+                else None
+            )
+            c_out = run_48_visit_pass(
+                backbone,
+                input_ids[:, c_lo:c_hi],
+                cache=cache,
+                use_cache=True,
+                logits_to_keep=0,
+                return_logits=False,
+                post_mlp_hook=c_hook,
+                topology=topology,
+                prefill_chunk_size=0,
+            )
+            if c_hi > keep_from:
+                lhs_tail.append(c_out.last_hidden_state)
+        cat_lhs = torch.cat(lhs_tail, dim=1)
+        sliced = cat_lhs[:, -logits_to_keep:, :] if logits_to_keep > 0 else cat_lhs
+        t_proj = int(sliced.shape[1])
+        if t_proj <= chunk_sz:
+            return backbone.project_logits(sliced)
+        return torch.cat(
+            [
+                backbone.project_logits(sliced[:, p_lo : p_lo + chunk_sz, :])
+                for p_lo in range(0, t_proj, chunk_sz)
+            ],
+            dim=1,
+        )
+
     post_hook = (
         (lambda v_step, _l_idx, pm, zp: _apply_sidecar_spans(sidecar_bank, v_step, pm, zp, bank_spans))
         if any_active
@@ -436,9 +531,11 @@ def _forward_48_visits_with_sidecar(
         cache=cache,
         use_cache=use_cache,
         logits_to_keep=logits_to_keep,
+        slice_final_to_keep=slice_final_to_keep,
         return_logits=True,
         post_mlp_hook=post_hook,
         topology=topology,
+        prefill_chunk_size=prefill_chunk_size,
     )
     assert out.logits is not None
     return out.logits
@@ -532,13 +629,28 @@ def run_zero_hook_rollout(
         if has_tml_tokens:
             eos_set.add(TOK_MODEL_END_SAMPLING)
 
+        model_open_specials = (
+            TOK_CONTENT_TEXT,
+            TOK_INVOKE_TOOL_JSON,
+            *_ID_TO_EXO_OP.keys(),
+            TOK_END_MESSAGE,
+        )
         for _ in range(budget_rem):
+            if tracker.phase == "after_thinking_end":
+                legal_specials: Sequence[int] = (TOK_MESSAGE_MODEL, TOK_END_MESSAGE)
+            elif tracker.phase == "model_open":
+                legal_specials = model_open_specials
+            elif tracker.phase == "after_end_message":
+                legal_specials = (TOK_MODEL_END_SAMPLING, TOK_MESSAGE_MODEL, TOK_END_MESSAGE)
+            else:
+                legal_specials = (TOK_END_MESSAGE,)
             nxt = _sample_next_token_seeded(
                 last_logits,
                 gen,
                 temperature=temperature,
                 min_p=min_p,
                 unpadded_limit=unpadded_vocab,
+                legal_special_token_ids=legal_specials,
             )
             generated.append(nxt)
             if nxt in eos_set:
@@ -700,9 +812,21 @@ def resolve_five_hinge_anchors(
         if cot_mid is not None
         else min(seq_len - 1, search_start + max(0, span_len // 4))
     )
+    handoff_cursor: int | None = None
+    if think_close is not None:
+        if think_close + 1 < seq_len and int(token_ids[think_close + 1]) == TOK_MESSAGE_MODEL:
+            handoff_cursor = think_close + 1
+        else:
+            handoff_cursor = think_close
+    else:
+        for idx in range(max(search_start, (think_open + 1) if think_open is not None else search_start), seq_len):
+            if int(token_ids[idx]) == TOK_MESSAGE_MODEL:
+                handoff_cursor = idx
+                break
+
     idx_end = (
-        think_close
-        if think_close is not None
+        handoff_cursor
+        if handoff_cursor is not None
         else min(seq_len - 1, search_start + max(0, span_len // 2))
     )
     idx_code = (

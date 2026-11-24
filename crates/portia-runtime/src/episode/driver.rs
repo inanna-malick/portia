@@ -140,6 +140,8 @@ fn reconstruct_span_reply_from_wire(
     let mut saw_hud = false;
     let mut has_thinking_spans = false;
     let mut observed_channel: Option<ExoChannel> = None;
+    let mut observed_plan_channel: Option<ExoChannel> = None;
+    let mut payload_plain_tokens = 0usize;
     let mut raw_payload = String::new();
     let mut captured_sites = BTreeMap::new();
     let mut seq_len_after = 0usize;
@@ -175,6 +177,11 @@ fn reconstruct_span_reply_from_wire(
             RelayPhase::PostModePrefill | RelayPhase::PlanBody => {
                 has_thinking_spans = true;
                 saw_plan = true;
+                if let portia_core::CartridgeBank::ExoPlan(pre_ch) = ws.resolved_bank {
+                    observed_plan_channel = Some(pre_ch);
+                } else if let Some(portia_core::CartridgeBank::ExoPlan(pre_ch)) = ws.producer_bank {
+                    observed_plan_channel = Some(pre_ch);
+                }
                 let body_str = if ws.token_ids.last() == Some(&TOK_END_MESSAGE) {
                     ws.text.strip_suffix("<|end_message|>").unwrap_or(&ws.text)
                 } else {
@@ -204,9 +211,11 @@ fn reconstruct_span_reply_from_wire(
             }
             RelayPhase::PayloadBody => {
                 if ws.token_ids.last() == Some(&TOK_END_MESSAGE) {
+                    payload_plain_tokens += ws.token_ids.len() - 1;
                     let body_str = ws.text.strip_suffix("<|end_message|>").unwrap_or(&ws.text);
                     raw_payload.push_str(body_str);
                 } else {
+                    payload_plain_tokens += ws.token_ids.len();
                     raw_payload.push_str(&ws.text);
                 }
             }
@@ -228,20 +237,40 @@ fn reconstruct_span_reply_from_wire(
             "recorded AssistantRelaySpan block missing ModeLabel ExoChannel opcode",
         )
     })?;
-    if !req.branches.iter().any(|b| b.channel == channel) {
-        return Err(RuntimeError::invalid_transition(format!(
-            "recorded ExoChannel {channel:?} did not match any branch in ExoIsaTurnRequestSpec"
-        )));
-    }
+    let branch = req
+        .branches
+        .iter()
+        .find(|b| b.channel == channel)
+        .ok_or_else(|| {
+            RuntimeError::invalid_transition(format!(
+                "recorded ExoChannel {channel:?} did not match any branch in ExoIsaTurnRequestSpec"
+            ))
+        })?;
 
+    let pre_plan_channel = observed_plan_channel.filter(|&pre_ch| pre_ch != channel);
+    let effective_payload = if saw_hud && !hud_buf.is_empty() && raw_payload.starts_with(&hud_buf) {
+        &raw_payload[hud_buf.len()..]
+    } else {
+        raw_payload.as_str()
+    };
+    let payload_malformed_or_empty = if channel.uses_json_payload() {
+        portia_core::exo::decode_strict_json_object(effective_payload).is_err()
+    } else {
+        effective_payload.trim().is_empty()
+    };
+    let payload_truncated = payload_malformed_or_empty
+        && branch.max_payload_tokens > 0
+        && payload_plain_tokens >= branch.max_payload_tokens;
     let thinking_truncated = req.strip_completed_thinking_from_kv && has_thinking_spans;
     Ok(ExoIsaTurnOutput {
         channel,
+        pre_plan_channel,
         orient_thinking_md,
         plan_section_md: saw_plan.then_some(plan_buf),
         raw_payload,
         injected_hud: saw_hud.then_some(hud_buf),
         thinking_truncated,
+        payload_truncated,
         spans,
         seq_len_after,
         captured_sites,

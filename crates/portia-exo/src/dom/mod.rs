@@ -19,12 +19,12 @@ pub use markdown_ast::{
     PyBracketSelector, ThinkingLensOp,
 };
 pub use snapshot_cursor::{
-    compute_collar4_splice_plan, compute_snapshot_replay_plan, Collar4SplicePlan,
-    SnapshotReplayPlan,
+    compute_collar4_splice_plan, compute_snapshot_replay_plan, pen_spans_to_replay_spans,
+    Collar4SplicePlan, SnapshotReplayPlan,
 };
 
 use crate::types::{ExoToolCall, ExoToolOutcome, TurnId, WorkspaceRelPath};
-use portia_core::exo::{FramedWireTokens, SnapshotId};
+use portia_core::exo::{FramedWireTokens, ReplaySuffixSpan, SnapshotId};
 use portia_core::hylo::RoseTree;
 use portia_core::{CartridgeBank, PenOwner};
 use serde::{Deserialize, Serialize};
@@ -47,6 +47,8 @@ pub struct TurnRecordNode {
     pub action_tokens: FramedWireTokens,
     pub action_bank: CartridgeBank,
     pub action_pen: PenOwner,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub action_spans: Vec<ReplaySuffixSpan>,
     pub outcome: ExoToolOutcome,
     pub obs_wire_text: String,
     pub obs_tokens: FramedWireTokens,

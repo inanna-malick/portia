@@ -10,14 +10,17 @@ pub mod verifier;
 
 pub use error::{GymError, GymFinalizerError, GymManifestError, GymVerifierError};
 pub use finalizer::{
-    archive_local_jj_replay, restore_jj_replay_archive, FinalizedPatchReceipt, GymEpisodeFinalizer,
-    JJ_REPLAY_ARCHIVE_FILENAME,
+    archive_local_jj_replay, configure_container_jj_repo_limits, configure_local_jj_repo_limits,
+    reset_container_workspace_to_base_rev, reset_local_git_workspace_to_base_rev,
+    restore_jj_replay_archive, sanitize_unified_git_patch, FinalizedPatchReceipt,
+    GymEpisodeFinalizer, JJ_REPLAY_ARCHIVE_FILENAME, MAX_PATCH_FILE_BYTES,
+    PREINIT_GIT_EXCLUDE_PATTERNS,
 };
 pub use forensics::{build_gym_forensic_packet, GymEpisodeForensicPacket};
 pub use manifest::{
     compute_dev_split_sha256, compute_tests_dir_sha16, import_deepswe_manifest,
-    load_gym_manifest_json, DeepSweTaskManifest, DeepSweTaskSpec, GymSuiteFilter,
-    CANARY_5_TASK_IDS, DEEPSWE_MANIFEST_SCHEMA_VERSION, FROZEN_DEEPSWE_DEV30_SHA256,
+    load_gym_manifest_json, resolve_deepswe_task_tests_dir, DeepSweTaskManifest, DeepSweTaskSpec,
+    GymSuiteFilter, CANARY_5_TASK_IDS, DEEPSWE_MANIFEST_SCHEMA_VERSION, FROZEN_DEEPSWE_DEV30_SHA256,
 };
 pub use partition::{
     canonical_deepswe_113_vault, classify_repo_ecosystem, extract_repo_slug,
@@ -37,7 +40,9 @@ pub use trace_deck::{
 };
 pub use verifier::{
     ensure_cached_verifier_image, extract_ctrf_failed_tests, parse_verifier_reward_strict,
-    run_separate_verifier_container, CtrfFailedTest, GymVerifierReceipt, GymVerifierVerdict,
+    preflight_gym_containers, resolve_effective_deepswe_tasks_dir, run_separate_verifier_container,
+    run_separate_verifier_container_with_tasks_dir, CtrfFailedTest, GymVerifierReceipt,
+    GymVerifierVerdict,
 };
 
 use crate::lab_cli::gym_cli::{
@@ -86,6 +91,10 @@ const ELF_PT_INTERP: u32 = 3;
 
 static GYM_CONTAINER_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// Default `max_total_turns` budget shared across `root` and forked `SpecTester` / `Implementer` /
+/// `Reviewer` actors (`ADR-04`).
+pub const DEFAULT_GYM_MAX_TURNS: usize = 200;
+
 const fn default_gym_seed() -> u64 {
     DEFAULT_VAULT_SPLIT_SEED
 }
@@ -96,14 +105,20 @@ pub struct GymRunConfig {
     pub manifest_json: Option<PathBuf>,
     pub import_from_deepswe: Option<PathBuf>,
     pub deepswe_split_json: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deepswe_tasks_dir: Option<PathBuf>,
     pub suite: GymSuiteFilter,
     pub model: String,
     pub cartridge: Option<PathBuf>,
     pub worker_cmd: Option<String>,
     #[serde(default)]
     pub worker_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokenizer_json: Option<PathBuf>,
     pub effort: TmlReasoningEffort,
     pub max_turns: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_timeout_secs_override: Option<u64>,
     pub jobs: usize,
     pub out_json: Option<PathBuf>,
     pub failures_jsonl: Option<PathBuf>,
@@ -133,13 +148,16 @@ impl Default for GymRunConfig {
             manifest_json: None,
             import_from_deepswe: None,
             deepswe_split_json: None,
+            deepswe_tasks_dir: None,
             suite: GymSuiteFilter::Canary5,
             model: "thinkingmachines/Inkling-2-Mini".to_string(),
             cartridge: None,
             worker_cmd: None,
             worker_url: None,
+            tokenizer_json: None,
             effort: TmlReasoningEffort::XHigh099,
-            max_turns: 40,
+            max_turns: DEFAULT_GYM_MAX_TURNS,
+            agent_timeout_secs_override: None,
             jobs: 1,
             out_json: None,
             failures_jsonl: None,
@@ -453,25 +471,90 @@ pub fn resolve_and_verify_exo_static_bins_dir() -> Result<PathBuf, GymError> {
     })
 }
 
+/// Resolve `tokenizer.json` from an explicit `--tokenizer-json` file/directory override (when
+/// provided) or from `model`'s local path / HuggingFace Hub cache, loading both [`HfPlainBpeEncoder`]
+/// and [`TokenizerHarness`] fail-closed with [`GymError::TokenizerResolution`].
+pub fn resolve_plain_bpe_encoder(
+    model: &str,
+    explicit_tokenizer_json: Option<&Path>,
+) -> Result<(Arc<dyn PlainBpeEncoder>, TokenizerHarness, PathBuf), GymError> {
+    let tok_path = if let Some(explicit) = explicit_tokenizer_json.filter(|p| !p.as_os_str().is_empty()) {
+        let candidate = if explicit.is_dir() {
+            explicit.join("tokenizer.json")
+        } else {
+            explicit.to_path_buf()
+        };
+        if !candidate.is_file() {
+            return Err(GymError::TokenizerResolution {
+                model: model.to_string(),
+                detail: format!(
+                    "explicit `--tokenizer-json` path {} does not exist or is not a regular file",
+                    candidate.display()
+                ),
+            });
+        }
+        candidate
+    } else {
+        resolve_tokenizer_json_for_model(model)
+            .or_else(|| find_latest_hf_snapshot(model).map(|dir| dir.join("tokenizer.json")))
+            .filter(|p| p.is_file())
+            .ok_or_else(|| GymError::TokenizerResolution {
+                model: model.to_string(),
+                detail: "no tokenizer.json found in local path or HuggingFace Hub cache (pass `--tokenizer-json <PATH>`)"
+                    .to_string(),
+            })?
+    };
+
+    let encoder =
+        HfPlainBpeEncoder::from_file(&tok_path).map_err(|err| GymError::TokenizerResolution {
+            model: model.to_string(),
+            detail: format!("{}: {err}", tok_path.display()),
+        })?;
+    let harness = TokenizerHarness::from_hf_tokenizer_json(&tok_path).map_err(|err| {
+        GymError::TokenizerResolution {
+            model: model.to_string(),
+            detail: format!(
+                "TokenizerHarness::from_hf_tokenizer_json({}) failed: {err}",
+                tok_path.display()
+            ),
+        }
+    })?;
+    Ok((Arc::new(encoder), harness, tok_path))
+}
+
 /// Resolve `tokenizer.json` for `model` from a local file/checkpoint directory or HuggingFace Hub
 /// cache and load [`HfPlainBpeEncoder`], failing closed with [`GymError::TokenizerResolution`] if
 /// `tokenizer.json` cannot be found or parsed.
 pub fn resolve_plain_bpe_encoder_for_model(
     model: &str,
 ) -> Result<(Arc<dyn PlainBpeEncoder>, PathBuf), GymError> {
-    let tok_path = resolve_tokenizer_json_for_model(model)
-        .or_else(|| find_latest_hf_snapshot(model).map(|dir| dir.join("tokenizer.json")))
-        .filter(|p| p.is_file())
-        .ok_or_else(|| GymError::TokenizerResolution {
-            model: model.to_string(),
-            detail: "no tokenizer.json found in local path or HuggingFace Hub cache".to_string(),
-        })?;
-    let encoder =
-        HfPlainBpeEncoder::from_file(&tok_path).map_err(|err| GymError::TokenizerResolution {
-            model: model.to_string(),
-            detail: err.to_string(),
-        })?;
-    Ok((Arc::new(encoder), tok_path))
+    let (encoder, _harness, tok_path) = resolve_plain_bpe_encoder(model, None)?;
+    Ok((encoder, tok_path))
+}
+
+/// Check whether `last_turn`'s actor `kv_slot` remains live on the worker at episode termination
+/// (`ActorScheduler` drops non-root child `kv_slot`s immediately upon `Respond` or `Escalate`).
+#[must_use]
+pub fn is_turn_kv_slot_live_for_mining(last_turn: &ActorTurnStreamRecord) -> bool {
+    last_turn.actor_id == ActorId::root()
+        || !matches!(
+            last_turn.channel,
+            portia_core::exo::ExoChannel::Respond | portia_core::exo::ExoChannel::Escalate
+        )
+}
+
+fn is_evicted_subagent_slot_error(actor_id: &ActorId, err: &GymError) -> bool {
+    if actor_id == &ActorId::root() {
+        return false;
+    }
+    let GymError::Runtime(rt_err) = err else {
+        return false;
+    };
+    let msg = rt_err.to_string().to_ascii_lowercase();
+    msg.contains("keyerror")
+        || msg.contains("unknown snapshot")
+        || msg.contains("snapshot") && msg.contains("not found")
+        || msg.contains("kv_slot") && msg.contains("not found")
 }
 
 #[allow(dead_code)]
@@ -989,7 +1072,12 @@ pub async fn run_single_gym_task_with_worker<W: WorkerTransport + ?Sized>(
             .is_some_and(is_http_worker_url);
     let is_remote_stdio = !is_http && is_remote_worker_target(cfg.worker_cmd.as_deref(), None);
 
-    let timeout_dur = Duration::from_secs(task.agent_timeout_secs.max(1));
+    let eff_timeout_secs = cfg
+        .agent_timeout_secs_override
+        .filter(|&s| s > 0)
+        .unwrap_or(task.agent_timeout_secs)
+        .max(1);
+    let timeout_dur = Duration::from_secs(eff_timeout_secs);
     let episode_deadline = Instant::now() + timeout_dur;
     let episode_cancel_token = CancellationToken::new();
     worker.set_cancellation_token(episode_cancel_token.clone());
@@ -1000,6 +1088,7 @@ pub async fn run_single_gym_task_with_worker<W: WorkerTransport + ?Sized>(
         tokio::time::sleep(timeout_dur).await;
         cancel_for_timer.cancel();
     });
+    let timer_abort = timer_join.abort_handle();
 
     let recorded_turns_for_cleanup: Arc<Mutex<Vec<ActorTurnStreamRecord>>> =
         Arc::new(Mutex::new(Vec::new()));
@@ -1029,16 +1118,26 @@ pub async fn run_single_gym_task_with_worker<W: WorkerTransport + ?Sized>(
         cleanup_episode_kv_slots(w, prefix_for_guard.as_deref(), &turns_snapshot);
     });
 
-    let episode_body_res: Result<(FinalizedPatchReceipt, SchedulerRunReceipt, Option<SiblingMiningReceipt>, Option<PathBuf>), GymError> = async {
+    struct EpisodeBodyOutcome {
+        patch_receipt: FinalizedPatchReceipt,
+        receipt: SchedulerRunReceipt,
+        sibling_mining: Option<SiblingMiningReceipt>,
+        visit48_sidecar_path: Option<PathBuf>,
+        pre_computed_verifier: Option<GymVerifierReceipt>,
+    }
+
+    let episode_body_res: Result<EpisodeBodyOutcome, GymError> = async {
+        let _resolved_base =
+            finalizer::reset_container_workspace_to_base_rev(&container_id, &task.workdir, &initial_base_rev)
+                .await?;
         let guest_bin = Path::new("/opt/exo/bin/portia-exo-guest");
         let guest_client =
             ContainerGuestClient::connect_docker_exec(&container_id, &task.workdir, guest_bin)
                 .await?;
         let sandbox = JjSandbox::init_or_attach(guest_client, WorkspaceLease::default()).await?;
-        if initial_base_rev.is_empty() {
-            if let Some(ref mut fin) = finalizer {
-                fin.set_base_git_rev(sandbox.base_git_rev());
-            }
+        finalizer::configure_container_jj_repo_limits(&container_id, &task.workdir).await?;
+        if let Some(ref mut fin) = finalizer {
+            fin.set_base_git_rev(sandbox.base_git_rev());
         }
 
         let (mut sb, receipt) = run_actor_scheduler_gym_episode_with_options(
@@ -1057,59 +1156,12 @@ pub async fn run_single_gym_task_with_worker<W: WorkerTransport + ?Sized>(
         )
         .await?;
 
+        timer_abort.abort();
+        worker_lease.set_episode_deadline(None);
+        worker_lease.set_cancellation_token(CancellationToken::new());
+
         if let Ok(mut guard) = recorded_turns_for_cleanup.lock() {
             *guard = receipt.turn_records.clone();
-        }
-
-        let mut sibling_mining: Option<SiblingMiningReceipt> = None;
-        if cfg.mine_siblings_k > 0 {
-            if let (Some(last_turn), Some(pre_state)) = (
-                receipt.turn_records.last(),
-                receipt.last_turn_pre_state.as_ref(),
-            ) {
-                if !last_turn.outcome_ok
-                    || last_turn.posture_after != WorktreePosture::VerifiedDiff
-                {
-                    let _ = sb.select_actor(&last_turn.actor_id);
-                    let slot_cfg = ActorSchedulerConfig {
-                        kv_slot_prefix: kv_slot_prefix.clone(),
-                        ..ActorSchedulerConfig::default()
-                    };
-                    let slot = slot_cfg.resolve_actor_kv_slot(&ActorNodeId(last_turn.actor_id.clone()));
-                    worker_lease.select_kv_slot(slot.as_str());
-                    let pre_snap_id = SnapshotId::new(format!("{slot}_pre_t{}", last_turn.turn_id.0));
-                    let prefix_unchanged_tokens =
-                        flatten_token_tape(&pre_state.context_tree).total_tokens;
-                    let pre_epistemic = pre_state.epistemic.clone();
-                    let vault_opt = (!is_remote_stdio).then_some(artifacts_root);
-                    let mined = mine_visit41_siblings_at_turn_with_vault(
-                        &mut sb,
-                        &mut **worker_lease,
-                        pre_state,
-                        last_turn.turn_id,
-                        &last_turn.pre_turn_jj_op_id,
-                        &pre_snap_id,
-                        prefix_unchanged_tokens,
-                        &receipt.last_turn_tokens,
-                        cfg.mine_siblings_k,
-                        cfg.seed,
-                        &Visit41WhiteningSpec::default(),
-                        tokenizer_harness,
-                        vault_opt,
-                        move |_idx, _ch, call_opt, _payload, outcome_opt, _ws_root| {
-                            let verified = is_verified_nonempty_diff_sibling_outcome(
-                                &pre_epistemic,
-                                call_opt.as_ref(),
-                                outcome_opt.as_ref(),
-                            );
-                            async move { Ok(verified) }
-                        },
-                    )
-                    .await?;
-                    let _ = sb.select_actor(&ActorId::root());
-                    sibling_mining = Some(mined);
-                }
-            }
         }
 
         let mut visit48_sidecar_path: Option<PathBuf> = None;
@@ -1133,20 +1185,124 @@ pub async fn run_single_gym_task_with_worker<W: WorkerTransport + ?Sized>(
             visit48_sidecar_path = Some(sidecar_out.output_safetensors_path);
         }
 
+        let mut sibling_mining: Option<SiblingMiningReceipt> = None;
+        let mut pre_computed_verifier: Option<GymVerifierReceipt> = None;
+
+        if cfg.mine_siblings_k > 0 {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(20),
+                sb.extract_git_patch_against_base(),
+            )
+            .await;
+            let (pre_patch_bytes, _) = finalizer::export_clean_container_patch(
+                &container_id,
+                &task.workdir,
+                sb.base_git_rev(),
+            )
+            .await?;
+            if let Some(parent) = patch_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&patch_path, &pre_patch_bytes)?;
+
+            let ver_rec = run_separate_verifier_container_with_tasks_dir(
+                &task,
+                &patch_path,
+                cfg.deepswe_tasks_dir.as_deref(),
+            )
+            .await?;
+            let verifier_failed = ver_rec.verdict != GymVerifierVerdict::Passed;
+            pre_computed_verifier = Some(ver_rec);
+
+            if verifier_failed {
+                if let (Some(last_turn), Some(pre_state)) = (
+                    receipt.turn_records.last(),
+                    receipt.last_turn_pre_state.as_ref(),
+                ) {
+                    if is_turn_kv_slot_live_for_mining(last_turn)
+                        && sb.select_actor(&last_turn.actor_id).is_ok()
+                    {
+                        let slot_cfg = ActorSchedulerConfig {
+                            kv_slot_prefix: kv_slot_prefix.clone(),
+                            ..ActorSchedulerConfig::default()
+                        };
+                        let slot = slot_cfg
+                            .resolve_actor_kv_slot(&ActorNodeId(last_turn.actor_id.clone()));
+                        worker_lease.select_kv_slot(slot.as_str());
+                        let pre_snap_id =
+                            SnapshotId::new(format!("{slot}_pre_t{}", last_turn.turn_id.0));
+                        let prefix_unchanged_tokens =
+                            flatten_token_tape(&pre_state.context_tree).total_tokens;
+                        let pre_epistemic = pre_state.epistemic.clone();
+                        let vault_opt = (!is_remote_stdio).then_some(artifacts_root);
+                        match mine_visit41_siblings_at_turn_with_vault(
+                            &mut sb,
+                            &mut **worker_lease,
+                            pre_state,
+                            last_turn.turn_id,
+                            &last_turn.pre_turn_jj_op_id,
+                            &pre_snap_id,
+                            prefix_unchanged_tokens,
+                            &receipt.last_turn_tokens,
+                            cfg.mine_siblings_k,
+                            cfg.seed,
+                            &Visit41WhiteningSpec::default(),
+                            tokenizer_harness,
+                            vault_opt,
+                            move |_idx, _ch, call_opt, _payload, outcome_opt, _ws_root| {
+                                let verified = is_verified_nonempty_diff_sibling_outcome(
+                                    &pre_epistemic,
+                                    call_opt.as_ref(),
+                                    outcome_opt.as_ref(),
+                                );
+                                async move { Ok(verified) }
+                            },
+                        )
+                        .await
+                        {
+                            Ok(mined) => {
+                                sibling_mining = Some(mined);
+                            }
+                            Err(err) if is_evicted_subagent_slot_error(&last_turn.actor_id, &err) => {
+                                sibling_mining = None;
+                            }
+                            Err(err) => {
+                                let _ = sb.select_actor(&ActorId::root());
+                                return Err(err);
+                            }
+                        }
+                        let _ = sb.select_actor(&ActorId::root());
+                    }
+                }
+            }
+        }
+
         let fin = finalizer
             .take()
             .expect("finalizer must remain armed until episode completion")
             .with_sandbox(Arc::new(sb));
         let patch_receipt = fin.finalize_shielded().await?;
-        Ok((patch_receipt, receipt, sibling_mining, visit48_sidecar_path))
+        Ok(EpisodeBodyOutcome {
+            patch_receipt,
+            receipt,
+            sibling_mining,
+            visit48_sidecar_path,
+            pre_computed_verifier,
+        })
     }
     .await;
 
     // Unconditionally trigger `scopeguard` slot-prefix cleanup & deadline/token reset now!
     drop(worker_lease);
 
-    let (patch_receipt, receipt, sibling_mining, visit48_sidecar_path) = match episode_body_res {
-        Ok(tuple) => tuple,
+    let EpisodeBodyOutcome {
+        patch_receipt,
+        receipt,
+        sibling_mining,
+        visit48_sidecar_path,
+        pre_computed_verifier,
+    } = match episode_body_res {
+        Ok(outcome) => outcome,
         Err(err) => {
             if let Some(fin) = finalizer.take() {
                 let _ = fin.finalize_shielded().await;
@@ -1155,8 +1311,17 @@ pub async fn run_single_gym_task_with_worker<W: WorkerTransport + ?Sized>(
         }
     };
 
-    let verifier_receipt =
-        Some(run_separate_verifier_container(&task, &patch_receipt.patch_path).await?);
+    let verifier_receipt = match pre_computed_verifier {
+        Some(vr) => Some(vr),
+        None => Some(
+            run_separate_verifier_container_with_tasks_dir(
+                &task,
+                &patch_receipt.patch_path,
+                cfg.deepswe_tasks_dir.as_deref(),
+            )
+            .await?,
+        ),
+    };
 
     let episode_passed = verifier_receipt
         .as_ref()
@@ -1292,9 +1457,32 @@ pub fn run_gym_command(cfg: &GymRunConfig) -> Result<GymSweepReport, GymError> {
         return Ok(skipped_report);
     }
 
+    if cfg.agent_timeout_secs_override == Some(0) {
+        return Err(GymError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "--agent-timeout-secs must be > 0",
+        )));
+    }
+
+    if cfg.tokenizer_json.is_some() {
+        let _ = resolve_plain_bpe_encoder(&cfg.model, cfg.tokenizer_json.as_deref())?;
+    }
+
+    // Episode-0 fail-closed preflight BEFORE spawning/connecting any GPU worker!
+    run_on_lab_runtime(async {
+        preflight_gym_containers(&tasks, cfg.deepswe_tasks_dir.as_deref())
+            .await
+            .map_err(anyhow::Error::new)
+    })
+    .map_err(|err| match err.downcast::<GymError>() {
+        Ok(gym_err) => gym_err,
+        Err(other) => GymError::Io(std::io::Error::other(other.to_string())),
+    })?;
+
     let verified_bins_dir = resolve_and_verify_exo_static_bins_dir()?;
-    let (bpe_encoder, tok_path) = resolve_plain_bpe_encoder_for_model(&cfg.model)?;
-    let tok_harness_arc = Arc::new(TokenizerHarness::from_hf_tokenizer_json(&tok_path).ok());
+    let (bpe_encoder, tok_harness, _tok_path) =
+        resolve_plain_bpe_encoder(&cfg.model, cfg.tokenizer_json.as_deref())?;
+    let tok_harness_arc = Arc::new(tok_harness);
     let eff_jobs = cfg.jobs.max(1).min(tasks.len().max(1));
 
     let artifacts_temp = tempfile::tempdir()?;
@@ -1508,7 +1696,7 @@ pub fn run_gym_command(cfg: &GymRunConfig) -> Result<GymSweepReport, GymError> {
                         task,
                         &cfg_ref,
                         bpe_ref,
-                        tok_ref.as_ref().as_ref(),
+                        Some(tok_ref.as_ref()),
                         Some(bins_ref.as_path()),
                         &art_ref,
                         Some(deck_ref.as_ref()),

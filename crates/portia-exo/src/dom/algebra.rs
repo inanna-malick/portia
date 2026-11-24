@@ -2,14 +2,18 @@
 //! [`ContextTree`] (`Context ⊥ VCS`, `0` I/O).
 
 use super::markdown_ast::{BracketKey, MarkdownDoc, ThinkingLensOp};
-use super::snapshot_cursor::{coalesce_replay_spans, linearize_dom_tree};
+use super::snapshot_cursor::{coalesce_replay_spans, is_preserved_ipc_node, linearize_dom_tree};
 use super::{
     ContextNode, ContextTree, FoldExpr, FoldProgram, FoldStmt, RetainedContextSpec, TurnSelector,
 };
 use crate::error::ModelVisibleToolError;
 use crate::types::{FileSpanExcerpt, LineSpanSpec, TurnId};
-use portia_core::exo::{ExoRoleEnvelope, FramedWireTokens, PlainBpeTokens, ReplaySuffixSpan};
+use portia_core::exo::{
+    ExoRoleEnvelope, FramedWireTokens, PlainBpeTokens, ReplaySuffixSpan, TOK_CONTENT_THINKING,
+    TOK_END_MESSAGE, TOK_MESSAGE_MODEL, TOK_MODEL_END_SAMPLING,
+};
 use portia_core::hylo::{CollapsibleExt, RoseFrame, RoseTree};
+use portia_core::{CartridgeBank, PenOwner};
 use serde::{Deserialize, Serialize};
 
 /// Linearized token tape produced by collapsing a [`ContextTree`].
@@ -167,6 +171,39 @@ fn apply_turn_thinking_lens(
         );
         rec.action_tokens =
             FramedWireTokens::frame_exo_channel_invoke(true, ch, &payload_bpe).seal_end_sampling();
+        if !rec.action_spans.is_empty() {
+            let orient_bank = rec
+                .action_spans
+                .iter()
+                .find(|s| s.pen == PenOwner::RouterPen)
+                .map(|s| s.bank)
+                .unwrap_or(CartridgeBank::OrientTrunk);
+            let mut rebuilt = vec![
+                ReplaySuffixSpan {
+                    bank: orient_bank,
+                    pen: PenOwner::HarnessPen,
+                    token_ids: vec![TOK_MESSAGE_MODEL],
+                },
+                ReplaySuffixSpan {
+                    bank: orient_bank,
+                    pen: PenOwner::RouterPen,
+                    token_ids: vec![ch.token_id()],
+                },
+            ];
+            if !payload_bpe.as_slice().is_empty() {
+                rebuilt.push(ReplaySuffixSpan {
+                    bank: rec.action_bank,
+                    pen: PenOwner::PayloadPen,
+                    token_ids: payload_bpe.as_slice().to_vec(),
+                });
+            }
+            rebuilt.push(ReplaySuffixSpan {
+                bank: CartridgeBank::Base,
+                pen: PenOwner::HarnessPen,
+                token_ids: vec![TOK_END_MESSAGE, TOK_MODEL_END_SAMPLING],
+            });
+            rec.action_spans = coalesce_replay_spans(&rebuilt);
+        }
     } else {
         let cot_bpe = encode_plain(&rendered_cot)?;
         rec.retained_thinking_md = Some(rendered_cot.clone());
@@ -182,6 +219,54 @@ fn apply_turn_thinking_lens(
                     &payload_bpe,
                 ))
                 .seal_end_sampling();
+        if !rec.action_spans.is_empty() {
+            let role_bank = rec
+                .action_spans
+                .first()
+                .map(|s| s.bank)
+                .unwrap_or(CartridgeBank::Base);
+            let orient_bank = rec
+                .action_spans
+                .iter()
+                .find(|s| s.pen == PenOwner::RouterPen)
+                .map(|s| s.bank)
+                .unwrap_or(CartridgeBank::OrientTrunk);
+            let mut rebuilt = vec![
+                ReplaySuffixSpan {
+                    bank: role_bank,
+                    pen: PenOwner::HarnessPen,
+                    token_ids: vec![TOK_MESSAGE_MODEL, TOK_CONTENT_THINKING],
+                },
+                ReplaySuffixSpan {
+                    bank: role_bank,
+                    pen: PenOwner::PayloadPen,
+                    token_ids: cot_bpe.as_slice().to_vec(),
+                },
+                ReplaySuffixSpan {
+                    bank: orient_bank,
+                    pen: PenOwner::HarnessPen,
+                    token_ids: vec![TOK_END_MESSAGE, TOK_MESSAGE_MODEL],
+                },
+                ReplaySuffixSpan {
+                    bank: orient_bank,
+                    pen: PenOwner::RouterPen,
+                    token_ids: vec![ch.token_id()],
+                },
+            ];
+            if !payload_bpe.as_slice().is_empty() {
+                rebuilt.push(ReplaySuffixSpan {
+                    bank: rec.action_bank,
+                    pen: PenOwner::PayloadPen,
+                    token_ids: payload_bpe.as_slice().to_vec(),
+                });
+            }
+            rebuilt.push(ReplaySuffixSpan {
+                bank: CartridgeBank::Base,
+                pen: PenOwner::HarnessPen,
+                token_ids: vec![TOK_END_MESSAGE, TOK_MODEL_END_SAMPLING],
+            });
+            rec.action_spans = coalesce_replay_spans(&rebuilt);
+        }
     }
     rec.post_turn_snapshot = None;
     Ok(())
@@ -376,35 +461,45 @@ pub fn evaluate_fold_program(
                     continue;
                 }
 
-                let live_turn_ids: Vec<TurnId> = working
+                let total_live_turns = working
                     .iter()
-                    .filter_map(|n| match n {
-                        ContextNode::TurnRecord(rec) => Some(rec.turn_id),
-                        ContextNode::RootSession
-                        | ContextNode::Byte0System { .. }
-                        | ContextNode::UserGoal { .. }
-                        | ContextNode::FoldedSection { .. }
-                        | ContextNode::PinnedFileExcerpt { .. } => None,
-                    })
-                    .collect();
-                let prune_count = live_turn_ids.len().saturating_sub(spec.keep_last_turns);
-                let to_prune = &live_turn_ids[..prune_count];
+                    .filter(|n| matches!(n, ContextNode::TurnRecord(_)))
+                    .count();
+                let prune_count = total_live_turns.saturating_sub(spec.keep_last_turns);
 
                 let mut prefix_headers = Vec::new();
                 let mut body_before_tail = Vec::new();
                 let mut kept_tail_turns = Vec::new();
+                let mut in_leading_prefix = true;
+                let mut seen_turn_ordinal = 0usize;
 
                 for node in working {
                     match node {
                         ContextNode::RootSession => {}
                         header @ (ContextNode::Byte0System { .. }
                         | ContextNode::UserGoal { .. }) => {
-                            prefix_headers.push(header);
+                            if in_leading_prefix {
+                                prefix_headers.push(header);
+                            } else {
+                                // Preserve post-prefix `UserGoal` charters (e.g. `CachedClone`
+                                // `<|message_parent|>` child charter) in exact causal order!
+                                kept_tail_turns.push(header);
+                            }
                         }
-                        ContextNode::FoldedSection { .. }
-                        | ContextNode::PinnedFileExcerpt { .. } => {}
+                        other @ ContextNode::FoldedSection { .. } => {
+                            in_leading_prefix = false;
+                            if is_preserved_ipc_node(&other) {
+                                kept_tail_turns.push(other);
+                            }
+                        }
+                        ContextNode::PinnedFileExcerpt { .. } => {
+                            in_leading_prefix = false;
+                        }
                         ContextNode::TurnRecord(rec) => {
-                            if !to_prune.contains(&rec.turn_id) {
+                            in_leading_prefix = false;
+                            let keep = seen_turn_ordinal >= prune_count;
+                            seen_turn_ordinal += 1;
+                            if keep {
                                 kept_tail_turns.push(ContextNode::TurnRecord(rec));
                             }
                         }

@@ -140,7 +140,7 @@ pub enum InklingSubcommand {
         prompts_per_habitat: usize,
         #[arg(long, default_value_t = 16)]
         max_new_tokens: usize,
-        #[arg(long, default_value_t = 0.9)]
+        #[arg(long, default_value_t = 0.99)]
         effort: f64,
         #[arg(long, default_value_t = 42)]
         seed: u64,
@@ -676,19 +676,25 @@ pub fn load_calibration_rows_from_lab_bundle(
         .collect();
 
     if pos_ids.is_empty() || neg_ids.is_empty() {
-        pos_ids.clear();
-        neg_ids.clear();
-        for a in &inspected.anchors {
-            if a.anchor_kind == "cot_end_handoff" {
-                pos_ids.push(a.anchor_id);
-            } else {
-                neg_ids.push(a.anchor_id);
+        let all_unlabeled = inspected.anchors.iter().all(|a| a.h0_pass.is_none());
+        if all_unlabeled && matches!(bank, CartridgeBank::OrientTrunk) {
+            pos_ids.clear();
+            neg_ids.clear();
+            for a in &inspected.anchors {
+                if a.anchor_kind == "cot_end_handoff" {
+                    pos_ids.push(a.anchor_id);
+                } else {
+                    neg_ids.push(a.anchor_id);
+                }
             }
         }
         if pos_ids.is_empty() || neg_ids.is_empty() {
-            let mid = inspected.anchors.len() / 2;
-            pos_ids = inspected.anchors[..mid].iter().map(|a| a.anchor_id).collect();
-            neg_ids = inspected.anchors[mid..].iter().map(|a| a.anchor_id).collect();
+            bail!(
+                "lab-capture bundle {} lacks positive/negative contrast (pos_anchors={}, neg_anchors={}); provide both h0_pass=true and h0_pass=false anchors",
+                bundle_dir.display(),
+                pos_ids.len(),
+                neg_ids.len()
+            );
         }
     }
     if bg_ids.is_empty() {
@@ -770,9 +776,10 @@ pub fn load_calibration_rows_from_lab_bundle(
         .map(|(a, b)| a - b)
         .collect();
     if raw_w_down.iter().map(|v| v * v).sum::<f64>() <= 1e-20 {
-        for (i, slot) in raw_w_down.iter_mut().enumerate() {
-            *slot = if i % 2 == 0 { 1.0 } else { -0.5 };
-        }
+        bail!(
+            "lab-capture bundle {} has degenerate zero positive/negative residual contrast at visit_step={chosen_visit}",
+            bundle_dir.display()
+        );
     }
 
     let valid_outliers: Vec<usize> = EMPIRICAL_OUTLIER_COORDS
@@ -822,8 +829,13 @@ pub fn load_calibration_rows_from_lab_bundle(
         .iter()
         .map(|v| v * v)
         .sum::<f64>()
-        .sqrt()
-        .max(1e-12);
+        .sqrt();
+    if norm <= 1e-12 {
+        bail!(
+            "lab-capture bundle {} residual contrast vanished after causal-reader nullspace projection at visit_step={chosen_visit}",
+            bundle_dir.display()
+        );
+    }
     // Gentle `1e-3` L2 step scale preserves Hippocratic background KL <= 1e-3 nats on `OrientTrunk`:
     let readout_w_down: Vec<f64> = projected_w_down.into_iter().map(|v| (v / norm) * 1e-3).collect();
 
