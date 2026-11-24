@@ -16,8 +16,8 @@ use portia_core::exo::{
 };
 use portia_core::machine::{CoalgebraDomainEnv, PrefillDemand};
 use portia_core::relay::protocol::{
-    verify_protocol_pen_schedule, ExoIsaTurnOutput, ExoIsaTurnRequestSpec, InklingExoIsaProtocol,
-    WireProtocol,
+    verify_protocol_pen_schedule, ExoDeflatedSiblingsRequest, ExoIsaTurnOutput,
+    ExoIsaTurnRequestSpec, InklingExoIsaProtocol, WireProtocol,
 };
 use portia_core::relay::{BankResolutionPolicy, CompletedRelayTurn, PenSpanRecord, RelayPhase};
 use portia_core::{
@@ -966,6 +966,86 @@ fn live_rust_stdio_client_to_python_inkling_worker_end_to_end_seam() {
     assert_eq!(sidecar_out.num_visit_steps, 48);
     assert_eq!(sidecar_out.num_tokens, 5);
     verify_safetensors_visit48_file_on_disk(&sidecar_path, &sidecar_out.sha256, 5, 48);
+
+    // ── 5. Live 1-RTT `GenerateDeflatedSiblings` (`SharedPrefixRadixBranchCache` + `Visit-41` QR) ──
+    assert!(
+        live_python_option_c,
+        "live Python worker must run native Option C"
+    );
+    let restored_pre = worker
+        .replay_from_snapshot(
+            SnapshotId::new("pre_t0"),
+            prefill_out.token_ids.len(),
+            Vec::new(),
+            None,
+        )
+        .expect("restore pre_t0 before live GenerateDeflatedSiblings");
+    assert_eq!(restored_pre.seq_len_after, prefill_out.token_ids.len());
+
+    let basis_path = temp.path().join("live_seam_deflated_basis.safetensors");
+    let mut deflated_base_turn = spec_t0.clone();
+    deflated_base_turn.save_pre_turn_snapshot = None;
+    deflated_base_turn.save_post_turn_snapshot = None;
+    deflated_base_turn.max_orient_thinking_tokens = 6;
+    deflated_base_turn.sampling.temperature = 0.8;
+
+    let deflated_req = ExoDeflatedSiblingsRequest {
+        base_turn: deflated_base_turn.clone(),
+        k_siblings: 3,
+        stem_tokens: 4,
+        gamma: 1.0,
+        whitener_spec: None,
+        basis_safetensors_out: Some(basis_path.clone()),
+        seed_base: Some(101),
+    };
+    let deflated_reply = worker
+        .generate_deflated_siblings(deflated_req)
+        .expect("live Rust<->Python GenerateDeflatedSiblings over stdio");
+    assert_eq!(deflated_reply.siblings.len(), 3);
+    assert_eq!(deflated_reply.stem_token_counts.len(), 3);
+    assert_eq!(
+        deflated_reply.shared_prefix_seq_len,
+        prefill_out.token_ids.len()
+    );
+    assert!((1..=3).contains(&deflated_reply.basis_rank));
+    assert!(
+        deflated_reply.max_pairwise_whitened_abs_cos < 1e-4,
+        "expected orthonormal deflated stems, got max_pairwise_whitened_abs_cos={}",
+        deflated_reply.max_pairwise_whitened_abs_cos
+    );
+    assert_eq!(
+        deflated_reply.basis_safetensors_path.as_deref(),
+        Some(basis_path.as_path())
+    );
+    let basis_bytes = std::fs::read(&basis_path).expect("read live basis.safetensors");
+    assert!(basis_bytes.len() > 8);
+    let hdr_len = usize::try_from(u64::from_le_bytes(
+        basis_bytes[..8].try_into().expect("8-byte header len"),
+    ))
+    .expect("header len usize");
+    let basis_hdr: serde_json::Value =
+        serde_json::from_slice(&basis_bytes[8..8 + hdr_len]).expect("parse basis header json");
+    let basis_shape: Vec<usize> = basis_hdr["basis"]["shape"]
+        .as_array()
+        .expect("basis shape array")
+        .iter()
+        .map(|v| usize::try_from(v.as_u64().expect("dim u64")).expect("dim usize"))
+        .collect();
+    assert_eq!(basis_shape, vec![deflated_reply.basis_rank, 64]);
+
+    let bank_policy = worker.bank_resolution_policy();
+    for (sib_i, sib_out) in deflated_reply.siblings.iter().cloned().enumerate() {
+        let finalized = InklingExoIsaProtocol::finalize_span_output(
+            &bank_policy,
+            &deflated_base_turn,
+            sib_out,
+        )
+        .unwrap_or_else(|e| panic!("sibling {sib_i} failed single-pen/Option-C finalize: {e}"));
+        assert_eq!(finalized.mode, ExoChannel::Rg);
+        let parsed = decode_strict_json_object(&finalized.action.raw_payload)
+            .unwrap_or_else(|e| panic!("sibling {sib_i} invalid Held-Karp JSON: {e}"));
+        assert!(parsed.contains_key("pat") && parsed.contains_key("path"));
+    }
 
     let rpc_elapsed = rpc_t0.elapsed();
     let total_elapsed = total_t0.elapsed();
