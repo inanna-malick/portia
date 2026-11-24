@@ -28,9 +28,10 @@ use crate::types::{
     ActorId, EscalateRequest, ForkRequest, MsgParentRequest, MsgSubagentRequest, RespondRequest,
     WorkspaceRelPath,
 };
-use portia_core::exo::KvSlotId;
+use portia_core::exo::{ExoAnchorKind, KvSlotId};
 use portia_runtime::RuntimeError;
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 use thiserror::Error;
 
 /// Canonical scheduler node handle wrapping a validated [`ActorId`].
@@ -131,13 +132,33 @@ pub enum ActorTurnOutcome {
     },
 }
 
-/// Bounds governing recursive `jj` `ActorScheduler` fanout, tree depth, and VRAM KV-slot residency.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Bounds governing recursive `jj` `ActorScheduler` fanout, tree depth, VRAM KV-slot residency,
+/// shared-worker `kv_slot` prefixing, and per-episode `D1` capture bundle emission.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActorSchedulerConfig {
     pub max_tree_depth: u32,
     pub max_concurrent_gpu_slots: usize,
     pub max_children_per_fork: usize,
     pub max_total_turns: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_slot_prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_bundle_dir: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capture_anchor_kinds: Vec<ExoAnchorKind>,
+}
+
+impl ActorSchedulerConfig {
+    /// Resolve the isolated worker `KvSlotId` for `id`, prepending `kv_slot_prefix` (`job{slot}_{actor}`)
+    /// when multiplexing concurrent episodes over a shared worker.
+    #[must_use]
+    pub fn resolve_actor_kv_slot(&self, id: &ActorNodeId) -> KvSlotId {
+        let base_slot = id.default_kv_slot_id();
+        match self.kv_slot_prefix.as_deref().map(str::trim) {
+            Some(prefix) if !prefix.is_empty() => KvSlotId::new(format!("{prefix}_{base_slot}")),
+            _ => base_slot,
+        }
+    }
 }
 
 impl Default for ActorSchedulerConfig {
@@ -147,6 +168,9 @@ impl Default for ActorSchedulerConfig {
             max_concurrent_gpu_slots: 2,
             max_children_per_fork: 6,
             max_total_turns: 96,
+            kv_slot_prefix: None,
+            capture_bundle_dir: None,
+            capture_anchor_kinds: Vec::new(),
         }
     }
 }

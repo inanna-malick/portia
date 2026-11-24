@@ -345,6 +345,78 @@ fn forensic_packet_roundtrips_json_cleanly() {
     assert_eq!(de, pkt);
 }
 
+#[cfg(unix)]
+#[test]
+fn static_elf_bundle_verifier_accepts_static_bins_and_rejects_symlinks_and_pt_interp() {
+    use portia_lab::{
+        stage_static_exo_bins_dir, verify_exo_static_bins_dir, verify_static_elf_binary, GymError,
+        REQUIRED_EXO_STATIC_BINS,
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // 1. Dynamically linked host test runner executable contains `PT_INTERP` and MUST fail closed!
+    let host_dyn_exe = std::env::current_exe().expect("current_exe");
+    let dyn_err = verify_static_elf_binary(&host_dyn_exe)
+        .expect_err("dynamically linked host binary must fail static ELF verification");
+    assert!(
+        matches!(dyn_err, GymError::InvalidStaticBinsBundle { ref detail, .. } if detail.contains("PT_INTERP")),
+        "expected PT_INTERP rejection, got {dyn_err:?}"
+    );
+
+    // 2. Construct a minimal synthetic 64-bit little-endian static ELF (`e_phnum = 1`, `PT_LOAD = 1`, `0` `PT_INTERP`)
+    //    to verify pure-Rust ELF header parsing offline, AND also verify `target/exo-static-bins` if built.
+    let mut min_static_elf = vec![0u8; 128];
+    min_static_elf[0..4].copy_from_slice(b"\x7FELF");
+    min_static_elf[4] = 2; // ELFCLASS64
+    min_static_elf[5] = 1; // ELFDATA2LSB
+    min_static_elf[6] = 1; // EV_CURRENT
+    min_static_elf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff = 64
+    min_static_elf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize = 56
+    min_static_elf[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum = 1
+    min_static_elf[64..68].copy_from_slice(&1u32.to_le_bytes()); // p_type = PT_LOAD (1 != PT_INTERP=3)
+
+    let src_tools = tmp.path().join("src_tools");
+    std::fs::create_dir_all(&src_tools).expect("mkdir src_tools");
+    for name in ["jj", "rg", "fd"] {
+        let p = src_tools.join(name);
+        std::fs::write(&p, &min_static_elf).expect("write tool");
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+    let guest_src = tmp.path().join("portia-exo-guest");
+    std::fs::write(&guest_src, &min_static_elf).expect("write guest");
+    std::fs::set_permissions(&guest_src, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+
+    let staged_dir = tmp.path().join("staged_bundle");
+    stage_static_exo_bins_dir(&src_tools, &guest_src, &staged_dir)
+        .expect("stage_static_exo_bins_dir must succeed on 0-PT_INTERP static ELFs");
+    verify_exo_static_bins_dir(&staged_dir).expect("verify staged_dir");
+    for bin_name in REQUIRED_EXO_STATIC_BINS {
+        let meta = std::fs::symlink_metadata(staged_dir.join(bin_name)).expect("stat");
+        assert!(!meta.file_type().is_symlink());
+        assert!(meta.file_type().is_file());
+    }
+
+    // 3. Replacing any entry with a symlink MUST fail closed (`Alpha P0-1`):
+    let jj_staged = staged_dir.join("jj");
+    std::fs::remove_file(&jj_staged).expect("rm jj");
+    std::os::unix::fs::symlink(&guest_src, &jj_staged).expect("symlink jj");
+    let sym_err = verify_exo_static_bins_dir(&staged_dir)
+        .expect_err("symlink inside /opt/exo/bin bundle must fail closed");
+    assert!(
+        matches!(sym_err, GymError::InvalidStaticBinsBundle { ref detail, .. } if detail.contains("symlink")),
+        "expected symlink rejection, got {sym_err:?}"
+    );
+
+    // 4. Verify real workspace `target/exo-static-bins` when staged:
+    let ws_bundle = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/exo-static-bins");
+    if ws_bundle.is_dir() {
+        verify_exo_static_bins_dir(&ws_bundle)
+            .expect("workspace target/exo-static-bins must contain 4 static-musl binaries with 0 PT_INTERP");
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires local Docker daemon and base alpine/git container image"]
 async fn canary_container_smoke() {

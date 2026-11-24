@@ -11,7 +11,6 @@ use crate::types::{
     PythonRequest, ReadRequest, RespondRequest, RewindRequest, RgRequest, TurnId, WorkspaceRelPath,
 };
 use portia_core::exo::ExoChannel;
-use std::collections::BTreeMap;
 
 const DEFAULT_BASH_TIMEOUT_MS: u64 = 120_000;
 
@@ -47,7 +46,7 @@ async fn changed_paths_between_commits<P: GuestExecPort>(
                 to_commit.to_string(),
             ],
             cwd: ".".to_string(),
-            env: BTreeMap::new(),
+            env: super::jj_dag::default_vcs_env(),
             timeout_ms: 15_000,
             spill_limit_bytes: 0,
         })

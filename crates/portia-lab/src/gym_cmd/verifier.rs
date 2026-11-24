@@ -423,6 +423,18 @@ pub async fn run_separate_verifier_container(
         task_id: task.task_id.clone(),
         detail: format!("create_dir_all(verifier): {err}"),
     })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(staging.path(), std::fs::Permissions::from_mode(0o755));
+        let _ = std::fs::set_permissions(&artifacts_dir, std::fs::Permissions::from_mode(0o755));
+        std::fs::set_permissions(&verifier_dir, std::fs::Permissions::from_mode(0o777)).map_err(
+            |err| GymVerifierError::ContainerExec {
+                task_id: task.task_id.clone(),
+                detail: format!("chmod 0o777 verifier_dir failed: {err}"),
+            },
+        )?;
+    }
 
     let staged_patch = artifacts_dir.join("model.patch");
     if patch_path.is_file() {
@@ -435,6 +447,11 @@ pub async fn run_separate_verifier_container(
             task_id: task.task_id.clone(),
             detail: format!("failed writing empty model.patch: {err}"),
         })?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&staged_patch, std::fs::Permissions::from_mode(0o644));
     }
 
     let seq = VERIFIER_RUN_SEQ.fetch_add(1, Ordering::Relaxed);

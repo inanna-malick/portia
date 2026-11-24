@@ -671,6 +671,7 @@ async fn double_blind_scaffold_spec_tester_implementer_octo_merge_reviewer_and_v
         max_concurrent_gpu_slots: 2,
         max_children_per_fork: 4,
         max_total_turns: 32,
+        ..ActorSchedulerConfig::default()
     };
 
     let mut scheduler = ActorScheduler::boot_root(
@@ -1035,6 +1036,7 @@ async fn overlapping_owned_paths_depth_and_fanout_limits_fail_closed() {
             max_concurrent_gpu_slots: 2,
             max_children_per_fork: 2,
             max_total_turns: 10,
+            ..ActorSchedulerConfig::default()
         },
         7,
         Arc::new(BytePlusOneBpeEncoder),
@@ -2142,6 +2144,7 @@ async fn cross_role_cached_clone_batched_siblings_clause_spans_and_dirty_fold_hu
             max_concurrent_gpu_slots: 3,
             max_children_per_fork: 4,
             max_total_turns: 40,
+            ..ActorSchedulerConfig::default()
         },
         2026,
         Arc::new(BytePlusOneBpeEncoder),

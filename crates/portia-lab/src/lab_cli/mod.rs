@@ -180,6 +180,9 @@ pub enum LabCommands {
         /// Custom stdio worker launch command (e.g. `ssh ... portia_inkling_stdio_worker.py`).
         #[arg(long)]
         worker_cmd: Option<String>,
+        /// Optional resident HTTP worker endpoint URL (e.g. `http://127.0.0.1:18880` or `http://.../v1/rpc`).
+        #[arg(long)]
+        worker_url: Option<String>,
         /// `tml_v0` reasoning effort preset (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `[0.0, 1.0)`).
         #[arg(long, default_value = "high")]
         effort: String,
@@ -201,6 +204,9 @@ pub enum LabCommands {
         /// Optional output directory for `48`-visit `.safetensors` activation sidecars (`ADR-03`, `ADR-10`).
         #[arg(long)]
         visit48_sidecar_dir: Option<PathBuf>,
+        /// Optional `D1` `Parquet ⋈ states.safetensors` capture bundle output directory (`anchors.parquet` + `states.safetensors`).
+        #[arg(long)]
+        capture_bundle_dir: Option<PathBuf>,
         /// Explicit cliff guard unsealing the `Blind-83` holdout vault (`Spec 02 §1`).
         #[arg(long)]
         unseal_blind_83: bool,
@@ -694,6 +700,7 @@ pub fn execute_lab_command(command: LabCommands) -> Result<()> {
             model,
             cartridge,
             worker_cmd,
+            worker_url,
             effort,
             max_turns,
             jobs,
@@ -701,6 +708,7 @@ pub fn execute_lab_command(command: LabCommands) -> Result<()> {
             failures_jsonl,
             trace_jsonl,
             visit48_sidecar_dir,
+            capture_bundle_dir,
             unseal_blind_83,
             turns_stream_jsonl,
             sqlite_trace_db,
@@ -721,6 +729,7 @@ pub fn execute_lab_command(command: LabCommands) -> Result<()> {
                 model,
                 cartridge,
                 worker_cmd,
+                worker_url,
                 effort: parsed_effort,
                 max_turns: max_turns.max(1),
                 jobs: jobs.max(1),
@@ -728,6 +737,7 @@ pub fn execute_lab_command(command: LabCommands) -> Result<()> {
                 failures_jsonl,
                 trace_jsonl,
                 visit48_sidecar_dir,
+                capture_bundle_dir,
                 unseal_blind_83,
                 turns_stream_jsonl,
                 sqlite_trace_db,

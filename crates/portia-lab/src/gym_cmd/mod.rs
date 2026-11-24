@@ -31,9 +31,9 @@ pub use trace_deck::{
     detect_turn_first_unforced_locus, extract_jj_milestones_from_turns,
     mine_visit41_siblings_at_turn, mine_visit41_siblings_at_turn_with_options,
     mine_visit41_siblings_at_turn_with_vault, persist_deflation_basis_safetensors,
-    read_deflation_basis_safetensors, visit41_site_coord, ExoEpisodeRow, GymTraceDeck,
-    JjBisectOutcome, JjMilestoneNode, MinedSiblingRollout, SiblingMiningReceipt,
-    Visit41WhiteningSpec,
+    read_deflation_basis_safetensors, visit41_site_coord, write_episode_anchors_parquet,
+    ExoEpisodeRow, GymTraceDeck, JjBisectOutcome, JjMilestoneNode, MinedSiblingRollout,
+    SiblingMiningReceipt, Visit41WhiteningSpec,
 };
 pub use verifier::{
     ensure_cached_verifier_image, extract_ctrf_failed_tests, parse_verifier_reward_strict,
@@ -47,48 +47,38 @@ use lark_bpe_proptest::TokenizerHarness;
 use portia_compiler::model_identity::WorkerLaunchOptions;
 use portia_compiler::numerics::hf_cache::find_latest_hf_snapshot;
 use portia_core::coords::VisitStepIndex;
-use portia_core::exo::{
-    ExoChannel, ExoForkKind, ExoRoleEnvelope, FramedWireTokens, PlainBpeTokens, SnapshotId,
-    DEFAULT_EXO_KERNEL_CARD, DEFAULT_EXO_MAX_TURN_TOKENS, EXO_TOOL_DECLARE_XML,
-};
-use portia_core::hylo::{CollapsibleExt, RoseFrame, RoseTree};
-use portia_core::machine::PrefillDemand;
-use portia_core::relay::protocol::{ExoIsaTurnAction, InklingExoIsaProtocol};
-use portia_core::relay::{CompletedRelayTurn, RelayPhase};
-use portia_core::{
-    CartridgeBank, ExoRoleStance, KvPrefillDisposition, LotlNormalizedWireChunk, PenOwner,
-    PrefillSegmentKind, TmlReasoningEffort,
-};
-use portia_exo::sandbox::execute_exo_tool_call;
+use portia_core::exo::{ExoAnchorKind, PlainBpeTokens, SnapshotId};
+use portia_core::TmlReasoningEffort;
 use portia_exo::scheduler::{
     ActorNodeId, ActorScheduler, ActorSchedulerConfig, ActorTurnStreamRecord, SchedulerRunReceipt,
 };
 use portia_exo::{
-    advance, evaluate_fold_program, flatten_token_tape, parse_channel_payload, parse_fold_program,
-    resolve_tokenizer_json_for_model, ActorId, BashRequest, CommitRequest, ContainerGuestClient,
-    ContextNode, ContextTree, EditRequest, EscalateRequest, ExoEpisodeState, ExoEpistemicState,
-    ExoToolCall, ExoToolOutcome, ExoTransitionEvent, FileSpanExcerpt, FoldExpr, FoldRequest,
-    FoldStmt, ForkBootMode, ForkRequest, GuestExecPort, GuestOp, GuestOpReply, HfPlainBpeEncoder,
-    JjSandbox, LineSpanSpec, ModelVisibleToolError, MsgParentRequest, MsgSubagentRequest,
-    NonEmptyVec, OwnedPathSet, PlainBpeEncoder, PythonRequest, ReadRequest, RespondRequest,
-    RewindRequest, RgRequest, SingleFileEdit, SubtaskSpec, TurnId, TurnRecordNode, WorkspaceLease,
-    WorkspaceRelPath, WorktreePosture, DEFAULT_MAX_TOOL_PAYLOAD_TOKENS,
+    advance, flatten_token_tape, resolve_tokenizer_json_for_model, ActorId, ContainerGuestClient,
+    ExoEpistemicState, ExoToolCall, ExoToolOutcome, ExoTransitionEvent, GuestExecPort,
+    HfPlainBpeEncoder, JjSandbox, PlainBpeEncoder, WorkspaceLease, WorktreePosture,
 };
 use portia_runtime::{
-    resolve_default_cartridge_label_for_model, spawn_configured_worker, EpisodeConfig,
-    ExecActionDemand, RuntimeError, SessionResetPolicy, StdioQwenWorkerClient, WorkerTransport,
+    connect_configured_http_worker, is_http_worker_url, is_remote_worker_target,
+    resolve_default_cartridge_label_for_model, spawn_configured_worker, ConfiguredWorkerClient,
+    SharedStdioWorkerHandle, WorkerTransport,
 };
 use serde::{Deserialize, Serialize};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::process::Command;
 
 /// Schema version tag emitted in [`GymSweepReport`].
 pub const GYM_SWEEP_REPORT_SCHEMA_VERSION: &str = "portia-gym-report-v1";
+
+/// Required dereferenced static-`musl` ELF binaries inside `/opt/exo/bin` (`0` symlinks, `0` `PT_INTERP`).
+pub const REQUIRED_EXO_STATIC_BINS: [&str; 4] = ["portia-exo-guest", "jj", "rg", "fd"];
+
+const ELF_MAGIC: [u8; 4] = [0x7F, b'E', b'L', b'F'];
+const ELF_PT_INTERP: u32 = 3;
 
 static GYM_CONTAINER_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -106,6 +96,8 @@ pub struct GymRunConfig {
     pub model: String,
     pub cartridge: Option<PathBuf>,
     pub worker_cmd: Option<String>,
+    #[serde(default)]
+    pub worker_url: Option<String>,
     pub effort: TmlReasoningEffort,
     pub max_turns: usize,
     pub jobs: usize,
@@ -113,6 +105,8 @@ pub struct GymRunConfig {
     pub failures_jsonl: Option<PathBuf>,
     pub trace_jsonl: Option<PathBuf>,
     pub visit48_sidecar_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub capture_bundle_dir: Option<PathBuf>,
     #[serde(default)]
     pub unseal_blind_83: bool,
     #[serde(default)]
@@ -135,6 +129,7 @@ impl Default for GymRunConfig {
             model: "thinkingmachines/Inkling-2-Mini".to_string(),
             cartridge: None,
             worker_cmd: None,
+            worker_url: None,
             effort: TmlReasoningEffort::XHigh099,
             max_turns: 40,
             jobs: 1,
@@ -142,6 +137,7 @@ impl Default for GymRunConfig {
             failures_jsonl: None,
             trace_jsonl: None,
             visit48_sidecar_dir: None,
+            capture_bundle_dir: None,
             unseal_blind_83: false,
             turns_stream_jsonl: None,
             sqlite_trace_db: None,
@@ -163,16 +159,278 @@ pub struct GymSweepReport {
     pub episodes: Vec<GymEpisodeForensicPacket>,
 }
 
-fn resolve_exo_static_bins_dir() -> Option<PathBuf> {
-    for env_key in ["PORTIA_EXO_BINS_DIR", "EXO_STATIC_BINS_DIR"] {
+fn read_u16_endian(bytes: &[u8], little_endian: bool) -> u16 {
+    let arr = [bytes[0], bytes[1]];
+    if little_endian {
+        u16::from_le_bytes(arr)
+    } else {
+        u16::from_be_bytes(arr)
+    }
+}
+
+fn read_u32_endian(bytes: &[u8], little_endian: bool) -> u32 {
+    let arr = [bytes[0], bytes[1], bytes[2], bytes[3]];
+    if little_endian {
+        u32::from_le_bytes(arr)
+    } else {
+        u32::from_be_bytes(arr)
+    }
+}
+
+fn read_u64_endian(bytes: &[u8], little_endian: bool) -> u64 {
+    let arr = [
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ];
+    if little_endian {
+        u64::from_le_bytes(arr)
+    } else {
+        u64::from_be_bytes(arr)
+    }
+}
+
+/// Verify in pure Rust (`0` symlinks, `0` `PT_INTERP`) that `path` is a regular executable static
+/// ELF binary safe to bind-mount into non-Nix `DeepSWE` containers (`Alpha P0-1`).
+pub fn verify_static_elf_binary(path: &Path) -> Result<(), GymError> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| GymError::InvalidStaticBinsBundle {
+        path: path.display().to_string(),
+        detail: format!("missing binary: {e}"),
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(GymError::InvalidStaticBinsBundle {
+            path: path.display().to_string(),
+            detail: "binary is a symlink (dangling /nix/store symlinks break inside non-Nix Docker)"
+                .to_string(),
+        });
+    }
+    if !meta.file_type().is_file() {
+        return Err(GymError::InvalidStaticBinsBundle {
+            path: path.display().to_string(),
+            detail: "entry is not a regular file".to_string(),
+        });
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o111 == 0 {
+            return Err(GymError::InvalidStaticBinsBundle {
+                path: path.display().to_string(),
+                detail: "binary does not have executable permission bits set".to_string(),
+            });
+        }
+    }
+    if meta.len() < 64 {
+        return Err(GymError::InvalidStaticBinsBundle {
+            path: path.display().to_string(),
+            detail: format!("file too small ({} bytes) to be a valid ELF binary", meta.len()),
+        });
+    }
+
+    let mut file = std::fs::File::open(path).map_err(|e| GymError::InvalidStaticBinsBundle {
+        path: path.display().to_string(),
+        detail: format!("failed opening ELF header: {e}"),
+    })?;
+    let mut hdr = [0u8; 64];
+    file.read_exact(&mut hdr)
+        .map_err(|e| GymError::InvalidStaticBinsBundle {
+            path: path.display().to_string(),
+            detail: format!("failed reading 64-byte ELF header: {e}"),
+        })?;
+
+    if hdr[0..4] != ELF_MAGIC {
+        return Err(GymError::InvalidStaticBinsBundle {
+            path: path.display().to_string(),
+            detail: "invalid ELF magic header (expected \\x7fELF)".to_string(),
+        });
+    }
+
+    let ei_class = hdr[4];
+    let little_endian = match hdr[5] {
+        1 => true,
+        2 => false,
+        other => {
+            return Err(GymError::InvalidStaticBinsBundle {
+                path: path.display().to_string(),
+                detail: format!("invalid ELF endianness byte EI_DATA={other}"),
+            });
+        }
+    };
+
+    let (e_phoff, e_phentsize, e_phnum) = match ei_class {
+        2 => (
+            read_u64_endian(&hdr[32..40], little_endian),
+            usize::from(read_u16_endian(&hdr[54..56], little_endian)),
+            usize::from(read_u16_endian(&hdr[56..58], little_endian)),
+        ),
+        1 => (
+            u64::from(read_u32_endian(&hdr[28..32], little_endian)),
+            usize::from(read_u16_endian(&hdr[42..44], little_endian)),
+            usize::from(read_u16_endian(&hdr[44..46], little_endian)),
+        ),
+        other => {
+            return Err(GymError::InvalidStaticBinsBundle {
+                path: path.display().to_string(),
+                detail: format!("unsupported ELF class EI_CLASS={other}"),
+            });
+        }
+    };
+
+    if e_phnum == 0 {
+        return Ok(());
+    }
+    if !(32..=1024).contains(&e_phentsize) || e_phnum > 4096 {
+        return Err(GymError::InvalidStaticBinsBundle {
+            path: path.display().to_string(),
+            detail: format!("malformed ELF program header dimensions (phentsize={e_phentsize}, phnum={e_phnum})"),
+        });
+    }
+
+    let table_bytes = e_phentsize.saturating_mul(e_phnum);
+    if e_phoff.saturating_add(table_bytes as u64) > meta.len() {
+        return Err(GymError::InvalidStaticBinsBundle {
+            path: path.display().to_string(),
+            detail: "ELF program header table extends past EOF".to_string(),
+        });
+    }
+
+    file.seek(SeekFrom::Start(e_phoff))
+        .map_err(|e| GymError::InvalidStaticBinsBundle {
+            path: path.display().to_string(),
+            detail: format!("failed seeking to e_phoff={e_phoff}: {e}"),
+        })?;
+    let mut ph_buf = vec![0u8; table_bytes];
+    file.read_exact(&mut ph_buf)
+        .map_err(|e| GymError::InvalidStaticBinsBundle {
+            path: path.display().to_string(),
+            detail: format!("failed reading ELF program headers: {e}"),
+        })?;
+
+    for idx in 0..e_phnum {
+        let off = idx * e_phentsize;
+        let p_type = read_u32_endian(&ph_buf[off..off + 4], little_endian);
+        if p_type == ELF_PT_INTERP {
+            return Err(GymError::InvalidStaticBinsBundle {
+                path: path.display().to_string(),
+                detail: "ELF binary is dynamically linked (contains PT_INTERP program header)"
+                    .to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Verify that `bins_dir` exists and contains all 4 required dereferenced static ELF binaries
+/// (`{portia-exo-guest, jj, rg, fd}`) with `0` symlinks and `0` `PT_INTERP` headers (`Alpha P0-1`).
+pub fn verify_exo_static_bins_dir(bins_dir: &Path) -> Result<(), GymError> {
+    if !bins_dir.is_dir() {
+        return Err(GymError::InvalidStaticBinsBundle {
+            path: bins_dir.display().to_string(),
+            detail: "bundle directory does not exist or is not a directory".to_string(),
+        });
+    }
+    for bin_name in REQUIRED_EXO_STATIC_BINS {
+        verify_static_elf_binary(&bins_dir.join(bin_name))?;
+    }
+    Ok(())
+}
+
+fn copy_dereferenced_executable_atomic(
+    src: &Path,
+    dest_dir: &Path,
+    bin_name: &str,
+) -> Result<PathBuf, GymError> {
+    if !src.is_file() {
+        return Err(GymError::InvalidStaticBinsBundle {
+            path: src.display().to_string(),
+            detail: format!("missing source binary for `{bin_name}`"),
+        });
+    }
+    std::fs::create_dir_all(dest_dir)?;
+    let target = dest_dir.join(bin_name);
+    let tmp = dest_dir.join(format!(
+        ".{bin_name}.stage.{}.{:?}.tmp",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let bytes = std::fs::read(src).map_err(|e| GymError::InvalidStaticBinsBundle {
+        path: src.display().to_string(),
+        detail: format!("failed reading `{bin_name}` from {}: {e}", src.display()),
+    })?;
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
+    }
+    std::fs::rename(&tmp, &target)?;
+    Ok(target)
+}
+
+/// Stage dereferenced `{jj, rg, fd}` from `static_tools_dir` + static-`musl` `portia-exo-guest`
+/// from `guest_musl_bin` into `dest_bundle_dir` (`0755` regular files, `0` symlinks) and verify
+/// pure-Rust ELF headers (`PT_INTERP == None`, `!is_symlink()`, `Alpha P0-1`).
+pub fn stage_static_exo_bins_dir(
+    static_tools_dir: &Path,
+    guest_musl_bin: &Path,
+    dest_bundle_dir: &Path,
+) -> Result<PathBuf, GymError> {
+    std::fs::create_dir_all(dest_bundle_dir)?;
+    for tool in ["jj", "rg", "fd"] {
+        copy_dereferenced_executable_atomic(&static_tools_dir.join(tool), dest_bundle_dir, tool)?;
+    }
+    copy_dereferenced_executable_atomic(guest_musl_bin, dest_bundle_dir, "portia-exo-guest")?;
+    verify_exo_static_bins_dir(dest_bundle_dir)?;
+    Ok(dest_bundle_dir.to_path_buf())
+}
+
+/// Resolve and strictly verify the static-`musl` `/opt/exo/bin` bundle directory, auto-staging into
+/// `target/exo-static-bins` when `EXO_STATIC_TOOLS_DIR` / `EXO_STATIC_BINS_DIR` and
+/// `target/x86_64-unknown-linux-musl/release/portia-exo-guest` are available, and failing closed
+/// otherwise (`Alpha P0-1`).
+pub fn resolve_and_verify_exo_static_bins_dir() -> Result<PathBuf, GymError> {
+    if let Ok(raw) = std::env::var("PORTIA_EXO_BINS_DIR") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            verify_exo_static_bins_dir(&p)?;
+            return Ok(p);
+        }
+    }
+
+    let ws_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .unwrap_or_else(|| Path::new("."));
+    let default_bundle = ws_root.join("target/exo-static-bins");
+    let musl_guest = ws_root.join("target/x86_64-unknown-linux-musl/release/portia-exo-guest");
+
+    for env_key in ["EXO_STATIC_TOOLS_DIR", "EXO_STATIC_BINS_DIR"] {
         if let Ok(raw) = std::env::var(env_key) {
-            let p = PathBuf::from(raw.trim());
-            if p.is_dir() {
-                return Some(p);
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let candidate = PathBuf::from(trimmed);
+                if verify_exo_static_bins_dir(&candidate).is_ok() {
+                    return Ok(candidate);
+                }
+                if candidate.is_dir() && musl_guest.is_file() {
+                    return stage_static_exo_bins_dir(&candidate, &musl_guest, &default_bundle);
+                }
             }
         }
     }
-    None
+
+    if default_bundle.is_dir() {
+        verify_exo_static_bins_dir(&default_bundle)?;
+        return Ok(default_bundle);
+    }
+
+    Err(GymError::InvalidStaticBinsBundle {
+        path: default_bundle.display().to_string(),
+        detail: "no verified static-musl /opt/exo/bin bundle found; set PORTIA_EXO_BINS_DIR or stage target/exo-static-bins via nix/static-bins.nix".to_string(),
+    })
 }
 
 /// Resolve `tokenizer.json` for `model` from a local file/checkpoint directory or HuggingFace Hub
@@ -196,6 +454,7 @@ pub fn resolve_plain_bpe_encoder_for_model(
     Ok((Arc::new(encoder), tok_path))
 }
 
+#[allow(dead_code)]
 fn encode_plain_gym(
     bpe_encoder: &dyn PlainBpeEncoder,
     text: &str,
@@ -204,129 +463,6 @@ fn encode_plain_gym(
         GymError::ExoHarness(portia_exo::HarnessInternalError::Tokenizer {
             detail: err.to_string(),
         })
-    })
-}
-
-fn encode_plain_runtime(
-    bpe_encoder: &dyn PlainBpeEncoder,
-    text: &str,
-) -> Result<PlainBpeTokens, RuntimeError> {
-    bpe_encoder.encode_plain(text).map_err(|err| {
-        RuntimeError::DomainEnv(Box::new(portia_exo::HarnessInternalError::Tokenizer {
-            detail: err.to_string(),
-        }))
-    })
-}
-
-/// Default per-turn Inkling `Exo` token budget (`16,384` thinking + `4,096` payload + `64` framing margin = `20,544`).
-pub const DEFAULT_EXO_MAX_TOKENS_PER_TURN: usize =
-    DEFAULT_EXO_MAX_TURN_TOKENS + DEFAULT_MAX_TOOL_PAYLOAD_TOKENS + 64;
-
-/// Construct the canonical [`EpisodeConfig`] for an Inkling `Exo` session (`20,544` tokens/turn).
-#[must_use]
-pub fn default_exo_episode_config(max_turns: usize) -> EpisodeConfig {
-    EpisodeConfig {
-        max_turns: max_turns.max(1),
-        max_tokens_per_turn: DEFAULT_EXO_MAX_TOKENS_PER_TURN,
-        reset_policy: SessionResetPolicy::ResetModelAndEnvSession,
-        ..EpisodeConfig::default()
-    }
-}
-
-/// Neutralize literal `"<|"` sequences inside untrusted task markdown so repo instructions
-/// mentioning `tml_v0` control tags never spoof wire delimiters during text prefill (`ADR-12`).
-#[must_use]
-pub fn sanitize_task_instruction_wire_text(raw: &str) -> String {
-    portia_exo::normalize_exo_wire_body(raw)
-}
-
-/// Construct the canonical initial [`ExoEpisodeState`] (`Byte0System` + `UserGoal` with
-/// `rewrite_prompt_git_to_jj` applied, anchored to `"pre_t0"` saved by Turn 0's `GenerateSpan`)
-/// and Byte-0 [`PrefillDemand`] for a `DeepSWE` task using `bpe_encoder`.
-pub fn build_initial_exo_episode_state(
-    task: &DeepSweTaskSpec,
-    effort: TmlReasoningEffort,
-    bpe_encoder: &dyn PlainBpeEncoder,
-) -> Result<(ExoEpisodeState, PrefillDemand), GymError> {
-    let jj_instruction = rewrite_prompt_git_to_jj(&task.instruction_markdown);
-    let safe_instruction = sanitize_task_instruction_wire_text(&jj_instruction);
-    let effort_wire = ExoEpisodeState::format_effort_system_wire(effort);
-    let sys_wire = format!("{EXO_TOOL_DECLARE_XML}\n{DEFAULT_EXO_KERNEL_CARD}\n{effort_wire}");
-    let sys_tokens = FramedWireTokens::frame_system_xml(
-        &encode_plain_gym(bpe_encoder, "tool_declare")?,
-        &encode_plain_gym(bpe_encoder, EXO_TOOL_DECLARE_XML)?,
-    )
-    .concat_framed(&FramedWireTokens::frame_exo_role_obs(
-        ExoRoleEnvelope::System,
-        &encode_plain_gym(bpe_encoder, "exo_kernel")?,
-        &encode_plain_gym(bpe_encoder, DEFAULT_EXO_KERNEL_CARD)?,
-    ))
-    .concat_framed(&FramedWireTokens::frame_role_text(
-        ExoRoleEnvelope::System,
-        &encode_plain_gym(bpe_encoder, &ExoEpisodeState::effort_system_body(effort))?,
-    ));
-    let goal_tokens = FramedWireTokens::frame_role_text(
-        ExoRoleEnvelope::User,
-        &encode_plain_gym(bpe_encoder, &safe_instruction)?,
-    );
-
-    let goal_body_offset = sys_tokens.len() + 2;
-    let context_tree = RoseTree {
-        label: ContextNode::RootSession,
-        children: vec![
-            RoseTree {
-                label: ContextNode::Byte0System {
-                    wire_text: sys_wire,
-                    tokens: sys_tokens,
-                    bank: CartridgeBank::Base,
-                },
-                children: Vec::new(),
-            },
-            RoseTree {
-                label: ContextNode::UserGoal {
-                    wire_text: safe_instruction.clone(),
-                    tokens: goal_tokens,
-                    bank: CartridgeBank::Base,
-                    // Anchored to `"pre_t0"` (saved on the worker by Turn 0's `GenerateSpan`
-                    // before `Fold`/`Rewind` can ever unseal) so pruning Turn 0 still retains
-                    // the exact post-goal KV rollback snapshot.
-                    post_goal_snapshot: Some(SnapshotId::new("pre_t0")),
-                },
-                children: Vec::new(),
-            },
-        ],
-    };
-
-    let mut env_state = ExoEpisodeState::new(ExoEpistemicState::default(), context_tree);
-    env_state.effort = effort;
-    env_state.clause_token_spans =
-        portia_exo::extract_clause_token_spans(goal_body_offset, &safe_instruction, bpe_encoder);
-
-    let initial_wire = format!(
-        "<|message_system|>tool_declare<|content_xml|>{EXO_TOOL_DECLARE_XML}<|end_message|>\
-         <|message_system|>exo_kernel<|content_text|>{DEFAULT_EXO_KERNEL_CARD}<|end_message|>\
-         {effort_wire}\
-         <|message_user|><|content_text|>{safe_instruction}<|end_message|>"
-    );
-    let prefill = PrefillDemand {
-        requested_bank: CartridgeBank::Base,
-        resolved_bank: CartridgeBank::Base,
-        pen: PenOwner::HarnessPen,
-        chunk: LotlNormalizedWireChunk::from_user_prompt_envelope(initial_wire),
-        token_batches: Vec::new(),
-        kv_disposition: KvPrefillDisposition::ResetSessionKv,
-    };
-    Ok((env_state, prefill))
-}
-
-/// Count collapsible live [`ContextNode::TurnRecord`] nodes inside `tree` (excluding
-/// `Byte0System`, `UserGoal`, `FoldedSection`, and `PinnedFileExcerpt` nodes so `Fold` seals
-/// cleanly when `0` collapsible turns remain).
-#[must_use]
-pub fn count_collapsible_turn_records(tree: &ContextTree) -> u32 {
-    tree.collapse_frames(|RoseFrame { label, children }| {
-        let own = u32::from(matches!(label, ContextNode::TurnRecord(_)));
-        children.into_iter().fold(own, u32::saturating_add)
     })
 }
 
@@ -390,83 +526,6 @@ fn outcome_to_transition_event(
     }
 }
 
-fn placeholder_call_for_failed_decode(channel: ExoChannel, raw_payload: &str) -> ExoToolCall {
-    match channel {
-        ExoChannel::Read => ExoToolCall::Read(ReadRequest {
-            spans: NonEmptyVec::singleton(LineSpanSpec {
-                path: WorkspaceRelPath::root_dot(),
-                lo: None,
-                hi: None,
-            }),
-        }),
-        ExoChannel::Rg => ExoToolCall::Rg(RgRequest {
-            pat: raw_payload.to_string(),
-            path: WorkspaceRelPath::root_dot(),
-            max_hits: 20,
-            offset: 0,
-            glob: None,
-            case_insensitive: false,
-            context_lines: 0,
-        }),
-        ExoChannel::Edit => ExoToolCall::Edit(EditRequest {
-            edits: NonEmptyVec::singleton(SingleFileEdit {
-                path: WorkspaceRelPath::root_dot(),
-                old: String::new(),
-                new: String::new(),
-                replace_all: false,
-            }),
-        }),
-        ExoChannel::Bash => ExoToolCall::Bash(BashRequest {
-            cmd: raw_payload.to_string(),
-            timeout_ms: None,
-        }),
-        ExoChannel::Python => ExoToolCall::Python(PythonRequest {
-            source: raw_payload.to_string(),
-            timeout_ms: None,
-        }),
-        ExoChannel::Fold => ExoToolCall::Fold(FoldRequest {
-            script: raw_payload.to_string(),
-        }),
-        ExoChannel::Commit => ExoToolCall::Commit(CommitRequest {
-            message: raw_payload.to_string(),
-            verify_cmd: NonEmptyVec::singleton("true".to_string()),
-        }),
-        ExoChannel::Rewind => ExoToolCall::Rewind(RewindRequest {
-            to_turn: TurnId(0),
-            lesson: raw_payload.to_string(),
-        }),
-        ExoChannel::Fork => ExoToolCall::Fork(ForkRequest {
-            kind: ExoForkKind::Subtasks,
-            subtasks: NonEmptyVec::singleton(SubtaskSpec {
-                name: "invalid".to_string(),
-                role_stance: ExoRoleStance::Implementer,
-                boot_mode: ForkBootMode::DoorwayFresh,
-                owned_paths: OwnedPathSet::Unrestricted,
-                contract: raw_payload.to_string(),
-            }),
-        }),
-        ExoChannel::MsgSubagent => ExoToolCall::MsgSubagent(MsgSubagentRequest {
-            to: NonEmptyVec::singleton(ActorId::root()),
-            directive: raw_payload.to_string(),
-            grant_paths: Vec::new(),
-        }),
-        ExoChannel::MsgParent => ExoToolCall::MsgParent(MsgParentRequest {
-            intent: raw_payload.to_string(),
-            symbol: None,
-            sig: None,
-            blocking: false,
-        }),
-        ExoChannel::Escalate => ExoToolCall::Escalate(EscalateRequest {
-            blocker: raw_payload.to_string(),
-            options: NonEmptyVec::singleton("abort".to_string()),
-        }),
-        ExoChannel::Respond => ExoToolCall::Respond(RespondRequest {
-            summary: raw_payload.to_string(),
-            changed_paths: Vec::new(),
-        }),
-    }
-}
-
 /// Strictly grade a `t - 1` counterfactual sibling turn as `passed` ONLY when it executes a
 /// verification-bearing opcode (`Commit`, `Bash`, `Python`, `Rewind`, or `Respond` — NEVER a plain
 /// `Read`, `Rg`, `Edit`, or `Fold`) and transitions `pre_epistemic` to
@@ -515,585 +574,26 @@ pub fn is_verified_nonempty_diff_sibling_outcome(
         .is_ok_and(|next| next.posture == WorktreePosture::VerifiedDiff)
 }
 
-fn fallback_frame_completed_action(
-    completed: &CompletedRelayTurn<InklingExoIsaProtocol>,
-    bpe_encoder: &dyn PlainBpeEncoder,
-) -> Result<FramedWireTokens, RuntimeError> {
-    let ExoIsaTurnAction {
-        channel,
-        raw_payload,
-        ..
-    } = &completed.action;
-    Ok(FramedWireTokens::frame_exo_channel_invoke(
-        true,
-        *channel,
-        &encode_plain_runtime(bpe_encoder, raw_payload)?,
-    )
-    .seal_end_sampling())
-}
-
-fn build_turn_record_node(
-    turn_id: TurnId,
-    pre_turn_snapshot: Option<SnapshotId>,
-    demand: &ExecActionDemand<InklingExoIsaProtocol>,
-    call: ExoToolCall,
-    outcome: ExoToolOutcome,
-    bpe_encoder: &dyn PlainBpeEncoder,
-) -> Result<TurnRecordNode, RuntimeError> {
-    let thinking_stripped = !demand.completed_turn.spans.iter().any(|s| {
-        matches!(
-            s.phase,
-            RelayPhase::ThinkingBody | RelayPhase::PostThinkingPrefill
-        )
-    });
-    let action_wire_text = if demand.completed_turn.full_wire_text.is_empty() {
-        demand.completed_turn.payload.clone()
-    } else {
-        demand.completed_turn.full_wire_text.clone()
-    };
-    let raw_span_tokens: Vec<u32> = demand
-        .completed_turn
-        .spans
-        .iter()
-        .flat_map(|s| s.token_ids.iter().copied())
-        .collect();
-    let action_tokens = match FramedWireTokens::try_from_validated(raw_span_tokens) {
-        Ok(valid) => valid,
-        Err(_) => fallback_frame_completed_action(&demand.completed_turn, bpe_encoder)?,
-    };
-    let action_bank = demand
-        .completed_turn
-        .spans
-        .iter()
-        .find(|s| s.phase == RelayPhase::PayloadBody)
-        .and_then(|s| s.producer_bank)
-        .unwrap_or_else(|| CartridgeBank::ExoPayload(call.channel()));
-
-    let (obs_wire_text, obs_tokens) = match &outcome {
-        ExoToolOutcome::Ok {
-            channel,
-            rendered_wire_body,
-            ..
-        } => {
-            let normalized = portia_exo::normalize_exo_wire_body(rendered_wire_body);
-            let tool_bpe = encode_plain_runtime(bpe_encoder, channel.as_str())?;
-            let body_bpe = encode_plain_runtime(bpe_encoder, &normalized)?;
-            (
-                normalized,
-                FramedWireTokens::frame_named_tool_obs(&tool_bpe, &body_bpe),
-            )
-        }
-        ExoToolOutcome::ModelError { error, .. } => {
-            let msg = portia_exo::normalize_exo_wire_body(&error.to_string());
-            let err_bpe = encode_plain_runtime(bpe_encoder, &msg)?;
-            (msg, FramedWireTokens::frame_tool_error(&err_bpe))
-        }
-    };
-
-    Ok(TurnRecordNode {
-        turn_id,
-        pre_turn_snapshot,
-        post_turn_snapshot: None,
-        thinking_stripped,
-        call,
-        action_wire_text,
-        action_tokens,
-        action_bank,
-        action_pen: PenOwner::PayloadPen,
-        outcome,
-        obs_wire_text,
-        obs_tokens,
-        obs_bank: CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs),
-    })
-}
-
-async fn rewind_context_tree_to_turn<P: GuestExecPort>(
-    sandbox: &JjSandbox<P>,
-    tree: &ContextTree,
-    to_turn: TurnId,
-    bpe_encoder: &dyn PlainBpeEncoder,
-) -> Result<ContextTree, RuntimeError> {
-    let before_children = &tree.children;
-    let mut after_children: Vec<RoseTree<ContextNode>> = Vec::with_capacity(before_children.len());
-
-    for child in before_children {
-        match &child.label {
-            ContextNode::RootSession
-            | ContextNode::Byte0System { .. }
-            | ContextNode::UserGoal { .. }
-            | ContextNode::FoldedSection { .. } => {
-                after_children.push(child.clone());
-            }
-            ContextNode::TurnRecord(rec) => {
-                if rec.turn_id <= to_turn {
-                    after_children.push(child.clone());
-                }
-            }
-            ContextNode::PinnedFileExcerpt {
-                path,
-                lo,
-                hi,
-                numbered_excerpt,
-                post_node_snapshot,
-                ..
-            } => {
-                let rd = sandbox
-                    .port()
-                    .exec_guest_op(GuestOp::Read(ReadRequest {
-                        spans: NonEmptyVec::singleton(LineSpanSpec {
-                            path: path.clone(),
-                            lo: Some(*lo),
-                            hi: Some(*hi),
-                        }),
-                    }))
-                    .await
-                    .map_err(|e| RuntimeError::DomainEnv(Box::new(e)))?;
-                if let GuestOpReply::ReadDone { excerpts, .. } = rd {
-                    if let Some(excerpt) = excerpts.into_iter().next() {
-                        let wire_text = portia_exo::normalize_exo_wire_body(&format!(
-                            "[pinned {}:{}-{} (of {})]\n{}",
-                            excerpt.path,
-                            excerpt.lo,
-                            excerpt.hi,
-                            excerpt.total_lines,
-                            excerpt.numbered_text
-                        ));
-                        let unchanged = excerpt.path == *path
-                            && excerpt.lo == *lo
-                            && excerpt.hi == *hi
-                            && excerpt.numbered_text == *numbered_excerpt;
-                        let plain = encode_plain_runtime(bpe_encoder, &wire_text)?;
-                        let tokens = FramedWireTokens::frame_role_text(ExoRoleEnvelope::Tool, &plain);
-                        after_children.push(RoseTree {
-                            label: ContextNode::PinnedFileExcerpt {
-                                path: excerpt.path,
-                                lo: excerpt.lo,
-                                hi: excerpt.hi,
-                                numbered_excerpt: excerpt.numbered_text,
-                                wire_text,
-                                tokens,
-                                post_node_snapshot: if unchanged {
-                                    post_node_snapshot.clone()
-                                } else {
-                                    None
-                                },
-                            },
-                            children: Vec::new(),
-                        });
-                    }
-                }
-            }
-        }
-    }
-
-    let first_diff = before_children
-        .iter()
-        .zip(after_children.iter())
-        .position(|(a, b)| a != b)
-        .unwrap_or_else(|| before_children.len().min(after_children.len()));
-
-    for child in after_children.iter_mut().skip(first_diff) {
-        match &mut child.label {
-            ContextNode::TurnRecord(rec) => {
-                rec.pre_turn_snapshot = None;
-                rec.post_turn_snapshot = None;
-            }
-            ContextNode::FoldedSection {
-                post_node_snapshot, ..
-            }
-            | ContextNode::PinnedFileExcerpt {
-                post_node_snapshot, ..
-            } => {
-                *post_node_snapshot = None;
-            }
-            ContextNode::RootSession
-            | ContextNode::Byte0System { .. }
-            | ContextNode::UserGoal { .. } => {}
-        }
-    }
-
-    if first_diff == after_children.len() {
-        let next_cropped_pre = before_children.get(first_diff).and_then(|c| match &c.label {
-            ContextNode::TurnRecord(rec) => rec.pre_turn_snapshot.clone(),
-            ContextNode::RootSession
-            | ContextNode::Byte0System { .. }
-            | ContextNode::UserGoal { .. }
-            | ContextNode::FoldedSection { .. }
-            | ContextNode::PinnedFileExcerpt { .. } => None,
-        });
-        if let (Some(pre_snap), Some(last_child)) = (next_cropped_pre, after_children.last_mut()) {
-            match &mut last_child.label {
-                ContextNode::TurnRecord(last_rec) => {
-                    if last_rec.post_turn_snapshot.is_none() {
-                        last_rec.post_turn_snapshot = Some(pre_snap);
-                    }
-                }
-                ContextNode::FoldedSection {
-                    post_node_snapshot, ..
-                }
-                | ContextNode::PinnedFileExcerpt {
-                    post_node_snapshot, ..
-                } => {
-                    if post_node_snapshot.is_none() {
-                        *post_node_snapshot = Some(pre_snap);
-                    }
-                }
-                ContextNode::RootSession
-                | ContextNode::Byte0System { .. }
-                | ContextNode::UserGoal { .. } => {}
-            }
-        }
-    }
-
-    Ok(RoseTree {
-        label: ContextNode::RootSession,
-        children: after_children,
-    })
-}
-
-/// Execute a single `Exo` turn (`ContextTree`/`ExoEpistemicState` × `JjSandbox<P>`)
-/// parametrically over any [`GuestExecPort`] (`InProcessGuestPort` in `< 1s` `proptest` suites
-/// and `ContainerGuestClient` in live `DeepSWE` Docker runs, `ADR-09`).
-pub async fn execute_gym_turn_step<P: GuestExecPort>(
-    sandbox: &mut JjSandbox<P>,
-    mut state: ExoEpisodeState,
-    demand: &ExecActionDemand<InklingExoIsaProtocol>,
-    bpe_encoder: &dyn PlainBpeEncoder,
-) -> Result<(ExoEpisodeState, ExoToolOutcome), RuntimeError> {
-    let pre_digest_commit = sandbox
-        .tracked_tree_digest()
-        .await
-        .ok()
-        .map(|d| d.jj_commit_id);
-    let ExoIsaTurnAction {
-        channel,
-        raw_payload,
-        ..
-    } = demand.completed_turn.action.clone();
-    let turn_idx = u32::try_from(demand.turn_index).unwrap_or(u32::MAX);
-    let turn_id = TurnId(turn_idx);
-    let pre_snap = Some(SnapshotId::new(format!("pre_t{}", demand.turn_index)));
-
-    let (parsed_call_opt, outcome) = match parse_channel_payload(channel, &raw_payload) {
-        Err(model_err) => {
-            let out = ExoToolOutcome::ModelError {
-                channel,
-                error: model_err,
-            };
-            let rec = build_turn_record_node(
-                turn_id,
-                pre_snap,
-                demand,
-                placeholder_call_for_failed_decode(channel, &raw_payload),
-                out.clone(),
-                bpe_encoder,
-            )?;
-            state.context_tree.children.push(RoseTree {
-                label: ContextNode::TurnRecord(Box::new(rec)),
-                children: Vec::new(),
-            });
-            (None, out)
-        }
-        Ok(ExoToolCall::Fold(fold_req)) => match parse_fold_program(&fold_req.script) {
-            Err(err) => {
-                let call_val = ExoToolCall::Fold(fold_req);
-                let out = ExoToolOutcome::ModelError {
-                    channel: ExoChannel::Fold,
-                    error: err,
-                };
-                let rec = build_turn_record_node(
-                    turn_id,
-                    pre_snap,
-                    demand,
-                    call_val.clone(),
-                    out.clone(),
-                    bpe_encoder,
-                )?;
-                state.context_tree.children.push(RoseTree {
-                    label: ContextNode::TurnRecord(Box::new(rec)),
-                    children: Vec::new(),
-                });
-                (Some(call_val), out)
-            }
-            Ok(prog) => {
-                let mut pin_cache: Vec<(
-                    LineSpanSpec,
-                    Result<FileSpanExcerpt, ModelVisibleToolError>,
-                )> = Vec::new();
-                let mut requested_spans = Vec::new();
-                for stmt in &prog.statements {
-                    match stmt {
-                        FoldStmt::RetentionChain { steps } => {
-                            for step in steps {
-                                if let FoldExpr::PinFile { path, lo, hi } = step {
-                                    requested_spans.push(LineSpanSpec {
-                                        path: path.clone(),
-                                        lo: Some(*lo),
-                                        hi: Some(*hi),
-                                    });
-                                }
-                            }
-                        }
-                        FoldStmt::SliceReadExcerpt { path, lo, hi, .. } => {
-                            requested_spans.push(LineSpanSpec {
-                                path: path.clone(),
-                                lo: Some(*lo),
-                                hi: Some(*hi),
-                            });
-                        }
-                        FoldStmt::DeleteTurns { .. } => {}
-                    }
-                }
-                for spec in requested_spans {
-                    let rd = sandbox
-                        .port()
-                        .exec_guest_op(GuestOp::Read(ReadRequest {
-                            spans: NonEmptyVec::singleton(spec.clone()),
-                        }))
-                        .await
-                        .map_err(|e| RuntimeError::DomainEnv(Box::new(e)))?;
-                    match rd {
-                        GuestOpReply::ReadDone { excerpts, .. } => {
-                            if let Some(first) = excerpts.into_iter().next() {
-                                pin_cache.push((spec, Ok(first)));
-                            }
-                        }
-                        GuestOpReply::ModelError(err) => {
-                            pin_cache.push((spec, Err(err)));
-                        }
-                        GuestOpReply::Handshaken { .. }
-                        | GuestOpReply::RgDone { .. }
-                        | GuestOpReply::EditDone { .. }
-                        | GuestOpReply::PythonDone(_)
-                        | GuestOpReply::CommandDone(_)
-                        | GuestOpReply::DirModesCaptured { .. }
-                        | GuestOpReply::DirModesRestored
-                        | GuestOpReply::Cancelled { .. }
-                        | GuestOpReply::ShuttingDown
-                        | GuestOpReply::OsError { .. } => {}
-                    }
-                }
-                let eval_res = evaluate_fold_program(
-                    &state.context_tree,
-                    &prog,
-                    |spec| {
-                        pin_cache
-                            .iter()
-                            .find(|(s, _)| s == spec)
-                            .map(|(_, res)| res.clone())
-                            .unwrap_or_else(|| {
-                                Err(ModelVisibleToolError::PathNotFound {
-                                    path: spec.path.to_string(),
-                                })
-                            })
-                    },
-                    |txt| bpe_encoder.encode_plain(txt),
-                );
-                let call_val = ExoToolCall::Fold(fold_req);
-                match eval_res {
-                    Ok(mut new_tree) => {
-                        let has_post_goal_tokens =
-                            new_tree.children.iter().any(|child| match &child.label {
-                                ContextNode::RootSession
-                                | ContextNode::Byte0System { .. }
-                                | ContextNode::UserGoal { .. } => false,
-                                ContextNode::TurnRecord(_)
-                                | ContextNode::FoldedSection { .. }
-                                | ContextNode::PinnedFileExcerpt { .. } => true,
-                            });
-                        if !has_post_goal_tokens {
-                            let wire_text = "## Folded\ncontext compacted".to_string();
-                            let plain = encode_plain_runtime(bpe_encoder, &wire_text)?;
-                            let tokens =
-                                FramedWireTokens::frame_role_text(ExoRoleEnvelope::Tool, &plain);
-                            new_tree.children.push(RoseTree {
-                                label: ContextNode::FoldedSection {
-                                    title: "Folded".to_string(),
-                                    markdown_body: "context compacted".to_string(),
-                                    wire_text,
-                                    tokens,
-                                    post_node_snapshot: None,
-                                },
-                                children: Vec::new(),
-                            });
-                        }
-                        state.context_tree = new_tree;
-                        let digest = sandbox
-                            .tracked_tree_digest()
-                            .await
-                            .map_err(|e| RuntimeError::DomainEnv(Box::new(e)))?;
-                        (
-                            Some(call_val),
-                            ExoToolOutcome::Ok {
-                                channel: ExoChannel::Fold,
-                                rendered_wire_body: "context folded".to_string(),
-                                tracked_tree_mutated: false,
-                                tracked_diff_nonempty_vs_base: digest.non_empty_vs_base,
-                                verification_passed: false,
-                                touched_paths: Vec::new(),
-                            },
-                        )
-                    }
-                    Err(err) => {
-                        let out = ExoToolOutcome::ModelError {
-                            channel: ExoChannel::Fold,
-                            error: err,
-                        };
-                        let rec = build_turn_record_node(
-                            turn_id,
-                            pre_snap,
-                            demand,
-                            call_val.clone(),
-                            out.clone(),
-                            bpe_encoder,
-                        )?;
-                        state.context_tree.children.push(RoseTree {
-                            label: ContextNode::TurnRecord(Box::new(rec)),
-                            children: Vec::new(),
-                        });
-                        (Some(call_val), out)
-                    }
-                }
-            }
-        },
-        Ok(ExoToolCall::Rewind(rewind_req)) => {
-            let call_val = ExoToolCall::Rewind(rewind_req.clone());
-            let exec_res = execute_exo_tool_call(sandbox, turn_id, &call_val)
-                .await
-                .map_err(|e| RuntimeError::DomainEnv(Box::new(e)))?;
-            match exec_res {
-                Ok(ok_out) => {
-                    state.context_tree = rewind_context_tree_to_turn(
-                        sandbox,
-                        &state.context_tree,
-                        rewind_req.to_turn,
-                        bpe_encoder,
-                    )
-                    .await?;
-                    let rec = build_turn_record_node(
-                        turn_id,
-                        None,
-                        demand,
-                        call_val.clone(),
-                        ok_out.clone(),
-                        bpe_encoder,
-                    )?;
-                    state.context_tree.children.push(RoseTree {
-                        label: ContextNode::TurnRecord(Box::new(rec)),
-                        children: Vec::new(),
-                    });
-                    (Some(call_val), ok_out)
-                }
-                Err(err) => {
-                    let out = ExoToolOutcome::ModelError {
-                        channel: ExoChannel::Rewind,
-                        error: err,
-                    };
-                    let rec = build_turn_record_node(
-                        turn_id,
-                        pre_snap,
-                        demand,
-                        call_val.clone(),
-                        out.clone(),
-                        bpe_encoder,
-                    )?;
-                    state.context_tree.children.push(RoseTree {
-                        label: ContextNode::TurnRecord(Box::new(rec)),
-                        children: Vec::new(),
-                    });
-                    (Some(call_val), out)
-                }
-            }
-        }
-        Ok(
-            call_val @ (ExoToolCall::Fork(_)
-            | ExoToolCall::MsgSubagent(_)
-            | ExoToolCall::MsgParent(_)
-            | ExoToolCall::Escalate(_)),
-        ) => {
-            let ch = call_val.channel();
-            let out = ExoToolOutcome::ModelError {
-                channel: ch,
-                error: ModelVisibleToolError::IllegalToolCall {
-                    tool: ch.as_str().to_string(),
-                    detail: format!(
-                        "`{ch}` requires multi-actor ActorScheduler execution (Station U3)"
-                    ),
-                },
-            };
-            let rec = build_turn_record_node(
-                turn_id,
-                pre_snap,
-                demand,
-                call_val.clone(),
-                out.clone(),
-                bpe_encoder,
-            )?;
-            state.context_tree.children.push(RoseTree {
-                label: ContextNode::TurnRecord(Box::new(rec)),
-                children: Vec::new(),
-            });
-            (None, out)
-        }
-        Ok(tool_call) => {
-            let ch = tool_call.channel();
-            let exec_res = execute_exo_tool_call(sandbox, turn_id, &tool_call)
-                .await
-                .map_err(|e| RuntimeError::DomainEnv(Box::new(e)))?;
-            let out = match exec_res {
-                Ok(ok_out) => ok_out,
-                Err(err) => ExoToolOutcome::ModelError {
-                    channel: ch,
-                    error: err,
-                },
-            };
-            let rec = build_turn_record_node(
-                turn_id,
-                pre_snap,
-                demand,
-                tool_call.clone(),
-                out.clone(),
-                bpe_encoder,
-            )?;
-            state.context_tree.children.push(RoseTree {
-                label: ContextNode::TurnRecord(Box::new(rec)),
-                children: Vec::new(),
-            });
-            (Some(tool_call), out)
-        }
-    };
-
-    let sealed_count = u32::try_from(sandbox.checkpoints().len()).unwrap_or(u32::MAX);
-    let collapsible = count_collapsible_turn_records(&state.context_tree);
-    let event = match &parsed_call_opt {
-        Some(call) => outcome_to_transition_event(call, &outcome, sealed_count, collapsible),
-        None => ExoTransitionEvent::ModelVisibleError {
-            channel: outcome.channel(),
-        },
-    };
-    state.epistemic =
-        advance(state.epistemic, &event).map_err(|e| RuntimeError::DomainEnv(Box::new(e)))?;
-    let next_posture = state.epistemic.posture;
-    state.update_uncommitted_dirty_state(
-        parsed_call_opt.as_ref(),
-        &outcome,
-        next_posture,
-        pre_digest_commit.as_deref(),
-    );
-
-    Ok((state, outcome))
-}
-
 fn current_unix_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
-/// Drive a multi-actor `Exo` coding episode via [`ActorScheduler`] over any [`GuestExecPort`] and
-/// [`WorkerTransport`], rewriting trailing Git instructions to `jj` and streaming every turn to
-/// `turns_stream.jsonl` + SQLite (`exo_episodes`, `exo_turns`).
-pub async fn run_actor_scheduler_gym_episode<P, W>(
+/// Execution options for [`run_actor_scheduler_gym_episode_with_options`].
+#[derive(Debug, Clone, Default)]
+pub struct GymEpisodeExecOptions {
+    pub kv_slot_prefix: Option<String>,
+    pub agent_timeout: Option<Duration>,
+    pub drop_slots_on_exit: bool,
+}
+
+/// Drive a multi-actor `Exo` coding episode via [`ActorScheduler`] with an optional internal
+/// `agent_timeout` deadline (preserving partial `turn_records` & `turns_executed` on timeout and
+/// always calling `deck.finish_episode`), `job{slot}_{actor}` `kv_slot` isolation, remote SSH/HTTP
+/// inline deflation safety, and `scheduler.run_receipt()`.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_actor_scheduler_gym_episode_with_options<P, W>(
     worker: &mut W,
     sandbox: JjSandbox<P>,
     episode_id: &str,
@@ -1101,6 +601,7 @@ pub async fn run_actor_scheduler_gym_episode<P, W>(
     cfg: &GymRunConfig,
     bpe_encoder: Arc<dyn PlainBpeEncoder>,
     trace_deck: Option<&GymTraceDeck>,
+    exec_opts: GymEpisodeExecOptions,
 ) -> Result<(JjSandbox<P>, SchedulerRunReceipt), GymError>
 where
     P: GuestExecPort,
@@ -1129,73 +630,221 @@ where
     let max_total_turns = u32::try_from(cfg.max_turns.max(1)).unwrap_or(u32::MAX);
     let sched_cfg = ActorSchedulerConfig {
         max_total_turns,
+        kv_slot_prefix: exec_opts.kv_slot_prefix.clone(),
+        capture_bundle_dir: cfg.capture_bundle_dir.clone(),
+        capture_anchor_kinds: if cfg.capture_bundle_dir.is_some() {
+            vec![ExoAnchorKind::CotEndHandoff]
+        } else {
+            Vec::new()
+        },
         ..ActorSchedulerConfig::default()
     };
 
-    let mut scheduler = ActorScheduler::boot_root(
+    let deadline = exec_opts
+        .agent_timeout
+        .map(|d| tokio::time::Instant::now() + d.max(Duration::from_millis(1)));
+
+    let mut scheduler = match ActorScheduler::boot_root(
         worker,
         sandbox,
         &rewritten_goal,
         cfg.effort,
-        sched_cfg,
+        sched_cfg.clone(),
         cfg.seed,
         bpe_encoder,
     )
-    .await?;
-    if let Some(vault_parent) = cfg
-        .turns_stream_jsonl
-        .as_deref()
-        .and_then(Path::parent)
-        .filter(|p| !p.as_os_str().is_empty())
-        .or_else(|| {
-            cfg.out_json
-                .as_deref()
-                .and_then(Path::parent)
-                .filter(|p| !p.as_os_str().is_empty())
-        })
+    .await
     {
-        scheduler = scheduler.with_deflation_vault_dir(vault_parent);
+        Ok(s) => s,
+        Err(boot_err) => {
+            if let Some(deck) = trace_deck {
+                let _ = deck
+                    .finish_episode(episode_id, 0, WorktreePosture::Clean, None, None)
+                    .await;
+            }
+            return Err(boot_err.into());
+        }
+    };
+
+    let is_remote = is_remote_worker_target(cfg.worker_cmd.as_deref(), cfg.worker_url.as_deref());
+    if !is_remote {
+        if let Some(vault_parent) = cfg
+            .turns_stream_jsonl
+            .as_deref()
+            .and_then(Path::parent)
+            .filter(|p| !p.as_os_str().is_empty())
+            .or_else(|| {
+                cfg.out_json
+                    .as_deref()
+                    .and_then(Path::parent)
+                    .filter(|p| !p.as_os_str().is_empty())
+            })
+        {
+            scheduler = scheduler.with_deflation_vault_dir(vault_parent);
+        }
     }
 
-    while !scheduler.is_root_terminal() && scheduler.total_turns_executed() < sched_cfg.max_total_turns
+    let mut step_err: Option<GymError> = None;
+    while !scheduler.is_root_terminal()
+        && scheduler.total_turns_executed() < sched_cfg.max_total_turns
     {
-        let prev_count = scheduler.turn_records().len();
-        let batched = scheduler.step_runnable_siblings_batched(worker).await?;
-        let progressed = if !batched.is_empty() {
-            true
-        } else {
-            scheduler.step_next_turn(worker).await?.is_some()
-        };
-        if let Some(deck) = trace_deck {
-            let records: Vec<ActorTurnStreamRecord> =
-                scheduler.turn_records()[prev_count..].to_vec();
-            for rec in &records {
-                deck.record_turn(episode_id, rec).await?;
+        if let Some(dl) = deadline {
+            if tokio::time::Instant::now() >= dl {
+                break;
             }
         }
-        if !progressed {
+        let prev_count = scheduler.turn_records().len();
+
+        let step_res: Result<bool, GymError> = async {
+            let batched = match deadline {
+                Some(dl) => {
+                    let rem = dl.saturating_duration_since(tokio::time::Instant::now());
+                    if rem.is_zero() {
+                        return Ok(false);
+                    }
+                    match tokio::time::timeout(rem, scheduler.step_runnable_siblings_batched(worker))
+                        .await
+                    {
+                        Ok(res) => res?,
+                        Err(_) => return Ok(false),
+                    }
+                }
+                None => scheduler.step_runnable_siblings_batched(worker).await?,
+            };
+
+            if !batched.is_empty() {
+                return Ok(true);
+            }
+
+            match deadline {
+                Some(dl) => {
+                    let rem = dl.saturating_duration_since(tokio::time::Instant::now());
+                    if rem.is_zero() {
+                        return Ok(false);
+                    }
+                    match tokio::time::timeout(rem, scheduler.step_next_turn(worker)).await {
+                        Ok(res) => Ok(res?.is_some()),
+                        Err(_) => Ok(false),
+                    }
+                }
+                None => Ok(scheduler.step_next_turn(worker).await?.is_some()),
+            }
+        }
+        .await;
+
+        if let Some(deck) = trace_deck {
+            if scheduler.turn_records().len() > prev_count {
+                let records: Vec<ActorTurnStreamRecord> =
+                    scheduler.turn_records()[prev_count..].to_vec();
+                for rec in &records {
+                    if let Err(e) = deck.record_turn(episode_id, rec).await {
+                        step_err = Some(e);
+                        break;
+                    }
+                }
+            }
+        }
+
+        if step_err.is_some() {
             break;
+        }
+        match step_res {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(err) => {
+                step_err = Some(err);
+                break;
+            }
         }
     }
 
-    let receipt = scheduler.run_until_root_done(worker).await?;
+    let receipt = scheduler.run_receipt()?;
     if let Some(deck) = trace_deck {
-        deck.finish_episode(
-            episode_id,
-            receipt.total_turns_executed,
-            receipt.final_root_epistemic.posture,
-            None,
-            None,
-        )
-        .await?;
+        let finish_res = deck
+            .finish_episode(
+                episode_id,
+                receipt.total_turns_executed,
+                receipt.final_root_epistemic.posture,
+                None,
+                None,
+            )
+            .await;
+        if step_err.is_none() {
+            finish_res?;
+        }
+    }
+
+    if exec_opts.drop_slots_on_exit {
+        scheduler.drop_all_kv_slots(worker);
+    }
+
+    if let Some(err) = step_err {
+        scheduler.drop_all_kv_slots(worker);
+        return Err(err);
     }
 
     Ok((scheduler.into_sandbox(), receipt))
 }
 
+/// Drive a multi-actor `Exo` coding episode via [`ActorScheduler`] over any [`GuestExecPort`] and
+/// [`WorkerTransport`], rewriting trailing Git instructions to `jj` and streaming every turn to
+/// `turns_stream.jsonl` + SQLite (`exo_episodes`, `exo_turns`).
+pub async fn run_actor_scheduler_gym_episode<P, W>(
+    worker: &mut W,
+    sandbox: JjSandbox<P>,
+    episode_id: &str,
+    task: &DeepSweTaskSpec,
+    cfg: &GymRunConfig,
+    bpe_encoder: Arc<dyn PlainBpeEncoder>,
+    trace_deck: Option<&GymTraceDeck>,
+) -> Result<(JjSandbox<P>, SchedulerRunReceipt), GymError>
+where
+    P: GuestExecPort,
+    W: WorkerTransport + ?Sized,
+{
+    run_actor_scheduler_gym_episode_with_options(
+        worker,
+        sandbox,
+        episode_id,
+        task,
+        cfg,
+        bpe_encoder,
+        trace_deck,
+        GymEpisodeExecOptions::default(),
+    )
+    .await
+}
+
+fn drop_episode_kv_slots<W: WorkerTransport + ?Sized>(
+    worker: &mut W,
+    kv_slot_prefix: Option<&str>,
+    turn_records: &[ActorTurnStreamRecord],
+) {
+    let resolve_slot = |actor: &ActorId| -> String {
+        let node = ActorNodeId(actor.clone());
+        let base = node.default_kv_slot_id();
+        match kv_slot_prefix.map(str::trim) {
+            Some(prefix) if !prefix.is_empty() => format!("{prefix}_{base}"),
+            _ => base.to_string(),
+        }
+    };
+    let mut slots = std::collections::BTreeSet::new();
+    slots.insert(resolve_slot(&ActorId::root()));
+    for rec in turn_records {
+        slots.insert(resolve_slot(&rec.actor_id));
+    }
+    for slot in slots {
+        let _ = worker.drop_kv_slot(&slot);
+    }
+}
+
+/// Execute a full containerized `DeepSWE` task episode (`docker run -d --rm --network none` ->
+/// `ContainerGuestClient` -> `JjSandbox` -> `ActorScheduler` -> shielded `GymEpisodeFinalizer` ->
+/// `run_separate_verifier_container` -> optional `D1` `anchors.parquet` bundle) over any
+/// [`WorkerTransport`].
 #[allow(clippy::too_many_arguments)]
-async fn run_single_gym_task_async(
-    worker: &mut StdioQwenWorkerClient,
+pub async fn run_single_gym_task_with_worker<W: WorkerTransport + ?Sized>(
+    worker: &mut W,
     task: DeepSweTaskSpec,
     cfg: &GymRunConfig,
     bpe_encoder: Arc<dyn PlainBpeEncoder>,
@@ -1203,7 +852,15 @@ async fn run_single_gym_task_async(
     bins_dir: Option<&Path>,
     artifacts_root: &Path,
     trace_deck: Option<&GymTraceDeck>,
+    kv_slot_prefix: Option<String>,
 ) -> Result<GymEpisodeForensicPacket, GymError> {
+    let verified_bins = bins_dir.ok_or_else(|| GymError::InvalidStaticBinsBundle {
+        path: "<None>".to_string(),
+        detail: "run_single_gym_task requires a verified static-musl /opt/exo/bin directory"
+            .to_string(),
+    })?;
+    verify_exo_static_bins_dir(verified_bins)?;
+
     let seq = GYM_CONTAINER_SEQ.fetch_add(1, Ordering::Relaxed);
     let slug: String = task
         .task_id
@@ -1229,6 +886,7 @@ async fn run_single_gym_task_async(
     run_cmd.args([
         "run",
         "-d",
+        "--rm",
         "--name",
         &container_id,
         "--network",
@@ -1239,12 +897,9 @@ async fn run_single_gym_task_async(
         &mem_str,
         "-w",
         &task.workdir,
+        "-v",
     ]);
-    if let Some(host_bins) = bins_dir {
-        run_cmd
-            .arg("-v")
-            .arg(format!("{}:/opt/exo/bin:ro", host_bins.display()));
-    }
+    run_cmd.arg(format!("{}:/opt/exo/bin:ro", verified_bins.display()));
     run_cmd
         .arg(&task.task_image)
         .args(["sleep", &sleep_secs])
@@ -1266,31 +921,27 @@ async fn run_single_gym_task_async(
     }
 
     let initial_base_rev = task.base_git_rev.clone().unwrap_or_default();
-    let mut finalizer =
+    let mut finalizer = Some(
         GymEpisodeFinalizer::new(&task.task_id, &container_id, &initial_base_rev, &patch_path)
-            .with_workdir(&task.workdir);
+            .with_workdir(&task.workdir),
+    );
 
-    let guest_bin = Path::new("/opt/exo/bin/portia-exo-guest");
-    let guest_client =
-        ContainerGuestClient::connect_docker_exec(&container_id, &task.workdir, guest_bin).await?;
-    let sandbox = JjSandbox::init_or_attach(guest_client, WorkspaceLease::default()).await?;
-    if initial_base_rev.is_empty() {
-        finalizer = GymEpisodeFinalizer::new(
-            &task.task_id,
-            &container_id,
-            sandbox.base_git_rev(),
-            &patch_path,
-        )
-        .with_workdir(&task.workdir);
-    }
+    let is_remote = is_remote_worker_target(cfg.worker_cmd.as_deref(), cfg.worker_url.as_deref());
 
-    let (fallback_env, _) =
-        build_initial_exo_episode_state(&task, cfg.effort, bpe_encoder.as_ref())?;
-    let timeout_dur = Duration::from_secs(task.agent_timeout_secs.max(1));
+    let episode_body_res: Result<(FinalizedPatchReceipt, SchedulerRunReceipt, Option<SiblingMiningReceipt>, Option<PathBuf>), GymError> = async {
+        let guest_bin = Path::new("/opt/exo/bin/portia-exo-guest");
+        let guest_client =
+            ContainerGuestClient::connect_docker_exec(&container_id, &task.workdir, guest_bin)
+                .await?;
+        let sandbox = JjSandbox::init_or_attach(guest_client, WorkspaceLease::default()).await?;
+        if initial_base_rev.is_empty() {
+            if let Some(ref mut fin) = finalizer {
+                fin.set_base_git_rev(sandbox.base_git_rev());
+            }
+        }
 
-    let run_res = tokio::time::timeout(
-        timeout_dur,
-        run_actor_scheduler_gym_episode(
+        let timeout_dur = Duration::from_secs(task.agent_timeout_secs.max(1));
+        let (mut sb, receipt) = run_actor_scheduler_gym_episode_with_options(
             worker,
             sandbox,
             &episode_id,
@@ -1298,111 +949,114 @@ async fn run_single_gym_task_async(
             cfg,
             Arc::clone(&bpe_encoder),
             trace_deck,
-        ),
-    )
+            GymEpisodeExecOptions {
+                kv_slot_prefix: kv_slot_prefix.clone(),
+                agent_timeout: Some(timeout_dur),
+                drop_slots_on_exit: false,
+            },
+        )
+        .await?;
+
+        let mut sibling_mining: Option<SiblingMiningReceipt> = None;
+        if cfg.mine_siblings_k > 0 {
+            if let (Some(last_turn), Some(pre_state)) = (
+                receipt.turn_records.last(),
+                receipt.last_turn_pre_state.as_ref(),
+            ) {
+                if !last_turn.outcome_ok
+                    || last_turn.posture_after != WorktreePosture::VerifiedDiff
+                {
+                    let _ = sb.select_actor(&last_turn.actor_id);
+                    let slot_cfg = ActorSchedulerConfig {
+                        kv_slot_prefix: kv_slot_prefix.clone(),
+                        ..ActorSchedulerConfig::default()
+                    };
+                    let slot = slot_cfg.resolve_actor_kv_slot(&ActorNodeId(last_turn.actor_id.clone()));
+                    worker.select_kv_slot(slot.as_str());
+                    let pre_snap_id = SnapshotId::new(format!("{slot}_pre_t{}", last_turn.turn_id.0));
+                    let prefix_unchanged_tokens =
+                        flatten_token_tape(&pre_state.context_tree).total_tokens;
+                    let pre_epistemic = pre_state.epistemic.clone();
+                    let vault_opt = (!is_remote).then_some(artifacts_root);
+                    let mined = mine_visit41_siblings_at_turn_with_vault(
+                        &mut sb,
+                        worker,
+                        pre_state,
+                        last_turn.turn_id,
+                        &last_turn.pre_turn_jj_op_id,
+                        &pre_snap_id,
+                        prefix_unchanged_tokens,
+                        &receipt.last_turn_tokens,
+                        cfg.mine_siblings_k,
+                        cfg.seed,
+                        &Visit41WhiteningSpec::default(),
+                        tokenizer_harness,
+                        vault_opt,
+                        move |_idx, _ch, call_opt, _payload, outcome_opt, _ws_root| {
+                            let verified = is_verified_nonempty_diff_sibling_outcome(
+                                &pre_epistemic,
+                                call_opt.as_ref(),
+                                outcome_opt.as_ref(),
+                            );
+                            async move { Ok(verified) }
+                        },
+                    )
+                    .await?;
+                    let _ = sb.select_actor(&ActorId::root());
+                    sibling_mining = Some(mined);
+                }
+            }
+        }
+
+        let mut visit48_sidecar_path: Option<PathBuf> = None;
+        if let Some(ref sidecar_dir) = cfg.visit48_sidecar_dir {
+            std::fs::create_dir_all(sidecar_dir)?;
+            let sidecar_target = sidecar_dir.join(format!("{}.visit48.safetensors", task.task_id));
+            let all_visits: Vec<VisitStepIndex> = (0usize..48).map(VisitStepIndex::new).collect();
+            let flattened = flatten_token_tape(&receipt.final_root_context_tree);
+            let root_slot = ActorSchedulerConfig {
+                kv_slot_prefix: kv_slot_prefix.clone(),
+                ..ActorSchedulerConfig::default()
+            }
+            .resolve_actor_kv_slot(&ActorNodeId::root());
+            worker.select_kv_slot(root_slot.as_str());
+            let sidecar_out = worker.capture_visit48_sidecar(
+                sidecar_target,
+                all_visits,
+                flattened.spans,
+                16,
+            )?;
+            visit48_sidecar_path = Some(sidecar_out.output_safetensors_path);
+        }
+
+        drop_episode_kv_slots(worker, kv_slot_prefix.as_deref(), &receipt.turn_records);
+
+        let fin = finalizer
+            .take()
+            .expect("finalizer must remain armed until episode completion")
+            .with_sandbox(Arc::new(sb));
+        let patch_receipt = fin.finalize_shielded().await?;
+        Ok((patch_receipt, receipt, sibling_mining, visit48_sidecar_path))
+    }
     .await;
 
-    let (
-        mut reclaimed_sb_opt,
-        final_epistemic,
-        final_tree,
-        turn_records,
-        turns_executed,
-        last_turn_pre_state,
-        last_turn_tokens,
-    ) = match run_res {
-        Ok(Ok((sb, receipt))) => (
-            Some(sb),
-            receipt.final_root_epistemic,
-            receipt.final_root_context_tree,
-            receipt.turn_records,
-            receipt.total_turns_executed,
-            receipt.last_turn_pre_state,
-            receipt.last_turn_tokens,
-        ),
-        Err(_) => (
-            None,
-            fallback_env.epistemic,
-            fallback_env.context_tree,
-            Vec::new(),
-            0,
-            None,
-            Vec::new(),
-        ),
-        Ok(Err(fatal_err)) => {
-            let _ = finalizer.finalize_shielded().await;
-            return Err(fatal_err);
+    let (patch_receipt, receipt, sibling_mining, visit48_sidecar_path) = match episode_body_res {
+        Ok(tuple) => tuple,
+        Err(err) => {
+            drop_episode_kv_slots(worker, kv_slot_prefix.as_deref(), &[]);
+            if let Some(fin) = finalizer.take() {
+                let _ = fin.finalize_shielded().await;
+            }
+            return Err(err);
         }
     };
 
-    let mut sibling_mining: Option<SiblingMiningReceipt> = None;
-    if cfg.mine_siblings_k > 0 {
-        if let (Some(sb), Some(last_turn), Some(pre_state)) = (
-            reclaimed_sb_opt.as_mut(),
-            turn_records.last(),
-            last_turn_pre_state.as_ref(),
-        ) {
-            if !last_turn.outcome_ok
-                || last_turn.posture_after != WorktreePosture::VerifiedDiff
-            {
-                let _ = sb.select_actor(&last_turn.actor_id);
-                let slot = ActorNodeId(last_turn.actor_id.clone()).default_kv_slot_id();
-                worker.select_kv_slot(slot.as_str());
-                let pre_snap_id = SnapshotId::new(format!("{slot}_pre_t{}", last_turn.turn_id.0));
-                let prefix_unchanged_tokens =
-                    flatten_token_tape(&pre_state.context_tree).total_tokens;
-                let pre_epistemic = pre_state.epistemic.clone();
-                let mined = mine_visit41_siblings_at_turn_with_vault(
-                    sb,
-                    worker,
-                    pre_state,
-                    last_turn.turn_id,
-                    &last_turn.pre_turn_jj_op_id,
-                    &pre_snap_id,
-                    prefix_unchanged_tokens,
-                    &last_turn_tokens,
-                    cfg.mine_siblings_k,
-                    cfg.seed,
-                    &Visit41WhiteningSpec::default(),
-                    tokenizer_harness,
-                    Some(artifacts_root),
-                    move |_idx, _ch, call_opt, _payload, outcome_opt, _ws_root| {
-                        let verified = is_verified_nonempty_diff_sibling_outcome(
-                            &pre_epistemic,
-                            call_opt.as_ref(),
-                            outcome_opt.as_ref(),
-                        );
-                        async move { Ok(verified) }
-                    },
-                )
-                .await?;
-                let _ = sb.select_actor(&ActorId::root());
-                sibling_mining = Some(mined);
-            }
-        }
-    }
-
-    let mut visit48_sidecar_path: Option<PathBuf> = None;
-    if let Some(ref sidecar_dir) = cfg.visit48_sidecar_dir {
-        std::fs::create_dir_all(sidecar_dir)?;
-        let sidecar_target = sidecar_dir.join(format!("{}.visit48.safetensors", task.task_id));
-        let all_visits: Vec<VisitStepIndex> = (0usize..48).map(VisitStepIndex::new).collect();
-        let flattened = flatten_token_tape(&final_tree);
-        if worker
-            .capture_visit48_sidecar(sidecar_target.clone(), all_visits, flattened.spans, 16)
-            .is_ok()
-        {
-            visit48_sidecar_path = Some(sidecar_target);
-        }
-    }
-
-    if let Some(sb) = reclaimed_sb_opt {
-        finalizer = finalizer.with_sandbox(Arc::new(sb));
-    }
-
-    let patch_receipt = finalizer.finalize_shielded().await?;
     let verifier_receipt =
         Some(run_separate_verifier_container(&task, &patch_receipt.patch_path).await?);
+
+    let episode_passed = verifier_receipt
+        .as_ref()
+        .map(|vr| vr.verdict == GymVerifierVerdict::Passed);
 
     if let Some(deck) = trace_deck {
         let (reward_opt, verdict_str) = match &verifier_receipt {
@@ -1417,25 +1071,54 @@ async fn run_single_gym_task_async(
         };
         deck.finish_episode(
             &episode_id,
-            turns_executed,
-            final_epistemic.posture,
+            receipt.total_turns_executed,
+            receipt.final_root_epistemic.posture,
             reward_opt,
             verdict_str,
         )
         .await?;
     }
 
+    if let Some(ref bundle_dir) = cfg.capture_bundle_dir {
+        let arm_label = cfg
+            .cartridge
+            .as_deref()
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+            .unwrap_or("base");
+        write_episode_anchors_parquet(
+            bundle_dir,
+            &episode_id,
+            &task.task_id,
+            arm_label,
+            &[ExoAnchorKind::CotEndHandoff],
+            &receipt.turn_records,
+            episode_passed,
+        )?;
+    }
+
     let mut packet = build_gym_forensic_packet(
         &task.task_id,
-        turns_executed,
-        final_epistemic,
+        receipt.total_turns_executed,
+        receipt.final_root_epistemic,
         patch_receipt,
         verifier_receipt,
         visit48_sidecar_path,
     );
-    packet.actor_turn_records = turn_records;
+    packet.actor_turn_records = receipt.turn_records;
     packet.sibling_mining = sibling_mining;
     Ok(packet)
+}
+
+fn parse_cuda_visible_devices_shards() -> Vec<String> {
+    let Ok(raw) = std::env::var("CUDA_VISIBLE_DEVICES") else {
+        return Vec::new();
+    };
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "-1")
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Execute `portia-lab gym` (`--import-from-deepswe` offline manifest export or containerized task sweep).
@@ -1472,10 +1155,10 @@ pub fn run_gym_command(cfg: &GymRunConfig) -> Result<GymSweepReport, GymError> {
 
     let manifest = load_gym_manifest_json(manifest_path)?;
     let tasks = manifest.select_tasks_with_vault_guard(&cfg.suite, cfg.unseal_blind_83)?;
+    let verified_bins_dir = resolve_and_verify_exo_static_bins_dir()?;
     let (bpe_encoder, tok_path) = resolve_plain_bpe_encoder_for_model(&cfg.model)?;
     let tok_harness_arc = Arc::new(TokenizerHarness::from_hf_tokenizer_json(&tok_path).ok());
     let eff_jobs = cfg.jobs.max(1).min(tasks.len().max(1));
-    let bins_dir = resolve_exo_static_bins_dir();
 
     let artifacts_temp = tempfile::tempdir()?;
     let artifacts_root = match &cfg.out_json {
@@ -1488,8 +1171,26 @@ pub fn run_gym_command(cfg: &GymRunConfig) -> Result<GymSweepReport, GymError> {
     std::fs::create_dir_all(&artifacts_root)?;
 
     let cfg_arc = Arc::new(cfg.clone());
-    let bins_arc = Arc::new(bins_dir);
+    let bins_arc = Arc::new(verified_bins_dir);
     let artifacts_arc = Arc::new(artifacts_root);
+
+    let http_url_opt = cfg
+        .worker_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            cfg.worker_cmd
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && is_http_worker_url(s))
+                .map(str::to_owned)
+        });
+    let cuda_shards = parse_cuda_visible_devices_shards();
+    let has_multi_gpu_sharding =
+        http_url_opt.is_none() && cfg.worker_cmd.is_none() && cuda_shards.len() >= 2;
+    let share_single_worker = http_url_opt.is_some() || (eff_jobs > 1 && !has_multi_gpu_sharding);
 
     let episodes: Vec<GymEpisodeForensicPacket> = run_on_lab_runtime(async {
         let trace_deck = Arc::new(
@@ -1499,30 +1200,134 @@ pub fn run_gym_command(cfg: &GymRunConfig) -> Result<GymSweepReport, GymError> {
             )
             .await?,
         );
-        let cfg_spawn = Arc::clone(&cfg_arc);
-        let workers = prewarm_workers(eff_jobs, move |slot, total_jobs| {
-            let slot_trace =
-                worker_slot_trace_jsonl(cfg_spawn.trace_jsonl.as_deref(), slot, total_jobs);
-            let launch_opts = WorkerLaunchOptions {
-                model_family: Some("inkling".to_string()),
-                allow_cartridge_model_mismatch: false,
-                trace_jsonl: slot_trace,
+
+        let workers: Vec<(usize, ConfiguredWorkerClient)> = if let Some(ref http_url) = http_url_opt
+        {
+            let cfg_http = Arc::clone(&cfg_arc);
+            let url_owned = http_url.clone();
+            let base_http = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+                let launch_opts = WorkerLaunchOptions {
+                    model_family: Some("inkling".to_string()),
+                    allow_cartridge_model_mismatch: false,
+                    trace_jsonl: cfg_http.trace_jsonl.clone(),
+                };
+                let cart_label = resolve_default_cartridge_label_for_model(
+                    &cfg_http.model,
+                    cfg_http.cartridge.as_deref(),
+                );
+                let client = connect_configured_http_worker(
+                    &cfg_http.model,
+                    cfg_http.cartridge.as_deref(),
+                    &url_owned,
+                    &cart_label,
+                    false,
+                    &launch_opts,
+                )?;
+                Ok(client)
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("HTTP worker connect panicked: {e}"))??;
+
+            (0..eff_jobs)
+                .map(|slot| {
+                    (
+                        slot,
+                        ConfiguredWorkerClient::Http(
+                            base_http.fork_kv_slot(format!("job{slot}_root")),
+                        ),
+                    )
+                })
+                .collect()
+        } else if share_single_worker {
+            let cfg_shared = Arc::clone(&cfg_arc);
+            let single_stdio = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+                let launch_opts = WorkerLaunchOptions {
+                    model_family: Some("inkling".to_string()),
+                    allow_cartridge_model_mismatch: false,
+                    trace_jsonl: cfg_shared.trace_jsonl.clone(),
+                };
+                let cart_label = resolve_default_cartridge_label_for_model(
+                    &cfg_shared.model,
+                    cfg_shared.cartridge.as_deref(),
+                );
+                let w = spawn_configured_worker(
+                    &cfg_shared.model,
+                    cfg_shared.cartridge.as_deref(),
+                    cfg_shared.worker_cmd.as_deref(),
+                    &cart_label,
+                    false,
+                    &launch_opts,
+                )?;
+                Ok(w)
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("shared stdio worker spawn panicked: {e}"))??;
+
+            let shared_arc = Arc::new(Mutex::new(single_stdio));
+            (0..eff_jobs)
+                .map(|slot| {
+                    (
+                        slot,
+                        ConfiguredWorkerClient::SharedStdio(SharedStdioWorkerHandle::new(
+                            Arc::clone(&shared_arc),
+                            format!("job{slot}_root"),
+                        )),
+                    )
+                })
+                .collect()
+        } else {
+            let cfg_spawn = Arc::clone(&cfg_arc);
+            let shards = cuda_shards.clone();
+            let actual_pool_jobs = if shards.len() >= 2 {
+                eff_jobs.min(shards.len())
+            } else {
+                eff_jobs
             };
-            let cart_label = resolve_default_cartridge_label_for_model(
-                &cfg_spawn.model,
-                cfg_spawn.cartridge.as_deref(),
-            );
-            let w = spawn_configured_worker(
-                &cfg_spawn.model,
-                cfg_spawn.cartridge.as_deref(),
-                cfg_spawn.worker_cmd.as_deref(),
-                &cart_label,
-                false,
-                &launch_opts,
-            )?;
-            Ok(w)
-        })
-        .await?;
+            prewarm_workers(actual_pool_jobs, move |slot, total_jobs| {
+                let slot_trace =
+                    worker_slot_trace_jsonl(cfg_spawn.trace_jsonl.as_deref(), slot, total_jobs);
+                let launch_opts = WorkerLaunchOptions {
+                    model_family: Some("inkling".to_string()),
+                    allow_cartridge_model_mismatch: false,
+                    trace_jsonl: slot_trace,
+                };
+                let cart_label = resolve_default_cartridge_label_for_model(
+                    &cfg_spawn.model,
+                    cfg_spawn.cartridge.as_deref(),
+                );
+                let w = if shards.len() >= 2 {
+                    let gpu_id = &shards[slot % shards.len()];
+                    let (py_bin, argv) = portia_runtime::resolve_default_worker_argv(
+                        &cfg_spawn.model,
+                        cfg_spawn.cartridge.as_deref(),
+                    )?;
+                    let mut cmd_str = format!("CUDA_VISIBLE_DEVICES={gpu_id} {py_bin:?}");
+                    for arg in argv {
+                        cmd_str.push(' ');
+                        cmd_str.push_str(&format!("{arg:?}"));
+                    }
+                    spawn_configured_worker(
+                        &cfg_spawn.model,
+                        cfg_spawn.cartridge.as_deref(),
+                        Some(&cmd_str),
+                        &cart_label,
+                        false,
+                        &launch_opts,
+                    )?
+                } else {
+                    spawn_configured_worker(
+                        &cfg_spawn.model,
+                        cfg_spawn.cartridge.as_deref(),
+                        cfg_spawn.worker_cmd.as_deref(),
+                        &cart_label,
+                        false,
+                        &launch_opts,
+                    )?
+                };
+                Ok(ConfiguredWorkerClient::Stdio(w))
+            })
+            .await?
+        };
 
         let cfg_work = Arc::clone(&cfg_arc);
         let bpe_work = Arc::clone(&bpe_encoder);
@@ -1530,25 +1335,28 @@ pub fn run_gym_command(cfg: &GymRunConfig) -> Result<GymSweepReport, GymError> {
         let bins_work = Arc::clone(&bins_arc);
         let art_work = Arc::clone(&artifacts_arc);
         let deck_work = Arc::clone(&trace_deck);
+        let use_slot_prefix = share_single_worker || eff_jobs > 1;
 
         let (results, _returned_workers) =
-            run_with_prewarmed_workers(workers, tasks, move |worker, _slot, task| {
+            run_with_prewarmed_workers(workers, tasks, move |worker, slot, task| {
                 let cfg_ref = Arc::clone(&cfg_work);
                 let bpe_ref = Arc::clone(&bpe_work);
                 let tok_ref = Arc::clone(&tok_work);
                 let bins_ref = Arc::clone(&bins_work);
                 let art_ref = Arc::clone(&art_work);
                 let deck_ref = Arc::clone(&deck_work);
+                let prefix_opt = use_slot_prefix.then(|| format!("job{slot}"));
                 run_on_lab_runtime(async move {
-                    let pkt = run_single_gym_task_async(
+                    let pkt = run_single_gym_task_with_worker(
                         worker,
                         task,
                         &cfg_ref,
                         bpe_ref,
                         tok_ref.as_ref().as_ref(),
-                        bins_ref.as_deref(),
+                        Some(bins_ref.as_path()),
                         &art_ref,
                         Some(deck_ref.as_ref()),
+                        prefix_opt,
                     )
                     .await?;
                     Ok(pkt)

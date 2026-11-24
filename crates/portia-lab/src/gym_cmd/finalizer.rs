@@ -508,9 +508,18 @@ impl GymEpisodeFinalizer {
         &self.base_git_rev
     }
 
+    pub fn set_base_git_rev(&mut self, base_git_rev: impl Into<String>) {
+        self.base_git_rev = base_git_rev.into();
+    }
+
     #[must_use]
     pub fn patch_output_path(&self) -> &Path {
         &self.patch_output_path
+    }
+
+    #[must_use]
+    pub const fn is_finalized(&self) -> bool {
+        self.disarmed
     }
 
     /// Export `model.patch` inside a detached `tokio::spawn` task shielded from an expired episode

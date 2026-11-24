@@ -69,6 +69,8 @@ pub enum HarnessInternalError {
     #[error(transparent)]
     CoreProtocol(#[from] portia_core::CoreProtocolError),
     #[error(transparent)]
+    TokenFraming(#[from] portia_core::exo::TokenFramingError),
+    #[error(transparent)]
     ActorId(#[from] ActorIdError),
     #[error(transparent)]
     RelPath(#[from] RelPathError),

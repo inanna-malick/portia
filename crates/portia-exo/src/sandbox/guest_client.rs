@@ -295,7 +295,7 @@ impl ContainerGuestClient {
             "-w",
             &ws_str,
             "-e",
-            "PATH=/opt/exo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            "PORTIA_EXO_BINS_DIR=/opt/exo/bin",
             &cid,
         ])
         .arg(guest_bin_path)

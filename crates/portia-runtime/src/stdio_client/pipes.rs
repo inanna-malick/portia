@@ -32,20 +32,50 @@ use std::time::Duration;
 
 /// Default per-RPC timeout (`300s`, overridable via `PORTIA_WORKER_TIMEOUT_SECS`).
 pub const DEFAULT_WORKER_RPC_TIMEOUT_SECS: u64 = 300;
+/// Default Inkling span-level RPC timeout (`1800s` for `GenerateSpan` / `GenerateSpanBatch` / `CaptureVisit48Sidecar`).
+pub const DEFAULT_INKLING_SPAN_RPC_TIMEOUT_SECS: u64 = 1800;
 /// Maximum single JSONL line accepted from the Python worker stdout (`8 MiB`).
 pub const MAX_WORKER_LINE_BYTES: usize = 8 * 1024 * 1024;
 const WORKER_STDOUT_CHANNEL_BOUND: usize = 64;
 const MAX_STDERR_TAIL_LINES: usize = 32;
 
-pub(super) fn default_worker_rpc_timeout() -> Duration {
+pub(super) fn default_worker_rpc_timeout_with_flag() -> (Duration, bool) {
     if let Ok(raw) = std::env::var("PORTIA_WORKER_TIMEOUT_SECS") {
         if let Ok(secs) = raw.trim().parse::<u64>() {
             if secs > 0 {
-                return Duration::from_secs(secs);
+                return (Duration::from_secs(secs), true);
             }
         }
     }
-    Duration::from_secs(DEFAULT_WORKER_RPC_TIMEOUT_SECS)
+    (Duration::from_secs(DEFAULT_WORKER_RPC_TIMEOUT_SECS), false)
+}
+
+pub(super) fn effective_timeout_for_request(
+    base_timeout: Duration,
+    explicit_override: bool,
+    req: &WorkerRequest,
+) -> Duration {
+    if explicit_override {
+        return base_timeout;
+    }
+    match req {
+        WorkerRequest::GenerateSpan { .. }
+        | WorkerRequest::GenerateSpanBatch { .. }
+        | WorkerRequest::CaptureVisit48Sidecar { .. } => {
+            base_timeout.max(Duration::from_secs(DEFAULT_INKLING_SPAN_RPC_TIMEOUT_SECS))
+        }
+        WorkerRequest::RuntimeMetadata
+        | WorkerRequest::ResetSession
+        | WorkerRequest::ResetTaskState
+        | WorkerRequest::Prefill { .. }
+        | WorkerRequest::SampleToken { .. }
+        | WorkerRequest::ConsumeToken { .. }
+        | WorkerRequest::ReplayFromSnapshot { .. }
+        | WorkerRequest::SpliceKvSlot { .. }
+        | WorkerRequest::CloneKvSlot { .. }
+        | WorkerRequest::DropKvSlot { .. }
+        | WorkerRequest::PageInactiveSlots { .. } => base_timeout,
+    }
 }
 
 pub(super) fn apply_runtime_ld_library_path(cmd: &mut Command) {

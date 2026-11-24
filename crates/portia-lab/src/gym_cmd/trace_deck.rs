@@ -5,13 +5,15 @@
 use super::error::GymError;
 use lark_bpe_proptest::{FirstUnforcedLocus, GrammarUnderTest, GrammarVerifier, TokenizerHarness};
 use portia_compiler::inkling::EMPIRICAL_OUTLIER_COORDS;
+use portia_compiler::model_identity::resolve_default_worker_python;
 use portia_core::coords::{LoopSiteCoord, VisitIndex};
 use portia_core::exo::{
-    ExoChannel, ExoIsaBranchSpec, SnapshotId, Visit41DeflationWireSpec,
-    INKLING_NATURAL_VOCAB_LIMIT, TOK_CONTENT_THINKING, TOK_END_MESSAGE, TOK_MESSAGE_MODEL,
-    TOK_MODEL_END_SAMPLING,
+    ExoAnchorKind, ExoChannel, ExoIsaBranchSpec, ParquetSafetensorsBundlePaths, SnapshotId,
+    Visit41DeflationWireSpec, INKLING_NATURAL_VOCAB_LIMIT, TOK_CONTENT_THINKING, TOK_END_MESSAGE,
+    TOK_MESSAGE_MODEL, TOK_MODEL_END_SAMPLING,
 };
 use portia_core::relay::protocol::InklingExoIsaProtocol;
+use portia_core::relay::RelayPhase;
 use portia_core::{CoalgebraDomainEnv, GrammarCartridgeSpec, LayerIndex};
 use portia_exo::sandbox::{execute_exo_tool_call, GuestExecPort, JjSandbox};
 use portia_exo::scheduler::{ActorTurnStreamRecord, PenSpanWindow};
@@ -1083,7 +1085,10 @@ where
                                 error: model_err,
                             }),
                         ),
-                        Err(_) => (Some(call), None),
+                        Err(harness_err) => {
+                            let _ = sandbox.rewind_to_op(&tip_digest.jj_op_id).await;
+                            return Err(GymError::ExoHarness(harness_err));
+                        }
                     }
                 }
                 Err(_) => (None, None),
@@ -1192,3 +1197,231 @@ where
     )
     .await
 }
+
+fn anchors_parquet_write_lock() -> &'static std::sync::Mutex<()> {
+    static LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+}
+
+const PYARROW_ANCHORS_WRITER_SCRIPT: &str = r#"
+import json
+import os
+import sys
+import threading
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+out_pq = sys.argv[1]
+payload = json.loads(sys.stdin.read())
+incoming_rows = payload.get("rows", [])
+
+schema = pa.schema([
+    ("anchor_id", pa.int64()),
+    ("anchor_kind", pa.string()),
+    ("arm", pa.string()),
+    ("episode_id", pa.string()),
+    ("task_id", pa.string()),
+    ("actor_id", pa.string()),
+    ("actor_path", pa.string()),
+    ("role_stance", pa.string()),
+    ("turn_seq", pa.int64()),
+    ("turn_id", pa.int64()),
+    ("tok_idx", pa.int64()),
+    ("channel", pa.string()),
+    ("posture_after", pa.string()),
+    ("mutated", pa.bool_()),
+    ("bounced", pa.bool_()),
+    ("h0_pass", pa.bool_()),
+    ("v41_whitened_max_lag4_cos", pa.float64()),
+    ("deflation_spec_sha16", pa.string()),
+    ("obs_preview", pa.string()),
+    ("payload_preview", pa.string()),
+])
+
+by_id = {}
+if os.path.isfile(out_pq) and os.path.getsize(out_pq) > 0:
+    existing_tbl = pq.read_table(out_pq)
+    for row in existing_tbl.to_pylist():
+        aid = row.get("anchor_id")
+        if aid is not None:
+            by_id[int(aid)] = row
+
+next_auto_id = (max(by_id.keys()) + 1) if by_id else 0
+for row in incoming_rows:
+    aid = row.get("anchor_id")
+    if aid is None:
+        aid = next_auto_id
+        next_auto_id += 1
+    else:
+        aid = int(aid)
+        if aid >= next_auto_id:
+            next_auto_id = aid + 1
+    row["anchor_id"] = aid
+    by_id[aid] = row
+
+sorted_rows = [by_id[k] for k in sorted(by_id.keys())]
+os.makedirs(os.path.dirname(os.path.abspath(out_pq)), exist_ok=True)
+table = pa.Table.from_pylist(sorted_rows, schema=schema)
+tmp_pq = f"{out_pq}.tmp.{os.getpid()}.{threading.get_ident()}"
+pq.write_table(table, tmp_pq)
+os.replace(tmp_pq, out_pq)
+"#;
+
+/// Write or atomically append episode turn anchor metadata into `<bundle_dir>/anchors.parquet`,
+/// aligned `0..N` with `ActorTurnStreamRecord::visit41_anchor_id` and `<bundle_dir>/states.safetensors` (`D1`).
+pub fn write_episode_anchors_parquet(
+    bundle_dir: &Path,
+    episode_id: &str,
+    task_id: &str,
+    arm_label: &str,
+    anchor_kinds: &[ExoAnchorKind],
+    turn_records: &[ActorTurnStreamRecord],
+    episode_passed: Option<bool>,
+) -> Result<PathBuf, GymError> {
+    let bundle = ParquetSafetensorsBundlePaths::from_bundle_dir(bundle_dir);
+    std::fs::create_dir_all(&bundle.bundle_dir)?;
+
+    let effective_kinds: Vec<ExoAnchorKind> = if anchor_kinds.is_empty() {
+        vec![ExoAnchorKind::CotEndHandoff]
+    } else {
+        anchor_kinds.to_vec()
+    };
+
+    let mut rows_json = Vec::with_capacity(turn_records.len() * effective_kinds.len());
+    for (idx, rec) in turn_records.iter().enumerate() {
+        let role_txt = serde_json::to_value(rec.role_stance)?
+            .as_str()
+            .unwrap_or("implementer")
+            .to_string();
+        let posture_txt = serde_json::to_value(rec.posture_after)?
+            .as_str()
+            .unwrap_or("clean")
+            .to_string();
+        let actor_str = rec.actor_id.as_str();
+        let actor_path = if actor_str == "root" {
+            "/root".to_string()
+        } else {
+            format!("/root/{actor_str}")
+        };
+        let handoff_tok_idx = rec
+            .bank_spans
+            .iter()
+            .find(|s| {
+                matches!(
+                    s.phase,
+                    RelayPhase::ModeLabel | RelayPhase::PostThinkingPrefill
+                )
+            })
+            .map_or_else(
+                || rec.bank_spans.last().map_or(0, |s| s.token_hi),
+                |s| s.token_lo,
+            );
+        let mutated = rec.outcome_ok
+            && matches!(
+                rec.channel,
+                ExoChannel::Edit | ExoChannel::Commit | ExoChannel::Rewind
+            )
+            && rec.jj_op_id != rec.pre_turn_jj_op_id;
+        let bounced = !rec.outcome_ok;
+        let h0_pass = episode_passed
+            .unwrap_or(rec.outcome_ok && rec.posture_after == WorktreePosture::VerifiedDiff);
+        let obs_preview = if !rec.outcome_ok && rec.posture_after == WorktreePosture::IntegrationUnverified
+        {
+            "integration_unverified".to_string()
+        } else if rec.outcome_ok {
+            format!("ok:{}", rec.posture_after_slug(&posture_txt))
+        } else {
+            format!("err:{}", rec.posture_after_slug(&posture_txt))
+        };
+
+        let base_aid_opt = rec.visit41_anchor_id;
+        let kinds_count = if base_aid_opt.is_some() {
+            effective_kinds.len()
+        } else {
+            1
+        };
+        for (k_offset, kind) in effective_kinds.iter().take(kinds_count).enumerate() {
+            let aid = base_aid_opt
+                .map(|b| b + i64::try_from(k_offset).unwrap_or(0))
+                .or_else(|| i64::try_from(idx).ok());
+            rows_json.push(serde_json::json!({
+                "anchor_id": aid,
+                "anchor_kind": kind.as_str(),
+                "arm": arm_label,
+                "episode_id": episode_id,
+                "task_id": task_id,
+                "actor_id": actor_str,
+                "actor_path": actor_path,
+                "role_stance": role_txt,
+                "turn_seq": i64::from(rec.global_step),
+                "turn_id": i64::from(rec.turn_id.0),
+                "tok_idx": i64::try_from(handoff_tok_idx).unwrap_or(0),
+                "channel": rec.channel.as_str(),
+                "posture_after": posture_txt,
+                "mutated": mutated,
+                "bounced": bounced,
+                "h0_pass": h0_pass,
+                "v41_whitened_max_lag4_cos": rec.v41_whitened_max_lag4_cos.map(f64::from),
+                "deflation_spec_sha16": rec.deflation_spec_sha16,
+                "obs_preview": obs_preview,
+                "payload_preview": "",
+            }));
+        }
+    }
+
+    let stdin_payload = serde_json::to_vec(&serde_json::json!({ "rows": rows_json }))?;
+    let ws_script = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../scripts/portia_inkling_stdio_worker.py");
+    let python_bin = resolve_default_worker_python(Some(&ws_script));
+
+    let _guard = anchors_parquet_write_lock()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    let mut child = std::process::Command::new(&python_bin)
+        .args([
+            "-c",
+            PYARROW_ANCHORS_WRITER_SCRIPT,
+            &bundle.anchors_parquet.to_string_lossy(),
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| GymError::ParquetBundleWrite {
+            path: bundle.anchors_parquet.display().to_string(),
+            detail: format!("failed spawning {python_bin}: {e}"),
+        })?;
+
+    if let Some(mut child_stdin) = child.stdin.take() {
+        child_stdin
+            .write_all(&stdin_payload)
+            .map_err(|e| GymError::ParquetBundleWrite {
+                path: bundle.anchors_parquet.display().to_string(),
+                detail: format!("failed writing stdin to pyarrow bridge: {e}"),
+            })?;
+    }
+
+    let out = child
+        .wait_with_output()
+        .map_err(|e| GymError::ParquetBundleWrite {
+            path: bundle.anchors_parquet.display().to_string(),
+            detail: format!("failed waiting on pyarrow bridge: {e}"),
+        })?;
+    if !out.status.success() {
+        return Err(GymError::ParquetBundleWrite {
+            path: bundle.anchors_parquet.display().to_string(),
+            detail: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        });
+    }
+
+    Ok(bundle.anchors_parquet)
+}
+
+trait TurnStreamPostureSlug {
+    fn posture_after_slug<'a>(&self, fallback: &'a str) -> &'a str {
+        fallback
+    }
+}
+
+impl TurnStreamPostureSlug for ActorTurnStreamRecord {}

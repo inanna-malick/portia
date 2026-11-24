@@ -1,6 +1,8 @@
 //! Live OS-pipe dumb-tensor client (`StdioQwenWorkerClient`), `kv_slot`-multiplexed
-//! [`SharedStdioWorkerHandle`], worker protocol, cartridge mount state, and launcher.
+//! [`SharedStdioWorkerHandle`], `:18880` HTTP worker client ([`HttpInklingWorkerClient`]),
+//! worker protocol, cartridge mount state, and launcher.
 
+mod http_client;
 mod launch;
 mod mount_state;
 mod pipes;
@@ -8,17 +10,23 @@ mod protocol;
 mod session_ops;
 
 pub use crate::error::WorkerFatalError;
+pub use http_client::{
+    is_http_worker_url, is_remote_http_worker_url, is_remote_worker_target,
+    normalize_worker_rpc_endpoints, ConfiguredWorkerClient, HttpInklingWorkerClient,
+};
 pub use launch::{
-    resolve_default_cartridge_label, resolve_default_cartridge_label_for_model,
-    resolve_default_worker_argv, resolve_default_worker_command,
-    resolve_explicit_cartridge_against_roots, spawn_configured_worker,
+    connect_configured_http_worker, is_inkling_worker_model, resolve_default_cartridge_label,
+    resolve_default_cartridge_label_for_model, resolve_default_worker_argv,
+    resolve_default_worker_command, resolve_explicit_cartridge_against_roots,
+    spawn_configured_worker, spawn_configured_worker_any,
 };
 pub use mount_state::{
     is_unpatched_base_cartridge_sentinel, validate_explicit_cartridge_path, CartridgeSelection,
     MountedCartridgeState, RuntimeProvenance,
 };
 pub use pipes::{
-    SharedStdioWorkerHandle, DEFAULT_WORKER_RPC_TIMEOUT_SECS, MAX_WORKER_LINE_BYTES,
+    SharedStdioWorkerHandle, DEFAULT_INKLING_SPAN_RPC_TIMEOUT_SECS,
+    DEFAULT_WORKER_RPC_TIMEOUT_SECS, MAX_WORKER_LINE_BYTES,
 };
 pub use protocol::{
     CaptureRequest, CaptureValues, CapturedLayerState, ClonedKvSlotOutcome, ConsumeTokenOutcome,
@@ -29,8 +37,9 @@ pub use protocol::{
 
 use crate::error::{Result, RuntimeError, WorkerLaunchError};
 use pipes::{
-    apply_runtime_ld_library_path, default_worker_rpc_timeout, merge_legacy_capture,
-    spawn_stderr_drain, spawn_stdout_line_reader,
+    apply_runtime_ld_library_path, default_worker_rpc_timeout_with_flag,
+    effective_timeout_for_request, merge_legacy_capture, spawn_stderr_drain,
+    spawn_stdout_line_reader,
 };
 use portia_compiler::model_identity::{
     is_executable_python_candidate, resolve_default_worker_python,
@@ -60,6 +69,8 @@ pub struct StdioQwenWorkerClient {
     stdout_rx: Receiver<std::io::Result<String>>,
     stderr_log: Arc<Mutex<Vec<String>>>,
     rpc_timeout: Duration,
+    rpc_timeout_explicit: bool,
+    own_process_group: bool,
     active_kv_slot: Option<String>,
     default_capture: CaptureRequest,
     captured_layer_trace: Vec<LayerMap<CapturedLayerState>>,
@@ -73,12 +84,27 @@ pub struct StdioQwenWorkerClient {
 
 impl Drop for StdioQwenWorkerClient {
     fn drop(&mut self) {
-        let _ = self.child.kill();
+        self.kill_child_tree();
         let _ = self.child.wait();
     }
 }
 
 impl StdioQwenWorkerClient {
+    fn kill_child_tree(&mut self) {
+        #[cfg(unix)]
+        if self.own_process_group {
+            if let Ok(pgid) = i32::try_from(self.child.id()) {
+                if pgid > 0 {
+                    let _ = nix::sys::signal::killpg(
+                        nix::unistd::Pid::from_raw(pgid),
+                        nix::sys::signal::Signal::SIGKILL,
+                    );
+                }
+            }
+        }
+        let _ = self.child.kill();
+    }
+
     pub fn from_child(
         mut child: Child,
         mounted_cartridge: MountedCartridgeState,
@@ -97,12 +123,15 @@ impl StdioQwenWorkerClient {
             .stderr
             .take()
             .ok_or(WorkerLaunchError::MissingChildPipe { pipe: "stderr" })?;
+        let (rpc_timeout, rpc_timeout_explicit) = default_worker_rpc_timeout_with_flag();
         Ok(Self {
             child,
             stdin,
             stdout_rx: spawn_stdout_line_reader(stdout),
             stderr_log: spawn_stderr_drain(stderr),
-            rpc_timeout: default_worker_rpc_timeout(),
+            rpc_timeout,
+            rpc_timeout_explicit,
+            own_process_group: false,
             active_kv_slot: None,
             default_capture: CaptureRequest::none(),
             captured_layer_trace: Vec::new(),
@@ -122,17 +151,24 @@ impl StdioQwenWorkerClient {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
         apply_runtime_ld_library_path(&mut cmd);
         let child = cmd.spawn().map_err(|source| WorkerLaunchError::SpawnFailed {
             program: cmd_line.to_string(),
             source,
         })?;
-        Self::from_child(
+        let mut client = Self::from_child(
             child,
             MountedCartridgeState::ShellWorkerAllBanks,
             BTreeMap::new(),
             RuntimeProvenance::default(),
-        )
+        )?;
+        client.own_process_group = cfg!(unix);
+        Ok(client)
     }
 
     pub fn spawn_argv(
@@ -157,12 +193,20 @@ impl StdioQwenWorkerClient {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
         apply_runtime_ld_library_path(&mut cmd);
         let child = cmd.spawn().map_err(|source| WorkerLaunchError::SpawnFailed {
             program: format!("{resolved_program} {args:?}"),
             source,
         })?;
-        Self::from_child(child, mounted_cartridge, manifest_mode_grammars, provenance)
+        let mut client =
+            Self::from_child(child, mounted_cartridge, manifest_mode_grammars, provenance)?;
+        client.own_process_group = cfg!(unix);
+        Ok(client)
     }
 
     #[must_use]
@@ -185,6 +229,7 @@ impl StdioQwenWorkerClient {
     }
     pub fn set_rpc_timeout(&mut self, timeout: Duration) {
         self.rpc_timeout = timeout;
+        self.rpc_timeout_explicit = true;
     }
     pub fn set_default_capture(&mut self, capture: CaptureRequest) {
         self.default_capture = capture;
@@ -237,16 +282,18 @@ impl StdioQwenWorkerClient {
     ) -> Result<WorkerResponse> {
         let mut line = req.to_wire_json_with_slot(kv_slot)?;
         line.push('\n');
+        let timeout =
+            effective_timeout_for_request(self.rpc_timeout, self.rpc_timeout_explicit, req);
         if let Err(err) = self
             .stdin
             .write_all(line.as_bytes())
             .and_then(|()| self.stdin.flush())
         {
             self.broken_pipe = true;
-            let _ = self.child.kill();
+            self.kill_child_tree();
             return Err(WorkerFatalError::PipeWrite(err.to_string()).into());
         }
-        let resp_line = match self.stdout_rx.recv_timeout(self.rpc_timeout) {
+        let resp_line = match self.stdout_rx.recv_timeout(timeout) {
             Ok(Ok(s)) => s,
             Ok(Err(io_err)) => {
                 self.broken_pipe = true;
@@ -254,8 +301,8 @@ impl StdioQwenWorkerClient {
             }
             Err(RecvTimeoutError::Timeout) => {
                 self.broken_pipe = true;
-                let _ = self.child.kill();
-                return Err(WorkerFatalError::Timeout(self.rpc_timeout).into());
+                self.kill_child_tree();
+                return Err(WorkerFatalError::Timeout(timeout).into());
             }
             Err(RecvTimeoutError::Disconnected) => {
                 self.broken_pipe = true;

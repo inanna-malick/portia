@@ -5,7 +5,7 @@
 use super::run_cmd::ActiveRunRegistry;
 use super::{
     build_augmented_path, lock_unpoisoned, os_error_reply, resolve_existing_in_workspace,
-    resolve_tool_binary,
+    resolve_program_in_effective_path,
 };
 use crate::error::ModelVisibleToolError;
 use crate::sandbox::guest_protocol::{
@@ -249,20 +249,18 @@ fn spawn_persistent_python_session(
     actor_cwd: &Path,
     bins_dir: Option<&Path>,
 ) -> Result<PersistentPythonSession, GuestOpReply> {
-    let py_bin = resolve_tool_binary("python3", bins_dir);
-    let mut path_entries = Vec::new();
+    let mut nm_entries = Vec::new();
     let actor_nm_bin = actor_cwd.join("node_modules").join(".bin");
     if actor_nm_bin.is_dir() {
-        path_entries.push(actor_nm_bin.display().to_string());
+        nm_entries.push(actor_nm_bin.display().to_string());
     }
     let root_nm_bin = ws_canon.join("node_modules").join(".bin");
     if root_nm_bin.is_dir() && root_nm_bin != actor_nm_bin {
-        path_entries.push(root_nm_bin.display().to_string());
+        nm_entries.push(root_nm_bin.display().to_string());
     }
-    let inherited_path = std::env::var("PATH").ok();
-    let base_path = build_augmented_path(bins_dir, inherited_path.as_deref());
-    path_entries.push(base_path);
-    let effective_path = path_entries.join(":");
+    let nm_prepend = (!nm_entries.is_empty()).then(|| nm_entries.join(":"));
+    let effective_path = build_augmented_path(bins_dir, nm_prepend.as_deref(), None);
+    let py_bin = resolve_program_in_effective_path("python3", bins_dir, &effective_path);
 
     let mut cmd = Command::new(&py_bin);
     cmd.args(["-u", "-c", EMBEDDED_PYTHON_REPL_DRIVER])

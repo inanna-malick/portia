@@ -90,7 +90,7 @@ pub struct JjSandbox<P: GuestExecPort> {
     checkpoints_by_actor: BTreeMap<ActorId, BTreeMap<TurnId, SealedCheckpoint>>,
 }
 
-fn default_vcs_env() -> BTreeMap<String, String> {
+pub(super) fn default_vcs_env() -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
     env.insert("JJ_USER".to_string(), "Exo".to_string());
     env.insert("JJ_EMAIL".to_string(), "exo@portia.local".to_string());
@@ -101,35 +101,33 @@ fn default_vcs_env() -> BTreeMap<String, String> {
         "GIT_COMMITTER_EMAIL".to_string(),
         "exo@portia.local".to_string(),
     );
+    env.insert("GIT_CONFIG_COUNT".to_string(), "1".to_string());
+    env.insert("GIT_CONFIG_KEY_0".to_string(), "safe.directory".to_string());
+    env.insert("GIT_CONFIG_VALUE_0".to_string(), "*".to_string());
     env
 }
 
-/// Build child/actor workspace environment (`PATH` with `/opt/exo/bin` + `node_modules/.bin`,
+/// Build child/actor workspace environment (`EXO_PATH_PREPEND` with `/opt/exo/bin` + guest
+/// `node_modules/.bin` resolved inside `portia-exo-guest` against the container's own `ENV PATH`,
 /// `PYTHONPATH=<ws>:<ws>/src`, shared `CARGO_TARGET_DIR`, and `CUDA_VISIBLE_DEVICES=""`).
 #[must_use]
 pub fn build_actor_workspace_env(repo_root: &Path, ws_rel_dir: &str) -> BTreeMap<String, String> {
-    let repo_abs = repo_root
-        .canonicalize()
-        .unwrap_or_else(|_| repo_root.to_path_buf());
-    let ws_abs = if ws_rel_dir == "." || ws_rel_dir.trim().is_empty() {
+    let repo_abs = repo_root.to_path_buf();
+    let trimmed_rel = ws_rel_dir.trim();
+    let ws_abs = if trimmed_rel.is_empty() || trimmed_rel == "." {
         repo_abs.clone()
     } else {
-        repo_abs.join(ws_rel_dir)
+        repo_abs.join(trimmed_rel)
     };
     let repo_str = repo_abs.display().to_string();
     let ws_str = ws_abs.display().to_string();
 
-    let mut path_parts = vec![
+    let mut prepend_parts = vec![
         "/opt/exo/bin".to_string(),
         format!("{ws_str}/node_modules/.bin"),
-        format!("{repo_str}/node_modules/.bin"),
     ];
-    if let Ok(existing_path) = std::env::var("PATH") {
-        if !existing_path.trim().is_empty() {
-            path_parts.push(existing_path);
-        }
-    } else {
-        path_parts.push("/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_string());
+    if ws_str != repo_str {
+        prepend_parts.push(format!("{repo_str}/node_modules/.bin"));
     }
 
     let py_path = format!("{ws_str}:{ws_str}/src");
@@ -137,7 +135,7 @@ pub fn build_actor_workspace_env(repo_root: &Path, ws_rel_dir: &str) -> BTreeMap
     let cargo_target = format!("/tmp/exo-cargo-{}", &repo_hash[..16]);
 
     let mut env = default_vcs_env();
-    env.insert("PATH".to_string(), path_parts.join(":"));
+    env.insert("EXO_PATH_PREPEND".to_string(), prepend_parts.join(":"));
     env.insert("PYTHONPATH".to_string(), py_path);
     env.insert("PYTHONDONTWRITEBYTECODE".to_string(), "1".to_string());
     env.insert("CARGO_TARGET_DIR".to_string(), cargo_target);

@@ -882,8 +882,15 @@ async fn multi_actor_jj_workspaces_auto_rebase_octo_merge_conflicts_and_rewind_r
         .await
         .expect("spawn impl workspace");
 
-    assert!(spawned_spec.wired_env["PATH"].contains("/opt/exo/bin"));
-    assert!(spawned_spec.wired_env["PATH"].contains("node_modules/.bin"));
+    assert!(
+        !spawned_spec.wired_env.contains_key("PATH"),
+        "host build_actor_workspace_env must never clobber container ENV PATH"
+    );
+    assert!(spawned_spec.wired_env["EXO_PATH_PREPEND"].contains("/opt/exo/bin"));
+    assert!(spawned_spec.wired_env["EXO_PATH_PREPEND"].contains("node_modules/.bin"));
+    assert_eq!(spawned_spec.wired_env["GIT_CONFIG_COUNT"], "1");
+    assert_eq!(spawned_spec.wired_env["GIT_CONFIG_KEY_0"], "safe.directory");
+    assert_eq!(spawned_spec.wired_env["GIT_CONFIG_VALUE_0"], "*");
     assert!(spawned_spec.wired_env["PYTHONPATH"].contains("tests+spec"));
     assert!(spawned_spec.wired_env["CARGO_TARGET_DIR"].starts_with("/tmp/exo-cargo-"));
     assert_eq!(spawned_spec.wired_env["CUDA_VISIBLE_DEVICES"], "");

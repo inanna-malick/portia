@@ -129,40 +129,106 @@ pub(super) fn resolve_write_target_in_workspace(
     }
 }
 
-pub(super) fn build_augmented_path(bins_dir: Option<&Path>, explicit_path: Option<&str>) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    if let Some(dir) = bins_dir {
-        parts.push(dir.display().to_string());
+fn push_unique_path_entry(parts: &mut Vec<String>, candidate: &str) {
+    let trimmed = candidate.trim();
+    if !trimmed.is_empty() && !parts.iter().any(|p| p == trimmed) {
+        parts.push(trimmed.to_string());
+    }
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+pub(super) fn resolve_guest_bins_dir() -> Option<PathBuf> {
+    if let Ok(raw) = std::env::var("PORTIA_EXO_BINS_DIR") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.is_dir() {
+                return Some(p);
+            }
+        }
     }
     let container_exo_bin = Path::new("/opt/exo/bin");
     if container_exo_bin.is_dir() {
-        let s = container_exo_bin.display().to_string();
-        if !parts.iter().any(|p| p == &s) {
-            parts.push(s);
+        return Some(container_exo_bin.to_path_buf());
+    }
+    None
+}
+
+pub(super) fn build_augmented_path(
+    bins_dir: Option<&Path>,
+    extra_prepend: Option<&str>,
+    explicit_path: Option<&str>,
+) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(dir) = bins_dir {
+        push_unique_path_entry(&mut parts, &dir.display().to_string());
+    }
+    let container_exo_bin = Path::new("/opt/exo/bin");
+    if container_exo_bin.is_dir() {
+        push_unique_path_entry(&mut parts, "/opt/exo/bin");
+    }
+    if let Some(prepend_list) = extra_prepend {
+        for entry in prepend_list.split(':') {
+            push_unique_path_entry(&mut parts, entry);
         }
     }
     let inherited = explicit_path
+        .filter(|s| !s.trim().is_empty())
         .map(str::to_owned)
-        .or_else(|| std::env::var("PATH").ok())
+        .or_else(|| std::env::var("PATH").ok().filter(|s| !s.trim().is_empty()))
         .unwrap_or_else(|| "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into());
-    if !inherited.is_empty() {
-        parts.push(inherited);
+    for entry in inherited.split(':') {
+        push_unique_path_entry(&mut parts, entry);
     }
     parts.join(":")
 }
 
-pub(super) fn resolve_tool_binary(tool: &str, bins_dir: Option<&Path>) -> PathBuf {
+pub(super) fn resolve_program_in_effective_path(
+    program: &str,
+    bins_dir: Option<&Path>,
+    effective_path: &str,
+) -> PathBuf {
+    if program.contains('/') {
+        return PathBuf::from(program);
+    }
     if let Some(dir) = bins_dir {
-        let cand = dir.join(tool);
-        if cand.is_file() {
+        let cand = dir.join(program);
+        if is_executable_file(&cand) {
             return cand;
         }
     }
-    let container_cand = Path::new("/opt/exo/bin").join(tool);
-    if container_cand.is_file() {
+    let container_cand = Path::new("/opt/exo/bin").join(program);
+    if is_executable_file(&container_cand) {
         return container_cand;
     }
-    PathBuf::from(tool)
+    for dir in effective_path.split(':') {
+        let trimmed = dir.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let cand = Path::new(trimmed).join(program);
+        if is_executable_file(&cand) {
+            return cand;
+        }
+    }
+    PathBuf::from(program)
 }
 
 pub(super) fn split_display_lines(raw: &[u8]) -> Vec<String> {
@@ -338,9 +404,10 @@ fn execute_guest_op_internal(
 #[must_use]
 pub fn execute_guest_op(workspace_root: &Path, op: GuestOp) -> GuestOpReply {
     let ephemeral_python = PythonReplSessionManager::default();
+    let bins_dir = resolve_guest_bins_dir();
     execute_guest_op_internal(
         workspace_root,
-        None,
+        bins_dir.as_deref(),
         None,
         None,
         &ephemeral_python,
@@ -383,6 +450,7 @@ pub fn run_guest_stdio_main() -> ExitCode {
         }
     };
 
+    let guest_bins_dir = resolve_guest_bins_dir();
     let stdin = std::io::stdin();
     let mut reader = BufReader::new(stdin.lock());
     let writer = Arc::new(Mutex::new(BufWriter::new(std::io::stdout())));
@@ -442,7 +510,7 @@ pub fn run_guest_stdio_main() -> ExitCode {
             GuestOp::Handshake { expected_version } => {
                 let reply = execute_guest_op_internal(
                     &workspace_root,
-                    None,
+                    guest_bins_dir.as_deref(),
                     Some(envelope.seq),
                     Some(&registry),
                     &python_sessions,
@@ -483,6 +551,7 @@ pub fn run_guest_stdio_main() -> ExitCode {
             | GuestOp::CaptureDirModes { .. }
             | GuestOp::RestoreDirModes { .. }) => {
                 let ws = workspace_root.clone();
+                let bins_clone = guest_bins_dir.clone();
                 let reg = Arc::clone(&registry);
                 let py_mgr = Arc::clone(&python_sessions);
                 let fs_lock = Arc::clone(&fs_write_lock);
@@ -491,7 +560,7 @@ pub fn run_guest_stdio_main() -> ExitCode {
                 worker_handles.push(std::thread::spawn(move || {
                     let reply = execute_guest_op_internal(
                         &ws,
-                        None,
+                        bins_clone.as_deref(),
                         Some(seq),
                         Some(&reg),
                         &py_mgr,

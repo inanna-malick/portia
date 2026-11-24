@@ -32,15 +32,36 @@ impl StdioQwenWorkerClient {
         available_banks: BTreeSet<CartridgeBank>,
     ) -> Result<()> {
         if self.provenance.cartridge_sha256.is_some()
+            && provenance.cartridge_sha256.is_some()
             && provenance.cartridge_sha256 != self.provenance.cartridge_sha256
         {
             return Err(WorkerLaunchError::CartridgeChangedDuringHandshake.into());
         }
         provenance.requested_model = requested_model.to_string();
-        self.provenance = provenance;
-        if !self.mounted_cartridge.is_unpatched_base_trunk() && !available_banks.is_empty() {
+        let was_shell_temp = matches!(
+            self.mounted_cartridge,
+            MountedCartridgeState::ShellWorkerAllBanks
+        );
+        if was_shell_temp {
+            if !available_banks.is_empty() {
+                self.mounted_cartridge = MountedCartridgeState::LoadedManifest { available_banks };
+            } else {
+                let unpatched = provenance
+                    .cartridge_path
+                    .as_deref()
+                    .is_none_or(|p| is_unpatched_base_cartridge_sentinel(Path::new(p)))
+                    && !provenance.cartridge_mounted;
+                if unpatched {
+                    self.mounted_cartridge = MountedCartridgeState::UnpatchedBaseTrunk;
+                } else {
+                    self.mounted_cartridge =
+                        MountedCartridgeState::LoadedManifest { available_banks };
+                }
+            }
+        } else if !self.mounted_cartridge.is_unpatched_base_trunk() && !available_banks.is_empty() {
             self.mounted_cartridge = MountedCartridgeState::LoadedManifest { available_banks };
         }
+        self.provenance = provenance;
         Ok(())
     }
 

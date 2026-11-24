@@ -32,12 +32,13 @@ use crate::types::{
     WorkspaceRelPath,
 };
 use portia_core::exo::{
-    ExoChannel, ExoForkKind, ExoRoleEnvelope, FramedWireTokens, KvSlotId, SnapshotId,
-    TmlReasoningEffort, Visit41DeflationWireSpec, DEFAULT_MAX_RUT_LAG,
+    ExoAnchorKind, ExoChannel, ExoForkKind, ExoRoleEnvelope, FramedWireTokens, KvSlotId,
+    ParquetSafetensorsBundlePaths, SnapshotId, TmlReasoningEffort, Visit41DeflationWireSpec,
+    DEFAULT_MAX_RUT_LAG,
 };
 use portia_core::hylo::RoseTree;
 use portia_core::relay::protocol::{
-    ExoIsaTurnAction, ExoIsaTurnOutput, ExoIsaTurnRequestSpec, InklingExoIsaProtocol,
+    ExoIsaTurnOutput, ExoIsaTurnRequestSpec, InklingExoIsaProtocol,
 };
 use portia_core::relay::{CompletedRelayTurn, PenSpanRecord, RelayPhase};
 use portia_core::{
@@ -394,22 +395,8 @@ fn build_turn_record_for_completed(
         .iter()
         .flat_map(|s| s.token_ids.iter().copied())
         .collect();
-    let action_tokens = match FramedWireTokens::try_from_validated(raw_span_tokens) {
-        Ok(valid) => valid,
-        Err(_) => {
-            let ExoIsaTurnAction {
-                channel,
-                raw_payload,
-                ..
-            } = &completed.action;
-            FramedWireTokens::frame_exo_channel_invoke(
-                true,
-                *channel,
-                &encode_plain_internal(bpe_encoder, raw_payload)?,
-            )
-            .seal_end_sampling()
-        }
-    };
+    let action_tokens = FramedWireTokens::try_from_validated(raw_span_tokens)
+        .map_err(HarnessInternalError::TokenFraming)?;
     let action_bank = completed
         .spans
         .iter()
@@ -729,7 +716,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
     ) -> Result<Self, SchedulerError> {
         let root_actor = sandbox.lease().actor_id.clone();
         let root_id = ActorNodeId(root_actor.clone());
-        let root_slot = root_id.default_kv_slot_id();
+        let root_slot = config.resolve_actor_kv_slot(&root_id);
         let root_lease = sandbox.lease().clone();
         let access_mode = if root_lease.read_only {
             SessionAccessMode::ReadOnly
@@ -1246,7 +1233,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                 child_lease.read_only,
                 &filtered_diff,
             );
-            let child_slot = child_id.default_kv_slot_id();
+            let child_slot = self.config.resolve_actor_kv_slot(&child_id);
 
             let (child_episode, boot_splice_outcome) = match &subtask.boot_mode {
                 ForkBootMode::DoorwayFresh => {
@@ -1690,6 +1677,23 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                     def.safetensors_path = Some(st_path);
                 }
             }
+        }
+
+        if let Some(ref bundle_dir) = self.config.capture_bundle_dir {
+            let bundle_paths = ParquetSafetensorsBundlePaths::from_bundle_dir(bundle_dir);
+            if let Some(parent) = bundle_paths
+                .states_safetensors
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+            {
+                std::fs::create_dir_all(parent).map_err(HarnessInternalError::GuestIo)?;
+            }
+            if !self.config.capture_anchor_kinds.is_empty() {
+                turn_spec.capture_anchor_kinds = self.config.capture_anchor_kinds.clone();
+            } else if turn_spec.capture_anchor_kinds.is_empty() {
+                turn_spec.capture_anchor_kinds = vec![ExoAnchorKind::CotEndHandoff];
+            }
+            turn_spec.states_safetensors_out = Some(bundle_paths.states_safetensors);
         }
 
         let pre_snap = turn_spec.save_pre_turn_snapshot.clone();
@@ -2527,6 +2531,38 @@ impl<P: GuestExecPort> ActorScheduler<P> {
         Ok(outcomes)
     }
 
+    /// Drop all actor `kv_slot` caches owned by this scheduler instance on `worker`.
+    pub fn drop_all_kv_slots<W: WorkerTransport + ?Sized>(&mut self, worker: &mut W) {
+        let mut slots: BTreeSet<KvSlotId> = self.nodes.values().map(|n| n.kv_slot.clone()).collect();
+        slots.extend(self.lru_gpu_slots.drain(..));
+        for slot in slots {
+            let _ = worker.drop_kv_slot(slot.as_str());
+        }
+    }
+
+    /// Snapshot the current [`SchedulerRunReceipt`] without stepping additional turns (`Beta P2-4b`).
+    pub fn run_receipt(&self) -> Result<SchedulerRunReceipt, SchedulerError> {
+        let Some(root_node) = self.nodes.get(&self.root_id) else {
+            return Err(SchedulerError::UnknownActor {
+                actor: self.root_id.clone(),
+            });
+        };
+        let exhausted_turn_budget =
+            !self.is_root_terminal() && self.total_turns_executed >= self.config.max_total_turns;
+
+        Ok(SchedulerRunReceipt {
+            root_id: self.root_id.clone(),
+            root_status: root_node.status.clone(),
+            final_root_epistemic: root_node.episode.epistemic.clone(),
+            final_root_context_tree: root_node.episode.context_tree.clone(),
+            total_turns_executed: self.total_turns_executed,
+            turn_records: self.turn_records.clone(),
+            exhausted_turn_budget,
+            last_turn_pre_state: self.last_turn_pre_state.clone(),
+            last_turn_tokens: self.last_turn_tokens.clone(),
+        })
+    }
+
     /// Drive turns across the actor tree (automatically batching `>= 2` runnable sibling leaf
     /// actors via [`Self::step_runnable_siblings_batched`]) until `root` reaches `Completed` /
     /// `Escalated` or `config.max_total_turns` is exhausted, streaming every turn to `on_turn`.
@@ -2554,25 +2590,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
         }
 
         let _ = self.sandbox.select_actor(self.root_id.actor_id());
-        let Some(root_node) = self.nodes.get(&self.root_id) else {
-            return Err(SchedulerError::UnknownActor {
-                actor: self.root_id.clone(),
-            });
-        };
-        let exhausted_turn_budget =
-            !self.is_root_terminal() && self.total_turns_executed >= self.config.max_total_turns;
-
-        Ok(SchedulerRunReceipt {
-            root_id: self.root_id.clone(),
-            root_status: root_node.status.clone(),
-            final_root_epistemic: root_node.episode.epistemic.clone(),
-            final_root_context_tree: root_node.episode.context_tree.clone(),
-            total_turns_executed: self.total_turns_executed,
-            turn_records: self.turn_records.clone(),
-            exhausted_turn_budget,
-            last_turn_pre_state: self.last_turn_pre_state.clone(),
-            last_turn_tokens: self.last_turn_tokens.clone(),
-        })
+        self.run_receipt()
     }
 
     /// Drive turns across the actor tree until `root` finishes or `max_total_turns` is reached.

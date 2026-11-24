@@ -672,3 +672,252 @@ fn inkling_launcher_defaults_and_site_aware_cartridge_probe_validate_cleanly() {
         "non-canonical 17@0 site key must fail closed"
     );
 }
+
+#[test]
+fn http_inkling_worker_client_falls_back_v1_rpc_to_rpc_resolves_banks_and_drops_forked_slots() {
+    use portia_compiler::model_identity::WorkerLaunchOptions;
+    use portia_runtime::{
+        connect_configured_http_worker, is_http_worker_url, is_remote_worker_target,
+        ConfiguredWorkerClient, HttpInklingWorkerClient, DEFAULT_INKLING_SPAN_RPC_TIMEOUT_SECS,
+    };
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+
+    assert_eq!(DEFAULT_INKLING_SPAN_RPC_TIMEOUT_SECS, 1_800);
+    assert!(is_http_worker_url("http://127.0.0.1:18880"));
+    assert!(is_http_worker_url("https://worker.internal:18880/rpc"));
+    assert!(!is_http_worker_url("python3 scripts/portia_inkling_stdio_worker.py"));
+    assert!(!is_remote_worker_target(None, Some("http://127.0.0.1:18880/rpc")));
+    assert!(!is_remote_worker_target(None, Some("http://localhost:18880")));
+    assert!(is_remote_worker_target(None, Some("http://10.24.0.9:18880/rpc")));
+    assert!(is_remote_worker_target(Some("ssh gpu-box python3 worker.py"), None));
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock http daemon");
+    let addr = listener.local_addr().expect("local_addr");
+    let seen_paths_and_ops: Arc<Mutex<Vec<(String, serde_json::Value)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let fail_metadata = Arc::new(AtomicBool::new(false));
+
+    let seen_clone = Arc::clone(&seen_paths_and_ops);
+    let fail_meta_clone = Arc::clone(&fail_metadata);
+    let server_handle = std::thread::spawn(move || {
+        while let Ok((mut stream, _)) = listener.accept() {
+            let mut reader = BufReader::new(&stream);
+            let mut req_line = String::new();
+            if reader.read_line(&mut req_line).unwrap_or(0) == 0 || req_line.trim().is_empty() {
+                continue;
+            }
+            let parts: Vec<&str> = req_line.split_whitespace().collect();
+            if parts.len() < 2 {
+                continue;
+            }
+            let path = parts[1].to_string();
+            let mut content_len = 0usize;
+            loop {
+                let mut hdr = String::new();
+                if reader.read_line(&mut hdr).unwrap_or(0) == 0 || hdr == "\r\n" || hdr == "\n" {
+                    break;
+                }
+                if let Some((k, v)) = hdr.split_once(':') {
+                    if k.trim().eq_ignore_ascii_case("content-length") {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+            }
+            let mut body_bytes = vec![0u8; content_len];
+            if content_len > 0 && reader.read_exact(&mut body_bytes).is_err() {
+                continue;
+            }
+            if path == "/shutdown" {
+                let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                let _ = stream.write_all(resp);
+                return;
+            }
+            let val: serde_json::Value =
+                serde_json::from_slice(&body_bytes).unwrap_or(serde_json::Value::Null);
+            seen_clone.lock().unwrap().push((path.clone(), val.clone()));
+
+            if path == "/v1/rpc" {
+                let not_found = b"HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: 23\r\nConnection: close\r\n\r\n{\"error\":\"not_found\"}\r\n";
+                let _ = stream.write_all(not_found);
+                continue;
+            }
+
+            let op = val.get("op").and_then(|v| v.as_str()).unwrap_or("");
+            let out_json = match op {
+                "runtime_metadata" => {
+                    if fail_meta_clone.load(std::sync::atomic::Ordering::Relaxed) {
+                        serde_json::json!({
+                            "status": "error",
+                            "message": "handshake failure simulated"
+                        })
+                    } else {
+                        serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "result": {
+                                "status": "runtime_metadata",
+                                "provenance": { "requested_model": "thinkingmachines/Inkling-2-Mini" },
+                                "available_banks": ["OrientTrunk", "ExoPayload:rg"]
+                            }
+                        })
+                    }
+                }
+                "drop_kv_slot" => serde_json::json!({
+                    "status": "kv_slot_dropped",
+                    "kv_slot": val.get("kv_slot").and_then(|s| s.as_str()).unwrap_or("default"),
+                    "existed": true
+                }),
+                _ => serde_json::json!({
+                    "status": "prefilled",
+                    "token_ids": [11, 22]
+                }),
+            };
+            let body_str = out_json.to_string();
+            let http_resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body_str.len(),
+                body_str
+            );
+            let _ = stream.write_all(http_resp.as_bytes());
+        }
+    });
+
+    // 1. Explicit `/v1/rpc` URL automatically falls back to `/rpc` on HTTP 404 and updates
+    //    `ShellWorkerAllBanks` -> `LoadedManifest` from `RuntimeMetadata.available_banks`:
+    let launch_opts = WorkerLaunchOptions {
+        model_family: Some("inkling".to_string()),
+        allow_cartridge_model_mismatch: false,
+        trace_jsonl: None,
+    };
+    let base_client: HttpInklingWorkerClient = connect_configured_http_worker(
+        "thinkingmachines/Inkling-2-Mini",
+        None,
+        &format!("http://{addr}/v1/rpc"),
+        "none",
+        false,
+        &launch_opts,
+    )
+    .expect("connect_configured_http_worker via /v1/rpc -> /rpc fallback");
+
+    assert_eq!(
+        base_client.mounted_cartridge(),
+        &MountedCartridgeState::LoadedManifest {
+            available_banks: BTreeSet::from([
+                CartridgeBank::OrientTrunk,
+                CartridgeBank::ExoPayload(portia_core::exo::ExoChannel::Rg),
+            ]),
+        }
+    );
+
+    // 2. Forked slot handle stamps `job0_root` on requests and emits `drop_kv_slot` when dropped:
+    {
+        let mut forked = ConfiguredWorkerClient::Http(base_client.fork_kv_slot("job0_root"));
+        let out = forked
+            .prefill(
+                CartridgeBank::OrientTrunk,
+                PenOwner::HarnessPen,
+                LotlNormalizedWireChunk::normalize("hello", None),
+                KvPrefillDisposition::ResetSessionKv,
+                &CaptureRequest::none(),
+            )
+            .expect("forked http prefill");
+        assert_eq!(out.token_ids, vec![11, 22]);
+    }
+    let _ = base_client.active_kv_slot();
+
+    // 3. Fail-closed `RuntimeMetadata` handshake error on `inkling` workers:
+    fail_metadata.store(true, std::sync::atomic::Ordering::Relaxed);
+    let handshake_err = connect_configured_http_worker(
+        "thinkingmachines/Inkling-2-Mini",
+        None,
+        &format!("http://{addr}/rpc"),
+        "none",
+        false,
+        &launch_opts,
+    )
+    .expect_err("inkling worker must fail closed when describe_runtime errors");
+    assert!(
+        handshake_err.to_string().contains("handshake")
+            || handshake_err.to_string().contains("error"),
+        "unexpected error: {handshake_err:#}"
+    );
+
+    if let Ok(mut stop_sock) = std::net::TcpStream::connect(addr) {
+        let _ = stop_sock.write_all(b"POST /shutdown HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n");
+    }
+    let _ = server_handle.join();
+
+    let recorded = seen_paths_and_ops.lock().unwrap();
+    assert!(
+        recorded.iter().any(|(p, _)| p == "/v1/rpc"),
+        "must try /v1/rpc first when explicitly passed"
+    );
+    assert!(
+        recorded
+            .iter()
+            .any(|(p, v)| p == "/rpc" && v["op"] == "prefill" && v["kv_slot"] == "job0_root"),
+        "must latch onto /rpc and tag kv_slot=job0_root: {recorded:?}"
+    );
+    assert!(
+        recorded
+            .iter()
+            .any(|(p, v)| p == "/rpc" && v["op"] == "drop_kv_slot" && v["kv_slot"] == "job0_root"),
+        "forked HttpInklingWorkerClient must drop job0_root on Drop: {recorded:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn stdio_spawn_shell_process_group_reaps_spawned_grandchild_on_drop() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let grandchild_pid_file = dir.path().join("grandchild.pid");
+    let cmd = format!(
+        concat!(
+            "python3 -u -c '",
+            "import json, pathlib, subprocess, sys, time; ",
+            "gc = subprocess.Popen([\"sleep\", \"60\"]); ",
+            "pathlib.Path({:?}).write_text(str(gc.pid)); ",
+            "sys.stdin.readline(); ",
+            "print(json.dumps({{\"status\":\"runtime_metadata\",\"provenance\":{{\"requested_model\":\"m\"}},\"available_banks\":[]}}), flush=True); ",
+            "time.sleep(60)'"
+        ),
+        grandchild_pid_file.display().to_string()
+    );
+
+    let gc_pid: i32 = {
+        let mut client = StdioQwenWorkerClient::spawn_shell(&cmd).expect("spawn_shell");
+        client
+            .handshake_runtime_metadata("Qwen/Qwen3.5-0.8B-Base")
+            .expect("handshake");
+        assert_eq!(
+            client.mounted_cartridge(),
+            &MountedCartridgeState::UnpatchedBaseTrunk
+        );
+        std::fs::read_to_string(&grandchild_pid_file)
+            .expect("read grandchild pid")
+            .trim()
+            .parse()
+            .expect("parse grandchild pid")
+    };
+
+    // Wait briefly for kernel process-group SIGKILL delivery and verify grandchild is gone.
+    for _ in 0..20 {
+        let alive = Path::new(&format!("/proc/{gc_pid}")).exists()
+            && !std::fs::read_to_string(format!("/proc/{gc_pid}/stat"))
+                .map(|s| s.contains(" Z "))
+                .unwrap_or(true);
+        if !alive {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let still_running = Path::new(&format!("/proc/{gc_pid}")).exists()
+        && !std::fs::read_to_string(format!("/proc/{gc_pid}/stat"))
+            .map(|s| s.contains(" Z "))
+            .unwrap_or(true);
+    assert!(
+        !still_running,
+        "process_group(0) + killpg(SIGKILL) must reap grandchild pid {gc_pid} on Drop"
+    );
+}

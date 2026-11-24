@@ -35,6 +35,8 @@ pub enum WorkerFatalError {
     UnsupportedTokenBatchReplay,
     #[error("worker does not support span-level Inkling RPC `{op}`")]
     UnsupportedSpanRpc { op: &'static str },
+    #[error("HTTP worker RPC error: {0}")]
+    HttpTransport(String),
 }
 
 /// Worker process launch, cartridge preflight, handshake, or JSONL trace initialization failure.
@@ -42,6 +44,8 @@ pub enum WorkerFatalError {
 pub enum WorkerLaunchError {
     #[error("missing child stdio pipe: {pipe}")]
     MissingChildPipe { pipe: &'static str },
+    #[error("invalid HTTP worker URL {url:?}: {detail}")]
+    InvalidHttpWorkerUrl { url: String, detail: String },
     #[error("failed to spawn stdio worker {program:?}: {source}")]
     SpawnFailed {
         program: String,

@@ -67,6 +67,10 @@ pub enum GymError {
     Runtime(#[from] portia_runtime::RuntimeError),
     #[error("missing or unreadable tokenizer.json for model {model:?}: {detail}")]
     TokenizerResolution { model: String, detail: String },
+    #[error("invalid or missing static-musl /opt/exo/bin bundle at {path}: {detail}")]
+    InvalidStaticBinsBundle { path: String, detail: String },
+    #[error("failed writing D1 Parquet capture bundle at {path}: {detail}")]
+    ParquetBundleWrite { path: String, detail: String },
     #[error("Visit-41 capture ({site}) missing, empty, or non-finite at turn {turn_id} sibling {sibling_index}: {detail}")]
     MissingVisit41Capture {
         turn_id: portia_exo::TurnId,

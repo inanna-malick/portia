@@ -1,6 +1,7 @@
 //! Default Python worker asset discovery, `.venv` `uv sync` bootstrap, and provenance-verified
 //! worker launcher (`spawn_default`, `spawn_default_with_options`, `spawn_configured_worker`).
 
+use super::http_client::{is_http_worker_url, ConfiguredWorkerClient, HttpInklingWorkerClient};
 use super::mount_state::{is_unpatched_base_cartridge_sentinel, MountedCartridgeState};
 use super::pipes::{apply_runtime_ld_library_path, SiteAwareCartridgeProbe};
 use super::StdioQwenWorkerClient;
@@ -443,6 +444,138 @@ impl StdioQwenWorkerClient {
     }
 }
 
+/// Return `true` when `model` or `options` selects an `Inkling` worker family requiring
+/// fail-closed `RuntimeMetadata` handshake verification.
+#[must_use]
+pub fn is_inkling_worker_model(model: &str, options: &WorkerLaunchOptions) -> bool {
+    let normalized_model = normalize_model_identifier(model);
+    let resolved_family = resolve_model_family(&normalized_model, options.model_family.as_deref())
+        .ok()
+        .flatten();
+    is_inkling_model_identifier(&normalized_model)
+        || options
+            .model_family
+            .as_deref()
+            .is_some_and(is_inkling_model_identifier)
+        || resolved_family.as_deref().is_some_and(is_inkling_model_identifier)
+        || is_local_inkling_checkpoint_dir(Path::new(&normalized_model))
+}
+
+/// Connect to a `:18880` HTTP worker (`--worker-url http://...` or `http://` in `--worker-cmd`),
+/// loading explicit `--cartridge` manifest metadata when provided and verifying `RuntimeMetadata`.
+pub fn connect_configured_http_worker(
+    model: &str,
+    cartridge: Option<&Path>,
+    raw_url: &str,
+    cartridge_label: &str,
+    read_only: bool,
+    options: &WorkerLaunchOptions,
+) -> Result<HttpInklingWorkerClient> {
+    eprintln!(
+        "[portia-cli] status=connecting_http_worker model={} url={} cartridge={} read_only={}",
+        model.trim(),
+        raw_url.trim(),
+        cartridge_label,
+        read_only
+    );
+    let startup_provenance = RuntimeProvenance {
+        requested_model: model.to_string(),
+        model_mismatch_override: options.allow_cartridge_model_mismatch,
+        ..Default::default()
+    };
+    let startup_trace = |event: &str, error: Option<String>| -> Result<()> {
+        if let Some(path) = &options.trace_jsonl {
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)?;
+            serde_json::to_writer(
+                &mut file,
+                &serde_json::json!({
+                    "event": event,
+                    "provenance": startup_provenance,
+                    "error": error,
+                }),
+            )?;
+            file.write_all(b"\n")?;
+        }
+        Ok(())
+    };
+    startup_trace("worker_starting", None)?;
+    let result: Result<HttpInklingWorkerClient> = (|| {
+        let mut client = HttpInklingWorkerClient::new_unhandshaken(
+            raw_url,
+            MountedCartridgeState::ShellWorkerAllBanks,
+            BTreeMap::new(),
+            startup_provenance.clone(),
+        )?;
+        if let Some(cart_path) = cartridge {
+            client.load_manifest_from_cartridge_path(cart_path)?;
+        }
+        if let Some(path) = &options.trace_jsonl {
+            client.set_trace_jsonl(path)?;
+        }
+        if is_inkling_worker_model(model, options) {
+            client.handshake_runtime_metadata(model)?;
+        } else {
+            let _ = client.try_handshake_runtime_metadata(model)?;
+        }
+        client.trace_record(serde_json::json!({"event": "worker_ready"}))?;
+        Ok(client)
+    })();
+    if let Err(error) = &result {
+        startup_trace("worker_initialization_failed", Some(error.to_string()))?;
+    }
+    result
+}
+
+/// Spawn or connect any configured worker (`--worker-url http://...`, `http://` in `--worker-cmd`,
+/// shell/SSH `--worker-cmd`, or default local Python stdio worker).
+pub fn spawn_configured_worker_any(
+    model: &str,
+    cartridge: Option<&Path>,
+    worker_cmd: Option<&str>,
+    worker_url: Option<&str>,
+    cartridge_label: &str,
+    read_only: bool,
+    options: &WorkerLaunchOptions,
+) -> Result<ConfiguredWorkerClient> {
+    if let Some(url) = worker_url.map(str::trim).filter(|s| !s.is_empty()) {
+        let http = connect_configured_http_worker(
+            model,
+            cartridge,
+            url,
+            cartridge_label,
+            read_only,
+            options,
+        )?;
+        return Ok(ConfiguredWorkerClient::Http(http));
+    }
+    if let Some(cmd_url) = worker_cmd
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && is_http_worker_url(s))
+    {
+        let http = connect_configured_http_worker(
+            model,
+            cartridge,
+            cmd_url,
+            cartridge_label,
+            read_only,
+            options,
+        )?;
+        return Ok(ConfiguredWorkerClient::Http(http));
+    }
+    let stdio = spawn_configured_worker(
+        model,
+        cartridge,
+        worker_cmd,
+        cartridge_label,
+        read_only,
+        options,
+    )?;
+    Ok(ConfiguredWorkerClient::Stdio(stdio))
+}
+
 /// Spawn either a custom `--worker-cmd` shell worker or the default provenance-verified Python
 /// worker, logging `"worker_starting"` / `"worker_initialization_failed"` trace events.
 pub fn spawn_configured_worker(
@@ -487,10 +620,17 @@ pub fn spawn_configured_worker(
         if let Some(custom_cmd) = worker_cmd {
             let mut worker = StdioQwenWorkerClient::spawn_shell(custom_cmd)?;
             worker.provenance = startup_provenance.clone();
+            if let Some(cart_path) = cartridge {
+                worker.load_manifest_from_cartridge_path(cart_path)?;
+            }
             if let Some(path) = &options.trace_jsonl {
                 worker.set_trace_jsonl(path)?;
             }
-            let _ = worker.try_handshake_runtime_metadata(model)?;
+            if is_inkling_worker_model(model, options) {
+                worker.handshake_runtime_metadata(model)?;
+            } else {
+                let _ = worker.try_handshake_runtime_metadata(model)?;
+            }
             worker.trace_record(serde_json::json!({"event": "worker_ready"}))?;
             Ok(worker)
         } else {

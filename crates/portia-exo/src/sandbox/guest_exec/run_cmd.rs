@@ -3,7 +3,7 @@
 
 use super::{
     build_augmented_path, lock_unpoisoned, os_error_reply, resolve_existing_in_workspace,
-    resolve_tool_binary, split_display_lines,
+    resolve_program_in_effective_path, split_display_lines,
 };
 use crate::error::ModelVisibleToolError;
 use crate::sandbox::guest_protocol::{ExecOutput, GuestBashRequest, GuestOpReply};
@@ -348,12 +348,27 @@ pub(super) fn exec_run_command_op(
         }
     };
 
-    let resolved_prog = if !program.contains('/') {
-        resolve_tool_binary(&program, bins_dir)
-    } else {
-        PathBuf::from(&program)
-    };
-    let effective_path = build_augmented_path(bins_dir, env.get("PATH").map(String::as_str));
+    let mut nm_prepend = Vec::new();
+    let actor_nm_bin = resolved_cwd.join("node_modules").join(".bin");
+    if actor_nm_bin.is_dir() {
+        nm_prepend.push(actor_nm_bin.display().to_string());
+    }
+    let root_nm_bin = ws_canon.join("node_modules").join(".bin");
+    if root_nm_bin.is_dir() && root_nm_bin != actor_nm_bin {
+        nm_prepend.push(root_nm_bin.display().to_string());
+    }
+    if let Some(wire_prepend) = env.get("EXO_PATH_PREPEND") {
+        if !wire_prepend.trim().is_empty() {
+            nm_prepend.push(wire_prepend.clone());
+        }
+    }
+    let joined_prepend = (!nm_prepend.is_empty()).then(|| nm_prepend.join(":"));
+    let effective_path = build_augmented_path(
+        bins_dir,
+        joined_prepend.as_deref(),
+        env.get("PATH").map(String::as_str),
+    );
+    let resolved_prog = resolve_program_in_effective_path(&program, bins_dir, &effective_path);
 
     let mut cmd = Command::new(&resolved_prog);
     cmd.args(&args)
@@ -364,7 +379,19 @@ pub(super) fn exec_run_command_op(
         .process_group(0);
 
     for (k, v) in &env {
-        if k != "PATH" {
+        if k == "PATH" || k == "EXO_PATH_PREPEND" {
+            continue;
+        }
+        if k == "PYTHONPATH" {
+            let merged_py = match std::env::var("PYTHONPATH") {
+                Ok(guest_py) if !guest_py.trim().is_empty() && !v.trim().is_empty() => {
+                    format!("{v}:{}", guest_py.trim())
+                }
+                Ok(guest_py) if !guest_py.trim().is_empty() => guest_py.trim().to_string(),
+                _ => v.clone(),
+            };
+            cmd.env("PYTHONPATH", merged_py);
+        } else {
             cmd.env(k, v);
         }
     }
