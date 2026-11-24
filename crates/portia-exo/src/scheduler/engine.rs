@@ -164,6 +164,7 @@ pub fn build_deflation_wire_spec_safetensors(
         rut_cosine_threshold: Some(0.98),
         spec_sha16: Some(spec_sha16),
         safetensors_path: Some(safetensors_path),
+        safetensors_blob_sha256: None,
         max_rut_lag: DEFAULT_MAX_RUT_LAG,
     })
 }

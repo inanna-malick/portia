@@ -1,9 +1,16 @@
 //! `portia-lab` CLI command definition and execution (`nursery`, `gym`, and `trace`).
 
+pub mod gym_cli;
 mod runner;
 #[cfg(test)]
 mod tests;
 pub mod trace_cli;
+
+pub use self::gym_cli::{
+    assemble_gym_sweep_report, episodes_jsonl_path_for_out_json, execute_fault_isolated_gym_tasks,
+    execute_gym_cli_command, load_resumable_completed_episodes, write_json_atomic_persist,
+    GymEpisodeLedgerRecord,
+};
 
 pub use self::runner::{
     CombinedNurseryAllReport, RustAstLiveSweepSummary, RustAstSweepRunConfig,
@@ -222,6 +229,9 @@ pub enum LabCommands {
         /// Base deterministic RNG seed for `ActorScheduler` and vault splits.
         #[arg(long, default_value_t = crate::gym_cmd::DEFAULT_VAULT_SPLIT_SEED)]
         seed: u64,
+        /// Resume from an existing `<out_json>.episodes.jsonl` ledger, skipping already-completed `task_id`s.
+        #[arg(long, default_value_t = false)]
+        resume: bool,
     },
     /// Explore `Parquet` (`anchors.parquet`, `expert_fires.parquet`, `attn_spans.parquet`), `trace.sqlite`, or `turns_stream.jsonl` run bundles in `<= 200` tokens (`D1`).
     Trace {
@@ -714,6 +724,7 @@ pub fn execute_lab_command(command: LabCommands) -> Result<()> {
             sqlite_trace_db,
             mine_siblings,
             seed,
+            resume,
         } => {
             let parsed_effort = portia_core::TmlReasoningEffort::parse_preset_or_decimal(&effort)
                 .ok_or_else(|| {
@@ -733,7 +744,7 @@ pub fn execute_lab_command(command: LabCommands) -> Result<()> {
                 effort: parsed_effort,
                 max_turns: max_turns.max(1),
                 jobs: jobs.max(1),
-                out_json: out_json.clone(),
+                out_json,
                 failures_jsonl,
                 trace_jsonl,
                 visit48_sidecar_dir,
@@ -743,16 +754,10 @@ pub fn execute_lab_command(command: LabCommands) -> Result<()> {
                 sqlite_trace_db,
                 mine_siblings_k: mine_siblings,
                 seed,
+                resume,
+                sweep_id: None,
             };
-            let report = crate::gym_cmd::run_gym_command(&cfg)?;
-            let json_txt = serde_json::to_string_pretty(&report)?;
-            if let Some(ref path) = out_json {
-                if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                    std::fs::create_dir_all(parent)?;
-                }
-                std::fs::write(path, &json_txt)?;
-            }
-            println!("{json_txt}");
+            execute_gym_cli_command(cfg)?;
         }
         LabCommands::Trace { action } => {
             let rendered = render_trace_subcommand(&action)?;

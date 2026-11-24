@@ -5,11 +5,12 @@ use super::{RelayDispatchStyle, WireProtocol};
 use crate::coords::{CapturedLayerState, LoopSiteCoord, SiteMap};
 pub use crate::exo::tml_v0::DEFAULT_DEFLATED_SIBLING_STEM_TOKENS;
 use crate::exo::{
-    decode_strict_json_object, validate_framed_wire, ExoAnchorKind, ExoChannel, ExoIsaBranchSpec,
-    ExoPlanGearShiftSpec, ExoSamplingParams, KvSlotId, SnapshotId, TmlReasoningEffort,
-    Visit41DeflationWireSpec, DEFAULT_EXO_MAX_TURN_TOKENS, INKLING_NATURAL_VOCAB_LIMIT,
-    INKLING_UNPADDED_VOCAB_SIZE, TOK_CONTENT_TEXT, TOK_CONTENT_THINKING, TOK_END_MESSAGE,
-    TOK_IMAGE_PLACEHOLDER, TOK_MESSAGE_MODEL, TOK_MODEL_END_SAMPLING,
+    decode_strict_json_object, is_valid_lowercase_sha256_hex, validate_framed_wire, ExoAnchorKind,
+    ExoChannel, ExoIsaBranchSpec, ExoPlanGearShiftSpec, ExoSamplingParams, KvSlotId, SnapshotId,
+    TmlReasoningEffort, Visit41DeflationWireSpec, DEFAULT_EXO_MAX_TURN_TOKENS,
+    INKLING_NATURAL_VOCAB_LIMIT, INKLING_UNPADDED_VOCAB_SIZE, TOK_CONTENT_TEXT,
+    TOK_CONTENT_THINKING, TOK_END_MESSAGE, TOK_IMAGE_PLACEHOLDER, TOK_MESSAGE_MODEL,
+    TOK_MODEL_END_SAMPLING,
 };
 use crate::machine::{GenerateSpanReply, TurnCoalgebraStep, TurnSpanCont};
 use crate::relay::{BankResolutionPolicy, CompletedRelayTurn, PenSpanRecord, RelayPhase};
@@ -33,6 +34,10 @@ pub struct ExoIsaTurnAction {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_section_md: Option<String>,
     pub raw_payload: String,
+}
+
+const fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// Per-turn Option C specification passed to `InklingExoIsaProtocol` and `WorkerRequest::GenerateSpan`.
@@ -68,6 +73,8 @@ pub struct ExoIsaTurnRequestSpec {
     pub capture_anchor_kinds: Vec<ExoAnchorKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub states_safetensors_out: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub emit_states_blob: bool,
 }
 
 impl Default for ExoIsaTurnRequestSpec {
@@ -89,6 +96,7 @@ impl Default for ExoIsaTurnRequestSpec {
             clause_token_spans: Vec::new(),
             capture_anchor_kinds: Vec::new(),
             states_safetensors_out: None,
+            emit_states_blob: false,
         }
     }
 }
@@ -122,6 +130,8 @@ pub struct ExoIsaTurnOutput {
     pub v41_whitened_max_lag4_cos: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visit41_anchor_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub states_blob_sha256: Option<String>,
 }
 
 /// Hard upper bound (`1..=8`) on deflated sibling branches generated per `GenerateDeflatedSiblings` call.
@@ -155,6 +165,8 @@ pub struct ExoDeflatedSiblingsRequest {
     pub whitener_spec: Option<Visit41DeflationWireSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub basis_safetensors_out: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub emit_basis_blob: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed_base: Option<u64>,
 }
@@ -206,37 +218,11 @@ impl ExoDeflatedSiblingsRequest {
                 )));
             }
         }
+        if let Some(def) = &self.base_turn.visit41_deflator {
+            def.validate("ExoDeflatedSiblingsRequest.base_turn.visit41_deflator")?;
+        }
         if let Some(ws) = &self.whitener_spec {
-            if !ws.gamma.is_finite() || ws.gamma < 0.0 {
-                return Err(CoreProtocolError::BoundaryViolation(format!(
-                    "ExoDeflatedSiblingsRequest.whitener_spec.gamma ({}) must be finite and >= 0.0",
-                    ws.gamma
-                )));
-            }
-            if ws.max_rut_lag == 0 {
-                return Err(CoreProtocolError::BoundaryViolation(
-                    "ExoDeflatedSiblingsRequest.whitener_spec.max_rut_lag must be >= 1".to_string(),
-                ));
-            }
-            if let Some(thresh) = ws.rut_cosine_threshold {
-                if !thresh.is_finite() {
-                    return Err(CoreProtocolError::BoundaryViolation(
-                        "ExoDeflatedSiblingsRequest.whitener_spec.rut_cosine_threshold must be finite"
-                            .to_string(),
-                    ));
-                }
-            }
-            if ws
-                .prior_whitened_vectors
-                .iter()
-                .flat_map(|row| row.iter())
-                .any(|v| !v.is_finite())
-            {
-                return Err(CoreProtocolError::BoundaryViolation(
-                    "ExoDeflatedSiblingsRequest.whitener_spec.prior_whitened_vectors contains non-finite value"
-                        .to_string(),
-                ));
-            }
+            ws.validate("ExoDeflatedSiblingsRequest.whitener_spec")?;
         }
         Ok(())
     }
@@ -253,11 +239,16 @@ pub struct ExoDeflatedSiblingsReply {
     pub max_pairwise_whitened_abs_cos: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub basis_safetensors_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub basis_vectors: Vec<Vec<f32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub basis_blob_sha256: Option<String>,
 }
 
 impl ExoDeflatedSiblingsReply {
     /// Validate reply cardinalities, `basis_rank <= req.k_siblings`, finite whitened cosine bound,
-    /// and every populated sibling's Option C single-pen schedule against `req`.
+    /// inline `basis_vectors` invariants when present, and every populated sibling's Option C
+    /// single-pen schedule against `req`.
     pub fn validate_against(
         &self,
         req: &ExoDeflatedSiblingsRequest,
@@ -289,7 +280,40 @@ impl ExoDeflatedSiblingsReply {
                 self.max_pairwise_whitened_abs_cos
             )));
         }
+        if !self.basis_vectors.is_empty() {
+            if self.basis_vectors.len() != self.basis_rank {
+                return Err(CoreProtocolError::BoundaryViolation(format!(
+                    "ExoDeflatedSiblingsReply.basis_vectors.len() ({}) != basis_rank ({})",
+                    self.basis_vectors.len(),
+                    self.basis_rank
+                )));
+            }
+            if self
+                .basis_vectors
+                .iter()
+                .flat_map(|row| row.iter())
+                .any(|v| !v.is_finite())
+            {
+                return Err(CoreProtocolError::BoundaryViolation(
+                    "ExoDeflatedSiblingsReply.basis_vectors contains non-finite float".to_string(),
+                ));
+            }
+        }
+        if let Some(ref sha) = self.basis_blob_sha256 {
+            if !is_valid_lowercase_sha256_hex(sha) {
+                return Err(CoreProtocolError::BoundaryViolation(format!(
+                    "ExoDeflatedSiblingsReply.basis_blob_sha256 ({sha:?}) must be a 64-char lowercase hex SHA-256 digest"
+                )));
+            }
+        }
         for sibling in &self.siblings {
+            if let Some(ref sha) = sibling.states_blob_sha256 {
+                if !is_valid_lowercase_sha256_hex(sha) {
+                    return Err(CoreProtocolError::BoundaryViolation(format!(
+                        "ExoIsaTurnOutput.states_blob_sha256 ({sha:?}) must be a 64-char lowercase hex SHA-256 digest"
+                    )));
+                }
+            }
             if !sibling.spans.is_empty() {
                 InklingExoIsaProtocol::verify_pen_schedule(&sibling.spans)?;
             }
@@ -609,6 +633,16 @@ impl InklingExoIsaProtocol {
         spec: &ExoIsaTurnRequestSpec,
         mut output: ExoIsaTurnOutput,
     ) -> Result<CompletedRelayTurn<Self>, CoreProtocolError> {
+        if let Some(def) = &spec.visit41_deflator {
+            def.validate("ExoIsaTurnRequestSpec.visit41_deflator")?;
+        }
+        if let Some(ref sha) = output.states_blob_sha256 {
+            if !is_valid_lowercase_sha256_hex(sha) {
+                return Err(CoreProtocolError::BoundaryViolation(format!(
+                    "ExoIsaTurnOutput.states_blob_sha256 ({sha:?}) must be a 64-char lowercase hex SHA-256 digest"
+                )));
+            }
+        }
         let mut seen_channels = BTreeSet::new();
         for b in &spec.branches {
             if !seen_channels.insert(b.channel) {

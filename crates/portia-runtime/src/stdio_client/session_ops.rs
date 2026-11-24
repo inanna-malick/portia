@@ -102,6 +102,7 @@ impl StdioQwenWorkerClient {
                 | WorkerResponse::CapturedVisit48Sidecar { .. }
                 | WorkerResponse::KvSlotCloned { .. }
                 | WorkerResponse::KvSlotDropped { .. }
+                | WorkerResponse::DroppedKvSlots { .. }
                 | WorkerResponse::InactiveSlotsPaged { .. },
             )
             | Err(_) => Ok(false),

@@ -12,10 +12,10 @@ pub use lab_bridge::{
     PatchEvalArmWeights, PatchEvalPromptItem, PatchEvalSpecManifest, PatchEvalTargetSpec,
 };
 pub use tml_v0::{
-    decode_strict_json_object, validate_framed_wire, ExoDeflatedSiblingsReply,
-    ExoDeflatedSiblingsRequest, ExoIsaBranchSpec, ExoPlanGearShiftSpec, ExoSamplingParams,
-    FramedWireTokens, KvSlotId, MilliScalar, PlainBpeTokens, ReplaySuffixSpan, SnapshotId,
-    TmlReasoningEffort, TmlRouteTag, TokenFramingError, Visit41DeflationWireSpec,
+    decode_strict_json_object, is_valid_lowercase_sha256_hex, validate_framed_wire,
+    ExoDeflatedSiblingsReply, ExoDeflatedSiblingsRequest, ExoIsaBranchSpec, ExoPlanGearShiftSpec,
+    ExoSamplingParams, FramedWireTokens, KvSlotId, MilliScalar, PlainBpeTokens, ReplaySuffixSpan,
+    SnapshotId, TmlReasoningEffort, TmlRouteTag, TokenFramingError, Visit41DeflationWireSpec,
     DEFAULT_DEFLATED_SIBLING_GAMMA, DEFAULT_DEFLATED_SIBLING_STEM_TOKENS,
     DEFAULT_EXO_MAX_TURN_TOKENS, DEFAULT_MAX_RUT_LAG, INKLING_2_MINI_HIDDEN_SIZE,
     INKLING_COLLAR_TOKENS, INKLING_NATURAL_VOCAB_LIMIT, INKLING_SWA_WINDOW_TOKENS,

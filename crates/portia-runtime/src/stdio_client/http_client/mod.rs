@@ -1,14 +1,22 @@
 //! HTTP worker transport (`HttpInklingWorkerClient`) over `http://.../rpc` or `http://.../v1/rpc`
-//! (e.g. `:18880` resident `InklingHttpDaemon`), scheme/remote detection helpers, and unified
-//! [`ConfiguredWorkerClient`] sum type (`Alpha P0-7a`, `P2-1`, `Beta P1-4`).
+//! paired with content-addressable `/blobs/{sha256}` streaming (`HttpBlobClient`), `backon`
+//! idempotent retries (`Idempotency-Key` + `X-Portia-Request-Id`), `CancellationToken` +
+//! `episode_deadline` `/cancel/{slot}` abort, and hot-swappable `ReloadCartridgeBundle` sync.
+
+mod cas_blobs;
+mod configured;
+
+pub use cas_blobs::{
+    build_http_worker_reqwest_client, derive_worker_origin_url, hash_local_file_sha256,
+    HttpBlobClient,
+};
+pub use configured::ConfiguredWorkerClient;
 
 use super::mount_state::{
     is_unpatched_base_cartridge_sentinel, MountedCartridgeState, RuntimeProvenance,
 };
 use super::pipes::{
     default_worker_rpc_timeout_with_flag, effective_timeout_for_request, merge_legacy_capture,
-    prepare_remote_safe_deflated_siblings_request, prepare_remote_safe_turn_spec,
-    SharedStdioWorkerHandle,
 };
 use super::protocol::{
     CaptureRequest, CapturedLayerState, ClonedKvSlotOutcome, ConsumeTokenOutcome,
@@ -16,12 +24,18 @@ use super::protocol::{
     PrefillOutcome, ReplayedSnapshotOutcome, SampledTokenOutcome, SplicedKvSlotOutcome,
     Visit48SidecarOutcome, WorkerRequest, WorkerResponse, WorkerTransport,
 };
-use super::StdioQwenWorkerClient;
 use crate::error::{Result, RuntimeError, WorkerFatalError, WorkerLaunchError};
+use backon::Retryable;
+use cas_blobs::{
+    clamp_timeout_to_deadline, classify_reqwest_err, idempotent_backoff_policy,
+    is_transient_http_status, lock_unpoisoned, run_http_future, send_cancel_best_effort_async,
+    HttpAttemptError,
+};
 use portia_compiler::wire_layer::LayerMap;
 use portia_core::coords::VisitStepIndex;
 use portia_core::exo::{
     Collar4SpliceWireSpec, ExoDeflatedSiblingsRequest, KvSlotId, ReplaySuffixSpan, SnapshotId,
+    Visit41DeflationWireSpec,
 };
 use portia_core::relay::protocol::ExoIsaTurnRequestSpec;
 use portia_core::relay::{BankResolutionPolicy, RelayPhase};
@@ -30,11 +44,12 @@ use portia_core::{
     PenOwner,
 };
 use std::collections::{BTreeMap, BTreeSet};
-use std::future::Future;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 /// Return `true` when `raw` uses an `http://` or `https://` worker endpoint scheme.
 #[must_use]
@@ -63,8 +78,11 @@ pub fn is_remote_http_worker_url(raw_url: &str) -> bool {
 }
 
 /// Return `true` when the configured worker runs on a remote filesystem (`--worker-cmd` shell/SSH
-/// bridge, non-loopback `--worker-url`, or `PORTIA_REMOTE_WORKER=1`), requiring inline
-/// `Visit41DeflationWireSpec::prior_whitened_vectors` instead of host-local `.safetensors` paths.
+/// bridge, non-loopback `--worker-url`, or `PORTIA_REMOTE_WORKER=1`).
+///
+/// Note: [`HttpInklingWorkerClient`] itself NEVER relies on `is_loopback_host` (`127.0.0.1` may be
+/// a Docker container or SSH/`dstack` tunnel) and always exchanges `.safetensors` / cartridge
+/// payloads via `/blobs/{sha256}`.
 #[must_use]
 pub fn is_remote_worker_target(worker_cmd: Option<&str>, worker_url: Option<&str>) -> bool {
     if std::env::var("PORTIA_REMOTE_WORKER")
@@ -133,94 +151,11 @@ pub fn normalize_worker_rpc_endpoints(raw_url: &str) -> Result<(String, Option<S
     }
 }
 
-fn shared_http_runtime() -> Result<&'static tokio::runtime::Runtime> {
-    static HTTP_RT: OnceLock<std::result::Result<tokio::runtime::Runtime, String>> =
-        OnceLock::new();
-    match HTTP_RT.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .map_err(|e| e.to_string())
-    }) {
-        Ok(rt) => Ok(rt),
-        Err(msg) => Err(WorkerFatalError::HttpTransport(format!(
-            "failed initializing HTTP tokio runtime: {msg}"
-        ))
-        .into()),
-    }
-}
-
-fn run_http_future<T, F>(fut: F) -> Result<T>
-where
-    T: Send,
-    F: Future<Output = Result<T>> + Send,
-{
-    match tokio::runtime::Handle::try_current() {
-        Err(_) => shared_http_runtime()?.block_on(fut),
-        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-            tokio::task::block_in_place(|| handle.block_on(fut))
-        }
-        Ok(_) => std::thread::scope(|scope| {
-            scope
-                .spawn(|| shared_http_runtime()?.block_on(fut))
-                .join()
-                .map_err(|_| {
-                    RuntimeError::from(WorkerFatalError::HttpTransport(
-                        "HTTP worker request thread panicked".to_string(),
-                    ))
-                })?
-        }),
-    }
-}
-
 struct HttpWorkerSharedCore {
-    client: reqwest::Client,
+    blob_client: HttpBlobClient,
     active_endpoint: Mutex<String>,
     fallback_endpoint: Option<String>,
-    is_remote: bool,
     trace_sink: Mutex<Option<(std::fs::File, u64)>>,
-}
-
-/// HTTP dumb-tensor / JSON-RPC client implementing [`WorkerTransport`] over `:18880`
-/// (`/rpc` or `/v1/rpc`) with isolated per-handle `kv_slot` tracking (`Alpha P0-7a`, `P2-1`).
-pub struct HttpInklingWorkerClient {
-    core: Arc<HttpWorkerSharedCore>,
-    rpc_timeout: Duration,
-    rpc_timeout_explicit: bool,
-    active_kv_slot: Option<String>,
-    owned_kv_slots: BTreeSet<String>,
-    default_capture: CaptureRequest,
-    captured_layer_trace: Vec<LayerMap<CapturedLayerState>>,
-    manifest_mode_grammars: BTreeMap<Mode, GrammarCartridgeSpec>,
-    mounted_cartridge: MountedCartridgeState,
-    slot_closed: bool,
-    pub provenance: RuntimeProvenance,
-}
-
-impl std::fmt::Debug for HttpInklingWorkerClient {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let ep = lock_unpoisoned(&self.core.active_endpoint).clone();
-        f.debug_struct("HttpInklingWorkerClient")
-            .field("active_endpoint", &ep)
-            .field("is_remote", &self.core.is_remote)
-            .field("active_kv_slot", &self.active_kv_slot)
-            .field("mounted_cartridge", &self.mounted_cartridge)
-            .finish()
-    }
-}
-
-impl Drop for HttpInklingWorkerClient {
-    fn drop(&mut self) {
-        self.close_slot();
-    }
-}
-
-fn lock_unpoisoned<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    match m.lock() {
-        Ok(g) => g,
-        Err(poisoned) => poisoned.into_inner(),
-    }
 }
 
 fn parse_http_worker_response(body_str: &str, http_status: u16) -> Result<WorkerResponse> {
@@ -261,7 +196,9 @@ fn parse_http_worker_response(body_str: &str, http_status: u16) -> Result<Worker
     }
 
     if !(200..300).contains(&http_status) {
-        if let Ok(WorkerResponse::Error { message }) = serde_json::from_value::<WorkerResponse>(val.clone()) {
+        if let Ok(WorkerResponse::Error { message }) =
+            serde_json::from_value::<WorkerResponse>(val.clone())
+        {
             return Err(WorkerFatalError::RemoteWorkerError { message }.into());
         }
         return Err(WorkerFatalError::HttpTransport(format!(
@@ -280,6 +217,162 @@ fn parse_http_worker_response(body_str: &str, http_status: u16) -> Result<Worker
     })
 }
 
+fn infer_cancel_target_for_request(kv_slot: Option<&str>, req: &WorkerRequest) -> Option<String> {
+    let clean_slot = || {
+        kv_slot
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    match req {
+        WorkerRequest::RuntimeMetadata
+        | WorkerRequest::ReloadCartridgeBundle { .. }
+        | WorkerRequest::PageInactiveSlots { .. }
+        | WorkerRequest::DropKvSlot { .. } => None,
+        WorkerRequest::DropKvSlotsPrefix { prefix } => {
+            let p = prefix.trim();
+            (!p.is_empty()).then(|| p.to_owned())
+        }
+        WorkerRequest::CloneKvSlot { dst_kv_slot, .. } => {
+            let d = dst_kv_slot.trim();
+            (!d.is_empty()).then(|| d.to_owned())
+        }
+        WorkerRequest::GenerateSpan { spec } => spec
+            .kv_slot
+            .as_ref()
+            .map(|s| s.as_str().trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .or_else(clean_slot)
+            .or_else(|| Some("default".to_string())),
+        WorkerRequest::GenerateDeflatedSiblings { request } => request
+            .base_turn
+            .kv_slot
+            .as_ref()
+            .map(|s| s.as_str().trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .or_else(clean_slot)
+            .or_else(|| Some("default".to_string())),
+        WorkerRequest::GenerateSpanBatch { specs } => {
+            let explicit_slots: Vec<&str> = specs
+                .iter()
+                .filter_map(|s| s.kv_slot.as_ref().map(|k| k.as_str().trim()))
+                .filter(|s| !s.is_empty())
+                .collect();
+            if explicit_slots.len() == 1 {
+                return Some(explicit_slots[0].to_owned());
+            }
+            if let Some(first) = explicit_slots.first() {
+                if let Some((prefix, _)) = first.split_once('_') {
+                    let prefix_with_sep = format!("{prefix}_");
+                    if explicit_slots
+                        .iter()
+                        .all(|s| s.starts_with(&prefix_with_sep))
+                    {
+                        return Some(prefix_with_sep);
+                    }
+                }
+                return Some((*first).to_owned());
+            }
+            clean_slot().or_else(|| Some("default".to_string()))
+        }
+        WorkerRequest::ResetSession
+        | WorkerRequest::ResetTaskState
+        | WorkerRequest::Prefill { .. }
+        | WorkerRequest::SampleToken { .. }
+        | WorkerRequest::ConsumeToken { .. }
+        | WorkerRequest::ReplayFromSnapshot { .. }
+        | WorkerRequest::SpliceKvSlot { .. }
+        | WorkerRequest::CaptureVisit48Sidecar { .. } => {
+            clean_slot().or_else(|| Some("default".to_string()))
+        }
+    }
+}
+
+fn write_basis_vectors_safetensors_local(path: &Path, rows: &[Vec<f32>]) -> Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let k = rows.len();
+    let d = rows.first().map_or(0, Vec::len);
+    let mut data = Vec::with_capacity(k * d * 4);
+    for row in rows {
+        if row.len() != d {
+            return Err(WorkerFatalError::ProtocolMismatch(format!(
+                "ragged basis_vectors row len {} != {d}",
+                row.len()
+            ))
+            .into());
+        }
+        for &val in row {
+            data.extend_from_slice(&val.to_le_bytes());
+        }
+    }
+    let hdr = serde_json::json!({
+        "basis": {
+            "dtype": "F32",
+            "shape": [k, d],
+            "data_offsets": [0, data.len()],
+        }
+    })
+    .to_string();
+    let hdr_bytes = hdr.as_bytes();
+    let pad = (8 - (hdr_bytes.len() % 8)) % 8;
+    let padded_hdr_len = hdr_bytes.len() + pad;
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(&(padded_hdr_len as u64).to_le_bytes())?;
+    tmp.write_all(hdr_bytes)?;
+    for _ in 0..pad {
+        tmp.write_all(b" ")?;
+    }
+    tmp.write_all(&data)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map_err(|e| e.error)?;
+    Ok(())
+}
+
+/// HTTP dumb-tensor / JSON-RPC client implementing [`WorkerTransport`] over `:18880`
+/// (`/rpc` or `/v1/rpc`) with isolated per-handle `kv_slot` tracking, content-addressable
+/// `/blobs/{sha256}` streaming, `backon` retries, and `CancellationToken` abort.
+pub struct HttpInklingWorkerClient {
+    core: Arc<HttpWorkerSharedCore>,
+    rpc_timeout: Duration,
+    rpc_timeout_explicit: bool,
+    cancel_token: CancellationToken,
+    episode_deadline: Option<Instant>,
+    active_kv_slot: Option<String>,
+    owned_kv_slots: BTreeSet<String>,
+    default_capture: CaptureRequest,
+    captured_layer_trace: Vec<LayerMap<CapturedLayerState>>,
+    manifest_mode_grammars: BTreeMap<Mode, GrammarCartridgeSpec>,
+    mounted_cartridge: MountedCartridgeState,
+    slot_closed: bool,
+    pub provenance: RuntimeProvenance,
+}
+
+impl std::fmt::Debug for HttpInklingWorkerClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let ep = lock_unpoisoned(&self.core.active_endpoint).clone();
+        f.debug_struct("HttpInklingWorkerClient")
+            .field("active_endpoint", &ep)
+            .field("origin_url", &self.core.blob_client.origin_url())
+            .field("active_kv_slot", &self.active_kv_slot)
+            .field("episode_deadline", &self.episode_deadline)
+            .field("mounted_cartridge", &self.mounted_cartridge)
+            .finish()
+    }
+}
+
+impl Drop for HttpInklingWorkerClient {
+    fn drop(&mut self) {
+        self.close_slot();
+    }
+}
+
 impl HttpInklingWorkerClient {
     /// Connect to an HTTP worker URL (`http://127.0.0.1:18880`, `.../rpc`, or `.../v1/rpc`)
     /// without running an automatic handshake yet.
@@ -290,18 +383,15 @@ impl HttpInklingWorkerClient {
         provenance: RuntimeProvenance,
     ) -> Result<Self> {
         let (primary, fallback) = normalize_worker_rpc_endpoints(raw_url)?;
-        let is_remote = is_remote_worker_target(None, Some(raw_url));
+        let origin_url = derive_worker_origin_url(raw_url)?;
         let (rpc_timeout, rpc_timeout_explicit) = default_worker_rpc_timeout_with_flag();
-        let client = reqwest::Client::builder()
-            .pool_max_idle_per_host(8)
-            .build()
-            .map_err(|e| WorkerFatalError::HttpTransport(e.to_string()))?;
+        let client = build_http_worker_reqwest_client()?;
+        let blob_client = HttpBlobClient::from_client_and_origin(client, origin_url);
 
         let core = Arc::new(HttpWorkerSharedCore {
-            client,
+            blob_client,
             active_endpoint: Mutex::new(primary),
             fallback_endpoint: fallback,
-            is_remote,
             trace_sink: Mutex::new(None),
         });
 
@@ -309,6 +399,8 @@ impl HttpInklingWorkerClient {
             core,
             rpc_timeout,
             rpc_timeout_explicit,
+            cancel_token: CancellationToken::new(),
+            episode_deadline: None,
             active_kv_slot: None,
             owned_kv_slots: BTreeSet::new(),
             default_capture: CaptureRequest::none(),
@@ -320,7 +412,7 @@ impl HttpInklingWorkerClient {
         })
     }
 
-    /// Create an isolated `kv_slot`-bound handle sharing the underlying HTTP connection pool.
+    /// Create an isolated `kv_slot`-bound handle sharing the underlying HTTP & `/blobs` cache.
     #[must_use]
     pub fn fork_kv_slot(&self, kv_slot: impl Into<String>) -> Self {
         let slot_str = kv_slot.into();
@@ -336,6 +428,8 @@ impl HttpInklingWorkerClient {
             core: Arc::clone(&self.core),
             rpc_timeout: self.rpc_timeout,
             rpc_timeout_explicit: self.rpc_timeout_explicit,
+            cancel_token: self.cancel_token.child_token(),
+            episode_deadline: self.episode_deadline,
             active_kv_slot: Some(resolved),
             owned_kv_slots: owned,
             default_capture: self.default_capture.clone(),
@@ -348,13 +442,48 @@ impl HttpInklingWorkerClient {
     }
 
     #[must_use]
+    pub fn with_cancellation_token(mut self, token: CancellationToken) -> Self {
+        self.cancel_token = token;
+        self
+    }
+
+    pub fn set_cancellation_token(&mut self, token: CancellationToken) {
+        self.cancel_token = token;
+    }
+
+    #[must_use]
+    pub const fn cancellation_token(&self) -> &CancellationToken {
+        &self.cancel_token
+    }
+
+    #[must_use]
+    pub fn with_episode_deadline(mut self, deadline: Option<Instant>) -> Self {
+        self.episode_deadline = deadline;
+        self
+    }
+
+    pub fn set_episode_deadline(&mut self, deadline: Option<Instant>) {
+        self.episode_deadline = deadline;
+    }
+
+    #[must_use]
+    pub const fn episode_deadline(&self) -> Option<Instant> {
+        self.episode_deadline
+    }
+
+    #[must_use]
+    pub fn blob_client(&self) -> &HttpBlobClient {
+        &self.core.blob_client
+    }
+
+    #[must_use]
     pub fn endpoint_url(&self) -> String {
         lock_unpoisoned(&self.core.active_endpoint).clone()
     }
 
     #[must_use]
-    pub fn is_remote(&self) -> bool {
-        self.core.is_remote || is_remote_worker_target(None, None)
+    pub fn origin_url(&self) -> &str {
+        self.core.blob_client.origin_url()
     }
 
     #[must_use]
@@ -374,6 +503,47 @@ impl HttpInklingWorkerClient {
 
     pub fn set_default_capture(&mut self, capture: CaptureRequest) {
         self.default_capture = capture;
+    }
+
+    /// Stream `local_path` to `<origin>/blobs/{sha256}` (with local hash memoization & `HEAD` dedup).
+    pub fn ensure_blob_uploaded(&self, local_path: &Path) -> Result<String> {
+        self.core.blob_client.ensure_blob_uploaded_with_context(
+            local_path,
+            Some(&self.cancel_token),
+            self.episode_deadline,
+            self.active_kv_slot.as_deref(),
+        )
+    }
+
+    /// Stream `GET <origin>/blobs/{sha256}` atomically into `dest_path`, verifying SHA-256 on the fly.
+    pub fn download_blob_to_path(
+        &self,
+        sha256: &str,
+        dest_path: &Path,
+        delete_remote: bool,
+    ) -> Result<()> {
+        self.core.blob_client.download_blob_to_path_with_context(
+            sha256,
+            dest_path,
+            delete_remote,
+            Some(&self.cancel_token),
+            self.episode_deadline,
+            self.active_kv_slot.as_deref(),
+        )
+    }
+
+    /// Fire a short (`3s` timeout) best-effort `POST /cancel/{slot_or_prefix}` to abort orphaned GPU decodes.
+    pub fn cancel_remote_slot_or_prefix(&self, slot_or_prefix: &str) {
+        let client = self.core.blob_client.reqwest_client().clone();
+        let origin = self.core.blob_client.origin_url().to_string();
+        let target = slot_or_prefix.trim().to_string();
+        if target.is_empty() {
+            return;
+        }
+        let _ = run_http_future(async move {
+            send_cancel_best_effort_async(&client, &origin, &target).await;
+            Ok(())
+        });
     }
 
     pub fn set_trace_jsonl(&mut self, path: &Path) -> Result<()> {
@@ -483,54 +653,244 @@ impl HttpInklingWorkerClient {
         }
     }
 
+    /// Hot-swap or unmount (`cartridge_blob_sha256: None`) the active sidecar cartridge bundle on
+    /// the resident HTTP worker and apply its refreshed `RuntimeMetadata`.
+    pub fn reload_cartridge_bundle(
+        &mut self,
+        requested_model: &str,
+        cartridge_blob_sha256: Option<String>,
+    ) -> Result<()> {
+        let req = WorkerRequest::ReloadCartridgeBundle {
+            cartridge_blob_sha256: cartridge_blob_sha256.clone(),
+        };
+        match self.send_raw_rpc_on_slot(None, &req)? {
+            WorkerResponse::RuntimeMetadata {
+                mut provenance,
+                available_banks,
+            } => {
+                provenance.requested_model = requested_model.to_string();
+                if cartridge_blob_sha256.is_none() {
+                    if provenance.cartridge_mounted {
+                        return Err(WorkerFatalError::ProtocolMismatch(
+                            "ReloadCartridgeBundle(None) returned cartridge_mounted == true"
+                                .to_string(),
+                        )
+                        .into());
+                    }
+                    self.mounted_cartridge = MountedCartridgeState::UnpatchedBaseTrunk;
+                    self.manifest_mode_grammars.clear();
+                } else {
+                    self.mounted_cartridge =
+                        MountedCartridgeState::LoadedManifest { available_banks };
+                }
+                self.provenance = provenance;
+                Ok(())
+            }
+            WorkerResponse::UnknownOp { .. } => Err(WorkerFatalError::ProtocolMismatch(format!(
+                "remote HTTP worker does not support `reload_cartridge_bundle` (requested blob={cartridge_blob_sha256:?}, remote cartridge_sha256={:?})",
+                self.provenance.cartridge_sha256
+            ))
+            .into()),
+            WorkerResponse::Error { message } => {
+                Err(WorkerFatalError::RemoteWorkerError { message }.into())
+            }
+            other => Err(WorkerLaunchError::HandshakeProtocolMismatch {
+                detail: format!("unexpected ReloadCartridgeBundle response: {other:?}"),
+            }
+            .into()),
+        }
+    }
+
+    /// Synchronize an explicit `--cartridge` selection (`none` or local JSON manifest) against the
+    /// remote HTTP worker's mounted `RuntimeProvenance`, uploading via `/blobs/{sha256}` and calling
+    /// `ReloadCartridgeBundle` whenever hashes mismatch.
+    pub fn sync_cartridge_over_http(
+        &mut self,
+        requested_model: &str,
+        cartridge_path: &Path,
+    ) -> Result<()> {
+        if is_unpatched_base_cartridge_sentinel(cartridge_path) {
+            self.load_manifest_from_cartridge_path(cartridge_path)?;
+            if self.provenance.cartridge_mounted {
+                self.reload_cartridge_bundle(requested_model, None)?;
+            }
+            if self.provenance.cartridge_mounted {
+                return Err(WorkerFatalError::ProtocolMismatch(
+                    "HTTP worker remained cartridge_mounted == true when `--cartridge none` was requested"
+                        .to_string(),
+                )
+                .into());
+            }
+            return Ok(());
+        }
+
+        let resolved = super::launch::resolve_explicit_cartridge_against_roots(cartridge_path);
+        self.load_manifest_from_cartridge_path(&resolved)?;
+        let (local_sha, _) = self.core.blob_client.compute_cached_file_sha256(&resolved)?;
+        if self.provenance.cartridge_sha256.as_deref() != Some(local_sha.as_str()) {
+            let uploaded_sha = self.ensure_blob_uploaded(&resolved)?;
+            debug_assert_eq!(uploaded_sha, local_sha);
+            self.reload_cartridge_bundle(requested_model, Some(local_sha.clone()))?;
+            if self.provenance.cartridge_sha256.as_deref() != Some(local_sha.as_str()) {
+                return Err(WorkerFatalError::ProtocolMismatch(format!(
+                    "HTTP worker cartridge_sha256 ({:?}) still mismatches local {:?} ({local_sha}) after reload_cartridge_bundle",
+                    self.provenance.cartridge_sha256, resolved
+                ))
+                .into());
+            }
+        }
+        Ok(())
+    }
+
+    fn prepare_http_visit41_spec(&self, def: &mut Visit41DeflationWireSpec) -> Result<()> {
+        if let Some(st_path) = def.safetensors_path.take() {
+            let sha = self.ensure_blob_uploaded(&st_path)?;
+            def.safetensors_blob_sha256 = Some(sha);
+            def.safetensors_path = None;
+        }
+        Ok(())
+    }
+
+    fn prepare_http_turn_spec(&self, spec: &mut ExoIsaTurnRequestSpec) -> Result<Option<PathBuf>> {
+        if let Some(ref mut def) = spec.visit41_deflator {
+            self.prepare_http_visit41_spec(def)?;
+        }
+        let out_states = spec.states_safetensors_out.take();
+        if out_states.is_some() {
+            spec.emit_states_blob = true;
+        }
+        Ok(out_states)
+    }
+
     fn send_raw_rpc_on_slot(
         &self,
         kv_slot: Option<&str>,
         req: &WorkerRequest,
     ) -> Result<WorkerResponse> {
         let body_json = req.to_wire_json_with_slot(kv_slot)?;
-        let timeout =
+        let base_timeout =
             effective_timeout_for_request(self.rpc_timeout, self.rpc_timeout_explicit, req);
-        let client = self.core.client.clone();
+        let episode_deadline = self.episode_deadline;
+        let cancel_tok = self.cancel_token.clone();
+        let cancel_target = infer_cancel_target_for_request(kv_slot, req);
+
+        let client = self.core.blob_client.reqwest_client().clone();
+        let origin_url = self.core.blob_client.origin_url().to_string();
         let primary_url = lock_unpoisoned(&self.core.active_endpoint).clone();
         let fallback_url = self.core.fallback_endpoint.clone();
+        let request_id = Uuid::new_v4().to_string();
+
+        let overall_timeout = match clamp_timeout_to_deadline(base_timeout, episode_deadline) {
+            Ok(d) => d,
+            Err(zero) => {
+                if let Some(ref target) = cancel_target {
+                    run_http_future(async move {
+                        send_cancel_best_effort_async(&client, &origin_url, target).await;
+                        Ok(())
+                    })?;
+                }
+                return Err(WorkerFatalError::Timeout(zero).into());
+            }
+        };
 
         let (status, resp_text, latched_fallback) = run_http_future(async move {
-            let send_once = |url: String, payload: String| {
+            let send_with_retries = |target_url: String, payload: String, rid: String| {
                 let c = client.clone();
+                let tok = cancel_tok.clone();
                 async move {
-                    let resp = c
-                        .post(&url)
-                        .header("Content-Type", "application/json")
-                        .timeout(timeout)
-                        .body(payload)
-                        .send()
-                        .await
-                        .map_err(|err| {
-                            if err.is_timeout() {
-                                WorkerFatalError::Timeout(timeout)
-                            } else {
-                                WorkerFatalError::HttpTransport(format!("POST {url} failed: {err}"))
+                    (|| {
+                        let c_inner = c.clone();
+                        let u_inner = target_url.clone();
+                        let p_inner = payload.clone();
+                        let rid_inner = rid.clone();
+                        let tok_inner = tok.clone();
+                        async move {
+                            if tok_inner.is_cancelled() {
+                                return Err(HttpAttemptError::Cancelled);
                             }
-                        })?;
-                    let code = resp.status().as_u16();
-                    let text = resp.text().await.map_err(|err| {
-                        WorkerFatalError::HttpTransport(format!("read {url} body failed: {err}"))
-                    })?;
-                    Ok::<(u16, String), WorkerFatalError>((code, text))
+                            let attempt_to = clamp_timeout_to_deadline(base_timeout, episode_deadline)
+                                .map_err(HttpAttemptError::Timeout)?;
+
+                            let resp = c_inner
+                                .post(&u_inner)
+                                .header("Content-Type", "application/json")
+                                .header("Idempotency-Key", &rid_inner)
+                                .header("X-Portia-Request-Id", &rid_inner)
+                                .timeout(attempt_to)
+                                .body(p_inner)
+                                .send()
+                                .await
+                                .map_err(|e| {
+                                    classify_reqwest_err(e, &format!("POST {u_inner}"), attempt_to)
+                                })?;
+
+                            let code = resp.status().as_u16();
+                            let text = resp.text().await.map_err(|e| {
+                                classify_reqwest_err(e, &format!("read {u_inner} body"), attempt_to)
+                            })?;
+                            if is_transient_http_status(code) {
+                                return Err(HttpAttemptError::Transient(format!(
+                                    "POST {u_inner} returned HTTP {code}: {}",
+                                    text.chars().take(256).collect::<String>()
+                                )));
+                            }
+                            Ok::<(u16, String), HttpAttemptError>((code, text))
+                        }
+                    })
+                    .retry(idempotent_backoff_policy())
+                    .when(|err: &HttpAttemptError| {
+                        err.is_retryable()
+                            && !tok.is_cancelled()
+                            && episode_deadline.is_none_or(|dl| Instant::now() < dl)
+                    })
+                    .await
                 }
             };
 
-            let (code, text) = send_once(primary_url.clone(), body_json.clone()).await?;
-            if code == 404 {
-                if let Some(alt) = fallback_url.filter(|u| u != &primary_url) {
-                    let (alt_code, alt_text) = send_once(alt.clone(), body_json).await?;
-                    if alt_code != 404 {
-                        return Ok((alt_code, alt_text, Some(alt)));
+            let rpc_fut = async {
+                let (code, text) =
+                    send_with_retries(primary_url.clone(), body_json.clone(), request_id.clone())
+                        .await?;
+                if code == 404 {
+                    if let Some(alt) = fallback_url.filter(|u| u != &primary_url) {
+                        let (alt_code, alt_text) =
+                            send_with_retries(alt.clone(), body_json, request_id).await?;
+                        if alt_code != 404 {
+                            return Ok((alt_code, alt_text, Some(alt)));
+                        }
+                    }
+                }
+                Ok::<(u16, String, Option<String>), HttpAttemptError>((code, text, None))
+            };
+
+            tokio::select! {
+                biased;
+                () = cancel_tok.cancelled() => {
+                    if let Some(ref target) = cancel_target {
+                        send_cancel_best_effort_async(&client, &origin_url, target).await;
+                    }
+                    Err(HttpAttemptError::Cancelled.into_runtime_error())
+                }
+                timed = tokio::time::timeout(overall_timeout, rpc_fut) => {
+                    match timed {
+                        Ok(Ok(triple)) => Ok(triple),
+                        Ok(Err(err)) => {
+                            if matches!(err, HttpAttemptError::Timeout(_) | HttpAttemptError::Cancelled) {
+                                if let Some(ref target) = cancel_target {
+                                    send_cancel_best_effort_async(&client, &origin_url, target).await;
+                                }
+                            }
+                            Err(err.into_runtime_error())
+                        }
+                        Err(_) => {
+                            if let Some(ref target) = cancel_target {
+                                send_cancel_best_effort_async(&client, &origin_url, target).await;
+                            }
+                            Err(WorkerFatalError::Timeout(overall_timeout).into())
+                        }
                     }
                 }
             }
-            Ok((code, text, None))
         })?;
 
         if let Some(latched) = latched_fallback {
@@ -562,11 +922,29 @@ impl HttpInklingWorkerClient {
             self.slot_closed = true;
             let slots: Vec<String> =
                 std::mem::take(&mut self.owned_kv_slots).into_iter().collect();
-            if Arc::strong_count(&self.core) > 1 {
+            if Arc::strong_count(&self.core) > 1 && !self.cancel_token.is_cancelled() {
+                let client = self.core.blob_client.reqwest_client().clone();
+                let url = self.endpoint_url();
                 for s in slots {
                     if s != "default" {
                         let req = WorkerRequest::DropKvSlot { kv_slot: s };
-                        let _ = self.send_raw_rpc_on_slot(None, &req);
+                        if let Ok(body_json) = req.to_wire_json_with_slot(None) {
+                            let c = client.clone();
+                            let u = url.clone();
+                            let rid = Uuid::new_v4().to_string();
+                            let _ = run_http_future(async move {
+                                let _ = c
+                                    .post(&u)
+                                    .header("Content-Type", "application/json")
+                                    .header("Idempotency-Key", &rid)
+                                    .header("X-Portia-Request-Id", &rid)
+                                    .timeout(Duration::from_secs(2))
+                                    .body(body_json)
+                                    .send()
+                                    .await;
+                                Ok(())
+                            });
+                        }
                     }
                 }
             }
@@ -715,6 +1093,65 @@ impl WorkerTransport for HttpInklingWorkerClient {
             ))
             .into()),
         }
+    }
+
+    fn drop_kv_slots_prefix(&mut self, prefix: &str) -> Result<Vec<String>> {
+        let trimmed = prefix.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let matching_owned: Vec<String> = self
+            .owned_kv_slots
+            .iter()
+            .filter(|s| s.starts_with(trimmed))
+            .cloned()
+            .collect();
+        for s in &matching_owned {
+            self.owned_kv_slots.remove(s);
+        }
+        if self
+            .active_kv_slot
+            .as_deref()
+            .is_some_and(|s| s.starts_with(trimmed))
+        {
+            self.active_kv_slot = None;
+        }
+        let req = WorkerRequest::DropKvSlotsPrefix {
+            prefix: trimmed.to_string(),
+        };
+        match self.send_raw_rpc_on_slot(None, &req)? {
+            WorkerResponse::DroppedKvSlots { dropped_slots } => Ok(dropped_slots),
+            WorkerResponse::UnknownOp { .. } => {
+                let mut fallback_dropped = Vec::new();
+                for s in matching_owned {
+                    let single_req = WorkerRequest::DropKvSlot { kv_slot: s.clone() };
+                    if matches!(
+                        self.send_raw_rpc_on_slot(None, &single_req),
+                        Ok(WorkerResponse::KvSlotDropped { existed: true, .. })
+                    ) {
+                        fallback_dropped.push(s);
+                    }
+                }
+                Ok(fallback_dropped)
+            }
+            WorkerResponse::Error { .. } => Ok(Vec::new()),
+            other => Err(WorkerFatalError::ProtocolMismatch(format!(
+                "unexpected response to drop_kv_slots_prefix: {other:?}"
+            ))
+            .into()),
+        }
+    }
+
+    fn set_episode_deadline(&mut self, deadline: Option<Instant>) {
+        Self::set_episode_deadline(self, deadline);
+    }
+
+    fn set_cancellation_token(&mut self, token: CancellationToken) {
+        Self::set_cancellation_token(self, token);
+    }
+
+    fn cancel_slot_or_prefix(&mut self, slot_or_prefix: &str) {
+        self.cancel_remote_slot_or_prefix(slot_or_prefix);
     }
 
     fn page_inactive_slots(
@@ -962,11 +1399,18 @@ impl WorkerTransport for HttpInklingWorkerClient {
             spec.capture_sites = eff.sites.clone();
             spec.capture_residual = eff.values.includes_residual();
         }
-        prepare_remote_safe_turn_spec(&mut spec, self.is_remote())?;
+        let requested_states_out = self.prepare_http_turn_spec(&mut spec)?;
         let req = WorkerRequest::GenerateSpan { spec };
         let slot = self.active_kv_slot.clone();
         match self.query_http_worker_on_slot(slot.as_deref(), &req)? {
-            WorkerResponse::GeneratedSpan { output } => Ok(output),
+            WorkerResponse::GeneratedSpan { output } => {
+                if let (Some(out_p), Some(ref sha)) =
+                    (requested_states_out, &output.states_blob_sha256)
+                {
+                    self.download_blob_to_path(sha, &out_p, true)?;
+                }
+                Ok(output)
+            }
             other => Err(WorkerFatalError::ProtocolMismatch(format!(
                 "expected GeneratedSpan response, got {other:?}"
             ))
@@ -993,14 +1437,21 @@ impl WorkerTransport for HttpInklingWorkerClient {
                 }
             }
         }
-        let is_remote = self.is_remote();
+        let mut requested_states_outs = Vec::with_capacity(specs.len());
         for spec in &mut specs {
-            prepare_remote_safe_turn_spec(spec, is_remote)?;
+            requested_states_outs.push(self.prepare_http_turn_spec(spec)?);
         }
         let req = WorkerRequest::GenerateSpanBatch { specs };
         let slot = self.active_kv_slot.clone();
         match self.query_http_worker_on_slot(slot.as_deref(), &req)? {
-            WorkerResponse::GeneratedSpanBatch { outputs } => Ok(outputs),
+            WorkerResponse::GeneratedSpanBatch { outputs } => {
+                for (out_opt, output) in requested_states_outs.into_iter().zip(outputs.iter()) {
+                    if let (Some(out_p), Some(ref sha)) = (out_opt, &output.states_blob_sha256) {
+                        self.download_blob_to_path(sha, &out_p, true)?;
+                    }
+                }
+                Ok(outputs)
+            }
             other => Err(WorkerFatalError::ProtocolMismatch(format!(
                 "expected GeneratedSpanBatch response, got {other:?}"
             ))
@@ -1017,14 +1468,37 @@ impl WorkerTransport for HttpInklingWorkerClient {
             request.base_turn.capture_sites = self.default_capture.sites.clone();
             request.base_turn.capture_residual = self.default_capture.values.includes_residual();
         }
-        prepare_remote_safe_deflated_siblings_request(&mut request, self.is_remote())?;
+        if let Some(ref mut ws) = request.whitener_spec {
+            self.prepare_http_visit41_spec(ws)?;
+        }
+        let base_states_out = self.prepare_http_turn_spec(&mut request.base_turn)?;
+        let requested_basis_out = request.basis_safetensors_out.take();
+        if requested_basis_out.is_some() {
+            request.emit_basis_blob = true;
+        }
         let req = WorkerRequest::GenerateDeflatedSiblings {
             request: request.clone(),
         };
         let slot = self.active_kv_slot.clone();
         match self.query_http_worker_on_slot(slot.as_deref(), &req)? {
-            WorkerResponse::GeneratedDeflatedSiblings { reply } => {
+            WorkerResponse::GeneratedDeflatedSiblings { mut reply } => {
                 reply.validate_against(&request)?;
+                if let Some(out_p) = requested_basis_out {
+                    if let Some(ref sha) = reply.basis_blob_sha256 {
+                        self.download_blob_to_path(sha, &out_p, true)?;
+                        reply.basis_safetensors_path = Some(out_p);
+                    } else if !reply.basis_vectors.is_empty() {
+                        write_basis_vectors_safetensors_local(&out_p, &reply.basis_vectors)?;
+                        reply.basis_safetensors_path = Some(out_p);
+                    }
+                }
+                if let Some(ref st_p) = base_states_out {
+                    for sib in &reply.siblings {
+                        if let Some(ref sha) = sib.states_blob_sha256 {
+                            self.download_blob_to_path(sha, st_p, true)?;
+                        }
+                    }
+                }
                 Ok(reply)
             }
             other => Err(WorkerFatalError::ProtocolMismatch(format!(
@@ -1096,13 +1570,14 @@ impl WorkerTransport for HttpInklingWorkerClient {
 
     fn capture_visit48_sidecar(
         &mut self,
-        output_safetensors_path: PathBuf,
+        caller_output_path: PathBuf,
         site_steps: Vec<VisitStepIndex>,
         spans: Vec<ReplaySuffixSpan>,
         top_k_coda_logits: usize,
     ) -> Result<Visit48SidecarOutcome> {
         let req = WorkerRequest::CaptureVisit48Sidecar {
-            output_safetensors_path,
+            output_safetensors_path: None,
+            emit_output_blob: true,
             site_steps,
             spans,
             top_k_coda_logits,
@@ -1110,343 +1585,35 @@ impl WorkerTransport for HttpInklingWorkerClient {
         let slot = self.active_kv_slot.clone();
         match self.query_http_worker_on_slot(slot.as_deref(), &req)? {
             WorkerResponse::CapturedVisit48Sidecar {
-                output_safetensors_path,
+                output_blob_sha256,
                 schema_version,
                 num_tokens,
                 num_visit_steps,
                 sha256,
-            } => Ok(Visit48SidecarOutcome {
-                output_safetensors_path,
-                schema_version,
-                num_tokens,
-                num_visit_steps,
-                sha256,
-            }),
+                ..
+            } => {
+                if let Some(ref blob_sha) = output_blob_sha256 {
+                    self.download_blob_to_path(blob_sha, &caller_output_path, true)?;
+                } else if !caller_output_path.is_file() {
+                    return Err(WorkerFatalError::ProtocolMismatch(
+                        "HTTP worker capture_visit48_sidecar did not emit output_blob_sha256"
+                            .to_string(),
+                    )
+                    .into());
+                }
+                Ok(Visit48SidecarOutcome {
+                    output_safetensors_path: caller_output_path,
+                    output_blob_sha256,
+                    schema_version,
+                    num_tokens,
+                    num_visit_steps,
+                    sha256,
+                })
+            }
             other => Err(WorkerFatalError::ProtocolMismatch(format!(
                 "expected CapturedVisit48Sidecar response, got {other:?}"
             ))
             .into()),
-        }
-    }
-}
-
-/// Unified sum type multiplexing exclusive [`StdioQwenWorkerClient`], `kv_slot`-shared
-/// [`SharedStdioWorkerHandle`], and resident `:18880` [`HttpInklingWorkerClient`] behind
-/// [`WorkerTransport`] (`|Type| == |ValidStates|`).
-pub enum ConfiguredWorkerClient {
-    Stdio(StdioQwenWorkerClient),
-    SharedStdio(SharedStdioWorkerHandle),
-    Http(HttpInklingWorkerClient),
-}
-
-impl WorkerTransport for ConfiguredWorkerClient {
-    fn bank_resolution_policy(&self) -> BankResolutionPolicy {
-        match self {
-            Self::Stdio(w) => WorkerTransport::bank_resolution_policy(w),
-            Self::SharedStdio(w) => WorkerTransport::bank_resolution_policy(w),
-            Self::Http(w) => WorkerTransport::bank_resolution_policy(w),
-        }
-    }
-
-    fn manifest_mode_grammar(&self, mode: Mode) -> Option<GrammarCartridgeSpec> {
-        match self {
-            Self::Stdio(w) => w.manifest_mode_grammar(mode),
-            Self::SharedStdio(w) => w.manifest_mode_grammar(mode),
-            Self::Http(w) => w.manifest_mode_grammar(mode),
-        }
-    }
-
-    fn provenance(&self) -> RuntimeProvenance {
-        match self {
-            Self::Stdio(w) => w.provenance(),
-            Self::SharedStdio(w) => w.provenance(),
-            Self::Http(w) => w.provenance(),
-        }
-    }
-
-    fn reset_session(&mut self) -> Result<()> {
-        match self {
-            Self::Stdio(w) => WorkerTransport::reset_session(w),
-            Self::SharedStdio(w) => WorkerTransport::reset_session(w),
-            Self::Http(w) => WorkerTransport::reset_session(w),
-        }
-    }
-
-    fn reset_task_state(&mut self) -> Result<()> {
-        match self {
-            Self::Stdio(w) => WorkerTransport::reset_task_state(w),
-            Self::SharedStdio(w) => WorkerTransport::reset_task_state(w),
-            Self::Http(w) => WorkerTransport::reset_task_state(w),
-        }
-    }
-
-    fn select_kv_slot(&mut self, kv_slot: &str) {
-        match self {
-            Self::Stdio(w) => WorkerTransport::select_kv_slot(w, kv_slot),
-            Self::SharedStdio(w) => WorkerTransport::select_kv_slot(w, kv_slot),
-            Self::Http(w) => WorkerTransport::select_kv_slot(w, kv_slot),
-        }
-    }
-
-    fn clone_kv_slot(&mut self, src_slot: &str, dst_slot: &str) -> Result<bool> {
-        match self {
-            Self::Stdio(w) => WorkerTransport::clone_kv_slot(w, src_slot, dst_slot),
-            Self::SharedStdio(w) => WorkerTransport::clone_kv_slot(w, src_slot, dst_slot),
-            Self::Http(w) => WorkerTransport::clone_kv_slot(w, src_slot, dst_slot),
-        }
-    }
-
-    fn clone_kv_slot_with_role(
-        &mut self,
-        src: &str,
-        dst: &str,
-        dst_role_bank: Option<CartridgeBank>,
-        reprefill_spans: Vec<ReplaySuffixSpan>,
-    ) -> Result<ClonedKvSlotOutcome> {
-        match self {
-            Self::Stdio(w) => {
-                WorkerTransport::clone_kv_slot_with_role(w, src, dst, dst_role_bank, reprefill_spans)
-            }
-            Self::SharedStdio(w) => {
-                WorkerTransport::clone_kv_slot_with_role(w, src, dst, dst_role_bank, reprefill_spans)
-            }
-            Self::Http(w) => {
-                WorkerTransport::clone_kv_slot_with_role(w, src, dst, dst_role_bank, reprefill_spans)
-            }
-        }
-    }
-
-    fn drop_kv_slot(&mut self, kv_slot: &str) -> Result<bool> {
-        match self {
-            Self::Stdio(w) => WorkerTransport::drop_kv_slot(w, kv_slot),
-            Self::SharedStdio(w) => WorkerTransport::drop_kv_slot(w, kv_slot),
-            Self::Http(w) => WorkerTransport::drop_kv_slot(w, kv_slot),
-        }
-    }
-
-    fn page_inactive_slots(
-        &mut self,
-        active_kv_slots: Vec<KvSlotId>,
-    ) -> Result<InactiveSlotsPagedOutcome> {
-        match self {
-            Self::Stdio(w) => WorkerTransport::page_inactive_slots(w, active_kv_slots),
-            Self::SharedStdio(w) => WorkerTransport::page_inactive_slots(w, active_kv_slots),
-            Self::Http(w) => WorkerTransport::page_inactive_slots(w, active_kv_slots),
-        }
-    }
-
-    fn prefill(
-        &mut self,
-        bank: CartridgeBank,
-        pen: PenOwner,
-        chunk: LotlNormalizedWireChunk,
-        kv_disposition: KvPrefillDisposition,
-        capture: &CaptureRequest,
-    ) -> Result<PrefillOutcome> {
-        match self {
-            Self::Stdio(w) => WorkerTransport::prefill(w, bank, pen, chunk, kv_disposition, capture),
-            Self::SharedStdio(w) => {
-                WorkerTransport::prefill(w, bank, pen, chunk, kv_disposition, capture)
-            }
-            Self::Http(w) => WorkerTransport::prefill(w, bank, pen, chunk, kv_disposition, capture),
-        }
-    }
-
-    fn prefill_untraced(
-        &mut self,
-        bank: CartridgeBank,
-        pen: PenOwner,
-        chunk: LotlNormalizedWireChunk,
-        kv_disposition: KvPrefillDisposition,
-    ) -> Result<PrefillOutcome> {
-        match self {
-            Self::Stdio(w) => WorkerTransport::prefill_untraced(w, bank, pen, chunk, kv_disposition),
-            Self::SharedStdio(w) => {
-                WorkerTransport::prefill_untraced(w, bank, pen, chunk, kv_disposition)
-            }
-            Self::Http(w) => WorkerTransport::prefill_untraced(w, bank, pen, chunk, kv_disposition),
-        }
-    }
-
-    fn prefill_token_batches(
-        &mut self,
-        bank: CartridgeBank,
-        pen: PenOwner,
-        batches: &[Vec<u32>],
-        kv_disposition: KvPrefillDisposition,
-    ) -> Result<()> {
-        match self {
-            Self::Stdio(w) => {
-                WorkerTransport::prefill_token_batches(w, bank, pen, batches, kv_disposition)
-            }
-            Self::SharedStdio(w) => {
-                WorkerTransport::prefill_token_batches(w, bank, pen, batches, kv_disposition)
-            }
-            Self::Http(w) => {
-                WorkerTransport::prefill_token_batches(w, bank, pen, batches, kv_disposition)
-            }
-        }
-    }
-
-    fn sample_token(
-        &mut self,
-        bank: CartridgeBank,
-        pen: PenOwner,
-        phase: RelayPhase,
-        allowed_token_ids: Option<Vec<u32>>,
-        grammar_spec: Option<GrammarCartridgeSpec>,
-    ) -> Result<SampledTokenOutcome> {
-        match self {
-            Self::Stdio(w) => {
-                WorkerTransport::sample_token(w, bank, pen, phase, allowed_token_ids, grammar_spec)
-            }
-            Self::SharedStdio(w) => {
-                WorkerTransport::sample_token(w, bank, pen, phase, allowed_token_ids, grammar_spec)
-            }
-            Self::Http(w) => {
-                WorkerTransport::sample_token(w, bank, pen, phase, allowed_token_ids, grammar_spec)
-            }
-        }
-    }
-
-    fn consume_token(
-        &mut self,
-        bank: CartridgeBank,
-        pen: PenOwner,
-        token_id: u32,
-        capture: &CaptureRequest,
-    ) -> Result<ConsumeTokenOutcome> {
-        match self {
-            Self::Stdio(w) => WorkerTransport::consume_token(w, bank, pen, token_id, capture),
-            Self::SharedStdio(w) => WorkerTransport::consume_token(w, bank, pen, token_id, capture),
-            Self::Http(w) => WorkerTransport::consume_token(w, bank, pen, token_id, capture),
-        }
-    }
-
-    fn generate_span(
-        &mut self,
-        spec: ExoIsaTurnRequestSpec,
-        capture: &CaptureRequest,
-    ) -> Result<GeneratedSpanOutcome> {
-        match self {
-            Self::Stdio(w) => WorkerTransport::generate_span(w, spec, capture),
-            Self::SharedStdio(w) => WorkerTransport::generate_span(w, spec, capture),
-            Self::Http(w) => WorkerTransport::generate_span(w, spec, capture),
-        }
-    }
-
-    fn generate_span_batch(
-        &mut self,
-        specs: Vec<ExoIsaTurnRequestSpec>,
-        capture: &CaptureRequest,
-    ) -> Result<Vec<GeneratedSpanOutcome>> {
-        match self {
-            Self::Stdio(w) => WorkerTransport::generate_span_batch(w, specs, capture),
-            Self::SharedStdio(w) => WorkerTransport::generate_span_batch(w, specs, capture),
-            Self::Http(w) => WorkerTransport::generate_span_batch(w, specs, capture),
-        }
-    }
-
-    fn generate_deflated_siblings(
-        &mut self,
-        request: ExoDeflatedSiblingsRequest,
-    ) -> Result<GeneratedDeflatedSiblingsOutcome> {
-        match self {
-            Self::Stdio(w) => WorkerTransport::generate_deflated_siblings(w, request),
-            Self::SharedStdio(w) => WorkerTransport::generate_deflated_siblings(w, request),
-            Self::Http(w) => WorkerTransport::generate_deflated_siblings(w, request),
-        }
-    }
-
-    fn replay_from_snapshot(
-        &mut self,
-        snapshot_id: SnapshotId,
-        prefix_unchanged_tokens: usize,
-        suffix_spans: Vec<ReplaySuffixSpan>,
-        save_post_replay_snapshot: Option<SnapshotId>,
-    ) -> Result<ReplayedSnapshotOutcome> {
-        match self {
-            Self::Stdio(w) => WorkerTransport::replay_from_snapshot(
-                w,
-                snapshot_id,
-                prefix_unchanged_tokens,
-                suffix_spans,
-                save_post_replay_snapshot,
-            ),
-            Self::SharedStdio(w) => WorkerTransport::replay_from_snapshot(
-                w,
-                snapshot_id,
-                prefix_unchanged_tokens,
-                suffix_spans,
-                save_post_replay_snapshot,
-            ),
-            Self::Http(w) => WorkerTransport::replay_from_snapshot(
-                w,
-                snapshot_id,
-                prefix_unchanged_tokens,
-                suffix_spans,
-                save_post_replay_snapshot,
-            ),
-        }
-    }
-
-    fn splice_kv_slot(
-        &mut self,
-        splice: Collar4SpliceWireSpec,
-        replacement_spans: Vec<ReplaySuffixSpan>,
-        save_post_splice_snapshot: Option<SnapshotId>,
-    ) -> Result<SplicedKvSlotOutcome> {
-        match self {
-            Self::Stdio(w) => WorkerTransport::splice_kv_slot(
-                w,
-                splice,
-                replacement_spans,
-                save_post_splice_snapshot,
-            ),
-            Self::SharedStdio(w) => WorkerTransport::splice_kv_slot(
-                w,
-                splice,
-                replacement_spans,
-                save_post_splice_snapshot,
-            ),
-            Self::Http(w) => WorkerTransport::splice_kv_slot(
-                w,
-                splice,
-                replacement_spans,
-                save_post_splice_snapshot,
-            ),
-        }
-    }
-
-    fn capture_visit48_sidecar(
-        &mut self,
-        output_safetensors_path: PathBuf,
-        site_steps: Vec<VisitStepIndex>,
-        spans: Vec<ReplaySuffixSpan>,
-        top_k_coda_logits: usize,
-    ) -> Result<Visit48SidecarOutcome> {
-        match self {
-            Self::Stdio(w) => WorkerTransport::capture_visit48_sidecar(
-                w,
-                output_safetensors_path,
-                site_steps,
-                spans,
-                top_k_coda_logits,
-            ),
-            Self::SharedStdio(w) => WorkerTransport::capture_visit48_sidecar(
-                w,
-                output_safetensors_path,
-                site_steps,
-                spans,
-                top_k_coda_logits,
-            ),
-            Self::Http(w) => WorkerTransport::capture_visit48_sidecar(
-                w,
-                output_safetensors_path,
-                site_steps,
-                spans,
-                top_k_coda_logits,
-            ),
         }
     }
 }

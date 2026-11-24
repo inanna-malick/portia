@@ -702,3 +702,405 @@ fn inkling_cli_skeleton_extract_simulate_and_python_lab_bridge_roundtrip() {
     assert!(parsed_hip.deepswe_firewall_clean);
     assert_eq!(parsed_hip.habitats.len(), 10);
 }
+
+#[test]
+fn inkling_cli_remote_worker_url_uploads_blobs_and_downloads_bundles_without_checkpoint_dir() {
+    use crate::cli_commands::inkling_cmd::verify_bundle_files_exist;
+    use crate::cli_commands::{Cli, Commands};
+    use portia_core::exo::{
+        CaptureSpecItem, CaptureSpecManifest, ExoAnchorKind, HabitatKlResult,
+        HippocraticPreflightReport, ParquetSafetensorsBundlePaths, PatchEvalArmSpec,
+        PatchEvalArmWeights, PatchEvalPromptItem, PatchEvalSpecManifest, PatchEvalTargetSpec,
+    };
+    use sha2::{Digest, Sha256};
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader as TokioBufReader};
+    use tokio::net::TcpListener as TokioTcpListener;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // Verify omitting BOTH `--checkpoint-dir` and `--worker-url` fails closed with clear guidance:
+    let dummy_spec = tmp.path().join("dummy_spec.json");
+    std::fs::write(&dummy_spec, "{}").expect("write dummy");
+    for args in [
+        vec!["portia-cli", "inkling", "hippocratic-preflight"],
+        vec![
+            "portia-cli",
+            "inkling",
+            "lab-capture",
+            "--spec-json",
+            dummy_spec.to_str().unwrap(),
+        ],
+        vec![
+            "portia-cli",
+            "inkling",
+            "lab-eval-patch",
+            "--spec-json",
+            dummy_spec.to_str().unwrap(),
+        ],
+    ] {
+        assert!(
+            Cli::try_parse_from(args).is_err(),
+            "clap must require --checkpoint-dir unless --worker-url is present"
+        );
+    }
+    let blank_url_parsed = Cli::try_parse_from([
+        "portia-cli",
+        "inkling",
+        "hippocratic-preflight",
+        "--worker-url",
+        "   ",
+    ])
+    .expect("clap accepts whitespace --worker-url");
+    if let Commands::Inkling { action } = blank_url_parsed.command {
+        let err = inkling_subcommand(action)
+            .expect_err("blank --worker-url without --checkpoint-dir must fail closed");
+        assert!(err.to_string().contains("--worker-url"));
+    }
+
+    let patch_st_path = tmp.path().join("delta_patch.safetensors");
+    let patch_st_bytes = b"remote-delta-patch-safetensors";
+    std::fs::write(&patch_st_path, patch_st_bytes).expect("write patch");
+    let expected_patch_sha = hex::encode(Sha256::digest(patch_st_bytes));
+
+    let cart_path = tmp.path().join("remote_cartridge.json");
+    let cart_bytes = br#"{"model_id":"thinkingmachines/Inkling-2-Mini","widened_slots":0,"banks":{}}"#;
+    std::fs::write(&cart_path, cart_bytes).expect("write cart");
+    let expected_cart_sha = hex::encode(Sha256::digest(cart_bytes));
+
+    let anchors_bytes = b"PAR1-anchors-mock-PAR1";
+    let fires_bytes = b"PAR1-expert-fires-PAR1";
+    let spans_bytes = b"PAR1-attn-spans-PAR1";
+    let states_bytes = b"safetensors-states-bundle-mock";
+
+    let mk_bundle_shas = |tag: &str| -> (BTreeMap<String, Vec<u8>>, serde_json::Value) {
+        let mut map = BTreeMap::new();
+        let mut shas = serde_json::Map::new();
+        for (fname, raw) in [
+            (ParquetSafetensorsBundlePaths::ANCHORS_FILENAME, &anchors_bytes[..]),
+            (ParquetSafetensorsBundlePaths::EXPERT_FIRES_FILENAME, &fires_bytes[..]),
+            (ParquetSafetensorsBundlePaths::ATTN_SPANS_FILENAME, &spans_bytes[..]),
+            (ParquetSafetensorsBundlePaths::STATES_FILENAME, &states_bytes[..]),
+        ] {
+            let mut tagged = raw.to_vec();
+            tagged.extend_from_slice(tag.as_bytes());
+            let sha = hex::encode(Sha256::digest(&tagged));
+            map.insert(sha.clone(), tagged);
+            shas.insert(fname.to_string(), serde_json::Value::String(sha));
+        }
+        (map, serde_json::Value::Object(shas))
+    };
+
+    let (cap_blobs, cap_bundle_json) = mk_bundle_shas(":cap");
+    let (eval_blobs, eval_bundle_json) = mk_bundle_shas(":eval");
+    let mut initial_blobs = BTreeMap::new();
+    initial_blobs.extend(cap_blobs);
+    initial_blobs.extend(eval_blobs);
+
+    let blobs_store: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::new(Mutex::new(initial_blobs));
+    let lab_requests: Arc<Mutex<Vec<(String, serde_json::Value)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let deleted_blobs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("tokio rt");
+    let listener = rt
+        .block_on(TokioTcpListener::bind("127.0.0.1:0"))
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+
+    let blobs_srv = Arc::clone(&blobs_store);
+    let reqs_srv = Arc::clone(&lab_requests);
+    let dels_srv = Arc::clone(&deleted_blobs);
+
+    rt.spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let blobs = Arc::clone(&blobs_srv);
+            let reqs = Arc::clone(&reqs_srv);
+            let dels = Arc::clone(&dels_srv);
+            let cap_bj = cap_bundle_json.clone();
+            let eval_bj = eval_bundle_json.clone();
+
+            tokio::spawn(async move {
+                let mut reader = TokioBufReader::new(&mut stream);
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let mut parts = req_line.split_whitespace();
+                let method = parts.next().unwrap_or("").to_uppercase();
+                let path = parts.next().unwrap_or("").to_string();
+                let mut headers = BTreeMap::new();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0
+                        || line == "\r\n"
+                        || line == "\n"
+                    {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                    }
+                }
+                let is_chunked = headers
+                    .get("transfer-encoding")
+                    .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+                let mut body = Vec::new();
+                if is_chunked {
+                    loop {
+                        let mut sl = String::new();
+                        let _ = reader.read_line(&mut sl).await;
+                        let n = usize::from_str_radix(sl.trim(), 16).unwrap_or(0);
+                        if n == 0 {
+                            let mut tr = String::new();
+                            let _ = reader.read_line(&mut tr).await;
+                            break;
+                        }
+                        let mut ch = vec![0u8; n];
+                        let _ = reader.read_exact(&mut ch).await;
+                        body.extend_from_slice(&ch);
+                        let mut crlf = [0u8; 2];
+                        let _ = reader.read_exact(&mut crlf).await;
+                    }
+                } else if let Some(cl) = headers
+                    .get("content-length")
+                    .and_then(|v| v.parse::<usize>().ok())
+                {
+                    body.resize(cl, 0);
+                    let _ = reader.read_exact(&mut body).await;
+                }
+
+                let send = |code: u16, reason: &str, ct: &str, b: &[u8]| {
+                    let hdr = format!(
+                        "HTTP/1.1 {code} {reason}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        b.len()
+                    );
+                    [hdr.as_bytes(), b].concat()
+                };
+
+                let resp_bytes = if let Some(sha) = path.strip_prefix("/blobs/") {
+                    match method.as_str() {
+                        "HEAD" => {
+                            let ok = blobs.lock().unwrap().contains_key(sha);
+                            send(if ok { 200 } else { 404 }, "OK", "application/octet-stream", b"")
+                        }
+                        "PUT" => {
+                            let actual = hex::encode(Sha256::digest(&body));
+                            assert_eq!(actual, sha);
+                            blobs.lock().unwrap().insert(sha.to_string(), body);
+                            send(201, "Created", "application/json", br#"{"stored":true}"#)
+                        }
+                        "GET" => {
+                            let found = blobs.lock().unwrap().get(sha).cloned().expect("blob exists");
+                            send(200, "OK", "application/octet-stream", &found)
+                        }
+                        "DELETE" => {
+                            dels.lock().unwrap().push(sha.to_string());
+                            blobs.lock().unwrap().remove(sha);
+                            send(200, "OK", "application/json", br#"{"deleted":true}"#)
+                        }
+                        other => panic!("unexpected method {other}"),
+                    }
+                } else {
+                    let payload: serde_json::Value = serde_json::from_slice(&body).expect("lab json");
+                    reqs.lock().unwrap().push((path.clone(), payload));
+                    let out_json = match path.as_str() {
+                        "/lab/hippocratic" => serde_json::to_value(HippocraticPreflightReport {
+                            habitats: vec![HabitatKlResult {
+                                habitat: "Rust".to_string(),
+                                num_prompts: 1,
+                                num_tokens: 4,
+                                mean_weighted_kl_nats: 1.1e-4,
+                                max_weighted_kl_nats: 2.5e-4,
+                                cot_truncated_pct: 0.0,
+                                passed: true,
+                            }],
+                            max_weighted_kl_nats: 2.5e-4,
+                            cot_truncated_pct: 0.0,
+                            deepswe_firewall_clean: true,
+                            passed: true,
+                        })
+                        .expect("hip json"),
+                        "/lab/capture" => serde_json::json!({
+                            "ok": true,
+                            "num_anchors": 2,
+                            "bundle_blobs": cap_bj,
+                        }),
+                        "/lab/eval_patch" => serde_json::json!({
+                            "ok": true,
+                            "arms_evaluated": ["stock", "overlay", "manifest"],
+                            "bundle_blobs": eval_bj,
+                        }),
+                        other => panic!("unexpected path {other}"),
+                    };
+                    let b = serde_json::to_vec(&out_json).expect("vec");
+                    send(200, "OK", "application/json", &b)
+                };
+                let _ = stream.write_all(&resp_bytes).await;
+                let _ = stream.flush().await;
+            });
+        }
+    });
+
+    let worker_url = format!("http://{addr}/rpc");
+
+    // 1. `hippocratic-preflight --worker-url` (no `--checkpoint-dir`):
+    let hip_out = tmp.path().join("remote_hip.json");
+    let cli_hip = Cli::try_parse_from([
+        "portia-cli",
+        "inkling",
+        "hippocratic-preflight",
+        "--worker-url",
+        &worker_url,
+        "--patch-safetensors",
+        patch_st_path.to_str().unwrap(),
+        "--is-delta",
+        "--cartridge-json",
+        cart_path.to_str().unwrap(),
+        "--out-json",
+        hip_out.to_str().unwrap(),
+    ])
+    .expect("parse remote hippocratic-preflight");
+    match cli_hip.command {
+        Commands::Inkling { action } => inkling_subcommand(action).expect("remote hippocratic ok"),
+        other => panic!("expected Inkling, got {other:?}"),
+    }
+    let hip_rep: HippocraticPreflightReport =
+        serde_json::from_str(&std::fs::read_to_string(&hip_out).expect("read hip_out"))
+            .expect("parse hip_out");
+    assert!(hip_rep.passed);
+
+    // 2. `lab-capture --worker-url` (no `--checkpoint-dir`):
+    let cap_out_dir = tmp.path().join("remote_cap_bundle");
+    let cap_spec = CaptureSpecManifest {
+        items: vec![CaptureSpecItem {
+            item_id: "c0".to_string(),
+            habitat: "Rust".to_string(),
+            prompt_wire: Some("Inspect".to_string()),
+            ..CaptureSpecItem::default()
+        }],
+        anchor_kinds: vec![ExoAnchorKind::CotEndHandoff],
+        out_dir: cap_out_dir.clone(),
+        site_steps: Vec::new(),
+        seed: Some(7),
+    };
+    let cap_spec_path = tmp.path().join("remote_cap_spec.json");
+    std::fs::write(&cap_spec_path, serde_json::to_vec_pretty(&cap_spec).unwrap()).unwrap();
+    let cli_cap = Cli::try_parse_from([
+        "portia-cli",
+        "inkling",
+        "lab-capture",
+        "--worker-url",
+        &worker_url,
+        "--spec-json",
+        cap_spec_path.to_str().unwrap(),
+        "--cartridge-json",
+        cart_path.to_str().unwrap(),
+    ])
+    .expect("parse remote lab-capture");
+    match cli_cap.command {
+        Commands::Inkling { action } => inkling_subcommand(action).expect("remote lab-capture ok"),
+        other => panic!("expected Inkling, got {other:?}"),
+    }
+    let cap_paths = verify_bundle_files_exist(&cap_out_dir).expect("all 4 cap bundle files exist");
+    assert!(cap_paths.states_safetensors.is_file());
+
+    // 3. `lab-eval-patch --worker-url` (no `--checkpoint-dir`, uploads both SafetensorsOverlay & CartridgeManifest arms):
+    let eval_out_dir = tmp.path().join("remote_eval_bundle");
+    let eval_spec = PatchEvalSpecManifest {
+        arms: BTreeMap::from([
+            (
+                "stock".to_string(),
+                PatchEvalArmSpec {
+                    weights: PatchEvalArmWeights::UnpatchedStock,
+                    description: None,
+                },
+            ),
+            (
+                "overlay".to_string(),
+                PatchEvalArmSpec {
+                    weights: PatchEvalArmWeights::SafetensorsOverlay {
+                        safetensors_path: patch_st_path.clone(),
+                        is_delta: true,
+                    },
+                    description: None,
+                },
+            ),
+            (
+                "manifest".to_string(),
+                PatchEvalArmSpec {
+                    weights: PatchEvalArmWeights::CartridgeManifest {
+                        manifest_path: cart_path.clone(),
+                    },
+                    description: None,
+                },
+            ),
+        ]),
+        tasks_or_prompts: PatchEvalTargetSpec::Prompts {
+            prompts: vec![PatchEvalPromptItem {
+                item_id: "p0".to_string(),
+                habitat: "Rust".to_string(),
+                prompt_wire: "Solve".to_string(),
+                max_new_tokens: Some(4),
+                ..PatchEvalPromptItem::default()
+            }],
+        },
+        seed: 11,
+        out_dir: Some(eval_out_dir.clone()),
+        anchor_kinds: vec![ExoAnchorKind::TurnOpenThink],
+        site_steps: Vec::new(),
+    };
+    let eval_spec_path = tmp.path().join("remote_eval_spec.json");
+    std::fs::write(&eval_spec_path, serde_json::to_vec_pretty(&eval_spec).unwrap()).unwrap();
+    let cli_eval = Cli::try_parse_from([
+        "portia-cli",
+        "inkling",
+        "lab-eval-patch",
+        "--worker-url",
+        &worker_url,
+        "--spec-json",
+        eval_spec_path.to_str().unwrap(),
+    ])
+    .expect("parse remote lab-eval-patch");
+    match cli_eval.command {
+        Commands::Inkling { action } => {
+            inkling_subcommand(action).expect("remote lab-eval-patch ok")
+        }
+        other => panic!("expected Inkling, got {other:?}"),
+    }
+    let eval_paths =
+        verify_bundle_files_exist(&eval_out_dir).expect("all 4 eval bundle files exist");
+    assert!(eval_paths.anchors_parquet.is_file());
+
+    // Verify wire payloads sent to `/lab/{hippocratic,capture,eval_patch}` carried exact blob SHAs and zero host paths:
+    let seen = lab_requests.lock().unwrap().clone();
+    assert_eq!(seen.len(), 3);
+    assert_eq!(seen[0].0, "/lab/hippocratic");
+    assert_eq!(seen[0].1["patch_blob_sha256"], expected_patch_sha);
+    assert_eq!(seen[0].1["cartridge_blob_sha256"], expected_cart_sha);
+    assert_eq!(seen[1].0, "/lab/capture");
+    assert_eq!(seen[1].1["cartridge_blob_sha256"], expected_cart_sha);
+    assert_eq!(seen[2].0, "/lab/eval_patch");
+    assert_eq!(seen[2].1["arm_blobs"]["overlay"], expected_patch_sha);
+    assert_eq!(seen[2].1["arm_blobs"]["manifest"], expected_cart_sha);
+    assert!(
+        seen[2].1["spec"]["arms"]["overlay"]["weights"]
+            .get("safetensors_path")
+            .is_none(),
+        "remote eval_patch spec must strip local safetensors_path"
+    );
+    assert_eq!(
+        deleted_blobs.lock().unwrap().len(),
+        8,
+        "all 8 downloaded bundle blobs (4 capture + 4 eval) must be DELETEd from remote CAS"
+    );
+
+    rt.shutdown_background();
+}

@@ -185,8 +185,10 @@ pub fn read_visit41_basis_safetensors(path: &Path) -> Result<Vec<Vec<f32>>, Inkl
     Ok(rows)
 }
 
-/// Hydrate `spec.prior_whitened_vectors` inline from `spec.safetensors_path` and clear the
-/// host-local `safetensors_path` so SSH / remote-HTTP workers receive self-contained wire JSON.
+/// Hydrate `spec.prior_whitened_vectors` inline from `spec.safetensors_path` and clear
+/// `safetensors_path`, `spec_sha16`, and `safetensors_blob_sha256` so SSH stdio workers receive
+/// self-contained wire JSON and never attempt to read a missing host-local `.safetensors` file on
+/// remote cache miss.
 pub fn hydrate_visit41_wire_spec_inline(
     spec: &mut Visit41DeflationWireSpec,
 ) -> Result<(), InklingCompilerError> {
@@ -196,6 +198,8 @@ pub fn hydrate_visit41_wire_spec_inline(
         }
     }
     spec.safetensors_path = None;
+    spec.spec_sha16 = None;
+    spec.safetensors_blob_sha256 = None;
     Ok(())
 }
 
@@ -549,4 +553,38 @@ pub(crate) fn solve_linear_vec(
     let b = Mat::from_fn(rhs.len(), 1, |i, _| rhs[i]);
     let sol = solve_linear_mat(a, &b, context)?;
     Ok((0..sol.nrows()).map(|i| sol[(i, 0)]).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use safetensors::tensor::{Dtype, TensorView};
+
+    #[test]
+    fn hydrate_visit41_wire_spec_inline_clears_spec_sha16_path_and_blob_sha256() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let st_path = dir.path().join("basis.safetensors");
+        let floats = [0.6_f32, 0.8_f32, -0.8_f32, 0.6_f32];
+        let raw_bytes: Vec<u8> = floats.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let view = TensorView::new(Dtype::F32, vec![2, 2], &raw_bytes).expect("view");
+        safetensors::serialize_to_file([("basis", view)], None, &st_path).expect("write");
+
+        let mut spec = Visit41DeflationWireSpec {
+            gamma: 1.0,
+            prior_whitened_vectors: Vec::new(),
+            rut_cosine_threshold: Some(0.98),
+            spec_sha16: Some("0123456789abcdef".to_string()),
+            safetensors_path: Some(st_path),
+            safetensors_blob_sha256: Some("a".repeat(64)),
+            max_rut_lag: 4,
+        };
+        hydrate_visit41_wire_spec_inline(&mut spec).expect("hydrate inline");
+        assert!(spec.safetensors_path.is_none());
+        assert!(spec.spec_sha16.is_none());
+        assert!(spec.safetensors_blob_sha256.is_none());
+        assert_eq!(
+            spec.prior_whitened_vectors,
+            vec![vec![0.6_f32, 0.8_f32], vec![-0.8_f32, 0.6_f32]]
+        );
+    }
 }

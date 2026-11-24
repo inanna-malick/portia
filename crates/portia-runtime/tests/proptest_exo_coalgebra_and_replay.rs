@@ -402,6 +402,7 @@ impl CoalgebraDomainEnv<InklingExoIsaProtocol> for MockInklingEnv {
             clause_token_spans: Vec::new(),
             capture_anchor_kinds: Vec::new(),
             states_safetensors_out: None,
+            emit_states_blob: false,
         })
     }
 
@@ -572,6 +573,7 @@ impl MockInklingWorker {
             l23_clause_attn_mass: Vec::new(),
             v41_whitened_max_lag4_cos: None,
             visit41_anchor_id: None,
+            states_blob_sha256: None,
         });
     }
 
@@ -650,6 +652,7 @@ impl MockInklingWorker {
             l23_clause_attn_mass: Vec::new(),
             v41_whitened_max_lag4_cos: None,
             visit41_anchor_id: None,
+            states_blob_sha256: None,
         });
     }
 }

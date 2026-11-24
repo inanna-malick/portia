@@ -40,9 +40,11 @@ pub use verifier::{
     run_separate_verifier_container, CtrfFailedTest, GymVerifierReceipt, GymVerifierVerdict,
 };
 
-use crate::worker_pool::{
-    prewarm_workers, run_on_lab_runtime, run_with_prewarmed_workers, worker_slot_trace_jsonl,
+use crate::lab_cli::gym_cli::{
+    assemble_gym_sweep_report, episodes_jsonl_path_for_out_json, execute_fault_isolated_gym_tasks,
+    load_resumable_completed_episodes, write_json_atomic_persist,
 };
+use crate::worker_pool::{prewarm_workers, run_on_lab_runtime, worker_slot_trace_jsonl};
 use lark_bpe_proptest::TokenizerHarness;
 use portia_compiler::model_identity::WorkerLaunchOptions;
 use portia_compiler::numerics::hf_cache::find_latest_hf_snapshot;
@@ -68,8 +70,10 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 /// Schema version tag emitted in [`GymSweepReport`].
 pub const GYM_SWEEP_REPORT_SCHEMA_VERSION: &str = "portia-gym-report-v1";
@@ -117,6 +121,10 @@ pub struct GymRunConfig {
     pub mine_siblings_k: usize,
     #[serde(default = "default_gym_seed")]
     pub seed: u64,
+    #[serde(default)]
+    pub resume: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sweep_id: Option<String>,
 }
 
 impl Default for GymRunConfig {
@@ -143,8 +151,18 @@ impl Default for GymRunConfig {
             sqlite_trace_db: None,
             mine_siblings_k: 0,
             seed: DEFAULT_VAULT_SPLIT_SEED,
+            resume: false,
+            sweep_id: None,
         }
     }
+}
+
+/// Structured record of an episode task that encountered an infrastructure/runtime error without
+/// aborting sibling tasks in a fault-isolated `portia-lab gym` sweep.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GymTaskErrorRecord {
+    pub task_id: String,
+    pub error: String,
 }
 
 /// Aggregate `portia-lab gym` sweep report.
@@ -157,6 +175,8 @@ pub struct GymSweepReport {
     pub passed_tasks: usize,
     pub pass_rate: f64,
     pub episodes: Vec<GymEpisodeForensicPacket>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub errored_tasks: Vec<GymTaskErrorRecord>,
 }
 
 fn read_u16_endian(bytes: &[u8], little_endian: bool) -> u16 {
@@ -666,8 +686,16 @@ where
         }
     };
 
-    let is_remote = is_remote_worker_target(cfg.worker_cmd.as_deref(), cfg.worker_url.as_deref());
-    if !is_remote {
+    let is_http = cfg
+        .worker_url
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        || cfg
+            .worker_cmd
+            .as_deref()
+            .is_some_and(is_http_worker_url);
+    let is_remote_stdio = !is_http && is_remote_worker_target(cfg.worker_cmd.as_deref(), None);
+    if !is_remote_stdio {
         if let Some(vault_parent) = cfg
             .turns_stream_jsonl
             .as_deref()
@@ -815,11 +843,23 @@ where
     .await
 }
 
-fn drop_episode_kv_slots<W: WorkerTransport + ?Sized>(
+pub fn cleanup_episode_kv_slots<W: WorkerTransport + ?Sized>(
     worker: &mut W,
     kv_slot_prefix: Option<&str>,
     turn_records: &[ActorTurnStreamRecord],
 ) {
+    let mut already_dropped = std::collections::BTreeSet::new();
+    if let Some(raw_prefix) = kv_slot_prefix.map(str::trim).filter(|s| !s.is_empty()) {
+        let prefix_with_sep = if raw_prefix.ends_with('_') {
+            raw_prefix.to_string()
+        } else {
+            format!("{raw_prefix}_")
+        };
+        if let Ok(dropped_by_prefix) = worker.drop_kv_slots_prefix(&prefix_with_sep) {
+            already_dropped.extend(dropped_by_prefix);
+        }
+    }
+
     let resolve_slot = |actor: &ActorId| -> String {
         let node = ActorNodeId(actor.clone());
         let base = node.default_kv_slot_id();
@@ -834,14 +874,16 @@ fn drop_episode_kv_slots<W: WorkerTransport + ?Sized>(
         slots.insert(resolve_slot(&rec.actor_id));
     }
     for slot in slots {
-        let _ = worker.drop_kv_slot(&slot);
+        if !already_dropped.contains(&slot) {
+            let _ = worker.drop_kv_slot(&slot);
+        }
     }
 }
 
-/// Execute a full containerized `DeepSWE` task episode (`docker run -d --rm --network none` ->
+/// Execute a full containerized `DeepSWE` task episode (`docker run -d --label portia.gym=1 ... sleep infinity` ->
 /// `ContainerGuestClient` -> `JjSandbox` -> `ActorScheduler` -> shielded `GymEpisodeFinalizer` ->
 /// `run_separate_verifier_container` -> optional `D1` `anchors.parquet` bundle) over any
-/// [`WorkerTransport`].
+/// [`WorkerTransport`] with single-owner container teardown and RAII `kv_slot` prefix cleanup.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_single_gym_task_with_worker<W: WorkerTransport + ?Sized>(
     worker: &mut W,
@@ -880,15 +922,26 @@ pub async fn run_single_gym_task_with_worker<W: WorkerTransport + ?Sized>(
 
     let cpus_str = task.cpus.max(1).to_string();
     let mem_str = format!("{}m", task.memory_mb.max(256));
-    let sleep_secs = task.agent_timeout_secs.saturating_add(300).to_string();
+    let eff_sweep_id = cfg
+        .sweep_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("pid-{}", std::process::id()));
 
     let mut run_cmd = Command::new("docker");
     run_cmd.args([
         "run",
         "-d",
-        "--rm",
         "--name",
         &container_id,
+        "--label",
+        "portia.gym=1",
+        "--label",
+    ]);
+    run_cmd.arg(format!("portia.sweep_id={eff_sweep_id}"));
+    run_cmd.args([
         "--network",
         "none",
         "--cpus",
@@ -902,7 +955,7 @@ pub async fn run_single_gym_task_with_worker<W: WorkerTransport + ?Sized>(
     run_cmd.arg(format!("{}:/opt/exo/bin:ro", verified_bins.display()));
     run_cmd
         .arg(&task.task_image)
-        .args(["sleep", &sleep_secs])
+        .args(["sleep", "infinity"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -926,7 +979,55 @@ pub async fn run_single_gym_task_with_worker<W: WorkerTransport + ?Sized>(
             .with_workdir(&task.workdir),
     );
 
-    let is_remote = is_remote_worker_target(cfg.worker_cmd.as_deref(), cfg.worker_url.as_deref());
+    let is_http = cfg
+        .worker_url
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        || cfg
+            .worker_cmd
+            .as_deref()
+            .is_some_and(is_http_worker_url);
+    let is_remote_stdio = !is_http && is_remote_worker_target(cfg.worker_cmd.as_deref(), None);
+
+    let timeout_dur = Duration::from_secs(task.agent_timeout_secs.max(1));
+    let episode_deadline = Instant::now() + timeout_dur;
+    let episode_cancel_token = CancellationToken::new();
+    worker.set_cancellation_token(episode_cancel_token.clone());
+    worker.set_episode_deadline(Some(episode_deadline));
+
+    let cancel_for_timer = episode_cancel_token.clone();
+    let timer_join = tokio::spawn(async move {
+        tokio::time::sleep(timeout_dur).await;
+        cancel_for_timer.cancel();
+    });
+
+    let recorded_turns_for_cleanup: Arc<Mutex<Vec<ActorTurnStreamRecord>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let turns_for_guard = Arc::clone(&recorded_turns_for_cleanup);
+    let prefix_for_guard = kv_slot_prefix.clone();
+    let cancel_for_guard = episode_cancel_token.clone();
+    let mut worker_lease = scopeguard::guard(worker, move |w| {
+        timer_join.abort();
+        let timed_out = cancel_for_guard.is_cancelled() || Instant::now() >= episode_deadline;
+        cancel_for_guard.cancel();
+        w.set_episode_deadline(None);
+        w.set_cancellation_token(CancellationToken::new());
+        if timed_out {
+            if let Some(ref pfx) = prefix_for_guard.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let pfx_sep = if pfx.ends_with('_') {
+                    (*pfx).to_string()
+                } else {
+                    format!("{pfx}_")
+                };
+                w.cancel_slot_or_prefix(&pfx_sep);
+            }
+        }
+        let turns_snapshot = turns_for_guard
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        cleanup_episode_kv_slots(w, prefix_for_guard.as_deref(), &turns_snapshot);
+    });
 
     let episode_body_res: Result<(FinalizedPatchReceipt, SchedulerRunReceipt, Option<SiblingMiningReceipt>, Option<PathBuf>), GymError> = async {
         let guest_bin = Path::new("/opt/exo/bin/portia-exo-guest");
@@ -940,9 +1041,8 @@ pub async fn run_single_gym_task_with_worker<W: WorkerTransport + ?Sized>(
             }
         }
 
-        let timeout_dur = Duration::from_secs(task.agent_timeout_secs.max(1));
         let (mut sb, receipt) = run_actor_scheduler_gym_episode_with_options(
-            worker,
+            &mut **worker_lease,
             sandbox,
             &episode_id,
             &task,
@@ -956,6 +1056,10 @@ pub async fn run_single_gym_task_with_worker<W: WorkerTransport + ?Sized>(
             },
         )
         .await?;
+
+        if let Ok(mut guard) = recorded_turns_for_cleanup.lock() {
+            *guard = receipt.turn_records.clone();
+        }
 
         let mut sibling_mining: Option<SiblingMiningReceipt> = None;
         if cfg.mine_siblings_k > 0 {
@@ -972,15 +1076,15 @@ pub async fn run_single_gym_task_with_worker<W: WorkerTransport + ?Sized>(
                         ..ActorSchedulerConfig::default()
                     };
                     let slot = slot_cfg.resolve_actor_kv_slot(&ActorNodeId(last_turn.actor_id.clone()));
-                    worker.select_kv_slot(slot.as_str());
+                    worker_lease.select_kv_slot(slot.as_str());
                     let pre_snap_id = SnapshotId::new(format!("{slot}_pre_t{}", last_turn.turn_id.0));
                     let prefix_unchanged_tokens =
                         flatten_token_tape(&pre_state.context_tree).total_tokens;
                     let pre_epistemic = pre_state.epistemic.clone();
-                    let vault_opt = (!is_remote).then_some(artifacts_root);
+                    let vault_opt = (!is_remote_stdio).then_some(artifacts_root);
                     let mined = mine_visit41_siblings_at_turn_with_vault(
                         &mut sb,
-                        worker,
+                        &mut **worker_lease,
                         pre_state,
                         last_turn.turn_id,
                         &last_turn.pre_turn_jj_op_id,
@@ -1019,8 +1123,8 @@ pub async fn run_single_gym_task_with_worker<W: WorkerTransport + ?Sized>(
                 ..ActorSchedulerConfig::default()
             }
             .resolve_actor_kv_slot(&ActorNodeId::root());
-            worker.select_kv_slot(root_slot.as_str());
-            let sidecar_out = worker.capture_visit48_sidecar(
+            worker_lease.select_kv_slot(root_slot.as_str());
+            let sidecar_out = worker_lease.capture_visit48_sidecar(
                 sidecar_target,
                 all_visits,
                 flattened.spans,
@@ -1028,8 +1132,6 @@ pub async fn run_single_gym_task_with_worker<W: WorkerTransport + ?Sized>(
             )?;
             visit48_sidecar_path = Some(sidecar_out.output_safetensors_path);
         }
-
-        drop_episode_kv_slots(worker, kv_slot_prefix.as_deref(), &receipt.turn_records);
 
         let fin = finalizer
             .take()
@@ -1040,10 +1142,12 @@ pub async fn run_single_gym_task_with_worker<W: WorkerTransport + ?Sized>(
     }
     .await;
 
+    // Unconditionally trigger `scopeguard` slot-prefix cleanup & deadline/token reset now!
+    drop(worker_lease);
+
     let (patch_receipt, receipt, sibling_mining, visit48_sidecar_path) = match episode_body_res {
         Ok(tuple) => tuple,
         Err(err) => {
-            drop_episode_kv_slots(worker, kv_slot_prefix.as_deref(), &[]);
             if let Some(fin) = finalizer.take() {
                 let _ = fin.finalize_shielded().await;
             }
@@ -1142,6 +1246,7 @@ pub fn run_gym_command(cfg: &GymRunConfig) -> Result<GymSweepReport, GymError> {
             passed_tasks: 0,
             pass_rate: 0.0,
             episodes: Vec::new(),
+            errored_tasks: Vec::new(),
         });
     }
 
@@ -1154,7 +1259,39 @@ pub fn run_gym_command(cfg: &GymRunConfig) -> Result<GymSweepReport, GymError> {
     })?;
 
     let manifest = load_gym_manifest_json(manifest_path)?;
-    let tasks = manifest.select_tasks_with_vault_guard(&cfg.suite, cfg.unseal_blind_83)?;
+    let all_tasks = manifest.select_tasks_with_vault_guard(&cfg.suite, cfg.unseal_blind_83)?;
+    let ordered_task_ids: Vec<String> = all_tasks.iter().map(|t| t.task_id.clone()).collect();
+
+    let completed_by_id = if cfg.resume {
+        match cfg.out_json.as_deref() {
+            Some(out_p) => load_resumable_completed_episodes(&episodes_jsonl_path_for_out_json(out_p))
+                .map_err(|e| GymError::Io(std::io::Error::other(e.to_string())))?,
+            None => std::collections::BTreeMap::new(),
+        }
+    } else {
+        std::collections::BTreeMap::new()
+    };
+
+    let tasks: Vec<DeepSweTaskSpec> = all_tasks
+        .into_iter()
+        .filter(|t| !completed_by_id.contains_key(&t.task_id))
+        .collect();
+
+    if tasks.is_empty() {
+        let skipped_report = assemble_gym_sweep_report(
+            &cfg.model,
+            &cfg.suite,
+            &ordered_task_ids,
+            &completed_by_id,
+            &std::collections::BTreeMap::new(),
+        );
+        if let Some(ref out_p) = cfg.out_json {
+            write_json_atomic_persist(out_p, &skipped_report)
+                .map_err(|e| GymError::Io(std::io::Error::other(e.to_string())))?;
+        }
+        return Ok(skipped_report);
+    }
+
     let verified_bins_dir = resolve_and_verify_exo_static_bins_dir()?;
     let (bpe_encoder, tok_path) = resolve_plain_bpe_encoder_for_model(&cfg.model)?;
     let tok_harness_arc = Arc::new(TokenizerHarness::from_hf_tokenizer_json(&tok_path).ok());
@@ -1170,7 +1307,11 @@ pub fn run_gym_command(cfg: &GymRunConfig) -> Result<GymSweepReport, GymError> {
     };
     std::fs::create_dir_all(&artifacts_root)?;
 
-    let cfg_arc = Arc::new(cfg.clone());
+    let mut cfg_with_sweep = cfg.clone();
+    if cfg_with_sweep.sweep_id.is_none() {
+        cfg_with_sweep.sweep_id = Some(Uuid::new_v4().to_string());
+    }
+    let cfg_arc = Arc::new(cfg_with_sweep);
     let bins_arc = Arc::new(verified_bins_dir);
     let artifacts_arc = Arc::new(artifacts_root);
 
@@ -1192,7 +1333,7 @@ pub fn run_gym_command(cfg: &GymRunConfig) -> Result<GymSweepReport, GymError> {
         http_url_opt.is_none() && cfg.worker_cmd.is_none() && cuda_shards.len() >= 2;
     let share_single_worker = http_url_opt.is_some() || (eff_jobs > 1 && !has_multi_gpu_sharding);
 
-    let episodes: Vec<GymEpisodeForensicPacket> = run_on_lab_runtime(async {
+    let report: GymSweepReport = run_on_lab_runtime(async {
         let trace_deck = Arc::new(
             GymTraceDeck::open(
                 cfg_arc.turns_stream_jsonl.as_deref(),
@@ -1339,15 +1480,28 @@ pub fn run_gym_command(cfg: &GymRunConfig) -> Result<GymSweepReport, GymError> {
         let deck_work = Arc::clone(&trace_deck);
         let use_slot_prefix = share_single_worker || eff_jobs > 1;
 
-        let (results, _returned_workers) =
-            run_with_prewarmed_workers(workers, tasks, move |worker, slot, task| {
+        let (final_rep, _returned_workers) = execute_fault_isolated_gym_tasks(
+            workers,
+            ordered_task_ids,
+            completed_by_id,
+            tasks,
+            cfg_arc.model.clone(),
+            cfg_arc.suite.clone(),
+            cfg_arc.out_json.clone(),
+            cfg_arc.failures_jsonl.clone(),
+            cfg_arc.resume,
+            move |worker, slot, task| {
                 let cfg_ref = Arc::clone(&cfg_work);
                 let bpe_ref = Arc::clone(&bpe_work);
                 let tok_ref = Arc::clone(&tok_work);
                 let bins_ref = Arc::clone(&bins_work);
                 let art_ref = Arc::clone(&art_work);
                 let deck_ref = Arc::clone(&deck_work);
-                let prefix_opt = use_slot_prefix.then(|| format!("job{slot}"));
+                let prefix_opt = Some(if use_slot_prefix {
+                    format!("job{slot}")
+                } else {
+                    format!("ep{}", task.task_id)
+                });
                 run_on_lab_runtime(async move {
                     let pkt = run_single_gym_task_with_worker(
                         worker,
@@ -1363,55 +1517,16 @@ pub fn run_gym_command(cfg: &GymRunConfig) -> Result<GymSweepReport, GymError> {
                     .await?;
                     Ok(pkt)
                 })
-            })
-            .await?;
+            },
+        )
+        .await?;
 
-        Ok(results)
+        Ok(final_rep)
     })
     .map_err(|err| match err.downcast::<GymError>() {
         Ok(gym_err) => gym_err,
         Err(other) => GymError::Io(std::io::Error::other(other.to_string())),
     })?;
 
-    if let Some(ref fail_path) = cfg.failures_jsonl {
-        if let Some(parent) = fail_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent)?;
-        }
-        let mut f = std::fs::File::create(fail_path)?;
-        for pkt in &episodes {
-            let is_pass = pkt
-                .verifier_receipt
-                .as_ref()
-                .is_some_and(|r| r.verdict == GymVerifierVerdict::Passed);
-            if !is_pass {
-                let line = serde_json::to_string(pkt)?;
-                writeln!(f, "{line}")?;
-            }
-        }
-    }
-
-    let total_tasks = episodes.len();
-    let passed_tasks = episodes
-        .iter()
-        .filter(|pkt| {
-            pkt.verifier_receipt
-                .as_ref()
-                .is_some_and(|r| r.verdict == GymVerifierVerdict::Passed)
-        })
-        .count();
-    let pass_rate = if total_tasks == 0 {
-        0.0
-    } else {
-        passed_tasks as f64 / total_tasks as f64
-    };
-
-    Ok(GymSweepReport {
-        schema_version: GYM_SWEEP_REPORT_SCHEMA_VERSION.to_string(),
-        model: cfg.model.clone(),
-        suite: cfg.suite.clone(),
-        total_tasks,
-        passed_tasks,
-        pass_rate,
-        episodes,
-    })
+    Ok(report)
 }

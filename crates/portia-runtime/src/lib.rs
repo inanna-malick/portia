@@ -38,7 +38,8 @@ pub use error::{
     WorkerFatalError, WorkerLaunchError,
 };
 pub use stdio_client::{
-    connect_configured_http_worker, is_http_worker_url, is_inkling_worker_model,
+    build_http_worker_reqwest_client, connect_configured_http_worker, derive_worker_origin_url,
+    hash_local_file_sha256, is_http_worker_url, is_inkling_worker_model,
     is_remote_http_worker_url, is_remote_worker_target, is_unpatched_base_cartridge_sentinel,
     normalize_worker_rpc_endpoints, resolve_default_cartridge_label,
     resolve_default_cartridge_label_for_model, resolve_default_worker_argv,
@@ -46,7 +47,7 @@ pub use stdio_client::{
     spawn_configured_worker, spawn_configured_worker_any, validate_explicit_cartridge_path,
     CaptureRequest, CaptureValues, CapturedLayerState, CartridgeSelection, ClonedKvSlotOutcome,
     ConfiguredWorkerClient, ConsumeTokenOutcome, GeneratedDeflatedSiblingsOutcome,
-    GeneratedSpanOutcome, HttpInklingWorkerClient, InactiveSlotsPagedOutcome,
+    GeneratedSpanOutcome, HttpBlobClient, HttpInklingWorkerClient, InactiveSlotsPagedOutcome,
     MountedCartridgeState, PrefillOutcome, ReplayedSnapshotOutcome, RuntimeProvenance,
     SampledTokenOutcome, SharedStdioWorkerHandle, SplicedKvSlotOutcome, StdioQwenWorkerClient,
     Visit48SidecarOutcome, WorkerRequest, WorkerResponse, WorkerTransport,

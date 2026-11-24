@@ -489,3 +489,302 @@ async fn canary_container_smoke() {
     assert_eq!(ver.verdict, GymVerifierVerdict::Passed);
     let _ = WorkspaceLease::default();
 }
+
+#[tokio::test]
+async fn fault_isolated_gym_sweep_persists_incremental_jsonl_and_resumes_skipping_completed_tasks() {
+    use anyhow::anyhow;
+    use portia_lab::{
+        build_gym_forensic_packet, episodes_jsonl_path_for_out_json,
+        execute_fault_isolated_gym_tasks, load_resumable_completed_episodes, GymEpisodeLedgerRecord,
+        GymSweepReport, GymVerifierReceipt,
+    };
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let out_json = tmp.path().join("sweep_report.json");
+    let ledger_jsonl = episodes_jsonl_path_for_out_json(&out_json);
+    let failures_jsonl = tmp.path().join("failures.jsonl");
+
+    let all_tasks: Vec<DeepSweTaskSpec> = (0..5)
+        .map(|i| DeepSweTaskSpec {
+            task_id: format!("task-{i}"),
+            task_image: "alpine:latest".to_string(),
+            verifier_image: None,
+            workdir: "/app".to_string(),
+            base_git_rev: Some("deadbeef".to_string()),
+            instruction_markdown: format!("Fix issue {i}"),
+            agent_timeout_secs: 60,
+            verifier_timeout_secs: 60,
+            cpus: 1,
+            memory_mb: 512,
+        })
+        .collect();
+    let ordered_ids: Vec<String> = all_tasks.iter().map(|t| t.task_id.clone()).collect();
+
+    let tmp_root = tmp.path().to_path_buf();
+    let mk_packet = move |tid: &str, passed: bool| {
+        build_gym_forensic_packet(
+            tid,
+            2,
+            ExoEpistemicState::default(),
+            FinalizedPatchReceipt {
+                task_id: tid.to_string(),
+                container_id: format!("cid-{tid}"),
+                patch_path: tmp_root.join(format!("{tid}.patch")),
+                patch_bytes: 42,
+                salvaged_via_fallback: false,
+                container_removed: true,
+                jj_replay_archive_path: None,
+            },
+            Some(GymVerifierReceipt {
+                task_id: tid.to_string(),
+                verdict: if passed {
+                    GymVerifierVerdict::Passed
+                } else {
+                    GymVerifierVerdict::Failed
+                },
+                reward: if passed { 1.0 } else { 0.0 },
+                exit_code: Some(0),
+                duration_ms: 15,
+                verifier_stdout_tail: String::new(),
+                verifier_stderr_tail: String::new(),
+            }),
+            None,
+        )
+    };
+
+    // Pass 1: 5 tasks across 2 workers; `task-2` errors out mid-episode — siblings 0, 1, 3, 4 MUST still finish!
+    let workers = vec![(0usize, ()), (1usize, ())];
+    let mk_p1 = mk_packet.clone();
+    let (report_pass1, returned_workers) = execute_fault_isolated_gym_tasks(
+        workers,
+        ordered_ids.clone(),
+        BTreeMap::new(),
+        all_tasks.clone(),
+        "thinkingmachines/Inkling-2-Mini".to_string(),
+        GymSuiteFilter::Canary5,
+        Some(out_json.clone()),
+        Some(failures_jsonl.clone()),
+        false,
+        move |_w, _slot, task| {
+            if task.task_id == "task-2" {
+                return Err(anyhow!("simulated container daemon disconnect on task-2"));
+            }
+            Ok(mk_p1(&task.task_id, task.task_id != "task-3"))
+        },
+    )
+    .await
+    .expect("fault-isolated sweep must return Ok even when 1 task errors");
+
+    assert_eq!(returned_workers.len(), 2);
+    assert_eq!(report_pass1.total_tasks, 5);
+    assert_eq!(report_pass1.episodes.len(), 4);
+    assert_eq!(report_pass1.passed_tasks, 3);
+    assert_eq!(report_pass1.errored_tasks.len(), 1);
+    assert_eq!(report_pass1.errored_tasks[0].task_id, "task-2");
+    assert!(report_pass1.errored_tasks[0]
+        .error
+        .contains("simulated container daemon disconnect"));
+
+    // Verify atomic `<out_json>` and incremental `<out_json>.episodes.jsonl` on disk:
+    let persisted_p1: GymSweepReport =
+        serde_json::from_str(&std::fs::read_to_string(&out_json).expect("read out_json"))
+            .expect("parse out_json");
+    assert_eq!(persisted_p1, report_pass1);
+
+    let ledger_lines: Vec<GymEpisodeLedgerRecord> = std::fs::read_to_string(&ledger_jsonl)
+        .expect("read ledger jsonl")
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("parse ledger line"))
+        .collect();
+    assert_eq!(ledger_lines.len(), 5);
+
+    // Pass 2 (`--resume`): `load_resumable_completed_episodes` loads the 4 completed tasks and
+    // leaves ONLY `task-2` pending!
+    let completed_from_ledger =
+        load_resumable_completed_episodes(&ledger_jsonl).expect("load resumable ledger");
+    assert_eq!(completed_from_ledger.len(), 4);
+    assert!(!completed_from_ledger.contains_key("task-2"));
+
+    let pending_resume: Vec<DeepSweTaskSpec> = all_tasks
+        .into_iter()
+        .filter(|t| !completed_from_ledger.contains_key(&t.task_id))
+        .collect();
+    assert_eq!(pending_resume.len(), 1);
+    assert_eq!(pending_resume[0].task_id, "task-2");
+
+    let executed_on_resume: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let exec_log = Arc::clone(&executed_on_resume);
+    let (report_pass2, _) = execute_fault_isolated_gym_tasks(
+        returned_workers,
+        ordered_ids.clone(),
+        completed_from_ledger,
+        pending_resume,
+        "thinkingmachines/Inkling-2-Mini".to_string(),
+        GymSuiteFilter::Canary5,
+        Some(out_json.clone()),
+        Some(failures_jsonl),
+        true,
+        move |_w, _slot, task| {
+            exec_log.lock().unwrap().push(task.task_id.clone());
+            Ok(mk_packet(&task.task_id, true))
+        },
+    )
+    .await
+    .expect("resumed sweep");
+
+    assert_eq!(
+        executed_on_resume.lock().unwrap().as_slice(),
+        &["task-2".to_string()],
+        "--resume must skip all 4 completed tasks and run ONLY task-2"
+    );
+    assert_eq!(report_pass2.total_tasks, 5);
+    assert_eq!(report_pass2.episodes.len(), 5);
+    assert!(report_pass2.errored_tasks.is_empty());
+    assert_eq!(report_pass2.passed_tasks, 4);
+    let final_ids: Vec<String> = report_pass2
+        .episodes
+        .iter()
+        .map(|e| e.task_id.clone())
+        .collect();
+    assert_eq!(final_ids, ordered_ids);
+}
+
+#[test]
+fn cleanup_episode_kv_slots_prefix_lease_is_disjoint_and_falls_back_cleanly() {
+    use portia_core::exo::ExoChannel;
+    use portia_core::relay::{BankResolutionPolicy, GrammarCartridgeSpec, RelayPhase};
+    use portia_core::{
+        CartridgeBank, ExoRoleStance, KvPrefillDisposition, LotlNormalizedWireChunk, PenOwner,
+    };
+    use portia_exo::scheduler::ActorTurnStreamRecord;
+    use portia_exo::{ActorId, TurnId, WorktreePosture};
+    use portia_lab::cleanup_episode_kv_slots;
+    use portia_runtime::{
+        CaptureRequest, ConsumeTokenOutcome, PrefillOutcome, Result as RuntimeResult,
+        SampledTokenOutcome, WorkerTransport,
+    };
+    use std::collections::BTreeSet;
+
+    struct PrefixMockWorker {
+        live_slots: BTreeSet<String>,
+        support_prefix_rpc: bool,
+        prefix_calls: Vec<String>,
+        single_drop_calls: Vec<String>,
+    }
+
+    impl WorkerTransport for PrefixMockWorker {
+        fn bank_resolution_policy(&self) -> BankResolutionPolicy {
+            BankResolutionPolicy::AllRequestedMounted
+        }
+        fn reset_session(&mut self) -> RuntimeResult<()> {
+            Ok(())
+        }
+        fn reset_task_state(&mut self) -> RuntimeResult<()> {
+            Ok(())
+        }
+        fn prefill(
+            &mut self,
+            _bank: CartridgeBank,
+            _pen: PenOwner,
+            _chunk: LotlNormalizedWireChunk,
+            _kv: KvPrefillDisposition,
+            _cap: &CaptureRequest,
+        ) -> RuntimeResult<PrefillOutcome> {
+            Ok(PrefillOutcome::default())
+        }
+        fn sample_token(
+            &mut self,
+            _bank: CartridgeBank,
+            _pen: PenOwner,
+            _phase: RelayPhase,
+            _allowed: Option<Vec<u32>>,
+            _grammar: Option<GrammarCartridgeSpec>,
+        ) -> RuntimeResult<SampledTokenOutcome> {
+            unreachable!()
+        }
+        fn consume_token(
+            &mut self,
+            _bank: CartridgeBank,
+            _pen: PenOwner,
+            _tid: u32,
+            _cap: &CaptureRequest,
+        ) -> RuntimeResult<ConsumeTokenOutcome> {
+            unreachable!()
+        }
+        fn drop_kv_slot(&mut self, slot: &str) -> RuntimeResult<bool> {
+            self.single_drop_calls.push(slot.to_string());
+            Ok(self.live_slots.remove(slot))
+        }
+        fn drop_kv_slots_prefix(&mut self, prefix: &str) -> RuntimeResult<Vec<String>> {
+            self.prefix_calls.push(prefix.to_string());
+            if !self.support_prefix_rpc {
+                return Ok(Vec::new());
+            }
+            let matching: Vec<String> = self
+                .live_slots
+                .iter()
+                .filter(|s| s.starts_with(prefix))
+                .cloned()
+                .collect();
+            for m in &matching {
+                self.live_slots.remove(m);
+            }
+            Ok(matching)
+        }
+    }
+
+    let child_actor = ActorId::new("impl/probe").expect("child actor");
+    let turn_records = vec![ActorTurnStreamRecord {
+        global_step: 0,
+        actor_id: child_actor,
+        parent_actor_id: Some(ActorId::root()),
+        turn_id: TurnId(0),
+        role_stance: ExoRoleStance::Implementer,
+        channel: ExoChannel::Rg,
+        bank_spans: Vec::new(),
+        pre_turn_jj_op_id: "op0".to_string(),
+        jj_op_id: "op0".to_string(),
+        jj_commit_id: "c0".to_string(),
+        rng_seed: 1,
+        posture_after: WorktreePosture::Clean,
+        outcome_ok: true,
+        deflation_spec_sha16: None,
+        visit41_anchor_id: None,
+        v41_whitened_max_lag4_cos: None,
+        l23_clause_attn_mass: Vec::new(),
+    }];
+
+    // 1. Prefix-aware worker drops `job1_*` (including unrecorded orphan sub-slots!) WITHOUT touching `job10_root`:
+    let mut w_prefix = PrefixMockWorker {
+        live_slots: BTreeSet::from([
+            "job1_root".to_string(),
+            "job1_impl+probe".to_string(),
+            "job1_orphan_fork".to_string(),
+            "job10_root".to_string(),
+        ]),
+        support_prefix_rpc: true,
+        prefix_calls: Vec::new(),
+        single_drop_calls: Vec::new(),
+    };
+    cleanup_episode_kv_slots(&mut w_prefix, Some("job1"), &turn_records);
+    assert_eq!(w_prefix.prefix_calls, vec!["job1_"]);
+    assert!(w_prefix.single_drop_calls.is_empty());
+    assert_eq!(w_prefix.live_slots, BTreeSet::from(["job10_root".to_string()]));
+
+    // 2. Fallback worker (`support_prefix_rpc = false`) drops both `job1_root` and `job1_impl+probe` via `drop_kv_slot`:
+    let mut w_fallback = PrefixMockWorker {
+        live_slots: BTreeSet::from([
+            "job1_root".to_string(),
+            "job1_impl+probe".to_string(),
+            "job10_root".to_string(),
+        ]),
+        support_prefix_rpc: false,
+        prefix_calls: Vec::new(),
+        single_drop_calls: Vec::new(),
+    };
+    cleanup_episode_kv_slots(&mut w_fallback, Some("job1"), &turn_records);
+    assert_eq!(w_fallback.live_slots, BTreeSet::from(["job10_root".to_string()]));
+    assert_eq!(w_fallback.single_drop_calls.len(), 2);
+}
