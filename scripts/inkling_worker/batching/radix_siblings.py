@@ -257,6 +257,7 @@ class SharedPrefixRadixBranchCache:
         topology: RecurrentLoopTopology | None = None,
         max_crop_history: int = 4,
         prefill_cache: Any = None,
+        initial_delta_capacity: int | None = None,
     ) -> None:
         if k_siblings < 1:
             raise ValueError(f"k_siblings must be >= 1, got {k_siblings}")
@@ -271,6 +272,12 @@ class SharedPrefixRadixBranchCache:
         self.k_siblings: int = int(k_siblings)
         self.prefix_len: int = int(prefix_len)
         self.max_delta_tokens: int = int(max_delta_tokens)
+        init_cap = (
+            min(self.max_delta_tokens, max(16, int(initial_delta_capacity)))
+            if initial_delta_capacity is not None
+            else min(self.max_delta_tokens, 256)
+        )
+        self._allocated_delta_cap: int = init_cap
         self.device: torch.device = torch.device(device)
         self.kv_dtype: torch.dtype = kv_dtype
         self.max_crop_history: int = max(1, int(max_crop_history))
@@ -287,6 +294,7 @@ class SharedPrefixRadixBranchCache:
         self.global_slots: dict[int, _GlobalHubSlot] = {}
         self.swa_slots: dict[int, _SwaSlot] = {}
         self.conv_states: list[list[torch.Tensor]] = []
+        self._initial_prefix_convs: list[list[torch.Tensor]] = []
         self._conv_crop_ring: list[list[torch.Tensor]] = []
         self._sibling_crop_cursor: list[int] = [0 for _ in range(self.k_siblings)]
         self._sibling_crop_depth: list[int] = [0 for _ in range(self.k_siblings)]
@@ -318,7 +326,7 @@ class SharedPrefixRadixBranchCache:
 
             if is_sliding:
                 p_ring = min(self.prefix_len, max(0, self.sliding_window - 1))
-                ring_cap = p_ring + self.max_delta_tokens
+                ring_cap = p_ring + self._allocated_delta_cap
                 ring_k = torch.zeros(
                     (self.k_siblings, h_kv_swa, ring_cap, d_h_swa),
                     dtype=self.kv_dtype,
@@ -356,12 +364,12 @@ class SharedPrefixRadixBranchCache:
                         device=self.device,
                     )
                 dk = torch.zeros(
-                    (self.k_siblings, h_kv_global, self.max_delta_tokens, d_h_global),
+                    (self.k_siblings, h_kv_global, self._allocated_delta_cap, d_h_global),
                     dtype=self.kv_dtype,
                     device=self.device,
                 )
                 dv = torch.zeros(
-                    (self.k_siblings, h_kv_global, self.max_delta_tokens, d_h_global),
+                    (self.k_siblings, h_kv_global, self._allocated_delta_cap, d_h_global),
                     dtype=self.kv_dtype,
                     device=self.device,
                 )
@@ -370,8 +378,14 @@ class SharedPrefixRadixBranchCache:
 
             conv_dims = (c_kv_dim, c_kv_dim, self.d_model, self.d_model)
             slot_convs: list[torch.Tensor] = []
+            slot_init_convs: list[torch.Tensor] = []
             slot_rings: list[torch.Tensor] = []
             for s_idx, c_dim in enumerate(conv_dims):
+                init_single = torch.zeros(
+                    (1, c_dim, self.conv_kernel_size),
+                    dtype=torch.float32,
+                    device=self.device,
+                )
                 buf = torch.zeros(
                     (self.k_siblings, c_dim, self.conv_kernel_size),
                     dtype=torch.float32,
@@ -385,10 +399,14 @@ class SharedPrefixRadixBranchCache:
                     src_c = src_layer.conv_states[s_idx].detach().to(device=self.device, dtype=torch.float32)
                     src_len = int(src_c.shape[-1])
                     keep = min(src_len, self.conv_kernel_size)
+                    init_single[:, :, self.conv_kernel_size - keep :].copy_(
+                        src_c[:, :, src_len - keep :]
+                    )
                     buf[:, :, self.conv_kernel_size - keep :].copy_(
                         src_c[:, :, src_len - keep :].expand(self.k_siblings, -1, -1)
                     )
                 slot_convs.append(buf)
+                slot_init_convs.append(init_single)
                 slot_rings.append(
                     torch.zeros(
                         (self.max_crop_history, self.k_siblings, c_dim, self.conv_kernel_size),
@@ -397,6 +415,7 @@ class SharedPrefixRadixBranchCache:
                     )
                 )
             self.conv_states.append(slot_convs)
+            self._initial_prefix_convs.append(slot_init_convs)
             self._conv_crop_ring.append(slot_rings)
 
         self._mode_single_idx: int | None = None
@@ -414,6 +433,7 @@ class SharedPrefixRadixBranchCache:
         kv_dtype: torch.dtype | None = None,
         topology: RecurrentLoopTopology | None = None,
         max_crop_history: int = 4,
+        initial_delta_capacity: int | None = None,
     ) -> SharedPrefixRadixBranchCache:
         """Wrap an already-prefilled `48`-slot `DynamicCache` without copying its `8` Global prefix K/V tensors."""
         prefix_len = int(prefill_cache.get_seq_length()) if prefill_cache is not None else 0
@@ -437,6 +457,7 @@ class SharedPrefixRadixBranchCache:
             topology=topology,
             max_crop_history=max_crop_history,
             prefill_cache=prefill_cache,
+            initial_delta_capacity=initial_delta_capacity,
         )
 
     @classmethod
@@ -575,6 +596,64 @@ class SharedPrefixRadixBranchCache:
         self._max_delta_used = max(self._delta_lens_py, default=0)
         return self._delta_lens_py[k]
 
+    def reset_sibling_to_prefix(self, k_idx: int) -> None:
+        """Reset sibling `k_idx`'s delta length and `192` `ShortConv` states cleanly back to the shared prefix."""
+        k = int(k_idx)
+        if not 0 <= k < self.k_siblings:
+            raise ValueError(f"k_idx {k} out of range 0..{self.k_siblings}")
+        for c_idx in range(self.total_visits):
+            for s_idx in range(4):
+                self.conv_states[c_idx][s_idx][k : k + 1].copy_(self._initial_prefix_convs[c_idx][s_idx])
+        self._sibling_crop_cursor[k] = 0
+        self._sibling_crop_depth[k] = 0
+        self._delta_lens_py[k] = 0
+        self.delta_lens[k : k + 1].zero_()
+        self._max_delta_used = max(self._delta_lens_py, default=0)
+
+    def _ensure_delta_capacity(self, required_delta_len: int) -> None:
+        if required_delta_len <= self._allocated_delta_cap:
+            return
+        if required_delta_len > self.max_delta_tokens:
+            raise RuntimeError(
+                f"Sibling delta length {required_delta_len} exceeded max_delta_tokens={self.max_delta_tokens}"
+            )
+        new_cap = self._allocated_delta_cap
+        while new_cap < required_delta_len:
+            new_cap = min(self.max_delta_tokens, max(new_cap * 2, 64))
+        old_cap = self._allocated_delta_cap
+
+        for swa in self.swa_slots.values():
+            p_ring = swa.prefix_ring_len
+            old_used = p_ring + min(self._max_delta_used, old_cap)
+            new_ring_cap = p_ring + new_cap
+            new_rk = torch.zeros(
+                (self.k_siblings, int(swa.ring_k.shape[1]), new_ring_cap, int(swa.ring_k.shape[3])),
+                dtype=self.kv_dtype,
+                device=self.device,
+            )
+            new_rv = torch.zeros_like(new_rk)
+            if old_used > 0:
+                new_rk[:, :, :old_used, :].copy_(swa.ring_k[:, :, :old_used, :])
+                new_rv[:, :, :old_used, :].copy_(swa.ring_v[:, :, :old_used, :])
+            swa.ring_k = new_rk
+            swa.ring_v = new_rv
+
+        for gslot in self.global_slots.values():
+            old_d_used = min(self._max_delta_used, old_cap)
+            new_dk = torch.zeros(
+                (self.k_siblings, int(gslot.delta_k.shape[1]), new_cap, int(gslot.delta_k.shape[3])),
+                dtype=self.kv_dtype,
+                device=self.device,
+            )
+            new_dv = torch.zeros_like(new_dk)
+            if old_d_used > 0:
+                new_dk[:, :, :old_d_used, :].copy_(gslot.delta_k[:, :, :old_d_used, :])
+                new_dv[:, :, :old_d_used, :].copy_(gslot.delta_v[:, :, :old_d_used, :])
+            gslot.delta_k = new_dk
+            gslot.delta_v = new_dv
+
+        self._allocated_delta_cap = new_cap
+
     def _active_sibling_tuple(self) -> tuple[int, ...]:
         if self._mode_single_idx is not None:
             return (self._mode_single_idx,)
@@ -643,6 +722,14 @@ class SharedPrefixRadixBranchCache:
         b_act, q_len, _ = q_in.shape
         if q_len != 1:
             raise ValueError(f"SharedPrefixRadixBranchCache expects q_len == 1 during decode, got {q_len}")
+        if ctx.visit_idx == 0:
+            active_max = max((self._delta_lens_py[k] for k in self._active_sibling_tuple()), default=0)
+            if active_max >= self.max_delta_tokens:
+                raise RuntimeError(
+                    f"Sibling delta length exceeded max_delta_tokens={self.max_delta_tokens}"
+                )
+            if active_max + 1 > self._allocated_delta_cap:
+                self._ensure_delta_capacity(active_max + 1)
 
         c_idx = ctx.cache_layer_idx
         lyr = ctx.decoder_layer
@@ -1109,7 +1196,7 @@ def run_deflated_siblings_two_stage(
                         finished[k] = True
                         break
 
-                    inp_1 = torch.tensor([[tok_id]], dtype=torch.long, device=dev)
+                    inp_1 = torch.full((1, 1), tok_id, dtype=torch.long, device=dev)
                     out_step = run_48_visit_pass(
                         backbone,
                         inp_1,
@@ -1164,7 +1251,10 @@ def run_deflated_siblings_two_stage(
                     break
 
                 radix_cache.set_batched_siblings_mode(forward_indices)
-                batch_inp = torch.tensor([[t] for t in forward_tokens], dtype=torch.long, device=dev)
+                batch_inp = torch.cat(
+                    [torch.full((1, 1), t, dtype=torch.long, device=dev) for t in forward_tokens],
+                    dim=0,
+                )
 
                 def _passive_stage_b_v41_hook(
                     resid_post: torch.Tensor,

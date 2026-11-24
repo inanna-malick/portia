@@ -29,6 +29,7 @@ import torch.nn.functional as F
 
 from inkling_worker.deflation import (
     INKLING_CARRIER_OUTLIER_COORDS,
+    MAX_INKLING_CARRIER_OUTLIER_COORD,
     evaluate_multilag_whitened_rut,
     whiten_visit41_vector,
 )
@@ -50,12 +51,21 @@ from inkling_worker.engine import (
 )
 from inkling_worker.kv_snapshots import create_inkling_loop_cache
 from worker_common.banks import (
+    BASE_BANK,
     INKLING_2_MINI_3PASS,
+    ORIENT_TRUNK_BANK,
+    AnchorKind,
     RecurrentLoopTopology,
     visit_step_to_coord,
-    visit_to_cache_idx,
 )
 from worker_common.grammar import PlainVocabCodec
+from worker_common.inkling_loop_pass import (
+    VISIT_41_COMMITMENT_IDX,
+    VisitStepTrace,
+    patch_inkling_experts_sync_free,
+    run_48_visit_pass,
+    unwrap_inkling_text_backbone,
+)
 
 from .bundle_io import (
     GLOBAL_HUB_LAYERS,
@@ -203,6 +213,7 @@ def load_inkling_model_and_tokenizer(
     if not resolved_dev.startswith("cuda"):
         model = model.to(resolved_dev)
     model.eval()
+    patch_inkling_experts_sync_free(model)
     tokenizer = AutoTokenizer.from_pretrained(str(ckpt), local_files_only=local_only)
     assert_zero_forward_hooks(model, "load_inkling_model_and_tokenizer")
     return model, tokenizer
@@ -287,23 +298,23 @@ class PhaseBankTracker:
         self.sidecar_bank = sidecar_bank
         self.phase: str = "other"
         self.tool_op: str | None = None
-        self.thinking_bank: str = "Base"
-        self.handoff_bank: str = "Base"
+        self.thinking_bank: str = BASE_BANK
+        self.handoff_bank: str = BASE_BANK
 
         if sidecar_bank is not None and getattr(sidecar_bank, "is_mounted", False):
-            orient_ok = bool(sidecar_bank.has_active_sidecar("OrientTrunk"))
-            chosen_think = "Base"
-            if role_bank is not None and role_bank != "Base" and sidecar_bank.has_active_sidecar(role_bank):
+            orient_ok = bool(sidecar_bank.has_active_sidecar(ORIENT_TRUNK_BANK))
+            chosen_think = BASE_BANK
+            if role_bank is not None and role_bank != BASE_BANK and sidecar_bank.has_active_sidecar(role_bank):
                 chosen_think = str(sidecar_bank.resolve_bank_key(role_bank))
             elif orient_ok:
-                chosen_think = "OrientTrunk"
+                chosen_think = ORIENT_TRUNK_BANK
             elif allow_exo_role_fallback:
                 for cand in getattr(sidecar_bank, "available_banks", ()):
                     if str(cand).startswith("ExoRole:") and sidecar_bank.has_active_sidecar(cand):
                         chosen_think = str(cand)
                         break
             self.thinking_bank = chosen_think
-            self.handoff_bank = "OrientTrunk" if orient_ok else chosen_think
+            self.handoff_bank = ORIENT_TRUNK_BANK if orient_ok else chosen_think
 
     def step_token(self, token_id: int) -> str:
         tid = int(token_id)
@@ -425,12 +436,12 @@ def _forward_48_visits_with_sidecar(
     use_cache: bool = True,
     logits_to_keep: int = 0,
     sidecar_bank: Any = None,
-    active_bank: str = "Base",
+    active_bank: str = BASE_BANK,
     per_token_banks: Sequence[str] | None = None,
     topology: RecurrentLoopTopology = INKLING_2_MINI_3PASS,
 ) -> torch.Tensor:
     """Execute one `0`-hook `48`-visit forward step (`[1, S] -> [1, T_out, V_raw]` softcapped logits)
-    applying `sidecar_bank` post-`post_mlp_convolution` when active."""
+    via `worker_common.inkling_loop_pass.run_48_visit_pass`, applying `sidecar_bank` post-`post_mlp_convolution`."""
     s_len = int(input_ids.shape[1])
     bank_spans = (
         _coalesce_bank_spans(per_token_banks)
@@ -440,164 +451,23 @@ def _forward_48_visits_with_sidecar(
     any_active = sidecar_bank is not None and any(
         sidecar_bank.has_active_sidecar(b) for b, _, _ in bank_spans
     )
-    if not any_active:
-        out = model(
-            input_ids=input_ids,
-            cache=cache,
-            use_cache=use_cache,
-            logits_to_keep=logits_to_keep,
-        )
-        return out.logits
-
-    from transformers.masking_utils import (
-        create_causal_mask,
-        create_recurrent_attention_mask,
-        create_sliding_window_causal_mask,
+    post_hook = (
+        (lambda v_step, _l_idx, pm, zp: _apply_sidecar_spans(sidecar_bank, v_step, pm, zp, bank_spans))
+        if any_active
+        else None
     )
-    from transformers.models.inkling2_loop.modeling_inkling2_loop import get_relative_distance
-
-    tm, cfg = unwrap_inkling_text_model(model)
-    dev = next(tm.parameters()).device
-    dtype = next(tm.parameters()).dtype
-    work_cache = cache if cache is not None else (create_inkling_loop_cache(cfg) if use_cache else None)
-    past_seen = int(work_cache.get_seq_length()) if work_cache is not None else 0
-    pos_ids = (torch.arange(s_len, device=dev, dtype=torch.long) + past_seen).unsqueeze(0)
-
-    inputs_embeds = tm.embed_tokens(input_ids)
-    mk = {
-        "config": cfg,
-        "inputs_embeds": inputs_embeds,
-        "attention_mask": None,
-        "cache": work_cache,
-        "position_ids": pos_ids,
-    }
-    cm = {
-        "full_attention": create_causal_mask(**mk),
-        "sliding_attention": create_sliding_window_causal_mask(**mk),
-        "linear_attention": create_recurrent_attention_mask(**mk),
-    }
-    rd = {
-        "full_attention": get_relative_distance(inputs_embeds, work_cache, is_sliding=False),
-        "sliding_attention": get_relative_distance(inputs_embeds, work_cache, is_sliding=True),
-    }
-
-    def _step(
-        v_step: int,
-        l_idx: int,
-        h_in: torch.Tensor,
-        b_st: torch.Tensor,
-        msgs: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        lyr = tm.layers[l_idx]
-        c_idx = visit_to_cache_idx(v_step, topology)
-        c_off = c_idx - l_idx
-        blk_res = h_in
-        if lyr.attention_type == "sliding_attention":
-            h_a = lyr.attention_input(b_st, h_in)[0] if lyr.attention_input is not None else h_in
-            if msgs is None:
-                qr = kr = vr = h_a
-                m_mlp = None
-            else:
-                qm, km, vm, m_mlp = msgs.unbind(-2)
-                qr = lyr.q_message_gate(h_a, qm)
-                kr = lyr.k_message_gate(h_a, km)
-                vr = lyr.v_message_gate(h_a, vm)
-            qi = lyr.input_layernorm(qr).to(dtype)
-            ki = lyr.input_layernorm(kr).to(dtype)
-            vi = lyr.input_layernorm(vr).to(dtype)
-            ao, _ = lyr.self_attn(
-                hidden_states=qi,
-                key_hidden_states=ki,
-                value_hidden_states=vi,
-                attention_mask=cm["sliding_attention"],
-                relative_distance=rd["sliding_attention"],
-                conv_mask=cm["linear_attention"],
-                cache=work_cache,
-                cache_offset=c_off,
-                position_ids=pos_ids,
-            )
-        else:
-            qh, kh, vh = lyr.attention_input(b_st, h_in) if lyr.attention_input is not None else (h_in, h_in, h_in)
-            if msgs is None:
-                m_mlp = None
-            else:
-                qm, km, vm, m_mlp = msgs.unbind(-2)
-                qh = lyr.q_message_gate(qh, qm)
-                kh = lyr.k_message_gate(kh, km)
-                vh = lyr.v_message_gate(vh, vm)
-            qi = lyr.q_input_layernorm(qh).to(dtype)
-            ki = lyr.k_input_layernorm(kh).to(dtype)
-            vi = lyr.v_input_layernorm(vh).to(dtype)
-            ao, _ = lyr.self_attn(
-                hidden_states=qi,
-                key_hidden_states=ki,
-                value_hidden_states=vi,
-                attention_mask=cm["full_attention"],
-                relative_distance=rd["full_attention"],
-                conv_mask=cm["linear_attention"],
-                cache=work_cache,
-                cache_offset=c_off,
-                position_ids=pos_ids,
-            )
-
-        ac = lyr.post_attention_convolution(
-            ao, cache=work_cache, conv_mask=cm["linear_attention"], cache_offset=c_off
-        )
-        res = hm = ac.float()
-        if lyr.is_block_boundary:
-            b_nxt = torch.cat([b_st, blk_res.unsqueeze(-2)], dim=-2)
-        else:
-            b_nxt = b_st
-            res = hm = blk_res.float() + hm
-
-        hm_mix = lyr.mlp_input(b_nxt, hm)[0]
-        if m_mlp is not None:
-            hm_mix = lyr.mlp_message_gate(hm_mix, m_mlp)
-        zp = lyr.post_attention_layernorm(hm_mix).to(dtype)
-        mr = lyr.mlp(zp)
-        pm = lyr.post_mlp_convolution(
-            mr, cache=work_cache, conv_mask=cm["linear_attention"], cache_offset=c_off
-        )
-        pm = _apply_sidecar_spans(sidecar_bank, v_step, pm, zp, bank_spans)
-        return (res + pm).to(dtype), b_nxt
-
-    ls = int(cfg.loop_layer_index_start)
-    le = int(cfg.loop_layer_index_end)
-    nl = int(cfg.num_hidden_layers)
-    h_cur = inputs_embeds
-    b_cur = inputs_embeds.new_zeros(1, s_len, 0, int(cfg.hidden_size))
-    vc = 0
-    for li in range(ls):
-        h_cur, b_cur = _step(vc, li, h_cur, b_cur)
-        vc += 1
-    ph, pb = h_cur, b_cur
-    npb = int(pb.shape[-2])
-    for li in range(ls, le):
-        h_cur, b_cur = _step(vc, li, h_cur, b_cur)
-        vc += 1
-    for _ in range(1, int(cfg.loop_num_passes)):
-        pvb = b_cur[..., npb + 1 :, :]
-        pvh = h_cur
-        h_cur, b_cur = ph, pb
-        for lli, li in enumerate(range(ls, le)):
-            ms = tm.message_input(pvb, pvh, lli)
-            h_cur, b_cur = _step(vc, li, h_cur, b_cur, ms)
-            vc += 1
-    for li in range(le, nl):
-        h_cur, b_cur = _step(vc, li, h_cur, b_cur)
-        vc += 1
-
-    fin_h = tm.final_input(b_cur, h_cur)[0]
-    if logits_to_keep > 0:
-        fin_h = fin_h[:, -logits_to_keep:, :]
-    fin_n = tm.norm(fin_h).to(dtype)
-    lm_head_mod = getattr(model, "lm_head", None) or getattr(getattr(model, "llm", None), "unembed", None)
-    raw_l = lm_head_mod(fin_n).float()
-    softcap_fn = getattr(model, "logit_softcap", None)
-    if softcap_fn is not None:
-        return softcap_fn(raw_l)
-    cap = float(getattr(cfg, "final_logit_softcapping", 30.0))
-    return torch.tanh(raw_l / cap) * cap
+    out = run_48_visit_pass(
+        model,
+        input_ids,
+        cache=cache,
+        use_cache=use_cache,
+        logits_to_keep=logits_to_keep,
+        return_logits=True,
+        post_mlp_hook=post_hook,
+        topology=topology,
+    )
+    assert out.logits is not None
+    return out.logits
 
 
 @dataclass(slots=True)
@@ -995,7 +865,7 @@ def _compute_v41_whitened_lag4_cos_at_anchors(
     v41_seq_hidden: torch.Tensor | None,
     pos_list: Sequence[int],
 ) -> list[float | None]:
-    """Compute `v41_whitened_max_lag4_cos` with `if d > 2230:` empirical outlier masking
+    """Compute `v41_whitened_max_lag4_cos` with carrier outlier masking (`MAX_INKLING_CARRIER_OUTLIER_COORD < d`)
     + `6.0 * bulk_rms` clipping via `whiten_visit41_vector` (`Beta P0-3b`)."""
     if v41_seq_hidden is None or int(v41_seq_hidden.shape[0]) <= 1:
         return [None for _ in pos_list]
@@ -1003,7 +873,9 @@ def _compute_v41_whitened_lag4_cos_at_anchors(
     s_len = int(v41_seq_hidden.shape[0])
     d = int(v41_seq_hidden.shape[1])
     mu41 = v41_seq_hidden.double().mean(dim=0)
-    outlier_mask: tuple[int, ...] = INKLING_CARRIER_OUTLIER_COORDS if d > 2230 else ()
+    outlier_mask: tuple[int, ...] = (
+        INKLING_CARRIER_OUTLIER_COORDS if MAX_INKLING_CARRIER_OUTLIER_COORD < d else ()
+    )
     valid_outliers = [int(c) for c in outlier_mask if 0 <= int(c) < d]
     n_bulk = max(1, d - len(valid_outliers))
     cached_unit: dict[int, torch.Tensor | None] = {}
@@ -1072,22 +944,16 @@ def capture_sequence_48_visits_zero_hooks(
     anchor_kinds: Sequence[str] | None = None,
     topology: RecurrentLoopTopology = INKLING_2_MINI_3PASS,
     sidecar_bank: Any = None,
-    active_bank: str = "Base",
+    active_bank: str = BASE_BANK,
     per_token_banks: Sequence[str] | None = None,
 ) -> SequenceHarvest:
-    """Execute one clean `torch.no_grad()` `48`-visit forward pass with **`0` forward hooks**."""
-    from transformers.masking_utils import (
-        create_causal_mask,
-        create_recurrent_attention_mask,
-        create_sliding_window_causal_mask,
-    )
-    from transformers.models.inkling2_loop.modeling_inkling2_loop import get_relative_distance
-
+    """Execute one clean `torch.no_grad()` `48`-visit forward pass via `run_48_visit_pass` with **`0` forward hooks**."""
     assert_zero_forward_hooks(model, "capture_sequence_48_visits_zero_hooks")
 
-    tm, cfg = unwrap_inkling_text_model(model)
+    backbone = unwrap_inkling_text_backbone(model)
+    tm = backbone.text_model
+    cfg = backbone.text_config
     dev = next(tm.parameters()).device
-    dtype = next(tm.parameters()).dtype
     s_len = len(token_ids)
     d_hidden = int(cfg.hidden_size)
     ordered_steps = [int(s) for s in site_steps]
@@ -1113,22 +979,21 @@ def capture_sequence_48_visits_zero_hooks(
     pos_idx_dev = pos_idx_cpu.to(dev)
     step_set = set(ordered_steps)
 
-    loop_start = int(cfg.loop_layer_index_start)
-    loop_end = int(cfg.loop_layer_index_end)
-    n_layers = int(cfg.num_hidden_layers)
-
     if per_token_banks is not None:
         bank_spans = _coalesce_bank_spans(per_token_banks)
-    elif sidecar_bank is not None and active_bank in ("Base", "auto"):
+    elif sidecar_bank is not None and active_bank in (BASE_BANK, "auto"):
         bank_spans = _coalesce_bank_spans(
             resolve_phase_banks_for_tokens(token_ids, sidecar_bank=sidecar_bank)
         )
     else:
         bank_spans = [(active_bank, 0, s_len)]
 
-    work_cache = create_inkling_loop_cache(cfg)
+    any_active_sidecar = sidecar_bank is not None and any(
+        sidecar_bank.has_active_sidecar(b) for b, _, _ in bank_spans
+    )
+
+    work_cache = create_inkling_loop_cache(cfg, device=dev)
     input_ids = torch.tensor([list(token_ids)], dtype=torch.long, device=dev)
-    pos_ids = torch.arange(s_len, device=dev, dtype=torch.long).unsqueeze(0)
 
     step_mlp_in: dict[int, torch.Tensor] = {}
     step_resid_post: dict[int, torch.Tensor] = {}
@@ -1136,169 +1001,50 @@ def capture_sequence_48_visits_zero_hooks(
     global_attn_probs: dict[int, torch.Tensor] = {}
     v41_seq_hidden: torch.Tensor | None = None
 
-    with torch.no_grad():
-        inputs_embeds = tm.embed_tokens(input_ids)
-        mask_kwargs = {
-            "config": cfg,
-            "inputs_embeds": inputs_embeds,
-            "attention_mask": None,
-            "cache": work_cache,
-            "position_ids": pos_ids,
-        }
-        causal_masks = {
-            "full_attention": create_causal_mask(**mask_kwargs),
-            "sliding_attention": create_sliding_window_causal_mask(**mask_kwargs),
-            "linear_attention": create_recurrent_attention_mask(**mask_kwargs),
-        }
-        rel_dists = {
-            "full_attention": get_relative_distance(inputs_embeds, work_cache, is_sliding=False),
-            "sliding_attention": get_relative_distance(inputs_embeds, work_cache, is_sliding=True),
-        }
+    def _sidecar_hook(v_step: int, _layer_idx: int, post_mlp: torch.Tensor, z_pre: torch.Tensor) -> torch.Tensor:
+        return _apply_sidecar_spans(sidecar_bank, v_step, post_mlp, z_pre, bank_spans)
 
-        def _visit(
-            v_step: int,
-            layer_idx: int,
-            h_in: torch.Tensor,
-            b_states: torch.Tensor,
-            messages: torch.Tensor | None = None,
-        ) -> tuple[torch.Tensor, torch.Tensor]:
-            nonlocal v41_seq_hidden
+    def _visit_observer(v_step: int, resid_post: torch.Tensor, trace: VisitStepTrace) -> None:
+        nonlocal v41_seq_hidden
+        layer_idx = trace.layer_idx
+        if layer_idx in GLOBAL_HUB_LAYERS and named_spans and trace.q_in is not None:
             lyr = tm.layers[layer_idx]
-            c_idx = visit_to_cache_idx(v_step, topology)
-            c_offset = c_idx - layer_idx
-            block_res = h_in
-
-            if lyr.attention_type == "sliding_attention":
-                h_a = lyr.attention_input(b_states, h_in)[0] if lyr.attention_input is not None else h_in
-                if messages is None:
-                    q_raw = k_raw = v_raw = h_a
-                    mlp_msg = None
-                else:
-                    qm, km, vm, mlp_msg = messages.unbind(-2)
-                    q_raw = lyr.q_message_gate(h_a, qm)
-                    k_raw = lyr.k_message_gate(h_a, km)
-                    v_raw = lyr.v_message_gate(h_a, vm)
-                q_in = lyr.input_layernorm(q_raw).to(dtype)
-                k_in = lyr.input_layernorm(k_raw).to(dtype)
-                v_in = lyr.input_layernorm(v_raw).to(dtype)
-                attn_out, _ = lyr.self_attn(
-                    hidden_states=q_in,
-                    key_hidden_states=k_in,
-                    value_hidden_states=v_in,
-                    attention_mask=causal_masks["sliding_attention"],
-                    relative_distance=rel_dists["sliding_attention"],
-                    conv_mask=causal_masks["linear_attention"],
-                    cache=work_cache,
-                    cache_offset=c_offset,
-                    position_ids=pos_ids,
-                )
-            else:
-                if lyr.attention_input is None:
-                    qh = kh = vh = h_in
-                else:
-                    qh, kh, vh = lyr.attention_input(b_states, h_in)
-                if messages is None:
-                    mlp_msg = None
-                else:
-                    qm, km, vm, mlp_msg = messages.unbind(-2)
-                    qh = lyr.q_message_gate(qh, qm)
-                    kh = lyr.k_message_gate(kh, km)
-                    vh = lyr.v_message_gate(vh, vm)
-                q_in = lyr.q_input_layernorm(qh).to(dtype)
-                k_in = lyr.k_input_layernorm(kh).to(dtype)
-                v_in = lyr.v_input_layernorm(vh).to(dtype)
-                attn_out, _ = lyr.self_attn(
-                    hidden_states=q_in,
-                    key_hidden_states=k_in,
-                    value_hidden_states=v_in,
-                    attention_mask=causal_masks["full_attention"],
-                    relative_distance=rel_dists["full_attention"],
-                    conv_mask=causal_masks["linear_attention"],
-                    cache=work_cache,
-                    cache_offset=c_offset,
-                    position_ids=pos_ids,
-                )
-                if layer_idx in GLOBAL_HUB_LAYERS and named_spans:
-                    global_attn_probs[v_step] = _compute_global_hub_probs_with_sink(
-                        lyr.self_attn,
-                        q_in,
-                        work_cache.layers[c_idx].keys,
-                        pos_ids,
-                        pos_idx_dev,
-                    )
-
-            attn_conv = lyr.post_attention_convolution(
-                attn_out, cache=work_cache, conv_mask=causal_masks["linear_attention"], cache_offset=c_offset
+            global_attn_probs[v_step] = _compute_global_hub_probs_with_sink(
+                lyr.self_attn,
+                trace.q_in,
+                work_cache.layers[trace.cache_layer_idx].keys,
+                trace.position_ids,
+                pos_idx_dev,
             )
-            res = h_m = attn_conv.float()
-            if lyr.is_block_boundary:
-                b_next = torch.cat([b_states, block_res.unsqueeze(-2)], dim=-2)
-            else:
-                b_next = b_states
-                res = h_m = block_res.float() + h_m
 
-            h_m_mixed = lyr.mlp_input(b_next, h_m)[0]
-            if mlp_msg is not None:
-                h_m_mixed = lyr.mlp_message_gate(h_m_mixed, mlp_msg)
+        if v_step == VISIT_41_COMMITMENT_IDX:
+            v41_seq_hidden = resid_post[0].detach().float().cpu()
 
-            z_pre = lyr.post_attention_layernorm(h_m_mixed).to(dtype)
-            flat_z = z_pre.view(-1, d_hidden)
-            _, r_weights, r_indices = lyr.mlp.gate(flat_z)
-            mlp_raw = lyr.mlp.experts(flat_z, r_indices, r_weights).view(1, s_len, d_hidden)
-            post_mlp = lyr.post_mlp_convolution(
-                mlp_raw, cache=work_cache, conv_mask=causal_masks["linear_attention"], cache_offset=c_offset
-            )
-            post_mlp = _apply_sidecar_spans(sidecar_bank, v_step, post_mlp, z_pre, bank_spans)
-            h_out = (res + post_mlp).to(dtype)
+        if v_step in step_set:
+            assert trace.mlp_in is not None
+            assert trace.router_indices is not None and trace.router_weights is not None
+            z_cpu = trace.mlp_in[0].detach().cpu().index_select(0, pos_idx_cpu).to(torch.bfloat16)
+            h_cpu = resid_post[0].detach().cpu().index_select(0, pos_idx_cpu).to(torch.bfloat16)
+            step_mlp_in[v_step] = z_cpu
+            step_resid_post[v_step] = h_cpu
+            ri_cpu = trace.router_indices.view(s_len, -1).detach().cpu().index_select(0, pos_idx_cpu)
+            rw_cpu = trace.router_weights.view(s_len, -1).detach().float().cpu().index_select(0, pos_idx_cpu)
+            step_router_top[v_step] = (ri_cpu, rw_cpu, layer_idx)
 
-            if v_step == 41:
-                v41_seq_hidden = h_out[0].detach().float().cpu()
-
-            if v_step in step_set:
-                z_cpu = z_pre[0].detach().cpu().index_select(0, pos_idx_cpu).to(torch.bfloat16)
-                h_cpu = h_out[0].detach().cpu().index_select(0, pos_idx_cpu).to(torch.bfloat16)
-                step_mlp_in[v_step] = z_cpu
-                step_resid_post[v_step] = h_cpu
-                ri_cpu = r_indices.view(s_len, -1).detach().cpu().index_select(0, pos_idx_cpu)
-                rw_cpu = r_weights.view(s_len, -1).detach().float().cpu().index_select(0, pos_idx_cpu)
-                step_router_top[v_step] = (ri_cpu, rw_cpu, layer_idx)
-
-            return h_out, b_next
-
-        hidden = inputs_embeds
-        b_states = inputs_embeds.new_zeros(1, s_len, 0, d_hidden)
-        v_cur = 0
-        for l_i in range(loop_start):
-            hidden, b_states = _visit(v_cur, l_i, hidden, b_states)
-            v_cur += 1
-        pre_h, pre_b = hidden, b_states
-        n_pre_b = int(pre_b.shape[-2])
-        for l_i in range(loop_start, loop_end):
-            hidden, b_states = _visit(v_cur, l_i, hidden, b_states)
-            v_cur += 1
-        for _p in range(1, int(cfg.loop_num_passes)):
-            prev_b = b_states[..., n_pre_b + 1 :, :]
-            prev_h = hidden
-            hidden, b_states = pre_h, pre_b
-            for loop_li, l_i in enumerate(range(loop_start, loop_end)):
-                msgs = tm.message_input(prev_b, prev_h, loop_li)
-                hidden, b_states = _visit(v_cur, l_i, hidden, b_states, msgs)
-                v_cur += 1
-        for l_i in range(loop_end, n_layers):
-            hidden, b_states = _visit(v_cur, l_i, hidden, b_states)
-            v_cur += 1
-
-        final_h = tm.final_input(b_states, hidden)[0]
-        final_normed = tm.norm(final_h).to(dtype)
-        anchor_normed = final_normed[0].index_select(0, pos_idx_dev)
-        lm_head_mod = getattr(model, "lm_head", None) or getattr(getattr(model, "llm", None), "unembed", None)
-        softcap_fn = getattr(model, "logit_softcap", None)
-        raw_logits = lm_head_mod(anchor_normed).float()
-        if softcap_fn is not None:
-            anchor_logits = softcap_fn(raw_logits)
-        else:
-            cap = float(getattr(cfg, "final_logit_softcapping", 30.0))
-            anchor_logits = torch.tanh(raw_logits / cap) * cap
+    with torch.no_grad():
+        pass_out = run_48_visit_pass(
+            backbone,
+            input_ids,
+            cache=work_cache,
+            use_cache=True,
+            return_logits=False,
+            post_mlp_hook=_sidecar_hook if any_active_sidecar else None,
+            visit_observer=_visit_observer,
+            capture_router_in_observer=True,
+            topology=topology,
+        )
+        anchor_normed = pass_out.last_hidden_state[0].index_select(0, pos_idx_dev)
+        anchor_logits = backbone.project_logits(anchor_normed)
 
         unpadded_vocab = int(getattr(cfg, "unpadded_vocab_size", anchor_logits.shape[-1]))
         vocab_eff = min(unpadded_vocab, int(anchor_logits.shape[-1]))
@@ -1310,18 +1056,21 @@ def capture_sequence_48_visits_zero_hooks(
 
         exo_op_ids = sorted({int(tid) for tid in _ID_TO_EXO_OP if 0 <= int(tid) < vocab_eff})
         margins: list[float | None] = []
-        for a_i in range(len(pos_list)):
+        kind_iter: Sequence[str | None] = (
+            [None] * len(pos_list) if anchor_kinds is None else list(anchor_kinds)
+        )
+        for row_logits, raw_kind in zip(anchor_logits, kind_iter):
             is_handoff = (
-                anchor_kinds is None
-                or normalize_anchor_kind(anchor_kinds[a_i]) == "cot_end_handoff"
+                raw_kind is None
+                or normalize_anchor_kind(raw_kind) == AnchorKind.COT_END_HANDOFF.value
             )
             if not is_handoff:
                 margins.append(None)
             elif len(exo_op_ids) >= 2:
-                op_vals = torch.topk(anchor_logits[a_i, exo_op_ids], k=2).values
+                op_vals = torch.topk(row_logits[exo_op_ids], k=2).values
                 margins.append(float((op_vals[0] - op_vals[1]).item()))
             elif vocab_eff >= 2:
-                all_vals = torch.topk(anchor_logits[a_i], k=2).values
+                all_vals = torch.topk(row_logits, k=2).values
                 margins.append(float((all_vals[0] - all_vals[1]).item()))
             else:
                 margins.append(0.0)
@@ -1336,9 +1085,9 @@ def capture_sequence_48_visits_zero_hooks(
     ef_by_anchor: list[list[tuple[int, int, list[int], list[float]]]] = [[] for _ in range(k_anchors)]
     for s in ordered_steps:
         ri_mat, rw_mat, l_idx = step_router_top[s]
-        for a_i in range(k_anchors):
-            ids8, w8 = pad_or_trim_top8(ri_mat[a_i].tolist(), rw_mat[a_i].tolist())
-            ef_by_anchor[a_i].append((s, l_idx, ids8, w8))
+        for ef_list, ri_row, rw_row in zip(ef_by_anchor, ri_mat, rw_mat):
+            ids8, w8 = pad_or_trim_top8(ri_row.tolist(), rw_row.tolist())
+            ef_list.append((s, l_idx, ids8, w8))
 
     as_by_anchor: list[list[tuple[int, int, str, float]]] = [[] for _ in range(k_anchors)]
     for v_step, probs_hkt in sorted(global_attn_probs.items()):
@@ -1351,9 +1100,9 @@ def capture_sequence_48_visits_zero_hooks(
                     as_by_anchor[a_i].append((v_step, h_id, skind, mass))
 
     channels: list[str] = []
-    for a_i, p_tok in enumerate(pos_list):
+    for p_tok, top1_id in zip(pos_list, top1_ids):
         cur_tid = int(token_ids[p_tok])
-        nxt_tid = int(token_ids[p_tok + 1]) if p_tok + 1 < s_len else int(top1_ids[a_i])
+        nxt_tid = int(token_ids[p_tok + 1]) if p_tok + 1 < s_len else int(top1_id)
         ch = _ID_TO_CHANNEL_NAME.get(cur_tid) or _ID_TO_CHANNEL_NAME.get(nxt_tid) or "content_text"
         channels.append(ch)
 

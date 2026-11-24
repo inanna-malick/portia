@@ -14,14 +14,17 @@ from typing import Any
 import torch
 
 from ..deflation import (
+    DEFAULT_CARRIER_SPIKE_RMS_CLIP,
     DEFAULT_MAX_RUT_LAG,
     INKLING_CARRIER_OUTLIER_COORDS,
+    MAX_INKLING_CARRIER_OUTLIER_COORD,
     _compute_sigma_inv_sqrt,
     _orthonormalize_rows_mgs,
     load_deflation_safetensors_cached,
 )
 
 VISIT_41_IDX: int = 41
+DEFAULT_DEFLATOR_STEM_TOKENS: int = 32
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,6 +39,7 @@ class DeflationTurnSummary:
     steps_applied: int
     commitment_steps: int
     turn_steps: int
+    rut_events: int = 0
 
 
 def _validate_gamma(gamma: float) -> None:
@@ -85,7 +89,6 @@ def append_cgs2_orthonormal_column(
         return q64.contiguous()
 
     if cur_rank > 0:
-        # Two-pass Classical Gram-Schmidt in fp64 on device for full numerical orthogonality:
         v = v - q64 @ (q64.T @ v)
         v = v - q64 @ (q64.T @ v)
         if outlier_keep_mask is not None:
@@ -100,7 +103,7 @@ def append_cgs2_orthonormal_column(
         return torch.cat([q64, unit_col], dim=1).contiguous()
 
     unit_col = torch.where(
-        res_norm > eps,
+        torch.isfinite(res_norm) & (res_norm > eps),
         v / res_norm.clamp_min(1e-12),
         torch.zeros_like(v),
     ).unsqueeze(1)
@@ -127,7 +130,6 @@ def save_deflation_basis_safetensors(
     out_path = Path(path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
-    # `load_deflation_safetensors_cached` and `trace_deck.rs` store `"basis"` as `[r, D]` rows.
     basis_rows = q_mat.detach().T.to(device="cpu", dtype=basis_dtype).contiguous()
     tensors: dict[str, torch.Tensor] = {"basis": basis_rows}
 
@@ -156,8 +158,9 @@ def save_deflation_basis_safetensors(
 class GpuVisit41DeflationStepper:
     """Zero-sync GPU-resident `Visit-41` (`17@2`) deflation stepper and `0..stem_tokens` commitment harvester.
 
-    All per-token whitening, subspace deflation, commitment-window accumulation, and lag-`1..max_rut_lag`
-    cosine tracking execute strictly in device tensors with `0` `.cpu()`, `0` `.item()`, and `0` `.nonzero()` calls.
+    All per-token whitening, subspace deflation, dynamic period-`1..max_rut_lag` rut breaking,
+    commitment-window accumulation, and lag-`1..max_rut_lag` cosine tracking execute strictly in
+    device tensors with `0` `.cpu()`, `0` `.item()`, and `0` `.nonzero()` calls.
     """
 
     def __init__(
@@ -166,9 +169,12 @@ class GpuVisit41DeflationStepper:
         q_k: torch.Tensor,
         gamma: float = 1.0,
         target_visit: int = VISIT_41_IDX,
-        max_tokens: int = 12,
+        max_tokens: int = DEFAULT_DEFLATOR_STEM_TOKENS,
         *,
         stem_tokens: int | None = None,
+        rut_cosine_threshold: float | None = None,
+        auto_deflate_on_rut: bool = False,
+        carrier_spike_rms_clip: float | None = DEFAULT_CARRIER_SPIKE_RMS_CLIP,
         outlier_coords: Sequence[int] | None = None,
         sigma_inv: torch.Tensor | None = None,
         sigma_inv_sqrt: torch.Tensor | None = None,
@@ -186,18 +192,30 @@ class GpuVisit41DeflationStepper:
             raise ValueError(
                 f"mu_bg [D] {tuple(mu_bg.shape)} and q_k [D, r] {tuple(q_k.shape)} must share D >= 1"
             )
+        if rut_cosine_threshold is not None and (
+            not math.isfinite(float(rut_cosine_threshold)) or not -1.0 <= float(rut_cosine_threshold) <= 1.0
+        ):
+            raise ValueError(f"rut_cosine_threshold must lie in [-1, 1], got {rut_cosine_threshold!r}")
 
         dev = torch.device(device) if device is not None else mu_bg.device
         self.device: torch.device = dev
         self.d_model: int = d_model
         self.gamma: float = float(gamma)
         self.target_visit: int = index(target_visit)
-        eff_stem = index(max_tokens) if stem_tokens is None else index(stem_tokens)
-        self.stem_tokens: int = max(0, eff_stem)
-        self.max_tokens: int = max(0, index(max_tokens) if stem_tokens is None else eff_stem)
+        eff_max = max(0, index(max_tokens))
+        eff_stem = eff_max if stem_tokens is None else max(0, index(stem_tokens))
+        self.stem_tokens: int = eff_stem
+        self.max_tokens: int = eff_max
         self.max_rut_lag: int = max(1, index(max_rut_lag))
+        self.rut_cosine_threshold: float | None = (
+            None if rut_cosine_threshold is None else float(rut_cosine_threshold)
+        )
+        self.auto_deflate_on_rut: bool = bool(auto_deflate_on_rut)
+        self.carrier_spike_rms_clip: float | None = (
+            None if carrier_spike_rms_clip is None else float(carrier_spike_rms_clip)
+        )
         self.spec_sha16: str | None = str(spec_sha16).strip() if spec_sha16 else None
-        self._armed: bool = bool(armed)
+        self._explicit_armed: bool = bool(armed)
 
         self.mu_bg: torch.Tensor = mu_bg.detach().to(device=dev, dtype=torch.float64)
 
@@ -227,7 +245,7 @@ class GpuVisit41DeflationStepper:
         )
         if self._explicit_outlier_coords is not None:
             self.outlier_coords: tuple[int, ...] = self._explicit_outlier_coords
-        elif self.sigma_inv_is_identity:
+        elif self.sigma_inv_is_identity and MAX_INKLING_CARRIER_OUTLIER_COORD < d_model:
             self.outlier_coords = tuple(c for c in INKLING_CARRIER_OUTLIER_COORDS if 0 <= c < d_model)
         else:
             self.outlier_coords = ()
@@ -250,17 +268,17 @@ class GpuVisit41DeflationStepper:
                 ).contiguous()
             else:
                 self.q_eff = q_dev.contiguous()
-        elif int(q_dev.shape[1]) == 1:
-            col = q_dev * self.outlier_keep_mask.unsqueeze(1)
-            col_norm = torch.linalg.vector_norm(col)
-            self.q_eff = torch.where(
-                col_norm > 1e-12,
-                col / col_norm.clamp_min(1e-12),
-                torch.zeros_like(col),
-            ).contiguous()
         else:
-            q_masked_cpu = (q_dev * self.outlier_keep_mask.unsqueeze(1)).to(device="cpu")
-            self.q_eff = _orthonormalize_rows_mgs(q_masked_cpu.T).to(device=dev, dtype=torch.float64).contiguous()
+            q_orth = torch.empty((d_model, 0), dtype=torch.float64, device=dev)
+            for col_i in range(int(q_dev.shape[1])):
+                q_orth = append_cgs2_orthonormal_column(
+                    q_orth,
+                    q_dev[:, col_i],
+                    eps=1e-10,
+                    outlier_keep_mask=self.outlier_keep_mask,
+                    check_residual_on_host=False,
+                )
+            self.q_eff = q_orth
 
         if isinstance(prior_turn_history, torch.Tensor):
             if prior_turn_history.numel() == 0:
@@ -275,6 +293,15 @@ class GpuVisit41DeflationStepper:
         else:
             self.prior_turn_mat = torch.empty((0, d_model), dtype=torch.float64, device=dev)
 
+        self._max_dyn_rut_cols: int = min(64, max(8, 2 * max(1, self.max_tokens)))
+        self._dyn_rut_q_buf: torch.Tensor = torch.zeros(
+            (d_model, self._max_dyn_rut_cols), dtype=torch.float64, device=dev
+        )
+        self._dyn_rut_cols: int = 0
+        self._rut_armed_buf: torch.Tensor = torch.zeros((), dtype=torch.bool, device=dev)
+        self._rut_events_buf: torch.Tensor = torch.zeros((), dtype=torch.long, device=dev)
+        self._steps_applied_buf: torch.Tensor = torch.zeros((), dtype=torch.long, device=dev)
+
         self.intra_ring: torch.Tensor = torch.zeros((self.max_rut_lag, d_model), dtype=torch.float64, device=dev)
         self.commitment_v_sum: torch.Tensor = torch.zeros((d_model,), dtype=torch.float64, device=dev)
         self.turn_v_sum: torch.Tensor = torch.zeros((d_model,), dtype=torch.float64, device=dev)
@@ -282,7 +309,8 @@ class GpuVisit41DeflationStepper:
         self.max_prior_turn_lag_cos_buf: torch.Tensor = torch.full((), -2.0, dtype=torch.float64, device=dev)
         self.max_intra_lag_cos_buf: torch.Tensor = torch.full((), -2.0, dtype=torch.float64, device=dev)
 
-        self._steps_applied: int = 0
+        self._steps_applied_fast: int = 0
+        self._used_gpu_dynamic_gate: bool = False
         self._active_thinking_steps: int = 0
         self._commitment_steps: int = 0
         self._turn_steps: int = 0
@@ -299,7 +327,7 @@ class GpuVisit41DeflationStepper:
         *,
         d_model: int,
         device: torch.device | str = "cpu",
-        max_tokens: int = 64,
+        max_tokens: int = DEFAULT_DEFLATOR_STEM_TOKENS,
         stem_tokens: int | None = None,
         prior_turn_history: Sequence[torch.Tensor] | torch.Tensor = (),
     ) -> GpuVisit41DeflationStepper | None:
@@ -309,6 +337,8 @@ class GpuVisit41DeflationStepper:
         dev = torch.device(device)
         gamma = float(raw_spec.get("gamma", 1.0))
         raw_vecs = raw_spec.get("prior_whitened_vectors") or []
+        rut_thresh_raw = raw_spec.get("rut_cosine_threshold", 0.98)
+        rut_thresh = float(rut_thresh_raw) if rut_thresh_raw is not None else None
         max_rut_lag = max(1, int(raw_spec.get("max_rut_lag", DEFAULT_MAX_RUT_LAG) or DEFAULT_MAX_RUT_LAG))
         spec_sha16_raw = raw_spec.get("spec_sha16")
         spec_sha16 = (
@@ -357,6 +387,8 @@ class GpuVisit41DeflationStepper:
             gamma=gamma,
             max_tokens=max_tokens,
             stem_tokens=stem_tokens,
+            rut_cosine_threshold=rut_thresh,
+            auto_deflate_on_rut=(rut_thresh is not None),
             sigma_inv_sqrt=sigma_inv_sqrt_cpu.to(device=dev) if sigma_inv_sqrt_cpu is not None else None,
             sigma_inv_is_identity=sigma_inv_is_identity,
             max_rut_lag=max_rut_lag,
@@ -369,11 +401,13 @@ class GpuVisit41DeflationStepper:
 
     @property
     def is_armed(self) -> bool:
-        return self._armed
+        return self._explicit_armed
 
     @property
     def steps_applied(self) -> int:
-        return self._steps_applied
+        if self._used_gpu_dynamic_gate:
+            return int(self._steps_applied_buf.detach().cpu().item())
+        return self._steps_applied_fast
 
     @property
     def commitment_steps(self) -> int:
@@ -383,11 +417,18 @@ class GpuVisit41DeflationStepper:
     def turn_steps(self) -> int:
         return self._turn_steps
 
-    def arm(self) -> None:
-        self._armed = True
+    def arm(self, *, reset_window_budget: bool = False) -> None:
+        self._explicit_armed = True
+        if reset_window_budget:
+            self._active_thinking_steps = 0
 
     def disarm(self) -> None:
-        self._armed = False
+        self._explicit_armed = False
+        self._rut_armed_buf.fill_(False)
+
+    def disarm_explicit(self) -> None:
+        """Clear explicit arming while preserving any GPU-detected cross-turn `_rut_armed_buf` state."""
+        self._explicit_armed = False
 
     def reset(self, *, q_eff: torch.Tensor | None = None) -> None:
         """Reset per-turn GPU accumulators in-place with `0` allocations and `0` host syncs."""
@@ -406,6 +447,12 @@ class GpuVisit41DeflationStepper:
             else:
                 self.q_eff = q_dev.contiguous()
 
+        self._dyn_rut_q_buf.zero_()
+        self._dyn_rut_cols = 0
+        self._rut_armed_buf.fill_(False)
+        self._rut_events_buf.zero_()
+        self._steps_applied_buf.zero_()
+
         self.intra_ring.zero_()
         self.commitment_v_sum.zero_()
         self.turn_v_sum.zero_()
@@ -413,7 +460,8 @@ class GpuVisit41DeflationStepper:
         self.max_prior_turn_lag_cos_buf.fill_(-2.0)
         self.max_intra_lag_cos_buf.fill_(-2.0)
 
-        self._steps_applied = 0
+        self._steps_applied_fast = 0
+        self._used_gpu_dynamic_gate = False
         self._active_thinking_steps = 0
         self._commitment_steps = 0
         self._turn_steps = 0
@@ -424,7 +472,7 @@ class GpuVisit41DeflationStepper:
         self._has_intra_lag_cos = False
 
     def _whiten_unit_gpu(self, row_1d: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Whiten and unit-normalize `row_1d` (`[D]`) on GPU without `.item()` (`(w_unit, valid_bool_0d)`)."""
+        """Whiten, `6.0 * bulk_rms`-clip, and unit-normalize `row_1d` (`[D]`) on GPU with `0` host syncs."""
         centered = row_1d.to(dtype=torch.float64) - self.mu_bg
         if self.sigma_inv_is_identity or self.sigma_inv_sqrt is None:
             w = centered * self.outlier_keep_mask
@@ -437,17 +485,53 @@ class GpuVisit41DeflationStepper:
             if self._explicit_outlier_coords is not None:
                 w = w * self.outlier_keep_mask
 
+        if (
+            self.carrier_spike_rms_clip is not None
+            and self.carrier_spike_rms_clip > 0.0
+            and self.d_model >= 16
+        ):
+            sq_sorted, _ = torch.sort(w * w)
+            trimmed_count = max(1, self.d_model - max(1, self.d_model // 32))
+            bulk_rms = torch.sqrt(sq_sorted[:trimmed_count].mean().clamp_min(0.0))
+            cap = self.carrier_spike_rms_clip * bulk_rms
+            w = torch.where(bulk_rms > 1e-12, torch.minimum(torch.maximum(w, -cap), cap), w)
+
         norm = torch.linalg.vector_norm(w)
         valid = torch.isfinite(norm) & (norm > 1e-12)
         w_unit = torch.where(valid, w / norm.clamp_min(1e-12), torch.zeros_like(w))
         return w_unit, valid
 
-    def _deflate_subtensor_gpu(self, h_sub: torch.Tensor) -> torch.Tensor:
-        """Apply exact symmetric projection `h' = h - gamma * (((h - mu_bg) * mask) @ q_eff) @ q_eff.T` on GPU."""
+    def _deflate_subtensor_with_basis_gpu(self, h_sub: torch.Tensor, basis_q: torch.Tensor) -> torch.Tensor:
+        """Apply exact symmetric projection `h' = h - gamma * (((h - mu_bg) * mask) @ basis_q) @ basis_q.T` on GPU."""
         x = h_sub.to(dtype=torch.float64)
         centered_masked = (x - self.mu_bg) * self.outlier_keep_mask
-        projected = (centered_masked @ self.q_eff) @ self.q_eff.T
+        projected = (centered_masked @ basis_q) @ basis_q.T
         return (x - self.gamma * projected).to(dtype=h_sub.dtype)
+
+    def _deflate_subtensor_gpu(self, h_sub: torch.Tensor) -> torch.Tensor:
+        return self._deflate_subtensor_with_basis_gpu(h_sub, self.q_eff)
+
+    def _append_dyn_rut_col_sync_free(self, cand_vec: torch.Tensor) -> None:
+        if self._dyn_rut_cols >= self._max_dyn_rut_cols:
+            return
+        v = cand_vec * self.outlier_keep_mask
+        if int(self.q_eff.shape[1]) > 0:
+            v = v - self.q_eff @ (self.q_eff.T @ v)
+            v = v - self.q_eff @ (self.q_eff.T @ v)
+        if self._dyn_rut_cols > 0:
+            q_d = self._dyn_rut_q_buf[:, : self._dyn_rut_cols]
+            v = v - q_d @ (q_d.T @ v)
+            v = v - q_d @ (q_d.T @ v)
+        if self.outlier_coords:
+            v = v * self.outlier_keep_mask
+        res_norm = torch.linalg.vector_norm(v)
+        unit_col = torch.where(
+            torch.isfinite(res_norm) & (res_norm > 1e-10),
+            v / res_norm.clamp_min(1e-12),
+            torch.zeros_like(v),
+        )
+        self._dyn_rut_q_buf[:, self._dyn_rut_cols].copy_(unit_col)
+        self._dyn_rut_cols += 1
 
     def _record_whitened_step_gpu(
         self,
@@ -488,6 +572,103 @@ class GpuVisit41DeflationStepper:
             self._ring_write_idx = (self._ring_write_idx + 1) % self.max_rut_lag
             self._intra_count += 1
 
+    def _step_single_row_with_rut_detector_gpu(
+        self,
+        row_in: torch.Tensor,
+        *,
+        in_deflate_window: bool,
+        in_commitment_window: bool,
+        track_intra_step: bool,
+    ) -> torch.Tensor:
+        """Zero-sync GPU rut detection + conditional dynamic projection for one token (`[D]`)."""
+        assert self.rut_cosine_threshold is not None
+        thresh = self.rut_cosine_threshold
+        w_pre, valid_pre = self._whiten_unit_gpu(row_in)
+        step_hit = torch.zeros((), dtype=torch.bool, device=self.device)
+
+        p_len = int(self.prior_turn_mat.shape[0])
+        if p_len > 0:
+            dots_prior = (self.prior_turn_mat @ w_pre).clamp(-1.0, 1.0)
+            max_prior = dots_prior.amax()
+            cand_prior = torch.where(valid_pre, max_prior, self.max_prior_turn_lag_cos_buf)
+            self.max_prior_turn_lag_cos_buf = torch.maximum(self.max_prior_turn_lag_cos_buf, cand_prior)
+            self.max_lag_cos_buf = torch.maximum(self.max_lag_cos_buf, cand_prior)
+            self._has_prior_lag_cos = True
+            self._has_any_lag_cos = True
+
+            prior_hit = valid_pre & (max_prior >= thresh)
+            step_hit = step_hit | prior_hit
+            if self.auto_deflate_on_rut and in_deflate_window:
+                best_rev_idx = torch.argmax(dots_prior.flip(0))
+                orig_idx = (p_len - 1) - best_rev_idx
+                chosen_prior = self.prior_turn_mat.index_select(0, orig_idx.view(1)).squeeze(0)
+                cand_col = torch.where(prior_hit, chosen_prior, torch.zeros_like(w_pre))
+                self._append_dyn_rut_col_sync_free(cand_col)
+                self._rut_armed_buf = self._rut_armed_buf | prior_hit
+                self._used_gpu_dynamic_gate = True
+
+        if track_intra_step and self._intra_count > 0:
+            valid_hist = min(self._intra_count, self.max_rut_lag)
+            ring_slice = self.intra_ring[:valid_hist]
+            dots_intra = (ring_slice @ w_pre).clamp(-1.0, 1.0)
+            max_intra = dots_intra.amax()
+            cand_intra = torch.where(valid_pre, max_intra, self.max_intra_lag_cos_buf)
+            self.max_intra_lag_cos_buf = torch.maximum(self.max_intra_lag_cos_buf, cand_intra)
+            self.max_lag_cos_buf = torch.maximum(self.max_lag_cos_buf, cand_intra)
+            self._has_intra_lag_cos = True
+            self._has_any_lag_cos = True
+
+            intra_hit = valid_pre & (max_intra >= thresh)
+            step_hit = step_hit | intra_hit
+            if self.auto_deflate_on_rut and in_deflate_window:
+                best_intra_idx = torch.argmax(dots_intra)
+                chosen_intra = ring_slice.index_select(0, best_intra_idx.view(1)).squeeze(0)
+                cand_intra_col = torch.where(intra_hit, chosen_intra, torch.zeros_like(w_pre))
+                self._append_dyn_rut_col_sync_free(cand_intra_col)
+                self._used_gpu_dynamic_gate = True
+
+        self._rut_events_buf = self._rut_events_buf + step_hit.to(torch.long)
+
+        if track_intra_step:
+            self.intra_ring[self._ring_write_idx].copy_(w_pre)
+            self._ring_write_idx = (self._ring_write_idx + 1) % self.max_rut_lag
+            self._intra_count += 1
+
+        row_out = row_in
+        w_post = w_pre
+        if in_deflate_window and self.gamma > 0.0:
+            r_static = int(self.q_eff.shape[1])
+            if r_static > 0 and self._dyn_rut_cols > 0:
+                q_total: torch.Tensor | None = torch.cat(
+                    [self.q_eff, self._dyn_rut_q_buf[:, : self._dyn_rut_cols]], dim=1
+                )
+            elif r_static > 0:
+                q_total = self.q_eff
+            elif self._dyn_rut_cols > 0:
+                q_total = self._dyn_rut_q_buf[:, : self._dyn_rut_cols]
+            else:
+                q_total = None
+
+            if q_total is not None:
+                self._used_gpu_dynamic_gate = True
+                deflated_row = self._deflate_subtensor_with_basis_gpu(row_in, q_total)
+                has_basis = q_total.abs().amax() > 1e-12
+                if self._explicit_armed:
+                    do_apply = has_basis
+                else:
+                    do_apply = self._rut_armed_buf & has_basis
+                row_out = torch.where(do_apply, deflated_row, row_in)
+                self._steps_applied_buf = self._steps_applied_buf + do_apply.to(torch.long)
+                w_defl, _ = self._whiten_unit_gpu(row_out)
+                w_post = torch.where(do_apply, w_defl, w_pre)
+
+        if in_commitment_window:
+            self.commitment_v_sum = self.commitment_v_sum + w_post
+            self._commitment_steps += 1
+        self.turn_v_sum = self.turn_v_sum + w_post
+        self._turn_steps += 1
+        return row_out
+
     def observe_passive_turn_vector(
         self,
         h: torch.Tensor,
@@ -520,8 +701,40 @@ class GpuVisit41DeflationStepper:
             return h
 
         seq_len = 1 if h.ndim == 1 else int(h.shape[-2])
+
+        if self.rut_cosine_threshold is not None:
+            if seq_len == 1:
+                in_deflate = self._active_thinking_steps < self.max_tokens
+                in_stem = self._active_thinking_steps < self.stem_tokens
+                row_in = h.reshape(-1, self.d_model)[-1]
+                row_out = self._step_single_row_with_rut_detector_gpu(
+                    row_in,
+                    in_deflate_window=in_deflate,
+                    in_commitment_window=in_stem,
+                    track_intra_step=track_intra_step,
+                )
+                self._active_thinking_steps += 1
+                if row_out is row_in:
+                    return h
+                return row_out.reshape_as(h)
+
+            h_work = h.clone()
+            rows_view = h_work.reshape(-1, seq_len, self.d_model)
+            for s_i in range(seq_len):
+                in_deflate = self._active_thinking_steps < self.max_tokens
+                in_stem = self._active_thinking_steps < self.stem_tokens
+                upd = self._step_single_row_with_rut_detector_gpu(
+                    rows_view[-1, s_i],
+                    in_deflate_window=in_deflate,
+                    in_commitment_window=in_stem,
+                    track_intra_step=track_intra_step,
+                )
+                rows_view[-1, s_i] = upd
+                self._active_thinking_steps += 1
+            return h_work
+
         rem_deflate = max(0, self.max_tokens - self._active_thinking_steps)
-        take_deflate = min(seq_len, rem_deflate) if self._armed else 0
+        take_deflate = min(seq_len, rem_deflate) if self._explicit_armed else 0
 
         if take_deflate > 0 and self.gamma > 0.0 and int(self.q_eff.shape[1]) > 0:
             if take_deflate == seq_len:
@@ -529,7 +742,8 @@ class GpuVisit41DeflationStepper:
             else:
                 h_out = h.clone()
                 h_out[..., :take_deflate, :] = self._deflate_subtensor_gpu(h[..., :take_deflate, :])
-            self._steps_applied += take_deflate
+            self._steps_applied_fast += take_deflate
+            self._steps_applied_buf.add_(take_deflate)
         else:
             h_out = h
 
@@ -573,14 +787,20 @@ class GpuVisit41DeflationStepper:
 
     def read_turn_summary_cpu(self) -> DeflationTurnSummary:
         """Perform one end-of-turn `.cpu()` transfer summarizing `v41_whitened_max_lag4_cos` and turn vectors."""
-        cos_stack = torch.stack(
+        scalar_stack = torch.stack(
             [
                 self.max_lag_cos_buf,
                 self.max_prior_turn_lag_cos_buf,
                 self.max_intra_lag_cos_buf,
+                self._steps_applied_buf.to(torch.float64),
+                self._rut_events_buf.to(torch.float64),
             ]
         ).detach().cpu()
-        raw_any, raw_prior, raw_intra = (float(cos_stack[0].item()), float(cos_stack[1].item()), float(cos_stack[2].item()))
+        raw_any = float(scalar_stack[0].item())
+        raw_prior = float(scalar_stack[1].item())
+        raw_intra = float(scalar_stack[2].item())
+        applied_cnt = int(round(float(scalar_stack[3].item())))
+        rut_cnt = int(round(float(scalar_stack[4].item())))
 
         v41_max_cos = raw_any if (self._has_any_lag_cos and raw_any > -1.5) else None
         prior_max_cos = raw_prior if (self._has_prior_lag_cos and raw_prior > -1.5) else None
@@ -606,13 +826,15 @@ class GpuVisit41DeflationStepper:
             intra_turn_max_lag4_cos=intra_max_cos,
             commitment_vector_cpu=commit_cpu,
             turn_vector_cpu=turn_cpu,
-            steps_applied=self._steps_applied,
+            steps_applied=applied_cnt if self._used_gpu_dynamic_gate else self._steps_applied_fast,
             commitment_steps=self._commitment_steps,
             turn_steps=self._turn_steps,
+            rut_events=rut_cnt,
         )
 
 
 __all__ = [
+    "DEFAULT_DEFLATOR_STEM_TOKENS",
     "DeflationTurnSummary",
     "GpuVisit41DeflationStepper",
     "VISIT_41_IDX",

@@ -11,7 +11,12 @@ import torch
 import torch.nn as nn
 
 from .banks import (
+    BASE_BANK,
+    INKLING_2_MINI_HIDDEN_SIZE,
+    ORIENT_TRUNK_BANK,
+    AnchorKind,
     RecurrentLoopTopology,
+    SpliceRegime,
     visit_to_cache_idx,
 )
 
@@ -20,11 +25,16 @@ _CUDA_SM_MAJOR_CACHE: dict[int, int] = {}
 
 
 def _cuda_sm_major(device: torch.device) -> int:
+    if device.type != "cuda":
+        return 0
     idx = 0 if device.index is None else int(device.index)
     cached = _CUDA_SM_MAJOR_CACHE.get(idx)
     if cached is None:
-        major, _ = torch.cuda.get_device_capability(idx)
-        cached = int(major)
+        try:
+            major, _ = torch.cuda.get_device_capability(idx)
+            cached = int(major)
+        except Exception:
+            cached = 0
         _CUDA_SM_MAJOR_CACHE[idx] = cached
     return cached
 
@@ -61,7 +71,7 @@ def unwrap_inkling_text_backbone(model: Any) -> UnwrappedInklingBackbone:
     if isinstance(model, UnwrappedInklingBackbone):
         return model
 
-    lm_head = getattr(model, "lm_head", None)
+    lm_head = getattr(model, "lm_head", None) or getattr(getattr(model, "llm", None), "unembed", None)
     logit_softcap = getattr(model, "logit_softcap", None)
 
     direct_lm = getattr(model, "language_model", None)
@@ -71,8 +81,14 @@ def unwrap_inkling_text_backbone(model: Any) -> UnwrappedInklingBackbone:
         inner = getattr(model, "model", None)
         if inner is not None and getattr(inner, "language_model", None) is not None and hasattr(inner.language_model, "layers"):
             text_model = inner.language_model
+        elif inner is not None and getattr(inner, "llm", None) is not None and hasattr(inner.llm, "layers"):
+            text_model = inner.llm
+            if lm_head is None:
+                lm_head = getattr(inner.llm, "unembed", None)
         elif inner is not None and hasattr(inner, "layers"):
             text_model = inner
+        elif getattr(model, "llm", None) is not None and hasattr(model.llm, "layers"):
+            text_model = model.llm
         elif hasattr(model, "layers"):
             text_model = model
         else:
@@ -110,13 +126,15 @@ def inkling_experts_bmm_forward(
     if n_tokens == 0 or top_k == 0:
         return torch.zeros_like(hidden_states)
 
-    num_experts = int(experts_mod.num_experts)
+    gate_up_proj = experts_mod.gate_up_proj
+    down_proj = experts_mod.down_proj
+    num_experts = int(getattr(experts_mod, "num_experts", gate_up_proj.shape[0]))
     flat_idx = top_k_index.reshape(-1).long()
     valid = (flat_idx >= 0) & (flat_idx < num_experts)
     safe_idx = flat_idx.clamp(0, num_experts - 1)
 
-    gate_up_w = experts_mod.gate_up_proj.index_select(0, safe_idx)  # [N * K, 2 * I, D]
-    down_w = experts_mod.down_proj.index_select(0, safe_idx)        # [N * K, D, I]
+    gate_up_w = gate_up_proj.index_select(0, safe_idx)  # [N * K, 2 * I, D]
+    down_w = down_proj.index_select(0, safe_idx)        # [N * K, D, I]
 
     x_rep = (
         x_2d.to(dtype=gate_up_w.dtype)
@@ -148,7 +166,9 @@ def inkling_experts_grouped_mm_forward(
     if n_tokens == 0 or top_k == 0:
         return torch.zeros_like(hidden_states)
 
-    num_experts = int(experts_mod.num_experts)
+    gate_up_proj = experts_mod.gate_up_proj
+    down_proj = experts_mod.down_proj
+    num_experts = int(getattr(experts_mod, "num_experts", gate_up_proj.shape[0]))
     total_assign = n_tokens * top_k
     flat_idx = top_k_index.reshape(-1).long()
     valid = (flat_idx >= 0) & (flat_idx < num_experts)
@@ -160,11 +180,8 @@ def inkling_experts_grouped_mm_forward(
     if num_experts == 1:
         offs = torch.full((1,), total_assign, dtype=torch.int32, device=x_2d.device)
     else:
-        counts = torch.histc(safe_idx.float(), bins=num_experts, min=0.0, max=float(num_experts - 1))
+        counts = torch.histc(safe_idx.float(), bins=num_experts, min=0.0, max=float(num_experts - 1)).round()
         offs = counts.to(dtype=torch.int32).cumsum(0, dtype=torch.int32)
-
-    gate_up_proj = experts_mod.gate_up_proj
-    down_proj = experts_mod.down_proj
 
     x_sorted = x_2d.to(dtype=gate_up_proj.dtype).index_select(0, sorted_tok_ids)
     gate_up_sorted = torch._grouped_mm(x_sorted, gate_up_proj.transpose(-2, -1), offs=offs)
@@ -199,11 +216,14 @@ class ExpertsSyncFreePatchHandle:
     def unpatch(self) -> None:
         if not self._active:
             return
-        for experts_mod, had_instance_attr, prev_forward in self._patched_entries:
+        while self._patched_entries:
+            experts_mod, had_instance_attr, prev_forward = self._patched_entries.pop()
             if had_instance_attr:
                 experts_mod.__dict__["forward"] = prev_forward
             else:
                 experts_mod.__dict__.pop("forward", None)
+            if hasattr(experts_mod, "_portia_sync_free_patched"):
+                delattr(experts_mod, "_portia_sync_free_patched")
         self._active = False
 
     def __enter__(self) -> ExpertsSyncFreePatchHandle:
@@ -249,7 +269,7 @@ def patch_inkling_experts_sync_free(
                 return inkling_experts_grouped_mm_forward(self_exp, hidden_states, top_k_index, top_k_weights)
 
             n_tokens = int(hidden_states.numel() // max(1, int(hidden_states.shape[-1])))
-            if n_tokens <= bmm_cap:
+            if n_tokens <= bmm_cap or not hasattr(torch, "_grouped_mm"):
                 return inkling_experts_bmm_forward(self_exp, hidden_states, top_k_index, top_k_weights)
 
             dev = hidden_states.device
@@ -258,18 +278,31 @@ def patch_inkling_experts_sync_free(
                 if w_dtype in (torch.bfloat16, torch.float16) and _cuda_sm_major(dev) >= 8:
                     return inkling_experts_grouped_mm_forward(self_exp, hidden_states, top_k_index, top_k_weights)
                 return inkling_experts_bmm_forward(self_exp, hidden_states, top_k_index, top_k_weights)
-            return inkling_experts_grouped_mm_forward(self_exp, hidden_states, top_k_index, top_k_weights)
+            if w_dtype in (torch.bfloat16, torch.float32):
+                return inkling_experts_grouped_mm_forward(self_exp, hidden_states, top_k_index, top_k_weights)
+            return inkling_experts_bmm_forward(self_exp, hidden_states, top_k_index, top_k_weights)
 
         return MethodType(_patched_forward, exp_mod)
 
-    for layer in getattr(text_model, "layers", ()):
+    for layer in getattr(text_model, "layers", ()) or ():
         mlp = getattr(layer, "mlp", None)
         experts = getattr(mlp, "experts", None)
-        if experts is None:
+        if experts is None or getattr(experts, "_portia_sync_free_patched", False):
+            continue
+        gu = getattr(experts, "gate_up_proj", None)
+        dn = getattr(experts, "down_proj", None)
+        if not (
+            isinstance(gu, torch.Tensor)
+            and gu.ndim == 3
+            and isinstance(dn, torch.Tensor)
+            and dn.ndim == 3
+            and hasattr(experts, "_apply_gate")
+        ):
             continue
         had_attr = "forward" in experts.__dict__
         prev_fwd = experts.__dict__.get("forward")
         experts.__dict__["forward"] = _make_bound_forward(experts)
+        experts._portia_sync_free_patched = True  # type: ignore[attr-defined]
         patched_entries.append((experts, had_attr, prev_fwd))
 
     return ExpertsSyncFreePatchHandle(patched_entries, mode=mode, bmm_max_tokens=bmm_cap)
@@ -363,6 +396,7 @@ class LayerVisitResult:
     v_in: torch.Tensor | None = None
     router_indices: torch.Tensor | None = None
     router_weights: torch.Tensor | None = None
+    msg_gate_norms: torch.Tensor | None = None
     aux: Any = None
 
 
@@ -388,6 +422,7 @@ class VisitStepTrace:
     v_in: torch.Tensor | None = None
     router_indices: torch.Tensor | None = None
     router_weights: torch.Tensor | None = None
+    msg_gate_norms: torch.Tensor | None = None
     aux: Any = None
 
 
@@ -409,6 +444,7 @@ def execute_visit_subblocks(
     post_mlp_conv_fn: Callable[[VisitCallContext, torch.Tensor], torch.Tensor] | None = None,
     post_mlp_hook: Callable[[int, int, torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
     capture_router: bool = False,
+    capture_message_gate_norms: bool = False,
 ) -> LayerVisitResult:
     """Execute one `Inkling2Loop` visit using canonical `BlockAttnRes` + `MessageGate` + `MoE` sub-steps.
 
@@ -423,26 +459,57 @@ def execute_visit_subblocks(
     dtype = h_in.dtype
     block_residual = h_in
     mlp_message: torch.Tensor | None = None
+    msg_norms: torch.Tensor | None = None
+    s_len = int(h_in.shape[1])
 
     if lyr.attention_type == "sliding_attention":
         h_attn = lyr.attention_input(b_states, h_in)[0] if lyr.attention_input is not None else h_in
         if messages is None:
             q_in = k_in = v_in = lyr.input_layernorm(h_attn).to(dtype)
+            if capture_message_gate_norms:
+                msg_norms = torch.zeros((s_len, 4), dtype=torch.float32, device=h_in.device)
         else:
             qm, km, vm, mlp_message = messages.unbind(-2)
-            q_in = lyr.input_layernorm(lyr.q_message_gate(h_attn, qm)).to(dtype)
-            k_in = lyr.input_layernorm(lyr.k_message_gate(h_attn, km)).to(dtype)
-            v_in = lyr.input_layernorm(lyr.v_message_gate(h_attn, vm)).to(dtype)
+            qg = lyr.q_message_gate(h_attn, qm)
+            kg = lyr.k_message_gate(h_attn, km)
+            vg = lyr.v_message_gate(h_attn, vm)
+            if capture_message_gate_norms:
+                msg_norms = torch.stack(
+                    [
+                        (qg.detach().float() - h_attn.detach().float()).norm(dim=-1)[0],
+                        (kg.detach().float() - h_attn.detach().float()).norm(dim=-1)[0],
+                        (vg.detach().float() - h_attn.detach().float()).norm(dim=-1)[0],
+                        torch.zeros((s_len,), dtype=torch.float32, device=h_in.device),
+                    ],
+                    dim=-1,
+                )
+            q_in = lyr.input_layernorm(qg).to(dtype)
+            k_in = lyr.input_layernorm(kg).to(dtype)
+            v_in = lyr.input_layernorm(vg).to(dtype)
     else:
         if lyr.attention_input is None:
             qh = kh = vh = h_in
         else:
             qh, kh, vh = lyr.attention_input(b_states, h_in)
-        if messages is not None:
+        if messages is None:
+            if capture_message_gate_norms:
+                msg_norms = torch.zeros((s_len, 4), dtype=torch.float32, device=h_in.device)
+        else:
             qm, km, vm, mlp_message = messages.unbind(-2)
-            qh = lyr.q_message_gate(qh, qm)
-            kh = lyr.k_message_gate(kh, km)
-            vh = lyr.v_message_gate(vh, vm)
+            qg = lyr.q_message_gate(qh, qm)
+            kg = lyr.k_message_gate(kh, km)
+            vg = lyr.v_message_gate(vh, vm)
+            if capture_message_gate_norms:
+                msg_norms = torch.stack(
+                    [
+                        (qg.detach().float() - qh.detach().float()).norm(dim=-1)[0],
+                        (kg.detach().float() - kh.detach().float()).norm(dim=-1)[0],
+                        (vg.detach().float() - vh.detach().float()).norm(dim=-1)[0],
+                        torch.zeros((s_len,), dtype=torch.float32, device=h_in.device),
+                    ],
+                    dim=-1,
+                )
+            qh, kh, vh = qg, kg, vg
         q_in = lyr.q_input_layernorm(qh).to(dtype)
         k_in = lyr.k_input_layernorm(kh).to(dtype)
         v_in = lyr.v_input_layernorm(vh).to(dtype)
@@ -477,7 +544,10 @@ def execute_visit_subblocks(
 
     h_m_pre = lyr.mlp_input(next_block_states, h_m)[0]
     if mlp_message is not None:
-        h_m_pre = lyr.mlp_message_gate(h_m_pre, mlp_message)
+        h_m_gated = lyr.mlp_message_gate(h_m_pre, mlp_message)
+        if msg_norms is not None:
+            msg_norms[:, 3] = (h_m_gated.detach().float() - h_m_pre.detach().float()).norm(dim=-1)[0]
+        h_m_pre = h_m_gated
     mlp_in = lyr.post_attention_layernorm(h_m_pre).to(dtype)
 
     router_indices: torch.Tensor | None = None
@@ -517,7 +587,76 @@ def execute_visit_subblocks(
         v_in=v_in,
         router_indices=router_indices,
         router_weights=router_weights,
+        msg_gate_norms=msg_norms,
     )
+
+
+def walk_48_visit_recurrence(
+    text_model: nn.Module,
+    text_config: Any,
+    inputs_embeds: torch.Tensor,
+    step_visit_fn: Callable[
+        [
+            int,
+            int,
+            int,
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor | None,
+            tuple[torch.Tensor, torch.Tensor, int] | None,
+        ],
+        tuple[torch.Tensor, torch.Tensor],
+    ],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Single canonical `4`-subblock `prelude -> pass0 -> middle_passes(message_input) -> coda` walker."""
+    loop_start = int(text_config.loop_layer_index_start)
+    loop_end = int(text_config.loop_layer_index_end)
+    n_layers = int(text_config.num_hidden_layers)
+    num_passes = int(text_config.loop_num_passes)
+
+    hidden_states = inputs_embeds
+    block_states = inputs_embeds.new_zeros(*inputs_embeds.shape[:-1], 0, inputs_embeds.shape[-1])
+    visit_cursor = 0
+
+    for layer_idx in range(loop_start):
+        hidden_states, block_states = step_visit_fn(
+            visit_cursor, layer_idx, 0, hidden_states, block_states, None, None
+        )
+        visit_cursor += 1
+
+    pre_loop_hidden_states, pre_loop_block_states = hidden_states, block_states
+    num_pre_loop_blocks = int(pre_loop_block_states.shape[-2])
+
+    for layer_idx in range(loop_start, loop_end):
+        hidden_states, block_states = step_visit_fn(
+            visit_cursor, layer_idx, 0, hidden_states, block_states, None, None
+        )
+        visit_cursor += 1
+
+    for pass_idx in range(1, num_passes):
+        previous_block_states = block_states[..., num_pre_loop_blocks + 1 :, :]
+        previous_hidden_states = hidden_states
+        hidden_states, block_states = pre_loop_hidden_states, pre_loop_block_states
+        for loop_layer_idx, layer_idx in enumerate(range(loop_start, loop_end)):
+            messages = text_model.message_input(previous_block_states, previous_hidden_states, loop_layer_idx)
+            hidden_states, block_states = step_visit_fn(
+                visit_cursor,
+                layer_idx,
+                pass_idx,
+                hidden_states,
+                block_states,
+                messages,
+                (previous_block_states, previous_hidden_states, loop_layer_idx),
+            )
+            visit_cursor += 1
+
+    for layer_idx in range(loop_end, n_layers):
+        hidden_states, block_states = step_visit_fn(
+            visit_cursor, layer_idx, 0, hidden_states, block_states, None, None
+        )
+        visit_cursor += 1
+
+    return hidden_states, block_states
 
 
 def run_48_visit_pass(
@@ -529,9 +668,10 @@ def run_48_visit_pass(
     attention_mask: torch.Tensor | dict[str, torch.Tensor | None] | None = None,
     cache: Any = None,
     use_cache: bool = False,
-    logits_to_keep: int = 0,
+    logits_to_keep: int | torch.Tensor = 0,
     return_logits: bool | None = None,
     capture_coda_norm_input: bool = False,
+    slice_final_to_keep: bool = False,
     layer_executor: Callable[[VisitCallContext], LayerVisitResult | torch.Tensor] | None = None,
     post_mlp_hook: Callable[[int, int, torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
     visit41_resid_post_hook: Callable[[torch.Tensor, int], torch.Tensor] | None = None,
@@ -615,11 +755,6 @@ def run_48_visit_pass(
             "sliding_attention": None,
         }
 
-    loop_start = int(text_config.loop_layer_index_start)
-    loop_end = int(text_config.loop_layer_index_end)
-    n_layers = int(text_config.num_hidden_layers)
-    num_passes = int(text_config.loop_num_passes)
-
     need_subblock_trace = (
         post_mlp_hook is not None
         or visit_observer is not None
@@ -633,6 +768,7 @@ def run_48_visit_pass(
         h_cur: torch.Tensor,
         b_cur: torch.Tensor,
         messages: torch.Tensor | None = None,
+        _msg_src: tuple[torch.Tensor, torch.Tensor, int] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         decoder_layer = text_model.layers[layer_idx]
         c_idx = visit_to_cache_idx(visit_idx, topo)
@@ -740,58 +876,42 @@ def run_48_visit_pass(
                 v_in=visit_res.v_in if visit_res is not None else None,
                 router_indices=visit_res.router_indices if visit_res is not None else None,
                 router_weights=visit_res.router_weights if visit_res is not None else None,
+                msg_gate_norms=visit_res.msg_gate_norms if visit_res is not None else None,
                 aux=visit_res.aux if visit_res is not None else None,
             )
             visit_observer(visit_idx, resid_post, trace)
 
         return resid_post, b_next
 
-    hidden_states = inputs_embeds
-    block_states = inputs_embeds.new_zeros(*inputs_embeds.shape[:-1], 0, inputs_embeds.shape[-1])
-    visit_cursor = 0
+    hidden_states, block_states = walk_48_visit_recurrence(
+        text_model,
+        text_config,
+        inputs_embeds,
+        _step_visit,
+    )
 
-    for layer_idx in range(loop_start):
-        hidden_states, block_states = _step_visit(visit_cursor, layer_idx, 0, hidden_states, block_states)
-        visit_cursor += 1
-
-    pre_loop_hidden_states, pre_loop_block_states = hidden_states, block_states
-    num_pre_loop_blocks = int(pre_loop_block_states.shape[-2])
-
-    for layer_idx in range(loop_start, loop_end):
-        hidden_states, block_states = _step_visit(visit_cursor, layer_idx, 0, hidden_states, block_states)
-        visit_cursor += 1
-
-    for pass_idx in range(1, num_passes):
-        previous_block_states = block_states[..., num_pre_loop_blocks + 1 :, :]
-        previous_hidden_states = hidden_states
-        hidden_states, block_states = pre_loop_hidden_states, pre_loop_block_states
-        for loop_layer_idx, layer_idx in enumerate(range(loop_start, loop_end)):
-            messages = text_model.message_input(previous_block_states, previous_hidden_states, loop_layer_idx)
-            hidden_states, block_states = _step_visit(
-                visit_cursor,
-                layer_idx,
-                pass_idx,
-                hidden_states,
-                block_states,
-                messages,
-            )
-            visit_cursor += 1
-
-    for layer_idx in range(loop_end, n_layers):
-        hidden_states, block_states = _step_visit(visit_cursor, layer_idx, 0, hidden_states, block_states)
-        visit_cursor += 1
-
-    coda_norm_input = text_model.final_input(block_states, hidden_states)[0]
-    last_hidden_state = text_model.norm(coda_norm_input).to(inputs_embeds.dtype)
+    if (
+        slice_final_to_keep
+        and not capture_coda_norm_input
+        and isinstance(logits_to_keep, int)
+        and logits_to_keep > 0
+    ):
+        coda_norm_input = text_model.final_input(
+            block_states[:, -logits_to_keep:, :, :],
+            hidden_states[:, -logits_to_keep:, :],
+        )[0]
+        last_hidden_state = text_model.norm(coda_norm_input).to(inputs_embeds.dtype)
+        sliced_for_logits = last_hidden_state
+    else:
+        coda_norm_input = text_model.final_input(block_states, hidden_states)[0]
+        last_hidden_state = text_model.norm(coda_norm_input).to(inputs_embeds.dtype)
+        if isinstance(logits_to_keep, int):
+            sliced_for_logits = last_hidden_state[:, -logits_to_keep:, :] if logits_to_keep > 0 else last_hidden_state
+        else:
+            sliced_for_logits = last_hidden_state.index_select(1, logits_to_keep.to(last_hidden_state.device))
 
     want_logits = (backbone.lm_head is not None) if return_logits is None else bool(return_logits)
-    logits: torch.Tensor | None = None
-    if want_logits:
-        if isinstance(logits_to_keep, int):
-            sliced = last_hidden_state[:, -logits_to_keep:, :] if logits_to_keep > 0 else last_hidden_state
-        else:
-            sliced = last_hidden_state.index_select(1, logits_to_keep.to(last_hidden_state.device))
-        logits = backbone.project_logits(sliced)
+    logits = backbone.project_logits(sliced_for_logits) if want_logits else None
 
     return LoopPassOutput(
         last_hidden_state=last_hidden_state,
@@ -802,9 +922,14 @@ def run_48_visit_pass(
 
 
 __all__ = [
+    "AnchorKind",
+    "BASE_BANK",
     "ExpertsSyncFreePatchHandle",
+    "INKLING_2_MINI_HIDDEN_SIZE",
     "LayerVisitResult",
     "LoopPassOutput",
+    "ORIENT_TRUNK_BANK",
+    "SpliceRegime",
     "UnwrappedInklingBackbone",
     "VISIT_41_COMMITMENT_IDX",
     "VisitCallContext",
@@ -817,4 +942,5 @@ __all__ = [
     "run_48_visit_pass",
     "unwrap_inkling_text_backbone",
     "upgrade_inkling_cache_inplace",
+    "walk_48_visit_recurrence",
 ]

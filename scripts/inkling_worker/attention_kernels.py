@@ -7,6 +7,14 @@ import os
 from pathlib import Path
 from typing import Any
 
+from worker_common.inkling_loop_pass import (
+    ExpertsSyncFreePatchHandle,
+    _cuda_sm_major,
+    inkling_experts_bmm_forward,
+    inkling_experts_grouped_mm_forward,
+    patch_inkling_experts_sync_free,
+)
+
 
 def _install_nixos_triton_ldconfig_guard() -> None:
     """Prevent Triton's NVIDIA driver probe from failing when `/sbin/ldconfig` is absent on NixOS."""
@@ -589,6 +597,7 @@ class SplitLseGlobalAttention:
         if (
             getattr(q_f.device, "type", "cpu") == "cuda"
             and k_far.dtype in (torch.float16, torch.bfloat16)
+            and _cuda_sm_major(q_f.device) >= 8
         ):
             q_fa = q_f.to(k_far.dtype).contiguous()
             k_fa = (k_far.repeat_interleave(groups, dim=1) if groups > 1 else k_far).contiguous()
@@ -894,187 +903,13 @@ class InklingCompiledDecodeKernels:
         return out_pad[:b_orig]
 
 
-_CUDA_CAPABILITY_MAJOR_CACHE: dict[int, int] = {}
-
-
-def _cuda_capability_major(device: Any) -> int:
-    import torch
-
-    if not getattr(device, "type", "").startswith("cuda"):
-        return 0
-    idx = 0 if getattr(device, "index", None) is None else int(device.index)
-    cached = _CUDA_CAPABILITY_MAJOR_CACHE.get(idx)
-    if cached is not None:
-        return cached
-    try:
-        major = int(torch.cuda.get_device_capability(device)[0])
-    except Exception:
-        major = 0
-    _CUDA_CAPABILITY_MAJOR_CACHE[idx] = major
-    return major
-
-
-def inkling_experts_bmm_forward(
-    experts_mod: Any,
-    hidden_states: Any,
-    top_k_index: Any,
-    top_k_weights: Any,
-) -> Any:
-    """Zero-sync `index_select + torch.bmm` MoE expert forward (`0.0` diff at `N=1`, `< 1.5e-4` `bf16` at `N=4`)."""
-    import torch
-
-    n_tok = int(hidden_states.shape[0])
-    if n_tok == 0:
-        return hidden_states.clone()
-    d_model = int(hidden_states.shape[-1])
-    gate_up_proj = experts_mod.gate_up_proj
-    down_proj = experts_mod.down_proj
-    num_experts = int(gate_up_proj.shape[0])
-    k_top = int(top_k_index.shape[-1])
-    if k_top == 0:
-        return torch.zeros_like(hidden_states)
-
-    valid = (top_k_index >= 0) & (top_k_index < num_experts)
-    safe_idx = top_k_index.clamp(0, num_experts - 1)
-    eff_wts = top_k_weights.float() * valid.float()
-
-    w_dtype = gate_up_proj.dtype
-    x_work = hidden_states.to(dtype=w_dtype) if hidden_states.dtype != w_dtype else hidden_states
-    flat_idx = safe_idx.reshape(-1)
-
-    gu_w = gate_up_proj.index_select(0, flat_idx)  # [N*K, 2*M, D]
-    dn_w = down_proj.index_select(0, flat_idx)    # [N*K, D, M]
-    x_rep = x_work.unsqueeze(1).expand(n_tok, k_top, d_model).reshape(n_tok * k_top, 1, d_model)
-
-    gu = torch.bmm(x_rep, gu_w.transpose(1, 2)).squeeze(1)  # [N*K, 2*M]
-    h = experts_mod._apply_gate(gu).to(dtype=w_dtype)       # [N*K, M]
-    y_flat = torch.bmm(h.unsqueeze(1), dn_w.transpose(1, 2)).squeeze(1)  # [N*K, D]
-    y = y_flat.view(n_tok, k_top, d_model).float()
-    return (y * eff_wts.unsqueeze(-1)).sum(dim=1).to(dtype=hidden_states.dtype)
-
-
-def inkling_experts_grouped_mm_forward(
-    experts_mod: Any,
-    hidden_states: Any,
-    top_k_index: Any,
-    top_k_weights: Any,
-) -> Any:
-    """Zero-copy, zero-sync `torch._grouped_mm` MoE expert forward (`0` HBM weight copies, `0` `.nonzero()` syncs)."""
-    import torch
-
-    n_tok = int(hidden_states.shape[0])
-    if n_tok == 0:
-        return hidden_states.clone()
-    d_model = int(hidden_states.shape[-1])
-    gate_up_proj = experts_mod.gate_up_proj
-    down_proj = experts_mod.down_proj
-    num_experts = int(gate_up_proj.shape[0])
-    k_top = int(top_k_index.shape[-1])
-    if k_top == 0:
-        return torch.zeros_like(hidden_states)
-
-    valid = (top_k_index >= 0) & (top_k_index < num_experts)
-    safe_idx = top_k_index.clamp(0, num_experts - 1)
-    eff_wts = top_k_weights.float() * valid.float()
-
-    w_dtype = gate_up_proj.dtype
-    x_work = hidden_states.to(dtype=w_dtype) if hidden_states.dtype != w_dtype else hidden_states
-
-    flat_e = safe_idx.reshape(-1)
-    order = torch.argsort(flat_e)
-    sorted_e = flat_e.index_select(0, order)
-    tok_ids = torch.div(order, k_top, rounding_mode="floor")
-    sorted_x = x_work.index_select(0, tok_ids)
-
-    if num_experts == 1:
-        offs = torch.tensor([int(flat_e.numel())], device=hidden_states.device, dtype=torch.int32)
-    else:
-        counts = torch.histc(sorted_e.float(), bins=num_experts, min=0, max=num_experts - 1).round().to(torch.int32)
-        offs = counts.cumsum(0).to(torch.int32)
-
-    gu = torch._grouped_mm(sorted_x, gate_up_proj.transpose(1, 2), offs=offs)
-    h = experts_mod._apply_gate(gu).to(dtype=w_dtype)
-    sorted_w = eff_wts.reshape(-1).index_select(0, order).unsqueeze(-1)
-    y = torch._grouped_mm(h, down_proj.transpose(1, 2), offs=offs).float() * sorted_w
-
-    out = torch.zeros((n_tok, d_model), device=hidden_states.device, dtype=torch.float32)
-    out.index_add_(0, tok_ids, y)
-    return out.to(dtype=hidden_states.dtype)
-
-
-def _inkling_experts_sync_free_dispatch(
-    self: Any,
-    hidden_states: Any,
-    top_k_index: Any,
-    top_k_weights: Any,
-) -> Any:
-    import torch
-
-    n_tok = int(hidden_states.shape[0])
-    if n_tok <= 1:
-        return inkling_experts_bmm_forward(self, hidden_states, top_k_index, top_k_weights)
-    w_dtype = self.gate_up_proj.dtype
-    if (
-        bool(getattr(hidden_states, "is_cuda", False))
-        and hasattr(torch, "_grouped_mm")
-        and w_dtype == torch.bfloat16
-        and (n_tok > 8 or _cuda_capability_major(hidden_states.device) >= 8)
-    ):
-        return inkling_experts_grouped_mm_forward(self, hidden_states, top_k_index, top_k_weights)
-    if (
-        not bool(getattr(hidden_states, "is_cuda", False))
-        and n_tok > 8
-        and hasattr(torch, "_grouped_mm")
-        and w_dtype in (torch.bfloat16, torch.float32)
-    ):
-        return inkling_experts_grouped_mm_forward(self, hidden_states, top_k_index, top_k_weights)
-    return inkling_experts_bmm_forward(self, hidden_states, top_k_index, top_k_weights)
-
-
-@dataclass(slots=True)
-class ExpertsSyncFreePatchHandle:
-    """Reversible handle restoring original `Inkling2LoopExperts.forward` across patched decoder layers."""
-
-    _patched: list[tuple[Any, Any]]
-
-    @property
-    def num_patched_layers(self) -> int:
-        return len(self._patched)
-
-    def unpatch(self) -> None:
-        while self._patched:
-            exp_mod, orig_fwd = self._patched.pop()
-            if orig_fwd is None:
-                if "forward" in getattr(exp_mod, "__dict__", {}):
-                    del exp_mod.__dict__["forward"]
-            else:
-                exp_mod.forward = orig_fwd
-            if hasattr(exp_mod, "_portia_sync_free_patched"):
-                delattr(exp_mod, "_portia_sync_free_patched")
-
-
-def patch_inkling_experts_sync_free(text_model: Any) -> ExpertsSyncFreePatchHandle:
-    """Replace stock `.nonzero()`/`torch.where` `Inkling2LoopExperts.forward` with zero-sync `bmm`/`_grouped_mm`."""
-    import types
-    import torch
-
-    patched: list[tuple[Any, Any]] = []
-    for lyr in getattr(text_model, "layers", ()) or ():
-        mlp = getattr(lyr, "mlp", None)
-        experts = getattr(mlp, "experts", None)
-        if experts is None or getattr(experts, "_portia_sync_free_patched", False):
-            continue
-        gu = getattr(experts, "gate_up_proj", None)
-        dn = getattr(experts, "down_proj", None)
-        if (
-            isinstance(gu, torch.Tensor)
-            and gu.ndim == 3
-            and isinstance(dn, torch.Tensor)
-            and dn.ndim == 3
-            and hasattr(experts, "_apply_gate")
-        ):
-            orig_instance_fwd = experts.__dict__.get("forward")
-            experts.forward = types.MethodType(_inkling_experts_sync_free_dispatch, experts)
-            experts._portia_sync_free_patched = True
-            patched.append((experts, orig_instance_fwd))
-    return ExpertsSyncFreePatchHandle(patched)
+__all__ = [
+    "ExpertsSyncFreePatchHandle",
+    "InklingCompiledDecodeKernels",
+    "SplitLseGlobalAttention",
+    "SwaRingAttention",
+    "inkling_experts_bmm_forward",
+    "inkling_experts_grouped_mm_forward",
+    "pad_batch_bucket",
+    "patch_inkling_experts_sync_free",
+]

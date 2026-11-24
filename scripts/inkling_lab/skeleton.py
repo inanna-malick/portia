@@ -8,10 +8,13 @@ layer `ShortConv` `conv1d.weight`s (+ KV sconv kernels), all `BlockAttnRes` / `M
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 import json
+import os
 from pathlib import Path
 import re
+import subprocess
 from typing import Any
 
 from safetensors import safe_open
@@ -277,6 +280,22 @@ class SkeletonExtractionReceipt:
     num_shortconv_kernels: int
     vocab_metadata: dict[str, Any]
 
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any]) -> SkeletonExtractionReceipt:
+        return cls(
+            output_path=str(raw["output_path"]),
+            tensors_extracted=int(raw["tensors_extracted"]),
+            tensors_skipped=int(raw["tensors_skipped"]),
+            expert_tensors_skipped=int(raw["expert_tensors_skipped"]),
+            skeleton_bytes=int(raw["skeleton_bytes"]),
+            skipped_bytes=int(raw["skipped_bytes"]),
+            hidden_size=int(raw["hidden_size"]),
+            num_layers=int(raw["num_layers"]),
+            num_router_layers=int(raw["num_router_layers"]),
+            num_shortconv_kernels=int(raw["num_shortconv_kernels"]),
+            vocab_metadata=dict(raw.get("vocab_metadata") or {}),
+        )
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "output_path": self.output_path,
@@ -335,14 +354,72 @@ def _merge_tml_raw_message_queries(q_tensor: torch.Tensor, kv_tensor: torch.Tens
     return torch.cat([q_unf[:, :1], kv_unf, q_unf[:, 1:]], dim=1).contiguous()
 
 
+def _resolve_portia_cli_binary() -> Path | None:
+    """Locate a compiled `portia-cli` binary via `PORTIA_CLI_BIN` or `<repo>/target/{release,debug}/portia-cli`."""
+    env_bin = os.environ.get("PORTIA_CLI_BIN", "").strip()
+    if env_bin:
+        if env_bin.lower() in ("0", "false", "none", "off", "python"):
+            return None
+        cand = Path(env_bin)
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return cand
+        return None
+
+    repo_root = Path(__file__).resolve().parents[2]
+    for rel in ("target/release/portia-cli", "target/debug/portia-cli"):
+        cand = repo_root / rel
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
 def extract_inkling_skeleton(
     checkpoint_dir: Path | str,
     output_safetensors_path: Path | str,
+    *,
+    _force_python: bool = False,
 ) -> SkeletonExtractionReceipt:
-    """Extract `~60 MB` `inkling_skeleton.safetensors` from `checkpoint_dir` without opening `25 GB` MoE shards."""
+    """Extract `~60 MB` `inkling_skeleton.safetensors` from `checkpoint_dir` without opening `25 GB` MoE shards.
+
+    Delegates to `portia-cli inkling extract-skeleton` when a compiled `portia-cli` binary is available
+    (unless `_force_python=True`), falling back to the pure-Python shard slicer when `portia-cli` is absent.
+    """
     ckpt_dir = Path(checkpoint_dir)
     out_path = Path(output_safetensors_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    if not _force_python:
+        cli_bin = _resolve_portia_cli_binary()
+        if cli_bin is not None:
+            _discover_checkpoint_shards(ckpt_dir)
+            proc = subprocess.run(
+                [
+                    str(cli_bin),
+                    "inkling",
+                    "extract-skeleton",
+                    "--checkpoint-dir",
+                    str(ckpt_dir),
+                    "--out-safetensors",
+                    str(out_path),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode != 0:
+                detail = proc.stderr.strip() or proc.stdout.strip() or f"exit code {proc.returncode}"
+                raise RuntimeError(f"portia-cli inkling extract-skeleton failed: {detail}")
+            parsed = json.loads(proc.stdout)
+            raw_receipt = (
+                parsed["receipt"]
+                if isinstance(parsed, Mapping) and isinstance(parsed.get("receipt"), Mapping)
+                else parsed
+            )
+            if not isinstance(raw_receipt, Mapping):
+                raise RuntimeError(
+                    f"Unexpected JSON payload from portia-cli inkling extract-skeleton: {parsed!r}"
+                )
+            return SkeletonExtractionReceipt.from_dict(raw_receipt)
 
     cfg = _parse_inkling_config_dict(ckpt_dir)
     wmap, shard_files = _discover_checkpoint_shards(ckpt_dir)
