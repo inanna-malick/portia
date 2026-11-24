@@ -1187,6 +1187,7 @@ where
             gamma: DEFAULT_DEFLATED_SIBLING_GAMMA,
             whitener_spec,
             basis_safetensors_out: requested_basis_out.clone(),
+            emit_basis_blob: false,
             seed_base: Some(base_seed),
         };
         match worker.generate_deflated_siblings(deflated_req) {

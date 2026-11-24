@@ -1048,6 +1048,7 @@ fn generate_deflated_siblings_wire_contract_slot_binding_remote_hydration_and_tr
             ..Visit41DeflationWireSpec::default()
         }),
         basis_safetensors_out: Some(tmp.path().join("host_local_out.safetensors")),
+        emit_basis_blob: false,
         seed_base: Some(777),
     };
 
@@ -1091,6 +1092,7 @@ fn generate_deflated_siblings_wire_contract_slot_binding_remote_hydration_and_tr
                 l23_clause_attn_mass: Vec::new(),
                 v41_whitened_max_lag4_cos: Some(0.12),
                 visit41_anchor_id: Some(0),
+                states_blob_sha256: None,
             },
             ExoIsaTurnOutput {
                 channel: ExoChannel::Rg,
@@ -1105,6 +1107,7 @@ fn generate_deflated_siblings_wire_contract_slot_binding_remote_hydration_and_tr
                 l23_clause_attn_mass: Vec::new(),
                 v41_whitened_max_lag4_cos: Some(0.05),
                 visit41_anchor_id: Some(1),
+                states_blob_sha256: None,
             },
         ],
         stem_token_counts: vec![16, 16],
@@ -1112,6 +1115,8 @@ fn generate_deflated_siblings_wire_contract_slot_binding_remote_hydration_and_tr
         shared_prefix_seq_len: 32,
         max_pairwise_whitened_abs_cos: 0.05,
         basis_safetensors_path: None,
+        basis_vectors: Vec::new(),
+        basis_blob_sha256: None,
     };
     let resp_json = serde_json::to_string(&WorkerResponse::GeneratedDeflatedSiblings {
         reply: valid_reply.clone(),
@@ -1235,4 +1240,1029 @@ fn generate_deflated_siblings_wire_contract_slot_binding_remote_hydration_and_tr
         .expect("HTTP generate_deflated_siblings");
     assert_eq!(http_reply.siblings.len(), 2);
     let _ = http_srv.join();
+}
+
+mod http_cas_and_resilience_suite {
+    use super::*;
+    use portia_compiler::model_identity::WorkerLaunchOptions;
+    use portia_core::coords::VisitStepIndex;
+    use portia_core::exo::{
+        ExoChannel, ExoIsaBranchSpec, ReplaySuffixSpan, Visit41DeflationWireSpec,
+        DEFAULT_DEFLATED_SIBLING_STEM_TOKENS, TOK_CONTENT_THINKING, TOK_END_MESSAGE,
+        TOK_MESSAGE_MODEL, TOK_MODEL_END_SAMPLING,
+    };
+    use portia_core::relay::protocol::inkling_exo_isa::{
+        ExoDeflatedSiblingsReply, ExoDeflatedSiblingsRequest, ExoIsaTurnOutput,
+        ExoIsaTurnRequestSpec,
+    };
+    use portia_core::relay::{GrammarCartridgeSpec, PenSpanRecord};
+    use portia_runtime::{
+        connect_configured_http_worker, hash_local_file_sha256, ConfiguredWorkerClient,
+        HttpInklingWorkerClient, RuntimeProvenance,
+    };
+    use sha2::{Digest, Sha256};
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader as TokioBufReader};
+    use tokio::net::TcpListener as TokioTcpListener;
+    use tokio_util::sync::CancellationToken;
+
+    struct ParsedHttpRequest {
+        method: String,
+        path: String,
+        headers: BTreeMap<String, String>,
+        body: Vec<u8>,
+    }
+
+    async fn read_one_http_request(
+        stream: &mut tokio::net::TcpStream,
+    ) -> std::io::Result<Option<ParsedHttpRequest>> {
+        let mut reader = TokioBufReader::new(stream);
+        let mut req_line = String::new();
+        let n = reader.read_line(&mut req_line).await?;
+        if n == 0 {
+            return Ok(None);
+        }
+        let mut parts = req_line.split_whitespace();
+        let method = parts.next().unwrap_or("").to_uppercase();
+        let path = parts.next().unwrap_or("").to_string();
+
+        let mut headers = BTreeMap::new();
+        loop {
+            let mut line = String::new();
+            let k = reader.read_line(&mut line).await?;
+            if k == 0 || line == "\r\n" || line == "\n" {
+                break;
+            }
+            if let Some((name, val)) = line.split_once(':') {
+                headers.insert(name.trim().to_ascii_lowercase(), val.trim().to_string());
+            }
+        }
+
+        let is_chunked = headers
+            .get("transfer-encoding")
+            .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+        let mut body = Vec::new();
+        if is_chunked {
+            loop {
+                let mut size_line = String::new();
+                reader.read_line(&mut size_line).await?;
+                let hex_part = size_line
+                    .trim()
+                    .split(';')
+                    .next()
+                    .unwrap_or("0")
+                    .trim();
+                let chunk_len = usize::from_str_radix(hex_part, 16).unwrap_or(0);
+                if chunk_len == 0 {
+                    let mut trailer = String::new();
+                    let _ = reader.read_line(&mut trailer).await;
+                    break;
+                }
+                let mut chunk = vec![0u8; chunk_len];
+                reader.read_exact(&mut chunk).await?;
+                body.extend_from_slice(&chunk);
+                let mut crlf = [0u8; 2];
+                reader.read_exact(&mut crlf).await?;
+            }
+        } else if let Some(cl) = headers
+            .get("content-length")
+            .and_then(|v| v.parse::<usize>().ok())
+        {
+            if cl > 0 {
+                body.resize(cl, 0);
+                reader.read_exact(&mut body).await?;
+            }
+        }
+
+        Ok(Some(ParsedHttpRequest {
+            method,
+            path,
+            headers,
+            body,
+        }))
+    }
+
+    async fn write_http_response(
+        stream: &mut tokio::net::TcpStream,
+        status: u16,
+        reason: &str,
+        content_type: &str,
+        body: &[u8],
+    ) {
+        let hdr = format!(
+            "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = stream.write_all(hdr.as_bytes()).await;
+        if !body.is_empty() {
+            let _ = stream.write_all(body).await;
+        }
+        let _ = stream.flush().await;
+    }
+
+    fn valid_option_c_spans(payload: &str) -> Vec<PenSpanRecord> {
+        vec![
+            PenSpanRecord {
+                step_index: 0,
+                phase: RelayPhase::TurnOpenPrefill,
+                pen: PenOwner::HarnessPen,
+                producer_bank: None,
+                consumer_bank: CartridgeBank::Base,
+                text: "<|message_model|><|content_thinking|>".to_string(),
+                token_ids: vec![TOK_MESSAGE_MODEL, TOK_CONTENT_THINKING],
+            },
+            PenSpanRecord {
+                step_index: 1,
+                phase: RelayPhase::ThinkingBody,
+                pen: PenOwner::PayloadPen,
+                producer_bank: Some(CartridgeBank::Base),
+                consumer_bank: CartridgeBank::Base,
+                text: "check".to_string(),
+                token_ids: vec![101],
+            },
+            PenSpanRecord {
+                step_index: 2,
+                phase: RelayPhase::PostThinkingPrefill,
+                pen: PenOwner::HarnessPen,
+                producer_bank: None,
+                consumer_bank: CartridgeBank::OrientTrunk,
+                text: "<|end_message|><|message_model|>".to_string(),
+                token_ids: vec![TOK_END_MESSAGE, TOK_MESSAGE_MODEL],
+            },
+            PenSpanRecord {
+                step_index: 3,
+                phase: RelayPhase::ModeLabel,
+                pen: PenOwner::RouterPen,
+                producer_bank: Some(CartridgeBank::OrientTrunk),
+                consumer_bank: CartridgeBank::OrientTrunk,
+                text: ExoChannel::Rg.token_str().to_string(),
+                token_ids: vec![ExoChannel::Rg.token_id()],
+            },
+            PenSpanRecord {
+                step_index: 4,
+                phase: RelayPhase::PayloadBody,
+                pen: PenOwner::PayloadPen,
+                producer_bank: Some(CartridgeBank::ExoPayload(ExoChannel::Rg)),
+                consumer_bank: CartridgeBank::Base,
+                text: format!("{payload}<|end_message|>"),
+                token_ids: vec![205, TOK_END_MESSAGE],
+            },
+            PenSpanRecord {
+                step_index: 5,
+                phase: RelayPhase::TurnComplete,
+                pen: PenOwner::HarnessPen,
+                producer_bank: None,
+                consumer_bank: CartridgeBank::Base,
+                text: "<|content_model_end_sampling|>".to_string(),
+                token_ids: vec![TOK_MODEL_END_SAMPLING],
+            },
+        ]
+    }
+
+    #[test]
+    fn http_cas_blobs_head_dedup_atomic_download_sha256_verify_and_zero_path_rpcs() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let v41_path = tmp.path().join("visit41_whitener.safetensors");
+        let v41_bytes = b"synthetic-visit41-safetensors-payload-bytes-0123456789";
+        std::fs::write(&v41_path, v41_bytes).expect("write v41");
+        let (expected_v41_sha, _) = hash_local_file_sha256(&v41_path).expect("sha256");
+
+        let states_out_bytes = b"remote-generated-states-safetensors-blob";
+        let states_out_sha = hex::encode(Sha256::digest(states_out_bytes));
+        let basis_out_bytes = b"remote-generated-basis-safetensors-blob";
+        let basis_out_sha = hex::encode(Sha256::digest(basis_out_bytes));
+        let sidecar_out_bytes = b"remote-visit48-sidecar-safetensors-blob";
+        let sidecar_out_sha = hex::encode(Sha256::digest(sidecar_out_bytes));
+        let corrupt_sha = "f".repeat(64);
+
+        let blobs: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::new(Mutex::new(BTreeMap::from([
+            (states_out_sha.clone(), states_out_bytes.to_vec()),
+            (basis_out_sha.clone(), basis_out_bytes.to_vec()),
+            (sidecar_out_sha.clone(), sidecar_out_bytes.to_vec()),
+            (corrupt_sha.clone(), b"tampered-bytes-not-matching-fff".to_vec()),
+        ])));
+        let head_count = Arc::new(AtomicUsize::new(0));
+        let put_count = Arc::new(AtomicUsize::new(0));
+        let delete_shas: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let listener = rt
+            .block_on(TokioTcpListener::bind("127.0.0.1:0"))
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        let blobs_srv = Arc::clone(&blobs);
+        let head_srv = Arc::clone(&head_count);
+        let put_srv = Arc::clone(&put_count);
+        let del_srv = Arc::clone(&delete_shas);
+        let expected_v41_srv = expected_v41_sha.clone();
+        let states_sha_srv = states_out_sha.clone();
+        let basis_sha_srv = basis_out_sha.clone();
+        let sidecar_sha_srv = sidecar_out_sha.clone();
+
+        rt.spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let blobs = Arc::clone(&blobs_srv);
+                let head_c = Arc::clone(&head_srv);
+                let put_c = Arc::clone(&put_srv);
+                let del_v = Arc::clone(&del_srv);
+                let exp_v41 = expected_v41_srv.clone();
+                let st_sha = states_sha_srv.clone();
+                let bs_sha = basis_sha_srv.clone();
+                let sc_sha = sidecar_sha_srv.clone();
+
+                tokio::spawn(async move {
+                    let Ok(Some(req)) = read_one_http_request(&mut stream).await else {
+                        return;
+                    };
+                    if let Some(sha) = req.path.strip_prefix("/blobs/") {
+                        match req.method.as_str() {
+                            "HEAD" => {
+                                head_c.fetch_add(1, Ordering::SeqCst);
+                                let exists = blobs.lock().unwrap().contains_key(sha);
+                                if exists {
+                                    write_http_response(
+                                        &mut stream,
+                                        200,
+                                        "OK",
+                                        "application/octet-stream",
+                                        b"",
+                                    )
+                                    .await;
+                                } else {
+                                    write_http_response(
+                                        &mut stream,
+                                        404,
+                                        "Not Found",
+                                        "application/json",
+                                        b"",
+                                    )
+                                    .await;
+                                }
+                            }
+                            "PUT" => {
+                                put_c.fetch_add(1, Ordering::SeqCst);
+                                let got_sha = hex::encode(Sha256::digest(&req.body));
+                                assert_eq!(got_sha, sha, "uploaded blob digest mismatch");
+                                blobs.lock().unwrap().insert(sha.to_string(), req.body);
+                                write_http_response(
+                                    &mut stream,
+                                    201,
+                                    "Created",
+                                    "application/json",
+                                    br#"{"stored":true}"#,
+                                )
+                                .await;
+                            }
+                            "GET" => {
+                                let found = blobs.lock().unwrap().get(sha).cloned();
+                                match found {
+                                    Some(bytes) => {
+                                        write_http_response(
+                                            &mut stream,
+                                            200,
+                                            "OK",
+                                            "application/octet-stream",
+                                            &bytes,
+                                        )
+                                        .await;
+                                    }
+                                    None => {
+                                        write_http_response(
+                                            &mut stream,
+                                            404,
+                                            "Not Found",
+                                            "application/json",
+                                            br#"{"error":"missing"}"#,
+                                        )
+                                        .await;
+                                    }
+                                }
+                            }
+                            "DELETE" => {
+                                del_v.lock().unwrap().push(sha.to_string());
+                                blobs.lock().unwrap().remove(sha);
+                                write_http_response(
+                                    &mut stream,
+                                    200,
+                                    "OK",
+                                    "application/json",
+                                    br#"{"deleted":true}"#,
+                                )
+                                .await;
+                            }
+                            other => panic!("unexpected /blobs method {other}"),
+                        }
+                        return;
+                    }
+
+                    assert_eq!(req.path, "/rpc");
+                    let val: serde_json::Value =
+                        serde_json::from_slice(&req.body).expect("rpc json");
+                    let op = val["op"].as_str().expect("op");
+                    let out_val = match op {
+                        "generate_span" => {
+                            let def = &val["visit41_deflator"];
+                            assert!(
+                                def.get("safetensors_path").is_none(),
+                                "HTTP generate_span must never leak host safetensors_path: {val}"
+                            );
+                            assert_eq!(def["safetensors_blob_sha256"], exp_v41);
+                            assert_eq!(def["rut_cosine_threshold"], serde_json::json!(0.85));
+                            assert!(val.get("states_safetensors_out").is_none());
+                            let emit_states = val
+                                .get("emit_states_blob")
+                                .and_then(serde_json::Value::as_bool)
+                                .unwrap_or(false);
+                            let out = ExoIsaTurnOutput {
+                                channel: ExoChannel::Rg,
+                                orient_thinking_md: "check".to_string(),
+                                plan_section_md: None,
+                                raw_payload: r#"{"pat":"x"}"#.to_string(),
+                                injected_hud: None,
+                                thinking_truncated: false,
+                                spans: valid_option_c_spans(r#"{"pat":"x"}"#),
+                                seq_len_after: 24,
+                                captured_sites: BTreeMap::new(),
+                                l23_clause_attn_mass: Vec::new(),
+                                v41_whitened_max_lag4_cos: None,
+                                visit41_anchor_id: None,
+                                states_blob_sha256: emit_states.then(|| st_sha.clone()),
+                            };
+                            serde_json::to_value(WorkerResponse::GeneratedSpan { output: out })
+                                .expect("ser")
+                        }
+                        "generate_deflated_siblings" => {
+                            let ws = &val["whitener_spec"];
+                            assert!(ws.get("safetensors_path").is_none());
+                            assert_eq!(ws["safetensors_blob_sha256"], exp_v41);
+                            assert!(val.get("basis_safetensors_out").is_none());
+                            assert_eq!(val["emit_basis_blob"], true);
+                            let sib = ExoIsaTurnOutput {
+                                channel: ExoChannel::Rg,
+                                orient_thinking_md: "check".to_string(),
+                                plan_section_md: None,
+                                raw_payload: r#"{"pat":"a"}"#.to_string(),
+                                injected_hud: None,
+                                thinking_truncated: false,
+                                spans: valid_option_c_spans(r#"{"pat":"a"}"#),
+                                seq_len_after: 24,
+                                captured_sites: BTreeMap::new(),
+                                l23_clause_attn_mass: Vec::new(),
+                                v41_whitened_max_lag4_cos: Some(0.05),
+                                visit41_anchor_id: Some(0),
+                                states_blob_sha256: None,
+                            };
+                            let rep = ExoDeflatedSiblingsReply {
+                                siblings: vec![sib],
+                                stem_token_counts: vec![8],
+                                basis_rank: 1,
+                                shared_prefix_seq_len: 12,
+                                max_pairwise_whitened_abs_cos: 0.0,
+                                basis_safetensors_path: None,
+                                basis_vectors: Vec::new(),
+                                basis_blob_sha256: Some(bs_sha.clone()),
+                            };
+                            serde_json::to_value(WorkerResponse::GeneratedDeflatedSiblings {
+                                reply: rep,
+                            })
+                            .expect("ser")
+                        }
+                        "capture_visit48_sidecar" => {
+                            assert!(val.get("output_safetensors_path").is_none());
+                            assert_eq!(val["emit_output_blob"], true);
+                            serde_json::json!({
+                                "status": "captured_visit48_sidecar",
+                                "output_safetensors_path": null,
+                                "output_blob_sha256": sc_sha,
+                                "schema_version": "inkling-visit48-sidecar-v1",
+                                "num_tokens": 4,
+                                "num_visit_steps": 2,
+                                "sha256": sc_sha,
+                            })
+                        }
+                        "drop_kv_slots_prefix" => {
+                            let pfx = val["prefix"].as_str().expect("prefix");
+                            serde_json::to_value(WorkerResponse::DroppedKvSlots {
+                                dropped_slots: vec![
+                                    format!("{pfx}root"),
+                                    format!("{pfx}impl+probe"),
+                                ],
+                            })
+                            .expect("ser")
+                        }
+                        "drop_kv_slot" => serde_json::json!({
+                            "status": "kv_slot_dropped",
+                            "kv_slot": val["kv_slot"],
+                            "existed": true
+                        }),
+                        other => panic!("unexpected rpc op {other}"),
+                    };
+                    let body = serde_json::to_vec(&out_val).expect("vec");
+                    write_http_response(&mut stream, 200, "OK", "application/json", &body).await;
+                });
+            }
+        });
+
+        let mut client = HttpInklingWorkerClient::new_unhandshaken(
+            &format!("http://{addr}/rpc"),
+            MountedCartridgeState::UnpatchedBaseTrunk,
+            BTreeMap::new(),
+            RuntimeProvenance::default(),
+        )
+        .expect("http client");
+
+        let make_turn_spec = |states_out: Option<std::path::PathBuf>| ExoIsaTurnRequestSpec {
+            role_stance_bank: CartridgeBank::Base,
+            orient_bank: CartridgeBank::OrientTrunk,
+            branches: vec![ExoIsaBranchSpec {
+                channel: ExoChannel::Rg,
+                plan_gear_shift: None,
+                payload_bank: CartridgeBank::ExoPayload(ExoChannel::Rg),
+                payload_grammar: GrammarCartridgeSpec::Unconstrained,
+                max_payload_tokens: 32,
+                prefill_hud_text: None,
+            }],
+            visit41_deflator: Some(Visit41DeflationWireSpec {
+                gamma: 1.0,
+                safetensors_path: Some(v41_path.clone()),
+                rut_cosine_threshold: Some(0.85),
+                ..Visit41DeflationWireSpec::default()
+            }),
+            states_safetensors_out: states_out,
+            ..ExoIsaTurnRequestSpec::default()
+        };
+
+        // Turn 1: HEAD 404 -> PUT (1x) -> RPC -> GET states_blob + DELETE!
+        let states_dest = tmp.path().join("out_dir/turn1_states.safetensors");
+        let _out1 = client
+            .generate_span(make_turn_spec(Some(states_dest.clone())), &CaptureRequest::none())
+            .expect("turn 1 generate_span");
+        assert_eq!(head_count.load(Ordering::SeqCst), 1);
+        assert_eq!(put_count.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            std::fs::read(&states_dest).expect("read states_dest"),
+            states_out_bytes
+        );
+
+        // Turn 2 (same client, same whitener file): `confirmed_remote_blobs` skips HEAD & PUT completely!
+        let _out2 = client
+            .generate_span(make_turn_spec(None), &CaptureRequest::none())
+            .expect("turn 2 generate_span");
+        assert_eq!(head_count.load(Ordering::SeqCst), 1);
+        assert_eq!(put_count.load(Ordering::SeqCst), 1);
+
+        // Turn 3 (fresh client against warm remote CAS): HEAD returns 200 -> 0 additional PUTs!
+        let mut fresh_client = HttpInklingWorkerClient::new_unhandshaken(
+            &format!("http://{addr}/rpc"),
+            MountedCartridgeState::UnpatchedBaseTrunk,
+            BTreeMap::new(),
+            RuntimeProvenance::default(),
+        )
+        .expect("fresh client");
+        let basis_dest = tmp.path().join("out_dir/deflated_basis.safetensors");
+        let sib_reply = fresh_client
+            .generate_deflated_siblings(ExoDeflatedSiblingsRequest {
+                base_turn: ExoIsaTurnRequestSpec {
+                    visit41_deflator: None,
+                    ..make_turn_spec(None)
+                },
+                k_siblings: 1,
+                stem_tokens: DEFAULT_DEFLATED_SIBLING_STEM_TOKENS,
+                gamma: 1.0,
+                whitener_spec: Some(Visit41DeflationWireSpec {
+                    gamma: 1.0,
+                    safetensors_path: Some(v41_path.clone()),
+                    ..Visit41DeflationWireSpec::default()
+                }),
+                basis_safetensors_out: Some(basis_dest.clone()),
+                emit_basis_blob: false,
+                seed_base: Some(42),
+            })
+            .expect("fresh client generate_deflated_siblings");
+        assert_eq!(head_count.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            put_count.load(Ordering::SeqCst),
+            1,
+            "warm remote blob must NOT be re-uploaded on HEAD 200"
+        );
+        assert_eq!(
+            sib_reply.basis_safetensors_path.as_deref(),
+            Some(basis_dest.as_path())
+        );
+        assert_eq!(std::fs::read(&basis_dest).expect("read basis"), basis_out_bytes);
+
+        // Visit48 sidecar over HTTP (`output_safetensors_path: null` + `output_blob_sha256`):
+        let sidecar_dest = tmp.path().join("out_dir/ep0.visit48.safetensors");
+        let sc_out = fresh_client
+            .capture_visit48_sidecar(
+                sidecar_dest.clone(),
+                vec![VisitStepIndex::new(0), VisitStepIndex::new(47)],
+                vec![ReplaySuffixSpan {
+                    bank: CartridgeBank::Base,
+                    pen: PenOwner::HarnessPen,
+                    token_ids: vec![1, 2, 3, 4],
+                }],
+                16,
+            )
+            .expect("capture_visit48_sidecar over HTTP");
+        assert_eq!(sc_out.output_safetensors_path, sidecar_dest);
+        assert_eq!(std::fs::read(&sidecar_dest).expect("read sidecar"), sidecar_out_bytes);
+
+        // Prefix KV drop RPC:
+        let dropped = fresh_client
+            .drop_kv_slots_prefix("job2_")
+            .expect("drop_kv_slots_prefix");
+        assert_eq!(dropped, vec!["job2_root", "job2_impl+probe"]);
+
+        // Verify all 3 downloaded ephemeral output blobs triggered remote `DELETE /blobs/{sha}`:
+        let deleted = delete_shas.lock().unwrap().clone();
+        assert!(deleted.contains(&states_out_sha));
+        assert!(deleted.contains(&basis_out_sha));
+        assert!(deleted.contains(&sidecar_out_sha));
+
+        // Tampered blob download MUST fail SHA-256 verification and leave zero file at `corrupt_dest`:
+        let corrupt_dest = tmp.path().join("out_dir/must_not_exist.safetensors");
+        let corrupt_err = fresh_client
+            .blob_client()
+            .download_blob_to_path(&corrupt_sha, &corrupt_dest, false)
+            .expect_err("tampered blob must fail SHA-256 check");
+        assert!(
+            corrupt_err.to_string().contains("SHA-256 mismatch"),
+            "unexpected error: {corrupt_err:#}"
+        );
+        assert!(!corrupt_dest.exists(), "corrupt temp file must not be persisted");
+
+        rt.shutdown_background();
+    }
+
+    #[test]
+    fn http_backon_retry_preserves_idempotency_key_across_socket_drop_and_503_without_retrying_409() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let listener = rt
+            .block_on(TokioTcpListener::bind("127.0.0.1:0"))
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        let attempt_counter = Arc::new(AtomicUsize::new(0));
+        let seen_keys: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let return_409 = Arc::new(AtomicBool::new(false));
+        let count_409 = Arc::new(AtomicUsize::new(0));
+
+        let ac_srv = Arc::clone(&attempt_counter);
+        let keys_srv = Arc::clone(&seen_keys);
+        let r409_srv = Arc::clone(&return_409);
+        let c409_srv = Arc::clone(&count_409);
+
+        rt.spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let ac = Arc::clone(&ac_srv);
+                let keys = Arc::clone(&keys_srv);
+                let r409 = Arc::clone(&r409_srv);
+                let c409 = Arc::clone(&c409_srv);
+
+                tokio::spawn(async move {
+                    let Ok(Some(req)) = read_one_http_request(&mut stream).await else {
+                        return;
+                    };
+                    if r409.load(Ordering::SeqCst) {
+                        c409.fetch_add(1, Ordering::SeqCst);
+                        write_http_response(
+                            &mut stream,
+                            409,
+                            "Conflict",
+                            "application/json",
+                            br#"{"message":"slot busy conflict"}"#,
+                        )
+                        .await;
+                        return;
+                    }
+
+                    let idem = req
+                        .headers
+                        .get("idempotency-key")
+                        .cloned()
+                        .unwrap_or_default();
+                    let xreq = req
+                        .headers
+                        .get("x-portia-request-id")
+                        .cloned()
+                        .unwrap_or_default();
+                    keys.lock().unwrap().push((idem, xreq));
+
+                    let n = ac.fetch_add(1, Ordering::SeqCst);
+                    match n {
+                        0 => {
+                            // Simulate abrupt TCP reset / EOF mid-flight:
+                            drop(stream);
+                        }
+                        1 => {
+                            write_http_response(
+                                &mut stream,
+                                503,
+                                "Service Unavailable",
+                                "text/plain",
+                                b"gateway warming",
+                            )
+                            .await;
+                        }
+                        _ => {
+                            write_http_response(
+                                &mut stream,
+                                200,
+                                "OK",
+                                "application/json",
+                                br#"{"status":"prefilled","token_ids":[7,8]}"#,
+                            )
+                            .await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let mut client = HttpInklingWorkerClient::new_unhandshaken(
+            &format!("http://{addr}/rpc"),
+            MountedCartridgeState::UnpatchedBaseTrunk,
+            BTreeMap::new(),
+            RuntimeProvenance::default(),
+        )
+        .expect("http client");
+
+        let prefill_out = client
+            .prefill(
+                CartridgeBank::Base,
+                PenOwner::HarnessPen,
+                LotlNormalizedWireChunk::normalize("retry probe", None),
+                KvPrefillDisposition::ResetSessionKv,
+                &CaptureRequest::none(),
+            )
+            .expect("prefill must succeed on 3rd attempt via backon");
+        assert_eq!(prefill_out.token_ids, vec![7, 8]);
+        assert_eq!(attempt_counter.load(Ordering::SeqCst), 3);
+
+        let recorded = seen_keys.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 3);
+        let first_idem = &recorded[0].0;
+        assert_eq!(first_idem.len(), 36, "expected UUIDv4 Idempotency-Key");
+        for (idem, xreq) in &recorded {
+            assert_eq!(idem, first_idem, "Idempotency-Key MUST remain identical across retries");
+            assert_eq!(xreq, first_idem, "X-Portia-Request-Id MUST match Idempotency-Key");
+        }
+
+        // Non-transient HTTP 409 MUST fail immediately without retrying:
+        return_409.store(true, Ordering::SeqCst);
+        let err_409 = client
+            .prefill(
+                CartridgeBank::Base,
+                PenOwner::HarnessPen,
+                LotlNormalizedWireChunk::normalize("conflict probe", None),
+                KvPrefillDisposition::ResetSessionKv,
+                &CaptureRequest::none(),
+            )
+            .expect_err("HTTP 409 must fail closed");
+        assert_eq!(
+            count_409.load(Ordering::SeqCst),
+            1,
+            "HTTP 409 must NOT be retried by backon (got {err_409:#})"
+        );
+
+        rt.shutdown_background();
+    }
+
+    #[test]
+    fn http_cancellation_token_and_episode_deadline_fire_post_cancel_under_200ms() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let listener = rt
+            .block_on(TokioTcpListener::bind("127.0.0.1:0"))
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        let cancel_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let cancel_srv = Arc::clone(&cancel_paths);
+
+        rt.spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let c_paths = Arc::clone(&cancel_srv);
+                tokio::spawn(async move {
+                    let Ok(Some(req)) = read_one_http_request(&mut stream).await else {
+                        return;
+                    };
+                    if req.path.starts_with("/cancel/") {
+                        c_paths.lock().unwrap().push(req.path.clone());
+                        write_http_response(
+                            &mut stream,
+                            200,
+                            "OK",
+                            "application/json",
+                            br#"{"cancelled":true}"#,
+                        )
+                        .await;
+                        return;
+                    }
+                    // Simulate a stalled GPU decode (`30s`) unless client aborts!
+                    let val: serde_json::Value =
+                        serde_json::from_slice(&req.body).unwrap_or_default();
+                    if val.get("op").and_then(serde_json::Value::as_str) == Some("drop_kv_slot") {
+                        write_http_response(
+                            &mut stream,
+                            200,
+                            "OK",
+                            "application/json",
+                            br#"{"status":"kv_slot_dropped","kv_slot":"x","existed":true}"#,
+                        )
+                        .await;
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                });
+            }
+        });
+
+        let base = HttpInklingWorkerClient::new_unhandshaken(
+            &format!("http://{addr}/rpc"),
+            MountedCartridgeState::UnpatchedBaseTrunk,
+            BTreeMap::new(),
+            RuntimeProvenance::default(),
+        )
+        .expect("http client");
+
+        // 1. Explicit `CancellationToken` aborts stalled RPC and fires `POST /cancel/slot_cancel_a` in < 200ms!
+        let mut slot_a = ConfiguredWorkerClient::Http(base.fork_kv_slot("slot_cancel_a"));
+        let tok = CancellationToken::new();
+        slot_a.set_cancellation_token(tok.clone());
+        let tok_trigger = tok.clone();
+        let cancel_delay = Duration::from_millis(30);
+        std::thread::spawn(move || {
+            std::thread::sleep(cancel_delay);
+            tok_trigger.cancel();
+        });
+        let t0 = Instant::now();
+        let cancel_err = slot_a
+            .prefill(
+                CartridgeBank::Base,
+                PenOwner::HarnessPen,
+                LotlNormalizedWireChunk::normalize("hang a", None),
+                KvPrefillDisposition::ResetSessionKv,
+                &CaptureRequest::none(),
+            )
+            .expect_err("cancelled prefill must abort");
+        let after_cancel = t0.elapsed().saturating_sub(cancel_delay);
+        assert!(
+            after_cancel < Duration::from_millis(200),
+            "CancellationToken took {:?} after cancel (> 200ms): {cancel_err:#}",
+            after_cancel
+        );
+        assert!(cancel_paths
+            .lock()
+            .unwrap()
+            .contains(&"/cancel/slot_cancel_a".to_string()));
+        slot_a.set_cancellation_token(CancellationToken::new());
+
+        // 2. `episode_deadline` clamps RPC timeout and fires `POST /cancel/slot_deadline_b` in < 200ms!
+        let mut slot_b = ConfiguredWorkerClient::Http(base.fork_kv_slot("slot_deadline_b"));
+        let budget = Duration::from_millis(45);
+        slot_b.set_episode_deadline(Some(Instant::now() + budget));
+        let t1 = Instant::now();
+        let dl_err = slot_b
+            .prefill(
+                CartridgeBank::Base,
+                PenOwner::HarnessPen,
+                LotlNormalizedWireChunk::normalize("hang b", None),
+                KvPrefillDisposition::ResetSessionKv,
+                &CaptureRequest::none(),
+            )
+            .expect_err("expired episode_deadline must abort");
+        let over_deadline = t1.elapsed().saturating_sub(budget);
+        assert!(
+            over_deadline < Duration::from_millis(200),
+            "episode_deadline took {:?} past deadline (> 200ms): {dl_err:#}",
+            over_deadline
+        );
+        assert!(cancel_paths
+            .lock()
+            .unwrap()
+            .contains(&"/cancel/slot_deadline_b".to_string()));
+        slot_b.set_episode_deadline(None);
+
+        rt.shutdown_background();
+    }
+
+    #[test]
+    fn http_reload_cartridge_bundle_autosyncs_mismatched_sha_and_unmounts_none() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cart_path = tmp.path().join("hot_swap_cartridge.json");
+        let w_down_orient: Vec<Vec<f64>> = (0..64)
+            .map(|r| if r % 2 == 0 { vec![0.15, 0.15] } else { vec![0.0, 0.0] })
+            .collect();
+        let cart_json = serde_json::json!({
+            "model_id": "thinkingmachines/Inkling-2-Mini",
+            "base_intermediate_size": 32,
+            "widened_slots": 2,
+            "banks": {
+                "OrientTrunk": {
+                    "12@1": [{
+                        "slot_lo": 32,
+                        "slot_hi": 34,
+                        "w_gate": [vec![0.2f64; 64], vec![-0.2f64; 64]],
+                        "w_up": [vec![0.3f64; 64], vec![0.3f64; 64]],
+                        "w_down": w_down_orient,
+                        "pass_scale": [1.0, 1.0, 0.0]
+                    }]
+                }
+            }
+        });
+        std::fs::write(
+            &cart_path,
+            serde_json::to_vec_pretty(&cart_json).expect("ser"),
+        )
+        .expect("write cart");
+        let (local_sha, _) = hash_local_file_sha256(&cart_path).expect("local sha");
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let listener = rt
+            .block_on(TokioTcpListener::bind("127.0.0.1:0"))
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        let server_cart_sha: Arc<Mutex<Option<String>>> =
+            Arc::new(Mutex::new(Some("0".repeat(64))));
+        let uploaded_blobs: Arc<Mutex<BTreeMap<String, Vec<u8>>>> =
+            Arc::new(Mutex::new(BTreeMap::new()));
+        let reload_calls: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let srv_sha = Arc::clone(&server_cart_sha);
+        let srv_blobs = Arc::clone(&uploaded_blobs);
+        let srv_reloads = Arc::clone(&reload_calls);
+
+        rt.spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let cur_sha = Arc::clone(&srv_sha);
+                let blobs = Arc::clone(&srv_blobs);
+                let reloads = Arc::clone(&srv_reloads);
+                tokio::spawn(async move {
+                    let Ok(Some(req)) = read_one_http_request(&mut stream).await else {
+                        return;
+                    };
+                    if let Some(sha) = req.path.strip_prefix("/blobs/") {
+                        match req.method.as_str() {
+                            "HEAD" => {
+                                let has = blobs.lock().unwrap().contains_key(sha);
+                                write_http_response(
+                                    &mut stream,
+                                    if has { 200 } else { 404 },
+                                    if has { "OK" } else { "Not Found" },
+                                    "application/octet-stream",
+                                    b"",
+                                )
+                                .await;
+                            }
+                            "PUT" => {
+                                blobs.lock().unwrap().insert(sha.to_string(), req.body);
+                                write_http_response(
+                                    &mut stream,
+                                    201,
+                                    "Created",
+                                    "application/json",
+                                    br#"{"stored":true}"#,
+                                )
+                                .await;
+                            }
+                            other => panic!("unexpected blob method {other}"),
+                        }
+                        return;
+                    }
+
+                    let val: serde_json::Value =
+                        serde_json::from_slice(&req.body).expect("rpc json");
+                    let op = val["op"].as_str().expect("op");
+                    let resp = match op {
+                        "runtime_metadata" => {
+                            let active = cur_sha.lock().unwrap().clone();
+                            serde_json::json!({
+                                "status": "runtime_metadata",
+                                "provenance": {
+                                    "requested_model": "thinkingmachines/Inkling-2-Mini",
+                                    "cartridge_mounted": active.is_some(),
+                                    "cartridge_sha256": active,
+                                },
+                                "available_banks": if active.is_some() { vec!["OrientTrunk"] } else { Vec::<&str>::new() }
+                            })
+                        }
+                        "reload_cartridge_bundle" => {
+                            let req_blob = val
+                                .get("cartridge_blob_sha256")
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::to_owned);
+                            reloads.lock().unwrap().push(req_blob.clone());
+                            if let Some(ref s) = req_blob {
+                                assert!(
+                                    blobs.lock().unwrap().contains_key(s),
+                                    "server must receive blob upload before reload_cartridge_bundle"
+                                );
+                            }
+                            *cur_sha.lock().unwrap() = req_blob.clone();
+                            serde_json::json!({
+                                "status": "runtime_metadata",
+                                "provenance": {
+                                    "requested_model": "thinkingmachines/Inkling-2-Mini",
+                                    "cartridge_mounted": req_blob.is_some(),
+                                    "cartridge_sha256": req_blob,
+                                },
+                                "available_banks": if req_blob.is_some() { vec!["OrientTrunk"] } else { Vec::<&str>::new() }
+                            })
+                        }
+                        other => panic!("unexpected op {other}"),
+                    };
+                    let body = serde_json::to_vec(&resp).expect("vec");
+                    write_http_response(&mut stream, 200, "OK", "application/json", &body).await;
+                });
+            }
+        });
+
+        let launch_opts = WorkerLaunchOptions {
+            model_family: Some("inkling".to_string()),
+            allow_cartridge_model_mismatch: false,
+            trace_jsonl: None,
+        };
+        let url = format!("http://{addr}/rpc");
+
+        // 1. Mismatched remote `cartridge_sha256` uploads `cart_path` and hot-swaps via `reload_cartridge_bundle`:
+        let synced = connect_configured_http_worker(
+            "thinkingmachines/Inkling-2-Mini",
+            Some(&cart_path),
+            &url,
+            "hot_swap_cartridge.json",
+            false,
+            &launch_opts,
+        )
+        .expect("hot-swap cartridge connect");
+        assert_eq!(
+            synced.provenance().cartridge_sha256.as_deref(),
+            Some(local_sha.as_str())
+        );
+        assert!(synced.provenance().cartridge_mounted);
+        assert_eq!(reload_calls.lock().unwrap().len(), 1);
+
+        // 2. Reconnecting with the SAME cartridge hits matching SHA -> 0 extra reload calls!
+        let _already_synced = connect_configured_http_worker(
+            "thinkingmachines/Inkling-2-Mini",
+            Some(&cart_path),
+            &url,
+            "hot_swap_cartridge.json",
+            false,
+            &launch_opts,
+        )
+        .expect("already-synced cartridge connect");
+        assert_eq!(reload_calls.lock().unwrap().len(), 1);
+
+        // 3. Connecting with `--cartridge none` unmounts the remote cartridge (`cartridge_blob_sha256: None`):
+        let unmounted = connect_configured_http_worker(
+            "thinkingmachines/Inkling-2-Mini",
+            Some(Path::new("none")),
+            &url,
+            "none",
+            false,
+            &launch_opts,
+        )
+        .expect("unmount cartridge connect");
+        assert!(!unmounted.provenance().cartridge_mounted);
+        assert!(unmounted.mounted_cartridge().is_unpatched_base_trunk());
+        assert_eq!(
+            reload_calls.lock().unwrap().as_slice(),
+            &[Some(local_sha), None]
+        );
+
+        rt.shutdown_background();
+    }
 }

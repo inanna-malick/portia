@@ -285,6 +285,7 @@ impl CoalgebraDomainEnv<InklingExoIsaProtocol> for LiveSeamExoEnv {
             clause_token_spans: Vec::new(),
             capture_anchor_kinds: Vec::new(),
             states_safetensors_out: None,
+            emit_states_blob: false,
         })
     }
 
@@ -497,6 +498,7 @@ fn build_synthetic_option_c_turns(
         l23_clause_attn_mass: Vec::new(),
         v41_whitened_max_lag4_cos: None,
         visit41_anchor_id: None,
+        states_blob_sha256: None,
     };
 
     let t1 = ExoIsaTurnOutput {
@@ -567,6 +569,7 @@ fn build_synthetic_option_c_turns(
         l23_clause_attn_mass: Vec::new(),
         v41_whitened_max_lag4_cos: None,
         visit41_anchor_id: None,
+        states_blob_sha256: None,
     };
 
     VecDeque::from([t0, t1])
@@ -996,6 +999,7 @@ fn live_rust_stdio_client_to_python_inkling_worker_end_to_end_seam() {
         gamma: 1.0,
         whitener_spec: None,
         basis_safetensors_out: Some(basis_path.clone()),
+        emit_basis_blob: false,
         seed_base: Some(101),
     };
     let deflated_reply = worker
@@ -1108,33 +1112,64 @@ fn live_docker_ghcr_inkling_worker_image_http_e2e() {
     let _guard = DockerWorkerGuard(cname.clone());
 
     let mount_arg = format!("{}:/fixture:ro", temp.path().display());
+    let gpu_nv_lib_dir = (Path::new("/dev/nvidia0").exists()
+        && Path::new("/run/opengl-driver/lib/libcuda.so.1").exists())
+    .then(|| {
+        std::fs::canonicalize("/run/opengl-driver/lib/libcuda.so.1")
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+    })
+    .flatten();
+
+    let mut docker_args: Vec<String> = vec![
+        "run".to_string(),
+        "-d".to_string(),
+        "--rm".to_string(),
+        "--name".to_string(),
+        cname.clone(),
+        "-p".to_string(),
+        "127.0.0.1::18880".to_string(),
+        "-e".to_string(),
+        "PORTIA_TORCH_COMPILE=0".to_string(),
+        "-e".to_string(),
+        "PORTIA_DTYPE=float32".to_string(),
+    ];
+    let worker_device = if let Some(ref nv_lib_dir) = gpu_nv_lib_dir {
+        for dev_node in [
+            "/dev/nvidia0",
+            "/dev/nvidiactl",
+            "/dev/nvidia-uvm",
+            "/dev/nvidia-uvm-tools",
+            "/dev/nvidia-modeset",
+        ] {
+            if Path::new(dev_node).exists() {
+                docker_args.push("--device".to_string());
+                docker_args.push(dev_node.to_string());
+            }
+        }
+        docker_args.push("-v".to_string());
+        docker_args.push(format!("{}:/usr/local/nvidia/lib64:ro", nv_lib_dir.display()));
+        "cuda"
+    } else {
+        "cpu"
+    };
+    docker_args.extend([
+        "-v".to_string(),
+        mount_arg,
+        image.clone(),
+        "--model".to_string(),
+        "/fixture/mini_inkling_ckpt".to_string(),
+        "--cartridge".to_string(),
+        "/fixture/cartridge_12at1.json".to_string(),
+        "--device".to_string(),
+        worker_device.to_string(),
+        "--http-host".to_string(),
+        "0.0.0.0".to_string(),
+        "--http-port".to_string(),
+        "18880".to_string(),
+    ]);
     let run_out = Command::new("docker")
-        .args([
-            "run",
-            "-d",
-            "--rm",
-            "--name",
-            &cname,
-            "-p",
-            "127.0.0.1::18880",
-            "-e",
-            "PORTIA_TORCH_COMPILE=0",
-            "-e",
-            "PORTIA_DTYPE=float32",
-            "-v",
-            &mount_arg,
-            &image,
-            "--model",
-            "/fixture/mini_inkling_ckpt",
-            "--cartridge",
-            "/fixture/cartridge_12at1.json",
-            "--device",
-            "cpu",
-            "--http-host",
-            "0.0.0.0",
-            "--http-port",
-            "18880",
-        ])
+        .args(&docker_args)
         .output()
         .expect("docker run portia-inkling-worker");
     assert!(
@@ -1229,6 +1264,7 @@ fn live_docker_ghcr_inkling_worker_image_http_e2e() {
             gamma: 1.0,
             whitener_spec: None,
             basis_safetensors_out: None,
+            emit_basis_blob: false,
             seed_base: Some(77),
         })
         .expect("HTTP container 1-RTT GenerateDeflatedSiblings");

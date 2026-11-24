@@ -509,9 +509,6 @@ pub fn connect_configured_http_worker(
             BTreeMap::new(),
             startup_provenance.clone(),
         )?;
-        if let Some(cart_path) = cartridge {
-            client.load_manifest_from_cartridge_path(cart_path)?;
-        }
         if let Some(path) = &options.trace_jsonl {
             client.set_trace_jsonl(path)?;
         }
@@ -519,6 +516,9 @@ pub fn connect_configured_http_worker(
             client.handshake_runtime_metadata(model)?;
         } else {
             let _ = client.try_handshake_runtime_metadata(model)?;
+        }
+        if let Some(cart_path) = cartridge {
+            client.sync_cartridge_over_http(model, cart_path)?;
         }
         client.trace_record(serde_json::json!({"event": "worker_ready"}))?;
         Ok(client)

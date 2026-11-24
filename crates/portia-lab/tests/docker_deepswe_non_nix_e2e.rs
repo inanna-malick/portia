@@ -390,6 +390,7 @@ impl WorkerTransport for DeterministicDockerE2eWorker {
             l23_clause_attn_mass: vec![0.42, 0.31],
             v41_whitened_max_lag4_cos: Some(0.24),
             visit41_anchor_id,
+            states_blob_sha256: None,
         })
     }
 
@@ -489,8 +490,13 @@ fn ensure_staged_static_musl_bundle(dest_bundle: &Path) -> PathBuf {
         .parent()
         .and_then(Path::parent)
         .expect("workspace root");
-    let prebuilt_bundle = ws_root.join("target/exo-static-bins");
-    let musl_guest = ws_root.join("target/x86_64-unknown-linux-musl/release/portia-exo-guest");
+    let target_root = std::env::var("CARGO_TARGET_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| ws_root.join("target"));
+    let prebuilt_bundle = target_root.join("exo-static-bins");
+    let musl_guest = target_root.join("x86_64-unknown-linux-musl/release/portia-exo-guest");
 
     if prebuilt_bundle.is_dir() && verify_exo_static_bins_dir(&prebuilt_bundle).is_ok() {
         return stage_static_exo_bins_dir(
@@ -515,7 +521,7 @@ fn ensure_staged_static_musl_bundle(dest_bundle: &Path) -> PathBuf {
         .arg(&static_nix)
         .arg("--run")
         .arg(format!(
-            "CARGO_BUILD_JOBS=2 cargo build --release --target x86_64-unknown-linux-musl -p portia-exo --bin portia-exo-guest && mkdir -p {:?} && cp -fL \"$EXO_STATIC_TOOLS_DIR/jj\" \"$EXO_STATIC_TOOLS_DIR/rg\" \"$EXO_STATIC_TOOLS_DIR/fd\" target/x86_64-unknown-linux-musl/release/portia-exo-guest {:?}/ && chmod 0755 {:?}/*",
+            "CARGO_BUILD_JOBS=2 cargo build --release --target x86_64-unknown-linux-musl -p portia-exo --bin portia-exo-guest && mkdir -p {:?} && cp -fL \"$EXO_STATIC_TOOLS_DIR/jj\" \"$EXO_STATIC_TOOLS_DIR/rg\" \"$EXO_STATIC_TOOLS_DIR/fd\" \"${{CARGO_TARGET_DIR:-target}}/x86_64-unknown-linux-musl/release/portia-exo-guest\" {:?}/ && chmod 0755 {:?}/*",
             dest_bundle, dest_bundle, dest_bundle
         ))
         .current_dir(ws_root)

@@ -182,6 +182,92 @@ where
     Ok((outputs, returned))
 }
 
+/// Execute `items` across `workers` (`jobs = workers.len()`) with fault-isolated bounded
+/// concurrency (`futures::stream::StreamExt::buffer_unordered`), invoking `on_item_complete`
+/// immediately as each `(idx, Result<Out, anyhow::Error>)` completes and NEVER aborting sibling
+/// tasks when one task errors or panics.
+pub(crate) async fn run_with_prewarmed_workers_isolated<W, In, Out, WorkFn, OnComplete>(
+    workers: Vec<(usize, W)>,
+    items: Vec<In>,
+    work_fn: WorkFn,
+    mut on_item_complete: OnComplete,
+) -> Result<(Vec<(usize, Result<Out>)>, Vec<(usize, W)>)>
+where
+    W: Send + 'static,
+    In: Send + 'static,
+    Out: Send + 'static,
+    WorkFn: Fn(&mut W, usize, In) -> Result<Out> + Send + Sync + 'static,
+    OnComplete: FnMut(usize, &Result<Out>) -> Result<()>,
+{
+    let jobs = workers.len();
+    if items.is_empty() || jobs == 0 {
+        return Ok((Vec::new(), workers));
+    }
+
+    let total_items = items.len();
+    let (tx, rx) = mpsc::unbounded_channel::<(usize, W)>();
+    for entry in workers {
+        tx.send(entry)
+            .map_err(|_| anyhow!("worker checkout channel closed during initialization"))?;
+    }
+    let rx = Arc::new(Mutex::new(rx));
+    let work_fn = Arc::new(work_fn);
+
+    let mut unordered = stream::iter(items.into_iter().enumerate())
+        .map(|(idx, item)| {
+            let rx = Arc::clone(&rx);
+            let tx = tx.clone();
+            let work_fn = Arc::clone(&work_fn);
+            async move {
+                let Some(entry) = rx.lock().await.recv().await else {
+                    return (
+                        idx,
+                        Err(anyhow!("worker checkout pool closed unexpectedly")),
+                    );
+                };
+                let mut lease = CheckedOutWorker {
+                    entry: Some(entry),
+                    return_tx: tx,
+                };
+                let res = match tokio::task::spawn_blocking(move || {
+                    let (slot, worker) = lease
+                        .entry
+                        .as_mut()
+                        .expect("checked-out worker slot must be populated");
+                    let out = work_fn(worker, *slot, item);
+                    (lease, out)
+                })
+                .await
+                {
+                    Ok((returned_lease, out)) => {
+                        drop(returned_lease);
+                        out
+                    }
+                    Err(join_err) => Err(anyhow!("worker execution task panicked: {join_err}")),
+                };
+                (idx, res)
+            }
+        })
+        .buffer_unordered(jobs);
+
+    let mut collected = Vec::with_capacity(total_items);
+    while let Some((idx, res)) = unordered.next().await {
+        on_item_complete(idx, &res)?;
+        collected.push((idx, res));
+    }
+    drop(unordered);
+    collected.sort_by_key(|(idx, _)| *idx);
+
+    drop(tx);
+    let mut rx_guard = rx.lock().await;
+    let mut returned = Vec::with_capacity(jobs);
+    while let Ok(entry) = rx_guard.try_recv() {
+        returned.push(entry);
+    }
+    returned.sort_by_key(|(slot, _)| *slot);
+    Ok((collected, returned))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

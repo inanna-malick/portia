@@ -347,6 +347,7 @@ impl CoalgebraDomainEnv<InklingExoIsaProtocol> for ExoEpisodeState {
             clause_token_spans: self.clause_token_spans.clone(),
             capture_anchor_kinds: Vec::new(),
             states_safetensors_out: None,
+            emit_states_blob: false,
         })
     }
 

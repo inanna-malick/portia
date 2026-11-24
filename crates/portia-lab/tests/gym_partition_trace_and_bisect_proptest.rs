@@ -268,6 +268,7 @@ impl WorkerTransport for GymMockWorker {
             l23_clause_attn_mass: Vec::new(),
             v41_whitened_max_lag4_cos: None,
             visit41_anchor_id: None,
+            states_blob_sha256: None,
         })
     }
 
@@ -1375,6 +1376,7 @@ async fn mine_visit41_siblings_one_rtt_generate_deflated_siblings_persists_safet
                     l23_clause_attn_mass: Vec::new(),
                     v41_whitened_max_lag4_cos: Some(0.08),
                     visit41_anchor_id: Some(sib_idx as i64),
+                    states_blob_sha256: None,
                 });
             }
 
@@ -1388,6 +1390,8 @@ async fn mine_visit41_siblings_one_rtt_generate_deflated_siblings_persists_safet
                 shared_prefix_seq_len: 19,
                 max_pairwise_whitened_abs_cos: 0.04,
                 basis_safetensors_path: out_path,
+                basis_vectors: Vec::new(),
+                basis_blob_sha256: None,
             })
         }
     }

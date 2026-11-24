@@ -248,6 +248,7 @@ fn reconstruct_span_reply_from_wire(
         l23_clause_attn_mass: Vec::new(),
         v41_whitened_max_lag4_cos: None,
         visit41_anchor_id: None,
+        states_blob_sha256: None,
     })
 }
 
@@ -912,6 +913,7 @@ mod tests {
             clause_token_spans: Vec::new(),
             capture_anchor_kinds: Vec::new(),
             states_safetensors_out: None,
+            emit_states_blob: false,
         };
 
         let mk_span = |idx: usize,

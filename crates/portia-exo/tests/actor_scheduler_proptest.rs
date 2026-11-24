@@ -342,6 +342,7 @@ impl WorkerTransport for MockExoWorker {
             l23_clause_attn_mass: Vec::new(),
             v41_whitened_max_lag4_cos: None,
             visit41_anchor_id: None,
+            states_blob_sha256: None,
         })
     }
 
@@ -1596,6 +1597,7 @@ impl WorkerTransport for RealBpeShadowWorker {
             l23_clause_attn_mass: Vec::new(),
             v41_whitened_max_lag4_cos: None,
             visit41_anchor_id: None,
+            states_blob_sha256: None,
         })
     }
 

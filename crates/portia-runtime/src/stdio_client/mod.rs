@@ -11,8 +11,10 @@ mod session_ops;
 
 pub use crate::error::WorkerFatalError;
 pub use http_client::{
+    build_http_worker_reqwest_client, derive_worker_origin_url, hash_local_file_sha256,
     is_http_worker_url, is_remote_http_worker_url, is_remote_worker_target,
-    normalize_worker_rpc_endpoints, ConfiguredWorkerClient, HttpInklingWorkerClient,
+    normalize_worker_rpc_endpoints, ConfiguredWorkerClient, HttpBlobClient,
+    HttpInklingWorkerClient,
 };
 pub use launch::{
     connect_configured_http_worker, is_inkling_worker_model, resolve_default_cartridge_label,
@@ -492,6 +494,34 @@ impl StdioQwenWorkerClient {
         }
     }
 
+    pub fn drop_kv_slots_prefix(&mut self, prefix: &str) -> Result<Vec<String>> {
+        let trimmed = prefix.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        if self
+            .active_kv_slot
+            .as_deref()
+            .is_some_and(|s| s.starts_with(trimmed))
+        {
+            self.active_kv_slot = None;
+        }
+        if !self.is_healthy() {
+            return Ok(Vec::new());
+        }
+        let req = WorkerRequest::DropKvSlotsPrefix {
+            prefix: trimmed.to_string(),
+        };
+        match self.send_raw_rpc_on_slot(None, &req)? {
+            WorkerResponse::DroppedKvSlots { dropped_slots } => Ok(dropped_slots),
+            WorkerResponse::UnknownOp { .. } | WorkerResponse::Error { .. } => Ok(Vec::new()),
+            other => Err(WorkerFatalError::ProtocolMismatch(format!(
+                "unexpected response to drop_kv_slots_prefix: {other:?}"
+            ))
+            .into()),
+        }
+    }
+
     fn effective_capture<'a>(&'a self, explicit: &'a CaptureRequest) -> &'a CaptureRequest {
         if explicit.is_empty() {
             &self.default_capture
@@ -551,6 +581,10 @@ impl WorkerTransport for StdioQwenWorkerClient {
 
     fn drop_kv_slot(&mut self, kv_slot: &str) -> Result<bool> {
         Self::drop_kv_slot(self, kv_slot)
+    }
+
+    fn drop_kv_slots_prefix(&mut self, prefix: &str) -> Result<Vec<String>> {
+        Self::drop_kv_slots_prefix(self, prefix)
     }
 
     fn page_inactive_slots(
@@ -905,7 +939,8 @@ impl WorkerTransport for StdioQwenWorkerClient {
         top_k_coda_logits: usize,
     ) -> Result<Visit48SidecarOutcome> {
         let req = WorkerRequest::CaptureVisit48Sidecar {
-            output_safetensors_path,
+            output_safetensors_path: Some(output_safetensors_path),
+            emit_output_blob: false,
             site_steps,
             spans,
             top_k_coda_logits,
@@ -913,12 +948,14 @@ impl WorkerTransport for StdioQwenWorkerClient {
         match self.query_stdio_worker(&req)? {
             WorkerResponse::CapturedVisit48Sidecar {
                 output_safetensors_path,
+                output_blob_sha256,
                 schema_version,
                 num_tokens,
                 num_visit_steps,
                 sha256,
             } => Ok(Visit48SidecarOutcome {
                 output_safetensors_path,
+                output_blob_sha256,
                 schema_version,
                 num_tokens,
                 num_visit_steps,

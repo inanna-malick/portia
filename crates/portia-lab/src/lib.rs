@@ -13,7 +13,8 @@ pub use gym_cmd::{
     append_orthonormal_visit41_direction, append_orthonormal_visit41_direction_whitened,
     archive_local_jj_replay, bisect_jj_milestones, build_deflation_wire_spec_safetensors,
     build_gym_forensic_packet, canonical_deepswe_113_vault, classify_repo_ecosystem,
-    compute_dev_split_sha256, compute_k_div_first_diff, compute_tests_dir_sha16,
+    cleanup_episode_kv_slots, compute_dev_split_sha256, compute_k_div_first_diff,
+    compute_tests_dir_sha16,
     detect_turn_first_unforced_locus, ensure_cached_verifier_image, extract_ctrf_failed_tests,
     extract_jj_milestones_from_turns, extract_repo_slug, import_deepswe_manifest,
     is_verified_nonempty_diff_sibling_outcome, load_gym_manifest_json,
@@ -28,8 +29,8 @@ pub use gym_cmd::{
     write_episode_anchors_parquet, CtrfFailedTest, DeepSweTaskManifest, DeepSweTaskSpec,
     ExoEpisodeRow, FinalizedPatchReceipt, GymEpisodeExecOptions, GymEpisodeFinalizer,
     GymEpisodeForensicPacket, GymError, GymFinalizerError, GymManifestError, GymRunConfig,
-    GymSuiteFilter, GymSweepReport, GymTraceDeck, GymVerifierError, GymVerifierReceipt,
-    GymVerifierVerdict, JjBisectOutcome, JjMilestoneNode, MinedSiblingRollout,
+    GymSuiteFilter, GymSweepReport, GymTaskErrorRecord, GymTraceDeck, GymVerifierError,
+    GymVerifierReceipt, GymVerifierVerdict, JjBisectOutcome, JjMilestoneNode, MinedSiblingRollout,
     RepoDisjointVaultPartition, RepoEcosystem, SiblingMiningReceipt, Visit41WhiteningSpec,
     ALL_DEEPSWE_113_TASK_IDS, CANARY_5_TASK_IDS, DEEPSWE_MANIFEST_SCHEMA_VERSION,
     DEFAULT_VAULT_SPLIT_SEED, EXO_JJ_WORKSPACE_GUIDANCE, FROZEN_DEEPSWE_DEV30_SHA256,
@@ -38,9 +39,11 @@ pub use gym_cmd::{
 };
 
 pub use lab_cli::{
-    execute_lab_command, render_trace_subcommand, CombinedNurseryAllReport, LabCli, LabCommands,
-    RustAstLiveSweepSummary, RustAstSweepRunConfig, TraceCliError, TraceDataSources,
-    TraceSubcommand, MAX_TRACE_CLI_TOKENS,
+    assemble_gym_sweep_report, episodes_jsonl_path_for_out_json, execute_fault_isolated_gym_tasks,
+    execute_gym_cli_command, execute_lab_command, load_resumable_completed_episodes,
+    render_trace_subcommand, write_json_atomic_persist, CombinedNurseryAllReport,
+    GymEpisodeLedgerRecord, LabCli, LabCommands, RustAstLiveSweepSummary, RustAstSweepRunConfig,
+    TraceCliError, TraceDataSources, TraceSubcommand, MAX_TRACE_CLI_TOKENS,
 };
 pub use nursery_cmd::{
     build_act_trees_for_filter, build_calibration_scenario_bank, build_eval_scenario_bank,

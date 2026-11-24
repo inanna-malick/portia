@@ -68,6 +68,7 @@ pub(super) fn effective_timeout_for_request(
             base_timeout.max(Duration::from_secs(DEFAULT_INKLING_SPAN_RPC_TIMEOUT_SECS))
         }
         WorkerRequest::RuntimeMetadata
+        | WorkerRequest::ReloadCartridgeBundle { .. }
         | WorkerRequest::ResetSession
         | WorkerRequest::ResetTaskState
         | WorkerRequest::Prefill { .. }
@@ -77,6 +78,7 @@ pub(super) fn effective_timeout_for_request(
         | WorkerRequest::SpliceKvSlot { .. }
         | WorkerRequest::CloneKvSlot { .. }
         | WorkerRequest::DropKvSlot { .. }
+        | WorkerRequest::DropKvSlotsPrefix { .. }
         | WorkerRequest::PageInactiveSlots { .. } => base_timeout,
     }
 }
@@ -516,6 +518,38 @@ impl WorkerTransport for SharedStdioWorkerHandle {
             .drop_kv_slot(target)
     }
 
+    fn drop_kv_slots_prefix(&mut self, prefix: &str) -> Result<Vec<String>> {
+        let trimmed = prefix.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let matching_owned: Vec<String> = self
+            .owned_kv_slots
+            .iter()
+            .filter(|s| s.starts_with(trimmed))
+            .cloned()
+            .collect();
+        for s in &matching_owned {
+            self.owned_kv_slots.remove(s);
+        }
+        if self.owned_kv_slots.is_empty() {
+            self.slot_closed = true;
+        }
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut dropped = guard.drop_kv_slots_prefix(trimmed)?;
+        if dropped.is_empty() {
+            for s in matching_owned {
+                if guard.drop_kv_slot(&s).unwrap_or(false) {
+                    dropped.push(s);
+                }
+            }
+        }
+        Ok(dropped)
+    }
+
     fn page_inactive_slots(
         &mut self,
         active_kv_slots: Vec<KvSlotId>,
@@ -936,7 +970,8 @@ impl WorkerTransport for SharedStdioWorkerHandle {
         top_k_coda_logits: usize,
     ) -> Result<Visit48SidecarOutcome> {
         let req = WorkerRequest::CaptureVisit48Sidecar {
-            output_safetensors_path,
+            output_safetensors_path: Some(output_safetensors_path),
+            emit_output_blob: false,
             site_steps,
             spans,
             top_k_coda_logits,
@@ -951,12 +986,14 @@ impl WorkerTransport for SharedStdioWorkerHandle {
         match resp {
             WorkerResponse::CapturedVisit48Sidecar {
                 output_safetensors_path,
+                output_blob_sha256,
                 schema_version,
                 num_tokens,
                 num_visit_steps,
                 sha256,
             } => Ok(Visit48SidecarOutcome {
                 output_safetensors_path,
+                output_blob_sha256,
                 schema_version,
                 num_tokens,
                 num_visit_steps,

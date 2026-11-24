@@ -534,6 +534,7 @@ proptest! {
             clause_token_spans: Vec::new(),
             capture_anchor_kinds: Vec::new(),
             states_safetensors_out: None,
+            emit_states_blob: false,
         };
 
         let step = InklingExoIsaProtocol::begin_turn_coalgebra(
@@ -687,6 +688,7 @@ proptest! {
             l23_clause_attn_mass: Vec::new(),
             v41_whitened_max_lag4_cos: None,
             visit41_anchor_id: None,
+            states_blob_sha256: None,
         };
         prop_assert!(
             InklingExoIsaProtocol::finalize_span_output(
@@ -711,6 +713,7 @@ proptest! {
             l23_clause_attn_mass: Vec::new(),
             v41_whitened_max_lag4_cos: None,
             visit41_anchor_id: None,
+            states_blob_sha256: None,
         };
 
         let TurnCoalgebraStep::Complete(completed) = cont.resume(reply).expect("valid span turn") else {
@@ -769,6 +772,7 @@ proptest! {
             l23_clause_attn_mass: Vec::new(),
             v41_whitened_max_lag4_cos: None,
             visit41_anchor_id: None,
+            states_blob_sha256: None,
         };
         let finalized_built = InklingExoIsaProtocol::finalize_span_output(
             &BankResolutionPolicy::AllRequestedMounted,
@@ -942,6 +946,7 @@ proptest! {
             gamma,
             whitener_spec: with_whitener.then(Visit41DeflationWireSpec::default),
             basis_safetensors_out: Some("basis_v41.safetensors".into()),
+            emit_basis_blob: false,
             seed_base,
         };
         prop_assert!(req.validate().is_ok());
@@ -1029,6 +1034,7 @@ proptest! {
                 l23_clause_attn_mass: vec![0.4],
                 v41_whitened_max_lag4_cos: Some(max_cos),
                 visit41_anchor_id: Some(idx as i64),
+                states_blob_sha256: None,
             });
             stem_counts.push(stem_tokens.min(16));
         }
@@ -1040,6 +1046,8 @@ proptest! {
             shared_prefix_seq_len,
             max_pairwise_whitened_abs_cos: max_cos,
             basis_safetensors_path: Some("basis_v41.safetensors".into()),
+            basis_vectors: Vec::new(),
+            basis_blob_sha256: None,
         };
         prop_assert!(reply.validate_against(&req).is_ok());
 
@@ -1075,6 +1083,49 @@ proptest! {
                 CartridgeBank::ExoPayload(ExoChannel::Rg);
             prop_assert!(bad_span_reply.validate_against(&req).is_err());
         }
+
+        // CAS `/blobs/{sha256}` fields & `basis_vectors` cardinality/finiteness invariants:
+        let valid_sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string();
+        let good_v41 = Visit41DeflationWireSpec {
+            safetensors_blob_sha256: Some(valid_sha.clone()),
+            ..Visit41DeflationWireSpec::default()
+        };
+        prop_assert!(good_v41.validate("good_v41").is_ok());
+
+        for bad_sha in [
+            "".to_string(),
+            "0123456789abcdef".to_string(),
+            "0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
+            "g123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
+        ] {
+            let bad_v41 = Visit41DeflationWireSpec {
+                safetensors_blob_sha256: Some(bad_sha.clone()),
+                ..Visit41DeflationWireSpec::default()
+            };
+            prop_assert!(bad_v41.validate("bad_v41").is_err());
+
+            let mut bad_req_whitener = req.clone();
+            bad_req_whitener.whitener_spec = Some(bad_v41);
+            prop_assert!(bad_req_whitener.validate().is_err());
+        }
+
+        let mut blob_reply = reply.clone();
+        blob_reply.basis_vectors = (0..k_siblings).map(|i| vec![1.0, i as f32]).collect();
+        blob_reply.basis_blob_sha256 = Some(valid_sha.clone());
+        prop_assert!(blob_reply.validate_against(&req).is_ok());
+
+        let mut wrong_len_vecs = blob_reply.clone();
+        wrong_len_vecs.basis_vectors.push(vec![1.0, 0.0]);
+        prop_assert!(wrong_len_vecs.validate_against(&req).is_err());
+
+        for non_finite in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut bad_vec_reply = blob_reply.clone();
+            bad_vec_reply.basis_vectors[0][0] = non_finite;
+            prop_assert!(bad_vec_reply.validate_against(&req).is_err());
+        }
+
+        let mut bad_blob_sha_reply = blob_reply;
+        bad_blob_sha_signals_check(&mut bad_blob_sha_reply, &req);
     }
 
     #[test]
@@ -1122,4 +1173,12 @@ proptest! {
         .to_string();
         prop_assert!(serde_json::from_str::<NamedTokenSpan>(&bad_json).is_err());
     }
+}
+
+fn bad_blob_sha_signals_check(
+    reply: &mut ExoDeflatedSiblingsReply,
+    req: &ExoDeflatedSiblingsRequest,
+) {
+    reply.basis_blob_sha256 = Some("not-a-64-char-hex-sha".to_string());
+    assert!(reply.validate_against(req).is_err());
 }

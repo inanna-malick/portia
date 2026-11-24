@@ -280,6 +280,16 @@ const fn default_max_rut_lag() -> usize {
     DEFAULT_MAX_RUT_LAG
 }
 
+/// Return `true` iff `raw` is a valid 64-character lowercase hexadecimal SHA-256 digest.
+#[inline]
+#[must_use]
+pub fn is_valid_lowercase_sha256_hex(raw: &str) -> bool {
+    raw.len() == 64
+        && raw
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// `Visit-41` (`Pass 3 layers.17`, site `"17@2"`) `SymmetricQrDeflator` wire configuration
 /// for breaking debugging ruts and mining orthogonal `t - 1` sibling forks.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -293,6 +303,8 @@ pub struct Visit41DeflationWireSpec {
     pub spec_sha16: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub safetensors_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub safetensors_blob_sha256: Option<String>,
     #[serde(default = "default_max_rut_lag")]
     pub max_rut_lag: usize,
 }
@@ -305,8 +317,52 @@ impl Default for Visit41DeflationWireSpec {
             rut_cosine_threshold: Some(0.98),
             spec_sha16: None,
             safetensors_path: None,
+            safetensors_blob_sha256: None,
             max_rut_lag: DEFAULT_MAX_RUT_LAG,
         }
+    }
+}
+
+impl Visit41DeflationWireSpec {
+    /// Validate finite scalar bounds, finite `prior_whitened_vectors`, `max_rut_lag >= 1`,
+    /// and 64-character lowercase hex `safetensors_blob_sha256` when present.
+    pub fn validate(&self, context: &str) -> Result<(), CoreProtocolError> {
+        if !self.gamma.is_finite() || self.gamma < 0.0 {
+            return Err(CoreProtocolError::BoundaryViolation(format!(
+                "{context}.gamma ({}) must be finite and >= 0.0",
+                self.gamma
+            )));
+        }
+        if self.max_rut_lag == 0 {
+            return Err(CoreProtocolError::BoundaryViolation(format!(
+                "{context}.max_rut_lag must be >= 1"
+            )));
+        }
+        if let Some(thresh) = self.rut_cosine_threshold {
+            if !thresh.is_finite() {
+                return Err(CoreProtocolError::BoundaryViolation(format!(
+                    "{context}.rut_cosine_threshold must be finite"
+                )));
+            }
+        }
+        if self
+            .prior_whitened_vectors
+            .iter()
+            .flat_map(|row| row.iter())
+            .any(|v| !v.is_finite())
+        {
+            return Err(CoreProtocolError::BoundaryViolation(format!(
+                "{context}.prior_whitened_vectors contains non-finite value"
+            )));
+        }
+        if let Some(ref blob_sha) = self.safetensors_blob_sha256 {
+            if !is_valid_lowercase_sha256_hex(blob_sha) {
+                return Err(CoreProtocolError::BoundaryViolation(format!(
+                    "{context}.safetensors_blob_sha256 ({blob_sha:?}) must be a 64-char lowercase hex SHA-256 digest"
+                )));
+            }
+        }
+        Ok(())
     }
 }
 

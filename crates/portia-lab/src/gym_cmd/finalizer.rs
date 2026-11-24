@@ -534,6 +534,7 @@ impl GymEpisodeFinalizer {
         let local_workspace_root = self.local_workspace_root.take();
         let sandbox = self.sandbox.take();
 
+        let container_id_backstop = container_id.clone();
         let join_res = tokio::spawn(async move {
             let mut tier1_err: Option<String> = None;
             let mut salvaged_via_fallback = false;
@@ -653,10 +654,15 @@ impl GymEpisodeFinalizer {
 
         match join_res {
             Ok(res) => res,
-            Err(join_err) => Err(GymFinalizerError::ContainerCleanupFailed {
-                container_id: "<detached-finalizer>".to_string(),
-                detail: format!("shielded finalizer task panicked or cancelled: {join_err}"),
-            }),
+            Err(join_err) => {
+                if !container_id_backstop.trim().is_empty() {
+                    let _ = remove_container_strict(&container_id_backstop).await;
+                }
+                Err(GymFinalizerError::ContainerCleanupFailed {
+                    container_id: container_id_backstop,
+                    detail: format!("shielded finalizer task panicked or cancelled: {join_err}"),
+                })
+            }
         }
     }
 }

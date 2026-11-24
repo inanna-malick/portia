@@ -88,6 +88,12 @@ const fn is_false(b: &bool) -> bool {
     !*b
 }
 
+fn deserialize_null_default_pathbuf<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<PathBuf, D::Error> {
+    Option::<PathBuf>::deserialize(deserializer).map(Option::unwrap_or_default)
+}
+
 /// Dumb-tensor JSON-over-stdio request sent to `portia_qwen_stdio_worker.py` or
 /// `portia_inkling_stdio_worker.py`.
 #[allow(clippy::large_enum_variant)]
@@ -165,13 +171,22 @@ pub enum WorkerRequest {
     },
     /// Stream `48`-visit `Inkling2Loop` activation sidecars directly to `.safetensors` (`ADR-03`, `ADR-10`).
     CaptureVisit48Sidecar {
-        output_safetensors_path: PathBuf,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_safetensors_path: Option<PathBuf>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        emit_output_blob: bool,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         site_steps: Vec<VisitStepIndex>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         spans: Vec<ReplaySuffixSpan>,
         #[serde(default)]
         top_k_coda_logits: usize,
+    },
+    /// Hot-swap or unmount (`cartridge_blob_sha256: None`) the active sidecar cartridge manifest
+    /// from the worker's content-addressable `/blobs/{sha256}` store.
+    ReloadCartridgeBundle {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cartridge_blob_sha256: Option<String>,
     },
     CloneKvSlot {
         src_kv_slot: String,
@@ -183,6 +198,9 @@ pub enum WorkerRequest {
     },
     DropKvSlot {
         kv_slot: String,
+    },
+    DropKvSlotsPrefix {
+        prefix: String,
     },
     PageInactiveSlots {
         active_kv_slots: Vec<KvSlotId>,
@@ -203,8 +221,10 @@ impl WorkerRequest {
     pub fn to_wire_json_with_slot(&self, kv_slot: Option<&str>) -> serde_json::Result<String> {
         let bound_slot = match self {
             Self::RuntimeMetadata
+            | Self::ReloadCartridgeBundle { .. }
             | Self::CloneKvSlot { .. }
             | Self::DropKvSlot { .. }
+            | Self::DropKvSlotsPrefix { .. }
             | Self::PageInactiveSlots { .. } => None,
             Self::GenerateSpan { spec } if spec.kv_slot.is_some() => None,
             Self::GenerateDeflatedSiblings { request } if request.base_turn.kv_slot.is_some() => {
@@ -364,7 +384,10 @@ pub enum WorkerResponse {
         seq_len_after: usize,
     },
     CapturedVisit48Sidecar {
+        #[serde(default, deserialize_with = "deserialize_null_default_pathbuf")]
         output_safetensors_path: PathBuf,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_blob_sha256: Option<String>,
         schema_version: String,
         num_tokens: usize,
         num_visit_steps: usize,
@@ -384,6 +407,10 @@ pub enum WorkerResponse {
         kv_slot: String,
         #[serde(default)]
         existed: bool,
+    },
+    DroppedKvSlots {
+        #[serde(default)]
+        dropped_slots: Vec<String>,
     },
     InactiveSlotsPaged {
         #[serde(default)]
@@ -468,7 +495,10 @@ pub struct InactiveSlotsPagedOutcome {
 /// Outcome of `WorkerRequest::CaptureVisit48Sidecar` (`ADR-03`, `ADR-10`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Visit48SidecarOutcome {
+    #[serde(default, deserialize_with = "deserialize_null_default_pathbuf")]
     pub output_safetensors_path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_blob_sha256: Option<String>,
     pub schema_version: String,
     pub num_tokens: usize,
     pub num_visit_steps: usize,
@@ -521,6 +551,16 @@ pub trait WorkerTransport {
     fn drop_kv_slot(&mut self, _kv_slot: &str) -> Result<bool> {
         Ok(false)
     }
+    /// Drop all `kv_slot` caches whose names start with `prefix`, returning dropped slot IDs.
+    fn drop_kv_slots_prefix(&mut self, _prefix: &str) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+    /// Set or clear an episode-level deadline clamping per-RPC timeouts on transports that support it.
+    fn set_episode_deadline(&mut self, _deadline: Option<std::time::Instant>) {}
+    /// Bind an async cancellation token to abort in-flight HTTP RPCs and fire `/cancel/{slot}`.
+    fn set_cancellation_token(&mut self, _token: tokio_util::sync::CancellationToken) {}
+    /// Best-effort remote decode cancellation for `slot_or_prefix` on HTTP worker transports.
+    fn cancel_slot_or_prefix(&mut self, _slot_or_prefix: &str) {}
     /// Page inactive `kv_slot` caches to pinned host CPU DRAM (`ADR-09`).
     fn page_inactive_slots(
         &mut self,
