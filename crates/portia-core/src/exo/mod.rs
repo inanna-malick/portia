@@ -3,18 +3,24 @@
 //! `Parent=200_044`), Option C gear-shift wire couplers, `ExoForkKind`, and `4`-token collared SWA
 //! splice descriptors (`200_054` reserved as `TOK_IMAGE_PLACEHOLDER`).
 
+pub mod lab_bridge;
 pub mod tml_v0;
 
+pub use lab_bridge::{
+    CaptureSpecItem, CaptureSpecManifest, ExoAnchorKind, HabitatKlResult,
+    HippocraticPreflightReport, NamedTokenSpan, ParquetSafetensorsBundlePaths, PatchEvalArmSpec,
+    PatchEvalArmWeights, PatchEvalPromptItem, PatchEvalSpecManifest, PatchEvalTargetSpec,
+};
 pub use tml_v0::{
     decode_strict_json_object, validate_framed_wire, ExoIsaBranchSpec, ExoPlanGearShiftSpec,
     ExoSamplingParams, FramedWireTokens, KvSlotId, MilliScalar, PlainBpeTokens, ReplaySuffixSpan,
     SnapshotId, TmlReasoningEffort, TmlRouteTag, TokenFramingError, Visit41DeflationWireSpec,
-    DEFAULT_EXO_MAX_TURN_TOKENS, INKLING_COLLAR_TOKENS, INKLING_NATURAL_VOCAB_LIMIT,
-    INKLING_SWA_WINDOW_TOKENS, INKLING_UNPADDED_VOCAB_SIZE, INKLING_VOCAB_SIZE, TOK_CONTENT_IMAGE,
-    TOK_CONTENT_TEXT, TOK_CONTENT_THINKING, TOK_CONTENT_TOOL_ERROR, TOK_CONTENT_XML,
-    TOK_END_MESSAGE, TOK_IMAGE_PLACEHOLDER, TOK_INVOKE_TOOL_JSON, TOK_INVOKE_TOOL_TEXT,
-    TOK_MESSAGE_MODEL, TOK_MESSAGE_SYSTEM, TOK_MESSAGE_TOOL, TOK_MESSAGE_USER,
-    TOK_MODEL_END_SAMPLING,
+    DEFAULT_EXO_MAX_TURN_TOKENS, DEFAULT_MAX_RUT_LAG, INKLING_COLLAR_TOKENS,
+    INKLING_NATURAL_VOCAB_LIMIT, INKLING_SWA_WINDOW_TOKENS, INKLING_UNPADDED_VOCAB_SIZE,
+    INKLING_VOCAB_SIZE, TOK_CONTENT_IMAGE, TOK_CONTENT_TEXT, TOK_CONTENT_THINKING,
+    TOK_CONTENT_TOOL_ERROR, TOK_CONTENT_XML, TOK_END_MESSAGE, TOK_IMAGE_PLACEHOLDER,
+    TOK_INVOKE_TOOL_JSON, TOK_INVOKE_TOOL_TEXT, TOK_MESSAGE_MODEL, TOK_MESSAGE_SYSTEM,
+    TOK_MESSAGE_TOOL, TOK_MESSAGE_USER, TOK_MODEL_END_SAMPLING,
 };
 
 use crate::CartridgeBank;

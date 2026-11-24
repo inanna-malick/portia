@@ -21,9 +21,10 @@ pub use pipes::{
     SharedStdioWorkerHandle, DEFAULT_WORKER_RPC_TIMEOUT_SECS, MAX_WORKER_LINE_BYTES,
 };
 pub use protocol::{
-    CaptureRequest, CaptureValues, CapturedLayerState, ConsumeTokenOutcome, GeneratedSpanOutcome,
-    InactiveSlotsPagedOutcome, PrefillOutcome, ReplayedSnapshotOutcome, SampledTokenOutcome,
-    SplicedKvSlotOutcome, Visit48SidecarOutcome, WorkerRequest, WorkerResponse, WorkerTransport,
+    CaptureRequest, CaptureValues, CapturedLayerState, ClonedKvSlotOutcome, ConsumeTokenOutcome,
+    GeneratedSpanOutcome, InactiveSlotsPagedOutcome, PrefillOutcome, ReplayedSnapshotOutcome,
+    SampledTokenOutcome, SplicedKvSlotOutcome, Visit48SidecarOutcome, WorkerRequest,
+    WorkerResponse, WorkerTransport,
 };
 
 use crate::error::{Result, RuntimeError, WorkerLaunchError};
@@ -340,6 +341,17 @@ impl StdioQwenWorkerClient {
     }
 
     pub fn clone_kv_slot(&mut self, src_slot: &str, dst_slot: &str) -> Result<bool> {
+        self.clone_kv_slot_with_role(src_slot, dst_slot, None, Vec::new())
+            .map(|out| out.existed)
+    }
+
+    pub fn clone_kv_slot_with_role(
+        &mut self,
+        src_slot: &str,
+        dst_slot: &str,
+        dst_role_bank: Option<CartridgeBank>,
+        reprefill_spans: Vec<ReplaySuffixSpan>,
+    ) -> Result<ClonedKvSlotOutcome> {
         let src_trimmed = src_slot.trim();
         let dst_trimmed = dst_slot.trim();
         if dst_trimmed.is_empty() {
@@ -347,22 +359,43 @@ impl StdioQwenWorkerClient {
                 "clone_kv_slot requires a non-empty dst_slot",
             ));
         }
+        let resolved_src = if src_trimmed.is_empty() {
+            "default".to_string()
+        } else {
+            src_trimmed.to_string()
+        };
         let req = WorkerRequest::CloneKvSlot {
-            src_kv_slot: if src_trimmed.is_empty() {
-                "default".to_string()
-            } else {
-                src_trimmed.to_string()
-            },
+            src_kv_slot: resolved_src.clone(),
             dst_kv_slot: dst_trimmed.to_string(),
+            dst_role_bank,
+            reprefill_spans,
         };
         match self.send_raw_rpc_on_slot(None, &req)? {
-            WorkerResponse::KvSlotCloned { existed, .. } => {
+            WorkerResponse::KvSlotCloned {
+                src_kv_slot,
+                dst_kv_slot,
+                existed,
+                reprefilled,
+                seq_len,
+            } => {
                 if existed && dst_trimmed == self.active_kv_slot.as_deref().unwrap_or("default") {
                     self.captured_layer_trace.clear();
                 }
-                Ok(existed)
+                Ok(ClonedKvSlotOutcome {
+                    src_kv_slot,
+                    dst_kv_slot,
+                    existed,
+                    reprefilled,
+                    seq_len,
+                })
             }
-            WorkerResponse::UnknownOp { .. } => Ok(false),
+            WorkerResponse::UnknownOp { .. } => Ok(ClonedKvSlotOutcome {
+                src_kv_slot: resolved_src,
+                dst_kv_slot: dst_trimmed.to_string(),
+                existed: false,
+                reprefilled: false,
+                seq_len: 0,
+            }),
             WorkerResponse::Error { message } => {
                 Err(WorkerFatalError::RemoteWorkerError { message }.into())
             }
@@ -444,6 +477,16 @@ impl WorkerTransport for StdioQwenWorkerClient {
 
     fn clone_kv_slot(&mut self, src_slot: &str, dst_slot: &str) -> Result<bool> {
         Self::clone_kv_slot(self, src_slot, dst_slot)
+    }
+
+    fn clone_kv_slot_with_role(
+        &mut self,
+        src: &str,
+        dst: &str,
+        dst_role_bank: Option<CartridgeBank>,
+        reprefill_spans: Vec<ReplaySuffixSpan>,
+    ) -> Result<ClonedKvSlotOutcome> {
+        Self::clone_kv_slot_with_role(self, src, dst, dst_role_bank, reprefill_spans)
     }
 
     fn drop_kv_slot(&mut self, kv_slot: &str) -> Result<bool> {
@@ -672,6 +715,35 @@ impl WorkerTransport for StdioQwenWorkerClient {
             WorkerResponse::GeneratedSpan { output } => Ok(output),
             other => Err(WorkerFatalError::ProtocolMismatch(format!(
                 "expected GeneratedSpan response, got {other:?}"
+            ))
+            .into()),
+        }
+    }
+
+    fn generate_span_batch(
+        &mut self,
+        mut specs: Vec<ExoIsaTurnRequestSpec>,
+        capture: &CaptureRequest,
+    ) -> Result<Vec<GeneratedSpanOutcome>> {
+        if specs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let eff = self.effective_capture(capture);
+        if !eff.sites.is_empty() {
+            let sites = eff.sites.clone();
+            let include_residual = eff.values.includes_residual();
+            for spec in &mut specs {
+                if spec.capture_sites.is_empty() {
+                    spec.capture_sites = sites.clone();
+                    spec.capture_residual = include_residual;
+                }
+            }
+        }
+        let req = WorkerRequest::GenerateSpanBatch { specs };
+        match self.query_stdio_worker(&req)? {
+            WorkerResponse::GeneratedSpanBatch { outputs } => Ok(outputs),
+            other => Err(WorkerFatalError::ProtocolMismatch(format!(
+                "expected GeneratedSpanBatch response, got {other:?}"
             ))
             .into()),
         }

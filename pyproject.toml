@@ -7,12 +7,14 @@ license = { file = "LICENSE" }
 requires-python = ">=3.11"
 dependencies = [
     "accelerate>=1.2.0",
+    "duckdb>=1.1.0",
     "einops>=0.8.0",
     "hypothesis>=6.100.0",
     "llguidance>=1.0.0",
     "matplotlib>=3.9.0",
     "numpy>=2.1.0",
     "pillow>=11.0.0",
+    "pyarrow>=18.0.0",
     "safetensors>=0.5.0",
     "scikit-learn>=1.5.0",
     "scipy>=1.14.0",

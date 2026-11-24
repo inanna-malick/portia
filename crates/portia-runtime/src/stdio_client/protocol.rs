@@ -89,6 +89,7 @@ const fn is_false(b: &bool) -> bool {
 
 /// Dumb-tensor JSON-over-stdio request sent to `portia_qwen_stdio_worker.py` or
 /// `portia_inkling_stdio_worker.py`.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum WorkerRequest {
@@ -136,6 +137,10 @@ pub enum WorkerRequest {
         #[serde(flatten)]
         spec: ExoIsaTurnRequestSpec,
     },
+    /// 1-RTT `[B, 1, D]` continuous-batch `Inkling` Option C turn decode (`D4`).
+    GenerateSpanBatch {
+        specs: Vec<ExoIsaTurnRequestSpec>,
+    },
     /// Exact `TurnBoundarySnapshot` rollback + chunked suffix prefill (`ADR-08`).
     ReplayFromSnapshot {
         snapshot_id: SnapshotId,
@@ -165,6 +170,10 @@ pub enum WorkerRequest {
     CloneKvSlot {
         src_kv_slot: String,
         dst_kv_slot: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dst_role_bank: Option<CartridgeBank>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        reprefill_spans: Vec<ReplaySuffixSpan>,
     },
     DropKvSlot {
         kv_slot: String,
@@ -192,12 +201,18 @@ impl WorkerRequest {
             | Self::DropKvSlot { .. }
             | Self::PageInactiveSlots { .. } => None,
             Self::GenerateSpan { spec } if spec.kv_slot.is_some() => None,
+            Self::GenerateSpanBatch { specs }
+                if !specs.is_empty() && specs.iter().all(|s| s.kv_slot.is_some()) =>
+            {
+                None
+            }
             Self::ResetSession
             | Self::ResetTaskState
             | Self::Prefill { .. }
             | Self::SampleToken { .. }
             | Self::ConsumeToken { .. }
             | Self::GenerateSpan { .. }
+            | Self::GenerateSpanBatch { .. }
             | Self::ReplayFromSnapshot { .. }
             | Self::SpliceKvSlot { .. }
             | Self::CaptureVisit48Sidecar { .. } => {
@@ -255,6 +270,7 @@ mod available_banks_wire_serde {
 }
 
 /// Dumb-tensor JSON-over-stdio response returned by the Qwen or Inkling stdio worker.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum WorkerResponse {
@@ -318,6 +334,9 @@ pub enum WorkerResponse {
         #[serde(flatten)]
         output: ExoIsaTurnOutput,
     },
+    GeneratedSpanBatch {
+        outputs: Vec<ExoIsaTurnOutput>,
+    },
     ReplayedFromSnapshot {
         snapshot_id: SnapshotId,
         prefix_unchanged_tokens: usize,
@@ -342,6 +361,10 @@ pub enum WorkerResponse {
         dst_kv_slot: String,
         #[serde(default)]
         existed: bool,
+        #[serde(default)]
+        reprefilled: bool,
+        #[serde(default)]
+        seq_len: usize,
     },
     KvSlotDropped {
         kv_slot: String,
@@ -405,6 +428,19 @@ pub struct SplicedKvSlotOutcome {
     pub seq_len_after: usize,
 }
 
+/// Outcome of `WorkerRequest::CloneKvSlot` (`ADR-02`, `D3` cross-role clone + suffix reprefill).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClonedKvSlotOutcome {
+    pub src_kv_slot: String,
+    pub dst_kv_slot: String,
+    #[serde(default)]
+    pub existed: bool,
+    #[serde(default)]
+    pub reprefilled: bool,
+    #[serde(default)]
+    pub seq_len: usize,
+}
+
 /// Outcome of `WorkerRequest::PageInactiveSlots` (`ADR-09`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InactiveSlotsPagedOutcome {
@@ -439,6 +475,30 @@ pub trait WorkerTransport {
     /// Deep-clone `src_slot` into `dst_slot` with isolated KV/DeltaNet tensor storage.
     fn clone_kv_slot(&mut self, _src_slot: &str, _dst_slot: &str) -> Result<bool> {
         Ok(false)
+    }
+    /// Deep-clone `src` into `dst` with optional cross-role `dst_role_bank` re-tagging and
+    /// `reprefill_spans` suffix replay (`D3`).
+    fn clone_kv_slot_with_role(
+        &mut self,
+        src: &str,
+        dst: &str,
+        _dst_role_bank: Option<CartridgeBank>,
+        _reprefill_spans: Vec<ReplaySuffixSpan>,
+    ) -> Result<ClonedKvSlotOutcome> {
+        let src_trimmed = src.trim();
+        let resolved_src = if src_trimmed.is_empty() {
+            "default".to_string()
+        } else {
+            src_trimmed.to_string()
+        };
+        let existed = self.clone_kv_slot(src, dst)?;
+        Ok(ClonedKvSlotOutcome {
+            src_kv_slot: resolved_src,
+            dst_kv_slot: dst.trim().to_string(),
+            existed,
+            reprefilled: false,
+            seq_len: 0,
+        })
     }
     /// Drop `kv_slot` and release its per-slot KV/DeltaNet cache tensors.
     fn drop_kv_slot(&mut self, _kv_slot: &str) -> Result<bool> {
@@ -502,6 +562,18 @@ pub trait WorkerTransport {
         _capture: &CaptureRequest,
     ) -> Result<GeneratedSpanOutcome> {
         Err(WorkerFatalError::UnsupportedSpanRpc { op: "generate_span" }.into())
+    }
+    /// Execute a 1-RTT `[B, 1, D]` continuous-batch `GenerateSpanBatch` RPC (`D4`),
+    /// defaulting to sequential `generate_span` calls on mock/in-memory transports.
+    fn generate_span_batch(
+        &mut self,
+        specs: Vec<ExoIsaTurnRequestSpec>,
+        capture: &CaptureRequest,
+    ) -> Result<Vec<GeneratedSpanOutcome>> {
+        specs
+            .into_iter()
+            .map(|spec| self.generate_span(spec, capture))
+            .collect()
     }
     /// Roll back to `snapshot_id` and chunk-prefill `suffix_spans` (`ADR-08`).
     fn replay_from_snapshot(

@@ -298,6 +298,9 @@ impl WorkerTransport for MockExoWorker {
             spans,
             seq_len_after,
             captured_sites: BTreeMap::new(),
+            l23_clause_attn_mass: Vec::new(),
+            v41_whitened_max_lag4_cos: None,
+            visit41_anchor_id: None,
         })
     }
 
@@ -1342,6 +1345,9 @@ impl WorkerTransport for RealBpeShadowWorker {
             spans,
             seq_len_after,
             captured_sites: BTreeMap::new(),
+            l23_clause_attn_mass: Vec::new(),
+            v41_whitened_max_lag4_cos: None,
+            visit41_anchor_id: None,
         })
     }
 

@@ -27,12 +27,15 @@ pub use dom::{
 };
 pub use error::{ActorIdError, HarnessInternalError, ModelVisibleToolError, RelPathError};
 pub use portia_core::exo::{
-    Collar4SpliceWireSpec, ExoChannel, ExoForkKind, ExoIsaBranchSpec, ExoPlanGearShiftSpec,
-    ExoRoleEnvelope, ExoSamplingParams, ExoSpliceReceipt, ExoSpliceRegime, FramedWireTokens,
-    KvSlotId, PlainBpeTokens, TokenFramingError, Visit41DeflationWireSpec,
-    DEFAULT_EXO_KERNEL_CARD, DEFAULT_EXO_MAX_TURN_TOKENS, EXO_TOOL_DECLARE_XML,
-    INKLING_COLLAR_TOKENS, INKLING_NATURAL_VOCAB_LIMIT, INKLING_SWA_WINDOW_TOKENS,
-    INKLING_UNPADDED_VOCAB_SIZE, INKLING_VOCAB_SIZE,
+    CaptureSpecItem, CaptureSpecManifest, Collar4SpliceWireSpec, ExoAnchorKind, ExoChannel,
+    ExoForkKind, ExoIsaBranchSpec, ExoPlanGearShiftSpec, ExoRoleEnvelope, ExoSamplingParams,
+    ExoSpliceReceipt, ExoSpliceRegime, FramedWireTokens, HabitatKlResult,
+    HippocraticPreflightReport, KvSlotId, NamedTokenSpan, ParquetSafetensorsBundlePaths,
+    PatchEvalArmSpec, PatchEvalArmWeights, PatchEvalPromptItem, PatchEvalSpecManifest,
+    PatchEvalTargetSpec, PlainBpeTokens, TokenFramingError, Visit41DeflationWireSpec,
+    DEFAULT_EXO_KERNEL_CARD, DEFAULT_EXO_MAX_TURN_TOKENS, DEFAULT_MAX_RUT_LAG,
+    EXO_TOOL_DECLARE_XML, INKLING_COLLAR_TOKENS, INKLING_NATURAL_VOCAB_LIMIT,
+    INKLING_SWA_WINDOW_TOKENS, INKLING_UNPADDED_VOCAB_SIZE, INKLING_VOCAB_SIZE,
 };
 pub use portia_core::ExoRoleStance;
 pub use sandbox::{

@@ -270,6 +270,7 @@ fn episode_state_coalgebra_freeform_turn0_visit41_and_pending_replay_are_exact()
         gamma: 1.0,
         prior_whitened_vectors: vec![vec![1.0, 0.0], vec![0.0, 1.0]],
         rut_cosine_threshold: Some(0.85),
+        ..Visit41DeflationWireSpec::default()
     };
     let mut ep_state = ExoEpisodeState {
         epistemic: ExoEpistemicState {
@@ -282,6 +283,9 @@ fn episode_state_coalgebra_freeform_turn0_visit41_and_pending_replay_are_exact()
         effort: TmlReasoningEffort::XHigh099,
         strip_completed_thinking_from_kv: false,
         visit41_deflator_template: Some(deflator_template.clone()),
+        clause_token_spans: Vec::new(),
+        uncommitted_dirty_paths: Vec::new(),
+        dirty_base_rev_short: None,
     };
 
     let spec = ep_state.open_turn_spec(3).expect("open_turn_spec");

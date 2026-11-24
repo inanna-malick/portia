@@ -18,7 +18,7 @@ use crate::dom::{
     compute_collar4_splice_plan, evaluate_fold_program, Collar4SplicePlan, ContextTree, FoldProgram,
 };
 use crate::error::ModelVisibleToolError;
-use crate::types::{ExoToolOutcome, FileSpanExcerpt, LineSpanSpec};
+use crate::types::{ExoToolOutcome, FileSpanExcerpt, LineSpanSpec, WorkspaceRelPath};
 use portia_core::exo::{
     ExoChannel, ExoRoleEnvelope, ExoSamplingParams, FramedWireTokens, PlainBpeTokens, SnapshotId,
     TmlReasoningEffort, Visit41DeflationWireSpec, DEFAULT_EXO_MAX_TURN_TOKENS,
@@ -139,6 +139,12 @@ pub struct ExoEpisodeState {
     pub strip_completed_thinking_from_kv: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visit41_deflator_template: Option<Visit41DeflationWireSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clause_token_spans: Vec<(usize, usize)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uncommitted_dirty_paths: Vec<WorkspaceRelPath>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dirty_base_rev_short: Option<String>,
 }
 
 impl ExoEpisodeState {
@@ -150,6 +156,9 @@ impl ExoEpisodeState {
             effort: TmlReasoningEffort::XHigh099,
             strip_completed_thinking_from_kv: false,
             visit41_deflator_template: None,
+            clause_token_spans: Vec::new(),
+            uncommitted_dirty_paths: Vec::new(),
+            dirty_base_rev_short: None,
         }
     }
 
@@ -248,6 +257,9 @@ impl CoalgebraDomainEnv<InklingExoIsaProtocol> for ExoEpisodeState {
             save_post_turn_snapshot: Some(SnapshotId::new(format!("post_t{turn_index}"))),
             capture_sites: Vec::new(),
             capture_residual: false,
+            clause_token_spans: self.clause_token_spans.clone(),
+            capture_anchor_kinds: Vec::new(),
+            states_safetensors_out: None,
         })
     }
 

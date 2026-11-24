@@ -399,6 +399,9 @@ impl CoalgebraDomainEnv<InklingExoIsaProtocol> for MockInklingEnv {
             save_post_turn_snapshot: Some(SnapshotId::new(format!("post-t{turn_index}"))),
             capture_sites: self.capture_sites.clone(),
             capture_residual: true,
+            clause_token_spans: Vec::new(),
+            capture_anchor_kinds: Vec::new(),
+            states_safetensors_out: None,
         })
     }
 
@@ -566,6 +569,9 @@ impl MockInklingWorker {
             spans,
             seq_len_after: 64,
             captured_sites,
+            l23_clause_attn_mass: Vec::new(),
+            v41_whitened_max_lag4_cos: None,
+            visit41_anchor_id: None,
         });
     }
 
@@ -641,6 +647,9 @@ impl MockInklingWorker {
             spans,
             seq_len_after: 80,
             captured_sites: BTreeMap::new(),
+            l23_clause_attn_mass: Vec::new(),
+            v41_whitened_max_lag4_cos: None,
+            visit41_anchor_id: None,
         });
     }
 }

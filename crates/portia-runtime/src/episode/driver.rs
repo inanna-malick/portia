@@ -27,6 +27,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 
 /// Single external GPU, sandbox, or operator reply recorded along an [`EpisodeStep`] execution (`ADR-11`).
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "effect", content = "reply", rename_all = "snake_case")]
 pub enum RecordedEffectReply<Obs, EnvState> {
@@ -244,6 +245,9 @@ fn reconstruct_span_reply_from_wire(
         spans,
         seq_len_after,
         captured_sites,
+        l23_clause_attn_mass: Vec::new(),
+        v41_whitened_max_lag4_cos: None,
+        visit41_anchor_id: None,
     })
 }
 

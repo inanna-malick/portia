@@ -416,6 +416,7 @@ impl<P: WireProtocol> IndexedContinuation<GenerateSpanReply> for TurnSpanCont<P>
 
 /// Pure, zero-I/O turn-level step frame parameterized over `P: WireProtocol` (`ADR-05`).
 #[must_use]
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum TurnCoalgebraStep<P: WireProtocol> {
     Prefill {

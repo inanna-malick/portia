@@ -869,6 +869,7 @@ where
                 gamma: 1.0,
                 prior_whitened_vectors: qr_basis.clone(),
                 rut_cosine_threshold: Some(0.98),
+                ..Visit41DeflationWireSpec::default()
             })
         };
 

@@ -4,7 +4,7 @@
 use super::{RelayDispatchStyle, WireProtocol};
 use crate::coords::{CapturedLayerState, LoopSiteCoord, SiteMap};
 use crate::exo::{
-    decode_strict_json_object, validate_framed_wire, ExoChannel, ExoIsaBranchSpec,
+    decode_strict_json_object, validate_framed_wire, ExoAnchorKind, ExoChannel, ExoIsaBranchSpec,
     ExoPlanGearShiftSpec, ExoSamplingParams, KvSlotId, SnapshotId, TmlReasoningEffort,
     Visit41DeflationWireSpec, DEFAULT_EXO_MAX_TURN_TOKENS, INKLING_NATURAL_VOCAB_LIMIT,
     INKLING_UNPADDED_VOCAB_SIZE, TOK_CONTENT_TEXT, TOK_CONTENT_THINKING, TOK_END_MESSAGE,
@@ -15,6 +15,7 @@ use crate::relay::{BankResolutionPolicy, CompletedRelayTurn, PenSpanRecord, Rela
 use crate::{CartridgeBank, CoreProtocolError, ExoRoleStance, PenOwner, RouteTag};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 
 const fn default_orient_bank() -> CartridgeBank {
     CartridgeBank::OrientTrunk
@@ -60,6 +61,12 @@ pub struct ExoIsaTurnRequestSpec {
     pub capture_sites: Vec<LoopSiteCoord>,
     #[serde(default)]
     pub capture_residual: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clause_token_spans: Vec<(usize, usize)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capture_anchor_kinds: Vec<ExoAnchorKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub states_safetensors_out: Option<PathBuf>,
 }
 
 impl Default for ExoIsaTurnRequestSpec {
@@ -78,6 +85,9 @@ impl Default for ExoIsaTurnRequestSpec {
             save_post_turn_snapshot: None,
             capture_sites: Vec::new(),
             capture_residual: false,
+            clause_token_spans: Vec::new(),
+            capture_anchor_kinds: Vec::new(),
+            states_safetensors_out: None,
         }
     }
 }
@@ -105,6 +115,12 @@ pub struct ExoIsaTurnOutput {
         with = "crate::coords::keyed_by_site"
     )]
     pub captured_sites: SiteMap<CapturedLayerState>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub l23_clause_attn_mass: Vec<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v41_whitened_max_lag4_cos: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visit41_anchor_id: Option<i64>,
 }
 
 /// Internal turn state owned by `RelayMachine<InklingExoIsaProtocol>`.

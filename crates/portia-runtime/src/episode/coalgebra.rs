@@ -941,6 +941,7 @@ impl<P: WireProtocol, Obs: EpisodeObservation<P>, EnvState: EpisodeEnvCoalgebra<
 
 /// Pure, zero-I/O episode coalgebra step parameterized over `P: WireProtocol` (`ADR-05`).
 #[must_use]
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum EpisodeStep<P: WireProtocol = QwenChatMlProtocol, Obs = (), EnvState = ()> {
     Prefill {

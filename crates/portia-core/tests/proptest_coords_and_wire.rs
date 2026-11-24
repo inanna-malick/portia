@@ -530,6 +530,9 @@ proptest! {
             save_post_turn_snapshot: None,
             capture_sites: Vec::new(),
             capture_residual: false,
+            clause_token_spans: Vec::new(),
+            capture_anchor_kinds: Vec::new(),
+            states_safetensors_out: None,
         };
 
         let step = InklingExoIsaProtocol::begin_turn_coalgebra(
@@ -680,6 +683,9 @@ proptest! {
             spans: with_img_tok,
             seq_len_after: 42,
             captured_sites: BTreeMap::new(),
+            l23_clause_attn_mass: Vec::new(),
+            v41_whitened_max_lag4_cos: None,
+            visit41_anchor_id: None,
         };
         prop_assert!(
             InklingExoIsaProtocol::finalize_span_output(
@@ -701,6 +707,9 @@ proptest! {
             spans,
             seq_len_after: 42,
             captured_sites: BTreeMap::new(),
+            l23_clause_attn_mass: Vec::new(),
+            v41_whitened_max_lag4_cos: None,
+            visit41_anchor_id: None,
         };
 
         let TurnCoalgebraStep::Complete(completed) = cont.resume(reply).expect("valid span turn") else {
@@ -756,6 +765,9 @@ proptest! {
             spans: built_spans,
             seq_len_after: 48,
             captured_sites: BTreeMap::new(),
+            l23_clause_attn_mass: Vec::new(),
+            v41_whitened_max_lag4_cos: None,
+            visit41_anchor_id: None,
         };
         let finalized_built = InklingExoIsaProtocol::finalize_span_output(
             &BankResolutionPolicy::AllRequestedMounted,

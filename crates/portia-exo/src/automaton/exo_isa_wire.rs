@@ -180,13 +180,25 @@ pub fn build_exo_isa_branches(
 fn strip_leading_fold_hud(raw: &str) -> &str {
     let mut cur = raw.trim_start();
     while cur.starts_with("[kv=") {
-        let Some(close_idx) = cur.find(']') else {
+        let mut depth = 0usize;
+        let mut close_idx = None;
+        for (idx, ch) in cur.char_indices() {
+            if ch == '\n' {
+                break;
+            } else if ch == '[' {
+                depth += 1;
+            } else if ch == ']' {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    close_idx = Some(idx);
+                    break;
+                }
+            }
+        }
+        let Some(end_idx) = close_idx else {
             break;
         };
-        if cur[..close_idx].contains('\n') {
-            break;
-        }
-        cur = cur[close_idx + 1..].trim_start();
+        cur = cur[end_idx + 1..].trim_start();
     }
     cur
 }

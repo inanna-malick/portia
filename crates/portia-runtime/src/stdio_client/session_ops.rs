@@ -74,6 +74,7 @@ impl StdioQwenWorkerClient {
                 | WorkerResponse::SampledToken { .. }
                 | WorkerResponse::ConsumedToken { .. }
                 | WorkerResponse::GeneratedSpan { .. }
+                | WorkerResponse::GeneratedSpanBatch { .. }
                 | WorkerResponse::ReplayedFromSnapshot { .. }
                 | WorkerResponse::KvSlotSpliced { .. }
                 | WorkerResponse::CapturedVisit48Sidecar { .. }

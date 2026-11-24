@@ -117,6 +117,8 @@ fn worker_request_and_response_serde_roundtrip_multi_layer_capture_and_aliases()
     let clone_req = WorkerRequest::CloneKvSlot {
         src_kv_slot: "trunk".to_string(),
         dst_kv_slot: "branch_a".to_string(),
+        dst_role_bank: None,
+        reprefill_spans: Vec::new(),
     };
     let clone_wire = clone_req
         .to_wire_json_with_slot(Some("ambient_ignored"))
@@ -137,6 +139,8 @@ fn worker_request_and_response_serde_roundtrip_multi_layer_capture_and_aliases()
         src_kv_slot: "trunk".to_string(),
         dst_kv_slot: "branch_a".to_string(),
         existed: true,
+        reprefilled: false,
+        seq_len: 0,
     };
     let clone_resp_json = serde_json::to_value(&clone_resp).expect("ser clone resp");
     assert_eq!(
@@ -145,7 +149,9 @@ fn worker_request_and_response_serde_roundtrip_multi_layer_capture_and_aliases()
             "status": "kv_slot_cloned",
             "src_kv_slot": "trunk",
             "dst_kv_slot": "branch_a",
-            "existed": true
+            "existed": true,
+            "reprefilled": false,
+            "seq_len": 0
         })
     );
     let clone_resp_back: WorkerResponse =

@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
 use std::fmt;
+use std::path::PathBuf;
 
 pub const INKLING_VOCAB_SIZE: usize = 201_024;
 pub const INKLING_UNPADDED_VOCAB_SIZE: usize = 200_058;
@@ -263,6 +264,13 @@ impl Default for ExoSamplingParams {
     }
 }
 
+/// Default lag horizon (`1..=4`) for whitened `Visit-41` cosine rut detection.
+pub const DEFAULT_MAX_RUT_LAG: usize = 4;
+
+const fn default_max_rut_lag() -> usize {
+    DEFAULT_MAX_RUT_LAG
+}
+
 /// `Visit-41` (`Pass 3 layers.17`, site `"17@2"`) `SymmetricQrDeflator` wire configuration
 /// for breaking debugging ruts and mining orthogonal `t - 1` sibling forks.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -272,6 +280,12 @@ pub struct Visit41DeflationWireSpec {
     pub prior_whitened_vectors: Vec<Vec<f32>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rut_cosine_threshold: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec_sha16: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub safetensors_path: Option<PathBuf>,
+    #[serde(default = "default_max_rut_lag")]
+    pub max_rut_lag: usize,
 }
 
 impl Default for Visit41DeflationWireSpec {
@@ -280,6 +294,9 @@ impl Default for Visit41DeflationWireSpec {
             gamma: 1.0,
             prior_whitened_vectors: Vec::new(),
             rut_cosine_threshold: Some(0.98),
+            spec_sha16: None,
+            safetensors_path: None,
+            max_rut_lag: DEFAULT_MAX_RUT_LAG,
         }
     }
 }

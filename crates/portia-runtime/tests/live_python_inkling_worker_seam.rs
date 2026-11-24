@@ -282,6 +282,9 @@ impl CoalgebraDomainEnv<InklingExoIsaProtocol> for LiveSeamExoEnv {
                 Vec::new()
             },
             capture_residual: turn_index == 0,
+            clause_token_spans: Vec::new(),
+            capture_anchor_kinds: Vec::new(),
+            states_safetensors_out: None,
         })
     }
 
@@ -491,6 +494,9 @@ fn build_synthetic_option_c_turns(
         ],
         seq_len_after: 40,
         captured_sites: sites,
+        l23_clause_attn_mass: Vec::new(),
+        v41_whitened_max_lag4_cos: None,
+        visit41_anchor_id: None,
     };
 
     let t1 = ExoIsaTurnOutput {
@@ -558,6 +564,9 @@ fn build_synthetic_option_c_turns(
         ],
         seq_len_after: 60,
         captured_sites: BTreeMap::new(),
+        l23_clause_attn_mass: Vec::new(),
+        v41_whitened_max_lag4_cos: None,
+        visit41_anchor_id: None,
     };
 
     VecDeque::from([t0, t1])

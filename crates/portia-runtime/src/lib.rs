@@ -42,10 +42,10 @@ pub use stdio_client::{
     resolve_default_cartridge_label_for_model, resolve_default_worker_argv,
     resolve_default_worker_command, resolve_explicit_cartridge_against_roots,
     spawn_configured_worker, validate_explicit_cartridge_path, CaptureRequest, CaptureValues,
-    CapturedLayerState, CartridgeSelection, ConsumeTokenOutcome, GeneratedSpanOutcome,
-    InactiveSlotsPagedOutcome, MountedCartridgeState, PrefillOutcome, ReplayedSnapshotOutcome,
-    RuntimeProvenance, SampledTokenOutcome, SplicedKvSlotOutcome, StdioQwenWorkerClient,
-    Visit48SidecarOutcome, WorkerRequest, WorkerResponse, WorkerTransport,
+    CapturedLayerState, CartridgeSelection, ClonedKvSlotOutcome, ConsumeTokenOutcome,
+    GeneratedSpanOutcome, InactiveSlotsPagedOutcome, MountedCartridgeState, PrefillOutcome,
+    ReplayedSnapshotOutcome, RuntimeProvenance, SampledTokenOutcome, SplicedKvSlotOutcome,
+    StdioQwenWorkerClient, Visit48SidecarOutcome, WorkerRequest, WorkerResponse, WorkerTransport,
     DEFAULT_WORKER_RPC_TIMEOUT_SECS, MAX_WORKER_LINE_BYTES,
 };
 pub use wire::{
