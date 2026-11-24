@@ -1,9 +1,17 @@
 """Dumb-tensor `48`-visit `Inkling2Loop` JSON-over-stdio worker package (`ADR-01`, `ADR-03`, `ADR-06`, `ADR-08`, `ADR-10`)."""
 from __future__ import annotations
 
-from .attention_kernels import SplitLseGlobalAttention, SwaRingAttention
+from .attention_kernels import (
+    ExpertsSyncFreePatchHandle,
+    SplitLseGlobalAttention,
+    SwaRingAttention,
+    inkling_experts_bmm_forward,
+    inkling_experts_grouped_mm_forward,
+    patch_inkling_experts_sync_free,
+)
 from .batching import ContinuousStepBatcher, InklingHttpDaemon, run_inkling_http_daemon
 from .deflation import (
+    DEFAULT_CARRIER_SPIKE_RMS_CLIP,
     DEFAULT_MAX_RUT_LAG,
     INKLING_CARRIER_OUTLIER_COORDS,
     CachedDeflationBasis,
@@ -20,6 +28,7 @@ from .deflation import (
     fit_symmetric_qr_deflator,
     load_deflation_safetensors_cached,
     qr_deflation_spectral_norm,
+    save_deflation_safetensors,
     shannon_entropy_weighted_kl,
     whiten_visit41_vector,
 )
@@ -57,9 +66,11 @@ __all__ = [
     "CachedDeflationBasis",
     "ConformalGateSpec",
     "ContinuousStepBatcher",
+    "DEFAULT_CARRIER_SPIKE_RMS_CLIP",
     "DEFAULT_MAX_RUT_LAG",
     "EXO_CHANNEL_TOKEN_IDS",
     "EXO_CHANNEL_TOKEN_STRINGS",
+    "ExpertsSyncFreePatchHandle",
     "INKLING_CARRIER_OUTLIER_COORDS",
     "INKLING_COLLAR_TOKENS",
     "InklingHttpDaemon",
@@ -90,12 +101,16 @@ __all__ = [
     "fit_ledoit_wolf",
     "fit_symmetric_qr_deflator",
     "handle_inkling_worker_request",
+    "inkling_experts_bmm_forward",
+    "inkling_experts_grouped_mm_forward",
     "load_deflation_safetensors_cached",
+    "patch_inkling_experts_sync_free",
     "precompensate_w_down_for_shortconv",
     "project_vocab_rows_to_inkling_hypersphere",
     "qr_deflation_spectral_norm",
     "run_inkling_http_daemon",
     "run_self_test",
+    "save_deflation_safetensors",
     "shannon_entropy_weighted_kl",
     "softcapped_gate_zener",
     "strip_completed_thinking_spans",

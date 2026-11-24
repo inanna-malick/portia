@@ -4,6 +4,7 @@ true Block-4 (`layers.18..23 + final_input`) Goodfire `Coda-Lens`, `4`-channel `
 `L23 sink_proj` post-sink clause attention, and `LLMatcher` `FirstUnforcedLocus` (`ADR-03`, `ADR-10`)."""
 from __future__ import annotations
 
+from collections.abc import Iterable
 import copy
 import hashlib
 import json
@@ -15,7 +16,21 @@ from worker_common.grammar import INKLING_NATURAL_VOCAB_LIMIT
 
 PORTIA_INKLING_VISIT48_SCHEMA_V1: str = "portia-inkling-visit48-v1"
 CODA_LOGIT_CHUNK_TOKENS: int = 16
+L23_ATTN_QUERY_CHUNK_TOKENS: int = 16
 TOP_OUTLIER_COORDS: int = 16
+
+
+def _clone_cache_for_indices(base_cache: Any, mutable_indices: Iterable[int]) -> Any:
+    """Shallow-copy `DynamicCache` and deep-copy only `mutable_indices` layers (`0` full-48 cache copies)."""
+    if base_cache is None:
+        return None
+    shell = copy.copy(base_cache)
+    layers = list(base_cache.layers)
+    for idx in mutable_indices:
+        if 0 <= int(idx) < len(layers):
+            layers[int(idx)] = copy.deepcopy(base_cache.layers[int(idx)])
+    shell.layers = layers
+    return shell
 
 
 def _compute_block_attn_alpha_5tower(block_attn_mod: Any, block_states: Any, partial_state: Any) -> Any:
@@ -66,16 +81,21 @@ def _compute_l23_clause_attn_with_sink(
     cache_for_l23: Any,
     cache_layer_idx: int,
     captured_len: int,
+    *,
+    query_chunk_tokens: int = L23_ATTN_QUERY_CHUNK_TOKENS,
 ) -> Any:
-    """Compute `[H_q, T, T + 1]` causal clause attention + trailing sink column on coda `L23`."""
+    """Compute `[H_q, T, T + 1]` causal clause attention + trailing sink column on coda `L23`
+    in bounded `<= 16`-row query chunks (`0` `[24, T, T]` multi-GB GPU allocations)."""
     import torch
     import torch.nn.functional as F
     from transformers.models.inkling2_loop.modeling_inkling2_loop import repeat_kv
 
-    q_states = attn_mod.q_proj(q_in, position_ids)
+    dev = next(attn_mod.parameters()).device
+    dtype = next(attn_mod.parameters()).dtype
+    pos_dev = position_ids.to(device=dev)
     cache_offset = cache_layer_idx - int(attn_mod.layer_idx)
-    k_new = attn_mod.k_proj(k_in, cache=cache_for_l23, cache_offset=cache_offset)
-    v_new = attn_mod.v_proj(v_in, cache=cache_for_l23, cache_offset=cache_offset)
+    k_new = attn_mod.k_proj(k_in.to(device=dev, dtype=dtype), cache=cache_for_l23, cache_offset=cache_offset)
+    v_new = attn_mod.v_proj(v_in.to(device=dev, dtype=dtype), cache=cache_for_l23, cache_offset=cache_offset)
     if cache_for_l23 is not None:
         k_full, _ = cache_for_l23.update(k_new, v_new, cache_layer_idx)
     else:
@@ -84,24 +104,30 @@ def _compute_l23_clause_attn_with_sink(
     kv_total = int(k_full.shape[2])
     q_len = int(q_in.shape[1])
     kv_offset = kv_total - q_len
-    q_pos = position_ids[0]
-    kv_pos = torch.arange(kv_total, device=q_in.device, dtype=q_pos.dtype)
-    rel_dist = q_pos[:, None] - kv_pos[None, :]
+    kv_pos = torch.arange(kv_total, device=dev, dtype=pos_dev.dtype)
+    k_rep_t = repeat_kv(k_full, int(attn_mod.num_key_value_groups)).float().transpose(2, 3)
+    scale = float(attn_mod.scaling)
+    step = max(1, int(query_chunk_tokens))
 
-    pos_bias = attn_mod.relative_position_bias(q_in, rel_dist, position_ids)
-    sinks = attn_mod.sink_proj(q_in).transpose(1, 2).unsqueeze(-1)
+    out_chunks: list[torch.Tensor] = []
+    for q_lo in range(0, q_len, step):
+        q_hi = min(q_len, q_lo + step)
+        q_sub = q_in[:, q_lo:q_hi, :].to(device=dev, dtype=dtype)
+        pos_sub = pos_dev[:, q_lo:q_hi]
+        q_states_sub = attn_mod.q_proj(q_sub, pos_sub)
+        rel_dist_sub = pos_sub[0][:, None] - kv_pos[None, :]
+        pos_bias_sub = attn_mod.relative_position_bias(q_sub, rel_dist_sub, pos_sub)
+        sinks_sub = attn_mod.sink_proj(q_sub).transpose(1, 2).unsqueeze(-1)
 
-    k_rep = repeat_kv(k_full, int(attn_mod.num_key_value_groups))
-    scores = torch.matmul(q_states.float(), k_rep.float().transpose(2, 3)) * float(attn_mod.scaling)
-    scores = scores + pos_bias.float()
-    causal_disallow = rel_dist < 0
-    scores = scores.masked_fill(causal_disallow[None, None, :, :], float("-inf"))
+        scores_sub = torch.matmul(q_states_sub.float(), k_rep_t) * scale
+        scores_sub = scores_sub + pos_bias_sub.float()
+        scores_sub = scores_sub.masked_fill((rel_dist_sub < 0)[None, None, :, :], float("-inf"))
+        probs_sub = F.softmax(torch.cat([scores_sub, sinks_sub.float()], dim=-1), dim=-1)[0]
+        clause_sub = probs_sub[:, :, kv_offset : kv_offset + captured_len]
+        sink_sub = probs_sub[:, :, -1:]
+        out_chunks.append(torch.cat([clause_sub, sink_sub], dim=-1).detach().cpu().to(torch.float32))
 
-    combined = torch.cat([scores, sinks.float()], dim=-1)
-    probs = F.softmax(combined, dim=-1)[0]  # [H_q, q_len, kv_total + 1]
-    clause_slice = probs[:, :, kv_offset : kv_offset + captured_len]
-    sink_col = probs[:, :, -1:]
-    return torch.cat([clause_slice, sink_col], dim=-1).detach().cpu().to(torch.float32)
+    return torch.cat(out_chunks, dim=1)
 
 
 def _chunked_softcapped_topk_logits(
@@ -136,7 +162,7 @@ def _run_coda_block4_from_visit(
     b_seq: Any,
     *,
     base_cache: Any,
-    coda_stage_caches: dict[int, Any],
+    stage_source_cache: Any | None = None,
     span_slices: list[tuple[int, int, str]],
 ) -> Any:
     """Run remaining Coda Block 4 (`layers[start..24] + final_input + norm`) for Goodfire `Coda-Lens`."""
@@ -164,11 +190,17 @@ def _run_coda_block4_from_visit(
 
     if v_step < coda_first_visit:
         start_layer = loop_end
-        coda_cache = copy.deepcopy(base_cache)
+        src_cache = base_cache
     else:
         coda_offset = v_step - coda_first_visit
         start_layer = loop_end + coda_offset + 1
-        coda_cache = copy.deepcopy(coda_stage_caches[v_step])
+        src_cache = stage_source_cache if stage_source_cache is not None else base_cache
+
+    mutable_coda_indices = [
+        visit_to_cache_idx(coda_first_visit + (l_idx - loop_end), topology)
+        for l_idx in range(start_layer, n_layers)
+    ]
+    coda_cache = _clone_cache_for_indices(src_cache, mutable_coda_indices)
     enforce_no_record_past(coda_cache)
 
     s_len = int(h_seq.shape[1])
@@ -368,7 +400,7 @@ def capture_visit48_safetensors(
             if (sp["token_ids"] if isinstance(sp, dict) else sp.token_ids)
         ]
         if slot.cache is not None and slot.session_token_ids:
-            work_cache = copy.deepcopy(slot.cache)
+            work_cache = _clone_cache_for_indices(slot.cache, ())
             enforce_no_record_past(work_cache)
         else:
             work_cache = create_inkling_loop_cache(engine.text_config)
@@ -391,28 +423,39 @@ def capture_visit48_safetensors(
     n_layers = int(cfg.num_hidden_layers)
     coda_first_visit = total_steps - (n_layers - loop_end)
 
-    pre_capture_base_cache = copy.deepcopy(work_cache)
-    l23_base_cache = copy.deepcopy(work_cache)
+    pre_capture_base_cache = work_cache
+    l23_c_idx = visit_to_cache_idx(total_steps - 1, topology)
+    l23_base_cache = _clone_cache_for_indices(pre_capture_base_cache, (l23_c_idx,))
 
-    per_step_hidden: list[list[torch.Tensor]] = [[] for _ in range(total_steps)]
-    per_step_b_next_dev: list[list[torch.Tensor]] = [[] for _ in range(total_steps)]
-    per_step_z_pre: list[list[torch.Tensor]] = [[] for _ in range(total_steps)]
-    per_step_d_attn: list[list[torch.Tensor]] = [[] for _ in range(total_steps)]
-    per_step_d_mlp: list[list[torch.Tensor]] = [[] for _ in range(total_steps)]
-    per_step_sidecar_delta: list[list[torch.Tensor]] = [[] for _ in range(total_steps)]
-    per_step_h_delta: list[list[torch.Tensor]] = [[] for _ in range(total_steps)]
-    per_step_msg_norms: list[list[torch.Tensor]] = [[] for _ in range(total_steps)]
-    per_step_msg_beta23: list[list[torch.Tensor]] = [[] for _ in range(total_steps)]
-    per_step_router_idx: list[list[torch.Tensor]] = [[] for _ in range(total_steps)]
-    per_step_router_w: list[list[torch.Tensor]] = [[] for _ in range(total_steps)]
-    per_step_blk_alpha: list[list[torch.Tensor]] = [[] for _ in range(total_steps)]
+    b_cpu_dtype = torch.bfloat16 if dtype == torch.bfloat16 else torch.float32
+    per_step_hidden: list[torch.Tensor | None] = [None] * total_steps
+    per_step_b_next_cpu: list[torch.Tensor | None] = [None] * total_steps
+    per_step_z_pre: list[torch.Tensor | None] = [None] * total_steps
+    per_step_d_attn: list[torch.Tensor | None] = [None] * total_steps
+    per_step_d_mlp: list[torch.Tensor | None] = [None] * total_steps
+    per_step_sidecar_delta: list[torch.Tensor | None] = [None] * total_steps
+    per_step_h_delta: list[torch.Tensor | None] = [None] * total_steps
+    per_step_msg_norms: list[torch.Tensor | None] = [None] * total_steps
+    per_step_msg_beta23: list[torch.Tensor | None] = [None] * total_steps
+    per_step_router_idx: list[torch.Tensor | None] = [None] * total_steps
+    per_step_router_w: list[torch.Tensor | None] = [None] * total_steps
+    per_step_blk_alpha: list[torch.Tensor | None] = [None] * total_steps
 
-    l23_q_inputs: list[torch.Tensor] = []
-    l23_k_inputs: list[torch.Tensor] = []
-    l23_v_inputs: list[torch.Tensor] = []
-    l23_pos_chunks: list[torch.Tensor] = []
+    l23_q_in_cpu: torch.Tensor | None = None
+    l23_k_in_cpu: torch.Tensor | None = None
+    l23_v_in_cpu: torch.Tensor | None = None
+    l23_pos_cpu: torch.Tensor | None = None
+
     span_slices: list[tuple[int, int, str]] = []
+    span_cursor = 0
+    for sp in norm_spans:
+        bank_key = engine.sidecar_bank.resolve_bank_key(sp["bank"])
+        s_len_sp = len(sp["token_ids"])
+        span_slices.append((span_cursor, span_cursor + s_len_sp, bank_key))
+        span_cursor += s_len_sp
+    has_any_sidecar = any(engine.sidecar_bank.has_active_sidecar(bk) for _, _, bk in span_slices)
 
+    from torch.utils.checkpoint import checkpoint
     from transformers.masking_utils import (
         create_causal_mask,
         create_recurrent_attention_mask,
@@ -420,28 +463,26 @@ def capture_visit48_safetensors(
     )
     from transformers.models.inkling2_loop.modeling_inkling2_loop import get_relative_distance
 
-    with torch.enable_grad():
-        retained_h_outs: list[list[torch.Tensor]] = [[] for _ in range(total_steps)]
-        final_normed_chunks: list[torch.Tensor] = []
-        span_cursor = 0
+    saved_param_req_grad: list[tuple[torch.nn.Parameter, bool]] = [
+        (p, bool(p.requires_grad)) for p in engine.model.parameters()
+    ]
+    for p, _ in saved_param_req_grad:
+        p.requires_grad_(False)
 
-        for sp in norm_spans:
-            bank_key = engine.sidecar_bank.resolve_bank_key(sp["bank"])
-            tids = sp["token_ids"]
-            s_len = len(tids)
-            span_slices.append((span_cursor, span_cursor + s_len, bank_key))
-            span_cursor += s_len
-
-            input_ids = torch.tensor([tids], dtype=torch.long, device=dev)
-            past_seen = int(work_cache.get_seq_length())
-            pos_ids = (torch.arange(s_len, device=dev, dtype=torch.long) + past_seen).unsqueeze(0)
-            inputs_embeds = tm.embed_tokens(input_ids)
+    try:
+        total_toks = len(all_token_ids)
+        with torch.enable_grad():
+            retained_h_outs: list[torch.Tensor | None] = [None] * total_steps
+            input_ids = torch.tensor([all_token_ids], dtype=torch.long, device=dev)
+            past_seen = int(pre_capture_base_cache.get_seq_length())
+            pos_ids = (torch.arange(total_toks, device=dev, dtype=torch.long) + past_seen).unsqueeze(0)
+            inputs_embeds = tm.embed_tokens(input_ids).detach().requires_grad_(True)
 
             mask_kwargs = {
                 "config": cfg,
                 "inputs_embeds": inputs_embeds,
                 "attention_mask": None,
-                "cache": work_cache,
+                "cache": pre_capture_base_cache,
                 "position_ids": pos_ids,
             }
             causal_masks = {
@@ -450,8 +491,8 @@ def capture_visit48_safetensors(
                 "linear_attention": create_recurrent_attention_mask(**mask_kwargs),
             }
             rel_dists = {
-                "full_attention": get_relative_distance(inputs_embeds, work_cache, is_sliding=False),
-                "sliding_attention": get_relative_distance(inputs_embeds, work_cache, is_sliding=True),
+                "full_attention": get_relative_distance(inputs_embeds, pre_capture_base_cache, is_sliding=False),
+                "sliding_attention": get_relative_distance(inputs_embeds, pre_capture_base_cache, is_sliding=True),
             }
 
             def _run_traced_visit(
@@ -465,137 +506,222 @@ def capture_visit48_safetensors(
                 lyr = tm.layers[layer_idx]
                 c_idx = visit_to_cache_idx(v_step, topology)
                 c_offset = c_idx - layer_idx
-                block_res = h_in
+                recorded = [False]
 
-                if lyr.attention_type == "sliding_attention":
-                    h_a = lyr.attention_input(b_states, h_in)[0] if lyr.attention_input is not None else h_in
-                    if messages is None:
-                        q_raw = k_raw = v_raw = h_a
-                        mlp_msg = None
-                        m_norms = torch.zeros((s_len, 4), dtype=torch.float32, device=dev)
-                    else:
-                        qm, km, vm, mlp_msg = messages.unbind(-2)
-                        qg = lyr.q_message_gate(h_a, qm)
-                        kg = lyr.k_message_gate(h_a, km)
-                        vg = lyr.v_message_gate(h_a, vm)
-                        q_raw, k_raw, v_raw = qg, kg, vg
-                        m_norms = torch.stack(
-                            [
-                                (qg.float() - h_a.float()).norm(dim=-1)[0],
-                                (kg.float() - h_a.float()).norm(dim=-1)[0],
-                                (vg.float() - h_a.float()).norm(dim=-1)[0],
-                                torch.zeros((s_len,), dtype=torch.float32, device=dev),
-                            ],
-                            dim=-1,
+                def _visit_step_impl(
+                    cur_h_in: torch.Tensor,
+                    cur_b_states: torch.Tensor,
+                    cur_messages: torch.Tensor | None,
+                ) -> tuple[torch.Tensor, torch.Tensor]:
+                    nonlocal l23_q_in_cpu, l23_k_in_cpu, l23_v_in_cpu, l23_pos_cpu
+                    local_cache = _clone_cache_for_indices(pre_capture_base_cache, (c_idx,))
+                    enforce_no_record_past(local_cache)
+                    block_res = cur_h_in
+
+                    if lyr.attention_type == "sliding_attention":
+                        h_a = (
+                            lyr.attention_input(cur_b_states, cur_h_in)[0]
+                            if lyr.attention_input is not None
+                            else cur_h_in
                         )
-                    q_in = lyr.input_layernorm(q_raw).to(dtype)
-                    k_in = lyr.input_layernorm(k_raw).to(dtype)
-                    v_in = lyr.input_layernorm(v_raw).to(dtype)
-                    attn_out, _ = lyr.self_attn(
-                        hidden_states=q_in,
-                        key_hidden_states=k_in,
-                        value_hidden_states=v_in,
-                        attention_mask=causal_masks["sliding_attention"],
-                        relative_distance=rel_dists["sliding_attention"],
+                        if cur_messages is None:
+                            q_raw = k_raw = v_raw = h_a
+                            mlp_msg = None
+                            m_norms = (
+                                torch.zeros((total_toks, 4), dtype=torch.float32, device=dev)
+                                if not recorded[0]
+                                else None
+                            )
+                        else:
+                            qm, km, vm, mlp_msg = cur_messages.unbind(-2)
+                            qg = lyr.q_message_gate(h_a, qm)
+                            kg = lyr.k_message_gate(h_a, km)
+                            vg = lyr.v_message_gate(h_a, vm)
+                            q_raw, k_raw, v_raw = qg, kg, vg
+                            m_norms = (
+                                torch.stack(
+                                    [
+                                        (qg.detach().float() - h_a.detach().float()).norm(dim=-1)[0],
+                                        (kg.detach().float() - h_a.detach().float()).norm(dim=-1)[0],
+                                        (vg.detach().float() - h_a.detach().float()).norm(dim=-1)[0],
+                                        torch.zeros((total_toks,), dtype=torch.float32, device=dev),
+                                    ],
+                                    dim=-1,
+                                )
+                                if not recorded[0]
+                                else None
+                            )
+                        q_in = lyr.input_layernorm(q_raw).to(dtype)
+                        k_in = lyr.input_layernorm(k_raw).to(dtype)
+                        v_in = lyr.input_layernorm(v_raw).to(dtype)
+                        attn_out, _ = lyr.self_attn(
+                            hidden_states=q_in,
+                            key_hidden_states=k_in,
+                            value_hidden_states=v_in,
+                            attention_mask=causal_masks["sliding_attention"],
+                            relative_distance=rel_dists["sliding_attention"],
+                            conv_mask=causal_masks["linear_attention"],
+                            cache=local_cache,
+                            cache_offset=c_offset,
+                            position_ids=pos_ids,
+                        )
+                    else:
+                        if lyr.attention_input is None:
+                            qh = kh = vh = cur_h_in
+                        else:
+                            qh, kh, vh = lyr.attention_input(cur_b_states, cur_h_in)
+                        if cur_messages is None:
+                            mlp_msg = None
+                            m_norms = (
+                                torch.zeros((total_toks, 4), dtype=torch.float32, device=dev)
+                                if not recorded[0]
+                                else None
+                            )
+                        else:
+                            qm, km, vm, mlp_msg = cur_messages.unbind(-2)
+                            qg = lyr.q_message_gate(qh, qm)
+                            kg = lyr.k_message_gate(kh, km)
+                            vg = lyr.v_message_gate(vh, vm)
+                            m_norms = (
+                                torch.stack(
+                                    [
+                                        (qg.detach().float() - qh.detach().float()).norm(dim=-1)[0],
+                                        (kg.detach().float() - kh.detach().float()).norm(dim=-1)[0],
+                                        (vg.detach().float() - vh.detach().float()).norm(dim=-1)[0],
+                                        torch.zeros((total_toks,), dtype=torch.float32, device=dev),
+                                    ],
+                                    dim=-1,
+                                )
+                                if not recorded[0]
+                                else None
+                            )
+                            qh, kh, vh = qg, kg, vg
+                        q_in = lyr.q_input_layernorm(qh).to(dtype)
+                        k_in = lyr.k_input_layernorm(kh).to(dtype)
+                        v_in = lyr.v_input_layernorm(vh).to(dtype)
+                        if not recorded[0] and v_step == total_steps - 1:
+                            l23_q_in_cpu = q_in.detach().cpu()
+                            l23_k_in_cpu = k_in.detach().cpu()
+                            l23_v_in_cpu = v_in.detach().cpu()
+                            l23_pos_cpu = pos_ids.detach().cpu()
+                        attn_out, _ = lyr.self_attn(
+                            hidden_states=q_in,
+                            key_hidden_states=k_in,
+                            value_hidden_states=v_in,
+                            attention_mask=causal_masks["full_attention"],
+                            relative_distance=rel_dists["full_attention"],
+                            conv_mask=causal_masks["linear_attention"],
+                            cache=local_cache,
+                            cache_offset=c_offset,
+                            position_ids=pos_ids,
+                        )
+
+                    attn_conv = lyr.post_attention_convolution(
+                        attn_out,
+                        cache=local_cache,
                         conv_mask=causal_masks["linear_attention"],
-                        cache=work_cache,
                         cache_offset=c_offset,
-                        position_ids=pos_ids,
+                    )
+                    res = h_m = attn_conv.float()
+                    if lyr.is_block_boundary:
+                        b_next = torch.cat([cur_b_states, block_res.unsqueeze(-2)], dim=-2)
+                    else:
+                        b_next = cur_b_states
+                        res = h_m = block_res.float() + h_m
+
+                    alpha_5 = (
+                        _compute_block_attn_alpha_5tower(
+                            lyr.mlp_input, b_next.detach(), h_m.detach()
+                        )
+                        if not recorded[0]
+                        else None
+                    )
+                    h_m_mixed = lyr.mlp_input(b_next, h_m)[0]
+                    if mlp_msg is not None:
+                        h_m_gated = lyr.mlp_message_gate(h_m_mixed, mlp_msg)
+                        if m_norms is not None:
+                            m_norms[:, 3] = (
+                                h_m_gated.detach().float() - h_m_mixed.detach().float()
+                            ).norm(dim=-1)[0]
+                        h_m_mixed = h_m_gated
+
+                    z_pre = lyr.post_attention_layernorm(h_m_mixed).to(dtype)
+                    flat_z = z_pre.view(-1, int(cfg.hidden_size))
+                    _, r_weights, r_indices = lyr.mlp.gate(flat_z)
+                    mlp_raw = lyr.mlp.experts(flat_z, r_indices, r_weights).view(
+                        1, total_toks, int(cfg.hidden_size)
+                    )
+                    post_mlp_base = lyr.post_mlp_convolution(
+                        mlp_raw,
+                        cache=local_cache,
+                        conv_mask=causal_masks["linear_attention"],
+                        cache_offset=c_offset,
+                    )
+                    if has_any_sidecar:
+                        patched = post_mlp_base.clone()
+                        for sl_lo, sl_hi, bk in span_slices:
+                            if sl_hi > sl_lo:
+                                patched[:, sl_lo:sl_hi, :] = engine.sidecar_bank.apply_visit_step(
+                                    bk,
+                                    v_step,
+                                    post_mlp_base[:, sl_lo:sl_hi, :],
+                                    pre_mlp_input=z_pre[:, sl_lo:sl_hi, :],
+                                )
+                        post_mlp = patched
+                    else:
+                        post_mlp = post_mlp_base
+
+                    h_out = (res + post_mlp).to(dtype)
+
+                    if not recorded[0]:
+                        recorded[0] = True
+                        sc_delta = (post_mlp.detach().float() - post_mlp_base.detach().float())[0]
+                        per_step_hidden[v_step] = h_out[0].detach().float().cpu()
+                        per_step_b_next_cpu[v_step] = b_next.detach().to(device="cpu", dtype=b_cpu_dtype)
+                        per_step_z_pre[v_step] = z_pre[0].detach().float().cpu()
+                        per_step_d_attn[v_step] = attn_conv[0].detach().float().cpu()
+                        per_step_d_mlp[v_step] = post_mlp[0].detach().float().cpu()
+                        per_step_sidecar_delta[v_step] = sc_delta.cpu()
+                        per_step_h_delta[v_step] = (
+                            h_out[0].detach().float() - cur_h_in[0].detach().float()
+                        ).cpu()
+                        assert m_norms is not None and alpha_5 is not None
+                        per_step_msg_norms[v_step] = m_norms.detach().cpu()
+                        if beta23 is None:
+                            per_step_msg_beta23[v_step] = torch.zeros(
+                                (total_toks, 4, 2), dtype=torch.float32
+                            )
+                        else:
+                            per_step_msg_beta23[v_step] = beta23[0].detach().float().cpu()
+                        per_step_router_idx[v_step] = (
+                            r_indices.view(total_toks, -1).detach().to(torch.int32).cpu()
+                        )
+                        per_step_router_w[v_step] = r_weights.view(total_toks, -1).detach().float().cpu()
+                        per_step_blk_alpha[v_step] = alpha_5[0].detach().cpu()
+
+                    return h_out, b_next
+
+                if messages is None:
+                    h_out_ck, b_next_ck = checkpoint(
+                        lambda hi, bs: _visit_step_impl(hi, bs, None),
+                        h_in,
+                        b_states,
+                        use_reentrant=False,
                     )
                 else:
-                    if lyr.attention_input is None:
-                        qh = kh = vh = h_in
-                    else:
-                        qh, kh, vh = lyr.attention_input(b_states, h_in)
-                    if messages is None:
-                        mlp_msg = None
-                        m_norms = torch.zeros((s_len, 4), dtype=torch.float32, device=dev)
-                    else:
-                        qm, km, vm, mlp_msg = messages.unbind(-2)
-                        qg = lyr.q_message_gate(qh, qm)
-                        kg = lyr.k_message_gate(kh, km)
-                        vg = lyr.v_message_gate(vh, vm)
-                        m_norms = torch.stack(
-                            [
-                                (qg.float() - qh.float()).norm(dim=-1)[0],
-                                (kg.float() - kh.float()).norm(dim=-1)[0],
-                                (vg.float() - vh.float()).norm(dim=-1)[0],
-                                torch.zeros((s_len,), dtype=torch.float32, device=dev),
-                            ],
-                            dim=-1,
-                        )
-                        qh, kh, vh = qg, kg, vg
-                    q_in = lyr.q_input_layernorm(qh).to(dtype)
-                    k_in = lyr.k_input_layernorm(kh).to(dtype)
-                    v_in = lyr.v_input_layernorm(vh).to(dtype)
-                    if v_step == total_steps - 1:
-                        l23_q_inputs.append(q_in.detach())
-                        l23_k_inputs.append(k_in.detach())
-                        l23_v_inputs.append(v_in.detach())
-                        l23_pos_chunks.append(pos_ids.detach())
-                    attn_out, _ = lyr.self_attn(
-                        hidden_states=q_in,
-                        key_hidden_states=k_in,
-                        value_hidden_states=v_in,
-                        attention_mask=causal_masks["full_attention"],
-                        relative_distance=rel_dists["full_attention"],
-                        conv_mask=causal_masks["linear_attention"],
-                        cache=work_cache,
-                        cache_offset=c_offset,
-                        position_ids=pos_ids,
+                    h_out_ck, b_next_ck = checkpoint(
+                        _visit_step_impl,
+                        h_in,
+                        b_states,
+                        messages,
+                        use_reentrant=False,
                     )
-
-                attn_conv = lyr.post_attention_convolution(
-                    attn_out, cache=work_cache, conv_mask=causal_masks["linear_attention"], cache_offset=c_offset
-                )
-                res = h_m = attn_conv.float()
-                if lyr.is_block_boundary:
-                    b_next = torch.cat([b_states, block_res.unsqueeze(-2)], dim=-2)
-                else:
-                    b_next = b_states
-                    res = h_m = block_res.float() + h_m
-
-                alpha_5 = _compute_block_attn_alpha_5tower(lyr.mlp_input, b_next, h_m)
-                h_m_mixed = lyr.mlp_input(b_next, h_m)[0]
-                if mlp_msg is not None:
-                    h_m_gated = lyr.mlp_message_gate(h_m_mixed, mlp_msg)
-                    m_norms[:, 3] = (h_m_gated.float() - h_m_mixed.float()).norm(dim=-1)[0]
-                    h_m_mixed = h_m_gated
-
-                z_pre = lyr.post_attention_layernorm(h_m_mixed).to(dtype)
-                flat_z = z_pre.view(-1, int(cfg.hidden_size))
-                _, r_weights, r_indices = lyr.mlp.gate(flat_z)
-                mlp_raw = lyr.mlp.experts(flat_z, r_indices, r_weights).view(1, s_len, int(cfg.hidden_size))
-                post_mlp_base = lyr.post_mlp_convolution(
-                    mlp_raw, cache=work_cache, conv_mask=causal_masks["linear_attention"], cache_offset=c_offset
-                )
-                post_mlp = engine.sidecar_bank.apply_visit_step(
-                    bank_key, v_step, post_mlp_base, pre_mlp_input=z_pre
-                )
-                sc_delta = (post_mlp.float() - post_mlp_base.float())[0]
-                h_out = (res + post_mlp).to(dtype)
-                h_out.retain_grad()
-
-                retained_h_outs[v_step].append(h_out)
-                per_step_hidden[v_step].append(h_out[0].detach().float().cpu())
-                per_step_b_next_dev[v_step].append(b_next.detach())
-                per_step_z_pre[v_step].append(z_pre[0].detach().float().cpu())
-                per_step_d_attn[v_step].append(attn_conv[0].detach().float().cpu())
-                per_step_d_mlp[v_step].append(post_mlp[0].detach().float().cpu())
-                per_step_sidecar_delta[v_step].append(sc_delta.detach().cpu())
-                per_step_h_delta[v_step].append((h_out[0].float() - h_in[0].float()).detach().cpu())
-                per_step_msg_norms[v_step].append(m_norms.detach().cpu())
-                if beta23 is None:
-                    per_step_msg_beta23[v_step].append(torch.zeros((s_len, 4, 2), dtype=torch.float32))
-                else:
-                    per_step_msg_beta23[v_step].append(beta23[0].detach().float().cpu())
-                per_step_router_idx[v_step].append(r_indices.view(s_len, -1).detach().to(torch.int32).cpu())
-                per_step_router_w[v_step].append(r_weights.view(s_len, -1).detach().float().cpu())
-                per_step_blk_alpha[v_step].append(alpha_5[0].detach().cpu())
-                return h_out, b_next
+                h_out_ck.retain_grad()
+                retained_h_outs[v_step] = h_out_ck
+                return h_out_ck, b_next_ck
 
             hidden = inputs_embeds
-            b_states = inputs_embeds.new_zeros(1, s_len, 0, int(cfg.hidden_size))
+            b_states = inputs_embeds.new_zeros(1, total_toks, 0, int(cfg.hidden_size))
             v_cursor = 0
             for l_i in range(loop_start):
                 hidden, b_states = _run_traced_visit(v_cursor, l_i, hidden, b_states)
@@ -611,7 +737,8 @@ def capture_visit48_safetensors(
                 hidden, b_states = pre_h, pre_b
                 for loop_li, l_i in enumerate(range(loop_start, loop_end)):
                     msgs = tm.message_input(prev_b, prev_h, loop_li)
-                    b23 = _compute_message_beta23(tm.message_input, prev_b, prev_h, loop_li)
+                    with torch.no_grad():
+                        b23 = _compute_message_beta23(tm.message_input, prev_b.detach(), prev_h.detach(), loop_li)
                     hidden, b_states = _run_traced_visit(v_cursor, l_i, hidden, b_states, msgs, b23)
                     v_cursor += 1
             for l_i in range(loop_end, n_layers):
@@ -619,74 +746,108 @@ def capture_visit48_safetensors(
                 v_cursor += 1
 
             final_h = tm.final_input(b_states, hidden)[0]
-            final_normed = tm.norm(final_h).to(dtype)
-            final_normed_chunks.append(final_normed[0])
+            full_final_normed = tm.norm(final_h).to(dtype)[0]  # [T, D]
 
-        full_final_normed = torch.cat(final_normed_chunks, dim=0)  # [T, D]
-        total_toks = len(all_token_ids)
-        pos_targets_list: list[torch.Tensor] = []
-        neg_targets_list: list[torch.Tensor] = []
-        margin_terms: list[torch.Tensor] = []
-        for start in range(0, total_toks, CODA_LOGIT_CHUNK_TOKENS):
-            end = min(total_toks, start + CODA_LOGIT_CHUNK_TOKENS)
-            chunk_logits = engine.model.logit_softcap(
-                engine.model.lm_head(full_final_normed[start:end]).float()
-            )
-            k2 = min(2, int(chunk_logits.shape[-1]))
-            top2 = torch.topk(chunk_logits.detach(), k=k2, dim=-1).indices
-            p_ids = top2[:, 0]
-            n_ids = top2[:, 1] if k2 > 1 else top2[:, 0]
-            rows = torch.arange(end - start, device=dev)
-            margin_terms.append((chunk_logits[rows, p_ids] - chunk_logits[rows, n_ids]).sum())
-            pos_targets_list.append(p_ids)
-            neg_targets_list.append(n_ids)
+            pos_targets_list: list[torch.Tensor] = []
+            neg_targets_list: list[torch.Tensor] = []
+            margin_terms: list[torch.Tensor] = []
+            for start in range(0, total_toks, CODA_LOGIT_CHUNK_TOKENS):
+                end = min(total_toks, start + CODA_LOGIT_CHUNK_TOKENS)
+                chunk_logits = engine.model.logit_softcap(
+                    engine.model.lm_head(full_final_normed[start:end]).float()
+                )
+                k2 = min(2, int(chunk_logits.shape[-1]))
+                top2 = torch.topk(chunk_logits.detach(), k=k2, dim=-1).indices
+                p_ids = top2[:, 0]
+                n_ids = top2[:, 1] if k2 > 1 else top2[:, 0]
+                rows = torch.arange(end - start, device=dev)
+                margin_terms.append((chunk_logits[rows, p_ids] - chunk_logits[rows, n_ids]).sum())
+                pos_targets_list.append(p_ids)
+                neg_targets_list.append(n_ids)
 
-        pos_ids_target = torch.cat(pos_targets_list, dim=0)
-        neg_ids_target = torch.cat(neg_targets_list, dim=0)
-        margin_sum = torch.stack(margin_terms).sum()
-        engine.model.zero_grad(set_to_none=True)
-        margin_sum.backward()
+            pos_ids_target = torch.cat(pos_targets_list, dim=0)
+            neg_ids_target = torch.cat(neg_targets_list, dim=0)
+            margin_sum = torch.stack(margin_terms).sum()
+            margin_sum.backward()
 
-    hidden_all = torch.stack([torch.cat(per_step_hidden[s], dim=0) for s in selected_steps], dim=0)
-    z_pre_all = torch.stack([torch.cat(per_step_z_pre[s], dim=0) for s in selected_steps], dim=0)
-    d_attn_all = torch.stack([torch.cat(per_step_d_attn[s], dim=0) for s in selected_steps], dim=0)
-    d_mlp_all = torch.stack([torch.cat(per_step_d_mlp[s], dim=0) for s in selected_steps], dim=0)
-    sidecar_delta_all = torch.stack([torch.cat(per_step_sidecar_delta[s], dim=0) for s in selected_steps], dim=0)
-    h_delta_all = torch.stack([torch.cat(per_step_h_delta[s], dim=0) for s in selected_steps], dim=0)
-    msg_norms_all = torch.stack([torch.cat(per_step_msg_norms[s], dim=0) for s in selected_steps], dim=0)
-    msg_beta23_all = torch.stack([torch.cat(per_step_msg_beta23[s], dim=0) for s in selected_steps], dim=0)
-    router_idx_all = torch.stack([torch.cat(per_step_router_idx[s], dim=0) for s in selected_steps], dim=0)
-    router_w_all = torch.stack([torch.cat(per_step_router_w[s], dim=0) for s in selected_steps], dim=0)
-    blk_alpha_all = torch.stack([torch.cat(per_step_blk_alpha[s], dim=0) for s in selected_steps], dim=0)
+        grad_all = torch.stack(
+            [
+                (
+                    retained_h_outs[s].grad[0].detach().float().cpu()
+                    if (retained_h_outs[s] is not None and retained_h_outs[s].grad is not None)
+                    else torch.zeros((total_toks, int(cfg.hidden_size)), dtype=torch.float32, device="cpu")
+                )
+                for s in selected_steps
+            ],
+            dim=0,
+        )
+        del retained_h_outs, full_final_normed, final_h, hidden, b_states, pre_h, pre_b, inputs_embeds, margin_sum
+    finally:
+        for p, orig_rg in saved_param_req_grad:
+            p.requires_grad_(orig_rg)
 
-    grad_all = torch.stack(
-        [
-            torch.cat(
-                [
-                    (
-                        chunk.grad[0].detach().float().cpu()
-                        if chunk.grad is not None
-                        else torch.zeros_like(chunk[0], dtype=torch.float32, device="cpu")
-                    )
-                    for chunk in retained_h_outs[s]
-                ],
-                dim=0,
-            )
-            for s in selected_steps
-        ],
-        dim=0,
-    )
-    engine.model.zero_grad(set_to_none=True)
+    def _req_cpu(buf: list[torch.Tensor | None], idx: int) -> torch.Tensor:
+        val = buf[idx]
+        assert val is not None
+        return val
+
+    hidden_all = torch.stack([_req_cpu(per_step_hidden, s) for s in selected_steps], dim=0)
+    z_pre_all = torch.stack([_req_cpu(per_step_z_pre, s) for s in selected_steps], dim=0)
+    d_attn_all = torch.stack([_req_cpu(per_step_d_attn, s) for s in selected_steps], dim=0)
+    d_mlp_all = torch.stack([_req_cpu(per_step_d_mlp, s) for s in selected_steps], dim=0)
+    sidecar_delta_all = torch.stack([_req_cpu(per_step_sidecar_delta, s) for s in selected_steps], dim=0)
+    h_delta_all = torch.stack([_req_cpu(per_step_h_delta, s) for s in selected_steps], dim=0)
+    msg_norms_all = torch.stack([_req_cpu(per_step_msg_norms, s) for s in selected_steps], dim=0)
+    msg_beta23_all = torch.stack([_req_cpu(per_step_msg_beta23, s) for s in selected_steps], dim=0)
+    router_idx_all = torch.stack([_req_cpu(per_step_router_idx, s) for s in selected_steps], dim=0)
+    router_w_all = torch.stack([_req_cpu(per_step_router_w, s) for s in selected_steps], dim=0)
+    blk_alpha_all = torch.stack([_req_cpu(per_step_blk_alpha, s) for s in selected_steps], dim=0)
 
     with torch.no_grad():
-        # Build staged Coda caches for `v_step = 42..46` on `[1, T, D]` from `v_step = 41`
-        coda_stage_caches: dict[int, Any] = {}
-        need_mid_coda = any(coda_first_visit <= s < total_steps - 1 for s in selected_steps)
-        if need_mid_coda:
-            stage_cache = copy.deepcopy(pre_capture_base_cache)
-            enforce_no_record_past(stage_cache)
-            h_41 = torch.cat(per_step_hidden[coda_first_visit - 1], dim=0).unsqueeze(0).to(dev, dtype=dtype)
-            b_41 = torch.cat(per_step_b_next_dev[coda_first_visit - 1], dim=1)
+        norm_w_cpu = tm.norm.weight.detach().float().cpu()
+        lm_w_dev = engine.model.lm_head.weight.detach().float()
+        lm_w_cpu = lm_w_dev.cpu()
+        softcap_val = float(cfg.final_logit_softcapping)
+        vocab_out = min(int(lm_w_dev.shape[0]), int(getattr(cfg, "unpadded_vocab_size", lm_w_dev.shape[0])))
+        k_coda = max(1, min(int(top_k_coda_logits) if top_k_coda_logits > 0 else 16, vocab_out))
+        lm_w_t_dev = lm_w_dev[:vocab_out].T
+
+        selected_set = set(selected_steps)
+        coda_by_step: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+
+        for s in sorted(x for x in selected_set if x < coda_first_visit or x >= total_steps - 1):
+            h_s = _req_cpu(per_step_hidden, s).unsqueeze(0).to(dev, dtype=dtype)
+            b_s = _req_cpu(per_step_b_next_cpu, s).to(dev, dtype=torch.float32)
+            normed_coda_s = _run_coda_block4_from_visit(
+                engine,
+                s,
+                h_s,
+                b_s,
+                base_cache=pre_capture_base_cache,
+                stage_source_cache=None,
+                span_slices=span_slices,
+            )[0]
+            coda_by_step[s] = _chunked_softcapped_topk_logits(
+                normed_coda_s,
+                lm_w_t_dev,
+                k_coda=k_coda,
+                softcap_val=softcap_val,
+                chunk_tokens=CODA_LOGIT_CHUNK_TOKENS,
+            )
+
+        # Advance ONE `coda_stage_cache` sequentially across `v_step = 42..46` (`0` 5-way GPU cache clones!):
+        mid_coda_targets = sorted(x for x in selected_set if coda_first_visit <= x < total_steps - 1)
+        if mid_coda_targets:
+            max_mid_target = max(mid_coda_targets)
+            coda_mutable_all = [
+                visit_to_cache_idx(coda_first_visit + (l_idx - loop_end), topology)
+                for l_idx in range(loop_end, n_layers)
+            ]
+            coda_stage_cache = _clone_cache_for_indices(pre_capture_base_cache, coda_mutable_all)
+            enforce_no_record_past(coda_stage_cache)
+
+            h_41 = _req_cpu(per_step_hidden, coda_first_visit - 1).unsqueeze(0).to(dev, dtype=dtype)
+            b_41 = _req_cpu(per_step_b_next_cpu, coda_first_visit - 1).to(dev, dtype=torch.float32)
             s_len_all = int(h_41.shape[1])
             past_seen_base = int(pre_capture_base_cache.get_seq_length())
             pos_all = (torch.arange(s_len_all, device=dev, dtype=torch.long) + past_seen_base).unsqueeze(0)
@@ -710,6 +871,8 @@ def capture_visit48_safetensors(
             cur_b_st = b_41
             for layer_idx in range(loop_end, n_layers - 1):
                 coda_v = coda_first_visit + (layer_idx - loop_end)
+                if coda_v > max_mid_target:
+                    break
                 lyr = tm.layers[layer_idx]
                 c_idx = visit_to_cache_idx(coda_v, topology)
                 c_offset = c_idx - layer_idx
@@ -723,12 +886,12 @@ def capture_visit48_safetensors(
                     attention_mask=cm_all["sliding_attention"],
                     relative_distance=rd_all["sliding_attention"],
                     conv_mask=cm_all["linear_attention"],
-                    cache=stage_cache,
+                    cache=coda_stage_cache,
                     cache_offset=c_offset,
                     position_ids=pos_all,
                 )
                 attn_conv = lyr.post_attention_convolution(
-                    attn_out, cache=stage_cache, conv_mask=cm_all["linear_attention"], cache_offset=c_offset
+                    attn_out, cache=coda_stage_cache, conv_mask=cm_all["linear_attention"], cache_offset=c_offset
                 )
                 res = h_m = attn_conv.float()
                 if lyr.is_block_boundary:
@@ -739,9 +902,9 @@ def capture_visit48_safetensors(
                 z_pre = lyr.post_attention_layernorm(h_m_mixed).to(dtype)
                 mlp_raw = lyr.mlp(z_pre)
                 post_mlp = lyr.post_mlp_convolution(
-                    mlp_raw, cache=stage_cache, conv_mask=cm_all["linear_attention"], cache_offset=c_offset
+                    mlp_raw, cache=coda_stage_cache, conv_mask=cm_all["linear_attention"], cache_offset=c_offset
                 )
-                if any(engine.sidecar_bank.has_active_sidecar(bk) for _, _, bk in span_slices):
+                if has_any_sidecar:
                     patched = post_mlp.clone()
                     for sl_lo, sl_hi, bk in span_slices:
                         if sl_hi > sl_lo:
@@ -753,42 +916,29 @@ def capture_visit48_safetensors(
                             )
                     post_mlp = patched
                 cur_h_st = (res + post_mlp).to(dtype)
-                coda_stage_caches[coda_v] = copy.deepcopy(stage_cache)
 
-        norm_w_cpu = tm.norm.weight.detach().float().cpu()
-        lm_w_dev = engine.model.lm_head.weight.detach().float()
-        lm_w_cpu = lm_w_dev.cpu()
-        softcap_val = float(cfg.final_logit_softcapping)
-        vocab_out = min(int(lm_w_dev.shape[0]), int(getattr(cfg, "unpadded_vocab_size", lm_w_dev.shape[0])))
-        k_coda = max(1, min(int(top_k_coda_logits) if top_k_coda_logits > 0 else 16, vocab_out))
-        lm_w_t_dev = lm_w_dev[:vocab_out].T
+                if coda_v in selected_set:
+                    h_cv = _req_cpu(per_step_hidden, coda_v).unsqueeze(0).to(dev, dtype=dtype)
+                    b_cv = _req_cpu(per_step_b_next_cpu, coda_v).to(dev, dtype=torch.float32)
+                    normed_cv = _run_coda_block4_from_visit(
+                        engine,
+                        coda_v,
+                        h_cv,
+                        b_cv,
+                        base_cache=pre_capture_base_cache,
+                        stage_source_cache=coda_stage_cache,
+                        span_slices=span_slices,
+                    )[0]
+                    coda_by_step[coda_v] = _chunked_softcapped_topk_logits(
+                        normed_cv,
+                        lm_w_t_dev,
+                        k_coda=k_coda,
+                        softcap_val=softcap_val,
+                        chunk_tokens=CODA_LOGIT_CHUNK_TOKENS,
+                    )
 
-        top_logits_list: list[torch.Tensor] = []
-        top_ids_list: list[torch.Tensor] = []
-        for s in selected_steps:
-            h_s = torch.cat(per_step_hidden[s], dim=0).unsqueeze(0).to(dev, dtype=dtype)
-            b_s = torch.cat(per_step_b_next_dev[s], dim=1)
-            normed_coda_s = _run_coda_block4_from_visit(
-                engine,
-                s,
-                h_s,
-                b_s,
-                base_cache=pre_capture_base_cache,
-                coda_stage_caches=coda_stage_caches,
-                span_slices=span_slices,
-            )[0]
-            top_v, top_i = _chunked_softcapped_topk_logits(
-                normed_coda_s,
-                lm_w_t_dev,
-                k_coda=k_coda,
-                softcap_val=softcap_val,
-                chunk_tokens=CODA_LOGIT_CHUNK_TOKENS,
-            )
-            top_logits_list.append(top_v)
-            top_ids_list.append(top_i)
-
-        coda_top_logits = torch.stack(top_logits_list, dim=0)
-        coda_top_ids = torch.stack(top_ids_list, dim=0)
+        coda_top_logits = torch.stack([coda_by_step[s][0] for s in selected_steps], dim=0)
+        coda_top_ids = torch.stack([coda_by_step[s][1] for s in selected_steps], dim=0)
 
         # `[3, T, 4]` loop-pass aggregated `MessageGate` norms across `{q, k, v, mlp}`:
         n_passes = int(cfg.loop_num_passes)
@@ -797,7 +947,7 @@ def capture_visit48_safetensors(
         for p_idx in range(n_passes):
             p_lo = loop_start + p_idx * loop_len
             p_hi = p_lo + loop_len
-            pass_visits = [torch.cat(per_step_msg_norms[v], dim=0) for v in range(p_lo, p_hi)]
+            pass_visits = [_req_cpu(per_step_msg_norms, v) for v in range(p_lo, p_hi)]
             msg_gate_loop3_rows.append(torch.stack(pass_visits, dim=0).mean(dim=0))
         msg_gate_loop3 = torch.stack(msg_gate_loop3_rows, dim=0).to(torch.float32)
 
@@ -808,7 +958,7 @@ def capture_visit48_safetensors(
         outlier_rms_topk_coords = torch.topk(coord_rms, k=k_out, dim=-1).indices.to(torch.int32)
         outlier_rms_topk_traj = hidden_all[:, :, outlier_rms_topk_coords.long()].to(torch.float32)
 
-        final_step_h = torch.cat(per_step_hidden[total_steps - 1], dim=0)
+        final_step_h = _req_cpu(per_step_hidden, total_steps - 1)
         final_rms = torch.sqrt(final_step_h.pow(2).mean(dim=-1, keepdim=True) + float(cfg.rms_norm_eps))
         pos_cpu = pos_ids_target.detach().cpu()
         neg_cpu = neg_ids_target.detach().cpu()
@@ -820,14 +970,19 @@ def capture_visit48_safetensors(
         sidecar_norm_48 = sidecar_delta_all.norm(dim=-1)
         sidecar_atp_48 = (sidecar_delta_all * grad_all).sum(dim=-1)
 
+        assert (
+            l23_q_in_cpu is not None
+            and l23_k_in_cpu is not None
+            and l23_v_in_cpu is not None
+            and l23_pos_cpu is not None
+        )
         l23_layer = tm.layers[n_layers - 1]
-        l23_c_idx = visit_to_cache_idx(total_steps - 1, topology)
         l23_clause_attn = _compute_l23_clause_attn_with_sink(
             l23_layer.self_attn,
-            torch.cat(l23_q_inputs, dim=1),
-            torch.cat(l23_k_inputs, dim=1),
-            torch.cat(l23_v_inputs, dim=1),
-            torch.cat(l23_pos_chunks, dim=1),
+            l23_q_in_cpu,
+            l23_k_in_cpu,
+            l23_v_in_cpu,
+            l23_pos_cpu,
             l23_base_cache,
             l23_c_idx,
             len(all_token_ids),

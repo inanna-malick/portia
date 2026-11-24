@@ -21,45 +21,164 @@ import torch
 PORTIA_INKLING_SKELETON_SCHEMA_V1: str = "portia-inkling-skeleton-v1"
 
 _LAYER_KEY_RE = re.compile(r"^(?:model\.(?:language_model\.|llm\.)?)?layers\.(\d+)\.(.+)$")
+_ATTN_RES_ATTN_Q_RE = re.compile(r"^attn_res\.attn_queries\.(\d+)$")
+_ATTN_RES_MLP_Q_RE = re.compile(r"^attn_res\.mlp_queries\.(\d+)$")
+
+_CONTROLLER_PREFIX_MAP: tuple[tuple[str, str], ...] = (
+    ("controllers.attn.", "q_message_gate."),
+    ("controllers.k.", "k_message_gate."),
+    ("controllers.v.", "v_message_gate."),
+    ("controllers.mlp.", "mlp_message_gate."),
+    ("q_message_gate.", "q_message_gate."),
+    ("k_message_gate.", "k_message_gate."),
+    ("v_message_gate.", "v_message_gate."),
+    ("mlp_message_gate.", "mlp_message_gate."),
+)
+_CONTROLLER_TAIL_MAP: dict[str, str] = {
+    "down_weight": "down_proj.weight",
+    "gain_weight": "message_gate_proj.weight",
+    "forget_weight": "forget_gate_proj.weight",
+}
+
+_LAYER_DIRECT_REST_MAP: dict[str, str] = {
+    "mlp.gate.weight": "mlp.gate.weight",
+    "mlp.gate.e_score_correction_bias": "mlp.gate.e_score_correction_bias",
+    "mlp.gate.bias": "mlp.gate.e_score_correction_bias",
+    "input_layernorm.weight": "input_layernorm.weight",
+    "attn_norm.weight": "input_layernorm.weight",
+    "post_attention_layernorm.weight": "post_attention_layernorm.weight",
+    "mlp_norm.weight": "post_attention_layernorm.weight",
+    "q_input_layernorm.weight": "q_input_layernorm.weight",
+    "q_input_norm.weight": "q_input_layernorm.weight",
+    "k_input_layernorm.weight": "k_input_layernorm.weight",
+    "k_input_norm.weight": "k_input_layernorm.weight",
+    "v_input_layernorm.weight": "v_input_layernorm.weight",
+    "v_input_norm.weight": "v_input_layernorm.weight",
+    "self_attn.q_proj.norm.scale": "self_attn.q_proj.norm.scale",
+    "attn.q_l2_clip.scale": "self_attn.q_proj.norm.scale",
+    "self_attn.q_l2_clip.scale": "self_attn.q_proj.norm.scale",
+    "self_attn.relative_position_bias.norm.scale": "self_attn.relative_position_bias.norm.scale",
+    "attn.rel_l2_clip.scale": "self_attn.relative_position_bias.norm.scale",
+    "self_attn.rel_l2_clip.scale": "self_attn.relative_position_bias.norm.scale",
+    "self_attn.sink_proj.weight": "self_attn.sink_proj.weight",
+    "attn.attn_sink_proj.weight": "self_attn.sink_proj.weight",
+    "self_attn.attn_sink_proj.weight": "self_attn.sink_proj.weight",
+    "post_attention_convolution.conv1d.weight": "post_attention_convolution.conv1d.weight",
+    "post_attention_convolution.weight": "post_attention_convolution.conv1d.weight",
+    "attn_sconv.weight": "post_attention_convolution.conv1d.weight",
+    "attn_sconv.conv1d.weight": "post_attention_convolution.conv1d.weight",
+    "post_mlp_convolution.conv1d.weight": "post_mlp_convolution.conv1d.weight",
+    "post_mlp_convolution.weight": "post_mlp_convolution.conv1d.weight",
+    "mlp_sconv.weight": "post_mlp_convolution.conv1d.weight",
+    "mlp_sconv.conv1d.weight": "post_mlp_convolution.conv1d.weight",
+    "self_attn.k_proj.sconv.conv1d.weight": "self_attn.k_proj.sconv.conv1d.weight",
+    "attn.k_sconv.weight": "self_attn.k_proj.sconv.conv1d.weight",
+    "attn.k_sconv.conv1d.weight": "self_attn.k_proj.sconv.conv1d.weight",
+    "self_attn.k_sconv.weight": "self_attn.k_proj.sconv.conv1d.weight",
+    "self_attn.k_sconv.conv1d.weight": "self_attn.k_proj.sconv.conv1d.weight",
+    "self_attn.v_proj.sconv.conv1d.weight": "self_attn.v_proj.sconv.conv1d.weight",
+    "attn.v_sconv.weight": "self_attn.v_proj.sconv.conv1d.weight",
+    "attn.v_sconv.conv1d.weight": "self_attn.v_proj.sconv.conv1d.weight",
+    "self_attn.v_sconv.weight": "self_attn.v_proj.sconv.conv1d.weight",
+    "self_attn.v_sconv.conv1d.weight": "self_attn.v_proj.sconv.conv1d.weight",
+    "self_attn.k_proj.sconv.static_weight": "self_attn.k_proj.sconv.static_weight",
+    "attn.k_sconv.static_w": "self_attn.k_proj.sconv.static_weight",
+    "attn.k_sconv.static_weight": "self_attn.k_proj.sconv.static_weight",
+    "self_attn.k_sconv.static_w": "self_attn.k_proj.sconv.static_weight",
+    "self_attn.k_sconv.static_weight": "self_attn.k_proj.sconv.static_weight",
+    "self_attn.v_proj.sconv.static_weight": "self_attn.v_proj.sconv.static_weight",
+    "attn.v_sconv.static_w": "self_attn.v_proj.sconv.static_weight",
+    "attn.v_sconv.static_weight": "self_attn.v_proj.sconv.static_weight",
+    "self_attn.v_sconv.static_w": "self_attn.v_proj.sconv.static_weight",
+    "self_attn.v_sconv.static_weight": "self_attn.v_proj.sconv.static_weight",
+    "attention_input.query": "attention_input.query",
+    "mlp_input.query": "mlp_input.query",
+}
+
+
+def _strip_model_prefix(raw_key: str) -> str:
+    for pfx in ("model.language_model.", "model.llm.", "model."):
+        if raw_key.startswith(pfx):
+            return raw_key[len(pfx) :]
+    return raw_key
+
+
+def _classify_cross_pass_query_key(raw_key: str) -> str | None:
+    stripped = _strip_model_prefix(raw_key)
+    if stripped == "middle_cycle_cross_pass_queries":
+        return "queries"
+    if stripped == "middle_cycle_cross_pass_kv_queries":
+        return "kv_queries"
+    return None
 
 
 def _detect_layout_and_vocab_keys(all_keys: set[str]) -> tuple[str, str, str]:
     if any(k.startswith("model.language_model.layers.") for k in all_keys) or (
         "model.language_model.embed_tokens.weight" in all_keys
     ):
-        return (
+        layout, e_key, u_key = (
             "hf_conditional_gen",
             "model.language_model.embed_tokens.weight",
             "lm_head.weight",
         )
-    if any(k.startswith("model.llm.layers.") for k in all_keys) or ("model.llm.embed.weight" in all_keys):
-        return ("tml_raw", "model.llm.embed.weight", "model.llm.unembed.weight")
-    if any(k.startswith("model.layers.") for k in all_keys) or ("model.embed_tokens.weight" in all_keys):
-        return ("hf_causal_lm", "model.embed_tokens.weight", "lm_head.weight")
-    return ("bare_layers", "embed_tokens.weight", "lm_head.weight")
+    elif any(k.startswith("model.llm.layers.") for k in all_keys) or ("model.llm.embed.weight" in all_keys):
+        layout, e_key, u_key = ("tml_raw", "model.llm.embed.weight", "model.llm.unembed.weight")
+    elif any(k.startswith("model.layers.") for k in all_keys) or ("model.embed_tokens.weight" in all_keys):
+        layout, e_key, u_key = ("hf_causal_lm", "model.embed_tokens.weight", "lm_head.weight")
+    else:
+        layout, e_key, u_key = ("bare_layers", "embed_tokens.weight", "lm_head.weight")
+
+    if e_key not in all_keys:
+        for cand in (
+            "model.embed_tokens.weight",
+            "model.language_model.embed_tokens.weight",
+            "model.llm.embed.weight",
+            "embed_tokens.weight",
+            "embed.weight",
+        ):
+            if cand in all_keys:
+                e_key = cand
+                break
+    if u_key not in all_keys:
+        for cand in ("lm_head.weight", "model.llm.unembed.weight", "unembed.weight"):
+            if cand in all_keys:
+                u_key = cand
+                break
+    return layout, e_key, u_key
 
 
 def canonicalize_skeleton_tensor_key(raw_key: str) -> str | None:
     """Return canonical `model.*` skeleton tensor key if `raw_key` belongs in `inkling_skeleton.safetensors`,
     or `None` if `raw_key` must be skipped (e.g. `25 GB` MoE `experts` or dense `q/k/v/o_proj.linear`)."""
-    if ".mlp.experts." in raw_key or raw_key.endswith(".mlp.experts"):
+    if (
+        ".mlp.experts." in raw_key
+        or raw_key.endswith(".mlp.experts")
+        or raw_key.startswith(("model.visual.", "model.vision_tower.", "vision_tower."))
+    ):
         return None
 
-    # Top-level non-layer keys:
-    stripped = raw_key
-    for pfx in ("model.language_model.", "model.llm.", "model."):
-        if stripped.startswith(pfx):
-            stripped = stripped[len(pfx) :]
-            break
+    stripped = _strip_model_prefix(raw_key)
 
     if stripped in ("norm.weight", "final_norm.weight"):
         return "model.norm.weight"
     if stripped in ("embed_tokens.embed_norm.weight", "embed.embed_norm.weight", "embed_norm.weight"):
         return "model.embed_tokens.embed_norm.weight"
-    if stripped == "final_input.query" or stripped.startswith("final_input.norm."):
+    if stripped in ("final_input.query", "attn_res.output_query"):
+        return "model.final_input.query"
+    if stripped.startswith("final_input.norm."):
         return f"model.{stripped}"
+    if stripped.startswith("attn_res.output_norm."):
+        tail = stripped[len("attn_res.output_norm.") :]
+        return f"model.final_input.norm.{tail}"
     if stripped == "message_input.query" or stripped.startswith("message_input.norm."):
         return f"model.{stripped}"
+
+    m_aq = _ATTN_RES_ATTN_Q_RE.match(stripped)
+    if m_aq is not None:
+        return f"model.layers.{int(m_aq.group(1)) + 1}.attention_input.query"
+    m_mq = _ATTN_RES_MLP_Q_RE.match(stripped)
+    if m_mq is not None:
+        return f"model.layers.{int(m_mq.group(1))}.mlp_input.query"
 
     m = _LAYER_KEY_RE.match(raw_key)
     if m is None:
@@ -67,46 +186,18 @@ def canonicalize_skeleton_tensor_key(raw_key: str) -> str | None:
     layer_idx = int(m.group(1))
     rest = m.group(2)
 
-    # 1. Router gate weight & post-sigmoid bias:
-    if rest == "mlp.gate.weight":
-        return f"model.layers.{layer_idx}.mlp.gate.weight"
-    if rest in ("mlp.gate.e_score_correction_bias", "mlp.gate.bias"):
-        return f"model.layers.{layer_idx}.mlp.gate.e_score_correction_bias"
+    direct = _LAYER_DIRECT_REST_MAP.get(rest)
+    if direct is not None:
+        return f"model.layers.{layer_idx}.{direct}"
 
-    # 2. Layer RMSNorms & attention head/pos-bias norm scales (+ tiny sink_proj):
-    if rest in (
-        "input_layernorm.weight",
-        "post_attention_layernorm.weight",
-        "q_input_layernorm.weight",
-        "k_input_layernorm.weight",
-        "v_input_layernorm.weight",
-        "self_attn.q_proj.norm.scale",
-        "self_attn.relative_position_bias.norm.scale",
-        "self_attn.sink_proj.weight",
-    ):
+    if rest.startswith(("attention_input.norm.", "mlp_input.norm.")):
         return f"model.layers.{layer_idx}.{rest}"
 
-    # 3. All 48 layer ShortConv kernels (+ KV sconv kernels):
-    if rest in (
-        "post_attention_convolution.conv1d.weight",
-        "post_mlp_convolution.conv1d.weight",
-        "self_attn.k_proj.sconv.conv1d.weight",
-        "self_attn.v_proj.sconv.conv1d.weight",
-        "self_attn.k_proj.sconv.static_weight",
-        "self_attn.v_proj.sconv.static_weight",
-    ):
-        return f"model.layers.{layer_idx}.{rest}"
-
-    # 4. BlockAttnRes queries & norms + low-rank loop MessageGates:
-    if (
-        rest in ("attention_input.query", "mlp_input.query")
-        or rest.startswith("attention_input.norm.")
-        or rest.startswith("mlp_input.norm.")
-    ):
-        return f"model.layers.{layer_idx}.{rest}"
-
-    if rest.startswith(("q_message_gate.", "k_message_gate.", "v_message_gate.", "mlp_message_gate.")):
-        return f"model.layers.{layer_idx}.{rest}"
+    for src_pfx, dst_pfx in _CONTROLLER_PREFIX_MAP:
+        if rest.startswith(src_pfx):
+            tail = rest[len(src_pfx) :]
+            mapped_tail = _CONTROLLER_TAIL_MAP.get(tail, tail)
+            return f"model.layers.{layer_idx}.{dst_pfx}{mapped_tail}"
 
     return None
 
@@ -202,22 +293,99 @@ class SkeletonExtractionReceipt:
         }
 
 
+def _decode_vocab_rows_to_bf16(
+    shard_path: Path,
+    tensor_key: str,
+    lo: int,
+    hi: int,
+    scale_shard_path: Path | None = None,
+) -> torch.Tensor:
+    with safe_open(str(shard_path), framework="pt", device="cpu") as sf:
+        raw_rows = sf.get_slice(tensor_key)[lo:hi]
+    if scale_shard_path is not None:
+        from .patch_eval import dequantize_mxfp8_1x32_torch
+
+        scale_key = f"{tensor_key}_scale"
+        with safe_open(str(scale_shard_path), framework="pt", device="cpu") as sf_sc:
+            sc_rows = sf_sc.get_slice(scale_key)[lo:hi]
+        f32_rows = dequantize_mxfp8_1x32_torch(raw_rows, sc_rows)
+    elif raw_rows.dtype == torch.float8_e4m3fn:
+        from .patch_eval import _F8_E4M3FN_LUT
+
+        f32_rows = _F8_E4M3FN_LUT[raw_rows.view(torch.uint8).long()]
+    else:
+        f32_rows = raw_rows.float()
+    if not torch.isfinite(f32_rows).all():
+        raise ValueError(f"Non-finite value in {tensor_key}[{lo}:{hi}] while extracting skeleton")
+    return f32_rows.to(torch.bfloat16).contiguous()
+
+
+def _merge_tml_raw_message_queries(q_tensor: torch.Tensor, kv_tensor: torch.Tensor) -> torch.Tensor:
+    """Merge `(2 * num_loop_layers, D)` `middle_cycle_cross_pass_{queries,kv_queries}` into `(num_loop_layers, 4, D)`."""
+    if q_tensor.ndim != 2 or tuple(q_tensor.shape) != tuple(kv_tensor.shape):
+        raise ValueError(
+            f"middle_cycle_cross_pass query shape mismatch: {tuple(q_tensor.shape)} vs {tuple(kv_tensor.shape)}"
+        )
+    two_l = int(q_tensor.shape[0])
+    if two_l < 2 or two_l % 2 != 0:
+        raise ValueError(f"Invalid middle_cycle_cross_pass_queries leading dim {two_l}")
+    out_dtype = q_tensor.dtype if q_tensor.dtype == kv_tensor.dtype else torch.float32
+    q_unf = q_tensor.to(out_dtype).unflatten(0, (-1, 2))
+    kv_unf = kv_tensor.to(out_dtype).unflatten(0, (-1, 2))
+    return torch.cat([q_unf[:, :1], kv_unf, q_unf[:, 1:]], dim=1).contiguous()
+
+
 def extract_inkling_skeleton(
     checkpoint_dir: Path | str,
     output_safetensors_path: Path | str,
 ) -> SkeletonExtractionReceipt:
-    """Extract `~60 MB` `inkling_skeleton.safetensors` from `checkpoint_dir` without loading `25 GB` MoE shards."""
+    """Extract `~60 MB` `inkling_skeleton.safetensors` from `checkpoint_dir` without opening `25 GB` MoE shards."""
     ckpt_dir = Path(checkpoint_dir)
     out_path = Path(output_safetensors_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
     cfg = _parse_inkling_config_dict(ckpt_dir)
-    _, shard_files = _discover_checkpoint_shards(ckpt_dir)
+    wmap, shard_files = _discover_checkpoint_shards(ckpt_dir)
 
     key_to_shard: dict[str, Path] = {}
     key_shapes: dict[str, tuple[int, ...]] = {}
     key_dtypes: dict[str, str] = {}
-    for sname in shard_files:
+    skipped_cnt = 0
+    expert_skipped_cnt = 0
+    skipped_bytes = 0
+
+    if wmap:
+        idx_keys = set(wmap.keys())
+        layout_name, embed_key, lm_head_key = _detect_layout_and_vocab_keys(idx_keys)
+        embed_scale_key = f"{embed_key}_scale"
+        lm_scale_key = f"{lm_head_key}_scale"
+
+        needed_shard_names: set[str] = set()
+        for raw_k, sname in wmap.items():
+            if (
+                canonicalize_skeleton_tensor_key(raw_k) is not None
+                or _classify_cross_pass_query_key(raw_k) is not None
+                or raw_k in (embed_key, lm_head_key, embed_scale_key, lm_scale_key)
+            ):
+                needed_shard_names.add(sname)
+
+        for raw_k, sname in wmap.items():
+            if sname not in needed_shard_names:
+                skipped_cnt += 1
+                if ".mlp.experts." in raw_k or raw_k.endswith(".mlp.experts"):
+                    expert_skipped_cnt += 1
+        for sname in shard_files:
+            if sname not in needed_shard_names:
+                sp = ckpt_dir / sname
+                if sp.is_file():
+                    skipped_bytes += int(sp.stat().st_size)
+
+        shards_to_inspect = sorted(needed_shard_names)
+    else:
+        shards_to_inspect = shard_files
+        layout_name, embed_key, lm_head_key = ("", "", "")
+
+    for sname in shards_to_inspect:
         spath = ckpt_dir / sname
         with safe_open(str(spath), framework="pt", device="cpu") as sf:
             for k in sf.keys():
@@ -226,76 +394,85 @@ def extract_inkling_skeleton(
                 key_shapes[k] = tuple(int(x) for x in sl.get_shape())
                 key_dtypes[k] = str(sl.get_dtype())
 
-    all_keys = set(key_to_shard.keys())
-    layout_name, embed_key, lm_head_key = _detect_layout_and_vocab_keys(all_keys)
-    # Fallback search if untied/alt vocab key name:
-    if embed_key not in all_keys:
-        for cand in (
-            "model.embed_tokens.weight",
-            "model.language_model.embed_tokens.weight",
-            "model.llm.embed.weight",
-            "embed_tokens.weight",
-            "embed.weight",
-        ):
-            if cand in all_keys:
-                embed_key = cand
-                break
-    if lm_head_key not in all_keys:
-        for cand in ("lm_head.weight", "model.llm.unembed.weight", "unembed.weight"):
-            if cand in all_keys:
-                lm_head_key = cand
-                break
+    opened_keys = set(key_to_shard.keys())
+    if not wmap:
+        layout_name, embed_key, lm_head_key = _detect_layout_and_vocab_keys(opened_keys)
 
-    # Group strictly skeleton-selected keys by shard so pure-expert shards are never touched again:
+    # Group strictly skeleton-selected keys by shard so pure-expert shards are never touched:
     by_shard: dict[Path, list[tuple[str, str]]] = {}
-    skipped_cnt = 0
-    expert_skipped_cnt = 0
-    skipped_bytes = 0
+    cross_pass_sources: dict[str, tuple[Path, str]] = {}
 
-    for raw_k in sorted(all_keys):
+    for raw_k in sorted(opened_keys):
         canon = canonicalize_skeleton_tensor_key(raw_k)
         if canon is not None:
             by_shard.setdefault(key_to_shard[raw_k], []).append((raw_k, canon))
         else:
-            skipped_cnt += 1
-            if ".mlp.experts." in raw_k or raw_k.endswith(".mlp.experts"):
-                expert_skipped_cnt += 1
-            numel = 1
-            for dim in key_shapes[raw_k]:
-                numel *= dim
-            skipped_bytes += numel * _dtype_byte_width(key_dtypes[raw_k])
+            cp_kind = _classify_cross_pass_query_key(raw_k)
+            if cp_kind is not None:
+                cross_pass_sources[cp_kind] = (key_to_shard[raw_k], raw_k)
+            else:
+                skipped_cnt += 1
+                if ".mlp.experts." in raw_k or raw_k.endswith(".mlp.experts"):
+                    expert_skipped_cnt += 1
+                numel = 1
+                for dim in key_shapes[raw_k]:
+                    numel *= dim
+                skipped_bytes += numel * _dtype_byte_width(key_dtypes[raw_k])
 
     extracted_tensors: dict[str, torch.Tensor] = {}
     for spath, pairs in by_shard.items():
         with safe_open(str(spath), framework="pt", device="cpu") as sf:
             for raw_k, canon_k in pairs:
                 if canon_k not in extracted_tensors:
-                    extracted_tensors[canon_k] = sf.get_tensor(raw_k).contiguous()
+                    t = sf.get_tensor(raw_k)
+                    if canon_k.endswith(".conv1d.weight") and t.ndim == 2:
+                        t = t.unsqueeze(1)
+                    extracted_tensors[canon_k] = t.contiguous()
+
+    if (
+        "model.message_input.query" not in extracted_tensors
+        and "queries" in cross_pass_sources
+        and "kv_queries" in cross_pass_sources
+    ):
+        q_sp, q_rk = cross_pass_sources["queries"]
+        kv_sp, kv_rk = cross_pass_sources["kv_queries"]
+        with safe_open(str(q_sp), framework="pt", device="cpu") as sf_q:
+            q_t = sf_q.get_tensor(q_rk)
+        with safe_open(str(kv_sp), framework="pt", device="cpu") as sf_kv:
+            kv_t = sf_kv.get_tensor(kv_rk)
+        extracted_tensors["model.message_input.query"] = _merge_tml_raw_message_queries(q_t, kv_t)
 
     # Extract `lm_head.weight` & `embed_tokens.weight` metadata + compact special-token ISA slice (`<= 60` rows):
     embed_shape = list(key_shapes[embed_key]) if embed_key in key_shapes else []
     embed_dtype = key_dtypes.get(embed_key, "")
-    lm_shape = list(key_shapes[lm_head_key]) if lm_head_key in key_shapes else []
+    raw_lm_shape = list(key_shapes[lm_head_key]) if lm_head_key in key_shapes else []
     lm_dtype = key_dtypes.get(lm_head_key, "")
     if embed_shape and len(embed_shape) == 2:
         cfg["hidden_size"] = int(embed_shape[1])
 
     unpadded_v = int(cfg["unpadded_vocab_size"])
+    lm_shape = list(raw_lm_shape)
+    if len(lm_shape) == 2 and lm_shape[0] > unpadded_v:
+        lm_shape[0] = unpadded_v
+
     if embed_key in key_to_shard and len(embed_shape) == 2:
         v_rows = int(embed_shape[0])
         hi = min(v_rows, unpadded_v) if v_rows >= unpadded_v else v_rows
         lo = 199_998 if hi >= 200_058 else max(0, hi - min(60, hi))
         if hi > lo:
             extracted_tensors["vocab.special_token_ids"] = torch.arange(lo, hi, dtype=torch.int32)
-            with safe_open(str(key_to_shard[embed_key]), framework="pt", device="cpu") as sf_e:
-                extracted_tensors["vocab.special_embed_rows"] = (
-                    sf_e.get_slice(embed_key)[lo:hi].to(torch.bfloat16).contiguous()
+            e_sc_path = key_to_shard.get(f"{embed_key}_scale")
+            extracted_tensors["vocab.special_embed_rows"] = _decode_vocab_rows_to_bf16(
+                key_to_shard[embed_key], embed_key, lo, hi, scale_shard_path=e_sc_path
+            )
+            if lm_head_key in key_to_shard and len(raw_lm_shape) == 2 and int(raw_lm_shape[0]) >= hi:
+                u_sc_path = key_to_shard.get(f"{lm_head_key}_scale")
+                extracted_tensors["vocab.special_lm_head_rows"] = _decode_vocab_rows_to_bf16(
+                    key_to_shard[lm_head_key], lm_head_key, lo, hi, scale_shard_path=u_sc_path
                 )
-            if lm_head_key in key_to_shard and len(lm_shape) == 2 and int(lm_shape[0]) >= hi:
-                with safe_open(str(key_to_shard[lm_head_key]), framework="pt", device="cpu") as sf_u:
-                    extracted_tensors["vocab.special_lm_head_rows"] = (
-                        sf_u.get_slice(lm_head_key)[lo:hi].to(torch.bfloat16).contiguous()
-                    )
+
+    if not extracted_tensors:
+        raise ValueError(f"Zero Inkling2Loop skeleton tensors discovered in {ckpt_dir}")
 
     # Infer dimensions from router gate if config.json was absent:
     for k, t in extracted_tensors.items():

@@ -2625,3 +2625,352 @@ fn inkling_skeleton_extraction_mmap_hydration_and_cpu_surgery_simulator() {
     assert!(!bad_report.sites[0].router_competition_passed);
     assert!(bad_report.sites[0].router_bias_audit.as_ref().unwrap().is_deadlocked);
 }
+
+#[test]
+fn inkling_tml_raw_skeleton_extraction_unpadded_f8_vocab_and_simulation() {
+    use portia_compiler::inkling::{
+        canonicalize_skeleton_tensor_key, extract_inkling_skeleton, project_orthogonal_two_pass,
+        simulate_surgery_against_skeleton, HydratedInklingSkeleton, SkeletonSiteAuditSpec,
+        SkeletonSurgerySpec, DEFAULT_SKELETON_NULLSPACE_TOL,
+    };
+    use safetensors_surgeon::encode_f8_e4m3fn;
+
+    // Spot-check TmlRaw -> canonical key mappings directly:
+    assert_eq!(
+        canonicalize_skeleton_tensor_key("model.llm.attn_res.attn_queries.0").as_deref(),
+        Some("model.layers.1.attention_input.query")
+    );
+    assert_eq!(
+        canonicalize_skeleton_tensor_key("model.llm.attn_res.attn_queries.22").as_deref(),
+        Some("model.layers.23.attention_input.query")
+    );
+    assert_eq!(
+        canonicalize_skeleton_tensor_key("model.llm.attn_res.mlp_queries.0").as_deref(),
+        Some("model.layers.0.mlp_input.query")
+    );
+    assert_eq!(
+        canonicalize_skeleton_tensor_key("model.llm.attn_res.output_query").as_deref(),
+        Some("model.final_input.query")
+    );
+    assert_eq!(
+        canonicalize_skeleton_tensor_key("model.llm.layers.5.attn_sconv.weight").as_deref(),
+        Some("model.layers.5.post_attention_convolution.conv1d.weight")
+    );
+    assert_eq!(
+        canonicalize_skeleton_tensor_key("model.llm.layers.5.mlp_sconv.weight").as_deref(),
+        Some("model.layers.5.post_mlp_convolution.conv1d.weight")
+    );
+    assert_eq!(
+        canonicalize_skeleton_tensor_key("model.llm.layers.5.mlp_norm.weight").as_deref(),
+        Some("model.layers.5.post_attention_layernorm.weight")
+    );
+    assert_eq!(
+        canonicalize_skeleton_tensor_key("model.llm.layers.5.attn_norm.weight").as_deref(),
+        Some("model.layers.5.input_layernorm.weight")
+    );
+    assert_eq!(
+        canonicalize_skeleton_tensor_key("model.llm.layers.5.q_input_norm.weight").as_deref(),
+        Some("model.layers.5.q_input_layernorm.weight")
+    );
+    assert_eq!(
+        canonicalize_skeleton_tensor_key("model.llm.layers.5.attn.attn_sink_proj.weight")
+            .as_deref(),
+        Some("model.layers.5.self_attn.sink_proj.weight")
+    );
+    assert_eq!(
+        canonicalize_skeleton_tensor_key("model.llm.layers.6.controllers.attn.down_weight")
+            .as_deref(),
+        Some("model.layers.6.q_message_gate.down_proj.weight")
+    );
+    assert_eq!(
+        canonicalize_skeleton_tensor_key("model.llm.layers.6.controllers.mlp.gain_weight")
+            .as_deref(),
+        Some("model.layers.6.mlp_message_gate.message_gate_proj.weight")
+    );
+    assert_eq!(
+        canonicalize_skeleton_tensor_key("model.visual.backbone.layers.0.ln_1.weight"),
+        None
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ckpt_dir = tmp.path().join("tml_raw_ckpt");
+    std::fs::create_dir_all(&ckpt_dir).unwrap();
+
+    let d = 64usize;
+    let base_e = 16usize;
+    let moe_inter = 32usize;
+    let unpadded_vocab = 120usize;
+    let padded_vocab = 160usize;
+    let mut rng = DetRng::new(0x7A12_A404);
+
+    let cfg_json = serde_json::json!({
+        "model_type": "inkling2_loop",
+        "text_config": {
+            "hidden_size": d,
+            "moe_intermediate_size": moe_inter,
+            "num_hidden_layers": 24,
+            "n_routed_experts": base_e,
+            "num_experts_per_tok": 8,
+            "conv_kernel_size": 4,
+            "vocab_size": padded_vocab,
+            "unpadded_vocab_size": unpadded_vocab
+        }
+    });
+    std::fs::write(
+        ckpt_dir.join("config.json"),
+        serde_json::to_vec_pretty(&cfg_json).unwrap(),
+    )
+    .unwrap();
+
+    let f32_bytes = |vals: &[f64]| -> Vec<u8> {
+        vals.iter()
+            .flat_map(|&v| (v as f32).to_le_bytes())
+            .collect()
+    };
+    let bf16_bytes = |vals: &[f64]| -> Vec<u8> {
+        vals.iter()
+            .flat_map(|&v| bf16::from_f32(v as f32).to_le_bytes())
+            .collect()
+    };
+
+    let mut shard1_owned: Vec<(String, Dtype, Vec<usize>, Vec<u8>)> = Vec::new();
+    shard1_owned.push((
+        "model.llm.embed.weight".into(),
+        Dtype::BF16,
+        vec![padded_vocab, d],
+        bf16_bytes(&rng.randn_vec(padded_vocab * d, 0.2)),
+    ));
+    // Padded `F8_E4M3` `model.llm.unembed.weight` (`[160, 64]`, padded tail `[120..160]` filled with NaN 0x7f
+    // to prove `extract_inkling_skeleton` strictly slices only `[:unpadded_vocab]`!):
+    let mut unembed_f8 = vec![encode_f8_e4m3fn(0.25); unpadded_vocab * d];
+    unembed_f8.extend(std::iter::repeat_n(0x7fu8, (padded_vocab - unpadded_vocab) * d));
+    shard1_owned.push((
+        "model.llm.unembed.weight".into(),
+        Dtype::F8_E4M3,
+        vec![padded_vocab, d],
+        unembed_f8,
+    ));
+    shard1_owned.push((
+        "model.llm.norm.weight".into(),
+        Dtype::F32,
+        vec![d],
+        f32_bytes(&vec![1.0; d]),
+    ));
+    shard1_owned.push((
+        "model.llm.embed_norm.weight".into(),
+        Dtype::F32,
+        vec![d],
+        f32_bytes(&vec![1.0; d]),
+    ));
+    shard1_owned.push((
+        "model.llm.attn_res.output_query".into(),
+        Dtype::F32,
+        vec![d],
+        f32_bytes(&rng.randn_vec(d, 0.3)),
+    ));
+
+    // Split cross-pass queries `[24, D]` + `[24, D]` -> merged `[12, 4, D]` `[q_i, k_i, v_i, mlp_i]`:
+    let q_mlp_vec = rng.randn_vec(24 * d, 0.25);
+    let kv_vec = rng.randn_vec(24 * d, 0.25);
+    shard1_owned.push((
+        "model.llm.middle_cycle_cross_pass_queries".into(),
+        Dtype::F32,
+        vec![24, d],
+        f32_bytes(&q_mlp_vec),
+    ));
+    shard1_owned.push((
+        "model.llm.middle_cycle_cross_pass_kv_queries".into(),
+        Dtype::F32,
+        vec![24, d],
+        f32_bytes(&kv_vec),
+    ));
+
+    for l in 0..24usize {
+        if l < 23 {
+            let dst_layer = l + 1;
+            let q_rows = if dst_layer % 6 == 5 { 3 } else { 1 };
+            let shape = if q_rows == 1 { vec![d] } else { vec![q_rows, d] };
+            shard1_owned.push((
+                format!("model.llm.attn_res.attn_queries.{l}"),
+                Dtype::F32,
+                shape,
+                f32_bytes(&rng.randn_vec(q_rows * d, 0.3)),
+            ));
+        }
+        shard1_owned.push((
+            format!("model.llm.attn_res.mlp_queries.{l}"),
+            Dtype::F32,
+            vec![d],
+            f32_bytes(&rng.randn_vec(d, 0.3)),
+        ));
+        shard1_owned.push((
+            format!("model.llm.layers.{l}.mlp_norm.weight"),
+            Dtype::F32,
+            vec![d],
+            f32_bytes(&vec![1.0; d]),
+        ));
+        if l % 6 == 5 {
+            for nk in ["q_input_norm", "k_input_norm", "v_input_norm"] {
+                shard1_owned.push((
+                    format!("model.llm.layers.{l}.{nk}.weight"),
+                    Dtype::F32,
+                    vec![d],
+                    f32_bytes(&vec![1.0; d]),
+                ));
+            }
+        } else {
+            shard1_owned.push((
+                format!("model.llm.layers.{l}.attn_norm.weight"),
+                Dtype::F32,
+                vec![d],
+                f32_bytes(&vec![1.0; d]),
+            ));
+        }
+        shard1_owned.push((
+            format!("model.llm.layers.{l}.attn.attn_sink_proj.weight"),
+            Dtype::BF16,
+            vec![4, d],
+            bf16_bytes(&rng.randn_vec(4 * d, 0.1)),
+        ));
+        // 2D `[D, 4]` TmlRaw ShortConv kernels (must unsqueeze to `[D, 1, 4]`):
+        shard1_owned.push((
+            format!("model.llm.layers.{l}.attn_sconv.weight"),
+            Dtype::F32,
+            vec![d, 4],
+            f32_bytes(&rng.randn_vec(d * 4, 0.1)),
+        ));
+        shard1_owned.push((
+            format!("model.llm.layers.{l}.mlp_sconv.weight"),
+            Dtype::F32,
+            vec![d, 4],
+            f32_bytes(&rng.randn_vec(d * 4, 0.1)),
+        ));
+        shard1_owned.push((
+            format!("model.llm.layers.{l}.mlp.gate.weight"),
+            Dtype::F32,
+            vec![base_e, d],
+            f32_bytes(&rng.randn_vec(base_e * d, 0.25)),
+        ));
+        let mut biases = vec![-0.02_f64; base_e];
+        biases[4] = -0.35;
+        shard1_owned.push((
+            format!("model.llm.layers.{l}.mlp.gate.bias"),
+            Dtype::F32,
+            vec![base_e],
+            f32_bytes(&biases),
+        ));
+    }
+
+    let views: Vec<(&str, TensorView<'_>)> = shard1_owned
+        .iter()
+        .map(|(k, dt, sh, b)| (k.as_str(), TensorView::new(*dt, sh.clone(), b).unwrap()))
+        .collect();
+    safetensors::tensor::serialize_to_file(
+        views,
+        None,
+        &ckpt_dir.join("model-00001-of-00002.safetensors"),
+    )
+    .unwrap();
+
+    // Index maps pure MoE + vision keys to `model-00002-of-00002.safetensors` which is NOT created on disk,
+    // proving pure-expert shards are never opened or mmapped!
+    let mut weight_map = serde_json::Map::new();
+    for (k, _, _, _) in &shard1_owned {
+        weight_map.insert(k.clone(), serde_json::json!("model-00001-of-00002.safetensors"));
+    }
+    for l in 0..24usize {
+        weight_map.insert(
+            format!("model.llm.layers.{l}.mlp.experts.w13_weight"),
+            serde_json::json!("model-00002-of-00002.safetensors"),
+        );
+        weight_map.insert(
+            format!("model.llm.layers.{l}.mlp.experts.w2_weight"),
+            serde_json::json!("model-00002-of-00002.safetensors"),
+        );
+    }
+    weight_map.insert(
+        "model.visual.backbone.layers.0.ln_1.weight".into(),
+        serde_json::json!("model-00002-of-00002.safetensors"),
+    );
+    std::fs::write(
+        ckpt_dir.join("model.safetensors.index.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({ "weight_map": weight_map })).unwrap(),
+    )
+    .unwrap();
+
+    let skel_path = tmp.path().join("tml_raw_skeleton.safetensors");
+    let receipt = extract_inkling_skeleton(&ckpt_dir, &skel_path).unwrap();
+    assert_eq!(receipt.vocab_metadata.source_key_layout, "tml_raw");
+    assert_eq!(receipt.vocab_metadata.lm_head_dtype, "F8_E4M3");
+    assert_eq!(receipt.vocab_metadata.lm_head_shape, vec![unpadded_vocab, d]);
+    assert_eq!(receipt.num_router_layers, 24);
+    assert_eq!(receipt.num_shortconv_kernels, 48);
+    assert_eq!(receipt.expert_tensors_skipped, 48);
+
+    // Verify 2D->3D ShortConv unsqueeze and `[12, 4, D]` `[q, k, v, mlp]` message query merge on disk:
+    let raw_skel = std::fs::read(&skel_path).unwrap();
+    let st = SafeTensors::deserialize(&raw_skel).unwrap();
+    assert_eq!(
+        st.tensor("model.layers.0.post_mlp_convolution.conv1d.weight")
+            .unwrap()
+            .shape(),
+        &[d, 1, 4]
+    );
+    let msg_tv = st.tensor("model.message_input.query").unwrap();
+    assert_eq!(msg_tv.shape(), &[12, 4, d]);
+
+    let skeleton = HydratedInklingSkeleton::from_safetensors_path(&skel_path).unwrap();
+    assert_eq!(skeleton.reader_query_bank.total_depthwise_reader_count(), 56);
+    let msg_bank = skeleton
+        .reader_query_bank
+        .message_input_queries
+        .as_ref()
+        .expect("merged message_input.query");
+    assert_eq!(msg_bank.nrows(), 48);
+    // Loop layer 0 rows `[0, 1, 2, 3]` must equal `[q_0, k_0, v_0, mlp_0]`:
+    for j in 0..d {
+        assert!((msg_bank.row(0)[j] - f64::from(q_mlp_vec[j] as f32)).abs() < 1e-6);
+        assert!((msg_bank.row(1)[j] - f64::from(kv_vec[j] as f32)).abs() < 1e-6);
+        assert!((msg_bank.row(2)[j] - f64::from(kv_vec[d + j] as f32)).abs() < 1e-6);
+        assert!((msg_bank.row(3)[j] - f64::from(q_mlp_vec[d + j] as f32)).abs() < 1e-6);
+    }
+
+    // Run `simulate_surgery_against_skeleton` at `17@0` including cross-loop message queries:
+    let site = LoopSiteCoord::new(LayerIndex::new(17), VisitIndex::new(0));
+    let causal_q = collect_causal_downstream_queries(&skeleton.reader_query_bank, site, true)
+        .unwrap()
+        .unwrap();
+    let raw_dir = rng.randn_vec(d, 1.0);
+    let q_vecs: Vec<Vec<f64>> = (0..causal_q.nrows())
+        .map(|r| causal_q.row(r).to_vec())
+        .collect();
+    let ortho_delta =
+        project_orthogonal_two_pass(&raw_dir, &q_vecs, &EMPIRICAL_OUTLIER_COORDS, 1e-12).unwrap();
+    let sconv17 = &skeleton.post_mlp_sconv[&17];
+    let w_down: Vec<f64> = (0..d)
+        .map(|i| ortho_delta[i] / (sconv17.sconv_scale * (1.0 + sconv17.w_conv0[i])))
+        .collect();
+
+    let sim_spec = SkeletonSurgerySpec {
+        sites: vec![SkeletonSiteAuditSpec {
+            label: "L17_p0_tml_raw".into(),
+            site,
+            replaced_expert_index: Some(4),
+            router_row: Some(rng.unit_vec(d)),
+            router_bias: Some(-0.15),
+            w_gate: rng.unit_vec(d),
+            w_up: rng.unit_vec(d),
+            w_down,
+            post_conv_calibrated: false,
+            include_cross_loop_messages: true,
+            x_pos_rows: None,
+            x_bg_rows: None,
+        }],
+        nullspace_tol: DEFAULT_SKELETON_NULLSPACE_TOL,
+        eps_bg: 0.005,
+        top_k_override: None,
+    };
+    let report = simulate_surgery_against_skeleton(&skeleton, &sim_spec).unwrap();
+    assert!(report.passed, "expected TmlRaw skeleton simulation to pass: {report:?}");
+    assert!(report.max_causal_reader_abs_cos < 1e-12);
+}

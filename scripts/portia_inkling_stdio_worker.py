@@ -45,6 +45,7 @@ def main() -> int:
     parser.add_argument("--model-family", dest="model_family", default=None)
     parser.add_argument("--device", dest="device", default=None)
     parser.add_argument("--allow-cartridge-model-mismatch", action="store_true")
+    parser.add_argument("--allow-unpatched-exo-isa", action="store_true")
     parser.add_argument(
         "--stdio",
         action="store_true",
@@ -79,20 +80,25 @@ def main() -> int:
         args.cartridge_json,
         model_family=args.model_family,
         allow_cartridge_model_mismatch=args.allow_cartridge_model_mismatch,
+        allow_unpatched_exo_isa=True if args.allow_unpatched_exo_isa else None,
         device=args.device,
     )
     if args.http_port is not None:
         return run_inkling_http_daemon(engine, host=args.http_host, port=args.http_port)
-    for raw_line in sys.stdin:
-        if not (line := raw_line.strip()):
-            continue
-        try:
-            resp = handle_inkling_worker_request(engine, json.loads(line))
-        except Exception as exc:  # noqa: BLE001
-            resp = {"status": "error", "message": str(exc)}
-        sys.stdout.write(json.dumps(resp) + "\n")
+    try:
+        while raw_line := sys.stdin.readline():
+            if not (line := raw_line.strip()):
+                continue
+            try:
+                resp = handle_inkling_worker_request(engine, json.loads(line))
+            except Exception as exc:  # noqa: BLE001
+                resp = {"status": "error", "message": str(exc)}
+            sys.stdout.write(json.dumps(resp) + "\n")
+            sys.stdout.flush()
+    finally:
+        engine.close()
         sys.stdout.flush()
-    engine.close()
+        sys.stderr.flush()
     return 0
 
 

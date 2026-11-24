@@ -89,6 +89,116 @@ class SkeletonAndHippocraticSuite(unittest.TestCase):
             self.assertFalse(res.clean, f"Repo slug {slug} failed to trip DeepSWE firewall")
             self.assertIn(slug, res.matched_repo_slugs)
 
+        # Verify Beta P0-4 regression cases explicitly:
+        eff_res = audit_deepswe_113_firewall(
+            [
+                "Thinking effort level: 0.99",
+                "Write a background task queue that returns absolute values cleanly.",
+            ]
+        )
+        self.assertTrue(eff_res.clean, f"Natural prompt falsely tripped firewall: {eff_res}")
+        bandit_res = audit_deepswe_113_firewall(["bandit-incremental-cache-control"])
+        self.assertFalse(bandit_res.clean)
+        self.assertIn("bandit-incremental-cache-control", bandit_res.matched_task_ids)
+        mash_res = audit_deepswe_113_firewall(["import mashumaro\nclass Foo: pass"])
+        self.assertFalse(mash_res.clean)
+        self.assertIn("mashumaro", mash_res.matched_repo_slugs)
+
+    def test_tml_raw_sharded_skeleton_extraction_skips_expert_only_shards_and_unpads_f8_vocab(self) -> None:
+        d = 64
+        vocab_padded = 160
+        vocab_unpadded = 120
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt_dir = Path(tmp) / "tml_raw_ckpt"
+            ckpt_dir.mkdir(parents=True, exist_ok=True)
+            (ckpt_dir / "config.json").write_text(
+                json.dumps(
+                    {
+                        "model_type": "inkling2_loop",
+                        "text_config": {
+                            "hidden_size": d,
+                            "num_hidden_layers": 24,
+                            "n_routed_experts": 8,
+                            "moe_intermediate_size": 32,
+                            "vocab_size": vocab_padded,
+                            "unpadded_vocab_size": vocab_unpadded,
+                            "loop_layer_index_start": 6,
+                            "loop_layer_index_end": 18,
+                            "loop_num_passes": 3,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            shard1_tensors: dict[str, torch.Tensor] = {
+                "model.llm.embed.weight": torch.randn(vocab_padded, d, dtype=torch.bfloat16),
+                "model.llm.unembed.weight": (torch.randn(vocab_padded, d) * 0.2).to(
+                    torch.float8_e4m3fn
+                ),
+                "model.llm.norm.weight": torch.ones(d, dtype=torch.bfloat16),
+                "model.llm.attn_res.output_query": torch.randn(d, dtype=torch.float32),
+                "model.llm.middle_cycle_cross_pass_queries": torch.randn(24, d, dtype=torch.float32),
+                "model.llm.middle_cycle_cross_pass_kv_queries": torch.randn(24, d, dtype=torch.float32),
+            }
+            for i in range(23):
+                shard1_tensors[f"model.llm.attn_res.attn_queries.{i}"] = torch.randn(
+                    d, dtype=torch.float32
+                )
+            for l_idx in range(24):
+                shard1_tensors[f"model.llm.attn_res.mlp_queries.{l_idx}"] = torch.randn(
+                    d, dtype=torch.float32
+                )
+                shard1_tensors[f"model.llm.layers.{l_idx}.attn_sconv.weight"] = torch.randn(
+                    d, 4, dtype=torch.bfloat16
+                )
+                shard1_tensors[f"model.llm.layers.{l_idx}.mlp_sconv.weight"] = torch.randn(
+                    d, 4, dtype=torch.bfloat16
+                )
+                shard1_tensors[f"model.llm.layers.{l_idx}.mlp_norm.weight"] = torch.ones(
+                    d, dtype=torch.bfloat16
+                )
+                shard1_tensors[f"model.llm.layers.{l_idx}.attn_norm.weight"] = torch.ones(
+                    d, dtype=torch.bfloat16
+                )
+                shard1_tensors[f"model.llm.layers.{l_idx}.attn.attn_sink_proj.weight"] = torch.randn(
+                    4, d, dtype=torch.bfloat16
+                )
+                shard1_tensors[f"model.llm.layers.{l_idx}.mlp.gate.weight"] = torch.randn(
+                    8, d, dtype=torch.bfloat16
+                )
+                shard1_tensors[f"model.llm.layers.{l_idx}.mlp.gate.bias"] = torch.zeros(
+                    8, dtype=torch.float32
+                )
+
+            shard1_name = "model-00001-of-00002.safetensors"
+            shard2_name = "model-00002-of-00002.safetensors"  # Intentionally NOT written to disk!
+            save_file(shard1_tensors, str(ckpt_dir / shard1_name))
+
+            weight_map = {k: shard1_name for k in shard1_tensors}
+            for l_idx in range(24):
+                weight_map[f"model.llm.layers.{l_idx}.mlp.experts.w13_weight"] = shard2_name
+                weight_map[f"model.llm.layers.{l_idx}.mlp.experts.w2_weight"] = shard2_name
+            (ckpt_dir / "model.safetensors.index.json").write_text(
+                json.dumps({"metadata": {}, "weight_map": weight_map}),
+                encoding="utf-8",
+            )
+
+            out_skel = Path(tmp) / "tml_raw_skeleton.safetensors"
+            receipt = extract_inkling_skeleton(ckpt_dir, out_skel)
+            self.assertEqual(receipt.num_router_layers, 24)
+            self.assertEqual(receipt.num_shortconv_kernels, 48)
+            loaded = load_inkling_skeleton(out_skel)
+            tensors = loaded["tensors"]
+            self.assertEqual(tuple(tensors["model.message_input.query"].shape), (12, 4, d))
+            self.assertEqual(
+                tuple(tensors["model.layers.0.post_mlp_convolution.conv1d.weight"].shape),
+                (d, 1, 4),
+            )
+            self.assertIn("model.layers.23.attention_input.query", tensors)
+            self.assertIn("model.layers.23.mlp.gate.e_score_correction_bias", tensors)
+            self.assertEqual(loaded["vocab_metadata"]["lm_head_shape"], [vocab_unpadded, d])
+
     def test_10_habitat_hippocratic_preflight_kl_h_budget_cot_truncation_and_firewall_gate(self) -> None:
         model, tokenizer, _ = build_miniature_inkling_components()
 
@@ -148,6 +258,59 @@ class SkeletonAndHippocraticSuite(unittest.TestCase):
             )
             self.assertFalse(report_fail["passed"])
             self.assertGreater(report_fail["max_weighted_kl_nats"], 1e-3)
+
+            # 3. `CartridgeManifest` with loud `ExoPayload:edit` MUST pass Hippocratic preflight on
+            # natural non-tool prose (`Beta P0-1`: evaluated under `"Base"` / `"OrientTrunk"`, NEVER `avail[0]`!):
+            cart_tool_only = tmp_path / "cart_tool_only.json"
+            cart_tool_only.write_text(
+                json.dumps(
+                    {
+                        "model_id": "thinkingmachines/Inkling-2-Mini",
+                        "widened_slots": 1,
+                        "base_intermediate_size": 32,
+                        "header": {"hidden_dim": 64, "base_intermediate_size": 32},
+                        "banks": {
+                            "ExoPayload:edit": {
+                                "23": [
+                                    {
+                                        "slot_lo": 32,
+                                        "slot_hi": 33,
+                                        "w_gate": [[8.0] * 64],
+                                        "w_up": [[8.0] * 64],
+                                        "w_down": [[8.0] for _ in range(64)],
+                                        "post_conv_calibrated": True,
+                                    }
+                                ]
+                            }
+                        },
+                        "permanent_static": {},
+                        "vocab_patches": [],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            report_cart = run_hippocratic_preflight(
+                model=model,
+                tokenizer=tokenizer,
+                cartridge_manifest_path=cart_tool_only,
+                prompts_per_habitat=1,
+                max_new_tokens=4,
+                kl_budget_nats=1e-3,
+            )
+            self.assertTrue(report_cart["passed"])
+            self.assertEqual(report_cart["max_weighted_kl_nats"], 0.0)
+
+            # 4. `--patched-checkpoint-dir` unloads base model cleanly before loading patched checkpoint (`Alpha P0-5`):
+            base_ckpt = save_miniature_inkling_checkpoint(tmp_path / "hip_base_ckpt")
+            report_ckpt = run_hippocratic_preflight(
+                checkpoint_dir=base_ckpt,
+                patched_checkpoint_dir=base_ckpt,
+                prompts_per_habitat=1,
+                max_new_tokens=3,
+                kl_budget_nats=1e-3,
+            )
+            self.assertTrue(report_ckpt["passed"])
+            self.assertEqual(report_ckpt["max_weighted_kl_nats"], 0.0)
 
 
 if __name__ == "__main__":

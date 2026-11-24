@@ -9,6 +9,7 @@ from dataclasses import dataclass
 import hashlib
 import math
 from operator import index
+import os
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +18,7 @@ import torch.nn.functional as F
 from torch.utils.hooks import RemovableHandle
 
 DEFAULT_MAX_RUT_LAG: int = 4
+DEFAULT_CARRIER_SPIKE_RMS_CLIP: float = 6.0
 DEFLATION_SAFETENSORS_LRU_CAP: int = 64
 INKLING_CARRIER_OUTLIER_COORDS: tuple[int, ...] = (
     2027,
@@ -192,6 +194,93 @@ def load_deflation_safetensors_cached(
     return entry
 
 
+def save_deflation_safetensors(
+    output_path: Path | str,
+    basis: torch.Tensor,
+    *,
+    d_model: int | None = None,
+    mu_bg: torch.Tensor | None = None,
+    sigma_inv: torch.Tensor | None = None,
+    sigma_inv_sqrt: torch.Tensor | None = None,
+    dtype: torch.dtype = torch.float32,
+) -> str:
+    """Persist a `[k, D]` deflation `"basis"` (plus optional `"mu_bg"`, `"sigma_inv"`, `"sigma_inv_sqrt"`)
+    to `.safetensors`, enforcing row-major `[k, D]` orientation and returning `spec_sha16` (`D1`)."""
+    from safetensors.torch import save_file
+
+    if not basis.is_floating_point():
+        raise ValueError("Deflation 'basis' must be a floating-point tensor")
+    b_f64 = basis.detach().to(device="cpu", dtype=torch.float64)
+    if b_f64.ndim == 1:
+        b_f64 = b_f64.unsqueeze(0)
+    if b_f64.ndim != 2 or int(b_f64.shape[1]) < 1:
+        raise ValueError(f"Deflation 'basis' must have shape [k, D], got {tuple(b_f64.shape)}")
+    if not torch.isfinite(b_f64).all():
+        raise ValueError("Deflation 'basis' contains non-finite values")
+
+    inferred_d: int | None = int(d_model) if d_model is not None else None
+    if inferred_d is None and mu_bg is not None and mu_bg.ndim == 1:
+        inferred_d = int(mu_bg.shape[0])
+    if inferred_d is None and sigma_inv is not None and sigma_inv.ndim in (1, 2):
+        inferred_d = int(sigma_inv.shape[-1])
+    if inferred_d is None and sigma_inv_sqrt is not None and sigma_inv_sqrt.ndim in (1, 2):
+        inferred_d = int(sigma_inv_sqrt.shape[-1])
+
+    k_rows, d_cols = int(b_f64.shape[0]), int(b_f64.shape[1])
+    if inferred_d is not None and d_cols != inferred_d:
+        if k_rows == inferred_d and d_cols != inferred_d:
+            raise ValueError(
+                f"Deflation 'basis' must have [k, D] orientation (expected D={inferred_d} on axis 1, "
+                f"got transposed shape {tuple(b_f64.shape)}; pass q_k.T from fit_symmetric_qr_deflator)"
+            )
+        raise ValueError(f"Deflation 'basis' axis 1 ({d_cols}) != expected d_model={inferred_d}")
+    if inferred_d is None and k_rows > d_cols:
+        raise ValueError(
+            f"Deflation 'basis' must have [k, D] orientation with k <= D, got {tuple(b_f64.shape)} "
+            "(pass q_k.T from fit_symmetric_qr_deflator)"
+        )
+
+    tensors: dict[str, torch.Tensor] = {
+        "basis": b_f64.to(dtype=dtype).contiguous(),
+    }
+    if mu_bg is not None:
+        m_t = mu_bg.detach().to(device="cpu", dtype=torch.float64)
+        if m_t.shape != (d_cols,) or not torch.isfinite(m_t).all():
+            raise ValueError(f"Deflation 'mu_bg' must be finite [{d_cols}], got {tuple(m_t.shape)}")
+        tensors["mu_bg"] = m_t.to(dtype=dtype).contiguous()
+    if sigma_inv is not None:
+        s_inv = sigma_inv.detach().to(device="cpu", dtype=torch.float64)
+        if s_inv.shape not in ((d_cols,), (d_cols, d_cols)) or not torch.isfinite(s_inv).all():
+            raise ValueError(f"Deflation 'sigma_inv' must be finite [{d_cols}] or [{d_cols}, {d_cols}], got {tuple(s_inv.shape)}")
+        tensors["sigma_inv"] = s_inv.to(dtype=dtype).contiguous()
+    if sigma_inv_sqrt is not None:
+        s_sq = sigma_inv_sqrt.detach().to(device="cpu", dtype=torch.float64)
+        if s_sq.shape not in ((d_cols,), (d_cols, d_cols)) or not torch.isfinite(s_sq).all():
+            raise ValueError(
+                f"Deflation 'sigma_inv_sqrt' must be finite [{d_cols}] or [{d_cols}, {d_cols}], got {tuple(s_sq.shape)}"
+            )
+        tensors["sigma_inv_sqrt"] = s_sq.to(dtype=dtype).contiguous()
+
+    out_p = Path(output_path)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    tmp_p = out_p.with_name(f".{out_p.name}.{os.getpid()}.tmp")
+    save_file(tensors, str(tmp_p))
+    os.replace(tmp_p, out_p)
+
+    hasher = hashlib.sha256()
+    hasher.update(b"exo-visit41-basis-f32-v1\0")
+    hasher.update(int(k_rows).to_bytes(8, "little", signed=False))
+    hasher.update(int(d_cols).to_bytes(8, "little", signed=False))
+    basis_f32 = b_f64.to(dtype=torch.float32).contiguous()
+    basis_f32 = torch.where(basis_f32 == 0.0, torch.zeros_like(basis_f32), basis_f32)
+    hasher.update(basis_f32.numpy().tobytes())
+    for extra_key in ("mu_bg", "sigma_inv", "sigma_inv_sqrt"):
+        if extra_key in tensors:
+            hasher.update(extra_key.encode("utf-8") + b"\0")
+            hasher.update(tensors[extra_key].to(dtype=torch.float32).contiguous().numpy().tobytes())
+    return hasher.hexdigest()[:16]
+
+
 def whiten_visit41_vector(
     h_vec: torch.Tensor,
     mu_bg: torch.Tensor | None = None,
@@ -199,21 +288,25 @@ def whiten_visit41_vector(
     *,
     sigma_inv_is_identity: bool = True,
     outlier_coords: Sequence[int] | None = None,
+    carrier_spike_rms_clip: float | None = DEFAULT_CARRIER_SPIKE_RMS_CLIP,
 ) -> torch.Tensor | None:
-    """Compute whitened unit vector `normalize(Sigma_bg^{-1/2}(h_t - mu_bg))`, applying empirical
-    carrier-outlier masking `INKLING_CARRIER_OUTLIER_COORDS` when `sigma_inv` is identity (`D5`)."""
+    """Compute whitened unit vector `normalize(clip_6rms(Sigma_bg^{-1/2}(h_t - mu_bg)))`, applying
+    empirical carrier-outlier masking `INKLING_CARRIER_OUTLIER_COORDS` (`d > 2230`) and `6.0 * bulk_rms`
+    trimmed spike clipping matching Rust `trace_deck.rs` (`D5`)."""
     vec = h_vec.detach().double().reshape(-1, int(h_vec.shape[-1]))[-1].clone()
     d = int(vec.shape[0])
+    if d == 0 or not torch.isfinite(vec).all():
+        return None
     if mu_bg is not None:
         vec = vec - mu_bg.to(device=vec.device, dtype=torch.float64)
 
     if sigma_inv_is_identity or sigma_inv_sqrt is None:
-        raw_mask = (
-            INKLING_CARRIER_OUTLIER_COORDS
-            if outlier_coords is None
-            else outlier_coords
-        )
-        valid_mask = [int(c) for c in raw_mask if 0 <= int(c) < d]
+        if outlier_coords is not None:
+            valid_mask = [int(c) for c in outlier_coords if 0 <= int(c) < d]
+        elif d > 2230:
+            valid_mask = [int(c) for c in INKLING_CARRIER_OUTLIER_COORDS if 0 <= int(c) < d]
+        else:
+            valid_mask = []
         if valid_mask:
             vec[valid_mask] = 0.0
     else:
@@ -224,6 +317,20 @@ def whiten_visit41_vector(
             if valid_mask:
                 vec = vec.clone()
                 vec[valid_mask] = 0.0
+
+    if (
+        carrier_spike_rms_clip is not None
+        and math.isfinite(float(carrier_spike_rms_clip))
+        and float(carrier_spike_rms_clip) > 0.0
+        and d >= 16
+    ):
+        sq_sorted, _ = torch.sort(vec * vec)
+        trimmed_count = max(1, d - max(1, d // 32))
+        bulk_mean_sq = float(sq_sorted[:trimmed_count].mean().item())
+        bulk_rms = math.sqrt(max(0.0, bulk_mean_sq))
+        if bulk_rms > 1e-12:
+            cap = float(carrier_spike_rms_clip) * bulk_rms
+            vec = torch.clamp(vec, min=-cap, max=cap)
 
     norm = float(torch.linalg.vector_norm(vec).item())
     if not math.isfinite(norm) or norm <= 1e-12:
@@ -380,7 +487,9 @@ def fit_symmetric_qr_deflator(
     rank_tol: float = 1e-10,
     outlier_coords: Sequence[int] = (),
 ) -> torch.Tensor:
-    """Return an orthonormal `[d, r]` basis `Q_k` of the precision-filtered branch span."""
+    """Return an orthonormal `[d, r]` basis `Q_k` of the precision-filtered branch span.
+    Note: `save_deflation_safetensors` and `load_deflation_safetensors_cached` store `"basis"` in
+    row-major `[r, d]` orientation (`save_deflation_safetensors(path, q_k.T, ...)`)."""
     if not math.isfinite(rank_tol) or rank_tol < 0.0:
         raise ValueError("rank_tol must be finite and nonnegative")
     rows = branch_vectors.unsqueeze(0) if branch_vectors.ndim == 1 else branch_vectors
@@ -634,7 +743,7 @@ class Visit41DeflationStepper:
         )
         if self._explicit_outlier_coords is not None:
             self.outlier_coords = self._explicit_outlier_coords
-        elif self.sigma_inv_is_identity:
+        elif self.sigma_inv_is_identity and d > 2230:
             self.outlier_coords = tuple(c for c in INKLING_CARRIER_OUTLIER_COORDS if 0 <= c < d)
         else:
             self.outlier_coords = ()

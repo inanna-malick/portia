@@ -4,36 +4,87 @@ from __future__ import annotations
 from collections import OrderedDict
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+import json
+from pathlib import Path
 from typing import Any
 
 from qwen_worker.grammar import _grammar_to_lark, _is_unconstrained_grammar_spec, llguidance
 
 INKLING_NATURAL_VOCAB_LIMIT: int = 199_998
+TOK_ENDOFTEXT_DEFAULT: int = 199_999
 TOK_END_MESSAGE_DEFAULT: int = 200_010
 
 
+def _strip_reserved_special_tokens_json(
+    raw_json_str: str,
+    *,
+    natural_vocab_limit: int = INKLING_NATURAL_VOCAB_LIMIT,
+    keep_eos_token_id: int = TOK_ENDOFTEXT_DEFAULT,
+) -> str:
+    """Strip `added_tokens` entries with `special == True and id >= natural_vocab_limit` (retaining `<|endoftext|>` as EOS)."""
+    if not isinstance(raw_json_str, str) or not raw_json_str.lstrip().startswith("{"):
+        return raw_json_str
+    try:
+        payload = json.loads(raw_json_str)
+    except Exception:
+        return raw_json_str
+    if not isinstance(payload, dict):
+        return raw_json_str
+    added = payload.get("added_tokens")
+    if not isinstance(added, list):
+        return raw_json_str
+    model_vocab = payload.get("model", {}).get("vocab") if isinstance(payload.get("model"), dict) else None
+    base_vocab_len = len(model_vocab) if isinstance(model_vocab, dict) else 0
+    limit = max(int(natural_vocab_limit), base_vocab_len)
+    keep_eos = int(keep_eos_token_id)
+    filtered = [
+        entry
+        for entry in added
+        if not (
+            isinstance(entry, dict)
+            and bool(entry.get("special"))
+            and int(entry.get("id", -1)) >= limit
+            and int(entry.get("id", -1)) != keep_eos
+            and entry.get("content") != "<|endoftext|>"
+        )
+    ]
+    if len(filtered) == len(added):
+        return raw_json_str
+    payload["added_tokens"] = filtered
+    return json.dumps(payload)
+
+
 def build_ll_tokenizer(tokenizer: Any) -> Any:
-    """Construct an `llguidance.LLTokenizer` from an HF tokenizer, `tokenizers.Tokenizer`, JSON string, or wrapper."""
+    """Construct an `llguidance.LLTokenizer` with reserved special tokens `>= 199_998` stripped (`ADR-06`, `ADR-12`)."""
     if llguidance is None:
         raise RuntimeError("llguidance is required to build LLTokenizer")
     if isinstance(tokenizer, llguidance.LLTokenizer):
         return tokenizer
     if hasattr(tokenizer, "to_ll_tokenizer"):
         return tokenizer.to_ll_tokenizer()
+    if isinstance(tokenizer, Path):
+        tok_file = tokenizer / "tokenizer.json" if tokenizer.is_dir() else tokenizer
+        if tok_file.is_file():
+            return llguidance.LLTokenizer(_strip_reserved_special_tokens_json(tok_file.read_text(encoding="utf-8")))
+        tokenizer = str(tokenizer)
     if isinstance(tokenizer, str):
+        if tokenizer.lstrip().startswith("{"):
+            return llguidance.LLTokenizer(_strip_reserved_special_tokens_json(tokenizer))
+        cand_path = Path(tokenizer)
+        cand_file = cand_path / "tokenizer.json" if cand_path.is_dir() else cand_path
+        if cand_file.is_file():
+            return llguidance.LLTokenizer(_strip_reserved_special_tokens_json(cand_file.read_text(encoding="utf-8")))
         return llguidance.LLTokenizer(tokenizer)
-    name_or_path = getattr(tokenizer, "name_or_path", None)
-    if isinstance(name_or_path, str) and name_or_path.strip():
-        from pathlib import Path
-
-        tok_json_path = Path(name_or_path) / "tokenizer.json"
-        if tok_json_path.is_file():
-            return llguidance.LLTokenizer(tok_json_path.read_text(encoding="utf-8"))
     backend = getattr(tokenizer, "backend_tokenizer", None)
     if backend is not None and hasattr(backend, "to_str"):
-        return llguidance.LLTokenizer(backend.to_str())
+        return llguidance.LLTokenizer(_strip_reserved_special_tokens_json(backend.to_str()))
     if hasattr(tokenizer, "to_str"):
-        return llguidance.LLTokenizer(tokenizer.to_str())
+        return llguidance.LLTokenizer(_strip_reserved_special_tokens_json(tokenizer.to_str()))
+    name_or_path = getattr(tokenizer, "name_or_path", None)
+    if isinstance(name_or_path, str) and name_or_path.strip():
+        tok_json_path = Path(name_or_path) / "tokenizer.json"
+        if tok_json_path.is_file():
+            return llguidance.LLTokenizer(_strip_reserved_special_tokens_json(tok_json_path.read_text(encoding="utf-8")))
     try:
         return llguidance.hf.from_tokenizer(tokenizer)
     except Exception:

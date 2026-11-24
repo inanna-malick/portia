@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -40,8 +41,10 @@ from .capture_runner import (
     load_inkling_model_and_tokenizer,
     parse_tml_effort,
     resolve_five_hinge_anchors,
+    resolve_phase_banks_for_tokens,
     resolve_semantic_spans,
     run_zero_hook_rollout,
+    unwrap_inkling_text_model,
 )
 
 MXFP8_BLOCK_SIZE: int = 32
@@ -50,7 +53,7 @@ MXFP8_NEUTRAL_SCALE_E8M0: int = 127
 
 _PER_EXPERT_KEY_RE = re.compile(
     r"^(?:model\.(?:language_model\.|llm\.)?)?layers\.(\d+)\.mlp\.experts\.(\d+)\."
-    r"(gate_up_proj|down_proj|w13_weight|w2_weight|gate_proj|up_proj)(?:\.(blocks|scales))?$"
+    r"(gate_up_proj|down_proj|w13_weight|w2_weight|gate_proj|up_proj)(?:\.(blocks|scales)|_scale)?$"
 )
 
 
@@ -171,6 +174,43 @@ def _bytes_view(t: torch.Tensor) -> torch.Tensor:
     return t.detach().contiguous().view(torch.uint8)
 
 
+def _tensor_sha256_streaming_cpu(t: torch.Tensor, chunk_bytes: int = 4 * 1024 * 1024) -> str:
+    """Compute bit-exact SHA-256 over `t`'s raw bytes via bounded CPU chunks (`0` extra GPU memory!)."""
+    hasher = hashlib.sha256()
+    hasher.update(f"{t.dtype}:{tuple(int(x) for x in t.shape)}:".encode("ascii"))
+    flat_u8 = _bytes_view(t).reshape(-1)
+    total = int(flat_u8.numel())
+    for start in range(0, total, chunk_bytes):
+        chunk_cpu = flat_u8[start : start + chunk_bytes].to(device="cpu", non_blocking=False).numpy()
+        hasher.update(memoryview(chunk_cpu))
+    return hasher.hexdigest()
+
+
+def _snapshot_model_state_digests(model: torch.nn.Module) -> dict[str, str]:
+    """Capture streaming SHA-256 digests of all parameters and buffers with `0` GPU tensor cloning."""
+    digests: dict[str, str] = {}
+    for name, p in model.named_parameters():
+        digests[f"param:{name}"] = _tensor_sha256_streaming_cpu(p)
+    for name, b in model.named_buffers():
+        digests[f"buf:{name}"] = _tensor_sha256_streaming_cpu(b)
+    return digests
+
+
+def _verify_model_state_digests(
+    model: torch.nn.Module,
+    baseline: Mapping[str, str],
+    context: str,
+) -> None:
+    for name, p in model.named_parameters():
+        k = f"param:{name}"
+        if k in baseline and _tensor_sha256_streaming_cpu(p) != baseline[k]:
+            raise RuntimeError(f"{context}: parameter drift detected on {name!r}")
+    for name, b in model.named_buffers():
+        k = f"buf:{name}"
+        if k in baseline and _tensor_sha256_streaming_cpu(b) != baseline[k]:
+            raise RuntimeError(f"{context}: buffer drift detected on {name!r}")
+
+
 def _candidate_model_keys(overlay_key: str) -> list[tuple[str, bool]]:
     """Map an overlay `.safetensors` tensor key to `(candidate_param_name, needs_w13_gate_up_swap)`."""
     stripped = overlay_key
@@ -285,26 +325,40 @@ class InMemorySafetensorsOverlayGuard:
             )
 
     def _resolve_experts_module(self, layer_idx: int) -> torch.nn.Module:
-        tm = getattr(self.model, "model", self.model)
-        if hasattr(tm, "language_model"):
-            tm = tm.language_model
-        elif hasattr(tm, "llm"):
-            tm = tm.llm
+        tm, _ = unwrap_inkling_text_model(self.model)
         layers = getattr(tm, "layers", None)
         if layers is None or not 0 <= layer_idx < len(layers):
             raise KeyError(f"Layer index {layer_idx} out of bounds on model")
         return layers[layer_idx].mlp.experts
 
-    def _apply_dense_update(self, dst: torch.Tensor, src: torch.Tensor) -> None:
+    def _apply_dense_update(
+        self,
+        dst: torch.Tensor,
+        src: torch.Tensor,
+        *,
+        allow_vocab_unpad: bool = False,
+    ) -> None:
+        if (
+            allow_vocab_unpad
+            and src.ndim == 2
+            and dst.ndim == 2
+            and int(src.shape[1]) == int(dst.shape[1])
+            and int(src.shape[0]) > int(dst.shape[0])
+        ):
+            src = src[: int(dst.shape[0])]
         if tuple(int(x) for x in dst.shape) != tuple(int(x) for x in src.shape):
             raise ValueError(
                 f"Overlay tensor shape {tuple(src.shape)} != model parameter shape {tuple(dst.shape)}"
             )
+        if src.dtype == torch.float8_e4m3fn and dst.dtype != torch.float8_e4m3fn:
+            src_f32 = _F8_E4M3FN_LUT[src.view(torch.uint8).long()].to(device=dst.device)
+        else:
+            src_f32 = src.to(device=dst.device, dtype=torch.float32)
         if self.is_delta:
-            updated = (dst.float() + src.to(device=dst.device, dtype=torch.float32)).to(dst.dtype)
+            updated = (dst.float() + src_f32).to(dst.dtype)
             dst.copy_(updated)
         else:
-            dst.copy_(src.to(device=dst.device, dtype=dst.dtype))
+            dst.copy_(src_f32.to(dst.dtype))
 
     def _apply_mxfp8_pair_onto_module_buffers(
         self,
@@ -337,6 +391,32 @@ class InMemorySafetensorsOverlayGuard:
             dst_blocks[expert_idx].copy_(q_blk.to(device=dst_blocks.device))
             dst_scales[expert_idx].copy_(q_sc.to(device=dst_scales.device, dtype=dst_scales.dtype))
 
+    @staticmethod
+    def _find_mxfp8_buffer_pair_on_experts(
+        exp_mod: torch.nn.Module,
+        *,
+        is_down: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor, bool] | None:
+        if is_down:
+            for b_attr, s_attr, is_raw_w in (
+                ("w2_weight_blocks", "w2_weight_scales", True),
+                ("w2_weight", "w2_weight_scale", True),
+                ("down_proj_blocks", "down_proj_scales", False),
+                ("down_proj", "down_proj_scale", False),
+            ):
+                if hasattr(exp_mod, b_attr) and hasattr(exp_mod, s_attr):
+                    return getattr(exp_mod, b_attr), getattr(exp_mod, s_attr), is_raw_w
+        else:
+            for b_attr, s_attr, is_raw_w in (
+                ("w13_weight_blocks", "w13_weight_scales", True),
+                ("w13_weight", "w13_weight_scale", True),
+                ("gate_up_proj_blocks", "gate_up_proj_scales", False),
+                ("gate_up_proj", "gate_up_proj_scale", False),
+            ):
+                if hasattr(exp_mod, b_attr) and hasattr(exp_mod, s_attr):
+                    return getattr(exp_mod, b_attr), getattr(exp_mod, s_attr), is_raw_w
+        return None
+
     def __enter__(self) -> InMemorySafetensorsOverlayGuard:
         assert_zero_forward_hooks(self.model, "InMemorySafetensorsOverlayGuard::__enter__")
         if not self.safetensors_path.is_file():
@@ -350,6 +430,7 @@ class InMemorySafetensorsOverlayGuard:
 
         with torch.no_grad(), safe_open(str(self.safetensors_path), framework="pt", device="cpu") as sf:
             all_keys = sorted(sf.keys())
+            all_keys_set = set(all_keys)
             consumed_scales: set[str] = set()
 
             for key in all_keys:
@@ -357,27 +438,47 @@ class InMemorySafetensorsOverlayGuard:
                     continue
                 if key.endswith(".scales"):
                     blk_mate = key[: -len(".scales")] + ".blocks"
-                    if blk_mate in all_keys:
+                    if blk_mate in all_keys_set:
                         continue
+                    raise ValueError(f"MXFP8 overlay scale key {key!r} missing companion {blk_mate!r}")
+                if key.endswith("_scale"):
+                    w_mate = key[: -len("_scale")]
+                    if w_mate in all_keys_set:
+                        continue
+                    raise ValueError(f"MXFP8 overlay scale key {key!r} missing companion {w_mate!r}")
 
-                # Check if this is an MXFP8 `.blocks` tensor paired with `.scales` in the overlay shard:
+                # Check if `key` is paired with `.scales` (`.blocks`/`.scales`) OR `*_scale` (`TmlRaw` MXFP8):
+                paired_mxfp8: tuple[torch.Tensor, torch.Tensor, str] | None = None
                 if key.endswith(".blocks"):
                     scale_key = key[: -len(".blocks")] + ".scales"
-                    if scale_key not in all_keys:
+                    if scale_key not in all_keys_set:
                         raise ValueError(f"MXFP8 overlay key {key!r} missing companion {scale_key!r}")
                     consumed_scales.add(scale_key)
-                    ov_blocks = sf.get_tensor(key)
-                    ov_scales = sf.get_tensor(scale_key)
-                    base_logical_key = key[: -len(".blocks")]
+                    paired_mxfp8 = (
+                        sf.get_tensor(key),
+                        sf.get_tensor(scale_key),
+                        key[: -len(".blocks")],
+                    )
+                elif f"{key}_scale" in all_keys_set:
+                    scale_key = f"{key}_scale"
+                    consumed_scales.add(scale_key)
+                    paired_mxfp8 = (
+                        sf.get_tensor(key),
+                        sf.get_tensor(scale_key),
+                        key,
+                    )
 
-                    # Direct MXFP8 `(blocks, scales)` match on model?
+                if paired_mxfp8 is not None:
+                    ov_blocks, ov_scales, base_logical_key = paired_mxfp8
+
+                    # Direct MXFP8 `(blocks, scales)` / `(_blocks, _scales)` / `(weight, weight_scale)` match on model?
                     matched_direct_mxfp8 = False
                     for cand_logical, swap_w13 in _candidate_model_keys(base_logical_key):
-                        cand_blk = f"{cand_logical}.blocks"
-                        cand_sc = f"{cand_logical}.scales"
-                        cand_blk_u = f"{cand_logical}_blocks"
-                        cand_sc_u = f"{cand_logical}_scales"
-                        for bk_name, sk_name in ((cand_blk, cand_sc), (cand_blk_u, cand_sc_u)):
+                        for bk_name, sk_name in (
+                            (f"{cand_logical}.blocks", f"{cand_logical}.scales"),
+                            (f"{cand_logical}_blocks", f"{cand_logical}_scales"),
+                            (cand_logical, f"{cand_logical}_scale"),
+                        ):
                             if bk_name in state_tensors and sk_name in state_tensors:
                                 dst_b = state_tensors[bk_name]
                                 dst_s = state_tensors[sk_name]
@@ -410,14 +511,23 @@ class InMemorySafetensorsOverlayGuard:
                     if matched_direct_mxfp8:
                         continue
 
-                    # Otherwise dequantize overlay MXFP8 and apply onto dense model parameter / slice:
+                    # Otherwise dequantize overlay MXFP8 (`1x32` E8M0) and apply onto HF dense `bf16`/`fp32` param / slice:
                     ov_tensor = dequantize_mxfp8_1x32_torch(ov_blocks, ov_scales)
                     logical_key = base_logical_key
                 else:
                     ov_tensor = sf.get_tensor(key)
                     logical_key = key
+                    if (
+                        ov_tensor.dtype == torch.float8_e4m3fn
+                        and any(tok in logical_key for tok in (".experts.w13_weight", ".experts.w2_weight"))
+                    ):
+                        raise ValueError(
+                            f"MXFP8 expert tensor {key!r} (float8_e4m3fn) missing companion '{key}_scale'"
+                        )
 
-                # 1. Try full-parameter match (or full-layer MXFP8 target on model):
+                is_unembed_target = logical_key.endswith(("unembed.weight", "lm_head.weight"))
+
+                # 1. Try full-parameter / full-buffer match (or full-layer MXFP8 target on model):
                 matched_full = False
                 for cand, swap_w13 in _candidate_model_keys(logical_key):
                     if cand in state_tensors:
@@ -430,13 +540,18 @@ class InMemorySafetensorsOverlayGuard:
                                 else interleave_gate_up_to_w13(src)
                             )
                         self._save_full_once(dst, cand)
-                        self._apply_dense_update(dst, src)
+                        self._apply_dense_update(
+                            dst,
+                            src,
+                            allow_vocab_unpad=(is_unembed_target or cand.endswith("lm_head.weight")),
+                        )
                         self.applied_keys.append(key)
                         matched_full = True
                         break
                     for bk_name, sk_name in (
                         (f"{cand}.blocks", f"{cand}.scales"),
                         (f"{cand}_blocks", f"{cand}_scales"),
+                        (cand, f"{cand}_scale"),
                     ):
                         if bk_name in state_tensors and sk_name in state_tensors:
                             src = ov_tensor
@@ -457,7 +572,7 @@ class InMemorySafetensorsOverlayGuard:
                 if matched_full:
                     continue
 
-                # 2. Try per-expert 2D slice match (`layers.{L}.mlp.experts.{e}.{gate_up_proj,down_proj,...}`):
+                # 2. Try per-expert 2D slice match (`layers.{L}.mlp.experts.{e}.{gate_up_proj,down_proj,w13_weight,w2_weight,...}`):
                 m_exp = _PER_EXPERT_KEY_RE.match(logical_key)
                 if m_exp is not None:
                     layer_idx = int(m_exp.group(1))
@@ -466,11 +581,9 @@ class InMemorySafetensorsOverlayGuard:
                     exp_mod = self._resolve_experts_module(layer_idx)
 
                     if proj_kind in ("gate_up_proj", "w13_weight", "gate_proj", "up_proj"):
-                        has_mxfp8 = hasattr(exp_mod, "gate_up_proj_blocks") or hasattr(exp_mod, "w13_weight_blocks")
-                        if has_mxfp8:
-                            is_w13_mod = hasattr(exp_mod, "w13_weight_blocks")
-                            dst_b = exp_mod.w13_weight_blocks if is_w13_mod else exp_mod.gate_up_proj_blocks
-                            dst_s = exp_mod.w13_weight_scales if is_w13_mod else exp_mod.gate_up_proj_scales
+                        mxfp8_pair = self._find_mxfp8_buffer_pair_on_experts(exp_mod, is_down=False)
+                        if mxfp8_pair is not None:
+                            dst_b, dst_s, is_w13_mod = mxfp8_pair
                             src = ov_tensor
                             if proj_kind == "w13_weight" and not is_w13_mod:
                                 src = deinterleave_w13_to_gate_up(src)
@@ -508,11 +621,9 @@ class InMemorySafetensorsOverlayGuard:
                         continue
 
                     if proj_kind in ("down_proj", "w2_weight"):
-                        has_mxfp8 = hasattr(exp_mod, "down_proj_blocks") or hasattr(exp_mod, "w2_weight_blocks")
-                        if has_mxfp8:
-                            is_w2_mod = hasattr(exp_mod, "w2_weight_blocks")
-                            dst_b = exp_mod.w2_weight_blocks if is_w2_mod else exp_mod.down_proj_blocks
-                            dst_s = exp_mod.w2_weight_scales if is_w2_mod else exp_mod.down_proj_scales
+                        mxfp8_pair = self._find_mxfp8_buffer_pair_on_experts(exp_mod, is_down=True)
+                        if mxfp8_pair is not None:
+                            dst_b, dst_s, _ = mxfp8_pair
                             self._apply_mxfp8_pair_onto_module_buffers(
                                 dst_b,
                                 dst_s,
@@ -683,13 +794,12 @@ def run_patch_eval_spec(
     stock_anchor_by_item_kind: dict[tuple[str, str], int] = {}
     arm_summaries: dict[str, dict[str, Any]] = {}
     max_restore_err = 0.0
-    tm = getattr(model, "model", model)
-    d_model = int(getattr(getattr(tm, "config", model.config), "hidden_size", 64))
+    tm, text_cfg = unwrap_inkling_text_model(model)
+    d_model = int(getattr(text_cfg, "hidden_size", 64))
+    base_moe_inter = int(getattr(text_cfg, "moe_intermediate_size", 32))
 
-    # Capture a reference byte digest of all parameters before running any arm:
-    baseline_param_Digests = {
-        name: _bytes_view(p).clone() for name, p in model.named_parameters()
-    }
+    # Capture streaming SHA-256 digests of all parameters & buffers (`0` extra GPU memory!):
+    baseline_state_digests = _snapshot_model_state_digests(model)
 
     for arm_name in ordered_arm_names:
         arm_spec = arms_map[arm_name] or {}
@@ -704,6 +814,12 @@ def run_patch_eval_spec(
                 assert_zero_forward_hooks(model, f"run_patch_eval_spec::arm={arm_name}")
                 item_id = str(p_item["item_id"])
                 habitat = str(p_item.get("habitat") or "default")
+                role_stance = str(p_item.get("role_stance") or "implementer")
+                role_bank_cand = (
+                    active_bank
+                    if active_bank not in ("Base", "auto")
+                    else f"ExoRole:{role_stance}"
+                )
                 effort = parse_tml_effort(p_item.get("effort"))
                 max_new = int(p_item["max_new_tokens"]) if p_item.get("max_new_tokens") is not None else 16
                 prompt_ids = encode_prompt_for_inkling(
@@ -718,6 +834,8 @@ def run_patch_eval_spec(
                     max_new_tokens=max_new,
                     seed=base_seed + p_idx,
                     effort=effort,
+                    sidecar_bank=sidecar_bank,
+                    role_bank=role_bank_cand,
                 )
                 h0_ok = _grade_prompt_rollout_h0(
                     p_item,
@@ -734,10 +852,21 @@ def run_patch_eval_spec(
                     req_kinds,
                     prompt_len=len(rollout.prompt_token_ids),
                 )
+                if not hinge_pairs:
+                    continue
                 spans = resolve_semantic_spans(
                     rollout.full_token_ids,
                     p_item.get("named_token_spans") or (),
                     prompt_len=len(rollout.prompt_token_ids),
+                )
+                token_banks = (
+                    resolve_phase_banks_for_tokens(
+                        rollout.full_token_ids,
+                        sidecar_bank=sidecar_bank,
+                        role_bank=role_bank_cand,
+                    )
+                    if sidecar_bank is not None
+                    else None
                 )
                 harvest = capture_sequence_48_visits_zero_hooks(
                     model,
@@ -745,12 +874,15 @@ def run_patch_eval_spec(
                     site_steps=site_steps,
                     anchor_positions=[pos for _, pos in hinge_pairs],
                     named_spans=spans,
+                    anchor_kinds=[ak for ak, _ in hinge_pairs],
                     topology=topology,
                     sidecar_bank=sidecar_bank,
                     active_bank=active_bank,
+                    per_token_banks=token_banks,
                 )
                 mlp_chunks.append(harvest.mlp_in_anchors)
                 res_chunks.append(harvest.resid_post_anchors)
+                bounced_val = bool(p_item.get("bounced", False))
 
                 prev_aid_in_seq: int | None = None
                 for local_i, (akind, tok_pos) in enumerate(hinge_pairs):
@@ -771,14 +903,14 @@ def run_patch_eval_spec(
                             arm=arm_col,
                             habitat=habitat,
                             actor_id=arm_name,
-                            role_stance="implementer",
+                            role_stance=role_stance,
                             turn_seq=0,
                             anchor_kind=akind,
                             tok_idx=tok_pos,
                             channel=harvest.channel_by_anchor[local_i],
                             exit_code=0 if h0_ok else 1,
                             mutated=False,
-                            bounced=bool(rollout.cot_truncated),
+                            bounced=bounced_val,
                             kv_tokens=len(rollout.full_token_ids),
                             orient_entropy_nats=harvest.orient_entropy_by_anchor[local_i],
                             opcode_margin_logits=harvest.opcode_margin_by_anchor[local_i],
@@ -827,23 +959,20 @@ def run_patch_eval_spec(
             sc_bank = VisitStepSidecarBank.from_cartridge_manifest(
                 raw_cart,
                 d_model=d_model,
+                base_m=base_moe_inter,
                 topology=topology,
-                device=next(model.parameters()).device,
+                device=next(tm.parameters()).device,
             )
             sc_bank.bind_model(model, tm)
             try:
-                avail = sc_bank.available_banks
-                act_bk = avail[0] if avail else "Base"
-                p_cnt, t_cnt = _run_arm_prompts(sidecar_bank=sc_bank, active_bank=act_bk)
+                p_cnt, t_cnt = _run_arm_prompts(sidecar_bank=sc_bank, active_bank="auto")
             finally:
                 sc_bank.unbind_model()
         else:
             raise ValueError(f"Unsupported PatchEvalArmWeights kind={w_kind!r} on arm {arm_name!r}")
 
-        # Verify entire model matches pre-run baseline byte-for-byte after every arm:
-        for pname, p_cur in model.named_parameters():
-            if not torch.equal(_bytes_view(p_cur), baseline_param_Digests[pname]):
-                raise RuntimeError(f"Post-arm={arm_name!r} parameter drift detected on {pname!r}")
+        # Verify all parameters & buffers match pre-run baseline SHA-256 digests (`0` GPU clone!):
+        _verify_model_state_digests(model, baseline_state_digests, f"Post-arm={arm_name!r}")
         assert_zero_forward_hooks(model, f"run_patch_eval_spec::post_arm={arm_name}")
 
         arm_summaries[arm_name] = {
@@ -862,11 +991,21 @@ def run_patch_eval_spec(
     )
     bundle_dict: dict[str, str] | None = None
     if resolved_out is not None:
+        mlp_cat = (
+            torch.cat(mlp_chunks, dim=0)
+            if mlp_chunks
+            else torch.empty((0, len(site_steps), d_model), dtype=torch.bfloat16)
+        )
+        res_cat = (
+            torch.cat(res_chunks, dim=0)
+            if res_chunks
+            else torch.empty((0, len(site_steps), d_model), dtype=torch.bfloat16)
+        )
         b_paths = write_unified_bundle(
             resolved_out,
             anchors=anchors_out,
-            mlp_in=torch.cat(mlp_chunks, dim=0),
-            resid_post=torch.cat(res_chunks, dim=0),
+            mlp_in=mlp_cat,
+            resid_post=res_cat,
             site_visits=site_steps,
             expert_fires=ef_out,
             attn_spans=as_out,

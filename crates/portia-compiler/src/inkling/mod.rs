@@ -62,9 +62,10 @@ pub use vocab_isa::{
 };
 pub use skeleton::{
     canonicalize_skeleton_tensor_key, extract_inkling_skeleton, simulate_surgery_against_skeleton,
-    simulate_surgery_from_skeleton_path, HydratedInklingSkeleton, SkeletonExtractionReceipt,
-    SkeletonSimulationReport, SkeletonSiteAuditReport, SkeletonSiteAuditSpec, SkeletonSurgerySpec,
-    SkeletonVocabMetadata, DEFAULT_SKELETON_NULLSPACE_TOL, PORTIA_INKLING_SKELETON_SCHEMA_V1,
+    simulate_surgery_from_skeleton_path, HydratedInklingSkeleton, HydratedLabStatesBundle,
+    SkeletonExtractionReceipt, SkeletonSimulationReport, SkeletonSiteAuditReport,
+    SkeletonSiteAuditSpec, SkeletonSurgerySpec, SkeletonVocabMetadata,
+    DEFAULT_SKELETON_NULLSPACE_TOL, PORTIA_INKLING_SKELETON_SCHEMA_V1,
 };
 
 use crate::error::V2CompilerError;

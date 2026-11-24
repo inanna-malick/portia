@@ -234,9 +234,68 @@ def crop_tip_exact(
     return checkpoint.seq_len
 
 
+def _infer_cache_state_device(cache_state: Any, fallback: torch.device | None = None) -> torch.device:
+    """Infer the active compute device of `cache_state` (`DynamicCache` or slot wrapper)."""
+    cache = getattr(cache_state, "cache", cache_state)
+    if cache is not None:
+        for layer in getattr(cache, "layers", ()):
+            if getattr(layer, "keys", None) is not None and isinstance(layer.keys, torch.Tensor):
+                return layer.keys.device
+            conv_map = getattr(layer, "conv_states", None)
+            if isinstance(conv_map, dict):
+                for ct in conv_map.values():
+                    if isinstance(ct, torch.Tensor):
+                        return ct.device
+            dev_attr = getattr(layer, "device", None)
+            if isinstance(dev_attr, torch.device):
+                return dev_attr
+            if isinstance(dev_attr, str) and dev_attr:
+                return torch.device(dev_attr)
+    logits = getattr(cache_state, "last_logits", None)
+    if isinstance(logits, torch.Tensor):
+        return logits.device
+    if fallback is not None:
+        return fallback
+    return torch.device("cpu")
+
+
+def _offload_snapshot_tensor_to_cpu(t: torch.Tensor | None) -> torch.Tensor | None:
+    """Detach and copy `t` to independent CPU RAM storage (pinned when CUDA is active; `0` GPU retention)."""
+    if t is None:
+        return None
+    src = t.detach()
+    if src.device.type == "cpu":
+        return src.clone()
+    use_pin = src.device.type == "cuda" and bool(
+        getattr(torch, "cuda", None) is not None and torch.cuda.is_available()
+    )
+    if use_pin:
+        try:
+            dst = torch.empty(src.shape, dtype=src.dtype, device="cpu", pin_memory=True)
+            dst.copy_(src, non_blocking=True)
+            torch.cuda.current_stream(src.device).synchronize()
+            return dst
+        except RuntimeError:
+            pass
+    return src.to(device="cpu", non_blocking=True).clone()
+
+
+def _restore_snapshot_tensor_to_device(
+    t: torch.Tensor | None,
+    target_device: torch.device,
+) -> torch.Tensor | None:
+    """Restore a CPU-offloaded snapshot tensor back onto `target_device` with fresh storage."""
+    if t is None:
+        return None
+    src = t.detach()
+    if src.device == target_device:
+        return src.clone()
+    return src.to(device=target_device, non_blocking=(target_device.type == "cuda"))
+
+
 @dataclass(slots=True)
 class TurnBoundarySnapshot:
-    """Saved KV lengths, `40` SWA ring buffers, and `192` bounded `ShortConv` states (`~5.1 MB`)."""
+    """CPU-offloaded KV lengths, `40` SWA ring buffers, `8` Global KV slices, and `192` `ShortConv` states."""
 
     snapshot_id: str
     seq_len: int
@@ -248,23 +307,31 @@ class TurnBoundarySnapshot:
     session_token_banks: tuple[str, ...] = ()
     role_bank: str = "Base"
     visit41_turn_history: tuple[torch.Tensor, ...] = ()
+    origin_device: str = "cpu"
 
 
 class TurnBoundarySnapshotStore:
-    """Per-slot store of exact `TurnBoundarySnapshot` handles (`ADR-08`)."""
+    """Per-slot CPU-offloaded store of exact `TurnBoundarySnapshot` handles (`ADR-08`, `Alpha P0-7b`)."""
 
     def __init__(
         self,
-        max_snapshots: int = 32,
+        max_snapshots: int = 12,
         *,
         topology: RecurrentLoopTopology = INKLING_2_MINI_3PASS,
+        target_device: torch.device | str | None = None,
     ) -> None:
         self.max_snapshots = max(1, int(max_snapshots))
         self.topology = topology
+        self.target_device: torch.device | None = (
+            torch.device(target_device) if target_device is not None else None
+        )
         self._snapshots: OrderedDict[str, TurnBoundarySnapshot] = OrderedDict()
 
     def clear(self) -> None:
         self._snapshots.clear()
+
+    def __len__(self) -> int:
+        return len(self._snapshots)
 
     def __contains__(self, snapshot_id: str) -> bool:
         return str(snapshot_id) in self._snapshots
@@ -283,39 +350,51 @@ class TurnBoundarySnapshotStore:
         return best
 
     def move_to_device(self, device: torch.device | str) -> None:
-        dev = torch.device(device)
+        """Update `target_device` for future restores while keeping all stored snapshots offloaded on CPU RAM."""
+        self.target_device = torch.device(device)
         for snap in self._snapshots.values():
             for v_step, (k, v, cum_len, is_init) in list(snap.swa_rings.items()):
-                snap.swa_rings[v_step] = (
-                    k.to(device=dev) if isinstance(k, torch.Tensor) else None,
-                    v.to(device=dev) if isinstance(v, torch.Tensor) else None,
-                    cum_len,
-                    is_init,
-                )
+                if (isinstance(k, torch.Tensor) and k.device.type != "cpu") or (
+                    isinstance(v, torch.Tensor) and v.device.type != "cpu"
+                ):
+                    snap.swa_rings[v_step] = (
+                        _offload_snapshot_tensor_to_cpu(k),
+                        _offload_snapshot_tensor_to_cpu(v),
+                        cum_len,
+                        is_init,
+                    )
             for v_step, states_by_idx in snap.conv_states.items():
                 for s_idx, (t, is_init, has_prev, k_sz) in list(states_by_idx.items()):
-                    states_by_idx[s_idx] = (
-                        t.to(device=dev) if isinstance(t, torch.Tensor) else None,
-                        is_init,
-                        has_prev,
-                        k_sz,
-                    )
+                    if isinstance(t, torch.Tensor) and t.device.type != "cpu":
+                        states_by_idx[s_idx] = (
+                            _offload_snapshot_tensor_to_cpu(t),
+                            is_init,
+                            has_prev,
+                            k_sz,
+                        )
             for v_step, (k, v, is_init) in list(snap.global_kv_views.items()):
-                snap.global_kv_views[v_step] = (
-                    k.to(device=dev) if isinstance(k, torch.Tensor) else None,
-                    v.to(device=dev) if isinstance(v, torch.Tensor) else None,
-                    is_init,
-                )
-            if isinstance(snap.last_logits, torch.Tensor):
-                snap.last_logits = snap.last_logits.to(device=dev)
+                if (isinstance(k, torch.Tensor) and k.device.type != "cpu") or (
+                    isinstance(v, torch.Tensor) and v.device.type != "cpu"
+                ):
+                    snap.global_kv_views[v_step] = (
+                        _offload_snapshot_tensor_to_cpu(k),
+                        _offload_snapshot_tensor_to_cpu(v),
+                        is_init,
+                    )
+            if isinstance(snap.last_logits, torch.Tensor) and snap.last_logits.device.type != "cpu":
+                snap.last_logits = _offload_snapshot_tensor_to_cpu(snap.last_logits)
 
     def clone_store(self) -> TurnBoundarySnapshotStore:
-        out = TurnBoundarySnapshotStore(max_snapshots=self.max_snapshots, topology=self.topology)
+        out = TurnBoundarySnapshotStore(
+            max_snapshots=self.max_snapshots,
+            topology=self.topology,
+            target_device=self.target_device,
+        )
         for sid, snap in self._snapshots.items():
             cloned_swa = {
                 v_step: (
-                    k.detach().clone() if k is not None else None,
-                    v.detach().clone() if v is not None else None,
+                    _offload_snapshot_tensor_to_cpu(k),
+                    _offload_snapshot_tensor_to_cpu(v),
                     int(cum_len),
                     bool(is_init),
                 )
@@ -324,7 +403,7 @@ class TurnBoundarySnapshotStore:
             cloned_conv = {
                 v_step: {
                     s_idx: (
-                        t.detach().clone() if t is not None else None,
+                        _offload_snapshot_tensor_to_cpu(t),
                         bool(is_init),
                         bool(has_prev),
                         k_sz,
@@ -335,8 +414,8 @@ class TurnBoundarySnapshotStore:
             }
             cloned_global = {
                 v_step: (
-                    k.detach().clone() if k is not None else None,
-                    v.detach().clone() if v is not None else None,
+                    _offload_snapshot_tensor_to_cpu(k),
+                    _offload_snapshot_tensor_to_cpu(v),
                     bool(is_init),
                 )
                 for v_step, (k, v, is_init) in snap.global_kv_views.items()
@@ -347,11 +426,16 @@ class TurnBoundarySnapshotStore:
                 swa_rings=cloned_swa,
                 conv_states=cloned_conv,
                 global_kv_views=cloned_global,
-                last_logits=snap.last_logits.detach().clone() if snap.last_logits is not None else None,
+                last_logits=_offload_snapshot_tensor_to_cpu(snap.last_logits),
                 session_token_ids=tuple(snap.session_token_ids),
                 session_token_banks=tuple(snap.session_token_banks),
                 role_bank=str(snap.role_bank),
-                visit41_turn_history=tuple(v.detach().clone() for v in snap.visit41_turn_history),
+                visit41_turn_history=tuple(
+                    v_cpu
+                    for v in snap.visit41_turn_history
+                    if (v_cpu := _offload_snapshot_tensor_to_cpu(v)) is not None
+                ),
+                origin_device=str(snap.origin_device),
             )
         return out
 
@@ -368,6 +452,7 @@ class TurnBoundarySnapshotStore:
         if not sid:
             raise ValueError("snapshot_id must be non-empty")
         cache = getattr(cache_state, "cache", cache_state)
+        origin_dev = _infer_cache_state_device(cache_state, self.target_device)
         if last_logits is None and hasattr(cache_state, "last_logits"):
             last_logits = cache_state.last_logits
         if not session_token_ids and hasattr(cache_state, "session_token_ids"):
@@ -376,7 +461,9 @@ class TurnBoundarySnapshotStore:
             session_token_banks = tuple(cache_state.session_token_banks)
         saved_role = str(getattr(cache_state, "role_bank", "Base"))
         saved_v41_hist = tuple(
-            v.detach().clone() for v in getattr(cache_state, "visit41_turn_history", ())
+            v_cpu
+            for v in getattr(cache_state, "visit41_turn_history", ())
+            if (v_cpu := _offload_snapshot_tensor_to_cpu(v)) is not None
         )
 
         if cache is None or not getattr(cache, "layers", None):
@@ -386,11 +473,12 @@ class TurnBoundarySnapshotStore:
                 swa_rings={},
                 conv_states={},
                 global_kv_views={},
-                last_logits=last_logits.detach().clone() if last_logits is not None else None,
+                last_logits=_offload_snapshot_tensor_to_cpu(last_logits),
                 session_token_ids=tuple(int(t) for t in session_token_ids),
                 session_token_banks=tuple(str(b) for b in session_token_banks),
                 role_bank=saved_role,
                 visit41_turn_history=saved_v41_hist,
+                origin_device=str(origin_dev),
             )
             self._insert_bounded(sid, snap)
             return snap
@@ -411,12 +499,20 @@ class TurnBoundarySnapshotStore:
             layer = cache.layers[c_idx]
             is_init = bool(getattr(layer, "is_initialized", False))
             if getattr(layer, "is_sliding", False):
-                k_cl = layer.keys.detach().clone() if (is_init and layer.keys is not None) else None
-                v_cl = layer.values.detach().clone() if (is_init and layer.values is not None) else None
+                k_cl = _offload_snapshot_tensor_to_cpu(layer.keys) if (is_init and layer.keys is not None) else None
+                v_cl = _offload_snapshot_tensor_to_cpu(layer.values) if (is_init and layer.values is not None) else None
                 swa_rings[v_step] = (k_cl, v_cl, int(getattr(layer, "cumulative_length", seq_len)), is_init)
             else:
-                k_view = layer.keys[:, :, :seq_len, :] if (is_init and layer.keys is not None) else None
-                v_view = layer.values[:, :, :seq_len, :] if (is_init and layer.values is not None) else None
+                k_view = (
+                    _offload_snapshot_tensor_to_cpu(layer.keys[:, :, :seq_len, :])
+                    if (is_init and layer.keys is not None)
+                    else None
+                )
+                v_view = (
+                    _offload_snapshot_tensor_to_cpu(layer.values[:, :, :seq_len, :])
+                    if (is_init and layer.values is not None)
+                    else None
+                )
                 global_kv_views[v_step] = (k_view, v_view, is_init)
 
             layer_convs: dict[int, tuple[Any, bool, bool, int | None]] = {}
@@ -426,7 +522,7 @@ class TurnBoundarySnapshotStore:
                 has_prev = bool(layer.has_previous_state.get(s_idx, False))
                 k_sz = layer.conv_kernel_size.get(s_idx)
                 t_raw = layer.conv_states.get(s_idx)
-                t_cl = t_raw.detach().clone() if (c_init and t_raw is not None) else None
+                t_cl = _offload_snapshot_tensor_to_cpu(t_raw) if (c_init and t_raw is not None) else None
                 layer_convs[s_idx] = (t_cl, c_init, has_prev, k_sz)
             conv_states[v_step] = layer_convs
 
@@ -436,11 +532,12 @@ class TurnBoundarySnapshotStore:
             swa_rings=swa_rings,
             conv_states=conv_states,
             global_kv_views=global_kv_views,
-            last_logits=last_logits.detach().clone() if last_logits is not None else None,
+            last_logits=_offload_snapshot_tensor_to_cpu(last_logits),
             session_token_ids=tuple(int(t) for t in session_token_ids),
             session_token_banks=tuple(str(b) for b in session_token_banks),
             role_bank=saved_role,
             visit41_turn_history=saved_v41_hist,
+            origin_device=str(origin_dev),
         )
         self._insert_bounded(sid, snap)
         return snap
@@ -452,24 +549,50 @@ class TurnBoundarySnapshotStore:
         while len(self._snapshots) > self.max_snapshots:
             self._snapshots.popitem(last=False)
 
-    def restore_snapshot(self, snapshot_id: str, cache_state: Any) -> int:
+    def _resolve_restore_device(
+        self,
+        snap: TurnBoundarySnapshot,
+        cache_state: Any,
+        target_device: torch.device | str | None = None,
+    ) -> torch.device:
+        if target_device is not None:
+            return torch.device(target_device)
+        if self.target_device is not None:
+            return self.target_device
+        origin_fallback = torch.device(snap.origin_device) if snap.origin_device else torch.device("cpu")
+        return _infer_cache_state_device(cache_state, origin_fallback)
+
+    def restore_snapshot(
+        self,
+        snapshot_id: str,
+        cache_state: Any,
+        *,
+        target_device: torch.device | str | None = None,
+    ) -> int:
         sid = str(snapshot_id).strip()
         snap = self._snapshots.get(sid)
         if snap is None:
             raise KeyError(f"Unknown TurnBoundarySnapshot id: {sid!r}")
         self._snapshots.move_to_end(sid)
-        return self.restore_snapshot_object(snap, cache_state)
+        return self.restore_snapshot_object(snap, cache_state, target_device=target_device)
 
-    def restore_snapshot_object(self, snap: TurnBoundarySnapshot, cache_state: Any) -> int:
+    def restore_snapshot_object(
+        self,
+        snap: TurnBoundarySnapshot,
+        cache_state: Any,
+        *,
+        target_device: torch.device | str | None = None,
+    ) -> int:
         has_wrapper = hasattr(cache_state, "cache")
         cache = cache_state.cache if has_wrapper else cache_state
+        dev = self._resolve_restore_device(snap, cache_state, target_device=target_device)
 
         if snap.seq_len == 0 and not snap.swa_rings and not snap.conv_states:
             if cache is not None:
                 cache.reset()
                 enforce_no_record_past(cache)
             if has_wrapper:
-                cache_state.last_logits = snap.last_logits.detach().clone() if snap.last_logits is not None else None
+                cache_state.last_logits = _restore_snapshot_tensor_to_device(snap.last_logits, dev)
                 if hasattr(cache_state, "session_token_ids"):
                     cache_state.session_token_ids = list(snap.session_token_ids)
                 if hasattr(cache_state, "session_token_banks"):
@@ -499,11 +622,11 @@ class TurnBoundarySnapshotStore:
                 layer.is_initialized = bool(is_init)
                 layer.cumulative_length = int(cum_len)
                 if is_init and k_cl is not None and v_cl is not None:
-                    layer.keys = k_cl.detach().clone()
-                    layer.values = v_cl.detach().clone()
-                    layer.device = layer.keys.device
-                    if hasattr(layer, "_sliding_window_tensor"):
-                        layer._sliding_window_tensor = layer._sliding_window_tensor.to(layer.device)
+                    layer.keys = _restore_snapshot_tensor_to_device(k_cl, dev)
+                    layer.values = _restore_snapshot_tensor_to_device(v_cl, dev)
+                    layer.device = dev
+                    if hasattr(layer, "_sliding_window_tensor") and isinstance(layer._sliding_window_tensor, torch.Tensor):
+                        layer._sliding_window_tensor = layer._sliding_window_tensor.to(dev)
                 else:
                     layer.keys = None
                     layer.values = None
@@ -511,18 +634,9 @@ class TurnBoundarySnapshotStore:
                 k_view, v_view, is_init = snap.global_kv_views[v_step]
                 layer.is_initialized = bool(is_init)
                 if is_init and k_view is not None and v_view is not None:
-                    if (
-                        layer.keys is not None
-                        and layer.values is not None
-                        and layer.keys.shape[-2] >= snap.seq_len
-                        and layer.keys.data_ptr() == k_view.data_ptr()
-                    ):
-                        layer.keys = layer.keys[:, :, : snap.seq_len, :].clone()
-                        layer.values = layer.values[:, :, : snap.seq_len, :].clone()
-                    else:
-                        layer.keys = k_view.detach().clone()
-                        layer.values = v_view.detach().clone()
-                    layer.device = layer.keys.device
+                    layer.keys = _restore_snapshot_tensor_to_device(k_view, dev)
+                    layer.values = _restore_snapshot_tensor_to_device(v_view, dev)
+                    layer.device = dev
                 else:
                     layer.keys = None
                     layer.values = None
@@ -533,17 +647,22 @@ class TurnBoundarySnapshotStore:
                 layer.conv_kernel_size[s_idx] = k_sz
                 if c_init and t_cl is not None:
                     existing = layer.conv_states.get(s_idx)
-                    if existing is not None and existing.shape == t_cl.shape and existing.device == t_cl.device:
-                        existing.copy_(t_cl)
+                    if (
+                        existing is not None
+                        and existing.shape == t_cl.shape
+                        and existing.device == dev
+                        and existing.dtype == t_cl.dtype
+                    ):
+                        existing.copy_(t_cl, non_blocking=(dev.type == "cuda"))
                     else:
-                        layer.conv_states[s_idx] = t_cl.detach().clone()
-                    layer.device = t_cl.device
+                        layer.conv_states[s_idx] = _restore_snapshot_tensor_to_device(t_cl, dev)
+                    layer.device = dev
                     layer.dtype = t_cl.dtype
                 else:
                     layer.conv_states[s_idx] = None
 
         if has_wrapper:
-            cache_state.last_logits = snap.last_logits.detach().clone() if snap.last_logits is not None else None
+            cache_state.last_logits = _restore_snapshot_tensor_to_device(snap.last_logits, dev)
             if hasattr(cache_state, "session_token_ids"):
                 cache_state.session_token_ids = list(snap.session_token_ids)
             if hasattr(cache_state, "session_token_banks"):

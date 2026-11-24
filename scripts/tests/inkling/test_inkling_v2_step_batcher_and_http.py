@@ -4,8 +4,10 @@ and `< 5e-4` `bf16` parity vs sequential `generate_span` across ragged prefix le
 workhorse + gear-shift branches, plus `:18880` resident HTTP JSON-RPC 2.0 + `/rpc` round-trip."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import copy
 import errno
+import http.client
 import json
 import os
 from pathlib import Path
@@ -13,6 +15,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 import urllib.request
 
@@ -27,7 +30,10 @@ from inkling_worker import (  # noqa: E402
     LiveInkling2LoopEngine,
     handle_inkling_worker_request,
 )
-from inkling_worker.batching.http_daemon import DEFAULT_INKLING_HTTP_PORT  # noqa: E402
+from inkling_worker.batching.http_daemon import (  # noqa: E402
+    DEFAULT_INKLING_HTTP_PORT,
+    MAX_HTTP_BODY_BYTES,
+)
 from inkling_worker.engine import (  # noqa: E402
     TOK_CONTENT_TEXT,
     TOK_END_MESSAGE,
@@ -541,6 +547,140 @@ class InklingV2StepBatcherAndHttpDaemonTests(unittest.TestCase):
                 if proc.stderr is not None:
                     proc.stderr.close()
             self.assertEqual(proc.returncode, 0)
+
+    def test_http_daemon_cross_episode_continuous_batching_3_threads_and_16mib_cap(self) -> None:
+        """Prove 3 concurrent `POST /rpc` `generate_span` threads co-batch (`max_observed_batch_size >= 2`)
+        with exact output/KV parity, interleaved RPC safety, and HTTP 413 on `> 16 MiB` bodies."""
+        model, hf_tok, ll_tok = build_miniature_inkling_components()
+        engine = LiveInkling2LoopEngine.from_model_and_tokenizer(
+            model, hf_tok, ll_tokenizer=ll_tok, use_compile=False
+        )
+
+        prefixes = [
+            [TOK_MESSAGE_USER, TOK_CONTENT_TEXT, 41, 42, 43, TOK_END_MESSAGE],
+            [TOK_MESSAGE_USER, TOK_CONTENT_TEXT, *range(48, 57), TOK_END_MESSAGE],
+            [TOK_MESSAGE_USER, TOK_CONTENT_TEXT, *range(62, 74), TOK_END_MESSAGE],
+        ]
+        for idx, p_ids in enumerate(prefixes):
+            handle_inkling_worker_request(
+                engine,
+                {"op": "prefill", "kv_slot": f"http_seq_{idx}", "bank": "Base", "token_batches": [p_ids], "reset_kv": True},
+            )
+            handle_inkling_worker_request(
+                engine,
+                {"op": "clone_kv_slot", "src_kv_slot": f"http_seq_{idx}", "dst_kv_slot": f"http_con_{idx}"},
+            )
+
+        rg_lark = r'start: "{\"pat\":\"" ("alpha" | "beta") "\"}"'
+
+        def _make_req(slot_name: str, seed_val: int) -> dict[str, object]:
+            return {
+                "op": "generate_span",
+                "kv_slot": slot_name,
+                "role_stance_bank": "Base",
+                "orient_bank": "OrientTrunk",
+                "max_orient_thinking_tokens": 6,
+                "sampling": {"temperature": 1.0, "min_p": 0.02, "seed": seed_val},
+                "branches": [
+                    {
+                        "channel": "rg",
+                        "plan_gear_shift": None,
+                        "payload_bank": "Base",
+                        "payload_grammar": {"kind": "lark_grammar", "spec": rg_lark},
+                        "max_payload_tokens": 20,
+                    }
+                ],
+            }
+
+        seq_resps = [
+            handle_inkling_worker_request(engine, _make_req(f"http_seq_{idx}", 500 + idx))
+            for idx in range(3)
+        ]
+        engine.step_batcher.max_observed_batch_size = 0
+
+        daemon = InklingHttpDaemon(
+            engine,
+            host="127.0.0.1",
+            port=0,
+            coalesce_window_s=0.025,
+            coalesce_target_batch=3,
+        )
+        daemon.start_background()
+        try:
+            barrier = threading.Barrier(3)
+
+            def _worker_call(idx: int) -> dict[str, object]:
+                barrier.wait(timeout=10.0)
+                out = _http_post_json(daemon.url, _make_req(f"http_con_{idx}", 500 + idx))
+                assert isinstance(out, dict)
+                return out
+
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                futs = [pool.submit(_worker_call, idx) for idx in range(3)]
+                # Interleave a non-span prefill on an unrelated slot while the 3 spans are active:
+                inter_fut = pool.submit(
+                    _http_post_json,
+                    daemon.url,
+                    {
+                        "op": "prefill",
+                        "kv_slot": "http_side_slot",
+                        "bank": "Base",
+                        "token_batches": [[TOK_MESSAGE_USER, TOK_CONTENT_TEXT, 90, TOK_END_MESSAGE]],
+                        "reset_kv": True,
+                    },
+                )
+                con_resps = [f.result(timeout=30.0) for f in futs]
+                inter_resp = inter_fut.result(timeout=15.0)
+                assert isinstance(inter_resp, dict)
+                self.assertEqual(inter_resp["status"], "prefilled")
+
+            self.assertGreaterEqual(
+                daemon.max_observed_batch_size,
+                2,
+                f"Expected concurrent HTTP generate_span to co-batch (got max_observed_batch_size={daemon.max_observed_batch_size})",
+            )
+
+            for idx in range(3):
+                s_r = seq_resps[idx]
+                c_r = con_resps[idx]
+                self.assertEqual(c_r["status"], "generated_span")
+                self.assertEqual(s_r["channel"], c_r["channel"])
+                self.assertEqual(s_r["orient_thinking_md"], c_r["orient_thinking_md"])
+                self.assertEqual(s_r["raw_payload"], c_r["raw_payload"])
+                self.assertEqual(s_r["spans"], c_r["spans"])
+                self.assertEqual(s_r["seq_len_after"], c_r["seq_len_after"])
+                logit_diff = float(
+                    (
+                        engine._kv_slots[f"http_seq_{idx}"].last_logits
+                        - engine._kv_slots[f"http_con_{idx}"].last_logits
+                    )
+                    .abs()
+                    .max()
+                    .item()
+                )
+                kv_diff, conv_diff = _max_cache_and_conv_diff(
+                    engine._kv_slots[f"http_seq_{idx}"].cache,
+                    engine._kv_slots[f"http_con_{idx}"].cache,
+                )
+                self.assertLess(logit_diff, 5e-6)
+                self.assertLess(kv_diff, 5e-6)
+                self.assertLess(conv_diff, 5e-6)
+
+            # Oversized Content-Length (> 16 MiB) must be rejected immediately with HTTP 413:
+            conn = http.client.HTTPConnection("127.0.0.1", daemon.port, timeout=10.0)
+            try:
+                conn.putrequest("POST", "/rpc")
+                conn.putheader("Content-Type", "application/json")
+                conn.putheader("Content-Length", str(MAX_HTTP_BODY_BYTES + 1))
+                conn.endheaders()
+                resp_413 = conn.getresponse()
+                body_413 = json.loads(resp_413.read().decode("utf-8"))
+                self.assertEqual(resp_413.status, 413)
+                self.assertEqual(body_413["status"], "error")
+            finally:
+                conn.close()
+        finally:
+            daemon.close()
 
 
 if __name__ == "__main__":

@@ -25,6 +25,134 @@ def _install_nixos_triton_ldconfig_guard() -> None:
 _install_nixos_triton_ldconfig_guard()
 
 
+def _install_inkling_causal_conv1d_dtype_guard() -> None:
+    """Guard `Inkling2LoopShortConvolution` against `(fp32 hidden_states, bf16 conv1d.weight)`
+    mixed-dtype errors when `causal_conv1d` CUDA kernels are installed (`Alpha P1-2a`)."""
+    try:
+        from transformers.models.inkling2_loop import modeling_inkling2_loop as m_ink
+    except Exception:
+        return
+
+    raw_fn = getattr(m_ink, "causal_conv1d_fn", None)
+    if callable(raw_fn) and not getattr(raw_fn, "_portia_dtype_guarded", False):
+
+        def _guarded_causal_conv1d_fn(
+            hidden_states: Any,
+            weight: Any,
+            bias: Any = None,
+            activation: str | None = None,
+            **kwargs: Any,
+        ) -> Any:
+            orig_dtype = hidden_states.dtype
+            w_dtype = weight.dtype
+            x_in = hidden_states.to(dtype=w_dtype) if orig_dtype != w_dtype else hidden_states
+            b_in = bias.to(dtype=w_dtype) if (bias is not None and bias.dtype != w_dtype) else bias
+            out = raw_fn(x_in, weight, b_in, activation=activation, **kwargs)
+            return out.to(dtype=orig_dtype) if out.dtype != orig_dtype else out
+
+        _guarded_causal_conv1d_fn._portia_dtype_guarded = True  # type: ignore[attr-defined]
+        m_ink.causal_conv1d_fn = _guarded_causal_conv1d_fn
+
+    raw_update = getattr(m_ink, "causal_conv1d_update", None)
+    if callable(raw_update) and not getattr(raw_update, "_portia_dtype_guarded", False):
+
+        def _guarded_causal_conv1d_update(
+            hidden_states: Any,
+            conv_state: Any,
+            weight: Any,
+            bias: Any = None,
+            activation: str | None = None,
+        ) -> Any:
+            orig_dtype = hidden_states.dtype
+            w_dtype = weight.dtype
+            b_in = bias.to(dtype=w_dtype) if (bias is not None and bias.dtype != w_dtype) else bias
+            if conv_state.dtype == w_dtype:
+                x_in = hidden_states.to(dtype=w_dtype) if orig_dtype != w_dtype else hidden_states
+                out = raw_update(x_in, conv_state, weight, b_in, activation=activation)
+                return out.to(dtype=orig_dtype) if out.dtype != orig_dtype else out
+            tmp_state = conv_state.to(dtype=w_dtype).contiguous()
+            x_in = hidden_states.to(dtype=w_dtype) if orig_dtype != w_dtype else hidden_states
+            out = raw_update(x_in, tmp_state, weight, b_in, activation=activation)
+            conv_state.copy_(tmp_state.to(dtype=conv_state.dtype))
+            return out.to(dtype=orig_dtype) if out.dtype != orig_dtype else out
+
+        _guarded_causal_conv1d_update._portia_dtype_guarded = True  # type: ignore[attr-defined]
+        m_ink.causal_conv1d_update = _guarded_causal_conv1d_update
+
+    sconv_cls = getattr(m_ink, "Inkling2LoopShortConvolution", None)
+    if sconv_cls is not None and not getattr(sconv_cls, "_portia_causal_conv1d_guarded", False):
+
+        def _guarded_sconv_forward(
+            self: Any,
+            hidden_states: Any,
+            dynamic_input: Any = None,
+            cache: Any = None,
+            conv_mask: Any = None,
+            cache_offset: int = 0,
+            **kwargs: Any,
+        ) -> Any:
+            del dynamic_input
+            cache_layer_idx = self.layer_idx + cache_offset
+            input_dtype = hidden_states.dtype
+            hidden_states_f = hidden_states.float()
+            residual = hidden_states_f
+            masked = m_ink.apply_mask_to_padding_states(hidden_states_f, conv_mask)
+            seq_len = int(masked.shape[1])
+            x_t = masked.transpose(1, 2)
+            w_2d = self.conv1d.weight.squeeze(1)
+            w_dtype = w_2d.dtype
+            b_1d = (
+                self.conv1d.bias.to(dtype=w_dtype)
+                if (self.conv1d.bias is not None and self.conv1d.bias.dtype != w_dtype)
+                else self.conv1d.bias
+            )
+
+            conv_state = (
+                None if cache is None else cache.get_conv_state(cache_layer_idx, state_idx=self.conv_idx)
+            )
+            if conv_state is not None and seq_len == 1 and not cache.is_recording_past(cache_layer_idx):
+                if conv_state.dtype == w_dtype:
+                    conv_out = m_ink.causal_conv1d_update(
+                        x_t.to(dtype=w_dtype) if x_t.dtype != w_dtype else x_t,
+                        conv_state,
+                        w_2d,
+                        b_1d,
+                    )
+                else:
+                    tmp_st = conv_state.to(dtype=w_dtype).contiguous()
+                    conv_out = m_ink.causal_conv1d_update(
+                        x_t.to(dtype=w_dtype) if x_t.dtype != w_dtype else x_t,
+                        tmp_st,
+                        w_2d,
+                        b_1d,
+                    )
+                    conv_state.copy_(tmp_st.to(dtype=conv_state.dtype))
+            else:
+                if cache is not None:
+                    x_t = cache.update_conv_state(
+                        x_t,
+                        cache_layer_idx,
+                        state_idx=self.conv_idx,
+                        conv_kernel_size=self.conv_kernel_size,
+                    )
+                conv_out = m_ink.causal_conv1d_fn(
+                    x_t.to(dtype=w_dtype) if x_t.dtype != w_dtype else x_t,
+                    w_2d,
+                    b_1d,
+                    seq_idx=kwargs.get("seq_idx"),
+                )
+                if cache is not None:
+                    conv_out = conv_out[:, :, -seq_len:]
+
+            conv_f = conv_out.float().transpose(1, 2)
+            out = (conv_f + residual) / math.sqrt(self.conv_kernel_size + 1)
+            return out.to(dtype=input_dtype)
+
+        sconv_cls._portia_orig_forward = sconv_cls.forward
+        sconv_cls.forward = _guarded_sconv_forward
+        sconv_cls._portia_causal_conv1d_guarded = True
+
+
 def pad_batch_bucket(batch_size: int) -> int:
     """Snap `batch_size` onto static `B_pad in (1, 2, 4)` buckets (`ADR-10`)."""
     if batch_size <= 1:
@@ -318,11 +446,23 @@ def _gated_out_and_post_conv_raw(
 _COMPILED_FN_CACHE: dict[tuple[str, str], Any] = {}
 
 
+def _detach_tensor_arg(x: Any) -> Any:
+    """Return a plain `.detach()` `Tensor` view so `torch.compile` never specializes on `nn.Parameter` identity."""
+    import torch
+
+    return x.detach() if isinstance(x, torch.Tensor) else x
+
+
 def _get_compiled(name: str, fn: Any, device: Any, *, enabled: bool = True) -> Any:
     if not enabled:
         return fn
     import torch
 
+    if hasattr(torch, "_dynamo") and hasattr(torch._dynamo, "config"):
+        torch._dynamo.config.cache_size_limit = max(
+            int(getattr(torch._dynamo.config, "cache_size_limit", 8)),
+            128,
+        )
     backend = _select_compile_backend(device)
     key = (name, backend)
     compiled = _COMPILED_FN_CACHE.get(key)
@@ -556,8 +696,19 @@ class InklingCompiledDecodeKernels:
     """Fast `q_len == 1` `48`-visit SWA + `Split-LSE` Global decode runner with `0` Dynamo `S`-recompiles (`ADR-10`)."""
 
     def __init__(self, text_config: Any, *, use_compile: bool = True) -> None:
+        _install_inkling_causal_conv1d_dtype_guard()
         self.text_config = text_config
         self.use_compile = bool(use_compile)
+        if self.use_compile:
+            try:
+                import torch._dynamo
+
+                torch._dynamo.config.cache_size_limit = max(
+                    int(getattr(torch._dynamo.config, "cache_size_limit", 8)),
+                    128,
+                )
+            except Exception:
+                pass
         self.swa_kernel = SwaRingAttention(
             window_tokens=int(text_config.sliding_window_size),
             use_compile=self.use_compile,
@@ -626,18 +777,18 @@ class InklingCompiledDecodeKernels:
                 v_pad,
                 k_prev,
                 v_prev,
-                attn.q_proj.linear.weight,
-                attn.q_proj.norm.scale,
-                attn.k_proj.linear.weight,
-                attn.k_proj.sconv.conv1d.weight.squeeze(1),
-                attn.k_proj.sconv.conv1d.bias,
-                attn.v_proj.linear.weight,
-                attn.v_proj.sconv.conv1d.weight.squeeze(1),
-                attn.v_proj.sconv.conv1d.bias,
-                attn.relative_position_bias.linear.weight,
-                attn.relative_position_bias.norm.scale,
-                attn.relative_position_bias.proj,
-                attn.sink_proj.weight,
+                attn.q_proj.linear.weight.detach(),
+                attn.q_proj.norm.scale.detach(),
+                attn.k_proj.linear.weight.detach(),
+                attn.k_proj.sconv.conv1d.weight.detach().squeeze(1),
+                _detach_tensor_arg(attn.k_proj.sconv.conv1d.bias),
+                attn.v_proj.linear.weight.detach(),
+                attn.v_proj.sconv.conv1d.weight.detach().squeeze(1),
+                _detach_tensor_arg(attn.v_proj.sconv.conv1d.bias),
+                attn.relative_position_bias.linear.weight.detach(),
+                attn.relative_position_bias.norm.scale.detach(),
+                attn.relative_position_bias.proj.detach(),
+                attn.sink_proj.weight.detach(),
                 int(attn.num_heads),
                 int(attn.num_key_value_heads),
                 int(attn.head_dim),
@@ -669,18 +820,18 @@ class InklingCompiledDecodeKernels:
                 pos_pad,
                 k_prev,
                 v_prev,
-                attn.q_proj.linear.weight,
-                attn.q_proj.norm.scale,
-                attn.k_proj.linear.weight,
-                attn.k_proj.sconv.static_weight,
-                attn.k_proj.sconv.weight_proj.weight,
-                attn.v_proj.linear.weight,
-                attn.v_proj.sconv.static_weight,
-                attn.v_proj.sconv.weight_proj.weight,
-                attn.relative_position_bias.linear.weight,
-                attn.relative_position_bias.norm.scale,
-                attn.relative_position_bias.proj,
-                attn.sink_proj.weight,
+                attn.q_proj.linear.weight.detach(),
+                attn.q_proj.norm.scale.detach(),
+                attn.k_proj.linear.weight.detach(),
+                attn.k_proj.sconv.static_weight.detach(),
+                attn.k_proj.sconv.weight_proj.weight.detach(),
+                attn.v_proj.linear.weight.detach(),
+                attn.v_proj.sconv.static_weight.detach(),
+                attn.v_proj.sconv.weight_proj.weight.detach(),
+                attn.relative_position_bias.linear.weight.detach(),
+                attn.relative_position_bias.norm.scale.detach(),
+                attn.relative_position_bias.proj.detach(),
+                attn.sink_proj.weight.detach(),
                 int(attn.num_heads),
                 int(attn.num_key_value_heads),
                 int(attn.head_dim),
@@ -709,10 +860,10 @@ class InklingCompiledDecodeKernels:
             _pad_batch_dim(attn_out, b_pad),
             q_pad,
             p_prev,
-            attn.o_proj.gate_proj.weight,
-            attn.o_proj.linear.weight,
-            post_attn_conv.conv1d.weight.squeeze(1),
-            post_attn_conv.conv1d.bias,
+            attn.o_proj.gate_proj.weight.detach(),
+            attn.o_proj.linear.weight.detach(),
+            post_attn_conv.conv1d.weight.detach().squeeze(1),
+            _detach_tensor_arg(post_attn_conv.conv1d.bias),
         )
         self._write_conv_state(cache_layer, 2, p_next[:b_orig], k_sz)
         return post_attn_out[:b_orig]
@@ -736,8 +887,194 @@ class InklingCompiledDecodeKernels:
         out_pad, m_next = conv_fn(
             _pad_batch_dim(mlp_out, b_pad),
             m_prev,
-            post_mlp_conv.conv1d.weight.squeeze(1),
-            post_mlp_conv.conv1d.bias,
+            post_mlp_conv.conv1d.weight.detach().squeeze(1),
+            _detach_tensor_arg(post_mlp_conv.conv1d.bias),
         )
         self._write_conv_state(cache_layer, 3, m_next[:b_orig], k_sz)
         return out_pad[:b_orig]
+
+
+_CUDA_CAPABILITY_MAJOR_CACHE: dict[int, int] = {}
+
+
+def _cuda_capability_major(device: Any) -> int:
+    import torch
+
+    if not getattr(device, "type", "").startswith("cuda"):
+        return 0
+    idx = 0 if getattr(device, "index", None) is None else int(device.index)
+    cached = _CUDA_CAPABILITY_MAJOR_CACHE.get(idx)
+    if cached is not None:
+        return cached
+    try:
+        major = int(torch.cuda.get_device_capability(device)[0])
+    except Exception:
+        major = 0
+    _CUDA_CAPABILITY_MAJOR_CACHE[idx] = major
+    return major
+
+
+def inkling_experts_bmm_forward(
+    experts_mod: Any,
+    hidden_states: Any,
+    top_k_index: Any,
+    top_k_weights: Any,
+) -> Any:
+    """Zero-sync `index_select + torch.bmm` MoE expert forward (`0.0` diff at `N=1`, `< 1.5e-4` `bf16` at `N=4`)."""
+    import torch
+
+    n_tok = int(hidden_states.shape[0])
+    if n_tok == 0:
+        return hidden_states.clone()
+    d_model = int(hidden_states.shape[-1])
+    gate_up_proj = experts_mod.gate_up_proj
+    down_proj = experts_mod.down_proj
+    num_experts = int(gate_up_proj.shape[0])
+    k_top = int(top_k_index.shape[-1])
+    if k_top == 0:
+        return torch.zeros_like(hidden_states)
+
+    valid = (top_k_index >= 0) & (top_k_index < num_experts)
+    safe_idx = top_k_index.clamp(0, num_experts - 1)
+    eff_wts = top_k_weights.float() * valid.float()
+
+    w_dtype = gate_up_proj.dtype
+    x_work = hidden_states.to(dtype=w_dtype) if hidden_states.dtype != w_dtype else hidden_states
+    flat_idx = safe_idx.reshape(-1)
+
+    gu_w = gate_up_proj.index_select(0, flat_idx)  # [N*K, 2*M, D]
+    dn_w = down_proj.index_select(0, flat_idx)    # [N*K, D, M]
+    x_rep = x_work.unsqueeze(1).expand(n_tok, k_top, d_model).reshape(n_tok * k_top, 1, d_model)
+
+    gu = torch.bmm(x_rep, gu_w.transpose(1, 2)).squeeze(1)  # [N*K, 2*M]
+    h = experts_mod._apply_gate(gu).to(dtype=w_dtype)       # [N*K, M]
+    y_flat = torch.bmm(h.unsqueeze(1), dn_w.transpose(1, 2)).squeeze(1)  # [N*K, D]
+    y = y_flat.view(n_tok, k_top, d_model).float()
+    return (y * eff_wts.unsqueeze(-1)).sum(dim=1).to(dtype=hidden_states.dtype)
+
+
+def inkling_experts_grouped_mm_forward(
+    experts_mod: Any,
+    hidden_states: Any,
+    top_k_index: Any,
+    top_k_weights: Any,
+) -> Any:
+    """Zero-copy, zero-sync `torch._grouped_mm` MoE expert forward (`0` HBM weight copies, `0` `.nonzero()` syncs)."""
+    import torch
+
+    n_tok = int(hidden_states.shape[0])
+    if n_tok == 0:
+        return hidden_states.clone()
+    d_model = int(hidden_states.shape[-1])
+    gate_up_proj = experts_mod.gate_up_proj
+    down_proj = experts_mod.down_proj
+    num_experts = int(gate_up_proj.shape[0])
+    k_top = int(top_k_index.shape[-1])
+    if k_top == 0:
+        return torch.zeros_like(hidden_states)
+
+    valid = (top_k_index >= 0) & (top_k_index < num_experts)
+    safe_idx = top_k_index.clamp(0, num_experts - 1)
+    eff_wts = top_k_weights.float() * valid.float()
+
+    w_dtype = gate_up_proj.dtype
+    x_work = hidden_states.to(dtype=w_dtype) if hidden_states.dtype != w_dtype else hidden_states
+
+    flat_e = safe_idx.reshape(-1)
+    order = torch.argsort(flat_e)
+    sorted_e = flat_e.index_select(0, order)
+    tok_ids = torch.div(order, k_top, rounding_mode="floor")
+    sorted_x = x_work.index_select(0, tok_ids)
+
+    if num_experts == 1:
+        offs = torch.tensor([int(flat_e.numel())], device=hidden_states.device, dtype=torch.int32)
+    else:
+        counts = torch.histc(sorted_e.float(), bins=num_experts, min=0, max=num_experts - 1).round().to(torch.int32)
+        offs = counts.cumsum(0).to(torch.int32)
+
+    gu = torch._grouped_mm(sorted_x, gate_up_proj.transpose(1, 2), offs=offs)
+    h = experts_mod._apply_gate(gu).to(dtype=w_dtype)
+    sorted_w = eff_wts.reshape(-1).index_select(0, order).unsqueeze(-1)
+    y = torch._grouped_mm(h, down_proj.transpose(1, 2), offs=offs).float() * sorted_w
+
+    out = torch.zeros((n_tok, d_model), device=hidden_states.device, dtype=torch.float32)
+    out.index_add_(0, tok_ids, y)
+    return out.to(dtype=hidden_states.dtype)
+
+
+def _inkling_experts_sync_free_dispatch(
+    self: Any,
+    hidden_states: Any,
+    top_k_index: Any,
+    top_k_weights: Any,
+) -> Any:
+    import torch
+
+    n_tok = int(hidden_states.shape[0])
+    if n_tok <= 1:
+        return inkling_experts_bmm_forward(self, hidden_states, top_k_index, top_k_weights)
+    w_dtype = self.gate_up_proj.dtype
+    if (
+        bool(getattr(hidden_states, "is_cuda", False))
+        and hasattr(torch, "_grouped_mm")
+        and w_dtype == torch.bfloat16
+        and (n_tok > 8 or _cuda_capability_major(hidden_states.device) >= 8)
+    ):
+        return inkling_experts_grouped_mm_forward(self, hidden_states, top_k_index, top_k_weights)
+    if (
+        not bool(getattr(hidden_states, "is_cuda", False))
+        and n_tok > 8
+        and hasattr(torch, "_grouped_mm")
+        and w_dtype in (torch.bfloat16, torch.float32)
+    ):
+        return inkling_experts_grouped_mm_forward(self, hidden_states, top_k_index, top_k_weights)
+    return inkling_experts_bmm_forward(self, hidden_states, top_k_index, top_k_weights)
+
+
+@dataclass(slots=True)
+class ExpertsSyncFreePatchHandle:
+    """Reversible handle restoring original `Inkling2LoopExperts.forward` across patched decoder layers."""
+
+    _patched: list[tuple[Any, Any]]
+
+    @property
+    def num_patched_layers(self) -> int:
+        return len(self._patched)
+
+    def unpatch(self) -> None:
+        while self._patched:
+            exp_mod, orig_fwd = self._patched.pop()
+            if orig_fwd is None:
+                if "forward" in getattr(exp_mod, "__dict__", {}):
+                    del exp_mod.__dict__["forward"]
+            else:
+                exp_mod.forward = orig_fwd
+            if hasattr(exp_mod, "_portia_sync_free_patched"):
+                delattr(exp_mod, "_portia_sync_free_patched")
+
+
+def patch_inkling_experts_sync_free(text_model: Any) -> ExpertsSyncFreePatchHandle:
+    """Replace stock `.nonzero()`/`torch.where` `Inkling2LoopExperts.forward` with zero-sync `bmm`/`_grouped_mm`."""
+    import types
+    import torch
+
+    patched: list[tuple[Any, Any]] = []
+    for lyr in getattr(text_model, "layers", ()) or ():
+        mlp = getattr(lyr, "mlp", None)
+        experts = getattr(mlp, "experts", None)
+        if experts is None or getattr(experts, "_portia_sync_free_patched", False):
+            continue
+        gu = getattr(experts, "gate_up_proj", None)
+        dn = getattr(experts, "down_proj", None)
+        if (
+            isinstance(gu, torch.Tensor)
+            and gu.ndim == 3
+            and isinstance(dn, torch.Tensor)
+            and dn.ndim == 3
+            and hasattr(experts, "_apply_gate")
+        ):
+            orig_instance_fwd = experts.__dict__.get("forward")
+            experts.forward = types.MethodType(_inkling_experts_sync_free_dispatch, experts)
+            experts._portia_sync_free_patched = True
+            patched.append((experts, orig_instance_fwd))
+    return ExpertsSyncFreePatchHandle(patched)

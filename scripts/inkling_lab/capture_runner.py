@@ -27,6 +27,11 @@ os.environ.setdefault("TRANSFORMERS_NO_TF", "1")
 import torch
 import torch.nn.functional as F
 
+from inkling_worker.deflation import (
+    INKLING_CARRIER_OUTLIER_COORDS,
+    evaluate_multilag_whitened_rut,
+    whiten_visit41_vector,
+)
 from inkling_worker.engine import (
     EXO_CHANNEL_TOKEN_IDS,
     TOK_CONTENT_TEXT,
@@ -76,12 +81,30 @@ _EFFORT_PRESETS: dict[str, float] = {
 }
 
 _PIVOT_WORDS: tuple[str, ...] = ("wait", "actually", "however", "but ", "aha")
-_TOOL_INVOKE_IDS: frozenset[int] = frozenset({*EXO_CHANNEL_TOKEN_IDS.values(), TOK_INVOKE_TOOL_JSON})
+_ID_TO_EXO_OP: dict[int, str] = {int(tid): name for name, tid in EXO_CHANNEL_TOKEN_IDS.items()}
+_TOOL_INVOKE_IDS: frozenset[int] = frozenset({*_ID_TO_EXO_OP.keys(), TOK_INVOKE_TOOL_JSON})
 _ID_TO_CHANNEL_NAME: dict[int, str] = {
-    **{tid: name for name, tid in EXO_CHANNEL_TOKEN_IDS.items()},
+    **_ID_TO_EXO_OP,
     TOK_INVOKE_TOOL_JSON: "invoke_tool_json",
     TOK_CONTENT_TEXT: "content_text",
 }
+
+
+def unwrap_inkling_text_model(model: torch.nn.Module) -> tuple[torch.nn.Module, Any]:
+    """Unwrap `(Inkling2LoopTextModel, Inkling2LoopTextConfig)` across `Inkling2LoopForCausalLM`,
+    VLM `Inkling2LoopForConditionalGeneration` (`model.model.language_model`), and bare text models."""
+    inner = getattr(model, "model", model)
+    lm = getattr(inner, "language_model", None)
+    if lm is not None:
+        tm: torch.nn.Module = lm
+    else:
+        llm = getattr(inner, "llm", None)
+        tm = llm if llm is not None else inner
+
+    raw_cfg = getattr(tm, "config", None) or getattr(model, "config", None)
+    text_sub = getattr(raw_cfg, "text_config", None) if raw_cfg is not None else None
+    text_cfg = text_sub if text_sub is not None else raw_cfg
+    return tm, text_cfg
 
 
 def count_registered_hooks(model: torch.nn.Module) -> int:
@@ -146,8 +169,10 @@ def load_inkling_model_and_tokenizer(
     device: str | torch.device | None = None,
     dtype: torch.dtype | None = None,
 ) -> tuple[Any, Any]:
-    """Load an `Inkling2LoopForCausalLM` checkpoint + fast tokenizer with single-thread BLAS hygiene."""
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+    """Load text-only `Inkling2LoopForCausalLM` (skipping unused `vision_tower` weights when
+    `config.json` is VLM `Inkling2LoopConfig`) + fast tokenizer with single-thread BLAS hygiene."""
+    from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
+    from transformers.models.inkling2_loop import Inkling2LoopForCausalLM
 
     ckpt = Path(checkpoint_dir)
     local_only = ckpt.exists()
@@ -158,13 +183,23 @@ def load_inkling_model_and_tokenizer(
     )
     model_kwargs: dict[str, Any] = {"local_files_only": local_only}
     if dtype is not None:
-        model_kwargs["torch_dtype"] = dtype
+        model_kwargs["dtype"] = dtype
     elif resolved_dev.startswith("cuda"):
-        model_kwargs["torch_dtype"] = torch.bfloat16
+        model_kwargs["dtype"] = torch.bfloat16
     if resolved_dev.startswith("cuda"):
         model_kwargs["device_map"] = {"": resolved_dev}
 
-    model = AutoModelForCausalLM.from_pretrained(str(ckpt), **model_kwargs)
+    auto_cfg = AutoConfig.from_pretrained(str(ckpt), local_files_only=local_only)
+    if hasattr(auto_cfg, "text_config") and getattr(auto_cfg, "text_config") is not None:
+        model = Inkling2LoopForCausalLM.from_pretrained(
+            str(ckpt),
+            config=auto_cfg.text_config,
+            key_mapping={r"^model\.language_model\.": "model."},
+            **model_kwargs,
+        )
+    else:
+        model = AutoModelForCausalLM.from_pretrained(str(ckpt), config=auto_cfg, **model_kwargs)
+
     if not resolved_dev.startswith("cuda"):
         model = model.to(resolved_dev)
     model.eval()
@@ -235,6 +270,336 @@ def _sample_next_token_seeded(
     return int(picked[0].item())
 
 
+class PhaseBankTracker:
+    """Stateful `tml_v0` cursor phase tracker mapping each fed token to its active sidecar bank:
+    - `<|content_thinking|>` .. `<|end_message|>` -> `ExoRole:*` / `OrientTrunk`
+    - `<|content_invoke_<op>|>` .. `<|end_message|>` -> `ExoPayload:<op>`
+    - `<|content_text|>` / plain text / prompt envelopes -> `Base`
+    """
+
+    def __init__(
+        self,
+        sidecar_bank: Any = None,
+        *,
+        role_bank: str | None = None,
+        allow_exo_role_fallback: bool = True,
+    ) -> None:
+        self.sidecar_bank = sidecar_bank
+        self.phase: str = "other"
+        self.tool_op: str | None = None
+        self.thinking_bank: str = "Base"
+        self.handoff_bank: str = "Base"
+
+        if sidecar_bank is not None and getattr(sidecar_bank, "is_mounted", False):
+            orient_ok = bool(sidecar_bank.has_active_sidecar("OrientTrunk"))
+            chosen_think = "Base"
+            if role_bank is not None and role_bank != "Base" and sidecar_bank.has_active_sidecar(role_bank):
+                chosen_think = str(sidecar_bank.resolve_bank_key(role_bank))
+            elif orient_ok:
+                chosen_think = "OrientTrunk"
+            elif allow_exo_role_fallback:
+                for cand in getattr(sidecar_bank, "available_banks", ()):
+                    if str(cand).startswith("ExoRole:") and sidecar_bank.has_active_sidecar(cand):
+                        chosen_think = str(cand)
+                        break
+            self.thinking_bank = chosen_think
+            self.handoff_bank = "OrientTrunk" if orient_ok else chosen_think
+
+    def step_token(self, token_id: int) -> str:
+        tid = int(token_id)
+        sb = self.sidecar_bank
+        if sb is None or not getattr(sb, "is_mounted", False):
+            return "Base"
+
+        if tid == TOK_CONTENT_THINKING:
+            self.phase = "thinking"
+            self.tool_op = None
+            return self.thinking_bank
+
+        if tid == TOK_END_MESSAGE:
+            was_thinking = self.phase == "thinking"
+            self.phase = "other"
+            self.tool_op = None
+            return self.handoff_bank if was_thinking else "Base"
+
+        if tid in (
+            TOK_MESSAGE_USER,
+            TOK_MESSAGE_SYSTEM,
+            TOK_MESSAGE_TOOL,
+            TOK_MESSAGE_PARENT,
+            TOK_MESSAGE_CHILD,
+            TOK_MESSAGE_MODEL,
+        ):
+            self.phase = "other"
+            self.tool_op = None
+            return "Base"
+
+        if tid == TOK_CONTENT_TEXT:
+            self.phase = "text"
+            self.tool_op = None
+            return "Base"
+
+        if tid in _ID_TO_EXO_OP:
+            op_name = _ID_TO_EXO_OP[tid]
+            self.phase = "tool"
+            self.tool_op = op_name
+            return str(sb.resolve_bank_key(f"ExoPayload:{op_name}"))
+
+        if tid == TOK_INVOKE_TOOL_JSON:
+            self.phase = "tool"
+            self.tool_op = "json"
+            return str(sb.resolve_bank_key("ExoPayload:json"))
+
+        if self.phase == "thinking":
+            return self.thinking_bank
+        if self.phase == "tool" and self.tool_op is not None:
+            return str(sb.resolve_bank_key(f"ExoPayload:{self.tool_op}"))
+        return "Base"
+
+
+def resolve_phase_banks_for_tokens(
+    token_ids: Sequence[int],
+    *,
+    sidecar_bank: Any = None,
+    role_bank: str | None = None,
+    allow_exo_role_fallback: bool = True,
+) -> list[str]:
+    """Compute per-token phase-aware sidecar bank schedule across a `tml_v0` token sequence."""
+    tracker = PhaseBankTracker(
+        sidecar_bank,
+        role_bank=role_bank,
+        allow_exo_role_fallback=allow_exo_role_fallback,
+    )
+    return [tracker.step_token(int(t)) for t in token_ids]
+
+
+def _coalesce_bank_spans(per_token_banks: Sequence[str]) -> list[tuple[str, int, int]]:
+    if not per_token_banks:
+        return []
+    spans: list[tuple[str, int, int]] = []
+    cur_b = str(per_token_banks[0])
+    lo = 0
+    for idx in range(1, len(per_token_banks)):
+        b = str(per_token_banks[idx])
+        if b != cur_b:
+            spans.append((cur_b, lo, idx))
+            cur_b = b
+            lo = idx
+    spans.append((cur_b, lo, len(per_token_banks)))
+    return spans
+
+
+def _apply_sidecar_spans(
+    sidecar_bank: Any,
+    v_step: int,
+    post_mlp: torch.Tensor,
+    z_pre: torch.Tensor,
+    bank_spans: Sequence[tuple[str, int, int]],
+) -> torch.Tensor:
+    if sidecar_bank is None or not bank_spans:
+        return post_mlp
+    if len(bank_spans) == 1:
+        b_only, _, _ = bank_spans[0]
+        if sidecar_bank.has_active_sidecar(b_only):
+            return sidecar_bank.apply_visit_step(b_only, v_step, post_mlp, pre_mlp_input=z_pre)
+        return post_mlp
+    if not any(sidecar_bank.has_active_sidecar(b) for b, _, _ in bank_spans):
+        return post_mlp
+    patched = post_mlp.clone()
+    for b_key, lo, hi in bank_spans:
+        if hi > lo and sidecar_bank.has_active_sidecar(b_key):
+            patched[:, lo:hi, :] = sidecar_bank.apply_visit_step(
+                b_key,
+                v_step,
+                patched[:, lo:hi, :],
+                pre_mlp_input=z_pre[:, lo:hi, :],
+            )
+    return patched
+
+
+def _forward_48_visits_with_sidecar(
+    model: torch.nn.Module,
+    input_ids: torch.Tensor,
+    *,
+    cache: Any = None,
+    use_cache: bool = True,
+    logits_to_keep: int = 0,
+    sidecar_bank: Any = None,
+    active_bank: str = "Base",
+    per_token_banks: Sequence[str] | None = None,
+    topology: RecurrentLoopTopology = INKLING_2_MINI_3PASS,
+) -> torch.Tensor:
+    """Execute one `0`-hook `48`-visit forward step (`[1, S] -> [1, T_out, V_raw]` softcapped logits)
+    applying `sidecar_bank` post-`post_mlp_convolution` when active."""
+    s_len = int(input_ids.shape[1])
+    bank_spans = (
+        _coalesce_bank_spans(per_token_banks)
+        if per_token_banks is not None
+        else [(active_bank, 0, s_len)]
+    )
+    any_active = sidecar_bank is not None and any(
+        sidecar_bank.has_active_sidecar(b) for b, _, _ in bank_spans
+    )
+    if not any_active:
+        out = model(
+            input_ids=input_ids,
+            cache=cache,
+            use_cache=use_cache,
+            logits_to_keep=logits_to_keep,
+        )
+        return out.logits
+
+    from transformers.masking_utils import (
+        create_causal_mask,
+        create_recurrent_attention_mask,
+        create_sliding_window_causal_mask,
+    )
+    from transformers.models.inkling2_loop.modeling_inkling2_loop import get_relative_distance
+
+    tm, cfg = unwrap_inkling_text_model(model)
+    dev = next(tm.parameters()).device
+    dtype = next(tm.parameters()).dtype
+    work_cache = cache if cache is not None else (create_inkling_loop_cache(cfg) if use_cache else None)
+    past_seen = int(work_cache.get_seq_length()) if work_cache is not None else 0
+    pos_ids = (torch.arange(s_len, device=dev, dtype=torch.long) + past_seen).unsqueeze(0)
+
+    inputs_embeds = tm.embed_tokens(input_ids)
+    mk = {
+        "config": cfg,
+        "inputs_embeds": inputs_embeds,
+        "attention_mask": None,
+        "cache": work_cache,
+        "position_ids": pos_ids,
+    }
+    cm = {
+        "full_attention": create_causal_mask(**mk),
+        "sliding_attention": create_sliding_window_causal_mask(**mk),
+        "linear_attention": create_recurrent_attention_mask(**mk),
+    }
+    rd = {
+        "full_attention": get_relative_distance(inputs_embeds, work_cache, is_sliding=False),
+        "sliding_attention": get_relative_distance(inputs_embeds, work_cache, is_sliding=True),
+    }
+
+    def _step(
+        v_step: int,
+        l_idx: int,
+        h_in: torch.Tensor,
+        b_st: torch.Tensor,
+        msgs: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        lyr = tm.layers[l_idx]
+        c_idx = visit_to_cache_idx(v_step, topology)
+        c_off = c_idx - l_idx
+        blk_res = h_in
+        if lyr.attention_type == "sliding_attention":
+            h_a = lyr.attention_input(b_st, h_in)[0] if lyr.attention_input is not None else h_in
+            if msgs is None:
+                qr = kr = vr = h_a
+                m_mlp = None
+            else:
+                qm, km, vm, m_mlp = msgs.unbind(-2)
+                qr = lyr.q_message_gate(h_a, qm)
+                kr = lyr.k_message_gate(h_a, km)
+                vr = lyr.v_message_gate(h_a, vm)
+            qi = lyr.input_layernorm(qr).to(dtype)
+            ki = lyr.input_layernorm(kr).to(dtype)
+            vi = lyr.input_layernorm(vr).to(dtype)
+            ao, _ = lyr.self_attn(
+                hidden_states=qi,
+                key_hidden_states=ki,
+                value_hidden_states=vi,
+                attention_mask=cm["sliding_attention"],
+                relative_distance=rd["sliding_attention"],
+                conv_mask=cm["linear_attention"],
+                cache=work_cache,
+                cache_offset=c_off,
+                position_ids=pos_ids,
+            )
+        else:
+            qh, kh, vh = lyr.attention_input(b_st, h_in) if lyr.attention_input is not None else (h_in, h_in, h_in)
+            if msgs is None:
+                m_mlp = None
+            else:
+                qm, km, vm, m_mlp = msgs.unbind(-2)
+                qh = lyr.q_message_gate(qh, qm)
+                kh = lyr.k_message_gate(kh, km)
+                vh = lyr.v_message_gate(vh, vm)
+            qi = lyr.q_input_layernorm(qh).to(dtype)
+            ki = lyr.k_input_layernorm(kh).to(dtype)
+            vi = lyr.v_input_layernorm(vh).to(dtype)
+            ao, _ = lyr.self_attn(
+                hidden_states=qi,
+                key_hidden_states=ki,
+                value_hidden_states=vi,
+                attention_mask=cm["full_attention"],
+                relative_distance=rd["full_attention"],
+                conv_mask=cm["linear_attention"],
+                cache=work_cache,
+                cache_offset=c_off,
+                position_ids=pos_ids,
+            )
+
+        ac = lyr.post_attention_convolution(
+            ao, cache=work_cache, conv_mask=cm["linear_attention"], cache_offset=c_off
+        )
+        res = hm = ac.float()
+        if lyr.is_block_boundary:
+            b_nxt = torch.cat([b_st, blk_res.unsqueeze(-2)], dim=-2)
+        else:
+            b_nxt = b_st
+            res = hm = blk_res.float() + hm
+
+        hm_mix = lyr.mlp_input(b_nxt, hm)[0]
+        if m_mlp is not None:
+            hm_mix = lyr.mlp_message_gate(hm_mix, m_mlp)
+        zp = lyr.post_attention_layernorm(hm_mix).to(dtype)
+        mr = lyr.mlp(zp)
+        pm = lyr.post_mlp_convolution(
+            mr, cache=work_cache, conv_mask=cm["linear_attention"], cache_offset=c_off
+        )
+        pm = _apply_sidecar_spans(sidecar_bank, v_step, pm, zp, bank_spans)
+        return (res + pm).to(dtype), b_nxt
+
+    ls = int(cfg.loop_layer_index_start)
+    le = int(cfg.loop_layer_index_end)
+    nl = int(cfg.num_hidden_layers)
+    h_cur = inputs_embeds
+    b_cur = inputs_embeds.new_zeros(1, s_len, 0, int(cfg.hidden_size))
+    vc = 0
+    for li in range(ls):
+        h_cur, b_cur = _step(vc, li, h_cur, b_cur)
+        vc += 1
+    ph, pb = h_cur, b_cur
+    npb = int(pb.shape[-2])
+    for li in range(ls, le):
+        h_cur, b_cur = _step(vc, li, h_cur, b_cur)
+        vc += 1
+    for _ in range(1, int(cfg.loop_num_passes)):
+        pvb = b_cur[..., npb + 1 :, :]
+        pvh = h_cur
+        h_cur, b_cur = ph, pb
+        for lli, li in enumerate(range(ls, le)):
+            ms = tm.message_input(pvb, pvh, lli)
+            h_cur, b_cur = _step(vc, li, h_cur, b_cur, ms)
+            vc += 1
+    for li in range(le, nl):
+        h_cur, b_cur = _step(vc, li, h_cur, b_cur)
+        vc += 1
+
+    fin_h = tm.final_input(b_cur, h_cur)[0]
+    if logits_to_keep > 0:
+        fin_h = fin_h[:, -logits_to_keep:, :]
+    fin_n = tm.norm(fin_h).to(dtype)
+    lm_head_mod = getattr(model, "lm_head", None) or getattr(getattr(model, "llm", None), "unembed", None)
+    raw_l = lm_head_mod(fin_n).float()
+    softcap_fn = getattr(model, "logit_softcap", None)
+    if softcap_fn is not None:
+        return softcap_fn(raw_l)
+    cap = float(getattr(cfg, "final_logit_softcapping", 30.0))
+    return torch.tanh(raw_l / cap) * cap
+
+
 @dataclass(slots=True)
 class RolloutResult:
     """Output of a `0`-hook free autoregressive rollout."""
@@ -256,8 +621,12 @@ def run_zero_hook_rollout(
     effort: float = 0.99,
     temperature: float = 1.0,
     min_p: float = 0.02,
+    sidecar_bank: Any = None,
+    role_bank: str | None = None,
+    allow_exo_role_fallback: bool = True,
 ) -> RolloutResult:
-    """Run autoregressive rollout with **`0` forward hooks** attached to `model`."""
+    """Run autoregressive rollout with **`0` forward hooks** attached to `model`, applying
+    phase-aware `sidecar_bank` slots (`ExoRole:*`/`OrientTrunk` -> `ExoPayload:<op>` -> `Base`) when mounted."""
     assert_zero_forward_hooks(model, "run_zero_hook_rollout::entry")
     prompt_ids = [int(t) for t in prompt_token_ids]
     if not prompt_ids:
@@ -272,9 +641,8 @@ def run_zero_hook_rollout(
             decoded_assistant_text="",
         )
 
-    tm = getattr(model, "model", model)
-    cfg = getattr(tm, "config", model.config)
-    dev = next(model.parameters()).device
+    tm, cfg = unwrap_inkling_text_model(model)
+    dev = next(tm.parameters()).device
     unpadded_vocab = int(getattr(cfg, "unpadded_vocab_size", getattr(cfg, "vocab_size", 200_058)))
     has_tml_tokens = unpadded_vocab >= 200_058
 
@@ -290,11 +658,25 @@ def run_zero_hook_rollout(
     cache = create_inkling_loop_cache(cfg)
     seq_so_far = prefix_ids + generated
     budget_rem = max(0, int(max_new_tokens) - len(generated))
+    tracker = PhaseBankTracker(
+        sidecar_bank,
+        role_bank=role_bank,
+        allow_exo_role_fallback=allow_exo_role_fallback,
+    )
+    prefill_banks = [tracker.step_token(t) for t in seq_so_far]
 
     with torch.no_grad():
         inp = torch.tensor([seq_so_far], dtype=torch.long, device=dev)
-        out = model(input_ids=inp, cache=cache, use_cache=True, logits_to_keep=1)
-        last_logits = out.logits[0, -1, :]
+        prefill_logits = _forward_48_visits_with_sidecar(
+            model,
+            inp,
+            cache=cache,
+            use_cache=True,
+            logits_to_keep=1,
+            sidecar_bank=sidecar_bank,
+            per_token_banks=prefill_banks,
+        )
+        last_logits = prefill_logits[0, -1, :]
 
         eos_id = getattr(cfg, "eos_token_id", TOK_MODEL_END_SAMPLING if has_tml_tokens else None)
         if isinstance(eos_id, (list, tuple)):
@@ -317,9 +699,18 @@ def run_zero_hook_rollout(
             generated.append(nxt)
             if nxt in eos_set:
                 break
+            step_bank = tracker.step_token(nxt)
             step_in = torch.tensor([[nxt]], dtype=torch.long, device=dev)
-            out = model(input_ids=step_in, cache=cache, use_cache=True, logits_to_keep=1)
-            last_logits = out.logits[0, -1, :]
+            step_logits = _forward_48_visits_with_sidecar(
+                model,
+                step_in,
+                cache=cache,
+                use_cache=True,
+                logits_to_keep=1,
+                sidecar_bank=sidecar_bank,
+                active_bank=step_bank,
+            )
+            last_logits = step_logits[0, -1, :]
 
     assert_zero_forward_hooks(model, "run_zero_hook_rollout::exit")
 
@@ -406,18 +797,43 @@ def resolve_five_hinge_anchors(
                 code_hinge = idx
                 break
 
-    # Post-probe digest: model cursor after `<|message_tool|>` / `<|message_parent|>`, else tail cursor:
-    last_obs_end: int | None = None
-    in_obs = False
-    for idx, tid in enumerate(token_ids):
-        t = int(tid)
-        if t in (TOK_MESSAGE_TOOL, TOK_MESSAGE_PARENT, TOK_MESSAGE_CHILD, TOK_CONTENT_TOOL_ERROR):
-            in_obs = True
-        elif in_obs and t == TOK_END_MESSAGE:
-            last_obs_end = idx
-            in_obs = False
-    if last_obs_end is not None:
-        post_probe = min(seq_len - 1, last_obs_end + 1)
+    # Post-probe digest: emit ONLY when `<|message_tool|>` exists after a preceding `cot_end`,
+    # and NEVER alias `<|content_model_end_sampling|>` EOS!
+    seen_think_open = False
+    first_cot_end: int | None = None
+    for idx, raw_t in enumerate(token_ids):
+        t = int(raw_t)
+        if t == TOK_CONTENT_THINKING:
+            seen_think_open = True
+        elif seen_think_open and t == TOK_END_MESSAGE:
+            first_cot_end = idx
+            break
+
+    if first_cot_end is not None:
+        last_tool_close: int | None = None
+        in_tool_msg = False
+        for idx in range(first_cot_end + 1, seq_len):
+            t = int(token_ids[idx])
+            if t == TOK_MESSAGE_TOOL:
+                in_tool_msg = True
+            elif in_tool_msg and t == TOK_END_MESSAGE:
+                last_tool_close = idx
+                in_tool_msg = False
+        if last_tool_close is not None and last_tool_close + 1 < seq_len:
+            cand_digest: int | None = None
+            for idx in range(last_tool_close + 1, seq_len):
+                t = int(token_ids[idx])
+                if t == TOK_MODEL_END_SAMPLING:
+                    break
+                if t == TOK_CONTENT_THINKING:
+                    cand_digest = idx
+                    break
+                if cand_digest is None and t != TOK_MESSAGE_MODEL:
+                    cand_digest = idx
+            if cand_digest is None and int(token_ids[last_tool_close + 1]) != TOK_MODEL_END_SAMPLING:
+                cand_digest = last_tool_close + 1
+            if cand_digest is not None and int(token_ids[cand_digest]) != TOK_MODEL_END_SAMPLING:
+                post_probe = cand_digest
 
     # CoT mid-realization pivot (`Wait` / `Actually` / `However` / `But`, else CoT midpoint):
     t_lo = think_open if think_open is not None else search_start
@@ -433,7 +849,6 @@ def resolve_five_hinge_anchors(
         if cot_mid is None:
             cot_mid = (t_lo + t_hi) // 2
 
-    # Deterministic well-ordered fallbacks across `[search_start .. seq_len - 1]` so all 5 hinges resolve cleanly:
     span_len = max(1, seq_len - search_start)
     idx_open = think_open if think_open is not None else search_start
     idx_mid = (
@@ -451,19 +866,21 @@ def resolve_five_hinge_anchors(
         if code_hinge is not None
         else min(seq_len - 1, search_start + max(0, (3 * span_len) // 4))
     )
-    idx_probe = post_probe if post_probe is not None else (seq_len - 1)
 
     resolved_by_kind: dict[str, int] = {
         "turn_open_think": max(0, min(seq_len - 1, idx_open)),
         "cot_mid_realization": max(0, min(seq_len - 1, idx_mid)),
         "cot_end_handoff": max(0, min(seq_len - 1, idx_end)),
         "code_fence_hinge": max(0, min(seq_len - 1, idx_code)),
-        "post_probe_digest": max(0, min(seq_len - 1, idx_probe)),
     }
+    if post_probe is not None:
+        resolved_by_kind["post_probe_digest"] = max(0, min(seq_len - 1, post_probe))
 
     anchors: list[tuple[str, int]] = []
     seen_pairs: set[tuple[str, int]] = set()
     for k in kinds:
+        if k not in resolved_by_kind:
+            continue
         pos = resolved_by_kind[k]
         if (k, pos) not in seen_pairs:
             seen_pairs.add((k, pos))
@@ -483,7 +900,7 @@ def resolve_five_hinge_anchors(
                 inferred = "turn_open_think"
             elif off == idx_end:
                 inferred = "cot_end_handoff"
-            elif off >= idx_probe:
+            elif post_probe is not None and off >= post_probe:
                 inferred = "post_probe_digest"
             elif off >= idx_code:
                 inferred = "code_fence_hinge"
@@ -541,30 +958,94 @@ def resolve_semantic_spans(
 def _compute_global_hub_probs_with_sink(
     attn_mod: Any,
     q_in: torch.Tensor,
-    k_in: torch.Tensor,
-    v_in: torch.Tensor,
+    k_states: torch.Tensor,
     pos_ids: torch.Tensor,
+    anchor_idx_dev: torch.Tensor,
 ) -> torch.Tensor:
-    """Compute exact `[H_q, T, T + 1]` causal post-sink attention probabilities on a Global hub (`L5/L11/L17/L23`)."""
-    from transformers.models.inkling2_loop.modeling_inkling2_loop import repeat_kv
+    """Compute exact `[H_q, len(anchor_q), s_len + 1]` causal post-sink attention probabilities
+    strictly at `anchor_idx_dev` (`< 16 MB`, `0` `[H_q, s_len, s_len]` `25.8 GB` allocation!)."""
+    k_anc = int(anchor_idx_dev.numel())
+    s_len = int(pos_ids.shape[1])
+    n_heads = int(attn_mod.num_heads)
+    if k_anc == 0:
+        return torch.empty((n_heads, 0, s_len + 1), dtype=torch.float32)
 
-    q_states = attn_mod.q_proj(q_in, pos_ids)
-    k_states = attn_mod.k_proj(k_in, cache=None, cache_offset=0)
-    _ = v_in
+    q_anchor = q_in.index_select(1, anchor_idx_dev)
+    q_pos_ids = pos_ids.index_select(1, anchor_idx_dev)
+    q_states = attn_mod.q_proj(q_anchor, q_pos_ids)  # [1, H_q, K_anc, head_dim]
 
-    q_len = int(q_in.shape[1])
-    q_pos = pos_ids[0]
-    rel_dist = q_pos[:, None] - q_pos[None, :]
-    pos_bias = attn_mod.relative_position_bias(q_in, rel_dist, pos_ids)
-    sinks = attn_mod.sink_proj(q_in).transpose(1, 2).unsqueeze(-1)
+    n_kv = int(k_states.shape[1])
+    groups = int(attn_mod.num_key_value_groups)
+    h_dim = int(q_states.shape[-1])
+    q_grp = q_states.float().view(1, n_kv, groups, k_anc, h_dim)
+    k_grp = k_states.float().unsqueeze(2).transpose(-1, -2)  # [1, n_kv, 1, h_dim, s_len]
+    scores = torch.matmul(q_grp, k_grp).view(1, n_heads, k_anc, s_len) * float(attn_mod.scaling)
 
-    k_rep = repeat_kv(k_states, int(attn_mod.num_key_value_groups))
-    scores = torch.matmul(q_states.float(), k_rep.float().transpose(2, 3)) * float(attn_mod.scaling)
+    rel_dist = q_pos_ids[0, :, None] - pos_ids[0, None, :]  # [K_anc, s_len]
+    pos_bias = attn_mod.relative_position_bias(q_anchor, rel_dist, q_pos_ids)
+    sinks = attn_mod.sink_proj(q_anchor).transpose(1, 2).unsqueeze(-1)
+
     scores = scores + pos_bias.float()
-    causal_disallow = rel_dist < 0
-    scores = scores.masked_fill(causal_disallow[None, None, :, :], float("-inf"))
+    scores = scores.masked_fill((rel_dist < 0)[None, None, :, :], float("-inf"))
     combined = torch.cat([scores, sinks.float()], dim=-1)
-    return F.softmax(combined, dim=-1)[0].detach().cpu().to(torch.float32)  # [H_q, q_len, q_len + 1]
+    return F.softmax(combined, dim=-1)[0].detach().cpu().to(torch.float32)  # [H_q, K_anc, s_len + 1]
+
+
+def _compute_v41_whitened_lag4_cos_at_anchors(
+    v41_seq_hidden: torch.Tensor | None,
+    pos_list: Sequence[int],
+) -> list[float | None]:
+    """Compute `v41_whitened_max_lag4_cos` with `if d > 2230:` empirical outlier masking
+    + `6.0 * bulk_rms` clipping via `whiten_visit41_vector` (`Beta P0-3b`)."""
+    if v41_seq_hidden is None or int(v41_seq_hidden.shape[0]) <= 1:
+        return [None for _ in pos_list]
+
+    s_len = int(v41_seq_hidden.shape[0])
+    d = int(v41_seq_hidden.shape[1])
+    mu41 = v41_seq_hidden.double().mean(dim=0)
+    outlier_mask: tuple[int, ...] = INKLING_CARRIER_OUTLIER_COORDS if d > 2230 else ()
+    valid_outliers = [int(c) for c in outlier_mask if 0 <= int(c) < d]
+    n_bulk = max(1, d - len(valid_outliers))
+    cached_unit: dict[int, torch.Tensor | None] = {}
+
+    def _unit_at(tok_i: int) -> torch.Tensor | None:
+        if tok_i in cached_unit:
+            return cached_unit[tok_i]
+        centered = v41_seq_hidden[tok_i].double() - mu41
+        if valid_outliers:
+            centered = centered.clone()
+            centered[valid_outliers] = 0.0
+        bulk_rms = float(torch.sqrt((centered * centered).sum() / float(n_bulk)).item())
+        if math.isfinite(bulk_rms) and bulk_rms > 1e-12:
+            clip_cap = 6.0 * bulk_rms
+            centered = centered.clamp(-clip_cap, clip_cap)
+        unit = whiten_visit41_vector(
+            centered,
+            mu_bg=None,
+            sigma_inv_is_identity=True,
+            outlier_coords=valid_outliers,
+        )
+        cached_unit[tok_i] = unit
+        return unit
+
+    out: list[float | None] = []
+    for p_tok in pos_list:
+        idx = int(p_tok)
+        if idx < 1 or idx >= s_len:
+            out.append(None)
+            continue
+        cur_u = _unit_at(idx)
+        hist = [
+            u
+            for prev_i in range(max(0, idx - 4), idx)
+            if (u := _unit_at(prev_i)) is not None
+        ]
+        if cur_u is None or not hist:
+            out.append(None)
+            continue
+        max_cos, _, _ = evaluate_multilag_whitened_rut(cur_u, hist, max_rut_lag=4)
+        out.append(max_cos)
+    return out
 
 
 @dataclass(slots=True)
@@ -576,7 +1057,7 @@ class SequenceHarvest:
     expert_fires_by_anchor: list[list[tuple[int, int, list[int], list[float]]]]
     attn_spans_by_anchor: list[list[tuple[int, int, str, float]]]
     orient_entropy_by_anchor: list[float]
-    opcode_margin_by_anchor: list[float]
+    opcode_margin_by_anchor: list[float | None]
     v41_lag4_cos_by_anchor: list[float | None]
     channel_by_anchor: list[str]
 
@@ -588,9 +1069,11 @@ def capture_sequence_48_visits_zero_hooks(
     site_steps: Sequence[int],
     anchor_positions: Sequence[int],
     named_spans: Sequence[tuple[str, int, int]],
+    anchor_kinds: Sequence[str] | None = None,
     topology: RecurrentLoopTopology = INKLING_2_MINI_3PASS,
     sidecar_bank: Any = None,
     active_bank: str = "Base",
+    per_token_banks: Sequence[str] | None = None,
 ) -> SequenceHarvest:
     """Execute one clean `torch.no_grad()` `48`-visit forward pass with **`0` forward hooks**."""
     from transformers.masking_utils import (
@@ -602,22 +1085,46 @@ def capture_sequence_48_visits_zero_hooks(
 
     assert_zero_forward_hooks(model, "capture_sequence_48_visits_zero_hooks")
 
-    tm = getattr(model, "model", model)
-    cfg = getattr(tm, "config", model.config)
+    tm, cfg = unwrap_inkling_text_model(model)
     dev = next(tm.parameters()).device
     dtype = next(tm.parameters()).dtype
     s_len = len(token_ids)
-    total_steps = topology.total_visit_steps
-    loop_start = int(cfg.loop_layer_index_start)
-    loop_end = int(cfg.loop_layer_index_end)
-    n_layers = int(cfg.num_hidden_layers)
+    d_hidden = int(cfg.hidden_size)
+    ordered_steps = [int(s) for s in site_steps]
 
     pos_list = [int(p) for p in anchor_positions]
+    if not pos_list:
+        empty_states = torch.empty((0, len(ordered_steps), d_hidden), dtype=torch.bfloat16)
+        return SequenceHarvest(
+            mlp_in_anchors=empty_states,
+            resid_post_anchors=empty_states.clone(),
+            expert_fires_by_anchor=[],
+            attn_spans_by_anchor=[],
+            orient_entropy_by_anchor=[],
+            opcode_margin_by_anchor=[],
+            v41_lag4_cos_by_anchor=[],
+            channel_by_anchor=[],
+        )
+
     for p in pos_list:
         if not 0 <= p < s_len:
             raise ValueError(f"Anchor tok_idx {p} out of 0..{s_len}")
     pos_idx_cpu = torch.tensor(pos_list, dtype=torch.long)
-    step_set = set(int(s) for s in site_steps)
+    pos_idx_dev = pos_idx_cpu.to(dev)
+    step_set = set(ordered_steps)
+
+    loop_start = int(cfg.loop_layer_index_start)
+    loop_end = int(cfg.loop_layer_index_end)
+    n_layers = int(cfg.num_hidden_layers)
+
+    if per_token_banks is not None:
+        bank_spans = _coalesce_bank_spans(per_token_banks)
+    elif sidecar_bank is not None and active_bank in ("Base", "auto"):
+        bank_spans = _coalesce_bank_spans(
+            resolve_phase_banks_for_tokens(token_ids, sidecar_bank=sidecar_bank)
+        )
+    else:
+        bank_spans = [(active_bank, 0, s_len)]
 
     work_cache = create_inkling_loop_cache(cfg)
     input_ids = torch.tensor([list(token_ids)], dtype=torch.long, device=dev)
@@ -700,10 +1207,6 @@ def capture_sequence_48_visits_zero_hooks(
                 q_in = lyr.q_input_layernorm(qh).to(dtype)
                 k_in = lyr.k_input_layernorm(kh).to(dtype)
                 v_in = lyr.v_input_layernorm(vh).to(dtype)
-                if layer_idx in GLOBAL_HUB_LAYERS and named_spans:
-                    global_attn_probs[v_step] = _compute_global_hub_probs_with_sink(
-                        lyr.self_attn, q_in, k_in, v_in, pos_ids
-                    )
                 attn_out, _ = lyr.self_attn(
                     hidden_states=q_in,
                     key_hidden_states=k_in,
@@ -715,6 +1218,14 @@ def capture_sequence_48_visits_zero_hooks(
                     cache_offset=c_offset,
                     position_ids=pos_ids,
                 )
+                if layer_idx in GLOBAL_HUB_LAYERS and named_spans:
+                    global_attn_probs[v_step] = _compute_global_hub_probs_with_sink(
+                        lyr.self_attn,
+                        q_in,
+                        work_cache.layers[c_idx].keys,
+                        pos_ids,
+                        pos_idx_dev,
+                    )
 
             attn_conv = lyr.post_attention_convolution(
                 attn_out, cache=work_cache, conv_mask=causal_masks["linear_attention"], cache_offset=c_offset
@@ -731,16 +1242,13 @@ def capture_sequence_48_visits_zero_hooks(
                 h_m_mixed = lyr.mlp_message_gate(h_m_mixed, mlp_msg)
 
             z_pre = lyr.post_attention_layernorm(h_m_mixed).to(dtype)
-            flat_z = z_pre.view(-1, int(cfg.hidden_size))
+            flat_z = z_pre.view(-1, d_hidden)
             _, r_weights, r_indices = lyr.mlp.gate(flat_z)
-            mlp_raw = lyr.mlp.experts(flat_z, r_indices, r_weights).view(1, s_len, int(cfg.hidden_size))
+            mlp_raw = lyr.mlp.experts(flat_z, r_indices, r_weights).view(1, s_len, d_hidden)
             post_mlp = lyr.post_mlp_convolution(
                 mlp_raw, cache=work_cache, conv_mask=causal_masks["linear_attention"], cache_offset=c_offset
             )
-            if sidecar_bank is not None and sidecar_bank.has_active_sidecar(active_bank):
-                post_mlp = sidecar_bank.apply_visit_step(
-                    active_bank, v_step, post_mlp, pre_mlp_input=z_pre
-                )
+            post_mlp = _apply_sidecar_spans(sidecar_bank, v_step, post_mlp, z_pre, bank_spans)
             h_out = (res + post_mlp).to(dtype)
 
             if v_step == 41:
@@ -758,7 +1266,7 @@ def capture_sequence_48_visits_zero_hooks(
             return h_out, b_next
 
         hidden = inputs_embeds
-        b_states = inputs_embeds.new_zeros(1, s_len, 0, int(cfg.hidden_size))
+        b_states = inputs_embeds.new_zeros(1, s_len, 0, d_hidden)
         v_cur = 0
         for l_i in range(loop_start):
             hidden, b_states = _visit(v_cur, l_i, hidden, b_states)
@@ -782,8 +1290,8 @@ def capture_sequence_48_visits_zero_hooks(
 
         final_h = tm.final_input(b_states, hidden)[0]
         final_normed = tm.norm(final_h).to(dtype)
-        anchor_normed = final_normed[0].index_select(0, pos_idx_cpu.to(dev))
-        lm_head_mod = getattr(model, "lm_head", None)
+        anchor_normed = final_normed[0].index_select(0, pos_idx_dev)
+        lm_head_mod = getattr(model, "lm_head", None) or getattr(getattr(model, "llm", None), "unembed", None)
         softcap_fn = getattr(model, "logit_softcap", None)
         raw_logits = lm_head_mod(anchor_normed).float()
         if softcap_fn is not None:
@@ -793,45 +1301,36 @@ def capture_sequence_48_visits_zero_hooks(
             anchor_logits = torch.tanh(raw_logits / cap) * cap
 
         unpadded_vocab = int(getattr(cfg, "unpadded_vocab_size", anchor_logits.shape[-1]))
-        anchor_logits = anchor_logits[:, : min(unpadded_vocab, int(anchor_logits.shape[-1]))].cpu()
+        vocab_eff = min(unpadded_vocab, int(anchor_logits.shape[-1]))
+        anchor_logits = anchor_logits[:, :vocab_eff].cpu()
         log_p = F.log_softmax(anchor_logits.double(), dim=-1)
         p = log_p.exp()
         entropies = (-(p * log_p).sum(dim=-1).clamp_min(0.0)).tolist()
-        k2 = min(2, int(anchor_logits.shape[-1]))
-        top2 = torch.topk(anchor_logits, k=k2, dim=-1)
-        margins = (
-            (top2.values[:, 0] - top2.values[:, 1]).tolist()
-            if k2 > 1
-            else [0.0 for _ in pos_list]
-        )
-        top1_ids = top2.indices[:, 0].tolist()
+        top1_ids = torch.argmax(anchor_logits, dim=-1).tolist()
+
+        exo_op_ids = sorted({int(tid) for tid in _ID_TO_EXO_OP if 0 <= int(tid) < vocab_eff})
+        margins: list[float | None] = []
+        for a_i in range(len(pos_list)):
+            is_handoff = (
+                anchor_kinds is None
+                or normalize_anchor_kind(anchor_kinds[a_i]) == "cot_end_handoff"
+            )
+            if not is_handoff:
+                margins.append(None)
+            elif len(exo_op_ids) >= 2:
+                op_vals = torch.topk(anchor_logits[a_i, exo_op_ids], k=2).values
+                margins.append(float((op_vals[0] - op_vals[1]).item()))
+            elif vocab_eff >= 2:
+                all_vals = torch.topk(anchor_logits[a_i], k=2).values
+                margins.append(float((all_vals[0] - all_vals[1]).item()))
+            else:
+                margins.append(0.0)
 
     assert_zero_forward_hooks(model, "capture_sequence_48_visits_zero_hooks::exit")
 
-    ordered_steps = [int(s) for s in site_steps]
     mlp_in_stacked = torch.stack([step_mlp_in[s] for s in ordered_steps], dim=1)       # [K, n_sites, D]
     resid_post_stacked = torch.stack([step_resid_post[s] for s in ordered_steps], dim=1)
-
-    v41_cos_list: list[float | None] = []
-    if v41_seq_hidden is not None and s_len > 1:
-        mu41 = v41_seq_hidden.mean(dim=0, keepdim=True)
-        centered41 = v41_seq_hidden - mu41
-        for p_tok in pos_list:
-            if p_tok < 1:
-                v41_cos_list.append(None)
-                continue
-            cur_v = centered41[p_tok]
-            cur_n = float(torch.linalg.vector_norm(cur_v).item())
-            best_c = -1.0
-            for lag in range(1, min(5, p_tok + 1)):
-                prv_v = centered41[p_tok - lag]
-                denom = cur_n * float(torch.linalg.vector_norm(prv_v).item())
-                if denom > 1e-12:
-                    c = float(torch.clamp(torch.dot(cur_v, prv_v) / denom, -1.0, 1.0).item())
-                    best_c = max(best_c, c)
-            v41_cos_list.append(best_c if best_c > -1.0 else None)
-    else:
-        v41_cos_list = [None for _ in pos_list]
+    v41_cos_list = _compute_v41_whitened_lag4_cos_at_anchors(v41_seq_hidden, pos_list)
 
     k_anchors = len(pos_list)
     ef_by_anchor: list[list[tuple[int, int, list[int], list[float]]]] = [[] for _ in range(k_anchors)]
@@ -842,13 +1341,13 @@ def capture_sequence_48_visits_zero_hooks(
             ef_by_anchor[a_i].append((s, l_idx, ids8, w8))
 
     as_by_anchor: list[list[tuple[int, int, str, float]]] = [[] for _ in range(k_anchors)]
-    for v_step, probs_htt in sorted(global_attn_probs.items()):
-        n_heads = int(probs_htt.shape[0])
+    for v_step, probs_hkt in sorted(global_attn_probs.items()):
+        n_heads = int(probs_hkt.shape[0])
         for a_i, p_tok in enumerate(pos_list):
             for skind, sp_lo, sp_hi in named_spans:
                 eff_hi = min(sp_hi, p_tok + 1)
                 for h_id in range(n_heads):
-                    mass = float(probs_htt[h_id, p_tok, sp_lo:eff_hi].sum().item()) if eff_hi > sp_lo else 0.0
+                    mass = float(probs_hkt[h_id, a_i, sp_lo:eff_hi].sum().item()) if eff_hi > sp_lo else 0.0
                     as_by_anchor[a_i].append((v_step, h_id, skind, mass))
 
     channels: list[str] = []
@@ -918,6 +1417,9 @@ def run_capture_spec(
     if not items:
         raise ValueError("CaptureSpecManifest.items must be non-empty")
 
+    _, text_cfg = unwrap_inkling_text_model(model)
+    d_hidden = int(getattr(text_cfg, "hidden_size", 64))
+
     anchors_out: list[AnchorRecord] = []
     ef_out: list[ExpertFireRecord] = []
     as_out: list[AttnSpanRecord] = []
@@ -930,6 +1432,12 @@ def run_capture_spec(
     for item_idx, item in enumerate(items):
         item_id = str(item["item_id"])
         habitat = str(item.get("habitat") or "default")
+        role_stance = str(item.get("role_stance") or "implementer")
+        role_bank_cand = (
+            active_bank
+            if active_bank not in ("Base", "auto")
+            else f"ExoRole:{role_stance}"
+        )
         effort = parse_tml_effort(item.get("effort"))
         prompt_ids = encode_prompt_for_inkling(
             tokenizer,
@@ -945,6 +1453,8 @@ def run_capture_spec(
             max_new_tokens=max_rollout,
             seed=base_seed + item_idx,
             effort=effort,
+            sidecar_bank=sidecar_bank,
+            role_bank=role_bank_cand,
         )
 
         req_kinds = [normalize_anchor_kind(k) for k in (item.get("anchor_kinds") or default_kinds)]
@@ -956,10 +1466,21 @@ def run_capture_spec(
             explicit_offs,
             prompt_len=len(rollout.prompt_token_ids),
         )
+        if not hinge_pairs:
+            continue
         spans = resolve_semantic_spans(
             rollout.full_token_ids,
             item.get("named_token_spans") or (),
             prompt_len=len(rollout.prompt_token_ids),
+        )
+        token_banks = (
+            resolve_phase_banks_for_tokens(
+                rollout.full_token_ids,
+                sidecar_bank=sidecar_bank,
+                role_bank=role_bank_cand,
+            )
+            if sidecar_bank is not None
+            else None
         )
 
         harvest = capture_sequence_48_visits_zero_hooks(
@@ -968,9 +1489,11 @@ def run_capture_spec(
             site_steps=site_steps,
             anchor_positions=[pos for _, pos in hinge_pairs],
             named_spans=spans,
+            anchor_kinds=[ak for ak, _ in hinge_pairs],
             topology=topology,
             sidecar_bank=sidecar_bank,
             active_bank=active_bank,
+            per_token_banks=token_banks,
         )
         mlp_chunks.append(harvest.mlp_in_anchors)
         res_chunks.append(harvest.resid_post_anchors)
@@ -978,6 +1501,7 @@ def run_capture_spec(
         parent_item_id = item.get("parent_item_id")
         explicit_h0 = item.get("h0_pass")
         h0_val = bool(explicit_h0) if explicit_h0 is not None else (not rollout.cot_truncated)
+        bounced_val = bool(item.get("bounced", False))
         preview = (rollout.decoded_assistant_text or (item.get("prompt_wire") or ""))[:160]
 
         prev_aid_in_item: int | None = None
@@ -1006,14 +1530,14 @@ def run_capture_spec(
                     arm=arm_norm,
                     habitat=habitat,
                     actor_id=str(item.get("actor_id") or "root"),
-                    role_stance=str(item.get("role_stance") or "implementer"),
+                    role_stance=role_stance,
                     turn_seq=int(item.get("turn_seq", 0)),
                     anchor_kind=akind,
                     tok_idx=tok_pos,
                     channel=harvest.channel_by_anchor[local_i],
                     exit_code=None if item.get("exit_code") is None else int(item["exit_code"]),
                     mutated=None if item.get("mutated") is None else bool(item["mutated"]),
-                    bounced=bool(rollout.cot_truncated),
+                    bounced=bounced_val,
                     kv_tokens=len(rollout.full_token_ids),
                     orient_entropy_nats=harvest.orient_entropy_by_anchor[local_i],
                     opcode_margin_logits=harvest.opcode_margin_by_anchor[local_i],
@@ -1044,8 +1568,16 @@ def run_capture_spec(
                     )
                 )
 
-    mlp_all = torch.cat(mlp_chunks, dim=0)
-    res_all = torch.cat(res_chunks, dim=0)
+    mlp_all = (
+        torch.cat(mlp_chunks, dim=0)
+        if mlp_chunks
+        else torch.empty((0, len(site_steps), d_hidden), dtype=torch.bfloat16)
+    )
+    res_all = (
+        torch.cat(res_chunks, dim=0)
+        if res_chunks
+        else torch.empty((0, len(site_steps), d_hidden), dtype=torch.bfloat16)
+    )
     return write_unified_bundle(
         out_dir,
         anchors=anchors_out,

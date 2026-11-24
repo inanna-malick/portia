@@ -21,6 +21,7 @@ from .bundle_io import (
     write_unified_bundle,
 )
 from .capture_runner import (
+    PhaseBankTracker,
     assert_zero_forward_hooks,
     capture_sequence_48_visits_zero_hooks,
     count_registered_hooks,
@@ -28,9 +29,11 @@ from .capture_runner import (
     load_inkling_model_and_tokenizer,
     parse_tml_effort,
     resolve_five_hinge_anchors,
+    resolve_phase_banks_for_tokens,
     resolve_semantic_spans,
     run_capture_spec,
     run_zero_hook_rollout,
+    unwrap_inkling_text_model,
 )
 from .hippocratic import (
     ALL_DEEPSWE_113_TASK_IDS,
@@ -74,6 +77,7 @@ __all__ = [
     "FirewallAuditResult",
     "InMemorySafetensorsOverlayGuard",
     "PORTIA_INKLING_SKELETON_SCHEMA_V1",
+    "PhaseBankTracker",
     "QueriedAnchorTensors",
     "SkeletonExtractionReceipt",
     "VALID_ANCHOR_KINDS",
@@ -101,11 +105,13 @@ __all__ = [
     "quantize_mxfp8_1x32_torch",
     "query_anchor_tensors",
     "resolve_five_hinge_anchors",
+    "resolve_phase_banks_for_tokens",
     "resolve_semantic_spans",
     "run_capture_spec",
     "run_hippocratic_preflight",
     "run_patch_eval_spec",
     "run_zero_hook_rollout",
+    "unwrap_inkling_text_model",
     "validate_unified_bundle",
     "verify_deepswe_113_firewall",
     "write_unified_bundle",
