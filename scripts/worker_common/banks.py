@@ -1,4 +1,4 @@
-"""Canonical `CartridgeBank` and `LoopSiteCoord` (`"22"` / `"17@2"`) wire parsers (`ADR-03`, `ADR-10`)."""
+"""Canonical `CartridgeBank` and `LoopSiteCoord` (`"22"` / `"17@2"`) wire parsers (`ADR-01`, `ADR-02`, `ADR-03`, `ADR-10`)."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -16,19 +16,18 @@ _PREFILL_BANKS: dict[str, str] = {
     "User": "Prefill:User",
     "ToolObs": "Prefill:ToolObs",
 }
-_ROLE_BANKS: dict[str, str] = {
-    "coordinator": "Role:Coordinator",
-    "implementer": "Role:Implementer",
-    "spectester": "Role:SpecTester",
-    "spec_tester": "Role:SpecTester",
-    "reviewer": "Role:Reviewer",
+_EXO_ROLE_STANCES: dict[str, str] = {
+    "coordinator": "ExoRole:coordinator",
+    "spec_tester": "ExoRole:spec_tester",
+    "spectester": "ExoRole:spec_tester",
+    "implementer": "ExoRole:implementer",
+    "reviewer": "ExoRole:reviewer",
 }
-_EXO_CHANNELS: frozenset[str] = frozenset(
+EXO_13_CHANNELS: frozenset[str] = frozenset(
     {
         "fork",
         "bash",
         "rewind",
-        "broadcast_peer",
         "msg_subagent",
         "msg_parent",
         "respond",
@@ -50,7 +49,11 @@ def _canonicalize_mode_token(raw_mode: str, prefix: str = "ModePayload") -> str 
 
 def _canonicalize_exo_channel(raw_ch: str, prefix: str) -> str | None:
     ch = raw_ch.strip().lower()
-    return f"{prefix}:{ch}" if ch in _EXO_CHANNELS else None
+    return f"{prefix}:{ch}" if ch in EXO_13_CHANNELS else None
+
+
+def _canonicalize_exo_role(raw_role: str) -> str | None:
+    return _EXO_ROLE_STANCES.get(raw_role.strip().lower())
 
 
 def canonical_manifest_bank(name: str) -> str:
@@ -59,13 +62,23 @@ def canonical_manifest_bank(name: str) -> str:
     if text in _SIMPLE_BANKS:
         return _SIMPLE_BANKS[text]
     for prefix in ("ModePayload", "ModePlan"):
-        if text.startswith(f"{prefix}:") and (res := _canonicalize_mode_token(text.split(":", 1)[1], prefix)) is not None:
+        if (
+            text.startswith(f"{prefix}:")
+            and (res := _canonicalize_mode_token(text.split(":", 1)[1], prefix)) is not None
+        ):
             return res
     for prefix in ("ExoPayload", "ExoPlan"):
-        if text.startswith(f"{prefix}:") and (res := _canonicalize_exo_channel(text.split(":", 1)[1], prefix)) is not None:
+        if (
+            text.startswith(f"{prefix}:")
+            and (res := _canonicalize_exo_channel(text.split(":", 1)[1], prefix)) is not None
+        ):
             return res
-    if text.startswith("Role:") and (role := _ROLE_BANKS.get(text.split(":", 1)[1].strip().lower())) is not None:
-        return role
+    if ":" in text:
+        pfx, rest = text.split(":", 1)
+        if pfx.strip().lower() in ("exorole", "exo_role", "role") and (
+            role := _canonicalize_exo_role(rest)
+        ) is not None:
+            return role
     if text.startswith("Prefill:") and (seg := text.split(":", 1)[1].strip()) in _PREFILL_BANKS:
         return _PREFILL_BANKS[seg]
     raise ValueError(f"Unsupported cartridge bank {name!r}")
@@ -92,10 +105,10 @@ def normalize_bank_key(bank: Any) -> str:
             if key_name in bank:
                 raw_ch = str(bank[key_name])
                 return _canonicalize_exo_channel(raw_ch, prefix) or f"{prefix}:{raw_ch.strip().lower()}"
-        for key_name in ("RoleStance", "role_stance"):
+        for key_name in ("ExoRole", "exo_role", "RoleStance", "role_stance"):
             if key_name in bank:
                 raw_role = str(bank[key_name]).strip()
-                return _ROLE_BANKS.get(raw_role.lower(), f"Role:{raw_role}")
+                return _canonicalize_exo_role(raw_role) or f"ExoRole:{raw_role.lower()}"
         for key_name in ("PrefillSegment", "prefill_segment"):
             if key_name in bank:
                 return _PREFILL_BANKS.get(seg := str(bank[key_name]).strip(), f"Prefill:{seg}")
@@ -106,13 +119,15 @@ def normalize_bank_key(bank: Any) -> str:
         return _canonicalize_mode_token(s.split(":", 1)[1], "ModePlan") or s
     if s.startswith("ModePayload:"):
         return _canonicalize_mode_token(s.split(":", 1)[1], "ModePayload") or s
-    if s.startswith("ExoPlan:"):
-        return _canonicalize_exo_channel(s.split(":", 1)[1], "ExoPlan") or s
-    if s.startswith("ExoPayload:"):
-        return _canonicalize_exo_channel(s.split(":", 1)[1], "ExoPayload") or s
-    if s.startswith("Role:"):
-        raw_role = s.split(":", 1)[1].strip()
-        return _ROLE_BANKS.get(raw_role.lower(), s)
+    if ":" in s:
+        pfx, rest = s.split(":", 1)
+        pfx_low = pfx.strip().lower()
+        if pfx_low == "exoplan":
+            return _canonicalize_exo_channel(rest, "ExoPlan") or s
+        if pfx_low == "exopayload":
+            return _canonicalize_exo_channel(rest, "ExoPayload") or s
+        if pfx_low in ("exorole", "exo_role", "role"):
+            return _canonicalize_exo_role(rest) or s
     if s.startswith("Prefill:"):
         return _PREFILL_BANKS.get(s.split(":", 1)[1].strip(), s)
     return _canonicalize_mode_token(s, "ModePayload") or s
