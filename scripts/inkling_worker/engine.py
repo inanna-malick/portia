@@ -12,12 +12,14 @@ import json
 import math
 import os
 from pathlib import Path
+import sys
 from typing import Any
 
 from qwen_worker.cartridge import _load_explicit_cartridge_file, cartridge_family
 from qwen_worker.checkpoint import (
-    _load_checkpoint_local_first,
+    _load_causal_lm_checked,
     _resolve_startup_load_dtype,
+    _set_hf_download_progress,
 )
 from qwen_worker.kv_slot import _GPT2_UNICODE_TO_BYTE, _normalize_kv_slot_id
 from worker_common.banks import (
@@ -38,10 +40,11 @@ from worker_common.grammar import (
 )
 from worker_common.utf8_stream import IncrementalUtf8Decoder
 
-from .attention_kernels import InklingCompiledDecodeKernels
+from .attention_kernels import InklingCompiledDecodeKernels, patch_inkling_experts_sync_free
 from .batching.step_batcher import (
     ContinuousStepBatcher,
     compute_l23_post_sink_clause_mass_step,
+    flush_turn_anchor_states_safetensors,
 )
 from .deflation import Visit41DeflationStepper
 from .kv_snapshots import (
@@ -351,6 +354,91 @@ def _parse_site_coord_item(raw: Any) -> LoopSiteKey:
     raise ValueError(f"Unsupported capture_sites coordinate item: {raw!r}")
 
 
+def _resolve_allow_unpatched_exo_isa(explicit: bool | None) -> bool:
+    if explicit is not None:
+        return bool(explicit)
+    raw = os.environ.get("PORTIA_ALLOW_UNPATCHED_EXO_ISA", "").strip().lower()
+    return raw in ("1", "true", "yes")
+
+
+def _tokenizer_has_unpatched_exo_isa(tokenizer: Any) -> bool:
+    tok_str: str | None = None
+    if hasattr(tokenizer, "convert_ids_to_tokens"):
+        try:
+            raw_tok = tokenizer.convert_ids_to_tokens(TOK_INVOKE_READ)
+            if isinstance(raw_tok, str):
+                tok_str = raw_tok
+        except Exception:
+            tok_str = None
+    if tok_str is None and hasattr(tokenizer, "decode"):
+        try:
+            tok_str = str(tokenizer.decode([TOK_INVOKE_READ], skip_special_tokens=False))
+        except Exception:
+            tok_str = None
+    return tok_str == "<|unused_200050|>"
+
+
+def _load_inkling_text_checkpoint_local_first(
+    *,
+    requested_model: str,
+    resolved_model: str,
+    load_dtype: Any,
+    transformers_mod: Any,
+    cached_file_fn: Any,
+    auto_config_cls: Any,
+    auto_tokenizer_cls: Any,
+    auto_model_cls: Any,
+) -> tuple[Any, Any, str | None, str]:
+    """Load text-only `Inkling2LoopForCausalLM` when `config` carries `text_config` (`Alpha P0-3`)."""
+    from transformers.models.inkling2_loop import Inkling2LoopForCausalLM, Inkling2LoopTextConfig
+
+    _set_hf_download_progress(False, transformers_mod)
+    for local_only in (True, False):
+        target_id = resolved_model if local_only else requested_model
+        if not local_only:
+            sys.stderr.write(
+                f"[portia-worker] Downloading {requested_model} to HuggingFace cache (first-time setup)...\n"
+            )
+            sys.stderr.flush()
+            _set_hf_download_progress(True, transformers_mod)
+        try:
+            cfg_dir = Path(cached_file_fn(target_id, "config.json", local_files_only=local_only)).parent
+            cfg = auto_config_cls.from_pretrained(cfg_dir, local_files_only=True)
+            loaded_revision = (
+                cfg_dir.name if cfg_dir.parent.name == "snapshots" else getattr(cfg, "_commit_hash", None)
+            )
+            tokenizer = auto_tokenizer_cls.from_pretrained(
+                target_id, revision=loaded_revision, local_files_only=local_only
+            )
+            text_cfg = getattr(cfg, "text_config", None)
+            if text_cfg is not None:
+                model_cls = Inkling2LoopForCausalLM
+                load_cfg = text_cfg
+            elif isinstance(cfg, Inkling2LoopTextConfig) or getattr(cfg, "model_type", "") == "inkling2_loop_text":
+                model_cls = Inkling2LoopForCausalLM
+                load_cfg = cfg
+            else:
+                model_cls = auto_model_cls
+                load_cfg = cfg
+            model = _load_causal_lm_checked(
+                model_cls,
+                target_id,
+                config=load_cfg,
+                revision=loaded_revision,
+                local_files_only=local_only,
+                dtype=load_dtype,
+                low_cpu_mem_usage=True,
+            )
+            return tokenizer, model, loaded_revision, str(cfg_dir)
+        except Exception:
+            if not local_only:
+                raise
+        finally:
+            if not local_only:
+                _set_hf_download_progress(False, transformers_mod)
+    raise RuntimeError(f"unreachable checkpoint resolution state for {requested_model!r}")
+
+
 class LiveInkling2LoopEngine:
     """`48`-visit `Inkling2LoopForCausalLM` dumb-tensor worker engine (`ADR-01`, `ADR-06`, `ADR-08`, `ADR-10`)."""
 
@@ -361,6 +449,7 @@ class LiveInkling2LoopEngine:
         *,
         model_family: str | None = None,
         allow_cartridge_model_mismatch: bool = False,
+        allow_unpatched_exo_isa: bool | None = None,
         device: str | None = None,
         use_compile: bool | None = None,
     ) -> None:
@@ -394,7 +483,7 @@ class LiveInkling2LoopEngine:
             self.device = torch.device("cuda" if use_cuda else "cpu")
         self.load_dtype = _resolve_startup_load_dtype(torch)
 
-        tokenizer, model, loaded_revision, resolved = _load_checkpoint_local_first(
+        tokenizer, model, loaded_revision, resolved = _load_inkling_text_checkpoint_local_first(
             requested_model=requested_model,
             resolved_model=resolved_hint,
             load_dtype=self.load_dtype,
@@ -432,6 +521,7 @@ class LiveInkling2LoopEngine:
             provenance=provenance,
             natural_vocab_limit=INKLING_NATURAL_VOCAB_LIMIT,
             use_compile=resolved_compile,
+            allow_unpatched_exo_isa=_resolve_allow_unpatched_exo_isa(allow_unpatched_exo_isa),
         )
 
     @classmethod
@@ -445,6 +535,7 @@ class LiveInkling2LoopEngine:
         requested_model: str = "thinkingmachines/Inkling-2-Mini",
         natural_vocab_limit: int = INKLING_NATURAL_VOCAB_LIMIT,
         use_compile: bool = True,
+        allow_unpatched_exo_isa: bool | None = None,
     ) -> LiveInkling2LoopEngine:
         import torch
 
@@ -477,6 +568,7 @@ class LiveInkling2LoopEngine:
             provenance=provenance,
             natural_vocab_limit=natural_vocab_limit,
             use_compile=use_compile,
+            allow_unpatched_exo_isa=_resolve_allow_unpatched_exo_isa(allow_unpatched_exo_isa),
         )
         return inst
 
@@ -490,11 +582,14 @@ class LiveInkling2LoopEngine:
         provenance: dict[str, Any],
         natural_vocab_limit: int,
         use_compile: bool,
+        allow_unpatched_exo_isa: bool = False,
     ) -> None:
         self.model = model
         self.text_model = unwrap_inkling_text_model(model)
+        self._experts_patch_handle = patch_inkling_experts_sync_free(self.text_model)
         self.text_config = self.text_model.config
         self.tokenizer = tokenizer
+        self.allow_unpatched_exo_isa = bool(allow_unpatched_exo_isa)
         self.topology = RecurrentLoopTopology.from_text_config(self.text_config)
         self.d_model = int(self.text_config.hidden_size)
         if (
@@ -568,8 +663,16 @@ class LiveInkling2LoopEngine:
 
     def _new_slot_state(self) -> _InklingKvSlotState:
         return _InklingKvSlotState(
-            snapshots=TurnBoundarySnapshotStore(max_snapshots=32, topology=self.topology),
-            auto_snapshots=TurnBoundarySnapshotStore(max_snapshots=16, topology=self.topology),
+            snapshots=TurnBoundarySnapshotStore(
+                max_snapshots=12,
+                topology=self.topology,
+                target_device=self.device,
+            ),
+            auto_snapshots=TurnBoundarySnapshotStore(
+                max_snapshots=4,
+                topology=self.topology,
+                target_device=self.device,
+            ),
         )
 
     def _ensure_slot_resident(self, slot: _InklingKvSlotState) -> None:
@@ -578,8 +681,8 @@ class LiveInkling2LoopEngine:
         move_cache_to_device(slot.cache, self.device)
         if slot.last_logits is not None:
             slot.last_logits = slot.last_logits.to(device=self.device)
-        slot.snapshots.move_to_device(self.device)
-        slot.auto_snapshots.move_to_device(self.device)
+        slot.snapshots.target_device = self.device
+        slot.auto_snapshots.target_device = self.device
         slot.is_paged_to_cpu = False
 
     def _save_auto_boundary_snapshot(self, slot: _InklingKvSlotState) -> None:
@@ -860,6 +963,7 @@ class LiveInkling2LoopEngine:
         self.active_bank = "Base"
 
     def close(self) -> None:
+        flush_turn_anchor_states_safetensors()
         self.sidecar_bank.unbind_model()
         for slot in self._kv_slots.values():
             slot.cache = None
@@ -1375,10 +1479,9 @@ class LiveInkling2LoopEngine:
                 thresh = float(min_p) * p_max
                 probs = self.torch.where(probs >= thresh, probs, self.torch.zeros_like(probs))
                 p_sum = probs.sum()
-                if float(p_sum.item()) > 0.0:
-                    probs = probs / p_sum
-            if generator is not None and probs.device.type != "cpu":
-                probs = probs.cpu()
+                probs = self.torch.where(p_sum > 0.0, probs / p_sum.clamp_min(1e-20), probs)
+            if generator is not None and getattr(generator, "device", probs.device) != probs.device:
+                probs = probs.to(device=generator.device)
             return int(self.torch.multinomial(probs, num_samples=1, generator=generator).item())
         return int(self.torch.argmax(logits_1d).item())
 
@@ -1486,6 +1589,28 @@ class LiveInkling2LoopEngine:
             max_payload_tokens=max(1, int(raw_b.get("max_payload_tokens", 4096))),
             prefill_hud_text=hud_text,
         )
+
+    def _guard_exo_isa_branches_ready(
+        self,
+        branches: list[ParsedExoIsaBranchSpec] | tuple[ParsedExoIsaBranchSpec, ...],
+        *,
+        allow_unpatched_override: bool = False,
+    ) -> None:
+        """Guard against running `ExoChannel` ISA branches (`200_039..200_056`) on an unpatched
+        `<|unused_200050|>` checkpoint without mounted `vocab_patches` (`Alpha P1-4`)."""
+        if bool(allow_unpatched_override) or bool(getattr(self, "allow_unpatched_exo_isa", False)):
+            return
+        if not any(200_039 <= int(b.token_id) <= 200_056 for b in branches):
+            return
+        if bool(getattr(self.sidecar_bank, "vocab_patches", None)):
+            return
+        if _tokenizer_has_unpatched_exo_isa(self.tokenizer):
+            raise RuntimeError(
+                "Refusing to run ExoChannel ISA branches (200_039..200_056) on an unpatched checkpoint "
+                "whose tokenizer still maps 200_050 to '<|unused_200050|>' without mounted vocab_patches "
+                "(mount an Exo cartridge with vocab_patches, use a patched Exo checkpoint, or pass "
+                "allow_unpatched_exo_isa=True)."
+            )
 
     def generate_span(self, req: dict[str, Any], *, kv_slot: str = "default") -> dict[str, Any]:
         """Execute Option C (`2`-token lookahead + intra-CoT `## {Op} Plan` gear-shift) `15`-token ISA turn (`ADR-01`, `ADR-06`, `ADR-08`)."""

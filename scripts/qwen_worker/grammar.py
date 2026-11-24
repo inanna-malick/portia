@@ -51,7 +51,15 @@ def _grammar_to_lark(grammar_spec: Any, tok_obj: Any) -> str | None:
             return None
         branches = []
         for lit in literals:
-            tids = [int(t) for t in tok_obj.encode(lit, add_special_tokens=False)] if hasattr(tok_obj, "encode") else []
+            tids: list[int] = []
+            if hasattr(tok_obj, "encode"):
+                try:
+                    raw_ids = tok_obj.encode(lit, add_special_tokens=False, split_special_tokens=True)
+                except TypeError:
+                    raw_ids = tok_obj.encode(lit, add_special_tokens=False)
+                if hasattr(raw_ids, "ids"):
+                    raw_ids = raw_ids.ids
+                tids = [int(t) for t in raw_ids]
             esc = lit.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\r", "\\r")
             branches.append(" ".join(f"<[{t}]>" for t in tids) if tids else f'"{esc}"')
         return "start: " + " | ".join(branches)

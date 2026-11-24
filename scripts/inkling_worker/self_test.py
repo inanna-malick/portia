@@ -118,7 +118,7 @@ def build_miniature_inkling_components(
             TOK_MESSAGE_PARENT: "<|message_parent|>",
             TOK_INVOKE_TOOL_JSON: "<|content_invoke_tool_json|>",
             TOK_IMAGE_PLACEHOLDER: "<|unused_200054|>",
-            **EXO_CHANNEL_TOKEN_STRINGS,
+            **{tid: EXO_CHANNEL_TOKEN_STRINGS[ch] for ch, tid in EXO_CHANNEL_TOKEN_IDS.items()},
         }
         added = [AddedToken(specials.get(i, f"<|unused_{i}|>"), special=True) for i in range(199_998, 200_058)]
         tk.add_special_tokens(added)
@@ -130,9 +130,9 @@ def build_miniature_inkling_components(
     )
     ll_tok: Any = None
     if build_ll_tok:
-        import llguidance
+        from worker_common.grammar import build_ll_tokenizer
 
-        ll_tok = llguidance.LLTokenizer(tk.to_str())
+        ll_tok = build_ll_tokenizer(hf_tok)
         if vocab_full and seed == 17:
             _CACHED_MINI_FIXTURE = (model, hf_tok, ll_tok)
     return model, hf_tok, ll_tok
@@ -141,7 +141,7 @@ def build_miniature_inkling_components(
 def _mini_ckpt_cache_dir(seed: int) -> Path:
     uid = os.getuid() if hasattr(os, "getuid") else 0
     base = Path("/tmp") if Path("/tmp").is_dir() else Path(tempfile.gettempdir())
-    return base / f"portia_mini_inkling_ckpt_v2_s{seed}_u{uid}"
+    return base / f"portia_mini_inkling_ckpt_v3_s{seed}_u{uid}"
 
 
 def _write_miniature_inkling_files(dst_dir: Path, *, seed: int = 17) -> None:
