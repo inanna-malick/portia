@@ -1,6 +1,7 @@
 """Tests for `D1` `bundle_io` (`DuckDB (Parquet) ⋈ Mmap .safetensors`) and `D2` Ticket-1 `CaptureSpec`."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import tempfile
@@ -8,6 +9,7 @@ import unittest
 
 import pyarrow as pa
 import pyarrow.parquet as pq
+from safetensors.torch import save_file
 import torch
 
 from inkling_lab import (
@@ -19,16 +21,23 @@ from inkling_lab import (
     AttnSpanRecord,
     ExpertFireRecord,
     count_registered_hooks,
+    load_inkling_model_and_tokenizer,
     open_bundle_duckdb,
     parse_tml_effort,
     query_anchor_tensors,
     run_capture_spec,
+    unwrap_inkling_text_model,
     validate_unified_bundle,
     write_unified_bundle,
 )
 from inkling_lab.__main__ import main as inkling_lab_main
+from inkling_lab.capture_runner import (
+    _compute_global_hub_probs_with_sink,
+    _compute_v41_whitened_lag4_cos_at_anchors,
+)
+from inkling_worker.deflation import INKLING_CARRIER_OUTLIER_COORDS
 from inkling_worker.self_test import (
-     build_miniature_inkling_components,
+    build_miniature_inkling_components,
     save_miniature_inkling_checkpoint,
 )
 
@@ -134,6 +143,16 @@ class BundleIoAndCaptureSuite(unittest.TestCase):
             )
             self.assertEqual(tuple(flat_res["resid_post"].shape), (4, 64))
 
+            # Thread-safe concurrent `query_anchor_tensors` across 4 worker threads (`Beta P2-4a`):
+            def _worker_q(aid: int) -> list[int]:
+                r = query_anchor_tensors(bdir, sql_where=f"anchor_id = {aid}")
+                return r.anchor_ids.tolist()
+
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                futs = [pool.submit(_worker_q, idx % 3) for idx in range(12)]
+                for idx, fut in enumerate(futs):
+                    self.assertEqual(fut.result(), [idx % 3])
+
             # Injecting a forbidden float-vector column into `anchors.parquet` must fail validation:
             bad_tbl = pq.read_table(paths.anchors_parquet).append_column(
                 pa.field("hidden_vec", pa.list_(pa.float32())),
@@ -184,6 +203,20 @@ class BundleIoAndCaptureSuite(unittest.TestCase):
                         "rollout_max_tokens": 6,
                         "effort": 900,
                         "h0_pass": False,
+                        "bounced": True,
+                    },
+                    {
+                        "item_id": "probe_multi_turn_tool",
+                        "habitat": "Rust",
+                        "prompt_wire": (
+                            "<|message_user|><|content_text|>Check ring buffer```rust\npub struct Ring;```<|end_message|>"
+                            "<|message_model|><|content_thinking|>Let me run tests first.<|end_message|>"
+                            "<|message_tool|><|content_text|>cargo test: ok<|end_message|>"
+                        ),
+                        "anchor_kinds": list(VALID_ANCHOR_KINDS),
+                        "rollout_max_tokens": 6,
+                        "effort": 990,
+                        "h0_pass": True,
                     },
                 ],
                 "out_dir": str(bundle_dir),
@@ -195,20 +228,43 @@ class BundleIoAndCaptureSuite(unittest.TestCase):
             stats = validate_unified_bundle(paths.bundle_dir)
             self.assertEqual(stats["n_sites"], 48)
             self.assertEqual(stats["hidden_size"], 64)
-            self.assertGreaterEqual(stats["n_anchors"], 9)
+            self.assertGreaterEqual(stats["n_anchors"], 13)
             self.assertGreater(stats["n_expert_fires"], 0)
             self.assertGreater(stats["n_attn_spans"], 0)
 
             con = open_bundle_duckdb(paths.bundle_dir)
             try:
-                # 1. Verify all 5 biological hinges harvested on `probe_root`:
-                harvested_kinds = {
+                # 1a. `probe_root` has NO `<|message_tool|>` after `cot_end` -> strictly omits `post_probe_digest` (never aliases EOS!):
+                harvested_root = {
                     r[0]
                     for r in con.execute(
                         "SELECT DISTINCT anchor_kind FROM anchors WHERE task_id = 'probe_root'"
                     ).fetchall()
                 }
-                self.assertEqual(harvested_kinds, set(VALID_ANCHOR_KINDS))
+                self.assertEqual(harvested_root, set(VALID_ANCHOR_KINDS) - {"post_probe_digest"})
+
+                # 1b. `probe_multi_turn_tool` HAS `<|message_tool|>` after `cot_end` -> harvests all 5 hinges!
+                harvested_tool = {
+                    r[0]
+                    for r in con.execute(
+                        "SELECT DISTINCT anchor_kind FROM anchors WHERE task_id = 'probe_multi_turn_tool'"
+                    ).fetchall()
+                }
+                self.assertEqual(harvested_tool, set(VALID_ANCHOR_KINDS))
+
+                # 1c. Verify `opcode_margin_logits` populated on `cot_end_handoff` and `bounced` matches explicit metadata:
+                handoff_margins = con.execute(
+                    "SELECT opcode_margin_logits FROM anchors WHERE anchor_kind = 'cot_end_handoff'"
+                ).fetchall()
+                self.assertTrue(all(r[0] is not None for r in handoff_margins))
+                root_bounced = con.execute(
+                    "SELECT DISTINCT bounced FROM anchors WHERE task_id = 'probe_root'"
+                ).fetchall()
+                self.assertEqual(root_bounced, [(False,)])
+                fail_bounced = con.execute(
+                    "SELECT DISTINCT bounced FROM anchors WHERE task_id = 'probe_sibling_fail'"
+                ).fetchall()
+                self.assertEqual(fail_bounced, [(True,)])
 
                 # 2. Verify 1-line DuckDB sibling Pass-vs-Fail `parent_anchor_id` self-join:
                 sib_pairs = con.execute(
@@ -292,6 +348,119 @@ class BundleIoAndCaptureSuite(unittest.TestCase):
             self.assertEqual(rc, 0)
             cli_stats = validate_unified_bundle(cli_out_dir)
             self.assertEqual(cli_stats["n_sites"], 3)
+
+    def test_anchor_only_global_hub_attention_and_d2304_outlier_masked_whitened_lag4_cos(self) -> None:
+        model, _, _ = build_miniature_inkling_components()
+        tm, cfg = unwrap_inkling_text_model(model)
+        lyr5 = tm.layers[5]
+        s_len = 24
+        anchor_q = [3, 11, 23]
+        with torch.no_grad():
+            qh = torch.randn(1, s_len, cfg.hidden_size)
+            kh = torch.randn(1, s_len, cfg.hidden_size)
+            qi = lyr5.q_input_layernorm(qh)
+            ki = lyr5.k_input_layernorm(kh)
+            pos_ids = torch.arange(s_len, dtype=torch.long).unsqueeze(0)
+            k_states = lyr5.self_attn.k_proj(ki)
+            sparse_probs = _compute_global_hub_probs_with_sink(
+                lyr5.self_attn,
+                qi,
+                k_states,
+                pos_ids,
+                torch.tensor(anchor_q, dtype=torch.long),
+            )
+            full_probs = _compute_global_hub_probs_with_sink(
+                lyr5.self_attn,
+                qi,
+                k_states,
+                pos_ids,
+                torch.arange(s_len, dtype=torch.long),
+            )
+            self.assertEqual(
+                tuple(sparse_probs.shape), (cfg.num_attention_heads, len(anchor_q), s_len + 1)
+            )
+            self.assertLess(sparse_probs.numel() * sparse_probs.element_size(), 16 * 1024 * 1024)
+            self.assertTrue(torch.allclose(sparse_probs, full_probs[:, anchor_q, :], atol=1e-6))
+
+        # Verify `D = 2304` (`> 2230`) outlier-masked + `6.0 * bulk_rms` clipped whitening (`Beta P0-3b`):
+        torch.manual_seed(7)
+        bulk = torch.randn(12, 2304, dtype=torch.float32) * 0.2
+        # Make step 11 repeat step 7 in the bulk, EXCEPT opposite-sign `5e4` spikes on `INKLING_CARRIER_OUTLIER_COORDS`:
+        bulk[11] = bulk[7].clone()
+        for oc in INKLING_CARRIER_OUTLIER_COORDS:
+            bulk[7, oc] = 5e4
+            bulk[11, oc] = -5e4
+        # Without outlier masking, cos(step 11, step 7) would be ~ -1.0; with `whiten_visit41_vector`, ~ +1.0!
+        vals = _compute_v41_whitened_lag4_cos_at_anchors(bulk, [0, 11])
+        self.assertIsNone(vals[0])
+        self.assertIsNotNone(vals[1])
+        assert vals[1] is not None
+        self.assertGreater(vals[1], 0.95)
+
+    def test_vlm_inkling2_loop_for_conditional_generation_unwrap_and_text_only_load(self) -> None:
+        from transformers.models.inkling2_loop import (
+            Inkling2LoopConfig,
+            Inkling2LoopForCausalLM,
+            Inkling2LoopForConditionalGeneration,
+            Inkling2LoopTextConfig,
+        )
+
+        _, tokenizer, _ = build_miniature_inkling_components()
+        t_cfg = Inkling2LoopTextConfig(
+            vocab_size=512,
+            unpadded_vocab_size=500,
+            hidden_size=64,
+            num_hidden_layers=24,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=16,
+            swa_num_attention_heads=4,
+            swa_num_key_value_heads=2,
+            swa_head_dim=16,
+            sliding_window_size=8,
+            d_rel=8,
+            rel_extent=8,
+            moe_intermediate_size=32,
+            n_routed_experts=8,
+            num_experts_per_tok=2,
+            loop_layer_index_start=6,
+            loop_layer_index_end=18,
+            loop_num_passes=3,
+            loop_gate_rank=16,
+            n_layers_per_attn_res_block=6,
+            eos_token_id=490,
+        )
+        v_cfg = {
+            "hidden_size": 32,
+            "intermediate_size": 64,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "text_hidden_size": 64,
+        }
+        vlm_cfg = Inkling2LoopConfig(text_config=t_cfg, vision_config=v_cfg)
+        vlm = Inkling2LoopForConditionalGeneration(vlm_cfg).eval()
+
+        tm, unwrapped_cfg = unwrap_inkling_text_model(vlm)
+        self.assertIs(tm, vlm.model.language_model)
+        self.assertEqual(int(unwrapped_cfg.hidden_size), 64)
+        self.assertEqual(int(unwrapped_cfg.num_hidden_layers), 24)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            vlm_dir = Path(tmp) / "vlm_ckpt"
+            vlm_dir.mkdir(parents=True, exist_ok=True)
+            vlm_cfg.save_pretrained(str(vlm_dir))
+            tokenizer.save_pretrained(str(vlm_dir))
+            save_file(
+                {k: v.detach().contiguous() for k, v in vlm.state_dict().items()},
+                str(vlm_dir / "model.safetensors"),
+            )
+
+            loaded_model, _ = load_inkling_model_and_tokenizer(vlm_dir, device="cpu", dtype=torch.float32)
+            self.assertIsInstance(loaded_model, Inkling2LoopForCausalLM)
+            self.assertFalse(any("vision" in n or "visual" in n for n, _ in loaded_model.named_parameters()))
+            ltm, lcfg = unwrap_inkling_text_model(loaded_model)
+            self.assertEqual(int(lcfg.hidden_size), 64)
+            self.assertEqual(len(ltm.layers), 24)
 
 
 if __name__ == "__main__":

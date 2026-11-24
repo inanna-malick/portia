@@ -471,21 +471,32 @@ fn inkling_cli_skeleton_extract_simulate_and_python_lab_bridge_roundtrip() {
     }
     assert!(sim_report_path.is_file());
 
-    // 3. `portia-cli inkling lab-capture`
+    // 3. `portia-cli inkling lab-capture` (with labeled pass/fail sibling items for bundle compilation!)
     let cap_bundle_dir = tmp.path().join("cli_lab_capture_bundle");
     let cap_manifest = CaptureSpecManifest {
-        items: vec![CaptureSpecItem {
-            item_id: "cli_cap_1".into(),
-            habitat: "Rust".into(),
-            prompt_wire: Some("Implement FixedRing cleanly.".into()),
-            prompt_token_ids: Vec::new(),
-            named_token_spans: Vec::new(),
-            anchor_kinds: vec![ExoAnchorKind::TurnOpenThink, ExoAnchorKind::CotEndHandoff],
-            anchor_token_offsets: Vec::new(),
-            rollout_max_tokens: Some(4),
-            effort: TmlReasoningEffort::HIGH,
-            ..CaptureSpecItem::default()
-        }],
+        items: vec![
+            CaptureSpecItem {
+                item_id: "cli_cap_pass".into(),
+                habitat: "Rust".into(),
+                prompt_wire: Some("Implement FixedRing cleanly.".into()),
+                anchor_kinds: vec![ExoAnchorKind::TurnOpenThink, ExoAnchorKind::CotEndHandoff],
+                rollout_max_tokens: Some(4),
+                effort: TmlReasoningEffort::HIGH,
+                h0_pass: Some(true),
+                ..CaptureSpecItem::default()
+            },
+            CaptureSpecItem {
+                item_id: "cli_cap_fail".into(),
+                parent_item_id: Some("cli_cap_pass".into()),
+                habitat: "Rust".into(),
+                prompt_wire: Some("Implement broken ring buffer.".into()),
+                anchor_kinds: vec![ExoAnchorKind::TurnOpenThink, ExoAnchorKind::CotEndHandoff],
+                rollout_max_tokens: Some(4),
+                effort: TmlReasoningEffort::HIGH,
+                h0_pass: Some(false),
+                ..CaptureSpecItem::default()
+            },
+        ],
         anchor_kinds: Vec::new(),
         out_dir: cap_bundle_dir.clone(),
         site_steps: Vec::new(),
@@ -516,7 +527,54 @@ fn inkling_cli_skeleton_extract_simulate_and_python_lab_bridge_roundtrip() {
     assert!(cap_paths.anchors_parquet.is_file());
     assert!(cap_paths.states_safetensors.is_file());
 
-    // 4. `portia-cli inkling lab-eval-patch` + `portia-cli inkling hippocratic-preflight`
+    // 4. `portia-cli inkling compile-manifest` directly from the `lab-capture` bundle directory + skeleton!
+    let bundle_compiled_manifest_path = tmp.path().join("bundle_compiled_manifest.json");
+    let cli_bundle_compile = Cli::try_parse_from([
+        "portia-cli",
+        "inkling",
+        "compile-manifest",
+        "--bundle-dir",
+        cap_bundle_dir.to_str().expect("utf8"),
+        "--skeleton-safetensors",
+        skel_out.to_str().expect("utf8"),
+        "--target-bank",
+        "ExoPayload:edit",
+        "--target-visit-step",
+        "47",
+        "--out-json",
+        bundle_compiled_manifest_path.to_str().expect("utf8"),
+    ])
+    .expect("parse compile-manifest from bundle-dir");
+    match cli_bundle_compile.command {
+        Commands::Inkling { action } => {
+            inkling_subcommand(action).expect("compile-manifest from bundle-dir ok")
+        }
+        other => panic!("expected Inkling, got {other:?}"),
+    }
+    assert!(bundle_compiled_manifest_path.is_file());
+
+    // 5. `portia-cli inkling simulate-skeleton` directly against the bundle-compiled `WireSiteCartridgeManifestJson`!
+    let bundle_sim_report_path = tmp.path().join("bundle_sim_report.json");
+    let cli_bundle_sim = Cli::try_parse_from([
+        "portia-cli",
+        "inkling",
+        "simulate-skeleton",
+        "--skeleton-safetensors",
+        skel_out.to_str().expect("utf8"),
+        "--spec-json",
+        bundle_compiled_manifest_path.to_str().expect("utf8"),
+        "--out-json",
+        bundle_sim_report_path.to_str().expect("utf8"),
+    ])
+    .expect("parse simulate-skeleton on bundle manifest");
+    match cli_bundle_sim.command {
+        Commands::Inkling { action } => {
+            inkling_subcommand(action).expect("simulate-skeleton on bundle manifest ok")
+        }
+        other => panic!("expected Inkling, got {other:?}"),
+    }
+
+    // 6. `portia-cli inkling hippocratic-preflight --cartridge-json` + `portia-cli inkling lab-eval-patch`
     let eval_bundle_dir = tmp.path().join("cli_eval_bundle");
     let mut arms = BTreeMap::new();
     arms.insert(
@@ -526,8 +584,17 @@ fn inkling_cli_skeleton_extract_simulate_and_python_lab_bridge_roundtrip() {
             description: Some("stock arm".into()),
         },
     );
+    arms.insert(
+        "exomonad".to_string(),
+        PatchEvalArmSpec {
+            weights: PatchEvalArmWeights::CartridgeManifest {
+                manifest_path: bundle_compiled_manifest_path.clone(),
+            },
+            description: Some("bundle-compiled cartridge arm".into()),
+        },
+    );
     let eval_manifest = PatchEvalSpecManifest {
-        arms,
+        arms: arms.clone(),
         tasks_or_prompts: PatchEvalTargetSpec::Prompts {
             prompts: vec![PatchEvalPromptItem {
                 item_id: "cli_p1".into(),
@@ -565,6 +632,45 @@ fn inkling_cli_skeleton_extract_simulate_and_python_lab_bridge_roundtrip() {
     }
     assert!(eval_bundle_dir.join("states.safetensors").is_file());
 
+    // Verify `PatchEvalTargetSpec::GymTasks` is cleanly rejected in standalone `lab-eval-patch` pointing to `portia-lab gym`:
+    let gym_spec = PatchEvalSpecManifest {
+        arms,
+        tasks_or_prompts: PatchEvalTargetSpec::GymTasks {
+            task_ids: vec!["canary-1".into()],
+            max_turns: Some(4),
+        },
+        seed: 23,
+        out_dir: None,
+        anchor_kinds: Vec::new(),
+        site_steps: Vec::new(),
+    };
+    let gym_spec_path = tmp.path().join("gym_eval_manifest.json");
+    std::fs::write(
+        &gym_spec_path,
+        serde_json::to_vec_pretty(&gym_spec).expect("gym json"),
+    )
+    .expect("write gym_eval_manifest");
+    let cli_gym = Cli::try_parse_from([
+        "portia-cli",
+        "inkling",
+        "lab-eval-patch",
+        "--checkpoint-dir",
+        ckpt_dir.to_str().expect("utf8"),
+        "--spec-json",
+        gym_spec_path.to_str().expect("utf8"),
+    ])
+    .expect("parse gym lab-eval-patch");
+    match cli_gym.command {
+        Commands::Inkling { action } => {
+            let err = inkling_subcommand(action).expect_err("GymTasks must be rejected");
+            assert!(
+                err.to_string().contains("portia-lab gym"),
+                "expected clear pointer to `portia-lab gym`, got: {err}"
+            );
+        }
+        other => panic!("expected Inkling, got {other:?}"),
+    }
+
     let hip_json_path = tmp.path().join("hip_report.json");
     let cli_hip = Cli::try_parse_from([
         "portia-cli",
@@ -572,6 +678,8 @@ fn inkling_cli_skeleton_extract_simulate_and_python_lab_bridge_roundtrip() {
         "hippocratic-preflight",
         "--checkpoint-dir",
         ckpt_dir.to_str().expect("utf8"),
+        "--cartridge-json",
+        bundle_compiled_manifest_path.to_str().expect("utf8"),
         "--prompts-per-habitat",
         "1",
         "--max-new-tokens",

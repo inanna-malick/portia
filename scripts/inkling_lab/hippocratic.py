@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+import gc
 import json
 from pathlib import Path
 import re
@@ -22,13 +23,17 @@ import torch.nn.functional as F
 
 from inkling_worker.deflation import shannon_entropy_weighted_kl
 from inkling_worker.sidecar_banks import VisitStepSidecarBank
-from worker_common.banks import INKLING_2_MINI_3PASS, visit_to_cache_idx
+from worker_common.banks import INKLING_2_MINI_3PASS
 
 from .capture_runner import (
+    RolloutResult,
+    _forward_48_visits_with_sidecar,
     assert_zero_forward_hooks,
     encode_prompt_for_inkling,
     load_inkling_model_and_tokenizer,
+    resolve_phase_banks_for_tokens,
     run_zero_hook_rollout,
+    unwrap_inkling_text_model,
 )
 from .patch_eval import InMemorySafetensorsOverlayGuard
 
@@ -256,6 +261,69 @@ CANONICAL_10_HABITAT_SUITE: dict[str, tuple[str, ...]] = {
 }
 
 
+# Short or common English / standard CS words among `ALL_DEEPSWE_REPO_SLUGS` that MUST only trigger
+# when anchored in repository-path, kebab-subslug, dotted-module, import/package, or upstream context
+# (never as un-anchored substrings inside e.g. `"Thinking effort level: 0.99"`):
+_AMBIGUOUS_ENGLISH_REPO_SLUGS: frozenset[str] = frozenset(
+    {
+        "abs",
+        "arcane",
+        "bandit",
+        "boa",
+        "clack",
+        "expr",
+        "fd",
+        "geo",
+        "helm",
+        "ink",
+        "kea",
+        "opa",
+        "participle",
+        "pebble",
+        "pest",
+        "prometheus",
+        "quill",
+        "returns",
+        "scc",
+        "task",
+        "textual",
+        "updo",
+        "vulture",
+    }
+)
+
+
+def _compile_task_id_patterns() -> tuple[tuple[str, re.Pattern[str]], ...]:
+    return tuple(
+        (tid, re.compile(rf"(?<![a-z0-9_]){re.escape(tid)}(?![a-z0-9_])"))
+        for tid in ALL_DEEPSWE_113_TASK_IDS
+    )
+
+
+def _compile_repo_slug_patterns() -> tuple[tuple[str, re.Pattern[str]], ...]:
+    compiled: list[tuple[str, re.Pattern[str]]] = []
+    pkg_ctx = (
+        r"(?:import|from|require\s*\(|use|crate|pkg|package|"
+        r"pip\s+install|npm\s+install|pnpm\s+add|yarn\s+add|cargo\s+add|go\s+get|"
+        r"repo|repository|upstream|github\.com/[a-z0-9_.-]+/)\s*['\"@]?"
+    )
+    for slug in ALL_DEEPSWE_REPO_SLUGS:
+        esc = re.escape(slug)
+        anchored_path_or_pkg = rf"(?<![a-z0-9_]){esc}(?:/|\.[a-z_][a-z0-9_]*|-[a-z0-9]+)"
+        explicit_pkg_ctx = rf"{pkg_ctx}{esc}(?![a-z0-9_])"
+        if slug in _AMBIGUOUS_ENGLISH_REPO_SLUGS:
+            pat = re.compile(rf"(?:{anchored_path_or_pkg}|{explicit_pkg_ctx})")
+        else:
+            standalone_word = rf"(?<![a-z0-9_-]){esc}(?![a-z0-9_-])"
+            pat = re.compile(rf"(?:{standalone_word}|{anchored_path_or_pkg}|{explicit_pkg_ctx})")
+        compiled.append((slug, pat))
+    return tuple(compiled)
+
+
+_COMPILED_TASK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = _compile_task_id_patterns()
+_COMPILED_SLUG_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = _compile_repo_slug_patterns()
+
+
 @dataclass(frozen=True, slots=True)
 class FirewallAuditResult:
     """Result of scanning habitat prompts against all `113` `DeepSWE v1.1` task IDs and `88` repo slugs."""
@@ -266,7 +334,7 @@ class FirewallAuditResult:
 
 
 def audit_deepswe_113_firewall(texts: Sequence[str]) -> FirewallAuditResult:
-    """Verify strict `0/113` task-ID and `0/88` upstream repo-slug substring disjointness."""
+    """Verify strict `0/113` word-boundary task-ID and `0/88` anchored repo-path/package disjointness."""
     if len(ALL_DEEPSWE_113_TASK_IDS) != 113:
         raise RuntimeError(f"Expected 113 DeepSWE task IDs, found {len(ALL_DEEPSWE_113_TASK_IDS)}")
 
@@ -274,11 +342,11 @@ def audit_deepswe_113_firewall(texts: Sequence[str]) -> FirewallAuditResult:
     bad_slugs: set[str] = set()
     for raw in texts:
         cleaned = _TML_TAG_RE.sub(" ", str(raw)).lower()
-        for tid in ALL_DEEPSWE_113_TASK_IDS:
-            if tid in cleaned:
+        for tid, tid_re in _COMPILED_TASK_PATTERNS:
+            if tid_re.search(cleaned) is not None:
                 bad_tasks.add(tid)
-        for slug in ALL_DEEPSWE_REPO_SLUGS:
-            if slug in cleaned:
+        for slug, slug_re in _COMPILED_SLUG_PATTERNS:
+            if slug_re.search(cleaned) is not None:
                 bad_slugs.add(slug)
 
     return FirewallAuditResult(
@@ -323,124 +391,35 @@ def _teacher_forced_softcapped_logits(
     active_bank: str = "Base",
 ) -> torch.Tensor:
     """Compute `[T_eval, V_unpadded]` softcapped logits predicting `full_token_ids[eval_start_pos:]`."""
-    tm = getattr(model, "model", model)
-    cfg = getattr(tm, "config", model.config)
-    dev = next(model.parameters()).device
-    dtype = next(tm.parameters()).dtype
+    tm, cfg = unwrap_inkling_text_model(model)
+    dev = next(tm.parameters()).device
     s_len = len(full_token_ids)
     pred_start = max(0, min(s_len - 1, eval_start_pos - 1))
 
     unpadded_v = int(getattr(cfg, "unpadded_vocab_size", getattr(cfg, "vocab_size", 200_058)))
-    cap = float(getattr(cfg, "final_logit_softcapping", 30.0))
+
+    per_tok_banks: list[str] | None = None
+    eff_bank = active_bank
+    if sidecar_bank is not None and active_bank == "auto":
+        per_tok_banks = resolve_phase_banks_for_tokens(
+            full_token_ids,
+            sidecar_bank=sidecar_bank,
+            role_bank=None,
+            allow_exo_role_fallback=False,
+        )
+        eff_bank = "Base"
 
     with torch.no_grad():
         inp = torch.tensor([list(full_token_ids)], dtype=torch.long, device=dev)
-        if sidecar_bank is None or not sidecar_bank.has_active_sidecar(active_bank):
-            out = model(input_ids=inp, use_cache=False)
-            logits_slice = out.logits[0, pred_start:, :unpadded_v].detach().float().cpu()
-            return logits_slice
-
-        # Sidecar-enabled clean forward pass (`0` hooks):
-        from transformers.masking_utils import (
-            create_causal_mask,
-            create_recurrent_attention_mask,
-            create_sliding_window_causal_mask,
+        logits = _forward_48_visits_with_sidecar(
+            model,
+            inp,
+            use_cache=False,
+            sidecar_bank=sidecar_bank,
+            active_bank=eff_bank,
+            per_token_banks=per_tok_banks,
         )
-        from transformers.models.inkling2_loop.modeling_inkling2_loop import get_relative_distance
-        from inkling_worker.kv_snapshots import create_inkling_loop_cache
-
-        topology = INKLING_2_MINI_3PASS
-        work_cache = create_inkling_loop_cache(cfg)
-        pos_ids = torch.arange(s_len, device=dev, dtype=torch.long).unsqueeze(0)
-        inputs_embeds = tm.embed_tokens(inp)
-        mk = {
-            "config": cfg,
-            "inputs_embeds": inputs_embeds,
-            "attention_mask": None,
-            "cache": work_cache,
-            "position_ids": pos_ids,
-        }
-        cm = {
-            "full_attention": create_causal_mask(**mk),
-            "sliding_attention": create_sliding_window_causal_mask(**mk),
-            "linear_attention": create_recurrent_attention_mask(**mk),
-        }
-        rd = {
-            "full_attention": get_relative_distance(inputs_embeds, work_cache, is_sliding=False),
-            "sliding_attention": get_relative_distance(inputs_embeds, work_cache, is_sliding=True),
-        }
-
-        def _step(v_step: int, l_idx: int, h_in: torch.Tensor, b_st: torch.Tensor, msgs: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
-            lyr = tm.layers[l_idx]
-            c_idx = visit_to_cache_idx(v_step, topology)
-            c_off = c_idx - l_idx
-            blk_res = h_in
-            if lyr.attention_type == "sliding_attention":
-                h_a = lyr.attention_input(b_st, h_in)[0] if lyr.attention_input is not None else h_in
-                if msgs is None:
-                    qr = kr = vr = h_a
-                    m_mlp = None
-                else:
-                    qm, km, vm, m_mlp = msgs.unbind(-2)
-                    qr, kr, vr = lyr.q_message_gate(h_a, qm), lyr.k_message_gate(h_a, km), lyr.v_message_gate(h_a, vm)
-                qi, ki, vi = lyr.input_layernorm(qr).to(dtype), lyr.input_layernorm(kr).to(dtype), lyr.input_layernorm(vr).to(dtype)
-                ao, _ = lyr.self_attn(hidden_states=qi, key_hidden_states=ki, value_hidden_states=vi, attention_mask=cm["sliding_attention"], relative_distance=rd["sliding_attention"], conv_mask=cm["linear_attention"], cache=work_cache, cache_offset=c_off, position_ids=pos_ids)
-            else:
-                qh, kh, vh = lyr.attention_input(b_st, h_in) if lyr.attention_input is not None else (h_in, h_in, h_in)
-                if msgs is None:
-                    m_mlp = None
-                else:
-                    qm, km, vm, m_mlp = msgs.unbind(-2)
-                    qh, kh, vh = lyr.q_message_gate(qh, qm), lyr.k_message_gate(kh, km), lyr.v_message_gate(vh, vm)
-                qi, ki, vi = lyr.q_input_layernorm(qh).to(dtype), lyr.k_input_layernorm(kh).to(dtype), lyr.v_input_layernorm(vh).to(dtype)
-                ao, _ = lyr.self_attn(hidden_states=qi, key_hidden_states=ki, value_hidden_states=vi, attention_mask=cm["full_attention"], relative_distance=rd["full_attention"], conv_mask=cm["linear_attention"], cache=work_cache, cache_offset=c_off, position_ids=pos_ids)
-            ac = lyr.post_attention_convolution(ao, cache=work_cache, conv_mask=cm["linear_attention"], cache_offset=c_off)
-            res = hm = ac.float()
-            if lyr.is_block_boundary:
-                b_nxt = torch.cat([b_st, blk_res.unsqueeze(-2)], dim=-2)
-            else:
-                b_nxt = b_st
-                res = hm = blk_res.float() + hm
-            hm_mix = lyr.mlp_input(b_nxt, hm)[0]
-            if m_mlp is not None:
-                hm_mix = lyr.mlp_message_gate(hm_mix, m_mlp)
-            zp = lyr.post_attention_layernorm(hm_mix).to(dtype)
-            mr = lyr.mlp(zp)
-            pm = lyr.post_mlp_convolution(mr, cache=work_cache, conv_mask=cm["linear_attention"], cache_offset=c_off)
-            pm = sidecar_bank.apply_visit_step(active_bank, v_step, pm, pre_mlp_input=zp)
-            return (res + pm).to(dtype), b_nxt
-
-        ls = int(cfg.loop_layer_index_start)
-        le = int(cfg.loop_layer_index_end)
-        nl = int(cfg.num_hidden_layers)
-        h_cur = inputs_embeds
-        b_cur = inputs_embeds.new_zeros(1, s_len, 0, int(cfg.hidden_size))
-        vc = 0
-        for li in range(ls):
-            h_cur, b_cur = _step(vc, li, h_cur, b_cur)
-            vc += 1
-        ph, pb = h_cur, b_cur
-        npb = int(pb.shape[-2])
-        for li in range(ls, le):
-            h_cur, b_cur = _step(vc, li, h_cur, b_cur)
-            vc += 1
-        for _ in range(1, int(cfg.loop_num_passes)):
-            pvb = b_cur[..., npb + 1 :, :]
-            pvh = h_cur
-            h_cur, b_cur = ph, pb
-            for lli, li in enumerate(range(ls, le)):
-                ms = tm.message_input(pvb, pvh, lli)
-                h_cur, b_cur = _step(vc, li, h_cur, b_cur, ms)
-                vc += 1
-        for li in range(le, nl):
-            h_cur, b_cur = _step(vc, li, h_cur, b_cur)
-            vc += 1
-        fin_h = tm.final_input(b_cur, h_cur)[0]
-        fin_n = tm.norm(fin_h[:, pred_start:, :]).to(dtype)
-        raw_l = model.lm_head(fin_n)[0, :, :unpadded_v].float()
-        softcap_fn = getattr(model, "logit_softcap", None)
-        capped = softcap_fn(raw_l) if softcap_fn is not None else (torch.tanh(raw_l / cap) * cap)
-        return capped.detach().cpu()
+        return logits[0, pred_start:, :unpadded_v].detach().float().cpu()
 
 
 def _max_step_kl_nats(logits_p: torch.Tensor, logits_q: torch.Tensor) -> float:
@@ -545,6 +524,9 @@ def run_hippocratic_preflight(
                     max_new_tokens=max_new_tokens,
                     seed=seed + p_cursor,
                     effort=effort,
+                    sidecar_bank=sc_bank,
+                    role_bank=(act_bank if act_bank not in ("Base", "auto") else None),
+                    allow_exo_role_fallback=False,
                 )
                 p_cursor += 1
                 if patch_roll.cot_truncated:
@@ -576,33 +558,52 @@ def run_hippocratic_preflight(
 
     if patched_model is not None:
         habitats_out, max_kl_h, trunc_pct_all = _eval_against(patched_model)
+        assert_zero_forward_hooks(patched_model, "run_hippocratic_preflight::exit_patched")
     elif patched_checkpoint_dir is not None:
+        assert_zero_forward_hooks(model, "run_hippocratic_preflight::pre_unload_base")
+        del model
+        model = None
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
         p_mod, _ = load_inkling_model_and_tokenizer(patched_checkpoint_dir)
-        habitats_out, max_kl_h, trunc_pct_all = _eval_against(p_mod)
+        try:
+            habitats_out, max_kl_h, trunc_pct_all = _eval_against(p_mod)
+            assert_zero_forward_hooks(p_mod, "run_hippocratic_preflight::exit_patched_ckpt")
+        finally:
+            del p_mod
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
     elif patch_safetensors_path is not None:
         with InMemorySafetensorsOverlayGuard(model, patch_safetensors_path, is_delta=is_delta):
             habitats_out, max_kl_h, trunc_pct_all = _eval_against(model)
     elif cartridge_manifest_path is not None:
-        tm = getattr(model, "model", model)
-        d_model = int(getattr(getattr(tm, "config", model.config), "hidden_size", 64))
+        tm, text_cfg = unwrap_inkling_text_model(model)
+        d_model = int(getattr(text_cfg, "hidden_size", 64))
+        base_moe_inter = int(getattr(text_cfg, "moe_intermediate_size", 32))
         raw_cart = json.loads(Path(cartridge_manifest_path).read_text(encoding="utf-8"))
         sc_bank = VisitStepSidecarBank.from_cartridge_manifest(
             raw_cart,
             d_model=d_model,
+            base_m=base_moe_inter,
             topology=INKLING_2_MINI_3PASS,
-            device=next(model.parameters()).device,
+            device=next(tm.parameters()).device,
         )
         sc_bank.bind_model(model, tm)
         try:
-            avail = sc_bank.available_banks
-            act_bk = avail[0] if avail else "Base"
-            habitats_out, max_kl_h, trunc_pct_all = _eval_against(model, sc_bank=sc_bank, act_bank=act_bk)
+            # Evaluate natural non-tool prose strictly under phase-aware `"OrientTrunk"` / `"Base"`
+            # (NEVER `available_banks[0]`, which could be an active tool bank like `"ExoPayload:edit"`!):
+            habitats_out, max_kl_h, trunc_pct_all = _eval_against(
+                model, sc_bank=sc_bank, act_bank="auto"
+            )
         finally:
             sc_bank.unbind_model()
     else:
         habitats_out, max_kl_h, trunc_pct_all = _eval_against(model)
 
-    assert_zero_forward_hooks(model, "run_hippocratic_preflight::exit")
+    if model is not None:
+        assert_zero_forward_hooks(model, "run_hippocratic_preflight::exit")
 
     passed_all = bool(
         fw_audit.clean

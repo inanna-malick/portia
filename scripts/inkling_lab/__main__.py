@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import sys
 
+from .bundle_io import BundlePaths, validate_unified_bundle
 from .capture_runner import run_capture_spec
 from .hippocratic import DEFAULT_KL_H_BUDGET_NATS, run_hippocratic_preflight
 from .patch_eval import run_patch_eval_spec
@@ -48,6 +49,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p_hip.add_argument("--max-new-tokens", type=int, default=16)
     p_hip.add_argument("--effort", type=float, default=0.9)
     p_hip.add_argument("--seed", type=int, default=42)
+
+    p_ins = sub.add_parser(
+        "inspect-anchors",
+        help="Validate unified bundle and emit scalar anchors.parquet metadata rows as JSON (0 float vectors)",
+    )
+    p_ins.add_argument("--bundle-dir", required=True, type=Path, help="Lab bundle directory")
 
     return parser
 
@@ -96,6 +103,15 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(json.dumps(report, indent=2))
         return 0 if report["passed"] else 1
+
+    if args.subcommand == "inspect-anchors":
+        import pyarrow.parquet as pq
+
+        stats = validate_unified_bundle(args.bundle_dir)
+        paths = BundlePaths.from_bundle_dir(args.bundle_dir)
+        rows = pq.read_table(paths.anchors_parquet).to_pylist()
+        print(json.dumps({"ok": True, "stats": stats, "anchors": rows}))
+        return 0
 
     return 2
 

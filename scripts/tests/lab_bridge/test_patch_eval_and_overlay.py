@@ -13,12 +13,23 @@ import torch.nn as nn
 from inkling_lab import (
     InMemorySafetensorsOverlayGuard,
     count_registered_hooks,
+    deinterleave_w13_to_gate_up,
     dequantize_mxfp8_1x32_torch,
+    interleave_gate_up_to_w13,
     open_bundle_duckdb,
     quantize_mxfp8_1x32_torch,
     query_anchor_tensors,
+    resolve_phase_banks_for_tokens,
     run_patch_eval_spec,
 )
+from inkling_worker.engine import (
+    EXO_CHANNEL_TOKEN_IDS,
+    TOK_CONTENT_TEXT,
+    TOK_CONTENT_THINKING,
+    TOK_END_MESSAGE,
+    TOK_MESSAGE_MODEL,
+)
+from inkling_worker.sidecar_banks import VisitStepSidecarBank
 from inkling_worker.self_test import build_miniature_inkling_components
 
 
@@ -202,6 +213,193 @@ class PatchEvalAndOverlaySuite(unittest.TestCase):
                 .item()
             )
             self.assertGreater(l23_diff, 1e-3)
+
+    def test_tml_raw_mxfp8_w13_weight_scale_router_buffer_and_201024_unembed_unpad_restore(self) -> None:
+        model, _, _ = build_miniature_inkling_components()
+        orig_gu = model.model.layers[23].mlp.experts.gate_up_proj.detach().clone()
+        orig_dn = model.model.layers[23].mlp.experts.down_proj.detach().clone()
+        orig_corr = model.model.layers[23].mlp.gate.e_score_correction_bias.detach().clone()
+        orig_lm_head = model.lm_head.weight.detach().clone()
+
+        # Verify `e_score_correction_bias` is an `nn.Buffer` (NOT in `named_parameters()`):
+        param_names = {n for n, _ in model.named_parameters()}
+        buf_names = {n for n, _ in model.named_buffers()}
+        self.assertNotIn("model.layers.23.mlp.gate.e_score_correction_bias", param_names)
+        self.assertIn("model.layers.23.mlp.gate.e_score_correction_bias", buf_names)
+
+        # Build `TmlRaw` MXFP8 `(w13_weight, w13_weight_scale)` + `(w2_weight, w2_weight_scale)`
+        # + router `e_score_correction_bias` + `[201024, 64]` padded `model.llm.unembed.weight` against
+        # a `[200058, 64]` `lm_head.weight` module!
+        model.lm_head = nn.Linear(64, 200_058, bias=False)
+        with torch.no_grad():
+            model.lm_head.weight.copy_(orig_lm_head[:200_058])
+        saved_lm_200058 = model.lm_head.weight.detach().clone()
+
+        try:
+            target_gu = torch.randn_like(orig_gu, dtype=torch.float32) * 0.5
+            target_w13 = interleave_gate_up_to_w13(target_gu)
+            w13_blocks, w13_scale = quantize_mxfp8_1x32_torch(target_w13)
+
+            target_w2 = torch.randn_like(orig_dn, dtype=torch.float32) * 0.4
+            w2_blocks, w2_scale = quantize_mxfp8_1x32_torch(target_w2)
+
+            new_corr = orig_corr.clone() - 0.375
+            padded_unembed = torch.full((201_024, 64), 0.125, dtype=torch.bfloat16)
+            padded_unembed[200_058:] = float("nan")
+
+            with tempfile.TemporaryDirectory() as tmp:
+                ov_path = Path(tmp) / "tml_raw_mxfp8_overlay.safetensors"
+                save_file(
+                    {
+                        "model.llm.layers.23.mlp.experts.w13_weight": w13_blocks,
+                        "model.llm.layers.23.mlp.experts.w13_weight_scale": w13_scale,
+                        "model.llm.layers.23.mlp.experts.w2_weight": w2_blocks,
+                        "model.llm.layers.23.mlp.experts.w2_weight_scale": w2_scale,
+                        "model.llm.layers.23.mlp.gate.bias": new_corr,
+                        "model.llm.unembed.weight": padded_unembed,
+                    },
+                    str(ov_path),
+                )
+
+                expected_gu_bf16 = deinterleave_w13_to_gate_up(
+                    dequantize_mxfp8_1x32_torch(w13_blocks, w13_scale)
+                ).to(orig_gu.dtype)
+                expected_dn_bf16 = dequantize_mxfp8_1x32_torch(w2_blocks, w2_scale).to(orig_dn.dtype)
+
+                guard = InMemorySafetensorsOverlayGuard(model, ov_path, is_delta=False)
+                with guard:
+                    self.assertTrue(
+                        torch.equal(model.model.layers[23].mlp.experts.gate_up_proj, expected_gu_bf16)
+                    )
+                    self.assertTrue(
+                        torch.equal(model.model.layers[23].mlp.experts.down_proj, expected_dn_bf16)
+                    )
+                    self.assertTrue(
+                        torch.allclose(model.model.layers[23].mlp.gate.e_score_correction_bias, new_corr)
+                    )
+                    self.assertEqual(tuple(model.lm_head.weight.shape), (200_058, 64))
+                    self.assertFalse(bool(torch.isnan(model.lm_head.weight).any().item()))
+                    self.assertTrue(
+                        torch.allclose(model.lm_head.weight.float(), torch.full((200_058, 64), 0.125))
+                    )
+
+                self.assertTrue(guard.bit_exact_restored)
+                self.assertEqual(guard.max_restore_abs_diff, 0.0)
+                self.assertTrue(torch.equal(model.model.layers[23].mlp.experts.gate_up_proj, orig_gu))
+                self.assertTrue(torch.equal(model.model.layers[23].mlp.experts.down_proj, orig_dn))
+                self.assertTrue(
+                    torch.equal(model.model.layers[23].mlp.gate.e_score_correction_bias, orig_corr)
+                )
+                self.assertTrue(torch.equal(model.lm_head.weight, saved_lm_200058))
+        finally:
+            model.lm_head = nn.Linear(64, int(orig_lm_head.shape[0]), bias=False)
+            with torch.no_grad():
+                model.lm_head.weight.copy_(orig_lm_head)
+
+    def test_phase_aware_cartridge_manifest_rollout_applies_sidecars_across_phases(self) -> None:
+        model, tokenizer, _ = build_miniature_inkling_components()
+        d = 64
+        cartridge = {
+            "model_id": "thinkingmachines/Inkling-2-Mini",
+            "widened_slots": 1,
+            "base_intermediate_size": 32,
+            "header": {"hidden_dim": d, "base_intermediate_size": 32},
+            "banks": {
+                "OrientTrunk": {
+                    "23": [
+                        {
+                            "slot_lo": 32,
+                            "slot_hi": 33,
+                            "w_gate": [[0.5] * d],
+                            "w_up": [[0.5] * d],
+                            "w_down": [[0.4] for _ in range(d)],
+                            "post_conv_calibrated": True,
+                        }
+                    ]
+                },
+                "ExoPayload:edit": {
+                    "23": [
+                        {
+                            "slot_lo": 32,
+                            "slot_hi": 33,
+                            "w_gate": [[0.8] * d],
+                            "w_up": [[0.8] * d],
+                            "w_down": [[-0.5] for _ in range(d)],
+                            "post_conv_calibrated": True,
+                        }
+                    ]
+                },
+            },
+            "permanent_static": {},
+            "vocab_patches": [],
+        }
+        sc_bank = VisitStepSidecarBank.from_cartridge_manifest(cartridge, d_model=d, base_m=32)
+        edit_tok = EXO_CHANNEL_TOKEN_IDS["edit"]
+        sample_seq = [
+            TOK_MESSAGE_MODEL,
+            TOK_CONTENT_THINKING,
+            10,
+            TOK_END_MESSAGE,
+            TOK_MESSAGE_MODEL,
+            edit_tok,
+            11,
+            TOK_END_MESSAGE,
+            TOK_MESSAGE_MODEL,
+            TOK_CONTENT_TEXT,
+            12,
+        ]
+        phases = resolve_phase_banks_for_tokens(sample_seq, sidecar_bank=sc_bank)
+        self.assertEqual(
+            phases,
+            [
+                "Base",
+                "OrientTrunk",
+                "OrientTrunk",
+                "OrientTrunk",
+                "Base",
+                "ExoPayload:edit",
+                "ExoPayload:edit",
+                "Base",
+                "Base",
+                "Base",
+                "Base",
+            ],
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cart_path = tmp_path / "cartridge.json"
+            cart_path.write_text(json.dumps(cartridge), encoding="utf-8")
+            bundle_dir = tmp_path / "cart_eval_bundle"
+            spec = {
+                "arms": {
+                    "stock": {"weights": {"kind": "unpatched_stock"}},
+                    "exomonad": {
+                        "weights": {
+                            "kind": "cartridge_manifest",
+                            "manifest_path": str(cart_path),
+                        }
+                    },
+                },
+                "tasks_or_prompts": {
+                    "kind": "prompts",
+                    "prompts": [
+                        {
+                            "item_id": "cart_p1",
+                            "habitat": "Rust",
+                            "prompt_wire": "Write FixedRing.",
+                            "max_new_tokens": 5,
+                            "effort": 990,
+                        }
+                    ],
+                },
+                "seed": 31,
+                "out_dir": str(bundle_dir),
+                "anchor_kinds": ["turn_open_think", "cot_end_handoff"],
+            }
+            summary = run_patch_eval_spec(spec, model=model, tokenizer=tokenizer)
+            self.assertTrue(summary["ok"])
+            self.assertIn("exomonad", summary["arms"])
 
 
 if __name__ == "__main__":

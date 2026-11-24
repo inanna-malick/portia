@@ -582,20 +582,10 @@ def _sql_quote_path(path: Path) -> str:
     return f"'{escaped}'"
 
 
-_SHARED_DUCKDB_CON: duckdb.DuckDBPyConnection | None = None
-
-
-def _get_shared_duckdb() -> duckdb.DuckDBPyConnection:
-    global _SHARED_DUCKDB_CON
-    if _SHARED_DUCKDB_CON is None:
-        _SHARED_DUCKDB_CON = duckdb.connect(":memory:", config={"threads": 2})
-    return _SHARED_DUCKDB_CON
-
-
 def open_bundle_duckdb(bundle_dir: Path | str) -> duckdb.DuckDBPyConnection:
     """Open an in-memory `DuckDB` connection with `anchors`, `expert_fires`, and `attn_spans` Parquet views."""
     paths = BundlePaths.from_bundle_dir(bundle_dir)
-    con = duckdb.connect(":memory:", config={"threads": 2})
+    con = duckdb.connect(":memory:", config={"threads": 1})
     con.execute(
         f"CREATE VIEW anchors AS SELECT * FROM read_parquet({_sql_quote_path(paths.anchors_parquet)})"
     )
@@ -637,28 +627,31 @@ def query_anchor_tensors(
     tensor_keys: Sequence[str] = ("mlp_in", "resid_post"),
     einops_pattern: str = "n s d -> n s d",
 ) -> QueriedAnchorTensors:
-    """Execute `DuckDB` SQL over `anchors.parquet` -> `safe_open(..., framework='pt')` -> `einops` slice (`< 20 ms`)."""
-    con = _get_shared_duckdb()
-    t0 = time.perf_counter()
+    """Execute thread-safe per-call `DuckDB` SQL over `anchors.parquet` -> `safe_open(..., framework='pt')` -> `einops` slice (`< 20 ms`)."""
     paths = BundlePaths.from_bundle_dir(bundle_dir)
     anchors_src = f"read_parquet({_sql_quote_path(paths.anchors_parquet)})"
-    if sql_query is not None:
-        con.execute(f"CREATE OR REPLACE TEMP VIEW anchors AS SELECT * FROM {anchors_src}")
-        if "expert_fires" in sql_query:
-            con.execute(
-                f"CREATE OR REPLACE TEMP VIEW expert_fires AS SELECT * FROM read_parquet({_sql_quote_path(paths.expert_fires_parquet)})"
-            )
-        if "attn_spans" in sql_query:
-            con.execute(
-                f"CREATE OR REPLACE TEMP VIEW attn_spans AS SELECT * FROM read_parquet({_sql_quote_path(paths.attn_spans_parquet)})"
-            )
-        anchors_tbl = con.sql(sql_query).to_arrow_table()
-    elif sql_where is not None and sql_where.strip():
-        anchors_tbl = con.sql(
-            f"SELECT * FROM {anchors_src} WHERE {sql_where} ORDER BY anchor_id"
-        ).to_arrow_table()
-    else:
-        anchors_tbl = con.sql(f"SELECT * FROM {anchors_src} ORDER BY anchor_id").to_arrow_table()
+    con = duckdb.connect(":memory:", config={"threads": 1})
+    t0 = time.perf_counter()
+    try:
+        if sql_query is not None:
+            con.execute(f"CREATE VIEW anchors AS SELECT * FROM {anchors_src}")
+            if "expert_fires" in sql_query:
+                con.execute(
+                    f"CREATE VIEW expert_fires AS SELECT * FROM read_parquet({_sql_quote_path(paths.expert_fires_parquet)})"
+                )
+            if "attn_spans" in sql_query:
+                con.execute(
+                    f"CREATE VIEW attn_spans AS SELECT * FROM read_parquet({_sql_quote_path(paths.attn_spans_parquet)})"
+                )
+            anchors_tbl = con.sql(sql_query).to_arrow_table()
+        elif sql_where is not None and sql_where.strip():
+            anchors_tbl = con.sql(
+                f"SELECT * FROM {anchors_src} WHERE {sql_where} ORDER BY anchor_id"
+            ).to_arrow_table()
+        else:
+            anchors_tbl = con.sql(f"SELECT * FROM {anchors_src} ORDER BY anchor_id").to_arrow_table()
+    finally:
+        con.close()
 
     if "anchor_id" not in anchors_tbl.column_names:
         raise ValueError("SQL query passed to query_anchor_tensors must return an 'anchor_id' column")
