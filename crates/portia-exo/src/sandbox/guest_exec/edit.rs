@@ -1,5 +1,6 @@
-//! CRLF-preserving byte-exact staged `Edit` handler with atomic same-directory temp-file
-//! write+rename (`ADR-09`).
+//! CRLF-preserving byte-exact staged `Edit` handler returning `±15` fresh numbered post-edit
+//! context lines around every applied hunk with atomic same-directory temp-file write+rename
+//! (`Spec 01 §1`, `ADR-09`).
 
 use super::{
     format_numbered_slice, os_error_reply, resolve_write_target_in_workspace, split_display_lines,
@@ -12,12 +13,35 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+/// Post-edit numbered context radius returned around every applied hunk (`Spec 01 §1`).
+pub const EDIT_CONTEXT_RADIUS_LINES: usize = 15;
+
+struct ReplaceOutcome {
+    replaced_bytes: Vec<u8>,
+    /// `(start_line, end_line)` (1-based inclusive) of each replacement in `replaced_bytes`.
+    new_hunks: Vec<(usize, usize)>,
+    /// `(orig_end_line, line_delta)` in the pre-edit buffer for shifting earlier staged hunks.
+    shifts: Vec<(usize, isize)>,
+}
+
+fn replacement_line_span(start_line: usize, replacement: &[u8]) -> usize {
+    if replacement.is_empty() {
+        return start_line;
+    }
+    let trimmed = replacement
+        .strip_suffix(b"\r\n")
+        .or_else(|| replacement.strip_suffix(b"\n"))
+        .unwrap_or(replacement);
+    let inner_newlines = trimmed.iter().filter(|&&b| b == b'\n').count();
+    start_line.saturating_add(inner_newlines)
+}
+
 fn count_and_replace_bytes(
     haystack: &[u8],
     needle: &[u8],
     replacement: &[u8],
     replace_all: bool,
-) -> Result<Option<Vec<u8>>, usize> {
+) -> Result<Option<ReplaceOutcome>, usize> {
     if needle.is_empty() {
         return Ok(None);
     }
@@ -37,20 +61,97 @@ fn count_and_replace_bytes(
     if positions.len() > 1 && !replace_all {
         return Err(positions.len());
     }
+
+    let old_newlines = needle.iter().filter(|&&b| b == b'\n').count() as isize;
+    let new_newlines = replacement.iter().filter(|&&b| b == b'\n').count() as isize;
+    let delta_per_hit = new_newlines - old_newlines;
+
     let mut out = Vec::with_capacity(
         haystack
             .len()
             .saturating_add(positions.len().saturating_mul(replacement.len()))
             .saturating_sub(positions.len().saturating_mul(needle.len())),
     );
+    let mut new_hunks = Vec::with_capacity(positions.len());
+    let mut shifts = Vec::with_capacity(positions.len());
     let mut cursor = 0usize;
+    let mut out_newlines_so_far = 0usize;
+
     for pos in positions {
-        out.extend_from_slice(&haystack[cursor..pos]);
+        let between = &haystack[cursor..pos];
+        out_newlines_so_far += between.iter().filter(|&&b| b == b'\n').count();
+        out.extend_from_slice(between);
+
+        let start_line = out_newlines_so_far + 1;
+        let end_line = replacement_line_span(start_line, replacement);
+        new_hunks.push((start_line, end_line));
+
+        let orig_end_line = haystack[..pos + needle.len()]
+            .iter()
+            .filter(|&&b| b == b'\n')
+            .count()
+            + 1;
+        shifts.push((orig_end_line, delta_per_hit));
+
+        out_newlines_so_far += replacement.iter().filter(|&&b| b == b'\n').count();
         out.extend_from_slice(replacement);
         cursor = pos + needle.len();
     }
     out.extend_from_slice(&haystack[cursor..]);
-    Ok(Some(out))
+
+    Ok(Some(ReplaceOutcome {
+        replaced_bytes: out,
+        new_hunks,
+        shifts,
+    }))
+}
+
+fn shift_existing_hunks(existing: &mut [(usize, usize)], shifts: &[(usize, isize)]) {
+    for (h_lo, h_hi) in existing.iter_mut() {
+        let mut total_delta: isize = 0;
+        for &(orig_end_line, delta) in shifts {
+            if *h_lo >= orig_end_line {
+                total_delta += delta;
+            }
+        }
+        *h_lo = (*h_lo as isize + total_delta).max(1) as usize;
+        *h_hi = (*h_hi as isize + total_delta).max(*h_lo as isize) as usize;
+    }
+}
+
+fn merge_context_windows(
+    hunks: &[(usize, usize)],
+    total_lines: usize,
+    radius: usize,
+) -> Vec<(usize, usize)> {
+    if total_lines == 0 {
+        return Vec::new();
+    }
+    let mut windows: Vec<(usize, usize)> = if hunks.is_empty() {
+        vec![(1, (1 + radius).min(total_lines))]
+    } else {
+        hunks
+            .iter()
+            .map(|&(lo, hi)| {
+                let eff_lo = lo.saturating_sub(radius).max(1).min(total_lines);
+                let eff_hi = hi.max(lo).saturating_add(radius).min(total_lines);
+                (eff_lo, eff_hi)
+            })
+            .collect()
+    };
+    windows.sort_by_key(|&(lo, hi)| (lo, hi));
+
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(windows.len());
+    for (lo, hi) in windows {
+        if let Some(last) = merged.last_mut() {
+            if lo <= last.1.saturating_add(1) {
+                last.1 = last.1.max(hi);
+                continue;
+            }
+        }
+        merged.push((lo, hi));
+    }
+    merged
 }
 
 fn convert_lf_to_crlf(input: &str) -> String {
@@ -73,7 +174,7 @@ pub(super) fn exec_edit_op(ws_canon: &Path, req: EditRequest) -> GuestOpReply {
         original_bytes: Option<Vec<u8>>,
         current_bytes: Vec<u8>,
         existing_perms: Option<std::fs::Permissions>,
-        first_focus_line: usize,
+        hunks: Vec<(usize, usize)>,
     }
 
     let mut staged: BTreeMap<WorkspaceRelPath, StagedFile> = BTreeMap::new();
@@ -112,7 +213,7 @@ pub(super) fn exec_edit_op(ws_canon: &Path, req: EditRequest) -> GuestOpReply {
                             original_bytes: Some(bytes.clone()),
                             current_bytes: bytes,
                             existing_perms: Some(meta.permissions()),
-                            first_focus_line: 1,
+                            hunks: Vec::new(),
                         },
                     );
                 }
@@ -129,7 +230,7 @@ pub(super) fn exec_edit_op(ws_canon: &Path, req: EditRequest) -> GuestOpReply {
                             original_bytes: None,
                             current_bytes: Vec::new(),
                             existing_perms: None,
-                            first_focus_line: 1,
+                            hunks: Vec::new(),
                         },
                     );
                 }
@@ -157,8 +258,10 @@ pub(super) fn exec_edit_op(ws_canon: &Path, req: EditRequest) -> GuestOpReply {
                         .to_string(),
                 });
             }
-            entry.current_bytes = edit.new.as_bytes().to_vec();
-            entry.first_focus_line = 1;
+            let new_bytes = edit.new.as_bytes().to_vec();
+            let end_line = replacement_line_span(1, &new_bytes);
+            entry.current_bytes = new_bytes;
+            entry.hunks.push((1, end_line));
             continue;
         }
 
@@ -169,20 +272,10 @@ pub(super) fn exec_edit_op(ws_canon: &Path, req: EditRequest) -> GuestOpReply {
             edit.replace_all,
         );
         match exact_attempt {
-            Ok(Some(replaced)) => {
-                if let Some(pos) = entry
-                    .current_bytes
-                    .windows(edit.old.len())
-                    .position(|w| w == edit.old.as_bytes())
-                {
-                    let line_idx = entry.current_bytes[..pos]
-                        .iter()
-                        .filter(|&&b| b == b'\n')
-                        .count()
-                        + 1;
-                    entry.first_focus_line = line_idx;
-                }
-                entry.current_bytes = replaced;
+            Ok(Some(outcome)) => {
+                shift_existing_hunks(&mut entry.hunks, &outcome.shifts);
+                entry.hunks.extend(outcome.new_hunks);
+                entry.current_bytes = outcome.replaced_bytes;
             }
             Err(ambiguous_count) => {
                 return GuestOpReply::ModelError(ModelVisibleToolError::EditMatchFailed {
@@ -203,20 +296,10 @@ pub(super) fn exec_edit_op(ws_canon: &Path, req: EditRequest) -> GuestOpReply {
                         crlf_new.as_bytes(),
                         edit.replace_all,
                     ) {
-                        Ok(Some(replaced)) => {
-                            if let Some(pos) = entry
-                                .current_bytes
-                                .windows(crlf_old.len())
-                                .position(|w| w == crlf_old.as_bytes())
-                            {
-                                let line_idx = entry.current_bytes[..pos]
-                                    .iter()
-                                    .filter(|&&b| b == b'\n')
-                                    .count()
-                                    + 1;
-                                entry.first_focus_line = line_idx;
-                            }
-                            entry.current_bytes = replaced;
+                        Ok(Some(outcome)) => {
+                            shift_existing_hunks(&mut entry.hunks, &outcome.shifts);
+                            entry.hunks.extend(outcome.new_hunks);
+                            entry.current_bytes = outcome.replaced_bytes;
                         }
                         Err(ambiguous_count) => {
                             return GuestOpReply::ModelError(
@@ -292,10 +375,19 @@ pub(super) fn exec_edit_op(ws_canon: &Path, req: EditRequest) -> GuestOpReply {
         }
 
         let lines = split_display_lines(&entry.current_bytes);
-        let lo = entry.first_focus_line.saturating_sub(3).max(1);
-        let hi = (entry.first_focus_line + 8).min(lines.len().max(1));
-        let excerpt = format_numbered_slice(&lines, lo, hi);
-        previews.push(format!("=== {rel_path} ===\n{excerpt}"));
+        let windows = merge_context_windows(&entry.hunks, lines.len(), EDIT_CONTEXT_RADIUS_LINES);
+        if windows.is_empty() {
+            previews.push(format!("=== {rel_path} ===\n(empty file)"));
+        } else {
+            let formatted_windows: Vec<String> = windows
+                .into_iter()
+                .map(|(lo, hi)| format_numbered_slice(&lines, lo, hi))
+                .collect();
+            previews.push(format!(
+                "=== {rel_path} ===\n{}",
+                formatted_windows.join("\n...\n")
+            ));
+        }
     }
 
     let Some((first, rest)) = touched_order.split_first() else {

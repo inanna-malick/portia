@@ -9,19 +9,25 @@ pub mod guest_wire;
 pub mod jj_dag;
 
 pub use combinators::{
-    exec_bash, exec_commit, exec_edit, exec_python, exec_read, exec_respond, exec_rewind, exec_rg,
-    execute_exo_tool_call, ExoToolExecResult,
+    exec_bash, exec_bash_at_turn, exec_commit, exec_edit, exec_python, exec_python_with_reset,
+    exec_read, exec_respond, exec_rewind, exec_rg, execute_exo_tool_call, ExoToolExecResult,
 };
 pub use guest_client::{ContainerGuestClient, PendingRequestCancelGuard};
-pub use guest_exec::{execute_guest_op, run_guest_stdio_main, InProcessGuestPort};
+pub use guest_exec::{
+    execute_guest_op, run_guest_stdio_main, InProcessGuestPort, EDIT_CONTEXT_RADIUS_LINES,
+};
 pub use guest_protocol::{
-    ExecOutput, GuestEnvelope, GuestExecPort, GuestOp, GuestOpReply, GuestReplyEnvelope,
-    PythonReplOutput, GUEST_PROTOCOL_VERSION, MAX_GUEST_FRAME_BYTES,
+    ExecOutput, GuestBashRequest, GuestEnvelope, GuestExecPort, GuestOp, GuestOpReply,
+    GuestPythonReplRequest, GuestReplyEnvelope, PythonReplOutput, DEFAULT_BASH_MAX_INLINE_LINES,
+    DEFAULT_BASH_PREVIEW_EDGE_LINES, GUEST_PROTOCOL_VERSION, MAX_GUEST_FRAME_BYTES,
 };
 pub use guest_wire::{
     decode_guest_frame, encode_guest_frame, read_guest_frame_async, write_guest_frame_async,
 };
-pub use jj_dag::{JjSandbox, SealedCheckpoint, TrackedTreeDigest};
+pub use jj_dag::{
+    build_actor_workspace_env, ChildRebaseOutcome, JjSandbox, OctoMergeOutcome, SealedCheckpoint,
+    SpawnedChildWorkspace, TrackedTreeDigest,
+};
 
 /// Scratch/cache patterns seeded into `.git/info/exclude` so `JjSandbox::tracked_tree_digest`
 /// measures strictly tracked/source modifications.

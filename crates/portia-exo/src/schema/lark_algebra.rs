@@ -132,6 +132,129 @@ fn rel_path_lark_regex() -> String {
     format!("/\"{seg}(?:\\/{seg})*\"/")
 }
 
+/// Compiled Kleene-`*` (`O(1)` cyclic DFA, `0` `{0,N}` counter unrolling) `.lark` grammar for
+/// `ExoChannel::Fold` (`200_056`) accepting fluent `ctx` retention chains and thinking lenses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FoldFluentLark {
+    pub lark_source: String,
+}
+
+impl FoldFluentLark {
+    #[must_use]
+    pub fn to_grammar_cartridge_spec(&self) -> GrammarCartridgeSpec {
+        GrammarCartridgeSpec::LarkGrammar(self.lark_source.clone())
+    }
+}
+
+/// Compile the `O(1)` cyclic Kleene-`*` `.lark` grammar for `ExoChannel::Fold` (`200_056`),
+/// supporting optional `[kv=...]` HUD banners, optional outer `(...)` parentheses, fluent
+/// `ctx.keep_goal().h2(...).pin_file(...).trim_thinking(...).drop_sections_except(...).keep_last_turns(...).build()`
+/// chains (with optional Python keyword arguments), and imperative `del ctx...` / `.slice(...)` lenses.
+#[must_use]
+pub fn compile_fold_fluent_lark() -> FoldFluentLark {
+    let rel_path_rx = rel_path_lark_regex();
+    let mut out = String::with_capacity(2_048);
+    let _ = writeln!(out, "start: ws ( HUD_BANNER ws )? stmt_list");
+    let _ = writeln!(out, "stmt_list: stmt inline_ws ( SEP_RUN stmt_tail )?");
+    let _ = writeln!(out, "stmt_tail: stmt_list |");
+    let _ = writeln!(
+        out,
+        "stmt: ctx_expr | \"(\" ws ctx_expr ws \")\" | del_stmt"
+    );
+    let _ = writeln!(out, "ctx_expr: \"ctx\" ws \".\" ws ctx_after_dot");
+    let _ = writeln!(
+        out,
+        "ctx_after_dot: chain_step ( ws \".\" ws chain_step )* ws \".\" ws \"build\" ws \"(\" ws \")\" | TURN_ID_IDENT turn_member_op"
+    );
+    let _ = writeln!(
+        out,
+        "chain_step: step_keep_goal | step_h2 | step_pin_file | step_trim_thinking | step_drop_except | step_keep_last"
+    );
+    let _ = writeln!(out, "step_keep_goal: \"keep_goal\" ws \"(\" ws \")\"");
+    let _ = writeln!(
+        out,
+        "step_h2: \"h2\" ws \"(\" ws ( KW_TITLE ws )? FOLD_STR ws \",\" ws ( KW_BODY ws )? FOLD_STR ws \")\""
+    );
+    let _ = writeln!(
+        out,
+        "step_pin_file: \"pin_file\" ws \"(\" ws ( KW_PATH ws )? REL_PATH_STR ws \",\" ws line_bounds ws \")\""
+    );
+    let _ = writeln!(
+        out,
+        "step_trim_thinking: ( \"trim_thinking\" | \"replace_section\" ) ws \"(\" ws ( KW_TURN ws )? turn_arg ws \",\" ws ( KW_SLUG ws )? FOLD_STR_NONEMPTY ws \",\" ws ( KW_SUMMARY ws )? FOLD_STR ws \")\""
+    );
+    let _ = writeln!(
+        out,
+        "step_drop_except: \"drop_sections_except\" ws \"(\" ws ( KW_TURN ws )? turn_arg ws \",\" ws ( KW_KEEP ws )? str_list ws \")\""
+    );
+    let _ = writeln!(
+        out,
+        "step_keep_last: \"keep_last_turns\" ws \"(\" ws ( KW_COUNT ws )? INT_NONNEG ws \")\""
+    );
+    let _ = writeln!(
+        out,
+        "turn_member_op: inline_ws \"[\" ws REL_PATH_STR ws \"]\" ws \".\" ws \"slice\" ws \"(\" ws line_bounds ws \")\" | ws \".\" ws ( \"trim_thinking\" | \"replace_section\" ) ws \"(\" ws ( KW_SLUG ws )? FOLD_STR_NONEMPTY ws \",\" ws ( KW_SUMMARY ws )? FOLD_STR ws \")\" | ws \".\" ws \"drop_sections_except\" ws \"(\" ws ( KW_KEEP ws )? str_list ws \")\""
+    );
+    let _ = writeln!(out, "del_stmt: \"del\" req_inline_ws \"ctx\" del_target");
+    let _ = writeln!(
+        out,
+        "del_target: ws \".\" ws del_dot_member | ws \"[\" ws del_bracket_inner ws \"]\" ( inline_ws \".\" ws \"thinking\" ws \"[\" ws thinking_del_key ws \"]\" )?"
+    );
+    let _ = writeln!(
+        out,
+        "del_dot_member: \"before_last\" ws \"(\" ws ( KW_COUNT ws )? INT_NONNEG ws \")\" | TURN_ID_IDENT del_turn_tail"
+    );
+    let _ = writeln!(
+        out,
+        "del_turn_tail: ( \"..=\" | \":\" ) TURN_ID_IDENT | inline_ws \".\" ws \"thinking\" ws \"[\" ws thinking_del_key ws \"]\" |"
+    );
+    let _ = writeln!(
+        out,
+        "del_bracket_inner: \":-\" INT_NONNEG | TURN_ID_STR ( ws \":\" ws TURN_ID_STR )?"
+    );
+    let _ = writeln!(
+        out,
+        "thinking_del_key: FOLD_STR_NONEMPTY | INT_SIGNED ( ws \":\" ws INT_SIGNED? )? | \":\" ws INT_SIGNED?"
+    );
+    let _ = writeln!(
+        out,
+        "line_bounds: ( KW_LO ws )? INT_POS ws \",\" ws ( KW_HI ws )? INT_POS"
+    );
+    let _ = writeln!(out, "turn_arg: TURN_ID_STR | TURN_ID_IDENT");
+    let _ = writeln!(
+        out,
+        "str_list: \"[\" ws ( FOLD_STR ( ws \",\" ws FOLD_STR )* ws )? \"]\""
+    );
+    let _ = writeln!(out, "ws: /[ \\t\\r\\n]*/");
+    let _ = writeln!(out, "inline_ws: /[ \\t\\r]*/");
+    let _ = writeln!(out, "req_inline_ws: /[ \\t\\r]+/");
+    let _ = writeln!(out, "SEP_RUN: /[;\\n][ \\t\\r\\n;]*/");
+    let _ = writeln!(out, "HUD_BANNER: /\\[kv=[^\\x00\\r\\n\\]]+\\]/");
+    let _ = writeln!(out, "KW_TITLE: /(?:title|heading)[ \\t]*=/");
+    let _ = writeln!(out, "KW_BODY: /(?:body|markdown_body|summary)[ \\t]*=/");
+    let _ = writeln!(out, "KW_PATH: /(?:path|file)[ \\t]*=/");
+    let _ = writeln!(out, "KW_LO: /(?:lo|start)[ \\t]*=/");
+    let _ = writeln!(out, "KW_HI: /(?:hi|end)[ \\t]*=/");
+    let _ = writeln!(out, "KW_TURN: /(?:turn|turn_id)[ \\t]*=/");
+    let _ = writeln!(out, "KW_SLUG: /(?:slug|section)[ \\t]*=/");
+    let _ = writeln!(out, "KW_SUMMARY: /(?:summary|body)[ \\t]*=/");
+    let _ = writeln!(out, "KW_KEEP: /(?:keep|slugs|keep_slugs)[ \\t]*=/");
+    let _ = writeln!(out, "KW_COUNT: /(?:k|count|turns|keep_last)[ \\t]*=/");
+    let _ = writeln!(out, "INT_POS: /[1-9][0-9]*/");
+    let _ = writeln!(out, "INT_NONNEG: /(?:0|[1-9][0-9]*)/");
+    let _ = writeln!(out, "INT_SIGNED: /-?(?:0|[1-9][0-9]*)/");
+    let _ = writeln!(out, "TURN_ID_IDENT: /t(?:0|[1-9][0-9]*)/");
+    let _ = writeln!(out, "TURN_ID_STR: /\"t(?:0|[1-9][0-9]*)\"/");
+    let _ = writeln!(out, "REL_PATH_STR: {rel_path_rx}");
+    let _ = writeln!(
+        out,
+        "FOLD_STR_NONEMPTY: /\"[ \\t]*(?:[^\\x00-\\x20\"\\\\]|\\\\(?:[\"\\\\\\/bf]|u(?:000[1-8bcefBCEF]|001[0-9a-fA-F]|002[1-9a-fA-F]|00[3-9a-fA-F][0-9a-fA-F]|0[1-9a-fA-F][0-9a-fA-F][0-9a-fA-F]|[1-9a-ce-fA-CE-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]|[dD][0-7][0-9a-fA-F][0-9a-fA-F]|[dD][89abAB][0-9a-fA-F][0-9a-fA-F]\\\\u[dD][c-fC-F][0-9a-fA-F][0-9a-fA-F])))(?:{JCHAR_CORE})*\"/"
+    );
+    let _ = writeln!(out, "FOLD_STR: /\"(?:{JCHAR_CORE})*\"/");
+
+    FoldFluentLark { lark_source: out }
+}
+
 /// Lower `def` via `collapse_frames` into a Held-Karp $2^N$ subset-DFA [`UnorderedJsonObjectLark`].
 pub fn compile_tool_unordered_lark(
     def: &ToolSchemaDef,

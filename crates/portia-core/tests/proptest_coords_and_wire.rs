@@ -654,7 +654,7 @@ proptest! {
             pen: PenOwner::HarnessPen,
             producer_bank: None,
             consumer_bank: CartridgeBank::Base,
-            text: "<|model_end_sampling|>".to_string(),
+            text: "<|content_model_end_sampling|>".to_string(),
             token_ids: vec![TOK_MODEL_END_SAMPLING],
         });
 
@@ -717,9 +717,67 @@ proptest! {
             ExoIsaTurnAction {
                 channel: selected_channel,
                 plan_section_md: use_gear_shift.then(|| "execute targeted check".to_string()),
-                raw_payload: payload_text,
+                raw_payload: payload_text.clone(),
             }
         );
+
+        // Verify `build_option_c_spans` across HarnessPen `[200_010, 200_006]` detach & HUD prefill!
+        let hud_pair = use_text_channel.then_some(("[kv=512 turns=t0]\n", &[301u32, 302u32][..]));
+        let plan_input = use_gear_shift.then(|| {
+            portia_core::relay::protocol::inkling_exo_isa::OptionCPlanSpanInput {
+                plan_bank: CartridgeBank::ExoPlan(selected_channel),
+                header_text: "\n\n## Plan\n",
+                header_tokens: &[201u32, 202u32],
+                body_text: "execute targeted check",
+                body_tokens: plan_tokens.as_slice(),
+            }
+        });
+        let built_spans = InklingExoIsaProtocol::build_option_c_spans(
+            CartridgeBank::ExoRole(ExoRoleStance::Implementer),
+            CartridgeBank::OrientTrunk,
+            selected_channel,
+            prod_bank,
+            "inspecting repository",
+            &cot_tokens,
+            plan_input,
+            hud_pair,
+            &payload_text,
+            &body_tokens,
+            split_payload,
+        )
+        .expect("build_option_c_spans must satisfy verify_pen_schedule");
+        let built_reply = ExoIsaTurnOutput {
+            channel: selected_channel,
+            orient_thinking_md: "inspecting repository".to_string(),
+            plan_section_md: use_gear_shift.then(|| "execute targeted check".to_string()),
+            raw_payload: payload_text,
+            injected_hud: use_text_channel.then(|| "[kv=512 turns=t0]\n".to_string()),
+            thinking_truncated: false,
+            spans: built_spans,
+            seq_len_after: 48,
+            captured_sites: BTreeMap::new(),
+        };
+        let finalized_built = InklingExoIsaProtocol::finalize_span_output(
+            &BankResolutionPolicy::AllRequestedMounted,
+            &spec,
+            built_reply,
+        )
+        .expect("finalize_span_output on build_option_c_spans");
+        prop_assert!(verify_protocol_pen_schedule::<InklingExoIsaProtocol>(&finalized_built.spans).is_ok());
+        prop_assert!(
+            finalized_built
+                .full_wire_text
+                .ends_with("<|end_message|><|content_model_end_sampling|>"),
+            "full_wire_text must end with exact Inkling-2-Mini 200006 literal: {}",
+            finalized_built.full_wire_text
+        );
+
+        let default_spec = ExoIsaTurnRequestSpec::default();
+        prop_assert!(!default_spec.strip_completed_thinking_from_kv);
+        prop_assert_eq!(default_spec.effort, TmlReasoningEffort::XHigh099);
+        prop_assert_eq!(default_spec.max_orient_thinking_tokens, 16_384);
+        prop_assert_eq!(default_spec.sampling.temperature, 1.0);
+        prop_assert_eq!(default_spec.sampling.min_p, 0.02);
     }
 
     #[test]

@@ -9,14 +9,15 @@ use crate::error::HarnessInternalError;
 use portia_core::exo::ExoChannel;
 
 /// Compute the admissible [`ExoChannel`] opcodes for `state`:
-/// - Freeform coding in `ReadWrite`: `Read, Rg, Bash, Python, Edit, Commit, Escalate, Fork` are
-///   always open from Turn 0 (`0` `workspace_observed` nanny locks),
-/// - Seals `Fold` when `collapsible_turns == 0 || consecutive_folds >= 1`,
-/// - Seals `Rewind` when `sealed_checkpoints_available == 0` (or `ReadOnly`),
+/// - Freeform coding in `ReadWrite`: `Read, Rg, Bash, Python, Edit, Commit, Escalate` (and `Fork`
+///   whenever `!state.posture.is_dirty()`) are open from Turn 0 (`0` `workspace_observed` nanny locks),
+/// - Seals `Fork` when `state.posture.is_dirty()` (`DirtyUnverified | DirtyCheckFailed`) or `ReadOnly`,
+/// - Seals `Fold` when `turns_elapsed == 0 || collapsible_turns == 0 || consecutive_folds >= 1`,
+/// - Seals `Rewind` when `turns_elapsed == 0 || sealed_checkpoints_available == 0` (or `ReadOnly`),
 /// - Seals `MsgSubagent` when `active_children == 0`,
 /// - Seals `MsgParent` when `actor_role != Subagent`,
-/// - Seals `Respond` in `ReadWrite` until `posture == VerifiedDiff && active_children == 0`
-///   (and in `ReadOnly` until `active_children == 0`).
+/// - Seals `Respond` on `DirtyUnverified | DirtyCheckFailed | IntegrationUnverified` (and in
+///   `ReadWrite` until `posture == VerifiedDiff && active_children == 0`).
 #[must_use]
 pub fn legal_channels(state: &ExoEpistemicState) -> LegalExoChannelSet {
     let mut channels = Vec::with_capacity(13);
@@ -24,7 +25,7 @@ pub fn legal_channels(state: &ExoEpistemicState) -> LegalExoChannelSet {
     channels.push(ExoChannel::Rg);
     channels.push(ExoChannel::Escalate);
 
-    if state.collapsible_turns > 0 && state.consecutive_folds == 0 {
+    if state.turns_elapsed >= 1 && state.collapsible_turns > 0 && state.consecutive_folds == 0 {
         channels.push(ExoChannel::Fold);
     }
     if state.active_children > 0 {
@@ -45,8 +46,10 @@ pub fn legal_channels(state: &ExoEpistemicState) -> LegalExoChannelSet {
             channels.push(ExoChannel::Python);
             channels.push(ExoChannel::Edit);
             channels.push(ExoChannel::Commit);
-            channels.push(ExoChannel::Fork);
-            if state.sealed_checkpoints_available > 0 {
+            if !state.posture.is_dirty() {
+                channels.push(ExoChannel::Fork);
+            }
+            if state.turns_elapsed >= 1 && state.sealed_checkpoints_available > 0 {
                 channels.push(ExoChannel::Rewind);
             }
             if state.posture == WorktreePosture::VerifiedDiff && state.active_children == 0 {
@@ -164,8 +167,8 @@ pub fn advance(
             if !legal.contains(ExoChannel::Fold) {
                 return Err(HarnessInternalError::InvalidStateTransition {
                     detail: format!(
-                        "FoldCompleted rejected when collapsible_turns={} consecutive_folds={}",
-                        state.collapsible_turns, state.consecutive_folds
+                        "FoldCompleted rejected when turns_elapsed={} collapsible_turns={} consecutive_folds={}",
+                        state.turns_elapsed, state.collapsible_turns, state.consecutive_folds
                     ),
                 });
             }
@@ -215,8 +218,8 @@ pub fn advance(
             if !legal.contains(ExoChannel::Rewind) {
                 return Err(HarnessInternalError::InvalidStateTransition {
                     detail: format!(
-                        "RewindRestored rejected when access_mode={:?} sealed_checkpoints_available={}",
-                        state.access_mode, state.sealed_checkpoints_available
+                        "RewindRestored rejected when access_mode={:?} turns_elapsed={} sealed_checkpoints_available={}",
+                        state.access_mode, state.turns_elapsed, state.sealed_checkpoints_available
                     ),
                 });
             }
@@ -246,8 +249,8 @@ pub fn advance(
             if !legal.contains(ExoChannel::Fork) || *spawned_children == 0 {
                 return Err(HarnessInternalError::InvalidStateTransition {
                     detail: format!(
-                        "ForkSpawned({spawned_children}) rejected in access_mode={:?}",
-                        state.access_mode
+                        "ForkSpawned({spawned_children}) rejected in access_mode={:?} posture={:?}",
+                        state.access_mode, state.posture
                     ),
                 });
             }

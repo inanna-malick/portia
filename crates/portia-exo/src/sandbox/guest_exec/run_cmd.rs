@@ -3,10 +3,10 @@
 
 use super::{
     build_augmented_path, lock_unpoisoned, os_error_reply, resolve_existing_in_workspace,
-    resolve_tool_binary,
+    resolve_tool_binary, split_display_lines,
 };
 use crate::error::ModelVisibleToolError;
-use crate::sandbox::guest_protocol::{ExecOutput, GuestOpReply};
+use crate::sandbox::guest_protocol::{ExecOutput, GuestBashRequest, GuestOpReply};
 use crate::types::WorkspaceRelPath;
 use nix::sys::signal::{killpg, Signal};
 use nix::unistd::Pid;
@@ -56,6 +56,28 @@ pub(super) struct ActiveRunRegistry {
 }
 
 impl ActiveRunRegistry {
+    pub(super) fn register_pgid(&mut self, req_seq: u64, pgid: i32) -> bool {
+        if self.cancelled_seqs.contains(&req_seq) {
+            let _ = killpg(Pid::from_raw(pgid), Signal::SIGKILL);
+            return false;
+        }
+        let notify = Arc::new((
+            Mutex::new(ChildWaitState {
+                exited: false,
+                exit_code: None,
+                cancelled: false,
+            }),
+            Condvar::new(),
+        ));
+        self.by_seq.insert(req_seq, ActiveProcessEntry { pgid, notify });
+        true
+    }
+
+    pub(super) fn unregister_seq(&mut self, req_seq: u64) -> bool {
+        self.by_seq.remove(&req_seq);
+        self.cancelled_seqs.remove(&req_seq)
+    }
+
     pub(super) fn cancel_seq(&mut self, target_seq: u64) {
         self.cancelled_seqs.insert(target_seq);
         if let Some(entry) = self.by_seq.get(&target_seq) {
@@ -483,6 +505,103 @@ pub(super) fn exec_run_command_op(
         stderr_spilled_path,
         duration_ms,
     })
+}
+
+const MAX_BASH_INLINE_BYTES: usize = 2 * 1024 * 1024;
+
+pub(super) fn exec_bash_command_op(
+    ws_canon: &Path,
+    bins_dir: Option<&Path>,
+    seq: Option<u64>,
+    registry: Option<&Arc<Mutex<ActiveRunRegistry>>>,
+    req: GuestBashRequest,
+) -> GuestOpReply {
+    let max_inline_lines = req.max_inline_lines.max(1);
+    let edge_lines = req.preview_edge_lines.max(1);
+    let turn_index = req.turn_index;
+
+    let raw_reply = exec_run_command_op(
+        ws_canon,
+        bins_dir,
+        seq,
+        registry,
+        "sh".to_string(),
+        vec!["-c".to_string(), req.cmd],
+        req.cwd,
+        req.env,
+        req.timeout_ms,
+        0,
+    );
+
+    let GuestOpReply::CommandDone(mut out) = raw_reply else {
+        return raw_reply;
+    };
+
+    let stdout_lines = split_display_lines(out.stdout.as_bytes());
+    let stderr_lines = split_display_lines(out.stderr.as_bytes());
+    let total_lines = stdout_lines.len().saturating_add(stderr_lines.len());
+    let total_bytes = out.stdout.len().saturating_add(out.stderr.len());
+
+    if total_lines <= max_inline_lines && total_bytes <= MAX_BASH_INLINE_BYTES {
+        return GuestOpReply::CommandDone(out);
+    }
+
+    let spill_path_str = format!("/tmp/exo_cmd_t{turn_index}.log");
+    let spill_path = PathBuf::from(&spill_path_str);
+    let mut combined_full = String::with_capacity(total_bytes + 16);
+    combined_full.push_str(&out.stdout);
+    if !out.stderr.is_empty() {
+        if !combined_full.is_empty() && !combined_full.ends_with('\n') {
+            combined_full.push('\n');
+        }
+        combined_full.push_str(&out.stderr);
+    }
+
+    let tmp_dir = Path::new("/tmp");
+    let wrote_spill = match tempfile::NamedTempFile::new_in(tmp_dir) {
+        Ok(mut tmp) => tmp
+            .write_all(combined_full.as_bytes())
+            .and_then(|()| tmp.flush())
+            .is_ok()
+            && tmp.persist(&spill_path).is_ok(),
+        Err(_) => std::fs::write(&spill_path, combined_full.as_bytes()).is_ok(),
+    };
+
+    let mut all_lines = stdout_lines;
+    all_lines.extend(stderr_lines);
+    let line_total = all_lines.len();
+
+    let preview = if line_total > edge_lines.saturating_mul(2) {
+        let header = all_lines[..edge_lines].join("\n");
+        let tail = all_lines[line_total - edge_lines..].join("\n");
+        let omitted = line_total - edge_lines * 2;
+        if wrote_spill {
+            format!(
+                "{header}\n...[spilled {line_total} lines ({omitted} omitted) to {spill_path_str}]...\n{tail}\n"
+            )
+        } else {
+            format!("{header}\n...[truncated {line_total} lines ({omitted} omitted)]...\n{tail}\n")
+        }
+    } else {
+        let half_bytes = 16 * 1024;
+        let raw_bytes = combined_full.as_bytes();
+        let head_b = trim_incomplete_utf8_suffix(&raw_bytes[..half_bytes.min(raw_bytes.len())]);
+        let tail_start = raw_bytes.len().saturating_sub(half_bytes);
+        let tail_b = trim_incomplete_utf8_prefix(&raw_bytes[tail_start..]);
+        let head_s = String::from_utf8_lossy(head_b);
+        let tail_s = String::from_utf8_lossy(tail_b);
+        if wrote_spill {
+            format!("{head_s}\n...[spilled {total_bytes} bytes to {spill_path_str}]...\n{tail_s}")
+        } else {
+            format!("{head_s}\n...[truncated {total_bytes} bytes]...\n{tail_s}")
+        }
+    };
+
+    out.stdout = preview;
+    out.stderr = String::new();
+    out.stdout_spilled_path = wrote_spill.then_some(spill_path_str);
+    out.stderr_spilled_path = None;
+    GuestOpReply::CommandDone(out)
 }
 
 fn collect_dir_modes_recursive(

@@ -116,6 +116,18 @@ impl GrammarVerifier {
         &self.grammar
     }
 
+    pub(crate) fn clone_canonical_matcher(&self) -> Matcher {
+        self.canonical.deep_clone()
+    }
+
+    pub(crate) fn check_matcher_healthy(matcher: &Matcher) -> Result<()> {
+        healthy(matcher)
+    }
+
+    pub(crate) fn greedy_tokens_checked(&self, text: &str) -> Result<Vec<u32>> {
+        self.greedy_tokens(text)
+    }
+
     fn trace(
         &self,
         tokens: &[u32],

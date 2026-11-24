@@ -1,22 +1,39 @@
-//! Bounded AST types for the pure-Rust `fold` retention eDSL (`0` Python subprocess, `0` `eval`).
+//! Bounded AST types for the pure-Rust `fold` retention eDSL (`0` Python subprocess, `0` `eval`,
+//! `0` VCS coupling per `Spec 01 §3`).
 
-use crate::types::WorkspaceRelPath;
+use super::markdown_ast::ThinkingLensOp;
 use crate::types::TurnId;
+use crate::types::WorkspaceRelPath;
 use serde::{Deserialize, Serialize};
 
 /// Hard upper bound on AST nodes in any `fold` retention program.
 pub const MAX_FOLD_AST_NODES: usize = 256;
 
-/// Turn selector inside imperative `del` / slice statements.
+/// Turn or CoT-thinking selector inside imperative `del` statements.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TurnSelector {
     Single(TurnId),
-    RangeInclusive { from: TurnId, to: TurnId },
-    AllBeforeLast { keep_last: usize },
+    RangeInclusive {
+        from: TurnId,
+        to: TurnId,
+    },
+    AllBeforeLast {
+        keep_last: usize,
+    },
+    ThinkingSection {
+        turn: TurnId,
+        slug: String,
+    },
+    ThinkingSlice {
+        turn: TurnId,
+        lo: Option<isize>,
+        hi: Option<isize>,
+    },
 }
 
-/// Fluent retention-builder method chain (`ctx.keep_goal().h2(...).pin_file(...).keep_last_turns(...).build()`).
+/// Fluent retention-builder method chain
+/// (`ctx.keep_goal().h2(...).pin_file(...).trim_thinking(...).keep_last_turns(...).build()`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum FoldExpr {
@@ -29,6 +46,15 @@ pub enum FoldExpr {
         path: WorkspaceRelPath,
         lo: usize,
         hi: usize,
+    },
+    TrimThinking {
+        turn: TurnId,
+        slug: String,
+        summary_markdown: String,
+    },
+    DropThinkingSectionsExcept {
+        turn: TurnId,
+        keep_slugs: Vec<String>,
     },
     KeepLastTurns {
         count: usize,
@@ -62,5 +88,9 @@ pub struct RetainedContextSpec {
     pub keep_goal: bool,
     pub sections: Vec<(String, String)>,
     pub pinned_files: Vec<(WorkspaceRelPath, usize, usize)>,
+    #[serde(default)]
+    pub thinking_lenses: Vec<(TurnId, ThinkingLensOp)>,
     pub keep_last_turns: usize,
+    #[serde(default)]
+    pub preserve_all_turns: bool,
 }

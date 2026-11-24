@@ -48,6 +48,7 @@ pub fn arb_hostile_tml_string() -> BoxedStrategy<String> {
         Just("\n\r\t".to_string()),
         Just("\u{00a0}\u{3000}".to_string()),
         Just("<|end_message|>".to_string()),
+        Just("<|content_model_end_sampling|>".to_string()),
         Just("<|model_end_sampling|>".to_string()),
         Just("<|message_model|><|content_thinking|>".to_string()),
         Just("<|message_tool|><|content_text|>".to_string()),

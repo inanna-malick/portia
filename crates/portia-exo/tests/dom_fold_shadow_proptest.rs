@@ -13,6 +13,10 @@ use portia_core::exo::{
 use portia_core::hylo::RoseTree;
 use portia_core::proptest_support::arb_hostile_tml_string;
 use portia_core::{CartridgeBank, PenOwner, PrefillSegmentKind};
+use portia_exo::dom::{
+    parse_py_bracket_selector, resolve_py_index, resolve_py_slice, MarkdownSectionFrame,
+    PyBracketSelector,
+};
 use portia_exo::{
     compute_collar4_splice_plan, compute_snapshot_replay_plan, evaluate_fold_program,
     flatten_token_tape, parse_fold_program, BracketKey, ContextNode, ContextTree, EditRequest,
@@ -21,6 +25,7 @@ use portia_exo::{
     WorkspaceRelPath, MAX_FOLD_AST_NODES,
 };
 use proptest::prelude::*;
+use recursion::CollapsibleExt;
 
 fn synthetic_encode_plain(text: &str) -> Result<PlainBpeTokens, ModelVisibleToolError> {
     let ids: Vec<u32> = text.bytes().map(|b| u32::from(b) + 1).collect();
@@ -203,9 +208,23 @@ fn initial_context_tree() -> ContextTree {
 fn make_turn_node(turn_id: TurnId, call: ExoToolCall, obs_body: &str, mutated: bool) -> TurnRecordNode {
     let channel = call.channel();
     let tool_name_bpe = synthetic_encode_plain(channel.as_str()).unwrap();
+    let cot_md = format!(
+        "Orienting on {turn_id}.\n\n## [explore] Codebase Scan\nFirst note on {turn_id}.\n\nSecond note.\n\n## [plan] Action Plan\nExecute {}.",
+        channel.as_str()
+    );
+    let cot_bpe = synthetic_encode_plain(&cot_md).unwrap();
     let action_json = "{}".to_string();
     let action_json_bpe = synthetic_encode_plain(&action_json).unwrap();
-    let action_tokens = FramedWireTokens::frame_exo_channel_invoke(true, channel, &action_json_bpe)
+    let action_wire_text = format!(
+        "<|message_model|><|content_thinking|>{cot_md}<|end_message|><|message_model|>{}{action_json}<|end_message|><|content_model_end_sampling|>",
+        channel.token_str()
+    );
+    let action_tokens = FramedWireTokens::frame_model_thinking(&PlainBpeTokens::empty(), &cot_bpe)
+        .concat_framed(&FramedWireTokens::frame_exo_channel_invoke(
+            true,
+            channel,
+            &action_json_bpe,
+        ))
         .seal_end_sampling();
 
     let obs_bpe = synthetic_encode_plain(obs_body).unwrap();
@@ -217,7 +236,7 @@ fn make_turn_node(turn_id: TurnId, call: ExoToolCall, obs_body: &str, mutated: b
         post_turn_snapshot: Some(SnapshotId::new(format!("post_{turn_id}"))),
         thinking_stripped: false,
         call,
-        action_wire_text: action_json,
+        action_wire_text,
         action_tokens,
         action_bank: CartridgeBank::ExoPayload(channel),
         action_pen: PenOwner::PayloadPen,
@@ -296,6 +315,112 @@ fn markdown_doc_and_fold_parser_invariants_hold() {
     assert!(compacted.preamble_markdown.is_empty());
     assert_eq!(compacted.sections.len(), 1);
     assert!(compacted.render().contains("Next: edit"));
+
+    // Untouched lossless round-trip + nested `# / ## / ###` `MarkdownSectionFrame` + Python indexing + `BOOT_TRIM`:
+    let nested_raw = "# Goal Root\nRoot para 1.\n\nRoot para 2.\n\n## [explore] Dead Ends\nTried X.\n\nTried Y.\n\n### Detail Leaf\nDeep leaf.\n\n## [plan] Final Plan\nKeep this.";
+    let nested_doc = MarkdownDoc::parse(nested_raw);
+    assert_eq!(nested_doc.render(), nested_raw);
+    assert_eq!(nested_doc.sections.len(), 1);
+    let node_count: usize = (&nested_doc.sections[0])
+        .collapse_frames(|frame: MarkdownSectionFrame<usize>| 1 + frame.subsections.iter().sum::<usize>());
+    assert_eq!(node_count, 4);
+
+    assert_eq!(
+        parse_py_bracket_selector("[-2:]"),
+        Some(PyBracketSelector::Slice {
+            lo: Some(-2),
+            hi: None
+        })
+    );
+    assert_eq!(resolve_py_index(4, -1), Some(3));
+    assert_eq!(resolve_py_slice(4, Some(-2), None), (2, 4));
+    assert_eq!(
+        doc.get_section(-1).map(|s| s.slug.as_str()),
+        Some("plan")
+    );
+    assert_eq!(doc.slice_sections(Some(-1), None).sections.len(), 1);
+    assert_eq!(
+        nested_doc.get_paragraph(Some("goal_root"), -1),
+        Some("Root para 2.")
+    );
+    let (sliced_paras, matched_slice) =
+        nested_doc.slice_paragraphs(Some("goal_root"), Some(0), Some(1));
+    assert!(matched_slice);
+    assert_eq!(sliced_paras.sections[0].paragraphs, vec!["Root para 1."]);
+
+    let boot_trimmed = nested_doc.trim_for_child_boot(&["plan", "explore"], &[("explore", "Pruned X/Y.")]);
+    let boot_rendered = boot_trimmed.render();
+    assert!(boot_rendered.contains("Pruned X/Y."));
+    assert!(boot_rendered.contains("Keep this."));
+    assert!(!boot_rendered.contains("Deep leaf."));
+
+    // Verify `trim_thinking`, `drop_sections_except`, `del ctx.t0.thinking[...]`, AND exact
+    // `Collar4SplicePlan` `TipOfPhaseExact` vs `InteriorCollaredSplice` regimes!
+    let mut demo_tree = initial_context_tree();
+    for idx in 0..3u32 {
+        let tid = TurnId(idx);
+        let call = ExoToolCall::Read(ReadRequest {
+            spans: NonEmptyVec::singleton(LineSpanSpec {
+                path: WorkspaceRelPath::new("src/lib.rs").unwrap(),
+                lo: Some(1),
+                hi: Some(10),
+            }),
+        });
+        demo_tree.children.push(RoseTree {
+            label: ContextNode::TurnRecord(Box::new(make_turn_node(tid, call, "lines", false))),
+            children: Vec::new(),
+        });
+    }
+    let tip_prog = parse_fold_program(
+        "ctx.keep_goal().h2(\"Summary\", \"condensed\").pin_file(\"src/lib.rs\", 1, 5).keep_last_turns(0).build()",
+    )
+    .unwrap();
+    let tip_tree = evaluate_fold_program(
+        &demo_tree,
+        &tip_prog,
+        synthetic_pin_resolver,
+        synthetic_encode_plain,
+    )
+    .unwrap();
+    let tip_splice = compute_collar4_splice_plan(&demo_tree, &tip_tree);
+    assert_eq!(tip_splice.wire_spec.regime, ExoSpliceRegime::TipOfPhaseExact);
+    assert_eq!(tip_splice.wire_spec.collar_tokens, 0);
+    assert_eq!(
+        tip_splice.wire_spec.new_suffix_start_token,
+        tip_splice.new_total_tokens
+    );
+
+    let collar_prog = parse_fold_program(
+        "ctx.keep_goal().h2(\"Summary\", \"condensed\").trim_thinking(t2, \"explore\", \"trimmed\").keep_last_turns(2).build(); del ctx.t1.thinking[\"plan\"]",
+    )
+    .unwrap();
+    let collar_tree = evaluate_fold_program(
+        &demo_tree,
+        &collar_prog,
+        synthetic_pin_resolver,
+        synthetic_encode_plain,
+    )
+    .unwrap();
+    assert_tree_wire_integrity(&collar_tree);
+
+    let pure_keep1_prog = parse_fold_program(
+        "ctx.keep_goal().h2(\"Summary\", \"condensed\").keep_last_turns(1).build()",
+    )
+    .unwrap();
+    let pure_keep1_tree = evaluate_fold_program(
+        &demo_tree,
+        &pure_keep1_prog,
+        synthetic_pin_resolver,
+        synthetic_encode_plain,
+    )
+    .unwrap();
+    let keep1_splice = compute_collar4_splice_plan(&demo_tree, &pure_keep1_tree);
+    assert_eq!(
+        keep1_splice.wire_spec.regime,
+        ExoSpliceRegime::InteriorCollaredSplice
+    );
+    assert_eq!(keep1_splice.wire_spec.collar_tokens, INKLING_COLLAR_TOKENS);
+    assert!(keep1_splice.wire_spec.new_suffix_start_token < keep1_splice.new_total_tokens);
 
     for bad_script in [
         "",
@@ -394,6 +519,15 @@ proptest! {
                     });
                 }
                 fold_op => {
+                    let retention_keep_last: Option<usize> = match &fold_op {
+                        DomOp::FoldRetentionChain { keep_last, .. } => Some(*keep_last),
+                        DomOp::AppendRead { .. }
+                        | DomOp::AppendEdit { .. }
+                        | DomOp::FoldDelSingle { .. }
+                        | DomOp::FoldDelRange { .. }
+                        | DomOp::FoldDelBeforeLast { .. }
+                        | DomOp::FoldSliceLive { .. } => None,
+                    };
                     let script_opt: Option<String> = match fold_op {
                         DomOp::FoldRetentionChain {
                             include_keep_goal,
@@ -543,6 +677,39 @@ proptest! {
                             splice_reconstructed.extend_from_slice(&span.token_ids);
                         }
                         prop_assert_eq!(&splice_reconstructed, &after_tokens);
+                        prop_assert_eq!(
+                            splice_plan.tokens_saved,
+                            before_tokens.len().saturating_sub(after_tokens.len())
+                        );
+                        if let Some(keep_k) = retention_keep_last {
+                            let retained_live = shadow.iter().filter(|t| t.is_live).count();
+                            let is_noop_fold = before_tokens == after_tokens;
+                            if keep_k == 0 || retained_live == 0 || is_noop_fold {
+                                prop_assert_eq!(
+                                    splice_plan.wire_spec.regime,
+                                    ExoSpliceRegime::TipOfPhaseExact
+                                );
+                                prop_assert_eq!(splice_plan.wire_spec.collar_tokens, 0);
+                                prop_assert_eq!(
+                                    splice_plan.wire_spec.new_suffix_start_token,
+                                    splice_plan.new_total_tokens
+                                );
+                            } else {
+                                prop_assert_eq!(
+                                    splice_plan.wire_spec.regime,
+                                    ExoSpliceRegime::InteriorCollaredSplice
+                                );
+                                prop_assert_eq!(
+                                    splice_plan.wire_spec.collar_tokens,
+                                    INKLING_COLLAR_TOKENS
+                                        .min(splice_plan.wire_spec.prefix_unchanged_tokens)
+                                );
+                                prop_assert!(
+                                    splice_plan.wire_spec.new_suffix_start_token
+                                        < splice_plan.new_total_tokens
+                                );
+                            }
+                        }
                         if splice_plan.wire_spec.regime == ExoSpliceRegime::InteriorCollaredSplice {
                             prop_assert!(splice_plan.wire_spec.collar_tokens <= INKLING_COLLAR_TOKENS);
                         } else {
@@ -575,5 +742,23 @@ proptest! {
 
             assert_tree_wire_integrity(&tree);
         }
+    }
+
+    #[test]
+    fn prop_markdown_doc_lossless_roundtrip_on_untouched_thinking_markdown(
+        raw in proptest::collection::vec(
+            prop_oneof![
+                Just("# Root Analysis".to_string()),
+                Just("## [explore] Dead Ends".to_string()),
+                Just("### Nested Detail".to_string()),
+                Just("```rust\n## inside_fence\nNext: bash\n```".to_string()),
+                Just("Next: edit".to_string()),
+                arb_safe_fold_text(),
+            ],
+            0..=6
+        ).prop_map(|blocks| blocks.join("\n\n"))
+    ) {
+        let parsed = MarkdownDoc::parse(&raw);
+        prop_assert_eq!(parsed.render(), raw);
     }
 }

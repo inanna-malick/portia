@@ -12,7 +12,7 @@ use crate::exo::{
 };
 use crate::machine::{GenerateSpanReply, TurnCoalgebraStep, TurnSpanCont};
 use crate::relay::{BankResolutionPolicy, CompletedRelayTurn, PenSpanRecord, RelayPhase};
-use crate::{CartridgeBank, CoreProtocolError, PenOwner, RouteTag};
+use crate::{CartridgeBank, CoreProtocolError, ExoRoleStance, PenOwner, RouteTag};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -60,6 +60,26 @@ pub struct ExoIsaTurnRequestSpec {
     pub capture_sites: Vec<LoopSiteCoord>,
     #[serde(default)]
     pub capture_residual: bool,
+}
+
+impl Default for ExoIsaTurnRequestSpec {
+    fn default() -> Self {
+        Self {
+            role_stance_bank: CartridgeBank::ExoRole(ExoRoleStance::Implementer),
+            orient_bank: default_orient_bank(),
+            effort: TmlReasoningEffort::XHigh099,
+            max_orient_thinking_tokens: default_max_orient_thinking_tokens(),
+            strip_completed_thinking_from_kv: false,
+            branches: Vec::new(),
+            visit41_deflator: None,
+            sampling: ExoSamplingParams::default(),
+            kv_slot: None,
+            save_pre_turn_snapshot: None,
+            save_post_turn_snapshot: None,
+            capture_sites: Vec::new(),
+            capture_residual: false,
+        }
+    }
 }
 
 /// Worker reply payload returned on completion of an `InklingExoIsaProtocol` Option C turn.
@@ -188,7 +208,160 @@ fn bank_matches_resolution(
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct InklingExoIsaProtocol;
 
+/// Intra-CoT `## {Op} Plan` span input for [`InklingExoIsaProtocol::build_option_c_spans`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OptionCPlanSpanInput<'a> {
+    pub plan_bank: CartridgeBank,
+    pub header_text: &'a str,
+    pub header_tokens: &'a [u32],
+    pub body_text: &'a str,
+    pub body_tokens: &'a [u32],
+}
+
 impl InklingExoIsaProtocol {
+    /// Construct canonical Option C `4`-beat `PenSpanRecord`s across both paths:
+    /// - **Workhorse fast-path (`plan_section == None`):**
+    ///   `<|message_model|><|content_thinking|>{orient_thinking_md}<|end_message|>` (`role_bank`)
+    ///   `-> <|message_model|><|content_invoke_tool_{op}|>` (`orient_bank`, `RouterPen`)
+    ///   `-> {injected_hud?}{raw_payload}` (`payload_bank`, `PayloadPen`)
+    ///   `+ <|end_message|><|content_model_end_sampling|>` (`HarnessPen` -> `Base`).
+    /// - **Intra-CoT Gear-Shift path (`plan_section == Some(...)`):**
+    ///   Single `<|content_thinking|>` envelope split across `ThinkingBody` (`role_bank`) and
+    ///   `PostModePrefill` + `PlanBody` (`plan_bank`) before closing `<|end_message|>`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_option_c_spans(
+        role_bank: CartridgeBank,
+        orient_bank: CartridgeBank,
+        channel: ExoChannel,
+        payload_bank: CartridgeBank,
+        orient_thinking_md: &str,
+        orient_thinking_tokens: &[u32],
+        plan_section: Option<OptionCPlanSpanInput<'_>>,
+        injected_hud: Option<(&str, &[u32])>,
+        raw_payload: &str,
+        payload_plain_tokens: &[u32],
+        harness_detach_end_message: bool,
+    ) -> Result<Vec<PenSpanRecord>, CoreProtocolError> {
+        let mut spans = Vec::with_capacity(9);
+        spans.push(PenSpanRecord {
+            step_index: spans.len(),
+            phase: RelayPhase::TurnOpenPrefill,
+            pen: PenOwner::HarnessPen,
+            producer_bank: None,
+            consumer_bank: role_bank,
+            text: "<|message_model|><|content_thinking|>".to_string(),
+            token_ids: vec![TOK_MESSAGE_MODEL, TOK_CONTENT_THINKING],
+        });
+        if !orient_thinking_tokens.is_empty() {
+            spans.push(PenSpanRecord {
+                step_index: spans.len(),
+                phase: RelayPhase::ThinkingBody,
+                pen: PenOwner::PayloadPen,
+                producer_bank: Some(role_bank),
+                consumer_bank: role_bank,
+                text: orient_thinking_md.to_string(),
+                token_ids: orient_thinking_tokens.to_vec(),
+            });
+        }
+        if let Some(plan) = plan_section {
+            spans.push(PenSpanRecord {
+                step_index: spans.len(),
+                phase: RelayPhase::PostModePrefill,
+                pen: PenOwner::HarnessPen,
+                producer_bank: None,
+                consumer_bank: plan.plan_bank,
+                text: plan.header_text.to_string(),
+                token_ids: plan.header_tokens.to_vec(),
+            });
+            if !plan.body_tokens.is_empty() {
+                spans.push(PenSpanRecord {
+                    step_index: spans.len(),
+                    phase: RelayPhase::PlanBody,
+                    pen: PenOwner::PayloadPen,
+                    producer_bank: Some(plan.plan_bank),
+                    consumer_bank: plan.plan_bank,
+                    text: plan.body_text.to_string(),
+                    token_ids: plan.body_tokens.to_vec(),
+                });
+            }
+        }
+        spans.push(PenSpanRecord {
+            step_index: spans.len(),
+            phase: RelayPhase::PostThinkingPrefill,
+            pen: PenOwner::HarnessPen,
+            producer_bank: None,
+            consumer_bank: orient_bank,
+            text: "<|end_message|><|message_model|>".to_string(),
+            token_ids: vec![TOK_END_MESSAGE, TOK_MESSAGE_MODEL],
+        });
+        spans.push(PenSpanRecord {
+            step_index: spans.len(),
+            phase: RelayPhase::ModeLabel,
+            pen: PenOwner::RouterPen,
+            producer_bank: Some(orient_bank),
+            consumer_bank: orient_bank,
+            text: channel.token_str().to_string(),
+            token_ids: vec![channel.token_id()],
+        });
+        if let Some((hud_text, hud_tokens)) = injected_hud {
+            if !hud_tokens.is_empty() {
+                spans.push(PenSpanRecord {
+                    step_index: spans.len(),
+                    phase: RelayPhase::PostPlanPrefill,
+                    pen: PenOwner::HarnessPen,
+                    producer_bank: None,
+                    consumer_bank: payload_bank,
+                    text: hud_text.to_string(),
+                    token_ids: hud_tokens.to_vec(),
+                });
+            }
+        }
+        if harness_detach_end_message {
+            spans.push(PenSpanRecord {
+                step_index: spans.len(),
+                phase: RelayPhase::PayloadBody,
+                pen: PenOwner::PayloadPen,
+                producer_bank: Some(payload_bank),
+                consumer_bank: payload_bank,
+                text: raw_payload.to_string(),
+                token_ids: payload_plain_tokens.to_vec(),
+            });
+            spans.push(PenSpanRecord {
+                step_index: spans.len(),
+                phase: RelayPhase::TurnComplete,
+                pen: PenOwner::HarnessPen,
+                producer_bank: None,
+                consumer_bank: CartridgeBank::Base,
+                text: "<|end_message|><|content_model_end_sampling|>".to_string(),
+                token_ids: vec![TOK_END_MESSAGE, TOK_MODEL_END_SAMPLING],
+            });
+        } else {
+            let mut combined_ids = Vec::with_capacity(payload_plain_tokens.len() + 1);
+            combined_ids.extend_from_slice(payload_plain_tokens);
+            combined_ids.push(TOK_END_MESSAGE);
+            spans.push(PenSpanRecord {
+                step_index: spans.len(),
+                phase: RelayPhase::PayloadBody,
+                pen: PenOwner::PayloadPen,
+                producer_bank: Some(payload_bank),
+                consumer_bank: CartridgeBank::Base,
+                text: format!("{raw_payload}<|end_message|>"),
+                token_ids: combined_ids,
+            });
+            spans.push(PenSpanRecord {
+                step_index: spans.len(),
+                phase: RelayPhase::TurnComplete,
+                pen: PenOwner::HarnessPen,
+                producer_bank: None,
+                consumer_bank: CartridgeBank::Base,
+                text: "<|content_model_end_sampling|>".to_string(),
+                token_ids: vec![TOK_MODEL_END_SAMPLING],
+            });
+        }
+        Self::verify_pen_schedule(&spans)?;
+        Ok(spans)
+    }
+
     /// Strip completed `<|content_thinking|>...<|end_message|>` spans when explicitly requested
     /// (`strip_completed_thinking_from_kv == true`), collapsing `TurnOpenPrefill` to `[200_001]`.
     #[must_use]
@@ -277,12 +450,24 @@ impl InklingExoIsaProtocol {
         for (idx, span) in output.spans.iter().enumerate() {
             match span.phase {
                 RelayPhase::ThinkingBody => {
-                    orient_cot_tokens += span.token_ids.len();
-                    if !bank_matches_resolution(
-                        span.consumer_bank,
-                        spec.role_stance_bank,
-                        bank_resolution,
-                    ) {
+                    let plain_n = match span.token_ids.last().copied() {
+                        Some(TOK_END_MESSAGE) => span.token_ids.len() - 1,
+                        _ => span.token_ids.len(),
+                    };
+                    orient_cot_tokens += plain_n;
+                    let expected_valid = if span.token_ids.last().copied() == Some(TOK_END_MESSAGE)
+                    {
+                        span.producer_bank.is_some_and(|prod| {
+                            bank_matches_resolution(prod, spec.role_stance_bank, bank_resolution)
+                        })
+                    } else {
+                        bank_matches_resolution(
+                            span.consumer_bank,
+                            spec.role_stance_bank,
+                            bank_resolution,
+                        )
+                    };
+                    if !expected_valid {
                         return Err(span_violation(
                             idx,
                             format!(
@@ -292,12 +477,11 @@ impl InklingExoIsaProtocol {
                         ));
                     }
                 }
-                RelayPhase::PlanBody => {
-                    plan_cot_tokens += span.token_ids.len();
+                RelayPhase::PostModePrefill => {
                     let Some(gear) = &branch.plan_gear_shift else {
                         return Err(span_violation(
                             idx,
-                            "PlanBody span emitted when branch.plan_gear_shift is None",
+                            "PostModePrefill span emitted when branch.plan_gear_shift is None",
                         ));
                     };
                     if !bank_matches_resolution(
@@ -308,8 +492,57 @@ impl InklingExoIsaProtocol {
                         return Err(span_violation(
                             idx,
                             format!(
+                                "PostModePrefill bank {:?} incompatible with gear.plan_bank {:?}",
+                                span.consumer_bank, gear.plan_bank
+                            ),
+                        ));
+                    }
+                }
+                RelayPhase::PlanBody => {
+                    let plain_n = match span.token_ids.last().copied() {
+                        Some(TOK_END_MESSAGE) => span.token_ids.len() - 1,
+                        _ => span.token_ids.len(),
+                    };
+                    plan_cot_tokens += plain_n;
+                    let Some(gear) = &branch.plan_gear_shift else {
+                        return Err(span_violation(
+                            idx,
+                            "PlanBody span emitted when branch.plan_gear_shift is None",
+                        ));
+                    };
+                    let expected_valid = if span.token_ids.last().copied() == Some(TOK_END_MESSAGE)
+                    {
+                        span.producer_bank.is_some_and(|prod| {
+                            bank_matches_resolution(prod, gear.plan_bank, bank_resolution)
+                        })
+                    } else {
+                        bank_matches_resolution(
+                            span.consumer_bank,
+                            gear.plan_bank,
+                            bank_resolution,
+                        )
+                    };
+                    if !expected_valid {
+                        return Err(span_violation(
+                            idx,
+                            format!(
                                 "PlanBody bank {:?} incompatible with gear.plan_bank {:?}",
                                 span.consumer_bank, gear.plan_bank
+                            ),
+                        ));
+                    }
+                }
+                RelayPhase::PostPlanPrefill => {
+                    if !bank_matches_resolution(
+                        span.consumer_bank,
+                        branch.payload_bank,
+                        bank_resolution,
+                    ) {
+                        return Err(span_violation(
+                            idx,
+                            format!(
+                                "PostPlanPrefill bank {:?} incompatible with branch {:?}",
+                                span.consumer_bank, branch.payload_bank
                             ),
                         ));
                     }
@@ -361,11 +594,21 @@ impl InklingExoIsaProtocol {
                     payload_plain_tokens += plain_n;
                 }
                 RelayPhase::TurnOpenPrefill
-                | RelayPhase::PostModePrefill
                 | RelayPhase::PostThinkingPrefill
-                | RelayPhase::PostPlanPrefill
                 | RelayPhase::TurnComplete => {}
             }
+        }
+
+        if branch.plan_gear_shift.is_none()
+            && output
+                .plan_section_md
+                .as_deref()
+                .is_some_and(|s| !s.is_empty())
+        {
+            return Err(CoreProtocolError::BoundaryViolation(format!(
+                "non-empty plan_section_md returned for workhorse fast-path channel {:?} (`plan_gear_shift == None`)",
+                output.channel
+            )));
         }
 
         if spec.max_orient_thinking_tokens > 0
@@ -403,9 +646,16 @@ impl InklingExoIsaProtocol {
             Self::verify_pen_schedule(&output.spans)?;
         }
 
+        let effective_payload = match &output.injected_hud {
+            Some(hud) if !hud.is_empty() && output.raw_payload.starts_with(hud.as_str()) => {
+                &output.raw_payload[hud.len()..]
+            }
+            _ => output.raw_payload.as_str(),
+        };
+
         if output.channel.uses_json_payload() {
-            let _ = decode_strict_json_object(&output.raw_payload)?;
-        } else if output.raw_payload.trim().is_empty() {
+            let _ = decode_strict_json_object(effective_payload)?;
+        } else if effective_payload.trim().is_empty() {
             return Err(CoreProtocolError::BoundaryViolation(format!(
                 "empty text payload on ExoChannel {:?}",
                 output.channel
@@ -620,49 +870,79 @@ impl WireProtocol for InklingExoIsaProtocol {
                     }
                 }
                 RelayPhase::ThinkingBody => {
-                    if !opened_thinking {
+                    if !opened_thinking || closed_thinking {
                         return Err(span_violation(
                             idx,
-                            "ThinkingBody emitted when TurnOpenPrefill did not open <|content_thinking|>",
+                            "ThinkingBody emitted when <|content_thinking|> is not open",
                         ));
                     }
-                    if span.pen != PenOwner::PayloadPen
-                        || span.producer_bank != Some(span.consumer_bank)
-                        || span.token_ids.is_empty()
-                    {
+                    if span.pen != PenOwner::PayloadPen || span.token_ids.is_empty() {
                         return Err(span_violation(
                             idx,
                             format!("invalid ThinkingBody span: {span:?}"),
                         ));
                     }
+                    let Some(prod) = span.producer_bank else {
+                        return Err(span_violation(idx, "ThinkingBody missing producer_bank"));
+                    };
                     if !matches!(
-                        span.consumer_bank,
+                        prod,
                         CartridgeBank::ExoRole(_)
                             | CartridgeBank::OrientTrunk
                             | CartridgeBank::Base
                     ) {
                         return Err(span_violation(
                             idx,
-                            format!("invalid ThinkingBody bank {:?}", span.consumer_bank),
+                            format!("invalid ThinkingBody producer_bank {prod:?}"),
                         ));
                     }
                     if let Some(prev_tb) = thinking_bank_locked {
-                        if span.consumer_bank != prev_tb {
+                        if prod != prev_tb {
                             return Err(span_violation(
                                 idx,
                                 format!(
-                                    "inconsistent ThinkingBody bank: expected {prev_tb:?}, got {:?}",
-                                    span.consumer_bank
+                                    "inconsistent ThinkingBody bank: expected {prev_tb:?}, got {prod:?}"
                                 ),
                             ));
                         }
                     } else {
-                        thinking_bank_locked = Some(span.consumer_bank);
+                        thinking_bank_locked = Some(prod);
                     }
-                    check_all_plain_tokens(&span.token_ids, idx, "ThinkingBody")?;
+                    if span.token_ids.last().copied() == Some(TOK_END_MESSAGE) {
+                        check_all_plain_tokens(
+                            &span.token_ids[..span.token_ids.len() - 1],
+                            idx,
+                            "ThinkingBody",
+                        )?;
+                        if !matches!(
+                            span.consumer_bank,
+                            CartridgeBank::OrientTrunk | CartridgeBank::Base
+                        ) {
+                            return Err(span_violation(
+                                idx,
+                                format!(
+                                    "ThinkingBody closing TOK_END_MESSAGE must detach consumer_bank to OrientTrunk or Base, got {:?}",
+                                    span.consumer_bank
+                                ),
+                            ));
+                        }
+                        closed_thinking = true;
+                    } else {
+                        if span.consumer_bank != prod {
+                            return Err(span_violation(
+                                idx,
+                                format!(
+                                    "non-closing ThinkingBody span must keep consumer_bank == producer_bank ({prod:?}), got {:?}",
+                                    span.consumer_bank
+                                ),
+                            ));
+                        }
+                        check_all_plain_tokens(&span.token_ids, idx, "ThinkingBody")?;
+                    }
                 }
                 RelayPhase::PostModePrefill => {
                     if !opened_thinking
+                        || closed_thinking
                         || span.pen != PenOwner::HarnessPen
                         || span.producer_bank.is_some()
                         || span.token_ids.is_empty()
@@ -681,33 +961,67 @@ impl WireProtocol for InklingExoIsaProtocol {
                 }
                 RelayPhase::PlanBody => {
                     if !opened_thinking
+                        || closed_thinking
                         || span.pen != PenOwner::PayloadPen
-                        || span.producer_bank != Some(span.consumer_bank)
                         || span.token_ids.is_empty()
-                        || !matches!(
-                            span.consumer_bank,
-                            CartridgeBank::ExoPlan(_) | CartridgeBank::Base
-                        )
                     {
                         return Err(span_violation(
                             idx,
                             format!("invalid PlanBody span: {span:?}"),
                         ));
                     }
+                    let Some(prod) = span.producer_bank else {
+                        return Err(span_violation(idx, "PlanBody missing producer_bank"));
+                    };
+                    if !matches!(prod, CartridgeBank::ExoPlan(_) | CartridgeBank::Base) {
+                        return Err(span_violation(
+                            idx,
+                            format!("invalid PlanBody producer_bank {prod:?}"),
+                        ));
+                    }
                     if let Some(prev_pb) = plan_bank_locked {
-                        if span.consumer_bank != prev_pb {
+                        if prod != prev_pb {
                             return Err(span_violation(
                                 idx,
                                 format!(
-                                    "inconsistent PlanBody bank: expected {prev_pb:?}, got {:?}",
-                                    span.consumer_bank
+                                    "inconsistent PlanBody bank: expected {prev_pb:?}, got {prod:?}"
                                 ),
                             ));
                         }
                     } else {
-                        plan_bank_locked = Some(span.consumer_bank);
+                        plan_bank_locked = Some(prod);
                     }
-                    check_all_plain_tokens(&span.token_ids, idx, "PlanBody")?;
+                    if span.token_ids.last().copied() == Some(TOK_END_MESSAGE) {
+                        check_all_plain_tokens(
+                            &span.token_ids[..span.token_ids.len() - 1],
+                            idx,
+                            "PlanBody",
+                        )?;
+                        if !matches!(
+                            span.consumer_bank,
+                            CartridgeBank::OrientTrunk | CartridgeBank::Base
+                        ) {
+                            return Err(span_violation(
+                                idx,
+                                format!(
+                                    "PlanBody closing TOK_END_MESSAGE must detach consumer_bank to OrientTrunk or Base, got {:?}",
+                                    span.consumer_bank
+                                ),
+                            ));
+                        }
+                        closed_thinking = true;
+                    } else {
+                        if span.consumer_bank != prod {
+                            return Err(span_violation(
+                                idx,
+                                format!(
+                                    "non-closing PlanBody span must keep consumer_bank == producer_bank ({prod:?}), got {:?}",
+                                    span.consumer_bank
+                                ),
+                            ));
+                        }
+                        check_all_plain_tokens(&span.token_ids, idx, "PlanBody")?;
+                    }
                 }
                 RelayPhase::PostThinkingPrefill => {
                     if !opened_thinking {
@@ -728,19 +1042,31 @@ impl WireProtocol for InklingExoIsaProtocol {
                             format!("invalid PostThinkingPrefill span: {span:?}"),
                         ));
                     }
-                    if !matches!(
-                        span.token_ids.as_slice(),
-                        [TOK_END_MESSAGE, TOK_MESSAGE_MODEL] | [TOK_END_MESSAGE]
-                    ) {
-                        return Err(span_violation(
-                            idx,
-                            format!(
-                                "invalid PostThinkingPrefill token_ids {:?} (expected [200010, 200001] or [200010])",
-                                span.token_ids
-                            ),
-                        ));
+                    if closed_thinking {
+                        if span.token_ids.as_slice() != [TOK_MESSAGE_MODEL] {
+                            return Err(span_violation(
+                                idx,
+                                format!(
+                                    "invalid PostThinkingPrefill token_ids {:?} after closed thinking (expected [200001])",
+                                    span.token_ids
+                                ),
+                            ));
+                        }
+                    } else {
+                        if !matches!(
+                            span.token_ids.as_slice(),
+                            [TOK_END_MESSAGE, TOK_MESSAGE_MODEL] | [TOK_END_MESSAGE]
+                        ) {
+                            return Err(span_violation(
+                                idx,
+                                format!(
+                                    "invalid PostThinkingPrefill token_ids {:?} (expected [200010, 200001] or [200010])",
+                                    span.token_ids
+                                ),
+                            ));
+                        }
+                        closed_thinking = true;
                     }
-                    closed_thinking = true;
                 }
                 RelayPhase::ModeLabel => {
                     if opened_thinking && !closed_thinking {
@@ -860,21 +1186,37 @@ impl WireProtocol for InklingExoIsaProtocol {
                     }
                 }
                 RelayPhase::TurnComplete => {
-                    if !payload_detached_to_base {
-                        return Err(span_violation(
-                            idx,
-                            "TurnComplete reached before PayloadBody closed with TOK_END_MESSAGE (200010) -> Base",
-                        ));
-                    }
                     if span.pen != PenOwner::HarnessPen
                         || span.producer_bank.is_some()
                         || span.consumer_bank != CartridgeBank::Base
-                        || span.token_ids.as_slice() != [TOK_MODEL_END_SAMPLING]
                     {
                         return Err(span_violation(
                             idx,
                             format!(
-                                "invalid TurnComplete span (expected [200006] under Base): {span:?}"
+                                "invalid TurnComplete span (expected HarnessPen -> Base): {span:?}"
+                            ),
+                        ));
+                    }
+                    if payload_detached_to_base {
+                        if span.token_ids.as_slice() != [TOK_MODEL_END_SAMPLING] {
+                            return Err(span_violation(
+                                idx,
+                                format!(
+                                    "invalid TurnComplete token_ids {:?} after PayloadBody TOK_END_MESSAGE (expected [200006])",
+                                    span.token_ids
+                                ),
+                            ));
+                        }
+                    } else if span.token_ids.as_slice()
+                        == [TOK_END_MESSAGE, TOK_MODEL_END_SAMPLING]
+                    {
+                        payload_detached_to_base = true;
+                    } else {
+                        return Err(span_violation(
+                            idx,
+                            format!(
+                                "TurnComplete must either follow PayloadBody TOK_END_MESSAGE -> Base with [200006] or detach HarnessPen with [200010, 200006], got {:?}",
+                                span.token_ids
                             ),
                         ));
                     }

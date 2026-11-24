@@ -2,6 +2,7 @@
 //! and `--import-from-deepswe` importer (`ADR-04`).
 
 use super::error::GymManifestError;
+use super::partition::canonical_deepswe_113_vault;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -28,25 +29,43 @@ pub const CANARY_5_TASK_IDS: [&str; 5] = [
 pub enum GymSuiteFilter {
     Canary5,
     Dev30,
+    Blind83,
+    LeaveRepoOutFold(u8),
     SingleTask(String),
 }
 
 impl GymSuiteFilter {
     #[must_use]
     pub fn parse_cli(raw: &str) -> Self {
-        match raw.trim() {
+        let trimmed = raw.trim();
+        match trimmed {
             "canary5" | "canary-5" => Self::Canary5,
             "dev30" | "dev-30" => Self::Dev30,
-            other => Self::SingleTask(other.to_string()),
+            "blind83" | "blind-83" => Self::Blind83,
+            other => {
+                if let Some(fold_str) = other
+                    .strip_prefix("fold-")
+                    .or_else(|| other.strip_prefix("fold"))
+                {
+                    if let Ok(f) = fold_str.parse::<u8>() {
+                        if usize::from(f) < super::partition::LEAVE_REPO_OUT_FOLD_COUNT {
+                            return Self::LeaveRepoOutFold(f);
+                        }
+                    }
+                }
+                Self::SingleTask(other.to_string())
+            }
         }
     }
 
     #[must_use]
-    pub fn label(&self) -> &str {
+    pub fn label(&self) -> String {
         match self {
-            Self::Canary5 => "canary5",
-            Self::Dev30 => "dev30",
-            Self::SingleTask(id) => id.as_str(),
+            Self::Canary5 => "canary5".to_string(),
+            Self::Dev30 => "dev30".to_string(),
+            Self::Blind83 => "blind83".to_string(),
+            Self::LeaveRepoOutFold(f) => format!("fold-{f}"),
+            Self::SingleTask(id) => id.clone(),
         }
     }
 }
@@ -128,28 +147,72 @@ pub struct DeepSweTaskManifest {
 }
 
 impl DeepSweTaskManifest {
-    /// Filter tasks according to `suite`, failing closed on empty selection.
+    /// Filter tasks according to `suite` with `Blind-83` sealed by default.
     pub fn select_tasks(
         &self,
         suite: &GymSuiteFilter,
     ) -> Result<Vec<DeepSweTaskSpec>, GymManifestError> {
+        self.select_tasks_with_vault_guard(suite, false)
+    }
+
+    /// Filter tasks according to `suite`, enforcing `--unseal-blind-83` on `Blind-83` requests
+    /// and failing closed on empty selection.
+    pub fn select_tasks_with_vault_guard(
+        &self,
+        suite: &GymSuiteFilter,
+        unseal_blind_83: bool,
+    ) -> Result<Vec<DeepSweTaskSpec>, GymManifestError> {
+        let vault = canonical_deepswe_113_vault();
         let selected: Vec<DeepSweTaskSpec> = match suite {
             GymSuiteFilter::Canary5 => CANARY_5_TASK_IDS
                 .iter()
                 .filter_map(|&cid| self.tasks.iter().find(|t| t.task_id == cid).cloned())
                 .collect(),
-            GymSuiteFilter::Dev30 => self.tasks.clone(),
-            GymSuiteFilter::SingleTask(target) => self
-                .tasks
-                .iter()
-                .filter(|t| &t.task_id == target)
-                .cloned()
-                .collect(),
+            GymSuiteFilter::Dev30 => {
+                if self.tasks.len() > 30 {
+                    self.tasks
+                        .iter()
+                        .filter(|t| vault.dev_task_ids.contains(&t.task_id))
+                        .cloned()
+                        .collect()
+                } else {
+                    self.tasks.clone()
+                }
+            }
+            GymSuiteFilter::Blind83 => {
+                vault.check_blind_vault_guard("blind83", true, unseal_blind_83)?;
+                self.tasks
+                    .iter()
+                    .filter(|t| vault.blind_vault_task_ids.contains(&t.task_id))
+                    .cloned()
+                    .collect()
+            }
+            GymSuiteFilter::LeaveRepoOutFold(fold_idx) => {
+                let (_, val_ids) = vault.leave_repo_out_split(usize::from(*fold_idx));
+                self.tasks
+                    .iter()
+                    .filter(|t| val_ids.contains(&t.task_id))
+                    .cloned()
+                    .collect()
+            }
+            GymSuiteFilter::SingleTask(target) => {
+                let in_manifest_dev30 = self.tasks.len() <= 30
+                    && self.split_sha256 == FROZEN_DEEPSWE_DEV30_SHA256
+                    && self.tasks.iter().any(|t| &t.task_id == target);
+                if !in_manifest_dev30 {
+                    vault.check_blind_vault_guard(target, false, unseal_blind_83)?;
+                }
+                self.tasks
+                    .iter()
+                    .filter(|t| &t.task_id == target)
+                    .cloned()
+                    .collect()
+            }
         };
 
         if selected.is_empty() {
             return Err(GymManifestError::EmptySuiteSelection {
-                filter: suite.label().to_string(),
+                filter: suite.label(),
             });
         }
         Ok(selected)

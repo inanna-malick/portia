@@ -1,0 +1,2138 @@
+//! Coalgebraic recursive `jj` Parent-Hub `ActorScheduler` engine (`Station U3`).
+//!
+//! Every node in the supervision tree is a full `13`-opcode coding agent over [`WorkerTransport`],
+//! [`ExoEpisodeState`], and [`JjSandbox<P>`], acting as an upstream `jj` merge queue (`OctoMerge`
+//! and `WorktreePosture::IntegrationUnverified` guard) and `200_042` / `200_044` Parent-Hub router
+//! for its children.
+
+use super::boot::{
+    boot_cached_clone_child, boot_doorway_fresh_child, boot_root_actor_slot, build_subagent_charter,
+    count_turn_records_in_tree, encode_plain_utf8_bytes, resolve_fold_pin_cache,
+    validate_disjoint_sibling_leases, DoorwayCharter,
+};
+use super::{
+    ActorNodeId, ActorSchedulerConfig, ActorTurnOutcome, SchedulerError, SupervisorMailboxMsg,
+};
+use crate::automaton::{
+    advance, legal_channels, parse_channel_payload, ExoEpisodeState, ExoEpistemicState,
+    ExoTransitionEvent, SessionAccessMode, WorktreePosture,
+};
+use crate::dom::{
+    compute_collar4_splice_plan, compute_snapshot_replay_plan, evaluate_fold_program,
+    parse_fold_program, ContextNode, ContextTree, TurnRecordNode,
+};
+use crate::error::{HarnessInternalError, ModelVisibleToolError};
+use crate::sandbox::{execute_exo_tool_call, GuestExecPort, GuestOp, GuestOpReply, JjSandbox};
+use crate::types::{
+    normalize_exo_wire_body, ActorId, BashRequest, CommitRequest, EditRequest, EscalateRequest,
+    ExoToolCall, ExoToolOutcome, FoldRequest, ForkBootMode, ForkRequest, LineSpanSpec,
+    MsgParentRequest, MsgSubagentRequest, NonEmptyVec, OwnedPathSet, PythonRequest, ReadRequest,
+    RespondRequest, RewindRequest, RgRequest, SingleFileEdit, SubtaskSpec, TurnId, WorkspaceLease,
+    WorkspaceRelPath,
+};
+use portia_core::exo::{
+    ExoChannel, ExoForkKind, ExoRoleEnvelope, FramedWireTokens, KvSlotId, SnapshotId,
+    TmlReasoningEffort,
+};
+use portia_core::hylo::RoseTree;
+use portia_core::relay::protocol::{ExoIsaTurnAction, InklingExoIsaProtocol};
+use portia_core::relay::{CompletedRelayTurn, PenSpanRecord, RelayPhase};
+use portia_core::{
+    CartridgeBank, CoalgebraDomainEnv, EpisodeObservation, ExoRoleStance, KvPrefillDisposition,
+    LotlNormalizedWireChunk, PenOwner, PrefillSegmentKind,
+};
+use portia_runtime::{CaptureRequest, SplicedKvSlotOutcome, WorkerTransport};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Token-indexed `[token_lo, token_hi)` phase/bank span emitted inside [`ActorTurnStreamRecord`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PenSpanWindow {
+    pub step_index: usize,
+    pub phase: RelayPhase,
+    pub pen: PenOwner,
+    pub producer_bank: Option<CartridgeBank>,
+    pub consumer_bank: CartridgeBank,
+    pub token_lo: usize,
+    pub token_hi: usize,
+}
+
+/// Streaming per-turn telemetry record emitted by [`ActorScheduler`] into `turns_stream.jsonl` and
+/// SQLite (`exo_turns`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActorTurnStreamRecord {
+    pub global_step: u32,
+    pub actor_id: ActorId,
+    pub turn_id: TurnId,
+    pub role_stance: ExoRoleStance,
+    pub channel: ExoChannel,
+    pub bank_spans: Vec<PenSpanWindow>,
+    pub pre_turn_jj_op_id: String,
+    pub jj_op_id: String,
+    pub jj_commit_id: String,
+    pub rng_seed: u64,
+    pub posture_after: WorktreePosture,
+    pub outcome_ok: bool,
+}
+
+/// Lifecycle state of an actor node inside [`ActorScheduler`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ActorRunStatus {
+    Runnable,
+    WaitingForChildren,
+    SuspendedOnParent,
+    Completed {
+        summary: String,
+        changed_paths: Vec<WorkspaceRelPath>,
+        jj_commit_id: String,
+    },
+    Escalated {
+        escalation: EscalateRequest,
+    },
+    Cancelled,
+}
+
+/// Inspection snapshot of a single actor node inside [`ActorScheduler`].
+#[derive(Debug, Clone)]
+pub struct ActorNodeState {
+    pub id: ActorNodeId,
+    pub parent: Option<ActorNodeId>,
+    pub depth: u32,
+    pub kv_slot: KvSlotId,
+    pub fork_kind: ExoForkKind,
+    pub lease: WorkspaceLease,
+    pub episode: ExoEpisodeState,
+    pub status: ActorRunStatus,
+    pub inbound_mailbox: Vec<SupervisorMailboxMsg>,
+    pub active_children: Vec<ActorNodeId>,
+    pub completed_unmerged_children: Vec<(ActorNodeId, RespondRequest, String)>,
+    pub last_rebased_scaffold_commit: String,
+    pub charter: Option<DoorwayCharter>,
+    pub boot_splice_outcome: Option<SplicedKvSlotOutcome>,
+}
+
+/// Terminal or turn-budget summary returned by [`ActorScheduler::run_until_root_done`].
+#[derive(Debug, Clone)]
+pub struct SchedulerRunReceipt {
+    pub root_id: ActorNodeId,
+    pub root_status: ActorRunStatus,
+    pub final_root_epistemic: ExoEpistemicState,
+    pub final_root_context_tree: ContextTree,
+    pub total_turns_executed: u32,
+    pub turn_records: Vec<ActorTurnStreamRecord>,
+    pub exhausted_turn_budget: bool,
+}
+
+/// Deterministic SHA-256 turn seed derived from `(base_seed, actor_id, turn_id)`.
+#[must_use]
+pub fn derive_turn_rng_seed(base_seed: u64, actor_id: &ActorId, turn_id: TurnId) -> u64 {
+    let mut hasher = Sha256::new();
+    hasher.update(base_seed.to_le_bytes());
+    hasher.update(actor_id.as_str().as_bytes());
+    hasher.update([0xFF]);
+    hasher.update(turn_id.0.to_le_bytes());
+    let digest = hasher.finalize();
+    let mut bytes = [0u8; 8];
+    bytes.copy_from_slice(&digest[..8]);
+    u64::from_le_bytes(bytes)
+}
+
+fn build_pen_span_windows(spans: &[PenSpanRecord]) -> Vec<PenSpanWindow> {
+    let mut cursor = 0usize;
+    let mut out = Vec::with_capacity(spans.len());
+    for span in spans {
+        let lo = cursor;
+        let hi = lo.saturating_add(span.token_ids.len());
+        cursor = hi;
+        out.push(PenSpanWindow {
+            step_index: span.step_index,
+            phase: span.phase,
+            pen: span.pen,
+            producer_bank: span.producer_bank,
+            consumer_bank: span.consumer_bank,
+            token_lo: lo,
+            token_hi: hi,
+        });
+    }
+    out
+}
+
+fn placeholder_call_for_decode_failure(channel: ExoChannel, raw_payload: &str) -> ExoToolCall {
+    match channel {
+        ExoChannel::Read => ExoToolCall::Read(ReadRequest {
+            spans: NonEmptyVec::singleton(LineSpanSpec {
+                path: WorkspaceRelPath::root_dot(),
+                lo: None,
+                hi: None,
+            }),
+        }),
+        ExoChannel::Rg => ExoToolCall::Rg(RgRequest {
+            pat: raw_payload.to_string(),
+            path: WorkspaceRelPath::root_dot(),
+            max_hits: 20,
+            offset: 0,
+            glob: None,
+            case_insensitive: false,
+            context_lines: 0,
+        }),
+        ExoChannel::Edit => ExoToolCall::Edit(EditRequest {
+            edits: NonEmptyVec::singleton(SingleFileEdit {
+                path: WorkspaceRelPath::root_dot(),
+                old: String::new(),
+                new: String::new(),
+                replace_all: false,
+            }),
+        }),
+        ExoChannel::Bash => ExoToolCall::Bash(BashRequest {
+            cmd: raw_payload.to_string(),
+            timeout_ms: None,
+        }),
+        ExoChannel::Python => ExoToolCall::Python(PythonRequest {
+            source: raw_payload.to_string(),
+            timeout_ms: None,
+        }),
+        ExoChannel::Fold => ExoToolCall::Fold(FoldRequest {
+            script: raw_payload.to_string(),
+        }),
+        ExoChannel::Commit => ExoToolCall::Commit(CommitRequest {
+            message: raw_payload.to_string(),
+            verify_cmd: NonEmptyVec::singleton("true".to_string()),
+        }),
+        ExoChannel::Rewind => ExoToolCall::Rewind(RewindRequest {
+            to_turn: TurnId(0),
+            lesson: raw_payload.to_string(),
+        }),
+        ExoChannel::Fork => ExoToolCall::Fork(ForkRequest {
+            kind: ExoForkKind::Subtasks,
+            subtasks: NonEmptyVec::singleton(SubtaskSpec {
+                name: "invalid".to_string(),
+                role_stance: ExoRoleStance::Implementer,
+                boot_mode: ForkBootMode::DoorwayFresh,
+                owned_paths: OwnedPathSet::Unrestricted,
+                contract: raw_payload.to_string(),
+            }),
+        }),
+        ExoChannel::MsgSubagent => ExoToolCall::MsgSubagent(MsgSubagentRequest {
+            to: NonEmptyVec::singleton(ActorId::root()),
+            directive: raw_payload.to_string(),
+            grant_paths: Vec::new(),
+        }),
+        ExoChannel::MsgParent => ExoToolCall::MsgParent(MsgParentRequest {
+            intent: raw_payload.to_string(),
+            symbol: None,
+            sig: None,
+            blocking: false,
+        }),
+        ExoChannel::Escalate => ExoToolCall::Escalate(EscalateRequest {
+            blocker: raw_payload.to_string(),
+            options: NonEmptyVec::singleton("abort".to_string()),
+        }),
+        ExoChannel::Respond => ExoToolCall::Respond(RespondRequest {
+            summary: raw_payload.to_string(),
+            changed_paths: Vec::new(),
+        }),
+    }
+}
+
+fn build_turn_record_for_completed(
+    turn_id: TurnId,
+    pre_turn_snapshot: Option<SnapshotId>,
+    post_turn_snapshot: Option<SnapshotId>,
+    completed: &CompletedRelayTurn<InklingExoIsaProtocol>,
+    call: ExoToolCall,
+    outcome: ExoToolOutcome,
+) -> TurnRecordNode {
+    let thinking_stripped = !completed.spans.iter().any(|s| {
+        matches!(
+            s.phase,
+            RelayPhase::ThinkingBody | RelayPhase::PostThinkingPrefill
+        )
+    });
+    let action_wire_text = if completed.full_wire_text.is_empty() {
+        completed.payload.clone()
+    } else {
+        completed.full_wire_text.clone()
+    };
+    let raw_span_tokens: Vec<u32> = completed
+        .spans
+        .iter()
+        .flat_map(|s| s.token_ids.iter().copied())
+        .collect();
+    let action_tokens = match FramedWireTokens::try_from_validated(raw_span_tokens) {
+        Ok(valid) => valid,
+        Err(_) => {
+            let ExoIsaTurnAction {
+                channel,
+                raw_payload,
+                ..
+            } = &completed.action;
+            FramedWireTokens::frame_exo_channel_invoke(
+                true,
+                *channel,
+                &encode_plain_utf8_bytes(raw_payload),
+            )
+            .seal_end_sampling()
+        }
+    };
+    let action_bank = completed
+        .spans
+        .iter()
+        .find(|s| s.phase == RelayPhase::PayloadBody)
+        .and_then(|s| s.producer_bank)
+        .unwrap_or_else(|| CartridgeBank::ExoPayload(call.channel()));
+
+    let (obs_wire_text, obs_tokens) = match &outcome {
+        ExoToolOutcome::Ok {
+            channel,
+            rendered_wire_body,
+            ..
+        } => {
+            let normalized = normalize_exo_wire_body(rendered_wire_body);
+            let tool_bpe = encode_plain_utf8_bytes(channel.as_str());
+            let body_bpe = encode_plain_utf8_bytes(&normalized);
+            (
+                normalized,
+                FramedWireTokens::frame_named_tool_obs(&tool_bpe, &body_bpe),
+            )
+        }
+        ExoToolOutcome::ModelError { error, .. } => {
+            let msg = normalize_exo_wire_body(&error.to_string());
+            let err_bpe = encode_plain_utf8_bytes(&msg);
+            (msg, FramedWireTokens::frame_tool_error(&err_bpe))
+        }
+    };
+
+    TurnRecordNode {
+        turn_id,
+        pre_turn_snapshot,
+        post_turn_snapshot,
+        thinking_stripped,
+        call,
+        action_wire_text,
+        action_tokens,
+        action_bank,
+        action_pen: PenOwner::PayloadPen,
+        outcome,
+        obs_wire_text,
+        obs_tokens,
+        obs_bank: CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs),
+    }
+}
+
+async fn rewind_tree_to_turn_in_sandbox<P: GuestExecPort>(
+    sandbox: &JjSandbox<P>,
+    tree: &ContextTree,
+    to_turn: TurnId,
+) -> Result<ContextTree, HarnessInternalError> {
+    let before_children = &tree.children;
+    let mut after_children = Vec::with_capacity(before_children.len());
+
+    for child in before_children {
+        match &child.label {
+            ContextNode::RootSession
+            | ContextNode::Byte0System { .. }
+            | ContextNode::UserGoal { .. }
+            | ContextNode::FoldedSection { .. } => {
+                after_children.push(child.clone());
+            }
+            ContextNode::TurnRecord(rec) => {
+                if rec.turn_id <= to_turn {
+                    after_children.push(child.clone());
+                }
+            }
+            ContextNode::PinnedFileExcerpt {
+                path,
+                lo,
+                hi,
+                numbered_excerpt,
+                post_node_snapshot,
+                ..
+            } => {
+                let rd = sandbox
+                    .exec_active_guest_op(GuestOp::Read(ReadRequest {
+                        spans: NonEmptyVec::singleton(LineSpanSpec {
+                            path: path.clone(),
+                            lo: Some(*lo),
+                            hi: Some(*hi),
+                        }),
+                    }))
+                    .await?;
+                if let GuestOpReply::ReadDone { excerpts, .. } = rd {
+                    if let Some(excerpt) = excerpts.into_iter().next() {
+                        let wire_text = normalize_exo_wire_body(&format!(
+                            "[pinned {}:{}-{} (of {})]\n{}",
+                            excerpt.path,
+                            excerpt.lo,
+                            excerpt.hi,
+                            excerpt.total_lines,
+                            excerpt.numbered_text
+                        ));
+                        let unchanged = excerpt.path == *path
+                            && excerpt.lo == *lo
+                            && excerpt.hi == *hi
+                            && excerpt.numbered_text == *numbered_excerpt;
+                        let plain = encode_plain_utf8_bytes(&wire_text);
+                        let tokens =
+                            FramedWireTokens::frame_role_text(ExoRoleEnvelope::Tool, &plain);
+                        after_children.push(RoseTree {
+                            label: ContextNode::PinnedFileExcerpt {
+                                path: excerpt.path,
+                                lo: excerpt.lo,
+                                hi: excerpt.hi,
+                                numbered_excerpt: excerpt.numbered_text,
+                                wire_text,
+                                tokens,
+                                post_node_snapshot: if unchanged {
+                                    post_node_snapshot.clone()
+                                } else {
+                                    None
+                                },
+                            },
+                            children: Vec::new(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let first_diff = before_children
+        .iter()
+        .zip(after_children.iter())
+        .position(|(a, b)| a != b)
+        .unwrap_or_else(|| before_children.len().min(after_children.len()));
+
+    for child in after_children.iter_mut().skip(first_diff) {
+        match &mut child.label {
+            ContextNode::TurnRecord(rec) => {
+                rec.pre_turn_snapshot = None;
+                rec.post_turn_snapshot = None;
+            }
+            ContextNode::FoldedSection {
+                post_node_snapshot, ..
+            }
+            | ContextNode::PinnedFileExcerpt {
+                post_node_snapshot, ..
+            } => {
+                *post_node_snapshot = None;
+            }
+            ContextNode::RootSession
+            | ContextNode::Byte0System { .. }
+            | ContextNode::UserGoal { .. } => {}
+        }
+    }
+
+    if first_diff == after_children.len() {
+        let next_cropped_pre = before_children.get(first_diff).and_then(|c| match &c.label {
+            ContextNode::TurnRecord(rec) => rec.pre_turn_snapshot.clone(),
+            ContextNode::RootSession
+            | ContextNode::Byte0System { .. }
+            | ContextNode::UserGoal { .. }
+            | ContextNode::FoldedSection { .. }
+            | ContextNode::PinnedFileExcerpt { .. } => None,
+        });
+        if let (Some(pre_snap), Some(last_child)) = (next_cropped_pre, after_children.last_mut()) {
+            match &mut last_child.label {
+                ContextNode::TurnRecord(last_rec) => {
+                    if last_rec.post_turn_snapshot.is_none() {
+                        last_rec.post_turn_snapshot = Some(pre_snap);
+                    }
+                }
+                ContextNode::FoldedSection {
+                    post_node_snapshot, ..
+                }
+                | ContextNode::PinnedFileExcerpt {
+                    post_node_snapshot, ..
+                } => {
+                    if post_node_snapshot.is_none() {
+                        *post_node_snapshot = Some(pre_snap);
+                    }
+                }
+                ContextNode::RootSession
+                | ContextNode::Byte0System { .. }
+                | ContextNode::UserGoal { .. } => {}
+            }
+        }
+    }
+
+    Ok(RoseTree {
+        label: ContextNode::RootSession,
+        children: after_children,
+    })
+}
+
+fn format_mailbox_envelope(msg: &SupervisorMailboxMsg) -> (ExoRoleEnvelope, String, String, String) {
+    match msg {
+        SupervisorMailboxMsg::FromParent {
+            from,
+            directive,
+            granted_paths,
+        } => {
+            let mut body = format!("[from supervisor `{from}`]\n{}", directive.trim());
+            if !granted_paths.is_empty() {
+                let joined = granted_paths
+                    .iter()
+                    .map(WorkspaceRelPath::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                body.push_str(&format!("\ngranted_paths: [{joined}]"));
+            }
+            (
+                ExoRoleEnvelope::Parent,
+                format!("parent:{from}"),
+                "msg_parent_directive".to_string(),
+                normalize_exo_wire_body(&body),
+            )
+        }
+        SupervisorMailboxMsg::FromChild { child, request } => {
+            let mut body = format!(
+                "[from subagent `{child}` blocking={}]\nintent: {}",
+                request.blocking,
+                request.intent.trim()
+            );
+            if let Some(sym) = &request.symbol {
+                body.push_str(&format!("\nsymbol: {sym}"));
+            }
+            if let Some(sig) = &request.sig {
+                body.push_str(&format!("\nsig: {sig}"));
+            }
+            (
+                ExoRoleEnvelope::Child,
+                format!("child:{child}"),
+                "msg_child_request".to_string(),
+                normalize_exo_wire_body(&body),
+            )
+        }
+        SupervisorMailboxMsg::ChildCompleted {
+            child,
+            summary,
+            merged_paths,
+            jj_commit_id,
+        } => {
+            let paths_txt = if merged_paths.is_empty() {
+                "[]".to_string()
+            } else {
+                merged_paths
+                    .iter()
+                    .map(WorkspaceRelPath::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let body = format!(
+                "[subagent `{child}` integrated commit={jj_commit_id} paths={paths_txt}]\n{}",
+                summary.trim()
+            );
+            (
+                ExoRoleEnvelope::Child,
+                format!("child_done:{child}"),
+                "child_completed".to_string(),
+                normalize_exo_wire_body(&body),
+            )
+        }
+        SupervisorMailboxMsg::ChildEscalated { child, escalation } => {
+            let opts = escalation.options.as_slice().join(" | ");
+            let body = format!(
+                "[subagent `{child}` escalated]\nblocker: {}\noptions: {opts}",
+                escalation.blocker.trim()
+            );
+            (
+                ExoRoleEnvelope::Child,
+                format!("child_escalated:{child}"),
+                "child_escalated".to_string(),
+                normalize_exo_wire_body(&body),
+            )
+        }
+    }
+}
+
+/// Coalgebraic Parent-Hub `ActorScheduler` parameterized over any [`GuestExecPort`].
+pub struct ActorScheduler<P: GuestExecPort> {
+    config: ActorSchedulerConfig,
+    base_seed: u64,
+    root_id: ActorNodeId,
+    sandbox: JjSandbox<P>,
+    nodes: BTreeMap<ActorNodeId, ActorRuntimeNode>,
+    spawn_order: Vec<ActorNodeId>,
+    lru_gpu_slots: Vec<KvSlotId>,
+    turn_records: Vec<ActorTurnStreamRecord>,
+    total_turns_executed: u32,
+    capture_request: CaptureRequest,
+}
+
+type ActorRuntimeNode = ActorNodeState;
+
+impl<P: GuestExecPort> ActorScheduler<P> {
+    /// Boot the root actor on `worker` + `sandbox` and construct an [`ActorScheduler`].
+    pub async fn boot_root<W: WorkerTransport + ?Sized>(
+        worker: &mut W,
+        mut sandbox: JjSandbox<P>,
+        goal_markdown: &str,
+        effort: TmlReasoningEffort,
+        config: ActorSchedulerConfig,
+        base_seed: u64,
+    ) -> Result<Self, SchedulerError> {
+        let root_actor = sandbox.lease().actor_id.clone();
+        let root_id = ActorNodeId(root_actor.clone());
+        let root_slot = root_id.default_kv_slot_id();
+        let root_lease = sandbox.lease().clone();
+        let access_mode = if root_lease.read_only {
+            SessionAccessMode::ReadOnly
+        } else {
+            SessionAccessMode::ReadWrite
+        };
+
+        sandbox.select_actor(&root_actor)?;
+        let initial_scaffold = sandbox.actor_effective_commit(&root_actor).await?;
+        let root_episode = boot_root_actor_slot(
+            worker,
+            &root_slot,
+            goal_markdown,
+            effort,
+            ExoRoleStance::Coordinator,
+            access_mode,
+        )?;
+
+        let mut lru_gpu_slots = vec![root_slot.clone()];
+        let max_gpu = config.max_concurrent_gpu_slots.max(1);
+        lru_gpu_slots.truncate(max_gpu);
+        worker.page_inactive_slots(lru_gpu_slots.clone())?;
+
+        let mut nodes = BTreeMap::new();
+        nodes.insert(
+            root_id.clone(),
+            ActorNodeState {
+                id: root_id.clone(),
+                parent: None,
+                depth: 0,
+                kv_slot: root_slot,
+                fork_kind: ExoForkKind::Subtasks,
+                lease: root_lease,
+                episode: root_episode,
+                status: ActorRunStatus::Runnable,
+                inbound_mailbox: Vec::new(),
+                active_children: Vec::new(),
+                completed_unmerged_children: Vec::new(),
+                last_rebased_scaffold_commit: initial_scaffold,
+                charter: None,
+                boot_splice_outcome: None,
+            },
+        );
+
+        Ok(Self {
+            config,
+            base_seed,
+            root_id: root_id.clone(),
+            sandbox,
+            nodes,
+            spawn_order: vec![root_id],
+            lru_gpu_slots,
+            turn_records: Vec::new(),
+            total_turns_executed: 0,
+            capture_request: CaptureRequest::none(),
+        })
+    }
+
+    #[must_use]
+    pub fn with_capture_request(mut self, capture: CaptureRequest) -> Self {
+        self.capture_request = capture;
+        self
+    }
+
+    #[must_use]
+    pub const fn config(&self) -> &ActorSchedulerConfig {
+        &self.config
+    }
+
+    #[must_use]
+    pub const fn root_id(&self) -> &ActorNodeId {
+        &self.root_id
+    }
+
+    #[must_use]
+    pub fn sandbox(&self) -> &JjSandbox<P> {
+        &self.sandbox
+    }
+
+    pub fn sandbox_mut(&mut self) -> &mut JjSandbox<P> {
+        &mut self.sandbox
+    }
+
+    #[must_use]
+    pub fn into_sandbox(self) -> JjSandbox<P> {
+        self.sandbox
+    }
+
+    #[must_use]
+    pub fn node(&self, id: &ActorNodeId) -> Option<&ActorNodeState> {
+        self.nodes.get(id)
+    }
+
+    #[must_use]
+    pub fn nodes(&self) -> &BTreeMap<ActorNodeId, ActorNodeState> {
+        &self.nodes
+    }
+
+    #[must_use]
+    pub fn turn_records(&self) -> &[ActorTurnStreamRecord] {
+        &self.turn_records
+    }
+
+    #[must_use]
+    pub const fn total_turns_executed(&self) -> u32 {
+        self.total_turns_executed
+    }
+
+    #[must_use]
+    pub fn is_root_terminal(&self) -> bool {
+        self.nodes.get(&self.root_id).is_some_and(|n| {
+            matches!(
+                n.status,
+                ActorRunStatus::Completed { .. }
+                    | ActorRunStatus::Escalated { .. }
+                    | ActorRunStatus::Cancelled
+            )
+        })
+    }
+
+    fn touch_gpu_slots<W: WorkerTransport + ?Sized>(
+        &mut self,
+        worker: &mut W,
+        pinned: &[KvSlotId],
+    ) -> Result<(), SchedulerError> {
+        for slot in pinned.iter().rev() {
+            self.lru_gpu_slots.retain(|s| s != slot);
+            self.lru_gpu_slots.insert(0, slot.clone());
+        }
+        let live_slots: BTreeSet<KvSlotId> = self
+            .nodes
+            .values()
+            .filter(|n| {
+                matches!(
+                    n.status,
+                    ActorRunStatus::Runnable
+                        | ActorRunStatus::WaitingForChildren
+                        | ActorRunStatus::SuspendedOnParent
+                )
+            })
+            .map(|n| n.kv_slot.clone())
+            .collect();
+        self.lru_gpu_slots.retain(|s| live_slots.contains(s));
+        let budget = self.config.max_concurrent_gpu_slots.max(1).max(pinned.len());
+        let resident: Vec<KvSlotId> = self.lru_gpu_slots.iter().take(budget).cloned().collect();
+        worker.page_inactive_slots(resident)?;
+        Ok(())
+    }
+
+    fn drop_actor_kv_slot<W: WorkerTransport + ?Sized>(
+        &mut self,
+        worker: &mut W,
+        slot: &KvSlotId,
+    ) -> Result<(), SchedulerError> {
+        self.lru_gpu_slots.retain(|s| s != slot);
+        let _ = worker.drop_kv_slot(slot.as_str())?;
+        Ok(())
+    }
+
+    fn select_next_actor(&mut self) -> Result<Option<ActorNodeId>, SchedulerError> {
+        if self.is_root_terminal() {
+            return Ok(None);
+        }
+
+        // Wake any `WaitingForChildren` supervisor that received an inbound mailbox message.
+        for id in &self.spawn_order {
+            if let Some(node) = self.nodes.get_mut(id) {
+                if node.status == ActorRunStatus::WaitingForChildren
+                    && !node.inbound_mailbox.is_empty()
+                {
+                    node.status = ActorRunStatus::Runnable;
+                }
+            }
+        }
+
+        // Priority 1: Runnable supervisor with pending inbound mailbox or a child suspended on it.
+        for id in &self.spawn_order {
+            let Some(node) = self.nodes.get(id) else {
+                continue;
+            };
+            if node.status != ActorRunStatus::Runnable {
+                continue;
+            }
+            let has_suspended_child = node.active_children.iter().any(|cid| {
+                self.nodes
+                    .get(cid)
+                    .is_some_and(|c| c.status == ActorRunStatus::SuspendedOnParent)
+            });
+            if !node.inbound_mailbox.is_empty() || has_suspended_child {
+                return Ok(Some(id.clone()));
+            }
+        }
+
+        // Priority 2: Deepest runnable actor (subagents before supervisors).
+        let mut best: Option<(u32, ActorNodeId)> = None;
+        for id in &self.spawn_order {
+            if let Some(node) = self.nodes.get(id) {
+                if node.status == ActorRunStatus::Runnable {
+                    let replace = match &best {
+                        None => true,
+                        Some((best_depth, _)) => node.depth > *best_depth,
+                    };
+                    if replace {
+                        best = Some((node.depth, id.clone()));
+                    }
+                }
+            }
+        }
+        if let Some((_, chosen)) = best {
+            return Ok(Some(chosen));
+        }
+
+        let suspended_actors = self
+            .nodes
+            .values()
+            .filter(|n| {
+                matches!(
+                    n.status,
+                    ActorRunStatus::WaitingForChildren | ActorRunStatus::SuspendedOnParent
+                )
+            })
+            .count();
+        Err(SchedulerError::DeadlockedActors { suspended_actors })
+    }
+
+    fn drain_actor_mailbox<W: WorkerTransport + ?Sized>(
+        &mut self,
+        worker: &mut W,
+        actor_id: &ActorNodeId,
+    ) -> Result<(), SchedulerError> {
+        let (slot, pending) = {
+            let Some(node) = self.nodes.get_mut(actor_id) else {
+                return Err(SchedulerError::UnknownActor {
+                    actor: actor_id.clone(),
+                });
+            };
+            if node.inbound_mailbox.is_empty() {
+                return Ok(());
+            }
+            (
+                node.kv_slot.clone(),
+                std::mem::take(&mut node.inbound_mailbox),
+            )
+        };
+
+        self.touch_gpu_slots(worker, std::slice::from_ref(&slot))?;
+        worker.select_kv_slot(slot.as_str());
+
+        for msg in pending {
+            let (role, title, header_tag, body) = format_mailbox_envelope(&msg);
+            let header_bpe = encode_plain_utf8_bytes(&header_tag);
+            let body_bpe = encode_plain_utf8_bytes(&body);
+            let framed = FramedWireTokens::frame_exo_role_obs(role, &header_bpe, &body_bpe);
+            let wire = format!(
+                "{}{header_tag}<|content_text|>{body}<|end_message|>",
+                role.token_str()
+            );
+            worker.prefill(
+                CartridgeBank::Base,
+                PenOwner::HarnessPen,
+                LotlNormalizedWireChunk::from_user_prompt_envelope(wire.clone()),
+                KvPrefillDisposition::AppendIntraTurnKv,
+                &CaptureRequest::none(),
+            )?;
+            if let Some(node) = self.nodes.get_mut(actor_id) {
+                node.episode.context_tree.children.push(RoseTree {
+                    label: ContextNode::FoldedSection {
+                        title,
+                        markdown_body: body,
+                        wire_text: wire,
+                        tokens: framed,
+                        post_node_snapshot: None,
+                    },
+                    children: Vec::new(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    async fn rebase_children_if_parent_advanced(
+        &mut self,
+        parent_id: &ActorNodeId,
+    ) -> Result<(), SchedulerError> {
+        let (active_children, prev_scaffold) = {
+            let Some(parent_node) = self.nodes.get(parent_id) else {
+                return Err(SchedulerError::UnknownActor {
+                    actor: parent_id.clone(),
+                });
+            };
+            if parent_node.active_children.is_empty() {
+                return Ok(());
+            }
+            (
+                parent_node.active_children.clone(),
+                parent_node.last_rebased_scaffold_commit.clone(),
+            )
+        };
+
+        let current_parent_commit = self
+            .sandbox
+            .actor_effective_commit(parent_id.actor_id())
+            .await?;
+        if current_parent_commit == prev_scaffold {
+            return Ok(());
+        }
+
+        let child_actors: Vec<ActorId> = active_children
+            .iter()
+            .map(|cid| cid.actor_id().clone())
+            .collect();
+        let outcomes = self
+            .sandbox
+            .rebase_children_onto_updated_scaffold(&current_parent_commit, &child_actors)
+            .await?;
+
+        for rebase in outcomes {
+            if rebase.has_conflicts {
+                let paths = rebase
+                    .conflicted_paths
+                    .iter()
+                    .map(WorkspaceRelPath::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(SchedulerError::IntegrationConflict {
+                    parent: parent_id.clone(),
+                    child: ActorNodeId(rebase.child_actor),
+                    detail: format!("descendant rebase onto updated @scaffold conflicted on [{paths}]"),
+                });
+            }
+        }
+
+        if let Some(parent_node) = self.nodes.get_mut(parent_id) {
+            parent_node.last_rebased_scaffold_commit = current_parent_commit;
+        }
+        Ok(())
+    }
+
+    fn resolve_child_actor_id(
+        parent_id: &ActorNodeId,
+        raw_name: &str,
+    ) -> Result<ActorNodeId, SchedulerError> {
+        let clean = raw_name.trim().trim_matches('/');
+        let candidate = if parent_id.actor_id() == &ActorId::root() {
+            clean.to_string()
+        } else {
+            format!("{}/{clean}", parent_id.actor_id())
+        };
+        let actor_id = ActorId::new(candidate).map_err(HarnessInternalError::ActorId)?;
+        Ok(ActorNodeId(actor_id))
+    }
+
+    async fn handle_fork_request<W: WorkerTransport + ?Sized>(
+        &mut self,
+        worker: &mut W,
+        parent_id: &ActorNodeId,
+        fork_req: &ForkRequest,
+    ) -> Result<String, SchedulerError> {
+        let subtasks = fork_req.subtasks.as_slice();
+        if subtasks.len() > self.config.max_children_per_fork {
+            return Err(SchedulerError::MaxForkFanoutExceeded {
+                requested_children: subtasks.len(),
+                max_children_per_fork: self.config.max_children_per_fork,
+            });
+        }
+
+        let (parent_depth, parent_slot, parent_tree, existing_active_children) = {
+            let Some(parent) = self.nodes.get(parent_id) else {
+                return Err(SchedulerError::UnknownActor {
+                    actor: parent_id.clone(),
+                });
+            };
+            (
+                parent.depth,
+                parent.kv_slot.clone(),
+                parent.episode.context_tree.clone(),
+                parent.active_children.clone(),
+            )
+        };
+
+        let requested_depth = parent_depth.saturating_add(1);
+        if requested_depth > self.config.max_tree_depth {
+            return Err(SchedulerError::MaxTreeDepthExceeded {
+                requested_depth,
+                max_tree_depth: self.config.max_tree_depth,
+            });
+        }
+
+        // Resolve child IDs & leases, checking duplicates and pairwise disjointness across siblings.
+        let mut planned_children: Vec<(ActorNodeId, WorkspaceLease, SubtaskSpec)> =
+            Vec::with_capacity(subtasks.len());
+        let mut lease_check_list: Vec<(ActorNodeId, WorkspaceLease)> = Vec::new();
+
+        for existing_cid in &existing_active_children {
+            if let Some(existing_node) = self.nodes.get(existing_cid) {
+                lease_check_list.push((existing_cid.clone(), existing_node.lease.clone()));
+            }
+        }
+
+        for sub in subtasks {
+            let child_id = Self::resolve_child_actor_id(parent_id, &sub.name)?;
+            if self.nodes.contains_key(&child_id)
+                || planned_children.iter().any(|(cid, _, _)| cid == &child_id)
+            {
+                return Err(SchedulerError::DuplicateActor { actor: child_id });
+            }
+
+            let effective_owned = match (&sub.role_stance, &sub.owned_paths) {
+                (ExoRoleStance::Reviewer, OwnedPathSet::Unrestricted) => {
+                    OwnedPathSet::Prefixes(BTreeSet::new())
+                }
+                (_, owned) => owned.clone(),
+            };
+            let lease_for_disjoint_check = WorkspaceLease {
+                actor_id: child_id.actor_id().clone(),
+                owned_paths: effective_owned.clone(),
+                read_only: sub.role_stance == ExoRoleStance::Reviewer
+                    && matches!(&effective_owned, OwnedPathSet::Prefixes(s) if s.is_empty()),
+            };
+            lease_check_list.push((child_id.clone(), lease_for_disjoint_check));
+
+            let runtime_lease = WorkspaceLease {
+                actor_id: child_id.actor_id().clone(),
+                owned_paths: effective_owned,
+                read_only: false,
+            };
+            planned_children.push((child_id, runtime_lease, sub.clone()));
+        }
+
+        validate_disjoint_sibling_leases(fork_req.kind, &lease_check_list)?;
+
+        let parent_scaffold_commit = self
+            .sandbox
+            .actor_effective_commit(parent_id.actor_id())
+            .await?;
+        let base_git_rev = self.sandbox.base_git_rev().to_string();
+
+        let mut spawned_labels = Vec::with_capacity(planned_children.len());
+        let mut spawned_ids = Vec::with_capacity(planned_children.len());
+
+        for (idx, (child_id, mut child_lease, subtask)) in planned_children.into_iter().enumerate() {
+            let spawned_ws = self
+                .sandbox
+                .spawn_child_workspace(
+                    parent_id.actor_id(),
+                    child_id.actor_id(),
+                    child_lease.clone(),
+                )
+                .await?;
+
+            // Collect sibling owned_paths sets so double-blind children never see sibling files in @scaffold diff!
+            let mut excluded_sibling_sets: Vec<OwnedPathSet> = Vec::new();
+            for (sib_idx, sib_spec) in subtasks.iter().enumerate() {
+                if sib_idx == idx {
+                    continue;
+                }
+                if matches!(sib_spec.owned_paths, OwnedPathSet::Prefixes(_)) {
+                    excluded_sibling_sets.push(sib_spec.owned_paths.clone());
+                }
+            }
+
+            let filtered_diff = self
+                .sandbox
+                .diff_between_commits_filtered(
+                    &base_git_rev,
+                    &spawned_ws.scaffold_commit_id,
+                    &excluded_sibling_sets,
+                )
+                .await?;
+
+            let (access_mode, initial_posture) = if subtask.role_stance == ExoRoleStance::Reviewer {
+                self.sandbox
+                    .set_actor_comparison_base(child_id.actor_id(), base_git_rev.clone())?;
+                self.sandbox.select_actor(child_id.actor_id())?;
+                let rev_digest = self.sandbox.tracked_tree_digest().await?;
+                if rev_digest.non_empty_vs_base {
+                    (SessionAccessMode::ReadWrite, WorktreePosture::DirtyUnverified)
+                } else {
+                    child_lease.read_only = true;
+                    self.sandbox
+                        .set_actor_lease(child_id.actor_id(), child_lease.clone())?;
+                    (SessionAccessMode::ReadOnly, WorktreePosture::Clean)
+                }
+            } else {
+                (SessionAccessMode::ReadWrite, WorktreePosture::Clean)
+            };
+
+            let charter = build_subagent_charter(
+                parent_id,
+                &child_id,
+                &subtask,
+                child_lease.read_only,
+                &filtered_diff,
+            );
+            let child_slot = child_id.default_kv_slot_id();
+
+            let (child_episode, boot_splice_outcome) = match &subtask.boot_mode {
+                ForkBootMode::DoorwayFresh => {
+                    self.touch_gpu_slots(worker, std::slice::from_ref(&child_slot))?;
+                    let ep = boot_doorway_fresh_child(
+                        worker,
+                        &child_slot,
+                        &charter,
+                        subtask.role_stance,
+                        access_mode,
+                        initial_posture,
+                    )?;
+                    (ep, None)
+                }
+                ForkBootMode::CachedClone { boot_trim_script } => {
+                    self.touch_gpu_slots(worker, &[child_slot.clone(), parent_slot.clone()])?;
+                    boot_cached_clone_child(
+                        worker,
+                        &mut self.sandbox,
+                        &parent_slot,
+                        &child_id,
+                        &child_slot,
+                        &parent_tree,
+                        &charter,
+                        boot_trim_script.as_deref(),
+                        subtask.role_stance,
+                        access_mode,
+                        initial_posture,
+                    )
+                    .await?
+                }
+            };
+
+            spawned_labels.push(format!("{} ({:?})", child_id, subtask.role_stance));
+            spawned_ids.push(child_id.clone());
+            self.spawn_order.push(child_id.clone());
+            self.nodes.insert(
+                child_id.clone(),
+                ActorNodeState {
+                    id: child_id,
+                    parent: Some(parent_id.clone()),
+                    depth: requested_depth,
+                    kv_slot: child_slot,
+                    fork_kind: fork_req.kind,
+                    lease: child_lease,
+                    episode: child_episode,
+                    status: ActorRunStatus::Runnable,
+                    inbound_mailbox: Vec::new(),
+                    active_children: Vec::new(),
+                    completed_unmerged_children: Vec::new(),
+                    last_rebased_scaffold_commit: spawned_ws.scaffold_commit_id,
+                    charter: Some(charter),
+                    boot_splice_outcome,
+                },
+            );
+        }
+
+        if let Some(parent) = self.nodes.get_mut(parent_id) {
+            parent.last_rebased_scaffold_commit = parent_scaffold_commit;
+            parent.active_children.extend(spawned_ids);
+        }
+        let budget_slots: Vec<KvSlotId> = self.lru_gpu_slots.clone();
+        self.touch_gpu_slots(worker, &budget_slots[..budget_slots.len().min(1)])?;
+
+        Ok(format!(
+            "spawned {} subagent(s): {}",
+            spawned_labels.len(),
+            spawned_labels.join(", ")
+        ))
+    }
+
+    async fn integrate_completed_child<W: WorkerTransport + ?Sized>(
+        &mut self,
+        worker: &mut W,
+        child_id: &ActorNodeId,
+        response: &RespondRequest,
+    ) -> Result<(), SchedulerError> {
+        let (parent_id_opt, child_slot, fork_kind) = {
+            let Some(child_node) = self.nodes.get(child_id) else {
+                return Err(SchedulerError::UnknownActor {
+                    actor: child_id.clone(),
+                });
+            };
+            (
+                child_node.parent.clone(),
+                child_node.kv_slot.clone(),
+                child_node.fork_kind,
+            )
+        };
+
+        let child_commit = self
+            .sandbox
+            .actor_effective_commit(child_id.actor_id())
+            .await?;
+
+        if let Some(child_node) = self.nodes.get_mut(child_id) {
+            child_node.status = ActorRunStatus::Completed {
+                summary: response.summary.clone(),
+                changed_paths: response.changed_paths.clone(),
+                jj_commit_id: child_commit.clone(),
+            };
+        }
+
+        let Some(parent_id) = parent_id_opt else {
+            return Ok(());
+        };
+
+        self.drop_actor_kv_slot(worker, &child_slot)?;
+
+        // Speculative forks: first verified `Respond` wins and cancels sibling speculative slots.
+        if fork_kind == ExoForkKind::Speculative {
+            let sibling_losers: Vec<(ActorNodeId, KvSlotId)> = {
+                let Some(parent_node) = self.nodes.get(&parent_id) else {
+                    return Err(SchedulerError::UnknownActor { actor: parent_id });
+                };
+                parent_node
+                    .active_children
+                    .iter()
+                    .filter(|cid| *cid != child_id)
+                    .filter_map(|cid| self.nodes.get(cid).map(|n| (cid.clone(), n.kv_slot.clone())))
+                    .collect()
+            };
+            for (loser_id, loser_slot) in sibling_losers {
+                self.drop_actor_kv_slot(worker, &loser_slot)?;
+                if let Some(loser_node) = self.nodes.get_mut(&loser_id) {
+                    loser_node.status = ActorRunStatus::Cancelled;
+                }
+            }
+            if let Some(parent_node) = self.nodes.get_mut(&parent_id) {
+                parent_node.active_children.clear();
+                parent_node.completed_unmerged_children.clear();
+                parent_node.completed_unmerged_children.push((
+                    child_id.clone(),
+                    response.clone(),
+                    child_commit,
+                ));
+            }
+        } else if let Some(parent_node) = self.nodes.get_mut(&parent_id) {
+            parent_node.active_children.retain(|cid| cid != child_id);
+            parent_node.completed_unmerged_children.push((
+                child_id.clone(),
+                response.clone(),
+                child_commit,
+            ));
+        }
+
+        let should_octo_merge = self
+            .nodes
+            .get(&parent_id)
+            .is_some_and(|p| p.active_children.is_empty() && !p.completed_unmerged_children.is_empty());
+
+        if should_octo_merge {
+            let batch = self
+                .nodes
+                .get_mut(&parent_id)
+                .map(|p| std::mem::take(&mut p.completed_unmerged_children))
+                .unwrap_or_default();
+
+            let commit_pairs: Vec<(ActorId, String)> = batch
+                .iter()
+                .map(|(cid, _, sha)| (cid.actor_id().clone(), sha.clone()))
+                .collect();
+            let merge_msg = format!(
+                "octo-merge {} subagent(s) into {}",
+                commit_pairs.len(),
+                parent_id
+            );
+            let merge_out = self
+                .sandbox
+                .octo_merge_children(parent_id.actor_id(), &commit_pairs, &merge_msg)
+                .await?;
+
+            if merge_out.has_conflicts {
+                self.sandbox.rewind_to_op(&merge_out.pre_merge_op_id).await?;
+                let paths = merge_out
+                    .conflicted_paths
+                    .iter()
+                    .map(WorkspaceRelPath::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let blame_child = batch
+                    .first()
+                    .map_or_else(|| child_id.clone(), |(cid, _, _)| cid.clone());
+                return Err(SchedulerError::IntegrationConflict {
+                    parent: parent_id,
+                    child: blame_child,
+                    detail: format!("octo-merge conflicted on [{paths}]"),
+                });
+            }
+
+            self.sandbox.select_actor(parent_id.actor_id())?;
+            let parent_digest = self.sandbox.tracked_tree_digest().await?;
+
+            if let Some(parent_node) = self.nodes.get_mut(&parent_id) {
+                parent_node.episode.epistemic = advance(
+                    parent_node.episode.epistemic.clone(),
+                    &ExoTransitionEvent::SubagentIntegrated {
+                        remaining_active_children: 0,
+                        tracked_diff_nonempty_vs_base: parent_digest.non_empty_vs_base,
+                    },
+                )?;
+                parent_node.last_rebased_scaffold_commit = parent_digest.jj_commit_id;
+                for (cid, resp, sha) in batch {
+                    parent_node
+                        .inbound_mailbox
+                        .push(SupervisorMailboxMsg::ChildCompleted {
+                            child: cid,
+                            summary: resp.summary,
+                            merged_paths: resp.changed_paths,
+                            jj_commit_id: sha,
+                        });
+                }
+                parent_node.status = ActorRunStatus::Runnable;
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn handle_child_escalation<W: WorkerTransport + ?Sized>(
+        &mut self,
+        worker: &mut W,
+        child_id: &ActorNodeId,
+        escalation: &EscalateRequest,
+    ) -> Result<(), SchedulerError> {
+        let (parent_id_opt, child_slot) = {
+            let Some(child_node) = self.nodes.get_mut(child_id) else {
+                return Err(SchedulerError::UnknownActor {
+                    actor: child_id.clone(),
+                });
+            };
+            child_node.status = ActorRunStatus::Escalated {
+                escalation: escalation.clone(),
+            };
+            (child_node.parent.clone(), child_node.kv_slot.clone())
+        };
+
+        let Some(parent_id) = parent_id_opt else {
+            return Ok(());
+        };
+        self.drop_actor_kv_slot(worker, &child_slot)?;
+
+        let remaining_active = {
+            let Some(parent_node) = self.nodes.get_mut(&parent_id) else {
+                return Err(SchedulerError::UnknownActor { actor: parent_id });
+            };
+            parent_node.active_children.retain(|cid| cid != child_id);
+            parent_node
+                .inbound_mailbox
+                .push(SupervisorMailboxMsg::ChildEscalated {
+                    child: child_id.clone(),
+                    escalation: escalation.clone(),
+                });
+            u32::try_from(parent_node.active_children.len()).unwrap_or(0)
+        };
+
+        self.sandbox.select_actor(parent_id.actor_id())?;
+        let parent_digest = self.sandbox.tracked_tree_digest().await?;
+        if let Some(parent_node) = self.nodes.get_mut(&parent_id) {
+            parent_node.episode.epistemic = advance(
+                parent_node.episode.epistemic.clone(),
+                &ExoTransitionEvent::SubagentIntegrated {
+                    remaining_active_children: remaining_active,
+                    tracked_diff_nonempty_vs_base: parent_digest.non_empty_vs_base
+                        && remaining_active == 0
+                        && !parent_node.completed_unmerged_children.is_empty(),
+                },
+            )?;
+            parent_node.status = ActorRunStatus::Runnable;
+        }
+        Ok(())
+    }
+
+    fn prefill_tool_observation_on_slot<W: WorkerTransport + ?Sized>(
+        worker: &mut W,
+        kv_slot: &KvSlotId,
+        outcome: &ExoToolOutcome,
+    ) -> Result<(), SchedulerError> {
+        let obs_chunk = outcome
+            .format_wire_chunk()
+            .map_err(|err| HarnessInternalError::InvalidStateTransition {
+                detail: format!("failed formatting observation wire chunk: {err}"),
+            })?;
+        worker.select_kv_slot(kv_slot.as_str());
+        worker.prefill(
+            CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs),
+            PenOwner::HarnessPen,
+            obs_chunk.as_lotl().clone(),
+            KvPrefillDisposition::AppendIntraTurnKv,
+            &CaptureRequest::none(),
+        )?;
+        Ok(())
+    }
+
+    /// Step a single scheduled actor turn, returning `Ok(None)` when root is terminal or
+    /// `max_total_turns` is reached.
+    pub async fn step_next_turn<W: WorkerTransport + ?Sized>(
+        &mut self,
+        worker: &mut W,
+    ) -> Result<Option<ActorTurnOutcome>, SchedulerError> {
+        if self.total_turns_executed >= self.config.max_total_turns {
+            return Ok(None);
+        }
+        let Some(actor_id) = self.select_next_actor()? else {
+            return Ok(None);
+        };
+
+        self.sandbox.select_actor(actor_id.actor_id())?;
+        self.drain_actor_mailbox(worker, &actor_id)?;
+
+        let pre_digest = self.sandbox.tracked_tree_digest().await?;
+        let (kv_slot, turn_idx_u32, role_stance, mut turn_spec) = {
+            let Some(node) = self.nodes.get(&actor_id) else {
+                return Err(SchedulerError::UnknownActor { actor: actor_id });
+            };
+            let t_u32 = node.episode.epistemic.turns_elapsed;
+            let t_usize = usize::try_from(t_u32).unwrap_or(usize::MAX);
+            let mut spec = node
+                .episode
+                .open_turn_spec(t_usize)
+                .map_err(|err| HarnessInternalError::SchemaLowering {
+                    detail: err.to_string(),
+                })?;
+            let rng_seed = derive_turn_rng_seed(self.base_seed, actor_id.actor_id(), TurnId(t_u32));
+            spec.kv_slot = Some(node.kv_slot.clone());
+            spec.sampling.seed = Some(rng_seed);
+            spec.save_pre_turn_snapshot =
+                Some(SnapshotId::new(format!("{}_pre_t{t_u32}", node.kv_slot)));
+            spec.save_post_turn_snapshot =
+                Some(SnapshotId::new(format!("{}_post_t{t_u32}", node.kv_slot)));
+            (
+                node.kv_slot.clone(),
+                t_u32,
+                node.episode.epistemic.role_stance,
+                spec,
+            )
+        };
+
+        let turn_id = TurnId(turn_idx_u32);
+        let rng_seed = turn_spec.sampling.seed.unwrap_or(self.base_seed);
+        let pre_snap = std::mem::take(&mut turn_spec.save_pre_turn_snapshot);
+        let post_snap = std::mem::take(&mut turn_spec.save_post_turn_snapshot);
+        turn_spec.save_pre_turn_snapshot = pre_snap.clone();
+        turn_spec.save_post_turn_snapshot = post_snap.clone();
+
+        self.touch_gpu_slots(worker, std::slice::from_ref(&kv_slot))?;
+        worker.select_kv_slot(kv_slot.as_str());
+        let raw_span_out = worker.generate_span(turn_spec.clone(), &self.capture_request)?;
+        let completed = InklingExoIsaProtocol::finalize_span_output(
+            &worker.bank_resolution_policy(),
+            &turn_spec,
+            raw_span_out,
+        )
+        .map_err(HarnessInternalError::CoreProtocol)?;
+
+        let bank_spans = build_pen_span_windows(&completed.spans);
+        let channel = completed.mode;
+        let raw_payload = completed.action.raw_payload.clone();
+
+        let legal_now = {
+            let Some(node) = self.nodes.get(&actor_id) else {
+                return Err(SchedulerError::UnknownActor { actor: actor_id });
+            };
+            legal_channels(&node.episode.epistemic)
+        };
+
+        let parsed_res = if !legal_now.contains(channel) {
+            Err(ModelVisibleToolError::IllegalToolCall {
+                tool: channel.as_str().to_string(),
+                detail: "channel is epistemically sealed in current state".to_string(),
+            })
+        } else {
+            parse_channel_payload(channel, &raw_payload)
+        };
+
+        let mut scheduler_turn_outcome = ActorTurnOutcome::Continued {
+            actor: actor_id.clone(),
+        };
+        let mut defer_parent_integration: Option<RespondRequest> = None;
+        let mut defer_child_escalation: Option<EscalateRequest> = None;
+        let mut should_prefill_obs = true;
+
+        let (parsed_call_opt, tool_outcome) = match parsed_res {
+            Err(model_err) => {
+                let out = ExoToolOutcome::ModelError {
+                    channel,
+                    error: model_err,
+                };
+                if let Some(node) = self.nodes.get_mut(&actor_id) {
+                    let rec = build_turn_record_for_completed(
+                        turn_id,
+                        pre_snap,
+                        post_snap,
+                        &completed,
+                        placeholder_call_for_decode_failure(channel, &raw_payload),
+                        out.clone(),
+                    );
+                    node.episode.context_tree.children.push(RoseTree {
+                        label: ContextNode::TurnRecord(Box::new(rec)),
+                        children: Vec::new(),
+                    });
+                }
+                (None, out)
+            }
+            Ok(ExoToolCall::Fold(fold_req)) => {
+                let call_val = ExoToolCall::Fold(fold_req.clone());
+                match parse_fold_program(&fold_req.script) {
+                    Err(err) => {
+                        let out = ExoToolOutcome::ModelError {
+                            channel: ExoChannel::Fold,
+                            error: err,
+                        };
+                        if let Some(node) = self.nodes.get_mut(&actor_id) {
+                            let rec = build_turn_record_for_completed(
+                                turn_id,
+                                pre_snap,
+                                post_snap,
+                                &completed,
+                                call_val.clone(),
+                                out.clone(),
+                            );
+                            node.episode.context_tree.children.push(RoseTree {
+                                label: ContextNode::TurnRecord(Box::new(rec)),
+                                children: Vec::new(),
+                            });
+                        }
+                        (Some(call_val), out)
+                    }
+                    Ok(prog) => {
+                        self.sandbox.select_actor(actor_id.actor_id())?;
+                        let pin_cache =
+                            resolve_fold_pin_cache(&self.sandbox, &prog.statements).await?;
+                        let before_tree = self
+                            .nodes
+                            .get(&actor_id)
+                            .map(|n| n.episode.context_tree.clone())
+                            .ok_or_else(|| SchedulerError::UnknownActor {
+                                actor: actor_id.clone(),
+                            })?;
+                        let eval_res = evaluate_fold_program(
+                            &before_tree,
+                            &prog,
+                            |spec| {
+                                pin_cache
+                                    .iter()
+                                    .find(|(s, _)| s == spec)
+                                    .map(|(_, r)| r.clone())
+                                    .unwrap_or_else(|| {
+                                        Err(ModelVisibleToolError::PathNotFound {
+                                            path: spec.path.to_string(),
+                                        })
+                                    })
+                            },
+                            |txt| Ok(encode_plain_utf8_bytes(txt)),
+                        );
+                        match eval_res {
+                            Err(err) => {
+                                let out = ExoToolOutcome::ModelError {
+                                    channel: ExoChannel::Fold,
+                                    error: err,
+                                };
+                                if let Some(node) = self.nodes.get_mut(&actor_id) {
+                                    let rec = build_turn_record_for_completed(
+                                        turn_id,
+                                        pre_snap,
+                                        post_snap,
+                                        &completed,
+                                        call_val.clone(),
+                                        out.clone(),
+                                    );
+                                    node.episode.context_tree.children.push(RoseTree {
+                                        label: ContextNode::TurnRecord(Box::new(rec)),
+                                        children: Vec::new(),
+                                    });
+                                }
+                                (Some(call_val), out)
+                            }
+                            Ok(after_tree) => {
+                                let splice_plan =
+                                    compute_collar4_splice_plan(&before_tree, &after_tree);
+                                worker.select_kv_slot(kv_slot.as_str());
+                                worker.splice_kv_slot(
+                                    splice_plan.wire_spec,
+                                    splice_plan.replacement_spans,
+                                    Some(SnapshotId::new(format!("{kv_slot}_fold_t{turn_idx_u32}"))),
+                                )?;
+                                should_prefill_obs = false;
+                                if let Some(node) = self.nodes.get_mut(&actor_id) {
+                                    node.episode.context_tree = after_tree;
+                                }
+                                let digest = self.sandbox.tracked_tree_digest().await?;
+                                (
+                                    Some(call_val),
+                                    ExoToolOutcome::Ok {
+                                        channel: ExoChannel::Fold,
+                                        rendered_wire_body: "context folded".to_string(),
+                                        tracked_tree_mutated: false,
+                                        tracked_diff_nonempty_vs_base: digest.non_empty_vs_base,
+                                        verification_passed: false,
+                                        touched_paths: Vec::new(),
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(ExoToolCall::Rewind(rewind_req)) => {
+                let call_val = ExoToolCall::Rewind(rewind_req.clone());
+                self.sandbox.select_actor(actor_id.actor_id())?;
+                match execute_exo_tool_call(&mut self.sandbox, turn_id, &call_val).await? {
+                    Err(err) => {
+                        let out = ExoToolOutcome::ModelError {
+                            channel: ExoChannel::Rewind,
+                            error: err,
+                        };
+                        if let Some(node) = self.nodes.get_mut(&actor_id) {
+                            let rec = build_turn_record_for_completed(
+                                turn_id,
+                                pre_snap,
+                                post_snap,
+                                &completed,
+                                call_val.clone(),
+                                out.clone(),
+                            );
+                            node.episode.context_tree.children.push(RoseTree {
+                                label: ContextNode::TurnRecord(Box::new(rec)),
+                                children: Vec::new(),
+                            });
+                        }
+                        (Some(call_val), out)
+                    }
+                    Ok(ok_out) => {
+                        let before_tree = self
+                            .nodes
+                            .get(&actor_id)
+                            .map(|n| n.episode.context_tree.clone())
+                            .ok_or_else(|| SchedulerError::UnknownActor {
+                                actor: actor_id.clone(),
+                            })?;
+                        let mut rewound_tree = rewind_tree_to_turn_in_sandbox(
+                            &self.sandbox,
+                            &before_tree,
+                            rewind_req.to_turn,
+                        )
+                        .await?;
+                        let rec = build_turn_record_for_completed(
+                            turn_id,
+                            None,
+                            Some(SnapshotId::new(format!(
+                                "{kv_slot}_rewind_t{turn_idx_u32}"
+                            ))),
+                            &completed,
+                            call_val.clone(),
+                            ok_out.clone(),
+                        );
+                        rewound_tree.children.push(RoseTree {
+                            label: ContextNode::TurnRecord(Box::new(rec)),
+                            children: Vec::new(),
+                        });
+                        worker.select_kv_slot(kv_slot.as_str());
+                        if let Ok(replay_plan) =
+                            compute_snapshot_replay_plan(&before_tree, &rewound_tree)
+                        {
+                            worker.replay_from_snapshot(
+                                replay_plan.snapshot_id,
+                                replay_plan.prefix_unchanged_tokens,
+                                replay_plan.suffix_spans,
+                                Some(SnapshotId::new(format!(
+                                    "{kv_slot}_rewind_t{turn_idx_u32}"
+                                ))),
+                            )?;
+                            should_prefill_obs = false;
+                        }
+                        if let Some(node) = self.nodes.get_mut(&actor_id) {
+                            node.episode.context_tree = rewound_tree;
+                        }
+                        (Some(call_val), ok_out)
+                    }
+                }
+            }
+            Ok(ExoToolCall::Fork(fork_req)) => {
+                let summary_body = self
+                    .handle_fork_request(worker, &actor_id, &fork_req)
+                    .await?;
+                self.sandbox.select_actor(actor_id.actor_id())?;
+                let digest = self.sandbox.tracked_tree_digest().await?;
+                let call_val = ExoToolCall::Fork(fork_req.clone());
+                let out = ExoToolOutcome::Ok {
+                    channel: ExoChannel::Fork,
+                    rendered_wire_body: summary_body,
+                    tracked_tree_mutated: false,
+                    tracked_diff_nonempty_vs_base: digest.non_empty_vs_base,
+                    verification_passed: false,
+                    touched_paths: Vec::new(),
+                };
+                if let Some(node) = self.nodes.get_mut(&actor_id) {
+                    let rec = build_turn_record_for_completed(
+                        turn_id,
+                        pre_snap,
+                        post_snap,
+                        &completed,
+                        call_val.clone(),
+                        out.clone(),
+                    );
+                    node.episode.context_tree.children.push(RoseTree {
+                        label: ContextNode::TurnRecord(Box::new(rec)),
+                        children: Vec::new(),
+                    });
+                    node.status = ActorRunStatus::WaitingForChildren;
+                }
+                scheduler_turn_outcome = ActorTurnOutcome::RequestedFork {
+                    parent: actor_id.clone(),
+                    request: fork_req,
+                };
+                (Some(call_val), out)
+            }
+            Ok(ExoToolCall::MsgSubagent(msg_req)) => {
+                // First rebase active children if parent sealed an updated `@scaffold` commit!
+                self.rebase_children_if_parent_advanced(&actor_id).await?;
+
+                let active_children = self
+                    .nodes
+                    .get(&actor_id)
+                    .map(|n| n.active_children.clone())
+                    .ok_or_else(|| SchedulerError::UnknownActor {
+                        actor: actor_id.clone(),
+                    })?;
+
+                for target_raw in msg_req.to.as_slice() {
+                    let target_id = ActorNodeId(target_raw.clone());
+                    if !active_children.contains(&target_id) {
+                        return Err(SchedulerError::UnknownActor { actor: target_id });
+                    }
+                }
+
+                // Apply `grant_paths` lease widening and validate disjointness across siblings!
+                if !msg_req.grant_paths.is_empty() {
+                    let mut updated_leases: Vec<(ActorNodeId, WorkspaceLease)> = Vec::new();
+                    let mut fork_kind = ExoForkKind::Subtasks;
+                    for sib_id in &active_children {
+                        let Some(sib_node) = self.nodes.get(sib_id) else {
+                            continue;
+                        };
+                        fork_kind = sib_node.fork_kind;
+                        let mut next_lease = sib_node.lease.clone();
+                        if msg_req.to.as_slice().contains(sib_id.actor_id()) {
+                            next_lease.read_only = false;
+                            match &mut next_lease.owned_paths {
+                                OwnedPathSet::Unrestricted => {}
+                                OwnedPathSet::Prefixes(set) => {
+                                    for p in &msg_req.grant_paths {
+                                        set.insert(p.clone());
+                                    }
+                                }
+                            }
+                        }
+                        updated_leases.push((sib_id.clone(), next_lease));
+                    }
+                    validate_disjoint_sibling_leases(fork_kind, &updated_leases)?;
+                    for (sib_id, next_lease) in updated_leases {
+                        self.sandbox
+                            .set_actor_lease(sib_id.actor_id(), next_lease.clone())?;
+                        if let Some(sib_node) = self.nodes.get_mut(&sib_id) {
+                            sib_node.lease = next_lease;
+                        }
+                    }
+                }
+
+                for target_raw in msg_req.to.as_slice() {
+                    let target_id = ActorNodeId(target_raw.clone());
+                    if let Some(child_node) = self.nodes.get_mut(&target_id) {
+                        child_node
+                            .inbound_mailbox
+                            .push(SupervisorMailboxMsg::FromParent {
+                                from: actor_id.clone(),
+                                directive: msg_req.directive.clone(),
+                                granted_paths: msg_req.grant_paths.clone(),
+                            });
+                        if child_node.status == ActorRunStatus::SuspendedOnParent {
+                            child_node.status = ActorRunStatus::Runnable;
+                        }
+                    }
+                }
+
+                // If parent still has active children and none remain suspended on parent, yield back to children.
+                let still_has_suspended = active_children.iter().any(|cid| {
+                    self.nodes
+                        .get(cid)
+                        .is_some_and(|c| c.status == ActorRunStatus::SuspendedOnParent)
+                });
+                self.sandbox.select_actor(actor_id.actor_id())?;
+                let digest = self.sandbox.tracked_tree_digest().await?;
+                let call_val = ExoToolCall::MsgSubagent(msg_req.clone());
+                let out = ExoToolOutcome::Ok {
+                    channel: ExoChannel::MsgSubagent,
+                    rendered_wire_body: format!(
+                        "dispatched directive to {} subagent(s)",
+                        msg_req.to.as_slice().len()
+                    ),
+                    tracked_tree_mutated: false,
+                    tracked_diff_nonempty_vs_base: digest.non_empty_vs_base,
+                    verification_passed: false,
+                    touched_paths: Vec::new(),
+                };
+                if let Some(parent_node) = self.nodes.get_mut(&actor_id) {
+                    let rec = build_turn_record_for_completed(
+                        turn_id,
+                        pre_snap,
+                        post_snap,
+                        &completed,
+                        call_val.clone(),
+                        out.clone(),
+                    );
+                    parent_node.episode.context_tree.children.push(RoseTree {
+                        label: ContextNode::TurnRecord(Box::new(rec)),
+                        children: Vec::new(),
+                    });
+                    if !parent_node.active_children.is_empty()
+                        && !still_has_suspended
+                        && parent_node.inbound_mailbox.is_empty()
+                    {
+                        parent_node.status = ActorRunStatus::WaitingForChildren;
+                    }
+                }
+                scheduler_turn_outcome = ActorTurnOutcome::SentSubagentMessages {
+                    parent: actor_id.clone(),
+                    request: msg_req,
+                };
+                (Some(call_val), out)
+            }
+            Ok(ExoToolCall::MsgParent(msg_req)) => {
+                let parent_id = self
+                    .nodes
+                    .get(&actor_id)
+                    .and_then(|n| n.parent.clone())
+                    .ok_or_else(|| {
+                        SchedulerError::Harness(HarnessInternalError::InvalidStateTransition {
+                            detail: format!("actor `{actor_id}` has no supervisor for MsgParent"),
+                        })
+                    })?;
+
+                if let Some(parent_node) = self.nodes.get_mut(&parent_id) {
+                    parent_node
+                        .inbound_mailbox
+                        .push(SupervisorMailboxMsg::FromChild {
+                            child: actor_id.clone(),
+                            request: msg_req.clone(),
+                        });
+                    if parent_node.status == ActorRunStatus::WaitingForChildren {
+                        parent_node.status = ActorRunStatus::Runnable;
+                    }
+                }
+
+                self.sandbox.select_actor(actor_id.actor_id())?;
+                let digest = self.sandbox.tracked_tree_digest().await?;
+                let call_val = ExoToolCall::MsgParent(msg_req.clone());
+                let out = ExoToolOutcome::Ok {
+                    channel: ExoChannel::MsgParent,
+                    rendered_wire_body: format!(
+                        "delivered message to supervisor `{parent_id}` (blocking={})",
+                        msg_req.blocking
+                    ),
+                    tracked_tree_mutated: false,
+                    tracked_diff_nonempty_vs_base: digest.non_empty_vs_base,
+                    verification_passed: false,
+                    touched_paths: Vec::new(),
+                };
+                if let Some(child_node) = self.nodes.get_mut(&actor_id) {
+                    let rec = build_turn_record_for_completed(
+                        turn_id,
+                        pre_snap,
+                        post_snap,
+                        &completed,
+                        call_val.clone(),
+                        out.clone(),
+                    );
+                    child_node.episode.context_tree.children.push(RoseTree {
+                        label: ContextNode::TurnRecord(Box::new(rec)),
+                        children: Vec::new(),
+                    });
+                    if msg_req.blocking {
+                        child_node.status = ActorRunStatus::SuspendedOnParent;
+                    }
+                }
+                scheduler_turn_outcome = ActorTurnOutcome::SentParentMessage {
+                    child: actor_id.clone(),
+                    request: msg_req,
+                };
+                (Some(call_val), out)
+            }
+            Ok(ExoToolCall::Escalate(esc_req)) => {
+                self.sandbox.select_actor(actor_id.actor_id())?;
+                let digest = self.sandbox.tracked_tree_digest().await?;
+                let call_val = ExoToolCall::Escalate(esc_req.clone());
+                let out = ExoToolOutcome::Ok {
+                    channel: ExoChannel::Escalate,
+                    rendered_wire_body: esc_req.blocker.clone(),
+                    tracked_tree_mutated: false,
+                    tracked_diff_nonempty_vs_base: digest.non_empty_vs_base,
+                    verification_passed: false,
+                    touched_paths: Vec::new(),
+                };
+                if let Some(node) = self.nodes.get_mut(&actor_id) {
+                    let rec = build_turn_record_for_completed(
+                        turn_id,
+                        pre_snap,
+                        post_snap,
+                        &completed,
+                        call_val.clone(),
+                        out.clone(),
+                    );
+                    node.episode.context_tree.children.push(RoseTree {
+                        label: ContextNode::TurnRecord(Box::new(rec)),
+                        children: Vec::new(),
+                    });
+                }
+                should_prefill_obs = false;
+                defer_child_escalation = Some(esc_req.clone());
+                scheduler_turn_outcome = ActorTurnOutcome::Escalated {
+                    actor: actor_id.clone(),
+                    escalation: esc_req,
+                };
+                (Some(call_val), out)
+            }
+            Ok(ExoToolCall::Respond(resp_req)) => {
+                self.sandbox.select_actor(actor_id.actor_id())?;
+                let exec_res = execute_exo_tool_call(
+                    &mut self.sandbox,
+                    turn_id,
+                    &ExoToolCall::Respond(resp_req.clone()),
+                )
+                .await?;
+                let call_val = ExoToolCall::Respond(resp_req.clone());
+                let out = match exec_res {
+                    Ok(ok_out) => ok_out,
+                    Err(err) => ExoToolOutcome::ModelError {
+                        channel: ExoChannel::Respond,
+                        error: err,
+                    },
+                };
+                if let Some(node) = self.nodes.get_mut(&actor_id) {
+                    let rec = build_turn_record_for_completed(
+                        turn_id,
+                        pre_snap,
+                        post_snap,
+                        &completed,
+                        call_val.clone(),
+                        out.clone(),
+                    );
+                    node.episode.context_tree.children.push(RoseTree {
+                        label: ContextNode::TurnRecord(Box::new(rec)),
+                        children: Vec::new(),
+                    });
+                }
+                should_prefill_obs = false;
+                if matches!(out, ExoToolOutcome::Ok { .. }) {
+                    defer_parent_integration = Some(resp_req.clone());
+                    scheduler_turn_outcome = ActorTurnOutcome::Responded {
+                        actor: actor_id.clone(),
+                        response: resp_req,
+                    };
+                }
+                (Some(call_val), out)
+            }
+            Ok(
+                local_call @ (ExoToolCall::Read(_)
+                | ExoToolCall::Rg(_)
+                | ExoToolCall::Edit(_)
+                | ExoToolCall::Bash(_)
+                | ExoToolCall::Python(_)
+                | ExoToolCall::Commit(_)),
+            ) => {
+                self.sandbox.select_actor(actor_id.actor_id())?;
+                let exec_res =
+                    execute_exo_tool_call(&mut self.sandbox, turn_id, &local_call).await?;
+                let ch = local_call.channel();
+                let out = match exec_res {
+                    Ok(ok_out) => ok_out,
+                    Err(err) => ExoToolOutcome::ModelError {
+                        channel: ch,
+                        error: err,
+                    },
+                };
+                if let Some(node) = self.nodes.get_mut(&actor_id) {
+                    let rec = build_turn_record_for_completed(
+                        turn_id,
+                        pre_snap,
+                        post_snap,
+                        &completed,
+                        local_call.clone(),
+                        out.clone(),
+                    );
+                    node.episode.context_tree.children.push(RoseTree {
+                        label: ContextNode::TurnRecord(Box::new(rec)),
+                        children: Vec::new(),
+                    });
+                }
+                // Auto-rebase active children whenever supervisor seals a `Commit`!
+                if matches!(local_call, ExoToolCall::Commit(_))
+                    && matches!(out, ExoToolOutcome::Ok { .. })
+                {
+                    self.rebase_children_if_parent_advanced(&actor_id).await?;
+                }
+                (Some(local_call), out)
+            }
+        };
+
+        if should_prefill_obs {
+            Self::prefill_tool_observation_on_slot(worker, &kv_slot, &tool_outcome)?;
+        }
+
+        // Advance actor's pure coalgebra state!
+        self.sandbox.select_actor(actor_id.actor_id())?;
+        let sealed_checkpoints = u32::try_from(self.sandbox.checkpoints().len()).unwrap_or(u32::MAX);
+        let posture_after = {
+            let Some(node) = self.nodes.get_mut(&actor_id) else {
+                return Err(SchedulerError::UnknownActor { actor: actor_id });
+            };
+            let collapsible = count_turn_records_in_tree(&node.episode.context_tree);
+            let event = match (&parsed_call_opt, &tool_outcome) {
+                (_, ExoToolOutcome::ModelError { channel: ch, .. }) => {
+                    ExoTransitionEvent::ModelVisibleError { channel: *ch }
+                }
+                (None, ExoToolOutcome::Ok { channel: ch, .. }) => {
+                    ExoTransitionEvent::ModelVisibleError { channel: *ch }
+                }
+                (
+                    Some(call),
+                    ExoToolOutcome::Ok {
+                        tracked_tree_mutated,
+                        tracked_diff_nonempty_vs_base,
+                        verification_passed,
+                        ..
+                    },
+                ) => match call {
+                    ExoToolCall::Read(_) => ExoTransitionEvent::ReadCompleted,
+                    ExoToolCall::Rg(_) => ExoTransitionEvent::RgCompleted,
+                    ExoToolCall::Edit(_) => ExoTransitionEvent::EditApplied {
+                        tracked_diff_nonempty_vs_base: *tracked_diff_nonempty_vs_base,
+                    },
+                    ExoToolCall::Bash(_) => ExoTransitionEvent::BashCompleted {
+                        exit_ok: tool_outcome.command_succeeded(),
+                        tracked_tree_mutated_during_cmd: *tracked_tree_mutated,
+                        tracked_diff_nonempty_vs_base: *tracked_diff_nonempty_vs_base,
+                    },
+                    ExoToolCall::Python(_) => ExoTransitionEvent::PythonCompleted {
+                        exit_ok: tool_outcome.command_succeeded(),
+                        tracked_tree_mutated_during_cmd: *tracked_tree_mutated,
+                        tracked_diff_nonempty_vs_base: *tracked_diff_nonempty_vs_base,
+                    },
+                    ExoToolCall::Fold(_) => ExoTransitionEvent::FoldCompleted {
+                        remaining_collapsible_turns: collapsible,
+                    },
+                    ExoToolCall::Commit(_) => ExoTransitionEvent::CommitSealed {
+                        tracked_diff_nonempty_vs_base: *tracked_diff_nonempty_vs_base,
+                        sealed_checkpoints_available: sealed_checkpoints,
+                    },
+                    ExoToolCall::Rewind(_) => ExoTransitionEvent::RewindRestored {
+                        restored_posture: if !*tracked_diff_nonempty_vs_base {
+                            WorktreePosture::Clean
+                        } else if *verification_passed {
+                            WorktreePosture::VerifiedDiff
+                        } else {
+                            WorktreePosture::DirtyUnverified
+                        },
+                        sealed_checkpoints_available: sealed_checkpoints,
+                        remaining_collapsible_turns: collapsible,
+                    },
+                    ExoToolCall::Fork(req) => ExoTransitionEvent::ForkSpawned {
+                        spawned_children: u32::try_from(req.subtasks.as_slice().len()).unwrap_or(1),
+                    },
+                    ExoToolCall::MsgSubagent(_) => ExoTransitionEvent::MsgSubagentSent,
+                    ExoToolCall::MsgParent(_) => ExoTransitionEvent::MsgParentSent,
+                    ExoToolCall::Escalate(_) => ExoTransitionEvent::Escalated,
+                    ExoToolCall::Respond(_) => ExoTransitionEvent::RespondSubmitted,
+                },
+            };
+            node.episode.epistemic = advance(node.episode.epistemic.clone(), &event)?;
+            node.episode.epistemic.posture
+        };
+
+        let post_digest = self.sandbox.tracked_tree_digest().await?;
+        let global_step = self.total_turns_executed;
+        self.total_turns_executed = self.total_turns_executed.saturating_add(1);
+
+        self.turn_records.push(ActorTurnStreamRecord {
+            global_step,
+            actor_id: actor_id.actor_id().clone(),
+            turn_id,
+            role_stance,
+            channel,
+            bank_spans,
+            pre_turn_jj_op_id: pre_digest.jj_op_id,
+            jj_op_id: post_digest.jj_op_id,
+            jj_commit_id: post_digest.jj_commit_id,
+            rng_seed,
+            posture_after,
+            outcome_ok: tool_outcome.is_ok(),
+        });
+
+        if let Some(resp_req) = defer_parent_integration {
+            self.integrate_completed_child(worker, &actor_id, &resp_req)
+                .await?;
+        }
+        if let Some(esc_req) = defer_child_escalation {
+            self.handle_child_escalation(worker, &actor_id, &esc_req)
+                .await?;
+        }
+
+        // Ensure `sandbox` active actor ends on `root` whenever root is runnable or terminal so
+        // callers extracting patches from `sandbox` observe root's integrated workspace directly.
+        let _ = self.sandbox.select_actor(self.root_id.actor_id());
+
+        Ok(Some(scheduler_turn_outcome))
+    }
+
+    /// Drive turns across the actor tree until `root` reaches `Completed` / `Escalated` or
+    /// `config.max_total_turns` is exhausted, streaming every turn to `on_turn`.
+    pub async fn run_until_root_done_with<W: WorkerTransport + ?Sized>(
+        &mut self,
+        worker: &mut W,
+        mut on_turn: impl FnMut(&ActorTurnStreamRecord),
+    ) -> Result<SchedulerRunReceipt, SchedulerError> {
+        while !self.is_root_terminal() && self.total_turns_executed < self.config.max_total_turns {
+            let prev_len = self.turn_records.len();
+            let stepped = self.step_next_turn(worker).await?;
+            if self.turn_records.len() > prev_len {
+                for rec in &self.turn_records[prev_len..] {
+                    on_turn(rec);
+                }
+            }
+            if stepped.is_none() {
+                break;
+            }
+        }
+
+        let _ = self.sandbox.select_actor(self.root_id.actor_id());
+        let Some(root_node) = self.nodes.get(&self.root_id) else {
+            return Err(SchedulerError::UnknownActor {
+                actor: self.root_id.clone(),
+            });
+        };
+        let exhausted_turn_budget =
+            !self.is_root_terminal() && self.total_turns_executed >= self.config.max_total_turns;
+
+        Ok(SchedulerRunReceipt {
+            root_id: self.root_id.clone(),
+            root_status: root_node.status.clone(),
+            final_root_epistemic: root_node.episode.epistemic.clone(),
+            final_root_context_tree: root_node.episode.context_tree.clone(),
+            total_turns_executed: self.total_turns_executed,
+            turn_records: self.turn_records.clone(),
+            exhausted_turn_budget,
+        })
+    }
+
+    /// Drive turns across the actor tree until `root` finishes or `max_total_turns` is reached.
+    pub async fn run_until_root_done<W: WorkerTransport + ?Sized>(
+        &mut self,
+        worker: &mut W,
+    ) -> Result<SchedulerRunReceipt, SchedulerError> {
+        self.run_until_root_done_with(worker, |_| {}).await
+    }
+}

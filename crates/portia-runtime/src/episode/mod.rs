@@ -10,8 +10,9 @@ mod types;
 
 pub use coalgebra::{
     EpisodeConsumeCont, EpisodeEnvCoalgebra, EpisodeExecCont, EpisodeLedger, EpisodePrefillCont,
-    EpisodeReplayCont, EpisodeSampleCont, EpisodeSpanCont, EpisodeStep, EpisodeSuspendedAskCont,
-    ExecActionDemand, ExecActionReply, ReplayFromSnapshotDemand, ReplayFromSnapshotReply,
+    EpisodeReplayCont, EpisodeSampleCont, EpisodeSpanCont, EpisodeSpliceCont, EpisodeStep,
+    EpisodeSuspendedAskCont, ExecActionDemand, ExecActionReply, ReplayFromSnapshotDemand,
+    ReplayFromSnapshotReply, SpliceKvSlotDemand, SpliceKvSlotReply,
 };
 pub use cycle::{
     attach_session_error, emit_session_outcome_stderr, summarize_session_outcome, CycleModePolicy,

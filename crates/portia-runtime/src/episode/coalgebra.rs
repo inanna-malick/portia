@@ -13,7 +13,9 @@ use crate::episode::{EpisodeConfig, SessionEvent, SessionSummaryReceipt, TurnCyc
 use crate::error::RuntimeError;
 use crate::wire::{EpisodeSpanKind, EpisodeWireSpan};
 use portia_compiler::wire_layer::{LayerMap, SiteMap};
-pub use portia_core::machine::{ReplayFromSnapshotDemand, ReplayFromSnapshotReply};
+pub use portia_core::machine::{
+    ReplayFromSnapshotDemand, ReplayFromSnapshotReply, SpliceKvSlotDemand, SpliceKvSlotReply,
+};
 use portia_core::machine::{
     CoalgebraDomainEnv, ConsumeTokenDemand, ConsumeTokenReply, GenerateSpanDemand,
     GenerateSpanReply, IndexedContinuation, PrefillDemand, PrefillReply, SampleTokenDemand,
@@ -57,6 +59,14 @@ pub trait EpisodeEnvCoalgebra<P: WireProtocol>: Sized {
         ledger: &EpisodeLedger<P, Self::Observation>,
     ) -> TurnStepDisposition;
 
+    /// Optional `ADR-08` `4`-token `ShortConv`-collared KV splice demand emitted after `Fold` before opening the next turn.
+    fn pending_kv_splice(
+        &mut self,
+        _observation: &Self::Observation,
+    ) -> Option<SpliceKvSlotDemand> {
+        None
+    }
+
     /// Optional `ADR-08` snapshot-replay demand emitted after `Fold` / `Rewind` before opening the next turn.
     fn pending_snapshot_replay(
         &mut self,
@@ -95,6 +105,13 @@ impl<P: WireProtocol, T: CoalgebraDomainEnv<P>> EpisodeEnvCoalgebra<P> for T {
         ledger: &EpisodeLedger<P, Self::Observation>,
     ) -> TurnStepDisposition {
         CoalgebraDomainEnv::classify_turn(self, completed, ledger.turn_index)
+    }
+
+    fn pending_kv_splice(
+        &mut self,
+        observation: &Self::Observation,
+    ) -> Option<SpliceKvSlotDemand> {
+        CoalgebraDomainEnv::take_pending_kv_splice(self, observation)
     }
 
     fn pending_snapshot_replay(
@@ -209,6 +226,12 @@ pub struct EpisodeSpanCont<P: WireProtocol, Obs, EnvState> {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct EpisodeReplayCont<P: WireProtocol, Obs, EnvState> {
+    pub env_state: EnvState,
+    pub ledger: EpisodeLedger<P, Obs>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EpisodeSpliceCont<P: WireProtocol, Obs, EnvState> {
     pub env_state: EnvState,
     pub ledger: EpisodeLedger<P, Obs>,
 }
@@ -647,9 +670,20 @@ impl<P: WireProtocol, Obs: EpisodeObservation<P>, EnvState: EpisodeEnvCoalgebra<
                             orient_req
                         }
                     }
-                    RelayPhase::ThinkingBody => role_req,
-                    RelayPhase::PostModePrefill | RelayPhase::PlanBody => {
-                        branch_plan_bank.unwrap_or(span.consumer_bank)
+                    RelayPhase::ThinkingBody => {
+                        if span.token_ids.last() == Some(&TOK_END_MESSAGE) {
+                            span.consumer_bank
+                        } else {
+                            role_req
+                        }
+                    }
+                    RelayPhase::PostModePrefill => branch_plan_bank.unwrap_or(span.consumer_bank),
+                    RelayPhase::PlanBody => {
+                        if span.token_ids.last() == Some(&TOK_END_MESSAGE) {
+                            span.consumer_bank
+                        } else {
+                            branch_plan_bank.unwrap_or(span.consumer_bank)
+                        }
                     }
                     RelayPhase::PostThinkingPrefill | RelayPhase::ModeLabel => orient_req,
                     RelayPhase::PostPlanPrefill => {
@@ -700,6 +734,17 @@ impl<P: WireProtocol, Obs: EpisodeObservation<P>, EnvState: EpisodeEnvCoalgebra<
     type Error = RuntimeError;
 
     fn resume(self, _reply: ReplayFromSnapshotReply) -> Result<Self::Step, Self::Error> {
+        open_next_turn_or_complete(self.env_state, self.ledger)
+    }
+}
+
+impl<P: WireProtocol, Obs: EpisodeObservation<P>, EnvState: EpisodeEnvCoalgebra<P, Observation = Obs>>
+    IndexedContinuation<SpliceKvSlotReply> for EpisodeSpliceCont<P, Obs, EnvState>
+{
+    type Step = EpisodeStep<P, Obs, EnvState>;
+    type Error = RuntimeError;
+
+    fn resume(self, _reply: SpliceKvSlotReply) -> Result<Self::Step, Self::Error> {
         open_next_turn_or_complete(self.env_state, self.ledger)
     }
 }
@@ -771,6 +816,13 @@ impl<P: WireProtocol, Obs: EpisodeObservation<P>, EnvState: EpisodeEnvCoalgebra<
                 env_state,
                 receipt: Box::new(receipt),
                 spans: ledger.spans,
+            });
+        }
+
+        if let Some(splice_req) = env_state.pending_kv_splice(&obs) {
+            return Ok(EpisodeStep::SpliceKvSlot {
+                req: splice_req,
+                cont: EpisodeSpliceCont { env_state, ledger },
             });
         }
 
@@ -910,6 +962,10 @@ pub enum EpisodeStep<P: WireProtocol = QwenChatMlProtocol, Obs = (), EnvState = 
     ReplayFromSnapshot {
         req: ReplayFromSnapshotDemand,
         cont: EpisodeReplayCont<P, Obs, EnvState>,
+    },
+    SpliceKvSlot {
+        req: SpliceKvSlotDemand,
+        cont: EpisodeSpliceCont<P, Obs, EnvState>,
     },
     ExecAction {
         req: ExecActionDemand<P>,

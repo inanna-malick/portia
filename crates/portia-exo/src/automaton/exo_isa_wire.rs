@@ -1,13 +1,17 @@
 //! Option C (`15`-token Special-Token ISA + intra-CoT `## {Op} Plan` gear-shift)
-//! [`ExoIsaBranchSpec`] lowering and strict duplicate-key-rejecting payload decoder (`0` I/O).
+//! [`ExoIsaBranchSpec`] lowering, Kleene-`*` `Fold` grammar + live `[kv=...]` HUD injection,
+//! and strict duplicate-key-rejecting payload decoder (`0` I/O).
 
 use super::LegalExoChannelSet;
+use crate::dom::{flatten_token_tape, ContextNode, ContextTree};
 use crate::error::{HarnessInternalError, ModelVisibleToolError};
-use crate::schema::{compile_tool_unordered_lark, exo_tool_schema, ExoToolSpec};
+use crate::schema::{
+    compile_fold_fluent_lark, compile_tool_unordered_lark, exo_tool_schema, ExoToolSpec,
+};
 use crate::types::{
     BashRequest, CommitRequest, EditRequest, EscalateRequest, ExoToolCall, FoldRequest,
     ForkRequest, MsgParentRequest, MsgSubagentRequest, PythonRequest, ReadRequest, RespondRequest,
-    RewindRequest, RgRequest,
+    RewindRequest, RgRequest, TurnId,
 };
 use portia_core::exo::{
     decode_strict_json_object, ExoChannel, ExoIsaBranchSpec, ExoPlanGearShiftSpec,
@@ -16,57 +20,112 @@ use portia_core::{CartridgeBank, GrammarCartridgeSpec};
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
-/// Default per-turn token budget for outbound tool JSON or Python payload spans.
+/// Default per-turn token budget for outbound tool JSON, `fold` eDSL, or Python payload spans.
 pub const DEFAULT_MAX_TOOL_PAYLOAD_TOKENS: usize = 4_096;
 
 /// Default per-turn token budget for intra-CoT `## {Op} Plan` gear-shift spans.
 pub const DEFAULT_MAX_PLAN_GEAR_TOKENS: usize = 512;
 
-fn cached_exo_json_grammar(channel: ExoChannel) -> Result<GrammarCartridgeSpec, HarnessInternalError> {
+fn cached_exo_channel_grammar(
+    channel: ExoChannel,
+) -> Result<GrammarCartridgeSpec, HarnessInternalError> {
     static EXO_GRAMMARS: OnceLock<BTreeMap<ExoChannel, GrammarCartridgeSpec>> = OnceLock::new();
     if let Some(spec) = EXO_GRAMMARS.get().and_then(|map| map.get(&channel)) {
         return Ok(spec.clone());
     }
     let mut built = BTreeMap::new();
     for candidate in ExoChannel::ALL {
-        let def = exo_tool_schema(candidate);
-        let lark = compile_tool_unordered_lark(&def)?;
-        built.insert(candidate, lark.to_grammar_cartridge_spec());
+        let spec = match candidate {
+            ExoChannel::Python => GrammarCartridgeSpec::Unconstrained,
+            ExoChannel::Fold => compile_fold_fluent_lark().to_grammar_cartridge_spec(),
+            ExoChannel::Fork
+            | ExoChannel::Bash
+            | ExoChannel::Rewind
+            | ExoChannel::MsgSubagent
+            | ExoChannel::MsgParent
+            | ExoChannel::Respond
+            | ExoChannel::Read
+            | ExoChannel::Rg
+            | ExoChannel::Edit
+            | ExoChannel::Commit
+            | ExoChannel::Escalate => {
+                let def = exo_tool_schema(candidate);
+                compile_tool_unordered_lark(&def)?.to_grammar_cartridge_spec()
+            }
+        };
+        built.insert(candidate, spec);
     }
     let map = EXO_GRAMMARS.get_or_init(|| built);
     map.get(&channel)
         .cloned()
         .ok_or_else(|| HarnessInternalError::SchemaLowering {
-            detail: format!("missing cached Held-Karp grammar for channel `{channel}`"),
+            detail: format!("missing cached grammar for channel `{channel}`"),
         })
 }
 
+/// Option C intra-CoT `## {Op} Plan` headers auto-attached strictly onto the `6` high-consequence
+/// structural/coordination opcodes (`{Fork, Fold, Rewind, Commit, MsgParent, MsgSubagent}`),
+/// keeping workhorse coding opcodes (`{Read, Rg, Edit, Bash, Python, Escalate, Respond}`) on the
+/// zero-gear-shift fast-path.
 fn default_plan_header_for_channel(channel: ExoChannel) -> Option<&'static str> {
     match channel {
-        ExoChannel::Edit => Some("## Edit Plan\n"),
-        ExoChannel::Fold => Some("## Fold Plan\n"),
-        ExoChannel::Commit => Some("## Commit Plan\n"),
-        ExoChannel::Rewind => Some("## Rewind Plan\n"),
-        ExoChannel::Fork => Some("## Fork Plan\n"),
-        ExoChannel::Bash
-        | ExoChannel::Python
-        | ExoChannel::Read
+        ExoChannel::Fork => Some("\n\n## Fork Plan\n"),
+        ExoChannel::Fold => Some("\n\n## Fold Plan\n"),
+        ExoChannel::Rewind => Some("\n\n## Rewind Plan\n"),
+        ExoChannel::Commit => Some("\n\n## Commit Plan\n"),
+        ExoChannel::MsgParent => Some("\n\n## MsgParent Plan\n"),
+        ExoChannel::MsgSubagent => Some("\n\n## MsgSubagent Plan\n"),
+        ExoChannel::Read
         | ExoChannel::Rg
-        | ExoChannel::MsgSubagent
-        | ExoChannel::MsgParent
+        | ExoChannel::Edit
+        | ExoChannel::Bash
+        | ExoChannel::Python
         | ExoChannel::Escalate
         | ExoChannel::Respond => None,
     }
 }
 
-/// Lower `legal` into per-opcode [`ExoIsaBranchSpec`] descriptors for `InklingExoIsaProtocol`.
-///
-/// JSON opcodes (`11` channels) receive Held-Karp $2^N$ `LarkGrammar` (`start: ws obj_0 ws`,
-/// zero `{"name","args"}` wrapper), while text-mode `ExoChannel::Fold` (`200_056`) and
-/// `ExoChannel::Python` (`200_057`) run unconstrained free-text payloads.
-pub fn build_exo_isa_branches(
+/// Format the live `[kv=...]` HUD banner injected on `ExoChannel::Fold` (`PostPlanPrefill`).
+#[must_use]
+pub fn format_fold_kv_hud(
+    context_tree: Option<&ContextTree>,
+    turns_elapsed: u32,
+    collapsible_turns: u32,
+) -> String {
+    match context_tree {
+        Some(tree) => {
+            let total_tokens = flatten_token_tape(tree).total_tokens;
+            let live_turns: Vec<TurnId> = tree
+                .children
+                .iter()
+                .filter_map(|child| match &child.label {
+                    ContextNode::TurnRecord(rec) => Some(rec.turn_id),
+                    ContextNode::RootSession
+                    | ContextNode::Byte0System { .. }
+                    | ContextNode::UserGoal { .. }
+                    | ContextNode::FoldedSection { .. }
+                    | ContextNode::PinnedFileExcerpt { .. } => None,
+                })
+                .collect();
+            let turns_desc = match (live_turns.first(), live_turns.last()) {
+                (Some(first), Some(last)) if first == last => format!("{first}"),
+                (Some(first), Some(last)) => format!("{first}..={last}"),
+                _ => "none".to_string(),
+            };
+            format!(
+                "[kv={total_tokens} turns={turns_desc} collapsible={collapsible_turns}]\n"
+            )
+        }
+        None => format!("[kv=live turns_elapsed={turns_elapsed} collapsible={collapsible_turns}]\n"),
+    }
+}
+
+/// Lower `legal` into per-opcode [`ExoIsaBranchSpec`] descriptors with optional live `[kv=...]`
+/// HUD telemetry injected onto `ExoChannel::Fold`.
+pub fn build_exo_isa_branches_with_hud(
     legal: &LegalExoChannelSet,
     arm_visit41_deflator: bool,
+    fold_hud_context: Option<(&ContextTree, u32, u32)>,
 ) -> Result<Vec<ExoIsaBranchSpec>, HarnessInternalError> {
     if legal.is_empty() {
         return Err(HarnessInternalError::SchemaLowering {
@@ -76,32 +135,65 @@ pub fn build_exo_isa_branches(
 
     let mut branches = Vec::with_capacity(legal.len());
     for channel in legal.iter() {
-        let payload_grammar = if channel.uses_json_payload() {
-            cached_exo_json_grammar(channel)?
-        } else {
-            GrammarCartridgeSpec::Unconstrained
-        };
+        let payload_grammar = cached_exo_channel_grammar(channel)?;
+        let arm_for_channel = arm_visit41_deflator || channel == ExoChannel::Rewind;
         let plan_gear_shift =
             default_plan_header_for_channel(channel).map(|hdr| ExoPlanGearShiftSpec {
                 plan_bank: CartridgeBank::ExoPlan(channel),
                 section_header_markdown: hdr.to_string(),
                 max_plan_tokens: DEFAULT_MAX_PLAN_GEAR_TOKENS,
-                arm_visit41_deflator,
+                arm_visit41_deflator: arm_for_channel,
             });
+        let prefill_hud_text = (channel == ExoChannel::Fold).then(|| match fold_hud_context {
+            Some((tree, turns_elapsed, collapsible)) => {
+                format_fold_kv_hud(Some(tree), turns_elapsed, collapsible)
+            }
+            None => format_fold_kv_hud(None, 1, 1),
+        });
         branches.push(ExoIsaBranchSpec {
             channel,
             plan_gear_shift,
             payload_bank: CartridgeBank::ExoPayload(channel),
             payload_grammar,
             max_payload_tokens: DEFAULT_MAX_TOOL_PAYLOAD_TOKENS,
-            prefill_hud_text: None,
+            prefill_hud_text,
         });
     }
     Ok(branches)
 }
 
+/// Lower `legal` into per-opcode [`ExoIsaBranchSpec`] descriptors for `InklingExoIsaProtocol`.
+///
+/// - `11` JSON opcodes receive memoized Held-Karp $2^N$ `LarkGrammar` (`start: ws obj_0 ws`),
+/// - `ExoChannel::Fold` (`200_056`) receives the memoized Kleene-`*` `O(1)` cyclic `LarkGrammar`
+///   plus live `[kv=...]` `prefill_hud_text`,
+/// - `ExoChannel::Python` (`200_057`) runs unconstrained free-text Python REPL cells,
+/// - `{Fork, Fold, Rewind, Commit, MsgParent, MsgSubagent}` auto-attach `ExoPlanGearShiftSpec`
+///   with `arm_visit41_deflator = true` on `Rewind` or `consecutive_check_failures >= 2`.
+pub fn build_exo_isa_branches(
+    legal: &LegalExoChannelSet,
+    arm_visit41_deflator: bool,
+) -> Result<Vec<ExoIsaBranchSpec>, HarnessInternalError> {
+    build_exo_isa_branches_with_hud(legal, arm_visit41_deflator, None)
+}
+
+fn strip_leading_fold_hud(raw: &str) -> &str {
+    let mut cur = raw.trim_start();
+    while cur.starts_with("[kv=") {
+        let Some(close_idx) = cur.find(']') else {
+            break;
+        };
+        if cur[..close_idx].contains('\n') {
+            break;
+        }
+        cur = cur[close_idx + 1..].trim_start();
+    }
+    cur
+}
+
 /// Parse and validate an [`ExoChannel`] payload into a typed [`ExoToolCall`], rejecting duplicate
-/// JSON keys, unknown fields, and invalid argument ranges.
+/// JSON keys, unknown fields, and invalid argument ranges while keeping `Fold` permissive for both
+/// fluent builder chains (with optional `[kv=...]` HUD banner) and JSON `{"script":"..."}`.
 pub fn parse_channel_payload(
     channel: ExoChannel,
     raw_payload: &str,
@@ -134,18 +226,22 @@ pub fn parse_channel_payload(
                 detail: "fold payload must not contain NUL bytes".to_string(),
             });
         }
-        if raw_payload.trim_start().starts_with('{') {
-            if let Ok(args) = decode_strict_json_object(raw_payload) {
-                return FoldRequest::decode_strict(&args).map(ExoToolCall::Fold);
-            }
+        let body = strip_leading_fold_hud(raw_payload);
+        if body.starts_with('{') {
+            let args = decode_strict_json_object(body).map_err(|err| {
+                ModelVisibleToolError::InvalidToolJson {
+                    detail: err.to_string(),
+                }
+            })?;
+            return FoldRequest::decode_strict(&args).map(ExoToolCall::Fold);
         }
-        if raw_payload.trim().is_empty() {
+        if body.trim().is_empty() {
             return Err(ModelVisibleToolError::InvalidToolJson {
                 detail: "fold script payload must be non-empty".to_string(),
             });
         }
         return Ok(ExoToolCall::Fold(FoldRequest {
-            script: raw_payload.to_string(),
+            script: body.to_string(),
         }));
     }
 

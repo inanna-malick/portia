@@ -7,18 +7,23 @@ pub mod exo_isa_wire;
 
 pub use coalgebra::{advance, legal_channels};
 pub use exo_isa_wire::{
-    build_exo_isa_branches, parse_channel_payload, DEFAULT_MAX_TOOL_PAYLOAD_TOKENS,
+    build_exo_isa_branches, build_exo_isa_branches_with_hud, format_fold_kv_hud,
+    parse_channel_payload, DEFAULT_MAX_PLAN_GEAR_TOKENS, DEFAULT_MAX_TOOL_PAYLOAD_TOKENS,
 };
 
-use crate::dom::snapshot_cursor::{pending_snapshot_replay_plan, stamp_tail_post_replay_snapshot};
-use crate::dom::ContextTree;
+use crate::dom::snapshot_cursor::{
+    pending_collar4_splice_from_tree, pending_snapshot_replay_plan, stamp_tail_post_replay_snapshot,
+};
+use crate::dom::{
+    compute_collar4_splice_plan, evaluate_fold_program, Collar4SplicePlan, ContextTree, FoldProgram,
+};
 use crate::error::ModelVisibleToolError;
-use crate::types::ExoToolOutcome;
+use crate::types::{ExoToolOutcome, FileSpanExcerpt, LineSpanSpec};
 use portia_core::exo::{
     ExoChannel, ExoRoleEnvelope, ExoSamplingParams, FramedWireTokens, PlainBpeTokens, SnapshotId,
     TmlReasoningEffort, Visit41DeflationWireSpec, DEFAULT_EXO_MAX_TURN_TOKENS,
 };
-use portia_core::machine::ReplayFromSnapshotDemand;
+use portia_core::machine::{ReplayFromSnapshotDemand, SpliceKvSlotDemand};
 use portia_core::relay::protocol::{ExoIsaTurnRequestSpec, InklingExoIsaProtocol};
 use portia_core::relay::CompletedRelayTurn;
 use portia_core::{
@@ -64,10 +69,19 @@ pub enum WorktreePosture {
     IntegrationUnverified,
 }
 
+impl WorktreePosture {
+    /// True when the working copy carries unverified or check-failed local mutations
+    /// (`DirtyUnverified | DirtyCheckFailed`), sealing `Fork` until committed or verified.
+    #[must_use]
+    pub const fn is_dirty(self) -> bool {
+        matches!(self, Self::DirtyUnverified | Self::DirtyCheckFailed)
+    }
+}
+
 /// Complete prompt-free (`∀prompt`) epistemic & topological state of an `Exo` actor node.
 ///
-/// Freeform coding (`Read, Rg, Bash, Python, Edit, Commit, Escalate`) is open from Turn 0 in
-/// `ReadWrite` mode with zero `workspace_observed` nanny locks.
+/// Freeform coding (`Read, Rg, Bash, Python, Edit, Commit, Escalate`, plus `Fork` when non-dirty)
+/// is open from Turn 0 in `ReadWrite` mode with zero `workspace_observed` nanny locks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExoEpistemicState {
     pub access_mode: SessionAccessMode,
@@ -85,6 +99,8 @@ pub struct ExoEpistemicState {
     pub consecutive_check_failures: u32,
     #[serde(default)]
     pub pending_kv_rollback: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_kv_splice: Option<SpliceKvSlotDemand>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_snapshot_replay: Option<ReplayFromSnapshotDemand>,
 }
@@ -104,6 +120,7 @@ impl Default for ExoEpistemicState {
             sealed_checkpoints_available: 0,
             consecutive_check_failures: 0,
             pending_kv_rollback: false,
+            pending_kv_splice: None,
             pending_snapshot_replay: None,
         }
     }
@@ -134,6 +151,30 @@ impl ExoEpisodeState {
             strip_completed_thinking_from_kv: false,
             visit41_deflator_template: None,
         }
+    }
+
+    /// Evaluate `program` against `self.context_tree`, compute the exact `4`-token `ShortConv`
+    /// [`Collar4SplicePlan`] (`before_tree` -> `after_tree`), and stage [`SpliceKvSlotDemand`] for
+    /// `EpisodeStep::SpliceKvSlot`!
+    pub fn apply_fold_program(
+        &mut self,
+        program: &FoldProgram,
+        pin_resolver: impl FnMut(&LineSpanSpec) -> Result<FileSpanExcerpt, ModelVisibleToolError>,
+        encode_plain: impl FnMut(&str) -> Result<PlainBpeTokens, ModelVisibleToolError>,
+    ) -> Result<Collar4SplicePlan, ModelVisibleToolError> {
+        let after_tree = evaluate_fold_program(&self.context_tree, program, pin_resolver, encode_plain)?;
+        let plan = compute_collar4_splice_plan(&self.context_tree, &after_tree);
+        self.context_tree = after_tree;
+        let post_snap = SnapshotId::new(format!(
+            "post_splice_t{}",
+            self.epistemic.turns_elapsed.saturating_add(1)
+        ));
+        self.epistemic.pending_kv_splice = Some(SpliceKvSlotDemand {
+            splice: plan.wire_spec,
+            replacement_spans: plan.replacement_spans.clone(),
+            save_post_splice_snapshot: Some(post_snap),
+        });
+        Ok(plan)
     }
 
     /// Canonical `tml_v0` Byte-0 thinking-effort system message body (`0` when `effort == 0`,
@@ -179,10 +220,20 @@ impl CoalgebraDomainEnv<InklingExoIsaProtocol> for ExoEpisodeState {
     fn open_turn_spec(&self, turn_index: usize) -> Result<ExoIsaTurnRequestSpec, BoxedEnvError> {
         let legal = legal_channels(&self.epistemic);
         let arm_visit41 = self.epistemic.consecutive_check_failures >= 2;
-        let branches = build_exo_isa_branches(&legal, arm_visit41)?;
-        let visit41_deflator = arm_visit41
-            .then(|| self.visit41_deflator_template.clone())
-            .flatten();
+        let branches = build_exo_isa_branches_with_hud(
+            &legal,
+            arm_visit41,
+            Some((
+                &self.context_tree,
+                self.epistemic.turns_elapsed,
+                self.epistemic.collapsible_turns,
+            )),
+        )?;
+        let visit41_deflator = arm_visit41.then(|| {
+            self.visit41_deflator_template
+                .clone()
+                .unwrap_or_default()
+        });
         Ok(ExoIsaTurnRequestSpec {
             role_stance_bank: CartridgeBank::ExoRole(self.epistemic.role_stance),
             orient_bank: CartridgeBank::OrientTrunk,
@@ -213,6 +264,33 @@ impl CoalgebraDomainEnv<InklingExoIsaProtocol> for ExoEpisodeState {
         } else {
             TurnStepDisposition::AutoContinueDb
         }
+    }
+
+    fn take_pending_kv_splice(
+        &mut self,
+        observation: &Self::Observation,
+    ) -> Option<SpliceKvSlotDemand> {
+        if !observation.is_ok() || observation.channel() != ExoChannel::Fold {
+            return None;
+        }
+        let force_rollback = std::mem::take(&mut self.epistemic.pending_kv_rollback);
+        if let Some(explicit) = self.epistemic.pending_kv_splice.take() {
+            if let Some(ref post_snap) = explicit.save_post_splice_snapshot {
+                stamp_tail_post_replay_snapshot(&mut self.context_tree, post_snap.clone());
+            }
+            return Some(explicit);
+        }
+        let plan = pending_collar4_splice_from_tree(&self.context_tree, force_rollback)?;
+        let post_snap = SnapshotId::new(format!(
+            "post_splice_t{}",
+            self.epistemic.turns_elapsed
+        ));
+        stamp_tail_post_replay_snapshot(&mut self.context_tree, post_snap.clone());
+        Some(SpliceKvSlotDemand {
+            splice: plan.wire_spec,
+            replacement_spans: plan.replacement_spans,
+            save_post_splice_snapshot: Some(post_snap),
+        })
     }
 
     fn take_pending_snapshot_replay(
