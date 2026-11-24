@@ -10,10 +10,12 @@ pub mod manifest;
 pub mod receipt;
 
 pub use self::layer::{
-    banks_keyed_by_layer, banks_keyed_by_site, keyed_by_layer, keyed_by_site, LayerMap, SiteMap,
-    MAX_WIRE_LAYER_INDEX,
+    banks_keyed_by_coord, banks_keyed_by_layer, banks_keyed_by_site, keyed_by_coord,
+    keyed_by_layer, keyed_by_site, LayerMap, ManifestCoordKey, SiteMap, MAX_WIRE_LAYER_INDEX,
 };
-pub use self::manifest::{WireCartridgeManifestJson, WireSiteCartridgeManifestJson};
+pub use self::manifest::{
+    WireCartridgeManifest, WireCartridgeManifestJson, WireSiteCartridgeManifestJson,
+};
 pub use self::receipt::{
     ModeDecodeAudit, ReceiptAcceptanceSummary, ResidualSource, VerifiedModeDecodes,
 };

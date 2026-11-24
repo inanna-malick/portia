@@ -1,20 +1,27 @@
-//! Executable runtime manifest (`WireCartridgeManifestJson`) and schema integrity validation.
+//! Parametric executable runtime manifest (`WireCartridgeManifest<K>`) unifying layer-keyed
+//! [`WireCartridgeManifestJson`] (`LayerIndex`) and site-aware [`WireSiteCartridgeManifestJson`]
+//! (`LoopSiteCoord`, `ADR-03`) with shared schema integrity validation.
 
 use crate::error::V2CompilerError;
-use crate::wire::layer::{LayerMap, SiteMap};
+pub use crate::wire::layer::ManifestCoordKey;
 pub use crate::wire::{WireSoftcapSpec, WireVocabChannelPatchJson};
 use crate::wire::{
     WireBisimulationReceipt, WireCartridgeHeader, WireSlotEntryJson, MAX_WIDENED_SLOTS,
 };
 use portia_core::{
-    CheckpointCompatibilityKey, GrammarCartridgeSpec, LoopSiteCoord, Mode, WireBankKey,
+    CheckpointCompatibilityKey, GrammarCartridgeSpec, LayerIndex, LoopSiteCoord, Mode, WireBankKey,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Complete executable runtime manifest consumed by `portia_qwen_stdio_worker.py` and `portia-cli`.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct WireCartridgeManifestJson {
+/// Parametric executable runtime manifest consumed by `portia_qwen_stdio_worker.py`,
+/// `portia_inkling_stdio_worker.py`, `portia-runtime`, and `portia-cli`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(bound(
+    serialize = "K: ManifestCoordKey",
+    deserialize = "K: ManifestCoordKey"
+))]
+pub struct WireCartridgeManifest<K: ManifestCoordKey = LayerIndex> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub header: Option<WireCartridgeHeader>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -23,14 +30,14 @@ pub struct WireCartridgeManifestJson {
     pub checkpoint_compatibility: Option<CheckpointCompatibilityKey>,
     pub base_intermediate_size: usize,
     pub widened_slots: usize,
-    #[serde(default, with = "crate::wire::layer::banks_keyed_by_layer")]
-    pub banks: BTreeMap<WireBankKey, LayerMap<Vec<WireSlotEntryJson>>>,
+    #[serde(default, with = "crate::wire::layer::banks_keyed_by_coord")]
+    pub banks: BTreeMap<WireBankKey, BTreeMap<K, Vec<WireSlotEntryJson>>>,
     #[serde(
         default,
         skip_serializing_if = "BTreeMap::is_empty",
-        with = "crate::wire::layer::keyed_by_layer"
+        with = "crate::wire::layer::keyed_by_coord"
     )]
-    pub permanent_static: LayerMap<Vec<WireSlotEntryJson>>,
+    pub permanent_static: BTreeMap<K, Vec<WireSlotEntryJson>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vocab_patches: Vec<WireVocabChannelPatchJson>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -41,223 +48,30 @@ pub struct WireCartridgeManifestJson {
     pub bisimulation_receipt: Option<WireBisimulationReceipt>,
 }
 
-impl WireCartridgeManifestJson {
-    /// Resolve canonical model family while rejecting conflicting metadata.
-    pub fn model_family(&self) -> Result<Option<&str>, V2CompilerError> {
-        let mut family = None;
-        for id in [
-            self.header.as_ref().map(|h| h.model_family.as_str()),
-            self.model_id.as_deref(),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if id.trim().is_empty() || family.is_some_and(|prev| prev != id) {
-                return Err(V2CompilerError::WireIntegrity(
-                    "conflicting or empty cartridge model identities".to_string(),
-                ));
-            }
-            family = Some(id);
+impl<K: ManifestCoordKey> Default for WireCartridgeManifest<K> {
+    fn default() -> Self {
+        Self {
+            header: None,
+            model_id: None,
+            checkpoint_compatibility: None,
+            base_intermediate_size: 0,
+            widened_slots: 0,
+            banks: BTreeMap::new(),
+            permanent_static: BTreeMap::new(),
+            vocab_patches: Vec::new(),
+            softcapped_swiglu: None,
+            mode_grammars: BTreeMap::new(),
+            bisimulation_receipt: None,
         }
-        Ok(family)
-    }
-
-    pub fn to_json_compact(&self) -> Result<String, V2CompilerError> {
-        serde_json::to_string(self).map_err(|e| V2CompilerError::WireIntegrity(e.to_string()))
-    }
-
-    pub fn to_json_pretty(&self) -> Result<String, V2CompilerError> {
-        serde_json::to_string_pretty(self)
-            .map_err(|e| V2CompilerError::WireIntegrity(e.to_string()))
-    }
-
-    pub fn from_json_str(raw: &str) -> Result<Self, V2CompilerError> {
-        let parsed: Self =
-            serde_json::from_str(raw).map_err(|e| V2CompilerError::WireIntegrity(e.to_string()))?;
-        parsed.verify_schema_integrity()?;
-        Ok(parsed)
-    }
-
-    /// Verify bounds, non-overlapping slot intervals, finite weights, and a self-consistent receipt.
-    pub fn verify_schema_integrity(&self) -> Result<(), V2CompilerError> {
-        self.verify_schema_integrity_inner(false, false)
-    }
-
-    /// Verify schema integrity and additionally require at least one active compiled slot entry.
-    pub fn verify_compiled_circuit_integrity(&self) -> Result<(), V2CompilerError> {
-        self.verify_schema_integrity_inner(true, false)
-    }
-
-    pub(crate) fn verify_schema_integrity_allowing_identity(&self) -> Result<(), V2CompilerError> {
-        self.verify_schema_integrity_inner(false, true)
-    }
-
-    fn verify_schema_integrity_inner(
-        &self,
-        require_slots: bool,
-        allow_receipt_without_slots: bool,
-    ) -> Result<(), V2CompilerError> {
-        self.model_family()?;
-        if let Some(compat) = &self.checkpoint_compatibility {
-            compat
-                .validate()
-                .map_err(|e| V2CompilerError::WireIntegrity(e.to_string()))?;
-        }
-        if let Some(sc) = &self.softcapped_swiglu {
-            sc.verify()?;
-        }
-        let is_vocab_only = !self.vocab_patches.is_empty()
-            && self.banks.is_empty()
-            && self.permanent_static.is_empty();
-        if self.base_intermediate_size == 0
-            || self.widened_slots > MAX_WIDENED_SLOTS
-            || (self.widened_slots == 0 && !is_vocab_only)
-        {
-            return Err(V2CompilerError::WireIntegrity(format!(
-                "widened_slots ({}) must be in 1..={MAX_WIDENED_SLOTS} (or 0 on vocab-only manifests) and base_intermediate_size ({}) must be > 0",
-                self.widened_slots, self.base_intermediate_size
-            )));
-        }
-        let base_m = self.base_intermediate_size;
-        let max_slot = base_m + self.widened_slots;
-        let mut inferred_d: Option<usize> = None;
-        let mut static_by_layer: LayerMap<BTreeSet<usize>> = BTreeMap::new();
-        let mut total_slot_entries = 0usize;
-
-        for (l_key, entries) in &self.permanent_static {
-            if entries.is_empty() {
-                return Err(V2CompilerError::WireIntegrity(format!(
-                    "permanent_static layer {l_key} carries an empty slot entry list"
-                )));
-            }
-            let used = static_by_layer.entry(*l_key).or_default();
-            for e in entries {
-                if e.slot_lo < base_m || e.slot_hi > max_slot || e.slot_lo >= e.slot_hi {
-                    return Err(V2CompilerError::WireIntegrity(format!(
-                        "permanent_static slot [{}, {}) out of [{base_m}, {max_slot})",
-                        e.slot_lo, e.slot_hi
-                    )));
-                }
-                let d = *inferred_d.get_or_insert(e.w_down.len());
-                e.verify_dimensions(d)?;
-                for s in e.slot_lo..e.slot_hi {
-                    if !used.insert(s) {
-                        return Err(V2CompilerError::WireIntegrity(format!(
-                            "overlapping permanent_static slot {s} on layer {l_key}"
-                        )));
-                    }
-                }
-                total_slot_entries += 1;
-            }
-        }
-
-        for (bank_key, layers) in &self.banks {
-            if require_slots && layers.is_empty() {
-                return Err(V2CompilerError::WireIntegrity(format!(
-                    "bank {bank_key} carries an empty layer map"
-                )));
-            }
-            for (l_key, entries) in layers {
-                if entries.is_empty() {
-                    return Err(empty_bank_layer_err(bank_key, l_key));
-                }
-                let mut used = BTreeSet::new();
-                let st_slots = static_by_layer.get(l_key);
-                for e in entries {
-                    if e.slot_lo < base_m || e.slot_hi > max_slot || e.slot_lo >= e.slot_hi {
-                        return Err(V2CompilerError::WireIntegrity(format!(
-                            "bank {bank_key} slot [{}, {}) out of [{base_m}, {max_slot})",
-                            e.slot_lo, e.slot_hi
-                        )));
-                    }
-                    let d = *inferred_d.get_or_insert(e.w_down.len());
-                    e.verify_dimensions(d)?;
-                    for s in e.slot_lo..e.slot_hi {
-                        if !used.insert(s) || st_slots.is_some_and(|st| st.contains(&s)) {
-                            return Err(V2CompilerError::WireIntegrity(format!(
-                                "slot {s} collision in bank {bank_key} layer {l_key}"
-                            )));
-                        }
-                    }
-                    total_slot_entries += 1;
-                }
-            }
-        }
-        let mut seen_vocab_ids = BTreeSet::new();
-        for vp in &self.vocab_patches {
-            vp.verify_integrity(&mut inferred_d, &mut seen_vocab_ids)?;
-        }
-        let receipt_requires_slots =
-            self.bisimulation_receipt.is_some() && !allow_receipt_without_slots;
-        if (require_slots || receipt_requires_slots) && total_slot_entries == 0 {
-            return Err(V2CompilerError::WireIntegrity(
-                "manifest must contain at least one non-empty slot entry in permanent_static or banks"
-                    .to_string(),
-            ));
-        }
-        if let Some(rcpt) = &self.bisimulation_receipt {
-            let acc = rcpt.compute_acceptance();
-            if !acc.all_passed() {
-                if !acc.leak_ok
-                    && acc.rows_ok
-                    && acc.gates_ok
-                    && acc.mode_decode_ok
-                    && acc.organs_passed()
-                {
-                    return Err(V2CompilerError::LeakCeilingExceeded {
-                        actual: rcpt.max_negative_swiglu_leak_l2,
-                        ceiling: rcpt.leak_ceiling,
-                        manifest: Box::new(self.clone()),
-                    });
-                }
-                return Err(V2CompilerError::WireIntegrity(
-                    "manifest carries a failing bisimulation_receipt (bisimulation_holds() == false)"
-                        .to_string(),
-                ));
-            }
-        }
-        Ok(())
     }
 }
 
-fn empty_bank_layer_err(
-    bank_key: &WireBankKey,
-    l_key: &portia_core::LayerIndex,
-) -> V2CompilerError {
-    V2CompilerError::WireIntegrity(format!(
-        "bank {bank_key} layer {l_key} carries an empty slot entry list"
-    ))
-}
+/// Layer-keyed executable runtime manifest (`{"22": ...}`).
+pub type WireCartridgeManifestJson = WireCartridgeManifest<LayerIndex>;
 
 /// Site-aware executable runtime manifest supporting both layer keys (`"23"`) and
 /// recurrent loop-visit site keys (`"17@2"`) across `banks` and `permanent_static`.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct WireSiteCartridgeManifestJson {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub header: Option<WireCartridgeHeader>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub checkpoint_compatibility: Option<CheckpointCompatibilityKey>,
-    pub base_intermediate_size: usize,
-    pub widened_slots: usize,
-    #[serde(default, with = "crate::wire::layer::banks_keyed_by_site")]
-    pub banks: BTreeMap<WireBankKey, SiteMap<Vec<WireSlotEntryJson>>>,
-    #[serde(
-        default,
-        skip_serializing_if = "BTreeMap::is_empty",
-        with = "crate::wire::layer::keyed_by_site"
-    )]
-    pub permanent_static: SiteMap<Vec<WireSlotEntryJson>>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub vocab_patches: Vec<WireVocabChannelPatchJson>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub softcapped_swiglu: Option<WireSoftcapSpec>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub mode_grammars: BTreeMap<Mode, GrammarCartridgeSpec>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bisimulation_receipt: Option<WireBisimulationReceipt>,
-}
+pub type WireSiteCartridgeManifestJson = WireCartridgeManifest<LoopSiteCoord>;
 
 impl From<&WireCartridgeManifestJson> for WireSiteCartridgeManifestJson {
     fn from(layer_manifest: &WireCartridgeManifestJson) -> Self {
@@ -293,7 +107,7 @@ impl From<&WireCartridgeManifestJson> for WireSiteCartridgeManifestJson {
     }
 }
 
-impl WireSiteCartridgeManifestJson {
+impl<K: ManifestCoordKey> WireCartridgeManifest<K> {
     /// Resolve canonical model family while rejecting conflicting metadata.
     pub fn model_family(&self) -> Result<Option<&str>, V2CompilerError> {
         let mut family = None;
@@ -330,9 +144,55 @@ impl WireSiteCartridgeManifestJson {
         Ok(parsed)
     }
 
-    /// Verify bounds, non-overlapping slot intervals per `LoopSiteCoord`, finite weights,
-    /// `vocab_patches`, `softcapped_swiglu`, `pass_scale`, and optional `bisimulation_receipt`.
+    /// Verify bounds, non-overlapping slot intervals, finite weights, `vocab_patches`,
+    /// `softcapped_swiglu`, `pass_scale`, and optional `bisimulation_receipt`.
     pub fn verify_schema_integrity(&self) -> Result<(), V2CompilerError> {
+        self.verify_schema_integrity_inner(false, false)
+    }
+
+    /// Verify schema integrity and additionally require at least one active compiled slot entry.
+    pub fn verify_compiled_circuit_integrity(&self) -> Result<(), V2CompilerError> {
+        self.verify_schema_integrity_inner(true, false)
+    }
+
+    pub(crate) fn verify_schema_integrity_allowing_identity(&self) -> Result<(), V2CompilerError> {
+        self.verify_schema_integrity_inner(false, true)
+    }
+
+    fn try_to_layer_manifest(&self) -> Option<WireCartridgeManifestJson> {
+        let mut banks = BTreeMap::new();
+        for (&bank_key, coords) in &self.banks {
+            let mut layer_map = BTreeMap::new();
+            for (&coord, entries) in coords {
+                layer_map.insert(coord.as_layer_index()?, entries.clone());
+            }
+            banks.insert(bank_key, layer_map);
+        }
+        let mut permanent_static = BTreeMap::new();
+        for (&coord, entries) in &self.permanent_static {
+            permanent_static.insert(coord.as_layer_index()?, entries.clone());
+        }
+        Some(WireCartridgeManifestJson {
+            header: self.header.clone(),
+            model_id: self.model_id.clone(),
+            checkpoint_compatibility: self.checkpoint_compatibility.clone(),
+            base_intermediate_size: self.base_intermediate_size,
+            widened_slots: self.widened_slots,
+            banks,
+            permanent_static,
+            vocab_patches: self.vocab_patches.clone(),
+            softcapped_swiglu: self.softcapped_swiglu,
+            mode_grammars: self.mode_grammars.clone(),
+            bisimulation_receipt: self.bisimulation_receipt.clone(),
+        })
+    }
+
+    fn verify_schema_integrity_inner(
+        &self,
+        require_slots: bool,
+        allow_receipt_without_slots: bool,
+    ) -> Result<(), V2CompilerError> {
+        let noun = K::COORD_NOUN;
         self.model_family()?;
         if let Some(compat) = &self.checkpoint_compatibility {
             compat
@@ -357,16 +217,16 @@ impl WireSiteCartridgeManifestJson {
         let base_m = self.base_intermediate_size;
         let max_slot = base_m + self.widened_slots;
         let mut inferred_d: Option<usize> = None;
-        let mut static_by_site: SiteMap<BTreeSet<usize>> = BTreeMap::new();
+        let mut static_by_coord: BTreeMap<K, BTreeSet<usize>> = BTreeMap::new();
         let mut total_slot_entries = 0usize;
 
-        for (site, entries) in &self.permanent_static {
+        for (coord, entries) in &self.permanent_static {
             if entries.is_empty() {
                 return Err(V2CompilerError::WireIntegrity(format!(
-                    "permanent_static site {site} carries an empty slot entry list"
+                    "permanent_static {noun} {coord} carries an empty slot entry list"
                 )));
             }
-            let used = static_by_site.entry(*site).or_default();
+            let used = static_by_coord.entry(*coord).or_default();
             for e in entries {
                 if e.slot_lo < base_m || e.slot_hi > max_slot || e.slot_lo >= e.slot_hi {
                     return Err(V2CompilerError::WireIntegrity(format!(
@@ -379,7 +239,7 @@ impl WireSiteCartridgeManifestJson {
                 for s in e.slot_lo..e.slot_hi {
                     if !used.insert(s) {
                         return Err(V2CompilerError::WireIntegrity(format!(
-                            "overlapping permanent_static slot {s} on site {site}"
+                            "overlapping permanent_static slot {s} on {noun} {coord}"
                         )));
                     }
                 }
@@ -387,18 +247,23 @@ impl WireSiteCartridgeManifestJson {
             }
         }
 
-        for (bank_key, sites) in &self.banks {
-            for (site, entries) in sites {
+        for (bank_key, coords) in &self.banks {
+            if require_slots && coords.is_empty() {
+                return Err(V2CompilerError::WireIntegrity(format!(
+                    "bank {bank_key} carries an empty {noun} map"
+                )));
+            }
+            for (coord, entries) in coords {
                 if entries.is_empty() {
                     return Err(V2CompilerError::WireIntegrity(format!(
-                        "bank {bank_key} site {site} carries an empty slot entry list"
+                        "bank {bank_key} {noun} {coord} carries an empty slot entry list"
                     )));
                 }
                 let mut used = BTreeSet::new();
-                let st_slots = static_by_site.get(site);
-                let unvisited_st_slots = (site.visit.get() > 0)
-                    .then(|| static_by_site.get(&LoopSiteCoord::from_layer(site.layer)))
-                    .flatten();
+                let st_slots = static_by_coord.get(coord);
+                let base_st_slots = coord
+                    .base_layer_coord()
+                    .and_then(|base_coord| static_by_coord.get(&base_coord));
                 for e in entries {
                     if e.slot_lo < base_m || e.slot_hi > max_slot || e.slot_lo >= e.slot_hi {
                         return Err(V2CompilerError::WireIntegrity(format!(
@@ -411,10 +276,10 @@ impl WireSiteCartridgeManifestJson {
                     for s in e.slot_lo..e.slot_hi {
                         if !used.insert(s)
                             || st_slots.is_some_and(|st| st.contains(&s))
-                            || unvisited_st_slots.is_some_and(|st| st.contains(&s))
+                            || base_st_slots.is_some_and(|st| st.contains(&s))
                         {
                             return Err(V2CompilerError::WireIntegrity(format!(
-                                "slot {s} collision in bank {bank_key} site {site}"
+                                "slot {s} collision in bank {bank_key} {noun} {coord}"
                             )));
                         }
                     }
@@ -426,14 +291,31 @@ impl WireSiteCartridgeManifestJson {
         for vp in &self.vocab_patches {
             vp.verify_integrity(&mut inferred_d, &mut seen_vocab_ids)?;
         }
-        if self.bisimulation_receipt.is_some() && total_slot_entries == 0 {
+        let receipt_requires_slots =
+            self.bisimulation_receipt.is_some() && !allow_receipt_without_slots;
+        if (require_slots || receipt_requires_slots) && total_slot_entries == 0 {
             return Err(V2CompilerError::WireIntegrity(
-                "manifest with bisimulation_receipt must contain at least one slot entry"
+                "manifest must contain at least one non-empty slot entry in permanent_static or banks"
                     .to_string(),
             ));
         }
         if let Some(rcpt) = &self.bisimulation_receipt {
-            if !rcpt.bisimulation_holds() {
+            let acc = rcpt.compute_acceptance();
+            if !acc.all_passed() {
+                if !acc.leak_ok
+                    && acc.rows_ok
+                    && acc.gates_ok
+                    && acc.mode_decode_ok
+                    && acc.organs_passed()
+                {
+                    if let Some(layer_manifest) = self.try_to_layer_manifest() {
+                        return Err(V2CompilerError::LeakCeilingExceeded {
+                            actual: rcpt.max_negative_swiglu_leak_l2,
+                            ceiling: rcpt.leak_ceiling,
+                            manifest: Box::new(layer_manifest),
+                        });
+                    }
+                }
                 return Err(V2CompilerError::WireIntegrity(
                     "manifest carries a failing bisimulation_receipt (bisimulation_holds() == false)"
                         .to_string(),
@@ -441,5 +323,109 @@ impl WireSiteCartridgeManifestJson {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ManifestCoordKey, WireCartridgeManifest, WireCartridgeManifestJson,
+        WireSiteCartridgeManifestJson,
+    };
+    use crate::wire::WireSlotEntryJson;
+    use portia_core::{CartridgeBank, LayerIndex, LoopSiteCoord, VisitIndex, WireBankKey};
+    use std::collections::BTreeMap;
+    use std::path::Path;
+
+    fn sample_slot(slot_lo: usize) -> WireSlotEntryJson {
+        WireSlotEntryJson {
+            slot_lo,
+            slot_hi: slot_lo + 1,
+            w_gate: vec![vec![0.1_f32; 8]],
+            w_up: vec![vec![0.2_f32; 8]],
+            w_down: vec![vec![0.05_f32; 1]; 8],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn parametric_manifest_round_trips_byte_exact_and_enforces_base_layer_static_conflicts() {
+        let mut layer_manifest: WireCartridgeManifest<LayerIndex> = WireCartridgeManifestJson {
+            model_id: Some("Qwen/Qwen3.5-0.8B-Base".to_string()),
+            base_intermediate_size: 3584,
+            widened_slots: 8,
+            ..Default::default()
+        };
+        layer_manifest
+            .permanent_static
+            .insert(LayerIndex::new(17), vec![sample_slot(3584)]);
+        layer_manifest
+            .banks
+            .entry(WireBankKey(CartridgeBank::OrientTrunk))
+            .or_default()
+            .insert(LayerIndex::new(22), vec![sample_slot(3585)]);
+
+        let site_converted = WireSiteCartridgeManifestJson::from(&layer_manifest);
+        let compact_layer = layer_manifest.to_json_compact().expect("layer compact");
+        let compact_site = site_converted.to_json_compact().expect("site compact");
+        assert_eq!(compact_layer, compact_site);
+        assert_eq!(
+            WireCartridgeManifestJson::from_json_str(&compact_layer).expect("parse layer"),
+            layer_manifest
+        );
+        assert_eq!(
+            WireSiteCartridgeManifestJson::from_json_str(&compact_site).expect("parse site"),
+            site_converted
+        );
+
+        // `visit > 0` ("17@2") bank slot colliding with `permanent_static` on base layer "17" fails closed.
+        let mut colliding_site = site_converted.clone();
+        colliding_site
+            .banks
+            .entry(WireBankKey(CartridgeBank::OrientTrunk))
+            .or_default()
+            .insert(
+                LoopSiteCoord::new(LayerIndex::new(17), VisitIndex::new(2)),
+                vec![sample_slot(3584)],
+            );
+        assert!(colliding_site.verify_schema_integrity().is_err());
+
+        // Non-overlapping slot on "17@2" succeeds and rejects "17@0" on wire parse.
+        let mut valid_site = site_converted;
+        valid_site
+            .banks
+            .entry(WireBankKey(CartridgeBank::OrientTrunk))
+            .or_default()
+            .insert(
+                LoopSiteCoord::new(LayerIndex::new(17), VisitIndex::new(2)),
+                vec![sample_slot(3586)],
+            );
+        let site_json = valid_site.to_json_compact().expect("serialize valid_site");
+        assert!(site_json.contains("\"17@2\""));
+        assert_eq!(
+            WireSiteCartridgeManifestJson::from_json_str(&site_json).expect("round-trip site"),
+            valid_site
+        );
+        assert!(WireCartridgeManifestJson::from_json_str(&site_json).is_err());
+        assert!(
+            LoopSiteCoord::parse_canonical_wire_key("17@0").is_err()
+                && WireSiteCartridgeManifestJson::from_json_str(
+                    &site_json.replace("\"17@2\"", "\"17@0\"")
+                )
+                .is_err()
+        );
+
+        // Shipped v3 0.8B manifest round-trips byte-identically across both type aliases.
+        let shipped_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../artifacts/portia_v3_unified_cartridge_08b_base.json");
+        let raw = std::fs::read_to_string(&shipped_path).expect("read shipped 08b manifest");
+        let parsed_l = WireCartridgeManifestJson::from_json_str(&raw).expect("parse layer 08b");
+        let parsed_s = WireSiteCartridgeManifestJson::from_json_str(&raw).expect("parse site 08b");
+        assert_eq!(
+            parsed_l.to_json_compact().expect("compact l"),
+            parsed_s.to_json_compact().expect("compact s")
+        );
+        assert_eq!(WireSiteCartridgeManifestJson::from(&parsed_l), parsed_s);
+        let _: BTreeMap<WireBankKey, BTreeMap<LayerIndex, Vec<WireSlotEntryJson>>> = parsed_l.banks;
     }
 }

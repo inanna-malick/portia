@@ -717,4 +717,22 @@ pq.write_table(attn, os.path.join(d, "attn_spans.parquet"))
     let jl_md = render_trace_subcommand(&jl_flares).expect("render jsonl flares");
     assert!(jl_md.contains("v41_rut=1") && jl_md.contains("l23_drop=1") && jl_md.contains("unverified_merge=1"));
     assert!(estimate_charter_tokens(&jl_md) <= MAX_TRACE_CLI_TOKENS);
+
+    // 7. Verify unified `turns_v` and `episodes_v` views are directly queryable via `trace sql`:
+    let LabCommands::Trace { action: turns_v_sql } = LabCli::try_parse_from([
+        "portia-lab",
+        "trace",
+        "sql",
+        "SELECT episode_id, actor_id, min_clause_mass FROM turns_v WHERE min_clause_mass IS NOT NULL ORDER BY min_clause_mass ASC",
+        "--dir",
+        parquet_dir.to_str().unwrap(),
+    ])
+    .expect("parse turns_v sql")
+    .command
+    else {
+        panic!("expected Trace command");
+    };
+    let turns_v_md = render_trace_subcommand(&turns_v_sql).expect("render turns_v sql");
+    assert!(turns_v_md.contains("task-alpha") && turns_v_md.contains("0.012"));
+    assert!(estimate_charter_tokens(&turns_v_md) <= MAX_TRACE_CLI_TOKENS);
 }

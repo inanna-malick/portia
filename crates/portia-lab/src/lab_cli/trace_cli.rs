@@ -1,7 +1,6 @@
 //! Compact `<= 200`-token `portia-lab trace {status, tree, flares, sql}` explorer (`D1`)
-//! querying `{anchors.parquet, expert_fires.parquet, attn_spans.parquet}` via in-process Python
-//! `duckdb.connect(":memory:")` (`0` interactive CLI OSC hangs) alongside `trace.sqlite` and
-//! `turns_stream.jsonl`.
+//! querying `{anchors.parquet, expert_fires.parquet, attn_spans.parquet}` alongside `trace.sqlite`
+//! and `turns_stream.jsonl` via `scripts/inkling_lab/trace_queries.py` (`turns_v`, `episodes_v`).
 
 use clap::Subcommand;
 use portia_compiler::model_identity::resolve_default_worker_python;
@@ -15,6 +14,10 @@ use thiserror::Error;
 /// Hard upper bound (`<= 200` estimated BPE tokens) on rendered `portia-lab trace` CLI tables (`D1`).
 pub const MAX_TRACE_CLI_TOKENS: usize = 200;
 
+/// Environment variable overriding path resolution for `scripts/inkling_lab/trace_queries.py`.
+pub const PORTIA_TRACE_QUERIES_PY_ENV: &str = "PORTIA_TRACE_QUERIES_PY";
+
+const TRACE_QUERIES_REL_PATH: &str = "scripts/inkling_lab/trace_queries.py";
 const INTERNAL_TOKEN_BUDGET: usize = 180;
 const MAX_CELL_CHARS: usize = 28;
 
@@ -25,6 +28,8 @@ pub enum TraceCliError {
         "no Parquet (`anchors.parquet`), SQLite (`trace.sqlite`), or JSONL (`turns_stream.jsonl`) trace artifacts found under {searched}"
     )]
     NoTraceArtifacts { searched: String },
+    #[error("failed locating `scripts/inkling_lab/trace_queries.py` ({detail})")]
+    ScriptNotFound { detail: String },
     #[error("failed invoking Python DuckDB runner ({python_bin}): {detail}")]
     PythonExec { python_bin: String, detail: String },
     #[error("DuckDB trace query failed: {detail}")]
@@ -162,7 +167,7 @@ pub enum TraceSubcommand {
         #[arg(long, default_value_t = 0.05)]
         clause_attn_floor: f64,
     },
-    /// Execute an arbitrary DuckDB SQL query against mounted `anchors`, `expert_fires`, `attn_spans`, `exo_episodes`, `exo_turns`, and `turns_jsonl` views (`<= 200` tokens).
+    /// Execute an arbitrary DuckDB SQL query against mounted `anchors`, `expert_fires`, `attn_spans`, `exo_episodes`, `exo_turns`, `turns_jsonl`, `turns_v`, and `episodes_v` views (`<= 200` tokens).
     Sql {
         /// DuckDB SQL query string.
         query: String,
@@ -191,440 +196,55 @@ struct PythonBridgeTablePayload {
     total_rows: usize,
 }
 
-const PYTHON_DUCKDB_TRACE_SCRIPT: &str = r#"
-import json
-import os
-import sqlite3
-import sys
-import duckdb
-import pyarrow as pa
-
-mode = sys.argv[1]
-anchors_pq = sys.argv[2]
-expert_pq = sys.argv[3]
-attn_pq = sys.argv[4]
-sqlite_path = sys.argv[5]
-jsonl_path = sys.argv[6]
-arg1 = sys.argv[7]
-arg2 = sys.argv[8]
-
-con = duckdb.connect(":memory:")
-has_anchors = False
-has_expert = False
-has_attn = False
-has_sqlite_ep = False
-has_sqlite_turns = False
-has_jsonl = False
-
-def sql_str(s):
-    return "'" + s.replace("'", "''") + "'"
-
-if anchors_pq and os.path.isfile(anchors_pq):
-    con.execute(f"CREATE VIEW anchors AS SELECT * FROM read_parquet({sql_str(anchors_pq)})")
-    has_anchors = True
-if expert_pq and os.path.isfile(expert_pq):
-    con.execute(f"CREATE VIEW expert_fires AS SELECT * FROM read_parquet({sql_str(expert_pq)})")
-    has_expert = True
-if attn_pq and os.path.isfile(attn_pq):
-    con.execute(f"CREATE VIEW attn_spans AS SELECT * FROM read_parquet({sql_str(attn_pq)})")
-    has_attn = True
-if jsonl_path and os.path.isfile(jsonl_path) and os.path.getsize(jsonl_path) > 0:
-    con.execute(f"CREATE VIEW turns_jsonl AS SELECT * FROM read_json_auto({sql_str(jsonl_path)})")
-    has_jsonl = True
-
-if sqlite_path and os.path.isfile(sqlite_path):
-    scon = sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True)
-    scon.row_factory = sqlite3.Row
-    tables = {
-        r[0]
-        for r in scon.execute(
-            "SELECT name FROM sqlite_master WHERE type='table'"
-        ).fetchall()
+/// Locate `scripts/inkling_lab/trace_queries.py` cleanly via `PORTIA_TRACE_QUERIES_PY` override,
+/// `CARGO_MANIFEST_DIR`, or current working directory / executable ancestors (`0` `.unwrap()`).
+pub fn resolve_trace_queries_script() -> Result<PathBuf, TraceCliError> {
+    if let Ok(raw_override) = std::env::var(PORTIA_TRACE_QUERIES_PY_ENV) {
+        let trimmed = raw_override.trim();
+        if !trimmed.is_empty() {
+            let candidate = PathBuf::from(trimmed);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+            return Err(TraceCliError::ScriptNotFound {
+                detail: format!(
+                    "{PORTIA_TRACE_QUERIES_PY_ENV}={trimmed:?} does not point to an existing file"
+                ),
+            });
+        }
     }
-    if "exo_episodes" in tables:
-        ep_rows = [dict(r) for r in scon.execute("SELECT * FROM exo_episodes").fetchall()]
-        if ep_rows:
-            con.register("exo_episodes", pa.Table.from_pylist(ep_rows))
-        else:
-            con.execute(
-                "CREATE TABLE exo_episodes (episode_id VARCHAR, task_id VARCHAR, model VARCHAR, suite VARCHAR, turns_executed BIGINT, final_posture VARCHAR, reward DOUBLE, verdict VARCHAR)"
-            )
-        has_sqlite_ep = True
-    if "exo_turns" in tables:
-        t_rows = [dict(r) for r in scon.execute("SELECT * FROM exo_turns").fetchall()]
-        if t_rows:
-            con.register("exo_turns", pa.Table.from_pylist(t_rows))
-        else:
-            con.execute(
-                "CREATE TABLE exo_turns (episode_id VARCHAR, global_step BIGINT, actor_id VARCHAR, parent_actor_id VARCHAR, turn_id BIGINT, role_stance VARCHAR, channel VARCHAR, posture_after VARCHAR, outcome_ok BIGINT, deflation_spec_sha16 VARCHAR, visit41_anchor_id BIGINT, v41_whitened_max_lag4_cos DOUBLE, l23_clause_attn_mass_json VARCHAR)"
-            )
-        has_sqlite_turns = True
-    scon.close()
 
-def fmt_val(v):
-    if v is None:
-        return "-"
-    if isinstance(v, float):
-        return f"{v:.3f}"
-    if isinstance(v, bool):
-        return "1" if v else "0"
-    return str(v)
+    let manifest_candidate =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../").join(TRACE_QUERIES_REL_PATH);
+    if manifest_candidate.is_file() {
+        return Ok(manifest_candidate);
+    }
 
-def emit(columns, raw_rows, banner=None, max_keep=16):
-    total = len(raw_rows)
-    sliced = raw_rows[:max_keep]
-    rows = [[fmt_val(c) for c in r] for r in sliced]
-    print(json.dumps({"banner": banner, "columns": columns, "rows": rows, "total_rows": total}))
+    if let Ok(cwd) = std::env::current_dir() {
+        for ancestor in cwd.ancestors() {
+            let candidate = ancestor.join(TRACE_QUERIES_REL_PATH);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
 
-if mode == "status":
-    if has_anchors:
-        cur = con.execute("""
-            WITH per_task AS (
-                SELECT
-                    COALESCE(CAST(arm AS VARCHAR), 'default') AS arm,
-                    CAST(task_id AS VARCHAR) AS task_id,
-                    MAX(CASE WHEN COALESCE(CAST(h0_pass AS BOOLEAN), FALSE) THEN 1 ELSE 0 END) AS passed,
-                    COUNT(DISTINCT turn_seq) AS task_turns,
-                    SUM(CASE WHEN COALESCE(CAST(bounced AS BOOLEAN), FALSE) THEN 1 ELSE 0 END) AS bounced
-                FROM anchors
-                GROUP BY 1, 2
-            )
-            SELECT
-                arm,
-                COUNT(*) AS tasks,
-                SUM(passed) AS passed,
-                ROUND(100.0 * SUM(passed) / NULLIF(COUNT(*), 0), 1) AS pass_pct,
-                SUM(task_turns) AS turns,
-                ROUND(AVG(task_turns), 1) AS avg_t,
-                SUM(bounced) AS bounced
-            FROM per_task
-            GROUP BY arm
-            ORDER BY arm
-        """)
-        cols = [d[0] for d in cur.description]
-        emit(cols, cur.fetchall(), banner="[trace status: anchors.parquet]")
-    elif has_sqlite_ep:
-        cur = con.execute("""
-            SELECT
-                COALESCE(suite, 'gym') AS suite,
-                COUNT(*) AS tasks,
-                SUM(CASE WHEN verdict = 'passed' OR COALESCE(reward, 0.0) >= 1.0 THEN 1 ELSE 0 END) AS passed,
-                ROUND(100.0 * SUM(CASE WHEN verdict = 'passed' OR COALESCE(reward, 0.0) >= 1.0 THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 1) AS pass_pct,
-                SUM(COALESCE(turns_executed, 0)) AS turns,
-                ROUND(AVG(COALESCE(turns_executed, 0)), 1) AS avg_t
-            FROM exo_episodes
-            GROUP BY 1
-            ORDER BY 1
-        """)
-        cols = [d[0] for d in cur.description]
-        emit(cols, cur.fetchall(), banner="[trace status: trace.sqlite]")
-    elif has_jsonl:
-        cur = con.execute("""
-            SELECT
-                COUNT(DISTINCT episode_id) AS episodes,
-                COUNT(*) AS turns,
-                COUNT(DISTINCT actor_id) AS actors,
-                SUM(CASE WHEN outcome_ok THEN 1 ELSE 0 END) AS ok_turns
-            FROM turns_jsonl
-        """)
-        cols = [d[0] for d in cur.description]
-        emit(cols, cur.fetchall(), banner="[trace status: turns_stream.jsonl]")
-    else:
-        emit(["status"], [["empty"]], banner="[trace status]")
+    if let Ok(exe_path) = std::env::current_exe() {
+        for ancestor in exe_path.ancestors() {
+            let candidate = ancestor.join(TRACE_QUERIES_REL_PATH);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
 
-elif mode == "tree":
-    target_task = arg1
-    if has_anchors:
-        a_cols = {r[0] for r in con.execute("DESCRIBE anchors").fetchall()}
-        path_expr = "COALESCE(NULLIF(CAST(actor_path AS VARCHAR), ''), '/' || CAST(actor_id AS VARCHAR))" if "actor_path" in a_cols else "'/' || CAST(actor_id AS VARCHAR)"
-        cur = con.execute(f"""
-            WITH RECURSIVE actor_agg AS (
-                SELECT
-                    CAST(actor_id AS VARCHAR) AS actor_id,
-                    {path_expr} AS actor_path,
-                    FIRST(CAST(role_stance AS VARCHAR)) AS role,
-                    COUNT(DISTINCT turn_seq) AS turns,
-                    SUM(CASE WHEN COALESCE(CAST(mutated AS BOOLEAN), FALSE) THEN 1 ELSE 0 END) AS muts,
-                    MAX(CASE WHEN COALESCE(CAST(h0_pass AS BOOLEAN), FALSE) THEN 1 ELSE 0 END) AS h0,
-                    LAST(CAST(channel AS VARCHAR) ORDER BY turn_seq, tok_idx) AS last_op
-                FROM anchors
-                WHERE CAST(task_id AS VARCHAR) = ?
-                GROUP BY 1, 2
-            ),
-            derived AS (
-                SELECT
-                    actor_id,
-                    CASE
-                        WHEN actor_id = 'root' THEN NULL
-                        WHEN strpos(actor_id, '/') > 0
-                             AND regexp_replace(actor_id, '/[^/]+$', '') IN (SELECT actor_id FROM actor_agg)
-                        THEN regexp_replace(actor_id, '/[^/]+$', '')
-                        ELSE 'root'
-                    END AS parent_id,
-                    role,
-                    turns,
-                    muts,
-                    h0,
-                    last_op
-                FROM actor_agg
-            ),
-            tree_cte AS (
-                SELECT actor_id, parent_id, role, turns, muts, h0, last_op, 0 AS depth, actor_id AS sort_key
-                FROM derived
-                WHERE parent_id IS NULL OR parent_id NOT IN (SELECT actor_id FROM derived)
-                UNION ALL
-                SELECT c.actor_id, c.parent_id, c.role, c.turns, c.muts, c.h0, c.last_op, p.depth + 1, p.sort_key || '>' || c.actor_id
-                FROM derived c
-                JOIN tree_cte p ON c.parent_id = p.actor_id
-                WHERE p.depth < 8
-            )
-            SELECT
-                 CASE WHEN depth = 0 THEN actor_id ELSE repeat('  ', depth - 1) || '+- ' || actor_id END AS actor,
-                role,
-                turns,
-                muts,
-                h0,
-                last_op
-            FROM tree_cte
-            ORDER BY sort_key
-        """, [target_task])
-        cols = [d[0] for d in cur.description]
-        emit(cols, cur.fetchall(), banner=f"[trace tree: task={target_task}]")
-    elif has_sqlite_turns:
-        ep_filter_sql = """
-            SELECT t.*
-            FROM exo_turns t
-            LEFT JOIN exo_episodes e ON e.episode_id = t.episode_id
-            WHERE t.episode_id = ? OR COALESCE(e.task_id, '') = ?
-        """ if has_sqlite_ep else "SELECT * FROM exo_turns WHERE episode_id = ?"
-        params = [target_task, target_task] if has_sqlite_ep else [target_task]
-        cur = con.execute(f"""
-            WITH RECURSIVE filtered AS ({ep_filter_sql}),
-            actor_agg AS (
-                SELECT
-                    CAST(actor_id AS VARCHAR) AS actor_id,
-                    FIRST(NULLIF(CAST(parent_actor_id AS VARCHAR), '')) AS explicit_parent,
-                    FIRST(CAST(role_stance AS VARCHAR)) AS role,
-                    COUNT(*) AS turns,
-                    SUM(CASE WHEN outcome_ok != 0 THEN 1 ELSE 0 END) AS ok_t,
-                    LAST(CAST(channel AS VARCHAR) ORDER BY global_step) AS last_op,
-                    LAST(CAST(posture_after AS VARCHAR) ORDER BY global_step) AS posture
-                FROM filtered
-                GROUP BY 1
-            ),
-            derived AS (
-                SELECT
-                    actor_id,
-                    COALESCE(
-                        explicit_parent,
-                        CASE
-                            WHEN actor_id = 'root' THEN NULL
-                            WHEN strpos(actor_id, '/') > 0
-                                 AND regexp_replace(actor_id, '/[^/]+$', '') IN (SELECT actor_id FROM actor_agg)
-                            THEN regexp_replace(actor_id, '/[^/]+$', '')
-                            ELSE 'root'
-                        END
-                    ) AS parent_id,
-                    role, turns, ok_t, last_op, posture
-                FROM actor_agg
-            ),
-            tree_cte AS (
-                SELECT actor_id, parent_id, role, turns, ok_t, last_op, posture, 0 AS depth, actor_id AS sort_key
-                FROM derived
-                WHERE parent_id IS NULL OR parent_id NOT IN (SELECT actor_id FROM derived)
-                UNION ALL
-                SELECT c.actor_id, c.parent_id, c.role, c.turns, c.ok_t, c.last_op, c.posture, p.depth + 1, p.sort_key || '>' || c.actor_id
-                FROM derived c
-                JOIN tree_cte p ON c.parent_id = p.actor_id
-                WHERE p.depth < 8
-            )
-            SELECT
-                CASE WHEN depth = 0 THEN actor_id ELSE repeat('  ', depth - 1) || '+- ' || actor_id END AS actor,
-                role, turns, ok_t, last_op, posture
-            FROM tree_cte
-            ORDER BY sort_key
-        """, params)
-        cols = [d[0] for d in cur.description]
-        emit(cols, cur.fetchall(), banner=f"[trace tree: task={target_task}]")
-    elif has_jsonl:
-        j_cols = {r[0] for r in con.execute("DESCRIBE turns_jsonl").fetchall()}
-        parent_col = "NULLIF(CAST(parent_actor_id AS VARCHAR), '')" if "parent_actor_id" in j_cols else "NULL"
-        cur = con.execute(f"""
-            WITH RECURSIVE actor_agg AS (
-                SELECT
-                    CAST(actor_id AS VARCHAR) AS actor_id,
-                    FIRST({parent_col}) AS explicit_parent,
-                    FIRST(CAST(role_stance AS VARCHAR)) AS role,
-                    COUNT(*) AS turns,
-                    LAST(CAST(channel AS VARCHAR) ORDER BY global_step) AS last_op,
-                    LAST(CAST(posture_after AS VARCHAR) ORDER BY global_step) AS posture
-                FROM turns_jsonl
-                WHERE CAST(episode_id AS VARCHAR) = ?
-                GROUP BY 1
-            ),
-            derived AS (
-                SELECT
-                    actor_id,
-                    COALESCE(
-                        explicit_parent,
-                        CASE
-                            WHEN actor_id = 'root' THEN NULL
-                            WHEN strpos(actor_id, '/') > 0
-                                 AND regexp_replace(actor_id, '/[^/]+$', '') IN (SELECT actor_id FROM actor_agg)
-                            THEN regexp_replace(actor_id, '/[^/]+$', '')
-                            ELSE 'root'
-                        END
-                    ) AS parent_id,
-                    role, turns, last_op, posture
-                FROM actor_agg
-            ),
-            tree_cte AS (
-                SELECT actor_id, parent_id, role, turns, last_op, posture, 0 AS depth, actor_id AS sort_key
-                FROM derived
-                WHERE parent_id IS NULL OR parent_id NOT IN (SELECT actor_id FROM derived)
-                UNION ALL
-                SELECT c.actor_id, c.parent_id, c.role, c.turns, c.last_op, c.posture, p.depth + 1, p.sort_key || '>' || c.actor_id
-                FROM derived c
-                JOIN tree_cte p ON c.parent_id = p.actor_id
-                WHERE p.depth < 8
-            )
-            SELECT
-                CASE WHEN depth = 0 THEN actor_id ELSE repeat('  ', depth - 1) || '+- ' || actor_id END AS actor,
-                role, turns, last_op, posture
-            FROM tree_cte
-            ORDER BY sort_key
-        """, [target_task])
-        cols = [d[0] for d in cur.description]
-        emit(cols, cur.fetchall(), banner=f"[trace tree: task={target_task}]")
-    else:
-        emit(["actor", "role", "turns"], [], banner=f"[trace tree: task={target_task}]")
-
-elif mode == "flares":
-    rut_thresh = float(arg1)
-    attn_floor = float(arg2)
-    flare_rows = []
-    rut_n = 0
-    attn_n = 0
-    unver_n = 0
-
-    if has_anchors:
-        ruts = con.execute("""
-            SELECT CAST(task_id AS VARCHAR), CAST(actor_id AS VARCHAR), CAST(turn_seq AS BIGINT),
-                   CAST(v41_whitened_max_lag4_cos AS DOUBLE), CAST(channel AS VARCHAR)
-            FROM anchors
-            WHERE v41_whitened_max_lag4_cos IS NOT NULL AND v41_whitened_max_lag4_cos >= ?
-            ORDER BY v41_whitened_max_lag4_cos DESC
-        """, [rut_thresh]).fetchall()
-        rut_n += len(ruts)
-        for tid, aid, tseq, cosv, ch in ruts[:6]:
-            flare_rows.append(["v41_rut", tid, aid, tseq, f"{cosv:.3f}", ch])
-
-        if has_attn:
-            drops = con.execute("""
-                SELECT CAST(a.task_id AS VARCHAR), CAST(a.actor_id AS VARCHAR), CAST(a.turn_seq AS BIGINT),
-                       AVG(CAST(s.attn_mass AS DOUBLE)) AS mean_clause_mass, CAST(s.span_kind AS VARCHAR)
-                FROM attn_spans s
-                JOIN anchors a ON a.anchor_id = s.anchor_id
-                WHERE CAST(s.span_kind AS VARCHAR) LIKE 'goal_clause%'
-                  AND CAST(s.visit_idx AS BIGINT) IN (23, 47)
-                GROUP BY 1, 2, 3, 5
-                HAVING AVG(CAST(s.attn_mass AS DOUBLE)) < ?
-                ORDER BY mean_clause_mass ASC
-            """, [attn_floor]).fetchall()
-            attn_n += len(drops)
-            for tid, aid, tseq, mass, skind in drops[:6]:
-                flare_rows.append(["l23_drop", tid, aid, tseq, f"{mass:.3f}", skind])
-
-        unver = con.execute("""
-            SELECT CAST(task_id AS VARCHAR), CAST(actor_id AS VARCHAR), CAST(turn_seq AS BIGINT),
-                   CAST(channel AS VARCHAR), COALESCE(CAST(obs_preview AS VARCHAR), 'bounced_merge')
-            FROM anchors
-            WHERE (CAST(channel AS VARCHAR) = 'respond' AND COALESCE(CAST(bounced AS BOOLEAN), FALSE))
-               OR COALESCE(CAST(obs_preview AS VARCHAR), '') ILIKE '%integration_unverified%'
-               OR COALESCE(CAST(payload_preview AS VARCHAR), '') ILIKE '%unverified_merge%'
-            ORDER BY task_id, turn_seq
-        """).fetchall()
-        unver_n += len(unver)
-        for tid, aid, tseq, ch, prev in unver[:6]:
-            flare_rows.append(["unverified_merge", tid, aid, tseq, ch, prev[:20]])
-
-    if has_sqlite_turns:
-        s_ruts = con.execute("""
-            SELECT episode_id, actor_id, turn_id, v41_whitened_max_lag4_cos, channel
-            FROM exo_turns
-            WHERE v41_whitened_max_lag4_cos IS NOT NULL AND v41_whitened_max_lag4_cos >= ?
-            ORDER BY v41_whitened_max_lag4_cos DESC
-        """, [rut_thresh]).fetchall()
-        rut_n += len(s_ruts)
-        for eid, aid, tid, cosv, ch in s_ruts[:4]:
-            flare_rows.append(["v41_rut", eid, aid, tid, f"{cosv:.3f}", ch])
-
-        s_turns = con.execute("""
-            SELECT episode_id, actor_id, turn_id, l23_clause_attn_mass_json, posture_after, channel, outcome_ok
-            FROM exo_turns
-            ORDER BY episode_id, global_step
-        """).fetchall()
-        last_posture_by_ep = {}
-        for eid, aid, tid, mass_js, posture, ch, ok in s_turns:
-            if aid == "root":
-                last_posture_by_ep[eid] = (tid, posture)
-            try:
-                masses = json.loads(mass_js) if mass_js else []
-            except Exception:
-                masses = []
-            low = [m for m in masses if isinstance(m, (int, float)) and m < attn_floor]
-            if low:
-                attn_n += 1
-                if len(flare_rows) < 14:
-                    flare_rows.append(["l23_drop", eid, aid, tid, f"{min(low):.3f}", ch])
-            if ch == "respond" and ok == 0 and posture == "integration_unverified":
-                unver_n += 1
-                flare_rows.append(["unverified_merge", eid, aid, tid, posture, "respond_blocked"])
-
-        for eid, (tid, posture) in last_posture_by_ep.items():
-            if posture == "integration_unverified":
-                unver_n += 1
-                flare_rows.append(["unverified_merge", eid, "root", tid, posture, "end_unverified"])
-
-    if has_jsonl and not has_sqlite_turns:
-        j_rows = con.execute("SELECT * FROM turns_jsonl").fetchall()
-        j_cols = [d[0] for d in con.description]
-        last_root = {}
-        for r in j_rows:
-            rec = dict(zip(j_cols, r))
-            eid = str(rec.get("episode_id", "-"))
-            aid = str(rec.get("actor_id", "-"))
-            tid = rec.get("turn_id", 0)
-            cosv = rec.get("v41_whitened_max_lag4_cos")
-            if isinstance(cosv, (int, float)) and cosv >= rut_thresh:
-                rut_n += 1
-                flare_rows.append(["v41_rut", eid, aid, tid, f"{cosv:.3f}", str(rec.get("channel", "-"))])
-            masses = rec.get("l23_clause_attn_mass") or []
-            low = [m for m in masses if isinstance(m, (int, float)) and m < attn_floor]
-            if low:
-                attn_n += 1
-                flare_rows.append(["l23_drop", eid, aid, tid, f"{min(low):.3f}", str(rec.get("channel", "-"))])
-            posture = str(rec.get("posture_after", ""))
-            if aid == "root":
-                last_root[eid] = (tid, posture)
-        for eid, (tid, posture) in last_root.items():
-            if posture == "integration_unverified":
-                unver_n += 1
-                flare_rows.append(["unverified_merge", eid, "root", tid, posture, "end_unverified"])
-
-    banner = f"[flares: v41_rut={rut_n} l23_drop={attn_n} unverified_merge={unver_n}]"
-    emit(["kind", "task", "actor", "turn", "val", "detail"], flare_rows, banner=banner, max_keep=10)
-
-elif mode == "sql":
-    sql_query = arg1
-    max_rows = max(1, int(arg2))
-    cur = con.execute(sql_query)
-    cols = [d[0] for d in cur.description] if cur.description else ["ok"]
-    rows = cur.fetchall() if cur.description else [[1]]
-    emit(cols, rows, banner=None, max_keep=max_rows)
-else:
-    raise ValueError(f"unknown trace mode: {mode}")
-"#;
+    Err(TraceCliError::ScriptNotFound {
+        detail: format!(
+            "searched {PORTIA_TRACE_QUERIES_PY_ENV}, {}, and current_dir/current_exe ancestors",
+            manifest_candidate.display()
+        ),
+    })
+}
 
 fn truncate_cell(raw: &str, max_chars: usize) -> String {
     let single_line: String = raw
@@ -690,7 +310,10 @@ fn render_compact_markdown_table(payload: &PythonBridgeTablePayload) -> String {
     let mut emitted_rows = 0usize;
     for row in &payload.rows {
         let cells: Vec<String> = (0..col_count)
-            .map(|idx| row.get(idx).map_or_else(|| "-".to_string(), |v| truncate_cell(v, MAX_CELL_CHARS)))
+            .map(|idx| {
+                row.get(idx)
+                    .map_or_else(|| "-".to_string(), |v| truncate_cell(v, MAX_CELL_CHARS))
+            })
             .collect();
         let line = format!("| {} |\n", cells.join(" | "));
         let reserve_footer = format!("... (+{} rows)\n", payload.total_rows);
@@ -723,9 +346,8 @@ fn run_python_duckdb_bridge(
     arg1: &str,
     arg2: &str,
 ) -> Result<String, TraceCliError> {
-    let ws_script = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../scripts/portia_inkling_stdio_worker.py");
-    let python_bin = resolve_default_worker_python(Some(&ws_script));
+    let trace_queries_py = resolve_trace_queries_script()?;
+    let python_bin = resolve_default_worker_python(Some(&trace_queries_py));
 
     let opt_str = |p: &Option<PathBuf>| -> String {
         p.as_ref()
@@ -733,9 +355,8 @@ fn run_python_duckdb_bridge(
     };
 
     let out = Command::new(&python_bin)
+        .arg(&trace_queries_py)
         .args([
-            "-c",
-            PYTHON_DUCKDB_TRACE_SCRIPT,
             mode,
             &opt_str(&sources.anchors_parquet),
             &opt_str(&sources.expert_fires_parquet),

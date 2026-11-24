@@ -3,6 +3,7 @@
 
 use super::{RelayDispatchStyle, WireProtocol};
 use crate::coords::{CapturedLayerState, LoopSiteCoord, SiteMap};
+pub use crate::exo::tml_v0::DEFAULT_DEFLATED_SIBLING_STEM_TOKENS;
 use crate::exo::{
     decode_strict_json_object, validate_framed_wire, ExoAnchorKind, ExoChannel, ExoIsaBranchSpec,
     ExoPlanGearShiftSpec, ExoSamplingParams, KvSlotId, SnapshotId, TmlReasoningEffort,
@@ -121,6 +122,180 @@ pub struct ExoIsaTurnOutput {
     pub v41_whitened_max_lag4_cos: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visit41_anchor_id: Option<i64>,
+}
+
+/// Hard upper bound (`1..=8`) on deflated sibling branches generated per `GenerateDeflatedSiblings` call.
+pub const MAX_DEFLATED_SIBLINGS: usize = 8;
+
+/// Hard upper bound (`1..=256`) on `<|content_thinking|>` commitment stem tokens harvested at `Visit-41`.
+pub const MAX_DEFLATED_SIBLING_STEM_TOKENS: usize = 256;
+
+/// Default `SymmetricQrDeflator` projection strength (`1.0`) for two-stage sibling deflation.
+pub const DEFAULT_DEFLATED_SIBLING_GAMMA: f64 = 1.0;
+
+const fn default_deflated_sibling_stem_tokens() -> usize {
+    DEFAULT_DEFLATED_SIBLING_STEM_TOKENS
+}
+
+const fn default_deflated_sibling_gamma() -> f64 {
+    DEFAULT_DEFLATED_SIBLING_GAMMA
+}
+
+/// Two-stage `GenerateDeflatedSiblings` worker request harvesting orthogonal `Visit-41` (`17@2`
+/// `resid_post`) `<|content_thinking|>` stems (`0..stem_tokens`) and completing full Option C turns.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExoDeflatedSiblingsRequest {
+    pub base_turn: ExoIsaTurnRequestSpec,
+    pub k_siblings: usize,
+    #[serde(default = "default_deflated_sibling_stem_tokens")]
+    pub stem_tokens: usize,
+    #[serde(default = "default_deflated_sibling_gamma")]
+    pub gamma: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub whitener_spec: Option<Visit41DeflationWireSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub basis_safetensors_out: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed_base: Option<u64>,
+}
+
+impl ExoDeflatedSiblingsRequest {
+    /// Validate `k_siblings` (`1..=8`), `stem_tokens` (`1..=256`), finite positive `gamma`,
+    /// `base_turn` branch/sampling invariants, and optional `whitener_spec`.
+    pub fn validate(&self) -> Result<(), CoreProtocolError> {
+        if !(1..=MAX_DEFLATED_SIBLINGS).contains(&self.k_siblings) {
+            return Err(CoreProtocolError::BoundaryViolation(format!(
+                "ExoDeflatedSiblingsRequest.k_siblings ({}) must be in 1..={MAX_DEFLATED_SIBLINGS}",
+                self.k_siblings
+            )));
+        }
+        if !(1..=MAX_DEFLATED_SIBLING_STEM_TOKENS).contains(&self.stem_tokens) {
+            return Err(CoreProtocolError::BoundaryViolation(format!(
+                "ExoDeflatedSiblingsRequest.stem_tokens ({}) must be in 1..={MAX_DEFLATED_SIBLING_STEM_TOKENS}",
+                self.stem_tokens
+            )));
+        }
+        if !self.gamma.is_finite() || self.gamma <= 0.0 {
+            return Err(CoreProtocolError::BoundaryViolation(format!(
+                "ExoDeflatedSiblingsRequest.gamma ({}) must be finite and > 0.0",
+                self.gamma
+            )));
+        }
+        if !self.base_turn.sampling.temperature.is_finite()
+            || self.base_turn.sampling.temperature < 0.0
+        {
+            return Err(CoreProtocolError::BoundaryViolation(format!(
+                "ExoDeflatedSiblingsRequest.base_turn.sampling.temperature ({}) must be finite and >= 0.0",
+                self.base_turn.sampling.temperature
+            )));
+        }
+        if !self.base_turn.sampling.min_p.is_finite()
+            || !(0.0..=1.0).contains(&self.base_turn.sampling.min_p)
+        {
+            return Err(CoreProtocolError::BoundaryViolation(format!(
+                "ExoDeflatedSiblingsRequest.base_turn.sampling.min_p ({}) must be finite and in 0.0..=1.0",
+                self.base_turn.sampling.min_p
+            )));
+        }
+        let mut seen_channels = BTreeSet::new();
+        for branch in &self.base_turn.branches {
+            if !seen_channels.insert(branch.channel) {
+                return Err(CoreProtocolError::BoundaryViolation(format!(
+                    "duplicate ExoChannel {:?} in ExoDeflatedSiblingsRequest.base_turn.branches",
+                    branch.channel
+                )));
+            }
+        }
+        if let Some(ws) = &self.whitener_spec {
+            if !ws.gamma.is_finite() || ws.gamma < 0.0 {
+                return Err(CoreProtocolError::BoundaryViolation(format!(
+                    "ExoDeflatedSiblingsRequest.whitener_spec.gamma ({}) must be finite and >= 0.0",
+                    ws.gamma
+                )));
+            }
+            if ws.max_rut_lag == 0 {
+                return Err(CoreProtocolError::BoundaryViolation(
+                    "ExoDeflatedSiblingsRequest.whitener_spec.max_rut_lag must be >= 1".to_string(),
+                ));
+            }
+            if let Some(thresh) = ws.rut_cosine_threshold {
+                if !thresh.is_finite() {
+                    return Err(CoreProtocolError::BoundaryViolation(
+                        "ExoDeflatedSiblingsRequest.whitener_spec.rut_cosine_threshold must be finite"
+                            .to_string(),
+                    ));
+                }
+            }
+            if ws
+                .prior_whitened_vectors
+                .iter()
+                .flat_map(|row| row.iter())
+                .any(|v| !v.is_finite())
+            {
+                return Err(CoreProtocolError::BoundaryViolation(
+                    "ExoDeflatedSiblingsRequest.whitener_spec.prior_whitened_vectors contains non-finite value"
+                        .to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Two-stage `GenerateDeflatedSiblings` worker reply carrying `k_siblings` completed Option C turns,
+/// realized stem token counts, orthonormal QR basis rank, and pairwise whitened cosine diagnostics.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExoDeflatedSiblingsReply {
+    pub siblings: Vec<ExoIsaTurnOutput>,
+    pub stem_token_counts: Vec<usize>,
+    pub basis_rank: usize,
+    pub shared_prefix_seq_len: usize,
+    pub max_pairwise_whitened_abs_cos: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub basis_safetensors_path: Option<PathBuf>,
+}
+
+impl ExoDeflatedSiblingsReply {
+    /// Validate reply cardinalities, `basis_rank <= req.k_siblings`, finite whitened cosine bound,
+    /// and every populated sibling's Option C single-pen schedule against `req`.
+    pub fn validate_against(
+        &self,
+        req: &ExoDeflatedSiblingsRequest,
+    ) -> Result<(), CoreProtocolError> {
+        req.validate()?;
+        if self.siblings.len() != req.k_siblings {
+            return Err(CoreProtocolError::BoundaryViolation(format!(
+                "ExoDeflatedSiblingsReply.siblings.len() ({}) != req.k_siblings ({})",
+                self.siblings.len(),
+                req.k_siblings
+            )));
+        }
+        if self.stem_token_counts.len() != req.k_siblings {
+            return Err(CoreProtocolError::BoundaryViolation(format!(
+                "ExoDeflatedSiblingsReply.stem_token_counts.len() ({}) != req.k_siblings ({})",
+                self.stem_token_counts.len(),
+                req.k_siblings
+            )));
+        }
+        if self.basis_rank > req.k_siblings {
+            return Err(CoreProtocolError::BoundaryViolation(format!(
+                "ExoDeflatedSiblingsReply.basis_rank ({}) exceeds req.k_siblings ({})",
+                self.basis_rank, req.k_siblings
+            )));
+        }
+        if !self.max_pairwise_whitened_abs_cos.is_finite() {
+            return Err(CoreProtocolError::BoundaryViolation(format!(
+                "ExoDeflatedSiblingsReply.max_pairwise_whitened_abs_cos ({}) must be finite",
+                self.max_pairwise_whitened_abs_cos
+            )));
+        }
+        for sibling in &self.siblings {
+            if !sibling.spans.is_empty() {
+                InklingExoIsaProtocol::verify_pen_schedule(&sibling.spans)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Internal turn state owned by `RelayMachine<InklingExoIsaProtocol>`.
