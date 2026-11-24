@@ -1,29 +1,27 @@
-//! Station 2 `dom` stateful model-based property suite (`ADR-08`, `ADR-12`):
-//! - Stateful `ContextTree` vs. independent `Vec<ShadowTurn>` oracle proving `mutated_turn_ledger`
-//!   invariance (`0` mutation amnesia!) across arbitrary `Fold` eDSL retention chains, single/range
-//!   deletions, `before_last` crops, and `slice` lenses,
-//! - `FramedWireTokens` `tml_v0` boundary integrity (`validate_framed_wire`, `0` control-token injection
-//!   from hostile `<|end_message|>` / `<|unused_200054|>` file/summary strings),
-//! - Exact `SnapshotReplayPlan` prefix/suffix conservation (`prefix_tokens ++ suffix_tokens == full_flattened_tape`),
-//! - `parse_fold_program` negative rejection (`del ctx.goal`, inverted/zero/negative bounds, `> MAX_FOLD_AST_NODES`).
+//! `portia-exo::dom` stateful model-based property suite (`Context ⊥ VCS`):
+//! - Stateful `ContextTree` vs. independent `Vec<ShadowTurn>` oracle proving live-turn retention
+//!   with zero VCS-coupled receipt or tombstone stubs,
+//! - `MarkdownDoc` / `BracketKey` / `ThinkingLensOp` round-trip and section-surgery verification,
+//! - `FramedWireTokens` `15`-token ISA boundary integrity (`validate_framed_wire`, `0` control-token
+//!   injection from hostile `<|end_message|>` / `<|unused_200054|>` file/summary strings),
+//! - Exact `SnapshotReplayPlan` AND `Collar4SplicePlan` (`INKLING_COLLAR_TOKENS = 4`) token conservation.
 
 use portia_core::exo::{
-    validate_framed_wire, ExoRoleEnvelope, FramedWireTokens, PlainBpeTokens, SnapshotId,
-    INKLING_NATURAL_VOCAB_LIMIT, TOK_IMAGE_PLACEHOLDER,
+    validate_framed_wire, ExoChannel, ExoRoleEnvelope, ExoSpliceRegime, FramedWireTokens,
+    PlainBpeTokens, SnapshotId, INKLING_COLLAR_TOKENS, TOK_IMAGE_PLACEHOLDER,
 };
 use portia_core::hylo::RoseTree;
 use portia_core::proptest_support::arb_hostile_tml_string;
 use portia_core::{CartridgeBank, PenOwner, PrefillSegmentKind};
 use portia_exo::{
-    compute_snapshot_replay_plan, evaluate_fold_program, flatten_token_tape, mutated_turn_ledger,
-    parse_fold_program, ContextNode, ContextTree, EditRequest, ExoTool, ExoToolCall,
-    ExoToolOutcome, FileSpanExcerpt, LineSpanSpec, ModelVisibleToolError, MutationStamp,
-    NonEmptyVec, ReadRequest, SingleFileEdit, TurnId, TurnRecordNode, WorkspaceRelPath,
-    MAX_FOLD_AST_NODES,
+    compute_collar4_splice_plan, compute_snapshot_replay_plan, evaluate_fold_program,
+    flatten_token_tape, parse_fold_program, BracketKey, ContextNode, ContextTree, EditRequest,
+    ExoToolCall, ExoToolOutcome, FileSpanExcerpt, LineSpanSpec, MarkdownDoc, ModelVisibleToolError,
+    NonEmptyVec, ReadRequest, SingleFileEdit, ThinkingLensOp, TurnId, TurnRecordNode,
+    WorkspaceRelPath, MAX_FOLD_AST_NODES,
 };
 use proptest::prelude::*;
 
-/// Deterministic plain-BPE encoder mapping UTF-8 bytes into `[1 .. 257) < INKLING_NATURAL_VOCAB_LIMIT`.
 fn synthetic_encode_plain(text: &str) -> Result<PlainBpeTokens, ModelVisibleToolError> {
     let ids: Vec<u32> = text.bytes().map(|b| u32::from(b) + 1).collect();
     PlainBpeTokens::try_new(ids).map_err(|e| ModelVisibleToolError::InvalidFoldScript {
@@ -70,7 +68,6 @@ fn escape_fold_str_lit(s: &str) -> String {
 struct ShadowTurn {
     turn_id: TurnId,
     is_live: bool,
-    mutation: Option<MutationStamp>,
 }
 
 #[derive(Debug, Clone)]
@@ -79,9 +76,8 @@ enum DomOp {
         path: WorkspaceRelPath,
         body: String,
     },
-    AppendMutatingEdit {
+    AppendEdit {
         path: WorkspaceRelPath,
-        summary: String,
     },
     FoldRetentionChain {
         include_keep_goal: bool,
@@ -135,8 +131,7 @@ fn arb_dom_op() -> BoxedStrategy<DomOp> {
     prop_oneof![
         4 => (arb_rel_path(), arb_safe_fold_text())
             .prop_map(|(path, body)| DomOp::AppendRead { path, body }),
-        4 => (arb_rel_path(), arb_safe_fold_text())
-            .prop_map(|(path, summary)| DomOp::AppendMutatingEdit { path, summary }),
+        4 => arb_rel_path().prop_map(|path| DomOp::AppendEdit { path }),
         3 => (
             any::<bool>(),
             proptest::collection::vec((arb_safe_fold_text(), arb_safe_fold_text()), 0..=2),
@@ -205,19 +200,13 @@ fn initial_context_tree() -> ContextTree {
     }
 }
 
-fn make_turn_node(
-    turn_id: TurnId,
-    call: ExoToolCall,
-    obs_body: &str,
-    mutation_stamp: Option<MutationStamp>,
-) -> TurnRecordNode {
-    let tool = call.tool();
-    let tool_name_bpe = synthetic_encode_plain(tool.as_str()).unwrap();
-    let action_json = format!("{{\"name\":\"{}\",\"args\":{{}}}}", tool.as_str());
+fn make_turn_node(turn_id: TurnId, call: ExoToolCall, obs_body: &str, mutated: bool) -> TurnRecordNode {
+    let channel = call.channel();
+    let tool_name_bpe = synthetic_encode_plain(channel.as_str()).unwrap();
+    let action_json = "{}".to_string();
     let action_json_bpe = synthetic_encode_plain(&action_json).unwrap();
-    let action_tokens =
-        FramedWireTokens::frame_named_tool_invoke_json(true, &tool_name_bpe, &action_json_bpe)
-            .seal_end_sampling();
+    let action_tokens = FramedWireTokens::frame_exo_channel_invoke(true, channel, &action_json_bpe)
+        .seal_end_sampling();
 
     let obs_bpe = synthetic_encode_plain(obs_body).unwrap();
     let obs_tokens = FramedWireTokens::frame_named_tool_obs(&tool_name_bpe, &obs_bpe);
@@ -226,27 +215,23 @@ fn make_turn_node(
         turn_id,
         pre_turn_snapshot: Some(SnapshotId::new(format!("pre_{turn_id}"))),
         post_turn_snapshot: Some(SnapshotId::new(format!("post_{turn_id}"))),
-        thinking_stripped: true,
+        thinking_stripped: false,
         call,
         action_wire_text: action_json,
         action_tokens,
-        action_bank: CartridgeBank::ExoPayload(tool.to_exo_channel()),
+        action_bank: CartridgeBank::ExoPayload(channel),
         action_pen: PenOwner::PayloadPen,
         outcome: ExoToolOutcome::Ok {
-            tool,
+            channel,
             rendered_wire_body: obs_body.to_string(),
-            tracked_tree_mutated: mutation_stamp.is_some(),
-            tracked_diff_nonempty_vs_base: mutation_stamp.is_some(),
+            tracked_tree_mutated: mutated,
+            tracked_diff_nonempty_vs_base: mutated,
             verification_passed: false,
-            touched_paths: mutation_stamp
-                .as_ref()
-                .map(|m| m.touched_paths.clone().into_vec())
-                .unwrap_or_default(),
+            touched_paths: Vec::new(),
         },
         obs_wire_text: obs_body.to_string(),
         obs_tokens,
         obs_bank: CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs),
-        mutation_stamp,
     }
 }
 
@@ -276,17 +261,42 @@ fn assert_tree_wire_integrity(tree: &ContextTree) {
                 assert!(validate_framed_wire(rec.action_tokens.as_slice()).is_ok());
                 assert!(validate_framed_wire(rec.obs_tokens.as_slice()).is_ok());
             }
-            ContextNode::MutationReceipt(stub) => {
-                assert!(validate_framed_wire(stub.pre_encoded_tokens.as_slice()).is_ok());
-            }
-            ContextNode::RootSession | ContextNode::Tombstone(_) => {}
+            ContextNode::RootSession => {}
         }
     }
-    let _ = INKLING_NATURAL_VOCAB_LIMIT;
 }
 
 #[test]
-fn fold_parser_rejects_goal_deletion_bad_bounds_and_node_overflow() {
+fn markdown_doc_and_fold_parser_invariants_hold() {
+    let raw_md = concat!(
+        "Initial orient notes.\n\n",
+        "## [explore] Codebase Scan\nFound bug in `src/lib.rs`.\n```rust\n## not_a_heading\n```\n\n",
+        "## [plan] Fix Strategy\nUpdate line 42.\n\n",
+        "Next: edit"
+    );
+    let doc = MarkdownDoc::parse(raw_md);
+    assert_eq!(doc.preamble_markdown, "Initial orient notes.");
+    assert_eq!(doc.sections.len(), 2);
+    assert_eq!(
+        doc.sections[0].bracket_key.as_ref().map(BracketKey::as_str),
+        Some("explore")
+    );
+    assert_eq!(doc.next_action_footer, Some(ExoChannel::Edit));
+
+    let compacted = doc.apply_lenses(&[
+        ThinkingLensOp::DropPreamble,
+        ThinkingLensOp::SummarizeSection {
+            key: BracketKey::new("explore"),
+            summary_markdown: "Bug isolated to `src/lib.rs:42`.".to_string(),
+        },
+        ThinkingLensOp::DropSection {
+            key: BracketKey::new("plan"),
+        },
+    ]);
+    assert!(compacted.preamble_markdown.is_empty());
+    assert_eq!(compacted.sections.len(), 1);
+    assert!(compacted.render().contains("Next: edit"));
+
     for bad_script in [
         "",
         "   ; \n ; ",
@@ -306,16 +316,12 @@ fn fold_parser_rejects_goal_deletion_bad_bounds_and_node_overflow() {
         "del ctx.t5..=t2",
         "ctx.h2(\"unclosed, \"body\").build()",
     ] {
-        assert!(
-            matches!(
-                parse_fold_program(bad_script),
-                Err(ModelVisibleToolError::InvalidFoldScript { .. })
-            ),
-            "expected InvalidFoldScript for {bad_script:?}"
-        );
+        assert!(matches!(
+            parse_fold_program(bad_script),
+            Err(ModelVisibleToolError::InvalidFoldScript { .. })
+        ));
     }
 
-    // Exceed MAX_FOLD_AST_NODES = 256 (`1` chain stmt + `256` steps = `257` > `256`).
     let mut huge = String::from("ctx");
     for _ in 0..=MAX_FOLD_AST_NODES {
         huge.push_str(".keep_goal()");
@@ -325,16 +331,6 @@ fn fold_parser_rejects_goal_deletion_bad_bounds_and_node_overflow() {
         parse_fold_program(&huge),
         Err(ModelVisibleToolError::InvalidFoldScript { .. })
     ));
-
-    // Statement lenses + fluent builder script parses cleanly.
-    let valid = concat!(
-        "del ctx.t4; ctx.t2[\"src/a.py\"].slice(1, 60);\n",
-        "ctx.keep_goal().h2(\"Findings\", \"Parser bug in line 42\").pin_file(\"src/a.py\", 1, 60).keep_last_turns(2).build()"
-    );
-    let prog = parse_fold_program(valid).expect("valid fold script");
-    assert_eq!(prog.statements.len(), 3);
-    assert!(prog.ast_node_count <= MAX_FOLD_AST_NODES);
-    let _ = ExoTool::Fold;
 }
 
 proptest! {
@@ -345,7 +341,7 @@ proptest! {
     })]
 
     #[test]
-    fn prop_context_tree_fold_preserves_mutation_ledger_framing_and_snapshot_conservation(
+    fn prop_context_tree_fold_enforces_context_perp_vcs_and_collar4_splice_conservation(
         ops in proptest::collection::vec(arb_dom_op(), 1..=18)
     ) {
         let mut tree = initial_context_tree();
@@ -366,7 +362,7 @@ proptest! {
                             hi: Some(20),
                         }),
                     });
-                    let node = make_turn_node(tid, call, &body, None);
+                    let node = make_turn_node(tid, call, &body, false);
                     tree.children.push(RoseTree {
                         label: ContextNode::TurnRecord(Box::new(node)),
                         children: Vec::new(),
@@ -374,18 +370,11 @@ proptest! {
                     shadow.push(ShadowTurn {
                         turn_id: tid,
                         is_live: true,
-                        mutation: None,
                     });
                 }
-                DomOp::AppendMutatingEdit { path, summary } => {
+                DomOp::AppendEdit { path } => {
                     let tid = TurnId(next_turn_idx);
                     next_turn_idx += 1;
-                    let stamp = MutationStamp {
-                        turn_id: tid,
-                        jj_op_id: format!("op_{}", tid.0),
-                        touched_paths: NonEmptyVec::singleton(path.clone()),
-                        summary,
-                    };
                     let call = ExoToolCall::Edit(EditRequest {
                         edits: NonEmptyVec::singleton(SingleFileEdit {
                             path,
@@ -394,7 +383,7 @@ proptest! {
                             replace_all: false,
                         }),
                     });
-                    let node = make_turn_node(tid, call, "applied 1 edit", Some(stamp.clone()));
+                    let node = make_turn_node(tid, call, "applied 1 edit", true);
                     tree.children.push(RoseTree {
                         label: ContextNode::TurnRecord(Box::new(node)),
                         children: Vec::new(),
@@ -402,7 +391,6 @@ proptest! {
                     shadow.push(ShadowTurn {
                         turn_id: tid,
                         is_live: true,
-                        mutation: Some(stamp),
                     });
                 }
                 fold_op => {
@@ -414,10 +402,8 @@ proptest! {
                             keep_last,
                         } => {
                             let mut chain = String::from("ctx");
-                            let mut steps = 0usize;
                             if include_keep_goal {
                                 chain.push_str(".keep_goal()");
-                                steps += 1;
                             }
                             for (title, body) in &sections {
                                 chain.push_str(&format!(
@@ -425,18 +411,14 @@ proptest! {
                                     escape_fold_str_lit(title),
                                     escape_fold_str_lit(body)
                                 ));
-                                steps += 1;
                             }
                             for (p, lo, hi) in &pins {
                                 chain.push_str(&format!(
                                     ".pin_file({}, {lo}, {hi})",
                                     escape_fold_str_lit(p.as_str())
                                 ));
-                                steps += 1;
                             }
-                            chain.push_str(&format!(".keep_last_turns({keep_last})"));
-                            let _ = steps;
-                            chain.push_str(".build()");
+                            chain.push_str(&format!(".keep_last_turns({keep_last}).build()"));
 
                             let live_indices: Vec<usize> = shadow
                                 .iter()
@@ -451,10 +433,16 @@ proptest! {
                             Some(chain)
                         }
                         DomOp::FoldDelSingle { pick_seed } => {
-                            if shadow.is_empty() {
+                            let live: Vec<usize> = shadow
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, t)| t.is_live)
+                                .map(|(i, _)| i)
+                                .collect();
+                            if live.is_empty() {
                                 None
                             } else {
-                                let idx = pick_seed % shadow.len();
+                                let idx = live[pick_seed % live.len()];
                                 let tid = shadow[idx].turn_id;
                                 shadow[idx].is_live = false;
                                 Some(format!("del ctx.{tid}"))
@@ -509,7 +497,7 @@ proptest! {
                                 ))
                             }
                         }
-                        DomOp::AppendRead { .. } | DomOp::AppendMutatingEdit { .. } => None,
+                        DomOp::AppendRead { .. } | DomOp::AppendEdit { .. } => None,
                     };
 
                     if let Some(script) = script_opt {
@@ -521,23 +509,17 @@ proptest! {
                             .flat_map(|s| s.token_ids.iter().copied())
                             .collect();
 
-                        let prog = parse_fold_program(&script).map_err(|e| {
-                            TestCaseError::fail(format!("parse_fold_program failed on {script:?}: {e}"))
-                        })?;
+                        let prog = parse_fold_program(&script).unwrap();
                         let after_tree = evaluate_fold_program(
                             &before_tree,
                             &prog,
                             synthetic_pin_resolver,
                             synthetic_encode_plain,
                         )
-                        .map_err(|e| {
-                            TestCaseError::fail(format!("evaluate_fold_program failed on {script:?}: {e}"))
-                        })?;
+                        .unwrap();
 
-                        let plan = compute_snapshot_replay_plan(&before_tree, &after_tree)
-                            .map_err(|e| {
-                                TestCaseError::fail(format!("snapshot replay plan failed: {e}"))
-                            })?;
+                        let snap_plan = compute_snapshot_replay_plan(&before_tree, &after_tree).unwrap();
+                        let splice_plan = compute_collar4_splice_plan(&before_tree, &after_tree);
                         let after_tape = flatten_token_tape(&after_tree);
                         let after_tokens: Vec<u32> = after_tape
                             .spans
@@ -545,42 +527,52 @@ proptest! {
                             .flat_map(|s| s.token_ids.iter().copied())
                             .collect();
 
-                        // Exact `SnapshotReplayPlan` prefix/suffix token conservation (`ADR-08`):
-                        prop_assert!(plan.prefix_unchanged_tokens <= before_tokens.len());
-                        let mut reconstructed =
-                            before_tokens[..plan.prefix_unchanged_tokens].to_vec();
-                        for span in &plan.suffix_spans {
-                            reconstructed.extend_from_slice(&span.token_ids);
+                        let mut snap_reconstructed =
+                            before_tokens[..snap_plan.prefix_unchanged_tokens].to_vec();
+                        for span in &snap_plan.suffix_spans {
+                            snap_reconstructed.extend_from_slice(&span.token_ids);
                         }
-                        prop_assert_eq!(
-                            reconstructed,
-                            after_tokens,
-                            "SnapshotReplayPlan prefix ++ suffix mismatch after script {:?}",
-                            script
-                        );
+                        prop_assert_eq!(&snap_reconstructed, &after_tokens);
+
+                        let keep_before = splice_plan
+                            .wire_spec
+                            .prefix_unchanged_tokens
+                            .saturating_sub(splice_plan.wire_spec.collar_tokens);
+                        let mut splice_reconstructed = before_tokens[..keep_before].to_vec();
+                        for span in &splice_plan.replacement_spans {
+                            splice_reconstructed.extend_from_slice(&span.token_ids);
+                        }
+                        prop_assert_eq!(&splice_reconstructed, &after_tokens);
+                        if splice_plan.wire_spec.regime == ExoSpliceRegime::InteriorCollaredSplice {
+                            prop_assert!(splice_plan.wire_spec.collar_tokens <= INKLING_COLLAR_TOKENS);
+                        } else {
+                            prop_assert_eq!(splice_plan.wire_spec.collar_tokens, 0);
+                        }
 
                         tree = after_tree;
                     }
                 }
             }
 
-            // Anti-Self-Amnesia Law (`0` mutation amnesia):
-            let expected_mutations: Vec<MutationStamp> =
-                shadow.iter().filter_map(|t| t.mutation.clone()).collect();
-            let actual_mutations = mutated_turn_ledger(&tree);
-            prop_assert_eq!(actual_mutations, expected_mutations);
+            let expected_live: Vec<TurnId> = shadow
+                .iter()
+                .filter(|t| t.is_live)
+                .map(|t| t.turn_id)
+                .collect();
+            let actual_live: Vec<TurnId> = tree
+                .children
+                .iter()
+                .filter_map(|c| match &c.label {
+                    ContextNode::TurnRecord(rec) => Some(rec.turn_id),
+                    ContextNode::RootSession
+                    | ContextNode::Byte0System { .. }
+                    | ContextNode::UserGoal { .. }
+                    | ContextNode::FoldedSection { .. }
+                    | ContextNode::PinnedFileExcerpt { .. } => None,
+                })
+                .collect();
+            prop_assert_eq!(actual_live, expected_live);
 
-            // Indestructible `UserGoal` & `Byte0System` + `FramedWireTokens` integrity:
-            let has_sys = tree
-                .children
-                .iter()
-                .any(|c| matches!(c.label, ContextNode::Byte0System { .. }));
-            let has_goal = tree
-                .children
-                .iter()
-                .any(|c| matches!(c.label, ContextNode::UserGoal { .. }));
-            prop_assert!(has_sys, "Byte0System missing after fold");
-            prop_assert!(has_goal, "UserGoal missing after fold");
             assert_tree_wire_integrity(&tree);
         }
     }

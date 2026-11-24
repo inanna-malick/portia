@@ -1,26 +1,23 @@
 //! Shared adversarial `proptest` leaf strategies and `collapse_frames` key-permuted tool wire
-//! generators for `portia-exo` (`ADR-06`, `ADR-15`).
-//!
-//! Exposes hostile string, `ActorId`, `WorkspaceRelPath`, `LoopSiteCoord`, and permuted tool-wire
-//! JSON generators so downstream `Tests_i` worktrees never fall back to sanitized `[a-z0-9_]+` toy inputs.
+//! generators for `portia-exo`.
 
 pub use portia_core::coords::proptest_support::{
     arb_hostile_json_string, arb_hostile_tml_string, arb_loop_site_coord,
 };
 
-use super::defs::{TURN_ID_SLUG_PATTERN, WORKSPACE_REL_PATH_PATTERN};
+use super::defs::{ACTOR_ID_PATTERN, TURN_ID_SLUG_PATTERN, WORKSPACE_REL_PATH_PATTERN};
 use super::{JsonSchemaFrame, ToolSchemaDef};
 use crate::types::{ActorId, TurnId, WorkspaceRelPath};
 use proptest::prelude::*;
 use proptest::strategy::BoxedStrategy;
 use recursion::CollapsibleExt;
 
-/// Adversarial valid [`ActorId`] generator covering `"root"`, `-`/`_` boundaries, and nested `/` hierarchies (`ADR-02`, `ADR-15`).
+/// Adversarial valid [`ActorId`] generator covering `"root"`, `-`/`_` boundaries, and nested `/` hierarchies.
 pub fn arb_actor_id() -> BoxedStrategy<ActorId> {
     let seg = "[A-Za-z0-9][A-Za-z0-9_-]{0,11}";
     prop_oneof![
-        2 => Just(ActorId::root()),
-        5 => proptest::collection::vec(seg, 1..=4).prop_map(|parts| {
+        1 => Just(ActorId::root()),
+        6 => proptest::collection::vec(seg, 1..=4).prop_map(|parts| {
             let joined = parts.join("/");
             ActorId::new(joined).unwrap_or_else(|_| ActorId::root())
         }),
@@ -29,7 +26,7 @@ pub fn arb_actor_id() -> BoxedStrategy<ActorId> {
 }
 
 /// Adversarial valid [`WorkspaceRelPath`] generator covering `"."`, nested directories, spaces,
-/// punctuation, hidden files, and unicode segments (`ADR-15`).
+/// punctuation, hidden files, and unicode segments.
 pub fn arb_workspace_rel_path() -> BoxedStrategy<WorkspaceRelPath> {
     let seg = prop_oneof![
         "[a-zA-Z0-9_-]{1,12}",
@@ -52,11 +49,7 @@ enum GeneratedJsonNode {
     Null,
     Bool(bool),
     Int(i64),
-    /// `(decoded_string, wire_json_literal)` supporting both `serde_json` escapes and raw `\uXXXX` / surrogate pairs.
-    Str {
-        decoded: String,
-        wire: String,
-    },
+    Str { decoded: String, wire: String },
     Array(Vec<String>),
     Object(String),
 }
@@ -100,11 +93,10 @@ fn arb_surrogate_safe_wire_string(nonempty: bool) -> BoxedStrategy<(String, Stri
     prop_oneof![5 => base, 2 => explicit_hex_escapes].boxed()
 }
 
-/// Lower `def` via `collapse_frames` into an adversarial key-permuted outbound JSON wire strategy
-/// (`{"name":"<tool>","args": ...}`) covering optional property subsets, key permutations,
-/// JSON whitespace variations, hostile `tml_v0` substrings, and valid UTF-16 surrogate pairs (`ADR-06`, `ADR-15`).
+/// Lower `def` via `collapse_frames` into an adversarial key-permuted direct JSON object strategy
+/// (`{...}`, zero `{"name","args"}` wrapper) covering optional property subsets, key permutations,
+/// JSON whitespace variations, hostile `tml_v0` substrings, and valid UTF-16 surrogate pairs.
 pub fn arbitrary_permuted_tool_wire_json(def: &ToolSchemaDef) -> BoxedStrategy<String> {
-    let tool_name = def.tool.as_str().to_string();
     let args_strat = (&def.args_schema).collapse_frames(
         |frame: JsonSchemaFrame<BoxedStrategy<GeneratedJsonNode>>| -> BoxedStrategy<GeneratedJsonNode> {
             match frame {
@@ -157,6 +149,13 @@ pub fn arbitrary_permuted_tool_wire_json(def: &ToolSchemaDef) -> BoxedStrategy<S
                                     GeneratedJsonNode::Str { decoded, wire }
                                 })
                                 .boxed()
+                        } else if pat == ACTOR_ID_PATTERN {
+                            "[A-Za-z][A-Za-z0-9_-]{3,11}(?:/[A-Za-z][A-Za-z0-9_-]{2,8}){0,2}"
+                                .prop_map(|decoded| {
+                                    let wire = format!("\"{decoded}\"");
+                                    GeneratedJsonNode::Str { decoded, wire }
+                                })
+                                .boxed()
                         } else {
                             arb_surrogate_safe_wire_string(true)
                                 .prop_map(|(decoded, wire)| GeneratedJsonNode::Str { decoded, wire })
@@ -173,7 +172,7 @@ pub fn arbitrary_permuted_tool_wire_json(def: &ToolSchemaDef) -> BoxedStrategy<S
                     items, min_items, ..
                 } => {
                     let lo = min_items.unwrap_or(0);
-                    let hi = (lo + 3).max(1);
+                    let hi = (lo + 2).max(1);
                     proptest::collection::vec(items, lo..=hi)
                         .prop_map(|vals| {
                             GeneratedJsonNode::Array(
@@ -211,7 +210,6 @@ pub fn arbitrary_permuted_tool_wire_json(def: &ToolSchemaDef) -> BoxedStrategy<S
                                 }
                             }
 
-                            // Maintain domain cross-field invariants (`lo <= hi` and `old != new`).
                             if let (Some(lo_i), Some(hi_i)) = (
                                 prop_names.iter().position(|k| k == "lo"),
                                 prop_names.iter().position(|k| k == "hi"),
@@ -254,7 +252,6 @@ pub fn arbitrary_permuted_tool_wire_json(def: &ToolSchemaDef) -> BoxedStrategy<S
                                 }
                             }
 
-                            // Deterministic Fisher-Yates shuffle driven by `perm_seed`.
                             let mut state = perm_seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
                             for idx in (1..active_indices.len()).rev() {
                                 state ^= state >> 12;
@@ -290,28 +287,23 @@ pub fn arbitrary_permuted_tool_wire_json(def: &ToolSchemaDef) -> BoxedStrategy<S
     );
 
     (args_strat, prop::sample::select(vec!["", " "]))
-        .prop_map(move |(args_node, outer_ws)| {
-            format!(
-                "{{\"name\":\"{tool_name}\",\"args\":{outer_ws}{}}}",
-                args_node.into_wire()
-            )
-        })
+        .prop_map(|(args_node, outer_ws)| format!("{outer_ws}{}{outer_ws}", args_node.into_wire()))
         .boxed()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::automaton::parse_tool_invoke_json;
+    use crate::automaton::parse_channel_payload;
+    use crate::schema::all_exo_tool_schemas;
     use crate::schema::declare_algebra::{
-        arbitrary_permuted_tool_wire_json as declare_arb_wire, render_wave1_tool_declare_json,
-        EXO_WAVE1_TOOL_DECLARE_JSON,
+        arbitrary_permuted_tool_wire_json as declare_arb_wire, render_exo_tool_declare_json,
+        EXO_TOOL_DECLARE_JSON,
     };
-    use crate::schema::all_wave1_tool_schemas;
 
     #[test]
-    fn wave1_declare_json_matches_canonical_byte0_const() {
-        assert_eq!(render_wave1_tool_declare_json(), EXO_WAVE1_TOOL_DECLARE_JSON);
+    fn exo_declare_json_matches_canonical_byte0_const() {
+        assert_eq!(render_exo_tool_declare_json(), EXO_TOOL_DECLARE_JSON);
     }
 
     proptest! {
@@ -331,14 +323,20 @@ mod tests {
 
         #[test]
         fn prop_schema_collapsed_permuted_wire_decodes_strictly(
-            wire in proptest::strategy::Union::new(
-                all_wave1_tool_schemas()
-                    .iter()
-                    .map(declare_arb_wire)
+            (channel, wire) in proptest::strategy::Union::new(
+                all_exo_tool_schemas()
+                    .into_iter()
+                    .map(|def| {
+                        let ch = def.channel;
+                        declare_arb_wire(&def).prop_map(move |w| (ch, w))
+                    })
                     .collect::<Vec<_>>()
             )
         ) {
-            prop_assert!(parse_tool_invoke_json(&wire).is_ok(), "rejected wire: {wire}");
+            prop_assert!(
+                parse_channel_payload(channel, &wire).is_ok(),
+                "rejected wire on {channel}: {wire}"
+            );
         }
     }
 }

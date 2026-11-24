@@ -3,10 +3,10 @@
 
 use super::run_cmd::{exec_run_command_op, ActiveRunRegistry};
 use super::{
-    format_numbered_slice, os_error_reply, resolve_existing_in_workspace, split_display_lines,
+    format_numbered_slice, os_error_reply, resolve_existing_in_workspace,
 };
 use crate::error::ModelVisibleToolError;
-use crate::sandbox::guest_protocol::GuestOpReply;
+use crate::sandbox::guest_protocol::{GuestOpReply, MAX_GUEST_FRAME_BYTES};
 use crate::types::{FileSpanExcerpt, ReadContinuation, ReadRequest, RgRequest};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -70,6 +70,7 @@ fn extract_rg_arbitrary_text(field: &serde_json::Value) -> Cow<'_, str> {
 pub(super) fn exec_read_op(ws_canon: &Path, req: ReadRequest) -> GuestOpReply {
     let mut excerpts = Vec::with_capacity(req.spans.as_slice().len());
     let mut continuation: Option<ReadContinuation> = None;
+    let mut total_payload_bytes = 0usize;
 
     for spec in req.spans.as_slice() {
         let target = match resolve_existing_in_workspace(ws_canon, &spec.path) {
@@ -83,7 +84,7 @@ pub(super) fn exec_read_op(ws_canon: &Path, req: ReadRequest) -> GuestOpReply {
             }
         };
 
-        let lines: Vec<String> = if meta.is_dir() {
+        if meta.is_dir() {
             let rd = match std::fs::read_dir(&target) {
                 Ok(r) => r,
                 Err(err) => return os_error_reply("read_dir", Some(spec.path.to_string()), &err),
@@ -108,58 +109,127 @@ pub(super) fn exec_read_op(ws_canon: &Path, req: ReadRequest) -> GuestOpReply {
                 }
             }
             entries.sort();
-            entries
+            let total_lines = entries.len();
+            if total_lines == 0 {
+                excerpts.push(FileSpanExcerpt {
+                    path: spec.path.clone(),
+                    lo: 0,
+                    hi: 0,
+                    total_lines: 0,
+                    numbered_text: String::new(),
+                });
+                continue;
+            }
+            let eff_lo = spec.lo.unwrap_or(1).max(1);
+            if eff_lo > total_lines {
+                excerpts.push(FileSpanExcerpt {
+                    path: spec.path.clone(),
+                    lo: eff_lo,
+                    hi: total_lines,
+                    total_lines,
+                    numbered_text: String::new(),
+                });
+                continue;
+            }
+            let requested_hi = spec
+                .hi
+                .unwrap_or_else(|| eff_lo.saturating_add(DEFAULT_READ_WINDOW_LINES - 1));
+            let eff_hi = requested_hi.max(eff_lo).min(total_lines);
+            let numbered_text = format_numbered_slice(&entries, eff_lo, eff_hi);
+            total_payload_bytes = total_payload_bytes.saturating_add(numbered_text.len());
+            if total_payload_bytes > MAX_GUEST_FRAME_BYTES {
+                return GuestOpReply::OsError {
+                    op: Cow::Borrowed("guest_frame_overflow"),
+                    errno: None,
+                    path: Some(spec.path.to_string()),
+                    message: format!(
+                        "read reply exceeds MAX_GUEST_FRAME_BYTES ({MAX_GUEST_FRAME_BYTES})"
+                    ),
+                };
+            }
+            if eff_hi < total_lines && continuation.is_none() {
+                continuation = Some(ReadContinuation {
+                    path: spec.path.clone(),
+                    next_lo: eff_hi + 1,
+                    total_lines,
+                });
+            }
+            excerpts.push(FileSpanExcerpt {
+                path: spec.path.clone(),
+                lo: eff_lo,
+                hi: eff_hi,
+                total_lines,
+                numbered_text,
+            });
         } else {
             let bytes = match std::fs::read(&target) {
                 Ok(b) => b,
                 Err(err) => return os_error_reply("read_file", Some(spec.path.to_string()), &err),
             };
-            split_display_lines(&bytes)
-        };
-
-        let total_lines = lines.len();
-        if total_lines == 0 {
-            excerpts.push(FileSpanExcerpt {
-                path: spec.path.clone(),
-                lo: 0,
-                hi: 0,
-                total_lines: 0,
-                numbered_text: String::new(),
-            });
-            continue;
-        }
-
-        let eff_lo = spec.lo.unwrap_or(1).max(1);
-        if eff_lo > total_lines {
+            if bytes.is_empty() {
+                excerpts.push(FileSpanExcerpt {
+                    path: spec.path.clone(),
+                    lo: 0,
+                    hi: 0,
+                    total_lines: 0,
+                    numbered_text: String::new(),
+                });
+                continue;
+            }
+            let text = String::from_utf8_lossy(&bytes);
+            let trimmed = text.strip_suffix('\n').unwrap_or(&text);
+            let line_slices: Vec<&str> = trimmed
+                .split('\n')
+                .map(|l| l.strip_suffix('\r').unwrap_or(l))
+                .collect();
+            let total_lines = line_slices.len();
+            let eff_lo = spec.lo.unwrap_or(1).max(1);
+            if eff_lo > total_lines {
+                excerpts.push(FileSpanExcerpt {
+                    path: spec.path.clone(),
+                    lo: eff_lo,
+                    hi: total_lines,
+                    total_lines,
+                    numbered_text: String::new(),
+                });
+                continue;
+            }
+            let requested_hi = spec
+                .hi
+                .unwrap_or_else(|| eff_lo.saturating_add(DEFAULT_READ_WINDOW_LINES - 1));
+            let eff_hi = requested_hi.max(eff_lo).min(total_lines);
+            let approx_slice_bytes: usize = line_slices[(eff_lo - 1)..eff_hi]
+                .iter()
+                .map(|l| l.len() + 8)
+                .sum();
+            if total_payload_bytes.saturating_add(approx_slice_bytes) > MAX_GUEST_FRAME_BYTES {
+                return GuestOpReply::OsError {
+                    op: Cow::Borrowed("guest_frame_overflow"),
+                    errno: None,
+                    path: Some(spec.path.to_string()),
+                    message: format!(
+                        "read reply ({} bytes) exceeds MAX_GUEST_FRAME_BYTES ({MAX_GUEST_FRAME_BYTES})",
+                        total_payload_bytes.saturating_add(approx_slice_bytes)
+                    ),
+                };
+            }
+            let numbered_text = format_numbered_slice(&line_slices, eff_lo, eff_hi);
+            total_payload_bytes = total_payload_bytes.saturating_add(numbered_text.len());
+            if eff_hi < total_lines && continuation.is_none() {
+                continuation = Some(ReadContinuation {
+                    path: spec.path.clone(),
+                    next_lo: eff_hi + 1,
+                    total_lines,
+                });
+            }
             excerpts.push(FileSpanExcerpt {
                 path: spec.path.clone(),
                 lo: eff_lo,
-                hi: total_lines,
+                hi: eff_hi,
                 total_lines,
-                numbered_text: String::new(),
-            });
-            continue;
-        }
-
-        let requested_hi = spec
-            .hi
-            .unwrap_or_else(|| eff_lo.saturating_add(DEFAULT_READ_WINDOW_LINES - 1));
-        let eff_hi = requested_hi.max(eff_lo).min(total_lines);
-        let numbered_text = format_numbered_slice(&lines, eff_lo, eff_hi);
-        if eff_hi < total_lines && continuation.is_none() {
-            continuation = Some(ReadContinuation {
-                path: spec.path.clone(),
-                next_lo: eff_hi + 1,
-                total_lines,
+                numbered_text,
             });
         }
-        excerpts.push(FileSpanExcerpt {
-            path: spec.path.clone(),
-            lo: eff_lo,
-            hi: eff_hi,
-            total_lines,
-            numbered_text,
-        });
     }
 
     GuestOpReply::ReadDone {
@@ -257,6 +327,7 @@ pub(super) fn exec_rg_op(
         | GuestOpReply::ReadDone { .. }
         | GuestOpReply::RgDone { .. }
         | GuestOpReply::EditDone { .. }
+        | GuestOpReply::PythonDone(_)
         | GuestOpReply::DirModesCaptured { .. }
         | GuestOpReply::DirModesRestored
         | GuestOpReply::Cancelled { .. }

@@ -1,6 +1,6 @@
 # `portia-runtime` — Agent Map (`crates/portia-runtime/AGENTS.md`)
 
-`portia-runtime` drives multi-turn episodes across `P: WireProtocol` (`QwenChatMlProtocol` and `InklingTmlV0Protocol`), separating pure indexed-continuation episode coalgebras (`EpisodeStep<P, Obs, EnvState>`, `ADR-05`) from synchronous stdio, asynchronous `tokio`, and `< 2 ms` CPU `EpisodeReplayTape` drivers (`ADR-11`). See [`../../docs/EXO_ARCHITECTURE_DECISIONS.md`](../../docs/EXO_ARCHITECTURE_DECISIONS.md).
+`portia-runtime` drives multi-turn episodes across `P: WireProtocol` (`QwenChatMlProtocol` and `InklingExoIsaProtocol`), separating pure indexed-continuation episode coalgebras (`EpisodeStep<P, Obs, EnvState>`, `ADR-05`) from synchronous stdio, asynchronous `tokio`, and `< 2 ms` CPU `EpisodeReplayTape` drivers (`ADR-11`). See [`../../docs/EXO_ARCHITECTURE_DECISIONS.md`](../../docs/EXO_ARCHITECTURE_DECISIONS.md).
 
 ---
 
@@ -11,11 +11,11 @@
 - `src/episode/` (`7` files):
   - `coalgebra.rs` — Pure zero-I/O `EpisodeStep<P, Obs, EnvState>` (`Prefill | SampleToken | ConsumeToken | GenerateSpan | ReplayFromSnapshot | ExecAction | SuspendedAsk | Complete`), `EpisodeEnvCoalgebra<P>`, `EpisodeLedger<P, Obs>`, and stack-allocated `Episode*Cont` tokens implementing `IndexedContinuation<Reply>` (`ADR-05`).
   - `driver.rs` — Generic interpreters (`drive_episode_sync`, `drive_episode_async`, `drive_episode_replay`, `replay_episode_from_tape`) and serializable `RecordedEffectReply` / `EpisodeReplayTape` (`ADR-11`).
-  - `mod.rs`, `steps.rs`, `types.rs`, `relay_driver.rs`, `cycle.rs` — Resumable `EpisodeMachine<Obs, P = QwenChatMlProtocol>`, `SessionEvent<Obs, P>`, `TurnCycleDetector`, `SessionSummaryReceipt`, and Qwen token-stepped turn driver.
-- `src/stdio_client/` (`6` files: `protocol.rs`, `pipes.rs`, `mod.rs`, `session_ops.rs`, `mount_state.rs`, `launch.rs`) — `WorkerTransport` trait, `StdioQwenWorkerClient` & `SharedStdioWorkerHandle`, `WorkerRequest` / `WorkerResponse` including `capture_sites: Vec<LoopSiteCoord>` / `captured_sites: SiteMap<CapturedLayerState>` (`ADR-03`), 1-RTT `GenerateSpan` (`ADR-06`), `ReplayFromSnapshot` (`ADR-08`), and `CaptureVisit48Sidecar` (`ADR-10`).
+  - `mod.rs`, `steps.rs`, `types.rs`, `relay_driver.rs`, `cycle.rs` — Resumable `EpisodeMachine<Obs, P = QwenChatMlProtocol>`, `SessionEvent<Obs, P>`, `TurnCycleDetector` (over `Mode` and `13`-opcode `ExoChannel`), `SessionSummaryReceipt`, and Qwen token-stepped turn driver.
+- `src/stdio_client/` (`6` files: `protocol.rs`, `pipes.rs`, `mod.rs`, `session_ops.rs`, `mount_state.rs`, `launch.rs`) — `WorkerTransport` trait, `StdioQwenWorkerClient` & `SharedStdioWorkerHandle`, `SiteAwareCartridgeProbe` (delegating to `WireSiteCartridgeManifestJson`), and `WorkerRequest` / `WorkerResponse` including `capture_sites: Vec<LoopSiteCoord>` / `captured_sites: SiteMap<CapturedLayerState>` (`ADR-03`), Option C 1-RTT `GenerateSpan` (`ExoIsaTurnRequestSpec` -> `ExoIsaTurnOutput`, `ADR-06`), `ReplayFromSnapshot`, `SpliceKvSlot` (`Collar4SpliceWireSpec` -> `ExoSpliceReceipt`, `ADR-08`), `CloneKvSlot` / `DropKvSlot` / `PageInactiveSlots` (`ADR-02`), and `CaptureVisit48Sidecar` (`ADR-10`).
 - `src/wire/` (`mod.rs`, `sanitize.rs`, `spans.rs`, `replay.rs`) — Exact ChatML framing, 4-span KV replay, and `ObservationWireChunk`.
 - `src/calibration/` (`mod.rs`, `prefix_cache.rs`, `types.rs`, `plan.rs`, `forced.rs`, `tests.rs`) — 6-slot LRU `CalibrationPrefixSlotCache` and teacher-forced / on-policy activation harvester.
-- `tests/` — Integration & property test suites (`protocol_and_lifecycle_tests.rs`, `proptest_relay_wire_replay_seam.rs`, `episode_calibration_replay_tests.rs`, `proptest_exo_coalgebra_and_replay.rs`, etc.).
+- `tests/` — Integration & property test suites (`protocol_and_lifecycle_tests.rs`, `proptest_relay_wire_replay_seam.rs`, `episode_calibration_replay_tests.rs`, `proptest_exo_coalgebra_and_replay.rs`, `live_python_inkling_worker_seam.rs`).
 
 ---
 
@@ -28,5 +28,5 @@
 ## Verification
 
 ```bash
-nix-shell --run "CARGO_BUILD_JOBS=2 PROPTEST_CASES=32 cargo test -p portia-runtime"
+nix-shell --run "CARGO_BUILD_JOBS=2 cargo test -p portia-runtime && CARGO_BUILD_JOBS=2 cargo clippy -p portia-runtime --all-targets -- -D warnings"
 ```

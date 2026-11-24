@@ -11,13 +11,13 @@
 //!    uncommitted `@` edits at timeout (`Boa` bug permanently dead).
 
 use portia_exo::sandbox::{
-    exec_bash, exec_commit, exec_edit, exec_read, exec_respond, exec_rewind, exec_rg,
+    exec_bash, exec_commit, exec_edit, exec_python, exec_read, exec_respond, exec_rewind, exec_rg,
     InProcessGuestPort, JjSandbox,
 };
 use portia_exo::{
-    ActorId, BashRequest, CommitRequest, EditRequest, ExoTool, ExoToolOutcome, LineSpanSpec,
-    ModelVisibleToolError, NonEmptyVec, OwnedPathSet, ReadRequest, RespondRequest, RewindRequest,
-    RgRequest, SingleFileEdit, TurnId, WorkspaceLease, WorkspaceRelPath,
+    ActorId, BashRequest, CommitRequest, EditRequest, ExoChannel, ExoToolOutcome, LineSpanSpec,
+    ModelVisibleToolError, NonEmptyVec, OwnedPathSet, PythonRequest, ReadRequest, RespondRequest,
+    RewindRequest, RgRequest, SingleFileEdit, TurnId, WorkspaceLease, WorkspaceRelPath,
 };
 use proptest::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -366,13 +366,13 @@ proptest! {
                         .expect("exec_bash ok");
                         match out {
                             ExoToolOutcome::Ok {
-                                tool,
+                                channel,
                                 tracked_tree_mutated,
                                 tracked_diff_nonempty_vs_base,
                                 verification_passed,
                                 ..
                             } => {
-                                assert_eq!(tool, ExoTool::Bash);
+                                assert_eq!(channel, ExoChannel::Bash);
                                 assert!(
                                     !tracked_tree_mutated,
                                     "untracked cache artifacts MUST NEVER spoof tracked_tree_mutated!"
@@ -704,7 +704,27 @@ async fn workspace_lease_enforces_owned_paths_on_edit_and_rolls_back_bash_escape
     assert!(matches!(
         resp_out,
         ExoToolOutcome::Ok {
-            tool: ExoTool::Respond,
+            channel: ExoChannel::Respond,
+            ..
+        }
+    ));
+
+    let py_out = exec_python(
+        &mut sandbox,
+        &PythonRequest {
+            source: "print(6 * 7)".to_string(),
+            timeout_ms: Some(5_000),
+        },
+    )
+    .await
+    .expect("python io")
+    .expect("python ok");
+    assert!(matches!(
+        py_out,
+        ExoToolOutcome::Ok {
+            channel: ExoChannel::Python,
+            tracked_tree_mutated: false,
+            verification_passed: true,
             ..
         }
     ));

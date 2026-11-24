@@ -25,27 +25,28 @@ use crate::worker_pool::{
 use portia_compiler::model_identity::WorkerLaunchOptions;
 use portia_core::coords::VisitStepIndex;
 use portia_core::exo::{
-    ExoRoleEnvelope, FramedWireTokens, PlainBpeTokens, SnapshotId, TmlToolCallWire,
-    DEFAULT_EXO_KERNEL_CARD, EXO_TOOL_DECLARE_XML,
+    ExoChannel, ExoForkKind, ExoRoleEnvelope, FramedWireTokens, PlainBpeTokens, SnapshotId,
+    DEFAULT_EXO_KERNEL_CARD, DEFAULT_EXO_MAX_TURN_TOKENS, EXO_TOOL_DECLARE_XML,
 };
 use portia_core::hylo::{CollapsibleExt, RoseFrame, RoseTree};
 use portia_core::machine::PrefillDemand;
-use portia_core::relay::protocol::{InklingTmlV0Protocol, InklingTurnAction};
+use portia_core::relay::protocol::{ExoIsaTurnAction, InklingExoIsaProtocol};
 use portia_core::relay::{CompletedRelayTurn, RelayPhase};
 use portia_core::{
-    CartridgeBank, KvPrefillDisposition, LotlNormalizedWireChunk, PenOwner, PrefillSegmentKind,
-    SessionInterruptReply, TmlReasoningEffort,
+    CartridgeBank, ExoRoleStance, KvPrefillDisposition, LotlNormalizedWireChunk, PenOwner,
+    PrefillSegmentKind, SessionInterruptReply, TmlReasoningEffort,
 };
-use portia_exo::sandbox::{exec_respond, execute_exo_tool_call};
+use portia_exo::sandbox::execute_exo_tool_call;
 use portia_exo::{
-    advance, evaluate_fold_program, flatten_token_tape, mutated_turn_ledger, parse_fold_program,
-    parse_tool_invoke_json, BashRequest, CommitRequest, ContainerGuestClient, ContextNode,
-    ContextTree, EditRequest, ExoEpisodeState, ExoEpistemicState, ExoTool, ExoToolCall,
-    ExoToolOutcome, ExoTransitionEvent, FileSpanExcerpt, FoldExpr, FoldRequest, FoldStmt,
-    GuestExecPort, GuestOp, GuestOpReply, JjSandbox, LineSpanSpec, ModelVisibleToolError,
-    MutationStamp, NonEmptyVec, ReadRequest, RespondRequest, RewindRequest, RgRequest,
-    SingleFileEdit, TombstoneStub, TurnId, TurnRecordNode, WorkspaceLease, WorkspaceRelPath,
-    WorktreePosture,
+    advance, evaluate_fold_program, flatten_token_tape, parse_channel_payload, parse_fold_program,
+    ActorId, BashRequest, CommitRequest, ContainerGuestClient, ContextNode, ContextTree,
+    EditRequest, EscalateRequest, ExoEpisodeState, ExoEpistemicState, ExoToolCall, ExoToolOutcome,
+    ExoTransitionEvent, FileSpanExcerpt, FoldExpr, FoldRequest, FoldStmt, ForkBootMode,
+    ForkRequest, GuestExecPort, GuestOp, GuestOpReply, JjSandbox, LineSpanSpec,
+    ModelVisibleToolError, MsgParentRequest, MsgSubagentRequest, NonEmptyVec, OwnedPathSet,
+    PythonRequest, ReadRequest, RespondRequest, RewindRequest, RgRequest, SingleFileEdit,
+    SubtaskSpec, TurnId, TurnRecordNode, WorkspaceLease, WorkspaceRelPath, WorktreePosture,
+    DEFAULT_MAX_TOOL_PAYLOAD_TOKENS,
 };
 use portia_runtime::{
     drive_episode_async, resolve_default_cartridge_label_for_model, spawn_configured_worker,
@@ -114,13 +115,11 @@ fn encode_plain_utf8_bytes(text: &str) -> PlainBpeTokens {
     PlainBpeTokens::try_new(ids).unwrap_or_else(|_| PlainBpeTokens::empty())
 }
 
-/// Default per-turn Inkling `Exo` token budget (`4,096` thinking + `4,096` tool/text payload + `64` framing margin = `8,256`).
+/// Default per-turn Inkling `Exo` token budget (`16,384` thinking + `4,096` payload + `64` framing margin = `20,544`).
 pub const DEFAULT_EXO_MAX_TOKENS_PER_TURN: usize =
-    portia_core::exo::MAX_INKLING_THINKING_SPAN_TOKENS
-        + portia_exo::automaton::tml_v0_wire::DEFAULT_MAX_TOOL_PAYLOAD_TOKENS
-        + 64;
+    DEFAULT_EXO_MAX_TURN_TOKENS + DEFAULT_MAX_TOOL_PAYLOAD_TOKENS + 64;
 
-/// Construct the canonical [`EpisodeConfig`] for an Inkling `Exo` session (`8,256` tokens/turn).
+/// Construct the canonical [`EpisodeConfig`] for an Inkling `Exo` session (`20,544` tokens/turn).
 #[must_use]
 pub fn default_exo_episode_config(max_turns: usize) -> EpisodeConfig {
     EpisodeConfig {
@@ -191,11 +190,8 @@ pub fn build_initial_exo_episode_state(
         ],
     };
 
-    let env_state = ExoEpisodeState {
-        epistemic: ExoEpistemicState::default(),
-        context_tree,
-        effort,
-    };
+    let mut env_state = ExoEpisodeState::new(ExoEpistemicState::default(), context_tree);
+    env_state.effort = effort;
 
     let initial_wire = format!(
         "<|message_system|>tool_declare<|content_xml|>{EXO_TOOL_DECLARE_XML}<|end_message|>\
@@ -215,8 +211,8 @@ pub fn build_initial_exo_episode_state(
 }
 
 /// Count collapsible live [`ContextNode::TurnRecord`] nodes inside `tree` (excluding
-/// `Byte0System`, `UserGoal`, `FoldedSection`, `PinnedFileExcerpt`, `MutationReceipt`, and
-/// `Tombstone` stubs so `Fold` seals cleanly when `0` collapsible turns remain).
+/// `Byte0System`, `UserGoal`, `FoldedSection`, and `PinnedFileExcerpt` nodes so `Fold` seals
+/// cleanly when `0` collapsible turns remain).
 #[must_use]
 pub fn count_collapsible_turn_records(tree: &ContextTree) -> u32 {
     tree.collapse_frames(|RoseFrame { label, children }| {
@@ -232,8 +228,8 @@ fn outcome_to_transition_event(
     collapsible_turns: u32,
 ) -> ExoTransitionEvent {
     match outcome {
-        ExoToolOutcome::ModelError { tool, .. } => ExoTransitionEvent::ModelVisibleError {
-            tool: *tool,
+        ExoToolOutcome::ModelError { channel, .. } => ExoTransitionEvent::ModelVisibleError {
+            channel: *channel,
         },
         ExoToolOutcome::Ok {
             tracked_tree_mutated,
@@ -247,7 +243,12 @@ fn outcome_to_transition_event(
                 tracked_diff_nonempty_vs_base: *tracked_diff_nonempty_vs_base,
             },
             ExoToolCall::Bash(_) => ExoTransitionEvent::BashCompleted {
-                exit_ok: outcome.bash_command_succeeded(),
+                exit_ok: outcome.command_succeeded(),
+                tracked_tree_mutated_during_cmd: *tracked_tree_mutated,
+                tracked_diff_nonempty_vs_base: *tracked_diff_nonempty_vs_base,
+            },
+            ExoToolCall::Python(_) => ExoTransitionEvent::PythonCompleted {
+                exit_ok: outcome.command_succeeded(),
                 tracked_tree_mutated_during_cmd: *tracked_tree_mutated,
                 tracked_diff_nonempty_vs_base: *tracked_diff_nonempty_vs_base,
             },
@@ -269,21 +270,27 @@ fn outcome_to_transition_event(
                 sealed_checkpoints_available: sealed_checkpoints,
                 remaining_collapsible_turns: collapsible_turns,
             },
+            ExoToolCall::Fork(req) => ExoTransitionEvent::ForkSpawned {
+                spawned_children: u32::try_from(req.subtasks.as_slice().len()).unwrap_or(1),
+            },
+            ExoToolCall::MsgSubagent(_) => ExoTransitionEvent::MsgSubagentSent,
+            ExoToolCall::MsgParent(_) => ExoTransitionEvent::MsgParentSent,
+            ExoToolCall::Escalate(_) => ExoTransitionEvent::Escalated,
             ExoToolCall::Respond(_) => ExoTransitionEvent::RespondSubmitted,
         },
     }
 }
 
-fn placeholder_call_for_failed_decode(tool: ExoTool, raw_payload: &str) -> ExoToolCall {
-    match tool {
-        ExoTool::Read => ExoToolCall::Read(ReadRequest {
+fn placeholder_call_for_failed_decode(channel: ExoChannel, raw_payload: &str) -> ExoToolCall {
+    match channel {
+        ExoChannel::Read => ExoToolCall::Read(ReadRequest {
             spans: NonEmptyVec::singleton(LineSpanSpec {
                 path: WorkspaceRelPath::root_dot(),
                 lo: None,
                 hi: None,
             }),
         }),
-        ExoTool::Rg => ExoToolCall::Rg(RgRequest {
+        ExoChannel::Rg => ExoToolCall::Rg(RgRequest {
             pat: raw_payload.to_string(),
             path: WorkspaceRelPath::root_dot(),
             max_hits: 20,
@@ -292,7 +299,7 @@ fn placeholder_call_for_failed_decode(tool: ExoTool, raw_payload: &str) -> ExoTo
             case_insensitive: false,
             context_lines: 0,
         }),
-        ExoTool::Edit => ExoToolCall::Edit(EditRequest {
+        ExoChannel::Edit => ExoToolCall::Edit(EditRequest {
             edits: NonEmptyVec::singleton(SingleFileEdit {
                 path: WorkspaceRelPath::root_dot(),
                 old: String::new(),
@@ -300,22 +307,51 @@ fn placeholder_call_for_failed_decode(tool: ExoTool, raw_payload: &str) -> ExoTo
                 replace_all: false,
             }),
         }),
-        ExoTool::Bash => ExoToolCall::Bash(BashRequest {
+        ExoChannel::Bash => ExoToolCall::Bash(BashRequest {
             cmd: raw_payload.to_string(),
             timeout_ms: None,
         }),
-        ExoTool::Fold => ExoToolCall::Fold(FoldRequest {
+        ExoChannel::Python => ExoToolCall::Python(PythonRequest {
+            source: raw_payload.to_string(),
+            timeout_ms: None,
+        }),
+        ExoChannel::Fold => ExoToolCall::Fold(FoldRequest {
             script: raw_payload.to_string(),
         }),
-        ExoTool::Commit => ExoToolCall::Commit(CommitRequest {
+        ExoChannel::Commit => ExoToolCall::Commit(CommitRequest {
             message: raw_payload.to_string(),
             verify_cmd: NonEmptyVec::singleton("true".to_string()),
         }),
-        ExoTool::Rewind => ExoToolCall::Rewind(RewindRequest {
+        ExoChannel::Rewind => ExoToolCall::Rewind(RewindRequest {
             to_turn: TurnId(0),
             lesson: raw_payload.to_string(),
         }),
-        ExoTool::Respond => ExoToolCall::Respond(RespondRequest {
+        ExoChannel::Fork => ExoToolCall::Fork(ForkRequest {
+            kind: ExoForkKind::Subtasks,
+            subtasks: NonEmptyVec::singleton(SubtaskSpec {
+                name: "invalid".to_string(),
+                role_stance: ExoRoleStance::Implementer,
+                boot_mode: ForkBootMode::DoorwayFresh,
+                owned_paths: OwnedPathSet::Unrestricted,
+                contract: raw_payload.to_string(),
+            }),
+        }),
+        ExoChannel::MsgSubagent => ExoToolCall::MsgSubagent(MsgSubagentRequest {
+            to: NonEmptyVec::singleton(ActorId::root()),
+            directive: raw_payload.to_string(),
+            grant_paths: Vec::new(),
+        }),
+        ExoChannel::MsgParent => ExoToolCall::MsgParent(MsgParentRequest {
+            intent: raw_payload.to_string(),
+            symbol: None,
+            sig: None,
+            blocking: false,
+        }),
+        ExoChannel::Escalate => ExoToolCall::Escalate(EscalateRequest {
+            blocker: raw_payload.to_string(),
+            options: NonEmptyVec::singleton("abort".to_string()),
+        }),
+        ExoChannel::Respond => ExoToolCall::Respond(RespondRequest {
             summary: raw_payload.to_string(),
             changed_paths: Vec::new(),
         }),
@@ -323,36 +359,27 @@ fn placeholder_call_for_failed_decode(tool: ExoTool, raw_payload: &str) -> ExoTo
 }
 
 fn fallback_frame_completed_action(
-    completed: &CompletedRelayTurn<InklingTmlV0Protocol>,
+    completed: &CompletedRelayTurn<InklingExoIsaProtocol>,
 ) -> FramedWireTokens {
-    match &completed.action {
-        InklingTurnAction::ToolJson {
-            channel,
-            call: TmlToolCallWire { .. },
-        } => FramedWireTokens::frame_named_tool_invoke_json(
-            true,
-            &encode_plain_utf8_bytes(channel.as_str()),
-            &encode_plain_utf8_bytes(&completed.payload),
-        )
-        .seal_end_sampling(),
-        InklingTurnAction::ToolText { source, .. } => {
-            FramedWireTokens::frame_tool_invoke_text(true, &encode_plain_utf8_bytes(source))
-                .seal_end_sampling()
-        }
-        InklingTurnAction::AssistantText { text } => {
-            FramedWireTokens::frame_model_text(true, &encode_plain_utf8_bytes(text))
-                .seal_end_sampling()
-        }
-    }
+    let ExoIsaTurnAction {
+        channel,
+        raw_payload,
+        ..
+    } = &completed.action;
+    FramedWireTokens::frame_exo_channel_invoke(
+        true,
+        *channel,
+        &encode_plain_utf8_bytes(raw_payload),
+    )
+    .seal_end_sampling()
 }
 
 fn build_turn_record_node(
     turn_id: TurnId,
     pre_turn_snapshot: Option<SnapshotId>,
-    demand: &ExecActionDemand<InklingTmlV0Protocol>,
+    demand: &ExecActionDemand<InklingExoIsaProtocol>,
     call: ExoToolCall,
     outcome: ExoToolOutcome,
-    mutation_stamp: Option<MutationStamp>,
 ) -> TurnRecordNode {
     let thinking_stripped = !demand.completed_turn.spans.iter().any(|s| {
         matches!(
@@ -381,21 +408,16 @@ fn build_turn_record_node(
         .iter()
         .find(|s| s.phase == RelayPhase::PayloadBody)
         .and_then(|s| s.producer_bank)
-        .unwrap_or_else(|| match &demand.completed_turn.action {
-            InklingTurnAction::AssistantText { .. } => CartridgeBank::Base,
-            InklingTurnAction::ToolJson { .. } | InklingTurnAction::ToolText { .. } => {
-                CartridgeBank::ExoPayload(call.tool().to_exo_channel())
-            }
-        });
+        .unwrap_or_else(|| CartridgeBank::ExoPayload(call.channel()));
 
     let (obs_wire_text, obs_tokens) = match &outcome {
         ExoToolOutcome::Ok {
-            tool,
+            channel,
             rendered_wire_body,
             ..
         } => {
             let normalized = portia_exo::normalize_exo_wire_body(rendered_wire_body);
-            let tool_bpe = encode_plain_utf8_bytes(tool.as_str());
+            let tool_bpe = encode_plain_utf8_bytes(channel.as_str());
             let body_bpe = encode_plain_utf8_bytes(&normalized);
             (
                 normalized,
@@ -423,122 +445,7 @@ fn build_turn_record_node(
         obs_wire_text,
         obs_tokens,
         obs_bank: CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs),
-        mutation_stamp,
     }
-}
-
-fn format_nonempty_paths(paths: &NonEmptyVec<WorkspaceRelPath>) -> String {
-    paths
-        .as_slice()
-        .iter()
-        .map(WorkspaceRelPath::as_str)
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-async fn build_mutation_stamp_if_needed<P: GuestExecPort>(
-    sandbox: &JjSandbox<P>,
-    tree: &ContextTree,
-    turn_id: TurnId,
-    call: &ExoToolCall,
-    outcome: &ExoToolOutcome,
-) -> Result<Option<MutationStamp>, RuntimeError> {
-    let ExoToolOutcome::Ok {
-        tracked_tree_mutated,
-        touched_paths,
-        ..
-    } = outcome
-    else {
-        return Ok(None);
-    };
-
-    match call {
-        ExoToolCall::Edit(edit_req) if *tracked_tree_mutated => {
-            let digest = sandbox
-                .tracked_tree_digest()
-                .await
-                .map_err(|e| RuntimeError::DomainEnv(Box::new(e)))?;
-            let paths = NonEmptyVec::try_new(touched_paths.clone()).unwrap_or_else(|_| {
-                let fallback: Vec<WorkspaceRelPath> = edit_req
-                    .edits
-                    .as_slice()
-                    .iter()
-                    .map(|e| e.path.clone())
-                    .collect();
-                NonEmptyVec::try_new(fallback)
-                    .unwrap_or_else(|_| NonEmptyVec::singleton(WorkspaceRelPath::root_dot()))
-            });
-            let summary = format!("edit {}", format_nonempty_paths(&paths));
-            Ok(Some(MutationStamp {
-                turn_id,
-                jj_op_id: digest.jj_op_id,
-                touched_paths: paths,
-                summary,
-            }))
-        }
-        ExoToolCall::Bash(bash_req) if *tracked_tree_mutated => {
-            let digest = sandbox
-                .tracked_tree_digest()
-                .await
-                .map_err(|e| RuntimeError::DomainEnv(Box::new(e)))?;
-            let paths = NonEmptyVec::try_new(touched_paths.clone())
-                .unwrap_or_else(|_| NonEmptyVec::singleton(WorkspaceRelPath::root_dot()));
-            let summary = format!("bash: {}", bash_req.cmd.trim());
-            Ok(Some(MutationStamp {
-                turn_id,
-                jj_op_id: digest.jj_op_id,
-                touched_paths: paths,
-                summary,
-            }))
-        }
-        ExoToolCall::Commit(commit_req) => {
-            let Some(sealed) = sandbox.checkpoints().get(&turn_id) else {
-                return Ok(None);
-            };
-            let mut accumulated: Vec<WorkspaceRelPath> = Vec::new();
-            for prior in mutated_turn_ledger(tree) {
-                for p in prior.touched_paths.as_slice() {
-                    if !accumulated.contains(p) {
-                        accumulated.push(p.clone());
-                    }
-                }
-            }
-            let paths = NonEmptyVec::try_new(accumulated)
-                .unwrap_or_else(|_| NonEmptyVec::singleton(WorkspaceRelPath::root_dot()));
-            let summary = format!("commit: {}", commit_req.message.trim());
-            Ok(Some(MutationStamp {
-                turn_id,
-                jj_op_id: sealed.id.jj_op_id.clone(),
-                touched_paths: paths,
-                summary,
-            }))
-        }
-        ExoToolCall::Read(_)
-        | ExoToolCall::Rg(_)
-        | ExoToolCall::Edit(_)
-        | ExoToolCall::Bash(_)
-        | ExoToolCall::Fold(_)
-        | ExoToolCall::Rewind(_)
-        | ExoToolCall::Respond(_) => Ok(None),
-    }
-}
-
-fn coalesce_tombstone_children(children: Vec<RoseTree<ContextNode>>) -> Vec<RoseTree<ContextNode>> {
-    let mut out: Vec<RoseTree<ContextNode>> = Vec::with_capacity(children.len());
-    for child in children {
-        if let ContextNode::Tombstone(next_tomb) = &child.label {
-            if let Some(prev) = out.last_mut() {
-                if let ContextNode::Tombstone(prev_tomb) = &mut prev.label {
-                    prev_tomb.from_turn = TurnId(prev_tomb.from_turn.0.min(next_tomb.from_turn.0));
-                    prev_tomb.to_turn = TurnId(prev_tomb.to_turn.0.max(next_tomb.to_turn.0));
-                    prev_tomb.post_node_snapshot = next_tomb.post_node_snapshot.clone();
-                    continue;
-                }
-            }
-        }
-        out.push(child);
-    }
-    out
 }
 
 async fn rewind_context_tree_to_turn<P: GuestExecPort>(
@@ -547,7 +454,7 @@ async fn rewind_context_tree_to_turn<P: GuestExecPort>(
     to_turn: TurnId,
 ) -> Result<ContextTree, RuntimeError> {
     let before_children = &tree.children;
-    let mut kept_children: Vec<RoseTree<ContextNode>> = Vec::with_capacity(before_children.len());
+    let mut after_children: Vec<RoseTree<ContextNode>> = Vec::with_capacity(before_children.len());
 
     for child in before_children {
         match &child.label {
@@ -555,36 +462,11 @@ async fn rewind_context_tree_to_turn<P: GuestExecPort>(
             | ContextNode::Byte0System { .. }
             | ContextNode::UserGoal { .. }
             | ContextNode::FoldedSection { .. } => {
-                kept_children.push(child.clone());
+                after_children.push(child.clone());
             }
             ContextNode::TurnRecord(rec) => {
                 if rec.turn_id <= to_turn {
-                    kept_children.push(child.clone());
-                }
-            }
-            ContextNode::MutationReceipt(stub) => {
-                // Turns strictly after `to_turn` were undone on disk by `jj op restore`;
-                // mutations `<= to_turn` remain active in the restored checkpoint (`ADR-12`).
-                if stub.stamp.turn_id <= to_turn {
-                    kept_children.push(child.clone());
-                }
-            }
-            ContextNode::Tombstone(tomb) => {
-                if tomb.from_turn <= to_turn {
-                    if tomb.to_turn <= to_turn {
-                        kept_children.push(child.clone());
-                    } else {
-                        kept_children.push(RoseTree {
-                            label: ContextNode::Tombstone(TombstoneStub {
-                                from_turn: tomb.from_turn,
-                                to_turn,
-                                reason: tomb.reason.clone(),
-                                pre_node_snapshot: tomb.pre_node_snapshot.clone(),
-                                post_node_snapshot: None,
-                            }),
-                            children: Vec::new(),
-                        });
-                    }
+                    after_children.push(child.clone());
                 }
             }
             ContextNode::PinnedFileExcerpt {
@@ -622,7 +504,7 @@ async fn rewind_context_tree_to_turn<P: GuestExecPort>(
                             && excerpt.numbered_text == *numbered_excerpt;
                         let plain = encode_plain_utf8_bytes(&wire_text);
                         let tokens = FramedWireTokens::frame_role_text(ExoRoleEnvelope::Tool, &plain);
-                        kept_children.push(RoseTree {
+                        after_children.push(RoseTree {
                             label: ContextNode::PinnedFileExcerpt {
                                 path: excerpt.path,
                                 lo: excerpt.lo,
@@ -644,8 +526,6 @@ async fn rewind_context_tree_to_turn<P: GuestExecPort>(
         }
     }
 
-    let mut after_children = coalesce_tombstone_children(kept_children);
-
     let first_diff = before_children
         .iter()
         .zip(after_children.iter())
@@ -666,14 +546,6 @@ async fn rewind_context_tree_to_turn<P: GuestExecPort>(
             } => {
                 *post_node_snapshot = None;
             }
-            ContextNode::MutationReceipt(stub) => {
-                stub.pre_node_snapshot = None;
-                stub.post_node_snapshot = None;
-            }
-            ContextNode::Tombstone(tomb) => {
-                tomb.pre_node_snapshot = None;
-                tomb.post_node_snapshot = None;
-            }
             ContextNode::RootSession
             | ContextNode::Byte0System { .. }
             | ContextNode::UserGoal { .. } => {}
@@ -683,8 +555,6 @@ async fn rewind_context_tree_to_turn<P: GuestExecPort>(
     if first_diff == after_children.len() {
         let next_cropped_pre = before_children.get(first_diff).and_then(|c| match &c.label {
             ContextNode::TurnRecord(rec) => rec.pre_turn_snapshot.clone(),
-            ContextNode::MutationReceipt(stub) => stub.pre_node_snapshot.clone(),
-            ContextNode::Tombstone(tomb) => tomb.pre_node_snapshot.clone(),
             ContextNode::RootSession
             | ContextNode::Byte0System { .. }
             | ContextNode::UserGoal { .. }
@@ -708,16 +578,6 @@ async fn rewind_context_tree_to_turn<P: GuestExecPort>(
                         *post_node_snapshot = Some(pre_snap);
                     }
                 }
-                ContextNode::MutationReceipt(stub) => {
-                    if stub.post_node_snapshot.is_none() {
-                        stub.post_node_snapshot = Some(pre_snap);
-                    }
-                }
-                ContextNode::Tombstone(tomb) => {
-                    if tomb.post_node_snapshot.is_none() {
-                        tomb.post_node_snapshot = Some(pre_snap);
-                    }
-                }
                 ContextNode::RootSession
                 | ContextNode::Byte0System { .. }
                 | ContextNode::UserGoal { .. } => {}
@@ -731,50 +591,179 @@ async fn rewind_context_tree_to_turn<P: GuestExecPort>(
     })
 }
 
-/// Execute a single `Exo` turn (`Station 2` `ContextTree`/`ExoEpistemicState` × `Station 3`
-/// `JjSandbox<P>`) parametrically over any [`GuestExecPort`] (`InProcessGuestPort` in `< 1s`
-/// `proptest` suites and `ContainerGuestClient` in live `DeepSWE` Docker runs, `ADR-09`).
+/// Execute a single `Exo` turn (`ContextTree`/`ExoEpistemicState` × `JjSandbox<P>`)
+/// parametrically over any [`GuestExecPort`] (`InProcessGuestPort` in `< 1s` `proptest` suites
+/// and `ContainerGuestClient` in live `DeepSWE` Docker runs, `ADR-09`).
 pub async fn execute_gym_turn_step<P: GuestExecPort>(
     sandbox: &mut JjSandbox<P>,
     mut state: ExoEpisodeState,
-    demand: &ExecActionDemand<InklingTmlV0Protocol>,
+    demand: &ExecActionDemand<InklingExoIsaProtocol>,
 ) -> Result<(ExoEpisodeState, ExoToolOutcome), RuntimeError> {
-    let action = demand.completed_turn.action.clone();
+    let ExoIsaTurnAction {
+        channel,
+        raw_payload,
+        ..
+    } = demand.completed_turn.action.clone();
     let turn_idx = u32::try_from(demand.turn_index).unwrap_or(u32::MAX);
     let turn_id = TurnId(turn_idx);
     let pre_snap = Some(SnapshotId::new(format!("pre_t{}", demand.turn_index)));
 
-    let (parsed_call_opt, outcome) = match action {
-        InklingTurnAction::ToolJson { channel, call } => {
-            let raw_json =
-                serde_json::to_string(&call).map_err(|e| RuntimeError::DomainEnv(Box::new(e)))?;
-            match parse_tool_invoke_json(&raw_json) {
-                Err(model_err) => {
-                    let fallback_tool =
-                        ExoTool::from_exo_channel(channel).unwrap_or(ExoTool::Bash);
-                    let out = ExoToolOutcome::ModelError {
-                        tool: fallback_tool,
-                        error: model_err,
-                    };
-                    let rec = build_turn_record_node(
-                        turn_id,
-                        pre_snap,
-                        demand,
-                        placeholder_call_for_failed_decode(fallback_tool, &raw_json),
-                        out.clone(),
-                        None,
-                    );
-                    state.context_tree.children.push(RoseTree {
-                        label: ContextNode::TurnRecord(Box::new(rec)),
-                        children: Vec::new(),
-                    });
-                    (None, out)
+    let (parsed_call_opt, outcome) = match parse_channel_payload(channel, &raw_payload) {
+        Err(model_err) => {
+            let out = ExoToolOutcome::ModelError {
+                channel,
+                error: model_err,
+            };
+            let rec = build_turn_record_node(
+                turn_id,
+                pre_snap,
+                demand,
+                placeholder_call_for_failed_decode(channel, &raw_payload),
+                out.clone(),
+            );
+            state.context_tree.children.push(RoseTree {
+                label: ContextNode::TurnRecord(Box::new(rec)),
+                children: Vec::new(),
+            });
+            (None, out)
+        }
+        Ok(ExoToolCall::Fold(fold_req)) => match parse_fold_program(&fold_req.script) {
+            Err(err) => {
+                let call_val = ExoToolCall::Fold(fold_req);
+                let out = ExoToolOutcome::ModelError {
+                    channel: ExoChannel::Fold,
+                    error: err,
+                };
+                let rec =
+                    build_turn_record_node(turn_id, pre_snap, demand, call_val.clone(), out.clone());
+                state.context_tree.children.push(RoseTree {
+                    label: ContextNode::TurnRecord(Box::new(rec)),
+                    children: Vec::new(),
+                });
+                (Some(call_val), out)
+            }
+            Ok(prog) => {
+                let mut pin_cache: Vec<(
+                    LineSpanSpec,
+                    Result<FileSpanExcerpt, ModelVisibleToolError>,
+                )> = Vec::new();
+                let mut requested_spans = Vec::new();
+                for stmt in &prog.statements {
+                    match stmt {
+                        FoldStmt::RetentionChain { steps } => {
+                            for step in steps {
+                                if let FoldExpr::PinFile { path, lo, hi } = step {
+                                    requested_spans.push(LineSpanSpec {
+                                        path: path.clone(),
+                                        lo: Some(*lo),
+                                        hi: Some(*hi),
+                                    });
+                                }
+                            }
+                        }
+                        FoldStmt::SliceReadExcerpt { path, lo, hi, .. } => {
+                            requested_spans.push(LineSpanSpec {
+                                path: path.clone(),
+                                lo: Some(*lo),
+                                hi: Some(*hi),
+                            });
+                        }
+                        FoldStmt::DeleteTurns { .. } => {}
+                    }
                 }
-                Ok(ExoToolCall::Fold(fold_req)) => match parse_fold_program(&fold_req.script) {
+                for spec in requested_spans {
+                    let rd = sandbox
+                        .port()
+                        .exec_guest_op(GuestOp::Read(ReadRequest {
+                            spans: NonEmptyVec::singleton(spec.clone()),
+                        }))
+                        .await
+                        .map_err(|e| RuntimeError::DomainEnv(Box::new(e)))?;
+                    match rd {
+                        GuestOpReply::ReadDone { excerpts, .. } => {
+                            if let Some(first) = excerpts.into_iter().next() {
+                                pin_cache.push((spec, Ok(first)));
+                            }
+                        }
+                        GuestOpReply::ModelError(err) => {
+                            pin_cache.push((spec, Err(err)));
+                        }
+                        GuestOpReply::Handshaken { .. }
+                        | GuestOpReply::RgDone { .. }
+                        | GuestOpReply::EditDone { .. }
+                        | GuestOpReply::PythonDone(_)
+                        | GuestOpReply::CommandDone(_)
+                        | GuestOpReply::DirModesCaptured { .. }
+                        | GuestOpReply::DirModesRestored
+                        | GuestOpReply::Cancelled { .. }
+                        | GuestOpReply::ShuttingDown
+                        | GuestOpReply::OsError { .. } => {}
+                    }
+                }
+                let eval_res = evaluate_fold_program(
+                    &state.context_tree,
+                    &prog,
+                    |spec| {
+                        pin_cache
+                            .iter()
+                            .find(|(s, _)| s == spec)
+                            .map(|(_, res)| res.clone())
+                            .unwrap_or_else(|| {
+                                Err(ModelVisibleToolError::PathNotFound {
+                                    path: spec.path.to_string(),
+                                })
+                            })
+                    },
+                    |txt| Ok(encode_plain_utf8_bytes(txt)),
+                );
+                let call_val = ExoToolCall::Fold(fold_req);
+                match eval_res {
+                    Ok(mut new_tree) => {
+                        let has_post_goal_tokens =
+                            new_tree.children.iter().any(|child| match &child.label {
+                                ContextNode::RootSession
+                                | ContextNode::Byte0System { .. }
+                                | ContextNode::UserGoal { .. } => false,
+                                ContextNode::TurnRecord(_)
+                                | ContextNode::FoldedSection { .. }
+                                | ContextNode::PinnedFileExcerpt { .. } => true,
+                            });
+                        if !has_post_goal_tokens {
+                            let wire_text = "## Folded\ncontext compacted".to_string();
+                            let plain = encode_plain_utf8_bytes(&wire_text);
+                            let tokens =
+                                FramedWireTokens::frame_role_text(ExoRoleEnvelope::Tool, &plain);
+                            new_tree.children.push(RoseTree {
+                                label: ContextNode::FoldedSection {
+                                    title: "Folded".to_string(),
+                                    markdown_body: "context compacted".to_string(),
+                                    wire_text,
+                                    tokens,
+                                    post_node_snapshot: None,
+                                },
+                                children: Vec::new(),
+                            });
+                        }
+                        state.context_tree = new_tree;
+                        let digest = sandbox
+                            .tracked_tree_digest()
+                            .await
+                            .map_err(|e| RuntimeError::DomainEnv(Box::new(e)))?;
+                        (
+                            Some(call_val),
+                            ExoToolOutcome::Ok {
+                                channel: ExoChannel::Fold,
+                                rendered_wire_body: "context folded".to_string(),
+                                tracked_tree_mutated: false,
+                                tracked_diff_nonempty_vs_base: digest.non_empty_vs_base,
+                                verification_passed: false,
+                                touched_paths: Vec::new(),
+                            },
+                        )
+                    }
                     Err(err) => {
-                        let call_val = ExoToolCall::Fold(fold_req);
                         let out = ExoToolOutcome::ModelError {
-                            tool: ExoTool::Fold,
+                            channel: ExoChannel::Fold,
                             error: err,
                         };
                         let rec = build_turn_record_node(
@@ -783,7 +772,6 @@ pub async fn execute_gym_turn_step<P: GuestExecPort>(
                             demand,
                             call_val.clone(),
                             out.clone(),
-                            None,
                         );
                         state.context_tree.children.push(RoseTree {
                             label: ContextNode::TurnRecord(Box::new(rec)),
@@ -791,283 +779,93 @@ pub async fn execute_gym_turn_step<P: GuestExecPort>(
                         });
                         (Some(call_val), out)
                     }
-                    Ok(prog) => {
-                        let mut pin_cache: Vec<(
-                            LineSpanSpec,
-                            Result<FileSpanExcerpt, ModelVisibleToolError>,
-                        )> = Vec::new();
-                        let mut requested_spans = Vec::new();
-                        for stmt in &prog.statements {
-                            match stmt {
-                                FoldStmt::RetentionChain { steps } => {
-                                    for step in steps {
-                                        if let FoldExpr::PinFile { path, lo, hi } = step {
-                                            requested_spans.push(LineSpanSpec {
-                                                path: path.clone(),
-                                                lo: Some(*lo),
-                                                hi: Some(*hi),
-                                            });
-                                        }
-                                    }
-                                }
-                                FoldStmt::SliceReadExcerpt { path, lo, hi, .. } => {
-                                    requested_spans.push(LineSpanSpec {
-                                        path: path.clone(),
-                                        lo: Some(*lo),
-                                        hi: Some(*hi),
-                                    });
-                                }
-                                FoldStmt::DeleteTurns { .. } => {}
-                            }
-                        }
-                        for spec in requested_spans {
-                            let rd = sandbox
-                                .port()
-                                .exec_guest_op(GuestOp::Read(ReadRequest {
-                                    spans: NonEmptyVec::singleton(spec.clone()),
-                                }))
-                                .await
-                                .map_err(|e| RuntimeError::DomainEnv(Box::new(e)))?;
-                            match rd {
-                                GuestOpReply::ReadDone { excerpts, .. } => {
-                                    if let Some(first) = excerpts.into_iter().next() {
-                                        pin_cache.push((spec, Ok(first)));
-                                    }
-                                }
-                                GuestOpReply::ModelError(err) => {
-                                    pin_cache.push((spec, Err(err)));
-                                }
-                                GuestOpReply::Handshaken { .. }
-                                | GuestOpReply::RgDone { .. }
-                                | GuestOpReply::EditDone { .. }
-                                | GuestOpReply::CommandDone(_)
-                                | GuestOpReply::DirModesCaptured { .. }
-                                | GuestOpReply::DirModesRestored
-                                | GuestOpReply::Cancelled { .. }
-                                | GuestOpReply::ShuttingDown
-                                | GuestOpReply::OsError { .. } => {}
-                            }
-                        }
-                        let eval_res = evaluate_fold_program(
-                            &state.context_tree,
-                            &prog,
-                            |spec| {
-                                pin_cache
-                                    .iter()
-                                    .find(|(s, _)| s == spec)
-                                    .map(|(_, res)| res.clone())
-                                    .unwrap_or_else(|| {
-                                        Err(ModelVisibleToolError::PathNotFound {
-                                            path: spec.path.to_string(),
-                                        })
-                                    })
-                            },
-                            |txt| Ok(encode_plain_utf8_bytes(txt)),
-                        );
-                        let call_val = ExoToolCall::Fold(fold_req);
-                        match eval_res {
-                            Ok(mut new_tree) => {
-                                let has_post_goal_tokens =
-                                    new_tree.children.iter().any(|child| match &child.label {
-                                        ContextNode::RootSession
-                                        | ContextNode::Byte0System { .. }
-                                        | ContextNode::UserGoal { .. }
-                                        | ContextNode::Tombstone(_) => false,
-                                        ContextNode::TurnRecord(_)
-                                        | ContextNode::FoldedSection { .. }
-                                        | ContextNode::PinnedFileExcerpt { .. }
-                                        | ContextNode::MutationReceipt(_) => true,
-                                    });
-                                if !has_post_goal_tokens {
-                                    let wire_text = "## Folded\ncontext compacted".to_string();
-                                    let plain = encode_plain_utf8_bytes(&wire_text);
-                                    let tokens = FramedWireTokens::frame_role_text(
-                                        ExoRoleEnvelope::Tool,
-                                        &plain,
-                                    );
-                                    new_tree.children.push(RoseTree {
-                                        label: ContextNode::FoldedSection {
-                                            title: "Folded".to_string(),
-                                            markdown_body: "context compacted".to_string(),
-                                            wire_text,
-                                            tokens,
-                                            post_node_snapshot: None,
-                                        },
-                                        children: Vec::new(),
-                                    });
-                                }
-                                state.context_tree = new_tree;
-                                let digest = sandbox
-                                    .tracked_tree_digest()
-                                    .await
-                                    .map_err(|e| RuntimeError::DomainEnv(Box::new(e)))?;
-                                (
-                                    Some(call_val),
-                                    ExoToolOutcome::Ok {
-                                        tool: ExoTool::Fold,
-                                        rendered_wire_body: "context folded".to_string(),
-                                        tracked_tree_mutated: false,
-                                        tracked_diff_nonempty_vs_base: digest.non_empty_vs_base,
-                                        verification_passed: false,
-                                        touched_paths: Vec::new(),
-                                    },
-                                )
-                            }
-                            Err(err) => {
-                                let out = ExoToolOutcome::ModelError {
-                                    tool: ExoTool::Fold,
-                                    error: err,
-                                };
-                                let rec = build_turn_record_node(
-                                    turn_id,
-                                    pre_snap,
-                                    demand,
-                                    call_val.clone(),
-                                    out.clone(),
-                                    None,
-                                );
-                                state.context_tree.children.push(RoseTree {
-                                    label: ContextNode::TurnRecord(Box::new(rec)),
-                                    children: Vec::new(),
-                                });
-                                (Some(call_val), out)
-                            }
-                        }
-                    }
-                },
-                Ok(ExoToolCall::Rewind(rewind_req)) => {
-                    let call_val = ExoToolCall::Rewind(rewind_req.clone());
-                    let exec_res = execute_exo_tool_call(sandbox, turn_id, &call_val)
-                        .await
-                        .map_err(|e| RuntimeError::DomainEnv(Box::new(e)))?;
-                    match exec_res {
-                        Ok(ok_out) => {
-                            state.context_tree = rewind_context_tree_to_turn(
-                                sandbox,
-                                &state.context_tree,
-                                rewind_req.to_turn,
-                            )
-                            .await?;
-                            let rec = build_turn_record_node(
-                                turn_id,
-                                None,
-                                demand,
-                                call_val.clone(),
-                                ok_out.clone(),
-                                None,
-                            );
-                            state.context_tree.children.push(RoseTree {
-                                label: ContextNode::TurnRecord(Box::new(rec)),
-                                children: Vec::new(),
-                            });
-                            (Some(call_val), ok_out)
-                        }
-                        Err(err) => {
-                            let out = ExoToolOutcome::ModelError {
-                                tool: ExoTool::Rewind,
-                                error: err,
-                            };
-                            let rec = build_turn_record_node(
-                                turn_id,
-                                pre_snap,
-                                demand,
-                                call_val.clone(),
-                                out.clone(),
-                                None,
-                            );
-                            state.context_tree.children.push(RoseTree {
-                                label: ContextNode::TurnRecord(Box::new(rec)),
-                                children: Vec::new(),
-                            });
-                            (Some(call_val), out)
-                        }
-                    }
                 }
-                Ok(tool_call) => {
-                    let tool = tool_call.tool();
-                    let exec_res = execute_exo_tool_call(sandbox, turn_id, &tool_call)
-                        .await
-                        .map_err(|e| RuntimeError::DomainEnv(Box::new(e)))?;
-                    let out = match exec_res {
-                        Ok(ok_out) => ok_out,
-                        Err(err) => ExoToolOutcome::ModelError { tool, error: err },
-                    };
-                    let stamp = build_mutation_stamp_if_needed(
+            }
+        },
+        Ok(ExoToolCall::Rewind(rewind_req)) => {
+            let call_val = ExoToolCall::Rewind(rewind_req.clone());
+            let exec_res = execute_exo_tool_call(sandbox, turn_id, &call_val)
+                .await
+                .map_err(|e| RuntimeError::DomainEnv(Box::new(e)))?;
+            match exec_res {
+                Ok(ok_out) => {
+                    state.context_tree = rewind_context_tree_to_turn(
                         sandbox,
                         &state.context_tree,
-                        turn_id,
-                        &tool_call,
-                        &out,
+                        rewind_req.to_turn,
                     )
                     .await?;
+                    let rec =
+                        build_turn_record_node(turn_id, None, demand, call_val.clone(), ok_out.clone());
+                    state.context_tree.children.push(RoseTree {
+                        label: ContextNode::TurnRecord(Box::new(rec)),
+                        children: Vec::new(),
+                    });
+                    (Some(call_val), ok_out)
+                }
+                Err(err) => {
+                    let out = ExoToolOutcome::ModelError {
+                        channel: ExoChannel::Rewind,
+                        error: err,
+                    };
                     let rec = build_turn_record_node(
                         turn_id,
                         pre_snap,
                         demand,
-                        tool_call.clone(),
+                        call_val.clone(),
                         out.clone(),
-                        stamp,
                     );
                     state.context_tree.children.push(RoseTree {
                         label: ContextNode::TurnRecord(Box::new(rec)),
                         children: Vec::new(),
                     });
-                    (Some(tool_call), out)
+                    (Some(call_val), out)
                 }
             }
         }
-        InklingTurnAction::ToolText { channel, ref source } => {
-            let fallback_tool = ExoTool::from_exo_channel(channel).unwrap_or(ExoTool::Bash);
+        Ok(
+            call_val @ (ExoToolCall::Fork(_)
+            | ExoToolCall::MsgSubagent(_)
+            | ExoToolCall::MsgParent(_)
+            | ExoToolCall::Escalate(_)),
+        ) => {
+            let ch = call_val.channel();
             let out = ExoToolOutcome::ModelError {
-                tool: fallback_tool,
+                channel: ch,
                 error: ModelVisibleToolError::IllegalToolCall {
-                    tool: channel.as_str().to_string(),
-                    detail: "Wave-1 Exo requires JSON tool invocations".to_string(),
+                    tool: ch.as_str().to_string(),
+                    detail: format!(
+                        "`{ch}` requires multi-actor ActorScheduler execution (Station U3)"
+                    ),
                 },
             };
-            let rec = build_turn_record_node(
-                turn_id,
-                pre_snap,
-                demand,
-                placeholder_call_for_failed_decode(fallback_tool, source),
-                out.clone(),
-                None,
-            );
+            let rec =
+                build_turn_record_node(turn_id, pre_snap, demand, call_val.clone(), out.clone());
             state.context_tree.children.push(RoseTree {
                 label: ContextNode::TurnRecord(Box::new(rec)),
                 children: Vec::new(),
             });
             (None, out)
         }
-        InklingTurnAction::AssistantText { text } => {
-            let req = RespondRequest {
-                summary: text,
-                changed_paths: Vec::new(),
-            };
-            let exec_res = exec_respond(sandbox, &req)
+        Ok(tool_call) => {
+            let ch = tool_call.channel();
+            let exec_res = execute_exo_tool_call(sandbox, turn_id, &tool_call)
                 .await
                 .map_err(|e| RuntimeError::DomainEnv(Box::new(e)))?;
             let out = match exec_res {
                 Ok(ok_out) => ok_out,
                 Err(err) => ExoToolOutcome::ModelError {
-                    tool: ExoTool::Respond,
+                    channel: ch,
                     error: err,
                 },
             };
-            let call_val = ExoToolCall::Respond(req);
-            let rec = build_turn_record_node(
-                turn_id,
-                pre_snap,
-                demand,
-                call_val.clone(),
-                out.clone(),
-                None,
-            );
+            let rec =
+                build_turn_record_node(turn_id, pre_snap, demand, tool_call.clone(), out.clone());
             state.context_tree.children.push(RoseTree {
                 label: ContextNode::TurnRecord(Box::new(rec)),
                 children: Vec::new(),
             });
-            (Some(call_val), out)
+            (Some(tool_call), out)
         }
     };
 
@@ -1076,7 +874,7 @@ pub async fn execute_gym_turn_step<P: GuestExecPort>(
     let event = match &parsed_call_opt {
         Some(call) => outcome_to_transition_event(call, &outcome, sealed_count, collapsible),
         None => ExoTransitionEvent::ModelVisibleError {
-            tool: outcome.tool(),
+            channel: outcome.channel(),
         },
     };
     state.epistemic =
@@ -1164,7 +962,7 @@ async fn run_single_gym_task_async(
     let (initial_env, initial_prefill) = build_initial_exo_episode_state(&task, cfg.effort);
     let ep_cfg = default_exo_episode_config(cfg.max_turns);
 
-    let initial_step = EpisodeStep::<InklingTmlV0Protocol, ExoToolOutcome, ExoEpisodeState>::begin_with_bank_resolution(
+    let initial_step = EpisodeStep::<InklingExoIsaProtocol, ExoToolOutcome, ExoEpisodeState>::begin_with_bank_resolution(
         initial_env.clone(),
         initial_prefill,
         ep_cfg,

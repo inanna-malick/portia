@@ -55,8 +55,8 @@ pub fn format_assistant_turn_payload_framing(
 
 pub use machine::RelayMachine;
 pub use protocol::{
-    verify_protocol_pen_schedule, CompletedQwenRelayTurn, InklingSpanTurnOutput,
-    InklingTmlV0Protocol, InklingTurnAction, InklingTurnSpec, QwenChatMlProtocol,
+    verify_protocol_pen_schedule, CompletedQwenRelayTurn, ExoIsaTurnAction, ExoIsaTurnOutput,
+    ExoIsaTurnRequestSpec, InklingExoIsaProtocol, InklingExoRelayState, QwenChatMlProtocol,
     RelayDispatchStyle, WireProtocol,
 };
 pub use scanners::{

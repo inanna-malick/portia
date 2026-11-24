@@ -245,6 +245,7 @@ fn receipt_compute_acceptance_and_manifest_schema_enforce_every_attached_organ_a
                 w_gate: vec![vec![0.0_f32; 8]],
                 w_up: vec![vec![0.0_f32; 8]],
                 w_down: vec![vec![0.0_f32; 1]; 8],
+                ..Default::default()
             }],
         );
         WireCartridgeManifestJson {
@@ -252,6 +253,7 @@ fn receipt_compute_acceptance_and_manifest_schema_enforce_every_attached_organ_a
             checkpoint_compatibility: None, base_intermediate_size: 3584,
             widened_slots: 64, banks: BTreeMap::new(), permanent_static,
             mode_grammars: BTreeMap::new(), bisimulation_receipt: Some(rcpt),
+            ..Default::default()
         }
     };
     assert!(WireCartridgeManifestJson::from_json_str(&wrap(clean.clone()).to_json_compact().unwrap()).is_ok());

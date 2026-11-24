@@ -71,6 +71,7 @@ fn exports_qwen35_nested_text_config_safetensors_in_pure_rust() {
             w_gate: vec![vec![1.0; 4], vec![2.0; 4]],
             w_up: vec![vec![0.5; 4], vec![-0.5; 4]],
             w_down: vec![vec![0.25, -0.25]; 4],
+            ..Default::default()
         }],
     );
     let cart = WireCartridgeManifestJson {
@@ -83,6 +84,7 @@ fn exports_qwen35_nested_text_config_safetensors_in_pure_rust() {
         permanent_static,
         mode_grammars: BTreeMap::new(),
         bisimulation_receipt: None,
+        ..Default::default()
     };
     let cart_path = tmp.path().join("cart.json");
     std::fs::write(&cart_path, cart.to_json_compact().unwrap()).unwrap();
@@ -134,6 +136,7 @@ fn exports_qwen35_nested_text_config_safetensors_in_pure_rust() {
             w_gate: vec![vec![1.0; 4], vec![2.0; 4]],
             w_up: vec![vec![0.5; 4], vec![-0.5; 4]],
             w_down: vec![vec![0.25, -0.25]; 4],
+            ..Default::default()
         }],
     );
     dyn_cart.banks.insert(

@@ -2,8 +2,8 @@
 
 use crate::error::{HarnessInternalError, ModelVisibleToolError};
 use crate::types::{
-    EditRequest, FileSpanExcerpt, NonEmptyVec, ReadContinuation, ReadRequest, RgRequest,
-    WorkspaceRelPath,
+    EditRequest, FileSpanExcerpt, NonEmptyVec, PythonRequest, ReadContinuation, ReadRequest,
+    RgRequest, WorkspaceRelPath,
 };
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -26,6 +26,16 @@ pub struct ExecOutput {
     pub stderr: String,
     pub stdout_spilled_path: Option<String>,
     pub stderr_spilled_path: Option<String>,
+    pub duration_ms: u64,
+}
+
+/// Structured execution output returned by `GuestOp::PythonRepl`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PythonReplOutput {
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub stdout: String,
+    pub stderr: String,
     pub duration_ms: u64,
 }
 
@@ -53,6 +63,7 @@ pub enum GuestOp {
     Read(ReadRequest),
     Rg(RgRequest),
     Edit(EditRequest),
+    PythonRepl(PythonRequest),
     RunCommand {
         program: String,
         args: Vec<String>,
@@ -95,6 +106,7 @@ pub enum GuestOpReply {
         touched_paths: NonEmptyVec<WorkspaceRelPath>,
         context_preview: String,
     },
+    PythonDone(PythonReplOutput),
     CommandDone(ExecOutput),
     DirModesCaptured {
         digest: String,

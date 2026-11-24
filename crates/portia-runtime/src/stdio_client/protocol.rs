@@ -1,6 +1,6 @@
 //! Dumb-tensor JSON-over-stdio worker protocol (`WorkerRequest`, `WorkerResponse`),
-//! 1-RTT `Inkling` `GenerateSpan` / `ReplayFromSnapshot` / `CaptureVisit48Sidecar` extensions
-//! (`ADR-01`, `ADR-06`, `ADR-08`, `ADR-10`), and `WorkerTransport` trait.
+//! 1-RTT `Inkling` Option C `GenerateSpan` / `SpliceKvSlot` / `ReplayFromSnapshot` /
+//! `CaptureVisit48Sidecar` / `PageInactiveSlots` extensions, and `WorkerTransport` trait.
 
 pub use super::mount_state::RuntimeProvenance;
 pub use portia_core::coords::{CaptureValues, CapturedLayerState};
@@ -8,8 +8,11 @@ pub use portia_core::coords::{CaptureValues, CapturedLayerState};
 use crate::error::{Result, WorkerFatalError};
 use portia_compiler::wire_layer::{LayerMap, SiteMap};
 use portia_core::coords::{LoopSiteCoord, VisitStepIndex};
-use portia_core::exo::{ReplaySuffixSpan, RoutedSpanBranch, SnapshotId, ThinkingSpanSpec};
-use portia_core::relay::{BankResolutionPolicy, PenSpanRecord, RelayPhase};
+use portia_core::exo::{
+    Collar4SpliceWireSpec, ExoSpliceReceipt, KvSlotId, ReplaySuffixSpan, SnapshotId,
+};
+use portia_core::relay::protocol::{ExoIsaTurnOutput, ExoIsaTurnRequestSpec};
+use portia_core::relay::{BankResolutionPolicy, RelayPhase};
 use portia_core::{
     CartridgeBank, GrammarCartridgeSpec, KvPrefillDisposition, LotlNormalizedWireChunk, Mode,
     PenOwner,
@@ -128,24 +131,10 @@ pub enum WorkerRequest {
         #[serde(default, skip_serializing_if = "is_false")]
         capture_residual: bool,
     },
-    /// 1-RTT `Inkling` turn decode with two-stage `RoutedSpanBranch` switching (`ADR-01`, `ADR-03`, `ADR-06`).
+    /// 1-RTT `Inkling` Option C (`15`-token ISA + intra-CoT `## {Op} Plan` gear-shift) turn decode.
     GenerateSpan {
-        orient_bank: CartridgeBank,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        thinking_phase: Option<ThinkingSpanSpec>,
-        routed_branches: Vec<RoutedSpanBranch>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        temperature: Option<f64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        seed: Option<u64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        save_pre_turn_snapshot: Option<SnapshotId>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        save_post_turn_snapshot: Option<SnapshotId>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        capture_sites: Vec<LoopSiteCoord>,
-        #[serde(default, skip_serializing_if = "is_false")]
-        capture_residual: bool,
+        #[serde(flatten)]
+        spec: ExoIsaTurnRequestSpec,
     },
     /// Exact `TurnBoundarySnapshot` rollback + chunked suffix prefill (`ADR-08`).
     ReplayFromSnapshot {
@@ -154,6 +143,14 @@ pub enum WorkerRequest {
         suffix_spans: Vec<ReplaySuffixSpan>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         save_post_replay_snapshot: Option<SnapshotId>,
+    },
+    /// `4`-token `ShortConv`-collared KV splice + suffix recomputation (`ADR-08`).
+    SpliceKvSlot {
+        splice: Collar4SpliceWireSpec,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        replacement_spans: Vec<ReplaySuffixSpan>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        save_post_splice_snapshot: Option<SnapshotId>,
     },
     /// Stream `48`-visit `Inkling2Loop` activation sidecars directly to `.safetensors` (`ADR-03`, `ADR-10`).
     CaptureVisit48Sidecar {
@@ -172,6 +169,9 @@ pub enum WorkerRequest {
     DropKvSlot {
         kv_slot: String,
     },
+    PageInactiveSlots {
+        active_kv_slots: Vec<KvSlotId>,
+    },
 }
 
 #[derive(Serialize)]
@@ -187,7 +187,11 @@ impl WorkerRequest {
     /// `"kv_slot"` for multi-session KV/DeltaNet/48-visit multiplexing on a shared trunk worker.
     pub fn to_wire_json_with_slot(&self, kv_slot: Option<&str>) -> serde_json::Result<String> {
         let bound_slot = match self {
-            Self::RuntimeMetadata | Self::CloneKvSlot { .. } | Self::DropKvSlot { .. } => None,
+            Self::RuntimeMetadata
+            | Self::CloneKvSlot { .. }
+            | Self::DropKvSlot { .. }
+            | Self::PageInactiveSlots { .. } => None,
+            Self::GenerateSpan { spec } if spec.kv_slot.is_some() => None,
             Self::ResetSession
             | Self::ResetTaskState
             | Self::Prefill { .. }
@@ -195,6 +199,7 @@ impl WorkerRequest {
             | Self::ConsumeToken { .. }
             | Self::GenerateSpan { .. }
             | Self::ReplayFromSnapshot { .. }
+            | Self::SpliceKvSlot { .. }
             | Self::CaptureVisit48Sidecar { .. } => {
                 kv_slot.map(str::trim).filter(|s| !s.is_empty())
             }
@@ -310,36 +315,19 @@ pub enum WorkerResponse {
         top_token_ids: Vec<u32>,
     },
     GeneratedSpan {
-        selected_branch_id: String,
-        #[serde(default)]
-        thinking_token_ids: Vec<u32>,
-        #[serde(default)]
-        thinking_text: String,
-        #[serde(default)]
-        thinking_truncated: bool,
-        #[serde(default)]
-        thinking_stripped_from_kv: bool,
-        #[serde(default)]
-        header_token_ids: Vec<u32>,
-        #[serde(default)]
-        payload_token_ids: Vec<u32>,
-        payload_text: String,
-        #[serde(default)]
-        close_token_ids: Vec<u32>,
-        seq_len_after: usize,
-        #[serde(default)]
-        spans: Vec<PenSpanRecord>,
-        #[serde(
-            default,
-            skip_serializing_if = "BTreeMap::is_empty",
-            with = "portia_compiler::wire_layer::keyed_by_site"
-        )]
-        captured_sites: SiteMap<CapturedLayerState>,
+        #[serde(flatten)]
+        output: ExoIsaTurnOutput,
     },
     ReplayedFromSnapshot {
         snapshot_id: SnapshotId,
         prefix_unchanged_tokens: usize,
         replayed_suffix_tokens: usize,
+        seq_len_after: usize,
+    },
+    KvSlotSpliced {
+        #[serde(flatten)]
+        receipt: ExoSpliceReceipt,
+        #[serde(default)]
         seq_len_after: usize,
     },
     CapturedVisit48Sidecar {
@@ -359,6 +347,12 @@ pub enum WorkerResponse {
         kv_slot: String,
         #[serde(default)]
         existed: bool,
+    },
+    InactiveSlotsPaged {
+        #[serde(default)]
+        paged_to_cpu_slots: Vec<KvSlotId>,
+        #[serde(default)]
+        resident_gpu_slots: Vec<KvSlotId>,
     },
     Error {
         message: String,
@@ -392,27 +386,8 @@ pub struct ConsumeTokenOutcome {
     pub top_token_ids: Vec<u32>,
 }
 
-/// Outcome of `WorkerRequest::GenerateSpan` (`ADR-01`, `ADR-03`, `ADR-06`, `ADR-08`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct GeneratedSpanOutcome {
-    pub selected_branch_id: String,
-    pub thinking_token_ids: Vec<u32>,
-    pub thinking_text: String,
-    pub thinking_truncated: bool,
-    pub thinking_stripped_from_kv: bool,
-    pub header_token_ids: Vec<u32>,
-    pub payload_token_ids: Vec<u32>,
-    pub payload_text: String,
-    pub close_token_ids: Vec<u32>,
-    pub seq_len_after: usize,
-    pub spans: Vec<PenSpanRecord>,
-    #[serde(
-        default,
-        skip_serializing_if = "BTreeMap::is_empty",
-        with = "portia_compiler::wire_layer::keyed_by_site"
-    )]
-    pub captured_sites: SiteMap<CapturedLayerState>,
-}
+/// Outcome of `WorkerRequest::GenerateSpan` (`ExoIsaTurnOutput`).
+pub type GeneratedSpanOutcome = ExoIsaTurnOutput;
 
 /// Outcome of `WorkerRequest::ReplayFromSnapshot` (`ADR-08`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -421,6 +396,20 @@ pub struct ReplayedSnapshotOutcome {
     pub prefix_unchanged_tokens: usize,
     pub replayed_suffix_tokens: usize,
     pub seq_len_after: usize,
+}
+
+/// Outcome of `WorkerRequest::SpliceKvSlot` (`ADR-08`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SplicedKvSlotOutcome {
+    pub receipt: ExoSpliceReceipt,
+    pub seq_len_after: usize,
+}
+
+/// Outcome of `WorkerRequest::PageInactiveSlots` (`ADR-09`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InactiveSlotsPagedOutcome {
+    pub paged_to_cpu_slots: Vec<KvSlotId>,
+    pub resident_gpu_slots: Vec<KvSlotId>,
 }
 
 /// Outcome of `WorkerRequest::CaptureVisit48Sidecar` (`ADR-03`, `ADR-10`).
@@ -454,6 +443,13 @@ pub trait WorkerTransport {
     /// Drop `kv_slot` and release its per-slot KV/DeltaNet cache tensors.
     fn drop_kv_slot(&mut self, _kv_slot: &str) -> Result<bool> {
         Ok(false)
+    }
+    /// Page inactive `kv_slot` caches to pinned host CPU DRAM (`ADR-09`).
+    fn page_inactive_slots(
+        &mut self,
+        _active_kv_slots: Vec<KvSlotId>,
+    ) -> Result<InactiveSlotsPagedOutcome> {
+        Ok(InactiveSlotsPagedOutcome::default())
     }
     fn prefill(
         &mut self,
@@ -499,17 +495,10 @@ pub trait WorkerTransport {
         token_id: u32,
         capture: &CaptureRequest,
     ) -> Result<ConsumeTokenOutcome>;
-    /// Execute a 1-RTT `Inkling` `GenerateSpan` RPC (`ADR-01`, `ADR-03`, `ADR-06`).
-    #[allow(clippy::too_many_arguments)]
+    /// Execute a 1-RTT `Inkling` Option C `GenerateSpan` RPC (`ADR-01`, `ADR-03`, `ADR-06`).
     fn generate_span(
         &mut self,
-        _orient_bank: CartridgeBank,
-        _thinking_phase: Option<ThinkingSpanSpec>,
-        _routed_branches: Vec<RoutedSpanBranch>,
-        _temperature: Option<f64>,
-        _seed: Option<u64>,
-        _save_pre_turn_snapshot: Option<SnapshotId>,
-        _save_post_turn_snapshot: Option<SnapshotId>,
+        _spec: ExoIsaTurnRequestSpec,
         _capture: &CaptureRequest,
     ) -> Result<GeneratedSpanOutcome> {
         Err(WorkerFatalError::UnsupportedSpanRpc { op: "generate_span" }.into())
@@ -524,6 +513,18 @@ pub trait WorkerTransport {
     ) -> Result<ReplayedSnapshotOutcome> {
         Err(WorkerFatalError::UnsupportedSpanRpc {
             op: "replay_from_snapshot",
+        }
+        .into())
+    }
+    /// Execute a `4`-token `ShortConv`-collared KV splice + suffix recomputation (`ADR-08`).
+    fn splice_kv_slot(
+        &mut self,
+        _splice: Collar4SpliceWireSpec,
+        _replacement_spans: Vec<ReplaySuffixSpan>,
+        _save_post_splice_snapshot: Option<SnapshotId>,
+    ) -> Result<SplicedKvSlotOutcome> {
+        Err(WorkerFatalError::UnsupportedSpanRpc {
+            op: "splice_kv_slot",
         }
         .into())
     }

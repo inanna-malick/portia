@@ -1,47 +1,60 @@
-//! `InklingTmlV0Protocol` — 1-RTT `GenerateSpan` native `tml_v0` `WireProtocol` (`ADR-01`, `ADR-06`).
+//! `InklingExoIsaProtocol` — Option C (`2`-token lookahead + intra-CoT `## {Op} Plan` gear-shift)
+//! `15`-token Special-Token ISA `WireProtocol`.
 
 use super::{RelayDispatchStyle, WireProtocol};
 use crate::coords::{CapturedLayerState, LoopSiteCoord, SiteMap};
 use crate::exo::{
-    validate_framed_wire, ExoChannel, RoutedSpanBranch, SnapshotId, ThinkingSpanSpec, TmlRouteTag,
-    TmlToolCallWire, INKLING_NATURAL_VOCAB_LIMIT, INKLING_UNPADDED_VOCAB_SIZE, TOK_CONTENT_TEXT,
-    TOK_CONTENT_THINKING, TOK_END_MESSAGE, TOK_IMAGE_PLACEHOLDER, TOK_INVOKE_TOOL_JSON,
-    TOK_INVOKE_TOOL_TEXT, TOK_MESSAGE_MODEL, TOK_MODEL_END_SAMPLING,
+    decode_strict_json_object, validate_framed_wire, ExoChannel, ExoIsaBranchSpec,
+    ExoPlanGearShiftSpec, ExoSamplingParams, KvSlotId, SnapshotId, TmlReasoningEffort,
+    Visit41DeflationWireSpec, DEFAULT_EXO_MAX_TURN_TOKENS, INKLING_NATURAL_VOCAB_LIMIT,
+    INKLING_UNPADDED_VOCAB_SIZE, TOK_CONTENT_TEXT, TOK_CONTENT_THINKING, TOK_END_MESSAGE,
+    TOK_IMAGE_PLACEHOLDER, TOK_MESSAGE_MODEL, TOK_MODEL_END_SAMPLING,
 };
-use crate::machine::{GenerateSpanDemand, GenerateSpanReply, TurnCoalgebraStep, TurnSpanCont};
+use crate::machine::{GenerateSpanReply, TurnCoalgebraStep, TurnSpanCont};
 use crate::relay::{BankResolutionPolicy, CompletedRelayTurn, PenSpanRecord, RelayPhase};
 use crate::{CartridgeBank, CoreProtocolError, PenOwner, RouteTag};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-/// Parsed semantic action produced at the end of an `InklingTmlV0Protocol` turn.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum InklingTurnAction {
-    ToolJson {
-        channel: ExoChannel,
-        call: TmlToolCallWire,
-    },
-    ToolText {
-        channel: ExoChannel,
-        source: String,
-    },
-    AssistantText {
-        text: String,
-    },
+const fn default_orient_bank() -> CartridgeBank {
+    CartridgeBank::OrientTrunk
 }
 
-/// Declarative per-turn specification passed to `InklingTmlV0Protocol` (`ADR-01`, `ADR-03`, `ADR-06`, `ADR-08`).
+const fn default_max_orient_thinking_tokens() -> usize {
+    DEFAULT_EXO_MAX_TURN_TOKENS
+}
+
+/// Semantic action completed at the end of an `InklingExoIsaProtocol` turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExoIsaTurnAction {
+    pub channel: ExoChannel,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_section_md: Option<String>,
+    pub raw_payload: String,
+}
+
+/// Per-turn Option C specification passed to `InklingExoIsaProtocol` and `WorkerRequest::GenerateSpan`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct InklingTurnSpec {
+pub struct ExoIsaTurnRequestSpec {
+    pub role_stance_bank: CartridgeBank,
+    #[serde(default = "default_orient_bank")]
     pub orient_bank: CartridgeBank,
-    pub thinking_phase: Option<ThinkingSpanSpec>,
-    pub routed_branches: Vec<RoutedSpanBranch>,
+    #[serde(default)]
+    pub effort: TmlReasoningEffort,
+    #[serde(default = "default_max_orient_thinking_tokens")]
+    pub max_orient_thinking_tokens: usize,
+    #[serde(default)]
+    pub strip_completed_thinking_from_kv: bool,
+    pub branches: Vec<ExoIsaBranchSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub temperature: Option<f64>,
+    pub visit41_deflator: Option<Visit41DeflationWireSpec>,
+    #[serde(default)]
+    pub sampling: ExoSamplingParams,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub seed: Option<u64>,
+    pub kv_slot: Option<KvSlotId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub save_pre_turn_snapshot: Option<SnapshotId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub save_post_turn_snapshot: Option<SnapshotId>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capture_sites: Vec<LoopSiteCoord>,
@@ -49,20 +62,23 @@ pub struct InklingTurnSpec {
     pub capture_residual: bool,
 }
 
-/// Raw worker reply payload consumed when completing an `InklingTmlV0Protocol` span turn (`ADR-03`).
+/// Worker reply payload returned on completion of an `InklingExoIsaProtocol` Option C turn.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct InklingSpanTurnOutput {
-    pub selected_branch_id: String,
-    pub thinking_token_ids: Vec<u32>,
-    pub thinking_text: String,
+pub struct ExoIsaTurnOutput {
+    pub channel: ExoChannel,
+    #[serde(default)]
+    pub orient_thinking_md: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_section_md: Option<String>,
+    pub raw_payload: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub injected_hud: Option<String>,
+    #[serde(default)]
     pub thinking_truncated: bool,
-    pub thinking_stripped_from_kv: bool,
-    pub header_token_ids: Vec<u32>,
-    pub payload_token_ids: Vec<u32>,
-    pub payload_text: String,
-    pub close_token_ids: Vec<u32>,
-    pub seq_len_after: usize,
+    #[serde(default)]
     pub spans: Vec<PenSpanRecord>,
+    #[serde(default)]
+    pub seq_len_after: usize,
     #[serde(
         default,
         skip_serializing_if = "BTreeMap::is_empty",
@@ -71,11 +87,11 @@ pub struct InklingSpanTurnOutput {
     pub captured_sites: SiteMap<CapturedLayerState>,
 }
 
-/// Internal turn state owned by `RelayMachine<InklingTmlV0Protocol>`.
+/// Internal turn state owned by `RelayMachine<InklingExoIsaProtocol>`.
 #[derive(Debug, Clone, PartialEq)]
-pub struct InklingRelayState {
+pub struct InklingExoRelayState {
     pub bank_resolution: BankResolutionPolicy,
-    pub spec: Option<InklingTurnSpec>,
+    pub spec: Option<ExoIsaTurnRequestSpec>,
     pub spans: Vec<PenSpanRecord>,
 }
 
@@ -94,21 +110,14 @@ const fn is_legal_assistant_control_token(tok: u32) -> bool {
             | TOK_MODEL_END_SAMPLING
             | TOK_CONTENT_THINKING
             | TOK_END_MESSAGE
-            | TOK_INVOKE_TOOL_JSON
-            | TOK_INVOKE_TOOL_TEXT
-    )
+    ) || ExoChannel::from_token_id(tok).is_some()
 }
 
-const fn is_route_open_token(tok: u32) -> Option<TmlRouteTag> {
-    match tok {
-        TOK_CONTENT_TEXT => Some(TmlRouteTag::ContentText),
-        TOK_INVOKE_TOOL_JSON => Some(TmlRouteTag::InvokeToolJson),
-        TOK_INVOKE_TOOL_TEXT => Some(TmlRouteTag::InvokeToolText),
-        _ => None,
-    }
-}
-
-fn check_no_forbidden_tokens(tokens: &[u32], step: usize, label: &str) -> Result<(), CoreProtocolError> {
+fn check_no_forbidden_tokens(
+    tokens: &[u32],
+    step: usize,
+    label: &str,
+) -> Result<(), CoreProtocolError> {
     for (pos, &tok) in tokens.iter().enumerate() {
         if tok == TOK_IMAGE_PLACEHOLDER || tok >= INKLING_UNPADDED_VOCAB_SIZE as u32 {
             return Err(span_violation(
@@ -126,23 +135,22 @@ fn check_no_forbidden_tokens(tokens: &[u32], step: usize, label: &str) -> Result
     Ok(())
 }
 
-fn check_all_plain_tokens(tokens: &[u32], step: usize, label: &str) -> Result<(), CoreProtocolError> {
+fn check_all_plain_tokens(
+    tokens: &[u32],
+    step: usize,
+    label: &str,
+) -> Result<(), CoreProtocolError> {
     for (pos, &tok) in tokens.iter().enumerate() {
         if tok >= INKLING_NATURAL_VOCAB_LIMIT {
             return Err(span_violation(
                 step,
-                format!("expected plain BPE token (< {INKLING_NATURAL_VOCAB_LIMIT}) in {label}[{pos}], got {tok}"),
+                format!(
+                    "expected plain BPE token (< {INKLING_NATURAL_VOCAB_LIMIT}) in {label}[{pos}], got {tok}"
+                ),
             ));
         }
     }
     Ok(())
-}
-
-fn resolve_branch_channel(branch: &RoutedSpanBranch) -> Option<ExoChannel> {
-    match branch.payload_bank {
-        CartridgeBank::ExoPayload(ch) | CartridgeBank::ExoPlan(ch) => Some(ch),
-        _ => ExoChannel::parse_flexible(&branch.branch_id),
-    }
 }
 
 fn bank_matches_resolution(
@@ -160,26 +168,29 @@ fn bank_matches_resolution(
     }
 }
 
-/// Native `thinkingmachines/Inkling-2-Mini` `tml_v0` span-level protocol (`ADR-01`, `ADR-06`, `ADR-08`).
+/// Option C (`2`-Token Lookahead + Intra-CoT `## {Op} Plan` Gear-Shift) `15`-Token ISA `WireProtocol`.
 ///
 /// ### Canonical `PenSpanRecord` Schedule Verified by `verify_pen_schedule`
-/// 1. When `thinking_phase` is retained in KV (`thinking_stripped_from_kv == false`):
-///    - `TurnOpenPrefill` (`HarnessPen`, `None -> thinking_bank`): `<|message_model|><|content_thinking|>` (`[200_001, 200_008]`)
-///    - `ThinkingBody` (`PayloadPen`, `Some(thinking_bank) -> thinking_bank`): generated CoT plain tokens
-///    - `PostThinkingPrefill` (`HarnessPen`, `None -> OrientTrunk`): `<|end_message|><|message_model|>` (`[200_010, 200_001]`)
-/// 2. When `thinking_stripped_from_kv == true` (or `thinking_phase == None`):
-///    - `TurnOpenPrefill` (`HarnessPen`, `None -> OrientTrunk`): `<|message_model|>` (`[200_001]`)
-/// 3. Action routing & payload:
-///    - `ModeLabel` (`RouterPen`, `Some(OrientTrunk) -> OrientTrunk`): `[*encode_plain(branch_id), 200_049, *header_token_ids]` (or `[200_004, *header_token_ids]` on `ContentText`)
-///    - `PayloadBody` (`PayloadPen`, `Some(ExoPayload(ch)) -> ExoPayload(ch)` across body tokens, detaching `consumer_bank -> Base` on `TOK_END_MESSAGE (200_010)`)
-///    - `TurnComplete` (`HarnessPen`, `None -> Base`): `TOK_MODEL_END_SAMPLING (200_006)`
+/// 1. Retained thinking (`strip_completed_thinking_from_kv == false`, default):
+///    - `TurnOpenPrefill` (`HarnessPen`, `None -> ExoRole(_) | OrientTrunk | Base`): `[200_001, 200_008]`
+///    - `ThinkingBody` (`PayloadPen`, `Some(role_bank) -> role_bank`): Orient Markdown deliberation
+///    - Optional intra-CoT gear-shift (`plan_gear_shift`):
+///      * `PostModePrefill` (`HarnessPen`, `None -> ExoPlan(op) | Base`): `## {Op} Plan\n` header
+///      * `PlanBody` (`PayloadPen`, `Some(ExoPlan(op)) -> ExoPlan(op)`): opcode-specific plan anchor
+///    - `PostThinkingPrefill` (`HarnessPen`, `None -> OrientTrunk | Base`): `[200_010, 200_001]`
+/// 2. Stripped or absent thinking:
+///    - `TurnOpenPrefill` (`HarnessPen`, `None -> OrientTrunk | Base`): `[200_001]`
+/// 3. Single-token `ExoChannel` opcode + payload:
+///    - `ModeLabel` (`RouterPen`, `Some(OrientTrunk | Base)`): `[channel.token_id()]` (`200_039..200_057`)
+///    - Optional `PostPlanPrefill` (`HarnessPen`, `None -> ExoPayload(op) | Base`): `prefill_hud_text`
+///    - `PayloadBody` (`PayloadPen`, `Some(ExoPayload(op) | Base)`, detaching `consumer_bank -> Base` on `200_010`)
+///    - `TurnComplete` (`HarnessPen`, `None -> Base`): `[200_006]`
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct InklingTmlV0Protocol;
+pub struct InklingExoIsaProtocol;
 
-impl InklingTmlV0Protocol {
-    /// Strip completed `<|content_thinking|>...<|end_message|>` spans from `spans`, collapsing
-    /// `TurnOpenPrefill` to `<|message_model|>` (`[200_001]`) under `resolved_orient_bank` and
-    /// re-indexing `step_index` contiguously (`ADR-01`, `ADR-08`).
+impl InklingExoIsaProtocol {
+    /// Strip completed `<|content_thinking|>...<|end_message|>` spans when explicitly requested
+    /// (`strip_completed_thinking_from_kv == true`), collapsing `TurnOpenPrefill` to `[200_001]`.
     #[must_use]
     pub fn strip_completed_thinking_spans(
         spans: &[PenSpanRecord],
@@ -188,7 +199,10 @@ impl InklingTmlV0Protocol {
         let has_thinking = spans.iter().any(|s| {
             matches!(
                 s.phase,
-                RelayPhase::ThinkingBody | RelayPhase::PostThinkingPrefill
+                RelayPhase::ThinkingBody
+                    | RelayPhase::PostModePrefill
+                    | RelayPhase::PlanBody
+                    | RelayPhase::PostThinkingPrefill
             )
         });
         if !has_thinking {
@@ -208,13 +222,14 @@ impl InklingTmlV0Protocol {
                         token_ids: vec![TOK_MESSAGE_MODEL],
                     });
                 }
-                RelayPhase::ThinkingBody | RelayPhase::PostThinkingPrefill => {}
-                RelayPhase::ModeLabel
-                | RelayPhase::PayloadBody
-                | RelayPhase::TurnComplete
+                RelayPhase::ThinkingBody
                 | RelayPhase::PostModePrefill
                 | RelayPhase::PlanBody
-                | RelayPhase::PostPlanPrefill => {
+                | RelayPhase::PostThinkingPrefill => {}
+                RelayPhase::ModeLabel
+                | RelayPhase::PostPlanPrefill
+                | RelayPhase::PayloadBody
+                | RelayPhase::TurnComplete => {
                     let mut cloned = span.clone();
                     cloned.step_index = out.len();
                     out.push(cloned);
@@ -224,296 +239,218 @@ impl InklingTmlV0Protocol {
         out
     }
 
-    /// Validate and lower a worker `InklingSpanTurnOutput` into a `CompletedRelayTurn<Self>`.
+    /// Validate and lower a worker `ExoIsaTurnOutput` into a `CompletedRelayTurn<Self>`.
     pub fn finalize_span_output(
         bank_resolution: &BankResolutionPolicy,
-        spec: &InklingTurnSpec,
-        mut output: InklingSpanTurnOutput,
+        spec: &ExoIsaTurnRequestSpec,
+        mut output: ExoIsaTurnOutput,
     ) -> Result<CompletedRelayTurn<Self>, CoreProtocolError> {
-        let mut seen_branch_ids = std::collections::BTreeSet::new();
-        for b in &spec.routed_branches {
-            if !seen_branch_ids.insert(b.branch_id.as_str()) {
+        let mut seen_channels = BTreeSet::new();
+        for b in &spec.branches {
+            if !seen_channels.insert(b.channel) {
                 return Err(CoreProtocolError::BoundaryViolation(format!(
-                    "duplicate branch_id {:?} in InklingTurnSpec routed_branches",
-                    b.branch_id
+                    "duplicate ExoChannel {:?} in ExoIsaTurnRequestSpec branches",
+                    b.channel
                 )));
             }
         }
         let branch = spec
-            .routed_branches
+            .branches
             .iter()
-            .find(|b| b.branch_id == output.selected_branch_id)
+            .find(|b| b.channel == output.channel)
             .ok_or_else(|| {
                 CoreProtocolError::BoundaryViolation(format!(
-                    "selected_branch_id {:?} is not present in InklingTurnSpec routed_branches",
-                    output.selected_branch_id
+                    "selected ExoChannel {:?} is not present in ExoIsaTurnRequestSpec branches",
+                    output.channel
                 ))
             })?;
 
-        check_all_plain_tokens(&output.thinking_token_ids, 0, "thinking_token_ids")?;
-        check_no_forbidden_tokens(&output.header_token_ids, 0, "header_token_ids")?;
-        check_no_forbidden_tokens(&output.payload_token_ids, 0, "payload_token_ids")?;
-        check_no_forbidden_tokens(&output.close_token_ids, 0, "close_token_ids")?;
-
-        match &spec.thinking_phase {
-            None => {
-                if !output.thinking_token_ids.is_empty() {
-                    return Err(CoreProtocolError::BoundaryViolation(
-                        "worker returned thinking_token_ids when thinking_phase was None"
-                            .to_string(),
-                    ));
-                }
-            }
-            Some(tp) => {
-                if tp.max_tokens > 0 && output.thinking_token_ids.len() > tp.max_tokens {
-                    return Err(CoreProtocolError::BoundaryViolation(format!(
-                        "thinking_token_ids length {} exceeds ThinkingSpanSpec max_tokens {}",
-                        output.thinking_token_ids.len(),
-                        tp.max_tokens
-                    )));
-                }
-                if !tp.strip_completed_thinking_from_kv
-                    && !output.thinking_token_ids.is_empty()
-                    && output.thinking_stripped_from_kv
-                {
-                    return Err(CoreProtocolError::BoundaryViolation(
-                        "worker stripped thinking from KV despite strip_completed_thinking_from_kv == false"
-                            .to_string(),
-                    ));
-                }
-            }
-        }
-
-        if output.thinking_stripped_from_kv
-            && output.spans.iter().any(|s| {
-                matches!(
-                    s.phase,
-                    RelayPhase::ThinkingBody | RelayPhase::PostThinkingPrefill
-                )
-            })
-        {
-            return Err(span_violation(
-                0,
-                "thinking_stripped_from_kv == true but spans still contain ThinkingBody/PostThinkingPrefill",
-            ));
-        }
-
-        let payload_plain_len = match output.payload_token_ids.last().copied() {
-            Some(TOK_END_MESSAGE) => output.payload_token_ids.len() - 1,
-            _ => output.payload_token_ids.len(),
-        };
-        check_all_plain_tokens(
-            &output.payload_token_ids[..payload_plain_len],
-            0,
-            "payload_token_ids",
-        )?;
-        if branch.max_payload_tokens > 0 && payload_plain_len > branch.max_payload_tokens {
-            return Err(CoreProtocolError::BoundaryViolation(format!(
-                "payload_token_ids length {payload_plain_len} exceeds max_payload_tokens {}",
-                branch.max_payload_tokens
-            )));
-        }
-
-        for &tok in &output.close_token_ids {
-            if !matches!(tok, TOK_END_MESSAGE | TOK_MODEL_END_SAMPLING) {
-                return Err(CoreProtocolError::BoundaryViolation(format!(
-                    "invalid close_token_id {tok} (expected 200010 or 200006)"
-                )));
-            }
-        }
-
-        // Verify the raw span schedule (including any ThinkingBody / PostThinkingPrefill spans)
-        // BEFORE stripping completed thinking spans so malformed thinking spans cannot escape verification.
+        // Verify the raw span schedule BEFORE any optional thinking rollback.
         Self::verify_pen_schedule(&output.spans)?;
-        if let Some(tp) = &spec.thinking_phase {
-            for (idx, span) in output.spans.iter().enumerate() {
-                if span.phase == RelayPhase::ThinkingBody
-                    && !bank_matches_resolution(span.consumer_bank, tp.bank, bank_resolution)
-                {
-                    return Err(span_violation(
-                        idx,
-                        format!(
-                            "ThinkingBody bank {:?} incompatible with requested {:?}",
-                            span.consumer_bank, tp.bank
-                        ),
-                    ));
-                }
-            }
-            if tp.strip_completed_thinking_from_kv && !output.thinking_truncated {
-                let resolved_orient = bank_resolution.resolve(spec.orient_bank);
-                output.spans =
-                    Self::strip_completed_thinking_spans(&output.spans, resolved_orient);
-                output.thinking_stripped_from_kv = true;
-                Self::verify_pen_schedule(&output.spans)?;
-            }
-        }
 
-        // Cross-check ModeLabel route token and resolved banks against `spec` and `branch`.
-        let mut mode_label_tokens = Vec::new();
+        // Cross-check ThinkingBody, PlanBody, ModeLabel, and PayloadBody banks + token budgets.
+        let mut orient_cot_tokens = 0usize;
+        let mut plan_cot_tokens = 0usize;
+        let mut payload_plain_tokens = 0usize;
+        let mut observed_channel: Option<ExoChannel> = None;
+
         for (idx, span) in output.spans.iter().enumerate() {
             match span.phase {
                 RelayPhase::ThinkingBody => {
-                    if let Some(tp) = &spec.thinking_phase {
-                        if !bank_matches_resolution(span.consumer_bank, tp.bank, bank_resolution) {
-                            return Err(span_violation(
-                                idx,
-                                format!(
-                                    "ThinkingBody bank {:?} incompatible with requested {:?}",
-                                    span.consumer_bank, tp.bank
-                                ),
-                            ));
-                        }
-                    }
-                }
-                RelayPhase::ModeLabel => {
+                    orient_cot_tokens += span.token_ids.len();
                     if !bank_matches_resolution(
                         span.consumer_bank,
-                        spec.orient_bank,
+                        spec.role_stance_bank,
                         bank_resolution,
                     ) {
                         return Err(span_violation(
                             idx,
                             format!(
-                                "ModeLabel bank {:?} incompatible with requested {:?}",
-                                span.consumer_bank, spec.orient_bank
+                                "ThinkingBody bank {:?} incompatible with requested {:?}",
+                                span.consumer_bank, spec.role_stance_bank
                             ),
                         ));
                     }
-                    mode_label_tokens.extend_from_slice(&span.token_ids);
+                }
+                RelayPhase::PlanBody => {
+                    plan_cot_tokens += span.token_ids.len();
+                    let Some(gear) = &branch.plan_gear_shift else {
+                        return Err(span_violation(
+                            idx,
+                            "PlanBody span emitted when branch.plan_gear_shift is None",
+                        ));
+                    };
+                    if !bank_matches_resolution(
+                        span.consumer_bank,
+                        gear.plan_bank,
+                        bank_resolution,
+                    ) {
+                        return Err(span_violation(
+                            idx,
+                            format!(
+                                "PlanBody bank {:?} incompatible with gear.plan_bank {:?}",
+                                span.consumer_bank, gear.plan_bank
+                            ),
+                        ));
+                    }
+                }
+                RelayPhase::ModeLabel => {
+                    let Some(prod) = span.producer_bank else {
+                        return Err(span_violation(idx, "ModeLabel missing producer_bank"));
+                    };
+                    if !bank_matches_resolution(prod, spec.orient_bank, bank_resolution) {
+                        return Err(span_violation(
+                            idx,
+                            format!(
+                                "ModeLabel producer_bank {:?} incompatible with requested {:?}",
+                                prod, spec.orient_bank
+                            ),
+                        ));
+                    }
+                    let [tid] = span.token_ids.as_slice() else {
+                        return Err(span_violation(
+                            idx,
+                            "ModeLabel must contain exactly 1 ExoChannel token",
+                        ));
+                    };
+                    let Some(ch) = ExoChannel::from_token_id(*tid) else {
+                        return Err(span_violation(
+                            idx,
+                            format!("ModeLabel token {tid} is not an ExoChannel opcode"),
+                        ));
+                    };
+                    observed_channel = Some(ch);
                 }
                 RelayPhase::PayloadBody => {
-                    if let Some(prod) = span.producer_bank {
-                        if !bank_matches_resolution(prod, branch.payload_bank, bank_resolution) {
-                            return Err(span_violation(
-                                idx,
-                                format!(
-                                    "PayloadBody producer_bank {:?} incompatible with branch {:?}",
-                                    prod, branch.payload_bank
-                                ),
-                            ));
-                        }
+                    let Some(prod) = span.producer_bank else {
+                        return Err(span_violation(idx, "PayloadBody missing producer_bank"));
+                    };
+                    if !bank_matches_resolution(prod, branch.payload_bank, bank_resolution) {
+                        return Err(span_violation(
+                            idx,
+                            format!(
+                                "PayloadBody producer_bank {:?} incompatible with branch {:?}",
+                                prod, branch.payload_bank
+                            ),
+                        ));
                     }
+                    let plain_n = match span.token_ids.last().copied() {
+                        Some(TOK_END_MESSAGE) => span.token_ids.len() - 1,
+                        _ => span.token_ids.len(),
+                    };
+                    payload_plain_tokens += plain_n;
                 }
                 RelayPhase::TurnOpenPrefill
-                | RelayPhase::PostThinkingPrefill
-                | RelayPhase::TurnComplete
                 | RelayPhase::PostModePrefill
-                | RelayPhase::PlanBody
-                | RelayPhase::PostPlanPrefill => {}
+                | RelayPhase::PostThinkingPrefill
+                | RelayPhase::PostPlanPrefill
+                | RelayPhase::TurnComplete => {}
             }
         }
 
-        let Some(route_pos) = mode_label_tokens
-            .iter()
-            .position(|&t| is_route_open_token(t).is_some())
-        else {
-            return Err(span_violation(0, "ModeLabel missing route opener token"));
-        };
-        if mode_label_tokens[route_pos] != branch.route.open_token_id() {
-            return Err(CoreProtocolError::BoundaryViolation(format!(
-                "ModeLabel route token {} does not match selected branch route {:?}",
-                mode_label_tokens[route_pos], branch.route
-            )));
-        }
-        let header_after_route = &mode_label_tokens[route_pos + 1..];
-        if !branch.header_token_ids.is_empty() && header_after_route != branch.header_token_ids {
-            return Err(CoreProtocolError::BoundaryViolation(format!(
-                "ModeLabel header_token_ids {:?} do not match selected branch header_token_ids {:?}",
-                header_after_route, branch.header_token_ids
-            )));
-        }
-        if !output.header_token_ids.is_empty()
-            && output.header_token_ids != mode_label_tokens
-            && output.header_token_ids != branch.header_token_ids
+        if spec.max_orient_thinking_tokens > 0
+            && orient_cot_tokens > spec.max_orient_thinking_tokens
         {
             return Err(CoreProtocolError::BoundaryViolation(format!(
-                "output.header_token_ids {:?} inconsistent with ModeLabel tokens {:?}",
-                output.header_token_ids, mode_label_tokens
+                "ThinkingBody token count {orient_cot_tokens} exceeds max_orient_thinking_tokens {}",
+                spec.max_orient_thinking_tokens
+            )));
+        }
+        if let Some(gear) = &branch.plan_gear_shift {
+            if gear.max_plan_tokens > 0 && plan_cot_tokens > gear.max_plan_tokens {
+                return Err(CoreProtocolError::BoundaryViolation(format!(
+                    "PlanBody token count {plan_cot_tokens} exceeds max_plan_tokens {}",
+                    gear.max_plan_tokens
+                )));
+            }
+        }
+        if branch.max_payload_tokens > 0 && payload_plain_tokens > branch.max_payload_tokens {
+            return Err(CoreProtocolError::BoundaryViolation(format!(
+                "PayloadBody token count {payload_plain_tokens} exceeds max_payload_tokens {}",
+                branch.max_payload_tokens
+            )));
+        }
+        if observed_channel != Some(output.channel) {
+            return Err(CoreProtocolError::BoundaryViolation(format!(
+                "ModeLabel opcode {:?} does not match output.channel {:?}",
+                observed_channel, output.channel
             )));
         }
 
-        let combined_payload = if branch.header_prefix_text.is_empty()
-            || output.payload_text.starts_with(&branch.header_prefix_text)
-        {
-            output.payload_text.clone()
-        } else {
-            format!("{}{}", branch.header_prefix_text, output.payload_text)
-        };
+        if spec.strip_completed_thinking_from_kv && !output.thinking_truncated {
+            let resolved_orient = bank_resolution.resolve(spec.orient_bank);
+            output.spans = Self::strip_completed_thinking_spans(&output.spans, resolved_orient);
+            Self::verify_pen_schedule(&output.spans)?;
+        }
 
-        let expected_channel = resolve_branch_channel(branch);
-        let (mode, action) = match branch.route {
-            TmlRouteTag::InvokeToolJson => {
-                let call = TmlToolCallWire::parse_strict(&combined_payload)?;
-                let channel = ExoChannel::parse_flexible(&call.name).ok_or_else(|| {
-                    CoreProtocolError::InvalidModeLabel(call.name.clone())
-                })?;
-                if let Some(exp) = expected_channel {
-                    if channel != exp {
-                        return Err(CoreProtocolError::BoundaryViolation(format!(
-                            "parsed tool call name {:?} ({channel:?}) does not match routed branch channel {exp:?}",
-                            call.name
-                        )));
-                    }
-                }
-                (channel, InklingTurnAction::ToolJson { channel, call })
-            }
-            TmlRouteTag::InvokeToolText => {
-                if combined_payload.trim().is_empty() {
-                    return Err(CoreProtocolError::BoundaryViolation(
-                        "empty InvokeToolText payload".to_string(),
-                    ));
-                }
-                let channel = expected_channel.ok_or_else(|| {
-                    CoreProtocolError::InvalidModeLabel(branch.branch_id.clone())
-                })?;
-                (
-                    channel,
-                    InklingTurnAction::ToolText {
-                        channel,
-                        source: combined_payload.clone(),
-                    },
-                )
-            }
-            TmlRouteTag::ContentText => {
-                if combined_payload.trim().is_empty() {
-                    return Err(CoreProtocolError::BoundaryViolation(
-                        "empty ContentText assistant payload".to_string(),
-                    ));
-                }
-                let channel = expected_channel.unwrap_or(ExoChannel::Respond);
-                (
-                    channel,
-                    InklingTurnAction::AssistantText {
-                        text: combined_payload.clone(),
-                    },
-                )
-            }
-        };
+        if output.channel.uses_json_payload() {
+            let _ = decode_strict_json_object(&output.raw_payload)?;
+        } else if output.raw_payload.trim().is_empty() {
+            return Err(CoreProtocolError::BoundaryViolation(format!(
+                "empty text payload on ExoChannel {:?}",
+                output.channel
+            )));
+        }
 
+        let combined_plan = match &output.plan_section_md {
+            Some(plan_sec) if !plan_sec.is_empty() => {
+                if output.orient_thinking_md.is_empty() {
+                    plan_sec.clone()
+                } else {
+                    format!("{}\n{}", output.orient_thinking_md, plan_sec)
+                }
+            }
+            _ => output.orient_thinking_md.clone(),
+        };
         let full_wire_text: String = output.spans.iter().map(|s| s.text.as_str()).collect();
+
         Ok(CompletedRelayTurn {
-            mode,
-            route: branch.route,
-            plan: output.thinking_text,
-            payload: combined_payload,
-            action,
+            mode: output.channel,
+            route: output.channel,
+            plan: combined_plan,
+            payload: output.raw_payload.clone(),
+            action: ExoIsaTurnAction {
+                channel: output.channel,
+                plan_section_md: output.plan_section_md,
+                raw_payload: output.raw_payload,
+            },
             full_wire_text,
             spans: output.spans,
         })
     }
 }
 
-impl WireProtocol for InklingTmlV0Protocol {
+impl WireProtocol for InklingExoIsaProtocol {
     type ModeId = ExoChannel;
-    type Route = TmlRouteTag;
-    type Action = InklingTurnAction;
-    type TurnSpec = InklingTurnSpec;
-    type State = InklingRelayState;
+    type Route = ExoChannel;
+    type Action = ExoIsaTurnAction;
+    type TurnSpec = ExoIsaTurnRequestSpec;
+    type State = InklingExoRelayState;
 
     const DISPATCH_STYLE: RelayDispatchStyle = RelayDispatchStyle::SpanRpcRelay;
 
     fn initial_state(bank_resolution: BankResolutionPolicy) -> Self::State {
-        InklingRelayState {
+        InklingExoRelayState {
             bank_resolution,
             spec: None,
             spans: Vec::new(),
@@ -524,37 +461,30 @@ impl WireProtocol for InklingTmlV0Protocol {
         bank_resolution: BankResolutionPolicy,
         spec: &Self::TurnSpec,
     ) -> TurnCoalgebraStep<Self> {
-        let orient_bank = bank_resolution.resolve(spec.orient_bank);
-        let thinking_phase = spec.thinking_phase.as_ref().map(|tp| ThinkingSpanSpec {
-            bank: bank_resolution.resolve(tp.bank),
-            ..tp.clone()
-        });
-        let routed_branches = spec
-            .routed_branches
-            .iter()
-            .map(|b| RoutedSpanBranch {
-                payload_bank: bank_resolution.resolve(b.payload_bank),
-                ..b.clone()
-            })
-            .collect();
-        let req = GenerateSpanDemand {
-            orient_bank,
-            thinking_phase,
-            routed_branches,
-            temperature: spec.temperature,
-            seed: spec.seed,
-            save_pre_turn_snapshot: spec.save_pre_turn_snapshot.clone(),
-            save_post_turn_snapshot: spec.save_post_turn_snapshot.clone(),
-            capture_sites: spec.capture_sites.clone(),
-            capture_residual: spec.capture_residual,
+        let resolved_spec = ExoIsaTurnRequestSpec {
+            role_stance_bank: bank_resolution.resolve(spec.role_stance_bank),
+            orient_bank: bank_resolution.resolve(spec.orient_bank),
+            branches: spec
+                .branches
+                .iter()
+                .map(|b| ExoIsaBranchSpec {
+                    plan_gear_shift: b.plan_gear_shift.as_ref().map(|g| ExoPlanGearShiftSpec {
+                        plan_bank: bank_resolution.resolve(g.plan_bank),
+                        ..g.clone()
+                    }),
+                    payload_bank: bank_resolution.resolve(b.payload_bank),
+                    ..b.clone()
+                })
+                .collect(),
+            ..spec.clone()
         };
-        let state = InklingRelayState {
+        let state = InklingExoRelayState {
             bank_resolution,
             spec: Some(spec.clone()),
             spans: Vec::new(),
         };
         TurnCoalgebraStep::GenerateSpan {
-            req,
+            req: resolved_spec,
             cont: TurnSpanCont {
                 state,
                 spec: spec.clone(),
@@ -564,14 +494,14 @@ impl WireProtocol for InklingTmlV0Protocol {
 
     fn verify_pen_schedule(spans: &[PenSpanRecord]) -> Result<(), CoreProtocolError> {
         if spans.is_empty() {
-            return Err(span_violation(0, "empty Inkling span schedule"));
+            return Err(span_violation(0, "empty InklingExoIsaProtocol span schedule"));
         }
 
         let mut prev_phase: Option<RelayPhase> = None;
         let mut opened_thinking = false;
         let mut closed_thinking = false;
         let mut thinking_bank_locked: Option<CartridgeBank> = None;
-        let mut orient_bank_locked: Option<CartridgeBank> = None;
+        let mut plan_bank_locked: Option<CartridgeBank> = None;
         let mut payload_producer_locked: Option<CartridgeBank> = None;
         let mut payload_detached_to_base = false;
         let mut mode_label_tokens: Vec<u32> = Vec::new();
@@ -592,18 +522,31 @@ impl WireProtocol for InklingTmlV0Protocol {
                     | (
                         Some(RelayPhase::TurnOpenPrefill),
                         RelayPhase::ThinkingBody
+                            | RelayPhase::PostModePrefill
                             | RelayPhase::PostThinkingPrefill
                             | RelayPhase::ModeLabel
                     )
                     | (
                         Some(RelayPhase::ThinkingBody),
-                        RelayPhase::ThinkingBody | RelayPhase::PostThinkingPrefill
+                        RelayPhase::ThinkingBody
+                            | RelayPhase::PostModePrefill
+                            | RelayPhase::PlanBody
+                            | RelayPhase::PostThinkingPrefill
+                    )
+                    | (
+                        Some(RelayPhase::PostModePrefill),
+                        RelayPhase::PlanBody | RelayPhase::PostThinkingPrefill
+                    )
+                    | (
+                        Some(RelayPhase::PlanBody),
+                        RelayPhase::PlanBody | RelayPhase::PostThinkingPrefill
                     )
                     | (Some(RelayPhase::PostThinkingPrefill), RelayPhase::ModeLabel)
                     | (
                         Some(RelayPhase::ModeLabel),
-                        RelayPhase::ModeLabel | RelayPhase::PayloadBody
+                        RelayPhase::PostPlanPrefill | RelayPhase::PayloadBody
                     )
+                    | (Some(RelayPhase::PostPlanPrefill), RelayPhase::PayloadBody)
                     | (
                         Some(RelayPhase::PayloadBody),
                         RelayPhase::PayloadBody | RelayPhase::TurnComplete
@@ -613,7 +556,7 @@ impl WireProtocol for InklingTmlV0Protocol {
                 return Err(span_violation(
                     idx,
                     format!(
-                        "illegal Inkling phase transition {:?} -> {:?} at step {idx}",
+                        "illegal InklingExoIsaProtocol phase transition {:?} -> {:?} at step {idx}",
                         prev_phase, span.phase
                     ),
                 ));
@@ -621,10 +564,7 @@ impl WireProtocol for InklingTmlV0Protocol {
 
             match span.phase {
                 RelayPhase::TurnOpenPrefill => {
-                    if span.pen != PenOwner::HarnessPen
-                        || span.producer_bank.is_some()
-                        || span.text.contains("<|unused_")
-                    {
+                    if span.pen != PenOwner::HarnessPen || span.producer_bank.is_some() {
                         return Err(span_violation(
                             idx,
                             format!("invalid TurnOpenPrefill span: {span:?}"),
@@ -650,9 +590,8 @@ impl WireProtocol for InklingTmlV0Protocol {
                             check_all_plain_tokens(rest, idx, "TurnOpenPrefill")?;
                             if !matches!(
                                 span.consumer_bank,
-                                CartridgeBank::RoleStance(_)
+                                CartridgeBank::ExoRole(_)
                                     | CartridgeBank::ExoPlan(_)
-                                    | CartridgeBank::ModePlan(_)
                                     | CartridgeBank::OrientTrunk
                                     | CartridgeBank::Base
                             ) {
@@ -666,9 +605,7 @@ impl WireProtocol for InklingTmlV0Protocol {
                             }
                             if matches!(
                                 span.consumer_bank,
-                                CartridgeBank::RoleStance(_)
-                                    | CartridgeBank::ExoPlan(_)
-                                    | CartridgeBank::ModePlan(_)
+                                CartridgeBank::ExoRole(_) | CartridgeBank::ExoPlan(_)
                             ) {
                                 thinking_bank_locked = Some(span.consumer_bank);
                             }
@@ -700,9 +637,8 @@ impl WireProtocol for InklingTmlV0Protocol {
                     }
                     if !matches!(
                         span.consumer_bank,
-                        CartridgeBank::RoleStance(_)
-                            | CartridgeBank::ExoPlan(_)
-                            | CartridgeBank::ModePlan(_)
+                        CartridgeBank::ExoRole(_)
+                            | CartridgeBank::OrientTrunk
                             | CartridgeBank::Base
                     ) {
                         return Err(span_violation(
@@ -725,6 +661,54 @@ impl WireProtocol for InklingTmlV0Protocol {
                     }
                     check_all_plain_tokens(&span.token_ids, idx, "ThinkingBody")?;
                 }
+                RelayPhase::PostModePrefill => {
+                    if !opened_thinking
+                        || span.pen != PenOwner::HarnessPen
+                        || span.producer_bank.is_some()
+                        || span.token_ids.is_empty()
+                        || !matches!(
+                            span.consumer_bank,
+                            CartridgeBank::ExoPlan(_) | CartridgeBank::Base
+                        )
+                    {
+                        return Err(span_violation(
+                            idx,
+                            format!("invalid intra-CoT PostModePrefill span: {span:?}"),
+                        ));
+                    }
+                    plan_bank_locked = Some(span.consumer_bank);
+                    check_all_plain_tokens(&span.token_ids, idx, "PostModePrefill")?;
+                }
+                RelayPhase::PlanBody => {
+                    if !opened_thinking
+                        || span.pen != PenOwner::PayloadPen
+                        || span.producer_bank != Some(span.consumer_bank)
+                        || span.token_ids.is_empty()
+                        || !matches!(
+                            span.consumer_bank,
+                            CartridgeBank::ExoPlan(_) | CartridgeBank::Base
+                        )
+                    {
+                        return Err(span_violation(
+                            idx,
+                            format!("invalid PlanBody span: {span:?}"),
+                        ));
+                    }
+                    if let Some(prev_pb) = plan_bank_locked {
+                        if span.consumer_bank != prev_pb {
+                            return Err(span_violation(
+                                idx,
+                                format!(
+                                    "inconsistent PlanBody bank: expected {prev_pb:?}, got {:?}",
+                                    span.consumer_bank
+                                ),
+                            ));
+                        }
+                    } else {
+                        plan_bank_locked = Some(span.consumer_bank);
+                    }
+                    check_all_plain_tokens(&span.token_ids, idx, "PlanBody")?;
+                }
                 RelayPhase::PostThinkingPrefill => {
                     if !opened_thinking {
                         return Err(span_violation(
@@ -738,7 +722,6 @@ impl WireProtocol for InklingTmlV0Protocol {
                             span.consumer_bank,
                             CartridgeBank::OrientTrunk | CartridgeBank::Base
                         )
-                        || span.text.contains("<|unused_")
                     {
                         return Err(span_violation(
                             idx,
@@ -767,32 +750,40 @@ impl WireProtocol for InklingTmlV0Protocol {
                         ));
                     }
                     if span.pen != PenOwner::RouterPen
-                        || span.producer_bank != Some(span.consumer_bank)
+                        || !matches!(
+                            span.producer_bank,
+                            Some(CartridgeBank::OrientTrunk | CartridgeBank::Base)
+                        )
                         || !matches!(
                             span.consumer_bank,
-                            CartridgeBank::OrientTrunk | CartridgeBank::Base
+                            CartridgeBank::OrientTrunk
+                                | CartridgeBank::ExoPayload(_)
+                                | CartridgeBank::Base
                         )
-                        || span.token_ids.is_empty()
+                        || span.token_ids.len() != 1
                     {
                         return Err(span_violation(
                             idx,
                             format!("invalid ModeLabel span: {span:?}"),
                         ));
                     }
-                    if let Some(prev_ob) = orient_bank_locked {
-                        if span.consumer_bank != prev_ob {
-                            return Err(span_violation(
-                                idx,
-                                format!(
-                                    "inconsistent ModeLabel bank: expected {prev_ob:?}, got {:?}",
-                                    span.consumer_bank
-                                ),
-                            ));
-                        }
-                    } else {
-                        orient_bank_locked = Some(span.consumer_bank);
-                    }
                     mode_label_tokens.extend_from_slice(&span.token_ids);
+                }
+                RelayPhase::PostPlanPrefill => {
+                    if span.pen != PenOwner::HarnessPen
+                        || span.producer_bank.is_some()
+                        || span.token_ids.is_empty()
+                        || !matches!(
+                            span.consumer_bank,
+                            CartridgeBank::ExoPayload(_) | CartridgeBank::Base
+                        )
+                    {
+                        return Err(span_violation(
+                            idx,
+                            format!("invalid PostPlanPrefill HUD span: {span:?}"),
+                        ));
+                    }
+                    check_all_plain_tokens(&span.token_ids, idx, "PostPlanPrefill")?;
                 }
                 RelayPhase::PayloadBody => {
                     if payload_detached_to_base {
@@ -813,12 +804,7 @@ impl WireProtocol for InklingTmlV0Protocol {
                             "PayloadBody span missing producer_bank",
                         ));
                     };
-                    if !matches!(
-                        prod,
-                        CartridgeBank::ExoPayload(_)
-                            | CartridgeBank::ModePayload(_)
-                            | CartridgeBank::Base
-                    ) {
+                    if !matches!(prod, CartridgeBank::ExoPayload(_) | CartridgeBank::Base) {
                         return Err(span_violation(
                             idx,
                             format!("invalid PayloadBody producer_bank {prod:?}"),
@@ -884,21 +870,14 @@ impl WireProtocol for InklingTmlV0Protocol {
                         || span.producer_bank.is_some()
                         || span.consumer_bank != CartridgeBank::Base
                         || span.token_ids.as_slice() != [TOK_MODEL_END_SAMPLING]
-                        || span.text.contains("<|unused_")
                     {
                         return Err(span_violation(
                             idx,
-                            format!("invalid TurnComplete span (expected [200006] under Base): {span:?}"),
+                            format!(
+                                "invalid TurnComplete span (expected [200006] under Base): {span:?}"
+                            ),
                         ));
                     }
-                }
-                RelayPhase::PostModePrefill
-                | RelayPhase::PlanBody
-                | RelayPhase::PostPlanPrefill => {
-                    return Err(span_violation(
-                        idx,
-                        format!("{:?} is valid only on QwenChatMlProtocol", span.phase),
-                    ));
                 }
             }
 
@@ -909,33 +888,26 @@ impl WireProtocol for InklingTmlV0Protocol {
         if prev_phase != Some(RelayPhase::TurnComplete) {
             return Err(span_violation(
                 spans.len() - 1,
-                format!("Inkling span schedule must terminate in TurnComplete, ended in {prev_phase:?}"),
+                format!(
+                    "InklingExoIsaProtocol span schedule must terminate in TurnComplete, ended in {prev_phase:?}"
+                ),
             ));
         }
 
-        // Verify ModeLabel contains exactly one valid route opener token surrounded by plain BPE tokens.
-        let route_positions: Vec<usize> = mode_label_tokens
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &t)| is_route_open_token(t).map(|_| i))
-            .collect();
-        let [route_pos] = route_positions.as_slice() else {
+        let [opcode_tok] = mode_label_tokens.as_slice() else {
             return Err(span_violation(
                 0,
                 format!(
-                    "ModeLabel must contain exactly one tml_v0 route opener token, got positions {route_positions:?}"
+                    "ModeLabel must contain exactly 1 ExoChannel opcode token, got {mode_label_tokens:?}"
                 ),
             ));
         };
-        let route_tok = mode_label_tokens[*route_pos];
-        if route_tok == TOK_CONTENT_TEXT && *route_pos != 0 {
+        if ExoChannel::from_token_id(*opcode_tok).is_none() {
             return Err(span_violation(
                 0,
-                "ContentText ModeLabel must not carry leading tool-name tokens before 200004",
+                format!("ModeLabel token {opcode_tok} is not a valid 13-opcode ExoChannel"),
             ));
         }
-        check_all_plain_tokens(&mode_label_tokens[..*route_pos], 0, "ModeLabel.tool_name")?;
-        check_all_plain_tokens(&mode_label_tokens[*route_pos + 1..], 0, "ModeLabel.header")?;
 
         validate_framed_wire(&all_tokens)
             .map_err(|err| span_violation(spans.len() - 1, err.to_string()))?;
@@ -958,8 +930,19 @@ impl WireProtocol for InklingTmlV0Protocol {
 
     fn route_as_span_route(route: Self::Route) -> RouteTag {
         match route {
-            TmlRouteTag::ContentText => RouteTag::ToInquirer,
-            TmlRouteTag::InvokeToolJson | TmlRouteTag::InvokeToolText => RouteTag::ToDatabase,
+            ExoChannel::Respond | ExoChannel::Escalate | ExoChannel::MsgParent => {
+                RouteTag::ToInquirer
+            }
+            ExoChannel::Fork
+            | ExoChannel::Bash
+            | ExoChannel::Rewind
+            | ExoChannel::MsgSubagent
+            | ExoChannel::Read
+            | ExoChannel::Rg
+            | ExoChannel::Edit
+            | ExoChannel::Commit
+            | ExoChannel::Fold
+            | ExoChannel::Python => RouteTag::ToDatabase,
         }
     }
 }

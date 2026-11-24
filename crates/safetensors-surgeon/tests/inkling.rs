@@ -1427,20 +1427,18 @@ fn write_synthetic_inkling_tokenizer_dir(dir: &Path, include_model_vocab_unused:
 }
 
 #[test]
-fn patch_inkling_tokenizer_dir_rewrites_16_isa_tokens_with_zero_resize_and_guards() {
+fn patch_inkling_tokenizer_dir_rewrites_14_isa_tokens_with_zero_resize_and_guards() {
     let root = tempfile::tempdir().unwrap();
     let in_dir = root.path().join("tok_in");
     let out_dir = root.path().join("tok_out");
     write_synthetic_inkling_tokenizer_dir(&in_dir, true);
 
-    let isa_16 = [
+    let isa_14 = [
         (200_039, "<|content_invoke_tool_fork|>"),
         (200_040, "<|content_invoke_tool_bash|>"),
         (200_041, "<|content_invoke_tool_rewind|>"),
         (200_042, "<|message_child|>"),
-        (200_043, "<|message_peer|>"),
         (200_044, "<|message_parent|>"),
-        (200_045, "<|content_invoke_tool_broadcast_peer|>"),
         (200_046, "<|content_invoke_tool_msg_subagent|>"),
         (200_047, "<|content_invoke_tool_msg_parent|>"),
         (200_048, "<|content_invoke_tool_respond|>"),
@@ -1451,13 +1449,13 @@ fn patch_inkling_tokenizer_dir_rewrites_16_isa_tokens_with_zero_resize_and_guard
         (200_055, "<|content_invoke_tool_escalate|>"),
         (200_056, "<|content_invoke_tool_fold|>"),
     ];
-    let specs: Vec<SpecialTokenRewriteSpec> = isa_16
+    let specs: Vec<SpecialTokenRewriteSpec> = isa_14
         .iter()
         .map(|&(tid, tok)| SpecialTokenRewriteSpec::from_unused(tid, tok))
         .collect();
 
     let rewritten = patch_inkling_tokenizer_dir(&in_dir, &out_dir, &specs).unwrap();
-    assert_eq!(rewritten.len(), 16);
+    assert_eq!(rewritten.len(), 14);
     assert!(out_dir.join("processor_config.json").exists());
 
     // Idempotent in-place re-application (`out_dir == out_dir`) succeeds cleanly!
@@ -1563,8 +1561,8 @@ fn patch_inkling_tokenizer_dir_rewrites_16_isa_tokens_with_zero_resize_and_guard
         );
     }
 
-    // Also verify all 16 cloned IDs are disjoint from 200_054 and strictly < 200_058.
-    let id_set: BTreeSet<usize> = isa_16.iter().map(|&(id, _)| id).collect();
+    // Also verify all 14 cloned IDs are disjoint from 200_054 and strictly < 200_058.
+    let id_set: BTreeSet<usize> = isa_14.iter().map(|&(id, _)| id).collect();
     assert!(!id_set.contains(&INKLING_IMAGE_TOKEN_ID));
     assert!(id_set.iter().all(|&id| id < INKLING_UNPADDED_VOCAB_SIZE));
 }

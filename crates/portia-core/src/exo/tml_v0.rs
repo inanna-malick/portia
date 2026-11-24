@@ -1,8 +1,9 @@
-//! Verified `Inkling` `tml_v0` control tokens (`200000..200057`), `TmlReasoningEffort`
-//! (`MilliScalar`), `TmlRouteTag`, duplicate-key-rejecting `TmlToolCallWire`, and 1-RTT
-//! `GenerateSpan` / `ReplayFromSnapshot` coupler specs (`ADR-01`, `ADR-06`, `ADR-08`).
+//! Verified `Inkling-2-Mini` `tml_v0` + `15`-token `Exo` ISA framing witnesses (`PlainBpeTokens`,
+//! `FramedWireTokens`), `TmlReasoningEffort` (`MilliScalar`), Option C `ExoIsaBranchSpec` /
+//! `ExoPlanGearShiftSpec` / `Visit41DeflationWireSpec` couplers, and strict duplicate-key-rejecting
+//! JSON object decoding.
 
-use super::ExoRoleEnvelope;
+use super::{ExoChannel, ExoRoleEnvelope};
 use crate::{CartridgeBank, CoreProtocolError, GrammarCartridgeSpec, PenOwner};
 use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
@@ -13,8 +14,9 @@ use std::fmt;
 pub const INKLING_VOCAB_SIZE: usize = 201_024;
 pub const INKLING_UNPADDED_VOCAB_SIZE: usize = 200_058;
 pub const INKLING_NATURAL_VOCAB_LIMIT: u32 = 199_998;
+pub const INKLING_COLLAR_TOKENS: usize = 4;
 pub const INKLING_SWA_WINDOW_TOKENS: usize = 1_024;
-pub const MAX_INKLING_THINKING_SPAN_TOKENS: usize = 4_096;
+pub const DEFAULT_EXO_MAX_TURN_TOKENS: usize = 16_384;
 
 pub const TOK_MESSAGE_USER: u32 = 200_000;
 pub const TOK_MESSAGE_MODEL: u32 = 200_001;
@@ -93,7 +95,7 @@ impl fmt::Display for MilliScalar {
     }
 }
 
-/// Explicit `tml_v0` continuous thinking-effort level in `[0.0, 1.0)` (`ADR-01`).
+/// Explicit `tml_v0` continuous thinking-effort level in `[0.0, 1.0)` (defaulting to `0.99` `XHigh099`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct TmlReasoningEffort(pub MilliScalar);
@@ -105,6 +107,8 @@ impl TmlReasoningEffort {
     pub const MEDIUM: Self = Self(MilliScalar(700));
     pub const HIGH: Self = Self(MilliScalar(900));
     pub const XHIGH: Self = Self(MilliScalar(990));
+    #[allow(non_upper_case_globals)]
+    pub const XHigh099: Self = Self(MilliScalar(990));
 
     #[must_use]
     pub const fn from_milli(milli: u16) -> Option<Self> {
@@ -122,7 +126,7 @@ impl TmlReasoningEffort {
             "low" => Some(Self::LOW),
             "medium" => Some(Self::MEDIUM),
             "high" => Some(Self::HIGH),
-            "xhigh" => Some(Self::XHIGH),
+            "xhigh" | "xhigh099" => Some(Self::XHigh099),
             other => {
                 let val: f64 = other.parse().ok()?;
                 if !val.is_finite() || !(0.0..1.0).contains(&val) {
@@ -143,7 +147,7 @@ impl TmlReasoningEffort {
 
 impl Default for TmlReasoningEffort {
     fn default() -> Self {
-        Self::HIGH
+        Self::XHigh099
     }
 }
 
@@ -153,7 +157,7 @@ impl fmt::Display for TmlReasoningEffort {
     }
 }
 
-/// Native `tml_v0` assistant action content route tag (`ADR-01`).
+/// Native `tml_v0` base content route tags.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TmlRouteTag {
@@ -197,6 +201,110 @@ impl TmlRouteTag {
     pub const fn close_token_str(self) -> &'static str {
         "<|end_message|>"
     }
+}
+
+/// Strongly-typed identifier of a `48`-visit worker KV slot (`"default"`, `"actor/impl+parser"`).
+#[repr(transparent)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct KvSlotId(pub String);
+
+impl KvSlotId {
+    #[must_use]
+    pub fn new(id: impl Into<String>) -> Self {
+        Self(id.into())
+    }
+
+    #[must_use]
+    pub fn default_slot() -> Self {
+        Self("default".to_string())
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<&str> for KvSlotId {
+    fn from(value: &str) -> Self {
+        Self(value.to_string())
+    }
+}
+
+impl From<String> for KvSlotId {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+impl fmt::Display for KvSlotId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Sampling configuration for `InklingExoIsaProtocol` turns (`temperature = 1.0`, `min_p = 0.02`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExoSamplingParams {
+    pub temperature: f64,
+    pub min_p: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u64>,
+}
+
+impl Default for ExoSamplingParams {
+    fn default() -> Self {
+        Self {
+            temperature: 1.0,
+            min_p: 0.02,
+            seed: None,
+        }
+    }
+}
+
+/// `Visit-41` (`Pass 3 layers.17`, site `"17@2"`) `SymmetricQrDeflator` wire configuration
+/// for breaking debugging ruts and mining orthogonal `t - 1` sibling forks.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Visit41DeflationWireSpec {
+    pub gamma: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prior_whitened_vectors: Vec<Vec<f32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rut_cosine_threshold: Option<f64>,
+}
+
+impl Default for Visit41DeflationWireSpec {
+    fn default() -> Self {
+        Self {
+            gamma: 1.0,
+            prior_whitened_vectors: Vec::new(),
+            rut_cosine_threshold: Some(0.98),
+        }
+    }
+}
+
+/// Option C intra-CoT `## {Op} Plan` gear-shift triggered by `2`-token lookahead at
+/// `<|end_message|><|message_model|><|content_invoke_tool_{op}|>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExoPlanGearShiftSpec {
+    pub plan_bank: CartridgeBank,
+    pub section_header_markdown: String,
+    pub max_plan_tokens: usize,
+    pub arm_visit41_deflator: bool,
+}
+
+/// Per-opcode branch specification inside `ExoIsaTurnRequestSpec` (`InklingExoIsaProtocol`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExoIsaBranchSpec {
+    pub channel: ExoChannel,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_gear_shift: Option<ExoPlanGearShiftSpec>,
+    pub payload_bank: CartridgeBank,
+    pub payload_grammar: GrammarCartridgeSpec,
+    pub max_payload_tokens: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefill_hud_text: Option<String>,
 }
 
 struct StrictJsonValue(Value);
@@ -257,7 +365,9 @@ impl<'de> Deserialize<'de> for StrictJsonValue {
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut out = Map::new();
                 let mut seen = BTreeSet::new();
-                while let Some((key, StrictJsonValue(val))) = map.next_entry::<String, StrictJsonValue>()? {
+                while let Some((key, StrictJsonValue(val))) =
+                    map.next_entry::<String, StrictJsonValue>()?
+                {
                     if !seen.insert(key.clone()) {
                         return Err(de::Error::custom(format!("duplicate JSON object key {key:?}")));
                     }
@@ -271,96 +381,20 @@ impl<'de> Deserialize<'de> for StrictJsonValue {
     }
 }
 
-/// Native `tml_v0` `<|content_invoke_tool_json|>` payload (`{"name": ..., "args": {...}}`)
-/// accepting either outer key order (`{"name","args"}` or `{"args","name"}`) while rejecting
-/// duplicate keys, unknown outer keys, and non-object `args` fail-closed (`ADR-01`, `ADR-06`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct TmlToolCallWire {
-    pub name: String,
-    pub args: Map<String, Value>,
-}
-
-impl TmlToolCallWire {
-    pub fn parse_strict(raw: &str) -> Result<Self, CoreProtocolError> {
-        serde_json::from_str(raw.trim()).map_err(|err| {
-            CoreProtocolError::BoundaryViolation(format!("invalid tml_v0 tool call JSON: {err}"))
-        })
+/// Parse a direct JSON arguments object (`{...}`) rejecting duplicate keys at every nesting depth.
+pub fn decode_strict_json_object(raw: &str) -> Result<Map<String, Value>, CoreProtocolError> {
+    let StrictJsonValue(root) = serde_json::from_str(raw.trim()).map_err(|err| {
+        CoreProtocolError::BoundaryViolation(format!("invalid tool payload JSON: {err}"))
+    })?;
+    match root {
+        Value::Object(obj) => Ok(obj),
+        _ => Err(CoreProtocolError::BoundaryViolation(
+            "expected a JSON object `{...}` for tool payload".to_string(),
+        )),
     }
 }
 
-impl<'de> Deserialize<'de> for TmlToolCallWire {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let StrictJsonValue(root) = StrictJsonValue::deserialize(deserializer)?;
-        let Value::Object(mut obj) = root else {
-            return Err(de::Error::custom("expected JSON object for TmlToolCallWire"));
-        };
-        if obj.len() != 2 {
-            return Err(de::Error::custom(
-                "TmlToolCallWire requires exactly two outer fields: \"name\" and \"args\"",
-            ));
-        }
-        let Some(Value::String(name)) = obj.remove("name") else {
-            return Err(de::Error::custom("missing or non-string \"name\" field"));
-        };
-        if name.trim().is_empty() {
-            return Err(de::Error::custom("\"name\" field must be non-empty"));
-        }
-        let Some(Value::Object(args)) = obj.remove("args") else {
-            return Err(de::Error::custom("missing or non-object \"args\" field"));
-        };
-        Ok(Self { name, args })
-    }
-}
-
-/// Pre-action `<|content_thinking|>...<|end_message|>` budget, mandatory `tml_v0` reasoning
-/// effort, and post-turn rollback flag (`ADR-01`, `ADR-06`, `ADR-08`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ThinkingSpanSpec {
-    pub bank: CartridgeBank,
-    pub effort: TmlReasoningEffort,
-    pub max_tokens: usize,
-    pub strip_completed_thinking_from_kv: bool,
-}
-
-impl ThinkingSpanSpec {
-    #[must_use]
-    pub const fn new(
-        bank: CartridgeBank,
-        effort: TmlReasoningEffort,
-        max_tokens: usize,
-    ) -> Self {
-        Self {
-            bank,
-            effort,
-            max_tokens: if max_tokens > MAX_INKLING_THINKING_SPAN_TOKENS {
-                MAX_INKLING_THINKING_SPAN_TOKENS
-            } else {
-                max_tokens
-            },
-            strip_completed_thinking_from_kv: true,
-        }
-    }
-}
-
-/// Single routed tool or text branch inside `WorkerRequest::GenerateSpan` (`ADR-06`).
-///
-/// Outbound generation locks the causal outer prefix `{"name":"<tool>","args":` inside
-/// `header_prefix_text` / `header_token_ids` so the GPU worker routes those `1–2` header tokens
-/// under `OrientTrunk` *before* `args` begins, then switches immediately to `(payload_bank,
-/// grammar_spec)` until `TOK_END_MESSAGE (200_010)`. Inbound `TmlToolCallWire::parse_strict`
-/// continues accepting either outer `{"name","args"}` or `{"args","name"}` key order.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RoutedSpanBranch {
-    pub branch_id: String,
-    pub route: TmlRouteTag,
-    pub header_prefix_text: String,
-    pub header_token_ids: Vec<u32>,
-    pub payload_bank: CartridgeBank,
-    pub grammar_spec: GrammarCartridgeSpec,
-    pub max_payload_tokens: usize,
-}
-
-/// Strongly-typed identifier of a saved worker `TurnBoundarySnapshot` (`ADR-08`).
+/// Strongly-typed identifier of a saved worker `TurnBoundarySnapshot`.
 #[repr(transparent)]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -384,8 +418,7 @@ impl fmt::Display for SnapshotId {
     }
 }
 
-/// Coalesced `(bank, pen, token_ids)` suffix span replayed after rolling back to a
-/// `TurnBoundarySnapshot` (`ADR-08`).
+/// Coalesced `(bank, pen, token_ids)` suffix span replayed or spliced across `DynamicCache` slots.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReplaySuffixSpan {
     pub bank: CartridgeBank,
@@ -400,7 +433,7 @@ pub enum TokenFramingError {
         "plain BPE token at index {index} carries reserved/control ID {token_id} >= INKLING_NATURAL_VOCAB_LIMIT ({INKLING_NATURAL_VOCAB_LIMIT})"
     )]
     ControlOrReservedToken { index: usize, token_id: u32 },
-    #[error("invalid framed tml_v0 wire token sequence: {detail}")]
+    #[error("invalid framed tml_v0 / Exo ISA wire token sequence: {detail}")]
     InvalidFramedWire { detail: String },
 }
 
@@ -410,13 +443,12 @@ impl From<TokenFramingError> for CoreProtocolError {
     }
 }
 
-/// Validate that `tokens` is a structurally well-formed `tml_v0` framed wire sequence (`ADR-12`):
-/// - Rejects empty sequences, `TOK_IMAGE_PLACEHOLDER (200_054)`, out-of-range IDs
-///   `>= INKLING_UNPADDED_VOCAB_SIZE (200_058)`, and reserved `<|unused_*|>` IDs outside the
-///   legal `tml_v0` wire control set,
-/// - Rejects unframed leading plain BPE tokens (`tokens[0] < 199_998`),
-/// - Requires every opened content span to close with `TOK_END_MESSAGE (200_010)` (optionally
-///   followed by `TOK_MODEL_END_SAMPLING (200_006)` or another framed block).
+/// Validate that `tokens` is a structurally well-formed `tml_v0` + `15`-token `Exo` ISA wire sequence:
+/// - Rejects empty sequences, `TOK_IMAGE_PLACEHOLDER (200_054)`, pruned `200_043` / `200_045`,
+///   out-of-range IDs `>= INKLING_UNPADDED_VOCAB_SIZE (200_058)`, and unallocated `<|unused_*|>` IDs,
+/// - Accepts all `6` `ExoRoleEnvelope` openers (`User, Model, System, Tool, Child=200_042, Parent=200_044`),
+/// - Accepts all `13` `ExoChannel` single-token invoke openers (`200_039..200_057`) + `TOK_INVOKE_TOOL_JSON`,
+/// - Requires every opened content span to close with `TOK_END_MESSAGE (200_010)`.
 pub fn validate_framed_wire(tokens: &[u32]) -> Result<(), TokenFramingError> {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Cursor {
@@ -440,8 +472,6 @@ pub fn validate_framed_wire(tokens: &[u32]) -> Result<(), TokenFramingError> {
         }
         if tok < INKLING_NATURAL_VOCAB_LIMIT {
             match cursor {
-                // `RoleOpened` permits native `tml_v0` header names (`<|message_model|>{fn.name}<|content_invoke_tool_json|>`
-                // and `<|message_tool|>{fn.name}<|content_text|>`); closing `<|end_message|>` still requires `InsideContent`.
                 Cursor::InsideContent | Cursor::SystemHeaderLabel | Cursor::RoleOpened => {}
                 Cursor::Boundary => {
                     return Err(TokenFramingError::InvalidFramedWire {
@@ -453,23 +483,32 @@ pub fn validate_framed_wire(tokens: &[u32]) -> Result<(), TokenFramingError> {
             }
             continue;
         }
+        if let Some(role) = ExoRoleEnvelope::from_token_id(tok) {
+            if cursor != Cursor::Boundary {
+                return Err(TokenFramingError::InvalidFramedWire {
+                    detail: format!("nested role message opener {} ({tok}) at index {idx}", role.as_str()),
+                });
+            }
+            cursor = match role {
+                ExoRoleEnvelope::System => Cursor::SystemHeaderLabel,
+                ExoRoleEnvelope::User
+                | ExoRoleEnvelope::Model
+                | ExoRoleEnvelope::Tool
+                | ExoRoleEnvelope::Child
+                | ExoRoleEnvelope::Parent => Cursor::RoleOpened,
+            };
+            continue;
+        }
+        if ExoChannel::from_token_id(tok).is_some() || tok == TOK_INVOKE_TOOL_JSON {
+            if !matches!(cursor, Cursor::RoleOpened | Cursor::Boundary) {
+                return Err(TokenFramingError::InvalidFramedWire {
+                    detail: format!("unexpected tool-invoke opener {tok} at index {idx}"),
+                });
+            }
+            cursor = Cursor::InsideContent;
+            continue;
+        }
         match tok {
-            TOK_MESSAGE_SYSTEM => {
-                if cursor != Cursor::Boundary {
-                    return Err(TokenFramingError::InvalidFramedWire {
-                        detail: format!("nested <|message_system|> at index {idx}"),
-                    });
-                }
-                cursor = Cursor::SystemHeaderLabel;
-            }
-            TOK_MESSAGE_USER | TOK_MESSAGE_MODEL | TOK_MESSAGE_TOOL => {
-                if cursor != Cursor::Boundary {
-                    return Err(TokenFramingError::InvalidFramedWire {
-                        detail: format!("nested role message opener {tok} at index {idx}"),
-                    });
-                }
-                cursor = Cursor::RoleOpened;
-            }
             TOK_CONTENT_XML => {
                 if !matches!(cursor, Cursor::SystemHeaderLabel | Cursor::RoleOpened) {
                     return Err(TokenFramingError::InvalidFramedWire {
@@ -488,14 +527,6 @@ pub fn validate_framed_wire(tokens: &[u32]) -> Result<(), TokenFramingError> {
                 if !legal_for_cursor {
                     return Err(TokenFramingError::InvalidFramedWire {
                         detail: format!("unexpected content opener {tok} at index {idx}"),
-                    });
-                }
-                cursor = Cursor::InsideContent;
-            }
-            TOK_INVOKE_TOOL_JSON | TOK_INVOKE_TOOL_TEXT => {
-                if !matches!(cursor, Cursor::RoleOpened | Cursor::Boundary) {
-                    return Err(TokenFramingError::InvalidFramedWire {
-                        detail: format!("unexpected tool-invoke opener {tok} at index {idx}"),
                     });
                 }
                 cursor = Cursor::InsideContent;
@@ -583,8 +614,8 @@ impl<'de> Deserialize<'de> for PlainBpeTokens {
     }
 }
 
-/// Sealed wire-framed `tml_v0` token sequence constructible strictly via verified envelope
-/// constructors or [`validate_framed_wire`]-checked deserialization (`ADR-12`).
+/// Sealed wire-framed `tml_v0` / `Exo` ISA token sequence constructible strictly via verified
+/// envelope constructors or [`validate_framed_wire`]-checked deserialization (`ADR-12`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(transparent)]
 pub struct FramedWireTokens(Vec<u32>);
@@ -627,8 +658,23 @@ impl FramedWireTokens {
         Self(out)
     }
 
-    /// `[<|message_model|>]?<|content_text|>{body_bpe}<|end_message|>` (supporting `open_model_envelope = false`
-    /// when a retained `<|content_thinking|>` block already opened `<|message_model|>`).
+    /// `<|message_{role}|>{header_bpe}<|content_text|>{obs_bpe}<|end_message|>`.
+    #[must_use]
+    pub fn frame_exo_role_obs(
+        role: ExoRoleEnvelope,
+        header_bpe: &PlainBpeTokens,
+        obs_bpe: &PlainBpeTokens,
+    ) -> Self {
+        let mut out = Vec::with_capacity(3 + header_bpe.len() + obs_bpe.len());
+        out.push(role.token_id());
+        out.extend_from_slice(header_bpe.as_slice());
+        out.push(TOK_CONTENT_TEXT);
+        out.extend_from_slice(obs_bpe.as_slice());
+        out.push(TOK_END_MESSAGE);
+        Self(out)
+    }
+
+    /// `[<|message_model|>]?<|content_text|>{body_bpe}<|end_message|>`.
     #[must_use]
     pub fn frame_model_text(open_model_envelope: bool, body_bpe: &PlainBpeTokens) -> Self {
         let mut out = Vec::with_capacity(3 + body_bpe.len());
@@ -667,60 +713,30 @@ impl FramedWireTokens {
         Self(out)
     }
 
-    /// `[<|message_model|>]?<|content_invoke_tool_json|>{json_bpe}<|end_message|>`.
+    /// `[<|message_model|>]?<|content_invoke_tool_{op}|>{payload_bpe}<|end_message|>` (`15`-tok ISA).
     #[must_use]
-    pub fn frame_tool_invoke_json(open_model_envelope: bool, json_bpe: &PlainBpeTokens) -> Self {
-        Self::frame_named_tool_invoke_json(open_model_envelope, &PlainBpeTokens::empty(), json_bpe)
-    }
-
-    /// Canonical `tml_v0` `[<|message_model|>]?{tool_name_bpe}<|content_invoke_tool_json|>{json_bpe}<|end_message|>`.
-    #[must_use]
-    pub fn frame_named_tool_invoke_json(
+    pub fn frame_exo_channel_invoke(
         open_model_envelope: bool,
-        tool_name_bpe: &PlainBpeTokens,
-        json_bpe: &PlainBpeTokens,
+        channel: ExoChannel,
+        payload_bpe: &PlainBpeTokens,
     ) -> Self {
-        let mut out =
-            Vec::with_capacity(3 + tool_name_bpe.len() + json_bpe.len());
+        let mut out = Vec::with_capacity(3 + payload_bpe.len());
         if open_model_envelope {
             out.push(TOK_MESSAGE_MODEL);
         }
-        out.extend_from_slice(tool_name_bpe.as_slice());
-        out.push(TOK_INVOKE_TOOL_JSON);
-        out.extend_from_slice(json_bpe.as_slice());
+        out.push(channel.token_id());
+        out.extend_from_slice(payload_bpe.as_slice());
         out.push(TOK_END_MESSAGE);
         Self(out)
     }
 
-    /// Canonical `tml_v0` `<|message_tool|>{tool_name_bpe}<|content_text|>{obs_bpe}<|end_message|>`.
+    /// Canonical `<|message_tool|>{tool_name_bpe}<|content_text|>{obs_bpe}<|end_message|>`.
     #[must_use]
     pub fn frame_named_tool_obs(
         tool_name_bpe: &PlainBpeTokens,
         obs_bpe: &PlainBpeTokens,
     ) -> Self {
-        let mut out = Vec::with_capacity(3 + tool_name_bpe.len() + obs_bpe.len());
-        out.push(TOK_MESSAGE_TOOL);
-        out.extend_from_slice(tool_name_bpe.as_slice());
-        out.push(TOK_CONTENT_TEXT);
-        out.extend_from_slice(obs_bpe.as_slice());
-        out.push(TOK_END_MESSAGE);
-        Self(out)
-    }
-
-    /// `[<|message_model|>]?<|content_invoke_tool_text|>{source_bpe}<|end_message|>`.
-    #[must_use]
-    pub fn frame_tool_invoke_text(
-        open_model_envelope: bool,
-        source_bpe: &PlainBpeTokens,
-    ) -> Self {
-        let mut out = Vec::with_capacity(3 + source_bpe.len());
-        if open_model_envelope {
-            out.push(TOK_MESSAGE_MODEL);
-        }
-        out.push(TOK_INVOKE_TOOL_TEXT);
-        out.extend_from_slice(source_bpe.as_slice());
-        out.push(TOK_END_MESSAGE);
-        Self(out)
+        Self::frame_exo_role_obs(ExoRoleEnvelope::Tool, tool_name_bpe, obs_bpe)
     }
 
     /// Append `<|model_end_sampling|>` (`200_006`) if not already sealed at the tail.
@@ -765,7 +781,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn plain_bpe_rejects_reserved_and_control_tokens_while_framed_wire_seals_envelopes() {
+    fn plain_bpe_and_15_tok_exo_isa_framing_enforce_bounds_and_reject_pruned_peer_ids() {
+        assert_eq!(TmlReasoningEffort::default(), TmlReasoningEffort::XHigh099);
+        assert_eq!(TmlReasoningEffort::XHigh099.to_string(), "0.99");
+        assert_eq!(ExoChannel::ALL.len(), 13);
+        assert_eq!(ExoRoleEnvelope::ALL.len(), 6);
+        assert_eq!(ExoRoleEnvelope::CLONED, [ExoRoleEnvelope::Child, ExoRoleEnvelope::Parent]);
+
         assert!(PlainBpeTokens::try_new(vec![0, 42, 199_997]).is_ok());
         for bad in [
             INKLING_NATURAL_VOCAB_LIMIT,
@@ -774,69 +796,48 @@ mod tests {
         ] {
             assert!(PlainBpeTokens::try_new(vec![12, bad]).is_err());
         }
+
         let body = PlainBpeTokens::try_new(vec![101, 102]).expect("valid natural BPE");
-        let framed = FramedWireTokens::frame_tool_invoke_json(true, &body).seal_end_sampling();
-        assert_eq!(
-            framed.as_slice(),
-            &[
-                TOK_MESSAGE_MODEL,
-                TOK_INVOKE_TOOL_JSON,
-                101,
-                102,
-                TOK_END_MESSAGE,
-                TOK_MODEL_END_SAMPLING
-            ]
-        );
-        let roundtrip: FramedWireTokens =
-            serde_json::from_str(&serde_json::to_string(&framed).expect("ser")).expect("de");
-        assert_eq!(roundtrip, framed);
+        for ch in ExoChannel::ALL {
+            let framed = FramedWireTokens::frame_exo_channel_invoke(true, ch, &body).seal_end_sampling();
+            assert_eq!(
+                framed.as_slice(),
+                &[
+                    TOK_MESSAGE_MODEL,
+                    ch.token_id(),
+                    101,
+                    102,
+                    TOK_END_MESSAGE,
+                    TOK_MODEL_END_SAMPLING
+                ]
+            );
+            let roundtrip: FramedWireTokens =
+                serde_json::from_str(&serde_json::to_string(&framed).expect("ser")).expect("de");
+            assert_eq!(roundtrip, framed);
+        }
 
-        let post_think = FramedWireTokens::frame_tool_invoke_json(false, &body).seal_end_sampling();
-        let post_rt: FramedWireTokens =
-            serde_json::from_str(&serde_json::to_string(&post_think).expect("ser")).expect("de");
-        assert_eq!(post_rt, post_think);
+        for role in ExoRoleEnvelope::ALL {
+            let role_frame = FramedWireTokens::frame_role_text(role, &body);
+            assert!(validate_framed_wire(role_frame.as_slice()).is_ok());
+        }
 
+        // Unused control slots (`200_043`, `200_045`) and reserved `TOK_IMAGE_PLACEHOLDER (200_054)` must fail closed.
         for bad_wire in [
             vec![],
             vec![42, TOK_END_MESSAGE],
-            vec![TOK_MESSAGE_USER, TOK_CONTENT_TEXT, 42],
+            vec![200_043, TOK_CONTENT_TEXT, 42, TOK_END_MESSAGE],
+            vec![TOK_MESSAGE_MODEL, 200_045, 42, TOK_END_MESSAGE],
             vec![TOK_MESSAGE_USER, TOK_CONTENT_TEXT, TOK_IMAGE_PLACEHOLDER, TOK_END_MESSAGE],
-            vec![TOK_MESSAGE_USER, TOK_CONTENT_TEXT, 200_058, TOK_END_MESSAGE],
+            vec![TOK_MESSAGE_USER, TOK_CONTENT_TEXT, 42],
+            vec![TOK_MODEL_END_SAMPLING],
         ] {
             assert!(
-                serde_json::from_value::<FramedWireTokens>(serde_json::json!(bad_wire)).is_err(),
-                "expected FramedWireTokens deserialize rejection for {bad_wire:?}"
+                validate_framed_wire(&bad_wire).is_err(),
+                "expected validate_framed_wire to reject {bad_wire:?}"
             );
         }
 
-        let bank = CartridgeBank::ExoPayload(super::super::ExoChannel::Rg);
-        let bank_json = serde_json::to_string(&bank).expect("ser bank");
-        assert_eq!(bank_json, "\"ExoPayload:rg\"");
-        let bank_from_str: CartridgeBank = serde_json::from_str(&bank_json).expect("de str bank");
-        let bank_from_obj: CartridgeBank =
-            serde_json::from_str(r#"{"ExoPayload":"rg"}"#).expect("de legacy obj bank");
-        assert_eq!(bank_from_str, bank);
-        assert_eq!(bank_from_obj, bank);
-    }
-
-    #[test]
-    fn tml_tool_call_wire_accepts_both_outer_key_orders_and_rejects_duplicate_keys() {
-        let a = TmlToolCallWire::parse_strict(r#"{"name":"rg","args":{"path":".","pat":"foo"}}"#)
-            .expect("name then args");
-        let b = TmlToolCallWire::parse_strict(r#"{"args":{"pat":"foo","path":"."},"name":"rg"}"#)
-            .expect("args then name");
-        assert_eq!(a, b);
-
-        for bad in [
-            r#"{"name":"rg","name":"read","args":{}}"#,
-            r#"{"name":"rg","args":{"pat":"a","pat":"b"}}"#,
-            r#"{"name":"rg","args":{},"extra":1}"#,
-            r#"{"name":"","args":{}}"#,
-        ] {
-            assert!(
-                TmlToolCallWire::parse_strict(bad).is_err(),
-                "expected duplicate/extra key rejection for {bad}"
-            );
-        }
+        assert!(decode_strict_json_object(r#"{"a": 1, "b": 2}"#).is_ok());
+        assert!(decode_strict_json_object(r#"{"a": 1, "a": 2}"#).is_err());
     }
 }

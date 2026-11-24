@@ -1,11 +1,12 @@
 //! Generic `WireProtocol` abstraction unifying token-stepped `QwenChatMlProtocol` (`[MODE:`
-//! straddled-BPE relay) and 1-RTT span-level `InklingTmlV0Protocol` (`tml_v0` control tokens, `ADR-01`).
+//! straddled-BPE relay) and 1-RTT Option C `InklingExoIsaProtocol` (`15`-token Special-Token ISA).
 
-pub mod inkling_tml_v0;
+pub mod inkling_exo_isa;
 pub mod qwen_chatml;
 
-pub use inkling_tml_v0::{
-    InklingSpanTurnOutput, InklingTmlV0Protocol, InklingTurnAction, InklingTurnSpec,
+pub use inkling_exo_isa::{
+    ExoIsaTurnAction, ExoIsaTurnOutput, ExoIsaTurnRequestSpec, InklingExoIsaProtocol,
+    InklingExoRelayState,
 };
 pub use qwen_chatml::{QwenChatMlProtocol, QwenTurnGrammarSpec};
 

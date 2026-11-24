@@ -99,6 +99,7 @@ impl<P: GuestExecPort> JjSandbox<P> {
             | GuestOpReply::ReadDone { .. }
             | GuestOpReply::RgDone { .. }
             | GuestOpReply::EditDone { .. }
+            | GuestOpReply::PythonDone(_)
             | GuestOpReply::DirModesCaptured { .. }
             | GuestOpReply::DirModesRestored
             | GuestOpReply::Cancelled { .. }
@@ -358,6 +359,7 @@ fi
             | GuestOpReply::ReadDone { .. }
             | GuestOpReply::RgDone { .. }
             | GuestOpReply::EditDone { .. }
+            | GuestOpReply::PythonDone(_)
             | GuestOpReply::DirModesCaptured { .. }
             | GuestOpReply::DirModesRestored
             | GuestOpReply::Cancelled { .. }

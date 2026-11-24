@@ -1,5 +1,5 @@
 //! Slot mounting policies (`MountPolicy`), dynamic cartridge banks (`CartridgeBank`),
-//! actor role stances (`RoleStance`), prefill segment tags (`PrefillSegmentKind`), and
+//! actor role stances (`ExoRoleStance`), prefill segment tags (`PrefillSegmentKind`), and
 //! wire bank key serialization (`WireBankKey`).
 
 use crate::exo::ExoChannel;
@@ -10,8 +10,8 @@ use std::fmt;
 
 /// Single-Pen ownership at any byte/token step.
 /// Enforces `|ActivePen(t)| == 1`: deterministic `H = 0` framing belongs strictly to `HarnessPen`,
-/// mode selection at `[MODE:` / `tml_v0` route headers belongs to `RouterPen`, and semantic
-/// plan/payload generation belongs to `PayloadPen`.
+/// mode/channel selection at `[MODE:` / `<|content_invoke_tool_{op}|>` belongs to `RouterPen`, and
+/// semantic thinking/plan/payload generation belongs to `PayloadPen`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PenOwner {
     HarnessPen,
@@ -19,24 +19,26 @@ pub enum PenOwner {
     PayloadPen,
 }
 
-/// Branch-level cognitive posture mounted on `<|content_thinking|>` spans (`"Role:Coordinator"`,
-/// `"Role:Implementer"`, `"Role:SpecTester"`, `"Role:Reviewer"`).
+/// Branch-level cognitive posture mounted on `<|content_thinking|>` spans (`"ExoRole:coordinator"`,
+/// `"ExoRole:spec_tester"`, `"ExoRole:implementer"`, `"ExoRole:reviewer"`).
 #[repr(u8)]
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
-pub enum RoleStance {
+pub enum ExoRoleStance {
     Coordinator = 0,
+    SpecTester = 1,
     #[default]
-    Implementer = 1,
-    SpecTester = 2,
+    Implementer = 2,
     Reviewer = 3,
 }
 
-impl RoleStance {
+impl ExoRoleStance {
     pub const ALL: [Self; 4] = [
         Self::Coordinator,
-        Self::Implementer,
         Self::SpecTester,
+        Self::Implementer,
         Self::Reviewer,
     ];
 
@@ -49,8 +51,8 @@ impl RoleStance {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Coordinator => "coordinator",
-            Self::Implementer => "implementer",
             Self::SpecTester => "spec_tester",
+            Self::Implementer => "implementer",
             Self::Reviewer => "reviewer",
         }
     }
@@ -58,10 +60,10 @@ impl RoleStance {
     #[must_use]
     pub const fn wire_key(self) -> &'static str {
         match self {
-            Self::Coordinator => "Role:Coordinator",
-            Self::Implementer => "Role:Implementer",
-            Self::SpecTester => "Role:SpecTester",
-            Self::Reviewer => "Role:Reviewer",
+            Self::Coordinator => "ExoRole:coordinator",
+            Self::SpecTester => "ExoRole:spec_tester",
+            Self::Implementer => "ExoRole:implementer",
+            Self::Reviewer => "ExoRole:reviewer",
         }
     }
 
@@ -69,21 +71,24 @@ impl RoleStance {
     pub fn parse_flexible(raw: &str) -> Option<Self> {
         let trimmed = raw.trim();
         let body = trimmed
-            .strip_prefix("Role:")
+            .strip_prefix("ExoRole:")
+            .or_else(|| trimmed.strip_prefix("exorole:"))
+            .or_else(|| trimmed.strip_prefix("exo_role:"))
+            .or_else(|| trimmed.strip_prefix("Role:"))
             .or_else(|| trimmed.strip_prefix("role:"))
             .unwrap_or(trimmed)
             .trim();
         match body.to_ascii_lowercase().as_str() {
             "coordinator" => Some(Self::Coordinator),
-            "implementer" => Some(Self::Implementer),
             "spectester" | "spec_tester" => Some(Self::SpecTester),
+            "implementer" => Some(Self::Implementer),
             "reviewer" => Some(Self::Reviewer),
             _ => None,
         }
     }
 }
 
-impl fmt::Display for RoleStance {
+impl fmt::Display for ExoRoleStance {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.wire_key())
     }
@@ -125,7 +130,7 @@ impl PrefillSegmentKind {
 /// Active dynamic cartridge bank mounted during a given span.
 ///
 /// Serializes on JSON wires as its canonical colon key (`"Base"`, `"OrientTrunk"`,
-/// `"ModePlan:Read"`, `"ModePayload:Read"`, `"Role:Implementer"`, `"ExoPlan:rg"`,
+/// `"ModePlan:Read"`, `"ModePayload:Read"`, `"ExoRole:implementer"`, `"ExoPlan:rg"`,
 /// `"ExoPayload:rg"`, `"Prefill:Schema"`), while accepting both canonical colon strings and
 /// legacy externally-tagged enum objects on deserialization.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -136,9 +141,10 @@ pub enum CartridgeBank {
     /// `</think>` for [`CartridgeBank::ModePayload`].
     ModePlan(Mode),
     ModePayload(Mode),
-    /// Branch-level `Exo` actor role stance (`"Role:Coordinator"`, `"Role:Implementer"`, `"Role:SpecTester"`, `"Role:Reviewer"`).
-    RoleStance(RoleStance),
-    /// Per-opcode `Exo` plan anchor cartridge (`"ExoPlan:<op>"`).
+    /// Branch-level `Exo` actor role stance (`"ExoRole:coordinator"`, `"ExoRole:spec_tester"`,
+    /// `"ExoRole:implementer"`, `"ExoRole:reviewer"`).
+    ExoRole(ExoRoleStance),
+    /// Per-opcode `Exo` intra-CoT plan gear-shift cartridge (`"ExoPlan:<op>"`).
     ExoPlan(ExoChannel),
     /// Per-opcode `Exo` payload cartridge (`"ExoPayload:<op>"`, e.g. `"ExoPayload:fold"`).
     ExoPayload(ExoChannel),
@@ -152,7 +158,9 @@ enum LegacyTaggedCartridgeBank {
     OrientTrunk,
     ModePlan(Mode),
     ModePayload(Mode),
-    RoleStance(RoleStance),
+    ExoRole(ExoRoleStance),
+    #[serde(alias = "RoleStance")]
+    LegacyRoleStance(ExoRoleStance),
     ExoPlan(ExoChannel),
     ExoPayload(ExoChannel),
     PrefillSegment(PrefillSegmentKind),
@@ -184,7 +192,8 @@ impl<'de> Deserialize<'de> for CartridgeBank {
                 LegacyTaggedCartridgeBank::OrientTrunk => Self::OrientTrunk,
                 LegacyTaggedCartridgeBank::ModePlan(m) => Self::ModePlan(m),
                 LegacyTaggedCartridgeBank::ModePayload(m) => Self::ModePayload(m),
-                LegacyTaggedCartridgeBank::RoleStance(r) => Self::RoleStance(r),
+                LegacyTaggedCartridgeBank::ExoRole(r)
+                | LegacyTaggedCartridgeBank::LegacyRoleStance(r) => Self::ExoRole(r),
                 LegacyTaggedCartridgeBank::ExoPlan(c) => Self::ExoPlan(c),
                 LegacyTaggedCartridgeBank::ExoPayload(c) => Self::ExoPayload(c),
                 LegacyTaggedCartridgeBank::PrefillSegment(s) => Self::PrefillSegment(s),
@@ -195,7 +204,7 @@ impl<'de> Deserialize<'de> for CartridgeBank {
 
 impl CartridgeBank {
     /// Canonical runtime wire key (`"Base"`, `"OrientTrunk"`, `"ModePlan:<Mode>"`,
-    /// `"ModePayload:<Mode>"`, `"Role:<Stance>"`, `"ExoPlan:<op>"`, `"ExoPayload:<op>"`, `"Prefill:<Seg>"`).
+    /// `"ModePayload:<Mode>"`, `"ExoRole:<stance>"`, `"ExoPlan:<op>"`, `"ExoPayload:<op>"`, `"Prefill:<Seg>"`).
     #[must_use]
     pub const fn wire_key(self) -> &'static str {
         match self {
@@ -213,11 +222,10 @@ impl CartridgeBank {
             Self::ModePayload(Mode::Write) => "ModePayload:Write",
             Self::ModePayload(Mode::Result) => "ModePayload:Result",
             Self::ModePayload(Mode::Abstain) => "ModePayload:Abstain",
-            Self::RoleStance(role) => role.wire_key(),
+            Self::ExoRole(role) => role.wire_key(),
             Self::ExoPlan(ExoChannel::Fork) => "ExoPlan:fork",
             Self::ExoPlan(ExoChannel::Bash) => "ExoPlan:bash",
             Self::ExoPlan(ExoChannel::Rewind) => "ExoPlan:rewind",
-            Self::ExoPlan(ExoChannel::BroadcastPeer) => "ExoPlan:broadcast_peer",
             Self::ExoPlan(ExoChannel::MsgSubagent) => "ExoPlan:msg_subagent",
             Self::ExoPlan(ExoChannel::MsgParent) => "ExoPlan:msg_parent",
             Self::ExoPlan(ExoChannel::Respond) => "ExoPlan:respond",
@@ -231,7 +239,6 @@ impl CartridgeBank {
             Self::ExoPayload(ExoChannel::Fork) => "ExoPayload:fork",
             Self::ExoPayload(ExoChannel::Bash) => "ExoPayload:bash",
             Self::ExoPayload(ExoChannel::Rewind) => "ExoPayload:rewind",
-            Self::ExoPayload(ExoChannel::BroadcastPeer) => "ExoPayload:broadcast_peer",
             Self::ExoPayload(ExoChannel::MsgSubagent) => "ExoPayload:msg_subagent",
             Self::ExoPayload(ExoChannel::MsgParent) => "ExoPayload:msg_parent",
             Self::ExoPayload(ExoChannel::Respond) => "ExoPayload:respond",
@@ -254,14 +261,14 @@ impl CartridgeBank {
             Self::OrientTrunk => PenOwner::RouterPen,
             Self::ModePlan(_)
             | Self::ModePayload(_)
-            | Self::RoleStance(_)
+            | Self::ExoRole(_)
             | Self::ExoPlan(_)
             | Self::ExoPayload(_) => PenOwner::PayloadPen,
         }
     }
 
     /// Resolve `self` under the Relay/Worker runtime bank rule: optional phase-specialized banks
-    /// (`ModePlan(_)`, `RoleStance(_)`, `ExoPlan(_)`, `ExoPayload(_)`, `PrefillSegment(_)`) resolve
+    /// (`ModePlan(_)`, `ExoRole(_)`, `ExoPlan(_)`, `ExoPayload(_)`, `PrefillSegment(_)`) resolve
     /// to themselves when present in `mounted_banks` and fall back to [`Self::Base`] when absent.
     #[must_use]
     pub fn resolve_runtime_bank(self, mounted_banks: &BTreeSet<Self>) -> Self {
@@ -270,7 +277,7 @@ impl CartridgeBank {
         }
         match self {
             Self::ModePlan(_)
-            | Self::RoleStance(_)
+            | Self::ExoRole(_)
             | Self::ExoPlan(_)
             | Self::ExoPayload(_)
             | Self::PrefillSegment(_) => Self::Base,
@@ -295,9 +302,10 @@ impl CartridgeBank {
             (Self::Base, Self::Base) | (Self::OrientTrunk, Self::OrientTrunk) => true,
             (Self::ModePlan(a), Self::ModePlan(b))
             | (Self::ModePayload(a), Self::ModePayload(b)) => mode_eq(a, b),
-            (Self::RoleStance(a), Self::RoleStance(b)) => a.const_eq(b),
-            (Self::ExoPlan(a), Self::ExoPlan(b))
-            | (Self::ExoPayload(a), Self::ExoPayload(b)) => a.const_eq(b),
+            (Self::ExoRole(a), Self::ExoRole(b)) => a.const_eq(b),
+            (Self::ExoPlan(a), Self::ExoPlan(b)) | (Self::ExoPayload(a), Self::ExoPayload(b)) => {
+                a.const_eq(b)
+            }
             (Self::PrefillSegment(a), Self::PrefillSegment(b)) => matches!(
                 (a, b),
                 (PrefillSegmentKind::Schema, PrefillSegmentKind::Schema)
@@ -308,7 +316,7 @@ impl CartridgeBank {
             | (Self::OrientTrunk, _)
             | (Self::ModePlan(_), _)
             | (Self::ModePayload(_), _)
-            | (Self::RoleStance(_), _)
+            | (Self::ExoRole(_), _)
             | (Self::ExoPlan(_), _)
             | (Self::ExoPayload(_), _)
             | (Self::PrefillSegment(_), _) => false,
@@ -316,7 +324,7 @@ impl CartridgeBank {
     }
 
     /// Parse a wire bank key (`"Base"`, `"OrientTrunk"`, `"ModePlan:Read"`, `"ModePayload:Read"`,
-    /// `"Role:Implementer"`, `"ExoPayload:rg"`, `"Prefill:Schema"`) into [`CartridgeBank`].
+    /// `"ExoRole:implementer"`, `"ExoPayload:rg"`, `"Prefill:Schema"`) into [`CartridgeBank`].
     #[must_use]
     pub fn from_wire_key(raw: &str) -> Option<Self> {
         match MountPolicy::from_wire_key(raw)? {
@@ -331,7 +339,9 @@ enum RawMountPolicy {
     PermanentStatic,
     DynamicBank(CartridgeBank),
     ModePlan(Mode),
-    RoleStance(RoleStance),
+    ExoRole(ExoRoleStance),
+    #[serde(alias = "RoleStance")]
+    LegacyRoleStance(ExoRoleStance),
     PrefillSegment(PrefillSegmentKind),
 }
 
@@ -352,7 +362,9 @@ impl<'de> Deserialize<'de> for MountPolicy {
             RawMountPolicy::PermanentStatic => Self::PermanentStatic,
             RawMountPolicy::DynamicBank(bank) => Self::DynamicBank(bank),
             RawMountPolicy::ModePlan(mode) => Self::DynamicBank(CartridgeBank::ModePlan(mode)),
-            RawMountPolicy::RoleStance(role) => Self::DynamicBank(CartridgeBank::RoleStance(role)),
+            RawMountPolicy::ExoRole(role) | RawMountPolicy::LegacyRoleStance(role) => {
+                Self::DynamicBank(CartridgeBank::ExoRole(role))
+            }
             RawMountPolicy::PrefillSegment(seg) => {
                 Self::DynamicBank(CartridgeBank::PrefillSegment(seg))
             }
@@ -367,8 +379,8 @@ impl MountPolicy {
     }
 
     #[must_use]
-    pub const fn role_stance(role: RoleStance) -> Self {
-        Self::DynamicBank(CartridgeBank::RoleStance(role))
+    pub const fn exo_role(role: ExoRoleStance) -> Self {
+        Self::DynamicBank(CartridgeBank::ExoRole(role))
     }
 
     #[must_use]
@@ -377,7 +389,7 @@ impl MountPolicy {
     }
 
     /// Canonical runtime wire key (`"UnifiedStatic"`, `"Base"`, `"OrientTrunk"`, `"ModePlan:<Mode>"`,
-    /// `"ModePayload:<Mode>"`, `"Role:<Stance>"`, `"Prefill:<Segment>"`).
+    /// `"ModePayload:<Mode>"`, `"ExoRole:<stance>"`, `"Prefill:<Segment>"`).
     #[must_use]
     pub const fn wire_key(self) -> &'static str {
         match self {
@@ -426,10 +438,13 @@ impl MountPolicy {
                     PenOwner::PayloadPen,
                 ));
             }
-            if prefix.eq_ignore_ascii_case("Role") {
-                let role = RoleStance::parse_flexible(rest)?;
+            if prefix.eq_ignore_ascii_case("ExoRole")
+                || prefix.eq_ignore_ascii_case("exo_role")
+                || prefix.eq_ignore_ascii_case("Role")
+            {
+                let role = ExoRoleStance::parse_flexible(rest)?;
                 return Some((
-                    Self::DynamicBank(CartridgeBank::RoleStance(role)),
+                    Self::DynamicBank(CartridgeBank::ExoRole(role)),
                     PenOwner::PayloadPen,
                 ));
             }

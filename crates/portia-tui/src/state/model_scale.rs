@@ -29,7 +29,7 @@ pub fn format_cartridge_bank_badge_for_scale(
             "{} [ASID Epistemic Stamp · HarnessPen H=0]",
             seg.wire_key()
         ),
-        CartridgeBank::RoleStance(role) => {
+        CartridgeBank::ExoRole(role) => {
             format!("{} [Inkling2Loop Actor Role Stance]", role.wire_key())
         }
         CartridgeBank::ExoPlan(ch) => format!("ExoPlan({}) [Inkling2Loop Plan Bank]", ch.as_str()),

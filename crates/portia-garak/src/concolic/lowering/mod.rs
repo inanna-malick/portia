@@ -288,6 +288,8 @@ pub fn lower_and_compile_garak_v2(
         widened_slots,
         banks: BTreeMap::new(),
         permanent_static,
+        vocab_patches: Vec::new(),
+        softcapped_swiglu: None,
         mode_grammars: BTreeMap::new(),
         bisimulation_receipt: bisim,
     };

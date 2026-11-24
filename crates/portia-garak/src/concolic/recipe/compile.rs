@@ -276,6 +276,8 @@ pub fn compile_garak_organ_recipe(
         widened_slots,
         banks: BTreeMap::new(),
         permanent_static,
+        vocab_patches: Vec::new(),
+        softcapped_swiglu: None,
         mode_grammars: BTreeMap::new(),
         bisimulation_receipt: None,
     };

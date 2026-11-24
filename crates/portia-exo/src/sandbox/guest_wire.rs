@@ -1,37 +1,67 @@
 //! `4`-byte big-endian length-prefixed guest wire framing (`<= 8 MiB`, `ADR-09`).
 
-use super::guest_protocol::MAX_GUEST_FRAME_BYTES;
+pub use super::guest_protocol::{
+    ExecOutput, GuestEnvelope, GuestOp, GuestOpReply, GuestReplyEnvelope, PythonReplOutput,
+    GUEST_PROTOCOL_VERSION, MAX_GUEST_FRAME_BYTES,
+};
 use crate::error::HarnessInternalError;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use std::io::{Read, Write};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+struct BoundedFrameBuf {
+    buf: Vec<u8>,
+    overflowed: bool,
+}
+
+impl Write for BoundedFrameBuf {
+    fn write(&mut self, chunk: &[u8]) -> std::io::Result<usize> {
+        let payload_len = self.buf.len().saturating_sub(4);
+        if payload_len.saturating_add(chunk.len()) > MAX_GUEST_FRAME_BYTES {
+            self.overflowed = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "MAX_GUEST_FRAME_BYTES exceeded",
+            ));
+        }
+        self.buf.extend_from_slice(chunk);
+        Ok(chunk.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Encode `msg` as `[u32::to_be_bytes(len) | json_bytes]`, rejecting payloads `> MAX_GUEST_FRAME_BYTES`.
 pub fn encode_guest_frame<T: Serialize>(msg: &T) -> Result<Vec<u8>, HarnessInternalError> {
-    let json_bytes = serde_json::to_vec(msg)?;
-    if json_bytes.is_empty() {
+    let mut writer = BoundedFrameBuf {
+        buf: vec![0, 0, 0, 0],
+        overflowed: false,
+    };
+    if let Err(err) = serde_json::to_writer(&mut writer, msg) {
+        if writer.overflowed {
+            return Err(HarnessInternalError::GuestWireFrame {
+                detail: format!(
+                    "guest frame payload exceeds MAX_GUEST_FRAME_BYTES ({MAX_GUEST_FRAME_BYTES})"
+                ),
+            });
+        }
+        return Err(err.into());
+    }
+    let json_len = writer.buf.len().saturating_sub(4);
+    if json_len == 0 {
         return Err(HarnessInternalError::GuestWireFrame {
             detail: "guest frame JSON payload must not be empty".to_string(),
         });
     }
-    if json_bytes.len() > MAX_GUEST_FRAME_BYTES {
-        return Err(HarnessInternalError::GuestWireFrame {
-            detail: format!(
-                "guest frame payload ({} bytes) exceeds MAX_GUEST_FRAME_BYTES ({MAX_GUEST_FRAME_BYTES})",
-                json_bytes.len()
-            ),
-        });
-    }
-    let len_u32 = u32::try_from(json_bytes.len()).map_err(|_| {
-        HarnessInternalError::GuestWireFrame {
-            detail: format!("guest frame length {} overflows u32", json_bytes.len()),
-        }
-    })?;
-    let mut frame = Vec::with_capacity(4 + json_bytes.len());
-    frame.extend_from_slice(&len_u32.to_be_bytes());
-    frame.extend_from_slice(&json_bytes);
-    Ok(frame)
+    let len_u32 =
+        u32::try_from(json_len).map_err(|_| HarnessInternalError::GuestWireFrame {
+            detail: format!("guest frame length {json_len} overflows u32"),
+        })?;
+    writer.buf[..4].copy_from_slice(&len_u32.to_be_bytes());
+    Ok(writer.buf)
 }
 
 /// Decode a single JSON frame body (after stripping the `4`-byte BE length header).

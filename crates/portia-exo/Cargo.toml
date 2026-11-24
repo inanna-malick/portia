@@ -19,6 +19,7 @@ bytes.workspace = true
 hex.workspace = true
 nix.workspace = true
 portia-core = { path = "../portia-core" }
+portia-runtime = { path = "../portia-runtime" }
 proptest = { workspace = true, optional = true }
 recursion.workspace = true
 serde.workspace = true

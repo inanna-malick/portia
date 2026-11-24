@@ -40,16 +40,24 @@ pub(super) fn inspect_hf_config(checkpoint_dir: &Path) -> Result<HfMlpConfigSumm
         .ok_or_else(|| anyhow::anyhow!("missing hidden_size in {}", cfg_path.display()))?
         as usize;
     let intermediate_size = section
-        .get("intermediate_size")
+        .get("moe_intermediate_size")
+        .or_else(|| val.get("moe_intermediate_size"))
+        .or_else(|| section.get("intermediate_size"))
         .and_then(Value::as_u64)
-        .ok_or_else(|| anyhow::anyhow!("missing intermediate_size in {}", cfg_path.display()))?
-        as usize;
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "missing intermediate_size or moe_intermediate_size in {}",
+                cfg_path.display()
+            )
+        })? as usize;
 
     let idx_path = checkpoint_dir.join("model.safetensors.index.json");
     let layer_prefix = if idx_path.exists() {
         let idx_raw = std::fs::read_to_string(&idx_path)?;
         if idx_raw.contains("\"model.language_model.layers.") {
             "model.language_model.layers".to_string()
+        } else if idx_raw.contains("\"model.llm.layers.") {
+            "model.llm.layers".to_string()
         } else {
             "model.layers".to_string()
         }
@@ -61,6 +69,7 @@ pub(super) fn inspect_hf_config(checkpoint_dir: &Path) -> Result<HfMlpConfigSumm
 
     let model_type = val
         .get("model_type")
+        .or_else(|| section.get("model_type"))
         .and_then(Value::as_str)
         .map(str::to_string);
 
@@ -86,16 +95,17 @@ pub(super) fn validate_checkpoint_identity(
     hf: &HfMlpConfigSummary,
 ) -> Result<()> {
     let mut cart_dim: Option<usize> = None;
-    for entry in cart
+    for d in cart
         .permanent_static
         .values()
         .flatten()
         .chain(cart.banks.values().flat_map(|m| m.values()).flatten())
+        .map(|entry| entry.w_down.len())
+        .chain(cart.vocab_patches.iter().map(|vp| vp.embed_row.len()))
     {
-        let d = entry.w_down.len();
         if let Some(prev) = cart_dim {
             if prev != d {
-                bail!("cartridge slot entries disagree on hidden_dim ({prev} vs {d})");
+                bail!("cartridge entries disagree on hidden_dim ({prev} vs {d})");
             }
         }
         cart_dim = Some(d);
@@ -109,8 +119,11 @@ pub(super) fn validate_checkpoint_identity(
         }
     }
     if let (Some(model_type), Some(family)) = (hf.model_type.as_deref(), cart.model_family()?) {
+        let inkling_match = crate::model_identity::is_inkling2_model_type(model_type)
+            && crate::model_identity::normalize_model_identifier(family)
+                == crate::model_identity::INKLING_2_MINI_MODEL_ID;
         let (nt, nf) = (normalize_identity(model_type), normalize_identity(family));
-        if !nt.is_empty() && !nf.is_empty() && !nf.contains(&nt) && !nt.contains(&nf) {
+        if !inkling_match && !nt.is_empty() && !nf.is_empty() && !nf.contains(&nt) && !nt.contains(&nf) {
             bail!(
                 "cartridge model family ({family}) does not match checkpoint model_type ({model_type})"
             );

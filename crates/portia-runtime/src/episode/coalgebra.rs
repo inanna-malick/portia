@@ -21,7 +21,7 @@ use portia_core::machine::{
     TurnSpanCont,
 };
 use portia_core::relay::protocol::{
-    InklingTurnSpec, QwenChatMlProtocol, RelayDispatchStyle, WireProtocol,
+    ExoIsaTurnRequestSpec, QwenChatMlProtocol, RelayDispatchStyle, WireProtocol,
 };
 use portia_core::relay::{BankResolutionPolicy, CompletedRelayTurn, RelayPhase};
 use portia_core::{
@@ -586,29 +586,28 @@ impl<P: WireProtocol, Obs: EpisodeObservation<P>, EnvState: EpisodeEnvCoalgebra<
     type Error = RuntimeError;
 
     fn resume(mut self, reply: GenerateSpanReply) -> Result<Self::Step, Self::Error> {
-        let non_thinking_gen: usize = reply
+        let total_generated: usize = reply
             .spans
             .iter()
-            .filter(|s| s.pen != PenOwner::HarnessPen && s.phase != RelayPhase::ThinkingBody)
+            .filter(|s| s.pen != PenOwner::HarnessPen)
             .map(|s| s.token_ids.len())
             .sum();
-        let total_generated = reply.thinking_token_ids.len() + non_thinking_gen;
         if total_generated > self.ledger.config.max_tokens_per_turn {
             return Err(SessionRunError::TokenBudgetExceeded {
                 tokens_generated: total_generated,
                 token_budget: self.ledger.config.max_tokens_per_turn,
                 phase_at_exhaustion: "GenerateSpan".to_string(),
-                partial_text: reply.payload_text.clone(),
+                partial_text: reply.raw_payload.clone(),
             }
             .into());
         }
         self.ledger.turn_tokens_generated = total_generated;
 
         let ui_turn_idx = self.ledger.config.base_ui_turn_index + self.ledger.turn_index;
-        let selected_branch_id = reply.selected_branch_id.clone();
+        let selected_channel = reply.channel;
         let captured_sites = reply.captured_sites.clone();
-        let inkling_spec = (&self.turn_cont.spec as &dyn Any)
-            .downcast_ref::<InklingTurnSpec>()
+        let exo_spec = (&self.turn_cont.spec as &dyn Any)
+            .downcast_ref::<ExoIsaTurnRequestSpec>()
             .cloned();
 
         let next_turn_step = self.turn_cont.resume(reply)?;
@@ -616,40 +615,46 @@ impl<P: WireProtocol, Obs: EpisodeObservation<P>, EnvState: EpisodeEnvCoalgebra<
             let has_retained_thinking = completed.spans.iter().any(|s| {
                 matches!(
                     s.phase,
-                    RelayPhase::ThinkingBody | RelayPhase::PostThinkingPrefill
+                    RelayPhase::ThinkingBody
+                        | RelayPhase::PostModePrefill
+                        | RelayPhase::PlanBody
+                        | RelayPhase::PostThinkingPrefill
                 )
             });
             let last_mode_label_idx = completed
                 .spans
                 .iter()
                 .rposition(|s| s.phase == RelayPhase::ModeLabel);
-            let branch_payload_bank = inkling_spec
+            let matched_branch = exo_spec
                 .as_ref()
-                .and_then(|s| {
-                    s.routed_branches
-                        .iter()
-                        .find(|b| b.branch_id == selected_branch_id)
-                        .map(|b| b.payload_bank)
-                });
-            let orient_req = inkling_spec
+                .and_then(|s| s.branches.iter().find(|b| b.channel == selected_channel));
+            let branch_plan_bank =
+                matched_branch.and_then(|b| b.plan_gear_shift.as_ref().map(|g| g.plan_bank));
+            let branch_payload_bank = matched_branch.map(|b| b.payload_bank);
+            let orient_req = exo_spec
                 .as_ref()
                 .map_or(CartridgeBank::OrientTrunk, |s| s.orient_bank);
-            let thinking_req = inkling_spec
+            let role_req = exo_spec
                 .as_ref()
-                .and_then(|s| s.thinking_phase.as_ref().map(|tp| tp.bank))
-                .unwrap_or(orient_req);
+                .map_or(orient_req, |s| s.role_stance_bank);
 
             for (idx, span) in completed.spans.iter().enumerate() {
                 let requested_bank = match span.phase {
                     RelayPhase::TurnOpenPrefill => {
                         if has_retained_thinking {
-                            thinking_req
+                            role_req
                         } else {
                             orient_req
                         }
                     }
-                    RelayPhase::ThinkingBody => thinking_req,
+                    RelayPhase::ThinkingBody => role_req,
+                    RelayPhase::PostModePrefill | RelayPhase::PlanBody => {
+                        branch_plan_bank.unwrap_or(span.consumer_bank)
+                    }
                     RelayPhase::PostThinkingPrefill | RelayPhase::ModeLabel => orient_req,
+                    RelayPhase::PostPlanPrefill => {
+                        branch_payload_bank.unwrap_or(span.consumer_bank)
+                    }
                     RelayPhase::PayloadBody => {
                         if span.consumer_bank == CartridgeBank::Base
                             && span.token_ids.last() == Some(&TOK_END_MESSAGE)
@@ -660,9 +665,6 @@ impl<P: WireProtocol, Obs: EpisodeObservation<P>, EnvState: EpisodeEnvCoalgebra<
                         }
                     }
                     RelayPhase::TurnComplete => CartridgeBank::Base,
-                    RelayPhase::PostModePrefill
-                    | RelayPhase::PlanBody
-                    | RelayPhase::PostPlanPrefill => span.consumer_bank,
                 };
                 let span_sites = if Some(idx) == last_mode_label_idx {
                     captured_sites.clone()
@@ -958,7 +960,7 @@ impl<P: WireProtocol, Obs: EpisodeObservation<P>, EnvState: EpisodeEnvCoalgebra<
             | CartridgeBank::OrientTrunk
             | CartridgeBank::ModePlan(_)
             | CartridgeBank::ModePayload(_)
-            | CartridgeBank::RoleStance(_)
+            | CartridgeBank::ExoRole(_)
             | CartridgeBank::ExoPlan(_)
             | CartridgeBank::ExoPayload(_) => PrefillSegmentKind::User,
         };

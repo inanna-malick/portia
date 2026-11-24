@@ -9,14 +9,19 @@ pub mod layer;
 pub mod manifest;
 pub mod receipt;
 
-pub use self::layer::{banks_keyed_by_layer, keyed_by_layer, LayerMap, MAX_WIRE_LAYER_INDEX};
-pub use self::manifest::WireCartridgeManifestJson;
+pub use self::layer::{
+    banks_keyed_by_layer, banks_keyed_by_site, keyed_by_layer, keyed_by_site, LayerMap, SiteMap,
+    MAX_WIRE_LAYER_INDEX,
+};
+pub use self::manifest::{WireCartridgeManifestJson, WireSiteCartridgeManifestJson};
 pub use self::receipt::{
     ModeDecodeAudit, ReceiptAcceptanceSummary, ResidualSource, VerifiedModeDecodes,
 };
 use half::bf16;
+use portia_core::exo::{INKLING_UNPADDED_VOCAB_SIZE, TOK_IMAGE_PLACEHOLDER};
 use portia_core::{Mode, MountPolicy, PenOwner};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 /// Default dynamic widened slot bank capacity (`128`).
 pub const TOTAL_RESERVED_SLOTS: usize = 128;
@@ -33,7 +38,7 @@ pub fn parse_mount_policy_and_pen(
 ) -> Result<(String, MountPolicy, PenOwner), V2CompilerError> {
     let (mount_policy, pen_owner) = MountPolicy::from_wire_key(raw_bank).ok_or_else(|| {
         V2CompilerError::WireIntegrity(format!(
-            "unsupported bank_name {raw_bank:?}; expected \"OrientTrunk\", \"UnifiedStatic\", \"Base\", \"ModePayload:<Mode>\", \"ModePlan:<Mode>\", or \"Prefill:<Seg>\""
+            "unsupported bank_name {raw_bank:?}; expected \"OrientTrunk\", \"UnifiedStatic\", \"Base\", \"ExoRole:<stance>\", \"ModePayload:<Mode>\", \"ModePlan:<Mode>\", \"ExoPayload:<op>\", \"ExoPlan:<op>\", or \"Prefill:<Seg>\""
         ))
     })?;
     Ok((mount_policy.wire_key().to_string(), mount_policy, pen_owner))
@@ -88,6 +93,151 @@ impl CompiledSlotBf16 {
     }
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+const fn default_gate_softcap() -> f32 {
+    4.0
+}
+
+const fn default_up_softcap() -> f32 {
+    25.0
+}
+
+/// Softcap parameters for `Inkling2LoopSoftcappedSwiGLU` (`(gate_cap * tanh(g / gate_cap)) * sigmoid(g) * (up_cap * tanh(u / up_cap))`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct WireSoftcapSpec {
+    #[serde(default = "default_gate_softcap")]
+    pub gate_softcap: f32,
+    #[serde(default = "default_up_softcap")]
+    pub up_softcap: f32,
+}
+
+impl Default for WireSoftcapSpec {
+    fn default() -> Self {
+        Self {
+            gate_softcap: default_gate_softcap(),
+            up_softcap: default_up_softcap(),
+        }
+    }
+}
+
+impl WireSoftcapSpec {
+    pub fn verify(&self) -> Result<(), V2CompilerError> {
+        if !self.gate_softcap.is_finite()
+            || !self.up_softcap.is_finite()
+            || self.gate_softcap <= 0.0
+            || self.up_softcap <= 0.0
+        {
+            return Err(V2CompilerError::WireIntegrity(format!(
+                "invalid WireSoftcapSpec: gate_softcap={} up_softcap={} (both must be finite and > 0)",
+                self.gate_softcap, self.up_softcap
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Untied zero-resize vocabulary row patch (`embed.weight[token_id]` and optional `unembed.weight[token_id]`)
+/// for `Inkling-2-Mini` `< 200_058` ISA opcodes and inbound supervision role envelopes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WireVocabChannelPatchJson {
+    pub label: String,
+    pub token_id: u32,
+    pub token_str: String,
+    pub donor_token_id: u32,
+    pub embed_row: Vec<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unembed_row: Option<Vec<f32>>,
+}
+
+impl WireVocabChannelPatchJson {
+    /// Validate bounds (`< 200_058`, rejecting `200_054` `TOK_IMAGE_PLACEHOLDER`), uniqueness,
+    /// vector dimensionality against `inferred_d`, and IEEE-754 finiteness.
+    pub fn verify_integrity(
+        &self,
+        inferred_d: &mut Option<usize>,
+        seen_token_ids: &mut BTreeSet<u32>,
+    ) -> Result<(), V2CompilerError> {
+        let limit = INKLING_UNPADDED_VOCAB_SIZE as u32;
+        if self.label.trim().is_empty() || self.token_str.trim().is_empty() {
+            return Err(V2CompilerError::WireIntegrity(
+                "WireVocabChannelPatchJson label and token_str must be non-empty".to_string(),
+            ));
+        }
+        if self.token_id == TOK_IMAGE_PLACEHOLDER {
+            return Err(V2CompilerError::WireIntegrity(format!(
+                "vocab_patches entry {:?} targets reserved TOK_IMAGE_PLACEHOLDER ({TOK_IMAGE_PLACEHOLDER})",
+                self.label
+            )));
+        }
+        if self.token_id >= limit {
+            return Err(V2CompilerError::WireIntegrity(format!(
+                "vocab_patches entry {:?} token_id={} out of [0, {limit})",
+                self.label, self.token_id
+            )));
+        }
+        if self.donor_token_id == TOK_IMAGE_PLACEHOLDER || self.donor_token_id >= limit {
+            return Err(V2CompilerError::WireIntegrity(format!(
+                "vocab_patches entry {:?} invalid donor_token_id={} (must be < {limit} and != {TOK_IMAGE_PLACEHOLDER})",
+                self.label, self.donor_token_id
+            )));
+        }
+        if !seen_token_ids.insert(self.token_id) {
+            return Err(V2CompilerError::WireIntegrity(format!(
+                "duplicate vocab_patches token_id={}",
+                self.token_id
+            )));
+        }
+        if self.embed_row.is_empty() {
+            return Err(V2CompilerError::WireIntegrity(format!(
+                "vocab_patches entry {:?} carries an empty embed_row",
+                self.label
+            )));
+        }
+        let d = *inferred_d.get_or_insert(self.embed_row.len());
+        if self.embed_row.len() != d {
+            return Err(V2CompilerError::DimensionMismatch {
+                context: "WireVocabChannelPatchJson::embed_row",
+                expected: d,
+                actual: self.embed_row.len(),
+            });
+        }
+        if self.embed_row.iter().any(|v| !v.is_finite()) {
+            return Err(V2CompilerError::NonFiniteValue {
+                context: "WireVocabChannelPatchJson::embed_row",
+            });
+        }
+        if let Some(u_row) = &self.unembed_row {
+            if u_row.len() != d {
+                return Err(V2CompilerError::DimensionMismatch {
+                    context: "WireVocabChannelPatchJson::unembed_row",
+                    expected: d,
+                    actual: u_row.len(),
+                });
+            }
+            if u_row.iter().any(|v| !v.is_finite()) {
+                return Err(V2CompilerError::NonFiniteValue {
+                    context: "WireVocabChannelPatchJson::unembed_row",
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Default per-pass loop multiplier `[1.0, 1.0, 1.0]` across recurrent passes `0..3`.
+pub const DEFAULT_PASS_SCALE: [f32; 3] = [1.0, 1.0, 1.0];
+
+const fn default_pass_scale() -> [f32; 3] {
+    DEFAULT_PASS_SCALE
+}
+
+fn is_default_pass_scale(v: &[f32; 3]) -> bool {
+    *v == DEFAULT_PASS_SCALE
+}
+
 /// Wire entry for physical widened MLP range `[slot_lo .. slot_hi)`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WireSlotEntryJson {
@@ -96,6 +246,33 @@ pub struct WireSlotEntryJson {
     pub w_gate: Vec<Vec<f32>>,
     pub w_up: Vec<Vec<f32>>,
     pub w_down: Vec<Vec<f32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub router_weights: Option<Vec<Vec<f32>>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub router_biases: Option<Vec<f32>>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub post_conv_calibrated: bool,
+    #[serde(
+        default = "default_pass_scale",
+        skip_serializing_if = "is_default_pass_scale"
+    )]
+    pub pass_scale: [f32; 3],
+}
+
+impl Default for WireSlotEntryJson {
+    fn default() -> Self {
+        Self {
+            slot_lo: 0,
+            slot_hi: 0,
+            w_gate: Vec::new(),
+            w_up: Vec::new(),
+            w_down: Vec::new(),
+            router_weights: None,
+            router_biases: None,
+            post_conv_calibrated: false,
+            pass_scale: DEFAULT_PASS_SCALE,
+        }
+    }
 }
 
 impl WireSlotEntryJson {
@@ -106,7 +283,8 @@ impl WireSlotEntryJson {
         self.slot_hi.saturating_sub(self.slot_lo)
     }
 
-    /// Verify `(span, d)` dimensions on `w_gate`, `w_up`, and `(d, span)` on `w_down`.
+    /// Verify `(span, d)` dimensions on `w_gate`, `w_up`, `(d, span)` on `w_down`,
+    /// and optional Inkling post-sigmoid `router_weights` / `router_biases`.
     pub fn verify_dimensions(&self, expected_dim: usize) -> Result<(), V2CompilerError> {
         let span = self.slot_span();
         if span == 0 || self.w_gate.len() != span || self.w_up.len() != span {
@@ -153,6 +331,60 @@ impl WireSlotEntryJson {
                 });
             }
         }
+        if self.router_weights.is_some() != self.router_biases.is_some() {
+            return Err(V2CompilerError::WireIntegrity(
+                "WireSlotEntryJson must specify both router_weights and router_biases or neither"
+                    .to_string(),
+            ));
+        }
+        if let Some(rw) = &self.router_weights {
+            if rw.len() != span {
+                return Err(V2CompilerError::DimensionMismatch {
+                    context: "WireSlotEntryJson::router_weights_rows",
+                    expected: span,
+                    actual: rw.len(),
+                });
+            }
+            for r in rw {
+                if r.len() != expected_dim {
+                    return Err(V2CompilerError::DimensionMismatch {
+                        context: "WireSlotEntryJson::router_weights",
+                        expected: expected_dim,
+                        actual: r.len(),
+                    });
+                }
+                if r.iter().any(|v| !v.is_finite()) {
+                    return Err(V2CompilerError::NonFiniteValue {
+                        context: "WireSlotEntryJson::router_weights",
+                    });
+                }
+            }
+        }
+        if let Some(rb) = &self.router_biases {
+            if rb.len() != span {
+                return Err(V2CompilerError::DimensionMismatch {
+                    context: "WireSlotEntryJson::router_biases",
+                    expected: span,
+                    actual: rb.len(),
+                });
+            }
+            if rb.iter().any(|v| !v.is_finite()) {
+                return Err(V2CompilerError::NonFiniteValue {
+                    context: "WireSlotEntryJson::router_biases",
+                });
+            }
+        }
+        if self.pass_scale.iter().any(|v| !v.is_finite()) {
+            return Err(V2CompilerError::NonFiniteValue {
+                context: "WireSlotEntryJson::pass_scale",
+            });
+        }
+        if self.pass_scale.iter().any(|&v| v < 0.0) {
+            return Err(V2CompilerError::WireIntegrity(format!(
+                "WireSlotEntryJson::pass_scale {:?} must have non-negative multipliers",
+                self.pass_scale
+            )));
+        }
         Ok(())
     }
 
@@ -192,6 +424,10 @@ impl WireSlotEntryJson {
             w_gate,
             w_up,
             w_down,
+            router_weights: None,
+            router_biases: None,
+            post_conv_calibrated: false,
+            pass_scale: DEFAULT_PASS_SCALE,
         })
     }
 }

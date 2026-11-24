@@ -122,6 +122,7 @@ pub fn compile_sod_slot_entry(
         w_gate: vec![wg.clone(), wg],
         w_up: vec![wu_r, wu_t],
         w_down,
+        ..Default::default()
     };
     let replay = build_slot_replay_from_entry(
         &entry,

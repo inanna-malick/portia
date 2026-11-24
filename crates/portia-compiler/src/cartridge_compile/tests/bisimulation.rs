@@ -158,6 +158,7 @@ fn bisimulation_fails_closed_on_undecodable_orient_trunk_and_co_mounted_dynamic_
             vec![0.0, 0.0],
             vec![0.0, 0.0],
         ],
+        ..Default::default()
     };
     let e_ask = WireSlotEntryJson {
         slot_lo: 18,
@@ -174,6 +175,7 @@ fn bisimulation_fails_closed_on_undecodable_orient_trunk_and_co_mounted_dynamic_
             vec![0.0, 0.0],
             vec![0.0, 0.0],
         ],
+        ..Default::default()
     };
     let mut orient_banks = BTreeMap::new();
     orient_banks.insert(
@@ -190,6 +192,7 @@ fn bisimulation_fails_closed_on_undecodable_orient_trunk_and_co_mounted_dynamic_
         permanent_static: BTreeMap::new(),
         mode_grammars: BTreeMap::new(),
         bisimulation_receipt: None,
+        ..Default::default()
     };
     let obs_orient = vec![
         PipeSlotObligationSpec {
@@ -241,6 +244,7 @@ fn bisimulation_fails_closed_on_undecodable_orient_trunk_and_co_mounted_dynamic_
             w_down: (0..d)
                 .map(|r| if r == out_col { vec![2.5, 2.5] } else { vec![0.0, 0.0] })
                 .collect(),
+            ..Default::default()
         }
     };
     let mut co_banks = BTreeMap::new();
@@ -256,6 +260,8 @@ fn bisimulation_fails_closed_on_undecodable_orient_trunk_and_co_mounted_dynamic_
         widened_slots: 8,
         banks: co_banks,
         permanent_static: [(l0, vec![mk_leak_entry(16, 0, 2)])].into_iter().collect(),
+        vocab_patches: Vec::new(),
+        softcapped_swiglu: None,
         mode_grammars: BTreeMap::new(),
         bisimulation_receipt: Some(WireBisimulationReceipt {
             total_leaves_verified: 2,

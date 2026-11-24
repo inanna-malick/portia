@@ -11,16 +11,14 @@ use crate::env::{AskWidgetKind, EpisodeObservation};
 use crate::error::{Result, RuntimeError};
 use crate::stdio_client::{CaptureRequest, CaptureValues, WorkerTransport};
 use crate::wire::{EpisodeSpanKind, EpisodeWireSpan};
-use portia_core::exo::{RoutedSpanBranch, TmlRouteTag, TmlToolCallWire};
 use portia_core::machine::{
     ConsumeTokenReply, GenerateSpanDemand, GenerateSpanReply, IndexedContinuation, PrefillDemand,
     PrefillReply, SampleTokenReply,
 };
-use portia_core::relay::protocol::{InklingSpanTurnOutput, WireProtocol};
+use portia_core::relay::protocol::{ExoIsaTurnOutput, WireProtocol};
 use portia_core::relay::{PenSpanRecord, RelayPhase};
 use portia_core::{
-    CartridgeBank, ExoChannel, GrammarCartridgeSpec, SessionInterruptReply, TOK_CONTENT_TEXT,
-    TOK_END_MESSAGE, TOK_INVOKE_TOOL_JSON, TOK_INVOKE_TOOL_TEXT, TOK_MODEL_END_SAMPLING,
+    CartridgeBank, ExoChannel, GrammarCartridgeSpec, SessionInterruptReply, TOK_END_MESSAGE,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -102,15 +100,19 @@ fn execute_worker_prefill<W: WorkerTransport + ?Sized>(
 
 fn execute_worker_generate_span<W: WorkerTransport + ?Sized>(
     worker: &mut W,
-    req: GenerateSpanDemand,
+    mut req: GenerateSpanDemand,
     fallback_capture: &CaptureRequest,
 ) -> Result<GenerateSpanReply> {
     let explicit_capture = if req.capture_sites.is_empty() {
+        if !fallback_capture.sites.is_empty() {
+            req.capture_sites = fallback_capture.sites.clone();
+            req.capture_residual = fallback_capture.values.includes_residual();
+        }
         None
     } else {
         Some(CaptureRequest {
             layers: Vec::new(),
-            sites: req.capture_sites,
+            sites: req.capture_sites.clone(),
             values: if req.capture_residual {
                 CaptureValues::PreMlpAndResidual
             } else {
@@ -119,30 +121,7 @@ fn execute_worker_generate_span<W: WorkerTransport + ?Sized>(
         })
     };
     let capture_ref = explicit_capture.as_ref().unwrap_or(fallback_capture);
-    let out = worker.generate_span(
-        req.orient_bank,
-        req.thinking_phase,
-        req.routed_branches,
-        req.temperature,
-        req.seed,
-        req.save_pre_turn_snapshot,
-        req.save_post_turn_snapshot,
-        capture_ref,
-    )?;
-    Ok(InklingSpanTurnOutput {
-        selected_branch_id: out.selected_branch_id,
-        thinking_token_ids: out.thinking_token_ids,
-        thinking_text: out.thinking_text,
-        thinking_truncated: out.thinking_truncated,
-        thinking_stripped_from_kv: out.thinking_stripped_from_kv,
-        header_token_ids: out.header_token_ids,
-        payload_token_ids: out.payload_token_ids,
-        payload_text: out.payload_text,
-        close_token_ids: out.close_token_ids,
-        seq_len_after: out.seq_len_after,
-        spans: out.spans,
-        captured_sites: out.captured_sites,
-    })
+    worker.generate_span(req, capture_ref)
 }
 
 fn reconstruct_span_reply_from_wire(
@@ -150,13 +129,14 @@ fn reconstruct_span_reply_from_wire(
     turn_wire_spans: &[EpisodeWireSpan],
 ) -> Result<GenerateSpanReply> {
     let mut spans = Vec::with_capacity(turn_wire_spans.len());
-    let mut thinking_token_ids = Vec::new();
-    let mut thinking_text = String::new();
+    let mut orient_thinking_md = String::new();
+    let mut plan_buf = String::new();
+    let mut saw_plan = false;
+    let mut hud_buf = String::new();
+    let mut saw_hud = false;
     let mut has_thinking_spans = false;
-    let mut mode_label_tokens = Vec::new();
-    let mut payload_token_ids = Vec::new();
-    let mut raw_payload_text = String::new();
-    let mut close_token_ids = Vec::new();
+    let mut observed_channel: Option<ExoChannel> = None;
+    let mut raw_payload = String::new();
     let mut captured_sites = BTreeMap::new();
     let mut seq_len_after = 0usize;
 
@@ -181,38 +161,42 @@ fn reconstruct_span_reply_from_wire(
         match phase {
             RelayPhase::ThinkingBody => {
                 has_thinking_spans = true;
-                thinking_token_ids.extend_from_slice(&ws.token_ids);
-                thinking_text.push_str(&ws.text);
+                orient_thinking_md.push_str(&ws.text);
+            }
+            RelayPhase::PostModePrefill | RelayPhase::PlanBody => {
+                has_thinking_spans = true;
+                saw_plan = true;
+                plan_buf.push_str(&ws.text);
             }
             RelayPhase::PostThinkingPrefill => {
                 has_thinking_spans = true;
             }
             RelayPhase::ModeLabel => {
-                mode_label_tokens.extend_from_slice(&ws.token_ids);
+                let [tid] = ws.token_ids.as_slice() else {
+                    return Err(RuntimeError::invalid_transition(
+                        "recorded ModeLabel span must contain exactly 1 ExoChannel opcode token",
+                    ));
+                };
+                let Some(ch) = ExoChannel::from_token_id(*tid) else {
+                    return Err(RuntimeError::invalid_transition(format!(
+                        "recorded ModeLabel token {tid} is not an ExoChannel opcode"
+                    )));
+                };
+                observed_channel = Some(ch);
+            }
+            RelayPhase::PostPlanPrefill => {
+                saw_hud = true;
+                hud_buf.push_str(&ws.text);
             }
             RelayPhase::PayloadBody => {
                 if ws.token_ids.last() == Some(&TOK_END_MESSAGE) {
-                    payload_token_ids.extend_from_slice(&ws.token_ids[..ws.token_ids.len() - 1]);
-                    close_token_ids.push(TOK_END_MESSAGE);
-                    let body_str = ws
-                        .text
-                        .strip_suffix(TmlRouteTag::InvokeToolJson.close_token_str())
-                        .unwrap_or(&ws.text);
-                    raw_payload_text.push_str(body_str);
+                    let body_str = ws.text.strip_suffix("<|end_message|>").unwrap_or(&ws.text);
+                    raw_payload.push_str(body_str);
                 } else {
-                    payload_token_ids.extend_from_slice(&ws.token_ids);
-                    raw_payload_text.push_str(&ws.text);
+                    raw_payload.push_str(&ws.text);
                 }
             }
-            RelayPhase::TurnComplete => {
-                if ws.token_ids.as_slice() == [TOK_MODEL_END_SAMPLING] {
-                    close_token_ids.push(TOK_MODEL_END_SAMPLING);
-                }
-            }
-            RelayPhase::TurnOpenPrefill
-            | RelayPhase::PostModePrefill
-            | RelayPhase::PlanBody
-            | RelayPhase::PostPlanPrefill => {}
+            RelayPhase::TurnOpenPrefill | RelayPhase::TurnComplete => {}
         }
         spans.push(PenSpanRecord {
             step_index: idx,
@@ -225,93 +209,27 @@ fn reconstruct_span_reply_from_wire(
         });
     }
 
-    let route_pos = mode_label_tokens
-        .iter()
-        .position(|&t| {
-            matches!(
-                t,
-                TOK_CONTENT_TEXT | TOK_INVOKE_TOOL_JSON | TOK_INVOKE_TOOL_TEXT
-            )
-        })
-        .ok_or_else(|| {
-            RuntimeError::invalid_transition(
-                "recorded ModeLabel span missing tml_v0 route opener token",
-            )
-        })?;
-    let route = match mode_label_tokens[route_pos] {
-        TOK_CONTENT_TEXT => TmlRouteTag::ContentText,
-        TOK_INVOKE_TOOL_JSON => TmlRouteTag::InvokeToolJson,
-        TOK_INVOKE_TOOL_TEXT => TmlRouteTag::InvokeToolText,
-        _ => unreachable!(),
-    };
-    let header_after_route = &mode_label_tokens[route_pos + 1..];
+    let channel = observed_channel.ok_or_else(|| {
+        RuntimeError::invalid_transition(
+            "recorded AssistantRelaySpan block missing ModeLabel ExoChannel opcode",
+        )
+    })?;
+    if !req.branches.iter().any(|b| b.channel == channel) {
+        return Err(RuntimeError::invalid_transition(format!(
+            "recorded ExoChannel {channel:?} did not match any branch in ExoIsaTurnRequestSpec"
+        )));
+    }
 
-    let matches_branch = |b: &RoutedSpanBranch| -> bool {
-        if b.route != route {
-            return false;
-        }
-        if !b.header_token_ids.is_empty() && b.header_token_ids.as_slice() != header_after_route {
-            return false;
-        }
-        match route {
-            TmlRouteTag::ContentText | TmlRouteTag::InvokeToolText => true,
-            TmlRouteTag::InvokeToolJson => {
-                let cand = if b.header_prefix_text.is_empty()
-                    || raw_payload_text.starts_with(&b.header_prefix_text)
-                {
-                    raw_payload_text.clone()
-                } else {
-                    format!("{}{}", b.header_prefix_text, raw_payload_text)
-                };
-                let Ok(call) = TmlToolCallWire::parse_strict(&cand) else {
-                    return false;
-                };
-                match ExoChannel::parse_flexible(&call.name) {
-                    Some(ch) => match ExoChannel::parse_flexible(&b.branch_id) {
-                        Some(exp) => ch == exp,
-                        None => true,
-                    },
-                    None => false,
-                }
-            }
-        }
-    };
-
-    let selected_branch = req
-        .routed_branches
-        .iter()
-        .find(|b| matches_branch(b))
-        .ok_or_else(|| {
-            RuntimeError::invalid_transition(
-                "recorded AssistantRelaySpan block did not match any routed branch",
-            )
-        })?;
-
-    let payload_text = if selected_branch.header_prefix_text.is_empty()
-        || raw_payload_text.starts_with(&selected_branch.header_prefix_text)
-    {
-        raw_payload_text
-    } else {
-        format!("{}{}", selected_branch.header_prefix_text, raw_payload_text)
-    };
-
-    let thinking_truncated = req
-        .thinking_phase
-        .as_ref()
-        .is_some_and(|tp| tp.strip_completed_thinking_from_kv && has_thinking_spans);
-    let thinking_stripped_from_kv = req.thinking_phase.is_some() && !has_thinking_spans;
-    Ok(InklingSpanTurnOutput {
-        selected_branch_id: selected_branch.branch_id.clone(),
-        thinking_token_ids,
-        thinking_text,
+    let thinking_truncated = req.strip_completed_thinking_from_kv && has_thinking_spans;
+    Ok(ExoIsaTurnOutput {
+        channel,
+        orient_thinking_md,
+        plan_section_md: saw_plan.then_some(plan_buf),
+        raw_payload,
+        injected_hud: saw_hud.then_some(hud_buf),
         thinking_truncated,
-        thinking_stripped_from_kv,
-        header_token_ids: mode_label_tokens,
-        payload_token_ids,
-        payload_text,
-        close_token_ids,
-        seq_len_after,
         spans,
+        seq_len_after,
         captured_sites,
     })
 }
@@ -884,31 +802,31 @@ where
 mod tests {
     use super::*;
     use portia_core::exo::{
-        ThinkingSpanSpec, TmlReasoningEffort, TOK_CONTENT_THINKING, TOK_MESSAGE_MODEL,
+        ExoIsaBranchSpec, ExoSamplingParams, TmlReasoningEffort, TOK_CONTENT_THINKING,
+        TOK_MESSAGE_MODEL, TOK_MODEL_END_SAMPLING,
     };
-    use portia_core::{PenOwner, RoleStance};
+    use portia_core::{ExoRoleStance, PenOwner};
 
     #[test]
     fn reconstruct_span_reply_preserves_truncated_thinking_under_strip_policy() {
+        let role_bank = CartridgeBank::ExoRole(ExoRoleStance::Implementer);
         let req = GenerateSpanDemand {
+            role_stance_bank: role_bank,
             orient_bank: CartridgeBank::OrientTrunk,
-            thinking_phase: Some(ThinkingSpanSpec {
-                bank: CartridgeBank::RoleStance(RoleStance::Implementer),
-                effort: TmlReasoningEffort::HIGH,
-                max_tokens: 32,
-                strip_completed_thinking_from_kv: true,
-            }),
-            routed_branches: vec![RoutedSpanBranch {
-                branch_id: "content_text".to_string(),
-                route: TmlRouteTag::ContentText,
-                header_prefix_text: String::new(),
-                header_token_ids: Vec::new(),
-                payload_bank: CartridgeBank::Base,
-                grammar_spec: GrammarCartridgeSpec::Unconstrained,
+            effort: TmlReasoningEffort::XHigh099,
+            max_orient_thinking_tokens: 32,
+            strip_completed_thinking_from_kv: true,
+            branches: vec![ExoIsaBranchSpec {
+                channel: ExoChannel::Respond,
+                plan_gear_shift: None,
+                payload_bank: CartridgeBank::ExoPayload(ExoChannel::Respond),
+                payload_grammar: GrammarCartridgeSpec::Unconstrained,
                 max_payload_tokens: 64,
+                prefill_hud_text: None,
             }],
-            temperature: None,
-            seed: None,
+            visit41_deflator: None,
+            sampling: ExoSamplingParams::default(),
+            kv_slot: None,
             save_pre_turn_snapshot: None,
             save_post_turn_snapshot: None,
             capture_sites: Vec::new(),
@@ -938,7 +856,6 @@ mod tests {
             captured_sites: BTreeMap::new(),
         };
 
-        let role_bank = CartridgeBank::RoleStance(RoleStance::Implementer);
         let turn_spans = vec![
             mk_span(
                 0,
@@ -973,16 +890,16 @@ mod tests {
                 PenOwner::RouterPen,
                 Some(CartridgeBank::OrientTrunk),
                 CartridgeBank::OrientTrunk,
-                "<|content_text|>",
-                vec![TOK_CONTENT_TEXT],
+                ExoChannel::Respond.token_str(),
+                vec![ExoChannel::Respond.token_id()],
             ),
             mk_span(
                 4,
                 RelayPhase::PayloadBody,
                 PenOwner::PayloadPen,
-                Some(CartridgeBank::Base),
+                Some(CartridgeBank::ExoPayload(ExoChannel::Respond)),
                 CartridgeBank::Base,
-                "done<|end_message|>",
+                r#"{"summary":"done"}<|end_message|>"#,
                 vec![201, TOK_END_MESSAGE],
             ),
             mk_span(
@@ -997,7 +914,8 @@ mod tests {
         ];
 
         let reply = reconstruct_span_reply_from_wire(&req, &turn_spans).expect("reconstruct");
+        assert_eq!(reply.channel, ExoChannel::Respond);
+        assert_eq!(reply.raw_payload, r#"{"summary":"done"}"#);
         assert!(reply.thinking_truncated);
-        assert!(!reply.thinking_stripped_from_kv);
     }
 }

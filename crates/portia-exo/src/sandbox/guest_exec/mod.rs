@@ -11,7 +11,7 @@ use self::run_cmd::{
     exec_capture_dir_modes, exec_restore_dir_modes, exec_run_command_op, ActiveRunRegistry,
 };
 use super::guest_protocol::{
-    GuestEnvelope, GuestExecPort, GuestOp, GuestOpReply, GuestReplyEnvelope,
+    GuestEnvelope, GuestExecPort, GuestOp, GuestOpReply, GuestReplyEnvelope, PythonReplOutput,
     GUEST_PROTOCOL_VERSION,
 };
 use super::guest_wire::{encode_guest_frame, read_guest_frame_sync};
@@ -172,18 +172,21 @@ pub(super) fn split_display_lines(raw: &[u8]) -> Vec<String> {
         .collect()
 }
 
-pub(super) fn format_numbered_slice(lines: &[String], lo: usize, hi: usize) -> String {
+pub(super) fn format_numbered_slice<S: AsRef<str>>(lines: &[S], lo: usize, hi: usize) -> String {
+    use std::fmt::Write as _;
     if lines.is_empty() || lo == 0 || lo > hi || lo > lines.len() {
         return String::new();
     }
     let clamped_hi = hi.min(lines.len());
-    let mut out = String::new();
-    for (offset, line) in lines[(lo - 1)..clamped_hi].iter().enumerate() {
+    let slice = &lines[(lo - 1)..clamped_hi];
+    let approx_cap: usize = slice.iter().map(|l| l.as_ref().len() + 8).sum();
+    let mut out = String::with_capacity(approx_cap);
+    for (offset, line) in slice.iter().enumerate() {
         if offset > 0 {
             out.push('\n');
         }
         let line_no = lo + offset;
-        out.push_str(&format!("{line_no:>6}\t{line}"));
+        let _ = write!(out, "{line_no:>6}\t{}", line.as_ref());
     }
     out
 }
@@ -226,6 +229,44 @@ fn execute_guest_op_internal(
             Ok(ws_canon) => {
                 let _guard = fs_write_lock.map(lock_unpoisoned);
                 exec_edit_op(&ws_canon, req)
+            }
+            Err(reply) => reply,
+        },
+        GuestOp::PythonRepl(req) => match canonical_workspace_root(workspace_root) {
+            Ok(ws_canon) => {
+                let timeout_ms = req.timeout_ms.unwrap_or(120_000).max(1);
+                let run_reply = exec_run_command_op(
+                    &ws_canon,
+                    bins_dir,
+                    seq,
+                    registry,
+                    "python3".to_string(),
+                    vec!["-c".to_string(), req.source],
+                    ".".to_string(),
+                    std::collections::BTreeMap::new(),
+                    timeout_ms,
+                    32 * 1024,
+                );
+                match run_reply {
+                    GuestOpReply::CommandDone(out) => GuestOpReply::PythonDone(PythonReplOutput {
+                        exit_code: out.exit_code,
+                        timed_out: out.timed_out,
+                        stdout: out.stdout,
+                        stderr: out.stderr,
+                        duration_ms: out.duration_ms,
+                    }),
+                    other @ (GuestOpReply::Handshaken { .. }
+                    | GuestOpReply::ReadDone { .. }
+                    | GuestOpReply::RgDone { .. }
+                    | GuestOpReply::EditDone { .. }
+                    | GuestOpReply::PythonDone(_)
+                    | GuestOpReply::DirModesCaptured { .. }
+                    | GuestOpReply::DirModesRestored
+                    | GuestOpReply::Cancelled { .. }
+                    | GuestOpReply::ShuttingDown
+                    | GuestOpReply::ModelError(_)
+                    | GuestOpReply::OsError { .. }) => other,
+                }
             }
             Err(reply) => reply,
         },
@@ -410,6 +451,7 @@ pub fn run_guest_stdio_main() -> ExitCode {
             other_op @ (GuestOp::Read(_)
             | GuestOp::Rg(_)
             | GuestOp::Edit(_)
+            | GuestOp::PythonRepl(_)
             | GuestOp::RunCommand { .. }
             | GuestOp::CaptureDirModes { .. }
             | GuestOp::RestoreDirModes { .. }) => {

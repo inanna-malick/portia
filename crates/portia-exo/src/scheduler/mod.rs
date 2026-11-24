@@ -1,0 +1,168 @@
+//! Typed `ActorScheduler` rail couplers (`ActorNodeId`, `SupervisorMailboxMsg`,
+//! `ActorTurnOutcome`, `ActorSchedulerConfig`, `SchedulerError`) for recursive `jj`-isolated
+//! Parent-Hub supervision (Station `U3`).
+
+use crate::error::HarnessInternalError;
+use crate::types::{
+    ActorId, EscalateRequest, ForkRequest, MsgParentRequest, MsgSubagentRequest, RespondRequest,
+    WorkspaceRelPath,
+};
+use portia_core::exo::KvSlotId;
+use portia_runtime::RuntimeError;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Canonical scheduler node handle wrapping a validated [`ActorId`].
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ActorNodeId(pub ActorId);
+
+impl ActorNodeId {
+    #[must_use]
+    pub fn root() -> Self {
+        Self(ActorId::root())
+    }
+
+    #[must_use]
+    pub const fn actor_id(&self) -> &ActorId {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn default_kv_slot_id(&self) -> KvSlotId {
+        KvSlotId::new(self.0.to_workspace_slug())
+    }
+}
+
+impl From<ActorId> for ActorNodeId {
+    fn from(id: ActorId) -> Self {
+        Self(id)
+    }
+}
+
+impl std::fmt::Display for ActorNodeId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// Parent <-> Subagent mailbox message routed solely through the Parent-Hub (`0` peer-to-peer chat).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SupervisorMailboxMsg {
+    /// Inbound `<|message_parent|>` directive + optional path lease grants sent to a child actor.
+    FromParent {
+        from: ActorNodeId,
+        directive: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        granted_paths: Vec<WorkspaceRelPath>,
+    },
+    /// Inbound `<|message_child|>` request or progress report sent from a child to its supervisor.
+    FromChild {
+        child: ActorNodeId,
+        request: MsgParentRequest,
+    },
+    /// Inbound `<|message_child|>` terminal completion report after child's verified `Respond` + `jj` merge.
+    ChildCompleted {
+        child: ActorNodeId,
+        summary: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        merged_paths: Vec<WorkspaceRelPath>,
+        jj_commit_id: String,
+    },
+    /// Inbound `<|message_child|>` escalation surfaced when a child hits contradictory specs.
+    ChildEscalated {
+        child: ActorNodeId,
+        escalation: EscalateRequest,
+    },
+}
+
+/// Scheduler-level outcome of executing a single actor turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum ActorTurnOutcome {
+    /// Local tool (`Read`, `Rg`, `Edit`, `Bash`, `Python`, `Fold`, `Commit`, `Rewind`) completed; actor remains runnable.
+    Continued { actor: ActorNodeId },
+    /// Actor requested recursive `Fork` of child subtasks.
+    RequestedFork {
+        parent: ActorNodeId,
+        request: ForkRequest,
+    },
+    /// Supervisor dispatched `MsgSubagent` directives to active children.
+    SentSubagentMessages {
+        parent: ActorNodeId,
+        request: MsgSubagentRequest,
+    },
+    /// Subagent dispatched `MsgParent` to its supervisor (`blocking == true` suspends the child).
+    SentParentMessage {
+        child: ActorNodeId,
+        request: MsgParentRequest,
+    },
+    /// Actor submitted verified `Respond`.
+    Responded {
+        actor: ActorNodeId,
+        response: RespondRequest,
+    },
+    /// Actor submitted `Escalate`.
+    Escalated {
+        actor: ActorNodeId,
+        escalation: EscalateRequest,
+    },
+}
+
+/// Bounds governing recursive `jj` `ActorScheduler` fanout, tree depth, and VRAM KV-slot residency.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActorSchedulerConfig {
+    pub max_tree_depth: u32,
+    pub max_concurrent_gpu_slots: usize,
+    pub max_children_per_fork: usize,
+    pub max_total_turns: u32,
+}
+
+impl Default for ActorSchedulerConfig {
+    fn default() -> Self {
+        Self {
+            max_tree_depth: 3,
+            max_concurrent_gpu_slots: 2,
+            max_children_per_fork: 6,
+            max_total_turns: 96,
+        }
+    }
+}
+
+/// Typed `thiserror` v2 error hierarchy for the recursive `jj` `ActorScheduler`.
+#[derive(Debug, Error)]
+pub enum SchedulerError {
+    #[error("unknown actor node `{actor}`")]
+    UnknownActor { actor: ActorNodeId },
+    #[error("duplicate actor node `{actor}`")]
+    DuplicateActor { actor: ActorNodeId },
+    #[error("overlapping owned_paths between `{left}` and `{right}` on `{path}`")]
+    OverlappingOwnedPaths {
+        left: ActorNodeId,
+        right: ActorNodeId,
+        path: WorkspaceRelPath,
+    },
+    #[error("fork depth {requested_depth} exceeds max_tree_depth ({max_tree_depth})")]
+    MaxTreeDepthExceeded {
+        requested_depth: u32,
+        max_tree_depth: u32,
+    },
+    #[error("fork fanout {requested_children} exceeds max_children_per_fork ({max_children_per_fork})")]
+    MaxForkFanoutExceeded {
+        requested_children: usize,
+        max_children_per_fork: usize,
+    },
+    #[error("deadlocked actor tree: all {suspended_actors} active actors are waiting on mailboxes")]
+    DeadlockedActors { suspended_actors: usize },
+    #[error("jj merge conflict integrating child `{child}` into `{parent}`: {detail}")]
+    IntegrationConflict {
+        parent: ActorNodeId,
+        child: ActorNodeId,
+        detail: String,
+    },
+    #[error(transparent)]
+    Harness(#[from] HarnessInternalError),
+    #[error(transparent)]
+    Runtime(#[from] RuntimeError),
+}

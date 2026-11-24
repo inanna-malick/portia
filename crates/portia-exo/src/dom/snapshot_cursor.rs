@@ -1,18 +1,29 @@
-//! Exact unchanged-prefix `TurnBoundarySnapshot` cursor and suffix span coalescer (`ADR-08`, `0` I/O).
+//! Exact unchanged-prefix `TurnBoundarySnapshot` cursor, `4`-token `ShortConv`-collared KV splice
+//! planner (`Collar4SplicePlan`), and suffix span coalescer (`0` I/O).
 
 use super::{ContextNode, ContextTree};
 use crate::error::HarnessInternalError;
-use portia_core::exo::{ReplaySuffixSpan, SnapshotId};
+use portia_core::exo::{
+    Collar4SpliceWireSpec, ExoSpliceRegime, ReplaySuffixSpan, SnapshotId, INKLING_COLLAR_TOKENS,
+};
 use portia_core::hylo::{CollapsibleExt, RoseFrame};
 use portia_core::{CartridgeBank, PenOwner};
 use serde::{Deserialize, Serialize};
 
-/// Exact snapshot rollback + coalesced suffix replay plan passed to `WorkerRequest::ReplayFromSnapshot` (`ADR-08`).
+/// Exact snapshot rollback + coalesced suffix replay plan passed to `WorkerRequest::ReplayFromSnapshot`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotReplayPlan {
     pub snapshot_id: SnapshotId,
     pub prefix_unchanged_tokens: usize,
     pub suffix_spans: Vec<ReplaySuffixSpan>,
+}
+
+/// `4`-token `ShortConv`-collared KV splice plan pairing [`Collar4SpliceWireSpec`] with the
+/// coalesced replacement spans starting from `prefix_unchanged_tokens - collar_tokens`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Collar4SplicePlan {
+    pub wire_spec: Collar4SpliceWireSpec,
+    pub replacement_spans: Vec<ReplaySuffixSpan>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -69,14 +80,6 @@ pub(crate) fn linearize_dom_tree(tree: &ContextTree) -> LinearizedDom {
         let mut cur = LinearizedDom::default();
         match label {
             ContextNode::RootSession => {}
-            ContextNode::Tombstone(stub) => {
-                if let Some(pre) = stub.pre_node_snapshot {
-                    cur.checkpoints.push((cur.segments.len(), pre));
-                }
-                if let Some(post) = stub.post_node_snapshot {
-                    cur.checkpoints.push((cur.segments.len(), post));
-                }
-            }
             ContextNode::Byte0System { tokens, bank, .. } => {
                 cur.push_segment(bank, bank.default_pen_owner(), tokens.as_slice());
             }
@@ -124,25 +127,86 @@ pub(crate) fn linearize_dom_tree(tree: &ContextTree) -> LinearizedDom {
                     cur.checkpoints.push((cur.segments.len(), post));
                 }
             }
-            ContextNode::MutationReceipt(stub) => {
-                if let Some(pre) = stub.pre_node_snapshot {
-                    cur.checkpoints.push((cur.segments.len(), pre));
-                }
-                cur.push_segment(
-                    CartridgeBank::Base,
-                    PenOwner::HarnessPen,
-                    stub.pre_encoded_tokens.as_slice(),
-                );
-                if let Some(post) = stub.post_node_snapshot {
-                    cur.checkpoints.push((cur.segments.len(), post));
-                }
-            }
         }
         for child in children {
             cur.append(child);
         }
         cur
     })
+}
+
+fn slice_spans_from_token_offset(spans: &[ReplaySuffixSpan], start_token: usize) -> Vec<ReplaySuffixSpan> {
+    let mut skipped = 0usize;
+    let mut raw = Vec::new();
+    for span in spans {
+        let end = skipped + span.token_ids.len();
+        if end <= start_token {
+            skipped = end;
+            continue;
+        }
+        let local_start = start_token.saturating_sub(skipped);
+        raw.push(ReplaySuffixSpan {
+            bank: span.bank,
+            pen: span.pen,
+            token_ids: span.token_ids[local_start..].to_vec(),
+        });
+        skipped = end;
+    }
+    coalesce_replay_spans(&raw)
+}
+
+/// Compute a `4`-token `ShortConv`-collared KV splice plan between `before_tree` and `after_tree`
+/// (`TipOfPhaseExact` when pure tail truncation occurs with zero new suffix tokens,
+/// `InteriorCollaredSplice` with `collar_tokens = min(4, prefix_unchanged_tokens)` otherwise).
+#[must_use]
+pub fn compute_collar4_splice_plan(
+    before_tree: &ContextTree,
+    after_tree: &ContextTree,
+) -> Collar4SplicePlan {
+    let before_spans = coalesce_replay_spans(&linearize_dom_tree(before_tree).segments);
+    let after_spans = coalesce_replay_spans(&linearize_dom_tree(after_tree).segments);
+
+    let before_flat: Vec<(CartridgeBank, PenOwner, u32)> = before_spans
+        .iter()
+        .flat_map(|s| s.token_ids.iter().map(move |&t| (s.bank, s.pen, t)))
+        .collect();
+    let after_flat: Vec<(CartridgeBank, PenOwner, u32)> = after_spans
+        .iter()
+        .flat_map(|s| s.token_ids.iter().map(move |&t| (s.bank, s.pen, t)))
+        .collect();
+
+    let prefix_unchanged_tokens = before_flat
+        .iter()
+        .zip(after_flat.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+
+    let has_new_suffix = prefix_unchanged_tokens < after_flat.len();
+    let (regime, collar_tokens) = if !has_new_suffix {
+        (ExoSpliceRegime::TipOfPhaseExact, 0)
+    } else {
+        (
+            ExoSpliceRegime::InteriorCollaredSplice,
+            INKLING_COLLAR_TOKENS.min(prefix_unchanged_tokens),
+        )
+    };
+    let recompute_from = prefix_unchanged_tokens.saturating_sub(collar_tokens);
+    let replacement_spans = if !has_new_suffix {
+        Vec::new()
+    } else {
+        slice_spans_from_token_offset(&after_spans, recompute_from)
+    };
+
+    Collar4SplicePlan {
+        wire_spec: Collar4SpliceWireSpec {
+            regime,
+            prefix_unchanged_tokens,
+            old_suffix_start_token: prefix_unchanged_tokens,
+            new_suffix_start_token: prefix_unchanged_tokens,
+            collar_tokens,
+        },
+        replacement_spans,
+    }
 }
 
 /// Locate the deepest unchanged node-aligned [`SnapshotId`] shared between `before_tree` and
@@ -229,8 +293,6 @@ fn tree_has_unsnapshotted_tail(tree: &ContextTree) -> bool {
         | ContextNode::PinnedFileExcerpt {
             post_node_snapshot, ..
         } => post_node_snapshot.is_none(),
-        ContextNode::MutationReceipt(stub) => stub.post_node_snapshot.is_none(),
-        ContextNode::Tombstone(stub) => stub.post_node_snapshot.is_none(),
         ContextNode::RootSession | ContextNode::Byte0System { .. } => false,
     }
 }
@@ -263,17 +325,9 @@ pub(crate) fn pending_snapshot_replay_plan(
     })
 }
 
-/// Compute a pending tail replay plan when `tree` has un-snapshotted suffix spans or a
-/// pure-tail `Tombstone` after its deepest retained [`SnapshotId`].
-#[must_use]
-#[allow(dead_code)]
-pub(crate) fn pending_tail_replay_plan(tree: &ContextTree) -> Option<SnapshotReplayPlan> {
-    pending_snapshot_replay_plan(tree, false)
-}
-
 /// Stamp `post_replay_snapshot` onto the trailing node of `tree` once consumed so
 /// `take_pending_snapshot_replay` is idempotent across `TurnRecord`, `FoldedSection`,
-/// `PinnedFileExcerpt`, `MutationReceipt`, `Tombstone`, and `UserGoal`.
+/// `PinnedFileExcerpt`, and `UserGoal`.
 pub(crate) fn stamp_tail_post_replay_snapshot(tree: &mut ContextTree, snap: SnapshotId) {
     if let Some(last_child) = tree
         .children
@@ -301,12 +355,6 @@ pub(crate) fn stamp_tail_post_replay_snapshot(tree: &mut ContextTree, snap: Snap
                 post_node_snapshot, ..
             } => {
                 *post_node_snapshot = Some(snap);
-            }
-            ContextNode::MutationReceipt(stub) => {
-                stub.post_node_snapshot = Some(snap);
-            }
-            ContextNode::Tombstone(stub) => {
-                stub.post_node_snapshot = Some(snap);
             }
             ContextNode::RootSession | ContextNode::Byte0System { .. } => {}
         }

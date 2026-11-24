@@ -14,6 +14,6 @@ pub use plan::{
     InklingLayerExpertSpec, InklingMoEWidenPlan, VocabRowPatchSpec,
 };
 pub use tokenizer::{
-    patch_inkling_tokenizer_dir, SpecialTokenRewriteSpec, INKLING_IMAGE_TOKEN_ID,
-    INKLING_UNPADDED_VOCAB_SIZE, INKLING_VOCAB_SIZE,
+    patch_inkling_tokenizer_dir, RewrittenSpecialTokens, SpecialTokenRewriteSpec,
+    INKLING_IMAGE_TOKEN_ID, INKLING_UNPADDED_VOCAB_SIZE, INKLING_VOCAB_SIZE,
 };

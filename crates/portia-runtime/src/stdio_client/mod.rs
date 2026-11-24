@@ -22,8 +22,8 @@ pub use pipes::{
 };
 pub use protocol::{
     CaptureRequest, CaptureValues, CapturedLayerState, ConsumeTokenOutcome, GeneratedSpanOutcome,
-    PrefillOutcome, ReplayedSnapshotOutcome, SampledTokenOutcome, Visit48SidecarOutcome,
-    WorkerRequest, WorkerResponse, WorkerTransport,
+    InactiveSlotsPagedOutcome, PrefillOutcome, ReplayedSnapshotOutcome, SampledTokenOutcome,
+    SplicedKvSlotOutcome, Visit48SidecarOutcome, WorkerRequest, WorkerResponse, WorkerTransport,
 };
 
 use crate::error::{Result, RuntimeError, WorkerLaunchError};
@@ -36,7 +36,8 @@ use portia_compiler::model_identity::{
 };
 use portia_compiler::wire_layer::LayerMap;
 use portia_core::coords::VisitStepIndex;
-use portia_core::exo::{ReplaySuffixSpan, RoutedSpanBranch, SnapshotId, ThinkingSpanSpec};
+use portia_core::exo::{Collar4SpliceWireSpec, KvSlotId, ReplaySuffixSpan, SnapshotId};
+use portia_core::relay::protocol::ExoIsaTurnRequestSpec;
 use portia_core::relay::{BankResolutionPolicy, RelayPhase};
 use portia_core::{
     CartridgeBank, GrammarCartridgeSpec, KvPrefillDisposition, LotlNormalizedWireChunk, Mode,
@@ -449,6 +450,30 @@ impl WorkerTransport for StdioQwenWorkerClient {
         Self::drop_kv_slot(self, kv_slot)
     }
 
+    fn page_inactive_slots(
+        &mut self,
+        active_kv_slots: Vec<KvSlotId>,
+    ) -> Result<InactiveSlotsPagedOutcome> {
+        let req = WorkerRequest::PageInactiveSlots { active_kv_slots };
+        match self.send_raw_rpc_on_slot(None, &req)? {
+            WorkerResponse::InactiveSlotsPaged {
+                paged_to_cpu_slots,
+                resident_gpu_slots,
+            } => Ok(InactiveSlotsPagedOutcome {
+                paged_to_cpu_slots,
+                resident_gpu_slots,
+            }),
+            WorkerResponse::UnknownOp { .. } => Ok(InactiveSlotsPagedOutcome::default()),
+            WorkerResponse::Error { message } => {
+                Err(WorkerFatalError::RemoteWorkerError { message }.into())
+            }
+            other => Err(WorkerFatalError::ProtocolMismatch(format!(
+                "unexpected response to page_inactive_slots: {other:?}"
+            ))
+            .into()),
+        }
+    }
+
     fn prefill(
         &mut self,
         bank: CartridgeBank,
@@ -634,55 +659,17 @@ impl WorkerTransport for StdioQwenWorkerClient {
 
     fn generate_span(
         &mut self,
-        orient_bank: CartridgeBank,
-        thinking_phase: Option<ThinkingSpanSpec>,
-        routed_branches: Vec<RoutedSpanBranch>,
-        temperature: Option<f64>,
-        seed: Option<u64>,
-        save_pre_turn_snapshot: Option<SnapshotId>,
-        save_post_turn_snapshot: Option<SnapshotId>,
+        mut spec: ExoIsaTurnRequestSpec,
         capture: &CaptureRequest,
     ) -> Result<GeneratedSpanOutcome> {
         let eff = self.effective_capture(capture);
-        let req = WorkerRequest::GenerateSpan {
-            orient_bank,
-            thinking_phase,
-            routed_branches,
-            temperature,
-            seed,
-            save_pre_turn_snapshot,
-            save_post_turn_snapshot,
-            capture_sites: eff.sites.clone(),
-            capture_residual: eff.values.includes_residual(),
-        };
+        if spec.capture_sites.is_empty() && !eff.sites.is_empty() {
+            spec.capture_sites = eff.sites.clone();
+            spec.capture_residual = eff.values.includes_residual();
+        }
+        let req = WorkerRequest::GenerateSpan { spec };
         match self.query_stdio_worker(&req)? {
-            WorkerResponse::GeneratedSpan {
-                selected_branch_id,
-                thinking_token_ids,
-                thinking_text,
-                thinking_truncated,
-                thinking_stripped_from_kv,
-                header_token_ids,
-                payload_token_ids,
-                payload_text,
-                close_token_ids,
-                seq_len_after,
-                spans,
-                captured_sites,
-            } => Ok(GeneratedSpanOutcome {
-                selected_branch_id,
-                thinking_token_ids,
-                thinking_text,
-                thinking_truncated,
-                thinking_stripped_from_kv,
-                header_token_ids,
-                payload_token_ids,
-                payload_text,
-                close_token_ids,
-                seq_len_after,
-                spans,
-                captured_sites,
-            }),
+            WorkerResponse::GeneratedSpan { output } => Ok(output),
             other => Err(WorkerFatalError::ProtocolMismatch(format!(
                 "expected GeneratedSpan response, got {other:?}"
             ))
@@ -717,6 +704,32 @@ impl WorkerTransport for StdioQwenWorkerClient {
             }),
             other => Err(WorkerFatalError::ProtocolMismatch(format!(
                 "expected ReplayedFromSnapshot response, got {other:?}"
+            ))
+            .into()),
+        }
+    }
+
+    fn splice_kv_slot(
+        &mut self,
+        splice: Collar4SpliceWireSpec,
+        replacement_spans: Vec<ReplaySuffixSpan>,
+        save_post_splice_snapshot: Option<SnapshotId>,
+    ) -> Result<SplicedKvSlotOutcome> {
+        let req = WorkerRequest::SpliceKvSlot {
+            splice,
+            replacement_spans,
+            save_post_splice_snapshot,
+        };
+        match self.query_stdio_worker(&req)? {
+            WorkerResponse::KvSlotSpliced {
+                receipt,
+                seq_len_after,
+            } => Ok(SplicedKvSlotOutcome {
+                receipt,
+                seq_len_after,
+            }),
+            other => Err(WorkerFatalError::ProtocolMismatch(format!(
+                "expected KvSlotSpliced response, got {other:?}"
             ))
             .into()),
         }

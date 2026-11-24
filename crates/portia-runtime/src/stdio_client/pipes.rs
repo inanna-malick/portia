@@ -4,26 +4,25 @@
 
 use super::mount_state::{MountedCartridgeState, RuntimeProvenance};
 use super::protocol::{
-    CaptureRequest, CapturedLayerState, ConsumeTokenOutcome, GeneratedSpanOutcome, PrefillOutcome,
-    ReplayedSnapshotOutcome, SampledTokenOutcome, Visit48SidecarOutcome, WorkerRequest,
-    WorkerResponse, WorkerTransport,
+    CaptureRequest, CapturedLayerState, ConsumeTokenOutcome, GeneratedSpanOutcome,
+    InactiveSlotsPagedOutcome, PrefillOutcome, ReplayedSnapshotOutcome, SampledTokenOutcome,
+    SplicedKvSlotOutcome, Visit48SidecarOutcome, WorkerRequest, WorkerResponse, WorkerTransport,
 };
 use super::StdioQwenWorkerClient;
 use crate::error::{Result, WorkerFatalError, WorkerLaunchError};
-use portia_compiler::wire::{
-    WireBisimulationReceipt, WireCartridgeHeader, WireSlotEntryJson, MAX_WIDENED_SLOTS,
-};
-use portia_compiler::wire_layer::{LayerMap, SiteMap};
+use portia_compiler::wire::WireSiteCartridgeManifestJson;
+use portia_compiler::wire_layer::LayerMap;
 use portia_core::coords::VisitStepIndex;
-use portia_core::exo::{ReplaySuffixSpan, RoutedSpanBranch, SnapshotId, ThinkingSpanSpec};
+use portia_core::exo::{Collar4SpliceWireSpec, KvSlotId, ReplaySuffixSpan, SnapshotId};
+use portia_core::relay::protocol::ExoIsaTurnRequestSpec;
 use portia_core::relay::{BankResolutionPolicy, RelayPhase};
 use portia_core::{
-    CartridgeBank, CheckpointCompatibilityKey, GrammarCartridgeSpec, KvPrefillDisposition,
-    LayerIndex, LotlNormalizedWireChunk, Mode, PenOwner, WireBankKey,
+    CartridgeBank, GrammarCartridgeSpec, KvPrefillDisposition, LayerIndex, LotlNormalizedWireChunk,
+    Mode, PenOwner,
 };
-use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read};
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::process::{ChildStderr, ChildStdout, Command};
 use std::sync::mpsc::{self, Receiver};
@@ -76,93 +75,36 @@ pub(super) fn apply_runtime_ld_library_path(cmd: &mut Command) {
     }
 }
 
-/// Runtime-local site-aware manifest probe accepting both single-pass `"22"` keys and recurrent
-/// `"17@2"` site keys (`ADR-03`) without altering `portia-compiler`'s `WireCartridgeManifestJson`.
-#[derive(Debug, Clone, Deserialize)]
-pub(super) struct SiteAwareCartridgeProbe {
-    #[serde(default)]
-    pub(super) header: Option<WireCartridgeHeader>,
-    #[serde(default)]
-    pub(super) model_id: Option<String>,
-    #[serde(default)]
-    pub(super) checkpoint_compatibility: Option<CheckpointCompatibilityKey>,
-    pub(super) base_intermediate_size: usize,
-    pub(super) widened_slots: usize,
-    #[serde(default, with = "portia_compiler::wire_layer::banks_keyed_by_site")]
-    pub(super) banks: BTreeMap<WireBankKey, SiteMap<Vec<WireSlotEntryJson>>>,
-    #[serde(default, with = "portia_compiler::wire_layer::keyed_by_site")]
-    pub(super) permanent_static: SiteMap<Vec<WireSlotEntryJson>>,
-    #[serde(default)]
-    pub(super) mode_grammars: BTreeMap<Mode, GrammarCartridgeSpec>,
-    #[serde(default)]
-    pub(super) bisimulation_receipt: Option<WireBisimulationReceipt>,
-}
+/// Runtime-local site-aware manifest probe delegating directly to
+/// [`portia_compiler::wire::WireSiteCartridgeManifestJson`] (`ADR-03`).
+#[derive(Debug, Clone)]
+pub(super) struct SiteAwareCartridgeProbe(pub(super) WireSiteCartridgeManifestJson);
 
-#[derive(Debug, thiserror::Error)]
-pub(super) enum CartridgeProbeError {
-    #[error(transparent)]
-    Json(#[from] serde_json::Error),
-    #[error("conflicting or empty cartridge model identities")]
-    ConflictingModelIdentities,
-    #[error(transparent)]
-    Compatibility(#[from] portia_core::ProvenanceError),
-    #[error("widened_slots ({widened_slots}) must be in 1..={max_slots} and base_intermediate_size ({base_intermediate_size}) must be > 0")]
-    InvalidSlotWidths {
-        widened_slots: usize,
-        max_slots: usize,
-        base_intermediate_size: usize,
-    },
-    #[error("{scope} site {site} carries an empty slot entry list")]
-    EmptySiteEntries { scope: String, site: String },
-    #[error("{scope} slot [{slot_lo}, {slot_hi}) out of [{base_m}, {max_slot})")]
-    SlotRangeOutOfBounds {
-        scope: String,
-        slot_lo: usize,
-        slot_hi: usize,
-        base_m: usize,
-        max_slot: usize,
-    },
-    #[error(transparent)]
-    SlotDimensions(#[from] portia_compiler::error::V2CompilerError),
-    #[error("slot {slot} collision in {scope} site {site}")]
-    SlotCollision {
-        slot: usize,
-        scope: String,
-        site: String,
-    },
-    #[error("manifest must contain at least one non-empty slot entry in permanent_static or banks")]
-    EmptyManifestWithReceipt,
-    #[error("manifest carries a failing bisimulation_receipt (bisimulation_holds() == false)")]
-    FailingBisimulationReceipt,
+impl Deref for SiteAwareCartridgeProbe {
+    type Target = WireSiteCartridgeManifestJson;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
 }
 
 impl SiteAwareCartridgeProbe {
-    pub(super) fn from_json_str(raw: &str) -> std::result::Result<Self, CartridgeProbeError> {
-        let parsed: Self = serde_json::from_str(raw)?;
-        parsed.verify_schema_integrity()?;
-        Ok(parsed)
+    pub(super) fn from_json_str(
+        raw: &str,
+    ) -> std::result::Result<Self, portia_compiler::error::V2CompilerError> {
+        WireSiteCartridgeManifestJson::from_json_str(raw).map(Self)
     }
 
-    pub(super) fn model_family(&self) -> std::result::Result<Option<&str>, CartridgeProbeError> {
-        let mut family = None;
-        for id in [
-            self.header.as_ref().map(|h| h.model_family.as_str()),
-            self.model_id.as_deref(),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if id.trim().is_empty() || family.is_some_and(|prev| prev != id) {
-                return Err(CartridgeProbeError::ConflictingModelIdentities);
-            }
-            family = Some(id);
-        }
-        Ok(family)
+    pub(super) fn model_family(
+        &self,
+    ) -> std::result::Result<Option<&str>, portia_compiler::error::V2CompilerError> {
+        self.0.model_family()
     }
 
     pub(super) fn has_nonzero_visit_sites(&self) -> bool {
-        self.permanent_static.keys().any(|k| k.visit.get() > 0)
+        self.0.permanent_static.keys().any(|k| k.visit.get() > 0)
             || self
+                .0
                 .banks
                 .values()
                 .flat_map(|sites| sites.keys())
@@ -170,109 +112,7 @@ impl SiteAwareCartridgeProbe {
     }
 
     pub(super) fn available_banks(&self) -> BTreeSet<CartridgeBank> {
-        self.banks.keys().map(|k| k.bank()).collect()
-    }
-
-    fn verify_schema_integrity(&self) -> std::result::Result<(), CartridgeProbeError> {
-        self.model_family()?;
-        if let Some(compat) = &self.checkpoint_compatibility {
-            compat.validate()?;
-        }
-        if self.widened_slots == 0
-            || self.widened_slots > MAX_WIDENED_SLOTS
-            || self.base_intermediate_size == 0
-        {
-            return Err(CartridgeProbeError::InvalidSlotWidths {
-                widened_slots: self.widened_slots,
-                max_slots: MAX_WIDENED_SLOTS,
-                base_intermediate_size: self.base_intermediate_size,
-            });
-        }
-        let base_m = self.base_intermediate_size;
-        let max_slot = base_m + self.widened_slots;
-        let mut inferred_d: Option<usize> = None;
-        let mut static_by_site: SiteMap<BTreeSet<usize>> = BTreeMap::new();
-        let mut total_slot_entries = 0usize;
-
-        for (s_key, entries) in &self.permanent_static {
-            if entries.is_empty() {
-                return Err(CartridgeProbeError::EmptySiteEntries {
-                    scope: "permanent_static".to_string(),
-                    site: s_key.to_string(),
-                });
-            }
-            let used = static_by_site.entry(*s_key).or_default();
-            for e in entries {
-                if e.slot_lo < base_m || e.slot_hi > max_slot || e.slot_lo >= e.slot_hi {
-                    return Err(CartridgeProbeError::SlotRangeOutOfBounds {
-                        scope: "permanent_static".to_string(),
-                        slot_lo: e.slot_lo,
-                        slot_hi: e.slot_hi,
-                        base_m,
-                        max_slot,
-                    });
-                }
-                let d = *inferred_d.get_or_insert(e.w_down.len());
-                e.verify_dimensions(d)?;
-                for s in e.slot_lo..e.slot_hi {
-                    if !used.insert(s) {
-                        return Err(CartridgeProbeError::SlotCollision {
-                            slot: s,
-                            scope: "permanent_static".to_string(),
-                            site: s_key.to_string(),
-                        });
-                    }
-                }
-                total_slot_entries += 1;
-            }
-        }
-
-        for (bank_key, sites) in &self.banks {
-            let scope = format!("bank {bank_key}");
-            for (s_key, entries) in sites {
-                if entries.is_empty() {
-                    return Err(CartridgeProbeError::EmptySiteEntries {
-                        scope: scope.clone(),
-                        site: s_key.to_string(),
-                    });
-                }
-                let mut used = BTreeSet::new();
-                let st_slots = static_by_site.get(s_key);
-                for e in entries {
-                    if e.slot_lo < base_m || e.slot_hi > max_slot || e.slot_lo >= e.slot_hi {
-                        return Err(CartridgeProbeError::SlotRangeOutOfBounds {
-                            scope: scope.clone(),
-                            slot_lo: e.slot_lo,
-                            slot_hi: e.slot_hi,
-                            base_m,
-                            max_slot,
-                        });
-                    }
-                    let d = *inferred_d.get_or_insert(e.w_down.len());
-                    e.verify_dimensions(d)?;
-                    for s in e.slot_lo..e.slot_hi {
-                        if !used.insert(s) || st_slots.is_some_and(|st| st.contains(&s)) {
-                            return Err(CartridgeProbeError::SlotCollision {
-                                slot: s,
-                                scope: scope.clone(),
-                                site: s_key.to_string(),
-                            });
-                        }
-                    }
-                    total_slot_entries += 1;
-                }
-            }
-        }
-
-        if let Some(rcpt) = &self.bisimulation_receipt {
-            if total_slot_entries == 0 {
-                return Err(CartridgeProbeError::EmptyManifestWithReceipt);
-            }
-            if !rcpt.compute_acceptance().all_passed() {
-                return Err(CartridgeProbeError::FailingBisimulationReceipt);
-            }
-        }
-        Ok(())
+        self.0.banks.keys().map(|k| k.bank()).collect()
     }
 }
 
@@ -292,7 +132,7 @@ pub(super) fn load_manifest_mode_grammars_and_banks(
         }
     })?;
     let banks = probe.available_banks();
-    Ok((probe.mode_grammars, banks))
+    Ok((probe.0.mode_grammars, banks))
 }
 
 pub(super) fn merge_legacy_capture(
@@ -585,6 +425,17 @@ impl WorkerTransport for SharedStdioWorkerHandle {
             .drop_kv_slot(target)
     }
 
+    fn page_inactive_slots(
+        &mut self,
+        active_kv_slots: Vec<KvSlotId>,
+    ) -> Result<InactiveSlotsPagedOutcome> {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        WorkerTransport::page_inactive_slots(&mut *guard, active_kv_slots)
+    }
+
     fn prefill(
         &mut self,
         bank: CartridgeBank,
@@ -808,13 +659,7 @@ impl WorkerTransport for SharedStdioWorkerHandle {
 
     fn generate_span(
         &mut self,
-        orient_bank: CartridgeBank,
-        thinking_phase: Option<ThinkingSpanSpec>,
-        routed_branches: Vec<RoutedSpanBranch>,
-        temperature: Option<f64>,
-        seed: Option<u64>,
-        save_pre_turn_snapshot: Option<SnapshotId>,
-        save_post_turn_snapshot: Option<SnapshotId>,
+        mut spec: ExoIsaTurnRequestSpec,
         capture: &CaptureRequest,
     ) -> Result<GeneratedSpanOutcome> {
         let eff = if capture.is_empty() {
@@ -822,17 +667,11 @@ impl WorkerTransport for SharedStdioWorkerHandle {
         } else {
             capture
         };
-        let req = WorkerRequest::GenerateSpan {
-            orient_bank,
-            thinking_phase,
-            routed_branches,
-            temperature,
-            seed,
-            save_pre_turn_snapshot,
-            save_post_turn_snapshot,
-            capture_sites: eff.sites.clone(),
-            capture_residual: eff.values.includes_residual(),
-        };
+        if spec.capture_sites.is_empty() && !eff.sites.is_empty() {
+            spec.capture_sites = eff.sites.clone();
+            spec.capture_residual = eff.values.includes_residual();
+        }
+        let req = WorkerRequest::GenerateSpan { spec };
         let resp = {
             let mut guard = self
                 .inner
@@ -841,33 +680,7 @@ impl WorkerTransport for SharedStdioWorkerHandle {
             guard.query_stdio_worker_on_slot(Some(&self.kv_slot), &req)?
         };
         match resp {
-            WorkerResponse::GeneratedSpan {
-                selected_branch_id,
-                thinking_token_ids,
-                thinking_text,
-                thinking_truncated,
-                thinking_stripped_from_kv,
-                header_token_ids,
-                payload_token_ids,
-                payload_text,
-                close_token_ids,
-                seq_len_after,
-                spans,
-                captured_sites,
-            } => Ok(GeneratedSpanOutcome {
-                selected_branch_id,
-                thinking_token_ids,
-                thinking_text,
-                thinking_truncated,
-                thinking_stripped_from_kv,
-                header_token_ids,
-                payload_token_ids,
-                payload_text,
-                close_token_ids,
-                seq_len_after,
-                spans,
-                captured_sites,
-            }),
+            WorkerResponse::GeneratedSpan { output } => Ok(output),
             other => Err(WorkerFatalError::ProtocolMismatch(format!(
                 "expected GeneratedSpan response, got {other:?}"
             ))
@@ -909,6 +722,39 @@ impl WorkerTransport for SharedStdioWorkerHandle {
             }),
             other => Err(WorkerFatalError::ProtocolMismatch(format!(
                 "expected ReplayedFromSnapshot response, got {other:?}"
+            ))
+            .into()),
+        }
+    }
+
+    fn splice_kv_slot(
+        &mut self,
+        splice: Collar4SpliceWireSpec,
+        replacement_spans: Vec<ReplaySuffixSpan>,
+        save_post_splice_snapshot: Option<SnapshotId>,
+    ) -> Result<SplicedKvSlotOutcome> {
+        let req = WorkerRequest::SpliceKvSlot {
+            splice,
+            replacement_spans,
+            save_post_splice_snapshot,
+        };
+        let resp = {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.query_stdio_worker_on_slot(Some(&self.kv_slot), &req)?
+        };
+        match resp {
+            WorkerResponse::KvSlotSpliced {
+                receipt,
+                seq_len_after,
+            } => Ok(SplicedKvSlotOutcome {
+                receipt,
+                seq_len_after,
+            }),
+            other => Err(WorkerFatalError::ProtocolMismatch(format!(
+                "expected KvSlotSpliced response, got {other:?}"
             ))
             .into()),
         }

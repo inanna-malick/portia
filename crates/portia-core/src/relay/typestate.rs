@@ -294,7 +294,7 @@ pub fn verify_single_pen_schedule(spans: &[PenSpanRecord]) -> Result<(), CorePro
             RelayPhase::ThinkingBody | RelayPhase::PostThinkingPrefill => {
                 return Err(violation(
                     idx,
-                    format!("{:?} is valid only on InklingTmlV0Protocol", span.phase),
+                    format!("{:?} is valid only on InklingExoIsaProtocol", span.phase),
                 ));
             }
         }

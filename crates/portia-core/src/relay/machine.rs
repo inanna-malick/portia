@@ -1,8 +1,9 @@
 //! `RelayMachine<P>` runtime state automaton implementing `HarnessPen -> RouterPen -> PayloadPen`
-//! across `QwenChatMlProtocol` (token-stepped) and `InklingTmlV0Protocol` (1-RTT span RPC, `ADR-01`).
+//! across `QwenChatMlProtocol` (token-stepped) and `InklingExoIsaProtocol` (Option C 1-RTT span RPC).
 
 use super::protocol::{
-    InklingSpanTurnOutput, InklingTmlV0Protocol, InklingTurnSpec, QwenChatMlProtocol, WireProtocol,
+    ExoIsaTurnOutput, ExoIsaTurnRequestSpec, InklingExoIsaProtocol, QwenChatMlProtocol,
+    WireProtocol,
 };
 use super::{
     BankResolutionPolicy, CompletedRelayTurn, GrammarCartridgeSpec, NonEmptyLiterals,
@@ -34,26 +35,30 @@ impl Default for RelayMachine<QwenChatMlProtocol> {
     }
 }
 
-impl RelayMachine<InklingTmlV0Protocol> {
-    /// Construct an `InklingTmlV0Protocol` relay bound to `bank_resolution` and `spec`.
+impl RelayMachine<InklingExoIsaProtocol> {
+    /// Construct an `InklingExoIsaProtocol` relay bound to `bank_resolution` and `spec`.
     #[must_use]
-    pub fn new_inkling(bank_resolution: BankResolutionPolicy, spec: InklingTurnSpec) -> Self {
-        let mut s = InklingTmlV0Protocol::initial_state(bank_resolution);
+    pub fn new_inkling(
+        bank_resolution: BankResolutionPolicy,
+        spec: ExoIsaTurnRequestSpec,
+    ) -> Self {
+        let mut s = InklingExoIsaProtocol::initial_state(bank_resolution);
         s.spec = Some(spec);
         Self { state: s }
     }
 
-    /// Complete an `InklingTmlV0Protocol` 1-RTT span turn from `output`.
+    /// Complete an `InklingExoIsaProtocol` Option C span turn from `output`.
     pub fn complete_span_turn(
         self,
-        output: InklingSpanTurnOutput,
-    ) -> Result<CompletedRelayTurn<InklingTmlV0Protocol>, CoreProtocolError> {
+        output: ExoIsaTurnOutput,
+    ) -> Result<CompletedRelayTurn<InklingExoIsaProtocol>, CoreProtocolError> {
         let spec = self.state.spec.ok_or_else(|| {
             CoreProtocolError::BoundaryViolation(
-                "InklingTmlV0Protocol turn finalized without bound InklingTurnSpec".to_string(),
+                "InklingExoIsaProtocol turn finalized without bound ExoIsaTurnRequestSpec"
+                    .to_string(),
             )
         })?;
-        InklingTmlV0Protocol::finalize_span_output(&self.state.bank_resolution, &spec, output)
+        InklingExoIsaProtocol::finalize_span_output(&self.state.bank_resolution, &spec, output)
     }
 }
 

@@ -265,6 +265,7 @@ impl ContainerGuestClient {
             other @ (GuestOpReply::ReadDone { .. }
             | GuestOpReply::RgDone { .. }
             | GuestOpReply::EditDone { .. }
+            | GuestOpReply::PythonDone(_)
             | GuestOpReply::CommandDone(_)
             | GuestOpReply::DirModesCaptured { .. }
             | GuestOpReply::DirModesRestored

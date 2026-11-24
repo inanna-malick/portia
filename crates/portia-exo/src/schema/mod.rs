@@ -1,6 +1,6 @@
 //! `JsonSchemaFrame<A>: recursion::MappableFrame` recursive functor and `SchemaNode` fixpoint
-//! powering single-source tool declarations, Held-Karp $2^N$ `.lark` grammars, and `proptest`
-//! payload generators (`ADR-06`: `0` I/O).
+//! powering single-source `13`-channel tool declarations, Held-Karp $2^N$ `.lark` grammars, and
+//! `proptest` payload generators (`0` I/O).
 
 pub mod declare_algebra;
 pub mod defs;
@@ -8,12 +8,12 @@ pub mod lark_algebra;
 #[cfg(any(test, feature = "proptest-support"))]
 pub mod proptest_support;
 
-pub use declare_algebra::{render_wave1_tool_declare_json, EXO_WAVE1_TOOL_DECLARE_JSON};
-pub use defs::{all_wave1_tool_schemas, wave1_tool_schema};
+pub use declare_algebra::{render_exo_tool_declare_json, EXO_TOOL_DECLARE_JSON};
+pub use defs::{all_exo_tool_schemas, exo_tool_schema};
 pub use lark_algebra::{compile_tool_unordered_lark, UnorderedJsonObjectLark};
 
 use crate::error::ModelVisibleToolError;
-use crate::types::ExoTool;
+use portia_core::exo::ExoChannel;
 use recursion::{Collapsible, MappableFrame};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -38,7 +38,7 @@ impl<A> ObjectProperty<A> {
     }
 }
 
-/// Base functor for JSON Schema ASTs (`ADR-06`, `ADR-13`).
+/// Base functor for JSON Schema ASTs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum JsonSchemaFrame<A> {
     Null,
@@ -238,18 +238,18 @@ impl Collapsible for SchemaNode {
     }
 }
 
-/// Complete single-source tool schema pairing [`ExoTool`] identity with its argument [`SchemaNode`].
+/// Complete single-source tool schema pairing [`ExoChannel`] identity with its argument [`SchemaNode`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolSchemaDef {
-    pub tool: ExoTool,
+    pub channel: ExoChannel,
     pub description: &'static str,
     pub args_schema: SchemaNode,
 }
 
-/// Unified single-source contract (`ADR-13`) binding every tool's Byte-0 `tool_declare` entry,
+/// Unified single-source contract binding every `ExoChannel` opcode's Byte-0 `tool_declare` entry,
 /// Held-Karp $2^N$ `.lark` grammar, strict duplicate-key-rejecting parser, and `proptest` generator.
 pub trait ExoToolSpec: Sized {
-    const TOOL: ExoTool;
+    const CHANNEL: ExoChannel;
     const DESCRIPTION: &'static str;
 
     fn args_schema() -> SchemaNode;
@@ -257,7 +257,7 @@ pub trait ExoToolSpec: Sized {
     #[must_use]
     fn schema_def() -> ToolSchemaDef {
         ToolSchemaDef {
-            tool: Self::TOOL,
+            channel: Self::CHANNEL,
             description: Self::DESCRIPTION,
             args_schema: Self::args_schema(),
         }

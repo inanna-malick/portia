@@ -3,7 +3,7 @@
 
 use crate::env::{AskWidgetKind, EpisodeObservation};
 use crate::stdio_client::RuntimeProvenance;
-use portia_core::relay::protocol::{InklingTurnAction, QwenChatMlProtocol, WireProtocol};
+use portia_core::relay::protocol::{ExoIsaTurnAction, QwenChatMlProtocol, WireProtocol};
 use portia_core::relay::TypedTurnAction;
 use portia_core::{ExoChannel, Mode, WriteConfirmState};
 use serde::{Deserialize, Serialize};
@@ -118,7 +118,7 @@ pub enum SessionRunError {
 }
 
 /// Mode/channel cycle policy implemented by [`Mode`] (`QwenChatMlProtocol`) and
-/// [`ExoChannel`] (`InklingTmlV0Protocol`).
+/// [`ExoChannel`] (`InklingExoIsaProtocol`).
 pub trait CycleModePolicy: Copy + Ord + Eq + std::fmt::Debug {
     fn max_occurrences_per_epoch(self) -> usize;
     fn is_verification_read_mode(self) -> bool;
@@ -167,7 +167,6 @@ impl CycleModePolicy for ExoChannel {
             Self::Fork
             | Self::Bash
             | Self::Rewind
-            | Self::BroadcastPeer
             | Self::MsgSubagent
             | Self::MsgParent
             | Self::Respond
@@ -409,7 +408,7 @@ pub fn summarize_session_outcome<Obs: EpisodeObservation>(
 }
 
 /// Protocol-polymorphic [`SessionSummaryReceipt`] computation supporting both
-/// `QwenChatMlProtocol` and `InklingTmlV0Protocol` (`Exo`).
+/// `QwenChatMlProtocol` and `InklingExoIsaProtocol` (`Exo`).
 #[must_use]
 pub(crate) fn summarize_protocol_session_outcome<P: WireProtocol, Obs: EpisodeObservation<P>>(
     events: &[SessionEvent<Obs, P>],
@@ -448,19 +447,14 @@ pub(crate) fn summarize_protocol_session_outcome<P: WireProtocol, Obs: EpisodeOb
         None => (false, false),
         Some(ev) => {
             let mode_any: &dyn Any = &ev.mode;
-            let action_any: &dyn Any = &ev.action;
             if let Some(&m) = mode_any.downcast_ref::<Mode>() {
                 (
                     m == Mode::Result || ev.observation.is_chat_continuation(),
                     m == Mode::Abstain,
                 )
             } else if let Some(&ch) = mode_any.downcast_ref::<ExoChannel>() {
-                let is_text_reply = matches!(
-                    action_any.downcast_ref::<InklingTurnAction>(),
-                    Some(InklingTurnAction::AssistantText { .. })
-                );
                 (
-                    ((ch == ExoChannel::Respond || is_text_reply) && ev.observation.is_ok())
+                    (ch == ExoChannel::Respond && ev.observation.is_ok())
                         || ev.observation.is_chat_continuation(),
                     ch == ExoChannel::Escalate && ev.observation.is_ok(),
                 )
@@ -489,10 +483,10 @@ pub(crate) fn summarize_protocol_session_outcome<P: WireProtocol, Obs: EpisodeOb
     };
 
     let final_answer = if reached_terminal {
-        last_event.and_then(|ev| {
+        last_event.map(|ev| {
             let action_any: &dyn Any = &ev.action;
             if let Some(qwen_act) = action_any.downcast_ref::<TypedTurnAction>() {
-                Some(match qwen_act {
+                match qwen_act {
                     TypedTurnAction::SubmitResult { payload } => serde_json::json!(payload),
                     TypedTurnAction::AbstainTask { abstain_json } => abstain_json.clone(),
                     TypedTurnAction::ProbeSchema { .. }
@@ -502,19 +496,12 @@ pub(crate) fn summarize_protocol_session_outcome<P: WireProtocol, Obs: EpisodeOb
                         serde_json::from_str::<serde_json::Value>(&ev.payload)
                             .unwrap_or_else(|_| serde_json::Value::String(ev.payload.clone()))
                     }
-                })
-            } else if let Some(ink_act) = action_any.downcast_ref::<InklingTurnAction>() {
-                match ink_act {
-                    InklingTurnAction::ToolJson { call, .. } => serde_json::to_value(&call.args).ok(),
-                    InklingTurnAction::AssistantText { text } => {
-                        Some(serde_json::Value::String(text.clone()))
-                    }
-                    InklingTurnAction::ToolText { source, .. } => {
-                        Some(serde_json::Value::String(source.clone()))
-                    }
                 }
+            } else if let Some(exo_act) = action_any.downcast_ref::<ExoIsaTurnAction>() {
+                serde_json::from_str::<serde_json::Value>(&exo_act.raw_payload)
+                    .unwrap_or_else(|_| serde_json::Value::String(exo_act.raw_payload.clone()))
             } else {
-                Some(serde_json::Value::String(ev.payload.clone()))
+                serde_json::Value::String(ev.payload.clone())
             }
         })
     } else {

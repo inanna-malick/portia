@@ -46,33 +46,37 @@ pub use domain::{
     TypedRelation, WriteConfirmParseError, WriteConfirmReply, WriteConfirmState,
 };
 pub use exo::{
-    validate_framed_wire, ExoChannel, ExoForkKind, ExoRoleEnvelope, FramedWireTokens, MilliScalar,
-    PlainBpeTokens, ReplaySuffixSpan, RoutedSpanBranch, SnapshotId, ThinkingSpanSpec,
-    TmlReasoningEffort, TmlRouteTag, TmlToolCallWire, TokenFramingError, DEFAULT_EXO_KERNEL_CARD,
-    EXO_TOOL_DECLARE_XML, INKLING_NATURAL_VOCAB_LIMIT, INKLING_SWA_WINDOW_TOKENS,
-    INKLING_UNPADDED_VOCAB_SIZE, INKLING_VOCAB_SIZE, MAX_INKLING_THINKING_SPAN_TOKENS,
-    TOK_CONTENT_IMAGE, TOK_CONTENT_TEXT, TOK_CONTENT_THINKING, TOK_CONTENT_TOOL_ERROR,
-    TOK_CONTENT_XML, TOK_END_MESSAGE, TOK_IMAGE_PLACEHOLDER, TOK_INVOKE_TOOL_JSON,
-    TOK_INVOKE_TOOL_TEXT, TOK_MESSAGE_MODEL, TOK_MESSAGE_SYSTEM, TOK_MESSAGE_TOOL,
-    TOK_MESSAGE_USER, TOK_MODEL_END_SAMPLING,
+    decode_strict_json_object, validate_framed_wire, Collar4SpliceWireSpec, ExoChannel,
+    ExoForkKind, ExoIsaBranchSpec, ExoPlanGearShiftSpec, ExoRoleEnvelope, ExoSamplingParams,
+    ExoSpliceReceipt, ExoSpliceRegime, FramedWireTokens, KvSlotId, MilliScalar, PlainBpeTokens,
+    ReplaySuffixSpan, SnapshotId, TmlReasoningEffort, TmlRouteTag, TokenFramingError,
+    Visit41DeflationWireSpec, DEFAULT_EXO_KERNEL_CARD, DEFAULT_EXO_MAX_TURN_TOKENS,
+    EXO_TOOL_DECLARE_XML, INKLING_COLLAR_TOKENS, INKLING_NATURAL_VOCAB_LIMIT,
+    INKLING_SWA_WINDOW_TOKENS, INKLING_UNPADDED_VOCAB_SIZE, INKLING_VOCAB_SIZE, TOK_CONTENT_IMAGE,
+    TOK_CONTENT_TEXT, TOK_CONTENT_THINKING, TOK_CONTENT_TOOL_ERROR, TOK_CONTENT_XML,
+    TOK_END_MESSAGE, TOK_IMAGE_PLACEHOLDER, TOK_INVOKE_TOOL_JSON, TOK_INVOKE_TOOL_TEXT,
+    TOK_MESSAGE_MODEL, TOK_MESSAGE_SYSTEM, TOK_MESSAGE_TOOL, TOK_MESSAGE_USER,
+    TOK_MODEL_END_SAMPLING,
 };
 pub use machine::{
     escape_json_angle_brackets_for_wire, AskWidgetKind, BoxedEnvError, CoalgebraDomainEnv,
-    EpisodeObservation, IndexedContinuation, ObservationWireChunk, ReplayFromSnapshotDemand,
-    ReplayFromSnapshotReply, TurnCoalgebraStep, TurnStepDisposition,
+    EpisodeObservation, GenerateSpanDemand, GenerateSpanReply, IndexedContinuation,
+    ObservationWireChunk, ReplayFromSnapshotDemand, ReplayFromSnapshotReply, TurnCoalgebraStep,
+    TurnStepDisposition,
 };
 pub use mount_policy::{
-    CartridgeBank, MountPolicy, PenOwner, PrefillSegmentKind, RoleStance, WireBankKey,
+    CartridgeBank, ExoRoleStance, MountPolicy, PenOwner, PrefillSegmentKind, WireBankKey,
 };
 pub use provenance::{
     ArtifactKind, ArtifactProvenanceRecord, AxisMismatch, CheckpointCompatibilityKey,
     CompatibilityAxis, ComputeDtype, ProvenanceAttestation, ProvenanceError,
 };
 pub use relay::{
-    EmptyLiteralSet, GrammarCartridgeSpec, InklingTmlV0Protocol, KvPrefillDisposition,
-    LegalModeSet, LotlNormalizedWireChunk, NonEmptyLiterals, PayloadGrammarAutomaton,
-    PlannedTrunkStep, QwenChatMlProtocol, SpanCartridge, SpanGrammarSource,
-    UnconstrainedGrammarCartridge, WireModeLabel, WireProtocol,
+    EmptyLiteralSet, ExoIsaTurnAction, ExoIsaTurnOutput, ExoIsaTurnRequestSpec,
+    GrammarCartridgeSpec, InklingExoIsaProtocol, KvPrefillDisposition, LegalModeSet,
+    LotlNormalizedWireChunk, NonEmptyLiterals, PayloadGrammarAutomaton, PlannedTrunkStep,
+    QwenChatMlProtocol, SpanCartridge, SpanGrammarSource, UnconstrainedGrammarCartridge,
+    WireModeLabel, WireProtocol,
 };
 
 /// The canonical 6-mode epistemic action vocabulary (`PROBE, READ, ASK, WRITE, RESULT, ABSTAIN`).

@@ -246,6 +246,8 @@ pub(crate) fn assemble_compiled_circuit(
         widened_slots: geom.widened_slot_capacity,
         banks,
         permanent_static,
+        vocab_patches: Vec::new(),
+        softcapped_swiglu: None,
         mode_grammars,
         bisimulation_receipt: Some(receipt),
     };

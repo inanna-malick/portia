@@ -1,13 +1,13 @@
-//! Wave-1 tool execution combinators over [`super::JjSandbox`] and [`super::GuestExecPort`]
-//! (`ADR-02`, `ADR-07`, `ADR-09`).
+//! Tool execution combinators over [`super::JjSandbox`] and [`super::GuestExecPort`].
 
 use super::guest_protocol::{GuestExecPort, GuestOp, GuestOpReply};
 use super::jj_dag::JjSandbox;
 use crate::error::{HarnessInternalError, ModelVisibleToolError};
 use crate::types::{
-    BashRequest, CommitRequest, EditRequest, ExoTool, ExoToolCall, ExoToolOutcome, OwnedPathSet,
-    ReadRequest, RespondRequest, RewindRequest, RgRequest, TurnId, WorkspaceRelPath,
+    BashRequest, CommitRequest, EditRequest, ExoToolCall, ExoToolOutcome, OwnedPathSet,
+    PythonRequest, ReadRequest, RespondRequest, RewindRequest, RgRequest, TurnId, WorkspaceRelPath,
 };
+use portia_core::exo::ExoChannel;
 use std::collections::BTreeMap;
 
 const DEFAULT_BASH_TIMEOUT_MS: u64 = 120_000;
@@ -76,6 +76,7 @@ async fn changed_paths_between_commits<P: GuestExecPort>(
         | GuestOpReply::ReadDone { .. }
         | GuestOpReply::RgDone { .. }
         | GuestOpReply::EditDone { .. }
+        | GuestOpReply::PythonDone(_)
         | GuestOpReply::DirModesCaptured { .. }
         | GuestOpReply::DirModesRestored
         | GuestOpReply::Cancelled { .. }
@@ -85,8 +86,9 @@ async fn changed_paths_between_commits<P: GuestExecPort>(
     }
 }
 
-/// Dispatch a validated non-`Fold` [`ExoToolCall`] against `sandbox` (`Fold` is evaluated purely
-/// over [`crate::dom::ContextTree`] via [`crate::dom::evaluate_fold_program`]).
+/// Dispatch a single-workspace [`ExoToolCall`] against `sandbox` (`Fold` is evaluated purely over
+/// [`crate::dom::ContextTree`]; `Fork`, `MsgSubagent`, `MsgParent`, and `Escalate` are routed by
+/// `ActorScheduler`).
 pub async fn execute_exo_tool_call<P: GuestExecPort>(
     sandbox: &mut JjSandbox<P>,
     turn_id: TurnId,
@@ -97,11 +99,21 @@ pub async fn execute_exo_tool_call<P: GuestExecPort>(
         ExoToolCall::Rg(req) => exec_rg(sandbox, req).await,
         ExoToolCall::Edit(req) => exec_edit(sandbox, req).await,
         ExoToolCall::Bash(req) => exec_bash(sandbox, req).await,
+        ExoToolCall::Python(req) => exec_python(sandbox, req).await,
         ExoToolCall::Commit(req) => exec_commit(sandbox, turn_id, req).await,
         ExoToolCall::Rewind(req) => exec_rewind(sandbox, req).await,
         ExoToolCall::Respond(req) => exec_respond(sandbox, req).await,
         ExoToolCall::Fold(_) => Err(HarnessInternalError::InvalidStateTransition {
             detail: "ExoToolCall::Fold is pure ContextTree evaluation and must not be dispatched to JjSandbox".to_string(),
+        }),
+        ExoToolCall::Fork(_)
+        | ExoToolCall::MsgSubagent(_)
+        | ExoToolCall::MsgParent(_)
+        | ExoToolCall::Escalate(_) => Err(HarnessInternalError::InvalidStateTransition {
+            detail: format!(
+                "ExoToolCall::{} is a scheduler-level operation and must be handled by ActorScheduler",
+                call.channel()
+            ),
         }),
     }
 }
@@ -137,6 +149,7 @@ pub async fn exec_read<P: GuestExecPort>(
         GuestOpReply::Handshaken { .. }
         | GuestOpReply::RgDone { .. }
         | GuestOpReply::EditDone { .. }
+        | GuestOpReply::PythonDone(_)
         | GuestOpReply::CommandDone(_)
         | GuestOpReply::DirModesCaptured { .. }
         | GuestOpReply::DirModesRestored
@@ -160,7 +173,7 @@ pub async fn exec_read<P: GuestExecPort>(
     }
 
     Ok(Ok(ExoToolOutcome::Ok {
-        tool: ExoTool::Read,
+        channel: ExoChannel::Read,
         rendered_wire_body: blocks.join("\n"),
         tracked_tree_mutated: false,
         tracked_diff_nonempty_vs_base: digest.non_empty_vs_base,
@@ -201,6 +214,7 @@ pub async fn exec_rg<P: GuestExecPort>(
         GuestOpReply::Handshaken { .. }
         | GuestOpReply::ReadDone { .. }
         | GuestOpReply::EditDone { .. }
+        | GuestOpReply::PythonDone(_)
         | GuestOpReply::CommandDone(_)
         | GuestOpReply::DirModesCaptured { .. }
         | GuestOpReply::DirModesRestored
@@ -219,7 +233,7 @@ pub async fn exec_rg<P: GuestExecPort>(
     }
 
     Ok(Ok(ExoToolOutcome::Ok {
-        tool: ExoTool::Rg,
+        channel: ExoChannel::Rg,
         rendered_wire_body: rendered,
         tracked_tree_mutated: false,
         tracked_diff_nonempty_vs_base: digest.non_empty_vs_base,
@@ -234,7 +248,7 @@ pub async fn exec_edit<P: GuestExecPort>(
 ) -> Result<ExoToolExecResult, HarnessInternalError> {
     if sandbox.lease().read_only {
         return Ok(Err(ModelVisibleToolError::IllegalToolCall {
-            tool: ExoTool::Edit.as_str().to_string(),
+            tool: ExoChannel::Edit.as_str().to_string(),
             detail: "workspace lease is read-only".to_string(),
         }));
     }
@@ -274,6 +288,7 @@ pub async fn exec_edit<P: GuestExecPort>(
         GuestOpReply::Handshaken { .. }
         | GuestOpReply::ReadDone { .. }
         | GuestOpReply::RgDone { .. }
+        | GuestOpReply::PythonDone(_)
         | GuestOpReply::CommandDone(_)
         | GuestOpReply::DirModesCaptured { .. }
         | GuestOpReply::DirModesRestored
@@ -283,7 +298,7 @@ pub async fn exec_edit<P: GuestExecPort>(
 
     let digest_after = sandbox.tracked_tree_digest().await?;
     Ok(Ok(ExoToolOutcome::Ok {
-        tool: ExoTool::Edit,
+        channel: ExoChannel::Edit,
         rendered_wire_body: context_preview,
         tracked_tree_mutated: digest_before.diff_sha256 != digest_after.diff_sha256,
         tracked_diff_nonempty_vs_base: digest_after.non_empty_vs_base,
@@ -298,7 +313,7 @@ pub async fn exec_bash<P: GuestExecPort>(
 ) -> Result<ExoToolExecResult, HarnessInternalError> {
     if sandbox.lease().read_only {
         return Ok(Err(ModelVisibleToolError::IllegalToolCall {
-            tool: ExoTool::Bash.as_str().to_string(),
+            tool: ExoChannel::Bash.as_str().to_string(),
             detail: "workspace lease is read-only".to_string(),
         }));
     }
@@ -338,6 +353,7 @@ pub async fn exec_bash<P: GuestExecPort>(
         | GuestOpReply::ReadDone { .. }
         | GuestOpReply::RgDone { .. }
         | GuestOpReply::EditDone { .. }
+        | GuestOpReply::PythonDone(_)
         | GuestOpReply::DirModesCaptured { .. }
         | GuestOpReply::DirModesRestored
         | GuestOpReply::Cancelled { .. }
@@ -375,7 +391,10 @@ pub async fn exec_bash<P: GuestExecPort>(
     }
 
     let exit_ok = exec_out.exit_code == Some(0);
-    let mut rendered = format!("exit_code={:?} duration_ms={}", exec_out.exit_code, exec_out.duration_ms);
+    let mut rendered = format!(
+        "exit_code={:?} duration_ms={}",
+        exec_out.exit_code, exec_out.duration_ms
+    );
     if !exec_out.stdout.is_empty() {
         rendered.push_str("\n[stdout]\n");
         rendered.push_str(&exec_out.stdout);
@@ -386,7 +405,109 @@ pub async fn exec_bash<P: GuestExecPort>(
     }
 
     Ok(Ok(ExoToolOutcome::Ok {
-        tool: ExoTool::Bash,
+        channel: ExoChannel::Bash,
+        rendered_wire_body: rendered,
+        tracked_tree_mutated,
+        tracked_diff_nonempty_vs_base: digest_after.non_empty_vs_base,
+        verification_passed: exit_ok && !tracked_tree_mutated,
+        touched_paths,
+    }))
+}
+
+pub async fn exec_python<P: GuestExecPort>(
+    sandbox: &mut JjSandbox<P>,
+    req: &PythonRequest,
+) -> Result<ExoToolExecResult, HarnessInternalError> {
+    if sandbox.lease().read_only {
+        return Ok(Err(ModelVisibleToolError::IllegalToolCall {
+            tool: ExoChannel::Python.as_str().to_string(),
+            detail: "workspace lease is read-only".to_string(),
+        }));
+    }
+
+    let digest_before = sandbox.tracked_tree_digest().await?;
+    let timeout_ms = req.timeout_ms.unwrap_or(DEFAULT_BASH_TIMEOUT_MS).max(1);
+    let reply = sandbox
+        .port()
+        .exec_guest_op(GuestOp::PythonRepl(PythonRequest {
+            source: req.source.clone(),
+            timeout_ms: Some(timeout_ms),
+        }))
+        .await?;
+
+    let py_out = match reply {
+        GuestOpReply::PythonDone(out) => out,
+        GuestOpReply::ModelError(err) => return Ok(Err(err)),
+        GuestOpReply::OsError {
+            op,
+            errno,
+            path,
+            message,
+        } => {
+            return Err(HarnessInternalError::GuestOs {
+                op,
+                errno,
+                path,
+                message,
+            });
+        }
+        GuestOpReply::Handshaken { .. }
+        | GuestOpReply::ReadDone { .. }
+        | GuestOpReply::RgDone { .. }
+        | GuestOpReply::EditDone { .. }
+        | GuestOpReply::CommandDone(_)
+        | GuestOpReply::DirModesCaptured { .. }
+        | GuestOpReply::DirModesRestored
+        | GuestOpReply::Cancelled { .. }
+        | GuestOpReply::ShuttingDown => return Err(unexpected_guest_reply("python", &reply)),
+    };
+
+    if py_out.timed_out {
+        return Ok(Err(ModelVisibleToolError::CommandTimedOut { timeout_ms }));
+    }
+
+    let digest_after = sandbox.tracked_tree_digest().await?;
+    let tracked_tree_mutated = digest_before.diff_sha256 != digest_after.diff_sha256;
+
+    let mut touched_paths = Vec::new();
+    if tracked_tree_mutated {
+        touched_paths = changed_paths_between_commits(
+            sandbox,
+            &digest_before.jj_commit_id,
+            &digest_after.jj_commit_id,
+        )
+        .await?;
+
+        if !matches!(sandbox.lease().owned_paths, OwnedPathSet::Unrestricted) {
+            if let Some(violation) = touched_paths
+                .iter()
+                .find(|p| !sandbox.lease().owned_paths.permits_write(p))
+                .cloned()
+            {
+                sandbox.rewind_to_op(&digest_before.jj_op_id).await?;
+                return Ok(Err(ModelVisibleToolError::OutsideWorkspaceLease {
+                    path: violation.to_string(),
+                }));
+            }
+        }
+    }
+
+    let exit_ok = py_out.exit_code == Some(0);
+    let mut rendered = format!(
+        "exit_code={:?} duration_ms={}",
+        py_out.exit_code, py_out.duration_ms
+    );
+    if !py_out.stdout.is_empty() {
+        rendered.push_str("\n[stdout]\n");
+        rendered.push_str(&py_out.stdout);
+    }
+    if !py_out.stderr.is_empty() {
+        rendered.push_str("\n[stderr]\n");
+        rendered.push_str(&py_out.stderr);
+    }
+
+    Ok(Ok(ExoToolOutcome::Ok {
+        channel: ExoChannel::Python,
         rendered_wire_body: rendered,
         tracked_tree_mutated,
         tracked_diff_nonempty_vs_base: digest_after.non_empty_vs_base,
@@ -402,7 +523,7 @@ pub async fn exec_commit<P: GuestExecPort>(
 ) -> Result<ExoToolExecResult, HarnessInternalError> {
     if sandbox.lease().read_only {
         return Ok(Err(ModelVisibleToolError::IllegalToolCall {
-            tool: ExoTool::Commit.as_str().to_string(),
+            tool: ExoChannel::Commit.as_str().to_string(),
             detail: "workspace lease is read-only".to_string(),
         }));
     }
@@ -418,7 +539,7 @@ pub async fn exec_commit<P: GuestExecPort>(
                 sealed.id.turn_id, sealed.id.jj_change_id, sealed.id.jj_op_id, sealed.message
             );
             Ok(Ok(ExoToolOutcome::Ok {
-                tool: ExoTool::Commit,
+                channel: ExoChannel::Commit,
                 rendered_wire_body: rendered,
                 tracked_tree_mutated: false,
                 tracked_diff_nonempty_vs_base: sealed.tree_digest.non_empty_vs_base,
@@ -435,7 +556,7 @@ pub async fn exec_rewind<P: GuestExecPort>(
 ) -> Result<ExoToolExecResult, HarnessInternalError> {
     if sandbox.lease().read_only {
         return Ok(Err(ModelVisibleToolError::IllegalToolCall {
-            tool: ExoTool::Rewind.as_str().to_string(),
+            tool: ExoChannel::Rewind.as_str().to_string(),
             detail: "workspace lease is read-only".to_string(),
         }));
     }
@@ -452,7 +573,7 @@ pub async fn exec_rewind<P: GuestExecPort>(
                 req.lesson
             );
             Ok(Ok(ExoToolOutcome::Ok {
-                tool: ExoTool::Rewind,
+                channel: ExoChannel::Rewind,
                 rendered_wire_body: rendered,
                 tracked_tree_mutated: digest_before.diff_sha256 != restored.tree_digest.diff_sha256,
                 tracked_diff_nonempty_vs_base: restored.tree_digest.non_empty_vs_base,
@@ -469,7 +590,7 @@ pub async fn exec_respond<P: GuestExecPort>(
 ) -> Result<ExoToolExecResult, HarnessInternalError> {
     let digest = sandbox.tracked_tree_digest().await?;
     Ok(Ok(ExoToolOutcome::Ok {
-        tool: ExoTool::Respond,
+        channel: ExoChannel::Respond,
         rendered_wire_body: req.summary.clone(),
         tracked_tree_mutated: false,
         tracked_diff_nonempty_vs_base: digest.non_empty_vs_base,

@@ -48,7 +48,8 @@ mod tests {
 
     #[test]
     fn canonical_site_keys_round_trip_and_reject_visit_zero_suffix() {
-        let raw = r#"{"sites":{"22":220,"17@2":410},"banks":{"Role:Implementer":{"17@1":11}}}"#;
+        let raw =
+            r#"{"sites":{"22":220,"17@2":410},"banks":{"ExoRole:implementer":{"17@1":11}}}"#;
         let parsed: DummySiteDoc = serde_json::from_str(raw).expect("canonical site keys must parse");
         assert_eq!(parsed.sites[&LoopSiteCoord::from_layer(LayerIndex::new(22))], 220);
         assert_eq!(

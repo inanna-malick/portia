@@ -8,34 +8,35 @@
 //! 3. `PlainBpeTokens` (`< 199_998`) and `FramedWireTokens` (`validate_framed_wire`) witness security
 //!    rejecting `TOK_IMAGE_PLACEHOLDER (200_054)`, `<|unused_*|>`, unframed plain tokens, unclosed frames,
 //!    and hostile `tml_v0` / JSON delimiter strings.
-//! 4. `TurnCoalgebraStep<P>` & `InklingTmlV0Protocol::{begin_turn_coalgebra, finalize_span_output, verify_pen_schedule}`
-//!    single-pen DFA enforcement across retained/stripped thinking, named tool headers, and `"content_text"`.
+//! 4. `TurnCoalgebraStep<P>` & `InklingExoIsaProtocol::{begin_turn_coalgebra, finalize_span_output, verify_pen_schedule}`
+//!    Option C single-pen DFA enforcement across retained/stripped thinking, intra-CoT `ExoPlan` gear-shifts,
+//!    and all `13` single-token `ExoChannel` opcodes.
 
 use portia_core::bpe::{TOKEN_CLOSE_BRACKET, TOKEN_DOUBLE_NEWLINE, TOKEN_NEWLINE};
 use portia_core::coords::{
     banks_keyed_by_layer, banks_keyed_by_site, keyed_by_layer, keyed_by_site,
 };
 use portia_core::exo::{
-    validate_framed_wire, ExoChannel, ExoRoleEnvelope, FramedWireTokens, PlainBpeTokens,
-    RoutedSpanBranch, ThinkingSpanSpec, TmlReasoningEffort, TmlRouteTag, INKLING_NATURAL_VOCAB_LIMIT,
-    INKLING_UNPADDED_VOCAB_SIZE, TOK_CONTENT_TEXT, TOK_CONTENT_THINKING, TOK_END_MESSAGE,
-    TOK_IMAGE_PLACEHOLDER, TOK_INVOKE_TOOL_JSON, TOK_MESSAGE_MODEL, TOK_MESSAGE_TOOL,
-    TOK_MESSAGE_USER, TOK_MODEL_END_SAMPLING,
+    validate_framed_wire, ExoChannel, ExoIsaBranchSpec, ExoPlanGearShiftSpec, ExoRoleEnvelope,
+    ExoSamplingParams, FramedWireTokens, PlainBpeTokens, TmlReasoningEffort,
+    INKLING_NATURAL_VOCAB_LIMIT, INKLING_UNPADDED_VOCAB_SIZE, TOK_CONTENT_TEXT,
+    TOK_CONTENT_THINKING, TOK_END_MESSAGE, TOK_IMAGE_PLACEHOLDER, TOK_MESSAGE_MODEL,
+    TOK_MESSAGE_TOOL, TOK_MESSAGE_USER, TOK_MODEL_END_SAMPLING,
 };
 use portia_core::machine::{
     ConsumeTokenReply, IndexedContinuation, PrefillReply, SampleTokenReply, TurnCoalgebraStep,
 };
 use portia_core::relay::protocol::{
-     verify_protocol_pen_schedule, InklingSpanTurnOutput, InklingTmlV0Protocol, InklingTurnAction,
-    InklingTurnSpec, QwenChatMlProtocol, QwenTurnGrammarSpec,
+    verify_protocol_pen_schedule, ExoIsaTurnAction, ExoIsaTurnOutput, ExoIsaTurnRequestSpec,
+    InklingExoIsaProtocol, QwenChatMlProtocol, QwenTurnGrammarSpec,
 };
 use portia_core::relay::{
     BankResolutionPolicy, GrammarCartridgeSpec, LegalModeSet, PenSpanRecord, RelayMachine,
     RelayPhase,
 };
 use portia_core::{
-    CartridgeBank, CheckpointCompatibilityKey, LayerIndex, LayerMap, LoopSiteCoord, Mode, PenOwner,
-    RecurrentLoopTopology, RoleStance, SiteMap, VisitIndex, VisitStepIndex, WireBankKey,
+    CartridgeBank, CheckpointCompatibilityKey, ExoRoleStance, LayerIndex, LayerMap, LoopSiteCoord,
+    Mode, PenOwner, RecurrentLoopTopology, SiteMap, VisitIndex, VisitStepIndex, WireBankKey,
     WireProtocol,
 };
 use proptest::prelude::*;
@@ -415,7 +416,9 @@ proptest! {
             199_998u32..200_000u32,
             200_007u32..200_008u32,
             200_011u32..200_022u32,
-            200_025u32..200_049u32,
+            200_025u32..200_039u32,
+            Just(200_043u32),
+            Just(200_045u32),
             Just(TOK_IMAGE_PLACEHOLDER),
             200_058u32..201_024u32,
         ],
@@ -429,7 +432,7 @@ proptest! {
         let effort_sys_frame = FramedWireTokens::frame_role_text(ExoRoleEnvelope::System, &bpe_a);
         let user_frame = FramedWireTokens::frame_role_text(ExoRoleEnvelope::User, &bpe_b);
         let think_frame = FramedWireTokens::frame_model_thinking(&PlainBpeTokens::empty(), &bpe_a);
-        let call_frame = FramedWireTokens::frame_named_tool_invoke_json(true, &tool_name, &bpe_b)
+        let call_frame = FramedWireTokens::frame_exo_channel_invoke(true, ExoChannel::Rg, &bpe_b)
             .seal_end_sampling();
         let obs_frame = FramedWireTokens::frame_named_tool_obs(&tool_name, &bpe_a);
         let err_frame = FramedWireTokens::frame_tool_error(&bpe_b);
@@ -473,92 +476,93 @@ proptest! {
     }
 
     #[test]
-    fn prop_inkling_tml_v0_coalgebra_and_pen_schedule_enforce_detach_and_token_hygiene(
+    fn prop_inkling_exo_isa_coalgebra_and_pen_schedule_enforce_option_c_detach_and_token_hygiene(
         retain_thinking in any::<bool>(),
+        use_gear_shift in any::<bool>(),
         split_payload in any::<bool>(),
-        use_content_text in any::<bool>(),
+        use_text_channel in any::<bool>(),
         cot_tokens in proptest::collection::vec(10u32..5_000u32, 1..8),
+        plan_tokens in proptest::collection::vec(2_000u32..4_000u32, 1..6),
         body_tokens in proptest::collection::vec(5_001u32..10_000u32, 1..8),
         hostile_val in arb_hostile_wire_string_test(),
     ) {
-        let rg_header_prefix = r#"{"name":"rg","args":"#.to_string();
-        let rg_header_tids = vec![101, 102, 103];
-        let rg_name_tids = vec![88];
+        let rg_gear = use_gear_shift.then(|| ExoPlanGearShiftSpec {
+            plan_bank: CartridgeBank::ExoPlan(ExoChannel::Rg),
+            section_header_markdown: "\n\n## Rg Plan\n".to_string(),
+            max_plan_tokens: 64,
+            arm_visit41_deflator: false,
+        });
+        let fold_gear = use_gear_shift.then(|| ExoPlanGearShiftSpec {
+            plan_bank: CartridgeBank::ExoPlan(ExoChannel::Fold),
+            section_header_markdown: "\n\n## Fold Plan\n".to_string(),
+            max_plan_tokens: 64,
+            arm_visit41_deflator: false,
+        });
 
-        let spec = InklingTurnSpec {
+        let spec = ExoIsaTurnRequestSpec {
+            role_stance_bank: CartridgeBank::ExoRole(ExoRoleStance::Implementer),
             orient_bank: CartridgeBank::OrientTrunk,
-            thinking_phase: Some(ThinkingSpanSpec {
-                bank: CartridgeBank::RoleStance(RoleStance::Implementer),
-                effort: TmlReasoningEffort::HIGH,
-                max_tokens: 128,
-                strip_completed_thinking_from_kv: !retain_thinking,
-            }),
-            routed_branches: vec![
-                RoutedSpanBranch {
-                    branch_id: "rg".to_string(),
-                    route: TmlRouteTag::InvokeToolJson,
-                    header_prefix_text: rg_header_prefix.clone(),
-                    header_token_ids: rg_header_tids.clone(),
+            effort: TmlReasoningEffort::XHigh099,
+            max_orient_thinking_tokens: 128,
+            strip_completed_thinking_from_kv: !retain_thinking,
+            branches: vec![
+                ExoIsaBranchSpec {
+                    channel: ExoChannel::Rg,
+                    plan_gear_shift: rg_gear,
                     payload_bank: CartridgeBank::ExoPayload(ExoChannel::Rg),
-                    grammar_spec: GrammarCartridgeSpec::Unconstrained,
+                    payload_grammar: GrammarCartridgeSpec::Unconstrained,
                     max_payload_tokens: 128,
+                    prefill_hud_text: None,
                 },
-                RoutedSpanBranch {
-                    branch_id: "content_text".to_string(),
-                    route: TmlRouteTag::ContentText,
-                    header_prefix_text: String::new(),
-                    header_token_ids: Vec::new(),
-                    payload_bank: CartridgeBank::Base,
-                    grammar_spec: GrammarCartridgeSpec::Unconstrained,
+                ExoIsaBranchSpec {
+                    channel: ExoChannel::Fold,
+                    plan_gear_shift: fold_gear,
+                    payload_bank: CartridgeBank::ExoPayload(ExoChannel::Fold),
+                    payload_grammar: GrammarCartridgeSpec::Unconstrained,
                     max_payload_tokens: 128,
+                    prefill_hud_text: None,
                 },
             ],
-            temperature: Some(1.0),
-            seed: Some(7),
+            visit41_deflator: None,
+            sampling: ExoSamplingParams::default(),
+            kv_slot: None,
             save_pre_turn_snapshot: None,
             save_post_turn_snapshot: None,
             capture_sites: Vec::new(),
             capture_residual: false,
         };
 
-        let step = InklingTmlV0Protocol::begin_turn_coalgebra(
+        let step = InklingExoIsaProtocol::begin_turn_coalgebra(
             BankResolutionPolicy::AllRequestedMounted,
             &spec,
         );
         let TurnCoalgebraStep::GenerateSpan { cont, .. } = step else {
-            panic!("InklingTmlV0Protocol must open with GenerateSpan");
+            panic!("InklingExoIsaProtocol must open with GenerateSpan");
         };
 
-        let (selected_branch_id, mode_label_tids, prod_bank, payload_text) = if use_content_text {
-            let safe_text = format!("Verified fix: {}", hostile_val.trim());
+        let (selected_channel, prod_bank, payload_text) = if use_text_channel {
+            let safe_script = format!("ctx.keep_goal().h2(\"Note\", {:?}).build()", hostile_val.trim());
             (
-                "content_text".to_string(),
-                vec![TOK_CONTENT_TEXT],
-                CartridgeBank::Base,
-                safe_text,
+                ExoChannel::Fold,
+                CartridgeBank::ExoPayload(ExoChannel::Fold),
+                safe_script,
             )
         } else {
-            let args_json = serde_json::json!({ "pat": hostile_val, "path": "." });
-            let full_json = format!(r#"{{"name":"rg","args":{args_json}}}"#);
-            let mut ml = rg_name_tids;
-            ml.push(TOK_INVOKE_TOOL_JSON);
-            ml.extend_from_slice(&rg_header_tids);
+            let args_json = serde_json::json!({ "pat": hostile_val, "path": "." }).to_string();
             (
-                "rg".to_string(),
-                ml,
+                ExoChannel::Rg,
                 CartridgeBank::ExoPayload(ExoChannel::Rg),
-                full_json,
+                args_json,
             )
         };
 
         let mut spans = Vec::new();
-        // Always build full retained spans first so `!retain_thinking` exercises automatic stripping too!
         spans.push(PenSpanRecord {
             step_index: spans.len(),
             phase: RelayPhase::TurnOpenPrefill,
             pen: PenOwner::HarnessPen,
             producer_bank: None,
-            consumer_bank: CartridgeBank::RoleStance(RoleStance::Implementer),
+            consumer_bank: CartridgeBank::ExoRole(ExoRoleStance::Implementer),
             text: "<|message_model|><|content_thinking|>".to_string(),
             token_ids: vec![TOK_MESSAGE_MODEL, TOK_CONTENT_THINKING],
         });
@@ -566,11 +570,32 @@ proptest! {
             step_index: spans.len(),
             phase: RelayPhase::ThinkingBody,
             pen: PenOwner::PayloadPen,
-            producer_bank: Some(CartridgeBank::RoleStance(RoleStance::Implementer)),
-            consumer_bank: CartridgeBank::RoleStance(RoleStance::Implementer),
+            producer_bank: Some(CartridgeBank::ExoRole(ExoRoleStance::Implementer)),
+            consumer_bank: CartridgeBank::ExoRole(ExoRoleStance::Implementer),
             text: "inspecting repository".to_string(),
             token_ids: cot_tokens.clone(),
         });
+        if use_gear_shift {
+            let pbank = CartridgeBank::ExoPlan(selected_channel);
+            spans.push(PenSpanRecord {
+                step_index: spans.len(),
+                phase: RelayPhase::PostModePrefill,
+                pen: PenOwner::HarnessPen,
+                producer_bank: None,
+                consumer_bank: pbank,
+                text: "\n\n## Plan\n".to_string(),
+                token_ids: vec![201, 202],
+            });
+            spans.push(PenSpanRecord {
+                step_index: spans.len(),
+                phase: RelayPhase::PlanBody,
+                pen: PenOwner::PayloadPen,
+                producer_bank: Some(pbank),
+                consumer_bank: pbank,
+                text: "execute targeted check".to_string(),
+                token_ids: plan_tokens.clone(),
+            });
+        }
         spans.push(PenSpanRecord {
             step_index: spans.len(),
             phase: RelayPhase::PostThinkingPrefill,
@@ -586,12 +611,8 @@ proptest! {
             pen: PenOwner::RouterPen,
             producer_bank: Some(CartridgeBank::OrientTrunk),
             consumer_bank: CartridgeBank::OrientTrunk,
-            text: if use_content_text {
-                "<|content_text|>".to_string()
-            } else {
-                format!("rg<|content_invoke_tool_json|>{rg_header_prefix}")
-            },
-            token_ids: mode_label_tids.clone(),
+            text: selected_channel.token_str().to_string(),
+            token_ids: vec![selected_channel.token_id()],
         });
 
         if split_payload {
@@ -637,37 +658,31 @@ proptest! {
             token_ids: vec![TOK_MODEL_END_SAMPLING],
         });
 
-        prop_assert!(verify_protocol_pen_schedule::<InklingTmlV0Protocol>(&spans).is_ok());
+        prop_assert!(verify_protocol_pen_schedule::<InklingExoIsaProtocol>(&spans).is_ok());
 
         // Mutation checks: (a) failing to detach consumer_bank -> Base on 200_010, (b) injecting 200_054.
-        if !use_content_text {
-            let mut un_detached = spans.clone();
-            let close_payload_idx = un_detached.len() - 2;
-            un_detached[close_payload_idx].consumer_bank = prod_bank;
-            prop_assert!(verify_protocol_pen_schedule::<InklingTmlV0Protocol>(&un_detached).is_err());
-        }
+        let mut un_detached = spans.clone();
+        let close_payload_idx = un_detached.len() - 2;
+        un_detached[close_payload_idx].consumer_bank = prod_bank;
+        prop_assert!(verify_protocol_pen_schedule::<InklingExoIsaProtocol>(&un_detached).is_err());
+
         let mut with_img_tok = spans.clone();
         with_img_tok[1].token_ids.push(TOK_IMAGE_PLACEHOLDER);
-        prop_assert!(verify_protocol_pen_schedule::<InklingTmlV0Protocol>(&with_img_tok).is_err());
+        prop_assert!(verify_protocol_pen_schedule::<InklingExoIsaProtocol>(&with_img_tok).is_err());
 
-        // Even when `strip_completed_thinking_from_kv == true` (`!retain_thinking`),
-        // `finalize_span_output` MUST reject malformed `ThinkingBody` spans BEFORE stripping!
-        let bad_thinking_reply = InklingSpanTurnOutput {
-            selected_branch_id: selected_branch_id.clone(),
-            thinking_token_ids: cot_tokens.clone(),
-            thinking_text: "inspecting repository".to_string(),
+        let bad_thinking_reply = ExoIsaTurnOutput {
+            channel: selected_channel,
+            orient_thinking_md: "inspecting repository".to_string(),
+            plan_section_md: use_gear_shift.then(|| "execute targeted check".to_string()),
+            raw_payload: payload_text.clone(),
+            injected_hud: None,
             thinking_truncated: false,
-            thinking_stripped_from_kv: false,
-            header_token_ids: mode_label_tids.clone(),
-            payload_token_ids: body_tokens.clone(),
-            payload_text: payload_text.clone(),
-            close_token_ids: vec![TOK_END_MESSAGE, TOK_MODEL_END_SAMPLING],
-            seq_len_after: 42,
             spans: with_img_tok,
+            seq_len_after: 42,
             captured_sites: BTreeMap::new(),
         };
         prop_assert!(
-            InklingTmlV0Protocol::finalize_span_output(
+            InklingExoIsaProtocol::finalize_span_output(
                 &BankResolutionPolicy::AllRequestedMounted,
                 &spec,
                 bad_thinking_reply,
@@ -676,43 +691,35 @@ proptest! {
             "finalize_span_output must reject malformed ThinkingBody before stripping"
         );
 
-        let reply = InklingSpanTurnOutput {
-            selected_branch_id,
-            thinking_token_ids: cot_tokens,
-            thinking_text: "inspecting repository".to_string(),
+        let reply = ExoIsaTurnOutput {
+            channel: selected_channel,
+            orient_thinking_md: "inspecting repository".to_string(),
+            plan_section_md: use_gear_shift.then(|| "execute targeted check".to_string()),
+            raw_payload: payload_text.clone(),
+            injected_hud: None,
             thinking_truncated: false,
-            thinking_stripped_from_kv: false,
-            header_token_ids: mode_label_tids,
-            payload_token_ids: body_tokens,
-            payload_text: payload_text.clone(),
-            close_token_ids: vec![TOK_END_MESSAGE, TOK_MODEL_END_SAMPLING],
-            seq_len_after: 42,
             spans,
+            seq_len_after: 42,
             captured_sites: BTreeMap::new(),
         };
 
         let TurnCoalgebraStep::Complete(completed) = cont.resume(reply).expect("valid span turn") else {
-            panic!("TurnSpanCont::resume must complete Inkling turn");
+            panic!("TurnSpanCont::resume must complete InklingExoIsaProtocol turn");
         };
-        prop_assert!(verify_protocol_pen_schedule::<InklingTmlV0Protocol>(&completed.spans).is_ok());
+        prop_assert!(verify_protocol_pen_schedule::<InklingExoIsaProtocol>(&completed.spans).is_ok());
         prop_assert_eq!(
             completed.spans.iter().any(|s| s.phase == RelayPhase::ThinkingBody),
             retain_thinking
         );
-        if use_content_text {
-            prop_assert_eq!(completed.mode, ExoChannel::Respond);
-            prop_assert_eq!(
-                completed.action,
-                InklingTurnAction::AssistantText { text: payload_text }
-            );
-        } else {
-            prop_assert_eq!(completed.mode, ExoChannel::Rg);
-            let is_rg_tool = matches!(
-                completed.action,
-                InklingTurnAction::ToolJson { channel: ExoChannel::Rg, .. }
-            );
-            prop_assert!(is_rg_tool);
-        }
+        prop_assert_eq!(completed.mode, selected_channel);
+        prop_assert_eq!(
+            completed.action,
+            ExoIsaTurnAction {
+                channel: selected_channel,
+                plan_section_md: use_gear_shift.then(|| "execute targeted check".to_string()),
+                raw_payload: payload_text,
+            }
+        );
     }
 
     #[test]

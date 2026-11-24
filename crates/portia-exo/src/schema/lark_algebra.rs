@@ -4,7 +4,7 @@
 use super::defs::{TURN_ID_SLUG_PATTERN, WORKSPACE_REL_PATH_PATTERN};
 use super::{JsonSchemaFrame, ToolSchemaDef};
 use crate::error::HarnessInternalError;
-use crate::types::ExoTool;
+use portia_core::exo::ExoChannel;
 use portia_core::GrammarCartridgeSpec;
 use recursion::CollapsibleExt;
 use serde::{Deserialize, Serialize};
@@ -54,16 +54,11 @@ const PCHAR_NO_DOT_NONSPACE: &str = concat!(
     r#"|[dD][89abAB][0-9a-fA-F][0-9a-fA-F]\\u[dD][c-fC-F][0-9a-fA-F][0-9a-fA-F]))"#,
 );
 
-/// Compiled Held-Karp powerset-DFA `.lark` grammar for a single Wave-1 tool's outbound
-/// `{"name":"<tool>","args": <unordered_args_obj>}` wire payload (`ADR-06`).
-///
-/// Outbound generation locks the outer envelope prefix `{"name":"<tool>","args":` so
-/// `OrientTrunk` disambiguates the target tool before `args` begins and switches immediately
-/// to `(ExoPayload(tool), single_tool_unordered_lark)`, while inbound
-/// [`portia_core::exo::TmlToolCallWire::parse_strict`] continues accepting either outer key order.
+/// Compiled Held-Karp powerset-DFA `.lark` grammar for a single `ExoChannel` opcode's direct
+/// `<unordered_args_obj>` JSON payload (`start: ws obj_0 ws`, zero `{"name","args"}` wrapper).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnorderedJsonObjectLark {
-    pub tool: ExoTool,
+    pub channel: ExoChannel,
     pub subset_rule_count: usize,
     pub lark_source: String,
 }
@@ -465,12 +460,8 @@ pub fn compile_tool_unordered_lark(
         },
     )?;
 
-    let header_lit = escape_lark_double_quoted_literal(&format!(
-        "{{\"name\":\"{}\",\"args\":",
-        def.tool.as_str()
-    ));
     let mut out = String::with_capacity(1024 + root.rules.len() * 64);
-    let _ = writeln!(out, "start: {header_lit} ws {} ws \"}}\"", root.expr);
+    let _ = writeln!(out, "start: ws {} ws", root.expr);
     for rule in &root.rules {
         let _ = writeln!(out, "{rule}");
     }
@@ -501,7 +492,7 @@ pub fn compile_tool_unordered_lark(
     }
 
     Ok(UnorderedJsonObjectLark {
-        tool: def.tool,
+        channel: def.channel,
         subset_rule_count: root.subset_rule_count,
         lark_source: out,
     })

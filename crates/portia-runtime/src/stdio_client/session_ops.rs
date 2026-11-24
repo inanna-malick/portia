@@ -75,9 +75,11 @@ impl StdioQwenWorkerClient {
                 | WorkerResponse::ConsumedToken { .. }
                 | WorkerResponse::GeneratedSpan { .. }
                 | WorkerResponse::ReplayedFromSnapshot { .. }
+                | WorkerResponse::KvSlotSpliced { .. }
                 | WorkerResponse::CapturedVisit48Sidecar { .. }
                 | WorkerResponse::KvSlotCloned { .. }
-                | WorkerResponse::KvSlotDropped { .. },
+                | WorkerResponse::KvSlotDropped { .. }
+                | WorkerResponse::InactiveSlotsPaged { .. },
             )
             | Err(_) => Ok(false),
         }
@@ -195,7 +197,7 @@ impl StdioQwenWorkerClient {
             CartridgeBank::ModePayload(mode) | CartridgeBank::ModePlan(mode) => Some(mode),
             CartridgeBank::Base
             | CartridgeBank::OrientTrunk
-            | CartridgeBank::RoleStance(_)
+            | CartridgeBank::ExoRole(_)
             | CartridgeBank::ExoPlan(_)
             | CartridgeBank::ExoPayload(_)
             | CartridgeBank::PrefillSegment(_) => None,

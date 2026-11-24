@@ -133,7 +133,7 @@ pub(crate) fn prepare_compile_inputs(
             MountPolicy::PermanentStatic
             | MountPolicy::DynamicBank(
                 CartridgeBank::Base
-                | CartridgeBank::RoleStance(_)
+                | CartridgeBank::ExoRole(_)
                 | CartridgeBank::ExoPlan(_)
                 | CartridgeBank::ExoPayload(_)
                 | CartridgeBank::PrefillSegment(_),

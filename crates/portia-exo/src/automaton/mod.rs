@@ -1,32 +1,35 @@
-//! Prompt-free (`∀prompt` Free Theorem) `ExoEpistemicState` types, `WorktreePosture`,
-//! `LegalExoToolSet`, causal coalgebra transitions, and native `tml_v0` span routing (`ADR-06`, `ADR-07`).
+//! Prompt-free (`∀prompt` Free Theorem) `ExoEpistemicState` types, `ExoActorRole`,
+//! `WorktreePosture`, `LegalExoChannelSet`, causal coalgebra transitions, and Option C
+//! `15`-token `ExoIsaBranchSpec` lowering (`0` I/O).
 
 pub mod coalgebra;
-pub mod tml_v0_wire;
+pub mod exo_isa_wire;
 
-pub use coalgebra::{advance, legal_tools};
-pub use tml_v0_wire::{build_routed_span_branches, parse_tool_invoke_json};
+pub use coalgebra::{advance, legal_channels};
+pub use exo_isa_wire::{
+    build_exo_isa_branches, parse_channel_payload, DEFAULT_MAX_TOOL_PAYLOAD_TOKENS,
+};
 
 use crate::dom::snapshot_cursor::{pending_snapshot_replay_plan, stamp_tail_post_replay_snapshot};
 use crate::dom::ContextTree;
 use crate::error::ModelVisibleToolError;
-use crate::types::{ExoTool, ExoToolOutcome};
+use crate::types::ExoToolOutcome;
 use portia_core::exo::{
-    ExoChannel, ExoRoleEnvelope, FramedWireTokens, PlainBpeTokens, SnapshotId, ThinkingSpanSpec,
-    TmlReasoningEffort, MAX_INKLING_THINKING_SPAN_TOKENS,
+    ExoChannel, ExoRoleEnvelope, ExoSamplingParams, FramedWireTokens, PlainBpeTokens, SnapshotId,
+    TmlReasoningEffort, Visit41DeflationWireSpec, DEFAULT_EXO_MAX_TURN_TOKENS,
 };
 use portia_core::machine::ReplayFromSnapshotDemand;
-use portia_core::relay::protocol::{InklingTmlV0Protocol, InklingTurnAction, InklingTurnSpec};
+use portia_core::relay::protocol::{ExoIsaTurnRequestSpec, InklingExoIsaProtocol};
 use portia_core::relay::CompletedRelayTurn;
 use portia_core::{
-    BoxedEnvError, CartridgeBank, CoalgebraDomainEnv, EpisodeObservation, RoleStance,
+    BoxedEnvError, CartridgeBank, CoalgebraDomainEnv, EpisodeObservation, ExoRoleStance,
     TurnStepDisposition,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 /// Session mutability mode (`ReadOnly` seals mutating tools and allows direct `Respond`;
-/// `ReadWrite` enforces `ADR-07` `VerifiedDiff` before `Respond`).
+/// `ReadWrite` opens freeform coding from Turn 0 and requires `VerifiedDiff` before `Respond`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionAccessMode {
@@ -35,7 +38,16 @@ pub enum SessionAccessMode {
     ReadWrite,
 }
 
-/// Tracked-tree verification posture computed strictly over non-excluded `jj` paths (`ADR-07`).
+/// Topological actor role in the Parent-Hub `ActorScheduler` tree.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExoActorRole {
+    #[default]
+    RootSupervisor,
+    Subagent,
+}
+
+/// Tracked-tree verification posture computed strictly over non-excluded `jj` paths.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorktreePosture {
@@ -46,23 +58,31 @@ pub enum WorktreePosture {
     DirtyUnverified,
     /// Non-empty tracked diff whose latest check exited non-zero.
     DirtyCheckFailed,
-    /// Non-empty tracked diff verified by a green non-mutating `Bash` or `Commit.verify_cmd`.
+    /// Non-empty tracked diff verified by a green non-mutating `Bash`/`Python` or `Commit.verify_cmd`.
     VerifiedDiff,
+    /// Subagent changes merged into parent workspace awaiting integration verification.
+    IntegrationUnverified,
 }
 
-/// Complete prompt-free (`∀prompt`) state of an `Exo` actor node (`ADR-06`, `ADR-07`).
+/// Complete prompt-free (`∀prompt`) epistemic & topological state of an `Exo` actor node.
+///
+/// Freeform coding (`Read, Rg, Bash, Python, Edit, Commit, Escalate`) is open from Turn 0 in
+/// `ReadWrite` mode with zero `workspace_observed` nanny locks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExoEpistemicState {
     pub access_mode: SessionAccessMode,
+    pub actor_role: ExoActorRole,
+    pub role_stance: ExoRoleStance,
+    pub active_children: u32,
     pub posture: WorktreePosture,
-    pub role_stance: RoleStance,
-    pub workspace_observed: bool,
     pub turns_elapsed: u32,
     #[serde(default)]
     pub mutation_epoch: u64,
-    pub sealed_checkpoints_available: u32,
     pub collapsible_turns: u32,
     pub consecutive_folds: u32,
+    pub sealed_checkpoints_available: u32,
+    #[serde(default)]
+    pub consecutive_check_failures: u32,
     #[serde(default)]
     pub pending_kv_rollback: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -73,30 +93,49 @@ impl Default for ExoEpistemicState {
     fn default() -> Self {
         Self {
             access_mode: SessionAccessMode::ReadWrite,
+            actor_role: ExoActorRole::RootSupervisor,
+            role_stance: ExoRoleStance::Implementer,
+            active_children: 0,
             posture: WorktreePosture::Clean,
-            role_stance: RoleStance::Implementer,
-            workspace_observed: false,
             turns_elapsed: 0,
             mutation_epoch: 0,
-            sealed_checkpoints_available: 0,
             collapsible_turns: 0,
             consecutive_folds: 0,
+            sealed_checkpoints_available: 0,
+            consecutive_check_failures: 0,
             pending_kv_rollback: false,
             pending_snapshot_replay: None,
         }
     }
 }
 
-/// Complete pure episode state pairing [`ExoEpistemicState`], [`ContextTree`], and reasoning
-/// effort across [`portia_core::CoalgebraDomainEnv<InklingTmlV0Protocol>`] (`ADR-05`, `ADR-11`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Complete pure episode state pairing [`ExoEpistemicState`], [`ContextTree`], reasoning effort,
+/// and optional `Visit-41` QR-deflation template across
+/// [`portia_core::CoalgebraDomainEnv<InklingExoIsaProtocol>`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExoEpisodeState {
     pub epistemic: ExoEpistemicState,
     pub context_tree: ContextTree,
+    #[serde(default)]
     pub effort: TmlReasoningEffort,
+    #[serde(default)]
+    pub strip_completed_thinking_from_kv: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visit41_deflator_template: Option<Visit41DeflationWireSpec>,
 }
 
 impl ExoEpisodeState {
+    #[must_use]
+    pub fn new(epistemic: ExoEpistemicState, context_tree: ContextTree) -> Self {
+        Self {
+            epistemic,
+            context_tree,
+            effort: TmlReasoningEffort::XHigh099,
+            strip_completed_thinking_from_kv: false,
+            visit41_deflator_template: None,
+        }
+    }
+
     /// Canonical `tml_v0` Byte-0 thinking-effort system message body (`0` when `effort == 0`,
     /// exact decimal otherwise).
     #[must_use]
@@ -130,30 +169,30 @@ impl ExoEpisodeState {
     }
 }
 
-impl CoalgebraDomainEnv<InklingTmlV0Protocol> for ExoEpisodeState {
+impl CoalgebraDomainEnv<InklingExoIsaProtocol> for ExoEpisodeState {
     type Observation = ExoToolOutcome;
 
     fn state_version(&self) -> u64 {
         self.epistemic.mutation_epoch
     }
 
-    fn open_turn_spec(&self, turn_index: usize) -> Result<InklingTurnSpec, BoxedEnvError> {
-        let legal = legal_tools(&self.epistemic);
-        // Leave `header_token_ids` empty so the live Inkling worker encodes `header_prefix_text`
-        // directly with the loaded checkpoint's `PlainVocabCodec` (`ADR-06`).
-        let routed_branches =
-            build_routed_span_branches(&legal, |_hdr| Ok(PlainBpeTokens::empty()))?;
-        let thinking_phase = Some(ThinkingSpanSpec::new(
-            CartridgeBank::RoleStance(self.epistemic.role_stance),
-            self.effort,
-            MAX_INKLING_THINKING_SPAN_TOKENS,
-        ));
-        Ok(InklingTurnSpec {
+    fn open_turn_spec(&self, turn_index: usize) -> Result<ExoIsaTurnRequestSpec, BoxedEnvError> {
+        let legal = legal_channels(&self.epistemic);
+        let arm_visit41 = self.epistemic.consecutive_check_failures >= 2;
+        let branches = build_exo_isa_branches(&legal, arm_visit41)?;
+        let visit41_deflator = arm_visit41
+            .then(|| self.visit41_deflator_template.clone())
+            .flatten();
+        Ok(ExoIsaTurnRequestSpec {
+            role_stance_bank: CartridgeBank::ExoRole(self.epistemic.role_stance),
             orient_bank: CartridgeBank::OrientTrunk,
-            thinking_phase,
-            routed_branches,
-            temperature: None,
-            seed: None,
+            effort: self.effort,
+            max_orient_thinking_tokens: DEFAULT_EXO_MAX_TURN_TOKENS,
+            strip_completed_thinking_from_kv: self.strip_completed_thinking_from_kv,
+            branches,
+            visit41_deflator,
+            sampling: ExoSamplingParams::default(),
+            kv_slot: None,
             save_pre_turn_snapshot: Some(SnapshotId::new(format!("pre_t{turn_index}"))),
             save_post_turn_snapshot: Some(SnapshotId::new(format!("post_t{turn_index}"))),
             capture_sites: Vec::new(),
@@ -163,26 +202,16 @@ impl CoalgebraDomainEnv<InklingTmlV0Protocol> for ExoEpisodeState {
 
     fn classify_turn(
         &self,
-        completed: &CompletedRelayTurn<InklingTmlV0Protocol>,
+        completed: &CompletedRelayTurn<InklingExoIsaProtocol>,
         _turn_index: usize,
     ) -> TurnStepDisposition {
-        let legal = legal_tools(&self.epistemic);
-        match &completed.action {
-            InklingTurnAction::AssistantText { .. } => {
-                if legal.allows_content_text {
-                    TurnStepDisposition::YieldToPrompt
-                } else {
-                    TurnStepDisposition::AutoContinueDb
-                }
-            }
-            InklingTurnAction::ToolJson { channel, .. }
-            | InklingTurnAction::ToolText { channel, .. } => {
-                if *channel == ExoChannel::Respond && legal.contains(ExoTool::Respond) {
-                    TurnStepDisposition::YieldToPrompt
-                } else {
-                    TurnStepDisposition::AutoContinueDb
-                }
-            }
+        let legal = legal_channels(&self.epistemic);
+        if matches!(completed.mode, ExoChannel::Respond | ExoChannel::Escalate)
+            && legal.contains(completed.mode)
+        {
+            TurnStepDisposition::YieldToPrompt
+        } else {
+            TurnStepDisposition::AutoContinueDb
         }
     }
 
@@ -191,7 +220,7 @@ impl CoalgebraDomainEnv<InklingTmlV0Protocol> for ExoEpisodeState {
         observation: &Self::Observation,
     ) -> Option<ReplayFromSnapshotDemand> {
         if !observation.is_ok()
-            || !matches!(observation.tool(), ExoTool::Fold | ExoTool::Rewind)
+            || !matches!(observation.channel(), ExoChannel::Fold | ExoChannel::Rewind)
         {
             return None;
         }
@@ -231,6 +260,11 @@ pub enum ExoTransitionEvent {
         tracked_tree_mutated_during_cmd: bool,
         tracked_diff_nonempty_vs_base: bool,
     },
+    PythonCompleted {
+        exit_ok: bool,
+        tracked_tree_mutated_during_cmd: bool,
+        tracked_diff_nonempty_vs_base: bool,
+    },
     FoldCompleted {
         remaining_collapsible_turns: u32,
     },
@@ -243,39 +277,52 @@ pub enum ExoTransitionEvent {
         sealed_checkpoints_available: u32,
         remaining_collapsible_turns: u32,
     },
+    ForkSpawned {
+        spawned_children: u32,
+    },
+    SubagentIntegrated {
+        remaining_active_children: u32,
+        tracked_diff_nonempty_vs_base: bool,
+    },
+    MsgSubagentSent,
+    MsgParentSent,
+    Escalated,
     RespondSubmitted,
     ModelVisibleError {
-        tool: ExoTool,
+        channel: ExoChannel,
     },
 }
 
-/// Closed set of epistemically admissible [`ExoTool`]s for the current turn (`ADR-06`, `ADR-07`).
+/// Closed set of epistemically & topologically admissible [`ExoChannel`]s for the current turn.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LegalExoToolSet {
-    tools: BTreeSet<ExoTool>,
-    pub allows_content_text: bool,
+pub struct LegalExoChannelSet {
+    channels: BTreeSet<ExoChannel>,
 }
 
-impl LegalExoToolSet {
+impl LegalExoChannelSet {
     #[must_use]
-    pub fn new(tools: impl IntoIterator<Item = ExoTool>, allows_content_text: bool) -> Self {
+    pub fn new(items: impl IntoIterator<Item = ExoChannel>) -> Self {
         Self {
-            tools: tools.into_iter().collect(),
-            allows_content_text,
+            channels: items.into_iter().collect(),
         }
     }
 
     #[must_use]
-    pub fn contains(&self, tool: ExoTool) -> bool {
-        self.tools.contains(&tool)
+    pub fn contains(&self, ch: ExoChannel) -> bool {
+        self.channels.contains(&ch)
     }
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.tools.is_empty() && !self.allows_content_text
+        self.channels.is_empty()
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = ExoTool> + '_ {
-        self.tools.iter().copied()
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.channels.len()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = ExoChannel> + '_ {
+        self.channels.iter().copied()
     }
 }

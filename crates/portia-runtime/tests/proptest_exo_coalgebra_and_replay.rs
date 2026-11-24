@@ -17,20 +17,20 @@ use common::{MockDomainEnv, MockObs, ScriptedWorker};
 use portia_core::coords::proptest_support::{arb_hostile_json_string, arb_loop_site_coord};
 use portia_core::coords::{CapturedLayerState, SiteMap};
 use portia_core::exo::{
-    ExoChannel, FramedWireTokens, PlainBpeTokens, ReplaySuffixSpan, RoutedSpanBranch, SnapshotId,
-    ThinkingSpanSpec, TmlReasoningEffort, TmlRouteTag, TOK_CONTENT_TEXT, TOK_CONTENT_THINKING,
-    TOK_END_MESSAGE, TOK_INVOKE_TOOL_JSON, TOK_MESSAGE_MODEL, TOK_MESSAGE_SYSTEM, TOK_MESSAGE_USER,
-    TOK_MODEL_END_SAMPLING,
+    ExoChannel, ExoIsaBranchSpec, ExoPlanGearShiftSpec, ExoSamplingParams, FramedWireTokens,
+    PlainBpeTokens, ReplaySuffixSpan, SnapshotId, TmlReasoningEffort, DEFAULT_EXO_MAX_TURN_TOKENS,
+    TOK_CONTENT_TEXT, TOK_CONTENT_THINKING, TOK_END_MESSAGE, TOK_MESSAGE_MODEL, TOK_MESSAGE_SYSTEM,
+    TOK_MESSAGE_USER, TOK_MODEL_END_SAMPLING,
 };
 use portia_core::machine::{CoalgebraDomainEnv, PrefillDemand};
 use portia_core::relay::protocol::{
-    InklingTmlV0Protocol, InklingTurnAction, InklingTurnSpec, QwenChatMlProtocol,
+    ExoIsaTurnOutput, ExoIsaTurnRequestSpec, InklingExoIsaProtocol, QwenChatMlProtocol,
     QwenTurnGrammarSpec,
 };
 use portia_core::relay::{BankResolutionPolicy, CompletedRelayTurn, PenSpanRecord, RelayPhase};
 use portia_core::{
-    BoxedEnvError, CartridgeBank, GrammarCartridgeSpec, KvPrefillDisposition,
-    LotlNormalizedWireChunk, Mode, ObservationWireChunk, PenOwner, PrefillSegmentKind, RoleStance,
+    BoxedEnvError, CartridgeBank, ExoRoleStance, GrammarCartridgeSpec, KvPrefillDisposition,
+    LotlNormalizedWireChunk, Mode, ObservationWireChunk, PenOwner, PrefillSegmentKind,
     SessionInterruptReply, TurnStepDisposition, WriteConfirmState,
 };
 use portia_runtime::{
@@ -186,7 +186,7 @@ struct MockInklingObs {
     wire_body: String,
 }
 
-impl EpisodeObservation<InklingTmlV0Protocol> for MockInklingObs {
+impl EpisodeObservation<InklingExoIsaProtocol> for MockInklingObs {
     fn event_id(&self) -> &str {
         &self.event_id
     }
@@ -238,59 +238,56 @@ struct MockInklingEnv {
 impl MockInklingEnv {
     fn exec_action(
         mut self,
-        req: &ExecActionDemand<InklingTmlV0Protocol>,
+        req: &ExecActionDemand<InklingExoIsaProtocol>,
     ) -> Result<(Self, MockInklingObs)> {
         self.turns_elapsed += 1;
         let ch = req.completed_turn.mode;
+        let name = ch.as_str();
         let mut rows_affected = 0usize;
         let mut chat_continuation = false;
-        let wire_body = match &req.completed_turn.action {
-            InklingTurnAction::ToolJson { call, .. } => match ch {
-                ExoChannel::Edit => {
-                    self.files_edited += 1;
-                    self.checks_green = false;
-                    rows_affected = 1;
-                    serde_json::json!({"tool": call.name, "edited": self.files_edited}).to_string()
-                }
-                ExoChannel::Commit => {
-                    self.checks_green = true;
-                    rows_affected = 1;
-                    serde_json::json!({"tool": call.name, "committed": true}).to_string()
-                }
-                ExoChannel::Bash => {
-                    self.checks_green = true;
-                    serde_json::json!({"tool": call.name, "exit_code": 0}).to_string()
-                }
-                ExoChannel::Fold | ExoChannel::Rewind => {
-                    self.folds_completed += 1;
-                    self.pending_replay = Some(portia_core::ReplayFromSnapshotDemand {
-                        snapshot_id: SnapshotId::new(format!("snap-t{}", req.turn_index)),
-                        prefix_unchanged_tokens: 32,
-                        suffix_spans: vec![ReplaySuffixSpan {
-                            bank: CartridgeBank::Base,
-                            pen: PenOwner::HarnessPen,
-                            token_ids: vec![TOK_MESSAGE_USER, TOK_CONTENT_TEXT, 777, TOK_END_MESSAGE],
-                        }],
-                        save_post_replay_snapshot: Some(SnapshotId::new(format!(
-                            "snap-post-{}",
-                            req.turn_index
-                        ))),
-                    });
-                    serde_json::json!({"tool": call.name, "compacted": true}).to_string()
-                }
-                ExoChannel::Respond => {
-                    chat_continuation = true;
-                    serde_json::json!({"tool": call.name, "submitted": true}).to_string()
-                }
-                _ => serde_json::json!({"tool": call.name, "ok": true}).to_string(),
-            },
-            InklingTurnAction::AssistantText { text } => {
+        let wire_body = match ch {
+            ExoChannel::Edit => {
+                self.files_edited += 1;
+                self.checks_green = false;
+                rows_affected = 1;
+                serde_json::json!({"tool": name, "edited": self.files_edited}).to_string()
+            }
+            ExoChannel::Commit => {
+                self.checks_green = true;
+                rows_affected = 1;
+                serde_json::json!({"tool": name, "committed": true}).to_string()
+            }
+            ExoChannel::Bash | ExoChannel::Python => {
+                self.checks_green = true;
+                serde_json::json!({"tool": name, "exit_code": 0}).to_string()
+            }
+            ExoChannel::Fold | ExoChannel::Rewind => {
+                self.folds_completed += 1;
+                self.pending_replay = Some(portia_core::ReplayFromSnapshotDemand {
+                    snapshot_id: SnapshotId::new(format!("snap-t{}", req.turn_index)),
+                    prefix_unchanged_tokens: 32,
+                    suffix_spans: vec![ReplaySuffixSpan {
+                        bank: CartridgeBank::Base,
+                        pen: PenOwner::HarnessPen,
+                        token_ids: vec![TOK_MESSAGE_USER, TOK_CONTENT_TEXT, 777, TOK_END_MESSAGE],
+                    }],
+                    save_post_replay_snapshot: Some(SnapshotId::new(format!(
+                        "snap-post-{}",
+                        req.turn_index
+                    ))),
+                });
+                serde_json::json!({"tool": name, "compacted": true}).to_string()
+            }
+            ExoChannel::Respond => {
                 chat_continuation = true;
-                serde_json::json!({"assistant_text": text}).to_string()
+                serde_json::json!({"tool": name, "submitted": true}).to_string()
             }
-            InklingTurnAction::ToolText { source, .. } => {
-                serde_json::json!({"source": source}).to_string()
-            }
+            ExoChannel::Fork
+            | ExoChannel::MsgSubagent
+            | ExoChannel::MsgParent
+            | ExoChannel::Read
+            | ExoChannel::Rg
+            | ExoChannel::Escalate => serde_json::json!({"tool": name, "ok": true}).to_string(),
         };
 
         let obs = MockInklingObs {
@@ -305,7 +302,7 @@ impl MockInklingEnv {
     }
 }
 
-impl CoalgebraDomainEnv<InklingTmlV0Protocol> for MockInklingEnv {
+impl CoalgebraDomainEnv<InklingExoIsaProtocol> for MockInklingEnv {
     type Observation = MockInklingObs;
 
     fn state_version(&self) -> u64 {
@@ -315,7 +312,7 @@ impl CoalgebraDomainEnv<InklingTmlV0Protocol> for MockInklingEnv {
     fn open_turn_spec(
         &self,
         turn_index: usize,
-    ) -> std::result::Result<InklingTurnSpec, BoxedEnvError> {
+    ) -> std::result::Result<ExoIsaTurnRequestSpec, BoxedEnvError> {
         let mut branches = Vec::new();
         for ch in [
             ExoChannel::Read,
@@ -324,41 +321,40 @@ impl CoalgebraDomainEnv<InklingTmlV0Protocol> for MockInklingEnv {
             ExoChannel::Fold,
             ExoChannel::Rewind,
             ExoChannel::Bash,
+            ExoChannel::Python,
             ExoChannel::Commit,
             ExoChannel::Respond,
         ] {
-            let name = ch.as_str();
-            branches.push(RoutedSpanBranch {
-                branch_id: name.to_string(),
-                route: TmlRouteTag::InvokeToolJson,
-                header_prefix_text: format!(r#"{{"name":"{name}","args":"#),
-                header_token_ids: vec![200 + (ch as u32), 201 + (ch as u32)],
+            let plan_gear_shift = (ch == ExoChannel::Fold).then(|| ExoPlanGearShiftSpec {
+                plan_bank: CartridgeBank::ExoPlan(ch),
+                section_header_markdown: "## Fold Plan\n".to_string(),
+                max_plan_tokens: 128,
+                arm_visit41_deflator: false,
+            });
+            branches.push(ExoIsaBranchSpec {
+                channel: ch,
+                plan_gear_shift,
                 payload_bank: CartridgeBank::ExoPayload(ch),
-                grammar_spec: GrammarCartridgeSpec::Unconstrained,
+                payload_grammar: GrammarCartridgeSpec::Unconstrained,
                 max_payload_tokens: 256,
+                prefill_hud_text: None,
             });
         }
-        branches.push(RoutedSpanBranch {
-            branch_id: "content_text".to_string(),
-            route: TmlRouteTag::ContentText,
-            header_prefix_text: String::new(),
-            header_token_ids: Vec::new(),
-            payload_bank: CartridgeBank::Base,
-            grammar_spec: GrammarCartridgeSpec::Unconstrained,
-            max_payload_tokens: 256,
-        });
 
-        Ok(InklingTurnSpec {
+        Ok(ExoIsaTurnRequestSpec {
+            role_stance_bank: CartridgeBank::ExoRole(ExoRoleStance::Implementer),
             orient_bank: CartridgeBank::OrientTrunk,
-            thinking_phase: Some(ThinkingSpanSpec {
-                bank: CartridgeBank::RoleStance(RoleStance::Implementer),
-                effort: self.effort,
-                max_tokens: 512,
-                strip_completed_thinking_from_kv: self.strip_completed_thinking,
-            }),
-            routed_branches: branches,
-            temperature: Some(1.0),
-            seed: Some(100 + turn_index as u64),
+            effort: self.effort,
+            max_orient_thinking_tokens: DEFAULT_EXO_MAX_TURN_TOKENS,
+            strip_completed_thinking_from_kv: self.strip_completed_thinking,
+            branches,
+            visit41_deflator: None,
+            sampling: ExoSamplingParams {
+                temperature: 1.0,
+                min_p: 0.02,
+                seed: Some(100 + turn_index as u64),
+            },
+            kv_slot: None,
             save_pre_turn_snapshot: Some(SnapshotId::new(format!("pre-t{turn_index}"))),
             save_post_turn_snapshot: Some(SnapshotId::new(format!("post-t{turn_index}"))),
             capture_sites: self.capture_sites.clone(),
@@ -368,12 +364,10 @@ impl CoalgebraDomainEnv<InklingTmlV0Protocol> for MockInklingEnv {
 
     fn classify_turn(
         &self,
-        completed: &CompletedRelayTurn<InklingTmlV0Protocol>,
+        completed: &CompletedRelayTurn<InklingExoIsaProtocol>,
         _turn_index: usize,
     ) -> TurnStepDisposition {
-        if completed.mode == ExoChannel::Respond
-            || matches!(completed.action, InklingTurnAction::AssistantText { .. })
-        {
+        if completed.mode == ExoChannel::Respond {
             TurnStepDisposition::YieldToPrompt
         } else {
             TurnStepDisposition::AutoContinueDb
@@ -418,24 +412,20 @@ impl MockInklingWorker {
         captured_sites: SiteMap<CapturedLayerState>,
     ) {
         let name = ch.as_str();
-        let header_prefix = format!(r#"{{"name":"{name}","args":"#);
-        let header_tids = vec![200 + (ch as u32), 201 + (ch as u32)];
-        let name_tid = 50 + (ch as u32);
-        let mut mode_label_tids = vec![name_tid, TOK_INVOKE_TOOL_JSON];
-        mode_label_tids.extend_from_slice(&header_tids);
-        let full_json = format!(r#"{{"name":"{name}","args":{args}}}"#);
+        let raw_payload = args.to_string();
+        let role_bank = CartridgeBank::ExoRole(ExoRoleStance::Implementer);
         let prod_bank = CartridgeBank::ExoPayload(ch);
 
-        let mut payload_plus_end = body_tokens.clone();
+        let mut payload_plus_end = body_tokens;
         payload_plus_end.push(TOK_END_MESSAGE);
 
-        let spans = vec![
+        let mut spans = vec![
             PenSpanRecord {
                 step_index: 0,
                 phase: RelayPhase::TurnOpenPrefill,
                 pen: PenOwner::HarnessPen,
                 producer_bank: None,
-                consumer_bank: CartridgeBank::RoleStance(RoleStance::Implementer),
+                consumer_bank: role_bank,
                 text: "<|message_model|><|content_thinking|>".to_string(),
                 token_ids: vec![TOK_MESSAGE_MODEL, TOK_CONTENT_THINKING],
             },
@@ -443,10 +433,112 @@ impl MockInklingWorker {
                 step_index: 1,
                 phase: RelayPhase::ThinkingBody,
                 pen: PenOwner::PayloadPen,
-                producer_bank: Some(CartridgeBank::RoleStance(RoleStance::Implementer)),
-                consumer_bank: CartridgeBank::RoleStance(RoleStance::Implementer),
+                producer_bank: Some(role_bank),
+                consumer_bank: role_bank,
                 text: format!("plan {name}"),
-                token_ids: cot_tokens.clone(),
+                token_ids: cot_tokens,
+            },
+        ];
+
+        let plan_section_md = if ch == ExoChannel::Fold {
+            let plan_bank = CartridgeBank::ExoPlan(ch);
+            spans.push(PenSpanRecord {
+                step_index: spans.len(),
+                phase: RelayPhase::PostModePrefill,
+                pen: PenOwner::HarnessPen,
+                producer_bank: None,
+                consumer_bank: plan_bank,
+                text: "## Fold Plan\n".to_string(),
+                token_ids: vec![701, 702],
+            });
+            spans.push(PenSpanRecord {
+                step_index: spans.len(),
+                phase: RelayPhase::PlanBody,
+                pen: PenOwner::PayloadPen,
+                producer_bank: Some(plan_bank),
+                consumer_bank: plan_bank,
+                text: "keep goal and latest turn".to_string(),
+                token_ids: vec![703, 704],
+            });
+            Some("## Fold Plan\nkeep goal and latest turn".to_string())
+        } else {
+            None
+        };
+
+        spans.push(PenSpanRecord {
+            step_index: spans.len(),
+            phase: RelayPhase::PostThinkingPrefill,
+            pen: PenOwner::HarnessPen,
+            producer_bank: None,
+            consumer_bank: CartridgeBank::OrientTrunk,
+            text: "<|end_message|><|message_model|>".to_string(),
+            token_ids: vec![TOK_END_MESSAGE, TOK_MESSAGE_MODEL],
+        });
+        spans.push(PenSpanRecord {
+            step_index: spans.len(),
+            phase: RelayPhase::ModeLabel,
+            pen: PenOwner::RouterPen,
+            producer_bank: Some(CartridgeBank::OrientTrunk),
+            consumer_bank: CartridgeBank::OrientTrunk,
+            text: ch.token_str().to_string(),
+            token_ids: vec![ch.token_id()],
+        });
+        spans.push(PenSpanRecord {
+            step_index: spans.len(),
+            phase: RelayPhase::PayloadBody,
+            pen: PenOwner::PayloadPen,
+            producer_bank: Some(prod_bank),
+            consumer_bank: CartridgeBank::Base,
+            text: format!("{raw_payload}<|end_message|>"),
+            token_ids: payload_plus_end,
+        });
+        spans.push(PenSpanRecord {
+            step_index: spans.len(),
+            phase: RelayPhase::TurnComplete,
+            pen: PenOwner::HarnessPen,
+            producer_bank: None,
+            consumer_bank: CartridgeBank::Base,
+            text: "<|model_end_sampling|>".to_string(),
+            token_ids: vec![TOK_MODEL_END_SAMPLING],
+        });
+
+        self.queued_turns.push_back(ExoIsaTurnOutput {
+            channel: ch,
+            orient_thinking_md: format!("plan {name}"),
+            plan_section_md,
+            raw_payload,
+            injected_hud: None,
+            thinking_truncated: false,
+            spans,
+            seq_len_after: 64,
+            captured_sites,
+        });
+    }
+
+    fn push_python_turn(&mut self, source: &str, cot_tokens: Vec<u32>, body_tokens: Vec<u32>) {
+        let ch = ExoChannel::Python;
+        let role_bank = CartridgeBank::ExoRole(ExoRoleStance::Implementer);
+        let prod_bank = CartridgeBank::ExoPayload(ch);
+        let mut payload_plus_end = body_tokens;
+        payload_plus_end.push(TOK_END_MESSAGE);
+        let spans = vec![
+            PenSpanRecord {
+                step_index: 0,
+                phase: RelayPhase::TurnOpenPrefill,
+                pen: PenOwner::HarnessPen,
+                producer_bank: None,
+                consumer_bank: role_bank,
+                text: "<|message_model|><|content_thinking|>".to_string(),
+                token_ids: vec![TOK_MESSAGE_MODEL, TOK_CONTENT_THINKING],
+            },
+            PenSpanRecord {
+                step_index: 1,
+                phase: RelayPhase::ThinkingBody,
+                pen: PenOwner::PayloadPen,
+                producer_bank: Some(role_bank),
+                consumer_bank: role_bank,
+                text: "probe via python".to_string(),
+                token_ids: cot_tokens,
             },
             PenSpanRecord {
                 step_index: 2,
@@ -463,8 +555,8 @@ impl MockInklingWorker {
                 pen: PenOwner::RouterPen,
                 producer_bank: Some(CartridgeBank::OrientTrunk),
                 consumer_bank: CartridgeBank::OrientTrunk,
-                text: format!("{name}<|content_invoke_tool_json|>{header_prefix}"),
-                token_ids: mode_label_tids.clone(),
+                text: ch.token_str().to_string(),
+                token_ids: vec![ch.token_id()],
             },
             PenSpanRecord {
                 step_index: 4,
@@ -472,7 +564,7 @@ impl MockInklingWorker {
                 pen: PenOwner::PayloadPen,
                 producer_bank: Some(prod_bank),
                 consumer_bank: CartridgeBank::Base,
-                text: format!("{full_json}<|end_message|>"),
+                text: format!("{source}<|end_message|>"),
                 token_ids: payload_plus_end,
             },
             PenSpanRecord {
@@ -485,94 +577,15 @@ impl MockInklingWorker {
                 token_ids: vec![TOK_MODEL_END_SAMPLING],
             },
         ];
-
-        self.queued_turns.push_back(GeneratedSpanOutcome {
-            selected_branch_id: name.to_string(),
-            thinking_token_ids: cot_tokens,
-            thinking_text: format!("plan {name}"),
+        self.queued_turns.push_back(ExoIsaTurnOutput {
+            channel: ch,
+            orient_thinking_md: "probe via python".to_string(),
+            plan_section_md: None,
+            raw_payload: source.to_string(),
+            injected_hud: None,
             thinking_truncated: false,
-            thinking_stripped_from_kv: false,
-            header_token_ids: mode_label_tids,
-            payload_token_ids: body_tokens,
-            payload_text: full_json,
-            close_token_ids: vec![TOK_END_MESSAGE, TOK_MODEL_END_SAMPLING],
-            seq_len_after: 64,
             spans,
-            captured_sites,
-        });
-    }
-
-    fn push_content_text_turn(&mut self, summary: &str, cot_tokens: Vec<u32>, body_tokens: Vec<u32>) {
-        let mut payload_plus_end = body_tokens.clone();
-        payload_plus_end.push(TOK_END_MESSAGE);
-        let spans = vec![
-            PenSpanRecord {
-                step_index: 0,
-                phase: RelayPhase::TurnOpenPrefill,
-                pen: PenOwner::HarnessPen,
-                producer_bank: None,
-                consumer_bank: CartridgeBank::RoleStance(RoleStance::Implementer),
-                text: "<|message_model|><|content_thinking|>".to_string(),
-                token_ids: vec![TOK_MESSAGE_MODEL, TOK_CONTENT_THINKING],
-            },
-            PenSpanRecord {
-                step_index: 1,
-                phase: RelayPhase::ThinkingBody,
-                pen: PenOwner::PayloadPen,
-                producer_bank: Some(CartridgeBank::RoleStance(RoleStance::Implementer)),
-                consumer_bank: CartridgeBank::RoleStance(RoleStance::Implementer),
-                text: "plan final summary".to_string(),
-                token_ids: cot_tokens.clone(),
-            },
-            PenSpanRecord {
-                step_index: 2,
-                phase: RelayPhase::PostThinkingPrefill,
-                pen: PenOwner::HarnessPen,
-                producer_bank: None,
-                consumer_bank: CartridgeBank::OrientTrunk,
-                text: "<|end_message|><|message_model|>".to_string(),
-                token_ids: vec![TOK_END_MESSAGE, TOK_MESSAGE_MODEL],
-            },
-            PenSpanRecord {
-                step_index: 3,
-                phase: RelayPhase::ModeLabel,
-                pen: PenOwner::RouterPen,
-                producer_bank: Some(CartridgeBank::OrientTrunk),
-                consumer_bank: CartridgeBank::OrientTrunk,
-                text: "<|content_text|>".to_string(),
-                token_ids: vec![TOK_CONTENT_TEXT],
-            },
-            PenSpanRecord {
-                step_index: 4,
-                phase: RelayPhase::PayloadBody,
-                pen: PenOwner::PayloadPen,
-                producer_bank: Some(CartridgeBank::Base),
-                consumer_bank: CartridgeBank::Base,
-                text: format!("{summary}<|end_message|>"),
-                token_ids: payload_plus_end,
-            },
-            PenSpanRecord {
-                step_index: 5,
-                phase: RelayPhase::TurnComplete,
-                pen: PenOwner::HarnessPen,
-                producer_bank: None,
-                consumer_bank: CartridgeBank::Base,
-                text: "<|model_end_sampling|>".to_string(),
-                token_ids: vec![TOK_MODEL_END_SAMPLING],
-            },
-        ];
-        self.queued_turns.push_back(GeneratedSpanOutcome {
-            selected_branch_id: "content_text".to_string(),
-            thinking_token_ids: cot_tokens,
-            thinking_text: "plan final summary".to_string(),
-            thinking_truncated: false,
-            thinking_stripped_from_kv: false,
-            header_token_ids: vec![TOK_CONTENT_TEXT],
-            payload_token_ids: body_tokens,
-            payload_text: summary.to_string(),
-            close_token_ids: vec![TOK_END_MESSAGE, TOK_MODEL_END_SAMPLING],
             seq_len_after: 80,
-            spans,
             captured_sites: BTreeMap::new(),
         });
     }
@@ -600,7 +613,12 @@ impl WorkerTransport for MockInklingWorker {
         _capture: &CaptureRequest,
     ) -> Result<PrefillOutcome> {
         self.prefill_calls += 1;
-        let tids: Vec<u32> = chunk.as_str().bytes().take(6).map(|b| u32::from(b) + 300).collect();
+        let tids: Vec<u32> = chunk
+            .as_str()
+            .bytes()
+            .take(6)
+            .map(|b| u32::from(b) + 300)
+            .collect();
         Ok(PrefillOutcome {
             token_ids: if tids.is_empty() { vec![301] } else { tids },
             ..PrefillOutcome::default()
@@ -628,7 +646,7 @@ impl WorkerTransport for MockInklingWorker {
     ) -> Result<SampledTokenOutcome> {
         self.sample_token_calls += 1;
         Err(WorkerFatalError::ProtocolMismatch(
-            "InklingTmlV0Protocol must never invoke sample_token".to_string(),
+            "InklingExoIsaProtocol must never invoke sample_token".to_string(),
         )
         .into())
     }
@@ -642,20 +660,14 @@ impl WorkerTransport for MockInklingWorker {
     ) -> Result<ConsumeTokenOutcome> {
         self.consume_token_calls += 1;
         Err(WorkerFatalError::ProtocolMismatch(
-            "InklingTmlV0Protocol must never invoke consume_token".to_string(),
+            "InklingExoIsaProtocol must never invoke consume_token".to_string(),
         )
         .into())
     }
 
     fn generate_span(
         &mut self,
-        _orient_bank: CartridgeBank,
-        _thinking_phase: Option<ThinkingSpanSpec>,
-        _routed_branches: Vec<RoutedSpanBranch>,
-        _temperature: Option<f64>,
-        _seed: Option<u64>,
-        _save_pre_turn_snapshot: Option<SnapshotId>,
-        _save_post_turn_snapshot: Option<SnapshotId>,
+        _spec: ExoIsaTurnRequestSpec,
         _capture: &CaptureRequest,
     ) -> Result<GeneratedSpanOutcome> {
         self.generate_span_calls += 1;
@@ -899,10 +911,10 @@ proptest! {
     }
 
     #[test]
-    fn prop_inkling_tml_v0_executes_in_1_generate_span_per_turn_and_replays_tape_under_2ms(
+    fn prop_inkling_exo_isa_executes_in_1_generate_span_per_turn_and_replays_tape_under_2ms(
         strip_thinking in any::<bool>(),
         include_fold in any::<bool>(),
-        finish_with_text in any::<bool>(),
+        include_python in any::<bool>(),
         site_coord in arb_loop_site_coord(),
         hostile_str in arb_hostile_json_string(),
         cot_tids in proptest::collection::vec(10u32..5_000u32, 1..6),
@@ -935,11 +947,14 @@ proptest! {
         if include_fold {
             worker.push_tool_turn(
                 ExoChannel::Fold,
-                serde_json::json!({"script": "ctx.keep_goal().keep_last_turns(1).build()"}),
+                serde_json::json!({"section": "explore", "summary": "keep goal"}),
                 cot_tids.clone(),
                 body_tids.clone(),
                 SiteMap::new(),
             );
+        }
+        if include_python {
+            worker.push_python_turn("print(1 + 1)", cot_tids.clone(), body_tids.clone());
         }
         worker.push_tool_turn(
             ExoChannel::Commit,
@@ -948,17 +963,13 @@ proptest! {
             body_tids.clone(),
             SiteMap::new(),
         );
-        if finish_with_text {
-            worker.push_content_text_turn("Verified patch applied cleanly.", cot_tids, body_tids);
-        } else {
-            worker.push_tool_turn(
-                ExoChannel::Respond,
-                serde_json::json!({"summary": "Verified patch applied cleanly."}),
-                cot_tids,
-                body_tids,
-                SiteMap::new(),
-            );
-        }
+        worker.push_tool_turn(
+            ExoChannel::Respond,
+            serde_json::json!({"summary": "Verified patch applied cleanly."}),
+            cot_tids,
+            body_tids,
+            SiteMap::new(),
+        );
 
         let boot_framed = FramedWireTokens::try_from_validated(vec![
             TOK_MESSAGE_SYSTEM,
@@ -985,17 +996,17 @@ proptest! {
             checks_green: false,
             folds_completed: 0,
             strip_completed_thinking: strip_thinking,
-            effort: TmlReasoningEffort::HIGH,
+            effort: TmlReasoningEffort::XHigh099,
             capture_sites: vec![site_coord],
             pending_replay: None,
         };
         let cfg = EpisodeConfig {
-            max_turns: 8,
+            max_turns: 10,
             max_tokens_per_turn: 512,
             ..EpisodeConfig::default()
         };
 
-        let initial_step = EpisodeStep::<InklingTmlV0Protocol, MockInklingObs, MockInklingEnv>::begin(
+        let initial_step = EpisodeStep::<InklingExoIsaProtocol, MockInklingObs, MockInklingEnv>::begin(
             env0,
             init_prefill,
             cfg,
@@ -1010,7 +1021,7 @@ proptest! {
             Some(&mut tape),
         ).expect("Inkling episode succeeds");
 
-        let expected_turns = if include_fold { 5 } else { 4 };
+        let expected_turns = 4 + usize::from(include_fold) + usize::from(include_python);
         prop_assert_eq!(live_receipt.status, SessionOutcomeStatus::Completed);
         prop_assert_eq!(live_receipt.turns_executed, expected_turns);
         prop_assert_eq!(live_receipt.writes_attempted, 2);
@@ -1105,7 +1116,7 @@ fn coalgebra_enforces_token_budget_exo_cycle_detector_turn_limit_and_tape_integr
         vec![20, 21, 22],
         SiteMap::new(),
     );
-    let step_budget = EpisodeStep::<InklingTmlV0Protocol, _, _>::begin(
+    let step_budget = EpisodeStep::<InklingExoIsaProtocol, _, _>::begin(
         base_env.clone(),
         init_prefill.clone(),
         EpisodeConfig {
@@ -1140,7 +1151,7 @@ fn coalgebra_enforces_token_budget_exo_cycle_detector_turn_limit_and_tape_integr
             SiteMap::new(),
         );
     }
-    let step_cycle = EpisodeStep::<InklingTmlV0Protocol, _, _>::begin(
+    let step_cycle = EpisodeStep::<InklingExoIsaProtocol, _, _>::begin(
         base_env.clone(),
         init_prefill.clone(),
         EpisodeConfig {
@@ -1184,7 +1195,7 @@ fn coalgebra_enforces_token_budget_exo_cycle_detector_turn_limit_and_tape_integr
         vec![20],
         SiteMap::new(),
     );
-    let step_limit = EpisodeStep::<InklingTmlV0Protocol, _, _>::begin(
+    let step_limit = EpisodeStep::<InklingExoIsaProtocol, _, _>::begin(
         base_env,
         init_prefill,
         EpisodeConfig {

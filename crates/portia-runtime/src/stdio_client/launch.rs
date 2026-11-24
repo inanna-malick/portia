@@ -391,7 +391,7 @@ pub(super) fn inspect_runtime_provenance_and_site_manifest(
             prov.cartridge_sha256 = Some(format!("{:x}", Sha256::digest(&bytes)));
             prov.cartridge_model_family = artifact_family;
             let banks = probe.available_banks();
-            Ok((prov, probe.mode_grammars, banks))
+            Ok((prov, probe.0.mode_grammars, banks))
         }
     }
 }

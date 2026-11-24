@@ -1,10 +1,11 @@
-//! Core Wave-1 `ExoTool` sum types, Wave-2 `@scaffold` workspace capabilities (`ActorId`,
-//! `WorkspaceLease`, `OwnedPathSet`), and typed tool request/outcome payloads (`ADR-02`, `ADR-09`).
+//! Canonical `13`-opcode `ExoToolCall` sum types (`ExoChannel`), workspace capabilities
+//! (`ActorId`, `WorkspaceLease`, `OwnedPathSet`), recursive `Fork` / supervision contracts
+//! (`ForkBootMode`, `SubtaskSpec`), and typed tool request/outcome payloads.
 
 use crate::error::{ActorIdError, ModelVisibleToolError, RelPathError};
-use portia_core::exo::ExoChannel;
-use portia_core::relay::protocol::InklingTmlV0Protocol;
-use portia_core::{BoxedEnvError, EpisodeObservation, ObservationWireChunk};
+use portia_core::exo::{ExoChannel, ExoForkKind};
+use portia_core::relay::protocol::InklingExoIsaProtocol;
+use portia_core::{BoxedEnvError, EpisodeObservation, ExoRoleStance, ObservationWireChunk};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fmt;
@@ -65,104 +66,8 @@ impl<T> From<NonEmptyVec<T>> for Vec<T> {
     }
 }
 
-/// The 8 Wave-1 single-actor core tools (`ADR-02`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ExoTool {
-    Read,
-    Rg,
-    Edit,
-    Bash,
-    Fold,
-    Commit,
-    Rewind,
-    Respond,
-}
-
-impl ExoTool {
-    pub const ALL: [Self; 8] = [
-        Self::Read,
-        Self::Rg,
-        Self::Edit,
-        Self::Bash,
-        Self::Fold,
-        Self::Commit,
-        Self::Rewind,
-        Self::Respond,
-    ];
-
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Read => "read",
-            Self::Rg => "rg",
-            Self::Edit => "edit",
-            Self::Bash => "bash",
-            Self::Fold => "fold",
-            Self::Commit => "commit",
-            Self::Rewind => "rewind",
-            Self::Respond => "respond",
-        }
-    }
-
-    #[must_use]
-    pub fn parse_str(raw: &str) -> Option<Self> {
-        match raw.trim() {
-            "read" => Some(Self::Read),
-            "rg" => Some(Self::Rg),
-            "edit" => Some(Self::Edit),
-            "bash" => Some(Self::Bash),
-            "fold" => Some(Self::Fold),
-            "commit" => Some(Self::Commit),
-            "rewind" => Some(Self::Rewind),
-            "respond" => Some(Self::Respond),
-            _ => None,
-        }
-    }
-
-    #[must_use]
-    pub const fn to_exo_channel(self) -> ExoChannel {
-        match self {
-            Self::Read => ExoChannel::Read,
-            Self::Rg => ExoChannel::Rg,
-            Self::Edit => ExoChannel::Edit,
-            Self::Bash => ExoChannel::Bash,
-            Self::Fold => ExoChannel::Fold,
-            Self::Commit => ExoChannel::Commit,
-            Self::Rewind => ExoChannel::Rewind,
-            Self::Respond => ExoChannel::Respond,
-        }
-    }
-
-    #[must_use]
-    pub const fn from_exo_channel(ch: ExoChannel) -> Option<Self> {
-        match ch {
-            ExoChannel::Read => Some(Self::Read),
-            ExoChannel::Rg => Some(Self::Rg),
-            ExoChannel::Edit => Some(Self::Edit),
-            ExoChannel::Bash => Some(Self::Bash),
-            ExoChannel::Fold => Some(Self::Fold),
-            ExoChannel::Commit => Some(Self::Commit),
-            ExoChannel::Rewind => Some(Self::Rewind),
-            ExoChannel::Respond => Some(Self::Respond),
-            ExoChannel::Fork
-            | ExoChannel::BroadcastPeer
-            | ExoChannel::MsgSubagent
-            | ExoChannel::MsgParent
-            | ExoChannel::Escalate
-            | ExoChannel::Python => None,
-        }
-    }
-}
-
-impl fmt::Display for ExoTool {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// Validated actor path (`"root"` or `"impl/parser"`) bijecting losslessy onto Git-safe `jj`
-/// bookmarks (`"exo/impl/parser.__exo"`) and flat directory workspace slugs (`"impl+parser"`, `ADR-02`).
+/// Validated actor path (`"root"` or `"impl/parser"`) bijecting losslessly onto Git-safe `jj`
+/// bookmarks (`"exo/impl/parser.__exo"`) and flat directory workspace slugs (`"impl+parser"`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct ActorId(String);
@@ -363,7 +268,7 @@ impl fmt::Display for WorkspaceRelPath {
     }
 }
 
-/// Capability-scoped write boundary for Wave-1 root (`Unrestricted`) and Wave-2 subagents (`ADR-02`).
+/// Capability-scoped write boundary for root (`Unrestricted`) and isolated subagents (`Prefixes`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "paths", rename_all = "snake_case")]
 pub enum OwnedPathSet {
@@ -389,7 +294,7 @@ impl OwnedPathSet {
     }
 }
 
-/// Actor identity + write capability lease bound to a `JjSandbox` session (`ADR-02`).
+/// Actor identity + write capability lease bound to a `JjSandbox` session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceLease {
     pub actor_id: ActorId,
@@ -405,6 +310,66 @@ impl Default for WorkspaceLease {
             read_only: false,
         }
     }
+}
+
+/// KV-cache boot discipline when spawning a child actor via `ExoChannel::Fork`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum ForkBootMode {
+    CachedClone {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        boot_trim_script: Option<String>,
+    },
+    #[default]
+    DoorwayFresh,
+}
+
+/// Single isolated subagent commission inside [`ForkRequest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubtaskSpec {
+    pub name: String,
+    pub role_stance: ExoRoleStance,
+    pub boot_mode: ForkBootMode,
+    pub owned_paths: OwnedPathSet,
+    pub contract: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForkRequest {
+    pub kind: ExoForkKind,
+    pub subtasks: NonEmptyVec<SubtaskSpec>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MsgSubagentRequest {
+    pub to: NonEmptyVec<ActorId>,
+    pub directive: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grant_paths: Vec<WorkspaceRelPath>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MsgParentRequest {
+    pub intent: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sig: Option<String>,
+    #[serde(default)]
+    pub blocking: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EscalateRequest {
+    pub blocker: String,
+    pub options: NonEmptyVec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PythonRequest {
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -488,32 +453,42 @@ pub struct RespondRequest {
     pub changed_paths: Vec<WorkspaceRelPath>,
 }
 
-/// Validated Wave-1 tool call decoded from `TmlToolCallWire`.
+/// Canonical `13`-opcode validated tool call decoded from `InklingExoIsaProtocol`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "tool", content = "args", rename_all = "snake_case")]
+#[serde(tag = "channel", content = "args", rename_all = "snake_case")]
 pub enum ExoToolCall {
     Read(ReadRequest),
     Rg(RgRequest),
     Edit(EditRequest),
     Bash(BashRequest),
+    Python(PythonRequest),
     Fold(FoldRequest),
     Commit(CommitRequest),
     Rewind(RewindRequest),
+    Fork(ForkRequest),
+    MsgSubagent(MsgSubagentRequest),
+    MsgParent(MsgParentRequest),
+    Escalate(EscalateRequest),
     Respond(RespondRequest),
 }
 
 impl ExoToolCall {
     #[must_use]
-    pub const fn tool(&self) -> ExoTool {
+    pub const fn channel(&self) -> ExoChannel {
         match self {
-            Self::Read(_) => ExoTool::Read,
-            Self::Rg(_) => ExoTool::Rg,
-            Self::Edit(_) => ExoTool::Edit,
-            Self::Bash(_) => ExoTool::Bash,
-            Self::Fold(_) => ExoTool::Fold,
-            Self::Commit(_) => ExoTool::Commit,
-            Self::Rewind(_) => ExoTool::Rewind,
-            Self::Respond(_) => ExoTool::Respond,
+            Self::Read(_) => ExoChannel::Read,
+            Self::Rg(_) => ExoChannel::Rg,
+            Self::Edit(_) => ExoChannel::Edit,
+            Self::Bash(_) => ExoChannel::Bash,
+            Self::Python(_) => ExoChannel::Python,
+            Self::Fold(_) => ExoChannel::Fold,
+            Self::Commit(_) => ExoChannel::Commit,
+            Self::Rewind(_) => ExoChannel::Rewind,
+            Self::Fork(_) => ExoChannel::Fork,
+            Self::MsgSubagent(_) => ExoChannel::MsgSubagent,
+            Self::MsgParent(_) => ExoChannel::MsgParent,
+            Self::Escalate(_) => ExoChannel::Escalate,
+            Self::Respond(_) => ExoChannel::Respond,
         }
     }
 }
@@ -523,7 +498,7 @@ impl ExoToolCall {
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum ExoToolOutcome {
     Ok {
-        tool: ExoTool,
+        channel: ExoChannel,
         rendered_wire_body: String,
         tracked_tree_mutated: bool,
         tracked_diff_nonempty_vs_base: bool,
@@ -531,37 +506,52 @@ pub enum ExoToolOutcome {
         touched_paths: Vec<WorkspaceRelPath>,
     },
     ModelError {
-        tool: ExoTool,
+        channel: ExoChannel,
         error: ModelVisibleToolError,
     },
 }
 
 impl ExoToolOutcome {
     #[must_use]
-    pub const fn tool(&self) -> ExoTool {
+    pub const fn channel(&self) -> ExoChannel {
         match self {
-            Self::Ok { tool, .. } | Self::ModelError { tool, .. } => *tool,
+            Self::Ok { channel, .. } | Self::ModelError { channel, .. } => *channel,
         }
     }
 
-    /// True when `self` is an `Ok` `Bash` outcome whose command exited with status `0`,
-    /// regardless of whether the command also mutated tracked files (`tracked_tree_mutated`).
+    /// True when `self` is an `Ok` `Bash` or `Python` outcome whose process exited with status `0`,
+    /// regardless of whether the process also mutated tracked files (`tracked_tree_mutated`).
     #[must_use]
-    pub fn bash_command_succeeded(&self) -> bool {
+    pub fn command_succeeded(&self) -> bool {
         match self {
             Self::Ok {
-                tool: ExoTool::Bash,
+                channel: ExoChannel::Bash | ExoChannel::Python,
                 rendered_wire_body,
                 verification_passed,
                 ..
             } => *verification_passed || rendered_wire_body.starts_with("exit_code=Some(0)"),
-            Self::Ok { .. } | Self::ModelError { .. } => false,
+            Self::Ok {
+                channel:
+                    ExoChannel::Fork
+                    | ExoChannel::Rewind
+                    | ExoChannel::MsgSubagent
+                    | ExoChannel::MsgParent
+                    | ExoChannel::Respond
+                    | ExoChannel::Read
+                    | ExoChannel::Rg
+                    | ExoChannel::Edit
+                    | ExoChannel::Commit
+                    | ExoChannel::Escalate
+                    | ExoChannel::Fold,
+                ..
+            }
+            | Self::ModelError { .. } => false,
         }
     }
 }
 
 /// Canonical CRLF + `tml_v0` `"<|"` control-token normalizer shared across live wire observation
-/// prefill (`ExoToolOutcome::format_wire_chunk`) and `ContextTree` token-tape framing (`ADR-08`).
+/// prefill (`ExoToolOutcome::format_wire_chunk`) and `ContextTree` token-tape framing.
 #[must_use]
 pub fn normalize_exo_wire_body(text: &str) -> String {
     let lf = if text.contains("\r\n") {
@@ -576,13 +566,13 @@ pub fn normalize_exo_wire_body(text: &str) -> String {
     }
 }
 
-impl EpisodeObservation<InklingTmlV0Protocol> for ExoToolOutcome {
+impl EpisodeObservation<InklingExoIsaProtocol> for ExoToolOutcome {
     fn event_id(&self) -> &str {
-        self.tool().as_str()
+        self.channel().as_str()
     }
 
     fn mode(&self) -> ExoChannel {
-        self.tool().to_exo_channel()
+        self.channel()
     }
 
     fn is_ok(&self) -> bool {
@@ -624,7 +614,7 @@ impl EpisodeObservation<InklingTmlV0Protocol> for ExoToolOutcome {
         matches!(
             self,
             Self::Ok {
-                tool: ExoTool::Respond,
+                channel: ExoChannel::Respond,
                 ..
             }
         )
@@ -633,17 +623,17 @@ impl EpisodeObservation<InklingTmlV0Protocol> for ExoToolOutcome {
     fn format_wire_chunk(&self) -> Result<ObservationWireChunk, BoxedEnvError> {
         let raw = match self {
             Self::Ok {
-                tool,
+                channel,
                 rendered_wire_body,
                 ..
             } => {
                 let safe_body = normalize_exo_wire_body(rendered_wire_body);
                 format!(
                     "<|message_tool|>{}<|content_text|>{safe_body}<|end_message|>",
-                    tool.as_str()
+                    channel.as_str()
                 )
             }
-            Self::ModelError { tool: _, error } => {
+            Self::ModelError { channel: _, error } => {
                 let safe_err = normalize_exo_wire_body(&error.to_string());
                 format!("<|message_tool|><|content_tool_error|>{safe_err}<|end_message|>")
             }

@@ -319,6 +319,7 @@ fn lowering_chordal_push_audit_can_fail_on_an_inverted_target() {
         w_gate: vec![gate_up.clone()],
         w_up: vec![gate_up.clone()],
         w_down: (0..d).map(|_| vec![down]).collect(),
+        ..Default::default()
     };
     let target = vec![1.0_f64; d];
     let pos = [CursorPolarity::PlusOne];

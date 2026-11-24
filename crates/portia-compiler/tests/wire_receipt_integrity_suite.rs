@@ -42,6 +42,7 @@ fn manifest(rcpt: WireBisimulationReceipt) -> WireCartridgeManifestJson {
             w_gate: vec![vec![0.0_f32; 8]],
             w_up: vec![vec![0.0_f32; 8]],
             w_down: vec![vec![0.0_f32; 1]; 8],
+            ..Default::default()
         }],
     );
     WireCartridgeManifestJson {
@@ -54,6 +55,7 @@ fn manifest(rcpt: WireBisimulationReceipt) -> WireCartridgeManifestJson {
         permanent_static,
         mode_grammars: BTreeMap::new(),
         bisimulation_receipt: Some(rcpt),
+        ..Default::default()
     }
 }
 

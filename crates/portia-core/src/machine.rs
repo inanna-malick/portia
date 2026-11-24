@@ -2,9 +2,11 @@
 //! `<tool_response>` wire chunk primitives (`ADR-05`, `ADR-08`, `ADR-11`: `Logic ⊥ Driver`,
 //! `|Type| == |ValidStates|`).
 
-use crate::coords::{CapturedLayerState, LayerMap, LoopSiteCoord, SiteMap};
-use crate::exo::{ReplaySuffixSpan, RoutedSpanBranch, SnapshotId, ThinkingSpanSpec};
-use crate::relay::protocol::{InklingSpanTurnOutput, QwenChatMlProtocol, WireProtocol};
+use crate::coords::{CapturedLayerState, LayerMap, SiteMap};
+use crate::exo::{ReplaySuffixSpan, SnapshotId};
+use crate::relay::protocol::{
+    ExoIsaTurnOutput, ExoIsaTurnRequestSpec, QwenChatMlProtocol, WireProtocol,
+};
 use crate::relay::{CompletedRelayTurn, RelayPhase};
 use crate::{
     CartridgeBank, CoreProtocolError, GrammarCartridgeSpec, KvPrefillDisposition,
@@ -318,26 +320,11 @@ pub struct ConsumeTokenReply {
     pub captured_sites: SiteMap<CapturedLayerState>,
 }
 
-/// Pure 1-RTT span generation demand emitted by [`TurnCoalgebraStep::GenerateSpan`] (`ADR-01`, `ADR-03`, `ADR-06`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct GenerateSpanDemand {
-    pub orient_bank: CartridgeBank,
-    pub thinking_phase: Option<ThinkingSpanSpec>,
-    pub routed_branches: Vec<RoutedSpanBranch>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub temperature: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub seed: Option<u64>,
-    pub save_pre_turn_snapshot: Option<SnapshotId>,
-    pub save_post_turn_snapshot: Option<SnapshotId>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub capture_sites: Vec<LoopSiteCoord>,
-    #[serde(default)]
-    pub capture_residual: bool,
-}
+/// Pure 1-RTT Option C turn generation demand emitted by [`TurnCoalgebraStep::GenerateSpan`].
+pub type GenerateSpanDemand = ExoIsaTurnRequestSpec;
 
 /// Reply token matching [`GenerateSpanDemand`].
-pub type GenerateSpanReply = InklingSpanTurnOutput;
+pub type GenerateSpanReply = ExoIsaTurnOutput;
 
 /// Stack-allocated continuation awaiting [`PrefillReply`].
 #[derive(Debug, Clone, PartialEq)]

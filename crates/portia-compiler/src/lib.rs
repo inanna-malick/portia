@@ -17,6 +17,7 @@ pub mod concolic;
 pub mod discovery;
 pub mod error;
 pub mod export_safetensors;
+pub mod inkling;
 pub mod ir;
 pub mod lowering;
 pub mod model_identity;

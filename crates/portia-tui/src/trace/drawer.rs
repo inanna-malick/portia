@@ -75,7 +75,7 @@ pub fn build_right_context_window_lines(
                 scale.format_payload_slots(),
                 ep.token_start,
             ),
-            (Some(from), CartridgeBank::RoleStance(role)) => format!(
+            (Some(from), CartridgeBank::ExoRole(role)) => format!(
                 "──[>> SWAPPED {from:?} ──> {} @ tok {:04}: {safe_reason}]──",
                 role.wire_key(),
                 ep.token_start,

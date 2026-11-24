@@ -490,6 +490,7 @@ fn bisimulation_rejects_same_mode_silu_trough_cancellation_and_double_firing_ove
         w_down: (0..d)
             .map(|r| if r == 3 { vec![0.5, 0.5] } else { vec![0.0, 0.0] })
             .collect(),
+        ..Default::default()
     };
     let e_r6_ok = WireSlotEntryJson {
         slot_lo: 18,
@@ -499,6 +500,7 @@ fn bisimulation_rejects_same_mode_silu_trough_cancellation_and_double_firing_ove
         w_down: (0..d)
             .map(|r| if r == 3 { vec![1.0, 1.0] } else { vec![0.0, 0.0] })
             .collect(),
+        ..Default::default()
     };
     let e_r1_ok = WireSlotEntryJson {
         slot_lo: 20,
@@ -508,6 +510,7 @@ fn bisimulation_rejects_same_mode_silu_trough_cancellation_and_double_firing_ove
         w_down: (0..d)
             .map(|r| if r == 4 { vec![1.0, 1.0] } else { vec![0.0, 0.0] })
             .collect(),
+        ..Default::default()
     };
 
     let mk_cart = |entries: Vec<WireSlotEntryJson>| WireCartridgeManifestJson {
@@ -523,6 +526,7 @@ fn bisimulation_rejects_same_mode_silu_trough_cancellation_and_double_firing_ove
         permanent_static: BTreeMap::new(),
         mode_grammars: BTreeMap::new(),
         bisimulation_receipt: None,
+        ..Default::default()
     };
 
     let trough_err = verify_wire_cartridge_bisimulation(

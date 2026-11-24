@@ -7,10 +7,14 @@ pub mod provenance;
 mod shard_hash;
 
 pub use provenance::{
-    compute_snapshot_compatibility_key, inspect_runtime_provenance,
-    inspect_runtime_provenance_and_manifest, verify_capture_cartridge_runtime_compatibility,
-    verify_provenance_records_compatible, RuntimeProvenance, SnapshotProvenanceError,
+    canonical_family_for_model_type, compute_snapshot_compatibility_key,
+    inspect_runtime_provenance, inspect_runtime_provenance_and_manifest, is_inkling2_model_type,
+    verify_capture_cartridge_runtime_compatibility, verify_provenance_records_compatible,
+    RuntimeProvenance, SnapshotProvenanceError,
 };
+
+/// Canonical HuggingFace model family identifier for `Inkling-2-Mini` (`Inkling2Loop`).
+pub const INKLING_2_MINI_MODEL_ID: &str = "thinkingmachines/Inkling-2-Mini";
 
 /// Return `true` when `cartridge` explicitly requests un-augmented `Base` trunk weights (`"none"`).
 #[must_use]
@@ -89,9 +93,16 @@ pub fn normalize_model_identifier(raw: &str) -> String {
     let lower = trimmed.to_ascii_lowercase();
     if matches!(
         lower.as_str(),
-        "inkling-2-mini" | "inkling2-mini" | "thinkingmachines/inkling-2-mini"
+        "thinkingmachines/inkling-2-mini"
+            | "thinkingmachines/inkling2-mini"
+            | "thinkingmachines/inkling_2_mini"
+            | "thinkingmachines/inkling2_mini"
+            | "inkling-2-mini"
+            | "inkling2-mini"
+            | "inkling_2_mini"
+            | "inkling2_mini"
     ) {
-        return "thinkingmachines/Inkling-2-Mini".to_string();
+        return INKLING_2_MINI_MODEL_ID.to_string();
     }
     let short = lower
         .strip_prefix("qwen/qwen3.5-")
@@ -137,7 +148,7 @@ fn extract_hf_snapshot_repo_id(raw_path: &str) -> Option<String> {
         if window[1] == "snapshots" {
             if let Some(repo) = window[0].strip_prefix("models--") {
                 if let Some((org, name)) = repo.split_once("--") {
-                    let family = format!("{org}/{name}");
+                    let family = normalize_model_identifier(&format!("{org}/{name}"));
                     if canonical_repo_id(&family) {
                         return Some(family);
                     }
@@ -148,7 +159,7 @@ fn extract_hf_snapshot_repo_id(raw_path: &str) -> Option<String> {
     for comp in &components {
         if let Some(repo) = comp.strip_prefix("models--") {
             if let Some((org, name)) = repo.split_once("--") {
-                let family = format!("{org}/{name}");
+                let family = normalize_model_identifier(&format!("{org}/{name}"));
                 if canonical_repo_id(&family) {
                     return Some(family);
                 }
@@ -192,6 +203,9 @@ pub fn resolve_model_family(model: &str, explicit: Option<&str>) -> Result<Optio
                 } else if let Some(snapshot_family) = extract_hf_snapshot_repo_id(val_str) {
                     identities.push(snapshot_family);
                 }
+            }
+            if file == "config.json" {
+                identities.extend(provenance::extract_config_model_type_families(&raw));
             }
         }
     }

@@ -68,9 +68,9 @@ pub struct BankMount {
 /// Exhaustive phase state of a single assistant turn inside [`super::RelayMachine`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum RelayPhase {
-    /// `InklingTmlV0Protocol` only: `PayloadPen` decoding `<|content_thinking|>...` under `RoleStance` / `ExoPlan`.
+    /// `InklingExoIsaProtocol`: `PayloadPen` decoding `<|content_thinking|>...` under `ExoRole` / `OrientTrunk`.
     ThinkingBody,
-    /// `InklingTmlV0Protocol` only: `HarnessPen` closing `<|end_message|>` after retained thinking before action routing.
+    /// `InklingExoIsaProtocol`: `HarnessPen` closing `<|end_message|>` after retained thinking before opcode routing.
     PostThinkingPrefill,
     /// Waiting for `HarnessPen` to prefill `<|im_start|>assistant\n<think>\n[MODE:` (or `Inkling` turn-open envelope).
     TurnOpenPrefill,

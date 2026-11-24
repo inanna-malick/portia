@@ -73,6 +73,9 @@ fn atomic_write_pretty_json(dest: &Path, value: &Value) -> Result<(), SurgeonErr
     Ok(())
 }
 
+/// Map from rewritten special token ID (`usize`) to its new special-token string.
+pub type RewrittenSpecialTokens = BTreeMap<usize, String>;
+
 /// Rewrite `<|unused_...|>` special tokens in `tokenizer.json`, `tokenizer_config.json`, and
 /// optional `special_tokens_map.json` with strict zero-resize, collision, and `image_token` guards.
 ///
@@ -81,7 +84,7 @@ pub fn patch_inkling_tokenizer_dir(
     input_dir: &Path,
     output_dir: &Path,
     specs: &[SpecialTokenRewriteSpec],
-) -> Result<BTreeMap<usize, String>, SurgeonError> {
+) -> Result<RewrittenSpecialTokens, SurgeonError> {
     if specs.is_empty() {
         return Err(tok_err("special token rewrite specs must not be empty"));
     }
