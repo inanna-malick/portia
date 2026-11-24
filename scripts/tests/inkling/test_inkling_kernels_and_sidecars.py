@@ -10,21 +10,20 @@ from hypothesis import Phase, given, settings
 from hypothesis import strategies as st
 import torch
 
-SCRIPTS_DIR = Path(__file__).resolve().parents[1]
+SCRIPTS_DIR = Path(__file__).resolve().parents[2]
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 from inkling_worker.engine import (  # noqa: E402
     TOK_CONTENT_TEXT,
     TOK_END_MESSAGE,
-    TOK_INVOKE_TOOL_JSON,
     TOK_MESSAGE_MODEL,
     TOK_MESSAGE_USER,
     TOK_MODEL_END_SAMPLING,
     LiveInkling2LoopEngine,
+    handle_inkling_worker_request,
 )
 from inkling_worker.kv_snapshots import create_inkling_loop_cache  # noqa: E402
-from inkling_worker.protocol import handle_inkling_worker_request  # noqa: E402
 from inkling_worker.self_test import build_miniature_inkling_components  # noqa: E402
 from worker_common.banks import (  # noqa: E402
     INKLING_2_MINI_3PASS,
@@ -104,7 +103,10 @@ class WorkerCommonAndCoordinateTests(unittest.TestCase):
         self.assertEqual(normalize_bank_key("Base"), "Base")
         self.assertEqual(normalize_bank_key("OrientTrunk"), "OrientTrunk")
         self.assertEqual(normalize_bank_key({"exo_payload": "rg"}), "ExoPayload:rg")
-        self.assertEqual(canonical_manifest_bank("Role:Reviewer"), "Role:Reviewer")
+        self.assertEqual(canonical_manifest_bank("ExoRole:reviewer"), "ExoRole:reviewer")
+        self.assertEqual(canonical_manifest_bank("Role:Reviewer"), "ExoRole:reviewer")
+        with self.assertRaises(ValueError):
+            canonical_manifest_bank("ExoPayload:broadcast_peer")
         with self.assertRaises(ValueError):
             canonical_manifest_bank(normalize_bank_key(None))
         with self.assertRaises(ValueError):
@@ -227,26 +229,26 @@ class InklingKernelsAndSidecarsOracleTests(unittest.TestCase):
         self.assertLess(max_kv_diff, 1e-5)
         self.assertLess(max_conv_diff, 1e-5)
 
-        # Also verify generate_span (unstripped) produces < 1e-5 parity vs HF eager on the exact emitted token tape:
-        rg_hdr = '{"name":"rg","args":'
-        rg_lark = r'start: "{\"name\":\"rg\",\"args\":{\"pat\":\"a\"}}"'
+        # Also verify Option-C generate_span (unstripped) produces < 1e-5 parity vs HF eager on the exact emitted token tape:
+        rg_lark = r'start: "{\"pat\":\"a\"}"'
         gen = handle_inkling_worker_request(
             engine,
             {
                 "op": "generate_span",
+                "role_stance_bank": "ExoRole:implementer",
                 "orient_bank": "OrientTrunk",
-                "routed_branches": [
+                "open_thinking_envelope": False,
+                "max_orient_thinking_tokens": 0,
+                "sampling": {"temperature": 0.0, "min_p": 0.02, "seed": 17},
+                "branches": [
                     {
-                        "branch_id": "rg",
-                        "route": "invoke_tool_json",
-                        "header_prefix_text": rg_hdr,
-                        "header_token_ids": engine.plain_codec.encode_plain(rg_hdr),
+                        "channel": "rg",
+                        "plan_gear_shift": None,
                         "payload_bank": "ExoPayload:rg",
-                        "grammar_spec": {"kind": "lark_grammar", "spec": rg_lark},
+                        "payload_grammar": {"kind": "lark_grammar", "spec": rg_lark},
                         "max_payload_tokens": 24,
                     }
                 ],
-                "temperature": 0.0,
             },
         )
         emitted_turn_tokens = [t for sp in gen["spans"] for t in sp["token_ids"]]

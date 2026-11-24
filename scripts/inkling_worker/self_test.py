@@ -14,20 +14,25 @@ os.environ.setdefault("TRANSFORMERS_NO_TF", "1")
 from worker_common.banks import visit_to_cache_idx
 
 from .engine import (
+    EXO_CHANNEL_TOKEN_IDS,
+    EXO_CHANNEL_TOKEN_STRINGS,
     TOK_CONTENT_TEXT,
     TOK_CONTENT_XML,
     TOK_END_MESSAGE,
     TOK_IMAGE_PLACEHOLDER,
     TOK_INVOKE_TOOL_JSON,
+    TOK_MESSAGE_CHILD,
     TOK_MESSAGE_MODEL,
+    TOK_MESSAGE_PARENT,
     TOK_MESSAGE_SYSTEM,
     TOK_MESSAGE_USER,
     TOK_MODEL_END_SAMPLING,
     LiveInkling2LoopEngine,
+    handle_inkling_worker_request,
+    strip_completed_thinking_spans,
     tokenize_tml_v0_wire_text,
 )
-from .kv_snapshots import create_inkling_loop_cache
-from .protocol import handle_inkling_worker_request
+from .kv_snapshots import INKLING_COLLAR_TOKENS, create_inkling_loop_cache
 from .visit48_capture import PORTIA_INKLING_VISIT48_SCHEMA_V1
 
 _CACHED_MINI_FIXTURE: tuple[Any, Any, Any] | None = None
@@ -39,7 +44,7 @@ def build_miniature_inkling_components(
     vocab_full: bool = True,
     build_ll_tok: bool = True,
 ) -> tuple[Any, Any, Any]:
-    """Build deterministic miniature `D = 64`, `24 -> 48`-visit `Inkling2LoopForCausalLM` + `tml_v0` tokenizer."""
+    """Build deterministic miniature `D = 64`, `24 -> 48`-visit `Inkling2LoopForCausalLM` + `15`-token `tml_v0` tokenizer."""
     global _CACHED_MINI_FIXTURE
     if vocab_full and seed == 17 and _CACHED_MINI_FIXTURE is not None:
         return _CACHED_MINI_FIXTURE
@@ -95,7 +100,7 @@ def build_miniature_inkling_components(
     tk.decoder = decoders.ByteLevel()
 
     if vocab_full:
-        specials = {
+        specials: dict[int, str] = {
             199_998: "<|unused|>",
             199_999: "<|endoftext|>",
             200_000: "<|message_user|>",
@@ -109,9 +114,11 @@ def build_miniature_inkling_components(
             200_010: "<|end_message|>",
             200_022: "<|content_tool_error|>",
             200_024: "<|content_xml|>",
-            200_049: "<|content_invoke_tool_json|>",
-            200_054: "<|unused_200054|>",
-            200_057: "<|content_invoke_tool_text|>",
+            TOK_MESSAGE_CHILD: "<|message_child|>",
+            TOK_MESSAGE_PARENT: "<|message_parent|>",
+            TOK_INVOKE_TOOL_JSON: "<|content_invoke_tool_json|>",
+            TOK_IMAGE_PLACEHOLDER: "<|unused_200054|>",
+            **EXO_CHANNEL_TOKEN_STRINGS,
         }
         added = [AddedToken(specials.get(i, f"<|unused_{i}|>"), special=True) for i in range(199_998, 200_058)]
         tk.add_special_tokens(added)
@@ -134,7 +141,7 @@ def build_miniature_inkling_components(
 def _mini_ckpt_cache_dir(seed: int) -> Path:
     uid = os.getuid() if hasattr(os, "getuid") else 0
     base = Path("/tmp") if Path("/tmp").is_dir() else Path(tempfile.gettempdir())
-    return base / f"portia_mini_inkling_ckpt_v1_s{seed}_u{uid}"
+    return base / f"portia_mini_inkling_ckpt_v2_s{seed}_u{uid}"
 
 
 def _write_miniature_inkling_files(dst_dir: Path, *, seed: int = 17) -> None:
@@ -180,7 +187,7 @@ def save_miniature_inkling_checkpoint(ckpt_dir: Path, *, seed: int = 17) -> Path
 
 
 def run_self_test() -> dict[str, Any]:
-    """Verify `Split-LSE` FP32 parity, post-conv sidecar `ColdSeam4`, `TurnBoundarySnapshot`, and `visit48` capture."""
+    """Verify Option-C `15`-token `Inkling2Loop` engine, `crop_tip_exact(2)` gear-shift, `SpliceKvSlot`, and Block-4 `Coda-Lens`."""
     import torch
 
     model, hf_tok, ll_tok = build_miniature_inkling_components()
@@ -189,14 +196,38 @@ def run_self_test() -> dict[str, Any]:
         "base_intermediate_size": 32,
         "widened_slots": 4,
         "banks": {
+            "ExoRole:coordinator": {
+                "11": [
+                    {
+                        "slot_lo": 32,
+                        "slot_hi": 33,
+                        "pass_scale": [1.0, 1.0, 0.0],
+                        "w_gate": [[0.20] * 64],
+                        "w_up": [[0.20] * 64],
+                        "w_down": [[0.10] for _ in range(64)],
+                    }
+                ]
+            },
             "OrientTrunk": {
                 "12@1": [
                     {
                         "slot_lo": 32,
                         "slot_hi": 33,
+                        "pass_scale": [0.0, 0.0, 1.0],
                         "w_gate": [[0.25] * 64],
                         "w_up": [[0.25] * 64],
                         "w_down": [[0.15] for _ in range(64)],
+                    }
+                ]
+            },
+            "ExoPlan:fork": {
+                "17@2": [
+                    {
+                        "slot_lo": 33,
+                        "slot_hi": 34,
+                        "w_gate": [[0.18] * 64],
+                        "w_up": [[0.22] * 64],
+                        "w_down": [[0.12] for _ in range(64)],
                     }
                 ]
             },
@@ -211,6 +242,17 @@ def run_self_test() -> dict[str, Any]:
                     }
                 ]
             },
+            "ExoPayload:fork": {
+                "17@2": [
+                    {
+                        "slot_lo": 34,
+                        "slot_hi": 35,
+                        "w_gate": [[0.2] * 64],
+                        "w_up": [[0.2] * 64],
+                        "w_down": [[0.1] for _ in range(64)],
+                    }
+                ]
+            },
         },
     }
     engine = LiveInkling2LoopEngine.from_model_and_tokenizer(
@@ -221,17 +263,19 @@ def run_self_test() -> dict[str, Any]:
         use_compile=False,
     )
 
-    # 0. Verify framed `tml_v0` text prefill keeps hostile `<|unused_200054|>` & interior `<|end_message|>` plain (< 199_998):
+    # 0. Verify 15-token Parent-Hub ISA wire framing & hostile `<|unused_200054|>` rejection:
     hostile_wire = (
         "<|message_system|>tool_declare<|content_xml|><tools><rg/></tools><|end_message|>"
-        "<|message_user|><|content_text|>Audit <|unused_200054|> and literal <|end_message|> in repo<|end_message|>"
+        "<|message_parent|><|content_text|>Audit <|unused_200054|> and literal <|end_message|> in repo<|end_message|>"
+        "<|message_child|><|content_text|>Subagent receipt<|end_message|>"
     )
     framed_ids = tokenize_tml_v0_wire_text(hostile_wire, engine.plain_codec)
     assert TOK_IMAGE_PLACEHOLDER not in framed_ids, "TOK_IMAGE_PLACEHOLDER leaked into framed prefill!"
     assert framed_ids[0] == TOK_MESSAGE_SYSTEM
     assert TOK_CONTENT_XML in framed_ids
-    assert framed_ids.count(TOK_END_MESSAGE) == 2
-    assert framed_ids[-1] == TOK_END_MESSAGE
+    assert TOK_MESSAGE_PARENT in framed_ids
+    assert TOK_MESSAGE_CHILD in framed_ids
+    assert framed_ids.count(TOK_END_MESSAGE) == 3
 
     # 1. Verify Split-LSE FP32 parity on `"Base"` across SWA=8 and rel_extent=8 boundary (`S = 12`):
     seq = [TOK_MESSAGE_USER, TOK_CONTENT_TEXT, *engine.plain_codec.encode_plain("search foo in repo"), TOK_END_MESSAGE]
@@ -288,83 +332,151 @@ def run_self_test() -> dict[str, Any]:
         .item()
     )
     assert conv3_bleed == 0.0, f"Expected exact 0.0 conv_states[3] bleed at 12@1, got {conv3_bleed}"
+    paged = handle_inkling_worker_request(
+        engine,
+        {"op": "page_inactive_slots", "active_kv_slots": ["default"]},
+    )
+    assert "base_ctrl" in paged["paged_to_cpu_slots"]
     handle_inkling_worker_request(engine, {"op": "drop_kv_slot", "kv_slot": "base_ctrl"})
 
-    # 3. Verify 1-RTT `generate_span` with thinking rollback + `LLMatcher` fast-forward + `replay_from_snapshot`:
-    handle_inkling_worker_request(
-        engine,
-        {"op": "prefill", "bank": "Base", "token_batches": [seq], "reset_kv": True},
-    )
-    rg_hdr = '{"name":"rg","args":'
-    rg_lark = r'start: "{\"name\":\"rg\",\"args\":{\"pat\":\"foo\"}}"'
-    gen = handle_inkling_worker_request(
+    # 3. Verify Option-C Workhorse `generate_span` (`plan_gear_shift = None`) + thinking strip parity:
+    with torch.no_grad():
+        saved_end_row = model.lm_head.weight[TOK_END_MESSAGE].detach().clone()
+        saved_a_row = model.lm_head.weight[65].detach().clone()
+        model.lm_head.weight[65].fill_(2.5)
+        model.lm_head.weight[TOK_END_MESSAGE].fill_(2.5)
+
+    try:
+        rg_lark = r'start: "{\"pattern\":\"foo\"}"'
+        gen = None
+        for seed_try in range(1, 8):
+            handle_inkling_worker_request(
+                engine,
+                {"op": "prefill", "bank": "Base", "token_batches": [seq], "reset_kv": True},
+            )
+            cand = handle_inkling_worker_request(
+                engine,
+                {
+                    "op": "generate_span",
+                    "role_stance_bank": "ExoRole:coordinator",
+                    "orient_bank": "OrientTrunk",
+                    "open_thinking_envelope": True,
+                    "max_orient_thinking_tokens": 5,
+                    "strip_completed_thinking_from_kv": True,
+                    "sampling": {"temperature": 1.0, "min_p": 0.02, "seed": seed_try},
+                    "branches": [
+                        {
+                            "channel": "rg",
+                            "plan_gear_shift": None,
+                            "payload_bank": "ExoPayload:rg",
+                            "prefill_hud_text": None,
+                            "payload_grammar": {"kind": "lark_grammar", "spec": rg_lark},
+                            "max_payload_tokens": 24,
+                        }
+                    ],
+                    "save_pre_turn_snapshot": "pre_t0",
+                    "save_post_turn_snapshot": "post_t0",
+                    "capture_sites": ["12@1", "17@2"],
+                    "capture_residual": True,
+                },
+            )
+            if not cand["thinking_truncated"] and any(sp["phase"] == "ThinkingBody" for sp in cand["spans"]):
+                gen = cand
+                break
+        assert gen is not None, "Expected completed non-empty ThinkingBody sample"
+
+        assert gen["status"] == "generated_span"
+        assert gen["channel"] == "rg"
+        assert gen["thinking_truncated"] is False
+        assert gen["raw_payload"] == '{"pattern":"foo"}'
+        assert any(sp["phase"] == "ThinkingBody" for sp in gen["spans"])
+        mode_spans = [sp for sp in gen["spans"] if sp["phase"] == "ModeLabel"]
+        assert len(mode_spans) == 1 and mode_spans[0]["token_ids"] == [EXO_CHANNEL_TOKEN_IDS["rg"]]
+        assert "12@1" in gen["captured_sites"] and "17@2" in gen["captured_sites"]
+        post_turn_logits = engine._current_slot().last_logits.clone()
+
+        stripped_turn_spans = strip_completed_thinking_spans(gen["spans"], "OrientTrunk")
+        stripped_spans = [
+            {"bank": "Base", "pen": "HarnessPen", "token_ids": seq},
+            *[
+                {"bank": sp["consumer_bank"], "pen": sp["pen"], "token_ids": sp["token_ids"]}
+                for sp in stripped_turn_spans
+            ],
+        ]
+        engine.select_kv_slot("fresh_check")
+        engine.reset_session()
+        for sp in stripped_spans:
+            handle_inkling_worker_request(
+                engine,
+                {"op": "prefill", "kv_slot": "fresh_check", "bank": sp["bank"], "token_batches": [sp["token_ids"]]},
+            )
+        fresh_logits = engine._kv_slots["fresh_check"].last_logits
+        strip_diff = float((post_turn_logits - fresh_logits).abs().max().item())
+        assert strip_diff < 1e-5, f"Expected thinking-strip parity < 1e-5, got {strip_diff}"
+        handle_inkling_worker_request(engine, {"op": "drop_kv_slot", "kv_slot": "fresh_check"})
+    finally:
+        with torch.no_grad():
+            model.lm_head.weight[TOK_END_MESSAGE].copy_(saved_end_row)
+            model.lm_head.weight[65].copy_(saved_a_row)
+
+    # 4. Verify Option-C Intra-CoT Gear-Shift (`crop_tip_exact(2)` + `ExoPlan:fork` + `Visit-41` deflator):
+    fork_lark = r'start: "{\"tasks\":[{\"id\":\"t1\"}]}"'
+    gen_fork = handle_inkling_worker_request(
         engine,
         {
             "op": "generate_span",
+            "kv_slot": "default",
+            "role_stance_bank": "ExoRole:coordinator",
             "orient_bank": "OrientTrunk",
-            "thinking_phase": {
-                "bank": "Role:Implementer",
-                "effort": 900,
-                "max_tokens": 3,
-                "strip_completed_thinking_from_kv": True,
-            },
-            "routed_branches": [
+            "open_thinking_envelope": True,
+            "max_orient_thinking_tokens": 2,
+            "strip_completed_thinking_from_kv": False,
+            "sampling": {"temperature": 1.0, "min_p": 0.02, "seed": 11},
+            "branches": [
                 {
-                    "branch_id": "rg",
-                    "route": "invoke_tool_json",
-                    "header_prefix_text": rg_hdr,
-                    "header_token_ids": engine.plain_codec.encode_plain(rg_hdr),
-                    "payload_bank": "ExoPayload:rg",
-                    "grammar_spec": {"kind": "lark_grammar", "spec": rg_lark},
-                    "max_payload_tokens": 32,
+                    "channel": "fork",
+                    "plan_gear_shift": {
+                        "plan_bank": "ExoPlan:fork",
+                        "section_header_markdown": "\n\n## Fork Plan\n",
+                        "max_plan_tokens": 2,
+                        "arm_visit41_deflator": True,
+                    },
+                    "payload_bank": "ExoPayload:fork",
+                    "prefill_hud_text": None,
+                    "payload_grammar": {"kind": "lark_grammar", "spec": fork_lark},
+                    "max_payload_tokens": 28,
                 }
             ],
-            "save_pre_turn_snapshot": "pre_t0",
-            "save_post_turn_snapshot": "post_t0",
-            "capture_sites": ["12@1", "17@2"],
-            "capture_residual": True,
         },
     )
-    assert gen["status"] == "generated_span"
-    assert gen["selected_branch_id"] == "rg"
-    assert gen["thinking_stripped_from_kv"] is True
-    assert gen["payload_text"] == '{"name":"rg","args":{"pat":"foo"}}'
-    assert gen["close_token_ids"] == [TOK_END_MESSAGE, TOK_MODEL_END_SAMPLING]
-    assert "12@1" in gen["captured_sites"] and "17@2" in gen["captured_sites"]
-    post_turn_logits = engine._current_slot().last_logits.clone()
+    assert gen_fork["channel"] == "fork"
+    assert gen_fork["plan_section_md"].startswith("\n\n## Fork Plan\n")
+    assert any(sp["phase"] == "PlanBody" and sp["consumer_bank"] == "ExoPlan:fork" for sp in gen_fork["spans"])
 
-    # Compare post-strip KV against fresh stripped-tape prefill on a second slot:
-    stripped_spans = [
-        {"bank": "Base", "pen": "HarnessPen", "token_ids": seq},
-        *[
-            {"bank": sp["consumer_bank"], "pen": sp["pen"], "token_ids": sp["token_ids"]}
-            for sp in gen["spans"]
-        ],
-    ]
-    engine.select_kv_slot("fresh_check")
-    engine.reset_session()
-    for sp in stripped_spans:
-        handle_inkling_worker_request(
-            engine,
-            {"op": "prefill", "kv_slot": "fresh_check", "bank": sp["bank"], "token_batches": [sp["token_ids"]]},
-        )
-    fresh_logits = engine._kv_slots["fresh_check"].last_logits
-    strip_diff = float((post_turn_logits - fresh_logits).abs().max().item())
-    assert strip_diff < 1e-5, f"Expected thinking-strip parity < 1e-5, got {strip_diff}"
-
-    rep = handle_inkling_worker_request(
+    # 5. Verify `SpliceKvSlot` (`interior_collared_splice`, `collar = 4`) & Block-4 `Coda-Lens` sidecar:
+    spliced = handle_inkling_worker_request(
         engine,
         {
-            "op": "replay_from_snapshot",
+            "op": "splice_kv_slot",
             "kv_slot": "default",
-            "snapshot_id": "pre_t0",
-            "prefix_unchanged_tokens": len(seq),
-            "suffix_spans": [
-                {"bank": "Base", "pen": "HarnessPen", "token_ids": [TOK_MESSAGE_MODEL, TOK_CONTENT_TEXT, 65, TOK_END_MESSAGE]}
+            "splice": {
+                "regime": "interior_collared_splice",
+                "prefix_unchanged_tokens": len(seq),
+                "old_suffix_start_token": len(seq) + 6,
+                "new_suffix_start_token": len(seq) + 4,
+                "collar_tokens": INKLING_COLLAR_TOKENS,
+            },
+            "replacement_spans": [
+                {
+                    "bank": "Base",
+                    "pen": "HarnessPen",
+                    "token_ids": [TOK_MESSAGE_MODEL, TOK_CONTENT_TEXT, 65, TOK_END_MESSAGE],
+                }
             ],
         },
     )
-    assert rep["seq_len_after"] == len(seq) + 4
+    assert spliced["status"] == "kv_slot_spliced"
+    assert spliced["regime"] == "interior_collared_splice"
 
     with tempfile.TemporaryDirectory() as tmp:
         from mech_interp.inkling_xray import load_visit48_sidecar
@@ -380,15 +492,18 @@ def run_self_test() -> dict[str, Any]:
             },
         )
         assert sc_resp["schema_version"] == PORTIA_INKLING_VISIT48_SCHEMA_V1
+        assert sc_resp["coda_lens_mode"] == "block4_layers18_23_final_input"
         bundle = load_visit48_sidecar(sc_path)
         assert len(bundle.visit_steps) == 48
+        assert tuple(bundle.tensors["msg_gate_loop3"].shape) == (3, len(bundle.token_ids), 4)
 
     summary = {
         "status": "OK",
         "max_split_lse_fp32_diff": max_step_diff,
         "conv3_bleed": conv3_bleed,
         "thinking_strip_diff": strip_diff,
-        "payload_text": gen["payload_text"],
+        "workhorse_payload": gen["raw_payload"],
+        "gear_shift_channel": gen_fork["channel"],
     }
     print(json.dumps(summary, indent=2, sort_keys=True))
     return summary

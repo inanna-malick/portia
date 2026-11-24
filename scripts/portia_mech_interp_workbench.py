@@ -1832,9 +1832,11 @@ def main() -> None:
             json.dumps(
                 {
                     "schema_version": bundle.schema_version,
+                    "coda_lens_mode": bundle.coda_lens_mode,
                     "model_id": bundle.model_id,
                     "num_tokens": len(bundle.token_ids),
                     "num_visit_steps": len(bundle.visit_steps),
+                    "first_unforced_locus": bundle.first_unforced_locus,
                     "cards": [
                         str(plates.card1_patchscopes_dla_png),
                         str(plates.card2_loop_drift_gate_png),

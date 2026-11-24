@@ -15,7 +15,7 @@ from unittest.mock import patch
 import torch
 
 TESTS_DIR = Path(__file__).resolve().parent
-SCRIPTS_DIR = TESTS_DIR.parent
+SCRIPTS_DIR = TESTS_DIR.parents[1]
 for _p in (str(SCRIPTS_DIR), str(TESTS_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
