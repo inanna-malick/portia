@@ -1,0 +1,621 @@
+"""Zero-sync GPU-resident `Visit-41` (`17@2`) deflation stepper, `0..stem_tokens` commitment harvester,
+and `fp64` 2-pass Classical Gram-Schmidt (`CGS2`) basis builder (`ADR-03`, `D1`, `D5`)."""
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+import math
+from operator import index
+import os
+from pathlib import Path
+import threading
+from typing import Any
+
+import torch
+
+from ..deflation import (
+    DEFAULT_MAX_RUT_LAG,
+    INKLING_CARRIER_OUTLIER_COORDS,
+    _compute_sigma_inv_sqrt,
+    _orthonormalize_rows_mgs,
+    load_deflation_safetensors_cached,
+)
+
+VISIT_41_IDX: int = 41
+
+
+@dataclass(frozen=True, slots=True)
+class DeflationTurnSummary:
+    """Single end-of-turn CPU readout from `GpuVisit41DeflationStepper`."""
+
+    v41_whitened_max_lag4_cos: float | None
+    prior_turn_max_lag4_cos: float | None
+    intra_turn_max_lag4_cos: float | None
+    commitment_vector_cpu: torch.Tensor | None
+    turn_vector_cpu: torch.Tensor | None
+    steps_applied: int
+    commitment_steps: int
+    turn_steps: int
+
+
+def _validate_gamma(gamma: float) -> None:
+    if not math.isfinite(gamma) or not 0.0 <= gamma <= 2.0:
+        raise ValueError(f"gamma must be finite and lie in [0, 2], got {gamma!r}")
+
+
+def _build_outlier_keep_mask_sync_free(
+    d_model: int,
+    outlier_coords: Sequence[int],
+    device: torch.device,
+) -> torch.Tensor:
+    """Construct `[D]` `fp64` keep-mask (`0.0` at masked carrier coords, `1.0` elsewhere) with `0` H2D syncs."""
+    mask = torch.ones((d_model,), dtype=torch.float64, device=device)
+    for raw_c in outlier_coords:
+        c = int(raw_c)
+        if 0 <= c < d_model:
+            mask[c : c + 1].zero_()
+    return mask
+
+
+def append_cgs2_orthonormal_column(
+    q_mat: torch.Tensor,
+    v_new: torch.Tensor,
+    eps: float = 1e-8,
+    *,
+    outlier_keep_mask: torch.Tensor | None = None,
+    check_residual_on_host: bool = True,
+) -> torch.Tensor:
+    """Append `v_new` to `[D, r]` orthonormal basis `q_mat` via 2-pass Classical Gram-Schmidt (`CGS2`) in `fp64` on GPU."""
+    if q_mat.ndim != 2:
+        raise ValueError(f"q_mat must have shape [D, r], got {tuple(q_mat.shape)}")
+    if not math.isfinite(eps) or eps < 0.0:
+        raise ValueError(f"eps must be finite and non-negative, got {eps!r}")
+
+    d_model, cur_rank = int(q_mat.shape[0]), int(q_mat.shape[1])
+    dev = q_mat.device
+    q64 = q_mat.detach().to(device=dev, dtype=torch.float64)
+    v = v_new.detach().reshape(-1).to(device=dev, dtype=torch.float64)
+    if int(v.shape[0]) != d_model:
+        raise ValueError(f"v_new dim {int(v.shape[0])} != q_mat dim {d_model}")
+
+    if outlier_keep_mask is not None:
+        v = v * outlier_keep_mask.to(device=dev, dtype=torch.float64)
+
+    if cur_rank >= d_model:
+        return q64.contiguous()
+
+    if cur_rank > 0:
+        # Two-pass Classical Gram-Schmidt in fp64 on device for full numerical orthogonality:
+        v = v - q64 @ (q64.T @ v)
+        v = v - q64 @ (q64.T @ v)
+        if outlier_keep_mask is not None:
+            v = v * outlier_keep_mask.to(device=dev, dtype=torch.float64)
+
+    res_norm = torch.linalg.vector_norm(v)
+    if check_residual_on_host:
+        norm_val = float(res_norm.item())
+        if not math.isfinite(norm_val) or norm_val <= eps:
+            return q64.contiguous()
+        unit_col = (v / norm_val).unsqueeze(1)
+        return torch.cat([q64, unit_col], dim=1).contiguous()
+
+    unit_col = torch.where(
+        res_norm > eps,
+        v / res_norm.clamp_min(1e-12),
+        torch.zeros_like(v),
+    ).unsqueeze(1)
+    return torch.cat([q64, unit_col], dim=1).contiguous()
+
+
+def save_deflation_basis_safetensors(
+    path: Path | str,
+    q_mat: torch.Tensor,
+    *,
+    mu_bg: torch.Tensor | None = None,
+    sigma_inv: torch.Tensor | None = None,
+    sigma_inv_sqrt: torch.Tensor | None = None,
+    basis_dtype: torch.dtype = torch.float32,
+) -> Path:
+    """Persist `[D, r]` orthonormal basis `q_mat` as `[r, D]` `"basis"` `.safetensors` compatible with
+    `load_deflation_safetensors_cached` (`deflation.py`) and `read_deflation_basis_safetensors` (`trace_deck.rs`)."""
+    from safetensors.torch import save_file
+
+    if q_mat.ndim != 2:
+        raise ValueError(f"q_mat must have shape [D, r], got {tuple(q_mat.shape)}")
+    d_model = int(q_mat.shape[0])
+
+    out_path = Path(path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # `load_deflation_safetensors_cached` and `trace_deck.rs` store `"basis"` as `[r, D]` rows.
+    basis_rows = q_mat.detach().T.to(device="cpu", dtype=basis_dtype).contiguous()
+    tensors: dict[str, torch.Tensor] = {"basis": basis_rows}
+
+    if mu_bg is not None:
+        m_cpu = mu_bg.detach().reshape(-1).to(device="cpu", dtype=torch.float64).contiguous()
+        if int(m_cpu.shape[0]) != d_model:
+            raise ValueError(f"mu_bg dim {int(m_cpu.shape[0])} != d_model={d_model}")
+        tensors["mu_bg"] = m_cpu
+    if sigma_inv is not None:
+        s_inv_cpu = sigma_inv.detach().to(device="cpu", dtype=torch.float64).contiguous()
+        if s_inv_cpu.shape not in ((d_model,), (d_model, d_model)):
+            raise ValueError(f"Invalid sigma_inv shape {tuple(s_inv_cpu.shape)} for d_model={d_model}")
+        tensors["sigma_inv"] = s_inv_cpu
+    if sigma_inv_sqrt is not None:
+        s_sq_cpu = sigma_inv_sqrt.detach().to(device="cpu", dtype=torch.float64).contiguous()
+        if s_sq_cpu.shape not in ((d_model,), (d_model, d_model)):
+            raise ValueError(f"Invalid sigma_inv_sqrt shape {tuple(s_sq_cpu.shape)} for d_model={d_model}")
+        tensors["sigma_inv_sqrt"] = s_sq_cpu
+
+    tmp_path = out_path.with_name(f".{out_path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+    save_file(tensors, str(tmp_path))
+    os.replace(tmp_path, out_path)
+    return out_path
+
+
+class GpuVisit41DeflationStepper:
+    """Zero-sync GPU-resident `Visit-41` (`17@2`) deflation stepper and `0..stem_tokens` commitment harvester.
+
+    All per-token whitening, subspace deflation, commitment-window accumulation, and lag-`1..max_rut_lag`
+    cosine tracking execute strictly in device tensors with `0` `.cpu()`, `0` `.item()`, and `0` `.nonzero()` calls.
+    """
+
+    def __init__(
+        self,
+        mu_bg: torch.Tensor,
+        q_k: torch.Tensor,
+        gamma: float = 1.0,
+        target_visit: int = VISIT_41_IDX,
+        max_tokens: int = 12,
+        *,
+        stem_tokens: int | None = None,
+        outlier_coords: Sequence[int] | None = None,
+        sigma_inv: torch.Tensor | None = None,
+        sigma_inv_sqrt: torch.Tensor | None = None,
+        sigma_inv_is_identity: bool | None = None,
+        max_rut_lag: int = DEFAULT_MAX_RUT_LAG,
+        prior_turn_history: Sequence[torch.Tensor] | torch.Tensor = (),
+        device: torch.device | str | None = None,
+        spec_sha16: str | None = None,
+        armed: bool = True,
+        assume_orthonormal_q: bool = False,
+    ) -> None:
+        _validate_gamma(gamma)
+        d_model = int(mu_bg.shape[0]) if mu_bg.ndim == 1 else -1
+        if d_model < 1 or q_k.ndim != 2 or int(q_k.shape[0]) != d_model:
+            raise ValueError(
+                f"mu_bg [D] {tuple(mu_bg.shape)} and q_k [D, r] {tuple(q_k.shape)} must share D >= 1"
+            )
+
+        dev = torch.device(device) if device is not None else mu_bg.device
+        self.device: torch.device = dev
+        self.d_model: int = d_model
+        self.gamma: float = float(gamma)
+        self.target_visit: int = index(target_visit)
+        eff_stem = index(max_tokens) if stem_tokens is None else index(stem_tokens)
+        self.stem_tokens: int = max(0, eff_stem)
+        self.max_tokens: int = max(0, index(max_tokens) if stem_tokens is None else eff_stem)
+        self.max_rut_lag: int = max(1, index(max_rut_lag))
+        self.spec_sha16: str | None = str(spec_sha16).strip() if spec_sha16 else None
+        self._armed: bool = bool(armed)
+
+        self.mu_bg: torch.Tensor = mu_bg.detach().to(device=dev, dtype=torch.float64)
+
+        if sigma_inv_sqrt is not None:
+            self.sigma_inv_sqrt: torch.Tensor | None = sigma_inv_sqrt.detach().to(
+                device=dev, dtype=torch.float64
+            )
+            self.sigma_inv_is_identity: bool = (
+                bool(sigma_inv_is_identity) if sigma_inv_is_identity is not None else False
+            )
+        elif sigma_inv is not None:
+            sq_cpu, is_ident = _compute_sigma_inv_sqrt(sigma_inv.detach().to(device="cpu", dtype=torch.float64))
+            self.sigma_inv_sqrt = sq_cpu.to(device=dev, dtype=torch.float64) if sq_cpu is not None else None
+            self.sigma_inv_is_identity = (
+                is_ident if sigma_inv_is_identity is None else bool(sigma_inv_is_identity)
+            )
+        else:
+            self.sigma_inv_sqrt = None
+            self.sigma_inv_is_identity = (
+                True if sigma_inv_is_identity is None else bool(sigma_inv_is_identity)
+            )
+
+        self._explicit_outlier_coords: tuple[int, ...] | None = (
+            None
+            if outlier_coords is None
+            else tuple(int(c) for c in outlier_coords if 0 <= int(c) < d_model)
+        )
+        if self._explicit_outlier_coords is not None:
+            self.outlier_coords: tuple[int, ...] = self._explicit_outlier_coords
+        elif self.sigma_inv_is_identity:
+            self.outlier_coords = tuple(c for c in INKLING_CARRIER_OUTLIER_COORDS if 0 <= c < d_model)
+        else:
+            self.outlier_coords = ()
+
+        self.outlier_keep_mask: torch.Tensor = _build_outlier_keep_mask_sync_free(
+            d_model, self.outlier_coords, dev
+        )
+
+        q_dev = q_k.detach().to(device=dev, dtype=torch.float64)
+        if int(q_dev.shape[1]) == 0:
+            self.q_eff: torch.Tensor = q_dev.contiguous()
+        elif assume_orthonormal_q:
+            if self.outlier_coords:
+                q_masked = q_dev * self.outlier_keep_mask.unsqueeze(1)
+                col_norms = torch.linalg.vector_norm(q_masked, dim=0, keepdim=True)
+                self.q_eff = torch.where(
+                    col_norms > 1e-12,
+                    q_masked / col_norms.clamp_min(1e-12),
+                    torch.zeros_like(q_masked),
+                ).contiguous()
+            else:
+                self.q_eff = q_dev.contiguous()
+        elif int(q_dev.shape[1]) == 1:
+            col = q_dev * self.outlier_keep_mask.unsqueeze(1)
+            col_norm = torch.linalg.vector_norm(col)
+            self.q_eff = torch.where(
+                col_norm > 1e-12,
+                col / col_norm.clamp_min(1e-12),
+                torch.zeros_like(col),
+            ).contiguous()
+        else:
+            q_masked_cpu = (q_dev * self.outlier_keep_mask.unsqueeze(1)).to(device="cpu")
+            self.q_eff = _orthonormalize_rows_mgs(q_masked_cpu.T).to(device=dev, dtype=torch.float64).contiguous()
+
+        if isinstance(prior_turn_history, torch.Tensor):
+            if prior_turn_history.numel() == 0:
+                self.prior_turn_mat: torch.Tensor = torch.empty((0, d_model), dtype=torch.float64, device=dev)
+            else:
+                pt = prior_turn_history.detach().reshape(-1, d_model).to(device=dev, dtype=torch.float64)
+                self.prior_turn_mat = pt[-self.max_rut_lag :].contiguous()
+        elif prior_turn_history:
+            tail = list(prior_turn_history)[-self.max_rut_lag :]
+            stacked = torch.stack([v.detach().reshape(d_model).to(dtype=torch.float64) for v in tail], dim=0)
+            self.prior_turn_mat = stacked.to(device=dev, dtype=torch.float64).contiguous()
+        else:
+            self.prior_turn_mat = torch.empty((0, d_model), dtype=torch.float64, device=dev)
+
+        self.intra_ring: torch.Tensor = torch.zeros((self.max_rut_lag, d_model), dtype=torch.float64, device=dev)
+        self.commitment_v_sum: torch.Tensor = torch.zeros((d_model,), dtype=torch.float64, device=dev)
+        self.turn_v_sum: torch.Tensor = torch.zeros((d_model,), dtype=torch.float64, device=dev)
+        self.max_lag_cos_buf: torch.Tensor = torch.full((), -2.0, dtype=torch.float64, device=dev)
+        self.max_prior_turn_lag_cos_buf: torch.Tensor = torch.full((), -2.0, dtype=torch.float64, device=dev)
+        self.max_intra_lag_cos_buf: torch.Tensor = torch.full((), -2.0, dtype=torch.float64, device=dev)
+
+        self._steps_applied: int = 0
+        self._active_thinking_steps: int = 0
+        self._commitment_steps: int = 0
+        self._turn_steps: int = 0
+        self._intra_count: int = 0
+        self._ring_write_idx: int = 0
+        self._has_any_lag_cos: bool = False
+        self._has_prior_lag_cos: bool = False
+        self._has_intra_lag_cos: bool = False
+
+    @classmethod
+    def from_wire_spec(
+        cls,
+        raw_spec: dict[str, Any] | None,
+        *,
+        d_model: int,
+        device: torch.device | str = "cpu",
+        max_tokens: int = 64,
+        stem_tokens: int | None = None,
+        prior_turn_history: Sequence[torch.Tensor] | torch.Tensor = (),
+    ) -> GpuVisit41DeflationStepper | None:
+        """Construct an armed `GpuVisit41DeflationStepper` from `Visit41DeflationWireSpec` JSON or `.safetensors`."""
+        if raw_spec is None:
+            return None
+        dev = torch.device(device)
+        gamma = float(raw_spec.get("gamma", 1.0))
+        raw_vecs = raw_spec.get("prior_whitened_vectors") or []
+        max_rut_lag = max(1, int(raw_spec.get("max_rut_lag", DEFAULT_MAX_RUT_LAG) or DEFAULT_MAX_RUT_LAG))
+        spec_sha16_raw = raw_spec.get("spec_sha16")
+        spec_sha16 = (
+            str(spec_sha16_raw).strip()
+            if spec_sha16_raw is not None and str(spec_sha16_raw).strip()
+            else None
+        )
+        st_path_raw = raw_spec.get("safetensors_path")
+        st_path = str(st_path_raw).strip() if st_path_raw is not None and str(st_path_raw).strip() else None
+
+        mu_bg_cpu = torch.zeros((d_model,), dtype=torch.float64)
+        sigma_inv_sqrt_cpu: torch.Tensor | None = None
+        sigma_inv_is_identity = True
+        basis_rows_cpu: list[torch.Tensor] = []
+
+        if st_path is not None or spec_sha16 is not None:
+            cached = load_deflation_safetensors_cached(
+                st_path,
+                spec_sha16=spec_sha16,
+                d_model=d_model,
+            )
+            if cached.mu_bg is not None:
+                mu_bg_cpu = cached.mu_bg
+            if cached.sigma_inv_sqrt is not None:
+                sigma_inv_sqrt_cpu = cached.sigma_inv_sqrt
+            sigma_inv_is_identity = cached.sigma_inv_is_identity
+            if int(cached.basis.shape[0]) > 0:
+                basis_rows_cpu.append(cached.basis)
+
+        if raw_vecs:
+            mat_cpu = torch.tensor(raw_vecs, dtype=torch.float64)
+            if mat_cpu.ndim != 2 or int(mat_cpu.shape[1]) != d_model:
+                raise ValueError(
+                    f"prior_whitened_vectors shape {tuple(mat_cpu.shape)} incompatible with d_model={d_model}"
+                )
+            basis_rows_cpu.append(mat_cpu)
+
+        if basis_rows_cpu:
+            q_cpu = _orthonormalize_rows_mgs(torch.cat(basis_rows_cpu, dim=0))
+        else:
+            q_cpu = torch.empty((d_model, 0), dtype=torch.float64)
+
+        return cls(
+            mu_bg=mu_bg_cpu.to(device=dev),
+            q_k=q_cpu.to(device=dev),
+            gamma=gamma,
+            max_tokens=max_tokens,
+            stem_tokens=stem_tokens,
+            sigma_inv_sqrt=sigma_inv_sqrt_cpu.to(device=dev) if sigma_inv_sqrt_cpu is not None else None,
+            sigma_inv_is_identity=sigma_inv_is_identity,
+            max_rut_lag=max_rut_lag,
+            prior_turn_history=prior_turn_history,
+            device=dev,
+            spec_sha16=spec_sha16,
+            armed=True,
+            assume_orthonormal_q=True,
+        )
+
+    @property
+    def is_armed(self) -> bool:
+        return self._armed
+
+    @property
+    def steps_applied(self) -> int:
+        return self._steps_applied
+
+    @property
+    def commitment_steps(self) -> int:
+        return self._commitment_steps
+
+    @property
+    def turn_steps(self) -> int:
+        return self._turn_steps
+
+    def arm(self) -> None:
+        self._armed = True
+
+    def disarm(self) -> None:
+        self._armed = False
+
+    def reset(self, *, q_eff: torch.Tensor | None = None) -> None:
+        """Reset per-turn GPU accumulators in-place with `0` allocations and `0` host syncs."""
+        if q_eff is not None:
+            if q_eff.ndim != 2 or int(q_eff.shape[0]) != self.d_model:
+                raise ValueError(f"Expected q_eff [D={self.d_model}, r], got {tuple(q_eff.shape)}")
+            q_dev = q_eff.detach().to(device=self.device, dtype=torch.float64)
+            if self.outlier_coords and int(q_dev.shape[1]) > 0:
+                q_masked = q_dev * self.outlier_keep_mask.unsqueeze(1)
+                col_norms = torch.linalg.vector_norm(q_masked, dim=0, keepdim=True)
+                self.q_eff = torch.where(
+                    col_norms > 1e-12,
+                    q_masked / col_norms.clamp_min(1e-12),
+                    torch.zeros_like(q_masked),
+                ).contiguous()
+            else:
+                self.q_eff = q_dev.contiguous()
+
+        self.intra_ring.zero_()
+        self.commitment_v_sum.zero_()
+        self.turn_v_sum.zero_()
+        self.max_lag_cos_buf.fill_(-2.0)
+        self.max_prior_turn_lag_cos_buf.fill_(-2.0)
+        self.max_intra_lag_cos_buf.fill_(-2.0)
+
+        self._steps_applied = 0
+        self._active_thinking_steps = 0
+        self._commitment_steps = 0
+        self._turn_steps = 0
+        self._intra_count = 0
+        self._ring_write_idx = 0
+        self._has_any_lag_cos = False
+        self._has_prior_lag_cos = False
+        self._has_intra_lag_cos = False
+
+    def _whiten_unit_gpu(self, row_1d: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Whiten and unit-normalize `row_1d` (`[D]`) on GPU without `.item()` (`(w_unit, valid_bool_0d)`)."""
+        centered = row_1d.to(dtype=torch.float64) - self.mu_bg
+        if self.sigma_inv_is_identity or self.sigma_inv_sqrt is None:
+            w = centered * self.outlier_keep_mask
+        else:
+            masked_in = centered * self.outlier_keep_mask if self._explicit_outlier_coords is not None else centered
+            if self.sigma_inv_sqrt.ndim == 1:
+                w = masked_in * self.sigma_inv_sqrt
+            else:
+                w = masked_in @ self.sigma_inv_sqrt.T
+            if self._explicit_outlier_coords is not None:
+                w = w * self.outlier_keep_mask
+
+        norm = torch.linalg.vector_norm(w)
+        valid = torch.isfinite(norm) & (norm > 1e-12)
+        w_unit = torch.where(valid, w / norm.clamp_min(1e-12), torch.zeros_like(w))
+        return w_unit, valid
+
+    def _deflate_subtensor_gpu(self, h_sub: torch.Tensor) -> torch.Tensor:
+        """Apply exact symmetric projection `h' = h - gamma * (((h - mu_bg) * mask) @ q_eff) @ q_eff.T` on GPU."""
+        x = h_sub.to(dtype=torch.float64)
+        centered_masked = (x - self.mu_bg) * self.outlier_keep_mask
+        projected = (centered_masked @ self.q_eff) @ self.q_eff.T
+        return (x - self.gamma * projected).to(dtype=h_sub.dtype)
+
+    def _record_whitened_step_gpu(
+        self,
+        row_1d: torch.Tensor,
+        *,
+        in_commitment_window: bool,
+        track_intra_step: bool,
+    ) -> None:
+        w_unit, valid = self._whiten_unit_gpu(row_1d)
+
+        if int(self.prior_turn_mat.shape[0]) > 0:
+            dots_prior = (self.prior_turn_mat @ w_unit).clamp(-1.0, 1.0)
+            cand_prior = torch.where(valid, dots_prior.amax(), self.max_prior_turn_lag_cos_buf)
+            self.max_prior_turn_lag_cos_buf = torch.maximum(self.max_prior_turn_lag_cos_buf, cand_prior)
+            self.max_lag_cos_buf = torch.maximum(self.max_lag_cos_buf, cand_prior)
+            self._has_prior_lag_cos = True
+            self._has_any_lag_cos = True
+
+        if track_intra_step and self._intra_count > 0:
+            valid_hist = min(self._intra_count, self.max_rut_lag)
+            ring_slice = self.intra_ring[:valid_hist]
+            dots_intra = (ring_slice @ w_unit).clamp(-1.0, 1.0)
+            cand_intra = torch.where(valid, dots_intra.amax(), self.max_intra_lag_cos_buf)
+            self.max_intra_lag_cos_buf = torch.maximum(self.max_intra_lag_cos_buf, cand_intra)
+            self.max_lag_cos_buf = torch.maximum(self.max_lag_cos_buf, cand_intra)
+            self._has_intra_lag_cos = True
+            self._has_any_lag_cos = True
+
+        if in_commitment_window:
+            self.commitment_v_sum = self.commitment_v_sum + w_unit
+            self._commitment_steps += 1
+
+        self.turn_v_sum = self.turn_v_sum + w_unit
+        self._turn_steps += 1
+
+        if track_intra_step:
+            self.intra_ring[self._ring_write_idx].copy_(w_unit)
+            self._ring_write_idx = (self._ring_write_idx + 1) % self.max_rut_lag
+            self._intra_count += 1
+
+    def observe_passive_turn_vector(
+        self,
+        h: torch.Tensor,
+        *,
+        track_intra_step: bool = True,
+    ) -> None:
+        """Observe `Visit-41` `resid_post` passively on GPU (Stage B / post-stem) with `0` host syncs."""
+        last_row = h.reshape(-1, self.d_model)[-1]
+        self._record_whitened_step_gpu(
+            last_row,
+            in_commitment_window=False,
+            track_intra_step=track_intra_step,
+        )
+
+    def step_visit(
+        self,
+        visit_idx: int,
+        h: torch.Tensor,
+        *,
+        active_thinking: bool = True,
+        track_intra_step: bool = True,
+    ) -> torch.Tensor:
+        """Deflate `Visit-41` `resid_post` during `0..max_tokens` and harvest `0..stem_tokens` on GPU (`0` syncs)."""
+        if visit_idx != self.target_visit:
+            return h
+        if h.ndim not in (1, 2, 3):
+            raise ValueError(f"Expected 1D, 2D, or 3D activation tensor at Visit-41, got {tuple(h.shape)}")
+        if not active_thinking:
+            self.observe_passive_turn_vector(h, track_intra_step=track_intra_step)
+            return h
+
+        seq_len = 1 if h.ndim == 1 else int(h.shape[-2])
+        rem_deflate = max(0, self.max_tokens - self._active_thinking_steps)
+        take_deflate = min(seq_len, rem_deflate) if self._armed else 0
+
+        if take_deflate > 0 and self.gamma > 0.0 and int(self.q_eff.shape[1]) > 0:
+            if take_deflate == seq_len:
+                h_out = self._deflate_subtensor_gpu(h)
+            else:
+                h_out = h.clone()
+                h_out[..., :take_deflate, :] = self._deflate_subtensor_gpu(h[..., :take_deflate, :])
+            self._steps_applied += take_deflate
+        else:
+            h_out = h
+
+        if seq_len == 1:
+            in_stem = self._active_thinking_steps < self.stem_tokens
+            last_row = h_out.reshape(-1, self.d_model)[-1]
+            self._record_whitened_step_gpu(
+                last_row,
+                in_commitment_window=in_stem,
+                track_intra_step=track_intra_step,
+            )
+            self._active_thinking_steps += 1
+        else:
+            rows_2d = h_out.reshape(-1, seq_len, self.d_model)[-1]
+            for s_i in range(seq_len):
+                in_stem = self._active_thinking_steps < self.stem_tokens
+                self._record_whitened_step_gpu(
+                    rows_2d[s_i],
+                    in_commitment_window=in_stem,
+                    track_intra_step=track_intra_step,
+                )
+                self._active_thinking_steps += 1
+
+        return h_out
+
+    def visit41_hook(self, resid_post: torch.Tensor, visit_idx: int) -> torch.Tensor:
+        """Direct `visit41_resid_post_hook` callback for `run_48_visit_pass`."""
+        return self.step_visit(visit_idx, resid_post, active_thinking=True, track_intra_step=True)
+
+    def harvest_commitment_unit_vector(self) -> torch.Tensor:
+        """Return unit `[D]` `fp64` commitment vector on GPU from `commitment_v_sum` (`0..stem_tokens`, `0` syncs)."""
+        if self._commitment_steps <= 0:
+            return torch.zeros_like(self.commitment_v_sum)
+        avg = self.commitment_v_sum / float(self._commitment_steps)
+        norm = torch.linalg.vector_norm(avg)
+        return torch.where(
+            torch.isfinite(norm) & (norm > 1e-12),
+            avg / norm.clamp_min(1e-12),
+            torch.zeros_like(avg),
+        ).contiguous()
+
+    def read_turn_summary_cpu(self) -> DeflationTurnSummary:
+        """Perform one end-of-turn `.cpu()` transfer summarizing `v41_whitened_max_lag4_cos` and turn vectors."""
+        cos_stack = torch.stack(
+            [
+                self.max_lag_cos_buf,
+                self.max_prior_turn_lag_cos_buf,
+                self.max_intra_lag_cos_buf,
+            ]
+        ).detach().cpu()
+        raw_any, raw_prior, raw_intra = (float(cos_stack[0].item()), float(cos_stack[1].item()), float(cos_stack[2].item()))
+
+        v41_max_cos = raw_any if (self._has_any_lag_cos and raw_any > -1.5) else None
+        prior_max_cos = raw_prior if (self._has_prior_lag_cos and raw_prior > -1.5) else None
+        intra_max_cos = raw_intra if (self._has_intra_lag_cos and raw_intra > -1.5) else None
+
+        commit_cpu: torch.Tensor | None = None
+        if self._commitment_steps > 0:
+            c_dev = self.harvest_commitment_unit_vector()
+            c_host = c_dev.detach().to(device="cpu", dtype=torch.float64).contiguous()
+            if float(torch.linalg.vector_norm(c_host).item()) > 1e-12:
+                commit_cpu = c_host
+
+        turn_cpu: torch.Tensor | None = None
+        if self._turn_steps > 0:
+            t_avg_host = (self.turn_v_sum / float(self._turn_steps)).detach().to(device="cpu", dtype=torch.float64)
+            t_norm = float(torch.linalg.vector_norm(t_avg_host).item())
+            if math.isfinite(t_norm) and t_norm > 1e-12:
+                turn_cpu = (t_avg_host / t_norm).contiguous()
+
+        return DeflationTurnSummary(
+            v41_whitened_max_lag4_cos=v41_max_cos,
+            prior_turn_max_lag4_cos=prior_max_cos,
+            intra_turn_max_lag4_cos=intra_max_cos,
+            commitment_vector_cpu=commit_cpu,
+            turn_vector_cpu=turn_cpu,
+            steps_applied=self._steps_applied,
+            commitment_steps=self._commitment_steps,
+            turn_steps=self._turn_steps,
+        )
+
+
+__all__ = [
+    "DeflationTurnSummary",
+    "GpuVisit41DeflationStepper",
+    "VISIT_41_IDX",
+    "append_cgs2_orthonormal_column",
+    "save_deflation_basis_safetensors",
+]
