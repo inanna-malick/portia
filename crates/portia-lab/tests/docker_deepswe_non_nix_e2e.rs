@@ -379,11 +379,13 @@ impl WorkerTransport for DeterministicDockerE2eWorker {
         let seq_len_after: usize = spans.iter().map(|s| s.token_ids.len()).sum();
         Ok(ExoIsaTurnOutput {
             channel: scripted.channel,
+            pre_plan_channel: None,
             orient_thinking_md: scripted.thinking_md,
             plan_section_md: None,
             raw_payload: scripted.payload,
             injected_hud: None,
             thinking_truncated: false,
+            payload_truncated: false,
             spans,
             seq_len_after,
             captured_sites: BTreeMap::new(),

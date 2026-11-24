@@ -172,11 +172,13 @@ fn build_mock_turn_output(
     let seq_len_after = spans.iter().map(|s| s.token_ids.len()).sum();
     ExoIsaTurnOutput {
         channel,
+        pre_plan_channel: None,
         orient_thinking_md: thinking_md,
         plan_section_md: None,
         raw_payload,
         injected_hud: None,
         thinking_truncated: false,
+        payload_truncated: false,
         spans,
         seq_len_after,
         captured_sites,
