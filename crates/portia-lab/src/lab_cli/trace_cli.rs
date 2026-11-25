@@ -1,31 +1,40 @@
-//! Compact `<= 200`-token `portia-lab trace {status, tree, flares, sql}` explorer (`D1`)
-//! querying `{anchors.parquet, expert_fires.parquet, attn_spans.parquet}` alongside `trace.sqlite`
-//! and `turns_stream.jsonl` via `scripts/inkling_lab/trace_queries.py` (`turns_v`, `episodes_v`).
+//! Compact `<= 198`-token `portia-lab trace {status, tree, flares, phenomena, bisect, html, sql}`
+//! explorer (`D1`) querying `{anchors.parquet, expert_fires.parquet, attn_spans.parquet}` alongside
+//! `trace.sqlite`, `turns_stream.jsonl`, `<report>.episodes.jsonl`, `failures.jsonl`, and
+//! `vcs_replay.jj.tar.gz` archives.
 
+use crate::gym_cmd::{
+    bisect_jj_milestones, extract_jj_milestones_from_turns, load_turn_records_from_jsonl_file,
+    restore_jj_replay_archive, GymTraceDeck, JjMilestoneNode, JJ_REPLAY_ARCHIVE_FILENAME,
+};
+use crate::worker_pool::run_on_lab_runtime;
 use clap::Subcommand;
 use portia_compiler::model_identity::resolve_default_worker_python;
 use portia_core::exo::ParquetSafetensorsBundlePaths;
-use portia_exo::scheduler::estimate_charter_tokens;
+use portia_exo::sandbox::{InProcessGuestPort, JjSandbox};
+use portia_exo::scheduler::{estimate_charter_tokens, ActorTurnStreamRecord};
+use portia_exo::{ActorId, TurnId, WorkspaceLease};
 use serde::Deserialize;
+use sqlx::Row;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use thiserror::Error;
 
-/// Hard upper bound (`<= 200` estimated BPE tokens) on rendered `portia-lab trace` CLI tables (`D1`).
-pub const MAX_TRACE_CLI_TOKENS: usize = 200;
+/// Hard upper bound (`<= 198` estimated BPE tokens, strictly `< 200`) on rendered `portia-lab trace` CLI tables (`D1`).
+pub const MAX_TRACE_CLI_TOKENS: usize = 198;
 
 /// Environment variable overriding path resolution for `scripts/inkling_lab/trace_queries.py`.
 pub const PORTIA_TRACE_QUERIES_PY_ENV: &str = "PORTIA_TRACE_QUERIES_PY";
 
 const TRACE_QUERIES_REL_PATH: &str = "scripts/inkling_lab/trace_queries.py";
-const INTERNAL_TOKEN_BUDGET: usize = 180;
+const INTERNAL_TOKEN_BUDGET: usize = 178;
 const MAX_CELL_CHARS: usize = 28;
 
 /// Typed `thiserror` v2 error hierarchy for `portia-lab trace`.
 #[derive(Debug, Error)]
 pub enum TraceCliError {
     #[error(
-        "no Parquet (`anchors.parquet`), SQLite (`trace.sqlite`), or JSONL (`turns_stream.jsonl`) trace artifacts found under {searched}"
+        "no Parquet (`anchors.parquet`), SQLite (`trace.sqlite`), or JSONL (`turns_stream.jsonl` / `*.episodes.jsonl` / `failures.jsonl`) trace artifacts found under {searched}"
     )]
     NoTraceArtifacts { searched: String },
     #[error("failed locating `scripts/inkling_lab/trace_queries.py` ({detail})")]
@@ -34,8 +43,49 @@ pub enum TraceCliError {
     PythonExec { python_bin: String, detail: String },
     #[error("DuckDB trace query failed: {detail}")]
     QueryFailed { detail: String },
+    #[error("offline `jj` replay bisection failed: {detail}")]
+    BisectFailed { detail: String },
     #[error("malformed JSON payload from Python DuckDB bridge: {0}")]
     BridgeJson(#[from] serde_json::Error),
+}
+
+fn discover_jsonl_artifacts_in_dir(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for exact in ["turns_stream.jsonl", "episodes.jsonl", "failures.jsonl"] {
+        let cand = dir.join(exact);
+        if cand.is_file() {
+            found.push(cand);
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        let mut extra: Vec<PathBuf> = entries
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.file_name().and_then(|s| s.to_str()).is_some_and(|n| {
+                        n.ends_with(".episodes.jsonl") || n.ends_with(".failures.jsonl")
+                    })
+            })
+            .collect();
+        extra.sort();
+        for p in extra {
+            if !found.contains(&p) {
+                found.push(p);
+            }
+        }
+    }
+    found
+}
+
+fn join_jsonl_paths(paths: &[PathBuf]) -> Option<PathBuf> {
+    if paths.is_empty() {
+        return None;
+    }
+    if paths.len() == 1 {
+        return Some(paths[0].clone());
+    }
+    std::env::join_paths(paths).ok().map(PathBuf::from)
 }
 
 /// Discovered trace artifacts mounted into the in-process DuckDB query session.
@@ -47,6 +97,7 @@ pub struct TraceDataSources {
     pub attn_spans_parquet: Option<PathBuf>,
     pub sqlite_db: Option<PathBuf>,
     pub turns_jsonl: Option<PathBuf>,
+    pub jsonl_files: Vec<PathBuf>,
 }
 
 impl TraceDataSources {
@@ -75,9 +126,10 @@ impl TraceDataSources {
             if sqlite_db.is_none() && cand_sqlite.is_file() {
                 out.sqlite_db = Some(cand_sqlite);
             }
-            let cand_jsonl = dir.join("turns_stream.jsonl");
-            if jsonl.is_none() && cand_jsonl.is_file() {
-                out.turns_jsonl = Some(cand_jsonl);
+            if jsonl.is_none() {
+                let discovered = discover_jsonl_artifacts_in_dir(dir);
+                out.turns_jsonl = join_jsonl_paths(&discovered);
+                out.jsonl_files = discovered;
             }
         }
 
@@ -88,6 +140,7 @@ impl TraceDataSources {
         }
         if let Some(jl) = jsonl {
             if jl.is_file() {
+                out.jsonl_files = vec![jl.to_path_buf()];
                 out.turns_jsonl = Some(jl.to_path_buf());
             }
         }
@@ -122,62 +175,116 @@ impl TraceDataSources {
 /// CLI subcommands under `portia-lab trace`.
 #[derive(Subcommand, Debug, Clone)]
 pub enum TraceSubcommand {
-    /// Render compact pass-rate and turn-count summary (`<= 200` tokens).
+    /// Render compact pass-rate and turn-count summary (`<= 198` tokens).
     Status {
-        /// Bundle directory containing `*.parquet`, `trace.sqlite`, or `turns_stream.jsonl`.
+        /// Bundle directory containing `*.parquet`, `trace.sqlite`, `turns_stream.jsonl`, or `*.episodes.jsonl`.
         #[arg(long, visible_alias = "dir")]
         bundle_dir: Option<PathBuf>,
         /// Optional explicit `trace.sqlite` path.
         #[arg(long)]
         sqlite_db: Option<PathBuf>,
-        /// Optional explicit `turns_stream.jsonl` path.
+        /// Optional explicit JSONL path (`turns_stream.jsonl`, `<report>.episodes.jsonl`, or `failures.jsonl`).
         #[arg(long)]
         jsonl: Option<PathBuf>,
     },
-    /// Render recursive actor supervision tree (`WITH RECURSIVE`) for `--task <ID>` (`<= 200` tokens).
+    /// Render recursive actor supervision tree (`WITH RECURSIVE`) for `--task <ID>` (`<= 198` tokens).
     Tree {
         /// Task identifier (or episode identifier) to inspect.
         #[arg(long)]
         task: String,
-        /// Bundle directory containing `*.parquet`, `trace.sqlite`, or `turns_stream.jsonl`.
+        /// Bundle directory containing `*.parquet`, `trace.sqlite`, or JSONL traces.
         #[arg(long, visible_alias = "dir")]
         bundle_dir: Option<PathBuf>,
         /// Optional explicit `trace.sqlite` path.
         #[arg(long)]
         sqlite_db: Option<PathBuf>,
-        /// Optional explicit `turns_stream.jsonl` path.
+        /// Optional explicit JSONL path.
         #[arg(long)]
         jsonl: Option<PathBuf>,
     },
-    /// Surface high `Visit-41` lag-4 cosine ruts (`>= 0.98`), `L23` goal-clause attention drops, and unverified merges (`<= 200` tokens).
+    /// Surface high `Visit-41` lag-4 cosine ruts, absolute/relative `L23` goal-clause attention drops, and unverified merges (`<= 198` tokens).
     Flares {
-        /// Bundle directory containing `*.parquet`, `trace.sqlite`, or `turns_stream.jsonl`.
+        /// Bundle directory containing `*.parquet`, `trace.sqlite`, or JSONL traces.
         #[arg(long, visible_alias = "dir")]
         bundle_dir: Option<PathBuf>,
         /// Optional explicit `trace.sqlite` path.
         #[arg(long)]
         sqlite_db: Option<PathBuf>,
-        /// Optional explicit `turns_stream.jsonl` path.
+        /// Optional explicit JSONL path.
         #[arg(long)]
         jsonl: Option<PathBuf>,
         /// Whitened `Visit-41` lag-`1..4` cosine threshold flagging debugging ruts.
         #[arg(long, default_value_t = 0.98)]
         rut_cos_threshold: f64,
-        /// `L23` goal-clause attention mass floor below which a clause-drop flare fires.
+        /// `L23` goal-clause attention mass floor below which a clause-drop flare fires (alongside relative drops).
         #[arg(long, default_value_t = 0.05)]
         clause_attn_floor: f64,
     },
-    /// Execute an arbitrary DuckDB SQL query against mounted `anchors`, `expert_fires`, `attn_spans`, `exo_episodes`, `exo_turns`, `turns_jsonl`, `turns_v`, and `episodes_v` views (`<= 200` tokens).
-    Sql {
-        /// DuckDB SQL query string.
-        query: String,
-        /// Bundle directory containing `*.parquet`, `trace.sqlite`, or `turns_stream.jsonl`.
+    /// Group trace anomalies into orthogonal phenomenon buckets (`v41_rut`, `l23_clause_drop`, `premature_respond_bounce`, `subagent_merge_unverified`, `tool_bounce_or_miss`, `truncated_turn`).
+    Phenomena {
+        /// Bundle directory containing `*.parquet`, `trace.sqlite`, or JSONL traces.
         #[arg(long, visible_alias = "dir")]
         bundle_dir: Option<PathBuf>,
         /// Optional explicit `trace.sqlite` path.
         #[arg(long)]
         sqlite_db: Option<PathBuf>,
-        /// Optional explicit `turns_stream.jsonl` path.
+        /// Optional explicit JSONL path.
+        #[arg(long)]
+        jsonl: Option<PathBuf>,
+    },
+    /// Offline `O(log_2 M)` `jj` milestone bisection over `vcs_replay.jj.tar.gz` (`restore_jj_replay_archive` + `bisect_jj_milestones`).
+    Bisect {
+        /// Shell command evaluated inside the restored workspace (`exit 0` = invariant holds).
+        #[arg(long, visible_alias = "cmd")]
+        check_cmd: String,
+        /// Explicit path to `vcs_replay.jj.tar.gz` (auto-discovered under `--dir` when omitted).
+        #[arg(long)]
+        archive: Option<PathBuf>,
+        /// Optional task or episode identifier filter.
+        #[arg(long)]
+        task: Option<String>,
+        /// Bundle/run directory containing `vcs_replay.jj.tar.gz` and `trace.sqlite` / `turns_stream.jsonl`.
+        #[arg(long, visible_alias = "dir")]
+        bundle_dir: Option<PathBuf>,
+        /// Optional explicit `trace.sqlite` path.
+        #[arg(long)]
+        sqlite_db: Option<PathBuf>,
+        /// Optional explicit JSONL trace path.
+        #[arg(long)]
+        jsonl: Option<PathBuf>,
+        /// Invert predicate polarity (`exit 0` treated as target failure instead of passing baseline).
+        #[arg(long)]
+        invert: bool,
+    },
+    /// Render a standalone XSS-safe interactive SVG/HTML supervision & turn-flare timeline.
+    Html {
+        /// Destination `.html` report path.
+        #[arg(long, visible_alias = "out", default_value = "trace_timeline.html")]
+        out_html: PathBuf,
+        /// Optional task or episode identifier filter.
+        #[arg(long)]
+        task: Option<String>,
+        /// Bundle directory containing `*.parquet`, `trace.sqlite`, or JSONL traces.
+        #[arg(long, visible_alias = "dir")]
+        bundle_dir: Option<PathBuf>,
+        /// Optional explicit `trace.sqlite` path.
+        #[arg(long)]
+        sqlite_db: Option<PathBuf>,
+        /// Optional explicit JSONL path.
+        #[arg(long)]
+        jsonl: Option<PathBuf>,
+    },
+    /// Execute a read-only sandboxed DuckDB `SELECT` query against mounted `anchors`, `expert_fires`, `attn_spans`, `exo_episodes`, `exo_turns`, `turns_jsonl`, `turns_v`, `episodes_v`, and `phenomena_v` views (`<= 198` tokens).
+    Sql {
+        /// Read-only DuckDB `SELECT` / `WITH` / `DESCRIBE` query string.
+        query: String,
+        /// Bundle directory containing `*.parquet`, `trace.sqlite`, or JSONL traces.
+        #[arg(long, visible_alias = "dir")]
+        bundle_dir: Option<PathBuf>,
+        /// Optional explicit `trace.sqlite` path.
+        #[arg(long)]
+        sqlite_db: Option<PathBuf>,
+        /// Optional explicit JSONL path.
         #[arg(long)]
         jsonl: Option<PathBuf>,
         /// Maximum rows before compact footer truncation.
@@ -214,8 +321,9 @@ pub fn resolve_trace_queries_script() -> Result<PathBuf, TraceCliError> {
         }
     }
 
-    let manifest_candidate =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../").join(TRACE_QUERIES_REL_PATH);
+    let manifest_candidate = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../")
+        .join(TRACE_QUERIES_REL_PATH);
     if manifest_candidate.is_file() {
         return Ok(manifest_candidate);
     }
@@ -330,7 +438,6 @@ fn render_compact_markdown_table(payload: &PythonBridgeTablePayload) -> String {
         out.push_str(&format!("... (+{remaining} rows)\n"));
     }
 
-    // Final hard clamp if a single wide row still nudged near `MAX_TRACE_CLI_TOKENS`.
     while estimate_charter_tokens(&out) > MAX_TRACE_CLI_TOKENS && out.len() > 32 {
         out.pop();
     }
@@ -387,8 +494,246 @@ fn run_python_duckdb_bridge(
     Ok(render_compact_markdown_table(&payload))
 }
 
-/// Execute a `portia-lab trace {status, tree, flares, sql}` command and return the rendered
-/// `<= 200`-token Markdown table (`D1`).
+fn resolve_replay_archive_path(
+    explicit_archive: Option<&Path>,
+    bundle_dir: Option<&Path>,
+    task: Option<&str>,
+) -> Result<PathBuf, TraceCliError> {
+    if let Some(arch) = explicit_archive {
+        if arch.is_file() {
+            return Ok(arch.to_path_buf());
+        }
+        return Err(TraceCliError::BisectFailed {
+            detail: format!("--archive {} does not exist", arch.display()),
+        });
+    }
+    if let Some(dir) = bundle_dir {
+        let direct = dir.join(JJ_REPLAY_ARCHIVE_FILENAME);
+        if direct.is_file() {
+            return Ok(direct);
+        }
+        if let Some(tid) = task {
+            let task_patch = dir
+                .join("gym_patches")
+                .join(tid)
+                .join(JJ_REPLAY_ARCHIVE_FILENAME);
+            if task_patch.is_file() {
+                return Ok(task_patch);
+            }
+            let sub = dir.join(tid).join(JJ_REPLAY_ARCHIVE_FILENAME);
+            if sub.is_file() {
+                return Ok(sub);
+            }
+        }
+        let gym_patches = dir.join("gym_patches");
+        if let Ok(entries) = std::fs::read_dir(&gym_patches) {
+            for entry in entries.flatten() {
+                let cand = entry.path().join(JJ_REPLAY_ARCHIVE_FILENAME);
+                if cand.is_file() {
+                    return Ok(cand);
+                }
+            }
+        }
+    }
+    Err(TraceCliError::BisectFailed {
+        detail: format!(
+            "could not locate {JJ_REPLAY_ARCHIVE_FILENAME} (pass --archive <PATH> or --dir <RUN_DIR>)"
+        ),
+    })
+}
+
+fn fallback_milestones_from_jj_op_log(ws_root: &Path) -> Vec<JjMilestoneNode> {
+    let out = Command::new("jj")
+        .args([
+            "--ignore-working-copy",
+            "op",
+            "log",
+            "--no-graph",
+            "-T",
+            "id.short(16) ++ \"\\n\"",
+        ])
+        .current_dir(ws_root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output();
+    let Ok(out) = out else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let mut ops: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect();
+    ops.reverse();
+    ops.into_iter()
+        .enumerate()
+        .map(|(idx, op_id)| JjMilestoneNode {
+            milestone_index: idx,
+            global_step: u32::try_from(idx).unwrap_or(0),
+            actor_id: ActorId::root(),
+            turn_id: TurnId(u32::try_from(idx).unwrap_or(0)),
+            jj_op_id: op_id.clone(),
+            jj_commit_id: op_id,
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_trace_bisect_subcommand(
+    check_cmd: &str,
+    archive: Option<&Path>,
+    task: Option<&str>,
+    bundle_dir: Option<&Path>,
+    sqlite_db: Option<&Path>,
+    jsonl: Option<&Path>,
+    invert: bool,
+) -> Result<String, TraceCliError> {
+    let archive_path = resolve_replay_archive_path(archive, bundle_dir, task)?;
+    let scratch = tempfile::tempdir().map_err(|e| TraceCliError::BisectFailed {
+        detail: format!("tempdir failed: {e}"),
+    })?;
+    let offline_ws = scratch.path().join("replay_ws");
+    restore_jj_replay_archive(&archive_path, &offline_ws).map_err(|e| {
+        TraceCliError::BisectFailed {
+            detail: e.to_string(),
+        }
+    })?;
+
+    let sources_opt = TraceDataSources::resolve(bundle_dir, sqlite_db, jsonl).ok();
+    let check_owned = check_cmd.to_string();
+    let task_owned = task.map(str::to_owned);
+
+    let payload = run_on_lab_runtime(async move {
+        let mut turns: Vec<ActorTurnStreamRecord> = Vec::new();
+        if let Some(ref src) = sources_opt {
+            if let Some(ref db_p) = src.sqlite_db {
+                let deck = GymTraceDeck::open(None, Some(db_p)).await?;
+                let ep_id = if let Some(ref t) = task_owned {
+                    if let Some(pool) = deck.sqlite_pool() {
+                        sqlx::query(
+                            "SELECT episode_id FROM exo_episodes WHERE episode_id = ?1 OR task_id = ?1 LIMIT 1",
+                        )
+                        .bind(t)
+                        .fetch_optional(pool)
+                        .await?
+                        .map_or_else(|| t.clone(), |r| r.get::<String, _>(0))
+                    } else {
+                        t.clone()
+                    }
+                } else if let Some(pool) = deck.sqlite_pool() {
+                    sqlx::query("SELECT episode_id FROM exo_turns ORDER BY rowid ASC LIMIT 1")
+                        .fetch_optional(pool)
+                        .await?
+                        .map_or_else(String::new, |r| r.get::<String, _>(0))
+                } else {
+                    String::new()
+                };
+                if !ep_id.is_empty() {
+                    turns = deck.load_episode_turns(&ep_id).await?;
+                }
+            }
+            if turns.is_empty() {
+                for jl in &src.jsonl_files {
+                    if let Ok(loaded) = load_turn_records_from_jsonl_file(jl, task_owned.as_deref())
+                    {
+                        if !loaded.is_empty() {
+                            turns = loaded;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        let milestones = if turns.is_empty() {
+            fallback_milestones_from_jj_op_log(&offline_ws)
+        } else {
+            extract_jj_milestones_from_turns(&turns)
+        };
+
+        let mut sandbox = JjSandbox::init_or_attach(
+            InProcessGuestPort::new(&offline_ws),
+            WorkspaceLease::default(),
+        )
+        .await?;
+
+        let outcome = bisect_jj_milestones(&mut sandbox, &milestones, |_node, ws_root| {
+            let cmd_str = check_owned.clone();
+            let dir = ws_root.to_path_buf();
+            async move {
+                let st = tokio::process::Command::new("sh")
+                    .args(["-c", &cmd_str])
+                    .current_dir(&dir)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .await?;
+                let ok = st.success();
+                Ok(if invert { !ok } else { ok })
+            }
+        })
+        .await?;
+
+        let (fail_step, actor_s, turn_s, op_s) = match outcome.first_failing_milestone {
+            Some(ref m) => (
+                m.global_step.to_string(),
+                m.actor_id.as_str().to_string(),
+                m.turn_id.0.to_string(),
+                m.jj_op_id.chars().take(12).collect::<String>(),
+            ),
+            None => (
+                "-".to_string(),
+                "-".to_string(),
+                "-".to_string(),
+                "-".to_string(),
+            ),
+        };
+        let last_pass_s = outcome
+            .last_passing_index
+            .map_or_else(|| "-".to_string(), |i| i.to_string());
+
+        Ok(PythonBridgeTablePayload {
+            banner: Some(format!(
+                "[trace bisect: milestones={} probes={}]",
+                milestones.len(),
+                outcome.probes_executed
+            )),
+            columns: vec![
+                "milestones".to_string(),
+                "probes".to_string(),
+                "last_pass".to_string(),
+                "fail_step".to_string(),
+                "actor".to_string(),
+                "turn".to_string(),
+                "jj_op".to_string(),
+            ],
+            rows: vec![vec![
+                milestones.len().to_string(),
+                outcome.probes_executed.to_string(),
+                last_pass_s,
+                fail_step,
+                actor_s,
+                turn_s,
+                op_s,
+            ]],
+            total_rows: 1,
+        })
+    })
+    .map_err(|e| TraceCliError::BisectFailed {
+        detail: format!("{e:#}"),
+    })?;
+
+    Ok(render_compact_markdown_table(&payload))
+}
+
+/// Execute a `portia-lab trace {status, tree, flares, phenomena, bisect, html, sql}` command and
+/// return the rendered `<= 198`-token Markdown table (`D1`).
 pub fn render_trace_subcommand(action: &TraceSubcommand) -> Result<String, TraceCliError> {
     match action {
         TraceSubcommand::Status {
@@ -433,6 +778,54 @@ pub fn render_trace_subcommand(action: &TraceSubcommand) -> Result<String, Trace
                 "flares",
                 &rut_cos_threshold.to_string(),
                 &clause_attn_floor.to_string(),
+            )
+        }
+        TraceSubcommand::Phenomena {
+            bundle_dir,
+            sqlite_db,
+            jsonl,
+        } => {
+            let sources = TraceDataSources::resolve(
+                bundle_dir.as_deref(),
+                sqlite_db.as_deref(),
+                jsonl.as_deref(),
+            )?;
+            run_python_duckdb_bridge(&sources, "phenomena", "", "")
+        }
+        TraceSubcommand::Bisect {
+            check_cmd,
+            archive,
+            task,
+            bundle_dir,
+            sqlite_db,
+            jsonl,
+            invert,
+        } => run_trace_bisect_subcommand(
+            check_cmd,
+            archive.as_deref(),
+            task.as_deref(),
+            bundle_dir.as_deref(),
+            sqlite_db.as_deref(),
+            jsonl.as_deref(),
+            *invert,
+        ),
+        TraceSubcommand::Html {
+            out_html,
+            task,
+            bundle_dir,
+            sqlite_db,
+            jsonl,
+        } => {
+            let sources = TraceDataSources::resolve(
+                bundle_dir.as_deref(),
+                sqlite_db.as_deref(),
+                jsonl.as_deref(),
+            )?;
+            run_python_duckdb_bridge(
+                &sources,
+                "html",
+                &out_html.to_string_lossy(),
+                task.as_deref().unwrap_or(""),
             )
         }
         TraceSubcommand::Sql {

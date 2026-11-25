@@ -1,11 +1,13 @@
-//! `portia-lab` CLI command definition and execution (`nursery`, `gym`, and `trace`).
+//! `portia-lab` CLI command definition and execution (`nursery`, `gym`, `flight`, and `trace`).
 
+pub mod flight_cli;
 pub mod gym_cli;
 mod runner;
 #[cfg(test)]
 mod tests;
 pub mod trace_cli;
 
+pub use self::flight_cli::{execute_flight_subcommand, FlightSubcommand};
 pub use self::gym_cli::{
     assemble_gym_sweep_report, episodes_jsonl_path_for_out_json, execute_fault_isolated_gym_tasks,
     execute_gym_cli_command, load_resumable_completed_episodes, write_json_atomic_persist,
@@ -241,6 +243,14 @@ pub enum LabCommands {
         /// Resume from an existing `<out_json>.episodes.jsonl` ledger, skipping already-completed `task_id`s.
         #[arg(long, default_value_t = false)]
         resume: bool,
+        /// Optional multi-arm `stock / sham / patch` A/B evaluation spec JSON (`D-09`).
+        #[arg(long)]
+        patch_eval_spec: Option<PathBuf>,
+    },
+    /// Interactive `FlightSession` surgical microscope (`start`, `resume`, `status`, `turn`, `ekg`, `fork`, `deflate`, `xray`, `stop`).
+    Flight {
+        #[command(subcommand)]
+        action: FlightSubcommand,
     },
     /// Explore `Parquet` (`anchors.parquet`, `expert_fires.parquet`, `attn_spans.parquet`), `trace.sqlite`, or `turns_stream.jsonl` run bundles in `<= 200` tokens (`D1`).
     Trace {
@@ -715,6 +725,9 @@ pub fn execute_lab_command(command: LabCommands) -> Result<()> {
             let cfg = build_gym_run_config_from_cli(gym_cmd)?;
             execute_gym_cli_command(cfg)?;
         }
+        LabCommands::Flight { action } => {
+            execute_flight_subcommand(action)?;
+        }
         LabCommands::Trace { action } => {
             let rendered = render_trace_subcommand(&action)?;
             print!("{rendered}");
@@ -754,6 +767,7 @@ pub fn build_gym_run_config_from_cli(
         mine_siblings,
         seed,
         resume,
+        patch_eval_spec,
     } = command
     else {
         bail!("expected `portia-lab gym` command");
@@ -796,5 +810,6 @@ pub fn build_gym_run_config_from_cli(
         seed,
         resume,
         sweep_id: None,
+        patch_eval_spec,
     })
 }

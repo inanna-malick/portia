@@ -147,8 +147,13 @@ pub fn parse_verifier_reward_strict(
     if let Some(raw_txt) = reward_txt {
         let trimmed = raw_txt.trim();
         if !trimmed.is_empty() {
+            let first_line = trimmed
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or("");
             let parsed_txt: f64 =
-                trimmed
+                first_line
                     .parse()
                     .map_err(|err| GymVerifierError::MalformedReward {
                         task_id: task_id.to_string(),

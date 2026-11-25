@@ -16,7 +16,9 @@ pub use finalizer::{
     GymEpisodeFinalizer, JJ_REPLAY_ARCHIVE_FILENAME, MAX_PATCH_FILE_BYTES,
     PREINIT_GIT_EXCLUDE_PATTERNS,
 };
-pub use forensics::{build_gym_forensic_packet, GymEpisodeForensicPacket};
+pub use forensics::{
+    build_gym_forensic_packet, build_replay_tape_from_context_tree, GymEpisodeForensicPacket,
+};
 pub use manifest::{
     compute_dev_split_sha256, compute_tests_dir_sha16, import_deepswe_manifest,
     load_gym_manifest_json, resolve_deepswe_task_tests_dir, DeepSweTaskManifest, DeepSweTaskSpec,
@@ -29,14 +31,16 @@ pub use partition::{
     LEAVE_REPO_OUT_FOLD_COUNT,
 };
 pub use trace_deck::{
+    append_d1_bundle_rows_json, append_mined_siblings_to_phenomenon_vault,
     append_orthonormal_visit41_direction, append_orthonormal_visit41_direction_whitened,
-    bisect_jj_milestones, build_deflation_wire_spec_safetensors, compute_k_div_first_diff,
-    detect_turn_first_unforced_locus, extract_jj_milestones_from_turns,
+    backfill_episode_h0_pass_parquet, bisect_jj_milestones, build_deflation_wire_spec_safetensors,
+    canonicalize_bundle_arm_label, compute_k_div_first_diff, detect_turn_first_unforced_locus,
+    extract_jj_milestones_from_turns, load_turn_records_from_jsonl_file,
     mine_visit41_siblings_at_turn, mine_visit41_siblings_at_turn_with_options,
     mine_visit41_siblings_at_turn_with_vault, persist_deflation_basis_safetensors,
-    read_deflation_basis_safetensors, visit41_site_coord, write_episode_anchors_parquet,
-    ExoEpisodeRow, GymTraceDeck, JjBisectOutcome, JjMilestoneNode, MinedSiblingRollout,
-    SiblingMiningReceipt, Visit41WhiteningSpec,
+    read_deflation_basis_safetensors, resolve_bundle_io_script, visit41_site_coord,
+    write_episode_anchors_parquet, ExoEpisodeRow, GymTraceDeck, JjBisectOutcome, JjMilestoneNode,
+    MinedSiblingRollout, SiblingMiningReceipt, Visit41WhiteningSpec,
 };
 pub use verifier::{
     ensure_cached_verifier_image, extract_ctrf_failed_tests, parse_verifier_reward_strict,
@@ -140,6 +144,8 @@ pub struct GymRunConfig {
     pub resume: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sweep_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patch_eval_spec: Option<PathBuf>,
 }
 
 impl Default for GymRunConfig {
@@ -171,6 +177,7 @@ impl Default for GymRunConfig {
             seed: DEFAULT_VAULT_SPLIT_SEED,
             resume: false,
             sweep_id: None,
+            patch_eval_spec: None,
         }
     }
 }
@@ -783,92 +790,49 @@ where
             .turns_stream_jsonl
             .as_deref()
             .and_then(Path::parent)
-            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| if p.as_os_str().is_empty() { Path::new(".") } else { p })
             .or_else(|| {
                 cfg.out_json
                     .as_deref()
                     .and_then(Path::parent)
-                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(|p| if p.as_os_str().is_empty() { Path::new(".") } else { p })
             })
         {
             scheduler = scheduler.with_deflation_vault_dir(vault_parent);
         }
     }
 
-    let mut step_err: Option<GymError> = None;
-    while !scheduler.is_root_terminal()
-        && scheduler.total_turns_executed() < sched_cfg.max_total_turns
-    {
-        if let Some(dl) = deadline {
-            if tokio::time::Instant::now() >= dl {
-                break;
-            }
-        }
-        let prev_count = scheduler.turn_records().len();
+    let arm_label = cfg
+        .cartridge
+        .as_deref()
+        .and_then(|p| p.file_stem())
+        .and_then(|s| s.to_str())
+        .unwrap_or("stock");
+    let non_pausing_policy = portia_core::exo::FlightBreakpointPolicy {
+        pause_every_turns: 0,
+        break_on_rut: false,
+        break_on_clause_drop: false,
+        break_on_truncated: false,
+        break_before_respond: false,
+        catastrophe_max_turns: sched_cfg.max_total_turns,
+        ..portia_core::exo::FlightBreakpointPolicy::default()
+    };
 
-        let step_res: Result<bool, GymError> = async {
-            let batched = match deadline {
-                Some(dl) => {
-                    let rem = dl.saturating_duration_since(tokio::time::Instant::now());
-                    if rem.is_zero() {
-                        return Ok(false);
-                    }
-                    match tokio::time::timeout(rem, scheduler.step_runnable_siblings_batched(worker))
-                        .await
-                    {
-                        Ok(res) => res?,
-                        Err(_) => return Ok(false),
-                    }
-                }
-                None => scheduler.step_runnable_siblings_batched(worker).await?,
-            };
+    let slice_res = crate::flight_cmd::step_scheduler_with_flight_policy(
+        &mut scheduler,
+        worker,
+        episode_id,
+        &task.task_id,
+        arm_label,
+        &non_pausing_policy,
+        None,
+        deadline,
+        trace_deck,
+        cfg.capture_bundle_dir.as_deref(),
+    )
+    .await;
 
-            if !batched.is_empty() {
-                return Ok(true);
-            }
-
-            match deadline {
-                Some(dl) => {
-                    let rem = dl.saturating_duration_since(tokio::time::Instant::now());
-                    if rem.is_zero() {
-                        return Ok(false);
-                    }
-                    match tokio::time::timeout(rem, scheduler.step_next_turn(worker)).await {
-                        Ok(res) => Ok(res?.is_some()),
-                        Err(_) => Ok(false),
-                    }
-                }
-                None => Ok(scheduler.step_next_turn(worker).await?.is_some()),
-            }
-        }
-        .await;
-
-        if let Some(deck) = trace_deck {
-            if scheduler.turn_records().len() > prev_count {
-                let records: Vec<ActorTurnStreamRecord> =
-                    scheduler.turn_records()[prev_count..].to_vec();
-                for rec in &records {
-                    if let Err(e) = deck.record_turn(episode_id, rec).await {
-                        step_err = Some(e);
-                        break;
-                    }
-                }
-            }
-        }
-
-        if step_err.is_some() {
-            break;
-        }
-        match step_res {
-            Ok(true) => {}
-            Ok(false) => break,
-            Err(err) => {
-                step_err = Some(err);
-                break;
-            }
-        }
-    }
-
+    let step_err = slice_res.err();
     let receipt = scheduler.run_receipt()?;
     if let Some(deck) = trace_deck {
         let finish_res = deck
@@ -1175,13 +1139,19 @@ pub async fn run_single_gym_task_with_worker<W: WorkerTransport + ?Sized>(
                 ..ActorSchedulerConfig::default()
             }
             .resolve_actor_kv_slot(&ActorNodeId::root());
-            worker_lease.select_kv_slot(root_slot.as_str());
-            let sidecar_out = worker_lease.capture_visit48_sidecar(
+            // P3 §1.3 Fix: Select an isolated reset-clean capture slot so `flattened.spans` runs
+            // strictly at `position_ids = 0..L` rather than appending `[Episode]+[Episode]` at `L..2L`!
+            let cap_slot = format!("{root_slot}__v48cap");
+            worker_lease.select_kv_slot(&cap_slot);
+            let _ = worker_lease.reset_session();
+            let sidecar_res = worker_lease.capture_visit48_sidecar(
                 sidecar_target,
                 all_visits,
                 flattened.spans,
                 16,
-            )?;
+            );
+            let _ = worker_lease.drop_kv_slot(&cap_slot);
+            let sidecar_out = sidecar_res?;
             visit48_sidecar_path = Some(sidecar_out.output_safetensors_path);
         }
 
@@ -1364,8 +1334,20 @@ pub async fn run_single_gym_task_with_worker<W: WorkerTransport + ?Sized>(
             &receipt.turn_records,
             episode_passed,
         )?;
+        if let Some(passed) = episode_passed {
+            let _ = backfill_episode_h0_pass_parquet(
+                bundle_dir,
+                Some(&task.task_id),
+                Some(&episode_id),
+                passed,
+            )?;
+        }
     }
 
+    let replay_tape = forensics::build_replay_tape_from_context_tree(
+        &receipt.final_root_context_tree,
+        &receipt.final_root_epistemic,
+    );
     let mut packet = build_gym_forensic_packet(
         &task.task_id,
         receipt.total_turns_executed,
@@ -1374,6 +1356,7 @@ pub async fn run_single_gym_task_with_worker<W: WorkerTransport + ?Sized>(
         verifier_receipt,
         visit48_sidecar_path,
     );
+    packet.replay_tape = Some(replay_tape);
     packet.actor_turn_records = receipt.turn_records;
     packet.sibling_mining = sibling_mining;
     Ok(packet)
@@ -1483,14 +1466,17 @@ pub fn run_gym_command(cfg: &GymRunConfig) -> Result<GymSweepReport, GymError> {
     let (bpe_encoder, tok_harness, _tok_path) =
         resolve_plain_bpe_encoder(&cfg.model, cfg.tokenizer_json.as_deref())?;
     let tok_harness_arc = Arc::new(tok_harness);
-    let eff_jobs = cfg.jobs.max(1).min(tasks.len().max(1));
+    let raw_eff_jobs = cfg.jobs.max(1).min(tasks.len().max(1));
 
     let artifacts_temp = tempfile::tempdir()?;
     let artifacts_root = match &cfg.out_json {
-        Some(out_p) => out_p
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .map_or_else(|| artifacts_temp.path().to_path_buf(), |p| p.join("gym_patches")),
+        Some(out_p) => {
+            let out_parent = out_p
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            out_parent.join("gym_patches")
+        }
         None => artifacts_temp.path().to_path_buf(),
     };
     std::fs::create_dir_all(&artifacts_root)?;
@@ -1519,7 +1505,13 @@ pub fn run_gym_command(cfg: &GymRunConfig) -> Result<GymSweepReport, GymError> {
     let cuda_shards = parse_cuda_visible_devices_shards();
     let has_multi_gpu_sharding =
         http_url_opt.is_none() && cfg.worker_cmd.is_none() && cuda_shards.len() >= 2;
-    let share_single_worker = http_url_opt.is_some() || (eff_jobs > 1 && !has_multi_gpu_sharding);
+    let share_single_worker =
+        http_url_opt.is_some() || (raw_eff_jobs > 1 && !has_multi_gpu_sharding);
+    let eff_jobs = if share_single_worker && http_url_opt.is_none() {
+        raw_eff_jobs.min(2)
+    } else {
+        raw_eff_jobs
+    };
 
     let report: GymSweepReport = run_on_lab_runtime(async {
         let trace_deck = Arc::new(

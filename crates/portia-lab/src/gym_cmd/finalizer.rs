@@ -53,10 +53,10 @@ BASE_REV="$1"
 shift
 git config --global --add safe.directory "$PWD" >/dev/null 2>&1 || true
 if [ -n "$BASE_REV" ]; then
-  rm -rf .jj .exo_workspaces
+  rm -rf .jj .exo_workspaces /tmp/exo_ctl
   git checkout -f "$BASE_REV" >/dev/null 2>&1
   git reset --hard "$BASE_REV" >/dev/null 2>&1
-  git clean -fdx -e node_modules -e '**/node_modules' -e .venv -e venv >/dev/null 2>&1
+  git clean -fd -e node_modules -e '**/node_modules' -e .venv -e venv >/dev/null 2>&1
 fi
 GIT_DIR=$(git rev-parse --git-dir)
 mkdir -p "$GIT_DIR/info"
@@ -179,7 +179,7 @@ diff_commit_clean() {
   : > "$OUT_FILE"
   TAB=$(printf '\t')
   NUMSTAT_TMP=$(mktemp)
-  git -c core.quotePath=false diff --numstat "$BASE_REV" "$TARGET_COMMIT" > "$NUMSTAT_TMP"
+  git -c core.quotePath=false diff --no-ext-diff --no-renames --numstat "$BASE_REV" "$TARGET_COMMIT" > "$NUMSTAT_TMP"
   while IFS="$TAB" read -r ADDED DELETED REL_PATH; do
     [ -n "$REL_PATH" ] || continue
     if [ "$ADDED" = "-" ] || [ "$DELETED" = "-" ]; then
@@ -197,7 +197,7 @@ diff_commit_clean() {
         continue
       fi
     fi
-    git -c core.quotePath=false diff "$BASE_REV" "$TARGET_COMMIT" -- "$REL_PATH" >> "$OUT_FILE"
+    git -c core.quotePath=false diff --no-ext-diff --no-renames "$BASE_REV" "$TARGET_COMMIT" -- "$REL_PATH" >> "$OUT_FILE"
   done < "$NUMSTAT_TMP"
   rm -f "$NUMSTAT_TMP"
 }
@@ -206,11 +206,11 @@ diff_worktree_clean() {
   WS_REL="$1"
   OUT_FILE="$2"
   : > "$OUT_FILE"
-  if [ "$WS_REL" = "." ]; then
-    ABS_WS="$REPO_ROOT"
-  else
-    ABS_WS="$REPO_ROOT/$WS_REL"
-  fi
+  case "$WS_REL" in
+    /*) ABS_WS="$WS_REL" ;;
+    .)  ABS_WS="$REPO_ROOT" ;;
+    *)  ABS_WS="$REPO_ROOT/$WS_REL" ;;
+  esac
   TMP_IDX=$(mktemp)
   GIT_INDEX_FILE="$TMP_IDX" git read-tree "$BASE_REV"
   GIT_WORK_TREE="$ABS_WS" GIT_INDEX_FILE="$TMP_IDX" git add -u >/dev/null 2>&1 || true
@@ -234,7 +234,7 @@ diff_worktree_clean() {
 
   TAB=$(printf '\t')
   NUMSTAT_TMP=$(mktemp)
-  GIT_INDEX_FILE="$TMP_IDX" git -c core.quotePath=false diff --cached --numstat "$BASE_REV" > "$NUMSTAT_TMP"
+  GIT_INDEX_FILE="$TMP_IDX" git -c core.quotePath=false diff --no-ext-diff --no-renames --cached --numstat "$BASE_REV" > "$NUMSTAT_TMP"
   while IFS="$TAB" read -r ADDED DELETED REL_PATH; do
     [ -n "$REL_PATH" ] || continue
     if [ "$ADDED" = "-" ] || [ "$DELETED" = "-" ]; then
@@ -250,7 +250,7 @@ diff_worktree_clean() {
         continue
       fi
     fi
-    GIT_INDEX_FILE="$TMP_IDX" git -c core.quotePath=false diff --cached "$BASE_REV" -- "$REL_PATH" >> "$OUT_FILE"
+    GIT_INDEX_FILE="$TMP_IDX" git -c core.quotePath=false diff --no-ext-diff --no-renames --cached "$BASE_REV" -- "$REL_PATH" >> "$OUT_FILE"
   done < "$NUMSTAT_TMP"
   rm -f "$NUMSTAT_TMP" "$TMP_IDX"
 }
@@ -285,12 +285,12 @@ else
   PATCH_ORIGIN="tier2_fallback"
 fi
 
-if [ ! -s "$ROOT_PATCH" ] && [ -d .exo_workspaces ]; then
+if [ ! -s "$ROOT_PATCH" ] && { [ -d .exo_workspaces ] || [ -d /tmp/exo_ctl ]; }; then
   TMP_SALVAGE=$(mktemp -d)
   if git worktree add --detach --quiet "$TMP_SALVAGE" "$BASE_REV" >/dev/null 2>&1; then
     SALVAGED_ANY=0
     CHILD_PATCH=$(mktemp)
-    for CHILD_DIR in .exo_workspaces/*; do
+    for CHILD_DIR in .exo_workspaces/* /tmp/exo_ctl/* /tmp/exo_ctl/workspaces/*; do
       [ -d "$CHILD_DIR" ] || continue
       extract_workspace_patch "$CHILD_DIR" "$CHILD_PATCH" || true
       if [ -s "$CHILD_PATCH" ] && git -C "$TMP_SALVAGE" apply --check "$CHILD_PATCH" >/dev/null 2>&1; then
@@ -301,7 +301,7 @@ if [ ! -s "$ROOT_PATCH" ] && [ -d .exo_workspaces ]; then
     rm -f "$CHILD_PATCH"
     if [ "$SALVAGED_ANY" = "1" ]; then
       git -C "$TMP_SALVAGE" add -A
-      git -C "$TMP_SALVAGE" -c core.quotePath=false diff --cached "$BASE_REV" > "$ROOT_PATCH"
+      git -C "$TMP_SALVAGE" -c core.quotePath=false diff --no-ext-diff --no-renames --cached "$BASE_REV" > "$ROOT_PATCH"
       PATCH_ORIGIN="child_salvage"
     fi
     git worktree remove --force "$TMP_SALVAGE" >/dev/null 2>&1 || rm -rf "$TMP_SALVAGE"
@@ -973,17 +973,34 @@ fn write_patch_atomic(
     patch_path: &Path,
     content: &[u8],
 ) -> Result<(), GymFinalizerError> {
-    let parent = patch_path.parent().unwrap_or_else(|| Path::new("."));
-    if !parent.as_os_str().is_empty() {
-        std::fs::create_dir_all(parent).map_err(|e| GymFinalizerError::PatchExportFailed {
-            container_id: container_id.to_string(),
-            detail: format!("create_dir_all({}): {e}", parent.display()),
-        })?;
-    }
-    std::fs::write(patch_path, content).map_err(|e| GymFinalizerError::PatchExportFailed {
+    use std::io::Write;
+
+    let parent = patch_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|e| GymFinalizerError::PatchExportFailed {
         container_id: container_id.to_string(),
-        detail: format!("write({}): {e}", patch_path.display()),
-    })
+        detail: format!("create_dir_all({}): {e}", parent.display()),
+    })?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(|e| {
+        GymFinalizerError::PatchExportFailed {
+            container_id: container_id.to_string(),
+            detail: format!("NamedTempFile::new_in({}): {e}", parent.display()),
+        }
+    })?;
+    tmp.write_all(content)
+        .and_then(|()| tmp.as_file().sync_all())
+        .map_err(|e| GymFinalizerError::PatchExportFailed {
+            container_id: container_id.to_string(),
+            detail: format!("write_all({}): {e}", patch_path.display()),
+        })?;
+    tmp.persist(patch_path)
+        .map(|_| ())
+        .map_err(|e| GymFinalizerError::PatchExportFailed {
+            container_id: container_id.to_string(),
+            detail: format!("persist({}): {}", patch_path.display(), e.error),
+        })
 }
 
 /// Episode container lifecycle & timeout-proof `model.patch` finalizer (`ADR-04`).
@@ -1091,18 +1108,25 @@ impl GymEpisodeFinalizer {
         let base_git_rev = std::mem::take(&mut self.base_git_rev);
         let patch_output_path = std::mem::take(&mut self.patch_output_path);
         let local_workspace_root = self.local_workspace_root.take();
-        let sandbox = self.sandbox.take();
+        let mut sandbox = self.sandbox.take();
 
         let container_id_backstop = container_id.clone();
         let join_res = tokio::spawn(async move {
             let mut tier1_err: Option<String> = None;
             let mut tier1_sanitized_patch: Option<Vec<u8>> = None;
 
-            // 1. Snapshot `@` working-copy edits and export to `.git` BEFORE streaming `vcs_replay.jj.tar.gz`!
-            if let Some(ref sb) = sandbox {
+            // 1. Finalize `@` working-copy edits to Git HEAD and snapshot before streaming `vcs_replay.jj.tar.gz`!
+            if let Some(ref mut sb_arc) = sandbox {
+                if let Some(sb_mut) = Arc::get_mut(sb_arc) {
+                    let _ = tokio::time::timeout(
+                        TIER1_PATCH_EXPORT_TIMEOUT,
+                        sb_mut.finalize_to_git_head(),
+                    )
+                    .await;
+                }
                 match tokio::time::timeout(
                     TIER1_PATCH_EXPORT_TIMEOUT,
-                    sb.extract_git_patch_against_base(),
+                    sb_arc.extract_git_patch_against_base(),
                 )
                 .await
                 {

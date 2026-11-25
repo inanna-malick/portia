@@ -1,5 +1,5 @@
-"""Unified `DuckDB (Parquet) ⋈ Mmap .safetensors` data-plane writer, validator, and `< 20 ms`
-zero-copy `DuckDB + PyTorch + einops` loader (`exo_v2_3 §2`, `D1`).
+"""Unified `DuckDB (Parquet) ⋈ Mmap .safetensors` data-plane writer, atomic streamer, validator,
+and `< 20 ms` zero-copy `DuckDB + PyTorch + einops` loader (`exo_v2_3 §2`, `D1`).
 
 Invariants:
 1. Zero `xarray`, zero `Cypher`, zero custom query DSLs.
@@ -11,7 +11,11 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+import json
+import os
 from pathlib import Path
+import sys
+import threading
 import time
 from typing import Any
 
@@ -39,9 +43,15 @@ VALID_ANCHOR_KINDS: tuple[str, ...] = (
     "code_fence_hinge",
     "post_probe_digest",
 )
+PHENOMENON_VAULT_ANCHOR_KINDS: tuple[str, ...] = (
+    "opcode_cursor",
+    "k_div",
+)
+ALL_BUNDLE_ANCHOR_KINDS: tuple[str, ...] = VALID_ANCHOR_KINDS + PHENOMENON_VAULT_ANCHOR_KINDS
 GLOBAL_HUB_LAYERS: frozenset[int] = frozenset({5, 11, 17, 23})
 TOP_K_EXPERTS_FIXED_WIDTH: int = 8
 PAD_EXPERT_ID_U8: int = 255
+DEFAULT_INKLING_HIDDEN_SIZE: int = 2304
 
 ANCHORS_ARROW_SCHEMA: pa.Schema = pa.schema(
     [
@@ -67,6 +77,10 @@ ANCHORS_ARROW_SCHEMA: pa.Schema = pa.schema(
         pa.field("h0_pass", pa.bool_(), nullable=True),
         pa.field("payload_preview", pa.string(), nullable=False),
         pa.field("obs_preview", pa.string(), nullable=False),
+        pa.field("actor_path", pa.string(), nullable=True),
+        pa.field("route_score_domain", pa.string(), nullable=True),
+        pa.field("emitted_token_id", pa.int32(), nullable=True),
+        pa.field("phenomenon_tag", pa.string(), nullable=True),
     ]
 )
 
@@ -100,12 +114,12 @@ ATTN_SPANS_ARROW_SCHEMA: pa.Schema = pa.schema(
 
 
 def normalize_anchor_kind(raw: str) -> str:
-    """Normalize `ExoAnchorKind` wire strings (accepting `post_probe_turn` alias from `lab_bridge.rs`)."""
+    """Normalize `ExoAnchorKind` / Phenomenon Vault wire strings (`ALL_BUNDLE_ANCHOR_KINDS`)."""
     val = str(raw).strip().lower()
     if val == "post_probe_turn":
         return "post_probe_digest"
-    if val not in VALID_ANCHOR_KINDS:
-        raise ValueError(f"Invalid anchor_kind {raw!r}; expected one of {VALID_ANCHOR_KINDS}")
+    if val not in ALL_BUNDLE_ANCHOR_KINDS:
+        raise ValueError(f"Invalid anchor_kind {raw!r}; expected one of {ALL_BUNDLE_ANCHOR_KINDS}")
     return val
 
 
@@ -194,6 +208,10 @@ class AnchorRecord:
     h0_pass: bool | None = None
     payload_preview: str = ""
     obs_preview: str = ""
+    actor_path: str | None = None
+    route_score_domain: str | None = None
+    emitted_token_id: int | None = None
+    phenomenon_tag: str | None = None
 
 
 @dataclass(slots=True)
@@ -248,14 +266,41 @@ class QueriedAnchorTensors:
         return self.tensors[key]
 
 
-def _assert_zero_float_vector_columns(schema: pa.Schema, filename: str, *, allow_top8_weights: bool = False) -> None:
+def _tmp_sibling_path(dest: Path) -> Path:
+    return dest.with_name(f".{dest.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+
+
+def _write_parquet_atomic(table: pa.Table, dest: Path) -> None:
+    tmp = _tmp_sibling_path(dest)
+    pq.write_table(table, tmp, compression="zstd")
+    os.replace(tmp, dest)
+
+
+def _save_safetensors_atomic(
+    tensors: dict[str, torch.Tensor],
+    dest: Path,
+    metadata: dict[str, str],
+) -> None:
+    tmp = _tmp_sibling_path(dest)
+    save_file(tensors, str(tmp), metadata=metadata)
+    os.replace(tmp, dest)
+
+
+def _assert_zero_float_vector_columns(
+    schema: pa.Schema, filename: str, *, allow_top8_weights: bool = False
+) -> None:
     """Enforce `0` `FLOAT[D]` vector columns in Parquet (`exo_v2_3 §1` Non-Negotiable Invariant #2)."""
     for field in schema:
         ftype = field.type
         if pa.types.is_list(ftype) or pa.types.is_large_list(ftype) or pa.types.is_fixed_size_list(ftype):
             val_type = ftype.value_type
             if pa.types.is_floating(val_type):
-                if allow_top8_weights and field.name == "top8_weights" and pa.types.is_fixed_size_list(ftype) and ftype.list_size == TOP_K_EXPERTS_FIXED_WIDTH:
+                if (
+                    allow_top8_weights
+                    and field.name == "top8_weights"
+                    and pa.types.is_fixed_size_list(ftype)
+                    and ftype.list_size == TOP_K_EXPERTS_FIXED_WIDTH
+                ):
                     continue
                 raise ValueError(
                     f"Forbidden float-vector column {field.name!r} ({ftype}) in {filename}: "
@@ -263,49 +308,70 @@ def _assert_zero_float_vector_columns(schema: pa.Schema, filename: str, *, allow
                 )
 
 
+def _opt_str(val: Any) -> str | None:
+    if val is None:
+        return None
+    txt = str(val)
+    return txt if txt != "" else None
+
+
 def _coerce_anchor_dict(rec: AnchorRecord | Mapping[str, Any]) -> dict[str, Any]:
-    raw = dict(rec) if isinstance(rec, Mapping) else {
-        "anchor_id": rec.anchor_id,
-        "parent_anchor_id": rec.parent_anchor_id,
-        "run_id": rec.run_id,
-        "task_id": rec.task_id,
-        "arm": rec.arm,
-        "habitat": rec.habitat,
-        "actor_id": rec.actor_id,
-        "role_stance": rec.role_stance,
-        "turn_seq": rec.turn_seq,
-        "anchor_kind": rec.anchor_kind,
-        "tok_idx": rec.tok_idx,
-        "channel": rec.channel,
-        "exit_code": rec.exit_code,
-        "mutated": rec.mutated,
-        "bounced": rec.bounced,
-        "kv_tokens": rec.kv_tokens,
-        "orient_entropy_nats": rec.orient_entropy_nats,
-        "opcode_margin_logits": rec.opcode_margin_logits,
-        "v41_whitened_max_lag4_cos": rec.v41_whitened_max_lag4_cos,
-        "h0_pass": rec.h0_pass,
-        "payload_preview": rec.payload_preview,
-        "obs_preview": rec.obs_preview,
-    }
+    raw = (
+        dict(rec)
+        if isinstance(rec, Mapping)
+        else {
+            "anchor_id": rec.anchor_id,
+            "parent_anchor_id": rec.parent_anchor_id,
+            "run_id": rec.run_id,
+            "task_id": rec.task_id,
+            "arm": rec.arm,
+            "habitat": rec.habitat,
+            "actor_id": rec.actor_id,
+            "role_stance": rec.role_stance,
+            "turn_seq": rec.turn_seq,
+            "anchor_kind": rec.anchor_kind,
+            "tok_idx": rec.tok_idx,
+            "channel": rec.channel,
+            "exit_code": rec.exit_code,
+            "mutated": rec.mutated,
+            "bounced": rec.bounced,
+            "kv_tokens": rec.kv_tokens,
+            "orient_entropy_nats": rec.orient_entropy_nats,
+            "opcode_margin_logits": rec.opcode_margin_logits,
+            "v41_whitened_max_lag4_cos": rec.v41_whitened_max_lag4_cos,
+            "h0_pass": rec.h0_pass,
+            "payload_preview": rec.payload_preview,
+            "obs_preview": rec.obs_preview,
+            "actor_path": rec.actor_path,
+            "route_score_domain": rec.route_score_domain,
+            "emitted_token_id": rec.emitted_token_id,
+            "phenomenon_tag": rec.phenomenon_tag,
+        }
+    )
     aid = int(raw["anchor_id"])
     pid_raw = raw.get("parent_anchor_id")
     pid = None if pid_raw is None else int(pid_raw)
     if pid is not None and pid == aid:
         raise ValueError(f"anchor_id={aid} cannot have self-referential parent_anchor_id={pid}")
+    run_id_val = raw.get("run_id")
+    if run_id_val is None or str(run_id_val) == "":
+        run_id_val = raw.get("episode_id") or "default"
+    arm_raw = str(raw.get("arm") or "stock")
+    if arm_raw.strip().lower() not in VALID_ARMS:
+        arm_raw = "stock" if "stock" in arm_raw.lower() else ("sham" if "sham" in arm_raw.lower() else ("patch" if "patch" in arm_raw.lower() else ("exomonad" if "exo" in arm_raw.lower() else arm_raw)))
     return {
         "anchor_id": aid,
         "parent_anchor_id": pid,
-        "run_id": str(raw["run_id"]),
+        "run_id": str(run_id_val),
         "task_id": str(raw["task_id"]),
-        "arm": normalize_arm_name(str(raw["arm"])),
-        "habitat": str(raw.get("habitat", "")),
-        "actor_id": str(raw.get("actor_id", "root")),
-        "role_stance": str(raw.get("role_stance", "implementer")),
-        "turn_seq": int(raw.get("turn_seq", 0)),
-        "anchor_kind": normalize_anchor_kind(str(raw["anchor_kind"])),
-        "tok_idx": int(raw["tok_idx"]),
-        "channel": str(raw.get("channel", "content_text")),
+        "arm": normalize_arm_name(arm_raw),
+        "habitat": str(raw.get("habitat") if raw.get("habitat") is not None else "swe"),
+        "actor_id": str(raw.get("actor_id") or "root"),
+        "role_stance": str(raw.get("role_stance") or "implementer"),
+        "turn_seq": int(raw.get("turn_seq", raw.get("turn_id", 0))),
+        "anchor_kind": normalize_anchor_kind(str(raw.get("anchor_kind") or "cot_end_handoff")),
+        "tok_idx": int(raw.get("tok_idx", 0)),
+        "channel": str(raw.get("channel") or "content_text"),
         "exit_code": None if raw.get("exit_code") is None else int(raw["exit_code"]),
         "mutated": None if raw.get("mutated") is None else bool(raw["mutated"]),
         "bounced": bool(raw.get("bounced", False)),
@@ -322,8 +388,14 @@ def _coerce_anchor_dict(rec: AnchorRecord | Mapping[str, Any]) -> dict[str, Any]
             else float(raw["v41_whitened_max_lag4_cos"])
         ),
         "h0_pass": None if raw.get("h0_pass") is None else bool(raw["h0_pass"]),
-        "payload_preview": str(raw.get("payload_preview", "")),
-        "obs_preview": str(raw.get("obs_preview", "")),
+        "payload_preview": str(raw.get("payload_preview") or ""),
+        "obs_preview": str(raw.get("obs_preview") or ""),
+        "actor_path": _opt_str(raw.get("actor_path")),
+        "route_score_domain": _opt_str(raw.get("route_score_domain")),
+        "emitted_token_id": (
+            None if raw.get("emitted_token_id") is None else int(raw["emitted_token_id"])
+        ),
+        "phenomenon_tag": _opt_str(raw.get("phenomenon_tag")),
     }
 
 
@@ -338,7 +410,7 @@ def write_unified_bundle(
     attn_spans: Sequence[AttnSpanRecord | Mapping[str, Any]] = (),
     extra_metadata: Mapping[str, str] | None = None,
 ) -> BundlePaths:
-    """Write `{anchors, expert_fires, attn_spans}.parquet ⋈ states.safetensors` and validate invariants."""
+    """Write `{anchors, expert_fires, attn_spans}.parquet ⋈ states.safetensors` atomically and validate invariants."""
     paths = BundlePaths.from_bundle_dir(bundle_dir)
     paths.bundle_dir.mkdir(parents=True, exist_ok=True)
 
@@ -378,7 +450,9 @@ def write_unified_bundle(
     hidden_size = int(mlp_in.shape[2])
     if hidden_size < 1:
         raise ValueError("hidden_size D must be >= 1")
-    if n_anchors > 0 and (not torch.isfinite(mlp_in.float()).all() or not torch.isfinite(resid_post.float()).all()):
+    if n_anchors > 0 and (
+        not torch.isfinite(mlp_in.float()).all() or not torch.isfinite(resid_post.float()).all()
+    ):
         raise ValueError("mlp_in and resid_post must contain strictly finite values")
 
     anchors_cols = {
@@ -387,7 +461,7 @@ def write_unified_bundle(
     }
     anchors_table = pa.Table.from_pydict(anchors_cols, schema=ANCHORS_ARROW_SCHEMA)
     _assert_zero_float_vector_columns(anchors_table.schema, ANCHORS_FILENAME)
-    pq.write_table(anchors_table, paths.anchors_parquet, compression="zstd")
+    _write_parquet_atomic(anchors_table, paths.anchors_parquet)
 
     ef_anchor_ids: list[int] = []
     ef_visits: list[int] = []
@@ -427,7 +501,7 @@ def write_unified_bundle(
         schema=EXPERT_FIRES_ARROW_SCHEMA,
     )
     _assert_zero_float_vector_columns(ef_table.schema, EXPERT_FIRES_FILENAME, allow_top8_weights=True)
-    pq.write_table(ef_table, paths.expert_fires_parquet, compression="zstd")
+    _write_parquet_atomic(ef_table, paths.expert_fires_parquet)
 
     as_anchor_ids: list[int] = []
     as_visits: list[int] = []
@@ -466,7 +540,7 @@ def write_unified_bundle(
         schema=ATTN_SPANS_ARROW_SCHEMA,
     )
     _assert_zero_float_vector_columns(as_table.schema, ATTN_SPANS_FILENAME)
-    pq.write_table(as_table, paths.attn_spans_parquet, compression="zstd")
+    _write_parquet_atomic(as_table, paths.attn_spans_parquet)
 
     meta = {
         "schema_version": BUNDLE_SCHEMA_VERSION,
@@ -478,17 +552,267 @@ def write_unified_bundle(
         for k, v in extra_metadata.items():
             meta[str(k)] = str(v)
 
-    save_file(
+    _save_safetensors_atomic(
         {
             "mlp_in": mlp_in.detach().cpu().to(torch.bfloat16).contiguous(),
             "resid_post": resid_post.detach().cpu().to(torch.bfloat16).contiguous(),
             "site_visits": sv_tensor,
         },
-        str(paths.states_safetensors),
+        paths.states_safetensors,
         metadata=meta,
     )
     validate_unified_bundle(paths.bundle_dir)
     return paths
+
+
+def append_to_unified_bundle(
+    bundle_dir: Path | str,
+    *,
+    anchors: Sequence[AnchorRecord | Mapping[str, Any]],
+    mlp_in: torch.Tensor | None = None,
+    resid_post: torch.Tensor | None = None,
+    site_visits: Sequence[int] | torch.Tensor | None = None,
+    expert_fires: Sequence[ExpertFireRecord | Mapping[str, Any]] = (),
+    attn_spans: Sequence[AttnSpanRecord | Mapping[str, Any]] = (),
+    hidden_size: int = DEFAULT_INKLING_HIDDEN_SIZE,
+    upsert_existing_ids: bool = True,
+    extra_metadata: Mapping[str, str] | None = None,
+) -> BundlePaths:
+    """Atomically append (or upsert metadata for existing `0..N-1` `anchor_id`s) into a canonical
+    4-file `D1` bundle (`anchors.parquet`, `expert_fires.parquet`, `attn_spans.parquet`,
+    `states.safetensors`), preserving contiguous `0..N-1` `anchor_id` alignment."""
+    paths = BundlePaths.from_bundle_dir(bundle_dir)
+    paths.bundle_dir.mkdir(parents=True, exist_ok=True)
+
+    existing_rows: list[dict[str, Any]] = []
+    existing_ef: list[dict[str, Any]] = []
+    existing_as: list[dict[str, Any]] = []
+    existing_mlp: torch.Tensor | None = None
+    existing_res: torch.Tensor | None = None
+    existing_sv: torch.Tensor | None = None
+    existing_meta: dict[str, str] = {}
+
+    if paths.anchors_parquet.is_file() and paths.anchors_parquet.stat().st_size > 0:
+        old_tbl = pq.read_table(paths.anchors_parquet)
+        for idx, raw_row in enumerate(old_tbl.to_pylist()):
+            if raw_row.get("anchor_id") is None:
+                raw_row["anchor_id"] = idx
+            existing_rows.append(_coerce_anchor_dict(raw_row))
+    if paths.expert_fires_parquet.is_file() and paths.expert_fires_parquet.stat().st_size > 0:
+        existing_ef = pq.read_table(paths.expert_fires_parquet).to_pylist()
+    if paths.attn_spans_parquet.is_file() and paths.attn_spans_parquet.stat().st_size > 0:
+        existing_as = pq.read_table(paths.attn_spans_parquet).to_pylist()
+    if paths.states_safetensors.is_file() and paths.states_safetensors.stat().st_size > 0:
+        with safe_open(str(paths.states_safetensors), framework="pt", device="cpu") as sf:
+            existing_meta = dict(sf.metadata() or {})
+            existing_sv = sf.get_tensor("site_visits").to(torch.int16).contiguous()
+            existing_mlp = sf.get_tensor("mlp_in").to(torch.bfloat16).contiguous()
+            existing_res = sf.get_tensor("resid_post").to(torch.bfloat16).contiguous()
+
+    n_existing = len(existing_rows)
+    if existing_sv is not None:
+        sv_tensor = existing_sv
+        eff_d = int(existing_mlp.shape[2]) if existing_mlp is not None else int(hidden_size)
+    else:
+        if site_visits is not None:
+            sv_tensor = (
+                site_visits.detach().cpu().to(torch.int16).contiguous()
+                if isinstance(site_visits, torch.Tensor)
+                else torch.tensor([int(v) for v in site_visits], dtype=torch.int16)
+            )
+        else:
+            sv_tensor = torch.tensor([41], dtype=torch.int16)
+        eff_d = int(mlp_in.shape[2]) if mlp_in is not None else max(1, int(hidden_size))
+        if n_existing > 0:
+            existing_mlp = torch.zeros((n_existing, int(sv_tensor.shape[0]), eff_d), dtype=torch.bfloat16)
+            existing_res = torch.zeros((n_existing, int(sv_tensor.shape[0]), eff_d), dtype=torch.bfloat16)
+
+    n_sites = int(sv_tensor.shape[0])
+    merged_rows = list(existing_rows)
+    existing_natural_keys: dict[tuple[str, str, int, str], int] = {
+        (
+            str(r["run_id"]),
+            str(r["actor_id"]),
+            int(r["turn_seq"]),
+            str(r["anchor_kind"]),
+        ): idx_r
+        for idx_r, r in enumerate(merged_rows)
+    }
+    appended_rows: list[dict[str, Any]] = []
+    id_remap: dict[int, int] = {}
+
+    for item in anchors:
+        raw_d = dict(item) if isinstance(item, Mapping) else None
+        incoming_map = raw_d if raw_d is not None else _coerce_anchor_dict(item)
+        requested_aid = (
+            (None if raw_d.get("anchor_id") is None else int(raw_d["anchor_id"]))
+            if raw_d is not None
+            else int(item.anchor_id)
+        )
+        in_run_id = str(incoming_map.get("run_id", ""))
+        in_nat_key = (
+            in_run_id,
+            str(incoming_map.get("actor_id", "root")),
+            int(incoming_map.get("turn_seq", 0)),
+            normalize_anchor_kind(str(incoming_map.get("anchor_kind", "cot_end_handoff"))),
+        )
+        upsert_target_idx: int | None = None
+        if upsert_existing_ids and mlp_in is None and in_nat_key[3] != "k_div":
+            if (
+                requested_aid is not None
+                and 0 <= requested_aid < n_existing
+                and str(merged_rows[requested_aid]["run_id"]) == in_run_id
+            ):
+                upsert_target_idx = requested_aid
+            elif in_nat_key in existing_natural_keys:
+                upsert_target_idx = existing_natural_keys[in_nat_key]
+
+        if upsert_target_idx is not None:
+            prev = dict(merged_rows[upsert_target_idx])
+            for k, v in incoming_map.items():
+                if k == "anchor_id":
+                    continue
+                if v is not None and v != "":
+                    prev[k] = v
+                elif k in ("bounced", "mutated", "h0_pass") and v is not None:
+                    prev[k] = v
+            prev["anchor_id"] = upsert_target_idx
+            merged_rows[upsert_target_idx] = _coerce_anchor_dict(prev)
+            if requested_aid is not None:
+                id_remap[requested_aid] = upsert_target_idx
+        else:
+            assigned_id = len(merged_rows) + len(appended_rows)
+            if requested_aid is not None:
+                id_remap[requested_aid] = assigned_id
+            if raw_d is not None:
+                raw_copy = dict(raw_d)
+                raw_copy["anchor_id"] = assigned_id
+                if raw_copy.get("parent_anchor_id") is not None:
+                    raw_pid = int(raw_copy["parent_anchor_id"])
+                    raw_copy["parent_anchor_id"] = id_remap.get(raw_pid, raw_pid)
+                appended_rows.append(_coerce_anchor_dict(raw_copy))
+            else:
+                coerced = _coerce_anchor_dict(item)
+                coerced["anchor_id"] = assigned_id
+                if coerced["parent_anchor_id"] is not None:
+                    raw_pid = int(coerced["parent_anchor_id"])
+                    coerced["parent_anchor_id"] = id_remap.get(raw_pid, raw_pid)
+                appended_rows.append(coerced)
+
+    n_appended = len(appended_rows)
+    all_rows = merged_rows + appended_rows
+
+    if mlp_in is not None or resid_post is not None:
+        if mlp_in is None or resid_post is None:
+            raise ValueError("mlp_in and resid_post must both be provided or both omitted")
+        if int(mlp_in.shape[0]) != n_appended:
+            raise ValueError(
+                f"mlp_in batch dim {int(mlp_in.shape[0])} != appended anchor count {n_appended}"
+            )
+        new_mlp = mlp_in.detach().cpu().to(torch.bfloat16).contiguous()
+        new_res = resid_post.detach().cpu().to(torch.bfloat16).contiguous()
+    else:
+        new_mlp = torch.zeros((n_appended, n_sites, eff_d), dtype=torch.bfloat16)
+        new_res = torch.zeros((n_appended, n_sites, eff_d), dtype=torch.bfloat16)
+        if n_appended > 0 and "state_provenance" not in existing_meta:
+            existing_meta["state_provenance"] = "metadata_or_partial_states"
+
+    if existing_mlp is not None and existing_res is not None and n_existing > 0:
+        if n_appended > 0:
+            total_mlp = torch.cat([existing_mlp, new_mlp], dim=0)
+            total_res = torch.cat([existing_res, new_res], dim=0)
+        else:
+            total_mlp = existing_mlp
+            total_res = existing_res
+    else:
+        total_mlp = new_mlp
+        total_res = new_res
+
+    remapped_ef = list(existing_ef)
+    for ef in expert_fires:
+        d_ef = (
+            dict(ef)
+            if isinstance(ef, Mapping)
+            else {
+                "anchor_id": ef.anchor_id,
+                "visit_idx": ef.visit_idx,
+                "layer": ef.layer,
+                "top8_ids": ef.top8_ids,
+                "top8_weights": ef.top8_weights,
+            }
+        )
+        raw_aid = int(d_ef["anchor_id"])
+        d_ef["anchor_id"] = id_remap.get(raw_aid, raw_aid)
+        remapped_ef.append(d_ef)
+
+    remapped_as = list(existing_as)
+    for sp in attn_spans:
+        d_sp = (
+            dict(sp)
+            if isinstance(sp, Mapping)
+            else {
+                "anchor_id": sp.anchor_id,
+                "visit_idx": sp.visit_idx,
+                "head_id": sp.head_id,
+                "span_kind": sp.span_kind,
+                "attn_mass": sp.attn_mass,
+            }
+        )
+        raw_aid = int(d_sp["anchor_id"])
+        d_sp["anchor_id"] = id_remap.get(raw_aid, raw_aid)
+        remapped_as.append(d_sp)
+
+    merged_meta = dict(existing_meta)
+    if extra_metadata:
+        for k, v in extra_metadata.items():
+            merged_meta[str(k)] = str(v)
+
+    return write_unified_bundle(
+        paths.bundle_dir,
+        anchors=all_rows,
+        mlp_in=total_mlp,
+        resid_post=total_res,
+        site_visits=sv_tensor,
+        expert_fires=remapped_ef,
+        attn_spans=remapped_as,
+        extra_metadata=merged_meta,
+    )
+
+
+def backfill_episode_h0_pass(
+    bundle_dir: Path | str,
+    *,
+    h0_pass: bool,
+    task_id: str | None = None,
+    run_id: str | None = None,
+) -> int:
+    """Atomically backfill `h0_pass` in `<bundle_dir>/anchors.parquet` after verifier completion (`S3 P1-3`)."""
+    paths = BundlePaths.from_bundle_dir(bundle_dir)
+    if not paths.anchors_parquet.is_file():
+        return 0
+    tbl = pq.read_table(paths.anchors_parquet)
+    rows = [_coerce_anchor_dict(r) for r in tbl.to_pylist()]
+    updated = 0
+    for row in rows:
+        match_task = task_id is None or row["task_id"] == task_id
+        match_run = run_id is None or row["run_id"] == run_id
+        if match_task and match_run:
+            row["h0_pass"] = bool(h0_pass)
+            updated += 1
+    if updated > 0:
+        anchors_cols = {
+            field.name: [row[field.name] for row in rows]
+            for field in ANCHORS_ARROW_SCHEMA
+        }
+        new_tbl = pa.Table.from_pydict(anchors_cols, schema=ANCHORS_ARROW_SCHEMA)
+        _write_parquet_atomic(new_tbl, paths.anchors_parquet)
+        if (
+            paths.expert_fires_parquet.is_file()
+            and paths.attn_spans_parquet.is_file()
+            and paths.states_safetensors.is_file()
+        ):
+            validate_unified_bundle(paths.bundle_dir)
+    return updated
 
 
 def validate_unified_bundle(bundle_dir: Path | str) -> dict[str, Any]:
@@ -674,3 +998,53 @@ def query_anchor_tensors(
         anchors_table=anchors_tbl,
         elapsed_ms=elapsed_ms,
     )
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    if len(args) < 2:
+        raise SystemExit(
+            "usage: bundle_io.py <append-json|backfill-h0> <bundle_dir> [args...]"
+        )
+    cmd = args[0]
+    bundle_dir = Path(args[1])
+    if cmd == "append-json":
+        payload = json.loads(sys.stdin.read())
+        rows = payload.get("anchors", payload.get("rows", []))
+        ef = payload.get("expert_fires", [])
+        sp = payload.get("attn_spans", [])
+        sv = payload.get("site_visits")
+        hdim = int(payload.get("hidden_size", DEFAULT_INKLING_HIDDEN_SIZE))
+        upsert = bool(payload.get("upsert_existing_ids", True))
+        paths = append_to_unified_bundle(
+            bundle_dir,
+            anchors=rows,
+            site_visits=sv,
+            expert_fires=ef,
+            attn_spans=sp,
+            hidden_size=hdim,
+            upsert_existing_ids=upsert,
+        )
+        print(json.dumps(paths.to_dict()))
+        return 0
+    if cmd == "backfill-h0":
+        if len(args) < 5:
+            raise SystemExit(
+                "usage: bundle_io.py backfill-h0 <bundle_dir> <task_id_or_empty> <run_id_or_empty> <0|1>"
+            )
+        task_id = args[2] or None
+        run_id = args[3] or None
+        h0_pass = args[4].strip().lower() in ("1", "true", "yes", "passed")
+        updated = backfill_episode_h0_pass(
+            bundle_dir,
+            h0_pass=h0_pass,
+            task_id=task_id,
+            run_id=run_id,
+        )
+        print(json.dumps({"updated_rows": updated, "bundle_dir": str(bundle_dir)}))
+        return 0
+    raise SystemExit(f"unknown bundle_io command: {cmd!r}")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

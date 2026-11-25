@@ -16,7 +16,7 @@
 - `src/transcript/` (`8` files — at directory cap) — Left-pane rendering:
   - `workspace.rs` — Default `SidebarMode::Hidden` clean workspace renderer (`build_clean_workspace_lines`).
   - `ooda.rs`, `sql_highlight.rs` (`sqlparser`), `result_table.rs` (Unicode grids), `result_cards.rs` (`/x` vertical record cards), `prose_cards.rs`, and `export.rs` (`/export <path.csv|path.json>` reusing `portia_runtime::allocate_unique_json_column_keys`).
-- `src/trace/` (`4` files) — Right-pane inspector (`Ctrl+T` / `/trace`): `drawer.rs`, `epochs.rs` (`CartridgeEpoch`), and `tokens.rs` (`ControlTokenBadge`).
+- `src/trace/` (`4` files) — Right-pane inspector (`Ctrl+T` / `/trace`): `drawer.rs`, `epochs.rs` (`CartridgeEpoch` backed by `portia_rpc::coalesce_span_epochs`), and `tokens.rs` (`ControlTokenBadge`).
 - `src/tests/` (`8` files) & `tests/proptest_composer_and_ansi_sanitization.rs` — Unit, streaming-span, wrapping, multi-scale, and `proptest` ANSI/control-sequence sanitization suites.
 
 ---

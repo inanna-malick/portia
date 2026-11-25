@@ -219,14 +219,124 @@ class Subspace:
         )
 
 
-def principal_angles_cos(sub_a: Subspace, sub_b: Subspace) -> np.ndarray:
+def _extract_orthonormal_basis(sub_or_mat: "Subspace | np.ndarray") -> np.ndarray:
+    """Extract an orthonormal `[d, k]` column basis from a `Subspace` or 1D/2D array/tensor."""
+    if isinstance(sub_or_mat, Subspace):
+        return np.asarray(sub_or_mat.basis, dtype=np.float64)
+    if hasattr(sub_or_mat, "detach"):
+        arr = sub_or_mat.detach().cpu().float().numpy().astype(np.float64)
+    else:
+        arr = np.asarray(sub_or_mat, dtype=np.float64)
+    if arr.ndim == 1:
+        arr = arr[:, None]
+    if arr.ndim != 2:
+        raise ValueError(f"Expected 1D/2D basis matrix, got shape {arr.shape}")
+    q, _ = np.linalg.qr(arr)
+    return q
+
+
+def principal_angles_cos(sub_a: "Subspace | np.ndarray", sub_b: "Subspace | np.ndarray") -> np.ndarray:
     """
     Compute the cosines of the canonical principal angles `cos(theta_1) >= ... >= cos(theta_k)`
-    between two subspaces `sub_a` and `sub_b` via SVD of `U_a^T U_b` (Björck & Golub 1973).
+    between two subspaces `sub_a` and `sub_b` via SVD of `U_a^T U_b` (Bjorck & Golub 1973).
     """
-    overlap = sub_a.basis.T @ sub_b.basis
+    ua = _extract_orthonormal_basis(sub_a)
+    ub = _extract_orthonormal_basis(sub_b)
+    overlap = ua.T @ ub
     _, s, _ = np.linalg.svd(overlap, full_matrices=False)
     return np.clip(s, 0.0, 1.0)
+
+
+def principal_angles_deg(sub_a: "Subspace | np.ndarray", sub_b: "Subspace | np.ndarray") -> np.ndarray:
+    """
+    Compute canonical principal angles in degrees `0 <= theta_1 <= ... <= theta_k <= 90`
+    between two Stiefel subspaces or basis matrices `U, V`.
+    """
+    cos_vals = principal_angles_cos(sub_a, sub_b)
+    return np.degrees(np.arccos(np.clip(cos_vals, -1.0, 1.0)))
+
+
+def verify_nullspace_submersion(
+    delta_w: np.ndarray,
+    guard_basis: "Subspace | np.ndarray",
+    *,
+    atol: float = 1e-5,
+) -> dict[str, float | bool]:
+    """
+    Verify LEACE / nullspace submersion of a weight perturbation `delta_w` (`[m, d]` or `[d, m]`)
+    against an orthonormal guard subspace `guard_basis` (`[d, k]`).
+    """
+    dw = (
+        delta_w.detach().cpu().float().numpy().astype(np.float64)
+        if hasattr(delta_w, "detach")
+        else np.asarray(delta_w, dtype=np.float64)
+    )
+    if dw.ndim == 1:
+        dw = dw[None, :]
+    ug = _extract_orthonormal_basis(guard_basis)
+    d_guard = ug.shape[0]
+    if dw.shape[-1] == d_guard:
+        leak_mat = dw @ ug
+    elif dw.shape[0] == d_guard:
+        leak_mat = ug.T @ dw
+    else:
+        raise ValueError(
+            f"delta_w shape {dw.shape} incompatible with guard_basis dimension {d_guard}"
+        )
+    frob_leak = float(np.linalg.norm(leak_mat, ord="fro"))
+    dw_norm = float(np.linalg.norm(dw, ord="fro"))
+    rel_leak = frob_leak / max(dw_norm, 1e-12)
+    return {
+        "submerged": bool(frob_leak <= atol),
+        "frobenius_leak": frob_leak,
+        "relative_leak": rel_leak,
+        "atol": float(atol),
+    }
+
+
+def compute_whitened_recurrence_matrix(
+    states: np.ndarray,
+    *,
+    shrinkage: float = 0.10,
+    whiten: bool = True,
+) -> dict[str, np.ndarray]:
+    """
+    Compute the `[T, T]` cosine recurrence matrix `R_{t, t'}` and lag-`1..4` max recurrence
+    profile across turn/step states `[T, D]`, optionally applying Ledoit-Wolf shrinkage whitening
+    so isotropic background bias directions do not inflate rut cosine scores.
+    """
+    mat = (
+        states.detach().cpu().float().numpy().astype(np.float64)
+        if hasattr(states, "detach")
+        else np.asarray(states, dtype=np.float64)
+    )
+    if mat.ndim != 2 or mat.shape[0] == 0:
+        return {
+            "recurrence": np.zeros((0, 0), dtype=np.float32),
+            "max_lag4_cos": np.zeros((0,), dtype=np.float32),
+        }
+    t_steps, dim = mat.shape
+    work = mat
+    if whiten and t_steps >= 3:
+        centered = mat - mat.mean(axis=0, keepdims=True)
+        cov = (centered.T @ centered) / float(max(1, t_steps - 1))
+        mu_trace = float(np.trace(cov)) / float(max(1, dim))
+        lam = float(np.clip(shrinkage, 1e-3, 1.0))
+        cov_reg = (1.0 - lam) * cov + lam * max(mu_trace, 1e-6) * np.eye(dim, dtype=np.float64)
+        eigvals, eigvecs = np.linalg.eigh(cov_reg)
+        inv_sqrt = 1.0 / np.sqrt(np.clip(eigvals, 1e-6, None))
+        work = (centered @ eigvecs) * inv_sqrt[None, :]
+    norms = np.linalg.norm(work, axis=-1, keepdims=True)
+    unit = work / np.clip(norms, 1e-12, None)
+    rec = np.clip(unit @ unit.T, -1.0, 1.0).astype(np.float32)
+    max_lag4 = np.zeros((t_steps,), dtype=np.float32)
+    for t_i in range(1, t_steps):
+        lo = max(0, t_i - 4)
+        max_lag4[t_i] = float(np.max(rec[t_i, lo:t_i]))
+    return {
+        "recurrence": rec,
+        "max_lag4_cos": max_lag4,
+    }
 
 
 def fit_contrastive_subspace(

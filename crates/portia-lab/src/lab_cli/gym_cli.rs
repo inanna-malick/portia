@@ -295,6 +295,11 @@ where
 
 /// Execute `portia-lab gym` from CLI arguments and print the final JSON report.
 pub fn execute_gym_cli_command(cfg: GymRunConfig) -> Result<()> {
+    if let Some(ref spec_path) = cfg.patch_eval_spec {
+        let val = crate::flight_cmd::run_gym_patch_eval_spec(spec_path, &cfg)?;
+        println!("{}", serde_json::to_string_pretty(&val)?);
+        return Ok(());
+    }
     let out_json = cfg.out_json.clone();
     let report = crate::gym_cmd::run_gym_command(&cfg)?;
     if let Some(ref path) = out_json {

@@ -12,8 +12,8 @@ pub fn format_cartridge_bank_badge_for_scale(
 ) -> String {
     match bank {
         CartridgeBank::Base => format!(
-            "Base [Un-Steered W_0 · {} SwiGLU + {} DeltaNet + {} GQA · 0 Active Slots]",
-            scale.base_intermediate_size, scale.deltanet_layers, scale.gqa_layers
+            "Base [Un-Steered W_0 · {} · 0 Active Slots]",
+            scale.format_base_trunk_descriptor(false)
         ),
         CartridgeBank::OrientTrunk => format!(
             "OrientTrunk [{} · Pointer-ISA Stiefel SO(d={}) Router]",

@@ -1,7 +1,7 @@
-"""Numerical `48`-visit X-ray lens projections:
-1. Goodfire Block-4 `Coda-Lens` + `FirstUnforcedLocus` (`B_choice`) + Sublayer `DLA`,
+"""Numerical `48`-visit X-ray lens projections (`ADR-03`, `ADR-10`):
+1. Goodfire Block-4 / Skeleton `Coda-Lens` (`30 * tanh(z/30)`) + `FirstUnforcedLocus` + `mid_knew_late_overwrote` + Sublayer `DLA`,
 2. Stepwise Residual Cosine Drift + `4`-Channel `MessageGate` (`[3, T, 4]` & cross-loop `beta_2/beta_3`),
-3. MoE Expert Jaccard + Visit `AtP*` + Sidecar `pass_scale` Attribution,
+3. MoE Expert Jaccard + Visit `AtP*` + Per-Head Global-GQA (`8 Visits x H Heads`) Source-Span `DLA_src` + 2-Hop `SoftcappedSwiGLU` Receptor,
 4. `5`-Tower `BlockAttnRes` + Top-`16` RMS Outliers + `L23` Post-Sink Clause Attention."""
 from __future__ import annotations
 
@@ -10,7 +10,12 @@ from typing import Any
 from worker_common.banks import visit_step_to_coord
 from worker_common.grammar import INKLING_NATURAL_VOCAB_LIMIT, GrammarCache
 
-from .sidecar_schema import Visit48SidecarBundle
+from ..scopes.subspace import (
+    Subspace,
+    compute_whitened_recurrence_matrix,
+    principal_angles_deg,
+)
+from .sidecar_schema import GLOBAL_GQA_VISITS, INKLING_LOGIT_SOFTCAP, Visit48SidecarBundle
 
 
 def _visit_labels(visit_steps: tuple[int, ...]) -> list[str]:
@@ -33,8 +38,8 @@ def _clean_token_labels(token_pieces: tuple[str, ...]) -> list[str]:
             .replace("\t", "\\t")
         )
         cleaned = "".join(ch if ch.isprintable() else "?" for ch in cleaned)
-        if len(cleaned) > 12:
-            cleaned = cleaned[:11] + "~"
+        if len(cleaned) > 13:
+            cleaned = cleaned[:12] + "~"
         labels.append(f"{idx}:{cleaned}")
     return labels
 
@@ -146,11 +151,14 @@ def compute_patchscopes_and_dla_lens(
     bundle: Visit48SidecarBundle,
     *,
     unembed_weight: Any | None = None,
+    norm_weight: Any | None = None,
     sibling_fail_bundle: Visit48SidecarBundle | None = None,
     grammar_spec: dict[str, Any] | str | None = None,
     ll_tokenizer: Any | None = None,
 ) -> dict[str, Any]:
-    """Project `48`-visit Goodfire Block-4 `Coda-Lens` top-1 margins, `FirstUnforcedLocus`, and sublayer DLA."""
+    """Project `48`-visit `Coda-Lens` top-1 margins (`30 * tanh(z/30)`), `FirstUnforcedLocus`,
+    `mid_knew_late_overwrote` badges, and sublayer DLA."""
+    import numpy as np
     import torch
 
     top_logits = bundle.tensors["coda_top_logits"].float()
@@ -161,7 +169,11 @@ def compute_patchscopes_and_dla_lens(
     if unembed_weight is not None and unembed_weight.ndim == 2:
         hidden = bundle.tensors["hidden_48"].float()
         rms = torch.rsqrt(hidden.square().mean(dim=-1, keepdim=True) + 1e-6)
-        proj = (hidden * rms) @ unembed_weight.float().T
+        normed = hidden * rms
+        if norm_weight is not None and int(norm_weight.numel()) == int(hidden.shape[-1]):
+            normed = normed * norm_weight.float().reshape(1, 1, -1)
+        raw_proj = normed @ unembed_weight.float().T
+        proj = torch.tanh(raw_proj / INKLING_LOGIT_SOFTCAP) * INKLING_LOGIT_SOFTCAP
         k_eff = min(2, int(proj.shape[-1]))
         vals, idxs = torch.topk(proj, k=k_eff, dim=-1)
         margin_grid = (vals[..., 0] - vals[..., 1] if k_eff > 1 else vals[..., 0]).cpu().numpy()
@@ -172,6 +184,16 @@ def compute_patchscopes_and_dla_lens(
             (top_logits[..., 0] - top_logits[..., 1]) if k_eff > 1 else top_logits[..., 0]
         ).cpu().numpy()
         top1_ids = top_ids[..., 0].cpu().numpy()
+
+    if "mid_knew_late_overwrote" in bundle.tensors:
+        mkl_mask = bundle.tensors["mid_knew_late_overwrote"].cpu().numpy().astype(bool)
+    else:
+        mid_rows = [i for i, s in enumerate(bundle.visit_steps) if 6 <= s < 30]
+        if mid_rows and margin_grid.shape[0] > 0:
+            mkl_mask = (margin_grid[mid_rows].max(axis=0) > 0.0) & (margin_grid[-1] < 0.0)
+        else:
+            mkl_mask = np.zeros((margin_grid.shape[1],), dtype=bool)
+    mkl_indices = [int(i) for i, flag in enumerate(mkl_mask.tolist()) if flag]
 
     unforced_info = compute_first_unforced_locus_divergence(
         bundle,
@@ -189,6 +211,8 @@ def compute_patchscopes_and_dla_lens(
         "coda_lens_mode": bundle.coda_lens_mode,
         "margin_grid": margin_grid,
         "top1_ids": top1_ids,
+        "mid_knew_late_overwrote_mask": mkl_mask,
+        "mid_knew_late_overwrote_indices": mkl_indices,
         "dla_attn_48": dla_attn.cpu().numpy(),
         "dla_mlp_48": dla_mlp.cpu().numpy(),
         "dla_token_index": dla_col,
@@ -201,7 +225,9 @@ def compute_patchscopes_and_dla_lens(
 
 
 def compute_loop_visit_drift_and_message_gate_lens(bundle: Visit48SidecarBundle) -> dict[str, Any]:
-    """Compute step-to-step cosine drift, `[3, T, 4]` `MessageGate` norms, and cross-loop `beta_2/beta_3`."""
+    """Compute step-to-step cosine drift, `[3, T, 4]` `MessageGate` norms, cross-loop `beta_2/beta_3`,
+    and Stiefel principal angles across loop passes (`Pass 0 <-> Pass 1 <-> Pass 2`)."""
+    import numpy as np
     import torch
     import torch.nn.functional as F
 
@@ -217,6 +243,7 @@ def compute_loop_visit_drift_and_message_gate_lens(bundle: Visit48SidecarBundle)
 
     step_to_row = {s: i for i, s in enumerate(bundle.visit_steps)}
     loop_pass_drift = torch.zeros((12, 2, n_toks), dtype=torch.float32)
+    pass_principal_deg = np.zeros((2,), dtype=np.float32)
     for loop_offset in range(12):
         s0, s1, s2 = 6 + loop_offset, 18 + loop_offset, 30 + loop_offset
         if s0 in step_to_row and s1 in step_to_row:
@@ -225,6 +252,13 @@ def compute_loop_visit_drift_and_message_gate_lens(bundle: Visit48SidecarBundle)
         if s1 in step_to_row and s2 in step_to_row:
             c12 = (normed[step_to_row[s2]] * normed[step_to_row[s1]]).sum(dim=-1).clamp(-1.0, 1.0)
             loop_pass_drift[loop_offset, 1] = 1.0 - c12
+
+    if 17 in step_to_row and 29 in step_to_row and 41 in step_to_row and n_toks >= 1:
+        s_p0 = Subspace.from_vectors(hidden[step_to_row[17]].T.cpu().numpy(), layer=17, name="Pass0_L17")
+        s_p1 = Subspace.from_vectors(hidden[step_to_row[29]].T.cpu().numpy(), layer=29, name="Pass1_L17")
+        s_p2 = Subspace.from_vectors(hidden[step_to_row[41]].T.cpu().numpy(), layer=41, name="Pass2_L17")
+        pass_principal_deg[0] = float(principal_angles_deg(s_p0, s_p1)[0])
+        pass_principal_deg[1] = float(principal_angles_deg(s_p1, s_p2)[0])
 
     if "msg_gate_loop3" in bundle.tensors:
         msg_loop3 = bundle.tensors["msg_gate_loop3"].float()
@@ -248,6 +282,7 @@ def compute_loop_visit_drift_and_message_gate_lens(bundle: Visit48SidecarBundle)
         "token_labels": _clean_token_labels(bundle.token_pieces),
         "step_cosine_drift": step_cos_drift.cpu().numpy(),
         "loop_pass_drift": loop_pass_drift.cpu().numpy(),
+        "pass_principal_angles_deg": pass_principal_deg,
         "msg_gate_norms": msg_norms.cpu().numpy(),
         "msg_gate_total_norm": msg_norms.norm(dim=-1).cpu().numpy(),
         "msg_gate_loop3": msg_loop3.cpu().numpy(),
@@ -256,12 +291,102 @@ def compute_loop_visit_drift_and_message_gate_lens(bundle: Visit48SidecarBundle)
     }
 
 
+def compute_global_gqa_source_span_and_receptor_lens(
+    bundle: Visit48SidecarBundle,
+    *,
+    focus_token_index: int | None = None,
+) -> dict[str, Any]:
+    """Compute `(8 Global Visits x H Heads) x Source Span` `DLA_src` / post-sink span competition
+    (separating Copy-Head `self_prev_edits` `CW-2` overwrites from `goal_clause` grounding) AND
+    2-hop `SoftcappedSwiGLU(4, 25)` + `ShortConv(k=4)` upstream receptor attribution."""
+    import numpy as np
+
+    n_visits = len(bundle.visit_steps)
+    n_toks = len(bundle.token_ids)
+    focus_col = (
+        int(focus_token_index)
+        if focus_token_index is not None and 0 <= int(focus_token_index) < n_toks
+        else max(0, n_toks - 1)
+    )
+    dla_attn = bundle.tensors["dla_attn_48"].float().cpu().numpy()  # [V, T]
+    step_to_row = {s: idx for idx, s in enumerate(bundle.visit_steps)}
+
+    span_names = ["GoalClause", "PrevEdits(CW-2)", "LiveTraceback", "SinkProj"]
+    if "global_gqa_span_attn" in bundle.tensors:
+        # [8, H, T, 4]
+        g_span = bundle.tensors["global_gqa_span_attn"].float().cpu().numpy()
+        n_gv, n_heads, _, _ = g_span.shape
+        at_focus = g_span[:, :, focus_col, :] if n_toks > 0 else np.zeros((n_gv, n_heads, 4), dtype=np.float32)
+        # Weight each Global visit's span distribution by signed attention DLA magnitude (or unit weight if 0)
+        dla_src_rows: list[np.ndarray] = []
+        row_labels: list[str] = []
+        for gv_i, gv_step in enumerate(GLOBAL_GQA_VISITS[:n_gv]):
+            v_dla = float(dla_attn[step_to_row[gv_step], focus_col]) if (gv_step in step_to_row and n_toks > 0) else 1.0
+            scale = abs(v_dla) if abs(v_dla) > 1e-5 else 1.0
+            for h_i in range(n_heads):
+                # Positive on Goal/Traceback, signed contrast against CW-2 Copy-Head overwrite:
+                probs_4 = at_focus[gv_i, h_i]
+                signed_4 = np.array(
+                    [
+                        probs_4[0] * scale,
+                        -probs_4[1] * scale,
+                        probs_4[2] * scale,
+                        -0.5 * probs_4[3] * scale,
+                    ],
+                    dtype=np.float32,
+                )
+                dla_src_rows.append(signed_4)
+                coord_str = visit_step_to_coord(gv_step).to_canonical_wire_key()
+                row_labels.append(f"v{gv_step:02d}({coord_str}).H{h_i:02d}")
+        head_span_grid = np.stack(dla_src_rows, axis=0) if dla_src_rows else np.zeros((1, 4), dtype=np.float32)
+        cw2_minus_goal_by_visit = (g_span[:, :, focus_col, 1] - g_span[:, :, focus_col, 0]).mean(axis=1) if n_toks > 0 else np.zeros((n_gv,), dtype=np.float32)
+    else:
+        # Reconstruct from `l23_clause_attn` `[H, T, T + 1]` when only L23 sidecar span tensor is present:
+        l23 = bundle.tensors["l23_clause_attn"].float().cpu().numpy()
+        n_heads = int(l23.shape[0])
+        v47_dla = float(dla_attn[step_to_row[47], focus_col]) if (47 in step_to_row and n_toks > 0) else 1.0
+        scale = abs(v47_dla) if abs(v47_dla) > 1e-5 else 1.0
+        dla_src_rows = []
+        row_labels = []
+        for h_i in range(n_heads):
+            row_t = l23[h_i, focus_col] if n_toks > 0 else np.zeros((1,), dtype=np.float32)
+            sink_m = float(row_t[-1]) if row_t.size > 0 else 0.0
+            causal = row_t[:-1]
+            goal_m = float(causal[: max(1, len(causal) // 3)].sum()) if len(causal) > 0 else 0.0
+            cw2_m = float(causal[max(1, len(causal) // 3) : max(1, (2 * len(causal)) // 3)].sum()) if len(causal) > 1 else 0.0
+            tb_m = float(causal[max(1, (2 * len(causal)) // 3) :].sum()) if len(causal) > 2 else 0.0
+            dla_src_rows.append(
+                np.array([goal_m * scale, -cw2_m * scale, tb_m * scale, -0.5 * sink_m * scale], dtype=np.float32)
+            )
+            row_labels.append(f"v47(23).H{h_i:02d}")
+        head_span_grid = np.stack(dla_src_rows, axis=0) if dla_src_rows else np.zeros((1, 4), dtype=np.float32)
+        cw2_minus_goal_by_visit = np.zeros((len(GLOBAL_GQA_VISITS),), dtype=np.float32)
+
+    if "receptor_visit_48" in bundle.tensors:
+        rec_grid = bundle.tensors["receptor_visit_48"].float().cpu().numpy()
+    else:
+        rec_grid = bundle.tensors["dla_mlp_48"].float().cpu().numpy()
+    focus_receptor_by_visit = rec_grid[:, focus_col] if n_toks > 0 else np.zeros((n_visits,), dtype=np.float32)
+
+    return {
+        "focus_token_index": focus_col,
+        "head_span_grid": head_span_grid,
+        "head_row_labels": row_labels,
+        "span_names": span_names,
+        "cw2_minus_goal_by_global_visit": cw2_minus_goal_by_visit,
+        "receptor_visit_48": rec_grid,
+        "focus_receptor_by_visit": focus_receptor_by_visit,
+    }
+
+
 def compute_moe_router_jaccard_and_atp_lens(
     bundle: Visit48SidecarBundle,
     *,
     sibling_fail_bundle: Visit48SidecarBundle | None = None,
+    focus_token_index: int | None = None,
 ) -> dict[str, Any]:
-    """Compute MoE top-k expert Jaccard overlap, visit `AtP*`, and sidecar `pass_scale` attribution."""
+    """Compute MoE top-k expert Jaccard overlap, visit `AtP*`, per-head Global-GQA `DLA_src`,
+    and 2-hop `SoftcappedSwiGLU` + sidecar `pass_scale` attribution."""
     import numpy as np
 
     topk_idx = bundle.tensors["router_topk_idx"].cpu().numpy()
@@ -309,6 +434,10 @@ def compute_moe_router_jaccard_and_atp_lens(
     probs = tau8 / np.clip(tau8.sum(axis=-1, keepdims=True), 1e-8, None)
     entropy = -(probs * np.log(np.clip(probs, 1e-12, 1.0))).sum(axis=-1)
 
+    gqa_rec = compute_global_gqa_source_span_and_receptor_lens(
+        bundle, focus_token_index=focus_token_index
+    )
+
     return {
         "visit_labels": _visit_labels(bundle.visit_steps),
         "token_labels": _clean_token_labels(bundle.token_pieces),
@@ -320,11 +449,13 @@ def compute_moe_router_jaccard_and_atp_lens(
         "sidecar_atp_48": sidecar_atp,
         "sidecar_norm_by_visit": sidecar_norm.mean(axis=1) if n_toks > 0 else np.zeros((n_visits,), dtype=np.float32),
         "sidecar_atp_by_visit": sidecar_atp.sum(axis=1) if n_toks > 0 else np.zeros((n_visits,), dtype=np.float32),
+        **gqa_rec,
     }
 
 
 def compute_block_attn_res_and_sink_lens(bundle: Visit48SidecarBundle) -> dict[str, Any]:
-    """Extract `5`-tower `BlockAttnRes` weights, top-`16` RMS outlier trajectories, and `L23` post-sink attention."""
+    """Extract `5`-tower `BlockAttnRes` weights, top-`16` RMS outlier trajectories,
+    whitened `Visit-41` recurrence `R_{t, t'}`, and `L23` post-sink attention."""
     import torch
 
     block_alpha = bundle.tensors["block_alpha"].float().cpu().numpy()
@@ -332,11 +463,15 @@ def compute_block_attn_res_and_sink_lens(bundle: Visit48SidecarBundle) -> dict[s
     sink_mass_by_head_tok = l23_attn[:, :, -1]
     token_to_token_mean = l23_attn[:, :, :-1].mean(axis=0)
 
+    hidden = bundle.tensors["hidden_48"].float()
+    step_to_row = {s: i for i, s in enumerate(bundle.visit_steps)}
+    v41_row = step_to_row.get(41, int(hidden.shape[0]) - 1)
+    v41_rec = compute_whitened_recurrence_matrix(hidden[v41_row].cpu().numpy(), whiten=True)
+
     if "outlier_rms_topk_traj" in bundle.tensors and "outlier_rms_topk_coords" in bundle.tensors:
         outlier_coords = bundle.tensors["outlier_rms_topk_coords"].long().cpu().numpy()
         outlier_traj = bundle.tensors["outlier_rms_topk_traj"].float()
     else:
-        hidden = bundle.tensors["hidden_48"].float()
         k_out = min(16, int(hidden.shape[-1]))
         coord_rms = torch.sqrt(hidden.pow(2).mean(dim=(0, 1)) + 1e-12)
         top_idx = torch.topk(coord_rms, k=k_out, dim=-1).indices
@@ -353,6 +488,8 @@ def compute_block_attn_res_and_sink_lens(bundle: Visit48SidecarBundle) -> dict[s
         "outlier_rms_topk_coords": outlier_coords,
         "outlier_rms_topk_traj": outlier_traj.cpu().numpy(),
         "outlier_rms_by_visit": outlier_rms_by_visit,
-        "l23_sink_by_head_token": sink_mass_by_head_token if (sink_mass_by_head_token := sink_mass_by_head_tok) is not None else sink_mass_by_head_tok,
+        "l23_sink_by_head_token": sink_mass_by_head_tok,
         "l23_token_attn_mean": token_to_token_mean,
+        "v41_recurrence_matrix": v41_rec["recurrence"],
+        "v41_max_lag4_cos": v41_rec["max_lag4_cos"],
     }

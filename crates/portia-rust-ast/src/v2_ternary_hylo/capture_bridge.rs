@@ -106,29 +106,80 @@ struct PyCaptureIndex {
     episodes: Vec<PyEpisodeMeta>,
 }
 
+#[cfg(test)]
+const PY_UNWRAP_DECODER_SNIPPET: &str = r#"
+def _unwrap_decoder_layers_and_hidden_dim(model):
+    inner = getattr(model, "model", model)
+    lm = getattr(inner, "language_model", None)
+    if lm is not None:
+        lm_inner = getattr(lm, "model", None)
+        backbone = lm_inner if hasattr(lm_inner, "layers") else lm
+    elif not hasattr(inner, "layers") and hasattr(model, "language_model"):
+        outer_lm = model.language_model
+        outer_inner = getattr(outer_lm, "model", None)
+        backbone = outer_inner if hasattr(outer_inner, "layers") else outer_lm
+    else:
+        backbone = inner
+    cfg = getattr(model, "config", None)
+    text_cfg = getattr(cfg, "text_config", None) if cfg is not None else None
+    d = getattr(text_cfg, "hidden_size", None) if text_cfg is not None else None
+    if d is None and cfg is not None:
+        d = getattr(cfg, "hidden_size", None)
+    if d is None:
+        lm_cfg = getattr(backbone, "config", None)
+        d = getattr(lm_cfg, "hidden_size", None)
+    if d is None or not hasattr(backbone, "layers"):
+        raise RuntimeError(f"failed to resolve decoder layers / hidden_size on {type(model).__name__}")
+    return backbone.layers, int(d)
+"#;
+
 const PY_CAPTURE_SCRIPT: &str = r#"
 import json, sys, torch
 import numpy as np
 from transformers import AutoTokenizer, AutoModelForCausalLM
+
+def _unwrap_decoder_layers_and_hidden_dim(model):
+    inner = getattr(model, "model", model)
+    lm = getattr(inner, "language_model", None)
+    if lm is not None:
+        lm_inner = getattr(lm, "model", None)
+        backbone = lm_inner if hasattr(lm_inner, "layers") else lm
+    elif not hasattr(inner, "layers") and hasattr(model, "language_model"):
+        outer_lm = model.language_model
+        outer_inner = getattr(outer_lm, "model", None)
+        backbone = outer_inner if hasattr(outer_inner, "layers") else outer_lm
+    else:
+        backbone = inner
+    cfg = getattr(model, "config", None)
+    text_cfg = getattr(cfg, "text_config", None) if cfg is not None else None
+    d = getattr(text_cfg, "hidden_size", None) if text_cfg is not None else None
+    if d is None and cfg is not None:
+        d = getattr(cfg, "hidden_size", None)
+    if d is None:
+        lm_cfg = getattr(backbone, "config", None)
+        d = getattr(lm_cfg, "hidden_size", None)
+    if d is None or not hasattr(backbone, "layers"):
+        raise RuntimeError(f"failed to resolve decoder layers / hidden_size on {type(model).__name__}")
+    return backbone.layers, int(d)
 
 req = json.load(open(sys.argv[1], "r"))
 snap = req["snapshot_dir"]
 dev = "cuda" if torch.cuda.is_available() else "cpu"
 tok = AutoTokenizer.from_pretrained(snap, local_files_only=True)
 model = AutoModelForCausalLM.from_pretrained(snap, local_files_only=True, dtype=torch.bfloat16).to(dev).eval()
-d = model.config.hidden_size
+decoder_layers, d = _unwrap_decoder_layers_and_hidden_dim(model)
 
 c = {}
-h17 = model.model.layers[17].post_attention_layernorm.register_forward_hook(
+h17 = decoder_layers[17].post_attention_layernorm.register_forward_hook(
     lambda m, i, o: c.update(x17=o.detach().float().cpu().numpy())
 )
-h18 = model.model.layers[18].register_forward_pre_hook(
+h18 = decoder_layers[18].register_forward_pre_hook(
     lambda m, i: c.update(h18=i[0].detach().float().cpu().numpy())
 )
-h22_pre = model.model.layers[22].post_attention_layernorm.register_forward_hook(
+h22_pre = decoder_layers[22].post_attention_layernorm.register_forward_hook(
     lambda m, i, o: c.update(x22=o.detach().float().cpu().numpy(), h22_mid=i[0].detach().float().cpu().numpy())
 )
-h22_post = model.model.layers[22].register_forward_hook(
+h22_post = decoder_layers[22].register_forward_hook(
     lambda m, i, o: c.update(h22_post=(o[0] if isinstance(o, tuple) else o).detach().float().cpu().numpy())
 )
 
@@ -334,4 +385,64 @@ pub fn capture_real_qwen35_bundle(
         l22_groups: groups_out,
         rollback_episodes: eps_out,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{resolve_torch_python, PY_UNWRAP_DECODER_SNIPPET};
+    use std::process::Command;
+
+    #[test]
+    fn multimodal_language_model_wrapper_unwraps_decoder_layers_and_text_config_hidden_dim() {
+        let test_py = format!(
+            "{PY_UNWRAP_DECODER_SNIPPET}\n{}",
+            r#"
+class DummyCfg:
+    def __init__(self, hidden_size=None, text_config=None):
+        if hidden_size is not None:
+            self.hidden_size = hidden_size
+        if text_config is not None:
+            self.text_config = text_config
+
+class DummyBackbone:
+    def __init__(self, n=24):
+        self.layers = [f"L{i}" for i in range(n)]
+
+class CausalModel:
+    def __init__(self):
+        self.config = DummyCfg(hidden_size=1024)
+        self.model = DummyBackbone(24)
+
+class InnerLanguageModelVlm:
+    def __init__(self):
+        self.config = DummyCfg(text_config=DummyCfg(hidden_size=2048))
+        self.model = type("VlmInner", (), {"language_model": DummyBackbone(28)})()
+
+class NestedOuterLanguageModelVlm:
+    def __init__(self):
+        self.config = DummyCfg(text_config=DummyCfg(hidden_size=2560))
+        self.language_model = type("OuterLM", (), {"model": DummyBackbone(32)})()
+
+for m, exp_len, exp_d in [
+    (CausalModel(), 24, 1024),
+    (InnerLanguageModelVlm(), 28, 2048),
+    (NestedOuterLanguageModelVlm(), 32, 2560),
+]:
+    layers, d = _unwrap_decoder_layers_and_hidden_dim(m)
+    assert len(layers) == exp_len and d == exp_d, (len(layers), d)
+print("OK")
+"#
+        );
+        let out = Command::new(resolve_torch_python())
+            .arg("-c")
+            .arg(&test_py)
+            .output()
+            .expect("spawn python3");
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains("OK"));
+    }
 }

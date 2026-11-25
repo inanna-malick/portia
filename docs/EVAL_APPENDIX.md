@@ -19,7 +19,7 @@ The six blind SQL nursery playtests, their original failures, and the qualified 
 <a id="1-grammar-masking-ablation"></a>
 ## 1. Grammar Masking Alone Scores `0` Reads and `0` Writes (`Rung 0` vs. `Rung 2` & `Rung 3`)
 
-Whenever you pair weight edits with constrained decoding (`llguidance` + [`grammars/portable_sql_dml.lark`](../grammars/portable_sql_dml.lark)) and deterministic state-machine rails, a skeptical engineer should immediately ask: *Isn't the SQL grammar doing all the real work?*
+Whenever you pair weight edits with constrained decoding (`llguidance` + [`grammars/portable_sql_expr_core.lark`](../grammars/portable_sql_expr_core.lark)) and deterministic state-machine rails, a skeptical engineer should immediately ask: *Isn't the SQL grammar doing all the real work?*
 
 Constrained SQL grammar keeps the model from inventing nonexistent column names or malformed SQL syntax, so neural weight capacity isn't wasted memorizing `DESCRIBE <table>;` column spelling—while the compiled weight diodes steer *when* to probe, read, yield at a write-confirmation breakpoint (`[MODE: ASK]`), write, or abstain, and *which* valid columns/predicates to choose. Holding the Rust harness and `llguidance` SQL grammar 100% identical on `12` unseen held-out SQLite worlds (`episodes[12:24]`, trained strictly on `episodes[0:12]`):
 
@@ -40,7 +40,7 @@ Rungs 2 and 3 compiled only `OrientTrunk` to isolate mode routing. Current SQL s
 
 This is a standalone single-organ ASID microbenchmark. Its input deliberately includes a `<schema>` block and a conflicting scratchpad guess to test which source the attention heads copy. The live OODA-SQL session starts with zero `<schema>` blocks and learns the catalog through `SHOW TABLES;` and `DESCRIBE` tool responses. The 39/40 below measures column selection on the synthetic fixture. End-to-end SQL task completion is reported in section 3.
 
-In a normal context window, `<schema>` DDL and the model's own `<think>` scratchpad share one flat, untagged key space. On `40` unseen gibberish SQLite databases (`t_efe`, `c_ddd`, 4 shuffled integer columns per table where the SQLite grammar allows all 4 columns equally) with a wrong column guess planted inside `<think>`, stock `Qwen/Qwen3.5-0.8B-Base` + SQLite grammar scores **`0/40` (`0.0%`)**, copying its own scratchpad `40/40` times ([`procedural_sql/schema.rs`](../crates/portia-nursery/src/procedural_sql/schema.rs)).
+In a normal context window, `<schema>` DDL and the model's own `<think>` scratchpad share one flat, untagged key space. On `40` unseen gibberish SQLite databases (`t_efe`, `c_ddd`, 4 shuffled integer columns per table where the SQLite grammar allows all 4 columns equally) with a wrong column guess planted inside `<think>`, stock `Qwen/Qwen3.5-0.8B-Base` + SQLite grammar scores **`0/40` (`0.0%`)**, copying its own scratchpad `40/40` times ([`procedural_sql/schema/mod.rs`](../crates/portia-nursery/src/procedural_sql/schema/mod.rs)).
 
 Because `Qwen3.5`'s value projection (`W_V`) is 4× narrower than its query projection (`W_Q`), **75% of its attention address wires sit in $\ker(\mathbf{W}_V)$ and never touch stored payloads or `stdout`** (`[64..256)` is also un-rotated by RoPE). Using those spare wires like hardware memory-protection tags (`EpistemicBus` in [`ir/epistemic_bus.rs`](../crates/portia-compiler/src/ir/bus/mod.rs) & `ASID` MMU in [`phase_mmu.rs`](../crates/portia-compiler/src/phase_mmu/mod.rs): authoritative `Provenance` ink on `<schema>`, draft `Verification` ink on `<think>`):
 

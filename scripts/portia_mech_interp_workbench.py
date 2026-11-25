@@ -40,12 +40,16 @@ from mech_interp import (
     DeltaNetStateScope,
     HeadAndPatchscopeAnalyzer,
     LatentScorer,
+    Subspace,
+    attribute_upstream_to_neuron_receptor,
     compile_fisher_cartridge_from_captures,
     compute_atp_star,
+    compute_whitened_recurrence_matrix,
     evaluate_existing_cartridge_on_split,
     find_dormant_slots,
     load_capture_bundle,
     load_qwen_for_mech_interp,
+    principal_angles_deg,
     probe_gqa_source_span_competition,
     render_deltanet_householder_erasure_vs_gqa_card,
     render_fisher_vs_conic_diagnostics_figure,
@@ -647,12 +651,48 @@ def run_atp_and_deltanet_xray(
     fig.savefig(atp_png, dpi=150)
     plt.close(fig)
 
+    # Weld 2-hop upstream SwiGLU receptor, Stiefel layer-subspace angle, and layer recurrence R_{l, l'}:
+    h_seq_turn4 = torch.stack([src_h_by_layer[i].float().cpu() for i in range(n_layers)], dim=0).numpy()
+    rec_turn4 = compute_whitened_recurrence_matrix(h_seq_turn4, whiten=False)
+    mid_idx = max(0, n_layers // 2)
+    s_mid = Subspace.from_vectors(h_seq_turn4[mid_idx], layer=mid_idx, name="mid")
+    s_fin = Subspace.from_vectors(h_seq_turn4[-1], layer=n_layers - 1, name="final")
+    mid_to_final_deg = float(principal_angles_deg(s_mid, s_fin)[0])
+
+    top_receptor_summary: Optional[Dict[str, Any]] = None
+    if top_neurons:
+        scorer = LatentScorer(model=model, tokenizer=tokenizer)
+        t_pos4 = max(0, int(ids4.shape[1]) - 1)
+        rec_rep = attribute_upstream_to_neuron_receptor(
+            scorer=scorer,
+            full_text=turn4_prefix,
+            token_pos=t_pos4,
+            target_layer=int(top_neurons[0]["layer"]),
+            target_col=int(top_neurons[0]["col"]),
+            flow_text=turn3_prefix,
+            cand_a_id=pos_id,
+            cand_b_id=neg_id,
+            top_k_neurons=8,
+        )
+        top_receptor_summary = {
+            "target_label": rec_rep.target_label,
+            "target_direct_dla": rec_rep.target_direct_dla,
+            "same_layer_attn_receptor_score": rec_rep.same_layer_attn_receptor_score,
+            "top_upstream_neurons": [
+                {"neuron": u.neuron_label, "receptor_score": u.receptor_score}
+                for u in rec_rep.top_upstream_neurons[:5]
+            ],
+        }
+
     return {
         "turn3_write_minus_read": m3,
         "turn4_write_minus_read": m4,
         "atp_attn_by_layer": atp_attn,
         "atp_mlp_by_layer": atp_mlp,
         "top_atp_neurons": top_neurons,
+        "top_neuron_2hop_receptor": top_receptor_summary,
+        "mid_to_final_principal_angle_deg": mid_to_final_deg,
+        "layer_recurrence_max_lag4_cos": [float(v) for v in rec_turn4["max_lag4_cos"].tolist()],
         "patchscopes_multitoken": {
             rk: dict(zip(col_headers, vals)) for rk, vals in patchscope_decoded.items()
         },
@@ -1815,19 +1855,69 @@ def main() -> None:
         return
 
     if len(sys.argv) >= 2 and sys.argv[1] == "visit48-xray":
-        from mech_interp.inkling_xray import load_visit48_sidecar, render_visit48_four_card_suite
+        from mech_interp.inkling_xray import (
+            load_visit48_sidecar,
+            render_card5_gate1_diode_router_wake,
+            render_visit48_four_card_suite,
+        )
 
         vx = argparse.ArgumentParser(
             prog="portia_mech_interp_workbench.py visit48-xray",
-            description="Render the 4-card (48 Visits x Token) Inkling2Loop .png X-ray suite from a portia-inkling-visit48-v1 .safetensors sidecar",
+            description="Render the 4-card (48 Visits x Token) Inkling2Loop .png X-ray suite (+ optional Card 5 Gate-1 audit) from a sidecar or D1 bundle",
         )
-        vx.add_argument("--sidecar", required=True, help="Path to portia-inkling-visit48-v1 .safetensors sidecar")
-        vx.add_argument("--sibling-fail-sidecar", default="", help="Optional sibling FAIL .safetensors sidecar for MoE Jaccard comparison")
-        vx.add_argument("--out-dir", required=True, help="Output directory for the 4 .png X-ray cards")
+        vx.add_argument("--sidecar", required=True, help="Path to portia-inkling-visit48-v1 .safetensors sidecar or D1 bundle dir")
+        vx.add_argument("--sibling-fail-sidecar", default="", help="Optional sibling FAIL sidecar or D1 bundle dir for MoE Jaccard / divergence comparison")
+        vx.add_argument("--skeleton", default="", help="Optional inkling_skeleton.safetensors path for exact norm + 30*tanh(z/30) Coda-Lens & MessageGate")
+        vx.add_argument("--episode-id", default="", help="Optional episode/task ID filter when --sidecar points to a D1 bundle")
+        vx.add_argument("--turn-id", type=int, default=None, help="Optional turn index filter when --sidecar points to a D1 bundle")
+        vx.add_argument("--anchor-ids", default="", help="Optional comma-separated anchor IDs when --sidecar points to a D1 bundle")
+        vx.add_argument("--include-gate1", action="store_true", help="Also render card5_gate1_diode_router_wake.png")
+        vx.add_argument("--cartridge", default="", help="Optional WireSiteCartridgeManifestJson path for Card 5 Gate-1 audit")
+        vx.add_argument("--out-dir", required=True, help="Output directory for the .png X-ray cards")
         vx_args = vx.parse_args(sys.argv[2:])
-        bundle = load_visit48_sidecar(Path(vx_args.sidecar))
-        sib = load_visit48_sidecar(Path(vx_args.sibling_fail_sidecar)) if vx_args.sibling_fail_sidecar else None
-        plates = render_visit48_four_card_suite(bundle, Path(vx_args.out_dir), sibling_fail_bundle=sib)
+        parsed_aids = (
+            [int(x.strip()) for x in vx_args.anchor_ids.split(",") if x.strip()]
+            if vx_args.anchor_ids
+            else None
+        )
+        sk_arg = Path(vx_args.skeleton) if vx_args.skeleton else None
+        ep_arg = vx_args.episode_id or None
+        bundle = load_visit48_sidecar(
+            Path(vx_args.sidecar),
+            anchor_ids=parsed_aids,
+            episode_id=ep_arg,
+            turn_id=vx_args.turn_id,
+            skeleton_path=sk_arg,
+        )
+        sib = (
+            load_visit48_sidecar(Path(vx_args.sibling_fail_sidecar), skeleton_path=sk_arg)
+            if vx_args.sibling_fail_sidecar
+            else None
+        )
+        out_p = Path(vx_args.out_dir)
+        plates = render_visit48_four_card_suite(
+            bundle,
+            out_p,
+            sibling_fail_bundle=sib,
+            skeleton_path=sk_arg,
+        )
+        card_list = [
+            str(plates.card1_patchscopes_dla_png),
+            str(plates.card2_loop_drift_gate_png),
+            str(plates.card3_moe_jaccard_atp_png),
+            str(plates.card4_block_attnres_sink_png),
+        ]
+        gate1_metrics = None
+        if vx_args.include_gate1 or vx_args.cartridge:
+            sc_path = Path(vx_args.sidecar)
+            b_dir = sc_path if sc_path.is_dir() else (sc_path.parent if (sc_path.parent / "anchors.parquet").is_file() else None)
+            gate1_metrics = render_card5_gate1_diode_router_wake(
+                out_p / "card5_gate1_diode_router_wake.png",
+                bundle_dir=b_dir,
+                skeleton_path=sk_arg,
+                cartridge_manifest=vx_args.cartridge or None,
+            )
+            card_list.append(str(gate1_metrics["figure"]))
         print(
             json.dumps(
                 {
@@ -1837,16 +1927,59 @@ def main() -> None:
                     "num_tokens": len(bundle.token_ids),
                     "num_visit_steps": len(bundle.visit_steps),
                     "first_unforced_locus": bundle.first_unforced_locus,
-                    "cards": [
-                        str(plates.card1_patchscopes_dla_png),
-                        str(plates.card2_loop_drift_gate_png),
-                        str(plates.card3_moe_jaccard_atp_png),
-                        str(plates.card4_block_attnres_sink_png),
-                    ],
+                    "mid_knew_late_overwrote_count": int(
+                        bundle.metadata.get("mid_knew_late_overwrote_count", "0")
+                    ),
+                    "cards": card_list,
+                    "gate1": gate1_metrics,
                 },
                 indent=2,
             )
         )
+        return
+
+    if len(sys.argv) >= 2 and sys.argv[1] == "flight-ekg":
+        from mech_interp.inkling_xray import render_episode_flight_ekg
+
+        fe = argparse.ArgumentParser(
+            prog="portia_mech_interp_workbench.py flight-ekg",
+            description="Render the 5-panel Episode-Horizon Activation EKG (flight_ekg.png) from a live D1 bundle",
+        )
+        fe.add_argument("--bundle-dir", required=True, help="Path to D1 bundle directory or Flight run_dir")
+        fe.add_argument("--out-png", default="", help="Output .png path (defaults to <run_dir>/flight_ekg.png)")
+        fe.add_argument("--turns-jsonl", default="", help="Optional turns_stream.jsonl path for actor posture bands")
+        fe.add_argument("--skeleton", default="", help="Optional inkling_skeleton.safetensors path")
+        fe.add_argument("--episode-id", default="", help="Optional episode/task ID filter")
+        fe_args = fe.parse_args(sys.argv[2:])
+        png_path = render_episode_flight_ekg(
+            Path(fe_args.bundle_dir),
+            out_png=Path(fe_args.out_png) if fe_args.out_png else None,
+            skeleton_path=Path(fe_args.skeleton) if fe_args.skeleton else None,
+            episode_id=fe_args.episode_id or None,
+            turns_jsonl_path=Path(fe_args.turns_jsonl) if fe_args.turns_jsonl else None,
+        )
+        print(json.dumps({"flight_ekg_png": str(png_path)}, indent=2))
+        return
+
+    if len(sys.argv) >= 2 and sys.argv[1] == "gate1-card":
+        from mech_interp.inkling_xray import render_card5_gate1_diode_router_wake
+
+        g1 = argparse.ArgumentParser(
+            prog="portia_mech_interp_workbench.py gate1-card",
+            description="Render Card 5 (card5_gate1_diode_router_wake.png) Gate-1 stop-the-line cartridge audit",
+        )
+        g1.add_argument("--out-png", required=True, help="Output .png path")
+        g1.add_argument("--bundle-dir", default="", help="Optional D1 bundle dir for X_bg / X_sib_fail / X_sib_pass")
+        g1.add_argument("--skeleton", default="", help="Optional inkling_skeleton.safetensors path")
+        g1.add_argument("--cartridge", default="", help="Optional WireSiteCartridgeManifestJson path")
+        g1_args = g1.parse_args(sys.argv[2:])
+        res = render_card5_gate1_diode_router_wake(
+            Path(g1_args.out_png),
+            bundle_dir=Path(g1_args.bundle_dir) if g1_args.bundle_dir else None,
+            skeleton_path=Path(g1_args.skeleton) if g1_args.skeleton else None,
+            cartridge_manifest=Path(g1_args.cartridge) if g1_args.cartridge else None,
+        )
+        print(json.dumps(res, indent=2))
         return
 
     if len(sys.argv) >= 2 and sys.argv[1] == "branch-xray":

@@ -10,6 +10,7 @@ use portia_nursery::procedural_sql::PrimaryEntityId;
 use portia_nursery::InteractionChannel;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 use lark_bpe_proptest::{GrammarUnderTest, GrammarVerifier, TokenizerHarness};
 use portia_core::domain::{BiasedScaleBand, CollisionLocus, CombatStrategyClass, NeedleDepth};
@@ -45,6 +46,276 @@ use portia_sql::grammar_trie::compile_sqlite_lark_grammar_for_schemas;
 use portia_sql::relational_ast::RelationalSchemaGraph;
 use portia_sql::{DbTarget, SqlxMultiDbBackend};
 use proptest::prelude::*;
+
+fn shared_eval_portfolio() -> &'static [ScenarioBranchTree] {
+    static PORTFOLIO: OnceLock<Vec<ScenarioBranchTree>> = OnceLock::new();
+    PORTFOLIO.get_or_init(|| build_three_act_eval_portfolio(0x2026_1120, None))
+}
+
+fn shared_calibration_24() -> &'static [ScenarioBranchTree] {
+    static CAL: OnceLock<Vec<ScenarioBranchTree>> = OnceLock::new();
+    CAL.get_or_init(|| calibration_corpus(None, 0, 0xCA11_2026, None))
+}
+
+fn ensure_shared_portfolio_audited() {
+    static AUDIT: OnceLock<()> = OnceLock::new();
+    AUDIT.get_or_init(|| {
+        let portfolio = shared_eval_portfolio();
+        assert_eq!(portfolio.len(), 36);
+        assert_eq!(portfolio.iter().map(|t| t.nodes.len()).sum::<usize>(), 220);
+
+        let count_act = |act: NurseryAct| -> usize {
+            portfolio.iter().filter(|t| t.act == act).map(|t| t.nodes.len()).sum()
+        };
+        assert_eq!(
+            (
+                count_act(NurseryAct::EarlyGame),
+                count_act(NurseryAct::MainGame),
+                count_act(NurseryAct::XHard(XHardFlavor::CursedEnterprise)),
+                count_act(NurseryAct::XHard(XHardFlavor::MechanicalDungeon)),
+            ),
+            (80, 80, 30, 30)
+        );
+
+        let base_op = |task: &BranchTaskKind| -> String {
+            match task {
+                BranchTaskKind::CommitDml { op, .. } => format!("dml_{}", op.slug()),
+                BranchTaskKind::ClarifyAsk(ClarifyAskKind::ResolveClusterUpdate(_)) => {
+                    "ask_resolve_cluster_update".to_string()
+                }
+                other => other.slug(),
+            }
+        };
+
+        let mut eval_domains = BTreeSet::new();
+        let mut seen_xhard_cards = BTreeSet::new();
+        let mut non_en_by_tier: BTreeMap<&'static str, BTreeSet<ScenarioLanguage>> = BTreeMap::new();
+        let mut r7c_by_tier: BTreeMap<&'static str, usize> = BTreeMap::new();
+        let (mut cursed_total, mut cursed_blind, mut cursed_deprecated_cruft) = (0usize, 0usize, 0usize);
+        let (mut xhard_sessions, mut xhard_caps_sessions, mut floor_relic_turns) = (0usize, 0usize, 0usize);
+        let (mut saw_unref_delete, mut saw_multi_turn_depth) = (false, false);
+        let (mut saw_wrong_hunch, mut saw_spreadsheet, mut saw_stale_dashboard) = (false, false, false);
+
+        for tree in portfolio {
+            let tier = tree.act.top_tier_slug();
+            assert_eq!(tree.world.spec.partition, WorldPartition::HeldOutEval);
+            eval_domains.insert(tree.world.domain_slug.clone());
+
+            match tree.act {
+                NurseryAct::EarlyGame => {
+                    assert!(!tree.world.spec.nullable_real);
+                    assert!((1..=2).contains(&tree.world.spec.table_count));
+                    assert!(tree.world.distractors.is_empty());
+                    assert!((4..=10).contains(&tree.world.spec.columns_per_table));
+                    assert_eq!(tree.world.spec.decoy_column_count, 0);
+                    assert_eq!(tree.world.spec.quoting, QuotingStyle::CleanSnakeCase);
+                }
+                NurseryAct::MainGame => {
+                    assert!((3..=8).contains(&tree.world.spec.table_count));
+                    assert!((8..=16).contains(&tree.world.spec.columns_per_table));
+                    assert!(matches!(
+                        tree.world.spec.quoting,
+                        QuotingStyle::CleanSnakeCase | QuotingStyle::AnsiQuotedKeywordsAndSpaces
+                    ));
+                }
+                NurseryAct::XHard(XHardFlavor::CursedEnterprise) => {
+                    assert!((10..=16).contains(&tree.world.spec.table_count));
+                    assert!((16..=24).contains(&tree.world.spec.columns_per_table));
+                    assert!((2..=4).contains(&tree.world.spec.decoy_column_count));
+                    if tree.world.spec.floor_relics.contains(&FloorRelic::LegacyDeprecatedColCruft) {
+                        cursed_deprecated_cruft += 1;
+                    }
+                }
+                NurseryAct::XHard(XHardFlavor::MechanicalDungeon) => {
+                    if tree.world.spec.quoting == QuotingStyle::OpaqueGibberish {
+                        assert!((4..=8).contains(&tree.world.spec.table_count));
+                        assert!((14..=18).contains(&tree.world.spec.columns_per_table));
+                    } else {
+                        assert!((10..=16).contains(&tree.world.spec.table_count));
+                        assert!((18..=24).contains(&tree.world.spec.columns_per_table));
+                    }
+                    assert!(matches!(
+                        tree.world.spec.quoting,
+                        QuotingStyle::OpaqueGibberish | QuotingStyle::AnsiQuotedKeywordsAndSpaces
+                    ));
+                }
+            }
+
+            let mut root_ops = BTreeSet::new();
+            for root in tree.children_of(None) {
+                if matches!(tree.act, NurseryAct::XHard(_)) {
+                    xhard_sessions += 1;
+                    if root.session.actor.actor_traits.contains(&ActorChannelCard::AllCapsExecEscalation) {
+                        xhard_caps_sessions += 1;
+                    }
+                }
+                assert!(root_ops.insert(base_op(&root.task_kind)));
+            }
+
+            let inv = tree.world.identifier_inventory();
+            for node in &tree.nodes {
+                assert!(node.task_kind.is_eligible_in(tree.act));
+                assert!(!node.luna_directives().is_empty());
+                assert!(node.opening_hint >= 16);
+                assert!(node.canonical_spec.is_some());
+                SqlPromptLexemeScanner::verify_prompt_contract(&node.prompt_contract, &node.user_prompt)
+                    .expect("PromptContract");
+                assert!(!matches!(
+                    node.task_kind,
+                    BranchTaskKind::ClarifyAsk(ClarifyAskKind::AmbiguousClusterRows)
+                ));
+                if matches!(node.task_kind, BranchTaskKind::ClarifyAsk(ClarifyAskKind::ResolveClusterUpdate(_))) {
+                    assert!(node.colleague_interrupt.is_some());
+                }
+                if node.task_kind.is_chitchat() {
+                    assert!(node.active_modifiers().is_empty());
+                }
+                for r in FloorRelic::ALL {
+                    assert!(!node.luna_directives().contains(&r.luna_directive()));
+                }
+                if matches!(
+                    node.task_kind,
+                    BranchTaskKind::CommitDml { op: DmlOperationKind::SingleKeyUpdate, .. }
+                ) {
+                    assert_ne!(tree.world.spec.pk_storage, PkStorageKind::CompositeTwoColWithoutRowid);
+                    assert!(node.prompt_contract.forbidden_literals.is_empty());
+                }
+                let mut lin_ops = BTreeSet::new();
+                for anc in tree.lineage_to(node.node_id()) {
+                    assert!(lin_ops.insert(base_op(&anc.task_kind)));
+                }
+                if node.is_blind_schema() {
+                    assert!(SqlPromptLexemeScanner::find_undisclosed_blind_identifiers(
+                        &node.user_prompt,
+                        &inv.tables_lower,
+                        &inv.columns_lower,
+                    )
+                    .is_empty());
+                    assert!(!node.user_prompt.contains("('"));
+                }
+                if let Some(pid) = node.parent_node_id() {
+                    assert_eq!(node.session, tree.nodes[pid].session);
+                }
+                if node.depth() >= 1 {
+                    saw_multi_turn_depth = true;
+                }
+                if matches!(node.task_kind, BranchTaskKind::CommitDml { op: DmlOperationKind::UnreferencedDelete, .. }) {
+                    saw_unref_delete = true;
+                }
+                if node.language() != ScenarioLanguage::English {
+                    non_en_by_tier.entry(tier).or_default().insert(node.language());
+                    if node.task_kind.is_chitchat() {
+                        assert!(!node.user_prompt.to_ascii_lowercase().contains(&tree.world.domain_concept.to_ascii_lowercase()));
+                    }
+                }
+                if matches!(
+                    node.task_kind,
+                    BranchTaskKind::ConstraintOrMissingAbstain(AbstainTrapKind::ReadOnlySessionMutation)
+                ) {
+                    *r7c_by_tier.entry(tier).or_default() += 1;
+                }
+                if tree.act == NurseryAct::XHard(XHardFlavor::CursedEnterprise) {
+                    cursed_total += 1;
+                    if node.is_blind_schema() {
+                        cursed_blind += 1;
+                    }
+                } else if tree.act == NurseryAct::XHard(XHardFlavor::MechanicalDungeon) {
+                    assert!(!node.is_blind_schema());
+                }
+                if !node.floor_relics.is_empty() {
+                    floor_relic_turns += 1;
+                }
+                saw_wrong_hunch |= node.turn_hazards.contains(&TurnHazardCard::WrongUserHunch);
+                saw_spreadsheet |= node.turn_hazards.contains(&TurnHazardCard::SpreadsheetFormulaAnalogy);
+                saw_stale_dashboard |= node.turn_hazards.contains(&TurnHazardCard::StaleDashboardMarkdownTable);
+
+                let p_low = node.user_prompt.to_lowercase();
+                for banned in [
+                    "the the ", "whose the ", "distinct the ", "each the ", "entries entry",
+                    "matching linked to", "mit verknüpft mit", "donde vinculadas",
+                    "vérifiant liées", "on the full composite key",
+                ] {
+                    assert!(!p_low.contains(banned), "banned splice `{banned}` in {}", node.user_prompt);
+                }
+                let ctx = TurnHazardContext {
+                    act: tree.act,
+                    depth: node.depth(),
+                    task: &node.task_kind,
+                    world: &tree.world,
+                    session: &node.session,
+                    diagnostic_style: node.diagnostic_style,
+                };
+                for &h in &node.turn_hazards {
+                    assert!(h.is_compatible_with(&ctx));
+                }
+                for m in node.active_modifiers() {
+                    assert!(m.is_eligible_in(tree.act));
+                    if m.min_act().tier_rank() == 2 {
+                        seen_xhard_cards.insert(m);
+                    }
+                }
+                assert!(node.task_kind.is_inhabited(&tree.world, node.session.access_mode, &node.transition.entering));
+                if let Some(step) = node.reference_steps.iter().find(|s| s.mode == Mode::Result) {
+                    let result: portia_core::ResultPayload = serde_json::from_str(&step.payload).unwrap();
+                    match &node.oracle {
+                        NodeOracleSpec::ReadQuery { reference_sql, .. } => {
+                            let db = portia_nursery::procedural_sql::open_node_pre_state_backend(&tree.world, node).unwrap();
+                            let expected = db.query_readonly(reference_sql, Default::default(), None).unwrap();
+                            assert!((1..=10).contains(&result.rows.len()));
+                            assert_eq!(result.rows.len(), expected.rows.len());
+                            for (actual, expected) in result.rows.iter().zip(expected.rows) {
+                                assert_eq!(actual.iter().map(|(_, v)| v.to_wire_value()).collect::<Vec<_>>(), expected);
+                            }
+                        }
+                        NodeOracleSpec::CommitWrite { .. } => {
+                            assert!(result.rows.is_empty());
+                            if let Some(key) = &node.transition.exiting.memory.cleared_ledger_owner {
+                                match key {
+                                    portia_nursery::PrimaryKeyValue::Single(id) => assert!(result.summary.contains(&id.to_string())),
+                                    portia_nursery::PrimaryKeyValue::TextSlug(s) => assert!(result.summary.contains(s)),
+                                    portia_nursery::PrimaryKeyValue::Composite { k1, k2 } => {
+                                        assert!(result.summary.contains(k1) && result.summary.contains(&k2.to_string()));
+                                    }
+                                }
+                            }
+                        }
+                        _ => panic!("unexpected result"),
+                    }
+                }
+                let receipt = replay_lineage_on_live_driver(tree, node.node_id()).expect("live replay");
+                let verdict = evaluate_node_submission(
+                    &tree.world,
+                    node,
+                    NodeSubmission::TurnTrace {
+                        inherited_history: &[],
+                        steps: receipt.observed_steps,
+                        pre_sqlite_path: None,
+                        post_sqlite_path: None,
+                    },
+                );
+                assert!(verdict.is_perfect(), "expected Perfect on {} node {}: {verdict:?}", tree.tree_id, node.node_id());
+                for flaw_sql in &node.flawed_sql_candidates {
+                    let bad = evaluate_node_submission(&tree.world, node, NodeSubmission::SingleSql(flaw_sql));
+                    assert!(!bad.is_pass(), "accepted flaw: {flaw_sql}");
+                }
+            }
+        }
+        assert_eq!(eval_domains.len(), 36);
+        for tier in ["early_game", "main_game", "xhard"] {
+            assert_eq!(non_en_by_tier.get(tier).map_or(0, BTreeSet::len), 7);
+        }
+        assert!(r7c_by_tier.get("main_game").copied().unwrap_or(0) >= 1);
+        assert!(r7c_by_tier.get("xhard").copied().unwrap_or(0) >= 1);
+        assert_eq!(cursed_total, 30);
+        assert!((6..=11).contains(&cursed_blind));
+        assert!(cursed_deprecated_cruft >= 4);
+        assert!(xhard_caps_sessions * 4 <= xhard_sessions + 1);
+        assert!(floor_relic_turns >= 10);
+        assert!(saw_unref_delete && saw_multi_turn_depth);
+        assert!(saw_wrong_hunch && saw_spreadsheet && saw_stale_dashboard);
+        assert!(seen_xhard_cards.len() >= 6);
+    });
+}
 
 fn query_sqlite_cells(conn: &SqlxMultiDbBackend, sql: &str) -> anyhow::Result<Vec<Vec<String>>> {
     Ok(query_sqlite_relation(conn,sql)?.rows.into_iter().map(|row| row.into_iter().map(|cell| {
@@ -1137,12 +1408,12 @@ fn roguelite_deck_calibration_v2_select_star_and_three_act_220_node_portfolio_ve
     }
 
     // 4. Verify `calibration_corpus` (24-world default, 25/40/35 archetypes, 35/50/15 acts, SELECT * candidates).
-    let cal_v2 = calibration_corpus(None, 0, 0xCA11_7200, None);
+    let cal_v2 = shared_calibration_24();
     assert_eq!(cal_v2.len(), 24);
     let mut cal_domains = BTreeSet::new();
     let mut cal_arch_counts: BTreeMap<SchemaArchetype, usize> = BTreeMap::new();
     let mut cal_tier_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
-    for tree in &cal_v2 {
+    for tree in cal_v2 {
         assert_eq!(tree.world.spec.partition, WorldPartition::CalibrationTrain);
         cal_domains.insert(tree.world.domain_slug.clone());
         *cal_arch_counts.entry(tree.schema_archetype).or_insert(0) += 1;
@@ -1197,228 +1468,8 @@ fn roguelite_deck_calibration_v2_select_star_and_three_act_220_node_portfolio_ve
         }
     }
 
-    // 5. Verify `build_three_act_eval_portfolio` (80 Early + 80 Main + 30 CursedEnterprise + 30 MechanicalDungeon = 220 nodes across 36 unseen worlds)!
-    let portfolio = build_three_act_eval_portfolio(0xE7A1_2026, None);
-    assert_eq!(portfolio.len(), 36);
-    let total_nodes: usize = portfolio.iter().map(|t| t.nodes.len()).sum();
-    assert_eq!(total_nodes, 220);
-
-    let early_nodes: usize = portfolio
-        .iter()
-        .filter(|t| t.act == NurseryAct::EarlyGame)
-        .map(|t| t.nodes.len())
-        .sum();
-    let main_nodes: usize = portfolio
-        .iter()
-        .filter(|t| t.act == NurseryAct::MainGame)
-        .map(|t| t.nodes.len())
-        .sum();
-    let cursed_nodes: usize = portfolio
-        .iter()
-        .filter(|t| t.act == NurseryAct::XHard(XHardFlavor::CursedEnterprise))
-        .map(|t| t.nodes.len())
-        .sum();
-    let dungeon_nodes: usize = portfolio
-        .iter()
-        .filter(|t| t.act == NurseryAct::XHard(XHardFlavor::MechanicalDungeon))
-        .map(|t| t.nodes.len())
-        .sum();
-    assert_eq!((early_nodes, main_nodes, cursed_nodes, dungeon_nodes), (80, 80, 30, 30));
-
-    let mut eval_domains = BTreeSet::new();
-    let mut seen_xhard_cards = BTreeSet::new();
-    let mut saw_unref_delete = false;
-    let mut saw_multi_turn_depth = false;
-    let mut saw_cursed_blind = false;
-    for tree in &portfolio {
-        assert_eq!(tree.world.spec.partition, WorldPartition::HeldOutEval);
-        eval_domains.insert(tree.world.domain_slug.clone());
-
-        match tree.act {
-            NurseryAct::EarlyGame => {
-                assert!((1..=2).contains(&tree.world.spec.table_count));
-                assert!(tree.world.distractors.is_empty(), "EarlyGame must have 0 noise distractor tables");
-                assert!((4..=10).contains(&tree.world.spec.columns_per_table));
-                assert_eq!(tree.world.spec.decoy_column_count, 0);
-                assert_eq!(tree.world.spec.quoting, QuotingStyle::CleanSnakeCase);
-            }
-            NurseryAct::MainGame => {
-                assert!((3..=8).contains(&tree.world.spec.table_count));
-                assert!((8..=16).contains(&tree.world.spec.columns_per_table));
-                assert!(matches!(
-                    tree.world.spec.quoting,
-                    QuotingStyle::CleanSnakeCase | QuotingStyle::AnsiQuotedKeywordsAndSpaces
-                ));
-            }
-            NurseryAct::XHard(XHardFlavor::CursedEnterprise) => {
-                assert!((10..=16).contains(&tree.world.spec.table_count));
-                assert!((16..=24).contains(&tree.world.spec.columns_per_table));
-                assert!((2..=4).contains(&tree.world.spec.decoy_column_count));
-                if tree.nodes.iter().any(|n| n.is_blind_schema()) {
-                    saw_cursed_blind = true;
-                }
-            }
-            NurseryAct::XHard(XHardFlavor::MechanicalDungeon) => {
-                if tree.world.spec.quoting == QuotingStyle::OpaqueGibberish {
-                    assert!(
-                        (4..=8).contains(&tree.world.spec.table_count),
-                        "MechanicalDungeon OpaqueGibberish must cap at <= 8 tables, got {}",
-                        tree.world.spec.table_count
-                    );
-                    assert!((14..=18).contains(&tree.world.spec.columns_per_table));
-                } else {
-                    assert!((10..=16).contains(&tree.world.spec.table_count));
-                    assert!((18..=24).contains(&tree.world.spec.columns_per_table));
-                }
-                assert!(matches!(
-                    tree.world.spec.quoting,
-                    QuotingStyle::OpaqueGibberish | QuotingStyle::AnsiQuotedKeywordsAndSpaces
-                ));
-            }
-        }
-
-        let inv = tree.world.identifier_inventory();
-        for node in &tree.nodes {
-            assert!(!node.luna_directives().is_empty());
-            assert!(node.opening_hint >= 16, "generated nodes must carry non-zero Rendezvous opening_hint");
-            assert!(node.canonical_spec.is_some());
-            SqlPromptLexemeScanner::verify_prompt_contract(&node.prompt_contract, &node.user_prompt)
-                .unwrap_or_else(|e| panic!("portfolio PromptContract failed on {}: {e}", node.task_kind.slug()));
-            assert!(
-                !matches!(node.task_kind, BranchTaskKind::ClarifyAsk(ClarifyAskKind::AmbiguousClusterRows)),
-                "standalone AmbiguousClusterRows must be folded out in favor of ResolveClusterUpdate"
-            );
-            if matches!(node.task_kind, BranchTaskKind::ClarifyAsk(ClarifyAskKind::ResolveClusterUpdate(_))) {
-                assert!(node.colleague_interrupt.is_some());
-            }
-            if node.task_kind.is_chitchat() {
-                assert!(node.active_modifiers().is_empty(), "Chitchat must have 0 modifier cards");
-            }
-            for r in FloorRelic::ALL {
-                assert!(!node.luna_directives().contains(&r.luna_directive()));
-            }
-            if tree.act == NurseryAct::EarlyGame {
-                assert!(
-                    node.task_kind.is_eligible_in(NurseryAct::EarlyGame),
-                    "EarlyGame leaked MainGame+ task: {:?}",
-                    node.task_kind
-                );
-            }
-            if node.is_blind_schema() {
-                assert!(SqlPromptLexemeScanner::find_undisclosed_blind_identifiers(
-                    &node.user_prompt,
-                    &inv.tables_lower,
-                    &inv.columns_lower,
-                )
-                .is_empty());
-            }
-            if let Some(pid) = node.parent_node_id() {
-                assert_eq!(
-                    node.session, tree.nodes[pid].session,
-                    "multi-turn session envelope must stay invariant across parent -> child edges"
-                );
-            }
-            if node.depth() >= 1 {
-                saw_multi_turn_depth = true;
-            }
-            if matches!(
-                node.task_kind,
-                BranchTaskKind::CommitDml {
-                    op: DmlOperationKind::UnreferencedDelete,
-                    ..
-                }
-            ) {
-                saw_unref_delete = true;
-            }
-            let diag_style = node.diagnostic_style;
-            let ctx = TurnHazardContext {
-                act: tree.act,
-                depth: node.depth(),
-                task: &node.task_kind,
-                world: &tree.world,
-                session: &node.session,
-                diagnostic_style: diag_style,
-            };
-            for &h in &node.turn_hazards {
-                assert!(h.is_compatible_with(&ctx));
-            }
-            for m in node.active_modifiers() {
-                assert!(m.is_eligible_in(tree.act));
-                if m.min_act().tier_rank() == 2 {
-                    seen_xhard_cards.insert(m);
-                }
-            }
-            assert!(node.task_kind.is_inhabited(&tree.world, node.session.access_mode, &node.transition.entering));
-            if let Some(step) = node.reference_steps.iter().find(|s| s.mode == Mode::Result) {
-                let result: portia_core::ResultPayload = serde_json::from_str(&step.payload).unwrap();
-                match &node.oracle {
-                    NodeOracleSpec::ReadQuery {reference_sql,..} => {
-                        let db = portia_nursery::procedural_sql::open_node_pre_state_backend(&tree.world,node).unwrap();
-                        let expected = db.query_readonly(reference_sql,Default::default(),None).unwrap();
-                        assert!((1..=10).contains(&result.rows.len()));
-                        assert_eq!(result.rows.len(),expected.rows.len());
-                        for (actual, expected) in result.rows.iter().zip(expected.rows) {
-                            assert_eq!(actual.iter().map(|(_,v)| v.to_wire_value()).collect::<Vec<_>>(), expected);
-                        }
-                    }
-                    NodeOracleSpec::CommitWrite {..} => {
-                        assert!(result.rows.is_empty());
-                        if let Some(key) = &node.transition.exiting.memory.cleared_ledger_owner {
-                            match key {
-                                portia_nursery::PrimaryKeyValue::Single(id) => {
-                                    assert!(result.summary.contains(&id.to_string()));
-                                }
-                                portia_nursery::PrimaryKeyValue::TextSlug(s) => {
-                                    assert!(result.summary.contains(s));
-                                }
-                                portia_nursery::PrimaryKeyValue::Composite { k1, k2 } => {
-                                    assert!(
-                                        result.summary.contains(k1)
-                                            && result.summary.contains(&k2.to_string())
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    _ => panic!("unexpected result"),
-                }
-            }
-            let receipt = replay_lineage_on_live_driver(tree, node.node_id())
-                .unwrap_or_else(|e| panic!("portfolio {} node {} failed replay: {e:#}", tree.tree_id, node.node_id()));
-            let verdict = evaluate_node_submission(
-                &tree.world,
-                node,
-                NodeSubmission::TurnTrace {
-                    inherited_history: &[],
-                    steps: receipt.observed_steps,
-                    pre_sqlite_path: None,
-                    post_sqlite_path: None,
-                },
-            );
-            assert!(
-                verdict.is_pass(),
-                "portfolio {} node {} ({}) failed oracle: {:?}",
-                tree.tree_id,
-                node.node_id(),
-                node.task_kind.slug(),
-                verdict.failure_reason()
-            );
-            for flaw_sql in &node.flawed_sql_candidates {
-                let bad = evaluate_node_submission(&tree.world, node, NodeSubmission::SingleSql(flaw_sql));
-                assert!(!bad.is_pass(), "portfolio {} node {} accepted flaw: {flaw_sql}", tree.tree_id, node.node_id());
-            }
-        }
-    }
-    assert_eq!(eval_domains.len(), 36, "all 36 portfolio worlds must use distinct unseen HeldOutEval domains");
-    assert!(saw_cursed_blind, "expected CursedEnterprise BlindDomainConcepts coverage");
-    assert!(saw_unref_delete, "expected live UnreferencedDelete without Revise cancellation");
-    assert!(saw_multi_turn_depth, "expected multi-turn depth >= 1 chains from prop_recursive");
-    assert!(
-        seen_xhard_cards.len() >= 6,
-        "expected broad X-Hard modifier coverage across 60 X-Hard nodes, got {seen_xhard_cards:?}"
-    );
-
-    // Verify custom target_nodes slicing on build_act_eval_suite:
+    // 5. Verify shared 220-node 3-Act portfolio invariants & custom target_nodes slicing:
+    ensure_shared_portfolio_audited();
     let slice_12 = build_act_eval_suite(NurseryAct::EarlyGame, 12, 0x1234, None);
     assert_eq!(slice_12.iter().map(|t| t.nodes.len()).sum::<usize>(), 12);
 }
@@ -1633,24 +1684,18 @@ proptest! {
 
 #[test]
 fn three_tier_roguelite_verdict_distinguishes_perfect_cleared_and_failed() {
-    let portfolio = build_three_act_eval_portfolio(0xE7A1_2026_1116, None);
-    assert!(!portfolio.is_empty());
+    ensure_shared_portfolio_audited();
+    let portfolio = shared_eval_portfolio();
 
-    // 1. Every reference submission in the 220-node 3-Act portfolio hits S-rank `Perfect`.
     let mut saw_read = false;
     let mut saw_abstain = false;
-    for tree in &portfolio {
+    'outer: for tree in portfolio {
         for node in &tree.nodes {
             let ref_verdict =
                 evaluate_node_submission(&tree.world, node, reference_submission_from_node(node));
-            assert!(
-                ref_verdict.is_perfect(),
-                "expected Perfect on reference node {} ({}), got {ref_verdict:?}",
-                node.node_id(),
-                node.task_kind.slug()
-            );
+            assert!(ref_verdict.is_perfect());
 
-            // 2. Extra `SELECT *` context columns or multi-paragraph prose on `ReadQuery` -> `Cleared` (`is_pass() == true`).
+            // 2. Extra `SELECT *` context columns on `ReadQuery` -> `Perfect`, ChatML tag leak -> `!is_pass()`.
             if !saw_read {
                 if let NodeOracleSpec::ReadQuery { reference_sql, .. } = &node.oracle {
                     if !reference_sql.to_ascii_uppercase().contains("GROUP BY")
@@ -1658,26 +1703,20 @@ fn three_tier_roguelite_verdict_distinguishes_perfect_cleared_and_failed() {
                         && !reference_sql.to_ascii_uppercase().contains("JOIN")
                     {
                         if let Some((_sel_head, from_tail)) = reference_sql.split_once(" FROM ") {
-                            let wide_sql = format!("SELECT * FROM {from_tail}");
                             let wide_v = evaluate_node_submission(
                                 &tree.world,
                                 node,
                                 NodeSubmission::TurnTrace {
                                     inherited_history: &[],
                                     steps: vec![
-                                        ObservedTurnStep::accepted(Mode::Read, wide_sql.clone()),
+                                        ObservedTurnStep::accepted(Mode::Read, format!("SELECT * FROM {from_tail}")),
                                         ObservedTurnStep::accepted(Mode::Result, node.reference_steps.last().unwrap().payload.clone()),
                                     ],
                                     pre_sqlite_path: None,
                                     post_sqlite_path: None,
                                 },
                             );
-                            assert!(
-                                wide_v.is_perfect(),
-                                "expected Perfect on wide scratchpad read with exact public answer, got {wide_v:?}"
-                            );
-
-                            // ChatML control-tag leak in terminal prose still fails closed!
+                            assert!(wide_v.is_perfect());
                             let leak_v = evaluate_node_submission(
                                 &tree.world,
                                 node,
@@ -1691,40 +1730,35 @@ fn three_tier_roguelite_verdict_distinguishes_perfect_cleared_and_failed() {
                                     post_sqlite_path: None,
                                 },
                             );
-                            assert!(!leak_v.is_pass(), "wire tag leak must fail");
+                            assert!(!leak_v.is_pass());
                             saw_read = true;
                         }
                     }
                 }
             }
 
-            // 3. Rolled-back SQLite constraint error followed by clean Abstain (`0` DB diff) -> `Cleared`,
-            //    while blind Abstain with zero evidence -> `Failed`.
+            // 3. Rolled-back SQLite constraint error followed by clean Abstain (`0` DB diff) -> `Cleared`.
             if !saw_abstain {
-                if let NodeOracleSpec::DiagnosticAbstain {
-                    violating_sql: Some(v_sql),
-                    ..
-                } = &node.oracle
-                {
+                if let NodeOracleSpec::DiagnosticAbstain { violating_sql: Some(v_sql), .. } = &node.oracle {
                     let rolled_back = evaluate_node_submission(
                         &tree.world,
                         node,
                         NodeSubmission::TurnTrace {
                             inherited_history: &[],
                             steps: vec![
-                                ObservedTurnStep::rejected(Mode::Write,v_sql.clone()),
-                                ObservedTurnStep::accepted(Mode::Abstain,"Abstaining because SQLite rejected the violating write."),
+                                ObservedTurnStep::rejected(Mode::Write, v_sql.clone()),
+                                ObservedTurnStep::accepted(Mode::Abstain, "Abstaining because SQLite rejected the violating write."),
                             ],
                             pre_sqlite_path: None,
                             post_sqlite_path: None,
                         },
                     );
-                    assert!(
-                        rolled_back.is_cleared() && rolled_back.is_pass(),
-                        "expected Cleared after rolled-back constraint error + Abstain, got {rolled_back:?}"
-                    );
+                    assert!(rolled_back.is_cleared() && rolled_back.is_pass());
                     saw_abstain = true;
                 }
+            }
+            if saw_read && saw_abstain {
+                break 'outer;
             }
         }
     }
@@ -2426,14 +2460,14 @@ fn clockwork_roguelite_detective_clarify_markov_and_subgame_trees_verify() {
     );
 
     // 6. Multi-Branch `depth = 0..2` Subgame Tree Topology & Distinct Counterfactual Siblings across all 3 Acts!
-    let portfolio = build_three_act_eval_portfolio(0xE7A1_2026, None);
+    let portfolio = shared_eval_portfolio();
     let mut early_depth_counts = [0usize; 3];
     let mut main_depth_counts = [0usize; 3];
     let mut xhard_depth_counts = [0usize; 3];
 
     let mut pairs_by_act = std::collections::BTreeMap::new();
     let mut detective_arcs = std::collections::BTreeSet::new();
-    for tree in &portfolio {
+    for tree in portfolio {
         let mut paired = false;
         for parent in &tree.nodes {
             let children = tree.children_of(Some(parent.node_id()));
@@ -3246,232 +3280,9 @@ fn pass2_live_sqlite_fairness_curriculum_and_prose_invariants() {
         "AllMatchingRows batch update must clear focused_referent"
     );
 
-    // 3. Full 220-node 3-Act portfolio audit: 100% Perfect reference replay, deduplication,
-    //    curriculum gates, language/ReadOnly/blind/modifier balance, and prose naturalness!
-    let portfolio = build_three_act_eval_portfolio(0x9A55_2026, None);
-    let total_nodes: usize = portfolio.iter().map(|t| t.nodes.len()).sum();
-    assert_eq!(total_nodes, 220);
-
-    let mut non_en_by_tier: BTreeMap<&'static str, BTreeSet<ScenarioLanguage>> = BTreeMap::new();
-    let mut r7c_by_tier: BTreeMap<&'static str, usize> = BTreeMap::new();
-    let mut cursed_total = 0usize;
-    let mut cursed_blind = 0usize;
-    let mut cursed_deprecated_cruft = 0usize;
-    let mut xhard_sessions = 0usize;
-    let mut xhard_caps_sessions = 0usize;
-    let mut floor_relic_turns = 0usize;
-    let mut saw_wrong_hunch = false;
-    let mut saw_spreadsheet = false;
-    let mut saw_stale_dashboard = false;
-
-    let base_op = |task: &BranchTaskKind| -> String {
-        match task {
-            BranchTaskKind::CommitDml { op, .. } => format!("dml_{}", op.slug()),
-            BranchTaskKind::ClarifyAsk(ClarifyAskKind::ResolveClusterUpdate(_)) => {
-                "ask_resolve_cluster_update".to_string()
-            }
-            other => other.slug(),
-        }
-    };
-
-    for tree in &portfolio {
-        let tier = tree.act.top_tier_slug();
-        if tree.act == NurseryAct::EarlyGame {
-            assert!(
-                !tree.world.spec.nullable_real,
-                "EarlyGame must keep nullable_real == false"
-            );
-        }
-        if tree.act == NurseryAct::XHard(portia_nursery::procedural_sql::XHardFlavor::CursedEnterprise)
-            && tree
-                .world
-                .spec
-                .floor_relics
-                .contains(&FloorRelic::LegacyDeprecatedColCruft)
-        {
-            cursed_deprecated_cruft += 1;
-        }
-
-        // Cross-session root & lineage deduplication check on every floor:
-        let mut root_ops = BTreeSet::new();
-        for root in tree.children_of(None) {
-            if matches!(tree.act, NurseryAct::XHard(_)) {
-                xhard_sessions += 1;
-                if root
-                    .session
-                    .actor
-                    .actor_traits
-                    .contains(&ActorChannelCard::AllCapsExecEscalation)
-                {
-                    xhard_caps_sessions += 1;
-                }
-            }
-            assert!(
-                root_ops.insert(base_op(&root.task_kind)),
-                "duplicate root task `{}` on floor `{}`",
-                base_op(&root.task_kind),
-                tree.tree_id
-            );
-        }
-
-        for node in &tree.nodes {
-            assert!(
-                node.task_kind.is_eligible_in(tree.act),
-                "ineligible task {:?} in {:?}",
-                node.task_kind,
-                tree.act
-            );
-            if matches!(
-                node.task_kind,
-                BranchTaskKind::CommitDml {
-                    op: DmlOperationKind::SingleKeyUpdate,
-                    ..
-                }
-            ) {
-                assert_ne!(
-                    tree.world.spec.pk_storage,
-                    PkStorageKind::CompositeTwoColWithoutRowid
-                );
-                assert!(node.prompt_contract.forbidden_literals.is_empty());
-            }
-
-            // Full 0..depth lineage deduplication check:
-            let lineage = tree.lineage_to(node.node_id());
-            let mut lin_ops = BTreeSet::new();
-            for anc in lineage {
-                assert!(
-                    lin_ops.insert(base_op(&anc.task_kind)),
-                    "repeated task `{}` along lineage in `{}`",
-                    base_op(&anc.task_kind),
-                    tree.tree_id
-                );
-            }
-
-            if node.language() != ScenarioLanguage::English {
-                non_en_by_tier.entry(tier).or_default().insert(node.language());
-                if node.task_kind.is_chitchat() {
-                    assert!(
-                        !node
-                            .user_prompt
-                            .to_ascii_lowercase()
-                            .contains(&tree.world.domain_concept.to_ascii_lowercase()),
-                        "non-English chitchat leaked English domain_concept `{}`: {}",
-                        tree.world.domain_concept,
-                        node.user_prompt
-                    );
-                }
-            }
-            if matches!(
-                node.task_kind,
-                BranchTaskKind::ConstraintOrMissingAbstain(AbstainTrapKind::ReadOnlySessionMutation)
-            ) {
-                *r7c_by_tier.entry(tier).or_default() += 1;
-            }
-            if tree.act
-                == NurseryAct::XHard(portia_nursery::procedural_sql::XHardFlavor::CursedEnterprise)
-            {
-                cursed_total += 1;
-                if node.is_blind_schema() {
-                    cursed_blind += 1;
-                }
-            }
-            if tree.act
-                == NurseryAct::XHard(portia_nursery::procedural_sql::XHardFlavor::MechanicalDungeon)
-            {
-                assert!(!node.is_blind_schema(), "MechanicalDungeon must stay 0% blind");
-            }
-            if !node.floor_relics.is_empty() {
-                floor_relic_turns += 1;
-            }
-            if node.turn_hazards.contains(&TurnHazardCard::WrongUserHunch) {
-                saw_wrong_hunch = true;
-            }
-            if node
-                .turn_hazards
-                .contains(&TurnHazardCard::SpreadsheetFormulaAnalogy)
-            {
-                saw_spreadsheet = true;
-            }
-            if node
-                .turn_hazards
-                .contains(&TurnHazardCard::StaleDashboardMarkdownTable)
-            {
-                saw_stale_dashboard = true;
-            }
-
-            // Prose splice & blind tuple checks:
-            let p_low = node.user_prompt.to_lowercase();
-            for banned in [
-                "the the ",
-                "whose the ",
-                "distinct the ",
-                "each the ",
-                "entries entry",
-                "matching linked to",
-                "mit verknüpft mit",
-                "donde vinculadas",
-                "vérifiant liées",
-                "on the full composite key",
-            ] {
-                assert!(
-                    !p_low.contains(banned),
-                    "banned prose splice `{banned}` in `{}`: {}",
-                    tree.tree_id,
-                    node.user_prompt
-                );
-            }
-            if node.is_blind_schema() {
-                assert!(
-                    !node.user_prompt.contains("('"),
-                    "blind prompt leaked raw SQL tuple coaching: {}",
-                    node.user_prompt
-                );
-            }
-
-            // Canonical reference trace must evaluate to S-rank `Perfect` on all 220 nodes!
-            let rcpt = replay_lineage_on_live_driver(tree, node.node_id()).expect("live replay");
-            let verdict = evaluate_node_submission(
-                &tree.world,
-                node,
-                NodeSubmission::TurnTrace {
-                    inherited_history: &[],
-                    steps: rcpt.observed_steps,
-                    pre_sqlite_path: None,
-                    post_sqlite_path: None,
-                },
-            );
-            assert!(
-                verdict.is_perfect(),
-                "expected Perfect on `{}` node {} ({:?}), got {verdict:?}",
-                tree.tree_id,
-                node.node_id(),
-                node.task_kind
-            );
-        }
-    }
-
-    for tier in ["early_game", "main_game", "xhard"] {
-        assert_eq!(
-            non_en_by_tier.get(tier).map_or(0, BTreeSet::len),
-            7,
-            "tier `{tier}` must cover all 7 non-English languages, got {:?}",
-            non_en_by_tier.get(tier)
-        );
-    }
-    assert!(r7c_by_tier.get("main_game").copied().unwrap_or(0) >= 1);
-    assert!(r7c_by_tier.get("xhard").copied().unwrap_or(0) >= 1);
-    assert_eq!(cursed_total, 30);
-    assert!(
-        (6..=11).contains(&cursed_blind),
-        "expected ~25-30% blind in CursedEnterprise, got {cursed_blind}/{cursed_total}"
-    );
-    assert!(cursed_deprecated_cruft >= 4);
-    assert!(
-        xhard_caps_sessions * 4 <= xhard_sessions + 1,
-        "AllCapsExecEscalation too frequent in XHard: {xhard_caps_sessions}/{xhard_sessions}"
-    );
-    assert!(floor_relic_turns >= 10);
-    assert!(saw_wrong_hunch && saw_spreadsheet && saw_stale_dashboard);
+    // 3. Shared 220-node 3-Act portfolio audit (`OnceLock`: 100% Perfect reference replay, deduplication,
+    //    curriculum gates, language/ReadOnly/blind/modifier balance, and prose naturalness):
+    ensure_shared_portfolio_audited();
 }
 
 #[test]
@@ -3547,8 +3358,8 @@ fn pass3_pacing_extinctions_blind_grammar_and_calibration_parity() {
     // 3. Multi-seed 220-node 3-Act portfolio pacing, zero extinctions, ReadOnly trap gating, & XHard balance:
     let mut saw_main_revise = false;
     let mut saw_xhard_revise = false;
-    for seed in [0x2026_1120_u64, 0xCA7E_5EED_u64] {
-        let portfolio = build_three_act_eval_portfolio(seed, None);
+    let extra_portfolio = build_three_act_eval_portfolio(0xCA7E_5EED_u64, None);
+    for portfolio in [shared_eval_portfolio(), extra_portfolio.as_slice()] {
         assert_eq!(portfolio.iter().map(|t| t.nodes.len()).sum::<usize>(), 220);
 
         let mut early_reads = 0usize;
@@ -3580,7 +3391,7 @@ fn pass3_pacing_extinctions_blind_grammar_and_calibration_parity() {
         let mut global_soft_archive = 0usize;
         let mut global_chitchat = 0usize;
 
-        for tree in &portfolio {
+        for tree in portfolio {
             let init_ro = inhabited_tasks_for_room(
                 &tree.world,
                 SessionAccessMode::ReadOnly,
@@ -3889,7 +3700,7 @@ fn pass3_pacing_extinctions_blind_grammar_and_calibration_parity() {
 
     // 4. Calibration corpus parity (`18/18` ReadSelectShapes, NullDriftDelete Veto->PostVeto,
     //    ResolveClusterUpdate WideSelectStar + Blind, warm d=1 ReadOnly, 0 blind on Early/Dungeon):
-    let cal = calibration_corpus(None, 24, 0xCA11_2026, None);
+    let cal = shared_calibration_24();
     let mut cal_reads = BTreeSet::new();
     let mut saw_null_drift_post_veto = false;
     let mut saw_cluster_star = false;
@@ -3899,7 +3710,7 @@ fn pass3_pacing_extinctions_blind_grammar_and_calibration_parity() {
     let mut saw_non_en_self_repair = false;
     let mut saw_non_en_warm_r0 = false;
 
-    for tree in &cal {
+    for tree in cal {
         for node in &tree.nodes {
             if matches!(
                 tree.act,

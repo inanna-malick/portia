@@ -40,11 +40,17 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .model_hooks import (
+from ..model_hooks import (
     _get_layers,
     _get_unembedding_and_final_norm,
 )
-from .subspace import Subspace, fit_contrastive_subspace, principal_angles_cos
+from .subspace import (
+    Subspace,
+    compute_whitened_recurrence_matrix,
+    fit_contrastive_subspace,
+    principal_angles_cos,
+    principal_angles_deg,
+)
 
 try:
     from transformers.models.qwen3.modeling_qwen3 import apply_rotary_pos_emb as apply_rope_qwen3

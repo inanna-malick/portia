@@ -145,8 +145,8 @@ def emit_exact_turn_wire_spans(
         obs_role = f"{pfx}{canon_mode.lower()}_obs"
         spans.append(
             BranchWireSpan(
-                "PrefillSegment:ToolObs",
-                "PrefillSegment:ToolObs",
+                "Prefill:ToolObs",
+                "Prefill:ToolObs",
                 observation,
                 obs_role,
             )
@@ -185,8 +185,8 @@ def reconstruct_node_lineage_spans(
         for anc in chain[:-1]:
             spans.append(
                 BranchWireSpan(
-                    "PrefillSegment:UserPrompt",
-                    "PrefillSegment:UserPrompt",
+                    "Prefill:User",
+                    "Prefill:User",
                     f"<|im_start|>user\n{anc['user_prompt']}<|im_end|>\n",
                     "ancestor_room",
                 )
@@ -219,8 +219,8 @@ def reconstruct_node_lineage_spans(
                 continue
             spans.append(
                 BranchWireSpan(
-                    "PrefillSegment:UserPrompt",
-                    "PrefillSegment:UserPrompt",
+                    "Prefill:User",
+                    "Prefill:User",
                     f"<|im_start|>user\n{req_txt}<|im_end|>\n",
                     "ancestor_room",
                 )
@@ -243,8 +243,8 @@ def reconstruct_node_lineage_spans(
     # 2. Current node user prompt + turns up to `fork_turn_idx`:
     spans.append(
         BranchWireSpan(
-            "PrefillSegment:UserPrompt",
-            "PrefillSegment:UserPrompt",
+            "Prefill:User",
+            "Prefill:User",
             f"<|im_start|>user\n{target_node['user_prompt']}<|im_end|>\n",
             "user_prompt",
         )
@@ -579,8 +579,16 @@ def _compute_branch_forward_and_span_atp(
             top_atp_tokens.append(
                 (repr(tokenizer.decode([atp_ids[int(ti)]]))[1:-1], atp_roles[int(ti)], float(tok_scores[int(ti)] / tot_s))
             )
-    except Exception:
-        pass
+        span_atp_error: Optional[str] = None
+    except Exception as exc:
+        import warnings
+
+        span_atp_error = f"{type(exc).__name__}: {exc}"
+        warnings.warn(
+            f"branch_tree_xray span AtP* backward failed ({span_atp_error})",
+            RuntimeWarning,
+            stacklevel=2,
+        )
     model.zero_grad(set_to_none=True)
 
     mid_lo = max(4, n_layers // 2 - 2)
@@ -588,7 +596,7 @@ def _compute_branch_forward_and_span_atp(
     mid_peak = float(diff_grid[mid_lo : mid_hi + 1, -1].max())
     final_diff = float(diff_grid[-1, -1])
 
-    return {
+    out_payload: Dict[str, Any] = {
         "tok_labels": tok_labels,
         "diff_grid": diff_grid,
         "top1_grid": top1_grid,
@@ -601,6 +609,9 @@ def _compute_branch_forward_and_span_atp(
         "final_layer_margin": final_diff,
         "mid_knew_late_overwrote": bool(mid_peak > 1.0 and final_diff < 0.0),
     }
+    if span_atp_error is not None:
+        out_payload["span_atp_error"] = span_atp_error
+    return out_payload
 
 
 def render_sibling_branch_xray_card(
@@ -960,7 +971,7 @@ def render_head_and_receptor_microscope_card(
       (under mounted `OrientTrunk` cartridge) pointed directly at `(pos_tok_id, neg_tok_id)` and
       the `#1` highest-`|AtP*|` SwiGLU / Cartridge-Slot receptor!
     """
-    from .head_and_patchscope import HeadAndPatchscopeAnalyzer, render_head_source_token_heatmap
+    from .scopes.head_and_patchscope import HeadAndPatchscopeAnalyzer, render_head_source_token_heatmap
 
     fail_txt = _truncate_wire_text_by_tokens(tokenizer, fail_wire_text, max_tokens=1536)
     with torch.no_grad(), CartridgeBankMounter(model, manifest) as mounter:
@@ -1029,7 +1040,7 @@ def render_sibling_deltanet_erasure_card(
       `Householder Key-Erasure` vs `Fresh Write`) + `Penult/Final Full-GQA` handoff on the actual
       `Sibling PASS` vs `Sibling FAIL` context windows!
     """
-    from .deltanet_state_scope import DeltaNetStateScope, render_deltanet_householder_erasure_vs_gqa_card
+    from .scopes.deltanet_state_scope import DeltaNetStateScope, render_deltanet_householder_erasure_vs_gqa_card
 
     layers = _get_layers(model)
     tgt_l = max(0, len(layers) - 2)

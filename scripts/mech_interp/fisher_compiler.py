@@ -67,10 +67,14 @@ def _find_portia_cli_binary(repo_root: Optional[Path] = None) -> Optional[Path]:
     if repo_root is None and env_bin and Path(env_bin).is_file():
         return Path(env_bin)
     root = repo_root if repo_root is not None else Path(__file__).resolve().parents[2]
+    search_roots = [root / "target"]
+    if repo_root is None and (env_target := os.environ.get("CARGO_TARGET_DIR")):
+        search_roots.append(Path(env_target))
     candidates = [
-        root / rel
-        for rel in ("target/release/portia-cli", "target/debug/portia-cli")
-        if (root / rel).is_file()
+        t_root / rel
+        for t_root in search_roots
+        for rel in ("release/portia-cli", "debug/portia-cli")
+        if (t_root / rel).is_file()
     ]
     if not candidates:
         return None
@@ -1101,7 +1105,7 @@ def compile_submerged_gqa_habit_eyelid_from_captures(
     empirical_head_habit_dla: Dict[Tuple[int, int], float] = {}
     if tokenizer is not None:
         try:
-            from .head_and_patchscope import HeadAndPatchscopeAnalyzer
+            from .scopes.head_and_patchscope import HeadAndPatchscopeAnalyzer
 
             probe_wire = (
                 "<|im_start|>user\nShow item 1.<|im_end|>\n"

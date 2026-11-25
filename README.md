@@ -36,6 +36,19 @@ For a read-only interactive session, run `./target/release/portia-cli tui --db e
 
 ![Terminal interface with database results and a write review](docs/assets/portia_tui_screenshot.png)
 
+## Interactive flight microscope for coding episodes
+
+For `Inkling-2-Mini` software-engineering tasks (`portia-exo`), `portia-lab flight` runs single episodes under an interactive debugger rather than an opaque batch queue. Every turn streams unified `Parquet + .safetensors` trace records and pauses the container, `jj` repository, and GPU KV cache warm whenever a rut or goal-attention drop triggers:
+
+```sh
+./target/release/portia-lab flight start --run-dir /tmp/f1 --manifest-json manifest.json --task-id <ID> --break-on rut,clause-drop,truncated
+./target/release/portia-lab flight ekg --run-dir /tmp/f1                 # < 1s 5-panel episode activation EKG (.png)
+./target/release/portia-lab flight turn --run-dir /tmp/f1 t4             # < 180-token turn summary + top-5 opcode logits
+./target/release/portia-lab flight deflate --run-dir /tmp/f1 --at bisect --k 4 --vault-dir /tmp/vault
+./target/release/portia-lab flight xray --run-dir /tmp/f1 --at t4        # single-turn 48-visit Cards 1..5 (.png)
+./target/release/portia-lab flight stop --run-dir /tmp/f1 --verify --out-json /tmp/f1/report.json
+```
+
 ## What the compiler builds
 
 Rust defines a shared database policy and lowers it for each checkpoint. It checks the order of circuit stages and exports a machine-readable plan. The Python/PyTorch backend uses that plan and captured activations from several layers to solve the weight patches. A separate Rust solver uses Clarabel for single-layer static patches that can be written directly into a checkpoint. [Circuit DSL and compiler](docs/DSL_AND_HYLO.md)
@@ -46,14 +59,14 @@ The runtime pairs a weight bank with a grammar in a `SpanCartridge`. The weights
 
 Three archived held-out reports record 31/120 completed tasks for 0.8B, 44/120 for 2B and 47/87 for 4B. The runs shared 24 cold-start tasks, with 3, 5 and 12 successes respectively. The 4B run explored fewer follow-ups, so the overall percentages cover different task sets. Each report identifies the evaluated cartridge. [0.8B report](docs/eval_data/0.8B_data.md) · [2B report](docs/eval_data/2B_data.md) · [4B report](docs/eval_data/4B_data.md)
 
-## Source map
+## Source map (`14` workspace crates)
 
 | Component | Responsibility |
 | --- | --- |
-| [portia-compiler](crates/portia-compiler), [tensor backend](scripts/mech_interp/fisher_compiler.py) | Rust circuit definitions, lowering and static compilation. Python multi-layer weight solving. |
-| [portia-core](crates/portia-core), [portia-runtime](crates/portia-runtime), [portia-sql](crates/portia-sql) | Turn framing, worker lifecycle, SQL discovery, grammar specialization and database operations. |
-| [portia-cli](crates/portia-cli), [portia-rpc](crates/portia-rpc), [portia-tui](crates/portia-tui) | Shell commands, stateful JSON-RPC sessions and terminal interaction. |
-| [portia-nursery](crates/portia-nursery), [portia-lab](crates/portia-lab) | One procedural SQL world and combinator oracle. The shrinker minimizes both database stress and the set of scenario modifiers. The lab drives calibration and held-out evaluation. |
+| [portia-compiler](crates/portia-compiler), [tensor backend](scripts/mech_interp/fisher_compiler.py) | Rust circuit definitions, site/layer lowering and static compilation. Python multi-layer weight solving. |
+| [portia-core](crates/portia-core), [portia-exo](crates/portia-exo), [portia-runtime](crates/portia-runtime), [portia-sql](crates/portia-sql) | Shared coordinates and turn framing, `Inkling-2-Mini` Exocortex (`jj` + `kv_slot` `Fork`/`OctoMerge`/`Rewind`/`Fold`), worker lifecycle, SQL discovery, grammar specialization and database operations. |
+| [portia-cli](crates/portia-cli), [portia-rpc](crates/portia-rpc), [portia-tui](crates/portia-tui) | Shell commands, stateful JSON-RPC sessions and terminal interaction across `Qwen3.5` and `Inkling2Loop` profiles. |
+| [portia-nursery](crates/portia-nursery), [portia-lab](crates/portia-lab), [X-ray workbench](scripts/portia_mech_interp_workbench.py) | Procedural SQL world and combinator oracle, interactive `portia-lab flight` surgical microscope (`start`/`resume`/`fork`/`deflate`/`xray`/`ekg`), containerized `gym` runner, unified `D1` Parquet/safetensors trace deck, and `.png` activation X-ray plates. |
 | [portia-rust-ast](crates/portia-rust-ast) | Isolated experimental lab for typed holes in Rust programs. |
 | [portia-garak](crates/portia-garak), [safetensors-surgeon](crates/safetensors-surgeon), [lark-bpe-proptest](crates/lark-bpe-proptest) | Static honesty experiments, streaming checkpoint export and token-level grammar tests. |
 

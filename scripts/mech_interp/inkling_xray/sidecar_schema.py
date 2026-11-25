@@ -1,5 +1,5 @@
-"""Typed schema validator and loader for `portia-inkling-visit48-v1` `.safetensors` sidecars
-and direct `D1` `Parquet ⋈ states.safetensors` bundles (`ADR-03`, `ADR-10`)."""
+"""Typed schema validator and skeleton-true loader for `portia-inkling-visit48-v1` `.safetensors`
+sidecars and direct `D1` `Parquet ⋈ states.safetensors` bundles (`ADR-03`, `ADR-10`)."""
 from __future__ import annotations
 
 from collections.abc import Sequence
@@ -11,6 +11,8 @@ from typing import Any
 PORTIA_INKLING_VISIT48_SCHEMA_V1: str = "portia-inkling-visit48-v1"
 D1_BUNDLE_SCHEMA_PREFIX: str = "portia-exo-bundle-"
 D1_PAD_EXPERT_ID_U8: int = 255
+INKLING_LOGIT_SOFTCAP: float = 30.0
+GLOBAL_GQA_VISITS: tuple[int, ...] = (5, 11, 17, 23, 29, 35, 41, 47)
 
 REQUIRED_VISIT48_TENSOR_NAMES: tuple[str, ...] = (
     "hidden_48",
@@ -37,6 +39,12 @@ OPTIONAL_VISIT48_TENSOR_NAMES: tuple[str, ...] = (
     "unforced_token_mask",
 )
 
+D1_DERIVED_VISIT48_TENSOR_NAMES: tuple[str, ...] = (
+    "mid_knew_late_overwrote",
+    "global_gqa_span_attn",
+    "receptor_visit_48",
+)
+
 _ANCHOR_KIND_SHORT_LABELS: dict[str, str] = {
     "turn_open_think": "open",
     "cot_mid_realization": "mid",
@@ -44,9 +52,11 @@ _ANCHOR_KIND_SHORT_LABELS: dict[str, str] = {
     "code_fence_hinge": "code",
     "post_probe_digest": "post",
     "post_probe_turn": "post",
+    "opcode_cursor": "opcur",
+    "k_div": "kdiv",
 }
 
-_CHANNEL_SYNTH_TOKEN_IDS: dict[str, int] = {
+CHANNEL_ISA_TOKEN_IDS: dict[str, int] = {
     "fork": 200_039,
     "bash": 200_040,
     "rewind": 200_041,
@@ -62,7 +72,10 @@ _CHANNEL_SYNTH_TOKEN_IDS: dict[str, int] = {
     "fold": 200_056,
     "python": 200_057,
     "content_text": 200_004,
+    "content_thinking": 200_005,
 }
+
+ISA_TOKEN_ID_TO_CHANNEL: dict[int, str] = {v: k for k, v in CHANNEL_ISA_TOKEN_IDS.items()}
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,6 +88,7 @@ class Visit48SidecarBundle:
     tensors: dict[str, Any]
     coda_lens_mode: str = "block4_layers18_23_final_input"
     first_unforced_locus: int = -1
+    tok_indices: tuple[int, ...] = ()
     metadata: dict[str, str] = field(default_factory=dict)
 
 
@@ -129,13 +143,12 @@ def _validate_visit48_bundle_shapes(
             raise ValueError("outlier_rms_topk_traj leading shape must match (n_visits, n_toks)")
         if "outlier_rms_topk_coords" in tensors and tuple(tensors["outlier_rms_topk_coords"].shape) != (k_out,):
             raise ValueError("outlier_rms_topk_coords length must match outlier_rms_topk_traj last dim")
-    for opt_2d in ("sidecar_norm_48", "sidecar_atp_48"):
+    for opt_2d in ("sidecar_norm_48", "sidecar_atp_48", "receptor_visit_48"):
         if opt_2d in tensors and tuple(tensors[opt_2d].shape) != (n_visits, n_toks):
             raise ValueError(f"{opt_2d} shape {tuple(tensors[opt_2d].shape)} != ({n_visits}, {n_toks})")
-    if "unforced_token_mask" in tensors and tuple(tensors["unforced_token_mask"].shape) != (n_toks,):
-        raise ValueError(
-            f"unforced_token_mask shape {tuple(tensors['unforced_token_mask'].shape)} != ({n_toks},)"
-        )
+    for opt_1d in ("unforced_token_mask", "mid_knew_late_overwrote"):
+        if opt_1d in tensors and tuple(tensors[opt_1d].shape) != (n_toks,):
+            raise ValueError(f"{opt_1d} shape {tuple(tensors[opt_1d].shape)} != ({n_toks},)")
 
 
 def _slice_anchor_state_3d(
@@ -152,13 +165,87 @@ def _slice_anchor_state_3d(
         raise ValueError(f"Expected 3D state tensor for {key!r}, got {tuple(full.shape)}")
     idx = torch.tensor(sel_ids, dtype=torch.long)
     if int(full.shape[1]) == n_visits and int(full.shape[0]) >= max(sel_ids) + 1:
-        # Canonical D1 shape: [N_anchors, n_sites, D] -> [n_sites, T, D]
         return full.index_select(0, idx).transpose(0, 1).float().contiguous()
     if int(full.shape[0]) == n_visits and int(full.shape[1]) >= max(sel_ids) + 1:
         return full.index_select(1, idx).float().contiguous()
     raise ValueError(
         f"Tensor {key!r} shape {tuple(full.shape)} incompatible with selected anchor_ids {sel_ids} and n_visits={n_visits}"
     )
+
+
+def _visit_to_layer_idx(v_step: int) -> int:
+    if v_step < 6:
+        return int(v_step)
+    if v_step < 42:
+        return 6 + ((int(v_step) - 6) % 12)
+    return 18 + (int(v_step) - 42)
+
+
+def _apply_rmsnorm(x: Any, weight: Any | None, eps: float = 1e-6) -> Any:
+    import torch
+
+    x_f = x.float()
+    rms_inv = torch.rsqrt(x_f.pow(2).mean(dim=-1, keepdim=True) + eps)
+    normed = x_f * rms_inv
+    if weight is not None and int(weight.numel()) == int(x_f.shape[-1]):
+        normed = normed * weight.float().reshape(*([1] * (x_f.ndim - 1)), -1)
+    return normed
+
+
+def _resolve_skeleton_dict(
+    skeleton_path: Path | str | None,
+    *,
+    bundle_root: Path,
+    st_meta: dict[str, str],
+    d_hidden: int,
+) -> tuple[dict[str, Any] | None, str]:
+    from inkling_lab.skeleton import load_inkling_skeleton
+
+    candidates: list[Path] = []
+    if skeleton_path is not None and str(skeleton_path).strip():
+        p = Path(skeleton_path)
+        if not p.is_file():
+            raise FileNotFoundError(f"Requested skeleton_path does not exist: {p}")
+        candidates.append(p)
+    else:
+        meta_sk = st_meta.get("skeleton_path", "").strip()
+        if meta_sk:
+            candidates.append(Path(meta_sk))
+        candidates.extend(
+            [
+                bundle_root / "inkling_skeleton.safetensors",
+                bundle_root.parent / "inkling_skeleton.safetensors",
+            ]
+        )
+
+    for cand in candidates:
+        if cand.is_file():
+            sk = load_inkling_skeleton(cand)
+            sk_dim = int(sk.get("config", {}).get("hidden_size", 0))
+            if sk_dim == d_hidden:
+                return sk, str(cand)
+            if skeleton_path is not None:
+                raise ValueError(
+                    f"Skeleton hidden_size ({sk_dim}) at {cand} != bundle hidden_size ({d_hidden})"
+                )
+    return None, ""
+
+
+def _compute_mid_knew_late_overwrote(
+    margin_by_visit_tok: Any,
+    visit_steps: tuple[int, ...],
+) -> Any:
+    """Flag tokens where loop Pass 1/2 (`v06..v29`) achieved positive margin (`> 0`)
+    while final Coda visit flipped negative (`< 0`)."""
+    import torch
+
+    n_toks = int(margin_by_visit_tok.shape[1])
+    mid_rows = [i for i, s in enumerate(visit_steps) if 6 <= s < 30]
+    if not mid_rows or int(margin_by_visit_tok.shape[0]) == 0:
+        return torch.zeros((n_toks,), dtype=torch.int32)
+    mid_peak = margin_by_visit_tok[mid_rows].max(dim=0).values
+    final_margin = margin_by_visit_tok[-1]
+    return ((mid_peak > 0.0) & (final_margin < 0.0)).to(torch.int32)
 
 
 def load_visit48_from_d1_bundle(
@@ -168,12 +255,17 @@ def load_visit48_from_d1_bundle(
     episode_id: str | None = None,
     turn_id: int | None = None,
     top_k_coda: int = 5,
+    skeleton_path: Path | str | None = None,
 ) -> Visit48SidecarBundle:
-    """Reconstruct a `Visit48SidecarBundle` directly from a `D1` `Parquet ⋈ states.safetensors` bundle."""
+    """Reconstruct a `Visit48SidecarBundle` from a `D1` `Parquet ⋈ states.safetensors` bundle,
+    using exact `inkling_skeleton.safetensors` `model.norm.weight` + `30 * tanh(z / 30)` Coda-Lens,
+    `BlockAttnRes` queries, and `MessageGate` controllers whenever a skeleton is present."""
     import pyarrow.parquet as pq
     from safetensors import safe_open
     import torch
     import torch.nn.functional as F
+
+    from ..scopes.attribution_patching import compute_softcapped_swiglu_2hop_receptor
 
     raw_path = Path(bundle_dir)
     root = raw_path.parent if raw_path.is_file() else raw_path
@@ -287,12 +379,26 @@ def load_visit48_from_d1_bundle(
     step_to_row = {s: idx for idx, s in enumerate(visit_steps)}
     anchor_to_col = {aid: col for col, aid in enumerate(sel_ids)}
 
+    skeleton_dict, resolved_skeleton_path = _resolve_skeleton_dict(
+        skeleton_path, bundle_root=root, st_meta=st_meta, d_hidden=d_hidden
+    )
+    sk_tensors: dict[str, Any] = skeleton_dict["tensors"] if skeleton_dict is not None else {}
+
+    # Separate real BPE `token_ids` from sequence cursor positions `tok_indices`:
     token_ids_list: list[int] = []
+    tok_indices_list: list[int] = []
     token_pieces_list: list[str] = []
     raw_kinds: list[str] = []
     for pos, row in enumerate(selected_rows):
         tok_idx = int(row.get("tok_idx", pos))
-        token_ids_list.append(max(0, min(199_997, tok_idx)))
+        tok_indices_list.append(tok_idx)
+        emitted_tid = row.get("emitted_token_id")
+        ch_name = str(row.get("channel") or "content_text").strip().lower()
+        if emitted_tid is not None:
+            real_tid = int(emitted_tid)
+        else:
+            real_tid = int(CHANNEL_ISA_TOKEN_IDS.get(ch_name, CHANNEL_ISA_TOKEN_IDS["content_text"]))
+        token_ids_list.append(real_tid)
         kind = str(row.get("anchor_kind") or "hinge")
         raw_kinds.append(kind)
         short = _ANCHOR_KIND_SHORT_LABELS.get(kind, kind[:6])
@@ -300,9 +406,9 @@ def load_visit48_from_d1_bundle(
         token_pieces_list.append(f"t{turn_no}:{short}@{tok_idx}")
 
     token_ids = tuple(token_ids_list)
+    tok_indices = tuple(tok_indices_list)
     token_pieces = tuple(token_pieces_list)
 
-    # `turn_open_think` corresponds to the HarnessPen `<|content_thinking|>` opener; downstream hinges are `B_choice`:
     has_non_opener = any(k != "turn_open_think" for k in raw_kinds)
     unforced_flags = [
         0 if (has_non_opener and k == "turn_open_think") else 1
@@ -312,78 +418,252 @@ def load_visit48_from_d1_bundle(
     unforced_positions = [i for i, v in enumerate(unforced_flags) if v == 1]
     first_unforced_locus = int(unforced_positions[0]) if unforced_positions else -1
 
-    # Geometric Coda-Lens, sublayer DLA, and residual AtP* proxies from `hidden_48` / `z_pre_mlp_48`:
-    h_final_dir = F.normalize(hidden_48[-1], dim=-1, eps=1e-8)  # [T, D]
-    h_unit = F.normalize(hidden_48, dim=-1, eps=1e-8)
-    cos_to_final = (h_unit * h_final_dir.unsqueeze(0)).sum(dim=-1).clamp(-1.0, 1.0)  # [V, T]
-
-    margin_scales = torch.tensor(
-        [
-            abs(float(r["opcode_margin_logits"]))
-            if r.get("opcode_margin_logits") is not None and abs(float(r["opcode_margin_logits"])) > 1e-6
-            else 1.0
-            for r in selected_rows
-        ],
-        dtype=torch.float32,
-    )
-    coda_top_logits = torch.zeros((n_visits, n_toks, k_coda), dtype=torch.float32)
-    coda_top_logits[:, :, 0] = cos_to_final * margin_scales.unsqueeze(0)
-
-    coda_top_ids = torch.zeros((n_visits, n_toks, k_coda), dtype=torch.int32)
-    for col_i, row in enumerate(selected_rows):
-        ch_name = str(row.get("channel") or "content_text").strip().lower()
-        top0 = _CHANNEL_SYNTH_TOKEN_IDS.get(ch_name, 100 + col_i)
-        coda_top_ids[:, col_i, 0] = int(top0)
-        for rank in range(1, k_coda):
-            coda_top_ids[:, col_i, rank] = int(rank)
-
+    # ── 1. Coda-Lens, Sublayer DLA, & `mid_knew_late_overwrote` ──────────────────
     h_prev = torch.cat([torch.zeros_like(hidden_48[:1]), hidden_48[:-1]], dim=0)
     step_delta = hidden_48 - h_prev
-    visit_proj = (step_delta * h_final_dir.unsqueeze(0)).sum(dim=-1)  # [V, T]
-    if z_source != "approximated_from_hidden_48":
-        h_norm = hidden_48.norm(dim=-1, keepdim=True)
-        z_norm = z_pre_mlp_48.norm(dim=-1, keepdim=True).clamp_min(1e-8)
-        z_scaled = z_pre_mlp_48 * (h_norm / z_norm)
-        dla_attn_48 = ((z_scaled - h_prev) * h_final_dir.unsqueeze(0)).sum(dim=-1).to(torch.float32)
-        dla_mlp_48 = ((hidden_48 - z_scaled) * h_final_dir.unsqueeze(0)).sum(dim=-1).to(torch.float32)
-        dla_source = "telescopic_pre_post_mlp_projection_onto_final_visit"
+
+    if (
+        skeleton_dict is not None
+        and "model.norm.weight" in sk_tensors
+        and "vocab.special_lm_head_rows" in sk_tensors
+        and "vocab.special_token_ids" in sk_tensors
+    ):
+        final_norm_w = sk_tensors["model.norm.weight"].float()
+        spec_lm_w = sk_tensors["vocab.special_lm_head_rows"].float()  # [N_spec, D]
+        spec_tids = sk_tensors["vocab.special_token_ids"].to(torch.int32)  # [N_spec]
+        k_eff = min(k_coda, int(spec_lm_w.shape[0]))
+
+        h_normed_all = _apply_rmsnorm(hidden_48, final_norm_w)  # [V, T, D]
+        raw_logits_all = torch.matmul(h_normed_all, spec_lm_w.T)  # [V, T, N_spec]
+        capped_logits_all = torch.tanh(raw_logits_all / INKLING_LOGIT_SOFTCAP) * INKLING_LOGIT_SOFTCAP
+
+        top_vals, top_pos = torch.topk(capped_logits_all, k=k_eff, dim=-1)
+        coda_top_logits = torch.zeros((n_visits, n_toks, k_coda), dtype=torch.float32)
+        coda_top_ids = torch.zeros((n_visits, n_toks, k_coda), dtype=torch.int32)
+        coda_top_logits[:, :, :k_eff] = top_vals
+        coda_top_ids[:, :, :k_eff] = spec_tids[top_pos.long()]
+
+        # Target-opcode margin per anchor across visits for exact DLA & `mid_knew_late_overwrote`:
+        spec_tid_map = {int(t): idx for idx, t in enumerate(spec_tids.tolist())}
+        u_dla_cols: list[torch.Tensor] = []
+        target_margins = torch.zeros((n_visits, n_toks), dtype=torch.float32)
+        rms_final = torch.sqrt(hidden_48[-1].pow(2).mean(dim=-1) + 1e-6)  # [T]
+        for col_i, row in enumerate(selected_rows):
+            ch_tid = CHANNEL_ISA_TOKEN_IDS.get(
+                str(row.get("channel") or "").strip().lower(), token_ids[col_i]
+            )
+            tgt_slot = spec_tid_map.get(int(ch_tid), int(top_pos[-1, col_i, 0].item()))
+            comp_mask = torch.ones((int(spec_lm_w.shape[0]),), dtype=torch.bool)
+            comp_mask[tgt_slot] = False
+            comp_logits_v = (
+                capped_logits_all[:, col_i, comp_mask].max(dim=-1).values
+                if bool(comp_mask.any().item())
+                else torch.zeros((n_visits,), dtype=torch.float32)
+            )
+            target_margins[:, col_i] = capped_logits_all[:, col_i, tgt_slot] - comp_logits_v
+
+            comp_final_slot = int(top_pos[-1, col_i, 1 if int(top_pos[-1, col_i, 0].item()) == tgt_slot and k_eff > 1 else 0].item())
+            raw_z_tgt = float(raw_logits_all[-1, col_i, tgt_slot].item())
+            raw_z_cmp = float(raw_logits_all[-1, col_i, comp_final_slot].item())
+            sech2_tgt = 1.0 - float(torch.tanh(torch.tensor(raw_z_tgt / INKLING_LOGIT_SOFTCAP)).item()) ** 2
+            sech2_cmp = 1.0 - float(torch.tanh(torch.tensor(raw_z_cmp / INKLING_LOGIT_SOFTCAP)).item()) ** 2
+            grad_w = sech2_tgt * spec_lm_w[tgt_slot] - sech2_cmp * spec_lm_w[comp_final_slot]
+            u_dla_cols.append((grad_w * final_norm_w) / float(rms_final[col_i].item()))
+
+        u_dla_tok = torch.stack(u_dla_cols, dim=0)  # [T, D]
+        mid_knew_late_overwrote = _compute_mid_knew_late_overwrote(target_margins, visit_steps)
+        coda_lens_mode = "skeleton_norm_lm_head_softcap30"
+        coda_source = f"inkling_skeleton({Path(resolved_skeleton_path).name}):model.norm+special_lm_head_softcap30"
     else:
-        dla_attn_48 = (0.5 * visit_proj).to(torch.float32)
-        dla_mlp_48 = (0.5 * visit_proj).to(torch.float32)
-        dla_source = "half_split_step_delta_projection_onto_final_visit"
-    atp_visit_48 = visit_proj.to(torch.float32)
+        # Unverified geometric fallback strictly for skeleton-free synthetic unit tests (`0` fake constants):
+        h_final_dir = F.normalize(hidden_48[-1], dim=-1, eps=1e-8)  # [T, D]
+        h_unit = F.normalize(hidden_48, dim=-1, eps=1e-8)
+        cos_to_final = (h_unit * h_final_dir.unsqueeze(0)).sum(dim=-1).clamp(-1.0, 1.0)
+        recorded_margins = torch.tensor(
+            [
+                float(r["opcode_margin_logits"])
+                if r.get("opcode_margin_logits") is not None
+                else 1.0
+                for r in selected_rows
+            ],
+            dtype=torch.float32,
+        )
+        coda_top_logits = torch.zeros((n_visits, n_toks, k_coda), dtype=torch.float32)
+        coda_top_logits[:, :, 0] = cos_to_final * recorded_margins.unsqueeze(0)
+        coda_top_ids = torch.zeros((n_visits, n_toks, k_coda), dtype=torch.int32)
+        default_competitors = (
+            CHANNEL_ISA_TOKEN_IDS["respond"],
+            CHANNEL_ISA_TOKEN_IDS["bash"],
+            CHANNEL_ISA_TOKEN_IDS["read"],
+            CHANNEL_ISA_TOKEN_IDS["edit"],
+            CHANNEL_ISA_TOKEN_IDS["rg"],
+            CHANNEL_ISA_TOKEN_IDS["commit"],
+        )
+        for col_i, tid_0 in enumerate(token_ids):
+            coda_top_ids[:, col_i, 0] = int(tid_0)
+            comp_pool = [c for c in default_competitors if c != int(tid_0)]
+            for rank in range(1, k_coda):
+                coda_top_ids[:, col_i, rank] = int(comp_pool[(rank - 1) % len(comp_pool)])
+        u_dla_tok = h_final_dir
+        mid_knew_late_overwrote = _compute_mid_knew_late_overwrote(coda_top_logits[:, :, 0], visit_steps)
+        coda_lens_mode = "unverified_geometric_fallback_no_skeleton"
+        coda_source = "unverified_geometric_fallback_no_skeleton"
 
-    # Inter-pass `MessageGate` state-drift proxy on recurrent loop passes 1..2 (`v18..v41`):
+    # Telescopic sublayer DLA satisfying exact `dla_attn_48 + dla_mlp_48 == <step_delta, u_dla_tok>`:
+    total_step_dla = (step_delta * u_dla_tok.unsqueeze(0)).sum(dim=-1).to(torch.float32)
+    if z_source != "approximated_from_hidden_48":
+        z_unscaled_rows: list[torch.Tensor] = []
+        for v_row, v_step in enumerate(visit_steps):
+            l_idx = _visit_to_layer_idx(v_step)
+            mlp_ln_key = f"model.layers.{l_idx}.post_attention_layernorm.weight"
+            z_cur = z_pre_mlp_48[v_row]
+            if mlp_ln_key in sk_tensors and int(sk_tensors[mlp_ln_key].numel()) == d_hidden:
+                gamma_mlp = sk_tensors[mlp_ln_key].float()
+                safe_gamma = torch.where(gamma_mlp.abs() > 1e-4, gamma_mlp, torch.ones_like(gamma_mlp))
+                z_dir = F.normalize(z_cur / safe_gamma.unsqueeze(0), dim=-1, eps=1e-8)
+            else:
+                z_dir = F.normalize(z_cur, dim=-1, eps=1e-8)
+            z_unscaled_rows.append(z_dir * hidden_48[v_row].norm(dim=-1, keepdim=True))
+        h_mid_est = torch.stack(z_unscaled_rows, dim=0)
+        dla_attn_48 = ((h_mid_est - h_prev) * u_dla_tok.unsqueeze(0)).sum(dim=-1).to(torch.float32)
+        dla_mlp_48 = ((hidden_48 - h_mid_est) * u_dla_tok.unsqueeze(0)).sum(dim=-1).to(torch.float32)
+        dla_source = (
+            "skeleton_telescopic_pre_post_mlp_dla"
+            if skeleton_dict is not None
+            else "unverified_telescopic_pre_post_mlp_fallback"
+        )
+    else:
+        dla_attn_48 = torch.zeros_like(total_step_dla)
+        dla_mlp_48 = total_step_dla.clone()
+        dla_source = "post_visit_total_step_dla_no_mlp_in"
+    atp_visit_48 = total_step_dla.clone()
+
+    # ── 2. Exact `4`-Channel `MessageGate` & Cross-Loop `MessageAttnRes` `beta_2/beta_3` ──
     msg_gate_norms = torch.zeros((n_visits, n_toks, 4), dtype=torch.float32)
-    for v_row, v_step in enumerate(visit_steps):
-        if 18 <= v_step < 42 and (v_step - 12) in step_to_row:
-            prev_pass_row = step_to_row[v_step - 12]
-            h_pass_l2 = (hidden_48[v_row] - hidden_48[prev_pass_row]).norm(dim=-1)
-            z_pass_l2 = (z_pre_mlp_48[v_row] - z_pre_mlp_48[prev_pass_row]).norm(dim=-1)
-            msg_gate_norms[v_row, :, 0] = 0.5 * h_pass_l2
-            msg_gate_norms[v_row, :, 1] = 0.35 * h_pass_l2
-            msg_gate_norms[v_row, :, 2] = 0.5 * h_pass_l2
-            msg_gate_norms[v_row, :, 3] = z_pass_l2
+    msg_beta23 = torch.zeros((n_visits, n_toks, 4, 2), dtype=torch.float32)
+    msg_q_tensor = sk_tensors.get("model.message_input.query")
+    msg_norm_w = sk_tensors.get("model.message_input.norm.weight")
 
-    # 5-tower `BlockAttnRes` alignment proxy across available block boundaries (`v5, v11/23/35, v17/29/41, v42`) + Partial:
-    block_alpha = torch.zeros((n_visits, n_toks, 5), dtype=torch.float32)
+    has_skeleton_msg = False
     for v_row, v_step in enumerate(visit_steps):
+        if not (18 <= v_step < 42):
+            continue
+        prev_l17_step = 17 if v_step < 30 else 29
+        prev_blk_step = 11 if v_step < 30 else 23
+        prev_same_step = v_step - 12
+        loop_li = (v_step - 6) % 12
+        layer_idx = 6 + loop_li
+
+        if (
+            skeleton_dict is not None
+            and msg_q_tensor is not None
+            and prev_blk_step in step_to_row
+            and prev_l17_step in step_to_row
+        ):
+            has_skeleton_msg = True
+            h_b = hidden_48[step_to_row[prev_blk_step]]  # [T, D]
+            h_p = hidden_48[step_to_row[prev_l17_step]]  # [T, D]
+            stacked_prev = torch.stack([h_b, h_p], dim=1)  # [T, 2, D]
+            normed_prev = _apply_rmsnorm(stacked_prev, msg_norm_w)
+            mq = msg_q_tensor.float()
+            if mq.ndim == 3 and int(mq.shape[0]) > loop_li:
+                q_li = mq[loop_li]  # [4, D]
+            else:
+                q_li = mq.reshape(-1, d_hidden)[:4]
+            if int(q_li.shape[0]) < 4:
+                q_li = q_li.repeat((4 + int(q_li.shape[0]) - 1) // int(q_li.shape[0]), 1)[:4]
+            logits_b23 = torch.einsum("cd,tkd->tck", q_li, normed_prev) * (d_hidden**-0.5)
+            probs_b23 = F.softmax(logits_b23, dim=-1)  # [T, 4, 2]
+            msg_beta23[v_row] = probs_b23
+            msg_vecs = torch.einsum("tck,tkd->tcd", probs_b23, stacked_prev)  # [T, 4, D]
+
+            h_cur = hidden_48[v_row]
+            for ch_i, ch_pfx in enumerate(("q", "k", "v", "mlp")):
+                down_k = f"model.layers.{layer_idx}.{ch_pfx}_message_gate.down_proj.weight"
+                gain_k = f"model.layers.{layer_idx}.{ch_pfx}_message_gate.message_gate_proj.weight"
+                if down_k in sk_tensors and gain_k in sk_tensors:
+                    w_dn = sk_tensors[down_k].float()
+                    w_gn = sk_tensors[gain_k].float()
+                    lat = F.silu(h_cur @ w_dn.T)
+                    gate_c = torch.sigmoid(lat @ w_gn.T)
+                    gated_m = gate_c * msg_vecs[:, ch_i, :]
+                    msg_gate_norms[v_row, :, ch_i] = gated_m.norm(dim=-1)
+                else:
+                    msg_gate_norms[v_row, :, ch_i] = msg_vecs[:, ch_i, :].norm(dim=-1)
+        elif prev_same_step in step_to_row:
+            prev_r = step_to_row[prev_same_step]
+            h_diff_l2 = (hidden_48[v_row] - hidden_48[prev_r]).norm(dim=-1)
+            z_diff_l2 = (z_pre_mlp_48[v_row] - z_pre_mlp_48[prev_r]).norm(dim=-1)
+            msg_gate_norms[v_row, :, 0] = h_diff_l2
+            msg_gate_norms[v_row, :, 1] = h_diff_l2
+            msg_gate_norms[v_row, :, 2] = h_diff_l2
+            msg_gate_norms[v_row, :, 3] = z_diff_l2
+            if prev_blk_step in step_to_row and prev_l17_step in step_to_row:
+                b_u = F.normalize(hidden_48[step_to_row[prev_blk_step]], dim=-1, eps=1e-8)
+                p_u = F.normalize(hidden_48[step_to_row[prev_l17_step]], dim=-1, eps=1e-8)
+                cur_u = F.normalize(hidden_48[v_row], dim=-1, eps=1e-8)
+                pair_scores = torch.stack(
+                    [(cur_u * b_u).sum(dim=-1), (cur_u * p_u).sum(dim=-1)], dim=-1
+                )
+                msg_beta23[v_row] = F.softmax(pair_scores, dim=-1).unsqueeze(1).expand(-1, 4, -1)
+
+    msg_source = (
+        "skeleton_message_attn_res_and_controllers"
+        if has_skeleton_msg
+        else "unverified_inter_pass_delta_fallback"
+    )
+
+    # ── 3. Exact `5`-Tower `BlockAttnRes` Softmax (`mlp_input.query` / `final_input.query`) ──
+    block_alpha = torch.zeros((n_visits, n_toks, 5), dtype=torch.float32)
+    has_skeleton_blk = False
+    for v_row, v_step in enumerate(visit_steps):
+        l_idx = _visit_to_layer_idx(v_step)
+        is_final_v = v_step == visit_steps[-1] and "model.final_input.query" in sk_tensors
+        q_key = "model.final_input.query" if is_final_v else f"model.layers.{l_idx}.mlp_input.query"
+        n_key = (
+            "model.final_input.norm.weight"
+            if is_final_v
+            else f"model.layers.{l_idx}.mlp_input.norm.weight"
+        )
+
         cand_steps = [
             5 if v_step > 5 else None,
             (35 if v_step > 35 else (23 if v_step > 23 else (11 if v_step > 11 else None))),
             (41 if v_step > 41 else (29 if v_step > 29 else (17 if v_step > 17 else None))),
             42 if v_step > 42 else None,
         ]
-        scores = torch.zeros((n_toks, 5), dtype=torch.float32)
-        z_u = F.normalize(z_pre_mlp_48[v_row], dim=-1, eps=1e-8)
-        for tower_i, b_step in enumerate(cand_steps):
+        active_slots: list[int] = []
+        tower_tensors: list[torch.Tensor] = []
+        for slot_i, b_step in enumerate(cand_steps):
             if b_step is not None and b_step in step_to_row:
-                b_u = F.normalize(hidden_48[step_to_row[b_step]], dim=-1, eps=1e-8)
-                scores[:, tower_i] = (z_u * b_u).sum(dim=-1).clamp_min(0.0) + 0.05
-        scores[:, 4] = (z_u * h_unit[v_row]).sum(dim=-1).clamp_min(0.0) + 0.20
-        block_alpha[v_row] = scores / scores.sum(dim=-1, keepdim=True).clamp_min(1e-8)
+                active_slots.append(slot_i)
+                tower_tensors.append(hidden_48[step_to_row[b_step]])
+        active_slots.append(4)
+        tower_tensors.append(hidden_48[v_row])
+        stacked_towers = torch.stack(tower_tensors, dim=1)  # [T, n_active, D]
 
-    # Router top-8 indices (`255 -> -1`) and weights from `expert_fires.parquet`:
+        if skeleton_dict is not None and q_key in sk_tensors:
+            has_skeleton_blk = True
+            normed_t = _apply_rmsnorm(stacked_towers, sk_tensors.get(n_key))
+            q_vec = sk_tensors[q_key].float().reshape(-1, d_hidden)[0]
+            logits_t = torch.matmul(normed_t, q_vec) * (d_hidden**-0.5)
+            weights_t = F.softmax(logits_t, dim=-1)
+        else:
+            normed_t = F.normalize(stacked_towers, dim=-1, eps=1e-8)
+            z_q = F.normalize(z_pre_mlp_48[v_row], dim=-1, eps=1e-8)
+            logits_t = torch.einsum("td,tkd->tk", z_q, normed_t) * (d_hidden**0.5)
+            weights_t = F.softmax(logits_t, dim=-1)
+
+        for local_i, canonical_slot in enumerate(active_slots):
+            block_alpha[v_row, :, canonical_slot] = weights_t[:, local_i]
+
+    block_source = (
+        "skeleton_block_attn_res_queries"
+        if has_skeleton_blk
+        else "unverified_geometric_softmax_fallback"
+    )
+
+    # ── 4. Router top-8 indices (`255 -> -1`) & `SoftcappedSwiGLU + ShortConv` 2-hop receptor ──
     router_topk_idx = torch.full((n_visits, n_toks, 8), -1, dtype=torch.int32)
     router_tau8_48 = torch.zeros((n_visits, n_toks, 8), dtype=torch.float32)
     if expert_path.is_file():
@@ -412,18 +692,98 @@ def load_visit48_from_d1_bundle(
                     router_tau8_48[r_i, c_i, cur_k] = float(ef_row["gate_weight"])
                     scalar_slot_cursor[(r_i, c_i)] = cur_k + 1
         router_source = "expert_fires.parquet"
+    elif skeleton_dict is not None:
+        # Reconstruct router top-8 directly from `mlp.gate.weight` when `expert_fires.parquet` is absent:
+        for v_row, v_step in enumerate(visit_steps):
+            l_idx = _visit_to_layer_idx(v_step)
+            gw_k = f"model.layers.{l_idx}.mlp.gate.weight"
+            gb_k = f"model.layers.{l_idx}.mlp.gate.e_score_correction_bias"
+            ln_k = f"model.layers.{l_idx}.post_attention_layernorm.weight"
+            if gw_k in sk_tensors:
+                x_n = _apply_rmsnorm(z_pre_mlp_48[v_row], sk_tensors.get(ln_k))
+                scores = torch.sigmoid(x_n @ sk_tensors[gw_k].float().T)
+                ranked = scores + (sk_tensors[gb_k].float().unsqueeze(0) if gb_k in sk_tensors else 0.0)
+                k_r = min(8, int(scores.shape[-1]))
+                top_idx = torch.topk(ranked, k=k_r, dim=-1).indices
+                top_w = torch.gather(scores, -1, top_idx)
+                router_topk_idx[v_row, :, :k_r] = top_idx.to(torch.int32)
+                router_tau8_48[v_row, :, :k_r] = top_w.to(torch.float32)
+        router_source = "skeleton_mlp_gate"
     else:
         router_source = "empty_default"
 
-    # Global-hub `L23` post-sink clause attention `[H_q, T, T + 1]` from `attn_spans.parquet`:
+    # Compute 2-hop `SoftcappedSwiGLU(4, 25)` + `ShortConv(k=4)` upstream receptor profile into the
+    # peak-`|DLA|` MoE/router visit per token:
+    receptor_visit_48 = torch.zeros((n_visits, n_toks), dtype=torch.float32)
+    for col_i in range(n_toks):
+        peak_v_row = int(torch.argmax(dla_mlp_48[:, col_i].abs()).item()) if n_visits > 0 else 0
+        peak_v_step = visit_steps[peak_v_row]
+        peak_l = _visit_to_layer_idx(peak_v_step)
+        gw_k = f"model.layers.{peak_l}.mlp.gate.weight"
+        ln_k = f"model.layers.{peak_l}.post_attention_layernorm.weight"
+        sc_k = f"model.layers.{peak_l}.post_mlp_convolution.conv1d.weight"
+        top0_exp = int(router_topk_idx[peak_v_row, col_i, 0].item())
+        if gw_k in sk_tensors and 0 <= top0_exp < int(sk_tensors[gw_k].shape[0]):
+            w_gate_dir = sk_tensors[gw_k].float()[top0_exp]
+        else:
+            w_gate_dir = F.normalize(z_pre_mlp_48[peak_v_row, col_i], dim=-1, eps=1e-8)
+        w_up_dir = F.normalize(hidden_48[peak_v_row, col_i] - z_pre_mlp_48[peak_v_row, col_i], dim=-1, eps=1e-8)
+        if float(w_up_dir.norm().item()) < 1e-6:
+            w_up_dir = u_dla_tok[col_i]
+        rec_info = compute_softcapped_swiglu_2hop_receptor(
+            z_pre_mlp=z_pre_mlp_48[peak_v_row, col_i],
+            w_gate_col=w_gate_dir,
+            w_up_col=w_up_dir,
+            w_down_col=u_dla_tok[col_i],
+            norm_weight=sk_tensors.get(ln_k),
+            post_mlp_conv_weight=sk_tensors.get(sc_k),
+            u_dla=u_dla_tok[col_i],
+        )
+        u_rec_col = rec_info["u_receptor"].to(step_delta.device)
+        for up_row in range(peak_v_row + 1):
+            receptor_visit_48[up_row, col_i] = float(torch.dot(step_delta[up_row, col_i], u_rec_col).item())
+
+    # ── 5. Global-hub `L23` (`v47`) + 8-Visit Global-GQA span attention `[8, H, T, 4]` ──
+    global_gqa_span_attn: Any | None = None
     if attn_path.is_file():
         as_tbl = pq.read_table(attn_path)
-        as_rows = [
-            r for r in as_tbl.to_pylist() if int(r["anchor_id"]) in anchor_to_col
-        ]
+        as_rows = [r for r in as_tbl.to_pylist() if int(r["anchor_id"]) in anchor_to_col]
         if as_rows:
             avail_visits = {int(r["visit_idx"]) for r in as_rows}
             hub_visit = 47 if 47 in avail_visits else max(avail_visits)
+            max_head_all = max(int(r.get("head_id", 0)) for r in as_rows)
+            n_heads_all = max(1, max_head_all + 1)
+
+            # Build `[8, H, T, 4]` across `(5, 11, 17, 23, 29, 35, 41, 47)` and `[goal, self_prev_edits, live_traceback, sink]`:
+            g_visit_to_slot = {gv: idx for idx, gv in enumerate(GLOBAL_GQA_VISITS)}
+            global_gqa_span_attn = torch.zeros((len(GLOBAL_GQA_VISITS), n_heads_all, n_toks, 4), dtype=torch.float32)
+            touched_gv_hq: set[tuple[int, int, int]] = set()
+            for sp_row in as_rows:
+                gv = int(sp_row["visit_idx"])
+                if gv not in g_visit_to_slot:
+                    continue
+                gv_i = g_visit_to_slot[gv]
+                q_col = anchor_to_col[int(sp_row["anchor_id"])]
+                h_id = int(sp_row.get("head_id", 0))
+                skind = str(sp_row.get("span_kind") or "")
+                mass = max(0.0, float(sp_row.get("attn_mass", 0.0)))
+                touched_gv_hq.add((gv_i, h_id, q_col))
+                if skind.startswith("goal_clause"):
+                    global_gqa_span_attn[gv_i, h_id, q_col, 0] += mass
+                elif skind == "self_prev_edits":
+                    global_gqa_span_attn[gv_i, h_id, q_col, 1] += mass
+                elif skind == "live_traceback":
+                    global_gqa_span_attn[gv_i, h_id, q_col, 2] += mass
+                elif skind == "sink":
+                    global_gqa_span_attn[gv_i, h_id, q_col, 3] += mass
+            for gv_i, h_id, q_col in touched_gv_hq:
+                c_sum = float(global_gqa_span_attn[gv_i, h_id, q_col, :3].sum().item())
+                s_val = float(global_gqa_span_attn[gv_i, h_id, q_col, 3].item())
+                if c_sum + s_val > 1.0 + 1e-6:
+                    global_gqa_span_attn[gv_i, h_id, q_col, :] /= (c_sum + s_val)
+                elif s_val == 0.0:
+                    global_gqa_span_attn[gv_i, h_id, q_col, 3] = max(0.0, 1.0 - c_sum)
+
             hub_rows = [r for r in as_rows if int(r["visit_idx"]) == hub_visit]
             max_head = max(int(r.get("head_id", 0)) for r in hub_rows)
             n_heads = max(1, max_head + 1)
@@ -479,6 +839,7 @@ def load_visit48_from_d1_bundle(
         "dla_mlp_48": dla_mlp_48,
         "atp_visit_48": atp_visit_48,
         "msg_gate_norms": msg_gate_norms,
+        "msg_beta23": msg_beta23,
         "router_topk_idx": router_topk_idx,
         "router_tau8_48": router_tau8_48,
         "block_alpha": block_alpha,
@@ -486,7 +847,12 @@ def load_visit48_from_d1_bundle(
         "outlier_rms_topk_coords": outlier_rms_topk_coords,
         "outlier_rms_topk_traj": outlier_rms_topk_traj,
         "unforced_token_mask": unforced_token_mask,
+        "mid_knew_late_overwrote": mid_knew_late_overwrote,
+        "receptor_visit_48": receptor_visit_48,
     }
+    if global_gqa_span_attn is not None:
+        tensors["global_gqa_span_attn"] = global_gqa_span_attn
+
     for t_name, t_val in tensors.items():
         if not torch.isfinite(t_val.float()).all():
             raise ValueError(f"Non-finite values encountered in reconstructed D1 tensor {t_name!r}")
@@ -499,22 +865,24 @@ def load_visit48_from_d1_bundle(
     )
 
     model_id = str(st_meta.get("model_id", "thinkingmachines/Inkling-2-Mini"))
-    coda_lens_mode = "d1_final_visit_alignment_proxy"
     out_meta = {
         **st_meta,
         "source_bundle_format": st_meta.get("schema_version", "portia-exo-bundle-v2.3"),
         "source_bundle_dir": str(root),
         "anchor_selection_mode": selection_mode,
         "selected_anchor_ids_json": json.dumps(sel_ids),
+        "tok_indices_json": json.dumps(list(tok_indices)),
+        "skeleton_path": resolved_skeleton_path,
         "hidden_48_source": hidden_source,
         "z_pre_mlp_source": z_source,
-        "coda_lens_source": "cosine_alignment_to_final_visit_proxy",
+        "coda_lens_source": coda_source,
         "dla_source": dla_source,
-        "atp_source": "step_delta_alignment_onto_final_visit",
-        "msg_gate_source": "inter_pass_delta_proxy",
+        "atp_source": "step_delta_dla_projection",
+        "msg_gate_source": msg_source,
         "router_source": router_source,
-        "block_alpha_source": "block_boundary_alignment_proxy",
+        "block_alpha_source": block_source,
         "l23_attn_source": l23_source,
+        "mid_knew_late_overwrote_count": str(int(mid_knew_late_overwrote.sum().item())),
     }
     return Visit48SidecarBundle(
         schema_version=PORTIA_INKLING_VISIT48_SCHEMA_V1,
@@ -525,18 +893,34 @@ def load_visit48_from_d1_bundle(
         tensors=tensors,
         coda_lens_mode=coda_lens_mode,
         first_unforced_locus=first_unforced_locus,
+        tok_indices=tok_indices,
         metadata=out_meta,
     )
 
 
-def load_visit48_sidecar(path: Path | str) -> Visit48SidecarBundle:
+def load_visit48_sidecar(
+    path: Path | str,
+    *,
+    anchor_ids: Sequence[int] | None = None,
+    episode_id: str | None = None,
+    turn_id: int | None = None,
+    top_k_coda: int = 5,
+    skeleton_path: Path | str | None = None,
+) -> Visit48SidecarBundle:
     """Load a `portia-inkling-visit48-v1` `.safetensors` sidecar OR auto-dispatch a `D1` bundle."""
     from safetensors import safe_open
 
     sidecar_path = Path(path)
     if sidecar_path.is_dir():
         if (sidecar_path / "anchors.parquet").is_file() and (sidecar_path / "states.safetensors").is_file():
-            return load_visit48_from_d1_bundle(sidecar_path)
+            return load_visit48_from_d1_bundle(
+                sidecar_path,
+                anchor_ids=anchor_ids,
+                episode_id=episode_id,
+                turn_id=turn_id,
+                top_k_coda=top_k_coda,
+                skeleton_path=skeleton_path,
+            )
         raise FileNotFoundError(
             f"Directory {sidecar_path} does not contain both anchors.parquet and states.safetensors"
         )
@@ -545,7 +929,14 @@ def load_visit48_sidecar(path: Path | str) -> Visit48SidecarBundle:
         raise FileNotFoundError(f"Visit48 sidecar file not found: {sidecar_path}")
 
     if sidecar_path.name == "anchors.parquet":
-        return load_visit48_from_d1_bundle(sidecar_path.parent)
+        return load_visit48_from_d1_bundle(
+            sidecar_path.parent,
+            anchor_ids=anchor_ids,
+            episode_id=episode_id,
+            turn_id=turn_id,
+            top_k_coda=top_k_coda,
+            skeleton_path=skeleton_path,
+        )
 
     tensors: dict[str, Any] = {}
     with safe_open(str(sidecar_path), framework="pt", device="cpu") as reader:
@@ -556,7 +947,14 @@ def load_visit48_sidecar(path: Path | str) -> Visit48SidecarBundle:
             and sidecar_path.name == "states.safetensors"
             and (sidecar_path.parent / "anchors.parquet").is_file()
         ):
-            return load_visit48_from_d1_bundle(sidecar_path.parent)
+            return load_visit48_from_d1_bundle(
+                sidecar_path.parent,
+                anchor_ids=anchor_ids,
+                episode_id=episode_id,
+                turn_id=turn_id,
+                top_k_coda=top_k_coda,
+                skeleton_path=skeleton_path,
+            )
         for key in reader.keys():
             tensors[key] = reader.get_tensor(key)
 
@@ -568,12 +966,21 @@ def load_visit48_sidecar(path: Path | str) -> Visit48SidecarBundle:
     token_ids = tuple(int(x) for x in json.loads(meta.get("token_ids_json", "[]")))
     token_pieces = tuple(str(x) for x in json.loads(meta.get("token_pieces_json", "[]")))
     visit_steps = tuple(int(x) for x in json.loads(meta.get("visit_steps_json", "[]")))
+    tok_indices = tuple(
+        int(x)
+        for x in json.loads(meta.get("tok_indices_json", json.dumps(list(range(len(token_ids))))))
+    )
     model_id = str(meta.get("model_id", "thinkingmachines/Inkling-2-Mini"))
     coda_lens_mode = str(meta.get("coda_lens_mode", "legacy_norm_lm_head"))
     try:
         first_unforced_locus = int(meta.get("first_unforced_locus", "-1"))
     except ValueError:
         first_unforced_locus = -1
+
+    if "mid_knew_late_overwrote" not in tensors and "coda_top_logits" in tensors:
+        top_l = tensors["coda_top_logits"].float()
+        m_grid = (top_l[..., 0] - top_l[..., 1]) if int(top_l.shape[-1]) > 1 else top_l[..., 0]
+        tensors["mid_knew_late_overwrote"] = _compute_mid_knew_late_overwrote(m_grid, visit_steps)
 
     _validate_visit48_bundle_shapes(
         tensors,
@@ -591,5 +998,6 @@ def load_visit48_sidecar(path: Path | str) -> Visit48SidecarBundle:
         tensors=tensors,
         coda_lens_mode=coda_lens_mode,
         first_unforced_locus=first_unforced_locus,
+        tok_indices=tok_indices,
         metadata={str(k): str(v) for k, v in meta.items()},
     )
