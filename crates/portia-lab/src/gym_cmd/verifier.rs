@@ -3,7 +3,7 @@
 
 use super::error::{GymError, GymVerifierError};
 use super::manifest::{
-    compute_tests_dir_sha16, resolve_deepswe_task_tests_dir, DeepSweTaskSpec,
+    compute_tests_dir_sha16, resolve_deepswe_task_tests_dir, DeepSweTaskSpec, HeldOutVerifierSpec,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -552,7 +552,7 @@ pub async fn preflight_gym_containers(
 /// Mount `patch_path` into a fresh `--network none` verifier container, run `/tests/test.sh`,
 /// parse `reward.json` / `reward.txt`, and remove the verifier container (`0` `docker rmi`).
 pub async fn run_separate_verifier_container(
-    task: &DeepSweTaskSpec,
+    task: &HeldOutVerifierSpec,
     patch_path: &Path,
 ) -> Result<GymVerifierReceipt, GymVerifierError> {
     run_separate_verifier_container_with_tasks_dir(task, patch_path, None).await
@@ -561,7 +561,7 @@ pub async fn run_separate_verifier_container(
 /// Variant of [`run_separate_verifier_container`] accepting an optional explicit
 /// `--deepswe-tasks-dir` override (falling back to `PORTIA_DEEPSWE_TASKS_DIR`).
 pub async fn run_separate_verifier_container_with_tasks_dir(
-    task: &DeepSweTaskSpec,
+    task: &HeldOutVerifierSpec,
     patch_path: &Path,
     deepswe_tasks_dir: Option<&Path>,
 ) -> Result<GymVerifierReceipt, GymVerifierError> {
@@ -575,12 +575,12 @@ pub async fn run_separate_verifier_container_with_tasks_dir(
     let mut effective_image = task
         .verifier_image
         .clone()
-        .unwrap_or_else(|| task.task_image.clone());
+        .unwrap_or_else(|| task.base_task_image.clone());
 
     if let Some(tasks_root) = resolve_effective_deepswe_tasks_dir(deepswe_tasks_dir) {
         if let Some(candidate_tests) = resolve_deepswe_task_tests_dir(&tasks_root, &task.task_id) {
             effective_image =
-                ensure_cached_verifier_image(&task.task_id, &task.task_image, &candidate_tests)
+                ensure_cached_verifier_image(&task.task_id, &task.base_task_image, &candidate_tests)
                     .await?;
         }
     }

@@ -2,7 +2,7 @@
 //! and `--import-from-deepswe` importer (`ADR-04`).
 
 use super::error::GymManifestError;
-use super::partition::canonical_deepswe_113_vault;
+use super::partition::{canonical_deepswe_113_vault, extract_repo_slug};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -136,6 +136,92 @@ impl DeepSweTaskSpec {
         }
         Ok(())
     }
+
+    /// Project strictly the agent-visible subset of this task (`∀` parametricity: omits
+    /// `verifier_image`, `tests_dir_sha16`, `verifier_timeout_secs`, `fail_to_pass`, and
+    /// `pass_to_pass` so held-out test metadata cannot enter the `ActorScheduler` turn loop).
+    #[must_use]
+    pub fn agent_visible_spec(&self) -> AgentVisibleTaskSpec {
+        AgentVisibleTaskSpec {
+            task_id: self.task_id.clone(),
+            repo: extract_repo_slug(&self.task_id),
+            base_commit: self.base_git_rev.clone(),
+            agent_image: self.task_image.clone(),
+            workdir: self.workdir.clone(),
+            user_prompt: self.instruction_markdown.clone(),
+            agent_timeout_secs: self.agent_timeout_secs,
+            cpus: self.cpus,
+            memory_mb: self.memory_mb,
+        }
+    }
+
+    /// Project the held-out verifier subset of this task consumed exclusively by `verifier.rs`
+    /// after episode finalization (omitting `user_prompt` and agent turn parameters).
+    #[must_use]
+    pub fn held_out_verifier_spec(&self) -> HeldOutVerifierSpec {
+        let prefix = format!("portia-deepswe-verifier:{}-", self.task_id);
+        let tests_dir_sha16 = self
+            .verifier_image
+            .as_deref()
+            .and_then(|img| img.strip_prefix(&prefix))
+            .filter(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(str::to_owned);
+        HeldOutVerifierSpec {
+            task_id: self.task_id.clone(),
+            base_task_image: self.task_image.clone(),
+            verifier_image: self.verifier_image.clone(),
+            tests_dir_sha16,
+            fail_to_pass: Vec::new(),
+            pass_to_pass: Vec::new(),
+            workdir: self.workdir.clone(),
+            verifier_timeout_secs: self.verifier_timeout_secs,
+            cpus: self.cpus,
+            memory_mb: self.memory_mb,
+        }
+    }
+
+    /// Split into disjoint `(AgentVisibleTaskSpec, HeldOutVerifierSpec)` projections at the
+    /// runner boundary (`AgentVisibleTaskSpec ⊥ HeldOutVerifierSpec`).
+    #[must_use]
+    pub fn split_agent_and_verifier(&self) -> (AgentVisibleTaskSpec, HeldOutVerifierSpec) {
+        (self.agent_visible_spec(), self.held_out_verifier_spec())
+    }
+}
+
+/// Agent-visible projection of a `DeepSWE` task passed into the `ActorScheduler` turn loop.
+///
+/// By parametricity, omits `verifier_image`, `tests_dir_sha16`, `verifier_timeout_secs`,
+/// `fail_to_pass`, and `pass_to_pass` so held-out test metadata cannot leak into the episode loop.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentVisibleTaskSpec {
+    pub task_id: String,
+    pub repo: String,
+    pub base_commit: Option<String>,
+    pub agent_image: String,
+    pub workdir: String,
+    pub user_prompt: String,
+    pub agent_timeout_secs: u64,
+    pub cpus: u32,
+    pub memory_mb: u64,
+}
+
+/// Held-out verifier projection of a `DeepSWE` task passed exclusively to `verifier.rs` after
+/// episode completion (`AgentVisibleTaskSpec ⊥ HeldOutVerifierSpec`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldOutVerifierSpec {
+    pub task_id: String,
+    pub base_task_image: String,
+    pub verifier_image: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tests_dir_sha16: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fail_to_pass: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pass_to_pass: Vec<String>,
+    pub workdir: String,
+    pub verifier_timeout_secs: u64,
+    pub cpus: u32,
+    pub memory_mb: u64,
 }
 
 /// Frozen JSON manifest of imported `DeepSWE v1.1` tasks.

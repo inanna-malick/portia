@@ -701,7 +701,66 @@ class InklingJ4DmaOverlaysAndPatchscopesTests(unittest.TestCase):
             for p_entry in ps_out["passes"]:
                 self.assertEqual(len(p_entry["token_ids"]), 8)
 
-        # 5. Architectural boundary guards: `0` upward `qwen_worker` imports & `<= 8` `.py` files per directory!
+            # 4b. `reset_session()` MUST clear per-slot `overlay_key`, `sidecar_override`, and
+            #     `use_stock_overlay` (and unpin stale SHA overlays) so overlays never leak across episodes!
+            slot_stock_state = engine._kv_slots["slot_stock"]
+            slot_patch_state = engine._kv_slots["slot_patch"]
+            self.assertEqual(slot_stock_state.overlay_key, "stock")
+            self.assertIsNotNone(slot_stock_state.sidecar_override)
+            self.assertTrue(slot_stock_state.use_stock_overlay)
+            self.assertEqual(slot_patch_state.overlay_key, patch_sha)
+            self.assertIsNotNone(slot_patch_state.sidecar_override)
+            self.assertFalse(slot_patch_state.use_stock_overlay)
+
+            engine.resolve_slot_sidecar_bank(
+                slot_id="slot_patch", req={"use_stock_overlay": True}
+            )
+            self.assertEqual(slot_patch_state.overlay_key, "stock")
+            self.assertIs(slot_patch_state.sidecar_override, engine._stock_sidecar_bank)
+            self.assertTrue(slot_patch_state.use_stock_overlay)
+
+            engine.resolve_slot_sidecar_bank(
+                slot_id="slot_patch", req={"cartridge_blob_sha256": patch_sha}
+            )
+            self.assertEqual(slot_patch_state.overlay_key, patch_sha)
+            self.assertIsNotNone(slot_patch_state.sidecar_override)
+            self.assertFalse(slot_patch_state.use_stock_overlay)
+
+            for reset_slot_id in ("slot_stock", "slot_sham", "slot_patch"):
+                rst_out = handle_inkling_worker_request(
+                    engine,
+                    {"op": "reset_session", "kv_slot": reset_slot_id},
+                )
+                self.assertEqual(rst_out["status"], "prefilled")
+                st_after = engine._kv_slots[reset_slot_id]
+                self.assertIsNone(st_after.overlay_key)
+                self.assertIsNone(st_after.sidecar_override)
+                self.assertFalse(st_after.use_stock_overlay)
+                self.assertIs(
+                    engine.resolve_slot_sidecar_bank(slot_id=reset_slot_id, req={}),
+                    engine.sidecar_bank,
+                )
+
+        # 5. Architectural boundary guards: `0` upward `qwen_worker` imports, `0` `Python -> cargo build`
+        #    reverse-DAG subprocesses in production scripts, & `<= 8` `.py` files per directory!
+        for prod_py in [
+            *SCRIPTS_DIR.glob("*.py"),
+            *(p for pkg in ("worker_common", "inkling_worker", "inkling_lab", "qwen_worker", "garak_lab") for p in (SCRIPTS_DIR / pkg).rglob("*.py")),
+        ]:
+            src_txt = prod_py.read_text(encoding="utf-8")
+            tree_prod = ast.parse(src_txt, filename=str(prod_py))
+            for node in ast.walk(tree_prod):
+                if isinstance(node, ast.List) and len(node.elts) >= 2:
+                    lit_strs = [
+                        elt.value
+                        for elt in node.elts[:2]
+                        if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+                    ]
+                    self.assertNotEqual(
+                        lit_strs,
+                        ["cargo", "build"],
+                        f"Forbidden reverse-DAG `cargo build` subprocess in {prod_py}",
+                    )
         for root_pkg in ("worker_common", "inkling_worker"):
             for py_file in (SCRIPTS_DIR / root_pkg).rglob("*.py"):
                 tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))

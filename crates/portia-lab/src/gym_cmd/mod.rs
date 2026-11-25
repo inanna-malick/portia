@@ -19,8 +19,9 @@ pub use forensics::{
 };
 pub use manifest::{
     compute_dev_split_sha256, compute_tests_dir_sha16, import_deepswe_manifest,
-    load_gym_manifest_json, resolve_deepswe_task_tests_dir, DeepSweTaskManifest, DeepSweTaskSpec,
-    GymSuiteFilter, CANARY_5_TASK_IDS, DEEPSWE_MANIFEST_SCHEMA_VERSION, FROZEN_DEEPSWE_DEV30_SHA256,
+    load_gym_manifest_json, resolve_deepswe_task_tests_dir, AgentVisibleTaskSpec,
+    DeepSweTaskManifest, DeepSweTaskSpec, GymSuiteFilter, HeldOutVerifierSpec, CANARY_5_TASK_IDS,
+    DEEPSWE_MANIFEST_SCHEMA_VERSION, FROZEN_DEEPSWE_DEV30_SHA256,
 };
 pub use partition::{
     canonical_deepswe_113_vault, classify_repo_ecosystem, extract_repo_slug,
@@ -798,7 +799,7 @@ pub async fn run_actor_scheduler_gym_episode_with_options<P, W>(
     worker: &mut W,
     sandbox: JjSandbox<P>,
     episode_id: &str,
-    task: &DeepSweTaskSpec,
+    task: &AgentVisibleTaskSpec,
     cfg: &GymRunConfig,
     bpe_encoder: Arc<dyn PlainBpeEncoder>,
     trace_deck: Option<&GymTraceDeck>,
@@ -808,7 +809,7 @@ where
     P: GuestExecPort,
     W: WorkerTransport + ?Sized,
 {
-    let rewritten_goal = rewrite_prompt_git_to_jj(&task.instruction_markdown);
+    let rewritten_goal = rewrite_prompt_git_to_jj(&task.user_prompt);
     let base_rev = sandbox.base_git_rev().to_string();
 
     if let Some(deck) = trace_deck {
@@ -953,7 +954,7 @@ pub async fn run_actor_scheduler_gym_episode<P, W>(
     worker: &mut W,
     sandbox: JjSandbox<P>,
     episode_id: &str,
-    task: &DeepSweTaskSpec,
+    task: &AgentVisibleTaskSpec,
     cfg: &GymRunConfig,
     bpe_encoder: Arc<dyn PlainBpeEncoder>,
     trace_deck: Option<&GymTraceDeck>,
@@ -1035,8 +1036,11 @@ pub async fn run_single_gym_task_with_worker<W: WorkerTransport + ?Sized>(
     })?;
     verify_exo_static_bins_dir(verified_bins)?;
 
+    let (agent_spec, verifier_spec) = task.split_agent_and_verifier();
+    drop(task);
+
     let seq = GYM_CONTAINER_SEQ.fetch_add(1, Ordering::Relaxed);
-    let slug: String = task
+    let slug: String = agent_spec
         .task_id
         .chars()
         .map(|c| {
@@ -1049,11 +1053,11 @@ pub async fn run_single_gym_task_with_worker<W: WorkerTransport + ?Sized>(
         .take(36)
         .collect();
     let container_id = format!("portia-exo-task-{slug}-{}-{seq}", std::process::id());
-    let episode_id = format!("{}-{seq}", task.task_id);
-    let patch_path = artifacts_root.join(&task.task_id).join("model.patch");
+    let episode_id = format!("{}-{seq}", agent_spec.task_id);
+    let patch_path = artifacts_root.join(&agent_spec.task_id).join("model.patch");
 
-    let cpus_str = task.cpus.max(1).to_string();
-    let mem_str = format!("{}m", task.memory_mb.max(256));
+    let cpus_str = agent_spec.cpus.max(1).to_string();
+    let mem_str = format!("{}m", agent_spec.memory_mb.max(256));
     let eff_sweep_id = cfg
         .sweep_id
         .as_deref()
@@ -1081,12 +1085,12 @@ pub async fn run_single_gym_task_with_worker<W: WorkerTransport + ?Sized>(
         "--memory",
         &mem_str,
         "-w",
-        &task.workdir,
+        &agent_spec.workdir,
         "-v",
     ]);
     run_cmd.arg(format!("{}:/opt/exo/bin:ro", verified_bins.display()));
     run_cmd
-        .arg(&task.task_image)
+        .arg(&agent_spec.agent_image)
         .args(["sleep", "infinity"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1096,7 +1100,7 @@ pub async fn run_single_gym_task_with_worker<W: WorkerTransport + ?Sized>(
     if !launch_out.status.success() {
         let stderr_txt = String::from_utf8_lossy(&launch_out.stderr);
         return Err(GymVerifierError::ContainerExec {
-            task_id: task.task_id.clone(),
+            task_id: agent_spec.task_id.clone(),
             detail: format!(
                 "failed launching task container {container_id}: {}",
                 stderr_txt.trim()
@@ -1105,10 +1109,10 @@ pub async fn run_single_gym_task_with_worker<W: WorkerTransport + ?Sized>(
         .into());
     }
 
-    let initial_base_rev = task.base_git_rev.clone().unwrap_or_default();
+    let initial_base_rev = agent_spec.base_commit.clone().unwrap_or_default();
     let mut finalizer = Some(
-        GymEpisodeFinalizer::new(&task.task_id, &container_id, &initial_base_rev, &patch_path)
-            .with_workdir(&task.workdir),
+        GymEpisodeFinalizer::new(&agent_spec.task_id, &container_id, &initial_base_rev, &patch_path)
+            .with_workdir(&agent_spec.workdir),
     );
 
     let is_http = cfg
@@ -1124,7 +1128,7 @@ pub async fn run_single_gym_task_with_worker<W: WorkerTransport + ?Sized>(
     let eff_timeout_secs = cfg
         .agent_timeout_secs_override
         .filter(|&s| s > 0)
-        .unwrap_or(task.agent_timeout_secs)
+        .unwrap_or(agent_spec.agent_timeout_secs)
         .max(1);
     let timeout_dur = Duration::from_secs(eff_timeout_secs);
     let episode_deadline = Instant::now() + timeout_dur;
@@ -1176,13 +1180,19 @@ pub async fn run_single_gym_task_with_worker<W: WorkerTransport + ?Sized>(
     }
 
     let episode_body_res: Result<EpisodeBodyOutcome, GymError> = async {
-        let _resolved_base =
-            finalizer::reset_container_workspace_to_base_rev(&container_id, &task.workdir, &initial_base_rev)
-                .await?;
+        let _resolved_base = finalizer::reset_container_workspace_to_base_rev(
+            &container_id,
+            &agent_spec.workdir,
+            &initial_base_rev,
+        )
+        .await?;
         let guest_bin = Path::new("/opt/exo/bin/portia-exo-guest");
-        let guest_client =
-            ContainerGuestClient::connect_docker_exec(&container_id, &task.workdir, guest_bin)
-                .await?;
+        let guest_client = ContainerGuestClient::connect_docker_exec(
+            &container_id,
+            &agent_spec.workdir,
+            guest_bin,
+        )
+        .await?;
         let sandbox = JjSandbox::init_or_attach(guest_client, WorkspaceLease::default()).await?;
         if let Some(ref mut fin) = finalizer {
             fin.set_base_git_rev(sandbox.base_git_rev());
@@ -1192,7 +1202,7 @@ pub async fn run_single_gym_task_with_worker<W: WorkerTransport + ?Sized>(
             &mut **worker_lease,
             sandbox,
             &episode_id,
-            &task,
+            &agent_spec,
             cfg,
             Arc::clone(&bpe_encoder),
             trace_deck,
@@ -1215,7 +1225,8 @@ pub async fn run_single_gym_task_with_worker<W: WorkerTransport + ?Sized>(
         let mut visit48_sidecar_path: Option<PathBuf> = None;
         if let Some(ref sidecar_dir) = cfg.visit48_sidecar_dir {
             std::fs::create_dir_all(sidecar_dir)?;
-            let sidecar_target = sidecar_dir.join(format!("{}.visit48.safetensors", task.task_id));
+            let sidecar_target =
+                sidecar_dir.join(format!("{}.visit48.safetensors", agent_spec.task_id));
             let all_visits: Vec<VisitStepIndex> = (0usize..48).map(VisitStepIndex::new).collect();
             let flattened = flatten_token_tape(&receipt.final_root_context_tree);
             let root_slot = ActorSchedulerConfig {
@@ -1250,7 +1261,7 @@ pub async fn run_single_gym_task_with_worker<W: WorkerTransport + ?Sized>(
             .await;
             let pre_exported = finalizer::export_clean_container_patch(
                 &container_id,
-                &task.workdir,
+                &agent_spec.workdir,
                 sb.base_git_rev(),
             )
             .await?;
@@ -1260,7 +1271,7 @@ pub async fn run_single_gym_task_with_worker<W: WorkerTransport + ?Sized>(
             std::fs::write(&patch_path, &pre_exported.unified_diff)?;
 
             let ver_rec = run_separate_verifier_container_with_tasks_dir(
-                &task,
+                &verifier_spec,
                 &patch_path,
                 cfg.deepswe_tasks_dir.as_deref(),
             )
@@ -1368,7 +1379,7 @@ pub async fn run_single_gym_task_with_worker<W: WorkerTransport + ?Sized>(
         Some(vr) => Some(vr),
         None => Some(
             run_separate_verifier_container_with_tasks_dir(
-                &task,
+                &verifier_spec,
                 &patch_receipt.patch_path,
                 cfg.deepswe_tasks_dir.as_deref(),
             )
@@ -1405,7 +1416,7 @@ pub async fn run_single_gym_task_with_worker<W: WorkerTransport + ?Sized>(
         write_episode_anchors_parquet(
             bundle_dir,
             &episode_id,
-            &task.task_id,
+            &agent_spec.task_id,
             cfg.arm,
             &[ExoAnchorKind::CotEndHandoff],
             &receipt.turn_records,
@@ -1414,7 +1425,7 @@ pub async fn run_single_gym_task_with_worker<W: WorkerTransport + ?Sized>(
         if let Some(passed) = episode_passed {
             let _ = backfill_episode_h0_pass_parquet(
                 bundle_dir,
-                Some(&task.task_id),
+                Some(&agent_spec.task_id),
                 Some(&episode_id),
                 passed,
             )?;
@@ -1426,7 +1437,7 @@ pub async fn run_single_gym_task_with_worker<W: WorkerTransport + ?Sized>(
         &receipt.final_root_epistemic,
     );
     let mut packet = build_gym_forensic_packet(
-        &task.task_id,
+        &agent_spec.task_id,
         receipt.total_turns_executed,
         receipt.final_root_epistemic,
         patch_receipt,

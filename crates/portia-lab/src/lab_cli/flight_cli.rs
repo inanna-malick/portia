@@ -321,7 +321,7 @@ fn try_connect_optional_flight_worker(
 }
 
 async fn launch_warm_deepswe_container(
-    task: &crate::gym_cmd::DeepSweTaskSpec,
+    task: &crate::gym_cmd::AgentVisibleTaskSpec,
     flight_id: &str,
     verified_bins: &Path,
 ) -> Result<ContainerId, GymError> {
@@ -367,7 +367,7 @@ async fn launch_warm_deepswe_container(
             "-v",
         ])
         .arg(format!("{}:/opt/exo/bin:ro", verified_bins.display()))
-        .arg(&task.task_image)
+        .arg(&task.agent_image)
         .args(["sleep", "infinity"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -542,29 +542,32 @@ pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
                     worker_cmd.as_deref(),
                 )?;
                 run_on_lab_runtime(async move {
+                    let mut agent_spec = task.agent_visible_spec();
                     let container_id =
-                        launch_warm_deepswe_container(&task, &eff_fid, &verified_bins).await?;
+                        launch_warm_deepswe_container(&agent_spec, &eff_fid, &verified_bins)
+                            .await?;
                     let mut container_guard = ContainerDropGuard::new(container_id.clone());
 
-                    let init_base = task.base_git_rev.as_deref().unwrap_or("");
+                    let init_base = agent_spec.base_commit.as_deref().unwrap_or("");
                     let resolved_base = reset_container_workspace_to_base_rev(
                         container_id.as_str(),
-                        &task.workdir,
+                        &agent_spec.workdir,
                         init_base,
                     )
                     .await?;
                     let guest_client = ContainerGuestClient::connect_docker_exec(
                         container_id.as_str(),
-                        &task.workdir,
+                        &agent_spec.workdir,
                         Path::new("/opt/exo/bin/portia-exo-guest"),
                     )
                     .await?;
                     let sandbox =
                         JjSandbox::init_or_attach(guest_client, WorkspaceLease::default()).await?;
 
-                    let mut task_with_rev = task.clone();
+                    agent_spec.base_commit = Some(resolved_base.clone());
+                    let mut task_with_rev = task;
                     task_with_rev.base_git_rev = Some(resolved_base);
-                    let goal_md = rewrite_prompt_git_to_jj(&task_with_rev.instruction_markdown);
+                    let goal_md = rewrite_prompt_git_to_jj(&agent_spec.user_prompt);
                     let target = FlightTargetSpec::DeepSweContainer {
                         manifest_json: Some(manifest_path),
                         task: task_with_rev,

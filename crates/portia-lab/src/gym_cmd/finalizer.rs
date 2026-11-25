@@ -4,8 +4,12 @@
 //! strict `docker rm -f -v` container cleanup (`0` `docker rmi`, `ADR-04`).
 
 use super::error::GymFinalizerError;
-use portia_core::exo::{ExportedWorkspacePatch, PatchExportOrigin};
-use portia_exo::sandbox::TRACKED_GIT_EXCLUDE_PATTERNS;
+use portia_core::exo::ExportedWorkspacePatch;
+pub use portia_exo::sandbox::sanitize_unified_git_patch;
+use portia_exo::sandbox::{
+    archive_vcs_replay_tar_gz, export_clean_workspace_patch, preinit_reset_workspace,
+    restore_vcs_replay_tar_gz, EXIT_CODE_MISSING_JJ_DIR,
+};
 use portia_exo::{ContainerGuestClient, JjSandbox};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -28,267 +32,6 @@ pub const MAX_PATCH_FILE_BYTES: usize = 1_048_576;
 /// Canonical `.jj` op-log + Git object replay archive filename (`D5`).
 pub const JJ_REPLAY_ARCHIVE_FILENAME: &str = "vcs_replay.jj.tar.gz";
 
-const WORKSPACE_BASE_RESET_SCRIPT: &str = r#"
-set -eu
-BASE_REV="$1"
-CTL_ROOT="$2"
-shift 2
-git config --global --add safe.directory "$PWD" >/dev/null 2>&1 || true
-if [ -n "$BASE_REV" ]; then
-  rm -rf .jj .exo_workspaces "$CTL_ROOT"
-  git checkout -f "$BASE_REV" >/dev/null 2>&1
-  git reset --hard "$BASE_REV" >/dev/null 2>&1
-  git clean -fd -e node_modules -e '**/node_modules' -e .venv -e venv >/dev/null 2>&1
-fi
-GIT_DIR=$(git rev-parse --git-dir)
-mkdir -p "$GIT_DIR/info"
-RESOLVED_BASE=$(git rev-parse HEAD)
-printf '%s\n' "$RESOLVED_BASE" > "$GIT_DIR/info/exo_base_rev"
-EXCLUDE_FILE="$GIT_DIR/info/exclude"
-touch "$EXCLUDE_FILE"
-for PAT in "$@"; do
-  if ! grep -Fqx "$PAT" "$EXCLUDE_FILE" 2>/dev/null; then
-    printf '\n%s\n' "$PAT" >> "$EXCLUDE_FILE"
-  fi
-done
-printf '%s\n' "$RESOLVED_BASE"
-"#;
-
-const JJ_REPLAY_TAR_SCRIPT: &str = r#"
-set -eu
-if [ ! -d .jj ]; then
-  exit 44
-fi
-JJ_BIN=""
-if command -v jj >/dev/null 2>&1; then
-  JJ_BIN="jj"
-elif [ -x /opt/exo/bin/jj ]; then
-  JJ_BIN="/opt/exo/bin/jj"
-fi
-if [ -n "$JJ_BIN" ]; then
-  "$JJ_BIN" --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --config 'snapshot.max-new-file-size="64MiB"' log --no-graph -r @ -T 'commit_id' >/dev/null 2>&1 || true
-  "$JJ_BIN" --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --ignore-working-copy git export --quiet >/dev/null 2>&1 || true
-fi
-rm -f .jj/exo_head_tree.tar
-set -- .jj
-for P in .git/HEAD .git/config .git/info .git/refs .git/packed-refs .git/shallow; do
-  if [ -e "$P" ]; then
-    set -- "$@" "$P"
-  fi
-done
-NEED_TREE_FALLBACK=0
-if [ -d .git/objects ]; then
-  for OBJ in .git/objects/*; do
-    [ -e "$OBJ" ] || continue
-    BASE="${OBJ##*/}"
-    if [ "$BASE" = "pack" ]; then
-      PACK_KB=$(du -sk "$OBJ" 2>/dev/null | cut -f1 || echo 9999999)
-      if [ "${PACK_KB:-9999999}" -lt 524288 ]; then
-        set -- "$@" "$OBJ"
-      else
-        NEED_TREE_FALLBACK=1
-      fi
-    else
-      set -- "$@" "$OBJ"
-    fi
-  done
-fi
-if [ "$NEED_TREE_FALLBACK" = "1" ]; then
-  git archive --format=tar HEAD > .jj/exo_head_tree.tar 2>/dev/null || true
-fi
-tar -czf - "$@"
-rm -f .jj/exo_head_tree.tar
-"#;
-
-const CLEAN_PATCH_EXPORT_SCRIPT: &str = r#"
-set -eu
-BASE_REV="${1:-}"
-CTL_ROOT="${2:-}"
-git config --global --add safe.directory "$PWD" >/dev/null 2>&1 || true
-GIT_DIR=$(git rev-parse --git-dir)
-if [ -z "$BASE_REV" ]; then
-  if [ -f "$GIT_DIR/info/exo_base_rev" ]; then
-    BASE_REV=$(tr -d ' \t\r\n' < "$GIT_DIR/info/exo_base_rev")
-  else
-    BASE_REV=$(git rev-parse HEAD)
-  fi
-fi
-BASE_REV=$(git rev-parse "${BASE_REV}^{commit}")
-REPO_ROOT="$PWD"
-
-JJ_BIN=""
-if command -v jj >/dev/null 2>&1; then
-  JJ_BIN="jj"
-elif [ -x /opt/exo/bin/jj ]; then
-  JJ_BIN="/opt/exo/bin/jj"
-fi
-
-is_excluded_rel_path() {
-  REL="$1"
-  MODE="$2"
-  case "$REL" in
-    .jj|.jj/*|.exo_*|*/.exo_*|node_modules|node_modules/*|*/node_modules/*|.venv|.venv/*|*.test|*.out|__debug_bin*|*/__debug_bin*|*.orig|*.rej|*.bak)
-      return 0
-      ;;
-  esac
-  if [ "$MODE" = "tier2" ]; then
-    case "$REL" in
-      repro*|scratch*|debug*|tmp_*|temp_*|_scratch*|test_scratch*|test_repro*|a.out|core|target/*|dist/*)
-        return 0
-        ;;
-    esac
-  fi
-  return 1
-}
-
-has_conflict_markers_file() {
-  grep -Eq '^(<<<<<<<|>>>>>>>|%%%%%%% )' "$1" 2>/dev/null
-}
-
-diff_commit_clean() {
-  TARGET_COMMIT="$1"
-  OUT_FILE="$2"
-  : > "$OUT_FILE"
-  TAB=$(printf '\t')
-  NUMSTAT_TMP=$(mktemp)
-  git -c core.quotePath=false diff --no-ext-diff --no-renames --numstat "$BASE_REV" "$TARGET_COMMIT" > "$NUMSTAT_TMP"
-  while IFS="$TAB" read -r ADDED DELETED REL_PATH; do
-    [ -n "$REL_PATH" ] || continue
-    if [ "$ADDED" = "-" ] || [ "$DELETED" = "-" ]; then
-      continue
-    fi
-    if is_excluded_rel_path "$REL_PATH" "tier1"; then
-      continue
-    fi
-    if git cat-file -e "${TARGET_COMMIT}:${REL_PATH}" 2>/dev/null; then
-      BLOB_SZ=$(git cat-file -s "${TARGET_COMMIT}:${REL_PATH}" 2>/dev/null || echo 9999999)
-      if [ "${BLOB_SZ:-9999999}" -gt 1048576 ]; then
-        continue
-      fi
-      if git cat-file -p "${TARGET_COMMIT}:${REL_PATH}" | grep -Eq '^(<<<<<<<|>>>>>>>|%%%%%%% )'; then
-        continue
-      fi
-    fi
-    git -c core.quotePath=false diff --no-ext-diff --no-renames "$BASE_REV" "$TARGET_COMMIT" -- "$REL_PATH" >> "$OUT_FILE"
-  done < "$NUMSTAT_TMP"
-  rm -f "$NUMSTAT_TMP"
-}
-
-diff_worktree_clean() {
-  WS_REL="$1"
-  OUT_FILE="$2"
-  : > "$OUT_FILE"
-  case "$WS_REL" in
-    /*) ABS_WS="$WS_REL" ;;
-    .)  ABS_WS="$REPO_ROOT" ;;
-    *)  ABS_WS="$REPO_ROOT/$WS_REL" ;;
-  esac
-  TMP_IDX=$(mktemp)
-  GIT_INDEX_FILE="$TMP_IDX" git read-tree "$BASE_REV"
-  GIT_WORK_TREE="$ABS_WS" GIT_INDEX_FILE="$TMP_IDX" git add -u >/dev/null 2>&1 || true
-
-  UNTRACKED_TMP=$(mktemp)
-  GIT_WORK_TREE="$ABS_WS" GIT_INDEX_FILE="$TMP_IDX" git -c core.quotePath=false ls-files --others --exclude-standard > "$UNTRACKED_TMP" 2>/dev/null || true
-  while IFS= read -r U_REL; do
-    [ -n "$U_REL" ] || continue
-    if is_excluded_rel_path "$U_REL" "tier2"; then
-      continue
-    fi
-    FULL_P="$ABS_WS/$U_REL"
-    if [ -f "$FULL_P" ] && [ ! -L "$FULL_P" ]; then
-      F_SZ=$(wc -c < "$FULL_P" | tr -d ' ')
-      if [ "${F_SZ:-9999999}" -le 1048576 ] && ! has_conflict_markers_file "$FULL_P"; then
-        GIT_WORK_TREE="$ABS_WS" GIT_INDEX_FILE="$TMP_IDX" git add -- "$U_REL" >/dev/null 2>&1 || true
-      fi
-    fi
-  done < "$UNTRACKED_TMP"
-  rm -f "$UNTRACKED_TMP"
-
-  TAB=$(printf '\t')
-  NUMSTAT_TMP=$(mktemp)
-  GIT_INDEX_FILE="$TMP_IDX" git -c core.quotePath=false diff --no-ext-diff --no-renames --cached --numstat "$BASE_REV" > "$NUMSTAT_TMP"
-  while IFS="$TAB" read -r ADDED DELETED REL_PATH; do
-    [ -n "$REL_PATH" ] || continue
-    if [ "$ADDED" = "-" ] || [ "$DELETED" = "-" ]; then
-      continue
-    fi
-    if is_excluded_rel_path "$REL_PATH" "tier2"; then
-      continue
-    fi
-    FULL_P="$ABS_WS/$REL_PATH"
-    if [ -f "$FULL_P" ]; then
-      F_SZ=$(wc -c < "$FULL_P" | tr -d ' ')
-      if [ "${F_SZ:-9999999}" -gt 1048576 ] || has_conflict_markers_file "$FULL_P"; then
-        continue
-      fi
-    fi
-    GIT_INDEX_FILE="$TMP_IDX" git -c core.quotePath=false diff --no-ext-diff --no-renames --cached "$BASE_REV" -- "$REL_PATH" >> "$OUT_FILE"
-  done < "$NUMSTAT_TMP"
-  rm -f "$NUMSTAT_TMP" "$TMP_IDX"
-}
-
-extract_workspace_patch() {
-  WS_REL="$1"
-  OUT_FILE="$2"
-  USED_JJ=0
-  if [ -d .jj ] && [ -n "$JJ_BIN" ] && [ -d "$WS_REL/.jj" ]; then
-    STATE=$(cd "$WS_REL" && "$JJ_BIN" --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --config 'snapshot.max-new-file-size="64MiB"' log --no-graph -r @ -T 'if(conflict, "CONFLICT", commit_id)' 2>/dev/null || echo "")
-    "$JJ_BIN" --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --ignore-working-copy git export --quiet >/dev/null 2>&1 || true
-    if [ "$STATE" = "CONFLICT" ]; then
-      STATE=$(cd "$WS_REL" && "$JJ_BIN" --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --ignore-working-copy log --no-graph -r 'heads(@- & ~conflicts())' --limit 1 -T 'commit_id' 2>/dev/null || echo "")
-    fi
-    if [ -n "$STATE" ] && [ "$STATE" != "CONFLICT" ] && git cat-file -e "${STATE}^{commit}" 2>/dev/null; then
-      diff_commit_clean "$STATE" "$OUT_FILE"
-      USED_JJ=1
-    fi
-  fi
-  if [ "$USED_JJ" = "0" ]; then
-    diff_worktree_clean "$WS_REL" "$OUT_FILE"
-    return 2
-  fi
-  return 0
-}
-
-ROOT_PATCH=$(mktemp)
-PATCH_ORIGIN="tier1_root"
-if extract_workspace_patch "." "$ROOT_PATCH"; then
-  PATCH_ORIGIN="tier1_root"
-else
-  PATCH_ORIGIN="tier2_fallback"
-fi
-
-if [ ! -s "$ROOT_PATCH" ] && { [ -d .exo_workspaces ] || { [ -n "$CTL_ROOT" ] && [ -d "$CTL_ROOT/ws" ]; }; }; then
-  TMP_SALVAGE=$(mktemp -d)
-  if git worktree add --detach --quiet "$TMP_SALVAGE" "$BASE_REV" >/dev/null 2>&1; then
-    SALVAGED_ANY=0
-    SALVAGED_COUNT=0
-    CHILD_PATCH=$(mktemp)
-    for CHILD_DIR in .exo_workspaces/* ${CTL_ROOT:+"$CTL_ROOT"/ws/*}; do
-      [ -d "$CHILD_DIR" ] || continue
-      extract_workspace_patch "$CHILD_DIR" "$CHILD_PATCH" || true
-      if [ -s "$CHILD_PATCH" ] && git -C "$TMP_SALVAGE" apply --check "$CHILD_PATCH" >/dev/null 2>&1; then
-        git -C "$TMP_SALVAGE" apply "$CHILD_PATCH" >/dev/null 2>&1
-        SALVAGED_ANY=1
-        SALVAGED_COUNT=$((SALVAGED_COUNT + 1))
-      fi
-    done
-    rm -f "$CHILD_PATCH"
-    if [ "$SALVAGED_ANY" = "1" ]; then
-      git -C "$TMP_SALVAGE" add -A
-      git -C "$TMP_SALVAGE" -c core.quotePath=false diff --no-ext-diff --no-renames --cached "$BASE_REV" > "$ROOT_PATCH"
-      PATCH_ORIGIN="child_salvage:${SALVAGED_COUNT}"
-    fi
-    git worktree remove --force "$TMP_SALVAGE" >/dev/null 2>&1 || rm -rf "$TMP_SALVAGE"
-  else
-    rm -rf "$TMP_SALVAGE"
-  fi
-fi
-
-printf 'EXO_PATCH_ORIGIN=%s\n' "$PATCH_ORIGIN" >&2
-cat "$ROOT_PATCH"
-rm -f "$ROOT_PATCH"
-"#;
-
 /// Patch salvage receipt emitted by [`GymEpisodeFinalizer::finalize_shielded`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FinalizedPatchReceipt {
@@ -302,81 +45,27 @@ pub struct FinalizedPatchReceipt {
     pub jj_replay_archive_path: Option<PathBuf>,
 }
 
-/// Pure-Rust belt-and-suspenders sanitizer stripping any `diff --git` file section that contains
-/// binary hunks (`GIT binary patch`, `Binary files ... differ`, NUL bytes), exceeds `1 MiB`,
-/// touches `.jj/` / `.exo_*`, or introduces Git/Jujutsu conflict markers (`<<<<<<<`, `%%%%%%%`, `>>>>>>>`).
-#[must_use]
-pub fn sanitize_unified_git_patch(raw_patch: &[u8]) -> Vec<u8> {
-    if raw_patch.is_empty() {
-        return Vec::new();
+fn build_container_guest_vcs_args(
+    workdir: &str,
+    container_id: &str,
+    subcmd: &str,
+    base_git_rev: Option<&str>,
+) -> Vec<String> {
+    let mut args = vec![
+        "exec".to_string(),
+        "-w".to_string(),
+        workdir.to_string(),
+        container_id.to_string(),
+        CONTAINER_GUEST_BIN.to_string(),
+        subcmd.to_string(),
+        "--workspace-root".to_string(),
+        workdir.to_string(),
+    ];
+    if let Some(rev) = base_git_rev.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--base-rev".to_string());
+        args.push(rev.to_string());
     }
-    let Ok(text) = std::str::from_utf8(raw_patch) else {
-        return Vec::new();
-    };
-    let mut kept = String::with_capacity(text.len());
-    let mut cursor = text;
-    while !cursor.is_empty() {
-        let Some(rel_start) = (if cursor.starts_with("diff --git ") {
-            Some(0)
-        } else {
-            cursor.find("\ndiff --git ").map(|i| i + 1)
-        }) else {
-            break;
-        };
-        let block_rest = &cursor[rel_start..];
-        let (block, next_cursor) = match block_rest[11..].find("\ndiff --git ") {
-            Some(next_rel) => {
-                let split_at = 11 + next_rel + 1;
-                (&block_rest[..split_at], &block_rest[split_at..])
-            }
-            None => (block_rest, ""),
-        };
-        cursor = next_cursor;
-
-        if should_keep_diff_section(block) {
-            kept.push_str(block);
-            if !kept.ends_with('\n') {
-                kept.push('\n');
-            }
-        }
-    }
-    kept.into_bytes()
-}
-
-fn should_keep_diff_section(section: &str) -> bool {
-    if section.is_empty() || section.len() > MAX_PATCH_FILE_BYTES {
-        return false;
-    }
-    if section.as_bytes().contains(&0u8)
-        || section.contains("\nGIT binary patch\n")
-        || section.contains("\nBinary files ")
-    {
-        return false;
-    }
-    let first_line = section.lines().next().unwrap_or("");
-    if let Some(b_path) = first_line.rsplit_once(" b/").map(|(_, right)| right.trim()) {
-        if b_path == ".jj"
-            || b_path.starts_with(".jj/")
-            || b_path.starts_with(".exo_")
-            || b_path.contains("/.exo_")
-        {
-            return false;
-        }
-    }
-    for line in section.lines().skip(1) {
-        if line.starts_with("+++ ") || line.starts_with("--- ") {
-            continue;
-        }
-        if let Some(body) = line.strip_prefix('+').or_else(|| line.strip_prefix(' ')) {
-            if body.starts_with("<<<<<<<")
-                || body.starts_with(">>>>>>>")
-                || body.starts_with("%%%%%%% ")
-            {
-                return false;
-            }
-        }
-    }
-    true
+    args
 }
 
 /// Reset a local git workspace cleanly to `base_git_rev` in pure Rust (`gix` + `jj_lib::gitignore`),
@@ -386,69 +75,27 @@ pub fn reset_local_git_workspace_to_base_rev(
     workspace_root: &Path,
     base_git_rev: &str,
 ) -> Result<String, GymFinalizerError> {
-    crate::host_vcs::reset_local_git_workspace_to_base_rev_pure(workspace_root, base_git_rev)
+    let trimmed = base_git_rev.trim();
+    let opt_rev = (!trimmed.is_empty()).then_some(trimmed);
+    preinit_reset_workspace(workspace_root, opt_rev)
+        .map(|sha| sha.as_str().to_owned())
+        .map_err(|detail| GymFinalizerError::PatchExportFailed {
+            container_id: workspace_root.display().to_string(),
+            detail,
+        })
 }
 
-/// Reset a running task container's `workdir` cleanly to `base_git_rev` (`git checkout -f`,
-/// `git reset --hard`, `git clean -fd` preserving `node_modules`/`.venv`) and seed `.git/info/exclude`
-/// before `JjSandbox::init_or_attach` so Turn 0 never inherits dirty `DeepSWE` image commits (`ADR-04`).
+/// Reset a running task container's `workdir` cleanly to `base_git_rev` via static-musl
+/// `/opt/exo/bin/portia-exo-guest preinit-reset` (failing closed if `/opt/exo/bin/portia-exo-guest`
+/// is missing or returns an error) before `JjSandbox::init_or_attach` so Turn 0 never inherits
+/// dirty `DeepSWE` image commits (`ADR-04`).
 pub async fn reset_container_workspace_to_base_rev(
     container_id: &str,
     workdir: &str,
     base_git_rev: &str,
 ) -> Result<String, GymFinalizerError> {
-    let ctl_root = portia_exo::sandbox::exo_control_root_for_repo(Path::new(workdir));
-    let trimmed_base = base_git_rev.trim();
-
-    // Prefer static-musl `/opt/exo/bin/portia-exo-guest preinit-reset` when supported by the staged binary.
-    if let Ok(Ok(guest_out)) = tokio::time::timeout(
-        CONTAINER_PREINIT_TIMEOUT,
-        Command::new("docker")
-            .args([
-                "exec",
-                "-w",
-                workdir,
-                container_id,
-                CONTAINER_GUEST_BIN,
-                "preinit-reset",
-                trimmed_base,
-            ])
-            .kill_on_drop(true)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .output(),
-    )
-    .await
-    {
-        if guest_out.status.success() {
-            if let Some(hex) = String::from_utf8_lossy(&guest_out.stdout)
-                .lines()
-                .rev()
-                .map(str::trim)
-                .find(|l| l.len() >= 7 && l.bytes().all(|b| b.is_ascii_hexdigit()))
-            {
-                return Ok(hex.to_string());
-            }
-        }
-    }
-
-    let mut cmd_args = Vec::with_capacity(8 + TRACKED_GIT_EXCLUDE_PATTERNS.len());
-    cmd_args.extend([
-        "exec".to_string(),
-        "-w".to_string(),
-        workdir.to_string(),
-        container_id.to_string(),
-        "sh".to_string(),
-        "-c".to_string(),
-        WORKSPACE_BASE_RESET_SCRIPT.to_string(),
-        "exo-preinit".to_string(),
-        trimmed_base.to_string(),
-        ctl_root.display().to_string(),
-    ]);
-    for pat in TRACKED_GIT_EXCLUDE_PATTERNS {
-        cmd_args.push(pat.to_string());
-    }
+    let cmd_args =
+        build_container_guest_vcs_args(workdir, container_id, "preinit-reset", Some(base_git_rev));
     let fut = Command::new("docker")
         .args(&cmd_args)
         .kill_on_drop(true)
@@ -462,64 +109,64 @@ pub async fn reset_container_workspace_to_base_rev(
         Ok(Err(e)) => {
             return Err(GymFinalizerError::PatchExportFailed {
                 container_id: container_id.to_string(),
-                detail: format!("failed spawning container pre-init reset: {e}"),
+                detail: format!(
+                    "failed spawning `{CONTAINER_GUEST_BIN} preinit-reset`: {e}"
+                ),
             });
         }
         Err(_) => {
             return Err(GymFinalizerError::PatchExportFailed {
                 container_id: container_id.to_string(),
                 detail: format!(
-                    "container pre-init reset timed out after {}s",
+                    "`{CONTAINER_GUEST_BIN} preinit-reset` timed out after {}s",
                     CONTAINER_PREINIT_TIMEOUT.as_secs()
                 ),
             });
         }
     };
+
     if !out.status.success() {
         return Err(GymFinalizerError::PatchExportFailed {
             container_id: container_id.to_string(),
             detail: format!(
-                "container pre-init reset to {base_git_rev:?} failed: {}",
+                "`{CONTAINER_GUEST_BIN} preinit-reset` to {base_git_rev:?} failed (exit {:?}): {}",
+                out.status.code(),
                 String::from_utf8_lossy(&out.stderr).trim()
             ),
         });
     }
-    Ok(String::from_utf8_lossy(&out.stdout)
+
+    String::from_utf8_lossy(&out.stdout)
         .lines()
         .rev()
         .map(str::trim)
-        .find(|l| !l.is_empty())
-        .unwrap_or("")
-        .to_string())
-}
-
-fn parse_patch_origin_from_stderr(stderr_bytes: &[u8]) -> PatchExportOrigin {
-    let stderr_txt = String::from_utf8_lossy(stderr_bytes);
-    let Some(raw_tag) = stderr_txt
-        .lines()
-        .rev()
-        .find_map(|l| l.trim().strip_prefix("EXO_PATCH_ORIGIN="))
-    else {
-        return PatchExportOrigin::FinalizedRootCommit;
-    };
-    if raw_tag == "tier1_root" {
-        PatchExportOrigin::FinalizedRootCommit
-    } else if let Some(count_str) = raw_tag.strip_prefix("child_salvage:") {
-        PatchExportOrigin::UnmergedChildSalvage {
-            child_count: count_str.parse::<usize>().unwrap_or(1).max(1),
-        }
-    } else if raw_tag == "child_salvage" {
-        PatchExportOrigin::UnmergedChildSalvage { child_count: 1 }
-    } else {
-        PatchExportOrigin::WorkingTreeFallback
-    }
+        .find(|l| l.len() >= 7 && l.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(str::to_owned)
+        .ok_or_else(|| GymFinalizerError::PatchExportFailed {
+            container_id: container_id.to_string(),
+            detail: format!(
+                "`{CONTAINER_GUEST_BIN} preinit-reset` returned invalid commit SHA output: {:?}",
+                String::from_utf8_lossy(&out.stdout).trim()
+            ),
+        })
 }
 
 pub(crate) fn export_clean_local_patch(
     workspace_root: &Path,
     base_git_rev: &str,
 ) -> Result<ExportedWorkspacePatch, GymFinalizerError> {
-    crate::host_vcs::export_clean_local_patch_pure(workspace_root, base_git_rev)
+    let trimmed = base_git_rev.trim();
+    let opt_rev = (!trimmed.is_empty()).then_some(trimmed);
+    let exported = export_clean_workspace_patch(workspace_root, opt_rev).map_err(|detail| {
+        GymFinalizerError::PatchExportFailed {
+            container_id: workspace_root.display().to_string(),
+            detail,
+        }
+    })?;
+    Ok(ExportedWorkspacePatch {
+        unified_diff: sanitize_unified_git_patch(&exported.unified_diff),
+        origin: exported.origin,
+    })
 }
 
 pub(crate) async fn export_clean_container_patch(
@@ -527,54 +174,14 @@ pub(crate) async fn export_clean_container_patch(
     workdir: &str,
     base_git_rev: &str,
 ) -> Result<ExportedWorkspacePatch, GymFinalizerError> {
-    let ctl_root = portia_exo::sandbox::exo_control_root_for_repo(Path::new(workdir));
-    let ctl_str = ctl_root.display().to_string();
-
-    if let Ok(Ok(guest_out)) = tokio::time::timeout(
-        TIER2_SALVAGE_TIMEOUT,
-        Command::new("docker")
-            .args([
-                "exec",
-                "-w",
-                workdir,
-                container_id,
-                CONTAINER_GUEST_BIN,
-                "export-clean-patch",
-                base_git_rev,
-                &ctl_str,
-            ])
-            .kill_on_drop(true)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .output(),
-    )
-    .await
-    {
-        if guest_out.status.success() && !guest_out.stdout.is_empty() {
-            if let Ok(parsed) = serde_json::from_slice::<ExportedWorkspacePatch>(&guest_out.stdout)
-            {
-                return Ok(ExportedWorkspacePatch {
-                    unified_diff: sanitize_unified_git_patch(&parsed.unified_diff),
-                    origin: parsed.origin,
-                });
-            }
-        }
-    }
-
+    let cmd_args = build_container_guest_vcs_args(
+        workdir,
+        container_id,
+        "export-clean-patch",
+        Some(base_git_rev),
+    );
     let fut = Command::new("docker")
-        .args([
-            "exec",
-            "-w",
-            workdir,
-            container_id,
-            "sh",
-            "-c",
-            CLEAN_PATCH_EXPORT_SCRIPT,
-            "exo-salvage",
-            base_git_rev,
-            &ctl_str,
-        ])
+        .args(&cmd_args)
         .kill_on_drop(true)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -586,14 +193,16 @@ pub(crate) async fn export_clean_container_patch(
         Ok(Err(err)) => {
             return Err(GymFinalizerError::PatchExportFailed {
                 container_id: container_id.to_string(),
-                detail: format!("failed spawning `docker exec` patch export: {err}"),
+                detail: format!(
+                    "failed spawning `{CONTAINER_GUEST_BIN} export-clean-patch`: {err}"
+                ),
             });
         }
         Err(_) => {
             return Err(GymFinalizerError::PatchExportFailed {
                 container_id: container_id.to_string(),
                 detail: format!(
-                    "`docker exec` patch export timed out after {}s",
+                    "`{CONTAINER_GUEST_BIN} export-clean-patch` timed out after {}s",
                     TIER2_SALVAGE_TIMEOUT.as_secs()
                 ),
             });
@@ -605,16 +214,24 @@ pub(crate) async fn export_clean_container_patch(
         return Err(GymFinalizerError::PatchExportFailed {
             container_id: container_id.to_string(),
             detail: format!(
-                "`docker exec` patch export exited with {:?}: {}",
+                "`{CONTAINER_GUEST_BIN} export-clean-patch` exited with {:?}: {}",
                 out.status.code(),
                 stderr_txt.trim()
             ),
         });
     }
-    let origin = parse_patch_origin_from_stderr(&out.stderr);
+
+    let parsed = serde_json::from_slice::<ExportedWorkspacePatch>(&out.stdout).map_err(|err| {
+        GymFinalizerError::PatchExportFailed {
+            container_id: container_id.to_string(),
+            detail: format!(
+                "invalid JSON from `{CONTAINER_GUEST_BIN} export-clean-patch`: {err}"
+            ),
+        }
+    })?;
     Ok(ExportedWorkspacePatch {
-        unified_diff: sanitize_unified_git_patch(&out.stdout),
-        origin,
+        unified_diff: sanitize_unified_git_patch(&parsed.unified_diff),
+        origin: parsed.origin,
     })
 }
 
@@ -649,53 +266,59 @@ async fn stream_docker_jj_replay_archive(
     workdir: &str,
     archive_target: &Path,
 ) -> Result<Option<PathBuf>, GymFinalizerError> {
-    if let Ok(Ok(guest_out)) = tokio::time::timeout(
-        JJ_REPLAY_ARCHIVE_TIMEOUT,
-        Command::new("docker")
-            .args([
-                "exec",
-                "-w",
-                workdir,
-                container_id,
-                CONTAINER_GUEST_BIN,
-                "archive-replay",
-            ])
-            .kill_on_drop(true)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .output(),
-    )
-    .await
-    {
-        if guest_out.status.success() && guest_out.stdout.starts_with(&[0x1f, 0x8b]) {
-            write_archive_atomic(archive_target, &guest_out.stdout)?;
-            return Ok(Some(archive_target.to_path_buf()));
-        }
-    }
-
+    let cmd_args = build_container_guest_vcs_args(workdir, container_id, "archive-replay", None);
     let fut = Command::new("docker")
-        .args([
-            "exec",
-            "-w",
-            workdir,
-            container_id,
-            "sh",
-            "-c",
-            JJ_REPLAY_TAR_SCRIPT,
-        ])
+        .args(&cmd_args)
         .kill_on_drop(true)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output();
 
-    let Ok(Ok(out)) = tokio::time::timeout(JJ_REPLAY_ARCHIVE_TIMEOUT, fut).await else {
-        return Ok(None);
+    let out = match tokio::time::timeout(JJ_REPLAY_ARCHIVE_TIMEOUT, fut).await {
+        Ok(Ok(o)) => o,
+        Ok(Err(err)) => {
+            return Err(GymFinalizerError::ReplayArchiveFailed {
+                path: archive_target.display().to_string(),
+                detail: format!(
+                    "failed spawning `{CONTAINER_GUEST_BIN} archive-replay` in {container_id}: {err}"
+                ),
+            });
+        }
+        Err(_) => {
+            return Err(GymFinalizerError::ReplayArchiveFailed {
+                path: archive_target.display().to_string(),
+                detail: format!(
+                    "`{CONTAINER_GUEST_BIN} archive-replay` timed out after {}s in {container_id}",
+                    JJ_REPLAY_ARCHIVE_TIMEOUT.as_secs()
+                ),
+            });
+        }
     };
-    if out.status.code() == Some(44) || !out.status.success() || out.stdout.is_empty() {
+
+    if out.status.code() == Some(i32::from(EXIT_CODE_MISSING_JJ_DIR)) {
         return Ok(None);
     }
+    if !out.status.success() {
+        return Err(GymFinalizerError::ReplayArchiveFailed {
+            path: archive_target.display().to_string(),
+            detail: format!(
+                "`{CONTAINER_GUEST_BIN} archive-replay` exited with {:?}: {}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
+        });
+    }
+    if !out.stdout.starts_with(&[0x1f, 0x8b]) {
+        return Err(GymFinalizerError::ReplayArchiveFailed {
+            path: archive_target.display().to_string(),
+            detail: format!(
+                "`{CONTAINER_GUEST_BIN} archive-replay` returned non-gzip output ({} bytes)",
+                out.stdout.len()
+            ),
+        });
+    }
+
     write_archive_atomic(archive_target, &out.stdout)?;
     Ok(Some(archive_target.to_path_buf()))
 }
@@ -706,7 +329,12 @@ pub fn archive_local_jj_replay(
     workspace_root: &Path,
     archive_tar_gz: &Path,
 ) -> Result<PathBuf, GymFinalizerError> {
-    let gz_bytes = crate::host_vcs::build_local_jj_replay_tar_gz_bytes(workspace_root)?;
+    let gz_bytes = archive_vcs_replay_tar_gz(workspace_root).map_err(|detail| {
+        GymFinalizerError::ReplayArchiveFailed {
+            path: archive_tar_gz.display().to_string(),
+            detail,
+        }
+    })?;
     write_archive_atomic(archive_tar_gz, &gz_bytes)?;
     Ok(archive_tar_gz.to_path_buf())
 }
@@ -719,7 +347,12 @@ pub fn restore_jj_replay_archive(
     archive_tar_gz: &Path,
     dest_workspace: &Path,
 ) -> Result<(), GymFinalizerError> {
-    crate::host_vcs::restore_jj_replay_archive_pure(archive_tar_gz, dest_workspace)
+    restore_vcs_replay_tar_gz(archive_tar_gz, dest_workspace).map_err(|detail| {
+        GymFinalizerError::ReplayArchiveFailed {
+            path: archive_tar_gz.display().to_string(),
+            detail,
+        }
+    })
 }
 
 async fn remove_container_strict(container_id: &str) -> Result<(), GymFinalizerError> {
@@ -777,12 +410,11 @@ fn write_patch_atomic(
         container_id: container_id.to_string(),
         detail: format!("create_dir_all({}): {e}", parent.display()),
     })?;
-    let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(|e| {
-        GymFinalizerError::PatchExportFailed {
+    let mut tmp =
+        tempfile::NamedTempFile::new_in(parent).map_err(|e| GymFinalizerError::PatchExportFailed {
             container_id: container_id.to_string(),
             detail: format!("NamedTempFile::new_in({}): {e}", parent.display()),
-        }
-    })?;
+        })?;
     tmp.write_all(content)
         .and_then(|()| tmp.as_file().sync_all())
         .map_err(|e| GymFinalizerError::PatchExportFailed {
@@ -925,7 +557,8 @@ impl GymEpisodeFinalizer {
                 .await
                 {
                     Ok(Ok(raw_patch)) => {
-                        tier1_sanitized_patch = Some(sanitize_unified_git_patch(raw_patch.as_bytes()));
+                        tier1_sanitized_patch =
+                            Some(sanitize_unified_git_patch(raw_patch.as_bytes()));
                     }
                     Ok(Err(err)) => {
                         tier1_err = Some(err.to_string());
@@ -1001,9 +634,7 @@ impl GymEpisodeFinalizer {
                 archive_local_jj_replay(local_ws, &archive_target).ok()
             } else if !container_id.trim().is_empty() {
                 stream_docker_jj_replay_archive(&container_id, &workdir, &archive_target)
-                    .await
-                    .ok()
-                    .flatten()
+                    .await?
             } else {
                 let candidate_ws = Path::new(&workdir);
                 if candidate_ws.join(".jj").is_dir() {
@@ -1086,30 +717,25 @@ impl Drop for GymEpisodeFinalizer {
                         let _ = write_patch_atomic("local", &patch_out, &exported.unified_diff);
                     }
                 }
-            } else if !cid.trim().is_empty() {
-                let ctl_root = portia_exo::sandbox::exo_control_root_for_repo(Path::new(&workdir));
-                let ctl_str = ctl_root.display().to_string();
-                if !patch_out.as_os_str().is_empty() && !patch_out.exists() {
-                    if let Ok(out) = std::process::Command::new("docker")
-                        .args([
-                            "exec",
-                            "-w",
-                            &workdir,
-                            &cid,
-                            "sh",
-                            "-c",
-                            CLEAN_PATCH_EXPORT_SCRIPT,
-                            "exo-drop",
-                            &base_rev,
-                            &ctl_str,
-                        ])
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::piped())
-                        .stderr(Stdio::null())
-                        .output()
-                    {
-                        if out.status.success() {
-                            let clean = sanitize_unified_git_patch(&out.stdout);
+            } else if !cid.trim().is_empty() && !patch_out.as_os_str().is_empty() && !patch_out.exists() {
+                let args = build_container_guest_vcs_args(
+                    &workdir,
+                    &cid,
+                    "export-clean-patch",
+                    Some(&base_rev),
+                );
+                if let Ok(out) = std::process::Command::new("docker")
+                    .args(&args)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .output()
+                {
+                    if out.status.success() {
+                        if let Ok(parsed) =
+                            serde_json::from_slice::<ExportedWorkspacePatch>(&out.stdout)
+                        {
+                            let clean = sanitize_unified_git_patch(&parsed.unified_diff);
                             let _ = write_patch_atomic(&cid, &patch_out, &clean);
                         }
                     }

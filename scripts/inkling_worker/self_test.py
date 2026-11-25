@@ -190,6 +190,25 @@ def save_miniature_inkling_checkpoint(ckpt_dir: Path, *, seed: int = 17) -> Path
 
 def run_self_test() -> dict[str, Any]:
     """Verify Option-C `15`-token `Inkling2Loop` engine, `crop_tip_exact(2)` gear-shift, `SpliceKvSlot`, and Block-4 `Coda-Lens`."""
+    import contextlib
+    import torch
+
+    with contextlib.ExitStack() as stack:
+        prev_threads = torch.get_num_threads()
+        torch.set_num_threads(1)
+        stack.callback(torch.set_num_threads, prev_threads)
+        if hasattr(torch.backends, "cuda") and hasattr(torch.backends.cuda, "matmul"):
+            prev_matmul_tf32 = bool(torch.backends.cuda.matmul.allow_tf32)
+            torch.backends.cuda.matmul.allow_tf32 = False
+            stack.callback(setattr, torch.backends.cuda.matmul, "allow_tf32", prev_matmul_tf32)
+        if hasattr(torch.backends, "cudnn") and hasattr(torch.backends.cudnn, "allow_tf32"):
+            prev_cudnn_tf32 = bool(torch.backends.cudnn.allow_tf32)
+            torch.backends.cudnn.allow_tf32 = False
+            stack.callback(setattr, torch.backends.cudnn, "allow_tf32", prev_cudnn_tf32)
+        return _run_self_test_ieee_fp32()
+
+
+def _run_self_test_ieee_fp32() -> dict[str, Any]:
     import torch
 
     model, hf_tok, ll_tok = build_miniature_inkling_components()

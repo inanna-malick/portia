@@ -7,7 +7,6 @@ import hashlib
 import os
 from pathlib import Path
 import shutil
-import subprocess
 import sys
 from typing import Any
 
@@ -321,13 +320,38 @@ def newest_rust_source_mtime(repo_root: Path) -> float:
     return newest
 
 
+def candidate_cargo_target_dirs(repo_root: Path) -> list[Path]:
+    """Return candidate Cargo `target/` directories (`CARGO_TARGET_DIR`, `<repo>/target`, and linked git worktree targets) without invoking `cargo`."""
+    target_roots: list[Path] = []
+    cargo_target_env = os.environ.get("CARGO_TARGET_DIR", "").strip()
+    if cargo_target_env:
+        target_roots.append(Path(cargo_target_env))
+    target_roots.append(repo_root / "target")
+    dot_git = repo_root / ".git"
+    if dot_git.is_file():
+        with contextlib.suppress(OSError):
+            raw_git = dot_git.read_text(encoding="utf-8").strip()
+            if raw_git.startswith("gitdir:"):
+                gitdir = Path(raw_git.split(":", 1)[1].strip())
+                if not gitdir.is_absolute():
+                    gitdir = (repo_root / gitdir).resolve()
+                if len(gitdir.parents) >= 3 and gitdir.parent.name == "worktrees":
+                    target_roots.append(gitdir.parents[2] / "target")
+        sibling_parent = repo_root.parent
+        if sibling_parent.is_dir():
+            for sib_target in sorted(sibling_parent.glob("wt-*/target")):
+                if sib_target.is_dir() and sib_target not in target_roots:
+                    target_roots.append(sib_target)
+    return target_roots
+
+
 def resolve_portia_cli_binary(
     override: Path | str | None = None,
     *,
     repo_root: Path | None = None,
     rebuild_if_stale: bool = False,
 ) -> Path:
-    """Unified `portia-cli` binary resolver across `inkling_lab` and `garak_lab`."""
+    """Unified pre-built `portia-cli` binary resolver across `inkling_lab` and `garak_lab` (`0` `cargo build` subprocesses)."""
     if override is not None:
         p = Path(override)
         if not p.is_file():
@@ -340,37 +364,17 @@ def resolve_portia_cli_binary(
             raise FileNotFoundError(f"PORTIA_CLI_BIN does not point to an executable binary: {p}")
         return p
     root = repo_root if repo_root is not None else Path(__file__).resolve().parents[2]
-    cargo_target_env = os.environ.get("CARGO_TARGET_DIR", "").strip()
-    target_roots: list[Path] = []
-    if cargo_target_env:
-        target_roots.append(Path(cargo_target_env))
-    target_roots.append(root / "target")
-
-    newest_src = newest_rust_source_mtime(root) if rebuild_if_stale else 0.0
-    for target_root in target_roots:
+    for target_root in candidate_cargo_target_dirs(root):
         for rel in ("release/portia-cli", "debug/portia-cli"):
             cand = target_root / rel
             if cand.is_file() and os.access(cand, os.X_OK):
-                if not rebuild_if_stale or cand.stat().st_mtime >= newest_src:
-                    return cand
-    if rebuild_if_stale:
-        build_target_root = Path(cargo_target_env) if cargo_target_env else (root / "target")
-        proc = subprocess.run(
-            ["cargo", "build", "--release", "--manifest-path", str(root / "Cargo.toml"), "-p", "portia-cli"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if proc.returncode != 0:
-            raise RuntimeError(
-                f"cargo build --release -p portia-cli failed (exit {proc.returncode}):\n{proc.stderr[-1500:]}"
-            )
-        built = build_target_root / "release" / "portia-cli"
-        if built.is_file():
-            return built
+                return cand
     which_hit = shutil.which("portia-cli")
     if which_hit is not None:
         return Path(which_hit)
+    del rebuild_if_stale
     raise FileNotFoundError(
-        "Could not locate `portia-cli` binary; build with `cargo build --release -p portia-cli` or set PORTIA_CLI_BIN"
+        "Pre-built Rust binary `portia-cli` not found on CARGO_TARGET_DIR, target/{release,debug}, "
+        "or PATH; build via `cargo build --release -p portia-cli` from the Rust host first "
+        "(or set PORTIA_CLI_BIN)"
     )

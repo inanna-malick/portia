@@ -1589,7 +1589,7 @@ async fn warm_and_cold_flight_resume_preserves_context_tree_checkpoints_and_fail
     })
     .expect("edit json");
     let bash_verify = serde_json::to_string(&BashRequest {
-        cmd: "grep -qx fixed src/val.txt".to_string(),
+        cmd: "python3 -c \"assert open('src/val.txt').read().strip() == 'fixed'\"".to_string(),
         timeout_ms: Some(5_000),
     })
     .expect("bash verify json");

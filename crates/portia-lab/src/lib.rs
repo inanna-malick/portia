@@ -5,7 +5,6 @@
 
 pub mod flight_cmd;
 pub mod gym_cmd;
-pub(crate) mod host_vcs;
 pub mod lab_cli;
 pub mod nursery_cmd;
 
@@ -48,12 +47,13 @@ pub use gym_cmd::{
     run_separate_verifier_container, run_separate_verifier_container_with_tasks_dir,
     run_single_gym_task_with_worker, sanitize_unified_git_patch, stage_static_exo_bins_dir,
     verify_exo_static_bins_dir, verify_static_elf_binary, visit41_site_coord,
-    write_episode_anchors_parquet, CtrfFailedTest, DeepSweTaskManifest, DeepSweTaskSpec,
-    ExoEpisodeRow, FinalizedPatchReceipt, GymEpisodeExecOptions, GymEpisodeFinalizer,
-    GymEpisodeForensicPacket, GymError, GymFinalizerError, GymManifestError, GymRunConfig,
-    GymSuiteFilter, GymSweepReport, GymTaskErrorRecord, GymTraceDeck, GymVerifierError,
-    GymVerifierReceipt, GymVerifierVerdict, JjBisectOutcome, JjMilestoneNode, MinedSiblingRollout,
-    RepoDisjointVaultPartition, RepoEcosystem, SiblingMiningReceipt, Visit41WhiteningSpec,
+    write_episode_anchors_parquet, AgentVisibleTaskSpec, CtrfFailedTest, DeepSweTaskManifest,
+    DeepSweTaskSpec, ExoEpisodeRow, FinalizedPatchReceipt, GymEpisodeExecOptions,
+    GymEpisodeFinalizer, GymEpisodeForensicPacket, GymError, GymFinalizerError, GymManifestError,
+    GymRunConfig, GymSuiteFilter, GymSweepReport, GymTaskErrorRecord, GymTraceDeck,
+    GymVerifierError, GymVerifierReceipt, GymVerifierVerdict, HeldOutVerifierSpec,
+    JjBisectOutcome, JjMilestoneNode, MinedSiblingRollout, RepoDisjointVaultPartition,
+    RepoEcosystem, SiblingMiningReceipt, Visit41WhiteningSpec,
     ALL_DEEPSWE_113_TASK_IDS, CANARY_5_TASK_IDS, DEEPSWE_MANIFEST_SCHEMA_VERSION,
     DEFAULT_GYM_MAX_TURNS, DEFAULT_VAULT_SPLIT_SEED, EXO_JJ_WORKSPACE_GUIDANCE,
     FROZEN_DEEPSWE_DEV30_SHA256, GYM_SWEEP_REPORT_SCHEMA_VERSION, JJ_REPLAY_ARCHIVE_FILENAME,

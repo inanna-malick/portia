@@ -478,7 +478,10 @@ def _decode_sparse_vocab_rows_to_bf16(
 
 
 def _resolve_portia_cli_binary() -> Path | None:
-    """Locate a compiled `portia-cli` binary via `PORTIA_CLI_BIN`, `CARGO_TARGET_DIR`, or `<repo>/target/{release,debug}/portia-cli`."""
+    """Locate a pre-built `portia-cli` binary via `PORTIA_CLI_BIN`, `CARGO_TARGET_DIR`, `<repo>/target/{release,debug}`, or `PATH`."""
+    import shutil
+    from worker_common.checkpoint import candidate_cargo_target_dirs
+
     env_bin = os.environ.get("PORTIA_CLI_BIN", "").strip()
     if env_bin:
         if env_bin.lower() in ("0", "false", "none", "off", "python"):
@@ -488,13 +491,15 @@ def _resolve_portia_cli_binary() -> Path | None:
             return cand
         return None
 
-    cargo_target = os.environ.get("CARGO_TARGET_DIR", "").strip()
-    search_roots = [Path(cargo_target)] if cargo_target else [Path(__file__).resolve().parents[2] / "target"]
-    for target_root in search_roots:
+    repo_root = Path(__file__).resolve().parents[2]
+    for target_root in candidate_cargo_target_dirs(repo_root):
         for rel in ("release/portia-cli", "debug/portia-cli"):
             cand = target_root / rel
             if cand.is_file() and os.access(cand, os.X_OK):
                 return cand
+    which_hit = shutil.which("portia-cli")
+    if which_hit is not None:
+        return Path(which_hit)
     return None
 
 
