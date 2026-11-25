@@ -38,8 +38,15 @@ The runtime decodes this object as `ResultPayload`. The type, JSON schema and cl
 | Crates | Responsibility |
 | --- | --- |
 | [portia-cli](../crates/portia-cli), [portia-rpc](../crates/portia-rpc), [portia-tui](../crates/portia-tui) | Shell entry points, JSON-RPC sessions and the iocraft terminal UI. |
-| [portia-core](../crates/portia-core), [portia-runtime](../crates/portia-runtime), [portia-sql](../crates/portia-sql) | Token ownership, resumable episodes and SQL execution through sqlx on SQLite, PostgreSQL and MySQL. |
-| [portia-nursery](../crates/portia-nursery), [portia-lab](../crates/portia-lab) | Unified procedural SQL world, combinator oracle and product-poset shrinker over the stress vector and modifier set. The runner replays the oracle or evaluates a model. |
+| [portia-core](../crates/portia-core), [portia-exo](../crates/portia-exo), [portia-runtime](../crates/portia-runtime), [portia-sql](../crates/portia-sql) | Token ownership, `13`-opcode `Exo` Coding VM (`jj-lib` + `RoseTree` DOM + `Collar4` KV splice), resumable episodes and SQL execution through sqlx on SQLite, PostgreSQL and MySQL. |
+| [portia-nursery](../crates/portia-nursery), [portia-lab](../crates/portia-lab) | Procedural SQL world & shrinker, interactive `portia-lab flight` surgical microscope, containerized `DeepSWE` `gym` runner, and `D1` `Parquet + .safetensors` trace explorer. |
 | [portia-rust-ast](../crates/portia-rust-ast) | Experimental Rust typed-hole sessions and ternary tree evaluation, isolated from the SQL world. |
 
-See the [compiler DSL](DSL_AND_HYLO.md) for circuit authoring and the [evaluation appendix](EVAL_APPENDIX.md) for measured results.
+## How an `Exo` coding turn works (`Inkling-2-Mini`)
+
+On `thinkingmachines/Inkling-2-Mini` (`48` recurrent visits per token across `L0..5`, `3 × L6..17`, and `L18..23`), `InklingExoIsaProtocol` runs an Option-C 1-RTT `GenerateSpan` cycle ([`EXO_ARCHITECTURE_DECISIONS.md`](EXO_ARCHITECTURE_DECISIONS.md)):
+1. **Deliberation (`CartridgeBank::ExoRole(stance)`):** Free-form Markdown `<|content_thinking|>` executes on GPU, optionally shifting mid-thought into `CartridgeBank::ExoPlan(op)` on a `## {Op} Plan` heading.
+2. **1-Token Opcode Dispatch (`CartridgeBank::OrientTrunk`):** At `<|end_message|><|message_model|>`, the model selects one of `13` single-token `ExoChannel` opcodes (`Read, Rg, Edit, Bash, Python, Commit, Rewind, Fork, MsgSubagent, MsgParent, Escalate, Fold, Respond`), restricted by `ExoEpistemicState` (`Respond` remains sealed until `WorktreePosture::VerifiedDiff && active_children == 0`).
+3. **Held-Karp $2^N$ Payload (`CartridgeBank::ExoPayload(op)`):** For the `11` JSON opcodes, `ExoToolSpec` enforces an order-independent Held-Karp `.lark` object grammar (`Unconstrained` text on `Python` and `Fold`), executed in-process or via static-musl `/opt/exo/bin/portia-exo-guest` inside an airgapped container.
+
+See the [compiler DSL](DSL_AND_HYLO.md), [Exo ADRs](EXO_ARCHITECTURE_DECISIONS.md), [lab workflow](INTENDED_USAGE_AND_LAB_WORKFLOW.md), [reviewer guide](REVIEWER_GUIDE.md), and [evaluation appendix](EVAL_APPENDIX.md) for full details.

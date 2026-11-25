@@ -42,11 +42,13 @@ For `Inkling-2-Mini` software-engineering tasks (`portia-exo`), `portia-lab flig
 
 ```sh
 ./target/release/portia-lab flight start --run-dir /tmp/f1 --manifest-json manifest.json --task-id <ID> --break-on rut,clause-drop,truncated
-./target/release/portia-lab flight ekg --run-dir /tmp/f1                 # < 1s 5-panel episode activation EKG (.png)
-./target/release/portia-lab flight turn --run-dir /tmp/f1 t4             # < 180-token turn summary + top-5 opcode logits
-./target/release/portia-lab flight deflate --run-dir /tmp/f1 --at bisect --k 4 --vault-dir /tmp/vault
-./target/release/portia-lab flight xray --run-dir /tmp/f1 --at t4        # single-turn 48-visit Cards 1..5 (.png)
-./target/release/portia-lab flight stop --run-dir /tmp/f1 --verify --out-json /tmp/f1/report.json
+./target/release/portia-lab flight ekg --run-dir /tmp/f1                 # < 2s 5-panel episode activation EKG (.png)
+./target/release/portia-lab flight turn --run-dir /tmp/f1 t1             # < 180-token turn summary + top-5 opcode logits
+./target/release/portia-lab flight fork --run-dir /tmp/f1 --at t1 --name alt-branch
+./target/release/portia-lab flight deflate --run-dir /tmp/f1 --at bisect --k 4 --test-cmd "pytest -q"
+./target/release/portia-lab flight xray --run-dir /tmp/f1 --at t1        # single-turn 48-visit Cards 1..5 (.png)
+./target/release/portia-lab trace status --run-dir /tmp/f1               # <= 198-token DuckDB Parquet/SQLite summary
+./target/release/portia-lab flight stop --run-dir /tmp/f1 --verify --out-json /tmp/f1/forensic_packet.json
 ```
 
 ## What the compiler builds
@@ -70,7 +72,7 @@ Three archived held-out reports record 31/120 completed tasks for 0.8B, 44/120 f
 | [portia-rust-ast](crates/portia-rust-ast) | Isolated experimental lab for typed holes in Rust programs. |
 | [portia-garak](crates/portia-garak), [safetensors-surgeon](crates/safetensors-surgeon), [lark-bpe-proptest](crates/lark-bpe-proptest) | Static honesty experiments, streaming checkpoint export and token-level grammar tests. |
 
-For further reading see the [architecture](docs/ARCHITECTURE_AND_EXPLOITS.md), [evaluation appendix](docs/EVAL_APPENDIX.md), [project vision](docs/VISION.md), [technical briefing](LLMs.txt) and [repository map](AGENTS.md).
+For further reading see the [project vision](docs/VISION.md), [product & systems requirements](docs/PRD.md), [lab workflow & CLI guide](docs/INTENDED_USAGE_AND_LAB_WORKFLOW.md), [reviewer guide](docs/REVIEWER_GUIDE.md), [Exo architecture decisions](docs/EXO_ARCHITECTURE_DECISIONS.md), [weight-space exploits](docs/ARCHITECTURE_AND_EXPLOITS.md), [evaluation appendix](docs/EVAL_APPENDIX.md), [technical briefing](LLMs.txt) and [repository map](AGENTS.md).
 
 ## Patents & Open-Weights Copyleft Licensing ([`LICENSE`](LICENSE) · [`LICENSE_INTENT.md`](LICENSE_INTENT.md))
 
