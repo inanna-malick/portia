@@ -1174,7 +1174,7 @@ fn fit_subcone_bank(
 
 /// Compile `1..=K` full-rank shrinkage-Fisher `SoftcappedSwiGLU` Zener-diode slots (`g_pos >= +5.8`,
 /// `g_neg <= -8.5` where `|f_gate(g_neg)| < 1.3e-3`) with optional post-sigmoid `Top-8` router rows
-/// and Leave-Scenario-Group-Out CV Gate-1 diagnostics.
+/// and Leave-Repo-Out / Leave-Scenario-Group-Out CV Gate-1 diagnostics (`M-2`).
 #[allow(clippy::too_many_arguments)]
 pub fn compile_inkling_zener_diode_slot(
     obligation_id: &str,
@@ -1188,6 +1188,8 @@ pub fn compile_inkling_zener_diode_slot(
     w_down: &[f64],
     x_pos_other_passes: Option<&StateMatrix>,
     pos_group_ids: Option<&[usize]>,
+    neg_group_ids: Option<&[usize]>,
+    bg_group_ids: Option<&[usize]>,
     pair_midpoints: Option<&StateMatrix>,
     base_router_weight: Option<&StateMatrix>,
     base_router_bias: Option<&[f64]>,
@@ -1415,7 +1417,56 @@ pub fn compile_inkling_zener_diode_slot(
             (0..x_pos.nrows()).map(|i| i % n_folds).collect()
         }
     };
+    let xn_eff_gids: Option<Vec<usize>> = match neg_group_ids {
+        Some(ng) => {
+            if ng.len() == xn_eff.nrows() {
+                Some(ng.to_vec())
+            } else if ng.len() == x_neg.nrows() {
+                let mut v = ng.to_vec();
+                if xn_eff.nrows() > x_neg.nrows() {
+                    let extra = xn_eff.nrows() - x_neg.nrows();
+                    if let Some(pg) =
+                        pos_group_ids.filter(|pg| !pg.is_empty() && extra.is_multiple_of(pg.len()))
+                    {
+                        for _ in 0..(extra / pg.len()) {
+                            v.extend_from_slice(pg);
+                        }
+                    } else {
+                        return Err(InklingCompilerError::DimensionMismatch {
+                            context: "compile_inkling_zener_diode_slot::neg_group_ids_with_other_passes",
+                            expected: xn_eff.nrows(),
+                            actual: ng.len(),
+                        });
+                    }
+                }
+                Some(v)
+            } else {
+                return Err(InklingCompilerError::DimensionMismatch {
+                    context: "compile_inkling_zener_diode_slot::neg_group_ids",
+                    expected: x_neg.nrows(),
+                    actual: ng.len(),
+                });
+            }
+        }
+        None => None,
+    };
+    if let Some(bg_g) = bg_group_ids {
+        if bg_g.len() != x_bg.nrows() {
+            return Err(InklingCompilerError::DimensionMismatch {
+                context: "compile_inkling_zener_diode_slot::bg_group_ids",
+                expected: x_bg.nrows(),
+                actual: bg_g.len(),
+            });
+        }
+    }
+
     let mut unique_groups = g_ids.clone();
+    if let Some(ref ng_v) = xn_eff_gids {
+        unique_groups.extend_from_slice(ng_v);
+    }
+    if let Some(bg_g) = bg_group_ids {
+        unique_groups.extend_from_slice(bg_g);
+    }
     unique_groups.sort_unstable();
     unique_groups.dedup();
 
@@ -1423,51 +1474,80 @@ pub fn compile_inkling_zener_diode_slot(
         let k_folds = unique_groups.len();
         let mut min_pg = f64::INFINITY;
         let mut max_ba = 0.0_f64;
+        let mut any_pos_eval = false;
+        let mut any_bg_eval = false;
         for (f_idx, &gid) in unique_groups.iter().enumerate() {
             let tr_idx: Vec<usize> = (0..x_pos.nrows()).filter(|&i| g_ids[i] != gid).collect();
             let va_idx: Vec<usize> = (0..x_pos.nrows()).filter(|&i| g_ids[i] == gid).collect();
-            if tr_idx.is_empty() || va_idx.is_empty() {
+            let n_tr_idx: Vec<usize> = match xn_eff_gids.as_deref() {
+                Some(ng_v) => (0..xn_eff.nrows()).filter(|&i| ng_v[i] != gid).collect(),
+                None if xn_eff.nrows() >= k_folds => {
+                    (0..xn_eff.nrows()).filter(|&i| i % k_folds != f_idx).collect()
+                }
+                None => (0..xn_eff.nrows()).collect(),
+            };
+            let (b_tr_idx, b_va_idx): (Vec<usize>, Vec<usize>) = match bg_group_ids {
+                Some(bg_g) => (
+                    (0..x_bg.nrows()).filter(|&i| bg_g[i] != gid).collect(),
+                    (0..x_bg.nrows()).filter(|&i| bg_g[i] == gid).collect(),
+                ),
+                None if x_bg.nrows() >= k_folds => (
+                    (0..x_bg.nrows()).filter(|&i| i % k_folds != f_idx).collect(),
+                    (0..x_bg.nrows()).filter(|&i| i % k_folds == f_idx).collect(),
+                ),
+                None => ((0..x_bg.nrows()).collect(), (0..x_bg.nrows()).collect()),
+            };
+            if tr_idx.is_empty()
+                || n_tr_idx.is_empty()
+                || b_tr_idx.is_empty()
+                || (va_idx.is_empty() && b_va_idx.is_empty())
+            {
                 continue;
             }
             let xp_tr = slice_rows(x_pos, &tr_idx, "cv_xp_tr")?;
-            let xp_va = slice_rows(x_pos, &va_idx, "cv_xp_va")?;
-            let (bg_tr, bg_va) = if x_bg.nrows() >= k_folds {
-                let b_tr: Vec<usize> = (0..x_bg.nrows())
-                    .filter(|&i| i % k_folds != f_idx)
-                    .collect();
-                let b_va: Vec<usize> = (0..x_bg.nrows())
-                    .filter(|&i| i % k_folds == f_idx)
-                    .collect();
-                (
-                    slice_rows(x_bg, &b_tr, "cv_bg_tr")?,
-                    slice_rows(x_bg, &b_va, "cv_bg_va")?,
-                )
-            } else {
-                (x_bg.clone(), x_bg.clone())
-            };
-            let cv_fit = fit_subcone_bank(&xp_tr, &xn_eff, &bg_tr, diode, None)?;
-            let (pg_va, _) = eval_patch_bank(
-                &xp_va,
-                &cv_fit.w_gates,
-                &cv_fit.w_ups,
-                diode.gate_softcap,
-                diode.up_softcap,
-            );
-            let (_, ba_va) = eval_patch_bank(
-                &bg_va,
-                &cv_fit.w_gates,
-                &cv_fit.w_ups,
-                diode.gate_softcap,
-                diode.up_softcap,
-            );
-            for &g in &pg_va {
-                min_pg = min_pg.min(g);
+            let xn_tr = slice_rows(&xn_eff, &n_tr_idx, "cv_xn_tr")?;
+            let bg_tr = slice_rows(x_bg, &b_tr_idx, "cv_bg_tr")?;
+            let cv_fit = fit_subcone_bank(&xp_tr, &xn_tr, &bg_tr, diode, None)?;
+            if !va_idx.is_empty() {
+                let xp_va = slice_rows(x_pos, &va_idx, "cv_xp_va")?;
+                let (pg_va, _) = eval_patch_bank(
+                    &xp_va,
+                    &cv_fit.w_gates,
+                    &cv_fit.w_ups,
+                    diode.gate_softcap,
+                    diode.up_softcap,
+                );
+                for &g in &pg_va {
+                    min_pg = min_pg.min(g);
+                }
+                any_pos_eval = true;
             }
-            for &a in &ba_va {
-                max_ba = max_ba.max(a.abs());
+            if !b_va_idx.is_empty() {
+                let bg_va = slice_rows(x_bg, &b_va_idx, "cv_bg_va")?;
+                let (_, ba_va) = eval_patch_bank(
+                    &bg_va,
+                    &cv_fit.w_gates,
+                    &cv_fit.w_ups,
+                    diode.gate_softcap,
+                    diode.up_softcap,
+                );
+                for &a in &ba_va {
+                    max_ba = max_ba.max(a.abs());
+                }
+                any_bg_eval = true;
             }
         }
-        (min_pg, max_ba)
+        let eff_min_pg = if any_pos_eval {
+            min_pg
+        } else {
+            pos_gates.iter().copied().fold(f64::INFINITY, f64::min)
+        };
+        let eff_max_ba = if any_bg_eval {
+            max_ba
+        } else {
+            bg_acts.iter().map(|a| a.abs()).fold(0.0_f64, f64::max)
+        };
+        (eff_min_pg, eff_max_ba)
     } else {
         (
             pos_gates.iter().copied().fold(f64::INFINITY, f64::min),
@@ -1680,11 +1760,14 @@ pub struct ConformalRepoCvReport {
 }
 
 /// Evaluate Leave-Repo-Out group cross-validation + Vovk `(n + 1)` conformal calibration (`alpha <= 0.005`),
-/// guaranteeing `0` shared repo identifiers between train folds and held-out calibration/evaluation folds.
+/// guaranteeing `0` shared repo identifiers between train folds (`pos_tr ∪ neg_tr ∪ bg_tr`) and held-out
+/// calibration/evaluation folds (`M-2`).
+#[allow(clippy::too_many_arguments)]
 pub fn evaluate_conformal_diode_repo_cv(
     x_pos: &StateMatrix,
     pos_repo_ids: &[usize],
     x_neg: &StateMatrix,
+    neg_repo_ids: &[usize],
     x_bg: &StateMatrix,
     bg_repo_ids: &[usize],
     diode: &DiodeTargets,
@@ -1707,16 +1790,20 @@ pub fn evaluate_conformal_diode_repo_cv(
             actual: x_neg.hidden_dim().min(x_bg.hidden_dim()),
         });
     }
-    if pos_repo_ids.len() != x_pos.nrows() || bg_repo_ids.len() != x_bg.nrows() {
+    if pos_repo_ids.len() != x_pos.nrows()
+        || neg_repo_ids.len() != x_neg.nrows()
+        || bg_repo_ids.len() != x_bg.nrows()
+    {
         return Err(InklingCompilerError::DimensionMismatch {
             context: "evaluate_conformal_diode_repo_cv::repo_ids",
-            expected: x_pos.nrows() + x_bg.nrows(),
-            actual: pos_repo_ids.len() + bg_repo_ids.len(),
+            expected: x_pos.nrows() + x_neg.nrows() + x_bg.nrows(),
+            actual: pos_repo_ids.len() + neg_repo_ids.len() + bg_repo_ids.len(),
         });
     }
 
     let mut all_repos: Vec<usize> = pos_repo_ids
         .iter()
+        .chain(neg_repo_ids.iter())
         .chain(bg_repo_ids.iter())
         .copied()
         .collect();
@@ -1740,28 +1827,38 @@ pub fn evaluate_conformal_diode_repo_cv(
         let p_va_idx: Vec<usize> = (0..x_pos.nrows())
             .filter(|&i| pos_repo_ids[i] == heldout_repo)
             .collect();
+        let n_tr_idx: Vec<usize> = (0..x_neg.nrows())
+            .filter(|&i| neg_repo_ids[i] != heldout_repo)
+            .collect();
         let b_tr_idx: Vec<usize> = (0..x_bg.nrows())
             .filter(|&i| bg_repo_ids[i] != heldout_repo)
             .collect();
         let b_va_idx: Vec<usize> = (0..x_bg.nrows())
             .filter(|&i| bg_repo_ids[i] == heldout_repo)
             .collect();
-        if p_tr_idx.is_empty() || b_tr_idx.is_empty() {
+        if p_tr_idx.is_empty() || n_tr_idx.is_empty() || b_tr_idx.is_empty() {
             return Err(InklingCompilerError::InvalidSpec {
                 context: "evaluate_conformal_diode_repo_cv",
-                reason: format!("holding out repo {heldout_repo} left an empty training split"),
+                reason: format!(
+                    "holding out repo {heldout_repo} left an empty training split (pos_tr={}, neg_tr={}, bg_tr={})",
+                    p_tr_idx.len(),
+                    n_tr_idx.len(),
+                    b_tr_idx.len()
+                ),
             });
         }
         let tr_repos: Vec<usize> = p_tr_idx
             .iter()
             .map(|&i| pos_repo_ids[i])
+            .chain(n_tr_idx.iter().map(|&i| neg_repo_ids[i]))
             .chain(b_tr_idx.iter().map(|&i| bg_repo_ids[i]))
             .collect();
         verify_disjoint_repo_groups(&tr_repos, &[heldout_repo])?;
 
         let xp_tr = slice_rows(x_pos, &p_tr_idx, "conformal_cv_xp_tr")?;
+        let xn_tr = slice_rows(x_neg, &n_tr_idx, "conformal_cv_xn_tr")?;
         let xb_tr = slice_rows(x_bg, &b_tr_idx, "conformal_cv_xb_tr")?;
-        let fit = fit_subcone_bank(&xp_tr, x_neg, &xb_tr, diode, None)?;
+        let fit = fit_subcone_bank(&xp_tr, &xn_tr, &xb_tr, diode, None)?;
 
         if !b_va_idx.is_empty() {
             let xb_va = slice_rows(x_bg, &b_va_idx, "conformal_cv_xb_va")?;

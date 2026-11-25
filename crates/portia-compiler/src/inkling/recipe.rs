@@ -26,9 +26,10 @@ use super::skeleton::{
     SkeletonSimulationReport, SkeletonSurgerySpec,
 };
 use super::vocab_isa::{
-    compile_exo_isa_vocab_patches_multidepth, probe_h_final_channel_separability,
-    project_unembed_to_unit_sphere, ChannelSeparabilityReport, IsaDepthBucket,
-    MultiDepthVocabMetadata, SparseVocabTable, VocabIsaCompileOptions, VocabRowSource,
+    compile_exo_isa_vocab_patches_multidepth, evaluate_exo_isa_unembed_lgo_cv,
+    probe_h_final_channel_separability, project_unembed_to_unit_sphere, ChannelSeparabilityReport,
+    IsaDepthBucket, MultiDepthVocabMetadata, SparseVocabTable, VocabIsaCompileOptions,
+    VocabIsaLgoCvReport, VocabRowSource,
 };
 use super::{
     empirical_outlier_coords_for_dim, InklingCheckpointExportPlan, InklingCompilerError,
@@ -44,9 +45,9 @@ use crate::wire::{
 };
 use portia_core::coords::{VisitIndex, VisitStepIndex};
 use portia_core::exo::{
-    D1AnchorKind, D1ExperimentArm, EpisodeH0Verdict, ExoAnchorKind, ExoChannel, ProcessExitState,
-    RouteScoreDomain, WorkspaceMutationState, INKLING_UNPADDED_VOCAB_SIZE, TOK_INVOKE_TOOL_JSON,
-    TOK_INVOKE_TOOL_TEXT,
+    D1AnchorKind, D1ExperimentArm, EpisodeH0Verdict, EpisodeLineageKey, ExoAnchorKind, ExoChannel,
+    ProcessExitState, RepoSlug, RouteScoreDomain, TrajectoryRole, WorkspaceMutationState,
+    INKLING_UNPADDED_VOCAB_SIZE,
 };
 use portia_core::{
     AnchorId, AnchorParent, CartridgeBank, ExoRoleStance, LayerIndex, LoopSiteCoord,
@@ -534,6 +535,7 @@ pub struct CounterfactualDistillationSplit {
     pub post_divergence_pass: StateMatrix,
     pub post_divergence_fail: StateMatrix,
     pub post_pass_repo_ids: Vec<usize>,
+    pub post_fail_repo_ids: Vec<usize>,
     pub pair_midpoints: StateMatrix,
 }
 
@@ -555,6 +557,7 @@ pub fn distill_counterfactual_siblings_at_k_div(
     let mut pass_post_blocks = Vec::with_capacity(pairs.len());
     let mut fail_post_blocks = Vec::with_capacity(pairs.len());
     let mut post_pass_repo_ids = Vec::new();
+    let mut post_fail_repo_ids = Vec::new();
     let mut midpoint_data = Vec::with_capacity(pairs.len() * d);
 
     for (idx, p) in pairs.iter().enumerate() {
@@ -613,6 +616,7 @@ pub fn distill_counterfactual_siblings_at_k_div(
             midpoint_data.push(0.5 * (mp + mf));
         }
         post_pass_repo_ids.extend(std::iter::repeat_n(p.repo_group_id, pass_post.nrows()));
+        post_fail_repo_ids.extend(std::iter::repeat_n(p.repo_group_id, fail_post.nrows()));
         pass_post_blocks.push(pass_post);
         fail_post_blocks.push(fail_post);
     }
@@ -648,6 +652,7 @@ pub fn distill_counterfactual_siblings_at_k_div(
         post_divergence_pass,
         post_divergence_fail,
         post_pass_repo_ids,
+        post_fail_repo_ids,
         pair_midpoints,
     })
 }
@@ -665,6 +670,8 @@ pub struct InklingFullStackSiteObligation {
     pub x_bg: StateMatrix,
     pub x_pos_other_passes: Option<StateMatrix>,
     pub pos_group_ids: Option<Vec<usize>>,
+    pub neg_group_ids: Option<Vec<usize>>,
+    pub bg_group_ids: Option<Vec<usize>>,
     pub pair_midpoints: Option<StateMatrix>,
     pub readout_w_down: Vec<f64>,
     pub dynamic_outlier_k: Option<usize>,
@@ -698,6 +705,8 @@ impl InklingFullStackSiteObligation {
             x_bg,
             x_pos_other_passes,
             pos_group_ids,
+            neg_group_ids: None,
+            bg_group_ids: None,
             pair_midpoints: None,
             readout_w_down,
             dynamic_outlier_k,
@@ -760,6 +769,8 @@ impl InklingFullStackSiteObligation {
                 x_bg: x_bg_orient,
                 x_pos_other_passes: None,
                 pos_group_ids: Some(split.pre_divergence_cursor_repo_ids.clone()),
+                neg_group_ids: None,
+                bg_group_ids: None,
                 pair_midpoints: None,
                 readout_w_down: w_down_orient,
                 dynamic_outlier_k,
@@ -788,6 +799,8 @@ impl InklingFullStackSiteObligation {
                 x_bg: x_bg_plan,
                 x_pos_other_passes: None,
                 pos_group_ids: Some(plan_groups),
+                neg_group_ids: None,
+                bg_group_ids: None,
                 pair_midpoints: None,
                 readout_w_down: w_down_plan,
                 dynamic_outlier_k,
@@ -806,6 +819,8 @@ impl InklingFullStackSiteObligation {
             x_bg: x_bg_payload,
             x_pos_other_passes: None,
             pos_group_ids: Some(split.post_pass_repo_ids),
+            neg_group_ids: Some(split.post_fail_repo_ids),
+            bg_group_ids: None,
             pair_midpoints: Some(split.pair_midpoints),
             readout_w_down: payload_w_down,
             dynamic_outlier_k,
@@ -839,6 +854,33 @@ impl InklingFullStackSiteObligation {
                     .min(self.x_bg.hidden_dim())
                     .min(self.readout_w_down.len()),
             });
+        }
+        if let Some(ref pg) = self.pos_group_ids {
+            if pg.len() != self.x_pos.nrows() {
+                return Err(InklingCompilerError::DimensionMismatch {
+                    context: "InklingFullStackSiteObligation::pos_group_ids",
+                    expected: self.x_pos.nrows(),
+                    actual: pg.len(),
+                });
+            }
+        }
+        if let Some(ref ng) = self.neg_group_ids {
+            if ng.len() != self.x_neg.nrows() {
+                return Err(InklingCompilerError::DimensionMismatch {
+                    context: "InklingFullStackSiteObligation::neg_group_ids",
+                    expected: self.x_neg.nrows(),
+                    actual: ng.len(),
+                });
+            }
+        }
+        if let Some(ref bg_g) = self.bg_group_ids {
+            if bg_g.len() != self.x_bg.nrows() {
+                return Err(InklingCompilerError::DimensionMismatch {
+                    context: "InklingFullStackSiteObligation::bg_group_ids",
+                    expected: self.x_bg.nrows(),
+                    actual: bg_g.len(),
+                });
+            }
         }
         if let Some(k) = self.dynamic_outlier_k {
             if !(8..=16).contains(&k) && k > hidden_size {
@@ -965,6 +1007,8 @@ pub fn compile_inkling_full_stack_exo_manifest(
             &guarded_w_down,
             ob.x_pos_other_passes.as_ref(),
             ob.pos_group_ids.as_deref(),
+            ob.neg_group_ids.as_deref(),
+            ob.bg_group_ids.as_deref(),
             ob.pair_midpoints.as_ref(),
             brw,
             brb,
@@ -1089,12 +1133,16 @@ struct RawD1AnchorRecordWire {
     emitted_token_id: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     phenomenon_tag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    repo_slug: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    trajectory_role: Option<String>,
 }
 
 /// Scalar `D1` (`anchors.parquet`) metadata row matching `ANCHORS_ARROW_SCHEMA` (`scripts/inkling_lab/bundle_io.py`),
 /// carrying positive domain types (`AnchorId`, `AnchorParent`, `D1ExperimentArm`, `D1AnchorKind`,
 /// `ExoRoleStance`, `TokenOffset`, `ProcessExitState`, `WorkspaceMutationState`, `EpisodeH0Verdict`,
-/// `RouteScoreDomain`, `TokenId`) in exact `1:1` bijection with nullable Parquet columns.
+/// `RouteScoreDomain`, `TokenId`, `RepoSlug`, `TrajectoryRole`) in exact `1:1` bijection with Parquet columns.
 #[derive(Debug, Clone, PartialEq)]
 pub struct D1AnchorRecord {
     pub anchor_id: AnchorId,
@@ -1123,6 +1171,8 @@ pub struct D1AnchorRecord {
     pub route_score_domain: Option<RouteScoreDomain>,
     pub emitted_token_id: Option<TokenId>,
     pub phenomenon_tag: Option<String>,
+    pub repo_slug: Option<RepoSlug>,
+    pub trajectory_role: TrajectoryRole,
 }
 
 impl Default for D1AnchorRecord {
@@ -1154,6 +1204,8 @@ impl Default for D1AnchorRecord {
             route_score_domain: None,
             emitted_token_id: None,
             phenomenon_tag: None,
+            repo_slug: None,
+            trajectory_role: TrajectoryRole::PrimaryEpisode,
         }
     }
 }
@@ -1190,6 +1242,8 @@ impl Serialize for D1AnchorRecord {
                 .map(|d| serde_json::Value::String(d.to_wire_string())),
             emitted_token_id: self.emitted_token_id.map(|t| i64::from(t.get())),
             phenomenon_tag: self.phenomenon_tag.clone(),
+            repo_slug: self.repo_slug.as_ref().map(|r| r.as_str().to_string()),
+            trajectory_role: Some(self.trajectory_role.to_wire_string()),
         };
         wire.serialize(serializer)
     }
@@ -1256,6 +1310,16 @@ impl<'de> Deserialize<'de> for D1AnchorRecord {
             }
             None => None,
         };
+        let repo_slug = match raw.repo_slug.filter(|s| !s.trim().is_empty()) {
+            Some(rs) => Some(RepoSlug::try_new(rs).map_err(serde::de::Error::custom)?),
+            None => None,
+        };
+        let trajectory_role = match raw.trajectory_role.filter(|s| !s.trim().is_empty()) {
+            Some(tr) => tr
+                .parse::<TrajectoryRole>()
+                .map_err(serde::de::Error::custom)?,
+            None => TrajectoryRole::PrimaryEpisode,
+        };
         Ok(Self {
             anchor_id,
             parent_anchor_id,
@@ -1287,6 +1351,8 @@ impl<'de> Deserialize<'de> for D1AnchorRecord {
             route_score_domain,
             emitted_token_id,
             phenomenon_tag: raw.phenomenon_tag.filter(|s| !s.is_empty()),
+            repo_slug,
+            trajectory_role,
         })
     }
 }
@@ -1344,38 +1410,14 @@ impl D1AnchorRecord {
         Some(self.role_stance)
     }
 
-    /// Canonical repository group key derived from `task_id` for Leave-Repo-Out conformal splits:
-    /// groups SWE-bench/DeepSWE `owner__repo-1234` and deflated sibling suffixes (`_pass`/`_fail`)
-    /// into a single repository identifier so train and calibration folds share `0` repos.
+    /// Canonical upstream [`RepoSlug`] for Leave-Repo-Out cross-validation (`M-2`), preferring
+    /// explicit manifest `repo_slug` and falling back to [`RepoSlug::infer_from_task_id`] so
+    /// hyphenated `DeepSWE` task IDs (`bandit-*`, `happy-dom-*`, `obsidian-linter-*`) group by repository.
     #[must_use]
-    pub fn canonical_repo_key(&self) -> String {
-        let raw = self.task_id.trim();
-        if raw.is_empty() {
-            return "default_repo".to_string();
-        }
-        let mut base = raw;
-        for suffix in [
-            "_pass", "_fail", "_pos", "_neg", "_stock", "_patch", "_sham", "-pass", "-fail",
-        ] {
-            if let Some(stripped) = base.strip_suffix(suffix) {
-                if !stripped.is_empty() {
-                    base = stripped;
-                    break;
-                }
-            }
-        }
-        if let Some((owner, rest)) = base.split_once("__") {
-            let repo_part = rest
-                .split_once("__")
-                .map_or(rest, |(r, _)| r)
-                .rsplit_once('-')
-                .and_then(|(r, tail)| {
-                    (!r.is_empty() && tail.chars().all(|c| c.is_ascii_digit())).then_some(r)
-                })
-                .unwrap_or(rest);
-            return format!("{owner}__{repo_part}");
-        }
-        base.to_string()
+    pub fn resolved_repo_slug(&self) -> RepoSlug {
+        self.repo_slug
+            .clone()
+            .unwrap_or_else(|| RepoSlug::infer_from_task_id(&self.task_id))
     }
 }
 
@@ -1426,6 +1468,7 @@ pub struct D1BundleCompileOptions {
     pub compile_vocab_isa: bool,
     pub compile_role_obligations: bool,
     pub post_conv_calibrated: bool,
+    pub allow_unverified_gate1: bool,
 }
 
 impl Default for D1BundleCompileOptions {
@@ -1439,19 +1482,23 @@ impl Default for D1BundleCompileOptions {
             compile_vocab_isa: true,
             compile_role_obligations: false,
             post_conv_calibrated: true,
+            allow_unverified_gate1: false,
         }
     }
 }
 
 /// Output of [`compile_inkling_from_d1_bundle`], carrying the compiled `WireSiteCartridgeManifestJson`
-/// and all verification receipts (`ChannelSeparabilityReport`, Leave-Repo-Out conformal CV, and `< 0.2s`
-/// CPU skeleton surgery simulation).
+/// and all verification receipts (`ChannelSeparabilityReport`, `VocabIsaLgoCvReport`, Leave-Repo-Out
+/// conformal CV with `conformal_passed_count` / `conformal_failed_count`, and `< 0.2s` CPU skeleton simulation).
 #[derive(Debug, Clone, PartialEq)]
 pub struct CompiledD1BundleOutput {
     pub manifest: WireSiteCartridgeManifestJson,
     pub slot_bundles: BTreeMap<String, CompiledInklingSlotBundle>,
     pub channel_separability: Option<ChannelSeparabilityReport>,
+    pub vocab_isa_lgo_cv: Option<VocabIsaLgoCvReport>,
     pub conformal_reports: BTreeMap<String, ConformalRepoCvReport>,
+    pub conformal_passed_count: usize,
+    pub conformal_failed_count: usize,
     pub skeleton_simulation: Option<SkeletonSimulationReport>,
     pub k_div_pairs_distilled: usize,
 }
@@ -1634,6 +1681,20 @@ fn compute_d1_obligation_readout_w_down(
     }
 }
 
+fn resolve_measured_anchor_token_id(a: &D1AnchorRecord) -> Option<u32> {
+    a.emitted_token_id
+        .map(TokenId::get)
+        .or_else(|| a.parsed_channel().map(ExoChannel::token_id))
+}
+
+const fn k_div_kind_sort_rank(kind: D1AnchorKind) -> u8 {
+    match kind {
+        D1AnchorKind::KDivPreCursor => 0,
+        D1AnchorKind::Hinge(_) | D1AnchorKind::OpcodeCursor => 1,
+        D1AnchorKind::KDiv => 2,
+    }
+}
+
 fn extract_counterfactual_pairs_from_d1(
     anchors: &[D1AnchorRecord],
     repo_ids_by_anchor: &[usize],
@@ -1641,19 +1702,63 @@ fn extract_counterfactual_pairs_from_d1(
     site_slot: usize,
 ) -> Result<Vec<CounterfactualSiblingPair>, InklingCompilerError> {
     let d = states.hidden_size;
-    let mut chains_by_key: BTreeMap<(String, D1ExperimentArm, String), Vec<usize>> = BTreeMap::new();
+    let mut anchor_idx_by_id: BTreeMap<AnchorId, usize> = BTreeMap::new();
     for (idx, a) in anchors.iter().enumerate() {
-        chains_by_key
-            .entry((a.run_id.clone(), a.arm, a.task_id.clone()))
-            .or_default()
-            .push(idx);
-    }
-    for idxs in chains_by_key.values_mut() {
-        idxs.sort_by_key(|&i| (anchors[i].turn_seq, anchors[i].tok_idx, anchors[i].anchor_id));
+        anchor_idx_by_id.insert(a.anchor_id, idx);
     }
 
-    let mut owner_chain_by_anchor_id: BTreeMap<AnchorId, (String, D1ExperimentArm, String)> =
-        BTreeMap::new();
+    let mut chains_by_key: BTreeMap<EpisodeLineageKey, Vec<usize>> = BTreeMap::new();
+    for (idx, a) in anchors.iter().enumerate() {
+        if matches!(a.anchor_kind, D1AnchorKind::KDiv | D1AnchorKind::KDivPreCursor)
+            && resolve_measured_anchor_token_id(a).is_none()
+        {
+            return Err(InklingCompilerError::InvalidSpec {
+                context: "extract_counterfactual_pairs_from_d1::missing_emitted_token_id",
+                reason: format!(
+                    "{} anchor {} lacks measured emitted_token_id (synthetic token fabrication is forbidden)",
+                    a.anchor_kind, a.anchor_id
+                ),
+            });
+        }
+        let mut root_idx = idx;
+        for _ in 0..anchors.len() {
+            let Some(par_id) = anchors[root_idx].parent_anchor_id.as_anchor_id() else {
+                break;
+            };
+            let Some(&par_idx) = anchor_idx_by_id.get(&par_id) else {
+                break;
+            };
+            if par_idx == root_idx
+                || anchors[par_idx].run_id != a.run_id
+                || anchors[par_idx].arm != a.arm
+                || anchors[par_idx].task_id != a.task_id
+                || anchors[par_idx].trajectory_role != a.trajectory_role
+            {
+                break;
+            }
+            root_idx = par_idx;
+        }
+        let key = EpisodeLineageKey {
+            run_id: a.run_id.clone(),
+            arm: a.arm,
+            task_id: a.task_id.clone(),
+            parent_anchor: anchors[root_idx].parent_anchor_id,
+            role: a.trajectory_role,
+        };
+        chains_by_key.entry(key).or_default().push(idx);
+    }
+    for idxs in chains_by_key.values_mut() {
+        idxs.sort_by_key(|&i| {
+            (
+                anchors[i].turn_seq,
+                anchors[i].tok_idx,
+                k_div_kind_sort_rank(anchors[i].anchor_kind),
+                anchors[i].anchor_id,
+            )
+        });
+    }
+
+    let mut owner_chain_by_anchor_id: BTreeMap<AnchorId, EpisodeLineageKey> = BTreeMap::new();
     for (k, idxs) in &chains_by_key {
         for &i in idxs {
             owner_chain_by_anchor_id.insert(anchors[i].anchor_id, k.clone());
@@ -1687,33 +1792,41 @@ fn extract_counterfactual_pairs_from_d1(
     let mut seen_pair_keys = BTreeSet::new();
 
     for (f_key, f_idxs) in &fail_chains {
-        let f_root = &anchors[f_idxs[0]];
-        if let Some(par_aid) = f_root.parent_anchor_id.as_anchor_id() {
-            if let Some(p_key) = owner_chain_by_anchor_id.get(&par_aid) {
-                if let Some(p_idxs) = pass_chains.get(p_key) {
+        if let Some(par_aid) = f_key.parent_anchor.as_anchor_id() {
+            let mut matched_co_siblings = false;
+            for (p_key, p_idxs) in &pass_chains {
+                if p_key.run_id == f_key.run_id
+                    && p_key.parent_anchor == AnchorParent::ChildOf(par_aid)
+                {
+                    matched_co_siblings = true;
                     if seen_pair_keys.insert((p_key.clone(), f_key.clone())) {
                         linked_pairs.push((p_idxs.clone(), f_idxs.clone()));
-                        continue;
                     }
                 }
             }
-            for (p_key, p_idxs) in &pass_chains {
-                if anchors[p_idxs[0]].parent_anchor_id == AnchorParent::ChildOf(par_aid)
-                    && seen_pair_keys.insert((p_key.clone(), f_key.clone()))
-                {
-                    linked_pairs.push((p_idxs.clone(), f_idxs.clone()));
-                    break;
+            if !matched_co_siblings {
+                if let Some(p_key) = owner_chain_by_anchor_id.get(&par_aid) {
+                    if let Some(p_idxs) = pass_chains.get(p_key) {
+                        if seen_pair_keys.insert((p_key.clone(), f_key.clone())) {
+                            linked_pairs.push((p_idxs.clone(), f_idxs.clone()));
+                        }
+                    }
                 }
             }
         }
     }
     for (p_key, p_idxs) in &pass_chains {
-        let p_root = &anchors[p_idxs[0]];
-        if let Some(par_aid) = p_root.parent_anchor_id.as_anchor_id() {
-            if let Some(f_key) = owner_chain_by_anchor_id.get(&par_aid) {
-                if let Some(f_idxs) = fail_chains.get(f_key) {
-                    if seen_pair_keys.insert((p_key.clone(), f_key.clone())) {
-                        linked_pairs.push((p_idxs.clone(), f_idxs.clone()));
+        if let Some(par_aid) = p_key.parent_anchor.as_anchor_id() {
+            let has_co_sibling_fail = fail_chains.keys().any(|f_key| {
+                f_key.run_id == p_key.run_id
+                    && f_key.parent_anchor == AnchorParent::ChildOf(par_aid)
+            });
+            if !has_co_sibling_fail {
+                if let Some(f_key) = owner_chain_by_anchor_id.get(&par_aid) {
+                    if let Some(f_idxs) = fail_chains.get(f_key) {
+                        if seen_pair_keys.insert((p_key.clone(), f_key.clone())) {
+                            linked_pairs.push((p_idxs.clone(), f_idxs.clone()));
+                        }
                     }
                 }
             }
@@ -1722,46 +1835,29 @@ fn extract_counterfactual_pairs_from_d1(
 
     let mut pairs = Vec::with_capacity(linked_pairs.len());
     for (p_idxs, f_idxs) in linked_pairs {
-        let min_len = p_idxs.len().min(f_idxs.len());
-        if min_len == 0 {
+        if p_idxs.is_empty() || f_idxs.is_empty() {
             continue;
         }
-        let mut tokens_pass = Vec::with_capacity(p_idxs.len());
-        let mut tokens_fail = Vec::with_capacity(f_idxs.len());
-        let mut diverged = false;
+        let Some(tokens_pass): Option<Vec<u32>> = p_idxs
+            .iter()
+            .map(|&pi| resolve_measured_anchor_token_id(&anchors[pi]))
+            .collect()
+        else {
+            continue;
+        };
+        let Some(tokens_fail): Option<Vec<u32>> = f_idxs
+            .iter()
+            .map(|&fi| resolve_measured_anchor_token_id(&anchors[fi]))
+            .collect()
+        else {
+            continue;
+        };
 
-        for step in 0..p_idxs.len().max(f_idxs.len()) {
-            let is_shared_stem = !diverged
-                && step + 1 < min_len
-                && anchors[p_idxs[step]].anchor_kind == anchors[f_idxs[step]].anchor_kind
-                && anchors[p_idxs[step]].channel == anchors[f_idxs[step]].channel
-                && anchors[p_idxs[step]].anchor_kind
-                    != D1AnchorKind::Hinge(ExoAnchorKind::CotEndHandoff)
-                && anchors[p_idxs[step]].anchor_kind
-                    != D1AnchorKind::Hinge(ExoAnchorKind::CodeFenceHinge);
-
-            if is_shared_stem {
-                let tok = 100 + (step as u32);
-                tokens_pass.push(tok);
-                tokens_fail.push(tok);
-            } else {
-                diverged = true;
-                if step < p_idxs.len() {
-                    let p_tok = anchors[p_idxs[step]]
-                        .parsed_channel()
-                        .map_or(TOK_INVOKE_TOOL_JSON + (step as u32), ExoChannel::token_id);
-                    tokens_pass.push(p_tok);
-                }
-                if step < f_idxs.len() {
-                    let mut f_tok = anchors[f_idxs[step]]
-                        .parsed_channel()
-                        .map_or(TOK_INVOKE_TOOL_TEXT + (step as u32), ExoChannel::token_id);
-                    if step < tokens_pass.len() && f_tok == tokens_pass[step] {
-                        f_tok ^= 1;
-                    }
-                    tokens_fail.push(f_tok);
-                }
-            }
+        let Some(k_div) = first_token_divergence(&tokens_pass, &tokens_fail) else {
+            continue;
+        };
+        if k_div >= tokens_pass.len() || k_div >= tokens_fail.len() {
+            continue;
         }
 
         let mut sp_data = Vec::with_capacity(p_idxs.len() * d);
@@ -1790,24 +1886,35 @@ fn extract_counterfactual_pairs_from_d1(
     Ok(pairs)
 }
 
-fn can_run_leave_repo_out_cv(pos_repos: &[usize], bg_repos: &[usize]) -> bool {
-    let mut all: Vec<usize> = pos_repos.iter().chain(bg_repos.iter()).copied().collect();
+fn can_run_leave_repo_out_cv(
+    pos_repos: &[usize],
+    neg_repos: &[usize],
+    bg_repos: &[usize],
+) -> bool {
+    let mut all: Vec<usize> = pos_repos
+        .iter()
+        .chain(neg_repos.iter())
+        .chain(bg_repos.iter())
+        .copied()
+        .collect();
     all.sort_unstable();
     all.dedup();
     if all.len() < 2 {
         return false;
     }
     all.iter().all(|&r| {
-        pos_repos.iter().any(|&p| p != r) && bg_repos.iter().any(|&b| b != r)
+        pos_repos.iter().any(|&p| p != r)
+            && neg_repos.iter().any(|&n| n != r)
+            && bg_repos.iter().any(|&b| b != r)
     })
 }
 
 /// Compile a full-stack `Inkling-2-Mini` `WireSiteCartridgeManifestJson` directly from a `D1`
 /// capture bundle (`anchors.parquet` metadata + mmap `HydratedLabStatesBundle` + optional `HydratedInklingSkeleton`):
-/// - Wires `probe_h_final_channel_separability` + `compile_exo_isa_vocab_patches_multidepth` over sparse `VocabRowSource`.
+/// - Wires `probe_h_final_channel_separability` + `compile_exo_isa_vocab_patches_multidepth` + `evaluate_exo_isa_unembed_lgo_cv` over sparse `VocabRowSource`.
 /// - Wires `compute_causal_site_readout_target` / `compute_coda_l23_readout_target` (`dynamic_outlier_k = 12`).
-/// - Wires `distill_counterfactual_siblings_at_k_div` + `tier2_from_counterfactual_pairs` when `parent_anchor_id` links `Pass ⊥ Fail` siblings.
-/// - Wires `compile_static_moe_router_row` (`&skeleton.routers`), `evaluate_conformal_diode_repo_cv`, and `simulate_surgery_against_skeleton`.
+/// - Wires `distill_counterfactual_siblings_at_k_div` + `tier2_from_counterfactual_pairs` over `EpisodeLineageKey` chains with real `emitted_token_id`s.
+/// - Wires `compile_static_moe_router_row` (`&skeleton.routers`), fail-closed `evaluate_conformal_diode_repo_cv` (`pos ⊥ neg ⊥ bg`), and `simulate_surgery_against_skeleton`.
 pub fn compile_inkling_from_d1_bundle(
     anchors: &[D1AnchorRecord],
     states: &HydratedLabStatesBundle,
@@ -1857,11 +1964,11 @@ pub fn compile_inkling_from_d1_bundle(
         }
     }
 
-    // 1. Deterministic Leave-Repo-Out group ID assignment from `task_id`:
-    let mut repo_key_to_id: BTreeMap<String, usize> = BTreeMap::new();
+    // 1. Deterministic Leave-Repo-Out group ID assignment from `RepoSlug`:
+    let mut repo_key_to_id: BTreeMap<RepoSlug, usize> = BTreeMap::new();
     let mut repo_ids_by_idx = Vec::with_capacity(anchors.len());
     for a in anchors {
-        let key = a.canonical_repo_key();
+        let key = a.resolved_repo_slug();
         let next_id = repo_key_to_id.len();
         let gid = *repo_key_to_id.entry(key).or_insert(next_id);
         repo_ids_by_idx.push(gid);
@@ -1907,7 +2014,7 @@ pub fn compile_inkling_from_d1_bundle(
         .expect("chosen_visit verified present");
     let (site, disposition) = d1_visit_step_to_site_and_disposition(chosen_visit)?;
 
-    // 3. Partition positive / negative / background anchors (fail closed on empty contrast!):
+    // 3. Partition positive / negative / disjoint background anchors (`0` silent `bg = neg` in-fold aliasing!):
     let mut pos_idxs: Vec<usize> = (0..anchors.len())
         .filter(|&i| anchors[i].effective_h0_pass() == Some(true))
         .collect();
@@ -1923,6 +2030,7 @@ pub fn compile_inkling_from_d1_bundle(
         if all_unlabeled && matches!(options.target_bank, CartridgeBank::OrientTrunk) {
             pos_idxs.clear();
             neg_idxs.clear();
+            bg_idxs.clear();
             for (i, a) in anchors.iter().enumerate() {
                 if a.anchor_kind == D1AnchorKind::Hinge(ExoAnchorKind::CotEndHandoff) {
                     pos_idxs.push(i);
@@ -1942,9 +2050,41 @@ pub fn compile_inkling_from_d1_bundle(
             });
         }
     }
-    if bg_idxs.is_empty() {
-        bg_idxs = neg_idxs.clone();
+
+    // When all rows carry `h0_pass` labels (`Pending` is empty), partition opener/pre-cursor anchors
+    // (`TurnOpenThink` / `KDivPreCursor`) into disjoint `bg_idxs` whenever decision/divergence hinges
+    // remain in both `pos_idxs` and `neg_idxs`, keeping `pos_idxs ∩ neg_idxs ∩ bg_idxs` strictly disjoint.
+    if bg_idxs.is_empty() && !matches!(options.target_bank, CartridgeBank::OrientTrunk) {
+        let is_opener = |i: usize| {
+            matches!(
+                anchors[i].anchor_kind,
+                D1AnchorKind::Hinge(ExoAnchorKind::TurnOpenThink) | D1AnchorKind::KDivPreCursor
+            )
+        };
+        let pos_dec: Vec<usize> = pos_idxs.iter().copied().filter(|&i| !is_opener(i)).collect();
+        let neg_dec: Vec<usize> = neg_idxs.iter().copied().filter(|&i| !is_opener(i)).collect();
+        let mut opener_bg: Vec<usize> = (0..anchors.len()).filter(|&i| is_opener(i)).collect();
+        if !pos_dec.is_empty() && !neg_dec.is_empty() && !opener_bg.is_empty() {
+            opener_bg.sort_unstable();
+            pos_idxs = pos_dec;
+            neg_idxs = neg_dec;
+            bg_idxs = opener_bg;
+        }
     }
+
+    let has_disjoint_bg = !bg_idxs.is_empty();
+    if !has_disjoint_bg && !options.allow_unverified_gate1 {
+        return Err(InklingCompilerError::InvalidSpec {
+            context: "compile_inkling_from_d1_bundle::missing_disjoint_background",
+            reason: "D1 bundle has 0 disjoint background anchors (aliasing x_bg = x_neg is forbidden for Gate-1 conformal calibration); include Pending/opener background rows or pass --allow-unverified-gate1 for smoke tests"
+                .to_string(),
+        });
+    }
+    let solver_bg_idxs: Vec<usize> = if has_disjoint_bg {
+        bg_idxs.clone()
+    } else {
+        neg_idxs.clone()
+    };
 
     let pos_aids: Vec<usize> = pos_idxs
         .iter()
@@ -1954,7 +2094,7 @@ pub fn compile_inkling_from_d1_bundle(
         .iter()
         .map(|&i| anchors[i].anchor_id.get() as usize)
         .collect();
-    let bg_aids: Vec<usize> = bg_idxs
+    let bg_aids: Vec<usize> = solver_bg_idxs
         .iter()
         .map(|&i| anchors[i].anchor_id.get() as usize)
         .collect();
@@ -1965,6 +2105,7 @@ pub fn compile_inkling_from_d1_bundle(
     let mut depth_by_ch: BTreeMap<ExoChannel, Vec<IsaDepthBucket>> = BTreeMap::new();
     let mut groups_by_ch: BTreeMap<ExoChannel, Vec<usize>> = BTreeMap::new();
     let mut h_bg_final_rows: Vec<f64> = Vec::new();
+    let mut h_bg_group_ids: Vec<usize> = Vec::new();
     let mut h_bg_final_cnt = 0usize;
 
     for &i in &pos_idxs {
@@ -1981,12 +2122,14 @@ pub fn compile_inkling_from_d1_bundle(
         } else {
             let hf = resolve_anchor_h_final_row(states, aid, site_slot)?;
             h_bg_final_rows.extend_from_slice(hf);
+            h_bg_group_ids.push(repo_ids_by_idx[i]);
             h_bg_final_cnt += 1;
         }
     }
-    for &i in &bg_idxs {
+    for &i in &solver_bg_idxs {
         let hf = resolve_anchor_h_final_row(states, anchors[i].anchor_id.get() as usize, site_slot)?;
         h_bg_final_rows.extend_from_slice(hf);
+        h_bg_group_ids.push(repo_ids_by_idx[i]);
         h_bg_final_cnt += 1;
     }
 
@@ -2019,6 +2162,7 @@ pub fn compile_inkling_from_d1_bundle(
     };
 
     let mut vocab_patches = Vec::new();
+    let mut vocab_isa_lgo_cv = None;
     if options.compile_vocab_isa {
         if let Some(skel) = skeleton {
             let v_lim = skel
@@ -2056,8 +2200,12 @@ pub fn compile_inkling_from_d1_bundle(
                             depth_buckets_by_channel: depth_by_ch,
                             group_ids_by_channel: (repo_key_to_id.len() >= 2)
                                 .then_some(groups_by_ch),
+                            bg_group_ids: (repo_key_to_id.len() >= 2 && h_bg_final_cnt > 0)
+                                .then_some(h_bg_group_ids),
+                            carrier_group_ids: None,
                             depth_drift_weight: 8.0,
                         };
+                        let vocab_opts = VocabIsaCompileOptions::default();
                         vocab_patches = compile_exo_isa_vocab_patches_multidepth(
                             &sparse_e,
                             &sparse_u,
@@ -2067,11 +2215,40 @@ pub fn compile_inkling_from_d1_bundle(
                             bg_mat_opt.as_ref(),
                             Some(&skel.final_norm_weight),
                             Some(&skel.embed_norm_weight),
-                            bg_mat_opt.as_ref(),
+                            None,
                             full_13.then_some(&md_meta),
-                            &VocabIsaCompileOptions::default(),
+                            &vocab_opts,
                         )?;
-                        if !full_13 {
+                        if full_13 {
+                            if let (Some(ref bg_mat), Some(ref gmap), Some(ref bg_g)) = (
+                                &bg_mat_opt,
+                                &md_meta.group_ids_by_channel,
+                                &md_meta.bg_group_ids,
+                            ) {
+                                let all_vg: BTreeSet<usize> =
+                                    gmap.values().flatten().copied().collect();
+                                let can_vocab_lgo = all_vg.len() >= 2
+                                    && all_vg.iter().all(|&gid| {
+                                        gmap.values().all(|v| v.iter().any(|&g| g != gid))
+                                            && bg_g.iter().any(|&g| g != gid)
+                                    });
+                                if can_vocab_lgo {
+                                    vocab_isa_lgo_cv = Some(evaluate_exo_isa_unembed_lgo_cv(
+                                        &sparse_e,
+                                        &sparse_u,
+                                        &tint_ch,
+                                        &tint_ro,
+                                        &h_pos_by_channel,
+                                        bg_mat,
+                                        Some(&skel.final_norm_weight),
+                                        Some(&skel.embed_norm_weight),
+                                        None,
+                                        &md_meta,
+                                        &vocab_opts,
+                                    )?);
+                                }
+                            }
+                        } else {
                             for vp in &mut vocab_patches {
                                 vp.unembed_row = None;
                             }
@@ -2087,8 +2264,8 @@ pub fn compile_inkling_from_d1_bundle(
     let readout_w_down = vec![1.0_f64; d];
 
     let mut x_bg_data = Vec::with_capacity(bg_aids.len() * d);
-    let mut bg_repo_ids = Vec::with_capacity(bg_idxs.len());
-    for &bi in &bg_idxs {
+    let mut bg_repo_ids = Vec::with_capacity(solver_bg_idxs.len());
+    for &bi in &solver_bg_idxs {
         x_bg_data.extend_from_slice(
             states.mlp_in_row(anchors[bi].anchor_id.get() as usize, site_slot)?,
         );
@@ -2146,9 +2323,12 @@ pub fn compile_inkling_from_d1_bundle(
                 Some(options.dynamic_outlier_k),
                 options.post_conv_calibrated,
             )?;
-            if let Some(ref x_other) = x_pos_other_passes {
-                for ob in &mut built {
+            for ob in &mut built {
+                if let Some(ref x_other) = x_pos_other_passes {
                     ob.x_pos_other_passes = Some(x_other.clone());
+                }
+                if has_disjoint_bg {
+                    ob.bg_group_ids = Some(bg_repo_ids.clone());
                 }
             }
             obligations.extend(built);
@@ -2169,6 +2349,8 @@ pub fn compile_inkling_from_d1_bundle(
                 x_bg: x_bg.clone(),
                 x_pos_other_passes,
                 pos_group_ids: Some(split.post_pass_repo_ids),
+                neg_group_ids: Some(split.post_fail_repo_ids),
+                bg_group_ids: has_disjoint_bg.then(|| bg_repo_ids.clone()),
                 pair_midpoints: Some(split.pair_midpoints),
                 readout_w_down: readout_w_down.clone(),
                 dynamic_outlier_k: Some(options.dynamic_outlier_k),
@@ -2185,10 +2367,12 @@ pub fn compile_inkling_from_d1_bundle(
             pos_repo_ids.push(repo_ids_by_idx[pi]);
         }
         let mut xn_data = Vec::with_capacity(neg_aids.len() * d);
+        let mut neg_repo_ids = Vec::with_capacity(neg_idxs.len());
         for &ni in &neg_idxs {
             xn_data.extend_from_slice(
                 states.mlp_in_row(anchors[ni].anchor_id.get() as usize, site_slot)?,
             );
+            neg_repo_ids.push(repo_ids_by_idx[ni]);
         }
         let x_pos = StateMatrix::try_new("d1_x_pos", pos_aids.len(), d, xp_data)?;
         let x_neg = StateMatrix::try_new("d1_x_neg", neg_aids.len(), d, xn_data)?;
@@ -2207,6 +2391,8 @@ pub fn compile_inkling_from_d1_bundle(
             x_bg: x_bg.clone(),
             x_pos_other_passes,
             pos_group_ids: Some(pos_repo_ids),
+            neg_group_ids: Some(neg_repo_ids),
+            bg_group_ids: has_disjoint_bg.then(|| bg_repo_ids.clone()),
             pair_midpoints: None,
             readout_w_down: readout_w_down.clone(),
             dynamic_outlier_k: Some(options.dynamic_outlier_k),
@@ -2269,10 +2455,12 @@ pub fn compile_inkling_from_d1_bundle(
                 sp_g.push(repo_ids_by_idx[pi]);
             }
             let mut sn_d = Vec::with_capacity(st_neg.len() * d);
+            let mut sn_g = Vec::with_capacity(st_neg.len());
             for &ni in &st_neg {
                 sn_d.extend_from_slice(
                     states.mlp_in_row(anchors[ni].anchor_id.get() as usize, site_slot)?,
                 );
+                sn_g.push(repo_ids_by_idx[ni]);
             }
             let role_xp = StateMatrix::try_new("d1_role_pos", st_pos.len(), d, sp_d)?;
             let st_w_down = compute_d1_obligation_readout_w_down(
@@ -2287,7 +2475,7 @@ pub fn compile_inkling_from_d1_bundle(
                 options.target_logit_delta,
                 options.post_conv_calibrated,
             )?;
-            obligations.push(InklingFullStackSiteObligation::role_slot(
+            let mut role_ob = InklingFullStackSiteObligation::role_slot(
                 stance,
                 site,
                 disposition,
@@ -2299,28 +2487,72 @@ pub fn compile_inkling_from_d1_bundle(
                 st_w_down,
                 Some(options.dynamic_outlier_k),
                 options.post_conv_calibrated,
-            ));
+            );
+            role_ob.neg_group_ids = Some(sn_g);
+            role_ob.bg_group_ids = has_disjoint_bg.then(|| bg_repo_ids.clone());
+            obligations.push(role_ob);
         }
     }
 
-    // 7. Leave-Repo-Out Vovk `(n + 1)` conformal CV across obligations with >= 2 disjoint repos:
+    // 7. Leave-Repo-Out Vovk `(n + 1)` conformal CV across obligations with >= 2 disjoint repos (`pos ⊥ neg ⊥ bg`):
     let mut conformal_reports = BTreeMap::new();
-    for ob in &obligations {
-        if let Some(ref p_repos) = ob.pos_group_ids {
-            if p_repos.len() == ob.x_pos.nrows()
-                && bg_repo_ids.len() == ob.x_bg.nrows()
-                && can_run_leave_repo_out_cv(p_repos, &bg_repo_ids)
+    if has_disjoint_bg {
+        for ob in &obligations {
+            if let (Some(ref p_repos), Some(ref n_repos), Some(ref b_repos)) =
+                (&ob.pos_group_ids, &ob.neg_group_ids, &ob.bg_group_ids)
             {
-                let rep = evaluate_conformal_diode_repo_cv(
-                    &ob.x_pos,
-                    p_repos,
-                    &ob.x_neg,
-                    &ob.x_bg,
-                    &bg_repo_ids,
-                    &ob.diode,
-                    options.conformal_alpha,
-                )?;
-                conformal_reports.insert(ob.obligation_id.clone(), rep);
+                if p_repos.len() == ob.x_pos.nrows()
+                    && n_repos.len() == ob.x_neg.nrows()
+                    && b_repos.len() == ob.x_bg.nrows()
+                    && can_run_leave_repo_out_cv(p_repos, n_repos, b_repos)
+                {
+                    let rep = evaluate_conformal_diode_repo_cv(
+                        &ob.x_pos,
+                        p_repos,
+                        &ob.x_neg,
+                        n_repos,
+                        &ob.x_bg,
+                        b_repos,
+                        &ob.diode,
+                        options.conformal_alpha,
+                    )?;
+                    conformal_reports.insert(ob.obligation_id.clone(), rep);
+                }
+            }
+        }
+    }
+
+    let conformal_passed_count = conformal_reports
+        .values()
+        .filter(|r| r.gate1_conformal_passed)
+        .count();
+    let conformal_failed_count = obligations.len().saturating_sub(conformal_passed_count);
+
+    if !options.allow_unverified_gate1 {
+        if repo_key_to_id.len() < 2 || conformal_reports.len() < obligations.len() {
+            return Err(InklingCompilerError::InvalidSpec {
+                context: "compile_inkling_from_d1_bundle::conformal_gate1",
+                reason: format!(
+                    "Gate-1 Leave-Repo-Out conformal verification requires >= 2 disjoint repositories across pos/neg/bg for all {} obligations (evaluated {}, distinct_repos={}); pass --allow-unverified-gate1 only for smoke tests",
+                    obligations.len(),
+                    conformal_reports.len(),
+                    repo_key_to_id.len()
+                ),
+            });
+        }
+        for (ob_id, rep) in &conformal_reports {
+            if !rep.gate1_conformal_passed {
+                return Err(InklingCompilerError::InvalidSpec {
+                    context: "compile_inkling_from_d1_bundle::conformal_gate1",
+                    reason: format!(
+                        "obligation {ob_id:?} failed Gate-1 Leave-Repo-Out conformal calibration (certified_fpr_bound={:.4}, alpha={:.4}, oof_pos_tpr={:.4}, min_margin={:.4}, n_bg={}); pass --allow-unverified-gate1 only for smoke tests",
+                        rep.pooled_conformal.certified_fpr_bound,
+                        rep.alpha,
+                        rep.out_of_fold_pos_tpr,
+                        rep.min_out_of_fold_pos_margin,
+                        rep.pooled_conformal.n_bg
+                    ),
+                });
             }
         }
     }
@@ -2388,7 +2620,10 @@ pub fn compile_inkling_from_d1_bundle(
         manifest: compiled.manifest,
         slot_bundles: compiled.slot_bundles,
         channel_separability,
+        vocab_isa_lgo_cv,
         conformal_reports,
+        conformal_passed_count,
+        conformal_failed_count,
         skeleton_simulation,
         k_div_pairs_distilled,
     })

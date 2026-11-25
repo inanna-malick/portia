@@ -733,11 +733,15 @@ impl IsaDepthBucket {
 }
 
 /// Optional per-channel depth-bucket (`Turn 1 / 4 / 7+ / >= 8,192`) and repo-group metadata for multi-depth
-/// Fisher whitening (`compile_exo_isa_vocab_patches_multidepth`).
+/// Fisher whitening (`compile_exo_isa_vocab_patches_multidepth`) and Leave-One-Group-Out CV (`M-2`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MultiDepthVocabMetadata {
     pub depth_buckets_by_channel: BTreeMap<ExoChannel, Vec<IsaDepthBucket>>,
     pub group_ids_by_channel: Option<BTreeMap<ExoChannel, Vec<usize>>>,
+    #[serde(default)]
+    pub bg_group_ids: Option<Vec<usize>>,
+    #[serde(default)]
+    pub carrier_group_ids: Option<Vec<usize>>,
     pub depth_drift_weight: f64,
 }
 
@@ -747,6 +751,8 @@ impl MultiDepthVocabMetadata {
         Self {
             depth_buckets_by_channel,
             group_ids_by_channel: None,
+            bg_group_ids: None,
+            carrier_group_ids: None,
             depth_drift_weight: 8.0,
         }
     }
@@ -2329,6 +2335,40 @@ where
                 .to_string(),
         });
     };
+    let Some(bg_gids) = &multidepth.bg_group_ids else {
+        return Err(InklingCompilerError::InvalidSpec {
+            context: "evaluate_exo_isa_unembed_lgo_cv",
+            reason: "multidepth.bg_group_ids is required so h_bg never leaks held-out groups"
+                .to_string(),
+        });
+    };
+    if bg_gids.len() != h_bg.nrows() {
+        return Err(InklingCompilerError::DimensionMismatch {
+            context: "evaluate_exo_isa_unembed_lgo_cv::bg_group_ids",
+            expected: h_bg.nrows(),
+            actual: bg_gids.len(),
+        });
+    }
+    let carrier_gids_opt = if let Some(cs) = carrier_states {
+        let Some(cgids) = multidepth.carrier_group_ids.as_deref() else {
+            return Err(InklingCompilerError::InvalidSpec {
+                context: "evaluate_exo_isa_unembed_lgo_cv",
+                reason: "multidepth.carrier_group_ids is required when carrier_states is provided"
+                    .to_string(),
+            });
+        };
+        if cgids.len() != cs.nrows() {
+            return Err(InklingCompilerError::DimensionMismatch {
+                context: "evaluate_exo_isa_unembed_lgo_cv::carrier_group_ids",
+                expected: cs.nrows(),
+                actual: cgids.len(),
+            });
+        }
+        Some(cgids)
+    } else {
+        None
+    };
+
     let channels: Vec<ExoChannel> = h_pos_by_channel.keys().copied().collect();
     if channels.len() < 2 {
         return Err(InklingCompilerError::InvalidSpec {
@@ -2372,6 +2412,7 @@ where
         let mut h_tr = BTreeMap::new();
         let mut d_tr = BTreeMap::new();
         let mut g_tr = BTreeMap::new();
+        let mut tr_group_union = Vec::new();
         for &ch in &channels {
             let hm = &h_pos_by_channel[&ch];
             let gids = &group_map[&ch];
@@ -2386,11 +2427,54 @@ where
             if let Some(b_vec) = multidepth.depth_buckets_by_channel.get(&ch) {
                 d_tr.insert(ch, tr_idxs.iter().map(|&i| b_vec[i]).collect());
             }
-            g_tr.insert(ch, tr_idxs.iter().map(|&i| gids[i]).collect());
+            let ch_tr_gids: Vec<usize> = tr_idxs.iter().map(|&i| gids[i]).collect();
+            tr_group_union.extend_from_slice(&ch_tr_gids);
+            g_tr.insert(ch, ch_tr_gids);
         }
+
+        let bg_tr_idxs: Vec<usize> = (0..h_bg.nrows())
+            .filter(|&i| bg_gids[i] != heldout_g)
+            .collect();
+        if bg_tr_idxs.is_empty() {
+            return Err(InklingCompilerError::InvalidSpec {
+                context: "evaluate_exo_isa_unembed_lgo_cv",
+                reason: format!("holding out group {heldout_g} left empty h_bg train split"),
+            });
+        }
+        let h_bg_tr = slice_rows(h_bg, &bg_tr_idxs, "isa_lgo_cv_bg_tr")?;
+        let bg_tr_gids: Vec<usize> = bg_tr_idxs.iter().map(|&i| bg_gids[i]).collect();
+        tr_group_union.extend_from_slice(&bg_tr_gids);
+
+        let (carrier_tr_opt, carrier_tr_gids_opt) = match (carrier_states, carrier_gids_opt) {
+            (Some(cs), Some(cgids)) => {
+                let c_tr_idxs: Vec<usize> = (0..cs.nrows())
+                    .filter(|&i| cgids[i] != heldout_g)
+                    .collect();
+                if c_tr_idxs.is_empty() {
+                    return Err(InklingCompilerError::InvalidSpec {
+                        context: "evaluate_exo_isa_unembed_lgo_cv",
+                        reason: format!(
+                            "holding out group {heldout_g} left empty carrier_states train split"
+                        ),
+                    });
+                }
+                let c_tr_gids: Vec<usize> = c_tr_idxs.iter().map(|&i| cgids[i]).collect();
+                tr_group_union.extend_from_slice(&c_tr_gids);
+                (
+                    Some(slice_rows(cs, &c_tr_idxs, "isa_lgo_cv_carrier_tr")?),
+                    Some(c_tr_gids),
+                )
+            }
+            _ => (None, None),
+        };
+
+        super::router_and_diode::verify_disjoint_repo_groups(&tr_group_union, &[heldout_g])?;
+
         let fold_md = MultiDepthVocabMetadata {
             depth_buckets_by_channel: d_tr,
             group_ids_by_channel: Some(g_tr),
+            bg_group_ids: Some(bg_tr_gids),
+            carrier_group_ids: carrier_tr_gids_opt,
             depth_drift_weight: multidepth.depth_drift_weight,
         };
         let patches = compile_exo_isa_vocab_patches_multidepth(
@@ -2399,10 +2483,10 @@ where
             tint_ids_by_channel,
             tint_ids_by_role,
             Some(&h_tr),
-            Some(h_bg),
+            Some(&h_bg_tr),
             norm_weight,
             embed_norm_weight,
-            carrier_states,
+            carrier_tr_opt.as_ref(),
             Some(&fold_md),
             options,
         )?;

@@ -11,12 +11,13 @@ use portia_compiler::inkling::{
     build_inkling_alcove_patch_plan, canonical_exo_isa_tokenizer_rewrite_specs,
     compile_inkling_from_d1_bundle, compile_inkling_full_stack_exo_manifest,
     compile_quiet_alcoves_from_d1_bundle, extract_inkling_skeleton, load_hydrated_d1_bundle,
-    simulate_surgery_from_skeleton_path, verify_exo_isa_in_bounds, AlcoveHabitatPolicy,
-    CompiledD1AlcoveBundleOutput, CompiledD1BundleOutput, D1AnchorRecord, D1BundleCompileOptions,
-    DiodeTargets, FullStackSiteDisposition, HydratedInklingSkeleton, HydratedLabStatesBundle,
-    InklingCheckpointConfig, InklingFullStackExoRecipe, InklingFullStackSiteObligation,
-    SkeletonExtractionReceipt, SkeletonSimulationReport, SkeletonSurgerySpec,
-    DEFAULT_HIPPOCRATIC_KL_H_BUDGET_NATS, INKLING_HIDDEN_SIZE, INKLING_MOE_INTERMEDIATE_SIZE,
+    resolve_d1_bundle_read_paths, simulate_surgery_from_skeleton_path, verify_exo_isa_in_bounds,
+    AlcoveHabitatPolicy, CompiledD1AlcoveBundleOutput, CompiledD1BundleOutput, D1AnchorRecord,
+    D1BundleCompileOptions, DiodeTargets, FullStackSiteDisposition, HydratedInklingSkeleton,
+    HydratedLabStatesBundle, InklingCheckpointConfig, InklingFullStackExoRecipe,
+    InklingFullStackSiteObligation, SkeletonExtractionReceipt, SkeletonSimulationReport,
+    SkeletonSurgerySpec, DEFAULT_HIPPOCRATIC_KL_H_BUDGET_NATS, INKLING_HIDDEN_SIZE,
+    INKLING_MOE_INTERMEDIATE_SIZE,
 };
 use portia_compiler::model_identity::{resolve_default_worker_python, INKLING_2_MINI_MODEL_ID};
 use portia_compiler::numerics::StateMatrix;
@@ -223,6 +224,9 @@ pub enum InklingSubcommand {
         /// Also compile `ExoRole:*` stance obligations when multiple role stances appear in a `D1` bundle.
         #[arg(long, default_value_t = false)]
         compile_role_obligations: bool,
+        /// Explicit smoke-only override permitting unverified/failed Gate-1 Leave-Repo-Out conformal checks (`M-2`).
+        #[arg(long, default_value_t = false)]
+        allow_unverified_gate1: bool,
         #[arg(long)]
         out_json: PathBuf,
     },
@@ -342,6 +346,10 @@ pub struct InklingManifestObligationSpec {
     pub x_pos_other_passes_rows: Option<Vec<Vec<f64>>>,
     #[serde(default)]
     pub pos_group_ids: Option<Vec<usize>>,
+    #[serde(default)]
+    pub neg_group_ids: Option<Vec<usize>>,
+    #[serde(default)]
+    pub bg_group_ids: Option<Vec<usize>>,
     #[serde(default)]
     pub pair_midpoints_rows: Option<Vec<Vec<f64>>>,
     pub readout_w_down: Vec<f64>,
@@ -700,6 +708,7 @@ pub fn run_inkling_compile_d1_bundle(
     target_visit_step: Option<VisitStepIndex>,
     compile_vocab_isa: bool,
     compile_role_obligations: bool,
+    allow_unverified_gate1: bool,
 ) -> Result<CompiledD1BundleOutput> {
     let total_steps = RecurrentLoopTopology::INKLING_2_MINI_3PASS.total_visit_steps();
     if let Some(step) = target_visit_step {
@@ -723,6 +732,7 @@ pub fn run_inkling_compile_d1_bundle(
         target_visit_step: target_visit_step.map(VisitStepIndex::get),
         compile_vocab_isa,
         compile_role_obligations,
+        allow_unverified_gate1,
         ..D1BundleCompileOptions::default()
     };
     compile_inkling_from_d1_bundle(&anchors, &states, skeleton.as_ref(), &opts)
@@ -811,7 +821,7 @@ pub fn run_inkling_patch_alcoves_from_d1_bundle(
 }
 
 pub fn verify_bundle_files_exist(bundle_dir: &Path) -> Result<ParquetSafetensorsBundlePaths> {
-    let paths = ParquetSafetensorsBundlePaths::from_bundle_dir(bundle_dir);
+    let paths = resolve_d1_bundle_read_paths(bundle_dir);
     for p in [
         &paths.anchors_parquet,
         &paths.expert_fires_parquet,
@@ -1226,6 +1236,7 @@ pub fn inkling_subcommand(action: InklingSubcommand) -> Result<()> {
             target_visit_step,
             no_vocab_isa,
             compile_role_obligations,
+            allow_unverified_gate1,
             out_json,
         } => {
             verify_exo_isa_in_bounds().context("Exo ISA bounds verification failed")?;
@@ -1245,7 +1256,21 @@ pub fn inkling_subcommand(action: InklingSubcommand) -> Result<()> {
                         target_visit_step,
                         !no_vocab_isa,
                         compile_role_obligations,
+                        allow_unverified_gate1,
                     )?;
+                    if !allow_unverified_gate1
+                        && (d1_out.conformal_reports.is_empty()
+                            || d1_out.conformal_failed_count > 0
+                            || d1_out.conformal_passed_count < d1_out.slot_bundles.len())
+                    {
+                        bail!(
+                            "Gate-1 conformal verification failed closed on {} (passed={}, failed={}, obligations={}); pass --allow-unverified-gate1 only for smoke tests",
+                            bdir.display(),
+                            d1_out.conformal_passed_count,
+                            d1_out.conformal_failed_count,
+                            d1_out.slot_bundles.len()
+                        );
+                    }
                     if let Some(parent) = out_json.parent().filter(|p| !p.as_os_str().is_empty()) {
                         std::fs::create_dir_all(parent)?;
                     }
@@ -1268,7 +1293,11 @@ pub fn inkling_subcommand(action: InklingSubcommand) -> Result<()> {
                             "obligations_compiled": d1_out.slot_bundles.len(),
                             "k_div_pairs_distilled": d1_out.k_div_pairs_distilled,
                             "channel_separability": d1_out.channel_separability,
-                            "conformal_obligations_verified": d1_out.conformal_reports.len(),
+                            "vocab_isa_lgo_cv": d1_out.vocab_isa_lgo_cv,
+                            "conformal_obligations_verified": d1_out.conformal_passed_count,
+                            "conformal_passed_count": d1_out.conformal_passed_count,
+                            "conformal_failed_count": d1_out.conformal_failed_count,
+                            "conformal_reports": d1_out.conformal_reports,
                             "skeleton_simulation_passed": d1_out.skeleton_simulation.as_ref().map(|s| s.passed),
                         }))?
                     );
@@ -1314,6 +1343,8 @@ pub fn inkling_subcommand(action: InklingSubcommand) -> Result<()> {
                             x_bg,
                             x_pos_other_passes,
                             pos_group_ids: ob.pos_group_ids,
+                            neg_group_ids: ob.neg_group_ids,
+                            bg_group_ids: ob.bg_group_ids,
                             pair_midpoints,
                             readout_w_down: ob.readout_w_down,
                             dynamic_outlier_k: ob.dynamic_outlier_k,

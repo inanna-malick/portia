@@ -30,13 +30,19 @@ use half::{bf16, f16};
 use memmap2::MmapOptions;
 use portia_core::coords::{LayerIndex, LoopSiteCoord, RecurrentLoopTopology, VisitIndex};
 use portia_core::exo::{ExoChannel, ExoRoleEnvelope, INKLING_UNPADDED_VOCAB_SIZE};
-use safetensors::tensor::{serialize_to_file, Dtype, SafeTensors, TensorInfo, TensorView};
+use safetensors::tensor::{Dtype, SafeTensors, TensorInfo, TensorView};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{File, OpenOptions};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
+
+/// Chunk size (`256 KiB`) used by the 2-pass streaming skeleton `.safetensors` writer (`Q-4c`).
+const SKELETON_STREAM_CHUNK_BYTES: usize = 256 * 1024;
+
+static SKELETON_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Canonical `.safetensors` `__metadata__` schema tag shared between Rust and Python (`scripts/inkling_lab/skeleton.py`).
 pub const PORTIA_INKLING_SKELETON_SCHEMA_V1: &str = "portia-inkling-skeleton-v1";
@@ -710,7 +716,300 @@ fn is_expert_tensor_key(raw_k: &str) -> bool {
     raw_k.contains(".mlp.experts.") || raw_k.ends_with(".mlp.experts")
 }
 
-/// Extract a compact `~60 MB` `inkling_skeleton.safetensors` shard from `checkpoint_dir`,
+#[derive(Debug, Clone)]
+enum PlannedSkeletonTensorSource {
+    ShardSlice {
+        shard_path: PathBuf,
+        byte_offset: u64,
+        byte_len: usize,
+    },
+    InMemory(Vec<u8>),
+}
+
+#[derive(Debug, Clone)]
+struct PlannedSkeletonTensor {
+    dtype: Dtype,
+    shape: Vec<usize>,
+    source: PlannedSkeletonTensorSource,
+}
+
+impl PlannedSkeletonTensor {
+    #[inline]
+    fn byte_len(&self) -> usize {
+        match &self.source {
+            PlannedSkeletonTensorSource::ShardSlice { byte_len, .. } => *byte_len,
+            PlannedSkeletonTensorSource::InMemory(buf) => buf.len(),
+        }
+    }
+}
+
+struct AtomicSkeletonTempFile {
+    tmp_path: PathBuf,
+    file: Option<File>,
+    persisted: bool,
+}
+
+impl AtomicSkeletonTempFile {
+    fn create_for(dest: &Path) -> Result<Self, InklingCompilerError> {
+        let parent = dest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent)
+            .map_err(|e| skel_io_err(parent, format!("creating parent dir: {e}")))?;
+        let base_name = dest
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("inkling_skeleton.safetensors");
+        let tid = format!("{:?}", std::thread::current().id());
+        let tid_clean: String = tid.chars().filter(char::is_ascii_alphanumeric).collect();
+        for _ in 0..64 {
+            let seq = SKELETON_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let tmp_path = parent.join(format!(
+                ".{base_name}.tmp.{}.{tid_clean}.{seq}",
+                std::process::id()
+            ));
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)
+            {
+                Ok(file) => {
+                    return Ok(Self {
+                        tmp_path,
+                        file: Some(file),
+                        persisted: false,
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(skel_io_err(
+                        &tmp_path,
+                        format!("creating temp skeleton file: {e}"),
+                    ));
+                }
+            }
+        }
+        Err(skel_io_err(
+            dest,
+            "exhausted temporary filename attempts for atomic skeleton write",
+        ))
+    }
+
+    fn take_file(&mut self) -> File {
+        self.file.take().expect("temp file taken once")
+    }
+
+    fn persist(mut self, file: File, dest: &Path) -> Result<(), InklingCompilerError> {
+        file.sync_all()
+            .map_err(|e| skel_io_err(&self.tmp_path, format!("fsync skeleton temp file: {e}")))?;
+        drop(file);
+        std::fs::rename(&self.tmp_path, dest).map_err(|e| {
+            skel_io_err(
+                dest,
+                format!("renaming {} -> {}: {e}", self.tmp_path.display(), dest.display()),
+            )
+        })?;
+        self.persisted = true;
+        if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+            if let Ok(dir_f) = File::open(parent) {
+                let _ = dir_f.sync_all();
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for AtomicSkeletonTempFile {
+    fn drop(&mut self) {
+        let _ = self.file.take();
+        if !self.persisted {
+            let _ = std::fs::remove_file(&self.tmp_path);
+        }
+    }
+}
+
+fn validate_tensor_byte_len(
+    dtype: Dtype,
+    shape: &[usize],
+    actual_bytes: usize,
+    path: &Path,
+    name: &str,
+) -> Result<(), InklingCompilerError> {
+    let elem_bytes = dtype.bitsize() / 8;
+    let expected = shape
+        .iter()
+        .try_fold(elem_bytes, |acc, &d| acc.checked_mul(d))
+        .ok_or_else(|| skel_io_err(path, format!("shape byte length overflow on {name}")))?;
+    if expected != actual_bytes {
+        return Err(skel_io_err(
+            path,
+            format!(
+                "byte length mismatch on {name} ({dtype:?} {shape:?}): expected {expected}, got {actual_bytes}"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn stream_planned_skeleton_safetensors(
+    planned: &BTreeMap<String, PlannedSkeletonTensor>,
+    metadata: &BTreeMap<String, String>,
+    output_safetensors_path: &Path,
+) -> Result<(), InklingCompilerError> {
+    // Sort in canonical safetensors order: descending Dtype alignment rank, then ascending key name.
+    let mut ordered: Vec<(&str, &PlannedSkeletonTensor)> =
+        planned.iter().map(|(k, v)| (k.as_str(), v)).collect();
+    ordered.sort_by(|(lk, lt), (rk, rt)| rt.dtype.cmp(&lt.dtype).then_with(|| lk.cmp(rk)));
+
+    // Pass 1: Build JSON header (`__metadata__` + ordered tensor descriptors) & pad to 8-byte alignment.
+    let mut header_buf = Vec::with_capacity(ordered.len() * 96 + 512);
+    header_buf.extend_from_slice(b"{\"__metadata\":");
+    // Exact key required by safetensors format is `"__metadata__"`:
+    header_buf.clear();
+    header_buf.extend_from_slice(b"{\"__metadata__\":");
+    serde_json::to_writer(&mut header_buf, metadata).map_err(|e| {
+        skel_io_err(
+            output_safetensors_path,
+            format!("serializing safetensors __metadata__: {e}"),
+        )
+    })?;
+
+    let mut byte_cursor: usize = 0;
+    for &(name, tensor) in &ordered {
+        validate_tensor_byte_len(
+            tensor.dtype,
+            &tensor.shape,
+            tensor.byte_len(),
+            output_safetensors_path,
+            name,
+        )?;
+        let next_cursor = byte_cursor.checked_add(tensor.byte_len()).ok_or_else(|| {
+            skel_io_err(
+                output_safetensors_path,
+                format!("safetensors cumulative offset overflow at {name}"),
+            )
+        })?;
+        header_buf.push(b',');
+        serde_json::to_writer(&mut header_buf, name).map_err(|e| {
+            skel_io_err(
+                output_safetensors_path,
+                format!("serializing tensor key {name}: {e}"),
+            )
+        })?;
+        header_buf.extend_from_slice(b":{\"dtype\":");
+        serde_json::to_writer(&mut header_buf, dtype_label(tensor.dtype)).map_err(|e| {
+            skel_io_err(
+                output_safetensors_path,
+                format!("serializing dtype for {name}: {e}"),
+            )
+        })?;
+        header_buf.extend_from_slice(b",\"shape\":");
+        serde_json::to_writer(&mut header_buf, &tensor.shape).map_err(|e| {
+            skel_io_err(
+                output_safetensors_path,
+                format!("serializing shape for {name}: {e}"),
+            )
+        })?;
+        header_buf.extend_from_slice(b",\"data_offsets\":[");
+        header_buf.extend_from_slice(byte_cursor.to_string().as_bytes());
+        header_buf.push(b',');
+        header_buf.extend_from_slice(next_cursor.to_string().as_bytes());
+        header_buf.extend_from_slice(b"]}");
+        byte_cursor = next_cursor;
+    }
+    header_buf.push(b'}');
+    let pad = (8 - (header_buf.len() % 8)) % 8;
+    header_buf.resize(header_buf.len() + pad, b' ');
+
+    let mut tmp = AtomicSkeletonTempFile::create_for(output_safetensors_path)?;
+    let raw_out = tmp.take_file();
+    let mut writer = BufWriter::with_capacity(SKELETON_STREAM_CHUNK_BYTES, raw_out);
+    writer
+        .write_all(&(header_buf.len() as u64).to_le_bytes())
+        .map_err(|e| {
+            skel_io_err(
+                output_safetensors_path,
+                format!("writing safetensors header length: {e}"),
+            )
+        })?;
+    writer.write_all(&header_buf).map_err(|e| {
+        skel_io_err(
+            output_safetensors_path,
+            format!("writing safetensors JSON header: {e}"),
+        )
+    })?;
+    drop(header_buf);
+
+    // Pass 2: Stream each tensor slice in 256 KiB chunks (`< 4 MiB` peak RSS), sync_all(), and persist.
+    let mut chunk_buf = vec![0u8; SKELETON_STREAM_CHUNK_BYTES];
+    let mut cached_shard: Option<(PathBuf, File)> = None;
+
+    for &(name, tensor) in &ordered {
+        match &tensor.source {
+            PlannedSkeletonTensorSource::InMemory(bytes) => {
+                writer.write_all(bytes).map_err(|e| {
+                    skel_io_err(
+                        output_safetensors_path,
+                        format!("streaming derived tensor {name}: {e}"),
+                    )
+                })?;
+            }
+            PlannedSkeletonTensorSource::ShardSlice {
+                shard_path,
+                byte_offset,
+                byte_len,
+            } => {
+                let reuse_open = cached_shard
+                    .as_ref()
+                    .is_some_and(|(open_p, _)| open_p == shard_path);
+                if !reuse_open {
+                    let f = File::open(shard_path).map_err(|e| {
+                        skel_io_err(shard_path, format!("opening shard for {name}: {e}"))
+                    })?;
+                    cached_shard = Some((shard_path.clone(), f));
+                }
+                let (_, shard_file) = cached_shard.as_mut().expect("cached shard open");
+                shard_file
+                    .seek(SeekFrom::Start(*byte_offset))
+                    .map_err(|e| {
+                        skel_io_err(
+                            shard_path,
+                            format!("seeking to {byte_offset} for {name}: {e}"),
+                        )
+                    })?;
+                let mut remaining = *byte_len;
+                while remaining > 0 {
+                    let n = remaining.min(SKELETON_STREAM_CHUNK_BYTES);
+                    shard_file.read_exact(&mut chunk_buf[..n]).map_err(|e| {
+                        skel_io_err(
+                            shard_path,
+                            format!("reading {n} bytes for {name} at offset {byte_offset}: {e}"),
+                        )
+                    })?;
+                    writer.write_all(&chunk_buf[..n]).map_err(|e| {
+                        skel_io_err(
+                            output_safetensors_path,
+                            format!("writing {n} bytes for {name}: {e}"),
+                        )
+                    })?;
+                    remaining -= n;
+                }
+            }
+        }
+    }
+
+    let inner_file = writer.into_inner().map_err(|e| {
+        skel_io_err(
+            output_safetensors_path,
+            format!("flushing skeleton BufWriter: {}", e.error()),
+        )
+    })?;
+    tmp.persist(inner_file, output_safetensors_path)
+}
+
+/// Extract a compact `~60 MB` `inkling_skeleton.safetensors` shard from `checkpoint_dir`
+/// via a `< 4 MiB` 2-pass header-first streaming writer (`256 KiB` chunks + atomic `fsync` & rename),
 /// streaming only router, `RMSNorm`, `ShortConv`, `BlockAttnRes`/`MessageAttnRes`/`final_input`
 /// query & norm tensors (+ `lm_head`/`embed_tokens` metadata) and skipping all `25 GB` MoE `experts` shards.
 pub fn extract_inkling_skeleton(
@@ -827,17 +1126,25 @@ pub fn extract_inkling_skeleton(
         }
     }
 
-    let mut extracted: BTreeMap<String, (Dtype, Vec<usize>, Vec<u8>)> = BTreeMap::new();
+    let mut planned: BTreeMap<String, PlannedSkeletonTensor> = BTreeMap::new();
     for (sname, entries) in &by_shard {
         let spath = checkpoint_dir.join(sname);
         let data_start = headers_by_shard[sname].data_start;
         for (_, canon_k, info) in entries {
-            if extracted.contains_key(canon_k) {
+            if planned.contains_key(canon_k) {
                 continue;
+            }
+            if info.data_offsets.1 < info.data_offsets.0 {
+                return Err(skel_io_err(
+                    &spath,
+                    format!(
+                        "invalid data_offsets {:?} on {canon_k}",
+                        info.data_offsets
+                    ),
+                ));
             }
             let byte_len = info.data_offsets.1 - info.data_offsets.0;
             let abs_off = data_start + (info.data_offsets.0 as u64);
-            let raw_bytes = read_exact_span(&spath, abs_off, byte_len)?;
             if canon_k.ends_with(".mlp.gate.weight") && info.shape.len() == 2 {
                 cfg.n_routed_experts = info.shape[0];
                 cfg.hidden_size = info.shape[1];
@@ -847,11 +1154,23 @@ pub fn extract_inkling_skeleton(
             } else {
                 info.shape.clone()
             };
-            extracted.insert(canon_k.clone(), (info.dtype, out_shape, raw_bytes));
+            validate_tensor_byte_len(info.dtype, &out_shape, byte_len, &spath, canon_k)?;
+            planned.insert(
+                canon_k.clone(),
+                PlannedSkeletonTensor {
+                    dtype: info.dtype,
+                    shape: out_shape,
+                    source: PlannedSkeletonTensorSource::ShardSlice {
+                        shard_path: spath.clone(),
+                        byte_offset: abs_off,
+                        byte_len,
+                    },
+                },
+            );
         }
     }
 
-    if !extracted.contains_key("model.message_input.query") {
+    if !planned.contains_key("model.message_input.query") {
         if let (Some((q_s, q_info)), Some((kv_s, kv_info))) = (&cross_q_source, &cross_kv_source) {
             let q_off = headers_by_shard[q_s].data_start + (q_info.data_offsets.0 as u64);
             let q_len = q_info.data_offsets.1 - q_info.data_offsets.0;
@@ -861,9 +1180,16 @@ pub fn extract_inkling_skeleton(
             let kv_len = kv_info.data_offsets.1 - kv_info.data_offsets.0;
             let kv_bytes = read_exact_span(&checkpoint_dir.join(kv_s), kv_off, kv_len)?;
 
-            let merged =
+            let (m_dt, m_shape, m_bytes) =
                 merge_tml_raw_message_queries(q_info, &q_bytes, kv_info, &kv_bytes, checkpoint_dir)?;
-            extracted.insert("model.message_input.query".to_owned(), merged);
+            planned.insert(
+                "model.message_input.query".to_owned(),
+                PlannedSkeletonTensor {
+                    dtype: m_dt,
+                    shape: m_shape,
+                    source: PlannedSkeletonTensorSource::InMemory(m_bytes),
+                },
+            );
         }
     }
 
@@ -903,9 +1229,13 @@ pub fn extract_inkling_skeleton(
                 let ids_bytes: Vec<u8> = (lo..hi)
                     .flat_map(|tid| (tid as i32).to_le_bytes())
                     .collect();
-                extracted.insert(
+                planned.insert(
                     "vocab.special_token_ids".to_owned(),
-                    (Dtype::I32, vec![hi - lo], ids_bytes),
+                    PlannedSkeletonTensor {
+                        dtype: Dtype::I32,
+                        shape: vec![hi - lo],
+                        source: PlannedSkeletonTensorSource::InMemory(ids_bytes),
+                    },
                 );
                 let elem_sz = e_info.dtype.bitsize() / 8;
                 let row_bytes = d * elem_sz;
@@ -942,120 +1272,144 @@ pub fn extract_inkling_skeleton(
                     &checkpoint_dir.join(e_shard),
                     &embed_key,
                 )?;
-                extracted.insert(
+                planned.insert(
                     "vocab.special_embed_rows".to_owned(),
-                    (Dtype::BF16, vec![hi - lo, d], e_bf16),
+                    PlannedSkeletonTensor {
+                        dtype: Dtype::BF16,
+                        shape: vec![hi - lo, d],
+                        source: PlannedSkeletonTensorSource::InMemory(e_bf16),
+                    },
                 );
 
-                    if let Some((u_shard, u_info)) = owner_by_key.get(&lm_head_key) {
-                        if u_info.shape.len() == 2 && u_info.shape[0] >= hi && u_info.shape[1] == d {
-                            let u_elem_sz = u_info.dtype.bitsize() / 8;
-                            let u_row_bytes = d * u_elem_sz;
-                            let u_start = headers_by_shard[u_shard].data_start
-                                + (u_info.data_offsets.0 as u64)
-                                + ((lo * u_row_bytes) as u64);
-                            let u_raw = read_exact_span(
-                                &checkpoint_dir.join(u_shard),
-                                u_start,
-                                (hi - lo) * u_row_bytes,
-                            )?;
-                            let u_scale_raw = if u_info.dtype == Dtype::F8_E4M3 && d.is_multiple_of(32) {
-                                let usc_key = format!("{lm_head_key}_scale");
-                                if let Some((usc_s, usc_i)) = owner_by_key.get(&usc_key) {
-                                    let sc_row_bytes = d / 32;
-                                    let sc_off = headers_by_shard[usc_s].data_start
-                                        + (usc_i.data_offsets.0 as u64)
-                                        + ((lo * sc_row_bytes) as u64);
-                                    Some(read_exact_span(
-                                        &checkpoint_dir.join(usc_s),
-                                        sc_off,
-                                        (hi - lo) * sc_row_bytes,
-                                    )?)
-                                } else {
-                                    None
-                                }
+                if let Some((u_shard, u_info)) = owner_by_key.get(&lm_head_key) {
+                    if u_info.shape.len() == 2 && u_info.shape[0] >= hi && u_info.shape[1] == d {
+                        let u_elem_sz = u_info.dtype.bitsize() / 8;
+                        let u_row_bytes = d * u_elem_sz;
+                        let u_start = headers_by_shard[u_shard].data_start
+                            + (u_info.data_offsets.0 as u64)
+                            + ((lo * u_row_bytes) as u64);
+                        let u_raw = read_exact_span(
+                            &checkpoint_dir.join(u_shard),
+                            u_start,
+                            (hi - lo) * u_row_bytes,
+                        )?;
+                        let u_scale_raw = if u_info.dtype == Dtype::F8_E4M3 && d.is_multiple_of(32) {
+                            let usc_key = format!("{lm_head_key}_scale");
+                            if let Some((usc_s, usc_i)) = owner_by_key.get(&usc_key) {
+                                let sc_row_bytes = d / 32;
+                                let sc_off = headers_by_shard[usc_s].data_start
+                                    + (usc_i.data_offsets.0 as u64)
+                                    + ((lo * sc_row_bytes) as u64);
+                                Some(read_exact_span(
+                                    &checkpoint_dir.join(usc_s),
+                                    sc_off,
+                                    (hi - lo) * sc_row_bytes,
+                                )?)
                             } else {
                                 None
-                            };
-                            let u_bf16 = convert_dense_rows_to_bf16_bytes(
-                                &u_raw,
-                                u_info.dtype,
-                                u_scale_raw.as_deref(),
-                                &checkpoint_dir.join(u_shard),
-                                &lm_head_key,
-                            )?;
-                            extracted.insert(
-                                "vocab.special_lm_head_rows".to_owned(),
-                                (Dtype::BF16, vec![hi - lo, d], u_bf16),
-                            );
-                        }
+                            }
+                        } else {
+                            None
+                        };
+                        let u_bf16 = convert_dense_rows_to_bf16_bytes(
+                            &u_raw,
+                            u_info.dtype,
+                            u_scale_raw.as_deref(),
+                            &checkpoint_dir.join(u_shard),
+                            &lm_head_key,
+                        )?;
+                        planned.insert(
+                            "vocab.special_lm_head_rows".to_owned(),
+                            PlannedSkeletonTensor {
+                                dtype: Dtype::BF16,
+                                shape: vec![hi - lo, d],
+                                source: PlannedSkeletonTensorSource::InMemory(u_bf16),
+                            },
+                        );
                     }
                 }
+            }
 
-                // Extract canonical `< 128` lexical tint/starter slice (`vocab.lexical_*`):
-                let lex_ids = select_canonical_lexical_token_ids(checkpoint_dir, v_rows, lo);
-                if !lex_ids.is_empty() {
-                    let lex_ids_bytes: Vec<u8> = lex_ids
-                        .iter()
-                        .flat_map(|&tid| (tid as i32).to_le_bytes())
-                        .collect();
-                    extracted.insert(
-                        "vocab.lexical_token_ids".to_owned(),
-                        (Dtype::I32, vec![lex_ids.len()], lex_ids_bytes),
-                    );
-                    let lex_e_bf16 = read_sparse_rows_as_bf16_bytes(
-                        checkpoint_dir,
-                        &headers_by_shard,
-                        &owner_by_key,
-                        &embed_key,
-                        e_shard,
-                        e_info,
-                        d,
-                        &lex_ids,
-                    )?;
-                    extracted.insert(
-                        "vocab.lexical_embed_rows".to_owned(),
-                        (Dtype::BF16, vec![lex_ids.len(), d], lex_e_bf16),
-                    );
-                    if let Some((u_shard, u_info)) = owner_by_key.get(&lm_head_key) {
-                        let max_lex = lex_ids.iter().copied().max().unwrap_or(0) as usize;
-                        if u_info.shape.len() == 2
-                            && u_info.shape[0] > max_lex
-                            && u_info.shape[1] == d
-                        {
-                            let lex_u_bf16 = read_sparse_rows_as_bf16_bytes(
-                                checkpoint_dir,
-                                &headers_by_shard,
-                                &owner_by_key,
-                                &lm_head_key,
-                                u_shard,
-                                u_info,
-                                d,
-                                &lex_ids,
-                            )?;
-                            extracted.insert(
-                                "vocab.lexical_lm_head_rows".to_owned(),
-                                (Dtype::BF16, vec![lex_ids.len(), d], lex_u_bf16),
-                            );
-                        }
+            // Extract canonical `< 128` lexical tint/starter slice (`vocab.lexical_*`):
+            let lex_ids = select_canonical_lexical_token_ids(checkpoint_dir, v_rows, lo);
+            if !lex_ids.is_empty() {
+                let lex_ids_bytes: Vec<u8> = lex_ids
+                    .iter()
+                    .flat_map(|&tid| (tid as i32).to_le_bytes())
+                    .collect();
+                planned.insert(
+                    "vocab.lexical_token_ids".to_owned(),
+                    PlannedSkeletonTensor {
+                        dtype: Dtype::I32,
+                        shape: vec![lex_ids.len()],
+                        source: PlannedSkeletonTensorSource::InMemory(lex_ids_bytes),
+                    },
+                );
+                let lex_e_bf16 = read_sparse_rows_as_bf16_bytes(
+                    checkpoint_dir,
+                    &headers_by_shard,
+                    &owner_by_key,
+                    &embed_key,
+                    e_shard,
+                    e_info,
+                    d,
+                    &lex_ids,
+                )?;
+                planned.insert(
+                    "vocab.lexical_embed_rows".to_owned(),
+                    PlannedSkeletonTensor {
+                        dtype: Dtype::BF16,
+                        shape: vec![lex_ids.len(), d],
+                        source: PlannedSkeletonTensorSource::InMemory(lex_e_bf16),
+                    },
+                );
+                if let Some((u_shard, u_info)) = owner_by_key.get(&lm_head_key) {
+                    let max_lex = lex_ids.iter().copied().max().unwrap_or(0) as usize;
+                    if u_info.shape.len() == 2
+                        && u_info.shape[0] > max_lex
+                        && u_info.shape[1] == d
+                    {
+                        let lex_u_bf16 = read_sparse_rows_as_bf16_bytes(
+                            checkpoint_dir,
+                            &headers_by_shard,
+                            &owner_by_key,
+                            &lm_head_key,
+                            u_shard,
+                            u_info,
+                            d,
+                            &lex_ids,
+                        )?;
+                        planned.insert(
+                            "vocab.lexical_lm_head_rows".to_owned(),
+                            PlannedSkeletonTensor {
+                                dtype: Dtype::BF16,
+                                shape: vec![lex_ids.len(), d],
+                                source: PlannedSkeletonTensorSource::InMemory(lex_u_bf16),
+                            },
+                        );
                     }
                 }
             }
         }
+    }
 
-    if extracted.is_empty() {
+    if planned.is_empty() {
         return Err(skel_io_err(
             checkpoint_dir,
             "zero Inkling2Loop skeleton tensors discovered in checkpoint",
         ));
     }
-    if !extracted.contains_key("model.embed_tokens.embed_norm.weight") && cfg.hidden_size > 0 {
+    if !planned.contains_key("model.embed_tokens.embed_norm.weight") && cfg.hidden_size > 0 {
         let unit_bf16: Vec<u8> = std::iter::repeat_n(bf16::ONE.to_le_bytes(), cfg.hidden_size)
             .flatten()
             .collect();
-        extracted.insert(
+        planned.insert(
             "model.embed_tokens.embed_norm.weight".to_owned(),
-            (Dtype::BF16, vec![cfg.hidden_size], unit_bf16),
+            PlannedSkeletonTensor {
+                dtype: Dtype::BF16,
+                shape: vec![cfg.hidden_size],
+                source: PlannedSkeletonTensorSource::InMemory(unit_bf16),
+            },
         );
     }
 
@@ -1079,7 +1433,7 @@ pub fn extract_inkling_skeleton(
         )
     })?;
 
-    let mut meta_map = HashMap::new();
+    let mut meta_map = BTreeMap::new();
     meta_map.insert(
         "schema_version".to_owned(),
         PORTIA_INKLING_SKELETON_SCHEMA_V1.to_owned(),
@@ -1087,42 +1441,16 @@ pub fn extract_inkling_skeleton(
     meta_map.insert("config_json".to_owned(), cfg_json);
     meta_map.insert("vocab_metadata_json".to_owned(), vocab_json);
 
-    if let Some(parent) = output_safetensors_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-    {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| skel_io_err(parent, format!("creating parent dir: {e}")))?;
-    }
-
-    let views: Vec<(&str, TensorView<'_>)> = extracted
-        .iter()
-        .map(|(name, (dt, shape, bytes))| {
-            let tv = TensorView::new(*dt, shape.clone(), bytes).map_err(|e| {
-                skel_io_err(
-                    output_safetensors_path,
-                    format!("building TensorView for {name}: {e}"),
-                )
-            })?;
-            Ok((name.as_str(), tv))
-        })
-        .collect::<Result<Vec<_>, InklingCompilerError>>()?;
-
-    serialize_to_file(views, Some(meta_map), output_safetensors_path).map_err(|e| {
-        skel_io_err(
-            output_safetensors_path,
-            format!("writing skeleton safetensors: {e}"),
-        )
-    })?;
+    stream_planned_skeleton_safetensors(&planned, &meta_map, output_safetensors_path)?;
 
     let skeleton_bytes = std::fs::metadata(output_safetensors_path)
         .map_err(|e| skel_io_err(output_safetensors_path, format!("stat output: {e}")))?
         .len();
-    let num_router_layers = extracted
+    let num_router_layers = planned
         .keys()
         .filter(|k| k.ends_with(".mlp.gate.weight"))
         .count();
-    let num_shortconv_kernels = extracted
+    let num_shortconv_kernels = planned
         .keys()
         .filter(|k| {
             k.ends_with(".post_attention_convolution.conv1d.weight")
@@ -1132,7 +1460,7 @@ pub fn extract_inkling_skeleton(
 
     Ok(SkeletonExtractionReceipt {
         output_path: output_safetensors_path.to_path_buf(),
-        tensors_extracted: extracted.len(),
+        tensors_extracted: planned.len(),
         tensors_skipped: skipped_cnt,
         expert_tensors_skipped: expert_skipped_cnt,
         skeleton_bytes,
@@ -2504,5 +2832,191 @@ impl HydratedLabStatesBundle {
         }
         let base = (anchor_id * self.n_sites + site_slot) * self.hidden_size;
         Ok(&self.resid_post_flat[base..base + self.hidden_size])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use safetensors::tensor::serialize;
+    use std::collections::HashMap;
+
+    #[test]
+    fn streaming_skeleton_extractor_matches_in_memory_safetensors_byte_for_byte_across_256kib_chunks() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ckpt_dir = tmp.path().join("ckpt");
+        std::fs::create_dir_all(&ckpt_dir).expect("mkdir");
+
+        // Choose dimensions so router gate weight (`128 * 1536 * 2 = 393,216 B > 256 KiB`) spans multiple chunks!
+        let d = 1536usize;
+        let n_exp = 128usize;
+        let vocab_sz = 128usize;
+
+        std::fs::write(
+            ckpt_dir.join("config.json"),
+            serde_json::json!({
+                "model_type": "inkling2_loop",
+                "hidden_size": d,
+                "num_hidden_layers": 2,
+                "n_routed_experts": n_exp,
+                "moe_intermediate_size": 768,
+                "vocab_size": vocab_sz,
+                "unpadded_vocab_size": vocab_sz
+            })
+            .to_string(),
+        )
+        .expect("write config");
+
+        let mk_bf16 = |len: usize, seed: u64| -> Vec<u8> {
+            let mut out = Vec::with_capacity(len * 2);
+            for i in 0..len {
+                let v = (((i as u64).wrapping_mul(6364136223846793005).wrapping_add(seed) >> 40)
+                    as f32)
+                    * 1e-8
+                    - 0.05;
+                out.extend_from_slice(&bf16::from_f32(v).to_le_bytes());
+            }
+            out
+        };
+        let mk_f32 = |len: usize, seed: u64| -> Vec<u8> {
+            let mut out = Vec::with_capacity(len * 4);
+            for i in 0..len {
+                let v = (((i as u64).wrapping_mul(2862933555777941757).wrapping_add(seed) >> 40)
+                    as f32)
+                    * 1e-8
+                    - 0.02;
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            out
+        };
+
+        let mut raw_tensors: BTreeMap<String, (Dtype, Vec<usize>, Vec<u8>)> = BTreeMap::new();
+        raw_tensors.insert(
+            "model.embed_tokens.weight".to_owned(),
+            (Dtype::BF16, vec![vocab_sz, d], mk_bf16(vocab_sz * d, 1)),
+        );
+        raw_tensors.insert(
+            "lm_head.weight".to_owned(),
+            (Dtype::BF16, vec![vocab_sz, d], mk_bf16(vocab_sz * d, 2)),
+        );
+        raw_tensors.insert(
+            "model.norm.weight".to_owned(),
+            (Dtype::BF16, vec![d], mk_bf16(d, 3)),
+        );
+        raw_tensors.insert(
+            "model.final_input.query".to_owned(),
+            (Dtype::F32, vec![d], mk_f32(d, 4)),
+        );
+        raw_tensors.insert(
+            "model.middle_cycle_cross_pass_queries".to_owned(),
+            (Dtype::F32, vec![4, d], mk_f32(4 * d, 5)),
+        );
+        raw_tensors.insert(
+            "model.middle_cycle_cross_pass_kv_queries".to_owned(),
+            (Dtype::F32, vec![4, d], mk_f32(4 * d, 6)),
+        );
+        for l in 0..2 {
+            raw_tensors.insert(
+                format!("model.layers.{l}.mlp.gate.weight"),
+                (Dtype::BF16, vec![n_exp, d], mk_bf16(n_exp * d, 10 + l as u64)),
+            );
+            raw_tensors.insert(
+                format!("model.layers.{l}.mlp.gate.e_score_correction_bias"),
+                (Dtype::F32, vec![n_exp], mk_f32(n_exp, 20 + l as u64)),
+            );
+            raw_tensors.insert(
+                format!("model.layers.{l}.post_attention_convolution.weight"),
+                (Dtype::BF16, vec![d, 4], mk_bf16(d * 4, 30 + l as u64)),
+            );
+            raw_tensors.insert(
+                format!("model.layers.{l}.post_mlp_convolution.weight"),
+                (Dtype::BF16, vec![d, 4], mk_bf16(d * 4, 40 + l as u64)),
+            );
+            raw_tensors.insert(
+                format!("model.layers.{l}.mlp_input.query"),
+                (Dtype::F32, vec![d], mk_f32(d, 50 + l as u64)),
+            );
+            raw_tensors.insert(
+                format!("model.layers.{l}.post_attention_layernorm.weight"),
+                (Dtype::BF16, vec![d], mk_bf16(d, 60 + l as u64)),
+            );
+            if l > 0 {
+                raw_tensors.insert(
+                    format!("model.layers.{l}.attention_input.query"),
+                    (Dtype::F32, vec![d], mk_f32(d, 70 + l as u64)),
+                );
+            }
+            // Skipped 3D MoE experts tensor:
+            raw_tensors.insert(
+                format!("model.layers.{l}.mlp.experts.gate_up_proj"),
+                (Dtype::BF16, vec![4, 16, d], mk_bf16(4 * 16 * d, 80 + l as u64)),
+            );
+        }
+
+        let shard_views: Vec<(&str, TensorView<'_>)> = raw_tensors
+            .iter()
+            .map(|(k, (dt, shp, b))| (k.as_str(), TensorView::new(*dt, shp.clone(), b).unwrap()))
+            .collect();
+        let shard_bytes = serialize(shard_views, None).expect("serialize shard");
+        std::fs::write(ckpt_dir.join("model.safetensors"), &shard_bytes).expect("write shard");
+
+        let out_dir = tmp.path().join("out");
+        let skel_path = out_dir.join("inkling_skeleton.safetensors");
+        let receipt = extract_inkling_skeleton(&ckpt_dir, &skel_path).expect("extract skeleton");
+        assert!(receipt.skeleton_bytes > (SKELETON_STREAM_CHUNK_BYTES as u64) * 2);
+        assert_eq!(receipt.expert_tensors_skipped, 2);
+
+        // Ensure zero residual `.tmp` files remain in `out_dir`:
+        let entries: Vec<_> = std::fs::read_dir(&out_dir)
+            .expect("read out_dir")
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["inkling_skeleton.safetensors".to_string()]);
+
+        // Re-serialize decoded tensors via stock `safetensors::serialize` and assert exact byte-for-byte payload & offset parity:
+        let streamed_bytes = std::fs::read(&skel_path).expect("read streamed skeleton");
+        let (_, streamed_hdr) = SafeTensors::read_metadata(&streamed_bytes).expect("read metadata");
+        let streamed_st = SafeTensors::deserialize(&streamed_bytes).expect("deserialize streamed");
+
+        let mut ref_meta = HashMap::new();
+        for (k, v) in streamed_hdr.metadata().as_ref().expect("metadata present") {
+            ref_meta.insert(k.clone(), v.clone());
+        }
+        let streamed_tensors = streamed_st.tensors();
+        let ref_views: Vec<(&str, TensorView<'_>)> = streamed_tensors
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.clone()))
+            .collect();
+        let ref_bytes = serialize(ref_views, Some(ref_meta)).expect("reference serialize");
+        let (_, ref_hdr) = SafeTensors::read_metadata(&ref_bytes).expect("read ref metadata");
+        let ref_st = SafeTensors::deserialize(&ref_bytes).expect("deserialize ref");
+
+        // Header byte length, 8-byte alignment, data payload section, and every tensor's data_offsets & bytes match 100%:
+        let streamed_hlen = u64::from_le_bytes(streamed_bytes[..8].try_into().unwrap()) as usize;
+        let ref_hlen = u64::from_le_bytes(ref_bytes[..8].try_into().unwrap()) as usize;
+        assert!(streamed_hlen.is_multiple_of(8));
+        assert_eq!(streamed_hlen, ref_hlen);
+        assert_eq!(
+            &streamed_bytes[8 + streamed_hlen..],
+            &ref_bytes[8 + ref_hlen..],
+            "2-pass streamed binary tensor payload must match safetensors::serialize byte-for-byte"
+        );
+        let s_meta_map: BTreeMap<_, _> = streamed_hdr
+            .tensors()
+            .into_iter()
+            .map(|(k, v)| (k, (v.dtype, v.shape.clone(), v.data_offsets)))
+            .collect();
+        let r_meta_map: BTreeMap<_, _> = ref_hdr
+            .tensors()
+            .into_iter()
+            .map(|(k, v)| (k, (v.dtype, v.shape.clone(), v.data_offsets)))
+            .collect();
+        assert_eq!(s_meta_map, r_meta_map);
+        for (name, s_view) in streamed_st.tensors() {
+            let r_view = ref_st.tensor(&name).expect("ref tensor");
+            assert_eq!(s_view.dtype(), r_view.dtype());
+            assert_eq!(s_view.shape(), r_view.shape());
+            assert_eq!(s_view.data(), r_view.data());
+        }
     }
 }
