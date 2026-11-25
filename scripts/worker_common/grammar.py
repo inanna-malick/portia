@@ -1,4 +1,5 @@
-"""LRU `llguidance` `LLMatcher.deep_copy` cache, `PlainVocabCodec` (`< 199_998`), and pinned H2D logit bitmask buffer (`ADR-06`, `ADR-12`)."""
+"""Thread-safe LRU `llguidance` `LLMatcher.deep_copy` cache, NUL-guarded synthetic EOS + hole-free `LLTokenizer`,
+`PlainVocabCodec` (`< 199_998`), and batch-indexed `[B_max, ceil(V/32)]` pinned PCIe H2D bitmask ring (`ADR-06`, `ADR-12`, `S2-2B`, `D-10`, `A2 P1-6`)."""
 from __future__ import annotations
 
 from collections import OrderedDict
@@ -6,13 +7,248 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 import json
 from pathlib import Path
+import threading
 from typing import Any
 
-from qwen_worker.grammar import _grammar_to_lark, _is_unconstrained_grammar_spec, llguidance
+try:
+    import llguidance
+    import llguidance.hf
+    import llguidance.torch
+
+    if hasattr(llguidance.torch.apply_token_bitmask_inplace_kernel, "_torchdynamo_orig_callable"):
+        llguidance.torch.apply_token_bitmask_inplace_kernel = (
+            llguidance.torch.apply_token_bitmask_inplace_kernel._torchdynamo_orig_callable
+        )
+except ImportError:
+    llguidance = None  # type: ignore[assignment]
 
 INKLING_NATURAL_VOCAB_LIMIT: int = 199_998
 TOK_ENDOFTEXT_DEFAULT: int = 199_999
 TOK_END_MESSAGE_DEFAULT: int = 200_010
+SYNTHETIC_LLG_EOS_TOKEN: str = "\x00__llg_eos__\x00"
+DEFAULT_PINNED_BITMASK_RING_SLOTS: int = 32
+
+
+def _is_unconstrained_grammar_spec(gspec: Any) -> bool:
+    if gspec is None or (isinstance(gspec, str) and gspec.strip().lower() in ("", "unconstrained", "none")):
+        return True
+    return isinstance(gspec, dict) and (
+        ("Unconstrained" in gspec and len(gspec) == 1)
+        or ("kind" in gspec and str(gspec.get("kind", "")).strip().lower() in ("", "unconstrained", "none"))
+    )
+
+
+def _grammar_to_lark(grammar_spec: Any, tok_obj: Any) -> str | None:
+    if _is_unconstrained_grammar_spec(grammar_spec):
+        return None
+    if isinstance(grammar_spec, str):
+        return grammar_spec
+    if not isinstance(grammar_spec, dict):
+        raise TypeError(f"Invalid grammar_spec type: {type(grammar_spec)!r}")
+    for tag, mapped in (("LarkGrammar", "lark_grammar"), ("JsonSchema", "json_schema"), ("LiteralSet", "literal_set")):
+        if tag in grammar_spec:
+            kind, spec = mapped, grammar_spec[tag]
+            break
+    else:
+        kind, spec = str(grammar_spec.get("kind", "")).strip().lower(), grammar_spec.get("spec")
+    if kind == "lark_grammar":
+        return str(spec)
+    if kind == "json_schema":
+        if llguidance is None:
+            raise RuntimeError("llguidance is required to mount json_schema")
+        return str(llguidance.LLMatcher.grammar_from_json_schema(spec if isinstance(spec, str) else json.dumps(spec)))
+    if kind == "literal_set":
+        literals = [str(s) for s in (spec or []) if str(s)]
+        if not literals:
+            return None
+        branches = []
+        for lit in literals:
+            tids: list[int] = []
+            if hasattr(tok_obj, "encode"):
+                try:
+                    raw_ids = tok_obj.encode(lit, add_special_tokens=False, split_special_tokens=True)
+                except TypeError:
+                    raw_ids = tok_obj.encode(lit, add_special_tokens=False)
+                if hasattr(raw_ids, "ids"):
+                    raw_ids = raw_ids.ids
+                tids = [int(t) for t in raw_ids]
+            esc = lit.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\r", "\\r")
+            branches.append(" ".join(f"<[{t}]>" for t in tids) if tids else f'"{esc}"')
+        return "start: " + " | ".join(branches)
+    raise ValueError(f"Unsupported grammar_spec kind: {kind!r}")
+
+
+def _make_special_added_token_entry(tid: int, content: str) -> dict[str, Any]:
+    return {
+        "id": int(tid),
+        "content": content,
+        "single_word": False,
+        "lstrip": False,
+        "rstrip": False,
+        "normalized": False,
+        "special": True,
+    }
+
+
+def _sanitize_tokenizer_json_with_eos(
+    raw_json_str: str,
+    *,
+    natural_vocab_limit: int = INKLING_NATURAL_VOCAB_LIMIT,
+    keep_eos_token_id: int = TOK_ENDOFTEXT_DEFAULT,
+    synthetic_eos_token: str = SYNTHETIC_LLG_EOS_TOKEN,
+) -> tuple[str, int | None]:
+    """Strip reserved tokens `>= natural_vocab_limit`, replace `<|endoftext|>` (`199_999`) with NUL-guarded
+    `"\x00__llg_eos__\x00"`, fill `< natural_vocab_limit` vocab holes, and prune dangling BPE merges (`D-10`, `A2 P1-6`)."""
+    if not isinstance(raw_json_str, str) or not raw_json_str.lstrip().startswith("{"):
+        return raw_json_str, None
+    try:
+        payload = json.loads(raw_json_str)
+    except Exception:
+        return raw_json_str, None
+    if not isinstance(payload, dict):
+        return raw_json_str, None
+
+    limit = int(natural_vocab_limit)
+    keep_eos = int(keep_eos_token_id)
+    changed = False
+    resolved_eos_id: int | None = None
+
+    model_obj = payload.get("model")
+    model_vocab: dict[str, int] | None = (
+        model_obj.get("vocab") if isinstance(model_obj, dict) and isinstance(model_obj.get("vocab"), dict) else None
+    )
+    added_raw = payload.get("added_tokens")
+    added_list: list[dict[str, Any]] = (
+        [dict(e) for e in added_raw if isinstance(e, dict)] if isinstance(added_raw, list) else []
+    )
+
+    raw_ids_present: set[int] = set()
+    if model_vocab is not None:
+        for tid in model_vocab.values():
+            if isinstance(tid, int) and not isinstance(tid, bool) and tid >= 0:
+                raw_ids_present.add(int(tid))
+    for entry in added_list:
+        tid = entry.get("id")
+        if isinstance(tid, int) and not isinstance(tid, bool) and tid >= 0:
+            raw_ids_present.add(int(tid))
+
+    has_keep_eos = keep_eos in raw_ids_present or any(
+        entry.get("content") == "<|endoftext|>" and int(entry.get("id", -1)) == keep_eos for entry in added_list
+    )
+
+    # Filter `added_tokens` to `< limit` (plus synthetic NUL EOS at `keep_eos` when present):
+    filtered_added: list[dict[str, Any]] = []
+    added_by_id: dict[int, dict[str, Any]] = {}
+    for entry in added_list:
+        tid_raw = entry.get("id", -1)
+        if isinstance(tid_raw, bool) or not isinstance(tid_raw, int) or tid_raw < 0:
+            continue
+        tid = int(tid_raw)
+        content = str(entry.get("content", ""))
+        if tid == keep_eos or (content == "<|endoftext|>" and tid >= limit):
+            target_eos_id = keep_eos if has_keep_eos else tid
+            eos_entry = _make_special_added_token_entry(target_eos_id, synthetic_eos_token)
+            added_by_id[target_eos_id] = eos_entry
+            resolved_eos_id = target_eos_id
+            changed = True
+            continue
+        if tid >= limit:
+            changed = True
+            continue
+        if content == "<|endoftext|>":
+            eos_entry = _make_special_added_token_entry(tid, synthetic_eos_token)
+            added_by_id[tid] = eos_entry
+            resolved_eos_id = tid
+            changed = True
+            continue
+        added_by_id[tid] = entry
+
+    if model_vocab is not None:
+        new_vocab: dict[str, int] = {}
+        occupied_ids: set[int] = set()
+        for tok_str, tid_raw in model_vocab.items():
+            if isinstance(tid_raw, bool) or not isinstance(tid_raw, int) or tid_raw < 0:
+                continue
+            tid = int(tid_raw)
+            if tid == keep_eos or (tok_str == "<|endoftext|>" and tid >= limit):
+                target_eos_id = keep_eos if has_keep_eos else tid
+                new_vocab[synthetic_eos_token] = target_eos_id
+                occupied_ids.add(target_eos_id)
+                added_by_id.setdefault(
+                    target_eos_id, _make_special_added_token_entry(target_eos_id, synthetic_eos_token)
+                )
+                resolved_eos_id = target_eos_id
+                if tok_str != synthetic_eos_token:
+                    changed = True
+                continue
+            if tid >= limit:
+                changed = True
+                continue
+            if tok_str == "<|endoftext|>":
+                new_vocab[synthetic_eos_token] = tid
+                occupied_ids.add(tid)
+                added_by_id[tid] = _make_special_added_token_entry(tid, synthetic_eos_token)
+                resolved_eos_id = tid
+                changed = True
+                continue
+            new_vocab[tok_str] = tid
+            occupied_ids.add(tid)
+
+        for tid, a_entry in list(added_by_id.items()):
+            occupied_ids.add(tid)
+            c_str = str(a_entry.get("content", ""))
+            if c_str and c_str not in new_vocab:
+                new_vocab[c_str] = tid
+                changed = True
+
+        if occupied_ids:
+            natural_cap = min(limit, max(occupied_ids) + 1)
+            upper_bound = (resolved_eos_id + 1) if (resolved_eos_id is not None and resolved_eos_id >= natural_cap) else natural_cap
+            for hole_tid in range(upper_bound):
+                if hole_tid in occupied_ids:
+                    continue
+                hole_tok = f"\x00__llg_hole_{hole_tid}__\x00"
+                new_vocab[hole_tok] = hole_tid
+                occupied_ids.add(hole_tid)
+                changed = True
+
+        if new_vocab != model_vocab:
+            model_obj["vocab"] = new_vocab  # type: ignore[index]
+            changed = True
+
+        # Prune dangling BPE merges referencing stripped/renamed tokens:
+        merges = model_obj.get("merges") if isinstance(model_obj, dict) else None
+        if isinstance(merges, list) and merges:
+            pruned_merges: list[Any] = []
+            for m_entry in merges:
+                parts: list[str] | None = None
+                if isinstance(m_entry, str):
+                    sp = m_entry.split(" ", 1)
+                    if len(sp) == 2:
+                        parts = sp
+                elif isinstance(m_entry, (list, tuple)) and len(m_entry) == 2:
+                    parts = [str(m_entry[0]), str(m_entry[1])]
+                if (
+                    parts is not None
+                    and parts[0] in new_vocab
+                    and parts[1] in new_vocab
+                    and (parts[0] + parts[1]) in new_vocab
+                ):
+                    pruned_merges.append(m_entry)
+                else:
+                    changed = True
+            if len(pruned_merges) != len(merges):
+                model_obj["merges"] = pruned_merges  # type: ignore[index]
+                changed = True
+
+    filtered_added = [added_by_id[k] for k in sorted(added_by_id)]
+    if isinstance(added_raw, list) or filtered_added:
+        if filtered_added != added_raw:
+            payload["added_tokens"] = filtered_added
+            changed = True
+
+    out_str = json.dumps(payload) if changed else raw_json_str
+    return out_str, resolved_eos_id
 
 
 def _strip_reserved_special_tokens_json(
@@ -21,57 +257,14 @@ def _strip_reserved_special_tokens_json(
     natural_vocab_limit: int = INKLING_NATURAL_VOCAB_LIMIT,
     keep_eos_token_id: int = TOK_ENDOFTEXT_DEFAULT,
 ) -> str:
-    """Strip reserved tokens with `id >= natural_vocab_limit` (retaining `<|endoftext|>` as EOS)
-    from both `added_tokens` and `model.vocab`."""
-    if not isinstance(raw_json_str, str) or not raw_json_str.lstrip().startswith("{"):
-        return raw_json_str
-    try:
-        payload = json.loads(raw_json_str)
-    except Exception:
-        return raw_json_str
-    if not isinstance(payload, dict):
-        return raw_json_str
-
-    limit = int(natural_vocab_limit)
-    keep_eos = int(keep_eos_token_id)
-    changed = False
-
-    added = payload.get("added_tokens")
-    if isinstance(added, list):
-        filtered_added = [
-            entry
-            for entry in added
-            if not (
-                isinstance(entry, dict)
-                and int(entry.get("id", -1)) >= limit
-                and int(entry.get("id", -1)) != keep_eos
-                and entry.get("content") != "<|endoftext|>"
-            )
-        ]
-        if len(filtered_added) != len(added):
-            payload["added_tokens"] = filtered_added
-            changed = True
-
-    model_obj = payload.get("model")
-    if isinstance(model_obj, dict):
-        model_vocab = model_obj.get("vocab")
-        if isinstance(model_vocab, dict):
-            filtered_vocab = {
-                tok_str: tid
-                for tok_str, tid in model_vocab.items()
-                if not (
-                    isinstance(tid, int)
-                    and not isinstance(tid, bool)
-                    and tid >= limit
-                    and tid != keep_eos
-                    and tok_str != "<|endoftext|>"
-                )
-            }
-            if len(filtered_vocab) != len(model_vocab):
-                model_obj["vocab"] = filtered_vocab
-                changed = True
-
-    return json.dumps(payload) if changed else raw_json_str
+    """Strip reserved tokens `>= natural_vocab_limit`, replace `<|endoftext|>` with NUL-guarded synthetic EOS,
+    fill `< natural_vocab_limit` vocab holes, and prune dangling BPE merges (`D-10`, `A2 P1-6`)."""
+    out_str, _ = _sanitize_tokenizer_json_with_eos(
+        raw_json_str,
+        natural_vocab_limit=natural_vocab_limit,
+        keep_eos_token_id=keep_eos_token_id,
+    )
+    return out_str
 
 
 class _NaturalVocabTokenizerProxy:
@@ -102,8 +295,6 @@ class _NaturalVocabTokenizerProxy:
         if isinstance(raw_eos, int) and 0 <= raw_eos < eff_v:
             self.eos_token_id = int(raw_eos)
         elif raw_v > self._keep_eos:
-            # Retain `<|endoftext|>` as EOS while marking any gap slots `[limit..keep_eos]` special so
-            # natural BPE grammars never match `>= 199_998`.
             eff_v = self._keep_eos + 1
             self.eos_token_id = self._keep_eos
         else:
@@ -121,23 +312,27 @@ class _NaturalVocabTokenizerProxy:
             for s in (getattr(inner, "special_token_ids", None) or getattr(inner, "all_special_ids", None) or ())
             if 0 <= int(s) < eff_v
         }
+        eos_bytes = SYNTHETIC_LLG_EOS_TOKEN.encode("utf-8")
         for tid in range(eff_v):
             if tid >= self._limit:
                 special_ids.add(tid)
                 if tid == self.eos_token_id:
-                    tokens_out.append(b"<|endoftext|>")
+                    tokens_out.append(eos_bytes)
                 else:
-                    tokens_out.append(f"\xff<|reserved_{tid}|>".encode("latin1", errors="ignore"))
+                    tokens_out.append(f"\x00__llg_hole_{tid}__\x00".encode("utf-8"))
                 continue
             if isinstance(raw_tokens, (list, tuple)) and tid < len(raw_tokens):
                 item = raw_tokens[tid]
-                tokens_out.append(item if isinstance(item, bytes) else str(item).encode("utf-8"))
+                b_piece = item if isinstance(item, bytes) else str(item).encode("utf-8")
             else:
                 try:
                     piece = inner.decode([tid], skip_special_tokens=False)
                 except TypeError:
                     piece = inner.decode([tid])
-                tokens_out.append(str(piece).encode("utf-8"))
+                b_piece = str(piece).encode("utf-8")
+            if b_piece == b"<|endoftext|>" and tid == self.eos_token_id:
+                b_piece = eos_bytes
+            tokens_out.append(b_piece)
         special_ids.add(self.eos_token_id)
         self.tokens = tokens_out
         self.special_token_ids = sorted(special_ids)
@@ -146,9 +341,12 @@ class _NaturalVocabTokenizerProxy:
         text = text_or_bytes.decode("utf-8", errors="replace") if isinstance(text_or_bytes, bytes) else str(text_or_bytes)
         if hasattr(self._inner, "encode"):
             try:
-                raw_ids = self._inner.encode(text, add_special_tokens=False)
+                raw_ids = self._inner.encode(text, add_special_tokens=False, split_special_tokens=True)
             except TypeError:
-                raw_ids = self._inner.encode(text)
+                try:
+                    raw_ids = self._inner.encode(text, add_special_tokens=False)
+                except TypeError:
+                    raw_ids = self._inner.encode(text)
             if hasattr(raw_ids, "ids"):
                 raw_ids = raw_ids.ids
             return [int(t) for t in raw_ids if 0 <= int(t) < self._limit]
@@ -164,50 +362,53 @@ def build_ll_tokenizer(
     natural_vocab_limit: int = INKLING_NATURAL_VOCAB_LIMIT,
     keep_eos_token_id: int = TOK_ENDOFTEXT_DEFAULT,
 ) -> Any:
-    """Construct an `llguidance.LLTokenizer` with reserved special tokens `>= 199_998` stripped (`ADR-06`, `ADR-12`)."""
+    """Construct an `llguidance.LLTokenizer` with reserved special tokens `>= 199_998` stripped and NUL-guarded EOS (`ADR-06`, `ADR-12`, `D-10`)."""
     if llguidance is None:
         raise RuntimeError("llguidance is required to build LLTokenizer")
     if isinstance(tokenizer, llguidance.LLTokenizer):
         return tokenizer
 
-    def _strip(raw: str) -> str:
-        return _strip_reserved_special_tokens_json(
+    def _from_json_str(raw: str) -> Any:
+        sanitized, eos_id = _sanitize_tokenizer_json_with_eos(
             raw,
             natural_vocab_limit=natural_vocab_limit,
             keep_eos_token_id=keep_eos_token_id,
         )
+        if eos_id is not None:
+            return llguidance.LLTokenizer(sanitized, eos_token=eos_id)
+        return llguidance.LLTokenizer(sanitized)
 
     if isinstance(tokenizer, Path):
         tok_file = tokenizer / "tokenizer.json" if tokenizer.is_dir() else tokenizer
         if tok_file.is_file():
-            return llguidance.LLTokenizer(_strip(tok_file.read_text(encoding="utf-8")))
+            return _from_json_str(tok_file.read_text(encoding="utf-8"))
         tokenizer = str(tokenizer)
     if isinstance(tokenizer, str):
         if tokenizer.lstrip().startswith("{"):
-            return llguidance.LLTokenizer(_strip(tokenizer))
+            return _from_json_str(tokenizer)
         cand_path = Path(tokenizer)
         cand_file = cand_path / "tokenizer.json" if cand_path.is_dir() else cand_path
         if cand_file.is_file():
-            return llguidance.LLTokenizer(_strip(cand_file.read_text(encoding="utf-8")))
+            return _from_json_str(cand_file.read_text(encoding="utf-8"))
         try:
             from transformers.utils.hub import cached_file
 
             cf = cached_file(tokenizer, "tokenizer.json", local_files_only=True)
             if cf is not None and Path(cf).is_file():
-                return llguidance.LLTokenizer(_strip(Path(cf).read_text(encoding="utf-8")))
+                return _from_json_str(Path(cf).read_text(encoding="utf-8"))
         except Exception:
             pass
-        return llguidance.LLTokenizer(_strip(tokenizer))
+        return _from_json_str(tokenizer)
     backend = getattr(tokenizer, "backend_tokenizer", None)
     if backend is not None and hasattr(backend, "to_str"):
-        return llguidance.LLTokenizer(_strip(backend.to_str()))
+        return _from_json_str(backend.to_str())
     if hasattr(tokenizer, "to_str"):
-        return llguidance.LLTokenizer(_strip(tokenizer.to_str()))
+        return _from_json_str(tokenizer.to_str())
     name_or_path = getattr(tokenizer, "name_or_path", None)
     if isinstance(name_or_path, str) and name_or_path.strip():
         tok_json_path = Path(name_or_path) / "tokenizer.json"
         if tok_json_path.is_file():
-            return llguidance.LLTokenizer(_strip(tok_json_path.read_text(encoding="utf-8")))
+            return _from_json_str(tok_json_path.read_text(encoding="utf-8"))
     if hasattr(tokenizer, "save_pretrained"):
         import tempfile
 
@@ -216,7 +417,7 @@ def build_ll_tokenizer(
                 tokenizer.save_pretrained(tmp_dir)
                 saved_json = Path(tmp_dir) / "tokenizer.json"
                 if saved_json.is_file():
-                    return llguidance.LLTokenizer(_strip(saved_json.read_text(encoding="utf-8")))
+                    return _from_json_str(saved_json.read_text(encoding="utf-8"))
         except Exception:
             pass
     return llguidance.LLTokenizer(
@@ -276,28 +477,44 @@ class PlainVocabCodec:
 
 @dataclass(slots=True)
 class GrammarCache:
-    """Bounded LRU cache of compiled `llguidance` matchers cloned via `deep_copy()`."""
+    """Thread-safe bounded LRU cache of compiled `llguidance` matchers cloned via `deep_copy()`."""
 
     max_entries: int = 64
     ll_tokenizer: Any = None
     tokenizer: Any = None
+    natural_vocab_limit: int = INKLING_NATURAL_VOCAB_LIMIT
     _cache: OrderedDict[str, Any] = field(default_factory=OrderedDict)
+    _lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False, compare=False)
 
-    def bind_tokenizer(self, tokenizer: Any, ll_tokenizer: Any = None) -> None:
-        self.tokenizer = tokenizer
-        self.ll_tokenizer = ll_tokenizer if ll_tokenizer is not None else build_ll_tokenizer(tokenizer)
-        self._cache.clear()
+    def bind_tokenizer(
+        self,
+        tokenizer: Any,
+        ll_tokenizer: Any = None,
+        *,
+        natural_vocab_limit: int | None = None,
+    ) -> None:
+        with self._lock:
+            if natural_vocab_limit is not None:
+                self.natural_vocab_limit = int(natural_vocab_limit)
+            self.tokenizer = tokenizer
+            self.ll_tokenizer = (
+                ll_tokenizer
+                if ll_tokenizer is not None
+                else build_ll_tokenizer(tokenizer, natural_vocab_limit=self.natural_vocab_limit)
+            )
+            self._cache.clear()
 
     def _resolve_ll_tokenizer(self, ll_tokenizer: Any = None, tokenizer: Any = None) -> Any:
-        if ll_tokenizer is not None:
-            return ll_tokenizer
-        if self.ll_tokenizer is not None:
+        with self._lock:
+            if ll_tokenizer is not None:
+                return ll_tokenizer
+            if self.ll_tokenizer is not None:
+                return self.ll_tokenizer
+            tok = tokenizer if tokenizer is not None else self.tokenizer
+            if tok is None:
+                raise RuntimeError("GrammarCache requires an initialized ll_tokenizer or tokenizer")
+            self.ll_tokenizer = build_ll_tokenizer(tok, natural_vocab_limit=self.natural_vocab_limit)
             return self.ll_tokenizer
-        tok = tokenizer if tokenizer is not None else self.tokenizer
-        if tok is None:
-            raise RuntimeError("GrammarCache requires an initialized ll_tokenizer or tokenizer")
-        self.ll_tokenizer = build_ll_tokenizer(tok)
-        return self.ll_tokenizer
 
     def acquire_matcher(
         self,
@@ -314,20 +531,21 @@ class GrammarCache:
         lark = _grammar_to_lark(grammar_spec, tok_obj)
         if lark is None:
             return None
-        ll_tok = self._resolve_ll_tokenizer(ll_tokenizer=ll_tokenizer, tokenizer=tok_obj)
-        cache_key = f"{id(ll_tok)}:{lark}"
-        proto = self._cache.get(cache_key)
-        if proto is not None:
-            self._cache.move_to_end(cache_key)
+        with self._lock:
+            ll_tok = self._resolve_ll_tokenizer(ll_tokenizer=ll_tokenizer, tokenizer=tok_obj)
+            cache_key = f"{id(ll_tok)}:{lark}"
+            proto = self._cache.get(cache_key)
+            if proto is not None:
+                self._cache.move_to_end(cache_key)
+                return proto.deep_copy()
+            proto = llguidance.LLMatcher(ll_tok, lark, log_level=0)
+            if proto.is_error():
+                raise ValueError(f"Invalid llguidance grammar: {proto.get_error()}")
+            if self.max_entries > 0:
+                self._cache[cache_key] = proto
+                while len(self._cache) > self.max_entries:
+                    self._cache.popitem(last=False)
             return proto.deep_copy()
-        proto = llguidance.LLMatcher(ll_tok, lark, log_level=0)
-        if proto.is_error():
-            raise ValueError(f"Invalid llguidance grammar: {proto.get_error()}")
-        if self.max_entries > 0:
-            self._cache[cache_key] = proto
-            while len(self._cache) > self.max_entries:
-                self._cache.popitem(last=False)
-        return proto.deep_copy()
 
     def fast_forward_prefix(
         self,
@@ -352,7 +570,9 @@ class GrammarCache:
         if header_prefix_text:
             if not tids and self.tokenizer is not None:
                 try:
-                    plain_tids = PlainVocabCodec(self.tokenizer).encode_plain(header_prefix_text)
+                    plain_tids = PlainVocabCodec(
+                        self.tokenizer, natural_vocab_limit=self.natural_vocab_limit
+                    ).encode_plain(header_prefix_text)
                 except Exception:
                     plain_tids = []
                 if plain_tids:
@@ -383,7 +603,7 @@ class GrammarCache:
 
 
 class PinnedGpuBitmaskBuffer:
-    """Reusable pinned CPU -> GPU int32 bitmask buffer (`0` `[V]` logits D2H sync)."""
+    """Batch-indexed `[B_max, ceil(V/32)]` pinned CPU -> GPU int32 bitmask ring eliminating async PCIe H2D DMA races (`S2-2B`)."""
 
     def __init__(
         self,
@@ -392,6 +612,7 @@ class PinnedGpuBitmaskBuffer:
         *,
         natural_vocab_limit: int = INKLING_NATURAL_VOCAB_LIMIT,
         ll_tokenizer: Any = None,
+        max_slots: int = DEFAULT_PINNED_BITMASK_RING_SLOTS,
     ) -> None:
         import torch
 
@@ -400,9 +621,12 @@ class PinnedGpuBitmaskBuffer:
         self.vocab_size = resolved_v
         self.device = str(device)
         self.natural_vocab_limit = int(natural_vocab_limit)
+        self.max_slots = max(1, int(max_slots))
         self._cpu_mask: Any = None
         self._gpu_mask: Any = None
         self._gpu_device_str: str | None = None
+        self._cursor: int = 0
+        self._lock = threading.RLock()
 
     def _ensure_buffers(self, target_vocab: int, logits_device: Any) -> tuple[Any, Any | None]:
         if llguidance is None:
@@ -411,8 +635,13 @@ class PinnedGpuBitmaskBuffer:
         use_cuda = dev_type == "cuda" and bool(
             getattr(self._torch, "cuda", None) and self._torch.cuda.is_available()
         )
-        if self._cpu_mask is None or int(self._cpu_mask.shape[-1]) != ((target_vocab + 31) // 32):
-            cpu_mask = llguidance.torch.allocate_token_bitmask(1, target_vocab)
+        words = (int(target_vocab) + 31) // 32
+        if (
+            self._cpu_mask is None
+            or int(self._cpu_mask.shape[0]) != self.max_slots
+            or int(self._cpu_mask.shape[-1]) != words
+        ):
+            cpu_mask = llguidance.torch.allocate_token_bitmask(self.max_slots, int(target_vocab))
             if use_cuda and hasattr(cpu_mask, "is_pinned") and not cpu_mask.is_pinned():
                 try:
                     cpu_mask = cpu_mask.pin_memory()
@@ -421,6 +650,7 @@ class PinnedGpuBitmaskBuffer:
             self._cpu_mask = cpu_mask
             self._gpu_mask = None
             self._gpu_device_str = None
+            self._cursor = 0
         if use_cuda:
             dev_str = str(logits_device)
             if self._gpu_mask is None or self._gpu_device_str != dev_str:
@@ -434,8 +664,10 @@ class PinnedGpuBitmaskBuffer:
         *,
         allow_stop: bool,
         legal_stop_token_ids: Iterable[int] = (TOK_END_MESSAGE_DEFAULT,),
+        slot_idx: int | None = None,
     ) -> Any:
         """Mask `>= natural_vocab_limit` (`199_998`) to `-inf`, preserving `legal_stop_token_ids` iff `allow_stop`."""
+        _ = slot_idx
         v_len = int(logits_1d.shape[-1])
         limit = min(self.natural_vocab_limit, v_len)
         saved_stops: list[tuple[int, Any]] = []
@@ -456,8 +688,10 @@ class PinnedGpuBitmaskBuffer:
         logits_1d: Any,
         *,
         legal_stop_token_ids: Iterable[int] = (TOK_END_MESSAGE_DEFAULT,),
+        slot_idx: int | None = None,
     ) -> Any:
-        """Apply `llguidance` token bitmask in-place, sealing `>= 199_998` except legal stop tokens when `matcher.is_accepting()`."""
+        """Apply `llguidance` token bitmask in-place using an isolated `[B_max, ceil(V/32)]` DMA slot (`S2-2B`),
+        guarding `matcher.is_stopped()` and `logits_1d.dtype == torch.float32`, and sealing `>= natural_vocab_limit`."""
         v_len = int(logits_1d.shape[-1])
         if matcher is None:
             return self.apply_plain_and_stop_seal_inplace(
@@ -465,24 +699,48 @@ class PinnedGpuBitmaskBuffer:
                 allow_stop=True,
                 legal_stop_token_ids=legal_stop_token_ids,
             )
+
+        stopped = bool(matcher.is_stopped())
+        errored = bool(matcher.is_error()) if hasattr(matcher, "is_error") else False
         accepting = bool(matcher.is_accepting())
         saved_stops: list[tuple[int, Any]] = []
-        if accepting:
+        if (accepting or stopped) and not errored:
             for raw_tid in legal_stop_token_ids:
                 tid = int(raw_tid)
                 if 0 <= tid < v_len:
                     saved_stops.append((tid, logits_1d[tid].clone()))
 
-        cpu_mask, gpu_mask = self._ensure_buffers(self.vocab_size, logits_1d.device)
-        llguidance.torch.fill_next_token_bitmask(matcher, cpu_mask, 0)
-        if gpu_mask is not None and getattr(logits_1d.device, "type", "cpu") == "cuda":
-            gpu_mask.copy_(cpu_mask, non_blocking=True)
-            llguidance.torch.apply_token_bitmask_inplace(logits_1d, gpu_mask)
-        elif getattr(logits_1d.device, "type", "cpu") == "cpu" and logits_1d.dtype == self._torch.float32:
-            llguidance.torch.apply_token_bitmask_inplace(logits_1d, cpu_mask)
+        if stopped or errored:
+            logits_1d.fill_(float("-inf"))
+            for tid, val in saved_stops:
+                logits_1d[tid] = val
+            return logits_1d
+
+        with self._lock:
+            cpu_mask, gpu_mask = self._ensure_buffers(self.vocab_size, logits_1d.device)
+            if slot_idx is not None:
+                row = int(slot_idx) % self.max_slots
+            else:
+                row = self._cursor
+                self._cursor = (row + 1) % self.max_slots
+            llguidance.torch.fill_next_token_bitmask(matcher, cpu_mask, row)
+            cpu_row = cpu_mask[row : row + 1]
+            gpu_row = gpu_mask[row : row + 1] if gpu_mask is not None else None
+
+        dev_type = getattr(logits_1d.device, "type", "cpu")
+        if gpu_row is not None and dev_type == "cuda":
+            gpu_row.copy_(cpu_row, non_blocking=True)
+            if logits_1d.dtype == self._torch.float32:
+                llguidance.torch.apply_token_bitmask_inplace(logits_1d, gpu_row)
+            else:
+                tmp_fp32 = logits_1d.to(dtype=self._torch.float32)
+                llguidance.torch.apply_token_bitmask_inplace(tmp_fp32, gpu_row)
+                logits_1d.copy_(tmp_fp32.to(dtype=logits_1d.dtype))
+        elif dev_type == "cpu" and logits_1d.dtype == self._torch.float32:
+            llguidance.torch.apply_token_bitmask_inplace(logits_1d, cpu_row)
         else:
             tmp_cpu = logits_1d.detach().to("cpu", dtype=self._torch.float32).clone()
-            llguidance.torch.apply_token_bitmask_inplace(tmp_cpu, cpu_mask)
+            llguidance.torch.apply_token_bitmask_inplace(tmp_cpu, cpu_row)
             logits_1d.copy_(tmp_cpu.to(device=logits_1d.device, dtype=logits_1d.dtype))
 
         limit = min(self.natural_vocab_limit, v_len)

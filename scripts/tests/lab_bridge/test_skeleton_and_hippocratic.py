@@ -400,6 +400,85 @@ class SkeletonAndHippocraticSuite(unittest.TestCase):
             self.assertTrue(report_ckpt["passed"])
             self.assertEqual(report_ckpt["max_weighted_kl_nats"], 0.0)
 
+    def test_j8_dual_vocab_kl_h_stock_canary_cache_and_skeleton_schema_version_validation(self) -> None:
+        from inkling_lab.hippocratic import clear_hippocratic_canary_cache
+        from inkling_worker.engine import EXO_CHANNEL_TOKEN_IDS
+
+        model, tokenizer, _ = build_miniature_inkling_components()
+        clear_hippocratic_canary_cache()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+
+            # 1. `skeleton.py` strict `schema_version` validation (`fail closed` on missing or unknown version):
+            missing_ver = tmp_path / "missing_schema.safetensors"
+            unknown_ver = tmp_path / "unknown_schema.safetensors"
+            save_file({"model.norm.weight": torch.ones(64)}, str(missing_ver), metadata={})
+            save_file(
+                {"model.norm.weight": torch.ones(64)},
+                str(unknown_ver),
+                metadata={"schema_version": "portia-inkling-skeleton-v999"},
+            )
+            with self.assertRaisesRegex(ValueError, "schema_version"):
+                load_inkling_skeleton(missing_ver)
+            with self.assertRaisesRegex(ValueError, "Unsupported skeleton schema_version"):
+                load_inkling_skeleton(unknown_ver)
+
+            # 2. `J-8`: `vocab_patches` recalibrating `ExoChannel` `read` (`>= 199_998`) keeps `ordinary_vocab_kl_h == 0.0`
+            #    while reporting non-zero `full_vocab_kl_h`, AND caches stock canary logits across calls!
+            tok_read = int(EXO_CHANNEL_TOKEN_IDS["read"])
+            cart_vocab_only = tmp_path / "cart_vocab_only.json"
+            cart_vocab_only.write_text(
+                json.dumps(
+                    {
+                        "model_id": "thinkingmachines/Inkling-2-Mini",
+                        "widened_slots": 1,
+                        "base_intermediate_size": 32,
+                        "header": {"hidden_dim": 64, "base_intermediate_size": 32},
+                        "banks": {},
+                        "permanent_static": {},
+                        "vocab_patches": [
+                            {
+                                "token_id": tok_read,
+                                "label": "invoke_read",
+                                "token_str": "<|invoke_read|>",
+                                "embed_row": [1.0 / 8.0] * 64,
+                                "unembed_row": [15.0] * 64,
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            mini_suite = {"Python": ["def identity(x): return x"]}
+            r1 = run_hippocratic_preflight(
+                model=model,
+                tokenizer=tokenizer,
+                cartridge_manifest_path=cart_vocab_only,
+                habitat_prompts=mini_suite,
+                prompts_per_habitat=1,
+                max_new_tokens=3,
+                seed=51,
+            )
+            self.assertFalse(r1["stock_canary_cache_hit"])
+            self.assertTrue(r1["passed"])
+            self.assertAlmostEqual(r1["ordinary_vocab_kl_h"], 0.0, places=7)
+            self.assertGreater(r1["full_vocab_kl_h"], 0.0)
+            self.assertIn("ordinary_vocab_kl_h", r1["habitats"][0])
+            self.assertIn("full_vocab_kl_h", r1["habitats"][0])
+
+            r2 = run_hippocratic_preflight(
+                model=model,
+                tokenizer=tokenizer,
+                cartridge_manifest_path=cart_vocab_only,
+                habitat_prompts=mini_suite,
+                prompts_per_habitat=1,
+                max_new_tokens=3,
+                seed=51,
+            )
+            self.assertTrue(r2["stock_canary_cache_hit"])
+            self.assertAlmostEqual(r2["full_vocab_kl_h"], r1["full_vocab_kl_h"], places=7)
+
 
 if __name__ == "__main__":
     unittest.main()

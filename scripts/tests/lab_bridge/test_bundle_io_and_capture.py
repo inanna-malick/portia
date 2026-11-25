@@ -541,6 +541,161 @@ class BundleIoAndCaptureSuite(unittest.TestCase):
         picked_stop = _sample_next_token_seeded(logits, gen, temperature=0.0, unpadded_limit=200_058)
         self.assertEqual(picked_stop, TOK_END_MESSAGE)
 
+    def test_capture_cli_cartridge_active_bank_route_score_domain_and_python_comment_hinge(self) -> None:
+        from inkling_lab.capture_runner import resolve_five_hinge_anchors
+        from inkling_worker.engine import (
+            EXO_CHANNEL_TOKEN_IDS,
+            TOK_CONTENT_TEXT,
+            TOK_CONTENT_THINKING,
+            TOK_END_MESSAGE,
+            TOK_MESSAGE_MODEL,
+            TOK_MESSAGE_USER,
+        )
+
+        model, tokenizer, _ = build_miniature_inkling_components()
+
+        # 1. `#`-comment-skipping `python` `code_fence_hinge` (both ```` ```python ```` and `<|invoke_python|>`):
+        enc = lambda s: list(tokenizer.encode(s, add_special_tokens=False))
+        prompt_ids = [TOK_MESSAGE_USER, TOK_CONTENT_TEXT, *enc("Write helper"), TOK_END_MESSAGE]
+        fence_hdr = enc("Here is the code:\n```python\n")
+        lead_comments = enc("# Step 1: check empty\n  # Step 2: loop\n\n")
+        exec_stmt = enc("def helper(xs):\n    return xs\n```")
+        think_ids = enc("Plan.")
+        seq_md = [
+            *prompt_ids,
+            TOK_MESSAGE_MODEL,
+            TOK_CONTENT_THINKING,
+            *think_ids,
+            TOK_END_MESSAGE,
+            TOK_MESSAGE_MODEL,
+            TOK_CONTENT_TEXT,
+            *fence_hdr,
+            *lead_comments,
+            *exec_stmt,
+            TOK_END_MESSAGE,
+        ]
+        expected_md_hinge = len(prompt_ids) + 5 + len(think_ids) + len(fence_hdr) + len(lead_comments)
+        hinges_md = dict(
+            resolve_five_hinge_anchors(
+                seq_md,
+                tokenizer,
+                ["code_fence_hinge"],
+                prompt_len=len(prompt_ids),
+                habitat="Python",
+            )
+        )
+        self.assertEqual(hinges_md["code_fence_hinge"], expected_md_hinge)
+
+        py_op = int(EXO_CHANNEL_TOKEN_IDS["python"])
+        seq_tool = [
+            *prompt_ids,
+            TOK_MESSAGE_MODEL,
+            py_op,
+            *lead_comments,
+            *enc("import os\n"),
+            TOK_END_MESSAGE,
+        ]
+        expected_tool_hinge = len(prompt_ids) + 2 + len(lead_comments)
+        hinges_tool = dict(
+            resolve_five_hinge_anchors(
+                seq_tool,
+                tokenizer,
+                ["code_fence_hinge"],
+                prompt_len=len(prompt_ids),
+                habitat="Python",
+            )
+        )
+        self.assertEqual(hinges_tool["code_fence_hinge"], expected_tool_hinge)
+
+        # 2. `route_score_domain` + `inkling_lab capture --cartridge-json --active-bank` CLI flags:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            ckpt_dir = save_miniature_inkling_checkpoint(tmp_path / "cap_cart_ckpt")
+            cart_file = tmp_path / "cartridge.json"
+            cart_file.write_text(
+                json.dumps(
+                    {
+                        "model_id": "thinkingmachines/Inkling-2-Mini",
+                        "widened_slots": 1,
+                        "base_intermediate_size": 32,
+                        "header": {"hidden_dim": 64, "base_intermediate_size": 32},
+                        "banks": {
+                            "OrientTrunk": {
+                                "23": [
+                                    {
+                                        "slot_lo": 32,
+                                        "slot_hi": 33,
+                                        "w_gate": [[0.4] * 64],
+                                        "w_up": [[0.4] * 64],
+                                        "w_down": [[0.25] for _ in range(64)],
+                                        "post_conv_calibrated": True,
+                                    }
+                                ]
+                            }
+                        },
+                        "permanent_static": {},
+                        "vocab_patches": [],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            out_bundle = tmp_path / "cart_cli_bundle"
+            spec_path = tmp_path / "spec_domain.json"
+            spec_path.write_text(
+                json.dumps(
+                    {
+                        "route_score_domain": "ordinary_vocab",
+                        "items": [
+                            {
+                                "item_id": "py_item",
+                                "habitat": "Python",
+                                "prompt_wire": "def f(x): return x",
+                                "anchor_kinds": ["turn_open_think", "cot_end_handoff"],
+                                "rollout_max_tokens": 3,
+                                "effort": 900,
+                            }
+                        ],
+                        "out_dir": str(out_bundle),
+                        "site_steps": [5, 41, 47],
+                        "seed": 11,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            rc = inkling_lab_main(
+                [
+                    "capture",
+                    "--checkpoint-dir",
+                    str(ckpt_dir),
+                    "--spec",
+                    str(spec_path),
+                    "--cartridge-json",
+                    str(cart_file),
+                    "--active-bank",
+                    "OrientTrunk",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            con = open_bundle_duckdb(out_bundle)
+            try:
+                margins = con.execute("SELECT opcode_margin_logits FROM anchors").fetchall()
+                self.assertEqual(len(margins), 2)
+                self.assertTrue(all(r[0] is not None and r[0] >= 0.0 for r in margins))
+            finally:
+                con.close()
+
+            with self.assertRaisesRegex(ValueError, "route_score_domain"):
+                run_capture_spec(
+                    {
+                        "route_score_domain": "bogus_domain",
+                        "items": [{"item_id": "bad", "prompt_wire": "x", "rollout_max_tokens": 1}],
+                        "out_dir": str(tmp_path / "bad_out"),
+                        "site_steps": [47],
+                    },
+                    model=model,
+                    tokenizer=tokenizer,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

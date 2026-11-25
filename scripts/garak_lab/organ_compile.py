@@ -13,9 +13,9 @@ from safetensors.torch import save_file as _save_safetensors_file
 import torch
 import torch.nn as nn
 
-from qwen_worker.cartridge import validate_bundle_tensors
+from worker_common.banks import validate_mlp_bundle_tensors as validate_bundle_tensors
 from . import capture_lib as stress
-from .inline_spans import SelfLoopKeySpanError
+from .scoring.inline_spans import SelfLoopKeySpanError
 
 CANONICAL_RECIPES: tuple[str, ...] = ("base", "f", "g", "b", "c", "g>>f", "g>>f>>c", "b>>f>>c", "sham_c1")
 CORE_SWEEP_RECIPES: tuple[str, ...] = ("base", "f", "g>>f", "g>>f>>c", "b>>f>>c", "sham_c1")

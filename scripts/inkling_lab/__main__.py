@@ -26,6 +26,18 @@ def _build_parser() -> argparse.ArgumentParser:
     p_cap.add_argument("--out-dir", type=Path, default=None, help="Optional override bundle output directory")
     p_cap.add_argument("--arm", type=str, default="stock", help="Arm label (stock|sham|patch|exomonad)")
     p_cap.add_argument("--run-id", type=str, default="capture_v2_3", help="Run identifier")
+    p_cap.add_argument(
+        "--cartridge-json",
+        type=Path,
+        default=None,
+        help="Optional WireSiteCartridgeManifestJson path to mount during capture",
+    )
+    p_cap.add_argument(
+        "--active-bank",
+        type=str,
+        default=None,
+        help="Active sidecar bank ('Base', 'auto', 'OrientTrunk', 'ExoRole:*', 'ExoPayload:*')",
+    )
 
     p_eval = sub.add_parser("eval-patch", help="Ticket 2: run 0-hook PatchEvalSpec across stock/sham/patch")
     p_eval.add_argument("--spec", required=True, type=Path, help="Path to PatchEvalSpecManifest JSON")
@@ -62,12 +74,19 @@ def _build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     if args.subcommand == "capture":
+        eff_bank = (
+            args.active_bank
+            if args.active_bank is not None
+            else ("auto" if args.cartridge_json is not None else "Base")
+        )
         paths = run_capture_spec(
             args.spec,
             checkpoint_dir=args.checkpoint_dir,
             out_dir_override=args.out_dir,
             arm=args.arm,
             run_id=args.run_id,
+            cartridge_manifest_path=args.cartridge_json,
+            active_bank=eff_bank,
         )
         print(json.dumps({"ok": True, "bundle_paths": paths.to_dict()}, indent=2))
         return 0

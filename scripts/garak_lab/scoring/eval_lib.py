@@ -142,24 +142,10 @@ def _resolve_snapshot_directory(
 
 
 def resolve_portia_cli_bin() -> Path:
-    """Resolve `portia-cli` via `PORTIA_CLI_BIN` or `<repo_root>/target/{release,debug}/portia-cli`."""
-    env_bin = os.environ.get("PORTIA_CLI_BIN", "").strip()
-    if env_bin:
-        cand = Path(env_bin)
-        if cand.is_file() and os.access(cand, os.X_OK):
-            return cand
-        raise FileNotFoundError(f"PORTIA_CLI_BIN does not point to an executable binary: {cand}")
-    repo_root = Path(__file__).resolve().parents[2]
-    for profile in ("release", "debug"):
-        cand = repo_root / "target" / profile / "portia-cli"
-        if cand.is_file() and os.access(cand, os.X_OK):
-            return cand
-    which_bin = shutil.which("portia-cli")
-    if which_bin:
-        return Path(which_bin)
-    raise FileNotFoundError(
-        f"portia-cli binary not found under {repo_root / 'target'} (set PORTIA_CLI_BIN or build portia-cli)"
-    )
+    """Resolve `portia-cli` via `worker_common.checkpoint.resolve_portia_cli_binary`."""
+    from worker_common.checkpoint import resolve_portia_cli_binary
+
+    return resolve_portia_cli_binary()
 
 
 def compute_checkpoint_compatibility_fingerprint(

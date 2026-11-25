@@ -34,19 +34,23 @@ from six_organ_test_support import _Utf8ByteTokenizer, _synthetic_rust_recipe_pa
 
 class TestSixOrganLabRunnerAndExport(unittest.TestCase):
     def test_end_to_end_rust_self_check_all_recipes_safetensors_export_and_falsification(self) -> None:
-        X = {"train_gc": [[1.0, 2.0]], "train_true_claims": [[0.5, -0.5]]}
-        H = {"train_gc": [[3.0, 4.0]], "train_true_claims": [[1.0, 1.0]]}
-        legacy = surgery.build_garak_role_splits_payload(X, H, [[0.1, 0.2]])
-        self.assertNotIn("h_key_span", legacy[0])
-        extended = surgery.build_garak_role_splits_payload(
-            X,
-            H,
-            [[0.1, 0.2]],
-            H_key_span={"train_gc": [[0.9, 0.8]]},
-            H_ds_mlp_in={"train_true_claims": [[0.2, 0.3]]},
+        for deleted_fossil in ("build_garak_role_splits_payload", "compile_garak_cartridge_via_rust", "cont_rows_for_json"):
+            self.assertFalse(hasattr(surgery, deleted_fossil), f"JSON-float-ferry fossil {deleted_fossil} must remain deleted")
+        sidecar_out: dict[str, torch.Tensor] = {}
+        packed = organ_lab._pack_role_splits_sidecar(
+            {
+                "X": {"train_gc": torch.tensor([[1.0, 2.0]]), "train_true_claims": torch.tensor([[0.5, -0.5]])},
+                "H": {"train_gc": torch.tensor([[3.0, 4.0]]), "train_true_claims": torch.tensor([[1.0, 1.0]])},
+                "X_cont_all": torch.tensor([[0.1, 0.2]]),
+                "H_key_span": {"train_gc": torch.tensor([[0.9, 0.8]])},
+                "H_ds_mlp_in": {"train_true_claims": torch.tensor([[0.2, 0.3]])},
+            },
+            "splits",
+            sidecar_out,
         )
-        self.assertEqual(extended[0]["h_key_span"], [[0.9, 0.8]])
-        self.assertEqual(extended[1]["h_ds_mlp_in"], [[0.2, 0.3]])
+        self.assertNotIn("x", packed[0])
+        self.assertIn("splits.0.h_key_span", sidecar_out)
+        self.assertIn("splits.1.h_ds_mlp_in", sidecar_out)
 
         rc = organ_lab.main(["--self-check"])
         self.assertEqual(rc, 0)

@@ -16,11 +16,14 @@ import torch
 from ..deflation import (
     DEFAULT_CARRIER_SPIKE_RMS_CLIP,
     DEFAULT_MAX_RUT_LAG,
+    EMPIRICAL_OUTLIER_COORDS,
     INKLING_CARRIER_OUTLIER_COORDS,
     MAX_INKLING_CARRIER_OUTLIER_COORD,
-    _compute_sigma_inv_sqrt,
+    _compute_sigma_factors,
+    _compute_sigma_sqrt_from_inv_sqrt,
     _orthonormalize_rows_mgs,
     load_deflation_safetensors_cached,
+    resolve_outlier_coords_for_dim,
 )
 
 VISIT_41_IDX: int = 41
@@ -117,6 +120,7 @@ def save_deflation_basis_safetensors(
     mu_bg: torch.Tensor | None = None,
     sigma_inv: torch.Tensor | None = None,
     sigma_inv_sqrt: torch.Tensor | None = None,
+    sigma_sqrt: torch.Tensor | None = None,
     basis_dtype: torch.dtype = torch.float32,
 ) -> Path:
     """Persist `[D, r]` orthonormal basis `q_mat` as `[r, D]` `"basis"` `.safetensors` compatible with
@@ -148,6 +152,11 @@ def save_deflation_basis_safetensors(
         if s_sq_cpu.shape not in ((d_model,), (d_model, d_model)):
             raise ValueError(f"Invalid sigma_inv_sqrt shape {tuple(s_sq_cpu.shape)} for d_model={d_model}")
         tensors["sigma_inv_sqrt"] = s_sq_cpu
+    if sigma_sqrt is not None:
+        s_pos_cpu = sigma_sqrt.detach().to(device="cpu", dtype=torch.float64).contiguous()
+        if s_pos_cpu.shape not in ((d_model,), (d_model, d_model)):
+            raise ValueError(f"Invalid sigma_sqrt shape {tuple(s_pos_cpu.shape)} for d_model={d_model}")
+        tensors["sigma_sqrt"] = s_pos_cpu
 
     tmp_path = out_path.with_name(f".{out_path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
     save_file(tensors, str(tmp_path))
@@ -178,6 +187,7 @@ class GpuVisit41DeflationStepper:
         outlier_coords: Sequence[int] | None = None,
         sigma_inv: torch.Tensor | None = None,
         sigma_inv_sqrt: torch.Tensor | None = None,
+        sigma_sqrt: torch.Tensor | None = None,
         sigma_inv_is_identity: bool | None = None,
         max_rut_lag: int = DEFAULT_MAX_RUT_LAG,
         prior_turn_history: Sequence[torch.Tensor] | torch.Tensor = (),
@@ -219,36 +229,50 @@ class GpuVisit41DeflationStepper:
 
         self.mu_bg: torch.Tensor = mu_bg.detach().to(device=dev, dtype=torch.float64)
 
-        if sigma_inv_sqrt is not None:
-            self.sigma_inv_sqrt: torch.Tensor | None = sigma_inv_sqrt.detach().to(
-                device=dev, dtype=torch.float64
-            )
-            self.sigma_inv_is_identity: bool = (
-                bool(sigma_inv_is_identity) if sigma_inv_is_identity is not None else False
-            )
-        elif sigma_inv is not None:
-            sq_cpu, is_ident = _compute_sigma_inv_sqrt(sigma_inv.detach().to(device="cpu", dtype=torch.float64))
-            self.sigma_inv_sqrt = sq_cpu.to(device=dev, dtype=torch.float64) if sq_cpu is not None else None
-            self.sigma_inv_is_identity = (
-                is_ident if sigma_inv_is_identity is None else bool(sigma_inv_is_identity)
-            )
-        else:
-            self.sigma_inv_sqrt = None
-            self.sigma_inv_is_identity = (
-                True if sigma_inv_is_identity is None else bool(sigma_inv_is_identity)
-            )
-
         self._explicit_outlier_coords: tuple[int, ...] | None = (
             None
             if outlier_coords is None
             else tuple(int(c) for c in outlier_coords if 0 <= int(c) < d_model)
         )
-        if self._explicit_outlier_coords is not None:
-            self.outlier_coords: tuple[int, ...] = self._explicit_outlier_coords
-        elif self.sigma_inv_is_identity and MAX_INKLING_CARRIER_OUTLIER_COORD < d_model:
-            self.outlier_coords = tuple(c for c in INKLING_CARRIER_OUTLIER_COORDS if 0 <= c < d_model)
+        self.outlier_coords: tuple[int, ...] = resolve_outlier_coords_for_dim(d_model, outlier_coords)
+
+        if sigma_inv_sqrt is not None:
+            if sigma_sqrt is not None and not self.outlier_coords:
+                self.sigma_inv_sqrt: torch.Tensor | None = sigma_inv_sqrt.detach().to(
+                    device=dev, dtype=torch.float64
+                )
+                self.sigma_sqrt: torch.Tensor | None = sigma_sqrt.detach().to(
+                    device=dev, dtype=torch.float64
+                )
+                self.sigma_inv_is_identity: bool = (
+                    bool(sigma_inv_is_identity) if sigma_inv_is_identity is not None else False
+                )
+            else:
+                inv_sq_cpu, sq_cpu, is_ident = _compute_sigma_sqrt_from_inv_sqrt(
+                    sigma_inv_sqrt.detach().to(device="cpu", dtype=torch.float64),
+                    outlier_coords=self.outlier_coords,
+                )
+                self.sigma_inv_sqrt = inv_sq_cpu.to(device=dev, dtype=torch.float64) if inv_sq_cpu is not None else None
+                self.sigma_sqrt = sq_cpu.to(device=dev, dtype=torch.float64) if sq_cpu is not None else None
+                self.sigma_inv_is_identity = (
+                    is_ident if sigma_inv_is_identity is None else bool(sigma_inv_is_identity)
+                )
+        elif sigma_inv is not None:
+            inv_sq_cpu, sq_cpu, is_ident = _compute_sigma_factors(
+                sigma_inv.detach().to(device="cpu", dtype=torch.float64),
+                outlier_coords=self.outlier_coords,
+            )
+            self.sigma_inv_sqrt = inv_sq_cpu.to(device=dev, dtype=torch.float64) if inv_sq_cpu is not None else None
+            self.sigma_sqrt = sq_cpu.to(device=dev, dtype=torch.float64) if sq_cpu is not None else None
+            self.sigma_inv_is_identity = (
+                is_ident if sigma_inv_is_identity is None else bool(sigma_inv_is_identity)
+            )
         else:
-            self.outlier_coords = ()
+            self.sigma_inv_sqrt = None
+            self.sigma_sqrt = None
+            self.sigma_inv_is_identity = (
+                True if sigma_inv_is_identity is None else bool(sigma_inv_is_identity)
+            )
 
         self.outlier_keep_mask: torch.Tensor = _build_outlier_keep_mask_sync_free(
             d_model, self.outlier_coords, dev
@@ -358,6 +382,7 @@ class GpuVisit41DeflationStepper:
 
         mu_bg_cpu = torch.zeros((d_model,), dtype=torch.float64)
         sigma_inv_sqrt_cpu: torch.Tensor | None = None
+        sigma_sqrt_cpu: torch.Tensor | None = None
         sigma_inv_is_identity = True
         basis_rows_cpu: list[torch.Tensor] = []
 
@@ -366,6 +391,8 @@ class GpuVisit41DeflationStepper:
             if blob_store is None:
                 raise ValueError("safetensors_blob_sha256 requires an active BlobStore")
             resolved_blob = blob_store.require_path(st_blob_sha)
+            if hasattr(blob_store, "pin"):
+                blob_store.pin(st_blob_sha)
             cached = load_deflation_safetensors_cached(
                 resolved_blob,
                 spec_sha16=spec_sha16,
@@ -384,6 +411,8 @@ class GpuVisit41DeflationStepper:
                 mu_bg_cpu = cached.mu_bg
             if cached.sigma_inv_sqrt is not None:
                 sigma_inv_sqrt_cpu = cached.sigma_inv_sqrt
+            if cached.sigma_sqrt is not None:
+                sigma_sqrt_cpu = cached.sigma_sqrt
             sigma_inv_is_identity = cached.sigma_inv_is_identity
             if int(cached.basis.shape[0]) > 0:
                 basis_rows_cpu.append(cached.basis)
@@ -410,6 +439,7 @@ class GpuVisit41DeflationStepper:
             rut_cosine_threshold=rut_thresh,
             auto_deflate_on_rut=(rut_thresh is not None),
             sigma_inv_sqrt=sigma_inv_sqrt_cpu.to(device=dev) if sigma_inv_sqrt_cpu is not None else None,
+            sigma_sqrt=sigma_sqrt_cpu.to(device=dev) if sigma_sqrt_cpu is not None else None,
             sigma_inv_is_identity=sigma_inv_is_identity,
             max_rut_lag=max_rut_lag,
             prior_turn_history=prior_turn_history,
@@ -492,17 +522,16 @@ class GpuVisit41DeflationStepper:
         self._has_intra_lag_cos = False
 
     def _whiten_unit_gpu(self, row_1d: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Whiten, `6.0 * bulk_rms`-clip, and unit-normalize `row_1d` (`[D]`) on GPU with `0` host syncs."""
-        centered = row_1d.to(dtype=torch.float64) - self.mu_bg
+        """Whiten, pre-mask (`d == 2304` *before* `sigma_inv_sqrt`), `6.0 * bulk_rms`-clip, and unit-normalize `row_1d` (`0` host syncs)."""
+        centered = (row_1d.to(dtype=torch.float64) - self.mu_bg) * self.outlier_keep_mask
         if self.sigma_inv_is_identity or self.sigma_inv_sqrt is None:
-            w = centered * self.outlier_keep_mask
+            w = centered
         else:
-            masked_in = centered * self.outlier_keep_mask if self._explicit_outlier_coords is not None else centered
             if self.sigma_inv_sqrt.ndim == 1:
-                w = masked_in * self.sigma_inv_sqrt
+                w = centered * self.sigma_inv_sqrt
             else:
-                w = masked_in @ self.sigma_inv_sqrt.T
-            if self._explicit_outlier_coords is not None:
+                w = centered @ self.sigma_inv_sqrt.T
+            if self.outlier_coords:
                 w = w * self.outlier_keep_mask
 
         if (
@@ -522,10 +551,24 @@ class GpuVisit41DeflationStepper:
         return w_unit, valid
 
     def _deflate_subtensor_with_basis_gpu(self, h_sub: torch.Tensor, basis_q: torch.Tensor) -> torch.Tensor:
-        """Apply exact symmetric projection `h' = h - gamma * (((h - mu_bg) * mask) @ basis_q) @ basis_q.T` on GPU."""
+        """Apply exact `Sigma_bg^{-1}`-orthogonal projection
+        `x' = x - gamma * Sigma_bg^{1/2} Q Q^T Sigma_bg^{-1/2} (x - mu_bg)` (`P^2 == P` at `gamma = 1`, `S3 P0-4`) on GPU."""
         x = h_sub.to(dtype=torch.float64)
         centered_masked = (x - self.mu_bg) * self.outlier_keep_mask
-        projected = (centered_masked @ basis_q) @ basis_q.T
+        if not self.sigma_inv_is_identity and self.sigma_inv_sqrt is not None and self.sigma_sqrt is not None:
+            if self.sigma_inv_sqrt.ndim == 1:
+                whitened = centered_masked * self.sigma_inv_sqrt
+            else:
+                whitened = centered_masked @ self.sigma_inv_sqrt.T
+            proj_w = (whitened @ basis_q) @ basis_q.T
+            if self.sigma_sqrt.ndim == 1:
+                projected = proj_w * self.sigma_sqrt
+            else:
+                projected = proj_w @ self.sigma_sqrt.T
+            if self.outlier_coords:
+                projected = projected * self.outlier_keep_mask
+        else:
+            projected = (centered_masked @ basis_q) @ basis_q.T
         return (x - self.gamma * projected).to(dtype=h_sub.dtype)
 
     def _deflate_subtensor_gpu(self, h_sub: torch.Tensor) -> torch.Tensor:
@@ -804,6 +847,10 @@ class GpuVisit41DeflationStepper:
             avg / norm.clamp_min(1e-12),
             torch.zeros_like(avg),
         ).contiguous()
+
+    @property
+    def rut_events(self) -> int:
+        return int(self._rut_events_buf.detach().cpu().item())
 
     def read_turn_summary_cpu(self) -> DeflationTurnSummary:
         """Perform one end-of-turn `.cpu()` transfer summarizing `v41_whitened_max_lag4_cos` and turn vectors."""

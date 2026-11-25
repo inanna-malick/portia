@@ -3,15 +3,15 @@ from __future__ import annotations
 
 from typing import Any
 
-from .cartridge import (
+from worker_common.banks import (
     _is_canonical_layer_key,
     canonical_manifest_bank,
     normalize_bank_key,
     resolve_fallback_bank_key,
-    validate_bundle_tensors,
+    validate_mlp_bundle_tensors as validate_bundle_tensors,
 )
-from .checkpoint import _resolve_startup_load_dtype, _unwrap_language_model
-from .grammar import _is_unconstrained_grammar_spec
+from worker_common.checkpoint import _resolve_startup_load_dtype, unwrap_text_backbone as _unwrap_language_model
+from worker_common.grammar import _is_unconstrained_grammar_spec
 
 
 class _MlpBankAndDeviceMixin:
@@ -173,6 +173,7 @@ class _MlpBankAndDeviceMixin:
         self.load_dtype = target_dtype
         self.active_bank = "Uninitialized"
         self._cached_ll_bitmasks = None
+        self._bitmask_buffer = None
         self._sync_cached_cartridge_tensors(cpu_dev, target_dtype)
         slots, _ = self._ensure_kv_slot_table()  # type: ignore[attr-defined]
         for st in slots.values():

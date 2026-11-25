@@ -135,7 +135,7 @@ def mount_lab_routes(app: FastAPI, daemon: Any) -> None:
             effort = (
                 parse_tml_effort(body["effort"])
                 if body.get("effort") is not None
-                else 0.9
+                else 0.99
             )
             seed = int(body["seed"] if body.get("seed") is not None else 42)
             habitat_prompts = body.get("habitat_prompts")

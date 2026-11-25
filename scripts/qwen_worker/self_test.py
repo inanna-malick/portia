@@ -4,8 +4,8 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from worker_common.grammar import llguidance
 from .engine import LiveQwen35Engine, QwenStdioWorker
-from .grammar import llguidance
 from .kv_slot import _KvSlotState, _clone_past_key_values
 from .protocol import handle_worker_request
 

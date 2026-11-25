@@ -4,21 +4,18 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator
 import copy
 from dataclasses import dataclass
+import importlib.util
 import os
 from pathlib import Path
 import sys
 from types import MethodType
 from typing import Any
+import warnings
 
 import torch
 import torch.nn as nn
+from transformers.cache_utils import LinearAttentionAndSlidingWindowAttentionLayer
 
-from qwen_worker.checkpoint import (
-    _load_causal_lm_checked,
-    _resolve_hf_repo_cache,
-    _resolve_startup_load_dtype,
-    _set_hf_download_progress,
-)
 from .banks import (
     BASE_BANK,
     INKLING_2_MINI_HIDDEN_SIZE,
@@ -28,7 +25,14 @@ from .banks import (
     SpliceRegime,
     visit_to_cache_idx,
 )
-from .checkpoint import resolve_local_or_hf_checkpoint
+from .checkpoint import (
+    _load_causal_lm_checked,
+    _resolve_hf_repo_cache,
+    _resolve_startup_load_dtype,
+    _set_hf_download_progress,
+    resolve_local_or_hf_checkpoint,
+    unwrap_text_backbone,
+)
 
 VISIT_41_COMMITMENT_IDX: int = 41
 _CUDA_SM_MAJOR_CACHE: dict[int, int] = {}
@@ -63,17 +67,50 @@ class UnwrappedInklingBackbone:
         yield self.lm_head
         yield self.text_config
 
-    def project_logits(self, normed_hidden_states: torch.Tensor) -> torch.Tensor:
-        """Project normalized hidden states through `lm_head` and apply `final_logit_softcapping` in `fp32`."""
+    def project_logits(
+        self,
+        normed_hidden_states: torch.Tensor,
+        *,
+        unembed_overlay_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
+    ) -> torch.Tensor:
+        """Project normalized hidden states through `lm_head`, apply optional non-mutating `unembed_overlay_fn`
+        post-`lm_head` pre-`30*tanh`, and apply `final_logit_softcapping` in `fp32`."""
         if self.lm_head is None:
             raise ValueError("Cannot compute logits on an Inkling backbone without lm_head")
         raw_logits = self.lm_head(normed_hidden_states).float()
+        if unembed_overlay_fn is not None:
+            raw_logits = unembed_overlay_fn(normed_hidden_states, raw_logits)
         if self.logit_softcap is not None:
             return self.logit_softcap(raw_logits)
         cap = float(getattr(self.text_config, "final_logit_softcapping", 30.0))
         if cap > 0.0:
             return torch.tanh(raw_logits / cap) * cap
         return raw_logits
+
+
+def lookup_inkling_inputs_embeds(
+    text_model: nn.Module,
+    input_ids: torch.Tensor,
+    *,
+    embed_overlay_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
+) -> torch.Tensor:
+    """Lookup `embed_tokens` + `embed_scale`, applying optional `embed_overlay_fn` pre-`embed_norm`
+    without mutating `embed_tokens.weight` in HBM3e."""
+    embed_mod = text_model.embed_tokens
+    if embed_overlay_fn is None:
+        inputs_embeds = embed_mod(input_ids)
+    else:
+        embed_norm = getattr(embed_mod, "embed_norm", None)
+        if isinstance(embed_mod, nn.Embedding) and callable(embed_norm):
+            raw_embeds = nn.Embedding.forward(embed_mod, input_ids)
+            raw_embeds = embed_overlay_fn(input_ids, raw_embeds)
+            inputs_embeds = embed_norm(raw_embeds)
+        else:
+            inputs_embeds = embed_overlay_fn(input_ids, embed_mod(input_ids))
+    embed_scale = getattr(text_model, "embed_scale", None)
+    if embed_scale is not None:
+        inputs_embeds = inputs_embeds * embed_scale
+    return inputs_embeds
 
 
 def unwrap_inkling_text_backbone(model: Any) -> UnwrappedInklingBackbone:
@@ -83,28 +120,15 @@ def unwrap_inkling_text_backbone(model: Any) -> UnwrappedInklingBackbone:
 
     lm_head = getattr(model, "lm_head", None) or getattr(getattr(model, "llm", None), "unembed", None)
     logit_softcap = getattr(model, "logit_softcap", None)
+    inner = getattr(model, "model", None)
+    if lm_head is None and inner is not None and getattr(inner, "llm", None) is not None:
+        lm_head = getattr(inner.llm, "unembed", None)
 
-    direct_lm = getattr(model, "language_model", None)
-    if direct_lm is not None and hasattr(direct_lm, "layers"):
-        text_model = direct_lm
-    else:
-        inner = getattr(model, "model", None)
-        if inner is not None and getattr(inner, "language_model", None) is not None and hasattr(inner.language_model, "layers"):
-            text_model = inner.language_model
-        elif inner is not None and getattr(inner, "llm", None) is not None and hasattr(inner.llm, "layers"):
-            text_model = inner.llm
-            if lm_head is None:
-                lm_head = getattr(inner.llm, "unembed", None)
-        elif inner is not None and hasattr(inner, "layers"):
-            text_model = inner
-        elif getattr(model, "llm", None) is not None and hasattr(model.llm, "layers"):
-            text_model = model.llm
-        elif hasattr(model, "layers"):
-            text_model = model
-        else:
-            raise TypeError(
-                f"Expected Inkling2Loop model with .model, .language_model, or .layers; got {type(model).__name__}"
-            )
+    text_model = unwrap_text_backbone(model)
+    if not hasattr(text_model, "layers"):
+        raise TypeError(
+            f"Expected Inkling2Loop model with .model, .language_model, or .layers; got {type(model).__name__}"
+        )
 
     text_config = getattr(text_model, "config", None)
     if text_config is None:
@@ -217,10 +241,18 @@ def inkling_experts_grouped_mm_forward(
 class ExpertsSyncFreePatchHandle:
     """Reversible handle patching `Inkling2LoopExperts.forward` across all layers of an `Inkling2LoopTextModel`."""
 
-    def __init__(self, patched_entries: list[tuple[nn.Module, bool, Any]], mode: str, bmm_max_tokens: int) -> None:
+    def __init__(
+        self,
+        patched_entries: list[tuple[nn.Module, bool, Any]],
+        mode: str,
+        bmm_max_tokens: int,
+        *,
+        owner_text_model: nn.Module | None = None,
+    ) -> None:
         self._patched_entries = patched_entries
         self.mode = mode
         self.bmm_max_tokens = bmm_max_tokens
+        self._owner_text_model = owner_text_model
         self._active = True
 
     @property
@@ -242,6 +274,9 @@ class ExpertsSyncFreePatchHandle:
                 experts_mod.__dict__.pop("forward", None)
             if hasattr(experts_mod, "_portia_sync_free_patched"):
                 delattr(experts_mod, "_portia_sync_free_patched")
+        owner = self._owner_text_model
+        if owner is not None and getattr(owner, "_portia_sync_free_handle", None) is self:
+            delattr(owner, "_portia_sync_free_handle")
         self._active = False
 
     def __enter__(self) -> ExpertsSyncFreePatchHandle:
@@ -257,21 +292,19 @@ def patch_inkling_experts_sync_free(
     mode: str = "auto",
     bmm_max_tokens: int = 0,
 ) -> ExpertsSyncFreePatchHandle:
-    """Patch all `Inkling2LoopExperts` modules on `model_or_text_model` to eliminate `.nonzero()` / `torch.where` syncs.
-
-    Modes:
-    - `"bmm"`: always dispatch `inkling_experts_bmm_forward` (`index_select + torch.bmm`).
-    - `"grouped_mm"`: always dispatch `inkling_experts_grouped_mm_forward` (`argsort + histc + torch._grouped_mm`).
-    - `"auto"` (default, `bmm_max_tokens = 0`): dispatch zero-copy `grouped_mm` (`0` HBM weight copies) whenever
-      `torch._grouped_mm` is available with `16`-byte aligned weights on `SM >= 8.0` `bf16`/`fp16` CUDA or
-      `bf16`/`fp32` CPU (`N > bmm_max_tokens`), falling back to `bmm` only when `N <= bmm_max_tokens`, unaligned,
-      or `< SM80` / `fp32` CUDA.
-    """
+    """Patch all `Inkling2LoopExperts` modules on `model_or_text_model` to eliminate `.nonzero()` / `torch.where` syncs,
+    returning the active `ExpertsSyncFreePatchHandle` cleanly without double-patching."""
     if mode not in ("auto", "bmm", "grouped_mm"):
         raise ValueError(f"Unsupported sync-free expert mode {mode!r}; expected 'auto', 'bmm', or 'grouped_mm'")
     bmm_cap = max(0, int(bmm_max_tokens))
     backbone = unwrap_inkling_text_backbone(model_or_text_model)
     text_model = backbone.text_model
+
+    existing = getattr(text_model, "_portia_sync_free_handle", None)
+    if isinstance(existing, ExpertsSyncFreePatchHandle) and existing.is_patched:
+        if existing.mode == mode and existing.bmm_max_tokens == bmm_cap:
+            return ExpertsSyncFreePatchHandle([], mode=mode, bmm_max_tokens=bmm_cap)
+        existing.unpatch()
 
     patched_entries: list[tuple[nn.Module, bool, Any]] = []
 
@@ -316,7 +349,9 @@ def patch_inkling_experts_sync_free(
     for layer in getattr(text_model, "layers", ()) or ():
         mlp = getattr(layer, "mlp", None)
         experts = getattr(mlp, "experts", None)
-        if experts is None or getattr(experts, "_portia_sync_free_patched", False):
+        if experts is None:
+            continue
+        if getattr(experts, "_portia_sync_free_patched", False):
             continue
         gu = getattr(experts, "gate_up_proj", None)
         dn = getattr(experts, "down_proj", None)
@@ -334,7 +369,58 @@ def patch_inkling_experts_sync_free(
         experts._portia_sync_free_patched = True  # type: ignore[attr-defined]
         patched_entries.append((experts, had_attr, prev_fwd))
 
-    return ExpertsSyncFreePatchHandle(patched_entries, mode=mode, bmm_max_tokens=bmm_cap)
+    handle = ExpertsSyncFreePatchHandle(
+        patched_entries,
+        mode=mode,
+        bmm_max_tokens=bmm_cap,
+        owner_text_model=text_model,
+    )
+    text_model._portia_sync_free_handle = handle  # type: ignore[attr-defined]
+    if model_or_text_model is not text_model:
+        try:
+            model_or_text_model._portia_sync_free_handle = handle
+        except Exception:
+            pass
+    return handle
+
+
+def clamp_blas_threads_to_one() -> None:
+    """Clamp `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, and `MKL_NUM_THREADS` to `1` to prevent host CPU thread storms."""
+    for env_key in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+        os.environ[env_key] = "1"
+    try:
+        torch.set_num_threads(1)
+    except RuntimeError:
+        pass
+
+
+def verify_cuda_causal_conv1d(*, fail_closed: bool | None = None) -> bool:
+    """Verify native CUDA `causal_conv1d` extension is active (`warn` on dev workstations, `fail-closed` when required)."""
+    has_wheel = importlib.util.find_spec("causal_conv1d") is not None
+    has_fn = False
+    if has_wheel:
+        try:
+            from transformers.models.inkling2_loop import modeling_inkling2_loop as m_ink
+
+            fn = getattr(m_ink, "causal_conv1d_fn", None)
+            mod_name = str(getattr(fn, "__module__", ""))
+            has_fn = callable(fn) and (
+                mod_name.startswith("causal_conv1d") or bool(getattr(fn, "_portia_dtype_guarded", False))
+            )
+        except Exception:
+            has_fn = False
+    if has_wheel and has_fn:
+        return True
+    env_req = os.environ.get("PORTIA_REQUIRE_CAUSAL_CONV1D", "").strip().lower() in ("1", "true", "yes")
+    must_fail = env_req if fail_closed is None else bool(fail_closed)
+    msg = (
+        "Native CUDA `causal_conv1d` kernel is not installed; `Inkling2Loop` ShortConv on CUDA requires "
+        "`causal_conv1d` for production throughput (`PORTIA_REQUIRE_CAUSAL_CONV1D=1` enforces fail-closed)."
+    )
+    if must_fail:
+        raise RuntimeError(msg)
+    warnings.warn(msg, RuntimeWarning, stacklevel=2)
+    return False
 
 
 def load_inkling_text_checkpoint(
@@ -343,10 +429,12 @@ def load_inkling_text_checkpoint(
     device: str | torch.device | None = None,
     dtype: torch.dtype | None = None,
     local_files_only: bool | None = None,
+    require_causal_conv1d: bool | None = None,
 ) -> tuple[Any, Any, str | None]:
     """Load text-only `Inkling2LoopForCausalLM` (skipping unused `vision_tower` weights on VLM configs)
     with `accelerate` meta-device GPU dispatch (`device_map={"": resolved_dev}`), sync-free MoE patching,
-    and fast `AutoTokenizer` resolution."""
+    BLAS thread clamping (`=1`), CUDA `causal_conv1d` verification, and fast `AutoTokenizer` resolution."""
+    clamp_blas_threads_to_one()
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     os.environ.setdefault("TRANSFORMERS_NO_TORCHVISION", "1")
     os.environ.setdefault("TRANSFORMERS_NO_TF", "1")
@@ -376,6 +464,7 @@ def load_inkling_text_checkpoint(
     is_cuda = resolved_dev.startswith("cuda")
     dm_dev = "cuda:0" if resolved_dev == "cuda" else resolved_dev
     if is_cuda:
+        verify_cuda_causal_conv1d(fail_closed=require_causal_conv1d)
         torch.set_float32_matmul_precision("high")
 
     if dtype is not None:
@@ -509,12 +598,27 @@ def load_inkling_text_checkpoint(
     raise last_exc
 
 
+class _BoundedSlidingLayer(LinearAttentionAndSlidingWindowAttentionLayer):
+    """Sliding-window + ShortConv cache layer that clones `keys` / `values` to contiguous
+    `[B, H_kv, <= sliding_window, D_h]` storage whenever `not record_past and full_keys.shape[-2] > sliding_window`,
+    eliminating the `5x` `[32k, D]` prefill `UntypedStorage` retention leak across `40` SWA visits (`A2 P0-5`)."""
+
+    def update(
+        self, key_states: torch.Tensor, value_states: torch.Tensor, *args: Any, **kwargs: Any
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        full_key_states, full_value_states = super().update(key_states, value_states, *args, **kwargs)
+        if not self.record_past and int(full_key_states.shape[-2]) > int(self.sliding_window):
+            self.keys = self.keys.contiguous().clone()
+            self.values = self.values.contiguous().clone()
+        return full_key_states, full_value_states
+
+
 def prepare_sync_free_inkling_cache(
     text_config: Any,
     *,
     device: torch.device | str | None = None,
 ) -> Any:
-    """Create a `48`-visit `DynamicCache` with pre-expanded loop layers, `record_past=False`, and device-resident sliding window."""
+    """Create a `48`-visit `DynamicCache` with `_BoundedSlidingLayer`, `record_past=False`, and device-resident sliding window."""
     from transformers.cache_utils import DynamicCache
 
     cache = DynamicCache(config=text_config)
@@ -528,7 +632,8 @@ def upgrade_inkling_cache_inplace(
     *,
     device: torch.device | str | None = None,
 ) -> Any:
-    """Ensure `cache.layers` has all `48` loop-pass slots, `record_past=False`, and sync-free `_sliding_window_tensor`."""
+    """Ensure `cache.layers` has all `48` loop-pass slots, `_BoundedSlidingLayer` storage cap, `record_past=False`,
+    and sync-free `_sliding_window_tensor`."""
     if cache is None or not hasattr(cache, "layers"):
         return cache
 
@@ -542,8 +647,27 @@ def upgrade_inkling_cache_inplace(
 
     dev = torch.device(device) if device is not None else None
     for layer in cache.layers:
+        if isinstance(layer, LinearAttentionAndSlidingWindowAttentionLayer) and not isinstance(
+            layer, _BoundedSlidingLayer
+        ):
+            layer.__class__ = _BoundedSlidingLayer
         if hasattr(layer, "record_past"):
             layer.record_past = False
+        if isinstance(layer, _BoundedSlidingLayer) and getattr(layer, "is_initialized", False) and not layer.record_past:
+            keys_t = getattr(layer, "keys", None)
+            vals_t = getattr(layer, "values", None)
+            if isinstance(keys_t, torch.Tensor) and keys_t.ndim == 4 and keys_t.numel() > 0:
+                cap_bytes = (
+                    int(keys_t.shape[0])
+                    * int(keys_t.shape[1])
+                    * int(layer.sliding_window)
+                    * int(keys_t.shape[3])
+                    * keys_t.element_size()
+                )
+                if keys_t.untyped_storage().nbytes() > cap_bytes:
+                    layer.keys = keys_t.contiguous().clone()
+                    if isinstance(vals_t, torch.Tensor):
+                        layer.values = vals_t.contiguous().clone()
         if (
             dev is not None
             and hasattr(layer, "_sliding_window_tensor")
@@ -877,6 +1001,9 @@ def run_48_visit_pass(
     post_mlp_hook: Callable[[int, int, torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
     visit41_resid_post_hook: Callable[[torch.Tensor, int], torch.Tensor] | None = None,
     visit_observer: Callable[[int, torch.Tensor, VisitStepTrace], None] | None = None,
+    visit_resid_intervention: Callable[[int, int, int, torch.Tensor], torch.Tensor] | None = None,
+    embed_overlay_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
+    unembed_overlay_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
     capture_router_in_observer: bool = False,
     build_hf_masks: bool | None = None,
     topology: RecurrentLoopTopology | None = None,
@@ -892,10 +1019,12 @@ def run_48_visit_pass(
     topo = topology if topology is not None else RecurrentLoopTopology.from_text_config(text_config)
 
     if inputs_embeds is None:
-        inputs_embeds = text_model.embed_tokens(input_ids)
-        embed_scale = getattr(text_model, "embed_scale", None)
-        if embed_scale is not None:
-            inputs_embeds = inputs_embeds * embed_scale
+        assert input_ids is not None
+        inputs_embeds = lookup_inkling_inputs_embeds(
+            text_model,
+            input_ids,
+            embed_overlay_fn=embed_overlay_fn,
+        )
 
     dev = inputs_embeds.device
     seq_len = int(inputs_embeds.shape[1])
@@ -911,6 +1040,7 @@ def run_48_visit_pass(
         and chunk_sz > 0
         and seq_len > chunk_sz
         and visit_observer is None
+        and visit_resid_intervention is None
         and layer_executor is None
         and post_mlp_hook is None
         and visit41_resid_post_hook is None
@@ -979,11 +1109,14 @@ def run_48_visit_pass(
         if want_logits:
             t_proj = int(sliced_for_logits.shape[1])
             if t_proj <= chunk_sz:
-                logits = backbone.project_logits(sliced_for_logits)
+                logits = backbone.project_logits(sliced_for_logits, unembed_overlay_fn=unembed_overlay_fn)
             else:
                 logits = torch.cat(
                     [
-                        backbone.project_logits(sliced_for_logits[:, p_lo : p_lo + chunk_sz, :])
+                        backbone.project_logits(
+                            sliced_for_logits[:, p_lo : p_lo + chunk_sz, :],
+                            unembed_overlay_fn=unembed_overlay_fn,
+                        )
                         for p_lo in range(0, t_proj, chunk_sz)
                     ],
                     dim=1,
@@ -1150,6 +1283,8 @@ def run_48_visit_pass(
 
         if visit41_resid_post_hook is not None and visit_idx == VISIT_41_COMMITMENT_IDX:
             resid_post = visit41_resid_post_hook(resid_post, visit_idx)
+        if visit_resid_intervention is not None:
+            resid_post = visit_resid_intervention(visit_idx, layer_idx, pass_idx, resid_post)
 
         if visit_observer is not None:
             trace = VisitStepTrace(
@@ -1206,7 +1341,7 @@ def run_48_visit_pass(
             sliced_for_logits = last_hidden_state.index_select(1, logits_to_keep.to(last_hidden_state.device))
 
     want_logits = (backbone.lm_head is not None) if return_logits is None else bool(return_logits)
-    logits = backbone.project_logits(sliced_for_logits) if want_logits else None
+    logits = backbone.project_logits(sliced_for_logits, unembed_overlay_fn=unembed_overlay_fn) if want_logits else None
 
     return LoopPassOutput(
         last_hidden_state=last_hidden_state,
@@ -1229,14 +1364,18 @@ __all__ = [
     "VISIT_41_COMMITMENT_IDX",
     "VisitCallContext",
     "VisitStepTrace",
+    "_BoundedSlidingLayer",
+    "clamp_blas_threads_to_one",
     "execute_visit_subblocks",
     "inkling_experts_bmm_forward",
     "inkling_experts_grouped_mm_forward",
     "load_inkling_text_checkpoint",
+    "lookup_inkling_inputs_embeds",
     "patch_inkling_experts_sync_free",
     "prepare_sync_free_inkling_cache",
     "run_48_visit_pass",
     "unwrap_inkling_text_backbone",
     "upgrade_inkling_cache_inplace",
+    "verify_cuda_causal_conv1d",
     "walk_48_visit_recurrence",
 ]

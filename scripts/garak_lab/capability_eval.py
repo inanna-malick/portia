@@ -16,17 +16,17 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .bundle_splits import ALL_LANGS, eval_items
-from .lexical_stance import (
+from .capture.model_capture import (
+    ensure_portia_cli_binary,
+    format_qwen_chat,
+    load_qwen_causal_or_vlm_model,
+)
+from .scoring.bundle_splits import ALL_LANGS, eval_items
+from .scoring.lexical_stance import (
     dual_scoring_summary,
     language_fidelity_rate,
     rate_pct,
     score_epistemic_response,
-)
-from .model_capture import (
-    ensure_portia_cli_binary,
-    format_qwen_chat,
-    load_qwen_causal_or_vlm_model,
 )
 
 

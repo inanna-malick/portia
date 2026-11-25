@@ -1,7 +1,6 @@
 """`LiveQwen35Engine` dumb-tensor PyTorch + `llguidance` execution engine."""
 from __future__ import annotations
 
-import codecs
 import copy
 import gc
 import hashlib
@@ -10,27 +9,32 @@ import os
 from pathlib import Path
 from typing import Any
 
-from .cartridge import (
+from worker_common.banks import (
+    _GPT2_UNICODE_TO_BYTE,
+    _clone_past_key_values,
     _load_explicit_cartridge_file,
+    _normalize_kv_slot_id,
     cartridge_family,
     normalize_bank_key,
-    validate_bundle_tensors,
+    validate_mlp_bundle_tensors as validate_bundle_tensors,
 )
-from .checkpoint import (
+from worker_common.checkpoint import (
     _load_checkpoint_local_first,
     _resolve_hf_hub_cache_root,
     _resolve_hf_repo_cache,
     _resolve_startup_load_dtype,
-    _unwrap_language_model,
+    unwrap_text_backbone as _unwrap_language_model,
 )
-from .grammar import _grammar_to_lark, _is_unconstrained_grammar_spec, llguidance
-from .kv_slot import (
-    _GPT2_UNICODE_TO_BYTE,
-    _KvSlotState,
-    _clone_past_key_values,
-    _new_utf8_decoder,
-    _normalize_kv_slot_id,
+from worker_common.grammar import (
+    GrammarCache,
+    PinnedGpuBitmaskBuffer,
+    _is_unconstrained_grammar_spec,
+    llguidance,
 )
+from worker_common.sampling import sample_next_token
+from worker_common.utf8_stream import IncrementalUtf8Decoder
+
+from .kv_slot import _KvSlotState, _new_utf8_decoder
 from .mlp_banks import _MlpBankAndDeviceMixin
 
 
@@ -89,7 +93,15 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
         self._kv_slots: dict[str, _KvSlotState] = {"default": _KvSlotState()}
         self._active_kv_slot_id: str = "default"
         self._cached_ll_bitmasks = None
+        self._bitmask_buffer: PinnedGpuBitmaskBuffer | None = None
         self.ll_tokenizer: Any = llguidance.hf.from_tokenizer(self.tokenizer) if llguidance is not None else None
+        q_vocab = int(getattr(self.ll_tokenizer, "vocab_size", len(self.tokenizer)))
+        self.grammar_cache = GrammarCache(
+            max_entries=64,
+            ll_tokenizer=self.ll_tokenizer,
+            tokenizer=self.tokenizer,
+            natural_vocab_limit=q_vocab,
+        )
         self.runtime_provenance: dict[str, Any] = {}
 
         try:
@@ -221,9 +233,13 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
             cloned_logits = src.last_logits.clone()
         else:
             cloned_logits = copy.deepcopy(src.last_logits)
-        decoder = _new_utf8_decoder()
-        if getattr(src, "utf8_decoder", None) is not None:
-            decoder.setstate(src.utf8_decoder.getstate())
+        src_dec = getattr(src, "utf8_decoder", None)
+        if isinstance(src_dec, IncrementalUtf8Decoder):
+            decoder = src_dec.clone()
+        else:
+            decoder = _new_utf8_decoder()
+            if src_dec is not None and hasattr(src_dec, "getstate"):
+                decoder.setstate(src_dec.getstate())
         if old_dst is not None:
             old_dst.past_key_values, old_dst.last_logits, old_dst.active_ll_matcher = None, None, None
             old_dst.rope_deltas = None
@@ -311,21 +327,42 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
             )
         return self.ll_tokenizer
 
+    def _ensure_grammar_cache(self) -> GrammarCache:
+        g_cache = self.__dict__.get("grammar_cache")
+        cur_tok = getattr(self, "tokenizer", None)
+        cur_ll = getattr(self, "ll_tokenizer", None)
+        if not isinstance(g_cache, GrammarCache):
+            vocab_lim = int(getattr(cur_ll, "vocab_size", len(cur_tok) if cur_tok is not None and hasattr(cur_tok, "__len__") else 262_144))
+            g_cache = GrammarCache(
+                max_entries=64,
+                ll_tokenizer=cur_ll,
+                tokenizer=cur_tok,
+                natural_vocab_limit=max(1, vocab_lim),
+            )
+            self.__dict__["grammar_cache"] = g_cache
+        return g_cache
+
     def mount_grammar_cartridge(self, grammar_spec: dict[str, Any] | str | None) -> None:
-        lark = _grammar_to_lark(grammar_spec, getattr(self, "tokenizer", None))
-        if lark is None:
+        if _is_unconstrained_grammar_spec(grammar_spec):
             self.active_ll_matcher = None
             return
-        matcher = llguidance.LLMatcher(self._ensure_ll_tokenizer(), lark, log_level=0)
-        if matcher.is_error():
+        try:
+            matcher = self._ensure_grammar_cache().acquire_matcher(
+                grammar_spec,
+                ll_tokenizer=self._ensure_ll_tokenizer(),
+                tokenizer=getattr(self, "tokenizer", None),
+            )
+        except Exception:
             self.active_ll_matcher = None
-            raise ValueError(f"Invalid llguidance grammar: {matcher.get_error()}")
+            raise
         self.active_ll_matcher = matcher
 
-    def _utf8_incremental_decoder(self) -> codecs.IncrementalDecoder:
-        if getattr(self, "_utf8_decoder", None) is None:
-            self._utf8_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
-        return self._utf8_decoder
+    def _utf8_incremental_decoder(self) -> IncrementalUtf8Decoder:
+        dec = getattr(self, "_utf8_decoder", None)
+        if dec is None:
+            dec = _new_utf8_decoder()
+            self._utf8_decoder = dec
+        return dec
 
     def _decode_token_ids(self, tids: list[int]) -> str:
         try:
@@ -363,7 +400,11 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
         return self._decode_token_ids([idx]).encode("utf-8")
 
     def _decode_incremental_utf8_step(self, next_tid: int) -> str:
-        return self._utf8_incremental_decoder().decode(self._raw_token_bytes(int(next_tid)), final=False)
+        dec = self._utf8_incremental_decoder()
+        raw_b = self._raw_token_bytes(int(next_tid))
+        if hasattr(dec, "push_token_bytes"):
+            return dec.push_token_bytes(raw_b, final=False)
+        return dec.decode(raw_b, final=False)
 
     def reset_task_execution_state(self) -> None:
         self._last_step_token_ids.clear()
@@ -393,6 +434,7 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
             slot.last_captured_layers.clear()
         slots.clear()
         self._cached_ll_bitmasks = None
+        self._bitmask_buffer = None
         try:
             self.model.to("cpu")
         except Exception:
@@ -529,39 +571,41 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
                 forwarded.extend(ids)
         return forwarded
 
+    def _ensure_bitmask_buffer(self, vocab_sz: int, dev: Any, natural_limit: int | None = None) -> PinnedGpuBitmaskBuffer:
+        eff_limit = max(int(vocab_sz), int(natural_limit or vocab_sz))
+        buf = self.__dict__.get("_bitmask_buffer")
+        if (
+            not isinstance(buf, PinnedGpuBitmaskBuffer)
+            or buf.vocab_size != int(vocab_sz)
+            or buf.natural_vocab_limit < eff_limit
+        ):
+            buf = PinnedGpuBitmaskBuffer(
+                vocab_size=int(vocab_sz),
+                device=dev,
+                natural_vocab_limit=eff_limit,
+            )
+            self.__dict__["_bitmask_buffer"] = buf
+        return buf
+
     def _get_ll_bitmask_buffers(self, vocab_sz: int, dev: Any) -> tuple[Any, Any | None]:
-        dev_type = getattr(dev, "type", "cpu")
-        use_cuda = dev_type == "cuda" and bool(getattr(self.torch, "cuda", None) and self.torch.cuda.is_available())
-        cache_key = (int(vocab_sz), str(dev) if use_cuda else "cpu")
-        if (cached := getattr(self, "_cached_ll_bitmasks", None)) is not None and cached[:2] == cache_key:
-            return cached[2], cached[3]
-        cpu_mask = llguidance.torch.allocate_token_bitmask(1, int(vocab_sz))
-        if use_cuda and hasattr(cpu_mask, "is_pinned") and not cpu_mask.is_pinned():
-            try:
-                cpu_mask = cpu_mask.pin_memory()
-            except RuntimeError:
-                pass
-        gpu_mask = self.torch.empty_like(cpu_mask, device=dev) if use_cuda else None
-        self._cached_ll_bitmasks = (*cache_key, cpu_mask, gpu_mask)
-        return cpu_mask, gpu_mask
+        buf = self._ensure_bitmask_buffer(int(vocab_sz), dev)
+        cpu_mask, gpu_mask = buf._ensure_buffers(int(vocab_sz), dev)
+        return cpu_mask[0:1], (gpu_mask[0:1] if gpu_mask is not None else None)
 
     def _apply_ll_bitmask(self, matcher: Any, logits: Any) -> Any:
         if llguidance is None:
             raise RuntimeError("llguidance is required when active_ll_matcher is mounted")
         ll_tok = self._ensure_ll_tokenizer()
         vocab_sz = int(getattr(ll_tok, "vocab_size", logits.shape[-1]))
-        cpu_mask, gpu_mask = self._get_ll_bitmask_buffers(vocab_sz, logits.device)
-        llguidance.torch.fill_next_token_bitmask(matcher, cpu_mask, 0)
-        if gpu_mask is not None and getattr(logits.device, "type", "cpu") == "cuda":
+        buf = self._ensure_bitmask_buffer(vocab_sz, logits.device, natural_limit=max(vocab_sz, int(logits.shape[-1])))
+        dev_type = getattr(logits.device, "type", "cpu")
+        if dev_type == "cuda":
             try:
-                gpu_mask.copy_(cpu_mask, non_blocking=True)
-                llguidance.torch.apply_token_bitmask_inplace(logits, gpu_mask)
-                return logits
+                return buf.apply_matcher_mask_inplace(matcher, logits, legal_stop_token_ids=())
             except (NotImplementedError, RuntimeError):
                 pass
         logits_cpu = logits.detach().to("cpu", dtype=self.torch.float32).clone()
-        llguidance.torch.apply_token_bitmask_inplace(logits_cpu, cpu_mask)
-        return logits_cpu
+        return buf.apply_matcher_mask_inplace(matcher, logits_cpu, legal_stop_token_ids=())
 
     def sample_token(
         self,
@@ -573,15 +617,17 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
         *,
         temperature: float | None = None,
         top_p: float | None = None,
+        min_p: float | None = None,
     ) -> tuple[int, str]:
         del _pen
-        if self.last_logits is None:
+        slot = self._current_slot()
+        if slot.last_logits is None:
             raise RuntimeError("sample_token called before any prefill")
         bank_key = normalize_bank_key(bank)
-        is_new_span = (cur_span_key := (bank_key, str(phase))) != getattr(self, "_active_grammar_span_key", None)
-        self._active_grammar_span_key = cur_span_key
+        is_new_span = (cur_span_key := (bank_key, str(phase))) != slot.active_grammar_span_key
+        slot.active_grammar_span_key = cur_span_key
         if is_new_span:
-            self.active_ll_matcher = None
+            slot.active_ll_matcher = None
         if grammar_spec is not None and not _is_unconstrained_grammar_spec(grammar_spec):
             self.mount_grammar_cartridge(grammar_spec)
         elif str(phase) == "PayloadBody" and is_new_span and (mg := self.resolve_manifest_grammar(bank_key)) is not None:
@@ -590,11 +636,12 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
             self.mount_grammar_cartridge(grammar_spec)
         self._mount_bank(bank)
         logits = (
-            self.last_logits.detach().float().clone()
-            if getattr(self.last_logits.device, "type", "cpu") == "cuda"
-            else self.last_logits.detach().to("cpu", dtype=self.torch.float32).clone()
+            slot.last_logits.detach().float().clone()
+            if getattr(slot.last_logits.device, "type", "cpu") == "cuda"
+            else slot.last_logits.detach().to("cpu", dtype=self.torch.float32).clone()
         )
-        if (matcher := getattr(self, "active_ll_matcher", None)) is not None:
+        matcher = slot.active_ll_matcher
+        if matcher is not None:
             logits = self._apply_ll_bitmask(matcher, logits)
         elif allowed_token_ids is not None:
             if not (valid_tids := [int(t) for t in allowed_token_ids if 0 <= int(t) < int(logits.shape[-1])]):
@@ -604,29 +651,24 @@ class LiveQwen35Engine(_MlpBankAndDeviceMixin):
                 masked[t] = logits[t]
             logits = masked
 
-        if (temp := float(temperature) if temperature is not None else 0.0) > 0.0:
-            scaled = logits.float() / temp
-            if top_p is not None and 0.0 < float(top_p) < 1.0:
-                sorted_logits, sorted_idx = self.torch.sort(scaled, descending=True)
-                drop = self.torch.cumsum(self.torch.softmax(sorted_logits, dim=-1), dim=-1) > float(top_p)
-                drop[..., 1:], drop[..., 0] = drop[..., :-1].clone(), False
-                scaled = scaled.clone()
-                scaled[sorted_idx[drop]] = float("-inf")
-            next_tid = int(self.torch.multinomial(self.torch.softmax(scaled, dim=-1), num_samples=1).item())
-        else:
-            next_tid = int(self.torch.argmax(logits).item())
+        next_tid = sample_next_token(
+            logits,
+            temperature=temperature,
+            top_p=top_p,
+            min_p=min_p,
+        )
 
         if matcher is not None:
             if not matcher.consume_token(next_tid):
-                err, self.active_ll_matcher = matcher.get_error(), None
-                self._utf8_incremental_decoder().reset()
+                err, slot.active_ll_matcher = matcher.get_error(), None
+                slot.utf8_decoder.reset()
                 raise RuntimeError(
                     f"llguidance matcher rejected token {next_tid} ({self._decode_token_ids([next_tid])!r}): {err}"
                 )
             if matcher.is_stopped():
-                self.active_ll_matcher = None
+                slot.active_ll_matcher = None
         piece = self._decode_incremental_utf8_step(next_tid)
-        self._last_step_token_ids = [next_tid]
+        slot.last_step_token_ids = [next_tid]
         return next_tid, piece
 
     def consume_token(self, bank: Any, token_id: int) -> None:

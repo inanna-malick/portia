@@ -406,6 +406,7 @@ class PatchEvalAndOverlaySuite(unittest.TestCase):
         from tokenizers import AddedToken, Tokenizer, decoders, models, pre_tokenizers
         from worker_common.grammar import (
             INKLING_NATURAL_VOCAB_LIMIT,
+            SYNTHETIC_LLG_EOS_TOKEN,
             TOK_ENDOFTEXT_DEFAULT,
             _strip_reserved_special_tokens_json,
             build_ll_tokenizer,
@@ -526,7 +527,8 @@ class PatchEvalAndOverlaySuite(unittest.TestCase):
         stripped_obj = json.loads(_strip_reserved_special_tokens_json(raw_tok_json))
         self.assertNotIn("<|unused_199998|>", stripped_obj["model"]["vocab"])
         self.assertNotIn("<|unused_200050|>", stripped_obj["model"]["vocab"])
-        self.assertIn("<|endoftext|>", stripped_obj["model"]["vocab"])
+        self.assertNotIn("<|endoftext|>", stripped_obj["model"]["vocab"])
+        self.assertEqual(stripped_obj["model"]["vocab"][SYNTHETIC_LLG_EOS_TOKEN], TOK_ENDOFTEXT_DEFAULT)
         kept_added_ids = {int(e["id"]) for e in stripped_obj["added_tokens"]}
         self.assertEqual(kept_added_ids, {TOK_ENDOFTEXT_DEFAULT})
 
@@ -556,6 +558,87 @@ class PatchEvalAndOverlaySuite(unittest.TestCase):
         self.assertEqual(len(proxy.tokens), 61)
         self.assertEqual(proxy.eos_token_id, 60)
         self.assertTrue(all(tid in proxy.special_token_ids for tid in range(56, 61)))
+
+    def test_a2_p1_7_export_matched_sham_post_cast_bf16_polish_and_sparse_support(self) -> None:
+        from safetensors import safe_open
+        from inkling_lab.patch_eval import export_matched_sham
+
+        model, _, _ = build_miniature_inkling_components()
+        orig_gu4 = model.model.layers[23].mlp.experts.gate_up_proj[4].detach().cpu().to(torch.bfloat16)
+        orig_dn4 = model.model.layers[23].mlp.experts.down_proj[4].detach().cpu().to(torch.bfloat16)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+
+            # 1. Replacement overlay (`is_delta=False`) with both dense slice and sparse `16`-coord slice:
+            patch_repl = tmp_path / "patch_repl.safetensors"
+            sham_repl = tmp_path / "sham_repl.safetensors"
+            g = torch.Generator(device="cpu").manual_seed(1234)
+            dense_patch_gu = (orig_gu4.float() + torch.randn(orig_gu4.shape, generator=g) * 0.15).to(
+                torch.bfloat16
+            )
+            sparse_patch_dn = orig_dn4.clone()
+            flat_dn = sparse_patch_dn.view(-1)
+            for idx in range(16):
+                flat_dn[idx * 7] = (flat_dn[idx * 7].float() + 0.125 * ((-1.0) ** idx)).to(torch.bfloat16)
+
+            save_file(
+                {
+                    "layers.23.mlp.experts.4.gate_up_proj": dense_patch_gu,
+                    "layers.23.mlp.experts.4.down_proj": sparse_patch_dn,
+                },
+                str(patch_repl),
+            )
+            rec_repl = export_matched_sham(
+                patch_repl,
+                sham_repl,
+                model=model,
+                is_delta=False,
+                seed=77,
+                num_polish_iters=8,
+            )
+            self.assertLessEqual(rec_repl["max_norm_ratio_abs_err"], 0.001)
+            self.assertLessEqual(rec_repl["max_abs_cosine"], 0.0005)
+            self.assertEqual(rec_repl["tensors"]["layers.23.mlp.experts.4.down_proj"]["changed_coords"], 16)
+
+            with safe_open(str(sham_repl), framework="pt", device="cpu") as sf_sh:
+                for key, st_ref, pt_ref in (
+                    ("layers.23.mlp.experts.4.gate_up_proj", orig_gu4, dense_patch_gu),
+                    ("layers.23.mlp.experts.4.down_proj", orig_dn4, sparse_patch_dn),
+                ):
+                    sh_t = sf_sh.get_tensor(key)
+                    self.assertEqual(sh_t.dtype, torch.bfloat16)
+                    changed = st_ref != pt_ref
+                    self.assertTrue(torch.equal(sh_t[~changed], st_ref[~changed]))
+                    d_p = pt_ref[changed].double() - st_ref[changed].double()
+                    d_s = sh_t[changed].double() - st_ref[changed].double()
+                    nr = float((torch.linalg.vector_norm(d_s) / torch.linalg.vector_norm(d_p)).item())
+                    cs = float(
+                        (
+                            torch.dot(d_s, d_p)
+                            / (torch.linalg.vector_norm(d_s) * torch.linalg.vector_norm(d_p))
+                        ).item()
+                    )
+                    self.assertLessEqual(abs(nr - 1.0), 0.001)
+                    self.assertLessEqual(abs(cs), 0.0005)
+
+            # 2. Additive delta overlay (`is_delta=True`) both with `model=` and standalone (`model=None`):
+            patch_delta = tmp_path / "patch_delta.safetensors"
+            sham_delta = tmp_path / "sham_delta.safetensors"
+            delta_dn = torch.zeros_like(orig_dn4)
+            delta_dn[:4, :8] = torch.linspace(-0.25, 0.35, steps=32).reshape(4, 8).to(torch.bfloat16)
+            save_file({"layers.23.mlp.experts.4.down_proj": delta_dn}, str(patch_delta))
+
+            rec_delta = export_matched_sham(
+                patch_delta,
+                sham_delta,
+                model=model,
+                is_delta=True,
+                seed=91,
+                num_polish_iters=8,
+            )
+            self.assertLessEqual(rec_delta["max_norm_ratio_abs_err"], 0.001)
+            self.assertLessEqual(rec_delta["max_abs_cosine"], 0.0005)
 
 
 if __name__ == "__main__":

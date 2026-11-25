@@ -11,7 +11,6 @@ from typing import Any, Callable, Mapping, Sequence
 import torch
 
 from . import capture_lib as stress
-from . import semantic_nli_judge as nli_judge
 from .organ_compile import (
     _assert_zero_hooks,
     _restore_mounted_session,
@@ -20,6 +19,7 @@ from .organ_compile import (
     export_safetensors_any_scale,
     normalize_organ_recipe,
 )
+from .scoring import semantic_nli_judge as nli_judge
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_STRESS_BUNDLE_CANDIDATES: tuple[Path, ...] = (

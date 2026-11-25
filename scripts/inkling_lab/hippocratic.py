@@ -1,21 +1,25 @@
-"""`10`-Habitat Hippocratic Preflight & `0/113` `DeepSWE v1.1` Repo-Slug Firewall (`D2`).
+r"""`10`-Habitat Hippocratic Preflight & `0/113` `DeepSWE v1.1` Repo-Slug Firewall (`D2`, `J-8`).
 
 Evaluates base vs. patched `Inkling2Loop` checkpoints / `.safetensors` overlays / `CartridgeManifest`s
 across the canonical `10` habitats (`WarmConv, Literary, TechProse, Math, SQL, Python, Rust,
 TypeScript, Go, Shell`) under matched seeds:
 - Enforces a hard `0/113` `DeepSWE v1.1` task-ID and upstream repo-slug substring firewall.
-- Computes Shannon-entropy-weighted chain-rule $\overline{\mathrm{KL}}_H \le 10^{-3}$ nats per habitat
-  plus explicit `cot_truncated_pct`.
+- Reports both `ordinary_vocab_kl_h` (`< 199_998`) and `full_vocab_kl_h` (`< 200_058`) Shannon-entropy-weighted
+  chain-rule $\overline{\mathrm{KL}}_H \le 10^{-3}$ nats per habitat plus explicit `cot_truncated_pct`,
+  caching stock canary rollouts & teacher-forced reference logits across repeated evaluations (`J-8`).
 - Emits JSON matching Rust's `HippocraticPreflightReport` (`crates/portia-core/src/exo/lab_bridge.rs`).
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import gc
+import hashlib
 import json
 from pathlib import Path
 import re
+import threading
 from typing import Any
 
 import torch
@@ -25,6 +29,7 @@ from inkling_worker.deflation import shannon_entropy_weighted_kl
 from inkling_worker.engine import EXO_CHANNEL_TOKEN_IDS
 from inkling_worker.sidecar_banks import VisitStepSidecarBank
 from worker_common.banks import BASE_BANK, INKLING_2_MINI_3PASS
+from worker_common.grammar import INKLING_NATURAL_VOCAB_LIMIT
 from worker_common.inkling_loop_pass import patch_inkling_experts_sync_free
 
 from .capture_runner import (
@@ -435,6 +440,67 @@ def _teacher_forced_softcapped_logits(
         return logits[0, :, :unpadded_v].detach().float().cpu()
 
 
+FULL_VOCAB_LIMIT_DEFAULT: int = 200_058
+_MAX_STOCK_CANARY_CACHE_ENTRIES: int = 8
+_STOCK_CANARY_CACHE_LOCK = threading.RLock()
+_STOCK_CANARY_CACHE: OrderedDict[
+    str, dict[str, list[tuple[list[int], RolloutResult, torch.Tensor]]]
+] = OrderedDict()
+
+
+def clear_hippocratic_canary_cache() -> None:
+    """Clear cached stock `W_0` canary rollouts and teacher-forced reference logits."""
+    with _STOCK_CANARY_CACHE_LOCK:
+        _STOCK_CANARY_CACHE.clear()
+
+
+def _fast_stock_model_fingerprint(
+    model: torch.nn.Module,
+    tm: torch.nn.Module,
+    checkpoint_dir: Path | str | None,
+) -> str:
+    """Compute a `< 0.1 ms` structural + weight-sample fingerprint for `_STOCK_CANARY_CACHE` invalidation."""
+    h = hashlib.sha256()
+    if checkpoint_dir is not None:
+        p = Path(checkpoint_dir)
+        h.update(f"ckpt:{p.resolve() if p.exists() else p}:".encode("utf-8"))
+    h.update(f"tm_id:{id(tm)}:mod_id:{id(model)}:".encode("ascii"))
+
+    probe_tensors: list[tuple[str, torch.Tensor]] = []
+    norm_w = getattr(getattr(tm, "norm", None), "weight", None)
+    if isinstance(norm_w, torch.Tensor):
+        probe_tensors.append(("norm", norm_w))
+    layers = getattr(tm, "layers", None)
+    if layers is not None and len(layers) > 0:
+        for idx in (0, len(layers) - 1):
+            gw = getattr(getattr(getattr(layers[idx], "mlp", None), "gate", None), "weight", None)
+            if isinstance(gw, torch.Tensor):
+                probe_tensors.append((f"l{idx}_gate", gw))
+            gb = getattr(
+                getattr(getattr(layers[idx], "mlp", None), "gate", None),
+                "e_score_correction_bias",
+                None,
+            )
+            if isinstance(gb, torch.Tensor):
+                probe_tensors.append((f"l{idx}_bias", gb))
+            exp_mod = getattr(getattr(layers[idx], "mlp", None), "experts", None)
+            dn = getattr(exp_mod, "down_proj", None)
+            if isinstance(dn, torch.Tensor) and dn.numel() > 0:
+                probe_tensors.append((f"l{idx}_dn0", dn.reshape(-1)[:64]))
+    emb_w = getattr(getattr(tm, "embed_tokens", None), "weight", None)
+    if isinstance(emb_w, torch.Tensor) and emb_w.numel() > 0:
+        probe_tensors.append(("emb_head", emb_w.reshape(-1)[:64]))
+    lm_w = getattr(getattr(model, "lm_head", None), "weight", None)
+    if isinstance(lm_w, torch.Tensor) and lm_w.numel() > 0:
+        probe_tensors.append(("lm_head", lm_w.reshape(-1)[:64]))
+
+    for label, t in probe_tensors:
+        sample = t.detach().reshape(-1)[:64].contiguous().view(torch.uint8).cpu().numpy()
+        h.update(f"{label}:{t.data_ptr()}:{t.dtype}:{tuple(int(x) for x in t.shape)}:".encode("ascii"))
+        h.update(memoryview(sample))
+    return h.hexdigest()
+
+
 def _max_step_kl_nats(logits_p: torch.Tensor, logits_q: torch.Tensor) -> float:
     log_p = F.log_softmax(logits_p.double(), dim=-1)
     log_q = F.log_softmax(logits_q.double(), dim=-1)
@@ -459,10 +525,17 @@ def run_hippocratic_preflight(
     effort: float = 0.99,
     seed: int = 42,
     kl_budget_nats: float = DEFAULT_KL_H_BUDGET_NATS,
+    kl_gate_domain: str = "ordinary",
+    cache_stock_canaries: bool = True,
     out_json_path: Path | str | None = None,
 ) -> dict[str, Any]:
-    """Run the `10`-Habitat Hippocratic Preflight (`KL_H <= 1e-3` nats + `0/113` `DeepSWE` firewall)
-    and emit `HippocraticPreflightReport` JSON."""
+    """Run the `10`-Habitat Hippocratic Preflight (`KL_H <= 1e-3` nats + `0/113` `DeepSWE` firewall),
+    reporting both `ordinary_vocab_kl_h` (`< 199_998`) and `full_vocab_kl_h` (`< 200_058`) with cached
+    stock canary logits (`J-8`), and emit `HippocraticPreflightReport` JSON."""
+    if kl_gate_domain not in ("ordinary", "full", "both"):
+        raise ValueError(
+            f"kl_gate_domain must be 'ordinary', 'full', or 'both', got {kl_gate_domain!r}"
+        )
     suite = (
         {str(k): [str(p) for p in v] for k, v in habitat_prompts.items()}
         if habitat_prompts is not None
@@ -480,37 +553,73 @@ def run_hippocratic_preflight(
         base_patch_handle = patch_inkling_experts_sync_free(model)
 
     assert_zero_forward_hooks(model, "run_hippocratic_preflight::entry")
+    tm_stock, cfg_stock = unwrap_inkling_text_model(model)
+    unpadded_v = int(
+        getattr(cfg_stock, "unpadded_vocab_size", getattr(cfg_stock, "vocab_size", FULL_VOCAB_LIMIT_DEFAULT))
+    )
 
-    # Step 1: Base W_0 matched-seed rollouts & teacher-forced reference logits across all habitats:
-    base_traces: dict[str, list[tuple[list[int], RolloutResult, torch.Tensor]]] = {}
-    global_prompt_idx = 0
-    for hab_name, prompts in suite.items():
-        hab_list: list[tuple[list[int], RolloutResult, torch.Tensor]] = []
-        for p_text in prompts:
-            p_ids = encode_prompt_for_inkling(tokenizer, prompt_wire=p_text, effort=effort)
-            roll = run_zero_hook_rollout(
-                model,
-                tokenizer,
-                p_ids,
-                max_new_tokens=max_new_tokens,
-                seed=seed + global_prompt_idx,
-                effort=effort,
-            )
-            global_prompt_idx += 1
-            ref_logits = _teacher_forced_softcapped_logits(
-                model, roll.full_token_ids, len(roll.prompt_token_ids)
-            )
-            hab_list.append((p_ids, roll, ref_logits))
-        base_traces[hab_name] = hab_list
+    canary_key = json.dumps(
+        {
+            "model_fp": _fast_stock_model_fingerprint(model, tm_stock, checkpoint_dir),
+            "suite": suite,
+            "max_new_tokens": int(max_new_tokens),
+            "effort": round(float(effort), 6),
+            "seed": int(seed),
+            "unpadded_v": unpadded_v,
+        },
+        sort_keys=True,
+    )
+
+    # Step 1: Base W_0 matched-seed rollouts & teacher-forced reference logits across all habitats (cached across calls):
+    stock_cache_hit = False
+    base_traces: dict[str, list[tuple[list[int], RolloutResult, torch.Tensor]]] | None = None
+    if cache_stock_canaries:
+        with _STOCK_CANARY_CACHE_LOCK:
+            cached_entry = _STOCK_CANARY_CACHE.get(canary_key)
+            if cached_entry is not None:
+                _STOCK_CANARY_CACHE.move_to_end(canary_key)
+                base_traces = cached_entry
+                stock_cache_hit = True
+
+    if base_traces is None:
+        computed_traces: dict[str, list[tuple[list[int], RolloutResult, torch.Tensor]]] = {}
+        global_prompt_idx = 0
+        for hab_name, prompts in suite.items():
+            hab_list: list[tuple[list[int], RolloutResult, torch.Tensor]] = []
+            for p_text in prompts:
+                p_ids = encode_prompt_for_inkling(tokenizer, prompt_wire=p_text, effort=effort)
+                roll = run_zero_hook_rollout(
+                    model,
+                    tokenizer,
+                    p_ids,
+                    max_new_tokens=max_new_tokens,
+                    seed=seed + global_prompt_idx,
+                    effort=effort,
+                )
+                global_prompt_idx += 1
+                ref_logits = _teacher_forced_softcapped_logits(
+                    model, roll.full_token_ids, len(roll.prompt_token_ids)
+                )
+                hab_list.append((p_ids, roll, ref_logits))
+            computed_traces[hab_name] = hab_list
+        base_traces = computed_traces
+        if cache_stock_canaries:
+            with _STOCK_CANARY_CACHE_LOCK:
+                _STOCK_CANARY_CACHE[canary_key] = computed_traces
+                while len(_STOCK_CANARY_CACHE) > _MAX_STOCK_CANARY_CACHE_ENTRIES:
+                    _STOCK_CANARY_CACHE.popitem(last=False)
 
     # Step 2: Evaluate patched model / overlay / cartridge under matched seeds:
     def _eval_against(
         target_model: torch.nn.Module,
         sc_bank: Any = None,
         act_bank: str = "Base",
-    ) -> tuple[list[dict[str, Any]], float, float, float]:
+    ) -> tuple[list[dict[str, Any]], float, float, float, float, float]:
+        assert base_traces is not None
         hab_results: list[dict[str, Any]] = []
-        overall_max_kl_h = 0.0
+        overall_max_ord_kl_h = 0.0
+        overall_max_full_kl_h = 0.0
+        overall_max_gate_kl_h = 0.0
         total_prompts = 0
         total_cot_trunc = 0
         p_cursor = 0
@@ -519,7 +628,8 @@ def run_hippocratic_preflight(
         for hab_name, traces in base_traces.items():
             hab_base_cat: list[torch.Tensor] = []
             hab_patch_cat: list[torch.Tensor] = []
-            hab_max_kl = 0.0
+            hab_max_ord_kl = 0.0
+            hab_max_full_kl = 0.0
             hab_trunc = 0
             hab_toks = 0
 
@@ -531,12 +641,21 @@ def run_hippocratic_preflight(
                     sidecar_bank=sc_bank,
                     active_bank=act_bank,
                 )
-                prompt_kl_h = float(shannon_entropy_weighted_kl(base_logits, patch_logits).item())
-                step_max = _max_step_kl_nats(base_logits, patch_logits)
-                hab_max_kl = max(hab_max_kl, prompt_kl_h, step_max)
-                hab_base_cat.append(base_logits)
-                hab_patch_cat.append(patch_logits)
-                all_coda_patch_logits.append(patch_logits)
+                v_cols = min(int(base_logits.shape[-1]), int(patch_logits.shape[-1]))
+                ord_cols = min(INKLING_NATURAL_VOCAB_LIMIT, v_cols)
+                full_cols = min(FULL_VOCAB_LIMIT_DEFAULT, v_cols)
+
+                b_ord, q_ord = base_logits[:, :ord_cols], patch_logits[:, :ord_cols]
+                b_full, q_full = base_logits[:, :full_cols], patch_logits[:, :full_cols]
+
+                p_ord_kl = float(shannon_entropy_weighted_kl(b_ord, q_ord).item())
+                p_full_kl = float(shannon_entropy_weighted_kl(b_full, q_full).item())
+                hab_max_ord_kl = max(hab_max_ord_kl, p_ord_kl, _max_step_kl_nats(b_ord, q_ord))
+                hab_max_full_kl = max(hab_max_full_kl, p_full_kl, _max_step_kl_nats(b_full, q_full))
+
+                hab_base_cat.append(base_logits[:, :v_cols])
+                hab_patch_cat.append(patch_logits[:, :v_cols])
+                all_coda_patch_logits.append(patch_logits[:, :v_cols])
                 hab_toks += int(base_logits.shape[0])
 
                 patch_roll = run_zero_hook_rollout(
@@ -558,18 +677,43 @@ def run_hippocratic_preflight(
 
             cat_b = torch.cat(hab_base_cat, dim=0)
             cat_q = torch.cat(hab_patch_cat, dim=0)
-            mean_kl_h = float(shannon_entropy_weighted_kl(cat_b, cat_q).item())
-            overall_max_kl_h = max(overall_max_kl_h, mean_kl_h)
+            ord_dim = min(INKLING_NATURAL_VOCAB_LIMIT, int(cat_b.shape[-1]))
+            full_dim = min(FULL_VOCAB_LIMIT_DEFAULT, int(cat_b.shape[-1]))
+            mean_ord_kl_h = float(shannon_entropy_weighted_kl(cat_b[:, :ord_dim], cat_q[:, :ord_dim]).item())
+            mean_full_kl_h = float(
+                shannon_entropy_weighted_kl(cat_b[:, :full_dim], cat_q[:, :full_dim]).item()
+            )
+            max_ord_kl_h = max(hab_max_ord_kl, mean_ord_kl_h)
+            max_full_kl_h = max(hab_max_full_kl, mean_full_kl_h)
+
+            if kl_gate_domain == "ordinary":
+                gate_mean_kl = mean_ord_kl_h
+                gate_max_kl = max_ord_kl_h
+            elif kl_gate_domain == "full":
+                gate_mean_kl = mean_full_kl_h
+                gate_max_kl = max_full_kl_h
+            else:
+                gate_mean_kl = max(mean_ord_kl_h, mean_full_kl_h)
+                gate_max_kl = max(max_ord_kl_h, max_full_kl_h)
+
+            overall_max_ord_kl_h = max(overall_max_ord_kl_h, mean_ord_kl_h)
+            overall_max_full_kl_h = max(overall_max_full_kl_h, mean_full_kl_h)
+            overall_max_gate_kl_h = max(overall_max_gate_kl_h, gate_mean_kl)
+
             trunc_pct = (100.0 * hab_trunc / len(traces)) if traces else 0.0
-            hab_ok = fw_audit.clean and (mean_kl_h <= kl_budget_nats)
+            hab_ok = fw_audit.clean and (gate_mean_kl <= kl_budget_nats)
 
             hab_results.append(
                 {
                     "habitat": hab_name,
                     "num_prompts": len(traces),
                     "num_tokens": hab_toks,
-                    "mean_weighted_kl_nats": mean_kl_h,
-                    "max_weighted_kl_nats": max(hab_max_kl, mean_kl_h),
+                    "ordinary_vocab_kl_h": mean_ord_kl_h,
+                    "full_vocab_kl_h": mean_full_kl_h,
+                    "max_ordinary_vocab_kl_h": max_ord_kl_h,
+                    "max_full_vocab_kl_h": max_full_kl_h,
+                    "mean_weighted_kl_nats": gate_mean_kl,
+                    "max_weighted_kl_nats": gate_max_kl,
                     "cot_truncated_pct": trunc_pct,
                     "passed": hab_ok,
                 }
@@ -585,12 +729,26 @@ def run_hippocratic_preflight(
                 exo_spread = float((coda_exo.max() - coda_exo.min()).item())
 
         overall_trunc_pct = (100.0 * total_cot_trunc / total_prompts) if total_prompts > 0 else 0.0
-        return hab_results, overall_max_kl_h, overall_trunc_pct, exo_spread
+        return (
+            hab_results,
+            overall_max_gate_kl_h,
+            overall_max_ord_kl_h,
+            overall_max_full_kl_h,
+            overall_trunc_pct,
+            exo_spread,
+        )
 
     try:
         if patched_model is not None:
             with patch_inkling_experts_sync_free(patched_model):
-                habitats_out, max_kl_h, trunc_pct_all, exo_13_spread = _eval_against(patched_model)
+                (
+                    habitats_out,
+                    max_kl_h,
+                    ord_kl_h,
+                    full_kl_h,
+                    trunc_pct_all,
+                    exo_13_spread,
+                ) = _eval_against(patched_model)
             assert_zero_forward_hooks(patched_model, "run_hippocratic_preflight::exit_patched")
         elif patched_checkpoint_dir is not None:
             if base_patch_handle is not None:
@@ -604,7 +762,14 @@ def run_hippocratic_preflight(
                 torch.cuda.empty_cache()
             p_mod, _ = load_inkling_model_and_tokenizer(patched_checkpoint_dir)
             try:
-                habitats_out, max_kl_h, trunc_pct_all, exo_13_spread = _eval_against(p_mod)
+                (
+                    habitats_out,
+                    max_kl_h,
+                    ord_kl_h,
+                    full_kl_h,
+                    trunc_pct_all,
+                    exo_13_spread,
+                ) = _eval_against(p_mod)
                 assert_zero_forward_hooks(p_mod, "run_hippocratic_preflight::exit_patched_ckpt")
             finally:
                 del p_mod
@@ -613,7 +778,14 @@ def run_hippocratic_preflight(
                     torch.cuda.empty_cache()
         elif patch_safetensors_path is not None:
             with InMemorySafetensorsOverlayGuard(model, patch_safetensors_path, is_delta=is_delta):
-                habitats_out, max_kl_h, trunc_pct_all, exo_13_spread = _eval_against(model)
+                (
+                    habitats_out,
+                    max_kl_h,
+                    ord_kl_h,
+                    full_kl_h,
+                    trunc_pct_all,
+                    exo_13_spread,
+                ) = _eval_against(model)
         elif cartridge_manifest_path is not None:
             tm, text_cfg = unwrap_inkling_text_model(model)
             d_model = int(getattr(text_cfg, "hidden_size", 64))
@@ -630,13 +802,25 @@ def run_hippocratic_preflight(
             try:
                 # Evaluate natural non-tool prose strictly under phase-aware `"OrientTrunk"` / `"ExoRole:*"` / `"Base"`
                 # (NEVER `available_banks[0]`, which could be an active tool bank like `"ExoPayload:edit"`!):
-                habitats_out, max_kl_h, trunc_pct_all, exo_13_spread = _eval_against(
-                    model, sc_bank=sc_bank, act_bank="auto"
-                )
+                (
+                    habitats_out,
+                    max_kl_h,
+                    ord_kl_h,
+                    full_kl_h,
+                    trunc_pct_all,
+                    exo_13_spread,
+                ) = _eval_against(model, sc_bank=sc_bank, act_bank="auto")
             finally:
                 sc_bank.unbind_model()
         else:
-            habitats_out, max_kl_h, trunc_pct_all, exo_13_spread = _eval_against(model)
+            (
+                habitats_out,
+                max_kl_h,
+                ord_kl_h,
+                full_kl_h,
+                trunc_pct_all,
+                exo_13_spread,
+            ) = _eval_against(model)
     finally:
         if base_patch_handle is not None:
             base_patch_handle.unpatch()
@@ -651,9 +835,12 @@ def run_hippocratic_preflight(
     )
     report: dict[str, Any] = {
         "habitats": habitats_out,
+        "ordinary_vocab_kl_h": ord_kl_h,
+        "full_vocab_kl_h": full_kl_h,
         "max_weighted_kl_nats": max_kl_h,
         "cot_truncated_pct": trunc_pct_all,
         "exo_13_channel_logit_spread": exo_13_spread,
+        "stock_canary_cache_hit": stock_cache_hit,
         "deepswe_firewall_clean": fw_audit.clean,
         "passed": passed_all,
     }

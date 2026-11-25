@@ -528,7 +528,8 @@ class InklingStepBatcherAndHttpDaemonTests(unittest.TestCase):
                     cart_sha = put_blob_checked(client, json.dumps(sample_cartridge_manifest(64)).encode("utf-8"))
                     mount_r = client.post("/rpc", json={"op": "reload_cartridge_bundle", "cartridge_blob_sha256": cart_sha}).json()
                     self.assertTrue(mount_r["provenance"]["cartridge_mounted"])
-                    self.assertFalse(
+                    self.assertTrue(engine.sidecar_bank.has_embed_overlay)
+                    self.assertTrue(
                         torch.equal(model.model.embed_tokens.weight[tok_read].detach().view(torch.uint8), orig_param_bytes["model.embed_tokens.weight"][tok_read])
                     )
 

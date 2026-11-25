@@ -1,9 +1,15 @@
-"""Canonical `CartridgeBank` and `LoopSiteCoord` (`"22"` / `"17@2"`) wire parsers (`ADR-01`, `ADR-02`, `ADR-03`, `ADR-10`)."""
+"""Canonical `CartridgeBank` and `LoopSiteCoord` (`"22"` / `"17@2"`) wire parsers and shared KV/cartridge helpers (`ADR-01`, `ADR-02`, `ADR-03`, `ADR-10`)."""
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass
 from enum import StrEnum
+import math
+import os
+from pathlib import Path
 from typing import Any
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
 
 MAX_WIRE_LAYER_INDEX: int = 1024
 MAX_WIRE_VISIT_INDEX: int = 64
@@ -13,6 +19,12 @@ INKLING_2_MINI_GLOBAL_VISITS: tuple[int, ...] = (5, 11, 17, 23, 29, 35, 41, 47)
 
 BASE_BANK: str = "Base"
 ORIENT_TRUNK_BANK: str = "OrientTrunk"
+
+_BS = list(range(33, 127)) + list(range(161, 173)) + list(range(174, 256))
+_EXTRA_BS = [b for b in range(256) if b not in _BS]
+_GPT2_UNICODE_TO_BYTE: dict[str, int] = {
+    chr(c): b for b, c in zip(_BS + _EXTRA_BS, _BS + [256 + i for i in range(len(_EXTRA_BS))])
+}
 
 
 class AnchorKind(StrEnum):
@@ -63,6 +75,204 @@ EXO_13_CHANNELS: frozenset[str] = frozenset(
         "python",
     }
 )
+
+
+def _is_canonical_layer_key(raw: Any) -> bool:
+    """Match Rust `portia_compiler::wire::layer::parse_canonical_layer_key` (`"0"` or `[1-9][0-9]*` in `0..1024`)."""
+    if not isinstance(raw, str) or not raw or not raw.isascii() or not raw.isdigit():
+        return False
+    if len(raw) > 1 and raw.startswith("0"):
+        return False
+    return 0 <= int(raw) < MAX_WIRE_LAYER_INDEX
+
+
+def cartridge_family(raw: dict[str, Any]) -> str | None:
+    """Resolve and validate unified cartridge model-family provenance across header/top-level fields."""
+    hdr = raw.get("header") if isinstance(raw.get("header"), dict) else {}
+    h_compat = hdr.get("checkpoint_compatibility") if isinstance(hdr.get("checkpoint_compatibility"), dict) else {}
+    t_compat = raw.get("checkpoint_compatibility") if isinstance(raw.get("checkpoint_compatibility"), dict) else {}
+    cands = (
+        hdr.get("model_family"),
+        h_compat.get("canonical_model_family"),
+        t_compat.get("canonical_model_family"),
+        raw.get("model_family"),
+        raw.get("model_id"),
+    )
+    ids = [v for v in cands if v is not None]
+    if any(not isinstance(v, str) or not v.strip() for v in ids) or len(set(ids)) > 1:
+        raise ValueError("Conflicting or empty cartridge identities across header / checkpoint_compatibility / model_id")
+    return ids[0] if ids else None
+
+
+def _load_explicit_cartridge_file(cartridge_arg: str | None) -> Path | None:
+    """Resolve explicit `--cartridge-json` or `$PORTIA_CARTRIDGE_JSON` file path."""
+    raw = cartridge_arg if cartridge_arg is not None else os.environ.get("PORTIA_CARTRIDGE_JSON")
+    if raw is None or not raw.strip() or raw.strip().lower() == "none":
+        return None
+    cand = Path(raw.strip())
+    if not cand.is_absolute() and not cand.is_file() and (rc := _REPO_ROOT / cand).is_file():
+        return rc
+    if cand.is_file():
+        return cand
+    raise FileNotFoundError(f"Cartridge JSON file not found: {raw!r}")
+
+
+def validate_mlp_bundle_tensors(raw: dict[str, Any], *, d_model: int, base_m: int, num_layers: int) -> None:
+    """Validate every mounted MLP slot entry's dimensions, bounds, non-overlap, and finite weights."""
+    cartridge_family(raw)
+    capacity = raw.get("widened_slots")
+    if not isinstance(capacity, int) or isinstance(capacity, bool) or not 1 <= capacity <= 128:
+        raise ValueError("Invalid widened_slots: expected 1..128")
+    hdr = raw.get("header") or {}
+    if raw.get("base_intermediate_size", base_m) != base_m or hdr.get("base_intermediate_size", base_m) != base_m:
+        raise ValueError("Cartridge base_intermediate_size does not match model")
+    if any(k in hdr and hdr[k] != d_model for k in ("hidden_dim", "d_model")):
+        raise ValueError("Cartridge hidden_dim / d_model does not match model")
+    bank_map, permanent = raw.get("banks", {}), raw.get("permanent_static", {})
+    mode_grammars = raw.get("mode_grammars")
+    if not isinstance(bank_map, dict) or not isinstance(permanent, dict):
+        raise ValueError("banks and permanent_static must be layer maps")
+    if mode_grammars is not None and not isinstance(mode_grammars, dict):
+        raise ValueError("mode_grammars must be an object when present")
+    seen_banks: set[str] = set()
+    bank_items: list[tuple[str, Any]] = []
+    for raw_bank_name, lmap in bank_map.items():
+        canon_bank = canonical_manifest_bank(raw_bank_name)
+        if canon_bank in seen_banks:
+            raise ValueError(f"Duplicate canonical bank key {canon_bank!r} in banks map")
+        seen_banks.add(canon_bank)
+        bank_items.append((canon_bank, lmap))
+    bank_items.append(("__permanent_static__", permanent))
+    occupied: dict[tuple[str, int], set[int]] = {}
+    entry_count = 0
+    for bank, layers in bank_items:
+        if not isinstance(layers, dict):
+            raise ValueError(f"Cartridge bank {bank!r} must be a layer map")
+        for layer, entries in layers.items():
+            if not _is_canonical_layer_key(layer) or not 0 <= int(layer) < num_layers:
+                raise ValueError(f"Invalid layer {layer!r} for {num_layers} model layers")
+            slots = occupied.setdefault((bank, int(layer)), set())
+            for entry in entries if isinstance(entries, list) else [entries]:
+                entry_count += 1
+                if not isinstance(entry, dict):
+                    raise ValueError("Cartridge slot entries must be objects")
+                lo, hi = entry.get("slot_lo"), entry.get("slot_hi")
+                if any(not isinstance(x, int) or isinstance(x, bool) for x in (lo, hi)) or not base_m <= lo < hi <= base_m + capacity:  # type: ignore[operator]
+                    raise ValueError("Cartridge slot outside declared widened bounds")
+                if slots.intersection(range(lo, hi)):  # type: ignore[arg-type]
+                    raise ValueError("Overlapping slots in cartridge bank")
+                slots.update(range(lo, hi))  # type: ignore[arg-type]
+                for key, rows, cols in (("w_gate", hi - lo, d_model), ("w_up", hi - lo, d_model), ("w_down", d_model, hi - lo)):  # type: ignore[operator]
+                    vals = entry.get(key)
+                    if not isinstance(vals, list) or len(vals) != rows or any(not isinstance(r, list) or len(r) != cols for r in vals):
+                        raise ValueError(f"Invalid dimensions for {key}")
+                    if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) for r in vals for v in r):
+                        raise ValueError(f"Nonfinite or invalid weight in {key}")
+    if not entry_count:
+        raise ValueError("Empty executable cartridge")
+    if any(b != "__permanent_static__" and s.intersection(occupied.get(("__permanent_static__", l), set())) for (b, l), s in occupied.items()):
+        raise ValueError("Permanent static and dynamic slots overlap")
+
+
+def _normalize_kv_slot_id(raw_slot: Any) -> str:
+    if raw_slot is None:
+        return "default"
+    text = str(raw_slot).strip()
+    return text if text else "default"
+
+
+def _iter_object_slot_names(cls: type) -> list[str]:
+    names: list[str] = []
+    for base in cls.__mro__:
+        raw_slots = getattr(base, "__slots__", ())
+        if isinstance(raw_slots, str):
+            raw_slots = (raw_slots,)
+        for slot_name in raw_slots:
+            if slot_name not in ("__dict__", "__weakref__") and slot_name not in names:
+                names.append(slot_name)
+    return names
+
+
+def _clone_cache_value(val: Any, memo: dict[int, Any]) -> Any:
+    if val is None or isinstance(val, (bool, int, float, complex, str, bytes, type)):
+        return val
+    mod_cls_name = type(val).__name__
+    if mod_cls_name.endswith("Config") or callable(getattr(val, "parameters", None)):
+        return val
+    if callable(getattr(val, "detach", None)) and callable(getattr(val, "clone", None)):
+        return val.detach().clone()
+    obj_id = id(val)
+    if obj_id in memo:
+        return memo[obj_id]
+    if isinstance(val, list):
+        out_list: list[Any] = []
+        memo[obj_id] = out_list
+        out_list.extend(_clone_cache_value(item, memo) for item in val)
+        return out_list
+    if isinstance(val, tuple):
+        items = [_clone_cache_value(item, memo) for item in val]
+        if type(val) is tuple:
+            out_tuple: Any = tuple(items)
+        elif hasattr(val, "_fields"):
+            out_tuple = type(val)(*items)
+        else:
+            out_tuple = type(val)(items)
+        memo[obj_id] = out_tuple
+        return out_tuple
+    if isinstance(val, dict):
+        if type(val) is dict:
+            out_dict: Any = {}
+        else:
+            out_dict = copy.copy(val)
+            out_dict.clear()
+        memo[obj_id] = out_dict
+        for k, v in val.items():
+            out_dict[_clone_cache_value(k, memo)] = _clone_cache_value(v, memo)
+        return out_dict
+    if isinstance(val, set):
+        out_set: set[Any] = set()
+        memo[obj_id] = out_set
+        for item in val:
+            out_set.add(_clone_cache_value(item, memo))
+        return out_set
+    if isinstance(val, frozenset):
+        out_fset = frozenset(_clone_cache_value(item, memo) for item in val)
+        memo[obj_id] = out_fset
+        return out_fset
+    if isinstance(val, bytearray):
+        out_ba = bytearray(val)
+        memo[obj_id] = out_ba
+        return out_ba
+    slot_names = _iter_object_slot_names(type(val))
+    has_dict = hasattr(val, "__dict__")
+    if not has_dict and not slot_names:
+        try:
+            return copy.copy(val)
+        except TypeError:
+            return val
+    try:
+        cloned_obj = copy.copy(val)
+    except Exception:
+        cloned_obj = object.__new__(type(val))
+    if cloned_obj is val:
+        cloned_obj = object.__new__(type(val))
+    memo[obj_id] = cloned_obj
+    if has_dict:
+        for attr_k, attr_v in val.__dict__.items():
+            cloned_obj.__dict__[attr_k] = _clone_cache_value(attr_v, memo)
+    for slot_name in slot_names:
+        if hasattr(val, slot_name):
+            object.__setattr__(
+                cloned_obj, slot_name, _clone_cache_value(getattr(val, slot_name), memo)
+            )
+    return cloned_obj
+
+
+def _clone_past_key_values(pkv: Any) -> Any:
+    """Deep-clone `past_key_values` (`Cache` or tuples) with zero shared tensor storage."""
+    if pkv is None:
+        return None
+    return _clone_cache_value(pkv, {})
 
 
 def _canonicalize_mode_token(raw_mode: str, prefix: str = "ModePayload") -> str | None:
