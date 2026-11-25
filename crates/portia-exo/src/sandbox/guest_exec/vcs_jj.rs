@@ -59,6 +59,33 @@ fn commit_tx(
     tx.commit(description).map_err(|e| vcs_err(ctx, e))
 }
 
+fn rewrite_commit_avoiding_git_sec_collision<F>(
+    mut_repo: &mut jj_lib::repo::MutableRepo,
+    wc_commit: &Commit,
+    ctx: &'static str,
+    mut configure: F,
+) -> VcsResult<Commit>
+where
+    F: for<'a> FnMut(
+        jj_lib::commit_builder::CommitBuilder<'a>,
+    ) -> jj_lib::commit_builder::CommitBuilder<'a>,
+{
+    for sec_bump in 0i64..16 {
+        let mut builder = configure(mut_repo.rewrite_commit(wc_commit));
+        if sec_bump > 0 {
+            let mut sig = builder.committer().clone();
+            sig.timestamp.timestamp.0 = sig.timestamp.timestamp.0.saturating_add(sec_bump * 1000);
+            builder = builder.set_committer(sig);
+        }
+        match builder.write() {
+            Ok(commit) => return Ok(commit),
+            Err(err) if sec_bump < 15 && err.to_string().contains("already exists") => continue,
+            Err(err) => return Err(vcs_err(ctx, err)),
+        }
+    }
+    Err(format!("{ctx}: exhausted committer timestamp collision retries"))
+}
+
 fn build_user_settings() -> VcsResult<UserSettings> {
     let mut config = StackedConfig::with_defaults();
     let layer = ConfigLayer::parse(ConfigSource::CommandArg, EXO_USER_SETTINGS_TOML)
@@ -317,12 +344,12 @@ fn snapshot_workspace(
 
     if new_tree_id != *wc_commit.tree_id() {
         let mut tx = repo.start_transaction();
-        let rewritten = tx
-            .repo_mut()
-            .rewrite_commit(&wc_commit)
-            .set_tree_id(new_tree_id)
-            .write()
-            .map_err(|e| vcs_err("rewrite working-copy commit on snapshot", e))?;
+        let rewritten = rewrite_commit_avoiding_git_sec_collision(
+            tx.repo_mut(),
+            &wc_commit,
+            "rewrite working-copy commit on snapshot",
+            |b| b.set_tree_id(new_tree_id.clone()),
+        )?;
         repo = commit_tx(tx, "commit snapshot transaction", "snapshot working copy")?;
         wc_commit = workspace_wc_commit(&repo, &ws_name).unwrap_or(rewritten);
     }
@@ -829,6 +856,7 @@ fn op_init_or_attach(
     explicit_base_git_rev: Option<&str>,
     root_slug: &str,
 ) -> VcsResult<VcsGuestReply> {
+    super::standalone_vcs::ensure_guest_or_sandbox_vcs_ownership(repo_root)?;
     let git_repo = open_git_repo_lenient(repo_root)?;
     let git_dir = git_repo.path().to_path_buf();
     ensure_git_info_exclude(&git_dir)?;
@@ -1137,12 +1165,13 @@ fn op_restore_workspace_to_commit(
     let from_commit = load_commit_ensuring_imported(&repo, commit_id, "restore_from")?;
 
     let mut tx = repo.start_transaction();
-    let new_wc = tx
-        .repo_mut()
-        .rewrite_commit(&wc_commit)
-        .set_tree_id(from_commit.tree_id().clone())
-        .write()
-        .map_err(|e| vcs_err("rewrite wc_commit during restore", e))?;
+    let target_tree_id = from_commit.tree_id().clone();
+    let new_wc = rewrite_commit_avoiding_git_sec_collision(
+        tx.repo_mut(),
+        &wc_commit,
+        "rewrite wc_commit during restore",
+        |b| b.set_tree_id(target_tree_id.clone()),
+    )?;
     let new_repo = commit_tx(tx, "commit restore transaction", "restore workspace to commit")?;
     let updated_wc = workspace_wc_commit(&new_repo, ws.workspace_name()).unwrap_or(new_wc);
     ws.check_out(new_repo.op_id().clone(), None, &updated_wc)
@@ -1250,12 +1279,12 @@ fn op_seal_checkpoint_commit(
     let ws_name = ws.workspace_name().to_owned();
 
     let mut tx = repo.start_transaction();
-    let sealed = tx
-        .repo_mut()
-        .rewrite_commit(&wc_commit)
-        .set_description(message)
-        .write()
-        .map_err(|e| vcs_err("write sealed checkpoint commit", e))?;
+    let sealed = rewrite_commit_avoiding_git_sec_collision(
+        tx.repo_mut(),
+        &wc_commit,
+        "write sealed checkpoint commit",
+        |b| b.set_description(message),
+    )?;
     tx.repo_mut()
         .rebase_descendants()
         .map_err(|e| vcs_err("rebase descendants on seal_checkpoint", e))?;
@@ -2229,6 +2258,13 @@ pub(super) fn exec_vcs_op(repo_root: &Path, op: VcsGuestOp) -> VcsGuestReply {
         VcsGuestOp::FinalizeToGitHead => "finalize_to_git_head",
         VcsGuestOp::CheckoutWorkspace { .. } => "checkout_workspace",
     };
+
+    if let Err(detail) = super::standalone_vcs::ensure_guest_or_sandbox_vcs_ownership(repo_root) {
+        return VcsGuestReply::Error {
+            op: op_label.to_string(),
+            detail,
+        };
+    }
 
     let res = match op {
         VcsGuestOp::InitOrAttach {

@@ -2551,3 +2551,263 @@ async fn disposable_flight_clone_measured_opcode_logits_fork_pause_resume_and_ca
     assert!(!operator_repo.join(".jj").exists());
     assert!(!operator_repo.join(EXO_SANDBOX_SENTINEL_FILENAME).exists());
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn flight_start_and_fork_over_linked_git_worktree_preserve_host_worktree_index_head_and_refs_byte_exact()
+{
+    use portia_exo::sandbox::{
+        verify_sandbox_vcs_ownership, ExoSandboxSentinelV2, EXO_SANDBOX_SENTINEL_FILENAME,
+        EXO_SANDBOX_SENTINEL_SCHEMA_V2,
+    };
+    use portia_exo::{CommitRequest, DisposableSandboxDir, FlightWorkspaceSource};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let main_repo = tmp.path().join("main_repo");
+    std::fs::create_dir_all(main_repo.join("src")).unwrap();
+    run_git(&main_repo, &["init", "-q", "-b", "main"]);
+    std::fs::write(main_repo.join(".gitignore"), "/target/\n").unwrap();
+    std::fs::write(main_repo.join("src/calc.py"), "X = 1\n").unwrap();
+    run_git(&main_repo, &["add", "."]);
+    run_git(&main_repo, &["commit", "-q", "-m", "c1 main"]);
+    let main_c1 = run_git(&main_repo, &["rev-parse", "HEAD"]);
+
+    let linked_wt = tmp.path().join("linked_wt");
+    run_git(
+        &main_repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat/wt-flight",
+            linked_wt.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        std::fs::symlink_metadata(linked_wt.join(".git"))
+            .unwrap()
+            .file_type()
+            .is_file(),
+        "linked worktree .git must be a gitdir pointer file"
+    );
+
+    std::fs::write(linked_wt.join("src/calc.py"), "X = 10\n").unwrap();
+    run_git(&linked_wt, &["add", "src/calc.py"]);
+    run_git(&linked_wt, &["commit", "-q", "-m", "c2 wt"]);
+    let wt_c2 = run_git(&linked_wt, &["rev-parse", "HEAD"]);
+    assert_ne!(main_c1, wt_c2);
+
+    // Stage an uncommitted modification in `<linked_wt>`'s Git index + leave unstaged WIP + `target/`:
+    std::fs::write(linked_wt.join("src/calc.py"), "X = 777 # staged\n").unwrap();
+    run_git(&linked_wt, &["add", "src/calc.py"]);
+    std::fs::write(linked_wt.join("src/calc.py"), "X = 888 # unstaged\n").unwrap();
+    std::fs::create_dir_all(linked_wt.join("target")).unwrap();
+    std::fs::write(linked_wt.join("target/huge_dummy.bin"), vec![0x5Au8; 16_384]).unwrap();
+
+    let wt_git_admin = main_repo.join(".git/worktrees/linked_wt");
+    let before_wt_calc = std::fs::read(linked_wt.join("src/calc.py")).unwrap();
+    let before_wt_dot_git = std::fs::read(linked_wt.join(".git")).unwrap();
+    let before_wt_index = std::fs::read(wt_git_admin.join("index")).unwrap();
+    let before_wt_head = std::fs::read(wt_git_admin.join("HEAD")).unwrap();
+    let before_branch_ref =
+        std::fs::read(main_repo.join(".git/refs/heads/feat/wt-flight")).unwrap();
+
+    // Clone `<linked_wt>` via `FlightWorkspaceSource::SourceRepoToClone` into `<run_dir>/workspace`:
+    let run_dir = tmp.path().join("flight_linked_wt_run");
+    let sandbox_ws = run_dir.join("workspace");
+    let disposable_ws = DisposableSandboxDir::from_flight_workspace_source(
+        &FlightWorkspaceSource::SourceRepoToClone(linked_wt.clone()),
+        &sandbox_ws,
+    )
+    .expect("clone linked git worktree into standalone flight sandbox");
+    verify_sandbox_vcs_ownership(disposable_ws.as_path()).expect("verify ownership");
+    assert!(!sandbox_ws.join("target/huge_dummy.bin").exists());
+
+    // Reset with `""` anchors to `wt_c2`, and explicit `main_c1` on a sibling clone anchors to `main_c1`:
+    let sibling_explicit_ws = tmp.path().join("explicit_base_ws");
+    let explicit_sb = DisposableSandboxDir::from_flight_workspace_source(
+        &FlightWorkspaceSource::SourceRepoToClone(linked_wt.clone()),
+        &sibling_explicit_ws,
+    )
+    .expect("clone sibling");
+    assert_eq!(
+        reset_local_git_workspace_to_base_rev(&explicit_sb, &main_c1)
+            .expect("explicit base_rev reset"),
+        main_c1
+    );
+    assert_eq!(
+        std::fs::read_to_string(sibling_explicit_ws.join("src/calc.py")).unwrap(),
+        "X = 1\n"
+    );
+
+    let anchored =
+        reset_local_git_workspace_to_base_rev(&disposable_ws, "").expect("default HEAD reset");
+    assert_eq!(anchored, wt_c2);
+    assert_eq!(
+        std::fs::read_to_string(sandbox_ws.join("src/calc.py")).unwrap(),
+        "X = 10\n"
+    );
+
+    let sb = JjSandbox::init_or_attach(
+        InProcessGuestPort::new(disposable_ws),
+        WorkspaceLease::default(),
+    )
+    .await
+    .expect("init sandbox");
+
+    let mut worker = SurgicalMockWorker::default();
+    worker.turns.push_back(PlannedTurn {
+        channel: ExoChannel::Edit,
+        thinking_md: "Update X to 50.".to_string(),
+        raw_payload: serde_json::to_string(&EditRequest {
+            edits: NonEmptyVec::singleton(SingleFileEdit {
+                path: WorkspaceRelPath::new("src/calc.py").unwrap(),
+                old: "X = 10".to_string(),
+                new: "X = 50".to_string(),
+                replace_all: false,
+            }),
+        })
+        .unwrap(),
+        v41_cos: 0.10,
+        clause_masses: vec![0.50],
+    });
+    worker.turns.push_back(PlannedTurn {
+        channel: ExoChannel::Commit,
+        thinking_md: "Commit X = 50.".to_string(),
+        raw_payload: serde_json::to_string(&CommitRequest {
+            message: "set X = 50".to_string(),
+            verify_cmd: NonEmptyVec::from_head_tail(
+                "python3".to_string(),
+                ["-c".to_string(), "assert True".to_string()],
+            ),
+        })
+        .unwrap(),
+        v41_cos: 0.10,
+        clause_masses: vec![0.50],
+    });
+    worker.turns.push_back(PlannedTurn {
+        channel: ExoChannel::Respond,
+        thinking_md: "Done.".to_string(),
+        raw_payload: serde_json::to_string(&RespondRequest {
+            summary: "Set X = 50.".to_string(),
+            changed_paths: vec![WorkspaceRelPath::new("src/calc.py").unwrap()],
+        })
+        .unwrap(),
+        v41_cos: 0.10,
+        clause_masses: vec![0.50],
+    });
+
+    let mut profile = RunResourceProfile::from_preset(HardwareProfilePreset::DeterministicTest);
+    profile.breakpoints.pause_every_turns = 0;
+    let bpe_enc: Arc<dyn PlainBpeEncoder> = Arc::new(BytePlusOneBpeEncoder);
+    let target = FlightTargetSpec::LocalWorkspace {
+        workspace_root: sandbox_ws.clone(),
+        prompt: "Update X to 50.".to_string(),
+        base_git_rev: GitCommitSha::try_new(&anchored).unwrap(),
+        test_cmd: Some("true".to_string()),
+    };
+    let mut session = FlightSession::boot(
+        &run_dir,
+        "f-linked-wt",
+        target,
+        "Update X to 50.",
+        "thinkingmachines/Inkling-2-Mini",
+        None,
+        None,
+        TmlReasoningEffort::XHigh099,
+        Some(7),
+        profile,
+        true,
+        &mut worker,
+        sb,
+        bpe_enc,
+    )
+    .await
+    .expect("boot flight over linked worktree clone");
+
+    session
+        .step_until_pause(&mut worker, None)
+        .await
+        .expect("run flight to completion");
+    assert_eq!(session.state.turn_records.len(), 3);
+
+    // Fork at Turn 0 (`pre_t0`): child workspace must carry a valid v2 sentinel bound to `<child_ws>`,
+    // pass `verify_sandbox_vcs_ownership`, and roll back `src/calc.py` to `X = 10`!
+    let fork_rec = fork_flight_branch_at_turn(
+        &mut session.state,
+        &FlightTurnSelector::GlobalStep(GlobalStep::new(0)),
+        Some("wt-child-b1"),
+        None,
+        Some(&mut worker),
+    )
+    .await
+    .expect("fork_flight_branch_at_turn");
+    let child_ws = fork_rec.branch_run_dir.join("workspace");
+    verify_sandbox_vcs_ownership(&child_ws).expect("child ownership verified");
+    let child_sentinel: ExoSandboxSentinelV2 =
+        serde_json::from_slice(&std::fs::read(child_ws.join(EXO_SANDBOX_SENTINEL_FILENAME)).unwrap())
+            .expect("parse child v2 sentinel");
+    assert_eq!(child_sentinel.schema, EXO_SANDBOX_SENTINEL_SCHEMA_V2);
+    assert_eq!(
+        Path::new(&child_sentinel.canonical_sandbox_root),
+        child_ws.canonicalize().unwrap()
+    );
+    assert_eq!(
+        std::fs::read_to_string(child_ws.join("src/calc.py")).unwrap(),
+        "X = 10\n"
+    );
+
+    // Attempting to `fork` again into a non-empty `branch_dir/workspace` MUST fail closed!
+    let nonempty_branch_dir = tmp.path().join("nonempty_branch");
+    std::fs::create_dir_all(nonempty_branch_dir.join("workspace")).unwrap();
+    std::fs::write(
+        nonempty_branch_dir.join("workspace/existing.txt"),
+        "do not clobber\n",
+    )
+    .unwrap();
+    assert!(
+        fork_flight_branch_at_turn(
+            &mut session.state,
+            &FlightTurnSelector::GlobalStep(GlobalStep::new(0)),
+            Some("wt-child-collision"),
+            Some(&nonempty_branch_dir),
+            Some(&mut worker),
+        )
+        .await
+        .is_err(),
+        "fork_flight_branch_at_turn into non-empty workspace must fail closed"
+    );
+    assert_eq!(
+        std::fs::read_to_string(nonempty_branch_dir.join("workspace/existing.txt")).unwrap(),
+        "do not clobber\n"
+    );
+
+    let _pkt = stop_flight_session(&mut session.state, None, Some(&mut worker), true, None, None)
+        .await
+        .expect("stop_flight_session --verify");
+
+    // Host linked worktree working tree, index, HEAD, and main `.git/refs` remain 100% byte-identical!
+    assert_eq!(
+        std::fs::read(linked_wt.join("src/calc.py")).unwrap(),
+        before_wt_calc
+    );
+    assert_eq!(
+        std::fs::read(linked_wt.join(".git")).unwrap(),
+        before_wt_dot_git
+    );
+    assert_eq!(
+        std::fs::read(wt_git_admin.join("index")).unwrap(),
+        before_wt_index
+    );
+    assert_eq!(
+        std::fs::read(wt_git_admin.join("HEAD")).unwrap(),
+        before_wt_head
+    );
+    assert_eq!(
+        std::fs::read(main_repo.join(".git/refs/heads/feat/wt-flight")).unwrap(),
+        before_branch_ref
+    );
+    assert!(!linked_wt.join(".jj").exists());
+    assert!(!linked_wt.join(EXO_SANDBOX_SENTINEL_FILENAME).exists());
+}

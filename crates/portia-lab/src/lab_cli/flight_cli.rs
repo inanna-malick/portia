@@ -25,6 +25,7 @@ use portia_core::exo::{
     WorkerEndpointSpec,
 };
 use portia_core::{ModelFamily, TmlReasoningEffort};
+use portia_exo::sandbox::verify_sandbox_vcs_ownership;
 use portia_exo::{
     ContainerGuestClient, DisposableSandboxDir, FlightWorkspaceSource, InProcessGuestPort,
     JjSandbox, WorkspaceLease,
@@ -64,9 +65,12 @@ pub enum FlightSubcommand {
         /// Optional `DeepSWE` tasks directory for Episode-0 preflight & verifier images.
         #[arg(long)]
         deepswe_tasks_dir: Option<PathBuf>,
-        /// Local colocated `git`+`jj` workspace root (for container-free local surgical flights).
+        /// Local `git` or `jj` source checkout/worktree cloned into an isolated standalone `<run_dir>/workspace` sandbox.
         #[arg(long)]
         workspace: Option<PathBuf>,
+        /// Optional explicit Git base revision (`SHA` or ref) for resetting the isolated sandbox (`HEAD` when omitted).
+        #[arg(long)]
+        base_rev: Option<String>,
         /// Task prompt markdown when launching over `--workspace`.
         #[arg(long)]
         prompt: Option<String>,
@@ -409,6 +413,7 @@ pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
             task_id,
             deepswe_tasks_dir,
             workspace,
+            base_rev,
             prompt,
             test_cmd,
             arm,
@@ -459,6 +464,20 @@ pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
                         .unwrap_or("local-flight")
                         .to_string()
                 });
+                let sandbox_dest = run_dir.join("workspace");
+                let ws_source = FlightWorkspaceSource::SourceRepoToClone(ws_root);
+                let disposable_ws = DisposableSandboxDir::from_flight_workspace_source(
+                    &ws_source,
+                    &sandbox_dest,
+                )
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+                verify_sandbox_vcs_ownership(disposable_ws.as_path())
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                let eff_base_rev = base_rev.as_deref().unwrap_or("");
+                let base_rev_raw =
+                    reset_local_git_workspace_to_base_rev(&disposable_ws, eff_base_rev)?;
+                let base_git_rev =
+                    GitCommitSha::try_new(&base_rev_raw).map_err(|e| anyhow::anyhow!("{e}"))?;
                 let mut worker = connect_flight_worker(
                     &model,
                     cartridge.as_deref(),
@@ -466,16 +485,6 @@ pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
                     worker_cmd.as_deref(),
                 )?;
                 run_on_lab_runtime(async move {
-                    let sandbox_dest = run_dir.join("workspace");
-                    let ws_source = FlightWorkspaceSource::SourceRepoToClone(ws_root);
-                    let disposable_ws = DisposableSandboxDir::from_flight_workspace_source(
-                        &ws_source,
-                        &sandbox_dest,
-                    )
-                    .map_err(|e| anyhow::anyhow!("{e}"))?;
-                    let base_rev_raw = reset_local_git_workspace_to_base_rev(&disposable_ws, "")?;
-                    let base_git_rev = GitCommitSha::try_new(&base_rev_raw)
-                        .map_err(|e| anyhow::anyhow!("{e}"))?;
                     let sandbox_root = disposable_ws.as_path().to_path_buf();
                     let sandbox = JjSandbox::init_or_attach(
                         InProcessGuestPort::new(disposable_ws),
@@ -569,7 +578,10 @@ pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
                             .await?;
                     let mut container_guard = ContainerDropGuard::new(container_id.clone());
 
-                    let init_base = agent_spec.base_commit.as_deref().unwrap_or("");
+                    let init_base = base_rev
+                        .as_deref()
+                        .or(agent_spec.base_commit.as_deref())
+                        .unwrap_or("");
                     let resolved_base = reset_container_workspace_to_base_rev(
                         container_id.as_str(),
                         &agent_spec.workdir,

@@ -483,4 +483,60 @@ fn disposable_sandbox_dir_clones_operator_repo_untouched_rejects_unmarked_dirs_a
     assert!(!operator_repo.join(EXO_SANDBOX_SENTINEL_FILENAME).exists());
     assert!(!operator_repo.join(".jj").exists());
     assert_eq!(run_git(&operator_repo, &["rev-parse", "HEAD"]), rev_c2);
+
+    // 5. CLI `portia-exo-guest preinit-reset` rejects unmarked checkouts, forged sentinels copied
+    //    from `run_ws`, and linked Git worktrees before touching host state (`[R2-01]`):
+    let guest_bin = env!("CARGO_BIN_EXE_portia-exo-guest");
+    let unmarked_cli = Command::new(guest_bin)
+        .args([
+            "preinit-reset",
+            "--workspace-root",
+            operator_repo.to_str().unwrap(),
+        ])
+        .output()
+        .expect("guest preinit-reset on unmarked repo");
+    assert!(!unmarked_cli.status.success());
+
+    let forged_repo = tmp.path().join("forged_sentinel_repo");
+    std::fs::create_dir_all(&forged_repo).unwrap();
+    let _ = init_sample_git_repo(&forged_repo);
+    std::fs::copy(
+        run_ws.join(EXO_SANDBOX_SENTINEL_FILENAME),
+        forged_repo.join(EXO_SANDBOX_SENTINEL_FILENAME),
+    )
+    .unwrap();
+    let forged_cli = Command::new(guest_bin)
+        .args([
+            "preinit-reset",
+            "--workspace-root",
+            forged_repo.to_str().unwrap(),
+        ])
+        .output()
+        .expect("guest preinit-reset on forged sentinel");
+    assert!(
+        !forged_cli.status.success(),
+        "forged sentinel from another path must fail closed in portia-exo-guest CLI"
+    );
+
+    let linked_wt = tmp.path().join("linked_wt_cli");
+    run_git(
+        &operator_repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat/cli-wt",
+            linked_wt.to_str().unwrap(),
+        ],
+    );
+    let wt_cli = Command::new(guest_bin)
+        .args([
+            "preinit-reset",
+            "--workspace-root",
+            linked_wt.to_str().unwrap(),
+        ])
+        .output()
+        .expect("guest preinit-reset on linked worktree");
+    assert!(!wt_cli.status.success());
+    assert_eq!(run_git(&operator_repo, &["rev-parse", "HEAD"]), rev_c2);
 }
