@@ -26,11 +26,8 @@ pub mod phase_mmu;
 pub mod solvers;
 pub mod wire;
 
+pub use lowering::bisimulation;
 pub use wire::layer as wire_layer;
-pub use wire::manifest as wire_manifest;
-pub use wire::receipt as wire_receipt;
-
-pub use cartridge_compile::bisimulation;
 
 pub use discovery::epistemic::ops::IntoEpistemicProjection;
 pub use discovery::gqa_bus::{EpistemicAxis, EpistemicCodebook, EpistemicProjection, EpistemicWeights};
@@ -64,8 +61,7 @@ pub use numerics::eval::gqa::{
 };
 pub use numerics::{
     apply_qwen35_rmsnorm_1p_weight, qwen35_rmsnorm_1p_scale, read_activation_sidecar,
-    rms_norm_qwen35_1p, rotate_chordal_submerged, write_f64_activation_sidecar,
-    write_f64_row_matrices_sidecar,
+    rms_norm_qwen35_1p, rotate_chordal_submerged, write_f64_row_matrices_sidecar, SplitMix64,
 };
 pub use solvers::deltanet::control::{DeltaNetControlAudit, DeltaNetControlAuditKind};
 pub use solvers::deltanet::scrub::{DeltaNetGateLayer, PerHeadDecay, RetentionSchedule};
@@ -86,6 +82,10 @@ mod downstream_api_witness {
         concolic::{ConcolicDiodeLens, ConcolicMapElitesArchive},
         discovery::{
             discover_and_project_anti_echo,
+            epistemic::{
+                ops::IntoEpistemicProjection as _, types::EpistemicAxis as _,
+                synthesize_epistemic_codebook as _,
+            },
             gqa_bus::{synthesize_epistemic_codebook, EpistemicAxis, GqaPointerLayer},
             DownstreamSwigluBlock,
         },
@@ -97,36 +97,47 @@ mod downstream_api_witness {
             Axis, Circuit, HeadPartition, HostSpan, Locus, NonEmptyHeads, Organ,
         },
         lowering::{
-            build_union_forbidden_subspace, AxisCapture, CompiledProgramV2, RuleCaptureData,
+            bisimulation::verify_wire_cartridge_bisimulation as _, build_union_forbidden_subspace,
+            AxisCapture, CompiledProgramV2, RuleCaptureData,
         },
         model_identity::{
-            is_executable_python_candidate, normalize_model_identifier,
-            resolve_default_worker_python, WorkerLaunchOptions,
+            inspect_cartridge, is_executable_python_candidate, normalize_model_identifier,
+            resolve_default_worker_python, InspectedCartridge, WorkerLaunchOptions,
         },
         numerics::{
             activation_sidecar::read_activation_sidecar,
+            checkpoint::{
+                qwen_geometry::ExtractedCompilerWeightGeometry as _,
+                rows::load_selective_bf16_rows as _,
+                wu_svd::load_w_u_top_singular_subspace as _,
+            },
             deltanet_eval::Qwen35GatedDeltaNetLayer as _,
+            eval::gqa::Qwen35GqaEvalBlock as _,
+            hf_cache::find_latest_hf_snapshot as _,
             qwen_config::Qwen35CheckpointConfig,
             safetensors_io::load_qwen35_gqa_pointer_layer,
             sod::{quantize_and_polish_bf16_nullspace, ChordalAngleRad},
             subspace::OrthonormalSubspace,
             dot_f64, l2_norm, normalize_unit_vec, rms_norm_slice, silu_f64, slice_to_bf16_vec,
-            StateMatrix,
+            SplitMix64 as _, StateMatrix,
         },
         solvers::{
             clarabel_ternary::{
                 compile_coupled_ternary_pair, CompiledTernaryPair, CursorPolarity as _,
             },
+            conic::qp::solve_conic_linear_vector as _,
             deltanet_control::synthesize_write_shield_generator,
             deltanet_layer::{DeltaNetGateLayer as _, RetentionSchedule as _},
             deltanet_scrub::{
                 compile_deltanet_head_partition_scrubber, synthesize_decay_scrub_generator,
             },
+            mlp::audit::ReflexClampAudit as _,
             mlp_control::synthesize_reflex_gate_clamp_generator,
             NullspacePolicy, V2SolverConfig,
         },
         wire::{
-            CompiledSlotBf16, ResidualSource, WireCartridgeHeader, WireCartridgeManifestJson,
+            manifest::WireCartridgeManifest as _, receipt::ModeDecodeAudit as _, CompiledSlotBf16,
+            ResidualSource, RoutedSlotGate, WireCartridgeHeader, WireCartridgeManifestJson,
             WireSlotEntryJson, TOTAL_RESERVED_SLOTS,
         },
         wire_layer::{banks_keyed_by_layer, keyed_by_layer, LayerMap},

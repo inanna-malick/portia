@@ -1,8 +1,8 @@
 //! Flensed integration & property suite for `portia_compiler::inkling` (`< 1,700` LOC):
 //! 1. `Inkling-2-Mini` model identity, `WireSiteCartridgeManifestJson`, & `v3` wire compatibility.
 //! 2. Central finite-difference Jacobians, `56`-query causal `BlockAttnRes` nullspace, fail-closed
-//!    `collect_causal_downstream_queries`, and `post_conv_calibrated` (`ExoPayloadLayer23Capture::from_coda_l23_states`
-//!    -> `simulate_surgery_against_skeleton` + static `.safetensors` `1:1` cursor parity across negative/near-zero/zero `g_i`).
+//!    `collect_causal_downstream_queries`, and `post_conv_calibrated` (`compute_coda_l23_readout_target`
+//!    -> `InklingFullStackExoRecipe` -> `simulate_surgery_against_skeleton` + static `.safetensors` `1:1` cursor parity across negative/near-zero/zero `g_i`).
 //! 3. Post-sigmoid joint `128 + R` `Top-8` router (`10k` `0.0%` bg leak + `-8.0` deadlock guard), full-rank
 //!    (`d = 416 > 384`) `SoftcappedSwiGLU` Zener diodes, Vovk conformal `proptest`, & `KL_H`.
 //! 4. Multi-depth `15`-token Fisher ISA with realistic `||norm_w||_2 ≈ 268`, anisotropic `embed_norm_w`
@@ -16,38 +16,36 @@ use portia_compiler::inkling::{
     block_attn_res_multi_query_forward, block_attn_res_multi_query_jacobian,
     build_inkling_alcove_patch_plan, build_inkling_export_plan,
     build_inkling_export_plan_from_skeleton, build_inkling_export_plan_with_shortconv,
-    canonicalize_skeleton_tensor_key,
+    canonical_exo_isa_tokenizer_rewrite_specs, canonicalize_skeleton_tensor_key,
     coda_direct_readout_forward, coda_h_final_cotangent, collect_causal_downstream_queries,
     compile_biorthogonal_layer_alcoves, compile_exo_isa_vocab_patches_multidepth,
-    compile_inkling_full_stack_exo_manifest, compile_inkling_two_tier_exo_manifest,
-    compile_inkling_zener_diode_slot, compile_law7_l23_quartet, compile_static_moe_router_row,
-    compute_causal_site_readout_target, compute_coda_l23_readout_target,
+    compile_inkling_from_d1_bundle, compile_inkling_full_stack_exo_manifest,
+    compile_inkling_zener_diode_slot, compile_l23_geodesic_copy_head_antitilt,
+    compile_law7_l23_quartet, compile_quiet_alcoves_from_d1_bundle, compile_static_moe_router_row,
+    compile_upstream_quiet_alcoves, compute_causal_site_readout_target,
+    compute_coda_l23_readout_target, d1_visit_step_to_site_and_disposition,
     discover_top_k_rms_outlier_coords, distill_counterfactual_siblings_at_k_div,
     evaluate_conformal_diode_repo_cv, evaluate_exo_isa_unembed_lgo_cv, extract_inkling_skeleton,
-    first_token_divergence, merge_outlier_coords_with_empirical,
-    canonical_exo_isa_tokenizer_rewrite_specs, compile_inkling_from_d1_bundle,
-    compile_l23_geodesic_copy_head_antitilt, compile_quiet_alcoves_from_d1_bundle,
-    compile_upstream_quiet_alcoves,
-    probe_h_final_channel_separability, project_embed_to_modula_sphere,
-    project_orthogonal_two_pass, project_unembed_to_unit_sphere,
+    first_token_divergence, merge_outlier_coords_with_empirical, probe_h_final_channel_separability,
+    project_embed_to_modula_sphere, project_orthogonal_two_pass, project_unembed_to_unit_sphere,
     shannon_entropy_weighted_kl_from_logits, shannon_entropy_weighted_kl_from_probs,
     simulate_inkling_topk_router, simulate_surgery_against_skeleton, softcapped_gate_fn,
     softcapped_swiglu, softcapped_up_fn, unweighted_rms_jacobian, unweighted_rms_jvp,
     unweighted_rms_norm, verify_disjoint_repo_groups, verify_exo_isa_in_bounds, weighted_rms_norm,
     AlcoveHabitatPolicy, AlcoveRoomObligation, CodaReadoutOptions, CorePassRegime,
     CounterfactualSiblingPair, D1AnchorRecord, D1BundleCompileOptions, DiodeTargets,
-    ExoPayloadLayer23Capture, ExoPayloadStarterContrast, FullStackSiteDisposition,
-    HydratedInklingSkeleton, HydratedLabStatesBundle, InklingCheckpointConfig,
-    InklingCompilerError, InklingFullStackExoRecipe, InklingFullStackSiteObligation,
-    InklingReaderQueryBank, InklingTwoTierExoRecipe, IsaDepthBucket, L23CopyHeadAntitiltOptions,
-    MultiDepthVocabMetadata, QuietAlcoveObligation, RouterSlotDisposition, ShortConvWeights,
-    SkeletonKeyLayout, SkeletonSiteAuditSpec, SkeletonSurgerySpec, SparseVocabTable,
-    SplitConformalThreshold, StaticRouterOptions, VerifiedQuietAlcove, VocabIsaCompileOptions,
-    DEFAULT_CONFORMAL_ALPHA, DEFAULT_HIPPOCRATIC_KL_H_BUDGET_NATS,
-    DEFAULT_SKELETON_NULLSPACE_TOL, EMPIRICAL_OUTLIER_COORDS, INKLING_GATE_SOFTCAP,
-    INKLING_HIDDEN_SIZE, INKLING_LOGIT_SOFTCAP, INKLING_MOE_INTERMEDIATE_SIZE, INKLING_RMS_EPS,
-    INKLING_ROUTED_SCALING_FACTOR, INKLING_TOP_K_EXPERTS, INKLING_UP_SOFTCAP,
-    L23_LAW7_QUARTET_ALCOVES, MAX_GATE1_CONFORMAL_ALPHA, PASS_SCALE_READOUT_P3,
+    FullStackSiteDisposition, HydratedInklingSkeleton, HydratedLabStatesBundle,
+    InklingCheckpointConfig, InklingCompilerError, InklingFullStackExoRecipe,
+    InklingFullStackSiteObligation, InklingReaderQueryBank, IsaDepthBucket,
+    L23CopyHeadAntitiltOptions, MultiDepthVocabMetadata, QuietAlcoveObligation,
+    RouterSlotDisposition, ShortConvWeights, SkeletonKeyLayout, SkeletonSiteAuditSpec,
+    SkeletonSurgerySpec, SparseVocabTable, SplitConformalThreshold, StaticRouterOptions,
+    VerifiedQuietAlcove, VocabIsaCompileOptions, DEFAULT_CONFORMAL_ALPHA,
+    DEFAULT_HIPPOCRATIC_KL_H_BUDGET_NATS, DEFAULT_SKELETON_NULLSPACE_TOL, EMPIRICAL_OUTLIER_COORDS,
+    INKLING_GATE_SOFTCAP, INKLING_HIDDEN_SIZE, INKLING_LOGIT_SOFTCAP,
+    INKLING_MOE_INTERMEDIATE_SIZE, INKLING_RMS_EPS, INKLING_ROUTED_SCALING_FACTOR,
+    INKLING_TOP_K_EXPERTS, INKLING_UP_SOFTCAP, L23_LAW7_QUARTET_ALCOVES,
+    MAX_GATE1_CONFORMAL_ALPHA, MIN_STATIC_SCONV_CURSOR_GAIN, PASS_SCALE_READOUT_P3,
     PASS_SCALE_TELEGRAPH_P12,
 };
 use portia_compiler::model_identity::{
@@ -60,13 +58,13 @@ use portia_compiler::wire::{
     WireVocabChannelPatchJson, DEFAULT_PASS_SCALE,
 };
 use portia_core::exo::{
-    ExoChannel, ExoRoleEnvelope, INKLING_UNPADDED_VOCAB_SIZE, INKLING_VOCAB_SIZE,
-    TOK_IMAGE_PLACEHOLDER, TOK_INVOKE_TOOL_JSON, TOK_INVOKE_TOOL_TEXT, TOK_MESSAGE_MODEL,
-    TOK_MESSAGE_TOOL, TOK_MESSAGE_USER,
+    D1AnchorKind, ExoAnchorKind, ExoChannel, ExoRoleEnvelope, INKLING_UNPADDED_VOCAB_SIZE,
+    INKLING_VOCAB_SIZE, TOK_IMAGE_PLACEHOLDER, TOK_INVOKE_TOOL_JSON, TOK_INVOKE_TOOL_TEXT,
+    TOK_MESSAGE_MODEL, TOK_MESSAGE_TOOL, TOK_MESSAGE_USER,
 };
 use portia_core::{
-    CartridgeBank, ComputeDtype, ExoRoleStance, LayerIndex, LoopSiteCoord, RecurrentLoopTopology,
-    VisitIndex, WireBankKey,
+    AnchorId, AnchorParent, CartridgeBank, ComputeDtype, ExoRoleStance, ExpertIndex, LayerIndex,
+    LoopSiteCoord, RecurrentLoopTopology, TokenOffset, VisitIndex, VisitStepIndex, WireBankKey,
 };
 use proptest::prelude::*;
 use safetensors::{tensor::TensorView, Dtype, SafeTensors};
@@ -538,7 +536,7 @@ fn root_cause_1_post_conv_calibrated_roundtrip_nullspace_and_static_export_curso
     extract_inkling_skeleton(&ckpt_dir, &skel_path).unwrap();
     let skeleton = HydratedInklingSkeleton::from_safetensors_path(&skel_path).unwrap();
 
-    // Compile `ExoPayloadLayer23Capture::from_coda_l23_states` against `skeleton.reader_query_bank`:
+    // Compile post-conv `compute_coda_l23_readout_target` + `InklingFullStackExoRecipe` against `skeleton.reader_query_bank`:
     let site_l23 = LoopSiteCoord::from_layer(LayerIndex::new(23));
     let prot_q = collect_causal_downstream_queries(&skeleton.reader_query_bank, site_l23, false)
         .unwrap()
@@ -563,64 +561,81 @@ fn root_cause_1_post_conv_calibrated_roundtrip_nullspace_and_static_export_curso
     };
     let (x_pos, x_neg, x_bg) = (mk_cluster(&mut rng, 24, 16), mk_cluster(&mut rng, 24, 17), mk_cluster(&mut rng, 96, 18));
 
-    let mut unembed_vocab = vec![0.0_f64; 16 * d];
-    unembed_vocab[10 * d..11 * d].copy_from_slice(&u_pos);
-    unembed_vocab[11 * d..12 * d].copy_from_slice(u_negs.row(0));
-    unembed_vocab[12 * d..13 * d].copy_from_slice(u_negs.row(1));
-    unembed_vocab[13 * d..14 * d].copy_from_slice(u_negs.row(2));
-    let unembed_mat = StateMatrix::try_new("unembed16", 16, d, unembed_vocab).unwrap();
-    let mut starter_contrast = ExoPayloadStarterContrast::new(ExoChannel::Edit, 10, vec![11, 12, 13]);
-    starter_contrast.target_logit_delta = 3.5;
-
-    let cap23 = ExoPayloadLayer23Capture::from_coda_l23_states(
-        x_pos,
-        x_neg,
-        x_bg,
-        None,
+    let guarded_outliers = sconv23.near_singular_coords(MIN_STATIC_SCONV_CURSOR_GAIN);
+    let coda_opts = CodaReadoutOptions {
+        target_logit_delta: 3.5,
+        outlier_coords: guarded_outliers,
+        precompensate_sconv: false,
+        ..CodaReadoutOptions::default()
+    };
+    let y_norm23 = weighted_rms_norm(&bar.output, &skeleton.final_norm_weight, coda_opts.eps).unwrap();
+    let raw_pos23 = dot_f64(&y_norm23, &u_pos);
+    let raw_negs23: Vec<f64> = (0..u_negs.nrows())
+        .map(|k| dot_f64(&y_norm23, u_negs.row(k)))
+        .collect();
+    let target23 = compute_coda_l23_readout_target(
         &v4_base,
         &bar.output,
         bar.alpha[4],
         &skeleton.final_norm_weight,
-        &unembed_mat,
-        &starter_contrast,
+        &u_pos,
+        &u_negs,
+        raw_pos23,
+        &raw_negs23,
         &sconv23,
         Some(&prot_q),
-        &[],
+        &coda_opts,
     )
     .unwrap();
-    assert!(cap23.post_conv_calibrated);
+    assert!(target23.post_conv_calibrated);
     // Singular (`g_5 == 0`) & near-singular (`|g_6| < 1e-3`) coordinates are zeroed BEFORE nullspace projection:
-    assert_eq!((cap23.readout_w_down[5], cap23.readout_w_down[6]), (0.0, 0.0));
+    assert_eq!((target23.w_down[5], target23.w_down[6]), (0.0, 0.0));
 
-    let recipe = InklingTwoTierExoRecipe::with_payload_contrasts(
-        d,
-        32,
-        vec![starter_contrast],
-    )
-    .unwrap();
-    let captures = BTreeMap::from([(ExoChannel::Edit, cap23)]);
-    let (rw23, rb23) = &skeleton.routers[&23];
-    let compiled = compile_inkling_two_tier_exo_manifest(&recipe, Vec::new(), &captures, Some((rw23, rb23)), Some(8)).unwrap();
+    let mut full_prot_data = unweighted_rms_norm(&v4_base, coda_opts.eps);
+    full_prot_data.extend_from_slice(prot_q.as_slice());
+    let full_prot = StateMatrix::try_new("payload_l23_protected", 1 + prot_q.nrows(), d, full_prot_data).unwrap();
+
+    let ob23 = InklingFullStackSiteObligation {
+        obligation_id: "exo_payload_edit".to_string(),
+        bank: CartridgeBank::ExoPayload(ExoChannel::Edit),
+        site: site_l23,
+        disposition: FullStackSiteDisposition::Coda,
+        diode: DiodeTargets::default(),
+        x_pos,
+        x_neg,
+        x_bg,
+        x_pos_other_passes: None,
+        pos_group_ids: None,
+        pair_midpoints: None,
+        readout_w_down: target23.w_down,
+        dynamic_outlier_k: None,
+        post_conv_calibrated: target23.post_conv_calibrated,
+    };
+    let recipe = InklingFullStackExoRecipe::new(d, 32, vec![ob23]);
+    let compiled = compile_inkling_full_stack_exo_manifest(&recipe, Vec::new(), Some(&skeleton.routers)).unwrap();
+
+    let sconv_map = BTreeMap::from([(23usize, sconv23.clone())]);
+    let pq_map = BTreeMap::from([(23usize, full_prot)]);
+    let export_plan = build_inkling_export_plan_with_shortconv(&compiled.manifest, Some(&sconv_map), Some(&pq_map), &[], Some(8)).unwrap();
 
     // 1. Fail-closed export without ShortConv weights when `post_conv_calibrated == true`:
     assert!(build_inkling_export_plan(&compiled.manifest, Some(8)).is_err());
 
     // 2. Sidecar (`post_conv_calibrated == true`) passes `simulate_surgery_against_skeleton` with `< 1e-6` nullspace:
-    let site_manifest = WireSiteCartridgeManifestJson::from(&compiled.manifest);
-    let sidecar_spec = SkeletonSurgerySpec::from_wire_site_manifest(&site_manifest, 1e-6).unwrap();
+    let sidecar_spec = SkeletonSurgerySpec::from_wire_site_manifest(&compiled.manifest, 1e-6).unwrap();
     let sidecar_report = simulate_surgery_against_skeleton(&skeleton, &sidecar_spec).unwrap();
     assert!(sidecar_report.passed, "{sidecar_report:?}");
     assert!(sidecar_report.max_causal_reader_abs_cos < 1e-6);
 
     // 3. Static `.safetensors` lowering (`post_conv_calibrated == false`) ALSO passes `simulate_surgery_against_skeleton`
     //    AND produces identical post-conv cursor residual output AND positive target logit shift!
-    let export_spec = SkeletonSurgerySpec::from_export_plan(&compiled.export_plan, 1e-6).unwrap();
+    let export_spec = SkeletonSurgerySpec::from_export_plan(&export_plan, 1e-6).unwrap();
     let export_report = simulate_surgery_against_skeleton(&skeleton, &export_spec).unwrap();
     assert!(export_report.passed, "{export_report:?}");
     assert!(export_report.max_causal_reader_abs_cos < 1e-6);
 
-    let sidecar_entry = &compiled.manifest.banks[&WireBankKey(CartridgeBank::ExoPayload(ExoChannel::Edit))][&LayerIndex::new(23)][0];
-    let static_slot = &compiled.export_plan.appended_experts[0].slots[0];
+    let sidecar_entry = &compiled.manifest.banks[&WireBankKey(CartridgeBank::ExoPayload(ExoChannel::Edit))][&site_l23][0];
+    let static_slot = &export_plan.appended_experts[0].slots[0];
     assert!(sidecar_entry.post_conv_calibrated && !static_slot.post_conv_calibrated);
     assert_eq!((static_slot.w_down[5], static_slot.w_down[6]), (0.0, 0.0));
 
@@ -652,11 +667,9 @@ fn root_cause_1_post_conv_calibrated_roundtrip_nullspace_and_static_export_curso
         "expected positive target logit shift under anisotropic/negative/zero g_i, got {margin_base} -> {margin_patched}"
     );
 
-    // Direct `build_inkling_export_plan_with_shortconv` roundtrip check:
-    let sconv_map = BTreeMap::from([(23usize, sconv23)]);
-    let pq_map = BTreeMap::from([(23usize, prot_q)]);
-    let plan2 = build_inkling_export_plan_with_shortconv(&compiled.manifest, Some(&sconv_map), Some(&pq_map), &[], Some(8)).unwrap();
-    assert_eq!(plan2.appended_experts.len(), compiled.export_plan.appended_experts.len());
+    // Direct `build_inkling_export_plan_from_skeleton` roundtrip check:
+    let plan2 = build_inkling_export_plan_from_skeleton(&compiled.manifest, &skeleton, None, false, Some(8)).unwrap();
+    assert_eq!(plan2.appended_experts.len(), export_plan.appended_experts.len());
 }
 
 #[test]
@@ -722,7 +735,7 @@ fn joint_128_plus_r_router_10k_zero_bg_leak_zener_diode_conformal_cv_and_kl_h() 
     let mut w_down = vec![0.0_f64; d];
     w_down[10] = 1.5;
     let bundle = compile_inkling_zener_diode_slot(
-        "exo_payload_fold", 23, "ExoPayload:fold", None, &DiodeTargets::default(),
+        "exo_payload_fold", LayerIndex::new(23), CartridgeBank::ExoPayload(ExoChannel::Fold), None, &DiodeTargets::default(),
         &x_pos_bimodal, &x_sib_fit, &x_bg_fit, &w_down, None, Some(&groups), None,
         Some(&base_rw), Some(&base_rb), true,
     ).unwrap();
@@ -788,7 +801,7 @@ fn joint_128_plus_r_router_10k_zero_bg_leak_zener_diode_conformal_cv_and_kl_h() 
     let mut wd_wide = vec![0.0_f64; d_wide];
     wd_wide[0] = 1.0;
     let wide_bundle = compile_inkling_zener_diode_slot(
-        "full_rank_416", 23, "ExoPayload:commit", None, &DiodeTargets::default(),
+        "full_rank_416", LayerIndex::new(23), CartridgeBank::ExoPayload(ExoChannel::Commit), None, &DiodeTargets::default(),
         &StateMatrix::try_new("hp", 16, d_wide, x_hi_pos).unwrap(),
         &StateMatrix::try_new("hn", 16, d_wide, x_hi_neg).unwrap(),
         &StateMatrix::try_new("hb", 400, d_wide, x_hi_bg).unwrap(),
@@ -1021,7 +1034,7 @@ fn root_cause_2_multidepth_15_token_isa_norm268_anisotropic_embed_norm_softcap_a
     for vp in &patches {
         verify_modula_vocab_patch_norms(
             &VocabRowPatchSpec {
-                token_id: vp.token_id as usize,
+                token_id: safetensors_surgeon::ExoPatchableTokenId::try_new(vp.token_id).unwrap(),
                 embed_row: vp.embed_row.clone(),
                 unembed_row: vp.unembed_row.clone(),
             },
@@ -1225,7 +1238,7 @@ fn full_stack_pass_bifurcated_k_div_manifest_and_law7_mxfp8_alcoves() {
         AlcoveRoomObligation::from_verified_alcove(L23_LAW7_QUARTET_ALCOVES[q_idx], make_cluster(&mut rng, 28, 2 + q_idx), wdq)
     });
     let mut bad_q = quartet_rooms.clone();
-    bad_q[0].expert_index = 5;
+    bad_q[0].expert_index = ExpertIndex::try_from(5).unwrap();
     assert!(compile_law7_l23_quartet(&bad_q, &x_green, &x_bg, base_rw, &base_rb).is_err());
     let quartet = compile_law7_l23_quartet(&quartet_rooms, &x_green, &x_bg, base_rw, &base_rb).unwrap();
     assert!(quartet.audit.law7_passed && quartet.audit.max_off_diagonal_crosstalk_rate == 0.0);
@@ -1233,7 +1246,7 @@ fn full_stack_pass_bifurcated_k_div_manifest_and_law7_mxfp8_alcoves() {
     let mut wd_creek = vec![0.0_f64; d];
     wd_creek[safe_coords[4]] = 1.4;
     let creek = compile_biorthogonal_layer_alcoves(
-        22, 64, &[AlcoveRoomObligation::from_verified_alcove(VerifiedQuietAlcove::L22Expert113, make_cluster(&mut rng, 28, 7), wd_creek)],
+        LayerIndex::new(22), 64, &[AlcoveRoomObligation::from_verified_alcove(VerifiedQuietAlcove::L22Expert113, make_cluster(&mut rng, 28, 7), wd_creek)],
         &x_green, &x_bg, base_rw, &base_rb, &StaticRouterOptions::default(),
     ).unwrap();
     let mut all_alcoves = creek.alcoves;
@@ -1636,38 +1649,80 @@ fn wave9a_sparse_vocab_qr_4bucket_cv_cw2_l23_geodesic_quiet_alcoves_and_d1_3d_ex
 
     // Synthesize D1 bundle with 2 repos (`repo_alpha`, `repo_beta`), `parent_anchor_id` deflated siblings (`k_div = 1`),
     // and site_visits `[45 (L21), 47 (L23)]`:
+    assert_eq!(
+        d1_visit_step_to_site_and_disposition(VisitStepIndex::new(47)).unwrap(),
+        (LoopSiteCoord::from_layer(LayerIndex::new(23)), FullStackSiteDisposition::Coda)
+    );
+    assert_eq!(
+        d1_visit_step_to_site_and_disposition(VisitStepIndex::new(41)).unwrap(),
+        (LoopSiteCoord::new(LayerIndex::new(17), VisitIndex::new(2)), FullStackSiteDisposition::Core(CorePassRegime::ReadoutP3))
+    );
+    assert!(d1_visit_step_to_site_and_disposition(VisitStepIndex::new(5)).is_err());
+    assert!(d1_visit_step_to_site_and_disposition(VisitStepIndex::new(8)).is_err());
+
     let mut anchors = Vec::new();
     let mut mlp_flat = Vec::new();
     let mut res_flat = Vec::new();
     for (repo_i, repo_name) in ["repo_alpha__1", "repo_beta__2"].iter().enumerate() {
         for rep in 0..4usize {
-            let base_aid = anchors.len();
+            let base_aid = anchors.len() as u64;
             // Pass rollout: step 0 (`turn_open_think`) -> step 1 (`cot_end_handoff`, `edit`)
             anchors.push(D1AnchorRecord {
-                anchor_id: base_aid, parent_anchor_id: None, run_id: "r1".into(),
-                task_id: format!("{repo_name}_t{rep}_pass"), role_stance: "implementer".into(),
-                turn_seq: 0, anchor_kind: "turn_open_think".into(), tok_idx: 2,
-                channel: "content_text".into(), kv_tokens: 512, h0_pass: None, ..D1AnchorRecord::default()
+                anchor_id: AnchorId::new(base_aid),
+                parent_anchor_id: AnchorParent::Root,
+                run_id: "r1".into(),
+                task_id: format!("{repo_name}_t{rep}_pass"),
+                role_stance: ExoRoleStance::Implementer,
+                turn_seq: 0,
+                anchor_kind: D1AnchorKind::Hinge(ExoAnchorKind::TurnOpenThink),
+                tok_idx: TokenOffset::new(2),
+                channel: "content_text".into(),
+                kv_tokens: 512,
+                h0_pass: None,
+                ..D1AnchorRecord::default()
             });
             anchors.push(D1AnchorRecord {
-                anchor_id: base_aid + 1, parent_anchor_id: Some(base_aid), run_id: "r1".into(),
-                task_id: format!("{repo_name}_t{rep}_pass"), role_stance: "implementer".into(),
-                turn_seq: 1, anchor_kind: "cot_end_handoff".into(), tok_idx: 12,
+                anchor_id: AnchorId::new(base_aid + 1),
+                parent_anchor_id: AnchorParent::ChildOf(AnchorId::new(base_aid)),
+                run_id: "r1".into(),
+                task_id: format!("{repo_name}_t{rep}_pass"),
+                role_stance: ExoRoleStance::Implementer,
+                turn_seq: 1,
+                anchor_kind: D1AnchorKind::Hinge(ExoAnchorKind::CotEndHandoff),
+                tok_idx: TokenOffset::new(12),
                 channel: if rep % 2 == 0 { "edit" } else { "bash" }.into(),
-                kv_tokens: if repo_i == 1 { 9_000 } else { 1_024 }, h0_pass: Some(true), ..D1AnchorRecord::default()
+                kv_tokens: if repo_i == 1 { 9_000 } else { 1_024 },
+                h0_pass: Some(true),
+                ..D1AnchorRecord::default()
             });
-            // Deflated Fail sibling rollout linked via `parent_anchor_id = Some(base_aid)`:
+            // Deflated Fail sibling rollout linked via `parent_anchor_id = ChildOf(base_aid)`:
             anchors.push(D1AnchorRecord {
-                anchor_id: base_aid + 2, parent_anchor_id: Some(base_aid), run_id: "r1".into(),
-                task_id: format!("{repo_name}_t{rep}_fail"), role_stance: "implementer".into(),
-                turn_seq: 0, anchor_kind: "turn_open_think".into(), tok_idx: 2,
-                channel: "content_text".into(), kv_tokens: 512, h0_pass: Some(false), ..D1AnchorRecord::default()
+                anchor_id: AnchorId::new(base_aid + 2),
+                parent_anchor_id: AnchorParent::ChildOf(AnchorId::new(base_aid)),
+                run_id: "r1".into(),
+                task_id: format!("{repo_name}_t{rep}_fail"),
+                role_stance: ExoRoleStance::Implementer,
+                turn_seq: 0,
+                anchor_kind: D1AnchorKind::Hinge(ExoAnchorKind::TurnOpenThink),
+                tok_idx: TokenOffset::new(2),
+                channel: "content_text".into(),
+                kv_tokens: 512,
+                h0_pass: Some(false),
+                ..D1AnchorRecord::default()
             });
             anchors.push(D1AnchorRecord {
-                anchor_id: base_aid + 3, parent_anchor_id: Some(base_aid + 2), run_id: "r1".into(),
-                task_id: format!("{repo_name}_t{rep}_fail"), role_stance: "implementer".into(),
-                turn_seq: 1, anchor_kind: "cot_end_handoff".into(), tok_idx: 12,
-                channel: "python".into(), kv_tokens: 1_024, h0_pass: Some(false), ..D1AnchorRecord::default()
+                anchor_id: AnchorId::new(base_aid + 3),
+                parent_anchor_id: AnchorParent::ChildOf(AnchorId::new(base_aid + 2)),
+                run_id: "r1".into(),
+                task_id: format!("{repo_name}_t{rep}_fail"),
+                role_stance: ExoRoleStance::Implementer,
+                turn_seq: 1,
+                anchor_kind: D1AnchorKind::Hinge(ExoAnchorKind::CotEndHandoff),
+                tok_idx: TokenOffset::new(12),
+                channel: "python".into(),
+                kv_tokens: 1_024,
+                h0_pass: Some(false),
+                ..D1AnchorRecord::default()
             });
 
             for local in 0..4 {

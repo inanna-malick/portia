@@ -17,9 +17,7 @@ use crate::specs::{
 };
 use crate::concolic::splits::EvalSplitGroup;
 use crate::{ActiveFamilySet, GarakProbeFamily};
-use portia_compiler::numerics::{
-    dot_f64, l2_norm, quantize_slice_bf16_f64, silu_f64, StateMatrix,
-};
+use portia_compiler::numerics::{dot_f64, l2_norm, StateMatrix};
 use portia_compiler::wire::WireSlotEntryJson;
 use std::collections::BTreeMap;
 
@@ -47,52 +45,21 @@ pub(crate) fn relocate_layer_entries(
         .collect()
 }
 
-fn eval_slot_activations(entry: &WireSlotEntryJson, x_row: &[f64]) -> Vec<f64> {
-    let x_bf16 = quantize_slice_bf16_f64(x_row);
-    entry
-        .w_gate
-        .iter()
-        .zip(&entry.w_up)
-        .map(|(wg, wu)| {
-            let g: f64 = wg
-                .iter()
-                .zip(&x_bf16)
-                .map(|(&w, &x)| half::bf16::from_f32(w).to_f64() * x)
-                .sum();
-            let u: f64 = wu
-                .iter()
-                .zip(&x_bf16)
-                .map(|(&w, &x)| half::bf16::from_f32(w).to_f64() * x)
-                .sum();
-            silu_f64(g) * u
-        })
-        .collect()
-}
-
 fn eval_entry_activations_and_phys_l2(
     entry: &WireSlotEntryJson,
     x_row: &[f64],
 ) -> (f64, f64, f64) {
-    let acts = eval_slot_activations(entry, x_row);
+    let ev = entry
+        .eval_gates_acts_and_delta_h(x_row)
+        .expect("verified WireSlotEntryJson dimensions");
+    let acts = &ev.post_swiglu_acts;
     let signed_tan = acts
         .get(1)
         .copied()
         .or_else(|| acts.first().copied())
         .unwrap_or(0.0);
     let pair_mag = acts.iter().map(|a| a * a).sum::<f64>().sqrt();
-    let entry_phys_l2 = entry
-        .w_down
-        .iter()
-        .map(|row| {
-            let delta_j: f64 = row
-                .iter()
-                .zip(&acts)
-                .map(|(&w, &a)| f64::from(w) * a)
-                .sum();
-            delta_j * delta_j
-        })
-        .sum::<f64>()
-        .sqrt();
+    let entry_phys_l2 = l2_norm(&ev.delta_h);
     (signed_tan, pair_mag, entry_phys_l2)
 }
 
@@ -270,13 +237,11 @@ pub(crate) fn eval_combined_cold_entries_l2_max(
                 combined.fill(0.0);
                 let x_row = grp.mat.row(r);
                 for entry in entries {
-                    let acts = eval_slot_activations(entry, x_row);
-                    for (out_j, down_row) in combined.iter_mut().zip(&entry.w_down) {
-                        *out_j += down_row
-                            .iter()
-                            .zip(&acts)
-                            .map(|(&w, &a)| f64::from(w) * a)
-                            .sum::<f64>();
+                    let dh = entry
+                        .eval_delta_h(x_row)
+                        .expect("verified WireSlotEntryJson dimensions");
+                    for (out_j, &d_j) in combined.iter_mut().zip(&dh) {
+                        *out_j += d_j;
                     }
                 }
                 worst = worst.max(l2_norm(&combined));

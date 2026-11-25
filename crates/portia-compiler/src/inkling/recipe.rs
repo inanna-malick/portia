@@ -14,8 +14,8 @@ use super::alcove::{
 use super::jacobian::{
     block_attn_res_forward, collect_causal_downstream_queries, compute_causal_site_readout_target,
     compute_coda_l23_readout_target, merge_outlier_coords_with_empirical,
-    project_orthogonal_two_pass, unweighted_rms_norm, weighted_rms_norm, CodaReadoutOptions,
-    ShortConvWeights, MIN_STATIC_SCONV_CURSOR_GAIN,
+    project_orthogonal_two_pass, weighted_rms_norm, CodaReadoutOptions, ShortConvWeights,
+    MIN_STATIC_SCONV_CURSOR_GAIN,
 };
 use super::router_and_diode::{
     compile_inkling_zener_diode_slot, evaluate_conformal_diode_repo_cv, slice_rows,
@@ -33,430 +33,72 @@ use super::vocab_isa::{
 use super::{
     empirical_outlier_coords_for_dim, InklingCheckpointExportPlan, InklingCompilerError,
     InklingWidenedExpertSlot, InklingWidenedExpertSpec, EMPIRICAL_OUTLIER_COORDS,
-    INKLING_CODA_FINAL_LAYER, INKLING_HIDDEN_SIZE, INKLING_MOE_INTERMEDIATE_SIZE, INKLING_RMS_EPS,
+    INKLING_HIDDEN_SIZE, INKLING_MOE_INTERMEDIATE_SIZE, INKLING_RMS_EPS,
 };
 use crate::model_identity::INKLING_2_MINI_MODEL_ID;
 use crate::numerics::{dot_f64, l2_norm, StateMatrix};
 use crate::wire::{
     ManifestCoordKey, SiteMap, WireCartridgeHeader, WireCartridgeManifest,
-    WireCartridgeManifestJson, WireSiteCartridgeManifestJson, WireSlotEntryJson, WireSoftcapSpec,
-    WireVocabChannelPatchJson, DEFAULT_PASS_SCALE, MAX_WIDENED_SLOTS,
+    WireSiteCartridgeManifestJson, WireSlotEntryJson, WireSoftcapSpec, WireVocabChannelPatchJson,
+    DEFAULT_PASS_SCALE, MAX_WIDENED_SLOTS,
 };
-use portia_core::coords::VisitIndex;
+use portia_core::coords::{VisitIndex, VisitStepIndex};
 use portia_core::exo::{
-    ExoChannel, TOK_IMAGE_PLACEHOLDER, TOK_INVOKE_TOOL_JSON, TOK_INVOKE_TOOL_TEXT,
-    INKLING_UNPADDED_VOCAB_SIZE,
+    AnchorExecVerdict, D1AnchorKind, D1ExperimentArm, ExoAnchorKind, ExoChannel, RouteScoreDomain,
+    INKLING_UNPADDED_VOCAB_SIZE, TOK_INVOKE_TOOL_JSON, TOK_INVOKE_TOOL_TEXT,
 };
 use portia_core::{
-    CartridgeBank, ExoRoleStance, LayerIndex, LoopSiteCoord, RecurrentLoopTopology, WireBankKey,
+    AnchorId, AnchorParent, CartridgeBank, CoreProtocolError, ExoRoleStance, LayerIndex,
+    LoopSiteCoord, RecurrentLoopTopology, TokenId, TokenOffset, WireBankKey,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::str::FromStr;
 
-/// Canonical 4 structural `ExoPayload:<op>` channels compiled at `layers.23`.
-pub const DEFAULT_EXO_PAYLOAD_CHANNELS: [ExoChannel; 4] = [
-    ExoChannel::Fold,
-    ExoChannel::Commit,
-    ExoChannel::Fork,
-    ExoChannel::Rewind,
-];
-
-/// Starter-token readout contrast for a single `CartridgeBank::ExoPayload(channel)` bank at `layers.23`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ExoPayloadStarterContrast {
-    pub channel: ExoChannel,
-    pub pos_token_id: u32,
-    pub neg_token_ids: Vec<u32>,
-    pub target_logit_delta: f64,
-    pub diode: DiodeTargets,
-}
-
-impl ExoPayloadStarterContrast {
-    #[must_use]
-    pub fn new(channel: ExoChannel, pos_token_id: u32, neg_token_ids: Vec<u32>) -> Self {
-        Self {
-            channel,
-            pos_token_id,
-            neg_token_ids,
-            target_logit_delta: 4.5,
-            diode: DiodeTargets::default(),
-        }
-    }
-
-    pub fn verify(&self) -> Result<(), InklingCompilerError> {
-        let limit = INKLING_UNPADDED_VOCAB_SIZE as u32;
-        if self.pos_token_id >= limit || self.pos_token_id == TOK_IMAGE_PLACEHOLDER {
-            return Err(InklingCompilerError::InvalidSpec {
-                context: "ExoPayloadStarterContrast",
-                reason: format!("invalid pos_token_id={}", self.pos_token_id),
-            });
-        }
-        if self.neg_token_ids.is_empty()
-            || self.neg_token_ids.contains(&self.pos_token_id)
-            || self
-                .neg_token_ids
-                .iter()
-                .any(|&t| t >= limit || t == TOK_IMAGE_PLACEHOLDER)
-        {
-            return Err(InklingCompilerError::InvalidSpec {
-                context: "ExoPayloadStarterContrast",
-                reason: "neg_token_ids must be non-empty, in-bounds, and exclude pos_token_id"
-                    .to_string(),
-            });
-        }
-        if !self.target_logit_delta.is_finite() || self.target_logit_delta <= 0.0 {
-            return Err(InklingCompilerError::InvalidSpec {
-                context: "ExoPayloadStarterContrast",
-                reason: format!("target_logit_delta={} must be > 0", self.target_logit_delta),
-            });
-        }
-        self.diode.verify()
-    }
-}
-
-/// Captured `layers.23` MLP activations and post-conv `w_down` target ($\Delta h \in \ker(Q_{\text{causal}})$)
-/// for an `ExoPayload(ch)` slot, plus optional `ShortConv` & reader-nullspace witnesses for static `.safetensors` lowering.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ExoPayloadLayer23Capture {
-    pub x23_pos: StateMatrix,
-    pub x23_neg: StateMatrix,
-    pub x23_bg: StateMatrix,
-    pub pos_group_ids: Option<Vec<usize>>,
-    pub readout_w_down: Vec<f64>,
-    pub post_conv_calibrated: bool,
-    pub sconv: Option<ShortConvWeights>,
-    pub protected_queries: Option<StateMatrix>,
-}
-
-impl ExoPayloadLayer23Capture {
-    /// Compute post-conv `readout_w_down` ($\Delta h \in \ker(Q_{\text{causal}})$, `post_conv_calibrated = true`,
-    /// `0` `/ g_i` division) via [`compute_coda_l23_readout_target`], guarding `|g_i| < 1e-3` coordinates
-    /// before nullspace projection so downstream static `.safetensors` lowering matches post-conv sidecars `1:1`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn from_coda_l23_states(
-        x23_pos: StateMatrix,
-        x23_neg: StateMatrix,
-        x23_bg: StateMatrix,
-        pos_group_ids: Option<Vec<usize>>,
-        v4: &[f64],
-        h_final: &[f64],
-        alpha4_fin: f64,
-        norm_weight: &[f64],
-        unembed_weight: &StateMatrix,
-        contrast: &ExoPayloadStarterContrast,
-        sconv: &ShortConvWeights,
-        protected_queries: Option<&StateMatrix>,
-        outlier_coords: &[usize],
-    ) -> Result<Self, InklingCompilerError> {
-        contrast.verify()?;
-        let d = unembed_weight.hidden_dim();
-        let u_pos = unembed_weight.row(contrast.pos_token_id as usize);
-        let mut neg_data = Vec::with_capacity(contrast.neg_token_ids.len() * d);
-        for &nt in &contrast.neg_token_ids {
-            neg_data.extend_from_slice(unembed_weight.row(nt as usize));
-        }
-        let u_negs =
-            StateMatrix::try_new("payload_u_negs", contrast.neg_token_ids.len(), d, neg_data)?;
-        let mut guarded_outliers: Vec<usize> = outlier_coords.to_vec();
-        for c in sconv.near_singular_coords(MIN_STATIC_SCONV_CURSOR_GAIN) {
-            if !guarded_outliers.contains(&c) {
-                guarded_outliers.push(c);
-            }
-        }
-        let opts = CodaReadoutOptions {
-            target_logit_delta: contrast.target_logit_delta,
-            outlier_coords: guarded_outliers,
-            precompensate_sconv: false,
-            ..CodaReadoutOptions::default()
-        };
-        let y_norm = weighted_rms_norm(h_final, norm_weight, opts.eps)?;
-        let raw_pos = dot_f64(&y_norm, u_pos);
-        let raw_negs: Vec<f64> = (0..u_negs.nrows())
-            .map(|k| dot_f64(&y_norm, u_negs.row(k)))
-            .collect();
-        let target = compute_coda_l23_readout_target(
-            v4,
-            h_final,
-            alpha4_fin,
-            norm_weight,
-            u_pos,
-            &u_negs,
-            raw_pos,
-            &raw_negs,
-            sconv,
-            protected_queries,
-            &opts,
-        )?;
-        let mut full_prot_data = unweighted_rms_norm(v4, opts.eps);
-        let mut full_prot_rows = 1usize;
-        if let Some(pq) = protected_queries {
-            full_prot_data.extend_from_slice(pq.as_slice());
-            full_prot_rows += pq.nrows();
-        }
-        let full_prot =
-            StateMatrix::try_new("payload_l23_protected", full_prot_rows, d, full_prot_data)?;
-        Ok(Self {
-            x23_pos,
-            x23_neg,
-            x23_bg,
-            pos_group_ids,
-            readout_w_down: target.w_down,
-            post_conv_calibrated: target.post_conv_calibrated,
-            sconv: Some(sconv.clone()),
-            protected_queries: Some(full_prot),
-        })
-    }
-}
-
-/// Declarative two-tier `Inkling-2-Mini` `Exo` cartridge recipe (`0` `OrientTrunk` MLP slots;
-/// `16+1` untied `vocab_patches` + optional `layers.23` `ExoPayload:<op>` Zener diodes).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct InklingTwoTierExoRecipe {
-    pub model_id: String,
-    pub hidden_size: usize,
-    pub moe_intermediate_size: usize,
-    pub payload_layer: LayerIndex,
-    pub payload_starters: BTreeMap<ExoChannel, ExoPayloadStarterContrast>,
-    pub outlier_coords: Vec<usize>,
-}
-
-impl Default for InklingTwoTierExoRecipe {
-    fn default() -> Self {
-        Self {
-            model_id: INKLING_2_MINI_MODEL_ID.to_string(),
-            hidden_size: INKLING_HIDDEN_SIZE,
-            moe_intermediate_size: INKLING_MOE_INTERMEDIATE_SIZE,
-            payload_layer: LayerIndex::new(INKLING_CODA_FINAL_LAYER),
-            payload_starters: BTreeMap::new(),
-            outlier_coords: EMPIRICAL_OUTLIER_COORDS.to_vec(),
-        }
-    }
-}
-
-impl InklingTwoTierExoRecipe {
-    #[must_use]
-    pub fn vocab_only(hidden_size: usize, moe_intermediate_size: usize) -> Self {
-        Self {
-            hidden_size,
-            moe_intermediate_size,
-            ..Self::default()
-        }
-    }
-
-    pub fn with_payload_contrasts(
-        hidden_size: usize,
-        moe_intermediate_size: usize,
-        contrasts: impl IntoIterator<Item = ExoPayloadStarterContrast>,
-    ) -> Result<Self, InklingCompilerError> {
-        let mut payload_starters = BTreeMap::new();
-        for c in contrasts {
-            c.verify()?;
-            if payload_starters.insert(c.channel, c).is_some() {
-                return Err(InklingCompilerError::InvalidSpec {
-                    context: "InklingTwoTierExoRecipe::with_payload_contrasts",
-                    reason: "duplicate ExoChannel starter contrast".to_string(),
-                });
-            }
-        }
-        Ok(Self {
-            hidden_size,
-            moe_intermediate_size,
-            payload_starters,
-            ..Self::default()
-        })
-    }
-}
-
-/// Compiled two-tier `Inkling-2-Mini` `WireCartridgeManifestJson`, per-channel Gate-1 slot bundles,
-/// and `.safetensors` widening export plan.
-#[derive(Debug, Clone, PartialEq)]
-pub struct CompiledInklingExoManifest {
-    pub manifest: WireCartridgeManifestJson,
-    pub payload_bundles: BTreeMap<ExoChannel, CompiledInklingSlotBundle>,
-    pub export_plan: InklingCheckpointExportPlan,
-}
-
-/// Compile `InklingTwoTierExoRecipe` into a validated `WireCartridgeManifestJson`:
-/// - `OrientTrunk` has `0` MLP slots (laminar `W_0` + `vocab_patches`).
-/// - Each `payload_starters` channel compiles into `banks[ExoPayload:<op>][layers.23]` with
-///   `SoftcappedSwiGLU` Zener diodes and optional post-sigmoid `router_weights` / `router_biases`.
-pub fn compile_inkling_two_tier_exo_manifest(
-    recipe: &InklingTwoTierExoRecipe,
-    vocab_patches: Vec<WireVocabChannelPatchJson>,
-    payload_captures: &BTreeMap<ExoChannel, ExoPayloadLayer23Capture>,
-    base_router: Option<(&StateMatrix, &[f64])>,
-    pad_experts_to_multiple: Option<usize>,
-) -> Result<CompiledInklingExoManifest, InklingCompilerError> {
-    if recipe.hidden_size == 0 || recipe.moe_intermediate_size == 0 {
-        return Err(InklingCompilerError::InvalidSpec {
-            context: "compile_inkling_two_tier_exo_manifest",
-            reason: "hidden_size and moe_intermediate_size must be > 0".to_string(),
-        });
-    }
-    if vocab_patches.is_empty() && recipe.payload_starters.is_empty() {
-        return Err(InklingCompilerError::InvalidSpec {
-            context: "compile_inkling_two_tier_exo_manifest",
-            reason: "recipe must carry non-empty vocab_patches or payload_starters".to_string(),
-        });
-    }
-
-    let (brw, brb) = match base_router {
-        Some((w, b)) => (Some(w), Some(b)),
-        None => (None, None),
-    };
-    let mut banks: BTreeMap<WireBankKey, BTreeMap<LayerIndex, Vec<WireSlotEntryJson>>> =
-        BTreeMap::new();
-    let mut payload_bundles = BTreeMap::new();
-    let mut next_rel_slot = 0usize;
-
-    for (&ch, contrast) in &recipe.payload_starters {
-        contrast.verify()?;
-        let Some(cap) = payload_captures.get(&ch) else {
-            return Err(InklingCompilerError::InvalidSpec {
-                context: "compile_inkling_two_tier_exo_manifest",
-                reason: format!("missing ExoPayloadLayer23Capture for channel {ch}"),
-            });
-        };
-        if cap.x23_pos.hidden_dim() != recipe.hidden_size {
-            return Err(InklingCompilerError::DimensionMismatch {
-                context: "compile_inkling_two_tier_exo_manifest::x23_pos",
-                expected: recipe.hidden_size,
-                actual: cap.x23_pos.hidden_dim(),
-            });
-        }
-        let bank = CartridgeBank::ExoPayload(ch);
-        let bundle = compile_inkling_zener_diode_slot(
-            &format!("exo_payload_{}", ch.as_str()),
-            recipe.payload_layer.get(),
-            bank.wire_key(),
-            None,
-            &contrast.diode,
-            &cap.x23_pos,
-            &cap.x23_neg,
-            &cap.x23_bg,
-            &cap.readout_w_down,
-            None,
-            cap.pos_group_ids.as_deref(),
-            None,
-            brw,
-            brb,
-            cap.post_conv_calibrated,
-        )?;
-
-        let span = bundle.slots.len();
-        if next_rel_slot + span > MAX_WIDENED_SLOTS {
-            return Err(InklingCompilerError::InvalidSpec {
-                context: "compile_inkling_two_tier_exo_manifest",
-                reason: format!(
-                    "widened slot count {} exceeds MAX_WIDENED_SLOTS ({MAX_WIDENED_SLOTS})",
-                    next_rel_slot + span
-                ),
-            });
-        }
-        let d = recipe.hidden_size;
-        let w_gate: Vec<Vec<f32>> = bundle.slots.iter().map(|s| s.w_gate.clone()).collect();
-        let w_up: Vec<Vec<f32>> = bundle.slots.iter().map(|s| s.w_up.clone()).collect();
-        let w_down: Vec<Vec<f32>> = (0..d)
-            .map(|r| bundle.slots.iter().map(|s| s.w_down[r]).collect())
-            .collect();
-        let has_router = bundle
+fn bundle_to_wire_slot_entry(
+    bundle: &CompiledInklingSlotBundle,
+    hidden_size: usize,
+    slot_lo: usize,
+    post_conv_calibrated: bool,
+    pass_scale: [f32; 3],
+) -> WireSlotEntryJson {
+    let span = bundle.slots.len();
+    let w_gate: Vec<Vec<f32>> = bundle.slots.iter().map(|s| s.w_gate.clone()).collect();
+    let w_up: Vec<Vec<f32>> = bundle.slots.iter().map(|s| s.w_up.clone()).collect();
+    let w_down: Vec<Vec<f32>> = (0..hidden_size)
+        .map(|r| bundle.slots.iter().map(|s| s.w_down[r]).collect())
+        .collect();
+    let has_router = bundle
+        .slots
+        .iter()
+        .all(|s| s.router_weight.is_some() && s.router_bias.is_some());
+    let router_weights = has_router.then(|| {
+        bundle
             .slots
             .iter()
-            .all(|s| s.router_weight.is_some() && s.router_bias.is_some());
-        let router_weights = has_router.then(|| {
-            bundle
-                .slots
-                .iter()
-                .map(|s| s.router_weight.clone().expect("checked"))
-                .collect()
-        });
-        let router_biases = has_router.then(|| {
-            bundle
-                .slots
-                .iter()
-                .map(|s| s.router_bias.expect("checked"))
-                .collect()
-        });
+            .map(|s| s.router_weight.clone().expect("checked"))
+            .collect()
+    });
+    let router_biases = has_router.then(|| {
+        bundle
+            .slots
+            .iter()
+            .map(|s| s.router_bias.expect("checked"))
+            .collect()
+    });
 
-        let entry = WireSlotEntryJson {
-            slot_lo: recipe.moe_intermediate_size + next_rel_slot,
-            slot_hi: recipe.moe_intermediate_size + next_rel_slot + span,
-            w_gate,
-            w_up,
-            w_down,
-            router_weights,
-            router_biases,
-            post_conv_calibrated: cap.post_conv_calibrated,
-            pass_scale: crate::wire::DEFAULT_PASS_SCALE,
-        };
-        next_rel_slot += span;
-        banks
-            .entry(WireBankKey(bank))
-            .or_default()
-            .entry(recipe.payload_layer)
-            .or_default()
-            .push(entry);
-        payload_bundles.insert(ch, bundle);
+    WireSlotEntryJson {
+        slot_lo,
+        slot_hi: slot_lo + span,
+        w_gate,
+        w_up,
+        w_down,
+        router_weights,
+        router_biases,
+        post_conv_calibrated,
+        pass_scale,
     }
-
-    let softcapped_swiglu = (!banks.is_empty()).then(WireSoftcapSpec::default);
-    let manifest = WireCartridgeManifestJson {
-        header: Some(WireCartridgeHeader {
-            model_family: recipe.model_id.clone(),
-            checkpoint_revision: None,
-            capture_sha256: None,
-        }),
-        model_id: Some(recipe.model_id.clone()),
-        checkpoint_compatibility: None,
-        base_intermediate_size: recipe.moe_intermediate_size,
-        widened_slots: next_rel_slot,
-        banks,
-        permanent_static: BTreeMap::new(),
-        vocab_patches,
-        softcapped_swiglu,
-        mode_grammars: BTreeMap::new(),
-        bisimulation_receipt: None,
-    };
-    debug_assert!(!manifest
-        .banks
-        .contains_key(&WireBankKey(CartridgeBank::OrientTrunk)));
-    manifest.verify_schema_integrity()?;
-
-    let mut sconv_by_layer: BTreeMap<usize, ShortConvWeights> = BTreeMap::new();
-    let mut prot_blocks_by_layer: BTreeMap<usize, Vec<StateMatrix>> = BTreeMap::new();
-    for ch in recipe.payload_starters.keys() {
-        if let Some(cap) = payload_captures.get(ch) {
-            if let Some(sc) = &cap.sconv {
-                sconv_by_layer
-                    .entry(recipe.payload_layer.get())
-                    .or_insert_with(|| sc.clone());
-            }
-            if let Some(pq) = &cap.protected_queries {
-                prot_blocks_by_layer
-                    .entry(recipe.payload_layer.get())
-                    .or_default()
-                    .push(pq.clone());
-            }
-        }
-    }
-    let mut prot_by_layer: BTreeMap<usize, StateMatrix> = BTreeMap::new();
-    for (l_idx, mats) in &prot_blocks_by_layer {
-        let refs: Vec<&StateMatrix> = mats.iter().collect();
-        prot_by_layer.insert(*l_idx, StateMatrix::vstack("export_prot_queries", &refs)?);
-    }
-
-    let export_plan = build_inkling_export_plan_with_shortconv(
-        &manifest,
-        (!sconv_by_layer.is_empty()).then_some(&sconv_by_layer),
-        (!prot_by_layer.is_empty()).then_some(&prot_by_layer),
-        &recipe.outlier_coords,
-        pad_experts_to_multiple,
-    )?;
-    Ok(CompiledInklingExoManifest {
-        manifest,
-        payload_bundles,
-        export_plan,
-    })
 }
 
 /// Lower a validated `Inkling-2-Mini` [`WireCartridgeManifest<K>`] (`WireCartridgeManifestJson` or
@@ -698,7 +340,7 @@ pub(crate) fn build_inkling_export_plan_filtered_internal<K: ManifestCoordKey>(
                 };
                 appended_experts.push(InklingWidenedExpertSpec {
                     expert_id: format!("L{layer_idx}_{}_{abs_slot}", bank_label.replace(':', "_")),
-                    layer_idx,
+                    layer_idx: layer_typed,
                     router_weight: rws[s].clone(),
                     router_bias: rbs[s],
                     slots: vec![InklingWidenedExpertSlot {
@@ -821,9 +463,9 @@ impl FullStackSiteDisposition {
 
     #[inline]
     #[must_use]
-    pub const fn pass_filter(self, site: LoopSiteCoord) -> Option<usize> {
+    pub const fn pass_filter(self, site: LoopSiteCoord) -> Option<VisitIndex> {
         match self {
-            Self::Core(_) => Some(site.visit.get()),
+            Self::Core(_) => Some(site.visit),
             Self::Coda => None,
         }
     }
@@ -1314,8 +956,8 @@ pub fn compile_inkling_full_stack_exo_manifest(
 
         let bundle = compile_inkling_zener_diode_slot(
             &ob.obligation_id,
-            ob.site.layer.get(),
-            ob.bank.wire_key(),
+            ob.site.layer,
+            ob.bank,
             ob.disposition.pass_filter(ob.site),
             &ob.diode,
             &ob.x_pos,
@@ -1348,41 +990,13 @@ pub fn compile_inkling_full_stack_exo_manifest(
         next_rel_slot_by_bank_site.insert((bank_key, ob.site), rel_hi);
         max_widened_slots = max_widened_slots.max(rel_hi);
 
-        let w_gate: Vec<Vec<f32>> = bundle.slots.iter().map(|s| s.w_gate.clone()).collect();
-        let w_up: Vec<Vec<f32>> = bundle.slots.iter().map(|s| s.w_up.clone()).collect();
-        let w_down: Vec<Vec<f32>> = (0..d)
-            .map(|r| bundle.slots.iter().map(|s| s.w_down[r]).collect())
-            .collect();
-        let has_router = bundle
-            .slots
-            .iter()
-            .all(|s| s.router_weight.is_some() && s.router_bias.is_some());
-        let router_weights = has_router.then(|| {
-            bundle
-                .slots
-                .iter()
-                .map(|s| s.router_weight.clone().expect("checked"))
-                .collect()
-        });
-        let router_biases = has_router.then(|| {
-            bundle
-                .slots
-                .iter()
-                .map(|s| s.router_bias.expect("checked"))
-                .collect()
-        });
-
-        let entry = WireSlotEntryJson {
-            slot_lo: recipe.moe_intermediate_size + rel_lo,
-            slot_hi: recipe.moe_intermediate_size + rel_hi,
-            w_gate,
-            w_up,
-            w_down,
-            router_weights,
-            router_biases,
-            post_conv_calibrated: ob.post_conv_calibrated,
-            pass_scale: ob.disposition.pass_scale(),
-        };
+        let entry = bundle_to_wire_slot_entry(
+            &bundle,
+            d,
+            recipe.moe_intermediate_size + rel_lo,
+            ob.post_conv_calibrated,
+            ob.disposition.pass_scale(),
+        );
 
         banks
             .entry(bank_key)
@@ -1402,6 +1016,7 @@ pub fn compile_inkling_full_stack_exo_manifest(
         }),
         model_id: Some(recipe.model_id.clone()),
         checkpoint_compatibility: None,
+        provenance_record: None,
         base_intermediate_size: recipe.moe_intermediate_size,
         widened_slots: max_widened_slots,
         banks,
@@ -1419,68 +1034,335 @@ pub fn compile_inkling_full_stack_exo_manifest(
     })
 }
 
-/// Scalar `D1` (`anchors.parquet`) metadata row matching `ANCHORS_ARROW_SCHEMA` (`scripts/inkling_lab/bundle_io.py`).
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+/// Closed logit-margin evaluation domain recorded in `anchors.parquet` (`route_score_domain`),
+/// extending [`RouteScoreDomain`] with `"post_sigmoid_128"` and coercing `"exo_isa_13"` -> `Core(RouteScoreDomain::Exo13)`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum D1RouteScoreDomain {
+    Core(RouteScoreDomain),
+    PostSigmoid128,
+}
+
+impl D1RouteScoreDomain {
+    #[must_use]
+    pub fn to_wire_string(&self) -> String {
+        match self {
+            Self::Core(dom) => dom.to_wire_string(),
+            Self::PostSigmoid128 => "post_sigmoid_128".to_string(),
+        }
+    }
+}
+
+impl FromStr for D1RouteScoreDomain {
+    type Err = CoreProtocolError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let trimmed = raw.trim();
+        match trimmed.to_ascii_lowercase().as_str() {
+            "post_sigmoid_128" => Ok(Self::PostSigmoid128),
+            "exo_isa_13" => Ok(Self::Core(RouteScoreDomain::Exo13)),
+            _ => trimmed.parse::<RouteScoreDomain>().map(Self::Core),
+        }
+    }
+}
+
+impl fmt::Display for D1RouteScoreDomain {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_wire_string())
+    }
+}
+
+impl Serialize for D1RouteScoreDomain {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_wire_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for D1RouteScoreDomain {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        s.parse::<Self>().map_err(serde::de::Error::custom)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct RawD1AnchorRecordWire {
+    anchor_id: i64,
+    #[serde(default)]
+    parent_anchor_id: Option<i64>,
+    #[serde(default)]
+    run_id: String,
+    #[serde(default)]
+    task_id: String,
+    #[serde(default)]
+    arm: String,
+    #[serde(default)]
+    habitat: String,
+    #[serde(default)]
+    actor_id: String,
+    #[serde(default)]
+    role_stance: String,
+    #[serde(default)]
+    turn_seq: i64,
+    #[serde(default)]
+    anchor_kind: String,
+    #[serde(default)]
+    tok_idx: i64,
+    #[serde(default)]
+    channel: String,
+    #[serde(default)]
+    exit_code: Option<i32>,
+    #[serde(default)]
+    mutated: Option<bool>,
+    #[serde(default)]
+    bounced: bool,
+    #[serde(default)]
+    kv_tokens: i64,
+    #[serde(default)]
+    orient_entropy_nats: Option<f32>,
+    #[serde(default)]
+    opcode_margin_logits: Option<f32>,
+    #[serde(default)]
+    v41_whitened_max_lag4_cos: Option<f32>,
+    #[serde(default)]
+    h0_pass: Option<bool>,
+    #[serde(default)]
+    payload_preview: String,
+    #[serde(default)]
+    obs_preview: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    actor_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    route_score_domain: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    emitted_token_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    phenomenon_tag: Option<String>,
+}
+
+/// Scalar `D1` (`anchors.parquet`) metadata row matching `ANCHORS_ARROW_SCHEMA` (`scripts/inkling_lab/bundle_io.py`),
+/// carrying positive domain types (`AnchorId`, `AnchorParent`, `D1ExperimentArm`, `D1AnchorKind`,
+/// `ExoRoleStance`, `TokenOffset`, `AnchorExecVerdict`, `D1RouteScoreDomain`, `TokenId`).
+#[derive(Debug, Clone, PartialEq)]
 pub struct D1AnchorRecord {
-    pub anchor_id: usize,
-    #[serde(default)]
-    pub parent_anchor_id: Option<usize>,
-    #[serde(default)]
+    pub anchor_id: AnchorId,
+    pub parent_anchor_id: AnchorParent,
     pub run_id: String,
-    #[serde(default)]
     pub task_id: String,
-    #[serde(default)]
-    pub arm: String,
-    #[serde(default)]
+    pub arm: D1ExperimentArm,
     pub habitat: String,
-    #[serde(default)]
     pub actor_id: String,
-    #[serde(default)]
-    pub role_stance: String,
-    #[serde(default)]
-    pub turn_seq: i32,
-    #[serde(default)]
-    pub anchor_kind: String,
-    #[serde(default)]
-    pub tok_idx: i32,
-    #[serde(default)]
+    pub role_stance: ExoRoleStance,
+    pub turn_seq: u32,
+    pub anchor_kind: D1AnchorKind,
+    pub tok_idx: TokenOffset,
     pub channel: String,
-    #[serde(default)]
-    pub exit_code: Option<i32>,
-    #[serde(default)]
-    pub mutated: Option<bool>,
-    #[serde(default)]
+    pub exec_verdict: AnchorExecVerdict,
     pub bounced: bool,
-    #[serde(default)]
-    pub kv_tokens: i32,
-    #[serde(default)]
+    pub kv_tokens: u32,
     pub orient_entropy_nats: Option<f32>,
-    #[serde(default)]
     pub opcode_margin_logits: Option<f32>,
-    #[serde(default)]
     pub v41_whitened_max_lag4_cos: Option<f32>,
-    #[serde(default)]
     pub h0_pass: Option<bool>,
-    #[serde(default)]
     pub payload_preview: String,
-    #[serde(default)]
     pub obs_preview: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actor_path: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub route_score_domain: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub emitted_token_id: Option<i32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_score_domain: Option<D1RouteScoreDomain>,
+    pub emitted_token_id: Option<TokenId>,
     pub phenomenon_tag: Option<String>,
 }
 
+impl Default for D1AnchorRecord {
+    fn default() -> Self {
+        Self {
+            anchor_id: AnchorId::new(0),
+            parent_anchor_id: AnchorParent::Root,
+            run_id: String::new(),
+            task_id: String::new(),
+            arm: D1ExperimentArm::Stock,
+            habitat: String::new(),
+            actor_id: String::new(),
+            role_stance: ExoRoleStance::Implementer,
+            turn_seq: 0,
+            anchor_kind: D1AnchorKind::Hinge(ExoAnchorKind::TurnOpenThink),
+            tok_idx: TokenOffset::new(0),
+            channel: "content_text".to_string(),
+            exec_verdict: AnchorExecVerdict::NotExecuted,
+            bounced: false,
+            kv_tokens: 0,
+            orient_entropy_nats: None,
+            opcode_margin_logits: None,
+            v41_whitened_max_lag4_cos: None,
+            h0_pass: None,
+            payload_preview: String::new(),
+            obs_preview: String::new(),
+            actor_path: None,
+            route_score_domain: None,
+            emitted_token_id: None,
+            phenomenon_tag: None,
+        }
+    }
+}
+
+impl Serialize for D1AnchorRecord {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let (exit_code, mutated) = match self.exec_verdict {
+            AnchorExecVerdict::NotExecuted => (None, None),
+            AnchorExecVerdict::Executed {
+                exit_code, mutated, ..
+            } => (Some(exit_code), Some(mutated)),
+        };
+        let wire = RawD1AnchorRecordWire {
+            anchor_id: self.anchor_id.as_i64(),
+            parent_anchor_id: self.parent_anchor_id.to_optional_i64(),
+            run_id: self.run_id.clone(),
+            task_id: self.task_id.clone(),
+            arm: self.arm.as_str().to_string(),
+            habitat: self.habitat.clone(),
+            actor_id: self.actor_id.clone(),
+            role_stance: self.role_stance.as_str().to_string(),
+            turn_seq: i64::from(self.turn_seq),
+            anchor_kind: self.anchor_kind.as_str().to_string(),
+            tok_idx: i64::from(self.tok_idx.get()),
+            channel: self.channel.clone(),
+            exit_code,
+            mutated,
+            bounced: self.bounced,
+            kv_tokens: i64::from(self.kv_tokens),
+            orient_entropy_nats: self.orient_entropy_nats,
+            opcode_margin_logits: self.opcode_margin_logits,
+            v41_whitened_max_lag4_cos: self.v41_whitened_max_lag4_cos,
+            h0_pass: self.effective_h0_pass(),
+            payload_preview: self.payload_preview.clone(),
+            obs_preview: self.obs_preview.clone(),
+            actor_path: self.actor_path.clone(),
+            route_score_domain: self
+                .route_score_domain
+                .as_ref()
+                .map(D1RouteScoreDomain::to_wire_string),
+            emitted_token_id: self.emitted_token_id.map(|t| i64::from(t.get())),
+            phenomenon_tag: self.phenomenon_tag.clone(),
+        };
+        wire.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for D1AnchorRecord {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = RawD1AnchorRecordWire::deserialize(deserializer)?;
+        let anchor_id = AnchorId::try_from(raw.anchor_id).map_err(serde::de::Error::custom)?;
+        let parent_anchor_id =
+            AnchorParent::from_optional_i64(raw.parent_anchor_id).map_err(serde::de::Error::custom)?;
+        let arm = if raw.arm.trim().is_empty() {
+            D1ExperimentArm::Stock
+        } else {
+            super::d1_bundle::coerce_d1_arm_name(&raw.arm).map_err(serde::de::Error::custom)?
+        };
+        let role_stance = if raw.role_stance.trim().is_empty() {
+            ExoRoleStance::Implementer
+        } else {
+            ExoRoleStance::parse_flexible(&raw.role_stance).ok_or_else(|| {
+                serde::de::Error::custom(format!("invalid role_stance {:?}", raw.role_stance))
+            })?
+        };
+        let turn_seq = u32::try_from(raw.turn_seq).map_err(|_| {
+            serde::de::Error::custom(format!("turn_seq must be >= 0, got {}", raw.turn_seq))
+        })?;
+        let anchor_kind = if raw.anchor_kind.trim().is_empty() {
+            D1AnchorKind::Hinge(ExoAnchorKind::TurnOpenThink)
+        } else {
+            raw.anchor_kind
+                .parse::<D1AnchorKind>()
+                .map_err(serde::de::Error::custom)?
+        };
+        let tok_idx = TokenOffset::try_from(raw.tok_idx).map_err(serde::de::Error::custom)?;
+        let kv_tokens = u32::try_from(raw.kv_tokens).map_err(|_| {
+            serde::de::Error::custom(format!("kv_tokens must be >= 0, got {}", raw.kv_tokens))
+        })?;
+        let exec_verdict = match (raw.exit_code, raw.mutated) {
+            (None, None) => AnchorExecVerdict::NotExecuted,
+            (ec, mut_opt) => AnchorExecVerdict::Executed {
+                exit_code: ec.unwrap_or(0),
+                mutated: mut_opt.unwrap_or(false),
+                h0_pass: raw.h0_pass,
+            },
+        };
+        let route_score_domain = match raw.route_score_domain.filter(|s| !s.trim().is_empty()) {
+            Some(s) => Some(
+                s.parse::<D1RouteScoreDomain>()
+                    .map_err(serde::de::Error::custom)?,
+            ),
+            None => None,
+        };
+        let emitted_token_id = match raw.emitted_token_id {
+            Some(tid) => {
+                let u = u32::try_from(tid).map_err(|_| {
+                    serde::de::Error::custom(format!("invalid emitted_token_id {tid}"))
+                })?;
+                Some(TokenId::new(u))
+            }
+            None => None,
+        };
+        Ok(Self {
+            anchor_id,
+            parent_anchor_id,
+            run_id: raw.run_id,
+            task_id: raw.task_id,
+            arm,
+            habitat: raw.habitat,
+            actor_id: raw.actor_id,
+            role_stance,
+            turn_seq,
+            anchor_kind,
+            tok_idx,
+            channel: if raw.channel.is_empty() {
+                "content_text".to_string()
+            } else {
+                raw.channel
+            },
+            exec_verdict,
+            bounced: raw.bounced,
+            kv_tokens,
+            orient_entropy_nats: raw.orient_entropy_nats,
+            opcode_margin_logits: raw.opcode_margin_logits,
+            v41_whitened_max_lag4_cos: raw.v41_whitened_max_lag4_cos,
+            h0_pass: raw.h0_pass,
+            payload_preview: raw.payload_preview,
+            obs_preview: raw.obs_preview,
+            actor_path: raw.actor_path.filter(|s| !s.is_empty()),
+            route_score_domain,
+            emitted_token_id,
+            phenomenon_tag: raw.phenomenon_tag.filter(|s| !s.is_empty()),
+        })
+    }
+}
+
 impl D1AnchorRecord {
+    /// Effective `H = 0` pass/fail verdict (`h0_pass` synchronized with `exec_verdict`).
+    #[inline]
+    #[must_use]
+    pub const fn effective_h0_pass(&self) -> Option<bool> {
+        match self.h0_pass {
+            Some(v) => Some(v),
+            None => match self.exec_verdict {
+                AnchorExecVerdict::Executed { h0_pass, .. } => h0_pass,
+                AnchorExecVerdict::NotExecuted => None,
+            },
+        }
+    }
+
+    /// Update `h0_pass` across both the row-level rollout field and `AnchorExecVerdict::Executed`.
+    pub fn set_h0_pass(&mut self, verdict: Option<bool>) {
+        self.h0_pass = verdict;
+        if let AnchorExecVerdict::Executed { ref mut h0_pass, .. } = self.exec_verdict {
+            *h0_pass = verdict;
+        }
+    }
+
     /// Map `(turn_seq, kv_tokens)` into the 4-bucket [`IsaDepthBucket`] (`>= 8,192` -> `BeyondLogScaleFloor`).
     #[must_use]
     pub fn depth_bucket(&self) -> IsaDepthBucket {
-        let turn_1based = (self.turn_seq.max(0) as usize) + 1;
-        let kv = self.kv_tokens.max(0) as usize;
+        let turn_1based = (self.turn_seq as usize) + 1;
+        let kv = self.kv_tokens as usize;
         IsaDepthBucket::from_turn_and_kv_tokens(turn_1based, kv)
     }
 
@@ -1497,14 +1379,8 @@ impl D1AnchorRecord {
     }
 
     #[must_use]
-    pub fn parsed_role_stance(&self) -> Option<ExoRoleStance> {
-        match self.role_stance.trim().to_ascii_lowercase().as_str() {
-            "coordinator" => Some(ExoRoleStance::Coordinator),
-            "spec_tester" => Some(ExoRoleStance::SpecTester),
-            "implementer" => Some(ExoRoleStance::Implementer),
-            "reviewer" => Some(ExoRoleStance::Reviewer),
-            _ => None,
-        }
+    pub const fn parsed_role_stance(&self) -> Option<ExoRoleStance> {
+        Some(self.role_stance)
     }
 
     /// Canonical repository group key derived from `task_id` for Leave-Repo-Out conformal splits:
@@ -1542,43 +1418,38 @@ impl D1AnchorRecord {
     }
 }
 
-/// Map a `0..48` `Inkling-2-Mini` `visit_step` into a compilable `(LoopSiteCoord, FullStackSiteDisposition)`.
+/// Map a `0..48` `Inkling-2-Mini` [`VisitStepIndex`] into a compilable `(LoopSiteCoord, FullStackSiteDisposition)`,
+/// delegating loop unrolling strictly to [`RecurrentLoopTopology::INKLING_2_MINI_3PASS`] so physical
+/// `LayerIndex` values (`0..24`) can never silently alias as `VisitStepIndex`.
 pub fn d1_visit_step_to_site_and_disposition(
-    visit_step: usize,
+    visit_step: VisitStepIndex,
 ) -> Result<(LoopSiteCoord, FullStackSiteDisposition), InklingCompilerError> {
-    if visit_step == 46 || visit_step == 47 {
-        let layer = 18 + (visit_step - 42);
-        return Ok((
-            LoopSiteCoord::new(LayerIndex::new(layer), VisitIndex::new(0)),
-            FullStackSiteDisposition::Coda,
-        ));
+    let site = RecurrentLoopTopology::INKLING_2_MINI_3PASS
+        .step_to_site(visit_step)
+        .ok_or_else(|| InklingCompilerError::InvalidSpec {
+            context: "d1_visit_step_to_site_and_disposition",
+            reason: format!(
+                "visit_step={} is outside 0..48 INKLING_2_MINI_3PASS bounds",
+                visit_step.get()
+            ),
+        })?;
+    let layer = site.layer.get();
+    if layer == 22 || layer == 23 {
+        return Ok((site, FullStackSiteDisposition::Coda));
     }
-    if (6..42).contains(&visit_step) {
-        let rel = visit_step - 6;
-        let pass = rel / 12;
-        let layer = 6 + (rel % 12);
-        if !(10..=17).contains(&layer) {
-            return Err(InklingCompilerError::InvalidSpec {
-                context: "d1_visit_step_to_site_and_disposition",
-                reason: format!(
-                    "Core loop visit_step={visit_step} maps to layer {layer}; full-stack obligations require Core L10..=17 or Coda L22..=23 (steps 46..=47)"
-                ),
-            });
-        }
-        let regime = if pass == 2 {
+    if (10..=17).contains(&layer) {
+        let regime = if site.visit.get() == 2 {
             CorePassRegime::ReadoutP3
         } else {
             CorePassRegime::TelegraphP12
         };
-        return Ok((
-            LoopSiteCoord::new(LayerIndex::new(layer), VisitIndex::new(pass)),
-            FullStackSiteDisposition::Core(regime),
-        ));
+        return Ok((site, FullStackSiteDisposition::Core(regime)));
     }
     Err(InklingCompilerError::InvalidSpec {
         context: "d1_visit_step_to_site_and_disposition",
         reason: format!(
-            "visit_step={visit_step} is outside compilable Tier-1/Tier-2 sites (Core L10..=17 or Coda L22..=23 steps 46..=47)"
+            "visit_step={} maps to site {site}; full-stack obligations require Core L10..=17 or Coda L22..=23 (steps 46..=47)",
+            visit_step.get()
         ),
     })
 }
@@ -1809,10 +1680,10 @@ fn extract_counterfactual_pairs_from_d1(
     site_slot: usize,
 ) -> Result<Vec<CounterfactualSiblingPair>, InklingCompilerError> {
     let d = states.hidden_size;
-    let mut chains_by_key: BTreeMap<(String, String, String), Vec<usize>> = BTreeMap::new();
+    let mut chains_by_key: BTreeMap<(String, D1ExperimentArm, String), Vec<usize>> = BTreeMap::new();
     for (idx, a) in anchors.iter().enumerate() {
         chains_by_key
-            .entry((a.run_id.clone(), a.arm.clone(), a.task_id.clone()))
+            .entry((a.run_id.clone(), a.arm, a.task_id.clone()))
             .or_default()
             .push(idx);
     }
@@ -1820,7 +1691,8 @@ fn extract_counterfactual_pairs_from_d1(
         idxs.sort_by_key(|&i| (anchors[i].turn_seq, anchors[i].tok_idx, anchors[i].anchor_id));
     }
 
-    let mut owner_chain_by_anchor_id: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
+    let mut owner_chain_by_anchor_id: BTreeMap<AnchorId, (String, D1ExperimentArm, String)> =
+        BTreeMap::new();
     for (k, idxs) in &chains_by_key {
         for &i in idxs {
             owner_chain_by_anchor_id.insert(anchors[i].anchor_id, k.clone());
@@ -1830,14 +1702,18 @@ fn extract_counterfactual_pairs_from_d1(
     let mut pass_chains = BTreeMap::new();
     let mut fail_chains = BTreeMap::new();
     for (k, idxs) in &chains_by_key {
-        let any_true = idxs.iter().any(|&i| anchors[i].h0_pass == Some(true));
-        let any_false = idxs.iter().any(|&i| anchors[i].h0_pass == Some(false));
+        let any_true = idxs
+            .iter()
+            .any(|&i| anchors[i].effective_h0_pass() == Some(true));
+        let any_false = idxs
+            .iter()
+            .any(|&i| anchors[i].effective_h0_pass() == Some(false));
         let chain_h0 = if any_true && !any_false {
             Some(true)
         } else if any_false && !any_true {
             Some(false)
         } else {
-            anchors[idxs[0]].h0_pass
+            anchors[idxs[0]].effective_h0_pass()
         };
         if chain_h0 == Some(true) {
             pass_chains.insert(k.clone(), idxs.clone());
@@ -1851,7 +1727,7 @@ fn extract_counterfactual_pairs_from_d1(
 
     for (f_key, f_idxs) in &fail_chains {
         let f_root = &anchors[f_idxs[0]];
-        if let Some(par_aid) = f_root.parent_anchor_id {
+        if let Some(par_aid) = f_root.parent_anchor_id.as_anchor_id() {
             if let Some(p_key) = owner_chain_by_anchor_id.get(&par_aid) {
                 if let Some(p_idxs) = pass_chains.get(p_key) {
                     if seen_pair_keys.insert((p_key.clone(), f_key.clone())) {
@@ -1861,7 +1737,7 @@ fn extract_counterfactual_pairs_from_d1(
                 }
             }
             for (p_key, p_idxs) in &pass_chains {
-                if anchors[p_idxs[0]].parent_anchor_id == Some(par_aid)
+                if anchors[p_idxs[0]].parent_anchor_id == AnchorParent::ChildOf(par_aid)
                     && seen_pair_keys.insert((p_key.clone(), f_key.clone()))
                 {
                     linked_pairs.push((p_idxs.clone(), f_idxs.clone()));
@@ -1872,7 +1748,7 @@ fn extract_counterfactual_pairs_from_d1(
     }
     for (p_key, p_idxs) in &pass_chains {
         let p_root = &anchors[p_idxs[0]];
-        if let Some(par_aid) = p_root.parent_anchor_id {
+        if let Some(par_aid) = p_root.parent_anchor_id.as_anchor_id() {
             if let Some(f_key) = owner_chain_by_anchor_id.get(&par_aid) {
                 if let Some(f_idxs) = fail_chains.get(f_key) {
                     if seen_pair_keys.insert((p_key.clone(), f_key.clone())) {
@@ -1898,8 +1774,10 @@ fn extract_counterfactual_pairs_from_d1(
                 && step + 1 < min_len
                 && anchors[p_idxs[step]].anchor_kind == anchors[f_idxs[step]].anchor_kind
                 && anchors[p_idxs[step]].channel == anchors[f_idxs[step]].channel
-                && anchors[p_idxs[step]].anchor_kind != "cot_end_handoff"
-                && anchors[p_idxs[step]].anchor_kind != "code_fence_hinge";
+                && anchors[p_idxs[step]].anchor_kind
+                    != D1AnchorKind::Hinge(ExoAnchorKind::CotEndHandoff)
+                && anchors[p_idxs[step]].anchor_kind
+                    != D1AnchorKind::Hinge(ExoAnchorKind::CodeFenceHinge);
 
             if is_shared_stem {
                 let tok = 100 + (step as u32);
@@ -1927,11 +1805,15 @@ fn extract_counterfactual_pairs_from_d1(
 
         let mut sp_data = Vec::with_capacity(p_idxs.len() * d);
         for &pi in &p_idxs {
-            sp_data.extend_from_slice(states.mlp_in_row(anchors[pi].anchor_id, site_slot)?);
+            sp_data.extend_from_slice(
+                states.mlp_in_row(anchors[pi].anchor_id.get() as usize, site_slot)?,
+            );
         }
         let mut sf_data = Vec::with_capacity(f_idxs.len() * d);
         for &fi in &f_idxs {
-            sf_data.extend_from_slice(states.mlp_in_row(anchors[fi].anchor_id, site_slot)?);
+            sf_data.extend_from_slice(
+                states.mlp_in_row(anchors[fi].anchor_id.get() as usize, site_slot)?,
+            );
         }
         let states_pass = StateMatrix::try_new("d1_pair_pass", p_idxs.len(), d, sp_data)?;
         let states_fail = StateMatrix::try_new("d1_pair_fail", f_idxs.len(), d, sf_data)?;
@@ -2006,7 +1888,7 @@ pub fn compile_inkling_from_d1_bundle(
 
     // Verify anchor_ids align 0..n_anchors or lookup by anchor_id cleanly:
     for a in anchors {
-        if a.anchor_id >= states.n_anchors {
+        if (a.anchor_id.get() as usize) >= states.n_anchors {
             return Err(InklingCompilerError::InvalidSpec {
                 context: "compile_inkling_from_d1_bundle::anchor_id",
                 reason: format!("anchor_id={} >= n_anchors={}", a.anchor_id, states.n_anchors),
@@ -2036,17 +1918,19 @@ pub fn compile_inkling_from_d1_bundle(
                     ),
                 });
             }
-            vs
+            VisitStepIndex::new(vs)
         }
         None => [47usize, 46, 41]
             .into_iter()
             .find(|&cand| states.visit_slot(cand).is_some())
+            .map(VisitStepIndex::new)
             .or_else(|| {
                 states
                     .site_visits
                     .iter()
                     .rev()
                     .copied()
+                    .map(VisitStepIndex::new)
                     .find(|&vs| d1_visit_step_to_site_and_disposition(vs).is_ok())
             })
             .ok_or_else(|| InklingCompilerError::InvalidSpec {
@@ -2058,28 +1942,28 @@ pub fn compile_inkling_from_d1_bundle(
             })?,
     };
     let site_slot = states
-        .visit_slot(chosen_visit)
+        .visit_slot(chosen_visit.get())
         .expect("chosen_visit verified present");
     let (site, disposition) = d1_visit_step_to_site_and_disposition(chosen_visit)?;
 
     // 3. Partition positive / negative / background anchors (fail closed on empty contrast!):
     let mut pos_idxs: Vec<usize> = (0..anchors.len())
-        .filter(|&i| anchors[i].h0_pass == Some(true))
+        .filter(|&i| anchors[i].effective_h0_pass() == Some(true))
         .collect();
     let mut neg_idxs: Vec<usize> = (0..anchors.len())
-        .filter(|&i| anchors[i].h0_pass == Some(false))
+        .filter(|&i| anchors[i].effective_h0_pass() == Some(false))
         .collect();
     let mut bg_idxs: Vec<usize> = (0..anchors.len())
-        .filter(|&i| anchors[i].h0_pass.is_none())
+        .filter(|&i| anchors[i].effective_h0_pass().is_none())
         .collect();
 
     if pos_idxs.is_empty() || neg_idxs.is_empty() {
-        let all_unlabeled = anchors.iter().all(|a| a.h0_pass.is_none());
+        let all_unlabeled = anchors.iter().all(|a| a.effective_h0_pass().is_none());
         if all_unlabeled && matches!(options.target_bank, CartridgeBank::OrientTrunk) {
             pos_idxs.clear();
             neg_idxs.clear();
             for (i, a) in anchors.iter().enumerate() {
-                if a.anchor_kind == "cot_end_handoff" {
+                if a.anchor_kind == D1AnchorKind::Hinge(ExoAnchorKind::CotEndHandoff) {
                     pos_idxs.push(i);
                 } else {
                     neg_idxs.push(i);
@@ -2101,9 +1985,18 @@ pub fn compile_inkling_from_d1_bundle(
         bg_idxs = neg_idxs.clone();
     }
 
-    let pos_aids: Vec<usize> = pos_idxs.iter().map(|&i| anchors[i].anchor_id).collect();
-    let neg_aids: Vec<usize> = neg_idxs.iter().map(|&i| anchors[i].anchor_id).collect();
-    let bg_aids: Vec<usize> = bg_idxs.iter().map(|&i| anchors[i].anchor_id).collect();
+    let pos_aids: Vec<usize> = pos_idxs
+        .iter()
+        .map(|&i| anchors[i].anchor_id.get() as usize)
+        .collect();
+    let neg_aids: Vec<usize> = neg_idxs
+        .iter()
+        .map(|&i| anchors[i].anchor_id.get() as usize)
+        .collect();
+    let bg_aids: Vec<usize> = bg_idxs
+        .iter()
+        .map(|&i| anchors[i].anchor_id.get() as usize)
+        .collect();
 
     // 4. `h_final` channel separability probe + sparse multi-depth 15-token `vocab_patches`:
     let mut h_pos_by_ch_rows: BTreeMap<ExoChannel, Vec<f64>> = BTreeMap::new();
@@ -2114,8 +2007,9 @@ pub fn compile_inkling_from_d1_bundle(
     let mut h_bg_final_cnt = 0usize;
 
     for &i in &pos_idxs {
+        let aid = anchors[i].anchor_id.get() as usize;
         if let Some(ch) = anchors[i].parsed_channel() {
-            let hf = resolve_anchor_h_final_row(states, anchors[i].anchor_id, site_slot)?;
+            let hf = resolve_anchor_h_final_row(states, aid, site_slot)?;
             h_pos_by_ch_rows.entry(ch).or_default().extend_from_slice(hf);
             *h_pos_by_ch_cnt.entry(ch).or_insert(0) += 1;
             depth_by_ch
@@ -2124,13 +2018,13 @@ pub fn compile_inkling_from_d1_bundle(
                 .push(anchors[i].depth_bucket());
             groups_by_ch.entry(ch).or_default().push(repo_ids_by_idx[i]);
         } else {
-            let hf = resolve_anchor_h_final_row(states, anchors[i].anchor_id, site_slot)?;
+            let hf = resolve_anchor_h_final_row(states, aid, site_slot)?;
             h_bg_final_rows.extend_from_slice(hf);
             h_bg_final_cnt += 1;
         }
     }
     for &i in &bg_idxs {
-        let hf = resolve_anchor_h_final_row(states, anchors[i].anchor_id, site_slot)?;
+        let hf = resolve_anchor_h_final_row(states, anchors[i].anchor_id.get() as usize, site_slot)?;
         h_bg_final_rows.extend_from_slice(hf);
         h_bg_final_cnt += 1;
     }
@@ -2234,7 +2128,9 @@ pub fn compile_inkling_from_d1_bundle(
     let mut x_bg_data = Vec::with_capacity(bg_aids.len() * d);
     let mut bg_repo_ids = Vec::with_capacity(bg_idxs.len());
     for &bi in &bg_idxs {
-        x_bg_data.extend_from_slice(states.mlp_in_row(anchors[bi].anchor_id, site_slot)?);
+        x_bg_data.extend_from_slice(
+            states.mlp_in_row(anchors[bi].anchor_id.get() as usize, site_slot)?,
+        );
         bg_repo_ids.push(repo_ids_by_idx[bi]);
     }
     let x_bg = StateMatrix::try_new("d1_x_bg", bg_aids.len(), d, x_bg_data)?;
@@ -2298,7 +2194,11 @@ pub fn compile_inkling_from_d1_bundle(
         } else {
             let split = distill_counterfactual_siblings_at_k_div(&cf_pairs)?;
             obligations.push(InklingFullStackSiteObligation {
-                obligation_id: format!("d1_{}_v{chosen_visit}", options.target_bank.wire_key().replace(':', "_")),
+                obligation_id: format!(
+                    "d1_{}_v{}",
+                    options.target_bank.wire_key().replace(':', "_"),
+                    chosen_visit.get()
+                ),
                 bank: options.target_bank,
                 site,
                 disposition,
@@ -2318,17 +2218,25 @@ pub fn compile_inkling_from_d1_bundle(
         let mut xp_data = Vec::with_capacity(pos_aids.len() * d);
         let mut pos_repo_ids = Vec::with_capacity(pos_idxs.len());
         for &pi in &pos_idxs {
-            xp_data.extend_from_slice(states.mlp_in_row(anchors[pi].anchor_id, site_slot)?);
+            xp_data.extend_from_slice(
+                states.mlp_in_row(anchors[pi].anchor_id.get() as usize, site_slot)?,
+            );
             pos_repo_ids.push(repo_ids_by_idx[pi]);
         }
         let mut xn_data = Vec::with_capacity(neg_aids.len() * d);
         for &ni in &neg_idxs {
-            xn_data.extend_from_slice(states.mlp_in_row(anchors[ni].anchor_id, site_slot)?);
+            xn_data.extend_from_slice(
+                states.mlp_in_row(anchors[ni].anchor_id.get() as usize, site_slot)?,
+            );
         }
         let x_pos = StateMatrix::try_new("d1_x_pos", pos_aids.len(), d, xp_data)?;
         let x_neg = StateMatrix::try_new("d1_x_neg", neg_aids.len(), d, xn_data)?;
         obligations.push(InklingFullStackSiteObligation {
-            obligation_id: format!("d1_{}_v{chosen_visit}", options.target_bank.wire_key().replace(':', "_")),
+            obligation_id: format!(
+                "d1_{}_v{}",
+                options.target_bank.wire_key().replace(':', "_"),
+                chosen_visit.get()
+            ),
             bank: options.target_bank,
             site,
             disposition,
@@ -2383,17 +2291,27 @@ pub fn compile_inkling_from_d1_bundle(
             if st_pos.is_empty() || st_neg.is_empty() {
                 continue;
             }
-            let st_pos_aids: Vec<usize> = st_pos.iter().map(|&i| anchors[i].anchor_id).collect();
-            let st_neg_aids: Vec<usize> = st_neg.iter().map(|&i| anchors[i].anchor_id).collect();
+            let st_pos_aids: Vec<usize> = st_pos
+                .iter()
+                .map(|&i| anchors[i].anchor_id.get() as usize)
+                .collect();
+            let st_neg_aids: Vec<usize> = st_neg
+                .iter()
+                .map(|&i| anchors[i].anchor_id.get() as usize)
+                .collect();
             let mut sp_d = Vec::with_capacity(st_pos.len() * d);
             let mut sp_g = Vec::with_capacity(st_pos.len());
             for &pi in &st_pos {
-                sp_d.extend_from_slice(states.mlp_in_row(anchors[pi].anchor_id, site_slot)?);
+                sp_d.extend_from_slice(
+                    states.mlp_in_row(anchors[pi].anchor_id.get() as usize, site_slot)?,
+                );
                 sp_g.push(repo_ids_by_idx[pi]);
             }
             let mut sn_d = Vec::with_capacity(st_neg.len() * d);
             for &ni in &st_neg {
-                sn_d.extend_from_slice(states.mlp_in_row(anchors[ni].anchor_id, site_slot)?);
+                sn_d.extend_from_slice(
+                    states.mlp_in_row(anchors[ni].anchor_id.get() as usize, site_slot)?,
+                );
             }
             let role_xp = StateMatrix::try_new("d1_role_pos", st_pos.len(), d, sp_d)?;
             let st_w_down = compute_d1_obligation_readout_w_down(
@@ -2553,20 +2471,23 @@ pub fn compile_quiet_alcoves_from_d1_bundle(
     // Prefer post-CoT `cot_end_handoff` passing anchors per Plate 38A; fall back to all `h0_pass == Some(true)`:
     let mut pos_cot_ids: Vec<usize> = anchors
         .iter()
-        .filter(|a| a.h0_pass == Some(true) && a.anchor_kind == "cot_end_handoff")
-        .map(|a| a.anchor_id)
+        .filter(|a| {
+            a.effective_h0_pass() == Some(true)
+                && a.anchor_kind == D1AnchorKind::Hinge(ExoAnchorKind::CotEndHandoff)
+        })
+        .map(|a| a.anchor_id.get() as usize)
         .collect();
     if pos_cot_ids.is_empty() {
         pos_cot_ids = anchors
             .iter()
-            .filter(|a| a.h0_pass == Some(true))
-            .map(|a| a.anchor_id)
+            .filter(|a| a.effective_h0_pass() == Some(true))
+            .map(|a| a.anchor_id.get() as usize)
             .collect();
     }
     let neg_ids: Vec<usize> = anchors
         .iter()
-        .filter(|a| a.h0_pass == Some(false))
-        .map(|a| a.anchor_id)
+        .filter(|a| a.effective_h0_pass() == Some(false))
+        .map(|a| a.anchor_id.get() as usize)
         .collect();
     if pos_cot_ids.is_empty() || neg_ids.is_empty() {
         return Err(InklingCompilerError::InvalidSpec {
@@ -2580,8 +2501,11 @@ pub fn compile_quiet_alcoves_from_d1_bundle(
     }
     let mut bg_ids: Vec<usize> = anchors
         .iter()
-        .filter(|a| a.h0_pass.is_none() || a.anchor_kind == "turn_open_think")
-        .map(|a| a.anchor_id)
+        .filter(|a| {
+            a.effective_h0_pass().is_none()
+                || a.anchor_kind == D1AnchorKind::Hinge(ExoAnchorKind::TurnOpenThink)
+        })
+        .map(|a| a.anchor_id.get() as usize)
         .collect();
     if bg_ids.is_empty() {
         bg_ids = neg_ids.clone();
@@ -2594,7 +2518,7 @@ pub fn compile_quiet_alcoves_from_d1_bundle(
     let mut x_bg_by_layer = BTreeMap::new();
 
     for &alcove in candidate_alcoves {
-        let layer_idx = alcove.layer_index();
+        let layer_idx = alcove.layer_index().get();
         if !(18..=23).contains(&layer_idx) {
             continue;
         }
@@ -2605,7 +2529,7 @@ pub fn compile_quiet_alcoves_from_d1_bundle(
         let Some((base_rw, _)) = skeleton.routers.get(&layer_idx) else {
             continue;
         };
-        if alcove.expert_index() >= base_rw.nrows() {
+        if alcove.expert_index().as_usize() >= base_rw.nrows() {
             continue;
         }
 
@@ -2723,10 +2647,10 @@ pub fn compile_quiet_alcoves_from_d1_bundle(
     let mut sim_spec = SkeletonSurgerySpec::from_dormant_alcoves(&all_alcoves, 1e-5)?;
     for item in &mut sim_spec.sites {
         let l = item.site.layer.get();
-        if let Some(qob) = obligations
-            .iter()
-            .find(|o| o.alcove.layer_index() == l && Some(o.alcove.expert_index()) == item.replaced_expert_index)
-        {
+        if let Some(qob) = obligations.iter().find(|o| {
+            o.alcove.layer_index().get() == l
+                && Some(o.alcove.expert_index().as_usize()) == item.replaced_expert_index
+        }) {
             item.x_pos_rows = Some(
                 (0..qob.room.x_pos.nrows())
                     .map(|r| qob.room.x_pos.row(r).to_vec())

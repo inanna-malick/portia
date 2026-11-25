@@ -53,15 +53,13 @@ pub use jacobian::{
 pub use recipe::{
     build_inkling_export_plan, build_inkling_export_plan_from_skeleton,
     build_inkling_export_plan_with_shortconv, compile_inkling_from_d1_bundle,
-    compile_inkling_full_stack_exo_manifest, compile_inkling_two_tier_exo_manifest,
-    compile_quiet_alcoves_from_d1_bundle, d1_visit_step_to_site_and_disposition,
-    distill_counterfactual_siblings_at_k_div, first_token_divergence, CompiledD1AlcoveBundleOutput,
-    CompiledD1BundleOutput, CompiledInklingExoManifest, CompiledInklingFullStackManifest,
-    CorePassRegime, CounterfactualDistillationSplit, CounterfactualSiblingPair, D1AnchorRecord,
-    D1BundleCompileOptions, ExoPayloadLayer23Capture, ExoPayloadStarterContrast,
+    compile_inkling_full_stack_exo_manifest, compile_quiet_alcoves_from_d1_bundle,
+    d1_visit_step_to_site_and_disposition, distill_counterfactual_siblings_at_k_div,
+    first_token_divergence, CompiledD1AlcoveBundleOutput, CompiledD1BundleOutput,
+    CompiledInklingFullStackManifest, CorePassRegime, CounterfactualDistillationSplit,
+    CounterfactualSiblingPair, D1AnchorRecord, D1BundleCompileOptions, D1RouteScoreDomain,
     FullStackSiteDisposition, InklingFullStackExoRecipe, InklingFullStackSiteObligation,
-    InklingTwoTierExoRecipe, DEFAULT_EXO_PAYLOAD_CHANNELS, PASS_SCALE_READOUT_P3,
-    PASS_SCALE_TELEGRAPH_P12,
+    PASS_SCALE_READOUT_P3, PASS_SCALE_TELEGRAPH_P12,
 };
 pub use router_and_diode::{
     audit_router_bias_candidate, compile_inkling_zener_diode_slot, compile_static_moe_router_row,
@@ -76,13 +74,12 @@ pub use router_and_diode::{
 };
 pub use vocab_isa::{
     canonical_exo_isa_tokenizer_rewrite_specs, compile_channel_embed_row,
-    compile_exo_isa_vocab_patches, compile_exo_isa_vocab_patches_multidepth,
-    compile_role_envelope_vocab_patches, evaluate_exo_isa_unembed_lgo_cv,
-    probe_h_final_channel_separability, project_embed_to_modula_sphere,
-    project_unembed_to_unit_sphere, verify_exo_isa_in_bounds, ChannelSeparabilityReport,
-    ExoIsaBoundsReport, IsaDepthBucket, MultiDepthVocabMetadata, SparseVocabTable,
-    VocabIsaCompileOptions, VocabIsaLgoCvReport, VocabRowSource, INKLING_LOG_SCALE_FLOOR_KV_TOKENS,
-    UNUSED_IN_BOUNDS_TOKEN_IDS,
+    compile_exo_isa_vocab_patches_multidepth, compile_role_envelope_vocab_patches,
+    evaluate_exo_isa_unembed_lgo_cv, probe_h_final_channel_separability,
+    project_embed_to_modula_sphere, project_unembed_to_unit_sphere, verify_exo_isa_in_bounds,
+    ChannelSeparabilityReport, ExoIsaBoundsReport, IsaDepthBucket, MultiDepthVocabMetadata,
+    SparseVocabTable, VocabIsaCompileOptions, VocabIsaLgoCvReport, VocabRowSource,
+    INKLING_LOG_SCALE_FLOOR_KV_TOKENS, UNUSED_IN_BOUNDS_TOKEN_IDS,
 };
 pub use skeleton::{
     canonicalize_skeleton_tensor_key, extract_inkling_skeleton, simulate_surgery_against_skeleton,
@@ -94,13 +91,14 @@ pub use skeleton::{
 
 use crate::error::V2CompilerError;
 use crate::model_identity::INKLING_2_MINI_MODEL_ID;
-use crate::numerics::StateMatrix;
+use crate::numerics::{OrthonormalSubspace, StateMatrix};
 use crate::wire::WireVocabChannelPatchJson;
 use faer::linalg::matmul::matmul;
 use faer::prelude::Solve;
 use faer::{Accum, Mat, Par};
 pub use portia_core::exo::INKLING_2_MINI_HIDDEN_SIZE;
 use portia_core::exo::{Visit41DeflationWireSpec, INKLING_UNPADDED_VOCAB_SIZE};
+use portia_core::LayerIndex;
 use safetensors::tensor::{Dtype, SafeTensors};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -422,7 +420,7 @@ pub struct InklingWidenedExpertSlot {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InklingWidenedExpertSpec {
     pub expert_id: String,
-    pub layer_idx: usize,
+    pub layer_idx: LayerIndex,
     pub router_weight: Vec<f32>,
     pub router_bias: f32,
     pub slots: Vec<InklingWidenedExpertSlot>,
@@ -456,7 +454,7 @@ impl InklingCheckpointExportPlan {
             });
         }
 
-        let mut by_layer: std::collections::BTreeMap<usize, Vec<&InklingWidenedExpertSpec>> =
+        let mut by_layer: std::collections::BTreeMap<LayerIndex, Vec<&InklingWidenedExpertSpec>> =
             std::collections::BTreeMap::new();
         for exp in &self.appended_experts {
             if exp.router_weight.len() != d {
@@ -511,7 +509,7 @@ impl InklingCheckpointExportPlan {
                     }
                 }
                 safetensors_surgeon::InklingLayerExpertSpec::single_slot(
-                    layer_idx,
+                    layer_idx.get(),
                     router_rows,
                     router_biases,
                     w_gate,
@@ -535,7 +533,7 @@ impl InklingCheckpointExportPlan {
                     }
                 }
                 safetensors_surgeon::InklingLayerExpertSpec::multi_slice(
-                    layer_idx,
+                    layer_idx.get(),
                     active_slices,
                     router_rows,
                     router_biases,
@@ -557,8 +555,14 @@ impl InklingCheckpointExportPlan {
 
         let mut surgeon_vocab = Vec::with_capacity(self.vocab_patches.len());
         for vp in &self.vocab_patches {
+            let token_id =
+                safetensors_surgeon::ExoPatchableTokenId::try_new(vp.token_id).map_err(|e| {
+                    InklingCompilerError::VocabBounds {
+                        reason: e.to_string(),
+                    }
+                })?;
             let spec = safetensors_surgeon::VocabRowPatchSpec {
-                token_id: vp.token_id as usize,
+                token_id,
                 embed_row: vp.embed_row.clone(),
                 unembed_row: vp.unembed_row.clone(),
             };
@@ -591,114 +595,48 @@ impl InklingCheckpointExportPlan {
     }
 }
 
-/// Extract full-rank (`rtol = 1e-12`, zero artificial rank truncation) orthonormal row-space basis
-/// `B` of shape `(r, d)` (`B * B^T = I_r`) via `faer` thin SVD.
+/// Extract full-rank (`rtol = 1e-12`, zero artificial rank truncation) orthonormal row-space
+/// [`OrthonormalSubspace`] `Q` (`Q^T * Q = I_r`) via `StateMatrix::vstack` + `OrthonormalSubspace::from_row_space_svd`.
 pub(crate) fn row_subspace_basis(
     blocks: &[&StateMatrix],
     rtol: f64,
-) -> Result<Mat<f64>, InklingCompilerError> {
-    let Some(first) = blocks.first() else {
-        return Err(InklingCompilerError::EmptyInput {
-            context: "row_subspace_basis",
-        });
-    };
-    let d = first.hidden_dim();
-    let total_rows: usize = blocks.iter().map(|b| b.nrows()).sum();
-    if total_rows == 0 || d == 0 {
+) -> Result<OrthonormalSubspace, InklingCompilerError> {
+    if blocks.is_empty() {
         return Err(InklingCompilerError::EmptyInput {
             context: "row_subspace_basis",
         });
     }
-    for b in blocks {
-        if b.hidden_dim() != d {
-            return Err(InklingCompilerError::DimensionMismatch {
-                context: "row_subspace_basis",
-                expected: d,
-                actual: b.hidden_dim(),
-            });
-        }
-    }
-    let mut all_mat = Mat::<f64>::zeros(total_rows, d);
-    let mut row_cursor = 0usize;
-    for b in blocks {
-        for r in 0..b.nrows() {
-            let src = b.row(r);
-            for c in 0..d {
-                all_mat[(row_cursor, c)] = src[c];
-            }
-            row_cursor += 1;
-        }
-    }
-    let svd = all_mat
-        .thin_svd()
-        .map_err(|_| InklingCompilerError::LinearSolveFailed {
-            context: "row_subspace_basis::thin_svd",
-        })?;
-    let s_diag = svd.S().column_vector();
-    let v_mat = svd.V();
-    if s_diag.nrows() == 0 {
+    let stacked = StateMatrix::vstack("row_subspace_basis", blocks)?;
+    let d = stacked.hidden_dim();
+    if stacked.nrows() == 0 || d == 0 {
         return Err(InklingCompilerError::EmptyInput {
-            context: "row_subspace_basis::singular_values",
-        });
-    }
-    let s0 = s_diag[0];
-    if !s0.is_finite() || s0 <= 1e-15 {
-        return Err(InklingCompilerError::DegenerateReadout {
             context: "row_subspace_basis",
-            reason: format!("leading singular value s0={s0:.3e} <= 1e-15"),
         });
     }
-    let cutoff = rtol.max(0.0) * s0;
-    let kept: Vec<usize> = (0..s_diag.nrows())
-        .filter(|&k| s_diag[k] > cutoff)
-        .collect();
-    if kept.is_empty() {
+    let sub = OrthonormalSubspace::from_row_space_svd("row_subspace_basis", &stacked, rtol, d)?;
+    if sub.rank() == 0 {
         return Err(InklingCompilerError::DegenerateReadout {
             context: "row_subspace_basis",
             reason: "no singular values exceeded cutoff".to_string(),
         });
     }
-    Ok(Mat::from_fn(kept.len(), d, |i, j| v_mat[(j, kept[i])]))
+    Ok(sub)
 }
 
-/// Project `(n, d)` `StateMatrix` onto `(r, d)` row-basis `basis`: returns `Z = X * basis^T` of shape `(n, r)`.
-pub(crate) fn project_rows_onto_basis(mat: &StateMatrix, basis: &Mat<f64>) -> Mat<f64> {
+/// Project `(n, d)` `StateMatrix` onto `(d, r)` orthonormal basis `basis`: returns `Z = X * Q` of shape `(n, r)`.
+pub(crate) fn project_rows_onto_basis(mat: &StateMatrix, basis: &OrthonormalSubspace) -> Mat<f64> {
     let x = mat.to_faer();
-    let mut z = Mat::<f64>::zeros(mat.nrows(), basis.nrows());
+    let q_tall = basis.to_faer_tall();
+    let mut z = Mat::<f64>::zeros(mat.nrows(), basis.rank());
     matmul(
         z.as_mut(),
         Accum::Replace,
         x.as_ref(),
-        basis.as_ref().transpose(),
+        q_tall.as_ref(),
         1.0,
         Par::Seq,
     );
     z
-}
-
-/// Project a single `d`-dimensional vector `v` onto `(r, d)` row-basis `basis`: returns `basis * v` in `R^r`.
-pub(crate) fn project_vec_onto_basis(v: &[f64], basis: &Mat<f64>) -> Vec<f64> {
-    let r = basis.nrows();
-    let d = basis.ncols();
-    debug_assert_eq!(v.len(), d);
-    (0..r)
-        .map(|i| (0..d).map(|j| basis[(i, j)] * v[j]).sum())
-        .collect()
-}
-
-/// Lift an `r`-dimensional subspace vector `theta` back to `R^d`: returns `w = basis^T * theta`.
-pub(crate) fn lift_from_basis(basis: &Mat<f64>, theta: &[f64]) -> Vec<f64> {
-    let r = basis.nrows();
-    let d = basis.ncols();
-    debug_assert_eq!(theta.len(), r);
-    let mut out = vec![0.0_f64; d];
-    for i in 0..r {
-        let ti = theta[i];
-        for j in 0..d {
-            out[j] += basis[(i, j)] * ti;
-        }
-    }
-    out
 }
 
 /// Solve `A * X = B` in `fp64` via `faer` partial-pivoting LU and verify finite output.

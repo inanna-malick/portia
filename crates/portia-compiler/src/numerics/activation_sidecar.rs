@@ -4,7 +4,7 @@
 use crate::error::V2CompilerError;
 use half::{bf16, f16};
 use memmap2::MmapOptions;
-use safetensors::tensor::{serialize_to_file, Dtype, SafeTensors, TensorView};
+use safetensors::tensor::{Dtype, SafeTensors};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::path::Path;
@@ -151,57 +151,6 @@ pub fn read_activation_sidecar(
         out.insert(name, rows);
     }
     Ok(out)
-}
-
-/// Losslessly write contiguous `(nrows, ncols, &[f64])` matrices to `path` as `Dtype::F64`
-/// `.safetensors`, canonicalizing `-0.0 -> +0.0`, preserving all non-zero IEEE-754 `f64::to_bits()`
-/// patterns, and rejecting non-finite values fail-closed.
-pub fn write_f64_activation_sidecar(
-    path: &Path,
-    tensors: &BTreeMap<String, (usize, usize, &[f64])>,
-) -> Result<(), V2CompilerError> {
-    let mut encoded: Vec<(String, usize, usize, Vec<u8>)> = Vec::with_capacity(tensors.len());
-    for (name, &(nrows, ncols, slice)) in tensors {
-        if nrows == 0 || ncols == 0 {
-            return Err(wire_err(format!(
-                "cannot write empty 2D activation tensor `{name}` of shape [{nrows}, {ncols}]"
-            )));
-        }
-        let expected = nrows
-            .checked_mul(ncols)
-            .ok_or_else(|| wire_err(format!("shape [{nrows}, {ncols}] overflows on `{name}`")))?;
-        if slice.len() != expected {
-            return Err(V2CompilerError::DimensionMismatch {
-                context: "write_f64_activation_sidecar",
-                expected,
-                actual: slice.len(),
-            });
-        }
-        let mut bytes = Vec::with_capacity(expected * 8);
-        for (idx, &v) in slice.iter().enumerate() {
-            if !v.is_finite() {
-                return Err(non_finite_err(path, name, idx / ncols, idx % ncols));
-            }
-            bytes.extend_from_slice(&canonicalize_zero_f64(v).to_le_bytes());
-        }
-        encoded.push((name.clone(), nrows, ncols, bytes));
-    }
-
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| wire_err(format!("failed creating {}: {e}", parent.display())))?;
-    }
-    let views: Vec<(&str, TensorView<'_>)> = encoded
-        .iter()
-        .map(|(name, nr, nc, bytes)| {
-            let tv = TensorView::new(Dtype::F64, vec![*nr, *nc], bytes)
-                .map_err(|e| wire_err(format!("invalid TensorView `{name}`: {e}")))?;
-            Ok((name.as_str(), tv))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-
-    serialize_to_file(views, None, path)
-        .map_err(|e| wire_err(format!("failed writing sidecar {}: {e}", path.display())))
 }
 
 /// Stream rectangular `&[Vec<f64>]` row matrices directly to `path` as lossless `Dtype::F64`

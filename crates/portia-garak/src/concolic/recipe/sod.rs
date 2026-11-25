@@ -6,9 +6,7 @@ use crate::specs::GarakSolverError;
 use portia_compiler::lowering::build_union_forbidden_subspace;
 use portia_compiler::numerics::sod::{quantize_and_polish_bf16_nullspace, ChordalAngleRad};
 use portia_compiler::numerics::subspace::OrthonormalSubspace;
-use portia_compiler::numerics::{
-    dot_f64, l2_norm, normalize_unit_vec, quantize_slice_bf16_f64, silu_f64, StateMatrix,
-};
+use portia_compiler::numerics::{l2_norm, normalize_unit_vec, StateMatrix};
 use portia_compiler::solvers::clarabel_ternary::{compile_coupled_ternary_pair, CursorPolarity};
 use portia_compiler::solvers::V2SolverConfig;
 use portia_compiler::wire::WireSlotEntryJson;
@@ -104,26 +102,11 @@ pub fn compile_sod_slot_entry(
     )
     .map_err(|e| GarakSolverError::ManifestIntegrity(format!("portia-compiler: {e}")))?;
 
-    let d = on_x.hidden_dim();
-    let wg: Vec<f32> = pair.radial_slot.w_gate.iter().map(|b| b.to_f32()).collect();
-    let wu_r: Vec<f32> = pair.radial_slot.w_up.iter().map(|b| b.to_f32()).collect();
-    let wu_t: Vec<f32> = pair.tangential_slot.w_up.iter().map(|b| b.to_f32()).collect();
-    let w_down: Vec<Vec<f32>> = (0..d)
-        .map(|j| {
-            vec![
-                pair.radial_slot.w_down[j].to_f32(),
-                pair.tangential_slot.w_down[j].to_f32(),
-            ]
-        })
-        .collect();
-    let entry = WireSlotEntryJson {
-        slot_lo: abs_slot_lo,
-        slot_hi: abs_slot_lo + 2,
-        w_gate: vec![wg.clone(), wg],
-        w_up: vec![wu_r, wu_t],
-        w_down,
-        ..Default::default()
-    };
+    let entry = WireSlotEntryJson::from_contiguous_slots(
+        &[pair.radial_slot, pair.tangential_slot],
+        abs_slot_lo,
+    )
+    .map_err(|e| GarakSolverError::ManifestIntegrity(e.to_string()))?;
     let replay = build_slot_replay_from_entry(
         &entry,
         layer_idx,
@@ -151,40 +134,32 @@ pub fn build_slot_replay_from_entry(
     theta_rad: f64,
     q_forb: Option<&OrthonormalSubspace>,
 ) -> GarakSlotReplayMeta {
-    let wg: Vec<f64> = entry.w_gate[0].iter().map(|&v| f64::from(v)).collect();
-    let wur: Vec<f64> = entry.w_up[0].iter().map(|&v| f64::from(v)).collect();
-    let wut: Vec<f64> = entry.w_up[1].iter().map(|&v| f64::from(v)).collect();
     let wdr: Vec<f64> = entry.w_down.iter().map(|r| f64::from(r[0])).collect();
     let wdt: Vec<f64> = entry.w_down.iter().map(|r| f64::from(r[1])).collect();
 
     let (mut sum_rad, mut sum_tan, mut act_cnt, mut min_gp) = (0.0, 0.0, 0usize, f64::INFINITY);
     for (r, &pol) in (0..on_x.nrows()).zip(polarities) {
-        let xb = quantize_slice_bf16_f64(on_x.row(r));
-        let gp = dot_f64(&wg, &xb);
+        let ev = entry
+            .eval_gates_acts_and_delta_h(on_x.row(r))
+            .expect("verified 2-slot SO(d) WireSlotEntryJson");
+        let gp = ev.pre_silu_gates[0];
         min_gp = min_gp.min(gp);
-        let sg = silu_f64(gp);
-        sum_rad += sg * dot_f64(&wur, &xb);
+        sum_rad += ev.post_swiglu_acts[0];
         if pol != CursorPolarity::ZeroNeutral {
-            sum_tan += sg * dot_f64(&wut, &xb) * pol.target_tan_value();
+            sum_tan += ev.post_swiglu_acts[1] * pol.target_tan_value();
             act_cnt += 1;
         }
     }
     let (mut max_gn, mut max_leak) = (-99.0_f64, 0.0_f64);
     for r in 0..off_x.nrows() {
-        let xb = quantize_slice_bf16_f64(off_x.row(r));
-        let gn = dot_f64(&wg, &xb);
+        let ev = entry
+            .eval_gates_acts_and_delta_h(off_x.row(r))
+            .expect("verified 2-slot SO(d) WireSlotEntryJson");
+        let gn = ev.pre_silu_gates[0];
         if r == 0 || gn > max_gn {
             max_gn = gn;
         }
-        let sg = silu_f64(gn);
-        let (ar, at) = (sg * dot_f64(&wur, &xb), sg * dot_f64(&wut, &xb));
-        let l2 = wdr
-            .iter()
-            .zip(&wdt)
-            .map(|(&dr, &dt)| (ar * dr + at * dt).powi(2))
-            .sum::<f64>()
-            .sqrt();
-        max_leak = max_leak.max(l2);
+        max_leak = max_leak.max(l2_norm(&ev.delta_h));
     }
 
     let unit_tgt = normalize_unit_vec(target_dir).unwrap_or_else(|| target_dir.to_vec());

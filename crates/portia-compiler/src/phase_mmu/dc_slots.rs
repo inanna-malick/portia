@@ -159,6 +159,7 @@ pub fn compile_seven_bank_phase_asid_mmu(
         }),
         model_id: Some(cfg.model_id.clone()),
         checkpoint_compatibility: None,
+        provenance_record: None,
         base_intermediate_size: base_m,
         widened_slots: 2,
         banks,

@@ -295,6 +295,23 @@ impl OrthonormalSubspace {
         v.iter().zip(&perp).map(|(&vi, &pi)| vi - pi).collect()
     }
 
+    /// Lift `r`-dimensional subspace coordinates $\mathbf{z} \in \mathbb{R}^r$ back to ambient
+    /// space $\mathbf{Q} \mathbf{z} = \sum_{k=0}^{r-1} z_k \mathbf{q}_k \in \mathbb{R}^d$.
+    #[must_use]
+    pub fn lift(&self, coords: &[f64]) -> Vec<f64> {
+        debug_assert_eq!(coords.len(), self.rank);
+        let mut out = vec![0.0_f64; self.hidden_dim];
+        for (c, &z_c) in coords.iter().enumerate().take(self.rank) {
+            if z_c != 0.0 {
+                let col = self.basis_col(c);
+                for (oi, &qi) in out.iter_mut().zip(col.iter()) {
+                    *oi += z_c * qi;
+                }
+            }
+        }
+        out
+    }
+
     #[must_use]
     pub fn to_faer_tall(&self) -> Mat<f64> {
         Mat::from_fn(self.hidden_dim, self.rank, |i, j| {

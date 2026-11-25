@@ -291,7 +291,12 @@ pub fn compile_target_stance_or_clamp_stage(
                     }),
                 )
             }
-            _ => unreachable!("handled upstream-only recipes earlier"),
+            GarakOrganRecipe::EpistemicBus
+            | GarakOrganRecipe::DeltaNetDecayScrub
+            | GarakOrganRecipe::DeltaNetWriteShield
+            | GarakOrganRecipe::AttendNaturalKeys => {
+                unreachable!("handled upstream-only recipes earlier")
+            }
         };
 
         let pol = vec![CursorPolarity::PlusOne; cap.on_cursor_pre_mlp.nrows()];

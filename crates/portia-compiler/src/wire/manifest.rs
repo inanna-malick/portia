@@ -9,7 +9,8 @@ use crate::wire::{
     WireBisimulationReceipt, WireCartridgeHeader, WireSlotEntryJson, MAX_WIDENED_SLOTS,
 };
 use portia_core::{
-    CheckpointCompatibilityKey, GrammarCartridgeSpec, LayerIndex, LoopSiteCoord, Mode, WireBankKey,
+    ArtifactProvenanceRecord, CheckpointCompatibilityKey, GrammarCartridgeSpec, LayerIndex,
+    LoopSiteCoord, Mode, WireBankKey,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -28,6 +29,8 @@ pub struct WireCartridgeManifest<K: ManifestCoordKey = LayerIndex> {
     pub model_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint_compatibility: Option<CheckpointCompatibilityKey>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance_record: Option<ArtifactProvenanceRecord>,
     pub base_intermediate_size: usize,
     pub widened_slots: usize,
     #[serde(default, with = "crate::wire::layer::banks_keyed_by_coord")]
@@ -54,6 +57,7 @@ impl<K: ManifestCoordKey> Default for WireCartridgeManifest<K> {
             header: None,
             model_id: None,
             checkpoint_compatibility: None,
+            provenance_record: None,
             base_intermediate_size: 0,
             widened_slots: 0,
             banks: BTreeMap::new(),
@@ -95,6 +99,7 @@ impl From<&WireCartridgeManifestJson> for WireSiteCartridgeManifestJson {
             header: layer_manifest.header.clone(),
             model_id: layer_manifest.model_id.clone(),
             checkpoint_compatibility: layer_manifest.checkpoint_compatibility.clone(),
+            provenance_record: layer_manifest.provenance_record.clone(),
             base_intermediate_size: layer_manifest.base_intermediate_size,
             widened_slots: layer_manifest.widened_slots,
             banks,
@@ -176,6 +181,7 @@ impl<K: ManifestCoordKey> WireCartridgeManifest<K> {
             header: self.header.clone(),
             model_id: self.model_id.clone(),
             checkpoint_compatibility: self.checkpoint_compatibility.clone(),
+            provenance_record: self.provenance_record.clone(),
             base_intermediate_size: self.base_intermediate_size,
             widened_slots: self.widened_slots,
             banks,
@@ -196,6 +202,11 @@ impl<K: ManifestCoordKey> WireCartridgeManifest<K> {
         self.model_family()?;
         if let Some(compat) = &self.checkpoint_compatibility {
             compat
+                .validate()
+                .map_err(|e| V2CompilerError::WireIntegrity(e.to_string()))?;
+        }
+        if let Some(prov) = &self.provenance_record {
+            prov.attestation()
                 .validate()
                 .map_err(|e| V2CompilerError::WireIntegrity(e.to_string()))?;
         }

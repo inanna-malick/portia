@@ -21,17 +21,18 @@ mod tensor;
 pub use inkling::{
     decode_f8_e4m3fn, dequantize_mxfp8_1x32, detect_inkling_key_layout, encode_f8_e4m3fn,
     patch_inkling_tokenizer_dir, project_modula_embed_row, project_modula_unembed_row,
-    quantize_mxfp8_1x32, verify_modula_vocab_patch_norms, AlcoveRouterBiasGate, GateUpPacking,
-    InklingAlcovePatchPlan, InklingAlcovePayload, InklingDormantAlcoveSpec, InklingExpertPayload,
-    InklingKeyLayout, InklingLayerExpertSpec, InklingMoEWidenPlan, L23AttentionGeodesicPatchSpec,
+    project_sphere_f64_to_f32, quantize_mxfp8_1x32, verify_modula_vocab_patch_norms,
+    AlcoveRouterBiasGate, ExoPatchableTokenId, ExpertIndex, GateUpPacking, InklingAlcovePatchPlan,
+    InklingAlcovePayload, InklingDormantAlcoveSpec, InklingExpertPayload, InklingKeyLayout,
+    InklingLayerExpertSpec, InklingMoEWidenPlan, L23AttentionGeodesicPatchSpec, LayerIndex,
     SpecialTokenRewriteSpec, VerifiedQuietAlcove, VocabRowPatchSpec, INKLING_IMAGE_TOKEN_ID,
     INKLING_UNPADDED_VOCAB_SIZE, INKLING_VOCAB_SIZE, L23_LAW7_QUARTET_ALCOVES, MXFP8_BLOCK_SIZE,
     MXFP8_E4M3_MAX, MXFP8_NEUTRAL_SCALE_E8M0, UPSTREAM_QUIET_ALCOVES,
 };
 pub use read::{
-    discover_checkpoint_shards, load_checkpoint_headers, read_checkpoint_tensor_f64,
-    read_safetensors_header, read_safetensors_header_bytes, resolve_checkpoint_tensor_shard,
-    validate_shard_filename, DiscoveredCheckpointShards,
+    discover_checkpoint_shards, discover_safetensors_shards, load_checkpoint_headers,
+    read_checkpoint_tensor_f64, read_safetensors_header, read_safetensors_header_bytes,
+    resolve_checkpoint_tensor_shard, validate_shard_filename, DiscoveredCheckpointShards,
 };
 
 use safetensors::Dtype;

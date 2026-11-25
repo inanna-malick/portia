@@ -5,7 +5,7 @@ use super::{
     InklingCompilerError, EMPIRICAL_OUTLIER_COORDS, INKLING_GATE_SOFTCAP, INKLING_LOGIT_SOFTCAP,
     INKLING_RMS_EPS, INKLING_UP_SOFTCAP, SCONV_KERNEL_SIZE,
 };
-use crate::numerics::{dot_f64, l2_norm, StateMatrix};
+use crate::numerics::{dot_f64, l2_norm, OrthonormalSubspace, StateMatrix};
 use faer::Mat;
 use portia_core::{LoopSiteCoord, RecurrentLoopTopology};
 use std::collections::{BTreeMap, BTreeSet};
@@ -550,53 +550,14 @@ pub fn project_orthogonal_two_pass(
     }
 
     if !norm_rows.is_empty() {
-        let m = norm_rows.len();
-        let mat = Mat::from_fn(m, d, |i, j| norm_rows[i][j]);
-        let svd = mat
-            .thin_svd()
-            .map_err(|_| InklingCompilerError::LinearSolveFailed {
-                context: "project_orthogonal_two_pass::thin_svd",
-            })?;
-        let s_diag = svd.S().column_vector();
-        let v_mat = svd.V();
-        if s_diag.nrows() > 0 && s_diag[0] > 1e-15 {
-            let cutoff = svd_rtol.max(0.0) * s_diag[0];
-            let kept: Vec<usize> = (0..s_diag.nrows())
-                .filter(|&k| s_diag[k] > cutoff)
-                .collect();
-            for _pass in 0..2 {
-                let coeffs: Vec<f64> = kept
-                    .iter()
-                    .map(|&col_k| {
-                        let col = v_mat.col(col_k);
-                        match col.try_as_col_major() {
-                            Some(contig) => contig
-                                .as_slice()
-                                .iter()
-                                .zip(&v)
-                                .map(|(&q_j, &v_j)| q_j * v_j)
-                                .sum(),
-                            None => col.iter().zip(&v).map(|(&q_j, &v_j)| q_j * v_j).sum(),
-                        }
-                    })
-                    .collect();
-                for (&col_k, &c_val) in kept.iter().zip(&coeffs) {
-                    let col = v_mat.col(col_k);
-                    match col.try_as_col_major() {
-                        Some(contig) => {
-                            for (v_j, &q_j) in v.iter_mut().zip(contig.as_slice()) {
-                                *v_j -= c_val * q_j;
-                            }
-                        }
-                        None => {
-                            for (v_j, &q_j) in v.iter_mut().zip(col.iter()) {
-                                *v_j -= c_val * q_j;
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        let mat = StateMatrix::from_rows("project_orthogonal_two_pass", &norm_rows)?;
+        let sub = OrthonormalSubspace::from_row_space_svd(
+            "project_orthogonal_two_pass",
+            &mat,
+            svd_rtol,
+            d,
+        )?;
+        v = sub.project_out(&v);
     }
     for &c in &valid_outliers {
         v[c] = 0.0;

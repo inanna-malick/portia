@@ -8,9 +8,8 @@ use super::router_and_diode::{
 };
 use super::skeleton::HydratedInklingSkeleton;
 use super::{
-    lift_from_basis, project_rows_onto_basis, project_vec_onto_basis, row_subspace_basis,
-    solve_linear_mat, solve_linear_vec, InklingCompilerError, INKLING_LOGIT_SOFTCAP,
-    INKLING_RMS_EPS,
+    project_rows_onto_basis, row_subspace_basis, solve_linear_mat, solve_linear_vec,
+    InklingCompilerError, INKLING_LOGIT_SOFTCAP, INKLING_RMS_EPS,
 };
 use crate::numerics::{dot_f64, l2_norm, normalize_unit_vec, StateMatrix};
 use crate::wire::WireVocabChannelPatchJson;
@@ -20,6 +19,7 @@ use portia_core::exo::{
     ExoChannel, ExoRoleEnvelope, INKLING_UNPADDED_VOCAB_SIZE, TOK_IMAGE_PLACEHOLDER,
     TOK_INVOKE_TOOL_JSON, TOK_INVOKE_TOOL_TEXT, TOK_MESSAGE_TOOL, TOK_MESSAGE_USER,
 };
+use portia_core::ExoPatchableTokenId;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -307,7 +307,10 @@ pub fn verify_exo_isa_in_bounds_with_limit(
             let expected_don = match role {
                 ExoRoleEnvelope::Child => TOK_MESSAGE_TOOL,
                 ExoRoleEnvelope::Parent => TOK_MESSAGE_USER,
-                _ => don,
+                ExoRoleEnvelope::User
+                | ExoRoleEnvelope::Model
+                | ExoRoleEnvelope::System
+                | ExoRoleEnvelope::Tool => don,
             };
             if don != expected_don {
                 return Err(InklingCompilerError::VocabBounds {
@@ -357,8 +360,15 @@ pub fn canonical_exo_isa_tokenizer_rewrite_specs(
     let mut specs = Vec::with_capacity(report.cloned_channels.len() + report.cloned_roles.len());
     for ch in ExoChannel::ALL {
         if let Some(expected_old) = ch.original_unused_str() {
+            let core_tid = ExoPatchableTokenId::from(ch);
+            let token_id =
+                safetensors_surgeon::ExoPatchableTokenId::try_new(core_tid.get()).map_err(|e| {
+                    InklingCompilerError::VocabBounds {
+                        reason: e.to_string(),
+                    }
+                })?;
             specs.push(safetensors_surgeon::inkling::SpecialTokenRewriteSpec {
-                token_id: ch.token_id() as usize,
+                token_id,
                 expected_old_token: expected_old.to_string(),
                 new_token: ch.token_str().to_string(),
             });
@@ -366,8 +376,19 @@ pub fn canonical_exo_isa_tokenizer_rewrite_specs(
     }
     for role in ExoRoleEnvelope::ALL {
         if let Some(expected_old) = role.original_unused_str() {
+            let core_tid = ExoPatchableTokenId::try_from(role).map_err(|e| {
+                InklingCompilerError::VocabBounds {
+                    reason: e.to_string(),
+                }
+            })?;
+            let token_id =
+                safetensors_surgeon::ExoPatchableTokenId::try_new(core_tid.get()).map_err(|e| {
+                    InklingCompilerError::VocabBounds {
+                        reason: e.to_string(),
+                    }
+                })?;
             specs.push(safetensors_surgeon::inkling::SpecialTokenRewriteSpec {
-                token_id: role.token_id() as usize,
+                token_id,
                 expected_old_token: expected_old.to_string(),
                 new_token: role.token_str().to_string(),
             });
@@ -781,27 +802,15 @@ fn to_sphere_polished_f32(
     if v.is_empty() {
         return Err(InklingCompilerError::EmptyInput { context });
     }
-    let nrm = l2_norm(v);
-    if !nrm.is_finite() || nrm <= 1e-12 {
-        return Err(InklingCompilerError::DegenerateReadout {
+    if v.iter().any(|x| !x.is_finite()) {
+        return Err(InklingCompilerError::NonFinite { context });
+    }
+    safetensors_surgeon::inkling::project_sphere_f64_to_f32(v, target_radius, context, 0).map_err(
+        |e| InklingCompilerError::DegenerateReadout {
             context,
-            reason: "near-zero vector during Modula hypersphere f32 projection".to_string(),
-        });
-    }
-    let scale = target_radius / nrm;
-    let mut out: Vec<f32> = v.iter().map(|&x| (x * scale) as f32).collect();
-    let nrm2 = out
-        .iter()
-        .map(|&x| f64::from(x) * f64::from(x))
-        .sum::<f64>()
-        .sqrt();
-    if nrm2 > 1e-12 {
-        let polish = target_radius / nrm2;
-        for x in &mut out {
-            *x = (f64::from(*x) * polish) as f32;
-        }
-    }
-    Ok(out)
+            reason: e.to_string(),
+        },
+    )
 }
 
 fn map_to_guarded_post_embed_norm(
@@ -1104,7 +1113,7 @@ fn solve_calibrated_unembed_row(
     }
     basis_blocks.push(&extra_mat);
     let basis = row_subspace_basis(&basis_blocks, 1e-12)?;
-    let r = basis.nrows();
+    let r = basis.rank();
 
     let zp_list: Vec<Mat<f64>> = pos_groups
         .iter()
@@ -1129,7 +1138,7 @@ fn solve_calibrated_unembed_row(
         }
     }
 
-    let z_donor = project_vec_onto_basis(u_donor, &basis);
+    let z_donor = basis.coords(u_donor);
     let d_pos_min = matvec_faer(&zp_all, &z_donor)
         .into_iter()
         .fold(f64::INFINITY, f64::min);
@@ -1143,7 +1152,7 @@ fn solve_calibrated_unembed_row(
         vec![0.0_f64; r]
     };
     if let Some(sem) = u_semantic_prior {
-        let z_sem = project_vec_onto_basis(sem, &basis);
+        let z_sem = basis.coords(sem);
         let sem_norm = l2_norm(&z_sem);
         if sem_norm > 1e-12 {
             for j in 0..r {
@@ -1369,7 +1378,7 @@ fn solve_calibrated_unembed_row(
             }
         }
     }
-    Ok(lift_from_basis(&basis, &theta))
+    Ok(basis.lift(&theta))
 }
 
 /// Compile inbound `<|message_{child,parent}|>` (`200042` from donor `200003` `TOK_MESSAGE_TOOL`,
@@ -1469,43 +1478,6 @@ impl Default for VocabIsaCompileOptions {
             eps: INKLING_RMS_EPS,
         }
     }
-}
-
-/// Compile untied `WireVocabChannelPatchJson` rows for the `15`-token `Exo` ISA (`12` cloned `ExoChannel`s
-/// + native `Python` `200057` + `2` cloned `ExoRoleEnvelope`s `< 200_058`):
-/// - Every `embed_row` lies on the exact Modula hypersphere $S^{d-1}(\sqrt{d})$ (`48.0000` at $d = 2304$).
-/// - Every calibrated `unembed_row` lies on the exact unit hypersphere $S^{d-1}(1.0)$ (`1.0000`) while
-///   preserving joint softmax partition mass (`conserve_joint_mass`) across `{200049, 200057}`.
-#[allow(clippy::too_many_arguments)]
-pub fn compile_exo_isa_vocab_patches<E, U>(
-    embed_weight: &E,
-    unembed_weight: &U,
-    tint_ids_by_channel: &BTreeMap<ExoChannel, Vec<u32>>,
-    tint_ids_by_role: &BTreeMap<ExoRoleEnvelope, Vec<u32>>,
-    h_pos_by_channel: Option<&BTreeMap<ExoChannel, StateMatrix>>,
-    h_bg: Option<&StateMatrix>,
-    norm_weight: Option<&[f64]>,
-    embed_norm_weight: Option<&[f64]>,
-    carrier_states: Option<&StateMatrix>,
-    options: &VocabIsaCompileOptions,
-) -> Result<Vec<WireVocabChannelPatchJson>, InklingCompilerError>
-where
-    E: VocabRowSource + ?Sized,
-    U: VocabRowSource + ?Sized,
-{
-    compile_exo_isa_vocab_patches_multidepth(
-        embed_weight,
-        unembed_weight,
-        tint_ids_by_channel,
-        tint_ids_by_role,
-        h_pos_by_channel,
-        h_bg,
-        norm_weight,
-        embed_norm_weight,
-        carrier_states,
-        None,
-        options,
-    )
 }
 
 fn project_orth_unit_against_axis(v: &[f64], axis_unit: &[f64]) -> Vec<f64> {

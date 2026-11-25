@@ -3,13 +3,14 @@
 
 use super::jacobian::{sigmoid_f64, softcapped_gate_fn, softcapped_swiglu};
 use super::{
-    lift_from_basis, project_rows_onto_basis, row_subspace_basis, solve_linear_mat,
-    solve_linear_vec, InklingCompilerError, INKLING_GATE_SOFTCAP, INKLING_ROUTED_SCALING_FACTOR,
+    project_rows_onto_basis, row_subspace_basis, solve_linear_mat, solve_linear_vec,
+    InklingCompilerError, INKLING_GATE_SOFTCAP, INKLING_ROUTED_SCALING_FACTOR,
     INKLING_TOP_K_EXPERTS, INKLING_UP_SOFTCAP,
 };
 use crate::numerics::{dot_f64, normalize_unit_vec, StateMatrix};
 use faer::linalg::matmul::matmul;
 use faer::{Accum, Mat, Par};
+use portia_core::{CartridgeBank, LayerIndex, VisitIndex};
 use serde::{Deserialize, Serialize};
 
 /// Raised when a candidate post-sigmoid `e_score_correction_bias` (`sigma(z) + b`) cannot enter `top-k`
@@ -447,7 +448,7 @@ pub(crate) fn solve_shrinkage_fisher_gate(
         basis_inputs.push(pm);
     }
     let basis = row_subspace_basis(&basis_inputs, 1e-12)?;
-    let r = basis.nrows();
+    let r = basis.rank();
 
     let zp = project_rows_onto_basis(x_pos, &basis);
     let z_ngs: Vec<Mat<f64>> = neg_groups
@@ -613,7 +614,7 @@ pub(crate) fn solve_shrinkage_fisher_gate(
             *t *= scale;
         }
     }
-    Ok(lift_from_basis(&basis, &theta))
+    Ok(basis.lift(&theta))
 }
 
 pub(crate) fn solve_up_vector(
@@ -627,7 +628,7 @@ pub(crate) fn solve_up_vector(
         blocks.push(xn);
     }
     let basis = row_subspace_basis(&blocks, 1e-12)?;
-    let r = basis.nrows();
+    let r = basis.rank();
     let zp = project_rows_onto_basis(x_pos, &basis);
     let zb = project_rows_onto_basis(x_bg, &basis);
 
@@ -659,7 +660,7 @@ pub(crate) fn solve_up_vector(
             *t *= scale;
         }
     }
-    Ok(lift_from_basis(&basis, &theta))
+    Ok(basis.lift(&theta))
 }
 
 /// Maximum permitted background pre-sigmoid router logit on verified quiet alcoves (`z_router(x_bg) <= -4.5`,
@@ -1064,9 +1065,9 @@ pub struct Gate1SlotDiagnostics {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CompiledInklingSlot {
     pub slot_id: String,
-    pub layer_idx: usize,
-    pub target_bank: String,
-    pub pass_filter: Option<usize>,
+    pub layer_idx: LayerIndex,
+    pub target_bank: CartridgeBank,
+    pub pass_filter: Option<VisitIndex>,
     pub w_gate: Vec<f32>,
     pub w_up: Vec<f32>,
     pub w_down: Vec<f32>,
@@ -1177,9 +1178,9 @@ fn fit_subcone_bank(
 #[allow(clippy::too_many_arguments)]
 pub fn compile_inkling_zener_diode_slot(
     obligation_id: &str,
-    layer_idx: usize,
-    target_bank: &str,
-    pass_filter: Option<usize>,
+    layer_idx: LayerIndex,
+    target_bank: CartridgeBank,
+    pass_filter: Option<VisitIndex>,
     diode: &DiodeTargets,
     x_pos: &StateMatrix,
     x_neg: &StateMatrix,
@@ -1370,7 +1371,7 @@ pub fn compile_inkling_zener_diode_slot(
         slots.push(CompiledInklingSlot {
             slot_id,
             layer_idx,
-            target_bank: target_bank.to_string(),
+            target_bank,
             pass_filter,
             w_gate: wg.iter().map(|&v| v as f32).collect(),
             w_up: wu.iter().map(|&v| v as f32).collect(),

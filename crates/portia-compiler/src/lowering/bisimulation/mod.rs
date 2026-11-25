@@ -1,11 +1,11 @@
 //! Authoritative `half::bf16` SwiGLU forward-pass bisimulation verifier over
-//! [`WireCartridgeManifestJson`] (`cartridge_compile::bisimulation`).
+//! [`WireCartridgeManifestJson`] (`lowering::bisimulation`).
 
 mod coverage;
 mod mode_decode;
 
-use super::input_specs::{PipeSlotObligationSpec, TensorPipeCaptureResponse};
-use super::elaborate::on_cursor::OrientTrunkModeSets;
+use crate::cartridge_compile::elaborate::on_cursor::OrientTrunkModeSets;
+use crate::cartridge_compile::input_specs::{PipeSlotObligationSpec, TensorPipeCaptureResponse};
 use crate::numerics::{dot_f64, l2_norm, normalize_unit_vec, StateMatrix};
 use crate::wire::{
     ModeDecodeAudit, ResidualSource, WireBisimulationReceipt, WireCartridgeManifestJson,

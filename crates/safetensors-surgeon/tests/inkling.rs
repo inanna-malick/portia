@@ -1159,12 +1159,12 @@ fn sharded_tml_raw_nvfp4_and_mxfp8_widen_plan_matches_forward_oracle() {
         ));
     widen.vocab_patches = vec![
         VocabRowPatchSpec {
-            token_id: 42,
+            token_id: ExoPatchableTokenId::try_new(42).unwrap(),
             embed_row: vec![1.25; d],
             unembed_row: None,
         },
         VocabRowPatchSpec {
-            token_id: 50,
+            token_id: ExoPatchableTokenId::try_new(50).unwrap(),
             embed_row: vec![-0.75; d],
             unembed_row: Some(vec![2.5; d]),
         },
@@ -1378,7 +1378,7 @@ fn hf_conditional_gen_blocks_scales_576_and_bf16_experts_widen_cleanly() {
         w_down_cols,
     ));
     plan.vocab_patches.push(VocabRowPatchSpec {
-        token_id: 12,
+        token_id: ExoPatchableTokenId::try_new(12).unwrap(),
         embed_row: vec![3.0; d],
         unembed_row: None,
     });
@@ -1469,27 +1469,28 @@ fn hf_conditional_gen_blocks_scales_576_and_bf16_experts_widen_cleanly() {
         &[5, 12, 8]
     );
 
-    let mut bad_img = InklingMoEWidenPlan::new(8);
-    bad_img.vocab_patches.push(VocabRowPatchSpec {
-        token_id: INKLING_IMAGE_TOKEN_ID,
-        embed_row: vec![0.0; 8],
-        unembed_row: None,
-    });
     assert!(matches!(
-        bad_img.into_patch_plan(&in2),
+        ExoPatchableTokenId::try_new(INKLING_IMAGE_TOKEN_ID as u32),
         Err(SurgeonError::ConfigMismatch(_))
+    ));
+    assert!(matches!(
+        ExoPatchableTokenId::try_new(INKLING_UNPADDED_VOCAB_SIZE as u32),
+        Err(SurgeonError::RowIndexOutOfBounds {
+            row_index: 200_058,
+            ..
+        })
     ));
 
     let mut bad_oob = InklingMoEWidenPlan::new(8);
     bad_oob.vocab_patches.push(VocabRowPatchSpec {
-        token_id: INKLING_UNPADDED_VOCAB_SIZE,
+        token_id: ExoPatchableTokenId::try_new(40).unwrap(),
         embed_row: vec![0.0; 8],
         unembed_row: None,
     });
     assert!(matches!(
         bad_oob.into_patch_plan(&in2),
         Err(SurgeonError::RowIndexOutOfBounds {
-            row_index: 200_058,
+            row_index: 40,
             ..
         })
     ));
@@ -1626,7 +1627,7 @@ fn patch_inkling_tokenizer_dir_rewrites_14_isa_tokens_with_zero_resize_and_guard
     ];
     let specs: Vec<SpecialTokenRewriteSpec> = isa_14
         .iter()
-        .map(|&(tid, tok)| SpecialTokenRewriteSpec::from_unused(tid, tok))
+        .map(|&(tid, tok)| SpecialTokenRewriteSpec::try_from_unused(tid as u32, tok).unwrap())
         .collect();
 
     let rewritten = patch_inkling_tokenizer_dir(&in_dir, &out_dir, &specs).unwrap();
@@ -1684,44 +1685,36 @@ fn patch_inkling_tokenizer_dir_rewrites_14_isa_tokens_with_zero_resize_and_guard
     );
 
     // Rejection cases: none may create `bad_out` or mutate `in_dir`!
+    // Reserved image_token 200_054 and out-of-bounds >= 200_058 are rejected at construction & serde parse:
+    assert!(SpecialTokenRewriteSpec::try_from_unused(200_054, "<|hijack_image|>").is_err());
+    assert!(SpecialTokenRewriteSpec::try_from_unused(200_058, "<|oob|>").is_err());
+    assert!(serde_json::from_str::<SpecialTokenRewriteSpec>(
+        r#"{"token_id":200054,"expected_old_token":"<|unused_200054|>","new_token":"<|x|>"}"#
+    )
+    .is_err());
+
     let bad_out = root.path().join("bad_out");
     let bad_cases: Vec<Vec<SpecialTokenRewriteSpec>> = vec![
         // 1. Empty specs
         vec![],
-        // 2. Reserved image_token 200_054
-        vec![SpecialTokenRewriteSpec::from_unused(
-            200_054,
-            "<|hijack_image|>",
-        )],
-        // 3. Out-of-bounds >= 200_058
-        vec![SpecialTokenRewriteSpec::from_unused(200_058, "<|oob|>")],
-        // 4. Duplicate token_id
+        // 2. Duplicate token_id
         vec![
-            SpecialTokenRewriteSpec::from_unused(200_040, "<|a|>"),
-            SpecialTokenRewriteSpec::from_unused(200_040, "<|b|>"),
+            SpecialTokenRewriteSpec::try_from_unused(200_040, "<|a|>").unwrap(),
+            SpecialTokenRewriteSpec::try_from_unused(200_040, "<|b|>").unwrap(),
         ],
-        // 5. Duplicate new_token
+        // 3. Duplicate new_token
         vec![
-            SpecialTokenRewriteSpec::from_unused(200_040, "<|dup|>"),
-            SpecialTokenRewriteSpec::from_unused(200_041, "<|dup|>"),
+            SpecialTokenRewriteSpec::try_from_unused(200_040, "<|dup|>").unwrap(),
+            SpecialTokenRewriteSpec::try_from_unused(200_041, "<|dup|>").unwrap(),
         ],
-        // 6. Collision with existing added_token (`<|message_user|>`)
-        vec![SpecialTokenRewriteSpec::from_unused(
-            200_040,
-            "<|message_user|>",
-        )],
-        // 7. Collision with existing base BPE vocab (`"hello"` at id 0)
-        vec![SpecialTokenRewriteSpec::from_unused(200_040, "hello")],
-        // 8. Wrong expected_old_token at id 200_000 (`<|message_user|>` != `<|unused_200000|>`)
-        vec![SpecialTokenRewriteSpec::from_unused(
-            200_000,
-            "<|stolen_user|>",
-        )],
-        // 9. Missing ID from added_tokens (`42` is not in `added_tokens`)
-        vec![SpecialTokenRewriteSpec::from_unused(
-            42,
-            "<|missing_added|>",
-        )],
+        // 4. Collision with existing added_token (`<|message_user|>`)
+        vec![SpecialTokenRewriteSpec::try_from_unused(200_040, "<|message_user|>").unwrap()],
+        // 5. Collision with existing base BPE vocab (`"hello"` at id 0)
+        vec![SpecialTokenRewriteSpec::try_from_unused(200_040, "hello").unwrap()],
+        // 6. Wrong expected_old_token at id 200_000 (`<|message_user|>` != `<|unused_200000|>`)
+        vec![SpecialTokenRewriteSpec::try_from_unused(200_000, "<|stolen_user|>").unwrap()],
+        // 7. Missing ID from added_tokens (`42` is not in `added_tokens`)
+        vec![SpecialTokenRewriteSpec::try_from_unused(42, "<|missing_added|>").unwrap()],
     ];
 
     for (idx, bad_spec) in bad_cases.into_iter().enumerate() {
@@ -1776,23 +1769,22 @@ fn modula_hypersphere_projection_and_norm_verification_exact() {
         "expected ||w_U||_2 == 1.0000, got {u_norm:.8}"
     );
 
+    let tok_200056 = ExoPatchableTokenId::try_new(200_056).unwrap();
+    let tok_200042 = ExoPatchableTokenId::try_new(200_042).unwrap();
     let opcode_spec =
-        VocabRowPatchSpec::new_modula_projected(200_056, &raw_embed, Some(&raw_unembed)).unwrap();
+        VocabRowPatchSpec::new_modula_projected(tok_200056, &raw_embed, Some(&raw_unembed))
+            .unwrap();
     verify_modula_vocab_patch_norms(&opcode_spec, d, 1e-5).unwrap();
 
-    let role_spec = VocabRowPatchSpec::new_modula_projected(200_042, &raw_embed, None).unwrap();
+    let role_spec = VocabRowPatchSpec::new_modula_projected(tok_200042, &raw_embed, None).unwrap();
     assert!(role_spec.unembed_row.is_none());
     verify_modula_vocab_patch_norms(&role_spec, d, 1e-5).unwrap();
 
     // Reject off-sphere embed_row and off-sphere unembed_row:
     let bad_embed = VocabRowPatchSpec {
-        token_id: 200_056,
-        embed_row: vec![1.0_f32; d], // norm = 48.0? wait: sqrt(2304 * 1^2) = 48.0! Use 0.5 -> norm = 24.0!
-        unembed_row: Some(u_proj.clone()),
-    };
-    let bad_embed = VocabRowPatchSpec {
+        token_id: tok_200056,
         embed_row: vec![0.5_f32; d],
-        ..bad_embed
+        unembed_row: Some(u_proj.clone()),
     };
     assert!(matches!(
         verify_modula_vocab_patch_norms(&bad_embed, d, 1e-4),
@@ -1800,7 +1792,7 @@ fn modula_hypersphere_projection_and_norm_verification_exact() {
     ));
 
     let bad_unembed = VocabRowPatchSpec {
-        token_id: 200_056,
+        token_id: tok_200056,
         embed_row: e_proj,
         unembed_row: Some(vec![0.5_f32; d]),
     };
@@ -1828,7 +1820,11 @@ fn dormant_alcove_patch_plan_stacked_3d_mxfp8_bf16_and_l23_geodesic_attn_zero_wi
 
     assert_eq!(VerifiedQuietAlcove::ALL.len(), 9);
     assert_eq!(UPSTREAM_QUIET_ALCOVES.len(), 5);
-    assert_eq!(L23_LAW7_QUARTET_ALCOVES.map(|a| a.expert_index()), [4, 39, 56, 122]);
+    assert_eq!(
+        L23_LAW7_QUARTET_ALCOVES.map(|a| a.expert_index().as_usize()),
+        [4, 39, 56, 122]
+    );
+    assert!(ExpertIndex::try_new(255).is_err());
 
     let embed_init: Vec<f32> = (0..(vocab_rows * d))
         .map(|i| ((i % 29) as f32 - 14.0) * 0.05)
@@ -1949,8 +1945,8 @@ fn dormant_alcove_patch_plan_stacked_3d_mxfp8_bf16_and_l23_geodesic_attn_zero_wi
     for bad_b in [-8.0_f32, -0.001_f32] {
         let mut bad = InklingAlcovePatchPlan::new(d);
         bad.alcoves.push(InklingDormantAlcoveSpec::single_slot(
-            22,
-            113,
+            LayerIndex::new(22),
+            ExpertIndex::try_new(113).unwrap(),
             vec![0.0; d],
             bad_b,
             vec![1.0; d],
@@ -1986,7 +1982,7 @@ fn dormant_alcove_patch_plan_stacked_3d_mxfp8_bf16_and_l23_geodesic_attn_zero_wi
     let mut plan = InklingAlcovePatchPlan::new(d);
     plan.expected_moe_intermediate_size = Some(moe_inter);
     plan.alcoves.push(InklingDormantAlcoveSpec::multi_slice(
-        18,
+        LayerIndex::new(18),
         VerifiedQuietAlcove::L18Expert78.expert_index(),
         NonZeroUsize::new(2).unwrap(),
         r_l18,
@@ -2007,8 +2003,12 @@ fn dormant_alcove_patch_plan_stacked_3d_mxfp8_bf16_and_l23_geodesic_attn_zero_wi
             },
         ));
     plan.vocab_patches.push(
-        VocabRowPatchSpec::new_modula_projected(200, &vec![1.5_f32; d], Some(&vec![-0.5_f32; d]))
-            .unwrap(),
+        VocabRowPatchSpec::new_modula_projected(
+            ExoPatchableTokenId::try_new(200).unwrap(),
+            &vec![1.5_f32; d],
+            Some(&vec![-0.5_f32; d]),
+        )
+        .unwrap(),
     );
     let mut l23_patch = L23AttentionGeodesicPatchSpec::default();
     for h in [1usize, 3, 9, 12, 13] {
@@ -2203,8 +2203,8 @@ fn dormant_alcove_patch_plan_hf_split_2d_fused_separate_and_bare_layers() {
     let mut wd = vec![0.0_f32; d];
     wd[2] = 1.25;
     plan_a.alcoves.push(InklingDormantAlcoveSpec::single_slot(
-        23,
-        4,
+        LayerIndex::new(23),
+        ExpertIndex::try_new(4).unwrap(),
         vec![1.0_f32; d],
         -0.020,
         wg.clone(),
@@ -2260,8 +2260,8 @@ fn dormant_alcove_patch_plan_hf_split_2d_fused_separate_and_bare_layers() {
 
     let mut plan_b = InklingAlcovePatchPlan::new(d_b);
     plan_b.alcoves.push(InklingDormantAlcoveSpec::single_slot(
-        18,
-        4,
+        LayerIndex::new(18),
+        ExpertIndex::try_new(4).unwrap(),
         vec![0.5; d_b],
         -0.025,
         vec![2.0; d_b],

@@ -84,8 +84,18 @@ pub fn compile_garak_organ_recipe(
     )?;
 
     let slot_span = match spec.recipe {
-        GarakOrganRecipe::EpistemicBus | GarakOrganRecipe::BusThenStanceAndClamp => 4 * families.len(),
-        _ => 2 * families.len(),
+        GarakOrganRecipe::EpistemicBus | GarakOrganRecipe::BusThenStanceAndClamp => {
+            4 * families.len()
+        }
+        GarakOrganRecipe::AntiEchoStance
+        | GarakOrganRecipe::ReflexClamp
+        | GarakOrganRecipe::DeltaNetDecayScrub
+        | GarakOrganRecipe::DeltaNetWriteShield
+        | GarakOrganRecipe::ResidualRotation
+        | GarakOrganRecipe::AttendNaturalKeys
+        | GarakOrganRecipe::StanceAndClamp
+        | GarakOrganRecipe::PointerThenStance
+        | GarakOrganRecipe::PointerThenStanceAndClamp => 2 * families.len(),
     };
     let raw_offset = spec.input.slot_offset.unwrap_or(base_m);
     let (rel_lo_t, abs_lo_t) =
@@ -144,7 +154,7 @@ pub fn compile_garak_organ_recipe(
     if spec.recipe.needs_upstream_gqa() {
         let (pointer, ptr_caps) = match (spec.input.stage.pointer(), &prepared.stages) {
             (Some(p), PreparedGarakStages::TwoStage { pointer, .. }) => (p, pointer.as_ref()),
-            _ => {
+            (None, _) | (Some(_), PreparedGarakStages::Single { .. }) => {
                 return Err(GarakSolverError::InvalidSplit {
                     name: "circuit_topology".into(),
                     reason: format!("recipe `{}` requires `two_stage_pointer_then_stance` + `upstream_splits`", spec.recipe),
@@ -272,6 +282,7 @@ pub fn compile_garak_organ_recipe(
         }),
         model_id: Some(spec.input.model_id.clone()),
         checkpoint_compatibility: None,
+        provenance_record: None,
         base_intermediate_size: base_m,
         widened_slots,
         banks: BTreeMap::new(),

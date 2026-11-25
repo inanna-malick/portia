@@ -154,6 +154,27 @@ pub fn discover_checkpoint_shards(
     })
 }
 
+/// Enumerate all regular `.safetensors` shard filenames present in `checkpoint_dir` in canonical
+/// sorted order, validating each basename against [`validate_shard_filename`].
+pub fn discover_safetensors_shards(checkpoint_dir: &Path) -> Result<Vec<String>, SurgeonError> {
+    let entries = fs::read_dir(checkpoint_dir).map_err(|e| io_error(checkpoint_dir, e))?;
+    let mut shards = BTreeSet::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| io_error(checkpoint_dir, e))?;
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if !name.ends_with(".safetensors") {
+            continue;
+        }
+        if entry.path().is_file() {
+            shard_name(&name)?;
+            shards.insert(name);
+        }
+    }
+    Ok(shards.into_iter().collect())
+}
+
 /// Read and validate only the `.safetensors` JSON header of `shard_path` (`<= 100 MB`, exact file
 /// payload coverage, zero tensor payload allocation), returning `(data_start_offset, metadata)`.
 pub fn read_safetensors_header(shard_path: &Path) -> Result<(u64, Metadata), SurgeonError> {

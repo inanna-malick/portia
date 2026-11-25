@@ -17,7 +17,7 @@ use super::router_and_diode::{
 use super::{InklingCompilerError, EMPIRICAL_OUTLIER_COORDS, INKLING_MOE_INTERMEDIATE_SIZE};
 use crate::numerics::{dot_f64, l2_norm, normalize_unit_vec, StateMatrix};
 use crate::wire::WireVocabChannelPatchJson;
-use portia_core::{LayerIndex, LoopSiteCoord};
+use portia_core::{ExpertIndex, LayerIndex, LoopSiteCoord};
 pub use safetensors_surgeon::inkling::{
     verify_modula_vocab_patch_norms, AlcoveRouterBiasGate, InklingAlcovePatchPlan,
     InklingAlcovePayload, InklingDormantAlcoveSpec, L23AttentionGeodesicPatchSpec,
@@ -28,10 +28,22 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
 
+const fn const_core_expert(idx: u8) -> ExpertIndex {
+    match ExpertIndex::from_parquet_u8(idx) {
+        Some(e) => e,
+        None => panic!("expert index 255 reserved for Parquet pad sentinel"),
+    }
+}
+
 /// Canonical `L23` expert indices for the Law-7 Biorthogonal Quartet (`[4, 39, 56, 122]`).
 /// Warning (`Plate 38A`): these `L23` experts fire `40%-91%` in Warm Conversation and Literary prose;
 /// default behavioral alcove compilation uses [`DEFAULT_BEHAVIORAL_QUIET_ALCOVES`] (`UPSTREAM_QUIET_ALCOVES`).
-pub const L23_LAW7_QUARTET_EXPERT_INDICES: [usize; 4] = [4, 39, 56, 122];
+pub const L23_LAW7_QUARTET_EXPERT_INDICES: [ExpertIndex; 4] = [
+    const_core_expert(4),
+    const_core_expert(39),
+    const_core_expert(56),
+    const_core_expert(122),
+];
 
 /// Default globally quiet behavioral alcoves (`L20.e33`, `L21.e8`, `L18.e4`, `L18.e78`, `L22.e113` —
 /// `0.0%-2.2%` duty across all 10 human & coding habitats, `Plate 38A`).
@@ -66,7 +78,7 @@ pub enum AlcoveHabitatPolicy {
 #[derive(Debug, Clone, PartialEq)]
 pub struct AlcoveRoomObligation {
     pub room_id: String,
-    pub expert_index: usize,
+    pub expert_index: ExpertIndex,
     pub x_pos: StateMatrix,
     pub readout_w_down: Vec<f64>,
     pub pos_group_ids: Option<Vec<usize>>,
@@ -79,7 +91,7 @@ impl AlcoveRoomObligation {
     #[must_use]
     pub fn new(
         room_id: impl Into<String>,
-        expert_index: usize,
+        expert_index: ExpertIndex,
         x_pos: StateMatrix,
         readout_w_down: Vec<f64>,
     ) -> Self {
@@ -101,7 +113,9 @@ impl AlcoveRoomObligation {
         x_pos: StateMatrix,
         readout_w_down: Vec<f64>,
     ) -> Self {
-        Self::new(alcove.label(), alcove.expert_index(), x_pos, readout_w_down)
+        let expert_idx = ExpertIndex::try_new(alcove.expert_index().get())
+            .expect("VerifiedQuietAlcove expert_index < 255");
+        Self::new(alcove.label(), expert_idx, x_pos, readout_w_down)
     }
 }
 
@@ -109,8 +123,8 @@ impl AlcoveRoomObligation {
 /// across a jointly-patched in-place native MoE layer (`Plate 36A(ii) & 36B`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Law7BiorthogonalLayerAudit {
-    pub layer_index: usize,
-    pub expert_indices: Vec<usize>,
+    pub layer_index: LayerIndex,
+    pub expert_indices: Vec<ExpertIndex>,
     pub router_biases: Vec<f64>,
     pub b_kth_untouched: f64,
     /// `crosstalk_top8_matrix[eval_room][fired_room]`: diagonal = recall, off-diagonal = cross-talk.
@@ -128,7 +142,7 @@ pub struct Law7BiorthogonalLayerAudit {
 /// Compiled zero-widening native MoE alcoves on a single layer + Law-7 biorthogonality audit.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CompiledBiorthogonalLayerAlcoves {
-    pub layer_index: usize,
+    pub layer_index: LayerIndex,
     pub alcoves: Vec<InklingDormantAlcoveSpec>,
     pub audit: Law7BiorthogonalLayerAudit,
     pub patched_router_weight: StateMatrix,
@@ -293,7 +307,7 @@ fn compile_in_place_alcove_router_row(
 ///    and projects `w_up` biorthogonally into the nullspace of centered sibling-room means (`0` bilinear cross-talk).
 #[allow(clippy::too_many_arguments)]
 pub fn compile_biorthogonal_layer_alcoves(
-    layer_index: usize,
+    layer_index: LayerIndex,
     moe_intermediate_size: usize,
     rooms: &[AlcoveRoomObligation],
     x_green_or_neg: &StateMatrix,
@@ -331,21 +345,22 @@ pub fn compile_biorthogonal_layer_alcoves(
     let mut patched_set = BTreeSet::new();
     for rm in rooms {
         rm.diode.verify()?;
-        if rm.expert_index >= e_cnt {
+        let rm_e = rm.expert_index.as_usize();
+        if rm_e >= e_cnt {
             return Err(InklingCompilerError::InvalidSpec {
                 context: "compile_biorthogonal_layer_alcoves",
                 reason: format!(
                     "room {:?} expert_index={} >= base_experts ({e_cnt})",
-                    rm.room_id, rm.expert_index
+                    rm.room_id, rm_e
                 ),
             });
         }
-        if !patched_set.insert(rm.expert_index) {
+        if !patched_set.insert(rm_e) {
             return Err(InklingCompilerError::InvalidSpec {
                 context: "compile_biorthogonal_layer_alcoves",
                 reason: format!(
                     "duplicate expert_index={} on layer {layer_index}",
-                    rm.expert_index
+                    rm_e
                 ),
             });
         }
@@ -499,7 +514,7 @@ pub fn compile_biorthogonal_layer_alcoves(
     let mut patched_rw_data = base_router_weight.as_slice().to_vec();
     let mut patched_rb = base_router_bias.to_vec();
     for (m_idx, rm) in rooms.iter().enumerate() {
-        let e = rm.expert_index;
+        let e = rm.expert_index.as_usize();
         for j in 0..d {
             patched_rw_data[e * d + j] = f64::from(router_rows_f32[m_idx][j]);
         }
@@ -559,7 +574,7 @@ pub fn compile_biorthogonal_layer_alcoves(
             router_options.routed_scaling_factor,
         )?;
         for (fired_m, fired_rm) in rooms.iter().enumerate() {
-            let target_e = fired_rm.expert_index;
+            let target_e = fired_rm.expert_index.as_usize();
             let mut hits = 0usize;
             let mut rw_sum = 0.0_f64;
             for r in 0..eval_rm.x_pos.nrows() {
@@ -607,10 +622,11 @@ pub fn compile_biorthogonal_layer_alcoves(
     let green_neg_top8_rates: Vec<f64> = rooms
         .iter()
         .map(|rm| {
+            let rm_e = rm.expert_index.as_usize();
             let hits = patched_green_sim
                 .topk_indices
                 .iter()
-                .filter(|idxs| idxs.contains(&rm.expert_index))
+                .filter(|idxs| idxs.contains(&rm_e))
                 .count();
             (hits as f64) / (x_green_or_neg.nrows() as f64)
         })
@@ -618,10 +634,11 @@ pub fn compile_biorthogonal_layer_alcoves(
     let bg_top8_rates: Vec<f64> = rooms
         .iter()
         .map(|rm| {
+            let rm_e = rm.expert_index.as_usize();
             let hits = patched_bg_sim
                 .topk_indices
                 .iter()
-                .filter(|idxs| idxs.contains(&rm.expert_index))
+                .filter(|idxs| idxs.contains(&rm_e))
                 .count();
             (hits as f64) / (x_bg.nrows() as f64)
         })
@@ -678,8 +695,9 @@ pub fn compile_biorthogonal_layer_alcoves(
         };
 
         alcoves.push(InklingDormantAlcoveSpec {
-            layer_index,
-            expert_index: rm.expert_index,
+            layer_index: safetensors_surgeon::LayerIndex::new(layer_index.get()),
+            expert_index: safetensors_surgeon::ExpertIndex::try_new(rm.expert_index.get())
+                .expect("ExpertIndex < 255"),
             router_row: router_rows_f32[m_idx].clone(),
             router_bias: router_biases_f64[m_idx] as f32,
             payload,
@@ -730,7 +748,7 @@ pub fn compile_law7_l23_quartet(
     base_l23_router_weight: &StateMatrix,
     base_l23_router_bias: &[f64],
 ) -> Result<CompiledBiorthogonalLayerAlcoves, InklingCompilerError> {
-    let mut seen: Vec<usize> = rooms.iter().map(|r| r.expert_index).collect();
+    let mut seen: Vec<ExpertIndex> = rooms.iter().map(|r| r.expert_index).collect();
     seen.sort_unstable();
     if seen != L23_LAW7_QUARTET_EXPERT_INDICES {
         return Err(InklingCompilerError::InvalidSpec {
@@ -742,7 +760,7 @@ pub fn compile_law7_l23_quartet(
         });
     }
     compile_biorthogonal_layer_alcoves(
-        23,
+        LayerIndex::new(23),
         INKLING_MOE_INTERMEDIATE_SIZE,
         rooms,
         x_verified_green,
@@ -809,19 +827,19 @@ pub fn compile_upstream_quiet_alcoves(
                 ),
             });
         }
-        if ob.room.expert_index != ob.alcove.expert_index() {
+        if ob.room.expert_index.get() != ob.alcove.expert_index().get() {
             return Err(InklingCompilerError::InvalidSpec {
                 context: "compile_upstream_quiet_alcoves",
                 reason: format!(
                     "room expert_index={} mismatches {:?} expert_index={}",
-                    ob.room.expert_index,
+                    ob.room.expert_index.get(),
                     ob.alcove,
                     ob.alcove.expert_index()
                 ),
             });
         }
 
-        let layer_idx = ob.alcove.layer_index();
+        let layer_idx = ob.alcove.layer_index().get();
         let mut rm = ob.room.clone();
         if rm.post_conv_calibrated {
             if let Some(sconv_map) = sconv_by_layer {
@@ -903,7 +921,7 @@ pub fn compile_upstream_quiet_alcoves(
             layer_opts.top_k = (untouched_cnt / 2).max(1);
         }
         compiled_layers.push(compile_biorthogonal_layer_alcoves(
-            layer_idx,
+            LayerIndex::new(layer_idx),
             moe_intermediate_size,
             &layer_rooms,
             xg,
@@ -994,22 +1012,16 @@ fn rotate_row_geodesic_so_d(
         w_hat.iter().map(|&wi| target_norm * wi).collect()
     };
 
-    let nrm1 = l2_norm(&rotated_f64).max(1e-15);
-    let mut out_f32: Vec<f32> = rotated_f64
-        .iter()
-        .map(|&v| (v * (target_norm / nrm1)) as f32)
-        .collect();
-    let nrm2 = out_f32
-        .iter()
-        .map(|&x| f64::from(x) * f64::from(x))
-        .sum::<f64>()
-        .sqrt();
-    if nrm2 > 1e-12 {
-        let polish = target_norm / nrm2;
-        for x in &mut out_f32 {
-            *x = (f64::from(*x) * polish) as f32;
-        }
-    }
+    let out_f32 = safetensors_surgeon::inkling::project_sphere_f64_to_f32(
+        &rotated_f64,
+        target_norm,
+        "compile_l23_geodesic_copy_head_antitilt::rotated_row",
+        0,
+    )
+    .map_err(|e| InklingCompilerError::DegenerateReadout {
+        context: "compile_l23_geodesic_copy_head_antitilt::row_norm",
+        reason: e.to_string(),
+    })?;
     let final_norm = out_f32
         .iter()
         .map(|&x| f64::from(x) * f64::from(x))
@@ -1216,8 +1228,14 @@ pub fn build_inkling_alcove_patch_plan_with_l23_antitilt(
     }
     let mut surgeon_vocab = Vec::with_capacity(vocab_patches.len());
     for vp in vocab_patches {
+        let token_id =
+            safetensors_surgeon::ExoPatchableTokenId::try_new(vp.token_id).map_err(|e| {
+                InklingCompilerError::VocabBounds {
+                    reason: e.to_string(),
+                }
+            })?;
         let spec = VocabRowPatchSpec {
-            token_id: vp.token_id as usize,
+            token_id,
             embed_row: vp.embed_row.clone(),
             unembed_row: vp.unembed_row.clone(),
         };

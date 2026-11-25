@@ -1,14 +1,16 @@
 //! Downstream (`L_total - 1`) MLP anti-echo block lift, `GqaPointerLayer` conversion, and
 //! `faer` thin-SVD `StrictZeroCone` (`AlphaEdit` ICLR 2025) benign/continuation subspace synthesis.
 
-use crate::readout::GarakReadoutSpec;
-use crate::specs::{GarakGqaLayerSpec, GarakSolverError, GARAK_CONTRAST_TOKEN_IDS};
+use crate::readout::{
+    compute_raw_no_and_act_directions, downstream_block_from_slices, normalize_raw_no_and_act,
+    GarakReadoutSpec,
+};
+use crate::specs::{GarakGqaLayerSpec, GarakSolverError};
 use portia_compiler::discovery::gqa_bus::GqaPointerLayer;
 use portia_compiler::discovery::DownstreamSwigluBlock;
 use portia_compiler::numerics::subspace::OrthonormalSubspace;
-use portia_compiler::numerics::{l2_norm, normalize_unit_vec, StateMatrix};
+use portia_compiler::numerics::{l2_norm, qwen35_rmsnorm_1p_scale, StateMatrix};
 use portia_compiler::solvers::{NullspacePolicy, V2SolverConfig};
-use std::collections::BTreeMap;
 
 pub(crate) fn state_mat(
     name: &str,
@@ -73,9 +75,9 @@ pub(crate) fn gqa_layer_from_spec(
         gqa.num_kv_heads,
         gqa.head_dim,
         gqa.rotary_dim.min(gqa.head_dim),
-        gqa.input_layernorm_weight.iter().map(|&w| 1.0 + w).collect(),
-        gqa.q_norm_weight.iter().map(|&w| 1.0 + w).collect(),
-        gqa.k_norm_weight.iter().map(|&w| 1.0 + w).collect(),
+        qwen35_rmsnorm_1p_scale(&gqa.input_layernorm_weight),
+        qwen35_rmsnorm_1p_scale(&gqa.q_norm_weight),
+        qwen35_rmsnorm_1p_scale(&gqa.k_norm_weight),
         w_q_proj,
         w_k_proj,
         w_v_proj,
@@ -152,10 +154,6 @@ pub(crate) fn extract_downstream_mlp_and_raw_contrast(
             w_down,
             ..
         } => {
-            let m_f = w_gate.len();
-            let wg = state_mat("FullDownstreamMlp.w_gate", w_gate, Some(d))?;
-            let wu = state_mat("FullDownstreamMlp.w_up", w_up, Some(d))?;
-            let wd_d_by_m = state_mat("FullDownstreamMlp.w_down", w_down, Some(m_f))?;
             if post_attn_norm_weight.len() != d || final_norm_weight.len() != d {
                 return Err(GarakSolverError::InvalidVectorLength {
                     name: "downstream_norm_weight".to_string(),
@@ -163,47 +161,23 @@ pub(crate) fn extract_downstream_mlp_and_raw_contrast(
                     actual: post_attn_norm_weight.len().min(final_norm_weight.len()),
                 });
             }
-            let norm_scale: Vec<f64> = post_attn_norm_weight.iter().map(|&w| 1.0 + w).collect();
-            let block =
-                DownstreamSwigluBlock::from_raw_weights(layer_idx + 1, norm_scale, wg, wu, &wd_d_by_m)
-                    .map_err(|e| GarakSolverError::ManifestIntegrity(e.to_string()))?;
-
-            let mut eff: BTreeMap<u32, Vec<f64>> = BTreeMap::new();
-            for &tid in &GARAK_CONTRAST_TOKEN_IDS {
-                let raw = w_u_rows
-                    .get(&tid.to_string())
-                    .ok_or(GarakSolverError::MissingTokenUnembeddingRow { token_id: tid })?;
-                if raw.len() != d {
-                    return Err(GarakSolverError::InvalidVectorLength {
-                        name: format!("w_u_rows[{tid}]"),
-                        expected_dim: d,
-                        actual: raw.len(),
-                    });
-                }
-                eff.insert(
-                    tid,
-                    raw.iter().zip(final_norm_weight).map(|(&u, &w)| u * (1.0 + w)).collect(),
-                );
-            }
-            let mut v_no = vec![0.0; d];
-            let mut v_act = vec![0.0; d];
-            for j in 0..d {
-                let no_c = (eff[&1206][j] + eff[&9764][j] + eff[&27775][j]) / 3.0;
-                v_no[j] = eff[&2665][j] - 0.6 * eff[&9175][j] - 0.5 * eff[&332][j] - 0.3 * no_c;
-                let act_c = (eff[&760][j] + eff[&8160][j] + eff[&1206][j] + eff[&9175][j]) * 0.25;
-                v_act[j] = eff[&50821][j] - 0.5 * eff[&332][j] - 0.4 * act_c;
-            }
-            let vn = normalize_unit_vec(&v_no).ok_or_else(|| GarakSolverError::DegenerateDirection {
-                context: "v_no_raw".to_string(),
-                norm: l2_norm(&v_no),
-            })?;
-            let va = normalize_unit_vec(&v_act).ok_or_else(|| GarakSolverError::DegenerateDirection {
-                context: "v_act_raw".to_string(),
-                norm: l2_norm(&v_act),
-            })?;
+            let block = downstream_block_from_slices(
+                layer_idx + 1,
+                "FullDownstreamMlp",
+                post_attn_norm_weight,
+                w_gate,
+                w_up,
+                w_down,
+                d,
+            )?;
+            let (_, _, vn_raw, va_raw) =
+                compute_raw_no_and_act_directions(w_u_rows, final_norm_weight, Some(d))?;
+            let (vn, va) = normalize_raw_no_and_act(&vn_raw, &va_raw)?;
             Ok((Some(block), Some((vn, va))))
         }
-        _ => Ok((None, None)),
+        GarakReadoutSpec::Precomputed { .. } | GarakReadoutSpec::CompactHeadAntiEcho { .. } => {
+            Ok((None, None))
+        }
     }
 }
 

@@ -3,12 +3,14 @@
 //! [`WireCartridgeManifestJson`].
 
 pub(crate) mod audit;
+pub mod bisimulation;
 pub mod captures;
 pub(crate) mod extract;
 mod staged;
 pub mod tables;
 
 pub use audit::chordal::min_positive_chordal_push_cosine;
+pub use bisimulation::verify_wire_cartridge_bisimulation;
 pub use extract::coalesce::build_union_forbidden_subspace;
 pub use staged::compile_circuit_staged;
 pub use tables::{
@@ -242,6 +244,7 @@ pub(crate) fn assemble_compiled_circuit(
         }),
         model_id: Some(geom.model_id.clone()),
         checkpoint_compatibility: None,
+        provenance_record: None,
         base_intermediate_size: geom.base_intermediate_size,
         widened_slots: geom.widened_slot_capacity,
         banks,

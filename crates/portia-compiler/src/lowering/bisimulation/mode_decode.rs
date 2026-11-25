@@ -1,9 +1,7 @@
-//! Mode-decode helpers for the `bf16` SwiGLU forward-pass verifier (`cartridge_compile::bisimulation`).
+//! Mode-decode helpers for the `bf16` SwiGLU forward-pass verifier (`lowering::bisimulation`).
 
-use super::super::input_specs::PipeSlotObligationSpec;
-use crate::numerics::{
-    dot_f64, l2_norm, normalize_unit_vec, quantize_slice_bf16_f64, silu_f64,
-};
+use crate::cartridge_compile::input_specs::PipeSlotObligationSpec;
+use crate::numerics::{dot_f64, l2_norm, normalize_unit_vec};
 use crate::wire::{canonical_mode_readout_vector, WireSlotEntryJson};
 use anyhow::{bail, Result};
 use portia_core::{LayerIndex, Mode, MountPolicy};
@@ -13,33 +11,14 @@ pub(super) fn evaluate_wire_entry_bf16(
     entry: &WireSlotEntryJson,
     x_bf16: &[f64],
 ) -> Result<(f64, f64, Vec<f64>)> {
-    let d = x_bf16.len();
-    entry.verify_dimensions(d)?;
-    let span = entry.slot_span();
-    let mut g = Vec::with_capacity(span);
-    let mut act = Vec::with_capacity(span);
-    for (wg_row, wu_row) in entry.w_gate.iter().zip(entry.w_up.iter()).take(span) {
-        let wg_q: Vec<f64> = wg_row.iter().map(|&v| f64::from(v)).collect();
-        let wu_q: Vec<f64> = wu_row.iter().map(|&v| f64::from(v)).collect();
-        let wg_bf16 = quantize_slice_bf16_f64(&wg_q);
-        let wu_bf16 = quantize_slice_bf16_f64(&wu_q);
-        let gk = dot_f64(&wg_bf16, x_bf16);
-        let uk = dot_f64(&wu_bf16, x_bf16);
-        g.push(gk);
-        act.push(silu_f64(gk) * uk);
-    }
-    let mut dh = vec![0.0_f64; d];
-    for (r, wd_row) in entry.w_down.iter().enumerate().take(d) {
-        let mut acc = 0.0_f64;
-        for (&act_k, &wd_rk) in act.iter().zip(wd_row.iter()).take(span) {
-            let wd_q = quantize_slice_bf16_f64(&[f64::from(wd_rk)])[0];
-            acc += act_k * wd_q;
-        }
-        dh[r] = acc;
-    }
-    let g0 = g[0];
-    let g1_or_g0 = if span >= 2 { g[1] } else { g[0] };
-    Ok((g0, g1_or_g0, dh))
+    let ev = entry.eval_gates_acts_and_delta_h(x_bf16)?;
+    let g0 = ev.pre_silu_gates[0];
+    let g1_or_g0 = if ev.pre_silu_gates.len() >= 2 {
+        ev.pre_silu_gates[1]
+    } else {
+        g0
+    };
+    Ok((g0, g1_or_g0, ev.delta_h))
 }
 
 fn project_canonical_mode_tangent(mode: Mode, u_rad: &[f64]) -> Option<Vec<f64>> {

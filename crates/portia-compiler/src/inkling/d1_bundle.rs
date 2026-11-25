@@ -11,7 +11,10 @@
 //!   (`BF16 [N_anchors, n_sites, D]`), `site_visits` (`I16 [n_sites]`), optional `h_final`
 //!   (`BF16 [N_anchors, D]`), and `__metadata__.schema_version = "portia-exo-bundle-v2.3"`.
 
-use super::{D1AnchorRecord, HydratedLabStatesBundle, InklingCompilerError, INKLING_HIDDEN_SIZE};
+use super::{
+    D1AnchorRecord, D1RouteScoreDomain, HydratedLabStatesBundle, InklingCompilerError,
+    INKLING_HIDDEN_SIZE,
+};
 use arrow_array::{
     Array, ArrayRef, BooleanArray, FixedSizeListArray, Float32Array, Int32Array, Int64Array,
     LargeStringArray, RecordBatch, StringArray, StringViewArray, UInt8Array,
@@ -23,8 +26,11 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::ArrowWriter;
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::WriterProperties;
-use portia_core::coords::RecurrentLoopTopology;
-use portia_core::exo::ParquetSafetensorsBundlePaths;
+use portia_core::coords::{RecurrentLoopTopology, VisitStepIndex};
+use portia_core::exo::{
+    AnchorExecVerdict, D1AnchorKind, D1ExperimentArm, ParquetSafetensorsBundlePaths,
+};
+use portia_core::{AnchorId, AnchorParent, ExoRoleStance, ExpertIndex, LayerIndex, TokenId, TokenOffset};
 use safetensors::tensor::{serialize_to_file, Dtype, SafeTensors, TensorView};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -79,59 +85,45 @@ fn sibling_tmp_path(dest: &Path) -> std::path::PathBuf {
     ))
 }
 
-/// Normalize `anchor_kind` (`"post_probe_turn"` -> `"post_probe_digest"`) and validate against
-/// [`D1_ALL_BUNDLE_ANCHOR_KINDS`].
-pub fn normalize_d1_anchor_kind(raw: &str) -> Result<&'static str, InklingCompilerError> {
-    let low = raw.trim().to_ascii_lowercase();
-    if low == "post_probe_turn" {
-        return Ok("post_probe_digest");
-    }
-    for &valid in &D1_ALL_BUNDLE_ANCHOR_KINDS {
-        if low == valid {
-            return Ok(valid);
-        }
-    }
-    Err(InklingCompilerError::InvalidSpec {
-        context: "normalize_d1_anchor_kind",
-        reason: format!(
-            "invalid anchor_kind {raw:?}; expected one of {D1_ALL_BUNDLE_ANCHOR_KINDS:?}"
-        ),
-    })
+/// Normalize `anchor_kind` (`"post_probe_turn"` -> `"post_probe_digest"`) and parse into [`D1AnchorKind`].
+pub fn normalize_d1_anchor_kind(raw: &str) -> Result<D1AnchorKind, InklingCompilerError> {
+    raw.parse::<D1AnchorKind>()
+        .map_err(|_| InklingCompilerError::InvalidSpec {
+            context: "normalize_d1_anchor_kind",
+            reason: format!(
+                "invalid anchor_kind {raw:?}; expected one of {D1_ALL_BUNDLE_ANCHOR_KINDS:?}"
+            ),
+        })
 }
 
-/// Validate strict `arm` taxonomy (`stock | sham | patch | exomonad`).
-pub fn normalize_d1_arm_name(raw: &str) -> Result<&'static str, InklingCompilerError> {
-    let low = raw.trim().to_ascii_lowercase();
-    for &valid in &D1_VALID_ARMS {
-        if low == valid {
-            return Ok(valid);
-        }
-    }
-    Err(InklingCompilerError::InvalidSpec {
-        context: "normalize_d1_arm_name",
-        reason: format!("invalid arm {raw:?}; expected one of {D1_VALID_ARMS:?}"),
-    })
+/// Validate strict `arm` taxonomy (`stock | sham | patch | exomonad`) into [`D1ExperimentArm`].
+pub fn normalize_d1_arm_name(raw: &str) -> Result<D1ExperimentArm, InklingCompilerError> {
+    raw.parse::<D1ExperimentArm>()
+        .map_err(|_| InklingCompilerError::InvalidSpec {
+            context: "normalize_d1_arm_name",
+            reason: format!("invalid arm {raw:?}; expected one of {D1_VALID_ARMS:?}"),
+        })
 }
 
-/// Coerce incoming CLI / JSON `arm` strings onto `stock | sham | patch | exomonad` following
+/// Coerce incoming CLI / JSON `arm` strings onto [`D1ExperimentArm`] following
 /// `bundle_io.py:_coerce_anchor_dict`, failing closed if unrecognized.
-pub fn coerce_d1_arm_name(raw: &str) -> Result<&'static str, InklingCompilerError> {
+pub fn coerce_d1_arm_name(raw: &str) -> Result<D1ExperimentArm, InklingCompilerError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Ok("stock");
+        return Ok(D1ExperimentArm::Stock);
     }
     if let Ok(exact) = normalize_d1_arm_name(trimmed) {
         return Ok(exact);
     }
     let low = trimmed.to_ascii_lowercase();
     if low == "base" || low == "none" || low.contains("stock") {
-        Ok("stock")
+        Ok(D1ExperimentArm::Stock)
     } else if low.contains("sham") {
-        Ok("sham")
+        Ok(D1ExperimentArm::Sham)
     } else if low.contains("patch") {
-        Ok("patch")
+        Ok(D1ExperimentArm::Patch)
     } else if low.contains("exo") {
-        Ok("exomonad")
+        Ok(D1ExperimentArm::ExoMonad)
     } else {
         normalize_d1_arm_name(trimmed)
     }
@@ -139,7 +131,7 @@ pub fn coerce_d1_arm_name(raw: &str) -> Result<&'static str, InklingCompilerErro
 
 /// Right-pad or truncate `(expert_ids, expert_weights)` to exact fixed width `8` (`255` / `0.0`).
 pub fn pad_or_trim_top8(
-    expert_ids: &[u8],
+    expert_ids: &[ExpertIndex],
     expert_weights: &[f32],
 ) -> Result<([u8; D1_TOP_K_EXPERTS_FIXED_WIDTH], [f32; D1_TOP_K_EXPERTS_FIXED_WIDTH]), InklingCompilerError>
 {
@@ -150,7 +142,7 @@ pub fn pad_or_trim_top8(
             actual: expert_weights.len(),
         });
     }
-    let mut ids = [D1_PAD_EXPERT_ID_U8; D1_TOP_K_EXPERTS_FIXED_WIDTH];
+    let mut ids = [ExpertIndex::PARQUET_PAD_SENTINEL; D1_TOP_K_EXPERTS_FIXED_WIDTH];
     let mut weights = [0.0_f32; D1_TOP_K_EXPERTS_FIXED_WIDTH];
     let take_n = expert_ids.len().min(D1_TOP_K_EXPERTS_FIXED_WIDTH);
     for idx in 0..take_n {
@@ -160,7 +152,7 @@ pub fn pad_or_trim_top8(
                 context: "pad_or_trim_top8::expert_weights",
             });
         }
-        ids[idx] = expert_ids[idx];
+        ids[idx] = expert_ids[idx].get();
         weights[idx] = w;
     }
     Ok((ids, weights))
@@ -277,18 +269,18 @@ pub fn validate_zero_float_vector_columns(
 /// Single `(anchor_id, visit_idx, layer)` router top-8 row in `expert_fires.parquet`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct D1ExpertFireRecord {
-    pub anchor_id: usize,
-    pub visit_idx: u8,
-    pub layer: u8,
-    pub top8_ids: Vec<u8>,
+    pub anchor_id: AnchorId,
+    pub visit_idx: VisitStepIndex,
+    pub layer: LayerIndex,
+    pub top8_ids: Vec<ExpertIndex>,
     pub top8_weights: Vec<f32>,
 }
 
 /// Single `(anchor_id, visit_idx, head_id, span_kind)` Global-hub row in `attn_spans.parquet`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct D1AttnSpanRecord {
-    pub anchor_id: usize,
-    pub visit_idx: u8,
+    pub anchor_id: AnchorId,
+    pub visit_idx: VisitStepIndex,
     pub head_id: u8,
     pub span_kind: String,
     pub attn_mass: f32,
@@ -549,32 +541,41 @@ pub struct D1IncomingAnchor {
 
 impl From<&D1AnchorRecord> for D1IncomingAnchor {
     fn from(rec: &D1AnchorRecord) -> Self {
+        let (exit_code, mutated) = match rec.exec_verdict {
+            AnchorExecVerdict::NotExecuted => (None, None),
+            AnchorExecVerdict::Executed {
+                exit_code, mutated, ..
+            } => (Some(exit_code), Some(mutated)),
+        };
         Self {
-            requested_anchor_id: i64::try_from(rec.anchor_id).ok(),
-            parent_anchor_id: rec.parent_anchor_id.and_then(|p| i64::try_from(p).ok()),
+            requested_anchor_id: Some(rec.anchor_id.as_i64()),
+            parent_anchor_id: rec.parent_anchor_id.to_optional_i64(),
             run_id: Some(rec.run_id.clone()),
             task_id: Some(rec.task_id.clone()),
-            arm: Some(rec.arm.clone()),
+            arm: Some(rec.arm.as_str().to_string()),
             habitat: Some(rec.habitat.clone()),
             actor_id: Some(rec.actor_id.clone()),
-            role_stance: Some(rec.role_stance.clone()),
-            turn_seq: Some(rec.turn_seq),
-            anchor_kind: Some(rec.anchor_kind.clone()),
-            tok_idx: Some(rec.tok_idx),
+            role_stance: Some(rec.role_stance.as_str().to_string()),
+            turn_seq: i32::try_from(rec.turn_seq).ok(),
+            anchor_kind: Some(rec.anchor_kind.as_str().to_string()),
+            tok_idx: i32::try_from(rec.tok_idx.get()).ok(),
             channel: Some(rec.channel.clone()),
-            exit_code: rec.exit_code,
-            mutated: rec.mutated,
+            exit_code,
+            mutated,
             bounced: Some(rec.bounced),
-            kv_tokens: Some(rec.kv_tokens),
+            kv_tokens: i32::try_from(rec.kv_tokens).ok(),
             orient_entropy_nats: rec.orient_entropy_nats,
             opcode_margin_logits: rec.opcode_margin_logits,
             v41_whitened_max_lag4_cos: rec.v41_whitened_max_lag4_cos,
-            h0_pass: rec.h0_pass,
+            h0_pass: rec.effective_h0_pass(),
             payload_preview: Some(rec.payload_preview.clone()),
             obs_preview: Some(rec.obs_preview.clone()),
             actor_path: rec.actor_path.clone(),
-            route_score_domain: rec.route_score_domain.clone(),
-            emitted_token_id: rec.emitted_token_id,
+            route_score_domain: rec
+                .route_score_domain
+                .as_ref()
+                .map(D1RouteScoreDomain::to_wire_string),
+            emitted_token_id: rec.emitted_token_id.and_then(|t| i32::try_from(t.get()).ok()),
             phenomenon_tag: rec.phenomenon_tag.clone(),
         }
     }
@@ -640,11 +641,11 @@ impl D1IncomingAnchor {
 
     fn apply_upsert_onto(&self, target: &mut D1AnchorRecord) -> Result<(), InklingCompilerError> {
         if let Some(pid) = self.parent_anchor_id {
-            let p_usize = usize::try_from(pid).map_err(|_| InklingCompilerError::InvalidSpec {
+            let p_aid = AnchorId::try_from(pid).map_err(|_| InklingCompilerError::InvalidSpec {
                 context: "D1IncomingAnchor::parent_anchor_id",
                 reason: format!("negative parent_anchor_id={pid} after remapping"),
             })?;
-            target.parent_anchor_id = Some(p_usize);
+            target.parent_anchor_id = AnchorParent::ChildOf(p_aid);
         }
         if let Some(ref v) = self.run_id {
             if !v.is_empty() {
@@ -658,7 +659,7 @@ impl D1IncomingAnchor {
         }
         if let Some(ref v) = self.arm {
             if !v.is_empty() {
-                target.arm = coerce_d1_arm_name(v)?.to_string();
+                target.arm = coerce_d1_arm_name(v)?;
             }
         }
         if let Some(ref v) = self.habitat {
@@ -673,36 +674,60 @@ impl D1IncomingAnchor {
         }
         if let Some(ref v) = self.role_stance {
             if !v.is_empty() {
-                target.role_stance.clone_from(v);
+                target.role_stance = ExoRoleStance::parse_flexible(v).ok_or_else(|| {
+                    InklingCompilerError::InvalidSpec {
+                        context: "D1IncomingAnchor::role_stance",
+                        reason: format!("invalid role_stance {v:?}"),
+                    }
+                })?;
             }
         }
         if let Some(v) = self.turn_seq {
-            target.turn_seq = v;
+            target.turn_seq = u32::try_from(v).map_err(|_| InklingCompilerError::InvalidSpec {
+                context: "D1IncomingAnchor::turn_seq",
+                reason: format!("negative turn_seq={v}"),
+            })?;
         }
         if let Some(ref v) = self.anchor_kind {
             if !v.is_empty() {
-                target.anchor_kind = normalize_d1_anchor_kind(v)?.to_string();
+                target.anchor_kind = normalize_d1_anchor_kind(v)?;
             }
         }
         if let Some(v) = self.tok_idx {
-            target.tok_idx = v;
+            target.tok_idx =
+                TokenOffset::try_from(i64::from(v)).map_err(|_| InklingCompilerError::InvalidSpec {
+                    context: "D1IncomingAnchor::tok_idx",
+                    reason: format!("negative tok_idx={v}"),
+                })?;
         }
         if let Some(ref v) = self.channel {
             if !v.is_empty() {
                 target.channel.clone_from(v);
             }
         }
-        if let Some(v) = self.exit_code {
-            target.exit_code = Some(v);
-        }
-        if let Some(v) = self.mutated {
-            target.mutated = Some(v);
+        if self.exit_code.is_some() || self.mutated.is_some() {
+            let (prev_ec, prev_mut, prev_h0) = match target.exec_verdict {
+                AnchorExecVerdict::NotExecuted => (0, false, target.h0_pass),
+                AnchorExecVerdict::Executed {
+                    exit_code,
+                    mutated,
+                    h0_pass,
+                } => (exit_code, mutated, h0_pass.or(target.h0_pass)),
+            };
+            target.exec_verdict = AnchorExecVerdict::Executed {
+                exit_code: self.exit_code.unwrap_or(prev_ec),
+                mutated: self.mutated.unwrap_or(prev_mut),
+                h0_pass: self.h0_pass.or(prev_h0),
+            };
         }
         if let Some(v) = self.bounced {
             target.bounced = v;
         }
         if let Some(v) = self.kv_tokens {
-            target.kv_tokens = v;
+            target.kv_tokens = u32::try_from(v).map_err(|_| InklingCompilerError::InvalidSpec {
+                context: "D1IncomingAnchor::kv_tokens",
+                reason: format!("negative kv_tokens={v}"),
+            })?;
         }
         if let Some(v) = self.orient_entropy_nats {
             target.orient_entropy_nats = Some(v);
@@ -714,7 +739,7 @@ impl D1IncomingAnchor {
             target.v41_whitened_max_lag4_cos = Some(v);
         }
         if let Some(v) = self.h0_pass {
-            target.h0_pass = Some(v);
+            target.set_h0_pass(Some(v));
         }
         if let Some(ref v) = self.payload_preview {
             if !v.is_empty() {
@@ -733,11 +758,21 @@ impl D1IncomingAnchor {
         }
         if let Some(ref v) = self.route_score_domain {
             if !v.is_empty() {
-                target.route_score_domain = Some(v.clone());
+                target.route_score_domain = Some(
+                    v.parse::<D1RouteScoreDomain>()
+                        .map_err(|e| InklingCompilerError::InvalidSpec {
+                            context: "D1IncomingAnchor::route_score_domain",
+                            reason: e.to_string(),
+                        })?,
+                );
             }
         }
         if let Some(v) = self.emitted_token_id {
-            target.emitted_token_id = Some(v);
+            let tid = u32::try_from(v).map_err(|_| InklingCompilerError::InvalidSpec {
+                context: "D1IncomingAnchor::emitted_token_id",
+                reason: format!("negative emitted_token_id={v}"),
+            })?;
+            target.emitted_token_id = Some(TokenId::new(tid));
         }
         if let Some(ref v) = self.phenomenon_tag {
             if !v.is_empty() {
@@ -753,7 +788,7 @@ impl D1IncomingAnchor {
         id_remap: &HashMap<i64, usize>,
     ) -> Result<D1AnchorRecord, InklingCompilerError> {
         let parent_anchor_id = match self.parent_anchor_id {
-            None => None,
+            None => AnchorParent::Root,
             Some(raw_pid) => {
                 let mapped = if let Some(&remapped) = id_remap.get(&raw_pid) {
                     remapped
@@ -773,7 +808,7 @@ impl D1IncomingAnchor {
                         ),
                     });
                 }
-                Some(mapped)
+                AnchorParent::ChildOf(AnchorId::new(mapped as u64))
             }
         };
         let run_id = self
@@ -784,28 +819,75 @@ impl D1IncomingAnchor {
             context: "D1IncomingAnchor::task_id",
             reason: "missing required `task_id` on anchor record".to_string(),
         })?;
-        let arm = coerce_d1_arm_name(self.arm.as_deref().unwrap_or("stock"))?.to_string();
+        let arm = coerce_d1_arm_name(self.arm.as_deref().unwrap_or("stock"))?;
         let habitat = self.habitat.unwrap_or_else(|| "swe".to_string());
         let actor_id = self
             .actor_id
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "root".to_string());
-        let role_stance = self
+        let role_raw = self
             .role_stance
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "implementer".to_string());
-        let turn_seq = self.turn_seq.unwrap_or(0);
+        let role_stance = ExoRoleStance::parse_flexible(&role_raw).ok_or_else(|| {
+            InklingCompilerError::InvalidSpec {
+                context: "D1IncomingAnchor::role_stance",
+                reason: format!("invalid role_stance {role_raw:?}"),
+            }
+        })?;
+        let raw_turn = self.turn_seq.unwrap_or(0);
+        let turn_seq = u32::try_from(raw_turn).map_err(|_| InklingCompilerError::InvalidSpec {
+            context: "D1IncomingAnchor::turn_seq",
+            reason: format!("negative turn_seq={raw_turn}"),
+        })?;
         let anchor_kind =
-            normalize_d1_anchor_kind(self.anchor_kind.as_deref().unwrap_or("cot_end_handoff"))?
-                .to_string();
-        let tok_idx = self.tok_idx.unwrap_or(0);
+            normalize_d1_anchor_kind(self.anchor_kind.as_deref().unwrap_or("cot_end_handoff"))?;
+        let raw_tok = self.tok_idx.unwrap_or(0);
+        let tok_idx = TokenOffset::try_from(i64::from(raw_tok)).map_err(|_| {
+            InklingCompilerError::InvalidSpec {
+                context: "D1IncomingAnchor::tok_idx",
+                reason: format!("negative tok_idx={raw_tok}"),
+            }
+        })?;
         let channel = self
             .channel
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "content_text".to_string());
+        let raw_kv = self.kv_tokens.unwrap_or(0);
+        let kv_tokens = u32::try_from(raw_kv).map_err(|_| InklingCompilerError::InvalidSpec {
+            context: "D1IncomingAnchor::kv_tokens",
+            reason: format!("negative kv_tokens={raw_kv}"),
+        })?;
+        let exec_verdict = match (self.exit_code, self.mutated) {
+            (None, None) => AnchorExecVerdict::NotExecuted,
+            (ec, mut_opt) => AnchorExecVerdict::Executed {
+                exit_code: ec.unwrap_or(0),
+                mutated: mut_opt.unwrap_or(false),
+                h0_pass: self.h0_pass,
+            },
+        };
+        let route_score_domain = match self.route_score_domain.filter(|s| !s.trim().is_empty()) {
+            Some(s) => Some(s.parse::<D1RouteScoreDomain>().map_err(|e| {
+                InklingCompilerError::InvalidSpec {
+                    context: "D1IncomingAnchor::route_score_domain",
+                    reason: e.to_string(),
+                }
+            })?),
+            None => None,
+        };
+        let emitted_token_id = match self.emitted_token_id {
+            Some(v) => {
+                let tid = u32::try_from(v).map_err(|_| InklingCompilerError::InvalidSpec {
+                    context: "D1IncomingAnchor::emitted_token_id",
+                    reason: format!("negative emitted_token_id={v}"),
+                })?;
+                Some(TokenId::new(tid))
+            }
+            None => None,
+        };
 
         Ok(D1AnchorRecord {
-            anchor_id: assigned_id,
+            anchor_id: AnchorId::new(assigned_id as u64),
             parent_anchor_id,
             run_id,
             task_id,
@@ -817,10 +899,9 @@ impl D1IncomingAnchor {
             anchor_kind,
             tok_idx,
             channel,
-            exit_code: self.exit_code,
-            mutated: self.mutated,
+            exec_verdict,
             bounced: self.bounced.unwrap_or(false),
-            kv_tokens: self.kv_tokens.unwrap_or(0),
+            kv_tokens,
             orient_entropy_nats: self.orient_entropy_nats,
             opcode_margin_logits: self.opcode_margin_logits,
             v41_whitened_max_lag4_cos: self.v41_whitened_max_lag4_cos,
@@ -828,8 +909,8 @@ impl D1IncomingAnchor {
             payload_preview: self.payload_preview.unwrap_or_default(),
             obs_preview: self.obs_preview.unwrap_or_default(),
             actor_path: self.actor_path.filter(|s| !s.is_empty()),
-            route_score_domain: self.route_score_domain.filter(|s| !s.is_empty()),
-            emitted_token_id: self.emitted_token_id,
+            route_score_domain,
+            emitted_token_id,
             phenomenon_tag: self.phenomenon_tag.filter(|s| !s.is_empty()),
         })
     }
@@ -839,9 +920,9 @@ impl D1IncomingAnchor {
 #[derive(Debug, Clone, PartialEq)]
 pub struct D1IncomingExpertFire {
     pub anchor_id: i64,
-    pub visit_idx: u8,
-    pub layer: u8,
-    pub top8_ids: Vec<u8>,
+    pub visit_idx: VisitStepIndex,
+    pub layer: LayerIndex,
+    pub top8_ids: Vec<ExpertIndex>,
     pub top8_weights: Vec<f32>,
 }
 
@@ -858,7 +939,7 @@ impl D1IncomingExpertFire {
                 context: "D1IncomingExpertFire::anchor_id",
                 reason: "missing `anchor_id`".to_string(),
             })?;
-        let visit_idx = obj
+        let visit_u8 = obj
             .get("visit_idx")
             .and_then(serde_json::Value::as_u64)
             .and_then(|v| u8::try_from(v).ok())
@@ -866,7 +947,7 @@ impl D1IncomingExpertFire {
                 context: "D1IncomingExpertFire::visit_idx",
                 reason: "invalid u8 `visit_idx`".to_string(),
             })?;
-        let layer = obj
+        let layer_u8 = obj
             .get("layer")
             .and_then(serde_json::Value::as_u64)
             .and_then(|v| u8::try_from(v).ok())
@@ -888,29 +969,38 @@ impl D1IncomingExpertFire {
                 context: "D1IncomingExpertFire::top8_weights",
                 reason: "missing `top8_weights` array".to_string(),
             })?;
+        if ids_arr.len() != weights_arr.len() {
+            return Err(InklingCompilerError::DimensionMismatch {
+                context: "D1IncomingExpertFire::top8",
+                expected: ids_arr.len(),
+                actual: weights_arr.len(),
+            });
+        }
         let mut top8_ids = Vec::with_capacity(ids_arr.len());
-        for item in ids_arr {
-            let v = item
+        let mut top8_weights = Vec::with_capacity(weights_arr.len());
+        for (id_item, w_item) in ids_arr.iter().zip(weights_arr.iter()) {
+            let v = id_item
                 .as_u64()
                 .and_then(|x| u8::try_from(x).ok())
                 .ok_or_else(|| InklingCompilerError::InvalidSpec {
                     context: "D1IncomingExpertFire::top8_ids",
-                    reason: format!("expert_id {item} out of uint8 range 0..=255"),
+                    reason: format!("expert_id {id_item} out of uint8 range 0..=255"),
                 })?;
-            top8_ids.push(v);
-        }
-        let mut top8_weights = Vec::with_capacity(weights_arr.len());
-        for item in weights_arr {
-            let w = item.as_f64().ok_or_else(|| InklingCompilerError::InvalidSpec {
-                context: "D1IncomingExpertFire::top8_weights",
-                reason: format!("invalid float weight {item}"),
-            })? as f32;
-            top8_weights.push(w);
+            let w = w_item
+                .as_f64()
+                .ok_or_else(|| InklingCompilerError::InvalidSpec {
+                    context: "D1IncomingExpertFire::top8_weights",
+                    reason: format!("invalid float weight {w_item}"),
+                })? as f32;
+            if let Some(eid) = ExpertIndex::from_parquet_u8(v) {
+                top8_ids.push(eid);
+                top8_weights.push(w);
+            }
         }
         Ok(Self {
             anchor_id,
-            visit_idx,
-            layer,
+            visit_idx: VisitStepIndex::new(usize::from(visit_u8)),
+            layer: LayerIndex::new(usize::from(layer_u8)),
             top8_ids,
             top8_weights,
         })
@@ -921,7 +1011,7 @@ impl D1IncomingExpertFire {
 #[derive(Debug, Clone, PartialEq)]
 pub struct D1IncomingAttnSpan {
     pub anchor_id: i64,
-    pub visit_idx: u8,
+    pub visit_idx: VisitStepIndex,
     pub head_id: u8,
     pub span_kind: String,
     pub attn_mass: f32,
@@ -940,7 +1030,7 @@ impl D1IncomingAttnSpan {
                 context: "D1IncomingAttnSpan::anchor_id",
                 reason: "missing `anchor_id`".to_string(),
             })?;
-        let visit_idx = obj
+        let visit_u8 = obj
             .get("visit_idx")
             .and_then(serde_json::Value::as_u64)
             .and_then(|v| u8::try_from(v).ok())
@@ -978,7 +1068,7 @@ impl D1IncomingAttnSpan {
         }
         Ok(Self {
             anchor_id,
-            visit_idx,
+            visit_idx: VisitStepIndex::new(usize::from(visit_u8)),
             head_id,
             span_kind,
             attn_mass,
@@ -1228,8 +1318,14 @@ fn write_states_safetensors_atomic(
 
 fn build_anchors_record_batch(anchors: &[D1AnchorRecord]) -> Result<RecordBatch, InklingCompilerError> {
     let n = anchors.len();
+    let mut turn_seqs_vec = Vec::with_capacity(n);
+    let mut tok_idxs_vec = Vec::with_capacity(n);
+    let mut kv_tokens_vec = Vec::with_capacity(n);
+    let mut emitted_tids_vec = Vec::with_capacity(n);
+    let mut route_domain_strs: Vec<Option<String>> = Vec::with_capacity(n);
+
     for (idx, row) in anchors.iter().enumerate() {
-        if row.anchor_id != idx {
+        if (row.anchor_id.get() as usize) != idx {
             return Err(InklingCompilerError::InvalidSpec {
                 context: "build_anchors_record_batch",
                 reason: format!(
@@ -1238,8 +1334,9 @@ fn build_anchors_record_batch(anchors: &[D1AnchorRecord]) -> Result<RecordBatch,
                 ),
             });
         }
-        if let Some(pid) = row.parent_anchor_id {
-            if pid >= n || pid == idx {
+        if let Some(pid) = row.parent_anchor_id.as_anchor_id() {
+            let pid_u = pid.get() as usize;
+            if pid_u >= n || pid_u == idx {
                 return Err(InklingCompilerError::InvalidSpec {
                     context: "build_anchors_record_batch::parent_anchor_id",
                     reason: format!(
@@ -1248,48 +1345,87 @@ fn build_anchors_record_batch(anchors: &[D1AnchorRecord]) -> Result<RecordBatch,
                 });
             }
         }
-        let _ = normalize_d1_arm_name(&row.arm)?;
-        let _ = normalize_d1_anchor_kind(&row.anchor_kind)?;
+        turn_seqs_vec.push(
+            i32::try_from(row.turn_seq).map_err(|_| InklingCompilerError::InvalidSpec {
+                context: "build_anchors_record_batch::turn_seq",
+                reason: format!("turn_seq {} overflows Int32", row.turn_seq),
+            })?,
+        );
+        tok_idxs_vec.push(i32::try_from(row.tok_idx.get()).map_err(|_| {
+            InklingCompilerError::InvalidSpec {
+                context: "build_anchors_record_batch::tok_idx",
+                reason: format!("tok_idx {} overflows Int32", row.tok_idx),
+            }
+        })?);
+        kv_tokens_vec.push(
+            i32::try_from(row.kv_tokens).map_err(|_| InklingCompilerError::InvalidSpec {
+                context: "build_anchors_record_batch::kv_tokens",
+                reason: format!("kv_tokens {} overflows Int32", row.kv_tokens),
+            })?,
+        );
+        emitted_tids_vec.push(match row.emitted_token_id {
+            Some(tid) => Some(i32::try_from(tid.get()).map_err(|_| {
+                InklingCompilerError::InvalidSpec {
+                    context: "build_anchors_record_batch::emitted_token_id",
+                    reason: format!("emitted_token_id {} overflows Int32", tid),
+                }
+            })?),
+            None => None,
+        });
+        route_domain_strs.push(
+            row.route_score_domain
+                .as_ref()
+                .map(D1RouteScoreDomain::to_wire_string),
+        );
     }
 
     let schema = d1_anchors_arrow_schema();
     validate_zero_float_vector_columns(&schema, ParquetSafetensorsBundlePaths::ANCHORS_FILENAME, false)?;
 
-    let anchor_ids: Int64Array = anchors.iter().map(|r| r.anchor_id as i64).collect();
+    let anchor_ids: Int64Array = anchors.iter().map(|r| r.anchor_id.as_i64()).collect();
     let parent_ids: Int64Array = anchors
         .iter()
-        .map(|r| r.parent_anchor_id.map(|p| p as i64))
+        .map(|r| r.parent_anchor_id.to_optional_i64())
         .collect();
     let run_ids: StringArray = anchors.iter().map(|r| Some(r.run_id.as_str())).collect();
     let task_ids: StringArray = anchors.iter().map(|r| Some(r.task_id.as_str())).collect();
-    let arms: StringArray = anchors
-        .iter()
-        .map(|r| Some(normalize_d1_arm_name(&r.arm).expect("validated")))
-        .collect();
+    let arms: StringArray = anchors.iter().map(|r| Some(r.arm.as_str())).collect();
     let habitats: StringArray = anchors.iter().map(|r| Some(r.habitat.as_str())).collect();
     let actor_ids: StringArray = anchors.iter().map(|r| Some(r.actor_id.as_str())).collect();
     let role_stances: StringArray = anchors
         .iter()
         .map(|r| Some(r.role_stance.as_str()))
         .collect();
-    let turn_seqs: Int32Array = anchors.iter().map(|r| r.turn_seq).collect();
+    let turn_seqs: Int32Array = Int32Array::from(turn_seqs_vec);
     let anchor_kinds: StringArray = anchors
         .iter()
-        .map(|r| Some(normalize_d1_anchor_kind(&r.anchor_kind).expect("validated")))
+        .map(|r| Some(r.anchor_kind.as_str()))
         .collect();
-    let tok_idxs: Int32Array = anchors.iter().map(|r| r.tok_idx).collect();
+    let tok_idxs: Int32Array = Int32Array::from(tok_idxs_vec);
     let channels: StringArray = anchors.iter().map(|r| Some(r.channel.as_str())).collect();
-    let exit_codes: Int32Array = anchors.iter().map(|r| r.exit_code).collect();
-    let mutated: BooleanArray = anchors.iter().map(|r| r.mutated).collect();
+    let exit_codes: Int32Array = anchors
+        .iter()
+        .map(|r| match r.exec_verdict {
+            AnchorExecVerdict::NotExecuted => None,
+            AnchorExecVerdict::Executed { exit_code, .. } => Some(exit_code),
+        })
+        .collect();
+    let mutated: BooleanArray = anchors
+        .iter()
+        .map(|r| match r.exec_verdict {
+            AnchorExecVerdict::NotExecuted => None,
+            AnchorExecVerdict::Executed { mutated, .. } => Some(mutated),
+        })
+        .collect();
     let bounced: BooleanArray = anchors.iter().map(|r| Some(r.bounced)).collect();
-    let kv_tokens: Int32Array = anchors.iter().map(|r| r.kv_tokens).collect();
+    let kv_tokens: Int32Array = Int32Array::from(kv_tokens_vec);
     let orient_ent: Float32Array = anchors.iter().map(|r| r.orient_entropy_nats).collect();
     let opcode_margin: Float32Array = anchors.iter().map(|r| r.opcode_margin_logits).collect();
     let v41_cos: Float32Array = anchors
         .iter()
         .map(|r| r.v41_whitened_max_lag4_cos)
         .collect();
-    let h0_pass: BooleanArray = anchors.iter().map(|r| r.h0_pass).collect();
+    let h0_pass: BooleanArray = anchors.iter().map(D1AnchorRecord::effective_h0_pass).collect();
     let payload_prev: StringArray = anchors
         .iter()
         .map(|r| Some(r.payload_preview.as_str()))
@@ -1299,11 +1435,8 @@ fn build_anchors_record_batch(anchors: &[D1AnchorRecord]) -> Result<RecordBatch,
         .map(|r| Some(r.obs_preview.as_str()))
         .collect();
     let actor_paths: StringArray = anchors.iter().map(|r| r.actor_path.as_deref()).collect();
-    let route_domains: StringArray = anchors
-        .iter()
-        .map(|r| r.route_score_domain.as_deref())
-        .collect();
-    let emitted_tids: Int32Array = anchors.iter().map(|r| r.emitted_token_id).collect();
+    let route_domains: StringArray = route_domain_strs.iter().map(|s| s.as_deref()).collect();
+    let emitted_tids: Int32Array = emitted_tids_vec.into_iter().collect();
     let phenom_tags: StringArray = anchors
         .iter()
         .map(|r| r.phenomenon_tag.as_deref())
@@ -1362,7 +1495,7 @@ fn build_expert_fires_record_batch(
     let mut flat_weights = Vec::with_capacity(fires.len() * D1_TOP_K_EXPERTS_FIXED_WIDTH);
 
     for ef in fires {
-        if ef.anchor_id >= n_anchors {
+        if (ef.anchor_id.get() as usize) >= n_anchors {
             return Err(InklingCompilerError::InvalidSpec {
                 context: "build_expert_fires_record_batch",
                 reason: format!(
@@ -1371,10 +1504,18 @@ fn build_expert_fires_record_batch(
                 ),
             });
         }
+        let v_u8 = u8::try_from(ef.visit_idx.get()).map_err(|_| InklingCompilerError::InvalidSpec {
+            context: "build_expert_fires_record_batch::visit_idx",
+            reason: format!("visit_idx={} exceeds u8", ef.visit_idx),
+        })?;
+        let l_u8 = u8::try_from(ef.layer.get()).map_err(|_| InklingCompilerError::InvalidSpec {
+            context: "build_expert_fires_record_batch::layer",
+            reason: format!("layer={} exceeds u8", ef.layer),
+        })?;
         let (ids8, w8) = pad_or_trim_top8(&ef.top8_ids, &ef.top8_weights)?;
-        aids.push(ef.anchor_id as i64);
-        visits.push(ef.visit_idx);
-        layers.push(ef.layer);
+        aids.push(ef.anchor_id.as_i64());
+        visits.push(v_u8);
+        layers.push(l_u8);
         flat_ids.extend_from_slice(&ids8);
         flat_weights.extend_from_slice(&w8);
     }
@@ -1428,8 +1569,9 @@ fn build_attn_spans_record_batch(
         false,
     )?;
 
+    let mut visits_vec = Vec::with_capacity(spans.len());
     for sp in spans {
-        if sp.anchor_id >= n_anchors {
+        if (sp.anchor_id.get() as usize) >= n_anchors {
             return Err(InklingCompilerError::InvalidSpec {
                 context: "build_attn_spans_record_batch",
                 reason: format!(
@@ -1438,15 +1580,20 @@ fn build_attn_spans_record_batch(
                 ),
             });
         }
+        let v_u8 = u8::try_from(sp.visit_idx.get()).map_err(|_| InklingCompilerError::InvalidSpec {
+            context: "build_attn_spans_record_batch::visit_idx",
+            reason: format!("visit_idx={} exceeds u8", sp.visit_idx),
+        })?;
         if !sp.attn_mass.is_finite() {
             return Err(InklingCompilerError::NonFinite {
                 context: "build_attn_spans_record_batch::attn_mass",
             });
         }
+        visits_vec.push(v_u8);
     }
 
-    let aids: Int64Array = spans.iter().map(|s| s.anchor_id as i64).collect();
-    let visits: UInt8Array = spans.iter().map(|s| s.visit_idx).collect();
+    let aids: Int64Array = spans.iter().map(|s| s.anchor_id.as_i64()).collect();
+    let visits: UInt8Array = UInt8Array::from(visits_vec);
     let heads: UInt8Array = spans.iter().map(|s| s.head_id).collect();
     let kinds: StringArray = spans.iter().map(|s| Some(s.span_kind.as_str())).collect();
     let masses: Float32Array = spans.iter().map(|s| s.attn_mass).collect();
@@ -1648,7 +1795,7 @@ pub fn read_d1_anchors_parquet(path: &Path) -> Result<Vec<D1AnchorRecord>, Inkli
                 ));
             }
             let parent_anchor_id = match read_i64_at(c_pid.as_ref(), r, "parent_anchor_id", path)? {
-                None => None,
+                None => AnchorParent::Root,
                 Some(p) => {
                     let pu = usize::try_from(p).map_err(|_| {
                         bundle_io_err(path, format!("negative parent_anchor_id={p}"))
@@ -1659,18 +1806,76 @@ pub fn read_d1_anchors_parquet(path: &Path) -> Result<Vec<D1AnchorRecord>, Inkli
                             format!("self-referential parent_anchor_id={pu}"),
                         ));
                     }
-                    Some(pu)
+                    AnchorParent::ChildOf(AnchorId::new(pu as u64))
                 }
             };
             let raw_arm = read_str_at(c_arm.as_ref(), r, "arm", path)?
                 .ok_or_else(|| bundle_io_err(path, "null arm"))?;
-            let arm = normalize_d1_arm_name(&raw_arm)?.to_string();
+            let arm = normalize_d1_arm_name(&raw_arm)?;
             let raw_kind = read_str_at(c_kind.as_ref(), r, "anchor_kind", path)?
                 .ok_or_else(|| bundle_io_err(path, "null anchor_kind"))?;
-            let anchor_kind = normalize_d1_anchor_kind(&raw_kind)?.to_string();
+            let anchor_kind = normalize_d1_anchor_kind(&raw_kind)?;
+            let raw_role = read_str_at(c_role.as_ref(), r, "role_stance", path)?
+                .ok_or_else(|| bundle_io_err(path, "null role_stance"))?;
+            let role_stance = if raw_role.trim().is_empty() {
+                ExoRoleStance::Implementer
+            } else {
+                ExoRoleStance::parse_flexible(&raw_role).ok_or_else(|| {
+                    bundle_io_err(path, format!("invalid role_stance {raw_role:?}"))
+                })?
+            };
+            let raw_turn = read_i32_at(c_turn.as_ref(), r, "turn_seq", path)?
+                .ok_or_else(|| bundle_io_err(path, "null turn_seq"))?;
+            let turn_seq = u32::try_from(raw_turn)
+                .map_err(|_| bundle_io_err(path, format!("negative turn_seq={raw_turn}")))?;
+            let raw_tok = read_i32_at(c_tok.as_ref(), r, "tok_idx", path)?
+                .ok_or_else(|| bundle_io_err(path, "null tok_idx"))?;
+            let tok_idx = TokenOffset::try_from(i64::from(raw_tok))
+                .map_err(|_| bundle_io_err(path, format!("negative tok_idx={raw_tok}")))?;
+            let raw_kv = read_i32_at(c_kv.as_ref(), r, "kv_tokens", path)?
+                .ok_or_else(|| bundle_io_err(path, "null kv_tokens"))?;
+            let kv_tokens = u32::try_from(raw_kv)
+                .map_err(|_| bundle_io_err(path, format!("negative kv_tokens={raw_kv}")))?;
+            let exit_code = read_i32_at(c_exit.as_ref(), r, "exit_code", path)?;
+            let mutated = read_bool_at(c_mut.as_ref(), r, "mutated", path)?;
+            let h0_pass = read_bool_at(c_h0.as_ref(), r, "h0_pass", path)?;
+            let exec_verdict = match (exit_code, mutated) {
+                (None, None) => AnchorExecVerdict::NotExecuted,
+                (ec, mut_opt) => AnchorExecVerdict::Executed {
+                    exit_code: ec.unwrap_or(0),
+                    mutated: mut_opt.unwrap_or(false),
+                    h0_pass,
+                },
+            };
+            let route_score_domain = match c_rdom {
+                Some(c) => match read_str_at(c.as_ref(), r, "route_score_domain", path)?
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    Some(raw_dom) => Some(raw_dom.parse::<D1RouteScoreDomain>().map_err(|e| {
+                        bundle_io_err(
+                            path,
+                            format!("invalid route_score_domain {raw_dom:?}: {e}"),
+                        )
+                    })?),
+                    None => None,
+                },
+                None => None,
+            };
+            let emitted_token_id = match c_etok {
+                Some(c) => match read_i32_at(c.as_ref(), r, "emitted_token_id", path)? {
+                    Some(v) => {
+                        let u = u32::try_from(v).map_err(|_| {
+                            bundle_io_err(path, format!("negative emitted_token_id={v}"))
+                        })?;
+                        Some(TokenId::new(u))
+                    }
+                    None => None,
+                },
+                None => None,
+            };
 
             out.push(D1AnchorRecord {
-                anchor_id: expected_aid,
+                anchor_id: AnchorId::new(expected_aid as u64),
                 parent_anchor_id,
                 run_id: read_str_at(c_run.as_ref(), r, "run_id", path)?
                     .ok_or_else(|| bundle_io_err(path, "null run_id"))?,
@@ -1681,21 +1886,16 @@ pub fn read_d1_anchors_parquet(path: &Path) -> Result<Vec<D1AnchorRecord>, Inkli
                     .ok_or_else(|| bundle_io_err(path, "null habitat"))?,
                 actor_id: read_str_at(c_actor.as_ref(), r, "actor_id", path)?
                     .ok_or_else(|| bundle_io_err(path, "null actor_id"))?,
-                role_stance: read_str_at(c_role.as_ref(), r, "role_stance", path)?
-                    .ok_or_else(|| bundle_io_err(path, "null role_stance"))?,
-                turn_seq: read_i32_at(c_turn.as_ref(), r, "turn_seq", path)?
-                    .ok_or_else(|| bundle_io_err(path, "null turn_seq"))?,
+                role_stance,
+                turn_seq,
                 anchor_kind,
-                tok_idx: read_i32_at(c_tok.as_ref(), r, "tok_idx", path)?
-                    .ok_or_else(|| bundle_io_err(path, "null tok_idx"))?,
+                tok_idx,
                 channel: read_str_at(c_chan.as_ref(), r, "channel", path)?
                     .ok_or_else(|| bundle_io_err(path, "null channel"))?,
-                exit_code: read_i32_at(c_exit.as_ref(), r, "exit_code", path)?,
-                mutated: read_bool_at(c_mut.as_ref(), r, "mutated", path)?,
+                exec_verdict,
                 bounced: read_bool_at(c_bounced.as_ref(), r, "bounced", path)?
                     .ok_or_else(|| bundle_io_err(path, "null bounced"))?,
-                kv_tokens: read_i32_at(c_kv.as_ref(), r, "kv_tokens", path)?
-                    .ok_or_else(|| bundle_io_err(path, "null kv_tokens"))?,
+                kv_tokens,
                 orient_entropy_nats: read_f32_at(c_ent.as_ref(), r, "orient_entropy_nats", path)?,
                 opcode_margin_logits: read_f32_at(c_mar.as_ref(), r, "opcode_margin_logits", path)?,
                 v41_whitened_max_lag4_cos: read_f32_at(
@@ -1704,7 +1904,7 @@ pub fn read_d1_anchors_parquet(path: &Path) -> Result<Vec<D1AnchorRecord>, Inkli
                     "v41_whitened_max_lag4_cos",
                     path,
                 )?,
-                h0_pass: read_bool_at(c_h0.as_ref(), r, "h0_pass", path)?,
+                h0_pass,
                 payload_preview: read_str_at(c_pay.as_ref(), r, "payload_preview", path)?
                     .ok_or_else(|| bundle_io_err(path, "null payload_preview"))?,
                 obs_preview: read_str_at(c_obs.as_ref(), r, "obs_preview", path)?
@@ -1714,15 +1914,8 @@ pub fn read_d1_anchors_parquet(path: &Path) -> Result<Vec<D1AnchorRecord>, Inkli
                         .filter(|s| !s.is_empty()),
                     None => None,
                 },
-                route_score_domain: match c_rdom {
-                    Some(c) => read_str_at(c.as_ref(), r, "route_score_domain", path)?
-                        .filter(|s| !s.is_empty()),
-                    None => None,
-                },
-                emitted_token_id: match c_etok {
-                    Some(c) => read_i32_at(c.as_ref(), r, "emitted_token_id", path)?,
-                    None => None,
-                },
+                route_score_domain,
+                emitted_token_id,
                 phenomenon_tag: match c_ptag {
                     Some(c) => read_str_at(c.as_ref(), r, "phenomenon_tag", path)?
                         .filter(|s| !s.is_empty()),
@@ -1734,8 +1927,8 @@ pub fn read_d1_anchors_parquet(path: &Path) -> Result<Vec<D1AnchorRecord>, Inkli
 
     let n_total = out.len();
     for rec in &out {
-        if let Some(pid) = rec.parent_anchor_id {
-            if pid >= n_total {
+        if let Some(pid) = rec.parent_anchor_id.as_anchor_id() {
+            if (pid.get() as usize) >= n_total {
                 return Err(bundle_io_err(
                     path,
                     format!(
@@ -1792,7 +1985,7 @@ pub fn read_d1_expert_fires_parquet(
         for r in 0..batch.num_rows() {
             let aid_i64 = read_i64_at(c_aid.as_ref(), r, "anchor_id", path)?
                 .ok_or_else(|| bundle_io_err(path, "null anchor_id"))?;
-            let anchor_id = usize::try_from(aid_i64)
+            let anchor_id = AnchorId::try_from(aid_i64)
                 .map_err(|_| bundle_io_err(path, format!("negative anchor_id={aid_i64}")))?;
             let id_slice = c_ids.value(r);
             let id_u8 = id_slice
@@ -1805,12 +1998,21 @@ pub fn read_d1_expert_fires_parquet(
                 .downcast_ref::<Float32Array>()
                 .ok_or_else(|| bundle_io_err(path, "top8_weights element must be Float32"))?;
 
+            let mut top8_ids = Vec::with_capacity(id_u8.len());
+            let mut top8_weights = Vec::with_capacity(w_f32.len());
+            for k in 0..id_u8.len().min(w_f32.len()) {
+                if let Some(eid) = ExpertIndex::from_parquet_u8(id_u8.value(k)) {
+                    top8_ids.push(eid);
+                    top8_weights.push(w_f32.value(k));
+                }
+            }
+
             out.push(D1ExpertFireRecord {
                 anchor_id,
-                visit_idx: c_vis.value(r),
-                layer: c_lyr.value(r),
-                top8_ids: id_u8.values().to_vec(),
-                top8_weights: w_f32.values().to_vec(),
+                visit_idx: VisitStepIndex::new(usize::from(c_vis.value(r))),
+                layer: LayerIndex::new(usize::from(c_lyr.value(r))),
+                top8_ids,
+                top8_weights,
             });
         }
     }
@@ -1858,7 +2060,7 @@ pub fn read_d1_attn_spans_parquet(
         for r in 0..batch.num_rows() {
             let aid_i64 = read_i64_at(c_aid.as_ref(), r, "anchor_id", path)?
                 .ok_or_else(|| bundle_io_err(path, "null anchor_id"))?;
-            let anchor_id = usize::try_from(aid_i64)
+            let anchor_id = AnchorId::try_from(aid_i64)
                 .map_err(|_| bundle_io_err(path, format!("negative anchor_id={aid_i64}")))?;
             let span_kind = read_str_at(c_kind.as_ref(), r, "span_kind", path)?
                 .ok_or_else(|| bundle_io_err(path, "null span_kind"))?;
@@ -1866,7 +2068,7 @@ pub fn read_d1_attn_spans_parquet(
                 .ok_or_else(|| bundle_io_err(path, "null attn_mass"))?;
             out.push(D1AttnSpanRecord {
                 anchor_id,
-                visit_idx: c_vis.value(r),
+                visit_idx: VisitStepIndex::new(usize::from(c_vis.value(r))),
                 head_id: c_head.value(r),
                 span_kind,
                 attn_mass,
@@ -1903,7 +2105,7 @@ pub fn load_hydrated_d1_bundle(
 
     let n_anchors = anchors.len();
     for ef in &fires {
-        if ef.anchor_id >= n_anchors {
+        if (ef.anchor_id.get() as usize) >= n_anchors {
             return Err(bundle_io_err(
                 &paths.expert_fires_parquet,
                 format!(
@@ -1914,7 +2116,7 @@ pub fn load_hydrated_d1_bundle(
         }
     }
     for sp in &spans {
-        if sp.anchor_id >= n_anchors {
+        if (sp.anchor_id.get() as usize) >= n_anchors {
             return Err(bundle_io_err(
                 &paths.attn_spans_parquet,
                 format!(
@@ -2056,7 +2258,7 @@ pub fn append_or_upsert_d1_bundle(
 
     let n_sites = site_visits.len();
     let mut merged_rows = existing_anchors;
-    let mut natural_keys: HashMap<(String, String, i32, String), usize> = merged_rows
+    let mut natural_keys: HashMap<(String, String, u32, D1AnchorKind), usize> = merged_rows
         .iter()
         .enumerate()
         .map(|(idx, r)| {
@@ -2065,7 +2267,7 @@ pub fn append_or_upsert_d1_bundle(
                     r.run_id.clone(),
                     r.actor_id.clone(),
                     r.turn_seq,
-                    r.anchor_kind.clone(),
+                    r.anchor_kind,
                 ),
                 idx,
             )
@@ -2086,18 +2288,23 @@ pub fn append_or_upsert_d1_bundle(
             .as_deref()
             .filter(|s| !s.is_empty())
             .unwrap_or("root");
-        let in_turn = item.turn_seq.unwrap_or(0);
+        let raw_in_turn = item.turn_seq.unwrap_or(0);
+        let in_turn =
+            u32::try_from(raw_in_turn).map_err(|_| InklingCompilerError::InvalidSpec {
+                context: "append_or_upsert_d1_bundle::turn_seq",
+                reason: format!("negative turn_seq={raw_in_turn}"),
+            })?;
         let in_kind =
             normalize_d1_anchor_kind(item.anchor_kind.as_deref().unwrap_or("cot_end_handoff"))?;
         let nat_key = (
             in_run_id.to_owned(),
             in_actor.to_owned(),
             in_turn,
-            in_kind.to_owned(),
+            in_kind,
         );
 
         let mut upsert_target_idx: Option<usize> = None;
-        if req.upsert_existing_ids && req.states.is_none() && in_kind != "k_div" {
+        if req.upsert_existing_ids && req.states.is_none() && in_kind != D1AnchorKind::KDiv {
             if let Some(req_aid) = item.requested_anchor_id {
                 if let Ok(req_u) = usize::try_from(req_aid) {
                     if req_u < n_existing && merged_rows[req_u].run_id == in_run_id {
@@ -2119,11 +2326,11 @@ pub fn append_or_upsert_d1_bundle(
             }
             if target_idx < merged_rows.len() {
                 remapped_item.apply_upsert_onto(&mut merged_rows[target_idx])?;
-                merged_rows[target_idx].anchor_id = target_idx;
+                merged_rows[target_idx].anchor_id = AnchorId::new(target_idx as u64);
             } else {
                 let app_idx = target_idx - merged_rows.len();
                 remapped_item.apply_upsert_onto(&mut appended_rows[app_idx])?;
-                appended_rows[app_idx].anchor_id = target_idx;
+                appended_rows[app_idx].anchor_id = AnchorId::new(target_idx as u64);
             }
             if let Some(req_aid) = item.requested_anchor_id {
                 id_remap.insert(req_aid, target_idx);
@@ -2134,7 +2341,7 @@ pub fn append_or_upsert_d1_bundle(
                 id_remap.insert(req_aid, assigned_id);
             }
             let built = item.clone().into_record_with_id(assigned_id, &id_remap)?;
-            if built.anchor_kind != "k_div" {
+            if built.anchor_kind != D1AnchorKind::KDiv {
                 natural_keys.insert(nat_key, assigned_id);
             }
             appended_rows.push(built);
@@ -2195,9 +2402,9 @@ pub fn append_or_upsert_d1_bundle(
     let mut total_ef = existing_ef;
     for ef in &req.expert_fires {
         let mapped_aid = if let Some(&m) = id_remap.get(&ef.anchor_id) {
-            m
+            AnchorId::new(m as u64)
         } else {
-            usize::try_from(ef.anchor_id).map_err(|_| InklingCompilerError::InvalidSpec {
+            AnchorId::try_from(ef.anchor_id).map_err(|_| InklingCompilerError::InvalidSpec {
                 context: "append_or_upsert_d1_bundle::expert_fires",
                 reason: format!("negative unmapped expert_fires anchor_id={}", ef.anchor_id),
             })?
@@ -2221,9 +2428,9 @@ pub fn append_or_upsert_d1_bundle(
     let mut total_as = existing_as;
     for sp in &req.attn_spans {
         let mapped_aid = if let Some(&m) = id_remap.get(&sp.anchor_id) {
-            m
+            AnchorId::new(m as u64)
         } else {
-            usize::try_from(sp.anchor_id).map_err(|_| InklingCompilerError::InvalidSpec {
+            AnchorId::try_from(sp.anchor_id).map_err(|_| InklingCompilerError::InvalidSpec {
                 context: "append_or_upsert_d1_bundle::attn_spans",
                 reason: format!("negative unmapped attn_spans anchor_id={}", sp.anchor_id),
             })?
@@ -2285,7 +2492,7 @@ pub fn backfill_d1_h0_pass_parquet(
         let match_task = eff_task.is_none_or(|t| row.task_id == t);
         let match_run = eff_run.is_none_or(|r| row.run_id == r);
         if match_task && match_run {
-            row.h0_pass = Some(h0_pass);
+            row.set_h0_pass(Some(h0_pass));
             updated += 1;
         }
     }
@@ -2299,6 +2506,7 @@ pub fn backfill_d1_h0_pass_parquet(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use portia_core::exo::{ExoAnchorKind, RouteScoreDomain};
 
     #[test]
     fn d1_bundle_write_upsert_k_div_remap_backfill_and_zero_float_vec_guard() {
@@ -2321,7 +2529,8 @@ mod tests {
                     "tok_idx": 4,
                     "channel": "rg",
                     "bounced": false,
-                    "kv_tokens": 64
+                    "kv_tokens": 64,
+                    "route_score_domain": "post_sigmoid_128"
                 },
                 {
                     "anchor_id": 1,
@@ -2338,7 +2547,8 @@ mod tests {
                     "mutated": true,
                     "bounced": false,
                     "kv_tokens": 128,
-                    "v41_whitened_max_lag4_cos": 0.42
+                    "v41_whitened_max_lag4_cos": 0.42,
+                    "route_score_domain": "exo_isa_13"
                 }
             ],
             "expert_fires": [
@@ -2418,25 +2628,70 @@ mod tests {
         assert_eq!(states.n_anchors, 4);
         assert_eq!(states.site_visits, vec![41, 47]);
         assert_eq!(states.hidden_size, 16);
-        assert_eq!(loaded[0].arm, "stock");
-        assert_eq!(loaded[1].anchor_kind, "post_probe_digest");
+        assert_eq!(loaded[0].arm, D1ExperimentArm::Stock);
+        assert_eq!(
+            loaded[0].route_score_domain,
+            Some(D1RouteScoreDomain::PostSigmoid128)
+        );
+        assert_eq!(
+            loaded[1].anchor_kind,
+            D1AnchorKind::Hinge(ExoAnchorKind::PostProbeDigest)
+        );
+        assert_eq!(
+            loaded[1].route_score_domain,
+            Some(D1RouteScoreDomain::Core(RouteScoreDomain::Exo13))
+        );
         assert_eq!(loaded[1].phenomenon_tag.as_deref(), Some("mech:copy_head"));
-        assert_eq!(loaded[2].anchor_kind, "k_div");
-        assert_eq!(loaded[2].parent_anchor_id, Some(1));
-        assert_eq!(loaded[3].anchor_kind, "k_div");
-        assert_eq!(loaded[3].parent_anchor_id, Some(1));
+        assert_eq!(loaded[2].anchor_kind, D1AnchorKind::KDiv);
+        assert_eq!(
+            loaded[2].parent_anchor_id,
+            AnchorParent::ChildOf(AnchorId::new(1))
+        );
+        assert_eq!(loaded[3].anchor_kind, D1AnchorKind::KDiv);
+        assert_eq!(
+            loaded[3].parent_anchor_id,
+            AnchorParent::ChildOf(AnchorId::new(1))
+        );
 
         let ef = read_d1_expert_fires_parquet(&paths.expert_fires_parquet).expect("read ef");
         assert_eq!(ef.len(), 1);
-        assert_eq!(ef[0].top8_ids, vec![4, 39, 255, 255, 255, 255, 255, 255]);
-        assert_eq!(ef[0].top8_weights, vec![5.0, 3.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(
+            ef[0].top8_ids,
+            vec![
+                ExpertIndex::try_from(4).expect("e4"),
+                ExpertIndex::try_from(39).expect("e39")
+            ]
+        );
+        assert_eq!(ef[0].top8_weights, vec![5.0, 3.0]);
+
+        // Verify raw Parquet FixedSizeList(8) right-padding with 255 on disk:
+        let raw_ef_file = File::open(&paths.expert_fires_parquet).expect("open raw ef");
+        let mut raw_ef_reader = ParquetRecordBatchReaderBuilder::try_new(raw_ef_file)
+            .expect("reader builder")
+            .build()
+            .expect("reader");
+        let raw_ef_batch = raw_ef_reader.next().expect("batch").expect("ok");
+        let raw_ids_col = raw_ef_batch
+            .column_by_name("top8_ids")
+            .expect("col")
+            .as_any()
+            .downcast_ref::<FixedSizeListArray>()
+            .expect("list");
+        let raw_ids_u8 = raw_ids_col
+            .value(0)
+            .as_any()
+            .downcast_ref::<UInt8Array>()
+            .expect("u8")
+            .values()
+            .to_vec();
+        assert_eq!(raw_ids_u8, vec![4, 39, 255, 255, 255, 255, 255, 255]);
 
         // 3. Backfill `h0_pass`:
         let updated = backfill_d1_h0_pass_parquet(&bdir, Some("repo__task-1"), Some("ep-1"), true)
             .expect("backfill");
         assert_eq!(updated, 4);
         let after_bf = read_d1_anchors_parquet(&paths.anchors_parquet).expect("re-read");
-        assert!(after_bf.iter().all(|a| a.h0_pass == Some(true)));
+        assert!(after_bf.iter().all(|a| a.effective_h0_pass() == Some(true)));
 
         // 4. Forbidden float-vector column must fail closed:
         let bad_schema = Schema::new(vec![

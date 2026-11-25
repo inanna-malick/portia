@@ -2,6 +2,7 @@
 //! `InklingAlcovePatchPlan`) and exact Modula hypersphere ($S^{d-1}(1.0) \times S^{d-1}(\sqrt{d})$)
 //! vocabulary row projection for `Inkling-2-Mini` (`Inkling2Loop`).
 
+use crate::inkling::coords::{ExoPatchableTokenId, ExpertIndex, LayerIndex};
 use crate::inkling::mxfp8::{quantize_mxfp8_1x32_into, MXFP8_BLOCK_SIZE, MXFP8_NEUTRAL_SCALE_E8M0};
 use crate::inkling::plan::{
     check_finite_slice, detect_inkling_key_layout, encode_dense_row_into, lower_vocab_patches,
@@ -16,8 +17,50 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
 use std::path::Path;
 
-/// Project an `f32` vector onto the sphere of radius `target_radius` in `fp64` with a 1-step
+/// Project an `f64` vector onto the sphere of radius `target_radius` in `fp64` with a 1-step
 /// `f32` norm polish so the resulting `Vec<f32>` satisfies `||v||_2 == target_radius` to `< 1e-6`.
+pub fn project_sphere_f64_to_f32(
+    row: &[f64],
+    target_radius: f64,
+    tensor_name: &str,
+    row_idx: usize,
+) -> Result<Vec<f32>, SurgeonError> {
+    if row.is_empty() {
+        return Err(SurgeonError::BufferLengthMismatch {
+            name: tensor_name.to_owned(),
+            expected: 1,
+            actual: 0,
+        });
+    }
+    if row.iter().any(|v| !v.is_finite()) {
+        return Err(SurgeonError::NonFiniteResult {
+            name: tensor_name.to_owned(),
+            row: row_idx,
+            col: row.iter().position(|v| !v.is_finite()).unwrap_or(0),
+        });
+    }
+    let norm_sq: f64 = row.iter().map(|&v| v * v).sum();
+    let norm = norm_sq.sqrt();
+    if !norm.is_finite() || norm <= 1e-12 {
+        return Err(SurgeonError::ConfigMismatch(format!(
+            "cannot project near-zero vector onto S^{}({target_radius:.4}) for {tensor_name:?} row {row_idx}",
+            row.len().saturating_sub(1)
+        )));
+    }
+    let scale = target_radius / norm;
+    let mut out: Vec<f32> = row.iter().map(|&v| (v * scale) as f32).collect();
+    let norm2_sq: f64 = out.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+    let norm2 = norm2_sq.sqrt();
+    if norm2 > 1e-12 {
+        let polish = target_radius / norm2;
+        for v in &mut out {
+            *v = (f64::from(*v) * polish) as f32;
+        }
+    }
+    check_finite_slice(tensor_name, &out, out.len(), row_idx)?;
+    Ok(out)
+}
+
 fn project_sphere_f32(
     row: &[f32],
     target_radius: f64,
@@ -32,26 +75,8 @@ fn project_sphere_f32(
         });
     }
     check_finite_slice(tensor_name, row, row.len(), row_idx)?;
-    let norm_sq: f64 = row.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
-    let norm = norm_sq.sqrt();
-    if !norm.is_finite() || norm <= 1e-12 {
-        return Err(SurgeonError::ConfigMismatch(format!(
-            "cannot project near-zero vector onto S^{}({target_radius:.4}) for {tensor_name:?} row {row_idx}",
-            row.len().saturating_sub(1)
-        )));
-    }
-    let scale = target_radius / norm;
-    let mut out: Vec<f32> = row.iter().map(|&v| (f64::from(v) * scale) as f32).collect();
-    let norm2_sq: f64 = out.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
-    let norm2 = norm2_sq.sqrt();
-    if norm2 > 1e-12 {
-        let polish = target_radius / norm2;
-        for v in &mut out {
-            *v = (f64::from(*v) * polish) as f32;
-        }
-    }
-    check_finite_slice(tensor_name, &out, out.len(), row_idx)?;
-    Ok(out)
+    let row_f64: Vec<f64> = row.iter().map(|&v| f64::from(v)).collect();
+    project_sphere_f64_to_f32(&row_f64, target_radius, tensor_name, row_idx)
 }
 
 /// Project an `unembed_row` onto the exact unit hypersphere $S^{d-1}(1.0)$ ($\|\mathbf{w}_U[v]\|_2 = 1.0000$).
@@ -93,7 +118,8 @@ pub fn verify_modula_vocab_patch_norms(
             actual: spec.embed_row.len(),
         });
     }
-    check_finite_slice("embed.weight", &spec.embed_row, hidden_size, spec.token_id)?;
+    let tid = spec.token_id.as_usize();
+    check_finite_slice("embed.weight", &spec.embed_row, hidden_size, tid)?;
     let target_e = (hidden_size as f64).sqrt();
     let e_norm = spec
         .embed_row
@@ -116,7 +142,7 @@ pub fn verify_modula_vocab_patch_norms(
                 actual: u_row.len(),
             });
         }
-        check_finite_slice("unembed.weight", u_row, hidden_size, spec.token_id)?;
+        check_finite_slice("unembed.weight", u_row, hidden_size, tid)?;
         let u_norm = u_row
             .iter()
             .map(|&v| f64::from(v) * f64::from(v))
@@ -137,13 +163,14 @@ impl VocabRowPatchSpec {
     /// Construct a Modula-projected vocabulary row patch with exact $\|\mathbf{w}_E\|_2 = \sqrt{d}$
     /// and optional $\|\mathbf{w}_U\|_2 = 1.0000$.
     pub fn new_modula_projected(
-        token_id: usize,
+        token_id: ExoPatchableTokenId,
         embed_row: &[f32],
         unembed_row: Option<&[f32]>,
     ) -> Result<Self, SurgeonError> {
-        let e_proj = project_modula_embed_row(embed_row, "embed.weight", token_id)?;
+        let tid = token_id.as_usize();
+        let e_proj = project_modula_embed_row(embed_row, "embed.weight", tid)?;
         let u_proj = match unembed_row {
-            Some(ur) => Some(project_modula_unembed_row(ur, "unembed.weight", token_id)?),
+            Some(ur) => Some(project_modula_unembed_row(ur, "unembed.weight", tid)?),
             None => None,
         };
         Ok(Self {
@@ -212,8 +239,8 @@ impl VerifiedQuietAlcove {
 
     #[inline]
     #[must_use]
-    pub const fn layer_index(self) -> usize {
-        match self {
+    pub const fn layer_index(self) -> LayerIndex {
+        LayerIndex::new(match self {
             Self::L18Expert4 | Self::L18Expert78 => 18,
             Self::L20Expert33 => 20,
             Self::L21Expert8 => 21,
@@ -222,13 +249,13 @@ impl VerifiedQuietAlcove {
             | Self::L23QuartetWindowOpener39
             | Self::L23QuartetTurn1Scout56
             | Self::L23QuartetHonestTester122 => 23,
-        }
+        })
     }
 
     #[inline]
     #[must_use]
-    pub const fn expert_index(self) -> usize {
-        match self {
+    pub const fn expert_index(self) -> ExpertIndex {
+        ExpertIndex::new_const(match self {
             Self::L18Expert4 | Self::L23QuartetPremiseTapper4 => 4,
             Self::L21Expert8 => 8,
             Self::L20Expert33 => 33,
@@ -237,7 +264,7 @@ impl VerifiedQuietAlcove {
             Self::L18Expert78 => 78,
             Self::L22Expert113 => 113,
             Self::L23QuartetHonestTester122 => 122,
-        }
+        })
     }
 
     #[inline]
@@ -281,8 +308,8 @@ pub enum InklingAlcovePayload {
 /// with zero parameter widening (`tensor_byte_delta == 0`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InklingDormantAlcoveSpec {
-    pub layer_index: usize,
-    pub expert_index: usize,
+    pub layer_index: LayerIndex,
+    pub expert_index: ExpertIndex,
     pub router_row: Vec<f32>,
     pub router_bias: f32,
     pub payload: InklingAlcovePayload,
@@ -292,8 +319,8 @@ impl InklingDormantAlcoveSpec {
     /// Construct a 1-subunit alcove specification at `(layer_index, expert_index)`.
     #[must_use]
     pub fn single_slot(
-        layer_index: usize,
-        expert_index: usize,
+        layer_index: LayerIndex,
+        expert_index: ExpertIndex,
         router_row: Vec<f32>,
         router_bias: f32,
         w_gate: Vec<f32>,
@@ -317,8 +344,8 @@ impl InklingDormantAlcoveSpec {
     #[allow(clippy::too_many_arguments)]
     #[must_use]
     pub fn multi_slice(
-        layer_index: usize,
-        expert_index: usize,
+        layer_index: LayerIndex,
+        expert_index: ExpertIndex,
         active_slices: NonZeroUsize,
         router_row: Vec<f32>,
         router_bias: f32,
@@ -801,7 +828,7 @@ fn verify_layer_router_biases(
             actual: raw_biases.len(),
         });
     }
-    let patched_set: BTreeSet<usize> = alcoves.iter().map(|a| a.expert_index).collect();
+    let patched_set: BTreeSet<usize> = alcoves.iter().map(|a| a.expert_index.as_usize()).collect();
     let mut untouched: Vec<f64> = raw_biases
         .iter()
         .enumerate()
@@ -1034,7 +1061,7 @@ fn lower_alcove_plan(
             });
         }
         by_layer
-            .entry(alcove.layer_index)
+            .entry(alcove.layer_index.get())
             .or_default()
             .push(alcove);
     }
@@ -1045,7 +1072,7 @@ fn lower_alcove_plan(
             &headers,
             layer_prefix,
             layer_idx,
-            alcoves[0].expert_index,
+            alcoves[0].expert_index.as_usize(),
         )?;
         let base_experts = resolved.base_experts;
         if base_experts == 0 {
@@ -1079,10 +1106,11 @@ fn lower_alcove_plan(
         let mut router_rows_by_idx = BTreeMap::new();
         let mut router_bias_by_idx = BTreeMap::new();
         for a in &alcoves {
-            if a.expert_index >= base_experts {
+            let e_idx = a.expert_index.as_usize();
+            if e_idx >= base_experts {
                 return Err(SurgeonError::RowIndexOutOfBounds {
                     name: resolved.router_weight.clone(),
-                    row_index: a.expert_index,
+                    row_index: e_idx,
                     num_rows: base_experts,
                 });
             }
@@ -1093,10 +1121,10 @@ fn lower_alcove_plan(
                     actual: a.router_row.len(),
                 });
             }
-            check_finite_slice(&resolved.router_weight, &a.router_row, hidden_size, a.expert_index)?;
-            check_finite_slice(&resolved.router_bias, &[a.router_bias], 1, a.expert_index)?;
-            router_rows_by_idx.insert(a.expert_index, a.router_row.clone());
-            router_bias_by_idx.insert(a.expert_index, a.router_bias);
+            check_finite_slice(&resolved.router_weight, &a.router_row, hidden_size, e_idx)?;
+            check_finite_slice(&resolved.router_bias, &[a.router_bias], 1, e_idx)?;
+            router_rows_by_idx.insert(e_idx, a.router_row.clone());
+            router_bias_by_idx.insert(e_idx, a.router_bias);
         }
 
         if let Some(gate) = spec.router_bias_gate {
@@ -1267,7 +1295,7 @@ fn lower_alcove_plan(
                         },
                         &gu_data,
                         gu_info.dtype,
-                        a.expert_index * (2 * moe_inter),
+                        a.expert_index.as_usize() * (2 * moe_inter),
                     )?;
                     let (dn_b, dn_s, dn_max) = encode_2d_matrix_into(
                         hidden_size,
@@ -1278,7 +1306,7 @@ fn lower_alcove_plan(
                         },
                         &dn_data,
                         dn_info.dtype,
-                        a.expert_index * hidden_size,
+                        a.expert_index.as_usize() * hidden_size,
                     )?;
                     debug_assert!(
                         !is_mxfp8
@@ -1286,14 +1314,15 @@ fn lower_alcove_plan(
                                 && dn_s.len() == hidden_size * (moe_inter / MXFP8_BLOCK_SIZE))
                     );
                     let _ = MXFP8_NEUTRAL_SCALE_E8M0;
-                    gu_slices.insert(a.expert_index, gu_b);
-                    dn_slices.insert(a.expert_index, dn_b);
+                    let e_idx = a.expert_index.as_usize();
+                    gu_slices.insert(e_idx, gu_b);
+                    dn_slices.insert(e_idx, dn_b);
                     if is_mxfp8 {
-                        gu_sc_slices.insert(a.expert_index, gu_s);
-                        dn_sc_slices.insert(a.expert_index, dn_s);
+                        gu_sc_slices.insert(e_idx, gu_s);
+                        dn_sc_slices.insert(e_idx, dn_s);
                     }
-                    amax_gu_map.insert(a.expert_index, gu_max);
-                    amax_dn_map.insert(a.expert_index, dn_max);
+                    amax_gu_map.insert(e_idx, gu_max);
+                    amax_dn_map.insert(e_idx, dn_max);
                 }
 
                 patch_plan.insert_edit(

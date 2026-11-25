@@ -6,13 +6,11 @@ pub mod deltanet;
 pub mod mlp;
 pub mod swiglu;
 
-pub use conic::{
-    active_set as conic_active_set, qp as conic_qp, scale, subspace as conic_subspace,
-};
+pub use conic::scale;
 pub use deltanet::{
     control as deltanet_control, layer as deltanet_layer, scrub as deltanet_scrub,
 };
-pub use mlp::{audit as mlp_audit, control as mlp_control};
+pub use mlp::control as mlp_control;
 pub use swiglu::{polarity, ternary as clarabel_ternary};
 
 use clarabel::algebra::CscMatrix;

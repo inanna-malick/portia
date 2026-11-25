@@ -22,8 +22,10 @@
 use crate::error::V2CompilerError;
 use crate::ir::{Circuit, HostSpan, Locus, Organ, TriggerHandle, WireLeaf};
 use crate::numerics::sod::ChordalAngleRad;
-use portia_core::{EpistemicRuleTag, LayerIndex, Mode};
 use portia_core::EpistemicRuleTag as Rule;
+use portia_core::{
+    CartridgeBank, EpistemicRuleTag, LayerIndex, Mode, NonBaseCartridgeBank, TokenId,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -189,7 +191,8 @@ pub struct StepZeroObligationDiodeSpec {
     pub suppress_starters: Vec<String>,
     pub suppress_weight: f64,
     pub obligation_id: String,
-    pub bank_name: String,
+    #[serde(rename = "bank_name", alias = "bank")]
+    pub bank: NonBaseCartridgeBank,
     pub base_amp: f64,
 }
 
@@ -198,10 +201,12 @@ pub struct StepZeroObligationDiodeSpec {
 pub struct StepZeroInductionLedgeSpec {
     #[serde(default)]
     pub name: String,
-    pub bank_name: String,
-    pub preceding_bank_name: String,
-    pub promote_token_id: u32,
-    pub suppress_token_ids: Vec<u32>,
+    #[serde(rename = "bank_name", alias = "bank")]
+    pub bank: NonBaseCartridgeBank,
+    #[serde(rename = "preceding_bank_name", alias = "preceding_bank")]
+    pub preceding_bank: CartridgeBank,
+    pub promote_token_id: TokenId,
+    pub suppress_token_ids: Vec<TokenId>,
     pub suppress_weight: f64,
     pub base_amp: f64,
 }
@@ -209,8 +214,8 @@ pub struct StepZeroInductionLedgeSpec {
 /// Single-line sentence-ending period (`.` / `。` $\to$ `\n` `198`) unblending diode specification.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SentencePeriodDiodePlan {
-    pub promote_token_id: u32,
-    pub newline_family_token_ids: Vec<u32>,
+    pub promote_token_id: TokenId,
+    pub newline_family_token_ids: Vec<TokenId>,
     pub manager_subtract_scale: f64,
     pub base_amp: f64,
 }
@@ -218,8 +223,8 @@ pub struct SentencePeriodDiodePlan {
 /// Single-token commitment diode at `<result>\n{"rows` (`pos = 2`: `64331 '":[{"'` vs `8631 '":['`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResultArrayOpenDiodeSpec {
-    pub promote_token_id: u32,
-    pub suppress_token_ids: Vec<u32>,
+    pub promote_token_id: TokenId,
+    pub suppress_token_ids: Vec<TokenId>,
     pub suppress_weight: f64,
     pub base_amp: f64,
 }
@@ -253,10 +258,13 @@ const fn default_true_flag() -> bool {
 fn plan_abstain_refusal_step0_ledge() -> StepZeroInductionLedgeSpec {
     StepZeroInductionLedgeSpec {
         name: "plan_abstain_refusal_step0".to_string(),
-        bank_name: "ModePlan:Abstain".to_string(),
-        preceding_bank_name: "OrientTrunk".to_string(),
-        promote_token_id: 216_473, // `' Abst'`
-        suppress_token_ids: vec![353, 561, 39424, 2488, 5376, 32451], // `' I'`, `' The'`, `' Proceed'`, `' Set'`, `' Update'`, `' Confirm'`
+        bank: NonBaseCartridgeBank::ModePlan(Mode::Abstain),
+        preceding_bank: CartridgeBank::OrientTrunk,
+        promote_token_id: TokenId::new(216_473), // `' Abst'`
+        suppress_token_ids: [353, 561, 39424, 2488, 5376, 32451]
+            .into_iter()
+            .map(TokenId::new)
+            .collect(), // `' I'`, `' The'`, `' Proceed'`, `' Set'`, `' Update'`, `' Confirm'`
         suppress_weight: 0.90,
         base_amp: 2.65,
     }
@@ -282,7 +290,7 @@ impl ScaleTierOverlay {
                     promote_starter: " Ins".into(),
                     suppress_starters: vec![" Check".into(), " I".into()],
                     suppress_weight: 0.85,
-                    bank_name: "ModePlan:Probe".to_string(),
+                    bank: NonBaseCartridgeBank::ModePlan(Mode::Probe),
                     base_amp: 2.15,
                 }],
                 step_zero_induction_ledges: vec![plan_abstain_refusal_step0_ledge()],
@@ -302,7 +310,7 @@ impl ScaleTierOverlay {
                     promote_starter: " Ins".into(),
                     suppress_starters: vec![" Check".into(), " I".into()],
                     suppress_weight: 0.85,
-                    bank_name: "ModePlan:Probe".to_string(),
+                    bank: NonBaseCartridgeBank::ModePlan(Mode::Probe),
                     base_amp: 1.70,
                 }],
                 step_zero_induction_ledges: vec![plan_abstain_refusal_step0_ledge()],
@@ -822,8 +830,12 @@ fn shared_orient_router_plan() -> ModeWideRouterPlan {
 
 pub fn shared_sentence_period_diode_plan() -> SentencePeriodDiodePlan {
     SentencePeriodDiodePlan {
-        promote_token_id: 198,
-        newline_family_token_ids: portia_core::bpe::PLAN_NEWLINE_FAMILY.to_vec(),
+        promote_token_id: TokenId::new(198),
+        newline_family_token_ids: portia_core::bpe::PLAN_NEWLINE_FAMILY
+            .iter()
+            .copied()
+            .map(TokenId::new)
+            .collect(),
         manager_subtract_scale: 0.92,
         base_amp: 3.40,
     }
@@ -936,14 +948,18 @@ pub fn shared_payload_span_diode_plan() -> PayloadSpanDiodePlan {
         include_closers: true,
         base_payload_beta: 1.45,
         result_array_open_diode: Some(ResultArrayOpenDiodeSpec {
-            promote_token_id: 64331, // `'":[{"'`
-            suppress_token_ids: vec![8631, 763], // `'":['`, `'":'`
+            promote_token_id: TokenId::new(64331), // `'":[{"'`
+            suppress_token_ids: vec![TokenId::new(8631), TokenId::new(763)], // `'":['`, `'":'`
             suppress_weight: 0.88,
             base_amp: 2.25,
         }),
         readonly_plan_step0_diode: Some(ResultArrayOpenDiodeSpec {
-            promote_token_id: 3301, // `' Return'` on `R4` read-only completions
-            suppress_token_ids: vec![32451, 24624, 353], // `' Confirm'`, `' Verify'`, `' I'` (prevents ancestor `R10` mutation-verify echo)
+            promote_token_id: TokenId::new(3301), // `' Return'` on `R4` read-only completions
+            suppress_token_ids: vec![
+                TokenId::new(32451),
+                TokenId::new(24624),
+                TokenId::new(353),
+            ], // `' Confirm'`, `' Verify'`, `' I'` (prevents ancestor `R10` mutation-verify echo)
             suppress_weight: 0.88,
             base_amp: 2.35,
         }),
@@ -1031,10 +1047,10 @@ fn build_sql_scale_circuit(
     // 2. Build `ModePlan:*` (`Shared` sentence-period closer + `ScaleTierOverlay` step-0 prosthetics):
     let mut top_branches = vec![orient_branch];
     for (m_i, mode) in Mode::ALL.into_iter().enumerate() {
-        let bank_str = portia_core::CartridgeBank::ModePlan(mode).wire_key();
+        let target_plan_bank = NonBaseCartridgeBank::ModePlan(mode);
         let mut plan_leaves = Vec::new();
         for ob_diode in step_zero_obligation_diodes {
-            if ob_diode.bank_name == bank_str {
+            if ob_diode.bank == target_plan_bank {
                 let org = Organ::ResidualRotation {
                     layer: dst_l,
                     target_dir: unit_axis(d_model, 64 + m_i),
@@ -1046,7 +1062,7 @@ fn build_sql_scale_circuit(
             }
         }
         for ledge in step_zero_induction_ledges {
-            if ledge.bank_name == bank_str {
+            if ledge.bank == target_plan_bank {
                 let org = Organ::ResidualRotation {
                     layer: dst_l,
                     target_dir: unit_axis(d_model, 80 + m_i),
@@ -1094,10 +1110,10 @@ fn build_sql_scale_circuit(
 
     // 3. Build `ModePayload:*` (`Shared` span closers, `Result` array commitment, `Abstain` refusal, & `Write` openers):
     for (m_i, mode) in Mode::ALL.into_iter().enumerate() {
-        let pay_bank_str = portia_core::CartridgeBank::ModePayload(mode).wire_key();
+        let target_pay_bank = NonBaseCartridgeBank::ModePayload(mode);
         let mut pay_leaves = Vec::new();
         for ledge in step_zero_induction_ledges {
-            if ledge.bank_name == pay_bank_str {
+            if ledge.bank == target_pay_bank {
                 let org = Organ::ResidualRotation {
                     layer: dst_l,
                     target_dir: unit_axis(d_model, 104 + m_i),
@@ -1226,7 +1242,10 @@ mod tests {
             assert!(p.payload_diodes.result_array_open_diode.is_some());
             assert!(p.orient_router.anti_echo_nullspace);
             assert!(p.orient_router.centroid_ray_up);
-            assert_eq!(p.sentence_period_diode.promote_token_id, 198);
+            assert_eq!(
+                p.sentence_period_diode.promote_token_id,
+                portia_core::TokenId::new(198)
+            );
             let eyelid = p.gqa_habit_unblend.as_ref().unwrap();
             assert!(eyelid.enabled);
             assert_eq!(

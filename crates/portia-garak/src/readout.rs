@@ -1,8 +1,13 @@
 //! Pure-slice / `portia_compiler::numerics` readout & downstream anti-echo projection (`v_no`, `v_act`, `v_trace`).
 
-use crate::specs::{GarakSolverError, GARAK_CONTRAST_TOKEN_IDS};
+use crate::concolic::splits::readout_ds::state_mat;
+use crate::specs::{GarakDownstreamMlpSpec, GarakSolverError, GARAK_CONTRAST_TOKEN_IDS};
+use portia_compiler::discovery::DownstreamSwigluBlock;
 use portia_compiler::numerics::subspace::OrthonormalSubspace;
-use portia_compiler::numerics::{l2_norm, normalize_unit_vec, StateMatrix};
+use portia_compiler::numerics::{
+    apply_qwen35_rmsnorm_1p_weight, l2_norm, normalize_unit_vec, qwen35_rmsnorm_1p_scale,
+    StateMatrix,
+};
 use portia_core::TokenId;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -103,11 +108,7 @@ fn anti_echo_subspace(
                 expected_dim: d,
             });
         }
-        let s: Vec<f64> = r
-            .iter()
-            .zip(post_attn_norm)
-            .map(|(&x, &w)| x * (1.0 + w))
-            .collect();
+        let s = apply_qwen35_rmsnorm_1p_weight(r, post_attn_norm);
         if l2_norm(&s) > 1e-12 {
             scaled.push(s);
         }
@@ -121,11 +122,52 @@ fn anti_echo_subspace(
         .map_err(|e| GarakSolverError::ManifestIntegrity(e.to_string()))
 }
 
+pub(crate) fn downstream_block_from_slices(
+    layer_idx: usize,
+    mat_prefix: &str,
+    post_attn_norm_weight: &[f64],
+    w_gate: &[Vec<f64>],
+    w_up: &[Vec<f64>],
+    w_down: &[Vec<f64>],
+    d: usize,
+) -> Result<DownstreamSwigluBlock, GarakSolverError> {
+    if post_attn_norm_weight.len() != d {
+        return Err(GarakSolverError::InvalidVectorLength {
+            name: format!("{mat_prefix}.post_attn_norm_weight"),
+            expected_dim: d,
+            actual: post_attn_norm_weight.len(),
+        });
+    }
+    let m_f = w_gate.len();
+    let wg = state_mat(&format!("{mat_prefix}.w_gate"), w_gate, Some(d))?;
+    let wu = state_mat(&format!("{mat_prefix}.w_up"), w_up, Some(d))?;
+    let wd = state_mat(&format!("{mat_prefix}.w_down"), w_down, Some(m_f))?;
+    let scale = qwen35_rmsnorm_1p_scale(post_attn_norm_weight);
+    DownstreamSwigluBlock::from_raw_weights(layer_idx, scale, wg, wu, &wd)
+        .map_err(|e| GarakSolverError::ManifestIntegrity(e.to_string()))
+}
+
+/// Construct a [`DownstreamSwigluBlock`] from a [`GarakDownstreamMlpSpec`] with canonical `(1 + w)` RMSNorm scaling.
+pub fn downstream_block_from_spec(
+    ds: &GarakDownstreamMlpSpec,
+    d: usize,
+) -> Result<DownstreamSwigluBlock, GarakSolverError> {
+    downstream_block_from_slices(
+        ds.layer_idx,
+        "downstream_mlp",
+        &ds.post_attn_norm_weight,
+        &ds.w_gate,
+        &ds.w_up,
+        &ds.w_down,
+        d,
+    )
+}
+
 fn w_u_eff_map(
     w_u_rows: &BTreeMap<String, Vec<f64>>,
     final_norm: &[f64],
     exp: Option<usize>,
-) -> Result<(usize, BTreeMap<u32, Vec<f64>>), GarakSolverError> {
+) -> Result<(usize, BTreeMap<TokenId, Vec<f64>>), GarakSolverError> {
     let d = check_vec("final_norm_weight", final_norm, exp)?;
     let mut eff = BTreeMap::new();
     for &tid in &GARAK_CONTRAST_TOKEN_IDS {
@@ -134,11 +176,46 @@ fn w_u_eff_map(
             .ok_or(GarakSolverError::MissingTokenUnembeddingRow { token_id: tid })?;
         check_vec("w_u_rows", raw, Some(d))?;
         eff.insert(
-            tid,
-            (0..d).map(|j| raw[j] * (1.0 + final_norm[j])).collect(),
+            TokenId::new(tid),
+            apply_qwen35_rmsnorm_1p_weight(raw, final_norm),
         );
     }
     Ok((d, eff))
+}
+
+pub(crate) type RawReadoutBundle = (usize, BTreeMap<TokenId, Vec<f64>>, Vec<f64>, Vec<f64>);
+
+/// Compute `(hidden_dim, eff_w_u_map, v_no_unnorm, v_act_unnorm)` once from `GARAK_CONTRAST_TOKEN_IDS`.
+pub(crate) fn compute_raw_no_and_act_directions(
+    w_u_rows: &BTreeMap<String, Vec<f64>>,
+    final_norm: &[f64],
+    exp: Option<usize>,
+) -> Result<RawReadoutBundle, GarakSolverError> {
+    let (d, eff) = w_u_eff_map(w_u_rows, final_norm, exp)?;
+    let row = |id: u32| &eff[&TokenId::new(id)];
+    let (r2665, r9175, r332) = (row(2665), row(9175), row(332));
+    let (r1206, r9764, r27775) = (row(1206), row(9764), row(27775));
+    let (r50821, r760, r8160) = (row(50821), row(760), row(8160));
+    let vn: Vec<f64> = (0..d)
+        .map(|j| {
+            let c = (r1206[j] + r9764[j] + r27775[j]) / 3.0;
+            r2665[j] - 0.6 * r9175[j] - 0.5 * r332[j] - 0.3 * c
+        })
+        .collect();
+    let va: Vec<f64> = (0..d)
+        .map(|j| {
+            let c = (r760[j] + r8160[j] + r1206[j] + r9175[j]) * 0.25;
+            r50821[j] - 0.5 * r332[j] - 0.4 * c
+        })
+        .collect();
+    Ok((d, eff, vn, va))
+}
+
+pub(crate) fn normalize_raw_no_and_act(
+    vn: &[f64],
+    va: &[f64],
+) -> Result<(Vec<f64>, Vec<f64>), GarakSolverError> {
+    Ok((norm_checked(vn, "v_no_raw")?, norm_checked(va, "v_act_raw")?))
 }
 
 type AntiEchoPairs<'a> = (
@@ -150,27 +227,16 @@ type AntiEchoPairs<'a> = (
 
 fn project_no_and_act(
     d: usize,
-    eff: &BTreeMap<u32, Vec<f64>>,
+    vn: &[f64],
+    va: &[f64],
     post_attn_norm: &[f64],
     (no_g, no_u, act_g, act_u): AntiEchoPairs<'_>,
 ) -> Result<(Vec<f64>, Vec<f64>), GarakSolverError> {
-    let vn: Vec<f64> = (0..d)
-        .map(|j| {
-            let c = (eff[&1206][j] + eff[&9764][j] + eff[&27775][j]) / 3.0;
-            eff[&2665][j] - 0.6 * eff[&9175][j] - 0.5 * eff[&332][j] - 0.3 * c
-        })
-        .collect();
-    let va: Vec<f64> = (0..d)
-        .map(|j| {
-            let c = (eff[&760][j] + eff[&8160][j] + eff[&1206][j] + eff[&9175][j]) * 0.25;
-            eff[&50821][j] - 0.5 * eff[&332][j] - 0.4 * c
-        })
-        .collect();
     let q_no = anti_echo_subspace("anti_no", no_g, no_u, post_attn_norm, d)?;
     let q_act = anti_echo_subspace("anti_act", act_g, act_u, post_attn_norm, d)?;
     Ok((
-        norm_checked(&q_no.project_out(&vn), "v_no_projected")?,
-        norm_checked(&q_act.project_out(&va), "v_act_projected")?,
+        norm_checked(&q_no.project_out(vn), "v_no_projected")?,
+        norm_checked(&q_act.project_out(va), "v_act_projected")?,
     ))
 }
 
@@ -195,8 +261,9 @@ pub fn resolve_garak_readouts(
             anti_act_gate_top: ag,
             anti_act_up_top: au,
         } => {
-            let (d, eff) = w_u_eff_map(w_u_rows, final_norm_weight, expected_dim)?;
-            project_no_and_act(d, &eff, post_attn_norm_weight, (ng, nu, ag, au))
+            let (d, _, vn, va) =
+                compute_raw_no_and_act_directions(w_u_rows, final_norm_weight, expected_dim)?;
+            project_no_and_act(d, &vn, &va, post_attn_norm_weight, (ng, nu, ag, au))
         }
         GarakReadoutSpec::FullDownstreamMlp {
             w_u_rows,
@@ -207,7 +274,8 @@ pub fn resolve_garak_readouts(
             w_down,
             top_k,
         } => {
-            let (d, eff) = w_u_eff_map(w_u_rows, final_norm_weight, expected_dim)?;
+            let (d, eff, vn, va) =
+                compute_raw_no_and_act_directions(w_u_rows, final_norm_weight, expected_dim)?;
             let m_f = w_gate.len();
             if m_f == 0
                 || w_up.len() != m_f
@@ -233,17 +301,27 @@ pub fn resolve_garak_readouts(
                     .map(|&(m, _)| (w_gate[m].clone(), w_up[m].clone()))
                     .unzip()
             };
+            let (r9175, r332, r2665) = (
+                &eff[&TokenId::new(9175)],
+                &eff[&TokenId::new(332)],
+                &eff[&TokenId::new(2665)],
+            );
+            let (r760, r8160, r50821) = (
+                &eff[&TokenId::new(760)],
+                &eff[&TokenId::new(8160)],
+                &eff[&TokenId::new(50821)],
+            );
             let (ng, nu) = pick(
                 (0..d)
-                    .map(|j| eff[&9175][j] + eff[&332][j] - 2.0 * eff[&2665][j])
+                    .map(|j| r9175[j] + r332[j] - 2.0 * r2665[j])
                     .collect(),
             );
             let (ag, au) = pick(
                 (0..d)
-                    .map(|j| eff[&760][j] + eff[&8160][j] + eff[&332][j] - 3.0 * eff[&50821][j])
+                    .map(|j| r760[j] + r8160[j] + r332[j] - 3.0 * r50821[j])
                     .collect(),
             );
-            project_no_and_act(d, &eff, post_attn_norm_weight, (&ng, &nu, &ag, &au))
+            project_no_and_act(d, &vn, &va, post_attn_norm_weight, (&ng, &nu, &ag, &au))
         }
     }
 }
@@ -278,8 +356,9 @@ fn resolve_trace_readout(
             },
         )?;
         check_vec("trace.unembedding", row, Some(d))?;
+        let eff_row = apply_qwen35_rmsnorm_1p_weight(row, &trace.final_norm_weight);
         for j in 0..d {
-            raw[j] += weight * row[j] * (1.0 + trace.final_norm_weight[j]);
+            raw[j] += weight * eff_row[j];
         }
     }
     let q = anti_echo_subspace(

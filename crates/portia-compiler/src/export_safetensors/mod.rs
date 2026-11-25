@@ -16,10 +16,10 @@ use crate::inkling::{
     ShortConvWeights, SCONV_KERNEL_SIZE,
 };
 use crate::model_identity::{
-    inspect_runtime_provenance, is_inkling2_model_type, WorkerLaunchOptions,
+    inspect_cartridge, is_inkling2_model_type, InspectedCartridge, WorkerLaunchOptions,
 };
 use crate::numerics::StateMatrix;
-use crate::wire::{WireCartridgeManifestJson, WireSiteCartridgeManifestJson, WireSlotEntryJson};
+use crate::wire::{WireSiteCartridgeManifestJson, WireSlotEntryJson};
 use anyhow::{bail, Context, Result};
 use hf_config::{
     inspect_hf_config, stamp_entry_into_layer_buffers, validate_checkpoint_identity,
@@ -140,8 +140,7 @@ fn load_partial_checkpoint_sconv_and_queries(
 #[allow(clippy::too_many_arguments)]
 fn export_inkling_3d_cartridge(
     checkpoint_dir: &Path,
-    raw_cart: &str,
-    cartridge_json: &Path,
+    cart: &WireSiteCartridgeManifestJson,
     out_dir: &Path,
     include_banks: &[String],
     copy_unmodified_shards: bool,
@@ -149,15 +148,6 @@ fn export_inkling_3d_cartridge(
     hf: &HfMlpConfigSummary,
     prov: &crate::model_identity::RuntimeProvenance,
 ) -> Result<PatchReceipt> {
-    let cart = WireSiteCartridgeManifestJson::from_json_str(raw_cart).with_context(|| {
-        format!(
-            "invalid WireSiteCartridgeManifestJson in {}",
-            cartridge_json.display()
-        )
-    })?;
-    cart.verify_schema_integrity()
-        .context("Inkling cartridge failed verify_schema_integrity() before safetensors export")?;
-
     let is_vocab_only = cart.widened_slots == 0
         && cart.banks.is_empty()
         && cart.permanent_static.is_empty()
@@ -169,7 +159,7 @@ fn export_inkling_3d_cartridge(
             hf.intermediate_size
         );
     }
-    validate_checkpoint_identity(&cart, hf)?;
+    validate_checkpoint_identity(cart, hf)?;
 
     if !cart.banks.is_empty() && include_banks.is_empty() && !options.static_only {
         let available: Vec<String> = cart
@@ -203,7 +193,7 @@ fn export_inkling_3d_cartridge(
         let skel = HydratedInklingSkeleton::from_safetensors_path(skel_path)
             .with_context(|| format!("failed hydrating skeleton {}", skel_path.display()))?;
         build_inkling_export_plan_from_skeleton(
-            &cart,
+            cart,
             &skel,
             include_filter,
             options.static_only,
@@ -217,7 +207,7 @@ fn export_inkling_3d_cartridge(
             .and_then(|_| HydratedInklingSkeleton::from_safetensors_path(tmp_skel.path()).ok());
         if let Some(skel) = full_skel_opt {
             build_inkling_export_plan_from_skeleton(
-                &cart,
+                cart,
                 &skel,
                 include_filter,
                 options.static_only,
@@ -228,7 +218,7 @@ fn export_inkling_3d_cartridge(
             let (sconv_map, prot_map) =
                 load_partial_checkpoint_sconv_and_queries(checkpoint_dir, hf.hidden_size)?;
             build_inkling_export_plan_filtered_internal(
-                &cart,
+                cart,
                 (!sconv_map.is_empty()).then_some(&sconv_map),
                 (!prot_map.is_empty()).then_some(&prot_map),
                 empirical_outlier_coords_for_dim(hf.hidden_size),
@@ -241,7 +231,7 @@ fn export_inkling_3d_cartridge(
         }
     } else {
         build_inkling_export_plan_filtered_internal(
-            &cart,
+            cart,
             None,
             None,
             empirical_outlier_coords_for_dim(hf.hidden_size),
@@ -284,21 +274,31 @@ pub fn export_cartridge_to_safetensors_dir_with_options(
     copy_unmodified_shards: bool,
     options: &ExportSafetensorsOptions,
 ) -> Result<PatchReceipt> {
-    let prov = inspect_runtime_provenance(
+    let inspected = inspect_cartridge(
         &checkpoint_dir.to_string_lossy(),
         cartridge_json,
         &options.launch_options,
     )
     .context("checkpoint <-> cartridge provenance verification failed before safetensors export")?;
     let hf = inspect_hf_config(checkpoint_dir)?;
-    let raw_cart = std::fs::read_to_string(cartridge_json)
-        .with_context(|| format!("failed to read {}", cartridge_json.display()))?;
 
     if hf.model_type.as_deref().is_some_and(is_inkling2_model_type) {
+        let (prov, site_cart) = match inspected {
+            InspectedCartridge::UnpatchedBase { .. } => {
+                bail!("cannot export unpatched base sentinel `none` to safetensors")
+            }
+            InspectedCartridge::Site {
+                provenance,
+                manifest,
+            } => (provenance, *manifest),
+            InspectedCartridge::Layer {
+                provenance,
+                manifest,
+            } => (provenance, WireSiteCartridgeManifestJson::from(&*manifest)),
+        };
         return export_inkling_3d_cartridge(
             checkpoint_dir,
-            &raw_cart,
-            cartridge_json,
+            &site_cart,
             out_dir,
             include_banks,
             copy_unmodified_shards,
@@ -308,14 +308,21 @@ pub fn export_cartridge_to_safetensors_dir_with_options(
         );
     }
 
-    let cart = WireCartridgeManifestJson::from_json_str(&raw_cart).with_context(|| {
-        format!(
-            "invalid WireCartridgeManifestJson in {}",
-            cartridge_json.display()
-        )
-    })?;
-    cart.verify_schema_integrity()
-        .context("cartridge failed verify_schema_integrity() before safetensors export")?;
+    let (prov, cart) = match inspected {
+        InspectedCartridge::UnpatchedBase { .. } => {
+            bail!("cannot export unpatched base sentinel `none` to safetensors")
+        }
+        InspectedCartridge::Site { .. } => {
+            bail!(
+                "recurrent loop-visit WireSiteCartridgeManifestJson in {} cannot export onto a 2D feed-forward checkpoint",
+                cartridge_json.display()
+            )
+        }
+        InspectedCartridge::Layer {
+            provenance,
+            manifest,
+        } => (provenance, *manifest),
+    };
 
     if cart.base_intermediate_size != hf.intermediate_size {
         bail!(

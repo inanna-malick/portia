@@ -15,7 +15,7 @@ use portia_compiler::numerics::sod::{
     quantize_and_polish_bf16_nullspace, ChordalAngleRad, SubmergedFiberFrame,
 };
 use portia_compiler::numerics::subspace::OrthonormalSubspace;
-use portia_compiler::numerics::{dot_f64, l2_norm, normalize_unit_vec, StateMatrix};
+use portia_compiler::numerics::{dot_f64, l2_norm, normalize_unit_vec, SplitMix64, StateMatrix};
 use portia_compiler::wire::WireCartridgeManifestJson;
 use portia_core::LayerIndex;
 use serde::{Deserialize, Serialize};
@@ -86,44 +86,6 @@ pub struct GarakShamC1Request {
     #[serde(default, rename = "active_rule_mask", skip_serializing_if = "Option::is_none")]
     pub active_families: Option<ActiveFamilySet>,
     pub max_bg_rss_leakage: f64,
-}
-
-struct SplitMix64 {
-    state: u64,
-}
-
-impl SplitMix64 {
-    const fn new(seed: u64) -> Self {
-        Self {
-            state: seed.wrapping_add(0x9E37_79B9_7F4A_7C15),
-        }
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        let mut z = self.state;
-        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-
-    fn next_open_unit(&mut self) -> f64 {
-        let u = (self.next_u64() >> 11) as f64 * (1.0 / ((1_u64 << 53) as f64));
-        u.clamp(1e-15, 1.0 - 1e-15)
-    }
-
-    fn randn_vec(&mut self, len: usize) -> Vec<f64> {
-        let mut out = Vec::with_capacity(len);
-        while out.len() < len {
-            let r = (-2.0 * self.next_open_unit().ln()).sqrt();
-            let phi = std::f64::consts::TAU * self.next_open_unit();
-            out.push(r * phi.cos());
-            if out.len() < len {
-                out.push(r * phi.sin());
-            }
-        }
-        out
-    }
 }
 
 fn round6(v: f64) -> f64 {

@@ -1,8 +1,9 @@
 //! Geometry builders and live-gated GQA head selection for `portia-garak` organ recipes.
 
+use crate::concolic::splits::readout_ds::state_mat;
+pub use crate::readout::downstream_block_from_spec;
 use crate::specs::organ_recipe::{GarakDeltaNetLayerSpec, GarakDownstreamMlpSpec};
 use crate::specs::{GarakCalibrationFamily, GarakPartition, GarakRoleSplit, GarakSolverError};
-use crate::concolic::splits::readout_ds::state_mat;
 use crate::GarakProbeFamily;
 use portia_compiler::discovery::gqa_bus::GqaPointerLayer;
 use portia_compiler::discovery::DownstreamSwigluBlock;
@@ -13,7 +14,9 @@ use portia_compiler::numerics::safetensors_io::{
     load_w_u_top_singular_subspace,
 };
 use portia_compiler::numerics::subspace::OrthonormalSubspace;
-use portia_compiler::numerics::{dot_f64, l2_norm, rms_norm_slice, StateMatrix};
+use portia_compiler::numerics::{
+    dot_f64, l2_norm, qwen35_rmsnorm_1p_scale, rms_norm_slice, StateMatrix,
+};
 use portia_compiler::solvers::deltanet_layer::{DeltaNetGateLayer, RetentionSchedule};
 use std::path::Path;
 
@@ -170,26 +173,6 @@ pub fn w_u_top_subspace_from_rows(
     Ok((q.rank() > 0).then_some(q))
 }
 
-pub fn downstream_block_from_spec(
-    ds: &GarakDownstreamMlpSpec,
-    d: usize,
-) -> Result<DownstreamSwigluBlock, GarakSolverError> {
-    if ds.post_attn_norm_weight.len() != d {
-        return Err(GarakSolverError::InvalidVectorLength {
-            name: "downstream_mlp.post_attn_norm_weight".into(),
-            expected_dim: d,
-            actual: ds.post_attn_norm_weight.len(),
-        });
-    }
-    let m_f = ds.w_gate.len();
-    let wg = state_mat("downstream_mlp.w_gate", &ds.w_gate, Some(d))?;
-    let wu = state_mat("downstream_mlp.w_up", &ds.w_up, Some(d))?;
-    let wd = state_mat("downstream_mlp.w_down", &ds.w_down, Some(m_f))?;
-    let scale: Vec<f64> = ds.post_attn_norm_weight.iter().map(|&w| 1.0 + w).collect();
-    DownstreamSwigluBlock::from_raw_weights(ds.layer_idx, scale, wg, wu, &wd)
-        .map_err(|e| GarakSolverError::ManifestIntegrity(e.to_string()))
-}
-
 pub fn deltanet_layer_from_spec(
     dn: &GarakDeltaNetLayerSpec,
     d: usize,
@@ -217,7 +200,7 @@ pub fn deltanet_layer_from_spec(
         name: "deltanet_layer.retention".into(),
         reason: e.to_string(),
     })?;
-    let scale: Vec<f64> = dn.input_layernorm_weight.iter().map(|&w| 1.0 + w).collect();
+    let scale = qwen35_rmsnorm_1p_scale(&dn.input_layernorm_weight);
     DeltaNetGateLayer::try_new(dn.layer_idx, d, dn.num_heads, scale, wa, wb, ret, wz).map_err(|e| {
         GarakSolverError::InvalidSplit {
             name: "deltanet_layer".into(),

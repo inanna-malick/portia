@@ -19,9 +19,7 @@ use portia_compiler::discovery::gqa_bus::{
 };
 use portia_compiler::ir::NonEmptyHeads;
 use portia_compiler::numerics::subspace::OrthonormalSubspace;
-use portia_compiler::numerics::{
-    dot_f64, l2_norm, quantize_slice_bf16_f64, silu_f64, StateMatrix,
-};
+use portia_compiler::numerics::{l2_norm, StateMatrix};
 use portia_compiler::solvers::clarabel_ternary::CursorPolarity;
 use portia_compiler::wire::WireSlotEntryJson;
 use serde_json::{json, Value};
@@ -59,25 +57,14 @@ pub(crate) fn matrices_alias_cursor(a: &StateMatrix, b: &StateMatrix) -> bool {
 }
 
 fn max_entry_perturbation_l2(entry: &WireSlotEntryJson, mat: &StateMatrix) -> f64 {
-    let wg: Vec<f64> = entry.w_gate[0].iter().map(|&v| f64::from(v)).collect();
-    let wur: Vec<f64> = entry.w_up[0].iter().map(|&v| f64::from(v)).collect();
-    let wut: Vec<f64> = entry.w_up[1].iter().map(|&v| f64::from(v)).collect();
-    let wdr: Vec<f64> = entry.w_down.iter().map(|r| f64::from(r[0])).collect();
-    let wdt: Vec<f64> = entry.w_down.iter().map(|r| f64::from(r[1])).collect();
-    let mut worst = 0.0_f64;
-    for r in 0..mat.nrows() {
-        let xb = quantize_slice_bf16_f64(mat.row(r));
-        let sg = silu_f64(dot_f64(&wg, &xb));
-        let (ar, at) = (sg * dot_f64(&wur, &xb), sg * dot_f64(&wut, &xb));
-        let l2: f64 = wdr
-            .iter()
-            .zip(&wdt)
-            .map(|(&dr, &dt)| (ar * dr + at * dt).powi(2))
-            .sum::<f64>()
-            .sqrt();
-        worst = worst.max(l2);
-    }
-    worst
+    (0..mat.nrows())
+        .map(|r| {
+            let dh = entry
+                .eval_delta_h(mat.row(r))
+                .expect("verified WireSlotEntryJson dimensions");
+            l2_norm(&dh)
+        })
+        .fold(0.0_f64, f64::max)
 }
 
 fn family_inline_stamp_splits(

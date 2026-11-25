@@ -2,7 +2,7 @@
 
 use crate::error::V2CompilerError;
 use crate::ir::EpistemicBridgeAudit;
-use crate::numerics::{dot_f64, silu_f64};
+use crate::numerics::{dot_f64, quantize_slice_bf16_f64, silu_f64};
 use crate::solvers::deltanet::control::DeltaNetControlAudit;
 use crate::solvers::mlp::control::ReflexClampAudit;
 pub mod layer;
@@ -21,7 +21,7 @@ pub use self::receipt::{
 };
 use half::bf16;
 use portia_core::exo::{INKLING_UNPADDED_VOCAB_SIZE, TOK_IMAGE_PLACEHOLDER};
-use portia_core::{Mode, MountPolicy, PenOwner};
+use portia_core::{Mode, MountPolicy, PenOwner, PhysicalSlotSpan};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -277,6 +277,22 @@ impl Default for WireSlotEntryJson {
     }
 }
 
+/// Coupled post-sigmoid MoE router gate `(weights, biases)` for a [`WireSlotEntryJson`] span,
+/// pairing `router_weights` (`[span, d]`) with `router_biases` (`[span]`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RoutedSlotGate<'a> {
+    pub weights: &'a [Vec<f32>],
+    pub biases: &'a [f32],
+}
+
+/// Exact `bf16`-quantized forward evaluation of a [`WireSlotEntryJson`] block on $\mathbf{x} \in \mathbb{R}^d$.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SlotEvalBf16 {
+    pub pre_silu_gates: Vec<f64>,
+    pub post_swiglu_acts: Vec<f64>,
+    pub delta_h: Vec<f64>,
+}
+
 impl WireSlotEntryJson {
     /// Width of the physical MLP slot range `[slot_lo .. slot_hi)`.
     #[inline]
@@ -285,10 +301,74 @@ impl WireSlotEntryJson {
         self.slot_hi.saturating_sub(self.slot_lo)
     }
 
+    /// Validated non-empty [`PhysicalSlotSpan`] `[slot_lo .. slot_hi)` (`slot_lo < slot_hi`).
+    pub fn physical_slot_span(&self) -> Result<PhysicalSlotSpan, V2CompilerError> {
+        PhysicalSlotSpan::try_from_lo_hi(self.slot_lo, self.slot_hi)
+            .map_err(|e| V2CompilerError::WireIntegrity(e.to_string()))
+    }
+
+    /// Coupled post-sigmoid MoE router gate view when present, rejecting half-populated
+    /// `(Some, None)` / `(None, Some)` states fail-closed.
+    pub fn routed_slot_gate(&self) -> Result<Option<RoutedSlotGate<'_>>, V2CompilerError> {
+        match (&self.router_weights, &self.router_biases) {
+            (Some(weights), Some(biases)) => Ok(Some(RoutedSlotGate { weights, biases })),
+            (None, None) => Ok(None),
+            (Some(_), None) | (None, Some(_)) => Err(V2CompilerError::WireIntegrity(
+                "WireSlotEntryJson must specify both router_weights and router_biases or neither"
+                    .to_string(),
+            )),
+        }
+    }
+
+    /// Evaluate exact `bf16`-quantized `(pre_silu_gates, post_swiglu_acts, delta_h)` on `x` (`&[f64]`).
+    pub fn eval_gates_acts_and_delta_h(&self, x: &[f64]) -> Result<SlotEvalBf16, V2CompilerError> {
+        let d = x.len();
+        self.verify_dimensions(d)?;
+        let span = self.slot_span();
+        let x_bf16 = quantize_slice_bf16_f64(x);
+        let mut pre_silu_gates = Vec::with_capacity(span);
+        let mut post_swiglu_acts = Vec::with_capacity(span);
+        for (wg_row, wu_row) in self.w_gate.iter().zip(&self.w_up).take(span) {
+            let gk: f64 = wg_row
+                .iter()
+                .zip(&x_bf16)
+                .map(|(&w, &xv)| bf16::from_f32(w).to_f64() * xv)
+                .sum();
+            let uk: f64 = wu_row
+                .iter()
+                .zip(&x_bf16)
+                .map(|(&w, &xv)| bf16::from_f32(w).to_f64() * xv)
+                .sum();
+            pre_silu_gates.push(gk);
+            post_swiglu_acts.push(silu_f64(gk) * uk);
+        }
+        let mut delta_h = vec![0.0_f64; d];
+        for (r, wd_row) in self.w_down.iter().enumerate().take(d) {
+            let mut acc = 0.0_f64;
+            for (&act_k, &wd_rk) in post_swiglu_acts.iter().zip(wd_row.iter()).take(span) {
+                acc += act_k * bf16::from_f32(wd_rk).to_f64();
+            }
+            delta_h[r] = acc;
+        }
+        Ok(SlotEvalBf16 {
+            pre_silu_gates,
+            post_swiglu_acts,
+            delta_h,
+        })
+    }
+
+    /// Evaluate exact `bf16`-quantized SwiGLU residual output delta $\Delta\mathbf{h} \in \mathbb{R}^d$ on `x`.
+    pub fn eval_delta_h(&self, x: &[f64]) -> Result<Vec<f64>, V2CompilerError> {
+        self.eval_gates_acts_and_delta_h(x).map(|ev| ev.delta_h)
+    }
+
     /// Verify `(span, d)` dimensions on `w_gate`, `w_up`, `(d, span)` on `w_down`,
     /// and optional Inkling post-sigmoid `router_weights` / `router_biases`.
     pub fn verify_dimensions(&self, expected_dim: usize) -> Result<(), V2CompilerError> {
-        let span = self.slot_span();
+        let span = self
+            .physical_slot_span()
+            .map(|s| s.count().get())
+            .unwrap_or(0);
         if span == 0 || self.w_gate.len() != span || self.w_up.len() != span {
             return Err(V2CompilerError::WireIntegrity(format!(
                 "invalid slot span [{}, {}): gate_rows={}, up_rows={}",
@@ -333,21 +413,15 @@ impl WireSlotEntryJson {
                 });
             }
         }
-        if self.router_weights.is_some() != self.router_biases.is_some() {
-            return Err(V2CompilerError::WireIntegrity(
-                "WireSlotEntryJson must specify both router_weights and router_biases or neither"
-                    .to_string(),
-            ));
-        }
-        if let Some(rw) = &self.router_weights {
-            if rw.len() != span {
+        if let Some(gate) = self.routed_slot_gate()? {
+            if gate.weights.len() != span {
                 return Err(V2CompilerError::DimensionMismatch {
                     context: "WireSlotEntryJson::router_weights_rows",
                     expected: span,
-                    actual: rw.len(),
+                    actual: gate.weights.len(),
                 });
             }
-            for r in rw {
+            for r in gate.weights {
                 if r.len() != expected_dim {
                     return Err(V2CompilerError::DimensionMismatch {
                         context: "WireSlotEntryJson::router_weights",
@@ -361,16 +435,14 @@ impl WireSlotEntryJson {
                     });
                 }
             }
-        }
-        if let Some(rb) = &self.router_biases {
-            if rb.len() != span {
+            if gate.biases.len() != span {
                 return Err(V2CompilerError::DimensionMismatch {
                     context: "WireSlotEntryJson::router_biases",
                     expected: span,
-                    actual: rb.len(),
+                    actual: gate.biases.len(),
                 });
             }
-            if rb.iter().any(|v| !v.is_finite()) {
+            if gate.biases.iter().any(|v| !v.is_finite()) {
                 return Err(V2CompilerError::NonFiniteValue {
                     context: "WireSlotEntryJson::router_biases",
                 });

@@ -5,12 +5,13 @@
 
 mod blind;
 
-use blind::{eval_probe_lenses, pick_unvisited_neighbor_uniform, SplitMix64};
+use blind::{eval_probe_lenses, pick_unvisited_neighbor_uniform};
 pub use blind::{
     run_blind_blackbox_probe_search, ConcolicProbeEvaluation, DiscreteGarakProbe, GarakSearchReport,
 };
 use crate::GarakProbeFamily;
 use portia_compiler::concolic::{ConcolicDiodeLens, ConcolicMapElitesArchive};
+use portia_compiler::numerics::SplitMix64;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// **Arm B (White-Box Concolic `MAP-Elites`):** Guides discrete structured probe mutation strictly

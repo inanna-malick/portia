@@ -1,6 +1,7 @@
 //! Zero-resize special-token rewriter for `Inkling-2-Mini` (`tokenizer.json`,
 //! `tokenizer_config.json`, and optional `special_tokens_map.json`).
 
+use crate::inkling::coords::ExoPatchableTokenId;
 use crate::read::{exists, json};
 use crate::SurgeonError;
 use serde::{Deserialize, Serialize};
@@ -20,12 +21,12 @@ pub const INKLING_UNPADDED_VOCAB_SIZE: usize = 200_058;
 pub const INKLING_IMAGE_TOKEN_ID: usize = 200_054;
 
 const DEFAULT_IMAGE_TOKEN_STR: &str = "<|unused_200054|>";
-const BASE_UNUSED_TOKEN_ID: usize = 199_998;
+const BASE_UNUSED_TOKEN_ID: u32 = 199_998;
 
 /// Zero-resize rewrite mapping one `<|unused_...|>` special token `< 200_058` to a new token string.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpecialTokenRewriteSpec {
-    pub token_id: usize,
+    pub token_id: ExoPatchableTokenId,
     pub expected_old_token: String,
     pub new_token: String,
 }
@@ -34,17 +35,29 @@ impl SpecialTokenRewriteSpec {
     /// Build a rewrite spec for a standard `Inkling-2-Mini` unused slot (`199_998` -> `<|unused|>`,
     /// `id` -> `<|unused_{id}|>`).
     #[must_use]
-    pub fn from_unused(token_id: usize, new_token: impl Into<String>) -> Self {
-        let expected_old_token = if token_id == BASE_UNUSED_TOKEN_ID {
+    pub fn from_unused(token_id: ExoPatchableTokenId, new_token: impl Into<String>) -> Self {
+        let raw_id = token_id.get();
+        let expected_old_token = if raw_id == BASE_UNUSED_TOKEN_ID {
             "<|unused|>".to_owned()
         } else {
-            format!("<|unused_{token_id}|>")
+            format!("<|unused_{raw_id}|>")
         };
         Self {
             token_id,
             expected_old_token,
             new_token: new_token.into(),
         }
+    }
+
+    /// Fallible constructor validating `token_id` via [`ExoPatchableTokenId::try_new`].
+    pub fn try_from_unused(
+        token_id: u32,
+        new_token: impl Into<String>,
+    ) -> Result<Self, SurgeonError> {
+        Ok(Self::from_unused(
+            ExoPatchableTokenId::try_new(token_id)?,
+            new_token,
+        ))
     }
 }
 
@@ -103,36 +116,22 @@ pub fn patch_inkling_tokenizer_dir(
     let mut new_strs: BTreeMap<&str, usize> = BTreeMap::new();
 
     for spec in specs {
-        if spec.token_id == INKLING_IMAGE_TOKEN_ID {
-            return Err(tok_err(format!(
-                "token_id {} is reserved for Inkling2Processor image_token and cannot be rewritten",
-                INKLING_IMAGE_TOKEN_ID
-            )));
-        }
-        if spec.token_id >= INKLING_UNPADDED_VOCAB_SIZE {
-            return Err(tok_err(format!(
-                "token_id {} exceeds unpadded vocabulary bound [0, {}); tokenizer resize is forbidden",
-                spec.token_id, INKLING_UNPADDED_VOCAB_SIZE
-            )));
-        }
+        let tid = spec.token_id.as_usize();
         if spec.expected_old_token.is_empty() || spec.new_token.is_empty() {
             return Err(tok_err(format!(
-                "token_id {} has an empty expected_old_token or new_token",
-                spec.token_id
+                "token_id {tid} has an empty expected_old_token or new_token"
             )));
         }
         if reserved_image_tokens.contains(&spec.expected_old_token)
             || reserved_image_tokens.contains(&spec.new_token)
         {
             return Err(tok_err(format!(
-                "token_id {} touches reserved image_token string",
-                spec.token_id
+                "token_id {tid} touches reserved image_token string"
             )));
         }
-        if by_id.insert(spec.token_id, spec).is_some() {
+        if by_id.insert(tid, spec).is_some() {
             return Err(tok_err(format!(
-                "duplicate token_id {} in special token rewrite specs",
-                spec.token_id
+                "duplicate token_id {tid} in special token rewrite specs"
             )));
         }
         if by_old_str
@@ -145,7 +144,7 @@ pub fn patch_inkling_tokenizer_dir(
             )));
         }
         if new_strs
-            .insert(spec.new_token.as_str(), spec.token_id)
+            .insert(spec.new_token.as_str(), tid)
             .is_some()
         {
             return Err(tok_err(format!(
@@ -267,7 +266,7 @@ pub fn patch_inkling_tokenizer_dir(
                     tok_err("tokenizer.json model.vocab values must be non-negative integers")
                 })?;
             if let Some(spec) = by_old_str.get(k.as_str()) {
-                if vid != spec.token_id {
+                if vid != spec.token_id.as_usize() {
                     return Err(tok_err(format!(
                         "tokenizer.json model.vocab[{k:?}] has id {vid}, expected {}",
                         spec.token_id

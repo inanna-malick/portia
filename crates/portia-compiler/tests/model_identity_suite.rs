@@ -232,7 +232,7 @@ fn checkpoint_provenance_rust_python_byte_framing_parity_and_missing_shard_guard
         .parent()
         .and_then(Path::parent)
         .expect("workspace root");
-    let script_path = repo_root.join("scripts/garak_lab/eval_lib.py");
+    let script_path = repo_root.join("scripts/garak_lab/scoring/eval_lib.py");
     let mock_cli = dir.path().join("mock_portia_cli.sh");
     let key_str = serde_json::to_string(&rust_key).unwrap();
     std::fs::write(&mock_cli, format!("#!/bin/sh\nprintf '%s\\n' '{key_str}'\n")).unwrap();
@@ -242,9 +242,19 @@ fn checkpoint_provenance_rust_python_byte_framing_parity_and_missing_shard_guard
         std::fs::set_permissions(&mock_cli, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    let py_code = "import json, pathlib, runpy, sys\nlib = runpy.run_path(sys.argv[1])\nprint(json.dumps(lib['compute_checkpoint_compatibility_fingerprint'](pathlib.Path(sys.argv[2]), 'bfloat16')))\n";
+    let scripts_dir = repo_root.join("scripts");
+    let py_code = concat!(
+        "import json, pathlib, runpy, sys, types\n",
+        "scripts_dir = pathlib.Path(sys.argv[1]).parents[2]\n",
+        "pkg = types.ModuleType('worker_common')\n",
+        "pkg.__path__ = [str(scripts_dir / 'worker_common')]\n",
+        "sys.modules['worker_common'] = pkg\n",
+        "lib = runpy.run_path(sys.argv[1])\n",
+        "print(json.dumps(lib['compute_checkpoint_compatibility_fingerprint'](pathlib.Path(sys.argv[2]), 'bfloat16')))\n",
+    );
     let out = Command::new("python3")
         .env("PORTIA_CLI_BIN", &mock_cli)
+        .env("PYTHONPATH", &scripts_dir)
         .args(["-c", py_code])
         .arg(&script_path)
         .arg(dir.path())

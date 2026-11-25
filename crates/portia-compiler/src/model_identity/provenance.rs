@@ -1,7 +1,6 @@
 //! Local HF snapshot provenance & 3-way compatibility checks (`capture <-> cartridge <-> runtime`).
 
 use super::{is_unpatched_base_cartridge_sentinel, resolve_model_family, ModelIdentityError};
-use crate::error::V2CompilerError;
 use crate::wire::{WireCartridgeManifestJson, WireSiteCartridgeManifestJson};
 use anyhow::{Context, Result};
 use portia_core::{
@@ -99,13 +98,6 @@ pub enum SnapshotProvenanceError {
     },
 }
 
-/// Optional provenance attestation fields layered alongside [`WireCartridgeManifestJson`].
-#[derive(Deserialize)]
-struct CartridgeCompatibilityEnvelope {
-    #[serde(default)]
-    provenance_record: Option<ArtifactProvenanceRecord>,
-}
-
 fn infer_snapshot_revision(path: &Path) -> Option<String> {
     let name = path.file_name()?.to_str()?;
     let parent = path.parent()?.file_name()?.to_str()?;
@@ -201,21 +193,29 @@ pub fn inspect_cartridge(
         Site(Box<WireSiteCartridgeManifestJson>),
     }
 
-    let (parsed_kind, artifact_family, cart_compat, cart_rev_opt) =
+    let (parsed_kind, artifact_family, cart_compat, cart_prov_rec, cart_rev_opt) =
         match WireCartridgeManifestJson::from_json_str(raw_str) {
             Ok(manifest) => {
                 let fam = manifest.model_family()?.map(str::to_string);
                 let compat = manifest.checkpoint_compatibility.clone();
+                let prov_rec = manifest.provenance_record.clone();
                 let rev = manifest
                     .header
                     .as_ref()
                     .and_then(|h| h.checkpoint_revision.clone());
-                (ParsedManifestKind::Layer(Box::new(manifest)), fam, compat, rev)
+                (
+                    ParsedManifestKind::Layer(Box::new(manifest)),
+                    fam,
+                    compat,
+                    prov_rec,
+                    rev,
+                )
             }
             Err(layer_err) => match WireSiteCartridgeManifestJson::from_json_str(raw_str) {
                 Ok(site_manifest) => {
                     let fam = site_manifest.model_family()?.map(str::to_string);
                     let compat = site_manifest.checkpoint_compatibility.clone();
+                    let prov_rec = site_manifest.provenance_record.clone();
                     let rev = site_manifest
                         .header
                         .as_ref()
@@ -224,6 +224,7 @@ pub fn inspect_cartridge(
                         ParsedManifestKind::Site(Box::new(site_manifest)),
                         fam,
                         compat,
+                        prov_rec,
                         rev,
                     )
                 }
@@ -234,13 +235,7 @@ pub fn inspect_cartridge(
                 }
             },
         };
-    let probe: CartridgeCompatibilityEnvelope = serde_json::from_slice(&bytes).map_err(|e| {
-        V2CompilerError::WireIntegrity(format!(
-            "Failed to deserialize cartridge provenance envelope at {}: {e}",
-            cartridge.display()
-        ))
-    })?;
-    let has_compat_attestation = probe.provenance_record.is_some() || cart_compat.is_some();
+    let has_compat_attestation = cart_prov_rec.is_some() || cart_compat.is_some();
     result.compatibility_key = match compat_res {
         Some(Ok(key)) => Some(Box::new(key)),
         Some(Err(err)) if !options.allow_cartridge_model_mismatch && has_compat_attestation => {
@@ -289,7 +284,7 @@ pub fn inspect_cartridge(
             }
         }
         if let Some(runtime_key) = result.compatibility_key.as_deref() {
-            if let Some(record) = &probe.provenance_record {
+            if let Some(record) = &cart_prov_rec {
                 let cart_key = record
                     .attestation()
                     .require_compatibility()

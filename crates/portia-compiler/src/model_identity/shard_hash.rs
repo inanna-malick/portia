@@ -114,16 +114,7 @@ pub fn compute_snapshot_compatibility_key(
         );
     }
 
-    let mut shard_names: Vec<String> = std::fs::read_dir(snapshot_dir)?
-        .filter_map(Result::ok)
-        .filter(|e| e.path().is_file())
-        .filter_map(|e| {
-            e.file_name()
-                .into_string()
-                .ok()
-                .filter(|n| n.ends_with(".safetensors"))
-        })
-        .collect();
+    let mut shard_names = safetensors_surgeon::discover_safetensors_shards(snapshot_dir)?;
     for req in required_shards {
         if !shard_names.contains(&req) {
             shard_names.push(req);

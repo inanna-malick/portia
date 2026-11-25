@@ -1741,7 +1741,7 @@ impl SkeletonSurgerySpec {
     ) -> Result<Self, InklingCompilerError> {
         let mut sites = Vec::with_capacity(alcoves.len());
         for a in alcoves {
-            let site = LoopSiteCoord::new(LayerIndex::new(a.layer_index), VisitIndex::new(0));
+            let site = LoopSiteCoord::new(LayerIndex::new(a.layer_index.get()), VisitIndex::new(0));
             let r_row: Vec<f64> = a.router_row.iter().map(|&v| f64::from(v)).collect();
             let r_bias = f64::from(a.router_bias);
             match &a.payload {
@@ -1753,7 +1753,7 @@ impl SkeletonSurgerySpec {
                     sites.push(SkeletonSiteAuditSpec {
                         label: format!("L{}.e{}", a.layer_index, a.expert_index),
                         site,
-                        replaced_expert_index: Some(a.expert_index),
+                        replaced_expert_index: Some(a.expert_index.as_usize()),
                         router_row: Some(r_row),
                         router_bias: Some(r_bias),
                         w_gate: w_gate.iter().map(|&v| f64::from(v)).collect(),
@@ -1794,7 +1794,7 @@ impl SkeletonSurgerySpec {
                         sites.push(SkeletonSiteAuditSpec {
                             label: format!("L{}.e{}[{}]", a.layer_index, a.expert_index, s),
                             site,
-                            replaced_expert_index: Some(a.expert_index),
+                            replaced_expert_index: Some(a.expert_index.as_usize()),
                             router_row: Some(r_row.clone()),
                             router_bias: Some(r_bias),
                             w_gate: wg_s,
@@ -1876,7 +1876,7 @@ impl SkeletonSurgerySpec {
     ) -> Result<Self, InklingCompilerError> {
         let mut sites = Vec::new();
         for exp in &plan.appended_experts {
-            let site = LoopSiteCoord::new(LayerIndex::new(exp.layer_idx), VisitIndex::new(0));
+            let site = LoopSiteCoord::new(exp.layer_idx, VisitIndex::new(0));
             let r_row: Vec<f64> = exp.router_weight.iter().map(|&v| f64::from(v)).collect();
             let r_bias = f64::from(exp.router_bias);
             for slot in &exp.slots {

@@ -6,7 +6,6 @@ use crate::inkling::alcove::{
     L23AttentionGeodesicPatchSpec,
 };
 use crate::inkling::mxfp8::{quantize_mxfp8_1x32_into, MXFP8_BLOCK_SIZE, MXFP8_NEUTRAL_SCALE_E8M0};
-use crate::inkling::tokenizer::{INKLING_IMAGE_TOKEN_ID, INKLING_UNPADDED_VOCAB_SIZE};
 use crate::read::load_checkpoint_headers;
 use crate::{
     CheckpointPatchPlan, ConfigNumExpertsUpdate, OutputStrategy, RawSliceFill, RowFill,
@@ -119,10 +118,10 @@ pub(super) enum ResolvedGateUpPacking {
     InterleavedPairs,
 }
 
-/// Untied zero-resize vocabulary row replacement (`token_id < 200_058`, `token_id != 200_054`).
-#[derive(Debug, Clone, PartialEq)]
+/// Untied zero-resize vocabulary row replacement (`token_id < 200_058`, `token_id != 200_054` enforced by [`crate::inkling::ExoPatchableTokenId`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VocabRowPatchSpec {
-    pub token_id: usize,
+    pub token_id: crate::inkling::ExoPatchableTokenId,
     /// Replacement row in `embed.weight` / `embed_tokens.weight` (`len == hidden_size`).
     pub embed_row: Vec<f32>,
     /// Optional replacement row in `unembed.weight` / `lm_head.weight` (`len == hidden_size`).
@@ -542,29 +541,17 @@ pub(super) fn lower_vocab_patches(
     let mut unembed_rows_by_idx = BTreeMap::new();
 
     for vp in vocab_patches {
-        if vp.token_id == INKLING_IMAGE_TOKEN_ID {
-            return Err(SurgeonError::ConfigMismatch(format!(
-                "VocabRowPatchSpec token_id {} is reserved for Inkling2Processor image_token",
-                INKLING_IMAGE_TOKEN_ID
-            )));
-        }
-        if vp.token_id >= INKLING_UNPADDED_VOCAB_SIZE {
-            return Err(SurgeonError::RowIndexOutOfBounds {
-                name: embed_key.to_owned(),
-                row_index: vp.token_id,
-                num_rows: INKLING_UNPADDED_VOCAB_SIZE,
-            });
-        }
+        let tid = vp.token_id.as_usize();
         if !seen_tokens.insert(vp.token_id) {
             return Err(SurgeonError::ConfigMismatch(format!(
                 "duplicate VocabRowPatchSpec for token_id={}",
                 vp.token_id
             )));
         }
-        if vp.token_id >= *embed_rows {
+        if tid >= *embed_rows {
             return Err(SurgeonError::RowIndexOutOfBounds {
                 name: embed_key.to_owned(),
-                row_index: vp.token_id,
+                row_index: tid,
                 num_rows: *embed_rows,
             });
         }
@@ -578,16 +565,16 @@ pub(super) fn lower_vocab_patches(
                     actual: vp.embed_row.len(),
                 });
             }
-            check_finite_slice(embed_key, &vp.embed_row, hidden_size, vp.token_id)?;
+            check_finite_slice(embed_key, &vp.embed_row, hidden_size, tid)?;
         }
-        embed_rows_by_idx.insert(vp.token_id, vp.embed_row);
+        embed_rows_by_idx.insert(tid, vp.embed_row);
 
         if let Some(u_row) = vp.unembed_row {
             let u_rows = unembed_rows_opt.expect("checked needs_unembed");
-            if vp.token_id >= u_rows {
+            if tid >= u_rows {
                 return Err(SurgeonError::RowIndexOutOfBounds {
                     name: unembed_key.to_owned(),
-                    row_index: vp.token_id,
+                    row_index: tid,
                     num_rows: u_rows,
                 });
             }
@@ -599,9 +586,9 @@ pub(super) fn lower_vocab_patches(
                         actual: u_row.len(),
                     });
                 }
-                check_finite_slice(unembed_key, &u_row, hidden_size, vp.token_id)?;
+                check_finite_slice(unembed_key, &u_row, hidden_size, tid)?;
             }
-            unembed_rows_by_idx.insert(vp.token_id, u_row);
+            unembed_rows_by_idx.insert(tid, u_row);
         }
     }
 

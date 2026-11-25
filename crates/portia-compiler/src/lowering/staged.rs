@@ -138,6 +138,7 @@ fn build_partial_stage_manifest(
         }),
         model_id: Some(geom.model_id.clone()),
         checkpoint_compatibility: None,
+        provenance_record: None,
         base_intermediate_size: geom.base_intermediate_size,
         widened_slots: geom.widened_slot_capacity,
         banks,

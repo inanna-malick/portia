@@ -11,18 +11,14 @@ pub mod sod;
 pub mod stratify;
 pub mod subspace;
 
-pub use checkpoint::{
-    hf_cache, io as safetensors_io, qwen_config, qwen_geometry as qwen_checkpoint,
-    rows as safetensors_rows, wu_svd,
-};
-pub use eval::{deltanet as deltanet_eval, gqa as gqa_eval};
+pub use checkpoint::{hf_cache, io as safetensors_io, qwen_config};
+pub use eval::deltanet as deltanet_eval;
 
 use crate::error::V2CompilerError;
 pub use crate::numerics::activation_sidecar::{
-    canonicalize_zero_f64, read_activation_sidecar, write_f64_activation_sidecar,
-    write_f64_row_matrices_sidecar,
+    canonicalize_zero_f64, read_activation_sidecar, write_f64_row_matrices_sidecar,
 };
-use crate::numerics::subspace::OrthonormalSubspace;
+pub use crate::numerics::subspace::OrthonormalSubspace;
 use faer::Mat;
 use half::bf16;
 use serde::{Deserialize, Serialize};
@@ -316,4 +312,63 @@ pub fn rotate_chordal_submerged(
         h_new[i] = c * h[i] + delta_tan[i];
     }
     (h_new, delta_tan)
+}
+
+/// Deterministic zero-dependency 64-bit `SplitMix64` PRNG shared across `sham_c1` nullspace
+/// controls and `MAP-Elites` boundary explorers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SplitMix64 {
+    state: u64,
+}
+
+impl SplitMix64 {
+    #[inline]
+    #[must_use]
+    pub const fn new(seed: u64) -> Self {
+        Self {
+            state: seed.wrapping_add(0x9E37_79B9_7F4A_7C15),
+        }
+    }
+
+    #[inline]
+    pub fn next_u64(&mut self) -> u64 {
+        let mut z = self.state;
+        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    #[inline]
+    pub fn next_usize(&mut self, bound: usize) -> usize {
+        if bound <= 1 {
+            0
+        } else {
+            (self.next_u64() % (bound as u64)) as usize
+        }
+    }
+
+    #[inline]
+    pub fn next_f64(&mut self) -> f64 {
+        ((self.next_u64() >> 11) as f64) * (1.0 / ((1_u64 << 53) as f64))
+    }
+
+    #[inline]
+    pub fn next_open_unit(&mut self) -> f64 {
+        self.next_f64().clamp(1e-15, 1.0 - 1e-15)
+    }
+
+    /// Sample `len` independent standard normal $\mathcal{N}(0, 1)$ variates via Box-Muller.
+    pub fn randn_vec(&mut self, len: usize) -> Vec<f64> {
+        let mut out = Vec::with_capacity(len);
+        while out.len() < len {
+            let r = (-2.0 * self.next_open_unit().ln()).sqrt();
+            let phi = std::f64::consts::TAU * self.next_open_unit();
+            out.push(r * phi.cos());
+            if out.len() < len {
+                out.push(r * phi.sin());
+            }
+        }
+        out
+    }
 }

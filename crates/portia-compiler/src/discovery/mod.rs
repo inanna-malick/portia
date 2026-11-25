@@ -7,8 +7,6 @@
 pub mod epistemic;
 pub mod gqa_bus;
 
-pub use epistemic::{self as epistemic_codebook, ops as epistemic_ops, types as epistemic_types};
-
 use crate::error::V2CompilerError;
 use crate::numerics::subspace::OrthonormalSubspace;
 use crate::numerics::{dot_f64, normalize_unit_vec, rms_norm_slice, silu_f64, StateMatrix};
