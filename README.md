@@ -59,7 +59,7 @@ The runtime pairs a weight bank with a grammar in a `SpanCartridge`. The weights
 
 ## What has been measured
 
-Three archived held-out reports record 31/120 completed tasks for 0.8B, 44/120 for 2B and 47/87 for 4B. The runs shared 24 cold-start tasks, with 3, 5 and 12 successes respectively. The 4B run explored fewer follow-ups, so the overall percentages cover different task sets. Each report identifies the evaluated cartridge. [0.8B report](docs/eval_data/0.8B_data.md) · [2B report](docs/eval_data/2B_data.md) · [4B report](docs/eval_data/4B_data.md)
+On the matched `220`-node Three-Act `WorldPartition::HeldOutEval` procedural SQL benchmark (`seed = 254679215116566`, `36` unseen SQLite worlds across `Early Game`, `Main Game`, and `X-Hard`, `0` SFT, `0` RL, `0` system prompt), the shipped Fisher-compiled `v3` cartridges lift `Qwen/Qwen3.5-2B-Base` (`0cc3c645...`) from `3/220` (`1.4%`) to **`61/220` (`27.7%`, $p = 6.94 \times 10^{-18}$)** and `Qwen/Qwen3.5-4B-Base` (`9cfd696f...`) from `0/220` (`0.0%`) to **`93/220` (`42.3%`, $p = 2.02 \times 10^{-28}$)**, alongside `6/220` (`2.7%`) to **`38/220` (`17.3%`)** on `Qwen/Qwen3.5-0.8B-Base` (`7220e336...` Gate-2 Round-1 cartridge; shipped `60f1c0ce...` is a subsequent `08b_r2` Gate-1 recompile): [Three-Act 220-node archive](docs/eval_data/three_act_220n/README.md) · [manifest & per-node verdicts](docs/eval_data/three_act_220n/manifest_and_per_node_verdicts.json). Earlier `8`-world (`120`/`87`-node) historical runs remain archived separately ([0.8B 8-world](docs/eval_data/0.8B_data.md) · [2B 8-world](docs/eval_data/2B_data.md) · [4B 8-world](docs/eval_data/4B_data.md)).
 
 ## Source map (`14` workspace crates)
 

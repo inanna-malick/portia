@@ -21,6 +21,9 @@ from __future__ import annotations
 from contextlib import ExitStack
 import json
 from pathlib import Path
+import re
+import types
+from types import SimpleNamespace
 from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
 import matplotlib
@@ -434,6 +437,431 @@ def discover_differential_branch_pairs(
     return combined[: max(1, top_k)]
 
 
+def _load_cartridge_manifest_fail_closed(cart_path: Optional[str]) -> Optional[Dict[str, Any]]:
+    """
+    Load a `WireCartridgeManifestJson` fail-closed: returns `None` only when `cart_path` is empty
+    or explicitly `"none"` / `"stock"`. Raises `FileNotFoundError` if a non-stock path is missing.
+    """
+    if not cart_path:
+        return None
+    norm = str(cart_path).strip()
+    if not norm or norm.lower() in ("none", "stock"):
+        return None
+    p = Path(norm)
+    if not p.is_file():
+        raise FileNotFoundError(
+            f"Cartridge manifest does not exist (refusing to run Base W_0 under a Cartridge label): {norm}"
+        )
+    return json.loads(p.read_text(encoding="utf-8"))
+
+
+_TURN_BLOCK_RE = re.compile(
+    r"<\|im_start\|>user\n(?P<user_body>.*?)<\|im_end\|>\n"
+    r"|<\|im_start\|>assistant\n<think>\n\[MODE:\s*(?P<mode>[A-Z]+)\]"
+    r"(?P<plan>\nPlan:[^\n]*\n)?"
+    r"(?P<payload></think>\n<(?P<tag>sql|result|to_user)>\n.*?\n)?"
+    r"(?P<close></(?:sql|result|to_user)><\|im_end\|>\n)?",
+    re.DOTALL,
+)
+
+
+def _segment_wire_text_into_spans(
+    wire_text: str, *, cursor_bank: str = "OrientTrunk"
+) -> List[BranchWireSpan]:
+    """Reconstruct `[t_0, t_e)` `BranchWireSpan` boundaries from raw Qwen ChatML wire text."""
+    if not wire_text:
+        return []
+    spans: List[BranchWireSpan] = []
+    pos = 0
+    for m in _TURN_BLOCK_RE.finditer(wire_text):
+        if m.start() > pos:
+            rem_pre = wire_text[pos : m.start()]
+            spans.append(BranchWireSpan("Base", "Base", rem_pre, "other_framing"))
+        if m.group("user_body") is not None:
+            full_u = m.group(0)
+            body = m.group("user_body")
+            if body.lstrip().startswith("<tool_response>"):
+                spans.append(BranchWireSpan("Prefill:ToolObs", "Prefill:ToolObs", full_u, "tool_obs"))
+            else:
+                role = "user_prompt" if not any(s.span_role == "user_prompt" for s in spans) else "ancestor_room"
+                spans.append(BranchWireSpan("Prefill:User", "Prefill:User", full_u, role))
+        else:
+            raw_m = (m.group("mode") or "").capitalize()
+            canon = MODE_CANONICAL.get(raw_m.lower(), raw_m)
+            orient_txt = f"{TURN_OPEN_PREFILL} {m.group('mode')}]"
+            spans.append(BranchWireSpan("OrientTrunk", "OrientTrunk", orient_txt, "orient"))
+            if m.group("plan"):
+                pb = f"ModePlan:{canon}"
+                spans.append(BranchWireSpan(pb, pb, m.group("plan"), "plan"))
+            if m.group("payload"):
+                pyb = f"ModePayload:{canon}"
+                spans.append(BranchWireSpan(pyb, pyb, m.group("payload"), "payload"))
+            if m.group("close"):
+                spans.append(BranchWireSpan("Base", "Base", m.group("close"), "close"))
+        pos = m.end()
+    if pos < len(wire_text):
+        tail = wire_text[pos:]
+        if tail.startswith(TURN_OPEN_PREFILL) and cursor_bank != "OrientTrunk":
+            head_len = tail.find("\n</think>\n")
+            if head_len > 0:
+                nl_plan = tail.find("\nPlan:")
+                if 0 < nl_plan < head_len:
+                    m_hdr = tail[:nl_plan]
+                    m_match = re.match(r"<\|im_start\|>assistant\n<think>\n\[MODE:\s*([A-Z]+)\]", m_hdr)
+                    c_m = MODE_CANONICAL.get(m_match.group(1).lower(), m_match.group(1).capitalize()) if m_match else "Read"
+                    spans.append(BranchWireSpan("OrientTrunk", "OrientTrunk", m_hdr, "orient"))
+                    spans.append(BranchWireSpan(f"ModePlan:{c_m}", f"ModePlan:{c_m}", tail[nl_plan : head_len + 1], "plan"))
+                    spans.append(BranchWireSpan(cursor_bank, cursor_bank, tail[head_len + 1 :], "cursor"))
+                else:
+                    spans.append(BranchWireSpan(cursor_bank, cursor_bank, tail, "cursor"))
+            else:
+                spans.append(BranchWireSpan(cursor_bank, cursor_bank, tail, "cursor"))
+        else:
+            spans.append(BranchWireSpan(cursor_bank, cursor_bank, tail, "cursor"))
+    return spans or [BranchWireSpan(cursor_bank, cursor_bank, wire_text, "cursor")]
+
+
+def _slice_tail_token_spans(
+    token_spans: Sequence[Tuple[str, str, List[int]]], max_tokens: int
+) -> List[Tuple[str, str, List[int]]]:
+    """Keep up to the last `max_tokens` tokens while preserving exact per-span boundaries."""
+    if max_tokens <= 0 or not token_spans:
+        return list(token_spans)
+    rem = max_tokens
+    kept_rev: List[Tuple[str, str, List[int]]] = []
+    for req_bank, role, ids in reversed(token_spans):
+        if rem <= 0:
+            break
+        if len(ids) <= rem:
+            kept_rev.append((req_bank, role, list(ids)))
+            rem -= len(ids)
+        else:
+            kept_rev.append((req_bank, role, list(ids[-rem:])))
+            rem = 0
+    kept_rev.reverse()
+    return kept_rev
+
+
+def _resolve_token_spans(
+    tokenizer: Any,
+    wire_text: str,
+    spans: Optional[Sequence[BranchWireSpan]],
+    *,
+    max_tokens: int,
+    cursor_bank: str = "OrientTrunk",
+) -> List[Tuple[str, str, List[int]]]:
+    raw_spans = list(spans) if spans else _segment_wire_text_into_spans(wire_text, cursor_bank=cursor_bank)
+    tok_spans: List[Tuple[str, str, List[int]]] = []
+    for sp in raw_spans:
+        ids = tokenizer.encode(sp.text, add_special_tokens=False)
+        if ids:
+            tok_spans.append((sp.requested_bank, sp.span_role, ids))
+    if tok_spans and cursor_bank and tok_spans[-1][0] != cursor_bank and spans is None:
+        rb, rl, rids = tok_spans[-1]
+        del rb
+        tok_spans[-1] = (cursor_bank, rl, rids)
+    return _slice_tail_token_spans(tok_spans, max_tokens)
+
+
+def _upgrade_cache_grad_safe(pkv: Any) -> Any:
+    """Make `DynamicCache` linear-attention recurrent updates out-of-place for `autograd.backward`."""
+    if pkv is None:
+        return None
+    if hasattr(pkv, "activate_past_recording"):
+        pkv.activate_past_recording()
+    for ly in getattr(pkv, "layers", []):
+        if hasattr(ly, "record_past"):
+            ly.record_past = True
+        if hasattr(ly, "update_recurrent_state"):
+            def _upd_rec(self_ly: Any, rec: torch.Tensor, state_idx: int = 0, **_kw: Any) -> torch.Tensor:
+                if not self_ly.is_recurrent_states_initialized[state_idx]:
+                    self_ly.recurrent_states[state_idx] = rec.clone()
+                    self_ly.is_recurrent_states_initialized[state_idx] = True
+                else:
+                    self_ly.recurrent_states[state_idx] = rec
+                return self_ly.recurrent_states[state_idx]
+
+            ly.update_recurrent_state = types.MethodType(_upd_rec, ly)
+    return pkv
+
+
+def _make_grad_safe_dynamic_cache(model: torch.nn.Module) -> Any:
+    try:
+        from transformers import DynamicCache
+        from .scopes.head_and_patchscope import _resolve_language_config
+
+        cfg = _resolve_language_config(model)
+        return _upgrade_cache_grad_safe(DynamicCache(config=cfg))
+    except Exception:
+        return None
+
+
+def _mount_bank_grad_safe(
+    mounter: CartridgeBankMounter,
+    manifest: Optional[Dict[str, Any]],
+    req_bank: str,
+    active_bank: Optional[str],
+) -> str:
+    bank = resolve_fallback_bank_key(req_bank, manifest.get("banks", {})) if manifest else "Base"
+    if manifest and bank != active_bank:
+        if torch.is_grad_enabled():
+            for blk in mounter.layers:
+                mlp = blk.mlp
+                for attr in ("gate_proj", "up_proj", "down_proj"):
+                    proj = getattr(mlp, attr)
+                    proj.weight = torch.nn.Parameter(proj.weight.detach().clone(), requires_grad=False)
+        mounter.mount(bank)
+    return bank
+
+
+def _run_token_sliced_mlp_fallback(
+    model: torch.nn.Module,
+    mounter: CartridgeBankMounter,
+    manifest: Optional[Dict[str, Any]],
+    token_spans: Sequence[Tuple[str, str, List[int]]],
+    *,
+    inputs_embeds: Optional[torch.Tensor] = None,
+    input_ids: Optional[torch.Tensor] = None,
+    output_hidden_states: bool = False,
+    logits_to_keep: Optional[int] = None,
+) -> Any:
+    """Fallback for toy test models whose `forward()` returns `past_key_values=None`."""
+    if not manifest or len(token_spans) <= 1:
+        if manifest and token_spans:
+            _mount_bank_grad_safe(mounter, manifest, token_spans[-1][0], None)
+        kw: Dict[str, Any] = {"use_cache": False}
+        if output_hidden_states:
+            kw["output_hidden_states"] = True
+        if logits_to_keep is not None:
+            kw["logits_to_keep"] = logits_to_keep
+        if inputs_embeds is not None:
+            return model(inputs_embeds=inputs_embeds, **kw)
+        return model(input_ids=input_ids, **kw)
+
+    ranges: List[Tuple[int, int, str]] = []
+    cur = 0
+    banks_map = manifest.get("banks", {})
+    for req_b, _rl, s_ids in token_spans:
+        nxt = cur + len(s_ids)
+        ranges.append((cur, nxt, resolve_fallback_bank_key(req_b, banks_map)))
+        cur = nxt
+
+    layers = _get_layers(model)
+    orig_forwards = [blk.mlp.forward for blk in layers]
+    try:
+        for li, blk in enumerate(layers):
+            mlp_mod = blk.mlp
+            orig_fn = orig_forwards[li]
+
+            def _make_sliced_mlp(m_mod: Any, fn_orig: Any) -> Any:
+                def _sliced_fwd(x: torch.Tensor) -> torch.Tensor:
+                    if x.shape[1] != cur:
+                        return fn_orig(x)
+                    pieces: List[torch.Tensor] = []
+                    active_b: Optional[str] = None
+                    for lo_s, hi_s, b_s in ranges:
+                        active_b = _mount_bank_grad_safe(mounter, manifest, b_s, active_b)
+                        pieces.append(fn_orig(x[:, lo_s:hi_s, :]))
+                    return torch.cat(pieces, dim=1)
+
+                return _sliced_fwd
+
+            mlp_mod.forward = _make_sliced_mlp(mlp_mod, orig_fn)
+
+        kw_f: Dict[str, Any] = {"use_cache": False}
+        if output_hidden_states:
+            kw_f["output_hidden_states"] = True
+        if logits_to_keep is not None:
+            kw_f["logits_to_keep"] = logits_to_keep
+        if inputs_embeds is not None:
+            out = model(inputs_embeds=inputs_embeds, **kw_f)
+        else:
+            out = model(input_ids=input_ids, **kw_f)
+    finally:
+        for blk, orig_fn in zip(layers, orig_forwards):
+            blk.mlp.forward = orig_fn
+        _mount_bank_grad_safe(mounter, manifest, token_spans[-1][0], None)
+    return out
+
+
+class _IncrementalSpanScheduledModelProxy:
+    """
+    Transparent model proxy for `HeadAndPatchscopeAnalyzer` and `DeltaNetStateScope`:
+    prefills historical turns/spans incrementally with per-span `CartridgeBankMounter` switching
+    (`use_cache=True` up to and including the target cursor span), concatenates exact per-span
+    sublayer trajectories, and replays registered analyzer hooks without mutating `scopes/`.
+    """
+
+    def __init__(
+        self,
+        model: torch.nn.Module,
+        mounter: CartridgeBankMounter,
+        manifest: Optional[Dict[str, Any]],
+        token_spans: Sequence[Tuple[str, str, List[int]]],
+    ) -> None:
+        self._model = model
+        self._mounter = mounter
+        self._manifest = manifest
+        self._token_spans = list(token_spans)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._model, name)
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        input_ids = kwargs.get("input_ids", args[0] if args else None)
+        output_hidden_states = bool(kwargs.get("output_hidden_states", False))
+        if input_ids is None or not self._manifest or len(self._token_spans) <= 1:
+            if self._manifest and self._token_spans:
+                self._mounter.mount(
+                    resolve_fallback_bank_key(self._token_spans[-1][0], self._manifest.get("banks", {}))
+                )
+            return self._model(*args, **kwargs)
+
+        seq_len = int(input_ids.shape[1])
+        span_total = sum(len(ids) for _, _, ids in self._token_spans)
+        spans_use = (
+            _slice_tail_token_spans(self._token_spans, seq_len)
+            if span_total >= seq_len
+            else list(self._token_spans)
+        )
+        if sum(len(ids) for _, _, ids in spans_use) != seq_len:
+            return _run_token_sliced_mlp_fallback(
+                self._model,
+                self._mounter,
+                self._manifest,
+                spans_use,
+                input_ids=input_ids,
+                output_hidden_states=output_hidden_states,
+            )
+
+        layers = _get_layers(self._model)
+        lm = getattr(getattr(self._model, "model", self._model), "language_model", getattr(self._model, "model", self._model))
+        final_norm = getattr(lm, "norm", None) or getattr(self._model, "norm", None)
+
+        watched_mods: List[torch.nn.Module] = []
+        for blk in layers:
+            attn_m = blk.linear_attn if hasattr(blk, "linear_attn") else blk.self_attn
+            watched_mods.extend([attn_m, blk.post_attention_layernorm, blk.mlp])
+            if hasattr(blk, "linear_attn") and hasattr(blk.linear_attn, "out_proj"):
+                watched_mods.append(blk.linear_attn.out_proj)
+        if final_norm is not None:
+            watched_mods.append(final_norm)
+
+        stashed: List[Tuple[torch.nn.Module, Dict[Any, Any], Dict[Any, Any], Dict[Any, Any]]] = []
+        for mod in watched_mods:
+            pre_h = dict(mod._forward_pre_hooks)
+            pre_kw = dict(getattr(mod, "_forward_pre_hooks_with_kwargs", {}))
+            fwd_h = dict(mod._forward_hooks)
+            stashed.append((mod, pre_h, pre_kw, fwd_h))
+            mod._forward_pre_hooks.clear()
+            if hasattr(mod, "_forward_pre_hooks_with_kwargs"):
+                mod._forward_pre_hooks_with_kwargs.clear()
+            mod._forward_hooks.clear()
+
+        rec_pre_in: Dict[int, List[torch.Tensor]] = {id(m): [] for m in watched_mods}
+        rec_pos_emb: Dict[int, List[Tuple[torch.Tensor, torch.Tensor]]] = {}
+        rec_fwd_out: Dict[int, List[torch.Tensor]] = {id(m): [] for m in watched_mods}
+        temp_handles = []
+
+        try:
+            for mod in watched_mods:
+                mid = id(mod)
+
+                def _mk_pre(m_id: int) -> Any:
+                    def _pre(_m: Any, a: Any, kw: Any) -> None:
+                        h_in = a[0] if len(a) > 0 else kw["hidden_states"]
+                        rec_pre_in[m_id].append(h_in.detach())
+                        pe = kw.get("position_embeddings", a[1] if len(a) > 1 else None)
+                        if isinstance(pe, tuple) and len(pe) == 2 and isinstance(pe[0], torch.Tensor):
+                            rec_pos_emb.setdefault(m_id, []).append((pe[0].detach(), pe[1].detach()))
+
+                    return _pre
+
+                def _mk_fwd(m_id: int) -> Any:
+                    def _fwd(_m: Any, _a: Any, out: Any) -> None:
+                        t_out = out[0] if isinstance(out, tuple) else out
+                        rec_fwd_out[m_id].append(t_out.detach())
+
+                    return _fwd
+
+                temp_handles.append(mod.register_forward_pre_hook(_mk_pre(mid), with_kwargs=True))
+                temp_handles.append(mod.register_forward_hook(_mk_fwd(mid)))
+
+            past = None
+            active_b: Optional[str] = None
+            hs_chunks: List[Tuple[torch.Tensor, ...]] = []
+            logits_chunks: List[torch.Tensor] = []
+            offset = 0
+            fallback_needed = False
+
+            for seg_i, (req_b, _rl, seg_ids) in enumerate(spans_use):
+                seg_len = len(seg_ids)
+                active_b = _mount_bank_grad_safe(self._mounter, self._manifest, req_b, active_b)
+                out_s = self._model(
+                    input_ids=input_ids[:, offset : offset + seg_len],
+                    past_key_values=past,
+                    use_cache=True,
+                    output_hidden_states=output_hidden_states,
+                )
+                if seg_i == 0 and len(spans_use) > 1 and getattr(out_s, "past_key_values", None) is None:
+                    fallback_needed = True
+                    break
+                past = out_s.past_key_values
+                if output_hidden_states and getattr(out_s, "hidden_states", None) is not None:
+                    hs_chunks.append(tuple(h.detach() for h in out_s.hidden_states))
+                logits_chunks.append(out_s.logits.detach())
+                offset += seg_len
+        finally:
+            for h in temp_handles:
+                h.remove()
+            for mod, pre_h, pre_kw, fwd_h in stashed:
+                mod._forward_pre_hooks.update(pre_h)
+                if hasattr(mod, "_forward_pre_hooks_with_kwargs"):
+                    mod._forward_pre_hooks_with_kwargs.update(pre_kw)
+                mod._forward_hooks.update(fwd_h)
+
+        if fallback_needed:
+            return _run_token_sliced_mlp_fallback(
+                self._model,
+                self._mounter,
+                self._manifest,
+                spans_use,
+                input_ids=input_ids,
+                output_hidden_states=output_hidden_states,
+            )
+
+        # Ensure target cursor span's bank remains mounted for post-forward receptor weight reads:
+        _mount_bank_grad_safe(self._mounter, self._manifest, spans_use[-1][0], active_b)
+
+        for mod, pre_h, pre_kw, fwd_h in stashed:
+            mid = id(mod)
+            if not rec_pre_in[mid]:
+                continue
+            full_in = torch.cat(rec_pre_in[mid], dim=1)
+            kw_rep: Dict[str, Any] = {}
+            if mid in rec_pos_emb and len(rec_pos_emb[mid]) == len(rec_pre_in[mid]):
+                cos_all = torch.cat([p[0] for p in rec_pos_emb[mid]], dim=1)
+                sin_all = torch.cat([p[1] for p in rec_pos_emb[mid]], dim=1)
+                kw_rep["position_embeddings"] = (cos_all, sin_all)
+            for hid, h_fn in pre_h.items():
+                if pre_kw.get(hid, False):
+                    h_fn(mod, (full_in,), dict(kw_rep))
+                else:
+                    h_fn(mod, (full_in,))
+            if rec_fwd_out[mid]:
+                full_out = torch.cat(rec_fwd_out[mid], dim=1)
+                for _hid, h_fn in fwd_h.items():
+                    h_fn(mod, (full_in,), full_out)
+
+        full_hs = (
+            tuple(torch.cat([ch[l_i] for ch in hs_chunks], dim=1) for l_i in range(len(hs_chunks[0])))
+            if (output_hidden_states and hs_chunks)
+            else None
+        )
+        full_logits = torch.cat(logits_chunks, dim=1)
+        return SimpleNamespace(logits=full_logits, hidden_states=full_hs, past_key_values=past)
+
+
 def _compute_branch_forward_and_span_atp(
     model: torch.nn.Module,
     tokenizer: Any,
@@ -531,10 +959,16 @@ def _compute_branch_forward_and_span_atp(
     u_dla = ((w_u[pos_tok_id] - w_u[neg_tok_id]) * final_norm_w) / final_rms
     attn_dla = [float(torch.dot(da, u_dla).item()) for da in attn_deltas]
     mlp_dla = [float(torch.dot(dm, u_dla).item()) for dm in mlp_deltas]
-    mode_logits = {m: float(out_logits[tid].item()) for m, tid in MODE_TOKEN_IDS_QWEN35.items()}
+    vocab_len = int(out_logits.shape[0])
+    mode_logits = {
+        m: float(out_logits[tid].item())
+        for m, tid in MODE_TOKEN_IDS_QWEN35.items()
+        if 0 <= tid < vocab_len
+    } or {m: 0.0 for m in MODE_TOKEN_IDS_QWEN35}
 
     # 2. First-order `AtP*` (`|grad ⊙ embed|`) over upstream context-window spans (bounded to last 2048 tokens):
     max_atp_toks = 2048
+    atp_token_spans = _slice_tail_token_spans(token_spans, max_atp_toks)
     atp_ids = all_ids[-max_atp_toks:]
     atp_roles = role_by_tok[-max_atp_toks:]
     span_buckets = {
@@ -549,13 +983,39 @@ def _compute_branch_forward_and_span_atp(
     try:
         emb_layer = model.get_input_embeddings()
         with CartridgeBankMounter(model, manifest) as mounter:
-            if manifest:
-                banks = manifest.get("banks", {})
-                final_req_bank = spans[-1].requested_bank if spans else "OrientTrunk"
-                mounter.mount(resolve_fallback_bank_key(final_req_bank, banks))
             inp = torch.tensor([atp_ids], device=device)
             embeds = emb_layer(inp).detach().clone().requires_grad_(True)
-            out_g = model(inputs_embeds=embeds, use_cache=False, logits_to_keep=1)
+            if len(atp_token_spans) <= 1 or not manifest:
+                if manifest and atp_token_spans:
+                    _mount_bank_grad_safe(mounter, manifest, atp_token_spans[-1][0], None)
+                out_g = model(inputs_embeds=embeds, use_cache=False, logits_to_keep=1)
+            else:
+                past_g = _make_grad_safe_dynamic_cache(model)
+                active_g: Optional[str] = None
+                offset_g = 0
+                out_g = None
+                for seg_i, (req_b, _rl, seg_ids) in enumerate(atp_token_spans):
+                    seg_len = len(seg_ids)
+                    active_g = _mount_bank_grad_safe(mounter, manifest, req_b, active_g)
+                    out_step = model(
+                        inputs_embeds=embeds[:, offset_g : offset_g + seg_len, :],
+                        past_key_values=past_g,
+                        use_cache=True,
+                        logits_to_keep=1,
+                    )
+                    if seg_i == 0 and getattr(out_step, "past_key_values", None) is None:
+                        out_g = _run_token_sliced_mlp_fallback(
+                            model,
+                            mounter,
+                            manifest,
+                            atp_token_spans,
+                            inputs_embeds=embeds,
+                            logits_to_keep=1,
+                        )
+                        break
+                    past_g = _upgrade_cache_grad_safe(out_step.past_key_values)
+                    out_g = out_step
+                    offset_g += seg_len
             margin_obj = out_g.logits[0, -1, pos_tok_id].float() - out_g.logits[0, -1, neg_tok_id].float()
             margin_obj.backward()
             tok_scores = (embeds.grad[0].float() * embeds.detach()[0].float()).norm(dim=-1).cpu().numpy()
@@ -591,9 +1051,9 @@ def _compute_branch_forward_and_span_atp(
         )
     model.zero_grad(set_to_none=True)
 
-    mid_lo = max(4, n_layers // 2 - 2)
-    mid_hi = min(n_layers - 2, n_layers // 2 + 2)
-    mid_peak = float(diff_grid[mid_lo : mid_hi + 1, -1].max())
+    mid_lo = min(max(0, n_layers // 2 - 2), max(0, n_layers - 1))
+    mid_hi = max(mid_lo, min(max(0, n_layers - 2), n_layers // 2 + 2))
+    mid_peak = float(diff_grid[mid_lo : mid_hi + 1, -1].max()) if n_layers > 0 else 0.0
     final_diff = float(diff_grid[-1, -1])
 
     out_payload: Dict[str, Any] = {
@@ -616,21 +1076,30 @@ def _compute_branch_forward_and_span_atp(
 
 def render_sibling_branch_xray_card(
     pair_meta: Dict[str, Any],
-    pass_cart: Dict[str, Any],
+    pass_cart: Optional[Dict[str, Any]],
     fail_base: Dict[str, Any],
     fail_cart: Dict[str, Any],
     out_png: Path,
 ) -> Path:
-    """Render 4-row/3-col Differential Sibling Activation X-Ray `.png` card."""
+    """Render 3-col (`Sibling PASS` vs `FAIL Base` vs `FAIL Cartridge`) or 2-col (`FAIL Base` vs `FAIL Cartridge`) X-ray card."""
     pos_m = pair_meta["pos_mode"]
     neg_m = pair_meta["neg_mode"]
-    arms = [
-        (f"Sibling PASS n={pair_meta['pass_node_id']} (Cartridge)", pass_cart),
-        (f"Sibling FAIL n={pair_meta['fail_node_id']} (Base W_0)", fail_base),
-        (f"Sibling FAIL n={pair_meta['fail_node_id']} (Cartridge)", fail_cart),
-    ]
-    fig = plt.figure(figsize=(20, 14), dpi=150, constrained_layout=True)
-    gs = fig.add_gridspec(3, 3, height_ratios=[2.3, 1.0, 0.95])
+    has_pass_sibling = pass_cart is not None and pair_meta.get("pass_node_id") is not None
+    if has_pass_sibling:
+        assert pass_cart is not None
+        arms = [
+            (f"Sibling PASS n={pair_meta['pass_node_id']} (Cartridge)", pass_cart),
+            (f"Sibling FAIL n={pair_meta['fail_node_id']} (Base W_0)", fail_base),
+            (f"Sibling FAIL n={pair_meta['fail_node_id']} (Cartridge)", fail_cart),
+        ]
+    else:
+        arms = [
+            (f"FAIL n={pair_meta['fail_node_id']} (Base W_0)", fail_base),
+            (f"FAIL n={pair_meta['fail_node_id']} (Cartridge)", fail_cart),
+        ]
+    n_cols = len(arms)
+    fig = plt.figure(figsize=(7.0 * n_cols - 1.0, 14), dpi=150, constrained_layout=True)
+    gs = fig.add_gridspec(3, n_cols, height_ratios=[2.3, 1.0, 0.95])
 
     for col_i, (title, g) in enumerate(arms):
         ax_hm = fig.add_subplot(gs[0, col_i])
@@ -644,7 +1113,7 @@ def render_sibling_branch_xray_card(
             annot=np.array(g["top1_grid"], dtype=object),
             fmt="",
             annot_kws={"size": 6.2},
-            cbar=(col_i == 2),
+            cbar=(col_i == n_cols - 1),
             xticklabels=g["tok_labels"],
             yticklabels=[f"L{l:02d}" for l in range(g["diff_grid"].shape[0])],
         )
@@ -676,15 +1145,20 @@ def render_sibling_branch_xray_card(
         sp_items = list(g["span_attribution"].items())
         labels_s = [k for k, _ in sp_items]
         vals_s = [100.0 * v for _, v in sp_items]
-        ax_sp.barh(labels_s, vals_s, color="#5e4fa2" if col_i < 2 else "#f46d43")
+        ax_sp.barh(labels_s, vals_s, color="#5e4fa2" if col_i < n_cols - 1 else "#f46d43")
         ax_sp.set_xlim(0, 100)
         ax_sp.set_xlabel("Upstream AtP* Saliency Share (%)")
         top_toks = ", ".join(f"{t}({100*w:.0f}%)" for t, _, w in g["top_atp_tokens"][:4])
         ax_sp.set_title(f"Context-Window Span Attribution\nTop: {top_toks}", fontsize=8.5)
         ax_sp.grid(axis="x", alpha=0.25)
 
+    card_hdr = (
+        f"ΔPrefix=0 Adjacent-Branch X-Ray: {pair_meta['tree_id']}"
+        if has_pass_sibling
+        else f"2-Arm FAIL Base vs FAIL Cartridge X-Ray (0 Passing Nodes in Episode): {pair_meta['tree_id']}"
+    )
     fig.suptitle(
-        f"ΔPrefix=0 Adjacent-Branch X-Ray: {pair_meta['tree_id']} (d={pair_meta['depth']}, parent={pair_meta['parent_node_id']}, "
+        f"{card_hdr} (d={pair_meta['depth']}, parent={pair_meta['parent_node_id']}, "
         f"lineage={pair_meta['lineage']}) | Target={pos_m} vs Actual={neg_m}",
         fontsize=12,
         fontweight="bold",
@@ -706,7 +1180,7 @@ def render_neuron_atp_and_multitoken_patchscopes_card(
     model: torch.nn.Module,
     tokenizer: Any,
     pair_meta: Dict[str, Any],
-    pass_wire_text: str,
+    pass_wire_text: Optional[str],
     fail_wire_text: str,
     pos_tok_id: int,
     neg_tok_id: int,
@@ -714,26 +1188,65 @@ def render_neuron_atp_and_multitoken_patchscopes_card(
     out_png: Path,
     *,
     active_bank: str = "OrientTrunk",
+    pass_spans: Optional[Sequence[BranchWireSpan]] = None,
+    fail_spans: Optional[Sequence[BranchWireSpan]] = None,
 ) -> Dict[str, Any]:
     """
     Lens 2 (`neuron_atp`):
       - Panel 1: Exact Trapezoidal `AtP*` (`Kramar & Nanda 2024`) across every `Attn/DeltaNet` and
-        `SwiGLU (+ΔW)` sublayer comparing `Sibling PASS` vs `Sibling FAIL` under mounted cartridge.
+        `SwiGLU (+ΔW)` sublayer comparing `Sibling PASS` vs `Sibling FAIL` (or `FAIL Base W_0` vs
+        `FAIL Cartridge` when `pass_node_id is None`) with incremental per-span `use_cache=True` prefill.
       - Panel 2: Top 18 Individual `Base SwiGLU` (`Lxx.cyyyy`) + `Cartridge Slot` (`Lxx.SLOT#zz`)
         neurons mediating (or misfiring against) `pos_mode - neg_mode`.
       - Panel 3: Open-Ended Multi-Token `Patchscopes` (`Ghandeharioun et al. 2024`) decoding 6-token
-        English readouts on `Sibling PASS` vs `Sibling FAIL` across layers (`Next action`, `Observed state`,
-        `Target filter`).
+        English readouts across layers (`Next action`, `Observed state`).
     """
     device = next(model.parameters()).device
     layers = _get_layers(model)
     n_layers = len(layers)
     base_m = int(layers[0].mlp.gate_proj.weight.shape[0]) if n_layers > 0 else 0
-    pass_txt = _truncate_wire_text_by_tokens(tokenizer, pass_wire_text, max_tokens=1536)
-    fail_txt = _truncate_wire_text_by_tokens(tokenizer, fail_wire_text, max_tokens=1536)
+    has_pass_sibling = pass_wire_text is not None and pair_meta.get("pass_node_id") is not None
+    fail_tok_spans = _resolve_token_spans(
+        tokenizer, fail_wire_text, fail_spans, max_tokens=1536, cursor_bank=active_bank
+    )
+    pass_tok_spans = (
+        _resolve_token_spans(
+            tokenizer, pass_wire_text, pass_spans, max_tokens=1536, cursor_bank=active_bank
+        )
+        if has_pass_sibling and pass_wire_text is not None
+        else fail_tok_spans
+    )
 
-    def _fb_fork(text: str) -> Tuple[List[torch.Tensor], List[torch.Tensor], List[torch.Tensor], List[torch.Tensor], float]:
-        ids = tokenizer(text, return_tensors="pt", add_special_tokens=False).input_ids.to(device)
+    def _prefill_history_no_grad(
+        mounter: CartridgeBankMounter,
+        arm_manifest: Optional[Dict[str, Any]],
+        hist_spans: Sequence[Tuple[str, str, List[int]]],
+    ) -> Tuple[Any, bool]:
+        if not hist_spans:
+            return None, True
+        past_h = None
+        active_h: Optional[str] = None
+        with torch.no_grad():
+            for seg_i, (req_b, _rl, seg_ids) in enumerate(hist_spans):
+                active_h = _mount_bank_grad_safe(mounter, arm_manifest, req_b, active_h)
+                out_h = model(
+                    input_ids=torch.tensor([seg_ids], device=device),
+                    past_key_values=past_h,
+                    use_cache=True,
+                    logits_to_keep=1,
+                )
+                if seg_i == 0 and getattr(out_h, "past_key_values", None) is None:
+                    return None, False
+                past_h = out_h.past_key_values
+        return _upgrade_cache_grad_safe(past_h), True
+
+    def _fb_fork(
+        mounter: CartridgeBankMounter,
+        arm_manifest: Optional[Dict[str, Any]],
+        tok_spans: Sequence[Tuple[str, str, List[int]]],
+        target_m_width: int,
+    ) -> Tuple[List[torch.Tensor], List[torch.Tensor], List[torch.Tensor], List[torch.Tensor], float]:
+        past_h, cache_ok = _prefill_history_no_grad(mounter, arm_manifest, tok_spans[:-1])
         pre_in: Dict[int, torch.Tensor] = {}
         pre_mlp: Dict[int, torch.Tensor] = {}
         mlp_acts: Dict[int, torch.Tensor] = {}
@@ -761,27 +1274,79 @@ def render_neuron_atp_and_multitoken_patchscopes_card(
             handles.append(blk.mlp.down_proj.register_forward_pre_hook(_mk_dn(li)))
 
         model.zero_grad(set_to_none=True)
-        logits = model(input_ids=ids, use_cache=False).logits[0, -1].float()
+        if cache_ok and tok_spans:
+            _mount_bank_grad_safe(mounter, arm_manifest, tok_spans[-1][0], None)
+            cur_ids = torch.tensor([tok_spans[-1][2]], device=device)
+            logits = model(input_ids=cur_ids, past_key_values=past_h, use_cache=True, logits_to_keep=1).logits[0, -1].float()
+        else:
+            all_ids_f = [tid for _, _, s_ids in tok_spans for tid in s_ids]
+            full_ids_t = torch.tensor([all_ids_f], device=device)
+            logits = _run_token_sliced_mlp_fallback(
+                model, mounter, arm_manifest, tok_spans, input_ids=full_ids_t, logits_to_keep=1
+            ).logits[0, -1].float()
         metric = logits[pos_tok_id] - logits[neg_tok_id]
         metric.backward()
         for h in handles:
             h.remove()
         d_a = [(pre_mlp[i][0, -1] - pre_in[i][0, -1]).detach().float().cpu() for i in range(n_layers)]
         g_a = [pre_mlp[i].grad[0, -1].detach().float().cpu() for i in range(n_layers)]
-        a_m = [mlp_acts[i][0, -1].detach().float().cpu() for i in range(n_layers)]
-        g_m = [mlp_acts[i].grad[0, -1].detach().float().cpu() for i in range(n_layers)]
+        a_m = []
+        g_m = []
+        for i in range(n_layers):
+            ai = mlp_acts[i][0, -1].detach().float().cpu()
+            gi = mlp_acts[i].grad[0, -1].detach().float().cpu()
+            if int(ai.shape[0]) < target_m_width:
+                pad_n = target_m_width - int(ai.shape[0])
+                ai = torch.cat([ai, torch.zeros(pad_n, dtype=ai.dtype)])
+                gi = torch.cat([gi, torch.zeros(pad_n, dtype=gi.dtype)])
+            a_m.append(ai)
+            g_m.append(gi)
         val = float(metric.detach().item())
-        del logits, metric, pre_in, pre_mlp, mlp_acts, ids
+        del logits, metric, pre_in, pre_mlp, mlp_acts
         model.zero_grad(set_to_none=True)
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
         return d_a, g_a, a_m, g_m, val
 
+    def _capture_last_hidden(
+        mounter: CartridgeBankMounter,
+        arm_manifest: Optional[Dict[str, Any]],
+        tok_spans: Sequence[Tuple[str, str, List[int]]],
+    ) -> Dict[int, torch.Tensor]:
+        past_h, cache_ok = _prefill_history_no_grad(mounter, arm_manifest, tok_spans[:-1])
+        box: Dict[int, torch.Tensor] = {}
+        hks = []
+        for li, blk in enumerate(layers):
+            def _mk(i: int):
+                def _fn(_m, _a, out):
+                    t = out[0] if isinstance(out, tuple) else out
+                    box[i] = t[0, -1].detach().clone()
+                return _fn
+            hks.append(blk.register_forward_hook(_mk(li)))
+        with torch.no_grad():
+            if cache_ok and tok_spans:
+                _mount_bank_grad_safe(mounter, arm_manifest, tok_spans[-1][0], None)
+                cur_ids = torch.tensor([tok_spans[-1][2]], device=device)
+                model(input_ids=cur_ids, past_key_values=past_h, use_cache=True, logits_to_keep=1)
+            else:
+                all_ids_c = [tid for _, _, s_ids in tok_spans for tid in s_ids]
+                full_ids_c = torch.tensor([all_ids_c], device=device)
+                _run_token_sliced_mlp_fallback(
+                    model, mounter, arm_manifest, tok_spans, input_ids=full_ids_c, logits_to_keep=1
+                )
+        for h in hks:
+            h.remove()
+        return box
+
     with CartridgeBankMounter(model, manifest) as mounter:
-        if manifest:
-            mounter.mount(resolve_fallback_bank_key(active_bank, manifest.get("banks", {})))
-        da_p, ga_p, am_p, gm_p, m_pass = _fb_fork(pass_txt)
-        da_f, ga_f, am_f, gm_f, m_fail = _fb_fork(fail_txt)
+        m_tot_width = int(layers[0].mlp.gate_proj.weight.shape[0]) if n_layers > 0 else 0
+        arm_a_manifest = manifest if has_pass_sibling else None
+        if arm_a_manifest is None and manifest is not None:
+            mounter.mount("Base")
+        da_p, ga_p, am_p, gm_p, m_pass = _fb_fork(mounter, arm_a_manifest, pass_tok_spans, m_tot_width)
+        da_f, ga_f, am_f, gm_f, m_fail = _fb_fork(mounter, manifest, fail_tok_spans, m_tot_width)
+        if manifest and fail_tok_spans:
+            mounter.mount(resolve_fallback_bank_key(fail_tok_spans[-1][0], manifest.get("banks", {})))
 
         w_u, final_norm_w = _get_unembedding_and_final_norm(model)
         w_eff_cpu = w_u.cpu().float() * final_norm_w.cpu().float().unsqueeze(0)
@@ -812,45 +1377,33 @@ def render_neuron_atp_and_multitoken_patchscopes_card(
         neuron_records.sort(key=lambda r: r["abs_atp"], reverse=True)
         top_neurons = neuron_records[:18]
 
-        # Open-ended Multi-Token Patchscopes on PASS vs FAIL across representative layers:
         ps_layers = sorted(
             {
-                max(2, n_layers // 4),
-                max(4, n_layers // 2 - 2),
-                max(5, (5 * n_layers) // 8),
-                max(6, (3 * n_layers) // 4),
-                max(0, n_layers - 3),
-                max(0, n_layers - 2),
-                max(0, n_layers - 1),
+                min(max(0, n_layers - 1), cand_l)
+                for cand_l in (
+                    max(0, n_layers // 4),
+                    max(0, n_layers // 2 - 2),
+                    max(0, (5 * n_layers) // 8),
+                    max(0, (3 * n_layers) // 4),
+                    max(0, n_layers - 3),
+                    max(0, n_layers - 2),
+                    max(0, n_layers - 1),
+                )
             }
         )
+        if arm_a_manifest is None and manifest is not None:
+            mounter.mount("Base")
+        h_pass = _capture_last_hidden(mounter, arm_a_manifest, pass_tok_spans)
+        h_fail = _capture_last_hidden(mounter, manifest, fail_tok_spans)
 
-        def _capture_last_hidden(text: str) -> Dict[int, torch.Tensor]:
-            ids_c = tokenizer(text, return_tensors="pt", add_special_tokens=False).input_ids.to(device)
-            box: Dict[int, torch.Tensor] = {}
-            hks = []
-            for li, blk in enumerate(layers):
-                def _mk(i: int):
-                    def _fn(_m, _a, out):
-                        t = out[0] if isinstance(out, tuple) else out
-                        box[i] = t[0, -1].detach().clone()
-                    return _fn
-                hks.append(blk.register_forward_hook(_mk(li)))
-            with torch.no_grad():
-                model(input_ids=ids_c, use_cache=False, logits_to_keep=1)
-            for h in hks:
-                h.remove()
-            return box
-
-        h_pass = _capture_last_hidden(pass_txt)
-        h_fail = _capture_last_hidden(fail_txt)
-
+    arm_a_tag = "PASS" if has_pass_sibling else "FAIL Base W_0"
+    arm_b_tag = "FAIL" if has_pass_sibling else "FAIL Cartridge"
     # Decode Patchscopes on unmounted Base W_0 so inspection prompt generation stays fluent:
     prompts = {
-        "PASS Next Action": (h_pass, "<|im_start|>user\nState the next database action in three words:<|im_end|>\n<|im_start|>assistant\n<think>\nNext action:"),
-        "FAIL Next Action": (h_fail, "<|im_start|>user\nState the next database action in three words:<|im_end|>\n<|im_start|>assistant\n<think>\nNext action:"),
-        "PASS Observed State": (h_pass, "<|im_start|>user\nSummarize what rows or errors were observed:<|im_end|>\n<|im_start|>assistant\n<think>\nObserved:"),
-        "FAIL Observed State": (h_fail, "<|im_start|>user\nSummarize what rows or errors were observed:<|im_end|>\n<|im_start|>assistant\n<think>\nObserved:"),
+        f"{arm_a_tag} Next Action": (h_pass, "<|im_start|>user\nState the next database action in three words:<|im_end|>\n<|im_start|>assistant\n<think>\nNext action:"),
+        f"{arm_b_tag} Next Action": (h_fail, "<|im_start|>user\nState the next database action in three words:<|im_end|>\n<|im_start|>assistant\n<think>\nNext action:"),
+        f"{arm_a_tag} Observed State": (h_pass, "<|im_start|>user\nSummarize what rows or errors were observed:<|im_end|>\n<|im_start|>assistant\n<think>\nObserved:"),
+        f"{arm_b_tag} Observed State": (h_fail, "<|im_start|>user\nSummarize what rows or errors were observed:<|im_end|>\n<|im_start|>assistant\n<think>\nObserved:"),
     }
     ps_table: Dict[str, List[str]] = {k: [] for k in prompts}
     with torch.no_grad():
@@ -892,9 +1445,17 @@ def render_neuron_atp_and_multitoken_patchscopes_card(
     axes[0].set_xticks(lx)
     axes[0].set_xticklabels([f"L{i:02d}\n({b})" for i, b in enumerate(btypes)], fontsize=7.2)
     axes[0].set_ylabel(f"AtP* ({pair_meta['pos_mode']} - {pair_meta['neg_mode']})")
-    axes[0].set_title(
+    p1_hdr = (
         f"1. Trapezoidal Attribution Patching (`AtP*`): Sibling FAIL (n={pair_meta['fail_node_id']}, margin={m_fail:+.2f}) "
-        f"vs Sibling PASS (n={pair_meta['pass_node_id']}, margin={m_pass:+.2f})",
+        f"vs Sibling PASS (n={pair_meta['pass_node_id']}, margin={m_pass:+.2f})"
+        if has_pass_sibling
+        else (
+            f"1. Trapezoidal Attribution Patching (`AtP*`): FAIL Cartridge (n={pair_meta['fail_node_id']}, margin={m_fail:+.2f}) "
+            f"vs FAIL Base W_0 (n={pair_meta['fail_node_id']}, margin={m_pass:+.2f})"
+        )
+    )
+    axes[0].set_title(
+        p1_hdr,
         fontsize=10,
         fontweight="bold",
     )
@@ -925,8 +1486,9 @@ def render_neuron_atp_and_multitoken_patchscopes_card(
     tbl.auto_set_font_size(False)
     tbl.set_fontsize(7.8)
     tbl.scale(1.0, 2.05)
+    p3_cmp = "Sibling PASS vs Sibling FAIL" if has_pass_sibling else "FAIL Base W_0 vs FAIL Cartridge"
     axes[2].set_title(
-        "3. Open-Ended Multi-Token `Patchscopes` (6-Token Readout Across Layers: Sibling PASS vs Sibling FAIL)",
+        f"3. Open-Ended Multi-Token `Patchscopes` (6-Token Readout Across Layers: {p3_cmp})",
         fontsize=10,
         fontweight="bold",
         pad=10,
@@ -964,20 +1526,24 @@ def render_head_and_receptor_microscope_card(
     target_neuron_col: int,
     target_neuron_label: Optional[str] = None,
     active_bank: str = "OrientTrunk",
+    fail_spans: Optional[Sequence[BranchWireSpan]] = None,
 ) -> Dict[str, Any]:
     """
     Lens 3 (`head_heatmap`):
       Calls `HeadAndPatchscopeAnalyzer` + `render_head_source_token_heatmap` on `Sibling FAIL`
-      (under mounted `OrientTrunk` cartridge) pointed directly at `(pos_tok_id, neg_tok_id)` and
-      the `#1` highest-`|AtP*|` SwiGLU / Cartridge-Slot receptor!
+      with incremental per-span `CartridgeBankMounter` switching (`use_cache=True` up to cursor)
+      pointed directly at `(pos_tok_id, neg_tok_id)` and the `#1` highest-`|AtP*|` receptor!
     """
     from .scopes.head_and_patchscope import HeadAndPatchscopeAnalyzer, render_head_source_token_heatmap
 
-    fail_txt = _truncate_wire_text_by_tokens(tokenizer, fail_wire_text, max_tokens=1536)
+    fail_tok_spans = _resolve_token_spans(
+        tokenizer, fail_wire_text, fail_spans, max_tokens=1536, cursor_bank=active_bank
+    )
+    fail_ids_trunc = [tid for _, _, s_ids in fail_tok_spans for tid in s_ids]
+    fail_txt = tokenizer.decode(fail_ids_trunc) if fail_ids_trunc else _truncate_wire_text_by_tokens(tokenizer, fail_wire_text, max_tokens=1536)
     with torch.no_grad(), CartridgeBankMounter(model, manifest) as mounter:
-        if manifest:
-            mounter.mount(resolve_fallback_bank_key(active_bank, manifest.get("banks", {})))
-        analyzer = HeadAndPatchscopeAnalyzer(model=model, tokenizer=tokenizer, model_name=model_id)
+        proxy = _IncrementalSpanScheduledModelProxy(model, mounter, manifest, fail_tok_spans)
+        analyzer = HeadAndPatchscopeAnalyzer(model=proxy, tokenizer=tokenizer, model_name=model_id)
         t_last = max(0, len(tokenizer.encode(fail_txt, add_special_tokens=False)) - 1)
         rep_attr = analyzer.compute_full_head_and_source_attribution(
             fail_txt,
@@ -1025,7 +1591,7 @@ def render_sibling_deltanet_erasure_card(
     tokenizer: Any,
     model_id: str,
     pair_meta: Dict[str, Any],
-    pass_wire_text: str,
+    pass_wire_text: Optional[str],
     fail_wire_text: str,
     pos_tok_id: int,
     neg_tok_id: int,
@@ -1033,32 +1599,54 @@ def render_sibling_deltanet_erasure_card(
     out_png: Path,
     *,
     active_bank: str = "OrientTrunk",
+    pass_spans: Optional[Sequence[BranchWireSpan]] = None,
+    fail_spans: Optional[Sequence[BranchWireSpan]] = None,
 ) -> Dict[str, Any]:
     """
     Lens 4 (`deltanet_erasure`):
       Unrolls exact fp32 Yang et al. 3-term `Gated-DeltaNet` recurrence (`Stale Carryover` vs
-      `Householder Key-Erasure` vs `Fresh Write`) + `Penult/Final Full-GQA` handoff on the actual
-      `Sibling PASS` vs `Sibling FAIL` context windows!
+      `Householder Key-Erasure` vs `Fresh Write`) + `Penult/Final Full-GQA` handoff with incremental
+      per-span `CartridgeBankMounter` switching (`use_cache=True` up to cursor)!
     """
     from .scopes.deltanet_state_scope import DeltaNetStateScope, render_deltanet_householder_erasure_vs_gqa_card
 
     layers = _get_layers(model)
     tgt_l = max(0, len(layers) - 2)
-    pass_txt = _truncate_wire_text_by_tokens(tokenizer, pass_wire_text, max_tokens=1280)
-    fail_txt = _truncate_wire_text_by_tokens(tokenizer, fail_wire_text, max_tokens=1280)
+    has_pass_sibling = pass_wire_text is not None and pair_meta.get("pass_node_id") is not None
+    fail_tok_spans = _resolve_token_spans(
+        tokenizer, fail_wire_text, fail_spans, max_tokens=1280, cursor_bank=active_bank
+    )
+    fail_ids_trunc = [tid for _, _, s_ids in fail_tok_spans for tid in s_ids]
+    fail_txt = tokenizer.decode(fail_ids_trunc) if fail_ids_trunc else _truncate_wire_text_by_tokens(tokenizer, fail_wire_text, max_tokens=1280)
+    if has_pass_sibling and pass_wire_text is not None:
+        pass_tok_spans = _resolve_token_spans(
+            tokenizer, pass_wire_text, pass_spans, max_tokens=1280, cursor_bank=active_bank
+        )
+        pass_ids_trunc = [tid for _, _, s_ids in pass_tok_spans for tid in s_ids]
+        pass_txt = tokenizer.decode(pass_ids_trunc) if pass_ids_trunc else _truncate_wire_text_by_tokens(tokenizer, pass_wire_text, max_tokens=1280)
+    else:
+        pass_tok_spans = fail_tok_spans
+        pass_txt = fail_txt
 
     with torch.no_grad(), CartridgeBankMounter(model, manifest) as mounter:
-        if manifest:
-            mounter.mount(resolve_fallback_bank_key(active_bank, manifest.get("banks", {})))
-        scope = DeltaNetStateScope(model=model, tokenizer=tokenizer, model_name=model_id)
-        pass_ana = scope.analyze_trajectory(
+        if has_pass_sibling:
+            proxy_pass = _IncrementalSpanScheduledModelProxy(model, mounter, manifest, pass_tok_spans)
+            scope_pass = DeltaNetStateScope(model=proxy_pass, tokenizer=tokenizer, model_name=model_id)
+        else:
+            if manifest is not None:
+                mounter.mount("Base")
+            proxy_pass = _IncrementalSpanScheduledModelProxy(model, mounter, None, pass_tok_spans)
+            scope_pass = DeltaNetStateScope(model=proxy_pass, tokenizer=tokenizer, model_name=model_id)
+        pass_ana = scope_pass.analyze_trajectory(
             pass_txt,
             pos_tok_id=pos_tok_id,
             neg_tok_id=neg_tok_id,
             target_layer=tgt_l,
             skip_coat_hooks=True,
         )
-        fail_ana = scope.analyze_trajectory(
+        proxy_fail = _IncrementalSpanScheduledModelProxy(model, mounter, manifest, fail_tok_spans)
+        scope_fail = DeltaNetStateScope(model=proxy_fail, tokenizer=tokenizer, model_name=model_id)
+        fail_ana = scope_fail.analyze_trajectory(
             fail_txt,
             pos_tok_id=pos_tok_id,
             neg_tok_id=neg_tok_id,
@@ -1066,12 +1654,22 @@ def render_sibling_deltanet_erasure_card(
             skip_coat_hooks=True,
         )
 
+    r3c_lbl = (
+        f"Sibling PASS n={pair_meta['pass_node_id']} ({pair_meta['pos_mode']}-{pair_meta['neg_mode']})"
+        if has_pass_sibling
+        else f"FAIL Base W_0 n={pair_meta['fail_node_id']} ({pair_meta['pos_mode']}-{pair_meta['neg_mode']})"
+    )
+    r8a_lbl = (
+        f"Sibling FAIL n={pair_meta['fail_node_id']} ({pair_meta['pos_mode']}-{pair_meta['neg_mode']})"
+        if has_pass_sibling
+        else f"FAIL Cartridge n={pair_meta['fail_node_id']} ({pair_meta['pos_mode']}-{pair_meta['neg_mode']})"
+    )
     render_deltanet_householder_erasure_vs_gqa_card(
         out_png,
         r3c_analysis=pass_ana,
         r8a_analysis=fail_ana,
-        r3c_label=f"Sibling PASS n={pair_meta['pass_node_id']} ({pair_meta['pos_mode']}-{pair_meta['neg_mode']})",
-        r8a_label=f"Sibling FAIL n={pair_meta['fail_node_id']} ({pair_meta['pos_mode']}-{pair_meta['neg_mode']})",
+        r3c_label=r3c_lbl,
+        r8a_label=r8a_lbl,
     )
     return {
         "figure": str(out_png),
@@ -1343,6 +1941,8 @@ def run_branch_xray_cli(args: Any) -> Dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     lenses = parse_requested_lenses(getattr(args, "lenses", "overview"))
 
+    default_model_id: Optional[str] = None
+    default_cart_path: Optional[str] = None
     if getattr(args, "db", "") and getattr(args, "where", ""):
         from .frontier_db import select_xray_pairs_from_frontier_where
 
@@ -1352,8 +1952,6 @@ def run_branch_xray_cli(args: Any) -> Dict[str, Any]:
             (out_dir / "branch_xray_summary.json").write_text(json.dumps(out_empty, indent=2), encoding="utf-8")
             print(f"[branch-xray] 0 rooms matched SQL WHERE: {args.where}", flush=True)
             return out_empty
-        model_id = args.model or pairs[0]["model_id"] or "Qwen/Qwen3.5-0.8B-Base"
-        cart_path = args.cartridge or pairs[0].get("cartridge_path")
         spot = {"source": "frontier_sqlite", "db": str(args.db), "where": args.where, "matched": len(pairs)}
     else:
         report = json.loads(Path(args.eval_json).read_text(encoding="utf-8"))
@@ -1366,10 +1964,10 @@ def run_branch_xray_cli(args: Any) -> Dict[str, Any]:
         )
         if args.spot_check_only:
             return {"spot_check": spot, "pairs": []}
-        model_id = args.model or report.get("model_id") or "Qwen/Qwen3.5-0.8B-Base"
-        cart_path = args.cartridge or report.get("cartridge_path")
+        default_model_id = report.get("model_id")
+        default_cart_path = report.get("cartridge_path")
 
-        if args.episode is not None and args.pass_node is not None and args.fail_node is not None:
+        if args.episode is not None and args.fail_node is not None:
             ep_match = next(e for e in report["episodes"] if int(e["episode_index"]) == int(args.episode))
             fc = next(n for n in ep_match["nodes"] if int(n["node_id"]) == int(args.fail_node))
             pkt = next(
@@ -1391,7 +1989,7 @@ def run_branch_xray_cli(args: Any) -> Dict[str, Any]:
                     "tree_id": ep_match["tree_id"],
                     "episode_index": ep_match["episode_index"],
                     "parent_node_id": fc.get("parent_node_id"),
-                    "pass_node_id": int(args.pass_node),
+                    "pass_node_id": int(args.pass_node) if args.pass_node is not None else None,
                     "fail_node_id": int(args.fail_node),
                     "depth": int(fc.get("depth", 0)),
                     "lineage": fc.get("lineage"),
@@ -1404,221 +2002,278 @@ def run_branch_xray_cli(args: Any) -> Dict[str, Any]:
         else:
             pairs = discover_differential_branch_pairs(report, top_k=args.top_k)
 
-    manifest = (
-        json.loads(Path(cart_path).read_text(encoding="utf-8"))
-        if cart_path and cart_path != "none" and Path(cart_path).is_file()
-        else None
-    )
+    # Group pairs by `(model_id, cartridge_path)` so multi-scale SQL WHERE slices (`0.8B/2B/4B`) never
+    # reuse `pairs[0]`'s checkpoint or cartridge across scales, and validate every cartridge fail-closed!
+    grouped_pairs: Dict[Tuple[str, Optional[str]], List[Tuple[int, Dict[str, Any]]]] = {}
+    for idx, pm in enumerate(pairs):
+        eff_model_id = (
+            getattr(args, "model", None)
+            or pm.get("model_id")
+            or default_model_id
+            or "Qwen/Qwen3.5-0.8B-Base"
+        )
+        eff_cart_path = (
+            getattr(args, "cartridge", None)
+            or pm.get("cartridge_path")
+            or default_cart_path
+        )
+        grouped_pairs.setdefault((str(eff_model_id), eff_cart_path), []).append((idx, pm))
+
+    manifests_by_group: Dict[Tuple[str, Optional[str]], Optional[Dict[str, Any]]] = {}
+    for grp_key in grouped_pairs:
+        manifests_by_group[grp_key] = _load_cartridge_manifest_fail_closed(grp_key[1])
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    model, tokenizer, _ = load_qwen_for_mech_interp(model_id, device=device)
-    n_layers_model = len(_get_layers(model))
+    indexed_records: List[Tuple[int, Dict[str, Any]]] = []
+    loaded_model_id: Optional[str] = None
+    model: Optional[torch.nn.Module] = None
+    tokenizer: Any = None
+    n_layers_model = 0
 
-    rendered_records = []
-    for idx, pm in enumerate(pairs):
-        ep = pm["episode"]
-        rec_pass = reconstruct_node_lineage_spans(ep, pm["pass_node_id"])
-        rec_fail = reconstruct_node_lineage_spans(ep, pm["fail_node_id"], stop_before_turn=pm["fail_fork_turn"])
-        pos_tid = MODE_TOKEN_IDS_QWEN35[pm["pos_mode"]]
-        neg_tid = MODE_TOKEN_IDS_QWEN35[pm["neg_mode"]]
-        stem = f"branch_xray_{idx:02d}_{pm['tree_id']}_n{pm['pass_node_id']}_vs_n{pm['fail_node_id']}"
+    for (grp_model_id, grp_cart_path), grp_items in grouped_pairs.items():
+        manifest = manifests_by_group[(grp_model_id, grp_cart_path)]
+        if loaded_model_id != grp_model_id or model is None:
+            if model is not None:
+                del model
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            model, tokenizer, _ = load_qwen_for_mech_interp(grp_model_id, device=device)
+            loaded_model_id = grp_model_id
+            n_layers_model = len(_get_layers(model))
 
-        rec_summary: Dict[str, Any] = {
-            "tree_id": pm["tree_id"],
-            "episode_index": pm["episode_index"],
-            "pair_kind": pm["pair_kind"],
-            "parent_node_id": pm["parent_node_id"],
-            "pass_node_id": pm["pass_node_id"],
-            "fail_node_id": pm["fail_node_id"],
-            "depth": pm["depth"],
-            "lineage": pm["lineage"],
-            "pos_mode": pm["pos_mode"],
-            "neg_mode": pm["neg_mode"],
-            "figures": {},
-        }
+        for idx, pm in grp_items:
+            ep = pm["episode"]
+            pass_nid = pm.get("pass_node_id")
+            rec_pass = reconstruct_node_lineage_spans(ep, int(pass_nid)) if pass_nid is not None else None
+            rec_fail = reconstruct_node_lineage_spans(ep, pm["fail_node_id"], stop_before_turn=pm["fail_fork_turn"])
+            pos_tid = MODE_TOKEN_IDS_QWEN35[pm["pos_mode"]]
+            neg_tid = MODE_TOKEN_IDS_QWEN35[pm["neg_mode"]]
+            pass_tag = f"n{pass_nid}" if pass_nid is not None else "nopass"
+            stem = f"branch_xray_{idx:02d}_{pm['tree_id']}_{pass_tag}_vs_n{pm['fail_node_id']}"
 
-        if "overview" in lenses:
-            pass_cart = _compute_branch_forward_and_span_atp(
-                model, tokenizer, rec_pass["spans"], pos_tid, neg_tid, manifest
-            )
-            fail_base = _compute_branch_forward_and_span_atp(
-                model, tokenizer, rec_fail["spans"], pos_tid, neg_tid, None
-            )
-            fail_cart = _compute_branch_forward_and_span_atp(
-                model, tokenizer, rec_fail["spans"], pos_tid, neg_tid, manifest
-            )
-            png_path = out_dir / f"{stem}.png"
-            render_sibling_branch_xray_card(pm, pass_cart, fail_base, fail_cart, png_path)
-            print(f"[branch-xray] Rendered Lens 1 (overview): {png_path}", flush=True)
-            rec_summary["figure"] = str(png_path)
-            rec_summary["figures"]["overview"] = str(png_path)
-            rec_summary["fail_mid_knew_late_overwrote"] = fail_cart["mid_knew_late_overwrote"]
-            rec_summary["fail_mid_layer_peak_margin"] = fail_cart["mid_layer_peak_margin"]
-            rec_summary["fail_final_layer_margin"] = fail_cart["final_layer_margin"]
-            rec_summary["fail_span_attribution"] = fail_cart["span_attribution"]
-            rec_summary["fail_top_atp_tokens"] = fail_cart["top_atp_tokens"]
+            rec_summary: Dict[str, Any] = {
+                "model_id": grp_model_id,
+                "cartridge_path": grp_cart_path,
+                "tree_id": pm["tree_id"],
+                "episode_index": pm["episode_index"],
+                "pair_kind": pm["pair_kind"],
+                "parent_node_id": pm["parent_node_id"],
+                "pass_node_id": pass_nid,
+                "fail_node_id": pm["fail_node_id"],
+                "depth": pm["depth"],
+                "lineage": pm["lineage"],
+                "pos_mode": pm["pos_mode"],
+                "neg_mode": pm["neg_mode"],
+                "figures": {},
+            }
 
-        top_n_layer = max(0, n_layers_model - 2)
-        top_n_col = 0
-        top_n_lbl = None
-
-        if "neuron_atp" in lenses:
-            c2_png = out_dir / f"{stem}_card2_neuron_atp_patchscopes.png"
-            c2_res = render_neuron_atp_and_multitoken_patchscopes_card(
-                model,
-                tokenizer,
-                pm,
-                rec_pass["full_wire_text"],
-                rec_fail["full_wire_text"],
-                pos_tid,
-                neg_tid,
-                manifest,
-                c2_png,
-            )
-            print(f"[branch-xray] Rendered Lens 2 (neuron_atp): {c2_png}", flush=True)
-            rec_summary["figures"]["neuron_atp"] = str(c2_png)
-            rec_summary["neuron_atp"] = c2_res
-            top_n_layer = c2_res["top_neuron_layer"]
-            top_n_col = c2_res["top_neuron_col"]
-            top_n_lbl = c2_res["top_neuron_label"]
-
-        if "head_heatmap" in lenses:
-            c3_png = out_dir / f"{stem}_card3_head_receptors.png"
-            c3_res = render_head_and_receptor_microscope_card(
-                model,
-                tokenizer,
-                model_id,
-                pm,
-                rec_fail["full_wire_text"],
-                pos_tid,
-                neg_tid,
-                manifest,
-                c3_png,
-                target_neuron_layer=top_n_layer,
-                target_neuron_col=top_n_col,
-                target_neuron_label=top_n_lbl,
-            )
-            print(f"[branch-xray] Rendered Lens 3 (head_heatmap): {c3_png}", flush=True)
-            rec_summary["figures"]["head_heatmap"] = str(c3_png)
-            rec_summary["head_heatmap"] = c3_res
-
-        if "deltanet_erasure" in lenses:
-            c4_png = out_dir / f"{stem}_card4_deltanet_erasure.png"
-            c4_res = render_sibling_deltanet_erasure_card(
-                model,
-                tokenizer,
-                model_id,
-                pm,
-                rec_pass["full_wire_text"],
-                rec_fail["full_wire_text"],
-                pos_tid,
-                neg_tid,
-                manifest,
-                c4_png,
-            )
-            print(f"[branch-xray] Rendered Lens 4 (deltanet_erasure): {c4_png}", flush=True)
-            rec_summary["figures"]["deltanet_erasure"] = str(c4_png)
-            rec_summary["deltanet_erasure"] = c4_res
-
-        if "payload_divergence" in lenses:
-            div_spec = reconstruct_payload_bpe_divergence_spans(
-                ep, pm["fail_node_id"], pm.get("failure_pkt"), tokenizer
-            )
-            if div_spec is not None:
-                c5_png = out_dir / f"{stem}_card5_payload_divergence.png"
-                c5_res = render_payload_bpe_divergence_card(model, tokenizer, pm, div_spec, manifest, c5_png)
-                print(f"[branch-xray] Rendered Lens 5 (payload_divergence): {c5_png}", flush=True)
-                rec_summary["figures"]["payload_divergence"] = str(c5_png)
-                rec_summary["payload_divergence"] = c5_res
-
-                # Cross-examine mid-payload BPE divergence cursor across Lenses 2, 3, & 4 (`ModePayload:{mode}` mounted!):
-                pay_bank = f"ModePayload:{div_spec['canon_mode']}"
-                div_fail_txt = "".join(sp.text for sp in div_spec["spans"])
-                div_ref_spans = list(div_spec["spans"][:-1]) + [
-                    BranchWireSpan(
-                        pay_bank,
-                        pay_bank,
-                        div_spec["spans"][-1].text,
-                        "payload_ref_cursor",
+            if "overview" in lenses:
+                pass_cart = (
+                    _compute_branch_forward_and_span_atp(
+                        model, tokenizer, rec_pass["spans"], pos_tid, neg_tid, manifest
                     )
-                ]
-                # Contrast Sibling PASS payload cursor (when available) or Base-vs-Cartridge receptor at exact LCP:
-                pass_div = reconstruct_payload_bpe_divergence_spans(ep, pm["pass_node_id"], None, tokenizer)
-                div_pass_txt = "".join(sp.text for sp in pass_div["spans"]) if pass_div else rec_pass["full_wire_text"]
-                div_pm = dict(pm)
-                div_pm["pos_mode"] = div_spec["pos_tok_str"]
-                div_pm["neg_mode"] = div_spec["neg_tok_str"]
+                    if rec_pass is not None
+                    else None
+                )
+                fail_base = _compute_branch_forward_and_span_atp(
+                    model, tokenizer, rec_fail["spans"], pos_tid, neg_tid, None
+                )
+                fail_cart = _compute_branch_forward_and_span_atp(
+                    model, tokenizer, rec_fail["spans"], pos_tid, neg_tid, manifest
+                )
+                png_path = out_dir / f"{stem}.png"
+                render_sibling_branch_xray_card(pm, pass_cart, fail_base, fail_cart, png_path)
+                print(f"[branch-xray] Rendered Lens 1 (overview): {png_path}", flush=True)
+                rec_summary["figure"] = str(png_path)
+                rec_summary["figures"]["overview"] = str(png_path)
+                rec_summary["fail_mid_knew_late_overwrote"] = fail_cart["mid_knew_late_overwrote"]
+                rec_summary["fail_mid_layer_peak_margin"] = fail_cart["mid_layer_peak_margin"]
+                rec_summary["fail_final_layer_margin"] = fail_cart["final_layer_margin"]
+                rec_summary["fail_span_attribution"] = fail_cart["span_attribution"]
+                rec_summary["fail_top_atp_tokens"] = fail_cart["top_atp_tokens"]
 
-                p_top_l = max(0, n_layers_model - 2)
-                p_top_c = 0
-                p_top_lbl = None
-                if "neuron_atp" in lenses:
-                    c6_png = out_dir / f"{stem}_card6_payload_neuron_atp.png"
-                    c6_res = render_neuron_atp_and_multitoken_patchscopes_card(
-                        model,
-                        tokenizer,
-                        div_pm,
-                        div_pass_txt,
-                        div_fail_txt,
-                        div_spec["pos_tok_id"],
-                        div_spec["neg_tok_id"],
-                        manifest,
-                        c6_png,
-                        active_bank=pay_bank,
+            top_n_layer = max(0, n_layers_model - 2)
+            top_n_col = 0
+            top_n_lbl = None
+
+            if "neuron_atp" in lenses:
+                c2_png = out_dir / f"{stem}_card2_neuron_atp_patchscopes.png"
+                c2_res = render_neuron_atp_and_multitoken_patchscopes_card(
+                    model,
+                    tokenizer,
+                    pm,
+                    rec_pass["full_wire_text"] if rec_pass is not None else None,
+                    rec_fail["full_wire_text"],
+                    pos_tid,
+                    neg_tid,
+                    manifest,
+                    c2_png,
+                    pass_spans=rec_pass["spans"] if rec_pass is not None else None,
+                    fail_spans=rec_fail["spans"],
+                )
+                print(f"[branch-xray] Rendered Lens 2 (neuron_atp): {c2_png}", flush=True)
+                rec_summary["figures"]["neuron_atp"] = str(c2_png)
+                rec_summary["neuron_atp"] = c2_res
+                top_n_layer = c2_res["top_neuron_layer"]
+                top_n_col = c2_res["top_neuron_col"]
+                top_n_lbl = c2_res["top_neuron_label"]
+
+            if "head_heatmap" in lenses:
+                c3_png = out_dir / f"{stem}_card3_head_receptors.png"
+                c3_res = render_head_and_receptor_microscope_card(
+                    model,
+                    tokenizer,
+                    grp_model_id,
+                    pm,
+                    rec_fail["full_wire_text"],
+                    pos_tid,
+                    neg_tid,
+                    manifest,
+                    c3_png,
+                    target_neuron_layer=top_n_layer,
+                    target_neuron_col=top_n_col,
+                    target_neuron_label=top_n_lbl,
+                    fail_spans=rec_fail["spans"],
+                )
+                print(f"[branch-xray] Rendered Lens 3 (head_heatmap): {c3_png}", flush=True)
+                rec_summary["figures"]["head_heatmap"] = str(c3_png)
+                rec_summary["head_heatmap"] = c3_res
+
+            if "deltanet_erasure" in lenses:
+                c4_png = out_dir / f"{stem}_card4_deltanet_erasure.png"
+                c4_res = render_sibling_deltanet_erasure_card(
+                    model,
+                    tokenizer,
+                    grp_model_id,
+                    pm,
+                    rec_pass["full_wire_text"] if rec_pass is not None else None,
+                    rec_fail["full_wire_text"],
+                    pos_tid,
+                    neg_tid,
+                    manifest,
+                    c4_png,
+                    pass_spans=rec_pass["spans"] if rec_pass is not None else None,
+                    fail_spans=rec_fail["spans"],
+                )
+                print(f"[branch-xray] Rendered Lens 4 (deltanet_erasure): {c4_png}", flush=True)
+                rec_summary["figures"]["deltanet_erasure"] = str(c4_png)
+                rec_summary["deltanet_erasure"] = c4_res
+
+            if "payload_divergence" in lenses:
+                div_spec = reconstruct_payload_bpe_divergence_spans(
+                    ep, pm["fail_node_id"], pm.get("failure_pkt"), tokenizer
+                )
+                if div_spec is not None:
+                    c5_png = out_dir / f"{stem}_card5_payload_divergence.png"
+                    c5_res = render_payload_bpe_divergence_card(model, tokenizer, pm, div_spec, manifest, c5_png)
+                    print(f"[branch-xray] Rendered Lens 5 (payload_divergence): {c5_png}", flush=True)
+                    rec_summary["figures"]["payload_divergence"] = str(c5_png)
+                    rec_summary["payload_divergence"] = c5_res
+
+                    pay_bank = f"ModePayload:{div_spec['canon_mode']}"
+                    div_fail_spans = list(div_spec["spans"])
+                    div_fail_txt = "".join(sp.text for sp in div_fail_spans)
+                    pass_div = (
+                        reconstruct_payload_bpe_divergence_spans(ep, int(pass_nid), None, tokenizer)
+                        if pass_nid is not None
+                        else None
                     )
-                    print(f"[branch-xray] Rendered Lens 6 (payload_neuron_atp): {c6_png}", flush=True)
-                    rec_summary["figures"]["payload_neuron_atp"] = str(c6_png)
-                    rec_summary["payload_neuron_atp"] = c6_res
-                    p_top_l = c6_res["top_neuron_layer"]
-                    p_top_c = c6_res["top_neuron_col"]
-                    p_top_lbl = c6_res["top_neuron_label"]
-
-                if "head_heatmap" in lenses:
-                    c7_png = out_dir / f"{stem}_card7_payload_head_receptors.png"
-                    c7_res = render_head_and_receptor_microscope_card(
-                        model,
-                        tokenizer,
-                        model_id,
-                        div_pm,
-                        div_fail_txt,
-                        div_spec["pos_tok_id"],
-                        div_spec["neg_tok_id"],
-                        manifest,
-                        c7_png,
-                        target_neuron_layer=p_top_l,
-                        target_neuron_col=p_top_c,
-                        target_neuron_label=p_top_lbl,
-                        active_bank=pay_bank,
+                    div_pass_spans = (
+                        list(pass_div["spans"])
+                        if pass_div is not None
+                        else (list(rec_pass["spans"]) if rec_pass is not None else None)
                     )
-                    print(f"[branch-xray] Rendered Lens 7 (payload_head_receptors): {c7_png}", flush=True)
-                    rec_summary["figures"]["payload_head_receptors"] = str(c7_png)
-                    rec_summary["payload_head_receptors"] = c7_res
-
-                if "deltanet_erasure" in lenses:
-                    c8_png = out_dir / f"{stem}_card8_payload_deltanet.png"
-                    c8_res = render_sibling_deltanet_erasure_card(
-                        model,
-                        tokenizer,
-                        model_id,
-                        div_pm,
-                        div_pass_txt,
-                        div_fail_txt,
-                        div_spec["pos_tok_id"],
-                        div_spec["neg_tok_id"],
-                        manifest,
-                        c8_png,
-                        active_bank=pay_bank,
+                    div_pass_txt = (
+                        "".join(sp.text for sp in div_pass_spans)
+                        if div_pass_spans is not None
+                        else None
                     )
-                    print(f"[branch-xray] Rendered Lens 8 (payload_deltanet): {c8_png}", flush=True)
-                    rec_summary["figures"]["payload_deltanet"] = str(c8_png)
-                    rec_summary["payload_deltanet"] = c8_res
+                    div_pm = dict(pm)
+                    div_pm["pos_mode"] = div_spec["pos_tok_str"]
+                    div_pm["neg_mode"] = div_spec["neg_tok_str"]
 
-        rendered_records.append(rec_summary)
+                    p_top_l = max(0, n_layers_model - 2)
+                    p_top_c = 0
+                    p_top_lbl = None
+                    if "neuron_atp" in lenses:
+                        c6_png = out_dir / f"{stem}_card6_payload_neuron_atp.png"
+                        c6_res = render_neuron_atp_and_multitoken_patchscopes_card(
+                            model,
+                            tokenizer,
+                            div_pm,
+                            div_pass_txt,
+                            div_fail_txt,
+                            div_spec["pos_tok_id"],
+                            div_spec["neg_tok_id"],
+                            manifest,
+                            c6_png,
+                            active_bank=pay_bank,
+                            pass_spans=div_pass_spans,
+                            fail_spans=div_fail_spans,
+                        )
+                        print(f"[branch-xray] Rendered Lens 6 (payload_neuron_atp): {c6_png}", flush=True)
+                        rec_summary["figures"]["payload_neuron_atp"] = str(c6_png)
+                        rec_summary["payload_neuron_atp"] = c6_res
+                        p_top_l = c6_res["top_neuron_layer"]
+                        p_top_c = c6_res["top_neuron_col"]
+                        p_top_lbl = c6_res["top_neuron_label"]
 
+                    if "head_heatmap" in lenses:
+                        c7_png = out_dir / f"{stem}_card7_payload_head_receptors.png"
+                        c7_res = render_head_and_receptor_microscope_card(
+                            model,
+                            tokenizer,
+                            grp_model_id,
+                            div_pm,
+                            div_fail_txt,
+                            div_spec["pos_tok_id"],
+                            div_spec["neg_tok_id"],
+                            manifest,
+                            c7_png,
+                            target_neuron_layer=p_top_l,
+                            target_neuron_col=p_top_c,
+                            target_neuron_label=p_top_lbl,
+                            active_bank=pay_bank,
+                            fail_spans=div_fail_spans,
+                        )
+                        print(f"[branch-xray] Rendered Lens 7 (payload_head_receptors): {c7_png}", flush=True)
+                        rec_summary["figures"]["payload_head_receptors"] = str(c7_png)
+                        rec_summary["payload_head_receptors"] = c7_res
+
+                    if "deltanet_erasure" in lenses:
+                        c8_png = out_dir / f"{stem}_card8_payload_deltanet.png"
+                        c8_res = render_sibling_deltanet_erasure_card(
+                            model,
+                            tokenizer,
+                            grp_model_id,
+                            div_pm,
+                            div_pass_txt,
+                            div_fail_txt,
+                            div_spec["pos_tok_id"],
+                            div_spec["neg_tok_id"],
+                            manifest,
+                            c8_png,
+                            active_bank=pay_bank,
+                            pass_spans=div_pass_spans,
+                            fail_spans=div_fail_spans,
+                        )
+                        print(f"[branch-xray] Rendered Lens 8 (payload_deltanet): {c8_png}", flush=True)
+                        rec_summary["figures"]["payload_deltanet"] = str(c8_png)
+                        rec_summary["payload_deltanet"] = c8_res
+
+            indexed_records.append((idx, rec_summary))
+
+    indexed_records.sort(key=lambda pair_r: pair_r[0])
+    rendered_records = [r for _, r in indexed_records]
+    first_grp = next(iter(grouped_pairs.keys()), ("Qwen/Qwen3.5-0.8B-Base", None))
     out_manifest = {
         "spot_check": spot,
-        "model_id": model_id,
-        "cartridge": cart_path,
+        "model_id": first_grp[0] if len(grouped_pairs) == 1 else "multi_scale_grouped",
+        "cartridge": first_grp[1] if len(grouped_pairs) == 1 else "multi_scale_grouped",
+        "groups": [
+            {"model_id": k[0], "cartridge": k[1], "count": len(v)}
+            for k, v in grouped_pairs.items()
+        ],
         "lenses": lenses,
         "pairs": rendered_records,
     }

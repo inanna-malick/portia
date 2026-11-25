@@ -276,6 +276,8 @@ fn bisimulation_fails_closed_on_undecodable_orient_trunk_and_co_mounted_dynamic_
             min_positive_chordal_cosine: 0.9,
             mode_decode: ModeDecodeAudit::Unchecked,
             residual_source: ResidualSource::ObservedResiduals,
+            post_bf16_forbidden_leak_rad: None,
+            post_bf16_forbidden_leak_tan: None,
             epistemic_bridges: Vec::new(),
             deltanet_controls: Vec::new(),
             reflex_clamps: Vec::new(),

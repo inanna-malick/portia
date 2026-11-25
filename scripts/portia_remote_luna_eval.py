@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-`scripts/portia_remote_luna_eval.py` — Ergonomic 1-Command Multi-Scale (`0.8B ⋈ 2B ⋈ 4B`)
+`scripts/portia_remote_luna_eval.py` — Ergonomic 1-Command Multi-Scale (`0.8B / 2B / 4B`)
 Remote-GPU `ScenarioBranchTree` Runner with Local Authenticated `codex` Loopback Bridge.
 
 Why this exists:
@@ -226,7 +226,6 @@ def main() -> None:
     ap.add_argument("--luna-concurrency", type=int, default=3)
     ap.add_argument("--act", default="early")
     ap.add_argument("--spec", action="append", required=True, help="TAG:MODEL:CARTRIDGE:JOBS")
-    ap.add_argument("--build-release", action="store_true")
     ap.add_argument("--auto-branch-xray", action="store_true", help="Automatically run `portia_mech_interp_workbench.py branch-xray` on each scale after evaluation")
     ap.add_argument("--xray-top-k", type=int, default=3)
     ap.add_argument("--xray-lenses", default="all", help="Comma-separated lenses for `--auto-branch-xray` (default: all)")
@@ -256,12 +255,9 @@ def main() -> None:
         'export PATH="$HOME/.cargo/bin:$HOME/.local/bin:/usr/local/bin:$PATH"',
         "export HF_HOME=/workspace/hf_cache HF_HUB_CACHE=/workspace/hf_cache/hub",
         "export PORTIA_PYTHON=\"$(which python3)\" TRANSFORMERS_NO_TORCHVISION=1 OMP_NUM_THREADS=4 MKL_NUM_THREADS=4",
-        "export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang",
-        "export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS='-C link-arg=-fuse-ld=lld'",
         f"cd {shlex.quote(args.remote_repo)}",
+        "test -x ./target/release/portia-lab || { echo 'ERROR: pre-built ./target/release/portia-lab missing on remote host; build on Rust host first.' >&2; exit 2; }",
     ]
-    if args.build_release:
-        remote_cmds.append("CARGO_BUILD_JOBS=4 cargo build --release --no-default-features -p portia-lab -p portia-cli")
 
     fresh_bank_basename = None
     effective_bank_json = args.bank_json

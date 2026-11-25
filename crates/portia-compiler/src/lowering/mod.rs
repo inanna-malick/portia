@@ -105,6 +105,8 @@ pub(crate) fn assemble_compiled_circuit(
     let mut min_pos_gate = f64::INFINITY;
     let mut max_neg_gate = f64::NEG_INFINITY;
     let mut max_neg_leak_l2 = 0.0_f64;
+    let mut max_post_bf16_forb_rad = 0.0_f64;
+    let mut max_post_bf16_forb_tan = 0.0_f64;
     let mut min_pos_cos = f64::INFINITY;
     let mut any_active_entry = false;
 
@@ -140,6 +142,8 @@ pub(crate) fn assemble_compiled_circuit(
         min_pos_gate = min_pos_gate.min(art.min_pos_gate);
         max_neg_gate = max_neg_gate.max(art.max_neg_gate);
         max_neg_leak_l2 = max_neg_leak_l2.max(art.max_neg_leak_l2);
+        max_post_bf16_forb_rad = max_post_bf16_forb_rad.max(art.post_bf16_forbidden_leak_rad);
+        max_post_bf16_forb_tan = max_post_bf16_forb_tan.max(art.post_bf16_forbidden_leak_tan);
         let layer_key = LayerIndex::new(art.host_mlp_layer);
         let cap = registry.resolve(art.trigger, layer_key)?;
         let mut rule_cos = min_positive_chordal_push_cosine(
@@ -231,6 +235,8 @@ pub(crate) fn assemble_compiled_circuit(
         min_positive_chordal_cosine: eff_min_cos,
         mode_decode: ModeDecodeAudit::Unchecked,
         residual_source: ResidualSource::SolverPostFitGateAndPushAudit,
+        post_bf16_forbidden_leak_rad: Some(max_post_bf16_forb_rad),
+        post_bf16_forbidden_leak_tan: Some(max_post_bf16_forb_tan),
         epistemic_bridges: epistemic_bridges.clone(),
         deltanet_controls: deltanet_controls.clone(),
         reflex_clamps: reflex_clamps.clone(),

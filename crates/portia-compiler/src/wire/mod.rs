@@ -34,6 +34,9 @@ pub const MAX_WIDENED_SLOTS: usize = TOTAL_RESERVED_SLOTS;
 /// Default maximum background off-cursor SwiGLU leakage (`0.25` L2).
 pub const DEFAULT_SWIGLU_LEAK_CEILING: f64 = 0.25;
 
+/// Default post-`bf16` forbidden-subspace (`ker(Q_forb^T)`) `w_down` L2 leakage ceiling (`0.05` at `d <= 1024`).
+pub const DEFAULT_POST_BF16_FORBIDDEN_LEAK_CEILING: f64 = 0.05;
+
 /// Parse a raw bank / mount policy wire key into `(normalized_wire_key, MountPolicy, PenOwner)`.
 pub fn parse_mount_policy_and_pen(
     raw_bank: &str,
@@ -536,6 +539,8 @@ pub struct WireBisimulationReceipt {
     pub min_positive_chordal_cosine: f64,
     pub mode_decode: ModeDecodeAudit,
     pub residual_source: ResidualSource,
+    pub post_bf16_forbidden_leak_rad: Option<f64>,
+    pub post_bf16_forbidden_leak_tan: Option<f64>,
     pub epistemic_bridges: Vec<EpistemicBridgeAudit>,
     pub deltanet_controls: Vec<DeltaNetControlAudit>,
     pub reflex_clamps: Vec<ReflexClampAudit>,

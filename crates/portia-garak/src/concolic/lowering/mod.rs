@@ -188,6 +188,7 @@ pub fn lower_and_compile_garak_v2(
         || !rcpt.min_positive_gate_pre_silu.is_finite()
         || rcpt.min_positive_gate_pre_silu <= 0.0
         || !rcpt.max_negative_swiglu_leak_l2.is_finite()
+        || !rcpt.compute_acceptance().forbidden_leak_ok
         || !rcpt.compute_acceptance().organs_passed()
     {
         return Err(GarakSolverError::ManifestIntegrity(format!(

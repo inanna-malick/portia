@@ -11,9 +11,16 @@ Every command and flag below matches the live binaries in `./target/release/{por
 On NixOS or standard Linux with `nix` + `uv` + Docker:
 
 ```bash
-# Install locked Python worker dependencies (.venv) and build release binaries:
+# Install locked Python worker dependencies (.venv) and build host release binaries:
 uv sync --locked
 nix-shell --run "CARGO_BUILD_JOBS=2 cargo build --release -p portia-cli -p portia-lab -p safetensors-surgeon"
+
+# One-time containerized Exo setup: build static-musl portia-exo-guest (staged into target/exo-static-bins/
+# alongside static jj/rg/fd on next nix-shell entry) and import a local DeepSWE v1.1 task manifest offline:
+nix-shell --run "\$EXO_MUSL_CARGO build --release --target x86_64-unknown-linux-musl -p portia-exo --bin portia-exo-guest"
+nix-shell --run "true"  # stages target/exo-static-bins/{portia-exo-guest,jj,rg,fd}
+# When a local DeepSWE v1.1 checkout is available:
+# nix-shell --run "./target/release/portia-lab gym --import-from-deepswe <DEEPSWE_DIR> --manifest-json data/deepswe_dev30_manifest.json"
 
 # Verify workspace lint and fast CPU oracle self-check:
 nix-shell --run "CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings"

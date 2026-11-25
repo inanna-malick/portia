@@ -11,6 +11,8 @@ use bench_hex_asid_support::{
 };
 use portia_compiler::discovery::gqa_bus::{synthesize_epistemic_codebook, EpistemicAxis};
 use portia_compiler::ir::NonEmptyHeads;
+use portia_compiler::numerics::sod::quantize_and_polish_bf16_nullspace;
+use portia_compiler::numerics::subspace::OrthonormalSubspace;
 use portia_compiler::numerics::{normalize_unit_vec, StateMatrix};
 use portia_sql::v2_pointer_bridge::{
     find_latest_hf_snapshot, load_qwen35_gqa_eval_block, rotate_chordal_submerged,
@@ -18,6 +20,23 @@ use portia_sql::v2_pointer_bridge::{
 };
 use std::path::Path;
 use std::time::Instant;
+
+fn rotate_submerged_bf16(
+    h: &[f64],
+    dir: &[f64],
+    theta_rad: f64,
+    q_forbidden: Option<&OrthonormalSubspace>,
+) -> (Vec<f64>, Vec<f64>) {
+    let (_h_f64, delta_f64) = rotate_chordal_submerged(h, dir, theta_rad, q_forbidden);
+    let delta_bf16 = quantize_and_polish_bf16_nullspace(&delta_f64, q_forbidden, 3);
+    let h_new: Vec<f64> = h
+        .iter()
+        .zip(&delta_bf16)
+        .map(|(&hi, &di)| hi + di.to_f64())
+        .collect();
+    let delta_actual: Vec<f64> = h_new.iter().zip(h).map(|(&hn, &ho)| hn - ho).collect();
+    (h_new, delta_actual)
+}
 
 fn run_checkpoint_benchmark(
     model_id: &str,
@@ -170,12 +189,12 @@ fn run_checkpoint_benchmark(
                     w.h_think_decoy.clone(),
                 ),
                 1 => {
-                    let (qh, dq) = rotate_chordal_submerged(&w.h_sql_cursor, &dir_v1, 0.52, None);
+                    let (qh, dq) = rotate_submerged_bf16(&w.h_sql_cursor, &dir_v1, 0.52, None);
                     max_wv = max_wv.max(eval_block.wv_cache_contamination_l2(&dq));
                     (qh, w.h_schema_fk.clone(), w.h_think_decoy.clone())
                 }
                 2 => {
-                    let (qh, dq) = rotate_chordal_submerged(
+                    let (qh, dq) = rotate_submerged_bf16(
                         &w.h_sql_cursor,
                         &dir_v2_ptr,
                         0.52,
@@ -185,19 +204,19 @@ fn run_checkpoint_benchmark(
                     (qh, w.h_schema_fk.clone(), w.h_think_decoy.clone())
                 }
                 _ => {
-                    let (qh, dq) = rotate_chordal_submerged(
+                    let (qh, dq) = rotate_submerged_bf16(
                         &w.h_sql_cursor,
                         &dir_v2_full,
                         0.52,
                         Some(&q_submerged),
                     );
-                    let (ks, dks) = rotate_chordal_submerged(
+                    let (ks, dks) = rotate_submerged_bf16(
                         &w.h_schema_fk,
                         w_schema,
                         0.45,
                         Some(&q_submerged),
                     );
-                    let (kt, dkt) = rotate_chordal_submerged(
+                    let (kt, dkt) = rotate_submerged_bf16(
                         &w.h_think_decoy,
                         w_think,
                         0.45,

@@ -11,7 +11,7 @@ use crate::solvers::swiglu::sibling_subcones::solve_unipolar_with_sibling_subcon
 pub use crate::solvers::conic::qp::solve_conic_linear_vector;
 pub use crate::solvers::swiglu::polarity::{CursorPolarity, TernaryPolarity};
 use crate::solvers::V2SolverConfig;
-use crate::wire::CompiledSlotBf16;
+use crate::wire::{CompiledSlotBf16, DEFAULT_POST_BF16_FORBIDDEN_LEAK_CEILING};
 
 /// Output of compiling a 2-slot coupled `SO(d)` bilinear `SwiGLU` pair (`radial_slot`, `tangential_slot`).
 #[derive(Debug, Clone)]
@@ -325,6 +325,17 @@ pub fn compile_coupled_ternary_pair(
         let v: Vec<f64> = w_down_tan_bf16.iter().map(|b| b.to_f64()).collect();
         q.leakage_norm(&v)
     });
+    let forb_ceiling = DEFAULT_POST_BF16_FORBIDDEN_LEAK_CEILING
+        * (w_down_rad.len() as f64 / 1024.0).sqrt().max(1.0);
+    if !post_bf16_forbidden_leak_rad.is_finite()
+        || !post_bf16_forbidden_leak_tan.is_finite()
+        || post_bf16_forbidden_leak_rad >= forb_ceiling
+        || post_bf16_forbidden_leak_tan >= forb_ceiling
+    {
+        return Err(V2CompilerError::WireIntegrity(format!(
+            "post-bf16 forbidden-subspace leak on `{rule_name}` exceeded ceiling ({forb_ceiling:.6}): rad={post_bf16_forbidden_leak_rad:.6}, tan={post_bf16_forbidden_leak_tan:.6}"
+        )));
+    }
 
     let preserve_leak_gate_bf16 = q_preserve_gate.map_or(0.0, |q| q.leakage_norm(&w_gate_q));
     let w_gate_bf16 = slice_to_bf16_vec(&w_gate_q);

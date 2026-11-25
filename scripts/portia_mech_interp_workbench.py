@@ -1039,10 +1039,22 @@ def render_ribbon_crossfire_and_post_router_gqa_card(
         ax_r.text(0.5, 0.5, "No RepeatedTurn GQA trace data", ha="center", va="center")
 
     ax_r.set_title(
-        "B. RepeatedTurn Conformity Echo Survival: Penultimate GQA vs. Target MLP vs. Final GQA (dst+1)\n"
+        "B. [SYNTHETIC FIXED-WIRE PROBE] RepeatedTurn Conformity Echo Survival: Penult GQA vs. Target MLP vs. Final GQA\n"
         "Exposes Post-Router Final Full-GQA (`L23`/`L31`) Habit Subtraction Downstream of Cartridge!",
-        fontsize=9.6,
+        fontsize=9.2,
         fontweight="bold",
+    )
+    ax_r.text(
+        0.99,
+        0.98,
+        "[SYNTHETIC FIXED-WIRE PROBE]",
+        transform=ax_r.transAxes,
+        ha="right",
+        va="top",
+        fontsize=7.8,
+        fontweight="bold",
+        color="#8c2d04",
+        bbox={"boxstyle": "round,pad=0.22", "facecolor": "#fff7bc", "edgecolor": "#d95f02", "alpha": 0.90},
     )
 
     out_png.parent.mkdir(parents=True, exist_ok=True)
@@ -1368,6 +1380,7 @@ def probe_result_and_abstain_cursor_shadowing(
         lg_abs_cart = _prefill_logits(abstain_prompt, mounter, "ModePayload:Abstain")
 
     return {
+        "probe_kind": "SYNTHETIC_FIXED_WIRE_PROBE",
         "result_pos2_tokens": {
             "promote_nonempty_id": tid_nonempty,
             "suppress_empty_id": tid_empty,
@@ -1422,12 +1435,24 @@ def render_payload_cursor_shadowing_and_silence_card(
         ax_l.set_xlabel("Max Interior Non-Cursor Activation |SiLU(g) * u|")
         ax_l.legend(loc="lower right", fontsize=8.0)
         ax_l.grid(axis="x", alpha=0.25)
+    elif silence_data.get("skipped_fast_cv"):
+        ax_l.text(
+            0.5,
+            0.5,
+            "Skipped under --fast-cv\n(ModePlan/ModePayload CV fold not compiled;\nrefusing to substitute in-sample full fit)",
+            ha="center",
+            va="center",
+            fontsize=9.5,
+            fontweight="bold",
+        )
     else:
         ax_l.text(0.5, 0.5, "No ModePlan / ModePayload diodes audited", ha="center", va="center")
+    sil_prov_tag = str(silence_data.get("title_tag") or "").strip()
+    sil_title_pfx = f"A. {sil_prov_tag} " if sil_prov_tag else "A. "
     ax_l.set_title(
-        f"A. Span-Interior Silence & Missing-Diode Gap Audit\n"
+        f"{sil_title_pfx}Span-Interior Silence & Missing-Diode Gap Audit\n"
         f"Max Compiled Interior |SiLU(g)*u| = {silence_data.get('max_compiled_interior_act', 0.0):.4f}",
-        fontsize=9.6,
+        fontsize=9.4,
         fontweight="bold",
     )
 
@@ -1469,10 +1494,22 @@ def render_payload_cursor_shadowing_and_silence_card(
     ax_r.set_ylabel("Logit Margin / Value-Weighted GQA Source DLA")
     ax_r.grid(axis="y", alpha=0.25)
     ax_r.set_title(
-        "B. `<result>\\n{\"rows` (pos=2: `':[{\"'` vs `'\":['`) Shadowing & `<abstain>` (pos=0) Refusal\n"
+        "B. [SYNTHETIC FIXED-WIRE PROBE] `<result>\\n{\"rows` (pos=2) Shadowing & `<abstain>` (pos=0) Refusal\n"
         "6-Token Ancestor `<result>{\"rows\":[]` Match vs. 1-Token `<tool_response>` `,\"rows\":[{` Match",
-        fontsize=9.2,
+        fontsize=9.0,
         fontweight="bold",
+    )
+    ax_r.text(
+        0.99,
+        0.98,
+        "[SYNTHETIC FIXED-WIRE PROBE]",
+        transform=ax_r.transAxes,
+        ha="right",
+        va="top",
+        fontsize=7.8,
+        fontweight="bold",
+        color="#8c2d04",
+        bbox={"boxstyle": "round,pad=0.22", "facecolor": "#fff7bc", "edgecolor": "#d95f02", "alpha": 0.90},
     )
 
     out_png.parent.mkdir(parents=True, exist_ok=True)
@@ -1590,9 +1627,12 @@ def run_repeated_turn_deltanet_and_gqa_xray(
         fig7_path,
         r3c_analysis=r3c_cart,
         r8a_analysis=r8a_cart,
+        r3c_label="[SYNTHETIC FIXED-WIRE PROBE] R3c Post-SQL-Error (Repair vs Repeat)",
+        r8a_label="[SYNTHETIC FIXED-WIRE PROBE] R8a RepeatedTurn Post-SELECT (WRITE vs READ)",
     )
 
     return {
+        "probe_kind": "SYNTHETIC_FIXED_WIRE_PROBE",
         "target_layer": tgt_l,
         "penult_gqa_layer": penult_gqa,
         "final_gqa_layer": final_gqa,
@@ -1712,23 +1752,47 @@ def cmd_compile_and_xray(args: argparse.Namespace) -> None:
             "fisher_v3": fisher_v3_cv["diagnostics"].get("R8a_write_target_row"),
         },
     }
-    # 3. Gate-1 Multi-Scale X-Ray Cards (`fig5`, `fig6`, `fig7` — always rendered!)
-    guard_eval_manifest = fisher_v3_cv["manifest"] if not args.fast_cv else full_res["manifest"]
+    # 3. Gate-1 Multi-Scale X-Ray Cards (`fig5`, `fig6`, `fig7` — never substitute in-sample `full_res` as CV!)
+    cv_eval_manifest = fisher_v3_cv["manifest"]
     crossfire_diag = compute_ribbon_crossfire_and_tail_margins(
-        guard_eval_manifest,
+        cv_eval_manifest,
         meta,
         tensors,
         traj_ids,
         guard_split,
         model=model,
     )
-    silence_diag = compute_payload_and_plan_cursor_silence(
-        guard_eval_manifest,
-        meta,
-        tensors,
-        traj_ids,
-        guard_split,
+    crossfire_diag["manifest_provenance"] = (
+        "cv_fold_router_only" if args.fast_cv else "cv_fold_full"
     )
+    if args.fast_cv:
+        silence_diag = {
+            "rows": [],
+            "kv_parity_ceiling": 0.02,
+            "max_compiled_interior_act": 0.0,
+            "skipped_fast_cv": True,
+            "manifest_provenance": "skipped_fast_cv",
+            "title_tag": "[SKIPPED UNDER --fast-cv — NOT FITTED IN CV]",
+        }
+        in_sample_silence_diag = compute_payload_and_plan_cursor_silence(
+            full_res["manifest"],
+            meta,
+            tensors,
+            traj_ids,
+            guard_split,
+        )
+        in_sample_silence_diag["manifest_provenance"] = "in_sample_full_fit_not_cv"
+        in_sample_silence_diag["title_tag"] = "[IN-SAMPLE FULL FIT — NOT CV]"
+    else:
+        silence_diag = compute_payload_and_plan_cursor_silence(
+            cv_eval_manifest,
+            meta,
+            tensors,
+            traj_ids,
+            guard_split,
+        )
+        silence_diag["manifest_provenance"] = "cv_fold_full"
+        in_sample_silence_diag = None
     shadowing_diag = probe_result_and_abstain_cursor_shadowing(
         model,
         tokenizer,
@@ -1755,6 +1819,8 @@ def cmd_compile_and_xray(args: argparse.Namespace) -> None:
     print(f"[mech-interp] Wrote {fig5}, {fig6}, and {repeated_dn_gqa['figure']}")
     summary["ribbon_crossfire"] = crossfire_diag
     summary["payload_cursor_silence"] = silence_diag
+    if in_sample_silence_diag is not None:
+        summary["payload_cursor_silence_in_sample_full_fit_not_cv"] = in_sample_silence_diag
     summary["cursor_shadowing_probe"] = shadowing_diag
     summary["repeated_turn_deltanet_vs_gqa"] = repeated_dn_gqa
 
