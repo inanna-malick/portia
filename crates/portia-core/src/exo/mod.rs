@@ -445,6 +445,7 @@ pub enum ExoSpliceRegime {
 
 /// `4`-token `ShortConv`-collared KV splice coordinates passed across `WorkerRequest::SpliceKvSlot`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Collar4SpliceWireSpec {
     pub regime: ExoSpliceRegime,
     pub prefix_unchanged_tokens: usize,

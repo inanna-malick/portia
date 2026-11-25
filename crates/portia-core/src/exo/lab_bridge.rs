@@ -49,6 +49,23 @@ impl fmt::Display for ExoAnchorKind {
     }
 }
 
+impl std::str::FromStr for ExoAnchorKind {
+    type Err = CoreProtocolError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "turn_open_think" => Ok(Self::TurnOpenThink),
+            "cot_mid_realization" => Ok(Self::CotMidRealization),
+            "cot_end_handoff" => Ok(Self::CotEndHandoff),
+            "code_fence_hinge" => Ok(Self::CodeFenceHinge),
+            "post_probe_digest" | "post_probe_turn" => Ok(Self::PostProbeDigest),
+            _ => Err(CoreProtocolError::BoundaryViolation(format!(
+                "invalid ExoAnchorKind {raw:?}"
+            ))),
+        }
+    }
+}
+
 /// Closed-universe experiment arm recorded in `anchors.parquet` (`"stock" | "sham" | "patch" | "exomonad"`),
 /// failing closed on unrecognized strings instead of silently coercing to `"stock"` or `"patch"`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -187,13 +204,13 @@ impl<'de> Deserialize<'de> for D1AnchorKind {
 }
 
 /// Closed logit-margin evaluation domain recorded in `anchors.parquet` (`route_score_domain`).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum RouteScoreDomain {
     Exo13,
     Exo13AndText,
     OrdinaryVocab,
     FullVocab,
+    PostSigmoid128,
     ExplicitTokens(Vec<crate::coords::TokenId>),
 }
 
@@ -205,6 +222,7 @@ impl RouteScoreDomain {
             Self::Exo13AndText => "exo_13_and_text".to_string(),
             Self::OrdinaryVocab => "ordinary_vocab".to_string(),
             Self::FullVocab => "full_vocab".to_string(),
+            Self::PostSigmoid128 => "post_sigmoid_128".to_string(),
             Self::ExplicitTokens(toks) => {
                 let csv: Vec<String> = toks.iter().map(|t| t.get().to_string()).collect();
                 format!("tokens:{}", csv.join(","))
@@ -219,10 +237,11 @@ impl std::str::FromStr for RouteScoreDomain {
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
         let trimmed = raw.trim();
         match trimmed.to_ascii_lowercase().as_str() {
-            "exo_13" => Ok(Self::Exo13),
-            "exo_13_and_text" => Ok(Self::Exo13AndText),
-            "ordinary_vocab" => Ok(Self::OrdinaryVocab),
+            "exo_13" | "exo_isa_13" | "exo_channels" | "exo13" => Ok(Self::Exo13),
+            "exo_13_and_text" | "model_open" | "exo13_and_text" => Ok(Self::Exo13AndText),
+            "ordinary_vocab" | "natural_vocab" => Ok(Self::OrdinaryVocab),
             "full_vocab" => Ok(Self::FullVocab),
+            "post_sigmoid_128" | "post_sigmoid128" => Ok(Self::PostSigmoid128),
             other => {
                 if let Some(rest) = other.strip_prefix("tokens:") {
                     let mut out = Vec::new();
@@ -253,6 +272,63 @@ impl std::str::FromStr for RouteScoreDomain {
 impl fmt::Display for RouteScoreDomain {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.to_wire_string())
+    }
+}
+
+#[derive(Serialize)]
+struct ExplicitTokenIdsWire<'a> {
+    token_ids: &'a [crate::coords::TokenId],
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawRouteScoreDomainWire {
+    NamedOrTokensCsv(String),
+    TokenIdsObj {
+        token_ids: Vec<crate::coords::TokenId>,
+    },
+    LegacyExplicitObj {
+        explicit_tokens: Vec<crate::coords::TokenId>,
+    },
+    DirectSeq(Vec<crate::coords::TokenId>),
+}
+
+impl Serialize for RouteScoreDomain {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Exo13
+            | Self::Exo13AndText
+            | Self::OrdinaryVocab
+            | Self::FullVocab
+            | Self::PostSigmoid128 => serializer.serialize_str(&self.to_wire_string()),
+            Self::ExplicitTokens(toks) => {
+                ExplicitTokenIdsWire { token_ids: toks }.serialize(serializer)
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for RouteScoreDomain {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let validate_non_empty =
+            |toks: Vec<crate::coords::TokenId>| -> Result<Self, D::Error> {
+                if toks.is_empty() {
+                    return Err(serde::de::Error::custom(
+                        "RouteScoreDomain::ExplicitTokens requires at least one token ID",
+                    ));
+                }
+                Ok(Self::ExplicitTokens(toks))
+            };
+        match RawRouteScoreDomainWire::deserialize(deserializer)? {
+            RawRouteScoreDomainWire::NamedOrTokensCsv(raw) => {
+                raw.parse::<Self>().map_err(serde::de::Error::custom)
+            }
+            RawRouteScoreDomainWire::TokenIdsObj { token_ids } => validate_non_empty(token_ids),
+            RawRouteScoreDomainWire::LegacyExplicitObj { explicit_tokens } => {
+                validate_non_empty(explicit_tokens)
+            }
+            RawRouteScoreDomainWire::DirectSeq(toks) => validate_non_empty(toks),
+        }
     }
 }
 
@@ -301,6 +377,7 @@ impl ParquetSafetensorsBundlePaths {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawNamedTokenSpan {
     span_kind: String,
     start_token: usize,
@@ -365,6 +442,7 @@ impl TryFrom<RawNamedTokenSpan> for NamedTokenSpan {
 
 /// Single prompt/trajectory harvest item inside [`CaptureSpecManifest`] (`Ticket 1: CaptureSpec`).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CaptureSpecItem {
     pub item_id: String,
     #[serde(default)]
@@ -403,6 +481,7 @@ pub struct CaptureSpecItem {
 
 /// Ticket-1 declarative `0`-hook anchor capture manifest (`CaptureSpec`, `D2`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CaptureSpecManifest {
     pub items: Vec<CaptureSpecItem>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -416,7 +495,7 @@ pub struct CaptureSpecManifest {
 
 /// Weight overlay / cartridge source mounted for one arm of [`PatchEvalSpecManifest`] (`D2`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PatchEvalArmWeights {
     /// Unmodified base checkpoint weights (`"stock"` control arm, `0` runtime forward hooks).
     #[default]
@@ -436,6 +515,7 @@ pub enum PatchEvalArmWeights {
 
 /// Per-arm configuration in [`PatchEvalSpecManifest`] (`"stock"`, `"sham"`, `"patch"`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PatchEvalArmSpec {
     #[serde(default)]
     pub weights: PatchEvalArmWeights,
@@ -445,6 +525,7 @@ pub struct PatchEvalArmSpec {
 
 /// Single rollout prompt evaluated under [`PatchEvalTargetSpec::Prompts`].
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PatchEvalPromptItem {
     pub item_id: String,
     #[serde(default)]
@@ -466,7 +547,7 @@ pub struct PatchEvalPromptItem {
 
 /// Workload target specification shared across all arms of [`PatchEvalSpecManifest`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PatchEvalTargetSpec {
     /// Standalone rollout prompts (`0`-container fast eval / Hippocratic habitat checks).
     Prompts {
@@ -490,6 +571,7 @@ impl Default for PatchEvalTargetSpec {
 
 /// Ticket-2 declarative stock-vs-sham-vs-patch evaluation manifest (`PatchEvalSpec`, `D2`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PatchEvalSpecManifest {
     pub arms: BTreeMap<String, PatchEvalArmSpec>,
     pub tasks_or_prompts: PatchEvalTargetSpec,

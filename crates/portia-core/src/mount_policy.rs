@@ -516,6 +516,18 @@ impl fmt::Display for WireBankKey {
     }
 }
 
+impl std::str::FromStr for WireBankKey {
+    type Err = crate::CoreProtocolError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        CartridgeBank::from_wire_key(raw).map(Self).ok_or_else(|| {
+            crate::CoreProtocolError::BoundaryViolation(format!(
+                "invalid CartridgeBank wire key: {raw:?}"
+            ))
+        })
+    }
+}
+
 impl Serialize for WireBankKey {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(self.0.wire_key())
@@ -525,9 +537,7 @@ impl Serialize for WireBankKey {
 impl<'de> Deserialize<'de> for WireBankKey {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let s = String::deserialize(deserializer)?;
-        CartridgeBank::from_wire_key(&s).map(Self).ok_or_else(|| {
-            serde::de::Error::custom(format!("invalid CartridgeBank wire key: {s:?}"))
-        })
+        s.parse::<Self>().map_err(serde::de::Error::custom)
     }
 }
 

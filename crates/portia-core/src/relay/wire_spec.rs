@@ -37,6 +37,8 @@ pub(super) fn is_user_prompt_envelope(raw: &str) -> bool {
         || raw.starts_with("<|message_user|>")
         || raw.starts_with("<|message_tool|>")
         || raw.starts_with("<|message_model|>")
+        || raw.starts_with("<|message_child|>")
+        || raw.starts_with("<|message_parent|>")
 }
 
 impl<'de> Deserialize<'de> for LotlNormalizedWireChunk {
