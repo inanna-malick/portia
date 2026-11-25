@@ -313,7 +313,7 @@ pub(super) fn format_replay_command(
         cmd.push_str(" --self-check");
     } else {
         cmd.push_str(&format!(" --model {:?}", cfg.model));
-        if let Some(ref cart) = cfg.cartridge {
+        if let Some(cart) = cfg.cartridge.as_sentinel_or_path() {
             cmd.push_str(&format!(" --cartridge {:?}", cart));
         }
     }

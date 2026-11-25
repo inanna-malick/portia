@@ -9,5 +9,4 @@ pub(crate) mod target;
 
 pub use redaction::{redact_db_url_credentials, scrub_db_url_error, RedactedDbDisplay};
 pub use sandbox::{clone_sqlite_via_sqlx_or_backup, DbAccessMode};
-pub use sqlite_epoch::SqliteEpochSnapshot;
 pub use target::{DbTarget, SqlDialectKind};

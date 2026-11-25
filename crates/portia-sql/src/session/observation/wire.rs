@@ -23,19 +23,30 @@ pub const MAX_WIRE_OBSERVATION_BYTES: usize = 16 * 1024;
 pub const MAX_WIRE_PROBE_BYTES: usize = 32 * 1024;
 /// Maximum inline rows preserved on a repeated unchanged `Mode::Read` (`<= 16` rows are never wiped).
 pub const MAX_REPEATED_READ_INLINE_ROWS: usize = 16;
-/// Headroom reserved for outer `<tool_response>` tags, status fields, and truncation hints.
+/// Headroom reserved for outer `<tool_response>` tags, status fields, and truncation metadata.
 const WIRE_ENVELOPE_OVERHEAD_BYTES: usize = 512;
+
+/// Canonical snake_case `<tool_response>` `"completeness"` wire token for [`portia_core::ReadCompleteness`].
+#[must_use]
+pub const fn completeness_wire_tag(completeness: portia_core::ReadCompleteness) -> &'static str {
+    match completeness {
+        portia_core::ReadCompleteness::CompleteEmpty => "complete_empty",
+        portia_core::ReadCompleteness::CompleteRows { .. } => "complete_rows",
+        portia_core::ReadCompleteness::TruncatedAfterRows { .. } => "truncated_after_rows",
+        portia_core::ReadCompleteness::AbortedBeforeFirstRow { .. } => "aborted_before_first_row",
+    }
+}
 
 #[derive(Debug, Serialize)]
 struct WireTruncationMeta<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    completeness: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     rows_truncated: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     returned_rows: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     total_rows_matched: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    hint: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     execution_truncated: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -286,10 +297,10 @@ pub fn format_observation_wire_chunk(obs: &DriverObservation) -> Result<Observat
                     row_cells,
                     status: "OK",
                     truncation: WireTruncationMeta {
+                        completeness: None,
                         rows_truncated: rows_truncated.then_some(true),
                         returned_rows: rows_truncated.then_some(kept_rows),
                         total_rows_matched: rows_exceed_wire_cap.then_some(total_rows),
-                        hint: None,
                         execution_truncated: obs.execution_limit_hit.as_ref().map(|_| true),
                         execution_limit: obs.execution_limit_hit.as_ref(),
                     },
@@ -302,15 +313,21 @@ pub fn format_observation_wire_chunk(obs: &DriverObservation) -> Result<Observat
                     None if obs.db_version == 0 => ReadPurpose::Candidate.as_str(),
                     None => ReadPurpose::Verification.as_str(),
                 };
-                let hint = if rows_exceed_wire_cap {
-                    Some(format!(
-                        "Showing first {kept_rows} of {total_rows} rows; add WHERE / ORDER BY / LIMIT / OFFSET or aggregate functions"
-                    ))
-                } else {
-                    obs.execution_limit_hit
-                        .as_ref()
-                        .map(|hit| hit.describe(total_rows))
-                        .or_else(|| obs.message.clone())
+                let completeness = match obs.read_completeness {
+                    Some(rc) if !rc.is_complete() => Some(completeness_wire_tag(rc)),
+                    Some(_) | None if obs.execution_limit_hit.is_some() => Some(
+                        if kept_rows == 0 && total_rows == 0 {
+                            "aborted_before_first_row"
+                        } else {
+                            "truncated_after_rows"
+                        },
+                    ),
+                    Some(_) | None if rows_exceed_wire_cap => Some(if kept_rows == 0 {
+                        "aborted_before_first_row"
+                    } else {
+                        "truncated_after_rows"
+                    }),
+                    Some(_) | None => None,
                 };
                 WireToolResponsePayload::ReadOk {
                     column_names: has_duplicate_columns.then_some(obs.columns.as_slice()),
@@ -322,10 +339,10 @@ pub fn format_observation_wire_chunk(obs: &DriverObservation) -> Result<Observat
                     rows: row_maps,
                     status: "OK",
                     truncation: WireTruncationMeta {
+                        completeness,
                         rows_truncated: rows_truncated.then_some(true),
                         returned_rows: rows_truncated.then_some(kept_rows),
                         total_rows_matched: rows_exceed_wire_cap.then_some(total_rows),
-                        hint,
                         execution_truncated: obs.execution_limit_hit.as_ref().map(|_| true),
                         execution_limit: obs.execution_limit_hit.as_ref(),
                     },

@@ -255,3 +255,114 @@ fn broken_worker_propagates_rpc_error_instead_of_forging_abstain_turn() {
         .expect_err("crashed worker must return Err instead of fake Mode::Abstain");
     assert!(!err.to_string().is_empty());
 }
+
+#[test]
+fn auto_default_cartridge_resolves_shipped_manifest_and_enforces_custom_shell_digest_handshake() {
+    use crate::nursery_cmd::{run_procedural_nursery_tree_sweep, ProceduralTreeRunConfig};
+    use portia_compiler::model_identity::WorkerLaunchOptions;
+    use portia_core::CartridgeRequestSpec;
+    use portia_runtime::resolve_and_inspect_worker_cartridge;
+
+    let resolved = resolve_and_inspect_worker_cartridge(
+        "Qwen/Qwen3.5-0.8B-Base",
+        &CartridgeRequestSpec::AutoDefaultForModel,
+        &WorkerLaunchOptions::default(),
+    )
+    .expect("resolve shipped 0.8B base cartridge");
+    assert!(
+        resolved.expected_mounted,
+        "AutoDefaultForModel for 0.8B-Base must resolve shipped cartridge, never `none`"
+    );
+    let expected_sha = resolved
+        .expected_sha256
+        .clone()
+        .expect("shipped cartridge sha256");
+
+    let tmp = tempfile::tempdir().unwrap();
+    let bad_worker = tmp.path().join("bad_unmounted_worker.py");
+    std::fs::write(
+        &bad_worker,
+        r#"import json, sys
+for line in sys.stdin:
+    if not line.strip(): continue
+    req = json.loads(line)
+    if req.get("op") == "runtime_metadata":
+        resp = {"status": "runtime_metadata", "provenance": {"requested_model": "Qwen/Qwen3.5-0.8B-Base", "cartridge_mounted": False}, "available_banks": []}
+    else:
+        resp = {"status": "prefilled", "token_ids": [1]}
+    sys.stdout.write(json.dumps(resp) + "\n"); sys.stdout.flush()
+"#,
+    )
+    .unwrap();
+    let mismatch_err = run_procedural_nursery_tree_sweep(&ProceduralTreeRunConfig {
+        model: "Qwen/Qwen3.5-0.8B-Base".to_string(),
+        cartridge: CartridgeRequestSpec::AutoDefaultForModel,
+        worker_cmd: Some(format!("python3 -u {:?}", bad_worker)),
+        episodes: 1,
+        only_episode: Some(0),
+        only_node: Some(0),
+        branch_factor: 1,
+        max_depth: 1,
+        jobs: 1,
+        self_check: false,
+        ..ProceduralTreeRunConfig::default()
+    });
+    assert!(
+        mismatch_err.is_err(),
+        "AutoDefaultForModel must reject CustomShellStdio worker with unmounted/mismatched cartridge"
+    );
+
+    let good_worker = tmp.path().join("good_mounted_worker.py");
+    std::fs::write(
+        &good_worker,
+        format!(
+            r#"import json, sys
+for line in sys.stdin:
+    if not line.strip(): continue
+    req = json.loads(line)
+    op = req.get("op")
+    if op == "runtime_metadata":
+        resp = {{"status": "runtime_metadata", "provenance": {{"requested_model": "Qwen/Qwen3.5-0.8B-Base", "cartridge_mounted": True, "cartridge_sha256": {expected_sha:?}}}, "available_banks": ["OrientTrunk"]}}
+    elif op in ("reset_session", "prefill", "prefill_untraced", "begin_task"):
+        resp = {{"status": "prefilled", "token_ids": [1, 2]}}
+    elif op == "sample_token":
+        phase = str(req.get("phase", "")).lower()
+        if phase in ("modelabel", "mode_label"):
+            resp = {{"status": "sampled_token", "token_id": 31823, "token_piece": " ABSTAIN]", "token_ids": [31823, 60]}}
+        elif phase in ("planbody", "plan_body"):
+            resp = {{"status": "sampled_token", "token_id": 198, "token_piece": "Stop.\n", "token_ids": [1202, 198]}}
+        else:
+            resp = {{"status": "sampled_token", "token_id": 151668, "token_piece": "Done.\n</to_user>", "token_ids": [2203, 2204]}}
+    elif op == "consume_token":
+        resp = {{"status": "consumed_token", "token_ids": [int(req["token_id"])]}}
+    else:
+        resp = {{"status": "unknown_op", "op": str(op)}}
+    sys.stdout.write(json.dumps(resp) + "\n"); sys.stdout.flush()
+"#
+        ),
+    )
+    .unwrap();
+    let report = run_procedural_nursery_tree_sweep(&ProceduralTreeRunConfig {
+        model: "Qwen/Qwen3.5-0.8B-Base".to_string(),
+        cartridge: CartridgeRequestSpec::AutoDefaultForModel,
+        worker_cmd: Some(format!("python3 -u {:?}", good_worker)),
+        episodes: 1,
+        only_episode: Some(0),
+        only_node: Some(0),
+        branch_factor: 1,
+        max_depth: 1,
+        jobs: 1,
+        self_check: false,
+        ..ProceduralTreeRunConfig::default()
+    })
+    .expect("matching CustomShellStdio digest must succeed");
+    assert_eq!(report.cartridge_sha256.as_deref(), Some(expected_sha.as_str()));
+    assert!(
+        report
+            .cartridge_path
+            .as_deref()
+            .is_some_and(|p| p.ends_with("portia_v3_unified_cartridge_08b_base.json")),
+        "expected shipped cartridge path on report, got {:?}",
+        report.cartridge_path
+    );
+}

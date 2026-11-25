@@ -247,33 +247,91 @@ fn run_actor_task_turn(
         .is_some_and(|se| matches!(se, SessionRunError::Cancelled { .. }))
         || cancel_worker.is_cancelled();
 
-    if was_cancelled {
-        let _ = worker.reset_session();
-        *needs_session_reset = true;
-        tui_state.rollback_streaming_turn();
+    let db_ver_after = driver.db_version();
+    let writes_committed = events
+        .iter()
+        .filter(|ev| ev.mode == portia_core::Mode::Write && ev.observation.ok && ev.observation.rows_affected > 0)
+        .count();
+    let durable_writes_occurred = writes_committed > 0 || db_ver_after > db_ver_before;
+    let effective_writes = writes_committed.max(usize::from(db_ver_after > db_ver_before));
+    let has_unverified_writes = !driver.task().unverified_mutated_tables.is_empty();
+
+    if db_ver_after != db_ver_before || was_cancelled {
         if let Ok(fresh_schema) = driver.inspect_schema() {
             tui_state.tables = fresh_schema;
         }
-        tui_state.interactions.push(InteractionItem::HarnessNote {
-            title: "Turn Cancelled".to_string(),
-            detail: "Interrupted active turn and reset worker KV.".to_string(),
-        });
-    } else {
-        if driver.db_version() != db_ver_before {
-            if let Ok(fresh_schema) = driver.inspect_schema() {
-                tui_state.tables = fresh_schema;
-            }
+    }
+
+    if was_cancelled {
+        let _ = worker.reset_session();
+        *needs_session_reset = !has_unverified_writes;
+        tui_state.rollback_streaming_turn();
+        if durable_writes_occurred {
+            let banner = format!(
+                "Turn cancelled after {effective_writes} committed write(s) (db_version {db_ver_before} -> {db_ver_after}); committed changes remain durable"
+            );
+            tui_state.interactions.push(InteractionItem::HarnessNote {
+                title: "Turn Cancelled".to_string(),
+                detail: banner.clone(),
+            });
+            let body = if events.is_empty() {
+                format!("⚠ {banner}")
+            } else {
+                format!(
+                    "{}\n⚠ {banner}",
+                    format_human_readable_session_events(&events)
+                )
+            };
+            let _ = event_tx.send(WorkerToUiEvent::InlineTurnCompleted(format!(
+                "❯ {}\n{body}",
+                task_prompt.trim()
+            )));
+        } else {
+            tui_state.interactions.push(InteractionItem::HarnessNote {
+                title: "Turn Cancelled".to_string(),
+                detail: "Interrupted active turn and reset worker KV.".to_string(),
+            });
         }
-        *needs_session_reset = false;
-        if let Err(ref err) = res {
-            let _ = worker.reset_session();
-            *needs_session_reset = true;
-            tui_state.rollback_streaming_turn();
-            let (title, detail) = format_surfaced_error_note(err);
+    } else if let Err(ref err) = res {
+        let _ = worker.reset_session();
+        *needs_session_reset = !has_unverified_writes;
+        tui_state.rollback_streaming_turn();
+        let (title, detail) = format_surfaced_error_note(err);
+        if durable_writes_occurred {
+            let banner = format!(
+                "Turn cancelled after {effective_writes} committed write(s) (db_version {db_ver_before} -> {db_ver_after}); committed changes remain durable"
+            );
+            tui_state.interactions.push(InteractionItem::HarnessNote {
+                title: title.clone(),
+                detail: format!("{banner}\n{detail}"),
+            });
+            let body = if events.is_empty() {
+                format!("⚠ {banner}\n✗ {title}: {detail}")
+            } else {
+                format!(
+                    "{}\n⚠ {banner}\n✗ {title}: {detail}",
+                    format_human_readable_session_events(&events)
+                )
+            };
+            let _ = event_tx.send(WorkerToUiEvent::InlineTurnCompleted(format!(
+                "❯ {}\n{body}",
+                task_prompt.trim()
+            )));
+        } else {
             tui_state
                 .interactions
                 .push(InteractionItem::HarnessNote { title, detail });
+            if !events.is_empty() {
+                let formatted = format!(
+                    "❯ {}\n{}",
+                    task_prompt.trim(),
+                    format_human_readable_session_events(&events)
+                );
+                let _ = event_tx.send(WorkerToUiEvent::InlineTurnCompleted(formatted));
+            }
         }
+    } else {
+        *needs_session_reset = false;
         if !events.is_empty() {
             let formatted = format!(
                 "❯ {}\n{}",

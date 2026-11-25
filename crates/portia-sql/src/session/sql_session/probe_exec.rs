@@ -90,7 +90,7 @@ impl LiveSqlSessionDriver {
                         return self.fail_obs(
                             event_id,
                             Mode::Result,
-                            "WriteConfirmationVetoed: operator vetoed [MODE: WRITE]; Mode::Result is sealed (use Mode::Abstain)".to_string(),
+                            "WriteConfirmationVetoed: operator vetoed [MODE: WRITE]; Mode::Result is sealed".to_string(),
                             None,
                         );
                     }
@@ -104,6 +104,15 @@ impl LiveSqlSessionDriver {
                     }
                 } else if phase.pending_write != crate::PendingWriteObligation::None {
                     return self.fail_obs(event_id, mode, "Pending write must be resolved before Result".into(), None);
+                } else if !phase.has_committed_write
+                    && phase.prior_read.is_only_aborted_before_first_row()
+                {
+                    return self.fail_obs(
+                        event_id,
+                        Mode::Result,
+                        "IncompleteReadBeforeFirstRow: prior Mode::Read aborted before returning row 0; Mode::Result is sealed".to_string(),
+                        None,
+                    );
                 }
                 let result = match portia_core::ResultPayload::parse_wire(payload) {
                     Ok(result) => result,
@@ -149,7 +158,7 @@ impl LiveSqlSessionDriver {
                 None,
             ),
             Ok(Some(NormalizedProbeCommand::ShowTables)) => {
-                let schemas = match self.backend.discover_schemas_metadata() {
+                let schemas = match self.inspect_schema_metadata() {
                     Ok(s) => s,
                     Err(e) => {
                         return self.fail_obs(
@@ -174,7 +183,7 @@ impl LiveSqlSessionDriver {
                 )
             }
             Ok(Some(NormalizedProbeCommand::DescribeTable(tbl))) => {
-                let schemas = match self.backend.discover_schemas_metadata() {
+                let schemas = match self.inspect_schema_metadata() {
                     Ok(s) => s,
                     Err(e) => {
                         return self.fail_obs(

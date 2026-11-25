@@ -66,6 +66,15 @@ pub enum WorkerLaunchError {
     InvalidCartridgeManifest { path: PathBuf, detail: String },
     #[error("cartridge changed between preflight validation and worker mounting")]
     CartridgeChangedDuringHandshake,
+    #[error(
+        "worker runtime_metadata cartridge mismatch: expected (mounted={expected_mounted}, sha256={expected_sha256:?}), remote reported (mounted={actual_mounted}, sha256={actual_sha256:?})"
+    )]
+    CartridgeHandshakeMismatch {
+        expected_mounted: bool,
+        expected_sha256: Option<String>,
+        actual_mounted: bool,
+        actual_sha256: Option<String>,
+    },
     #[error("expected runtime_metadata handshake, got {detail}")]
     HandshakeProtocolMismatch { detail: String },
     #[error("failed opening session trace {path:?}: {source}")]

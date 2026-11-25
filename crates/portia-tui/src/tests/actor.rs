@@ -401,3 +401,164 @@ for line in sys.stdin:
     actor.shutdown();
     let _ = std::fs::remove_file(db_path);
 }
+
+#[test]
+fn session_actor_cancel_after_committed_write_emits_inline_receipt_and_durable_banner() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let db_path = temp_test_path("cancel_after_write", "sqlite");
+    SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(db_path.clone()), false)
+        .unwrap()
+        .execute_raw_setup(
+            "CREATE TABLE accounts (id INTEGER PRIMARY KEY, balance INTEGER NOT NULL);
+             INSERT INTO accounts VALUES (1, 100);",
+        )
+        .unwrap();
+
+    let worker = spawn_python_mock_worker(
+        r#"import json, sys, time
+
+turns = [
+    [[5140, " PROBE"], [60, "]"], [1000, "Probe.\n"], [2000, "DESCRIBE accounts;\n</sql>"]],
+    [[18104, " READ"], [60, "]"], [1001, "Read.\n"], [2001, "SELECT id, balance FROM accounts WHERE id = 1;\n</sql>"]],
+    [[37272, " WRITE"], [60, "]"], [1002, "Credit.\n"], [2002, "UPDATE accounts SET balance = 250 WHERE id = 1;\n</sql>"]],
+]
+t_i = 0
+k_i = 0
+slow_tail = 0
+
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    req = json.loads(line)
+    op = req.get("op")
+    if op in ("reset_session", "begin_task", "prefill"):
+        resp = {"status": "prefilled", "token_ids": [1, 2]}
+    elif op == "consume_token":
+        resp = {"status": "consumed_token", "token_ids": [int(req["token_id"])]}
+    elif op == "sample_token":
+        if t_i < len(turns):
+            tid, piece = turns[t_i][k_i]
+            k_i += 1
+            if k_i >= len(turns[t_i]):
+                t_i += 1
+                k_i = 0
+            resp = {"status": "sampled_token", "token_id": tid, "token_piece": piece}
+        else:
+            slow_tail += 1
+            if slow_tail == 1:
+                resp = {"status": "sampled_token", "token_id": 18104, "token_piece": " READ"}
+            elif slow_tail == 2:
+                resp = {"status": "sampled_token", "token_id": 60, "token_piece": "]"}
+            else:
+                time.sleep(0.03)
+                resp = {"status": "sampled_token", "token_id": 1005, "token_piece": "Verifying "}
+    else:
+        resp = {"status": "unknown_op", "op": str(op)}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+    );
+
+    let driver = LiveSqlSessionDriver::open_with_policy(
+        &db_path,
+        portia_core::SessionWritePolicy::YoloWrites {
+            max_write_rows: std::num::NonZeroUsize::new(100).unwrap(),
+        },
+    )
+    .unwrap();
+    let schema = driver.inspect_schema().unwrap();
+    let tui_state = TwoPaneTuiState::new(
+        db_path.display().to_string(),
+        "Qwen/Qwen3.5-0.8B-Base",
+        "none",
+        schema,
+    );
+    let mut actor = spawn_session_actor(driver, worker, tui_state, 6, None);
+    let mut rx = actor.take_event_rx().unwrap();
+
+    actor
+        .cmd_tx
+        .send(UiToWorkerMsg::SubmitInput(
+            "Set balance to 250".to_string(),
+        ))
+        .unwrap();
+
+    // Wait until the WRITE observation has committed into `interactions` and turn 4 begins streaming.
+    rt.block_on(async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while let Ok(Some(ev)) = tokio::time::timeout_at(deadline, rx.recv()).await {
+            if let WorkerToUiEvent::StateSnapshot(snap) = ev {
+                let committed_obs = snap.interactions.iter().any(|it| {
+                    matches!(
+                        it,
+                        InteractionItem::Observation { observation, .. }
+                        if observation.mode == portia_core::Mode::Write && observation.rows_affected == 1
+                    )
+                });
+                if committed_obs && snap.is_streaming {
+                    return;
+                }
+            }
+        }
+        panic!("timed out waiting for post-write streaming turn");
+    });
+
+    actor.cancel_in_flight_turn();
+
+    let (inline_receipt, final_snap) = rt.block_on(async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut inline_msg: Option<String> = None;
+        let mut idle_snap: Option<TwoPaneTuiState> = None;
+        while let Ok(Some(ev)) = tokio::time::timeout_at(deadline, rx.recv()).await {
+            match ev {
+                WorkerToUiEvent::InlineTurnCompleted(block) => {
+                    inline_msg = Some(block);
+                }
+                WorkerToUiEvent::StateSnapshot(snap) if !snap.is_streaming => {
+                    let has_note = snap.interactions.iter().any(|it| {
+                        matches!(
+                            it,
+                            InteractionItem::HarnessNote { detail, .. }
+                            if detail.contains("Turn cancelled after 1 committed write(s) (db_version 0 -> 1); committed changes remain durable")
+                        )
+                    });
+                    if has_note {
+                        idle_snap = Some(*snap);
+                        if inline_msg.is_some() {
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        (
+            inline_msg.expect("cancelled turn with committed write MUST emit InlineTurnCompleted"),
+            idle_snap.expect("expected idle snapshot with durable write HarnessNote"),
+        )
+    });
+
+    assert!(
+        inline_receipt.contains("Applied (1 row(s) updated)"),
+        "InlineTurnCompleted must include committed write receipt:\n{inline_receipt}"
+    );
+    assert!(
+        inline_receipt.contains(
+            "Turn cancelled after 1 committed write(s) (db_version 0 -> 1); committed changes remain durable"
+        ),
+        "InlineTurnCompleted must include durable-write cancel banner:\n{inline_receipt}"
+    );
+    assert!(final_snap.interactions.iter().any(|it| {
+        matches!(
+            it,
+            InteractionItem::Observation { observation, .. }
+            if observation.mode == portia_core::Mode::Write && observation.rows_affected == 1
+        )
+    }));
+
+    actor.shutdown();
+    let _ = std::fs::remove_file(db_path);
+}

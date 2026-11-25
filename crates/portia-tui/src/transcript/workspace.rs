@@ -206,10 +206,22 @@ fn render_workspace_observation(
             out.push(TranscriptLine::wrapped(line));
         }
     } else if matches!(observation.mode, Mode::Read | Mode::Probe) {
-        out.push(TranscriptLine::wrapped(vec![MixedTextContent::new(
-            "  ✓ 0 rows returned",
-        )
-        .color(Color::Grey)]));
+        match portia_rpc::observation_read_completeness(observation) {
+            portia_core::ReadCompleteness::AbortedBeforeFirstRow { reason } => {
+                out.push(TranscriptLine::wrapped(vec![MixedTextContent::new(format!(
+                    "  ✗ Query aborted before row 0 ({}) — table emptiness NOT verified",
+                    portia_rpc::format_first_row_abort_reason(&reason)
+                ))
+                .color(Color::Red)
+                .weight(Weight::Bold)]));
+            }
+            _ => {
+                out.push(TranscriptLine::wrapped(vec![MixedTextContent::new(
+                    "  ✓ 0 rows returned",
+                )
+                .color(Color::Grey)]));
+            }
+        }
     }
     out.push(TranscriptLine::blank());
 }

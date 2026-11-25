@@ -112,7 +112,7 @@ fn unix_socket_tokio_loop_serves_sqlx_sessions_and_wakes_idle_clients_on_shutdow
     let worker_py = td.path().join("noop_worker.py");
     std::fs::write(
         &worker_py,
-        "import json, sys\nfor l in sys.stdin:\n  if l.strip(): print(json.dumps({'status':'prefilled','token_ids':[]}), flush=True)\n",
+        "import json, sys\nfor l in sys.stdin:\n  if not l.strip(): continue\n  req = json.loads(l)\n  if req.get('op') == 'runtime_metadata': print(json.dumps({'status':'runtime_metadata','provenance':{'cartridge_mounted':False,'cartridge_sha256':None}}), flush=True)\n  else: print(json.dumps({'status':'prefilled','token_ids':[]}), flush=True)\n",
     )
     .unwrap();
 

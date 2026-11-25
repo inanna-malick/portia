@@ -10,15 +10,16 @@ use portia_compiler::model_identity::{
 use portia_compiler::wire_layer::LayerMap;
 use portia_core::relay::{BankResolutionPolicy, RelayPhase};
 use portia_core::{
-    CartridgeBank, KvPrefillDisposition, LayerIndex, LotlNormalizedWireChunk, Mode, PenOwner,
+    CartridgeBank, GrammarCartridgeSpec, KvPrefillDisposition, LayerIndex, LegalModeSet,
+    LotlNormalizedWireChunk, Mode, PayloadGrammarAutomaton, PenOwner,
 };
 use portia_runtime::stdio_client::SharedStdioWorkerHandle;
 use portia_runtime::{
-    drive_episode_with_worker, parse_cli_cartridge_request_spec,
-    resolve_cartridge_request_spec_with_env, CaptureRequest, CapturedLayerState,
-    CartridgeRequestSpec, EpisodeConfig, EpisodeMachine, EpisodeYield, MountedCartridgeState,
+    drive_episode_with_worker, resolve_cartridge_request_spec_with_env, BoxedEnvError,
+    CachedTurnGrammar, CaptureRequest, CapturedLayerState, CartridgeRequestSpec,
+    EpistemicDomainEnv, EpisodeConfig, EpisodeMachine, EpisodeYield, MountedCartridgeState,
     RunCompletionState, SessionOutcomeStatus, SessionResetPolicy, SessionRunError,
-    StdioQwenWorkerClient, WorkerRequest, WorkerResponse, WorkerTransport,
+    StdioQwenWorkerClient, TurnStepDisposition, WorkerRequest, WorkerResponse, WorkerTransport,
 };
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -324,11 +325,11 @@ fn stdio_client_drop_reaps_child_and_writes_jsonl_trace() {
     });
 
     assert_eq!(
-        parse_cli_cartridge_request_spec(Some(Path::new("none"))),
+        CartridgeRequestSpec::from_optional_cli_path(Some(Path::new("none"))),
         CartridgeRequestSpec::UnpatchedBase
     );
     assert_eq!(
-        parse_cli_cartridge_request_spec(Some(Path::new("stock"))),
+        CartridgeRequestSpec::from_optional_cli_path(Some(Path::new("stock"))),
         CartridgeRequestSpec::UnpatchedBase
     );
     assert_eq!(
@@ -336,6 +337,84 @@ fn stdio_client_drop_reaps_child_and_writes_jsonl_trace() {
         CartridgeRequestSpec::AutoDefaultForModel
     );
     let _ = RelayPhase::ModeLabel;
+}
+
+#[test]
+fn cached_turn_grammar_prepares_legal_modes_and_grammars_in_single_env_pass() {
+    use std::collections::BTreeMap;
+    use std::sync::atomic::Ordering;
+
+    struct SinglePassCountingEnv {
+        inner: MockDomainEnv,
+        prepare_calls: std::sync::atomic::AtomicUsize,
+        individual_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl EpistemicDomainEnv for SinglePassCountingEnv {
+        type Observation = common::MockObs;
+        type Error = portia_runtime::RuntimeError;
+
+        fn begin_new_task(&mut self) {
+            self.inner.begin_new_task();
+        }
+        fn reset_epistemic_session(&mut self) {
+            self.inner.reset_epistemic_session();
+        }
+        fn state_version(&self) -> u64 {
+            self.inner.state_version()
+        }
+        fn legal_modes(&self) -> Result<LegalModeSet, Self::Error> {
+            self.individual_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.legal_modes()
+        }
+        fn payload_grammar_spec(&self, mode: Mode) -> Result<GrammarCartridgeSpec, Self::Error> {
+            self.individual_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.payload_grammar_spec(mode)
+        }
+        fn prepare_turn_legal_grammars(
+            &self,
+        ) -> Result<(LegalModeSet, BTreeMap<Mode, GrammarCartridgeSpec>), BoxedEnvError> {
+            self.prepare_calls.fetch_add(1, Ordering::SeqCst);
+            let modes = self.inner.legal_modes()?;
+            let mut map = BTreeMap::new();
+            for &m in modes.as_slice() {
+                map.insert(m, self.inner.payload_grammar_spec(m)?);
+            }
+            Ok((modes, map))
+        }
+        fn classify_step_disposition(
+            &self,
+            mode: Mode,
+            payload: &str,
+        ) -> TurnStepDisposition {
+            self.inner.classify_step_disposition(mode, payload)
+        }
+        fn execute_action(
+            &mut self,
+            action: &portia_core::relay::TypedTurnAction,
+            ask_callback: &mut dyn FnMut(
+                &str,
+            ) -> Result<
+                portia_core::SessionInterruptReply,
+                BoxedEnvError,
+            >,
+        ) -> Self::Observation {
+            self.inner.execute_action(action, ask_callback)
+        }
+        fn chitchat_ask_observation(&self, ui_turn_index: usize) -> Self::Observation {
+            self.inner.chitchat_ask_observation(ui_turn_index)
+        }
+    }
+
+    let env = SinglePassCountingEnv {
+        inner: MockDomainEnv::default(),
+        prepare_calls: std::sync::atomic::AtomicUsize::new(0),
+        individual_calls: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let cached = CachedTurnGrammar::new(&env).expect("single-pass grammar prep");
+    assert_eq!(env.prepare_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(env.individual_calls.load(Ordering::SeqCst), 0);
+    assert!(!PayloadGrammarAutomaton::legal_modes(&cached).is_empty());
 }
 
 #[test]

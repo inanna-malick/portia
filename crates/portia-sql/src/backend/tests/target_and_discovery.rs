@@ -173,8 +173,9 @@ fn live_sqlite_discovery_probe_rows_blob_decode_and_fk_enforcement() {
     );
     assert_eq!(
         desc_rows[0],
-        serde_json::json!([0, "account_id", "INTEGER", 1, 1, 0]).as_array().unwrap().clone()
+        serde_json::json!([0, "account_id", "INTEGER", 1, 1, 1]).as_array().unwrap().clone()
     );
+    assert_eq!(desc_rows[1][5], serde_json::json!(0));
     assert_eq!(desc_rows[1][2], serde_json::json!("TEXT"));
     assert_eq!(desc_rows[2][2], serde_json::json!("BOOLEAN"));
     assert_eq!(desc_rows[3][2], serde_json::json!("JSON"));
@@ -458,4 +459,143 @@ fn sqlite_view_computed_columns_infer_types_out_of_order_and_preserve_numeric_la
             "`{num_col}` must NOT leak into SCHEMA_NON_NUM_COLUMN_IDENT: {non_num_line}"
         );
     }
+}
+
+#[test]
+fn three_dialect_column_generation_policy_discovery_and_describe_wire_layout_hold() {
+    use crate::backend::discovery::{
+        classify_mysql_column_generation, classify_postgres_column_generation,
+        format_describe_table_rows,
+    };
+    use portia_core::ColumnGenerationPolicy;
+
+    let db = SqlxMultiDbBackend::open(DbTarget::SqliteMemory).unwrap();
+    db.execute_raw_setup(
+        "CREATE TABLE rowid_auto (
+             id INTEGER PRIMARY KEY,
+             qty INTEGER NOT NULL,
+             doubled INTEGER GENERATED ALWAYS AS (qty * 2) VIRTUAL,
+             plus_one INTEGER GENERATED ALWAYS AS (qty + 1) STORED,
+             tag TEXT DEFAULT 'pending'
+         );
+         CREATE TABLE int_non_alias (
+             id INT PRIMARY KEY,
+             label TEXT NOT NULL
+         );
+         CREATE TABLE wr_items (
+             id INTEGER PRIMARY KEY,
+             label TEXT NOT NULL
+         ) WITHOUT ROWID;
+         CREATE TABLE comp_items (
+             k1 INTEGER NOT NULL,
+             k2 INTEGER NOT NULL,
+             PRIMARY KEY (k1, k2)
+         );",
+    )
+    .unwrap();
+
+    let rowid_sc = db.discover_table_schema("rowid_auto").unwrap();
+    let gen_by_name = |sc: &portia_core::TableSchema, col: &str| {
+        sc.columns
+            .iter()
+            .find(|c| c.name == col)
+            .unwrap()
+            .generation
+    };
+    assert_eq!(
+        gen_by_name(&rowid_sc, "id"),
+        ColumnGenerationPolicy::GeneratedByDefaultIdentity
+    );
+    assert_eq!(gen_by_name(&rowid_sc, "qty"), ColumnGenerationPolicy::None);
+    assert_eq!(
+        gen_by_name(&rowid_sc, "doubled"),
+        ColumnGenerationPolicy::GeneratedExpression { stored: false }
+    );
+    assert_eq!(
+        gen_by_name(&rowid_sc, "plus_one"),
+        ColumnGenerationPolicy::GeneratedExpression { stored: true }
+    );
+    assert_eq!(
+        gen_by_name(&rowid_sc, "tag"),
+        ColumnGenerationPolicy::DefaultExpr
+    );
+
+    // Preserve exact 6-column `<tool_response>` DESCRIBE wire layout (`cid, name, type, notnull, pk, has_default`):
+    let (desc_cols, desc_rows) = format_describe_table_rows(&rowid_sc);
+    assert_eq!(
+        desc_cols,
+        vec!["cid", "name", "type", "notnull", "pk", "has_default"]
+    );
+    assert!(desc_rows.iter().all(|r| r.len() == 6));
+
+    // `INT PRIMARY KEY` (not `"INTEGER"`), `WITHOUT ROWID`, and composite `INTEGER` PKs stay `None`:
+    let int_sc = db.discover_table_schema("int_non_alias").unwrap();
+    assert_eq!(gen_by_name(&int_sc, "id"), ColumnGenerationPolicy::None);
+    let wr_sc = db.discover_table_schema("wr_items").unwrap();
+    assert_eq!(gen_by_name(&wr_sc, "id"), ColumnGenerationPolicy::None);
+    let comp_sc = db.discover_table_schema("comp_items").unwrap();
+    assert_eq!(gen_by_name(&comp_sc, "k1"), ColumnGenerationPolicy::None);
+    assert_eq!(gen_by_name(&comp_sc, "k2"), ColumnGenerationPolicy::None);
+
+    // PostgreSQL `pg_attribute` classifier (`attidentity` / `attgenerated` take priority over `atthasdef`):
+    assert_eq!(
+        classify_postgres_column_generation("a", "", false, false),
+        ColumnGenerationPolicy::GeneratedAlwaysIdentity
+    );
+    assert_eq!(
+        classify_postgres_column_generation("d", "", false, false),
+        ColumnGenerationPolicy::GeneratedByDefaultIdentity
+    );
+    assert_eq!(
+        classify_postgres_column_generation("", "s", true, true),
+        ColumnGenerationPolicy::GeneratedExpression { stored: true }
+    );
+    assert_eq!(
+        classify_postgres_column_generation("", "v", true, false),
+        ColumnGenerationPolicy::GeneratedExpression { stored: false }
+    );
+    assert_eq!(
+        classify_postgres_column_generation("", "", true, false),
+        ColumnGenerationPolicy::DefaultExpr
+    );
+    assert_eq!(
+        classify_postgres_column_generation("", "", false, false),
+        ColumnGenerationPolicy::None
+    );
+
+    // MySQL `ColumnExtra` + `information_schema.COLUMNS.EXTRA` classifier:
+    assert_eq!(
+        classify_mysql_column_generation(true, false, false, Some("auto_increment"), false, false),
+        ColumnGenerationPolicy::GeneratedByDefaultIdentity
+    );
+    assert_eq!(
+        classify_mysql_column_generation(false, true, true, Some("STORED GENERATED"), false, false),
+        ColumnGenerationPolicy::GeneratedExpression { stored: true }
+    );
+    assert_eq!(
+        classify_mysql_column_generation(
+            false,
+            true,
+            true,
+            Some("VIRTUAL GENERATED"),
+            false,
+            false
+        ),
+        ColumnGenerationPolicy::GeneratedExpression { stored: false }
+    );
+    assert_eq!(
+        classify_mysql_column_generation(
+            false,
+            false,
+            false,
+            Some("DEFAULT_GENERATED"),
+            false,
+            true
+        ),
+        ColumnGenerationPolicy::DefaultExpr
+    );
+    assert_eq!(
+        classify_mysql_column_generation(false, false, false, Some(""), false, false),
+        ColumnGenerationPolicy::None
+    );
 }

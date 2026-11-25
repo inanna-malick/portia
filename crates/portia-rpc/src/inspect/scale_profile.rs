@@ -6,11 +6,13 @@ pub use super::cartridge_probe::{
     discover_candidate_cartridge_paths, CartridgeTopologyProbe, SlotSpanProbe,
 };
 use portia_compiler::model_identity::{
-    is_inkling_model_identifier, normalize_model_identifier, INKLING_2_MINI_MODEL_ID,
+    is_inkling_model_identifier, normalize_model_identifier, resolve_model_family,
+    INKLING_2_MINI_MODEL_ID,
 };
 use portia_compiler::wire::TOTAL_RESERVED_SLOTS;
 use portia_core::{
-    EpistemicRuleTag, LayerIndex, LoopSiteCoord, RecurrentLoopTopology, INKLING_2_MINI_HIDDEN_SIZE,
+    EpistemicRuleTag, LayerIndex, LoopSiteCoord, ModelFamily, ModelSourceSpec,
+    RecurrentLoopTopology, INKLING_2_MINI_HIDDEN_SIZE,
 };
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -253,7 +255,18 @@ impl ModelScaleSpec {
         if is_inkling_model_identifier(effective) {
             return Self::inkling_2_mini();
         }
-        let normalized = normalize_model_identifier(effective);
+        let resolved_family = ModelSourceSpec::parse_wire_strict(effective)
+            .ok()
+            .and_then(|ms| ms.family().cloned())
+            .or_else(|| {
+                ModelFamily::parse_flexible(effective)
+                    .ok()
+                    .filter(|f| !matches!(f, ModelFamily::CustomRepo(_)))
+            })
+            .map(|f| f.canonical_id())
+            .or_else(|| resolve_model_family(effective, None).ok().flatten());
+        let normalized =
+            resolved_family.unwrap_or_else(|| normalize_model_identifier(effective));
         if is_inkling_model_identifier(&normalized) {
             return Self::inkling_2_mini();
         }

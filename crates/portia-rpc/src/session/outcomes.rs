@@ -3,6 +3,7 @@
 
 use super::breakpoint::AskBreakpointView;
 use super::ManagedSqlSession;
+use crate::protocol::RpcDomainErrorWithData;
 use crate::types::{
     PendingOodaTask, SessionRunState, SessionRunStatus, SessionTurnTraceEntry, SuspendedAskState,
 };
@@ -63,35 +64,105 @@ impl ManagedSqlSession {
         Value::Object(resp)
     }
 
-    /// `Esc` parity: abort the paused `AwaitingAskReply` turn and reset partial epistemic/worker
-    /// KV state while leaving all prior autocommitted SQLite writes intact.
+    /// `Esc` parity: abort the paused `AwaitingAskReply` turn and reset partial worker KV state
+    /// while leaving all prior autocommitted writes and any `unverified_mutated_tables` intact.
     pub(super) fn cancel_suspended_ask_task(
         &mut self,
-        _suspended: Box<SuspendedAskState>,
+        suspended: Box<SuspendedAskState>,
     ) -> Result<Value> {
-        self.driver.begin_new_task();
-        self.driver.reset_epistemic_session();
-        self.driver.clear_session_candidate_rows();
+        let events = suspended.task.machine.events();
+        let db_ver_after = self.driver.db_version();
+        let db_ver_before = suspended.task.db_version_before;
+        let receipt = summarize_session_outcome(
+            events,
+            RunCompletionState::Errored,
+            db_ver_before,
+            db_ver_after,
+        );
+        let turns: Vec<SessionTurnTraceEntry> = events
+            .iter()
+            .enumerate()
+            .map(|(idx, ev)| SessionTurnTraceEntry::from_session_event(idx, ev))
+            .collect();
+
+        let has_unverified_writes = !self.driver.task().unverified_mutated_tables.is_empty();
+        if !has_unverified_writes {
+            self.driver.begin_new_task();
+            self.driver.reset_epistemic_session();
+            self.driver.clear_session_candidate_rows();
+        }
         self.clear_kv_tracking();
-        self.needs_session_reset = true;
+        self.needs_session_reset = !has_unverified_writes;
         self.state = SessionRunState::Idle;
         self.worker.reset_session()?;
         self.ledger.tables = self.driver.inspect_schema()?;
 
-        Ok(json!({
-            "session_id": self.session_id,
-            "status": "cancelled",
-            "state": self.state.status(),
-            "db_version": self.driver.db_version(),
-        }))
+        let mut out = serde_json::Map::new();
+        out.insert("session_id".into(), json!(self.session_id));
+        out.insert("status".into(), json!("cancelled"));
+        out.insert("state".into(), json!(self.state.status()));
+        out.insert("db_version".into(), json!(db_ver_after));
+        out.insert("writes_committed".into(), json!(receipt.writes_committed));
+        if receipt.writes_committed > 0 || db_ver_after > db_ver_before {
+            out.insert("db_version_before".into(), json!(db_ver_before));
+            out.insert("turns".into(), serde_json::to_value(turns)?);
+        }
+        Ok(Value::Object(out))
     }
 
-    pub(super) fn abort_failed_task(&mut self, err: anyhow::Error) -> Result<Value> {
+    pub(super) fn abort_failed_task(
+        &mut self,
+        task: PendingOodaTask,
+        err: anyhow::Error,
+    ) -> Result<Value> {
+        let _ = self.worker.reset_session();
+        self.clear_kv_tracking();
         if let Ok(fresh_tables) = self.driver.inspect_schema() {
             self.ledger.tables = fresh_tables;
         }
-        self.needs_session_reset = true;
+        let has_unverified_writes = !self.driver.task().unverified_mutated_tables.is_empty();
+        self.needs_session_reset = !has_unverified_writes;
         self.state = SessionRunState::Idle;
+
+        let db_ver_after = self.driver.db_version();
+        let events = task.machine.events();
+        let mut receipt = summarize_session_outcome(
+            events,
+            RunCompletionState::Errored,
+            task.db_version_before,
+            db_ver_after,
+        );
+        attach_session_error(&mut receipt, Some(&err));
+        if receipt.writes_committed > 0 || db_ver_after > task.db_version_before {
+            let turns: Vec<SessionTurnTraceEntry> = events
+                .iter()
+                .enumerate()
+                .map(|(idx, ev)| SessionTurnTraceEntry::from_session_event(idx, ev))
+                .collect();
+            let err_msg = format!(
+                "task failed after {} committed write(s) (db_version {} -> {}; committed changes remain durable): {err:#}",
+                receipt.writes_committed.max(usize::from(db_ver_after > task.db_version_before)),
+                task.db_version_before,
+                db_ver_after
+            );
+            let data = json!({
+                "session_id": self.session_id,
+                "status": receipt.status.as_str(),
+                "turns_executed": receipt.turns_executed,
+                "writes_attempted": receipt.writes_attempted,
+                "writes_committed": receipt.writes_committed,
+                "db_version_before": task.db_version_before,
+                "db_version": db_ver_after,
+                "write_confirm_state": self.driver.write_confirm_state().as_wire_str(),
+                "turns": turns,
+                "cartridge_banks_mounted": task.task_mounted_banks,
+            });
+            return Err(RpcDomainErrorWithData {
+                message: err_msg,
+                data,
+            }
+            .into());
+        }
         Err(err)
     }
 

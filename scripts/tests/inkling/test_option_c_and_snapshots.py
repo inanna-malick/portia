@@ -39,6 +39,7 @@ from inkling_worker.engine import (  # noqa: E402
 from inkling_worker.kv_snapshots import (  # noqa: E402
     INKLING_COLLAR_TOKENS,
     capture_tip_crop_checkpoint,
+    compute_token_pair_prefix_sha256,
     crop_tip_exact,
 )
 from inkling_worker.self_test import build_miniature_inkling_components  # noqa: E402
@@ -415,8 +416,23 @@ class InklingOptionCSnapshotsAndSlotsTests(unittest.TestCase):
         self.assertLessEqual(len(slot.auto_snapshots), 2)
         self.assertNotIn("snap_turn_0", slot.snapshots)
 
-        # Beta #1: `replay_from_snapshot` to evicted `"snap_turn_0"` succeeds via `session_token_ids` recompute (`KL == 0.0`)!
+        # [R-2b]: Unverified `replay_from_snapshot` to evicted `"snap_turn_0"` (no `expected_prefix_sha256`)
+        # MUST raise `snapshot_evicted_or_prefix_diverged` rather than trusting `len(session_token_ids)` alone!
         suffix_tokens = [TOK_MESSAGE_TOOL, TOK_CONTENT_TEXT, 71, 72, TOK_END_MESSAGE]
+        with self.assertRaisesRegex(ValueError, "snapshot_evicted_or_prefix_diverged"):
+            handle_inkling_worker_request(
+                engine,
+                {
+                    "op": "replay_from_snapshot",
+                    "kv_slot": "default",
+                    "snapshot_id": "snap_turn_0",
+                    "prefix_unchanged_tokens": len(p0),
+                    "suffix_spans": [{"bank": "Base", "pen": "HarnessPen", "token_ids": suffix_tokens}],
+                },
+            )
+
+        # With matching `expected_prefix_sha256`, evicted `"snap_turn_0"` recomputes cleanly (`KL == 0.0`):
+        p0_sha = compute_token_pair_prefix_sha256([("Base", t) for t in p0])
         rep = handle_inkling_worker_request(
             engine,
             {
@@ -424,6 +440,7 @@ class InklingOptionCSnapshotsAndSlotsTests(unittest.TestCase):
                 "kv_slot": "default",
                 "snapshot_id": "snap_turn_0",
                 "prefix_unchanged_tokens": len(p0),
+                "expected_prefix_sha256": p0_sha,
                 "suffix_spans": [{"bank": "Base", "pen": "HarnessPen", "token_ids": suffix_tokens}],
             },
         )
@@ -440,7 +457,7 @@ class InklingOptionCSnapshotsAndSlotsTests(unittest.TestCase):
             1e-6,
         )
 
-        # Exact restore to `len(p0)` with empty suffix_spans also recovers `ref_logits_t0`:
+        # Exact restore to `len(p0)` with matching `expected_prefix_sha256` and empty `suffix_spans` recovers `ref_logits_t0`:
         handle_inkling_worker_request(
             engine,
             {
@@ -448,6 +465,7 @@ class InklingOptionCSnapshotsAndSlotsTests(unittest.TestCase):
                 "kv_slot": "default",
                 "snapshot_id": "snap_turn_0",
                 "prefix_unchanged_tokens": len(p0),
+                "expected_prefix_sha256": p0_sha,
                 "suffix_spans": [],
             },
         )
@@ -620,6 +638,106 @@ class InklingOptionCSnapshotsAndSlotsTests(unittest.TestCase):
         self.assertIn("job1_impl", paged["resident_gpu_slots"])
         self.assertTrue(engine._kv_slots["job0_reviewer"].is_paged_to_cpu)
         self.assertFalse(engine._kv_slots["job1_impl"].is_paged_to_cpu)
+
+    def test_r2b_prefix_sha256_verification_and_post_fold_evicted_snapshot_rejection(self) -> None:
+        """[R-2b]: Verify canonical `<bank>\\t<tid>\\n` SHA-256 framing, live snapshot SHA-256 verification,
+        and fail-closed rejection after an interior `Fold` (`splice_kv_slot`) + snapshot LRU eviction."""
+        import hashlib
+
+        self.assertEqual(
+            compute_token_pair_prefix_sha256([]),
+            hashlib.sha256(b"").hexdigest(),
+        )
+        self.assertEqual(
+            compute_token_pair_prefix_sha256([("Base", 200_002), ("Role:Implementer", 200_001)]),
+            hashlib.sha256(b"Base\t200002\nExoRole:implementer\t200001\n").hexdigest(),
+        )
+
+        _, _, engine = fresh_mini_engine()
+        slot = engine._kv_slots["default"]
+        head_ids = [TOK_MESSAGE_USER, TOK_CONTENT_TEXT, 40, 41, 42, TOK_END_MESSAGE]
+        pre_fold_mid = [TOK_MESSAGE_TOOL, TOK_CONTENT_TEXT, 51, 52, 53, 54, TOK_END_MESSAGE]
+        tail_ids = [TOK_MESSAGE_USER, TOK_CONTENT_TEXT, 61, 62, 63, 64, TOK_END_MESSAGE]
+
+        handle_inkling_worker_request(
+            engine, {"op": "prefill", "bank": "Base", "token_batches": [head_ids, pre_fold_mid, tail_ids], "reset_kv": True}
+        )
+        pre_fold_total = len(head_ids) + len(pre_fold_mid) + len(tail_ids)
+        pre_fold_sha = compute_token_pair_prefix_sha256(
+            [("Base", t) for t in [*head_ids, *pre_fold_mid, *tail_ids]]
+        )
+        slot.snapshots.save_snapshot("snap_pre_fold", slot)
+
+        # 1. Stored snapshot with wrong `expected_prefix_sha256` raises `snapshot_prefix_sha256_mismatch` before mutating slot:
+        wrong_sha = "a" * 64
+        logits_before = slot.last_logits.detach().clone()
+        with self.assertRaisesRegex(ValueError, "snapshot_prefix_sha256_mismatch"):
+            engine.replay_from_snapshot(
+                {
+                    "snapshot_id": "snap_pre_fold",
+                    "prefix_unchanged_tokens": pre_fold_total,
+                    "expected_prefix_sha256": wrong_sha,
+                    "suffix_spans": [],
+                }
+            )
+        self.assertTrue(torch.equal(slot.last_logits, logits_before))
+
+        # 2. Stored snapshot with matching `expected_prefix_sha256` succeeds cleanly:
+        ok_rep = engine.replay_from_snapshot(
+            {
+                "snapshot_id": "snap_pre_fold",
+                "prefix_unchanged_tokens": pre_fold_total,
+                "expected_prefix_sha256": pre_fold_sha,
+                "suffix_spans": [],
+            }
+        )
+        self.assertEqual(ok_rep["prefix_unchanged_tokens"], pre_fold_total)
+
+        # 3. Execute interior `Fold` (`splice_kv_slot` replacing `pre_fold_mid` with shorter `folded_mid`),
+        #    then grow `> pre_fold_total` across 5 turns so `"snap_pre_fold"` is evicted from `max_snapshots=4`:
+        folded_mid = [TOK_MESSAGE_TOOL, TOK_CONTENT_TEXT, 91, TOK_END_MESSAGE]
+        handle_inkling_worker_request(
+            engine,
+            {
+                "op": "splice_kv_slot",
+                "splice": {
+                    "regime": "interior_collared_splice",
+                    "prefix_unchanged_tokens": len(head_ids),
+                    "old_suffix_start_token": len(head_ids) + len(pre_fold_mid),
+                    "new_suffix_start_token": len(head_ids) + len(folded_mid),
+                    "collar_tokens": 4,
+                },
+                "replacement_spans": [{"bank": "Base", "pen": "HarnessPen", "token_ids": folded_mid}],
+            },
+        )
+        for i in range(1, 6):
+            handle_inkling_worker_request(
+                engine,
+                {"op": "prefill", "bank": "Base", "token_batches": [[70 + i, 80 + i, 90 + i, TOK_END_MESSAGE]]},
+            )
+            slot.snapshots.save_snapshot(f"post_fold_{i}", slot)
+
+        self.assertNotIn("snap_pre_fold", slot.snapshots)
+        self.assertGreaterEqual(len(slot.session_token_ids), pre_fold_total)
+
+        # Both `expected_prefix_sha256=None` AND `expected_prefix_sha256=pre_fold_sha` MUST reject cleanly!
+        with self.assertRaisesRegex(ValueError, "snapshot_evicted_or_missing"):
+            engine.replay_from_snapshot(
+                {
+                    "snapshot_id": "snap_pre_fold",
+                    "prefix_unchanged_tokens": pre_fold_total,
+                    "suffix_spans": [],
+                }
+            )
+        with self.assertRaisesRegex(ValueError, "snapshot_evicted_or_prefix_diverged"):
+            engine.replay_from_snapshot(
+                {
+                    "snapshot_id": "snap_pre_fold",
+                    "prefix_unchanged_tokens": pre_fold_total,
+                    "expected_prefix_sha256": pre_fold_sha,
+                    "suffix_spans": [],
+                }
+            )
 
 
 if __name__ == "__main__":

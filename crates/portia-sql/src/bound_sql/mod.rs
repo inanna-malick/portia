@@ -21,6 +21,7 @@ use sqlparser::tokenizer::{Token, Tokenizer};
 use crate::backend::SqlDialectKind;
 use crate::TableName;
 
+pub use dml_binder::extract_dml_literal_write_relations;
 pub use query_binder::bind_query_ast;
 pub use types::{
     BoundReadQuery, BoundSqlStatement, BoundWriteStatement, InsertColumnCheck,

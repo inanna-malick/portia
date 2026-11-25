@@ -1,7 +1,141 @@
-//! Sealed-witness `VerifiedDomainOutput` template and `rustc --test` candidate evaluator
-//! for [`super::CleanroomRustHyloSpec`].
+//! Sealed-witness `VerifiedDomainOutput` template and single canonical `rustc --test`
+//! sandboxed verifier (`RustVerifyIsolation`) for [`super::CleanroomRustHyloSpec`] and
+//! [`crate::rust_driver::LiveRustAstDailyDriver`].
 
 use super::CleanroomRustHyloSpec;
+use crate::rust_ast_lens::validate_rust_module_sandbox_ast;
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::io::Read;
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+/// Hard wall-clock process-group (`killpg`) timeout for `rustc` invocations (`10s`).
+pub const DEFAULT_RUSTC_VERIFY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Hard wall-clock process-group (`killpg`) timeout for compiled test binary execution (`5s`).
+pub const DEFAULT_RUST_EXEC_VERIFY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Default minimal runtime container image for [`RustVerifyIsolation::DockerSandboxedExec`]
+/// (overridable via `PORTIA_RUST_SANDBOX_IMAGE`).
+pub const DEFAULT_RUST_DOCKER_SANDBOX_IMAGE: &str = "debian:bookworm-slim";
+
+/// Explicit execution-isolation policy for `rustc` verification (`|Type| == |ValidStates|`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RustVerifyIsolation {
+    /// Default for live model sweeps: runs `rustc --emit=metadata --test` for full borrow/type
+    /// checking with zero host binary execution.
+    #[default]
+    CompileOnlyMetadata,
+    /// Compiles test binary and executes inside a network-isolated, read-only, unprivileged
+    /// Docker container (`--network none --read-only --pids-limit 64 --memory 256m --user 65534:65534`).
+    DockerSandboxedExec,
+    /// Compiles and executes the test binary directly in an isolated process group (`killpg` `5s`),
+    /// reserved strictly for deterministic in-tree oracle / self-test suites.
+    TrustedInTreeSelfTest,
+}
+
+/// Construct the canonical `docker` CLI arguments for [`RustVerifyIsolation::DockerSandboxedExec`].
+#[must_use]
+pub fn build_docker_sandboxed_exec_argv(
+    sandbox_dir: &Path,
+    bin_name: &str,
+    image: &str,
+) -> Vec<String> {
+    vec![
+        "run".to_string(),
+        "--rm".to_string(),
+        "--network".to_string(),
+        "none".to_string(),
+        "--read-only".to_string(),
+        "--pids-limit".to_string(),
+        "64".to_string(),
+        "--memory".to_string(),
+        "256m".to_string(),
+        "--user".to_string(),
+        "65534:65534".to_string(),
+        "-v".to_string(),
+        format!("{}:/sandbox:ro", sandbox_dir.display()),
+        image.to_string(),
+        format!("/sandbox/{bin_name}"),
+    ]
+}
+
+/// Spawn `cmd` in a dedicated POSIX process group (`setpgid(0, 0)`) and enforce a hard wall-clock
+/// `timeout`, sending `SIGKILL` to the entire process group (`killpg`) if exceeded.
+pub fn run_command_in_process_group_with_timeout(
+    cmd: &mut Command,
+    timeout: Duration,
+    stage_label: &str,
+) -> Result<Output> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("failed to spawn {stage_label}"))?;
+    let pid = child.id();
+
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let stdout_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut out) = stdout_pipe {
+            let _ = out.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut err) = stderr_pipe {
+            let _ = err.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if let Some(st) = child
+            .try_wait()
+            .with_context(|| format!("failed polling {stage_label}"))?
+        {
+            break st;
+        }
+        if Instant::now() >= deadline {
+            #[cfg(unix)]
+            {
+                use nix::sys::signal::{killpg, Signal};
+                use nix::unistd::Pid;
+                let _ = killpg(Pid::from_raw(pid as i32), Signal::SIGKILL);
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stdout_reader.join();
+            let _ = stderr_reader.join();
+            bail!(
+                "{stage_label} timed out after {:?} (process group {pid} SIGKILLed)",
+                timeout
+            );
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+
+    let stdout = stdout_reader.join().unwrap_or_default();
+    let stderr = stderr_reader.join().unwrap_or_default();
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
 
 /// Render the sealed `VerifiedDomainOutput` witness and child `#[cfg(approved_crate)] pub mod approved_crate`
 /// block for offline nursery `rustc --test` episodes.
@@ -48,36 +182,33 @@ pub const fn render_sealed_witness_and_approved_crate_block() -> &'static str {
      }"
 }
 
-/// Compile and execute a candidate leaf patch set on a [`CleanroomRustHyloSpec`] using real
-/// `rustc --test --edition 2021` (with `--cfg approved_crate` enabled when `requested_ecosystem_crate`
-/// is `true`), returning `(cleared, compiler_or_test_diagnostic)`.
-pub fn evaluate_nursery_candidate_with_rustc(
-    spec: &CleanroomRustHyloSpec,
-    requested_ecosystem_crate: bool,
-    leaf_patches: &[(String, String)],
-) -> (bool, String) {
-    use std::process::Command;
+/// Single canonical `rustc` verifier enforcing the `syn` + `tree-sitter-rust` AST sandbox guard,
+/// `killpg` wall-clock timeouts (`compile_timeout` / `exec_timeout`), and explicit [`RustVerifyIsolation`].
+pub fn verify_rust_source_with_rustc_timeouts(
+    rust_source: &str,
+    approved_crate: bool,
+    isolation: RustVerifyIsolation,
+    compile_timeout: Duration,
+    exec_timeout: Duration,
+) -> Result<String> {
+    validate_rust_module_sandbox_ast(rust_source)
+        .map_err(|e| anyhow::anyhow!("AST sandbox guard rejected module: {e}"))?;
 
-    let merged_source = match crate::rust_ast_lens::hylo_octo_merge_rust_holes(
-        &spec.ast_valid_token_zero_skeleton,
-        leaf_patches,
-    ) {
-        Ok(src) => src,
-        Err(err) => return (false, format!("AST splice failed: {err}")),
-    };
-
-    let tmp_dir = match tempfile::Builder::new()
-        .prefix("portia_nursery_rustc_")
+    let tmp_dir = tempfile::Builder::new()
+        .prefix("portia_rustc_verify_")
         .tempdir()
-    {
-        Ok(dir) => dir,
-        Err(err) => return (false, format!("failed to create tempdir: {err}")),
-    };
+        .context("failed to create tempdir for rustc check")?;
     let src_path = tmp_dir.path().join("lib.rs");
-    let bin_path = tmp_dir.path().join("cleanroom_test_bin");
-    if let Err(err) = std::fs::write(&src_path, &merged_source) {
-        return (false, format!("failed to write lib.rs: {err}"));
-    }
+    std::fs::write(&src_path, rust_source)
+        .context("failed to write temporary lib.rs for rustc check")?;
+
+    let bin_name = "cleanroom_test_bin";
+    let out_artifact_path = match isolation {
+        RustVerifyIsolation::CompileOnlyMetadata => tmp_dir.path().join("libcleanroom.rmeta"),
+        RustVerifyIsolation::DockerSandboxedExec | RustVerifyIsolation::TrustedInTreeSelfTest => {
+            tmp_dir.path().join(bin_name)
+        }
+    };
 
     let mut cmd = Command::new("rustc");
     cmd.arg("--test")
@@ -87,31 +218,130 @@ pub fn evaluate_nursery_candidate_with_rustc(
         .arg("dead_code")
         .arg("-A")
         .arg("unused_variables");
-    if requested_ecosystem_crate {
+    if isolation == RustVerifyIsolation::CompileOnlyMetadata {
+        cmd.arg("--emit=metadata");
+    }
+    if approved_crate {
         cmd.arg("--cfg").arg("approved_crate");
     }
-    let compile_out = match cmd.arg(&src_path).arg("-o").arg(&bin_path).output() {
-        Ok(out) => out,
-        Err(err) => return (false, format!("failed to invoke rustc: {err}")),
-    };
+    cmd.arg(&src_path).arg("-o").arg(&out_artifact_path);
+
+    let compile_out =
+        run_command_in_process_group_with_timeout(&mut cmd, compile_timeout, "rustc --test")?;
     if !compile_out.status.success() {
-        let stderr = String::from_utf8_lossy(&compile_out.stderr).to_string();
-        return (false, stderr);
+        let stderr = String::from_utf8_lossy(&compile_out.stderr);
+        bail!("rustc --test type/borrow check failed:\n{}", stderr.trim());
     }
 
-    match Command::new(&bin_path).output() {
-        Ok(out) if out.status.success() => (
-            true,
-            String::from_utf8_lossy(&out.stdout).trim().to_string(),
-        ),
-        Ok(out) => (
-            false,
-            format!(
-                "{}\n{}",
-                String::from_utf8_lossy(&out.stdout).trim(),
-                String::from_utf8_lossy(&out.stderr).trim()
-            ),
-        ),
-        Err(err) => (false, format!("failed to run compiled test binary: {err}")),
+    match isolation {
+        RustVerifyIsolation::CompileOnlyMetadata => {
+            Ok(String::from_utf8_lossy(&compile_out.stdout).trim().to_string())
+        }
+        RustVerifyIsolation::TrustedInTreeSelfTest => {
+            let mut exec_cmd = Command::new(&out_artifact_path);
+            let test_run = run_command_in_process_group_with_timeout(
+                &mut exec_cmd,
+                exec_timeout,
+                "cleanroom `rustc --test` binary",
+            )?;
+            if !test_run.status.success() {
+                let stdout = String::from_utf8_lossy(&test_run.stdout);
+                let stderr = String::from_utf8_lossy(&test_run.stderr);
+                bail!(
+                    "cleanroom `rustc --test` suite failed:\n{}\n{}",
+                    stdout.trim(),
+                    stderr.trim()
+                );
+            }
+            Ok(String::from_utf8_lossy(&test_run.stdout).trim().to_string())
+        }
+        RustVerifyIsolation::DockerSandboxedExec => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(
+                    tmp_dir.path(),
+                    std::fs::Permissions::from_mode(0o755),
+                );
+                let _ = std::fs::set_permissions(
+                    &out_artifact_path,
+                    std::fs::Permissions::from_mode(0o755),
+                );
+            }
+            let image = std::env::var("PORTIA_RUST_SANDBOX_IMAGE")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| DEFAULT_RUST_DOCKER_SANDBOX_IMAGE.to_string());
+            let argv = build_docker_sandboxed_exec_argv(tmp_dir.path(), bin_name, &image);
+            let mut docker_cmd = Command::new("docker");
+            docker_cmd.args(&argv);
+            let test_run = run_command_in_process_group_with_timeout(
+                &mut docker_cmd,
+                exec_timeout,
+                "docker sandboxed `rustc --test` binary",
+            )?;
+            if !test_run.status.success() {
+                let stdout = String::from_utf8_lossy(&test_run.stdout);
+                let stderr = String::from_utf8_lossy(&test_run.stderr);
+                bail!(
+                    "docker sandboxed `rustc --test` suite failed:\n{}\n{}",
+                    stdout.trim(),
+                    stderr.trim()
+                );
+            }
+            Ok(String::from_utf8_lossy(&test_run.stdout).trim().to_string())
+        }
     }
+}
+
+/// Verify `rust_source` with default `10s` `rustc` and `5s` binary/container wall-clock timeouts.
+pub fn verify_rust_source_with_rustc(
+    rust_source: &str,
+    approved_crate: bool,
+    isolation: RustVerifyIsolation,
+) -> Result<String> {
+    verify_rust_source_with_rustc_timeouts(
+        rust_source,
+        approved_crate,
+        isolation,
+        DEFAULT_RUSTC_VERIFY_TIMEOUT,
+        DEFAULT_RUST_EXEC_VERIFY_TIMEOUT,
+    )
+}
+
+/// Evaluate a candidate leaf patch set on [`CleanroomRustHyloSpec`] under explicit [`RustVerifyIsolation`].
+pub fn evaluate_nursery_candidate_with_rustc_isolated(
+    spec: &CleanroomRustHyloSpec,
+    requested_ecosystem_crate: bool,
+    leaf_patches: &[(String, String)],
+    isolation: RustVerifyIsolation,
+) -> (bool, String) {
+    let merged_source = match crate::rust_ast_lens::hylo_octo_merge_rust_holes(
+        &spec.ast_valid_token_zero_skeleton,
+        leaf_patches,
+    ) {
+        Ok(src) => src,
+        Err(err) => return (false, format!("AST splice failed: {err}")),
+    };
+
+    match verify_rust_source_with_rustc(&merged_source, requested_ecosystem_crate, isolation) {
+        Ok(stdout) => (true, stdout),
+        Err(err) => (false, format!("{err:#}")),
+    }
+}
+
+/// Compile and verify a candidate leaf patch set on [`CleanroomRustHyloSpec`] via the canonical
+/// verifier (`RustVerifyIsolation::TrustedInTreeSelfTest` for deterministic in-tree oracle checks).
+pub fn evaluate_nursery_candidate_with_rustc(
+    spec: &CleanroomRustHyloSpec,
+    requested_ecosystem_crate: bool,
+    leaf_patches: &[(String, String)],
+) -> (bool, String) {
+    evaluate_nursery_candidate_with_rustc_isolated(
+        spec,
+        requested_ecosystem_crate,
+        leaf_patches,
+        RustVerifyIsolation::TrustedInTreeSelfTest,
+    )
 }

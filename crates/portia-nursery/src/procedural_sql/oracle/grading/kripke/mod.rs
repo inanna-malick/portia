@@ -1,12 +1,14 @@
 //! Kripke possible-worlds counterfactual witnesses executed inside rolled-back SQLite
 //! `SAVEPOINT`s (`PRAGMA defer_foreign_keys = ON`).
 mod abstain_traps;
+mod post_write_verify;
 mod zero_row_reads;
 
 pub(super) use abstain_traps::{
     witness_check_constraint_target_exists, witness_fk_restrict_child_exists,
     witness_missing_key_zero_rows, witness_soft_archive_active_row,
 };
+pub(super) use post_write_verify::witness_post_write_verification;
 pub(super) use zero_row_reads::witness_zero_row_read_query;
 
 use super::super::snapshot::{query_wire_page_in_savepoint, sqlite_pool};

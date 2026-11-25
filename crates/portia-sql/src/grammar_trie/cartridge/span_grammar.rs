@@ -140,7 +140,7 @@ pub fn compile_epistemic_span_grammar(
                         if cart.phase.has_committed_write && cart.phase.unverified_committed_write {
                             "a committed write must be verified via Mode::Read before submitting partial-commit Result"
                         } else {
-                            "operator Veto is latched with zero committed writes (use Mode::Abstain)"
+                            "operator Veto is latched with zero committed writes"
                         }
                     } else if cart.phase.pending_write
                         != super::automaton::PendingWriteObligation::None
@@ -148,6 +148,8 @@ pub fn compile_epistemic_span_grammar(
                         "a rolled-back or revised write remains unresolved"
                     } else if cart.probed_schemas().is_empty() {
                         "no table schema has been probed in this session yet"
+                    } else if cart.phase.prior_read.is_only_aborted_before_first_row() {
+                        "prior SELECT read aborted before materializing row 0"
                     } else {
                         "no SELECT read or committed write has observed data in the current task"
                     }

@@ -6,7 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::Result;
 use portia_core::domain::ForeignKeyEdge;
-use portia_core::{ColumnConstraint, ColumnSchema, RelationKind, TableSchema};
+use portia_core::{
+    ColumnConstraint, ColumnGenerationPolicy, ColumnSchema, RelationKind, TableSchema,
+};
 use sea_schema::mysql::def::ColumnKey as MySqlColumnKey;
 use sqlx::{MySqlPool, PgPool};
 
@@ -19,6 +21,47 @@ use super::type_norm::{
 
 fn compact_ws(raw: &str) -> String {
     raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[must_use]
+pub(crate) fn classify_postgres_column_generation(
+    attidentity: &str,
+    attgenerated: &str,
+    atthasdef: bool,
+    has_sea_default: bool,
+) -> ColumnGenerationPolicy {
+    match attidentity.trim() {
+        "a" => ColumnGenerationPolicy::GeneratedAlwaysIdentity,
+        "d" => ColumnGenerationPolicy::GeneratedByDefaultIdentity,
+        _ => match attgenerated.trim() {
+            "s" => ColumnGenerationPolicy::GeneratedExpression { stored: true },
+            "v" => ColumnGenerationPolicy::GeneratedExpression { stored: false },
+            _ if atthasdef || has_sea_default => ColumnGenerationPolicy::DefaultExpr,
+            _ => ColumnGenerationPolicy::None,
+        },
+    }
+}
+
+#[must_use]
+pub(crate) fn classify_mysql_column_generation(
+    auto_increment: bool,
+    generated: bool,
+    has_expression: bool,
+    extra_raw: Option<&str>,
+    has_default: bool,
+    default_generated: bool,
+) -> ColumnGenerationPolicy {
+    let extra_up = extra_raw.unwrap_or("").to_ascii_uppercase();
+    if auto_increment || extra_up.contains("AUTO_INCREMENT") {
+        ColumnGenerationPolicy::GeneratedByDefaultIdentity
+    } else if generated || has_expression || extra_up.contains("GENERATED") && !extra_up.contains("DEFAULT_GENERATED") {
+        let stored = extra_up.contains("STORED");
+        ColumnGenerationPolicy::GeneratedExpression { stored }
+    } else if has_default || default_generated || extra_up.contains("DEFAULT_GENERATED") {
+        ColumnGenerationPolicy::DefaultExpr
+    } else {
+        ColumnGenerationPolicy::None
+    }
 }
 
 pub(super) async fn discover_postgres_schemas(
@@ -81,6 +124,21 @@ pub(super) async fn discover_postgres_schemas(
             .push(compact_ws(&format!("{name}: {timing} {manip} {stmt}")));
     }
 
+    let pg_attr_rows: Vec<(String, String, String, String, bool)> = sqlx::query_as(
+        "SELECT c.relname, a.attname::text, a.attidentity::text, a.attgenerated::text, a.atthasdef \
+         FROM pg_catalog.pg_attribute a \
+         JOIN pg_catalog.pg_class c ON c.oid = a.attrelid \
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+         WHERE n.nspname = $1 AND a.attnum > 0 AND NOT a.attisdropped AND c.relkind IN ('r', 'p')",
+    )
+    .bind(&pg_schema)
+    .fetch_all(pool)
+    .await?;
+    let mut pg_attr_gen: BTreeMap<(String, String), (String, String, bool)> = BTreeMap::new();
+    for (rel, att, ident, gen_kind, has_def) in pg_attr_rows {
+        pg_attr_gen.insert((rel, att), (ident, gen_kind, has_def));
+    }
+
     let discovered =
         sea_schema::postgres::discovery::SchemaDiscovery::new(pool.clone(), &pg_schema)
             .discover()
@@ -98,17 +156,22 @@ pub(super) async fn discover_postgres_schemas(
             .enumerate()
             .map(|(i, c)| {
                 let is_pk = pk_cols.contains(c.name.as_str());
+                let generation = match pg_attr_gen.get(&(tdef.info.name.clone(), c.name.clone())) {
+                    Some((ident, gen_kind, has_def)) => classify_postgres_column_generation(
+                        ident,
+                        gen_kind,
+                        *has_def,
+                        c.default.is_some(),
+                    ),
+                    None => classify_postgres_column_generation("", "", false, c.default.is_some()),
+                };
                 ColumnSchema::with_cid(
                     i as i64,
                     c.name.clone(),
                     normalize_sea_postgres_type(&c.col_type),
                     ColumnConstraint::from_pk_and_notnull(is_pk, c.not_null.is_some()),
                 )
-                .with_generation(if c.default.is_some() {
-                    portia_core::ColumnGenerationPolicy::DefaultExpr
-                } else {
-                    portia_core::ColumnGenerationPolicy::None
-                })
+                .with_generation(generation)
             })
             .collect();
         let mut fks: Vec<ForeignKeyEdge> = tdef
@@ -246,6 +309,18 @@ pub(super) async fn discover_mysql_schemas(
             .push(compact_ws(&format!("{name}: {timing} {manip} {stmt}")));
     }
 
+    let col_extra_rows: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT TABLE_NAME, COLUMN_NAME, COALESCE(EXTRA, '') \
+         FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ?",
+    )
+    .bind(&db_name)
+    .fetch_all(pool)
+    .await?;
+    let mut mysql_col_extras: BTreeMap<(String, String), String> = BTreeMap::new();
+    for (tbl, col, extra) in col_extra_rows {
+        mysql_col_extras.insert((tbl, col.to_ascii_lowercase()), extra);
+    }
+
     let discovered = sea_schema::mysql::discovery::SchemaDiscovery::new(pool.clone(), &db_name)
         .discover()
         .await?;
@@ -278,17 +353,24 @@ pub(super) async fn discover_mysql_schemas(
             .enumerate()
             .map(|(i, c)| {
                 let is_pk = pk_cols.contains(&c.name.to_lowercase());
+                let raw_extra = mysql_col_extras
+                    .get(&(tdef.info.name.clone(), c.name.to_ascii_lowercase()))
+                    .map(String::as_str);
+                let generation = classify_mysql_column_generation(
+                    c.extra.auto_increment,
+                    c.extra.generated,
+                    c.expression.is_some(),
+                    raw_extra,
+                    c.default.is_some(),
+                    c.extra.default_generated,
+                );
                 ColumnSchema::with_cid(
                     i as i64,
                     c.name.clone(),
                     normalize_sea_mysql_type(&c.col_type),
                     ColumnConstraint::from_pk_and_notnull(is_pk, !c.null),
                 )
-                .with_generation(if c.default.is_some() {
-                    portia_core::ColumnGenerationPolicy::DefaultExpr
-                } else {
-                    portia_core::ColumnGenerationPolicy::None
-                })
+                .with_generation(generation)
             })
             .collect();
         let mut fks: Vec<ForeignKeyEdge> = tdef

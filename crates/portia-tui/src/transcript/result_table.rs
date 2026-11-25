@@ -6,7 +6,10 @@ use super::result_cards::{
     format_sql_value, render_expanded_record_cards, style_cell_span, CellKind, FormattedCell,
 };
 use iocraft::prelude::{Color, MixedTextContent, Weight};
-use portia_rpc::sanitize_terminal_single_line;
+use portia_core::ReadCompleteness;
+use portia_rpc::{
+    format_read_truncation_reason, observation_read_completeness, sanitize_terminal_single_line,
+};
 use portia_sql::DriverObservation;
 use unicode_width::UnicodeWidthStr;
 
@@ -141,9 +144,21 @@ pub fn render_observation_result_lines(
 
     let mut out = Vec::new();
     let row_noun = if row_total == 1 { "row" } else { "rows" };
-    let mut badge = vec![
-        MixedTextContent::new(format!("  ✓ {row_total} {row_noun} returned")).color(Color::Green),
-    ];
+    let mut badge = match observation_read_completeness(obs) {
+        ReadCompleteness::TruncatedAfterRows { returned, reason } => vec![
+            MixedTextContent::new(format!(
+                "  ⚠ {} {row_noun} shown — STREAM TRUNCATED at {} (result set incomplete)",
+                returned.get(),
+                format_read_truncation_reason(&reason)
+            ))
+            .color(Color::Yellow)
+            .weight(Weight::Bold),
+        ],
+        _ => vec![
+            MixedTextContent::new(format!("  ✓ {row_total} {row_noun} returned"))
+                .color(Color::Green),
+        ],
+    };
     if omitted_cols > 0 {
         badge.push(
             MixedTextContent::new(format!(" · +{omitted_cols} cols (type /x to expand)"))

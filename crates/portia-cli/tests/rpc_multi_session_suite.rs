@@ -58,6 +58,17 @@ for line in sys.stdin:
     req = json.loads(line)
     op, blob = req.get("op"), json.dumps(req)
     slot_id = req.get("kv_slot") or "default"
+    if op == "runtime_metadata":
+        import hashlib, pathlib
+        csha = hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest()
+        all_banks = [
+            "Prefill:User", "Prefill:Schema", "Prefill:ToolObs", "OrientTrunk",
+            "ModePayload:Probe", "ModePayload:Read", "ModePayload:Ask",
+            "ModePayload:Write", "ModePayload:Result",
+        ]
+        sys.stdout.write(json.dumps({"status": "runtime_metadata", "provenance": {"cartridge_mounted": True, "cartridge_sha256": csha}, "available_banks": all_banks}) + "\n")
+        sys.stdout.flush()
+        continue
     if op == "drop_kv_slot":
         existed = slots.pop(slot_id, None) is not None
         sys.stdout.write(json.dumps({"status": "kv_slot_dropped", "kv_slot": slot_id, "existed": existed}) + "\n")
@@ -115,7 +126,13 @@ struct LiveMultiRpcClient {
 
 impl LiveMultiRpcClient {
     fn spawn(worker_script: &Path, pid_log: &Path) -> Self {
-        let worker_cmd = format!("python3 -u {}", worker_script.display());
+        let cart_08b = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("artifacts/portia_v3_unified_cartridge_08b_base.json");
+        let worker_cmd = format!("python3 -u {} {}", worker_script.display(), cart_08b.display());
         let mut child = Command::new(env!("CARGO_BIN_EXE_portia-cli"))
             .args(["rpc", "--stdio", "--default-model", "0.8b-base", "--worker-cmd", &worker_cmd])
             .env("MOCK_WORKER_PID_LOG", pid_log)

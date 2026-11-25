@@ -621,8 +621,8 @@ class InklingKernelsAndSidecarsTests(unittest.TestCase):
                             "w_gate": [alt],
                             "w_up": [[0.4] * 64],
                             "w_down": [[0.25] for _ in range(64)],
-                            "router_weight": [0.3] * 64,
-                            "router_bias": 4.0,
+                            "router_weights": [[0.3] * 64],
+                            "router_biases": [4.0],
                             "post_conv_calibrated": False,
                         },
                         {
@@ -724,6 +724,262 @@ class InklingKernelsAndSidecarsTests(unittest.TestCase):
         self.assertGreater(float(delta_1.abs().max().item()), 1e-3)
         self.assertGreater(float(delta_2.abs().max().item()), 1e-3)
         self.assertLess(float((delta_both - (delta_1 + delta_2)).abs().max().item()), 1e-6)
+
+    def test_r3_fractional_pass_scale_no_squaring_same_weights_per_pass_and_multi_overlay_parity(self) -> None:
+        """[R-3]: Verify `SoftcappedSwiGLUSidecar` materializes `[3, width]` `slot_pass_scales`
+        unconditionally, `SidecarMoEWrapper` has zero `pass_scale_buf` (`0.5 -> 0.5`, never `0.25`),
+        shared weights with distinct per-pass scales (`16@0` vs `16@2`) or calibration never collapse,
+        and `max|apply_visit_step - SidecarMoEWrapper| < 1e-6` across fractional `(0.35, 0.70, 0.50)`,
+        routed + unrouted slots, and multi-sidecar overlays."""
+        from inkling_worker.batching.step_batcher import BatchStepCursor
+        from inkling_worker.sidecar_banks import SoftcappedSwiGLUSidecar
+
+        model, hf_tok, ll_tok = build_miniature_inkling_components()
+        tm = unwrap_inkling_text_model(model)
+        d_model = 64
+        g = torch.Generator(device="cpu").manual_seed(20261125)
+
+        # 1. Direct constructor materializes `[3, width]` `slot_pass_scales` unconditionally:
+        wg_dir = torch.randn((3, d_model), generator=g, dtype=torch.float32) * 0.4
+        wu_dir = torch.randn((3, d_model), generator=g, dtype=torch.float32) * 0.4
+        wd_dir = torch.randn((d_model, 3), generator=g, dtype=torch.float32) * 0.3
+        sc_direct = SoftcappedSwiGLUSidecar(
+            visit_step=16,
+            w_gate=wg_dir,
+            w_up=wu_dir,
+            w_down=wd_dir,
+            pass_scale=(0.35, 0.70, 0.50),
+        )
+        self.assertIsNotNone(sc_direct.slot_pass_scales)
+        assert sc_direct.slot_pass_scales is not None
+        self.assertEqual(tuple(sc_direct.slot_pass_scales.shape), (3, 3))
+        self.assertTrue(torch.allclose(sc_direct.slot_pass_scales[:, 0], torch.tensor([0.35, 0.70, 0.50])))
+
+        # 2. Prove `0.5 -> 0.5` linear scaling (never `0.25` squaring) + `< 1e-6` `apply_visit_step` == `SidecarMoEWrapper`:
+        rw_2 = torch.randn((2, d_model), generator=g, dtype=torch.float32) * 0.35
+        rb_2 = torch.tensor([3.5, 2.5], dtype=torch.float32)
+        wg_shared = torch.randn((2, d_model), generator=g, dtype=torch.float32) * 0.35
+        wu_shared = torch.randn((2, d_model), generator=g, dtype=torch.float32) * 0.35
+        wd_shared = torch.randn((d_model, 2), generator=g, dtype=torch.float32) * 0.12
+
+        def _make_manifest(scale_vec: list[float], *, routed: bool, post_cal: bool) -> dict[str, object]:
+            ent: dict[str, object] = {
+                "slot_lo": 32,
+                "slot_hi": 34,
+                "pass_scale": scale_vec,
+                "w_gate": wg_shared.tolist(),
+                "w_up": wu_shared.tolist(),
+                "w_down": wd_shared.tolist(),
+                "post_conv_calibrated": post_cal,
+            }
+            if routed:
+                ent["router_weights"] = rw_2.tolist()
+                ent["router_biases"] = rb_2.tolist()
+            return {
+                "model_id": "thinkingmachines/Inkling-2-Mini",
+                "base_intermediate_size": 32,
+                "widened_slots": 8,
+                "banks": {"ExoPayload:rg": {"14": [ent]}},
+            }
+
+        x_probe = torch.randn((3, 1, d_model), generator=g, dtype=torch.float32)
+        h_zero = torch.zeros_like(x_probe)
+        for routed in (False, True):
+            for post_cal in (False, True):
+                sb_unit = VisitStepSidecarBank.from_cartridge_manifest(
+                    _make_manifest([1.0, 1.0, 1.0], routed=routed, post_cal=post_cal),
+                    d_model=d_model,
+                    base_m=32,
+                )
+                sb_frac = VisitStepSidecarBank.from_cartridge_manifest(
+                    _make_manifest([0.35, 0.70, 0.50], routed=routed, post_cal=post_cal),
+                    d_model=d_model,
+                    base_m=32,
+                )
+                sb_unit.bind_model(model, tm)
+                sb_frac.bind_model(model, tm)
+                wrap_frac = sb_frac.build_layer_moe_wrapper(
+                    14,
+                    d_model=d_model,
+                    max_slots=4,
+                    base_mlp=tm.layers[14].mlp,
+                    post_mlp_conv=tm.layers[14].post_mlp_convolution,
+                    device="cpu",
+                    use_compile=False,
+                )
+                self.assertFalse(hasattr(wrap_frac, "pass_scale_buf"))
+                wrap_frac.swap_bank("ExoPayload:rg")
+
+                for p_idx, expected_mult in enumerate((0.35, 0.70, 0.50)):
+                    vs = coord_to_visit_step(LoopSiteKey(layer=14, visit=p_idx))
+                    d_unit = sb_unit.apply_visit_step("ExoPayload:rg", vs, h_zero, pre_mlp_input=x_probe)
+                    d_visit = sb_frac.apply_visit_step("ExoPayload:rg", vs, h_zero, pre_mlp_input=x_probe)
+                    d_wrap = wrap_frac.forward_sidecar_delta(x_probe, pass_idx=p_idx, pre_conv=False)
+                    self.assertGreater(float(d_unit.abs().max().item()), 1e-3)
+                    self.assertLess(
+                        float((d_visit - expected_mult * d_unit).abs().max().item()),
+                        1e-6,
+                        f"Linear pass_scale violated (routed={routed}, post_cal={post_cal}, p={p_idx})",
+                    )
+                    self.assertLess(
+                        float((d_visit - d_wrap).abs().max().item()),
+                        1e-6,
+                        f"apply_visit_step != SidecarMoEWrapper (routed={routed}, post_cal={post_cal}, p={p_idx})",
+                    )
+
+        # 3. `same_weights` non-collapse across `16@0`, `16@1`, `16@2` sharing identical weights
+        #    with distinct per-pass scales AND distinct `post_conv_calibrated` flags, plus multi-sidecar overlays:
+        distinct_pass_cart = {
+            "model_id": "thinkingmachines/Inkling-2-Mini",
+            "base_intermediate_size": 32,
+            "widened_slots": 8,
+            "banks": {
+                "ExoPayload:edit": {
+                    # Identical weights across all 3 passes of layer 16, but distinct per-pass scales (0.35 vs 0.70 vs 0.50)
+                    # and distinct `post_conv_calibrated` on 16@2:
+                    "16": [
+                        {
+                            "slot_lo": 32,
+                            "slot_hi": 34,
+                            "pass_scale": [0.35, 0.0, 0.0],
+                            "w_gate": wg_shared.tolist(),
+                            "w_up": wu_shared.tolist(),
+                            "w_down": wd_shared.tolist(),
+                            "router_weights": rw_2.tolist(),
+                            "router_biases": rb_2.tolist(),
+                            "post_conv_calibrated": False,
+                        }
+                    ],
+                    "16@1": [
+                        {
+                            "slot_lo": 32,
+                            "slot_hi": 34,
+                            "pass_scale": [0.0, 0.70, 0.0],
+                            "w_gate": wg_shared.tolist(),
+                            "w_up": wu_shared.tolist(),
+                            "w_down": wd_shared.tolist(),
+                            "router_weights": rw_2.tolist(),
+                            "router_biases": rb_2.tolist(),
+                            "post_conv_calibrated": False,
+                        }
+                    ],
+                    "16@2": [
+                        {
+                            "slot_lo": 32,
+                            "slot_hi": 34,
+                            "pass_scale": [0.0, 0.0, 0.50],
+                            "w_gate": wg_shared.tolist(),
+                            "w_up": wu_shared.tolist(),
+                            "w_down": wd_shared.tolist(),
+                            "router_weights": rw_2.tolist(),
+                            "router_biases": rb_2.tolist(),
+                            "post_conv_calibrated": True,
+                        }
+                    ],
+                },
+                "OrientTrunk": {
+                    "12": [
+                        {
+                            "slot_lo": 32,
+                            "slot_hi": 34,
+                            "pass_scale": [0.35, 0.70, 0.50],
+                            "w_gate": wg_shared.tolist(),
+                            "w_up": wu_shared.tolist(),
+                            "w_down": wd_shared.tolist(),
+                            "post_conv_calibrated": False,
+                        }
+                    ]
+                },
+            },
+        }
+        overlay_alt_cart = {
+            "model_id": "thinkingmachines/Inkling-2-Mini",
+            "base_intermediate_size": 32,
+            "widened_slots": 8,
+            "banks": {
+                "ExoPayload:edit": {
+                    "16@2": [
+                        {
+                            "slot_lo": 32,
+                            "slot_hi": 34,
+                            "pass_scale": [0.0, 0.0, 0.65],
+                            "w_gate": (-wg_shared).tolist(),
+                            "w_up": wu_shared.tolist(),
+                            "w_down": wd_shared.tolist(),
+                            "post_conv_calibrated": True,
+                        }
+                    ]
+                }
+            },
+        }
+
+        eng = LiveInkling2LoopEngine.from_model_and_tokenizer(
+            model, hf_tok, ll_tokenizer=ll_tok, cartridge_bundle=distinct_pass_cart, use_compile=False
+        )
+        self.assertTrue(eng.step_batcher._can_use_layer_wrappers)
+        self.assertIn(16, eng.step_batcher._layer_wrappers)
+        self.assertIn(12, eng.step_batcher._layer_wrappers)
+
+        alt_sb = VisitStepSidecarBank.from_cartridge_manifest(overlay_alt_cart, d_model=d_model, base_m=32)
+        alt_sb.bind_model(model, tm)
+
+        prompt_ids = [TOK_MESSAGE_USER, TOK_CONTENT_TEXT, 41, 42, 43, TOK_END_MESSAGE]
+        for s_name in ("ref_edit", "bat_edit", "ref_orient", "bat_orient", "ref_ov", "bat_ov"):
+            handle_inkling_worker_request(
+                eng, {"op": "prefill", "kv_slot": s_name, "bank": "Base", "token_batches": [prompt_ids], "reset_kv": True}
+            )
+        eng._kv_slots["ref_ov"].sidecar_override = alt_sb
+        eng._kv_slots["bat_ov"].sidecar_override = alt_sb
+
+        eng.consume_token("ExoPayload:edit", 57, slot_id="ref_edit")
+        eng.consume_token("OrientTrunk", 58, slot_id="ref_orient")
+        eng.consume_token("ExoPayload:edit", 59, slot_id="ref_ov", sidecar_bank=alt_sb)
+
+        # Pure default-bank batch (exercises `SidecarMoEWrapper` directly on layers 12 and 16):
+        res_default = eng.step_batcher.step_decode_batch(
+            [
+                BatchStepCursor(slot=eng._kv_slots["bat_edit"], token_id=57, resolved_bank="ExoPayload:edit"),
+                BatchStepCursor(slot=eng._kv_slots["bat_orient"], token_id=58, resolved_bank="OrientTrunk"),
+            ]
+        )
+        self.assertLess(
+            float((eng._kv_slots["ref_edit"].last_logits - res_default[0].logits_1d).abs().max().item()),
+            1e-6,
+        )
+        self.assertLess(
+            float((eng._kv_slots["ref_orient"].last_logits - res_default[1].logits_1d).abs().max().item()),
+            1e-6,
+        )
+
+        # Mixed multi-sidecar overlay batch (`default_sb` + custom `alt_sb` in one batch):
+        handle_inkling_worker_request(
+            eng, {"op": "prefill", "kv_slot": "bat_edit_mix", "bank": "Base", "token_batches": [prompt_ids], "reset_kv": True}
+        )
+        res_mixed = eng.step_batcher.step_decode_batch(
+            [
+                BatchStepCursor(
+                    slot=eng._kv_slots["bat_edit_mix"],
+                    token_id=57,
+                    resolved_bank="ExoPayload:edit",
+                    sidecar_bank=eng.sidecar_bank,
+                ),
+                BatchStepCursor(
+                    slot=eng._kv_slots["bat_ov"],
+                    token_id=59,
+                    resolved_bank="ExoPayload:edit",
+                    sidecar_bank=alt_sb,
+                ),
+            ]
+        )
+        self.assertLess(
+            float((eng._kv_slots["ref_edit"].last_logits - res_mixed[0].logits_1d).abs().max().item()),
+            1e-6,
+        )
+        self.assertLess(
+            float((eng._kv_slots["ref_ov"].last_logits - res_mixed[1].logits_1d).abs().max().item()),
+            1e-6,
+        )
+        eng.close()
 
 
 if __name__ == "__main__":

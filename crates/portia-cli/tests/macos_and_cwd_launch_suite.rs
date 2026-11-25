@@ -204,12 +204,45 @@ fn out_of_repo_cwd_and_fresh_clone_uv_sync_keep_rpc_stdout_pure_and_use_newly_sy
     };
 
     assert_eq!(rpc(1, "ping", json!({}))["result"]["pong"], json!(true));
-    let open_resp = rpc(
+
+    // Raw relative `db` or `cartridge` on the JSON-RPC wire must fail closed with `-32602` Invalid Params:
+    let rel_db_resp = rpc(
         2,
         "session.open",
         json!({
             "db": "project.sqlite",
+            "cartridge": "none"
+        }),
+    );
+    assert_eq!(
+        rel_db_resp["error"]["code"],
+        json!(-32602),
+        "expected -32602 on relative wire db: {rel_db_resp}"
+    );
+    let rel_cart_resp = rpc(
+        3,
+        "session.open",
+        json!({
+            "db": unrelated_cwd.join("project.sqlite").display().to_string(),
             "cartridge": "artifacts/portia_v3_unified_cartridge_08b_base.json"
+        }),
+    );
+    assert_eq!(
+        rel_cart_resp["error"]["code"],
+        json!(-32602),
+        "expected -32602 on relative wire cartridge: {rel_cart_resp}"
+    );
+
+    // Canonical client paths succeed cleanly on `s-1` and bootstrap `<clone_root>/.venv/bin/python`:
+    let open_resp = rpc(
+        4,
+        "session.open",
+        json!({
+            "db": unrelated_cwd.join("project.sqlite").display().to_string(),
+            "cartridge": clone_root
+                .join("artifacts/portia_v3_unified_cartridge_08b_base.json")
+                .display()
+                .to_string()
         }),
     );
     assert!(open_resp.get("error").is_none(), "{open_resp}");
@@ -221,12 +254,12 @@ fn out_of_repo_cwd_and_fresh_clone_uv_sync_keep_rpc_stdout_pure_and_use_newly_sy
     );
 
     let prompt_resp = rpc(
-        3,
+        5,
         "session.prompt",
         json!({ "session_id": "s-1", "prompt": "Inspect items." }),
     );
     assert_eq!(prompt_resp["result"]["status"], json!("completed"));
-    let _ = rpc(4, "session.close", json!({ "session_id": "s-1" }));
+    let _ = rpc(6, "session.close", json!({ "session_id": "s-1" }));
     drop(rpc_stdin);
     let rpc_out = rpc_child.wait_with_output().unwrap();
     assert!(String::from_utf8_lossy(&rpc_out.stderr).contains("NOISY_UV_STDOUT_BANNER"));

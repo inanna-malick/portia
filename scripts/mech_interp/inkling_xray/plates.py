@@ -121,6 +121,19 @@ def render_visit48_four_card_suite(
     m_lim = max(float(np.percentile(np.abs(m_grid), 98)) if m_grid.size > 0 else 1.0, 1e-4)
     im1 = ax1a.imshow(m_grid, aspect="auto", origin="lower", cmap="RdBu_r", vmin=-m_lim, vmax=m_lim)
     _draw_loop_boundaries(ax1a, loaded.visit_steps)
+    if not l1.get("coda_available", True):
+        ax1a.text(
+            0.5,
+            0.5,
+            "Coda-Lens unavailable (skeleton required)",
+            transform=ax1a.transAxes,
+            ha="center",
+            va="center",
+            fontsize=9.5,
+            fontweight="bold",
+            color="#334155",
+            bbox={"boxstyle": "round,pad=0.35", "facecolor": "#f1f5f9", "edgecolor": "#94a3b8", "alpha": 0.92},
+        )
 
     div_loc = int(l1["divergence_locus"])
     first_unf = int(l1["first_unforced_locus"])
@@ -279,22 +292,43 @@ def render_visit48_four_card_suite(
     ax3b.set_title("Card 3B: 48-Visit Residual Attribution Patching (AtP*)", fontsize=9.2, fontweight="bold")
     fig3.colorbar(im3b, ax=ax3b, fraction=0.032, pad=0.02)
 
-    hs_grid = l3["head_span_grid"]
-    hs_lim = max(float(np.percentile(np.abs(hs_grid), 98)) if hs_grid.size > 0 else 1.0, 1e-4)
-    im3c = ax3c.imshow(hs_grid, aspect="auto", origin="lower", cmap="RdBu_r", vmin=-hs_lim, vmax=hs_lim)
-    h_rows = len(l3["head_row_labels"])
-    h_stride = max(1, (h_rows + 15) // 16)
-    hy_ticks = np.arange(0, h_rows, h_stride)
-    ax3c.set_yticks(hy_ticks)
-    ax3c.set_yticklabels([l3["head_row_labels"][i] for i in hy_ticks], fontsize=6.8)
-    ax3c.set_xticks(np.arange(len(l3["span_names"])))
-    ax3c.set_xticklabels(l3["span_names"], rotation=18, ha="right", fontsize=7.8)
-    ax3c.set_title(
-        f"Card 3C: Per-Head Global-GQA Source-Span DLA_src @ [{dla_tok_lbl}] (+Goal vs -CW2 Copy)",
-        fontsize=9.0,
-        fontweight="bold",
-    )
-    fig3.colorbar(im3c, ax=ax3c, fraction=0.032, pad=0.02)
+    if l3.get("attn_spans_available", True):
+        hs_grid = l3["head_span_grid"]
+        hs_lim = max(float(np.nanpercentile(np.abs(hs_grid), 98)) if hs_grid.size > 0 else 1.0, 1e-4)
+        im3c = ax3c.imshow(hs_grid, aspect="auto", origin="lower", cmap="RdBu_r", vmin=-hs_lim, vmax=hs_lim)
+        h_rows = len(l3["head_row_labels"])
+        h_stride = max(1, (h_rows + 15) // 16)
+        hy_ticks = np.arange(0, h_rows, h_stride)
+        ax3c.set_yticks(hy_ticks)
+        ax3c.set_yticklabels([l3["head_row_labels"][i] for i in hy_ticks], fontsize=6.8)
+        ax3c.set_xticks(np.arange(len(l3["span_names"])))
+        ax3c.set_xticklabels(l3["span_names"], rotation=18, ha="right", fontsize=7.8)
+        ax3c.set_title(
+            f"Card 3C: Per-Head Global-GQA Source-Span DLA_src @ [{dla_tok_lbl}] (+Goal vs -CW2 Copy)",
+            fontsize=9.0,
+            fontweight="bold",
+        )
+        fig3.colorbar(im3c, ax=ax3c, fraction=0.032, pad=0.02)
+    else:
+        ax3c.set_facecolor("#f1f5f9")
+        ax3c.set_xticks([])
+        ax3c.set_yticks([])
+        ax3c.text(
+            0.5,
+            0.5,
+            "attention spans unavailable",
+            transform=ax3c.transAxes,
+            ha="center",
+            va="center",
+            fontsize=9.8,
+            fontweight="bold",
+            color="#475569",
+        )
+        ax3c.set_title(
+            f"Card 3C: Per-Head Global-GQA Source-Span DLA_src @ [{dla_tok_lbl}]\n(attention spans unavailable)",
+            fontsize=9.0,
+            fontweight="bold",
+        )
 
     rec_v = l3["focus_receptor_by_visit"]
     sc_atp = l3["sidecar_atp_by_visit"]
@@ -328,6 +362,19 @@ def render_visit48_four_card_suite(
         l4["block_alpha_mean_over_tokens"], aspect="auto", origin="lower", cmap="Blues", vmin=0.0, vmax=1.0
     )
     _draw_loop_boundaries(ax4a, loaded.visit_steps)
+    if loaded.metadata.get("block_alpha_source") == "unavailable_no_skeleton":
+        ax4a.text(
+            0.5,
+            0.5,
+            "BlockAttnRes unavailable (skeleton required)",
+            transform=ax4a.transAxes,
+            ha="center",
+            va="center",
+            fontsize=8.8,
+            fontweight="bold",
+            color="#334155",
+            bbox={"boxstyle": "round,pad=0.3", "facecolor": "#f1f5f9", "edgecolor": "#94a3b8", "alpha": 0.92},
+        )
     ax4a.set_yticks(y_ticks)
     ax4a.set_yticklabels([v_labels[i] for i in y_ticks], fontsize=7)
     ax4a.set_xticks(np.arange(5))

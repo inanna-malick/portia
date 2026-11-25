@@ -17,10 +17,10 @@ use portia_nursery::procedural_sql::{
     BranchTreeConfig, ScenarioBranchTree, WorldPartition,
 };
 use portia_runtime::{
-    resolve_default_cartridge_label_for_model, spawn_configured_worker, StdioQwenWorkerClient,
+    resolve_and_inspect_worker_cartridge, spawn_configured_worker_with_resolved,
+    ResolvedWorkerCartridge, StdioQwenWorkerClient,
 };
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -42,18 +42,14 @@ impl Clone for ScheduledTreeEntry {
 
 fn spawn_tree_worker_slot(
     cfg: &ProceduralTreeRunConfig,
+    resolved_cartridge: Option<&ResolvedWorkerCartridge>,
     slot: usize,
     total_jobs: usize,
 ) -> Result<Option<StdioQwenWorkerClient>> {
-    if cfg.self_check {
+    let Some(resolved) = resolved_cartridge else {
         return Ok(None);
-    }
+    };
     let model = normalize_model_identifier(&cfg.model);
-    let effective_cartridge = cfg
-        .cartridge
-        .clone()
-        .unwrap_or_else(|| PathBuf::from("none"));
-    let label = resolve_default_cartridge_label_for_model(&model, cfg.cartridge.as_deref());
     let slot_opts = WorkerLaunchOptions {
         model_family: cfg.launch_options.model_family.clone(),
         allow_cartridge_model_mismatch: cfg.launch_options.allow_cartridge_model_mismatch,
@@ -63,11 +59,11 @@ fn spawn_tree_worker_slot(
             total_jobs,
         ),
     };
-    spawn_configured_worker(
+    spawn_configured_worker_with_resolved(
         &model,
-        Some(effective_cartridge.as_path()),
+        resolved,
         cfg.worker_cmd.as_deref(),
-        &label,
+        &resolved.display_label,
         false,
         &slot_opts,
     )
@@ -233,14 +229,32 @@ pub fn run_procedural_nursery_tree_sweep(
         .context("failed allocating temporary directory for scenario-tree SQLite snapshots")?;
     let snapshot_root = temp_dir.path().to_path_buf();
 
+    let resolved_cartridge = if config.self_check {
+        None
+    } else {
+        let normalized_model = normalize_model_identifier(&config.model);
+        Some(Arc::new(resolve_and_inspect_worker_cartridge(
+            &normalized_model,
+            &config.cartridge,
+            &config.launch_options,
+        )?))
+    };
+    let report_cartridge_path = resolved_cartridge
+        .as_ref()
+        .and_then(|r| r.report_cartridge_path());
+    let report_cartridge_sha256 = resolved_cartridge
+        .as_ref()
+        .and_then(|r| r.expected_sha256.clone());
+
     let spawn_cfg = config.clone();
+    let spawn_resolved = resolved_cartridge.clone();
     let exec_cfg = Arc::new(config.clone());
     let async_trees = scheduled_trees.clone();
 
-    let (per_tree_receipts, mut retained_failures, (worker_cart_path, cartridge_sha256)) =
+    let (per_tree_receipts, mut retained_failures, (worker_cart_path, worker_cart_sha256)) =
         run_on_lab_runtime(async move {
             let mut workers = prewarm_workers(jobs, move |slot, total| {
-                spawn_tree_worker_slot(&spawn_cfg, slot, total)
+                spawn_tree_worker_slot(&spawn_cfg, spawn_resolved.as_deref(), slot, total)
             })
             .await?;
 
@@ -466,9 +480,8 @@ pub fn run_procedural_nursery_tree_sweep(
         schema_version: super::ReportSchemaVersion::V3,
         channel: config.channel,
         model_id: normalize_model_identifier(&config.model),
-        cartridge_path: worker_cart_path
-            .or_else(|| config.cartridge.as_ref().map(|p| p.display().to_string())),
-        cartridge_sha256,
+        cartridge_path: report_cartridge_path.or(worker_cart_path),
+        cartridge_sha256: report_cartridge_sha256.or(worker_cart_sha256),
         rewriter_model: report_rewriter_model,
         scale_band: config.scale_band,
         act_filter: config.act_filter,

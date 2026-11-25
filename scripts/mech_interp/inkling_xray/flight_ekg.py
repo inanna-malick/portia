@@ -119,28 +119,22 @@ def render_episode_flight_ekg(
         all_a = {int(r["anchor_id"]): r for r in pq.read_table(bundle_root / "anchors.parquet").to_pylist()}
         anchor_meta_rows = [all_a.get(int(aid), {}) for aid in sel_ids]
 
-    if "global_gqa_span_attn" in bundle.tensors:
+    attn_spans_available = "global_gqa_span_attn" in bundle.tensors
+    if attn_spans_available:
         # Take Visit 47 (`L23`, index -1) mean over heads: [T, 4] -> [goal, cw2, tb, sink]
         g_v47 = bundle.tensors["global_gqa_span_attn"][-1].float().mean(dim=0).cpu().numpy()
         attn_goal = g_v47[:, 0]
         attn_cw2 = g_v47[:, 1]
         attn_tb = g_v47[:, 2]
         attn_sink = g_v47[:, 3]
-    else:
-        l23_m = bundle.tensors["l23_clause_attn"].float().mean(dim=0).cpu().numpy()
-        attn_sink = l23_m[:, -1]
-        for c_i in range(n_cols):
-            causal = l23_m[c_i, :n_cols]
-            attn_goal[c_i] = float(causal[: max(1, n_cols // 3)].sum())
-            attn_cw2[c_i] = float(causal[max(1, n_cols // 3) : max(1, (2 * n_cols) // 3)].sum())
-            attn_tb[c_i] = float(causal[max(1, (2 * n_cols) // 3) :].sum())
 
     # Relative `clause_attn_drop` flare detection (`prev - cur >= 0.15 OR cur <= 0.45 * prev`):
     drop_indices: list[int] = []
-    for c_i in range(1, n_cols):
-        prev_g, cur_g = float(attn_goal[c_i - 1]), float(attn_goal[c_i])
-        if prev_g > 0.05 and ((prev_g - cur_g) >= 0.15 or cur_g <= 0.45 * prev_g or cur_g < 0.05):
-            drop_indices.append(c_i)
+    if attn_spans_available:
+        for c_i in range(1, n_cols):
+            prev_g, cur_g = float(attn_goal[c_i - 1]), float(attn_goal[c_i])
+            if prev_g > 0.05 and ((prev_g - cur_g) >= 0.15 or cur_g <= 0.45 * prev_g or cur_g < 0.05):
+                drop_indices.append(c_i)
 
     # Whitened Visit-41 recurrence matrix `R_{t, t'}` and lag-4 cosine:
     step_to_row = {s: idx for idx, s in enumerate(bundle.visit_steps)}
@@ -282,30 +276,51 @@ def render_episode_flight_ekg(
 
     # Panel 4 (Row 3, Full Width): Copy-Head (`self_prev_edits` CW-2) vs Goal-Clause (`L23` v47) Attention
     ax4 = fig.add_subplot(gs[2, :])
-    ax4.plot(tx, attn_goal, marker="o", linewidth=2.0, color="#0284c7", label="Goal-Clause Mass (L23 v47)")
-    ax4.plot(tx, attn_cw2, marker="s", linewidth=1.8, color="#dc2626", label="Copy-Head PrevEdits (CW-2)")
-    ax4.plot(tx, attn_tb, marker="^", linewidth=1.4, color="#d97706", label="Live Traceback")
-    ax4.plot(tx, attn_sink, linestyle=":", linewidth=1.3, color="#6b7280", label="SinkProj Mass")
-    ax4.axhline(0.05, color="#ef4444", linestyle="--", linewidth=1.1, label="Goal Floor (0.05)")
-    if drop_indices:
-        ax4.scatter(
-            drop_indices,
-            attn_goal[drop_indices],
-            marker="v",
-            s=58,
-            color="#b91c1c",
-            edgecolors="#ffffff",
-            linewidths=0.8,
-            zorder=5,
-            label=f"clause_attn_drop ({len(drop_indices)})",
+    if attn_spans_available:
+        ax4.plot(tx, attn_goal, marker="o", linewidth=2.0, color="#0284c7", label="Goal-Clause Mass (L23 v47)")
+        ax4.plot(tx, attn_cw2, marker="s", linewidth=1.8, color="#dc2626", label="Copy-Head PrevEdits (CW-2)")
+        ax4.plot(tx, attn_tb, marker="^", linewidth=1.4, color="#d97706", label="Live Traceback")
+        ax4.plot(tx, attn_sink, linestyle=":", linewidth=1.3, color="#6b7280", label="SinkProj Mass")
+        ax4.axhline(0.05, color="#ef4444", linestyle="--", linewidth=1.1, label="Goal Floor (0.05)")
+        if drop_indices:
+            ax4.scatter(
+                drop_indices,
+                attn_goal[drop_indices],
+                marker="v",
+                s=58,
+                color="#b91c1c",
+                edgecolors="#ffffff",
+                linewidths=0.8,
+                zorder=5,
+                label=f"clause_attn_drop ({len(drop_indices)})",
+            )
+        ax4.set_xticks(x_ticks)
+        ax4.set_xticklabels([t_labels[i] for i in x_ticks], rotation=20, ha="right", fontsize=7.5)
+        ax4.set_ylabel("Post-Sink Attention Mass", fontsize=8.2)
+        ax4.set_ylim(-0.02, max(1.02, float(max(attn_goal.max(initial=0.1), attn_cw2.max(initial=0.1)) + 0.1)))
+        ax4.set_title("4. L23 (v47) Goal-Clause Grounding vs Copy-Head Overwrite (CW-2) & Relative Drop Flares", fontsize=9.5, fontweight="bold")
+        ax4.legend(loc="upper right", ncol=6, fontsize=7.3, framealpha=0.90)
+        ax4.grid(axis="y", alpha=0.25)
+    else:
+        ax4.set_facecolor("#f1f5f9")
+        ax4.set_xticks([])
+        ax4.set_yticks([])
+        ax4.text(
+            0.5,
+            0.5,
+            "attention spans unavailable",
+            transform=ax4.transAxes,
+            ha="center",
+            va="center",
+            fontsize=10.5,
+            fontweight="bold",
+            color="#475569",
         )
-    ax4.set_xticks(x_ticks)
-    ax4.set_xticklabels([t_labels[i] for i in x_ticks], rotation=20, ha="right", fontsize=7.5)
-    ax4.set_ylabel("Post-Sink Attention Mass", fontsize=8.2)
-    ax4.set_ylim(-0.02, max(1.02, float(max(attn_goal.max(initial=0.1), attn_cw2.max(initial=0.1)) + 0.1)))
-    ax4.set_title("4. L23 (v47) Goal-Clause Grounding vs Copy-Head Overwrite (CW-2) & Relative Drop Flares", fontsize=9.5, fontweight="bold")
-    ax4.legend(loc="upper right", ncol=6, fontsize=7.3, framealpha=0.90)
-    ax4.grid(axis="y", alpha=0.25)
+        ax4.set_title(
+            "4. L23 (v47) Goal-Clause Grounding vs Copy-Head Overwrite — attention spans unavailable",
+            fontsize=9.5,
+            fontweight="bold",
+        )
 
     # Panel 5 (Row 4, Full Width): Live `SLOT#k` / Router Gate + Whitened Lag-4 Rut + Actor Posture Swimlane
     ax5 = fig.add_subplot(gs[3, :])

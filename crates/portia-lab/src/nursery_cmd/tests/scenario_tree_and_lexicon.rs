@@ -164,7 +164,9 @@ for line in sys.stdin:
         continue
     req = json.loads(line)
     op = req.get("op")
-    if op == "reset_session":
+    if op == "runtime_metadata":
+        resp = {{"status": "runtime_metadata", "provenance": {{"requested_model": "Qwen/Qwen3.5-0.8B-Base", "cartridge_mounted": False}}, "available_banks": []}}
+    elif op == "reset_session":
         turn = 0; tok_step = 0
         resp = {{"status": "prefilled", "token_ids": [1]}}
     elif op in ("prefill", "begin_task"):
@@ -203,6 +205,7 @@ for line in sys.stdin:
     std::fs::write(&worker_py, py_src).unwrap();
 
     let report = run_procedural_nursery_tree_sweep(&ProceduralTreeRunConfig {
+        cartridge: portia_core::CartridgeRequestSpec::UnpatchedBase,
         self_check: false,
         worker_cmd: Some(format!("python3 {:?}", worker_py)),
         only_episode: Some(0),

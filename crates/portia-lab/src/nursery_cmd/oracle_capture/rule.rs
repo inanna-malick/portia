@@ -4,8 +4,7 @@
 use crate::nursery_cmd::scenario_tree::SharedRewriteTransport;
 use anyhow::{Context, Result};
 use portia_core::domain::BiasedScaleBand;
-use portia_core::Mode;
-use portia_core::EpistemicRuleTag;
+use portia_core::{CartridgeRequestSpec, EpistemicRuleTag, Mode};
 use portia_nursery::procedural_sql::{
     InteractionChannel, ScenarioBranchTree, DEFAULT_CALIBRATION_V2_WORLD_COUNT,
 };
@@ -45,6 +44,8 @@ pub const fn is_compiled_structural_payload_boundary(
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OracleCaptureHarvestConfig {
     pub model_family: String,
+    #[serde(default)]
+    pub cartridge: CartridgeRequestSpec,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint_dir: Option<PathBuf>,
     pub episodes: usize,
@@ -73,6 +74,7 @@ impl Default for OracleCaptureHarvestConfig {
     fn default() -> Self {
         Self {
             model_family: "Qwen/Qwen3.5-0.8B-Base".to_string(),
+            cartridge: CartridgeRequestSpec::AutoDefaultForModel,
             checkpoint_dir: None,
             episodes: DEFAULT_CALIBRATION_V2_WORLD_COUNT,
             channel: InteractionChannel::HumanColleague,
@@ -112,6 +114,10 @@ pub struct OracleCaptureHarvestReceipt {
     #[serde(default)]
     pub channel: InteractionChannel,
     pub model_family: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cartridge_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cartridge_sha256: Option<String>,
     pub target_layer: usize,
     pub base_intermediate_size: usize,
     pub widened_slots: usize,

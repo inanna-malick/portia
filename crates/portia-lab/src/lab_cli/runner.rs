@@ -12,18 +12,19 @@ use crate::synth_user::{
 };
 use anyhow::{Context, Result};
 use portia_compiler::model_identity::WorkerLaunchOptions;
+use portia_core::CartridgeRequestSpec;
 use portia_nursery::WorldPartition;
 use portia_runtime::{
-    resolve_default_cartridge_label_for_model, spawn_configured_worker, SessionOutcomeStatus,
-    StdioQwenWorkerClient,
+    resolve_and_inspect_worker_cartridge, spawn_configured_worker_with_resolved,
+    SessionOutcomeStatus, StdioQwenWorkerClient,
 };
 use portia_rust_ast::offline_sweep::{
     build_oracle_nursery_policy_for_coordinate, run_nursery_batch_sweep,
 };
 use portia_rust_ast::rust_driver::LiveRustAstDailyDriver;
 use portia_rust_ast::spec::RustFixture;
+use portia_rust_ast::RustVerifyIsolation;
 use serde::{Deserialize, Serialize};
-use std::path::Path;
 
 /// Configuration for `RustAstHylo` coordinate sweeps (`--app rust-ast` or the Rust half of `--app all`).
 #[derive(Debug, Clone)]
@@ -36,6 +37,7 @@ pub struct RustAstSweepRunConfig {
     pub max_turns: usize,
     pub followup_waves: usize,
     pub run_coroner: bool,
+    pub isolation: RustVerifyIsolation,
 }
 
 /// Live worker sweep summary for Rust AST episodes.
@@ -79,6 +81,7 @@ fn drive_rust_ast_coords_with_env<U: SynthUserEnv + ?Sized>(
     worker: &mut StdioQwenWorkerClient,
     max_turns: usize,
     followup_waves: usize,
+    isolation: RustVerifyIsolation,
 ) -> Result<(RustAstLiveSweepSummary, Vec<usize>)> {
     let effective_max_turns = max_turns.max(1);
     let mut completed_episodes = 0usize;
@@ -91,7 +94,7 @@ fn drive_rust_ast_coords_with_env<U: SynthUserEnv + ?Sized>(
         let spec = coord.build_cleanroom_rust_hylo_spec();
         let mut rust_driver = LiveRustAstDailyDriver::from_spec(spec)
             .context("failed constructing LiveRustAstDailyDriver")?
-            .with_rustc_verification(true);
+            .with_rustc_isolation(Some(isolation));
         let mut rec = run_synth_user_epistemic_episode_with_followups(
             &mut rust_driver,
             synth_user,
@@ -146,9 +149,16 @@ fn drive_rust_ast_openai_env<T: ChatCompletionTransport>(
     max_turns: usize,
     followup_waves: usize,
     run_coroner: bool,
+    isolation: RustVerifyIsolation,
 ) -> Result<RustAstLiveSweepSummary> {
-    let (mut summary, failed_indices) =
-        drive_rust_ast_coords_with_env(coords, synth_user, worker, max_turns, followup_waves)?;
+    let (mut summary, failed_indices) = drive_rust_ast_coords_with_env(
+        coords,
+        synth_user,
+        worker,
+        max_turns,
+        followup_waves,
+        isolation,
+    )?;
     if run_coroner {
         for idx in failed_indices {
             let diag = synth_user.diagnose_failed_episode(&summary.episode_receipts[idx])?;
@@ -161,7 +171,7 @@ fn drive_rust_ast_openai_env<T: ChatCompletionTransport>(
 pub(crate) fn run_rust_ast_nursery_sweep_value(
     cfg: &RustAstSweepRunConfig,
     model: &str,
-    cartridge: Option<&Path>,
+    cartridge: &CartridgeRequestSpec,
     worker_cmd: Option<&str>,
     launch_options: &WorkerLaunchOptions,
 ) -> Result<serde_json::Value> {
@@ -173,12 +183,12 @@ pub(crate) fn run_rust_ast_nursery_sweep_value(
         return serde_json::to_value(summary).context("serialize NurseryBatchSweepSummary");
     }
 
-    let cart_label = resolve_default_cartridge_label_for_model(model, cartridge);
-    let mut worker = spawn_configured_worker(
+    let resolved = resolve_and_inspect_worker_cartridge(model, cartridge, launch_options)?;
+    let mut worker = spawn_configured_worker_with_resolved(
         model,
-        cartridge,
+        &resolved,
         worker_cmd,
-        &cart_label,
+        &resolved.display_label,
         false,
         launch_options,
     )?;
@@ -193,6 +203,7 @@ pub(crate) fn run_rust_ast_nursery_sweep_value(
                 &mut worker,
                 cfg.max_turns,
                 cfg.followup_waves,
+                cfg.isolation,
             )?
             .0
         }
@@ -210,6 +221,7 @@ pub(crate) fn run_rust_ast_nursery_sweep_value(
                 cfg.max_turns,
                 cfg.followup_waves,
                 cfg.run_coroner,
+                cfg.isolation,
             )?
         }
         NurserySynthMode::OpenAi => {
@@ -223,6 +235,7 @@ pub(crate) fn run_rust_ast_nursery_sweep_value(
                 cfg.max_turns,
                 cfg.followup_waves,
                 cfg.run_coroner,
+                cfg.isolation,
             )?
         }
     };

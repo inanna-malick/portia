@@ -23,6 +23,7 @@ from inkling_worker import (  # noqa: E402
     EXO_CHANNEL_TOKEN_IDS,
     LiveInkling2LoopEngine,
     capture_visit48_safetensors,
+    compute_token_pair_prefix_sha256,
     handle_inkling_worker_request,
 )
 from inkling_worker.engine import (  # noqa: E402
@@ -233,14 +234,34 @@ class InklingVisit48AndStdioWireTests(unittest.TestCase):
                 sc_ok = rpc({"op": "capture_visit48_sidecar", "output_safetensors_path": str(pass_sc), "top_k_coda_logits": 4})
                 self.assertEqual(sc_ok["schema_version"], PORTIA_INKLING_VISIT48_SCHEMA_V1)
 
-                # Clone onto `sib_fail` (0 snapshots cloned) + `replay_from_snapshot` prefix-recompute fallback!
+                # Clone onto `sib_fail` (0 snapshots cloned): unverified `replay_from_snapshot` without
+                # `expected_prefix_sha256` MUST fail closed over stdio, then succeed when digest matches!
                 self.assertEqual(rpc({"op": "clone_kv_slot", "src_kv_slot": "default", "dst_kv_slot": "sib_fail"})["status"], "kv_slot_cloned")
+                proc.stdin.write(
+                    json.dumps(
+                        {
+                            "op": "replay_from_snapshot",
+                            "kv_slot": "sib_fail",
+                            "snapshot_id": "pre0",
+                            "prefix_unchanged_tokens": len(prompt_ids),
+                            "suffix_spans": [],
+                        }
+                    )
+                    + "\n"
+                )
+                proc.stdin.flush()
+                err_resp = json.loads(proc.stdout.readline())
+                self.assertEqual(err_resp["status"], "error")
+                self.assertIn("snapshot_evicted_or_prefix_diverged", err_resp["message"])
+
+                prompt_sha = compute_token_pair_prefix_sha256([("Base", t) for t in prompt_ids])
                 rep = rpc(
                     {
                         "op": "replay_from_snapshot",
                         "kv_slot": "sib_fail",
                         "snapshot_id": "pre0",
                         "prefix_unchanged_tokens": len(prompt_ids),
+                        "expected_prefix_sha256": prompt_sha,
                         "suffix_spans": [{"bank": "Base", "pen": "HarnessPen", "token_ids": [TOK_MESSAGE_MODEL, TOK_CONTENT_TEXT, 66, 67, TOK_END_MESSAGE]}],
                     }
                 )
@@ -277,6 +298,301 @@ class InklingVisit48AndStdioWireTests(unittest.TestCase):
             self.assertEqual(len(wb_meta["cards"]), 4)
             for card_str in wb_meta["cards"]:
                 assert_valid_png(self, Path(card_str))
+
+    def test_m5b_fail_closed_gate1_card_plural_routers_conv1d_wake_and_no_fake_xray_fallbacks(self) -> None:
+        """[M-5b]: Verify `gate1_card` fails closed on missing manifest/skeleton/labels, evaluates plural
+        `router_weights`/`router_biases` across all `[0..slot_width)` neurons & banks, computes real
+        `conv1d` trailing bleed over `[wake_t0, 0, 0, 0]`, marks unmeasured habitats `None`/`UNMEASURED`,
+        and removes fake top-5 channels, `1.0` margins, and `1/3, 2/3` attention splits from `inkling_xray`."""
+        from safetensors.torch import save_file
+
+        from inkling_lab.bundle_io import AnchorRecord, write_unified_bundle
+        from inkling_lab.skeleton import extract_inkling_skeleton, load_inkling_skeleton
+        from mech_interp.inkling_xray import (
+            TEN_HIPPOCRATIC_HABITATS,
+            compute_global_gqa_source_span_and_receptor_lens,
+            compute_patchscopes_and_dla_lens,
+            load_visit48_from_d1_bundle,
+            render_card5_gate1_diode_router_wake,
+            render_episode_flight_ekg,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            ckpt_dir = save_miniature_inkling_checkpoint(tmp / "ckpt")
+            skel_path = tmp / "inkling_skeleton.safetensors"
+            extract_inkling_skeleton(ckpt_dir, skel_path, _force_python=True)
+
+            g = torch.Generator(device="cpu").manual_seed(20261125)
+            d_model = 64
+            xp = torch.ones((6, d_model), dtype=torch.float32) * 0.65
+            xf = -torch.ones((6, d_model), dtype=torch.float32) * 0.65
+            x_bg_partial = {
+                "Rust": (0.15 * torch.randn((5, d_model), generator=g)).numpy(),
+                "Python": (0.12 * torch.randn((5, d_model), generator=g)).numpy(),
+            }
+
+            plural_manifest = {
+                "model_id": "thinkingmachines/Inkling-2-Mini",
+                "base_intermediate_size": 32,
+                "widened_slots": 6,
+                "banks": {
+                    "ExoRole:implementer": {
+                        "17@2": [
+                            {
+                                "slot_lo": 32,
+                                "slot_hi": 35,  # slot_width = 3: neuron 2 has strongest weight/router!
+                                "pass_scale": [0.0, 0.0, 0.8],
+                                "w_gate": [
+                                    [0.05] * d_model,
+                                    [0.05] * d_model,
+                                    [0.95] * d_model,
+                                ],
+                                "w_up": [
+                                    [0.10] * d_model,
+                                    [0.10] * d_model,
+                                    [0.85] * d_model,
+                                ],
+                                "w_down": [[0.02, 0.02, 0.45] for _ in range(d_model)],
+                                "router_weights": [
+                                    [0.01] * d_model,
+                                    [0.01] * d_model,
+                                    [0.75] * d_model,
+                                ],
+                                "router_biases": [-2.0, -2.0, 3.5],
+                                "post_conv_calibrated": True,
+                            }
+                        ]
+                    },
+                    "OrientTrunk": {
+                        "12@1": [
+                            {
+                                "slot_lo": 32,
+                                "slot_hi": 34,  # +2 neurons across a second bank -> total 5 neurons!
+                                "pass_scale": [0.0, 0.6, 0.0],
+                                "w_gate": [[0.3] * d_model, [0.4] * d_model],
+                                "w_up": [[0.3] * d_model, [0.4] * d_model],
+                                "w_down": [[0.15, 0.20] for _ in range(d_model)],
+                                "router_weights": [[0.2] * d_model, [0.35] * d_model],
+                                "router_biases": [0.5, 1.25],
+                                "post_conv_calibrated": False,
+                            }
+                        ]
+                    },
+                },
+            }
+
+            # 1. Fail-closed checks when `cartridge_manifest` or `skeleton_path` or `X_sib_*` is missing:
+            with self.assertRaisesRegex(ValueError, "cartridge_manifest"):
+                render_card5_gate1_diode_router_wake(
+                    tmp / "no_manifest.png",
+                    skeleton_path=skel_path,
+                    x_sib_pass=xp.numpy(),
+                    x_sib_fail=xf.numpy(),
+                )
+            with self.assertRaisesRegex(ValueError, "inkling_skeleton"):
+                render_card5_gate1_diode_router_wake(
+                    tmp / "no_skel.png",
+                    cartridge_manifest=plural_manifest,
+                    x_sib_pass=xp.numpy(),
+                    x_sib_fail=xf.numpy(),
+                )
+            with self.assertRaisesRegex(ValueError, "X_sib_pass"):
+                render_card5_gate1_diode_router_wake(
+                    tmp / "no_sib.png",
+                    skeleton_path=skel_path,
+                    cartridge_manifest=plural_manifest,
+                    x_bg_by_habitat=x_bg_partial,
+                )
+
+            # 2. Evaluate plural `router_weights`/`router_biases` across all 5 neurons & 2 banks,
+            #    with 8 of 10 habitats unmeasured (`None` in JSON, `UNMEASURED / N/A` on plate):
+            card5_png = tmp / "card5_plural.png"
+            m_plural = render_card5_gate1_diode_router_wake(
+                card5_png,
+                skeleton_path=skel_path,
+                cartridge_manifest=plural_manifest,
+                x_bg_by_habitat=x_bg_partial,
+                x_sib_fail=xf.numpy(),
+                x_sib_pass=xp.numpy(),
+            )
+            assert_valid_png(self, card5_png)
+            # Strict RFC 8259 JSON serializability (`allow_nan=False` rejects NaN/Inf!):
+            json.dumps(m_plural, allow_nan=False)
+            self.assertEqual(m_plural["evaluated_neuron_count"], 5)
+            self.assertEqual(sorted(m_plural["evaluated_banks"]), ["ExoRole:implementer", "OrientTrunk"])
+            self.assertEqual(sorted(m_plural["measured_habitats"]), ["Python", "Rust"])
+            self.assertEqual(len(m_plural["unmeasured_habitats"]), 8)
+            for h_name in TEN_HIPPOCRATIC_HABITATS:
+                if h_name in ("Python", "Rust"):
+                    self.assertIsNotNone(m_plural["habitat_max_abs_act"][h_name])
+                else:
+                    self.assertIsNone(m_plural["habitat_max_abs_act"][h_name])
+
+            # Compare against a manifest where neuron index 2 in `ExoRole:implementer` is zeroed out,
+            # proving `gate1_card` evaluates neurons `[1..slot_width)` rather than slicing `[0]`:
+            muted_n2 = json.loads(json.dumps(plural_manifest))
+            muted_ent = muted_n2["banks"]["ExoRole:implementer"]["17@2"][0]
+            muted_ent["w_gate"][2] = [0.05] * d_model
+            muted_ent["w_up"][2] = [0.10] * d_model
+            muted_ent["router_biases"][2] = -2.0
+            m_muted = render_card5_gate1_diode_router_wake(
+                tmp / "card5_muted.png",
+                skeleton_path=skel_path,
+                cartridge_manifest=muted_n2,
+                x_bg_by_habitat=x_bg_partial,
+                x_sib_fail=xf.numpy(),
+                x_sib_pass=xp.numpy(),
+            )
+            self.assertGreater(m_plural["sib_pass_mean_act"], m_muted["sib_pass_mean_act"] + 0.1)
+            self.assertGreater(m_plural["router_pass_mean_margin"], m_muted["router_pass_mean_margin"] + 0.5)
+
+            # 3. Verify real `conv1d` trailing bleed over `[wake_t0, 0, 0, 0]` (`> 0` with nonzero trailing taps,
+            #    `== 0.0` when trailing taps `conv1d.weight[:, :, :3]` are zeroed):
+            from safetensors import safe_open
+
+            with safe_open(str(skel_path), framework="pt", device="cpu") as sf_sk:
+                sk_meta = dict(sf_sk.metadata() or {})
+            sk_loaded = load_inkling_skeleton(skel_path)
+            sk_tensors_nonzero = {k: v.clone() for k, v in sk_loaded["tensors"].items()}
+            for l_i in (12, 17):
+                k_conv = f"model.layers.{l_i}.post_mlp_convolution.conv1d.weight"
+                cw_t = sk_tensors_nonzero[k_conv].float().reshape(d_model, 1, 4)
+                cw_t[:, 0, 0] = 0.25
+                cw_t[:, 0, 1] = -0.30
+                cw_t[:, 0, 2] = 0.40
+                cw_t[:, 0, 3] = 0.20
+                sk_tensors_nonzero[k_conv] = cw_t
+            skel_nonzero = tmp / "skel_nonzero_conv.safetensors"
+            save_file(sk_tensors_nonzero, str(skel_nonzero), metadata=sk_meta)
+            m_bleed = render_card5_gate1_diode_router_wake(
+                tmp / "card5_bleed.png",
+                skeleton_path=skel_nonzero,
+                cartridge_manifest=plural_manifest,
+                x_bg_by_habitat={},
+                x_sib_fail=xf.numpy(),
+                x_sib_pass=xp.numpy(),
+            )
+            self.assertIsNone(m_bleed["bg_max_abs_act"])
+            self.assertIsNone(m_bleed["router_bg_p95_margin"])
+            self.assertGreater(m_bleed["shortconv_trailing_bleed_post_mount"], 1e-3)
+
+            sk_tensors_zero_trail = {k: v.clone() for k, v in sk_tensors_nonzero.items()}
+            for l_i in (12, 17):
+                k_conv = f"model.layers.{l_i}.post_mlp_convolution.conv1d.weight"
+                sk_tensors_zero_trail[k_conv][:, 0, :3] = 0.0
+            skel_zero_trail = tmp / "skel_zero_trail.safetensors"
+            save_file(sk_tensors_zero_trail, str(skel_zero_trail), metadata=sk_meta)
+            m_zero_bleed = render_card5_gate1_diode_router_wake(
+                tmp / "card5_zero_bleed.png",
+                skeleton_path=skel_zero_trail,
+                cartridge_manifest=plural_manifest,
+                x_bg_by_habitat={},
+                x_sib_fail=xf.numpy(),
+                x_sib_pass=xp.numpy(),
+            )
+            self.assertLess(m_zero_bleed["shortconv_trailing_bleed_post_mount"], 1e-7)
+
+            # 4. Legacy singular `router_weight`/`router_bias` alias works when plural is absent:
+            legacy_manifest = {
+                "model_id": "thinkingmachines/Inkling-2-Mini",
+                "base_intermediate_size": 32,
+                "widened_slots": 2,
+                "banks": {
+                    "ExoRole:implementer": {
+                        "17@2": [
+                            {
+                                "slot_lo": 32,
+                                "slot_hi": 33,
+                                "w_gate": [[0.5] * d_model],
+                                "w_up": [[0.5] * d_model],
+                                "w_down": [[0.2] for _ in range(d_model)],
+                                "router_weight": [0.4] * d_model,
+                                "router_bias": 1.5,
+                            }
+                        ]
+                    }
+                },
+            }
+            m_legacy = render_card5_gate1_diode_router_wake(
+                tmp / "card5_legacy.png",
+                skeleton_path=skel_nonzero,
+                cartridge_manifest=legacy_manifest,
+                x_sib_fail=xf.numpy(),
+                x_sib_pass=xp.numpy(),
+            )
+            self.assertIsNotNone(m_legacy["router_pass_mean_margin"])
+
+            # 5. D1 bundle with `h0_pass=None` (unlabeled) + empty `attn_spans` + no skeleton:
+            #    - `gate1_card` refuses unlabeled `[:half]`/`[half:]` split with `ValueError`!
+            #    - `load_visit48_from_d1_bundle(..., require_skeleton=True)` raises `ValueError`!
+            #    - `load_visit48_from_d1_bundle` without skeleton marks `coda_lens_mode == 'unavailable_no_skeleton'`,
+            #      `coda_top_ids == -1` (`0` fake competitor IDs), `coda_top_logits == 0.0` (`0` fake `1.0` margins),
+            #      and `block_alpha == 0.0`!
+            #    - `lenses` & `flight_ekg` report `"attention spans unavailable"` (`0` fake `1/3, 2/3` splits)!
+            unlabeled_dir = tmp / "isolated_no_skel" / "d1_unlabeled_no_spans"
+            anchors = [
+                AnchorRecord(
+                    anchor_id=i,
+                    parent_anchor_id=(i - 1 if i > 0 else None),
+                    run_id="run-m5b",
+                    task_id="ep-m5b",
+                    arm="stock",
+                    habitat="Rust",
+                    actor_id="root",
+                    role_stance="implementer",
+                    turn_seq=i,
+                    anchor_kind="cot_end_handoff",
+                    tok_idx=10 + i * 5,
+                    channel="rg",
+                    bounced=False,
+                    kv_tokens=32 + i * 5,
+                    opcode_margin_logits=None,
+                    h0_pass=None,
+                )
+                for i in range(4)
+            ]
+            write_unified_bundle(
+                unlabeled_dir,
+                anchors=anchors,
+                mlp_in=torch.randn((4, 48, d_model), generator=g),
+                resid_post=torch.randn((4, 48, d_model), generator=g),
+                site_visits=list(range(48)),
+                expert_fires=[],
+                attn_spans=[],
+            )
+
+            with self.assertRaisesRegex(ValueError, "X_sib_pass"):
+                render_card5_gate1_diode_router_wake(
+                    tmp / "card5_unlabeled.png",
+                    bundle_dir=unlabeled_dir,
+                    skeleton_path=skel_nonzero,
+                    cartridge_manifest=plural_manifest,
+                )
+            with self.assertRaisesRegex(ValueError, "require_skeleton"):
+                load_visit48_from_d1_bundle(unlabeled_dir, require_skeleton=True)
+
+            b_noskel = load_visit48_from_d1_bundle(unlabeled_dir)
+            self.assertEqual(b_noskel.coda_lens_mode, "unavailable_no_skeleton")
+            self.assertEqual(b_noskel.metadata["coda_top_k_available"], "false")
+            self.assertEqual(b_noskel.metadata["block_alpha_source"], "unavailable_no_skeleton")
+            self.assertEqual(b_noskel.metadata["attn_spans_available"], "false")
+            self.assertTrue(bool((b_noskel.tensors["coda_top_ids"] == -1).all().item()))
+            self.assertEqual(float(b_noskel.tensors["coda_top_logits"].abs().max().item()), 0.0)
+            self.assertEqual(float(b_noskel.tensors["block_alpha"].abs().max().item()), 0.0)
+
+            l1_noskel = compute_patchscopes_and_dla_lens(b_noskel)
+            self.assertFalse(l1_noskel["coda_available"])
+            self.assertIsNone(l1_noskel["top1_ids"])
+            self.assertIsNone(l1_noskel["top_k_ids"])
+
+            gqa_nospans = compute_global_gqa_source_span_and_receptor_lens(b_noskel)
+            self.assertFalse(gqa_nospans["attn_spans_available"])
+            self.assertEqual(gqa_nospans["attn_spans_status"], "attention spans unavailable")
+            self.assertEqual(gqa_nospans["head_row_labels"], ["attention spans unavailable"])
+
+            ekg_png = render_episode_flight_ekg(b_noskel, tmp / "flight_ekg_no_spans.png")
+            assert_valid_png(self, ekg_png)
 
 
 if __name__ == "__main__":

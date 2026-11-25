@@ -2,7 +2,11 @@
 //! expanded vertical record cards (`─[ RECORD k ]─`) for SQL observations.
 
 use iocraft::prelude::{Color, MixedTextContent, Weight};
-use portia_rpc::{sanitize_terminal_single_line, sanitize_terminal_text};
+use portia_core::ReadCompleteness;
+use portia_rpc::{
+    format_read_truncation_reason, observation_read_completeness, sanitize_terminal_single_line,
+    sanitize_terminal_text,
+};
 use portia_sql::DriverObservation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -107,11 +111,25 @@ pub(super) fn render_expanded_record_cards(
     let mut out = Vec::new();
     let row_total = obs.rows.len();
     let row_noun = if row_total == 1 { "row" } else { "rows" };
-    out.push(vec![MixedTextContent::new(format!(
-        "  ✓ {row_total} {row_noun} returned (expanded /x · {} cols)",
-        headers.len()
-    ))
-    .color(Color::Green)]);
+    match observation_read_completeness(obs) {
+        ReadCompleteness::TruncatedAfterRows { returned, reason } => {
+            out.push(vec![MixedTextContent::new(format!(
+                "  ⚠ {} {row_noun} shown — STREAM TRUNCATED at {} (result set incomplete · expanded /x · {} cols)",
+                returned.get(),
+                format_read_truncation_reason(&reason),
+                headers.len()
+            ))
+            .color(Color::Yellow)
+            .weight(Weight::Bold)]);
+        }
+        _ => {
+            out.push(vec![MixedTextContent::new(format!(
+                "  ✓ {row_total} {row_noun} returned (expanded /x · {} cols)",
+                headers.len()
+            ))
+            .color(Color::Green)]);
+        }
+    }
 
     let max_hdr_w = headers
         .iter()

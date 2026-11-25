@@ -19,7 +19,9 @@ for line in sys.stdin:
         continue
     req = json.loads(line)
     op = req.get("op")
-    if op == "drop_kv_slot":
+    if op == "runtime_metadata":
+        resp = {{"status": "runtime_metadata", "provenance": {{"cartridge_mounted": False, "cartridge_sha256": None}}}}
+    elif op == "drop_kv_slot":
         resp = {{"status": "kv_slot_dropped", "kv_slot": req.get("kv_slot", "default"), "existed": True}}
     elif op in ("reset_session", "begin_task", "prefill"):
         resp = {{"status": "prefilled", "token_ids": []}}
@@ -125,7 +127,7 @@ fn session_query_executes_readonly_ground_truth_and_rejects_mutations() {
     let mock_worker = dir.path().join("noop_worker.py");
     std::fs::write(
         &mock_worker,
-        "import json, sys\nfor line in sys.stdin:\n    if line.strip(): print(json.dumps({'status':'prefilled','token_ids':[]}), flush=True)\n",
+        "import json, sys\nfor line in sys.stdin:\n    if not line.strip(): continue\n    req = json.loads(line)\n    if req.get('op') == 'runtime_metadata': print(json.dumps({'status':'runtime_metadata','provenance':{'cartridge_mounted':False,'cartridge_sha256':None}}), flush=True)\n    else: print(json.dumps({'status':'prefilled','token_ids':[]}), flush=True)\n",
     )
     .unwrap();
 
@@ -159,7 +161,27 @@ fn session_query_executes_readonly_ground_truth_and_rejects_mutations() {
     assert_eq!(q_val["columns"], json!(["name", "qty"]));
     assert_eq!(q_val["row_count"], json!(2));
     assert_eq!(q_val["rows"], json!([["valve", 12], ["gasket", 30]]));
+    assert_eq!(
+        q_val["completeness"],
+        json!({ "status": "complete_rows", "count": 2 })
+    );
+    assert!(q_val.get("limit_hit").is_none());
     assert_eq!(q_val["db_version"], json!(0));
+
+    let empty_resp = server.dispatch_rpc_request(
+        json!(21),
+        "session.query",
+        Some(json!({ "session_id": "s-1", "sql": "SELECT name FROM widgets WHERE id = 999" })),
+    );
+    let JsonRpcOutcome::Result(empty_val) = empty_resp.outcome else {
+        panic!("expected empty session.query result: {empty_resp:?}");
+    };
+    assert_eq!(empty_val["row_count"], json!(0));
+    assert_eq!(
+        empty_val["completeness"],
+        json!({ "status": "complete_empty" })
+    );
+    assert!(empty_val.get("limit_hit").is_none());
 
     let bad = server.dispatch_rpc_request(
         json!(3),
@@ -209,7 +231,9 @@ for line in sys.stdin:
         while not gate_p.exists() and time.time() < deadline:
             time.sleep(0.01)
         sys.exit(1)
-    if op == "drop_kv_slot":
+    if op == "runtime_metadata":
+        resp = {{"status": "runtime_metadata", "provenance": {{"cartridge_mounted": False, "cartridge_sha256": None}}}}
+    elif op == "drop_kv_slot":
         resp = {{"status": "kv_slot_dropped", "kv_slot": slot, "existed": True}}
     else:
         resp = {{"status": "prefilled", "token_ids": [1]}}
@@ -490,4 +514,296 @@ fn rpc_door_rejects_contradictory_open_and_resume_params_and_normalizes_pool_key
         probe.permanent_static_site_ranges(),
         vec![(v12_1, 1200, 1216)]
     );
+}
+
+#[test]
+fn wire_rejects_relative_paths_with_32602_and_preserves_distinct_local_snapshot_revs() {
+    use crate::inspect::ModelScaleSpec;
+    use crate::protocol::JSONRPC_INVALID_PARAMS;
+    use crate::session::canonicalize_client_db_target_with_base;
+    use portia_core::CartridgeRequestSpec;
+    use std::path::Path;
+
+    let dir = tempfile::tempdir().unwrap();
+    let rev_a = dir
+        .path()
+        .join("models--Qwen--Qwen3.5-2B-Base/snapshots/1111111111111111111111111111111111111111");
+    let rev_b = dir
+        .path()
+        .join("models--Qwen--Qwen3.5-2B-Base/snapshots/2222222222222222222222222222222222222222");
+    std::fs::create_dir_all(&rev_a).unwrap();
+    std::fs::create_dir_all(&rev_b).unwrap();
+
+    let model_log = dir.path().join("models_seen.txt");
+    let mock_py = dir.path().join("snap_worker.py");
+    std::fs::write(
+        &mock_py,
+        format!(
+            r#"import json, os, pathlib, sys
+pathlib.Path({:?}).open("a").write(f"{{os.getpid()}}\n")
+for line in sys.stdin:
+    if not line.strip(): continue
+    req = json.loads(line)
+    op = req.get("op")
+    if op == "runtime_metadata":
+        resp = {{"status": "runtime_metadata", "provenance": {{"cartridge_mounted": False, "cartridge_sha256": None}}}}
+    elif op == "drop_kv_slot":
+        resp = {{"status": "kv_slot_dropped", "kv_slot": req.get("kv_slot", "default"), "existed": True}}
+    else:
+        resp = {{"status": "prefilled", "token_ids": []}}
+    print(json.dumps(resp), flush=True)
+"#,
+            model_log.display().to_string()
+        ),
+    )
+    .unwrap();
+
+    let server = SessionFleetServer::new(RpcServerCliArgs {
+        default_model: "2b-base".to_string(),
+        default_cartridge: None,
+        worker_cmd: Some(format!("python3 -u {}", mock_py.display())),
+        model_family: None,
+        allow_cartridge_model_mismatch: false,
+    });
+
+    for non_canonical in [
+        json!({ "db": "relative.sqlite", "cartridge": "none" }),
+        json!({ "db": "sqlite:relative.sqlite", "cartridge": "none" }),
+        json!({ "db": "sqlite://relative.sqlite", "cartridge": "none" }),
+        json!({ "db": "/tmp/../unnormalized.sqlite", "cartridge": "none" }),
+        json!({ "db": ":memory:", "cartridge": "artifacts/rel.json" }),
+        json!({ "db": ":memory:", "cartridge": "none", "model": "./models--Qwen--Qwen3.5-2B-Base/snapshots/1111111111111111111111111111111111111111" }),
+    ] {
+        let resp = server.dispatch_rpc_request(json!(1), "session.open", Some(non_canonical.clone()));
+        match resp.outcome {
+            JsonRpcOutcome::Error(err) => {
+                assert_eq!(
+                    err.code, JSONRPC_INVALID_PARAMS,
+                    "expected -32602 on {non_canonical}: {err:?}"
+                );
+            }
+            JsonRpcOutcome::Result(val) => {
+                panic!("expected -32602 rejection on {non_canonical}, got {val}");
+            }
+        }
+    }
+
+    assert_eq!(
+        canonicalize_client_db_target_with_base("sub/local.sqlite", Path::new("/work/proj"))
+            .unwrap(),
+        "/work/proj/sub/local.sqlite"
+    );
+    assert_eq!(
+        canonicalize_client_db_target_with_base(
+            "sqlite:sub/local.sqlite?mode=rwc",
+            Path::new("/work/proj")
+        )
+        .unwrap(),
+        "sqlite:///work/proj/sub/local.sqlite?mode=rwc"
+    );
+    assert_eq!(
+        canonicalize_client_db_target_with_base(":memory:", Path::new("/work/proj")).unwrap(),
+        ":memory:"
+    );
+
+    let defaults = RpcServerCliArgs {
+        default_model: "2b-base".to_string(),
+        default_cartridge: None,
+        worker_cmd: None,
+        model_family: None,
+        allow_cartridge_model_mismatch: false,
+    };
+    let rev_a_str = rev_a.display().to_string();
+    let rev_b_str = rev_b.display().to_string();
+    let key_a = WorkerPoolKey::resolve_from_spec(
+        &rev_a_str,
+        &CartridgeRequestSpec::AutoDefaultForModel,
+        &defaults,
+    );
+    let key_b = WorkerPoolKey::resolve_from_spec(
+        &rev_b_str,
+        &CartridgeRequestSpec::AutoDefaultForModel,
+        &defaults,
+    );
+    assert_ne!(
+        key_a, key_b,
+        "distinct local checkpoint snapshot directories must never collide in WorkerPoolKey"
+    );
+    assert_eq!(key_a.normalized_model, rev_a_str);
+    assert_eq!(key_b.normalized_model, rev_b_str);
+
+    let scale_a = ModelScaleSpec::from_model_name(&rev_a_str);
+    assert_eq!(scale_a.canonical_family, "Qwen/Qwen3.5-2B-Base");
+    assert_eq!(scale_a.scale_badge, "2B-Base");
+
+    let open_a = server.dispatch_rpc_request(
+        json!(10),
+        "session.open",
+        Some(json!({ "db": ":memory:", "cartridge": "none", "model": rev_a_str })),
+    );
+    let JsonRpcOutcome::Result(val_a) = open_a.outcome else {
+        panic!("open revA failed: {open_a:?}");
+    };
+    assert_eq!(val_a["model"], json!(rev_a_str));
+
+    let open_b = server.dispatch_rpc_request(
+        json!(11),
+        "session.open",
+        Some(json!({ "db": ":memory:", "cartridge": "none", "model": rev_b_str })),
+    );
+    let JsonRpcOutcome::Result(val_b) = open_b.outcome else {
+        panic!("open revB failed: {open_b:?}");
+    };
+    assert_eq!(val_b["model"], json!(rev_b_str));
+
+    let spawned_pids: Vec<String> = std::fs::read_to_string(&model_log)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        spawned_pids.len(),
+        2,
+        "revA and revB must spawn distinct worker processes rather than collapsing to one pool slot"
+    );
+}
+
+#[test]
+fn post_approve_failure_and_cancel_preserve_committed_write_receipt_and_unverified_tables() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("durable.sqlite");
+    SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(db_path.clone()), false)
+        .unwrap()
+        .execute_raw_setup(
+            "CREATE TABLE ledger (id INTEGER PRIMARY KEY, balance INTEGER NOT NULL);
+             INSERT INTO ledger VALUES (1, 100);",
+        )
+        .unwrap();
+
+    let resets_log = dir.path().join("resets.log");
+    let worker_py = dir.path().join("fail_after_approve_worker.py");
+    std::fs::write(
+        &worker_py,
+        format!(
+            r#"import json, pathlib, sys
+def turn(m_tid, m_str, p_tid, plan, y_tid, pay, tag):
+    return [(m_tid, f" {{m_str}}", [m_tid]), (60, "]", [60]), (p_tid, f"{{plan}}\n", [p_tid, 198]), (y_tid, pay, [y_tid]), (198, f"\n{{tag}}", [198, 523])]
+
+SCRIPT = [
+    turn(5140, "PROBE", 100, "Probe ledger.", 200, "DESCRIBE ledger;", "</sql>"),
+    turn(18104, "READ", 101, "Read ledger.", 201, "SELECT id, balance FROM ledger WHERE id = 1", "</sql>"),
+    turn(37272, "WRITE", 102, "Credit +50.", 202, "UPDATE ledger SET balance = 150 WHERE id = 1", "</sql>"),
+]
+t_idx = k_idx = 0
+fail_next_sample = False
+
+for line in sys.stdin:
+    if not line.strip(): continue
+    req = json.loads(line)
+    op = req.get("op")
+    text = req.get("text", "")
+    if op == "runtime_metadata":
+        resp = {{"status": "runtime_metadata", "provenance": {{"cartridge_mounted": False, "cartridge_sha256": None}}}}
+    elif op == "reset_session":
+        pathlib.Path({:?}).open("a").write("reset_session\n")
+        t_idx = k_idx = 0
+        fail_next_sample = False
+        resp = {{"status": "prefilled", "token_ids": []}}
+    elif op == "begin_task":
+        t_idx = k_idx = 0
+        fail_next_sample = False
+        resp = {{"status": "prefilled", "token_ids": []}}
+    elif op == "prefill":
+        if '"rows_affected":1' in text or '"rows_affected": 1' in text:
+            fail_next_sample = True
+        resp = {{"status": "prefilled", "token_ids": [1, 2]}}
+    elif op == "sample_token":
+        if fail_next_sample:
+            resp = {{"status": "error", "message": "synthetic post-approve generation crash"}}
+        else:
+            tid, piece, tids = SCRIPT[t_idx][k_idx]
+            k_idx += 1
+            if k_idx >= len(SCRIPT[t_idx]):
+                t_idx += 1; k_idx = 0
+            resp = {{"status": "sampled_token", "token_id": tid, "token_piece": piece, "token_ids": tids}}
+    elif op == "consume_token":
+        resp = {{"status": "consumed_token", "token_ids": [int(req["token_id"])]}}
+    elif op == "drop_kv_slot":
+        resp = {{"status": "kv_slot_dropped", "kv_slot": req.get("kv_slot", "default"), "existed": True}}
+    else:
+        resp = {{"status": "prefilled", "token_ids": []}}
+    print(json.dumps(resp), flush=True)
+"#,
+            resets_log.display().to_string()
+        ),
+    )
+    .unwrap();
+
+    let server = SessionFleetServer::new(RpcServerCliArgs {
+        default_model: "0.8b-base".to_string(),
+        default_cartridge: None,
+        worker_cmd: Some(format!("python3 -u {}", worker_py.display())),
+        model_family: None,
+        allow_cartridge_model_mismatch: false,
+    });
+
+    let open = server.dispatch_rpc_request(
+        json!(1),
+        "session.open",
+        Some(json!({ "db": db_path.display().to_string(), "cartridge": "none" })),
+    );
+    assert!(matches!(open.outcome, JsonRpcOutcome::Result(_)));
+
+    let paused = server.dispatch_rpc_request(
+        json!(2),
+        "session.prompt",
+        Some(json!({ "session_id": "s-1", "prompt": "Credit +50 to id 1." })),
+    );
+    let JsonRpcOutcome::Result(p_val) = paused.outcome else {
+        panic!("expected write breakpoint: {paused:?}");
+    };
+    assert_eq!(p_val["status"], json!("awaiting_ask_reply"));
+
+    let resets_before = std::fs::read_to_string(&resets_log)
+        .unwrap_or_default()
+        .lines()
+        .count();
+
+    let failed_resume = server.dispatch_rpc_request(
+        json!(3),
+        "session.resume",
+        Some(json!({ "session_id": "s-1", "decision": "ALLOW" })),
+    );
+    let JsonRpcOutcome::Error(err) = failed_resume.outcome else {
+        panic!("expected post-approve error, got: {failed_resume:?}");
+    };
+    assert_eq!(err.code, JSONRPC_DOMAIN_ERROR);
+    assert!(
+        err.message.contains("committed write(s)"),
+        "error message must highlight committed write: {}",
+        err.message
+    );
+    let data = err.data.expect("error.data must preserve committed write receipt");
+    assert_eq!(data["writes_committed"], json!(1));
+    assert_eq!(data["db_version_before"], json!(0));
+    assert_eq!(data["db_version"], json!(1));
+    assert_eq!(data["turns"].as_array().unwrap().len(), 3);
+
+    let resets_after = std::fs::read_to_string(&resets_log)
+        .unwrap_or_default()
+        .lines()
+        .count();
+    assert!(
+        resets_after > resets_before,
+        "post-approve step failure must call worker.reset_session()"
+    );
+
+    let entry = server.lookup_entry(&SessionId::new("s-1")).unwrap();
+    {
+        let guard = entry.session.lock().unwrap();
+        assert!(
+            !guard.driver.task().unverified_mutated_tables.is_empty(),
+            "unverified_mutated_tables must remain populated when post-approve turn fails before verification Read"
+        );
+    }
 }

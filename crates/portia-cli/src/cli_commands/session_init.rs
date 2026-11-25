@@ -2,12 +2,13 @@
 
 use super::WorkerRuntimeArgs;
 use crate::driver::LiveSqlSessionDriver;
-use crate::model_identity::{normalize_model_identifier, WorkerLaunchOptions};
+use crate::model_identity::WorkerLaunchOptions;
 use crate::worker::{resolve_default_cartridge_label_for_model, StdioQwenWorkerClient};
-use anyhow::Result;
-use portia_core::{CartridgeRequestSpec, SessionWritePolicy, WorkerEndpointSpec};
-use portia_rpc::open_rpc_session_driver_with_policy;
+use anyhow::{Context, Result};
+use portia_core::{CartridgeRequestSpec, ModelSourceSpec, SessionWritePolicy, WorkerEndpointSpec};
+use portia_rpc::open_local_session_driver_with_policy;
 use portia_sql::RedactedDbDisplay;
+use std::path::Path;
 
 pub use portia_runtime::spawn_configured_worker;
 
@@ -41,6 +42,7 @@ pub(in crate::cli_commands) fn init_headless_sql_worker_session(
         ask_reply,
         trace_jsonl,
     } = runtime;
+    let cwd = std::env::current_dir().context("failed resolving current working directory")?;
     let cartridge_spec = CartridgeRequestSpec::from_optional_cli_path(cartridge.as_deref());
     let endpoint_spec = WorkerEndpointSpec::try_from_cli(None, worker_cmd.as_deref())?;
     let worker_cmd_arg = match &endpoint_spec {
@@ -49,13 +51,15 @@ pub(in crate::cli_commands) fn init_headless_sql_worker_session(
             Some(cmd.as_str())
         }
     };
-    let normalized_model = normalize_model_identifier(&model);
+    let normalized_model =
+        ModelSourceSpec::parse_with_base_dir(&model, &cwd, Path::new(model.trim()).exists())?
+            .worker_model_id();
     let launch_options = WorkerLaunchOptions {
         model_family,
         allow_cartridge_model_mismatch,
         trace_jsonl,
     };
-    let driver = open_rpc_session_driver_with_policy(db, isolate_copy, write_policy)?;
+    let driver = open_local_session_driver_with_policy(db, &cwd, isolate_copy, write_policy)?;
     let redacted_db = driver.backend().working_db_display().clone();
     let cartridge_label = resolve_default_cartridge_label_for_model(
         &normalized_model,

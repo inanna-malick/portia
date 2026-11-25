@@ -22,4 +22,7 @@ pub use cst_extract::{
 pub use grammar::RustAstHoleGrammarCartridge;
 pub use scenario::{RustAstTurnOutcome, RustAstTurnStatus, UnifiedRustAstScenarioSession};
 pub use span::{ByteSpan, ExtractedRustTodoHole};
-pub use splice_merge::{hylo_octo_merge_rust_holes, splice_rust_todo_hole_body};
+pub use splice_merge::{
+    hylo_octo_merge_rust_holes, splice_rust_todo_hole_body, validate_hole_replacement_block_ast,
+    validate_rust_module_sandbox_ast,
+};

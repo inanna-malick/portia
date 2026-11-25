@@ -7,8 +7,8 @@
 
 use crate::types::{CartridgeRequestSpec, RpcServerCliArgs, SessionId};
 use anyhow::Result;
-use portia_compiler::model_identity::{normalize_model_identifier, WorkerLaunchOptions};
-use portia_core::ModelFamily;
+use portia_compiler::model_identity::{resolve_model_family, WorkerLaunchOptions};
+use portia_core::{ModelFamily, ModelSourceSpec};
 use portia_runtime::stdio_client::SharedStdioWorkerHandle;
 use portia_runtime::{
     resolve_explicit_cartridge_against_roots, spawn_configured_worker, StdioQwenWorkerClient,
@@ -23,16 +23,18 @@ fn canonicalize_cartridge_key_path(raw: &Path) -> String {
     format!("manifest:{}", canon.display())
 }
 
-/// Canonicalize a model alias or HuggingFace identifier via [`ModelFamily::parse_flexible`] when
-/// recognized (so `"2b-base"`, `"08b-base"`, and `"Qwen/Qwen3.5-2B-Base"` map to the identical key),
-/// falling back to `normalize_model_identifier` on local directory paths.
-#[must_use]
-pub fn canonicalize_pool_model_id(raw_model: &str) -> String {
-    ModelFamily::parse_flexible(raw_model)
-        .map_or_else(|_| normalize_model_identifier(raw_model), |fam| fam.canonical_id())
+fn canonicalize_optional_family(raw_family: &str) -> String {
+    ModelFamily::parse_flexible(raw_family).map_or_else(
+        |_| portia_compiler::model_identity::normalize_model_identifier(raw_family),
+        |fam| fam.canonical_id(),
+    )
 }
 
-fn resolve_cartridge_key(normalized_model: &str, spec: &CartridgeRequestSpec) -> String {
+fn resolve_cartridge_key(
+    model_source: &ModelSourceSpec,
+    explicit_family: Option<&str>,
+    spec: &CartridgeRequestSpec,
+) -> String {
     match spec {
         CartridgeRequestSpec::UnpatchedBase => "none".to_string(),
         CartridgeRequestSpec::ExplicitFile(path) => canonicalize_cartridge_key_path(path),
@@ -50,7 +52,14 @@ fn resolve_cartridge_key(normalized_model: &str, spec: &CartridgeRequestSpec) ->
                     CartridgeRequestSpec::AutoDefaultForModel => "default".to_string(),
                 };
             }
-            if let Ok(fam) = ModelFamily::parse_flexible(normalized_model) {
+            let worker_model_id = model_source.worker_model_id();
+            let resolved_fam = model_source.family().cloned().or_else(|| {
+                resolve_model_family(&worker_model_id, explicit_family)
+                    .ok()
+                    .flatten()
+                    .and_then(|f| ModelFamily::parse_flexible(&f).ok())
+            });
+            if let Some(fam) = resolved_fam {
                 if let Some(default_fname) = fam.default_sql_cartridge_filename() {
                     let rel = Path::new("artifacts").join(default_fname);
                     let resolved = resolve_explicit_cartridge_against_roots(&rel);
@@ -65,7 +74,8 @@ fn resolve_cartridge_key(normalized_model: &str, spec: &CartridgeRequestSpec) ->
     }
 }
 
-/// Canonical identity of a warm trunk + cartridge worker process.
+/// Canonical identity of a warm trunk + cartridge worker process, preserving local checkpoint
+/// snapshot directories (`ModelSourceSpec::LocalCheckpointDir`) as distinct pool entries.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct WorkerPoolKey {
     pub normalized_model: String,
@@ -77,22 +87,69 @@ pub struct WorkerPoolKey {
 
 impl WorkerPoolKey {
     #[must_use]
+    pub fn resolve_from_model_source(
+        model_source: &ModelSourceSpec,
+        request_spec: &CartridgeRequestSpec,
+        effective_defaults: &RpcServerCliArgs,
+    ) -> Self {
+        let normalized_model = model_source.worker_model_id();
+        let model_family = effective_defaults
+            .model_family
+            .as_deref()
+            .map(canonicalize_optional_family);
+        let cartridge_key =
+            resolve_cartridge_key(model_source, model_family.as_deref(), request_spec);
+        Self {
+            normalized_model,
+            cartridge_key,
+            worker_cmd: effective_defaults.worker_cmd.clone(),
+            model_family,
+            allow_cartridge_model_mismatch: effective_defaults.allow_cartridge_model_mismatch,
+        }
+    }
+
+    pub fn try_resolve_from_spec(
+        raw_model: &str,
+        request_spec: &CartridgeRequestSpec,
+        effective_defaults: &RpcServerCliArgs,
+    ) -> std::result::Result<Self, portia_core::ProvenanceError> {
+        let model_source = ModelSourceSpec::parse_wire_strict(raw_model)?;
+        Ok(Self::resolve_from_model_source(
+            &model_source,
+            request_spec,
+            effective_defaults,
+        ))
+    }
+
+    #[must_use]
     pub fn resolve_from_spec(
         raw_model: &str,
         request_spec: &CartridgeRequestSpec,
         effective_defaults: &RpcServerCliArgs,
     ) -> Self {
-        let normalized_model = canonicalize_pool_model_id(raw_model);
-        let cartridge_key = resolve_cartridge_key(&normalized_model, request_spec);
-        Self {
-            normalized_model,
-            cartridge_key,
-            worker_cmd: effective_defaults.worker_cmd.clone(),
-            model_family: effective_defaults
-                .model_family
-                .as_deref()
-                .map(canonicalize_pool_model_id),
-            allow_cartridge_model_mismatch: effective_defaults.allow_cartridge_model_mismatch,
+        match ModelSourceSpec::parse_wire_strict(raw_model) {
+            Ok(ms) => Self::resolve_from_model_source(&ms, request_spec, effective_defaults),
+            Err(_) => {
+                let normalized_model =
+                    portia_compiler::model_identity::normalize_model_identifier(raw_model);
+                let model_family = effective_defaults
+                    .model_family
+                    .as_deref()
+                    .map(canonicalize_optional_family);
+                let cartridge_key = match request_spec {
+                    CartridgeRequestSpec::UnpatchedBase => "none".to_string(),
+                    CartridgeRequestSpec::ExplicitFile(p) => canonicalize_cartridge_key_path(p),
+                    CartridgeRequestSpec::AutoDefaultForModel => "default".to_string(),
+                };
+                Self {
+                    normalized_model,
+                    cartridge_key,
+                    worker_cmd: effective_defaults.worker_cmd.clone(),
+                    model_family,
+                    allow_cartridge_model_mismatch: effective_defaults
+                        .allow_cartridge_model_mismatch,
+                }
+            }
         }
     }
 
@@ -124,13 +181,17 @@ impl SharedWorkerPool {
     pub fn acquire_session_worker(
         &self,
         session_id: &SessionId,
-        normalized_model: &str,
+        model_source: &ModelSourceSpec,
         cartridge_spec: &CartridgeRequestSpec,
         cartridge_label: &str,
         read_only: bool,
         effective_defaults: &RpcServerCliArgs,
     ) -> Result<SharedStdioWorkerHandle> {
-        let key = WorkerPoolKey::resolve_from_spec(normalized_model, cartridge_spec, effective_defaults);
+        let key = WorkerPoolKey::resolve_from_model_source(
+            model_source,
+            cartridge_spec,
+            effective_defaults,
+        );
         let key_slot = {
             let mut map = self
                 .slots
@@ -142,7 +203,7 @@ impl SharedWorkerPool {
                     .unwrap_or(true)
             });
             Arc::clone(
-                map.entry(key)
+                map.entry(key.clone())
                     .or_insert_with(|| Arc::new(Mutex::new(None))),
             )
         };
@@ -171,25 +232,14 @@ impl SharedWorkerPool {
             allow_cartridge_model_mismatch: effective_defaults.allow_cartridge_model_mismatch,
             trace_jsonl: None,
         };
-        let mut worker = spawn_configured_worker(
-            normalized_model,
+        let worker = spawn_configured_worker(
+            &key.normalized_model,
             cartridge_spec.as_sentinel_or_path(),
             effective_defaults.worker_cmd.as_deref(),
             cartridge_label,
             read_only,
             &launch_opts,
         )?;
-        if effective_defaults.worker_cmd.is_some() {
-            match cartridge_spec {
-                CartridgeRequestSpec::UnpatchedBase => {
-                    worker.load_manifest_from_cartridge_path(Path::new("none"))?;
-                }
-                CartridgeRequestSpec::ExplicitFile(cart_path) => {
-                    worker.load_manifest_from_cartridge_path(cart_path)?;
-                }
-                CartridgeRequestSpec::AutoDefaultForModel => {}
-            }
-        }
 
         let worker_arc = Arc::new(Mutex::new(worker));
         *slot_guard = Some(Arc::downgrade(&worker_arc));

@@ -16,6 +16,10 @@ use crate::backend::{LiveSqlxPool, SqlDialectKind};
 use crate::TableName;
 
 #[cfg(test)]
+pub(crate) use postgres_mysql::{
+    classify_mysql_column_generation, classify_postgres_column_generation,
+};
+#[cfg(test)]
 pub(crate) use type_norm::append_view_schemas;
 pub use type_norm::{
     normalize_sea_mysql_type, normalize_sea_postgres_type, normalize_sea_sqlite_type,

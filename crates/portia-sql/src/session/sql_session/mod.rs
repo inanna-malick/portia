@@ -24,13 +24,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 pub use types::{
     DatabaseSnapshot, DriverInterruptHandle, ReadPreviewSnapshot, SqlExecutionBudget,
     SqlExecutionLimitHit, TaskEpistemicState,  DEFAULT_MAX_MATERIALIZED_BYTES,
     DEFAULT_MAX_MATERIALIZED_ROWS, DEFAULT_MAX_QUERY_ELAPSED,
 };
+use epoch_state::CachedCatalogMetadata;
 use types::MAX_PREVIEW_READ_ROWS;
 
 /// Schema-agnostic multi-database session driver (`SQLite` + `PostgreSQL` + `MySQL`).
@@ -39,12 +40,14 @@ pub struct LiveSqlSessionDriver {
     pub(super) oneshot_interrupt: Arc<AtomicBool>,
     pub(super) db_version: u64,
     pub(super) last_sqlite_data_version: i64,
+    pub(super) last_sqlite_file_change_counter: Option<u32>,
     pub(super) event_counter: u64,
     pub(super) table_versions: BTreeMap<TableName, u64>,
     pub(super) task: TaskEpistemicState,
     pub(super) catalog_discovered: bool,
     pub(super) probed_table_names: BTreeSet<TableName>,
     pub(super) session_last_read: Option<ReadPreviewSnapshot>,
+    catalog_metadata_cache: Mutex<Option<CachedCatalogMetadata>>,
     pub(super) write_policy: SessionWritePolicy,
     pub(super) configured_writable_policy: Option<SessionWritePolicy>,
     pub(super) execution_budget: SqlExecutionBudget,
@@ -218,23 +221,31 @@ impl LiveSqlSessionDriver {
             }
         };
         let dialect = backend.dialect();
-        let table_versions = backend
-            .discover_schemas_metadata()?
-            .into_iter()
-            .map(|sc| (TableName::for_dialect(sc.table_name, dialect), 0))
+        let initial_schemas = backend.discover_schemas_metadata()?;
+        let table_versions = initial_schemas
+            .iter()
+            .map(|sc| (TableName::for_dialect(sc.table_name.clone(), dialect), 0))
             .collect();
         let last_sqlite_data_version = backend.sqlite_data_version().unwrap_or(0);
+        let last_sqlite_file_change_counter = backend.sqlite_file_change_counter();
+        let initial_cache = CachedCatalogMetadata {
+            db_version: 0,
+            schema_version: backend.sqlite_schema_version(),
+            schemas: initial_schemas,
+        };
         Ok(Self {
             backend,
             oneshot_interrupt: Arc::new(AtomicBool::new(false)),
             db_version: 0,
             last_sqlite_data_version,
+            last_sqlite_file_change_counter,
             event_counter: 0,
             table_versions,
             task: TaskEpistemicState::default(),
             catalog_discovered: false,
             probed_table_names: BTreeSet::new(),
             session_last_read: None,
+            catalog_metadata_cache: Mutex::new(Some(initial_cache)),
             write_policy: policy,
             configured_writable_policy,
             execution_budget: SqlExecutionBudget::default(),

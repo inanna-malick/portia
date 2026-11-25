@@ -41,7 +41,7 @@ fn wire_fixture() -> &'static SharedWireFixture {
         let worker_py = dir.path().join("noop_worker.py");
         std::fs::write(
             &worker_py,
-            "import json, sys\nfor l in sys.stdin:\n  if l.strip(): print(json.dumps({'status':'prefilled','token_ids':[]}), flush=True)\n",
+            "import json, sys\nfor l in sys.stdin:\n  if not l.strip(): continue\n  req = json.loads(l)\n  if req.get('op') == 'runtime_metadata': print(json.dumps({'status':'runtime_metadata','provenance':{'cartridge_mounted':False,'cartridge_sha256':None}}), flush=True)\n  else: print(json.dumps({'status':'prefilled','token_ids':[]}), flush=True)\n",
         )
         .unwrap();
         SharedWireFixture {

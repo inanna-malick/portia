@@ -443,8 +443,8 @@ class InklingDeflationAndRadixSiblingsTests(unittest.TestCase):
                             "w_gate": [[0.05] * 64],
                             "w_up": [[0.05] * 64],
                             "w_down": [[0.05] for _ in range(64)],
-                            "router_weight": [0.2] * 64,
-                            "router_bias": 1.5,
+                            "router_weights": [[0.2] * 64],
+                            "router_biases": [1.5],
                             "post_conv_calibrated": True,
                         }
                     ]

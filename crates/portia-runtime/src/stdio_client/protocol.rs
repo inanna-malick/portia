@@ -157,6 +157,8 @@ pub enum WorkerRequest {
     ReplayFromSnapshot {
         snapshot_id: SnapshotId,
         prefix_unchanged_tokens: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_prefix_sha256: Option<String>,
         suffix_spans: Vec<ReplaySuffixSpan>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         save_post_replay_snapshot: Option<SnapshotId>,
@@ -656,6 +658,22 @@ pub trait WorkerTransport {
             op: "replay_from_snapshot",
         }
         .into())
+    }
+    /// Roll back to `snapshot_id`, optionally verifying `expected_prefix_sha256`, and chunk-prefill `suffix_spans` (`ADR-08`).
+    fn replay_from_snapshot_with_sha(
+        &mut self,
+        snapshot_id: SnapshotId,
+        prefix_unchanged_tokens: usize,
+        _expected_prefix_sha256: Option<String>,
+        suffix_spans: Vec<ReplaySuffixSpan>,
+        save_post_replay_snapshot: Option<SnapshotId>,
+    ) -> Result<ReplayedSnapshotOutcome> {
+        self.replay_from_snapshot(
+            snapshot_id,
+            prefix_unchanged_tokens,
+            suffix_spans,
+            save_post_replay_snapshot,
+        )
     }
     /// Execute a `4`-token `ShortConv`-collared KV splice + suffix recomputation (`ADR-08`).
     fn splice_kv_slot(

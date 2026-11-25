@@ -43,8 +43,9 @@ fn cli_batch_subcommand_reuses_single_warm_worker_across_read_confirm_and_yolo_s
     let pid_log = dir.path().join("worker_pids.log");
     let rpc_log = dir.path().join("worker_rpcs.jsonl");
     let mock_py = dir.path().join("warm_batch_worker.py");
-    let mock_code = r#"import json, os, sys
-pid_path, rpc_path = sys.argv[1], sys.argv[2]
+    let mock_code = r#"import hashlib, json, os, pathlib, sys
+pid_path, rpc_path, cart_path = sys.argv[1], sys.argv[2], sys.argv[3]
+cart_sha = hashlib.sha256(pathlib.Path(cart_path).read_bytes()).hexdigest()
 with open(pid_path, "a") as pf:
     pf.write(f"{os.getpid()}\n")
 
@@ -71,7 +72,9 @@ with open(rpc_path, "a") as rf:
         rf.write(json.dumps(req) + "\n")
         rf.flush()
         op = req.get("op")
-        if op in ("reset_session", "begin_task", "prefill"):
+        if op == "runtime_metadata":
+            resp = {"status": "runtime_metadata", "provenance": {"cartridge_mounted": True, "cartridge_sha256": cart_sha}}
+        elif op in ("reset_session", "begin_task", "prefill"):
             resp = {"status": "prefilled", "token_ids": [1, 2, 3]}
         elif op == "sample_token":
             tid, piece = next(flat_tokens)
@@ -111,7 +114,16 @@ with open(rpc_path, "a") as rf:
     });
     std::fs::write(&tasks_jsonl, format!("{task1}\n{task2}\n{task3}\n")).unwrap();
 
-    let worker_cmd_str = format!("python3 -u {:?} {:?} {:?}", mock_py, pid_log, rpc_log);
+    let cart_2b = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("artifacts/portia_v3_unified_cartridge_2b_base.json");
+    let worker_cmd_str = format!(
+        "python3 -u {:?} {:?} {:?} {:?}",
+        mock_py, pid_log, rpc_log, cart_2b
+    );
     let cli = Cli::try_parse_from([
         "portia-cli",
         "batch",

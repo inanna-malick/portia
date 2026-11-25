@@ -13,8 +13,7 @@ pub use cas_blobs::{
 pub use configured::ConfiguredWorkerClient;
 
 use super::mount_state::{
-    is_unpatched_base_or_stock_sentinel, parse_cli_cartridge_request_spec, MountedCartridgeState,
-    RuntimeProvenance,
+    is_unpatched_base_or_stock_sentinel, MountedCartridgeState, RuntimeProvenance,
 };
 use super::pipes::{
     default_worker_rpc_timeout_with_flag, effective_timeout_for_request, merge_legacy_capture,
@@ -1175,7 +1174,7 @@ impl HttpInklingWorkerClient {
         requested_model: &str,
         cartridge_path: &Path,
     ) -> Result<()> {
-        let spec = parse_cli_cartridge_request_spec(Some(cartridge_path));
+        let spec = CartridgeRequestSpec::from_optional_cli_path(Some(cartridge_path));
         self.sync_cartridge_spec_over_http(requested_model, &spec)
     }
 
@@ -2009,9 +2008,27 @@ impl WorkerTransport for HttpInklingWorkerClient {
         suffix_spans: Vec<ReplaySuffixSpan>,
         save_post_replay_snapshot: Option<SnapshotId>,
     ) -> Result<ReplayedSnapshotOutcome> {
+        self.replay_from_snapshot_with_sha(
+            snapshot_id,
+            prefix_unchanged_tokens,
+            None,
+            suffix_spans,
+            save_post_replay_snapshot,
+        )
+    }
+
+    fn replay_from_snapshot_with_sha(
+        &mut self,
+        snapshot_id: SnapshotId,
+        prefix_unchanged_tokens: usize,
+        expected_prefix_sha256: Option<String>,
+        suffix_spans: Vec<ReplaySuffixSpan>,
+        save_post_replay_snapshot: Option<SnapshotId>,
+    ) -> Result<ReplayedSnapshotOutcome> {
         let req = WorkerRequest::ReplayFromSnapshot {
             snapshot_id,
             prefix_unchanged_tokens,
+            expected_prefix_sha256,
             suffix_spans,
             save_post_replay_snapshot,
         };

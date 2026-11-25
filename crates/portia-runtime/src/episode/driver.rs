@@ -451,9 +451,10 @@ where
                 cur = cont.resume(reply)?;
             }
             EpisodeStep::ReplayFromSnapshot { req, cont } => {
-                let out = worker.replay_from_snapshot(
+                let out = worker.replay_from_snapshot_with_sha(
                     req.snapshot_id,
                     req.prefix_unchanged_tokens,
+                    req.expected_prefix_sha256,
                     req.suffix_spans,
                     req.save_post_replay_snapshot,
                 )?;
@@ -610,9 +611,10 @@ where
                 cur = cont.resume(reply)?;
             }
             EpisodeStep::ReplayFromSnapshot { req, cont } => {
-                let out = worker.replay_from_snapshot(
+                let out = worker.replay_from_snapshot_with_sha(
                     req.snapshot_id,
                     req.prefix_unchanged_tokens,
+                    req.expected_prefix_sha256,
                     req.suffix_spans,
                     req.save_post_replay_snapshot,
                 )?;

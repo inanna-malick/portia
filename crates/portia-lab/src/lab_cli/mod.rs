@@ -167,6 +167,9 @@ pub enum LabCommands {
         /// Build a Result from this room’s last visible read and the summary in --playtest-payload.
         #[arg(long, requires_all = ["playtest_dir", "playtest_mode", "playtest_payload"])]
         playtest_copy_last_read: bool,
+        /// Execute compiled `--app rust-ast` test binaries inside an isolated `--network none --read-only` Docker sandbox (default: `rustc --emit=metadata --test` only).
+        #[arg(long)]
+        rust_sandbox_docker: bool,
     },
     /// Run containerized `DeepSWE v1.1` (`Canary-5` / `Dev-30`) `Exo` coding episodes or import a task manifest (`ADR-04`).
     Gym {
@@ -407,6 +410,7 @@ pub enum NurseryCommandMode {
         failures_jsonl: Option<PathBuf>,
         out_json: Option<PathBuf>,
         out_md: Option<PathBuf>,
+        rust_isolation: portia_rust_ast::RustVerifyIsolation,
     },
 }
 
@@ -457,6 +461,7 @@ impl NurseryCommandMode {
             playtest_mode,
             playtest_payload,
             playtest_copy_last_read,
+            rust_sandbox_docker,
         } = command
         else {
             bail!("expected `portia-lab nursery` command");
@@ -675,6 +680,11 @@ impl NurseryCommandMode {
             failures_jsonl,
             out_json,
             out_md,
+            rust_isolation: if rust_sandbox_docker {
+                portia_rust_ast::RustVerifyIsolation::DockerSandboxedExec
+            } else {
+                portia_rust_ast::RustVerifyIsolation::CompileOnlyMetadata
+            },
         })
     }
 }
@@ -913,6 +923,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
                     .ok()
                     .flatten()
                     .unwrap_or_else(|| model.clone()),
+                cartridge: cartridge.clone(),
                 checkpoint_dir: std::path::Path::new(&model)
                     .is_dir()
                     .then(|| PathBuf::from(&model)),
@@ -930,7 +941,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
             };
             let receipt = run_oracle_capture_harvest_configured(
                 &model,
-                cartridge.as_sentinel_or_path(),
+                &cartridge,
                 worker_cmd.as_deref(),
                 &launch_options,
                 &harvest_cfg,
@@ -1037,6 +1048,7 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
             failures_jsonl,
             out_json,
             out_md,
+            rust_isolation,
         } => {
             let rewriter =
                 SharedRewriteTransport::from_synth_mode(synth_mode, openai_model.as_deref())?;
@@ -1093,10 +1105,9 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
                 );
             }
 
-            let cartridge_opt_buf = cartridge.as_sentinel_or_path().map(PathBuf::from);
             let build_sql_tree_cfg = || ProceduralTreeRunConfig {
                 model: model.clone(),
-                cartridge: cartridge_opt_buf.clone(),
+                cartridge: cartridge.clone(),
                 worker_cmd: worker_cmd.clone(),
                 launch_options: launch_options.clone(),
                 seed: eval_seed,
@@ -1133,7 +1144,6 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
                     Ok(())
                 };
 
-            let cart_ref = cartridge.as_sentinel_or_path();
             let json_txt = match app_filter {
                 NurseryAppFilter::Sql => {
                     let report = run_procedural_nursery_tree_sweep(&build_sql_tree_cfg())?;
@@ -1150,11 +1160,12 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
                         max_turns,
                         followup_waves,
                         run_coroner: coroner,
+                        isolation: rust_isolation,
                     };
                     let val = run_rust_ast_nursery_sweep_value(
                         &rust_cfg,
                         &model,
-                        cart_ref,
+                        &cartridge,
                         worker_cmd.as_deref(),
                         &launch_options,
                     )?;
@@ -1173,11 +1184,12 @@ pub fn execute_nursery_command_mode(mode: NurseryCommandMode) -> Result<()> {
                         max_turns,
                         followup_waves,
                         run_coroner: coroner,
+                        isolation: rust_isolation,
                     };
                     let rust_ast_hylo = run_rust_ast_nursery_sweep_value(
                         &rust_cfg,
                         &model,
-                        cart_ref,
+                        &cartridge,
                         worker_cmd.as_deref(),
                         &launch_options,
                     )?;

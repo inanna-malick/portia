@@ -65,6 +65,7 @@ from .kv_snapshots import (
     TurnBoundarySnapshot,
     TurnBoundarySnapshotStore,
     capture_tip_crop_checkpoint,
+    compute_token_pair_prefix_sha256,
     crop_tip_exact,
 )
 from .self_test import run_self_test
@@ -124,6 +125,7 @@ __all__ = [
     "combine_split_lse",
     "compute_router_scale_batch",
     "compute_shortconv_cursor_gain",
+    "compute_token_pair_prefix_sha256",
     "crop_tip_exact",
     "deflation_safetensors_cache_keys",
     "evaluate_multilag_whitened_rut",

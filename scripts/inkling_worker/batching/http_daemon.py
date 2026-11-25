@@ -888,19 +888,27 @@ class InklingHttpDaemon:
                 raise DaemonBusyError(
                     f"Cannot execute worker op {op!r} while an exclusive /lab/* GPU job is active"
                 )
-            if op == "reload_cartridge_bundle" and (
-                self._active_slot_ids
-                or self._pending_spans
-                or (self._has_non_empty_kv_slots() and not bool(req.get("force_clear_kv_slots", False)))
-            ):
-                raise DaemonBusyError(
-                    "Cannot reload_cartridge_bundle while active decode spans or non-empty episode KV slots exist; "
-                    "drop episode KV slots first or pass per-slot cartridge_blob_sha256 overlay"
-                )
+            if op == "reload_cartridge_bundle":
+                if self._active_slot_ids or self._pending_spans:
+                    raise DaemonBusyError(
+                        "Cannot reload_cartridge_bundle while active decode spans or non-empty episode KV slots exist; "
+                        "drop episode KV slots first or pass per-slot cartridge_blob_sha256 overlay"
+                    )
+                self._lab_active = True
 
         if op == "reload_cartridge_bundle":
-            with self.lock:
-                return self._handler_fn(self.engine, req)
+            try:
+                with self.lock:
+                    if self._has_non_empty_kv_slots():
+                        raise DaemonBusyError(
+                            "Cannot reload_cartridge_bundle while active decode spans or non-empty episode KV slots exist; "
+                            "drop episode KV slots first or pass per-slot cartridge_blob_sha256 overlay"
+                        )
+                    return self._handler_fn(self.engine, req)
+            finally:
+                with self._sched_cond:
+                    self._lab_active = False
+                    self._sched_cond.notify_all()
 
         if op == "generate_span" and self._can_schedule_continuously():
             return self._enqueue_span(req).result()

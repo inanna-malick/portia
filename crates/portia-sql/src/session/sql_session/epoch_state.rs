@@ -1,4 +1,5 @@
-//! Epoch tracking, schema discovery, and epistemic grammar cartridge wiring for [`LiveSqlSessionDriver`].
+//! Epoch tracking, `(epoch, PRAGMA schema_version)` catalog metadata caching, and epistemic
+//! grammar cartridge wiring for [`LiveSqlSessionDriver`].
 
 use super::{DatabaseSnapshot, LiveSqlSessionDriver, TaskEpistemicState};
 use crate::engine::{scalar_from_wire_json, SqlRow};
@@ -12,15 +13,34 @@ use portia_core::{LegalModeSet, Mode, TableSchema, WriteConfirmState};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-pub(super) struct SqliteEpochFingerprint {
-    pub(super) table_digests: BTreeMap<TableName, [u8; 32]>,
-    pub(super) sequences: BTreeMap<TableName, i64>,
+#[derive(Debug, Clone)]
+pub(super) struct CachedCatalogMetadata {
+    pub(super) db_version: u64,
+    pub(super) schema_version: Option<i64>,
+    pub(super) schemas: Vec<TableSchemaInfo>,
 }
 
 impl LiveSqlSessionDriver {
     #[inline]
     pub(super) fn dialect_table_name(&self, raw: impl Into<String>) -> TableName {
         TableName::for_dialect(raw, self.backend.dialect())
+    }
+
+    pub(super) fn store_catalog_metadata_cache(&self, db_version: u64, schemas: Vec<TableSchemaInfo>) {
+        let entry = CachedCatalogMetadata {
+            db_version,
+            schema_version: self.backend.sqlite_schema_version(),
+            schemas,
+        };
+        if let Ok(mut guard) = self.catalog_metadata_cache.lock() {
+            *guard = Some(entry);
+        }
+    }
+
+    pub(super) fn invalidate_catalog_metadata_cache(&self) {
+        if let Ok(mut guard) = self.catalog_metadata_cache.lock() {
+            *guard = None;
+        }
     }
 
     /// Seed initial fixture DDL/DML on the underlying backend and reset baseline table epochs to `0`.
@@ -35,6 +55,8 @@ impl LiveSqlSessionDriver {
             self.table_versions.insert(tbl, 0);
         }
         self.last_sqlite_data_version = self.backend.sqlite_data_version().unwrap_or(0);
+        self.last_sqlite_file_change_counter = self.backend.sqlite_file_change_counter();
+        self.store_catalog_metadata_cache(self.db_version, schemas);
         Ok(())
     }
 
@@ -42,21 +64,38 @@ impl LiveSqlSessionDriver {
         let Some(current_dv) = self.backend.sqlite_data_version() else {
             return false;
         };
-        if current_dv != self.last_sqlite_data_version {
-            let delta = if current_dv > self.last_sqlite_data_version {
+        let current_fc = self.backend.sqlite_file_change_counter();
+        let dv_changed = current_dv != self.last_sqlite_data_version;
+        let fc_changed = match (self.last_sqlite_file_change_counter, current_fc) {
+            (Some(prev_fc), Some(cur_fc)) => prev_fc != cur_fc,
+            _ => false,
+        };
+        if dv_changed || fc_changed {
+            let dv_delta = if current_dv > self.last_sqlite_data_version {
                 (current_dv - self.last_sqlite_data_version) as u64
-            } else {
+            } else if dv_changed {
                 1
+            } else {
+                0
             };
+            let fc_delta = match (self.last_sqlite_file_change_counter, current_fc) {
+                (Some(prev_fc), Some(cur_fc)) if cur_fc > prev_fc => u64::from(cur_fc - prev_fc),
+                _ if fc_changed => 1,
+                _ => 0,
+            };
+            let delta = dv_delta.max(fc_delta).max(1);
             self.last_sqlite_data_version = current_dv;
+            self.last_sqlite_file_change_counter = current_fc;
             self.db_version += delta;
             if let Ok(schemas) = self.backend.discover_schemas_metadata() {
-                for sc in schemas {
-                    let tbl = self.dialect_table_name(sc.table_name);
+                for sc in &schemas {
+                    let tbl = self.dialect_table_name(sc.table_name.clone());
                     let next_ver = self.table_versions.get(&tbl).copied().unwrap_or(0) + delta;
                     self.table_versions.insert(tbl, next_ver);
                 }
+                self.store_catalog_metadata_cache(self.db_version, schemas);
             } else {
+                self.invalidate_catalog_metadata_cache();
                 for ver in self.table_versions.values_mut() {
                     *ver += delta;
                 }
@@ -78,6 +117,7 @@ impl LiveSqlSessionDriver {
         self.session_last_read = None;
         self.catalog_discovered = false;
         self.probed_table_names.clear();
+        self.invalidate_catalog_metadata_cache();
     }
 
     #[must_use]
@@ -197,21 +237,47 @@ impl LiveSqlSessionDriver {
         self.with_epistemic_cartridge(|cart| compile_epistemic_span_grammar(cart, mode))?
     }
 
+    /// Construct [`EpistemicSqlGrammarCartridge`] once for the active turn and compile both
+    /// `legal_modes` and every legal mode's [`portia_core::GrammarCartridgeSpec`] in a single pass.
+    pub fn prepare_all_legal_mode_grammars(&self) -> Result<portia_runtime::CachedTurnGrammar> {
+        self.with_epistemic_cartridge(|cart| {
+            let legal_modes =
+                LegalModeSet::new(portia_core::PayloadGrammarAutomaton::legal_modes(cart));
+            let mut specs_by_mode = BTreeMap::new();
+            for &mode in legal_modes.as_slice() {
+                let spec = compile_epistemic_span_grammar(cart, mode)?;
+                specs_by_mode.insert(mode, spec);
+            }
+            Ok(portia_runtime::CachedTurnGrammar::from_parts(
+                legal_modes,
+                specs_by_mode,
+            ))
+        })?
+    }
+
     #[must_use]
     pub fn db_version(&self) -> u64 {
-        let pending_external = match self.backend.sqlite_data_version() {
+        let dv_pending = match self.backend.sqlite_data_version() {
             Some(current_dv) if current_dv > self.last_sqlite_data_version => {
                 (current_dv - self.last_sqlite_data_version) as u64
             }
             Some(current_dv) if current_dv != self.last_sqlite_data_version => 1,
             Some(_) | None => 0,
         };
-        self.db_version + pending_external
+        let fc_pending = match (
+            self.last_sqlite_file_change_counter,
+            self.backend.sqlite_file_change_counter(),
+        ) {
+            (Some(prev_fc), Some(cur_fc)) if cur_fc > prev_fc => u64::from(cur_fc - prev_fc),
+            (Some(prev_fc), Some(cur_fc)) if cur_fc != prev_fc => 1,
+            _ => 0,
+        };
+        self.db_version + dv_pending.max(fc_pending)
     }
 
     /// Inspect rows across all user tables without changing epistemic state.
     pub fn database_snapshot(&self) -> Result<DatabaseSnapshot> {
-        let schemas = self.backend.discover_schemas_metadata()?;
+        let schemas = self.inspect_schema_metadata()?;
         let dialect = self.backend.dialect();
         let budget = SqlQueryBudget {
             max_materialized_rows: 100_000,
@@ -250,9 +316,27 @@ impl LiveSqlSessionDriver {
         Ok(snapshot)
     }
 
-    /// Inspect table and column metadata with `row_count: 0` and **zero** row-count queries.
+    /// Inspect table and column metadata with `row_count: 0` and **zero** row-count queries,
+    /// served from the `(db_version, PRAGMA schema_version)` turn cache when unchanged.
     pub fn inspect_schema_metadata(&self) -> Result<Vec<TableSchemaInfo>> {
-        self.backend.discover_schemas_metadata()
+        let active_ver = self.db_version();
+        let schema_ver = self.backend.sqlite_schema_version();
+        if let Ok(guard) = self.catalog_metadata_cache.lock() {
+            if let Some(cached) = guard.as_ref() {
+                if cached.db_version == active_ver && cached.schema_version == schema_ver {
+                    return Ok(cached.schemas.clone());
+                }
+            }
+        }
+        let schemas = self.backend.discover_schemas_metadata()?;
+        if let Ok(mut guard) = self.catalog_metadata_cache.lock() {
+            *guard = Some(CachedCatalogMetadata {
+                db_version: active_ver,
+                schema_version: schema_ver,
+                schemas: schemas.clone(),
+            });
+        }
+        Ok(schemas)
     }
 
     /// Inspect table and column metadata along with bounded/catalog row counts.
@@ -263,21 +347,4 @@ impl LiveSqlSessionDriver {
     pub fn inspect_grammar_trie_schemas(&self) -> Result<Vec<TableSchema>> {
         self.inspect_schema_metadata()
     }
-
-    pub(super) fn sqlite_epoch_fingerprint(&self) -> Option<SqliteEpochFingerprint> {
-        let snap = self.backend.sqlite_epoch_digests_and_sequences()?;
-        Some(SqliteEpochFingerprint {
-            table_digests: snap
-                .table_digests
-                .into_iter()
-                .map(|(k, v)| (self.dialect_table_name(k), v))
-                .collect(),
-            sequences: snap
-                .sequences
-                .into_iter()
-                .map(|(k, v)| (self.dialect_table_name(k), v))
-                .collect(),
-        })
-    }
 }
-

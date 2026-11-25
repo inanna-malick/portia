@@ -2256,14 +2256,22 @@ fn arb_worker_request() -> BoxedStrategy<WorkerRequest> {
     let replay = (
         arb_trimmed_slot().prop_map(SnapshotId::new),
         0usize..=1_024,
+        prop::option::of(arb_sha256_hex()),
         proptest::collection::vec(arb_replay_suffix_span(), 0..=3),
         prop::option::of(arb_trimmed_slot().prop_map(SnapshotId::new)),
     )
         .prop_map(
-            |(snapshot_id, prefix_unchanged_tokens, suffix_spans, save_post_replay_snapshot)| {
+            |(
+                snapshot_id,
+                prefix_unchanged_tokens,
+                expected_prefix_sha256,
+                suffix_spans,
+                save_post_replay_snapshot,
+            )| {
                 WorkerRequest::ReplayFromSnapshot {
                     snapshot_id,
                     prefix_unchanged_tokens,
+                    expected_prefix_sha256,
                     suffix_spans,
                     save_post_replay_snapshot,
                 }

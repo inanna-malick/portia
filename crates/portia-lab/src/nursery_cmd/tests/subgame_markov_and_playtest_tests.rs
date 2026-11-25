@@ -680,7 +680,9 @@ for line in sys.stdin:
     if not line.strip(): continue
     req = json.loads(line)
     op = req.get("op")
-    if op == "reset_session":
+    if op == "runtime_metadata":
+        resp = {{"status": "runtime_metadata", "provenance": {{"requested_model": "Qwen/Qwen3.5-0.8B-Base", "cartridge_mounted": False}}, "available_banks": []}}
+    elif op == "reset_session":
         session_idx += 1; turn = 0; step = 0
         resp = {{"status": "prefilled", "token_ids": [1]}}
     elif op in ("prefill", "prefill_untraced", "begin_task"):
@@ -705,6 +707,7 @@ for line in sys.stdin:
     std::fs::write(&chitchat_worker, py_chitchat).unwrap();
 
     let chitchat_rep = run_procedural_nursery_tree_sweep(&ProceduralTreeRunConfig {
+        cartridge: portia_core::CartridgeRequestSpec::UnpatchedBase,
         self_check: false,
         worker_cmd: Some(format!("python3 -u {:?}", chitchat_worker)),
         loaded_bank: Some(chitchat_bank),
@@ -751,7 +754,9 @@ for line in sys.stdin:
     if not line.strip(): continue
     req = json.loads(line)
     op = req.get("op")
-    if op == "reset_session":
+    if op == "runtime_metadata":
+        resp = {{"status": "runtime_metadata", "provenance": {{"requested_model": "Qwen/Qwen3.5-0.8B-Base", "cartridge_mounted": False}}, "available_banks": []}}
+    elif op == "reset_session":
         session_idx += 1; turn = 0; step = 0
         resp = {{"status": "prefilled", "token_ids": [1]}}
     elif op in ("prefill", "prefill_untraced", "begin_task"):
@@ -776,6 +781,7 @@ for line in sys.stdin:
     std::fs::write(&rescue_worker, py_rescue).unwrap();
 
     let mut rescue_rep = run_procedural_nursery_tree_sweep(&ProceduralTreeRunConfig {
+        cartridge: portia_core::CartridgeRequestSpec::UnpatchedBase,
         self_check: false,
         worker_cmd: Some(format!("python3 -u {:?}", rescue_worker)),
         loaded_bank: Some(rescue_bank.clone()),

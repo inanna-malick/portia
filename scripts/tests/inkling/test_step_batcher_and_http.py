@@ -641,6 +641,135 @@ class InklingStepBatcherAndHttpDaemonTests(unittest.TestCase):
             finally:
                 wd_daemon.close()
 
+    def test_r4b_reload_cartridge_bundle_toctou_lock_gap_and_concurrent_rpc_rejection(self) -> None:
+        """[R-4b]: Verify `reload_cartridge_bundle` sets `_lab_active = True` under `_sched_cond` BEFORE
+        acquiring `self.lock`, re-checks `_has_non_empty_kv_slots()` INSIDE `self.lock` so an in-flight
+        slot mutation holding `self.lock` cannot be clobbered across the lock handoff, and always resets
+        `_lab_active = False` in `finally:`."""
+        from inkling_worker import DaemonBusyError
+        from tests.inkling.fixtures import put_blob_checked, sample_cartridge_manifest
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            blob_dir = tmp_path / "blobs_r4b"
+            _, _, engine = fresh_mini_engine(blob_dir=blob_dir)
+            daemon = InklingHttpDaemon(engine, host="127.0.0.1", port=0, blob_dir=blob_dir, coalesce_window_s=0.0)
+            daemon.start_background()
+            base_url = f"http://127.0.0.1:{daemon.port}"
+            try:
+                with httpx.Client(base_url=base_url, timeout=30.0) as client:
+                    cart_sha = put_blob_checked(client, json.dumps(sample_cartridge_manifest(64)).encode("utf-8"))
+                    mount_ok = client.post("/rpc", json={"op": "reload_cartridge_bundle", "cartridge_blob_sha256": cart_sha})
+                    self.assertEqual(mount_ok.status_code, 200)
+                    self.assertTrue(mount_ok.json()["provenance"]["cartridge_mounted"])
+
+                    # 1. Deterministic TOCTOU lock-handoff race:
+                    #    Hold `daemon.lock` on the main thread (simulating a worker op that already cleared
+                    #    `_sched_cond` when slots were empty and is about to populate `_kv_slots['race_ep']`).
+                    #    Launch `reload_cartridge_bundle` on a background thread: it MUST set `_lab_active = True`
+                    #    under `_sched_cond`, block on `daemon.lock`, reject concurrent RPCs with 409 while
+                    #    waiting, then fail closed with 409 once `daemon.lock` is released with a warm slot,
+                    #    leaving `cartridge_mounted == True` and `_lab_active == False`!
+                    reload_results: list[httpx.Response] = []
+                    reload_errors: list[BaseException] = []
+
+                    def _run_reload() -> None:
+                        try:
+                            with httpx.Client(base_url=base_url, timeout=30.0) as c2:
+                                reload_results.append(
+                                    c2.post("/rpc", json={"op": "reload_cartridge_bundle", "cartridge_blob_sha256": None})
+                                )
+                        except BaseException as exc:  # noqa: BLE001
+                            reload_errors.append(exc)
+
+                    with daemon.lock:
+                        t_reload = threading.Thread(target=_run_reload, daemon=True)
+                        t_reload.start()
+                        deadline = time.monotonic() + 5.0
+                        while time.monotonic() < deadline:
+                            with daemon._sched_cond:
+                                if daemon._lab_active:
+                                    break
+                            time.sleep(0.005)
+                        with daemon._sched_cond:
+                            self.assertTrue(
+                                daemon._lab_active,
+                                "reload_cartridge_bundle must set _lab_active=True before releasing _sched_cond",
+                            )
+
+                        # Any concurrent worker op arriving during the handoff window MUST be rejected with 409:
+                        r_concurrent = client.post("/rpc", json={"op": "runtime_metadata"})
+                        self.assertEqual(r_concurrent.status_code, 409)
+
+                        # Now populate `"race_ep"` while still holding `daemon.lock`, then release `daemon.lock`:
+                        race_slot = engine._new_slot_state()
+                        race_slot.session_token_ids = [TOK_MESSAGE_USER, TOK_CONTENT_TEXT, 42, TOK_END_MESSAGE]
+                        race_slot.session_token_banks = ["Base"] * 4
+                        engine._kv_slots["race_ep"] = race_slot
+
+                    t_reload.join(timeout=10.0)
+                    self.assertFalse(t_reload.is_alive())
+                    self.assertEqual(reload_errors, [])
+                    self.assertEqual(len(reload_results), 1)
+                    self.assertEqual(reload_results[0].status_code, 409)
+
+                    # Verify engine state was NOT mutated and `_lab_active` was cleanly reset in `finally:`:
+                    with daemon._sched_cond:
+                        self.assertFalse(daemon._lab_active)
+                    self.assertTrue(engine.runtime_provenance["cartridge_mounted"])
+                    self.assertIn("race_ep", engine._kv_slots)
+                    self.assertEqual(len(engine._kv_slots["race_ep"].session_token_ids), 4)
+
+                    # Subsequent RPCs succeed once `_lab_active` is released, and dropping `"race_ep"` re-enables reload:
+                    self.assertEqual(client.post("/rpc", json={"op": "runtime_metadata"}).status_code, 200)
+                    self.assertEqual(
+                        client.post("/rpc", json={"op": "drop_kv_slot", "kv_slot": "race_ep"}).status_code,
+                        200,
+                    )
+
+                    # 2. Multi-threaded concurrency barrage: `reload_cartridge_bundle` vs `prefill`/`drop_kv_slot`
+                    def _worker_task(i: int) -> int:
+                        with httpx.Client(base_url=base_url, timeout=30.0) as cw:
+                            if i % 2 == 0:
+                                r = cw.post(
+                                    "/rpc",
+                                    json={
+                                        "op": "reload_cartridge_bundle",
+                                        "cartridge_blob_sha256": cart_sha if (i % 4 == 0) else None,
+                                    },
+                                )
+                                return r.status_code
+                            sid = f"barrage_{i}"
+                            r1 = cw.post(
+                                "/rpc",
+                                json={
+                                    "op": "prefill",
+                                    "kv_slot": sid,
+                                    "bank": "Base",
+                                    "token_batches": [[TOK_MESSAGE_USER, TOK_CONTENT_TEXT, 50 + i, TOK_END_MESSAGE]],
+                                    "reset_kv": True,
+                                },
+                            )
+                            if r1.status_code == 200:
+                                cw.post("/rpc", json={"op": "drop_kv_slot", "kv_slot": sid})
+                            return r1.status_code
+
+                    with ThreadPoolExecutor(max_workers=6) as pool:
+                        codes = list(pool.map(_worker_task, range(12)))
+                    self.assertTrue(all(c in (200, 409) for c in codes), f"Unexpected HTTP status codes: {codes}")
+                    with daemon._sched_cond:
+                        self.assertFalse(daemon._lab_active)
+                    self.assertEqual(client.post("/rpc", json={"op": "runtime_metadata"}).status_code, 200)
+
+                    # Verify `_lab_active` also resets cleanly if `_handler_fn` raises an unexpected exception:
+                    with self.assertRaises((ValueError, Exception)):
+                        daemon.execute_worker_request({"op": "reload_cartridge_bundle", "cartridge_blob_sha256": "not_a_sha"})
+                    with daemon._sched_cond:
+                        self.assertFalse(daemon._lab_active)
+                    _ = DaemonBusyError
+            finally:
+                daemon.close()
+
 
 if __name__ == "__main__":
     unittest.main()

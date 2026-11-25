@@ -68,6 +68,7 @@ from .kv_snapshots import (
     TurnBoundarySnapshot,
     TurnBoundarySnapshotStore,
     coalesce_bank_token_pairs,
+    compute_token_pair_prefix_sha256,
     create_inkling_loop_cache,
     enforce_no_record_past,
     move_cache_to_device,
@@ -1960,24 +1961,28 @@ class LiveInkling2LoopEngine:
         """Execute two-stage `GenerateDeflatedSiblings` (`ADR-03`, `ADR-10`, `D1`, `D4`, `D5`)."""
         return self.step_batcher.generate_deflated_siblings(req, default_kv_slot=kv_slot)
 
-    def replay_from_snapshot(self, req: dict[str, Any], *, kv_slot: str = "default") -> dict[str, Any]:
+    def replay_from_snapshot(
+        self,
+        req: dict[str, Any],
+        *,
+        kv_slot: str = "default",
+        expected_prefix_sha256: str | None = None,
+    ) -> dict[str, Any]:
         """Restore `snapshot_id` (`O(1)` `.narrow(-2, 0, seq_len)` when `omit_kv=True` and Global KV is
-        intact, falling back to nearest prefix snapshot + `session_token_ids` recompute when evicted
-        or truncated) and chunk-prefill `suffix_spans` (`ADR-08`)."""
+        intact, or verified `expected_prefix_sha256` prefix recompute when evicted) and chunk-prefill
+        `suffix_spans` (`ADR-08`). Never falls back on token length alone when a snapshot is missing."""
         norm_slot_id, slot = self._resolve_slot_and_id(slot_id=kv_slot)
         eff_sb = self.resolve_slot_sidecar_bank(slot, req=req)
         snapshot_id = str(req["snapshot_id"])
         raw_expected = req.get("prefix_unchanged_tokens")
+        if raw_expected is not None and int(raw_expected) < 0:
+            raise ValueError("prefix_unchanged_tokens must be >= 0")
+
+        raw_sha = expected_prefix_sha256 if expected_prefix_sha256 is not None else req.get("expected_prefix_sha256")
+        expected_sha: str | None = validate_sha256_hex(str(raw_sha)) if raw_sha is not None else None
+
         stored_snap = slot.snapshots.get(snapshot_id)
-        if stored_snap is not None and slot.snapshots.can_restore_in_place(stored_snap, slot):
-            restored_len = slot.snapshots.restore_snapshot(snapshot_id, slot)
-            if raw_expected is not None:
-                expected_prefix = int(raw_expected)
-                if expected_prefix != restored_len:
-                    raise ValueError(
-                        f"ReplayFromSnapshot prefix_unchanged_tokens ({expected_prefix}) != snapshot {snapshot_id!r} seq_len ({restored_len})"
-                    )
-        elif stored_snap is not None:
+        if stored_snap is not None:
             expected_prefix = stored_snap.seq_len
             if raw_expected is not None and int(raw_expected) != expected_prefix:
                 raise ValueError(
@@ -1989,21 +1994,33 @@ class LiveInkling2LoopEngine:
                 else [BASE_BANK] * len(stored_snap.session_token_ids)
             )
             snap_pairs = list(zip(snap_banks, stored_snap.session_token_ids))
-            slot.cache = create_inkling_loop_cache(self.text_config, device=self.device)
-            slot.last_logits = None
-            slot.session_token_ids.clear()
-            slot.session_token_banks.clear()
-            slot.role_bank = str(stored_snap.role_bank)
-            slot.visit41_turn_history = [v.detach().clone() for v in stored_snap.visit41_turn_history]
-            slot.active_ll_matcher = None
-            slot.active_grammar_span_key = None
-            slot.utf8_decoder.reset()
-            for b_key, c_ids in coalesce_bank_token_pairs(snap_pairs[:expected_prefix]):
-                self._record_forwarded_tokens(slot, b_key, c_ids)
-                self._forward_tokens(b_key, c_ids, slot=slot, slot_id=norm_slot_id, sidecar_bank=eff_sb)
-            restored_len = expected_prefix
-        elif raw_expected is not None and 0 <= int(raw_expected) <= len(slot.session_token_ids):
-            expected_prefix = int(raw_expected)
+            if expected_sha is not None:
+                actual_sha = compute_token_pair_prefix_sha256(snap_pairs[:expected_prefix])
+                if actual_sha != expected_sha:
+                    raise ValueError(
+                        f"snapshot_prefix_sha256_mismatch: snapshot {snapshot_id!r} prefix[0:{expected_prefix}] "
+                        f"sha256={actual_sha} != expected {expected_sha}"
+                    )
+            if slot.snapshots.can_restore_in_place(stored_snap, slot):
+                restored_len = slot.snapshots.restore_snapshot(snapshot_id, slot)
+                slot.active_ll_matcher = None
+                slot.active_grammar_span_key = None
+                slot.utf8_decoder.reset()
+            else:
+                slot.cache = create_inkling_loop_cache(self.text_config, device=self.device)
+                slot.last_logits = None
+                slot.session_token_ids.clear()
+                slot.session_token_banks.clear()
+                slot.role_bank = str(stored_snap.role_bank)
+                slot.visit41_turn_history = [v.detach().clone() for v in stored_snap.visit41_turn_history]
+                slot.active_ll_matcher = None
+                slot.active_grammar_span_key = None
+                slot.utf8_decoder.reset()
+                for b_key, c_ids in coalesce_bank_token_pairs(snap_pairs[:expected_prefix]):
+                    self._record_forwarded_tokens(slot, b_key, c_ids)
+                    self._forward_tokens(b_key, c_ids, slot=slot, slot_id=norm_slot_id, sidecar_bank=eff_sb)
+                restored_len = expected_prefix
+        else:
             old_len = len(slot.session_token_ids)
             old_banks = (
                 list(slot.session_token_banks)
@@ -2011,6 +2028,19 @@ class LiveInkling2LoopEngine:
                 else [BASE_BANK] * old_len
             )
             old_pairs = list(zip(old_banks, slot.session_token_ids))
+            if expected_sha is None or raw_expected is None or not (0 <= int(raw_expected) <= len(old_pairs)):
+                raise ValueError(
+                    f"snapshot_evicted_or_prefix_diverged: snapshot_evicted_or_missing for {snapshot_id!r} "
+                    f"(prefix_unchanged_tokens={raw_expected!r}, live_tokens={old_len}, "
+                    f"expected_prefix_sha256={'present' if expected_sha is not None else 'missing'})"
+                )
+            expected_prefix = int(raw_expected)
+            actual_old_sha = compute_token_pair_prefix_sha256(old_pairs[:expected_prefix])
+            if actual_old_sha != expected_sha:
+                raise ValueError(
+                    f"snapshot_evicted_or_prefix_diverged: snapshot {snapshot_id!r} evicted/missing and live "
+                    f"prefix[0:{expected_prefix}] sha256={actual_old_sha} != expected {expected_sha}"
+                )
             if (
                 expected_prefix == old_len
                 and slot.cache is not None
@@ -2041,8 +2071,6 @@ class LiveInkling2LoopEngine:
                         self._record_forwarded_tokens(slot, b_key, c_ids)
                         self._forward_tokens(b_key, c_ids, slot=slot, slot_id=norm_slot_id, sidecar_bank=eff_sb)
                 restored_len = expected_prefix
-        else:
-            restored_len = slot.snapshots.restore_snapshot(snapshot_id, slot)
 
         raw_spans = req.get("suffix_spans") or []
         coalesced: list[tuple[str, list[int]]] = []
@@ -2527,7 +2555,11 @@ def handle_inkling_worker_request(engine: Any, req: dict[str, Any]) -> dict[str,
         return engine.generate_span(req, kv_slot=slot_id)
 
     if op == "replay_from_snapshot":
-        return engine.replay_from_snapshot(req, kv_slot=slot_id)
+        return engine.replay_from_snapshot(
+            req,
+            kv_slot=slot_id,
+            expected_prefix_sha256=req.get("expected_prefix_sha256"),
+        )
 
     if op == "splice_kv_slot":
         return engine.splice_kv_slot(req, kv_slot=slot_id)
