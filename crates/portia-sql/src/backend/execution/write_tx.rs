@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use sqlx::{MySqlConnection, PgConnection, SqliteConnection};
 
 use super::mysql_closure::{
-    discover_and_verify_mysql_write_closure, query_mysql_innodb_row_counter_sum,
-    snapshot_mysql_secondary_closure_digests,
+    discover_and_verify_mysql_write_closure, evaluate_mysql_post_write_deltas,
+    snapshot_mysql_pre_write_probes,
 };
 use super::sqlite_write_delta::execute_sqlite_write_with_delta;
 use super::write_error::GuardedWriteError;
@@ -207,22 +207,34 @@ pub(crate) async fn run_mysql_write(
     // leave irreversible non-transactional writes behind on rollback.
     let closure = discover_and_verify_mysql_write_closure(&mut *conn, &active, &resolved).await?;
     let root_pair = (root_schema, resolved.table.clone());
-    let pre_secondary = if closure.len() > 1 {
-        snapshot_mysql_secondary_closure_digests(&mut *conn, &root_pair, &closure).await?
+    let pre_probes = if !closure.cascade_or_trigger_targets.is_empty() {
+        snapshot_mysql_pre_write_probes(
+            &mut *conn,
+            &closure.cascade_or_trigger_targets,
+            args.max_write_rows,
+        )
+        .await?
     } else {
-        BTreeMap::new()
+        Vec::new()
     };
 
-    let my0 = query_mysql_innodb_row_counter_sum(&mut *conn).await?;
     let done = sqlx::query(args.sql).execute(&mut *conn).await?;
-    let my1 = query_mysql_innodb_row_counter_sum(&mut *conn).await?;
-
-    let innodb_delta = usize::try_from(my1.saturating_sub(my0)).unwrap_or(usize::MAX);
     let drv_affected = usize::try_from(done.rows_affected()).unwrap_or(usize::MAX);
-    let affected = drv_affected.max(innodb_delta);
-    let n = finish_write_checks(affected, args)?;
+    let (total_affected, mut mutated_tables) = if !pre_probes.is_empty() {
+        evaluate_mysql_post_write_deltas(
+            &mut *conn,
+            &active,
+            &root_pair,
+            drv_affected,
+            &pre_probes,
+            args.max_write_rows,
+        )
+        .await?
+    } else {
+        (drv_affected, BTreeSet::new())
+    };
+    let n = finish_write_checks(total_affected, args)?;
 
-    let mut mutated_tables = BTreeSet::new();
     if n > 0 {
         mutated_tables.insert(QualifiedTableRef {
             schema: args
@@ -233,18 +245,6 @@ pub(crate) async fn run_mysql_write(
                 .map(str::to_owned),
             table: args.stmt_ref.table.clone(),
         });
-    }
-    if closure.len() > 1 {
-        let post_secondary =
-            snapshot_mysql_secondary_closure_digests(&mut *conn, &root_pair, &closure).await?;
-        for ((sch, tbl), post_digest) in post_secondary {
-            if pre_secondary.get(&(sch.clone(), tbl.clone())) != Some(&post_digest) {
-                mutated_tables.insert(QualifiedTableRef {
-                    schema: (sch != active).then_some(sch),
-                    table: tbl,
-                });
-            }
-        }
     }
 
     Ok((n, mutated_tables))

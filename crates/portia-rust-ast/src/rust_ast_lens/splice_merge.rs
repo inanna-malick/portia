@@ -78,6 +78,34 @@ fn check_use_tree_sandbox(
     }
 }
 
+fn meta_contains_path_attr(meta: &syn::Meta) -> bool {
+    if meta.path().is_ident("path")
+        || meta
+            .path()
+            .segments
+            .last()
+            .is_some_and(|seg| seg.ident == "path")
+    {
+        return true;
+    }
+    if meta.path().is_ident("cfg_attr") {
+        if let syn::Meta::List(list) = meta {
+            if let Ok(nested) = list.parse_args_with(
+                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+            ) {
+                return nested.iter().skip(1).any(meta_contains_path_attr);
+            }
+            // Fail closed on unparseable `#[cfg_attr(...)]` containing `path`:
+            return list.tokens.to_string().contains("path");
+        }
+    }
+    false
+}
+
+fn mod_attrs_contain_path(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|attr| meta_contains_path_attr(&attr.meta))
+}
+
 struct SandboxAstVisitor<'a> {
     scope: &'a str,
     forbid_items: bool,
@@ -163,6 +191,25 @@ impl<'ast> syn::visit::Visit<'ast> for SandboxAstVisitor<'_> {
                     "sandbox violation in {}: `extern` foreign blocks are forbidden",
                     self.scope
                 ));
+            }
+            syn::Item::ExternCrate(_) => {
+                self.record_err(format!(
+                    "sandbox violation in {}: `extern crate` declarations are forbidden",
+                    self.scope
+                ));
+            }
+            syn::Item::Mod(m) => {
+                if m.content.is_none() {
+                    self.record_err(format!(
+                        "sandbox violation in {}: external `mod {};` file loads are forbidden",
+                        self.scope, m.ident
+                    ));
+                } else if mod_attrs_contain_path(&m.attrs) {
+                    self.record_err(format!(
+                        "sandbox violation in {}: `#[path = ...]` attribute on `mod {}` is forbidden",
+                        self.scope, m.ident
+                    ));
+                }
             }
             syn::Item::Use(u) => {
                 let mut prefix = Vec::new();
@@ -252,6 +299,11 @@ fn scan_cst_macro_token_trees(
                 if tok == "unsafe" {
                     return Err(CoreProtocolError::BoundaryViolation(format!(
                         "sandbox violation in {scope}: `unsafe` inside macro token tree is forbidden"
+                    )));
+                }
+                if tok == "extern" && toks.get(idx + 1).copied() == Some("crate") {
+                    return Err(CoreProtocolError::BoundaryViolation(format!(
+                        "sandbox violation in {scope}: `extern crate` inside macro token tree is forbidden"
                     )));
                 }
                 if toks.get(idx + 1).copied() == Some("!") {

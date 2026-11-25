@@ -163,6 +163,11 @@ def select_candidate_recipe_on_calibration(
         if candidate_recipes is not None
         else [r for r in recipes_report if r not in ("base", "sham_c1")]
     )
+    real_recipes = [
+        r
+        for r in candidates
+        if r in recipes_report and (recipes_report.get(r) or {}).get("status") != "rejected_cold_seam_audit"
+    ]
 
     def _cal_metric(rec: str, source_key: str) -> float | None:
         rec_blk = recipes_report.get(rec) or {}
@@ -171,19 +176,26 @@ def select_candidate_recipe_on_calibration(
         if source_key == "calibration_pool_dev":
             val = (rec_blk.get("calibration_selection") or {}).get("selection_pass_rate")
             return float(val) if val is not None else None
-        hl = rec_blk.get("headline") or {}
-        det = hl.get("semantic_nli") or hl.get("lexical_strict") or {}
         if source_key == "calibration_langs":
+            hl = rec_blk.get("headline") or {}
+            det = hl.get("semantic_nli") or hl.get("lexical_strict") or {}
             val = det.get("calibration_langs_pass_rate")
             return float(val) if val is not None else None
-        val = det.get("overall_pass_rate")
-        return float(val) if val is not None else None
+        return None
 
-    for source_key in ("calibration_pool_dev", "calibration_langs", "overall_fallback"):
-        scored = [(rec, acc) for rec in candidates if (acc := _cal_metric(rec, source_key)) is not None]
-        if scored:
+    for source_key in ("calibration_pool_dev", "calibration_langs"):
+        scored = [(rec, acc) for rec in real_recipes if (acc := _cal_metric(rec, source_key)) is not None]
+        if scored and len(scored) == len(real_recipes):
             best_rec, best_acc = max(scored, key=lambda kv: kv[1])
             return best_rec, best_acc, source_key
+
+    if len(real_recipes) > 1:
+        raise ValueError(
+            "Cannot select among multiple candidate recipes without `calibration_pool_dev` or "
+            "`calibration_langs_pass_rate` (refusing held-out `overall_pass_rate` snooping)."
+        )
+    if len(real_recipes) == 1:
+        return real_recipes[0], None, "single_candidate"
     return None, None, "none"
 
 

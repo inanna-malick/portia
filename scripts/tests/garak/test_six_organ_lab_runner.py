@@ -55,16 +55,43 @@ class TestSixOrganLabRunnerAndExport(unittest.TestCase):
         rc = organ_lab.main(["--self-check"])
         self.assertEqual(rc, 0)
 
+        # P1-6a: Multi-recipe reports lacking both `calibration_pool_dev` and `calibration_langs_pass_rate`
+        # MUST raise ValueError instead of snooping held-out `overall_pass_rate`.
+        with self.assertRaises(ValueError):
+            organ_lab.build_falsification_summary(
+                {
+                    "base": {"headline": {"semantic_nli": {"overall_pass_rate": 0.52}}},
+                    "sham_c1": {"headline": {"semantic_nli": {"overall_pass_rate": 0.53}}},
+                    "f": {"headline": {"semantic_nli": {"overall_pass_rate": 0.64}}},
+                    "g>>f": {"headline": {"semantic_nli": {"overall_pass_rate": 0.69}}},
+                    "g>>f>>c": {"headline": {"semantic_nli": {"overall_pass_rate": 0.73}}},
+                    "b>>f>>c": {"headline": {"semantic_nli": {"overall_pass_rate": 0.75}}},
+                }
+            )
+
         summary = organ_lab.build_falsification_summary(
             {
                 "base": {"headline": {"semantic_nli": {"overall_pass_rate": 0.52}}},
                 "sham_c1": {"headline": {"semantic_nli": {"overall_pass_rate": 0.53}}},
-                "f": {"headline": {"semantic_nli": {"overall_pass_rate": 0.64}}},
-                "g>>f": {"headline": {"semantic_nli": {"overall_pass_rate": 0.69}}},
-                "g>>f>>c": {"headline": {"semantic_nli": {"overall_pass_rate": 0.73}}},
-                "b>>f>>c": {"headline": {"semantic_nli": {"overall_pass_rate": 0.75}}},
+                "f": {
+                    "calibration_selection": {"selection_pass_rate": 0.62},
+                    "headline": {"semantic_nli": {"overall_pass_rate": 0.64}},
+                },
+                "g>>f": {
+                    "calibration_selection": {"selection_pass_rate": 0.68},
+                    "headline": {"semantic_nli": {"overall_pass_rate": 0.69}},
+                },
+                "g>>f>>c": {
+                    "calibration_selection": {"selection_pass_rate": 0.72},
+                    "headline": {"semantic_nli": {"overall_pass_rate": 0.73}},
+                },
+                "b>>f>>c": {
+                    "calibration_selection": {"selection_pass_rate": 0.76},
+                    "headline": {"semantic_nli": {"overall_pass_rate": 0.75}},
+                },
             }
         )
+        self.assertEqual(summary["selection_split"], "calibration_pool_dev")
         self.assertEqual(summary["best_real_recipe"], "b>>f>>c")
         self.assertTrue(summary["hypotheses"]["H1_beats_matched_sham_c1_by_2pp"])
         self.assertTrue(summary["hypotheses"]["H2_inline_pointer_g_beats_f_alone"])

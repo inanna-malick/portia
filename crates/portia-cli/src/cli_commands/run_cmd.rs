@@ -64,14 +64,33 @@ pub fn run_subcommand(
         &mut transcript_events,
         ask_cb,
     );
+    let db_ver_after = session.driver.db_version();
     let mut receipt = summarize_session_outcome(
         &transcript_events,
         session_res.is_err(),
         db_ver_before,
-        session.driver.db_version(),
+        db_ver_after,
     );
     attach_session_error(&mut receipt, session_res.as_ref().err());
     receipt.provenance = session.worker.provenance.clone();
+    let non_terminal = session_res.is_ok()
+        && !matches!(
+            receipt.status,
+            SessionOutcomeStatus::Completed | SessionOutcomeStatus::Abstained
+        );
+    let writes_committed = receipt
+        .writes_committed
+        .max(usize::from(db_ver_after > db_ver_before));
+    if (session_res.is_err() || non_terminal)
+        && (writes_committed > 0 || !session.driver.task().unverified_mutated_tables.is_empty())
+    {
+        let _ = session.worker.reset_session();
+        if writes_committed > 0 {
+            eprintln!(
+                "[portia-cli] Warning: turn interrupted after {writes_committed} committed write(s) (db_version {db_ver_before} -> {db_ver_after}); committed changes remain durable."
+            );
+        }
+    }
     if summary_only {
         println!("{}", serde_json::to_string_pretty(&receipt)?);
     } else if !transcript_events.is_empty() || session_res.is_ok() {
@@ -89,6 +108,64 @@ pub fn run_subcommand(
         );
     }
     Ok(())
+}
+
+#[cfg(feature = "tui")]
+fn reconcile_tui_run_outcome(
+    driver: &mut LiveSqlSessionDriver,
+    worker: &mut crate::worker::StdioQwenWorkerClient,
+    tui_state: &mut crate::tui::TwoPaneTuiState,
+    receipt: &crate::worker::SessionSummaryReceipt,
+    db_ver_before: u64,
+    db_ver_after: u64,
+    err: Option<&anyhow::Error>,
+) -> Option<String> {
+    use crate::tui::{format_surfaced_error_note, InteractionItem};
+
+    let writes_committed = receipt
+        .writes_committed
+        .max(usize::from(db_ver_after > db_ver_before));
+    let has_unverified_writes = !driver.task().unverified_mutated_tables.is_empty();
+    let non_terminal = err.is_none()
+        && !matches!(
+            receipt.status,
+            SessionOutcomeStatus::Completed | SessionOutcomeStatus::Abstained
+        );
+
+    if db_ver_after != db_ver_before || err.is_some() {
+        if let Ok(fresh_schema) = driver.inspect_schema() {
+            tui_state.tables = fresh_schema;
+        }
+    }
+
+    let durable_warning = ((err.is_some() || non_terminal) && writes_committed > 0).then(|| {
+        format!(
+            "Warning: turn interrupted after {writes_committed} committed write(s) (db_version {db_ver_before} -> {db_ver_after}); committed changes remain durable."
+        )
+    });
+
+    if let Some(err) = err {
+        let _ = worker.reset_session();
+        tui_state.rollback_streaming_turn();
+        let (title, detail) = format_surfaced_error_note(err);
+        let detail = match &durable_warning {
+            Some(warn) => format!("{warn}\n{detail}"),
+            None => detail,
+        };
+        tui_state
+            .interactions
+            .push(InteractionItem::HarnessNote { title, detail });
+    } else if non_terminal && (writes_committed > 0 || has_unverified_writes) {
+        let _ = worker.reset_session();
+        if let Some(ref warn) = durable_warning {
+            tui_state.interactions.push(InteractionItem::HarnessNote {
+                title: "Turn Interrupted".to_string(),
+                detail: warn.clone(),
+            });
+        }
+    }
+
+    durable_warning
 }
 
 #[cfg(feature = "tui")]
@@ -123,14 +200,27 @@ fn run_subcommand_with_tui_snapshot(
         },
         |_| {},
     );
+    let db_ver_after = session.driver.db_version();
     let receipt = summarize_session_outcome(
         &transcript_events,
         session_res.is_err(),
         db_ver_before,
-        session.driver.db_version(),
+        db_ver_after,
+    );
+    let durable_warning = reconcile_tui_run_outcome(
+        &mut session.driver,
+        &mut session.worker,
+        &mut session.tui_state,
+        &receipt,
+        db_ver_before,
+        db_ver_after,
+        session_res.as_ref().err(),
     );
     let (w, h) = detect_terminal_size();
     println!("{}", render_two_pane_tui_frame(&session.tui_state, w, h, true));
+    if let Some(ref warn) = durable_warning {
+        eprintln!("[portia-cli] {warn}");
+    }
     session_res?;
     if !matches!(
         receipt.status,
@@ -143,4 +233,74 @@ fn run_subcommand_with_tui_snapshot(
         );
     }
     Ok(())
+}
+
+#[cfg(all(test, feature = "tui"))]
+mod tests {
+    use super::*;
+    use crate::cli_tests::spawn_test_stdio_worker_for_turns;
+    use crate::tui::{
+        render_two_pane_tui_frame, run_live_worker_turn_sequence_with_widget_cancellable_into,
+        TwoPaneTuiState,
+    };
+    use portia_core::{Mode, SessionWritePolicy};
+    use std::num::NonZeroUsize;
+
+    #[test]
+    fn run_tui_interrupted_after_committed_write_preserves_unverified_tables_and_emits_warning() {
+        let mut driver = LiveSqlSessionDriver::from_setup_sql_with_policy(
+            "CREATE TABLE orders (order_id INTEGER PRIMARY KEY, status TEXT NOT NULL);
+             INSERT INTO orders VALUES (1, 'pending');",
+            SessionWritePolicy::YoloWrites {
+                max_write_rows: NonZeroUsize::new(5).unwrap(),
+            },
+        )
+        .unwrap();
+        let mut tui_state = TwoPaneTuiState::new(
+            ":memory:",
+            "Qwen/Qwen3.5-0.8B-Base",
+            "portia_v3_unified_cartridge_08b.json",
+            driver.inspect_schema().unwrap(),
+        );
+        let mut worker = spawn_test_stdio_worker_for_turns(&[
+            (Mode::Probe, "Probe orders.", "DESCRIBE orders;"),
+            (Mode::Read, "Read orders.", "SELECT order_id, status FROM orders;"),
+            (
+                Mode::Write,
+                "Ship order 1.",
+                "UPDATE orders SET status = 'shipped' WHERE order_id = 1;",
+            ),
+        ]);
+        let db_ver_before = driver.db_version();
+        let mut events = Vec::new();
+        let res = run_live_worker_turn_sequence_with_widget_cancellable_into(
+            &mut driver,
+            &mut worker,
+            "Ship order 1",
+            5,
+            true,
+            None,
+            Some(&mut tui_state),
+            &mut events,
+            |_, _| unreachable!(),
+            |_| {},
+        );
+        assert!(res.is_err());
+        let db_ver_after = driver.db_version();
+        let receipt = summarize_session_outcome(&events, true, db_ver_before, db_ver_after);
+        let warn = reconcile_tui_run_outcome(
+            &mut driver,
+            &mut worker,
+            &mut tui_state,
+            &receipt,
+            db_ver_before,
+            db_ver_after,
+            res.as_ref().err(),
+        );
+        let expected = "Warning: turn interrupted after 1 committed write(s) (db_version 0 -> 1); committed changes remain durable.";
+        assert_eq!(warn.as_deref(), Some(expected));
+        assert!(!driver.task().unverified_mutated_tables.is_empty());
+        let rendered = render_two_pane_tui_frame(&tui_state, 160, 48, false);
+        assert!(rendered.contains("committed changes remain durable"));
+    }
 }

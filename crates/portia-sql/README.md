@@ -56,16 +56,29 @@ Under the exact same Rung 3 worker (`orient_norm_under_base_bank = 0.0` outside 
 
 ### B. Submerged `EpistemicBus` / `ASID` Pointer Tagging on 40 Gibberish Schemas (`0/40` $\to$ `39/40`)
 
-On 40 unseen gibberish SQLite schemas (`t_efe`, `c_ddd`, 4 shuffled integer columns per table where the SQLite grammar allows all 4 columns equally) with a wrong column guess planted inside `<think>`, stock `Qwen3.5-0.8B-Base` + SQLite grammar scores **`0/40` (`0.0%`)**, copying its own scratchpad `40/40` times ([`procedural_sql/schema/`](../portia-nursery/src/procedural_sql/schema/mod.rs)). Tagging `<schema>` vs. `<think>` inside $\ker(\mathbf{W}_V)$ via [`EpistemicBus`](../portia-compiler/src/ir/bus/mod.rs) & [`phase_mmu/`](../portia-compiler/src/phase_mmu/mod.rs) (`18 KB`, `2–3` slots, `4.7e-7` value-bus bleed) lifts live `sqlite3` `SUM` execution to **`39/40` (`97.5%`)** with SQLite grammar—and **`37/40` (`92.5%`) with zero grammar constraints** (vs. `8/40` matched-norm sham; `13/40` on inline `c_fk INT REFERENCES` lookahead schemas, rising to `24/30` = `80.0%` after [`schema_normalizer.rs`](src/schema_normalizer.rs)).
+On 40 unseen gibberish SQLite schemas (`t_efe`, `c_ddd`, 4 shuffled integer columns per table where the SQLite grammar allows all 4 columns equally) with a wrong column guess planted inside `<think>`, stock `Qwen3.5-0.8B-Base` + SQLite grammar scores **`0/40` (`0.0%`)**, copying its own scratchpad `40/40` times ([`procedural_sql/schema/`](../portia-nursery/src/procedural_sql/schema/mod.rs)). Tagging `<schema>` vs. `<think>` inside $\ker(\mathbf{W}_V)$ via [`EpistemicBus`](../portia-compiler/src/ir/bus/mod.rs) & [`phase_mmu/`](../portia-compiler/src/phase_mmu/mod.rs) (`18 KB`, `2–3` slots, `< 1e-12` `f64` free-fiber leak and `~1e-4..1e-2` post-`bf16` quantized displacement leak) lifts live `sqlite3` `SUM` execution to **`39/40` (`97.5%`)** with SQLite grammar—and **`37/40` (`92.5%`) with zero grammar constraints** (vs. `8/40` matched-norm sham; `13/40` on inline `c_fk INT REFERENCES` lookahead schemas, rising to `24/30` = `80.0%` after [`schema_normalizer.rs`](src/schema_normalizer.rs)).
 
 ### C. Multi-Scale Base Pretrain Failure Frontier (`0.8B-Base` $\to$ `2B-Base` $\to$ `4B-Base`, `0` SFT / `0` RL)
 
-Pre-compiled schema-agnostic unified cartridges (`mode_grammars: {}`) ship out of the box in [`artifacts/`](../../artifacts/) for **`Qwen3.5-0.8B-Base`**, **`2B-Base`**, and **`4B-Base`**, all lowered from one declarative Rust `Circuit` recipe ([`ir/scale_recipe.rs`](../portia-compiler/src/ir/scale_recipe.rs)) and evaluated on the unseen 8-language procedural `HeldOutEval` scenario-tree (`seed = 254679215116566`, `--episodes 8 --branch-factor 3 --followup-waves 2 --beam-width 2`; full breakdown in **[`docs/EVAL_APPENDIX.md`](../../docs/EVAL_APPENDIX.md#3-multiscale-base-frontier)**):
+Pre-compiled schema-agnostic unified cartridges (`mode_grammars: {}`) ship out of the box in [`artifacts/`](../../artifacts/) for **`Qwen3.5-0.8B-Base`**, **`2B-Base`**, and **`4B-Base`**, lowered from one declarative Rust `Circuit` recipe ([`ir/scale_recipe.rs`](../portia-compiler/src/ir/scale_recipe.rs)) and evaluated on the matched **`220`-node Three-Act `HeldOutEval` benchmark** (`seed = 254679215116566`, `36` unseen SQLite worlds across `Early Game`, `Main Game`, and `X-Hard`; full breakdown in **[`docs/EVAL_APPENDIX.md`](../../docs/EVAL_APPENDIX.md#3-multiscale-base-frontier)** and **[`docs/eval_data/three_act_220n/README.md`](../../docs/eval_data/three_act_220n/README.md)**):
 
-| Procedural `HeldOutEval` Metric (`0` SFT, `0` RL, `0` System Prompt) | Unpatched `W_0`<br>(`--cartridge none`) | `Qwen3.5-0.8B-Base`<br>(`L15->L22`, `d = 1,024`) | `Qwen3.5-2B-Base`<br>(`L15->L22`, `d = 2,048`) | `Qwen3.5-4B-Base`<br>(`L23->L30`, `d = 2,560`) |
+| Model Scale & Condition (`0` SFT, `0` RL, `0` System Prompt) | Overall (`220` Nodes) | Early Game (`80` Nodes) | Main Game (`80` Nodes) | X-Hard (`60` Nodes) | Paired McNemar $p$ | Cartridge SHA-256 & `artifacts/` Provenance |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`0.8B-Base` Stock `W_0`** | `6 / 220` (`2.7%`) | `6 / 80` (`7.5%`) | `0 / 80` (`0.0%`) | `0 / 60` (`0.0%`) | — | `none` |
+| **`0.8B-Base` Patched** | **`38 / 220` (`17.3%`)** | `22 / 80` (`27.5%`) | `13 / 80` (`16.2%`) | `3 / 60` (`5.0%`) | `1.86e-07` | `7220e336...` (`gate2_round1`); shipped `60f1c0ce...` is a subsequent `Nov 17 08:51` Gate-1 recompile |
+| **`2B-Base` Stock `W_0`** | `3 / 220` (`1.4%`) | `3 / 80` (`3.8%`) | `0 / 80` (`0.0%`) | `0 / 60` (`0.0%`) | — | `none` |
+| **`2B-Base` Patched** | **`61 / 220` (`27.7%`)** | `37 / 80` (`46.2%`) | `17 / 80` (`21.2%`) | `7 / 60` (`11.7%`) | `6.94e-18` | `0cc3c645...` (**exact match** to `artifacts/portia_v3_unified_cartridge_2b_base.json`) |
+| **`4B-Base` Stock `W_0`** | `0 / 220` (`0.0%`) | `0 / 80` (`0.0%`) | `0 / 80` (`0.0%`) | `0 / 60` (`0.0%`) | — | `none` |
+| **`4B-Base` Patched** | **`93 / 220` (`42.3%`)** | `49 / 80` (`61.3%`) | `27 / 80` (`33.8%`) | `17 / 60` (`28.3%`) | `2.02e-28` | `9cfd696f...` (**exact match** to `artifacts/portia_v3_unified_cartridge_4b_base.json`) |
+
+#### Historical `8`-World Archive (`120` / `87` Nodes)
+
+Earlier `8`-world procedural `HeldOutEval` runs (`seed = 254679215116566`, `--episodes 8 --branch-factor 3 --followup-waves 2 --beam-width 2`; archived in **[`docs/eval_data/0.8B_data.md`](../../docs/eval_data/0.8B_data.md)**, **[`2B_data.md`](../../docs/eval_data/2B_data.md)**, and **[`4B_data.md`](../../docs/eval_data/4B_data.md)**) are preserved below as historical archive:
+
+| Historical `8`-World Metric (`0` SFT, `0` RL, `0` System Prompt) | Unpatched `W_0`<br>(`--cartridge none`) | `Qwen3.5-0.8B-Base`<br>(`L15->L22`, `d = 1,024`) | `Qwen3.5-2B-Base`<br>(`L15->L22`, `d = 2,048`) | `Qwen3.5-4B-Base`<br>(`L23->L30`, `d = 2,560`) |
 | :--- | :---: | :---: | :---: | :---: |
 | **Interior `ModePlan` Step-0 Word Crutches** | None | `Probe` `' Ins'` (`2.15`) | `Probe` `' Ins'` (`1.70`) | **`0` (Un-Splinted `W_0`)** |
-| **Overall Procedural `HeldOutEval` Pass Rate** | `0 / 120` (`0.0%`) | `31 / 120` (`25.8%`) | `44 / 120` (`36.7%`) | **`47 / 87` (`54.0%`)** |
+| **Overall Historical `8`-World Pass Rate** | `0 / 120` (`0.0%`) | `31 / 120` (`25.8%`) | `44 / 120` (`36.7%`) | **`47 / 87` (`54.0%`)** |
 | **Cold-Start Root Tasks (`depth = 0`, `24` Identical Roots)** | `0 / 24` (`0.0%`) | `3 / 24` (`12.5%`) | `5 / 24` (`20.8%`) | **`12 / 24` (`50.0%` — `4×` `0.8B`)** |
 | **Warm Follow-Up Wave 1 (`depth = 1`, `48` Nodes)** | `0 / 48` (`0.0%`) | `13 / 48` (`27.1%`) | `21 / 48` (`43.8%`) | **`24 / 48` (`50.0%`)** |
 | **Warm Follow-Up Wave 2 (`depth = 2`)** | `0 / 48` (`0.0%`) | `15 / 48` (`31.2%`) | `18 / 48` (`37.5%`) | **`11 / 15` (`73.3%`)** |

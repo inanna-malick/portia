@@ -1,6 +1,6 @@
 //! MySQL transactional write-reachability closure (`T_reach`), pre-execution `InnoDB` engine
-//! enforcement, fail-closed `Innodb_rows_*` counter parsing, and pure-`SELECT` child-table
-//! mutation digests (`0` implicit commits).
+//! enforcement, and session-isolated in-transaction secondary row-hash multiset delta
+//! computation (`0` server-global `Innodb_rows_*` counters, `0` implicit commits).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::ControlFlow;
@@ -252,13 +252,22 @@ pub(crate) fn extract_mysql_trigger_write_targets(
     Ok(targets)
 }
 
-/// Pure transitive write-reachability BFS over cascading FKs and triggers starting at `root`.
-pub(crate) fn compute_mysql_write_reachability_closure(
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MySqlVerifiedWriteClosure {
+    /// Reflexive-transitive write-reachability closure $R^*(root)$ (every table verified `InnoDB`).
+    pub reachable: BTreeSet<(String, String)>,
+    /// Non-empty-walk cascade/trigger targets $R^+(root)$ (`>= 1` cascading FK or trigger step).
+    pub cascade_or_trigger_targets: BTreeSet<(String, String)>,
+}
+
+/// Pure transitive write-reachability BFS over cascading FKs and triggers starting at `root`,
+/// returning both $R^*(root)$ (`reachable`) and $R^+(root)$ (`cascade_or_trigger_targets`).
+pub(crate) fn compute_mysql_write_reachability_closure_full(
     active_schema: &str,
     root: &QualifiedTableRef,
     fks: &[MySqlCascadingFkEdge],
     triggers: &[MySqlTriggerDef],
-) -> Result<BTreeSet<(String, String)>, GuardedWriteError> {
+) -> Result<MySqlVerifiedWriteClosure, GuardedWriteError> {
     let root_schema = root
         .schema
         .as_deref()
@@ -268,6 +277,7 @@ pub(crate) fn compute_mysql_write_reachability_closure(
     let root_pair = (root_schema, root.table.clone());
 
     let mut visited = BTreeSet::new();
+    let mut cascade_or_trigger_targets = BTreeSet::new();
     let mut queue = VecDeque::new();
     visited.insert(root_pair.clone());
     queue.push_back(root_pair);
@@ -279,6 +289,7 @@ pub(crate) fn compute_mysql_write_reachability_closure(
                 && (is_cascading_fk_rule(&fk.update_rule) || is_cascading_fk_rule(&fk.delete_rule))
             {
                 let next = (fk.child_schema.clone(), fk.child_table.clone());
+                cascade_or_trigger_targets.insert(next.clone());
                 if visited.insert(next.clone()) {
                     queue.push_back(next);
                 }
@@ -289,6 +300,7 @@ pub(crate) fn compute_mysql_write_reachability_closure(
                 for next in
                     extract_mysql_trigger_write_targets(&trig.event_schema, &trig.action_statement)?
                 {
+                    cascade_or_trigger_targets.insert(next.clone());
                     if visited.insert(next.clone()) {
                         queue.push_back(next);
                     }
@@ -297,7 +309,23 @@ pub(crate) fn compute_mysql_write_reachability_closure(
         }
     }
 
-    Ok(visited)
+    Ok(MySqlVerifiedWriteClosure {
+        reachable: visited,
+        cascade_or_trigger_targets,
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn compute_mysql_write_reachability_closure(
+    active_schema: &str,
+    root: &QualifiedTableRef,
+    fks: &[MySqlCascadingFkEdge],
+    triggers: &[MySqlTriggerDef],
+) -> Result<BTreeSet<(String, String)>, GuardedWriteError> {
+    Ok(
+        compute_mysql_write_reachability_closure_full(active_schema, root, fks, triggers)?
+            .reachable,
+    )
 }
 
 /// Verify fail-closed that every non-view table in `closure` uses `ENGINE == 'InnoDB'`.
@@ -333,53 +361,20 @@ pub(crate) fn verify_mysql_closure_engines(
     Ok(())
 }
 
-/// Parse all 3 `Innodb_rows_{inserted,updated,deleted}` counters fail-closed from `SHOW SESSION STATUS`.
-pub(crate) fn parse_mysql_innodb_row_counters(
-    rows: &[(String, String)],
-) -> Result<u64, GuardedWriteError> {
-    let mut ins: Option<u64> = None;
-    let mut upd: Option<u64> = None;
-    let mut del: Option<u64> = None;
+pub(crate) const MYSQL_SECONDARY_HASH_MIN_CAP: usize = 16_384;
+pub(crate) const MYSQL_SECONDARY_HASH_MAX_CAP: usize = 65_536;
 
-    for (name, raw_val) in rows {
-        let parsed = raw_val.trim().parse::<u64>().map_err(|e| {
-            GuardedWriteError::Internal(format!(
-                "invalid MySQL InnoDB counter `{name}`={raw_val:?}: {e}"
-            ))
-        })?;
-        match name.as_str() {
-            "Innodb_rows_inserted" => ins = Some(parsed),
-            "Innodb_rows_updated" => upd = Some(parsed),
-            "Innodb_rows_deleted" => del = Some(parsed),
-            _ => {}
-        }
-    }
-
-    match (ins, upd, del) {
-        (Some(i), Some(u), Some(d)) => Ok(i.saturating_add(u).saturating_add(d)),
-        _ => Err(GuardedWriteError::Internal(format!(
-            "incomplete MySQL SHOW SESSION STATUS InnoDB row counters: got {} of 3 rows",
-            rows.len()
-        ))),
-    }
-}
-
-pub(crate) async fn query_mysql_innodb_row_counter_sum(
-    conn: &mut MySqlConnection,
-) -> Result<u64, GuardedWriteError> {
-    let rows: Vec<(String, String)> = sqlx::query_as(
-        "SHOW SESSION STATUS WHERE Variable_name IN ('Innodb_rows_inserted', 'Innodb_rows_updated', 'Innodb_rows_deleted')",
-    )
-    .fetch_all(&mut *conn)
-    .await?;
-    parse_mysql_innodb_row_counters(&rows)
+pub(crate) fn mysql_secondary_hash_cap(max_write_rows: usize) -> usize {
+    max_write_rows
+        .saturating_mul(4)
+        .clamp(MYSQL_SECONDARY_HASH_MIN_CAP, MYSQL_SECONDARY_HASH_MAX_CAP)
 }
 
 pub(crate) async fn discover_and_verify_mysql_write_closure(
     conn: &mut MySqlConnection,
     active_schema: &str,
     resolved: &QualifiedTableRef,
-) -> Result<BTreeSet<(String, String)>, GuardedWriteError> {
+) -> Result<MySqlVerifiedWriteClosure, GuardedWriteError> {
     let fk_rows: Vec<(String, String, String, String, String, String)> = sqlx::query_as(
         "SELECT UNIQUE_CONSTRAINT_SCHEMA, REFERENCED_TABLE_NAME, CONSTRAINT_SCHEMA, TABLE_NAME, UPDATE_RULE, DELETE_RULE \
          FROM information_schema.REFERENTIAL_CONSTRAINTS \
@@ -419,8 +414,10 @@ pub(crate) async fn discover_and_verify_mysql_write_closure(
         })
         .collect();
 
-    let closure = compute_mysql_write_reachability_closure(active_schema, resolved, &fks, &triggers)?;
-    let schemas_in_closure: BTreeSet<&str> = closure.iter().map(|(s, _)| s.as_str()).collect();
+    let closure =
+        compute_mysql_write_reachability_closure_full(active_schema, resolved, &fks, &triggers)?;
+    let schemas_in_closure: BTreeSet<&str> =
+        closure.reachable.iter().map(|(s, _)| s.as_str()).collect();
     let mut table_meta: BTreeMap<(String, String), (String, Option<String>)> = BTreeMap::new();
     for sch in schemas_in_closure {
         let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
@@ -434,15 +431,31 @@ pub(crate) async fn discover_and_verify_mysql_write_closure(
         }
     }
 
-    verify_mysql_closure_engines(active_schema, &closure, &table_meta)?;
+    verify_mysql_closure_engines(active_schema, &closure.reachable, &table_meta)?;
     Ok(closure)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MySqlTableMultisetDigest {
-    count: i64,
-    xor_hi: String,
-    sum_lo: String,
+    pub count: i64,
+    pub xor_hi: String,
+    pub sum_lo: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MySqlTableSnapshot {
+    pub digest: MySqlTableMultisetDigest,
+    /// Exact per-row SHA-256 multiplicity map (`rh -> count`) when `digest.count <= hash_cap`,
+    /// or `None` when table cardinality exceeds `hash_cap`.
+    pub row_hashes: Option<BTreeMap<String, u64>>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct MySqlPreWriteTableProbe {
+    pub pair: (String, String),
+    pub q_sch_tbl: String,
+    pub row_sha_expr: String,
+    pub pre: MySqlTableSnapshot,
 }
 
 fn is_mysql_binary_data_type(data_type: &str) -> bool {
@@ -467,16 +480,150 @@ fn is_mysql_binary_data_type(data_type: &str) -> bool {
     )
 }
 
-pub(crate) async fn snapshot_mysql_secondary_closure_digests(
-    conn: &mut MySqlConnection,
-    root_pair: &(String, String),
-    closure: &BTreeSet<(String, String)>,
-) -> Result<BTreeMap<(String, String), MySqlTableMultisetDigest>, GuardedWriteError> {
-    let mut out = BTreeMap::new();
-    for pair in closure {
-        if pair == root_pair {
-            continue;
+/// Compute exact changed-row count transforming row-hash multiset `pre` into `post`.
+///
+/// With $\Delta_- = \sum_h \max(0, c_{\text{pre}}(h) - c_{\text{post}}(h))$ and
+/// $\Delta_+ = \sum_h \max(0, c_{\text{post}}(h) - c_{\text{pre}}(h))$:
+/// - When $N_{\text{pre}} == N_{\text{post}}$ (`ON UPDATE CASCADE` / `ON DELETE SET NULL`),
+///   $\Delta_- == \Delta_+ == \frac{1}{2}\sum_h |c_{\text{post}}(h) - c_{\text{pre}}(h)|$.
+/// - When $N_{\text{pre}} \neq N_{\text{post}}$ (`ON DELETE CASCADE`, trigger `INSERT`/`DELETE`,
+///   or mixed cascade + trigger), $\max(\Delta_-, \Delta_+) == \frac{1}{2}(\sum_h |c_{\text{post}}(h) - c_{\text{pre}}(h)| + |N_{\text{post}} - N_{\text{pre}}|)$
+///   counts exact deleted, inserted, and updated rows without integer-halving loss.
+pub(crate) fn compute_mysql_multiset_changed_rows(
+    pre: &BTreeMap<String, u64>,
+    post: &BTreeMap<String, u64>,
+) -> usize {
+    let mut removed: u64 = 0;
+    let mut added: u64 = 0;
+    for (h, &c_pre) in pre {
+        let c_post = post.get(h).copied().unwrap_or(0);
+        if c_pre > c_post {
+            removed = removed.saturating_add(c_pre - c_post);
         }
+    }
+    for (h, &c_post) in post {
+        let c_pre = pre.get(h).copied().unwrap_or(0);
+        if c_post > c_pre {
+            added = added.saturating_add(c_post - c_pre);
+        }
+    }
+    let l1_sym_diff = removed.saturating_add(added);
+    let net_count_diff = removed.abs_diff(added);
+    debug_assert_eq!(
+        l1_sym_diff.saturating_add(net_count_diff) / 2,
+        removed.max(added)
+    );
+    usize::try_from(removed.max(added)).unwrap_or(usize::MAX)
+}
+
+/// Pure session-local secondary-table delta evaluator:
+/// - Returns `Ok(0)` when `pre.digest == post_digest`.
+/// - Immediately returns `Err(WriteRowCapExceeded)` when `|post.count - pre.count| > max_write_rows`
+///   (or `prior_affected + |post.count - pre.count| > max_write_rows`), before materializing `post_hashes`.
+/// - Computes exact multiset changed rows when both `pre.row_hashes` and `post_hashes` are materialized,
+///   and fails closed whenever an oversized table (`> hash_cap`) mutates beyond provable `max_write_rows`.
+pub(crate) fn evaluate_mysql_snapshot_delta(
+    pair: &(String, String),
+    pre: &MySqlTableSnapshot,
+    post_digest: &MySqlTableMultisetDigest,
+    post_hashes: Option<&BTreeMap<String, u64>>,
+    max_write_rows: usize,
+    prior_affected: usize,
+) -> Result<usize, GuardedWriteError> {
+    if pre.digest == *post_digest {
+        return Ok(0);
+    }
+    let pre_n = u64::try_from(pre.digest.count.max(0)).unwrap_or(0);
+    let post_n = u64::try_from(post_digest.count.max(0)).unwrap_or(0);
+    let count_diff = usize::try_from(pre_n.abs_diff(post_n)).unwrap_or(usize::MAX);
+    if prior_affected.saturating_add(count_diff) > max_write_rows {
+        return Err(GuardedWriteError::WriteRowCapExceeded {
+            affected: prior_affected.saturating_add(count_diff),
+            max_write_rows,
+        });
+    }
+    if pre_n == 0 {
+        return Ok(usize::try_from(post_n).unwrap_or(usize::MAX));
+    }
+    if post_n == 0 {
+        return Ok(usize::try_from(pre_n).unwrap_or(usize::MAX));
+    }
+    match (pre.row_hashes.as_ref(), post_hashes) {
+        (Some(pre_map), Some(post_map)) => Ok(compute_mysql_multiset_changed_rows(pre_map, post_map).max(1)),
+        _ => {
+            let max_possible = usize::try_from(pre_n.max(post_n)).unwrap_or(usize::MAX);
+            if prior_affected.saturating_add(max_possible) <= max_write_rows {
+                Ok(max_possible.max(1))
+            } else {
+                Err(GuardedWriteError::Internal(format!(
+                    "MySQL secondary table `{}.{}` mutated ({pre_n} -> {post_n} rows) above in-transaction row-hash snapshot cap; cannot verify max_write_rows={max_write_rows}",
+                    pair.0, pair.1
+                )))
+            }
+        }
+    }
+}
+
+async fn query_mysql_table_digest(
+    conn: &mut MySqlConnection,
+    q_sch_tbl: &str,
+    row_sha_expr: &str,
+) -> Result<MySqlTableMultisetDigest, GuardedWriteError> {
+    let digest_sql = format!(
+        "SELECT CAST(COUNT(*) AS SIGNED), \
+                CAST(COALESCE(BIT_XOR(CONV(SUBSTRING({row_sha_expr}, 1, 16), 16, 10)), 0) AS CHAR), \
+                CAST(COALESCE(SUM(CONV(SUBSTRING({row_sha_expr}, 17, 15), 16, 10)), 0) AS CHAR) \
+         FROM {q_sch_tbl}"
+    );
+    let (count, xor_hi, sum_lo): (i64, String, String) =
+        sqlx::query_as(&digest_sql).fetch_one(&mut *conn).await?;
+    Ok(MySqlTableMultisetDigest {
+        count,
+        xor_hi,
+        sum_lo,
+    })
+}
+
+async fn query_mysql_table_row_hashes(
+    conn: &mut MySqlConnection,
+    q_sch_tbl: &str,
+    row_sha_expr: &str,
+    hash_cap: usize,
+) -> Result<Option<BTreeMap<String, u64>>, GuardedWriteError> {
+    let limit = i64::try_from(hash_cap)
+        .unwrap_or(i64::MAX - 1)
+        .saturating_add(1);
+    let hash_sql = format!(
+        "SELECT CAST({row_sha_expr} AS CHAR CHARACTER SET ascii) COLLATE ascii_bin AS rh, \
+                CAST(COUNT(*) AS SIGNED) AS cnt \
+         FROM {q_sch_tbl} \
+         GROUP BY rh \
+         LIMIT ?"
+    );
+    let rows: Vec<(String, i64)> = sqlx::query_as(&hash_sql)
+        .bind(limit)
+        .fetch_all(&mut *conn)
+        .await?;
+    if rows.len() > hash_cap {
+        return Ok(None);
+    }
+    let mut map = BTreeMap::new();
+    for (rh, cnt) in rows {
+        if cnt > 0 {
+            map.insert(rh, cnt as u64);
+        }
+    }
+    Ok(Some(map))
+}
+
+pub(crate) async fn snapshot_mysql_pre_write_probes(
+    conn: &mut MySqlConnection,
+    targets: &BTreeSet<(String, String)>,
+    max_write_rows: usize,
+) -> Result<Vec<MySqlPreWriteTableProbe>, GuardedWriteError> {
+    let hash_cap = mysql_secondary_hash_cap(max_write_rows);
+    let mut probes = Vec::with_capacity(targets.len());
+    for pair in targets {
         let cols: Vec<(String, String)> = sqlx::query_as(
             "SELECT COLUMN_NAME, DATA_TYPE FROM information_schema.COLUMNS \
              WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY ORDINAL_POSITION",
@@ -499,30 +646,100 @@ pub(crate) async fn snapshot_mysql_secondary_closure_digests(
                 }
             })
             .collect();
-        let row_sha = format!(
+        let row_sha_expr = format!(
             "SHA2(CAST(JSON_ARRAY({}) AS BINARY), 256)",
             col_exprs.join(", ")
         );
-        let q_sch = SqlDialectKind::MySql.quote_ident(&pair.0);
-        let q_tbl = SqlDialectKind::MySql.quote_ident(&pair.1);
-        let digest_sql = format!(
-            "SELECT CAST(COUNT(*) AS SIGNED), \
-                    CAST(COALESCE(BIT_XOR(CONV(SUBSTRING({row_sha}, 1, 16), 16, 10)), 0) AS CHAR), \
-                    CAST(COALESCE(SUM(CONV(SUBSTRING({row_sha}, 17, 15), 16, 10)), 0) AS CHAR) \
-             FROM {q_sch}.{q_tbl}"
+        let q_sch_tbl = format!(
+            "{}.{}",
+            SqlDialectKind::MySql.quote_ident(&pair.0),
+            SqlDialectKind::MySql.quote_ident(&pair.1)
         );
-        let (count, xor_hi, sum_lo): (i64, String, String) =
-            sqlx::query_as(&digest_sql).fetch_one(&mut *conn).await?;
-        out.insert(
-            pair.clone(),
-            MySqlTableMultisetDigest {
-                count,
-                xor_hi,
-                sum_lo,
-            },
-        );
+        let digest = query_mysql_table_digest(&mut *conn, &q_sch_tbl, &row_sha_expr).await?;
+        let row_hashes = if digest.count <= 0 {
+            Some(BTreeMap::new())
+        } else if u64::try_from(digest.count).unwrap_or(u64::MAX) <= hash_cap as u64 {
+            query_mysql_table_row_hashes(&mut *conn, &q_sch_tbl, &row_sha_expr, hash_cap).await?
+        } else {
+            None
+        };
+        probes.push(MySqlPreWriteTableProbe {
+            pair: pair.clone(),
+            q_sch_tbl,
+            row_sha_expr,
+            pre: MySqlTableSnapshot { digest, row_hashes },
+        });
     }
-    Ok(out)
+    Ok(probes)
+}
+
+pub(crate) async fn evaluate_mysql_post_write_deltas(
+    conn: &mut MySqlConnection,
+    active_schema: &str,
+    root_pair: &(String, String),
+    drv_affected: usize,
+    pre_probes: &[MySqlPreWriteTableProbe],
+    max_write_rows: usize,
+) -> Result<(usize, BTreeSet<QualifiedTableRef>), GuardedWriteError> {
+    let hash_cap = mysql_secondary_hash_cap(max_write_rows);
+    let mut root_affected = drv_affected;
+    let mut secondary_sum = 0usize;
+    let mut mutated_secondary = BTreeSet::new();
+
+    for probe in pre_probes {
+        let is_root = &probe.pair == root_pair;
+        let prior_affected = if is_root {
+            0
+        } else {
+            root_affected.saturating_add(secondary_sum)
+        };
+        let post_digest =
+            query_mysql_table_digest(&mut *conn, &probe.q_sch_tbl, &probe.row_sha_expr).await?;
+        if probe.pre.digest == post_digest {
+            continue;
+        }
+        let pre_n = u64::try_from(probe.pre.digest.count.max(0)).unwrap_or(0);
+        let post_n = u64::try_from(post_digest.count.max(0)).unwrap_or(0);
+        let count_diff = usize::try_from(pre_n.abs_diff(post_n)).unwrap_or(usize::MAX);
+        if prior_affected.saturating_add(count_diff) > max_write_rows {
+            return Err(GuardedWriteError::WriteRowCapExceeded {
+                affected: prior_affected.saturating_add(count_diff),
+                max_write_rows,
+            });
+        }
+        let post_hashes = if pre_n == 0 || post_n == 0 {
+            None
+        } else if probe.pre.row_hashes.is_some() && post_n <= hash_cap as u64 {
+            query_mysql_table_row_hashes(
+                &mut *conn,
+                &probe.q_sch_tbl,
+                &probe.row_sha_expr,
+                hash_cap,
+            )
+            .await?
+        } else {
+            None
+        };
+        let changed = evaluate_mysql_snapshot_delta(
+            &probe.pair,
+            &probe.pre,
+            &post_digest,
+            post_hashes.as_ref(),
+            max_write_rows,
+            prior_affected,
+        )?;
+        if is_root {
+            root_affected = root_affected.max(changed);
+        } else if changed > 0 {
+            secondary_sum = secondary_sum.saturating_add(changed);
+            mutated_secondary.insert(QualifiedTableRef {
+                schema: (probe.pair.0 != active_schema).then(|| probe.pair.0.clone()),
+                table: probe.pair.1.clone(),
+            });
+        }
+    }
+
+    Ok((root_affected.saturating_add(secondary_sum), mutated_secondary))
 }
 
 #[cfg(test)]
@@ -588,20 +805,134 @@ mod tests {
     }
 
     #[test]
-    fn mysql_innodb_counter_parser_fails_closed_on_missing_or_corrupt_rows() {
-        let ok_rows = vec![
-            ("Innodb_rows_inserted".to_string(), "10".to_string()),
-            ("Innodb_rows_updated".to_string(), "25".to_string()),
-            ("Innodb_rows_deleted".to_string(), "7".to_string()),
-        ];
-        assert_eq!(parse_mysql_innodb_row_counters(&ok_rows).unwrap(), 42);
-        assert!(parse_mysql_innodb_row_counters(&ok_rows[..2]).is_err());
-        assert!(parse_mysql_innodb_row_counters(&[
-            ("Innodb_rows_inserted".to_string(), "10".to_string()),
-            ("Innodb_rows_updated".to_string(), "nan".to_string()),
-            ("Innodb_rows_deleted".to_string(), "7".to_string()),
-        ])
-        .is_err());
+    fn mysql_multiset_delta_exact_across_cascade_delete_update_set_null_and_oversized_fast_fail() {
+        let pair = ("app".to_string(), "order_items".to_string());
+        let pre_hashes = BTreeMap::from([
+            ("h_row1".to_string(), 1),
+            ("h_row2".to_string(), 2),
+            ("h_row3".to_string(), 1),
+        ]);
+        let pre = MySqlTableSnapshot {
+            digest: MySqlTableMultisetDigest {
+                count: 4,
+                xor_hi: "111".to_string(),
+                sum_lo: "222".to_string(),
+            },
+            row_hashes: Some(pre_hashes.clone()),
+        };
+
+        // 1. Untouched secondary table (`pre.digest == post_digest`) -> 0 rows:
+        assert_eq!(
+            evaluate_mysql_snapshot_delta(&pair, &pre, &pre.digest, None, 2, 1).unwrap(),
+            0
+        );
+
+        // 2. ON UPDATE CASCADE / ON DELETE SET NULL (`pre.count == post.count == 4`, 2 rows updated):
+        let post_upd_hashes = BTreeMap::from([
+            ("h_row1".to_string(), 1),
+            ("h_row2_null".to_string(), 2),
+            ("h_row3".to_string(), 1),
+        ]);
+        let post_upd_digest = MySqlTableMultisetDigest {
+            count: 4,
+            xor_hi: "333".to_string(),
+            sum_lo: "444".to_string(),
+        };
+        assert_eq!(
+            compute_mysql_multiset_changed_rows(&pre_hashes, &post_upd_hashes),
+            2
+        );
+        assert_eq!(
+            evaluate_mysql_snapshot_delta(
+                &pair,
+                &pre,
+                &post_upd_digest,
+                Some(&post_upd_hashes),
+                5,
+                1,
+            )
+            .unwrap(),
+            2
+        );
+
+        // 3. Odd-count ON DELETE CASCADE (1 row deleted -> exact 1, never integer-halved to 0!):
+        let post_del1_hashes = BTreeMap::from([
+            ("h_row2".to_string(), 2),
+            ("h_row3".to_string(), 1),
+        ]);
+        let post_del1_digest = MySqlTableMultisetDigest {
+            count: 3,
+            xor_hi: "555".to_string(),
+            sum_lo: "666".to_string(),
+        };
+        assert_eq!(
+            evaluate_mysql_snapshot_delta(
+                &pair,
+                &pre,
+                &post_del1_digest,
+                Some(&post_del1_hashes),
+                5,
+                1,
+            )
+            .unwrap(),
+            1
+        );
+
+        // 4. Oversized unmaterialized secondary table (`row_hashes: None`) with `|post - pre| > max_write_rows`
+        //    fails closed immediately with `WriteRowCapExceeded`:
+        let big_pre = MySqlTableSnapshot {
+            digest: MySqlTableMultisetDigest {
+                count: 100_000,
+                xor_hi: "10".to_string(),
+                sum_lo: "20".to_string(),
+            },
+            row_hashes: None,
+        };
+        let big_post_del = MySqlTableMultisetDigest {
+            count: 99_995,
+            xor_hi: "30".to_string(),
+            sum_lo: "40".to_string(),
+        };
+        let err =
+            evaluate_mysql_snapshot_delta(&pair, &big_pre, &big_post_del, None, 3, 1).unwrap_err();
+        assert!(matches!(
+            err,
+            GuardedWriteError::WriteRowCapExceeded {
+                affected: 6,
+                max_write_rows: 3
+            }
+        ));
+
+        // 5. Oversized unmaterialized table mutating in-place (`count_diff == 0`) also fails closed:
+        let big_post_in_place = MySqlTableMultisetDigest {
+            count: 100_000,
+            xor_hi: "99".to_string(),
+            sum_lo: "88".to_string(),
+        };
+        assert!(
+            evaluate_mysql_snapshot_delta(&pair, &big_pre, &big_post_in_place, None, 3, 1)
+                .is_err()
+        );
+
+        // 6. Self-cascading root (`employees -> employees`) enters `cascade_or_trigger_targets`,
+        //    while non-cyclic `orders -> order_items` excludes `orders` from `cascade_or_trigger_targets`:
+        let emp_root = QualifiedTableRef {
+            schema: None,
+            table: "employees".to_string(),
+        };
+        let self_fk = [MySqlCascadingFkEdge {
+            parent_schema: "app".into(),
+            parent_table: "employees".into(),
+            child_schema: "app".into(),
+            child_table: "employees".into(),
+            update_rule: "NO ACTION".into(),
+            delete_rule: "SET NULL".into(),
+        }];
+        let self_closure =
+            compute_mysql_write_reachability_closure_full("app", &emp_root, &self_fk, &[]).unwrap();
+        assert!(self_closure
+            .cascade_or_trigger_targets
+            .contains(&("app".to_string(), "employees".to_string())));
     }
 
     mod proptests {
@@ -749,18 +1080,58 @@ mod tests {
             }
 
             #[test]
-            fn mysql_innodb_counters_sum_saturating_and_reject_partial_sets(
-                ins in 0u64..1_000_000,
-                upd in 0u64..1_000_000,
-                del in 0u64..1_000_000,
+            fn mysql_multiset_changed_rows_exact_under_pure_delete_insert_and_in_place_update(
+                initial in proptest::collection::vec(0u8..12, 0..32),
+                op_kind in 0u8..3,
+                k in 0usize..16,
             ) {
-                let rows = vec![
-                    ("Innodb_rows_inserted".to_string(), ins.to_string()),
-                    ("Innodb_rows_updated".to_string(), upd.to_string()),
-                    ("Innodb_rows_deleted".to_string(), del.to_string()),
-                ];
-                prop_assert_eq!(parse_mysql_innodb_row_counters(&rows).unwrap(), ins + upd + del);
-                prop_assert!(parse_mysql_innodb_row_counters(&rows[..2]).is_err());
+                let mut pre = BTreeMap::<String, u64>::new();
+                for (row_id, val) in initial.iter().enumerate() {
+                    // Keyed row `(row_id, val)` mirrors primary-keyed relational tuples:
+                    *pre.entry(format!("pk{row_id}_v{val}")).or_insert(0) += 1;
+                }
+                let mut post = pre.clone();
+                let actual_touched = match op_kind {
+                    // ON DELETE CASCADE of `min(k, initial.len())` rows:
+                    0 => {
+                        let del_n = k.min(initial.len());
+                        for (row_id, val) in initial.iter().enumerate().take(del_n) {
+                            let key = format!("pk{row_id}_v{val}");
+                            if let Some(c) = post.get_mut(&key) {
+                                *c -= 1;
+                                if *c == 0 {
+                                    post.remove(&key);
+                                }
+                            }
+                        }
+                        del_n
+                    }
+                    // Trigger INSERT of `k` new rows:
+                    1 => {
+                        for extra in 0..k {
+                            let key = format!("ins_{extra}");
+                            *post.entry(key).or_insert(0) += 1;
+                        }
+                        k
+                    }
+                    // ON UPDATE CASCADE / ON DELETE SET NULL of `min(k, initial.len())` rows (`pre.count == post.count`):
+                    _ => {
+                        let upd_n = k.min(initial.len());
+                        for (row_id, val) in initial.iter().enumerate().take(upd_n) {
+                            let old_key = format!("pk{row_id}_v{val}");
+                            if let Some(c) = post.get_mut(&old_key) {
+                                *c -= 1;
+                                if *c == 0 {
+                                    post.remove(&old_key);
+                                }
+                            }
+                            let new_key = format!("pk{row_id}_set_null");
+                            *post.entry(new_key).or_insert(0) += 1;
+                        }
+                        upd_n
+                    }
+                };
+                prop_assert_eq!(compute_mysql_multiset_changed_rows(&pre, &post), actual_touched);
             }
         }
 

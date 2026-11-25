@@ -164,6 +164,62 @@ fn s3_sqlite_cascade_and_trigger_mutated_tables_drive_verification_and_row_caps(
             },
         ])
     );
+    // `ON UPDATE CASCADE` + `ON DELETE SET NULL` (`pre.count == post.count`) also count toward `max_write_rows`
+    // and populate `mutated_tables`:
+    let set_null_db = SqlxMultiDbBackend::open(DbTarget::SqliteMemory).unwrap();
+    set_null_db
+        .execute_raw_setup(
+            "CREATE TABLE teams (id INTEGER PRIMARY KEY, code TEXT UNIQUE NOT NULL);
+             CREATE TABLE members (
+                 id INTEGER PRIMARY KEY,
+                 team_id INTEGER REFERENCES teams(id) ON DELETE SET NULL ON UPDATE CASCADE
+             );
+             INSERT INTO teams VALUES (1, 'core');
+             INSERT INTO members VALUES (10, 1), (11, 1);",
+        )
+        .unwrap();
+    let cap_err = set_null_db
+        .execute_guarded_write(
+            "DELETE FROM teams WHERE id = 1",
+            "teams",
+            SqlWriteOp::Delete,
+            2,
+            WriteConfirmState::Ready,
+            None,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        cap_err,
+        GuardedWriteError::WriteRowCapExceeded {
+            affected: 3,
+            max_write_rows: 2
+        }
+    ));
+    let ok_set_null = set_null_db
+        .execute_guarded_write(
+            "DELETE FROM teams WHERE id = 1",
+            "teams",
+            SqlWriteOp::Delete,
+            3,
+            WriteConfirmState::Ready,
+            None,
+        )
+        .unwrap();
+    assert_eq!(ok_set_null.rows_affected, 3);
+    assert_eq!(
+        ok_set_null.mutated_tables,
+        BTreeSet::from([
+            QualifiedTableRef {
+                schema: None,
+                table: "teams".into()
+            },
+            QualifiedTableRef {
+                schema: None,
+                table: "members".into()
+            },
+        ])
+    );
+
     assert!(matches!(
         GuardedWriteError::NonTransactionalEngine {
             table: "legacy".into(),

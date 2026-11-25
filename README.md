@@ -46,7 +46,7 @@ For `Inkling-2-Mini` software-engineering tasks (`portia-exo`), `portia-lab flig
 ./target/release/portia-lab flight turn --run-dir /tmp/f1 t1             # < 180-token turn summary + top-5 opcode logits
 ./target/release/portia-lab flight fork --run-dir /tmp/f1 --at t1 --name alt-branch
 ./target/release/portia-lab flight deflate --run-dir /tmp/f1 --at bisect --k 4 --test-cmd "pytest -q"
-./target/release/portia-lab flight xray --run-dir /tmp/f1 --at t1        # single-turn 48-visit Cards 1..5 (.png)
+./target/release/portia-lab flight xray --run-dir /tmp/f1 --at t1        # single-turn 48-visit Cards 1..4 (.png; add --include-gate1 for Card 5)
 ./target/release/portia-lab trace status --run-dir /tmp/f1               # <= 198-token DuckDB Parquet/SQLite summary
 ./target/release/portia-lab flight stop --run-dir /tmp/f1 --verify --out-json /tmp/f1/forensic_packet.json
 ```

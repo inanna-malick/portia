@@ -255,17 +255,40 @@ fn run_repl_task_prompt(
         },
         |_| {},
     );
-    if driver.db_version() != db_ver_before {
+    let db_ver_after = driver.db_version();
+    let event_writes = events
+        .iter()
+        .filter(|ev| {
+            ev.mode == portia_core::Mode::Write
+                && ev.observation.ok
+                && ev.observation.rows_affected > 0
+        })
+        .count();
+    let writes_committed = event_writes.max(usize::from(db_ver_after > db_ver_before));
+    let has_unverified_writes = !driver.task().unverified_mutated_tables.is_empty();
+
+    if db_ver_after != db_ver_before || res.is_err() {
         if let Ok(fresh_schema) = driver.inspect_schema() {
             tui_state.tables = fresh_schema;
         }
     }
     *needs_session_reset = false;
+    let durable_warning = if res.is_err() && writes_committed > 0 {
+        Some(format!(
+            "Warning: turn interrupted after {writes_committed} committed write(s) (db_version {db_ver_before} -> {db_ver_after}); committed changes remain durable."
+        ))
+    } else {
+        None
+    };
     if let Err(ref err) = res {
         let _ = worker.reset_session();
-        *needs_session_reset = true;
+        *needs_session_reset = !(writes_committed > 0 || has_unverified_writes);
         tui_state.rollback_streaming_turn();
         let (title, detail) = format_surfaced_error_note(err);
+        let detail = match &durable_warning {
+            Some(warn) => format!("{warn}\n{detail}"),
+            None => detail,
+        };
         tui_state
             .interactions
             .push(InteractionItem::HarnessNote { title, detail });
@@ -286,12 +309,18 @@ fn run_repl_task_prompt(
             if !events.is_empty() {
                 println!("{}", format_human_readable_session_events(&events));
             }
+            if let Some(ref warn) = durable_warning {
+                eprintln!("[portia-cli] {warn}");
+            }
             if let Err(ref err) = res {
                 eprintln!("{}", format_surfaced_error_ansi(err));
             }
         }
         SessionRenderMode::SnapshotTui { width, height } => {
             println!("{}", render_two_pane_tui_frame(tui_state, width, height, true));
+            if let Some(ref warn) = durable_warning {
+                eprintln!("[portia-cli] {warn}");
+            }
             if let Err(ref err) = res {
                 eprintln!("{}", format_surfaced_error_ansi(err));
             }
@@ -299,4 +328,139 @@ fn run_repl_task_prompt(
         SessionRenderMode::LiveTui => {}
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli_commands::parse_repl_command;
+    use crate::cli_tests::spawn_test_stdio_worker_for_turns;
+    use portia_core::{Mode, SessionWritePolicy};
+    use std::io;
+    use std::num::NonZeroUsize;
+
+    #[test]
+    fn repl_interrupted_turn_after_committed_write_preserves_unverified_tables_and_warns() {
+        let mut driver = LiveSqlSessionDriver::from_setup_sql_with_policy(
+            "CREATE TABLE wallets (wallet_id INTEGER PRIMARY KEY, credits INT NOT NULL);
+             INSERT INTO wallets VALUES (101, 500);",
+            SessionWritePolicy::YoloWrites {
+                max_write_rows: NonZeroUsize::new(5).unwrap(),
+            },
+        )
+        .unwrap();
+        let mut tui_state = TwoPaneTuiState::new(
+            ":memory:",
+            "Qwen/Qwen3.5-0.8B-Base",
+            "portia_v3_unified_cartridge_08b.json",
+            driver.inspect_schema().unwrap(),
+        );
+        // Worker executes Probe -> Read -> Write (commits!) and then exhausts mid-episode (error):
+        let mut worker = spawn_test_stdio_worker_for_turns(&[
+            (Mode::Probe, "Probe wallets.", "DESCRIBE wallets;"),
+            (
+                Mode::Read,
+                "Read wallets.",
+                "SELECT wallet_id, credits FROM wallets;",
+            ),
+            (
+                Mode::Write,
+                "Update wallet 101.",
+                "UPDATE wallets SET credits = 750 WHERE wallet_id = 101;",
+            ),
+        ]);
+        let mut needs_reset = true;
+        let mut frontend = LineInputFrontend::Buffered(Box::new(io::Cursor::new(&b""[..])));
+
+        execute_session_command(
+            parse_repl_command("Set wallet 101 credits to 750"),
+            &mut driver,
+            &mut worker,
+            &mut tui_state,
+            &mut needs_reset,
+            5,
+            None,
+            SessionRenderMode::LiveTui,
+            &mut frontend,
+        )
+        .unwrap();
+
+        assert_eq!(driver.db_version(), 1);
+        assert!(
+            !needs_reset,
+            "needs_session_reset must stay false so unverified_mutated_tables survive into the next prompt"
+        );
+        assert!(!driver.task().unverified_mutated_tables.is_empty());
+        let expected_warn = "Warning: turn interrupted after 1 committed write(s) (db_version 0 -> 1); committed changes remain durable.";
+        assert!(
+            tui_state.interactions.iter().any(|item| matches!(
+                item,
+                InteractionItem::HarnessNote { detail, .. } if detail.contains(expected_warn)
+            )),
+            "expected durable-write warning in TUI interactions: {:?}",
+            tui_state.interactions
+        );
+
+        // Next prompt on a fresh worker turn sequence with `needs_reset == false` preserves
+        // discovered schema state (`wallets` remains probed so Turn-0 `Mode::Read` is legal without
+        // re-probing) and observes the durable committed value `750`:
+        let mut followup_worker = spawn_test_stdio_worker_for_turns(&[
+            (
+                Mode::Read,
+                "Verify updated wallet.",
+                "SELECT wallet_id, credits FROM wallets WHERE wallet_id = 101;",
+            ),
+            (
+                Mode::Result,
+                "Return verified wallet.",
+                r#"{"rows":[{"wallet_id":101,"credits":750}],"summary":"Verified 750."}"#,
+            ),
+        ]);
+        execute_session_command(
+            parse_repl_command("Verify wallet 101"),
+            &mut driver,
+            &mut followup_worker,
+            &mut tui_state,
+            &mut needs_reset,
+            4,
+            None,
+            SessionRenderMode::LiveTui,
+            &mut frontend,
+        )
+        .unwrap();
+        let rendered = render_two_pane_tui_frame(&tui_state, 160, 48, false);
+        assert!(rendered.contains("Verified 750."));
+    }
+
+    #[test]
+    fn repl_interrupted_turn_without_writes_sets_needs_session_reset() {
+        let mut driver = LiveSqlSessionDriver::from_setup_sql(
+            "CREATE TABLE wallets (wallet_id INTEGER PRIMARY KEY, credits INT NOT NULL);",
+            5,
+        )
+        .unwrap();
+        let mut tui_state = TwoPaneTuiState::new(
+            ":memory:",
+            "Qwen/Qwen3.5-0.8B-Base",
+            "portia_v3_unified_cartridge_08b.json",
+            driver.inspect_schema().unwrap(),
+        );
+        let mut worker = spawn_test_stdio_worker_for_turns(&[]);
+        let mut needs_reset = false;
+        let mut frontend = LineInputFrontend::Buffered(Box::new(io::Cursor::new(&b""[..])));
+
+        execute_session_command(
+            parse_repl_command("Inspect wallets"),
+            &mut driver,
+            &mut worker,
+            &mut tui_state,
+            &mut needs_reset,
+            4,
+            None,
+            SessionRenderMode::LiveTui,
+            &mut frontend,
+        )
+        .unwrap();
+        assert!(needs_reset);
+    }
 }

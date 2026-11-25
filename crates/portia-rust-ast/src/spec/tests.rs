@@ -92,6 +92,29 @@ fn ast_sandbox_guard_rejects_unsafe_host_macros_and_std_io_modules_including_ins
         validate_rust_module_sandbox_ast("extern \"C\" { fn system(cmd: *const u8) -> i32; }\n")
             .is_err()
     );
+    for bad_mod_src in [
+        "extern crate std as host_std;\npub fn f() -> u64 { 1 }\n",
+        "mod external_file;\npub fn f() -> u64 { 1 }\n",
+        "#[path = \"/etc/hosts\"]\nmod sneak {}\npub fn f() -> u64 { 1 }\n",
+        "#[path = \"/etc/passwd\"]\nmod sneak;\npub fn f() -> u64 { 1 }\n",
+        "#[cfg_attr(all(), path = \"/etc/hosts\")]\nmod sneak {}\npub fn f() -> u64 { 1 }\n",
+        "mod outer {\n    #![path = \"/etc/hosts\"]\n    pub fn g() -> u64 { 1 }\n}\n",
+        "mod outer { mod nested_external; }\n",
+        "macro_rules! load_ext { () => { extern crate alloc; }; }\n",
+    ] {
+        let err = validate_rust_module_sandbox_ast(bad_mod_src).expect_err(&format!(
+            "module source must be rejected by AST sandbox guard: {bad_mod_src}"
+        ));
+        assert!(
+            err.to_string().contains("sandbox violation"),
+            "unexpected error for `{bad_mod_src}`: {err}"
+        );
+    }
+    // Inline modules without `#[path = ...]` remain valid:
+    validate_rust_module_sandbox_ast(
+        "#[cfg(test)]\nmod inline_tests {\n    pub fn helper() -> u64 { 42 }\n}\n",
+    )
+    .expect("clean inline module without #[path] must remain allowed");
 }
 
 #[test]

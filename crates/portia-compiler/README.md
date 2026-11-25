@@ -24,7 +24,7 @@
 ## 2. Quick Verification & Dyno Commands
 
 ```bash
-# Unit & invariant test suites (Lie coalescing, wire roundtrips, bf16 bisimulation, and < 1e-12 W_V isolation):
+# Unit & invariant test suites (Lie coalescing, wire roundtrips, bf16 bisimulation, < 1e-12 f64 free-fiber W_V isolation, and ~1e-4..1e-2 post-bf16 quantized displacement bounds):
 cargo test -p portia-compiler
 
 # Pure-Rust faer thin-SVD, Clarabel sparse SOCP, EpistemicBus codebook, & Qwen3.5 .safetensors compilation dyno:
