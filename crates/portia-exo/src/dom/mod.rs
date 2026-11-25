@@ -15,8 +15,8 @@ pub use fold_ast::{
 pub use fold_parser::parse_fold_program;
 pub use markdown_ast::{
     normalize_markdown_slug, parse_py_bracket_selector, resolve_py_index, resolve_py_slice,
-    split_markdown_paragraphs, BracketKey, MarkdownDoc, MarkdownSection, MarkdownSectionFrame,
-    PyBracketSelector, ThinkingLensOp,
+    split_markdown_paragraphs, BracketKey, DomEditOutcome, MarkdownDoc, MarkdownSection,
+    MarkdownSectionFrame, PyBracketSelector, ThinkingLensOp,
 };
 pub use snapshot_cursor::{
     compute_collar4_splice_plan, compute_snapshot_replay_plan, pen_spans_to_replay_spans,

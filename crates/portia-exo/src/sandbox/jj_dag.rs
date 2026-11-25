@@ -457,6 +457,13 @@ impl<P: GuestExecPort> JjSandbox<P> {
         &self.checkpoints
     }
 
+    /// Restore persisted per-turn [`SealedCheckpoint`] entries onto the active actor workspace.
+    pub fn restore_checkpoints(&mut self, checkpoints: BTreeMap<TurnId, SealedCheckpoint>) {
+        self.checkpoints = checkpoints.clone();
+        self.checkpoints_by_actor
+            .insert(self.active_actor.clone(), checkpoints);
+    }
+
     /// Return the monotonic `rewind_floor` for `actor_id` (`TurnId(0)` initially; advances across
     /// inbound `MsgSubagent` directives and active `Fork`s so an actor cannot rewind past supervisor
     /// feedback or fork boundaries, `RC-2`).

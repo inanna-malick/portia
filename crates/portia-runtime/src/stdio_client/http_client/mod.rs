@@ -989,7 +989,6 @@ impl HttpInklingWorkerClient {
             return Ok(());
         }
         let resolved = super::launch::resolve_explicit_cartridge_against_roots(cartridge_path);
-        super::mount_state::validate_explicit_cartridge_path(&resolved)?;
         let (grammars, banks) = super::pipes::load_manifest_mode_grammars_and_banks(&resolved)?;
         self.manifest_mode_grammars = grammars;
         self.mounted_cartridge = MountedCartridgeState::LoadedManifest {

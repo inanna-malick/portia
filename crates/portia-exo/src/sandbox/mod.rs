@@ -14,9 +14,12 @@ pub use combinators::{
 };
 pub use guest_client::{ContainerGuestClient, PendingRequestCancelGuard};
 pub use guest_exec::{
-    compute_repo_hash16, execute_guest_op, exo_control_root_for_repo, run_guest_stdio_main,
-    InProcessGuestPort, ObservationBudgeter, EDIT_CONTEXT_RADIUS_LINES, MAX_OBSERVATION_BYTES,
-    MAX_READ_TOTAL_PAYLOAD_BYTES, MAX_SINGLE_READ_LINE_BYTES,
+    archive_vcs_replay_tar_gz, compute_repo_hash16, execute_guest_op, exo_control_root_for_repo,
+    export_clean_workspace_patch, list_local_jj_op_log_ids, preinit_reset_workspace,
+    restore_local_jj_op_and_checkout, restore_vcs_replay_tar_gz, run_guest_stdio_main,
+    sanitize_unified_git_patch, try_run_guest_one_shot_cli, InProcessGuestPort,
+    ObservationBudgeter, EDIT_CONTEXT_RADIUS_LINES, EXIT_CODE_MISSING_JJ_DIR,
+    MAX_OBSERVATION_BYTES, MAX_READ_TOTAL_PAYLOAD_BYTES, MAX_SINGLE_READ_LINE_BYTES,
 };
 pub use guest_protocol::{
     ExecOutput, GuestBashRequest, GuestEnvelope, GuestExecPort, GuestOp, GuestOpReply,

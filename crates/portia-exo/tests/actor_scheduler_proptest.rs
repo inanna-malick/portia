@@ -421,11 +421,29 @@ impl WorkerTransport for ExactPythonModelShadowWorker {
         dst_role_bank: Option<CartridgeBank>,
         reprefill_spans: Vec<ReplaySuffixSpan>,
     ) -> RuntimeResult<ClonedKvSlotOutcome> {
+        if src_slot == dst_slot && reprefill_spans.is_empty() && dst_role_bank.is_none() {
+            let existed = self.slots.contains_key(src_slot);
+            let seq_len = self.slots.get(src_slot).map_or(0, |s| s.tokens.len());
+            return Ok(ClonedKvSlotOutcome {
+                src_kv_slot: src_slot.to_string(),
+                dst_kv_slot: dst_slot.to_string(),
+                existed,
+                reprefilled: false,
+                seq_len,
+            });
+        }
         let existed = self.slots.contains_key(src_slot) || !reprefill_spans.is_empty();
-        let tokens: Vec<u32> = reprefill_spans
-            .iter()
-            .flat_map(|s| s.token_ids.iter().copied())
-            .collect();
+        let tokens: Vec<u32> = if !reprefill_spans.is_empty() {
+            reprefill_spans
+                .iter()
+                .flat_map(|s| s.token_ids.iter().copied())
+                .collect()
+        } else {
+            self.slots
+                .get(src_slot)
+                .map(|s| s.tokens.clone())
+                .unwrap_or_default()
+        };
         let seq_len = tokens.len();
         self.slots.insert(
             dst_slot.to_string(),
@@ -2206,5 +2224,205 @@ async fn organ_welds_plate24b_explicit_verify_reviewer_fork_replay_tape_breakpoi
             .wire_body
             .contains(".exo_spill/scaffold.diff"),
         "oversized @scaffold diff must spill to .exo_spill/scaffold.diff"
+    );
+}
+
+#[tokio::test]
+async fn resume_persisted_root_preserves_context_tree_monotonic_turn_id_and_warm_vs_cold_kv() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    init_git_repo(dir.path(), &[("src/val.py", "VAL = 1\n")]);
+
+    let sb_initial = JjSandbox::init_or_attach(
+        InProcessGuestPort::new(dir.path()),
+        WorkspaceLease::default(),
+    )
+    .await
+    .expect("init sb");
+
+    let mut worker = ExactPythonModelShadowWorker::new_byte_bpe();
+    worker.push_json(
+        "root",
+        ExoChannel::Edit,
+        &single_edit("src/val.py", "VAL = 1", "VAL = 2"),
+    );
+    worker.push_json("root", ExoChannel::Commit, &commit_true("set VAL = 2"));
+
+    let mut pause_cfg = ActorSchedulerConfig {
+        max_total_turns: 16,
+        ..ActorSchedulerConfig::default()
+    };
+    pause_cfg.resource_profile.breakpoints.pause_every_turns = 2;
+
+    let mut sched1 = ActorScheduler::boot_root(
+        &mut worker,
+        sb_initial,
+        "Update VAL to 3 after checkpointing VAL = 2.",
+        TmlReasoningEffort::XHigh099,
+        pause_cfg.clone(),
+        777,
+        Arc::new(BytePlusOneBpeEncoder),
+    )
+    .await
+    .expect("boot_root");
+
+    let r1 = sched1.run_until_root_done(&mut worker).await.expect("run 2 turns");
+    assert_eq!(r1.total_turns_executed, 2);
+    assert!(matches!(
+        r1.paused_at_checkpoint,
+        Some(portia_exo::CheckpointPauseReason::Periodic { turns_executed: 2 })
+    ));
+
+    let persisted_root = sched1
+        .node(&ActorNodeId::root())
+        .expect("root node")
+        .episode
+        .clone();
+    let saved_checkpoints = sched1.sandbox().checkpoints().clone();
+    assert_eq!(saved_checkpoints.len(), 1);
+    let sb_after_pause = sched1.into_sandbox();
+    let warm_tokens_before = worker.slots.get("root").expect("warm root slot").tokens.clone();
+
+    // 1. Warm resume (`warm_kv_already_live == true`) with an appended operator directive tail node:
+    //    preserves existing `ContextTree` `TurnRecord`s (`t0`, `t1`), monotonic next `TurnId(2)` &
+    //    `global_step == 2`, and prefills ONLY the appended tail without wiping warm KV!
+    let mut warm_state = persisted_root.clone();
+    let directive_body = "[operator directive]\nSet VAL = 3 and verify.";
+    let directive_hdr_bpe = BytePlusOneBpeEncoder.encode_plain("operator_directive").unwrap();
+    let directive_body_bpe = BytePlusOneBpeEncoder.encode_plain(directive_body).unwrap();
+    let directive_tokens = portia_exo::FramedWireTokens::frame_exo_role_obs(
+        ExoRoleEnvelope::Parent,
+        &directive_hdr_bpe,
+        &directive_body_bpe,
+    );
+    warm_state.context_tree.children.push(portia_core::hylo::RoseTree {
+        label: portia_exo::ContextNode::FoldedSection {
+            title: "operator_directive".to_string(),
+            markdown_body: directive_body.to_string(),
+            wire_text: directive_body.to_string(),
+            tokens: directive_tokens.clone(),
+            post_node_snapshot: None,
+        },
+        children: Vec::new(),
+    });
+
+    worker.push_json(
+        "root",
+        ExoChannel::Edit,
+        &single_edit("src/val.py", "VAL = 2", "VAL = 3"),
+    );
+
+    let mut resume_cfg_warm = pause_cfg.clone();
+    resume_cfg_warm.resource_profile.breakpoints.pause_every_turns = 1;
+
+    let mut sched_warm = ActorScheduler::resume_persisted_root(
+        &mut worker,
+        sb_after_pause,
+        warm_state,
+        r1.total_turns_executed,
+        resume_cfg_warm,
+        777,
+        Arc::new(BytePlusOneBpeEncoder),
+        true,
+    )
+    .await
+    .expect("warm resume_persisted_root");
+
+    let warm_slot_after_boot = worker.slots.get("root").expect("warm slot retained");
+    assert_eq!(
+        warm_slot_after_boot.tokens.len(),
+        warm_tokens_before.len() + directive_tokens.len(),
+        "warm resume must retain existing KV prefix and prefill only newly appended tail tokens"
+    );
+    assert_eq!(
+        &warm_slot_after_boot.tokens[..warm_tokens_before.len()],
+        warm_tokens_before.as_slice()
+    );
+
+    let r2 = sched_warm
+        .run_until_root_done(&mut worker)
+        .await
+        .expect("step t2 on warm resume");
+    assert_eq!(r2.total_turns_executed, 3);
+    assert_eq!(r2.turn_records.len(), 1);
+    assert_eq!(r2.turn_records[0].global_step, 2);
+    assert_eq!(r2.turn_records[0].turn_id, TurnId(2));
+
+    let cold_persisted_state = sched_warm
+        .node(&ActorNodeId::root())
+        .expect("root node after t2")
+        .episode
+        .clone();
+    let expected_cold_tape = flatten_token_tape(&cold_persisted_state.context_tree);
+
+    // 2. Cold resume (`warm_kv_already_live == false`) on a brand-new `ExactPythonModelShadowWorker`
+    //    + freshly attached `JjSandbox` with `restore_checkpoints`: replays `flatten_token_tape`
+    //    via `prefill_token_batches`, keeps `Rewind` to `t1` legal via restored checkpoints,
+    //    and continues cleanly from `TurnId(3)` (`global_step == 3`)!
+    let mut fresh_sb = JjSandbox::init_or_attach(
+        InProcessGuestPort::new(dir.path()),
+        WorkspaceLease::default(),
+    )
+    .await
+    .expect("re-attach sb");
+    fresh_sb.restore_checkpoints(saved_checkpoints);
+
+    let mut cold_worker = ExactPythonModelShadowWorker::new_byte_bpe();
+    cold_worker.push_text(
+        "root",
+        ExoChannel::Python,
+        "import src.val; assert src.val.VAL == 3\n",
+    );
+    cold_worker.push_json(
+        "root",
+        ExoChannel::Respond,
+        &respond_ok("updated VAL to 3", &["src/val.py"]),
+    );
+
+    let mut finish_cfg = ActorSchedulerConfig {
+        max_total_turns: 16,
+        ..ActorSchedulerConfig::default()
+    };
+    finish_cfg.resource_profile.breakpoints.pause_every_turns = 0;
+
+    let mut sched_cold = ActorScheduler::resume_persisted_root(
+        &mut cold_worker,
+        fresh_sb,
+        cold_persisted_state,
+        r2.total_turns_executed,
+        finish_cfg,
+        777,
+        Arc::new(BytePlusOneBpeEncoder),
+        false,
+    )
+    .await
+    .expect("cold resume_persisted_root");
+
+    assert_eq!(
+        sched_cold
+            .node(&ActorNodeId::root())
+            .unwrap()
+            .episode
+            .epistemic
+            .sealed_checkpoints_available,
+        1,
+        "restore_checkpoints must keep sealed checkpoints available across cold resume"
+    );
+    let replayed_slot = cold_worker.slots.get("root").expect("replayed root slot");
+    assert_eq!(replayed_slot.tokens.len(), expected_cold_tape.total_tokens);
+
+    let r3 = sched_cold
+        .run_until_root_done(&mut cold_worker)
+        .await
+        .expect("finish episode after cold resume");
+    assert!(matches!(r3.root_status, ActorRunStatus::Completed { .. }));
+    assert_eq!(r3.total_turns_executed, 5);
+    assert_eq!(r3.turn_records.len(), 2);
+    assert_eq!(r3.turn_records[0].global_step, 3);
+    assert_eq!(r3.turn_records[0].turn_id, TurnId(3));
+    assert_eq!(r3.turn_records[1].global_step, 4);
+    assert_eq!(r3.turn_records[1].turn_id, TurnId(4));
+    assert_eq!(
+        portia_exo::scheduler::count_turn_records_in_tree(&r3.final_root_context_tree),
+        5
     );
 }

@@ -2,7 +2,9 @@
 //! legacy single-layer capture merging, and Nix/CUDA library path setup for
 //! [`super::StdioQwenWorkerClient`].
 
-use super::mount_state::{MountedCartridgeState, RuntimeProvenance};
+use super::mount_state::{
+    is_unpatched_base_cartridge_sentinel, MountedCartridgeState, RuntimeProvenance,
+};
 use super::protocol::{
     CaptureRequest, CapturedLayerState, ClonedKvSlotOutcome, ConsumeTokenOutcome,
     GeneratedDeflatedSiblingsOutcome, GeneratedSpanOutcome, InactiveSlotsPagedOutcome,
@@ -11,7 +13,7 @@ use super::protocol::{
 };
 use super::StdioQwenWorkerClient;
 use crate::error::{Result, WorkerFatalError, WorkerLaunchError};
-use portia_compiler::wire::WireSiteCartridgeManifestJson;
+use portia_compiler::model_identity::{inspect_cartridge, InspectedCartridge, WorkerLaunchOptions};
 use portia_compiler::wire_layer::LayerMap;
 use portia_core::coords::VisitStepIndex;
 use portia_core::exo::{
@@ -25,7 +27,6 @@ use portia_core::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read};
-use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::process::{ChildStderr, ChildStdout, Command};
 use std::sync::mpsc::{self, Receiver};
@@ -152,64 +153,57 @@ pub(super) fn apply_runtime_ld_library_path(cmd: &mut Command) {
     }
 }
 
-/// Runtime-local site-aware manifest probe delegating directly to
-/// [`portia_compiler::wire::WireSiteCartridgeManifestJson`] (`ADR-03`).
-#[derive(Debug, Clone)]
-pub(super) struct SiteAwareCartridgeProbe(pub(super) WireSiteCartridgeManifestJson);
-
-impl Deref for SiteAwareCartridgeProbe {
-    type Target = WireSiteCartridgeManifestJson;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl SiteAwareCartridgeProbe {
-    pub(super) fn from_json_str(
-        raw: &str,
-    ) -> std::result::Result<Self, portia_compiler::error::V2CompilerError> {
-        WireSiteCartridgeManifestJson::from_json_str(raw).map(Self)
-    }
-
-    pub(super) fn model_family(
-        &self,
-    ) -> std::result::Result<Option<&str>, portia_compiler::error::V2CompilerError> {
-        self.0.model_family()
-    }
-
-    pub(super) fn has_nonzero_visit_sites(&self) -> bool {
-        self.0.permanent_static.keys().any(|k| k.visit.get() > 0)
-            || self
-                .0
-                .banks
-                .values()
-                .flat_map(|sites| sites.keys())
-                .any(|k| k.visit.get() > 0)
-    }
-
-    pub(super) fn available_banks(&self) -> BTreeSet<CartridgeBank> {
-        self.0.banks.keys().map(|k| k.bank()).collect()
-    }
-}
-
 pub(super) fn load_manifest_mode_grammars_and_banks(
     cartridge_path: &Path,
 ) -> Result<(BTreeMap<Mode, GrammarCartridgeSpec>, BTreeSet<CartridgeBank>)> {
-    let raw = std::fs::read_to_string(cartridge_path).map_err(|source| {
-        WorkerLaunchError::CartridgeReadFailed {
+    if is_unpatched_base_cartridge_sentinel(cartridge_path) {
+        return Ok((BTreeMap::new(), BTreeSet::new()));
+    }
+    if !cartridge_path.exists() {
+        return Err(WorkerLaunchError::CartridgeNotFound {
             path: cartridge_path.to_path_buf(),
-            source,
         }
-    })?;
-    let probe = SiteAwareCartridgeProbe::from_json_str(&raw).map_err(|err| {
-        WorkerLaunchError::InvalidCartridgeManifest {
+        .into());
+    }
+    if !cartridge_path.is_file() {
+        return Err(WorkerLaunchError::CartridgeNotRegularFile {
             path: cartridge_path.to_path_buf(),
-            detail: err.to_string(),
         }
-    })?;
-    let banks = probe.available_banks();
-    Ok((probe.0.mode_grammars, banks))
+        .into());
+    }
+    let inspect_opts = WorkerLaunchOptions {
+        model_family: None,
+        allow_cartridge_model_mismatch: true,
+        trace_jsonl: None,
+    };
+    let inspected =
+        inspect_cartridge("unverified", cartridge_path, &inspect_opts).map_err(|err| {
+            let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err.as_ref());
+            while let Some(cause) = cur {
+                if let Some(io_err) = cause.downcast_ref::<std::io::Error>() {
+                    return WorkerLaunchError::CartridgeReadFailed {
+                        path: cartridge_path.to_path_buf(),
+                        source: std::io::Error::new(io_err.kind(), io_err.to_string()),
+                    };
+                }
+                cur = cause.source();
+            }
+            WorkerLaunchError::InvalidCartridgeManifest {
+                path: cartridge_path.to_path_buf(),
+                detail: format!("{err:#}"),
+            }
+        })?;
+    match inspected {
+        InspectedCartridge::UnpatchedBase { .. } => Ok((BTreeMap::new(), BTreeSet::new())),
+        InspectedCartridge::Layer { manifest, .. } => {
+            let banks = manifest.banks.keys().map(|k| k.bank()).collect();
+            Ok((manifest.mode_grammars, banks))
+        }
+        InspectedCartridge::Site { manifest, .. } => {
+            let banks = manifest.banks.keys().map(|k| k.bank()).collect();
+            Ok((manifest.mode_grammars, banks))
+        }
+    }
 }
 
 pub(super) fn merge_legacy_capture(

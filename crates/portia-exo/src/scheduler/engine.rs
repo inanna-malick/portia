@@ -8,8 +8,8 @@
 use super::boot::{
     boot_cached_clone_child, boot_doorway_fresh_child, boot_root_actor_slot,
     build_subagent_charter_with_bpe, count_turn_records_in_tree, encode_plain_internal,
-    prefill_framed_tokens_or_fallback, resolve_fold_pin_cache, validate_disjoint_sibling_leases,
-    DoorwayCharter,
+    extract_clause_token_spans, prefill_framed_tokens_or_fallback, resolve_fold_pin_cache,
+    validate_disjoint_sibling_leases, DoorwayCharter,
 };
 use super::bpe_encoder::PlainBpeEncoder;
 use super::{
@@ -42,8 +42,9 @@ use crate::types::{
 use portia_core::exo::{
     Collar4SpliceWireSpec, ExoAnchorKind, ExoChannel, ExoDeflatedSiblingsRequest, ExoForkKind,
     ExoRoleEnvelope, ExoSpliceRegime, FramedWireTokens, KvSlotId, ParquetSafetensorsBundlePaths,
-    SnapshotId, TmlReasoningEffort, Visit41DeflationWireSpec, DEFAULT_DEFLATED_SIBLING_GAMMA,
-    DEFAULT_DEFLATED_SIBLING_STEM_TOKENS, DEFAULT_MAX_RUT_LAG, MAX_DEFLATED_SIBLINGS,
+    ReplaySuffixSpan, SnapshotId, TmlReasoningEffort, Visit41DeflationWireSpec,
+    DEFAULT_DEFLATED_SIBLING_GAMMA, DEFAULT_DEFLATED_SIBLING_STEM_TOKENS, DEFAULT_MAX_RUT_LAG,
+    MAX_DEFLATED_SIBLINGS,
 };
 use portia_core::hylo::RoseTree;
 use portia_core::machine::{
@@ -917,6 +918,112 @@ struct PreparedActorTurn {
     turn_spec: ExoIsaTurnRequestSpec,
 }
 
+fn coalesce_replay_spans(raw: &[ReplaySuffixSpan]) -> Vec<ReplaySuffixSpan> {
+    let mut coalesced: Vec<ReplaySuffixSpan> = Vec::with_capacity(raw.len());
+    for span in raw {
+        if span.token_ids.is_empty() {
+            continue;
+        }
+        if let Some(last) = coalesced.last_mut() {
+            if last.bank == span.bank && last.pen == span.pen {
+                last.token_ids.extend_from_slice(&span.token_ids);
+                continue;
+            }
+        }
+        coalesced.push(span.clone());
+    }
+    coalesced
+}
+
+fn slice_replay_spans_from_token_offset(
+    spans: &[ReplaySuffixSpan],
+    skip_tokens: usize,
+) -> Vec<ReplaySuffixSpan> {
+    let mut remaining_skip = skip_tokens;
+    let mut tail = Vec::new();
+    for span in spans {
+        if remaining_skip >= span.token_ids.len() {
+            remaining_skip -= span.token_ids.len();
+            continue;
+        }
+        if remaining_skip > 0 {
+            tail.push(ReplaySuffixSpan {
+                bank: span.bank,
+                pen: span.pen,
+                token_ids: span.token_ids[remaining_skip..].to_vec(),
+            });
+            remaining_skip = 0;
+        } else {
+            tail.push(span.clone());
+        }
+    }
+    coalesce_replay_spans(&tail)
+}
+
+fn prefill_replay_span_or_fallback<W: WorkerTransport + ?Sized>(
+    worker: &mut W,
+    span: &ReplaySuffixSpan,
+    disposition: KvPrefillDisposition,
+) -> Result<(), SchedulerError> {
+    if span.token_ids.is_empty() {
+        return Ok(());
+    }
+    match worker.prefill_token_batches(
+        span.bank,
+        span.pen,
+        std::slice::from_ref(&span.token_ids),
+        disposition,
+    ) {
+        Ok(()) => Ok(()),
+        Err(RuntimeError::WorkerFatal(WorkerFatalError::UnsupportedTokenBatchReplay)) => {
+            worker.prefill(
+                span.bank,
+                span.pen,
+                LotlNormalizedWireChunk::from_user_prompt_envelope(format!(
+                    "<replay_span len={}>",
+                    span.token_ids.len()
+                )),
+                disposition,
+                &CaptureRequest::none(),
+            )?;
+            Ok(())
+        }
+        Err(other) => Err(other.into()),
+    }
+}
+
+fn infer_goal_clause_spans_if_empty(
+    state: &mut ExoEpisodeState,
+    bpe_encoder: &dyn PlainBpeEncoder,
+) {
+    if !state.clause_token_spans.is_empty() {
+        return;
+    }
+    let mut prefix_len = 0usize;
+    for child in &state.context_tree.children {
+        match &child.label {
+            ContextNode::Byte0System { tokens, .. } => {
+                prefix_len = prefix_len.saturating_add(tokens.len());
+            }
+            ContextNode::UserGoal {
+                wire_text, tokens, ..
+            } => {
+                state.clause_token_spans =
+                    extract_clause_token_spans(prefix_len.saturating_add(2), wire_text, bpe_encoder);
+                let _ = tokens;
+                return;
+            }
+            ContextNode::RootSession
+            | ContextNode::TurnRecord(_)
+            | ContextNode::FoldedSection { .. }
+            | ContextNode::PinnedFileExcerpt { .. } => {
+                prefix_len =
+                    prefix_len.saturating_add(flatten_token_tape(child).total_tokens);
+            }
+        }
+    }
+}
+
 impl<P: GuestExecPort> ActorScheduler<P> {
     /// Boot the root actor on `worker` + `sandbox` and construct an [`ActorScheduler`].
     pub async fn boot_root<W: WorkerTransport + ?Sized>(
@@ -997,6 +1104,178 @@ impl<P: GuestExecPort> ActorScheduler<P> {
             turn_records: Vec::new(),
             total_turns_executed: 0,
             turns_at_last_pause: 0,
+            last_checkpoint_pause: None,
+            step_pause_events: Vec::new(),
+            capture_request: CaptureRequest::none(),
+            deflation_vault_dir: None,
+            last_turn_pre_state: None,
+            last_turn_tokens: Vec::new(),
+        })
+    }
+
+    /// Resume an [`ActorScheduler`] directly from a persisted root [`ExoEpisodeState`]
+    /// (preserving existing `ContextTree` `TurnRecord`s, monotonic next `TurnId`, and
+    /// `ExoEpistemicState` with zero prompt-stuffing or `ContextTree` resets).
+    ///
+    /// - When `warm_kv_already_live == true`: selects `root_kv_slot` without resetting the warm
+    ///   VRAM KV cache, prefilling only any newly appended tail spans beyond the live slot's
+    ///   current `seq_len`.
+    /// - When `warm_kv_already_live == false`: resets `root_kv_slot` and replays
+    ///   `flatten_token_tape(&persisted_state.context_tree).spans` via `prefill_token_batches`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn resume_persisted_root<W: WorkerTransport + ?Sized>(
+        worker: &mut W,
+        mut sandbox: JjSandbox<P>,
+        mut persisted_state: ExoEpisodeState,
+        prior_turns_executed: u32,
+        config: ActorSchedulerConfig,
+        base_seed: u64,
+        bpe_encoder: Arc<dyn PlainBpeEncoder>,
+        warm_kv_already_live: bool,
+    ) -> Result<Self, SchedulerError> {
+        let root_actor = sandbox.lease().actor_id.clone();
+        let root_id = ActorNodeId(root_actor.clone());
+        let root_slot = config.resolve_actor_kv_slot(&root_id);
+        let root_lease = sandbox.lease().clone();
+        let access_mode = if root_lease.read_only {
+            SessionAccessMode::ReadOnly
+        } else {
+            SessionAccessMode::ReadWrite
+        };
+
+        sandbox.select_actor(&root_actor)?;
+        let initial_scaffold = sandbox.actor_effective_commit(&root_actor).await?;
+
+        let collapsible = count_turn_records_in_tree(&persisted_state.context_tree);
+        let max_next_turn_id = persisted_state
+            .context_tree
+            .children
+            .iter()
+            .filter_map(|child| match &child.label {
+                ContextNode::TurnRecord(rec) => Some(rec.turn_id.0.saturating_add(1)),
+                ContextNode::RootSession
+                | ContextNode::Byte0System { .. }
+                | ContextNode::UserGoal { .. }
+                | ContextNode::FoldedSection { .. }
+                | ContextNode::PinnedFileExcerpt { .. } => None,
+            })
+            .max()
+            .unwrap_or(0);
+
+        persisted_state.epistemic.access_mode = access_mode;
+        persisted_state.epistemic.actor_role = crate::automaton::ExoActorRole::RootSupervisor;
+        persisted_state.epistemic.has_writable_paths = root_lease.has_writable_paths();
+        persisted_state.epistemic.active_children = 0;
+        persisted_state.epistemic.has_suspended_children = false;
+        persisted_state.epistemic.collapsible_turns = collapsible;
+        persisted_state.epistemic.turns_elapsed = persisted_state
+            .epistemic
+            .turns_elapsed
+            .max(collapsible)
+            .max(max_next_turn_id);
+        persisted_state.epistemic.sealed_checkpoints_available =
+            sandbox.rewindable_checkpoints_count();
+        infer_goal_clause_spans_if_empty(&mut persisted_state, bpe_encoder.as_ref());
+        persisted_state.apply_resource_profile(&config.resource_profile);
+
+        if !warm_kv_already_live {
+            crate::dom::snapshot_cursor::clear_all_tree_snapshots(
+                &mut persisted_state.context_tree,
+            );
+            persisted_state.epistemic.pending_kv_rollback = false;
+            persisted_state.epistemic.pending_kv_splice = None;
+            persisted_state.epistemic.pending_snapshot_replay = None;
+        }
+
+        let tape = flatten_token_tape(&persisted_state.context_tree);
+        let coalesced_spans = coalesce_replay_spans(&tape.spans);
+        persisted_state.epistemic.context_pressure = classify_context_pressure(
+            tape.total_tokens,
+            persisted_state.epistemic.turns_elapsed,
+            persisted_state.epistemic.collapsible_turns,
+            persisted_state.epistemic.consecutive_folds,
+            config.soft_fold_context_tokens,
+            config.hard_fold_context_tokens,
+        );
+
+        let mut lru_gpu_slots = vec![root_slot.clone()];
+        let max_gpu = config.max_concurrent_gpu_slots.max(1);
+        lru_gpu_slots.truncate(max_gpu);
+        worker.page_inactive_slots(lru_gpu_slots.clone())?;
+        worker.select_kv_slot(root_slot.as_str());
+
+        if warm_kv_already_live {
+            if let Ok(probe) = worker.clone_kv_slot_with_role(
+                root_slot.as_str(),
+                root_slot.as_str(),
+                None,
+                Vec::new(),
+            ) {
+                if probe.existed && probe.seq_len > 0 && probe.seq_len < tape.total_tokens {
+                    let tail_spans =
+                        slice_replay_spans_from_token_offset(&coalesced_spans, probe.seq_len);
+                    for span in &tail_spans {
+                        prefill_replay_span_or_fallback(
+                            worker,
+                            span,
+                            KvPrefillDisposition::AppendIntraTurnKv,
+                        )?;
+                    }
+                }
+            }
+        } else {
+            worker.reset_session()?;
+            for (idx, span) in coalesced_spans.iter().enumerate() {
+                let disp = if idx == 0 {
+                    KvPrefillDisposition::ResetSessionKv
+                } else {
+                    KvPrefillDisposition::AppendIntraTurnKv
+                };
+                prefill_replay_span_or_fallback(worker, span, disp)?;
+            }
+        }
+
+        let initial_root_episode_state = persisted_state.clone();
+        let root_replay_tape = initial_replay_tape_for_episode(&persisted_state);
+
+        let mut nodes = BTreeMap::new();
+        nodes.insert(
+            root_id.clone(),
+            ActorNodeState {
+                id: root_id.clone(),
+                parent: None,
+                depth: 0,
+                kv_slot: root_slot,
+                fork_kind: ExoForkKind::Subtasks,
+                lease: root_lease,
+                episode: persisted_state,
+                status: ActorRunStatus::Runnable,
+                inbound_mailbox: Vec::new(),
+                active_children: Vec::new(),
+                completed_unmerged_children: Vec::new(),
+                last_rebased_scaffold_commit: initial_scaffold,
+                supervisor_awake_turn_budget: 0,
+                charter: None,
+                boot_splice_outcome: None,
+                cycle_detector: TurnCycleDetector::default(),
+                replay_tape: root_replay_tape,
+                last_l23_clause_attn_mass: Vec::new(),
+            },
+        );
+
+        Ok(Self {
+            config,
+            base_seed,
+            root_id: root_id.clone(),
+            initial_root_episode_state,
+            sandbox,
+            bpe_encoder,
+            nodes,
+            spawn_order: vec![root_id],
+            lru_gpu_slots,
+            turn_records: Vec::new(),
+            total_turns_executed: prior_turns_executed,
+            turns_at_last_pause: prior_turns_executed,
             last_checkpoint_pause: None,
             step_pause_events: Vec::new(),
             capture_request: CaptureRequest::none(),
@@ -1701,7 +1980,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                 }
                 ForkBootMode::CachedClone { boot_trim_script } => {
                     self.touch_gpu_slots(worker, &[child_slot.clone(), parent_slot.clone()])?;
-                    boot_cached_clone_child(
+                    let outcome = boot_cached_clone_child(
                         worker,
                         &mut self.sandbox,
                         &parent_slot,
@@ -1718,7 +1997,9 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                         initial_posture,
                         self.bpe_encoder.as_ref(),
                     )
-                    .await?
+                    .await?;
+                    let boot_splice = outcome.lineage.boot_splice_outcome().cloned();
+                    (outcome.state, boot_splice)
                 }
             };
             child_episode.epistemic.has_writable_paths = child_lease.has_writable_paths();

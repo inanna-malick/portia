@@ -1919,7 +1919,8 @@ fn ensure_tracked_tree_files_materialized_on_disk(
 }
 
 fn op_finalize_to_git_head(repo_root: &Path) -> VcsResult<VcsGuestReply> {
-    let (mut ws, repo, wc_commit) =
+    let ctl_root = exo_control_root_for_repo(repo_root);
+    let (mut ws, mut repo, mut wc_commit) =
         snapshot_workspace(repo_root, repo_root, &NothingMatcher, true)?;
     if wc_commit.has_conflict() {
         return Err("cannot finalize_to_git_head with conflicted root working copy".to_string());
@@ -1927,13 +1928,57 @@ fn op_finalize_to_git_head(repo_root: &Path) -> VcsResult<VcsGuestReply> {
     let final_commit = effective_commit_for_wc(&repo, &wc_commit)?;
     let final_sha = final_commit.id().hex();
 
-    let secondary_workspaces: Vec<WorkspaceNameBuf> = repo
-        .view()
-        .wc_commit_ids()
-        .keys()
-        .filter(|name| name.as_str() != WorkspaceName::DEFAULT.as_str())
-        .cloned()
-        .collect();
+    // Determine whether root `@` / `@-` has any tracked diff against `exo_base_rev` (or Git `HEAD`).
+    // When root is clean, preserve secondary `jj` workspaces and `/tmp/exo_ctl/<hash16>/ws/*` /
+    // `.exo_workspaces/*` on disk (snapshotting them first) so `export_clean_workspace_patch` can
+    // salvage unmerged child edits!
+    let base_rev_opt = open_git_repo_lenient(repo_root).ok().and_then(|git_repo| {
+        let saved = std::fs::read_to_string(git_repo.path().join("info/exo_base_rev"))
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit()));
+        saved.or_else(|| git_repo.head_id().ok().map(|id| id.detach().to_hex().to_string()))
+    });
+    let root_has_diff = match base_rev_opt
+        .as_deref()
+        .and_then(|rev| load_commit_ensuring_imported(&repo, rev, "exo_base_rev").ok())
+    {
+        Some(base_c) => base_c.tree_id() != final_commit.tree_id(),
+        None => {
+            final_commit.id() != repo.store().root_commit_id()
+                && !final_commit.is_empty(repo.as_ref()).unwrap_or(true)
+        }
+    };
+
+    if !root_has_diff {
+        for parent_cand in [repo_root.join(".exo_workspaces"), ctl_root.join("ws")] {
+            if let Ok(rd) = std::fs::read_dir(&parent_cand) {
+                for entry in rd.flatten() {
+                    let p = entry.path();
+                    if p.is_dir() && p.join(".jj").is_dir() {
+                        let _ = snapshot_workspace(repo_root, &p, &NothingMatcher, true);
+                    }
+                }
+            }
+        }
+        if let Ok(reloaded) = ws.repo_loader().load_at_head() {
+            repo = reloaded;
+            if let Ok(reloaded_wc) = workspace_wc_commit(&repo, WorkspaceName::DEFAULT) {
+                wc_commit = reloaded_wc;
+            }
+        }
+    }
+
+    let secondary_workspaces: Vec<WorkspaceNameBuf> = if root_has_diff {
+        repo.view()
+            .wc_commit_ids()
+            .keys()
+            .filter(|name| name.as_str() != WorkspaceName::DEFAULT.as_str())
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
     let exo_bookmarks: Vec<String> = repo
         .view()
         .local_bookmarks()
@@ -2005,9 +2050,10 @@ fn op_finalize_to_git_head(repo_root: &Path) -> VcsResult<VcsGuestReply> {
         .map_err(|e| vcs_err("load finalized tree", e))?;
     ensure_tracked_tree_files_materialized_on_disk(repo_root, &final_tree)?;
 
-    let ctl_root = exo_control_root_for_repo(repo_root);
-    let _ = std::fs::remove_dir_all(repo_root.join(".exo_workspaces"));
-    let _ = std::fs::remove_dir_all(ctl_root.join("ws"));
+    if root_has_diff {
+        let _ = std::fs::remove_dir_all(repo_root.join(".exo_workspaces"));
+        let _ = std::fs::remove_dir_all(ctl_root.join("ws"));
+    }
 
     Ok(VcsGuestReply::CommitSha(final_sha))
 }
