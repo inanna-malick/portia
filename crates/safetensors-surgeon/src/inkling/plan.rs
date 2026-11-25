@@ -1,10 +1,13 @@
 //! High-level `Inkling-2-Mini` (`Inkling2Loop`) 3D MoE widening and untied vocabulary
 //! patch planner lowering into a streaming [`CheckpointPatchPlan`].
 
+use crate::inkling::alcove::{
+    lower_l23_attention_geodesic_patch, verify_modula_vocab_patch_norms,
+    L23AttentionGeodesicPatchSpec,
+};
 use crate::inkling::mxfp8::{quantize_mxfp8_1x32_into, MXFP8_BLOCK_SIZE, MXFP8_NEUTRAL_SCALE_E8M0};
 use crate::inkling::tokenizer::{INKLING_IMAGE_TOKEN_ID, INKLING_UNPADDED_VOCAB_SIZE};
-use crate::mmap;
-use crate::read::{discover, regular_file, INDEX};
+use crate::read::load_checkpoint_headers;
 use crate::{
     CheckpointPatchPlan, ConfigNumExpertsUpdate, OutputStrategy, RawSliceFill, RowFill,
     SurgeonError, TensorEdit,
@@ -229,6 +232,10 @@ pub struct InklingMoEWidenPlan {
     pub target_layers: Vec<InklingLayerExpertSpec>,
     /// Untied `embed` / optional `unembed` row replacements (`token_id < 200_058`, `token_id != 200_054`).
     pub vocab_patches: Vec<VocabRowPatchSpec>,
+    /// Verify Modula hypersphere norms ($\|\mathbf{w}_E\|_2 = \sqrt{d}$, $\|\mathbf{w}_U\|_2 = 1.0$) on `vocab_patches`.
+    pub enforce_modula_vocab_norms: bool,
+    /// Optional zero-widening `L23` geodesic attention (`sink_proj` + `o_proj.gate_proj`) row patches.
+    pub l23_attention_patch: Option<L23AttentionGeodesicPatchSpec>,
     /// Update `config.json` `num_local_experts` / `n_routed_experts` when `added_experts > 0`.
     pub update_config_num_experts: bool,
     pub output_strategy: OutputStrategy,
@@ -247,9 +254,18 @@ impl InklingMoEWidenPlan {
             dead_router_bias: -1.0,
             target_layers: Vec::new(),
             vocab_patches: Vec::new(),
+            enforce_modula_vocab_norms: false,
+            l23_attention_patch: None,
             update_config_num_experts: true,
             output_strategy: OutputStrategy::default(),
         }
+    }
+
+    /// Enable or disable exact Modula hypersphere norm verification on `vocab_patches`.
+    #[must_use]
+    pub const fn with_modula_vocab_norms(mut self, enforce: bool) -> Self {
+        self.enforce_modula_vocab_norms = enforce;
+        self
     }
 
     /// Inspect `checkpoint_dir` shard headers (without loading tensor payloads) and lower into a
@@ -270,35 +286,6 @@ struct ResolvedLayerKeys {
     dn_data: String,
     dn_scale: Option<String>,
     per_expert_aux: Vec<String>,
-}
-
-pub(super) fn load_checkpoint_headers(
-    checkpoint_dir: &Path,
-) -> Result<BTreeMap<String, TensorInfo>, SurgeonError> {
-    let (index, weight_map, shard_names) = discover(checkpoint_dir)?;
-    let mut all_tensors = BTreeMap::new();
-    let mut owners = BTreeMap::new();
-    for filename in shard_names {
-        let path = checkpoint_dir.join(&filename);
-        regular_file(&path)?;
-        let (_, metadata) = mmap::read_metadata(&path)?;
-        for (name, info) in metadata.tensors() {
-            if owners.insert(name.clone(), filename.clone()).is_some() {
-                return Err(SurgeonError::SafetensorsFormat {
-                    path,
-                    message: format!("tensor {name:?} appears in multiple shards"),
-                });
-            }
-            all_tensors.insert(name, info.clone());
-        }
-    }
-    if index.is_some() && owners != weight_map {
-        return Err(SurgeonError::SafetensorsFormat {
-            path: checkpoint_dir.join(INDEX),
-            message: "weight_map must exactly match all tensors and their owning shards".into(),
-        });
-    }
-    Ok(all_tensors)
 }
 
 fn discover_present_moe_layers(
@@ -493,6 +480,154 @@ pub(super) fn encode_dense_row_into(
     Ok(())
 }
 
+pub(super) fn lower_vocab_patches(
+    patch_plan: &mut CheckpointPatchPlan,
+    headers: &BTreeMap<String, TensorInfo>,
+    embed_key: &str,
+    unembed_key: &str,
+    hidden_size: usize,
+    enforce_modula_vocab_norms: bool,
+    vocab_patches: Vec<VocabRowPatchSpec>,
+) -> Result<(), SurgeonError> {
+    if vocab_patches.is_empty() {
+        return Ok(());
+    }
+    let embed_info = headers
+        .get(embed_key)
+        .ok_or_else(|| SurgeonError::MissingTensor {
+            name: embed_key.to_owned(),
+        })?;
+    let [embed_rows, embed_cols] = embed_info.shape.as_slice() else {
+        return Err(SurgeonError::NotMatrix2D {
+            name: embed_key.to_owned(),
+            actual: embed_info.shape.clone(),
+        });
+    };
+    if *embed_cols != hidden_size {
+        return Err(SurgeonError::DimensionMismatch {
+            name: embed_key.to_owned(),
+            expected: (*embed_rows, hidden_size),
+            actual: (*embed_rows, *embed_cols),
+        });
+    }
+
+    let needs_unembed = vocab_patches.iter().any(|vp| vp.unembed_row.is_some());
+    let unembed_rows_opt = if needs_unembed {
+        let unembed_info =
+            headers
+                .get(unembed_key)
+                .ok_or_else(|| SurgeonError::MissingTensor {
+                    name: unembed_key.to_owned(),
+                })?;
+        let [u_rows, u_cols] = unembed_info.shape.as_slice() else {
+            return Err(SurgeonError::NotMatrix2D {
+                name: unembed_key.to_owned(),
+                actual: unembed_info.shape.clone(),
+            });
+        };
+        if *u_cols != hidden_size {
+            return Err(SurgeonError::DimensionMismatch {
+                name: unembed_key.to_owned(),
+                expected: (*u_rows, hidden_size),
+                actual: (*u_rows, *u_cols),
+            });
+        }
+        Some(*u_rows)
+    } else {
+        None
+    };
+
+    let mut seen_tokens = BTreeSet::new();
+    let mut embed_rows_by_idx = BTreeMap::new();
+    let mut unembed_rows_by_idx = BTreeMap::new();
+
+    for vp in vocab_patches {
+        if vp.token_id == INKLING_IMAGE_TOKEN_ID {
+            return Err(SurgeonError::ConfigMismatch(format!(
+                "VocabRowPatchSpec token_id {} is reserved for Inkling2Processor image_token",
+                INKLING_IMAGE_TOKEN_ID
+            )));
+        }
+        if vp.token_id >= INKLING_UNPADDED_VOCAB_SIZE {
+            return Err(SurgeonError::RowIndexOutOfBounds {
+                name: embed_key.to_owned(),
+                row_index: vp.token_id,
+                num_rows: INKLING_UNPADDED_VOCAB_SIZE,
+            });
+        }
+        if !seen_tokens.insert(vp.token_id) {
+            return Err(SurgeonError::ConfigMismatch(format!(
+                "duplicate VocabRowPatchSpec for token_id={}",
+                vp.token_id
+            )));
+        }
+        if vp.token_id >= *embed_rows {
+            return Err(SurgeonError::RowIndexOutOfBounds {
+                name: embed_key.to_owned(),
+                row_index: vp.token_id,
+                num_rows: *embed_rows,
+            });
+        }
+        if enforce_modula_vocab_norms {
+            verify_modula_vocab_patch_norms(&vp, hidden_size, 1e-4)?;
+        } else {
+            if vp.embed_row.len() != hidden_size {
+                return Err(SurgeonError::BufferLengthMismatch {
+                    name: embed_key.to_owned(),
+                    expected: hidden_size,
+                    actual: vp.embed_row.len(),
+                });
+            }
+            check_finite_slice(embed_key, &vp.embed_row, hidden_size, vp.token_id)?;
+        }
+        embed_rows_by_idx.insert(vp.token_id, vp.embed_row);
+
+        if let Some(u_row) = vp.unembed_row {
+            let u_rows = unembed_rows_opt.expect("checked needs_unembed");
+            if vp.token_id >= u_rows {
+                return Err(SurgeonError::RowIndexOutOfBounds {
+                    name: unembed_key.to_owned(),
+                    row_index: vp.token_id,
+                    num_rows: u_rows,
+                });
+            }
+            if !enforce_modula_vocab_norms {
+                if u_row.len() != hidden_size {
+                    return Err(SurgeonError::BufferLengthMismatch {
+                        name: unembed_key.to_owned(),
+                        expected: hidden_size,
+                        actual: u_row.len(),
+                    });
+                }
+                check_finite_slice(unembed_key, &u_row, hidden_size, vp.token_id)?;
+            }
+            unembed_rows_by_idx.insert(vp.token_id, u_row);
+        }
+    }
+
+    patch_plan
+        .expected_shapes
+        .insert(embed_key.to_owned(), (*embed_rows, hidden_size));
+    patch_plan.insert_edit(
+        embed_key,
+        TensorEdit::ReplaceRows2D {
+            rows_by_index: embed_rows_by_idx,
+        },
+    )?;
+    if let Some(u_rows) = unembed_rows_opt {
+        patch_plan
+            .expected_shapes
+            .insert(unembed_key.to_owned(), (u_rows, hidden_size));
+        patch_plan.insert_edit(
+            unembed_key,
+            TensorEdit::ReplaceRows2D {
+                rows_by_index: unembed_rows_by_idx,
+            },
+        )?;
+    }
+    Ok(())
+}
+
 fn lower_inkling_plan(
     spec: InklingMoEWidenPlan,
     checkpoint_dir: &Path,
@@ -502,9 +637,13 @@ fn lower_inkling_plan(
             "InklingMoEWidenPlan hidden_size must be positive".into(),
         ));
     }
-    if spec.added_experts == 0 && spec.vocab_patches.is_empty() {
+    let has_l23_attn = spec
+        .l23_attention_patch
+        .as_ref()
+        .is_some_and(|p| !p.is_empty());
+    if spec.added_experts == 0 && spec.vocab_patches.is_empty() && !has_l23_attn {
         return Err(SurgeonError::ConfigMismatch(
-            "InklingMoEWidenPlan must specify added_experts > 0 or non-empty vocab_patches".into(),
+            "InklingMoEWidenPlan must specify added_experts > 0, non-empty vocab_patches, or l23_attention_patch".into(),
         ));
     }
     if spec.added_experts == 0 && !spec.target_layers.is_empty() {
@@ -532,131 +671,26 @@ fn lower_inkling_plan(
     // 1. Lower untied vocabulary row replacements (`embed` and optional `unembed` / `lm_head`).
     if !spec.vocab_patches.is_empty() {
         let (embed_key, unembed_key) = layout.vocab_keys();
-        let embed_info = headers
-            .get(embed_key)
-            .ok_or_else(|| SurgeonError::MissingTensor {
-                name: embed_key.to_owned(),
-            })?;
-        let [embed_rows, embed_cols] = embed_info.shape.as_slice() else {
-            return Err(SurgeonError::NotMatrix2D {
-                name: embed_key.to_owned(),
-                actual: embed_info.shape.clone(),
-            });
-        };
-        if *embed_cols != spec.hidden_size {
-            return Err(SurgeonError::DimensionMismatch {
-                name: embed_key.to_owned(),
-                expected: (*embed_rows, spec.hidden_size),
-                actual: (*embed_rows, *embed_cols),
-            });
-        }
-
-        let needs_unembed = spec.vocab_patches.iter().any(|vp| vp.unembed_row.is_some());
-        let unembed_rows_opt = if needs_unembed {
-            let unembed_info =
-                headers
-                    .get(unembed_key)
-                    .ok_or_else(|| SurgeonError::MissingTensor {
-                        name: unembed_key.to_owned(),
-                    })?;
-            let [u_rows, u_cols] = unembed_info.shape.as_slice() else {
-                return Err(SurgeonError::NotMatrix2D {
-                    name: unembed_key.to_owned(),
-                    actual: unembed_info.shape.clone(),
-                });
-            };
-            if *u_cols != spec.hidden_size {
-                return Err(SurgeonError::DimensionMismatch {
-                    name: unembed_key.to_owned(),
-                    expected: (*u_rows, spec.hidden_size),
-                    actual: (*u_rows, *u_cols),
-                });
-            }
-            Some(*u_rows)
-        } else {
-            None
-        };
-
-        let mut seen_tokens = BTreeSet::new();
-        let mut embed_rows_by_idx = BTreeMap::new();
-        let mut unembed_rows_by_idx = BTreeMap::new();
-
-        for vp in spec.vocab_patches {
-            if vp.token_id == INKLING_IMAGE_TOKEN_ID {
-                return Err(SurgeonError::ConfigMismatch(format!(
-                    "VocabRowPatchSpec token_id {} is reserved for Inkling2Processor image_token",
-                    INKLING_IMAGE_TOKEN_ID
-                )));
-            }
-            if vp.token_id >= INKLING_UNPADDED_VOCAB_SIZE {
-                return Err(SurgeonError::RowIndexOutOfBounds {
-                    name: embed_key.to_owned(),
-                    row_index: vp.token_id,
-                    num_rows: INKLING_UNPADDED_VOCAB_SIZE,
-                });
-            }
-            if !seen_tokens.insert(vp.token_id) {
-                return Err(SurgeonError::ConfigMismatch(format!(
-                    "duplicate VocabRowPatchSpec for token_id={}",
-                    vp.token_id
-                )));
-            }
-            if vp.token_id >= *embed_rows {
-                return Err(SurgeonError::RowIndexOutOfBounds {
-                    name: embed_key.to_owned(),
-                    row_index: vp.token_id,
-                    num_rows: *embed_rows,
-                });
-            }
-            if vp.embed_row.len() != spec.hidden_size {
-                return Err(SurgeonError::BufferLengthMismatch {
-                    name: embed_key.to_owned(),
-                    expected: spec.hidden_size,
-                    actual: vp.embed_row.len(),
-                });
-            }
-            check_finite_slice(embed_key, &vp.embed_row, spec.hidden_size, vp.token_id)?;
-            embed_rows_by_idx.insert(vp.token_id, vp.embed_row);
-
-            if let Some(u_row) = vp.unembed_row {
-                let u_rows = unembed_rows_opt.expect("checked needs_unembed");
-                if vp.token_id >= u_rows {
-                    return Err(SurgeonError::RowIndexOutOfBounds {
-                        name: unembed_key.to_owned(),
-                        row_index: vp.token_id,
-                        num_rows: u_rows,
-                    });
-                }
-                if u_row.len() != spec.hidden_size {
-                    return Err(SurgeonError::BufferLengthMismatch {
-                        name: unembed_key.to_owned(),
-                        expected: spec.hidden_size,
-                        actual: u_row.len(),
-                    });
-                }
-                check_finite_slice(unembed_key, &u_row, spec.hidden_size, vp.token_id)?;
-                unembed_rows_by_idx.insert(vp.token_id, u_row);
-            }
-        }
-
-        patch_plan
-            .expected_shapes
-            .insert(embed_key.to_owned(), (*embed_rows, spec.hidden_size));
-        patch_plan.insert_edit(
+        lower_vocab_patches(
+            &mut patch_plan,
+            &headers,
             embed_key,
-            TensorEdit::ReplaceRows2D {
-                rows_by_index: embed_rows_by_idx,
-            },
+            unembed_key,
+            spec.hidden_size,
+            spec.enforce_modula_vocab_norms,
+            spec.vocab_patches,
         )?;
-        if let Some(u_rows) = unembed_rows_opt {
-            patch_plan
-                .expected_shapes
-                .insert(unembed_key.to_owned(), (u_rows, spec.hidden_size));
-            patch_plan.insert_edit(
-                unembed_key,
-                TensorEdit::ReplaceRows2D {
-                    rows_by_index: unembed_rows_by_idx,
-                },
+    }
+
+    // 1b. Lower optional zero-widening L23 geodesic attention (`sink_proj` + `o_proj.gate_proj`) patch.
+    if let Some(attn_patch) = spec.l23_attention_patch {
+        if !attn_patch.is_empty() {
+            lower_l23_attention_geodesic_patch(
+                &mut patch_plan,
+                &headers,
+                layout.layer_prefix(),
+                spec.hidden_size,
+                attn_patch,
             )?;
         }
     }

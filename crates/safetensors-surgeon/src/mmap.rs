@@ -24,8 +24,10 @@ fn format(path: &Path, message: impl Into<String>) -> SurgeonError {
     }
 }
 
-/// Parse only the header, retaining the official metadata validation rules.
-pub(crate) fn read_metadata(path: &Path) -> Result<(u64, Metadata), SurgeonError> {
+/// Parse only the header, returning `(data_start, raw_header_bytes, metadata)` after full offset validation.
+pub(crate) fn read_metadata_with_raw_header(
+    path: &Path,
+) -> Result<(u64, Vec<u8>, Metadata), SurgeonError> {
     let mut file = File::open(path).map_err(|error| io(path, error))?;
     let length = file.metadata().map_err(|error| io(path, error))?.len();
     if length < 8 {
@@ -60,6 +62,12 @@ pub(crate) fn read_metadata(path: &Path) -> Result<(u64, Metadata), SurgeonError
             "tensor offsets do not cover the complete file payload",
         ));
     }
+    Ok((data_start, header, metadata))
+}
+
+/// Parse only the header, retaining the official metadata validation rules.
+pub(crate) fn read_metadata(path: &Path) -> Result<(u64, Metadata), SurgeonError> {
+    let (data_start, _raw, metadata) = read_metadata_with_raw_header(path)?;
     Ok((data_start, metadata))
 }
 

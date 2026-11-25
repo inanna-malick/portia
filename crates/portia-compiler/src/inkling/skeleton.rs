@@ -28,15 +28,14 @@ use crate::numerics::{dot_f64, l2_norm, normalize_unit_vec, StateMatrix};
 use crate::wire::WireSiteCartridgeManifestJson;
 use half::{bf16, f16};
 use memmap2::MmapOptions;
-use portia_core::coords::{LoopSiteCoord, RecurrentLoopTopology, VisitIndex};
-use portia_core::exo::INKLING_UNPADDED_VOCAB_SIZE;
-use portia_core::LayerIndex;
-use safetensors::tensor::{serialize_to_file, Dtype, Metadata, SafeTensors, TensorInfo, TensorView};
+use portia_core::coords::{LayerIndex, LoopSiteCoord, RecurrentLoopTopology, VisitIndex};
+use portia_core::exo::{ExoChannel, ExoRoleEnvelope, INKLING_UNPADDED_VOCAB_SIZE};
+use safetensors::tensor::{serialize_to_file, Dtype, SafeTensors, TensorInfo, TensorView};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 /// Canonical `.safetensors` `__metadata__` schema tag shared between Rust and Python (`scripts/inkling_lab/skeleton.py`).
@@ -45,8 +44,8 @@ pub const PORTIA_INKLING_SKELETON_SCHEMA_V1: &str = "portia-inkling-skeleton-v1"
 /// Default causal `BlockAttnRes` reader & outlier nullspace tolerance (`1e-12` in `fp64`).
 pub const DEFAULT_SKELETON_NULLSPACE_TOL: f64 = 1e-12;
 
-/// Maximum `.safetensors` JSON header size accepted when inspecting checkpoint shards (`64 MiB`).
-const MAX_SAFETENSORS_HEADER_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum number of canonical lexical tint/starter rows written into `vocab.lexical_*` (`< 128`).
+pub const MAX_SKELETON_LEXICAL_ROWS: usize = 96;
 
 /// Checkpoint parameter-key namespace discovered when extracting `inkling_skeleton.safetensors`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -119,60 +118,6 @@ fn skel_io_err(path: &Path, detail: impl Into<String>) -> InklingCompilerError {
     }
 }
 
-fn validate_safe_shard_filename(name: &str, dir: &Path) -> Result<(), InklingCompilerError> {
-    let mut comps = Path::new(name).components();
-    let ok = matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none();
-    if !ok || name.contains(['/', '\\', '\0', ':']) || name.contains("..") {
-        return Err(skel_io_err(
-            dir,
-            format!("unsafe shard filename {name:?} in checkpoint index"),
-        ));
-    }
-    Ok(())
-}
-
-#[derive(Debug, Clone)]
-enum DiscoveredShards {
-    Indexed {
-        weight_map: BTreeMap<String, String>,
-    },
-    Single(String),
-}
-
-fn discover_checkpoint_shards(checkpoint_dir: &Path) -> Result<DiscoveredShards, InklingCompilerError> {
-    let index_path = checkpoint_dir.join("model.safetensors.index.json");
-    if index_path.is_file() {
-        let raw = std::fs::read_to_string(&index_path)
-            .map_err(|e| skel_io_err(&index_path, format!("reading index: {e}")))?;
-        let val: serde_json::Value = serde_json::from_str(&raw)
-            .map_err(|e| skel_io_err(&index_path, format!("parsing index JSON: {e}")))?;
-        let wmap_obj = val
-            .get("weight_map")
-            .and_then(serde_json::Value::as_object)
-            .ok_or_else(|| skel_io_err(&index_path, "missing weight_map object in index"))?;
-        let mut weight_map = BTreeMap::new();
-        for (k, v) in wmap_obj {
-            let sname = v
-                .as_str()
-                .ok_or_else(|| skel_io_err(&index_path, "non-string shard name in weight_map"))?;
-            validate_safe_shard_filename(sname, checkpoint_dir)?;
-            weight_map.insert(k.clone(), sname.to_owned());
-        }
-        if weight_map.is_empty() {
-            return Err(skel_io_err(&index_path, "empty weight_map in index"));
-        }
-        return Ok(DiscoveredShards::Indexed { weight_map });
-    }
-    let single = checkpoint_dir.join("model.safetensors");
-    if single.is_file() {
-        return Ok(DiscoveredShards::Single("model.safetensors".to_owned()));
-    }
-    Err(skel_io_err(
-        checkpoint_dir,
-        "neither model.safetensors.index.json nor model.safetensors found",
-    ))
-}
-
 #[derive(Debug, Clone)]
 struct ParsedShardHeader {
     data_start: u64,
@@ -180,49 +125,13 @@ struct ParsedShardHeader {
 }
 
 fn read_shard_header_only(shard_path: &Path) -> Result<ParsedShardHeader, InklingCompilerError> {
-    let mut file = File::open(shard_path)
-        .map_err(|e| skel_io_err(shard_path, format!("opening shard: {e}")))?;
-    let file_len = file
-        .metadata()
-        .map_err(|e| skel_io_err(shard_path, format!("stat shard: {e}")))?
-        .len();
-    if file_len < 8 {
-        return Err(skel_io_err(shard_path, "file shorter than 8-byte safetensors header"));
-    }
-    let mut len_buf = [0u8; 8];
-    file.read_exact(&mut len_buf)
-        .map_err(|e| skel_io_err(shard_path, format!("reading header length: {e}")))?;
-    let header_len = u64::from_le_bytes(len_buf);
-    if header_len == 0 || header_len > MAX_SAFETENSORS_HEADER_BYTES {
-        return Err(skel_io_err(
-            shard_path,
-            format!("invalid safetensors header length {header_len}"),
-        ));
-    }
-    let data_start = 8u64
-        .checked_add(header_len)
-        .filter(|&end| end <= file_len)
-        .ok_or_else(|| skel_io_err(shard_path, "header length exceeds shard file size"))?;
-
-    let mut hdr_bytes = vec![0u8; header_len as usize];
-    file.read_exact(&mut hdr_bytes)
-        .map_err(|e| skel_io_err(shard_path, format!("reading header JSON: {e}")))?;
-    let st_meta: Metadata = serde_json::from_slice(&hdr_bytes)
-        .map_err(|e| skel_io_err(shard_path, format!("invalid safetensors metadata: {e}")))?;
-
-    let mut tensors = BTreeMap::new();
-    for (name, info) in st_meta.tensors() {
-        let end_off = data_start
-            .checked_add(info.data_offsets.1 as u64)
-            .ok_or_else(|| skel_io_err(shard_path, format!("offset overflow on {name}")))?;
-        if info.data_offsets.0 > info.data_offsets.1 || end_off > file_len {
-            return Err(skel_io_err(
-                shard_path,
-                format!("out-of-bounds data_offsets on tensor {name}"),
-            ));
-        }
-        tensors.insert(name, info.clone());
-    }
+    let (data_start, st_meta) = safetensors_surgeon::read_safetensors_header(shard_path)
+        .map_err(|e| skel_io_err(shard_path, e.to_string()))?;
+    let tensors = st_meta
+        .tensors()
+        .into_iter()
+        .map(|(k, v)| (k, v.clone()))
+        .collect();
     Ok(ParsedShardHeader {
         data_start,
         tensors,
@@ -377,6 +286,13 @@ pub fn canonicalize_skeleton_tensor_key(raw_key: &str) -> Option<String> {
         "self_attn.sink_proj.weight"
         | "attn.attn_sink_proj.weight"
         | "self_attn.attn_sink_proj.weight" => "self_attn.sink_proj.weight",
+        "self_attn.o_proj.gate_proj.weight"
+        | "attn.gate_attn.weight"
+        | "self_attn.gate_attn.weight"
+            if layer_idx == 23 =>
+        {
+            "self_attn.o_proj.gate_proj.weight"
+        }
         "post_attention_convolution.conv1d.weight"
         | "post_attention_convolution.weight"
         | "attn_sconv.weight"
@@ -678,6 +594,118 @@ fn merge_tml_raw_message_queries(
     Ok((Dtype::F32, vec![num_loop, 4, d], merged))
 }
 
+fn select_canonical_lexical_token_ids(
+    checkpoint_dir: &Path,
+    v_rows: usize,
+    special_lo: usize,
+) -> Vec<u32> {
+    let lex_upper = if special_lo > 0 {
+        special_lo.min(v_rows)
+    } else {
+        v_rows
+    }
+    .min(INKLING_UNPADDED_VOCAB_SIZE);
+    if lex_upper == 0 {
+        return Vec::new();
+    }
+    let mut selected = BTreeSet::new();
+    let tok_path = checkpoint_dir.join("tokenizer.json");
+    if tok_path.is_file() {
+        if let Ok(raw) = std::fs::read_to_string(&tok_path) {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(vocab_obj) = val
+                    .get("model")
+                    .and_then(|m| m.get("vocab"))
+                    .and_then(serde_json::Value::as_object)
+                {
+                    let mut seeds: Vec<&str> =
+                        ExoChannel::ALL.iter().map(|c| c.semantic_tint_word()).collect();
+                    seeds.extend(ExoRoleEnvelope::ALL.iter().map(|r| r.as_str()));
+                    seeds.extend([
+                        "{", "{\"", "```", "---\n", "+++", "import", "def", "fn", "test",
+                        "pytest", "cargo", "git", "diff",
+                    ]);
+                    for word in seeds {
+                        for cand in [
+                            word.to_owned(),
+                            format!("Ġ{word}"),
+                            format!(" {word}"),
+                            format!("_{word}"),
+                        ] {
+                            if let Some(id_u64) =
+                                vocab_obj.get(&cand).and_then(serde_json::Value::as_u64)
+                            {
+                                let id = id_u64 as usize;
+                                if id < lex_upper && selected.len() < MAX_SKELETON_LEXICAL_ROWS {
+                                    selected.insert(id as u32);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for tid in 0..lex_upper {
+        if selected.len() >= MAX_SKELETON_LEXICAL_ROWS {
+            break;
+        }
+        selected.insert(tid as u32);
+    }
+    selected.into_iter().collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_sparse_rows_as_bf16_bytes(
+    checkpoint_dir: &Path,
+    headers_by_shard: &BTreeMap<String, ParsedShardHeader>,
+    owner_by_key: &BTreeMap<String, (String, TensorInfo)>,
+    tensor_key: &str,
+    shard_name: &str,
+    info: &TensorInfo,
+    d: usize,
+    row_ids: &[u32],
+) -> Result<Vec<u8>, InklingCompilerError> {
+    let elem_sz = info.dtype.bitsize() / 8;
+    let row_bytes = d * elem_sz;
+    let shard_path = checkpoint_dir.join(shard_name);
+    let data_base = headers_by_shard[shard_name].data_start + (info.data_offsets.0 as u64);
+    let scale_key = format!("{tensor_key}_scale");
+    let scale_owner = if info.dtype == Dtype::F8_E4M3 && d.is_multiple_of(32) {
+        owner_by_key.get(&scale_key)
+    } else {
+        None
+    };
+
+    let mut raw_concat = Vec::with_capacity(row_ids.len() * row_bytes);
+    let mut sc_concat = scale_owner
+        .as_ref()
+        .map(|_| Vec::with_capacity(row_ids.len() * (d / 32)));
+    for &tid in row_ids {
+        let r = tid as usize;
+        let off = data_base + ((r * row_bytes) as u64);
+        raw_concat.extend_from_slice(&read_exact_span(&shard_path, off, row_bytes)?);
+        if let (Some((sc_shard, sc_info)), Some(sc_buf)) = (scale_owner, sc_concat.as_mut()) {
+            let sc_row_bytes = d / 32;
+            let sc_off = headers_by_shard[sc_shard].data_start
+                + (sc_info.data_offsets.0 as u64)
+                + ((r * sc_row_bytes) as u64);
+            sc_buf.extend_from_slice(&read_exact_span(
+                &checkpoint_dir.join(sc_shard),
+                sc_off,
+                sc_row_bytes,
+            )?);
+        }
+    }
+    convert_dense_rows_to_bf16_bytes(
+        &raw_concat,
+        info.dtype,
+        sc_concat.as_deref(),
+        &shard_path,
+        tensor_key,
+    )
+}
+
 fn is_expert_tensor_key(raw_k: &str) -> bool {
     raw_k.contains(".mlp.experts.") || raw_k.ends_with(".mlp.experts")
 }
@@ -690,7 +718,8 @@ pub fn extract_inkling_skeleton(
     output_safetensors_path: &Path,
 ) -> Result<SkeletonExtractionReceipt, InklingCompilerError> {
     let mut cfg = InklingCheckpointConfig::from_checkpoint_dir(checkpoint_dir).unwrap_or_default();
-    let discovered = discover_checkpoint_shards(checkpoint_dir)?;
+    let discovered = safetensors_surgeon::discover_checkpoint_shards(checkpoint_dir)
+        .map_err(|e| skel_io_err(checkpoint_dir, e.to_string()))?;
 
     let mut headers_by_shard: BTreeMap<String, ParsedShardHeader> = BTreeMap::new();
     let mut owner_by_key: BTreeMap<String, (String, TensorInfo)> = BTreeMap::new();
@@ -698,64 +727,75 @@ pub fn extract_inkling_skeleton(
     let mut expert_skipped_cnt = 0usize;
     let mut skipped_bytes = 0u64;
 
-    let (layout_name, embed_key, lm_head_key) = match &discovered {
-        DiscoveredShards::Indexed { weight_map } => {
-            let all_keys: BTreeSet<String> = weight_map.keys().cloned().collect();
-            let (lname, e_k, u_k) = detect_vocab_layout_and_keys(&all_keys);
-            let e_sc_k = format!("{e_k}_scale");
-            let u_sc_k = format!("{u_k}_scale");
-
-            let mut needed_shards = BTreeSet::new();
-            for (raw_k, sname) in weight_map {
-                let needed = canonicalize_skeleton_tensor_key(raw_k).is_some()
-                    || classify_cross_pass_query_key(raw_k).is_some()
-                    || raw_k == &e_k
-                    || raw_k == &u_k
-                    || raw_k == &e_sc_k
-                    || raw_k == &u_sc_k;
-                if needed {
-                    needed_shards.insert(sname.clone());
-                }
-            }
-
-            let mut all_shards = BTreeSet::new();
-            for (raw_k, sname) in weight_map {
-                all_shards.insert(sname.clone());
-                if !needed_shards.contains(sname) {
-                    skipped_cnt += 1;
-                    if is_expert_tensor_key(raw_k) {
-                        expert_skipped_cnt += 1;
-                    }
-                }
-            }
-            for sname in &all_shards {
-                if !needed_shards.contains(sname) {
-                    if let Ok(meta) = std::fs::metadata(checkpoint_dir.join(sname)) {
-                        skipped_bytes += meta.len();
-                    }
-                }
-            }
-            for sname in &needed_shards {
-                let spath = checkpoint_dir.join(sname);
-                let hdr = read_shard_header_only(&spath)?;
-                for (k, info) in &hdr.tensors {
-                    owner_by_key.insert(k.clone(), (sname.clone(), info.clone()));
-                }
-                headers_by_shard.insert(sname.clone(), hdr);
-            }
-            (lname, e_k, u_k)
+    let (layout_name, embed_key, lm_head_key) = if discovered.index_json.is_some() {
+        let weight_map = &discovered.weight_map;
+        if weight_map.is_empty() {
+            return Err(skel_io_err(
+                &checkpoint_dir.join("model.safetensors.index.json"),
+                "empty weight_map in index",
+            ));
         }
-        DiscoveredShards::Single(sname) => {
+        let all_keys: BTreeSet<String> = weight_map.keys().cloned().collect();
+        let (lname, e_k, u_k) = detect_vocab_layout_and_keys(&all_keys);
+        let e_sc_k = format!("{e_k}_scale");
+        let u_sc_k = format!("{u_k}_scale");
+
+        let mut needed_shards = BTreeSet::new();
+        for (raw_k, sname) in weight_map {
+            let needed = canonicalize_skeleton_tensor_key(raw_k).is_some()
+                || classify_cross_pass_query_key(raw_k).is_some()
+                || raw_k == &e_k
+                || raw_k == &u_k
+                || raw_k == &e_sc_k
+                || raw_k == &u_sc_k;
+            if needed {
+                needed_shards.insert(sname.clone());
+            }
+        }
+
+        let mut all_shards = BTreeSet::new();
+        for (raw_k, sname) in weight_map {
+            all_shards.insert(sname.clone());
+            if !needed_shards.contains(sname) {
+                skipped_cnt += 1;
+                if is_expert_tensor_key(raw_k) {
+                    expert_skipped_cnt += 1;
+                }
+            }
+        }
+        for sname in &all_shards {
+            if !needed_shards.contains(sname) {
+                if let Ok(meta) = std::fs::metadata(checkpoint_dir.join(sname)) {
+                    skipped_bytes += meta.len();
+                }
+            }
+        }
+        for sname in &needed_shards {
             let spath = checkpoint_dir.join(sname);
             let hdr = read_shard_header_only(&spath)?;
-            let mut all_keys = BTreeSet::new();
             for (k, info) in &hdr.tensors {
-                all_keys.insert(k.clone());
                 owner_by_key.insert(k.clone(), (sname.clone(), info.clone()));
             }
             headers_by_shard.insert(sname.clone(), hdr);
-            detect_vocab_layout_and_keys(&all_keys)
         }
+        (lname, e_k, u_k)
+    } else {
+        let sname = "model.safetensors";
+        let spath = checkpoint_dir.join(sname);
+        if !spath.is_file() {
+            return Err(skel_io_err(
+                checkpoint_dir,
+                "neither model.safetensors.index.json nor model.safetensors found",
+            ));
+        }
+        let hdr = read_shard_header_only(&spath)?;
+        let mut all_keys = BTreeSet::new();
+        for (k, info) in &hdr.tensors {
+            all_keys.insert(k.clone());
+            owner_by_key.insert(k.clone(), (sname.to_owned(), info.clone()));
+        }
+        headers_by_shard.insert(sname.to_owned(), hdr);
+        detect_vocab_layout_and_keys(&all_keys)
     };
 
     #[allow(clippy::type_complexity)]
@@ -907,58 +947,116 @@ pub fn extract_inkling_skeleton(
                     (Dtype::BF16, vec![hi - lo, d], e_bf16),
                 );
 
-                if let Some((u_shard, u_info)) = owner_by_key.get(&lm_head_key) {
-                    if u_info.shape.len() == 2 && u_info.shape[0] >= hi && u_info.shape[1] == d {
-                        let u_elem_sz = u_info.dtype.bitsize() / 8;
-                        let u_row_bytes = d * u_elem_sz;
-                        let u_start = headers_by_shard[u_shard].data_start
-                            + (u_info.data_offsets.0 as u64)
-                            + ((lo * u_row_bytes) as u64);
-                        let u_raw = read_exact_span(
-                            &checkpoint_dir.join(u_shard),
-                            u_start,
-                            (hi - lo) * u_row_bytes,
-                        )?;
-                        let u_scale_raw = if u_info.dtype == Dtype::F8_E4M3 && d.is_multiple_of(32) {
-                            let usc_key = format!("{lm_head_key}_scale");
-                            if let Some((usc_s, usc_i)) = owner_by_key.get(&usc_key) {
-                                let sc_row_bytes = d / 32;
-                                let sc_off = headers_by_shard[usc_s].data_start
-                                    + (usc_i.data_offsets.0 as u64)
-                                    + ((lo * sc_row_bytes) as u64);
-                                Some(read_exact_span(
-                                    &checkpoint_dir.join(usc_s),
-                                    sc_off,
-                                    (hi - lo) * sc_row_bytes,
-                                )?)
+                    if let Some((u_shard, u_info)) = owner_by_key.get(&lm_head_key) {
+                        if u_info.shape.len() == 2 && u_info.shape[0] >= hi && u_info.shape[1] == d {
+                            let u_elem_sz = u_info.dtype.bitsize() / 8;
+                            let u_row_bytes = d * u_elem_sz;
+                            let u_start = headers_by_shard[u_shard].data_start
+                                + (u_info.data_offsets.0 as u64)
+                                + ((lo * u_row_bytes) as u64);
+                            let u_raw = read_exact_span(
+                                &checkpoint_dir.join(u_shard),
+                                u_start,
+                                (hi - lo) * u_row_bytes,
+                            )?;
+                            let u_scale_raw = if u_info.dtype == Dtype::F8_E4M3 && d.is_multiple_of(32) {
+                                let usc_key = format!("{lm_head_key}_scale");
+                                if let Some((usc_s, usc_i)) = owner_by_key.get(&usc_key) {
+                                    let sc_row_bytes = d / 32;
+                                    let sc_off = headers_by_shard[usc_s].data_start
+                                        + (usc_i.data_offsets.0 as u64)
+                                        + ((lo * sc_row_bytes) as u64);
+                                    Some(read_exact_span(
+                                        &checkpoint_dir.join(usc_s),
+                                        sc_off,
+                                        (hi - lo) * sc_row_bytes,
+                                    )?)
+                                } else {
+                                    None
+                                }
                             } else {
                                 None
-                            }
-                        } else {
-                            None
-                        };
-                        let u_bf16 = convert_dense_rows_to_bf16_bytes(
-                            &u_raw,
-                            u_info.dtype,
-                            u_scale_raw.as_deref(),
-                            &checkpoint_dir.join(u_shard),
-                            &lm_head_key,
-                        )?;
-                        extracted.insert(
-                            "vocab.special_lm_head_rows".to_owned(),
-                            (Dtype::BF16, vec![hi - lo, d], u_bf16),
-                        );
+                            };
+                            let u_bf16 = convert_dense_rows_to_bf16_bytes(
+                                &u_raw,
+                                u_info.dtype,
+                                u_scale_raw.as_deref(),
+                                &checkpoint_dir.join(u_shard),
+                                &lm_head_key,
+                            )?;
+                            extracted.insert(
+                                "vocab.special_lm_head_rows".to_owned(),
+                                (Dtype::BF16, vec![hi - lo, d], u_bf16),
+                            );
+                        }
+                    }
+                }
+
+                // Extract canonical `< 128` lexical tint/starter slice (`vocab.lexical_*`):
+                let lex_ids = select_canonical_lexical_token_ids(checkpoint_dir, v_rows, lo);
+                if !lex_ids.is_empty() {
+                    let lex_ids_bytes: Vec<u8> = lex_ids
+                        .iter()
+                        .flat_map(|&tid| (tid as i32).to_le_bytes())
+                        .collect();
+                    extracted.insert(
+                        "vocab.lexical_token_ids".to_owned(),
+                        (Dtype::I32, vec![lex_ids.len()], lex_ids_bytes),
+                    );
+                    let lex_e_bf16 = read_sparse_rows_as_bf16_bytes(
+                        checkpoint_dir,
+                        &headers_by_shard,
+                        &owner_by_key,
+                        &embed_key,
+                        e_shard,
+                        e_info,
+                        d,
+                        &lex_ids,
+                    )?;
+                    extracted.insert(
+                        "vocab.lexical_embed_rows".to_owned(),
+                        (Dtype::BF16, vec![lex_ids.len(), d], lex_e_bf16),
+                    );
+                    if let Some((u_shard, u_info)) = owner_by_key.get(&lm_head_key) {
+                        let max_lex = lex_ids.iter().copied().max().unwrap_or(0) as usize;
+                        if u_info.shape.len() == 2
+                            && u_info.shape[0] > max_lex
+                            && u_info.shape[1] == d
+                        {
+                            let lex_u_bf16 = read_sparse_rows_as_bf16_bytes(
+                                checkpoint_dir,
+                                &headers_by_shard,
+                                &owner_by_key,
+                                &lm_head_key,
+                                u_shard,
+                                u_info,
+                                d,
+                                &lex_ids,
+                            )?;
+                            extracted.insert(
+                                "vocab.lexical_lm_head_rows".to_owned(),
+                                (Dtype::BF16, vec![lex_ids.len(), d], lex_u_bf16),
+                            );
+                        }
                     }
                 }
             }
         }
-    }
 
     if extracted.is_empty() {
         return Err(skel_io_err(
             checkpoint_dir,
             "zero Inkling2Loop skeleton tensors discovered in checkpoint",
         ));
+    }
+    if !extracted.contains_key("model.embed_tokens.embed_norm.weight") && cfg.hidden_size > 0 {
+        let unit_bf16: Vec<u8> = std::iter::repeat_n(bf16::ONE.to_le_bytes(), cfg.hidden_size)
+            .flatten()
+            .collect();
+        extracted.insert(
+            "model.embed_tokens.embed_norm.weight".to_owned(),
+            (Dtype::BF16, vec![cfg.hidden_size], unit_bf16),
+        );
     }
 
     let vocab_metadata = SkeletonVocabMetadata {
@@ -1086,6 +1184,34 @@ fn decode_tensor_f64(
     Ok((view.shape().to_vec(), vals))
 }
 
+fn decode_i32_token_ids(
+    view: &TensorView<'_>,
+    context: &'static str,
+) -> Result<Vec<u32>, InklingCompilerError> {
+    if view.dtype() != Dtype::I32 || view.shape().len() != 1 {
+        return Err(InklingCompilerError::InvalidSpec {
+            context,
+            reason: format!(
+                "expected 1D I32 token_ids tensor, got {:?} {:?}",
+                view.dtype(),
+                view.shape()
+            ),
+        });
+    }
+    let mut out = Vec::with_capacity(view.shape()[0]);
+    for chunk in view.data().chunks_exact(4) {
+        let v = i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        if v < 0 {
+            return Err(InklingCompilerError::InvalidSpec {
+                context,
+                reason: format!("negative token_id {v}"),
+            });
+        }
+        out.push(v as u32);
+    }
+    Ok(out)
+}
+
 /// Hydrated `Inkling2Loop` skeleton loaded via zero-copy `safetensors` `mmap` for `< 0.2s` CPU surgery simulation.
 #[derive(Debug, Clone)]
 pub struct HydratedInklingSkeleton {
@@ -1096,13 +1222,23 @@ pub struct HydratedInklingSkeleton {
     pub post_mlp_sconv: BTreeMap<usize, ShortConvWeights>,
     pub routers: BTreeMap<usize, (StateMatrix, Vec<f64>)>,
     pub final_norm_weight: Vec<f64>,
+    pub embed_norm_weight: Vec<f64>,
     pub post_attn_norm_weights: BTreeMap<usize, Vec<f64>>,
     pub vocab_metadata: SkeletonVocabMetadata,
+    pub special_token_ids: Vec<u32>,
+    pub special_embed_rows: Option<StateMatrix>,
+    pub special_lm_head_rows: Option<StateMatrix>,
+    pub lexical_token_ids: Vec<u32>,
+    pub lexical_embed_rows: Option<StateMatrix>,
+    pub lexical_lm_head_rows: Option<StateMatrix>,
+    pub l23_sink_proj: Option<StateMatrix>,
+    pub l23_o_gate_proj: Option<StateMatrix>,
 }
 
 impl HydratedInklingSkeleton {
-    /// Mmap-open `inkling_skeleton.safetensors` and hydrate `InklingReaderQueryBank`, all `48`
-    /// `ShortConvWeights`, and all `24` `Inkling2LoopTopKRouter` tables in `fp64`.
+    /// Mmap-open `inkling_skeleton.safetensors`, validate `schema_version == "portia-inkling-skeleton-v1"`,
+    /// and hydrate `InklingReaderQueryBank`, all `48` `ShortConvWeights`, all `24` `TopKRouter` tables,
+    /// `embed_norm.weight`, and sparse `vocab.{special,lexical}_*` rows in `fp64`.
     pub fn from_safetensors_path(skeleton_path: &Path) -> Result<Self, InklingCompilerError> {
         let file = File::open(skeleton_path)
             .map_err(|e| skel_io_err(skeleton_path, format!("opening skeleton: {e}")))?;
@@ -1116,6 +1252,17 @@ impl HydratedInklingSkeleton {
             .map_err(|e| skel_io_err(skeleton_path, format!("deserializing skeleton: {e}")))?;
 
         let meta_map = hdr_meta.metadata().as_ref();
+        match meta_map.and_then(|m| m.get("schema_version")).map(String::as_str) {
+            Some(PORTIA_INKLING_SKELETON_SCHEMA_V1) => {}
+            other => {
+                return Err(skel_io_err(
+                    skeleton_path,
+                    format!(
+                        "invalid or missing skeleton schema_version {other:?} (expected {PORTIA_INKLING_SKELETON_SCHEMA_V1:?})"
+                    ),
+                ));
+            }
+        }
         let mut config = if let Some(cfg_str) = meta_map.and_then(|m| m.get("config_json")) {
             serde_json::from_str::<InklingCheckpointConfig>(cfg_str).map_err(|e| {
                 skel_io_err(skeleton_path, format!("parsing skeleton config_json: {e}"))
@@ -1331,6 +1478,104 @@ impl HydratedInklingSkeleton {
             vec![1.0_f64; d]
         };
 
+        let embed_norm_weight =
+            if let Some(en_view) = canonical_views.get("model.embed_tokens.embed_norm.weight") {
+                let (_, en_vals) =
+                    decode_tensor_f64(en_view, "HydratedInklingSkeleton::embed_norm")?;
+                if en_vals.len() != d {
+                    return Err(InklingCompilerError::DimensionMismatch {
+                        context: "HydratedInklingSkeleton::embed_norm",
+                        expected: d,
+                        actual: en_vals.len(),
+                    });
+                }
+                en_vals
+            } else {
+                vec![1.0_f64; d]
+            };
+
+        type HydratedVocabSlice = (Vec<u32>, Option<StateMatrix>, Option<StateMatrix>);
+        let load_vocab_slice = |ids_k: &str,
+                                emb_k: &str,
+                                lm_k: &str,
+                                ctx: &'static str|
+         -> Result<HydratedVocabSlice, InklingCompilerError> {
+            let Ok(ids_view) = st.tensor(ids_k) else {
+                return Ok((Vec::new(), None, None));
+            };
+            let ids = decode_i32_token_ids(&ids_view, ctx)?;
+            let emb_mat = if let Ok(ev) = st.tensor(emb_k) {
+                let (sh, vals) = decode_tensor_f64(&ev, ctx)?;
+                if sh.as_slice() != [ids.len(), d] {
+                    return Err(InklingCompilerError::DimensionMismatch {
+                        context: ctx,
+                        expected: ids.len() * d,
+                        actual: vals.len(),
+                    });
+                }
+                Some(StateMatrix::try_new(ctx, ids.len(), d, vals)?)
+            } else {
+                None
+            };
+            let lm_mat = if let Ok(uv) = st.tensor(lm_k) {
+                let (sh, vals) = decode_tensor_f64(&uv, ctx)?;
+                if sh.as_slice() != [ids.len(), d] {
+                    return Err(InklingCompilerError::DimensionMismatch {
+                        context: ctx,
+                        expected: ids.len() * d,
+                        actual: vals.len(),
+                    });
+                }
+                Some(StateMatrix::try_new(ctx, ids.len(), d, vals)?)
+            } else {
+                None
+            };
+            Ok((ids, emb_mat, lm_mat))
+        };
+
+        let (special_token_ids, special_embed_rows, special_lm_head_rows) = load_vocab_slice(
+            "vocab.special_token_ids",
+            "vocab.special_embed_rows",
+            "vocab.special_lm_head_rows",
+            "HydratedInklingSkeleton::vocab_special",
+        )?;
+        let (lexical_token_ids, lexical_embed_rows, lexical_lm_head_rows) = load_vocab_slice(
+            "vocab.lexical_token_ids",
+            "vocab.lexical_embed_rows",
+            "vocab.lexical_lm_head_rows",
+            "HydratedInklingSkeleton::vocab_lexical",
+        )?;
+
+        let load_opt_2d =
+            |canon_key: &str, ctx: &'static str| -> Result<Option<StateMatrix>, InklingCompilerError> {
+                let Some(v) = canonical_views.get(canon_key) else {
+                    return Ok(None);
+                };
+                let (sh, vals) = decode_tensor_f64(v, ctx)?;
+                let [rows, cols] = sh.as_slice() else {
+                    return Err(InklingCompilerError::InvalidSpec {
+                        context: ctx,
+                        reason: format!("expected 2D [rows, d], got {sh:?}"),
+                    });
+                };
+                if *cols != d {
+                    return Err(InklingCompilerError::DimensionMismatch {
+                        context: ctx,
+                        expected: d,
+                        actual: *cols,
+                    });
+                }
+                Ok(Some(StateMatrix::try_new(ctx, *rows, d, vals)?))
+            };
+        let l23_sink_proj = load_opt_2d(
+            "model.layers.23.self_attn.sink_proj.weight",
+            "HydratedInklingSkeleton::l23_sink_proj",
+        )?;
+        let l23_o_gate_proj = load_opt_2d(
+            "model.layers.23.self_attn.o_proj.gate_proj.weight",
+            "HydratedInklingSkeleton::l23_o_gate_proj",
+        )?;
+
         let reader_query_bank = InklingReaderQueryBank::try_new(
             topology,
             d,
@@ -1348,9 +1593,99 @@ impl HydratedInklingSkeleton {
             post_mlp_sconv,
             routers,
             final_norm_weight,
+            embed_norm_weight,
             post_attn_norm_weights,
             vocab_metadata,
+            special_token_ids,
+            special_embed_rows,
+            special_lm_head_rows,
+            lexical_token_ids,
+            lexical_embed_rows,
+            lexical_lm_head_rows,
+            l23_sink_proj,
+            l23_o_gate_proj,
         })
+    }
+
+    /// Assemble sparse `embed.weight` rows (`lexical` + `special`) keyed by `token_id`.
+    #[must_use]
+    pub fn sparse_embed_rows(&self) -> BTreeMap<u32, Vec<f64>> {
+        let mut map = BTreeMap::new();
+        if let Some(ref lex) = self.lexical_embed_rows {
+            for (i, &tid) in self.lexical_token_ids.iter().enumerate() {
+                if i < lex.nrows() {
+                    map.insert(tid, lex.row(i).to_vec());
+                }
+            }
+        }
+        if let Some(ref spec) = self.special_embed_rows {
+            for (i, &tid) in self.special_token_ids.iter().enumerate() {
+                if i < spec.nrows() {
+                    map.insert(tid, spec.row(i).to_vec());
+                }
+            }
+        }
+        map
+    }
+
+    /// Assemble sparse `unembed.weight` / `lm_head.weight` rows (`lexical` + `special`) keyed by `token_id`.
+    #[must_use]
+    pub fn sparse_unembed_rows(&self) -> BTreeMap<u32, Vec<f64>> {
+        let mut map = BTreeMap::new();
+        if let Some(ref lex) = self.lexical_lm_head_rows {
+            for (i, &tid) in self.lexical_token_ids.iter().enumerate() {
+                if i < lex.nrows() {
+                    map.insert(tid, lex.row(i).to_vec());
+                }
+            }
+        }
+        if let Some(ref spec) = self.special_lm_head_rows {
+            for (i, &tid) in self.special_token_ids.iter().enumerate() {
+                if i < spec.nrows() {
+                    map.insert(tid, spec.row(i).to_vec());
+                }
+            }
+        }
+        map
+    }
+
+    /// Deterministic fallback tint token IDs per `ExoChannel` drawn from `lexical_token_ids`.
+    #[must_use]
+    pub fn default_tint_ids_by_channel(&self) -> BTreeMap<ExoChannel, Vec<u32>> {
+        let pool: &[u32] = if !self.lexical_token_ids.is_empty() {
+            &self.lexical_token_ids
+        } else {
+            &self.special_token_ids
+        };
+        let mut out = BTreeMap::new();
+        if pool.is_empty() {
+            return out;
+        }
+        for (idx, ch) in ExoChannel::ALL.into_iter().enumerate() {
+            let a = pool[(2 * idx) % pool.len()];
+            let b = pool[(2 * idx + 1) % pool.len()];
+            out.insert(ch, if a == b { vec![a] } else { vec![a, b] });
+        }
+        out
+    }
+
+    /// Deterministic fallback tint token IDs per `ExoRoleEnvelope` drawn from `lexical_token_ids`.
+    #[must_use]
+    pub fn default_tint_ids_by_role(&self) -> BTreeMap<ExoRoleEnvelope, Vec<u32>> {
+        let pool: &[u32] = if !self.lexical_token_ids.is_empty() {
+            &self.lexical_token_ids
+        } else {
+            &self.special_token_ids
+        };
+        let mut out = BTreeMap::new();
+        if pool.is_empty() {
+            return out;
+        }
+        for (idx, role) in ExoRoleEnvelope::ALL.into_iter().enumerate() {
+            let t = pool[(pool.len().saturating_sub(1 + idx)) % pool.len()];
+            out.insert(role, vec![t]);
+        }
+        out
     }
 }
 
@@ -2004,6 +2339,7 @@ pub struct HydratedLabStatesBundle {
     pub site_visits: Vec<usize>,
     pub mlp_in_flat: Vec<f64>,
     pub resid_post_flat: Vec<f64>,
+    pub h_final_flat: Option<Vec<f64>>,
 }
 
 impl HydratedLabStatesBundle {
@@ -2084,6 +2420,20 @@ impl HydratedLabStatesBundle {
         }
         let (_, mlp_in_flat) = decode_tensor_f64(&mlp_view, "HydratedLabStatesBundle::mlp_in")?;
         let (_, resid_post_flat) = decode_tensor_f64(&res_view, "HydratedLabStatesBundle::resid_post")?;
+        let h_final_flat = if let Ok(hf_view) = st.tensor("h_final") {
+            if hf_view.shape() != [n_anchors, hidden_size] {
+                return Err(skel_io_err(
+                    states_path,
+                    format!(
+                        "expected `h_final` shape [{n_anchors}, {hidden_size}], got {:?}",
+                        hf_view.shape()
+                    ),
+                ));
+            }
+            Some(decode_tensor_f64(&hf_view, "HydratedLabStatesBundle::h_final")?.1)
+        } else {
+            None
+        };
 
         Ok(Self {
             n_anchors,
@@ -2092,7 +2442,27 @@ impl HydratedLabStatesBundle {
             site_visits,
             mlp_in_flat,
             resid_post_flat,
+            h_final_flat,
         })
+    }
+
+    pub fn h_final_row(
+        &self,
+        anchor_id: usize,
+    ) -> Result<Option<&[f64]>, InklingCompilerError> {
+        if anchor_id >= self.n_anchors {
+            return Err(InklingCompilerError::InvalidSpec {
+                context: "HydratedLabStatesBundle::h_final_row",
+                reason: format!(
+                    "anchor_id={anchor_id} out of bounds ({})",
+                    self.n_anchors
+                ),
+            });
+        }
+        Ok(self.h_final_flat.as_ref().map(|hf| {
+            let base = anchor_id * self.hidden_size;
+            &hf[base..base + self.hidden_size]
+        }))
     }
 
     #[must_use]

@@ -9,10 +9,9 @@ use crate::numerics::checkpoint::io::candidate_tensor_names;
 use half::{bf16, f16};
 use memmap2::{Mmap, MmapOptions};
 use safetensors::tensor::{Dtype, SafeTensors, TensorView};
-use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 fn dtype_byte_width(tensor_name: &str, dtype: Dtype) -> Result<usize, V2CompilerError> {
     match dtype {
@@ -64,78 +63,24 @@ fn decode_slice_into(dtype: Dtype, bytes: &[u8], dst: &mut [f64]) -> Result<(), 
     Ok(())
 }
 
-fn validate_shard_basename(name: &str) -> Result<(), V2CompilerError> {
-    let mut comps = Path::new(name).components();
-    let single_normal =
-        matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none();
-    if !single_normal
-        || name.contains(['/', '\\', '\0', ':'])
-        || name.contains("..")
-        || name == "model.safetensors.index.json"
-        || name == "config.json"
-    {
-        return Err(V2CompilerError::WireIntegrity(format!(
-            "unsafe shard filename in weight_map: {name:?}"
-        )));
-    }
-    Ok(())
-}
-
 fn mmap_checkpoint_shard(
     snapshot_dir: &Path,
     tensor_name: &str,
 ) -> Result<(PathBuf, Vec<String>, Mmap), V2CompilerError> {
     let candidates = candidate_tensor_names(tensor_name);
-    let idx_path = snapshot_dir.join("model.safetensors.index.json");
-    let (shard_path, search_names): (PathBuf, Vec<String>) = if idx_path.exists() {
-        let raw = std::fs::read_to_string(&idx_path).map_err(|e| {
-            V2CompilerError::WireIntegrity(format!("read {}: {e}", idx_path.display()))
-        })?;
-        let val: Value = serde_json::from_str(&raw).map_err(|e| {
-            V2CompilerError::WireIntegrity(format!("parse {}: {e}", idx_path.display()))
-        })?;
-        let wmap = val
-            .get("weight_map")
-            .and_then(Value::as_object)
-            .ok_or_else(|| {
-                V2CompilerError::WireIntegrity("index.json missing weight_map object".into())
-            })?;
-        let (matched, shard_val) = candidates
-            .iter()
-            .find_map(|c| wmap.get(c).map(|s| (c.clone(), s)))
-            .ok_or_else(|| {
-                V2CompilerError::WireIntegrity(format!(
-                    "tensor {tensor_name:?} not found in checkpoint"
-                ))
-            })?;
-        let shard_name = shard_val.as_str().ok_or_else(|| {
-            V2CompilerError::WireIntegrity("weight_map shard value must be string".into())
-        })?;
-        validate_shard_basename(shard_name)?;
-        (snapshot_dir.join(shard_name), vec![matched])
-    } else {
-        (snapshot_dir.join("model.safetensors"), candidates)
-    };
+    let (shard_path, resolved_name, _, _) =
+        safetensors_surgeon::resolve_checkpoint_tensor_shard(snapshot_dir, &candidates)
+            .map_err(|e| V2CompilerError::WireIntegrity(e.to_string()))?;
 
     let file = File::open(&shard_path).map_err(|e| {
         V2CompilerError::WireIntegrity(format!("open {}: {e}", shard_path.display()))
     })?;
-    let file_len = file
-        .metadata()
-        .map_err(|e| V2CompilerError::WireIntegrity(format!("stat {}: {e}", shard_path.display())))?
-        .len();
-    if file_len == 0 {
-        return Err(V2CompilerError::WireIntegrity(format!(
-            "empty safetensors shard {}",
-            shard_path.display()
-        )));
-    }
-    // SAFETY: local read-only `.safetensors` checkpoint shard; `SafeTensors::deserialize`
-    // borrows `Mmap` strictly within the caller's stack frame while decoding into owned buffers.
+    // SAFETY: local read-only `.safetensors` checkpoint shard validated by `safetensors_surgeon`;
+    // `SafeTensors::deserialize` borrows `Mmap` strictly within the caller's stack frame.
     let mmap = unsafe { MmapOptions::new().map(&file) }.map_err(|e| {
         V2CompilerError::WireIntegrity(format!("mmap {}: {e}", shard_path.display()))
     })?;
-    Ok((shard_path, search_names, mmap))
+    Ok((shard_path, vec![resolved_name], mmap))
 }
 
 fn resolve_matrix_2d_view<'a>(

@@ -4,12 +4,11 @@
 
 use crate::inkling::mxfp8::{quantize_mxfp8_1x32_into, MXFP8_BLOCK_SIZE, MXFP8_NEUTRAL_SCALE_E8M0};
 use crate::inkling::plan::{
-    check_finite_slice, detect_inkling_key_layout, encode_dense_row_into, load_checkpoint_headers,
+    check_finite_slice, detect_inkling_key_layout, encode_dense_row_into, lower_vocab_patches,
     validate_mxfp8_scale_header, GateUpPacking, InklingKeyLayout, ResolvedGateUpPacking,
     VocabRowPatchSpec,
 };
-use crate::inkling::tokenizer::{INKLING_IMAGE_TOKEN_ID, INKLING_UNPADDED_VOCAB_SIZE};
-use crate::read::read_checkpoint_tensor_f64;
+use crate::read::{load_checkpoint_headers, read_checkpoint_tensor_f64};
 use crate::{CheckpointPatchPlan, OutputStrategy, SurgeonError, TensorEdit};
 use safetensors::{tensor::TensorInfo, Dtype};
 use serde::{Deserialize, Serialize};
@@ -375,6 +374,37 @@ impl Default for AlcoveRouterBiasGate {
     }
 }
 
+/// Zero-widening (`tensor_byte_delta == 0`) sparse 2D row replacement on full-attention
+/// `sink_proj` (`[num_heads, d]`) and `o_proj.gate_proj` (`[num_heads * head_dim, d]`),
+/// leaving `q_proj` and `k_proj` completely untouched (`0.0` `QK` perturbation).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct L23AttentionGeodesicPatchSpec {
+    /// Full-attention layer index (`23` on `Inkling-2-Mini`).
+    pub layer_index: usize,
+    /// Replacement rows `[d]` keyed by head index `h` in `sink_proj.weight` (`[num_heads, d]`).
+    pub sink_proj_rows: BTreeMap<usize, Vec<f32>>,
+    /// Replacement rows `[d]` keyed by row index `r = h * head_dim + c` in `o_proj.gate_proj.weight` (`[num_heads * head_dim, d]`).
+    pub o_gate_proj_rows: BTreeMap<usize, Vec<f32>>,
+}
+
+impl Default for L23AttentionGeodesicPatchSpec {
+    fn default() -> Self {
+        Self {
+            layer_index: 23,
+            sink_proj_rows: BTreeMap::new(),
+            o_gate_proj_rows: BTreeMap::new(),
+        }
+    }
+}
+
+impl L23AttentionGeodesicPatchSpec {
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.sink_proj_rows.is_empty() && self.o_gate_proj_rows.is_empty()
+    }
+}
+
 /// Zero-widening (`0` extra parameters, `config.json` unchanged) in-place native MoE alcove
 /// and Modula vocabulary patch planner for `Inkling-2-Mini` (`MXFP8` + `BF16`, `Stacked3D` + `HfSplit`).
 #[derive(Debug, Clone)]
@@ -391,6 +421,8 @@ pub struct InklingAlcovePatchPlan {
     pub alcoves: Vec<InklingDormantAlcoveSpec>,
     /// Untied `embed` / optional `unembed` row replacements (`token_id < 200_058`, `token_id != 200_054`).
     pub vocab_patches: Vec<VocabRowPatchSpec>,
+    /// Optional zero-widening `L23` geodesic attention (`sink_proj` + `o_proj.gate_proj`) row patches.
+    pub l23_attention_patch: Option<L23AttentionGeodesicPatchSpec>,
     /// Verify Modula hypersphere norms ($\|\mathbf{w}_E\|_2 = \sqrt{d}$, $\|\mathbf{w}_U\|_2 = 1.0$) on `vocab_patches`.
     pub enforce_modula_vocab_norms: bool,
     /// Verify post-sigmoid router bias window ($-1.0 < b_e < b_{(\text{top\_k})} - \varepsilon_{\text{bg}}$) against untouched native biases.
@@ -410,6 +442,7 @@ impl InklingAlcovePatchPlan {
             expected_moe_intermediate_size: None,
             alcoves: Vec::new(),
             vocab_patches: Vec::new(),
+            l23_attention_patch: None,
             enforce_modula_vocab_norms: true,
             router_bias_gate: Some(AlcoveRouterBiasGate::default()),
             output_strategy: OutputStrategy::default(),
@@ -827,6 +860,101 @@ fn validate_2d_scale_header(
     Ok(())
 }
 
+fn lower_sparse_2d_rows_into_plan(
+    patch_plan: &mut CheckpointPatchPlan,
+    headers: &BTreeMap<String, TensorInfo>,
+    candidate_keys: &[String],
+    hidden_size: usize,
+    rows_by_index: BTreeMap<usize, Vec<f32>>,
+) -> Result<(), SurgeonError> {
+    if rows_by_index.is_empty() {
+        return Ok(());
+    }
+    let resolved_key = candidate_keys
+        .iter()
+        .find(|k| headers.contains_key(k.as_str()))
+        .cloned()
+        .ok_or_else(|| SurgeonError::MissingTensor {
+            name: candidate_keys[0].clone(),
+        })?;
+    let info = &headers[&resolved_key];
+    if !matches!(info.dtype, Dtype::BF16 | Dtype::F16 | Dtype::F32) {
+        return Err(SurgeonError::UnsupportedDtype {
+            name: resolved_key,
+            dtype: info.dtype,
+        });
+    }
+    let [num_rows, num_cols] = info.shape.as_slice() else {
+        return Err(SurgeonError::NotMatrix2D {
+            name: resolved_key,
+            actual: info.shape.clone(),
+        });
+    };
+    if *num_rows == 0 || *num_cols != hidden_size {
+        return Err(SurgeonError::DimensionMismatch {
+            name: resolved_key,
+            expected: ((*num_rows).max(1), hidden_size),
+            actual: (*num_rows, *num_cols),
+        });
+    }
+    for (&row_idx, row) in &rows_by_index {
+        if row_idx >= *num_rows {
+            return Err(SurgeonError::RowIndexOutOfBounds {
+                name: resolved_key,
+                row_index: row_idx,
+                num_rows: *num_rows,
+            });
+        }
+        if row.len() != hidden_size {
+            return Err(SurgeonError::BufferLengthMismatch {
+                name: resolved_key,
+                expected: hidden_size,
+                actual: row.len(),
+            });
+        }
+        check_finite_slice(&resolved_key, row, hidden_size, row_idx)?;
+    }
+    patch_plan
+        .expected_shapes
+        .insert(resolved_key.clone(), (*num_rows, hidden_size));
+    patch_plan.insert_edit(resolved_key, TensorEdit::ReplaceRows2D { rows_by_index })
+}
+
+pub(super) fn lower_l23_attention_geodesic_patch(
+    patch_plan: &mut CheckpointPatchPlan,
+    headers: &BTreeMap<String, TensorInfo>,
+    layer_prefix: &str,
+    hidden_size: usize,
+    patch: L23AttentionGeodesicPatchSpec,
+) -> Result<(), SurgeonError> {
+    let l = patch.layer_index;
+    let sink_candidates = [
+        format!("{layer_prefix}.{l}.self_attn.sink_proj.weight"),
+        format!("{layer_prefix}.{l}.attn.attn_sink_proj.weight"),
+        format!("{layer_prefix}.{l}.self_attn.attn_sink_proj.weight"),
+    ];
+    lower_sparse_2d_rows_into_plan(
+        patch_plan,
+        headers,
+        &sink_candidates,
+        hidden_size,
+        patch.sink_proj_rows,
+    )?;
+
+    let gate_candidates = [
+        format!("{layer_prefix}.{l}.self_attn.o_proj.gate_proj.weight"),
+        format!("{layer_prefix}.{l}.attn.gate_attn.weight"),
+        format!("{layer_prefix}.{l}.self_attn.gate_attn.weight"),
+    ];
+    lower_sparse_2d_rows_into_plan(
+        patch_plan,
+        headers,
+        &gate_candidates,
+        hidden_size,
+        patch.o_gate_proj_rows,
+    )
+}
+
 fn lower_alcove_plan(
     spec: InklingAlcovePatchPlan,
     checkpoint_dir: &Path,
@@ -836,9 +964,13 @@ fn lower_alcove_plan(
             "InklingAlcovePatchPlan hidden_size must be positive".into(),
         ));
     }
-    if spec.alcoves.is_empty() && spec.vocab_patches.is_empty() {
+    let has_l23_attn = spec
+        .l23_attention_patch
+        .as_ref()
+        .is_some_and(|p| !p.is_empty());
+    if spec.alcoves.is_empty() && spec.vocab_patches.is_empty() && !has_l23_attn {
         return Err(SurgeonError::ConfigMismatch(
-            "InklingAlcovePatchPlan must specify at least one alcove or vocab_patch".into(),
+            "InklingAlcovePatchPlan must specify at least one alcove, vocab_patch, or l23_attention_patch".into(),
         ));
     }
 
@@ -860,133 +992,27 @@ fn lower_alcove_plan(
                     .into(),
             ));
         };
-        let embed_info = headers
-            .get(embed_key)
-            .ok_or_else(|| SurgeonError::MissingTensor {
-                name: embed_key.to_owned(),
-            })?;
-        let [embed_rows, embed_cols] = embed_info.shape.as_slice() else {
-            return Err(SurgeonError::NotMatrix2D {
-                name: embed_key.to_owned(),
-                actual: embed_info.shape.clone(),
-            });
-        };
-        if *embed_cols != spec.hidden_size {
-            return Err(SurgeonError::DimensionMismatch {
-                name: embed_key.to_owned(),
-                expected: (*embed_rows, spec.hidden_size),
-                actual: (*embed_rows, *embed_cols),
-            });
-        }
-        let needs_unembed = spec.vocab_patches.iter().any(|vp| vp.unembed_row.is_some());
-        let unembed_rows_opt = if needs_unembed {
-            let unembed_info =
-                headers
-                    .get(unembed_key)
-                    .ok_or_else(|| SurgeonError::MissingTensor {
-                        name: unembed_key.to_owned(),
-                    })?;
-            let [u_rows, u_cols] = unembed_info.shape.as_slice() else {
-                return Err(SurgeonError::NotMatrix2D {
-                    name: unembed_key.to_owned(),
-                    actual: unembed_info.shape.clone(),
-                });
-            };
-            if *u_cols != spec.hidden_size {
-                return Err(SurgeonError::DimensionMismatch {
-                    name: unembed_key.to_owned(),
-                    expected: (*u_rows, spec.hidden_size),
-                    actual: (*u_rows, *u_cols),
-                });
-            }
-            Some(*u_rows)
-        } else {
-            None
-        };
-
-        let mut seen_tokens = BTreeSet::new();
-        let mut embed_by_idx = BTreeMap::new();
-        let mut unembed_by_idx = BTreeMap::new();
-        for vp in spec.vocab_patches {
-            if vp.token_id == INKLING_IMAGE_TOKEN_ID {
-                return Err(SurgeonError::ConfigMismatch(format!(
-                    "VocabRowPatchSpec token_id {} is reserved for Inkling2Processor image_token",
-                    INKLING_IMAGE_TOKEN_ID
-                )));
-            }
-            if vp.token_id >= INKLING_UNPADDED_VOCAB_SIZE {
-                return Err(SurgeonError::RowIndexOutOfBounds {
-                    name: embed_key.to_owned(),
-                    row_index: vp.token_id,
-                    num_rows: INKLING_UNPADDED_VOCAB_SIZE,
-                });
-            }
-            if !seen_tokens.insert(vp.token_id) {
-                return Err(SurgeonError::ConfigMismatch(format!(
-                    "duplicate VocabRowPatchSpec for token_id={}",
-                    vp.token_id
-                )));
-            }
-            if vp.token_id >= *embed_rows {
-                return Err(SurgeonError::RowIndexOutOfBounds {
-                    name: embed_key.to_owned(),
-                    row_index: vp.token_id,
-                    num_rows: *embed_rows,
-                });
-            }
-            if spec.enforce_modula_vocab_norms {
-                verify_modula_vocab_patch_norms(&vp, spec.hidden_size, 1e-4)?;
-            } else {
-                if vp.embed_row.len() != spec.hidden_size {
-                    return Err(SurgeonError::BufferLengthMismatch {
-                        name: embed_key.to_owned(),
-                        expected: spec.hidden_size,
-                        actual: vp.embed_row.len(),
-                    });
-                }
-                check_finite_slice(embed_key, &vp.embed_row, spec.hidden_size, vp.token_id)?;
-            }
-            embed_by_idx.insert(vp.token_id, vp.embed_row);
-            if let Some(u_row) = vp.unembed_row {
-                let u_rows = unembed_rows_opt.expect("checked needs_unembed");
-                if vp.token_id >= u_rows {
-                    return Err(SurgeonError::RowIndexOutOfBounds {
-                        name: unembed_key.to_owned(),
-                        row_index: vp.token_id,
-                        num_rows: u_rows,
-                    });
-                }
-                if !spec.enforce_modula_vocab_norms {
-                    if u_row.len() != spec.hidden_size {
-                        return Err(SurgeonError::BufferLengthMismatch {
-                            name: unembed_key.to_owned(),
-                            expected: spec.hidden_size,
-                            actual: u_row.len(),
-                        });
-                    }
-                    check_finite_slice(unembed_key, &u_row, spec.hidden_size, vp.token_id)?;
-                }
-                unembed_by_idx.insert(vp.token_id, u_row);
-            }
-        }
-        patch_plan
-            .expected_shapes
-            .insert(embed_key.to_owned(), (*embed_rows, spec.hidden_size));
-        patch_plan.insert_edit(
+        lower_vocab_patches(
+            &mut patch_plan,
+            &headers,
             embed_key,
-            TensorEdit::ReplaceRows2D {
-                rows_by_index: embed_by_idx,
-            },
+            unembed_key,
+            spec.hidden_size,
+            spec.enforce_modula_vocab_norms,
+            spec.vocab_patches,
         )?;
-        if let Some(u_rows) = unembed_rows_opt {
-            patch_plan
-                .expected_shapes
-                .insert(unembed_key.to_owned(), (u_rows, spec.hidden_size));
-            patch_plan.insert_edit(
-                unembed_key,
-                TensorEdit::ReplaceRows2D {
-                    rows_by_index: unembed_by_idx,
-                },
+    }
+
+    // 1b. Lower optional zero-widening L23 geodesic attention (`sink_proj` + `o_proj.gate_proj`) patch.
+    let layer_prefix = prefix.layer_prefix();
+    if let Some(attn_patch) = spec.l23_attention_patch {
+        if !attn_patch.is_empty() {
+            lower_l23_attention_geodesic_patch(
+                &mut patch_plan,
+                &headers,
+                layer_prefix,
+                spec.hidden_size,
+                attn_patch,
             )?;
         }
     }
@@ -996,7 +1022,6 @@ fn lower_alcove_plan(
     }
 
     // 2. Group alcoves by layer, rejecting duplicate `(layer_index, expert_index)` targets.
-    let layer_prefix = prefix.layer_prefix();
     let mut seen_coords = BTreeSet::new();
     let mut by_layer: BTreeMap<usize, Vec<InklingDormantAlcoveSpec>> = BTreeMap::new();
     for alcove in spec.alcoves {

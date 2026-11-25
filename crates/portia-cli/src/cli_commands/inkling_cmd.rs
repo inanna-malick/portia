@@ -8,23 +8,23 @@ use anyhow::{bail, Context, Result};
 use clap::Subcommand;
 use portia_compiler::inkling::vocab_isa::verify_exo_isa_in_bounds_with_limit;
 use portia_compiler::inkling::{
-    build_inkling_alcove_patch_plan, collect_causal_downstream_queries,
-    compile_inkling_full_stack_exo_manifest, extract_inkling_skeleton, project_orthogonal_two_pass,
-    simulate_surgery_from_skeleton_path, verify_exo_isa_in_bounds, CorePassRegime, DiodeTargets,
-    FullStackSiteDisposition, HydratedInklingSkeleton, HydratedLabStatesBundle,
+    build_inkling_alcove_patch_plan, canonical_exo_isa_tokenizer_rewrite_specs,
+    compile_inkling_from_d1_bundle, compile_inkling_full_stack_exo_manifest,
+    compile_quiet_alcoves_from_d1_bundle, extract_inkling_skeleton,
+    simulate_surgery_from_skeleton_path, verify_exo_isa_in_bounds, AlcoveHabitatPolicy,
+    CompiledD1AlcoveBundleOutput, CompiledD1BundleOutput, D1AnchorRecord, D1BundleCompileOptions,
+    DiodeTargets, FullStackSiteDisposition, HydratedInklingSkeleton, HydratedLabStatesBundle,
     InklingCheckpointConfig, InklingFullStackExoRecipe, InklingFullStackSiteObligation,
     SkeletonExtractionReceipt, SkeletonSimulationReport, SkeletonSurgerySpec,
-    DEFAULT_HIPPOCRATIC_KL_H_BUDGET_NATS, EMPIRICAL_OUTLIER_COORDS, INKLING_HIDDEN_SIZE,
-    INKLING_MOE_INTERMEDIATE_SIZE,
+    DEFAULT_HIPPOCRATIC_KL_H_BUDGET_NATS, INKLING_HIDDEN_SIZE, INKLING_MOE_INTERMEDIATE_SIZE,
 };
 use portia_compiler::model_identity::{resolve_default_worker_python, INKLING_2_MINI_MODEL_ID};
 use portia_compiler::numerics::StateMatrix;
 use portia_compiler::wire::{WireSiteCartridgeManifestJson, WireVocabChannelPatchJson};
-use portia_core::coords::{LayerIndex, LoopSiteCoord, VisitIndex};
+use portia_core::coords::LoopSiteCoord;
 use portia_core::exo::{
-    CaptureSpecManifest, ExoChannel, ExoRoleEnvelope, HippocraticPreflightReport,
-    ParquetSafetensorsBundlePaths, PatchEvalArmWeights, PatchEvalSpecManifest, PatchEvalTargetSpec,
-    INKLING_UNPADDED_VOCAB_SIZE,
+    CaptureSpecManifest, HippocraticPreflightReport, ParquetSafetensorsBundlePaths,
+    PatchEvalArmWeights, PatchEvalSpecManifest, PatchEvalTargetSpec, INKLING_UNPADDED_VOCAB_SIZE,
 };
 use portia_core::CartridgeBank;
 use portia_runtime::HttpBlobClient;
@@ -60,13 +60,23 @@ pub enum InklingSubcommand {
         #[arg(long)]
         specs_json: Option<PathBuf>,
     },
-    /// Furnish dormant native MoE alcoves (`L18..L23`) and Modula-projected `vocab_patches` in-place (`tensor_byte_delta == 0`).
+    /// Furnish dormant native MoE alcoves (`UPSTREAM_QUIET_ALCOVES` `L18..L22` + optional `CW-2` `L23` geodesic copy-head anti-tilt) and Modula-projected `vocab_patches` in-place (`tensor_byte_delta == 0`).
     #[command(name = "patch-alcoves")]
     PatchAlcoves {
         #[arg(long)]
         checkpoint_dir: PathBuf,
+        /// Serialized `InklingAlcoveCliSpec` JSON file (mutually exclusive with `--bundle-dir`).
+        #[arg(long, required_unless_present = "bundle_dir", conflicts_with = "bundle_dir")]
+        spec_json: Option<PathBuf>,
+        /// Optional `D1` `lab-capture` bundle directory (`anchors.parquet` + `states.safetensors`) to compile `UPSTREAM_QUIET_ALCOVES` directly without hand-solved float arrays.
+        #[arg(long, required_unless_present = "spec_json")]
+        bundle_dir: Option<PathBuf>,
+        /// Optional `inkling_skeleton.safetensors` path (auto-extracted from `--checkpoint-dir` when omitted with `--bundle-dir`).
         #[arg(long)]
-        spec_json: PathBuf,
+        skeleton_safetensors: Option<PathBuf>,
+        /// Also compile `CW-2` `1.5°–3.1°` `SO(d)` geodesic copy-head anti-tilt across `L23.self_attn.{sink_proj, o_proj.gate_proj}` when compiling from `--bundle-dir`.
+        #[arg(long, default_value_t = false)]
+        l23_geodesic_antitilt: bool,
         #[arg(long)]
         out_dir: PathBuf,
         #[arg(long, default_value_t = false)]
@@ -75,16 +85,16 @@ pub enum InklingSubcommand {
         #[arg(long, default_value_t = false)]
         patch_exo_tokenizer: bool,
     },
-    /// Compile a two-tier `Inkling-2-Mini` `WireSiteCartridgeManifestJson` from a serialized `InklingFullStackManifestSpec` JSON file or a `lab-capture` bundle directory (`anchors.parquet` + `states.safetensors`).
+    /// Compile a two-tier `Inkling-2-Mini` `WireSiteCartridgeManifestJson` from a serialized `InklingFullStackManifestSpec` JSON file or a `D1` `lab-capture` bundle directory (`anchors.parquet` + `states.safetensors`).
     #[command(name = "compile-manifest")]
     CompileManifest {
         /// Serialized `InklingFullStackManifestSpec` JSON file (or a `lab-capture` bundle directory).
         #[arg(long)]
         spec_json: Option<PathBuf>,
-        /// Optional `lab-capture` bundle directory (`anchors.parquet` + `states.safetensors`) to ingest directly into calibration obligations.
+        /// Optional `lab-capture` bundle directory (`anchors.parquet` + `states.safetensors`) compiled directly via `compile_inkling_from_d1_bundle`.
         #[arg(long)]
         bundle_dir: Option<PathBuf>,
-        /// Optional `inkling_skeleton.safetensors` path used for `hidden_size` / `moe_intermediate_size` discovery and causal `BlockAttnRes` reader nullspace projection when compiling from a `lab-capture` bundle.
+        /// Optional `inkling_skeleton.safetensors` path used for `ShortConv`, causal `BlockAttnRes` reader nullspace, `TopKRouter` competition, and `15`-token `vocab_patches`.
         #[arg(long)]
         skeleton_safetensors: Option<PathBuf>,
         /// Target sidecar bank wire key when compiling from a `lab-capture` bundle (defaults to `OrientTrunk`).
@@ -93,6 +103,12 @@ pub enum InklingSubcommand {
         /// Optional target `visit_step` (`10..47`) when compiling from a `lab-capture` bundle (defaults to `47` / `L23` when present).
         #[arg(long)]
         target_visit_step: Option<usize>,
+        /// Skip compiling `15`-token `Exo` `vocab_patches` when compiling from a `D1` bundle.
+        #[arg(long, default_value_t = false)]
+        no_vocab_isa: bool,
+        /// Also compile `ExoRole:*` stance obligations when multiple role stances appear in a `D1` bundle.
+        #[arg(long, default_value_t = false)]
+        compile_role_obligations: bool,
         #[arg(long)]
         out_json: PathBuf,
     },
@@ -264,28 +280,7 @@ pub struct InklingFullStackManifestSpec {
 /// Build the canonical `14` zero-resize `SpecialTokenRewriteSpec` entries for the `15`-token
 /// `Exo` Parent-Hub ISA (`12` cloned `ExoChannel` opcodes + `2` cloned `ExoRoleEnvelope` tokens).
 pub fn canonical_exo_isa_rewrite_specs() -> Result<Vec<SpecialTokenRewriteSpec>> {
-    let report = verify_exo_isa_in_bounds()
-        .context("Exo Parent-Hub ISA bounds verification failed")?;
-    let mut specs = Vec::with_capacity(report.cloned_channels.len() + report.cloned_roles.len());
-    for ch in ExoChannel::ALL {
-        if let Some(expected_old) = ch.original_unused_str() {
-            specs.push(SpecialTokenRewriteSpec {
-                token_id: ch.token_id() as usize,
-                expected_old_token: expected_old.to_string(),
-                new_token: ch.token_str().to_string(),
-            });
-        }
-    }
-    for role in ExoRoleEnvelope::ALL {
-        if let Some(expected_old) = role.original_unused_str() {
-            specs.push(SpecialTokenRewriteSpec {
-                token_id: role.token_id() as usize,
-                expected_old_token: expected_old.to_string(),
-                new_token: role.token_str().to_string(),
-            });
-        }
-    }
-    Ok(specs)
+    canonical_exo_isa_tokenizer_rewrite_specs().map_err(Into::into)
 }
 
 /// Execute `portia-cli inkling patch-alcoves` programmatically and return `(PatchReceipt, Option<RewrittenSpecialTokens>)`.
@@ -536,66 +531,46 @@ fn invoke_inkling_lab_python(args: &[String]) -> Result<String> {
     Ok(stdout)
 }
 
-#[derive(Debug, Clone, Deserialize)]
-struct LabAnchorMetadataRow {
-    anchor_id: usize,
-    #[serde(default)]
-    parent_anchor_id: Option<usize>,
-    #[serde(default)]
-    anchor_kind: String,
-    #[serde(default)]
-    h0_pass: Option<bool>,
-}
-
 #[derive(Debug, Deserialize)]
 struct LabBundleInspectResponse {
     ok: bool,
-    anchors: Vec<LabAnchorMetadataRow>,
+    anchors: Vec<D1AnchorRecord>,
 }
 
-fn visit_step_to_site_and_disposition(
-    visit_step: usize,
-) -> Result<(LoopSiteCoord, FullStackSiteDisposition)> {
-    if (42..48).contains(&visit_step) {
-        let layer = 18 + (visit_step - 42);
-        return Ok((
-            LoopSiteCoord::new(LayerIndex::new(layer), VisitIndex::new(0)),
-            FullStackSiteDisposition::Coda,
-        ));
+/// Build the `python -m inkling_lab capture` CLI argv for local `--checkpoint-dir` execution,
+/// forwarding `--cartridge-json <PATH>` whenever supplied.
+#[must_use]
+pub fn build_local_lab_capture_py_args(
+    checkpoint_dir: &Path,
+    spec_json: &Path,
+    target_out: &Path,
+    arm: &str,
+    run_id: &str,
+    cartridge_json: Option<&Path>,
+) -> Vec<String> {
+    let mut py_args = vec![
+        "capture".to_string(),
+        "--checkpoint-dir".to_string(),
+        checkpoint_dir.display().to_string(),
+        "--spec".to_string(),
+        spec_json.display().to_string(),
+        "--out-dir".to_string(),
+        target_out.display().to_string(),
+        "--arm".to_string(),
+        arm.to_string(),
+        "--run-id".to_string(),
+        run_id.to_string(),
+    ];
+    if let Some(cart_path) = cartridge_json {
+        py_args.push("--cartridge-json".to_string());
+        py_args.push(cart_path.display().to_string());
     }
-    if (6..42).contains(&visit_step) {
-        let rel = visit_step - 6;
-        let pass = rel / 12;
-        let layer = 6 + (rel % 12);
-        if !(10..=17).contains(&layer) {
-            bail!(
-                "Core loop visit_step={visit_step} maps to layer {layer}; full-stack Core obligations require layers 10..=17 or Coda 18..=23"
-            );
-        }
-        let regime = if pass == 2 {
-            CorePassRegime::ReadoutP3
-        } else {
-            CorePassRegime::TelegraphP12
-        };
-        return Ok((
-            LoopSiteCoord::new(LayerIndex::new(layer), VisitIndex::new(pass)),
-            FullStackSiteDisposition::Core(regime),
-        ));
-    }
-    bail!(
-        "visit_step={visit_step} is outside compilable Tier-1/Tier-2 sites (Core L10..=17 steps 10..42 or Coda L18..=23 steps 42..48)"
-    )
+    py_args
 }
 
-/// Ingest a `lab-capture` bundle directory (`anchors.parquet` + `states.safetensors`) directly into
-/// an [`InklingFullStackManifestSpec`] (`0` JSON float ferry: `states.safetensors` is memory-mapped
-/// in Rust while `anchors.parquet` scalar rows are validated via `inkling_lab inspect-anchors`).
-pub fn load_calibration_rows_from_lab_bundle(
+fn inspect_d1_bundle_and_mmap_states(
     bundle_dir: &Path,
-    skeleton_safetensors: Option<&Path>,
-    target_bank: &str,
-    target_visit_step: Option<usize>,
-) -> Result<InklingFullStackManifestSpec> {
+) -> Result<(Vec<D1AnchorRecord>, HydratedLabStatesBundle)> {
     let paths = verify_bundle_files_exist(bundle_dir)?;
     let stdout = invoke_inkling_lab_python(&[
         "inspect-anchors".to_string(),
@@ -611,7 +586,6 @@ pub fn load_calibration_rows_from_lab_bundle(
             inspected.anchors.len()
         );
     }
-
     let states = HydratedLabStatesBundle::from_safetensors_path(&paths.states_safetensors)
         .with_context(|| format!("failed reading {}", paths.states_safetensors.display()))?;
     if states.n_anchors != inspected.anchors.len() {
@@ -621,249 +595,124 @@ pub fn load_calibration_rows_from_lab_bundle(
             inspected.anchors.len()
         );
     }
+    Ok((inspected.anchors, states))
+}
 
-    let chosen_visit = match target_visit_step {
-        Some(vs) => {
-            if states.visit_slot(vs).is_none() {
-                bail!(
-                    "requested --target-visit-step {vs} not present in bundle site_visits {:?}",
-                    states.site_visits
-                );
-            }
-            vs
-        }
-        None => [47usize, 46, 41]
-            .into_iter()
-            .find(|&cand| states.visit_slot(cand).is_some())
-            .or_else(|| {
-                states
-                    .site_visits
-                    .iter()
-                    .rev()
-                    .copied()
-                    .find(|&vs| (10..48).contains(&vs) && ((10..=17).contains(&(6 + (vs.saturating_sub(6) % 12))) || vs >= 42))
-            })
-            .context("bundle `site_visits` contains no compilable Core (L10..=17) or Coda (L18..=23) visit steps")?,
-    };
-    let site_slot = states
-        .visit_slot(chosen_visit)
-        .expect("chosen_visit verified present");
-    let (site, disposition) = visit_step_to_site_and_disposition(chosen_visit)?;
-
+/// Compile a `D1` `lab-capture` bundle (`anchors.parquet` + `states.safetensors`) directly in pure Rust
+/// via [`compile_inkling_from_d1_bundle`] (`0` `1e-3 * (mean_pos - mean_neg)` cutout, `0` JSON float ferry).
+pub fn run_inkling_compile_d1_bundle(
+    bundle_dir: &Path,
+    skeleton_safetensors: Option<&Path>,
+    target_bank: &str,
+    target_visit_step: Option<usize>,
+    compile_vocab_isa: bool,
+    compile_role_obligations: bool,
+) -> Result<CompiledD1BundleOutput> {
     let bank = CartridgeBank::from_wire_key(target_bank)
         .with_context(|| format!("unrecognized --target-bank wire key {target_bank:?}"))?;
     if matches!(bank, CartridgeBank::Base) {
         bail!("--target-bank cannot be `Base`; choose e.g. `OrientTrunk` or `ExoPayload:edit`");
     }
+    let (anchors, states) = inspect_d1_bundle_and_mmap_states(bundle_dir)?;
+    let skeleton = match skeleton_safetensors {
+        Some(skel_path) => Some(
+            HydratedInklingSkeleton::from_safetensors_path(skel_path)
+                .with_context(|| format!("failed loading skeleton {}", skel_path.display()))?,
+        ),
+        None => None,
+    };
+    let opts = D1BundleCompileOptions {
+        target_bank: bank,
+        target_visit_step,
+        compile_vocab_isa,
+        compile_role_obligations,
+        ..D1BundleCompileOptions::default()
+    };
+    compile_inkling_from_d1_bundle(&anchors, &states, skeleton.as_ref(), &opts)
+        .with_context(|| format!("compile_inkling_from_d1_bundle failed on {}", bundle_dir.display()))
+}
 
-    let mut pos_ids: Vec<usize> = inspected
-        .anchors
-        .iter()
-        .filter(|a| a.h0_pass == Some(true))
-        .map(|a| a.anchor_id)
-        .collect();
-    let mut neg_ids: Vec<usize> = inspected
-        .anchors
-        .iter()
-        .filter(|a| a.h0_pass == Some(false))
-        .map(|a| a.anchor_id)
-        .collect();
-    let mut bg_ids: Vec<usize> = inspected
-        .anchors
-        .iter()
-        .filter(|a| a.h0_pass.is_none())
-        .map(|a| a.anchor_id)
-        .collect();
+/// Compile zero-widening `UPSTREAM_QUIET_ALCOVES` (+ optional `CW-2` `L23` geodesic copy-head anti-tilt)
+/// directly from a `D1` `lab-capture` bundle and stream-patch `checkpoint_dir -> out_dir` (`tensor_byte_delta == 0`).
+pub fn run_inkling_patch_alcoves_from_d1_bundle(
+    checkpoint_dir: &Path,
+    bundle_dir: &Path,
+    skeleton_safetensors: Option<&Path>,
+    l23_geodesic_antitilt: bool,
+    out_dir: &Path,
+    copy_unmodified_shards: bool,
+    patch_exo_tokenizer: bool,
+) -> Result<(
+    PatchReceipt,
+    Option<RewrittenSpecialTokens>,
+    CompiledD1AlcoveBundleOutput,
+)> {
+    verify_exo_isa_in_bounds().context("Exo ISA bounds verification failed")?;
+    let (anchors, states) = inspect_d1_bundle_and_mmap_states(bundle_dir)?;
 
-    if pos_ids.is_empty() || neg_ids.is_empty() {
-        let all_unlabeled = inspected.anchors.iter().all(|a| a.h0_pass.is_none());
-        if all_unlabeled && matches!(bank, CartridgeBank::OrientTrunk) {
-            pos_ids.clear();
-            neg_ids.clear();
-            for a in &inspected.anchors {
-                if a.anchor_kind == "cot_end_handoff" {
-                    pos_ids.push(a.anchor_id);
-                } else {
-                    neg_ids.push(a.anchor_id);
-                }
-            }
-        }
-        if pos_ids.is_empty() || neg_ids.is_empty() {
-            bail!(
-                "lab-capture bundle {} lacks positive/negative contrast (pos_anchors={}, neg_anchors={}); provide both h0_pass=true and h0_pass=false anchors",
-                bundle_dir.display(),
-                pos_ids.len(),
-                neg_ids.len()
-            );
-        }
-    }
-    if bg_ids.is_empty() {
-        bg_ids = neg_ids.clone();
-    }
+    let skeleton = if let Some(skel_path) = skeleton_safetensors {
+        HydratedInklingSkeleton::from_safetensors_path(skel_path)
+            .with_context(|| format!("failed loading skeleton {}", skel_path.display()))?
+    } else {
+        let tmp_path = std::env::temp_dir().join(format!(
+            "portia_cli_alcove_skel_{}_{}.safetensors",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let ext_res = extract_inkling_skeleton(checkpoint_dir, &tmp_path);
+        let hyd_res = ext_res
+            .and_then(|_| HydratedInklingSkeleton::from_safetensors_path(&tmp_path));
+        let _ = std::fs::remove_file(&tmp_path);
+        hyd_res.with_context(|| {
+            format!(
+                "failed auto-extracting skeleton from checkpoint {}",
+                checkpoint_dir.display()
+            )
+        })?
+    };
 
-    let d = states.hidden_size;
-    let x_pos_rows: Vec<Vec<f64>> = pos_ids
-        .iter()
-        .map(|&aid| Ok(states.mlp_in_row(aid, site_slot)?.to_vec()))
-        .collect::<Result<Vec<_>>>()?;
-    let x_neg_rows: Vec<Vec<f64>> = neg_ids
-        .iter()
-        .map(|&aid| Ok(states.mlp_in_row(aid, site_slot)?.to_vec()))
-        .collect::<Result<Vec<_>>>()?;
-    let x_bg_rows: Vec<Vec<f64>> = bg_ids
-        .iter()
-        .map(|&aid| Ok(states.mlp_in_row(aid, site_slot)?.to_vec()))
-        .collect::<Result<Vec<_>>>()?;
+    let mut compiled = compile_quiet_alcoves_from_d1_bundle(
+        &anchors,
+        &states,
+        &skeleton,
+        None,
+        l23_geodesic_antitilt,
+        AlcoveHabitatPolicy::UpstreamQuietOnly,
+    )
+    .with_context(|| {
+        format!(
+            "compile_quiet_alcoves_from_d1_bundle failed on {}",
+            bundle_dir.display()
+        )
+    })?;
+    compiled.plan.output_strategy = if copy_unmodified_shards {
+        OutputStrategy::CopyUnmodifiedShards
+    } else {
+        OutputStrategy::HardlinkUnmodifiedShards
+    };
 
-    let parent_by_id: BTreeMap<usize, Option<usize>> = inspected
-        .anchors
-        .iter()
-        .map(|a| (a.anchor_id, a.parent_anchor_id))
-        .collect();
-    let mut pair_midpoints_rows: Vec<Vec<f64>> = Vec::new();
-    for &pid in &pos_ids {
-        if let Some(Some(par)) = parent_by_id.get(&pid) {
-            for &nid in &neg_ids {
-                if parent_by_id.get(&nid).copied().flatten() == Some(*par) {
-                    let pr = states.mlp_in_row(pid, site_slot)?;
-                    let nr = states.mlp_in_row(nid, site_slot)?;
-                    pair_midpoints_rows.push(
-                        pr.iter()
-                            .zip(nr.iter())
-                            .map(|(a, b)| 0.5 * (a + b))
-                            .collect(),
-                    );
-                }
-            }
-        }
-    }
+    let patch_plan = compiled
+        .plan
+        .clone()
+        .into_patch_plan(checkpoint_dir)
+        .context("InklingAlcovePatchPlan::into_patch_plan failed")?;
+    let receipt = apply_checkpoint_patch(checkpoint_dir, out_dir, &patch_plan)
+        .context("safetensors-surgeon apply_checkpoint_patch failed")?;
 
-    let x_pos_other_passes_rows = if matches!(disposition, FullStackSiteDisposition::Core(_)) {
-        let l_idx = site.layer.get();
-        let cur_p = site.visit.get();
-        let mut other_rows = Vec::new();
-        for p_idx in 0..3 {
-            if p_idx == cur_p {
-                continue;
-            }
-            let other_vs = 6 + (l_idx - 6) + 12 * p_idx;
-            if let Some(oslot) = states.visit_slot(other_vs) {
-                for &aid in &pos_ids {
-                    other_rows.push(states.mlp_in_row(aid, oslot)?.to_vec());
-                }
-            }
-        }
-        (!other_rows.is_empty()).then_some(other_rows)
+    let rewritten_toks = if patch_exo_tokenizer {
+        let specs = canonical_exo_isa_rewrite_specs()?;
+        Some(
+            patch_inkling_tokenizer_dir(out_dir, out_dir, &specs)
+                .context("patch_inkling_tokenizer_dir on exported checkpoint failed")?,
+        )
     } else {
         None
     };
 
-    let mut mean_pos = vec![0.0_f64; d];
-    for &aid in &pos_ids {
-        for (dst, &v) in mean_pos.iter_mut().zip(states.resid_post_row(aid, site_slot)?) {
-            *dst += v / (pos_ids.len() as f64);
-        }
-    }
-    let mut mean_neg = vec![0.0_f64; d];
-    for &aid in &neg_ids {
-        for (dst, &v) in mean_neg.iter_mut().zip(states.resid_post_row(aid, site_slot)?) {
-            *dst += v / (neg_ids.len() as f64);
-        }
-    }
-    let mut raw_w_down: Vec<f64> = mean_pos
-        .iter()
-        .zip(mean_neg.iter())
-        .map(|(a, b)| a - b)
-        .collect();
-    if raw_w_down.iter().map(|v| v * v).sum::<f64>() <= 1e-20 {
-        bail!(
-            "lab-capture bundle {} has degenerate zero positive/negative residual contrast at visit_step={chosen_visit}",
-            bundle_dir.display()
-        );
-    }
-
-    let valid_outliers: Vec<usize> = EMPIRICAL_OUTLIER_COORDS
-        .into_iter()
-        .filter(|&c| c < d)
-        .collect();
-
-    let (moe_inter, model_id, projected_w_down) = if let Some(skel_p) = skeleton_safetensors {
-        let skel = HydratedInklingSkeleton::from_safetensors_path(skel_p)
-            .with_context(|| format!("failed loading skeleton {}", skel_p.display()))?;
-        if skel.config.hidden_size != d {
-            bail!(
-                "skeleton hidden_size={} != bundle states hidden_size={d}",
-                skel.config.hidden_size
-            );
-        }
-        let causal_q = collect_causal_downstream_queries(&skel.reader_query_bank, site, false)
-            .context("collect_causal_downstream_queries failed")?;
-        let q_rows: Vec<Vec<f64>> = causal_q
-            .as_ref()
-            .map(|m| (0..m.nrows()).map(|r| m.row(r).to_vec()).collect())
-            .unwrap_or_default();
-        let proj = project_orthogonal_two_pass(&raw_w_down, &q_rows, &valid_outliers, 1e-12)
-            .context("project_orthogonal_two_pass onto ker(causal_readers) failed")?;
-        (
-            skel.config.moe_intermediate_size,
-            skel.config.model_id,
-            proj,
-        )
-    } else {
-        for &c in &valid_outliers {
-            raw_w_down[c] = 0.0;
-        }
-        let fallback_inter = if d == INKLING_HIDDEN_SIZE {
-            INKLING_MOE_INTERMEDIATE_SIZE
-        } else {
-            (d / 2).max(1)
-        };
-        (
-            fallback_inter,
-            INKLING_2_MINI_MODEL_ID.to_string(),
-            raw_w_down,
-        )
-    };
-
-    let norm = projected_w_down
-        .iter()
-        .map(|v| v * v)
-        .sum::<f64>()
-        .sqrt();
-    if norm <= 1e-12 {
-        bail!(
-            "lab-capture bundle {} residual contrast vanished after causal-reader nullspace projection at visit_step={chosen_visit}",
-            bundle_dir.display()
-        );
-    }
-    // Gentle `1e-3` L2 step scale preserves Hippocratic background KL <= 1e-3 nats on `OrientTrunk`:
-    let readout_w_down: Vec<f64> = projected_w_down.into_iter().map(|v| (v / norm) * 1e-3).collect();
-
-    let diode = DiodeTargets::default();
-
-    Ok(InklingFullStackManifestSpec {
-        model_id,
-        hidden_size: d,
-        moe_intermediate_size: moe_inter,
-        obligations: vec![InklingManifestObligationSpec {
-            obligation_id: format!("lab_bundle_v{chosen_visit}"),
-            bank,
-            site,
-            disposition,
-            diode,
-            x_pos_rows,
-            x_neg_rows,
-            x_bg_rows,
-            x_pos_other_passes_rows,
-            pos_group_ids: None,
-            pair_midpoints_rows: (!pair_midpoints_rows.is_empty()).then_some(pair_midpoints_rows),
-            readout_w_down,
-            dynamic_outlier_k: None,
-            post_conv_calibrated: true,
-        }],
-        vocab_patches: Vec::new(),
-        routers_by_layer: BTreeMap::new(),
-    })
+    Ok((receipt, rewritten_toks, compiled))
 }
 
 pub fn verify_bundle_files_exist(bundle_dir: &Path) -> Result<ParquetSafetensorsBundlePaths> {
@@ -1216,26 +1065,63 @@ pub fn inkling_subcommand(action: InklingSubcommand) -> Result<()> {
         InklingSubcommand::PatchAlcoves {
             checkpoint_dir,
             spec_json,
+            bundle_dir,
+            skeleton_safetensors,
+            l23_geodesic_antitilt,
             out_dir,
             copy_unmodified_shards,
             patch_exo_tokenizer,
         } => {
-            let (receipt, rewritten_toks) = run_inkling_patch_alcoves(
-                &checkpoint_dir,
-                &spec_json,
-                &out_dir,
-                copy_unmodified_shards,
-                patch_exo_tokenizer,
-            )?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "ok": true,
-                    "out_dir": out_dir,
-                    "patch_receipt": receipt,
-                    "rewritten_tokens": rewritten_toks,
-                }))?
-            );
+            match (spec_json, bundle_dir) {
+                (Some(_), Some(_)) => {
+                    bail!("pass either `--spec-json <FILE>` or `--bundle-dir <DIR>`, not both")
+                }
+                (None, None) => {
+                    bail!("`patch-alcoves` requires either `--spec-json <FILE>` or `--bundle-dir <DIR>`")
+                }
+                (Some(s_path), None) => {
+                    let (receipt, rewritten_toks) = run_inkling_patch_alcoves(
+                        &checkpoint_dir,
+                        &s_path,
+                        &out_dir,
+                        copy_unmodified_shards,
+                        patch_exo_tokenizer,
+                    )?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "ok": true,
+                            "out_dir": out_dir,
+                            "patch_receipt": receipt,
+                            "rewritten_tokens": rewritten_toks,
+                        }))?
+                    );
+                }
+                (None, Some(b_dir)) => {
+                    let (receipt, rewritten_toks, compiled) =
+                        run_inkling_patch_alcoves_from_d1_bundle(
+                            &checkpoint_dir,
+                            &b_dir,
+                            skeleton_safetensors.as_deref(),
+                            l23_geodesic_antitilt,
+                            &out_dir,
+                            copy_unmodified_shards,
+                            patch_exo_tokenizer,
+                        )?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "ok": true,
+                            "out_dir": out_dir,
+                            "patch_receipt": receipt,
+                            "rewritten_tokens": rewritten_toks,
+                            "layer_audits": compiled.layer_audits,
+                            "l23_antitilt_receipt": compiled.l23_antitilt_receipt,
+                            "skeleton_simulation_passed": compiled.skeleton_simulation.passed,
+                        }))?
+                    );
+                }
+            }
             Ok(())
         }
         InklingSubcommand::CompileManifest {
@@ -1244,39 +1130,70 @@ pub fn inkling_subcommand(action: InklingSubcommand) -> Result<()> {
             skeleton_safetensors,
             target_bank,
             target_visit_step,
+            no_vocab_isa,
+            compile_role_obligations,
             out_json,
         } => {
             verify_exo_isa_in_bounds().context("Exo ISA bounds verification failed")?;
-            let spec: InklingFullStackManifestSpec = match (spec_json, bundle_dir) {
+            let resolved_bundle_dir = match (&spec_json, &bundle_dir) {
                 (Some(_), Some(_)) => {
                     bail!("pass either `--spec-json <FILE_OR_BUNDLE_DIR>` or `--bundle-dir <DIR>`, not both")
                 }
                 (None, None) => {
                     bail!("`compile-manifest` requires `--spec-json <PATH>` or `--bundle-dir <DIR>`")
                 }
-                (None, Some(bdir)) => load_calibration_rows_from_lab_bundle(
+                (None, Some(bdir)) => Some(bdir.clone()),
+                (Some(s_path), None) if s_path.is_dir() => Some(s_path.clone()),
+                (Some(_), None) => None,
+            };
+
+            if let Some(bdir) = resolved_bundle_dir {
+                let d1_out = run_inkling_compile_d1_bundle(
                     &bdir,
                     skeleton_safetensors.as_deref(),
                     &target_bank,
                     target_visit_step,
-                )?,
-                (Some(s_path), None) if s_path.is_dir() => load_calibration_rows_from_lab_bundle(
-                    &s_path,
-                    skeleton_safetensors.as_deref(),
-                    &target_bank,
-                    target_visit_step,
-                )?,
-                (Some(s_path), None) => {
-                    let raw = std::fs::read_to_string(&s_path)
-                        .with_context(|| format!("failed reading {}", s_path.display()))?;
-                    serde_json::from_str(&raw).with_context(|| {
-                        format!(
-                            "invalid InklingFullStackManifestSpec JSON in {}",
-                            s_path.display()
-                        )
-                    })?
+                    !no_vocab_isa,
+                    compile_role_obligations,
+                )?;
+                if let Some(parent) = out_json.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    std::fs::create_dir_all(parent)?;
                 }
-            };
+                let manifest_json = serde_json::to_string_pretty(&d1_out.manifest)?;
+                std::fs::write(&out_json, format!("{manifest_json}\n"))?;
+                let bank_keys: Vec<String> = d1_out
+                    .manifest
+                    .banks
+                    .keys()
+                    .map(|k| k.0.wire_key().to_string())
+                    .collect();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ok": true,
+                        "out_json": out_json,
+                        "widened_slots": d1_out.manifest.widened_slots,
+                        "banks": bank_keys,
+                        "vocab_patches_count": d1_out.manifest.vocab_patches.len(),
+                        "obligations_compiled": d1_out.slot_bundles.len(),
+                        "k_div_pairs_distilled": d1_out.k_div_pairs_distilled,
+                        "channel_separability": d1_out.channel_separability,
+                        "conformal_obligations_verified": d1_out.conformal_reports.len(),
+                        "skeleton_simulation_passed": d1_out.skeleton_simulation.as_ref().map(|s| s.passed),
+                    }))?
+                );
+                return Ok(());
+            }
+
+            let s_path = spec_json.expect("checked Some non-dir");
+            let raw = std::fs::read_to_string(&s_path)
+                .with_context(|| format!("failed reading {}", s_path.display()))?;
+            let spec: InklingFullStackManifestSpec = serde_json::from_str(&raw).with_context(|| {
+                format!(
+                    "invalid InklingFullStackManifestSpec JSON in {}",
+                    s_path.display()
+                )
+            })?;
 
             let mut obligations = Vec::with_capacity(spec.obligations.len());
             for ob in spec.obligations {
@@ -1517,19 +1434,14 @@ pub fn inkling_subcommand(action: InklingSubcommand) -> Result<()> {
                 .with_context(|| format!("invalid CaptureSpecManifest JSON in {}", spec_json.display()))?;
             let target_out = out_dir.unwrap_or_else(|| parsed_spec.out_dir.clone());
 
-            let py_args = vec![
-                "capture".to_string(),
-                "--checkpoint-dir".to_string(),
-                ckpt.display().to_string(),
-                "--spec".to_string(),
-                spec_json.display().to_string(),
-                "--out-dir".to_string(),
-                target_out.display().to_string(),
-                "--arm".to_string(),
-                arm,
-                "--run-id".to_string(),
-                run_id,
-            ];
+            let py_args = build_local_lab_capture_py_args(
+                &ckpt,
+                &spec_json,
+                &target_out,
+                &arm,
+                &run_id,
+                cartridge_json.as_deref(),
+            );
             let stdout = invoke_inkling_lab_python(&py_args)?;
             let bundle_paths = verify_bundle_files_exist(&target_out)?;
             let py_json: serde_json::Value = serde_json::from_str(&stdout)

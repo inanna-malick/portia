@@ -1,11 +1,12 @@
 //! Untied `15`-token (`< 200_058`, zero vocabulary resize) multi-depth Fisher `WireVocabChannelPatchJson`
-//! compiler, `h_final` LGO-CV separability probe, and zero-resize `tokenizer.json` patcher (`inkling::vocab_isa`).
+//! compiler and `h_final` LGO-CV separability + confusion-matrix probe (`inkling::vocab_isa`).
 
-use super::jacobian::{unweighted_rms_norm, weighted_rms_norm};
+use super::jacobian::{project_orthogonal_two_pass, unweighted_rms_norm, weighted_rms_norm};
 use super::router_and_diode::{
     add_centered_cov_scaled, add_outer_gram_scaled, mat_row_mean, matvec_faer, slice_rows,
     split_spherical_subcones, stats_min_max_mean_std_pop,
 };
+use super::skeleton::HydratedInklingSkeleton;
 use super::{
     lift_from_basis, project_rows_onto_basis, project_vec_onto_basis, row_subspace_basis,
     solve_linear_mat, solve_linear_vec, InklingCompilerError, INKLING_LOGIT_SOFTCAP,
@@ -17,11 +18,170 @@ use faer::linalg::matmul::matmul;
 use faer::{Accum, Mat, Par};
 use portia_core::exo::{
     ExoChannel, ExoRoleEnvelope, INKLING_UNPADDED_VOCAB_SIZE, TOK_IMAGE_PLACEHOLDER,
-    TOK_MESSAGE_TOOL, TOK_MESSAGE_USER,
+    TOK_INVOKE_TOOL_JSON, TOK_INVOKE_TOOL_TEXT, TOK_MESSAGE_TOOL, TOK_MESSAGE_USER,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+
+/// Context token threshold (`8,192` tokens) at and above which `Inkling2Loop` enters its
+/// long-context log-scale attention floor regime (`IsaDepthBucket::BeyondLogScaleFloor`).
+pub const INKLING_LOG_SCALE_FLOOR_KV_TOKENS: usize = 8_192;
+
+/// Indexed vocabulary row source (`embed.weight` or `unembed.weight` / `lm_head.weight`)
+/// allowing `vocab_isa` solvers to run over compact `< 3 MB` [`SparseVocabTable`] slices
+/// from [`HydratedInklingSkeleton`] without allocating a `7.4 GB` dense `201,024 x 2,304` `StateMatrix`.
+pub trait VocabRowSource {
+    /// Model hidden dimension `d`.
+    fn hidden_dim(&self) -> usize;
+
+    /// Logical unpadded/padded row index bound (`token_id < vocab_bound()`).
+    fn vocab_bound(&self) -> usize;
+
+    /// Lookup row `token_id` in `fp64`, returning `None` if absent or out of bounds.
+    fn get_row(&self, token_id: u32) -> Option<&[f64]>;
+
+    /// Available competitor token IDs `< unpadded_limit` excluding `excluded_ids`.
+    fn available_competitor_ids(
+        &self,
+        unpadded_limit: usize,
+        excluded_ids: &BTreeSet<u32>,
+    ) -> Vec<u32>;
+}
+
+impl VocabRowSource for StateMatrix {
+    #[inline]
+    fn hidden_dim(&self) -> usize {
+        StateMatrix::hidden_dim(self)
+    }
+
+    #[inline]
+    fn vocab_bound(&self) -> usize {
+        self.nrows()
+    }
+
+    #[inline]
+    fn get_row(&self, token_id: u32) -> Option<&[f64]> {
+        let idx = token_id as usize;
+        (idx < self.nrows()).then(|| self.row(idx))
+    }
+
+    fn available_competitor_ids(
+        &self,
+        unpadded_limit: usize,
+        excluded_ids: &BTreeSet<u32>,
+    ) -> Vec<u32> {
+        let cap = self.nrows().min(unpadded_limit) as u32;
+        (0..cap).filter(|id| !excluded_ids.contains(id)).collect()
+    }
+}
+
+/// Sparse `token_id -> fp64 row` vocabulary table hydrated from `inkling_skeleton.safetensors`
+/// (`vocab.special_*` + `vocab.lexical_*`, `< 200` rows total).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SparseVocabTable {
+    pub hidden_dim: usize,
+    pub unpadded_vocab_size: usize,
+    pub rows: BTreeMap<u32, Vec<f64>>,
+}
+
+impl SparseVocabTable {
+    pub fn try_new(
+        hidden_dim: usize,
+        unpadded_vocab_size: usize,
+        rows: BTreeMap<u32, Vec<f64>>,
+    ) -> Result<Self, InklingCompilerError> {
+        if hidden_dim == 0 || unpadded_vocab_size == 0 {
+            return Err(InklingCompilerError::InvalidSpec {
+                context: "SparseVocabTable::try_new",
+                reason: "hidden_dim and unpadded_vocab_size must be > 0".to_string(),
+            });
+        }
+        for (&tid, row) in &rows {
+            if row.len() != hidden_dim {
+                return Err(InklingCompilerError::DimensionMismatch {
+                    context: "SparseVocabTable::try_new",
+                    expected: hidden_dim,
+                    actual: row.len(),
+                });
+            }
+            if row.iter().any(|v| !v.is_finite()) {
+                return Err(InklingCompilerError::NonFinite {
+                    context: "SparseVocabTable::try_new",
+                });
+            }
+            let _ = tid;
+        }
+        Ok(Self {
+            hidden_dim,
+            unpadded_vocab_size,
+            rows,
+        })
+    }
+
+    /// Build sparse `embed.weight` table directly from a hydrated skeleton (`< 200` rows, `0` `7.4 GB` alloc).
+    pub fn from_skeleton_embed(
+        skeleton: &HydratedInklingSkeleton,
+    ) -> Result<Self, InklingCompilerError> {
+        let rows = skeleton.sparse_embed_rows();
+        if rows.is_empty() {
+            return Err(InklingCompilerError::EmptyInput {
+                context: "SparseVocabTable::from_skeleton_embed",
+            });
+        }
+        let limit = skeleton
+            .vocab_metadata
+            .unpadded_vocab_size
+            .max(skeleton.config.unpadded_vocab_size);
+        Self::try_new(skeleton.config.hidden_size, limit, rows)
+    }
+
+    /// Build sparse `unembed.weight` / `lm_head.weight` table directly from a hydrated skeleton.
+    pub fn from_skeleton_unembed(
+        skeleton: &HydratedInklingSkeleton,
+    ) -> Result<Self, InklingCompilerError> {
+        let rows = skeleton.sparse_unembed_rows();
+        if rows.is_empty() {
+            return Err(InklingCompilerError::EmptyInput {
+                context: "SparseVocabTable::from_skeleton_unembed",
+            });
+        }
+        let limit = skeleton
+            .vocab_metadata
+            .unpadded_vocab_size
+            .max(skeleton.config.unpadded_vocab_size);
+        Self::try_new(skeleton.config.hidden_size, limit, rows)
+    }
+}
+
+impl VocabRowSource for SparseVocabTable {
+    #[inline]
+    fn hidden_dim(&self) -> usize {
+        self.hidden_dim
+    }
+
+    #[inline]
+    fn vocab_bound(&self) -> usize {
+        self.unpadded_vocab_size
+    }
+
+    #[inline]
+    fn get_row(&self, token_id: u32) -> Option<&[f64]> {
+        self.rows.get(&token_id).map(Vec::as_slice)
+    }
+
+    fn available_competitor_ids(
+        &self,
+        unpadded_limit: usize,
+        excluded_ids: &BTreeSet<u32>,
+    ) -> Vec<u32> {
+        let cap = self.unpadded_vocab_size.min(unpadded_limit) as u32;
+        self.rows
+            .keys()
+            .copied()
+            .filter(|&id| id < cap && !excluded_ids.contains(&id))
+            .collect()
+    }
+}
 
 /// All `44` verified free `<|unused_...|>` special-token IDs strictly `< 200_058`,
 /// explicitly excluding `200_054` (`TOK_IMAGE_PLACEHOLDER`).
@@ -188,6 +348,34 @@ pub fn verify_exo_isa_in_bounds_with_limit(
     })
 }
 
+/// Build the canonical `14` zero-resize [`safetensors_surgeon::inkling::SpecialTokenRewriteSpec`]
+/// entries for the `15`-token `Exo` Parent-Hub ISA (`12` cloned `ExoChannel` opcodes + `2` cloned
+/// `ExoRoleEnvelope` tokens, preserving `200_054` `TOK_IMAGE_PLACEHOLDER`).
+pub fn canonical_exo_isa_tokenizer_rewrite_specs(
+) -> Result<Vec<safetensors_surgeon::inkling::SpecialTokenRewriteSpec>, InklingCompilerError> {
+    let report = verify_exo_isa_in_bounds()?;
+    let mut specs = Vec::with_capacity(report.cloned_channels.len() + report.cloned_roles.len());
+    for ch in ExoChannel::ALL {
+        if let Some(expected_old) = ch.original_unused_str() {
+            specs.push(safetensors_surgeon::inkling::SpecialTokenRewriteSpec {
+                token_id: ch.token_id() as usize,
+                expected_old_token: expected_old.to_string(),
+                new_token: ch.token_str().to_string(),
+            });
+        }
+    }
+    for role in ExoRoleEnvelope::ALL {
+        if let Some(expected_old) = role.original_unused_str() {
+            specs.push(safetensors_surgeon::inkling::SpecialTokenRewriteSpec {
+                token_id: role.token_id() as usize,
+                expected_old_token: expected_old.to_string(),
+                new_token: role.token_str().to_string(),
+            });
+        }
+    }
+    Ok(specs)
+}
+
 fn normalize_final_states(
     h: &StateMatrix,
     norm_weight: Option<&[f64]>,
@@ -228,7 +416,7 @@ fn logsumexp_f64(vals: &[f64]) -> f64 {
     max_v + sum_exp.ln()
 }
 
-/// Linear-probe top-1 separability report (in-sample and LOO / Leave-Group-Out CV) on `h_final`.
+/// Linear-probe top-1 separability and Leave-One-Group-Out CV confusion-matrix report on `h_final`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChannelSeparabilityReport {
     pub in_sample_top1_acc: f64,
@@ -237,6 +425,10 @@ pub struct ChannelSeparabilityReport {
     pub mean_margin: f64,
     pub num_channels: usize,
     pub per_channel_cv_acc: BTreeMap<ExoChannel, f64>,
+    pub channel_order: Vec<ExoChannel>,
+    /// `[true_cls][pred_cls]` Leave-One-Group-Out (or Hat-LOO) CV confusion matrix aligned with `channel_order`.
+    pub cv_confusion_matrix: Vec<Vec<usize>>,
+    pub max_off_diagonal_confusions: usize,
 }
 
 /// Measure pre-cartridge ridge linear-probe top-1 separability across `ExoChannel` cursors
@@ -428,6 +620,18 @@ pub fn probe_h_final_channel_separability(
     };
 
     let cv_hits = (0..n_tot).filter(|&i| cv_preds[i] == labels[i]).count();
+    let mut cv_confusion_matrix = vec![vec![0usize; n_cls]; n_cls];
+    for i in 0..n_tot {
+        cv_confusion_matrix[labels[i]][cv_preds[i]] += 1;
+    }
+    let mut max_off_diagonal_confusions = 0usize;
+    for (r_idx, row) in cv_confusion_matrix.iter().enumerate() {
+        for (c_idx, &cnt) in row.iter().enumerate() {
+            if r_idx != c_idx {
+                max_off_diagonal_confusions = max_off_diagonal_confusions.max(cnt);
+            }
+        }
+    }
     let mut per_channel_cv_acc = BTreeMap::new();
     let mut min_ch_acc = 1.0_f64;
     for (cls_i, &ch) in channels.iter().enumerate() {
@@ -445,21 +649,31 @@ pub fn probe_h_final_channel_separability(
         mean_margin: margin_sum / (n_tot as f64),
         num_channels: n_cls,
         per_channel_cv_acc,
+        channel_order: channels,
+        cv_confusion_matrix,
+        max_off_diagonal_confusions,
     })
 }
 
-/// Sequence-depth bucket (`Turn 1`, `Turn 4`, `Turn 7+`) for multi-depth Fisher whitening (`Spec 02 §2`),
-/// cancelling sequence-depth drift (`v_depth`) across long coding episodes.
+/// Sequence-depth bucket (`Turn 1`, `Turn 4`, `Turn 7+`, `BeyondLogScaleFloor` `>= 8,192` tokens)
+/// for multi-depth Fisher whitening (`Spec 02 §2`, `Wave-9A`), cancelling sequence-depth and
+/// long-context log-scale attention floor drift (`v_depth`) across coding episodes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IsaDepthBucket {
     Turn1,
     Turn4,
     Turn7Plus,
+    BeyondLogScaleFloor,
 }
 
 impl IsaDepthBucket {
-    pub const ALL: [Self; 3] = [Self::Turn1, Self::Turn4, Self::Turn7Plus];
+    pub const ALL: [Self; 4] = [
+        Self::Turn1,
+        Self::Turn4,
+        Self::Turn7Plus,
+        Self::BeyondLogScaleFloor,
+    ];
 
     /// Classify a 1-based episode turn index (`1..=3` -> `Turn1`, `4..=6` -> `Turn4`, `>= 7` -> `Turn7Plus`).
     #[inline]
@@ -474,6 +688,17 @@ impl IsaDepthBucket {
         }
     }
 
+    /// Classify both 1-based turn index and live KV context length (`>= 8,192` -> `BeyondLogScaleFloor`).
+    #[inline]
+    #[must_use]
+    pub const fn from_turn_and_kv_tokens(turn_1based: usize, kv_tokens: usize) -> Self {
+        if kv_tokens >= INKLING_LOG_SCALE_FLOOR_KV_TOKENS {
+            Self::BeyondLogScaleFloor
+        } else {
+            Self::from_turn_1based(turn_1based)
+        }
+    }
+
     #[inline]
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -481,11 +706,12 @@ impl IsaDepthBucket {
             Self::Turn1 => "turn_1",
             Self::Turn4 => "turn_4",
             Self::Turn7Plus => "turn_7_plus",
+            Self::BeyondLogScaleFloor => "beyond_log_scale_floor",
         }
     }
 }
 
-/// Optional per-channel depth-bucket (`Turn 1 / 4 / 7+`) and repo-group metadata for multi-depth
+/// Optional per-channel depth-bucket (`Turn 1 / 4 / 7+ / >= 8,192`) and repo-group metadata for multi-depth
 /// Fisher whitening (`compile_exo_isa_vocab_patches_multidepth`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MultiDepthVocabMetadata {
@@ -578,17 +804,48 @@ fn to_sphere_polished_f32(
     Ok(out)
 }
 
-/// Compile a Modula-projected `fp64` embedding row (`||e_new||_2 == sqrt(d)`):
-/// blends and QR-orthogonalizes donor + tint in post-`embed_norm` space `z = w_embed_norm * (e / rms(e))`,
-/// inverts via `e_raw_i = z_i / w_embed_norm_i` (guarding `|w_embed_norm_i| < 1e-4`), and projects onto
-/// $S^{d-1}(\sqrt{d})$, returning `(e_new, post_norm_donor_cos)`.
-pub fn compile_channel_embed_row(
-    embed_weight: &StateMatrix,
+fn map_to_guarded_post_embed_norm(
+    vec: &[f64],
+    embed_norm_weight: Option<&[f64]>,
+    eps: f64,
+) -> Result<Vec<f64>, InklingCompilerError> {
+    let mut z = match embed_norm_weight {
+        Some(nw) => weighted_rms_norm(vec, nw, eps)?,
+        None => unweighted_rms_norm(vec, eps),
+    };
+    if let Some(nw) = embed_norm_weight {
+        for (zi, &wi) in z.iter_mut().zip(nw) {
+            if wi.abs() < 1e-4 {
+                *zi = 0.0;
+            }
+        }
+    }
+    Ok(z)
+}
+
+fn two_pass_gs_against_orthonormal(vec: &[f64], basis: &[Vec<f64>]) -> Vec<f64> {
+    let mut r = vec.to_vec();
+    for _pass in 0..2 {
+        for q in basis {
+            let proj = dot_f64(&r, q);
+            for (rj, &qj) in r.iter_mut().zip(q) {
+                *rj -= proj * qj;
+            }
+        }
+    }
+    r
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_channel_embed_row_with_qr_bank<E: VocabRowSource + ?Sized>(
+    embed_weight: &E,
     donor_token_id: u32,
     tint_token_ids: &[u32],
     tint_alpha: f64,
     embed_norm_weight: Option<&[f64]>,
     eps: f64,
+    common_donor_basis_z: &[Vec<f64>],
+    accepted_sibling_tints_z: &mut Vec<Vec<f64>>,
 ) -> Result<(Vec<f64>, f64), InklingCompilerError> {
     if !(0.0..1.0).contains(&tint_alpha) || !tint_alpha.is_finite() {
         return Err(InklingCompilerError::InvalidSpec {
@@ -596,10 +853,9 @@ pub fn compile_channel_embed_row(
             reason: format!("tint_alpha={tint_alpha} must be in [0.0, 1.0)"),
         });
     }
-    let v_rows = embed_weight.nrows();
+    let v_rows = embed_weight.vocab_bound();
     let d = embed_weight.hidden_dim();
-    let don_idx = donor_token_id as usize;
-    if don_idx >= v_rows
+    if (donor_token_id as usize) >= v_rows
         || tint_token_ids.is_empty()
         || tint_token_ids.iter().any(|&t| (t as usize) >= v_rows)
     {
@@ -624,12 +880,20 @@ pub fn compile_channel_embed_row(
         }
     }
 
-    let e_donor = embed_weight.row(don_idx);
+    let e_donor = embed_weight.get_row(donor_token_id).ok_or_else(|| {
+        InklingCompilerError::VocabBounds {
+            reason: format!("missing donor_token_id={donor_token_id} in VocabRowSource"),
+        }
+    })?;
     let donor_norm = l2_norm(e_donor);
     let mut e_tint = vec![0.0_f64; d];
     let inv_t = 1.0 / (tint_token_ids.len() as f64);
     for &tid in tint_token_ids {
-        let tr = embed_weight.row(tid as usize);
+        let tr = embed_weight
+            .get_row(tid)
+            .ok_or_else(|| InklingCompilerError::VocabBounds {
+                reason: format!("missing tint token_id={tid} in VocabRowSource"),
+            })?;
         for j in 0..d {
             e_tint[j] += tr[j] * inv_t;
         }
@@ -642,29 +906,30 @@ pub fn compile_channel_embed_row(
         });
     }
 
-    // 1. Map donor and tint into post-`embed_norm` metric space `z = w_embed_norm * (e / rms(e))`:
-    let z_don = match embed_norm_weight {
-        Some(nw) => weighted_rms_norm(e_donor, nw, eps)?,
-        None => unweighted_rms_norm(e_donor, eps),
-    };
-    let z_tint = match embed_norm_weight {
-        Some(nw) => weighted_rms_norm(&e_tint, nw, eps)?,
-        None => unweighted_rms_norm(&e_tint, eps),
-    };
-    let q_don = normalize_unit_vec(&z_don).ok_or_else(|| InklingCompilerError::DegenerateReadout {
-        context: "compile_channel_embed_row",
-        reason: "near-zero post-embed_norm donor vector".to_string(),
-    })?;
+    // 1. Map donor and tint into guarded post-`embed_norm` metric space `z = w_embed_norm * (e / rms(e))`:
+    let z_don = map_to_guarded_post_embed_norm(e_donor, embed_norm_weight, eps)?;
+    let z_tint = map_to_guarded_post_embed_norm(&e_tint, embed_norm_weight, eps)?;
+    let q_don =
+        normalize_unit_vec(&z_don).ok_or_else(|| InklingCompilerError::DegenerateReadout {
+            context: "compile_channel_embed_row",
+            reason: "near-zero post-embed_norm donor vector".to_string(),
+        })?;
 
-    // 2. 2-pass QR orthogonalization of `z_tint` against `q_don` and blend in post-`embed_norm` space:
+    // 2. Project semantic tint onto the common donor orthogonal complement + 2-pass cross-channel QR:
     let z_target = if tint_alpha > 0.0 {
-        let p1 = dot_f64(&z_tint, &q_don);
-        let mut r_tint: Vec<f64> = (0..d).map(|j| z_tint[j] - p1 * q_don[j]).collect();
-        let p2 = dot_f64(&r_tint, &q_don);
-        for j in 0..d {
-            r_tint[j] -= p2 * q_don[j];
-        }
-        if let Some(q_tint) = normalize_unit_vec(&r_tint) {
+        let mut r_don_orth = two_pass_gs_against_orthonormal(&z_tint, common_donor_basis_z);
+        r_don_orth = two_pass_gs_against_orthonormal(&r_don_orth, std::slice::from_ref(&q_don));
+        let r_cross_orth = two_pass_gs_against_orthonormal(&r_don_orth, accepted_sibling_tints_z);
+
+        let chosen_q_tint = if l2_norm(&r_cross_orth) > 1e-9 {
+            let q_t = normalize_unit_vec(&r_cross_orth).expect("norm > 1e-9");
+            accepted_sibling_tints_z.push(q_t.clone());
+            Some(q_t)
+        } else {
+            normalize_unit_vec(&r_don_orth)
+        };
+
+        if let Some(q_tint) = chosen_q_tint {
             let blended_z: Vec<f64> = (0..d)
                 .map(|j| (1.0 - tint_alpha) * q_don[j] + tint_alpha * q_tint[j])
                 .collect();
@@ -684,7 +949,13 @@ pub fn compile_channel_embed_row(
     // 3. Invert `e_raw_i = z_target_i / w_embed_norm_i` guarding `|w_embed_norm_i| < 1e-4` and project onto S^{d-1}(sqrt(d)):
     let e_raw: Vec<f64> = match embed_norm_weight {
         Some(nw) => (0..d)
-            .map(|i| if nw[i].abs() < 1e-4 { 0.0 } else { z_target[i] / nw[i] })
+            .map(|i| {
+                if nw[i].abs() < 1e-4 {
+                    0.0
+                } else {
+                    z_target[i] / nw[i]
+                }
+            })
             .collect(),
         None => z_target,
     };
@@ -698,18 +969,77 @@ pub fn compile_channel_embed_row(
     Ok((e_new, cos))
 }
 
-fn build_non_cloned_unembed_faer(
-    unembed_weight: &StateMatrix,
-    excluded_ids: &BTreeSet<usize>,
+fn build_common_embed_donor_basis<E: VocabRowSource + ?Sized>(
+    embed_weight: &E,
+    donor_ids: &[u32],
+    embed_norm_weight: Option<&[f64]>,
+    eps: f64,
+) -> Result<Vec<Vec<f64>>, InklingCompilerError> {
+    let mut basis: Vec<Vec<f64>> = Vec::new();
+    for &did in donor_ids {
+        let Some(row) = embed_weight.get_row(did) else {
+            continue;
+        };
+        if l2_norm(row) <= 1e-12 {
+            continue;
+        }
+        let z = map_to_guarded_post_embed_norm(row, embed_norm_weight, eps)?;
+        let r = two_pass_gs_against_orthonormal(&z, &basis);
+        if l2_norm(&r) > 1e-9 {
+            if let Some(q) = normalize_unit_vec(&r) {
+                basis.push(q);
+            }
+        }
+    }
+    Ok(basis)
+}
+
+/// Compile a Modula-projected `fp64` embedding row (`||e_new||_2 == sqrt(d)`):
+/// projects semantic tints onto the common `{200049, 200057}` donor orthogonal complement in
+/// post-`embed_norm` space `z = w_embed_norm * (e / rms(e))`, blends with `tint_alpha`,
+/// inverts via `e_raw_i = z_i / w_embed_norm_i` (guarding `|w_embed_norm_i| < 1e-4`), and projects
+/// onto $S^{d-1}(\sqrt{d})$, returning `(e_new, post_norm_donor_cos)`.
+pub fn compile_channel_embed_row<E: VocabRowSource + ?Sized>(
+    embed_weight: &E,
+    donor_token_id: u32,
+    tint_token_ids: &[u32],
+    tint_alpha: f64,
+    embed_norm_weight: Option<&[f64]>,
+    eps: f64,
+) -> Result<(Vec<f64>, f64), InklingCompilerError> {
+    let common_donors = build_common_embed_donor_basis(
+        embed_weight,
+        &[donor_token_id, TOK_INVOKE_TOOL_JSON, TOK_INVOKE_TOOL_TEXT],
+        embed_norm_weight,
+        eps,
+    )?;
+    let mut qr_bank = Vec::new();
+    compile_channel_embed_row_with_qr_bank(
+        embed_weight,
+        donor_token_id,
+        tint_token_ids,
+        tint_alpha,
+        embed_norm_weight,
+        eps,
+        &common_donors,
+        &mut qr_bank,
+    )
+}
+
+fn build_non_cloned_unembed_faer<U: VocabRowSource + ?Sized>(
+    unembed_weight: &U,
+    unpadded_limit: usize,
+    excluded_ids: &BTreeSet<u32>,
 ) -> Option<Mat<f64>> {
-    let v_cnt = unembed_weight.nrows();
-    let keep_cols: Vec<usize> = (0..v_cnt).filter(|c| !excluded_ids.contains(c)).collect();
-    if keep_cols.is_empty() {
+    let keep_ids = unembed_weight.available_competitor_ids(unpadded_limit, excluded_ids);
+    if keep_ids.is_empty() {
         return None;
     }
     let d = unembed_weight.hidden_dim();
-    Some(Mat::from_fn(keep_cols.len(), d, |i, j| {
-        unembed_weight.row(keep_cols[i])[j]
+    Some(Mat::from_fn(keep_ids.len(), d, |i, j| {
+        unembed_weight
+            .get_row(keep_ids[i])
+            .expect("available_competitor_ids returned missing row")[j]
     }))
 }
 
@@ -846,6 +1176,23 @@ fn solve_calibrated_unembed_row(
                 actual: buckets.len(),
             });
         }
+        let mu_all = mat_row_mean(&zp_all);
+        let mut drift_rows: Vec<Vec<f64>> = Vec::new();
+        for b in IsaDepthBucket::ALL {
+            let b_idxs: Vec<usize> = (0..zp_all.nrows())
+                .filter(|&i| buckets[i] == b)
+                .collect();
+            if b_idxs.is_empty() {
+                continue;
+            }
+            let zb = Mat::from_fn(b_idxs.len(), r, |i, j| zp_all[(b_idxs[i], j)]);
+            if pos_group_ids.is_none() && zb.nrows() > 1 {
+                add_centered_cov_scaled(&mut cov_w, &zb, 1.0 / ((zb.nrows() - 1) as f64));
+                cov_terms += 1;
+            }
+            let mu_b = mat_row_mean(&zb);
+            drift_rows.push((0..r).map(|j| mu_b[j] - mu_all[j]).collect());
+        }
         if let Some(gids) = pos_group_ids {
             if gids.len() != zp_all.nrows() {
                 return Err(InklingCompilerError::DimensionMismatch {
@@ -854,11 +1201,10 @@ fn solve_calibrated_unembed_row(
                     actual: gids.len(),
                 });
             }
-            // Depth-bucketed within-group covariance + per-group depth-drift deltas (`Turn 1 / 4 / 7+`):
+            // Depth-bucketed within-group covariance + per-group depth-drift deltas (`Turn 1 / 4 / 7+ / >= 8,192`):
             let mut unique_g: Vec<usize> = gids.to_vec();
             unique_g.sort_unstable();
             unique_g.dedup();
-            let mut drift_rows: Vec<Vec<f64>> = Vec::new();
             for &gid in &unique_g {
                 let g_idxs: Vec<usize> = (0..zp_all.nrows()).filter(|&i| gids[i] == gid).collect();
                 if g_idxs.is_empty() {
@@ -888,32 +1234,10 @@ fn solve_calibrated_unembed_row(
                     drift_rows.push((0..r).map(|j| mu_gb[j] - mu_g[j]).collect());
                 }
             }
-            if !drift_rows.is_empty() {
-                let d_mat = Mat::from_fn(drift_rows.len(), r, |i, j| drift_rows[i][j]);
-                add_outer_gram_scaled(&mut cov_depth, &d_mat, 1.0 / (drift_rows.len() as f64));
-            }
-        } else {
-            let mu_all = mat_row_mean(&zp_all);
-            let mut drift_rows: Vec<Vec<f64>> = Vec::new();
-            for b in IsaDepthBucket::ALL {
-                let b_idxs: Vec<usize> = (0..zp_all.nrows())
-                    .filter(|&i| buckets[i] == b)
-                    .collect();
-                if b_idxs.is_empty() {
-                    continue;
-                }
-                let zb = Mat::from_fn(b_idxs.len(), r, |i, j| zp_all[(b_idxs[i], j)]);
-                if zb.nrows() > 1 {
-                    add_centered_cov_scaled(&mut cov_w, &zb, 1.0 / ((zb.nrows() - 1) as f64));
-                    cov_terms += 1;
-                }
-                let mu_b = mat_row_mean(&zb);
-                drift_rows.push((0..r).map(|j| mu_b[j] - mu_all[j]).collect());
-            }
-            if !drift_rows.is_empty() {
-                let d_mat = Mat::from_fn(drift_rows.len(), r, |i, j| drift_rows[i][j]);
-                add_outer_gram_scaled(&mut cov_depth, &d_mat, 1.0 / (drift_rows.len() as f64));
-            }
+        }
+        if !drift_rows.is_empty() {
+            let d_mat = Mat::from_fn(drift_rows.len(), r, |i, j| drift_rows[i][j]);
+            add_outer_gram_scaled(&mut cov_depth, &d_mat, 1.0 / (drift_rows.len() as f64));
         }
     }
 
@@ -1050,8 +1374,8 @@ fn solve_calibrated_unembed_row(
 
 /// Compile inbound `<|message_{child,parent}|>` (`200042` from donor `200003` `TOK_MESSAGE_TOOL`,
 /// `200044` from donor `200000` `TOK_MESSAGE_USER`) vocabulary patches with `unembed_row = None`.
-pub fn compile_role_envelope_vocab_patches(
-    embed_weight: &StateMatrix,
+pub fn compile_role_envelope_vocab_patches<E: VocabRowSource + ?Sized>(
+    embed_weight: &E,
     tint_ids_by_role: &BTreeMap<ExoRoleEnvelope, Vec<u32>>,
     unembed_limit: usize,
     embed_norm_weight: Option<&[f64]>,
@@ -1062,6 +1386,18 @@ pub fn compile_role_envelope_vocab_patches(
     let limit = unembed_limit.min(INKLING_UNPADDED_VOCAB_SIZE) as u32;
     let bounds = verify_exo_isa_in_bounds_with_limit(limit)?;
 
+    let common_role_donors = build_common_embed_donor_basis(
+        embed_weight,
+        &[
+            TOK_MESSAGE_TOOL,
+            TOK_MESSAGE_USER,
+            TOK_INVOKE_TOOL_JSON,
+            TOK_INVOKE_TOOL_TEXT,
+        ],
+        embed_norm_weight,
+        eps,
+    )?;
+    let mut role_qr_bank = Vec::new();
     let mut out = Vec::with_capacity(bounds.cloned_roles.len());
     for role in bounds.cloned_roles {
         let Some(tids) = tint_ids_by_role.get(&role) else {
@@ -1075,13 +1411,15 @@ pub fn compile_role_envelope_vocab_patches(
             ExoRoleEnvelope::Parent => TOK_MESSAGE_USER,
             other => other.donor_token_id(),
         };
-        let (e_row, _) = compile_channel_embed_row(
+        let (e_row, _) = compile_channel_embed_row_with_qr_bank(
             embed_weight,
             donor_id,
             tids,
             tint_alpha,
             embed_norm_weight,
             eps,
+            &common_role_donors,
+            &mut role_qr_bank,
         )?;
         let embed_f32 = to_sphere_polished_f32(
             &e_row,
@@ -1100,13 +1438,15 @@ pub fn compile_role_envelope_vocab_patches(
     Ok(out)
 }
 
-/// Options controlling `compile_exo_isa_vocab_patches`.
+/// Options controlling `compile_exo_isa_vocab_patches` (`Wave-9A` defaults: `tint_alpha = 0.60`,
+/// `depth_penalty = 8.0`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct VocabIsaCompileOptions {
     pub tint_alpha: f64,
     pub target_logit_delta: f64,
     pub bg_logit_ceiling: f64,
     pub logit_softcap: f64,
+    pub depth_penalty: f64,
     pub conserve_donor_mass: bool,
     pub conserve_joint_mass: bool,
     pub patch_native_text_unembed: bool,
@@ -1117,10 +1457,11 @@ pub struct VocabIsaCompileOptions {
 impl Default for VocabIsaCompileOptions {
     fn default() -> Self {
         Self {
-            tint_alpha: 0.18,
+            tint_alpha: 0.60,
             target_logit_delta: 5.5,
             bg_logit_ceiling: -6.0,
             logit_softcap: INKLING_LOGIT_SOFTCAP,
+            depth_penalty: 8.0,
             conserve_donor_mass: true,
             conserve_joint_mass: true,
             patch_native_text_unembed: true,
@@ -1136,9 +1477,9 @@ impl Default for VocabIsaCompileOptions {
 /// - Every calibrated `unembed_row` lies on the exact unit hypersphere $S^{d-1}(1.0)$ (`1.0000`) while
 ///   preserving joint softmax partition mass (`conserve_joint_mass`) across `{200049, 200057}`.
 #[allow(clippy::too_many_arguments)]
-pub fn compile_exo_isa_vocab_patches(
-    embed_weight: &StateMatrix,
-    unembed_weight: &StateMatrix,
+pub fn compile_exo_isa_vocab_patches<E, U>(
+    embed_weight: &E,
+    unembed_weight: &U,
     tint_ids_by_channel: &BTreeMap<ExoChannel, Vec<u32>>,
     tint_ids_by_role: &BTreeMap<ExoRoleEnvelope, Vec<u32>>,
     h_pos_by_channel: Option<&BTreeMap<ExoChannel, StateMatrix>>,
@@ -1147,7 +1488,11 @@ pub fn compile_exo_isa_vocab_patches(
     embed_norm_weight: Option<&[f64]>,
     carrier_states: Option<&StateMatrix>,
     options: &VocabIsaCompileOptions,
-) -> Result<Vec<WireVocabChannelPatchJson>, InklingCompilerError> {
+) -> Result<Vec<WireVocabChannelPatchJson>, InklingCompilerError>
+where
+    E: VocabRowSource + ?Sized,
+    U: VocabRowSource + ?Sized,
+{
     compile_exo_isa_vocab_patches_multidepth(
         embed_weight,
         unembed_weight,
@@ -1304,12 +1649,13 @@ fn bisect_shared_carrier_theta0(
     best_feasible.unwrap_or(theta_part)
 }
 
-/// Multi-depth (`Turn 1 / 4 / 7+` depth-bucketed within-group covariance) Fisher ISA compiler
-/// projecting all `embed_row`s onto $S^{d-1}(\sqrt{d})$ and all `unembed_row`s onto $S^{d-1}(1.0)$.
+/// Multi-depth (`Turn 1 / 4 / 7+ / >= 8,192` depth-bucketed within-group covariance) Fisher ISA compiler
+/// projecting all `embed_row`s onto $S^{d-1}(\sqrt{d})$ (with `tint_alpha = 0.60`, common `{200049, 200057}`
+/// donor orthogonal complement projection, and cross-channel 2-pass QR) and all `unembed_row`s onto $S^{d-1}(1.0)$.
 #[allow(clippy::too_many_arguments)]
-pub fn compile_exo_isa_vocab_patches_multidepth(
-    embed_weight: &StateMatrix,
-    unembed_weight: &StateMatrix,
+pub fn compile_exo_isa_vocab_patches_multidepth<E, U>(
+    embed_weight: &E,
+    unembed_weight: &U,
     tint_ids_by_channel: &BTreeMap<ExoChannel, Vec<u32>>,
     tint_ids_by_role: &BTreeMap<ExoRoleEnvelope, Vec<u32>>,
     h_pos_by_channel: Option<&BTreeMap<ExoChannel, StateMatrix>>,
@@ -1319,7 +1665,11 @@ pub fn compile_exo_isa_vocab_patches_multidepth(
     carrier_states: Option<&StateMatrix>,
     multidepth: Option<&MultiDepthVocabMetadata>,
     options: &VocabIsaCompileOptions,
-) -> Result<Vec<WireVocabChannelPatchJson>, InklingCompilerError> {
+) -> Result<Vec<WireVocabChannelPatchJson>, InklingCompilerError>
+where
+    E: VocabRowSource + ?Sized,
+    U: VocabRowSource + ?Sized,
+{
     let d = embed_weight.hidden_dim();
     if unembed_weight.hidden_dim() != d {
         return Err(InklingCompilerError::DimensionMismatch {
@@ -1348,21 +1698,24 @@ pub fn compile_exo_isa_vocab_patches_multidepth(
             ),
         });
     }
+    if !options.depth_penalty.is_finite() || options.depth_penalty < 0.0 {
+        return Err(InklingCompilerError::InvalidSpec {
+            context: "compile_exo_isa_vocab_patches",
+            reason: format!(
+                "depth_penalty ({}) must be finite and >= 0",
+                options.depth_penalty
+            ),
+        });
+    }
 
-    let unpadded_v = unembed_weight.nrows().min(INKLING_UNPADDED_VOCAB_SIZE);
-    if embed_weight.nrows() < unpadded_v {
+    let unpadded_v = unembed_weight.vocab_bound().min(INKLING_UNPADDED_VOCAB_SIZE);
+    if embed_weight.vocab_bound() < unpadded_v {
         return Err(InklingCompilerError::DimensionMismatch {
             context: "compile_exo_isa_vocab_patches::embed_rows",
             expected: unpadded_v,
-            actual: embed_weight.nrows(),
+            actual: embed_weight.vocab_bound(),
         });
     }
-    let u_sliced = if unembed_weight.nrows() > unpadded_v {
-        let indices: Vec<usize> = (0..unpadded_v).collect();
-        slice_rows(unembed_weight, &indices, "unembed_sliced_unpadded")?
-    } else {
-        unembed_weight.clone()
-    };
 
     let bounds = verify_exo_isa_in_bounds_with_limit(unpadded_v as u32)?;
     let target_channels: Vec<ExoChannel> = if options.patch_native_text_unembed {
@@ -1385,20 +1738,34 @@ pub fn compile_exo_isa_vocab_patches_multidepth(
         }
     }
 
+    let common_embed_donors = build_common_embed_donor_basis(
+        embed_weight,
+        &[TOK_INVOKE_TOOL_JSON, TOK_INVOKE_TOOL_TEXT],
+        embed_norm_weight,
+        options.eps,
+    )?;
+    let mut cross_channel_qr_bank: Vec<Vec<f64>> = Vec::with_capacity(target_channels.len());
     let mut embed_rows: BTreeMap<ExoChannel, Vec<f64>> = BTreeMap::new();
     for &ch in &target_channels {
         let e_row = if ch.original_unused_str().is_some() {
-            compile_channel_embed_row(
+            compile_channel_embed_row_with_qr_bank(
                 embed_weight,
                 ch.embed_donor_token_id(),
                 &tint_ids_by_channel[&ch],
                 options.tint_alpha,
                 embed_norm_weight,
                 options.eps,
+                &common_embed_donors,
+                &mut cross_channel_qr_bank,
             )?
             .0
         } else {
-            project_embed_to_modula_sphere(embed_weight.row(ch.token_id() as usize))?
+            let nat_e = embed_weight.get_row(ch.token_id()).ok_or_else(|| {
+                InklingCompilerError::VocabBounds {
+                    reason: format!("missing native channel embed row {}", ch.token_id()),
+                }
+            })?;
+            project_embed_to_modula_sphere(nat_e)?
         };
         embed_rows.insert(ch, e_row);
     }
@@ -1411,18 +1778,53 @@ pub fn compile_exo_isa_vocab_patches_multidepth(
             .push(ch);
     }
 
+    let get_unembed_row = |tid: u32, ctx: &'static str| -> Result<&[f64], InklingCompilerError> {
+        if (tid as usize) >= unpadded_v {
+            return Err(InklingCompilerError::VocabBounds {
+                reason: format!("{ctx}: token_id={tid} >= unpadded_v={unpadded_v}"),
+            });
+        }
+        unembed_weight
+            .get_row(tid)
+            .ok_or_else(|| InklingCompilerError::VocabBounds {
+                reason: format!("{ctx}: missing unembed row token_id={tid}"),
+            })
+    };
+
+    let mut common_unembed_donors = Vec::with_capacity(donor_groups.len());
+    for &did in donor_groups.keys() {
+        common_unembed_donors.push(get_unembed_row(did, "common_unembed_donors")?.to_vec());
+    }
+
     let mut tint_unembed_means: BTreeMap<ExoChannel, Vec<f64>> = BTreeMap::new();
     for (&ch, tids) in tint_ids_by_channel {
-        if !tids.is_empty() && tids.iter().all(|&t| (t as usize) < u_sliced.nrows()) {
+        if !tids.is_empty() && tids.iter().all(|&t| (t as usize) < unpadded_v) {
             let mut mean_u = vec![0.0_f64; d];
-            let inv_k = 1.0 / (tids.len() as f64);
+            let mut valid_cnt = 0usize;
             for &t in tids {
-                let r = u_sliced.row(t as usize);
-                for j in 0..d {
-                    mean_u[j] += r[j] * inv_k;
+                if let Some(r) = unembed_weight.get_row(t) {
+                    for j in 0..d {
+                        mean_u[j] += r[j];
+                    }
+                    valid_cnt += 1;
                 }
             }
-            tint_unembed_means.insert(ch, mean_u);
+            if valid_cnt > 0 {
+                let inv_k = 1.0 / (valid_cnt as f64);
+                for v in &mut mean_u {
+                    *v *= inv_k;
+                }
+                let orth_u =
+                    project_orthogonal_two_pass(&mean_u, &common_unembed_donors, &[], 1e-12)?;
+                tint_unembed_means.insert(
+                    ch,
+                    if l2_norm(&orth_u) > 1e-12 {
+                        orth_u
+                    } else {
+                        mean_u
+                    },
+                );
+            }
         }
     }
 
@@ -1442,11 +1844,8 @@ pub fn compile_exo_isa_vocab_patches_multidepth(
             y_pos_map.insert(ch, normalize_final_states(hm, norm_weight, options.eps)?);
         }
         let y_bg_norm = normalize_final_states(h_bg_mat, norm_weight, options.eps)?;
-        let patched_ids: BTreeSet<usize> = target_channels
-            .iter()
-            .map(|c| c.token_id() as usize)
-            .collect();
-        let u_kept = build_non_cloned_unembed_faer(&u_sliced, &patched_ids);
+        let patched_ids: BTreeSet<u32> = target_channels.iter().map(|c| c.token_id()).collect();
+        let u_kept = build_non_cloned_unembed_faer(unembed_weight, unpadded_v, &patched_ids);
 
         let bg_base_max = max_base_logits_against_kept(&y_bg_norm, u_kept.as_ref());
         let min_bg_base = bg_base_max
@@ -1481,7 +1880,7 @@ pub fn compile_exo_isa_vocab_patches_multidepth(
         let mut native_ceilings: BTreeMap<ExoChannel, f64> = BTreeMap::new();
         for (&ch, y_nat) in &y_pos_map {
             if !pos_floors.contains_key(&ch) {
-                let u_nat = u_sliced.row(ch.token_id() as usize);
+                let u_nat = get_unembed_row(ch.token_id(), "native_ceiling")?;
                 let min_nat = (0..y_nat.nrows())
                     .map(|r| dot_f64(y_nat.row(r), u_nat))
                     .fold(f64::INFINITY, f64::min);
@@ -1526,7 +1925,7 @@ pub fn compile_exo_isa_vocab_patches_multidepth(
             }
 
             let don_id = ch.unembed_donor_token_id();
-            let mut u_donor = u_sliced.row(don_id as usize).to_vec();
+            let mut u_donor = get_unembed_row(don_id, "calibrated_donor")?.to_vec();
             let k_don = donor_groups[&don_id].len();
             if options.conserve_donor_mass && k_don > 1 {
                 if let Some(u_don_hat) = normalize_unit_vec(&u_donor) {
@@ -1540,11 +1939,14 @@ pub fn compile_exo_isa_vocab_patches_multidepth(
                 }
             }
 
-            let ch_depths = multidepth.and_then(|md| md.depth_buckets_by_channel.get(&ch).map(Vec::as_slice));
+            let ch_depths =
+                multidepth.and_then(|md| md.depth_buckets_by_channel.get(&ch).map(Vec::as_slice));
             let ch_groups = multidepth
                 .and_then(|md| md.group_ids_by_channel.as_ref())
                 .and_then(|gm| gm.get(&ch).map(Vec::as_slice));
-            let drift_w = multidepth.map_or(0.0, |md| md.depth_drift_weight);
+            let drift_w = multidepth.map_or(options.depth_penalty, |md| {
+                md.depth_drift_weight.max(options.depth_penalty)
+            });
 
             let row_solved = solve_calibrated_unembed_row(
                 &y_pos_map[&ch],
@@ -1694,15 +2096,12 @@ pub fn compile_exo_isa_vocab_patches_multidepth(
                 }
 
                 if options.conserve_joint_mass {
-                    let don_soft_logits: Vec<f64> = donor_groups
-                        .keys()
-                        .map(|&d_id| {
-                            softcap_logit(
-                                dot_f64(&y_neut_cal, u_sliced.row(d_id as usize)),
-                                options.logit_softcap,
-                            )
-                        })
-                        .collect();
+                    let mut don_soft_logits = Vec::with_capacity(donor_groups.len());
+                    for &d_id in donor_groups.keys() {
+                        let u_d = get_unembed_row(d_id, "joint_donor")?;
+                        don_soft_logits
+                            .push(softcap_logit(dot_f64(&y_neut_cal, u_d), options.logit_softcap));
+                    }
                     let lse_donors_soft = logsumexp_f64(&don_soft_logits);
                     let theta_0 = bisect_shared_carrier_theta0(
                         &y_neut_cal,
@@ -1724,10 +2123,8 @@ pub fn compile_exo_isa_vocab_patches_multidepth(
                     }
                 } else {
                     for (&don_id, g_chs) in &donor_groups {
-                        let s_don = softcap_logit(
-                            dot_f64(&y_neut_cal, u_sliced.row(don_id as usize)),
-                            options.logit_softcap,
-                        );
+                        let u_d = get_unembed_row(don_id, "group_donor")?;
+                        let s_don = softcap_logit(dot_f64(&y_neut_cal, u_d), options.logit_softcap);
                         let theta_g = bisect_shared_carrier_theta0(
                             &y_neut_cal,
                             &mu_hat,
@@ -1761,8 +2158,9 @@ pub fn compile_exo_isa_vocab_patches_multidepth(
             }
         }
     } else {
+        let mut cold_qr_bank: Vec<Vec<f64>> = Vec::with_capacity(target_channels.len());
         for &ch in &target_channels {
-            let u_donor = u_sliced.row(ch.unembed_donor_token_id() as usize);
+            let u_donor = get_unembed_row(ch.unembed_donor_token_id(), "cold_donor")?;
             let u_norm = l2_norm(u_donor);
             if u_norm <= 1e-12 {
                 return Err(InklingCompilerError::DegenerateReadout {
@@ -1770,7 +2168,12 @@ pub fn compile_exo_isa_vocab_patches_multidepth(
                     reason: format!("zero donor unembed row at {}", ch.unembed_donor_token_id()),
                 });
             }
-            let self_t = &tint_unembed_means[&ch];
+            let Some(self_t) = tint_unembed_means.get(&ch) else {
+                return Err(InklingCompilerError::InvalidSpec {
+                    context: "compile_exo_isa_vocab_patches::cold",
+                    reason: format!("missing tint_unembed_means for {ch}"),
+                });
+            };
             let others: Vec<&Vec<f64>> = tint_unembed_means
                 .iter()
                 .filter(|(&k, _)| k != ch)
@@ -1784,14 +2187,17 @@ pub fn compile_exo_isa_vocab_patches_multidepth(
                     .map(|j| self_t[j] - others.iter().map(|o| o[j]).sum::<f64>() * inv_o)
                     .collect()
             };
-            let c_norm = l2_norm(&contrast);
+            let qr_c = two_pass_gs_against_orthonormal(&contrast, &cold_qr_bank);
+            let c_unit_vec = if l2_norm(&qr_c) > 1e-9 {
+                let q = normalize_unit_vec(&qr_c).expect("norm > 1e-9");
+                cold_qr_bank.push(q.clone());
+                Some(q)
+            } else {
+                normalize_unit_vec(&contrast)
+            };
             let mix: Vec<f64> = (0..d)
                 .map(|j| {
-                    let c_unit = if c_norm > 1e-12 {
-                        contrast[j] / c_norm
-                    } else {
-                        0.0
-                    };
+                    let c_unit = c_unit_vec.as_ref().map_or(0.0, |q| q[j]);
                     (1.0 - options.tint_alpha) * (u_donor[j] / u_norm) + options.tint_alpha * c_unit
                 })
                 .collect();
@@ -1805,7 +2211,7 @@ pub fn compile_exo_isa_vocab_patches_multidepth(
             } else {
                 let mut don_rows = Vec::with_capacity(donor_groups.len() * d);
                 for &don_id in donor_groups.keys() {
-                    don_rows.extend_from_slice(u_sliced.row(don_id as usize));
+                    don_rows.extend_from_slice(get_unembed_row(don_id, "cold_u_dons")?);
                 }
                 let dm = StateMatrix::try_new("cold_u_dons", donor_groups.len(), d, don_rows)?;
                 normalize_final_states(&dm, norm_weight, options.eps)?.mean_row()
@@ -1815,18 +2221,17 @@ pub fn compile_exo_isa_vocab_patches_multidepth(
                 let mu_hat: Vec<f64> = y_neut.iter().map(|&v| v / yn_norm).collect();
                 let mut v_perp_by_ch: BTreeMap<ExoChannel, Vec<f64>> = BTreeMap::new();
                 for &ch in &target_channels {
-                    v_perp_by_ch.insert(ch, project_orth_unit_against_axis(&unembed_rows[&ch], &mu_hat));
+                    v_perp_by_ch.insert(
+                        ch,
+                        project_orth_unit_against_axis(&unembed_rows[&ch], &mu_hat),
+                    );
                 }
                 if options.conserve_joint_mass {
-                    let don_soft: Vec<f64> = donor_groups
-                        .keys()
-                        .map(|&d_id| {
-                            softcap_logit(
-                                dot_f64(&y_neut, u_sliced.row(d_id as usize)),
-                                options.logit_softcap,
-                            )
-                        })
-                        .collect();
+                    let mut don_soft = Vec::with_capacity(donor_groups.len());
+                    for &d_id in donor_groups.keys() {
+                        let u_d = get_unembed_row(d_id, "cold_joint_donor")?;
+                        don_soft.push(softcap_logit(dot_f64(&y_neut, u_d), options.logit_softcap));
+                    }
                     let lse_don = logsumexp_f64(&don_soft);
                     let theta_0 = bisect_shared_carrier_theta0(
                         &y_neut,
@@ -1849,10 +2254,9 @@ pub fn compile_exo_isa_vocab_patches_multidepth(
                 } else {
                     for (&don_id, g_chs) in &donor_groups {
                         if g_chs.len() > 1 {
-                            let s_don = softcap_logit(
-                                dot_f64(&y_neut, u_sliced.row(don_id as usize)),
-                                options.logit_softcap,
-                            );
+                            let u_d = get_unembed_row(don_id, "cold_group_donor")?;
+                            let s_don =
+                                softcap_logit(dot_f64(&y_neut, u_d), options.logit_softcap);
                             let theta_g = bisect_shared_carrier_theta0(
                                 &y_neut,
                                 &mu_hat,
@@ -1869,7 +2273,8 @@ pub fn compile_exo_isa_vocab_patches_multidepth(
                                 let spherical: Vec<f64> = (0..d)
                                     .map(|j| cos_tg * mu_hat[j] + sin_tg * vp[j])
                                     .collect();
-                                unembed_rows.insert(ch, project_unembed_to_unit_sphere(&spherical)?);
+                                unembed_rows
+                                    .insert(ch, project_unembed_to_unit_sphere(&spherical)?);
                             }
                         }
                     }
@@ -1912,240 +2317,190 @@ pub fn compile_exo_isa_vocab_patches_multidepth(
     Ok(patches)
 }
 
-/// Map from rewritten special token ID (`u32`) to its new special-token string.
-pub type RewrittenTokenizerMap = BTreeMap<u32, String>;
+/// Leave-One-Group-Out cross-validation confusion-matrix report for calibrated `15`-token `Exo` ISA
+/// `unembed` patches under `30 * tanh(z / 30)` softcapped decoding (`Wave-9A`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VocabIsaLgoCvReport {
+    pub num_groups: usize,
+    pub channel_order: Vec<ExoChannel>,
+    pub cv_top1_acc: f64,
+    pub min_channel_cv_acc: f64,
+    pub per_channel_cv_acc: BTreeMap<ExoChannel, f64>,
+    pub confusion_matrix: Vec<Vec<usize>>,
+    pub max_off_diagonal_confusions: usize,
+}
 
-/// Rewrite all `14` `<|unused_2000XX|>` ISA tokens (`12` outbound opcodes + `2` supervision roles)
-/// in `tokenizer.json` and `tokenizer_config.json` (plus optional `special_tokens_map.json`) in
-/// `output_dir` with `0` vocabulary resize.
-pub fn patch_inkling_tokenizer_files(
-    input_dir: &Path,
-    output_dir: &Path,
-) -> Result<RewrittenTokenizerMap, InklingCompilerError> {
-    let bounds = verify_exo_isa_in_bounds()?;
-    let tok_json_in = input_dir.join("tokenizer.json");
-    let tok_cfg_in = input_dir.join("tokenizer_config.json");
-    let raw_tok =
-        std::fs::read_to_string(&tok_json_in).map_err(|e| InklingCompilerError::InvalidSpec {
-            context: "patch_inkling_tokenizer_files",
-            reason: format!("reading {}: {e}", tok_json_in.display()),
-        })?;
-    let raw_cfg =
-        std::fs::read_to_string(&tok_cfg_in).map_err(|e| InklingCompilerError::InvalidSpec {
-            context: "patch_inkling_tokenizer_files",
-            reason: format!("reading {}: {e}", tok_cfg_in.display()),
-        })?;
-
-    let mut by_id: BTreeMap<u32, (&'static str, &'static str)> = BTreeMap::new();
-    let mut by_unused: BTreeMap<&'static str, &'static str> = BTreeMap::new();
-    for ch in bounds.cloned_channels {
-        let orig = ch.original_unused_str().expect("cloned channel");
-        by_id.insert(ch.token_id(), (orig, ch.token_str()));
-        by_unused.insert(orig, ch.token_str());
-    }
-    for role in bounds.cloned_roles {
-        let orig = role.original_unused_str().expect("cloned role");
-        by_id.insert(role.token_id(), (orig, role.token_str()));
-        by_unused.insert(orig, role.token_str());
-    }
-
-    let mut tok_val: serde_json::Value =
-        serde_json::from_str(&raw_tok).map_err(|e| InklingCompilerError::InvalidSpec {
-            context: "patch_inkling_tokenizer_files::tokenizer_json",
-            reason: e.to_string(),
-        })?;
-    let mut cfg_val: serde_json::Value =
-        serde_json::from_str(&raw_cfg).map_err(|e| InklingCompilerError::InvalidSpec {
-            context: "patch_inkling_tokenizer_files::tokenizer_config_json",
-            reason: e.to_string(),
-        })?;
-
-    let added_len = tok_val
-        .get("added_tokens")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| InklingCompilerError::InvalidSpec {
-            context: "patch_inkling_tokenizer_files",
-            reason: "tokenizer.json missing array field added_tokens".to_string(),
-        })?
-        .len();
-    let orig_cfg_vocab_size = cfg_val.get("vocab_size").cloned();
-
-    let mut seen_added = BTreeSet::new();
-    if let Some(arr) = tok_val
-        .get_mut("added_tokens")
-        .and_then(|v| v.as_array_mut())
-    {
-        for entry in arr.iter_mut() {
-            let Some(tid_u64) = entry.get("id").and_then(|v| v.as_u64()) else {
-                continue;
-            };
-            let tid = tid_u64 as u32;
-            if let Some(&(orig_u, new_str)) = by_id.get(&tid) {
-                let cur = entry
-                    .get("content")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default();
-                if cur != orig_u && cur != new_str {
-                    return Err(InklingCompilerError::VocabBounds {
-                        reason: format!("added_tokens id={tid} unexpected content={cur:?} (expected {orig_u:?})"),
-                    });
-                }
-                entry["content"] = serde_json::Value::String(new_str.to_string());
-                entry["special"] = serde_json::Value::Bool(true);
-                seen_added.insert(tid);
-            }
-        }
-    }
-    if seen_added.len() != by_id.len() {
-        return Err(InklingCompilerError::VocabBounds {
-            reason: "tokenizer.json added_tokens missing one or more cloned ISA IDs".to_string(),
+/// Evaluate Leave-One-Group-Out cross-validation top-1 accuracy and the `[C x C]` confusion matrix
+/// for [`compile_exo_isa_vocab_patches_multidepth`] across disjoint repo/scenario groups.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_exo_isa_unembed_lgo_cv<E, U>(
+    embed_weight: &E,
+    unembed_weight: &U,
+    tint_ids_by_channel: &BTreeMap<ExoChannel, Vec<u32>>,
+    tint_ids_by_role: &BTreeMap<ExoRoleEnvelope, Vec<u32>>,
+    h_pos_by_channel: &BTreeMap<ExoChannel, StateMatrix>,
+    h_bg: &StateMatrix,
+    norm_weight: Option<&[f64]>,
+    embed_norm_weight: Option<&[f64]>,
+    carrier_states: Option<&StateMatrix>,
+    multidepth: &MultiDepthVocabMetadata,
+    options: &VocabIsaCompileOptions,
+) -> Result<VocabIsaLgoCvReport, InklingCompilerError>
+where
+    E: VocabRowSource + ?Sized,
+    U: VocabRowSource + ?Sized,
+{
+    let Some(group_map) = &multidepth.group_ids_by_channel else {
+        return Err(InklingCompilerError::InvalidSpec {
+            context: "evaluate_exo_isa_unembed_lgo_cv",
+            reason: "multidepth.group_ids_by_channel is required for Leave-One-Group-Out CV"
+                .to_string(),
+        });
+    };
+    let channels: Vec<ExoChannel> = h_pos_by_channel.keys().copied().collect();
+    if channels.len() < 2 {
+        return Err(InklingCompilerError::InvalidSpec {
+            context: "evaluate_exo_isa_unembed_lgo_cv",
+            reason: "requires at least 2 ExoChannels".to_string(),
         });
     }
 
-    if let Some(vocab_obj) = tok_val
-        .get_mut("model")
-        .and_then(|m| m.get_mut("vocab"))
-        .and_then(|v| v.as_object_mut())
-    {
-        let orig_len = vocab_obj.len();
-        let old_entries: Vec<(String, serde_json::Value)> = vocab_obj
-            .iter()
-            .map(|(k, v)| {
-                let nk = by_unused
-                    .get(k.as_str())
-                    .map_or_else(|| k.clone(), |&s| s.to_string());
-                (nk, v.clone())
-            })
-            .collect();
-        vocab_obj.clear();
-        for (k, v) in old_entries {
-            vocab_obj.insert(k, v);
-        }
-        if vocab_obj.len() != orig_len {
-            return Err(InklingCompilerError::VocabBounds {
-                reason: "tokenizer.json model.vocab size mutated during zero-resize patch"
-                    .to_string(),
-            });
-        }
-    }
-
-    let decoder_map = cfg_val
-        .get_mut("added_tokens_decoder")
-        .and_then(|v| v.as_object_mut())
-        .ok_or_else(|| InklingCompilerError::InvalidSpec {
-            context: "patch_inkling_tokenizer_files",
-            reason: "tokenizer_config.json missing object added_tokens_decoder".to_string(),
-        })?;
-    let orig_dec_len = decoder_map.len();
-    for (&tid, &(orig_u, new_str)) in &by_id {
-        let key = tid.to_string();
-        let Some(entry) = decoder_map.get_mut(&key) else {
-            return Err(InklingCompilerError::VocabBounds {
-                reason: format!("added_tokens_decoder missing key {key:?}"),
+    let mut all_groups = BTreeSet::new();
+    for &ch in &channels {
+        let Some(gids) = group_map.get(&ch) else {
+            return Err(InklingCompilerError::InvalidSpec {
+                context: "evaluate_exo_isa_unembed_lgo_cv",
+                reason: format!("missing group_ids for {ch}"),
             });
         };
-        let cur = entry
-            .get("content")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
-        if cur != orig_u && cur != new_str {
-            return Err(InklingCompilerError::VocabBounds {
-                reason: format!("added_tokens_decoder[{key:?}] unexpected content={cur:?}"),
+        if gids.len() != h_pos_by_channel[&ch].nrows() {
+            return Err(InklingCompilerError::DimensionMismatch {
+                context: "evaluate_exo_isa_unembed_lgo_cv::group_ids",
+                expected: h_pos_by_channel[&ch].nrows(),
+                actual: gids.len(),
             });
         }
-        entry["content"] = serde_json::Value::String(new_str.to_string());
-        entry["special"] = serde_json::Value::Bool(true);
-    }
-
-    if let Some(ast_arr) = cfg_val
-        .get_mut("additional_special_tokens")
-        .and_then(|v| v.as_array_mut())
-    {
-        for item in ast_arr.iter_mut() {
-            if let Some(s) = item.as_str() {
-                if let Some(&new_s) = by_unused.get(s) {
-                    *item = serde_json::Value::String(new_s.to_string());
-                }
-            }
+        for &g in gids {
+            all_groups.insert(g);
         }
     }
-
-    if tok_val["added_tokens"].as_array().map(Vec::len) != Some(added_len)
-        || cfg_val["added_tokens_decoder"]
-            .as_object()
-            .map(serde_json::Map::len)
-            != Some(orig_dec_len)
-        || cfg_val.get("vocab_size") != orig_cfg_vocab_size.as_ref()
-    {
-        return Err(InklingCompilerError::VocabBounds {
-            reason: "tokenizer length mutated during zero-resize patch".to_string(),
+    if all_groups.len() < 2 {
+        return Err(InklingCompilerError::InvalidSpec {
+            context: "evaluate_exo_isa_unembed_lgo_cv",
+            reason: "Leave-One-Group-Out CV requires at least 2 distinct groups".to_string(),
         });
     }
 
-    std::fs::create_dir_all(output_dir).map_err(|e| InklingCompilerError::InvalidSpec {
-        context: "patch_inkling_tokenizer_files",
-        reason: format!("creating {}: {e}", output_dir.display()),
-    })?;
-    std::fs::write(
-        output_dir.join("tokenizer.json"),
-        format!(
-            "{}\n",
-            serde_json::to_string_pretty(&tok_val).expect("json")
-        ),
-    )
-    .map_err(|e| InklingCompilerError::InvalidSpec {
-        context: "patch_inkling_tokenizer_files",
-        reason: e.to_string(),
-    })?;
-    std::fs::write(
-        output_dir.join("tokenizer_config.json"),
-        format!(
-            "{}\n",
-            serde_json::to_string_pretty(&cfg_val).expect("json")
-        ),
-    )
-    .map_err(|e| InklingCompilerError::InvalidSpec {
-        context: "patch_inkling_tokenizer_files",
-        reason: e.to_string(),
-    })?;
+    let n_cls = channels.len();
+    let mut confusion_matrix = vec![vec![0usize; n_cls]; n_cls];
+    let mut total_eval = 0usize;
+    let mut total_hits = 0usize;
 
-    let spec_map_in = input_dir.join("special_tokens_map.json");
-    if spec_map_in.is_file() {
-        let sm_raw = std::fs::read_to_string(&spec_map_in).map_err(|e| {
-            InklingCompilerError::InvalidSpec {
-                context: "patch_inkling_tokenizer_files",
-                reason: e.to_string(),
+    for &heldout_g in &all_groups {
+        let mut h_tr = BTreeMap::new();
+        let mut d_tr = BTreeMap::new();
+        let mut g_tr = BTreeMap::new();
+        for &ch in &channels {
+            let hm = &h_pos_by_channel[&ch];
+            let gids = &group_map[&ch];
+            let tr_idxs: Vec<usize> = (0..hm.nrows()).filter(|&i| gids[i] != heldout_g).collect();
+            if tr_idxs.is_empty() {
+                return Err(InklingCompilerError::InvalidSpec {
+                    context: "evaluate_exo_isa_unembed_lgo_cv",
+                    reason: format!("holding out group {heldout_g} left empty train set for {ch}"),
+                });
             }
-        })?;
-        let mut sm_val: serde_json::Value =
-            serde_json::from_str(&sm_raw).map_err(|e| InklingCompilerError::InvalidSpec {
-                context: "patch_inkling_tokenizer_files",
-                reason: e.to_string(),
-            })?;
-        if let Some(arr) = sm_val
-            .get_mut("additional_special_tokens")
-            .and_then(|v| v.as_array_mut())
-        {
-            for item in arr.iter_mut() {
-                if let Some(s) = item.as_str() {
-                    if let Some(&new_s) = by_unused.get(s) {
-                        *item = serde_json::Value::String(new_s.to_string());
+            h_tr.insert(ch, slice_rows(hm, &tr_idxs, "isa_lgo_cv_tr")?);
+            if let Some(b_vec) = multidepth.depth_buckets_by_channel.get(&ch) {
+                d_tr.insert(ch, tr_idxs.iter().map(|&i| b_vec[i]).collect());
+            }
+            g_tr.insert(ch, tr_idxs.iter().map(|&i| gids[i]).collect());
+        }
+        let fold_md = MultiDepthVocabMetadata {
+            depth_buckets_by_channel: d_tr,
+            group_ids_by_channel: Some(g_tr),
+            depth_drift_weight: multidepth.depth_drift_weight,
+        };
+        let patches = compile_exo_isa_vocab_patches_multidepth(
+            embed_weight,
+            unembed_weight,
+            tint_ids_by_channel,
+            tint_ids_by_role,
+            Some(&h_tr),
+            Some(h_bg),
+            norm_weight,
+            embed_norm_weight,
+            carrier_states,
+            Some(&fold_md),
+            options,
+        )?;
+        let mut u_fold: BTreeMap<ExoChannel, Vec<f64>> = BTreeMap::new();
+        for vp in &patches {
+            if let Some(ch_str) = vp.label.strip_prefix("channel:") {
+                if let Some(ch) = ExoChannel::parse_flexible(ch_str) {
+                    if let Some(ur) = &vp.unembed_row {
+                        u_fold.insert(ch, ur.iter().map(|&x| f64::from(x)).collect());
                     }
                 }
             }
         }
-        std::fs::write(
-            output_dir.join("special_tokens_map.json"),
-            format!("{}\n", serde_json::to_string_pretty(&sm_val).expect("json")),
-        )
-        .map_err(|e| InklingCompilerError::InvalidSpec {
-            context: "patch_inkling_tokenizer_files",
-            reason: e.to_string(),
-        })?;
+
+        for (true_idx, &ch) in channels.iter().enumerate() {
+            let hm = &h_pos_by_channel[&ch];
+            let gids = &group_map[&ch];
+            let va_idxs: Vec<usize> = (0..hm.nrows()).filter(|&i| gids[i] == heldout_g).collect();
+            if va_idxs.is_empty() {
+                continue;
+            }
+            let h_va = slice_rows(hm, &va_idxs, "isa_lgo_cv_va")?;
+            let y_va = normalize_final_states(&h_va, norm_weight, options.eps)?;
+            for r in 0..y_va.nrows() {
+                let yr = y_va.row(r);
+                let pred_idx = (0..n_cls)
+                    .max_by(|&a, &b| {
+                        let sa = softcap_logit(
+                            dot_f64(yr, &u_fold[&channels[a]]),
+                            options.logit_softcap,
+                        );
+                        let sb = softcap_logit(
+                            dot_f64(yr, &u_fold[&channels[b]]),
+                            options.logit_softcap,
+                        );
+                        sa.total_cmp(&sb)
+                    })
+                    .unwrap_or(0);
+                confusion_matrix[true_idx][pred_idx] += 1;
+                total_eval += 1;
+                if pred_idx == true_idx {
+                    total_hits += 1;
+                }
+            }
+        }
     }
 
-    Ok(by_id
-        .into_iter()
-        .map(|(tid, (_, tstr))| (tid, tstr.to_string()))
-        .collect())
+    let mut per_channel_cv_acc = BTreeMap::new();
+    let mut min_ch_acc = 1.0_f64;
+    let mut max_off_diag = 0usize;
+    for (cls_i, &ch) in channels.iter().enumerate() {
+        let row_sum: usize = confusion_matrix[cls_i].iter().sum();
+        let hits = confusion_matrix[cls_i][cls_i];
+        let acc = (hits as f64) / (row_sum.max(1) as f64);
+        min_ch_acc = min_ch_acc.min(acc);
+        per_channel_cv_acc.insert(ch, acc);
+        for (pred_i, &cnt) in confusion_matrix[cls_i].iter().enumerate() {
+            if pred_i != cls_i {
+                max_off_diag = max_off_diag.max(cnt);
+            }
+        }
+    }
+
+    Ok(VocabIsaLgoCvReport {
+        num_groups: all_groups.len(),
+        channel_order: channels,
+        cv_top1_acc: (total_hits as f64) / (total_eval.max(1) as f64),
+        min_channel_cv_acc: min_ch_acc,
+        per_channel_cv_acc,
+        confusion_matrix,
+        max_off_diagonal_confusions: max_off_diag,
+    })
 }

@@ -2,7 +2,7 @@
 
 use super::{is_unpatched_base_cartridge_sentinel, resolve_model_family, ModelIdentityError};
 use crate::error::V2CompilerError;
-use crate::wire::WireCartridgeManifestJson;
+use crate::wire::{WireCartridgeManifestJson, WireSiteCartridgeManifestJson};
 use anyhow::{Context, Result};
 use portia_core::{
     ArtifactProvenanceRecord, CheckpointCompatibilityKey, ComputeDtype, ProvenanceError,
@@ -15,12 +15,12 @@ pub use super::shard_hash::compute_snapshot_compatibility_key;
 use super::INKLING_2_MINI_MODEL_ID;
 
 /// Return `true` when `model_type` denotes an `Inkling-2-Mini` / `Inkling2Loop` architecture
-/// (`"inkling2"` or `"inkling2_loop"`).
+/// (`"inkling2"`, `"inkling2_loop"`, or `"inkling2_loop_text"`).
 #[must_use]
 pub fn is_inkling2_model_type(raw: &str) -> bool {
     matches!(
         raw.trim().to_ascii_lowercase().as_str(),
-        "inkling2" | "inkling2_loop"
+        "inkling2" | "inkling2_loop" | "inkling2_loop_text"
     )
 }
 
@@ -155,16 +155,40 @@ pub fn inspect_runtime_provenance_and_manifest(
         .with_context(|| format!("reading cartridge {}", cartridge.display()))?;
     let raw_str = std::str::from_utf8(&bytes)
         .with_context(|| format!("cartridge {} is not valid UTF-8", cartridge.display()))?;
-    let manifest = WireCartridgeManifestJson::from_json_str(raw_str)
-        .with_context(|| format!("invalid cartridge manifest at {}", cartridge.display()))?;
+    let (manifest_opt, artifact_family, cart_compat, cart_rev_opt) =
+        match WireCartridgeManifestJson::from_json_str(raw_str) {
+            Ok(manifest) => {
+                let fam = manifest.model_family()?.map(str::to_string);
+                let compat = manifest.checkpoint_compatibility.clone();
+                let rev = manifest
+                    .header
+                    .as_ref()
+                    .and_then(|h| h.checkpoint_revision.clone());
+                (Some(manifest), fam, compat, rev)
+            }
+            Err(layer_err) => match WireSiteCartridgeManifestJson::from_json_str(raw_str) {
+                Ok(site_manifest) => {
+                    let fam = site_manifest.model_family()?.map(str::to_string);
+                    let compat = site_manifest.checkpoint_compatibility.clone();
+                    let rev = site_manifest
+                        .header
+                        .as_ref()
+                        .and_then(|h| h.checkpoint_revision.clone());
+                    (None, fam, compat, rev)
+                }
+                Err(_) => {
+                    return Err(layer_err)
+                        .with_context(|| format!("invalid cartridge manifest at {}", cartridge.display()));
+                }
+            },
+        };
     let probe: CartridgeCompatibilityEnvelope = serde_json::from_slice(&bytes).map_err(|e| {
         V2CompilerError::WireIntegrity(format!(
             "Failed to deserialize cartridge provenance envelope at {}: {e}",
             cartridge.display()
         ))
     })?;
-    let has_compat_attestation =
-        probe.provenance_record.is_some() || manifest.checkpoint_compatibility.is_some();
+    let has_compat_attestation = probe.provenance_record.is_some() || cart_compat.is_some();
     result.compatibility_key = match compat_res {
         Some(Ok(key)) => Some(Box::new(key)),
         Some(Err(err)) if !options.allow_cartridge_model_mismatch && has_compat_attestation => {
@@ -185,7 +209,6 @@ pub fn inspect_runtime_provenance_and_manifest(
         }
         Some(Err(_)) | None => None,
     };
-    let artifact_family = manifest.model_family()?.map(str::to_string);
     if !options.allow_cartridge_model_mismatch {
         if family.is_none() {
             return Err(ModelIdentityError::UnknownModelFamily {
@@ -201,13 +224,9 @@ pub fn inspect_runtime_provenance_and_manifest(
             }
             .into());
         }
-        if let (Some(runtime_rev), Some(cart_rev)) = (
-            local_revision.as_deref(),
-            manifest
-                .header
-                .as_ref()
-                .and_then(|h| h.checkpoint_revision.as_deref()),
-        ) {
+        if let (Some(runtime_rev), Some(cart_rev)) =
+            (local_revision.as_deref(), cart_rev_opt.as_deref())
+        {
             if !cart_rev.trim().is_empty() && !runtime_rev.eq_ignore_ascii_case(cart_rev.trim()) {
                 return Err(SnapshotProvenanceError::CartridgeRevisionMismatch {
                     runtime_rev: runtime_rev.to_string(),
@@ -226,7 +245,7 @@ pub fn inspect_runtime_provenance_and_manifest(
                 cart_key
                     .verify_compatible_with(runtime_key)
                     .map_err(SnapshotProvenanceError::CartridgeRuntimeMismatch)?;
-            } else if let Some(cart_key) = &manifest.checkpoint_compatibility {
+            } else if let Some(cart_key) = &cart_compat {
                 cart_key
                     .verify_compatible_with(runtime_key)
                     .map_err(SnapshotProvenanceError::CartridgeRuntimeMismatch)?;
@@ -236,7 +255,7 @@ pub fn inspect_runtime_provenance_and_manifest(
     result.cartridge_path = Some(cartridge.display().to_string());
     result.cartridge_sha256 = Some(format!("{:x}", Sha256::digest(&bytes)));
     result.cartridge_model_family = artifact_family;
-    Ok((result, Some(manifest)))
+    Ok((result, manifest_opt))
 }
 
 pub fn verify_capture_cartridge_runtime_compatibility(

@@ -766,6 +766,121 @@ fn inkling_cli_skeleton_extract_simulate_and_python_lab_bridge_roundtrip() {
     assert!(parsed_hip.passed);
     assert!(parsed_hip.deepswe_firewall_clean);
     assert_eq!(parsed_hip.habitats.len(), 10);
+
+    // 7. Verify `build_local_lab_capture_py_args` forwards `--cartridge-json` when present:
+    let args_no_cart = crate::cli_commands::build_local_lab_capture_py_args(
+        &ckpt_dir,
+        &cap_spec_path,
+        &cap_bundle_dir,
+        "stock",
+        "r0",
+        None,
+    );
+    assert!(!args_no_cart.iter().any(|a| a == "--cartridge-json"));
+    let args_with_cart = crate::cli_commands::build_local_lab_capture_py_args(
+        &ckpt_dir,
+        &cap_spec_path,
+        &cap_bundle_dir,
+        "exomonad",
+        "r1",
+        Some(&bundle_compiled_manifest_path),
+    );
+    assert!(args_with_cart.windows(2).any(|w| {
+        w[0] == "--cartridge-json" && w[1] == bundle_compiled_manifest_path.display().to_string()
+    }));
+
+    // 8. `portia-cli inkling patch-alcoves --bundle-dir --l23-geodesic-antitilt --patch-exo-tokenizer` (`tensor_byte_delta == 0`!):
+    let bundle_alcove_out = tmp.path().join("bundle_patched_alcoves_ckpt");
+    let cli_bundle_alcoves = Cli::try_parse_from([
+        "portia-cli",
+        "inkling",
+        "patch-alcoves",
+        "--checkpoint-dir",
+        ckpt_dir.to_str().expect("utf8"),
+        "--bundle-dir",
+        cap_bundle_dir.to_str().expect("utf8"),
+        "--skeleton-safetensors",
+        skel_out.to_str().expect("utf8"),
+        "--l23-geodesic-antitilt",
+        "--copy-unmodified-shards",
+        "--patch-exo-tokenizer",
+        "--out-dir",
+        bundle_alcove_out.to_str().expect("utf8"),
+    ])
+    .expect("parse patch-alcoves --bundle-dir");
+    match cli_bundle_alcoves.command {
+        Commands::Inkling { action } => {
+            inkling_subcommand(action).expect("patch-alcoves --bundle-dir ok")
+        }
+        other => panic!("expected Inkling, got {other:?}"),
+    }
+    assert!(bundle_alcove_out.join("model.safetensors").is_file());
+    let orig_st_len = std::fs::metadata(ckpt_dir.join("model.safetensors"))
+        .expect("orig st")
+        .len();
+    let patched_st_len = std::fs::metadata(bundle_alcove_out.join("model.safetensors"))
+        .expect("patched st")
+        .len();
+    assert_eq!(orig_st_len, patched_st_len, "in-place alcove + L23 geodesic patch must keep exact shard size");
+
+    // 9. Unified `portia-cli export-safetensors` on 3D `Inkling2Loop` checkpoint + `--include-bank ExoPayload:edit --patch-exo-tokenizer`:
+    let exported_3d_dir = tmp.path().join("exported_3d_inkling_ckpt");
+    let cli_export_3d = Cli::try_parse_from([
+        "portia-cli",
+        "export-safetensors",
+        "--checkpoint-dir",
+        ckpt_dir.to_str().expect("utf8"),
+        "--cartridge-json",
+        bundle_compiled_manifest_path.to_str().expect("utf8"),
+        "--out-dir",
+        exported_3d_dir.to_str().expect("utf8"),
+        "--include-bank",
+        "ExoPayload:edit",
+        "--copy-unmodified-shards",
+        "--patch-exo-tokenizer",
+        "--skeleton-safetensors",
+        skel_out.to_str().expect("utf8"),
+        "--pad-experts-to-multiple",
+        "4",
+    ])
+    .expect("parse unified 3D export-safetensors");
+    match cli_export_3d.command {
+        Commands::ExportSafetensors {
+            checkpoint_dir,
+            cartridge_json,
+            out_dir,
+            include_banks,
+            copy_unmodified_shards,
+            static_only,
+            patch_exo_tokenizer,
+            skeleton_safetensors,
+            pad_experts_to_multiple,
+            model_family,
+            allow_cartridge_model_mismatch,
+        } => crate::cli_commands::export_safetensors_subcommand(
+            &checkpoint_dir,
+            &cartridge_json,
+            &out_dir,
+            &include_banks,
+            copy_unmodified_shards,
+            static_only,
+            patch_exo_tokenizer,
+            skeleton_safetensors,
+            pad_experts_to_multiple,
+            model_family,
+            allow_cartridge_model_mismatch,
+        )
+        .expect("unified 3D export-safetensors ok"),
+        other => panic!("expected ExportSafetensors, got {other:?}"),
+    }
+    let exported_cfg: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(exported_3d_dir.join("config.json")).expect("read exported config.json"),
+    )
+    .expect("parse exported config.json");
+    assert_eq!(exported_cfg["n_routed_experts"], 12); // 8 base + 4 padded
+    let exported_tok =
+        std::fs::read_to_string(exported_3d_dir.join("tokenizer.json")).expect("read exported tokenizer.json");
+    assert!(exported_tok.contains(ExoChannel::Edit.token_str()));
 }
 
 #[test]

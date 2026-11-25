@@ -14,8 +14,8 @@
 - `src/readout.rs` — Contrastive epistemic readout vector resolution (`GarakReadoutSpec`) over frozen `GARAK_CONTRAST_TOKEN_IDS`.
 - `src/sham_c1.rs` — Matched-geodesic-angle, matched-column-norm nullspace `sham_c1` negative controls (`GarakSlotReplayMeta`) verifying that behavioral gains come from the compiled subspace direction rather than generic weight-norm perturbation.
 - `src/detectors.rs`, `src/official_bench.rs`, `src/bin/portia-garak-score.rs` — Non-circular detectors (`tree-sitter-rust` crate import extraction, Python `import` scanning, Snowball/Misleading refutation checks) and CLI report scorer (`portia-garak-score --input-json ... --out-json ...`).
-- `src/wire/` — Flat-JSON sidecar hydration (`hydrate_garak_sidecar` in `sidecar.rs`) and `GarakCompileReceipt` (`receipt.rs`).
-- `tests/` & `examples/` — 10 integration suites (`tests/*_suite.rs`: `organ_recipes_and_sham_suite.rs`, `two_stage_pointer_stance_suite.rs`, `multilingual_nuisance_suite.rs`, `cold_guard_dim_scaling_suite.rs`, etc.) and `examples/bench_garak_map_elites_ab.rs`.
+- `src/wire/`, `src/compile_cmd.rs` — Flat-JSON sidecar hydration (`hydrate_garak_sidecar` in `sidecar.rs`), `GarakCompileReceipt` (`receipt.rs`), and `compile_garak_v2_command` (`narrow_to_permanent_static_only` emitting `permanent_static` only without redundant `OrientTrunk` dual-emission).
+- `tests/` & `examples/` — 10 integration suites (`tests/*_suite.rs`: `organ_recipes_and_sham_suite.rs`, `two_stage_pointer_stance_suite.rs`, `multilingual_nuisance_suite.rs`, `cold_guard_dim_scaling_suite.rs`, etc.) sharing `tests/common/mod.rs` split/GQA builders, plus `examples/bench_garak_map_elites_ab.rs`.
 
 ---
 

@@ -662,9 +662,23 @@ pub(crate) fn solve_up_vector(
     Ok(lift_from_basis(&basis, &theta))
 }
 
-/// Options for `compile_static_moe_router_row`.
+/// Maximum permitted background pre-sigmoid router logit on verified quiet alcoves (`z_router(x_bg) <= -4.5`,
+/// `sigmoid(-4.5) = 0.01099`, cutting `||w_r||_2` `2x-4x` while keeping `0.0%` Top-8 background entry).
+pub const QUIET_ALCOVE_BG_LOGIT_CEILING: f64 = -4.5;
+
+/// Router slot placement regime (`Appended129` `128 -> 128 + K` widened expert vs. in-place `QuietAlcove`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouterSlotDisposition {
+    #[default]
+    Appended129,
+    QuietAlcove,
+}
+
+/// Options for `compile_static_moe_router_row` and `compile_in_place_alcove_router_row`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StaticRouterOptions {
+    pub disposition: RouterSlotDisposition,
     pub requested_bias: Option<f64>,
     pub eps_bg: f64,
     pub pos_logit_target: f64,
@@ -676,6 +690,7 @@ pub struct StaticRouterOptions {
 impl Default for StaticRouterOptions {
     fn default() -> Self {
         Self {
+            disposition: RouterSlotDisposition::Appended129,
             requested_bias: None,
             eps_bg: 0.01,
             pos_logit_target: 12.0,
@@ -684,6 +699,66 @@ impl Default for StaticRouterOptions {
             routed_scaling_factor: INKLING_ROUTED_SCALING_FACTOR,
         }
     }
+}
+
+impl StaticRouterOptions {
+    /// Quiet-alcove router options (`L20.e33`, `L21.e8`, `L22.e113`, `L18.{e4, e78}`):
+    /// enforces `z_router(x_bg) <= -4.5` verified against `untouched_rw` `tau8_bg_min`, reducing `||w_r||_2` `2x-4x`.
+    #[must_use]
+    pub fn quiet_alcove() -> Self {
+        Self {
+            disposition: RouterSlotDisposition::QuietAlcove,
+            requested_bias: None,
+            eps_bg: 0.01,
+            pos_logit_target: 7.5,
+            bg_logit_ceiling: QUIET_ALCOVE_BG_LOGIT_CEILING,
+            top_k: INKLING_TOP_K_EXPERTS,
+            routed_scaling_factor: INKLING_ROUTED_SCALING_FACTOR,
+        }
+    }
+}
+
+pub(crate) fn select_strict_open_window_bias(lower: f64, upper: f64) -> f64 {
+    let strict_upper = upper - 1e-4_f64.min(0.25 * (upper - lower));
+    let default_cand = strict_upper.min(-0.035);
+    if default_cand > lower {
+        default_cand
+    } else {
+        0.5 * (lower + upper)
+    }
+}
+
+pub(crate) fn effective_bg_logit_ceiling_against_tau8(
+    base_bg_ceiling: f64,
+    disposition: RouterSlotDisposition,
+    bias_val: f64,
+    tau8_bg_min: f64,
+) -> Result<f64, InklingCompilerError> {
+    if !base_bg_ceiling.is_finite() {
+        return Err(InklingCompilerError::NonFinite {
+            context: "StaticRouterOptions::bg_logit_ceiling",
+        });
+    }
+    let disp_cap = match disposition {
+        RouterSlotDisposition::Appended129 => base_bg_ceiling,
+        RouterSlotDisposition::QuietAlcove => base_bg_ceiling.min(QUIET_ALCOVE_BG_LOGIT_CEILING),
+    };
+    let headroom = tau8_bg_min - bias_val - 2e-3;
+    if headroom <= 1e-6 {
+        return Err(InklingCompilerError::RouterBiasExceedsBackgroundCeiling {
+            candidate_bias: bias_val,
+            upper_bound: tau8_bg_min,
+            reason: format!(
+                "router_bias ({bias_val:.5}) leaves <= 0 post-sigmoid margin below simulated tau8_bg_min ({tau8_bg_min:.5})"
+            ),
+        });
+    }
+    let tau_logit_cap = if headroom >= 0.5 {
+        0.0
+    } else {
+        (headroom / (1.0 - headroom)).ln()
+    };
+    Ok(disp_cap.min(tau_logit_cap).min(QUIET_ALCOVE_BG_LOGIT_CEILING))
 }
 
 /// Compiled post-sigmoid `Inkling2LoopTopKRouter` row and sub-unit `e_score_correction_bias` (`128 -> 128 + k`).
@@ -786,12 +861,7 @@ pub fn compile_static_moe_router_row(
             }
             .into());
         }
-        let default_cand = upper.min(-0.030);
-        if default_cand > lower {
-            default_cand
-        } else {
-            0.5 * (lower + upper)
-        }
+        select_strict_open_window_bias(lower, upper)
     };
 
     let mut owned_neg_slices = Vec::new();
@@ -810,11 +880,18 @@ pub fn compile_static_moe_router_row(
     let mut neg_refs: Vec<&StateMatrix> = vec![x_bg];
     neg_refs.extend(owned_neg_slices.iter());
 
+    let eff_bg_ceiling = effective_bg_logit_ceiling_against_tau8(
+        options.bg_logit_ceiling,
+        options.disposition,
+        bias_val,
+        tau8_bg_min,
+    )?;
+
     let w_row_f64 = solve_shrinkage_fisher_gate(
         x_pos,
         &neg_refs,
         options.pos_logit_target,
-        options.bg_logit_ceiling,
+        eff_bg_ceiling,
         Some(options.pos_logit_target),
         4.8,
         3.5,
@@ -824,6 +901,18 @@ pub fn compile_static_moe_router_row(
     // Quantize router row to f32 (matching fp32 `Inkling2LoopTopKRouter` storage) before post-fit audit:
     let router_weight_f32: Vec<f32> = w_row_f64.iter().map(|&v| v as f32).collect();
     let w_row_q: Vec<f64> = router_weight_f32.iter().map(|&v| f64::from(v)).collect();
+    let max_z_bg = (0..x_bg.nrows())
+        .map(|r| dot_f64(x_bg.row(r), &w_row_q))
+        .fold(f64::NEG_INFINITY, f64::max);
+    if max_z_bg > QUIET_ALCOVE_BG_LOGIT_CEILING + 1e-3 {
+        return Err(InklingCompilerError::RouterBiasExceedsBackgroundCeiling {
+            candidate_bias: max_z_bg,
+            upper_bound: QUIET_ALCOVE_BG_LOGIT_CEILING,
+            reason: format!(
+                "compiled router z_router(x_bg) max={max_z_bg:.4} exceeds ceiling {QUIET_ALCOVE_BG_LOGIT_CEILING:.2}"
+            ),
+        });
+    }
 
     let new_idx = base_router_weight.nrows();
     let mut wid_w_data = Vec::with_capacity((new_idx + 1) * d);

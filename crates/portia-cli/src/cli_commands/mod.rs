@@ -15,10 +15,12 @@ pub use compile_cmds::{
     fingerprint_subcommand, parse_fingerprint_dtype, rpc_subcommand, verify_schedule_subcommand,
 };
 pub use inkling_cmd::{
-    canonical_exo_isa_rewrite_specs, inkling_subcommand, parse_skeleton_surgery_spec_file,
-    run_inkling_extract_skeleton, run_inkling_patch_alcoves, run_inkling_simulate_skeleton,
-    InklingAlcoveCliSpec, InklingFullStackManifestSpec, InklingLayerRouterSpec,
-    InklingManifestObligationSpec, InklingSubcommand,
+    build_local_lab_capture_py_args, canonical_exo_isa_rewrite_specs, inkling_subcommand,
+    parse_skeleton_surgery_spec_file, run_inkling_compile_d1_bundle,
+    run_inkling_extract_skeleton, run_inkling_patch_alcoves,
+    run_inkling_patch_alcoves_from_d1_bundle, run_inkling_simulate_skeleton, InklingAlcoveCliSpec,
+    InklingFullStackManifestSpec, InklingLayerRouterSpec, InklingManifestObligationSpec,
+    InklingSubcommand,
 };
 pub use interactive::{
     parse_repl_command, read_interactive_ask_reply_from_reader,
@@ -182,7 +184,7 @@ pub enum Commands {
         #[arg(long, default_value = "v2")]
         compiler_engine: String,
     },
-    /// Stream-patch a single-file or sharded HuggingFace `.safetensors` directory with a compiled cartridge.
+    /// Stream-patch a single-file or sharded HuggingFace `.safetensors` directory with a compiled cartridge (`Qwen3.5` 2D MLP or `Inkling-2-Mini` 3D MoE).
     #[command(name = "export-safetensors")]
     ExportSafetensors {
         #[arg(long)]
@@ -197,6 +199,12 @@ pub enum Commands {
         copy_unmodified_shards: bool,
         #[arg(long, default_value_t = false)]
         static_only: bool,
+        #[arg(long, default_value_t = false)]
+        patch_exo_tokenizer: bool,
+        #[arg(long)]
+        skeleton_safetensors: Option<PathBuf>,
+        #[arg(long)]
+        pad_experts_to_multiple: Option<usize>,
         #[arg(long)]
         model_family: Option<String>,
         #[arg(long, default_value_t = false)]

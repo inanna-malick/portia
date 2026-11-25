@@ -13,18 +13,13 @@ use std::path::Path;
 const SHARD_SAMPLE_WINDOW_BYTES: usize = 64 * 1024;
 
 fn read_validated_safetensors_header_bytes(path: &Path) -> Result<(u64, Vec<u8>)> {
-    let f =
-        File::open(path).with_context(|| format!("opening safetensors shard {}", path.display()))?;
-    // SAFETY: local checkpoint shard opened read-only for metadata validation before model load.
-    let mmap = unsafe { memmap2::MmapOptions::new().map(&f) }
-        .with_context(|| format!("mapping safetensors shard {}", path.display()))?;
-    let (header_size, _metadata) = safetensors::SafeTensors::read_metadata(&mmap).map_err(|e| {
+    safetensors_surgeon::read_safetensors_header_bytes(path).map_err(|e| {
         SnapshotProvenanceError::InvalidSafetensorsHeader {
             path: path.to_path_buf(),
             detail: e.to_string(),
         }
-    })?;
-    Ok((8 + header_size as u64, mmap[8..8 + header_size].to_vec()))
+        .into()
+    })
 }
 
 pub(crate) fn hash_safetensors_payload_window(
@@ -85,48 +80,28 @@ pub fn compute_snapshot_compatibility_key(
     let mut required_shards = BTreeSet::new();
     if index_path.is_file() {
         let index_bytes = std::fs::read(&index_path)?;
-        let index_val: serde_json::Value = serde_json::from_slice(&index_bytes).map_err(|e| {
-            SnapshotProvenanceError::InvalidWeightIndex {
+        let discovered = safetensors_surgeon::discover_checkpoint_shards(snapshot_dir).map_err(
+            |e| SnapshotProvenanceError::InvalidWeightIndex {
                 path: index_path.clone(),
                 detail: e.to_string(),
-            }
-        })?;
-        let weight_map = index_val
-            .get("weight_map")
-            .and_then(serde_json::Value::as_object)
-            .filter(|m| !m.is_empty())
-            .ok_or_else(|| SnapshotProvenanceError::InvalidWeightIndex {
+            },
+        )?;
+        if discovered.weight_map.is_empty() {
+            return Err(SnapshotProvenanceError::InvalidWeightIndex {
                 path: index_path.clone(),
                 detail: "missing or empty weight_map object".into(),
-            })?;
-        for shard_val in weight_map.values() {
-            let shard_str =
-                shard_val
-                    .as_str()
-                    .ok_or_else(|| SnapshotProvenanceError::InvalidWeightIndex {
-                        path: index_path.clone(),
-                        detail: "weight_map entry is not a string".into(),
-                    })?;
-            if shard_str.is_empty()
-                || shard_str.contains('/')
-                || shard_str.contains('\\')
-                || shard_str == ".."
-                || shard_str == "."
-            {
-                return Err(SnapshotProvenanceError::InvalidWeightIndex {
-                    path: index_path.clone(),
-                    detail: format!("unsafe shard filename {shard_str:?}"),
-                }
-                .into());
             }
+            .into());
+        }
+        for shard_str in &discovered.shard_filenames {
             if !snapshot_dir.join(shard_str).is_file() {
                 return Err(SnapshotProvenanceError::MissingWeightShard {
                     index_path: index_path.clone(),
-                    shard: shard_str.to_string(),
+                    shard: shard_str.clone(),
                 }
                 .into());
             }
-            required_shards.insert(shard_str.to_string());
+            required_shards.insert(shard_str.clone());
         }
         cfg_hasher.update(b"\0model.safetensors.index.json\0");
         cfg_hasher.update(index_bytes);

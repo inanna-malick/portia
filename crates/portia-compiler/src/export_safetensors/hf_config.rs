@@ -2,7 +2,7 @@
 //! slot-buffer stamping for `export_safetensors` (`export_safetensors::hf_config`).
 
 use crate::model_identity::RuntimeProvenance;
-use crate::wire::{WireCartridgeManifestJson, WireSlotEntryJson};
+use crate::wire::{ManifestCoordKey, WireCartridgeManifest, WireSlotEntryJson};
 use anyhow::{bail, Context, Result};
 use portia_core::{BaseIntermediateSize, PhysicalSlotIndex};
 use serde_json::Value;
@@ -90,8 +90,8 @@ fn normalize_identity(raw: &str) -> String {
 }
 
 /// Reject a checkpoint whose declared architecture/width does not match the cartridge.
-pub(super) fn validate_checkpoint_identity(
-    cart: &WireCartridgeManifestJson,
+pub(super) fn validate_checkpoint_identity<K: ManifestCoordKey>(
+    cart: &WireCartridgeManifest<K>,
     hf: &HfMlpConfigSummary,
 ) -> Result<()> {
     let mut cart_dim: Option<usize> = None;

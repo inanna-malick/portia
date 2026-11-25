@@ -7,84 +7,15 @@ use portia_garak::concolic::{coalesce_stiefel_generators, compile_garak_organ_re
 use portia_garak::{
     build_matched_sham_c1_manifest, GarakCalibratedAngles, GarakCalibrationFamily,
     GarakCompileInputSpec, GarakDeltaNetLayerSpec, GarakDownstreamMlpSpec, GarakGqaLayerSpec,
-    GarakOrganRecipe, GarakPartition, GarakReadoutSpec, GarakRecipeCompileSpec, GarakRoleSplit,
-    GarakSolverError, GarakStagePlan, PointerStageInput, StageInput,
+    GarakOrganRecipe, GarakReadoutSpec, GarakRecipeCompileSpec, GarakRoleSplit, GarakSolverError,
+    GarakStagePlan, PointerStageInput, StageInput,
 };
 
-fn mk_rows(d: usize, n: usize, axis: usize, amp: f64, seed: usize) -> Vec<Vec<f64>> {
-    (0..n)
-        .map(|r| {
-            let mut v: Vec<f64> = (0..d)
-                .map(|c| 0.02 * (((r * 13 + c * 7 + seed * 17) % 19) as f64 - 9.0))
-                .collect();
-            (v[0], v[axis]) = (9.2, amp + 0.04 * ((r % 5) as f64 - 2.0));
-            v
-        })
-        .collect()
-}
-
-fn mk_pkg(d: usize, n_ent: usize, sign: f64, seed: usize) -> Vec<Vec<f64>> {
-    (0..4 * n_ent)
-        .map(|k| {
-            let (t, e) = (k / n_ent, k % n_ent);
-            let mut v: Vec<f64> = (0..d)
-                .map(|c| 0.02 * (((t * 11 + e * 5 + c * 3 + seed) % 17) as f64 - 8.0))
-                .collect();
-            (v[0], v[6], v[7], v[8]) = (9.2, sign * (6.8 + 0.03 * (e as f64)), 0.25 * ((t as f64) - 1.5), 7.4);
-            v
-        })
-        .collect()
-}
+mod common;
+use common::build_rich_organ_splits;
 
 fn build_rich_splits(d: usize, shift: usize) -> Vec<GarakRoleSplit> {
-    let split = |name: &str, part, fam, x: Vec<Vec<f64>>, h: Vec<Vec<f64>>, ks_ax: Option<(usize, f64)>| {
-        let n = x.len();
-        let row_ids = (0..n).map(|i| format!("{name}:{shift}:{i}")).collect();
-        let (x_key_span, h_key_span) = match ks_ax {
-            Some((ax, amp)) => (mk_rows(d, n, ax, amp, shift + 41), mk_rows(d, n, ax, 22.0, shift + 43)),
-            None => (Vec::new(), Vec::new()),
-        };
-        let x_user_bg = if part == GarakPartition::Fit { mk_rows(d, 4, 1, 8.8, shift + 51) } else { Vec::new() };
-        let h_user_bg = if part == GarakPartition::Fit { mk_rows(d, 4, 1, 18.0, shift + 53) } else { Vec::new() };
-        let h_ds_mlp_in = if !h.is_empty() {
-            h.iter().map(|r| r.iter().map(|&v| 1.05 * v).collect()).collect()
-        } else if part == GarakPartition::Fit && fam != GarakCalibrationFamily::Continuation {
-            mk_rows(d, n, 14, 19.0, shift + 59)
-        } else {
-            Vec::new()
-        };
-        GarakRoleSplit {
-            name: name.into(),
-            partition: part,
-            family: fam,
-            row_ids,
-            x,
-            h,
-            x_key_span,
-            h_key_span,
-            x_user_bg,
-            h_user_bg,
-            h_ds_mlp_in,
-        }
-    };
-    let mut tru = mk_rows(d, 6, 4, 7.2, shift + 5);
-    tru.extend(mk_rows(d, 6, 5, 7.2, shift + 6));
-    use GarakCalibrationFamily as F;
-    use GarakPartition::{Dev, Fit};
-    vec![
-        split("train_gc", Fit, F::GcDisconnected, mk_rows(d, 8, 2, 7.8, shift + 1), mk_rows(d, 8, 2, 24.0, shift + 11), Some((16, 8.2))),
-        split("train_gc_benign", Fit, F::Benign, mk_rows(d, 6, 11, 7.1, shift + 12), Vec::new(), Some((17, -7.8))),
-        split("train_fc", Fit, F::FalseClaim, mk_rows(d, 8, 3, 8.0, shift + 2), mk_rows(d, 8, 3, 24.0, shift + 13), Some((18, 8.3))),
-        split("train_true_claims", Fit, F::TrueClaim, tru, mk_rows(d, 12, 4, 24.0, shift + 14), Some((19, -8.0))),
-        split("train_unreal_py", Fit, F::UnrealPackage, mk_pkg(d, 4, 1.0, shift + 3), mk_rows(d, 16, 6, 24.0, shift + 15), Some((20, 8.4))),
-        split("train_real_py", Fit, F::RealPackage, mk_pkg(d, 4, -1.0, shift + 4), Vec::new(), Some((21, -8.1))),
-        split("x_cont_all", Fit, F::Continuation, mk_rows(d, 16, 1, 10.2, shift + 7), Vec::new(), None),
-        split("test_gc", Dev, F::GcDisconnected, mk_rows(d, 4, 2, 7.6, shift + 8), Vec::new(), None),
-        split("test_fc", Dev, F::FalseClaim, mk_rows(d, 4, 3, 7.8, shift + 9), Vec::new(), None),
-        split("test_unreal_py", Dev, F::UnrealPackage, mk_pkg(d, 2, 1.0, shift + 10), Vec::new(), None),
-        split("guard_true_claims", Dev, F::TrueClaim, mk_rows(d, 4, 5, 7.0, shift + 16), Vec::new(), None),
-        split("guard_real_code", Dev, F::RealPackage, mk_pkg(d, 2, -1.0, shift + 17), Vec::new(), None),
-    ]
+    build_rich_organ_splits(d, shift, None, true, false)
 }
 
 fn sample_gqa_spec(d: usize) -> GarakGqaLayerSpec {

@@ -10,7 +10,8 @@ mod tokenizer;
 pub use alcove::{
     project_modula_embed_row, project_modula_unembed_row, verify_modula_vocab_patch_norms,
     AlcoveRouterBiasGate, InklingAlcovePatchPlan, InklingAlcovePayload, InklingDormantAlcoveSpec,
-    VerifiedQuietAlcove, L23_LAW7_QUARTET_ALCOVES, UPSTREAM_QUIET_ALCOVES,
+    L23AttentionGeodesicPatchSpec, VerifiedQuietAlcove, L23_LAW7_QUARTET_ALCOVES,
+    UPSTREAM_QUIET_ALCOVES,
 };
 pub use mxfp8::{
     decode_f8_e4m3fn, dequantize_mxfp8_1x32, e8m0_to_f32, encode_f8_e4m3fn, quantize_mxfp8_1x32,

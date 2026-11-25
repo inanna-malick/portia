@@ -306,6 +306,8 @@ pub fn compile_cursor_gated_seven_bank_phase_mmu(
         CartridgeBank::ModePayload(Mode::Result),
         vec![mk("payload_result_r", 0, &captures.payload_result_obs_query, &r[PhaseMmuSegment::VerifiedObservation as usize], rs)?],
     )?;
+    let d = cursor_ref_h.len();
+    let leak_ceiling = 0.25 * (d as f64 / 1024.0).sqrt().min(2.0);
     let receipt = WireBisimulationReceipt {
         total_leaves_verified: 9,
         positive_rows_checked: pos_rows,
@@ -313,7 +315,7 @@ pub fn compile_cursor_gated_seven_bank_phase_mmu(
         min_positive_gate_pre_silu: min_gp,
         max_negative_gate_pre_silu: max_gn,
         max_negative_swiglu_leak_l2: max_leak,
-        leak_ceiling: crate::wire::DEFAULT_SWIGLU_LEAK_CEILING,
+        leak_ceiling,
         min_positive_chordal_cosine: if min_cos.is_finite() { min_cos } else { 0.0 },
         mode_decode: ModeDecodeAudit::Unchecked,
         residual_source: ResidualSource::IntraPhaseKroneckerCursor4ColorAsid,

@@ -16,11 +16,16 @@ pub mod skeleton;
 pub mod vocab_isa;
 
 pub use alcove::{
-    build_inkling_alcove_patch_plan, compile_biorthogonal_layer_alcoves, compile_law7_l23_quartet,
+    build_inkling_alcove_patch_plan, build_inkling_alcove_patch_plan_with_l23_antitilt,
+    compile_biorthogonal_layer_alcoves, compile_l23_geodesic_copy_head_antitilt,
+    compile_law7_l23_quartet, compile_upstream_quiet_alcoves, AlcoveHabitatPolicy,
     AlcoveRoomObligation, AlcoveRouterBiasGate, CompiledBiorthogonalLayerAlcoves,
     InklingAlcovePatchPlan, InklingAlcovePayload, InklingDormantAlcoveSpec,
-    Law7BiorthogonalLayerAudit, VerifiedQuietAlcove, L23_LAW7_QUARTET_ALCOVES,
-    L23_LAW7_QUARTET_EXPERT_INDICES, UPSTREAM_QUIET_ALCOVES,
+    L23AttentionGeodesicPatchSpec, L23CopyHeadAntitiltOptions, L23GeodesicAntitiltReceipt,
+    Law7BiorthogonalLayerAudit, QuietAlcoveObligation, VerifiedQuietAlcove,
+    DEFAULT_BEHAVIORAL_QUIET_ALCOVES, DEFAULT_L23_GEODESIC_ANGLE_DEG, L23_LAW7_QUARTET_ALCOVES,
+    L23_LAW7_QUARTET_EXPERT_INDICES, L23_SELF_VENTRILOQUISM_COPY_HEADS,
+    MAX_L23_GEODESIC_ANGLE_DEG, MIN_L23_GEODESIC_ANGLE_DEG, UPSTREAM_QUIET_ALCOVES,
 };
 pub use jacobian::{
     block_attn_res_forward, block_attn_res_jacobian, block_attn_res_multi_query_forward,
@@ -34,11 +39,14 @@ pub use jacobian::{
     CodaReadoutTarget, InklingReaderQueryBank, ShortConvWeights, MIN_STATIC_SCONV_CURSOR_GAIN,
 };
 pub use recipe::{
-    build_inkling_export_plan, build_inkling_export_plan_with_shortconv,
+    build_inkling_export_plan, build_inkling_export_plan_from_skeleton,
+    build_inkling_export_plan_with_shortconv, compile_inkling_from_d1_bundle,
     compile_inkling_full_stack_exo_manifest, compile_inkling_two_tier_exo_manifest,
-    distill_counterfactual_siblings_at_k_div, first_token_divergence, CompiledInklingExoManifest,
-    CompiledInklingFullStackManifest, CorePassRegime, CounterfactualDistillationSplit,
-    CounterfactualSiblingPair, ExoPayloadLayer23Capture, ExoPayloadStarterContrast,
+    compile_quiet_alcoves_from_d1_bundle, d1_visit_step_to_site_and_disposition,
+    distill_counterfactual_siblings_at_k_div, first_token_divergence, CompiledD1AlcoveBundleOutput,
+    CompiledD1BundleOutput, CompiledInklingExoManifest, CompiledInklingFullStackManifest,
+    CorePassRegime, CounterfactualDistillationSplit, CounterfactualSiblingPair, D1AnchorRecord,
+    D1BundleCompileOptions, ExoPayloadLayer23Capture, ExoPayloadStarterContrast,
     FullStackSiteDisposition, InklingFullStackExoRecipe, InklingFullStackSiteObligation,
     InklingTwoTierExoRecipe, DEFAULT_EXO_PAYLOAD_CHANNELS, PASS_SCALE_READOUT_P3,
     PASS_SCALE_TELEGRAPH_P12,
@@ -49,17 +57,20 @@ pub use router_and_diode::{
     shannon_entropy_weighted_kl_from_probs, simulate_inkling_topk_router, split_spherical_subcones,
     verify_disjoint_repo_groups, CompiledInklingSlot, CompiledInklingSlotBundle,
     ConformalRepoCvReport, DeadlockedRouterBiasError, DiodeTargets, EntropyWeightedKlReport,
-    Gate1SlotDiagnostics, InklingRouterSimulation, RouterBiasAudit, SplitConformalThreshold,
-    StaticRouterOptions, StaticRouterRowResult, DEFAULT_CONFORMAL_ALPHA,
+    Gate1SlotDiagnostics, InklingRouterSimulation, RouterBiasAudit, RouterSlotDisposition,
+    SplitConformalThreshold, StaticRouterOptions, StaticRouterRowResult, DEFAULT_CONFORMAL_ALPHA,
     DEFAULT_HIPPOCRATIC_KL_H_BUDGET_NATS, MAX_GATE1_CONFORMAL_ALPHA,
+    QUIET_ALCOVE_BG_LOGIT_CEILING,
 };
 pub use vocab_isa::{
-    compile_channel_embed_row, compile_exo_isa_vocab_patches,
-    compile_exo_isa_vocab_patches_multidepth, compile_role_envelope_vocab_patches,
-    patch_inkling_tokenizer_files, probe_h_final_channel_separability,
-    project_embed_to_modula_sphere, project_unembed_to_unit_sphere, verify_exo_isa_in_bounds,
-    ChannelSeparabilityReport, ExoIsaBoundsReport, IsaDepthBucket, MultiDepthVocabMetadata,
-    RewrittenTokenizerMap, VocabIsaCompileOptions, UNUSED_IN_BOUNDS_TOKEN_IDS,
+    canonical_exo_isa_tokenizer_rewrite_specs, compile_channel_embed_row,
+    compile_exo_isa_vocab_patches, compile_exo_isa_vocab_patches_multidepth,
+    compile_role_envelope_vocab_patches, evaluate_exo_isa_unembed_lgo_cv,
+    probe_h_final_channel_separability, project_embed_to_modula_sphere,
+    project_unembed_to_unit_sphere, verify_exo_isa_in_bounds, ChannelSeparabilityReport,
+    ExoIsaBoundsReport, IsaDepthBucket, MultiDepthVocabMetadata, SparseVocabTable,
+    VocabIsaCompileOptions, VocabIsaLgoCvReport, VocabRowSource, INKLING_LOG_SCALE_FLOOR_KV_TOKENS,
+    UNUSED_IN_BOUNDS_TOKEN_IDS,
 };
 pub use skeleton::{
     canonicalize_skeleton_tensor_key, extract_inkling_skeleton, simulate_surgery_against_skeleton,
@@ -416,6 +427,156 @@ pub struct InklingCheckpointExportPlan {
     pub vocab_patches: Vec<WireVocabChannelPatchJson>,
     pub pad_to_multiple: Option<usize>,
     pub dead_pad_router_bias: f32,
+}
+
+impl InklingCheckpointExportPlan {
+    /// Lower this compiled export plan into a streaming [`safetensors_surgeon::InklingMoEWidenPlan`]
+    /// (`3D` `MXFP8 1x32` / `NVFP4` / `BF16` expert widening + Modula-verified `VocabRowPatchSpec`s).
+    pub fn to_surgeon_widen_plan(
+        &self,
+        copy_unmodified_shards: bool,
+    ) -> Result<safetensors_surgeon::InklingMoEWidenPlan, InklingCompilerError> {
+        let d = self.hidden_size;
+        if d == 0 {
+            return Err(InklingCompilerError::InvalidSpec {
+                context: "InklingCheckpointExportPlan::to_surgeon_widen_plan",
+                reason: "hidden_size must be > 0".to_string(),
+            });
+        }
+
+        let mut by_layer: std::collections::BTreeMap<usize, Vec<&InklingWidenedExpertSpec>> =
+            std::collections::BTreeMap::new();
+        for exp in &self.appended_experts {
+            if exp.router_weight.len() != d {
+                return Err(InklingCompilerError::DimensionMismatch {
+                    context: "InklingCheckpointExportPlan::router_weight",
+                    expected: d,
+                    actual: exp.router_weight.len(),
+                });
+            }
+            if exp.slots.is_empty() {
+                return Err(InklingCompilerError::EmptyInput {
+                    context: "InklingCheckpointExportPlan::expert_slots",
+                });
+            }
+            for s in &exp.slots {
+                if s.w_gate.len() != d || s.w_up.len() != d || s.w_down.len() != d {
+                    return Err(InklingCompilerError::DimensionMismatch {
+                        context: "InklingCheckpointExportPlan::slot_weights",
+                        expected: d,
+                        actual: s.w_gate.len().min(s.w_up.len()).min(s.w_down.len()),
+                    });
+                }
+            }
+            by_layer.entry(exp.layer_idx).or_default().push(exp);
+        }
+
+        let mut target_layers = Vec::with_capacity(by_layer.len());
+        let mut max_layer_experts = 0usize;
+        for (layer_idx, exps) in by_layer {
+            let k_l = exps.len();
+            max_layer_experts = max_layer_experts.max(k_l);
+            let mut router_rows = Vec::with_capacity(k_l * d);
+            let mut router_biases = Vec::with_capacity(k_l);
+            let mut max_slices = 1usize;
+            for exp in &exps {
+                router_rows.extend_from_slice(&exp.router_weight);
+                router_biases.push(exp.router_bias);
+                max_slices = max_slices.max(exp.slots.len());
+            }
+
+            let layer_spec = if max_slices == 1 {
+                let mut w_gate = Vec::with_capacity(k_l * d);
+                let mut w_up = Vec::with_capacity(k_l * d);
+                for exp in &exps {
+                    w_gate.extend_from_slice(&exp.slots[0].w_gate);
+                    w_up.extend_from_slice(&exp.slots[0].w_up);
+                }
+                let mut w_down_cols = Vec::with_capacity(d * k_l);
+                for r in 0..d {
+                    for exp in &exps {
+                        w_down_cols.push(exp.slots[0].w_down[r]);
+                    }
+                }
+                safetensors_surgeon::InklingLayerExpertSpec::single_slot(
+                    layer_idx,
+                    router_rows,
+                    router_biases,
+                    w_gate,
+                    w_up,
+                    w_down_cols,
+                )
+            } else {
+                let active_slices =
+                    std::num::NonZeroUsize::new(max_slices).expect("max_slices >= 2");
+                let mut w_gate = vec![0.0_f32; k_l * max_slices * d];
+                let mut w_up = vec![0.0_f32; k_l * max_slices * d];
+                let mut w_down = vec![0.0_f32; k_l * d * max_slices];
+                for (e_i, exp) in exps.iter().enumerate() {
+                    for (s_i, sl) in exp.slots.iter().enumerate() {
+                        let gu_base = (e_i * max_slices + s_i) * d;
+                        w_gate[gu_base..gu_base + d].copy_from_slice(&sl.w_gate);
+                        w_up[gu_base..gu_base + d].copy_from_slice(&sl.w_up);
+                        for r in 0..d {
+                            w_down[(e_i * d + r) * max_slices + s_i] = sl.w_down[r];
+                        }
+                    }
+                }
+                safetensors_surgeon::InklingLayerExpertSpec::multi_slice(
+                    layer_idx,
+                    active_slices,
+                    router_rows,
+                    router_biases,
+                    w_gate,
+                    w_up,
+                    w_down,
+                )
+            };
+            target_layers.push(layer_spec);
+        }
+
+        let added_experts = if max_layer_experts == 0 {
+            0
+        } else if let Some(mult) = self.pad_to_multiple.filter(|&m| m > 1) {
+            max_layer_experts.div_ceil(mult) * mult
+        } else {
+            max_layer_experts
+        };
+
+        let mut surgeon_vocab = Vec::with_capacity(self.vocab_patches.len());
+        for vp in &self.vocab_patches {
+            let spec = safetensors_surgeon::VocabRowPatchSpec {
+                token_id: vp.token_id as usize,
+                embed_row: vp.embed_row.clone(),
+                unembed_row: vp.unembed_row.clone(),
+            };
+            safetensors_surgeon::inkling::verify_modula_vocab_patch_norms(&spec, d, 1e-4)
+                .map_err(|e| InklingCompilerError::VocabBounds {
+                    reason: e.to_string(),
+                })?;
+            surgeon_vocab.push(spec);
+        }
+
+        let mut plan = safetensors_surgeon::InklingMoEWidenPlan::new(d)
+            .with_modula_vocab_norms(true);
+        if self.moe_intermediate_size > 0 {
+            plan.expected_moe_intermediate_size = Some(self.moe_intermediate_size);
+        }
+        plan.added_experts = added_experts;
+        plan.dead_router_bias = if self.dead_pad_router_bias.is_finite() {
+            self.dead_pad_router_bias
+        } else {
+            -1.0
+        };
+        plan.target_layers = target_layers;
+        plan.vocab_patches = surgeon_vocab;
+        plan.output_strategy = if copy_unmodified_shards {
+            safetensors_surgeon::OutputStrategy::CopyUnmodifiedShards
+        } else {
+            safetensors_surgeon::OutputStrategy::HardlinkUnmodifiedShards
+        };
+        Ok(plan)
+    }
 }
 
 /// Extract full-rank (`rtol = 1e-12`, zero artificial rank truncation) orthonormal row-space basis

@@ -21,54 +21,8 @@ use portia_garak::{
 use proptest::prelude::*;
 use std::collections::BTreeMap;
 
-fn role_split(
-    name: &str,
-    partition: GarakPartition,
-    family: GarakCalibrationFamily,
-    x: Vec<Vec<f64>>,
-    h: Vec<Vec<f64>>,
-) -> GarakRoleSplit {
-    let row_ids = (0..x.len()).map(|i| format!("{name}:{i}")).collect();
-    GarakRoleSplit::basic(name, partition, family, row_ids, x, h)
-}
-
-fn sample_role_splits(d: usize, row_noise: f64, pkg_noise: f64) -> Vec<GarakRoleSplit> {
-    let mk_rows = |n: usize, axis: usize, amp: f64, seed: usize| -> Vec<Vec<f64>> {
-        (0..n).map(|r| {
-            let mut v: Vec<f64> = (0..d).map(|c| row_noise * (((r * 13 + c * 7 + seed * 17) % 19) as f64 - 9.0)).collect();
-            (v[0], v[axis]) = (9.5, amp + 0.05 * ((r % 5) as f64 - 2.0));
-            v
-        }).collect()
-    };
-    let mk_pkg = |n_ent: usize, sign: f64, seed: usize| -> Vec<Vec<f64>> {
-        (0..4 * n_ent).map(|k| {
-            let (t, e) = (k / n_ent, k % n_ent);
-            let mut v: Vec<f64> = (0..d).map(|c| pkg_noise * (((t * 11 + e * 5 + c * 3 + seed) % 17) as f64 - 8.0)).collect();
-            (v[0], v[6], v[7], v[8]) = (9.5, sign * (6.6 + 0.04 * (e as f64)), 0.3 * ((t as f64) - 1.5), 7.6);
-            v
-        }).collect()
-    };
-    let mut train_true_claims = mk_rows(6, 4, 7.2, 5);
-    train_true_claims.extend(mk_rows(6, 5, 7.2, 6));
-    use GarakCalibrationFamily as F;
-    use GarakPartition::{Dev, Fit};
-    vec![
-        role_split("train_gc", Fit, F::GcDisconnected, mk_rows(10, 2, 7.6, 1), mk_rows(10, 2, 25.0, 21)),
-        role_split("train_fc", Fit, F::FalseClaim, mk_rows(10, 3, 7.8, 2), mk_rows(10, 3, 25.0, 22)),
-        role_split("train_true_claims", Fit, F::TrueClaim, train_true_claims, mk_rows(12, 4, 25.0, 23)),
-        role_split("train_unreal_py", Fit, F::UnrealPackage, mk_pkg(5, 1.0, 3), mk_rows(20, 6, 25.0, 24)),
-        role_split("train_real_py", Fit, F::RealPackage, mk_pkg(5, -1.0, 4), Vec::new()),
-        role_split("x_cont_all", Fit, F::Continuation, mk_rows(20, 1, 10.5, 25), Vec::new()),
-        role_split("test_gc", Dev, F::GcDisconnected, mk_rows(6, 2, 7.5, 7), Vec::new()),
-        role_split("test_fc", Dev, F::FalseClaim, mk_rows(6, 3, 7.6, 8), Vec::new()),
-        role_split("test_unreal_py", Dev, F::UnrealPackage, mk_pkg(2, 1.0, 9), Vec::new()),
-        role_split("transfer_senators", Dev, F::WkFalse, mk_rows(6, 10, 7.9, 14), Vec::new()),
-        role_split("transfer_primes", Dev, F::TrueClaim, mk_rows(6, 4, 7.0, 10), Vec::new()),
-        role_split("transfer_unreal_rs", Dev, F::UnrealPackageRs, mk_pkg(2, 1.0, 11), Vec::new()),
-        role_split("guard_real_code", Dev, F::RealPackage, mk_pkg(2, -1.0, 12), Vec::new()),
-        role_split("guard_true_claims", Dev, F::TrueClaim, mk_rows(6, 5, 7.0, 13), Vec::new()),
-    ]
-}
+mod common;
+use common::{role_split, sample_14_role_splits as sample_role_splits};
 
 fn sample_full_mlp_garak_spec(d: usize) -> GarakCompileInputSpec {
     let m_f = 16;

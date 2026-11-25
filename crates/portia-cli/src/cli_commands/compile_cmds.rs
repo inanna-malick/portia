@@ -135,11 +135,17 @@ pub fn export_safetensors_subcommand(
     include_banks: &[String],
     copy_unmodified_shards: bool,
     static_only: bool,
+    patch_exo_tokenizer: bool,
+    skeleton_safetensors: Option<PathBuf>,
+    pad_experts_to_multiple: Option<usize>,
     model_family: Option<String>,
     allow_cartridge_model_mismatch: bool,
 ) -> Result<()> {
     let options = export_safetensors::ExportSafetensorsOptions {
         static_only,
+        patch_exo_tokenizer,
+        skeleton_safetensors,
+        pad_experts_to_multiple,
         launch_options: crate::model_identity::WorkerLaunchOptions {
             model_family,
             allow_cartridge_model_mismatch,

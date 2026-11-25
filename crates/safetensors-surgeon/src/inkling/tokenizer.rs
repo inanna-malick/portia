@@ -315,17 +315,17 @@ pub fn patch_inkling_tokenizer_dir(
         None
     };
 
-    // 2. Validate & patch tokenizer_config.json
+    // 2. Validate & patch tokenizer_config.json (supporting both `transformers` v4 `added_tokens_decoder`
+    //    and `transformers` v5 `TokenizersBackend` where `added_tokens` lives solely in `tokenizer.json`)
+    if !cfg_out.is_object() {
+        return Err(tok_err("tokenizer_config.json root must be a JSON object"));
+    }
     let orig_cfg_vocab_size = cfg_out.get("vocab_size").cloned();
-    let orig_decoder_len;
-    {
-        let decoder_map = cfg_out
-            .get_mut("added_tokens_decoder")
-            .and_then(Value::as_object_mut)
-            .ok_or_else(|| {
-                tok_err("tokenizer_config.json missing object field 'added_tokens_decoder'")
-            })?;
-        orig_decoder_len = decoder_map.len();
+    let orig_decoder_len = if let Some(decoder_val) = cfg_out.get_mut("added_tokens_decoder") {
+        let decoder_map = decoder_val.as_object_mut().ok_or_else(|| {
+            tok_err("tokenizer_config.json field 'added_tokens_decoder' must be an object")
+        })?;
+        let orig_len = decoder_map.len();
         for (&tid, spec) in &by_id {
             let key = tid.to_string();
             let entry = decoder_map
@@ -364,20 +364,29 @@ pub fn patch_inkling_tokenizer_dir(
                 }
             }
         }
-    }
+        Some(orig_len)
+    } else {
+        None
+    };
 
-    if let Some(extra) = cfg_out
-        .get("extra_special_tokens")
-        .and_then(Value::as_object)
-    {
-        for (role_key, val) in extra {
-            if let Some(s) = val.as_str() {
-                if new_strs.contains_key(s) {
-                    return Err(tok_err(format!(
-                        "new_token {s:?} collides with extra_special_tokens[{role_key:?}]"
-                    )));
+    if let Some(extra_val) = cfg_out.get_mut("extra_special_tokens") {
+        if let Some(extra_obj) = extra_val.as_object() {
+            for (role_key, val) in extra_obj {
+                if let Some(s) = val.as_str() {
+                    if new_strs.contains_key(s) {
+                        return Err(tok_err(format!(
+                            "new_token {s:?} collides with extra_special_tokens[{role_key:?}]"
+                        )));
+                    }
                 }
             }
+        } else if let Some(extra_arr) = extra_val.as_array_mut() {
+            rewrite_special_token_list(
+                extra_arr,
+                &by_old_str,
+                &new_strs,
+                "tokenizer_config.json extra_special_tokens",
+            )?;
         }
     }
 
@@ -394,10 +403,12 @@ pub fn patch_inkling_tokenizer_dir(
     }
 
     if tok_out["added_tokens"].as_array().map(Vec::len) != Some(orig_added_len)
-        || cfg_out["added_tokens_decoder"]
-            .as_object()
-            .map(serde_json::Map::len)
-            != Some(orig_decoder_len)
+        || orig_decoder_len.is_some_and(|orig_len| {
+            cfg_out["added_tokens_decoder"]
+                .as_object()
+                .map(serde_json::Map::len)
+                != Some(orig_len)
+        })
         || cfg_out.get("vocab_size") != orig_cfg_vocab_size.as_ref()
         || orig_model_vocab_len.is_some_and(|orig_len| {
             tok_out["model"]["vocab"]

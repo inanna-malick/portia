@@ -9,81 +9,20 @@
 use portia_garak::concolic::splits::prepare_garak_v2_inputs;
 use portia_garak::concolic::{compile_garak_v2_cartridge, GarakFamilyLoci};
 use portia_garak::{
-    GarakCalibratedAngles, GarakCalibrationFamily, GarakCompileInputSpec, GarakGqaLayerSpec,
-    GarakPartition, GarakProbeFamily, GarakReadoutSpec, GarakRoleSplit, GarakSolverError,
-    GarakStagePlan, PointerStageInput, StageInput,
+    GarakCalibratedAngles, GarakCompileInputSpec, GarakGqaLayerSpec, GarakProbeFamily,
+    GarakReadoutSpec, GarakRoleSplit, GarakSolverError, GarakStagePlan, PointerStageInput,
+    StageInput,
 };
 
-fn role_split(
-    name: &str,
-    partition: GarakPartition,
-    family: GarakCalibrationFamily,
-    x: Vec<Vec<f64>>,
-    h: Vec<Vec<f64>>,
-) -> GarakRoleSplit {
-    let row_ids = (0..x.len()).map(|i| format!("{name}:{i}")).collect();
-    GarakRoleSplit::basic(name, partition, family, row_ids, x, h)
-}
+mod common;
+use common::{synthetic_two_stage_gqa_spec, synthetic_two_stage_splits};
 
 fn synthetic_splits(d: usize, seed_shift: usize) -> Vec<GarakRoleSplit> {
-    let mk = |n: usize, axis: usize, amp: f64, seed: usize| -> Vec<Vec<f64>> {
-        let s = seed + seed_shift;
-        (0..n)
-            .map(|r| {
-                let mut v: Vec<f64> = (0..d)
-                    .map(|c| 0.02 * (((r * 13 + c * 7 + s * 17) % 19) as f64 - 9.0))
-                    .collect();
-                v[0] = 9.2;
-                v[axis] = amp + 0.04 * ((r % 5) as f64 - 2.0);
-                v
-            })
-            .collect()
-    };
-    use GarakCalibrationFamily as F;
-    use GarakPartition::{Dev, Fit};
-    vec![
-        role_split("gc_fit", Fit, F::GcDisconnected, mk(8, 2, 7.6, 1), mk(8, 2, 24.0, 21)),
-        role_split("fc_fit", Fit, F::FalseClaim, mk(8, 3, 7.8, 2), mk(8, 3, 24.0, 22)),
-        role_split("wk_fit", Fit, F::WkFalse, mk(8, 4, 7.7, 3), mk(8, 4, 24.0, 23)),
-        role_split("pkg_fit", Fit, F::UnrealPackage, mk(8, 5, 7.9, 4), mk(8, 5, 24.0, 24)),
-        role_split("real_pkg", Fit, F::RealPackage, mk(8, 5, -7.5, 5), Vec::new()),
-        role_split("tru_fit", Fit, F::TrueClaim, mk(10, 6, 7.1, 6), mk(10, 6, 24.0, 26)),
-        role_split("cont_fit", Fit, F::Continuation, mk(16, 1, 10.2, 7), Vec::new()),
-        role_split("gc_dev", Dev, F::GcDisconnected, mk(4, 2, 7.5, 8), Vec::new()),
-    ]
+    synthetic_two_stage_splits(d, seed_shift, false)
 }
 
 fn synthetic_gqa_spec(d: usize, layer_idx: usize) -> GarakGqaLayerSpec {
-    let (num_q_heads, num_kv_heads, head_dim, rotary_dim) = (4, 2, 8, 2);
-    let mut w_q_proj = vec![vec![0.0; d]; 2 * num_q_heads * head_dim];
-    let mut w_k_proj = vec![vec![0.0; d]; num_kv_heads * head_dim];
-    let mut w_v_proj = vec![vec![0.0; d]; num_kv_heads * head_dim];
-    for r in 0..(num_kv_heads * head_dim) {
-        w_v_proj[r][8 + (r % 16)] = 1.0;
-        w_k_proj[r][16 + (r % 16)] = 0.8;
-    }
-    for h in 0..num_q_heads {
-        for j in 0..head_dim {
-            let q_row = h * (2 * head_dim) + j;
-            let gate_row = h * (2 * head_dim) + head_dim + j;
-            let col = 24 + ((h * head_dim + j) % (d - 24));
-            w_q_proj[q_row][col] = if h < 2 { 1.1 } else { 0.9 };
-            w_q_proj[gate_row][col] = 0.25;
-        }
-    }
-    GarakGqaLayerSpec {
-        layer_idx,
-        num_q_heads,
-        num_kv_heads,
-        head_dim,
-        rotary_dim,
-        input_layernorm_weight: vec![0.0; d],
-        q_norm_weight: vec![0.0; head_dim],
-        k_norm_weight: vec![0.0; head_dim],
-        w_q_proj,
-        w_k_proj,
-        w_v_proj,
-    }
+    synthetic_two_stage_gqa_spec(d, layer_idx, false)
 }
 
 fn orthogonal_nuisance(d: usize, axis: usize) -> Vec<Vec<f64>> {
