@@ -7,10 +7,10 @@ pub mod provenance;
 mod shard_hash;
 
 pub use provenance::{
-    canonical_family_for_model_type, compute_snapshot_compatibility_key,
+    canonical_family_for_model_type, compute_snapshot_compatibility_key, inspect_cartridge,
     inspect_runtime_provenance, inspect_runtime_provenance_and_manifest, is_inkling2_model_type,
     verify_capture_cartridge_runtime_compatibility, verify_provenance_records_compatible,
-    RuntimeProvenance, SnapshotProvenanceError,
+    InspectedCartridge, RuntimeProvenance, SnapshotProvenanceError,
 };
 
 /// Canonical HuggingFace model family identifier for `Inkling-2-Mini` (`Inkling2Loop`).
@@ -80,11 +80,16 @@ pub struct WorkerLaunchOptions {
 
 #[must_use]
 pub fn is_inkling_model_identifier(raw: &str) -> bool {
-    let lower = raw.trim().to_ascii_lowercase();
-    lower.starts_with("thinkingmachines/inkling")
-        || lower.starts_with("inkling-")
-        || lower.starts_with("inkling2")
-        || lower.contains("models--thinkingmachines--inkling")
+    portia_core::ModelFamily::parse_flexible(raw)
+        .is_ok_and(|fam| fam.is_inkling())
+        || {
+            let lower = raw.trim().to_ascii_lowercase();
+            lower.starts_with("thinkingmachines/inkling")
+                || lower == "inkling"
+                || lower.starts_with("inkling-")
+                || lower.starts_with("inkling2")
+                || lower.contains("models--thinkingmachines--inkling")
+        }
 }
 
 #[must_use]

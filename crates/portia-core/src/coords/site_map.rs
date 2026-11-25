@@ -1,5 +1,6 @@
 //! Canonical string-key serde for `LayerMap<V>` (`{"22": ...}`) and `SiteMap<V>`
-//! (`{"22": ..., "17@2": ...}`), rejecting `"17@0"`, leading zeros, and duplicate keys (`ADR-03`).
+//! (`{"22": ..., "17@2": ...}`), unified parametrically over [`ManifestCoordKey`] and
+//! rejecting `"17@0"`, leading zeros, and duplicate keys (`ADR-03`).
 
 use super::loop_topology::{CoordError, LoopSiteCoord, VisitIndex, MAX_WIRE_VISIT_INDEX};
 use super::slot_types::LayerIndex;
@@ -101,57 +102,129 @@ pub fn parse_canonical_site_key(raw: &str) -> Result<LoopSiteCoord, CoordError> 
     }
 }
 
-/// Newtype wrapper delegating `Deserialize` to [`keyed_by_layer`] for nested `Option` / bank maps.
-pub struct CanonicalLayerMapWire<V>(pub LayerMap<V>);
+/// Coordinate key trait parameterizing cartridge wire maps across feed-forward [`LayerIndex`]
+/// (`"22"`) and recurrent [`LoopSiteCoord`] (`"22"`, `"17@2"`, rejecting `"17@0"`).
+pub trait ManifestCoordKey: Copy + Ord + fmt::Display + fmt::Debug + PartialEq + Eq {
+    /// Human-readable coordinate kind noun for integrity diagnostics (`"layer"` or `"site"`).
+    const COORD_NOUN: &'static str;
 
-impl<'de, V: Deserialize<'de>> Deserialize<'de> for CanonicalLayerMapWire<V> {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        keyed_by_layer::deserialize(deserializer).map(Self)
+    /// Format coordinate into its canonical wire JSON object key (`"22"` or `"17@2"`).
+    fn to_canonical_wire_key(self) -> String;
+
+    /// Parse canonical wire JSON object key fail-closed (`ADR-03`).
+    fn parse_canonical_wire_key(raw: &str) -> Result<Self, CoordError>;
+
+    /// Underlying physical base-layer coordinate (`visit == 0`) when `self` addresses a recurrent
+    /// pass (`visit > 0`), used to detect `permanent_static` physical-layer slot collisions.
+    fn base_layer_coord(self) -> Option<Self>;
+
+    /// Project to [`LayerIndex`] when `self` carries no recurrent visit offset (`visit == 0`).
+    fn as_layer_index(self) -> Option<LayerIndex>;
+}
+
+impl ManifestCoordKey for LayerIndex {
+    const COORD_NOUN: &'static str = "layer";
+
+    #[inline]
+    fn to_canonical_wire_key(self) -> String {
+        self.get().to_string()
+    }
+
+    #[inline]
+    fn parse_canonical_wire_key(raw: &str) -> Result<Self, CoordError> {
+        parse_canonical_layer_key(raw)
+    }
+
+    #[inline]
+    fn base_layer_coord(self) -> Option<Self> {
+        None
+    }
+
+    #[inline]
+    fn as_layer_index(self) -> Option<LayerIndex> {
+        Some(self)
     }
 }
 
-/// Newtype wrapper delegating `Deserialize` to [`keyed_by_site`] for nested `Option` / bank maps.
-pub struct CanonicalSiteMapWire<V>(pub SiteMap<V>);
+impl ManifestCoordKey for LoopSiteCoord {
+    const COORD_NOUN: &'static str = "site";
 
-impl<'de, V: Deserialize<'de>> Deserialize<'de> for CanonicalSiteMapWire<V> {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        keyed_by_site::deserialize(deserializer).map(Self)
+    #[inline]
+    fn to_canonical_wire_key(self) -> String {
+        self.to_wire_key()
+    }
+
+    #[inline]
+    fn parse_canonical_wire_key(raw: &str) -> Result<Self, CoordError> {
+        parse_canonical_site_key(raw)
+    }
+
+    #[inline]
+    fn base_layer_coord(self) -> Option<Self> {
+        (self.visit.get() > 0).then(|| LoopSiteCoord::from_layer(self.layer))
+    }
+
+    #[inline]
+    fn as_layer_index(self) -> Option<LayerIndex> {
+        (self.visit.get() == 0).then_some(self.layer)
     }
 }
 
-/// Serde adapter for `LayerMap<V>` (`BTreeMap<LayerIndex, V>`).
-pub mod keyed_by_layer {
+/// Newtype wrapper delegating `Deserialize` to [`keyed_by_coord`] for nested `banks` maps.
+pub struct CanonicalCoordMapWire<K: ManifestCoordKey, V>(pub BTreeMap<K, V>);
+
+impl<'de, K: ManifestCoordKey, V: Deserialize<'de>> Deserialize<'de>
+    for CanonicalCoordMapWire<K, V>
+{
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        keyed_by_coord::deserialize(deserializer).map(Self)
+    }
+}
+
+/// Monomorphic alias over [`CanonicalCoordMapWire<LayerIndex, V>`].
+pub type CanonicalLayerMapWire<V> = CanonicalCoordMapWire<LayerIndex, V>;
+
+/// Monomorphic alias over [`CanonicalCoordMapWire<LoopSiteCoord, V>`].
+pub type CanonicalSiteMapWire<V> = CanonicalCoordMapWire<LoopSiteCoord, V>;
+
+/// Parametric canonical string-key serde adapter for `BTreeMap<K, V>` (`K: ManifestCoordKey`).
+pub mod keyed_by_coord {
     use super::{
-        fmt, parse_canonical_layer_key, DeError, Deserialize, Deserializer, LayerMap, MapAccess,
+        fmt, BTreeMap, DeError, Deserialize, Deserializer, ManifestCoordKey, MapAccess,
         PhantomData, Serialize, Serializer, Visitor,
     };
 
-    pub fn serialize<V: Serialize, S: Serializer>(
-        map: &LayerMap<V>,
+    pub fn serialize<K: ManifestCoordKey, V: Serialize, S: Serializer>(
+        map: &BTreeMap<K, V>,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
-        serializer.collect_map(map.iter().map(|(k, v)| (k.get().to_string(), v)))
+        serializer.collect_map(map.iter().map(|(k, v)| (k.to_canonical_wire_key(), v)))
     }
 
-    pub fn deserialize<'de, V: Deserialize<'de>, D: Deserializer<'de>>(
+    pub fn deserialize<'de, K: ManifestCoordKey, V: Deserialize<'de>, D: Deserializer<'de>>(
         deserializer: D,
-    ) -> Result<LayerMap<V>, D::Error> {
-        struct LayerMapVisitor<V>(PhantomData<fn() -> V>);
+    ) -> Result<BTreeMap<K, V>, D::Error> {
+        struct CoordMapVisitor<K, V>(PhantomData<fn() -> (K, V)>);
 
-        impl<'de, V: Deserialize<'de>> Visitor<'de> for LayerMapVisitor<V> {
-            type Value = LayerMap<V>;
+        impl<'de, K: ManifestCoordKey, V: Deserialize<'de>> Visitor<'de> for CoordMapVisitor<K, V> {
+            type Value = BTreeMap<K, V>;
 
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a map keyed by canonical decimal layer indices in 0..1024")
+                write!(
+                    f,
+                    "a map keyed by canonical {} coordinates",
+                    K::COORD_NOUN
+                )
             }
 
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut out = LayerMap::new();
+                let mut out = BTreeMap::new();
                 while let Some((raw_key, val)) = map.next_entry::<String, V>()? {
-                    let lk = parse_canonical_layer_key(&raw_key).map_err(A::Error::custom)?;
-                    if out.insert(lk, val).is_some() {
+                    let k = K::parse_canonical_wire_key(&raw_key).map_err(A::Error::custom)?;
+                    if out.insert(k, val).is_some() {
                         return Err(A::Error::custom(format!(
-                            "duplicate layer key {raw_key:?} for layer {lk}"
+                            "duplicate {} key {raw_key:?} for {k}",
+                            K::COORD_NOUN
                         )));
                     }
                 }
@@ -159,140 +232,54 @@ pub mod keyed_by_layer {
             }
         }
 
-        deserializer.deserialize_map(LayerMapVisitor(PhantomData))
+        deserializer.deserialize_map(CoordMapVisitor::<K, V>(PhantomData))
     }
 }
 
-/// Serde adapter for `BTreeMap<WireBankKey, LayerMap<V>>`.
-pub mod banks_keyed_by_layer {
+/// Parametric canonical string-key serde adapter for `BTreeMap<WireBankKey, BTreeMap<K, V>>`.
+pub mod banks_keyed_by_coord {
     use super::{
-        fmt, BTreeMap, CanonicalLayerMapWire, DeError, Deserialize, Deserializer, LayerMap,
-        MapAccess, PhantomData, Serialize, Serializer, Visitor, WireBankKey,
+        fmt, BTreeMap, CanonicalCoordMapWire, CoordError, DeError, Deserialize, Deserializer,
+        ManifestCoordKey, MapAccess, PhantomData, Serialize, Serializer, Visitor, WireBankKey,
     };
 
-    pub fn serialize<V: Serialize, S: Serializer>(
-        banks: &BTreeMap<WireBankKey, LayerMap<V>>,
+    pub fn serialize<K: ManifestCoordKey, V: Serialize, S: Serializer>(
+        banks: &BTreeMap<WireBankKey, BTreeMap<K, V>>,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
-        serializer.collect_map(banks.iter().map(|(bank, layers)| {
-            let inner: BTreeMap<String, &V> =
-                layers.iter().map(|(k, v)| (k.get().to_string(), v)).collect();
+        serializer.collect_map(banks.iter().map(|(bank, coords)| {
+            let inner: BTreeMap<String, &V> = coords
+                .iter()
+                .map(|(k, v)| (k.to_canonical_wire_key(), v))
+                .collect();
             (bank, inner)
         }))
     }
 
-    pub fn deserialize<'de, V: Deserialize<'de>, D: Deserializer<'de>>(
+    pub fn deserialize<'de, K: ManifestCoordKey, V: Deserialize<'de>, D: Deserializer<'de>>(
         deserializer: D,
-    ) -> Result<BTreeMap<WireBankKey, LayerMap<V>>, D::Error> {
-        struct BanksVisitor<V>(PhantomData<fn() -> V>);
+    ) -> Result<BTreeMap<WireBankKey, BTreeMap<K, V>>, D::Error> {
+        struct CoordBanksVisitor<K, V>(PhantomData<fn() -> (K, V)>);
 
-        impl<'de, V: Deserialize<'de>> Visitor<'de> for BanksVisitor<V> {
-            type Value = BTreeMap<WireBankKey, LayerMap<V>>;
+        impl<'de, K: ManifestCoordKey, V: Deserialize<'de>> Visitor<'de>
+            for CoordBanksVisitor<K, V>
+        {
+            type Value = BTreeMap<WireBankKey, BTreeMap<K, V>>;
 
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a map of WireBankKey -> canonical LayerMap")
+                write!(
+                    f,
+                    "a map of WireBankKey -> canonical {}-keyed map",
+                    K::COORD_NOUN
+                )
             }
 
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut out = BTreeMap::new();
-                while let Some((bank, CanonicalLayerMapWire(layers))) =
-                    map.next_entry::<WireBankKey, CanonicalLayerMapWire<V>>()?
+                while let Some((bank, CanonicalCoordMapWire(coords))) =
+                    map.next_entry::<WireBankKey, CanonicalCoordMapWire<K, V>>()?
                 {
-                    if out.insert(bank, layers).is_some() {
-                        return Err(A::Error::custom(format!(
-                            "duplicate bank key {bank} in banks map"
-                        )));
-                    }
-                }
-                Ok(out)
-            }
-        }
-
-        deserializer.deserialize_map(BanksVisitor(PhantomData))
-    }
-}
-
-/// Serde adapter for `SiteMap<V>` (`BTreeMap<LoopSiteCoord, V>`).
-pub mod keyed_by_site {
-    use super::{
-        fmt, parse_canonical_site_key, CoordError, DeError, Deserialize, Deserializer, MapAccess,
-        PhantomData, Serialize, Serializer, SiteMap, Visitor,
-    };
-
-    pub fn serialize<V: Serialize, S: Serializer>(
-        map: &SiteMap<V>,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        serializer.collect_map(map.iter().map(|(k, v)| (k.to_wire_key(), v)))
-    }
-
-    pub fn deserialize<'de, V: Deserialize<'de>, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<SiteMap<V>, D::Error> {
-        struct SiteMapVisitor<V>(PhantomData<fn() -> V>);
-
-        impl<'de, V: Deserialize<'de>> Visitor<'de> for SiteMapVisitor<V> {
-            type Value = SiteMap<V>;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a map keyed by canonical LoopSiteCoord strings (\"22\" or \"17@2\")")
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut out = SiteMap::new();
-                while let Some((raw_key, val)) = map.next_entry::<String, V>()? {
-                    let coord = parse_canonical_site_key(&raw_key).map_err(A::Error::custom)?;
-                    if out.insert(coord, val).is_some() {
-                        return Err(A::Error::custom(CoordError::DuplicateSiteKey {
-                            raw: raw_key,
-                            coord,
-                        }));
-                    }
-                }
-                Ok(out)
-            }
-        }
-
-        deserializer.deserialize_map(SiteMapVisitor(PhantomData))
-    }
-}
-
-/// Serde adapter for `BTreeMap<WireBankKey, SiteMap<V>>`.
-pub mod banks_keyed_by_site {
-    use super::{
-        fmt, BTreeMap, CanonicalSiteMapWire, CoordError, DeError, Deserialize, Deserializer,
-        MapAccess, PhantomData, Serialize, Serializer, SiteMap, Visitor, WireBankKey,
-    };
-
-    pub fn serialize<V: Serialize, S: Serializer>(
-        banks: &BTreeMap<WireBankKey, SiteMap<V>>,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        serializer.collect_map(banks.iter().map(|(bank, sites)| {
-            let inner: BTreeMap<String, &V> =
-                sites.iter().map(|(k, v)| (k.to_wire_key(), v)).collect();
-            (bank, inner)
-        }))
-    }
-
-    pub fn deserialize<'de, V: Deserialize<'de>, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<BTreeMap<WireBankKey, SiteMap<V>>, D::Error> {
-        struct SiteBanksVisitor<V>(PhantomData<fn() -> V>);
-
-        impl<'de, V: Deserialize<'de>> Visitor<'de> for SiteBanksVisitor<V> {
-            type Value = BTreeMap<WireBankKey, SiteMap<V>>;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a map of WireBankKey -> canonical SiteMap")
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut out = BTreeMap::new();
-                while let Some((bank, CanonicalSiteMapWire(sites))) =
-                    map.next_entry::<WireBankKey, CanonicalSiteMapWire<V>>()?
-                {
-                    if out.insert(bank, sites).is_some() {
+                    if out.insert(bank, coords).is_some() {
                         return Err(A::Error::custom(CoordError::DuplicateBankKey {
                             bank: bank.to_string(),
                         }));
@@ -302,6 +289,84 @@ pub mod banks_keyed_by_site {
             }
         }
 
-        deserializer.deserialize_map(SiteBanksVisitor(PhantomData))
+        deserializer.deserialize_map(CoordBanksVisitor::<K, V>(PhantomData))
+    }
+}
+
+/// Monomorphic wrapper over [`keyed_by_coord`] for `LayerMap<V>`.
+pub mod keyed_by_layer {
+    use super::{keyed_by_coord, Deserialize, Deserializer, LayerIndex, LayerMap, Serialize, Serializer};
+
+    pub fn serialize<V: Serialize, S: Serializer>(
+        map: &LayerMap<V>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        keyed_by_coord::serialize::<LayerIndex, V, S>(map, serializer)
+    }
+
+    pub fn deserialize<'de, V: Deserialize<'de>, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<LayerMap<V>, D::Error> {
+        keyed_by_coord::deserialize::<LayerIndex, V, D>(deserializer)
+    }
+}
+
+/// Monomorphic wrapper over [`banks_keyed_by_coord`] for `BTreeMap<WireBankKey, LayerMap<V>>`.
+pub mod banks_keyed_by_layer {
+    use super::{
+        banks_keyed_by_coord, BTreeMap, Deserialize, Deserializer, LayerIndex, LayerMap, Serialize,
+        Serializer, WireBankKey,
+    };
+
+    pub fn serialize<V: Serialize, S: Serializer>(
+        banks: &BTreeMap<WireBankKey, LayerMap<V>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        banks_keyed_by_coord::serialize::<LayerIndex, V, S>(banks, serializer)
+    }
+
+    pub fn deserialize<'de, V: Deserialize<'de>, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<BTreeMap<WireBankKey, LayerMap<V>>, D::Error> {
+        banks_keyed_by_coord::deserialize::<LayerIndex, V, D>(deserializer)
+    }
+}
+
+/// Monomorphic wrapper over [`keyed_by_coord`] for `SiteMap<V>`.
+pub mod keyed_by_site {
+    use super::{keyed_by_coord, Deserialize, Deserializer, LoopSiteCoord, Serialize, Serializer, SiteMap};
+
+    pub fn serialize<V: Serialize, S: Serializer>(
+        map: &SiteMap<V>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        keyed_by_coord::serialize::<LoopSiteCoord, V, S>(map, serializer)
+    }
+
+    pub fn deserialize<'de, V: Deserialize<'de>, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<SiteMap<V>, D::Error> {
+        keyed_by_coord::deserialize::<LoopSiteCoord, V, D>(deserializer)
+    }
+}
+
+/// Monomorphic wrapper over [`banks_keyed_by_coord`] for `BTreeMap<WireBankKey, SiteMap<V>>`.
+pub mod banks_keyed_by_site {
+    use super::{
+        banks_keyed_by_coord, BTreeMap, Deserialize, Deserializer, LoopSiteCoord, Serialize,
+        Serializer, SiteMap, WireBankKey,
+    };
+
+    pub fn serialize<V: Serialize, S: Serializer>(
+        banks: &BTreeMap<WireBankKey, SiteMap<V>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        banks_keyed_by_coord::serialize::<LoopSiteCoord, V, S>(banks, serializer)
+    }
+
+    pub fn deserialize<'de, V: Deserialize<'de>, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<BTreeMap<WireBankKey, SiteMap<V>>, D::Error> {
+        banks_keyed_by_coord::deserialize::<LoopSiteCoord, V, D>(deserializer)
     }
 }

@@ -3,14 +3,21 @@
 //! `Parent=200_044`), Option C gear-shift wire couplers, `ExoForkKind`, and `4`-token collared SWA
 //! splice descriptors (`200_054` reserved as `TOK_IMAGE_PLACEHOLDER`).
 
+pub mod flight_types;
 pub mod lab_bridge;
 pub mod resource_profile;
 pub mod tml_v0;
 
+pub use flight_types::{
+    CartridgeRequestSpec, DeflateSelector, DeflateTurnResolution, DeflationBasisSource,
+    ExportedWorkspacePatch, FlightTurnSelector, PatchExportOrigin, PostExecYieldPolicy,
+    SidecarExportTarget, WorkerEndpointSpec,
+};
 pub use lab_bridge::{
-    CaptureSpecItem, CaptureSpecManifest, ExoAnchorKind, HabitatKlResult,
-    HippocraticPreflightReport, NamedTokenSpan, ParquetSafetensorsBundlePaths, PatchEvalArmSpec,
-    PatchEvalArmWeights, PatchEvalPromptItem, PatchEvalSpecManifest, PatchEvalTargetSpec,
+    AnchorExecVerdict, CaptureSpecItem, CaptureSpecManifest, D1AnchorKind, D1ExperimentArm,
+    ExoAnchorKind, HabitatKlResult, HippocraticPreflightReport, NamedTokenSpan,
+    ParquetSafetensorsBundlePaths, PatchEvalArmSpec, PatchEvalArmWeights, PatchEvalPromptItem,
+    PatchEvalSpecManifest, PatchEvalTargetSpec, RouteScoreDomain,
 };
 pub use resource_profile::{
     FlightBreakpointPolicy, HardwareProfilePreset, ResourceProfileError, RunResourceProfile,

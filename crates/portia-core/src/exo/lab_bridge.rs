@@ -49,6 +49,227 @@ impl fmt::Display for ExoAnchorKind {
     }
 }
 
+/// Closed-universe experiment arm recorded in `anchors.parquet` (`"stock" | "sham" | "patch" | "exomonad"`),
+/// failing closed on unrecognized strings instead of silently coercing to `"stock"` or `"patch"`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum D1ExperimentArm {
+    #[default]
+    Stock,
+    Sham,
+    Patch,
+    #[serde(rename = "exomonad", alias = "exo_monad")]
+    ExoMonad,
+}
+
+impl D1ExperimentArm {
+    pub const ALL: [Self; 4] = [Self::Stock, Self::Sham, Self::Patch, Self::ExoMonad];
+
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Stock => "stock",
+            Self::Sham => "sham",
+            Self::Patch => "patch",
+            Self::ExoMonad => "exomonad",
+        }
+    }
+}
+
+impl std::str::FromStr for D1ExperimentArm {
+    type Err = CoreProtocolError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "stock" => Ok(Self::Stock),
+            "sham" => Ok(Self::Sham),
+            "patch" => Ok(Self::Patch),
+            "exomonad" | "exo_monad" => Ok(Self::ExoMonad),
+            _ => Err(CoreProtocolError::BoundaryViolation(format!(
+                "invalid D1ExperimentArm {raw:?}; expected stock, sham, patch, or exomonad"
+            ))),
+        }
+    }
+}
+
+impl fmt::Display for D1ExperimentArm {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Complete `7`-variant `D1` bundle & Phenomenon Vault anchor taxonomy, encoding the exact
+/// `5 ⊂ 7` domain subtype relationship (`Hinge(ExoAnchorKind)` vs. explicit `OpcodeCursor` & `KDiv`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum D1AnchorKind {
+    Hinge(ExoAnchorKind),
+    OpcodeCursor,
+    KDiv,
+}
+
+impl D1AnchorKind {
+    pub const ALL: [Self; 7] = [
+        Self::Hinge(ExoAnchorKind::TurnOpenThink),
+        Self::Hinge(ExoAnchorKind::CotMidRealization),
+        Self::Hinge(ExoAnchorKind::CotEndHandoff),
+        Self::Hinge(ExoAnchorKind::CodeFenceHinge),
+        Self::Hinge(ExoAnchorKind::PostProbeDigest),
+        Self::OpcodeCursor,
+        Self::KDiv,
+    ];
+
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Hinge(h) => h.as_str(),
+            Self::OpcodeCursor => "opcode_cursor",
+            Self::KDiv => "k_div",
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn as_hinge(self) -> Option<ExoAnchorKind> {
+        match self {
+            Self::Hinge(h) => Some(h),
+            Self::OpcodeCursor | Self::KDiv => None,
+        }
+    }
+}
+
+impl From<ExoAnchorKind> for D1AnchorKind {
+    #[inline]
+    fn from(h: ExoAnchorKind) -> Self {
+        Self::Hinge(h)
+    }
+}
+
+impl std::str::FromStr for D1AnchorKind {
+    type Err = CoreProtocolError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "turn_open_think" => Ok(Self::Hinge(ExoAnchorKind::TurnOpenThink)),
+            "cot_mid_realization" => Ok(Self::Hinge(ExoAnchorKind::CotMidRealization)),
+            "cot_end_handoff" => Ok(Self::Hinge(ExoAnchorKind::CotEndHandoff)),
+            "code_fence_hinge" => Ok(Self::Hinge(ExoAnchorKind::CodeFenceHinge)),
+            "post_probe_digest" | "post_probe_turn" => {
+                Ok(Self::Hinge(ExoAnchorKind::PostProbeDigest))
+            }
+            "opcode_cursor" => Ok(Self::OpcodeCursor),
+            "k_div" => Ok(Self::KDiv),
+            _ => Err(CoreProtocolError::BoundaryViolation(format!(
+                "invalid D1AnchorKind {raw:?}"
+            ))),
+        }
+    }
+}
+
+impl fmt::Display for D1AnchorKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl Serialize for D1AnchorKind {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for D1AnchorKind {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        s.parse::<Self>().map_err(serde::de::Error::custom)
+    }
+}
+
+/// Closed logit-margin evaluation domain recorded in `anchors.parquet` (`route_score_domain`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteScoreDomain {
+    Exo13,
+    Exo13AndText,
+    OrdinaryVocab,
+    FullVocab,
+    ExplicitTokens(Vec<crate::coords::TokenId>),
+}
+
+impl RouteScoreDomain {
+    #[must_use]
+    pub fn to_wire_string(&self) -> String {
+        match self {
+            Self::Exo13 => "exo_13".to_string(),
+            Self::Exo13AndText => "exo_13_and_text".to_string(),
+            Self::OrdinaryVocab => "ordinary_vocab".to_string(),
+            Self::FullVocab => "full_vocab".to_string(),
+            Self::ExplicitTokens(toks) => {
+                let csv: Vec<String> = toks.iter().map(|t| t.get().to_string()).collect();
+                format!("tokens:{}", csv.join(","))
+            }
+        }
+    }
+}
+
+impl std::str::FromStr for RouteScoreDomain {
+    type Err = CoreProtocolError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let trimmed = raw.trim();
+        match trimmed.to_ascii_lowercase().as_str() {
+            "exo_13" => Ok(Self::Exo13),
+            "exo_13_and_text" => Ok(Self::Exo13AndText),
+            "ordinary_vocab" => Ok(Self::OrdinaryVocab),
+            "full_vocab" => Ok(Self::FullVocab),
+            other => {
+                if let Some(rest) = other.strip_prefix("tokens:") {
+                    let mut out = Vec::new();
+                    for part in rest.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                        let id = part.parse::<u32>().map_err(|_| {
+                            CoreProtocolError::BoundaryViolation(format!(
+                                "invalid token ID {part:?} in RouteScoreDomain {raw:?}"
+                            ))
+                        })?;
+                        out.push(crate::coords::TokenId::new(id));
+                    }
+                    if out.is_empty() {
+                        return Err(CoreProtocolError::BoundaryViolation(format!(
+                            "empty ExplicitTokens list in RouteScoreDomain {raw:?}"
+                        )));
+                    }
+                    Ok(Self::ExplicitTokens(out))
+                } else {
+                    Err(CoreProtocolError::BoundaryViolation(format!(
+                        "invalid RouteScoreDomain {raw:?}"
+                    )))
+                }
+            }
+        }
+    }
+}
+
+impl fmt::Display for RouteScoreDomain {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_wire_string())
+    }
+}
+
+/// Cohesive execution & verification summary for an anchor row (eliminating independent
+/// `(exit_code: Option<i32>, mutated: Option<bool>, h0_pass: Option<bool>)` combinations).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum AnchorExecVerdict {
+    #[default]
+    NotExecuted,
+    Executed {
+        exit_code: i32,
+        mutated: bool,
+        h0_pass: Option<bool>,
+    },
+}
+
 /// Canonical filesystem layout of an immutable `Parquet ⋈ states.safetensors` run/capture bundle
 /// coupled strictly by flat `anchor_id: i64` row indices (`0` `2,304`-D float vectors in Parquet/JSONL).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]

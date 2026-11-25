@@ -35,30 +35,37 @@ pub mod relay;
 #[cfg(any(test, feature = "proptest-support"))]
 pub use coords::proptest_support;
 pub use coords::{
-    BaseIntermediateSize, CaptureValues, CapturedLayerState, CoordError, LayerIndex, LayerMap,
-    LoopSiteCoord, PhysicalSlotIndex, RecurrentLoopTopology, RelativeSlotOffset, SiteMap, TokenId,
+    banks_keyed_by_coord, keyed_by_coord, AnchorId, AnchorParent, BaseIntermediateSize,
+    CanonicalCoordMapWire, CaptureValues, CapturedLayerState, ContainerId, CoordError,
+    ExoPatchableTokenId, ExpertIndex, GitCommitSha, GlobalStep, JjChangeId, JjOpId, LayerIndex,
+    LayerMap, LoopSiteCoord, ManifestCoordKey, PhysicalSlotIndex, PhysicalSlotSpan,
+    RecurrentLoopTopology, RelativeSlotOffset, SiteMap, TokenId, TokenOffset, TokenSpan,
     VisitIndex, VisitStepIndex,
 };
 pub use domain::{
     format_sql_blob_cell, normalize_sql_type_name, CanonicalF64, CanonicalSqlType,
-    ColumnConstraint, ColumnSchema, EpistemicRuleTag, ProjectionMatch, RelationKind, ResultPayload,
-    ResultPayloadError, ResultRowObject, SessionInterruptReply, SqlScalar, TableSchema,
-    TypedRelation, WriteConfirmParseError, WriteConfirmReply, WriteConfirmState,
+    ColumnConstraint, ColumnSchema, EpistemicRuleTag, PriorReadState, ProjectionMatch,
+    RelationKind, ResultPayload, ResultPayloadError, ResultRowObject, ResultRowPresence,
+    SessionInterruptReply, SessionPolicyError, SessionResumeAction, SessionWritePolicy, SqlScalar,
+    TableSchema, TypedRelation, WriteConfirmParseError, WriteConfirmReply, WriteConfirmState,
+    DEFAULT_MAX_WRITE_ROWS,
 };
 pub use exo::{
-    decode_strict_json_object, validate_framed_wire, CaptureSpecItem, CaptureSpecManifest,
-    Collar4SpliceWireSpec, ExoAnchorKind, ExoChannel, ExoForkKind, ExoIsaBranchSpec,
-    ExoPlanGearShiftSpec, ExoRoleEnvelope, ExoSamplingParams, ExoSpliceReceipt, ExoSpliceRegime,
-    FlightBreakpointPolicy, FramedWireTokens, HabitatKlResult, HardwareProfilePreset,
-    HippocraticPreflightReport, KvSlotId, MilliScalar,
-    NamedTokenSpan, ParquetSafetensorsBundlePaths, PatchEvalArmSpec, PatchEvalArmWeights,
-    PatchEvalPromptItem, PatchEvalSpecManifest, PatchEvalTargetSpec, PlainBpeTokens,
-    ReplaySuffixSpan, ResourceProfileError, RunResourceProfile, SnapshotId, TmlReasoningEffort,
-    TmlRouteTag, TokenFramingError,
-    Visit41DeflationWireSpec, DEFAULT_EXO_KERNEL_CARD, DEFAULT_EXO_MAX_TURN_TOKENS,
-    DEFAULT_MAX_RUT_LAG, EXO_TOOL_DECLARE_XML, INKLING_2_MINI_HIDDEN_SIZE, INKLING_COLLAR_TOKENS,
-    INKLING_NATURAL_VOCAB_LIMIT, INKLING_SWA_WINDOW_TOKENS, INKLING_UNPADDED_VOCAB_SIZE,
-    INKLING_VOCAB_SIZE, TOK_CONTENT_IMAGE,
+    decode_strict_json_object, validate_framed_wire, AnchorExecVerdict, CaptureSpecItem,
+    CaptureSpecManifest, CartridgeRequestSpec, Collar4SpliceWireSpec, D1AnchorKind,
+    D1ExperimentArm, DeflateSelector, DeflateTurnResolution, DeflationBasisSource, ExoAnchorKind,
+    ExoChannel, ExoForkKind, ExoIsaBranchSpec, ExoPlanGearShiftSpec, ExoRoleEnvelope,
+    ExoSamplingParams, ExoSpliceReceipt, ExoSpliceRegime, ExportedWorkspacePatch,
+    FlightBreakpointPolicy, FlightTurnSelector, FramedWireTokens, HabitatKlResult,
+    HardwareProfilePreset, HippocraticPreflightReport, KvSlotId, MilliScalar, NamedTokenSpan,
+    ParquetSafetensorsBundlePaths, PatchEvalArmSpec, PatchEvalArmWeights, PatchEvalPromptItem,
+    PatchEvalSpecManifest, PatchEvalTargetSpec, PatchExportOrigin, PlainBpeTokens,
+    PostExecYieldPolicy, ReplaySuffixSpan, ResourceProfileError, RouteScoreDomain,
+    RunResourceProfile, SidecarExportTarget, SnapshotId, TmlReasoningEffort, TmlRouteTag,
+    TokenFramingError, Visit41DeflationWireSpec, WorkerEndpointSpec, DEFAULT_EXO_KERNEL_CARD,
+    DEFAULT_EXO_MAX_TURN_TOKENS, DEFAULT_MAX_RUT_LAG, EXO_TOOL_DECLARE_XML,
+    INKLING_2_MINI_HIDDEN_SIZE, INKLING_COLLAR_TOKENS, INKLING_NATURAL_VOCAB_LIMIT,
+    INKLING_SWA_WINDOW_TOKENS, INKLING_UNPADDED_VOCAB_SIZE, INKLING_VOCAB_SIZE, TOK_CONTENT_IMAGE,
     TOK_CONTENT_TEXT, TOK_CONTENT_THINKING, TOK_CONTENT_TOOL_ERROR, TOK_CONTENT_XML,
     TOK_END_MESSAGE, TOK_IMAGE_PLACEHOLDER, TOK_INVOKE_TOOL_JSON, TOK_INVOKE_TOOL_TEXT,
     TOK_MESSAGE_MODEL, TOK_MESSAGE_SYSTEM, TOK_MESSAGE_TOOL, TOK_MESSAGE_USER,
@@ -71,11 +78,13 @@ pub use machine::{
     SpliceKvSlotReply, TurnCoalgebraStep, TurnStepDisposition,
 };
 pub use mount_policy::{
-    CartridgeBank, ExoRoleStance, MountPolicy, PenOwner, PrefillSegmentKind, WireBankKey,
+    CartridgeBank, ExoRoleStance, MountPolicy, NonBaseCartridgeBank, PenOwner, PrefillSegmentKind,
+    WireBankKey,
 };
 pub use provenance::{
-    ArtifactKind, ArtifactProvenanceRecord, AxisMismatch, CheckpointCompatibilityKey,
-    CompatibilityAxis, ComputeDtype, ProvenanceAttestation, ProvenanceError,
+    ArtifactKind, ArtifactProvenanceRecord, AxisMismatch, CanonicalRepoId,
+    CheckpointCompatibilityKey, CompatibilityAxis, ComputeDtype, ModelFamily,
+    ProvenanceAttestation, ProvenanceError, QwenScaleBand, QwenTuningVariant,
 };
 pub use relay::{
     EmptyLiteralSet, ExoIsaTurnAction, ExoIsaTurnOutput, ExoIsaTurnRequestSpec,

@@ -113,21 +113,61 @@ fn infer_snapshot_revision(path: &Path) -> Option<String> {
         .then(|| name.to_ascii_lowercase())
 }
 
+/// Exhaustive domain outcome of inspecting a cartridge path (`|Type| == |ValidStates|`),
+/// eliminating `(RuntimeProvenance, Option<WireCartridgeManifestJson>)` where `None` conflated
+/// `--cartridge none` (`UnpatchedBase`) with recurrent `"17@2"` [`Site`](Self::Site) manifests!
+#[derive(Debug, Clone)]
+pub enum InspectedCartridge {
+    UnpatchedBase {
+        provenance: RuntimeProvenance,
+    },
+    Layer {
+        provenance: RuntimeProvenance,
+        manifest: Box<WireCartridgeManifestJson>,
+    },
+    Site {
+        provenance: RuntimeProvenance,
+        manifest: Box<WireSiteCartridgeManifestJson>,
+    },
+}
+
+impl InspectedCartridge {
+    #[inline]
+    #[must_use]
+    pub const fn provenance(&self) -> &RuntimeProvenance {
+        match self {
+            Self::UnpatchedBase { provenance }
+            | Self::Layer { provenance, .. }
+            | Self::Site { provenance, .. } => provenance,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn into_provenance(self) -> RuntimeProvenance {
+        match self {
+            Self::UnpatchedBase { provenance }
+            | Self::Layer { provenance, .. }
+            | Self::Site { provenance, .. } => provenance,
+        }
+    }
+}
+
 pub fn inspect_runtime_provenance(
     model: &str,
     cartridge: &Path,
     options: &super::WorkerLaunchOptions,
 ) -> Result<RuntimeProvenance> {
-    inspect_runtime_provenance_and_manifest(model, cartridge, options).map(|(prov, _)| prov)
+    inspect_cartridge(model, cartridge, options).map(InspectedCartridge::into_provenance)
 }
 
-/// Validate `model <-> cartridge` provenance while returning the already-parsed
-/// [`WireCartridgeManifestJson`] so callers never re-read or re-parse `cartridge.json`.
-pub fn inspect_runtime_provenance_and_manifest(
+/// Inspect `model <-> cartridge` provenance into an exhaustive [`InspectedCartridge`] sum type
+/// (`UnpatchedBase | Layer | Site`), preserving `"17@2"` site manifests instead of dropping them to `None`.
+pub fn inspect_cartridge(
     model: &str,
     cartridge: &Path,
     options: &super::WorkerLaunchOptions,
-) -> Result<(RuntimeProvenance, Option<WireCartridgeManifestJson>)> {
+) -> Result<InspectedCartridge> {
     let family = resolve_model_family(model, options.model_family.as_deref())?;
     let model_path = Path::new(model);
     let local_revision = infer_snapshot_revision(model_path);
@@ -149,13 +189,19 @@ pub fn inspect_runtime_provenance_and_manifest(
     };
     if is_unpatched_base_cartridge_sentinel(cartridge) {
         result.compatibility_key = compat_res.and_then(Result::ok).map(Box::new);
-        return Ok((result, None));
+        return Ok(InspectedCartridge::UnpatchedBase { provenance: result });
     }
     let bytes = std::fs::read(cartridge)
         .with_context(|| format!("reading cartridge {}", cartridge.display()))?;
     let raw_str = std::str::from_utf8(&bytes)
         .with_context(|| format!("cartridge {} is not valid UTF-8", cartridge.display()))?;
-    let (manifest_opt, artifact_family, cart_compat, cart_rev_opt) =
+
+    enum ParsedManifestKind {
+        Layer(Box<WireCartridgeManifestJson>),
+        Site(Box<WireSiteCartridgeManifestJson>),
+    }
+
+    let (parsed_kind, artifact_family, cart_compat, cart_rev_opt) =
         match WireCartridgeManifestJson::from_json_str(raw_str) {
             Ok(manifest) => {
                 let fam = manifest.model_family()?.map(str::to_string);
@@ -164,7 +210,7 @@ pub fn inspect_runtime_provenance_and_manifest(
                     .header
                     .as_ref()
                     .and_then(|h| h.checkpoint_revision.clone());
-                (Some(manifest), fam, compat, rev)
+                (ParsedManifestKind::Layer(Box::new(manifest)), fam, compat, rev)
             }
             Err(layer_err) => match WireSiteCartridgeManifestJson::from_json_str(raw_str) {
                 Ok(site_manifest) => {
@@ -174,11 +220,17 @@ pub fn inspect_runtime_provenance_and_manifest(
                         .header
                         .as_ref()
                         .and_then(|h| h.checkpoint_revision.clone());
-                    (None, fam, compat, rev)
+                    (
+                        ParsedManifestKind::Site(Box::new(site_manifest)),
+                        fam,
+                        compat,
+                        rev,
+                    )
                 }
                 Err(_) => {
-                    return Err(layer_err)
-                        .with_context(|| format!("invalid cartridge manifest at {}", cartridge.display()));
+                    return Err(layer_err).with_context(|| {
+                        format!("invalid cartridge manifest at {}", cartridge.display())
+                    });
                 }
             },
         };
@@ -255,7 +307,33 @@ pub fn inspect_runtime_provenance_and_manifest(
     result.cartridge_path = Some(cartridge.display().to_string());
     result.cartridge_sha256 = Some(format!("{:x}", Sha256::digest(&bytes)));
     result.cartridge_model_family = artifact_family;
-    Ok((result, manifest_opt))
+    Ok(match parsed_kind {
+        ParsedManifestKind::Layer(manifest) => InspectedCartridge::Layer {
+            provenance: result,
+            manifest,
+        },
+        ParsedManifestKind::Site(manifest) => InspectedCartridge::Site {
+            provenance: result,
+            manifest,
+        },
+    })
+}
+
+/// Legacy compatibility shim delegating to [`inspect_cartridge`] while downstream callers migrate
+/// in Wave L-1 (`Sister L1..L4` replace callers with `inspect_cartridge`).
+pub fn inspect_runtime_provenance_and_manifest(
+    model: &str,
+    cartridge: &Path,
+    options: &super::WorkerLaunchOptions,
+) -> Result<(RuntimeProvenance, Option<WireCartridgeManifestJson>)> {
+    match inspect_cartridge(model, cartridge, options)? {
+        InspectedCartridge::UnpatchedBase { provenance }
+        | InspectedCartridge::Site { provenance, .. } => Ok((provenance, None)),
+        InspectedCartridge::Layer {
+            provenance,
+            manifest,
+        } => Ok((provenance, Some(*manifest))),
+    }
 }
 
 pub fn verify_capture_cartridge_runtime_compatibility(

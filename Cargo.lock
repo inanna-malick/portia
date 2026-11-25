@@ -4006,6 +4006,7 @@ name = "portia-exo"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "flate2",
  "futures",
  "gix",
  "globset",
@@ -4026,6 +4027,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "similar",
+ "tar",
  "tempfile",
  "thiserror 2.0.21",
  "tokenizers",

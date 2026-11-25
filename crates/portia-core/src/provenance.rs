@@ -96,6 +96,8 @@ impl ArtifactKind {
 pub enum ProvenanceError {
     #[error("empty canonical_model_family in checkpoint compatibility key")]
     EmptyModelFamily,
+    #[error("invalid model family or HuggingFace org/repo identifier {0:?}")]
+    InvalidModelFamily(String),
     #[error("invalid SHA-256 hex digest for {field}: {value:?}")]
     InvalidSha256Hex { field: &'static str, value: String },
     #[error("unsupported compute_dtype {0:?}; expected bfloat16, float16, or float32")]
@@ -110,6 +112,242 @@ pub enum ProvenanceError {
     IncompatibleCheckpoint { mismatches: Vec<AxisMismatch> },
     #[error("provenance attestation is legacy_incomplete (missing {missing_axes:?})")]
     IncompleteProvenance { missing_axes: Vec<String> },
+}
+
+/// Canonical parameter scale band for `Qwen3.5` checkpoints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum QwenScaleBand {
+    #[serde(rename = "0.8B", alias = "0.8b", alias = "08b")]
+    B0_8,
+    #[serde(rename = "2B", alias = "2b")]
+    B2,
+    #[serde(rename = "4B", alias = "4b")]
+    B4,
+    #[serde(rename = "9B", alias = "9b")]
+    B9,
+    #[serde(rename = "27B", alias = "27b")]
+    B27,
+}
+
+impl QwenScaleBand {
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::B0_8 => "0.8B",
+            Self::B2 => "2B",
+            Self::B4 => "4B",
+            Self::B9 => "9B",
+            Self::B27 => "27B",
+        }
+    }
+
+    #[must_use]
+    pub fn parse_flexible(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "0.8b" | "08b" => Some(Self::B0_8),
+            "2b" => Some(Self::B2),
+            "4b" => Some(Self::B4),
+            "9b" => Some(Self::B9),
+            "27b" => Some(Self::B27),
+            _ => None,
+        }
+    }
+}
+
+/// Base pretrained vs. instruction-tuned `Qwen3.5` checkpoint variant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QwenTuningVariant {
+    Base,
+    Instruct,
+}
+
+/// Validated two-segment `"org/repo"` HuggingFace repository identifier.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct CanonicalRepoId(String);
+
+impl CanonicalRepoId {
+    pub fn try_new(raw: impl AsRef<str>) -> Result<Self, ProvenanceError> {
+        let trimmed = raw.as_ref().trim();
+        let parts: Vec<&str> = trimmed.split('/').collect();
+        let valid = parts.len() == 2
+            && parts.iter().all(|p| {
+                !p.is_empty()
+                    && *p != "."
+                    && *p != ".."
+                    && p.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            });
+        if !valid {
+            return Err(ProvenanceError::InvalidModelFamily(
+                raw.as_ref().to_string(),
+            ));
+        }
+        Ok(Self(trimmed.to_string()))
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for CanonicalRepoId {
+    type Error = ProvenanceError;
+    fn try_from(raw: String) -> Result<Self, Self::Error> {
+        Self::try_new(raw)
+    }
+}
+
+impl From<CanonicalRepoId> for String {
+    fn from(id: CanonicalRepoId) -> Self {
+        id.0
+    }
+}
+
+impl fmt::Display for CanonicalRepoId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Closed-domain model architecture & family identity (`0` `Option<String>` model-family mush!).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub enum ModelFamily {
+    Qwen3_5 {
+        scale: QwenScaleBand,
+        variant: QwenTuningVariant,
+    },
+    Inkling2Mini,
+    CustomRepo(CanonicalRepoId),
+}
+
+impl ModelFamily {
+    pub const INKLING_2_MINI_ID: &'static str = "thinkingmachines/Inkling-2-Mini";
+
+    #[must_use]
+    pub const fn is_inkling(&self) -> bool {
+        matches!(self, Self::Inkling2Mini)
+    }
+
+    #[must_use]
+    pub fn canonical_id(&self) -> String {
+        match self {
+            Self::Inkling2Mini => Self::INKLING_2_MINI_ID.to_string(),
+            Self::Qwen3_5 { scale, variant } => match variant {
+                QwenTuningVariant::Base => format!("Qwen/Qwen3.5-{}-Base", scale.as_str()),
+                QwenTuningVariant::Instruct => format!("Qwen/Qwen3.5-{}", scale.as_str()),
+            },
+            Self::CustomRepo(repo) => repo.as_str().to_string(),
+        }
+    }
+
+    #[must_use]
+    pub const fn default_sql_cartridge_filename(&self) -> Option<&'static str> {
+        match self {
+            Self::Qwen3_5 {
+                scale: QwenScaleBand::B0_8,
+                variant: QwenTuningVariant::Base,
+            } => Some("portia_v3_unified_cartridge_08b_base.json"),
+            Self::Qwen3_5 {
+                scale: QwenScaleBand::B2,
+                variant: QwenTuningVariant::Base,
+            } => Some("portia_v3_unified_cartridge_2b_base.json"),
+            Self::Qwen3_5 {
+                scale: QwenScaleBand::B4,
+                variant: QwenTuningVariant::Base,
+            } => Some("portia_v3_unified_cartridge_4b_base.json"),
+            Self::Qwen3_5 { .. } | Self::Inkling2Mini | Self::CustomRepo(_) => None,
+        }
+    }
+
+    /// Parse shorthand CLI aliases (`"2b-base"`, `"inkling"`, `"inkling-2-mini"`), HuggingFace
+    /// cache paths (`".../models--thinkingmachines--Inkling-2-Mini/..."`), or `"org/repo"` IDs.
+    pub fn parse_flexible(raw: &str) -> Result<Self, ProvenanceError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(ProvenanceError::EmptyModelFamily);
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "inkling"
+                | "inkling2"
+                | "inkling-2-mini"
+                | "inkling2-mini"
+                | "inkling_2_mini"
+                | "inkling2_mini"
+                | "thinkingmachines/inkling-2-mini"
+                | "thinkingmachines/inkling2-mini"
+                | "thinkingmachines/inkling_2_mini"
+                | "thinkingmachines/inkling2_mini"
+        ) || lower.contains("models--thinkingmachines--inkling-2-mini")
+        {
+            return Ok(Self::Inkling2Mini);
+        }
+
+        if let Some(idx) = lower.find("models--qwen--qwen3.5-") {
+            let tail = &lower[idx + "models--qwen--qwen3.5-".len()..];
+            let seg = tail.split('/').next().unwrap_or(tail);
+            if let Some(fam) = Self::parse_qwen_tail(seg) {
+                return Ok(fam);
+            }
+        }
+
+        if let Some(rest) = lower
+            .strip_prefix("qwen/qwen3.5-")
+            .or_else(|| lower.strip_prefix("qwen3.5-"))
+            .or_else(|| lower.strip_prefix("qwen-"))
+        {
+            if let Some(fam) = Self::parse_qwen_tail(rest) {
+                return Ok(fam);
+            }
+        } else if let Some(fam) = Self::parse_qwen_tail(&lower) {
+            return Ok(fam);
+        }
+
+        CanonicalRepoId::try_new(trimmed).map(Self::CustomRepo)
+    }
+
+    fn parse_qwen_tail(tail_lower: &str) -> Option<Self> {
+        let (size_part, variant) = tail_lower
+            .strip_suffix("-base")
+            .or_else(|| tail_lower.strip_suffix("_base"))
+            .map_or((tail_lower, QwenTuningVariant::Instruct), |s| {
+                (s, QwenTuningVariant::Base)
+            });
+        QwenScaleBand::parse_flexible(size_part).map(|scale| Self::Qwen3_5 { scale, variant })
+    }
+}
+
+impl std::str::FromStr for ModelFamily {
+    type Err = ProvenanceError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse_flexible(s)
+    }
+}
+
+impl TryFrom<String> for ModelFamily {
+    type Error = ProvenanceError;
+    fn try_from(raw: String) -> Result<Self, Self::Error> {
+        Self::parse_flexible(&raw)
+    }
+}
+
+impl From<ModelFamily> for String {
+    fn from(fam: ModelFamily) -> Self {
+        fam.canonical_id()
+    }
+}
+
+impl fmt::Display for ModelFamily {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.canonical_id())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

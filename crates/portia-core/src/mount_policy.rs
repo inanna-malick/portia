@@ -530,3 +530,97 @@ impl<'de> Deserialize<'de> for WireBankKey {
         })
     }
 }
+
+/// Dynamic non-`Base` cartridge bank (`|Type| == |ValidStates| - {Base}`), making it a compile-time
+/// error to target `CartridgeBank::Base` in dynamic slot compilation (`run_inkling_compile_d1_bundle`,
+/// `D1BundleCompileOptions`, etc.).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum NonBaseCartridgeBank {
+    OrientTrunk,
+    ModePlan(Mode),
+    ModePayload(Mode),
+    ExoRole(ExoRoleStance),
+    ExoPlan(ExoChannel),
+    ExoPayload(ExoChannel),
+    PrefillSegment(PrefillSegmentKind),
+}
+
+impl NonBaseCartridgeBank {
+    #[inline]
+    #[must_use]
+    pub const fn as_cartridge_bank(self) -> CartridgeBank {
+        match self {
+            Self::OrientTrunk => CartridgeBank::OrientTrunk,
+            Self::ModePlan(m) => CartridgeBank::ModePlan(m),
+            Self::ModePayload(m) => CartridgeBank::ModePayload(m),
+            Self::ExoRole(r) => CartridgeBank::ExoRole(r),
+            Self::ExoPlan(ch) => CartridgeBank::ExoPlan(ch),
+            Self::ExoPayload(ch) => CartridgeBank::ExoPayload(ch),
+            Self::PrefillSegment(seg) => CartridgeBank::PrefillSegment(seg),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn wire_key(self) -> &'static str {
+        self.as_cartridge_bank().wire_key()
+    }
+}
+
+impl TryFrom<CartridgeBank> for NonBaseCartridgeBank {
+    type Error = crate::CoreProtocolError;
+
+    fn try_from(bank: CartridgeBank) -> Result<Self, Self::Error> {
+        match bank {
+            CartridgeBank::Base => Err(crate::CoreProtocolError::BoundaryViolation(
+                "CartridgeBank::Base is not a dynamic compilable bank".to_string(),
+            )),
+            CartridgeBank::OrientTrunk => Ok(Self::OrientTrunk),
+            CartridgeBank::ModePlan(m) => Ok(Self::ModePlan(m)),
+            CartridgeBank::ModePayload(m) => Ok(Self::ModePayload(m)),
+            CartridgeBank::ExoRole(r) => Ok(Self::ExoRole(r)),
+            CartridgeBank::ExoPlan(ch) => Ok(Self::ExoPlan(ch)),
+            CartridgeBank::ExoPayload(ch) => Ok(Self::ExoPayload(ch)),
+            CartridgeBank::PrefillSegment(seg) => Ok(Self::PrefillSegment(seg)),
+        }
+    }
+}
+
+impl From<NonBaseCartridgeBank> for CartridgeBank {
+    #[inline]
+    fn from(bank: NonBaseCartridgeBank) -> Self {
+        bank.as_cartridge_bank()
+    }
+}
+
+impl std::str::FromStr for NonBaseCartridgeBank {
+    type Err = crate::CoreProtocolError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let bank = CartridgeBank::from_wire_key(raw).ok_or_else(|| {
+            crate::CoreProtocolError::BoundaryViolation(format!(
+                "unrecognized CartridgeBank wire key {raw:?}"
+            ))
+        })?;
+        Self::try_from(bank)
+    }
+}
+
+impl fmt::Display for NonBaseCartridgeBank {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.wire_key())
+    }
+}
+
+impl Serialize for NonBaseCartridgeBank {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.wire_key())
+    }
+}
+
+impl<'de> Deserialize<'de> for NonBaseCartridgeBank {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        s.parse::<Self>().map_err(serde::de::Error::custom)
+    }
+}
