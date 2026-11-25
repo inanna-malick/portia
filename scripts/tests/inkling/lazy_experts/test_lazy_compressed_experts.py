@@ -30,7 +30,7 @@ from worker_common.inkling_loop_pass import (  # noqa: E402
     run_48_visit_pass,
     verify_cuda_causal_conv1d,
 )
-from worker_common.lazy_experts import MmapLazyCompressedExperts  # noqa: E402
+from worker_common.lazy_experts import LazyExpertLruCache, MmapLazyCompressedExperts  # noqa: E402
 
 
 def _write_synthetic_tml_checkpoint(ckpt_dir: Path) -> Inkling2LoopTextConfig:
@@ -376,6 +376,85 @@ class TestMmapLazyCompressedExperts(unittest.TestCase):
             rep = mod.verify(check_cuda=False)
             self.assertTrue(rep["ok"])
             self.assertNotIn("jj", rep)
+
+    def test_q4d_unaliased_per_expert_storage_on_multi_miss_gather_and_lru_put(self) -> None:
+        """[Q-4d]: Verify multi-miss `_gather_unique_experts` and `LazyExpertLruCache.put` never retain
+        aliased batch `untyped_storage` blocks across cached experts."""
+        big_gu = torch.randn((16, 64, 64), dtype=torch.bfloat16)
+        big_dn = torch.randn((16, 64, 32), dtype=torch.bfloat16)
+        single_gu_bytes = 64 * 64 * 2
+        single_dn_bytes = 64 * 32 * 2
+        pair_bytes = single_gu_bytes + single_dn_bytes
+
+        direct_lru = LazyExpertLruCache(max_bytes=pair_bytes * 4)
+        direct_lru.put(0, 3, big_gu[3], big_dn[3])
+        cached_pair = direct_lru.get(0, 3)
+        self.assertIsNotNone(cached_pair)
+        assert cached_pair is not None
+        c_gu, c_dn = cached_pair
+        self.assertEqual(int(c_gu.untyped_storage().nbytes()), int(c_gu.numel() * c_gu.element_size()))
+        self.assertEqual(int(c_dn.untyped_storage().nbytes()), int(c_dn.numel() * c_dn.element_size()))
+        self.assertNotEqual(int(c_gu.untyped_storage().data_ptr()), int(big_gu.untyped_storage().data_ptr()))
+        self.assertNotEqual(int(c_dn.untyped_storage().data_ptr()), int(big_dn.untyped_storage().data_ptr()))
+        self.assertEqual(direct_lru.used_bytes, pair_bytes)
+
+        with tempfile.TemporaryDirectory() as td:
+            ckpt_dir = Path(td) / "ckpt_q4d"
+            ckpt_dir.mkdir(parents=True, exist_ok=True)
+            _write_synthetic_tml_checkpoint(ckpt_dir)
+
+            with patch.dict(
+                os.environ,
+                {
+                    "PORTIA_LAZY_EXPERTS": "1",
+                    "PORTIA_EXPERT_GPU_CACHE_MB": "8",
+                    "PORTIA_REQUIRE_CAUSAL_CONV1D": "0",
+                },
+            ):
+                lazy_model, _, _ = load_inkling_text_checkpoint(
+                    ckpt_dir,
+                    device="cpu",
+                    dtype=torch.bfloat16,
+                    local_files_only=True,
+                    require_causal_conv1d=False,
+                )
+            try:
+                lru: LazyExpertLruCache = lazy_model._portia_lazy_lru_cache
+                lru.clear()
+                for l_idx in (0, 2):  # Exercise both NVFP4 (L0) and MXFP8 (L2)
+                    lazy_exp: MmapLazyCompressedExperts = lazy_model.model.layers[l_idx].mlp.experts
+                    lazy_exp._gather_unique_experts([0, 1, 2, 3, 4, 5], torch.device("cpu"))
+                    gu_ptrs: set[int] = set()
+                    dn_ptrs: set[int] = set()
+                    for e_id in range(6):
+                        hit = lru.get(l_idx, e_id)
+                        self.assertIsNotNone(hit)
+                        assert hit is not None
+                        gu_e, dn_e = hit
+                        self.assertEqual(
+                            int(gu_e.untyped_storage().nbytes()),
+                            int(gu_e.numel() * gu_e.element_size()),
+                        )
+                        self.assertEqual(
+                            int(dn_e.untyped_storage().nbytes()),
+                            int(dn_e.numel() * dn_e.element_size()),
+                        )
+                        gu_ptrs.add(int(gu_e.untyped_storage().data_ptr()))
+                        dn_ptrs.add(int(dn_e.untyped_storage().data_ptr()))
+                    self.assertEqual(len(gu_ptrs), 6)
+                    self.assertEqual(len(dn_ptrs), 6)
+
+                # Evict 5 of 6 experts from layer 0 and verify exact single-expert byte accounting:
+                for e_id in range(5):
+                    lru.invalidate(0, e_id)
+                for e_id in range(6):
+                    lru.invalidate(2, e_id)
+                self.assertEqual(len(lru), 1)
+                self.assertEqual(lru.used_bytes, pair_bytes)
+            finally:
+                pool = getattr(lazy_model, "_portia_lazy_shard_pool", None)
+                if pool is not None:
+                    pool.close()
 
 
 if __name__ == "__main__":

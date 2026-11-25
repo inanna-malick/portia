@@ -1,5 +1,5 @@
 """Post-`post_mlp_convolution` `VisitStepSidecarBank` (`0..47`), zero-graph-break `SidecarMoEWrapper`
-(`0-D` `pass_scale_buf[pass_idx]`), `SoftcappedSwiGLU(4.0, 25.0)` Zener diodes (`[-0.270, +4.0]`),
+(`[3, R]` `slot_pass_scales_buf[pass_idx]`), `SoftcappedSwiGLU(4.0, 25.0)` Zener diodes (`[-0.270, +4.0]`),
 `(1 + w_conv[:, 3]) / sqrt(5)` `ShortConv` cursor precompensation, and reversible untied `vocab_patches`
 (`ADR-01`, `ADR-03`, `ADR-10`)."""
 from __future__ import annotations
@@ -160,7 +160,7 @@ def compute_router_scale_batch(
         k = min(int(gate_mod.top_k), int(joint_ranked.shape[-1]))
         if k <= 0:
             return torch.zeros_like(cand_scores)
-        topk_idx = torch.topk(joint_ranked, k, dim=-1, sorted=False).indices
+        topk_idx = torch.topk(joint_ranked, k, dim=-1, sorted=True).indices
         topk_raw = joint_scores.gather(-1, topk_idx)
         scale = float(getattr(gate_mod, "routed_scaling_factor", 1.0))
         topk_norm = (topk_raw / (topk_raw.sum(dim=-1, keepdim=True) + 1e-20)) * scale
@@ -175,13 +175,22 @@ def compute_router_scale_batch(
     return out_unrouted
 
 
+def _opt_tensor_equal(a: torch.Tensor | None, b: torch.Tensor | None) -> bool:
+    if a is None and b is None:
+        return True
+    if a is None or b is None or a.shape != b.shape:
+        return False
+    a_cmp = a if a.device == b.device else a.detach().cpu()
+    b_cmp = b if a.device == b.device else b.detach().cpu()
+    return bool(torch.equal(a_cmp, b_cmp))
+
+
 def _sidecar_zener_swiglu_raw(
     x_normed: torch.Tensor,
     w_gate_buf: torch.Tensor,
     w_up_buf: torch.Tensor,
     w_down_buf: torch.Tensor,
-    pass_scale_0d: torch.Tensor,
-    slot_mask_1d: torch.Tensor,
+    slot_scale_1d: torch.Tensor,
     sconv_gain_1d: torch.Tensor,
     gate_cap: float,
     up_cap: float,
@@ -194,7 +203,7 @@ def _sidecar_zener_swiglu_raw(
         * torch.sigmoid(gate)
         * (torch.tanh(up / up_cap) * up_cap)
     )
-    gated = gated * slot_mask_1d * pass_scale_0d
+    gated = gated * slot_scale_1d
     return F.linear(gated, w_down_buf) * sconv_gain_1d
 
 
@@ -209,7 +218,7 @@ class SoftcappedSwiGLUSidecar:
     gate_cap: float = 4.0
     up_cap: float = 25.0
     pass_scale: tuple[float, float, float] = DEFAULT_PASS_SCALE
-    slot_pass_scales: torch.Tensor | None = None  # [3, span]
+    slot_pass_scales: torch.Tensor | None = None  # materialized unconditionally to [3, span] in __post_init__
     router_weights: torch.Tensor | None = None    # [span, d_model]
     router_biases: torch.Tensor | None = None     # [span]
     router_slot_mask: torch.Tensor | None = None  # [span] (1.0 when router-gated, 0.0 when unrouted)
@@ -218,19 +227,29 @@ class SoftcappedSwiGLUSidecar:
     active_passes: tuple[bool, bool, bool] = (True, True, True)
 
     def __post_init__(self) -> None:
-        if self.slot_pass_scales is not None:
-            sm_cpu = self.slot_pass_scales.detach().to(device="cpu", dtype=torch.float32)
-            act = (
-                bool((sm_cpu[0] != 0.0).any().item()),
-                bool((sm_cpu[1] != 0.0).any().item()),
-                bool((sm_cpu[2] != 0.0).any().item()),
+        width = int(self.w_gate.shape[0])
+        dev = self.w_gate.device
+        if self.slot_pass_scales is None:
+            ps_tuple = _parse_pass_scale(self.pass_scale, f"visit_{self.visit_step}")
+            mat_scales = (
+                torch.tensor(ps_tuple, dtype=torch.float32, device=dev)
+                .unsqueeze(1)
+                .expand(3, width)
+                .clone()
             )
         else:
-            act = (
-                float(self.pass_scale[0]) != 0.0,
-                float(self.pass_scale[1]) != 0.0,
-                float(self.pass_scale[2]) != 0.0,
-            )
+            mat_scales = self.slot_pass_scales.to(device=dev, dtype=torch.float32).contiguous()
+            if tuple(mat_scales.shape) != (3, width):
+                raise ValueError(
+                    f"slot_pass_scales shape {tuple(mat_scales.shape)} != (3, {width})"
+                )
+        object.__setattr__(self, "slot_pass_scales", mat_scales)
+        sm_cpu = mat_scales.detach().to(device="cpu", dtype=torch.float32)
+        act = (
+            bool((sm_cpu[0] != 0.0).any().item()),
+            bool((sm_cpu[1] != 0.0).any().item()),
+            bool((sm_cpu[2] != 0.0).any().item()),
+        )
         object.__setattr__(self, "active_passes", act)
 
     def apply(
@@ -258,16 +277,9 @@ class SoftcappedSwiGLUSidecar:
         up = F.linear(x, wu)
         gated = softcapped_gate_zener(gate, self.gate_cap) * (torch.tanh(up / self.up_cap) * self.up_cap)
 
-        sm_dev: torch.Tensor | None = None
-        if self.slot_pass_scales is not None:
-            sm_dev = self.slot_pass_scales[p_clamped].to(device=dev, dtype=torch.float32)
-            gated = gated * sm_dev
-        else:
-            p_mult = float(self.pass_scale[p_clamped])
-            if p_mult == 0.0:
-                return post_conv_hidden
-            if p_mult != 1.0:
-                gated = gated * p_mult
+        assert self.slot_pass_scales is not None
+        sm_dev = self.slot_pass_scales[p_clamped].to(device=dev, dtype=torch.float32)
+        gated = gated * sm_dev
 
         if self.router_weights is not None:
             r_mask_dev = (
@@ -306,13 +318,34 @@ class SoftcappedSwiGLUSidecar:
         return (post_conv_hidden.float() + delta).to(dtype=post_conv_hidden.dtype)
 
 
+def sidecars_share_identical_pack(
+    first_sc: SoftcappedSwiGLUSidecar,
+    sc: SoftcappedSwiGLUSidecar,
+) -> bool:
+    """Return `True` iff `sc` shares identical weights, `[3, span]` `slot_pass_scales`, router
+    parameters, and `ShortConv` calibration flags with `first_sc` across loop passes."""
+    assert first_sc.slot_pass_scales is not None and sc.slot_pass_scales is not None
+    return (
+        first_sc.gate_cap == sc.gate_cap
+        and first_sc.up_cap == sc.up_cap
+        and sc.post_conv_calibrated == first_sc.post_conv_calibrated
+        and _opt_tensor_equal(sc.w_gate, first_sc.w_gate)
+        and _opt_tensor_equal(sc.w_up, first_sc.w_up)
+        and _opt_tensor_equal(sc.w_down, first_sc.w_down)
+        and _opt_tensor_equal(sc.slot_pass_scales, first_sc.slot_pass_scales)
+        and _opt_tensor_equal(sc.slot_calib_mask, first_sc.slot_calib_mask)
+        and _opt_tensor_equal(sc.router_weights, first_sc.router_weights)
+        and _opt_tensor_equal(sc.router_biases, first_sc.router_biases)
+        and _opt_tensor_equal(sc.router_slot_mask, first_sc.router_slot_mask)
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class _BankLayerTensorPack:
     w_gate: torch.Tensor             # [R, d_model]
     w_up: torch.Tensor               # [R, d_model]
     w_down: torch.Tensor             # [d_model, R]
-    pass_scale: torch.Tensor         # [3]
-    slot_pass_mask: torch.Tensor     # [3, R]
+    slot_pass_scales: torch.Tensor   # [3, R]
     post_conv_calibrated: bool
     slot_calib_mask: torch.Tensor    # [R]
     mixed_calib: bool
@@ -324,8 +357,9 @@ class _BankLayerTensorPack:
 
 
 class SidecarMoEWrapper(nn.Module):
-    """Zero-graph-break `nn.Module` holding fixed-shape GPU buffers and slicing `0-D` `pass_scale_buf[pass_idx]`
-    outside `torch.compile` (`< 0.02 ms` `.copy_()` bank swaps, `0` Dynamo recompilations across passes/banks)."""
+    """Zero-graph-break `nn.Module` holding fixed-shape GPU buffers and slicing `[3, R]`
+    `slot_pass_scales_buf[pass_idx]` outside `torch.compile` (`< 0.02 ms` `.copy_()` bank swaps,
+    `0` Dynamo recompilations across passes/banks)."""
 
     def __init__(
         self,
@@ -353,8 +387,7 @@ class SidecarMoEWrapper(nn.Module):
         self.register_buffer("w_gate_buf", torch.zeros((self.max_slots, self.d_model), dtype=torch.float32, device=dev), persistent=False)
         self.register_buffer("w_up_buf", torch.zeros((self.max_slots, self.d_model), dtype=torch.float32, device=dev), persistent=False)
         self.register_buffer("w_down_buf", torch.zeros((self.d_model, self.max_slots), dtype=torch.float32, device=dev), persistent=False)
-        self.register_buffer("pass_scale_buf", torch.zeros((3,), dtype=torch.float32, device=dev), persistent=False)
-        self.register_buffer("slot_pass_mask_buf", torch.zeros((3, self.max_slots), dtype=torch.float32, device=dev), persistent=False)
+        self.register_buffer("slot_pass_scales_buf", torch.zeros((3, self.max_slots), dtype=torch.float32, device=dev), persistent=False)
         self.register_buffer("slot_calib_mask_buf", torch.ones((self.max_slots,), dtype=torch.float32, device=dev), persistent=False)
         self.register_buffer("router_w_buf", torch.zeros((self.max_slots, self.d_model), dtype=torch.float32, device=dev), persistent=False)
         self.register_buffer("router_b_buf", torch.zeros((self.max_slots,), dtype=torch.float32, device=dev), persistent=False)
@@ -397,7 +430,7 @@ class SidecarMoEWrapper(nn.Module):
         w_up: torch.Tensor,
         w_down: torch.Tensor,
         pass_scale: Sequence[float] | tuple[float, float, float] = DEFAULT_PASS_SCALE,
-        slot_pass_mask: torch.Tensor | None = None,
+        slot_pass_scales: torch.Tensor | None = None,
         post_conv_calibrated: bool = False,
         slot_calib_mask: torch.Tensor | None = None,
         router_weights: torch.Tensor | None = None,
@@ -415,8 +448,6 @@ class SidecarMoEWrapper(nn.Module):
             raise ValueError("w_gate and w_up must have shape [span, d_model]")
         if tuple(w_down.shape) != (self.d_model, span):
             raise ValueError("w_down must have shape [d_model, span]")
-        if len(pass_scale) != 3 or any(not math.isfinite(float(v)) or float(v) < 0.0 for v in pass_scale):
-            raise ValueError(f"Invalid pass_scale {pass_scale!r}")
 
         dev = self.w_gate_buf.device
         wg_pad = torch.zeros((self.max_slots, self.d_model), dtype=torch.float32, device=dev)
@@ -426,19 +457,25 @@ class SidecarMoEWrapper(nn.Module):
         wu_pad[:span].copy_(w_up.to(device=dev, dtype=torch.float32))
         wd_pad[:, :span].copy_(w_down.to(device=dev, dtype=torch.float32))
 
-        ps_list = [float(v) for v in pass_scale]
-        ps_t = torch.tensor(ps_list, dtype=torch.float32, device=dev)
         sm_pad = torch.zeros((3, self.max_slots), dtype=torch.float32, device=dev)
-        if slot_pass_mask is not None:
-            sm_pad[:, :span].copy_(slot_pass_mask.to(device=dev, dtype=torch.float32))
+        if slot_pass_scales is not None:
+            sm_sub = slot_pass_scales.to(device=dev, dtype=torch.float32)
+            if tuple(sm_sub.shape) != (3, span):
+                raise ValueError(f"slot_pass_scales must have shape (3, {span}), got {tuple(sm_sub.shape)}")
+            if not bool(torch.isfinite(sm_sub).all().item()) or bool((sm_sub < 0.0).any().item()):
+                raise ValueError("slot_pass_scales entries must be finite and >= 0")
+            sm_pad[:, :span].copy_(sm_sub)
         else:
-            sm_pad[:, :span] = 1.0
+            if len(pass_scale) != 3 or any(not math.isfinite(float(v)) or float(v) < 0.0 for v in pass_scale):
+                raise ValueError(f"Invalid pass_scale {pass_scale!r}")
+            ps_t = torch.tensor([float(v) for v in pass_scale], dtype=torch.float32, device=dev).unsqueeze(1)
+            sm_pad[:, :span].copy_(ps_t.expand(3, span))
 
         sm_cpu = sm_pad[:, :span].detach().to(device="cpu", dtype=torch.float32)
         act_passes = (
-            ps_list[0] != 0.0 and bool((sm_cpu[0] != 0.0).any().item()),
-            ps_list[1] != 0.0 and bool((sm_cpu[1] != 0.0).any().item()),
-            ps_list[2] != 0.0 and bool((sm_cpu[2] != 0.0).any().item()),
+            bool((sm_cpu[0] != 0.0).any().item()),
+            bool((sm_cpu[1] != 0.0).any().item()),
+            bool((sm_cpu[2] != 0.0).any().item()),
         )
 
         cm_pad = torch.zeros((self.max_slots,), dtype=torch.float32, device=dev)
@@ -474,8 +511,7 @@ class SidecarMoEWrapper(nn.Module):
             w_gate=wg_pad,
             w_up=wu_pad,
             w_down=wd_pad,
-            pass_scale=ps_t,
-            slot_pass_mask=sm_pad,
+            slot_pass_scales=sm_pad,
             post_conv_calibrated=eff_post_cal,
             slot_calib_mask=cm_pad,
             mixed_calib=mixed_calib,
@@ -495,8 +531,7 @@ class SidecarMoEWrapper(nn.Module):
             self.w_gate_buf.zero_()
             self.w_up_buf.zero_()
             self.w_down_buf.zero_()
-            self.pass_scale_buf.zero_()
-            self.slot_pass_mask_buf.zero_()
+            self.slot_pass_scales_buf.zero_()
             self.slot_calib_mask_buf.zero_()
             self.router_w_buf.zero_()
             self.router_b_buf.zero_()
@@ -509,8 +544,7 @@ class SidecarMoEWrapper(nn.Module):
         self.w_gate_buf.copy_(pack.w_gate)
         self.w_up_buf.copy_(pack.w_up)
         self.w_down_buf.copy_(pack.w_down)
-        self.pass_scale_buf.copy_(pack.pass_scale)
-        self.slot_pass_mask_buf.copy_(pack.slot_pass_mask)
+        self.slot_pass_scales_buf.copy_(pack.slot_pass_scales)
         self.slot_calib_mask_buf.copy_(pack.slot_calib_mask)
         if pack.has_router:
             self.router_w_buf.copy_(pack.router_weights)
@@ -537,13 +571,10 @@ class SidecarMoEWrapper(nn.Module):
         *,
         pre_conv: bool = False,
     ) -> torch.Tensor:
-        """Slice `0-D` `pass_scale = self.pass_scale_buf[pass_idx]` outside `torch.compile` and evaluate delta.
-        When `pre_conv=False` (default post-`post_mlp_convolution` hook), applies `sconv_gain` strictly once;
-        when `pre_conv=True` (inside `SidecarMoEWrapper.forward` prior to `post_mlp_convolution`), omits
-        `sconv_gain` on uncalibrated slots so downstream `post_mlp_convolution` applies it strictly once."""
+        """Slice `[R]` `slot_scale_1d = self.slot_pass_scales_buf[pass_idx]` outside `torch.compile` and
+        evaluate delta, multiplying by per-pass scale strictly once across both unrouted and Top-K routed paths."""
         p_idx = min(max(int(pass_idx), 0), 2)
-        pass_scale_0d = self.pass_scale_buf[p_idx]          # 0-D Tensor ()
-        slot_mask_1d = self.slot_pass_mask_buf[p_idx]       # 1-D Tensor (R,)
+        slot_scale_1d = self.slot_pass_scales_buf[p_idx]  # 1-D Tensor (R,)
         eff_gain_buf = self.pre_conv_gain_buf if pre_conv else self.sconv_gain_buf
         if not self._active_has_router and not self._active_mixed_calib:
             fn = _get_compiled(
@@ -557,8 +588,7 @@ class SidecarMoEWrapper(nn.Module):
                 self.w_gate_buf,
                 self.w_up_buf,
                 self.w_down_buf,
-                pass_scale_0d,
-                slot_mask_1d,
+                slot_scale_1d,
                 eff_gain_buf,
                 self.gate_cap,
                 self.up_cap,
@@ -571,11 +601,10 @@ class SidecarMoEWrapper(nn.Module):
         gate = F.linear(x_f, self.w_gate_buf)
         up = F.linear(x_f, self.w_up_buf)
         gated = softcapped_gate_zener(gate, self.gate_cap) * (torch.tanh(up / self.up_cap) * self.up_cap)
-        eff_slot_mult = slot_mask_1d * pass_scale_0d
-        gated = gated * eff_slot_mult
+        gated = gated * slot_scale_1d
 
         if self._active_has_router:
-            r_act = (eff_slot_mult != 0.0).to(torch.float32) * self.router_slot_mask_buf
+            r_act = (slot_scale_1d != 0.0).to(torch.float32) * self.router_slot_mask_buf
             r_scale = compute_router_scale_batch(
                 x_f,
                 self.base_mlp,
@@ -725,29 +754,9 @@ class VisitStepSidecarBank:
         if set(map_a.keys()) != set(map_b.keys()):
             return False
 
-        def _opt_eq(ta: torch.Tensor | None, tb: torch.Tensor | None) -> bool:
-            if ta is None and tb is None:
-                return True
-            if ta is None or tb is None or ta.shape != tb.shape:
-                return False
-            return bool(torch.equal(ta.detach().cpu(), tb.detach().cpu()))
-
         for vs, sca in map_a.items():
             scb = map_b[vs]
-            if (
-                sca.gate_cap != scb.gate_cap
-                or sca.up_cap != scb.up_cap
-                or sca.pass_scale != scb.pass_scale
-                or sca.post_conv_calibrated != scb.post_conv_calibrated
-                or not _opt_eq(sca.w_gate, scb.w_gate)
-                or not _opt_eq(sca.w_up, scb.w_up)
-                or not _opt_eq(sca.w_down, scb.w_down)
-                or not _opt_eq(sca.slot_pass_scales, scb.slot_pass_scales)
-                or not _opt_eq(sca.router_weights, scb.router_weights)
-                or not _opt_eq(sca.router_biases, scb.router_biases)
-                or not _opt_eq(sca.router_slot_mask, scb.router_slot_mask)
-                or not _opt_eq(sca.slot_calib_mask, scb.slot_calib_mask)
-            ):
+            if not sidecars_share_identical_pack(sca, scb):
                 return False
         return True
 
@@ -917,25 +926,7 @@ class VisitStepSidecarBank:
                 continue
             first_sc = matched[0][1]
             same_weights = len(matched) == len(list(passes)) and all(
-                torch.equal(sc.w_gate, first_sc.w_gate)
-                and torch.equal(sc.w_up, first_sc.w_up)
-                and torch.equal(sc.w_down, first_sc.w_down)
-                and (
-                    (sc.router_weights is None and first_sc.router_weights is None)
-                    or (
-                        sc.router_weights is not None
-                        and first_sc.router_weights is not None
-                        and torch.equal(sc.router_weights, first_sc.router_weights)
-                        and (
-                            (sc.router_biases is None and first_sc.router_biases is None)
-                            or (
-                                sc.router_biases is not None
-                                and first_sc.router_biases is not None
-                                and torch.equal(sc.router_biases, first_sc.router_biases)
-                            )
-                        )
-                    )
-                )
+                sidecars_share_identical_pack(first_sc, sc)
                 for _, sc in matched[1:]
             )
             if same_weights:
@@ -944,8 +935,7 @@ class VisitStepSidecarBank:
                     w_gate=first_sc.w_gate,
                     w_up=first_sc.w_up,
                     w_down=first_sc.w_down,
-                    pass_scale=first_sc.pass_scale,
-                    slot_pass_mask=first_sc.slot_pass_scales,
+                    slot_pass_scales=first_sc.slot_pass_scales,
                     post_conv_calibrated=first_sc.post_conv_calibrated,
                     slot_calib_mask=first_sc.slot_calib_mask,
                     router_weights=first_sc.router_weights,
@@ -979,10 +969,8 @@ class VisitStepSidecarBank:
                 offset = 0
                 for p_i, sc in matched:
                     sp = int(sc.w_gate.shape[0])
-                    if sc.slot_pass_scales is not None:
-                        sm[p_i, offset : offset + sp] = sc.slot_pass_scales[p_i]
-                    else:
-                        sm[p_i, offset : offset + sp] = float(sc.pass_scale[p_i])
+                    assert sc.slot_pass_scales is not None
+                    sm[p_i, offset : offset + sp] = sc.slot_pass_scales[p_i]
                     if sc.slot_calib_mask is not None:
                         cm[offset : offset + sp] = sc.slot_calib_mask.to(device=cat_dev, dtype=torch.float32)
                     else:
@@ -1002,8 +990,7 @@ class VisitStepSidecarBank:
                     w_gate=wg_cat,
                     w_up=wu_cat,
                     w_down=wd_cat,
-                    pass_scale=(1.0, 1.0, 1.0),
-                    slot_pass_mask=sm,
+                    slot_pass_scales=sm,
                     post_conv_calibrated=all(sc.post_conv_calibrated for _, sc in matched),
                     slot_calib_mask=cm,
                     router_weights=rw_cat,
@@ -1020,16 +1007,9 @@ class VisitStepSidecarBank:
         dev = existing.w_gate.device
         d_mod = int(existing.w_gate.shape[1])
         sp1, sp2 = int(existing.w_gate.shape[0]), int(incoming.w_gate.shape[0])
-        sm1 = (
-            existing.slot_pass_scales.to(dev)
-            if existing.slot_pass_scales is not None
-            else torch.tensor(existing.pass_scale, dtype=torch.float32, device=dev).unsqueeze(1).expand(3, sp1)
-        )
-        sm2 = (
-            incoming.slot_pass_scales.to(dev)
-            if incoming.slot_pass_scales is not None
-            else torch.tensor(incoming.pass_scale, dtype=torch.float32, device=dev).unsqueeze(1).expand(3, sp2)
-        )
+        assert existing.slot_pass_scales is not None and incoming.slot_pass_scales is not None
+        sm1 = existing.slot_pass_scales.to(dev)
+        sm2 = incoming.slot_pass_scales.to(dev)
         cm1 = (
             existing.slot_calib_mask.to(dev)
             if existing.slot_calib_mask is not None

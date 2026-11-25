@@ -49,7 +49,7 @@ from ..kv_snapshots import (
     crop_tip_exact,
     enforce_no_record_past,
 )
-from ..sidecar_banks import SidecarMoEWrapper
+from ..sidecar_banks import SidecarMoEWrapper, sidecars_share_identical_pack
 from .gpu_deflator import (
     DEFAULT_DEFLATOR_STEM_TOKENS,
     GpuVisit41DeflationStepper,
@@ -944,14 +944,6 @@ def _sample_branch_from_logits(
     return next(b for b in branches if b.token_id == picked_tok_id)
 
 
-def _opt_tensor_equal(a: torch.Tensor | None, b: torch.Tensor | None) -> bool:
-    if a is None and b is None:
-        return True
-    if a is None or b is None:
-        return False
-    return bool(a.shape == b.shape and torch.equal(a, b))
-
-
 @dataclass(slots=True)
 class BatchStepCursor:
     """Single `q_len = 1` decode step demand for one active slot inside `ContinuousStepBatcher`."""
@@ -1032,13 +1024,7 @@ class ContinuousStepBatcher:
                     continue
                 first_sc = matched_sc[0]
                 same_w = len(matched_sc) == len(passes) and all(
-                    torch.equal(sc.w_gate, first_sc.w_gate)
-                    and torch.equal(sc.w_up, first_sc.w_up)
-                    and torch.equal(sc.w_down, first_sc.w_down)
-                    and _opt_tensor_equal(sc.router_weights, first_sc.router_weights)
-                    and _opt_tensor_equal(sc.router_biases, first_sc.router_biases)
-                    and _opt_tensor_equal(sc.router_slot_mask, first_sc.router_slot_mask)
-                    and _opt_tensor_equal(sc.slot_calib_mask, first_sc.slot_calib_mask)
+                    sidecars_share_identical_pack(first_sc, sc)
                     for sc in matched_sc[1:]
                 )
                 eff_span = int(first_sc.w_gate.shape[0]) if same_w else span_sum

@@ -256,6 +256,7 @@ def load_visit48_from_d1_bundle(
     turn_id: int | None = None,
     top_k_coda: int = 5,
     skeleton_path: Path | str | None = None,
+    require_skeleton: bool = False,
 ) -> Visit48SidecarBundle:
     """Reconstruct a `Visit48SidecarBundle` from a `D1` `Parquet ⋈ states.safetensors` bundle,
     using exact `inkling_skeleton.safetensors` `model.norm.weight` + `30 * tanh(z / 30)` Coda-Lens,
@@ -382,6 +383,10 @@ def load_visit48_from_d1_bundle(
     skeleton_dict, resolved_skeleton_path = _resolve_skeleton_dict(
         skeleton_path, bundle_root=root, st_meta=st_meta, d_hidden=d_hidden
     )
+    if require_skeleton and skeleton_dict is None:
+        raise ValueError(
+            f"load_visit48_from_d1_bundle requires inkling_skeleton.safetensors for {root} (require_skeleton=True)"
+        )
     sk_tensors: dict[str, Any] = skeleton_dict["tensors"] if skeleton_dict is not None else {}
 
     # Separate real BPE `token_ids` from sequence cursor positions `tok_indices`:
@@ -475,43 +480,22 @@ def load_visit48_from_d1_bundle(
         coda_lens_mode = "skeleton_norm_lm_head_softcap30"
         coda_source = f"inkling_skeleton({Path(resolved_skeleton_path).name}):model.norm+special_lm_head_softcap30"
     else:
-        # Unverified geometric fallback strictly for skeleton-free synthetic unit tests (`0` fake constants):
-        h_final_dir = F.normalize(hidden_48[-1], dim=-1, eps=1e-8)  # [T, D]
-        h_unit = F.normalize(hidden_48, dim=-1, eps=1e-8)
-        cos_to_final = (h_unit * h_final_dir.unsqueeze(0)).sum(dim=-1).clamp(-1.0, 1.0)
-        recorded_margins = torch.tensor(
-            [
-                float(r["opcode_margin_logits"])
-                if r.get("opcode_margin_logits") is not None
-                else 1.0
-                for r in selected_rows
-            ],
-            dtype=torch.float32,
-        )
+        # Mark Coda-Lens top-k channels & margins explicitly unavailable when `skeleton_dict` is absent
+        # (`0` fabricated `1.0` margins, `0` hardcoded competitor channel IDs):
         coda_top_logits = torch.zeros((n_visits, n_toks, k_coda), dtype=torch.float32)
-        coda_top_logits[:, :, 0] = cos_to_final * recorded_margins.unsqueeze(0)
-        coda_top_ids = torch.zeros((n_visits, n_toks, k_coda), dtype=torch.int32)
-        default_competitors = (
-            CHANNEL_ISA_TOKEN_IDS["respond"],
-            CHANNEL_ISA_TOKEN_IDS["bash"],
-            CHANNEL_ISA_TOKEN_IDS["read"],
-            CHANNEL_ISA_TOKEN_IDS["edit"],
-            CHANNEL_ISA_TOKEN_IDS["rg"],
-            CHANNEL_ISA_TOKEN_IDS["commit"],
-        )
-        for col_i, tid_0 in enumerate(token_ids):
-            coda_top_ids[:, col_i, 0] = int(tid_0)
-            comp_pool = [c for c in default_competitors if c != int(tid_0)]
-            for rank in range(1, k_coda):
-                coda_top_ids[:, col_i, rank] = int(comp_pool[(rank - 1) % len(comp_pool)])
-        u_dla_tok = h_final_dir
-        mid_knew_late_overwrote = _compute_mid_knew_late_overwrote(coda_top_logits[:, :, 0], visit_steps)
-        coda_lens_mode = "unverified_geometric_fallback_no_skeleton"
-        coda_source = "unverified_geometric_fallback_no_skeleton"
+        coda_top_ids = torch.full((n_visits, n_toks, k_coda), -1, dtype=torch.int32)
+        u_dla_tok = torch.zeros((n_toks, d_hidden), dtype=torch.float32)
+        mid_knew_late_overwrote = torch.zeros((n_toks,), dtype=torch.int32)
+        coda_lens_mode = "unavailable_no_skeleton"
+        coda_source = "unavailable_no_skeleton"
 
     # Telescopic sublayer DLA satisfying exact `dla_attn_48 + dla_mlp_48 == <step_delta, u_dla_tok>`:
     total_step_dla = (step_delta * u_dla_tok.unsqueeze(0)).sum(dim=-1).to(torch.float32)
-    if z_source != "approximated_from_hidden_48":
+    if coda_lens_mode == "unavailable_no_skeleton":
+        dla_attn_48 = torch.zeros_like(total_step_dla)
+        dla_mlp_48 = torch.zeros_like(total_step_dla)
+        dla_source = "unavailable_no_skeleton"
+    elif z_source != "approximated_from_hidden_48":
         z_unscaled_rows: list[torch.Tensor] = []
         for v_row, v_step in enumerate(visit_steps):
             l_idx = _visit_to_layer_idx(v_step)
@@ -601,27 +585,11 @@ def load_visit48_from_d1_bundle(
                     msg_gate_norms[v_row, :, ch_i] = gated_m.norm(dim=-1)
                 else:
                     msg_gate_norms[v_row, :, ch_i] = msg_c.norm(dim=-1)
-        elif prev_same_step in step_to_row:
-            prev_r = step_to_row[prev_same_step]
-            h_diff_l2 = (hidden_48[v_row] - hidden_48[prev_r]).norm(dim=-1)
-            z_diff_l2 = (z_pre_mlp_48[v_row] - z_pre_mlp_48[prev_r]).norm(dim=-1)
-            msg_gate_norms[v_row, :, 0] = h_diff_l2
-            msg_gate_norms[v_row, :, 1] = h_diff_l2
-            msg_gate_norms[v_row, :, 2] = h_diff_l2
-            msg_gate_norms[v_row, :, 3] = z_diff_l2
-            if prev_blk_step in step_to_row and prev_l17_step in step_to_row:
-                b_u = F.normalize(hidden_48[step_to_row[prev_blk_step]], dim=-1, eps=1e-8)
-                p_u = F.normalize(hidden_48[step_to_row[prev_l17_step]], dim=-1, eps=1e-8)
-                cur_u = F.normalize(hidden_48[v_row], dim=-1, eps=1e-8)
-                pair_scores = torch.stack(
-                    [(cur_u * b_u).sum(dim=-1), (cur_u * p_u).sum(dim=-1)], dim=-1
-                )
-                msg_beta23[v_row] = F.softmax(pair_scores, dim=-1).unsqueeze(1).expand(-1, 4, -1)
 
     msg_source = (
         "skeleton_message_attn_res_and_controllers"
         if has_skeleton_msg
-        else "unverified_inter_pass_delta_fallback"
+        else "unavailable_no_skeleton"
     )
 
     # ── 3. Exact `5`-Tower `BlockAttnRes` Softmax (`mlp_input.query` / `final_input.query`) ──
@@ -636,6 +604,8 @@ def load_visit48_from_d1_bundle(
             if is_final_v
             else f"model.layers.{l_idx}.mlp_input.norm.weight"
         )
+        if skeleton_dict is None or q_key not in sk_tensors:
+            continue
 
         cand_steps = [
             5 if v_step > 5 else None,
@@ -653,17 +623,11 @@ def load_visit48_from_d1_bundle(
         tower_tensors.append(hidden_48[v_row])
         stacked_towers = torch.stack(tower_tensors, dim=1)  # [T, n_active, D]
 
-        if skeleton_dict is not None and q_key in sk_tensors:
-            has_skeleton_blk = True
-            normed_t = _apply_rmsnorm(stacked_towers, sk_tensors.get(n_key))
-            q_vec = sk_tensors[q_key].float().reshape(-1, d_hidden)[0]
-            logits_t = torch.matmul(normed_t, q_vec) * (d_hidden**-0.5)
-            weights_t = F.softmax(logits_t, dim=-1)
-        else:
-            normed_t = F.normalize(stacked_towers, dim=-1, eps=1e-8)
-            z_q = F.normalize(z_pre_mlp_48[v_row], dim=-1, eps=1e-8)
-            logits_t = torch.einsum("td,tkd->tk", z_q, normed_t) * (d_hidden**0.5)
-            weights_t = F.softmax(logits_t, dim=-1)
+        has_skeleton_blk = True
+        normed_t = _apply_rmsnorm(stacked_towers, sk_tensors.get(n_key))
+        q_vec = sk_tensors[q_key].float().reshape(-1, d_hidden)[0]
+        logits_t = torch.matmul(normed_t, q_vec) * (d_hidden**-0.5)
+        weights_t = F.softmax(logits_t, dim=-1)
 
         for local_i, canonical_slot in enumerate(active_slots):
             block_alpha[v_row, :, canonical_slot] = weights_t[:, local_i]
@@ -671,7 +635,7 @@ def load_visit48_from_d1_bundle(
     block_source = (
         "skeleton_block_attn_res_queries"
         if has_skeleton_blk
-        else "unverified_geometric_softmax_fallback"
+        else "unavailable_no_skeleton"
     )
 
     # ── 4. Router top-8 indices (`255 -> -1`) & `SoftcappedSwiGLU + ShortConv` 2-hop receptor ──
@@ -887,12 +851,14 @@ def load_visit48_from_d1_bundle(
         "hidden_48_source": hidden_source,
         "z_pre_mlp_source": z_source,
         "coda_lens_source": coda_source,
+        "coda_top_k_available": "false" if coda_lens_mode == "unavailable_no_skeleton" else "true",
         "dla_source": dla_source,
-        "atp_source": "step_delta_dla_projection",
+        "atp_source": "step_delta_dla_projection" if coda_lens_mode != "unavailable_no_skeleton" else "unavailable_no_skeleton",
         "msg_gate_source": msg_source,
         "router_source": router_source,
         "block_alpha_source": block_source,
         "l23_attn_source": l23_source,
+        "attn_spans_available": "true" if global_gqa_span_attn is not None else "false",
         "mid_knew_late_overwrote_count": str(int(mid_knew_late_overwrote.sum().item())),
     }
     return Visit48SidecarBundle(
@@ -917,6 +883,7 @@ def load_visit48_sidecar(
     turn_id: int | None = None,
     top_k_coda: int = 5,
     skeleton_path: Path | str | None = None,
+    require_skeleton: bool = False,
 ) -> Visit48SidecarBundle:
     """Load a `portia-inkling-visit48-v1` `.safetensors` sidecar OR auto-dispatch a `D1` bundle."""
     from safetensors import safe_open
@@ -931,6 +898,7 @@ def load_visit48_sidecar(
                 turn_id=turn_id,
                 top_k_coda=top_k_coda,
                 skeleton_path=skeleton_path,
+                require_skeleton=require_skeleton,
             )
         raise FileNotFoundError(
             f"Directory {sidecar_path} does not contain both anchors.parquet and states.safetensors"
@@ -947,6 +915,7 @@ def load_visit48_sidecar(
             turn_id=turn_id,
             top_k_coda=top_k_coda,
             skeleton_path=skeleton_path,
+            require_skeleton=require_skeleton,
         )
 
     tensors: dict[str, Any] = {}
@@ -965,6 +934,7 @@ def load_visit48_sidecar(
                 turn_id=turn_id,
                 top_k_coda=top_k_coda,
                 skeleton_path=skeleton_path,
+                require_skeleton=require_skeleton,
             )
         for key in reader.keys():
             tensors[key] = reader.get_tensor(key)

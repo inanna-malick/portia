@@ -166,6 +166,7 @@ def compute_patchscopes_and_dla_lens(
     dla_attn = bundle.tensors["dla_attn_48"].float()
     dla_mlp = bundle.tensors["dla_mlp_48"].float()
 
+    coda_available = True
     if unembed_weight is not None and unembed_weight.ndim == 2:
         hidden = bundle.tensors["hidden_48"].float()
         rms = torch.rsqrt(hidden.square().mean(dim=-1, keepdim=True) + 1e-6)
@@ -177,7 +178,11 @@ def compute_patchscopes_and_dla_lens(
         k_eff = min(2, int(proj.shape[-1]))
         vals, idxs = torch.topk(proj, k=k_eff, dim=-1)
         margin_grid = (vals[..., 0] - vals[..., 1] if k_eff > 1 else vals[..., 0]).cpu().numpy()
-        top1_ids = idxs[..., 0].cpu().numpy()
+        top1_ids: Any = idxs[..., 0].cpu().numpy()
+    elif bundle.coda_lens_mode == "unavailable_no_skeleton" or bool((top_ids < 0).all().item()):
+        coda_available = False
+        margin_grid = np.zeros(tuple(top_logits.shape[:2]), dtype=np.float32)
+        top1_ids = None
     else:
         k_eff = int(top_logits.shape[-1])
         margin_grid = (
@@ -209,8 +214,10 @@ def compute_patchscopes_and_dla_lens(
         "visit_labels": _visit_labels(bundle.visit_steps),
         "token_labels": _clean_token_labels(bundle.token_pieces),
         "coda_lens_mode": bundle.coda_lens_mode,
+        "coda_available": coda_available,
         "margin_grid": margin_grid,
         "top1_ids": top1_ids,
+        "top_k_ids": None if not coda_available else top_ids.cpu().numpy(),
         "mid_knew_late_overwrote_mask": mkl_mask,
         "mid_knew_late_overwrote_indices": mkl_indices,
         "dla_attn_48": dla_attn.cpu().numpy(),
@@ -313,6 +320,8 @@ def compute_global_gqa_source_span_and_receptor_lens(
 
     span_names = ["GoalClause", "PrevEdits(CW-2)", "LiveTraceback", "SinkProj"]
     if "global_gqa_span_attn" in bundle.tensors:
+        attn_spans_available = True
+        attn_spans_status = "ok"
         # [8, H, T, 4]
         g_span = bundle.tensors["global_gqa_span_attn"].float().cpu().numpy()
         n_gv, n_heads, _, _ = g_span.shape
@@ -341,26 +350,12 @@ def compute_global_gqa_source_span_and_receptor_lens(
         head_span_grid = np.stack(dla_src_rows, axis=0) if dla_src_rows else np.zeros((1, 4), dtype=np.float32)
         cw2_minus_goal_by_visit = (g_span[:, :, focus_col, 1] - g_span[:, :, focus_col, 0]).mean(axis=1) if n_toks > 0 else np.zeros((n_gv,), dtype=np.float32)
     else:
-        # Reconstruct from `l23_clause_attn` `[H, T, T + 1]` when only L23 sidecar span tensor is present:
-        l23 = bundle.tensors["l23_clause_attn"].float().cpu().numpy()
-        n_heads = int(l23.shape[0])
-        v47_dla = float(dla_attn[step_to_row[47], focus_col]) if (47 in step_to_row and n_toks > 0) else 1.0
-        scale = abs(v47_dla) if abs(v47_dla) > 1e-5 else 1.0
-        dla_src_rows = []
-        row_labels = []
-        for h_i in range(n_heads):
-            row_t = l23[h_i, focus_col] if n_toks > 0 else np.zeros((1,), dtype=np.float32)
-            sink_m = float(row_t[-1]) if row_t.size > 0 else 0.0
-            causal = row_t[:-1]
-            goal_m = float(causal[: max(1, len(causal) // 3)].sum()) if len(causal) > 0 else 0.0
-            cw2_m = float(causal[max(1, len(causal) // 3) : max(1, (2 * len(causal)) // 3)].sum()) if len(causal) > 1 else 0.0
-            tb_m = float(causal[max(1, (2 * len(causal)) // 3) :].sum()) if len(causal) > 2 else 0.0
-            dla_src_rows.append(
-                np.array([goal_m * scale, -cw2_m * scale, tb_m * scale, -0.5 * sink_m * scale], dtype=np.float32)
-            )
-            row_labels.append(f"v47(23).H{h_i:02d}")
-        head_span_grid = np.stack(dla_src_rows, axis=0) if dla_src_rows else np.zeros((1, 4), dtype=np.float32)
-        cw2_minus_goal_by_visit = np.zeros((len(GLOBAL_GQA_VISITS),), dtype=np.float32)
+        # Never synthesize 1/3, 2/3 positional span splits when `attn_spans` was not recorded:
+        attn_spans_available = False
+        attn_spans_status = "attention spans unavailable"
+        head_span_grid = np.full((1, 4), np.nan, dtype=np.float32)
+        row_labels = ["attention spans unavailable"]
+        cw2_minus_goal_by_visit = np.full((len(GLOBAL_GQA_VISITS),), np.nan, dtype=np.float32)
 
     if "receptor_visit_48" in bundle.tensors:
         rec_grid = bundle.tensors["receptor_visit_48"].float().cpu().numpy()
@@ -370,6 +365,8 @@ def compute_global_gqa_source_span_and_receptor_lens(
 
     return {
         "focus_token_index": focus_col,
+        "attn_spans_available": attn_spans_available,
+        "attn_spans_status": attn_spans_status,
         "head_span_grid": head_span_grid,
         "head_row_labels": row_labels,
         "span_names": span_names,

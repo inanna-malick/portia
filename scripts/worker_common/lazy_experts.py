@@ -187,8 +187,31 @@ class LazyExpertLruCache:
         if old is not None:
             self.used_bytes -= old[2]
 
-        entry_bytes = int(gate_up.numel() * gate_up.element_size() + down.numel() * down.element_size())
-        if self.max_bytes <= 0 or entry_bytes > self.max_bytes:
+        gu_logical_bytes = int(gate_up.numel() * gate_up.element_size())
+        dn_logical_bytes = int(down.numel() * down.element_size())
+        if self.max_bytes <= 0 or (gu_logical_bytes + dn_logical_bytes) > self.max_bytes:
+            return
+
+        gate_up_unaliased = (
+            gate_up.detach().clone()
+            if int(gate_up.untyped_storage().nbytes()) > gu_logical_bytes or not gate_up.is_contiguous()
+            else gate_up.detach()
+        )
+        down_unaliased = (
+            down.detach().clone()
+            if int(down.untyped_storage().nbytes()) > dn_logical_bytes or not down.is_contiguous()
+            else down.detach()
+        )
+        if (
+            gu_logical_bytes > 0
+            and gate_up_unaliased.untyped_storage().data_ptr() == down_unaliased.untyped_storage().data_ptr()
+        ):
+            down_unaliased = down_unaliased.clone()
+
+        entry_bytes = int(
+            gate_up_unaliased.untyped_storage().nbytes() + down_unaliased.untyped_storage().nbytes()
+        )
+        if entry_bytes > self.max_bytes:
             return
 
         while self._entries and self.used_bytes + entry_bytes > self.max_bytes:
@@ -196,7 +219,7 @@ class LazyExpertLruCache:
             self.used_bytes -= evicted_bytes
             self.evictions += 1
 
-        self._entries[key] = (gate_up, down, entry_bytes)
+        self._entries[key] = (gate_up_unaliased, down_unaliased, entry_bytes)
         self.used_bytes += entry_bytes
 
     def invalidate(self, layer_idx: int, expert_idx: int) -> None:
@@ -531,15 +554,17 @@ class MmapLazyCompressedExperts(nn.Module):
             miss_ids.append(e)
 
         if miss_ids:
+            multi_miss = len(miss_ids) > 1
             deq_gu = self._dequantize_proj_batch(miss_ids, is_down=False, device=device)
             deq_dn = self._dequantize_proj_batch(miss_ids, is_down=True, device=device)
             for m_idx, (pos, e) in enumerate(zip(miss_positions, miss_ids)):
-                gu_e = deq_gu[m_idx]
-                dn_e = deq_dn[m_idx]
+                gu_e = deq_gu[m_idx].clone() if multi_miss else deq_gu.squeeze(0).clone()
+                dn_e = deq_dn[m_idx].clone() if multi_miss else deq_dn.squeeze(0).clone()
                 if e not in self._gate_up_overlays and e not in self._down_overlays:
                     self._cache.put(self.layer_idx, e, gu_e, dn_e)
                 gu_slots[pos] = self._gate_up_overlays.get(e, gu_e)
                 dn_slots[pos] = self._down_overlays.get(e, dn_e)
+            del deq_gu, deq_dn
 
         uniq_gu = torch.stack([t for t in gu_slots if t is not None], dim=0).contiguous()
         uniq_dn = torch.stack([t for t in dn_slots if t is not None], dim=0).contiguous()

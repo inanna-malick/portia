@@ -3,16 +3,19 @@ zero-RoPE `4`-token `ShortConv`-collared KV splicer (`ADR-08`, `ADR-09`, `ADR-10
 from __future__ import annotations
 
 from collections import OrderedDict
+from collections.abc import Sequence
 import copy
 from dataclasses import dataclass, field
+import hashlib
 from typing import Any
 
 import torch
 
 from worker_common.banks import (
-     BASE_BANK,
+    BASE_BANK,
     INKLING_2_MINI_3PASS,
     RecurrentLoopTopology,
+    normalize_bank_key,
     visit_to_cache_idx,
 )
 from worker_common.inkling_loop_pass import (
@@ -860,3 +863,13 @@ def coalesce_bank_token_pairs(pairs: list[tuple[str, int]]) -> list[tuple[str, l
         else:
             out.append((bank, [int(tid)]))
     return out
+
+
+def compute_token_pair_prefix_sha256(pairs: Sequence[tuple[Any, int]]) -> str:
+    """Compute the canonical 64-char lowercase hex SHA-256 over `(bank, token_id)` pairs using
+    UTF-8 `"<canonical_bank_key>\\t<token_id_decimal>\\n"` line framing (`[]` -> `sha256(b"")`)."""
+    hasher = hashlib.sha256()
+    for raw_bank, raw_tid in pairs:
+        canon_bank = normalize_bank_key(raw_bank)
+        hasher.update(f"{canon_bank}\t{int(raw_tid)}\n".encode("utf-8"))
+    return hasher.hexdigest()
