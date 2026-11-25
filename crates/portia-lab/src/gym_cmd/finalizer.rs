@@ -50,10 +50,11 @@ pub const PREINIT_GIT_EXCLUDE_PATTERNS: [&str; 17] = [
 const WORKSPACE_BASE_RESET_SCRIPT: &str = r#"
 set -eu
 BASE_REV="$1"
-shift
+CTL_ROOT="$2"
+shift 2
 git config --global --add safe.directory "$PWD" >/dev/null 2>&1 || true
 if [ -n "$BASE_REV" ]; then
-  rm -rf .jj .exo_workspaces /tmp/exo_ctl
+  rm -rf .jj .exo_workspaces "$CTL_ROOT"
   git checkout -f "$BASE_REV" >/dev/null 2>&1
   git reset --hard "$BASE_REV" >/dev/null 2>&1
   git clean -fd -e node_modules -e '**/node_modules' -e .venv -e venv >/dev/null 2>&1
@@ -132,6 +133,7 @@ rm -f .jj/exo_head_tree.tar
 const CLEAN_PATCH_EXPORT_SCRIPT: &str = r#"
 set -eu
 BASE_REV="${1:-}"
+CTL_ROOT="${2:-}"
 git config --global --add safe.directory "$PWD" >/dev/null 2>&1 || true
 GIT_DIR=$(git rev-parse --git-dir)
 if [ -z "$BASE_REV" ]; then
@@ -285,12 +287,12 @@ else
   PATCH_ORIGIN="tier2_fallback"
 fi
 
-if [ ! -s "$ROOT_PATCH" ] && { [ -d .exo_workspaces ] || [ -d /tmp/exo_ctl ]; }; then
+if [ ! -s "$ROOT_PATCH" ] && { [ -d .exo_workspaces ] || { [ -n "$CTL_ROOT" ] && [ -d "$CTL_ROOT/ws" ]; }; }; then
   TMP_SALVAGE=$(mktemp -d)
   if git worktree add --detach --quiet "$TMP_SALVAGE" "$BASE_REV" >/dev/null 2>&1; then
     SALVAGED_ANY=0
     CHILD_PATCH=$(mktemp)
-    for CHILD_DIR in .exo_workspaces/* /tmp/exo_ctl/* /tmp/exo_ctl/workspaces/*; do
+    for CHILD_DIR in .exo_workspaces/* ${CTL_ROOT:+"$CTL_ROOT"/ws/*}; do
       [ -d "$CHILD_DIR" ] || continue
       extract_workspace_patch "$CHILD_DIR" "$CHILD_PATCH" || true
       if [ -s "$CHILD_PATCH" ] && git -C "$TMP_SALVAGE" apply --check "$CHILD_PATCH" >/dev/null 2>&1; then
@@ -411,11 +413,13 @@ pub fn reset_local_git_workspace_to_base_rev(
     workspace_root: &Path,
     base_git_rev: &str,
 ) -> Result<String, GymFinalizerError> {
-    let mut args = Vec::with_capacity(4 + PREINIT_GIT_EXCLUDE_PATTERNS.len());
+    let ctl_root = portia_exo::sandbox::exo_control_root_for_repo(workspace_root);
+    let mut args = Vec::with_capacity(5 + PREINIT_GIT_EXCLUDE_PATTERNS.len());
     args.push("-c".to_string());
     args.push(WORKSPACE_BASE_RESET_SCRIPT.to_string());
     args.push("exo-preinit-local".to_string());
     args.push(base_git_rev.trim().to_string());
+    args.push(ctl_root.display().to_string());
     for pat in PREINIT_GIT_EXCLUDE_PATTERNS {
         args.push(pat.to_string());
     }
@@ -479,7 +483,8 @@ pub async fn reset_container_workspace_to_base_rev(
     workdir: &str,
     base_git_rev: &str,
 ) -> Result<String, GymFinalizerError> {
-    let mut cmd_args = Vec::with_capacity(7 + PREINIT_GIT_EXCLUDE_PATTERNS.len());
+    let ctl_root = portia_exo::sandbox::exo_control_root_for_repo(Path::new(workdir));
+    let mut cmd_args = Vec::with_capacity(8 + PREINIT_GIT_EXCLUDE_PATTERNS.len());
     cmd_args.extend([
         "exec".to_string(),
         "-w".to_string(),
@@ -490,6 +495,7 @@ pub async fn reset_container_workspace_to_base_rev(
         WORKSPACE_BASE_RESET_SCRIPT.to_string(),
         "exo-preinit".to_string(),
         base_git_rev.trim().to_string(),
+        ctl_root.display().to_string(),
     ]);
     for pat in PREINIT_GIT_EXCLUDE_PATTERNS {
         cmd_args.push(pat.to_string());
@@ -585,12 +591,14 @@ fn export_clean_local_patch(
     workspace_root: &Path,
     base_git_rev: &str,
 ) -> Result<(Vec<u8>, bool), GymFinalizerError> {
+    let ctl_root = portia_exo::sandbox::exo_control_root_for_repo(workspace_root);
     let out = std::process::Command::new("sh")
         .args([
             "-c",
             CLEAN_PATCH_EXPORT_SCRIPT,
             "exo-local-patch",
             base_git_rev,
+            &ctl_root.display().to_string(),
         ])
         .current_dir(workspace_root)
         .stdin(Stdio::null())
@@ -620,6 +628,8 @@ pub(crate) async fn export_clean_container_patch(
     workdir: &str,
     base_git_rev: &str,
 ) -> Result<(Vec<u8>, bool), GymFinalizerError> {
+    let ctl_root = portia_exo::sandbox::exo_control_root_for_repo(Path::new(workdir));
+    let ctl_str = ctl_root.display().to_string();
     let fut = Command::new("docker")
         .args([
             "exec",
@@ -631,6 +641,7 @@ pub(crate) async fn export_clean_container_patch(
             CLEAN_PATCH_EXPORT_SCRIPT,
             "exo-salvage",
             base_git_rev,
+            &ctl_str,
         ])
         .kill_on_drop(true)
         .stdin(Stdio::null())

@@ -477,15 +477,11 @@ impl<P: GuestExecPort> FlightSession<P> {
         let kv_prefix = format!("flight_{fid}");
         let max_turns = resource_profile.breakpoints.catastrophe_max_turns.max(1);
         let sched_cfg = ActorSchedulerConfig {
-            max_tree_depth: resource_profile.max_tree_depth,
-            max_concurrent_gpu_slots: resource_profile.max_concurrent_gpu_slots,
-            max_children_per_fork: resource_profile.max_children_per_fork,
             max_total_turns: max_turns,
-            soft_fold_context_tokens: resource_profile.soft_fold_context_tokens,
-            hard_fold_context_tokens: resource_profile.hard_fold_context_tokens,
             kv_slot_prefix: Some(kv_prefix.clone()),
             capture_bundle_dir: Some(run_dir_buf.join("bundle")),
             capture_anchor_kinds: vec![ExoAnchorKind::CotEndHandoff],
+            ..ActorSchedulerConfig::from_resource_profile(resource_profile.clone())
         };
 
         let eff_seed = seed.unwrap_or(DEFAULT_VAULT_SPLIT_SEED);

@@ -392,19 +392,16 @@ where
 {
     let prior_offset = u32::try_from(state.turn_records.len()).unwrap_or(0);
     let remaining_turns = state.max_turns.saturating_sub(prior_offset).max(1);
-    let mut sched_policy = state.resource_profile.breakpoints.clone();
-    sched_policy.catastrophe_max_turns = remaining_turns;
+    let mut resume_profile = state.resource_profile.clone();
+    resume_profile.breakpoints.catastrophe_max_turns = remaining_turns;
+    let sched_policy = resume_profile.breakpoints.clone();
 
     let sched_cfg = ActorSchedulerConfig {
-        max_tree_depth: state.resource_profile.max_tree_depth,
-        max_concurrent_gpu_slots: state.resource_profile.max_concurrent_gpu_slots,
-        max_children_per_fork: state.resource_profile.max_children_per_fork,
         max_total_turns: remaining_turns,
-        soft_fold_context_tokens: state.resource_profile.soft_fold_context_tokens,
-        hard_fold_context_tokens: state.resource_profile.hard_fold_context_tokens,
         kv_slot_prefix: Some(format!("{}_r{prior_offset}", state.kv_slot_prefix)),
         capture_bundle_dir: Some(state.bundle_dir()),
         capture_anchor_kinds: vec![ExoAnchorKind::CotEndHandoff],
+        ..ActorSchedulerConfig::from_resource_profile(resume_profile)
     };
 
     let goal_md = build_resume_goal_markdown(state);
