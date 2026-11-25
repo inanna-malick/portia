@@ -120,9 +120,13 @@ for line in sys.stdin:
 "#,
     );
 
-    let driver = LiveSqlSessionDriver::open(&db_path, 100)
-        .unwrap()
-        .with_yolo(true);
+    let driver = LiveSqlSessionDriver::open_with_policy(
+        &db_path,
+        portia_core::SessionWritePolicy::YoloWrites {
+            max_write_rows: std::num::NonZeroUsize::new(100).unwrap(),
+        },
+    )
+    .unwrap();
     let initial_schema = driver.inspect_schema().unwrap();
     assert_eq!(initial_schema[0].row_count, 1);
 
@@ -243,9 +247,13 @@ for line in sys.stdin:
 "#,
     );
 
-    let driver = LiveSqlSessionDriver::open(&db_path, 100)
-        .unwrap()
-        .with_yolo(true);
+    let driver = LiveSqlSessionDriver::open_with_policy(
+        &db_path,
+        portia_core::SessionWritePolicy::YoloWrites {
+            max_write_rows: std::num::NonZeroUsize::new(100).unwrap(),
+        },
+    )
+    .unwrap();
     let schema = driver.inspect_schema().unwrap();
     let tui_state = TwoPaneTuiState::new(
         db_path.display().to_string(),

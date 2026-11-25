@@ -16,13 +16,16 @@ pub use portia_tui as tui;
 pub use cli_commands::{
     build_local_lab_capture_py_args, canonical_exo_isa_rewrite_specs,
     format_human_readable_session_events, inkling_subcommand, parse_fingerprint_dtype,
-    parse_repl_command, parse_skeleton_surgery_spec_file, read_interactive_ask_reply_from_reader,
-    read_interactive_ask_reply_from_reader_with_mode, run_inkling_compile_d1_bundle,
-    run_inkling_extract_skeleton, run_inkling_patch_alcoves,
+    parse_inkling_visit_step, parse_repl_command, parse_skeleton_surgery_spec_file,
+    parse_wire_bank_key_cli, read_interactive_ask_reply_from_reader,
+    read_interactive_ask_reply_from_reader_with_mode, run_fingerprint,
+    run_inkling_compile_d1_bundle, run_inkling_extract_skeleton, run_inkling_patch_alcoves,
     run_inkling_patch_alcoves_from_d1_bundle, run_inkling_simulate_skeleton, session_subcommand,
-    spawn_configured_worker, Cli, Commands, InklingAlcoveCliSpec, InklingFullStackManifestSpec,
+    spawn_configured_worker, AlcovePatchReceipt, CartridgeFingerprintSummary,
+    CartridgeManifestTopologyKind, Cli, Commands, D1AlcovePatchReceipt, ExportBankSelection,
+    FingerprintReceipt, InklingAlcoveCliSpec, InklingFullStackManifestSpec, InklingLabBackend,
     InklingLayerRouterSpec, InklingManifestObligationSpec, InklingSubcommand, LineInputFrontend,
-    ReplCommand, SessionSubcommand, WorkerRuntimeArgs,
+    ReplCommand, SessionSubcommand, TokenizerPatchOutcome, WorkerRuntimeArgs,
 };
 #[cfg(feature = "tui")]
 pub use cli_commands::{execute_session_command, SessionRenderMode};

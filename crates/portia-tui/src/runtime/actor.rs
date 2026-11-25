@@ -95,8 +95,7 @@ pub fn spawn_session_actor(
     canned_ask_reply: Option<String>,
 ) -> SessionActorHandle {
     tui_state.is_streaming = false;
-    tui_state.read_only = driver.is_read_only();
-    tui_state.yolo = driver.is_yolo();
+    tui_state.write_policy = driver.write_policy();
     let initial_state = tui_state.clone();
 
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<UiToWorkerMsg>();

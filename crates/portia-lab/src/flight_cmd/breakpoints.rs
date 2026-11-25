@@ -1,5 +1,6 @@
 //! Interactive `FlightBreakpointPolicy` parser and per-turn breakpoint evaluator (`0` I/O).
 
+use portia_core::coords::GlobalStep;
 use portia_core::exo::FlightBreakpointPolicy;
 use portia_exo::scheduler::ActorTurnStreamRecord;
 use portia_exo::WorktreePosture;
@@ -11,28 +12,34 @@ use serde::{Deserialize, Serialize};
 pub enum FlightPauseReason {
     /// Whitened `Visit-41` lag-4 cosine exceeded `rut_v41_cos_threshold` or consecutive bounces >= 2.
     RutDetected {
-        global_step: u32,
+        global_step: GlobalStep,
         v41_cos: Option<f32>,
         consecutive_bounces: u32,
     },
     /// `L23` (`v47`) post-sink goal-clause attention dropped (`prev - cur >= 0.15`, `cur <= 0.45 * prev`, or `cur < 0.05`).
     ClauseAttnDrop {
-        global_step: u32,
+        global_step: GlobalStep,
         prev_min_clause: f32,
         cur_min_clause: f32,
     },
     /// Turn truncated or hit context-fold ceiling.
-    Truncated { global_step: u32 },
+    Truncated { global_step: GlobalStep },
     /// Actor entered `WorktreePosture::VerifiedDiff` before terminal `Respond`.
-    VerifiedDiffReady { global_step: u32 },
+    VerifiedDiffReady { global_step: GlobalStep },
     /// Periodic sanity checkpoint (`--pause-every N`).
-    PeriodicCheckpoint { global_step: u32, every_turns: u32 },
+    PeriodicCheckpoint {
+        global_step: GlobalStep,
+        every_turns: u32,
+    },
     /// Operator-requested `--steps` slice completed.
     StepSliceCompleted { executed_steps: u32 },
     /// Root actor reached terminal `Responded` / `Escalated`.
-    RootCompleted { global_step: u32 },
+    RootCompleted { global_step: GlobalStep },
     /// Reached `max_turns` or `catastrophe_max_turns` ceiling.
-    TurnCeilingReached { global_step: u32, ceiling: u32 },
+    TurnCeilingReached {
+        global_step: GlobalStep,
+        ceiling: u32,
+    },
 }
 
 impl FlightPauseReason {
@@ -126,7 +133,7 @@ pub fn evaluate_turn_breakpoint(
     history_before_cur: &[ActorTurnStreamRecord],
     cur_turn: &ActorTurnStreamRecord,
 ) -> Option<FlightPauseReason> {
-    let step_no = cur_turn.global_step;
+    let step_no = GlobalStep::new(cur_turn.global_step);
 
     if policy.break_on_rut {
         let mut consecutive_bounces = u32::from(!cur_turn.outcome_ok);
@@ -191,7 +198,10 @@ pub fn evaluate_turn_breakpoint(
     }
 
     if policy.pause_every_turns > 0
-        && step_no.saturating_add(1).is_multiple_of(policy.pause_every_turns)
+        && step_no
+            .get()
+            .saturating_add(1)
+            .is_multiple_of(policy.pause_every_turns)
     {
         return Some(FlightPauseReason::PeriodicCheckpoint {
             global_step: step_no,

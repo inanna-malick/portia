@@ -10,7 +10,7 @@ use portia_compiler::inkling::{
 };
 use portia_core::coords::{LoopSiteCoord, VisitIndex};
 use portia_core::exo::{
-    ExoAnchorKind, ExoChannel, ExoDeflatedSiblingsRequest, ExoIsaBranchSpec,
+    D1ExperimentArm, ExoAnchorKind, ExoChannel, ExoDeflatedSiblingsRequest, ExoIsaBranchSpec,
     ParquetSafetensorsBundlePaths, SnapshotId, Visit41DeflationWireSpec,
     DEFAULT_DEFLATED_SIBLING_GAMMA, DEFAULT_DEFLATED_SIBLING_STEM_TOKENS,
     INKLING_NATURAL_VOCAB_LIMIT, MAX_DEFLATED_SIBLINGS, TOK_CONTENT_THINKING, TOK_END_MESSAGE,
@@ -31,8 +31,8 @@ use portia_runtime::{CaptureRequest, CaptureValues, WorkerFatalError, WorkerTran
 use serde::{Deserialize, Serialize};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Row, SqlitePool};
-use std::future::Future;
 use std::io::Write;
+use std::ops::AsyncFnMut;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::OnceLock;
@@ -223,7 +223,8 @@ impl GymTraceDeck {
         self.sqlite_pool.as_ref()
     }
 
-    /// Register the start of an episode in `exo_episodes`.
+    /// Register the start of an episode in `exo_episodes` (idempotent when `exo_turns` already
+    /// references `episode_id` via `FOREIGN KEY`).
     pub async fn begin_episode(&self, row: &ExoEpisodeRow) -> Result<(), GymError> {
         let Some(pool) = &self.sqlite_pool else {
             return Ok(());
@@ -231,10 +232,15 @@ impl GymTraceDeck {
         let seed_i64 = i64::from_ne_bytes(row.base_seed.to_ne_bytes());
         sqlx::query(
             r#"
-            INSERT OR REPLACE INTO exo_episodes (
+            INSERT INTO exo_episodes (
                 episode_id, task_id, model, suite, base_git_rev, base_seed,
                 started_unix_ms, turns_executed, final_posture, reward, verdict
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+            ON CONFLICT(episode_id) DO UPDATE SET
+                turns_executed = MAX(exo_episodes.turns_executed, excluded.turns_executed),
+                final_posture = COALESCE(excluded.final_posture, exo_episodes.final_posture),
+                reward = COALESCE(excluded.reward, exo_episodes.reward),
+                verdict = COALESCE(excluded.verdict, exo_episodes.verdict)
             "#,
         )
         .bind(&row.episode_id)
@@ -497,15 +503,14 @@ pub fn extract_jj_milestones_from_turns(
 /// Bisect `milestones` in `O(log_2 M)` `jj op restore` hops to isolate the exact first milestone
 /// where `holds_at_milestone` flips from `true` to `false`, restoring the original tip `jj_op_id`
 /// on exit (`Spec 02 §3.1`).
-pub async fn bisect_jj_milestones<P, F, Fut>(
+pub async fn bisect_jj_milestones<P, F>(
     sandbox: &mut JjSandbox<P>,
     milestones: &[JjMilestoneNode],
     mut holds_at_milestone: F,
 ) -> Result<JjBisectOutcome, GymError>
 where
     P: GuestExecPort,
-    F: FnMut(&JjMilestoneNode, &Path) -> Fut,
-    Fut: Future<Output = Result<bool, GymError>>,
+    F: AsyncFnMut(&mut JjSandbox<P>, &JjMilestoneNode) -> Result<bool, GymError>,
 {
     if milestones.is_empty() {
         return Ok(JjBisectOutcome {
@@ -516,14 +521,13 @@ where
     }
 
     let tip_digest = sandbox.tracked_tree_digest().await?;
-    let ws_root = sandbox.port().workspace_root().to_path_buf();
     let mut probes = 0usize;
 
     let mut eval_idx = async |idx: usize, sb: &mut JjSandbox<P>| -> Result<bool, GymError> {
         let node = &milestones[idx];
         sb.rewind_to_op(&node.jj_op_id).await?;
         probes += 1;
-        holds_at_milestone(node, &ws_root).await
+        holds_at_milestone(sb, node).await
     };
 
     // Check tail milestone first: if even the tail passes, zero regression occurred!
@@ -927,9 +931,8 @@ pub struct SiblingMiningReceipt {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn grade_completed_sibling_turn<P, F, Fut>(
+async fn grade_completed_sibling_turn<P, F>(
     sandbox: &mut JjSandbox<P>,
-    ws_root: &Path,
     tip_jj_op_id: &str,
     pre_turn_jj_op_id: &str,
     turn_id: TurnId,
@@ -946,8 +949,14 @@ async fn grade_completed_sibling_turn<P, F, Fut>(
 ) -> Result<MinedSiblingRollout, GymError>
 where
     P: GuestExecPort,
-    F: FnMut(usize, ExoChannel, Option<ExoToolCall>, String, Option<ExoToolOutcome>, PathBuf) -> Fut,
-    Fut: Future<Output = Result<bool, GymError>>,
+    F: AsyncFnMut(
+        &mut JjSandbox<P>,
+        usize,
+        ExoChannel,
+        Option<ExoToolCall>,
+        String,
+        Option<ExoToolOutcome>,
+    ) -> Result<bool, GymError>,
 {
     sandbox.rewind_to_op(pre_turn_jj_op_id).await?;
 
@@ -985,12 +994,12 @@ where
         };
 
     let passed = match evaluate_sibling(
+        sandbox,
         sib_idx,
         completed.mode,
         parsed_call_opt,
         completed.action.raw_payload.clone(),
         tool_outcome_opt,
-        ws_root.to_path_buf(),
     )
     .await
     {
@@ -1040,10 +1049,10 @@ where
 /// Rewind `sandbox` to `pre_turn_jj_op_id` AND roll `worker` KV cache back to
 /// `(pre_turn_snapshot_id, prefix_unchanged_tokens)` (`ΔPrefix == 0`) before **every** sibling in
 /// `0..k_siblings`, sample `Visit-41` QR-deflated rollouts with carrier-spike whitening, evaluate
-/// via `evaluate_sibling` (passing parsed `Option<&ExoToolCall>` + `Option<ExoToolOutcome>`), and
-/// compute both `k_div = first_diff(Pass, Fail)` and [`FirstUnforcedLocus`] (`Spec 02 §3.2`, `§5.1`).
+/// via `evaluate_sibling` (passing `&mut JjSandbox<P>` + parsed `Option<ExoToolCall>` + `Option<ExoToolOutcome>`),
+/// and compute both `k_div = first_diff(Pass, Fail)` and [`FirstUnforcedLocus`] (`Spec 02 §3.2`, `§5.1`).
 #[allow(clippy::too_many_arguments)]
-pub async fn mine_visit41_siblings_at_turn_with_options<P, W, F, Fut>(
+pub async fn mine_visit41_siblings_at_turn_with_options<P, W, F>(
     sandbox: &mut JjSandbox<P>,
     worker: &mut W,
     state_at_t_minus_1: &ExoEpisodeState,
@@ -1061,8 +1070,14 @@ pub async fn mine_visit41_siblings_at_turn_with_options<P, W, F, Fut>(
 where
     P: GuestExecPort,
     W: WorkerTransport + ?Sized,
-    F: FnMut(usize, ExoChannel, Option<ExoToolCall>, String, Option<ExoToolOutcome>, PathBuf) -> Fut,
-    Fut: Future<Output = Result<bool, GymError>>,
+    F: AsyncFnMut(
+        &mut JjSandbox<P>,
+        usize,
+        ExoChannel,
+        Option<ExoToolCall>,
+        String,
+        Option<ExoToolOutcome>,
+    ) -> Result<bool, GymError>,
 {
     mine_visit41_siblings_at_turn_with_vault(
         sandbox,
@@ -1086,7 +1101,7 @@ where
 /// Variant of [`mine_visit41_siblings_at_turn_with_options`] optionally persisting cumulative
 /// `Visit-41` deflation bases to `<vault_dir>/deflation_specs/<spec_sha16>.safetensors` (`D1`).
 #[allow(clippy::too_many_arguments)]
-pub async fn mine_visit41_siblings_at_turn_with_vault<P, W, F, Fut>(
+pub async fn mine_visit41_siblings_at_turn_with_vault<P, W, F>(
     sandbox: &mut JjSandbox<P>,
     worker: &mut W,
     state_at_t_minus_1: &ExoEpisodeState,
@@ -1105,8 +1120,14 @@ pub async fn mine_visit41_siblings_at_turn_with_vault<P, W, F, Fut>(
 where
     P: GuestExecPort,
     W: WorkerTransport + ?Sized,
-    F: FnMut(usize, ExoChannel, Option<ExoToolCall>, String, Option<ExoToolOutcome>, PathBuf) -> Fut,
-    Fut: Future<Output = Result<bool, GymError>>,
+    F: AsyncFnMut(
+        &mut JjSandbox<P>,
+        usize,
+        ExoChannel,
+        Option<ExoToolCall>,
+        String,
+        Option<ExoToolOutcome>,
+    ) -> Result<bool, GymError>,
 {
     if k_siblings == 0 {
         return Ok(SiblingMiningReceipt {
@@ -1127,7 +1148,6 @@ where
     }
 
     let tip_digest = sandbox.tracked_tree_digest().await?;
-    let ws_root = sandbox.port().workspace_root().to_path_buf();
     let t_usize = usize::try_from(turn_id.0).unwrap_or(0);
     let base_spec = state_at_t_minus_1
         .open_turn_spec(t_usize)
@@ -1273,7 +1293,6 @@ where
             let sib_seed = base_seed.wrapping_add(sib_idx as u64);
             let rollout = grade_completed_sibling_turn(
                 sandbox,
-                &ws_root,
                 &tip_digest.jj_op_id,
                 pre_turn_jj_op_id,
                 turn_id,
@@ -1401,7 +1420,6 @@ where
 
         let rollout = grade_completed_sibling_turn(
             sandbox,
-            &ws_root,
             &tip_digest.jj_op_id,
             pre_turn_jj_op_id,
             turn_id,
@@ -1451,7 +1469,7 @@ where
 /// `(pre_turn_snapshot_id, prefix_unchanged_tokens)` (`ΔPrefix == 0`) before every sibling in
 /// `0..k_siblings`, using default `Visit-41` carrier-spike whitening (`Spec 02 §3.2`, `§5.1`).
 #[allow(clippy::too_many_arguments)]
-pub async fn mine_visit41_siblings_at_turn<P, W, F, Fut>(
+pub async fn mine_visit41_siblings_at_turn<P, W, F>(
     sandbox: &mut JjSandbox<P>,
     worker: &mut W,
     state_at_t_minus_1: &ExoEpisodeState,
@@ -1467,8 +1485,7 @@ pub async fn mine_visit41_siblings_at_turn<P, W, F, Fut>(
 where
     P: GuestExecPort,
     W: WorkerTransport + ?Sized,
-    F: FnMut(usize, ExoChannel, String, Option<ExoToolOutcome>, PathBuf) -> Fut,
-    Fut: Future<Output = Result<bool, GymError>>,
+    F: AsyncFnMut(&mut JjSandbox<P>, usize, ExoChannel, String, Option<ExoToolOutcome>) -> Result<bool, GymError>,
 {
     mine_visit41_siblings_at_turn_with_options(
         sandbox,
@@ -1483,8 +1500,8 @@ where
         base_seed,
         &Visit41WhiteningSpec::default(),
         None,
-        |sib_idx, ch, _call_opt, raw_payload, outcome_opt, ws_root| {
-            evaluate_sibling(sib_idx, ch, raw_payload, outcome_opt, ws_root)
+        async |sb, sib_idx, ch, _call_opt, raw_payload, outcome_opt| {
+            evaluate_sibling(sb, sib_idx, ch, raw_payload, outcome_opt).await
         },
     )
     .await
@@ -1493,21 +1510,6 @@ where
 fn anchors_parquet_write_lock() -> &'static std::sync::Mutex<()> {
     static LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| std::sync::Mutex::new(()))
-}
-
-/// Normalize raw CLI / cartridge arm labels onto canonical `D1` `stock | sham | patch | exomonad`.
-#[must_use]
-pub fn canonicalize_bundle_arm_label(raw: &str) -> &'static str {
-    let low = raw.trim().to_ascii_lowercase();
-    if low.is_empty() || low == "base" || low == "none" || low.contains("stock") {
-        "stock"
-    } else if low.contains("sham") {
-        "sham"
-    } else if low.contains("exo") {
-        "exomonad"
-    } else {
-        "patch"
-    }
 }
 
 /// Atomically append or upsert `D1` bundle rows (`anchors.parquet`, `expert_fires.parquet`,
@@ -1564,12 +1566,12 @@ pub fn write_episode_anchors_parquet(
     bundle_dir: &Path,
     episode_id: &str,
     task_id: &str,
-    arm_label: &str,
+    arm: D1ExperimentArm,
     anchor_kinds: &[ExoAnchorKind],
     turn_records: &[ActorTurnStreamRecord],
     episode_passed: Option<bool>,
 ) -> Result<PathBuf, GymError> {
-    let canonical_arm = canonicalize_bundle_arm_label(arm_label);
+    let canonical_arm = arm.as_str();
     let effective_kinds: Vec<ExoAnchorKind> = if anchor_kinds.is_empty() {
         vec![ExoAnchorKind::CotEndHandoff]
     } else {
@@ -1700,12 +1702,12 @@ pub fn append_mined_siblings_to_phenomenon_vault(
     vault_dir: &Path,
     run_id: &str,
     task_id: &str,
-    arm_label: &str,
+    arm: D1ExperimentArm,
     parent_anchor_id: Option<i64>,
     phenomenon_tag: Option<&str>,
     mining: &SiblingMiningReceipt,
 ) -> Result<ParquetSafetensorsBundlePaths, GymError> {
-    let canonical_arm = canonicalize_bundle_arm_label(arm_label);
+    let canonical_arm = arm.as_str();
     let mut anchors_json = Vec::with_capacity(mining.siblings.len() + 1);
     let parent_sentinel_id: i64 = parent_anchor_id.unwrap_or(-1);
     anchors_json.push(serde_json::json!({

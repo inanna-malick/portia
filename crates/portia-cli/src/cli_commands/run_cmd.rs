@@ -17,8 +17,11 @@ pub(in crate::cli_commands) const MISSING_TUI_FEATURE_MSG: &str =
 
 pub fn inspect_subcommand(db: &str) -> Result<()> {
     let target = portia_sql::DbTarget::parse(db).map_err(|e| scrub_db_url_error(e, db))?;
-    let driver =
-        LiveSqlSessionDriver::open_target(target, 0, true).map_err(|e| scrub_db_url_error(e, db))?;
+    let driver = LiveSqlSessionDriver::open_target_with_policy(
+        target,
+        portia_core::SessionWritePolicy::ReadOnly,
+    )
+    .map_err(|e| scrub_db_url_error(e, db))?;
     let schema = driver
         .inspect_schema()
         .map_err(|e| scrub_db_url_error(e, db))?;

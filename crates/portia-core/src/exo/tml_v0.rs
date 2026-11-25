@@ -259,6 +259,7 @@ impl fmt::Display for KvSlotId {
 
 /// Sampling configuration for `InklingExoIsaProtocol` turns (`temperature = 1.0`, `min_p = 0.02`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExoSamplingParams {
     pub temperature: f64,
     pub min_p: f64,
@@ -300,6 +301,7 @@ pub fn is_valid_lowercase_sha256_hex(raw: &str) -> bool {
 /// `Visit-41` (`Pass 3 layers.17`, site `"17@2"`) `SymmetricQrDeflator` wire configuration
 /// for breaking debugging ruts and mining orthogonal `t - 1` sibling forks.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Visit41DeflationWireSpec {
     pub gamma: f64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -376,6 +378,7 @@ impl Visit41DeflationWireSpec {
 /// Option C intra-CoT `## {Op} Plan` gear-shift triggered by `2`-token lookahead at
 /// `<|end_message|><|message_model|><|content_invoke_tool_{op}|>`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExoPlanGearShiftSpec {
     pub plan_bank: CartridgeBank,
     pub section_header_markdown: String,
@@ -385,6 +388,7 @@ pub struct ExoPlanGearShiftSpec {
 
 /// Per-opcode branch specification inside `ExoIsaTurnRequestSpec` (`InklingExoIsaProtocol`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExoIsaBranchSpec {
     pub channel: ExoChannel,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -509,6 +513,7 @@ impl fmt::Display for SnapshotId {
 
 /// Coalesced `(bank, pen, token_ids)` suffix span replayed or spliced across `DynamicCache` slots.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReplaySuffixSpan {
     pub bank: CartridgeBank,
     pub pen: PenOwner,

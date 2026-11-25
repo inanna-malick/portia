@@ -30,7 +30,8 @@ pub use grammar_trie::{
     PORTABLE_SQL_RESERVED_KEYWORDS,
 };
 pub use portia_core::{
-    ColumnConstraint, ColumnSchema, TableSchema, WriteConfirmReply, WriteConfirmState,
+    ColumnConstraint, ColumnSchema, PriorReadState, ResultRowPresence, SessionPolicyError,
+    SessionWritePolicy, TableSchema, WriteConfirmReply, WriteConfirmState,
 };
 pub use table_name::{IdentifierCaseSemantics, TableName};
 

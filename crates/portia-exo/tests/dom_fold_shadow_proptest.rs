@@ -346,10 +346,17 @@ fn markdown_doc_and_fold_parser_invariants_hold() {
         nested_doc.get_paragraph(Some("goal_root"), -1),
         Some("Root para 2.")
     );
-    let (sliced_paras, matched_slice) =
-        nested_doc.slice_paragraphs(Some("goal_root"), Some(0), Some(1));
-    assert!(matched_slice);
+    let slice_outcome = nested_doc.slice_paragraphs(Some("goal_root"), Some(0), Some(1));
+    assert!(slice_outcome.was_applied());
+    let sliced_paras = slice_outcome.into_inner();
     assert_eq!(sliced_paras.sections[0].paragraphs, vec!["Root para 1."]);
+
+    let empty_preamble_doc = MarkdownDoc::parse("## [plan] Only Heading\nBody text.");
+    let empty_preamble_slice = empty_preamble_doc.slice_paragraphs(None, Some(0), Some(1));
+    assert!(
+        !empty_preamble_slice.was_applied(),
+        "empty 0..0 preamble must return DomEditOutcome::NoTargetMatched"
+    );
 
     let boot_trimmed = nested_doc.trim_for_child_boot(&["plan", "explore"], &[("explore", "Pruned X/Y.")]);
     let boot_rendered = boot_trimmed.render();

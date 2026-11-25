@@ -323,7 +323,7 @@ fn inkling_cli_subcommands_verify_isa_patch_tokenizer_compile_manifest_and_patch
     )
     .expect("write alcove_spec.json");
 
-    let (patch_receipt, rewritten_toks) = run_inkling_patch_alcoves(
+    let alcove_receipt = run_inkling_patch_alcoves(
         &ckpt_in,
         &alcove_spec_path,
         &alcove_out,
@@ -332,11 +332,14 @@ fn inkling_cli_subcommands_verify_isa_patch_tokenizer_compile_manifest_and_patch
     )
     .expect("run_inkling_patch_alcoves");
     assert_eq!(
-        patch_receipt.tensor_byte_delta, 0,
+        alcove_receipt.patch.tensor_byte_delta, 0,
         "in-place native alcove surgery MUST be strictly zero-widening (tensor_byte_delta == 0)"
     );
-    assert!(patch_receipt.tensors_modified >= 5);
-    assert_eq!(rewritten_toks.as_ref().map(BTreeMap::len), Some(14));
+    assert!(alcove_receipt.patch.tensors_modified >= 5);
+    assert_eq!(
+        alcove_receipt.tokenizer.rewritten_tokens().map(BTreeMap::len),
+        Some(14)
+    );
     let out_tok_txt =
         std::fs::read_to_string(alcove_out.join("tokenizer.json")).expect("read out tok");
     assert!(out_tok_txt.contains(ExoChannel::Fork.token_str()));
@@ -772,7 +775,7 @@ fn inkling_cli_skeleton_extract_simulate_and_python_lab_bridge_roundtrip() {
         &ckpt_dir,
         &cap_spec_path,
         &cap_bundle_dir,
-        "stock",
+        portia_core::exo::D1ExperimentArm::Stock,
         "r0",
         None,
     );
@@ -781,7 +784,7 @@ fn inkling_cli_skeleton_extract_simulate_and_python_lab_bridge_roundtrip() {
         &ckpt_dir,
         &cap_spec_path,
         &cap_bundle_dir,
-        "exomonad",
+        portia_core::exo::D1ExperimentArm::ExoMonad,
         "r1",
         Some(&bundle_compiled_manifest_path),
     );
@@ -857,20 +860,24 @@ fn inkling_cli_skeleton_extract_simulate_and_python_lab_bridge_roundtrip() {
             pad_experts_to_multiple,
             model_family,
             allow_cartridge_model_mismatch,
-        } => crate::cli_commands::export_safetensors_subcommand(
-            &checkpoint_dir,
-            &cartridge_json,
-            &out_dir,
-            &include_banks,
-            copy_unmodified_shards,
-            static_only,
-            patch_exo_tokenizer,
-            skeleton_safetensors,
-            pad_experts_to_multiple,
-            model_family,
-            allow_cartridge_model_mismatch,
-        )
-        .expect("unified 3D export-safetensors ok"),
+        } => {
+            let bank_selection =
+                crate::cli_commands::ExportBankSelection::try_from_cli(static_only, &include_banks)
+                    .expect("valid ExportBankSelection");
+            crate::cli_commands::export_safetensors_subcommand(
+                &checkpoint_dir,
+                &cartridge_json,
+                &out_dir,
+                bank_selection,
+                copy_unmodified_shards,
+                patch_exo_tokenizer,
+                skeleton_safetensors,
+                pad_experts_to_multiple,
+                model_family,
+                allow_cartridge_model_mismatch,
+            )
+            .expect("unified 3D export-safetensors ok")
+        }
         other => panic!("expected ExportSafetensors, got {other:?}"),
     }
     let exported_cfg: serde_json::Value = serde_json::from_str(
@@ -924,6 +931,66 @@ fn inkling_cli_remote_worker_url_uploads_blobs_and_downloads_bundles_without_che
             "clap must require --checkpoint-dir unless --worker-url is present"
         );
     }
+    // Verify typed Inkling CLI door guards (`NonBaseCartridgeBank`, `VisitStepIndex < 48`,
+    // `D1ExperimentArm`, and mutually-exclusive `--checkpoint-dir` vs `--worker-url`):
+    for bad_args in [
+        vec![
+            "portia-cli",
+            "inkling",
+            "compile-manifest",
+            "--bundle-dir",
+            tmp.path().to_str().unwrap(),
+            "--target-bank",
+            "Base",
+            "--out-json",
+            dummy_spec.to_str().unwrap(),
+        ],
+        vec![
+            "portia-cli",
+            "inkling",
+            "compile-manifest",
+            "--bundle-dir",
+            tmp.path().to_str().unwrap(),
+            "--target-visit-step",
+            "48",
+            "--out-json",
+            dummy_spec.to_str().unwrap(),
+        ],
+        vec![
+            "portia-cli",
+            "inkling",
+            "lab-capture",
+            "--checkpoint-dir",
+            tmp.path().to_str().unwrap(),
+            "--spec-json",
+            dummy_spec.to_str().unwrap(),
+            "--arm",
+            "not_an_arm",
+        ],
+        vec![
+            "portia-cli",
+            "inkling",
+            "lab-capture",
+            "--checkpoint-dir",
+            tmp.path().to_str().unwrap(),
+            "--worker-url",
+            "http://127.0.0.1:18880",
+            "--spec-json",
+            dummy_spec.to_str().unwrap(),
+        ],
+    ] {
+        assert!(
+            Cli::try_parse_from(&bad_args).is_err(),
+            "expected invalid Inkling CLI args {:?} to be rejected at clap door",
+            bad_args
+        );
+    }
+    assert!(crate::cli_commands::InklingLabBackend::try_from_cli(
+        Some(tmp.path().to_path_buf()),
+        Some("http://127.0.0.1:18880".to_string()),
+    )
+    .is_err());
+    assert!(crate::cli_commands::InklingLabBackend::try_from_cli(None, None).is_err());
     let blank_url_parsed = Cli::try_parse_from([
         "portia-cli",
         "inkling",

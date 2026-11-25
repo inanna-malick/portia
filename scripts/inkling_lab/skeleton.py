@@ -212,6 +212,13 @@ def canonicalize_skeleton_tensor_key(raw_key: str) -> str | None:
     layer_idx = int(m.group(1))
     rest = m.group(2)
 
+    if layer_idx == 23 and rest in (
+        "self_attn.o_proj.gate_proj.weight",
+        "attn.gate_attn.weight",
+        "self_attn.gate_attn.weight",
+    ):
+        return "model.layers.23.self_attn.o_proj.gate_proj.weight"
+
     direct = _LAYER_DIRECT_REST_MAP.get(rest)
     if direct is not None:
         return f"model.layers.{layer_idx}.{direct}"
@@ -377,8 +384,101 @@ def _merge_tml_raw_message_queries(q_tensor: torch.Tensor, kv_tensor: torch.Tens
     return torch.cat([q_unf[:, :1], kv_unf, q_unf[:, 1:]], dim=1).contiguous()
 
 
+_MAX_SKELETON_LEXICAL_ROWS: int = 96
+_INKLING_UNPADDED_VOCAB_SIZE: int = 200_058
+_LEXICAL_SEEDS: tuple[str, ...] = (
+    "read",
+    "rg",
+    "edit",
+    "bash",
+    "python",
+    "fold",
+    "commit",
+    "rewind",
+    "fork",
+    "subagent",
+    "parent",
+    "escalate",
+    "respond",
+    "user",
+    "model",
+    "tool",
+    "system",
+    "{",
+    '{"',
+    "```",
+    "---\n",
+    "+++",
+    "import",
+    "def",
+    "fn",
+    "test",
+    "pytest",
+    "cargo",
+    "git",
+    "diff",
+)
+
+
+def _select_canonical_lexical_token_ids(ckpt_dir: Path, v_rows: int, special_lo: int) -> list[int]:
+    lex_upper = min(special_lo if special_lo > 0 else v_rows, v_rows, _INKLING_UNPADDED_VOCAB_SIZE)
+    if lex_upper <= 0:
+        return []
+    selected: set[int] = set()
+    tok_path = ckpt_dir / "tokenizer.json"
+    if tok_path.is_file():
+        try:
+            tok_obj = json.loads(tok_path.read_text(encoding="utf-8"))
+            vocab_obj = (tok_obj.get("model") or {}).get("vocab") or {}
+            if isinstance(vocab_obj, Mapping):
+                for word in _LEXICAL_SEEDS:
+                    for cand in (word, f"Ġ{word}", f" {word}", f"_{word}"):
+                        tid = vocab_obj.get(cand)
+                        if (
+                            isinstance(tid, int)
+                            and 0 <= tid < lex_upper
+                            and len(selected) < _MAX_SKELETON_LEXICAL_ROWS
+                        ):
+                            selected.add(int(tid))
+        except Exception:
+            pass
+    for tid in range(lex_upper):
+        if len(selected) >= _MAX_SKELETON_LEXICAL_ROWS:
+            break
+        selected.add(tid)
+    return sorted(selected)
+
+
+def _decode_sparse_vocab_rows_to_bf16(
+    shard_path: Path,
+    tensor_key: str,
+    row_ids: list[int],
+    scale_shard_path: Path | None = None,
+) -> torch.Tensor:
+    with safe_open(str(shard_path), framework="pt", device="cpu") as sf:
+        sl = sf.get_slice(tensor_key)
+        raw_rows = torch.stack([sl[int(r)] for r in row_ids], dim=0)
+    if scale_shard_path is not None:
+        from .patch_eval import dequantize_mxfp8_1x32_torch
+
+        scale_key = f"{tensor_key}_scale"
+        with safe_open(str(scale_shard_path), framework="pt", device="cpu") as sf_sc:
+            sl_sc = sf_sc.get_slice(scale_key)
+            sc_rows = torch.stack([sl_sc[int(r)] for r in row_ids], dim=0)
+        f32_rows = dequantize_mxfp8_1x32_torch(raw_rows, sc_rows)
+    elif raw_rows.dtype == torch.float8_e4m3fn:
+        from .patch_eval import _F8_E4M3FN_LUT
+
+        f32_rows = _F8_E4M3FN_LUT[raw_rows.view(torch.uint8).long()]
+    else:
+        f32_rows = raw_rows.float()
+    if not torch.isfinite(f32_rows).all():
+        raise ValueError(f"Non-finite value in sparse {tensor_key} rows while extracting skeleton")
+    return f32_rows.to(torch.bfloat16).contiguous()
+
+
 def _resolve_portia_cli_binary() -> Path | None:
-    """Locate a compiled `portia-cli` binary via `PORTIA_CLI_BIN` or `<repo>/target/{release,debug}/portia-cli`."""
+    """Locate a compiled `portia-cli` binary via `PORTIA_CLI_BIN`, `CARGO_TARGET_DIR`, or `<repo>/target/{release,debug}/portia-cli`."""
     env_bin = os.environ.get("PORTIA_CLI_BIN", "").strip()
     if env_bin:
         if env_bin.lower() in ("0", "false", "none", "off", "python"):
@@ -388,11 +488,13 @@ def _resolve_portia_cli_binary() -> Path | None:
             return cand
         return None
 
-    repo_root = Path(__file__).resolve().parents[2]
-    for rel in ("target/release/portia-cli", "target/debug/portia-cli"):
-        cand = repo_root / rel
-        if cand.is_file() and os.access(cand, os.X_OK):
-            return cand
+    cargo_target = os.environ.get("CARGO_TARGET_DIR", "").strip()
+    search_roots = [Path(cargo_target)] if cargo_target else [Path(__file__).resolve().parents[2] / "target"]
+    for target_root in search_roots:
+        for rel in ("release/portia-cli", "debug/portia-cli"):
+            cand = target_root / rel
+            if cand.is_file() and os.access(cand, os.X_OK):
+                return cand
     return None
 
 
@@ -575,6 +677,25 @@ def extract_inkling_skeleton(
                     key_to_shard[lm_head_key], lm_head_key, lo, hi, scale_shard_path=u_sc_path
                 )
 
+        lex_ids = _select_canonical_lexical_token_ids(ckpt_dir, v_rows, lo)
+        if lex_ids:
+            extracted_tensors["vocab.lexical_token_ids"] = torch.tensor(lex_ids, dtype=torch.int32)
+            e_sc_path = key_to_shard.get(f"{embed_key}_scale")
+            extracted_tensors["vocab.lexical_embed_rows"] = _decode_sparse_vocab_rows_to_bf16(
+                key_to_shard[embed_key], embed_key, lex_ids, scale_shard_path=e_sc_path
+            )
+            max_lex = max(lex_ids)
+            if (
+                lm_head_key in key_to_shard
+                and len(raw_lm_shape) == 2
+                and int(raw_lm_shape[0]) > max_lex
+                and int(raw_lm_shape[1]) == int(embed_shape[1])
+            ):
+                u_sc_path = key_to_shard.get(f"{lm_head_key}_scale")
+                extracted_tensors["vocab.lexical_lm_head_rows"] = _decode_sparse_vocab_rows_to_bf16(
+                    key_to_shard[lm_head_key], lm_head_key, lex_ids, scale_shard_path=u_sc_path
+                )
+
     if not extracted_tensors:
         raise ValueError(f"Zero Inkling2Loop skeleton tensors discovered in {ckpt_dir}")
 
@@ -584,6 +705,11 @@ def extract_inkling_skeleton(
             cfg["n_routed_experts"] = int(t.shape[0])
             cfg["hidden_size"] = int(t.shape[1])
             break
+
+    if "model.embed_tokens.embed_norm.weight" not in extracted_tensors and int(cfg["hidden_size"]) > 0:
+        extracted_tensors["model.embed_tokens.embed_norm.weight"] = torch.ones(
+            int(cfg["hidden_size"]), dtype=torch.bfloat16
+        )
 
     vocab_meta = {
         "source_key_layout": layout_name,

@@ -785,8 +785,29 @@ fn http_inkling_worker_client_falls_back_v1_rpc_to_rpc_resolves_banks_and_drops_
         }
     });
 
-    // 1. Explicit `/v1/rpc` URL automatically falls back to `/rpc` on HTTP 404 and updates
-    //    `ShellWorkerAllBanks` -> `LoadedManifest` from `RuntimeMetadata.available_banks`:
+    // 1. Explicit `/v1/rpc` URL automatically falls back to `/rpc` on HTTP 404; direct handshake
+    //    resolves `RuntimeMetadata.available_banks`, while `connect_configured_http_worker` with
+    //    `cartridge: None` on Inkling enforces unpatched `"stock"` trunk (`UnpatchedBaseTrunk`):
+    let mut raw_handshaken = HttpInklingWorkerClient::new_unhandshaken(
+        &format!("http://{addr}/v1/rpc"),
+        MountedCartridgeState::ShellWorkerAllBanks,
+        std::collections::BTreeMap::new(),
+        portia_runtime::RuntimeProvenance::default(),
+    )
+    .expect("new_unhandshaken");
+    raw_handshaken
+        .handshake_runtime_metadata("thinkingmachines/Inkling-2-Mini")
+        .expect("handshake via /v1/rpc -> /rpc fallback");
+    assert_eq!(
+        raw_handshaken.mounted_cartridge(),
+        &MountedCartridgeState::LoadedManifest {
+            available_banks: BTreeSet::from([
+                CartridgeBank::OrientTrunk,
+                CartridgeBank::ExoPayload(portia_core::exo::ExoChannel::Rg),
+            ]),
+        }
+    );
+
     let launch_opts = WorkerLaunchOptions {
         model_family: Some("inkling".to_string()),
         allow_cartridge_model_mismatch: false,
@@ -804,12 +825,7 @@ fn http_inkling_worker_client_falls_back_v1_rpc_to_rpc_resolves_banks_and_drops_
 
     assert_eq!(
         base_client.mounted_cartridge(),
-        &MountedCartridgeState::LoadedManifest {
-            available_banks: BTreeSet::from([
-                CartridgeBank::OrientTrunk,
-                CartridgeBank::ExoPayload(portia_core::exo::ExoChannel::Rg),
-            ]),
-        }
+        &MountedCartridgeState::UnpatchedBaseTrunk
     );
 
     // 2. Forked slot handle stamps `job0_root` on requests and emits `drop_kv_slot` when dropped:
@@ -2330,7 +2346,40 @@ mod http_cas_and_resilience_suite {
         assert!(unmounted.mounted_cartridge().is_unpatched_base_trunk());
         assert_eq!(
             reload_calls.lock().unwrap().as_slice(),
-            &[Some(local_sha), None]
+            &[Some(local_sha.clone()), None]
+        );
+
+        // 4. Re-mount `cart_path`, then connect with `cartridge: None` (`"stock"` arm /
+        //    `CartridgeRequestSpec::AutoDefaultForModel`) via `connect_worker_from_specs` and verify
+        //    it ALWAYS sends `reload_cartridge_bundle(None)` to unmount the resident `:18880` cartridge!
+        let remounted = connect_configured_http_worker(
+            "thinkingmachines/Inkling-2-Mini",
+            Some(&cart_path),
+            &url,
+            "hot_swap_cartridge.json",
+            false,
+            &launch_opts,
+        )
+        .expect("remount cartridge connect");
+        assert!(remounted.provenance().cartridge_mounted);
+
+        let stock_client = portia_runtime::connect_worker_from_specs(
+            "thinkingmachines/Inkling-2-Mini",
+            &portia_core::CartridgeRequestSpec::AutoDefaultForModel,
+            &portia_core::WorkerEndpointSpec::ResidentHttp(url.clone()),
+            "none (Base W_0, default)",
+            false,
+            &launch_opts,
+        )
+        .expect("connect_worker_from_specs stock unmount");
+        assert!(!stock_client.provenance().cartridge_mounted);
+        assert_eq!(
+            stock_client.bank_resolution_policy(),
+            portia_core::relay::BankResolutionPolicy::UnpatchedBaseTrunk
+        );
+        assert_eq!(
+            reload_calls.lock().unwrap().as_slice(),
+            &[Some(local_sha.clone()), None, Some(local_sha), None]
         );
 
         rt.shutdown_background();
@@ -2439,5 +2488,125 @@ mod http_cas_and_resilience_suite {
         assert_eq!(lines[1]["task_id"], 1);
 
         rt.shutdown_background();
+    }
+
+    #[test]
+    fn episode_exec_cont_partial_eq_distinguishes_post_exec_yield_policy_and_inkling_family_fails_closed() {
+        use portia_compiler::model_identity::WorkerLaunchOptions;
+        use portia_core::relay::{CompletedRelayTurn, TypedTurnAction};
+        use portia_core::{Mode, PostExecYieldPolicy, QwenChatMlProtocol, RouteTag};
+        use portia_runtime::{
+            is_inkling_worker_model, EpisodeConfig, EpisodeExecCont, EpisodeLedger,
+        };
+
+        let ledger: EpisodeLedger<QwenChatMlProtocol, ()> =
+            EpisodeLedger::new(EpisodeConfig::default());
+        let completed = CompletedRelayTurn::<QwenChatMlProtocol> {
+            mode: Mode::Probe,
+            route: RouteTag::ToDatabase,
+            plan: "inspect tables.".to_string(),
+            payload: "SHOW TABLES;".to_string(),
+            action: TypedTurnAction::ProbeSchema {
+                sql: "SHOW TABLES;".to_string(),
+            },
+            full_wire_text: String::new(),
+            spans: Vec::new(),
+        };
+
+        let force_yield: EpisodeExecCont<QwenChatMlProtocol, (), ()> =
+            EpisodeExecCont::with_yield_policy(
+                ledger.clone(),
+                completed.clone(),
+                None,
+                PostExecYieldPolicy::ForceYield,
+            );
+        let force_continue: EpisodeExecCont<QwenChatMlProtocol, (), ()> =
+            EpisodeExecCont::with_yield_policy(
+                ledger.clone(),
+                completed.clone(),
+                None,
+                PostExecYieldPolicy::ForceContinue,
+            );
+        let classify_env: EpisodeExecCont<QwenChatMlProtocol, (), ()> =
+            EpisodeExecCont::new(ledger, completed, None);
+
+        assert_ne!(force_yield, force_continue);
+        assert_ne!(force_yield, classify_env);
+        assert_ne!(force_continue, classify_env);
+        assert_eq!(force_yield, force_yield.clone());
+
+        let invalid_opts = WorkerLaunchOptions {
+            model_family: Some("not-a-valid-repo-family".to_string()),
+            allow_cartridge_model_mismatch: false,
+            trace_jsonl: None,
+        };
+        assert!(
+            is_inkling_worker_model("thinkingmachines/Inkling-2-Mini", &invalid_opts).is_err(),
+            "explicit invalid model_family must fail closed instead of swallowing errors"
+        );
+
+        let conflict_opts = WorkerLaunchOptions {
+            model_family: Some("inkling".to_string()),
+            allow_cartridge_model_mismatch: false,
+            trace_jsonl: None,
+        };
+        assert!(
+            is_inkling_worker_model("2b-base", &conflict_opts).is_err(),
+            "contradictory model_family (`inkling` vs `2b-base`) must fail closed"
+        );
+        assert!(
+            is_inkling_worker_model("thinkingmachines/Inkling-2-Mini", &conflict_opts)
+                .expect("inkling shorthand valid")
+        );
+
+        // Verify `"17@2"` `InspectedCartridge::Site` manifests populate BOTH `available_banks`
+        // AND `manifest_mode_grammars` (instead of dropping them to empty maps/sets):
+        let site_dir = tempfile::tempdir().expect("tempdir");
+        let site_manifest_path = site_dir.path().join("site_17at2_with_grammar.json");
+        std::fs::write(
+            &site_manifest_path,
+            serde_json::json!({
+                "model_id": "thinkingmachines/Inkling-2-Mini",
+                "base_intermediate_size": 4,
+                "widened_slots": 2,
+                "mode_grammars": {
+                    "Probe": portia_core::GrammarCartridgeSpec::Unconstrained
+                },
+                "banks": {
+                    "OrientTrunk": {
+                        "17@2": [{
+                            "slot_lo": 4,
+                            "slot_hi": 5,
+                            "w_gate": [[1.0, 0.0, 0.0, 0.0]],
+                            "w_up": [[0.0, 1.0, 0.0, 0.0]],
+                            "w_down": [[0.0], [0.0], [1.0], [0.0]]
+                        }]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .expect("write site manifest");
+        let mut dummy_http = portia_runtime::HttpInklingWorkerClient::new_unhandshaken(
+            "http://127.0.0.1:18880/rpc",
+            portia_runtime::MountedCartridgeState::UnpatchedBaseTrunk,
+            std::collections::BTreeMap::new(),
+            portia_runtime::RuntimeProvenance::default(),
+        )
+        .expect("dummy http client");
+        dummy_http
+            .load_manifest_from_cartridge_path(&site_manifest_path)
+            .expect("load 17@2 site manifest");
+        assert_eq!(
+            dummy_http.mounted_cartridge(),
+            &portia_runtime::MountedCartridgeState::LoadedManifest {
+                available_banks: BTreeSet::from([portia_core::CartridgeBank::OrientTrunk]),
+            }
+        );
+        assert!(
+            portia_runtime::WorkerTransport::manifest_mode_grammar(&dummy_http, Mode::Probe)
+                .is_some(),
+            "17@2 InspectedCartridge::Site must preserve mode_grammars instead of dropping to empty"
+        );
     }
 }

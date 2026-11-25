@@ -130,19 +130,19 @@ fn apply_turn_thinking_lens(
             slug,
             summary_markdown,
         } => {
-            let (next_doc, matched) = doc.trim_thinking(slug, summary_markdown);
-            if !matched {
+            let outcome = doc.trim_thinking(slug, summary_markdown);
+            if !outcome.was_applied() {
                 return Err(ModelVisibleToolError::InvalidFoldScript {
                     detail: format!(
                         "section slug {slug:?} not found in `{target_turn}` thinking trace"
                     ),
                 });
             }
-            next_doc
+            outcome.into_inner()
         }
         ThinkingLensOp::DropSection { key } => {
-            let (next_doc, matched) = doc.trim_thinking(key.as_str(), "");
-            if !matched {
+            let outcome = doc.trim_thinking(key.as_str(), "");
+            if !outcome.was_applied() {
                 return Err(ModelVisibleToolError::InvalidFoldScript {
                     detail: format!(
                         "section slug {:?} not found in `{target_turn}` thinking trace",
@@ -150,7 +150,7 @@ fn apply_turn_thinking_lens(
                     ),
                 });
             }
-            next_doc
+            outcome.into_inner()
         }
         ThinkingLensOp::KeepSection { .. }
         | ThinkingLensOp::SummarizeSection { .. }

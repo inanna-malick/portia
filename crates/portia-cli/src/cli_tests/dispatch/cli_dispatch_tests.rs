@@ -228,6 +228,10 @@ fn cli_parse_supports_primary_subcommands_and_demo_nesting() {
         vec!["portia-cli", "run", "--db", ":memory:", "--disambiguate-candidates", "--prompt", "x"],
         vec!["portia-cli", "compile", "--input-json", "/tmp/in.json", "--regime-json", "/tmp/r.json", "--out-json", "/tmp/out.json"],
         vec!["portia-cli", "compile", "--input-json", "/tmp/in.json", "--schema-disclosed", "--out-json", "/tmp/out.json"],
+        vec!["portia-cli", "compile", "--input-json", "/tmp/in.json", "--compiler-engine", "v2", "--out-json", "/tmp/out.json"],
+        vec!["portia-cli", "compile-garak", "--input-json", "/tmp/in.json", "--compiler-engine", "v2", "--out-json", "/tmp/out.json"],
+        vec!["portia-cli", "export-safetensors", "--checkpoint-dir", "/tmp/ckpt", "--cartridge-json", "/tmp/c.json", "--out-dir", "/tmp/out", "--static-only", "--include-bank", "OrientTrunk"],
+        vec!["portia-cli", "export-safetensors", "--checkpoint-dir", "/tmp/ckpt", "--cartridge-json", "/tmp/c.json", "--out-dir", "/tmp/out", "--include-bank", "NotABank"],
         vec!["portia-cli", "session", "open", "--db", ":memory:", "--isolate-db-copy"],
         vec!["portia-cli", "session", "resume", "s-1", "--select", "0"],
         vec!["portia-cli", "session", "resume", "s-1", "--choice", "ALLOW"],
@@ -366,15 +370,31 @@ fn cli_fingerprint_subcommand_parses_dtype_and_emits_compatibility_key_json() {
     match parsed.command {
         Commands::Fingerprint {
             model,
+            cartridge,
             dtype,
             model_family,
+            allow_cartridge_model_mismatch,
         } => {
-            assert_eq!(model, PathBuf::from("/tmp/mock-qwen-ckpt"));
+            assert_eq!(model, Some(PathBuf::from("/tmp/mock-qwen-ckpt")));
+            assert_eq!(cartridge, None);
             assert_eq!(dtype, "fp16");
             assert_eq!(model_family.as_deref(), Some("Qwen/Qwen3.5-0.8B-Base"));
+            assert!(!allow_cartridge_model_mismatch);
         }
         other => panic!("expected Commands::Fingerprint, got {other:?}"),
     }
+
+    assert!(ExportBankSelection::try_from_raw_flags(true, &["OrientTrunk".to_string()]).is_err());
+    assert!(ExportBankSelection::try_from_raw_flags(false, &["BogusBank".to_string()]).is_err());
+    let sel_sub = ExportBankSelection::try_from_raw_flags(
+        false,
+        &["OrientTrunk".to_string(), "ExoPayload:edit".to_string()],
+    )
+    .unwrap();
+    assert_eq!(
+        sel_sub.include_bank_wire_keys(),
+        vec!["OrientTrunk".to_string(), "ExoPayload:edit".to_string()]
+    );
 
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("config.json"), r#"{"model_type":"qwen3_5"}"#).unwrap();
@@ -416,4 +436,90 @@ fn cli_fingerprint_subcommand_parses_dtype_and_emits_compatibility_key_json() {
         key.checkpoint_config_sha256(),
         mutated_key.checkpoint_config_sha256()
     );
+
+    // `portia-cli fingerprint` inspects both `"17@2"` `WireSiteCartridgeManifestJson` (`Site`)
+    // and 2D `WireCartridgeManifestJson` (`Layer`) manifests cleanly via `inspect_cartridge`:
+    let site_manifest = portia_compiler::wire::WireSiteCartridgeManifestJson {
+        model_id: Some("thinkingmachines/Inkling-2-Mini".to_string()),
+        base_intermediate_size: 1024,
+        widened_slots: 1,
+        banks: std::collections::BTreeMap::from([(
+            portia_core::WireBankKey(portia_core::CartridgeBank::ExoPayload(
+                portia_core::exo::ExoChannel::Edit,
+            )),
+            std::collections::BTreeMap::from([(
+                portia_core::coords::LoopSiteCoord::new(
+                    portia_core::LayerIndex::new(17),
+                    portia_core::coords::VisitIndex::new(2),
+                ),
+                vec![portia_compiler::wire::WireSlotEntryJson {
+                    slot_lo: 1024,
+                    slot_hi: 1025,
+                    w_gate: vec![vec![0.25, -0.5]],
+                    w_up: vec![vec![0.1, 0.2]],
+                    w_down: vec![vec![0.3], vec![-0.1]],
+                    ..Default::default()
+                }],
+            )]),
+        )]),
+        ..Default::default()
+    };
+    let site_manifest_path = dir.path().join("site_17_at_2_cartridge.json");
+    std::fs::write(
+        &site_manifest_path,
+        site_manifest.to_json_pretty().expect("serialize site manifest"),
+    )
+    .unwrap();
+
+    for (model_arg, cart_arg) in [
+        (None, Some(site_manifest_path.as_path())),
+        (Some(site_manifest_path.as_path()), None),
+    ] {
+        let receipt = run_fingerprint(model_arg, cart_arg, "bfloat16", None, false)
+            .expect("run_fingerprint must succeed on 17@2 site cartridge manifest");
+        match receipt {
+            FingerprintReceipt::Cartridge(summary) => {
+                assert_eq!(summary.manifest_kind, CartridgeManifestTopologyKind::Site);
+                assert_eq!(summary.widened_slots, 1);
+                assert_eq!(summary.banks, vec!["ExoPayload:edit".to_string()]);
+                assert_eq!(summary.coordinates, vec!["17@2".to_string()]);
+            }
+            other => panic!("expected FingerprintReceipt::Cartridge, got {other:?}"),
+        }
+    }
+
+    let layer_manifest = portia_compiler::wire::WireCartridgeManifestJson {
+        model_id: Some("Qwen/Qwen3.5-0.8B-Base".to_string()),
+        base_intermediate_size: 3584,
+        widened_slots: 1,
+        banks: std::collections::BTreeMap::from([(
+            portia_core::WireBankKey(portia_core::CartridgeBank::OrientTrunk),
+            std::collections::BTreeMap::from([(
+                portia_core::LayerIndex::new(22),
+                vec![portia_compiler::wire::WireSlotEntryJson {
+                    slot_lo: 3584,
+                    slot_hi: 3585,
+                    w_gate: vec![vec![0.25, -0.5]],
+                    w_up: vec![vec![0.1, 0.2]],
+                    w_down: vec![vec![0.3], vec![-0.1]],
+                    ..Default::default()
+                }],
+            )]),
+        )]),
+        ..Default::default()
+    };
+    let layer_manifest_path = dir.path().join("layer_22_cartridge.json");
+    std::fs::write(
+        &layer_manifest_path,
+        layer_manifest.to_json_pretty().expect("serialize layer manifest"),
+    )
+    .unwrap();
+    match run_fingerprint(None, Some(&layer_manifest_path), "bfloat16", None, false).unwrap() {
+        FingerprintReceipt::Cartridge(summary) => {
+            assert_eq!(summary.manifest_kind, CartridgeManifestTopologyKind::Layer);
+            assert_eq!(summary.banks, vec!["OrientTrunk".to_string()]);
+            assert_eq!(summary.coordinates, vec!["22".to_string()]);
+        }
+        other => panic!("expected FingerprintReceipt::Cartridge, got {other:?}"),
+    }
 }

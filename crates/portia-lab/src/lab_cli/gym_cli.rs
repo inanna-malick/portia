@@ -2,15 +2,88 @@
 //! `tempfile::NamedTempFile` summary persistence, and `--resume` completed-task skip orchestration.
 
 use crate::gym_cmd::{
-    DeepSweTaskSpec, GymEpisodeForensicPacket, GymRunConfig, GymSuiteFilter, GymSweepReport,
-    GymTaskErrorRecord, GymVerifierVerdict, GYM_SWEEP_REPORT_SCHEMA_VERSION,
+    import_deepswe_manifest, DeepSweTaskSpec, GymEpisodeForensicPacket, GymRunConfig,
+    GymSuiteFilter, GymSweepReport, GymTaskErrorRecord, GymVerifierVerdict,
+    GYM_SWEEP_REPORT_SCHEMA_VERSION,
 };
 use crate::worker_pool::run_with_prewarmed_workers_isolated;
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+
+/// Exhaustive CLI dispatch mode for `portia-lab gym`, rejecting conflicting flag combinations
+/// (`--import-from-deepswe` with `--patch-eval-spec`, simultaneous `--worker-url` + `--worker-cmd`)
+/// fail-closed at the CLI boundary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GymCommandMode {
+    ImportDeepSwe {
+        import_from_deepswe: PathBuf,
+        deepswe_split_json: Option<PathBuf>,
+        manifest_out: Option<PathBuf>,
+        suite: GymSuiteFilter,
+        unseal_blind_83: bool,
+        model: String,
+        out_json: Option<PathBuf>,
+    },
+    PatchEvalAb {
+        patch_eval_spec: PathBuf,
+        base_config: Box<GymRunConfig>,
+    },
+    SuiteSweep(Box<GymRunConfig>),
+}
+
+impl GymCommandMode {
+    pub fn try_from_config(cfg: GymRunConfig) -> Result<Self> {
+        let _ = cfg
+            .worker_endpoint_spec()
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        if let Some(secs) = cfg.agent_timeout_secs_override {
+            if secs == 0 {
+                bail!("--agent-timeout-secs must be > 0");
+            }
+        }
+        match (&cfg.import_from_deepswe, &cfg.patch_eval_spec) {
+            (Some(_), Some(_)) => {
+                bail!(
+                    "conflicting gym flags: --import-from-deepswe cannot be combined with --patch-eval-spec"
+                );
+            }
+            (Some(import_dir), None) => {
+                if cfg.resume {
+                    bail!("--import-from-deepswe cannot be combined with --resume");
+                }
+                Ok(Self::ImportDeepSwe {
+                    import_from_deepswe: import_dir.clone(),
+                    deepswe_split_json: cfg.deepswe_split_json,
+                    manifest_out: cfg.manifest_json,
+                    suite: cfg.suite,
+                    unseal_blind_83: cfg.unseal_blind_83,
+                    model: cfg.model,
+                    out_json: cfg.out_json,
+                })
+            }
+            (None, Some(spec_path)) => {
+                let spec_owned = spec_path.clone();
+                let mut base_cfg = cfg;
+                base_cfg.patch_eval_spec = Some(spec_owned.clone());
+                Ok(Self::PatchEvalAb {
+                    patch_eval_spec: spec_owned,
+                    base_config: Box::new(base_cfg),
+                })
+            }
+            (None, None) => {
+                if cfg.manifest_json.is_none() {
+                    bail!(
+                        "portia-lab gym requires --manifest-json <PATH>, --import-from-deepswe <DIR>, or --patch-eval-spec <SPEC.json>"
+                    );
+                }
+                Ok(Self::SuiteSweep(Box::new(cfg)))
+            }
+        }
+    }
+}
 
 /// Incremental per-task ledger line appended to `<out_json>.episodes.jsonl` after every task
 /// finishes (`Ok` or `Err`).
@@ -293,18 +366,62 @@ where
     Ok((final_report, returned_workers))
 }
 
+/// Execute a validated [`GymCommandMode`] and print the final JSON report.
+pub fn execute_gym_command_mode(mode: GymCommandMode) -> Result<()> {
+    match mode {
+        GymCommandMode::ImportDeepSwe {
+            import_from_deepswe,
+            deepswe_split_json,
+            manifest_out,
+            suite,
+            unseal_blind_83,
+            model,
+            out_json,
+        } => {
+            let manifest =
+                import_deepswe_manifest(&import_from_deepswe, deepswe_split_json.as_deref())?;
+            if let Some(ref manifest_path) = manifest_out {
+                write_json_atomic_persist(manifest_path, &manifest)?;
+            }
+            let selected = manifest.select_tasks_with_vault_guard(&suite, unseal_blind_83)?;
+            let report = GymSweepReport {
+                schema_version: GYM_SWEEP_REPORT_SCHEMA_VERSION.to_string(),
+                model,
+                suite,
+                total_tasks: selected.len(),
+                passed_tasks: 0,
+                pass_rate: 0.0,
+                episodes: Vec::new(),
+                errored_tasks: Vec::new(),
+            };
+            if let Some(ref path) = out_json {
+                write_json_atomic_persist(path, &report)?;
+            }
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(())
+        }
+        GymCommandMode::PatchEvalAb {
+            patch_eval_spec,
+            base_config,
+        } => {
+            let val = crate::flight_cmd::run_gym_patch_eval_spec(&patch_eval_spec, &base_config)?;
+            println!("{}", serde_json::to_string_pretty(&val)?);
+            Ok(())
+        }
+        GymCommandMode::SuiteSweep(cfg) => {
+            let out_json = cfg.out_json.clone();
+            let report = crate::gym_cmd::run_gym_command(&cfg)?;
+            if let Some(ref path) = out_json {
+                write_json_atomic_persist(path, &report)?;
+            }
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(())
+        }
+    }
+}
+
 /// Execute `portia-lab gym` from CLI arguments and print the final JSON report.
 pub fn execute_gym_cli_command(cfg: GymRunConfig) -> Result<()> {
-    if let Some(ref spec_path) = cfg.patch_eval_spec {
-        let val = crate::flight_cmd::run_gym_patch_eval_spec(spec_path, &cfg)?;
-        println!("{}", serde_json::to_string_pretty(&val)?);
-        return Ok(());
-    }
-    let out_json = cfg.out_json.clone();
-    let report = crate::gym_cmd::run_gym_command(&cfg)?;
-    if let Some(ref path) = out_json {
-        write_json_atomic_persist(path, &report)?;
-    }
-    println!("{}", serde_json::to_string_pretty(&report)?);
-    Ok(())
+    let mode = GymCommandMode::try_from_config(cfg)?;
+    execute_gym_command_mode(mode)
 }

@@ -6,6 +6,7 @@ use portia_cli::cli_commands::{
     compile_garak_subcommand, compile_subcommand, export_safetensors_subcommand,
     fingerprint_subcommand, inkling_subcommand, inspect_subcommand, repl_subcommand,
     rpc_subcommand, run_subcommand, session_subcommand, tui_subcommand, verify_schedule_subcommand,
+    ExportBankSelection,
 };
 use portia_cli::{batch_cmd, Cli, Commands};
 
@@ -43,7 +44,6 @@ fn main() -> Result<()> {
             read_only,
             allow_synthetic_fixture_targets,
             emit_circuit_plan,
-            compiler_engine,
             out_json,
         } => compile_subcommand(
             &input_json,
@@ -51,7 +51,6 @@ fn main() -> Result<()> {
             read_only,
             allow_synthetic_fixture_targets,
             emit_circuit_plan,
-            &compiler_engine,
             &out_json,
         ),
         Commands::CompileGarak {
@@ -61,7 +60,6 @@ fn main() -> Result<()> {
             widened_slots,
             max_bg_leakage,
             readout_only,
-            compiler_engine,
         } => compile_garak_subcommand(
             &input_json,
             out_json.as_deref(),
@@ -69,7 +67,6 @@ fn main() -> Result<()> {
             widened_slots,
             max_bg_leakage,
             readout_only,
-            &compiler_engine,
         ),
         Commands::ExportSafetensors {
             checkpoint_dir,
@@ -87,9 +84,8 @@ fn main() -> Result<()> {
             &checkpoint_dir,
             &cartridge_json,
             &out_dir,
-            &include_banks,
+            ExportBankSelection::try_from_cli(static_only, &include_banks)?,
             copy_unmodified_shards,
-            static_only,
             patch_exo_tokenizer,
             skeleton_safetensors,
             pad_experts_to_multiple,
@@ -99,9 +95,17 @@ fn main() -> Result<()> {
         Commands::VerifySchedule { schedule_json } => verify_schedule_subcommand(&schedule_json),
         Commands::Fingerprint {
             model,
+            cartridge,
             dtype,
             model_family,
-        } => fingerprint_subcommand(&model, &dtype, model_family.as_deref()),
+            allow_cartridge_model_mismatch,
+        } => fingerprint_subcommand(
+            model.as_deref(),
+            cartridge.as_deref(),
+            &dtype,
+            model_family.as_deref(),
+            allow_cartridge_model_mismatch,
+        ),
         Commands::Rpc {
             stdio,
             unix_socket,

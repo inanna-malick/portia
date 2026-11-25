@@ -1,11 +1,11 @@
 //! Multi-arm `stock / sham / patch` A/B evaluation (`portia-lab gym --patch-eval-spec <SPEC.json>`, `D-09`).
 
 use crate::gym_cmd::{
-    canonicalize_bundle_arm_label, run_gym_command, GymError, GymRunConfig, GymSuiteFilter,
-    GymSweepReport,
+    run_gym_command, GymError, GymRunConfig, GymSuiteFilter, GymSweepReport,
 };
 use crate::lab_cli::write_json_atomic_persist;
 use portia_compiler::model_identity::resolve_default_worker_python;
+use portia_core::exo::D1ExperimentArm;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -15,8 +15,10 @@ pub const GYM_PATCH_EVAL_SCHEMA_VERSION: &str = "portia-gym-patch-eval-v1";
 /// Single arm inside a containerized `DeepSWE` [`GymPatchEvalSpec`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GymPatchEvalArmSpec {
-    /// Arm identifier (`"stock"`, `"sham"`, `"patch"`, or custom label).
+    /// Arm display/file identifier (e.g. `"stock"`, `"sham_seed1"`, `"patch"`).
     pub name: String,
+    /// Explicit closed-universe `D1` experiment arm (`stock | sham | patch | exomonad`).
+    pub arm: D1ExperimentArm,
     /// Optional cartridge manifest JSON path (`None` = unpatched stock `Base W_0`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cartridge: Option<PathBuf>,
@@ -44,7 +46,7 @@ fn default_spec_schema() -> String {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GymPatchEvalArmSummary {
     pub arm: String,
-    pub canonical_bundle_arm: String,
+    pub canonical_bundle_arm: D1ExperimentArm,
     pub total_tasks: usize,
     pub passed_tasks: usize,
     pub pass_rate: f64,
@@ -154,6 +156,7 @@ pub fn run_gym_patch_eval_spec(
         arm_cfg.suite = eff_suite.clone();
         arm_cfg.manifest_json.clone_from(&eff_manifest);
         arm_cfg.cartridge.clone_from(&arm_spec.cartridge);
+        arm_cfg.arm = arm_spec.arm;
         if let Some(ref root_out) = base_cfg.out_json {
             let parent = root_out
                 .parent()
@@ -163,8 +166,7 @@ pub fn run_gym_patch_eval_spec(
         }
 
         let rep = run_gym_command(&arm_cfg)?;
-        let canon = canonicalize_bundle_arm_label(&arm_spec.name);
-        if canon == "stock" && stock_rate_opt.is_none() {
+        if arm_spec.arm == D1ExperimentArm::Stock && stock_rate_opt.is_none() {
             stock_rate_opt = Some(rep.pass_rate);
         }
         for ep in &rep.episodes {
@@ -186,17 +188,14 @@ pub fn run_gym_patch_eval_spec(
 
     let arm_summaries = raw_arm_reports
         .into_iter()
-        .map(|(arm_spec, rep)| {
-            let canon = canonicalize_bundle_arm_label(&arm_spec.name).to_string();
-            GymPatchEvalArmSummary {
-                arm: arm_spec.name,
-                canonical_bundle_arm: canon,
-                total_tasks: rep.total_tasks,
-                passed_tasks: rep.passed_tasks,
-                pass_rate: rep.pass_rate,
-                delta_vs_stock: rep.pass_rate - baseline_rate,
-                report: rep,
-            }
+        .map(|(arm_spec, rep)| GymPatchEvalArmSummary {
+            arm: arm_spec.name,
+            canonical_bundle_arm: arm_spec.arm,
+            total_tasks: rep.total_tasks,
+            passed_tasks: rep.passed_tasks,
+            pass_rate: rep.pass_rate,
+            delta_vs_stock: rep.pass_rate - baseline_rate,
+            report: rep,
         })
         .collect();
 

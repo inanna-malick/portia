@@ -465,10 +465,30 @@ pub(super) fn prepare_room_rubric(
     }))
 }
 
+/// Exhaustive outcome of evaluating the simulated colleague rubric on a scenario-tree room.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RubricGradeOutcome {
+    SkippedPreFailed(NodeEvalVerdict),
+    StructuralMisled(NodeEvalVerdict),
+    Evaluated {
+        verdict: NodeEvalVerdict,
+        record: RubricRecord,
+    },
+}
+
+impl RubricGradeOutcome {
+    pub fn into_verdict_and_record(self) -> (NodeEvalVerdict, Option<RubricRecord>) {
+        match self {
+            Self::SkippedPreFailed(verdict) | Self::StructuralMisled(verdict) => (verdict, None),
+            Self::Evaluated { verdict, record } => (verdict, Some(record)),
+        }
+    }
+}
+
 pub(super) fn finalize_prepared_rubric(
     prepared: PreparedRubricCheck,
     mode: GradingMode<'_>,
-) -> Result<(NodeEvalVerdict, Option<RubricRecord>)> {
+) -> Result<RubricGradeOutcome> {
     let PreparedRubricCheck {
         data_verdict,
         session,
@@ -476,12 +496,17 @@ pub(super) fn finalize_prepared_rubric(
     } = prepared;
 
     if structural.is_misled() {
-        return Ok((structural.apply(data_verdict), None));
+        return Ok(RubricGradeOutcome::StructuralMisled(
+            structural.apply(data_verdict),
+        ));
     }
     if matches!(structural, ColleagueReaction::Friction { .. }) {
         let mut record = RubricRecord::for_session(STRUCTURAL, &session)?;
         record.reaction = Some(structural);
-        return Ok((structural.apply(data_verdict), Some(record)));
+        return Ok(RubricGradeOutcome::Evaluated {
+            verdict: structural.apply(data_verdict),
+            record,
+        });
     }
 
     let model = match mode {
@@ -504,19 +529,22 @@ pub(super) fn finalize_prepared_rubric(
                 match record.cached_reaction(&cache_dir(), &session, None) {
                     Ok(r) => r,
                     Err(err) => {
-                        return Ok((
-                            NodeEvalVerdict::Ungraded {
+                        return Ok(RubricGradeOutcome::Evaluated {
+                            verdict: NodeEvalVerdict::Ungraded {
                                 reason: format!("no matching offline rubric reaction: {err:#}"),
                             },
-                            Some(record),
-                        ));
+                            record,
+                        });
                     }
                 }
             }
         }
     };
     record.reaction = Some(reaction);
-    Ok((reaction.apply(data_verdict), Some(record)))
+    Ok(RubricGradeOutcome::Evaluated {
+        verdict: reaction.apply(data_verdict),
+        record,
+    })
 }
 
 /// Deterministic failures and aborts bypass both session materialization and `Luna`.
@@ -531,9 +559,9 @@ pub(super) fn grade(
     turns: Vec<EvidenceTurn>,
     snapshots: (&Path, &Path),
     inherited: &[PublicRoomEvidence],
-) -> Result<(NodeEvalVerdict, Option<RubricRecord>)> {
+) -> Result<RubricGradeOutcome> {
     let Some(prepared) = prepare_room_rubric(data.clone(), world, node, &turns, snapshots, inherited)? else {
-        return Ok((data, None));
+        return Ok(RubricGradeOutcome::SkippedPreFailed(data));
     };
     finalize_prepared_rubric(prepared, mode)
 }

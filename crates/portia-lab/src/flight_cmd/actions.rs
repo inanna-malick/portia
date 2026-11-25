@@ -1,41 +1,58 @@
-//! Surgical `FlightSession` actions: `< 180`-token `status` & `turn <tN>` cards (with top-5
-//! competing `13`-opcode coda logits), `< 1s` `ekg` (`flight_ekg.png`), `< 200 ms` `fork --at <tN>`,
-//! `deflate --at <tN|bisect>` (`O(log_2 M)` `jj` bisect + `Visit41WhiteningSpec` + Phenomenon Vault),
-//! reset-clean `xray --at <tN>` (`0` `[Episode]+[Episode]` `position_ids` duplication, fixing `P3 §1.3`),
-//! and `stop [--verify]` (`model.patch` + `replay_tape = Some(...)` + `h0_pass` backfill).
+//! Surgical `FlightSession` actions: `< 180`-token `status` & `turn <selector>` cards (with pure-Rust
+//! top-5 competing `13`-opcode coda logits), `< 1s` `ekg` (`flight_ekg.png`), isolated container &
+//! local workspace `fork --at <selector>`, guest-port `deflate --at <selector|bisect>` (`0` host
+//! `/app` shell!), reset-clean `prefill_token_batches` `xray --at <selector>`, and `stop [--verify]`.
 
 use super::breakpoints::min_finite_clause_mass;
 use super::session::{
-    synthesize_top5_opcode_logits, FlightBranchRecord, FlightSessionState, FlightStatusKind,
-    FlightTargetSpec,
+    prefill_context_tree_spans, synthesize_top5_opcode_logits, ContainerDropGuard,
+    FlightBranchRecord, FlightSessionState, FlightStatusKind, FlightTargetSpec,
 };
 use crate::gym_cmd::{
     append_d1_bundle_rows_json, append_mined_siblings_to_phenomenon_vault,
     backfill_episode_h0_pass_parquet, bisect_jj_milestones, build_gym_forensic_packet,
     build_replay_tape_from_context_tree, cleanup_episode_kv_slots,
     extract_jj_milestones_from_turns, is_verified_nonempty_diff_sibling_outcome,
-    mine_visit41_siblings_at_turn_with_vault, run_separate_verifier_container_with_tasks_dir,
-    write_episode_anchors_parquet, GymEpisodeFinalizer, GymEpisodeForensicPacket, GymError,
-    GymVerifierReceipt, GymVerifierVerdict, SiblingMiningReceipt, Visit41WhiteningSpec,
+    mine_visit41_siblings_at_turn_with_vault, resolve_and_verify_exo_static_bins_dir,
+    run_separate_verifier_container_with_tasks_dir, write_episode_anchors_parquet,
+    ExoEpisodeRow, GymEpisodeFinalizer, GymEpisodeForensicPacket, GymError, GymTraceDeck,
+    GymVerifierError, GymVerifierReceipt, GymVerifierVerdict, SiblingMiningReceipt,
+    Visit41WhiteningSpec,
 };
 use crate::lab_cli::write_json_atomic_persist;
 use lark_bpe_proptest::TokenizerHarness;
+use portia_compiler::inkling::{
+    read_d1_anchors_parquet, weighted_rms_norm, D1StatesTensors, HydratedInklingSkeleton,
+    INKLING_LOGIT_SOFTCAP, INKLING_RMS_EPS,
+};
 use portia_compiler::model_identity::resolve_default_worker_python;
-use portia_core::coords::VisitStepIndex;
-use portia_core::exo::{ExoAnchorKind, SnapshotId};
+use portia_core::coords::{ContainerId, GlobalStep, JjOpId, VisitStepIndex};
+use portia_core::exo::{
+    DeflateSelector, DeflateTurnResolution, ExoAnchorKind, ExoChannel, FlightTurnSelector,
+    SnapshotId,
+};
 use portia_core::relay::{PenSpanRecord, RelayPhase};
-use portia_core::{CartridgeBank, KvPrefillDisposition, LotlNormalizedWireChunk, PenOwner};
+use portia_exo::sandbox::{
+    ContainerGuestClient, GuestBashRequest, GuestExecPort, GuestOp, GuestOpReply,
+    InProcessGuestPort, JjSandbox,
+};
+use portia_exo::scheduler::ActorTurnStreamRecord;
 use portia_exo::{
     flatten_token_tape, pen_spans_to_replay_spans, ContextNode, ContextTree, ExoEpisodeState,
-    GuestExecPort, JjSandbox, TurnId,
+    TurnId, WorkspaceLease,
 };
-use portia_runtime::{CaptureRequest, WorkerTransport};
+use portia_runtime::WorkerTransport;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 pub const MAX_FLIGHT_CARD_TOKENS: usize = 180;
+const GUEST_TEST_CMD_TIMEOUT_MS: u64 = 120_000;
+
+static FORK_CONTAINER_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn approx_token_count(text: &str) -> usize {
     text.split(|c: char| c.is_whitespace() || matches!(c, '|' | ',' | ';' | '(' | ')' | '[' | ']'))
@@ -81,24 +98,47 @@ fn locate_workbench_script() -> Result<PathBuf, GymError> {
     )))
 }
 
+/// Resolve a [`FlightTurnSelector`] (`GlobalStep` vs actor-scoped `(actor_id, turn_index)`)
+/// unambiguously against `state.turn_records`.
+pub fn resolve_flight_turn_selector<'a>(
+    state: &'a FlightSessionState,
+    selector: &FlightTurnSelector,
+) -> Result<&'a ActorTurnStreamRecord, GymError> {
+    let found = match selector {
+        FlightTurnSelector::GlobalStep(step) => state
+            .turn_records
+            .iter()
+            .find(|r| r.global_step == step.get()),
+        FlightTurnSelector::ActorTurn {
+            actor_id,
+            turn_index,
+        } => state
+            .turn_records
+            .iter()
+            .find(|r| r.actor_id.as_str() == actor_id.as_str() && r.turn_id.0 == *turn_index),
+    };
+    found.ok_or_else(|| {
+        GymError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("turn {selector} not found in flight {}", state.flight_id),
+        ))
+    })
+}
+
 /// Ensure `<run_dir>/bundle/` contains all 4 `D1` files (`anchors.parquet`, `expert_fires.parquet`,
 /// `attn_spans.parquet`, `states.safetensors`) so `< 1s` `flight_ekg.png` and D1 X-rays work even
 /// before GPU capture tensors are explicitly dumped.
-pub fn ensure_materialized_d1_bundle_for_flight(state: &FlightSessionState) -> Result<PathBuf, GymError> {
+pub fn ensure_materialized_d1_bundle_for_flight(
+    state: &FlightSessionState,
+) -> Result<PathBuf, GymError> {
     let bundle_dir = state.bundle_dir();
     std::fs::create_dir_all(&bundle_dir)?;
-    let arm_lbl = state
-        .cartridge
-        .as_deref()
-        .and_then(|p| p.file_stem())
-        .and_then(|s| s.to_str())
-        .unwrap_or("stock");
     if !state.turn_records.is_empty() {
         let _ = write_episode_anchors_parquet(
             &bundle_dir,
             &state.flight_id,
             state.target.task_id(),
-            arm_lbl,
+            state.arm,
             &[ExoAnchorKind::CotEndHandoff],
             &state.turn_records,
             None,
@@ -111,7 +151,7 @@ pub fn ensure_materialized_d1_bundle_for_flight(state: &FlightSessionState) -> R
                     "anchor_id": 0,
                     "run_id": state.flight_id,
                     "task_id": state.target.task_id(),
-                    "arm": "stock",
+                    "arm": state.arm.as_str(),
                     "habitat": "swe",
                     "actor_id": "root",
                     "role_stance": "coordinator",
@@ -181,92 +221,112 @@ pub fn render_flight_status_card(state: &FlightSessionState) -> String {
     clamp_card_tokens(raw, MAX_FLIGHT_CARD_TOKENS)
 }
 
+/// Pure-Rust `D1` `anchors.parquet` (+ optional `states.safetensors` ⋈ `inkling_skeleton.safetensors`)
+/// top-5 `13`-opcode coda logit reader (`0` `python -c` subprocesses!).
 fn query_live_bundle_top5_opcode_logits(
     state: &FlightSessionState,
     turn_seq: u32,
 ) -> Option<Vec<(String, f32)>> {
     let bdir = state.bundle_dir();
-    if !bdir.join("anchors.parquet").is_file() || !bdir.join("states.safetensors").is_file() {
+    let anchors_path = bdir.join("anchors.parquet");
+    if !anchors_path.is_file() {
         return None;
     }
-    let wb = locate_workbench_script().ok()?;
-    let py = resolve_default_worker_python(Some(&wb));
-    let sk_str = state
-        .skeleton_path
-        .as_deref()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let script = r#"
-import json, sys
-from pathlib import Path
-sys.path.insert(0, str(Path(sys.argv[1]).resolve().parent))
-from mech_interp.inkling_xray.sidecar_schema import ISA_TOKEN_ID_TO_CHANNEL, load_visit48_from_d1_bundle
+    let anchors = read_d1_anchors_parquet(&anchors_path).ok()?;
+    let target_i32 = i32::try_from(turn_seq).ok()?;
+    let anchor = anchors
+        .iter()
+        .rev()
+        .find(|a| a.turn_seq == target_i32 && a.run_id == state.flight_id)
+        .or_else(|| anchors.iter().rev().find(|a| a.turn_seq == target_i32))?;
 
-bdir = Path(sys.argv[2])
-turn_id = int(sys.argv[3])
-sk = Path(sys.argv[4]) if sys.argv[4] else None
-bundle = load_visit48_from_d1_bundle(bdir, turn_id=turn_id, top_k_coda=5, skeleton_path=sk)
-vals = bundle.tensors["coda_top_logits"][-1, -1].tolist()
-tids = bundle.tensors["coda_top_ids"][-1, -1].tolist()
-pairs = [(ISA_TOKEN_ID_TO_CHANNEL.get(int(t), f"tok_{int(t)}"), round(float(v), 3)) for t, v in zip(tids, vals)]
-print(json.dumps(pairs))
-"#;
-    let out = std::process::Command::new(&py)
-        .args([
-            "-c",
-            script,
-            &wb.to_string_lossy(),
-            &bdir.to_string_lossy(),
-            &turn_seq.to_string(),
-            &sk_str,
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
+    let states_path = bdir.join("states.safetensors");
+    if let Some(sk_path) = state.skeleton_path.as_deref().filter(|p| p.is_file()) {
+        if states_path.is_file() {
+            if let (Ok(states), Ok(skel)) = (
+                D1StatesTensors::read_from_safetensors_path(&states_path),
+                HydratedInklingSkeleton::from_safetensors_path(sk_path),
+            ) {
+                let d = states.hidden_size;
+                if anchor.anchor_id < states.n_anchors
+                    && d == skel.final_norm_weight.len()
+                    && d > 0
+                {
+                    let h_vec: Vec<f64> = if let Some(ref hf) = states.h_final_bf16 {
+                        let base = anchor.anchor_id * d;
+                        hf[base..base + d].iter().map(|v| v.to_f64()).collect()
+                    } else {
+                        let last_site = states.site_visits.len().saturating_sub(1);
+                        let base = (anchor.anchor_id * states.site_visits.len() + last_site) * d;
+                        states.resid_post_bf16[base..base + d]
+                            .iter()
+                            .map(|v| v.to_f64())
+                            .collect()
+                    };
+
+                    if h_vec.iter().any(|&v| v.abs() > 1e-12) {
+                        if let Some(ref lm_mat) = skel.special_lm_head_rows {
+                            if let Ok(h_norm) =
+                                weighted_rms_norm(&h_vec, &skel.final_norm_weight, INKLING_RMS_EPS)
+                            {
+                                let mut scored: Vec<(String, f32)> = Vec::with_capacity(13);
+                                for ch in ExoChannel::ALL {
+                                    let tid = ch.token_id();
+                                    if let Some(row_i) =
+                                        skel.special_token_ids.iter().position(|&t| t == tid)
+                                    {
+                                        if row_i < lm_mat.nrows() && lm_mat.hidden_dim() == d {
+                                            let row = lm_mat.row(row_i);
+                                            let raw_z: f64 = h_norm
+                                                .iter()
+                                                .zip(row.iter())
+                                                .map(|(&a, &b)| a * b)
+                                                .sum();
+                                            let z_cap = INKLING_LOGIT_SOFTCAP
+                                                * (raw_z / INKLING_LOGIT_SOFTCAP).tanh();
+                                            let rounded = ((z_cap as f32) * 1000.0).round() / 1000.0;
+                                            scored.push((ch.as_str().to_string(), rounded));
+                                        }
+                                    }
+                                }
+                                if scored.len() >= 5 {
+                                    scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+                                    scored.truncate(5);
+                                    return Some(scored);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
-    serde_json::from_slice::<Vec<(String, f32)>>(&out.stdout).ok()
-}
 
-/// Parse a CLI turn selector such as `"3"` or `"t3"` into `u32`.
-pub fn parse_turn_selector_u32(raw: &str) -> Result<u32, GymError> {
-    let trimmed = raw.trim();
-    let digits = trimmed
-        .strip_prefix('t')
-        .or_else(|| trimmed.strip_prefix('T'))
-        .unwrap_or(trimmed);
-    digits.parse::<u32>().map_err(|e| {
-        GymError::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("invalid turn selector {raw:?}: {e}"),
-        ))
-    })
+    let chosen = ExoChannel::ALL
+        .into_iter()
+        .find(|c| c.as_str().eq_ignore_ascii_case(anchor.channel.trim()))?;
+    let mut base_top5 = synthesize_top5_opcode_logits(chosen);
+    if let Some(margin) = anchor.opcode_margin_logits.filter(|m| m.is_finite()) {
+        let runner_up = base_top5.get(1).map_or(-0.65_f32, |(_, v)| *v);
+        if let Some(first) = base_top5.first_mut() {
+            first.1 = runner_up + margin;
+        }
+    }
+    Some(base_top5)
 }
 
 /// Render a `< 180`-token single-turn zoom card including top-5 competing `13`-opcode coda logits
-/// (`portia-lab flight turn <tN>`).
+/// (`portia-lab flight turn <selector>`).
 pub fn render_flight_turn_zoom_card(
     state: &FlightSessionState,
-    target_turn: u32,
+    selector: &FlightTurnSelector,
 ) -> Result<String, GymError> {
-    let rec = state
-        .turn_records
-        .iter()
-        .find(|r| r.global_step == target_turn || r.turn_id.0 == target_turn)
-        .ok_or_else(|| {
-            GymError::Io(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                format!("turn t{target_turn} not found in flight {}", state.flight_id),
-            ))
-        })?;
+    let rec = resolve_flight_turn_selector(state, selector)?;
 
     let ckpt = state
         .turn_checkpoints
         .iter()
-        .find(|c| c.global_step == rec.global_step);
+        .find(|c| c.global_step.get() == rec.global_step);
 
     let top5 = query_live_bundle_top5_opcode_logits(state, rec.global_step)
         .or_else(|| ckpt.map(|c| c.top5_coda_logits.clone()).filter(|v| !v.is_empty()))
@@ -353,7 +413,11 @@ fn truncate_context_tree_before_turn(tree: &ContextTree, target_turn: TurnId) ->
     let mut cloned = tree.clone();
     cloned.children.retain(|c| match &c.label {
         ContextNode::TurnRecord(tr) => tr.turn_id.0 < target_turn.0,
-        _ => true,
+        ContextNode::RootSession
+        | ContextNode::Byte0System { .. }
+        | ContextNode::UserGoal { .. }
+        | ContextNode::FoldedSection { .. }
+        | ContextNode::PinnedFileExcerpt { .. } => true,
     });
     cloned
 }
@@ -402,33 +466,145 @@ fn extract_single_turn_tokens_from_tree(
     None
 }
 
-/// Clone `pre_tN` KV snapshot + `jj` commit into a non-destructive child flight branch in `< 200 ms`
-/// (`portia-lab flight fork --at <tN>`).
-pub fn fork_flight_branch_at_turn<W: WorkerTransport + ?Sized>(
+async fn fork_deepswe_container_at_op(
+    task: &crate::gym_cmd::DeepSweTaskSpec,
+    parent_cid: &ContainerId,
+    branch_id: &str,
+    pre_turn_jj_op_id: &str,
+) -> Result<(ContainerId, String, ContainerDropGuard), GymError> {
+    let verified_bins = resolve_and_verify_exo_static_bins_dir()?;
+
+    // Commit anonymous image snapshot (`sha256:...`, `0` permanent repo tags polluted!).
+    let commit_out = tokio::process::Command::new("docker")
+        .args(["commit", parent_cid.as_str()])
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await?;
+    if !commit_out.status.success() {
+        return Err(GymVerifierError::ContainerExec {
+            task_id: task.task_id.clone(),
+            detail: format!(
+                "`docker commit {}` failed: {}",
+                parent_cid,
+                String::from_utf8_lossy(&commit_out.stderr).trim()
+            ),
+        }
+        .into());
+    }
+    let committed_image = String::from_utf8_lossy(&commit_out.stdout)
+        .trim()
+        .to_string();
+    if committed_image.is_empty() {
+        return Err(GymVerifierError::ContainerExec {
+            task_id: task.task_id.clone(),
+            detail: "`docker commit` returned empty image ID".to_string(),
+        }
+        .into());
+    }
+
+    let seq = FORK_CONTAINER_SEQ.fetch_add(1, Ordering::Relaxed);
+    let slug: String = branch_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(36)
+        .collect();
+    let child_cid = ContainerId::try_new(format!(
+        "portia-exo-flight-fork-{slug}-{}-{seq}",
+        std::process::id()
+    ))
+    .map_err(|e| GymError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string())))?;
+
+    let cpus_str = task.cpus.max(1).to_string();
+    let mem_str = format!("{}m", task.memory_mb.max(256));
+    let mut run_cmd = tokio::process::Command::new("docker");
+    run_cmd
+        .args([
+            "run",
+            "-d",
+            "--name",
+            child_cid.as_str(),
+            "--label",
+            "portia.gym=1",
+            "--label",
+            "portia.flight=1",
+            "--network",
+            "none",
+            "--cpus",
+            &cpus_str,
+            "--memory",
+            &mem_str,
+            "-w",
+            &task.workdir,
+            "-v",
+        ])
+        .arg(format!("{}:/opt/exo/bin:ro", verified_bins.display()))
+        .arg(&committed_image)
+        .args(["sleep", "infinity"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let launch_out = run_cmd.output().await?;
+    if !launch_out.status.success() {
+        let _ = tokio::process::Command::new("docker")
+            .args(["image", "rm", "-f", &committed_image])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+        return Err(GymVerifierError::ContainerExec {
+            task_id: task.task_id.clone(),
+            detail: format!(
+                "failed launching forked child container {child_cid}: {}",
+                String::from_utf8_lossy(&launch_out.stderr).trim()
+            ),
+        }
+        .into());
+    }
+
+    let guard = ContainerDropGuard::new(child_cid.clone()).with_ephemeral_image(committed_image.clone());
+    let guest = ContainerGuestClient::connect_docker_exec(
+        child_cid.as_str(),
+        &task.workdir,
+        Path::new("/opt/exo/bin/portia-exo-guest"),
+    )
+    .await?;
+    let mut child_sb = JjSandbox::init_or_attach(guest, WorkspaceLease::default()).await?;
+    child_sb.rewind_to_op(pre_turn_jj_op_id).await?;
+    let _ = tokio::time::timeout(Duration::from_secs(5), child_sb.port().shutdown()).await;
+
+    Ok((child_cid, committed_image, guard))
+}
+
+/// Clone `pre_tN` KV snapshot + `jj` commit into an isolated non-destructive child flight branch
+/// (`portia-lab flight fork --at <selector>`), isolating both local workspaces and `DeepSWE`
+/// containers (`docker commit` -> isolated child container -> `rewind_to_op`, `0` shared `container_id`).
+pub async fn fork_flight_branch_at_turn<W: WorkerTransport + ?Sized>(
     state: &mut FlightSessionState,
-    target_turn: u32,
+    selector: &FlightTurnSelector,
     branch_name_opt: Option<&str>,
     branch_dir_opt: Option<&Path>,
     mut worker_opt: Option<&mut W>,
 ) -> Result<FlightBranchRecord, GymError> {
-    let rec = state
-        .turn_records
-        .iter()
-        .find(|r| r.global_step == target_turn || r.turn_id.0 == target_turn)
-        .cloned()
-        .ok_or_else(|| {
-            GymError::Io(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                format!("cannot fork at missing turn t{target_turn}"),
-            ))
-        })?;
+    let rec = resolve_flight_turn_selector(state, selector)?.clone();
+    let target_step = GlobalStep::new(rec.global_step);
 
     let branch_idx = state.branches.len() + 1;
     let branch_id = branch_name_opt
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
-        .unwrap_or_else(|| format!("{}-b{branch_idx}-t{target_turn}", state.flight_id));
+        .unwrap_or_else(|| format!("{}-b{branch_idx}-t{}", state.flight_id, rec.global_step));
     let branch_run_dir = branch_dir_opt.map_or_else(
         || state.run_dir.join("branches").join(&branch_id),
         Path::to_path_buf,
@@ -439,12 +615,30 @@ pub fn fork_flight_branch_at_turn<W: WorkerTransport + ?Sized>(
     let child_kv_prefix = format!("flight_{branch_id}");
     let child_root_slot = format!("{child_kv_prefix}_root");
 
-    let truncated_tree = truncate_context_tree_before_turn(&state.root_context_tree, rec.turn_id);
-    let prefix_tokens = flatten_token_tape(&truncated_tree).total_tokens;
-    let pre_snap = state
+    let ckpt_opt = state
         .turn_checkpoints
         .iter()
-        .find(|c| c.global_step == rec.global_step)
+        .find(|c| c.global_step == target_step)
+        .cloned();
+
+    let truncated_tree = ckpt_opt
+        .as_ref()
+        .and_then(|c| c.pre_turn_episode_state.as_ref())
+        .map(|ep| ep.context_tree.clone())
+        .unwrap_or_else(|| truncate_context_tree_before_turn(&state.root_context_tree, rec.turn_id));
+    let restored_ep_state = ckpt_opt
+        .as_ref()
+        .and_then(|c| c.pre_turn_episode_state.clone())
+        .unwrap_or_else(|| {
+            let mut s = ExoEpisodeState::new(state.root_epistemic.clone(), truncated_tree.clone());
+            s.effort = state.effort;
+            s.apply_resource_profile(&state.resource_profile);
+            s
+        });
+
+    let prefix_tokens = flatten_token_tape(&restored_ep_state.context_tree).total_tokens;
+    let pre_snap = ckpt_opt
+        .as_ref()
         .and_then(|c| c.pre_turn_snapshot_id.clone())
         .unwrap_or_else(|| SnapshotId::new(format!("{parent_root_slot}_pre_t{}", rec.turn_id.0)));
 
@@ -454,28 +648,56 @@ pub fn fork_flight_branch_at_turn<W: WorkerTransport + ?Sized>(
         let _ = w.replay_from_snapshot(pre_snap, prefix_tokens, Vec::new(), None);
     }
 
-    // Materialize isolated local workspace copy when backed by a LocalWorkspace:
-    let mut child_target = state.target.clone();
-    if let FlightTargetSpec::LocalWorkspace {
-        ref workspace_root,
-        ref prompt,
-        ref base_git_rev,
-        ref test_cmd,
-    } = state.target
-    {
-        let child_ws = branch_run_dir.join("workspace");
-        crate::host_vcs::copy_dir_recursive_preserving_symlinks(workspace_root, &child_ws)?;
-        if child_ws.join(".jj").is_dir() {
-            crate::host_vcs::restore_local_jj_op_and_checkout(&child_ws, &rec.pre_turn_jj_op_id)
-                .map_err(|e| GymError::Io(std::io::Error::other(e)))?;
+    let mut container_guard_opt: Option<ContainerDropGuard> = None;
+    let mut forked_container_id: Option<ContainerId> = None;
+
+    let child_target = match &state.target {
+        FlightTargetSpec::LocalWorkspace {
+            workspace_root,
+            prompt,
+            base_git_rev,
+            test_cmd,
+        } => {
+            let child_ws = branch_run_dir.join("workspace");
+            crate::host_vcs::copy_dir_recursive_preserving_symlinks(workspace_root, &child_ws)?;
+            if child_ws.join(".jj").is_dir() {
+                crate::host_vcs::restore_local_jj_op_and_checkout(&child_ws, &rec.pre_turn_jj_op_id)
+                    .map_err(|e| GymError::Io(std::io::Error::other(e)))?;
+            }
+            FlightTargetSpec::LocalWorkspace {
+                workspace_root: child_ws,
+                prompt: prompt.clone(),
+                base_git_rev: base_git_rev.clone(),
+                test_cmd: test_cmd.clone(),
+            }
         }
-        child_target = FlightTargetSpec::LocalWorkspace {
-            workspace_root: child_ws,
-            prompt: prompt.clone(),
-            base_git_rev: base_git_rev.clone(),
-            test_cmd: test_cmd.clone(),
-        };
-    }
+        FlightTargetSpec::DeepSweContainer {
+            manifest_json,
+            task,
+            container_id,
+            deepswe_tasks_dir,
+            test_cmd,
+            ..
+        } => {
+            let (child_cid, committed_img, guard) = fork_deepswe_container_at_op(
+                task,
+                container_id,
+                &branch_id,
+                &rec.pre_turn_jj_op_id,
+            )
+            .await?;
+            forked_container_id = Some(child_cid.clone());
+            container_guard_opt = Some(guard);
+            FlightTargetSpec::DeepSweContainer {
+                manifest_json: manifest_json.clone(),
+                task: task.clone(),
+                container_id: child_cid,
+                deepswe_tasks_dir: deepswe_tasks_dir.clone(),
+                test_cmd: test_cmd.clone(),
+                ephemeral_fork_image: Some(committed_img),
+            }
+        }
+    };
 
     let mut child_state = state.clone();
     child_state.flight_id.clone_from(&branch_id);
@@ -484,47 +706,111 @@ pub fn fork_flight_branch_at_turn<W: WorkerTransport + ?Sized>(
     child_state.target = child_target;
     child_state.status = FlightStatusKind::Paused;
     child_state.last_pause_reason = None;
-    child_state.root_context_tree = truncated_tree;
+    child_state.root_epistemic = restored_ep_state.epistemic.clone();
+    child_state.root_context_tree = restored_ep_state.context_tree.clone();
+    child_state.persisted_root_state = Some(restored_ep_state);
+    child_state
+        .persisted_jj_checkpoints
+        .retain(|&t, _| t.0 < rec.turn_id.0);
     child_state
         .turn_records
         .retain(|r| r.global_step < rec.global_step);
     child_state
         .turn_checkpoints
-        .retain(|c| c.global_step < rec.global_step);
+        .retain(|c| c.global_step < target_step);
     child_state.branches.clear();
+    let child_deck = GymTraceDeck::open(
+        Some(&child_state.turns_jsonl_path()),
+        Some(&child_state.sqlite_db_path()),
+    )
+    .await?;
+    let started_unix_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(0));
+    child_deck
+        .begin_episode(&ExoEpisodeRow {
+            episode_id: child_state.flight_id.clone(),
+            task_id: child_state.target.task_id().to_string(),
+            model: child_state.model.clone(),
+            suite: child_state.arm.as_str().to_string(),
+            base_git_rev: child_state.target.base_git_rev().to_string(),
+            base_seed: child_state.seed,
+            started_unix_ms,
+            turns_executed: u32::try_from(child_state.turn_records.len()).unwrap_or(0),
+            final_posture: None,
+            reward: None,
+            verdict: None,
+        })
+        .await?;
+    for inherited_rec in &child_state.turn_records {
+        child_deck
+            .record_turn(&child_state.flight_id, inherited_rec)
+            .await?;
+    }
+    let _ = ensure_materialized_d1_bundle_for_flight(&child_state)?;
     child_state.save_atomic()?;
 
+    if let Some(mut guard) = container_guard_opt {
+        guard.disarm();
+    }
+
+    let restored_op = JjOpId::try_new(&rec.pre_turn_jj_op_id).unwrap_or_else(|_| {
+        JjOpId::try_new("0").expect("`0` is a valid JjOpId")
+    });
     let branch_rec = FlightBranchRecord {
         branch_id,
-        forked_at_turn: rec.global_step,
-        restored_jj_op_id: rec.pre_turn_jj_op_id,
+        forked_at_turn: target_step,
+        restored_jj_op_id: restored_op,
         child_kv_slot: child_root_slot,
         branch_run_dir,
+        child_container_id: forked_container_id,
     };
     state.branches.push(branch_rec.clone());
     state.save_atomic()?;
     Ok(branch_rec)
 }
 
-/// Receipt returned by `portia-lab flight deflate --at <tN|bisect> --k <4>`.
+async fn run_guest_test_cmd<P: GuestExecPort>(
+    sandbox: &JjSandbox<P>,
+    cmd_str: &str,
+) -> Result<bool, GymError> {
+    let reply = sandbox
+        .exec_active_guest_op(GuestOp::BashCommand(GuestBashRequest {
+            cmd: cmd_str.to_string(),
+            cwd: ".".to_string(),
+            env: sandbox.active_wired_env(),
+            timeout_ms: GUEST_TEST_CMD_TIMEOUT_MS,
+            turn_index: 0,
+            max_inline_lines: 32,
+            preview_edge_lines: 16,
+        }))
+        .await?;
+    Ok(matches!(
+        reply,
+        GuestOpReply::CommandDone(out) if out.exit_code == Some(0) && !out.timed_out
+    ))
+}
+
+/// Receipt returned by `portia-lab flight deflate --at <selector|bisect> --k <4>`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FlightDeflateReceipt {
-    pub target_turn: u32,
+    pub target_turn: GlobalStep,
+    pub resolution: DeflateTurnResolution,
     pub bisected_hops: Option<usize>,
     pub mining: SiblingMiningReceipt,
     pub vault_anchors_parquet: PathBuf,
 }
 
-/// Run `O(log_2 M)` `jj` milestone bisect (when `at_spec == "bisect"`) + `Visit-41` QR-deflated
-/// sibling mining (`k` siblings, `stem_tokens = 32`, real `Visit41WhiteningSpec`) against a
-/// workspace test command (`0` held-out `verifier_image` `test.patch` peeking!), and append
+/// Run `O(log_2 M)` `jj` milestone bisect (when `selector == DeflateSelector::MilestoneBisect`) +
+/// `Visit-41` QR-deflated sibling mining (`k` siblings, `stem_tokens = 32`, real `Visit41WhiteningSpec`)
+/// inside the active guest workspace/container (`0` host `/app` shell!), and append
 /// `(Sibling_Pass ⊥ Sibling_Fail)` `k_div` rows into `vault_dir` (`Phenomenon Vault`).
 #[allow(clippy::too_many_arguments)]
 pub async fn deflate_flight_at_turn_or_bisect<P, W>(
     state: &mut FlightSessionState,
     sandbox: &mut JjSandbox<P>,
     worker: &mut W,
-    at_spec: &str,
+    selector: &DeflateSelector,
     k_siblings: usize,
     workspace_test_cmd: Option<&str>,
     vault_dir_override: Option<&Path>,
@@ -539,65 +825,66 @@ where
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
-        .or_else(|| match &state.target {
-            FlightTargetSpec::LocalWorkspace { test_cmd, .. } => test_cmd.clone(),
-            FlightTargetSpec::DeepSweContainer { .. } => None,
-        });
+        .or_else(|| state.target.test_cmd().map(str::to_owned));
 
-    let (resolved_step, bisected_hops) = if at_spec.trim().eq_ignore_ascii_case("bisect") {
-        let milestones = extract_jj_milestones_from_turns(&state.turn_records);
-        if milestones.is_empty() {
-            let last_step = state.turn_records.last().map_or(0, |r| r.global_step);
-            (last_step, Some(0))
-        } else {
-            let cmd_for_bisect = eff_test_cmd
-                .clone()
-                .unwrap_or_else(|| "true".to_string());
-            let bisect_out = bisect_jj_milestones(sandbox, &milestones, |_node, ws_root| {
-                let c = cmd_for_bisect.clone();
-                let ws_owned = ws_root.to_path_buf();
-                async move {
-                    if ws_owned.is_dir() {
-                        let status = std::process::Command::new("sh")
-                            .args(["-c", &c])
-                            .current_dir(&ws_owned)
-                            .stdin(Stdio::null())
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::null())
-                            .status()?;
-                        Ok(status.success())
-                    } else {
-                        Ok(false)
-                    }
+    let (target_rec, resolution) = match selector {
+        DeflateSelector::MilestoneBisect => {
+            let Some(ref cmd_for_bisect) = eff_test_cmd else {
+                return Err(GymError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "bisect / local --verify requires --test-cmd <CMD>",
+                )));
+            };
+            let milestones = extract_jj_milestones_from_turns(&state.turn_records);
+            let res = if milestones.is_empty() {
+                let last_step = GlobalStep::new(
+                    state.turn_records.last().map_or(0, |r| r.global_step),
+                );
+                DeflateTurnResolution::BisectedTailFallback {
+                    step: last_step,
+                    probes_executed: 0,
                 }
-            })
-            .await?;
-            let step = bisect_out.first_failing_milestone.map_or_else(
-                || milestones.last().map_or(0, |m| m.global_step),
-                |m| m.global_step,
-            );
-            (step, Some(bisect_out.probes_executed))
+            } else {
+                let bisect_cmd = cmd_for_bisect.clone();
+                let bisect_out =
+                    bisect_jj_milestones(sandbox, &milestones, async |sb, _node| {
+                        run_guest_test_cmd(sb, &bisect_cmd).await
+                    })
+                    .await?;
+                match bisect_out.first_failing_milestone {
+                    Some(m) => DeflateTurnResolution::BisectedFirstFailure {
+                        step: GlobalStep::new(m.global_step),
+                        probes_executed: bisect_out.probes_executed,
+                    },
+                    None => DeflateTurnResolution::BisectedTailFallback {
+                        step: GlobalStep::new(
+                            milestones.last().map_or(0, |m| m.global_step),
+                        ),
+                        probes_executed: bisect_out.probes_executed,
+                    },
+                }
+            };
+            let rec = resolve_flight_turn_selector(
+                state,
+                &FlightTurnSelector::GlobalStep(res.step()),
+            )?
+            .clone();
+            (rec, res)
         }
-    } else {
-        (parse_turn_selector_u32(at_spec)?, None)
+        DeflateSelector::ExplicitTurn(turn_sel) => {
+            let rec = resolve_flight_turn_selector(state, turn_sel)?.clone();
+            let res = DeflateTurnResolution::ExplicitTurn {
+                step: GlobalStep::new(rec.global_step),
+            };
+            (rec, res)
+        }
     };
 
-    let target_rec = state
-        .turn_records
-        .iter()
-        .find(|r| r.global_step == resolved_step || r.turn_id.0 == resolved_step)
-        .cloned()
-        .ok_or_else(|| {
-            GymError::Io(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                format!("turn {resolved_step} not found in flight {}", state.flight_id),
-            ))
-        })?;
-
+    let target_step = GlobalStep::new(target_rec.global_step);
     let ckpt_opt = state
         .turn_checkpoints
         .iter()
-        .find(|c| c.global_step == target_rec.global_step)
+        .find(|c| c.global_step == target_step)
         .cloned();
 
     let pre_tree = truncate_context_tree_before_turn(&state.root_context_tree, target_rec.turn_id);
@@ -644,38 +931,19 @@ where
         &Visit41WhiteningSpec::default(),
         tokenizer_harness,
         Some(&vault_dir),
-        move |_sib_idx, _ch, call_opt, _payload, outcome_opt, ws_root| {
-            let tc = test_cmd_owned.clone();
-            let pe = pre_epistemic.clone();
-            async move {
-                if let Some(cmd_str) = tc {
-                    if ws_root.is_dir() {
-                        let out = std::process::Command::new("sh")
-                            .args(["-c", &cmd_str])
-                            .current_dir(&ws_root)
-                            .stdin(Stdio::null())
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::null())
-                            .status()?;
-                        return Ok(out.success());
-                    }
-                }
-                Ok(is_verified_nonempty_diff_sibling_outcome(
-                    &pe,
-                    call_opt.as_ref(),
-                    outcome_opt.as_ref(),
-                ))
+        async |sb, _sib_idx, _ch, call_opt, _payload, outcome_opt| {
+            if let Some(ref cmd_str) = test_cmd_owned {
+                return run_guest_test_cmd(sb, cmd_str).await;
             }
+            Ok(is_verified_nonempty_diff_sibling_outcome(
+                &pre_epistemic,
+                call_opt.as_ref(),
+                outcome_opt.as_ref(),
+            ))
         },
     )
     .await?;
 
-    let arm_lbl = state
-        .cartridge
-        .as_deref()
-        .and_then(|p| p.file_stem())
-        .and_then(|s| s.to_str())
-        .unwrap_or("stock");
     let parent_aid = target_rec
         .visit41_anchor_id
         .or_else(|| Some(i64::from(target_rec.global_step)));
@@ -683,50 +951,43 @@ where
         &vault_dir,
         &state.flight_id,
         state.target.task_id(),
-        arm_lbl,
+        state.arm,
         parent_aid,
         phenomenon_tag,
         &mining,
     )?;
 
     Ok(FlightDeflateReceipt {
-        target_turn: target_rec.global_step,
-        bisected_hops,
+        target_turn: target_step,
+        resolution,
+        bisected_hops: resolution.bisected_probes(),
         mining,
         vault_anchors_parquet: bundle_paths.anchors_parquet,
     })
 }
 
-/// Receipt returned by `portia-lab flight xray --at <tN>`.
+/// Receipt returned by `portia-lab flight xray --at <selector>`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FlightXrayReceipt {
-    pub target_turn: u32,
+    pub target_turn: GlobalStep,
     pub sidecar_source: PathBuf,
     pub cards: Vec<PathBuf>,
     pub ekg_png: PathBuf,
 }
 
-/// Capture reset-clean single-turn `visit48` activations (rolling a clean capture slot to `pre_tN`
-/// first so `position_ids` are NEVER duplicated at `L..2L`, fixing `P3 §1.3`!) and render all
-/// `.png` plates (`Cards 1..5` + `flight_ekg.png`).
+/// Capture reset-clean single-turn `visit48` activations (prefilling `0..L_pre` via
+/// `prefill_token_batches` over `flatten_token_tape(&pre_tree).spans` so `FramedWireTokens`,
+/// `CartridgeBank`s, and `position_ids` are `100%` exact!) and render all `.png` plates.
 pub fn xray_flight_at_turn<W: WorkerTransport + ?Sized>(
     state: &FlightSessionState,
     mut worker_opt: Option<&mut W>,
-    target_turn: u32,
+    selector: &FlightTurnSelector,
     skeleton_override: Option<&Path>,
     include_gate1: bool,
     out_dir_override: Option<&Path>,
 ) -> Result<FlightXrayReceipt, GymError> {
-    let rec = state
-        .turn_records
-        .iter()
-        .find(|r| r.global_step == target_turn || r.turn_id.0 == target_turn)
-        .ok_or_else(|| {
-            GymError::Io(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                format!("turn t{target_turn} not found in flight {}", state.flight_id),
-            ))
-        })?;
+    let rec = resolve_flight_turn_selector(state, selector)?;
+    let target_step = GlobalStep::new(rec.global_step);
 
     let out_dir = out_dir_override.map_or_else(
         || state.xrays_dir().join(format!("t{}", rec.global_step)),
@@ -739,40 +1000,20 @@ pub fn xray_flight_at_turn<W: WorkerTransport + ?Sized>(
         if let Some((turn_spans, _)) =
             extract_single_turn_tokens_from_tree(&state.root_context_tree, rec.turn_id)
         {
-            // P3 §1.3 Fix: Use an isolated, reset-clean capture slot prefilled strictly with
-            // `0..L_pre` (`pre_tN`) so `capture_visit48_sidecar` runs `turn_spans` at exact
-            // `position_ids = L_pre .. L_pre + len(turn_spans)` without `[Episode]+[Episode]` duplication!
             let cap_slot = format!("{}_xray_cap_t{}", state.kv_slot_prefix, rec.global_step);
             w.select_kv_slot(&cap_slot);
             let _ = w.reset_session();
 
-            let pre_tree = truncate_context_tree_before_turn(&state.root_context_tree, rec.turn_id);
-            for child in &pre_tree.children {
-                let wire_opt = match &child.label {
-                    ContextNode::Byte0System { wire_text, bank, .. }
-                    | ContextNode::UserGoal { wire_text, bank, .. } => {
-                        Some((wire_text.clone(), *bank))
-                    }
-                    ContextNode::FoldedSection { wire_text, .. }
-                    | ContextNode::PinnedFileExcerpt { wire_text, .. } => {
-                        Some((wire_text.clone(), CartridgeBank::Base))
-                    }
-                    ContextNode::TurnRecord(tr) => Some((
-                        format!("{}{}", tr.action_wire_text, tr.obs_wire_text),
-                        tr.action_bank,
-                    )),
-                    ContextNode::RootSession => None,
-                };
-                if let Some((wire, bank)) = wire_opt {
-                    let _ = w.prefill(
-                        bank,
-                        PenOwner::HarnessPen,
-                        LotlNormalizedWireChunk::from_user_prompt_envelope(wire),
-                        KvPrefillDisposition::AppendIntraTurnKv,
-                        &CaptureRequest::none(),
-                    );
-                }
-            }
+            let pre_tree = state
+                .turn_checkpoints
+                .iter()
+                .find(|c| c.global_step == target_step)
+                .and_then(|c| c.pre_turn_episode_state.as_ref())
+                .map(|ep| ep.context_tree.clone())
+                .unwrap_or_else(|| {
+                    truncate_context_tree_before_turn(&state.root_context_tree, rec.turn_id)
+                });
+            let _ = prefill_context_tree_spans(*w, &pre_tree)?;
 
             let target_st = out_dir.join(format!("t{}.visit48.safetensors", rec.global_step));
             let visits: Vec<VisitStepIndex> = (0usize..48).map(VisitStepIndex::new).collect();
@@ -842,7 +1083,7 @@ pub fn xray_flight_at_turn<W: WorkerTransport + ?Sized>(
 
     let ekg_png = render_flight_ekg(state, skeleton_override, None)?;
     Ok(FlightXrayReceipt {
-        target_turn: rec.global_step,
+        target_turn: target_step,
         sidecar_source: effective_sidecar,
         cards,
         ekg_png,
@@ -851,43 +1092,64 @@ pub fn xray_flight_at_turn<W: WorkerTransport + ?Sized>(
 
 /// Flush all `D1` Parquet/safetensors files, finalize `@` to Git HEAD, export clean atomic
 /// `model.patch` + `vcs_replay.jj.tar.gz`, tear down warm container & `kv_slot`s, optionally verify
-/// and backfill `h0_pass` in `anchors.parquet`, and emit a complete [`GymEpisodeForensicPacket`]
-/// with `replay_tape = Some(...)` (`portia-lab flight stop [--verify]`).
+/// (via `verifier_image` or `InProcessGuestPort` `GuestOp::BashCommand`, failing closed when
+/// `--verify` lacks `--test-cmd`), seal `GymTraceDeck::finish_episode`, backfill `h0_pass` in
+/// `anchors.parquet`, and emit a complete [`GymEpisodeForensicPacket`].
 pub async fn stop_flight_session<W: WorkerTransport + ?Sized>(
     state: &mut FlightSessionState,
-    container_sandbox: Option<Arc<JjSandbox<portia_exo::ContainerGuestClient>>>,
+    container_sandbox: Option<Arc<JjSandbox<ContainerGuestClient>>>,
     mut worker_opt: Option<&mut W>,
     verify: bool,
     deepswe_tasks_dir_override: Option<&Path>,
     out_json_opt: Option<&Path>,
 ) -> Result<GymEpisodeForensicPacket, GymError> {
+    if verify {
+        if let FlightTargetSpec::LocalWorkspace { test_cmd, .. } = &state.target {
+            if test_cmd
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none()
+            {
+                return Err(GymError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "bisect / local --verify requires --test-cmd <CMD>",
+                )));
+            }
+        }
+    }
+
     let bundle_dir = ensure_materialized_d1_bundle_for_flight(state)?;
     let patch_path = state.model_patch_path();
 
+    let mut ephemeral_fork_image_to_rm: Option<String> = None;
     let finalizer = match &state.target {
         FlightTargetSpec::LocalWorkspace {
             workspace_root,
             base_git_rev,
             ..
         } => {
-            // Sync colocated local jj working copy to Git HEAD if `.jj` exists:
             if workspace_root.join(".jj").is_dir() {
                 let _ = crate::host_vcs::snapshot_and_export_local_jj(workspace_root);
             }
             GymEpisodeFinalizer::new(
                 state.target.task_id(),
                 "",
-                base_git_rev,
+                base_git_rev.as_str(),
                 &patch_path,
             )
             .with_local_workspace(workspace_root)
         }
         FlightTargetSpec::DeepSweContainer {
-            task, container_id, ..
+            task,
+            container_id,
+            ephemeral_fork_image,
+            ..
         } => {
+            ephemeral_fork_image_to_rm = ephemeral_fork_image.clone();
             let mut fin = GymEpisodeFinalizer::new(
                 &task.task_id,
-                container_id,
+                container_id.as_str(),
                 task.base_git_rev.as_deref().unwrap_or(""),
                 &patch_path,
             )
@@ -900,6 +1162,20 @@ pub async fn stop_flight_session<W: WorkerTransport + ?Sized>(
     };
 
     let patch_receipt = finalizer.finalize_shielded().await?;
+
+    if let Some(img_id) = ephemeral_fork_image_to_rm {
+        let _ = tokio::time::timeout(
+            Duration::from_secs(20),
+            tokio::process::Command::new("docker")
+                .args(["image", "rm", "-f", img_id.trim()])
+                .kill_on_drop(true)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status(),
+        )
+        .await;
+    }
 
     if let Some(ref mut w) = worker_opt {
         cleanup_episode_kv_slots(*w, Some(&state.kv_slot_prefix), &state.turn_records);
@@ -927,16 +1203,38 @@ pub async fn stop_flight_session<W: WorkerTransport + ?Sized>(
                 test_cmd,
                 ..
             } => {
-                let cmd_str = test_cmd.as_deref().unwrap_or("true");
+                let cmd_str = test_cmd
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        GymError::Io(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "bisect / local --verify requires --test-cmd <CMD>",
+                        ))
+                    })?;
                 let started = std::time::Instant::now();
-                let out = std::process::Command::new("sh")
-                    .args(["-c", cmd_str])
-                    .current_dir(workspace_root)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .output()?;
-                let passed = out.status.success();
+                let guest_port = InProcessGuestPort::new(workspace_root);
+                let reply = guest_port
+                    .exec_guest_op(GuestOp::BashCommand(GuestBashRequest {
+                        cmd: cmd_str.to_string(),
+                        cwd: ".".to_string(),
+                        env: std::collections::BTreeMap::new(),
+                        timeout_ms: GUEST_TEST_CMD_TIMEOUT_MS,
+                        turn_index: 0,
+                        max_inline_lines: 128,
+                        preview_edge_lines: 32,
+                    }))
+                    .await?;
+                let (passed, exit_code, out_tail, err_tail) = match reply {
+                    GuestOpReply::CommandDone(exec_out) => (
+                        exec_out.exit_code == Some(0) && !exec_out.timed_out,
+                        exec_out.exit_code,
+                        exec_out.stdout,
+                        exec_out.stderr,
+                    ),
+                    other => (false, None, format!("unexpected reply: {other:?}"), String::new()),
+                };
                 Some(GymVerifierReceipt {
                     task_id: state.target.task_id().to_string(),
                     verdict: if passed {
@@ -945,16 +1243,39 @@ pub async fn stop_flight_session<W: WorkerTransport + ?Sized>(
                         GymVerifierVerdict::Failed
                     },
                     reward: if passed { 1.0 } else { 0.0 },
-                    exit_code: out.status.code(),
+                    exit_code,
                     duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(0),
-                    verifier_stdout_tail: String::from_utf8_lossy(&out.stdout).into_owned(),
-                    verifier_stderr_tail: String::from_utf8_lossy(&out.stderr).into_owned(),
+                    verifier_stdout_tail: out_tail,
+                    verifier_stderr_tail: err_tail,
                 })
             }
         }
     } else {
         None
     };
+
+    let turns_executed = u32::try_from(state.turn_records.len()).unwrap_or(u32::MAX);
+    let trace_deck =
+        GymTraceDeck::open(Some(&state.turns_jsonl_path()), Some(&state.sqlite_db_path())).await?;
+    let (reward_opt, verdict_str) = match &verifier_receipt {
+        Some(vr) => (
+            Some(vr.reward),
+            Some(match vr.verdict {
+                GymVerifierVerdict::Passed => "passed",
+                GymVerifierVerdict::Failed => "failed",
+            }),
+        ),
+        None => (None, None),
+    };
+    trace_deck
+        .finish_episode(
+            &state.flight_id,
+            turns_executed,
+            state.root_epistemic.posture,
+            reward_opt,
+            verdict_str,
+        )
+        .await?;
 
     if let Some(ref vr) = verifier_receipt {
         let h0_pass = vr.verdict == GymVerifierVerdict::Passed;
@@ -970,7 +1291,7 @@ pub async fn stop_flight_session<W: WorkerTransport + ?Sized>(
         build_replay_tape_from_context_tree(&state.root_context_tree, &state.root_epistemic);
     let mut packet = build_gym_forensic_packet(
         state.target.task_id(),
-        u32::try_from(state.turn_records.len()).unwrap_or(u32::MAX),
+        turns_executed,
         state.root_epistemic.clone(),
         patch_receipt,
         verifier_receipt,

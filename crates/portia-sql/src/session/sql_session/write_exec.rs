@@ -10,7 +10,7 @@ use crate::session::observation::{
 };
 use crate::{GuardedWriteError, PendingWriteObligation, SqlDialectKind};
 use anyhow::Result;
-use portia_core::{Mode, SessionInterruptReply};
+use portia_core::{Mode, SessionInterruptReply, SessionWritePolicy};
 use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
 
@@ -76,51 +76,65 @@ impl LiveSqlSessionDriver {
         let (target_ref, sql_write_op) = (bound_write.target, bound_write.op);
         let write_op = ObservationOperation::SqlWrite(sql_write_op);
 
-        if !self.yolo {
-            let raw_reply = match ask_callback(sql) {
-                Ok(r) => r,
-                Err(e) => {
-                    self.rollback_event_id();
-                    return self.fail_obs(event_id, Mode::Write, format!("{e:#}"), Some(write_op));
-                }
-            };
-            match raw_reply {
-                SessionInterruptReply::ApproveWrite => {}
-                SessionInterruptReply::VetoWrite => {
-                    self.task.record_operator_veto();
-                    self.task.unchanged_repeat_read_at_version = None;
-                    return DriverObservation::ok_write_vetoed(
-                        event_id,
-                        self.db_version,
-                        self.table_versions.clone(),
-                        Some(write_op),
-                    );
-                }
-                SessionInterruptReply::ReviseWrite {
-                    operator_note: note,
-                } if !note.trim().is_empty() => {
-                    self.task.pending_write = PendingWriteObligation::PendingOperatorRevise;
-                    self.task.ask_nudged_since_last_db_step = false;
-                    self.task.unchanged_repeat_read_at_version = None;
-                    return DriverObservation::ok_write_revised(
-                        event_id,
-                        self.db_version,
-                        self.table_versions.clone(),
-                        Some(write_op),
-                        note,
-                    );
-                }
-                SessionInterruptReply::ReviseWrite { .. }
-                | SessionInterruptReply::ClarifyAnswer(_)
-                | SessionInterruptReply::PrematureAskNudge(_)
-                | SessionInterruptReply::YieldTerminalAsk => {
-                    self.rollback_event_id();
-                    return self.fail_obs(
-                        event_id,
-                        Mode::Write,
-                        "Invalid or empty write confirmation reply".into(),
-                        Some(write_op),
-                    );
+        match self.write_policy {
+            SessionWritePolicy::ReadOnly => {
+                let dom_err = EngineError::ReadOnlySessionViolation {
+                    sql: sql.to_string(),
+                };
+                return self.fail_obs(event_id, Mode::Write, dom_err.to_string(), None);
+            }
+            SessionWritePolicy::YoloWrites { .. } => {}
+            SessionWritePolicy::ConfirmWrites { .. } => {
+                let raw_reply = match ask_callback(sql) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        self.rollback_event_id();
+                        return self.fail_obs(
+                            event_id,
+                            Mode::Write,
+                            format!("{e:#}"),
+                            Some(write_op),
+                        );
+                    }
+                };
+                match raw_reply {
+                    SessionInterruptReply::ApproveWrite => {}
+                    SessionInterruptReply::VetoWrite => {
+                        self.task.record_operator_veto();
+                        self.task.unchanged_repeat_read_at_version = None;
+                        return DriverObservation::ok_write_vetoed(
+                            event_id,
+                            self.db_version,
+                            self.table_versions.clone(),
+                            Some(write_op),
+                        );
+                    }
+                    SessionInterruptReply::ReviseWrite {
+                        operator_note: note,
+                    } if !note.trim().is_empty() => {
+                        self.task.pending_write = PendingWriteObligation::PendingOperatorRevise;
+                        self.task.ask_nudged_since_last_db_step = false;
+                        self.task.unchanged_repeat_read_at_version = None;
+                        return DriverObservation::ok_write_revised(
+                            event_id,
+                            self.db_version,
+                            self.table_versions.clone(),
+                            Some(write_op),
+                            note,
+                        );
+                    }
+                    SessionInterruptReply::ReviseWrite { .. }
+                    | SessionInterruptReply::ClarifyAnswer(_)
+                    | SessionInterruptReply::PrematureAskNudge(_)
+                    | SessionInterruptReply::YieldTerminalAsk => {
+                        self.rollback_event_id();
+                        return self.fail_obs(
+                            event_id,
+                            Mode::Write,
+                            "Invalid or empty write confirmation reply".into(),
+                            Some(write_op),
+                        );
+                    }
                 }
             }
         }

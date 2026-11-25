@@ -340,13 +340,21 @@ def resolve_portia_cli_binary(
             raise FileNotFoundError(f"PORTIA_CLI_BIN does not point to an executable binary: {p}")
         return p
     root = repo_root if repo_root is not None else Path(__file__).resolve().parents[2]
+    cargo_target_env = os.environ.get("CARGO_TARGET_DIR", "").strip()
+    target_roots: list[Path] = []
+    if cargo_target_env:
+        target_roots.append(Path(cargo_target_env))
+    target_roots.append(root / "target")
+
     newest_src = newest_rust_source_mtime(root) if rebuild_if_stale else 0.0
-    for rel in ("target/release/portia-cli", "target/debug/portia-cli"):
-        cand = root / rel
-        if cand.is_file() and os.access(cand, os.X_OK):
-            if not rebuild_if_stale or cand.stat().st_mtime >= newest_src:
-                return cand
+    for target_root in target_roots:
+        for rel in ("release/portia-cli", "debug/portia-cli"):
+            cand = target_root / rel
+            if cand.is_file() and os.access(cand, os.X_OK):
+                if not rebuild_if_stale or cand.stat().st_mtime >= newest_src:
+                    return cand
     if rebuild_if_stale:
+        build_target_root = Path(cargo_target_env) if cargo_target_env else (root / "target")
         proc = subprocess.run(
             ["cargo", "build", "--release", "--manifest-path", str(root / "Cargo.toml"), "-p", "portia-cli"],
             capture_output=True,
@@ -357,7 +365,7 @@ def resolve_portia_cli_binary(
             raise RuntimeError(
                 f"cargo build --release -p portia-cli failed (exit {proc.returncode}):\n{proc.stderr[-1500:]}"
             )
-        built = root / "target" / "release" / "portia-cli"
+        built = build_target_root / "release" / "portia-cli"
         if built.is_file():
             return built
     which_hit = shutil.which("portia-cli")

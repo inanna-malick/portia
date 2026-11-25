@@ -3,8 +3,7 @@
 
 use super::launch::resolve_explicit_cartridge_against_roots;
 use super::mount_state::{
-    is_unpatched_base_cartridge_sentinel, validate_explicit_cartridge_path, MountedCartridgeState,
-    RuntimeProvenance,
+    is_unpatched_base_cartridge_sentinel, MountedCartridgeState, RuntimeProvenance,
 };
 use super::pipes::load_manifest_mode_grammars_and_banks;
 use super::protocol::{CaptureRequest, WorkerRequest, WorkerResponse, WorkerTransport};
@@ -113,7 +112,6 @@ impl StdioQwenWorkerClient {
             return Ok(());
         }
         let resolved = resolve_explicit_cartridge_against_roots(cartridge_path);
-        validate_explicit_cartridge_path(&resolved)?;
         let (grammars, banks) = load_manifest_mode_grammars_and_banks(&resolved)?;
         self.manifest_mode_grammars = grammars;
         self.mounted_cartridge = MountedCartridgeState::LoadedManifest {

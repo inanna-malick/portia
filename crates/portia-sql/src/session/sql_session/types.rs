@@ -6,7 +6,7 @@ use super::super::observation::TableName;
 pub use crate::engine::DatabaseSnapshot;
 use crate::SqlQueryBudget;
 use crate::{DiscoveryPhase, EpistemicPhaseState, PendingWriteObligation};
-use portia_core::WriteConfirmState;
+use portia_core::{PriorReadState, WriteConfirmState};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -163,7 +163,10 @@ impl TaskEpistemicState {
             has_committed_write: self.writes_committed > 0,
             ask_answered_in_task: self.ask_clarified_in_task || self.ask_nudged_since_last_db_step,
             unchanged_repeat_read_exhausted,
-            last_read_nonempty: self.last_read.as_ref().map(|s| !s.rows.is_empty()),
+            prior_read: match &self.last_read {
+                None => PriorReadState::Unread,
+                Some(snap) => PriorReadState::from_row_count(snap.rows.len()),
+            },
         }
     }
 }

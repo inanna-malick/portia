@@ -67,12 +67,21 @@ fn causal_epistemic_schema_discovery_and_write_confirm_step_classification() {
             },
         }
     );
-    driver.set_yolo(true);
+    let max_rows = std::num::NonZeroUsize::new(driver.max_write_rows()).unwrap();
+    driver
+        .set_write_policy(portia_core::SessionWritePolicy::YoloWrites {
+            max_write_rows: max_rows,
+        })
+        .unwrap();
     assert_eq!(
         driver.classify_coroutine_step_effect(Mode::Write, dml),
         CoroutineStepEffect::AutoContinueDb
     );
-    driver.set_yolo(false);
+    driver
+        .set_write_policy(portia_core::SessionWritePolicy::ConfirmWrites {
+            max_write_rows: max_rows,
+        })
+        .unwrap();
 
     driver.clear_session_candidate_rows();
     assert!(!driver.catalog_discovered());

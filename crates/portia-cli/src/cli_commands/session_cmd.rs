@@ -38,7 +38,7 @@ pub enum SessionSubcommand {
         #[arg(long, help_heading = "Builder & Runtime Overrides")]
         max_write_rows: Option<usize>,
         #[arg(long, help_heading = "Builder & Runtime Overrides")]
-        capture_layer: Option<usize>,
+        capture_layer: Option<portia_core::LayerIndex>,
         #[arg(long, help_heading = "Builder & Runtime Overrides")]
         worker_cmd: Option<String>,
         #[arg(long, help_heading = "Builder & Runtime Overrides")]
@@ -144,29 +144,31 @@ pub fn session_subcommand(socket: Option<PathBuf>, action: SessionSubcommand) ->
             model_family,
             allow_cartridge_model_mismatch,
         } => {
-            let spawn_cfg = DaemonSpawnConfig {
-                default_model: model.clone(),
-                default_cartridge: cartridge.clone(),
-                worker_cmd: worker_cmd.clone(),
-                model_family: model_family.clone(),
-                allow_cartridge_model_mismatch,
-            };
-            ensure_daemon_listening_or_spawn(&sock_path, &spawn_cfg)?;
-            let params = serde_json::to_value(OpenSessionArgs {
+            let open_args = OpenSessionArgs {
                 db,
                 label,
-                model,
-                cartridge: cartridge.map(|p| p.to_string_lossy().into_owned()),
+                model: model.clone(),
+                cartridge: cartridge.as_ref().map(|p| p.to_string_lossy().into_owned()),
                 read_only: read_only.then_some(true),
                 yolo: yolo.then_some(true),
                 isolate_db_copy: isolate_copy.then_some(true),
                 max_turns,
                 max_write_rows,
                 capture_layer,
+                worker_cmd: worker_cmd.clone(),
+                model_family: model_family.clone(),
+                allow_cartridge_model_mismatch: allow_cartridge_model_mismatch.then_some(true),
+            };
+            open_args.parse_write_policy()?;
+            let spawn_cfg = DaemonSpawnConfig {
+                default_model: model,
+                default_cartridge: cartridge,
                 worker_cmd,
                 model_family,
-                allow_cartridge_model_mismatch: allow_cartridge_model_mismatch.then_some(true),
-            })?;
+                allow_cartridge_model_mismatch,
+            };
+            ensure_daemon_listening_or_spawn(&sock_path, &spawn_cfg)?;
+            let params = serde_json::to_value(open_args)?;
             let out = rpc_call_unix_socket(&sock_path, "session.open", params)?;
             print_pretty_json(&out)
         }
@@ -203,7 +205,7 @@ pub fn session_subcommand(socket: Option<PathBuf>, action: SessionSubcommand) ->
             } else {
                 decision
             };
-            let params = serde_json::to_value(ResumeSessionArgs {
+            let resume_args = ResumeSessionArgs {
                 session_id: SessionId::new(session_id),
                 decision: resolved_decision,
                 revise,
@@ -211,7 +213,9 @@ pub fn session_subcommand(socket: Option<PathBuf>, action: SessionSubcommand) ->
                 cancel: cancel.then_some(true),
                 max_turns,
                 ..ResumeSessionArgs::default()
-            })?;
+            };
+            resume_args.parse_action()?;
+            let params = serde_json::to_value(resume_args)?;
             let out = rpc_call_unix_socket(&sock_path, "session.resume", params)?;
             print_pretty_json(&out)
         }

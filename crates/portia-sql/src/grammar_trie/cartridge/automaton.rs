@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use portia_core::{TableSchema, WriteConfirmState};
+use portia_core::{PriorReadState, TableSchema, WriteConfirmState};
 
 pub use super::span_grammar::{compile_epistemic_span_grammar, sealed_mode_empty_payload_spec};
 
@@ -71,7 +71,7 @@ pub struct EpistemicPhaseState {
     pub has_committed_write: bool,
     pub ask_answered_in_task: bool,
     pub unchanged_repeat_read_exhausted: bool,
-    pub last_read_nonempty: Option<bool>,
+    pub prior_read: PriorReadState,
 }
 
 /// Causal, prompt-blind (`∀prompt`-parametric) Epistemic SQL Grammar Cartridge.

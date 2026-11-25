@@ -17,7 +17,7 @@ pub use viewport::{PaneScrollViewport, PenScheduleVerification, SidebarMode};
 
 use crate::trace::tokens::ControlTokenBadge;
 use portia_core::relay::RelayPhase;
-use portia_core::{CartridgeBank, Mode, PenOwner, RouteTag};
+use portia_core::{CartridgeBank, Mode, PenOwner, RouteTag, SessionWritePolicy};
 use portia_sql::{redact_db_url_credentials, DriverObservation, TableSchemaInfo};
 use serde::{Deserialize, Serialize};
 
@@ -110,12 +110,9 @@ pub struct TwoPaneTuiState {
     /// Active right-drawer mode (`Hidden` or `RawTokenTrace`).
     #[serde(default)]
     pub sidebar_mode: SidebarMode,
-    /// Whether the underlying database session is opened in read-only mode.
+    /// Mutually-exclusive SQL write-execution policy (`ReadOnly | ConfirmWrites | YoloWrites`).
     #[serde(default)]
-    pub read_only: bool,
-    /// Whether `--yolo` auto-approves `Mode::Write` SQL without suspending for confirmation.
-    #[serde(default)]
-    pub yolo: bool,
+    pub write_policy: SessionWritePolicy,
     /// Optional session-level candidate rows seeded from prior `Mode::Read` turns.
     #[serde(default)]
     pub session_preview_rows: Vec<Vec<serde_json::Value>>,
@@ -157,8 +154,7 @@ impl TwoPaneTuiState {
             right_viewport: PaneScrollViewport::new_follow_tail(),
             show_inline_token_ids: true,
             sidebar_mode: SidebarMode::Hidden,
-            read_only: false,
-            yolo: false,
+            write_policy: SessionWritePolicy::default(),
             session_preview_rows: Vec::new(),
             expanded_display: false,
             row_display_limit: default_row_display_limit(),
@@ -185,15 +181,19 @@ impl TwoPaneTuiState {
     }
 
     #[must_use]
-    pub fn with_read_only(mut self, read_only: bool) -> Self {
-        self.read_only = read_only;
+    pub const fn with_write_policy(mut self, write_policy: SessionWritePolicy) -> Self {
+        self.write_policy = write_policy;
         self
     }
 
     #[must_use]
-    pub fn with_yolo(mut self, yolo: bool) -> Self {
-        self.yolo = yolo;
-        self
+    pub const fn is_read_only(&self) -> bool {
+        self.write_policy.is_read_only()
+    }
+
+    #[must_use]
+    pub const fn is_yolo(&self) -> bool {
+        self.write_policy.is_yolo()
     }
 
     #[must_use]

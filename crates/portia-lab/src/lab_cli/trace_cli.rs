@@ -11,7 +11,9 @@ use crate::worker_pool::run_on_lab_runtime;
 use clap::Subcommand;
 use portia_compiler::model_identity::resolve_default_worker_python;
 use portia_core::exo::ParquetSafetensorsBundlePaths;
-use portia_exo::sandbox::{InProcessGuestPort, JjSandbox};
+use portia_exo::sandbox::{
+    GuestBashRequest, GuestOp, GuestOpReply, InProcessGuestPort, JjSandbox,
+};
 use portia_exo::scheduler::{estimate_charter_tokens, ActorTurnStreamRecord};
 use portia_exo::WorkspaceLease;
 use serde::Deserialize;
@@ -78,16 +80,6 @@ fn discover_jsonl_artifacts_in_dir(dir: &Path) -> Vec<PathBuf> {
     found
 }
 
-fn join_jsonl_paths(paths: &[PathBuf]) -> Option<PathBuf> {
-    if paths.is_empty() {
-        return None;
-    }
-    if paths.len() == 1 {
-        return Some(paths[0].clone());
-    }
-    std::env::join_paths(paths).ok().map(PathBuf::from)
-}
-
 /// Discovered trace artifacts mounted into the in-process DuckDB query session.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TraceDataSources {
@@ -96,7 +88,6 @@ pub struct TraceDataSources {
     pub expert_fires_parquet: Option<PathBuf>,
     pub attn_spans_parquet: Option<PathBuf>,
     pub sqlite_db: Option<PathBuf>,
-    pub turns_jsonl: Option<PathBuf>,
     pub jsonl_files: Vec<PathBuf>,
 }
 
@@ -127,9 +118,7 @@ impl TraceDataSources {
                 out.sqlite_db = Some(cand_sqlite);
             }
             if jsonl.is_none() {
-                let discovered = discover_jsonl_artifacts_in_dir(dir);
-                out.turns_jsonl = join_jsonl_paths(&discovered);
-                out.jsonl_files = discovered;
+                out.jsonl_files = discover_jsonl_artifacts_in_dir(dir);
             }
         }
 
@@ -141,7 +130,6 @@ impl TraceDataSources {
         if let Some(jl) = jsonl {
             if jl.is_file() {
                 out.jsonl_files = vec![jl.to_path_buf()];
-                out.turns_jsonl = Some(jl.to_path_buf());
             }
         }
 
@@ -163,12 +151,12 @@ impl TraceDataSources {
     }
 
     #[must_use]
-    pub const fn has_any_artifact(&self) -> bool {
+    pub fn has_any_artifact(&self) -> bool {
         self.anchors_parquet.is_some()
             || self.expert_fires_parquet.is_some()
             || self.attn_spans_parquet.is_some()
             || self.sqlite_db.is_some()
-            || self.turns_jsonl.is_some()
+            || !self.jsonl_files.is_empty()
     }
 }
 
@@ -460,6 +448,11 @@ fn run_python_duckdb_bridge(
         p.as_ref()
             .map_or_else(String::new, |pb| pb.to_string_lossy().into_owned())
     };
+    let jsonl_arg = if sources.jsonl_files.is_empty() {
+        String::new()
+    } else {
+        serde_json::to_string(&sources.jsonl_files)?
+    };
 
     let out = Command::new(&python_bin)
         .arg(&trace_queries_py)
@@ -469,7 +462,7 @@ fn run_python_duckdb_bridge(
             &opt_str(&sources.expert_fires_parquet),
             &opt_str(&sources.attn_spans_parquet),
             &opt_str(&sources.sqlite_db),
-            &opt_str(&sources.turns_jsonl),
+            &jsonl_arg,
             arg1,
             arg2,
         ])
@@ -625,21 +618,23 @@ fn run_trace_bisect_subcommand(
         )
         .await?;
 
-        let outcome = bisect_jj_milestones(&mut sandbox, &milestones, |_node, ws_root| {
-            let cmd_str = check_owned.clone();
-            let dir = ws_root.to_path_buf();
-            async move {
-                let st = tokio::process::Command::new("sh")
-                    .args(["-c", &cmd_str])
-                    .current_dir(&dir)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()
-                    .await?;
-                let ok = st.success();
-                Ok(if invert { !ok } else { ok })
-            }
+        let outcome = bisect_jj_milestones(&mut sandbox, &milestones, async |sb, _node| {
+            let reply = sb
+                .exec_active_guest_op(GuestOp::BashCommand(GuestBashRequest {
+                    cmd: check_owned.clone(),
+                    cwd: ".".to_string(),
+                    env: sb.active_wired_env(),
+                    timeout_ms: 60_000,
+                    turn_index: 0,
+                    max_inline_lines: 16,
+                    preview_edge_lines: 8,
+                }))
+                .await?;
+            let ok = matches!(
+                reply,
+                GuestOpReply::CommandDone(out) if out.exit_code == Some(0) && !out.timed_out
+            );
+            Ok(if invert { !ok } else { ok })
         })
         .await?;
 

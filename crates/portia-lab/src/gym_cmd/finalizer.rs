@@ -4,6 +4,8 @@
 //! strict `docker rm -f -v` container cleanup (`0` `docker rmi`, `ADR-04`).
 
 use super::error::GymFinalizerError;
+use portia_core::exo::{ExportedWorkspacePatch, PatchExportOrigin};
+use portia_exo::sandbox::TRACKED_GIT_EXCLUDE_PATTERNS;
 use portia_exo::{ContainerGuestClient, JjSandbox};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -18,34 +20,13 @@ const GUEST_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const TIER2_SALVAGE_TIMEOUT: Duration = Duration::from_secs(30);
 const CONTAINER_PREINIT_TIMEOUT: Duration = Duration::from_secs(30);
 const CONTAINER_RM_TIMEOUT: Duration = Duration::from_secs(30);
+const CONTAINER_GUEST_BIN: &str = "/opt/exo/bin/portia-exo-guest";
 
 /// Maximum per-file size (`1 MiB`) allowed inside `model.patch`.
 pub const MAX_PATCH_FILE_BYTES: usize = 1_048_576;
 
 /// Canonical `.jj` op-log + Git object replay archive filename (`D5`).
 pub const JJ_REPLAY_ARCHIVE_FILENAME: &str = "vcs_replay.jj.tar.gz";
-
-/// Defense-in-depth build/artifact exclude patterns seeded into `.git/info/exclude` during
-/// workspace pre-initialization (`ADR-07`).
-pub const PREINIT_GIT_EXCLUDE_PATTERNS: [&str; 17] = [
-    "/.jj/",
-    ".exo_*",
-    ".venv/",
-    "node_modules/",
-    "**/node_modules/",
-    ".next/",
-    ".nuxt/",
-    ".turbo/",
-    ".parcel-cache/",
-    ".cache/",
-    "coverage/",
-    ".nyc_output/",
-    "*.test",
-    "*.out",
-    "__debug_bin*",
-    "/target/",
-    "/dist/",
-];
 
 const WORKSPACE_BASE_RESET_SCRIPT: &str = r#"
 set -eu
@@ -71,17 +52,6 @@ for PAT in "$@"; do
   fi
 done
 printf '%s\n' "$RESOLVED_BASE"
-"#;
-
-const JJ_REPO_CONFIG_SCRIPT: &str = r#"
-set -eu
-if [ -d .jj/repo ]; then
-  CFG=".jj/repo/config.toml"
-  touch "$CFG"
-  if ! grep -Fq "max-new-file-size" "$CFG" 2>/dev/null; then
-    printf '\n[snapshot]\nmax-new-file-size = "64MiB"\n' >> "$CFG"
-  fi
-fi
 "#;
 
 const JJ_REPLAY_TAR_SCRIPT: &str = r#"
@@ -291,6 +261,7 @@ if [ ! -s "$ROOT_PATCH" ] && { [ -d .exo_workspaces ] || { [ -n "$CTL_ROOT" ] &&
   TMP_SALVAGE=$(mktemp -d)
   if git worktree add --detach --quiet "$TMP_SALVAGE" "$BASE_REV" >/dev/null 2>&1; then
     SALVAGED_ANY=0
+    SALVAGED_COUNT=0
     CHILD_PATCH=$(mktemp)
     for CHILD_DIR in .exo_workspaces/* ${CTL_ROOT:+"$CTL_ROOT"/ws/*}; do
       [ -d "$CHILD_DIR" ] || continue
@@ -298,13 +269,14 @@ if [ ! -s "$ROOT_PATCH" ] && { [ -d .exo_workspaces ] || { [ -n "$CTL_ROOT" ] &&
       if [ -s "$CHILD_PATCH" ] && git -C "$TMP_SALVAGE" apply --check "$CHILD_PATCH" >/dev/null 2>&1; then
         git -C "$TMP_SALVAGE" apply "$CHILD_PATCH" >/dev/null 2>&1
         SALVAGED_ANY=1
+        SALVAGED_COUNT=$((SALVAGED_COUNT + 1))
       fi
     done
     rm -f "$CHILD_PATCH"
     if [ "$SALVAGED_ANY" = "1" ]; then
       git -C "$TMP_SALVAGE" add -A
       git -C "$TMP_SALVAGE" -c core.quotePath=false diff --no-ext-diff --no-renames --cached "$BASE_REV" > "$ROOT_PATCH"
-      PATCH_ORIGIN="child_salvage"
+      PATCH_ORIGIN="child_salvage:${SALVAGED_COUNT}"
     fi
     git worktree remove --force "$TMP_SALVAGE" >/dev/null 2>&1 || rm -rf "$TMP_SALVAGE"
   else
@@ -417,14 +389,8 @@ pub fn reset_local_git_workspace_to_base_rev(
     crate::host_vcs::reset_local_git_workspace_to_base_rev_pure(workspace_root, base_git_rev)
 }
 
-/// Configure `.jj/repo/config.toml` (`snapshot.max-new-file-size = "64MiB"`) idempotently on a
-/// local colocated `jj` workspace in pure Rust (`toml`).
-pub fn configure_local_jj_repo_limits(workspace_root: &Path) -> Result<(), GymFinalizerError> {
-    crate::host_vcs::configure_local_jj_repo_limits_pure(workspace_root)
-}
-
 /// Reset a running task container's `workdir` cleanly to `base_git_rev` (`git checkout -f`,
-/// `git reset --hard`, `git clean -fdx` preserving `node_modules`/`.venv`) and seed `.git/info/exclude`
+/// `git reset --hard`, `git clean -fd` preserving `node_modules`/`.venv`) and seed `.git/info/exclude`
 /// before `JjSandbox::init_or_attach` so Turn 0 never inherits dirty `DeepSWE` image commits (`ADR-04`).
 pub async fn reset_container_workspace_to_base_rev(
     container_id: &str,
@@ -432,7 +398,42 @@ pub async fn reset_container_workspace_to_base_rev(
     base_git_rev: &str,
 ) -> Result<String, GymFinalizerError> {
     let ctl_root = portia_exo::sandbox::exo_control_root_for_repo(Path::new(workdir));
-    let mut cmd_args = Vec::with_capacity(8 + PREINIT_GIT_EXCLUDE_PATTERNS.len());
+    let trimmed_base = base_git_rev.trim();
+
+    // Prefer static-musl `/opt/exo/bin/portia-exo-guest preinit-reset` when supported by the staged binary.
+    if let Ok(Ok(guest_out)) = tokio::time::timeout(
+        CONTAINER_PREINIT_TIMEOUT,
+        Command::new("docker")
+            .args([
+                "exec",
+                "-w",
+                workdir,
+                container_id,
+                CONTAINER_GUEST_BIN,
+                "preinit-reset",
+                trimmed_base,
+            ])
+            .kill_on_drop(true)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output(),
+    )
+    .await
+    {
+        if guest_out.status.success() {
+            if let Some(hex) = String::from_utf8_lossy(&guest_out.stdout)
+                .lines()
+                .rev()
+                .map(str::trim)
+                .find(|l| l.len() >= 7 && l.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                return Ok(hex.to_string());
+            }
+        }
+    }
+
+    let mut cmd_args = Vec::with_capacity(8 + TRACKED_GIT_EXCLUDE_PATTERNS.len());
     cmd_args.extend([
         "exec".to_string(),
         "-w".to_string(),
@@ -442,10 +443,10 @@ pub async fn reset_container_workspace_to_base_rev(
         "-c".to_string(),
         WORKSPACE_BASE_RESET_SCRIPT.to_string(),
         "exo-preinit".to_string(),
-        base_git_rev.trim().to_string(),
+        trimmed_base.to_string(),
         ctl_root.display().to_string(),
     ]);
-    for pat in PREINIT_GIT_EXCLUDE_PATTERNS {
+    for pat in TRACKED_GIT_EXCLUDE_PATTERNS {
         cmd_args.push(pat.to_string());
     }
     let fut = Command::new("docker")
@@ -492,53 +493,32 @@ pub async fn reset_container_workspace_to_base_rev(
         .to_string())
 }
 
-/// Configure `.jj/repo/config.toml` (`snapshot.max-new-file-size = "64MiB"`) idempotently inside a
-/// running task container after `JjSandbox::init_or_attach`.
-pub async fn configure_container_jj_repo_limits(
-    container_id: &str,
-    workdir: &str,
-) -> Result<(), GymFinalizerError> {
-    let fut = Command::new("docker")
-        .args([
-            "exec",
-            "-w",
-            workdir,
-            container_id,
-            "sh",
-            "-c",
-            JJ_REPO_CONFIG_SCRIPT,
-        ])
-        .kill_on_drop(true)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output();
-
-    let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(10), fut).await else {
-        return Ok(());
-    };
-    if !out.status.success() {
-        return Err(GymFinalizerError::PatchExportFailed {
-            container_id: container_id.to_string(),
-            detail: String::from_utf8_lossy(&out.stderr).trim().to_string(),
-        });
-    }
-    Ok(())
-}
-
-fn parse_patch_origin_salvaged(stderr_bytes: &[u8]) -> bool {
+fn parse_patch_origin_from_stderr(stderr_bytes: &[u8]) -> PatchExportOrigin {
     let stderr_txt = String::from_utf8_lossy(stderr_bytes);
-    stderr_txt
+    let Some(raw_tag) = stderr_txt
         .lines()
         .rev()
         .find_map(|l| l.trim().strip_prefix("EXO_PATCH_ORIGIN="))
-        .is_some_and(|origin| origin != "tier1_root")
+    else {
+        return PatchExportOrigin::FinalizedRootCommit;
+    };
+    if raw_tag == "tier1_root" {
+        PatchExportOrigin::FinalizedRootCommit
+    } else if let Some(count_str) = raw_tag.strip_prefix("child_salvage:") {
+        PatchExportOrigin::UnmergedChildSalvage {
+            child_count: count_str.parse::<usize>().unwrap_or(1).max(1),
+        }
+    } else if raw_tag == "child_salvage" {
+        PatchExportOrigin::UnmergedChildSalvage { child_count: 1 }
+    } else {
+        PatchExportOrigin::WorkingTreeFallback
+    }
 }
 
-fn export_clean_local_patch(
+pub(crate) fn export_clean_local_patch(
     workspace_root: &Path,
     base_git_rev: &str,
-) -> Result<(Vec<u8>, bool), GymFinalizerError> {
+) -> Result<ExportedWorkspacePatch, GymFinalizerError> {
     crate::host_vcs::export_clean_local_patch_pure(workspace_root, base_git_rev)
 }
 
@@ -546,9 +526,42 @@ pub(crate) async fn export_clean_container_patch(
     container_id: &str,
     workdir: &str,
     base_git_rev: &str,
-) -> Result<(Vec<u8>, bool), GymFinalizerError> {
+) -> Result<ExportedWorkspacePatch, GymFinalizerError> {
     let ctl_root = portia_exo::sandbox::exo_control_root_for_repo(Path::new(workdir));
     let ctl_str = ctl_root.display().to_string();
+
+    if let Ok(Ok(guest_out)) = tokio::time::timeout(
+        TIER2_SALVAGE_TIMEOUT,
+        Command::new("docker")
+            .args([
+                "exec",
+                "-w",
+                workdir,
+                container_id,
+                CONTAINER_GUEST_BIN,
+                "export-clean-patch",
+                base_git_rev,
+                &ctl_str,
+            ])
+            .kill_on_drop(true)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output(),
+    )
+    .await
+    {
+        if guest_out.status.success() && !guest_out.stdout.is_empty() {
+            if let Ok(parsed) = serde_json::from_slice::<ExportedWorkspacePatch>(&guest_out.stdout)
+            {
+                return Ok(ExportedWorkspacePatch {
+                    unified_diff: sanitize_unified_git_patch(&parsed.unified_diff),
+                    origin: parsed.origin,
+                });
+            }
+        }
+    }
+
     let fut = Command::new("docker")
         .args([
             "exec",
@@ -598,8 +611,11 @@ pub(crate) async fn export_clean_container_patch(
             ),
         });
     }
-    let used_fallback = parse_patch_origin_salvaged(&out.stderr);
-    Ok((sanitize_unified_git_patch(&out.stdout), used_fallback))
+    let origin = parse_patch_origin_from_stderr(&out.stderr);
+    Ok(ExportedWorkspacePatch {
+        unified_diff: sanitize_unified_git_patch(&out.stdout),
+        origin,
+    })
 }
 
 fn write_archive_atomic(archive_path: &Path, content: &[u8]) -> Result<(), GymFinalizerError> {
@@ -633,6 +649,31 @@ async fn stream_docker_jj_replay_archive(
     workdir: &str,
     archive_target: &Path,
 ) -> Result<Option<PathBuf>, GymFinalizerError> {
+    if let Ok(Ok(guest_out)) = tokio::time::timeout(
+        JJ_REPLAY_ARCHIVE_TIMEOUT,
+        Command::new("docker")
+            .args([
+                "exec",
+                "-w",
+                workdir,
+                container_id,
+                CONTAINER_GUEST_BIN,
+                "archive-replay",
+            ])
+            .kill_on_drop(true)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output(),
+    )
+    .await
+    {
+        if guest_out.status.success() && guest_out.stdout.starts_with(&[0x1f, 0x8b]) {
+            write_archive_atomic(archive_target, &guest_out.stdout)?;
+            return Ok(Some(archive_target.to_path_buf()));
+        }
+    }
+
     let fut = Command::new("docker")
         .args([
             "exec",
@@ -902,11 +943,11 @@ impl GymEpisodeFinalizer {
             let mut salvaged_via_fallback = tier1_err.is_some();
             let exported_patch: Option<Vec<u8>> = if let Some(ref local_ws) = local_workspace_root {
                 match export_clean_local_patch(local_ws, &base_git_rev) {
-                    Ok((bytes, used_fallback)) => {
-                        if used_fallback {
+                    Ok(exported) => {
+                        if exported.origin.salvaged_via_fallback() {
                             salvaged_via_fallback = true;
                         }
-                        Some(bytes)
+                        Some(exported.unified_diff)
                     }
                     Err(local_err) => {
                         if let Some(t1) = tier1_sanitized_patch.take() {
@@ -918,11 +959,11 @@ impl GymEpisodeFinalizer {
                 }
             } else if !container_id.trim().is_empty() {
                 match export_clean_container_patch(&container_id, &workdir, &base_git_rev).await {
-                    Ok((bytes, used_fallback)) => {
-                        if used_fallback {
+                    Ok(exported) => {
+                        if exported.origin.salvaged_via_fallback() {
                             salvaged_via_fallback = true;
                         }
-                        Some(bytes)
+                        Some(exported.unified_diff)
                     }
                     Err(tier2_err) => {
                         if let Some(t1) = tier1_sanitized_patch.take() {
@@ -1023,15 +1064,31 @@ impl GymEpisodeFinalizer {
 
 impl Drop for GymEpisodeFinalizer {
     fn drop(&mut self) {
-        if !self.disarmed && !self.container_id.trim().is_empty() {
-            let cid = self.container_id.clone();
-            let workdir = self.workdir.clone();
-            let base_rev = self.base_git_rev.clone();
-            let patch_out = self.patch_output_path.clone();
+        if self.disarmed {
+            return;
+        }
+        let cid = self.container_id.clone();
+        let workdir = self.workdir.clone();
+        let base_rev = self.base_git_rev.clone();
+        let patch_out = self.patch_output_path.clone();
+        let local_ws_opt = self.local_workspace_root.clone();
 
-            // Spawn a synchronous OS thread so clean non-binary salvage + `docker rm -f -v`
-            // executes safely even during async-task cancellation or stack unwinding (`0` `docker rmi`, `ADR-04`).
-            let handle = std::thread::spawn(move || {
+        if cid.trim().is_empty() && local_ws_opt.is_none() {
+            return;
+        }
+
+        // Spawn a synchronous OS thread so clean non-binary salvage + `docker rm -f -v`
+        // executes safely even during async-task cancellation or stack unwinding (`0` `docker rmi`, `ADR-04`).
+        let handle = std::thread::spawn(move || {
+            if let Some(ref local_ws) = local_ws_opt {
+                if !patch_out.as_os_str().is_empty() && !patch_out.exists() {
+                    if let Ok(exported) = export_clean_local_patch(local_ws, &base_rev) {
+                        let _ = write_patch_atomic("local", &patch_out, &exported.unified_diff);
+                    }
+                }
+            } else if !cid.trim().is_empty() {
+                let ctl_root = portia_exo::sandbox::exo_control_root_for_repo(Path::new(&workdir));
+                let ctl_str = ctl_root.display().to_string();
                 if !patch_out.as_os_str().is_empty() && !patch_out.exists() {
                     if let Ok(out) = std::process::Command::new("docker")
                         .args([
@@ -1044,6 +1101,7 @@ impl Drop for GymEpisodeFinalizer {
                             CLEAN_PATCH_EXPORT_SCRIPT,
                             "exo-drop",
                             &base_rev,
+                            &ctl_str,
                         ])
                         .stdin(Stdio::null())
                         .stdout(Stdio::piped())
@@ -1052,23 +1110,21 @@ impl Drop for GymEpisodeFinalizer {
                     {
                         if out.status.success() {
                             let clean = sanitize_unified_git_patch(&out.stdout);
-                            if let Some(parent) =
-                                patch_out.parent().filter(|p| !p.as_os_str().is_empty())
-                            {
-                                let _ = std::fs::create_dir_all(parent);
-                            }
-                            let _ = std::fs::write(&patch_out, &clean);
+                            let _ = write_patch_atomic(&cid, &patch_out, &clean);
                         }
                     }
                 }
+            }
+
+            if !cid.trim().is_empty() {
                 let _ = std::process::Command::new("docker")
                     .args(["rm", "-f", "-v", &cid])
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
                     .status();
-            });
-            let _ = handle.join();
-        }
+            }
+        });
+        let _ = handle.join();
     }
 }

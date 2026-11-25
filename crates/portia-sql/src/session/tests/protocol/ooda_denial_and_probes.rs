@@ -246,7 +246,7 @@ fn operator_veto_persists_across_reads_until_begin_new_task() {
 
 #[test]
 fn after_update_audit_trigger_bumps_all_table_versions_but_verifies_on_primary_table_read() {
-    let mut driver = LiveSqlSessionDriver::from_setup_sql(
+    let mut driver = LiveSqlSessionDriver::from_setup_sql_with_policy(
         "CREATE TABLE primary_records (
             record_id INTEGER PRIMARY KEY,
             slug TEXT NOT NULL,
@@ -264,10 +264,11 @@ fn after_update_audit_trigger_bumps_all_table_versions_but_verifies_on_primary_t
             VALUES (NEW.record_id, 'soft_archive');
          END;
          INSERT INTO primary_records VALUES (10, 'ARCHIVE-ME', NULL), (11, 'KEEP-LIVE', NULL);",
-        4,
+        portia_core::SessionWritePolicy::YoloWrites {
+            max_write_rows: std::num::NonZeroUsize::new(4).unwrap(),
+        },
     )
-    .unwrap()
-    .with_yolo(true);
+    .unwrap();
 
     assert!(
         driver

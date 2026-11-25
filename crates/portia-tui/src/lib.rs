@@ -26,6 +26,7 @@ pub use app::{
     run_iocraft_tui_session, PortiaTuiApp, PortiaTuiAppProps, PortiaWorkspaceSnapshot,
     PortiaWorkspaceSnapshotProps,
 };
+pub use portia_core::SessionWritePolicy;
 pub use portia_rpc::{format_human_readable_session_events, parse_repl_command, ReplCommand};
 pub use runtime::{
     reset_interactive_sql_session, run_epistemic_env_turn_sequence_streaming_cancellable_into,

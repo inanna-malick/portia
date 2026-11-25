@@ -11,8 +11,8 @@ pub use boot::{
     build_cross_role_reprefill_spans, build_subagent_charter, build_subagent_charter_for_fork,
     build_subagent_charter_with_bpe, count_turn_records_in_tree, estimate_charter_tokens,
     extract_clause_token_spans, find_overlapping_owned_path, resolve_fold_pin_cache,
-    validate_disjoint_sibling_leases, BuiltSubagentCharter, DoorwayCharter,
-    EXO_DOORWAY_CHARTER_MAX_TOKENS,
+    validate_disjoint_sibling_leases, BuiltSubagentCharter, ChildCloneBootOutcome,
+    ClonedKvLineage, DoorwayCharter, EXO_DOORWAY_CHARTER_MAX_TOKENS,
 };
 pub use bpe_encoder::{
     resolve_tokenizer_json_for_model, resolve_tokenizer_json_in_cache_root, BytePlusOneBpeEncoder,

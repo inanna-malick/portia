@@ -40,11 +40,16 @@ fn extract_ask_interaction_mode_distinguishes_clarification_from_write_sql_confi
         }
     );
     assert_eq!(
-        tui_state.clone().with_yolo(true).classify_coroutine_step_effect(
-            1,
-            Mode::Write,
-            "UPDATE alpine_levain_campaigns SET altitude_m = 2500 WHERE campaign_id = 101;"
-        ),
+        tui_state
+            .clone()
+            .with_write_policy(portia_core::SessionWritePolicy::YoloWrites {
+                max_write_rows: std::num::NonZeroUsize::new(50).unwrap(),
+            })
+            .classify_coroutine_step_effect(
+                1,
+                Mode::Write,
+                "UPDATE alpine_levain_campaigns SET altitude_m = 2500 WHERE campaign_id = 101;"
+            ),
         portia_sql::CoroutineStepEffect::AutoContinueDb
     );
 }

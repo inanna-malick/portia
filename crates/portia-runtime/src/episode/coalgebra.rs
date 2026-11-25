@@ -27,8 +27,8 @@ use portia_core::relay::protocol::{
 };
 use portia_core::relay::{BankResolutionPolicy, CompletedRelayTurn, RelayPhase};
 use portia_core::{
-    CartridgeBank, ExoChannel, KvPrefillDisposition, Mode, PenOwner, PrefillSegmentKind,
-    SessionInterruptReply, WriteConfirmState, TOK_END_MESSAGE,
+    CartridgeBank, ExoChannel, KvPrefillDisposition, Mode, PenOwner, PostExecYieldPolicy,
+    PrefillSegmentKind, SessionInterruptReply, WriteConfirmState, TOK_END_MESSAGE,
 };
 use serde::{Deserialize, Serialize};
 use std::any::Any;
@@ -241,15 +241,23 @@ pub struct EpisodeExecCont<P: WireProtocol, Obs, EnvState> {
     pub ledger: EpisodeLedger<P, Obs>,
     pub completed_turn: CompletedRelayTurn<P>,
     pub ask_widget: Option<AskWidgetKind>,
-    yield_after_exec: Option<bool>,
+    pub yield_policy: PostExecYieldPolicy,
     _env_marker: std::marker::PhantomData<EnvState>,
 }
 
 impl<P: WireProtocol, Obs: PartialEq, EnvState> PartialEq for EpisodeExecCont<P, Obs, EnvState> {
     fn eq(&self, other: &Self) -> bool {
-        self.ledger == other.ledger
-            && self.completed_turn == other.completed_turn
-            && self.ask_widget == other.ask_widget
+        let Self {
+            ledger,
+            completed_turn,
+            ask_widget,
+            yield_policy,
+            _env_marker: _,
+        } = self;
+        *ledger == other.ledger
+            && *completed_turn == other.completed_turn
+            && *ask_widget == other.ask_widget
+            && *yield_policy == other.yield_policy
     }
 }
 
@@ -260,26 +268,26 @@ impl<P: WireProtocol, Obs, EnvState> EpisodeExecCont<P, Obs, EnvState> {
         completed_turn: CompletedRelayTurn<P>,
         ask_widget: Option<AskWidgetKind>,
     ) -> Self {
-        Self {
+        Self::with_yield_policy(
             ledger,
             completed_turn,
             ask_widget,
-            yield_after_exec: None,
-            _env_marker: std::marker::PhantomData,
-        }
+            PostExecYieldPolicy::ClassifyFromEnv,
+        )
     }
 
-    const fn with_yield_flag(
+    #[must_use]
+    pub const fn with_yield_policy(
         ledger: EpisodeLedger<P, Obs>,
         completed_turn: CompletedRelayTurn<P>,
         ask_widget: Option<AskWidgetKind>,
-        yield_after_exec: bool,
+        yield_policy: PostExecYieldPolicy,
     ) -> Self {
         Self {
             ledger,
             completed_turn,
             ask_widget,
-            yield_after_exec: Some(yield_after_exec),
+            yield_policy,
             _env_marker: std::marker::PhantomData,
         }
     }
@@ -379,7 +387,11 @@ fn finish_completed_turn<
         }
     }
 
-    let is_yield = matches!(disp, TurnStepDisposition::YieldToPrompt);
+    let yield_policy = if matches!(disp, TurnStepDisposition::YieldToPrompt) {
+        PostExecYieldPolicy::ForceYield
+    } else {
+        PostExecYieldPolicy::ForceContinue
+    };
     Ok(EpisodeStep::ExecAction {
         req: ExecActionDemand {
             turn_index: ledger.turn_index,
@@ -388,7 +400,7 @@ fn finish_completed_turn<
             interrupt_reply: None,
         },
         env_state,
-        cont: EpisodeExecCont::with_yield_flag(ledger, completed, None, is_yield),
+        cont: EpisodeExecCont::with_yield_policy(ledger, completed, None, yield_policy),
     })
 }
 
@@ -783,12 +795,14 @@ impl<P: WireProtocol, Obs: EpisodeObservation<P>, EnvState: EpisodeEnvCoalgebra<
             ledger.cycles.new_input();
         }
 
-        let yield_after_exec = self.yield_after_exec.unwrap_or_else(|| {
-            matches!(
+        let yield_after_exec = match self.yield_policy {
+            PostExecYieldPolicy::ClassifyFromEnv => matches!(
                 env_state.classify_completed_turn(&completed, &ledger),
                 TurnStepDisposition::YieldToPrompt
-            )
-        });
+            ),
+            PostExecYieldPolicy::ForceYield => true,
+            PostExecYieldPolicy::ForceContinue => false,
+        };
         let is_terminal = yield_after_exec || obs.is_chat_continuation();
 
         ledger.events.push(SessionEvent {
@@ -920,7 +934,11 @@ impl<P: WireProtocol, Obs: EpisodeObservation<P>, EnvState: EpisodeEnvCoalgebra<
             }
         }
 
-        let yield_terminal_ask = matches!(reply, SessionInterruptReply::YieldTerminalAsk);
+        let yield_policy = if matches!(reply, SessionInterruptReply::YieldTerminalAsk) {
+            PostExecYieldPolicy::ForceYield
+        } else {
+            PostExecYieldPolicy::ForceContinue
+        };
         Ok(EpisodeStep::ExecAction {
             req: ExecActionDemand {
                 turn_index: self.turn_index,
@@ -929,11 +947,11 @@ impl<P: WireProtocol, Obs: EpisodeObservation<P>, EnvState: EpisodeEnvCoalgebra<
                 interrupt_reply: Some(reply),
             },
             env_state: self.env_state,
-            cont: EpisodeExecCont::with_yield_flag(
+            cont: EpisodeExecCont::with_yield_policy(
                 self.ledger,
                 self.completed_turn,
                 Some(self.widget),
-                yield_terminal_ask,
+                yield_policy,
             ),
         })
     }

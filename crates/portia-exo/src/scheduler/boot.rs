@@ -963,6 +963,34 @@ pub async fn resolve_fold_pin_cache<P: GuestExecPort>(
     Ok(pin_cache)
 }
 
+/// Explicit KV-cache lineage produced when booting a `CachedClone` child actor (`|Type| == |ValidStates|`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClonedKvLineage {
+    DirectSameRole {
+        replayed_snapshot: Option<SnapshotId>,
+    },
+    CrossRoleReprefilled(ExoRoleStance),
+    BootTrimSpliced(SplicedKvSlotOutcome),
+}
+
+impl ClonedKvLineage {
+    #[inline]
+    #[must_use]
+    pub const fn boot_splice_outcome(&self) -> Option<&SplicedKvSlotOutcome> {
+        match self {
+            Self::BootTrimSpliced(outcome) => Some(outcome),
+            Self::DirectSameRole { .. } | Self::CrossRoleReprefilled(_) => None,
+        }
+    }
+}
+
+/// Typed outcome returned by [`boot_cached_clone_child`] (replacing `(ExoEpisodeState, Option<SplicedKvSlotOutcome>)`).
+#[derive(Debug, Clone)]
+pub struct ChildCloneBootOutcome {
+    pub state: ExoEpisodeState,
+    pub lineage: ClonedKvLineage,
+}
+
 /// Boot a `CachedClone` child actor via `worker.clone_kv_slot` / cross-role
 /// `worker.clone_kv_slot_with_role` (`D3`) + `<|message_parent|>` charter injection +
 /// `parent.episode.clause_token_spans` propagation (`D5`) + optional Turn-1 `BOOT_TRIM` `fold` +
@@ -984,12 +1012,12 @@ pub async fn boot_cached_clone_child<W, P>(
     access_mode: SessionAccessMode,
     initial_posture: WorktreePosture,
     bpe_encoder: &dyn PlainBpeEncoder,
-) -> Result<(ExoEpisodeState, Option<SplicedKvSlotOutcome>), SchedulerError>
+) -> Result<ChildCloneBootOutcome, SchedulerError>
 where
     W: WorkerTransport + ?Sized,
     P: GuestExecPort,
 {
-    if role_stance != parent_role_stance {
+    let mut lineage = if role_stance != parent_role_stance {
         let reprefill_spans = build_cross_role_reprefill_spans(parent_tree, role_stance);
         worker.clone_kv_slot_with_role(
             parent_slot.as_str(),
@@ -998,6 +1026,7 @@ where
             reprefill_spans,
         )?;
         worker.select_kv_slot(child_slot.as_str());
+        ClonedKvLineage::CrossRoleReprefilled(role_stance)
     } else {
         worker.clone_kv_slot(parent_slot.as_str(), child_slot.as_str())?;
         worker.select_kv_slot(child_slot.as_str());
@@ -1005,7 +1034,10 @@ where
             let prefix_len = flatten_token_tape(parent_tree).total_tokens;
             worker.replay_from_snapshot(snap.clone(), prefix_len, Vec::new(), None)?;
         }
-    }
+        ClonedKvLineage::DirectSameRole {
+            replayed_snapshot: parent_pre_fork_snapshot.cloned(),
+        }
+    };
 
     let charter_tokens = FramedWireTokens::frame_role_text(
         ExoRoleEnvelope::Parent,
@@ -1034,7 +1066,6 @@ where
         KvPrefillDisposition::AppendIntraTurnKv,
     )?;
 
-    let mut boot_splice_outcome = None;
     if let Some(script) = boot_trim_script {
         let prog = parse_fold_program(script).map_err(|err| {
             HarnessInternalError::InvalidStateTransition {
@@ -1073,7 +1104,7 @@ where
         )?;
         crate::dom::snapshot_cursor::stamp_tail_post_replay_snapshot(&mut trimmed_tree, boot_snap);
         cloned_tree = trimmed_tree;
-        boot_splice_outcome = Some(spliced);
+        lineage = ClonedKvLineage::BootTrimSpliced(spliced);
     }
 
     let collapsible_turns = count_turn_records_in_tree(&cloned_tree);
@@ -1089,5 +1120,5 @@ where
     state.effort = TmlReasoningEffort::XHigh099;
     state.clause_token_spans = parent_clause_token_spans.to_vec();
 
-    Ok((state, boot_splice_outcome))
+    Ok(ChildCloneBootOutcome { state, lineage })
 }

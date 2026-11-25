@@ -69,9 +69,27 @@ impl RpcMethodCall {
     ) -> std::result::Result<Self, MethodParseError> {
         match method {
             "ping" => parse_empty_params(method, params).map(|()| Self::Ping),
-            "session.open" => parse_typed_params(method, params).map(Self::SessionOpen),
+            "session.open" => {
+                let args: OpenSessionArgs = parse_typed_params(method, params)?;
+                args.parse_write_policy().map_err(|e| {
+                    MethodParseError::InvalidParams(format!("invalid {method} params: {e}"))
+                })?;
+                Ok(Self::SessionOpen(args))
+            }
             "session.prompt" => parse_typed_params(method, params).map(Self::SessionPrompt),
-            "session.resume" => parse_typed_params(method, params).map(Self::SessionResume),
+            "session.resume" => {
+                let args: ResumeSessionArgs = parse_typed_params(method, params)?;
+                args.parse_action().map_err(|e| {
+                    let detail = match e {
+                        portia_core::SessionPolicyError::EmptyResumeAction => {
+                            format!("empty resume action: {e}")
+                        }
+                        other => other.to_string(),
+                    };
+                    MethodParseError::InvalidParams(format!("invalid {method} params: {detail}"))
+                })?;
+                Ok(Self::SessionResume(args))
+            }
             "session.inspect" => parse_typed_params(method, params).map(Self::SessionInspect),
             "session.query" => parse_typed_params(method, params).map(Self::SessionQuery),
             "session.list" => parse_empty_params(method, params).map(|()| Self::SessionList),

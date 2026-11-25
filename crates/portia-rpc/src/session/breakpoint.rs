@@ -4,7 +4,7 @@
 
 use crate::types::{ask_interaction_mode_slug, ResumeSessionArgs, SuspendedAskState};
 use anyhow::{bail, Result};
-use portia_core::{WriteConfirmReply, SessionInterruptReply};
+use portia_core::{SessionInterruptReply, SessionPolicyError, SessionResumeAction, WriteConfirmReply};
 use portia_sql::{
     format_ask_payload_for_display, parse_clarification_reply, AskInteractionMode,
 };
@@ -86,13 +86,19 @@ pub fn resolve_suspended_ask_input(
     suspended: &SuspendedAskState,
     args: &ResumeSessionArgs,
 ) -> Result<SuspendedAskResolution> {
-    if args.cancel == Some(true) {
-        return Ok(SuspendedAskResolution::CancelTurn);
-    }
+    let action = args.parse_action().map_err(|e| match e {
+        SessionPolicyError::EmptyResumeAction => anyhow::anyhow!("empty session.resume action: {e}"),
+        other => anyhow::Error::new(other),
+    })?;
 
-    match &suspended.interaction_mode {
-        AskInteractionMode::WriteSqlConfirm { .. } => resolve_write_sql_confirm_input(args),
-        AskInteractionMode::ConversationalClarify => resolve_conversational_clarify_input(args),
+    match (&suspended.interaction_mode, action) {
+        (_, SessionResumeAction::CancelTurn) => Ok(SuspendedAskResolution::CancelTurn),
+        (AskInteractionMode::WriteSqlConfirm { .. }, action) => {
+            resolve_write_sql_confirm_action(action, args.decision.as_deref())
+        }
+        (AskInteractionMode::ConversationalClarify, action) => {
+            resolve_conversational_clarify_action(action)
+        }
     }
 }
 
@@ -108,156 +114,142 @@ fn revision_reply(raw_note: &str) -> Result<SessionInterruptReply> {
     if body.is_empty() {
         bail!("empty revision note after 'REVISE:' prefix");
     }
-    Ok(SessionInterruptReply::ReviseWrite { operator_note: body.to_owned() })
+    Ok(SessionInterruptReply::ReviseWrite {
+        operator_note: body.to_owned(),
+    })
 }
 
-fn resolve_write_sql_confirm_input(args: &ResumeSessionArgs) -> Result<SuspendedAskResolution> {
-    if let (Some(d), Some(c)) = (&args.decision, &args.choice) {
-        if !d.trim().eq_ignore_ascii_case(c.trim()) {
-            bail!("conflicting 'decision' ({d:?}) and 'choice' ({c:?}) in session.resume");
-        }
+fn parse_strict_choice_or_decision_label(raw_label: &str) -> Result<SessionInterruptReply> {
+    let trimmed = raw_label.trim();
+    let upper = trimmed.to_ascii_uppercase();
+    if matches!(upper.as_str(), "ALLOW" | "APPROVE") {
+        return Ok(SessionInterruptReply::ApproveWrite);
     }
-    if let (Some(r), Some(m)) = (&args.reply, &args.message) {
-        if r.trim() != m.trim() {
-            bail!("conflicting 'reply' ({r:?}) and 'message' ({m:?}) in session.resume");
-        }
+    if matches!(upper.as_str(), "DENY" | "VETO" | "REJECT") {
+        return Ok(SessionInterruptReply::VetoWrite);
     }
-
-    if let Some(ref raw_revise) = args.revise {
-        if args.decision.is_some()
-            || args.choice.is_some()
-            || args.index.is_some()
-            || args.selected_indices.is_some()
-            || args.selected_choices.is_some()
-        {
-            bail!(
-                "'revise' cannot be combined with 'decision', 'choice', or option index selection"
-            );
-        }
-        return Ok(SuspendedAskResolution::SubmitReply(
-            revision_reply(raw_revise)?,
-        ));
+    if trimmed
+        .split_once(':')
+        .is_some_and(|(p, _)| p.trim().eq_ignore_ascii_case("REVISE"))
+    {
+        return revision_reply(trimmed);
     }
-
-    if let Some(raw_dec) = args.decision.as_deref().or(args.choice.as_deref()) {
-        if args.index.is_some()
-            || args.selected_indices.is_some()
-            || args.selected_choices.is_some()
-        {
-            bail!(
-                "'decision'/'choice' cannot be combined with 'index'/'selected_indices'/'selected_choices'"
-            );
-        }
-        let trimmed = raw_dec.trim();
-        let upper = trimmed.to_ascii_uppercase();
-        if matches!(upper.as_str(), "ALLOW" | "APPROVE") {
-            return Ok(SuspendedAskResolution::SubmitReply(SessionInterruptReply::ApproveWrite));
-        }
-        if matches!(upper.as_str(), "DENY" | "VETO" | "REJECT") {
-            return Ok(SuspendedAskResolution::SubmitReply(SessionInterruptReply::VetoWrite));
-        }
-        if trimmed
-            .split_once(':')
-            .is_some_and(|(p, _)| p.trim().eq_ignore_ascii_case("REVISE"))
-        {
-            return Ok(SuspendedAskResolution::SubmitReply(
-                revision_reply(trimmed)?,
-            ));
-        }
-        bail!("invalid choice/decision {raw_dec:?}: expected 'ALLOW' or 'DENY'");
-    }
-
-    if args.index.is_some() || args.selected_indices.is_some() || args.selected_choices.is_some() {
-        return resolve_write_confirm_option_index(args);
-    }
-
-    if let Some(raw_reply) = args.reply.as_deref().or(args.message.as_deref()) {
-        let wire = WriteConfirmReply::parse(raw_reply)?.into();
-        return Ok(SuspendedAskResolution::SubmitReply(wire));
-    }
-
-    bail!(
-        "empty WriteSqlConfirm reply; provide choice/decision ('ALLOW'|'DENY'), index (0|1), reply/message/revise, or cancel: true"
-    )
+    bail!("invalid choice/decision {raw_label:?}: expected 'ALLOW' or 'DENY'")
 }
 
-fn resolve_write_confirm_option_index(args: &ResumeSessionArgs) -> Result<SuspendedAskResolution> {
-    let mut picked: Vec<usize> = Vec::new();
-    if let Some(idx) = args.index {
-        if idx >= WRITE_CONFIRM_OPTIONS.len() {
-            bail!("index {idx} is out of range (valid options: 0='ALLOW', 1='DENY')");
+fn resolve_write_sql_confirm_action(
+    action: SessionResumeAction,
+    raw_decision_field: Option<&str>,
+) -> Result<SuspendedAskResolution> {
+    match action {
+        SessionResumeAction::CancelTurn => Ok(SuspendedAskResolution::CancelTurn),
+        SessionResumeAction::WriteConfirm(wc) => {
+            if let Some(raw_dec) = raw_decision_field {
+                return Ok(SuspendedAskResolution::SubmitReply(
+                    parse_strict_choice_or_decision_label(raw_dec)?,
+                ));
+            }
+            let reply = match wc {
+                WriteConfirmReply::Approve => SessionInterruptReply::ApproveWrite,
+                WriteConfirmReply::Veto => SessionInterruptReply::VetoWrite,
+                WriteConfirmReply::Revise(note) => revision_reply(&note)?,
+            };
+            Ok(SuspendedAskResolution::SubmitReply(reply))
         }
-        picked.push(idx);
-    }
-    if let Some(ref indices) = args.selected_indices {
-        if indices.is_empty() {
-            bail!("selected_indices must select exactly one option (0='ALLOW' or 1='DENY')");
-        }
-        for &idx in indices {
+        SessionResumeAction::SelectSingleIndex(idx) => {
             if idx >= WRITE_CONFIRM_OPTIONS.len() {
+                bail!("index {idx} is out of range (valid options: 0='ALLOW', 1='DENY')");
+            }
+            Ok(SuspendedAskResolution::SubmitReply(if idx == 0 {
+                SessionInterruptReply::ApproveWrite
+            } else {
+                SessionInterruptReply::VetoWrite
+            }))
+        }
+        SessionResumeAction::SelectMultipleIndices(indices) => {
+            let mut picked: Vec<usize> = Vec::new();
+            for idx in indices {
+                if idx >= WRITE_CONFIRM_OPTIONS.len() {
+                    bail!(
+                        "selected_indices entry {idx} is out of range (valid options: 0..{})",
+                        WRITE_CONFIRM_OPTIONS.len()
+                    );
+                }
+                if !picked.contains(&idx) {
+                    picked.push(idx);
+                }
+            }
+            if picked.len() != 1 {
                 bail!(
-                    "selected_indices entry {idx} is out of range (valid options: 0..{})",
-                    WRITE_CONFIRM_OPTIONS.len()
+                    "WriteSqlConfirm accepts exactly 1 option, got {} selections",
+                    picked.len()
                 );
             }
-            if !picked.contains(&idx) {
-                picked.push(idx);
+            Ok(SuspendedAskResolution::SubmitReply(if picked[0] == 0 {
+                SessionInterruptReply::ApproveWrite
+            } else {
+                SessionInterruptReply::VetoWrite
+            }))
+        }
+        SessionResumeAction::SelectChoices(choices) => {
+            if choices.len() == 1 {
+                return Ok(SuspendedAskResolution::SubmitReply(
+                    parse_strict_choice_or_decision_label(&choices[0])?,
+                ));
             }
-        }
-    }
-    if let Some(ref labels) = args.selected_choices {
-        if labels.is_empty() {
-            bail!("selected_choices must select exactly one option ('ALLOW' or 'DENY')");
-        }
-        for raw_label in labels {
-            let needle = raw_label.trim();
-            let matched = WRITE_CONFIRM_OPTIONS
-                .iter()
-                .position(|opt| opt.eq_ignore_ascii_case(needle))
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "selected_choices entry {raw_label:?} does not match {:?}",
-                        WRITE_CONFIRM_OPTIONS
-                    )
-                })?;
-            if !picked.contains(&matched) {
-                picked.push(matched);
+            let mut picked: Vec<usize> = Vec::new();
+            for raw_label in &choices {
+                let needle = raw_label.trim();
+                let matched = WRITE_CONFIRM_OPTIONS
+                    .iter()
+                    .position(|opt| opt.eq_ignore_ascii_case(needle))
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "selected_choices entry {raw_label:?} does not match {:?}",
+                            WRITE_CONFIRM_OPTIONS
+                        )
+                    })?;
+                if !picked.contains(&matched) {
+                    picked.push(matched);
+                }
             }
+            if picked.len() != 1 {
+                bail!(
+                    "WriteSqlConfirm accepts exactly 1 option, got {} selections",
+                    picked.len()
+                );
+            }
+            Ok(SuspendedAskResolution::SubmitReply(if picked[0] == 0 {
+                SessionInterruptReply::ApproveWrite
+            } else {
+                SessionInterruptReply::VetoWrite
+            }))
+        }
+        SessionResumeAction::Clarify(raw_reply) => {
+            let wire = WriteConfirmReply::parse(&raw_reply)?.into();
+            Ok(SuspendedAskResolution::SubmitReply(wire))
         }
     }
-    if picked.len() != 1 {
-        bail!(
-            "WriteSqlConfirm accepts exactly 1 option, got {} selections",
-            picked.len()
-        );
-    }
-    Ok(SuspendedAskResolution::SubmitReply(
-        if picked[0] == 0 { SessionInterruptReply::ApproveWrite } else { SessionInterruptReply::VetoWrite },
-    ))
 }
 
-fn resolve_conversational_clarify_input(
-    args: &ResumeSessionArgs,
+fn resolve_conversational_clarify_action(
+    action: SessionResumeAction,
 ) -> Result<SuspendedAskResolution> {
-    if args.decision.is_some()
-        || args.choice.is_some()
-        || args.revise.is_some()
-        || args.index.is_some()
-        || args.selected_indices.is_some()
-        || args.selected_choices.is_some()
-    {
-        bail!(
-            "current [MODE: ASK] prompt uses widget 'free_text_input' with 0 selectable options; pass 'reply'/'message' instead"
-        );
-    }
-    if let (Some(r), Some(m)) = (&args.reply, &args.message) {
-        if r.trim() != m.trim() {
-            bail!("conflicting 'reply' ({r:?}) and 'message' ({m:?}) in session.resume");
+    match action {
+        SessionResumeAction::CancelTurn => Ok(SuspendedAskResolution::CancelTurn),
+        SessionResumeAction::Clarify(raw_msg) => {
+            let clarification = parse_clarification_reply(&raw_msg)?;
+            Ok(SuspendedAskResolution::SubmitReply(
+                SessionInterruptReply::ClarifyAnswer(clarification),
+            ))
+        }
+        SessionResumeAction::WriteConfirm(_)
+        | SessionResumeAction::SelectSingleIndex(_)
+        | SessionResumeAction::SelectMultipleIndices(_)
+        | SessionResumeAction::SelectChoices(_) => {
+            bail!(
+                "current [MODE: ASK] prompt uses widget 'free_text_input' with 0 selectable options; pass 'reply'/'message' instead"
+            )
         }
     }
-    let Some(raw_msg) = args.reply.as_deref().or(args.message.as_deref()) else {
-        bail!("empty [MODE: ASK] reply; provide 'reply'/'message' or 'cancel: true'");
-    };
-    let clarification = parse_clarification_reply(raw_msg)?;
-    Ok(SuspendedAskResolution::SubmitReply(SessionInterruptReply::ClarifyAnswer(clarification)))
 }

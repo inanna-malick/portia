@@ -72,12 +72,12 @@ fn inkling2_loop_profile_and_site_coord_cartridge_probe_resolve_accurately() {
         "base_intermediate_size": 1152,
         "widened_slots": 16,
         "banks": {
-            "ExoRole:Root": {
+            "ExoRole:coordinator": {
                 "17@2": [
                     { "slot_lo": 1152, "slot_hi": 1156 }
                 ]
             },
-            "ExoPayload:ToolJson": {
+            "ExoPayload:edit": {
                 "17@2": [
                     { "slot_lo": 1156, "slot_hi": 1160 }
                 ],

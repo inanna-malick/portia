@@ -3,7 +3,7 @@
 //! (`0` compile-time `env!("CARGO_MANIFEST_DIR")` paths).
 
 use portia_compiler::wire::WireCartridgeHeader;
-use portia_core::LoopSiteCoord;
+use portia_core::{CartridgeBank, LoopSiteCoord, SiteMap, WireBankKey};
 use portia_runtime::resolve_explicit_cartridge_against_roots;
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -92,7 +92,7 @@ pub struct SlotSpanProbe {
 
 /// Lightweight `WireCartridgeManifestJson` & `WireSiteCartridgeManifestJson` topology header
 /// and bank-slot coordinate probe supporting both bare layer keys (`"22"`) and recurrent
-/// loop-visit site keys (`"17@2"`).
+/// loop-visit site keys (`"17@2"`) via [`SiteMap`] + [`WireBankKey`] (`0` string prefix matching).
 #[derive(Debug, Clone, Deserialize)]
 pub struct CartridgeTopologyProbe {
     #[serde(default)]
@@ -103,14 +103,10 @@ pub struct CartridgeTopologyProbe {
     pub base_intermediate_size: Option<usize>,
     #[serde(default)]
     pub widened_slots: Option<usize>,
-    #[serde(default)]
-    pub banks: BTreeMap<String, BTreeMap<String, Vec<SlotSpanProbe>>>,
-    #[serde(default)]
-    pub permanent_static: BTreeMap<String, Vec<SlotSpanProbe>>,
-}
-
-fn parse_site_coord(raw_key: &str) -> Option<LoopSiteCoord> {
-    raw_key.parse::<LoopSiteCoord>().ok()
+    #[serde(default, with = "portia_core::coords::banks_keyed_by_site")]
+    pub banks: BTreeMap<WireBankKey, SiteMap<Vec<SlotSpanProbe>>>,
+    #[serde(default, with = "portia_core::coords::keyed_by_site")]
+    pub permanent_static: SiteMap<Vec<SlotSpanProbe>>,
 }
 
 impl CartridgeTopologyProbe {
@@ -129,12 +125,9 @@ impl CartridgeTopologyProbe {
     #[must_use]
     pub fn orient_site_and_range(&self) -> Option<(LoopSiteCoord, (usize, usize))> {
         let mut best: Option<(LoopSiteCoord, usize, usize)> = None;
-        let consider_map = |site_map: &BTreeMap<String, Vec<SlotSpanProbe>>,
+        let consider_map = |site_map: &SiteMap<Vec<SlotSpanProbe>>,
                             best: &mut Option<(LoopSiteCoord, usize, usize)>| {
-            for (coord_str, entries) in site_map {
-                let Some(site) = parse_site_coord(coord_str) else {
-                    continue;
-                };
+            for (&site, entries) in site_map {
                 if let (Some(lo), Some(hi)) = (
                     entries.iter().map(|e| e.slot_lo).min(),
                     entries.iter().map(|e| e.slot_hi).max(),
@@ -151,12 +144,19 @@ impl CartridgeTopologyProbe {
             }
         };
 
-        if let Some(orient_sites) = self.banks.get("OrientTrunk") {
+        if let Some(orient_sites) = self.banks.get(&WireBankKey(CartridgeBank::OrientTrunk)) {
             consider_map(orient_sites, &mut best);
         } else {
-            for (bank_key, site_map) in &self.banks {
-                if bank_key.starts_with("ExoRole:") {
-                    consider_map(site_map, &mut best);
+            for (&WireBankKey(bank), site_map) in &self.banks {
+                match bank {
+                    CartridgeBank::ExoRole(_) => consider_map(site_map, &mut best),
+                    CartridgeBank::Base
+                    | CartridgeBank::OrientTrunk
+                    | CartridgeBank::ModePlan(_)
+                    | CartridgeBank::ModePayload(_)
+                    | CartridgeBank::ExoPlan(_)
+                    | CartridgeBank::ExoPayload(_)
+                    | CartridgeBank::PrefillSegment(_) => {}
                 }
             }
         }
@@ -170,31 +170,32 @@ impl CartridgeTopologyProbe {
     }
 
     /// Coalesce `[slot_lo, slot_hi)` ranges per [`LoopSiteCoord`] (`"28"`, `"17@2"`, `"23"`)
-    /// across `ModePayload:*`, `ModePlan:*`, `ExoPayload:*`, and `ExoPlan:*` banks.
+    /// across `ModePayload`, `ModePlan`, `ExoPayload`, and `ExoPlan` banks.
     #[must_use]
     pub fn payload_site_ranges(&self) -> Vec<(LoopSiteCoord, usize, usize)> {
         let mut by_site: BTreeMap<LoopSiteCoord, (usize, usize)> = BTreeMap::new();
-        for (bank_key, site_map) in &self.banks {
-            if !bank_key.starts_with("ModePayload:")
-                && !bank_key.starts_with("ModePlan:")
-                && !bank_key.starts_with("ExoPayload:")
-                && !bank_key.starts_with("ExoPlan:")
-            {
-                continue;
-            }
-            for (coord_str, entries) in site_map {
-                let Some(site) = parse_site_coord(coord_str) else {
-                    continue;
-                };
-                for entry in entries {
-                    by_site
-                        .entry(site)
-                        .and_modify(|(lo, hi)| {
-                            *lo = (*lo).min(entry.slot_lo);
-                            *hi = (*hi).max(entry.slot_hi);
-                        })
-                        .or_insert((entry.slot_lo, entry.slot_hi));
+        for (&WireBankKey(bank), site_map) in &self.banks {
+            match bank {
+                CartridgeBank::ModePayload(_)
+                | CartridgeBank::ModePlan(_)
+                | CartridgeBank::ExoPayload(_)
+                | CartridgeBank::ExoPlan(_) => {
+                    for (&site, entries) in site_map {
+                        for entry in entries {
+                            by_site
+                                .entry(site)
+                                .and_modify(|(lo, hi)| {
+                                    *lo = (*lo).min(entry.slot_lo);
+                                    *hi = (*hi).max(entry.slot_hi);
+                                })
+                                .or_insert((entry.slot_lo, entry.slot_hi));
+                        }
+                    }
                 }
+                CartridgeBank::Base
+                | CartridgeBank::OrientTrunk
+                | CartridgeBank::ExoRole(_)
+                | CartridgeBank::PrefillSegment(_) => continue,
             }
         }
         by_site
@@ -225,10 +226,7 @@ impl CartridgeTopologyProbe {
     #[must_use]
     pub fn permanent_static_site_ranges(&self) -> Vec<(LoopSiteCoord, usize, usize)> {
         let mut by_site: BTreeMap<LoopSiteCoord, (usize, usize)> = BTreeMap::new();
-        for (coord_str, entries) in &self.permanent_static {
-            let Some(site) = parse_site_coord(coord_str) else {
-                continue;
-            };
+        for (&site, entries) in &self.permanent_static {
             for entry in entries {
                 by_site
                     .entry(site)

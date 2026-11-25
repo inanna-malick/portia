@@ -38,7 +38,11 @@ pub fn repl_subcommand(db: &str, runtime: WorkerRuntimeArgs, tui: bool) -> Resul
     };
     eprintln!(
         "portia-cli REPL attached to {:?} (model={}, read_only={}, yolo={}, max_turns={}, session_memory=stateful (type '/x', '/rows', '/export', '/status', '/trace', 'reset', or 'quit'))",
-        &tui_state.db_path, tui_state.model_name, read_only, tui_state.yolo, max_turns
+        &tui_state.db_path,
+        tui_state.model_name,
+        read_only,
+        tui_state.is_yolo(),
+        max_turns
     );
     drive_stdio_repl_loop(
         &mut driver,
@@ -64,7 +68,11 @@ pub fn repl_subcommand(db: &str, runtime: WorkerRuntimeArgs, tui: bool) -> Resul
     let ask_reply_str = session.ask_reply.as_deref();
     eprintln!(
         "portia-cli headless REPL attached to {:?} (model={}, read_only={}, yolo={}, max_turns={}; type '/status', '/reset', or '/quit')",
-        session.redacted_db, session.normalized_model, session.read_only, session.yolo, session.max_turns
+        session.redacted_db,
+        session.normalized_model,
+        session.write_policy.is_read_only(),
+        session.write_policy.is_yolo(),
+        session.max_turns
     );
     let mut needs_reset = true;
     let mut frontend = LineInputFrontend::new_repl_stdio();
@@ -83,8 +91,8 @@ pub fn repl_subcommand(db: &str, runtime: WorkerRuntimeArgs, tui: bool) -> Resul
                     session.normalized_model,
                     session.cartridge_label,
                     session.redacted_db,
-                    session.read_only,
-                    session.yolo
+                    session.write_policy.is_read_only(),
+                    session.write_policy.is_yolo()
                 );
             }
             ReplCommand::Reset => {
@@ -214,7 +222,11 @@ pub fn tui_subcommand(
     }
     eprintln!(
         "portia-cli TUI attached to {:?} (model={}, read_only={}, yolo={}, max_turns={}, session_memory=stateful (type '/x', '/rows', '/export', '/status', '/trace', 'reset', or 'quit'))",
-        &tui_state.db_path, tui_state.model_name, read_only, tui_state.yolo, max_turns
+        &tui_state.db_path,
+        tui_state.model_name,
+        read_only,
+        tui_state.is_yolo(),
+        max_turns
     );
     println!("{}", render_two_pane_tui_frame(&tui_state, frame_w, frame_h, true));
     let render_mode = SessionRenderMode::SnapshotTui {

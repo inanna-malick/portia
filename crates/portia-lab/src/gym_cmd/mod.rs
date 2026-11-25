@@ -10,11 +10,9 @@ pub mod verifier;
 
 pub use error::{GymError, GymFinalizerError, GymManifestError, GymVerifierError};
 pub use finalizer::{
-    archive_local_jj_replay, configure_container_jj_repo_limits, configure_local_jj_repo_limits,
-    reset_container_workspace_to_base_rev, reset_local_git_workspace_to_base_rev,
-    restore_jj_replay_archive, sanitize_unified_git_patch, FinalizedPatchReceipt,
-    GymEpisodeFinalizer, JJ_REPLAY_ARCHIVE_FILENAME, MAX_PATCH_FILE_BYTES,
-    PREINIT_GIT_EXCLUDE_PATTERNS,
+    archive_local_jj_replay, reset_container_workspace_to_base_rev,
+    reset_local_git_workspace_to_base_rev, restore_jj_replay_archive, sanitize_unified_git_patch,
+    FinalizedPatchReceipt, GymEpisodeFinalizer, JJ_REPLAY_ARCHIVE_FILENAME, MAX_PATCH_FILE_BYTES,
 };
 pub use forensics::{
     build_gym_forensic_packet, build_replay_tape_from_context_tree, GymEpisodeForensicPacket,
@@ -34,13 +32,12 @@ pub use trace_deck::{
     append_d1_bundle_rows_json, append_mined_siblings_to_phenomenon_vault,
     append_orthonormal_visit41_direction, append_orthonormal_visit41_direction_whitened,
     backfill_episode_h0_pass_parquet, bisect_jj_milestones, build_deflation_wire_spec_safetensors,
-    canonicalize_bundle_arm_label, compute_k_div_first_diff, detect_turn_first_unforced_locus,
-    extract_jj_milestones_from_turns, load_turn_records_from_jsonl_file,
-    mine_visit41_siblings_at_turn, mine_visit41_siblings_at_turn_with_options,
-    mine_visit41_siblings_at_turn_with_vault, persist_deflation_basis_safetensors,
-    read_deflation_basis_safetensors, visit41_site_coord, write_episode_anchors_parquet,
-    ExoEpisodeRow, GymTraceDeck, JjBisectOutcome, JjMilestoneNode, MinedSiblingRollout,
-    SiblingMiningReceipt, Visit41WhiteningSpec,
+    compute_k_div_first_diff, detect_turn_first_unforced_locus, extract_jj_milestones_from_turns,
+    load_turn_records_from_jsonl_file, mine_visit41_siblings_at_turn,
+    mine_visit41_siblings_at_turn_with_options, mine_visit41_siblings_at_turn_with_vault,
+    persist_deflation_basis_safetensors, read_deflation_basis_safetensors, visit41_site_coord,
+    write_episode_anchors_parquet, ExoEpisodeRow, GymTraceDeck, JjBisectOutcome, JjMilestoneNode,
+    MinedSiblingRollout, SiblingMiningReceipt, Visit41WhiteningSpec,
 };
 pub use verifier::{
     ensure_cached_verifier_image, extract_ctrf_failed_tests, parse_verifier_reward_strict,
@@ -58,8 +55,11 @@ use lark_bpe_proptest::TokenizerHarness;
 use portia_compiler::model_identity::WorkerLaunchOptions;
 use portia_compiler::numerics::hf_cache::find_latest_hf_snapshot;
 use portia_core::coords::VisitStepIndex;
-use portia_core::exo::{ExoAnchorKind, PlainBpeTokens, SnapshotId};
-use portia_core::TmlReasoningEffort;
+use portia_core::exo::{
+    CartridgeRequestSpec, D1ExperimentArm, ExoAnchorKind, PlainBpeTokens, SnapshotId,
+    WorkerEndpointSpec,
+};
+use portia_core::{CoreProtocolError, ModelFamily, TmlReasoningEffort};
 use portia_exo::scheduler::{
     ActorNodeId, ActorScheduler, ActorSchedulerConfig, ActorTurnStreamRecord, SchedulerRunReceipt,
 };
@@ -146,6 +146,19 @@ pub struct GymRunConfig {
     pub sweep_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub patch_eval_spec: Option<PathBuf>,
+    #[serde(default)]
+    pub arm: D1ExperimentArm,
+}
+
+impl GymRunConfig {
+    #[must_use]
+    pub fn cartridge_request_spec(&self) -> CartridgeRequestSpec {
+        CartridgeRequestSpec::from_optional_cli_path(self.cartridge.as_deref())
+    }
+
+    pub fn worker_endpoint_spec(&self) -> Result<WorkerEndpointSpec, CoreProtocolError> {
+        WorkerEndpointSpec::try_from_cli(self.worker_url.as_deref(), self.worker_cmd.as_deref())
+    }
 }
 
 impl Default for GymRunConfig {
@@ -156,7 +169,7 @@ impl Default for GymRunConfig {
             deepswe_split_json: None,
             deepswe_tasks_dir: None,
             suite: GymSuiteFilter::Canary5,
-            model: "thinkingmachines/Inkling-2-Mini".to_string(),
+            model: ModelFamily::INKLING_2_MINI_ID.to_string(),
             cartridge: None,
             worker_cmd: None,
             worker_url: None,
@@ -178,6 +191,7 @@ impl Default for GymRunConfig {
             resume: false,
             sweep_id: None,
             patch_eval_spec: None,
+            arm: D1ExperimentArm::Stock,
         }
     }
 }
@@ -383,12 +397,17 @@ fn copy_dereferenced_executable_atomic(
     dest_dir: &Path,
     bin_name: &str,
 ) -> Result<PathBuf, GymError> {
-    if !src.is_file() {
+    let src_meta = std::fs::metadata(src).map_err(|e| GymError::InvalidStaticBinsBundle {
+        path: src.display().to_string(),
+        detail: format!("missing source binary for `{bin_name}`: {e}"),
+    })?;
+    if !src_meta.is_file() {
         return Err(GymError::InvalidStaticBinsBundle {
             path: src.display().to_string(),
-            detail: format!("missing source binary for `{bin_name}`"),
+            detail: format!("source for `{bin_name}` is not a regular file"),
         });
     }
+    let src_mtime = src_meta.modified().ok();
     std::fs::create_dir_all(dest_dir)?;
     let target = dest_dir.join(bin_name);
     let tmp = dest_dir.join(format!(
@@ -403,15 +422,49 @@ fn copy_dereferenced_executable_atomic(
     {
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(&bytes)?;
+        if let Some(mtime) = src_mtime {
+            let _ = f.set_modified(mtime);
+        }
         f.sync_all()?;
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
+        if let Some(mtime) = src_mtime {
+            if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&tmp) {
+                let _ = f.set_modified(mtime);
+            }
+        }
     }
     std::fs::rename(&tmp, &target)?;
     Ok(target)
+}
+
+fn refresh_staged_guest_if_changed(
+    musl_guest: &Path,
+    bundle_dir: &Path,
+) -> Result<(), GymError> {
+    let Ok(src_meta) = std::fs::metadata(musl_guest) else {
+        return Ok(());
+    };
+    if !src_meta.is_file() || !bundle_dir.is_dir() {
+        return Ok(());
+    }
+    let staged_guest = bundle_dir.join("portia-exo-guest");
+    let needs_refresh = match std::fs::symlink_metadata(&staged_guest) {
+        Ok(dst_meta) => {
+            dst_meta.file_type().is_symlink()
+                || !dst_meta.is_file()
+                || dst_meta.len() != src_meta.len()
+                || dst_meta.modified().ok() != src_meta.modified().ok()
+        }
+        Err(_) => true,
+    };
+    if needs_refresh {
+        copy_dereferenced_executable_atomic(musl_guest, bundle_dir, "portia-exo-guest")?;
+    }
+    Ok(())
 }
 
 /// Stage dereferenced `{jj, rg, fd}` from `static_tools_dir` + static-`musl` `portia-exo-guest`
@@ -431,51 +484,89 @@ pub fn stage_static_exo_bins_dir(
     Ok(dest_bundle_dir.to_path_buf())
 }
 
-/// Resolve and strictly verify the static-`musl` `/opt/exo/bin` bundle directory, auto-staging into
-/// `target/exo-static-bins` when `EXO_STATIC_TOOLS_DIR` / `EXO_STATIC_BINS_DIR` and
-/// `target/x86_64-unknown-linux-musl/release/portia-exo-guest` are available, and failing closed
-/// otherwise (`Alpha P0-1`).
-pub fn resolve_and_verify_exo_static_bins_dir() -> Result<PathBuf, GymError> {
-    if let Ok(raw) = std::env::var("PORTIA_EXO_BINS_DIR") {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            let p = PathBuf::from(trimmed);
-            verify_exo_static_bins_dir(&p)?;
-            return Ok(p);
-        }
-    }
-
+/// Parameterized inner implementation of [`resolve_and_verify_exo_static_bins_dir`], allowing
+/// deterministic unit tests to exercise `CARGO_TARGET_DIR` resolution and rebuilt `portia-exo-guest`
+/// refresh without mutating process-global environment variables.
+pub fn resolve_and_verify_exo_static_bins_dir_with_env(
+    cargo_target_dir: Option<&Path>,
+    portia_exo_bins_dir: Option<&Path>,
+    static_tools_dirs: &[&Path],
+) -> Result<PathBuf, GymError> {
     let ws_root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(Path::parent)
         .unwrap_or_else(|| Path::new("."));
-    let default_bundle = ws_root.join("target/exo-static-bins");
-    let musl_guest = ws_root.join("target/x86_64-unknown-linux-musl/release/portia-exo-guest");
+    let target_root = cargo_target_dir
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| ws_root.join("target"));
+    let default_bundle = target_root.join("exo-static-bins");
+    let musl_guest = target_root.join("x86_64-unknown-linux-musl/release/portia-exo-guest");
 
-    for env_key in ["EXO_STATIC_TOOLS_DIR", "EXO_STATIC_BINS_DIR"] {
-        if let Ok(raw) = std::env::var(env_key) {
-            let trimmed = raw.trim();
-            if !trimmed.is_empty() {
-                let candidate = PathBuf::from(trimmed);
-                if verify_exo_static_bins_dir(&candidate).is_ok() {
-                    return Ok(candidate);
-                }
-                if candidate.is_dir() && musl_guest.is_file() {
-                    return stage_static_exo_bins_dir(&candidate, &musl_guest, &default_bundle);
-                }
+    if let Some(p) = portia_exo_bins_dir.filter(|p| !p.as_os_str().is_empty()) {
+        if p == default_bundle {
+            refresh_staged_guest_if_changed(&musl_guest, p)?;
+        }
+        verify_exo_static_bins_dir(p)?;
+        return Ok(p.to_path_buf());
+    }
+
+    for &candidate in static_tools_dirs {
+        if candidate.as_os_str().is_empty() {
+            continue;
+        }
+        if candidate == default_bundle {
+            refresh_staged_guest_if_changed(&musl_guest, candidate)?;
+        }
+        if verify_exo_static_bins_dir(candidate).is_ok() {
+            return Ok(candidate.to_path_buf());
+        }
+        if candidate.is_dir() && musl_guest.is_file() {
+            if default_bundle.is_dir() && verify_exo_static_bins_dir(&default_bundle).is_ok() {
+                refresh_staged_guest_if_changed(&musl_guest, &default_bundle)?;
+                verify_exo_static_bins_dir(&default_bundle)?;
+                return Ok(default_bundle);
             }
+            return stage_static_exo_bins_dir(candidate, &musl_guest, &default_bundle);
         }
     }
 
     if default_bundle.is_dir() {
+        refresh_staged_guest_if_changed(&musl_guest, &default_bundle)?;
         verify_exo_static_bins_dir(&default_bundle)?;
         return Ok(default_bundle);
     }
 
     Err(GymError::InvalidStaticBinsBundle {
         path: default_bundle.display().to_string(),
-        detail: "no verified static-musl /opt/exo/bin bundle found; set PORTIA_EXO_BINS_DIR or stage target/exo-static-bins via nix/static-bins.nix".to_string(),
+        detail: "no verified static-musl /opt/exo/bin bundle found; set PORTIA_EXO_BINS_DIR or stage exo-static-bins via nix/static-bins.nix".to_string(),
     })
+}
+
+/// Resolve and strictly verify the static-`musl` `/opt/exo/bin` bundle directory, honoring
+/// `CARGO_TARGET_DIR`, refreshing `portia-exo-guest` whenever `x86_64-unknown-linux-musl/release/portia-exo-guest`
+/// differs in `mtime` or byte length, and failing closed otherwise (`Alpha P0-1`).
+pub fn resolve_and_verify_exo_static_bins_dir() -> Result<PathBuf, GymError> {
+    let cargo_target = std::env::var("CARGO_TARGET_DIR")
+        .ok()
+        .map(|s| PathBuf::from(s.trim()))
+        .filter(|p| !p.as_os_str().is_empty());
+    let explicit_bins = std::env::var("PORTIA_EXO_BINS_DIR")
+        .ok()
+        .map(|s| PathBuf::from(s.trim()))
+        .filter(|p| !p.as_os_str().is_empty());
+    let tools_dirs: Vec<PathBuf> = ["EXO_STATIC_TOOLS_DIR", "EXO_STATIC_BINS_DIR"]
+        .into_iter()
+        .filter_map(|k| std::env::var(k).ok())
+        .map(|s| PathBuf::from(s.trim()))
+        .filter(|p| !p.as_os_str().is_empty())
+        .collect();
+    let tool_refs: Vec<&Path> = tools_dirs.iter().map(PathBuf::as_path).collect();
+    resolve_and_verify_exo_static_bins_dir_with_env(
+        cargo_target.as_deref(),
+        explicit_bins.as_deref(),
+        &tool_refs,
+    )
 }
 
 /// Resolve `tokenizer.json` from an explicit `--tokenizer-json` file/directory override (when
@@ -802,12 +893,6 @@ where
         }
     }
 
-    let arm_label = cfg
-        .cartridge
-        .as_deref()
-        .and_then(|p| p.file_stem())
-        .and_then(|s| s.to_str())
-        .unwrap_or("stock");
     let non_pausing_policy = portia_core::exo::FlightBreakpointPolicy {
         pause_every_turns: 0,
         break_on_rut: false,
@@ -823,7 +908,7 @@ where
         worker,
         episode_id,
         &task.task_id,
-        arm_label,
+        cfg.arm,
         &non_pausing_policy,
         None,
         deadline,
@@ -1099,7 +1184,6 @@ pub async fn run_single_gym_task_with_worker<W: WorkerTransport + ?Sized>(
             ContainerGuestClient::connect_docker_exec(&container_id, &task.workdir, guest_bin)
                 .await?;
         let sandbox = JjSandbox::init_or_attach(guest_client, WorkspaceLease::default()).await?;
-        finalizer::configure_container_jj_repo_limits(&container_id, &task.workdir).await?;
         if let Some(ref mut fin) = finalizer {
             fin.set_base_git_rev(sandbox.base_git_rev());
         }
@@ -1164,7 +1248,7 @@ pub async fn run_single_gym_task_with_worker<W: WorkerTransport + ?Sized>(
                 sb.extract_git_patch_against_base(),
             )
             .await;
-            let (pre_patch_bytes, _) = finalizer::export_clean_container_patch(
+            let pre_exported = finalizer::export_clean_container_patch(
                 &container_id,
                 &task.workdir,
                 sb.base_git_rev(),
@@ -1173,7 +1257,7 @@ pub async fn run_single_gym_task_with_worker<W: WorkerTransport + ?Sized>(
             if let Some(parent) = patch_path.parent().filter(|p| !p.as_os_str().is_empty()) {
                 std::fs::create_dir_all(parent)?;
             }
-            std::fs::write(&patch_path, &pre_patch_bytes)?;
+            std::fs::write(&patch_path, &pre_exported.unified_diff)?;
 
             let ver_rec = run_separate_verifier_container_with_tasks_dir(
                 &task,
@@ -1219,13 +1303,12 @@ pub async fn run_single_gym_task_with_worker<W: WorkerTransport + ?Sized>(
                             &Visit41WhiteningSpec::default(),
                             tokenizer_harness,
                             vault_opt,
-                            move |_idx, _ch, call_opt, _payload, outcome_opt, _ws_root| {
-                                let verified = is_verified_nonempty_diff_sibling_outcome(
+                            async |_sb, _idx, _ch, call_opt, _payload, outcome_opt| {
+                                Ok(is_verified_nonempty_diff_sibling_outcome(
                                     &pre_epistemic,
                                     call_opt.as_ref(),
                                     outcome_opt.as_ref(),
-                                );
-                                async move { Ok(verified) }
+                                ))
                             },
                         )
                         .await
@@ -1319,17 +1402,11 @@ pub async fn run_single_gym_task_with_worker<W: WorkerTransport + ?Sized>(
     }
 
     if let Some(ref bundle_dir) = cfg.capture_bundle_dir {
-        let arm_label = cfg
-            .cartridge
-            .as_deref()
-            .and_then(|p| p.file_stem())
-            .and_then(|s| s.to_str())
-            .unwrap_or("base");
         write_episode_anchors_parquet(
             bundle_dir,
             &episode_id,
             &task.task_id,
-            arm_label,
+            cfg.arm,
             &[ExoAnchorKind::CotEndHandoff],
             &receipt.turn_records,
             episode_passed,
@@ -1489,22 +1566,20 @@ pub fn run_gym_command(cfg: &GymRunConfig) -> Result<GymSweepReport, GymError> {
     let bins_arc = Arc::new(verified_bins_dir);
     let artifacts_arc = Arc::new(artifacts_root);
 
-    let http_url_opt = cfg
-        .worker_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .or_else(|| {
-            cfg.worker_cmd
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && is_http_worker_url(s))
-                .map(str::to_owned)
-        });
+    let endpoint_spec = cfg.worker_endpoint_spec().map_err(|e| {
+        GymError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            e.to_string(),
+        ))
+    })?;
+    let (http_url_opt, custom_stdio_cmd_opt) = match endpoint_spec {
+        WorkerEndpointSpec::ManagedLocalStdio => (None, None),
+        WorkerEndpointSpec::CustomShellStdio(cmd) => (None, Some(cmd)),
+        WorkerEndpointSpec::ResidentHttp(url) => (Some(url), None),
+    };
     let cuda_shards = parse_cuda_visible_devices_shards();
     let has_multi_gpu_sharding =
-        http_url_opt.is_none() && cfg.worker_cmd.is_none() && cuda_shards.len() >= 2;
+        http_url_opt.is_none() && custom_stdio_cmd_opt.is_none() && cuda_shards.len() >= 2;
     let share_single_worker =
         http_url_opt.is_some() || (raw_eff_jobs > 1 && !has_multi_gpu_sharding);
     let eff_jobs = if share_single_worker && http_url_opt.is_none() {
@@ -1528,17 +1603,17 @@ pub fn run_gym_command(cfg: &GymRunConfig) -> Result<GymSweepReport, GymError> {
             let url_owned = http_url.clone();
             let base_http = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
                 let launch_opts = WorkerLaunchOptions {
-                    model_family: Some("inkling".to_string()),
+                    model_family: Some(ModelFamily::INKLING_2_MINI_ID.to_string()),
                     allow_cartridge_model_mismatch: false,
                     trace_jsonl: cfg_http.trace_jsonl.clone(),
                 };
-                let cart_label = resolve_default_cartridge_label_for_model(
-                    &cfg_http.model,
-                    cfg_http.cartridge.as_deref(),
-                );
+                let cart_spec = cfg_http.cartridge_request_spec();
+                let cart_path = cart_spec.as_sentinel_or_path();
+                let cart_label =
+                    resolve_default_cartridge_label_for_model(&cfg_http.model, cart_path);
                 let client = connect_configured_http_worker(
                     &cfg_http.model,
-                    cfg_http.cartridge.as_deref(),
+                    cart_path,
                     &url_owned,
                     &cart_label,
                     false,
@@ -1561,20 +1636,21 @@ pub fn run_gym_command(cfg: &GymRunConfig) -> Result<GymSweepReport, GymError> {
                 .collect()
         } else if share_single_worker {
             let cfg_shared = Arc::clone(&cfg_arc);
+            let stdio_cmd_shared = custom_stdio_cmd_opt.clone();
             let single_stdio = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
                 let launch_opts = WorkerLaunchOptions {
-                    model_family: Some("inkling".to_string()),
+                    model_family: Some(ModelFamily::INKLING_2_MINI_ID.to_string()),
                     allow_cartridge_model_mismatch: false,
                     trace_jsonl: cfg_shared.trace_jsonl.clone(),
                 };
-                let cart_label = resolve_default_cartridge_label_for_model(
-                    &cfg_shared.model,
-                    cfg_shared.cartridge.as_deref(),
-                );
+                let cart_spec = cfg_shared.cartridge_request_spec();
+                let cart_path = cart_spec.as_sentinel_or_path();
+                let cart_label =
+                    resolve_default_cartridge_label_for_model(&cfg_shared.model, cart_path);
                 let w = spawn_configured_worker(
                     &cfg_shared.model,
-                    cfg_shared.cartridge.as_deref(),
-                    cfg_shared.worker_cmd.as_deref(),
+                    cart_path,
+                    stdio_cmd_shared.as_deref(),
                     &cart_label,
                     false,
                     &launch_opts,
@@ -1598,6 +1674,7 @@ pub fn run_gym_command(cfg: &GymRunConfig) -> Result<GymSweepReport, GymError> {
                 .collect()
         } else {
             let cfg_spawn = Arc::clone(&cfg_arc);
+            let stdio_cmd_spawn = custom_stdio_cmd_opt.clone();
             let shards = cuda_shards.clone();
             let actual_pool_jobs = if shards.len() >= 2 {
                 eff_jobs.min(shards.len())
@@ -1608,20 +1685,18 @@ pub fn run_gym_command(cfg: &GymRunConfig) -> Result<GymSweepReport, GymError> {
                 let slot_trace =
                     worker_slot_trace_jsonl(cfg_spawn.trace_jsonl.as_deref(), slot, total_jobs);
                 let launch_opts = WorkerLaunchOptions {
-                    model_family: Some("inkling".to_string()),
+                    model_family: Some(ModelFamily::INKLING_2_MINI_ID.to_string()),
                     allow_cartridge_model_mismatch: false,
                     trace_jsonl: slot_trace,
                 };
-                let cart_label = resolve_default_cartridge_label_for_model(
-                    &cfg_spawn.model,
-                    cfg_spawn.cartridge.as_deref(),
-                );
+                let cart_spec = cfg_spawn.cartridge_request_spec();
+                let cart_path = cart_spec.as_sentinel_or_path();
+                let cart_label =
+                    resolve_default_cartridge_label_for_model(&cfg_spawn.model, cart_path);
                 let w = if shards.len() >= 2 {
                     let gpu_id = &shards[slot % shards.len()];
-                    let (py_bin, argv) = portia_runtime::resolve_default_worker_argv(
-                        &cfg_spawn.model,
-                        cfg_spawn.cartridge.as_deref(),
-                    )?;
+                    let (py_bin, argv) =
+                        portia_runtime::resolve_default_worker_argv(&cfg_spawn.model, cart_path)?;
                     let mut cmd_str = format!("CUDA_VISIBLE_DEVICES={gpu_id} {py_bin:?}");
                     for arg in argv {
                         cmd_str.push(' ');
@@ -1629,7 +1704,7 @@ pub fn run_gym_command(cfg: &GymRunConfig) -> Result<GymSweepReport, GymError> {
                     }
                     let mut w = spawn_configured_worker(
                         &cfg_spawn.model,
-                        cfg_spawn.cartridge.as_deref(),
+                        cart_path,
                         Some(&cmd_str),
                         &cart_label,
                         false,
@@ -1640,8 +1715,8 @@ pub fn run_gym_command(cfg: &GymRunConfig) -> Result<GymSweepReport, GymError> {
                 } else {
                     spawn_configured_worker(
                         &cfg_spawn.model,
-                        cfg_spawn.cartridge.as_deref(),
-                        cfg_spawn.worker_cmd.as_deref(),
+                        cart_path,
+                        stdio_cmd_spawn.as_deref(),
                         &cart_label,
                         false,
                         &launch_opts,

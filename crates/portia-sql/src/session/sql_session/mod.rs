@@ -15,9 +15,13 @@ use super::observation::{DriverObservation, TableName};
 use crate::{DbAccessMode, DbTarget, SqlDialectKind, SqlxMultiDbBackend};
 use anyhow::{bail, Result};
 use portia_core::relay::TypedTurnAction;
-use portia_core::{GrammarCartridgeSpec, LegalModeSet, Mode, WriteConfirmState};
+use portia_core::{
+    GrammarCartridgeSpec, LegalModeSet, Mode, SessionPolicyError, SessionWritePolicy,
+    WriteConfirmState, DEFAULT_MAX_WRITE_ROWS,
+};
 use portia_runtime::{EpistemicDomainEnv, TurnStepDisposition};
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -41,18 +45,37 @@ pub struct LiveSqlSessionDriver {
     pub(super) catalog_discovered: bool,
     pub(super) probed_table_names: BTreeSet<TableName>,
     pub(super) session_last_read: Option<ReadPreviewSnapshot>,
-    pub(super) yolo: bool,
+    pub(super) write_policy: SessionWritePolicy,
+    pub(super) configured_writable_policy: Option<SessionWritePolicy>,
     pub(super) execution_budget: SqlExecutionBudget,
     pub(super) cancel_flag: Option<Arc<AtomicBool>>,
 }
 
+fn db_access_for_policy(policy: SessionWritePolicy) -> DbAccessMode {
+    match policy {
+        SessionWritePolicy::ReadOnly => DbAccessMode::ReadOnly,
+        SessionWritePolicy::ConfirmWrites { max_write_rows }
+        | SessionWritePolicy::YoloWrites { max_write_rows } => DbAccessMode::ReadWrite {
+            max_write_rows: max_write_rows.get(),
+        },
+    }
+}
+
 impl LiveSqlSessionDriver {
     pub fn open(path: impl AsRef<Path>, max_write_rows: usize) -> Result<Self> {
-        Self::open_with_mode(path, max_write_rows, false)
+        let nz = NonZeroUsize::new(max_write_rows).ok_or(SessionPolicyError::ZeroMaxWriteRows)?;
+        Self::open_with_policy(
+            path,
+            SessionWritePolicy::ConfirmWrites { max_write_rows: nz },
+        )
     }
 
     pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self> {
-        Self::open_with_mode(path, 0, true)
+        Self::open_with_policy(path, SessionWritePolicy::ReadOnly)
+    }
+
+    pub fn open_with_policy(path: impl AsRef<Path>, policy: SessionWritePolicy) -> Result<Self> {
+        Self::open_target_with_policy(DbTarget::parse(&path.as_ref().to_string_lossy())?, policy)
     }
 
     pub fn open_with_mode(
@@ -60,14 +83,28 @@ impl LiveSqlSessionDriver {
         max_write_rows: usize,
         read_only: bool,
     ) -> Result<Self> {
-        Self::open_target(
-            DbTarget::parse(&path.as_ref().to_string_lossy())?,
-            max_write_rows,
-            read_only,
-        )
+        let policy = if read_only {
+            SessionWritePolicy::ReadOnly
+        } else {
+            let nz =
+                NonZeroUsize::new(max_write_rows).ok_or(SessionPolicyError::ZeroMaxWriteRows)?;
+            SessionWritePolicy::ConfirmWrites { max_write_rows: nz }
+        };
+        Self::open_with_policy(path, policy)
     }
 
     pub fn open_target(target: DbTarget, max_write_rows: usize, read_only: bool) -> Result<Self> {
+        let policy = if read_only {
+            SessionWritePolicy::ReadOnly
+        } else {
+            let nz =
+                NonZeroUsize::new(max_write_rows).ok_or(SessionPolicyError::ZeroMaxWriteRows)?;
+            SessionWritePolicy::ConfirmWrites { max_write_rows: nz }
+        };
+        Self::open_target_with_policy(target, policy)
+    }
+
+    pub fn open_target_with_policy(target: DbTarget, policy: SessionWritePolicy) -> Result<Self> {
         if let DbTarget::SqliteFile(ref p) = target {
             if !p.exists() {
                 bail!("SQLite database file not found: {:?}", p);
@@ -76,14 +113,22 @@ impl LiveSqlSessionDriver {
                 bail!("SQLite database path is not a regular file: {:?}", p);
             }
         }
-        let access = if read_only {
-            DbAccessMode::ReadOnly
-        } else {
-            DbAccessMode::ReadWrite { max_write_rows }
-        };
-        Self::from_backend(
+        let access = db_access_for_policy(policy);
+        Self::from_backend_with_policy(
             SqlxMultiDbBackend::open_target_with_access(target, access)?,
-            max_write_rows,
+            policy,
+        )
+    }
+
+    pub fn open_session_with_policy(
+        raw_db: &str,
+        isolate_sqlite_copy: bool,
+        policy: SessionWritePolicy,
+    ) -> Result<Self> {
+        let access = db_access_for_policy(policy);
+        Self::from_backend_with_policy(
+            SqlxMultiDbBackend::open_session(raw_db, isolate_sqlite_copy, access)?,
+            policy,
         )
     }
 
@@ -92,32 +137,91 @@ impl LiveSqlSessionDriver {
         isolate_sqlite_copy: bool,
         access: DbAccessMode,
     ) -> Result<Self> {
-        let max_write_rows = access.max_write_rows();
-        Self::from_backend(
-            SqlxMultiDbBackend::open_session(raw_db, isolate_sqlite_copy, access)?,
-            max_write_rows,
-        )
+        let policy = match access {
+            DbAccessMode::ReadOnly => SessionWritePolicy::ReadOnly,
+            DbAccessMode::ReadWrite { max_write_rows } => {
+                let nz = NonZeroUsize::new(max_write_rows)
+                    .ok_or(SessionPolicyError::ZeroMaxWriteRows)?;
+                SessionWritePolicy::ConfirmWrites { max_write_rows: nz }
+            }
+        };
+        Self::open_session_with_policy(raw_db, isolate_sqlite_copy, policy)
     }
 
     pub fn open_in_memory(max_write_rows: usize) -> Result<Self> {
-        Self::open_target(DbTarget::SqliteMemory, max_write_rows, false)
+        let nz = NonZeroUsize::new(max_write_rows).ok_or(SessionPolicyError::ZeroMaxWriteRows)?;
+        Self::open_target_with_policy(
+            DbTarget::SqliteMemory,
+            SessionWritePolicy::ConfirmWrites { max_write_rows: nz },
+        )
     }
 
     pub fn from_setup_sql(setup_sql: &str, max_write_rows: usize) -> Result<Self> {
+        let nz = NonZeroUsize::new(max_write_rows).ok_or(SessionPolicyError::ZeroMaxWriteRows)?;
+        Self::from_setup_sql_with_policy(
+            setup_sql,
+            SessionWritePolicy::ConfirmWrites { max_write_rows: nz },
+        )
+    }
+
+    pub fn from_setup_sql_with_policy(
+        setup_sql: &str,
+        policy: SessionWritePolicy,
+    ) -> Result<Self> {
+        let init_rows = policy
+            .max_write_rows()
+            .map_or(DEFAULT_MAX_WRITE_ROWS, NonZeroUsize::get);
         let backend = SqlxMultiDbBackend::open_target_with_access(
             DbTarget::SqliteMemory,
-            DbAccessMode::ReadWrite { max_write_rows },
+            DbAccessMode::ReadWrite {
+                max_write_rows: init_rows,
+            },
         )?;
         if !setup_sql.trim().is_empty() {
             backend.execute_raw_setup(setup_sql)?;
         }
-        Self::from_backend(backend, max_write_rows)
+        Self::from_backend_with_policy(backend, policy)
     }
 
-    pub fn from_backend(mut backend: SqlxMultiDbBackend, max_write_rows: usize) -> Result<Self> {
-        if !backend.opened_read_only() {
-            backend.set_max_write_rows(max_write_rows)?;
-        }
+    pub fn from_backend(backend: SqlxMultiDbBackend, max_write_rows: usize) -> Result<Self> {
+        let policy = if backend.opened_read_only() {
+            SessionWritePolicy::ReadOnly
+        } else {
+            let nz =
+                NonZeroUsize::new(max_write_rows).ok_or(SessionPolicyError::ZeroMaxWriteRows)?;
+            SessionWritePolicy::ConfirmWrites { max_write_rows: nz }
+        };
+        Self::from_backend_with_policy(backend, policy)
+    }
+
+    pub fn from_backend_with_policy(
+        mut backend: SqlxMultiDbBackend,
+        policy: SessionWritePolicy,
+    ) -> Result<Self> {
+        let configured_writable_policy = match policy {
+            SessionWritePolicy::ReadOnly => {
+                if !backend.is_read_only() {
+                    backend.set_read_only(true)?;
+                }
+                if backend.opened_read_only() {
+                    None
+                } else {
+                    NonZeroUsize::new(backend.configured_max_write_rows())
+                        .map(|max_write_rows| SessionWritePolicy::ConfirmWrites { max_write_rows })
+                }
+            }
+            SessionWritePolicy::ConfirmWrites { max_write_rows }
+            | SessionWritePolicy::YoloWrites { max_write_rows } => {
+                if backend.opened_read_only() {
+                    bail!("ReadOnlyBackend: cannot apply writable SessionWritePolicy to a handle opened read-only");
+                }
+                backend.set_max_write_rows(max_write_rows.get())?;
+                if backend.is_read_only() {
+                    backend.set_read_only(false)?;
+                }
+                Some(policy)
+            }
+        };
         let dialect = backend.dialect();
         let table_versions = backend
             .discover_schemas_metadata()?
@@ -136,35 +240,76 @@ impl LiveSqlSessionDriver {
             catalog_discovered: false,
             probed_table_names: BTreeSet::new(),
             session_last_read: None,
-            yolo: false,
+            write_policy: policy,
+            configured_writable_policy,
             execution_budget: SqlExecutionBudget::default(),
             cancel_flag: None,
         })
     }
 
-    /// Enable or disable non-interactive `--yolo` auto-execution on `[MODE: WRITE]`.
-    #[must_use]
-    pub const fn with_yolo(mut self, yolo: bool) -> Self {
-        self.yolo = yolo;
-        self
+    /// Apply a validated [`SessionWritePolicy`] (`ReadOnly | ConfirmWrites | YoloWrites`),
+    /// rejecting writable policies on handles originally opened read-only.
+    pub fn with_write_policy(mut self, policy: SessionWritePolicy) -> Result<Self> {
+        self.set_write_policy(policy)?;
+        Ok(self)
     }
 
-    pub fn set_yolo(&mut self, yolo: bool) {
-        self.yolo = yolo;
+    pub fn set_write_policy(&mut self, policy: SessionWritePolicy) -> Result<()> {
+        match policy {
+            SessionWritePolicy::ReadOnly => {
+                self.backend.set_read_only(true)?;
+                self.write_policy = SessionWritePolicy::ReadOnly;
+                Ok(())
+            }
+            SessionWritePolicy::ConfirmWrites { max_write_rows }
+            | SessionWritePolicy::YoloWrites { max_write_rows } => {
+                self.backend.set_max_write_rows(max_write_rows.get())?;
+                self.backend.set_read_only(false)?;
+                self.write_policy = policy;
+                self.configured_writable_policy = Some(policy);
+                Ok(())
+            }
+        }
+    }
+
+    #[must_use]
+    pub const fn write_policy(&self) -> SessionWritePolicy {
+        self.write_policy
     }
 
     #[must_use]
     pub const fn is_yolo(&self) -> bool {
-        self.yolo
+        self.write_policy.is_yolo()
     }
 
     #[must_use]
     pub const fn max_write_rows(&self) -> usize {
-        self.backend.access_mode().max_write_rows()
+        match self.write_policy.max_write_rows() {
+            Some(nz) => nz.get(),
+            None => 0,
+        }
     }
 
     pub fn set_max_write_rows(&mut self, max_write_rows: usize) -> Result<()> {
-        self.backend.set_max_write_rows(max_write_rows)
+        let nz = NonZeroUsize::new(max_write_rows).ok_or(SessionPolicyError::ZeroMaxWriteRows)?;
+        self.backend.set_max_write_rows(nz.get())?;
+        self.configured_writable_policy = Some(match self.configured_writable_policy {
+            Some(SessionWritePolicy::YoloWrites { .. }) => {
+                SessionWritePolicy::YoloWrites { max_write_rows: nz }
+            }
+            Some(SessionWritePolicy::ConfirmWrites { .. } | SessionWritePolicy::ReadOnly)
+            | None => SessionWritePolicy::ConfirmWrites { max_write_rows: nz },
+        });
+        match self.write_policy {
+            SessionWritePolicy::ReadOnly => {}
+            SessionWritePolicy::ConfirmWrites { .. } => {
+                self.write_policy = SessionWritePolicy::ConfirmWrites { max_write_rows: nz };
+            }
+            SessionWritePolicy::YoloWrites { .. } => {
+                self.write_policy = SessionWritePolicy::YoloWrites { max_write_rows: nz };
+            }
+        }
+        Ok(())
     }
 
     #[must_use]
@@ -230,12 +375,20 @@ impl LiveSqlSessionDriver {
     }
 
     pub fn set_read_only(&mut self, read_only: bool) -> Result<()> {
-        self.backend.set_read_only(read_only)
+        if read_only {
+            self.set_write_policy(SessionWritePolicy::ReadOnly)
+        } else {
+            let Some(writable) = self.configured_writable_policy else {
+                self.backend.set_read_only(false)?;
+                bail!("ReadOnlyBackend: cannot clear read_only on a handle opened read-only");
+            };
+            self.set_write_policy(writable)
+        }
     }
 
     #[must_use]
-    pub fn is_read_only(&self) -> bool {
-        self.backend.is_read_only()
+    pub const fn is_read_only(&self) -> bool {
+        self.write_policy.is_read_only()
     }
 
     pub fn reset_epistemic_session(&mut self) {

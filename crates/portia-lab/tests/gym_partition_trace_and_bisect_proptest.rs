@@ -579,11 +579,12 @@ async fn trace_deck_streams_sqlite_bisects_jj_in_log2_and_mines_1rtt_visit41_k_d
         milestone_turns.push(synthetic);
     }
 
+    use portia_exo::GuestExecPort;
     let milestones = extract_jj_milestones_from_turns(&milestone_turns);
     assert_eq!(milestones.len(), 12);
-    let bisect = bisect_jj_milestones(&mut sandbox, &milestones, |_node, ws_root| {
-        let path = ws_root.join("calc.py");
-        async move { Ok(std::fs::read_to_string(path)?.contains("REGRESSED = false")) }
+    let bisect = bisect_jj_milestones(&mut sandbox, &milestones, async |sb, _node| {
+        let path = sb.port().workspace_root().join("calc.py");
+        Ok(std::fs::read_to_string(path)?.contains("REGRESSED = false"))
     })
     .await
     .expect("bisect_jj_milestones");
@@ -667,8 +668,9 @@ async fn trace_deck_streams_sqlite_bisects_jj_in_log2_and_mines_1rtt_visit41_k_d
         &Visit41WhiteningSpec::default(),
         None,
         Some(&vault_dir),
-        |_idx, _ch, _call_opt, _payload, outcome_opt, ws_root| async move {
+        async |sb, _idx, _ch, _call_opt, _payload, outcome_opt| {
             assert!(outcome_opt.is_some_and(|o| matches!(o, ExoToolOutcome::Ok { .. })));
+            let ws_root = sb.port().workspace_root();
             Ok(std::fs::read_to_string(ws_root.join("calc.py"))?.contains("return x * 2"))
         },
     )
@@ -717,7 +719,7 @@ async fn trace_deck_streams_sqlite_bisects_jj_in_log2_and_mines_1rtt_visit41_k_d
         &Visit41WhiteningSpec::default(),
         None,
         Some(&vault_dir),
-        |_idx, _ch, _call_opt, _payload, _outcome_opt, _ws_root| async move { Ok(true) },
+        async |_sb, _idx, _ch, _call_opt, _payload, _outcome_opt| Ok(true),
     )
     .await
     .expect_err("basis_rank mismatch must fail closed");
@@ -743,7 +745,7 @@ async fn trace_deck_streams_sqlite_bisects_jj_in_log2_and_mines_1rtt_visit41_k_d
         &Visit41WhiteningSpec::default(),
         None,
         None,
-        |_idx, _ch, _call_opt, _payload, _outcome_opt, _ws_root| async move { Ok(true) },
+        async |_sb, _idx, _ch, _call_opt, _payload, _outcome_opt| Ok(true),
     )
     .await
     .expect_err("missing Visit-41 site capture must fail closed");

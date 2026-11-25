@@ -40,6 +40,37 @@ pub enum PyBracketSelector {
     },
 }
 
+/// Explicit outcome of a targeted [`MarkdownDoc`] edit (`|Type| == |ValidStates|`, replacing `(Self, bool)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DomEditOutcome<T> {
+    Applied(T),
+    NoTargetMatched(T),
+}
+
+impl<T> DomEditOutcome<T> {
+    #[inline]
+    #[must_use]
+    pub fn into_inner(self) -> T {
+        match self {
+            Self::Applied(inner) | Self::NoTargetMatched(inner) => inner,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn as_inner(&self) -> &T {
+        match self {
+            Self::Applied(inner) | Self::NoTargetMatched(inner) => inner,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn was_applied(&self) -> bool {
+        matches!(self, Self::Applied(_))
+    }
+}
+
 /// Resolve a signed Python index (`-len .. len`) to `0 .. len`, returning `None` if out of range.
 #[must_use]
 pub fn resolve_py_index(len: usize, idx: isize) -> Option<usize> {
@@ -695,97 +726,101 @@ impl MarkdownDoc {
         }
     }
 
-    /// Signed Python `[lo:hi]` paragraph slice inside `section_slug` (`None` slices preamble paragraphs).
+    /// Signed Python `[lo:hi]` paragraph slice inside `section_slug` (`None` slices preamble paragraphs;
+    /// empty `0..0` preambles return [`DomEditOutcome::NoTargetMatched`]).
     #[must_use]
     pub fn slice_paragraphs(
         &self,
         section_slug: Option<&str>,
         lo: Option<isize>,
         hi: Option<isize>,
-    ) -> (Self, bool) {
+    ) -> DomEditOutcome<Self> {
         match section_slug {
             None => {
+                if self.preamble_paragraphs.is_empty() {
+                    return DomEditOutcome::NoTargetMatched(self.clone());
+                }
                 let (start, end) = resolve_py_slice(self.preamble_paragraphs.len(), lo, hi);
                 let paras = self.preamble_paragraphs[start..end].to_vec();
                 let pre_md = paras.join("\n\n");
-                (
-                    Self {
-                        preamble_markdown: pre_md,
-                        preamble_paragraphs: paras,
-                        sections: self.sections.clone(),
-                        next_action_footer: self.next_action_footer,
-                        lossless_raw_source: None,
-                    },
-                    true,
-                )
-            }
-            Some(slug) => {
-                let (new_secs, matched) = slice_section_paragraphs_rec(&self.sections, slug, lo, hi);
-                (
-                    Self {
-                        preamble_markdown: self.preamble_markdown.clone(),
-                        preamble_paragraphs: self.preamble_paragraphs.clone(),
-                        sections: new_secs,
-                        next_action_footer: self.next_action_footer,
-                        lossless_raw_source: None,
-                    },
-                    matched,
-                )
-            }
-        }
-    }
-
-    /// Replace the body of every section matching `slug` (by `BracketKey` or normalized heading slug)
-    /// with `summary`, returning `(updated_doc, matched)`. Special slug `"*"` / `"all"` replaces
-    /// the entire preamble + sections with a single summary preamble, and `"preamble"` replaces
-    /// `preamble_markdown`.
-    #[must_use]
-    pub fn replace_section(&self, slug: &str, summary: &str) -> (Self, bool) {
-        let trimmed_slug = slug.trim();
-        if matches!(trimmed_slug, "*" | "all") {
-            let paras = split_markdown_paragraphs(summary);
-            let pre_md = paras.join("\n\n");
-            return (
-                Self {
-                    preamble_markdown: pre_md,
-                    preamble_paragraphs: paras,
-                    sections: Vec::new(),
-                    next_action_footer: self.next_action_footer,
-                    lossless_raw_source: None,
-                },
-                true,
-            );
-        }
-        if normalize_markdown_slug(trimmed_slug) == "preamble" && !self.preamble_markdown.is_empty()
-        {
-            let paras = split_markdown_paragraphs(summary);
-            let pre_md = paras.join("\n\n");
-            return (
-                Self {
+                DomEditOutcome::Applied(Self {
                     preamble_markdown: pre_md,
                     preamble_paragraphs: paras,
                     sections: self.sections.clone(),
                     next_action_footer: self.next_action_footer,
                     lossless_raw_source: None,
-                },
-                true,
-            );
+                })
+            }
+            Some(slug) => {
+                let (new_secs, matched) =
+                    slice_section_paragraphs_rec(&self.sections, slug, lo, hi);
+                let updated = Self {
+                    preamble_markdown: self.preamble_markdown.clone(),
+                    preamble_paragraphs: self.preamble_paragraphs.clone(),
+                    sections: new_secs,
+                    next_action_footer: self.next_action_footer,
+                    lossless_raw_source: if matched {
+                        None
+                    } else {
+                        self.lossless_raw_source.clone()
+                    },
+                };
+                if matched {
+                    DomEditOutcome::Applied(updated)
+                } else {
+                    DomEditOutcome::NoTargetMatched(updated)
+                }
+            }
+        }
+    }
+
+    /// Replace the body of every section matching `slug` (by `BracketKey` or normalized heading slug)
+    /// with `summary`, returning [`DomEditOutcome`]. Special slug `"*"` / `"all"` replaces
+    /// the entire preamble + sections with a single summary preamble, and `"preamble"` replaces
+    /// non-empty `preamble_markdown`.
+    #[must_use]
+    pub fn replace_section(&self, slug: &str, summary: &str) -> DomEditOutcome<Self> {
+        let trimmed_slug = slug.trim();
+        if matches!(trimmed_slug, "*" | "all") {
+            let paras = split_markdown_paragraphs(summary);
+            let pre_md = paras.join("\n\n");
+            return DomEditOutcome::Applied(Self {
+                preamble_markdown: pre_md,
+                preamble_paragraphs: paras,
+                sections: Vec::new(),
+                next_action_footer: self.next_action_footer,
+                lossless_raw_source: None,
+            });
+        }
+        if normalize_markdown_slug(trimmed_slug) == "preamble" && !self.preamble_markdown.is_empty()
+        {
+            let paras = split_markdown_paragraphs(summary);
+            let pre_md = paras.join("\n\n");
+            return DomEditOutcome::Applied(Self {
+                preamble_markdown: pre_md,
+                preamble_paragraphs: paras,
+                sections: self.sections.clone(),
+                next_action_footer: self.next_action_footer,
+                lossless_raw_source: None,
+            });
         }
         let (new_secs, matched) = replace_matching_sections(&self.sections, trimmed_slug, summary);
-        (
-            Self {
-                preamble_markdown: self.preamble_markdown.clone(),
-                preamble_paragraphs: self.preamble_paragraphs.clone(),
-                sections: new_secs,
-                next_action_footer: self.next_action_footer,
-                lossless_raw_source: if matched {
-                    None
-                } else {
-                    self.lossless_raw_source.clone()
-                },
+        let updated = Self {
+            preamble_markdown: self.preamble_markdown.clone(),
+            preamble_paragraphs: self.preamble_paragraphs.clone(),
+            sections: new_secs,
+            next_action_footer: self.next_action_footer,
+            lossless_raw_source: if matched {
+                None
+            } else {
+                self.lossless_raw_source.clone()
             },
-            matched,
-        )
+        };
+        if matched {
+            DomEditOutcome::Applied(updated)
+        } else {
+            DomEditOutcome::NoTargetMatched(updated)
+        }
     }
 
     /// Drop preamble and all sections except those whose `BracketKey` or normalized heading slug
@@ -818,20 +853,17 @@ impl MarkdownDoc {
     /// Trim a section inside retained `<|content_thinking|>` (if `summary` is empty, drops the section;
     /// otherwise replaces its body with `summary`).
     #[must_use]
-    pub fn trim_thinking(&self, slug: &str, summary: &str) -> (Self, bool) {
+    pub fn trim_thinking(&self, slug: &str, summary: &str) -> DomEditOutcome<Self> {
         if summary.trim().is_empty() && !matches!(slug.trim(), "*" | "all") {
             let (new_secs, removed) = drop_matching_sections(&self.sections, slug.trim());
             if removed {
-                return (
-                    Self {
-                        preamble_markdown: self.preamble_markdown.clone(),
-                        preamble_paragraphs: self.preamble_paragraphs.clone(),
-                        sections: new_secs,
-                        next_action_footer: self.next_action_footer,
-                        lossless_raw_source: None,
-                    },
-                    true,
-                );
+                return DomEditOutcome::Applied(Self {
+                    preamble_markdown: self.preamble_markdown.clone(),
+                    preamble_paragraphs: self.preamble_paragraphs.clone(),
+                    sections: new_secs,
+                    next_action_footer: self.next_action_footer,
+                    lossless_raw_source: None,
+                });
             }
         }
         self.replace_section(slug, summary)
@@ -849,8 +881,7 @@ impl MarkdownDoc {
             self.drop_sections_except(keep_slugs)
         };
         for &(slug, summary) in replacements {
-            let (updated, _) = cur.trim_thinking(slug, summary);
-            cur = updated;
+            cur = cur.trim_thinking(slug, summary).into_inner();
         }
         cur
     }
@@ -878,15 +909,15 @@ impl MarkdownDoc {
                     key,
                     summary_markdown,
                 } => {
-                    let (updated, _) = next.replace_section(key.as_str(), summary_markdown);
-                    next = updated;
+                    next = next
+                        .replace_section(key.as_str(), summary_markdown)
+                        .into_inner();
                 }
                 ThinkingLensOp::ReplaceSection {
                     slug,
                     summary_markdown,
                 } => {
-                    let (updated, _) = next.trim_thinking(slug, summary_markdown);
-                    next = updated;
+                    next = next.trim_thinking(slug, summary_markdown).into_inner();
                 }
                 ThinkingLensOp::DropSectionsExcept { keep_slugs } => {
                     let refs: Vec<&str> = keep_slugs.iter().map(String::as_str).collect();
@@ -896,8 +927,9 @@ impl MarkdownDoc {
                     next = next.slice_sections(*lo, *hi);
                 }
                 ThinkingLensOp::SliceSectionParagraphs { slug, lo, hi } => {
-                    let (updated, _) = next.slice_paragraphs(slug.as_deref(), *lo, *hi);
-                    next = updated;
+                    next = next
+                        .slice_paragraphs(slug.as_deref(), *lo, *hi)
+                        .into_inner();
                 }
             }
         }

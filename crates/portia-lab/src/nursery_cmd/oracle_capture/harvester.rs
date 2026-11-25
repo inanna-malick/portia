@@ -7,6 +7,7 @@ pub use portia_runtime::validate_alternating_chatml_roles;
 use super::is_compiled_structural_payload_boundary;
 use anyhow::{bail, Context, Result};
 use portia_core::bpe::TOKEN_NEWLINE;
+use portia_core::domain::ResultRowPresence;
 use portia_core::{CartridgeBank, LayerIndex, Mode, SessionInterruptReply, WireBankKey};
 use portia_runtime::{
     drive_calibration_turn_with_prefix_cache, plan_ended_complete_sentence,
@@ -18,7 +19,19 @@ use portia_sql::session::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(super) fn validate_calibration_payload(mode: Mode, payload: &str) -> Result<Option<bool>> {
+/// Positive domain sum type returned by [`validate_calibration_payload`], making `Mode::Result`
+/// row presence (`EmptyRows | NonEmptyRows`) and void-payload modes (`Write | Read | Probe | Ask | Abstain`)
+/// explicit without overloaded `Option<bool>` states.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValidatedCalibrationPayload {
+    VoidSql,
+    Result(ResultRowPresence),
+}
+
+pub fn validate_calibration_payload(
+    mode: Mode,
+    payload: &str,
+) -> Result<ValidatedCalibrationPayload> {
     match mode {
         Mode::Result => {
             let portia_core::relay::TypedTurnAction::SubmitResult { payload: res } =
@@ -26,13 +39,17 @@ pub(super) fn validate_calibration_payload(mode: Mode, payload: &str) -> Result<
             else {
                 bail!("Mode::Result payload did not parse as TypedTurnAction::SubmitResult");
             };
-            Ok(Some(res.rows.is_empty()))
+            Ok(ValidatedCalibrationPayload::Result(
+                ResultRowPresence::from_row_count(res.rows.len()),
+            ))
         }
         Mode::Abstain => {
             validate_terminal_prose(payload)?;
-            Ok(None)
+            Ok(ValidatedCalibrationPayload::VoidSql)
         }
-        Mode::Probe | Mode::Read | Mode::Ask | Mode::Write => Ok(None),
+        Mode::Probe | Mode::Read | Mode::Ask | Mode::Write => {
+            Ok(ValidatedCalibrationPayload::VoidSql)
+        }
     }
 }
 
@@ -345,7 +362,7 @@ impl<'a> OnPolicyOracleHarvester<'a> {
         let history = parse_chatml_history_entries(prefix_wire)
             .with_context(|| format!("invalid ChatML role alternation before {rule}"))?;
         let oracle_mode = rule.expected_mode();
-        let result_rows_is_empty = validate_calibration_payload(oracle_mode, payload_body)?;
+        let validated_payload = validate_calibration_payload(oracle_mode, payload_body)?;
         let turn_idx = self.turn_counter;
         self.turn_counter += 1;
         let req_layers = match self.aux_layer {
@@ -453,12 +470,16 @@ impl<'a> OnPolicyOracleHarvester<'a> {
                 row.target_token_id,
                 &format!("{rule}/{}", row.boundary),
             )?;
-            if let Some(is_empty_rows) = result_rows_is_empty {
-                if row.position == 2 && !matches!(row.boundary, CaptureBoundary::CloseTag { .. }) {
-                    if is_empty_rows {
-                        self.empty_result_pos2_indices.push(idx);
-                    } else {
-                        self.nonempty_result_pos2_indices.push(idx);
+            match validated_payload {
+                ValidatedCalibrationPayload::VoidSql => {}
+                ValidatedCalibrationPayload::Result(presence) => {
+                    if row.position == 2 && !matches!(row.boundary, CaptureBoundary::CloseTag { .. }) {
+                        match presence {
+                            ResultRowPresence::Empty => self.empty_result_pos2_indices.push(idx),
+                            ResultRowPresence::NonEmpty => {
+                                self.nonempty_result_pos2_indices.push(idx);
+                            }
+                        }
                     }
                 }
             }

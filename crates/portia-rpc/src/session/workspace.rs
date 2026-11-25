@@ -5,6 +5,7 @@
 //! strings in one place.
 
 use anyhow::Result;
+use portia_core::SessionWritePolicy;
 use portia_sql::{DbAccessMode, LiveSqlSessionDriver};
 
 /// Redact `user:password@` authority credentials and `%XX`-encoded query secrets via [`portia_sql`].
@@ -37,13 +38,13 @@ fn normalize_sqlite_uri_for_driver(raw_db: &str) -> String {
     trimmed.to_string()
 }
 
-/// Open a [`LiveSqlSessionDriver`] directly via [`LiveSqlSessionDriver::open_session`], verifying
+/// Open a [`LiveSqlSessionDriver`] directly under a validated [`SessionWritePolicy`], verifying
 /// that direct local SQLite file paths already exist on disk (matching `LiveSqlSessionDriver::open_target`
 /// so mistyped paths fail closed instead of silently creating empty 0-table SQLite files).
-pub fn open_rpc_session_driver(
+pub fn open_rpc_session_driver_with_policy(
     raw_db: &str,
     isolate_copy: bool,
-    access: DbAccessMode,
+    policy: SessionWritePolicy,
 ) -> Result<LiveSqlSessionDriver> {
     let safe_db = normalize_sqlite_uri_for_driver(raw_db);
     let target =
@@ -73,8 +74,22 @@ pub fn open_rpc_session_driver(
             }
         }
     }
-    LiveSqlSessionDriver::open_session(&safe_db, isolate_copy, access)
+    LiveSqlSessionDriver::open_session_with_policy(&safe_db, isolate_copy, policy)
         .map_err(|e| scrub_secret_from_error(e, raw_db))
+}
+
+pub fn open_rpc_session_driver(
+    raw_db: &str,
+    isolate_copy: bool,
+    access: DbAccessMode,
+) -> Result<LiveSqlSessionDriver> {
+    let policy = match access {
+        DbAccessMode::ReadOnly => SessionWritePolicy::ReadOnly,
+        DbAccessMode::ReadWrite { max_write_rows } => {
+            SessionWritePolicy::try_from_dto_flags(false, false, Some(max_write_rows))?
+        }
+    };
+    open_rpc_session_driver_with_policy(raw_db, isolate_copy, policy)
 }
 
 #[cfg(test)]

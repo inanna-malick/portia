@@ -240,8 +240,8 @@ fn default_workspace_launches_in_full_width_hidden_mode_without_bpe_or_schema_dr
     assert!(!empty_frame.contains("Schema ("));
     assert!(!empty_frame.contains("PANE 2: CONTEXT WINDOW"));
 
-    let mut populated =
-        new_test_state("/srv/data/treasury.sqlite", sample_schema()).with_read_only(true);
+    let mut populated = new_test_state("/srv/data/treasury.sqlite", sample_schema())
+        .with_write_policy(portia_core::SessionWritePolicy::ReadOnly);
     let welcome_frame = render_two_pane_tui_frame(&populated, 148, 36, false);
     assert!(welcome_frame.contains("campaigns (3), ledger_entries (42)"));
 

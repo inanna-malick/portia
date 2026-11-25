@@ -11,7 +11,7 @@ use crate::{
 };
 use anyhow::Result;
 use portia_core::relay::TypedTurnAction;
-use portia_core::Mode;
+use portia_core::{Mode, SessionWritePolicy};
 
 impl LiveSqlSessionDriver {
     #[must_use]
@@ -23,18 +23,19 @@ impl LiveSqlSessionDriver {
     pub fn classify_coroutine_step_effect(&self, mode: Mode, payload: &str) -> CoroutineStepEffect {
         match mode {
             Mode::Probe | Mode::Read => CoroutineStepEffect::AutoContinueDb,
-            Mode::Write => {
-                if !self.is_read_only() && !self.yolo {
+            Mode::Write => match self.write_policy {
+                SessionWritePolicy::ConfirmWrites { .. } => {
                     CoroutineStepEffect::SuspendForGuiChoice {
                         lead_in_prose: String::new(),
                         gui_mode: AskInteractionMode::WriteSqlConfirm {
                             sql: strip_markdown_code_fence(payload).trim().to_string(),
                         },
                     }
-                } else {
+                }
+                SessionWritePolicy::ReadOnly | SessionWritePolicy::YoloWrites { .. } => {
                     CoroutineStepEffect::AutoContinueDb
                 }
-            }
+            },
             Mode::Ask | Mode::Result | Mode::Abstain => CoroutineStepEffect::YieldToPrompt,
         }
     }

@@ -3,7 +3,7 @@
 
 use super::{InteractionItem, TwoPaneTuiState};
 use crate::transcript::sql_highlight::strip_wire_route_tags;
-use portia_core::{Mode, WriteConfirmState};
+use portia_core::{Mode, SessionWritePolicy, WriteConfirmState};
 use portia_sql::{AskInteractionMode, CoroutineStepEffect};
 
 impl TwoPaneTuiState {
@@ -35,10 +35,11 @@ impl TwoPaneTuiState {
     ) -> CoroutineStepEffect {
         match mode {
             Mode::Probe | Mode::Read => CoroutineStepEffect::AutoContinueDb,
-            Mode::Write => {
-                if self.read_only || self.yolo {
+            Mode::Write => match self.write_policy {
+                SessionWritePolicy::ReadOnly | SessionWritePolicy::YoloWrites { .. } => {
                     CoroutineStepEffect::AutoContinueDb
-                } else {
+                }
+                SessionWritePolicy::ConfirmWrites { .. } => {
                     CoroutineStepEffect::SuspendForGuiChoice {
                         lead_in_prose: String::new(),
                         gui_mode: AskInteractionMode::WriteSqlConfirm {
@@ -46,7 +47,7 @@ impl TwoPaneTuiState {
                         },
                     }
                 }
-            }
+            },
             Mode::Ask | Mode::Result | Mode::Abstain => CoroutineStepEffect::YieldToPrompt,
         }
     }

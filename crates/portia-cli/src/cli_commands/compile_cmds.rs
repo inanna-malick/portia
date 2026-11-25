@@ -1,14 +1,105 @@
 //! Builder, provenance fingerprint, and plain `JSON-RPC 2.0` session server subcommands.
 
 use crate::compile::{compile_cartridge_for_target, TargetReadoutPolicy};
-use crate::model_identity::compute_snapshot_compatibility_key;
+use crate::model_identity::{
+    compute_snapshot_compatibility_key, inspect_cartridge, InspectedCartridge, RuntimeProvenance,
+    WorkerLaunchOptions,
+};
 use crate::{compile_garak, export_safetensors};
 use anyhow::{bail, Result};
 use portia_core::relay::{verify_single_pen_schedule, PenSpanRecord};
-use portia_core::ComputeDtype;
+use portia_core::{
+    CartridgeBank, CheckpointCompatibilityKey, ComputeDtype, WireBankKey,
+};
 use portia_rpc::{run_rpc_stdio_server, serve_unix_socket, RpcServerCliArgs};
 use portia_sql::SessionMutability;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+
+/// Parse a CLI `--include-bank` argument into a validated [`WireBankKey`] at the `clap` door.
+pub fn parse_wire_bank_key_cli(raw: &str) -> std::result::Result<WireBankKey, String> {
+    CartridgeBank::from_wire_key(raw)
+        .map(WireBankKey)
+        .ok_or_else(|| format!("invalid CartridgeBank wire key {raw:?}"))
+}
+
+/// Mutually-exclusive bank-export mode for `portia-cli export-safetensors`
+/// (`|Type| == |ValidStates|`; rejects contradictory `--static-only --include-bank ...`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExportBankSelection {
+    All,
+    StaticOnly,
+    DynamicSubset(BTreeSet<WireBankKey>),
+}
+
+impl ExportBankSelection {
+    pub fn try_from_cli(static_only: bool, include_banks: &[WireBankKey]) -> Result<Self> {
+        if static_only && !include_banks.is_empty() {
+            bail!("conflicting export flags: `--static-only` cannot be combined with `--include-bank`");
+        }
+        if static_only {
+            Ok(Self::StaticOnly)
+        } else if include_banks.is_empty() {
+            Ok(Self::All)
+        } else {
+            Ok(Self::DynamicSubset(include_banks.iter().copied().collect()))
+        }
+    }
+
+    pub fn try_from_raw_flags(static_only: bool, raw_include_banks: &[String]) -> Result<Self> {
+        let parsed: Vec<WireBankKey> = raw_include_banks
+            .iter()
+            .map(|s| parse_wire_bank_key_cli(s).map_err(|e| anyhow::anyhow!(e)))
+            .collect::<Result<_>>()?;
+        Self::try_from_cli(static_only, &parsed)
+    }
+
+    #[must_use]
+    pub const fn is_static_only(&self) -> bool {
+        matches!(self, Self::StaticOnly)
+    }
+
+    #[must_use]
+    pub fn include_bank_wire_keys(&self) -> Vec<String> {
+        match self {
+            Self::All | Self::StaticOnly => Vec::new(),
+            Self::DynamicSubset(banks) => banks.iter().map(ToString::to_string).collect(),
+        }
+    }
+}
+
+/// Discriminated cartridge manifest topology kind emitted by [`run_fingerprint`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CartridgeManifestTopologyKind {
+    UnpatchedBase,
+    Layer,
+    Site,
+}
+
+/// Cartridge provenance & topology summary produced by [`run_fingerprint`] via [`inspect_cartridge`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CartridgeFingerprintSummary {
+    pub manifest_kind: CartridgeManifestTopologyKind,
+    pub provenance: RuntimeProvenance,
+    pub base_intermediate_size: usize,
+    pub widened_slots: usize,
+    pub banks: Vec<String>,
+    pub coordinates: Vec<String>,
+    pub permanent_static_coordinates: Vec<String>,
+    pub vocab_patches_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_compatibility: Option<CheckpointCompatibilityKey>,
+}
+
+/// Output of [`run_fingerprint`] across local checkpoint snapshots and 2D/site cartridge manifests.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum FingerprintReceipt {
+    Snapshot(CheckpointCompatibilityKey),
+    Cartridge(Box<CartridgeFingerprintSummary>),
+}
 
 /// Parse `--dtype` CLI strings (`bfloat16`/`bf16`, `float16`/`fp16`, `float32`/`fp32`) into [`ComputeDtype`].
 pub fn parse_fingerprint_dtype(raw: &str) -> Result<ComputeDtype> {
@@ -28,11 +119,9 @@ pub fn compile_subcommand(
     read_only: bool,
     allow_synthetic_fixture_targets: bool,
     emit_circuit_plan: bool,
-    compiler_engine: &str,
     out_json: &Path,
 ) -> Result<()> {
     let t0 = std::time::Instant::now();
-    compile_garak::ensure_v2_compiler_engine_flag(compiler_engine)?;
     if emit_circuit_plan {
         let plan =
             portia_compiler::cartridge_compile::emit_sql_circuit_plan_from_capture_json(
@@ -111,9 +200,7 @@ pub fn compile_garak_subcommand(
     widened_slots: Option<usize>,
     max_bg_leakage: Option<f64>,
     readout_only: bool,
-    compiler_engine: &str,
 ) -> Result<()> {
-    compile_garak::ensure_v2_compiler_engine_flag(compiler_engine)?;
     compile_garak::run_compile_garak_subcommand(
         input_json,
         out_json,
@@ -132,21 +219,21 @@ pub fn export_safetensors_subcommand(
     checkpoint_dir: &Path,
     cartridge_json: &Path,
     out_dir: &Path,
-    include_banks: &[String],
+    bank_selection: ExportBankSelection,
     copy_unmodified_shards: bool,
-    static_only: bool,
     patch_exo_tokenizer: bool,
     skeleton_safetensors: Option<PathBuf>,
     pad_experts_to_multiple: Option<usize>,
     model_family: Option<String>,
     allow_cartridge_model_mismatch: bool,
 ) -> Result<()> {
+    let include_banks = bank_selection.include_bank_wire_keys();
     let options = export_safetensors::ExportSafetensorsOptions {
-        static_only,
+        static_only: bank_selection.is_static_only(),
         patch_exo_tokenizer,
         skeleton_safetensors,
         pad_experts_to_multiple,
-        launch_options: crate::model_identity::WorkerLaunchOptions {
+        launch_options: WorkerLaunchOptions {
             model_family,
             allow_cartridge_model_mismatch,
             trace_jsonl: None,
@@ -156,7 +243,7 @@ pub fn export_safetensors_subcommand(
         checkpoint_dir,
         cartridge_json,
         out_dir,
-        include_banks,
+        &include_banks,
         copy_unmodified_shards,
         &options,
     )?;
@@ -172,14 +259,133 @@ pub fn verify_schedule_subcommand(schedule_json: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn fingerprint_subcommand(
-    model: &Path,
+/// Inspect either a local model checkpoint directory ([`compute_snapshot_compatibility_key`]) or a
+/// 2D `Layer` / `"17@2"` `Site` cartridge manifest ([`inspect_cartridge`]).
+pub fn run_fingerprint(
+    model: Option<&Path>,
+    cartridge: Option<&Path>,
     dtype: &str,
     model_family: Option<&str>,
-) -> Result<()> {
+    allow_cartridge_model_mismatch: bool,
+) -> Result<FingerprintReceipt> {
     let compute_dtype = parse_fingerprint_dtype(dtype)?;
-    let key = compute_snapshot_compatibility_key(model, model_family, compute_dtype, None)?;
-    println!("{}", serde_json::to_string(&key)?);
+    let model_looks_like_cartridge = model.is_some_and(|p| {
+        p.is_file()
+            || p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+            || p.to_str()
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("none"))
+    });
+
+    if let Some(cart_path) = cartridge.or_else(|| model.filter(|_| model_looks_like_cartridge)) {
+        let explicit_model = if cartridge.is_some() { model } else { None };
+        let (effective_model, effective_allow_mismatch) = match explicit_model {
+            Some(m) => (
+                m.to_string_lossy().into_owned(),
+                allow_cartridge_model_mismatch,
+            ),
+            None => (
+                model_family.unwrap_or_default().to_string(),
+                allow_cartridge_model_mismatch || model_family.is_none(),
+            ),
+        };
+        let launch_opts = WorkerLaunchOptions {
+            model_family: model_family.map(str::to_string),
+            allow_cartridge_model_mismatch: effective_allow_mismatch,
+            trace_jsonl: None,
+        };
+        let inspected = inspect_cartridge(&effective_model, cart_path, &launch_opts)?;
+        let summary = match inspected {
+            InspectedCartridge::UnpatchedBase { provenance } => CartridgeFingerprintSummary {
+                manifest_kind: CartridgeManifestTopologyKind::UnpatchedBase,
+                checkpoint_compatibility: provenance.compatibility_key.as_deref().cloned(),
+                provenance,
+                base_intermediate_size: 0,
+                widened_slots: 0,
+                banks: Vec::new(),
+                coordinates: Vec::new(),
+                permanent_static_coordinates: Vec::new(),
+                vocab_patches_count: 0,
+            },
+            InspectedCartridge::Layer {
+                provenance,
+                manifest,
+            } => {
+                let mut coords = BTreeSet::new();
+                for layer_map in manifest.banks.values() {
+                    for &l in layer_map.keys() {
+                        coords.insert(l.to_string());
+                    }
+                }
+                CartridgeFingerprintSummary {
+                    manifest_kind: CartridgeManifestTopologyKind::Layer,
+                    provenance,
+                    base_intermediate_size: manifest.base_intermediate_size,
+                    widened_slots: manifest.widened_slots,
+                    banks: manifest.banks.keys().map(ToString::to_string).collect(),
+                    coordinates: coords.into_iter().collect(),
+                    permanent_static_coordinates: manifest
+                        .permanent_static
+                        .keys()
+                        .map(ToString::to_string)
+                        .collect(),
+                    vocab_patches_count: manifest.vocab_patches.len(),
+                    checkpoint_compatibility: manifest.checkpoint_compatibility,
+                }
+            }
+            InspectedCartridge::Site {
+                provenance,
+                manifest,
+            } => {
+                let mut coords = BTreeSet::new();
+                for site_map in manifest.banks.values() {
+                    for &s in site_map.keys() {
+                        coords.insert(s.to_string());
+                    }
+                }
+                CartridgeFingerprintSummary {
+                    manifest_kind: CartridgeManifestTopologyKind::Site,
+                    provenance,
+                    base_intermediate_size: manifest.base_intermediate_size,
+                    widened_slots: manifest.widened_slots,
+                    banks: manifest.banks.keys().map(ToString::to_string).collect(),
+                    coordinates: coords.into_iter().collect(),
+                    permanent_static_coordinates: manifest
+                        .permanent_static
+                        .keys()
+                        .map(ToString::to_string)
+                        .collect(),
+                    vocab_patches_count: manifest.vocab_patches.len(),
+                    checkpoint_compatibility: manifest.checkpoint_compatibility,
+                }
+            }
+        };
+        return Ok(FingerprintReceipt::Cartridge(Box::new(summary)));
+    }
+
+    let Some(model_dir) = model else {
+        bail!("`fingerprint` requires `--model <DIR>` or `--cartridge <MANIFEST.json>`");
+    };
+    let key = compute_snapshot_compatibility_key(model_dir, model_family, compute_dtype, None)?;
+    Ok(FingerprintReceipt::Snapshot(key))
+}
+
+pub fn fingerprint_subcommand(
+    model: Option<&Path>,
+    cartridge: Option<&Path>,
+    dtype: &str,
+    model_family: Option<&str>,
+    allow_cartridge_model_mismatch: bool,
+) -> Result<()> {
+    let receipt = run_fingerprint(
+        model,
+        cartridge,
+        dtype,
+        model_family,
+        allow_cartridge_model_mismatch,
+    )?;
+    println!("{}", serde_json::to_string(&receipt)?);
     Ok(())
 }
 

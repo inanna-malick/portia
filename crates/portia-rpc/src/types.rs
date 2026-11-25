@@ -6,7 +6,10 @@
 use crate::session::breakpoint::AskBreakpointView;
 pub use crate::session::workspace::redact_db_url_credentials;
 use portia_core::relay::{CompletedRelayTurn, WireModeLabel};
-use portia_core::{Mode, PenOwner, RouteTag};
+use portia_core::{
+    LayerIndex, Mode, PenOwner, RouteTag, SessionPolicyError, SessionResumeAction,
+    SessionWritePolicy,
+};
 pub use portia_runtime::{
     CartridgeSelection, EpisodeMachine, MountedCartridgeState, SessionEvent, TurnCycleDetector,
 };
@@ -156,13 +159,26 @@ pub struct OpenSessionArgs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_write_rows: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub capture_layer: Option<usize>,
+    pub capture_layer: Option<LayerIndex>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_cmd: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_family: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_cartridge_model_mismatch: Option<bool>,
+}
+
+impl OpenSessionArgs {
+    /// Parse `(read_only, yolo, max_write_rows)` fail-closed into [`SessionWritePolicy`],
+    /// rejecting `(read_only: true, yolo: true)`, `(read_only: true, max_write_rows: Some(_))`,
+    /// and `max_write_rows == Some(0)`.
+    pub fn parse_write_policy(&self) -> std::result::Result<SessionWritePolicy, SessionPolicyError> {
+        SessionWritePolicy::try_from_dto_flags(
+            self.read_only.unwrap_or(false),
+            self.yolo.unwrap_or(false),
+            self.max_write_rows,
+        )
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -198,6 +214,30 @@ pub struct ResumeSessionArgs {
     pub cancel: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_turns: Option<usize>,
+}
+
+impl ResumeSessionArgs {
+    /// Parse the 9 optional resume fields once at the RPC boundary via
+    /// [`SessionResumeAction::try_from_rpc_fields`], failing closed on empty or conflicting fields.
+    pub fn parse_action(&self) -> std::result::Result<SessionResumeAction, SessionPolicyError> {
+        if self.choice.as_deref().is_some_and(|c| c.trim().is_empty())
+            || self.selected_indices.as_ref().is_some_and(Vec::is_empty)
+            || self.selected_choices.as_ref().is_some_and(Vec::is_empty)
+        {
+            return Err(SessionPolicyError::EmptyResumeAction);
+        }
+        SessionResumeAction::try_from_rpc_fields(
+            self.cancel,
+            self.decision.as_deref(),
+            self.revise.as_deref(),
+            self.index,
+            self.selected_indices.clone(),
+            self.choice.as_deref(),
+            self.selected_choices.clone(),
+            self.reply.as_deref(),
+            self.message.as_deref(),
+        )
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

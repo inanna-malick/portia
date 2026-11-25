@@ -2,7 +2,7 @@
 //! manifest validation, and worker handshake provenance (`RuntimeProvenance`).
 
 use super::pipes::load_manifest_mode_grammars_and_banks;
-use crate::error::{Result, WorkerLaunchError};
+use crate::error::Result;
 pub use portia_compiler::model_identity::{
     is_unpatched_base_cartridge_sentinel, RuntimeProvenance,
 };
@@ -99,21 +99,6 @@ impl MountedCartridgeState {
 
 /// Validate an explicitly supplied `--cartridge` JSON path before spawning the worker.
 pub fn validate_explicit_cartridge_path(cartridge: &Path) -> Result<()> {
-    if is_unpatched_base_cartridge_sentinel(cartridge) {
-        return Ok(());
-    }
-    if !cartridge.exists() {
-        return Err(WorkerLaunchError::CartridgeNotFound {
-            path: cartridge.to_path_buf(),
-        }
-        .into());
-    }
-    if !cartridge.is_file() {
-        return Err(WorkerLaunchError::CartridgeNotRegularFile {
-            path: cartridge.to_path_buf(),
-        }
-        .into());
-    }
     let _ = load_manifest_mode_grammars_and_banks(cartridge)?;
     Ok(())
 }

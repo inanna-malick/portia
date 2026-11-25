@@ -1,7 +1,7 @@
 //! `llguidance` [`portia_core::GrammarCartridgeSpec`] compilation for [`EpistemicSqlGrammarCartridge`].
 
 use anyhow::{bail, Result};
-use portia_core::{GrammarCartridgeSpec, Mode};
+use portia_core::{GrammarCartridgeSpec, Mode, PriorReadState, ResultRowPresence};
 
 use super::automaton::EpistemicSqlGrammarCartridge;
 use crate::grammar_trie::lark::{
@@ -157,10 +157,10 @@ pub fn compile_epistemic_span_grammar(
                 let (min_rows, max_rows) = if cart.phase.unverified_committed_write {
                     (0, Some(0))
                 } else if !cart.phase.has_committed_write {
-                    match cart.phase.last_read_nonempty {
-                        Some(true) => (1, None),
-                        Some(false) => (0, Some(0)),
-                        None => (0, None),
+                    match cart.phase.prior_read {
+                        PriorReadState::Read(ResultRowPresence::NonEmpty) => (1, None),
+                        PriorReadState::Read(ResultRowPresence::Empty) => (0, Some(0)),
+                        PriorReadState::Unread => (0, None),
                     }
                 } else {
                     (0, None)

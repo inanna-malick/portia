@@ -4,7 +4,6 @@
 
 use crate::gym_cmd::{
     sanitize_unified_git_patch, GymFinalizerError, JjMilestoneNode, MAX_PATCH_FILE_BYTES,
-    PREINIT_GIT_EXCLUDE_PATTERNS,
 };
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
@@ -22,6 +21,8 @@ use jj_lib::settings::UserSettings;
 use jj_lib::working_copy::SnapshotOptions;
 use jj_lib::workspace::{default_working_copy_factories, Workspace, WorkspaceLoaderFactory};
 use pollster::FutureExt as _;
+use portia_core::exo::{ExportedWorkspacePatch, PatchExportOrigin};
+use portia_exo::sandbox::TRACKED_GIT_EXCLUDE_PATTERNS;
 use portia_exo::{ActorId, TurnId};
 use similar::TextDiff;
 use std::collections::{BTreeMap, BTreeSet};
@@ -173,61 +174,6 @@ pub(crate) fn snapshot_and_export_local_jj(
     }
 
     Ok(repo)
-}
-
-/// Configure `.jj/repo/config.toml` (`snapshot.max-new-file-size = "64MiB"`) idempotently in pure Rust.
-pub(crate) fn configure_local_jj_repo_limits_pure(
-    workspace_root: &Path,
-) -> Result<(), GymFinalizerError> {
-    let repo_dir = workspace_root.join(".jj/repo");
-    if !repo_dir.is_dir() {
-        return Ok(());
-    }
-    let cfg_path = repo_dir.join("config.toml");
-    let existing = if cfg_path.is_file() {
-        std::fs::read_to_string(&cfg_path).map_err(|e| GymFinalizerError::PatchExportFailed {
-            container_id: workspace_root.display().to_string(),
-            detail: format!("reading {}: {e}", cfg_path.display()),
-        })?
-    } else {
-        String::new()
-    };
-
-    let mut table: toml::Table = if existing.trim().is_empty() {
-        toml::Table::new()
-    } else {
-        toml::from_str(&existing).map_err(|e| GymFinalizerError::PatchExportFailed {
-            container_id: workspace_root.display().to_string(),
-            detail: format!("parsing {}: {e}", cfg_path.display()),
-        })?
-    };
-
-    let snap_entry = table
-        .entry("snapshot")
-        .or_insert_with(|| toml::Value::Table(toml::Table::new()));
-    let Some(snap_tbl) = snap_entry.as_table_mut() else {
-        return Err(GymFinalizerError::PatchExportFailed {
-            container_id: workspace_root.display().to_string(),
-            detail: "`snapshot` in .jj/repo/config.toml is not a TOML table".to_string(),
-        });
-    };
-
-    if !snap_tbl.contains_key("max-new-file-size") {
-        snap_tbl.insert(
-            "max-new-file-size".to_string(),
-            toml::Value::String("64MiB".to_string()),
-        );
-        let serialized =
-            toml::to_string(&table).map_err(|e| GymFinalizerError::PatchExportFailed {
-                container_id: workspace_root.display().to_string(),
-                detail: format!("serializing {}: {e}", cfg_path.display()),
-            })?;
-        std::fs::write(&cfg_path, serialized).map_err(|e| GymFinalizerError::PatchExportFailed {
-            container_id: workspace_root.display().to_string(),
-            detail: format!("writing {}: {e}", cfg_path.display()),
-        })?;
-    }
-    Ok(())
 }
 
 /// Restore a local `.jj` workspace to `op_id_str` and check out its `@` commit on disk (`0` `jj` CLI).
@@ -1080,7 +1026,7 @@ pub(crate) fn reset_local_git_workspace_to_base_rev_pure(
         String::new()
     };
     let mut existing_lines: BTreeSet<String> = exclude_body.lines().map(str::to_owned).collect();
-    for pat in PREINIT_GIT_EXCLUDE_PATTERNS {
+    for pat in TRACKED_GIT_EXCLUDE_PATTERNS {
         if !existing_lines.contains(pat) {
             if !exclude_body.is_empty() && !exclude_body.ends_with('\n') {
                 exclude_body.push('\n');
@@ -1583,7 +1529,7 @@ fn render_no_renames_unified_patch(
 pub(crate) fn export_clean_local_patch_pure(
     workspace_root: &Path,
     base_git_rev: &str,
-) -> Result<(Vec<u8>, bool), GymFinalizerError> {
+) -> Result<ExportedWorkspacePatch, GymFinalizerError> {
     let map_err = |detail: String| GymFinalizerError::PatchExportFailed {
         container_id: workspace_root.display().to_string(),
         detail,
@@ -1614,7 +1560,10 @@ pub(crate) fn export_clean_local_patch_pure(
     let (root_changes, root_tier) =
         extract_workspace_changes(&git_repo, workspace_root, &base_entries).map_err(map_err)?;
     let mut patch_bytes = render_no_renames_unified_patch(&git_repo, &base_entries, &root_changes);
-    let mut used_fallback = root_tier == PatchTierMode::Tier2Worktree;
+    let mut origin = match root_tier {
+        PatchTierMode::Tier1Jj => PatchExportOrigin::FinalizedRootCommit,
+        PatchTierMode::Tier2Worktree => PatchExportOrigin::WorkingTreeFallback,
+    };
 
     if patch_bytes.is_empty() {
         let ctl_root = portia_exo::sandbox::exo_control_root_for_repo(workspace_root);
@@ -1633,6 +1582,7 @@ pub(crate) fn export_clean_local_patch_pure(
 
         if !child_dirs.is_empty() {
             let mut salvaged_changes: BTreeMap<String, Option<(Vec<u8>, bool)>> = BTreeMap::new();
+            let mut salvaged_children = 0usize;
             for child_ws in child_dirs {
                 let Ok((child_delta, _)) =
                     extract_workspace_changes(&git_repo, &child_ws, &base_entries)
@@ -1648,6 +1598,7 @@ pub(crate) fn export_clean_local_patch_pure(
                         .is_some_and(|existing| existing != val)
                 });
                 if !conflict_with_prior {
+                    salvaged_children += 1;
                     for (k, v) in child_delta {
                         salvaged_changes.insert(k, v);
                     }
@@ -1659,13 +1610,18 @@ pub(crate) fn export_clean_local_patch_pure(
                     render_no_renames_unified_patch(&git_repo, &base_entries, &salvaged_changes);
                 if !cand.is_empty() {
                     patch_bytes = cand;
-                    used_fallback = true;
+                    origin = PatchExportOrigin::UnmergedChildSalvage {
+                        child_count: salvaged_children.max(1),
+                    };
                 }
             }
         }
     }
 
-    Ok((patch_bytes, used_fallback))
+    Ok(ExportedWorkspacePatch {
+        unified_diff: patch_bytes,
+        origin,
+    })
 }
 
 #[cfg(test)]

@@ -25,21 +25,23 @@ pub use episode::{
     attach_session_error, drive_episode_async, drive_episode_replay, drive_episode_sync,
     drive_episode_with_worker, drive_single_relay_turn, emit_session_outcome_stderr,
     replay_episode_from_tape, summarize_session_outcome, CycleModePolicy, EpisodeConfig,
-    EpisodeEnvCoalgebra, EpisodeLedger, EpisodeMachine, EpisodeReplayTape, EpisodeRunOutput,
-    EpisodeSpliceCont, EpisodeStep, EpisodeStreamEvent, EpisodeYield, ExecActionDemand,
-    ExecActionReply, RecordedEffectReply, ReplayFromSnapshotDemand, ReplayFromSnapshotReply,
-    RunCompletionState, SessionEvent, SessionOutcomeStatus, SessionResetPolicy, SessionRunError,
-    SessionSummaryReceipt, SpliceKvSlotDemand, SpliceKvSlotReply, TurnCycleDetector,
-    DEFAULT_MAX_TOKENS_PER_TURN,
+    EpisodeEnvCoalgebra, EpisodeExecCont, EpisodeLedger, EpisodeMachine, EpisodeReplayTape,
+    EpisodeRunOutput, EpisodeSpliceCont, EpisodeStep, EpisodeStreamEvent, EpisodeYield,
+    ExecActionDemand, ExecActionReply, RecordedEffectReply, ReplayFromSnapshotDemand,
+    ReplayFromSnapshotReply, RunCompletionState, SessionEvent, SessionOutcomeStatus,
+    SessionResetPolicy, SessionRunError, SessionSummaryReceipt, SpliceKvSlotDemand,
+    SpliceKvSlotReply, TurnCycleDetector, DEFAULT_MAX_TOKENS_PER_TURN,
 };
-pub use portia_core::CoalgebraDomainEnv;
+pub use portia_core::{
+    CartridgeRequestSpec, CoalgebraDomainEnv, PostExecYieldPolicy, WorkerEndpointSpec,
+};
 pub use error::{
     BoxedEnvError, CalibrationError, ReplayError, Result, RuntimeError, WireFormatError,
     WorkerFatalError, WorkerLaunchError,
 };
 pub use stdio_client::{
-    build_http_worker_reqwest_client, connect_configured_http_worker, derive_worker_origin_url,
-    hash_local_file_sha256, is_http_worker_url, is_inkling_worker_model,
+    build_http_worker_reqwest_client, connect_configured_http_worker, connect_worker_from_specs,
+    derive_worker_origin_url, hash_local_file_sha256, is_http_worker_url, is_inkling_worker_model,
     is_remote_http_worker_url, is_remote_worker_target, is_unpatched_base_cartridge_sentinel,
     normalize_worker_rpc_endpoints, resolve_default_cartridge_label,
     resolve_default_cartridge_label_for_model, resolve_default_worker_argv,

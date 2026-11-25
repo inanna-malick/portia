@@ -24,28 +24,32 @@ pub use automaton::{
 pub use dom::{
     compute_collar4_splice_plan, compute_snapshot_replay_plan, evaluate_fold_program,
     flatten_token_tape, parse_fold_program, pen_spans_to_replay_spans, BracketKey,
-    Collar4SplicePlan, ContextNode, ContextTree, FlattenedTokenTape, FoldExpr, FoldProgram,
-    FoldStmt, MarkdownDoc, MarkdownSection, RetainedContextSpec, SnapshotReplayPlan,
+    Collar4SplicePlan, ContextNode, ContextTree, DomEditOutcome, FlattenedTokenTape, FoldExpr,
+    FoldProgram, FoldStmt, MarkdownDoc, MarkdownSection, RetainedContextSpec, SnapshotReplayPlan,
     ThinkingLensOp, TurnRecordNode, TurnSelector, MAX_FOLD_AST_NODES,
 };
 pub use error::{ActorIdError, HarnessInternalError, ModelVisibleToolError, RelPathError};
 pub use portia_core::exo::{
     CaptureSpecItem, CaptureSpecManifest, Collar4SpliceWireSpec, ExoAnchorKind, ExoChannel,
     ExoForkKind, ExoIsaBranchSpec, ExoPlanGearShiftSpec, ExoRoleEnvelope, ExoSamplingParams,
-    ExoSpliceReceipt, ExoSpliceRegime, FlightBreakpointPolicy, FramedWireTokens, HabitatKlResult,
-    HippocraticPreflightReport, KvSlotId, NamedTokenSpan, ParquetSafetensorsBundlePaths,
-    PatchEvalArmSpec, PatchEvalArmWeights, PatchEvalPromptItem, PatchEvalSpecManifest,
-    PatchEvalTargetSpec, PlainBpeTokens, RunResourceProfile, TokenFramingError,
-    Visit41DeflationWireSpec, DEFAULT_EXO_KERNEL_CARD, DEFAULT_EXO_MAX_TURN_TOKENS,
-    DEFAULT_MAX_RUT_LAG, EXO_TOOL_DECLARE_XML, INKLING_COLLAR_TOKENS, INKLING_NATURAL_VOCAB_LIMIT,
-    INKLING_SWA_WINDOW_TOKENS, INKLING_UNPADDED_VOCAB_SIZE, INKLING_VOCAB_SIZE,
+    ExoSpliceReceipt, ExoSpliceRegime, ExportedWorkspacePatch, FlightBreakpointPolicy,
+    FramedWireTokens, HabitatKlResult, HippocraticPreflightReport, KvSlotId, NamedTokenSpan,
+    ParquetSafetensorsBundlePaths, PatchEvalArmSpec, PatchEvalArmWeights, PatchEvalPromptItem,
+    PatchEvalSpecManifest, PatchEvalTargetSpec, PatchExportOrigin, PlainBpeTokens,
+    RunResourceProfile, TokenFramingError, Visit41DeflationWireSpec, DEFAULT_EXO_KERNEL_CARD,
+    DEFAULT_EXO_MAX_TURN_TOKENS, DEFAULT_MAX_RUT_LAG, EXO_TOOL_DECLARE_XML, INKLING_COLLAR_TOKENS,
+    INKLING_NATURAL_VOCAB_LIMIT, INKLING_SWA_WINDOW_TOKENS, INKLING_UNPADDED_VOCAB_SIZE,
+    INKLING_VOCAB_SIZE,
 };
-pub use portia_core::ExoRoleStance;
+pub use portia_core::{ExoRoleStance, GitCommitSha, JjOpId};
 pub use sandbox::{
-    compute_repo_hash16, exo_control_root_for_repo, ContainerGuestClient, ExecOutput,
-    ExoToolExecResult, GuestEnvelope, GuestExecPort, GuestOp, GuestOpReply, GuestReplyEnvelope,
-    InProcessGuestPort, JjSandbox, ObservationBudgeter, PythonReplOutput, SealedCheckpoint,
-    TrackedTreeDigest, GUEST_PROTOCOL_VERSION, MAX_GUEST_FRAME_BYTES, MAX_OBSERVATION_BYTES,
+    archive_vcs_replay_tar_gz, compute_repo_hash16, exo_control_root_for_repo,
+    export_clean_workspace_patch, list_local_jj_op_log_ids, preinit_reset_workspace,
+    restore_local_jj_op_and_checkout, restore_vcs_replay_tar_gz, sanitize_unified_git_patch,
+    ContainerGuestClient, ExecOutput, ExoToolExecResult, GuestEnvelope, GuestExecPort, GuestOp,
+    GuestOpReply, GuestReplyEnvelope, InProcessGuestPort, JjSandbox, ObservationBudgeter,
+    PythonReplOutput, SealedCheckpoint, TrackedTreeDigest, EXIT_CODE_MISSING_JJ_DIR,
+    GUEST_PROTOCOL_VERSION, MAX_GUEST_FRAME_BYTES, MAX_OBSERVATION_BYTES,
     MAX_READ_TOTAL_PAYLOAD_BYTES, MAX_SINGLE_READ_LINE_BYTES, TRACKED_GIT_EXCLUDE_PATTERNS,
 };
 pub use scheduler::{
@@ -54,10 +58,10 @@ pub use scheduler::{
     persist_deflation_basis_safetensors, resolve_tokenizer_json_for_model,
     resolve_tokenizer_json_in_cache_root, ActorNodeId, ActorNodeState, ActorRunStatus,
     ActorScheduler, ActorSchedulerConfig, ActorTurnOutcome, ActorTurnStreamRecord,
-    BuiltSubagentCharter, BytePlusOneBpeEncoder, CheckpointPauseReason, DoorwayCharter,
-    HfPlainBpeEncoder, PenSpanWindow, PlainBpeEncoder, SchedulerError, SchedulerRunReceipt,
-    SupervisorMailboxMsg, DEFAULT_HARD_FOLD_CONTEXT_TOKENS, DEFAULT_SOFT_FOLD_CONTEXT_TOKENS,
-    EXO_DOORWAY_CHARTER_MAX_TOKENS,
+    BuiltSubagentCharter, BytePlusOneBpeEncoder, CheckpointPauseReason, ChildCloneBootOutcome,
+    ClonedKvLineage, DoorwayCharter, HfPlainBpeEncoder, PenSpanWindow, PlainBpeEncoder,
+    SchedulerError, SchedulerRunReceipt, SupervisorMailboxMsg, DEFAULT_HARD_FOLD_CONTEXT_TOKENS,
+    DEFAULT_SOFT_FOLD_CONTEXT_TOKENS, EXO_DOORWAY_CHARTER_MAX_TOKENS,
 };
 #[cfg(any(test, feature = "proptest-support"))]
 pub use schema::proptest_support;
