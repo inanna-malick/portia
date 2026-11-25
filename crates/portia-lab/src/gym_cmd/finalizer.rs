@@ -407,72 +407,20 @@ fn should_keep_diff_section(section: &str) -> bool {
     true
 }
 
-/// Reset a local git workspace cleanly to `base_git_rev` (`git checkout -f`, `git reset --hard`,
-/// `git clean -fdx` preserving `node_modules`/`.venv`, and `.git/info/exclude` seeding).
+/// Reset a local git workspace cleanly to `base_git_rev` in pure Rust (`gix` + `jj_lib::gitignore`),
+/// strictly preserving `.gitignore`d caches (`target/`, `*.egg-info/`, `node_modules/`, `.venv/`)
+/// and seeding `.git/info/exclude`.
 pub fn reset_local_git_workspace_to_base_rev(
     workspace_root: &Path,
     base_git_rev: &str,
 ) -> Result<String, GymFinalizerError> {
-    let ctl_root = portia_exo::sandbox::exo_control_root_for_repo(workspace_root);
-    let mut args = Vec::with_capacity(5 + PREINIT_GIT_EXCLUDE_PATTERNS.len());
-    args.push("-c".to_string());
-    args.push(WORKSPACE_BASE_RESET_SCRIPT.to_string());
-    args.push("exo-preinit-local".to_string());
-    args.push(base_git_rev.trim().to_string());
-    args.push(ctl_root.display().to_string());
-    for pat in PREINIT_GIT_EXCLUDE_PATTERNS {
-        args.push(pat.to_string());
-    }
-    let out = std::process::Command::new("sh")
-        .args(&args)
-        .current_dir(workspace_root)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| GymFinalizerError::PatchExportFailed {
-            container_id: workspace_root.display().to_string(),
-            detail: format!("failed running local workspace base reset: {e}"),
-        })?;
-    if !out.status.success() {
-        return Err(GymFinalizerError::PatchExportFailed {
-            container_id: workspace_root.display().to_string(),
-            detail: format!(
-                "local workspace base reset to {base_git_rev:?} failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ),
-        });
-    }
-    Ok(String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .rev()
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .unwrap_or("")
-        .to_string())
+    crate::host_vcs::reset_local_git_workspace_to_base_rev_pure(workspace_root, base_git_rev)
 }
 
 /// Configure `.jj/repo/config.toml` (`snapshot.max-new-file-size = "64MiB"`) idempotently on a
-/// local colocated `jj` workspace.
+/// local colocated `jj` workspace in pure Rust (`toml`).
 pub fn configure_local_jj_repo_limits(workspace_root: &Path) -> Result<(), GymFinalizerError> {
-    let out = std::process::Command::new("sh")
-        .args(["-c", JJ_REPO_CONFIG_SCRIPT])
-        .current_dir(workspace_root)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| GymFinalizerError::PatchExportFailed {
-            container_id: workspace_root.display().to_string(),
-            detail: format!("failed configuring local .jj/repo/config.toml: {e}"),
-        })?;
-    if !out.status.success() {
-        return Err(GymFinalizerError::PatchExportFailed {
-            container_id: workspace_root.display().to_string(),
-            detail: String::from_utf8_lossy(&out.stderr).trim().to_string(),
-        });
-    }
-    Ok(())
+    crate::host_vcs::configure_local_jj_repo_limits_pure(workspace_root)
 }
 
 /// Reset a running task container's `workdir` cleanly to `base_git_rev` (`git checkout -f`,
@@ -591,36 +539,7 @@ fn export_clean_local_patch(
     workspace_root: &Path,
     base_git_rev: &str,
 ) -> Result<(Vec<u8>, bool), GymFinalizerError> {
-    let ctl_root = portia_exo::sandbox::exo_control_root_for_repo(workspace_root);
-    let out = std::process::Command::new("sh")
-        .args([
-            "-c",
-            CLEAN_PATCH_EXPORT_SCRIPT,
-            "exo-local-patch",
-            base_git_rev,
-            &ctl_root.display().to_string(),
-        ])
-        .current_dir(workspace_root)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| GymFinalizerError::PatchExportFailed {
-            container_id: workspace_root.display().to_string(),
-            detail: format!("failed running local clean patch export: {e}"),
-        })?;
-    if !out.status.success() {
-        return Err(GymFinalizerError::PatchExportFailed {
-            container_id: workspace_root.display().to_string(),
-            detail: format!(
-                "local clean patch export exited with {:?}: {}",
-                out.status.code(),
-                String::from_utf8_lossy(&out.stderr).trim()
-            ),
-        });
-    }
-    let used_fallback = parse_patch_origin_salvaged(&out.stderr);
-    Ok((sanitize_unified_git_patch(&out.stdout), used_fallback))
+    crate::host_vcs::export_clean_local_patch_pure(workspace_root, base_git_rev)
 }
 
 pub(crate) async fn export_clean_container_patch(
@@ -741,202 +660,25 @@ async fn stream_docker_jj_replay_archive(
 }
 
 /// Stream a `.jj` op-log + Git object replay archive (`vcs_replay.jj.tar.gz`) out of a
-/// local colocated `JjSandbox` workspace directory (`D5`).
+/// local colocated `JjSandbox` workspace directory in pure Rust (`tar` + `flate2` + `jj-lib`, `D5`).
 pub fn archive_local_jj_replay(
     workspace_root: &Path,
     archive_tar_gz: &Path,
 ) -> Result<PathBuf, GymFinalizerError> {
-    if !workspace_root.join(".jj").is_dir() {
-        return Err(GymFinalizerError::ReplayArchiveFailed {
-            path: workspace_root.display().to_string(),
-            detail: "workspace does not contain a `.jj` directory".to_string(),
-        });
-    }
-    let out = std::process::Command::new("sh")
-        .args(["-c", JJ_REPLAY_TAR_SCRIPT])
-        .current_dir(workspace_root)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| GymFinalizerError::ReplayArchiveFailed {
-            path: workspace_root.display().to_string(),
-            detail: format!("failed running local tar archive: {e}"),
-        })?;
-    if !out.status.success() || out.stdout.is_empty() {
-        let stderr_txt = String::from_utf8_lossy(&out.stderr);
-        return Err(GymFinalizerError::ReplayArchiveFailed {
-            path: archive_tar_gz.display().to_string(),
-            detail: format!(
-                "local tar exited with {:?}: {}",
-                out.status.code(),
-                stderr_txt.trim()
-            ),
-        });
-    }
-    write_archive_atomic(archive_tar_gz, &out.stdout)?;
+    let gz_bytes = crate::host_vcs::build_local_jj_replay_tar_gz_bytes(workspace_root)?;
+    write_archive_atomic(archive_tar_gz, &gz_bytes)?;
     Ok(archive_tar_gz.to_path_buf())
 }
 
-fn validate_tar_archive_entries_safe(archive_tar_gz: &Path) -> Result<(), GymFinalizerError> {
-    let list_out = std::process::Command::new("tar")
-        .args(["-tzf"])
-        .arg(archive_tar_gz)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| GymFinalizerError::ReplayArchiveFailed {
-            path: archive_tar_gz.display().to_string(),
-            detail: format!("failed listing tar archive: {e}"),
-        })?;
-    if !list_out.status.success() {
-        return Err(GymFinalizerError::ReplayArchiveFailed {
-            path: archive_tar_gz.display().to_string(),
-            detail: String::from_utf8_lossy(&list_out.stderr).trim().to_string(),
-        });
-    }
-    let listing = String::from_utf8_lossy(&list_out.stdout);
-    let mut has_jj = false;
-    for raw_entry in listing.lines() {
-        let entry = raw_entry.trim();
-        if entry.is_empty() {
-            continue;
-        }
-        if entry.starts_with('/') || entry.split('/').any(|seg| seg == "..") {
-            return Err(GymFinalizerError::ReplayArchiveFailed {
-                path: archive_tar_gz.display().to_string(),
-                detail: format!("unsafe path traversal entry {entry:?} in replay archive"),
-            });
-        }
-        if entry == ".jj" || entry.starts_with(".jj/") || entry.starts_with("./.jj") {
-            has_jj = true;
-        }
-    }
-    if !has_jj {
-        return Err(GymFinalizerError::ReplayArchiveFailed {
-            path: archive_tar_gz.display().to_string(),
-            detail: "replay archive does not contain `.jj/`".to_string(),
-        });
-    }
-    Ok(())
-}
-
 /// Extract `archive_tar_gz` (`vcs_replay.jj.tar.gz`) into `dest_workspace` and sync the working
-/// copy to the archived `jj` op-head (failing closed rather than silently returning `Ok(())` on an
-/// un-materialized tree) so post-episode `jj op restore` time-travel works offline (`D5`).
+/// copy to the archived `jj` op-head in pure Rust (`tar` + `flate2` + `jj-lib`, failing closed
+/// rather than silently returning `Ok(())` on an un-materialized tree) so post-episode
+/// `jj op restore` time-travel works offline (`D5`).
 pub fn restore_jj_replay_archive(
     archive_tar_gz: &Path,
     dest_workspace: &Path,
 ) -> Result<(), GymFinalizerError> {
-    let meta =
-        std::fs::metadata(archive_tar_gz).map_err(|e| GymFinalizerError::ReplayArchiveFailed {
-            path: archive_tar_gz.display().to_string(),
-            detail: format!("missing or unreadable archive: {e}"),
-        })?;
-    if !meta.is_file() || meta.len() == 0 {
-        return Err(GymFinalizerError::ReplayArchiveFailed {
-            path: archive_tar_gz.display().to_string(),
-            detail: "replay archive is empty or not a regular file".to_string(),
-        });
-    }
-    validate_tar_archive_entries_safe(archive_tar_gz)?;
-
-    std::fs::create_dir_all(dest_workspace).map_err(|e| {
-        GymFinalizerError::ReplayArchiveFailed {
-            path: dest_workspace.display().to_string(),
-            detail: format!("create_dir_all failed: {e}"),
-        }
-    })?;
-
-    let extract_out = std::process::Command::new("tar")
-        .arg("-xzf")
-        .arg(archive_tar_gz)
-        .arg("-C")
-        .arg(dest_workspace)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| GymFinalizerError::ReplayArchiveFailed {
-            path: dest_workspace.display().to_string(),
-            detail: format!("tar extract failed: {e}"),
-        })?;
-    if !extract_out.status.success() {
-        return Err(GymFinalizerError::ReplayArchiveFailed {
-            path: dest_workspace.display().to_string(),
-            detail: String::from_utf8_lossy(&extract_out.stderr)
-                .trim()
-                .to_string(),
-        });
-    }
-
-    let op_heads_dir = dest_workspace.join(".jj/repo/op_heads/heads");
-    let head_op_id = std::fs::read_dir(&op_heads_dir)
-        .ok()
-        .and_then(|mut it| it.find_map(Result::ok))
-        .and_then(|entry| entry.file_name().into_string().ok())
-        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit()));
-
-    let ws_static_jj = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/exo-static-bins/jj");
-    let ws_static_jj_str = ws_static_jj.display().to_string();
-
-    if let Some(op_id) = head_op_id {
-        let sync_script = r#"
-set -eu
-OP_ID="$1"
-FALLBACK_JJ="$2"
-if command -v jj >/dev/null 2>&1; then
-  JJ_BIN="jj"
-elif [ -x /opt/exo/bin/jj ]; then
-  JJ_BIN="/opt/exo/bin/jj"
-elif [ -n "$FALLBACK_JJ" ] && [ -x "$FALLBACK_JJ" ]; then
-  JJ_BIN="$FALLBACK_JJ"
-else
-  echo "jj binary not found in PATH or /opt/exo/bin/jj" >&2
-  exit 127
-fi
-"$JJ_BIN" --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --ignore-working-copy op restore --quiet -- "$OP_ID"
-"$JJ_BIN" --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --ignore-working-copy git export --quiet >/dev/null 2>&1 || true
-AT_COMMIT=$("$JJ_BIN" --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --ignore-working-copy log --no-graph -r @ -T 'commit_id' 2>/dev/null || true)
-MATERIALIZED=0
-if [ -n "$AT_COMMIT" ] && git cat-file -e "${AT_COMMIT}^{commit}" 2>/dev/null; then
-  git archive "$AT_COMMIT" | tar -xf -
-  MATERIALIZED=1
-elif [ -f .jj/exo_head_tree.tar ]; then
-  tar -xf .jj/exo_head_tree.tar
-  rm -f .jj/exo_head_tree.tar
-  MATERIALIZED=1
-fi
-if [ "$MATERIALIZED" = "0" ]; then
-  echo "missing Git tree objects for restored commit ${AT_COMMIT:-<unknown>}" >&2
-  exit 45
-fi
-"$JJ_BIN" --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' --ignore-working-copy op restore --quiet -- "$OP_ID"
-"$JJ_BIN" --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' workspace update-stale --quiet >/dev/null 2>&1 || true
-"#;
-        let sync_out = std::process::Command::new("sh")
-            .args(["-c", sync_script, "exo-jj-restore", &op_id, &ws_static_jj_str])
-            .current_dir(dest_workspace)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-            .map_err(|e| GymFinalizerError::ReplayArchiveFailed {
-                path: dest_workspace.display().to_string(),
-                detail: format!("failed syncing restored jj op_head: {e}"),
-            })?;
-        if !sync_out.status.success() {
-            return Err(GymFinalizerError::ReplayArchiveFailed {
-                path: dest_workspace.display().to_string(),
-                detail: format!(
-                    "jj op restore {op_id} failed: {}",
-                    String::from_utf8_lossy(&sync_out.stderr).trim()
-                ),
-            });
-        }
-    }
-    Ok(())
+    crate::host_vcs::restore_jj_replay_archive_pure(archive_tar_gz, dest_workspace)
 }
 
 async fn remove_container_strict(container_id: &str) -> Result<(), GymFinalizerError> {

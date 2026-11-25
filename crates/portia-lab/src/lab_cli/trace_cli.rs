@@ -13,7 +13,7 @@ use portia_compiler::model_identity::resolve_default_worker_python;
 use portia_core::exo::ParquetSafetensorsBundlePaths;
 use portia_exo::sandbox::{InProcessGuestPort, JjSandbox};
 use portia_exo::scheduler::{estimate_charter_tokens, ActorTurnStreamRecord};
-use portia_exo::{ActorId, TurnId, WorkspaceLease};
+use portia_exo::WorkspaceLease;
 use serde::Deserialize;
 use sqlx::Row;
 use std::path::{Path, PathBuf};
@@ -543,44 +543,7 @@ fn resolve_replay_archive_path(
 }
 
 fn fallback_milestones_from_jj_op_log(ws_root: &Path) -> Vec<JjMilestoneNode> {
-    let out = Command::new("jj")
-        .args([
-            "--ignore-working-copy",
-            "op",
-            "log",
-            "--no-graph",
-            "-T",
-            "id.short(16) ++ \"\\n\"",
-        ])
-        .current_dir(ws_root)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output();
-    let Ok(out) = out else {
-        return Vec::new();
-    };
-    if !out.status.success() {
-        return Vec::new();
-    }
-    let mut ops: Vec<String> = String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(str::to_owned)
-        .collect();
-    ops.reverse();
-    ops.into_iter()
-        .enumerate()
-        .map(|(idx, op_id)| JjMilestoneNode {
-            milestone_index: idx,
-            global_step: u32::try_from(idx).unwrap_or(0),
-            actor_id: ActorId::root(),
-            turn_id: TurnId(u32::try_from(idx).unwrap_or(0)),
-            jj_op_id: op_id.clone(),
-            jj_commit_id: op_id,
-        })
-        .collect()
+    crate::host_vcs::list_jj_op_log_milestones(ws_root)
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -505,6 +505,9 @@ async fn flight_session_lifecycle_breakpoints_ekg_fork_bisect_deflate_clean_slot
     let ws = tmp.path().join("calc_repo");
     std::fs::create_dir_all(ws.join("src")).expect("mkdir src");
     std::fs::write(ws.join("src/calc.txt"), "42\n").expect("write passing base");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("src/calc.txt", ws.join("calc_link.txt"))
+        .expect("create relative symlink");
     std::fs::write(
         ws.join("test.sh"),
         "#!/bin/sh\ngrep -qx '42' src/calc.txt\n",
@@ -673,6 +676,21 @@ async fn flight_session_lifecycle_breakpoints_ekg_fork_bisect_deflate_clean_slot
     );
     assert_eq!(fork_rec.forked_at_turn, 1);
     assert!(fork_rec.branch_run_dir.join("flight_state.json").is_file());
+    let forked_ws = fork_rec.branch_run_dir.join("workspace");
+    assert_eq!(
+        std::fs::read_to_string(forked_ws.join("src/calc.txt"))
+            .expect("read forked pre-t1 calc.txt"),
+        "42\n",
+        "fork_flight_branch_at_turn must restore pre_turn_jj_op_id in child workspace"
+    );
+    #[cfg(unix)]
+    assert!(
+        std::fs::symlink_metadata(forked_ws.join("calc_link.txt"))
+            .expect("forked symlink metadata")
+            .file_type()
+            .is_symlink(),
+        "fork_flight_branch_at_turn must preserve workspace symlinks without `cp -a`"
+    );
     assert!(
         worker
             .cloned_slots
@@ -1008,4 +1026,459 @@ fn flight_and_gym_patch_eval_cli_parsing_and_multi_arm_comparison() {
     assert_eq!(cmp_val["arms"][2]["pass_rate"], 1.0);
     assert_eq!(cmp_val["arms"][2]["delta_vs_stock"], 1.0);
     assert!(out_cmp.is_file());
+}
+
+#[test]
+fn d1_bundle_bidirectional_rust_python_and_duckdb_trace_interop() {
+    use portia_compiler::inkling::{
+        append_or_upsert_d1_bundle, backfill_d1_h0_pass_parquet, load_hydrated_d1_bundle,
+        read_d1_attn_spans_parquet, read_d1_expert_fires_parquet, write_d1_bundle,
+        D1AnchorRecord, D1AppendBundleRequest, D1AttnSpanRecord, D1ExpertFireRecord,
+        D1StatesTensors,
+    };
+    use portia_lab::{render_trace_subcommand, restore_jj_replay_archive, TraceSubcommand};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let rust_bdir = tmp.path().join("rust_bundle");
+    let py_bdir = tmp.path().join("py_bundle");
+
+    // ── (a) Rust write -> natural-key upsert + k_div append -> h0_pass backfill -> trace CLI + Python validate ──
+    let base_anchors = vec![
+        D1AnchorRecord {
+            anchor_id: 0,
+            parent_anchor_id: None,
+            run_id: "run-interop-1".to_string(),
+            task_id: "repo__task-interop".to_string(),
+            arm: "stock".to_string(),
+            habitat: "swe".to_string(),
+            actor_id: "root".to_string(),
+            role_stance: "coordinator".to_string(),
+            turn_seq: 0,
+            anchor_kind: "turn_open_think".to_string(),
+            tok_idx: 8,
+            channel: "rg".to_string(),
+            exit_code: Some(0),
+            mutated: Some(false),
+            bounced: false,
+            kv_tokens: 96,
+            orient_entropy_nats: Some(0.35),
+            opcode_margin_logits: Some(2.75),
+            v41_whitened_max_lag4_cos: Some(0.22),
+            h0_pass: None,
+            payload_preview: "rg parse_port".to_string(),
+            obs_preview: "src/lib.rs:1".to_string(),
+            actor_path: Some("root".to_string()),
+            route_score_domain: Some("post_sigmoid_128".to_string()),
+            emitted_token_id: None,
+            phenomenon_tag: None,
+        },
+        D1AnchorRecord {
+            anchor_id: 1,
+            parent_anchor_id: Some(0),
+            run_id: "run-interop-1".to_string(),
+            task_id: "repo__task-interop".to_string(),
+            arm: "patch".to_string(),
+            habitat: "swe".to_string(),
+            actor_id: "root".to_string(),
+            role_stance: "implementer".to_string(),
+            turn_seq: 1,
+            anchor_kind: "cot_end_handoff".to_string(),
+            tok_idx: 42,
+            channel: "edit".to_string(),
+            exit_code: Some(0),
+            mutated: Some(true),
+            bounced: false,
+            kv_tokens: 224,
+            orient_entropy_nats: Some(0.18),
+            opcode_margin_logits: Some(4.125),
+            v41_whitened_max_lag4_cos: Some(0.992),
+            h0_pass: None,
+            payload_preview: "edit src/lib.rs".to_string(),
+            obs_preview: "applied 1 edit".to_string(),
+            actor_path: Some("root".to_string()),
+            route_score_domain: Some("post_sigmoid_128".to_string()),
+            emitted_token_id: None,
+            phenomenon_tag: None,
+        },
+    ];
+
+    let d = 8usize;
+    let site_visits = vec![41_i16, 47_i16];
+    let n_sites = site_visits.len();
+    let mlp_f32: Vec<f32> = (0..(base_anchors.len() * n_sites * d))
+        .map(|i| (i as f32) * 0.125 - 1.0)
+        .collect();
+    let res_f32: Vec<f32> = (0..(base_anchors.len() * n_sites * d))
+        .map(|i| 2.0 - (i as f32) * 0.0625)
+        .collect();
+    let hf_f32: Vec<f32> = (0..(base_anchors.len() * d))
+        .map(|i| (i as f32) * 0.25)
+        .collect();
+    let states = D1StatesTensors::from_f32_slices(
+        site_visits,
+        base_anchors.len(),
+        d,
+        &mlp_f32,
+        &res_f32,
+        Some(&hf_f32),
+    )
+    .expect("D1StatesTensors");
+
+    let ef_rows = vec![D1ExpertFireRecord {
+        anchor_id: 1,
+        visit_idx: 47,
+        layer: 23,
+        top8_ids: vec![4, 39, 56],
+        top8_weights: vec![6.5, 4.25, 1.5],
+    }];
+    let as_rows = vec![D1AttnSpanRecord {
+        anchor_id: 1,
+        visit_idx: 47,
+        head_id: 3,
+        span_kind: "goal_clause_0".to_string(),
+        attn_mass: 0.02,
+    }];
+
+    write_d1_bundle(&rust_bdir, &base_anchors, &states, &ef_rows, &as_rows)
+        .expect("write_d1_bundle");
+
+    // Upsert natural key `(run-interop-1, root, 1, cot_end_handoff)` + append 2 `k_div` siblings:
+    let upsert_req = D1AppendBundleRequest::from_json_value(&serde_json::json!({
+        "anchors": [
+            {
+                "anchor_id": 1,
+                "parent_anchor_id": 0,
+                "run_id": "run-interop-1",
+                "task_id": "repo__task-interop",
+                "arm": "patch",
+                "habitat": "swe",
+                "actor_id": "root",
+                "role_stance": "implementer",
+                "turn_seq": 1,
+                "anchor_kind": "cot_end_handoff",
+                "tok_idx": 42,
+                "channel": "edit",
+                "mutated": true,
+                "bounced": false,
+                "kv_tokens": 224,
+                "v41_whitened_max_lag4_cos": 0.992,
+                "phenomenon_tag": "mech:rut_loop"
+            },
+            {
+                "parent_anchor_id": 1,
+                "run_id": "run-interop-1",
+                "task_id": "repo__task-interop",
+                "arm": "patch",
+                "habitat": "swe",
+                "actor_id": "root",
+                "role_stance": "implementer",
+                "turn_seq": 1,
+                "anchor_kind": "k_div",
+                "tok_idx": 44,
+                "channel": "edit",
+                "bounced": false,
+                "kv_tokens": 226,
+                "emitted_token_id": 200011,
+                "phenomenon_tag": "mech:rut_loop"
+            },
+            {
+                "parent_anchor_id": 1,
+                "run_id": "run-interop-1",
+                "task_id": "repo__task-interop",
+                "arm": "patch",
+                "habitat": "swe",
+                "actor_id": "root",
+                "role_stance": "implementer",
+                "turn_seq": 1,
+                "anchor_kind": "k_div",
+                "tok_idx": 44,
+                "channel": "bash",
+                "bounced": true,
+                "kv_tokens": 226,
+                "emitted_token_id": 200012,
+                "phenomenon_tag": "mech:rut_loop"
+            }
+        ],
+        "upsert_existing_ids": true
+    }))
+    .expect("upsert_req");
+    append_or_upsert_d1_bundle(&rust_bdir, &upsert_req).expect("append_or_upsert_d1_bundle");
+
+    let bf_count = backfill_d1_h0_pass_parquet(
+        &rust_bdir,
+        Some("repo__task-interop"),
+        Some("run-interop-1"),
+        true,
+    )
+    .expect("backfill_d1_h0_pass_parquet");
+    assert_eq!(bf_count, 4);
+
+    // Verify `portia-lab trace {status, flares, sql}` (`trace_queries.py` DuckDB views) over the Rust-written bundle:
+    let status_out = render_trace_subcommand(&TraceSubcommand::Status {
+        bundle_dir: Some(rust_bdir.clone()),
+        sqlite_db: None,
+        jsonl: None,
+    })
+    .expect("trace status on Rust D1 bundle");
+    assert!(status_out.contains('|'), "trace status table: {status_out}");
+
+    let flares_out = render_trace_subcommand(&TraceSubcommand::Flares {
+        bundle_dir: Some(rust_bdir.clone()),
+        sqlite_db: None,
+        jsonl: None,
+        rut_cos_threshold: 0.95,
+        clause_attn_floor: 0.05,
+    })
+    .expect("trace flares on Rust D1 bundle");
+    assert!(
+        flares_out.contains("repo__task") || flares_out.contains("rut") || flares_out.contains("0.99"),
+        "trace flares must surface rut/clause-drop from Rust Parquet: {flares_out}"
+    );
+
+    let sql_out = render_trace_subcommand(&TraceSubcommand::Sql {
+        query: "SELECT anchor_id, anchor_kind, parent_anchor_id, h0_pass FROM anchors ORDER BY anchor_id".to_string(),
+        bundle_dir: Some(rust_bdir.clone()),
+        sqlite_db: None,
+        jsonl: None,
+        max_rows: 16,
+    })
+    .expect("trace sql on Rust D1 bundle");
+    assert!(
+        sql_out.contains("k_div") && sql_out.contains("cot_end_handoff"),
+        "trace sql must query Rust anchors.parquet cleanly: {sql_out}"
+    );
+
+    // Verify in Python `bundle_io.validate_unified_bundle` + Arrow schema identity + `query_anchor_tensors`,
+    // AND emit `py_bdir` via Python `bundle_io.write_unified_bundle` for part (b):
+    let py_bin = portia_compiler::model_identity::resolve_default_worker_python(None);
+    let scripts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts");
+    let py_interop_script = r#"
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(sys.argv[1]).resolve()))
+
+import pyarrow.parquet as pq
+import torch
+from inkling_lab.bundle_io import (
+    ANCHORS_ARROW_SCHEMA,
+    ATTN_SPANS_ARROW_SCHEMA,
+    EXPERT_FIRES_ARROW_SCHEMA,
+    query_anchor_tensors,
+    validate_unified_bundle,
+    write_unified_bundle,
+)
+
+rust_bdir = Path(sys.argv[2])
+py_bdir = Path(sys.argv[3])
+
+# (a) Validate Rust-written bundle 100% schema-for-schema:
+validate_unified_bundle(rust_bdir)
+assert pq.read_schema(rust_bdir / "anchors.parquet") == ANCHORS_ARROW_SCHEMA
+assert pq.read_schema(rust_bdir / "expert_fires.parquet") == EXPERT_FIRES_ARROW_SCHEMA
+assert pq.read_schema(rust_bdir / "attn_spans.parquet") == ATTN_SPANS_ARROW_SCHEMA
+
+res = query_anchor_tensors(
+    rust_bdir,
+    sql_query="SELECT anchor_id, parent_anchor_id, anchor_kind, h0_pass, phenomenon_tag FROM anchors ORDER BY anchor_id",
+)
+rows = res.anchors_table.to_pylist()
+assert [r["anchor_id"] for r in rows] == [0, 1, 2, 3], rows
+assert [r["parent_anchor_id"] for r in rows] == [None, 0, 1, 1], rows
+assert all(r["h0_pass"] is True for r in rows), rows
+assert tuple(res.tensors["mlp_in"].shape) == (4, 2, 8), res.tensors["mlp_in"].shape
+assert res.tensors["mlp_in"].dtype == torch.bfloat16
+
+# (b) Write canonical bundle from Python for Rust `load_hydrated_d1_bundle`:
+mlp = torch.tensor(
+    [[[0.5 * (a + 1) + 0.25 * s + 0.125 * c for c in range(6)] for s in range(2)] for a in range(2)],
+    dtype=torch.bfloat16,
+)
+resid = -mlp
+write_unified_bundle(
+    py_bdir,
+    anchors=[
+        {
+            "anchor_id": 0,
+            "parent_anchor_id": None,
+            "run_id": "py-run-1",
+            "task_id": "django__task-7",
+            "arm": "stock",
+            "habitat": "swe",
+            "actor_id": "root",
+            "role_stance": "coordinator",
+            "turn_seq": 0,
+            "anchor_kind": "opcode_cursor",
+            "tok_idx": 12,
+            "channel": "rg",
+            "exit_code": 0,
+            "mutated": False,
+            "bounced": False,
+            "kv_tokens": 128,
+            "orient_entropy_nats": 0.5,
+            "opcode_margin_logits": 3.0,
+            "v41_whitened_max_lag4_cos": 0.125,
+            "h0_pass": False,
+            "payload_preview": "rg foo",
+            "obs_preview": "hit",
+            "actor_path": "root",
+            "route_score_domain": "post_sigmoid_128",
+            "emitted_token_id": 200008,
+            "phenomenon_tag": "mech:cursor_probe",
+        },
+        {
+            "anchor_id": 1,
+            "parent_anchor_id": 0,
+            "run_id": "py-run-1",
+            "task_id": "django__task-7",
+            "arm": "exomonad",
+            "habitat": "swe",
+            "actor_id": "child-1",
+            "role_stance": "implementer",
+            "turn_seq": 1,
+            "anchor_kind": "post_probe_turn",
+            "tok_idx": 55,
+            "channel": "edit",
+            "exit_code": 0,
+            "mutated": True,
+            "bounced": False,
+            "kv_tokens": 512,
+            "h0_pass": True,
+            "payload_preview": "edit bar.py",
+            "obs_preview": "ok",
+        },
+    ],
+    mlp_in=mlp,
+    resid_post=resid,
+    site_visits=[35, 47],
+    expert_fires=[
+        {
+            "anchor_id": 0,
+            "visit_idx": 47,
+            "layer": 21,
+            "top8_ids": [8, 33],
+            "top8_weights": [4.0, 2.0],
+        }
+    ],
+    attn_spans=[
+        {
+            "anchor_id": 1,
+            "visit_idx": 47,
+            "head_id": 9,
+            "span_kind": "goal_clause_1",
+            "attn_mass": 0.375,
+        }
+    ],
+)
+"#;
+
+    let py_out = Command::new(&py_bin)
+        .args([
+            "-c",
+            py_interop_script,
+            &scripts_dir.to_string_lossy(),
+            &rust_bdir.to_string_lossy(),
+            &py_bdir.to_string_lossy(),
+        ])
+        .output()
+        .expect("run python bidirectional bundle interop");
+    assert!(
+        py_out.status.success(),
+        "bidirectional Python bundle check failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&py_out.stdout),
+        String::from_utf8_lossy(&py_out.stderr)
+    );
+
+    // ── (b) Load Python-written bundle via pure-Rust `load_hydrated_d1_bundle` ──
+    let (py_anchors, py_states) =
+        load_hydrated_d1_bundle(&py_bdir).expect("Rust load_hydrated_d1_bundle on Python bundle");
+    assert_eq!(py_anchors.len(), 2);
+    assert_eq!(py_anchors[0].anchor_kind, "opcode_cursor");
+    assert_eq!(py_anchors[0].emitted_token_id, Some(200008));
+    assert_eq!(
+        py_anchors[0].phenomenon_tag.as_deref(),
+        Some("mech:cursor_probe")
+    );
+    assert_eq!(py_anchors[1].arm, "exomonad");
+    assert_eq!(py_anchors[1].anchor_kind, "post_probe_digest");
+    assert_eq!(py_anchors[1].parent_anchor_id, Some(0));
+    assert_eq!(py_anchors[1].h0_pass, Some(true));
+
+    assert_eq!(py_states.n_anchors, 2);
+    assert_eq!(py_states.n_sites, 2);
+    assert_eq!(py_states.site_visits, vec![35, 47]);
+    assert_eq!(py_states.hidden_size, 6);
+    assert!((py_states.mlp_in_flat[0] - 0.5).abs() < 1e-3);
+    assert!((py_states.resid_post_flat[0] + 0.5).abs() < 1e-3);
+
+    let py_ef = read_d1_expert_fires_parquet(&py_bdir.join("expert_fires.parquet"))
+        .expect("read Python expert_fires.parquet");
+    assert_eq!(py_ef.len(), 1);
+    assert_eq!(py_ef[0].top8_ids, vec![8, 33, 255, 255, 255, 255, 255, 255]);
+    assert_eq!(
+        py_ef[0].top8_weights,
+        vec![4.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    );
+
+    let py_as = read_d1_attn_spans_parquet(&py_bdir.join("attn_spans.parquet"))
+        .expect("read Python attn_spans.parquet");
+    assert_eq!(py_as.len(), 1);
+    assert_eq!(py_as[0].span_kind, "goal_clause_1");
+    assert!((py_as[0].attn_mass - 0.375).abs() < 1e-6);
+
+    // ── Replay archive fail-closed security gates (path traversal, symlink escape, missing `.jj/`) ──
+    let write_raw_tar_gz = |dest: &Path, name: &[u8], entry_type: tar::EntryType, link: Option<&[u8]>| {
+        use std::io::Write as _;
+        let f = std::fs::File::create(dest).expect("create raw tar.gz");
+        let mut gz = flate2::write::GzEncoder::new(f, flate2::Compression::fast());
+        let mut hdr = tar::Header::new_gnu();
+        hdr.set_size(0);
+        hdr.set_mode(0o644);
+        hdr.set_entry_type(entry_type);
+        hdr.as_old_mut().name[..name.len()].copy_from_slice(name);
+        if let Some(lnk) = link {
+            hdr.as_old_mut().linkname[..lnk.len()].copy_from_slice(lnk);
+        }
+        hdr.set_cksum();
+        gz.write_all(hdr.as_bytes()).expect("write hdr");
+        gz.write_all(&[0u8; 1024]).expect("write eof");
+        gz.finish().expect("finish gz");
+    };
+
+    let parent_escape_tar = tmp.path().join("parent_escape.tar.gz");
+    write_raw_tar_gz(
+        &parent_escape_tar,
+        b"../escaped_file.txt\0",
+        tar::EntryType::Regular,
+        None,
+    );
+    let unpack_dst = tmp.path().join("unpack_dir").join("nested");
+    assert!(
+        restore_jj_replay_archive(&parent_escape_tar, &unpack_dst).is_err(),
+        "restore_jj_replay_archive must reject `../` path traversal"
+    );
+    assert!(!tmp.path().join("unpack_dir/escaped_file.txt").exists());
+
+    let symlink_escape_tar = tmp.path().join("symlink_escape.tar.gz");
+    write_raw_tar_gz(
+        &symlink_escape_tar,
+        b".jj/evil_link\0",
+        tar::EntryType::Symlink,
+        Some(b"../../etc/passwd\0"),
+    );
+    assert!(
+        restore_jj_replay_archive(&symlink_escape_tar, &unpack_dst).is_err(),
+        "restore_jj_replay_archive must reject escaping symlink targets"
+    );
+
+    let missing_jj_tar = tmp.path().join("missing_jj.tar.gz");
+    write_raw_tar_gz(
+        &missing_jj_tar,
+        b"README.md\0",
+        tar::EntryType::Regular,
+        None,
+    );
+    assert!(
+        restore_jj_replay_archive(&missing_jj_tar, &unpack_dst).is_err(),
+        "restore_jj_replay_archive must reject archives missing `.jj/`"
+    );
 }

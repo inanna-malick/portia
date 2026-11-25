@@ -38,9 +38,9 @@ pub use trace_deck::{
     extract_jj_milestones_from_turns, load_turn_records_from_jsonl_file,
     mine_visit41_siblings_at_turn, mine_visit41_siblings_at_turn_with_options,
     mine_visit41_siblings_at_turn_with_vault, persist_deflation_basis_safetensors,
-    read_deflation_basis_safetensors, resolve_bundle_io_script, visit41_site_coord,
-    write_episode_anchors_parquet, ExoEpisodeRow, GymTraceDeck, JjBisectOutcome, JjMilestoneNode,
-    MinedSiblingRollout, SiblingMiningReceipt, Visit41WhiteningSpec,
+    read_deflation_basis_safetensors, visit41_site_coord, write_episode_anchors_parquet,
+    ExoEpisodeRow, GymTraceDeck, JjBisectOutcome, JjMilestoneNode, MinedSiblingRollout,
+    SiblingMiningReceipt, Visit41WhiteningSpec,
 };
 pub use verifier::{
     ensure_cached_verifier_image, extract_ctrf_failed_tests, parse_verifier_reward_strict,

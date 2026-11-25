@@ -464,23 +464,10 @@ pub fn fork_flight_branch_at_turn<W: WorkerTransport + ?Sized>(
     } = state.target
     {
         let child_ws = branch_run_dir.join("workspace");
-        std::fs::create_dir_all(&child_ws)?;
-        let cp_out = std::process::Command::new("cp")
-            .args(["-a", &format!("{}/.", workspace_root.display()), &child_ws.to_string_lossy()])
-            .output()?;
-        if cp_out.status.success() && child_ws.join(".jj").is_dir() {
-            let restore_script = r#"
-JJ_BIN=""
-if command -v jj >/dev/null 2>&1; then JJ_BIN="jj";
-elif [ -x /opt/exo/bin/jj ]; then JJ_BIN="/opt/exo/bin/jj"; fi
-if [ -n "$JJ_BIN" ]; then
-  "$JJ_BIN" --config 'user.name="Exo"' --config 'user.email="exo@portia.local"' op restore --quiet -- "$1" || true
-fi
-"#;
-            let _ = std::process::Command::new("sh")
-                .args(["-c", restore_script, "exo-fork-restore", &rec.pre_turn_jj_op_id])
-                .current_dir(&child_ws)
-                .output();
+        crate::host_vcs::copy_dir_recursive_preserving_symlinks(workspace_root, &child_ws)?;
+        if child_ws.join(".jj").is_dir() {
+            crate::host_vcs::restore_local_jj_op_and_checkout(&child_ws, &rec.pre_turn_jj_op_id)
+                .map_err(|e| GymError::Io(std::io::Error::other(e)))?;
         }
         child_target = FlightTargetSpec::LocalWorkspace {
             workspace_root: child_ws,
@@ -885,13 +872,7 @@ pub async fn stop_flight_session<W: WorkerTransport + ?Sized>(
         } => {
             // Sync colocated local jj working copy to Git HEAD if `.jj` exists:
             if workspace_root.join(".jj").is_dir() {
-                let _ = std::process::Command::new("sh")
-                    .args([
-                        "-c",
-                        "if command -v jj >/dev/null 2>&1; then jj --config 'user.name=\"Exo\"' --config 'user.email=\"exo@portia.local\"' git export --quiet >/dev/null 2>&1 || true; fi",
-                    ])
-                    .current_dir(workspace_root)
-                    .status();
+                let _ = crate::host_vcs::snapshot_and_export_local_jj(workspace_root);
             }
             GymEpisodeFinalizer::new(
                 state.target.task_id(),
