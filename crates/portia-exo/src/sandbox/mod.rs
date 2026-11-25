@@ -20,8 +20,9 @@ pub use guest_exec::{
 };
 pub use guest_protocol::{
     ExecOutput, GuestBashRequest, GuestEnvelope, GuestExecPort, GuestOp, GuestOpReply,
-    GuestPythonReplRequest, GuestReplyEnvelope, PythonReplOutput, DEFAULT_BASH_MAX_INLINE_LINES,
-    DEFAULT_BASH_PREVIEW_EDGE_LINES, GUEST_PROTOCOL_VERSION, MAX_GUEST_FRAME_BYTES,
+    GuestPythonReplRequest, GuestReplyEnvelope, PythonReplOutput, VcsChildRebaseSpec, VcsGuestOp,
+    VcsGuestReply, DEFAULT_BASH_MAX_INLINE_LINES, DEFAULT_BASH_PREVIEW_EDGE_LINES,
+    GUEST_PROTOCOL_VERSION, MAX_GUEST_FRAME_BYTES,
 };
 pub use guest_wire::{
     decode_guest_frame, encode_guest_frame, read_guest_frame_async, write_guest_frame_async,

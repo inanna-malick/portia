@@ -1747,7 +1747,7 @@ async fn root_approach_a_and_b_auto_track_none_out_of_tree_pep660_and_posix_mode
     std::fs::remove_dir_all(&locked_dir).expect("rm locked_sub");
     assert!(
         chmod_bash_res.is_ok(),
-        "0000 directory during CaptureDirModes must never abort episode with HarnessInternalError: {chmod_bash_res:?}"
+        "0000 directory during JjSandbox snapshot must never abort episode with HarnessInternalError: {chmod_bash_res:?}"
     );
 
     sandbox
@@ -1758,4 +1758,395 @@ async fn root_approach_a_and_b_auto_track_none_out_of_tree_pep660_and_posix_mode
         .cleanup_child_workspace(&child_b, None)
         .await
         .expect("cleanup child_b");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pure_rust_git_unified_patch_passes_git_apply_check_across_moves_no_eol_and_binary_skips() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("patch_repo");
+    std::fs::create_dir_all(repo.join("src")).expect("mkdir src");
+
+    let initial_files: Vec<(&str, &[u8])> = vec![
+        ("src/lib.rs", b"pub fn answer() -> u32 {\n    41\n}\n"),
+        ("src/move_me.rs", b"pub const MOVED_TAG: &str = \"v1\";\n"),
+        ("obsolete.txt", b"delete this whole file\nline two\n"),
+        ("win_crlf.txt", b"first\r\nsecond = 10\r\nthird\r\n"),
+        ("had_eol.txt", b"line_a\nline_b_with_eol\n"),
+        ("lacked_eol.txt", b"line_a\nline_b_without_eol"),
+    ];
+    for (rel, content) in &initial_files {
+        let full = repo.join(rel);
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent).expect("mkdir parent");
+        }
+        std::fs::write(&full, content).expect("write initial file");
+    }
+
+    let run_git = |cwd: &Path, args: &[&str]| -> String {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@local")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@local")
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {args:?} in {} failed: {}",
+            cwd.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    run_git(&repo, &["init", "-q"]);
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-q", "-m", "base commit"]);
+    let base_rev = run_git(&repo, &["rev-parse", "HEAD"]);
+
+    let apply_target = tmp.path().join("apply_target");
+    copy_dir_recursive(&repo, &apply_target);
+
+    let sandbox = JjSandbox::init_or_attach(
+        InProcessGuestPort::new(&repo),
+        WorkspaceLease::default(),
+    )
+    .await
+    .expect("init_or_attach");
+
+    // 1. Modify `src/lib.rs` and `win_crlf.txt`.
+    std::fs::write(repo.join("src/lib.rs"), b"pub fn answer() -> u32 {\n    42\n}\n")
+        .expect("modify src/lib.rs");
+    std::fs::write(repo.join("win_crlf.txt"), b"first\r\nsecond = 99\r\nthird\r\n")
+        .expect("modify win_crlf.txt");
+
+    // 2. Delete `obsolete.txt` and move `src/move_me.rs` -> `src/moved/destination.rs`.
+    std::fs::remove_file(repo.join("obsolete.txt")).expect("rm obsolete.txt");
+    std::fs::remove_file(repo.join("src/move_me.rs")).expect("rm src/move_me.rs");
+    std::fs::create_dir_all(repo.join("src/moved")).expect("mkdir src/moved");
+    std::fs::write(
+        repo.join("src/moved/destination.rs"),
+        b"pub const MOVED_TAG: &str = \"v2_relocated\";\n",
+    )
+    .expect("write moved file");
+
+    // 3. Exercise all 3 missing-newline-at-EOF transitions + 0-byte added file + normal added file.
+    std::fs::write(repo.join("had_eol.txt"), b"line_a\nline_b_dropped_eol")
+        .expect("drop trailing newline");
+    std::fs::write(repo.join("lacked_eol.txt"), b"line_a\nline_b_gained_eol\n")
+        .expect("add trailing newline");
+    std::fs::write(repo.join("added_no_eol.txt"), b"fresh file without newline")
+        .expect("write added_no_eol.txt");
+    std::fs::write(repo.join("added_empty.txt"), b"").expect("write 0-byte file");
+    std::fs::write(repo.join("added_normal.rs"), b"pub const OK: bool = true;\n")
+        .expect("write added_normal.rs");
+
+    // 4. Track binary blob (NUL byte) and >1 MiB blob to prove unified patch generation skips both cleanly.
+    std::fs::create_dir_all(repo.join("assets")).expect("mkdir assets");
+    std::fs::write(repo.join("assets/icon.bin"), b"\x00\x89PNG\r\n\x1a\n\x00\x01")
+        .expect("write binary blob");
+    std::fs::write(repo.join("assets/oversized.txt"), vec![b'A'; 1024 * 1024 + 256])
+        .expect("write >1MiB blob");
+
+    let tracked_new = [
+        "src/moved/destination.rs",
+        "added_no_eol.txt",
+        "added_empty.txt",
+        "added_normal.rs",
+        "assets/icon.bin",
+        "assets/oversized.txt",
+    ]
+    .into_iter()
+    .map(|p| WorkspaceRelPath::new(p).expect("valid rel path"))
+    .collect::<Vec<_>>();
+    sandbox
+        .track_workspace_paths(&tracked_new)
+        .await
+        .expect("track_workspace_paths");
+
+    let patch = sandbox
+        .extract_git_patch_against_base()
+        .await
+        .expect("extract_git_patch_against_base");
+    assert!(
+        !patch.contains("assets/icon.bin") && !patch.contains("assets/oversized.txt"),
+        "binary NUL and >1MiB blobs must be omitted from text unified patch"
+    );
+    assert!(
+        patch.contains("\\ No newline at end of file"),
+        "missing-EOF-newline marker must be emitted: {patch}"
+    );
+
+    let patch_file = tmp.path().join("generated.patch");
+    std::fs::write(&patch_file, patch.as_bytes()).expect("write generated.patch");
+    let patch_arg = patch_file.to_str().expect("utf8 patch path");
+
+    // External `git apply --check` + `git apply` oracle on pristine `base_rev` repository!
+    run_git(&apply_target, &["apply", "--check", patch_arg]);
+    run_git(&apply_target, &["apply", patch_arg]);
+
+    assert_eq!(
+        std::fs::read(apply_target.join("src/lib.rs")).expect("lib.rs"),
+        b"pub fn answer() -> u32 {\n    42\n}\n"
+    );
+    assert_eq!(
+        std::fs::read(apply_target.join("win_crlf.txt")).expect("win_crlf.txt"),
+        b"first\r\nsecond = 99\r\nthird\r\n"
+    );
+    assert!(!apply_target.join("obsolete.txt").exists());
+    assert!(!apply_target.join("src/move_me.rs").exists());
+    assert_eq!(
+        std::fs::read(apply_target.join("src/moved/destination.rs")).expect("destination.rs"),
+        b"pub const MOVED_TAG: &str = \"v2_relocated\";\n"
+    );
+    assert_eq!(
+        std::fs::read(apply_target.join("had_eol.txt")).expect("had_eol.txt"),
+        b"line_a\nline_b_dropped_eol"
+    );
+    assert_eq!(
+        std::fs::read(apply_target.join("lacked_eol.txt")).expect("lacked_eol.txt"),
+        b"line_a\nline_b_gained_eol\n"
+    );
+    assert_eq!(
+        std::fs::read(apply_target.join("added_no_eol.txt")).expect("added_no_eol.txt"),
+        b"fresh file without newline"
+    );
+    assert_eq!(
+        std::fs::read(apply_target.join("added_empty.txt")).expect("added_empty.txt"),
+        b""
+    );
+    assert_eq!(
+        std::fs::read(apply_target.join("added_normal.rs")).expect("added_normal.rs"),
+        b"pub const OK: bool = true;\n"
+    );
+
+    // Also verify `diff_between_commits_filtered` excludes `OwnedPathSet` prefixes cleanly.
+    let head_eff = sandbox
+        .actor_effective_commit(&ActorId::root())
+        .await
+        .expect("actor_effective_commit");
+    let excluded = OwnedPathSet::Prefixes(BTreeSet::from([
+        WorkspaceRelPath::new("src/moved").expect("src/moved"),
+    ]));
+    let filtered_patch = sandbox
+        .diff_between_commits_filtered(&base_rev, &head_eff, &[excluded])
+        .await
+        .expect("diff_between_commits_filtered");
+    assert!(!filtered_patch.contains("src/moved/destination.rs"));
+    let filtered_file = tmp.path().join("filtered.patch");
+    std::fs::write(&filtered_file, filtered_patch.as_bytes()).expect("write filtered.patch");
+    let apply_filtered_target = tmp.path().join("apply_filtered_target");
+    copy_dir_recursive(&repo, &apply_filtered_target);
+    run_git(&apply_filtered_target, &["reset", "--hard", &base_rev]);
+    run_git(&apply_filtered_target, &["clean", "-fdx"]);
+    run_git(
+        &apply_filtered_target,
+        &["apply", "--check", filtered_file.to_str().expect("utf8")],
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chmod_0000_unreadable_dir_resilience_and_finalize_to_git_head_restores_gitignore() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("resilience_repo");
+    std::fs::create_dir_all(repo.join("src")).expect("mkdir src");
+    std::fs::create_dir_all(repo.join("frontend/node_modules/ui_kit")).expect("mkdir frontend nm");
+    std::fs::create_dir_all(repo.join("packages/web/node_modules/dep"))
+        .expect("mkdir nested packages nm");
+
+    let gitignore_bytes = b"*.log\nnode_modules/\n";
+    std::fs::write(repo.join(".gitignore"), gitignore_bytes).expect("write .gitignore");
+    std::fs::write(repo.join("src/app.py"), b"VALUE = 1\n").expect("write src/app.py");
+    std::fs::write(
+        repo.join("frontend/node_modules/ui_kit/index.js"),
+        b"export const SYMLINK_NM_HIT = 'alpha_ui';\n",
+    )
+    .expect("write frontend nm js");
+    std::fs::write(
+        repo.join("packages/web/node_modules/dep/mod.js"),
+        b"export const NESTED_NM_HIT = 'beta_dep';\n",
+    )
+    .expect("write nested nm js");
+
+    let run_git = |args: &[&str]| -> String {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@local")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@local")
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    run_git(&["init", "-q"]);
+    run_git(&["add", ".gitignore", "src/app.py"]);
+    run_git(&["commit", "-q", "-m", "initial commit with gitignore"]);
+    let base_rev = run_git(&["rev-parse", "HEAD"]);
+
+    let mut sandbox = JjSandbox::init_or_attach(
+        InProcessGuestPort::new(&repo),
+        WorkspaceLease::default(),
+    )
+    .await
+    .expect("init_or_attach");
+
+    // 1. Spawn child workspace and verify in-process `exec_rg` searches symlinked `*/node_modules`
+    // and `*/*/node_modules` directories cleanly (`ADR-02`).
+    let child_id = ActorId::new("impl/rg_nm").expect("actor id");
+    sandbox
+        .spawn_child_workspace(
+            &ActorId::root(),
+            &child_id,
+            WorkspaceLease {
+                actor_id: child_id.clone(),
+                owned_paths: OwnedPathSet::Unrestricted,
+                read_only: false,
+            },
+        )
+        .await
+        .expect("spawn child_id");
+    sandbox.select_actor(&child_id).expect("select child_id");
+
+    for (nm_dir, needle) in [
+        ("frontend/node_modules", "SYMLINK_NM_HIT"),
+        ("packages/web/node_modules", "NESTED_NM_HIT"),
+    ] {
+        let rg_nm = exec_rg(
+            &sandbox,
+            &RgRequest {
+                pat: needle.to_string(),
+                path: WorkspaceRelPath::new(nm_dir).expect("nm path"),
+                max_hits: 10,
+                offset: 0,
+                glob: None,
+                case_insensitive: false,
+                context_lines: 0,
+            },
+        )
+        .await
+        .expect("rg nm io")
+        .expect("rg nm model ok");
+        match rg_nm {
+            ExoToolOutcome::Ok {
+                rendered_wire_body, ..
+            } => assert!(
+                rendered_wire_body.contains(needle),
+                "expected {needle} in symlinked {nm_dir}: {rendered_wire_body}"
+            ),
+            other => panic!("expected Rg Ok on {nm_dir}, got {other:?}"),
+        }
+    }
+    sandbox.select_actor(&ActorId::root()).expect("select root");
+    sandbox
+        .cleanup_child_workspace(&child_id, None)
+        .await
+        .expect("cleanup child_id");
+
+    // 2. Create a readable untracked file + an unreadable `0000` directory and verify all 4
+    // workspace inspection calls succeed without `HarnessInternalError::JjFailure`.
+    std::fs::write(repo.join("visible_untracked.txt"), b"hello\n")
+        .expect("write visible_untracked.txt");
+    let locked_vault = repo.join("unreadable_0000_vault");
+    std::fs::create_dir_all(&locked_vault).expect("mkdir unreadable_0000_vault");
+    std::fs::write(locked_vault.join("secret.txt"), b"locked\n").expect("write secret");
+    std::fs::set_permissions(&locked_vault, std::fs::Permissions::from_mode(0o000))
+        .expect("chmod 0000 unreadable_0000_vault");
+
+    let digest_res = sandbox.tracked_tree_digest().await;
+    let changed_res = sandbox
+        .changed_paths_vs_comparison_base(&ActorId::root())
+        .await;
+    let eff_res = sandbox.actor_effective_commit(&ActorId::root()).await;
+    let untracked_res = sandbox.list_untracked_workspace_files().await;
+
+    // Always restore permissions before assertions so tempdir cleanup succeeds even on failure.
+    std::fs::set_permissions(&locked_vault, std::fs::Permissions::from_mode(0o755))
+        .expect("restore chmod 0755");
+    std::fs::remove_dir_all(&locked_vault).expect("remove unreadable_0000_vault");
+    std::fs::remove_file(repo.join("visible_untracked.txt")).expect("remove visible_untracked.txt");
+
+    assert!(digest_res.is_ok(), "tracked_tree_digest failed under 0000 dir: {digest_res:?}");
+    assert!(
+        changed_res.is_ok(),
+        "changed_paths_vs_comparison_base failed under 0000 dir: {changed_res:?}"
+    );
+    assert!(
+        eff_res.is_ok(),
+        "actor_effective_commit failed under 0000 dir: {eff_res:?}"
+    );
+    let untracked_paths =
+        untracked_res.expect("list_untracked_workspace_files failed under 0000 dir");
+    assert!(
+        untracked_paths
+            .iter()
+            .any(|p| p.as_str() == "visible_untracked.txt"),
+        "visible_untracked.txt must still be listed: {untracked_paths:?}"
+    );
+
+    // 3. Edit `src/app.py`, seal a checkpoint, remove `.gitignore` on disk after snapshot/commit,
+    // and verify `finalize_to_git_head` updates Git HEAD/index and restores `.gitignore`.
+    exec_edit(
+        &mut sandbox,
+        &EditRequest {
+            edits: NonEmptyVec::singleton(SingleFileEdit {
+                path: WorkspaceRelPath::new("src/app.py").expect("src/app.py"),
+                old: "VALUE = 1".to_string(),
+                new: "VALUE = 99".to_string(),
+                replace_all: false,
+            }),
+        },
+    )
+    .await
+    .expect("edit app.py io")
+    .expect("edit app.py ok");
+
+    exec_commit(
+        &mut sandbox,
+        TurnId(1),
+        &CommitRequest {
+            message: "bump VALUE to 99".to_string(),
+            verify_cmd: NonEmptyVec::from_head_tail(
+                "python3".to_string(),
+                ["-c".to_string(), "import sys; sys.exit(0)".to_string()],
+            ),
+        },
+    )
+    .await
+    .expect("commit app.py io")
+    .expect("commit app.py ok");
+
+    let finalized_sha = sandbox
+        .finalize_to_git_head()
+        .await
+        .expect("finalize_to_git_head");
+
+    let git_head_sha = run_git(&["rev-parse", "HEAD"]);
+    assert_eq!(git_head_sha, finalized_sha);
+    assert_ne!(git_head_sha, base_rev);
+    assert_eq!(
+        std::fs::read(repo.join(".gitignore")).expect("read .gitignore"),
+        gitignore_bytes
+    );
+    let porcelain = run_git(&["status", "--porcelain"]);
+    assert!(
+        porcelain.is_empty(),
+        "git status --porcelain must be clean after finalize_to_git_head, got: {porcelain:?}"
+    );
+    let git_diff = run_git(&["diff", "--binary", &base_rev, "HEAD"]);
+    assert!(
+        git_diff.contains("-VALUE = 1") && git_diff.contains("+VALUE = 99"),
+        "git diff <base> HEAD must reflect finalized commit: {git_diff}"
+    );
 }

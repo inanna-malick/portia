@@ -937,3 +937,136 @@ fn edit_returns_plus_minus_15_numbered_context_and_bash_spills_over_500_lines() 
         other => panic!("expected spilled CommandDone, got {other:?}"),
     }
 }
+
+#[test]
+fn in_process_rg_pagination_globs_binary_quit_and_4kib_line_clipping_hold() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ws = tmp.path();
+    std::fs::create_dir_all(ws.join("src")).expect("mkdir src");
+
+    // 1. Generated `.gen.rs`, normal `.rs`, binary file with NUL byte, and >4 KiB single-line file.
+    std::fs::write(
+        ws.join("src/keep.rs"),
+        b"fn alpha_target() {}\nfn beta_OTHER() {}\n",
+    )
+    .expect("write keep.rs");
+    std::fs::write(ws.join("src/skip.gen.rs"), b"fn alpha_target() {}\n")
+        .expect("write skip.gen.rs");
+    std::fs::write(ws.join("src/blob.bin"), b"alpha_target\x00binary_tail\n")
+        .expect("write blob.bin");
+    let long_line = format!("prefix alpha_target {}\n", "x".repeat(5_000));
+    std::fs::write(ws.join("src/long_line.rs"), long_line.as_bytes()).expect("write long_line.rs");
+
+    // Invalid regex -> `ModelVisibleToolError::InvalidRegex`.
+    let bad_re = portia_exo::sandbox::execute_guest_op(
+        ws,
+        GuestOp::Rg(RgRequest {
+            pat: "[unclosed_group".to_string(),
+            path: WorkspaceRelPath::root_dot(),
+            max_hits: 10,
+            offset: 0,
+            glob: None,
+            case_insensitive: false,
+            context_lines: 0,
+        }),
+    );
+    assert!(matches!(
+        bad_re,
+        GuestOpReply::ModelError(ModelVisibleToolError::InvalidRegex { .. })
+    ));
+
+    // Negative glob `!*.gen.rs` excludes `skip.gen.rs`, binary `blob.bin` quits on `\0`,
+    // and `long_line.rs` clips cleanly at 4 KiB!
+    let rg_filtered = portia_exo::sandbox::execute_guest_op(
+        ws,
+        GuestOp::Rg(RgRequest {
+            pat: "ALPHA_TARGET".to_string(),
+            path: WorkspaceRelPath::new("src").expect("src"),
+            max_hits: 20,
+            offset: 0,
+            glob: Some("!*.gen.rs".to_string()),
+            case_insensitive: true,
+            context_lines: 0,
+        }),
+    );
+    match rg_filtered {
+        GuestOpReply::RgDone {
+            formatted_matches,
+            match_count,
+            next_offset,
+        } => {
+            assert_eq!(match_count, 2, "matches: {formatted_matches}");
+            assert!(next_offset.is_none());
+            assert!(formatted_matches.contains("src/keep.rs:1:"));
+            assert!(formatted_matches.contains("src/long_line.rs:1:"));
+            assert!(!formatted_matches.contains("skip.gen.rs"));
+            assert!(!formatted_matches.contains("blob.bin"));
+            assert!(formatted_matches.contains("...[line truncated at 4096 of "));
+        }
+        other => panic!("expected RgDone, got {other:?}"),
+    }
+
+    // 2. `32 KiB` byte-budget pagination (`next_offset.is_some()` continuation).
+    let mut bulk = String::new();
+    for i in 0..220 {
+        bulk.push_str(&format!("PAGINATE_HIT_{i:04} {}\n", "p".repeat(240)));
+    }
+    std::fs::write(ws.join("src/bulk.txt"), bulk.as_bytes()).expect("write bulk.txt");
+
+    let page1 = portia_exo::sandbox::execute_guest_op(
+        ws,
+        GuestOp::Rg(RgRequest {
+            pat: "PAGINATE_HIT_".to_string(),
+            path: WorkspaceRelPath::new("src/bulk.txt").expect("bulk"),
+            max_hits: 500,
+            offset: 0,
+            glob: None,
+            case_insensitive: false,
+            context_lines: 0,
+        }),
+    );
+    let next_off = match page1 {
+        GuestOpReply::RgDone {
+            formatted_matches,
+            match_count,
+            next_offset,
+        } => {
+            assert!(
+                next_offset.is_some(),
+                "220 * ~260B > 32 KiB must paginate"
+            );
+            assert!(match_count > 0 && match_count < 220);
+            assert!(formatted_matches.contains("PAGINATE_HIT_0000"));
+            next_offset.expect("next_offset present on truncated RgDone")
+        }
+        other => panic!("expected truncated RgDone page1, got {other:?}"),
+    };
+
+    let page2 = portia_exo::sandbox::execute_guest_op(
+        ws,
+        GuestOp::Rg(RgRequest {
+            pat: "PAGINATE_HIT_".to_string(),
+            path: WorkspaceRelPath::new("src/bulk.txt").expect("bulk"),
+            max_hits: 500,
+            offset: next_off,
+            glob: None,
+            case_insensitive: false,
+            context_lines: 0,
+        }),
+    );
+    match page2 {
+        GuestOpReply::RgDone {
+            formatted_matches,
+            match_count,
+            ..
+        } => {
+            assert!(match_count > 0);
+            let expected_tag = format!("PAGINATE_HIT_{next_off:04}");
+            assert!(
+                formatted_matches.contains(&expected_tag),
+                "page2 must resume at {expected_tag}: {formatted_matches}"
+            );
+        }
+        other => panic!("expected RgDone page2, got {other:?}"),
+    }
+}

@@ -1,5 +1,5 @@
 //! Process-group `RunCommand` executor (`process_group(0)` + `killpg` `SIGKILL` reaper +
-//! `.exo_spill_*` large-output spill files) and directory-mode snapshot/restore (`ADR-09`).
+//! `.exo_spill_*` large-output spill files, `ADR-09`).
 
 use super::{
     build_augmented_path, exo_control_root_for_repo, lock_unpoisoned,
@@ -11,16 +11,14 @@ use crate::sandbox::guest_protocol::{ExecOutput, GuestBashRequest, GuestOpReply}
 use crate::types::WorkspaceRelPath;
 use nix::sys::signal::{killpg, Signal};
 use nix::unistd::Pid;
-use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{BufWriter, Read, Write};
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 static SPILL_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -28,14 +26,6 @@ static SPILL_COUNTER: AtomicU64 = AtomicU64::new(1);
 const POST_KILL_PIPE_JOIN_TIMEOUT: Duration = Duration::from_millis(200);
 const MAX_UNSPILLED_IN_MEMORY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SPILL_FILE_BYTES: usize = 256 * 1024 * 1024;
-
-type DirModeEntryList = Vec<(String, u32)>;
-type DirModeSnapshotTable = BTreeMap<String, DirModeEntryList>;
-
-fn dir_mode_store() -> &'static Mutex<DirModeSnapshotTable> {
-    static STORE: OnceLock<Mutex<DirModeSnapshotTable>> = OnceLock::new();
-    STORE.get_or_init(|| Mutex::new(BTreeMap::new()))
-}
 
 #[derive(Debug)]
 struct ActiveProcessEntry {
@@ -77,6 +67,10 @@ impl ActiveRunRegistry {
     pub(super) fn unregister_seq(&mut self, req_seq: u64) -> bool {
         self.by_seq.remove(&req_seq);
         self.cancelled_seqs.remove(&req_seq)
+    }
+
+    pub(super) fn is_cancelled(&self, req_seq: u64) -> bool {
+        self.cancelled_seqs.contains(&req_seq)
     }
 
     pub(super) fn cancel_seq(&mut self, target_seq: u64) {
@@ -703,130 +697,4 @@ pub(super) fn exec_bash_command_op(
     out.stdout_spilled_path = wrote_spill.then_some(spill_path_str);
     out.stderr_spilled_path = None;
     GuestOpReply::CommandDone(out)
-}
-
-fn collect_dir_modes_recursive(
-    base_dir: &Path,
-    current_dir: &Path,
-    out: &mut DirModeEntryList,
-) -> std::io::Result<()> {
-    let meta = std::fs::symlink_metadata(current_dir)?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return Ok(());
-    }
-    let rel = current_dir
-        .strip_prefix(base_dir)
-        .map(|p| {
-            let s = p.to_string_lossy();
-            if s.is_empty() {
-                ".".to_string()
-            } else {
-                s.into_owned()
-            }
-        })
-        .unwrap_or_else(|_| ".".to_string());
-    out.push((rel, meta.permissions().mode() & 0o7777));
-
-    let mut children = Vec::new();
-    let rd = match std::fs::read_dir(current_dir) {
-        Ok(r) => r,
-        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => return Ok(()),
-        Err(err) => return Err(err),
-    };
-    for entry_res in rd {
-        let entry = match entry_res {
-            Ok(e) => e,
-            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => continue,
-            Err(err) => return Err(err),
-        };
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if matches!(name.as_str(), ".git" | ".jj") {
-            continue;
-        }
-        if entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
-            children.push(entry.path());
-        }
-    }
-    children.sort();
-    for child in children {
-        collect_dir_modes_recursive(base_dir, &child, out)?;
-    }
-    Ok(())
-}
-
-fn resolve_dir_modes_root(ws_canon: &Path, root: &str) -> Result<PathBuf, GuestOpReply> {
-    let trimmed = root.trim();
-    if trimmed.is_empty() || trimmed == "." || Path::new(trimmed) == ws_canon {
-        return Ok(ws_canon.to_path_buf());
-    }
-    if Path::new(trimmed).is_absolute() {
-        let canon = Path::new(trimmed).canonicalize().map_err(|err| {
-            user_fs_io_error_reply("capture_dir_modes_root", Some(root.to_string()), &err)
-        })?;
-        if !canon.starts_with(ws_canon) {
-            return Err(GuestOpReply::ModelError(
-                ModelVisibleToolError::OutsideWorkspaceLease {
-                    path: root.to_string(),
-                },
-            ));
-        }
-        return Ok(canon);
-    }
-    let rel = WorkspaceRelPath::new(trimmed)
-        .map_err(|e| GuestOpReply::ModelError(ModelVisibleToolError::InvalidPath(e)))?;
-    resolve_existing_in_workspace_with_repo(ws_canon, None, &rel).map_err(GuestOpReply::ModelError)
-}
-
-pub(super) fn exec_capture_dir_modes(ws_canon: &Path, root: &str) -> GuestOpReply {
-    let base = match resolve_dir_modes_root(ws_canon, root) {
-        Ok(p) => p,
-        Err(reply) => return reply,
-    };
-    let mut entries = Vec::new();
-    if let Err(err) = collect_dir_modes_recursive(&base, &base, &mut entries) {
-        return user_fs_io_error_reply("capture_dir_modes", Some(root.to_string()), &err);
-    }
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
-
-    let mut hasher = Sha256::new();
-    for (rel, mode) in &entries {
-        hasher.update(rel.as_bytes());
-        hasher.update([0u8]);
-        hasher.update(mode.to_be_bytes());
-    }
-    let digest = hex::encode(hasher.finalize());
-    lock_unpoisoned(dir_mode_store()).insert(digest.clone(), entries);
-    GuestOpReply::DirModesCaptured { digest }
-}
-
-pub(super) fn exec_restore_dir_modes(ws_canon: &Path, root: &str, digest: &str) -> GuestOpReply {
-    let base = match resolve_dir_modes_root(ws_canon, root) {
-        Ok(p) => p,
-        Err(reply) => return reply,
-    };
-    let snapshot = lock_unpoisoned(dir_mode_store()).get(digest).cloned();
-    let Some(entries) = snapshot else {
-        return GuestOpReply::ModelError(ModelVisibleToolError::ToolExecutionIo {
-            op: "restore_dir_modes".to_string(),
-            path: Some(root.to_string()),
-            errno: None,
-            detail: format!("unknown directory-mode digest {digest:?}"),
-        });
-    };
-    for (rel, mode) in entries {
-        let dir_path = if rel == "." {
-            base.clone()
-        } else {
-            base.join(&rel)
-        };
-        if let Ok(meta) = std::fs::symlink_metadata(&dir_path) {
-            if meta.is_dir() && !meta.file_type().is_symlink() {
-                let perms = std::fs::Permissions::from_mode(mode);
-                if let Err(err) = std::fs::set_permissions(&dir_path, perms) {
-                    return user_fs_io_error_reply("restore_dir_modes_chmod", Some(rel), &err);
-                }
-            }
-        }
-    }
-    GuestOpReply::DirModesRestored
 }

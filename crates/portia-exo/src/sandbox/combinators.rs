@@ -50,70 +50,6 @@ fn unexpected_guest_reply(op_name: &'static str, reply: &GuestOpReply) -> Harnes
     }
 }
 
-async fn changed_paths_between_commits<P: GuestExecPort>(
-    sandbox: &JjSandbox<P>,
-    from_commit: &str,
-    to_commit: &str,
-) -> Result<Vec<WorkspaceRelPath>, HarnessInternalError> {
-    if from_commit == to_commit {
-        return Ok(Vec::new());
-    }
-    let reply = sandbox
-        .port()
-        .exec_guest_op(GuestOp::RunCommand {
-            program: "git".to_string(),
-            args: vec![
-                "-c".to_string(),
-                "core.quotePath=false".to_string(),
-                "diff".to_string(),
-                "--name-only".to_string(),
-                "-z".to_string(),
-                from_commit.to_string(),
-                to_commit.to_string(),
-            ],
-            cwd: ".".to_string(),
-            env: super::jj_dag::default_vcs_env(),
-            timeout_ms: 15_000,
-            spill_limit_bytes: 0,
-        })
-        .await?;
-
-    match reply {
-        GuestOpReply::CommandDone(out) if !out.timed_out && out.exit_code == Some(0) => {
-            let mut paths = Vec::new();
-            for raw_entry in out.stdout.split('\0') {
-                if !raw_entry.is_empty() {
-                    let rel = WorkspaceRelPath::new(raw_entry)
-                        .map_err(HarnessInternalError::RelPath)?;
-                    paths.push(rel);
-                }
-            }
-            Ok(paths)
-        }
-        GuestOpReply::CommandDone(out) => Err(HarnessInternalError::JjFailure {
-            op: std::borrow::Cow::Borrowed("git_diff_name_only"),
-            detail: format!(
-                "git diff --name-only -z failed (exit={:?}, timed_out={}): {}",
-                out.exit_code,
-                out.timed_out,
-                out.stderr.trim()
-            ),
-        }),
-        GuestOpReply::Handshaken { .. }
-        | GuestOpReply::EchoFrame { .. }
-        | GuestOpReply::ReadDone { .. }
-        | GuestOpReply::RgDone { .. }
-        | GuestOpReply::EditDone { .. }
-        | GuestOpReply::PythonDone(_)
-        | GuestOpReply::DirModesCaptured { .. }
-        | GuestOpReply::DirModesRestored
-        | GuestOpReply::Cancelled { .. }
-        | GuestOpReply::ShuttingDown
-        | GuestOpReply::ModelError(_)
-        | GuestOpReply::OsError { .. } => Err(unexpected_guest_reply("git_diff_name_only", &reply)),
-    }
-}
-
 /// Dispatch a single-workspace [`ExoToolCall`] against `sandbox` (`Fold` is evaluated purely over
 /// [`crate::dom::ContextTree`]; `Fork`, `MsgSubagent`, `MsgParent`, and `Escalate` are routed by
 /// `ActorScheduler`).
@@ -187,8 +123,7 @@ pub async fn exec_read<P: GuestExecPort>(
         | GuestOpReply::EditDone { .. }
         | GuestOpReply::PythonDone(_)
         | GuestOpReply::CommandDone(_)
-        | GuestOpReply::DirModesCaptured { .. }
-        | GuestOpReply::DirModesRestored
+        | GuestOpReply::Vcs(_)
         | GuestOpReply::Cancelled { .. }
         | GuestOpReply::ShuttingDown => return Err(unexpected_guest_reply("read", &reply)),
     };
@@ -261,8 +196,7 @@ pub async fn exec_rg<P: GuestExecPort>(
         | GuestOpReply::EditDone { .. }
         | GuestOpReply::PythonDone(_)
         | GuestOpReply::CommandDone(_)
-        | GuestOpReply::DirModesCaptured { .. }
-        | GuestOpReply::DirModesRestored
+        | GuestOpReply::Vcs(_)
         | GuestOpReply::Cancelled { .. }
         | GuestOpReply::ShuttingDown => return Err(unexpected_guest_reply("rg", &reply)),
     };
@@ -342,8 +276,7 @@ pub async fn exec_edit<P: GuestExecPort>(
         | GuestOpReply::RgDone { .. }
         | GuestOpReply::PythonDone(_)
         | GuestOpReply::CommandDone(_)
-        | GuestOpReply::DirModesCaptured { .. }
-        | GuestOpReply::DirModesRestored
+        | GuestOpReply::Vcs(_)
         | GuestOpReply::Cancelled { .. }
         | GuestOpReply::ShuttingDown => return Err(unexpected_guest_reply("edit", &reply)),
     };
@@ -422,8 +355,7 @@ pub async fn exec_bash_at_turn<P: GuestExecPort>(
         | GuestOpReply::RgDone { .. }
         | GuestOpReply::EditDone { .. }
         | GuestOpReply::PythonDone(_)
-        | GuestOpReply::DirModesCaptured { .. }
-        | GuestOpReply::DirModesRestored
+        | GuestOpReply::Vcs(_)
         | GuestOpReply::Cancelled { .. }
         | GuestOpReply::ShuttingDown => return Err(unexpected_guest_reply("bash", &reply)),
     };
@@ -442,12 +374,9 @@ pub async fn exec_bash_at_turn<P: GuestExecPort>(
 
     let mut touched_paths = Vec::new();
     if tracked_tree_mutated {
-        touched_paths = changed_paths_between_commits(
-            sandbox,
-            &digest_before.jj_commit_id,
-            &digest_after.jj_commit_id,
-        )
-        .await?;
+        touched_paths = sandbox
+            .changed_paths_between_commits(&digest_before.jj_commit_id, &digest_after.jj_commit_id)
+            .await?;
     }
 
     if !matches!(sandbox.lease().owned_paths, OwnedPathSet::Unrestricted) {
@@ -561,8 +490,7 @@ pub async fn exec_python_with_reset<P: GuestExecPort>(
         | GuestOpReply::RgDone { .. }
         | GuestOpReply::EditDone { .. }
         | GuestOpReply::CommandDone(_)
-        | GuestOpReply::DirModesCaptured { .. }
-        | GuestOpReply::DirModesRestored
+        | GuestOpReply::Vcs(_)
         | GuestOpReply::Cancelled { .. }
         | GuestOpReply::ShuttingDown => return Err(unexpected_guest_reply("python", &reply)),
     };
@@ -581,12 +509,9 @@ pub async fn exec_python_with_reset<P: GuestExecPort>(
 
     let mut touched_paths = Vec::new();
     if tracked_tree_mutated {
-        touched_paths = changed_paths_between_commits(
-            sandbox,
-            &digest_before.jj_commit_id,
-            &digest_after.jj_commit_id,
-        )
-        .await?;
+        touched_paths = sandbox
+            .changed_paths_between_commits(&digest_before.jj_commit_id, &digest_after.jj_commit_id)
+            .await?;
     }
 
     if !matches!(sandbox.lease().owned_paths, OwnedPathSet::Unrestricted) {

@@ -1,9 +1,10 @@
 //! Typed end-to-end guest RPC sum types (`0` `serde_json::Value` maps across `GuestExecPort`, `ADR-09`).
 
+use super::jj_dag::{ChildRebaseOutcome, TrackedTreeDigest};
 use crate::error::{HarnessInternalError, ModelVisibleToolError};
 use crate::types::{
-    ActorId, EditRequest, FileSpanExcerpt, NonEmptyVec, PythonRequest, ReadContinuation,
-    ReadRequest, RgRequest, WorkspaceRelPath,
+    ActorId, EditRequest, FileSpanExcerpt, NonEmptyVec, OwnedPathSet, PythonRequest,
+    ReadContinuation, ReadRequest, RgRequest, WorkspaceRelPath,
 };
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -129,6 +130,143 @@ pub struct GuestReplyEnvelope {
     pub reply: GuestOpReply,
 }
 
+/// Per-child rebase target specification inside [`VcsGuestOp::RebaseChildrenOntoScaffold`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VcsChildRebaseSpec {
+    pub child_actor: ActorId,
+    pub ws_dir: String,
+    pub bookmark: String,
+}
+
+/// Pure-Rust in-process `jj-lib` + `gix` + `similar` VCS operation dispatched over [`GuestOp::Vcs`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "vcs_op", content = "args", rename_all = "snake_case")]
+pub enum VcsGuestOp {
+    InitOrAttach {
+        bookmark: String,
+        explicit_base_git_rev: Option<String>,
+        root_slug: String,
+    },
+    TrackWorkspacePaths {
+        ws_dir: String,
+        paths: Vec<WorkspaceRelPath>,
+    },
+    ListUntrackedWorkspaceFiles {
+        ws_dir: String,
+    },
+    RemoveWorkspaceFiles {
+        ws_dir: String,
+        paths: Vec<WorkspaceRelPath>,
+    },
+    RestoreWorkspaceToCommit {
+        ws_dir: String,
+        commit_id: String,
+    },
+    TrackedTreeDigest {
+        ws_dir: String,
+        comparison_base_rev: String,
+    },
+    ChangedPathsVsBase {
+        ws_dir: String,
+        comparison_base_rev: String,
+    },
+    ChangedPathsBetweenCommits {
+        from_rev: String,
+        to_rev: String,
+    },
+    ActorEffectiveCommit {
+        ws_dir: String,
+    },
+    SealCheckpointCommit {
+        ws_dir: String,
+        message: String,
+        bookmark: String,
+    },
+    RewindWorkspace {
+        ws_dir: String,
+        target_commit_id: String,
+        bookmark: String,
+    },
+    RewindToOp {
+        jj_op_id: String,
+    },
+    SpawnChildWorkspace {
+        parent_dir: String,
+        slug: String,
+        bookmark: String,
+        ws_abs_dir: String,
+    },
+    CleanupChildWorkspace {
+        slug: String,
+        bookmark: String,
+        ws_dir: String,
+        abandon_commit_id: Option<String>,
+        delete_bookmark: bool,
+    },
+    WriteActorSpillFile {
+        slug: String,
+        clean_filename: String,
+        content: String,
+    },
+    RebaseChildrenOntoScaffold {
+        parent_commit: String,
+        children: Vec<VcsChildRebaseSpec>,
+    },
+    OctoMergeChildren {
+        parent_dir: String,
+        parent_bookmark: String,
+        child_commits: Vec<String>,
+        message: String,
+    },
+    DiffBetweenCommitsFiltered {
+        from_rev: String,
+        to_rev: String,
+        excluded_paths: Vec<OwnedPathSet>,
+    },
+    ExtractGitPatchAgainstBase {
+        base_git_rev: String,
+    },
+    FinalizeToGitHead,
+    CheckoutWorkspace {
+        actor_is_root: bool,
+        slug: String,
+        bookmark: String,
+        ws_abs_dir: String,
+    },
+}
+
+/// Typed reply returned by pure-Rust [`VcsGuestOp`] execution inside `portia-exo-guest` or [`super::InProcessGuestPort`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "vcs_reply", content = "data", rename_all = "snake_case")]
+pub enum VcsGuestReply {
+    Unit,
+    Initialized {
+        base_git_rev: String,
+        preserve_root_target_dir: bool,
+    },
+    Paths(Vec<WorkspaceRelPath>),
+    TreeDigest(TrackedTreeDigest),
+    CommitSha(String),
+    ChildSpawned {
+        scaffold_commit_id: String,
+        child_wc_commit_id: String,
+        jj_op_id: String,
+    },
+    ChildrenRebased(Vec<ChildRebaseOutcome>),
+    OctoMerged {
+        merge_commit_id: String,
+        pre_merge_op_id: String,
+        post_merge_op_id: String,
+        has_conflicts: bool,
+        conflicted_paths: Vec<WorkspaceRelPath>,
+    },
+    Patch(String),
+    Error {
+        op: String,
+        detail: String,
+    },
+}
+
 /// Typed operation executed inside the workspace root (`ADR-09`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", content = "payload", rename_all = "snake_case")]
@@ -152,16 +290,10 @@ pub enum GuestOp {
         timeout_ms: u64,
         spill_limit_bytes: usize,
     },
+    Vcs(VcsGuestOp),
     Scoped {
         cwd: String,
         op: Box<GuestOp>,
-    },
-    CaptureDirModes {
-        root: String,
-    },
-    RestoreDirModes {
-        root: String,
-        digest: String,
     },
     Cancel {
         target_seq: u64,
@@ -195,10 +327,7 @@ pub enum GuestOpReply {
     },
     PythonDone(PythonReplOutput),
     CommandDone(ExecOutput),
-    DirModesCaptured {
-        digest: String,
-    },
-    DirModesRestored,
+    Vcs(VcsGuestReply),
     Cancelled {
         target_seq: u64,
     },

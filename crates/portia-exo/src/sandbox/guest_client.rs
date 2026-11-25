@@ -268,8 +268,7 @@ impl ContainerGuestClient {
             | GuestOpReply::EditDone { .. }
             | GuestOpReply::PythonDone(_)
             | GuestOpReply::CommandDone(_)
-            | GuestOpReply::DirModesCaptured { .. }
-            | GuestOpReply::DirModesRestored
+            | GuestOpReply::Vcs(_)
             | GuestOpReply::Cancelled { .. }
             | GuestOpReply::ShuttingDown
             | GuestOpReply::ModelError(_)

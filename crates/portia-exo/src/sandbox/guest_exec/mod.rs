@@ -5,6 +5,7 @@ mod edit;
 mod python_repl;
 mod read_rg;
 mod run_cmd;
+mod vcs_jj;
 
 pub use self::edit::EDIT_CONTEXT_RADIUS_LINES;
 pub use self::read_rg::{
@@ -15,10 +16,8 @@ use self::edit::exec_edit_op;
 use self::python_repl::PythonReplSessionManager;
 pub(super) use self::python_repl::PEP660_SITECUSTOMIZE_PY;
 use self::read_rg::{exec_read_op, exec_rg_op, truncate_utf8_prefix};
-use self::run_cmd::{
-    exec_bash_command_op, exec_capture_dir_modes, exec_restore_dir_modes, exec_run_command_op,
-    ActiveRunRegistry,
-};
+use self::run_cmd::{exec_bash_command_op, exec_run_command_op, ActiveRunRegistry};
+use self::vcs_jj::exec_vcs_op;
 use super::guest_protocol::{
     GuestEnvelope, GuestExecPort, GuestOp, GuestOpReply, GuestReplyEnvelope,
     GUEST_PROTOCOL_VERSION,
@@ -674,7 +673,7 @@ fn execute_guest_op_scoped(
             canonical_workspace_root(workspace_root),
         ) {
             (Ok(primary_canon), Ok(ws_canon)) => {
-                exec_rg_op(&ws_canon, Some(&primary_canon), bins_dir, seq, registry, req)
+                exec_rg_op(&ws_canon, Some(&primary_canon), seq, registry, req)
             }
             (Err(reply), _) | (_, Err(reply)) => reply,
         },
@@ -734,22 +733,13 @@ fn execute_guest_op_scoped(
             ),
             (Err(reply), _) | (_, Err(reply)) => reply,
         },
-        GuestOp::CaptureDirModes { root } => match canonical_workspace_root(workspace_root) {
-            Ok(ws_canon) => {
+        GuestOp::Vcs(vcs_op) => match canonical_workspace_root(primary_repo_root) {
+            Ok(primary_canon) => {
                 let _guard = fs_write_lock.map(lock_unpoisoned);
-                exec_capture_dir_modes(&ws_canon, &root)
+                GuestOpReply::Vcs(exec_vcs_op(&primary_canon, vcs_op))
             }
             Err(reply) => reply,
         },
-        GuestOp::RestoreDirModes { root, digest } => {
-            match canonical_workspace_root(workspace_root) {
-                Ok(ws_canon) => {
-                    let _guard = fs_write_lock.map(lock_unpoisoned);
-                    exec_restore_dir_modes(&ws_canon, &root, &digest)
-                }
-                Err(reply) => reply,
-            }
-        }
         GuestOp::Cancel { target_seq } => {
             if let Some(reg) = registry {
                 lock_unpoisoned(reg).cancel_seq(target_seq);
@@ -915,8 +905,7 @@ pub fn run_guest_stdio_main() -> ExitCode {
             | GuestOp::PythonRepl(_)
             | GuestOp::BashCommand(_)
             | GuestOp::RunCommand { .. }
-            | GuestOp::CaptureDirModes { .. }
-            | GuestOp::RestoreDirModes { .. }) => {
+            | GuestOp::Vcs(_)) => {
                 let ws = workspace_root.clone();
                 let bins_clone = guest_bins_dir.clone();
                 let reg = Arc::clone(&registry);

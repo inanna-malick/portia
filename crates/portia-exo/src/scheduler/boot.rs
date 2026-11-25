@@ -955,8 +955,7 @@ pub async fn resolve_fold_pin_cache<P: GuestExecPort>(
             | GuestOpReply::EditDone { .. }
             | GuestOpReply::PythonDone(_)
             | GuestOpReply::CommandDone(_)
-            | GuestOpReply::DirModesCaptured { .. }
-            | GuestOpReply::DirModesRestored
+            | GuestOpReply::Vcs(_)
             | GuestOpReply::Cancelled { .. }
             | GuestOpReply::ShuttingDown => {}
         }
