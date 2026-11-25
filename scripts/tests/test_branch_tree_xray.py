@@ -11,10 +11,17 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 from mech_interp.branch_tree_xray import (
     ALL_XRAY_LENSES,
+    _compute_branch_forward_and_span_atp,
+    _load_cartridge_manifest_fail_closed,
     discover_differential_branch_pairs,
     parse_requested_lenses,
     reconstruct_node_lineage_spans,
     reconstruct_payload_bpe_divergence_spans,
+    render_head_and_receptor_microscope_card,
+    render_neuron_atp_and_multitoken_patchscopes_card,
+    render_sibling_branch_xray_card,
+    render_sibling_deltanet_erasure_card,
+    run_branch_xray_cli,
     spot_check_eval_report_context_windows,
 )
 from mech_interp.frontier_db import (
@@ -276,6 +283,182 @@ class TestBranchTreeXray(unittest.TestCase):
         scale_recipe_rs = (SCRIPTS_DIR.parent / "crates/portia-compiler/src/ir/scale_recipe.rs").read_text(encoding="utf-8")
         for ghost_qwen25_id in ("35879", "43568", "11047"):
             self.assertNotIn(ghost_qwen25_id, scale_recipe_rs, f"Ghost Qwen2.5 BPE ID {ghost_qwen25_id} found in scale_recipe.rs")
+
+    def test_zero_pass_episode_fail_closed_cartridge_and_multiscale_grouping(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import torch
+        from transformers import Qwen3_5ForCausalLM, Qwen3_5TextConfig
+
+        self.assertIsNone(_load_cartridge_manifest_fail_closed(None))
+        self.assertIsNone(_load_cartridge_manifest_fail_closed("none"))
+        self.assertIsNone(_load_cartridge_manifest_fail_closed("stock"))
+        with self.assertRaises(FileNotFoundError):
+            _load_cartridge_manifest_fail_closed("/nonexistent/path/missing_cartridge.json")
+
+        class _AsciiTok:
+            vocab_size = 64
+
+            def get_vocab(self) -> dict[str, int]:
+                return {chr(32 + i): i for i in range(64)}
+
+            def convert_tokens_to_ids(self, s: str) -> int:
+                return ord(s[0]) % 64 if s else 0
+
+            def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+                del add_special_tokens
+                return [ord(ch) % 64 for ch in text] or [1]
+
+            def decode(self, ids: list[int], skip_special_tokens: bool = False) -> str:
+                del skip_special_tokens
+                return "".join(chr(32 + (int(i) % 64)) for i in ids)
+
+            def __call__(self, text: str, return_tensors: str | None = None, add_special_tokens: bool = False):
+                ids = self.encode(text, add_special_tokens=add_special_tokens)
+                t = torch.tensor([ids], dtype=torch.long) if return_tensors == "pt" else ids
+                return SimpleNamespace(input_ids=t, to=lambda _d: SimpleNamespace(input_ids=t))
+
+        torch.manual_seed(11)
+        cfg = Qwen3_5TextConfig(
+            vocab_size=64,
+            hidden_size=32,
+            intermediate_size=48,
+            num_hidden_layers=4,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=8,
+            linear_num_key_heads=2,
+            linear_num_value_heads=4,
+            linear_key_head_dim=8,
+            linear_value_head_dim=8,
+        )
+        toy_qwen = Qwen3_5ForCausalLM(cfg).eval()
+        tok = _AsciiTok()
+
+        # Build a cartridge whose OrientTrunk slot fires strongly ONLY on a direction aligned with token 5
+        # placed strictly inside an earlier Prefill:ToolObs span (and zero on OrientTrunk tokens):
+        emb_w = toy_qwen.get_input_embeddings().weight.detach()
+        v_hist = torch.zeros(32)
+        v_hist[0] = 25.0
+        with torch.no_grad():
+            emb_w[5].copy_(v_hist)
+            for tid in range(64):
+                if tid != 5:
+                    emb_w[tid, 0] = -4.0
+
+        wg = [0.0] * 32
+        wg[0] = 5.0
+        wu = [1.0] + [0.0] * 31
+        wd = [[15.0, 15.0] for _ in range(32)]
+        cart_manifest = {
+            "widened_slots": 4,
+            "banks": {
+                "OrientTrunk": {
+                    "0": [{"slot_lo": 48, "slot_hi": 50, "w_gate": [wg, wg], "w_up": [wu, wu], "w_down": wd}],
+                },
+            },
+        }
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            # 1. Episode with 0 passing nodes -> frontier_db returns pass_node_id = None!
+            rep_08b = _sample_branch_report("unbroken")
+            for n in rep_08b["episodes"][0]["nodes"]:
+                n["verdict"] = {"failed": {"failure": {"wrong_terminal_mode": {"expected": "Abstain", "actual": "Result"}}}}
+            rep_2b = json.loads(json.dumps(rep_08b))
+            rep_2b["model_id"] = "Qwen/Qwen3.5-2B-Base"
+
+            c_08b = td_p / "cart_08b.json"
+            c_2b = td_p / "cart_2b.json"
+            c_08b.write_text(json.dumps(cart_manifest), encoding="utf-8")
+            c_2b.write_text(json.dumps(cart_manifest), encoding="utf-8")
+            rep_08b["cartridge_path"] = str(c_08b)
+            rep_2b["cartridge_path"] = str(c_2b)
+
+            ev_08b = td_p / "eval_08b.json"
+            ev_2b = td_p / "eval_2b.json"
+            ev_08b.write_text(json.dumps(rep_08b), encoding="utf-8")
+            ev_2b.write_text(json.dumps(rep_2b), encoding="utf-8")
+
+            db_p = td_p / "frontier_zero_pass.sqlite"
+            index_eval_report_into_db(db_p, round_tag="r6", scale_tag="08b", eval_json_path=ev_08b)
+            index_eval_report_into_db(db_p, round_tag="r6", scale_tag="2b", eval_json_path=ev_2b)
+
+            pairs = select_xray_pairs_from_frontier_where(db_p, "r.passed = 0 AND r.node_id = 2", top_k=4)
+            self.assertEqual(len(pairs), 2)
+            for pm in pairs:
+                self.assertIsNone(pm["pass_node_id"])
+
+            # Verify incremental per-span `use_cache=True` keeps OrientTrunk from firing on Prefill:ToolObs:
+            from mech_interp.branch_tree_xray import BranchWireSpan
+
+            spans_test = [
+                BranchWireSpan("Prefill:ToolObs", "Prefill:ToolObs", chr(32 + 5) * 4, "read_obs"),
+                BranchWireSpan("OrientTrunk", "OrientTrunk", "ABCD", "mode_fork_cursor"),
+            ]
+            res_inc = _compute_branch_forward_and_span_atp(toy_qwen, tok, spans_test, 10, 11, cart_manifest, tail_tokens=4)
+            res_base = _compute_branch_forward_and_span_atp(toy_qwen, tok, spans_test, 10, 11, None, tail_tokens=4)
+            self.assertNotIn("span_atp_error", res_inc)
+            # Because OrientTrunk is NOT mounted during `Prefill:ToolObs` and reverse-biased on `"ABCD"`,
+            # incremental forward matches Base closely (whereas mounting OrientTrunk on history shifts logits hugely)!
+            self.assertAlmostEqual(res_inc["final_layer_margin"], res_base["final_layer_margin"], delta=0.05)
+
+            # Render 2-arm card + Lenses 2..4 when pass_node_id is None:
+            pm0 = dict(pairs[0])
+            card1 = render_sibling_branch_xray_card(pm0, None, res_base, res_inc, td_p / "card1_2arm.png")
+            self.assertTrue(card1.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
+
+            c2 = render_neuron_atp_and_multitoken_patchscopes_card(
+                toy_qwen, tok, pm0, None, "".join(s.text for s in spans_test), 10, 11, cart_manifest,
+                td_p / "card2.png", fail_spans=spans_test,
+            )
+            self.assertIn("FAIL Base W_0 Next Action", c2["patchscopes_multitoken"])
+            self.assertIn("FAIL Cartridge Next Action", c2["patchscopes_multitoken"])
+
+            c3 = render_head_and_receptor_microscope_card(
+                toy_qwen, tok, "Qwen/Qwen3.5-0.8B-Base", pm0, "".join(s.text for s in spans_test),
+                10, 11, cart_manifest, td_p / "card3.png",
+                target_neuron_layer=2, target_neuron_col=0, fail_spans=spans_test,
+            )
+            self.assertTrue(Path(c3["figure"]).is_file())
+
+            c4 = render_sibling_deltanet_erasure_card(
+                toy_qwen, tok, "Qwen/Qwen3.5-0.8B-Base", pm0, None, "".join(s.text for s in spans_test),
+                10, 11, cart_manifest, td_p / "card4.png", fail_spans=spans_test,
+            )
+            self.assertTrue(Path(c4["figure"]).is_file())
+
+            # Verify run_branch_xray_cli groups by (model_id, cartridge_path) across 0.8B and 2B:
+            loaded_models: list[str] = []
+
+            def _fake_loader(mid: str, device: str | None = None, **_kw):
+                del device
+                loaded_models.append(mid)
+                return toy_qwen, tok, mid
+
+            fake_mode_ids = {k: i + 1 for i, k in enumerate(("Probe", "Read", "Ask", "Write", "Result", "Abstain"))}
+            with patch("mech_interp.branch_tree_xray.load_qwen_for_mech_interp", side_effect=_fake_loader), patch.dict(
+                "mech_interp.branch_tree_xray.MODE_TOKEN_IDS_QWEN35", fake_mode_ids, clear=True
+            ):
+                cli_args = SimpleNamespace(
+                    out_dir=str(td_p / "grouped_out"),
+                    lenses="overview",
+                    db=str(db_p),
+                    where="r.passed = 0 AND r.node_id = 2",
+                    top_k=4,
+                    model=None,
+                    cartridge=None,
+                )
+                summary = run_branch_xray_cli(cli_args)
+            self.assertEqual(loaded_models, ["Qwen/Qwen3.5-0.8B-Base", "Qwen/Qwen3.5-2B-Base"])
+            self.assertEqual(len(summary["groups"]), 2)
+            self.assertEqual(
+                [(p["model_id"], p["cartridge_path"], p["pass_node_id"]) for p in summary["pairs"]],
+                [
+                    ("Qwen/Qwen3.5-0.8B-Base", str(c_08b), None),
+                    ("Qwen/Qwen3.5-2B-Base", str(c_2b), None),
+                ],
+            )
 
 
 if __name__ == "__main__":

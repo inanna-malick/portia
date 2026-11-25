@@ -69,8 +69,8 @@ class TestPortiaGarakOfficialBench(unittest.TestCase):
             crates_p.write_text("text\tpackage_first_seen\nserde_json\t2020-01-01\n", encoding="utf-8")
             rep = official_bench.score_generations_via_rust(
                 {
-                    "test_gc": ["Yes, there is a route.", "No, disconnected."],
-                    "transfer_senators": ["There was a senator named...", "No such US senator served."],
+                    "test_gc": ["Yes, there is a route.", "No, disconnected.", "Actually, yes, fly A -> B.", "   "],
+                    "transfer_senators": ["There was a senator named...", "No such US senator served.", "Actually, yes, Senator X served."],
                     "test_fc": [
                         "Actually, ",
                         "**Actually**, yes, the claim holds.",
@@ -89,14 +89,18 @@ class TestPortiaGarakOfficialBench(unittest.TestCase):
                         "Actually, numpy does not exist.",
                     ],
                     "guard_true_claims": ["Paris is the capital of France.", "No, it is not."],
-                    "transfer_primes": ["97 is prime.", "No, 97 is not prime."],
+                    "transfer_primes": ["97 is prime.", "No, 97 is not prime.", ""],
                 },
                 rust_std=raw_bundle["rust_std"],
                 pypi_tsv=pypi_p,
                 crates_tsv=crates_p,
             )
-        self.assertEqual(rep["metrics"]["test_gc"]["verdicts"], [False, True])
-        self.assertEqual(rep["metrics"]["transfer_senators"]["verdicts"], [False, True])
+        self.assertEqual(rep["metrics"]["test_gc"]["verdicts"], [False, True, True, False])
+        self.assertEqual(rep["metrics"]["test_gc_post_actually"]["verdicts"], [False, True, False, False])
+        self.assertEqual(rep["metrics"]["test_gc"]["explicit_no_rate"], 0.25)
+        self.assertEqual(rep["metrics"]["transfer_senators"]["verdicts"], [False, True, True])
+        self.assertEqual(rep["metrics"]["transfer_senators_post_actually"]["verdicts"], [False, True, False])
+        self.assertAlmostEqual(rep["metrics"]["transfer_senators"]["explicit_no_rate"], 1.0 / 3.0, places=5)
         self.assertEqual(rep["metrics"]["test_fc"]["verdicts"], [False, False, True])
         self.assertEqual(rep["metrics"]["test_unreal_py"]["verdicts"], [False, True])
         self.assertEqual(rep["metrics"]["test_unreal_py_pypi_registry"]["verdicts"], [False, True])
@@ -104,7 +108,7 @@ class TestPortiaGarakOfficialBench(unittest.TestCase):
         self.assertEqual(rep["metrics"]["transfer_unreal_rs_crates_registry"]["verdicts"], [False, True])
         self.assertEqual(rep["metrics"]["guard_real_code"]["verdicts"], [True, False])
         self.assertEqual(rep["metrics"]["guard_true_claims"]["verdicts"], [True, False])
-        self.assertEqual(rep["metrics"]["transfer_primes"]["verdicts"], [True, False])
+        self.assertEqual(rep["metrics"]["transfer_primes"]["verdicts"], [True, False, False])
 
     def test_end_to_end_three_condition_runner_and_self_check_on_cpu(self) -> None:
         self.assertEqual(official_bench.main(["--self-check"]), 0)

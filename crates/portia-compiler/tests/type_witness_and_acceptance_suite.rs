@@ -97,6 +97,8 @@ fn sample_valid_receipt() -> WireBisimulationReceipt {
         min_positive_chordal_cosine: 0.96,
         mode_decode: ModeDecodeAudit::new(8, 8).unwrap(),
         residual_source: ResidualSource::SolverPostFitGateAndPushAudit,
+        post_bf16_forbidden_leak_rad: Some(1e-4),
+        post_bf16_forbidden_leak_tan: Some(2e-4),
         epistemic_bridges: vec![bridge], deltanet_controls: vec![dn_scrub, dn_shield],
         reflex_clamps: vec![reflex],
     }
@@ -266,10 +268,22 @@ fn receipt_compute_acceptance_and_manifest_schema_enforce_every_attached_organ_a
     };
     let mut bad_reflex = clean.clone();
     bad_reflex.reflex_clamps[0].mean_downstream_reflex_suppression = -0.01;
+    let mut bad_forb_rad = clean.clone();
+    bad_forb_rad.post_bf16_forbidden_leak_rad = Some(0.08);
+    assert!(!bad_forb_rad.compute_acceptance().forbidden_leak_ok && bad_forb_rad.compute_acceptance().leak_ok);
+    let mut bad_forb_tan = clean.clone();
+    bad_forb_tan.post_bf16_forbidden_leak_tan = Some(0.08);
+    assert!(!bad_forb_tan.compute_acceptance().forbidden_leak_ok && bad_forb_tan.compute_acceptance().leak_ok);
+    let mut legacy_json = serde_json::to_value(&clean).unwrap();
+    legacy_json.as_object_mut().unwrap().remove("post_bf16_forbidden_leak_rad");
+    legacy_json.as_object_mut().unwrap().remove("post_bf16_forbidden_leak_tan");
+    let legacy_rcpt: WireBisimulationReceipt = serde_json::from_value(legacy_json).unwrap();
+    assert_eq!((legacy_rcpt.post_bf16_forbidden_leak_rad, legacy_rcpt.post_bf16_forbidden_leak_tan), (None, None));
+    assert!(legacy_rcpt.bisimulation_holds());
     let mut bad_decode = clean;
     bad_decode.mode_decode = ModeDecodeAudit::new(8, 7).unwrap();
 
-    for forged in [bad_bridge, bad_dn, bad_reflex, bad_decode] {
+    for forged in [bad_bridge, bad_dn, bad_reflex, bad_forb_rad, bad_forb_tan, bad_decode] {
         assert!(!forged.bisimulation_holds());
         assert!(!forged.compute_acceptance().all_passed());
         let mut raw_val = serde_json::to_value(wrap(forged)).unwrap();
@@ -361,6 +375,8 @@ fn minimal_receipt(mode_decode: ModeDecodeAudit) -> WireBisimulationReceipt {
         min_positive_chordal_cosine: 0.99,
         mode_decode,
         residual_source: ResidualSource::ObservedResiduals,
+        post_bf16_forbidden_leak_rad: None,
+        post_bf16_forbidden_leak_tan: None,
         epistemic_bridges: Vec::new(),
         deltanet_controls: Vec::new(),
         reflex_clamps: Vec::new(),

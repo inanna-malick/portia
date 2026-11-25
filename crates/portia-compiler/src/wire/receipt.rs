@@ -153,6 +153,7 @@ pub struct ReceiptAcceptanceSummary {
     pub rows_ok: bool,
     pub gates_ok: bool,
     pub leak_ok: bool,
+    pub forbidden_leak_ok: bool,
     pub mode_decode_ok: bool,
     pub epistemic_bridges_ok: bool,
     pub deltanet_controls_ok: bool,
@@ -174,9 +175,21 @@ impl ReceiptAcceptanceSummary {
         self.rows_ok
             && self.gates_ok
             && self.leak_ok
+            && self.forbidden_leak_ok
             && self.mode_decode_ok
             && self.organs_passed()
     }
+}
+
+#[inline]
+#[must_use]
+pub(crate) fn forbidden_leak_ceiling_for_receipt(leak_ceiling: f64) -> f64 {
+    let dim_scale = if leak_ceiling.is_finite() && leak_ceiling > 0.0 {
+        (leak_ceiling / crate::wire::DEFAULT_SWIGLU_LEAK_CEILING).max(1.0)
+    } else {
+        1.0
+    };
+    crate::wire::DEFAULT_POST_BF16_FORBIDDEN_LEAK_CEILING * dim_scale
 }
 
 pub(crate) fn compute_receipt_acceptance(r: &WireBisimulationReceipt) -> ReceiptAcceptanceSummary {
@@ -208,6 +221,12 @@ pub(crate) fn compute_receipt_acceptance(r: &WireBisimulationReceipt) -> Receipt
         && r.leak_ceiling > 0.0
         && r.max_negative_swiglu_leak_l2.is_finite()
         && r.max_negative_swiglu_leak_l2 < r.leak_ceiling;
+    let forb_ceiling = forbidden_leak_ceiling_for_receipt(r.leak_ceiling);
+    let check_forb = |opt: Option<f64>| -> bool {
+        opt.is_none_or(|v| v.is_finite() && v >= 0.0 && v < forb_ceiling)
+    };
+    let forbidden_leak_ok = check_forb(r.post_bf16_forbidden_leak_rad)
+        && check_forb(r.post_bf16_forbidden_leak_tan);
     let mode_decode_ok = match r.mode_decode {
         ModeDecodeAudit::Unchecked => true,
         ModeDecodeAudit::Decoded(v) => v.matches() == v.checked(),
@@ -216,6 +235,7 @@ pub(crate) fn compute_receipt_acceptance(r: &WireBisimulationReceipt) -> Receipt
         rows_ok,
         gates_ok,
         leak_ok,
+        forbidden_leak_ok,
         mode_decode_ok,
         epistemic_bridges_ok: r
             .epistemic_bridges
@@ -250,10 +270,14 @@ struct WireBisimulationReceiptWire {
     #[serde(flatten)]
     mode_decode: ModeDecodeAudit,
     residual_source: ResidualSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    post_bf16_forbidden_leak_rad: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    post_bf16_forbidden_leak_tan: Option<f64>,
     #[serde(default)]
     bisimulation_holds: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    epistemic_bridges: Vec< crate::ir::EpistemicBridgeAudit>,
+    epistemic_bridges: Vec<crate::ir::EpistemicBridgeAudit>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     deltanet_controls: Vec<crate::solvers::deltanet::control::DeltaNetControlAudit>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -273,6 +297,8 @@ impl Serialize for WireBisimulationReceipt {
             min_positive_chordal_cosine: self.min_positive_chordal_cosine,
             mode_decode: self.mode_decode,
             residual_source: self.residual_source,
+            post_bf16_forbidden_leak_rad: self.post_bf16_forbidden_leak_rad,
+            post_bf16_forbidden_leak_tan: self.post_bf16_forbidden_leak_tan,
             bisimulation_holds: Some(self.bisimulation_holds()),
             epistemic_bridges: self.epistemic_bridges.clone(),
             deltanet_controls: self.deltanet_controls.clone(),
@@ -296,6 +322,8 @@ impl<'de> Deserialize<'de> for WireBisimulationReceipt {
             min_positive_chordal_cosine: wire.min_positive_chordal_cosine,
             mode_decode: wire.mode_decode,
             residual_source: wire.residual_source,
+            post_bf16_forbidden_leak_rad: wire.post_bf16_forbidden_leak_rad,
+            post_bf16_forbidden_leak_tan: wire.post_bf16_forbidden_leak_tan,
             epistemic_bridges: wire.epistemic_bridges,
             deltanet_controls: wire.deltanet_controls,
             reflex_clamps: wire.reflex_clamps,

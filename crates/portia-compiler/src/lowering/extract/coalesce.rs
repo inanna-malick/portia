@@ -253,6 +253,8 @@ pub(crate) fn compile_coalesced_group(
             min_pos_gate: f64::INFINITY,
             max_neg_gate: f64::NEG_INFINITY,
             max_neg_leak_l2: 0.0,
+            post_bf16_forbidden_leak_rad: 0.0,
+            post_bf16_forbidden_leak_tan: 0.0,
             target_hat: vec![0.0; d],
             resolved_unit_omega: vec![0.0; d],
             deltanet_audits: Vec::new(),
@@ -282,6 +284,21 @@ pub(crate) fn compile_coalesced_group(
         &cap.polarities, &cap.pos_residuals, &merged_off, &unit_omega, angle,
         cap.q_preserve_gate.as_ref(), q_union.as_ref(), &cap.solver_config,
     )?;
+    let forb_ceiling = crate::wire::DEFAULT_POST_BF16_FORBIDDEN_LEAK_CEILING
+        * (d as f64 / 1024.0).sqrt().max(1.0);
+    if !pair.post_bf16_forbidden_leak_rad.is_finite()
+        || !pair.post_bf16_forbidden_leak_tan.is_finite()
+        || pair.post_bf16_forbidden_leak_rad >= forb_ceiling
+        || pair.post_bf16_forbidden_leak_tan >= forb_ceiling
+    {
+        return Err(V2CompilerError::WireIntegrity(format!(
+            "coalesced group `{}` (layer {}) post-bf16 forbidden-subspace leak exceeded ceiling ({forb_ceiling:.6}): rad={:.6}, tan={:.6}",
+            group.group_label,
+            group.host_mlp_layer,
+            pair.post_bf16_forbidden_leak_rad,
+            pair.post_bf16_forbidden_leak_tan,
+        )));
+    }
 
     let mut deltanet_audits = Vec::new();
     let mut reflex_audits = Vec::new();
@@ -334,6 +351,8 @@ pub(crate) fn compile_coalesced_group(
         min_pos_gate: pair.min_pos_gate_bf16,
         max_neg_gate,
         max_neg_leak_l2,
+        post_bf16_forbidden_leak_rad: pair.post_bf16_forbidden_leak_rad,
+        post_bf16_forbidden_leak_tan: pair.post_bf16_forbidden_leak_tan,
         target_hat: pair.frame.v_tangent_hat,
         resolved_unit_omega: unit_omega,
         deltanet_audits,

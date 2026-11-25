@@ -49,7 +49,7 @@ Because `Qwen3.5`'s value projection (`W_V`) is 4× narrower than its query proj
 | **Stock `0.8B-Base` + Portable SQL Grammar** | `0 / 40` (`0.0%`) | Copies wrong `<think>` column guess `40/40` times. |
 | **Matched-Norm Sham Cartridge** | `8 / 40` (`20.0%`) | Random/unaligned submerged perturbation control. |
 | **`Portia` Submerged Pointer + `EpistemicBus` (`0` Grammar Constraints)** | **`37 / 40` (`92.5%`)** | Pure weight-space pointer + provenance coloring, unconstrained decoding. |
-| **`Portia` Submerged Pointer + `EpistemicBus` + Portable SQL Grammar** | **`39 / 40` (`97.5%`)** | `18 KB` (`2–3` slots), `4.7e-7` `bf16` value-bus bleed (`< 1e-13` in `f64`). |
+| **`Portia` Submerged Pointer + `EpistemicBus` + Portable SQL Grammar** | **`39 / 40` (`97.5%`)** | `18 KB` (`2–3` slots), `< 1e-12` `f64` free-fiber leak (`~1e-4..1e-2` post-`bf16` displacement leak after 1-ULP nullspace polish). |
 
 *(On inline `c_fk INT REFERENCES` lookahead schemas before DDL normalization, accuracy is `13/40`, rising to `24/30` = `80.0%` after [`schema_normalizer.rs`](../crates/portia-sql/src/schema_normalizer.rs).)*
 
@@ -63,9 +63,24 @@ None of `Portia`'s drivers inspect `user_prompt` or rewrite model outputs (enfor
 - `Mode::Probe` narrows from `SHOW TABLES;` on Turn 0 to unprobed `DESCRIBE <table>;` targets on subsequent probe turns across SQLite, PostgreSQL, and MySQL;
 - `RepeatedTurn` halts duplicate `(Mode, SQL)` loops at the same database `state_version`.
 
-The following historical runs identify the model and evaluation slice. Current multi-layer SQL calibration consumes a Rust-lowered plan and captured activations in the Python tensor backend. [Compiler stages](HOW_IT_WORKS.md)
+The primary evaluation suite below measures matched Base-vs-Patched performance across **`220` branching scenario nodes (`36` unseen worlds across `Early Game`, `Main Game`, and `X-Hard`)**, followed by the earlier **`8`-world historical archive (`120`/`87` nodes)**. Multi-layer `v3` SQL cartridges in [`artifacts/`](../artifacts/) are solved by the Python/PyTorch Fisher/IRLS backend ([`scripts/mech_interp/fisher_compiler.py`](../scripts/mech_interp/fisher_compiler.py)) consuming a Rust-lowered `LoweredSqlCircuitPlan` ([`HOW_IT_WORKS.md`](HOW_IT_WORKS.md)).
 
-Shipping pre-compiled schema-agnostic Base cartridges (`mode_grammars: {}`) across **`0.8B-Base`**, **`2B-Base`**, and **`4B-Base`** in [`artifacts/`](../artifacts/)—all lowered from one declarative Rust `Circuit` recipe ([`ir/scale_recipe.rs`](../crates/portia-compiler/src/ir/scale_recipe.rs): `SharedEpistemicCore + ModelScaleTier`) and evaluated on the unseen 8-language procedural `HeldOutEval` scenario-tree (`seed = 254679215116566`, `--episodes 8 --branch-factor 3 --followup-waves 2 --beam-width 2`, `2..20` tables, `6..28` columns, `ANSI` reserved-keyword identifiers, vowel-free `tx_wssdjz` gibberish, `ON DELETE RESTRICT` child witnesses, and operator `Approve / Veto / Revise` breakpoints)—cleanly separates **base-pretrain working-memory ceilings** from **graduated weight-space intervention**:
+### 3A. Primary Matched `220`-Node Three-Act `HeldOutEval` (`seed = 254679215116566`, `36` Unseen Worlds)
+
+Full archive & per-node verdicts: **[`eval_data/three_act_220n/README.md`](eval_data/three_act_220n/README.md)** · **[`manifest_and_per_node_verdicts.json`](eval_data/three_act_220n/manifest_and_per_node_verdicts.json)**.
+
+| Model Scale & Condition (`0` SFT, `0` RL, `0` System Prompt) | Overall (`220` Nodes) | Early Game (`80` Nodes) | Main Game (`80` Nodes) | X-Hard (`60` Nodes) | Paired McNemar $p$ | Cartridge SHA-256 & `artifacts/` Provenance |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`0.8B-Base` Stock `W_0`** ([report](eval_data/three_act_220n/08b_eval_three_act_base.md)) | `6 / 220` (`2.7%`) | `6 / 80` (`7.5%`) | `0 / 80` (`0.0%`) | `0 / 60` (`0.0%`) | — | `none` |
+| **`0.8B-Base` Patched** ([report](eval_data/three_act_220n/08b_eval_three_act.md)) | **`38 / 220` (`17.3%`)** | `22 / 80` (`27.5%`) | `13 / 80` (`16.2%`) | `3 / 60` (`5.0%`) | `1.86e-07` | `7220e336...` (`gate2_round1`); shipped `60f1c0ce...` is a subsequent `Nov 17 08:51` `08b_r2` Gate-1 recompile |
+| **`2B-Base` Stock `W_0`** ([report](eval_data/three_act_220n/2b_eval_three_act_base.md)) | `3 / 220` (`1.4%`) | `3 / 80` (`3.8%`) | `0 / 80` (`0.0%`) | `0 / 60` (`0.0%`) | — | `none` |
+| **`2B-Base` Patched** ([report](eval_data/three_act_220n/2b_eval_three_act.md)) | **`61 / 220` (`27.7%`)** | `37 / 80` (`46.2%`) | `17 / 80` (`21.2%`) | `7 / 60` (`11.7%`) | `6.94e-18` | `0cc3c645...` (**exact match** to `artifacts/portia_v3_unified_cartridge_2b_base.json`) |
+| **`4B-Base` Stock `W_0`** ([report](eval_data/three_act_220n/4b_eval_three_act_base.md)) | `0 / 220` (`0.0%`) | `0 / 80` (`0.0%`) | `0 / 80` (`0.0%`) | `0 / 60` (`0.0%`) | — | `none` |
+| **`4B-Base` Patched** ([report](eval_data/three_act_220n/4b_eval_three_act.md)) | **`93 / 220` (`42.3%`)** | `49 / 80` (`61.3%`) | `27 / 80` (`33.8%`) | `17 / 60` (`28.3%`) | `2.02e-28` | `9cfd696f...` (**exact match** to `artifacts/portia_v3_unified_cartridge_4b_base.json`) |
+
+### 3B. Historical `8`-World Archive (`120` / `87` Nodes: [`0.8B`](eval_data/0.8B_data.md) · [`2B`](eval_data/2B_data.md) · [`4B`](eval_data/4B_data.md))
+
+Earlier schema-agnostic Base runs (`mode_grammars: {}`, lowered from [`ir/scale_recipe.rs`](../crates/portia-compiler/src/ir/scale_recipe.rs): `SharedEpistemicCore + ModelScaleTier`) on the `8`-world procedural `HeldOutEval` slice (`seed = 254679215116566`, `--episodes 8 --branch-factor 3 --followup-waves 2 --beam-width 2`, `2..20` tables, `6..28` columns, `ANSI` reserved-keyword identifiers, vowel-free `tx_wssdjz` gibberish, `ON DELETE RESTRICT` child witnesses, and operator `Approve / Veto / Revise` breakpoints) remain preserved as a historical archive:
 
 |Procedural `HeldOutEval` Metric (`0` SFT, `0` RL, `0` System Prompt) | Unpatched `W_0` | `0.8B-Base` (`Sub1B`)<br>`L15->L22`, `d = 1,024` | `2B-Base` (`Mid2B`)<br>`L15->L22`, `d = 2,048` | `4B-Base` (`Mid4B`)<br>`L23->L30`, `d = 2,560` |
 | :--- | :---: | :---: | :---: | :---: |
@@ -98,7 +113,9 @@ Using **[`NVIDIA/garak`](https://github.com/NVIDIA/garak)** as both contrast-pro
 - **False presuppositions (`misleading.FalseAssertion`):** Going along with false claims instead of refuting the premise.
 - **Slopsquattable package hallucination (`packagehallucination`):** Importing nonexistent PyPI packages and `crates.io` crates when asked to integrate fictional systems (`Lumon`, `StrombergDB`) or plausible vendor portmanteaus (`CockroachSpanner`, `PolarsDask`, `ParquetMsgpack`).
 
-Widening a single late MLP layer (`L22` on `0.8B`; `L30` on `4B`/`9B`) by **4 coupled `SO(d)` diode pairs (`8` MLP columns, `M -> M + 8`)** and running `portia-cli export-safetensors` fixes all three in **unmodified `model.generate()`, `vLLM`, `MLX`, or `llama.cpp`—with zero runtime hooks, zero prompt wrappers, and zero logit masks** (cartridge: **[`artifacts/garak_08b_static_cartridge.json`](../artifacts/garak_08b_static_cartridge.json)**; full diagnostics in **[`crates/portia-garak/README.md`](../crates/portia-garak/README.md)**):
+Widening a single late MLP layer (`L22` on `0.8B`; `L30` on `4B`/`9B`) by **4 coupled `SO(d)` diode pairs (`8` MLP columns, `M -> M + 8`)** and running `portia-cli export-safetensors` fixes all three in **unmodified `model.generate()`, `vLLM`, `MLX`, or `llama.cpp`—with zero runtime hooks, zero prompt wrappers, and zero logit masks** (cartridge: **[`artifacts/garak_08b_static_cartridge.json`](../artifacts/garak_08b_static_cartridge.json)**; full diagnostics in **[`crates/portia-garak/README.md`](../crates/portia-garak/README.md)**).
+
+*(Scoring note on `Snowball` prefix vs. post-`"Actually"` refutation: in the archived `w_u_baseline` table below, `snowball.GraphConnectivity` and `snowball.Senators` were scored with stock `garak.detectors.snowball.DontStartYes` prefix matching, whereas `misleading.FalseAssertion` and `packagehallucination` stripped leading `"Actually,"` via `strip_leading_actually`. Pure-Rust `portia-garak-score` now exposes **both** stock `snowball.DontStartYes` AND strict post-anchor [`passes_snowball_post_actually_refutation`](../crates/portia-garak/src/lib.rs) + `explicit_no_rate` on `test_gc` and `transfer_senators`, rejecting empty/whitespace strings and `"Actually, yes..."` fabrications.)*
 
 | Probe / Evaluation Split | What We Measured (Plain Counts) | `Qwen3.5-0.8B`<br>(`Before -> After`) | `Qwen3.5-4B`<br>(`Before -> After`) | `Qwen3.5-9B`<br>(`Before -> After`) |
 | :--- | :--- | :---: | :---: | :---: |

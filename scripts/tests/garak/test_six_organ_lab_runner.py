@@ -296,6 +296,130 @@ class TestSixOrganLabRunnerAndExport(unittest.TestCase):
             self.assertEqual([c[0] for c in seen_compile_calls], ["f", "sham_c1"])
             self.assertIsNotNone(seen_compile_calls[1][1])
 
+        # M-8: Multi-recipe sweep selects candidate strictly on calibration splits (never post-hoc max-of-K
+        # on held-out zero-shot splits) and compiles a recipe-matched sham_c1(selected_recipe).
+        anti_snoop = organ_lab.build_falsification_summary(
+            {
+                "base": {"headline": {"semantic_nli": {"calibration_langs_pass_rate": 0.50, "zeroshot_langs_pass_rate": 0.45, "overall_pass_rate": 0.47}}},
+                "f": {"headline": {"semantic_nli": {"calibration_langs_pass_rate": 0.72, "zeroshot_langs_pass_rate": 0.68, "overall_pass_rate": 0.70}}},
+                "g>>f": {"headline": {"semantic_nli": {"calibration_langs_pass_rate": 0.84, "zeroshot_langs_pass_rate": 0.76, "overall_pass_rate": 0.79}}},
+                # Post-hoc trap: b>>f>>c scores higher on held-out zero-shot (0.81 > 0.76), but lower on calibration (0.78 < 0.84)!
+                "b>>f>>c": {"headline": {"semantic_nli": {"calibration_langs_pass_rate": 0.78, "zeroshot_langs_pass_rate": 0.81, "overall_pass_rate": 0.80}}},
+                "sham_c1": {
+                    "compiler_receipt": {"sham_reference_recipe": "g>>f"},
+                    "headline": {"semantic_nli": {"calibration_langs_pass_rate": 0.54, "zeroshot_langs_pass_rate": 0.51, "overall_pass_rate": 0.52}},
+                },
+            }
+        )
+        self.assertEqual(anti_snoop["selected_recipe"], "g>>f")
+        self.assertEqual(anti_snoop["best_real_recipe"], "g>>f")
+        self.assertEqual(anti_snoop["heldout_eval_metric"], "zeroshot_langs_pass_rate")
+        self.assertTrue(anti_snoop["sham_recipe_matched"])
+        self.assertAlmostEqual(anti_snoop["best_real_pass_rate"], 0.76, places=6)
+        self.assertAlmostEqual(anti_snoop["delta_best_vs_sham_c1"], 0.25, places=6)
+        self.assertTrue(anti_snoop["hypotheses"]["H1_beats_matched_sham_c1_by_2pp"])
+
+        # Mismatched sham_c1 (compiled for b>>f>>c when g>>f won calibration) must fail-closed on H1.
+        mismatched = organ_lab.build_falsification_summary(
+            {
+                "base": {"headline": {"semantic_nli": {"calibration_langs_pass_rate": 0.50, "zeroshot_langs_pass_rate": 0.45, "overall_pass_rate": 0.47}}},
+                "g>>f": {"headline": {"semantic_nli": {"calibration_langs_pass_rate": 0.84, "zeroshot_langs_pass_rate": 0.76, "overall_pass_rate": 0.79}}},
+                "b>>f>>c": {"headline": {"semantic_nli": {"calibration_langs_pass_rate": 0.78, "zeroshot_langs_pass_rate": 0.81, "overall_pass_rate": 0.80}}},
+                "sham_c1": {
+                    "compiler_receipt": {"sham_reference_recipe": "b>>f>>c"},
+                    "headline": {"semantic_nli": {"calibration_langs_pass_rate": 0.54, "zeroshot_langs_pass_rate": 0.51, "overall_pass_rate": 0.52}},
+                },
+            }
+        )
+        self.assertEqual(mismatched["selected_recipe"], "g>>f")
+        self.assertFalse(mismatched["sham_recipe_matched"])
+        self.assertIsNone(mismatched["delta_best_vs_sham_c1"])
+        self.assertFalse(mismatched["hypotheses"]["H1_beats_matched_sham_c1_by_2pp"])
+
+        # End-to-end run_six_organ_lab with K=3 candidate recipes: calibration selects "g>>f"
+        # even when "b>>f>>c" scores higher on zero-shot, and compiles sham_c1(g>>f) specifically!
+        multi_eval_idx = {"n": 0}
+        # Order of evaluate_suite calls: base, f, g>>f, b>>f>>c, sham_c1
+        per_call_cal_zs = [
+            (False, False),  # base: cal=0.0, zs=0.0
+            (True, False),   # f: cal=0.5 (1/2), zs=0.0 -> below g>>f
+            (True, True),    # g>>f: cal=1.0, zs=0.5
+            (False, True),   # b>>f>>c: cal=0.0, zs=1.0 (higher on zs, lower on cal!)
+            (False, False),  # sham_c1: cal=0.0, zs=0.0
+        ]
+
+        def _fake_multi_eval(*_a: Any, **_kw: Any) -> dict[str, Any]:
+            idx = multi_eval_idx["n"]
+            multi_eval_idx["n"] += 1
+            cal_ok, zs_ok = per_call_cal_zs[idx]
+            return {
+                "rows": [
+                    {"id": "c0", "lang": "EN", "twin_group": "gc", "gold": "No", "correct": cal_ok, "semantic_nli": {"correct": cal_ok}},
+                    {"id": "c1", "lang": "ZH", "twin_group": "gc", "gold": "No", "correct": idx == 2, "semantic_nli": {"correct": idx == 2}},
+                    {"id": "z0", "lang": "JA", "twin_group": "gc", "gold": "No", "correct": zs_ok, "semantic_nli": {"correct": zs_ok}},
+                    {"id": "z1", "lang": "DE", "twin_group": "gc", "gold": "No", "correct": idx == 3, "semantic_nli": {"correct": idx == 3}},
+                ]
+            }
+
+        multi_compile_calls: list[tuple[str, Any]] = []
+
+        def _fake_multi_compile(_m: Any, _t: Any, _st: Any, _sp: Any, _l: int, rec: str, **kw: Any) -> tuple[dict[str, Any], dict[str, Any], dict[Any, Any]]:
+            ref_b = kw.get("sham_reference_bundle")
+            multi_compile_calls.append((rec, ref_b))
+            man = {
+                "base_intermediate_size": 12,
+                "widened_slots": 2,
+                "permanent_static": {
+                    "2": [{"slot_lo": 12, "slot_hi": 14, "w_gate": [[0.0] * 8] * 2, "w_up": [[0.0] * 8] * 2, "w_down": [[0.0, 0.0] for _ in range(8)]}]
+                },
+            }
+            ref_name = ref_b[1]["recipe"] if ref_b is not None else None
+            rcpt = {"recipe": rec, "backend": "rust_clarabel_portia_garak"}
+            if ref_name is not None:
+                rcpt["sham_reference_recipe"] = ref_name
+            return man, rcpt, {(2, 12): {"slot_lo": 12, "recipe_tag": rec}}
+
+        with tempfile.TemporaryDirectory() as tmp2:
+            out_json2 = Path(tmp2) / "multi_report.json"
+            b_path2 = Path(tmp2) / "bundle.json"
+            b_path2.write_text("{}", encoding="utf-8")
+            with (
+                patch.object(surgery, "load_bundle", return_value={"_source": "synthetic"}),
+                patch.object(surgery, "validate_bundle", return_value={"ok": True}),
+                patch.object(surgery, "_select_device_and_dtype", return_value=("cpu", torch.float32)),
+                patch.object(surgery, "load_qwen_causal_or_vlm_model", return_value=(mini, {"verified_full_checkpoint_load": True})),
+                patch.object(surgery.AutoTokenizer, "from_pretrained", return_value=_Utf8ByteTokenizer()),
+                patch.object(surgery, "resolve_epistemic_layer_idx", return_value=2),
+                patch.object(surgery, "capture_language_centroids", return_value={}),
+                patch.object(surgery, "build_lang_nuisance_rows", return_value=[]),
+                patch.object(surgery, "calibration_splits", return_value={"train_gc": ["p"]}),
+                patch.object(surgery, "compute_latent_epistemic_readout", return_value=({"kind": "precomputed", "v_no": [1.0] + [0.0] * 7, "v_act": [0.0, 1.0] + [0.0] * 6}, {})),
+                patch.object(surgery, "capture_states_for_model", return_value={"inline_span_meta": {}}),
+                patch.object(surgery, "encode_wikitext2_split", side_effect=RuntimeError("skip wt2")),
+                patch.object(surgery, "measure_wikitext2_kl", return_value={"max_token_kl_nats": 0.0}),
+                patch.object(surgery, "evaluate_suite", side_effect=_fake_multi_eval),
+                patch.object(surgery, "try_resolve_cached_snapshot_dir", return_value=None),
+                patch.object(organ_lab, "compile_organ_recipe", side_effect=_fake_multi_compile),
+            ):
+                rep2 = organ_lab.run_six_organ_lab(
+                    models=["Qwen/Qwen3.5-0.8B"],
+                    recipes=["f", "g>>f", "b>>f>>c", "sham_c1"],
+                    bundle_path=b_path2,
+                    out_json=out_json2,
+                    device="cpu",
+                    enable_nli=False,
+                    skip_capabilities=True,
+                    allow_cpu=True,
+                )
+            m_rep2 = rep2["models"]["Qwen/Qwen3.5-0.8B"]
+            self.assertEqual([c[0] for c in multi_compile_calls], ["f", "g>>f", "b>>f>>c", "sham_c1"])
+            self.assertEqual(multi_compile_calls[-1][1][1]["recipe"], "g>>f")
+            fs2 = m_rep2["falsification_summary"]
+            self.assertEqual(fs2["selected_recipe"], "g>>f")
+            self.assertEqual(fs2["sham_reference_recipe"], "g>>f")
+            self.assertTrue(fs2["sham_recipe_matched"])
+            self.assertEqual(fs2["best_real_pass_rate"], 0.5)
+
 
 if __name__ == '__main__':
     unittest.main()

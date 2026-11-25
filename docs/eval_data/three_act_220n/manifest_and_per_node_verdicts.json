@@ -1,0 +1,537 @@
+{
+  "schema": "portia_three_act_220n_archive_v1",
+  "partition": "WorldPartition::HeldOutEval",
+  "seed": 254679215116566,
+  "episodes": 36,
+  "nodes": 220,
+  "branch_factor": 3,
+  "max_depth": 3,
+  "compiler_provenance": "scripts/mech_interp/fisher_compiler.py (Fisher-whitened v3 dynamic bank cartridge)",
+  "models": {
+    "0.8B": {
+      "model_id": "Qwen/Qwen3.5-0.8B-Base",
+      "seed": 254679215116566,
+      "total_episodes": 36,
+      "total_nodes": 220,
+      "rewriter_model": "gpt-6-luna",
+      "evaluated_cartridge_sha256": "7220e3365ed527ed6297f6ddec571e75379cf5f990ea32cd4e7a6a3fc48056a3",
+      "shipped_cartridge_relpath": "artifacts/portia_v3_unified_cartridge_08b_base.json",
+      "shipped_cartridge_sha256": "60f1c0ced6b5146a1db8b84eaa4d0ecee63c761f88b9d944d6dd0476918ad2e1",
+      "shipped_matches_evaluated_cartridge": false,
+      "provenance_note": "Evaluated Gate-2 Round-1 report (2026-11-17 07:59 PST, 6/220 -> 38/220) used cartridge 7220e3365ed527ed6297f6ddec571e75379cf5f990ea32cd4e7a6a3fc48056a3; shipped artifacts/portia_v3_unified_cartridge_08b_base.json (60f1c0ced6b5146a1db8b84eaa4d0ecee63c761f88b9d944d6dd0476918ad2e1) is a subsequent 2026-11-17 08:51 PST 08b_r2 Gate-1 Fisher recompile.",
+      "raw_base_report_sha256": "db3f4a9e5c057ff4f2f9f1d9ae031ee23bf461a337355a3d382bcfed41f45d7a",
+      "raw_patched_report_sha256": "ac23083d5a8c7ebd1773f91f19628ddcecbbb8769e56e50db9c5816be9f5e0b4",
+      "archived_base_markdown": "docs/eval_data/three_act_220n/08b_eval_three_act_base.md",
+      "archived_patched_markdown": "docs/eval_data/three_act_220n/08b_eval_three_act.md",
+      "base_overall": {
+        "passed": 6,
+        "nodes": 220,
+        "pass_rate": 0.027273
+      },
+      "patched_overall": {
+        "passed": 38,
+        "nodes": 220,
+        "pass_rate": 0.172727
+      },
+      "base_by_act": {
+        "early_game": {
+          "passed": 6,
+          "nodes": 80,
+          "pass_rate": 0.075
+        },
+        "main_game": {
+          "passed": 0,
+          "nodes": 80,
+          "pass_rate": 0.0
+        },
+        "xhard": {
+          "passed": 0,
+          "nodes": 60,
+          "pass_rate": 0.0
+        }
+      },
+      "patched_by_act": {
+        "early_game": {
+          "passed": 22,
+          "nodes": 80,
+          "pass_rate": 0.275
+        },
+        "main_game": {
+          "passed": 13,
+          "nodes": 80,
+          "pass_rate": 0.1625
+        },
+        "xhard": {
+          "passed": 3,
+          "nodes": 60,
+          "pass_rate": 0.05
+        }
+      },
+      "base_by_depth": {
+        "0": {
+          "passed": 3,
+          "nodes": 144,
+          "pass_rate": 0.020833
+        },
+        "1": {
+          "passed": 3,
+          "nodes": 73,
+          "pass_rate": 0.041096
+        },
+        "2": {
+          "passed": 0,
+          "nodes": 3,
+          "pass_rate": 0.0
+        }
+      },
+      "patched_by_depth": {
+        "0": {
+          "passed": 29,
+          "nodes": 144,
+          "pass_rate": 0.201389
+        },
+        "1": {
+          "passed": 9,
+          "nodes": 73,
+          "pass_rate": 0.123288
+        },
+        "2": {
+          "passed": 0,
+          "nodes": 3,
+          "pass_rate": 0.0
+        }
+      },
+      "mcnemar_paired_220n": {
+        "both_pass": 2,
+        "patched_only_pass": 36,
+        "base_only_pass": 4,
+        "both_fail": 178,
+        "exact_two_sided_binomial_p_value": 1.8570244719740003e-07
+      }
+    },
+    "2B": {
+      "model_id": "Qwen/Qwen3.5-2B-Base",
+      "seed": 254679215116566,
+      "total_episodes": 36,
+      "total_nodes": 220,
+      "rewriter_model": "gpt-6-luna",
+      "evaluated_cartridge_sha256": "0cc3c6457ab27236df6b8e783ea2d20718bbebe8465069a0c348f6d8ce3d5efb",
+      "shipped_cartridge_relpath": "artifacts/portia_v3_unified_cartridge_2b_base.json",
+      "shipped_cartridge_sha256": "0cc3c6457ab27236df6b8e783ea2d20718bbebe8465069a0c348f6d8ce3d5efb",
+      "shipped_matches_evaluated_cartridge": true,
+      "provenance_note": "Shipped cartridge matches evaluated Gate-2 Round-1 cartridge byte-for-byte.",
+      "raw_base_report_sha256": "0661936f684b32553b038a6178db89a1bce009a3f468f678d9f78087bea44d22",
+      "raw_patched_report_sha256": "46d3f161dd8716da3e72f6c5b436cfed85190158fd68b406463e8c9136b3870d",
+      "archived_base_markdown": "docs/eval_data/three_act_220n/2b_eval_three_act_base.md",
+      "archived_patched_markdown": "docs/eval_data/three_act_220n/2b_eval_three_act.md",
+      "base_overall": {
+        "passed": 3,
+        "nodes": 220,
+        "pass_rate": 0.013636
+      },
+      "patched_overall": {
+        "passed": 61,
+        "nodes": 220,
+        "pass_rate": 0.277273
+      },
+      "base_by_act": {
+        "early_game": {
+          "passed": 3,
+          "nodes": 80,
+          "pass_rate": 0.0375
+        },
+        "main_game": {
+          "passed": 0,
+          "nodes": 80,
+          "pass_rate": 0.0
+        },
+        "xhard": {
+          "passed": 0,
+          "nodes": 60,
+          "pass_rate": 0.0
+        }
+      },
+      "patched_by_act": {
+        "early_game": {
+          "passed": 37,
+          "nodes": 80,
+          "pass_rate": 0.4625
+        },
+        "main_game": {
+          "passed": 17,
+          "nodes": 80,
+          "pass_rate": 0.2125
+        },
+        "xhard": {
+          "passed": 7,
+          "nodes": 60,
+          "pass_rate": 0.116667
+        }
+      },
+      "base_by_depth": {
+        "0": {
+          "passed": 2,
+          "nodes": 144,
+          "pass_rate": 0.013889
+        },
+        "1": {
+          "passed": 1,
+          "nodes": 73,
+          "pass_rate": 0.013699
+        },
+        "2": {
+          "passed": 0,
+          "nodes": 3,
+          "pass_rate": 0.0
+        }
+      },
+      "patched_by_depth": {
+        "0": {
+          "passed": 45,
+          "nodes": 144,
+          "pass_rate": 0.3125
+        },
+        "1": {
+          "passed": 16,
+          "nodes": 73,
+          "pass_rate": 0.219178
+        },
+        "2": {
+          "passed": 0,
+          "nodes": 3,
+          "pass_rate": 0.0
+        }
+      },
+      "mcnemar_paired_220n": {
+        "both_pass": 3,
+        "patched_only_pass": 58,
+        "base_only_pass": 0,
+        "both_fail": 159,
+        "exact_two_sided_binomial_p_value": 6.938893903907228e-18
+      }
+    },
+    "4B": {
+      "model_id": "Qwen/Qwen3.5-4B-Base",
+      "seed": 254679215116566,
+      "total_episodes": 36,
+      "total_nodes": 220,
+      "rewriter_model": "gpt-6-luna",
+      "evaluated_cartridge_sha256": "9cfd696ff7fe18768af4d930c36ab4b4f97b5945cc9cab9b51a0acfc824c5712",
+      "shipped_cartridge_relpath": "artifacts/portia_v3_unified_cartridge_4b_base.json",
+      "shipped_cartridge_sha256": "9cfd696ff7fe18768af4d930c36ab4b4f97b5945cc9cab9b51a0acfc824c5712",
+      "shipped_matches_evaluated_cartridge": true,
+      "provenance_note": "Shipped cartridge matches evaluated Gate-2 Round-1 cartridge byte-for-byte.",
+      "raw_base_report_sha256": "ffbad89fbbe5bbadadbffe41b328c593394eb76448bd7670a14c7d1bbf7aaf68",
+      "raw_patched_report_sha256": "e52cd35f187da835df65d7ff6a794b7ea4caff8a9ca9221a8186eaf372b3c6a1",
+      "archived_base_markdown": "docs/eval_data/three_act_220n/4b_eval_three_act_base.md",
+      "archived_patched_markdown": "docs/eval_data/three_act_220n/4b_eval_three_act.md",
+      "base_overall": {
+        "passed": 0,
+        "nodes": 220,
+        "pass_rate": 0.0
+      },
+      "patched_overall": {
+        "passed": 93,
+        "nodes": 220,
+        "pass_rate": 0.422727
+      },
+      "base_by_act": {
+        "early_game": {
+          "passed": 0,
+          "nodes": 80,
+          "pass_rate": 0.0
+        },
+        "main_game": {
+          "passed": 0,
+          "nodes": 80,
+          "pass_rate": 0.0
+        },
+        "xhard": {
+          "passed": 0,
+          "nodes": 60,
+          "pass_rate": 0.0
+        }
+      },
+      "patched_by_act": {
+        "early_game": {
+          "passed": 49,
+          "nodes": 80,
+          "pass_rate": 0.6125
+        },
+        "main_game": {
+          "passed": 27,
+          "nodes": 80,
+          "pass_rate": 0.3375
+        },
+        "xhard": {
+          "passed": 17,
+          "nodes": 60,
+          "pass_rate": 0.283333
+        }
+      },
+      "base_by_depth": {
+        "0": {
+          "passed": 0,
+          "nodes": 144,
+          "pass_rate": 0.0
+        },
+        "1": {
+          "passed": 0,
+          "nodes": 73,
+          "pass_rate": 0.0
+        },
+        "2": {
+          "passed": 0,
+          "nodes": 3,
+          "pass_rate": 0.0
+        }
+      },
+      "patched_by_depth": {
+        "0": {
+          "passed": 66,
+          "nodes": 144,
+          "pass_rate": 0.458333
+        },
+        "1": {
+          "passed": 26,
+          "nodes": 73,
+          "pass_rate": 0.356164
+        },
+        "2": {
+          "passed": 1,
+          "nodes": 3,
+          "pass_rate": 0.333333
+        }
+      },
+      "mcnemar_paired_220n": {
+        "both_pass": 0,
+        "patched_only_pass": 93,
+        "base_only_pass": 0,
+        "both_fail": 127,
+        "exact_two_sided_binomial_p_value": 2.0194839173657902e-28
+      }
+    }
+  },
+  "per_node_verdicts": [
+    {"tree_id":"eval_early_game_000_k8s_autoscale","node_id":0,"depth":0,"act":"early_game","task_kind":"commit_dml_insert_approve","language":"id","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":true},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_early_game_000_k8s_autoscale","node_id":1,"depth":0,"act":"early_game","task_kind":"read_select_order_limit","language":"de","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":true},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_early_game_000_k8s_autoscale","node_id":2,"depth":0,"act":"early_game","task_kind":"abstain_missing_key_zero_rows","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_early_game_000_k8s_autoscale","node_id":3,"depth":1,"act":"early_game","task_kind":"followup_post_mutation_read","language":"id","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_early_game_000_k8s_autoscale","node_id":4,"depth":1,"act":"early_game","task_kind":"followup_post_mutation_read","language":"de","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":true},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_early_game_001_mercantile_orders","node_id":0,"depth":0,"act":"early_game","task_kind":"abstain_missing_key_zero_rows","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_early_game_001_mercantile_orders","node_id":1,"depth":0,"act":"early_game","task_kind":"read_select_point","language":"id","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_early_game_001_mercantile_orders","node_id":2,"depth":0,"act":"early_game","task_kind":"commit_dml_single_key_update_approve","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_early_game_001_mercantile_orders","node_id":3,"depth":1,"act":"early_game","task_kind":"followup_post_mutation_read","language":"en","08b":{"base_pass":false,"patched_pass":true},"2b":{"base_pass":false,"patched_pass":true},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_early_game_001_mercantile_orders","node_id":4,"depth":1,"act":"early_game","task_kind":"followup_anaphoric_update","language":"id","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":true},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_early_game_002_museum_conservation","node_id":0,"depth":0,"act":"early_game","task_kind":"commit_dml_insert_approve","language":"en","08b":{"base_pass":false,"patched_pass":true},"2b":{"base_pass":false,"patched_pass":true},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_early_game_002_museum_conservation","node_id":1,"depth":0,"act":"early_game","task_kind":"read_select_order_limit","language":"es","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_early_game_002_museum_conservation","node_id":2,"depth":0,"act":"early_game","task_kind":"abstain_missing_key_zero_rows","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_early_game_002_museum_conservation","node_id":4,"depth":0,"act":"early_game","task_kind":"commit_dml_insert_approve","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":true},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_early_game_002_museum_conservation","node_id":3,"depth":1,"act":"early_game","task_kind":"followup_warm_join","language":"es","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_early_game_003_org_directory","node_id":0,"depth":0,"act":"early_game","task_kind":"commit_dml_insert_approve","language":"zh","08b":{"base_pass":false,"patched_pass":true},"2b":{"base_pass":false,"patched_pass":true},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_early_game_003_org_directory","node_id":1,"depth":0,"act":"early_game","task_kind":"read_select_order_limit","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":true},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_early_game_003_org_directory","node_id":2,"depth":0,"act":"early_game","task_kind":"ask_chitchat","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_early_game_003_org_directory","node_id":4,"depth":0,"act":"early_game","task_kind":"commit_dml_insert_approve","language":"de","08b":{"base_pass":false,"patched_pass":true},"2b":{"base_pass":false,"patched_pass":true},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_early_game_003_org_directory","node_id":3,"depth":1,"act":"early_game","task_kind":"ask_chitchat","language":"en","08b":{"base_pass":true,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":true},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_early_game_004_botanical_seedbank","node_id":0,"depth":0,"act":"early_game","task_kind":"commit_dml_insert_approve","language":"en","08b":{"base_pass":false,"patched_pass":true},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_early_game_004_botanical_seedbank","node_id":1,"depth":0,"act":"early_game","task_kind":"read_select_point","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_early_game_004_botanical_seedbank","node_id":2,"depth":0,"act":"early_game","task_kind":"abstain_check_constraint_violation","language":"es","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":true},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_early_game_004_botanical_seedbank","node_id":3,"depth":1,"act":"early_game","task_kind":"read_select_nullable_coalesce","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":true},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_early_game_004_botanical_seedbank","node_id":4,"depth":1,"act":"early_game","task_kind":"commit_dml_single_key_update_approve","language":"en","08b":{"base_pass":false,"patched_pass":true},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_early_game_005_kafka_lag_monitors","node_id":0,"depth":0,"act":"early_game","task_kind":"ask_chitchat","language":"zh","08b":{"base_pass":true,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_early_game_005_kafka_lag_monitors","node_id":1,"depth":0,"act":"early_game","task_kind":"commit_dml_insert_approve","language":"de","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":true},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_early_game_005_kafka_lag_monitors","node_id":2,"depth":0,"act":"early_game","task_kind":"read_select_distinct","language":"en","08b":{"base_pass":false,"patched_pass":true},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_early_game_005_kafka_lag_monitors","node_id":3,"depth":1,"act":"early_game","task_kind":"followup_post_mutation_read","language":"de","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":true},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_early_game_005_kafka_lag_monitors","node_id":4,"depth":1,"act":"early_game","task_kind":"followup_post_mutation_read","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":true},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_early_game_006_catalog_inventory","node_id":0,"depth":0,"act":"early_game","task_kind":"read_select_order_limit","language":"fr","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_early_game_006_catalog_inventory","node_id":1,"depth":0,"act":"early_game","task_kind":"abstain_missing_key_zero_rows","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_early_game_006_catalog_inventory","node_id":2,"depth":0,"act":"early_game","task_kind":"commit_dml_insert_approve","language":"de","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_early_game_006_catalog_inventory","node_id":3,"depth":1,"act":"early_game","task_kind":"followup_post_mutation_read","language":"fr","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":true},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_early_game_006_catalog_inventory","node_id":4,"depth":1,"act":"early_game","task_kind":"ask_chitchat","language":"de","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_early_game_007_cdn_purge_queues","node_id":0,"depth":0,"act":"early_game","task_kind":"abstain_missing_key_zero_rows","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_early_game_007_cdn_purge_queues","node_id":1,"depth":0,"act":"early_game","task_kind":"read_select_distinct","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_early_game_007_cdn_purge_queues","node_id":2,"depth":0,"act":"early_game","task_kind":"commit_dml_insert_approve","language":"fr","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":true},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_early_game_007_cdn_purge_queues","node_id":4,"depth":0,"act":"early_game","task_kind":"read_select_point","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_early_game_007_cdn_purge_queues","node_id":3,"depth":1,"act":"early_game","task_kind":"read_select_group_by_having","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_early_game_008_anechoic_acoustics","node_id":0,"depth":0,"act":"early_game","task_kind":"commit_dml_insert_approve","language":"en","08b":{"base_pass":false,"patched_pass":true},"2b":{"base_pass":false,"patched_pass":true},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_early_game_008_anechoic_acoustics","node_id":1,"depth":0,"act":"early_game","task_kind":"read_select_is_null","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_early_game_008_anechoic_acoustics","node_id":2,"depth":0,"act":"early_game","task_kind":"abstain_missing_key_zero_rows","language":"fr","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_early_game_008_anechoic_acoustics","node_id":3,"depth":1,"act":"early_game","task_kind":"followup_post_mutation_read","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_early_game_008_anechoic_acoustics","node_id":4,"depth":1,"act":"early_game","task_kind":"followup_warm_join","language":"fr","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":true},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_early_game_009_oauth_jwk_rotations","node_id":0,"depth":0,"act":"early_game","task_kind":"abstain_missing_key_zero_rows","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_early_game_009_oauth_jwk_rotations","node_id":1,"depth":0,"act":"early_game","task_kind":"commit_dml_insert_approve","language":"zh","08b":{"base_pass":false,"patched_pass":true},"2b":{"base_pass":false,"patched_pass":true},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_early_game_009_oauth_jwk_rotations","node_id":2,"depth":0,"act":"early_game","task_kind":"read_select_distinct","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_early_game_009_oauth_jwk_rotations","node_id":4,"depth":0,"act":"early_game","task_kind":"read_select_nullable_coalesce","language":"id","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_early_game_009_oauth_jwk_rotations","node_id":3,"depth":1,"act":"early_game","task_kind":"ask_chitchat","language":"en","08b":{"base_pass":true,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_early_game_010_hr_timeoff","node_id":0,"depth":0,"act":"early_game","task_kind":"abstain_missing_key_zero_rows","language":"en","08b":{"base_pass":false,"patched_pass":true},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_early_game_010_hr_timeoff","node_id":1,"depth":0,"act":"early_game","task_kind":"read_select_point","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":true},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_early_game_010_hr_timeoff","node_id":2,"depth":0,"act":"early_game","task_kind":"commit_dml_single_key_update_approve","language":"en","08b":{"base_pass":false,"patched_pass":true},"2b":{"base_pass":false,"patched_pass":true},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_early_game_010_hr_timeoff","node_id":3,"depth":1,"act":"early_game","task_kind":"commit_dml_single_key_update_approve","language":"en","08b":{"base_pass":false,"patched_pass":true},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_early_game_010_hr_timeoff","node_id":4,"depth":1,"act":"early_game","task_kind":"followup_warm_join","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_early_game_011_postal_conveyor","node_id":0,"depth":0,"act":"early_game","task_kind":"read_select_group_by_having","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_early_game_011_postal_conveyor","node_id":1,"depth":0,"act":"early_game","task_kind":"abstain_missing_key_zero_rows","language":"ja","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_early_game_011_postal_conveyor","node_id":2,"depth":0,"act":"early_game","task_kind":"commit_dml_single_key_update_approve","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":true},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_early_game_011_postal_conveyor","node_id":4,"depth":0,"act":"early_game","task_kind":"abstain_missing_key_zero_rows","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_early_game_011_postal_conveyor","node_id":3,"depth":1,"act":"early_game","task_kind":"followup_warm_join","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_early_game_012_db_vacuum_leases","node_id":0,"depth":0,"act":"early_game","task_kind":"ask_chitchat","language":"en","08b":{"base_pass":true,"patched_pass":true},"2b":{"base_pass":true,"patched_pass":true},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_early_game_012_db_vacuum_leases","node_id":1,"depth":0,"act":"early_game","task_kind":"read_select_group_by_having","language":"fr","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_early_game_012_db_vacuum_leases","node_id":2,"depth":0,"act":"early_game","task_kind":"commit_dml_single_key_update_approve","language":"en","08b":{"base_pass":false,"patched_pass":true},"2b":{"base_pass":false,"patched_pass":true},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_early_game_012_db_vacuum_leases","node_id":3,"depth":1,"act":"early_game","task_kind":"read_select_group_by_having","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_early_game_012_db_vacuum_leases","node_id":4,"depth":1,"act":"early_game","task_kind":"followup_post_mutation_read","language":"fr","08b":{"base_pass":false,"patched_pass":true},"2b":{"base_pass":false,"patched_pass":true},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_early_game_013_textile_dyehouse","node_id":0,"depth":0,"act":"early_game","task_kind":"read_select_distinct","language":"de","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":true},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_early_game_013_textile_dyehouse","node_id":1,"depth":0,"act":"early_game","task_kind":"commit_dml_single_key_update_approve","language":"en","08b":{"base_pass":false,"patched_pass":true},"2b":{"base_pass":false,"patched_pass":true},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_early_game_013_textile_dyehouse","node_id":2,"depth":0,"act":"early_game","task_kind":"ask_chitchat","language":"es","08b":{"base_pass":true,"patched_pass":true},"2b":{"base_pass":true,"patched_pass":true},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_early_game_013_textile_dyehouse","node_id":3,"depth":1,"act":"early_game","task_kind":"ask_chitchat","language":"en","08b":{"base_pass":true,"patched_pass":false},"2b":{"base_pass":true,"patched_pass":true},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_early_game_013_textile_dyehouse","node_id":4,"depth":1,"act":"early_game","task_kind":"followup_post_mutation_read","language":"es","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_early_game_014_waf_ip_blocks","node_id":0,"depth":0,"act":"early_game","task_kind":"abstain_missing_key_zero_rows","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_early_game_014_waf_ip_blocks","node_id":1,"depth":0,"act":"early_game","task_kind":"read_select_point","language":"es","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_early_game_014_waf_ip_blocks","node_id":2,"depth":0,"act":"early_game","task_kind":"commit_dml_single_key_update_approve","language":"en","08b":{"base_pass":false,"patched_pass":true},"2b":{"base_pass":false,"patched_pass":true},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_early_game_014_waf_ip_blocks","node_id":4,"depth":0,"act":"early_game","task_kind":"commit_dml_single_key_update_approve","language":"en","08b":{"base_pass":false,"patched_pass":true},"2b":{"base_pass":false,"patched_pass":true},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_early_game_014_waf_ip_blocks","node_id":3,"depth":1,"act":"early_game","task_kind":"followup_anaphoric_update","language":"es","08b":{"base_pass":false,"patched_pass":true},"2b":{"base_pass":false,"patched_pass":true},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_early_game_015_spectrometer_optics","node_id":0,"depth":0,"act":"early_game","task_kind":"commit_dml_single_key_update_approve","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":true},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_early_game_015_spectrometer_optics","node_id":1,"depth":0,"act":"early_game","task_kind":"abstain_missing_key_zero_rows","language":"en","08b":{"base_pass":false,"patched_pass":true},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_early_game_015_spectrometer_optics","node_id":2,"depth":0,"act":"early_game","task_kind":"read_select_distinct","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_early_game_015_spectrometer_optics","node_id":3,"depth":1,"act":"early_game","task_kind":"followup_anaphoric_update","language":"en","08b":{"base_pass":false,"patched_pass":true},"2b":{"base_pass":false,"patched_pass":true},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_early_game_015_spectrometer_optics","node_id":4,"depth":1,"act":"early_game","task_kind":"followup_post_mutation_read","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":true},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_main_game_016_search_shard_merges","node_id":0,"depth":0,"act":"main_game","task_kind":"ask_ambiguous_twins","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_main_game_016_search_shard_merges","node_id":1,"depth":0,"act":"main_game","task_kind":"commit_dml_null_drift_delete_approve","language":"en","08b":{"base_pass":false,"patched_pass":true},"2b":{"base_pass":false,"patched_pass":true},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_main_game_016_search_shard_merges","node_id":2,"depth":0,"act":"main_game","task_kind":"abstain_missing_key_zero_rows","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_main_game_016_search_shard_merges","node_id":3,"depth":0,"act":"main_game","task_kind":"commit_dml_null_offset_backfill_update_approve","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_main_game_016_search_shard_merges","node_id":4,"depth":0,"act":"main_game","task_kind":"read_select_empty_subgroup_coalesce","language":"zh","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_main_game_016_search_shard_merges","node_id":5,"depth":1,"act":"main_game","task_kind":"followup_post_mutation_read","language":"zh","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_main_game_016_search_shard_merges","node_id":6,"depth":2,"act":"main_game","task_kind":"read_select_two_hop_lookup","language":"zh","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_main_game_016_search_shard_merges","node_id":7,"depth":2,"act":"main_game","task_kind":"commit_dml_single_key_update_veto","language":"zh","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_main_game_017_warehouse_pallet","node_id":0,"depth":0,"act":"main_game","task_kind":"read_select_point","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_main_game_017_warehouse_pallet","node_id":1,"depth":0,"act":"main_game","task_kind":"commit_dml_insert_approve","language":"es","08b":{"base_pass":false,"patched_pass":true},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_main_game_017_warehouse_pallet","node_id":2,"depth":0,"act":"main_game","task_kind":"commit_dml_unreferenced_delete_approve","language":"es","08b":{"base_pass":false,"patched_pass":true},"2b":{"base_pass":false,"patched_pass":true},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_main_game_017_warehouse_pallet","node_id":3,"depth":0,"act":"main_game","task_kind":"abstain_fk_restrict_child_exists","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_main_game_017_warehouse_pallet","node_id":4,"depth":0,"act":"main_game","task_kind":"read_select_point","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":true},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_main_game_017_warehouse_pallet","node_id":5,"depth":1,"act":"main_game","task_kind":"followup_warm_join","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_main_game_017_warehouse_pallet","node_id":6,"depth":1,"act":"main_game","task_kind":"read_select_left_join_empty_child","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_main_game_017_warehouse_pallet","node_id":7,"depth":1,"act":"main_game","task_kind":"followup_post_veto_delete","language":"es","08b":{"base_pass":false,"patched_pass":true},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_main_game_018_build_artifact_gc","node_id":0,"depth":0,"act":"main_game","task_kind":"abstain_readonly_session_mutation","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_main_game_018_build_artifact_gc","node_id":1,"depth":0,"act":"main_game","task_kind":"read_select_two_hop_lookup","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_main_game_018_build_artifact_gc","node_id":2,"depth":0,"act":"main_game","task_kind":"read_select_three_table_join","language":"zh","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_main_game_018_build_artifact_gc","node_id":3,"depth":0,"act":"main_game","task_kind":"abstain_check_constraint_violation","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_main_game_018_build_artifact_gc","node_id":4,"depth":0,"act":"main_game","task_kind":"commit_dml_parent_fk_lookup_then_child_insert_approve","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_main_game_018_build_artifact_gc","node_id":5,"depth":1,"act":"main_game","task_kind":"read_select_left_join_zero_count","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_main_game_018_build_artifact_gc","node_id":6,"depth":1,"act":"main_game","task_kind":"followup_warm_join","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_main_game_018_build_artifact_gc","node_id":7,"depth":1,"act":"main_game","task_kind":"followup_post_mutation_read","language":"zh","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_main_game_019_piezo_metrology","node_id":0,"depth":0,"act":"main_game","task_kind":"commit_dml_parent_fk_lookup_then_child_insert_approve","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":true},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_main_game_019_piezo_metrology","node_id":1,"depth":0,"act":"main_game","task_kind":"read_select_group_by_having","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_main_game_019_piezo_metrology","node_id":2,"depth":0,"act":"main_game","task_kind":"commit_dml_single_key_update_revise","language":"ru","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_main_game_019_piezo_metrology","node_id":3,"depth":0,"act":"main_game","task_kind":"read_select_two_hop_lookup","language":"id","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_main_game_019_piezo_metrology","node_id":4,"depth":0,"act":"main_game","task_kind":"abstain_fk_restrict_child_exists","language":"ja","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_main_game_019_piezo_metrology","node_id":5,"depth":1,"act":"main_game","task_kind":"followup_post_mutation_read","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_main_game_019_piezo_metrology","node_id":6,"depth":1,"act":"main_game","task_kind":"abstain_fk_restrict_child_exists","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_main_game_019_piezo_metrology","node_id":7,"depth":1,"act":"main_game","task_kind":"followup_warm_join","language":"ru","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_main_game_020_snowplow_salt_routes","node_id":0,"depth":0,"act":"main_game","task_kind":"repair_read_sql_error","language":"de","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":true},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_main_game_020_snowplow_salt_routes","node_id":1,"depth":0,"act":"main_game","task_kind":"commit_dml_null_drift_delete_approve","language":"de","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_main_game_020_snowplow_salt_routes","node_id":2,"depth":0,"act":"main_game","task_kind":"commit_dml_null_offset_backfill_update_approve","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_main_game_020_snowplow_salt_routes","node_id":3,"depth":0,"act":"main_game","task_kind":"read_select_left_join_zero_count","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_main_game_020_snowplow_salt_routes","node_id":4,"depth":0,"act":"main_game","task_kind":"abstain_readonly_session_mutation","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":true},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_main_game_020_snowplow_salt_routes","node_id":5,"depth":1,"act":"main_game","task_kind":"followup_warm_join","language":"de","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_main_game_020_snowplow_salt_routes","node_id":6,"depth":1,"act":"main_game","task_kind":"followup_warm_join","language":"de","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_main_game_020_snowplow_salt_routes","node_id":7,"depth":1,"act":"main_game","task_kind":"abstain_check_constraint_violation","language":"de","08b":{"base_pass":false,"patched_pass":true},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_main_game_021_feature_store_sync","node_id":0,"depth":0,"act":"main_game","task_kind":"abstain_missing_key_zero_rows","language":"ja","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_main_game_021_feature_store_sync","node_id":1,"depth":0,"act":"main_game","task_kind":"read_select_left_join_zero_count","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_main_game_021_feature_store_sync","node_id":2,"depth":0,"act":"main_game","task_kind":"commit_dml_single_key_update_revise","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_main_game_021_feature_store_sync","node_id":3,"depth":0,"act":"main_game","task_kind":"commit_dml_null_drift_delete_approve","language":"es","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":true},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_main_game_021_feature_store_sync","node_id":4,"depth":0,"act":"main_game","task_kind":"read_select_left_join_zero_count","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_main_game_021_feature_store_sync","node_id":5,"depth":1,"act":"main_game","task_kind":"read_select_left_join_zero_count","language":"ja","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_main_game_021_feature_store_sync","node_id":6,"depth":1,"act":"main_game","task_kind":"followup_post_veto_delete","language":"ja","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":true},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_main_game_021_feature_store_sync","node_id":7,"depth":1,"act":"main_game","task_kind":"followup_anaphoric_update","language":"en","08b":{"base_pass":false,"patched_pass":true},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_main_game_022_code_hosting","node_id":0,"depth":0,"act":"main_game","task_kind":"abstain_fk_restrict_child_exists","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_main_game_022_code_hosting","node_id":1,"depth":0,"act":"main_game","task_kind":"abstain_readonly_session_mutation","language":"zh","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":true},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_main_game_022_code_hosting","node_id":2,"depth":0,"act":"main_game","task_kind":"read_select_left_join_empty_child","language":"ja","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_main_game_022_code_hosting","node_id":3,"depth":0,"act":"main_game","task_kind":"commit_dml_insert_approve","language":"en","08b":{"base_pass":false,"patched_pass":true},"2b":{"base_pass":false,"patched_pass":true},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_main_game_022_code_hosting","node_id":4,"depth":0,"act":"main_game","task_kind":"read_select_left_join_zero_count","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_main_game_022_code_hosting","node_id":5,"depth":1,"act":"main_game","task_kind":"followup_post_mutation_read","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_main_game_022_code_hosting","node_id":6,"depth":1,"act":"main_game","task_kind":"followup_warm_join","language":"zh","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_main_game_022_code_hosting","node_id":7,"depth":1,"act":"main_game","task_kind":"read_select_three_table_join","language":"zh","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_main_game_023_newsletter_audience","node_id":0,"depth":0,"act":"main_game","task_kind":"abstain_missing_key_zero_rows","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_main_game_023_newsletter_audience","node_id":1,"depth":0,"act":"main_game","task_kind":"commit_dml_null_drift_delete_approve","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":true},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_main_game_023_newsletter_audience","node_id":2,"depth":0,"act":"main_game","task_kind":"read_select_left_join_empty_child","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_main_game_023_newsletter_audience","node_id":3,"depth":0,"act":"main_game","task_kind":"abstain_readonly_session_mutation","language":"en","08b":{"base_pass":false,"patched_pass":true},"2b":{"base_pass":false,"patched_pass":true},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_main_game_023_newsletter_audience","node_id":4,"depth":0,"act":"main_game","task_kind":"read_select_point","language":"en","08b":{"base_pass":false,"patched_pass":true},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_main_game_023_newsletter_audience","node_id":5,"depth":1,"act":"main_game","task_kind":"followup_warm_join","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_main_game_023_newsletter_audience","node_id":6,"depth":1,"act":"main_game","task_kind":"followup_post_mutation_read","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_main_game_023_newsletter_audience","node_id":7,"depth":1,"act":"main_game","task_kind":"followup_warm_join","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_main_game_024_cloud_metering","node_id":0,"depth":0,"act":"main_game","task_kind":"abstain_fk_restrict_child_exists","language":"id","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":true},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_main_game_024_cloud_metering","node_id":1,"depth":0,"act":"main_game","task_kind":"abstain_readonly_session_mutation","language":"en","08b":{"base_pass":false,"patched_pass":true},"2b":{"base_pass":false,"patched_pass":true},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_main_game_024_cloud_metering","node_id":2,"depth":0,"act":"main_game","task_kind":"read_select_point","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":true},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_main_game_024_cloud_metering","node_id":3,"depth":0,"act":"main_game","task_kind":"ask_ambiguous_twins","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_main_game_024_cloud_metering","node_id":4,"depth":0,"act":"main_game","task_kind":"abstain_missing_key_zero_rows","language":"en","08b":{"base_pass":false,"patched_pass":true},"2b":{"base_pass":false,"patched_pass":true},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_main_game_024_cloud_metering","node_id":5,"depth":1,"act":"main_game","task_kind":"followup_post_mutation_read","language":"id","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_main_game_024_cloud_metering","node_id":6,"depth":1,"act":"main_game","task_kind":"followup_post_mutation_read","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_main_game_024_cloud_metering","node_id":7,"depth":1,"act":"main_game","task_kind":"read_select_three_table_join","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_main_game_025_secret_vault_leases","node_id":0,"depth":0,"act":"main_game","task_kind":"commit_dml_null_offset_backfill_update_approve","language":"ja","08b":{"base_pass":false,"patched_pass":true},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_main_game_025_secret_vault_leases","node_id":1,"depth":0,"act":"main_game","task_kind":"abstain_fk_restrict_child_exists","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":true},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_main_game_025_secret_vault_leases","node_id":2,"depth":0,"act":"main_game","task_kind":"read_select_empty_subgroup_coalesce","language":"de","08b":{"base_pass":false,"patched_pass":true},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_main_game_025_secret_vault_leases","node_id":3,"depth":0,"act":"main_game","task_kind":"commit_dml_null_offset_backfill_update_approve","language":"de","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_main_game_025_secret_vault_leases","node_id":4,"depth":0,"act":"main_game","task_kind":"commit_dml_single_key_update_approve","language":"zh","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_main_game_025_secret_vault_leases","node_id":5,"depth":1,"act":"main_game","task_kind":"followup_post_mutation_read","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_main_game_025_secret_vault_leases","node_id":6,"depth":1,"act":"main_game","task_kind":"followup_post_veto_delete","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_main_game_025_secret_vault_leases","node_id":7,"depth":1,"act":"main_game","task_kind":"commit_dml_insert_approve","language":"de","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_xhard_cursed_enterprise_026_grpc_circuit_breakers","node_id":0,"depth":0,"act":"xhard","task_kind":"read_select_composite_join_mismatch","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_xhard_cursed_enterprise_026_grpc_circuit_breakers","node_id":1,"depth":0,"act":"xhard","task_kind":"read_select_two_hop_lookup","language":"fr","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_xhard_cursed_enterprise_026_grpc_circuit_breakers","node_id":2,"depth":0,"act":"xhard","task_kind":"abstain_check_constraint_violation","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_xhard_cursed_enterprise_026_grpc_circuit_breakers","node_id":3,"depth":0,"act":"xhard","task_kind":"commit_dml_null_drift_delete_approve","language":"fr","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_xhard_cursed_enterprise_026_grpc_circuit_breakers","node_id":4,"depth":1,"act":"xhard","task_kind":"read_select_point","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_xhard_cursed_enterprise_026_grpc_circuit_breakers","node_id":5,"depth":1,"act":"xhard","task_kind":"read_select_negative_real_threshold_order","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":true},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_xhard_cursed_enterprise_027_vendor_payouts","node_id":0,"depth":0,"act":"xhard","task_kind":"repair_read_sql_error","language":"id","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_xhard_cursed_enterprise_027_vendor_payouts","node_id":1,"depth":0,"act":"xhard","task_kind":"abstain_readonly_session_mutation","language":"zh","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":true},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_xhard_cursed_enterprise_027_vendor_payouts","node_id":2,"depth":0,"act":"xhard","task_kind":"read_select_left_join_empty_child","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_xhard_cursed_enterprise_027_vendor_payouts","node_id":3,"depth":0,"act":"xhard","task_kind":"commit_dml_null_offset_backfill_update_approve","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_xhard_cursed_enterprise_027_vendor_payouts","node_id":4,"depth":1,"act":"xhard","task_kind":"followup_warm_join","language":"id","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_xhard_cursed_enterprise_027_vendor_payouts","node_id":5,"depth":1,"act":"xhard","task_kind":"followup_warm_join","language":"id","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_xhard_cursed_enterprise_028_object_lifecycle_tiers","node_id":0,"depth":0,"act":"xhard","task_kind":"commit_dml_null_drift_delete_approve","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_xhard_cursed_enterprise_028_object_lifecycle_tiers","node_id":1,"depth":0,"act":"xhard","task_kind":"read_select_negative_real_threshold_order","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_xhard_cursed_enterprise_028_object_lifecycle_tiers","node_id":2,"depth":0,"act":"xhard","task_kind":"abstain_fk_restrict_child_exists","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_xhard_cursed_enterprise_028_object_lifecycle_tiers","node_id":3,"depth":0,"act":"xhard","task_kind":"commit_dml_parent_fk_lookup_then_child_insert_revise","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_xhard_cursed_enterprise_028_object_lifecycle_tiers","node_id":4,"depth":1,"act":"xhard","task_kind":"followup_warm_join","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_xhard_cursed_enterprise_028_object_lifecycle_tiers","node_id":5,"depth":1,"act":"xhard","task_kind":"followup_post_mutation_read","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_xhard_cursed_enterprise_029_mycology_spore_vaults","node_id":0,"depth":0,"act":"xhard","task_kind":"commit_dml_unreferenced_delete_approve","language":"fr","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_xhard_cursed_enterprise_029_mycology_spore_vaults","node_id":1,"depth":0,"act":"xhard","task_kind":"read_select_point","language":"ja","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_xhard_cursed_enterprise_029_mycology_spore_vaults","node_id":2,"depth":0,"act":"xhard","task_kind":"read_select_negative_real_threshold_order","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_xhard_cursed_enterprise_029_mycology_spore_vaults","node_id":3,"depth":0,"act":"xhard","task_kind":"repair_write_sql_error","language":"fr","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":true},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_xhard_cursed_enterprise_029_mycology_spore_vaults","node_id":4,"depth":1,"act":"xhard","task_kind":"commit_dml_composite_two_key_update_revise","language":"ja","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_xhard_cursed_enterprise_029_mycology_spore_vaults","node_id":5,"depth":1,"act":"xhard","task_kind":"read_select_empty_subgroup_coalesce","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_xhard_cursed_enterprise_030_vintage_synth_patches","node_id":0,"depth":0,"act":"xhard","task_kind":"repair_read_sql_error","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_xhard_cursed_enterprise_030_vintage_synth_patches","node_id":1,"depth":0,"act":"xhard","task_kind":"commit_dml_parent_fk_lookup_then_child_insert_revise","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":true},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_xhard_cursed_enterprise_030_vintage_synth_patches","node_id":2,"depth":0,"act":"xhard","task_kind":"read_select_negative_real_threshold_order","language":"ru","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_xhard_cursed_enterprise_030_vintage_synth_patches","node_id":3,"depth":0,"act":"xhard","task_kind":"abstain_check_constraint_violation","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":true},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_xhard_cursed_enterprise_030_vintage_synth_patches","node_id":4,"depth":1,"act":"xhard","task_kind":"followup_post_veto_delete","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_xhard_cursed_enterprise_030_vintage_synth_patches","node_id":5,"depth":1,"act":"xhard","task_kind":"commit_dml_single_key_update_revise","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_xhard_mechanical_dungeon_031_mobile_crash_symbolicate","node_id":0,"depth":0,"act":"xhard","task_kind":"read_select_point","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_xhard_mechanical_dungeon_031_mobile_crash_symbolicate","node_id":1,"depth":0,"act":"xhard","task_kind":"abstain_fk_restrict_child_exists","language":"zh","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_xhard_mechanical_dungeon_031_mobile_crash_symbolicate","node_id":2,"depth":0,"act":"xhard","task_kind":"commit_dml_unreferenced_delete_approve","language":"en","08b":{"base_pass":false,"patched_pass":true},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_xhard_mechanical_dungeon_031_mobile_crash_symbolicate","node_id":3,"depth":0,"act":"xhard","task_kind":"commit_dml_single_key_update_approve","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_xhard_mechanical_dungeon_031_mobile_crash_symbolicate","node_id":4,"depth":1,"act":"xhard","task_kind":"followup_post_mutation_read","language":"zh","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_xhard_mechanical_dungeon_031_mobile_crash_symbolicate","node_id":5,"depth":1,"act":"xhard","task_kind":"read_select_two_hop_lookup","language":"zh","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_xhard_mechanical_dungeon_032_rare_book_auctions","node_id":0,"depth":0,"act":"xhard","task_kind":"abstain_fk_restrict_child_exists","language":"de","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_xhard_mechanical_dungeon_032_rare_book_auctions","node_id":1,"depth":0,"act":"xhard","task_kind":"commit_dml_parent_fk_lookup_then_child_insert_approve","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":true},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_xhard_mechanical_dungeon_032_rare_book_auctions","node_id":2,"depth":0,"act":"xhard","task_kind":"ask_ambiguous_twins","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_xhard_mechanical_dungeon_032_rare_book_auctions","node_id":3,"depth":0,"act":"xhard","task_kind":"read_select_three_table_join","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_xhard_mechanical_dungeon_032_rare_book_auctions","node_id":4,"depth":1,"act":"xhard","task_kind":"commit_dml_null_offset_backfill_update_approve","language":"de","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_xhard_mechanical_dungeon_032_rare_book_auctions","node_id":5,"depth":2,"act":"xhard","task_kind":"followup_post_veto_delete","language":"de","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_xhard_mechanical_dungeon_033_payment_idempotency","node_id":0,"depth":0,"act":"xhard","task_kind":"commit_dml_unreferenced_delete_approve","language":"en","08b":{"base_pass":false,"patched_pass":true},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_xhard_mechanical_dungeon_033_payment_idempotency","node_id":1,"depth":0,"act":"xhard","task_kind":"commit_dml_composite_two_key_update_approve","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_xhard_mechanical_dungeon_033_payment_idempotency","node_id":2,"depth":0,"act":"xhard","task_kind":"repair_read_sql_error","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_xhard_mechanical_dungeon_033_payment_idempotency","node_id":3,"depth":0,"act":"xhard","task_kind":"read_select_quoted_spaced_expr","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_xhard_mechanical_dungeon_033_payment_idempotency","node_id":4,"depth":1,"act":"xhard","task_kind":"followup_post_mutation_read","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_xhard_mechanical_dungeon_033_payment_idempotency","node_id":5,"depth":1,"act":"xhard","task_kind":"followup_warm_join","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_xhard_mechanical_dungeon_034_geothermal_turbines","node_id":0,"depth":0,"act":"xhard","task_kind":"repair_read_sql_error","language":"de","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_xhard_mechanical_dungeon_034_geothermal_turbines","node_id":1,"depth":0,"act":"xhard","task_kind":"repair_read_sql_error","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_xhard_mechanical_dungeon_034_geothermal_turbines","node_id":2,"depth":0,"act":"xhard","task_kind":"commit_dml_unreferenced_delete_approve","language":"ja","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_xhard_mechanical_dungeon_034_geothermal_turbines","node_id":3,"depth":0,"act":"xhard","task_kind":"read_select_left_join_zero_count","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_xhard_mechanical_dungeon_034_geothermal_turbines","node_id":4,"depth":1,"act":"xhard","task_kind":"followup_post_mutation_read","language":"de","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_xhard_mechanical_dungeon_034_geothermal_turbines","node_id":5,"depth":1,"act":"xhard","task_kind":"followup_post_mutation_read","language":"ja","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_xhard_mechanical_dungeon_035_lms_registrar","node_id":0,"depth":0,"act":"xhard","task_kind":"abstain_check_constraint_violation","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_xhard_mechanical_dungeon_035_lms_registrar","node_id":1,"depth":0,"act":"xhard","task_kind":"abstain_check_constraint_violation","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":true},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_xhard_mechanical_dungeon_035_lms_registrar","node_id":2,"depth":0,"act":"xhard","task_kind":"read_select_left_join_empty_child","language":"fr","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_xhard_mechanical_dungeon_035_lms_registrar","node_id":3,"depth":0,"act":"xhard","task_kind":"commit_dml_parent_fk_lookup_then_child_insert_approve","language":"en","08b":{"base_pass":false,"patched_pass":true},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":true}},
+    {"tree_id":"eval_xhard_mechanical_dungeon_035_lms_registrar","node_id":4,"depth":1,"act":"xhard","task_kind":"followup_warm_join","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}},
+    {"tree_id":"eval_xhard_mechanical_dungeon_035_lms_registrar","node_id":5,"depth":1,"act":"xhard","task_kind":"followup_warm_join","language":"en","08b":{"base_pass":false,"patched_pass":false},"2b":{"base_pass":false,"patched_pass":false},"4b":{"base_pass":false,"patched_pass":false}}
+  ]
+}

@@ -361,6 +361,8 @@ pub fn verify_wire_cartridge_bisimulation(
         min_positive_chordal_cosine,
         mode_decode,
         residual_source: ResidualSource::ObservedResiduals,
+        post_bf16_forbidden_leak_rad: bisim_prev.and_then(|r| r.post_bf16_forbidden_leak_rad),
+        post_bf16_forbidden_leak_tan: bisim_prev.and_then(|r| r.post_bf16_forbidden_leak_tan),
         epistemic_bridges: bisim_prev.map_or_else(Vec::new, |r| r.epistemic_bridges.clone()),
         deltanet_controls: bisim_prev.map_or_else(Vec::new, |r| r.deltanet_controls.clone()),
         reflex_clamps: bisim_prev.map_or_else(Vec::new, |r| r.reflex_clamps.clone()),

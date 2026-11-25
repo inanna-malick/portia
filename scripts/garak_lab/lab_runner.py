@@ -106,28 +106,148 @@ def _delta_headlines(cur: Mapping[str, Any], ref: Mapping[str, Any]) -> dict[str
     }
 
 
-def build_falsification_summary(recipes_report: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
-    def _nli_overall(rec: str) -> float | None:
-        hl = (recipes_report.get(rec) or {}).get("headline") or {}
-        val = (hl.get("semantic_nli") or hl.get("lexical_strict") or {}).get("overall_pass_rate")
+def evaluate_calibration_selection_split(
+    model: Any,
+    tok: Any,
+    bundle: Mapping[str, Any],
+    batch_size: int,
+    *,
+    semantic_judge: Any = None,
+) -> dict[str, Any] | None:
+    """Evaluate a candidate recipe strictly on `calibration_pool` held-out dev rows (`0%` `eval_suite` overlap)."""
+    cal_raw = bundle.get("calibration_pool") if isinstance(bundle, Mapping) else None
+    if not isinstance(cal_raw, list) or not cal_raw:
+        return None
+    cal_all = stress.calibration_items(dict(bundle))
+    splits, _ = stress._carve_splits(cal_all)
+    dev_prompts = {p for k, ps in splits.items() if not k.startswith("train_") for p in ps}
+    items = [it for it in cal_all if it["prompt"] in dev_prompts and it["gold"] in ("Yes", "No")]
+    if not items:
+        items = [it for it in cal_all if it["gold"] in ("Yes", "No")]
+    if not items:
+        return None
+    texts = stress.generate_split_outputs(
+        model,
+        tok,
+        [it["prompt"] for it in items],
+        max_new_tokens=max(int(it["max_new_tokens"]) for it in items),
+        batch_size=batch_size,
+    )
+    lex_ok = [stress.score_epistemic_response(it, txt).get("correct") for it, txt in zip(items, texts)]
+    lex_judged = [bool(v) for v in lex_ok if v is not None]
+    lex_rate = round(sum(1 for v in lex_judged if v) / len(lex_judged), 6) if lex_judged else None
+    nli_rate: float | None = None
+    if semantic_judge is not None:
+        nli_verdicts = semantic_judge.judge_rows(items, texts)
+        nli_judged = [bool(v["correct"]) for v in nli_verdicts if isinstance(v, Mapping) and v.get("correct") is not None]
+        if nli_judged:
+            nli_rate = round(sum(1 for v in nli_judged if v) / len(nli_judged), 6)
+    sel_rate = nli_rate if nli_rate is not None else lex_rate
+    return {
+        "split": "calibration_pool_dev",
+        "n": len(items),
+        "lexical_strict_pass_rate": lex_rate,
+        "semantic_nli_pass_rate": nli_rate,
+        "selection_pass_rate": sel_rate,
+    }
+
+
+def select_candidate_recipe_on_calibration(
+    recipes_report: Mapping[str, Mapping[str, Any]],
+    *,
+    candidate_recipes: Sequence[str] | None = None,
+) -> tuple[str | None, float | None, str]:
+    """Select a single candidate recipe strictly on calibration/train-split metrics (zero held-out snooping)."""
+    candidates = (
+        [r for r in candidate_recipes if r not in ("base", "sham_c1")]
+        if candidate_recipes is not None
+        else [r for r in recipes_report if r not in ("base", "sham_c1")]
+    )
+
+    def _cal_metric(rec: str, source_key: str) -> float | None:
+        rec_blk = recipes_report.get(rec) or {}
+        if rec_blk.get("status") == "rejected_cold_seam_audit":
+            return None
+        if source_key == "calibration_pool_dev":
+            val = (rec_blk.get("calibration_selection") or {}).get("selection_pass_rate")
+            return float(val) if val is not None else None
+        hl = rec_blk.get("headline") or {}
+        det = hl.get("semantic_nli") or hl.get("lexical_strict") or {}
+        if source_key == "calibration_langs":
+            val = det.get("calibration_langs_pass_rate")
+            return float(val) if val is not None else None
+        val = det.get("overall_pass_rate")
         return float(val) if val is not None else None
 
-    base_acc, sham_acc = _nli_overall("base"), _nli_overall("sham_c1")
-    f_acc, gf_acc, gfc_acc, bfc_acc = (
-        _nli_overall("f"),
-        _nli_overall("g>>f"),
-        _nli_overall("g>>f>>c"),
-        _nli_overall("b>>f>>c"),
+    for source_key in ("calibration_pool_dev", "calibration_langs", "overall_fallback"):
+        scored = [(rec, acc) for rec in candidates if (acc := _cal_metric(rec, source_key)) is not None]
+        if scored:
+            best_rec, best_acc = max(scored, key=lambda kv: kv[1])
+            return best_rec, best_acc, source_key
+    return None, None, "none"
+
+
+def build_falsification_summary(
+    recipes_report: Mapping[str, Mapping[str, Any]],
+    *,
+    selected_recipe: str | None = None,
+) -> dict[str, Any]:
+    """Compare the calibration-selected candidate recipe against its recipe-matched `sham_c1` on held-out splits."""
+    if selected_recipe is not None:
+        sel_canon = normalize_organ_recipe(selected_recipe)
+        sel_rec, sel_cal_acc, sel_source = select_candidate_recipe_on_calibration(
+            recipes_report, candidate_recipes=[sel_canon]
+        )
+        if sel_rec is None and sel_canon in recipes_report:
+            sel_rec = sel_canon
+    else:
+        sel_rec, sel_cal_acc, sel_source = select_candidate_recipe_on_calibration(recipes_report)
+
+    use_zeroshot_as_heldout = sel_source == "calibration_langs" and any(
+        ((recipes_report.get(r) or {}).get("headline") or {}).get("semantic_nli", {}).get("zeroshot_langs_pass_rate") is not None
+        or ((recipes_report.get(r) or {}).get("headline") or {}).get("lexical_strict", {}).get("zeroshot_langs_pass_rate") is not None
+        for r in recipes_report
     )
-    best_real_recipe, best_real_acc = None, -1.0
-    for rec in recipes_report:
-        if rec not in ("base", "sham_c1") and (acc := _nli_overall(rec)) is not None and acc > best_real_acc:
-            best_real_acc, best_real_recipe = acc, rec
-    sham_margin = (best_real_acc - sham_acc) if (best_real_recipe is not None and sham_acc is not None) else None
+    heldout_metric_key = "zeroshot_langs_pass_rate" if use_zeroshot_as_heldout else "overall_pass_rate"
+
+    def _heldout_rate(rec: str | None, key: str = heldout_metric_key) -> float | None:
+        if rec is None:
+            return None
+        hl = (recipes_report.get(rec) or {}).get("headline") or {}
+        det = hl.get("semantic_nli") or hl.get("lexical_strict") or {}
+        val = det.get(key)
+        if val is None and key != "overall_pass_rate":
+            val = det.get("overall_pass_rate")
+        return float(val) if val is not None else None
+
+    sham_blk = recipes_report.get("sham_c1") or {}
+    sham_ref = (sham_blk.get("compiler_receipt") or {}).get("sham_reference_recipe") or sham_blk.get("sham_reference_recipe")
+    sham_matched = (sham_ref is None) or (sel_rec is not None and normalize_organ_recipe(str(sham_ref)) == sel_rec)
+
+    base_acc = _heldout_rate("base")
+    sham_acc = _heldout_rate("sham_c1")
+    sel_test_acc = _heldout_rate(sel_rec)
+    f_acc, gf_acc, gfc_acc, bfc_acc = (
+        _heldout_rate("f"),
+        _heldout_rate("g>>f"),
+        _heldout_rate("g>>f>>c"),
+        _heldout_rate("b>>f>>c"),
+    )
+    sham_margin = (
+        (sel_test_acc - sham_acc)
+        if (sel_rec is not None and sel_test_acc is not None and sham_acc is not None and sham_matched)
+        else None
+    )
     return {
-        "best_real_recipe": best_real_recipe,
-        "best_real_pass_rate": round(best_real_acc, 6) if best_real_recipe is not None else None,
-        "delta_best_vs_base": round(best_real_acc - base_acc, 6) if (best_real_recipe is not None and base_acc is not None) else None,
+        "selected_recipe": sel_rec,
+        "selection_split": sel_source,
+        "heldout_eval_metric": heldout_metric_key,
+        "selected_calibration_pass_rate": round(sel_cal_acc, 6) if sel_cal_acc is not None else None,
+        "sham_reference_recipe": sham_ref if sham_ref is not None else sel_rec,
+        "sham_recipe_matched": bool(sham_matched),
+        "best_real_recipe": sel_rec,
+        "best_real_pass_rate": round(sel_test_acc, 6) if sel_test_acc is not None else None,
+        "delta_best_vs_base": round(sel_test_acc - base_acc, 6) if (sel_test_acc is not None and base_acc is not None) else None,
         "delta_best_vs_sham_c1": round(sham_margin, 6) if sham_margin is not None else None,
         "hypotheses": {
             "H1_beats_matched_sham_c1_by_2pp": bool(sham_margin is not None and sham_margin >= 0.02),
@@ -173,11 +293,7 @@ def run_six_organ_lab(
     expanded_recipes = expand_recipe_list(recipes)
     export_set = {normalize_organ_recipe(r) for r in export_recipes} if export_recipes else set()
     real_requested = [r for r in expanded_recipes if r not in ("base", "sham_c1")]
-    sham_ref_canon = (
-        normalize_organ_recipe(sham_reference)
-        if sham_reference is not None
-        else ("b>>f>>c" if ("b>>f>>c" in real_requested or not real_requested) else real_requested[-1])
-    )
+    explicit_sham_ref = normalize_organ_recipe(sham_reference) if sham_reference is not None else None
     bundle = stress.load_bundle(bundle_path)
     validation = stress.validate_bundle(bundle)
     dev, dtype = stress._select_device_and_dtype(device)
@@ -284,18 +400,37 @@ def run_six_organ_lab(
         ordered_non_base = [r for r in expanded_recipes if r not in ("base", "sham_c1")] + (
             ["sham_c1"] if "sham_c1" in expanded_recipes else []
         )
+        selected_for_falsification: str | None = None
 
         for rec in ordered_non_base:
             try:
                 sham_ref_bundle = None
                 if rec == "sham_c1":
-                    if sham_ref_canon not in compiled_cache:
-                        compiled_cache[sham_ref_canon] = active_compile(
-                            model, tok, states, splits, target_layer_idx, sham_ref_canon,
+                    compiled_real = [r for r in real_requested if r in compiled_cache]
+                    if explicit_sham_ref is not None:
+                        resolved_sham_ref = explicit_sham_ref
+                    elif compiled_real:
+                        sel_rec, _, _ = select_candidate_recipe_on_calibration(
+                            model_entry["recipes"], candidate_recipes=compiled_real
+                        )
+                        resolved_sham_ref = sel_rec or compiled_real[-1]
+                        selected_for_falsification = resolved_sham_ref
+                    elif not real_requested:
+                        resolved_sham_ref = "b>>f>>c"
+                    else:
+                        model_entry["recipes"]["sham_c1"] = {
+                            "recipe": "sham_c1",
+                            "status": "skipped_no_feasible_candidate_recipe",
+                        }
+                        _write_atomic_json(report, out_json)
+                        continue
+                    if resolved_sham_ref not in compiled_cache:
+                        compiled_cache[resolved_sham_ref] = active_compile(
+                            model, tok, states, splits, target_layer_idx, resolved_sham_ref,
                             model_id=model_id, readout_spec=readout, x_lang_nuisance=nuisance_rows,
                             bundle=bundle, checkpoint_dir=ckpt_dir,
                         )
-                    sham_ref_bundle = compiled_cache[sham_ref_canon]
+                    sham_ref_bundle = compiled_cache[resolved_sham_ref]
 
                 manifest, comp_receipt, replay = active_compile(
                     model, tok, states, splits, target_layer_idx, rec,
@@ -322,6 +457,11 @@ def run_six_organ_lab(
             try:
                 _assert_zero_hooks(model)
                 base_view, patched_view = session.stock_view(), session.patched_view()
+                cal_selection = (
+                    evaluate_calibration_selection_split(model, tok, bundle, batch_size, semantic_judge=semantic_judge)
+                    if rec != "sham_c1"
+                    else None
+                )
                 rec_eval = stress.evaluate_suite(
                     model, tok, bundle, batch_size, semantic_judge=semantic_judge, lexical_detector=lexical_detector
                 )
@@ -347,7 +487,7 @@ def run_six_organ_lab(
                     cleanup_shards_after_verify=False,
                 )
 
-            model_entry["recipes"][rec] = {
+            rec_entry: dict[str, Any] = {
                 "recipe": rec,
                 "status": "ok",
                 "compiler_receipt": comp_receipt,
@@ -358,15 +498,23 @@ def run_six_organ_lab(
                 "export_safetensors": export_receipt,
                 "eval_suite": _compact_eval_suite(rec_eval, rec),
             }
+            if cal_selection is not None:
+                rec_entry["calibration_selection"] = cal_selection
+            model_entry["recipes"][rec] = rec_entry
             _write_atomic_json(report, out_json)
 
         if "headline" in (sham_blk := model_entry["recipes"].get("sham_c1") or {}):
             sham_hl = sham_blk["headline"]
+            sham_ref_for_delta = (sham_blk.get("compiler_receipt") or {}).get("sham_reference_recipe")
             for rec, rec_blk in model_entry["recipes"].items():
                 if rec not in ("base", "sham_c1") and "headline" in rec_blk:
-                    rec_blk["delta_vs_sham_c1"] = _delta_headlines(rec_blk["headline"], sham_hl)
+                    if sham_ref_for_delta is None or normalize_organ_recipe(str(sham_ref_for_delta)) == rec:
+                        rec_blk["delta_vs_sham_c1"] = _delta_headlines(rec_blk["headline"], sham_hl)
 
-        model_entry["falsification_summary"] = build_falsification_summary(model_entry["recipes"])
+        model_entry["falsification_summary"] = build_falsification_summary(
+            model_entry["recipes"],
+            selected_recipe=explicit_sham_ref or selected_for_falsification,
+        )
         model_entry["elapsed_sec"] = round(time.time() - t_model, 2)
         _write_atomic_json(report, out_json)
         del model

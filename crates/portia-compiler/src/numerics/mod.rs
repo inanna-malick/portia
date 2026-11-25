@@ -273,8 +273,15 @@ pub fn rms_norm_qwen35_1p(x: &[f64], raw_norm_weight: &[f64], eps: f64) -> Vec<f
     rms_norm_slice(x, &scale, eps)
 }
 
-/// Exact norm-preserving `SO(d)` chordal rotation `h' = cos(theta)*h + ||h||*sin(theta)*v_perp`
-/// where `v_perp` is orthogonal to BOTH `h` AND `q_forbidden` via 1-step joint Gram-Schmidt (`O(k*d)`).
+/// Exact norm-preserving `SO(d)` chordal rotation:
+/// - When `q_forbidden` is empty (`None` or `rank == 0`), rotates on the full sphere $S^{d-1}(R)$:
+///   $\mathbf{h}_{\text{new}} = \cos\theta\,\mathbf{h} + R\sin\theta\,\hat{\mathbf{v}}_\perp$.
+/// - When `q_forbidden` is non-empty, rotates strictly inside the free-fiber small circle
+///   $\mathbf{h}_{\text{new}} = \mathbf{h}_{\text{forb}} + R_{\text{free}}(\cos\psi\,\hat{\mathbf{h}}_{\text{free}} + \sin\psi\,\hat{\mathbf{v}}_\perp)$
+///   with $\sin\psi = \operatorname{clamp}((R / R_{\text{free}})\sin\theta, -0.96, 0.96)$, preserving both
+///   $\|\mathbf{h}_{\text{new}}\|_2 == \|\mathbf{h}\|_2$ and $\mathbf{h}_{\text{new}} - \mathbf{h} \in \ker(\mathbf{Q}_{\text{forb}}^\top)$.
+///
+/// Returns `(h_new, delta_actual)` where `delta_actual = h_new - h`.
 #[must_use]
 pub fn rotate_chordal_submerged(
     h: &[f64],
@@ -283,35 +290,62 @@ pub fn rotate_chordal_submerged(
     q_forbidden: Option<&OrthonormalSubspace>,
 ) -> (Vec<f64>, Vec<f64>) {
     let r = l2_norm(h);
-    let Some(h_hat) = normalize_unit_vec(h) else {
+    if r <= 1e-15 || theta_rad.abs() <= 1e-15 {
         return (h.to_vec(), vec![0.0; h.len()]);
-    };
-    let mut v = match q_forbidden {
-        Some(q) => q.project_out(raw_dir),
-        None => raw_dir.to_vec(),
-    };
-    let h_residual_dir = match q_forbidden {
-        Some(q) => normalize_unit_vec(&q.project_out(&h_hat)),
-        None => Some(h_hat),
-    };
-    if let Some(u_h) = h_residual_dir {
-        let alpha = dot_f64(&u_h, &v);
-        for (vi, &ui) in v.iter_mut().zip(&u_h) {
-            *vi -= alpha * ui;
+    }
+    match q_forbidden {
+        Some(q) if q.rank() > 0 => {
+            let h_free = q.project_out(h);
+            let r_free = l2_norm(&h_free);
+            let Some(h_free_hat) = normalize_unit_vec(&h_free) else {
+                return (h.to_vec(), vec![0.0; h.len()]);
+            };
+            let mut v = raw_dir.to_vec();
+            for _pass in 0..2 {
+                v = q.project_out(&v);
+                let alpha = dot_f64(&h_free_hat, &v);
+                for (vi, &hi) in v.iter_mut().zip(&h_free_hat) {
+                    *vi -= alpha * hi;
+                }
+            }
+            v = q.project_out(&v);
+            let Some(v_perp) = normalize_unit_vec(&v) else {
+                return (h.to_vec(), vec![0.0; h.len()]);
+            };
+            let sin_psi = ((r / r_free) * theta_rad.sin()).clamp(-0.96, 0.96);
+            let cos_psi = (1.0 - sin_psi * sin_psi).sqrt();
+            let mut h_new = vec![0.0; h.len()];
+            let mut delta_actual = vec![0.0; h.len()];
+            for i in 0..h.len() {
+                let h_forb_i = h[i] - h_free[i];
+                h_new[i] = h_forb_i + r_free * (cos_psi * h_free_hat[i] + sin_psi * v_perp[i]);
+                delta_actual[i] = h_new[i] - h[i];
+            }
+            (h_new, delta_actual)
+        }
+        _ => {
+            let Some(h_hat) = normalize_unit_vec(h) else {
+                return (h.to_vec(), vec![0.0; h.len()]);
+            };
+            let alpha = dot_f64(&h_hat, raw_dir);
+            let v: Vec<f64> = raw_dir
+                .iter()
+                .zip(&h_hat)
+                .map(|(&di, &hi)| di - alpha * hi)
+                .collect();
+            let Some(v_perp) = normalize_unit_vec(&v) else {
+                return (h.to_vec(), vec![0.0; h.len()]);
+            };
+            let (s, c) = theta_rad.sin_cos();
+            let mut h_new = vec![0.0; h.len()];
+            let mut delta_actual = vec![0.0; h.len()];
+            for i in 0..h.len() {
+                h_new[i] = c * h[i] + r * s * v_perp[i];
+                delta_actual[i] = h_new[i] - h[i];
+            }
+            (h_new, delta_actual)
         }
     }
-    if let Some(q) = q_forbidden {
-        v = q.project_out(&v);
-    }
-    let v_perp = normalize_unit_vec(&v).unwrap_or_else(|| vec![0.0; h.len()]);
-    let (s, c) = theta_rad.sin_cos();
-    let mut h_new = vec![0.0; h.len()];
-    let mut delta_tan = vec![0.0; h.len()];
-    for i in 0..h.len() {
-        delta_tan[i] = r * s * v_perp[i];
-        h_new[i] = c * h[i] + delta_tan[i];
-    }
-    (h_new, delta_tan)
 }
 
 /// Deterministic zero-dependency 64-bit `SplitMix64` PRNG shared across `sham_c1` nullspace

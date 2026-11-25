@@ -535,6 +535,7 @@ class XRayTelemetryV3Tests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_p = Path(tmp)
             rep = run_repeated_turn_deltanet_and_gqa_xray(self.vlm, self.tok, round2_cart, tmp_p, target_layer=6)
+            self.assertEqual(rep["probe_kind"], "SYNTHETIC_FIXED_WIRE_PROBE")
             self.assertTrue(Path(rep["figure"]).read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
             self.assertGreater(abs(rep["traces"]["R8a Base (WRITE-READ)"]["logit_margin"]), 1e-5)
 
@@ -542,12 +543,19 @@ class XRayTelemetryV3Tests(unittest.TestCase):
             self.assertTrue(f5.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
 
             shad = probe_result_and_abstain_cursor_shadowing(self.vlm, self.tok, round2_cart, target_layer=6)
+            self.assertEqual(shad["probe_kind"], "SYNTHETIC_FIXED_WIRE_PROBE")
             self.assertNotEqual(
                 shad["result_pos2_tokens"]["promote_nonempty_id"],
                 shad["result_pos2_tokens"]["suppress_empty_id"],
             )
             f6 = render_payload_cursor_shadowing_and_silence_card(sil_r2, shad, tmp_p / "fig6.png")
             self.assertTrue(f6.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
+            f6_skip = render_payload_cursor_shadowing_and_silence_card(
+                {"rows": [], "kv_parity_ceiling": 0.02, "max_compiled_interior_act": 0.0, "skipped_fast_cv": True, "title_tag": "[SKIPPED UNDER --fast-cv]"},
+                shad,
+                tmp_p / "fig6_fast_cv.png",
+            )
+            self.assertTrue(f6_skip.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
 
     def test_multi_subcone_wdown_grouping_and_write_cursor_exclusion(self) -> None:
         d = 64

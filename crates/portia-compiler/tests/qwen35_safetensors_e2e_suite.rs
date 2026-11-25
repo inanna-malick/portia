@@ -303,6 +303,8 @@ fn real_qwen35_08b_safetensors_compiles_all_six_isometric_organs_end_to_end() {
     );
     assert_eq!(rcpt.epistemic_bridges.len(), 1);
     assert!(rcpt.epistemic_bridges[0].max_post_bf16_wv_leakage < 5e-3);
+    assert!(rcpt.post_bf16_forbidden_leak_rad.is_some_and(|v| v < 5e-3));
+    assert!(rcpt.post_bf16_forbidden_leak_tan.is_some_and(|v| v < 5e-3));
     assert_eq!(rcpt.deltanet_controls.len(), 2);
     assert_eq!(rcpt.reflex_clamps.len(), 1);
 }
@@ -314,7 +316,7 @@ fn qwen35_checkpoint_reader_rmsnorm_1p_evaluators_and_safetensors_exporter_invar
         export_cartridge_to_safetensors_dir, export_cartridge_to_safetensors_dir_with_options,
         ExportSafetensorsOptions,
     };
-    use portia_compiler::numerics::{dot_f64, l2_norm};
+    use portia_compiler::numerics::l2_norm;
     use portia_compiler::numerics::subspace::OrthonormalSubspace;
     use portia_compiler::wire::WireSlotEntryJson;
     use portia_compiler::{
@@ -344,8 +346,11 @@ fn qwen35_checkpoint_reader_rmsnorm_1p_evaluators_and_safetensors_exporter_invar
     )
     .unwrap();
     let h = vec![0.4, 1.2, -0.8, 0.6];
-    let (h_rot, delta_tan) = rotate_chordal_submerged(&h, &[0.9, -0.3, 0.5, 1.1], 0.35, Some(&q_sub));
-    assert!((l2_norm(&h_rot) - l2_norm(&h)).abs() < 1e-12 && dot_f64(&delta_tan, q_sub.basis_col(0)).abs() < 1e-12);
+    let (h_rot, delta_actual) = rotate_chordal_submerged(&h, &[0.9, -0.3, 0.5, 1.1], 0.35, Some(&q_sub));
+    let full_disp: Vec<f64> = h_rot.iter().zip(&h).map(|(a, b)| a - b).collect();
+    assert!((l2_norm(&h_rot) - l2_norm(&h)).abs() < 1e-12);
+    assert!(full_disp.iter().zip(&delta_actual).all(|(a, b)| (a - b).abs() < 1e-15));
+    assert!(q_sub.leakage_norm(&full_disp) < 1e-12 && (h_rot[0] - h[0]).abs() < 1e-12);
     let mut rope_v = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
     let orig_norm = l2_norm(&rope_v);
     apply_partial_rope_in_place(&mut rope_v, 4, 7, 10_000_000.0);
@@ -562,4 +567,50 @@ fn qwen35_checkpoint_reader_rmsnorm_1p_evaluators_and_safetensors_exporter_invar
             assert!(fwd15.candidate_logits[0].is_finite());
         }
     }
+}
+
+#[test]
+fn three_act_220n_archive_verifies_shipped_2b_and_4b_cartridge_sha256_and_verdicts() {
+    use serde_json::Value;
+    use sha2::{Digest, Sha256};
+    use std::path::Path;
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("workspace root");
+    let manifest_path = repo_root.join("docs/eval_data/three_act_220n/manifest_and_per_node_verdicts.json");
+    let raw = std::fs::read_to_string(&manifest_path).expect("read three_act_220n manifest");
+    assert!(raw.len() < 200_000, "manifest must stay compact (<200 KB)");
+    let doc: Value = serde_json::from_str(&raw).expect("valid JSON");
+
+    let sha256_hex = |rel: &str| -> String {
+        let bytes = std::fs::read(repo_root.join(rel)).unwrap_or_else(|e| panic!("read {rel}: {e}"));
+        format!("{:x}", Sha256::digest(&bytes))
+    };
+
+    for (scale, exp_prefix, exp_base, exp_patched, exp_match) in [
+        ("2B", "0cc3c645", 3usize, 61usize, true),
+        ("4B", "9cfd696f", 0usize, 93usize, true),
+        ("0.8B", "60f1c0ce", 6usize, 38usize, false),
+    ] {
+        let m = &doc["models"][scale];
+        let rel = m["shipped_cartridge_relpath"].as_str().expect("relpath");
+        let actual_sha = sha256_hex(rel);
+        assert!(actual_sha.starts_with(exp_prefix), "{scale} sha={actual_sha}");
+        assert_eq!(Some(actual_sha.as_str()), m["shipped_cartridge_sha256"].as_str());
+        assert_eq!(Some(exp_match), m["shipped_matches_evaluated_cartridge"].as_bool());
+        if exp_match {
+            assert_eq!(Some(actual_sha.as_str()), m["evaluated_cartridge_sha256"].as_str());
+        } else {
+            assert!(m["evaluated_cartridge_sha256"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("7220e336")));
+        }
+        assert_eq!(m["base_overall"]["passed"].as_u64(), Some(exp_base as u64));
+        assert_eq!(m["patched_overall"]["passed"].as_u64(), Some(exp_patched as u64));
+        assert!(repo_root.join(m["archived_base_markdown"].as_str().unwrap()).is_file());
+        assert!(repo_root.join(m["archived_patched_markdown"].as_str().unwrap()).is_file());
+    }
+    assert_eq!(doc["per_node_verdicts"].as_array().map(Vec::len), Some(220));
 }

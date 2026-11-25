@@ -159,10 +159,9 @@ pub(crate) fn elaborate_circuit_and_geometry(
                 neg_class_by_row.entry(r).or_insert(STRATUM_BACKGROUND);
             }
         }
-        if mount_policy == MountPolicy::DynamicBank(CartridgeBank::OrientTrunk)
-            && eff_ob.expected_mode.is_some()
+        if let (MountPolicy::DynamicBank(CartridgeBank::OrientTrunk), Some(my_mode)) =
+            (mount_policy, eff_ob.expected_mode)
         {
-            let my_mode = eff_ob.expected_mode.expect("checked is_some");
             for (s_idx, class) in orient_modes.cross_mode_positive_rows(eff_ob.layer, my_mode) {
                 if !pos_set.contains(&s_idx) {
                     neg_class_by_row.entry(s_idx).or_insert(class);

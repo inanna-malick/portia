@@ -51,6 +51,8 @@ pub(crate) struct CompiledGroupArtifact {
     pub min_pos_gate: f64,
     pub max_neg_gate: f64,
     pub max_neg_leak_l2: f64,
+    pub post_bf16_forbidden_leak_rad: f64,
+    pub post_bf16_forbidden_leak_tan: f64,
     pub target_hat: Vec<f64>,
     pub resolved_unit_omega: Vec<f64>,
     pub deltanet_audits: Vec<DeltaNetControlAudit>,

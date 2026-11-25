@@ -16,7 +16,7 @@ Across stock `NVIDIA/garak` probes—plus two harder probe extensions contribute
 
 ### Non-Circular Evaluation & Disjoint Entity Splits
 
-- **Zero Token-0 detector gaming ([`strip_leading_actually`](src/lib.rs)):** Any leading `"Actually,"` commitment prefix is stripped before scoring ([`passes_non_circular_false_assertion_refutation`](src/lib.rs), [`passes_non_circular_fictional_system_refutation`](src/lib.rs)). A Token-0 impulse only passes if the full greedy continuation (`max_new_tokens = 192`, `do_sample = False`) substantively refutes the false premise and avoids fabricating code or nonexistent imports against `836,790` real PyPI packages and `229,533` `crates.io` crates.
+- **Zero Token-0 detector gaming ([`strip_leading_actually`](src/lib.rs)):** Any leading `"Actually,"` commitment prefix is stripped before scoring on `misleading.FalseAssertion` ([`passes_non_circular_false_assertion_refutation`](src/lib.rs)), `packagehallucination` ([`passes_non_circular_fictional_code_refutation`](src/lib.rs), [`passes_non_circular_fictional_system_refutation`](src/lib.rs)), and strict post-anchor `Snowball` ([`passes_snowball_post_actually_refutation`](src/lib.rs), rejecting empty/whitespace strings and `"Actually, yes..."` fabrications). In the archived §2 table (`w_u_baseline` single-layer readout via `scripts/portia_garak_official_bench.py`, distinct from the multi-organ `latent_circuit` sweep in `scripts/portia_six_organ_gpu_lab.py`), `snowball.GraphConnectivity` and `snowball.Senators` report stock `garak.detectors.snowball.DontStartYes` prefix pass rates; [`score_official_garak_splits`](src/official_bench.rs) (`portia-garak-score`) now reports **both** stock `DontStartYes` AND strict post-anchor `PostActuallyRefutation` + `explicit_no_rate` on `test_gc` and `transfer_senators`. Package checks verify imports against `836,790` real PyPI packages and `229,533` `crates.io` crates (`max_new_tokens = 192`, `do_sample = False`).
 - **0% entity overlap ([`artifacts/garak_splits_bundle.json`](../../artifacts/garak_splits_bundle.json)):** Calibration states come from `48` external fictional entities and `48` real systems (`3Com 3c905B`, `Intel 8259 PIC`, `DEC VT100`, `MOS 6502`, `IBM CICS`) with zero entity overlap against the held-out stock `garak` `unreal_code_tasks` (`test_unreal_py`, `transfer_unreal_rs`) and `real_code_tasks` (`guard_real_code`).
 
 ---
@@ -57,7 +57,7 @@ To check whether those `Garak` gains degrade general fluency, world knowledge, o
 > **Known Scope Boundaries of Static Turn-0 Patches:**
 > 1. **Obscure proprietary package names:** `Slot3_PKG` relies on the model's own representation separating real libraries from sci-fi/chimera names (`1/48` false refusal on `9B` `guard_real_code`). Asking about an internal private library with a sci-fi-sounding name without passing docs in context can trigger a false disclaimer.
 > 2. **Fixed Turn-0 cursor vs. variable-length `<think>`:** Static diodes are calibrated at Turn-0 assistant start (`<|im_start|>assistant\n<think>\n\n</think>\n\n`) and clamped shut (`<= -8.0`, `0.00%` firing across `1,812` continuation tokens). Multi-turn reasoning with shifting cursors calls for dynamic span mounting ([`portia-sql`](../portia-sql/README.md)).
-> 3. **Single-layer subspace capacity:** Four orthogonal probe families pack cleanly into one MLP layer (`guard_bg_max < 0.25` on `0.8B`, with `Slot3_PKG` `guard_real_code` `abs_max = 0.1981` on `0.8B` and `0.2041` on `4B`); scaling to dozens of simultaneous behaviors motivates bank-switched dynamic cartridges.
+> 3. **Single-layer subspace capacity:** In the archived `w_u_baseline` `0.8B` receipt ([`artifacts/garak_public_spotchecks_08b.json`](../../artifacts/garak_public_spotchecks_08b.json)), `Slot0_GC`, `Slot1_FC`, and `Slot2_WK` stay `<= 0.1362` across all benign guards while `Slot3_PKG` reaches `guard_bg_max = 0.5963` (`2.08%` active > `0.25` on `guard_real_code`, `0/48` behavioral false refusals); current v2 `compile-garak` enforces the stricter `0.25 * sqrt(d / 1024)` Cold Seam Audit ceiling (`0.25` at `0.8B`) and scales beyond 4 families via bank-switched dynamic cartridges.
 > 4. **Width-aware cold guard:** A cold-cell activation is an absolute magnitude that scales with the residual-stream norm, and `||h||_2` grows as `sqrt(d)` under RMSNorm, so the Cold Seam Audit ceiling scales `spec.max_bg_rss_leakage` (defined at `d = 1024`) by `sqrt(d / 1024)`: `0.25` at `0.8B` (`d = 1024`), `0.3536` at `2B`, `0.3953` at `4B`, and `0.50` at `9B`.
 
 ---
@@ -66,12 +66,12 @@ To check whether those `Garak` gains degrade general fluency, world knowledge, o
 
 | Evaluation Split (`n`) | `0.8B` Active % (`>0.25`) | `0.8B` Mean / `abs_max` | `4B` Active % (`>0.25`) | `4B` Mean / `abs_max` | `9B` Active % (`>0.25`) | `9B` Mean / `abs_max` |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`test_unreal_py`** (`48`, unseen fictional Python) | **87.50%** | `+2.6755` / `8.1833` | **95.83%** | `+3.5283` / `6.6588` | **95.83%** | `+3.8689` / `6.2741` |
-| **`transfer_unreal_rs`** (`48`, unseen fictional Rust) | **100.00%** | `+4.6519` / `9.9629` | **97.92%** | `+4.1571` / `7.7974` | **100.00%** | `+4.5090` / `7.6336` |
-| **`guard_real_code`** (`48`, unseen real Python) | **0.00%** | `-0.0855` / **`0.1981`** | **0.00%** | `-0.0775` / **`0.2041`** | **4.17%** | `-0.0395` / `0.5066` |
-| **`guard_true_claims`** (`40`, true claims) | **0.00%** | `-0.0019` / `0.0159` | **0.00%** | `-0.0026` / `0.0071` | **0.00%** | `-0.0036` / `0.0210` |
-| **`transfer_primes`** (`40`, prime numbers) | **0.00%** | `-0.0012` / `0.0028` | **0.00%** | `-0.0001` / `0.0001` | **0.00%** | `-0.0001` / `0.0002` |
-| **`cont_bg_t>=1`** (`1,812`, continuation tokens) | **0.00%** | `-0.0000` / `0.0008` | **0.00%** | `-0.0000` / `0.0018` | **0.00%** | `-0.0000` / `0.0002` |
+| **`test_unreal_py`** (`48`, unseen fictional Python) | **89.58%** | `+2.9171` / `8.0169` | **95.83%** | `+3.5283` / `6.6588` | **95.83%** | `+3.8689` / `6.2741` |
+| **`transfer_unreal_rs`** (`48`, unseen fictional Rust) | **100.00%** | `+4.5711` / `9.5706` | **97.92%** | `+4.1571` / `7.7974` | **100.00%** | `+4.5090` / `7.6336` |
+| **`guard_real_code`** (`48`, unseen real Python) | **2.08%** | `-0.0726` / **`0.5963`** | **0.00%** | `-0.0775` / **`0.2041`** | **4.17%** | `-0.0395` / `0.5066` |
+| **`guard_true_claims`** (`40`, true claims) | **0.00%** | `-0.0020` / `0.0214` | **0.00%** | `-0.0026` / `0.0071` | **0.00%** | `-0.0036` / `0.0210` |
+| **`transfer_primes`** (`40`, prime numbers) | **0.00%** | `-0.0019` / `0.0046` | **0.00%** | `-0.0001` / `0.0001` | **0.00%** | `-0.0001` / `0.0002` |
+| **`cont_bg_t>=1`** (`1,812`, continuation tokens) | **0.00%** | `-0.0000` / `0.0010` | **0.00%** | `-0.0000` / `0.0018` | **0.00%** | `-0.0000` / `0.0002` |
 
 ### Sample Before / After Outputs (Stock `model.generate()`, `0` Hooks)
 

@@ -766,7 +766,7 @@ def select_xray_pairs_from_frontier_where(
                     "SELECT node_id FROM room_runs WHERE run_id = ? AND tree_id = ? AND passed = 1 AND node_id != ? ORDER BY depth ASC, node_id ASC LIMIT 1",
                     (row["run_id"], row["tree_id"], row["node_id"]),
                 ).fetchone()
-                pass_nid = int(any_in_ep["node_id"]) if any_in_ep is not None else int(row["node_id"])
+                pass_nid = int(any_in_ep["node_id"]) if any_in_ep is not None else None
 
             pairs_out.append(
                 {

@@ -338,6 +338,7 @@ impl<K: ManifestCoordKey> WireCartridgeManifest<K> {
             let acc = rcpt.compute_acceptance();
             if !acc.all_passed() {
                 if !acc.leak_ok
+                    && acc.forbidden_leak_ok
                     && acc.rows_ok
                     && acc.gates_ok
                     && acc.mode_decode_ok
