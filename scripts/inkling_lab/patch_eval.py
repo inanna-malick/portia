@@ -57,6 +57,10 @@ _PER_EXPERT_KEY_RE = re.compile(
     r"^(?:model\.(?:language_model\.|llm\.)?)?layers\.(\d+)\.mlp\.experts\.(\d+)\."
     r"(gate_up_proj|down_proj|w13_weight|w2_weight|gate_proj|up_proj)(?:\.(blocks|scales)|_scale)?$"
 )
+_FULL_EXPERT_LAYER_KEY_RE = re.compile(
+    r"^(?:model\.(?:language_model\.|llm\.)?)?layers\.(\d+)\.mlp\.experts\."
+    r"(gate_up_proj|down_proj|w13_weight|w2_weight)(?:\.(blocks|scales)|_scale)?$"
+)
 
 
 def _build_f8_e4m3fn_lut() -> torch.Tensor:
@@ -284,6 +288,16 @@ class _SavedExpertSlice:
     name: str
 
 
+@dataclass(slots=True)
+class _SavedLazyExpertOverlay:
+    exp_mod: Any
+    expert_idx: int
+    is_down: bool
+    prev_overlay: torch.Tensor | None
+    orig_effective_2d: torch.Tensor
+    name: str
+
+
 class InMemorySafetensorsOverlayGuard:
     """Zero-hook context manager applying `.safetensors` overlays directly onto in-memory parameters
     and asserting `max|W_restored - W_orig| == 0.0` bit-exact restoration on exit."""
@@ -300,9 +314,76 @@ class InMemorySafetensorsOverlayGuard:
         self.is_delta = bool(is_delta)
         self._saved_full: dict[int, _SavedFullTensor] = {}
         self._saved_slices: dict[tuple[int, int], _SavedExpertSlice] = {}
+        self._saved_lazy: dict[tuple[int, int, bool], _SavedLazyExpertOverlay] = {}
         self.applied_keys: list[str] = []
         self.max_restore_abs_diff: float = 0.0
         self.bit_exact_restored: bool = False
+
+    def _apply_lazy_expert_2d(
+        self,
+        exp_mod: Any,
+        expert_idx: int,
+        proj_kind: str,
+        src: torch.Tensor,
+        *,
+        name: str,
+    ) -> None:
+        is_down = proj_kind in ("down_proj", "w2_weight")
+        key = (id(exp_mod), int(expert_idx), is_down)
+        if key not in self._saved_lazy:
+            prev_ov = (
+                exp_mod.get_expert_down_overlay(expert_idx)
+                if is_down
+                else exp_mod.get_expert_gate_up_overlay(expert_idx)
+            )
+            cur_eff = (
+                exp_mod.get_expert_down(expert_idx)
+                if is_down
+                else exp_mod.get_expert_gate_up(expert_idx)
+            )
+            self._saved_lazy[key] = _SavedLazyExpertOverlay(
+                exp_mod=exp_mod,
+                expert_idx=int(expert_idx),
+                is_down=is_down,
+                prev_overlay=prev_ov.detach().clone() if prev_ov is not None else None,
+                orig_effective_2d=cur_eff.detach().clone(),
+                name=name,
+            )
+
+        base_2d = (
+            exp_mod.get_expert_down(expert_idx)
+            if is_down
+            else exp_mod.get_expert_gate_up(expert_idx)
+        )
+        if src.dtype == torch.float8_e4m3fn and base_2d.dtype != torch.float8_e4m3fn:
+            src_f32 = _F8_E4M3FN_LUT[src.view(torch.uint8).long()].to(device=base_2d.device)
+        else:
+            src_f32 = src.to(device=base_2d.device, dtype=torch.float32)
+
+        if not is_down and proj_kind in ("gate_proj", "up_proj"):
+            updated_full = base_2d.detach().clone()
+            half = int(updated_full.shape[0]) // 2
+            dst_sub = updated_full[:half, :] if proj_kind == "gate_proj" else updated_full[half:, :]
+            if tuple(int(x) for x in dst_sub.shape) != tuple(int(x) for x in src_f32.shape):
+                raise ValueError(
+                    f"Overlay tensor shape {tuple(src_f32.shape)} != lazy expert half shape {tuple(dst_sub.shape)}"
+                )
+            sub_val = (dst_sub.float() + src_f32).to(base_2d.dtype) if self.is_delta else src_f32.to(base_2d.dtype)
+            dst_sub.copy_(sub_val)
+            exp_mod.set_expert_gate_up_overlay(expert_idx, updated_full)
+            return
+
+        if not is_down and proj_kind == "w13_weight":
+            src_f32 = deinterleave_w13_to_gate_up(src_f32)
+        if tuple(int(x) for x in base_2d.shape) != tuple(int(x) for x in src_f32.shape):
+            raise ValueError(
+                f"Overlay tensor shape {tuple(src_f32.shape)} != lazy expert shape {tuple(base_2d.shape)}"
+            )
+        updated = (base_2d.float() + src_f32).to(base_2d.dtype) if self.is_delta else src_f32.to(base_2d.dtype)
+        if is_down:
+            exp_mod.set_expert_down_overlay(expert_idx, updated)
+        else:
+            exp_mod.set_expert_gate_up_overlay(expert_idx, updated)
 
     def _save_full_once(self, target: torch.Tensor, name: str) -> None:
         ptr = int(target.data_ptr())
@@ -574,6 +655,29 @@ class InMemorySafetensorsOverlayGuard:
                 if matched_full:
                     continue
 
+                # 1b. Full-layer 3D expert overlay onto `MmapLazyCompressedExperts`:
+                m_full_exp = _FULL_EXPERT_LAYER_KEY_RE.match(logical_key)
+                if m_full_exp is not None:
+                    layer_idx = int(m_full_exp.group(1))
+                    proj_kind = m_full_exp.group(2)
+                    exp_mod = self._resolve_experts_module(layer_idx)
+                    if getattr(exp_mod, "_is_portia_lazy_experts", False):
+                        if ov_tensor.ndim != 3 or int(ov_tensor.shape[0]) != int(exp_mod.num_experts):
+                            raise ValueError(
+                                f"Full-layer lazy expert overlay {key!r} shape {tuple(ov_tensor.shape)} "
+                                f"expected leading num_experts={exp_mod.num_experts}"
+                            )
+                        for e_idx in range(int(exp_mod.num_experts)):
+                            self._apply_lazy_expert_2d(
+                                exp_mod,
+                                e_idx,
+                                proj_kind,
+                                ov_tensor[e_idx],
+                                name=f"layers.{layer_idx}.mlp.experts[{e_idx}].{proj_kind}",
+                            )
+                        self.applied_keys.append(key)
+                        continue
+
                 # 2. Try per-expert 2D slice match (`layers.{L}.mlp.experts.{e}.{gate_up_proj,down_proj,w13_weight,w2_weight,...}`):
                 m_exp = _PER_EXPERT_KEY_RE.match(logical_key)
                 if m_exp is not None:
@@ -581,6 +685,16 @@ class InMemorySafetensorsOverlayGuard:
                     expert_idx = int(m_exp.group(2))
                     proj_kind = m_exp.group(3)
                     exp_mod = self._resolve_experts_module(layer_idx)
+                    if getattr(exp_mod, "_is_portia_lazy_experts", False):
+                        self._apply_lazy_expert_2d(
+                            exp_mod,
+                            expert_idx,
+                            proj_kind,
+                            ov_tensor,
+                            name=f"layers.{layer_idx}.mlp.experts[{expert_idx}].{proj_kind}",
+                        )
+                        self.applied_keys.append(key)
+                        continue
 
                     if proj_kind in ("gate_up_proj", "w13_weight", "gate_proj", "up_proj"):
                         mxfp8_pair = self._find_mxfp8_buffer_pair_on_experts(exp_mod, is_down=False)
@@ -656,6 +770,20 @@ class InMemorySafetensorsOverlayGuard:
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> bool:
         max_diff = 0.0
         with torch.no_grad():
+            for saved_lazy in reversed(list(self._saved_lazy.values())):
+                if saved_lazy.is_down:
+                    saved_lazy.exp_mod.set_expert_down_overlay(saved_lazy.expert_idx, saved_lazy.prev_overlay)
+                    restored_2d = saved_lazy.exp_mod.get_expert_down(saved_lazy.expert_idx)
+                else:
+                    saved_lazy.exp_mod.set_expert_gate_up_overlay(saved_lazy.expert_idx, saved_lazy.prev_overlay)
+                    restored_2d = saved_lazy.exp_mod.get_expert_gate_up(saved_lazy.expert_idx)
+                diff = float((restored_2d.float() - saved_lazy.orig_effective_2d.float()).abs().max().item())
+                max_diff = max(max_diff, diff)
+                if not torch.equal(_bytes_view(restored_2d), _bytes_view(saved_lazy.orig_effective_2d)):
+                    raise RuntimeError(
+                        f"Bit-exact restore failed on lazy expert slice {saved_lazy.name}: raw byte mismatch"
+                    )
+
             for saved in reversed(list(self._saved_slices.values())):
                 dst_slice = saved.target_3d[saved.expert_idx]
                 dst_slice.copy_(saved.orig_2d)
@@ -699,6 +827,7 @@ class InMemorySafetensorsOverlayGuard:
         self.bit_exact_restored = True
         self._saved_full.clear()
         self._saved_slices.clear()
+        self._saved_lazy.clear()
         assert_zero_forward_hooks(self.model, "InMemorySafetensorsOverlayGuard::__exit__")
         return False
 
@@ -774,6 +903,30 @@ def _resolve_stock_bf16_for_key(
                         )
                     return deq.to(torch.bfloat16), False
 
+        m_full_exp = _FULL_EXPERT_LAYER_KEY_RE.match(key)
+        if m_full_exp is not None:
+            layer_idx = int(m_full_exp.group(1))
+            proj_kind = m_full_exp.group(2)
+            tm, _ = unwrap_inkling_text_model(model)
+            exp_mod = tm.layers[layer_idx].mlp.experts
+            if getattr(exp_mod, "_is_portia_lazy_experts", False):
+                is_down = proj_kind in ("down_proj", "w2_weight")
+                rows = [
+                    (
+                        exp_mod.get_expert_down(e, include_overlay=False)
+                        if is_down
+                        else exp_mod.get_expert_gate_up(e, include_overlay=False)
+                    )
+                    .detach()
+                    .cpu()
+                    .float()
+                    for e in range(int(exp_mod.num_experts))
+                ]
+                st3 = torch.stack(rows, dim=0)
+                if proj_kind == "w13_weight":
+                    st3 = interleave_gate_up_to_w13(st3)
+                return st3.to(torch.bfloat16), False
+
         m_exp = _PER_EXPERT_KEY_RE.match(key)
         if m_exp is not None:
             layer_idx = int(m_exp.group(1))
@@ -781,6 +934,18 @@ def _resolve_stock_bf16_for_key(
             proj_kind = m_exp.group(3)
             tm, _ = unwrap_inkling_text_model(model)
             exp_mod = tm.layers[layer_idx].mlp.experts
+            if getattr(exp_mod, "_is_portia_lazy_experts", False):
+                if proj_kind in ("gate_up_proj", "w13_weight", "gate_proj", "up_proj"):
+                    st = exp_mod.get_expert_gate_up(expert_idx, include_overlay=False).detach().cpu().float()
+                    if proj_kind in ("gate_proj", "up_proj"):
+                        half = int(st.shape[0]) // 2
+                        st = st[:half] if proj_kind == "gate_proj" else st[half:]
+                    elif proj_kind == "w13_weight":
+                        st = interleave_gate_up_to_w13(st)
+                    return st.to(torch.bfloat16), False
+                if proj_kind in ("down_proj", "w2_weight"):
+                    st = exp_mod.get_expert_down(expert_idx, include_overlay=False).detach().cpu().float()
+                    return st.to(torch.bfloat16), False
             if proj_kind in ("gate_up_proj", "w13_weight", "gate_proj", "up_proj"):
                 mxfp8_pair = InMemorySafetensorsOverlayGuard._find_mxfp8_buffer_pair_on_experts(
                     exp_mod, is_down=False

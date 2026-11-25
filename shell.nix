@@ -66,11 +66,11 @@ pkgs.mkShell {
     export TRANSFORMERS_NO_TORCHVISION=1
     export PYTORCH_ENABLE_MPS_FALLBACK=1
 
-    if [ -x "$PWD/target/x86_64-unknown-linux-musl/release/portia-exo-guest" ] && [ -d "${exoStaticTools}/bin" ]; then
-      mkdir -p "$PWD/target/exo-static-bins"
-      cp -fL "${exoStaticTools}/bin/jj" "${exoStaticTools}/bin/rg" "${exoStaticTools}/bin/fd" "$PWD/target/x86_64-unknown-linux-musl/release/portia-exo-guest" "$PWD/target/exo-static-bins/"
-      chmod 0755 "$PWD/target/exo-static-bins/"*
-      export PORTIA_EXO_BINS_DIR="''${PORTIA_EXO_BINS_DIR:-$PWD/target/exo-static-bins}"
+    EXO_TARGET_DIR="''${CARGO_TARGET_DIR:-$PWD/target}"
+    if [ -x "$EXO_TARGET_DIR/x86_64-unknown-linux-musl/release/portia-exo-guest" ] && [ -d "${exoStaticTools}/bin" ]; then
+      mkdir -p "$EXO_TARGET_DIR/exo-static-bins"
+      cp -fL "${exoStaticTools}/bin/jj" "${exoStaticTools}/bin/rg" "${exoStaticTools}/bin/fd" "$EXO_TARGET_DIR/x86_64-unknown-linux-musl/release/portia-exo-guest" "$EXO_TARGET_DIR/exo-static-bins/"
+      chmod 0755 "$EXO_TARGET_DIR/exo-static-bins/"*
     fi
 
     if [ -f pyproject.toml ] && [ -f uv.lock ]; then
@@ -83,7 +83,7 @@ pkgs.mkShell {
       fi
       export PORTIA_PYTHON="$PWD/.venv/bin/python"
       export VIRTUAL_ENV="$PWD/.venv"
-      export PATH="$PWD/target/release:$PWD/target/debug:$PWD/.venv/bin:$PATH"
+      export PATH="$EXO_TARGET_DIR/release:$EXO_TARGET_DIR/debug:$PWD/.venv/bin:$PATH"
     fi
 
     echo "[portia nix-shell] Ready (PORTIA_PYTHON=''${PORTIA_PYTHON:-python3})."

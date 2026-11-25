@@ -39,8 +39,6 @@ def verify(*, check_cuda: bool = False) -> dict[str, object]:
         raise RuntimeError("sshd binary missing from image (required for zero-apt dstack boot)")
     if shutil.which("tini") is None:
         raise RuntimeError("tini binary missing from image (required for PID-1 signal reaping)")
-    if shutil.which("jj") is None:
-        raise RuntimeError("jj binary missing from image")
     for env_key in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
         if os.environ.get(env_key) != "1":
             raise RuntimeError(f"Expected {env_key}=1, got {os.environ.get(env_key)!r}")
@@ -54,7 +52,6 @@ def verify(*, check_cuda: bool = False) -> dict[str, object]:
         "has_causal_conv1d_fn": callable(getattr(m_ink, "causal_conv1d_fn", None)),
         "sshd": shutil.which("sshd"),
         "tini": shutil.which("tini"),
-        "jj": shutil.which("jj"),
     }
 
     if check_cuda:

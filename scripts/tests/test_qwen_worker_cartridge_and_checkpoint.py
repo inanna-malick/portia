@@ -460,7 +460,7 @@ class QwenWorkerCartridgeAndCheckpointTests(unittest.TestCase):
         self.assertEqual(float((detached_out - unwidened_base_out).abs().max().item()), 0.0)
 
     def test_unwrap_language_model_supports_causal_lm_and_vlm_wrappers(self) -> None:
-        from qwen_worker.checkpoint import _unwrap_language_model
+        from worker_common.checkpoint import unwrap_text_backbone as _unwrap_language_model
         from types import SimpleNamespace
 
         layers = ["layer0", "layer1"]

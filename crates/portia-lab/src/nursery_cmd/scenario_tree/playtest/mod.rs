@@ -548,7 +548,8 @@ pub fn step_playtest_session_with_options<'a>(
             .collect(),
         (&pre_sqlite_path, &sqlite_path),
         &state.inherited_history,
-    )?;
+    )?
+    .into_verdict_and_record();
     if let Some(record) = record {
         state.rubric_judgments.insert(nid, record);
     }

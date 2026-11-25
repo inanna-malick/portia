@@ -4,34 +4,37 @@
 
 use crate::flight_cmd::{
     apply_break_on_spec, deflate_flight_at_turn_or_bisect, fork_flight_branch_at_turn,
-    parse_hardware_profile_preset, parse_turn_selector_u32, render_flight_ekg,
-    render_flight_status_card, render_flight_turn_zoom_card, step_scheduler_with_flight_policy,
-    stop_flight_session, xray_flight_at_turn, FlightSession, FlightSessionState, FlightStatusKind,
+    parse_hardware_profile_preset, render_flight_ekg, render_flight_status_card,
+    render_flight_turn_zoom_card, resume_root_episode_slice, stop_flight_session,
+    xray_flight_at_turn, ContainerDropGuard, FlightSession, FlightSessionState, FlightStatusKind,
     FlightTargetSpec,
 };
 use crate::gym_cmd::{
-    configure_container_jj_repo_limits, configure_local_jj_repo_limits, load_gym_manifest_json,
-    preflight_gym_containers, reset_container_workspace_to_base_rev,
-    reset_local_git_workspace_to_base_rev, resolve_and_verify_exo_static_bins_dir,
-    resolve_plain_bpe_encoder, rewrite_prompt_git_to_jj, GymError, GymSuiteFilter, GymTraceDeck,
-    DEFAULT_VAULT_SPLIT_SEED,
+    cleanup_episode_kv_slots, load_gym_manifest_json, preflight_gym_containers,
+    reset_container_workspace_to_base_rev, reset_local_git_workspace_to_base_rev,
+    resolve_and_verify_exo_static_bins_dir, resolve_plain_bpe_encoder, rewrite_prompt_git_to_jj,
+    GymError, GymSuiteFilter, DEFAULT_VAULT_SPLIT_SEED,
 };
 use crate::worker_pool::run_on_lab_runtime;
 use anyhow::{bail, Context, Result};
 use clap::Subcommand;
 use portia_compiler::model_identity::WorkerLaunchOptions;
-use portia_core::exo::{ExoAnchorKind, RunResourceProfile};
-use portia_core::TmlReasoningEffort;
-use portia_exo::scheduler::{ActorScheduler, ActorSchedulerConfig};
+use portia_core::coords::{ContainerId, GitCommitSha};
+use portia_core::exo::{
+    CartridgeRequestSpec, D1ExperimentArm, DeflateSelector, FlightTurnSelector, RunResourceProfile,
+    WorkerEndpointSpec,
+};
+use portia_core::{ModelFamily, TmlReasoningEffort};
 use portia_exo::{ContainerGuestClient, InProcessGuestPort, JjSandbox, WorkspaceLease};
 use portia_runtime::{
-    connect_configured_http_worker, is_http_worker_url, resolve_default_cartridge_label_for_model,
+    connect_configured_http_worker, resolve_default_cartridge_label_for_model,
     spawn_configured_worker, ConfiguredWorkerClient,
 };
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::process::Command;
 
 static FLIGHT_CONTAINER_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -67,6 +70,9 @@ pub enum FlightSubcommand {
         /// Optional workspace-local test command (`0` held-out `test.patch` peeking!) for `--workspace` / `deflate`.
         #[arg(long)]
         test_cmd: Option<String>,
+        /// Optional explicit `D1` experiment arm (`stock`, `sham`, `patch`, `exomonad`).
+        #[arg(long)]
+        arm: Option<String>,
         /// Hardware resource preset (`h200`, `a100`, `workstation`, `test`).
         #[arg(long, default_value = "h200")]
         profile: String,
@@ -88,7 +94,7 @@ pub enum FlightSubcommand {
         /// Target model checkpoint identifier.
         #[arg(long, default_value = "thinkingmachines/Inkling-2-Mini")]
         model: String,
-        /// Optional compiled cartridge path.
+        /// Optional compiled cartridge path (`none` selects unpatched base).
         #[arg(long)]
         cartridge: Option<PathBuf>,
         /// Optional `inkling_skeleton.safetensors` path for exact `model.norm.weight` + `30 * tanh(z/30)` Coda/DLA lenses.
@@ -123,7 +129,7 @@ pub enum FlightSubcommand {
         /// Optional override for `--break-on` triggers (`rut,clause-drop,truncated,verified-diff`).
         #[arg(long)]
         break_on: Option<String>,
-        /// Optional operator supervisor directive injected before resuming.
+        /// Optional operator supervisor directive injected as a clean `<|message_user|>` node before resuming.
         #[arg(long)]
         directive: Option<String>,
         /// Keep container and `kv_slot`s warm on pause.
@@ -143,7 +149,7 @@ pub enum FlightSubcommand {
     Turn {
         #[arg(long)]
         run_dir: PathBuf,
-        /// Turn selector (`3` or `t3`).
+        /// Turn selector (`3`, `t3`, or `<actor>:t<turn>`).
         turn: String,
     },
     /// Render `<run_dir>/flight_ekg.png` (`5`-panel Episode-Horizon Activation EKG) in `< 1s` from the live `D1` bundle.
@@ -159,7 +165,7 @@ pub enum FlightSubcommand {
     Fork {
         #[arg(long)]
         run_dir: PathBuf,
-        /// Turn selector (`3` or `t3`) whose `pre_tN` state is cloned.
+        /// Turn selector (`3`, `t3`, or `<actor>:t<turn>`) whose `pre_tN` state is cloned.
         #[arg(long = "at")]
         at_turn: String,
         /// Optional child branch identifier.
@@ -173,12 +179,12 @@ pub enum FlightSubcommand {
         #[arg(long)]
         worker_cmd: Option<String>,
     },
-    /// Run `O(log_2 M)` `jj` milestone bisect (`--at bisect`) or target `--at tN`, mine `k` whitened
+    /// Run `O(log_2 M)` `jj` milestone bisect (`--at bisect`) or target `--at <selector>`, mine `k` whitened
     /// `Visit-41` siblings (`stem_tokens = 32`), compute `k_div`, and append `(Pass ⊥ Fail)` rows to Phenomenon Vault.
     Deflate {
         #[arg(long)]
         run_dir: PathBuf,
-        /// Turn selector (`t3`, `3`, or `bisect`).
+        /// Turn selector (`bisect`, `t3`, `3`, or `<actor>:t<turn>`).
         #[arg(long = "at", default_value = "bisect")]
         at_spec: String,
         /// Number of `Visit-41` QR-deflated siblings (`1..=8`).
@@ -203,7 +209,7 @@ pub enum FlightSubcommand {
     Xray {
         #[arg(long)]
         run_dir: PathBuf,
-        /// Turn selector (`3` or `t3`).
+        /// Turn selector (`3`, `t3`, or `<actor>:t<turn>`).
         #[arg(long = "at")]
         at_turn: String,
         #[arg(long)]
@@ -243,28 +249,60 @@ fn connect_flight_worker(
     worker_url: Option<&str>,
     worker_cmd: Option<&str>,
 ) -> Result<ConfiguredWorkerClient> {
+    let endpoint = WorkerEndpointSpec::try_from_cli(worker_url, worker_cmd)?;
+    let cart_spec = CartridgeRequestSpec::from_optional_cli_path(cartridge);
+    let eff_cartridge = cart_spec.as_sentinel_or_path();
     let launch_opts = WorkerLaunchOptions {
-        model_family: Some("inkling".to_string()),
+        model_family: Some(ModelFamily::INKLING_2_MINI_ID.to_string()),
         allow_cartridge_model_mismatch: false,
         trace_jsonl: None,
     };
-    let cart_label = resolve_default_cartridge_label_for_model(model, cartridge);
-    let url_opt = worker_url
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            worker_cmd
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && is_http_worker_url(s))
-        });
-    if let Some(url) = url_opt {
-        let client =
-            connect_configured_http_worker(model, cartridge, url, &cart_label, false, &launch_opts)?;
-        Ok(ConfiguredWorkerClient::Http(client))
-    } else {
-        let client =
-            spawn_configured_worker(model, cartridge, worker_cmd, &cart_label, false, &launch_opts)?;
-        Ok(ConfiguredWorkerClient::Stdio(client))
+    let cart_label = resolve_default_cartridge_label_for_model(model, eff_cartridge);
+    match endpoint {
+        WorkerEndpointSpec::ResidentHttp(url) => {
+            let client = connect_configured_http_worker(
+                model,
+                eff_cartridge,
+                &url,
+                &cart_label,
+                false,
+                &launch_opts,
+            )?;
+            Ok(ConfiguredWorkerClient::Http(client))
+        }
+        WorkerEndpointSpec::CustomShellStdio(cmd) => {
+            let client = spawn_configured_worker(
+                model,
+                eff_cartridge,
+                Some(cmd.as_str()),
+                &cart_label,
+                false,
+                &launch_opts,
+            )?;
+            Ok(ConfiguredWorkerClient::Stdio(client))
+        }
+        WorkerEndpointSpec::ManagedLocalStdio => {
+            let client =
+                spawn_configured_worker(model, eff_cartridge, None, &cart_label, false, &launch_opts)?;
+            Ok(ConfiguredWorkerClient::Stdio(client))
+        }
+    }
+}
+
+fn resolve_effective_worker_endpoints<'a>(
+    state: &'a FlightSessionState,
+    worker_url_override: Option<&'a str>,
+    worker_cmd_override: Option<&'a str>,
+) -> Result<(Option<&'a str>, Option<&'a str>)> {
+    let cli_spec = WorkerEndpointSpec::try_from_cli(worker_url_override, worker_cmd_override)?;
+    match cli_spec {
+        WorkerEndpointSpec::ResidentHttp(_) | WorkerEndpointSpec::CustomShellStdio(_) => {
+            Ok((worker_url_override, worker_cmd_override))
+        }
+        WorkerEndpointSpec::ManagedLocalStdio => {
+            let _ = state.worker_endpoint_spec()?;
+            Ok((state.worker_url.as_deref(), state.worker_cmd.as_deref()))
+        }
     }
 }
 
@@ -273,8 +311,8 @@ fn try_connect_optional_flight_worker(
     worker_url_override: Option<&str>,
     worker_cmd_override: Option<&str>,
 ) -> Result<Option<ConfiguredWorkerClient>> {
-    let eff_url = worker_url_override.or(state.worker_url.as_deref());
-    let eff_cmd = worker_cmd_override.or(state.worker_cmd.as_deref());
+    let (eff_url, eff_cmd) =
+        resolve_effective_worker_endpoints(state, worker_url_override, worker_cmd_override)?;
     if eff_url.is_none() && eff_cmd.is_none() {
         return Ok(None);
     }
@@ -282,45 +320,11 @@ fn try_connect_optional_flight_worker(
     Ok(Some(w))
 }
 
-fn build_resume_goal_markdown(state: &FlightSessionState) -> String {
-    let base_goal = match &state.target {
-        FlightTargetSpec::LocalWorkspace { prompt, .. } => prompt.clone(),
-        FlightTargetSpec::DeepSweContainer { task, .. } => {
-            rewrite_prompt_git_to_jj(&task.instruction_markdown)
-        }
-    };
-    if state.turn_records.is_empty() && state.pending_operator_directive.is_none() {
-        return base_goal;
-    }
-    let mut out = base_goal;
-    if !state.turn_records.is_empty() {
-        out.push_str("\n\n## Prior Flight Turns (Already Applied in Current `jj` Workspace)\n");
-        for rec in state.turn_records.iter().rev().take(12).rev() {
-            out.push_str(&format!(
-                "- step={} turn=t{} actor={} channel={} ok={} posture={:?} jj_commit={}\n",
-                rec.global_step,
-                rec.turn_id.0,
-                rec.actor_id,
-                rec.channel.as_str(),
-                rec.outcome_ok,
-                rec.posture_after,
-                rec.jj_commit_id.chars().take(12).collect::<String>(),
-            ));
-        }
-    }
-    if let Some(ref directive) = state.pending_operator_directive {
-        out.push_str("\n## Operator Supervisor Directive\n");
-        out.push_str(directive);
-        out.push('\n');
-    }
-    out
-}
-
 async fn launch_warm_deepswe_container(
     task: &crate::gym_cmd::DeepSweTaskSpec,
     flight_id: &str,
     verified_bins: &Path,
-) -> Result<String, GymError> {
+) -> Result<ContainerId, GymError> {
     let seq = FLIGHT_CONTAINER_SEQ.fetch_add(1, Ordering::Relaxed);
     let slug: String = flight_id
         .chars()
@@ -333,7 +337,11 @@ async fn launch_warm_deepswe_container(
         })
         .take(36)
         .collect();
-    let container_id = format!("portia-exo-flight-{slug}-{}-{seq}", std::process::id());
+    let container_id = ContainerId::try_new(format!(
+        "portia-exo-flight-{slug}-{}-{seq}",
+        std::process::id()
+    ))
+    .map_err(|e| GymError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string())))?;
     let cpus_str = task.cpus.max(1).to_string();
     let mem_str = format!("{}m", task.memory_mb.max(256));
 
@@ -343,7 +351,7 @@ async fn launch_warm_deepswe_container(
             "run",
             "-d",
             "--name",
-            &container_id,
+            container_id.as_str(),
             "--label",
             "portia.gym=1",
             "--label",
@@ -379,107 +387,6 @@ async fn launch_warm_deepswe_container(
     Ok(container_id)
 }
 
-async fn resume_persisted_flight_with_sandbox<P, W>(
-    state: &mut FlightSessionState,
-    sandbox: JjSandbox<P>,
-    worker: &mut W,
-    bpe_encoder: Arc<dyn portia_exo::PlainBpeEncoder>,
-    step_limit: Option<u32>,
-) -> Result<(), GymError>
-where
-    P: portia_exo::GuestExecPort,
-    W: portia_runtime::WorkerTransport + ?Sized,
-{
-    let prior_offset = u32::try_from(state.turn_records.len()).unwrap_or(0);
-    let remaining_turns = state.max_turns.saturating_sub(prior_offset).max(1);
-    let mut resume_profile = state.resource_profile.clone();
-    resume_profile.breakpoints.catastrophe_max_turns = remaining_turns;
-    let sched_policy = resume_profile.breakpoints.clone();
-
-    let sched_cfg = ActorSchedulerConfig {
-        max_total_turns: remaining_turns,
-        kv_slot_prefix: Some(format!("{}_r{prior_offset}", state.kv_slot_prefix)),
-        capture_bundle_dir: Some(state.bundle_dir()),
-        capture_anchor_kinds: vec![ExoAnchorKind::CotEndHandoff],
-        ..ActorSchedulerConfig::from_resource_profile(resume_profile)
-    };
-
-    let goal_md = build_resume_goal_markdown(state);
-    state.pending_operator_directive = None;
-
-    let mut scheduler = ActorScheduler::boot_root(
-        worker,
-        sandbox,
-        &goal_md,
-        state.effort,
-        sched_cfg,
-        state.seed.wrapping_add(u64::from(prior_offset)),
-        bpe_encoder,
-    )
-    .await?
-    .with_deflation_vault_dir(&state.run_dir);
-
-    let turns_jl = state.turns_jsonl_path();
-    let sqlite_db = state.sqlite_db_path();
-    let trace_deck = GymTraceDeck::open(Some(&turns_jl), Some(&sqlite_db)).await?;
-
-    let arm_lbl = state
-        .cartridge
-        .as_deref()
-        .and_then(|p| p.file_stem())
-        .and_then(|s| s.to_str())
-        .unwrap_or("stock")
-        .to_string();
-    let task_id = state.target.task_id().to_string();
-    let bundle_dir = state.bundle_dir();
-
-    let mut slice = step_scheduler_with_flight_policy(
-        &mut scheduler,
-        worker,
-        &state.flight_id,
-        &task_id,
-        &arm_lbl,
-        &sched_policy,
-        step_limit,
-        None,
-        None,
-        None,
-    )
-    .await?;
-
-    for mut rec in slice.receipt.turn_records {
-        rec.global_step = rec.global_step.saturating_add(prior_offset);
-        rec.turn_id.0 = rec.turn_id.0.saturating_add(prior_offset);
-        trace_deck.record_turn(&state.flight_id, &rec).await?;
-        state.turn_records.push(rec);
-    }
-    for mut ckpt in slice.newly_recorded_checkpoints.drain(..) {
-        ckpt.global_step = ckpt.global_step.saturating_add(prior_offset);
-        ckpt.turn_id.0 = ckpt.turn_id.0.saturating_add(prior_offset);
-        state.turn_checkpoints.push(ckpt);
-    }
-    let _ = crate::gym_cmd::write_episode_anchors_parquet(
-        &bundle_dir,
-        &state.flight_id,
-        &task_id,
-        &arm_lbl,
-        &[ExoAnchorKind::CotEndHandoff],
-        &state.turn_records,
-        None,
-    )?;
-
-    state.root_epistemic = slice.receipt.final_root_epistemic;
-    state.root_context_tree = slice.receipt.final_root_context_tree;
-    state.last_pause_reason = Some(slice.pause_reason);
-    state.status = if scheduler.is_root_terminal() && !state.keep_warm {
-        FlightStatusKind::Stopped
-    } else {
-        FlightStatusKind::Paused
-    };
-    state.save_atomic()?;
-    Ok(())
-}
-
 /// Execute a parsed [`FlightSubcommand`] and print its `< 180`-token summary card or JSON receipt.
 pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
     match subcmd {
@@ -492,6 +399,7 @@ pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
             workspace,
             prompt,
             test_cmd,
+            arm,
             profile,
             pause_every,
             break_on,
@@ -507,6 +415,11 @@ pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
             effort,
             seed,
         } => {
+            let _ = WorkerEndpointSpec::try_from_cli(worker_url.as_deref(), worker_cmd.as_deref())?;
+            let parsed_arm: Option<D1ExperimentArm> = arm
+                .as_deref()
+                .map(str::parse::<D1ExperimentArm>)
+                .transpose()?;
             let preset = parse_hardware_profile_preset(&profile)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
             let mut resource_profile = RunResourceProfile::from_preset(preset);
@@ -515,9 +428,10 @@ pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
             apply_break_on_spec(&mut resource_profile.breakpoints, &break_on)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
 
-            let parsed_effort = TmlReasoningEffort::parse_preset_or_decimal(&effort).ok_or_else(|| {
-                anyhow::anyhow!("invalid --effort {effort:?}")
-            })?;
+            let parsed_effort =
+                TmlReasoningEffort::parse_preset_or_decimal(&effort).ok_or_else(|| {
+                    anyhow::anyhow!("invalid --effort {effort:?}")
+                })?;
             let (bpe_encoder, _tok_harness, _tok_path) =
                 resolve_plain_bpe_encoder(&model, tokenizer_json.as_deref())?;
 
@@ -539,17 +453,18 @@ pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
                     worker_cmd.as_deref(),
                 )?;
                 run_on_lab_runtime(async move {
-                    let base_rev = reset_local_git_workspace_to_base_rev(&ws_root, "")?;
+                    let base_rev_raw = reset_local_git_workspace_to_base_rev(&ws_root, "")?;
+                    let base_git_rev = GitCommitSha::try_new(&base_rev_raw)
+                        .map_err(|e| anyhow::anyhow!("{e}"))?;
                     let sandbox = JjSandbox::init_or_attach(
                         InProcessGuestPort::new(&ws_root),
                         WorkspaceLease::default(),
                     )
                     .await?;
-                    configure_local_jj_repo_limits(&ws_root)?;
                     let target = FlightTargetSpec::LocalWorkspace {
                         workspace_root: ws_root,
                         prompt: goal_prompt.clone(),
-                        base_git_rev: base_rev,
+                        base_git_rev,
                         test_cmd,
                     };
                     let mut session = FlightSession::boot(
@@ -569,12 +484,24 @@ pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
                         bpe_encoder,
                     )
                     .await?;
+                    if let Some(explicit_arm) = parsed_arm {
+                        session.state.arm = explicit_arm;
+                    }
                     session.state.worker_url = worker_url;
                     session.state.worker_cmd = worker_cmd;
                     session.state.tokenizer_json = tokenizer_json;
                     session.state.save_atomic()?;
                     if steps != Some(0) {
                         session.step_until_pause(&mut worker, steps).await?;
+                    }
+                    if !keep_warm && session.scheduler.is_root_terminal() {
+                        cleanup_episode_kv_slots(
+                            &mut worker,
+                            Some(&session.state.kv_slot_prefix),
+                            &session.state.turn_records,
+                        );
+                        session.state.status = FlightStatusKind::Stopped;
+                        session.state.save_atomic()?;
                     }
                     Ok(render_flight_status_card(&session.state))
                 })?
@@ -600,9 +527,12 @@ pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
                 let eff_fid = flight_id.unwrap_or_else(|| task.task_id.clone());
 
                 run_on_lab_runtime(async {
-                    preflight_gym_containers(std::slice::from_ref(&task), deepswe_tasks_dir.as_deref())
-                        .await
-                        .map_err(anyhow::Error::new)
+                    preflight_gym_containers(
+                        std::slice::from_ref(&task),
+                        deepswe_tasks_dir.as_deref(),
+                    )
+                    .await
+                    .map_err(anyhow::Error::new)
                 })?;
 
                 let mut worker = connect_flight_worker(
@@ -614,22 +544,23 @@ pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
                 run_on_lab_runtime(async move {
                     let container_id =
                         launch_warm_deepswe_container(&task, &eff_fid, &verified_bins).await?;
+                    let mut container_guard = ContainerDropGuard::new(container_id.clone());
+
                     let init_base = task.base_git_rev.as_deref().unwrap_or("");
                     let resolved_base = reset_container_workspace_to_base_rev(
-                        &container_id,
+                        container_id.as_str(),
                         &task.workdir,
                         init_base,
                     )
                     .await?;
                     let guest_client = ContainerGuestClient::connect_docker_exec(
-                        &container_id,
+                        container_id.as_str(),
                         &task.workdir,
                         Path::new("/opt/exo/bin/portia-exo-guest"),
                     )
                     .await?;
                     let sandbox =
                         JjSandbox::init_or_attach(guest_client, WorkspaceLease::default()).await?;
-                    configure_container_jj_repo_limits(&container_id, &task.workdir).await?;
 
                     let mut task_with_rev = task.clone();
                     task_with_rev.base_git_rev = Some(resolved_base);
@@ -639,6 +570,8 @@ pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
                         task: task_with_rev,
                         container_id,
                         deepswe_tasks_dir,
+                        test_cmd,
+                        ephemeral_fork_image: None,
                     };
                     let mut session = FlightSession::boot(
                         &run_dir,
@@ -657,12 +590,32 @@ pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
                         bpe_encoder,
                     )
                     .await?;
+                    if let Some(explicit_arm) = parsed_arm {
+                        session.state.arm = explicit_arm;
+                    }
                     session.state.worker_url = worker_url;
                     session.state.worker_cmd = worker_cmd;
                     session.state.tokenizer_json = tokenizer_json;
                     session.state.save_atomic()?;
                     if steps != Some(0) {
                         session.step_until_pause(&mut worker, steps).await?;
+                    }
+                    if !keep_warm && session.scheduler.is_root_terminal() {
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(5),
+                            session.scheduler.sandbox().port().shutdown(),
+                        )
+                        .await;
+                        container_guard.teardown_now().await;
+                        cleanup_episode_kv_slots(
+                            &mut worker,
+                            Some(&session.state.kv_slot_prefix),
+                            &session.state.turn_records,
+                        );
+                        session.state.status = FlightStatusKind::Stopped;
+                        session.state.save_atomic()?;
+                    } else {
+                        container_guard.disarm();
                     }
                     Ok(render_flight_status_card(&session.state))
                 })?
@@ -679,6 +632,8 @@ pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
             worker_url,
             worker_cmd,
         } => {
+            let cli_endpoint =
+                WorkerEndpointSpec::try_from_cli(worker_url.as_deref(), worker_cmd.as_deref())?;
             let mut state = FlightSessionState::load(&run_dir)?;
             if state.status == FlightStatusKind::Stopped {
                 bail!("flight {} is already stopped", state.flight_id);
@@ -696,11 +651,21 @@ pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
             if let Some(kw) = keep_warm {
                 state.keep_warm = kw;
             }
-            if worker_url.is_some() {
-                state.worker_url = worker_url;
-            }
-            if worker_cmd.is_some() {
-                state.worker_cmd = worker_cmd;
+            match cli_endpoint {
+                WorkerEndpointSpec::ResidentHttp(_) => {
+                    if worker_url.is_some() {
+                        state.worker_url = worker_url;
+                        state.worker_cmd = None;
+                    } else {
+                        state.worker_cmd = worker_cmd;
+                        state.worker_url = None;
+                    }
+                }
+                WorkerEndpointSpec::CustomShellStdio(_) => {
+                    state.worker_cmd = worker_cmd;
+                    state.worker_url = None;
+                }
+                WorkerEndpointSpec::ManagedLocalStdio => {}
             }
             let (bpe_encoder, _, _) =
                 resolve_plain_bpe_encoder(&state.model, state.tokenizer_json.as_deref())?;
@@ -710,6 +675,7 @@ pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
                 state.worker_url.as_deref(),
                 state.worker_cmd.as_deref(),
             )?;
+            let warm_kv_already_live = matches!(worker, ConfiguredWorkerClient::Http(_));
 
             run_on_lab_runtime(async {
                 match state.target.clone() {
@@ -719,34 +685,63 @@ pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
                             WorkspaceLease::default(),
                         )
                         .await?;
-                        resume_persisted_flight_with_sandbox(
+                        let (_sb, root_terminal) = resume_root_episode_slice(
                             &mut state,
                             sb,
                             &mut worker,
                             bpe_encoder,
                             steps,
+                            warm_kv_already_live,
                         )
                         .await?;
+                        if root_terminal && !state.keep_warm {
+                            cleanup_episode_kv_slots(
+                                &mut worker,
+                                Some(&state.kv_slot_prefix),
+                                &state.turn_records,
+                            );
+                        }
                     }
                     FlightTargetSpec::DeepSweContainer {
-                        task, container_id, ..
+                        task,
+                        container_id,
+                        ephemeral_fork_image,
+                        ..
                     } => {
                         let guest = ContainerGuestClient::connect_docker_exec(
-                            &container_id,
+                            container_id.as_str(),
                             &task.workdir,
                             Path::new("/opt/exo/bin/portia-exo-guest"),
                         )
                         .await?;
                         let sb =
                             JjSandbox::init_or_attach(guest, WorkspaceLease::default()).await?;
-                        resume_persisted_flight_with_sandbox(
+                        let (sb, root_terminal) = resume_root_episode_slice(
                             &mut state,
                             sb,
                             &mut worker,
                             bpe_encoder,
                             steps,
+                            warm_kv_already_live,
                         )
                         .await?;
+                        if root_terminal && !state.keep_warm {
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(5),
+                                sb.port().shutdown(),
+                            )
+                            .await;
+                            let mut guard = ContainerDropGuard::new(container_id);
+                            if let Some(img) = ephemeral_fork_image {
+                                guard = guard.with_ephemeral_image(img);
+                            }
+                            guard.teardown_now().await;
+                            cleanup_episode_kv_slots(
+                                &mut worker,
+                                Some(&state.kv_slot_prefix),
+                                &state.turn_records,
+                            );
+                        }
                     }
                 }
                 Ok(())
@@ -760,8 +755,8 @@ pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
         }
         FlightSubcommand::Turn { run_dir, turn } => {
             let state = FlightSessionState::load(&run_dir)?;
-            let turn_no = parse_turn_selector_u32(&turn)?;
-            let card = render_flight_turn_zoom_card(&state, turn_no)?;
+            let selector: FlightTurnSelector = turn.parse()?;
+            let card = render_flight_turn_zoom_card(&state, &selector)?;
             println!("{card}");
         }
         FlightSubcommand::Ekg {
@@ -788,19 +783,22 @@ pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
             worker_cmd,
         } => {
             let mut state = FlightSessionState::load(&run_dir)?;
-            let turn_no = parse_turn_selector_u32(&at_turn)?;
+            let selector: FlightTurnSelector = at_turn.parse()?;
             let mut worker_opt = try_connect_optional_flight_worker(
                 &state,
                 worker_url.as_deref(),
                 worker_cmd.as_deref(),
             )?;
-            let rec = fork_flight_branch_at_turn(
-                &mut state,
-                turn_no,
-                name.as_deref(),
-                branch_dir.as_deref(),
-                worker_opt.as_mut(),
-            )?;
+            let rec = run_on_lab_runtime(async {
+                Ok(fork_flight_branch_at_turn(
+                    &mut state,
+                    &selector,
+                    name.as_deref(),
+                    branch_dir.as_deref(),
+                    worker_opt.as_mut(),
+                )
+                .await?)
+            })?;
             println!("{}", serde_json::to_string_pretty(&rec)?);
         }
         FlightSubcommand::Deflate {
@@ -814,10 +812,14 @@ pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
             worker_cmd,
         } => {
             let mut state = FlightSessionState::load(&run_dir)?;
+            let selector: DeflateSelector = at_spec.parse()?;
             let (_, tok_harness, _) =
                 resolve_plain_bpe_encoder(&state.model, state.tokenizer_json.as_deref())?;
-            let eff_url = worker_url.as_deref().or(state.worker_url.as_deref());
-            let eff_cmd = worker_cmd.as_deref().or(state.worker_cmd.as_deref());
+            let (eff_url, eff_cmd) = resolve_effective_worker_endpoints(
+                &state,
+                worker_url.as_deref(),
+                worker_cmd.as_deref(),
+            )?;
             let mut worker =
                 connect_flight_worker(&state.model, state.cartridge.as_deref(), eff_url, eff_cmd)?;
 
@@ -833,7 +835,7 @@ pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
                             &mut state,
                             &mut sb,
                             &mut worker,
-                            &at_spec,
+                            &selector,
                             k_siblings,
                             test_cmd.as_deref(),
                             vault_dir.as_deref(),
@@ -846,7 +848,7 @@ pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
                         task, container_id, ..
                     } => {
                         let guest = ContainerGuestClient::connect_docker_exec(
-                            &container_id,
+                            container_id.as_str(),
                             &task.workdir,
                             Path::new("/opt/exo/bin/portia-exo-guest"),
                         )
@@ -857,7 +859,7 @@ pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
                             &mut state,
                             &mut sb,
                             &mut worker,
-                            &at_spec,
+                            &selector,
                             k_siblings,
                             test_cmd.as_deref(),
                             vault_dir.as_deref(),
@@ -880,7 +882,7 @@ pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
             worker_cmd,
         } => {
             let state = FlightSessionState::load(&run_dir)?;
-            let turn_no = parse_turn_selector_u32(&at_turn)?;
+            let selector: FlightTurnSelector = at_turn.parse()?;
             let mut worker_opt = try_connect_optional_flight_worker(
                 &state,
                 worker_url.as_deref(),
@@ -889,7 +891,7 @@ pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
             let receipt = xray_flight_at_turn(
                 &state,
                 worker_opt.as_mut(),
-                turn_no,
+                &selector,
                 skeleton.as_deref(),
                 include_gate1,
                 out_dir.as_deref(),
@@ -915,7 +917,7 @@ pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
                     FlightTargetSpec::DeepSweContainer {
                         task, container_id, ..
                     } => match ContainerGuestClient::connect_docker_exec(
-                        container_id,
+                        container_id.as_str(),
                         &task.workdir,
                         Path::new("/opt/exo/bin/portia-exo-guest"),
                     )

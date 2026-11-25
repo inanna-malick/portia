@@ -412,6 +412,48 @@ class TraceQueriesUnifiedViewSuite(unittest.TestCase):
             finally:
                 con.close()
 
+    def test_colon_containing_jsonl_paths_json_array_never_splits_on_colons(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            dir_a = Path(tmp) / "2026-11-24T19:00:00Z_ExoPayload:edit"
+            dir_b = Path(tmp) / "2026-11-24T20:15:30Z_ExoPlan:bash"
+            dir_a.mkdir(parents=True, exist_ok=True)
+            dir_b.mkdir(parents=True, exist_ok=True)
+            jl_a = _write_jsonl_fixture(dir_a / "turns_stream.jsonl")
+            jl_b = dir_b / "extra.episodes.jsonl"
+            jl_b.write_text(
+                json.dumps(
+                    {
+                        "episode_id": "ep-colon-2",
+                        "task_id": "task:colon:2",
+                        "passed": True,
+                        "turns_executed": 1,
+                        "final_posture": "verified",
+                        "actor_turn_records": [
+                            {
+                                "global_step": 0,
+                                "actor_id": "root",
+                                "turn_id": 0,
+                                "role_stance": "implementer",
+                                "channel": "respond",
+                                "posture_after": "verified",
+                                "outcome_ok": True,
+                            }
+                        ],
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            spec_json = json.dumps([str(jl_a), str(jl_b)])
+            out = trace_queries.run_trace_cli_bridge(
+                mode="sql",
+                jsonl_path=spec_json,
+                arg1="SELECT COUNT(*) AS n FROM turns_v",
+                arg2="5",
+            )
+            self.assertEqual(out["rows"], [["4"]])
+
 
 if __name__ == "__main__":
     unittest.main()

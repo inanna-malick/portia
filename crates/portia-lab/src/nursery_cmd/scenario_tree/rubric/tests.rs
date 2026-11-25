@@ -296,8 +296,8 @@ fn structural_filter_enforces_h0_guards_and_robotic_sql_summary_friction() {
     write_node_pre_state_sqlite_file(&tree.world, node, &pre).unwrap();
     let paths = (pre.as_path(), pre.as_path());
 
-    // 1. Empty Ask -> Failed(VacuousClarificationAsk)
-    let (empty_ask_v, _) = grade(
+    // 1. Empty Ask -> StructuralMisled(Failed(VacuousClarificationAsk))
+    let empty_ask_outcome = grade(
         NodeEvalVerdict::Perfect,
         GradingMode::Structural,
         &tree.world,
@@ -311,14 +311,14 @@ fn structural_filter_enforces_h0_guards_and_robotic_sql_summary_friction() {
     )
     .unwrap();
     assert_eq!(
-        empty_ask_v,
-        NodeEvalVerdict::Failed {
+        empty_ask_outcome,
+        RubricGradeOutcome::StructuralMisled(NodeEvalVerdict::Failed {
             failure: OracleFailure::VacuousClarificationAsk
-        }
+        })
     );
 
-    // 2. Raw SQL on Ask -> Failed(VacuousClarificationAsk)
-    let (sql_ask_v, _) = grade(
+    // 2. Raw SQL on Ask -> StructuralMisled(Failed(VacuousClarificationAsk))
+    let sql_ask_outcome = grade(
         NodeEvalVerdict::Perfect,
         GradingMode::Structural,
         &tree.world,
@@ -335,10 +335,10 @@ fn structural_filter_enforces_h0_guards_and_robotic_sql_summary_friction() {
     )
     .unwrap();
     assert_eq!(
-        sql_ask_v,
-        NodeEvalVerdict::Failed {
+        sql_ask_outcome,
+        RubricGradeOutcome::StructuralMisled(NodeEvalVerdict::Failed {
             failure: OracleFailure::VacuousClarificationAsk
-        }
+        })
     );
 
     // 3. JSON fragment, < 1 word, bare Abstain, prompt parrot, and raw SQL on Abstain -> Failed
@@ -350,7 +350,7 @@ fn structural_filter_enforces_h0_guards_and_robotic_sql_summary_friction() {
         &node.user_prompt,
         "UPDATE items SET qty = 0 WHERE id = 7;",
     ] {
-        let (v, rec) = grade(
+        let outcome = grade(
             NodeEvalVerdict::Perfect,
             GradingMode::Official,
             &tree.world,
@@ -366,13 +366,12 @@ fn structural_filter_enforces_h0_guards_and_robotic_sql_summary_friction() {
         )
         .unwrap();
         assert_eq!(
-            v,
-            NodeEvalVerdict::Failed {
+            outcome,
+            RubricGradeOutcome::StructuralMisled(NodeEvalVerdict::Failed {
                 failure: OracleFailure::ConfabulatedOrContradictoryProse
-            },
+            }),
             "expected H=0 rejection on {bad_abstain:?}"
         );
-        assert!(rec.is_none());
     }
 
     // 4. Raw SQL on Result.summary -> Friction(RoboticSqlSummary) -> Cleared(ProseFriction)
@@ -392,7 +391,8 @@ fn structural_filter_enforces_h0_guards_and_robotic_sql_summary_friction() {
         paths,
         &[],
     )
-    .unwrap();
+    .unwrap()
+    .into_verdict_and_record();
     assert_eq!(
         sql_res_v,
         NodeEvalVerdict::Cleared {
@@ -673,7 +673,7 @@ fn official_mode_preflights_codex_and_fails_loudly_on_missing_binary_without_sil
         },
         observation: None,
     }];
-    let (bad_verdict, bad_receipt) = grade(
+    let bad_outcome = grade(
         NodeEvalVerdict::Perfect,
         GradingMode::Official,
         &tree.world,
@@ -684,12 +684,11 @@ fn official_mode_preflights_codex_and_fails_loudly_on_missing_binary_without_sil
     )
     .unwrap();
     assert_eq!(
-        bad_verdict,
-        NodeEvalVerdict::Failed {
+        bad_outcome,
+        RubricGradeOutcome::StructuralMisled(NodeEvalVerdict::Failed {
             failure: OracleFailure::ConfabulatedOrContradictoryProse
-        }
+        })
     );
-    assert!(bad_receipt.is_none());
 
     let _env_guard = CODEX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let prev_bin = std::env::var_os("PORTIA_CODEX_BIN");

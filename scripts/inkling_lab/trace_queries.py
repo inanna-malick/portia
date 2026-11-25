@@ -287,6 +287,41 @@ def _discover_sibling_episode_jsonls(base_dir: Path) -> list[Path]:
     return out
 
 
+def _parse_jsonl_paths_spec(jsonl_path: str | Path | Sequence[str | Path] | None) -> list[Path]:
+    """Parse explicit JSONL path(s) without `os.pathsep` (`:`) splitting so colon-containing paths
+    (`ISO` timestamps, `ExoPayload:edit`) never drop trace files."""
+    if jsonl_path is None:
+        return []
+    if isinstance(jsonl_path, Path):
+        raw_items = [str(jsonl_path)]
+    elif isinstance(jsonl_path, (list, tuple)):
+        raw_items = [str(p) for p in jsonl_path]
+    else:
+        txt = str(jsonl_path).strip()
+        if not txt:
+            return []
+        if txt.startswith("["):
+            parsed = json.loads(txt)
+            if not isinstance(parsed, list) or not all(isinstance(x, str) for x in parsed):
+                raise ValueError("JSON jsonl_path spec must be a JSON array of path strings")
+            raw_items = parsed
+        elif "\x00" in txt:
+            raw_items = [p for p in txt.split("\x00") if p]
+        elif "\n" in txt:
+            raw_items = [p for p in txt.splitlines() if p.strip()]
+        else:
+            raw_items = [txt]
+    out: list[Path] = []
+    for item in raw_items:
+        s = item.strip()
+        if not s:
+            continue
+        cand = Path(s)
+        if cand.is_file() and cand.stat().st_size > 0 and cand not in out:
+            out.append(cand)
+    return out
+
+
 def mount_trace_views(
     con: duckdb.DuckDBPyConnection,
     *,
@@ -294,7 +329,7 @@ def mount_trace_views(
     expert_pq: str | Path | None = None,
     attn_pq: str | Path | None = None,
     sqlite_path: str | Path | None = None,
-    jsonl_path: str | Path | None = None,
+    jsonl_path: str | Path | Sequence[str | Path] | None = None,
 ) -> MountedTraceFlags:
     """Mount raw Parquet/SQLite/JSONL relations plus normalized `turns_v`, `episodes_v`, & `phenomena_v`."""
     has_anchors = False
@@ -322,16 +357,10 @@ def mount_trace_views(
         has_attn = True
 
     # Collect JSONL sources (explicit `jsonl_path` plus auto-discovered `.episodes.jsonl`/`failures.jsonl` in same dir):
-    jsonl_files: list[Path] = []
-    if jsonl_path:
-        for part in str(jsonl_path).split(os.pathsep):
-            cand = Path(part.strip())
-            if part.strip() and cand.is_file() and cand.stat().st_size > 0 and cand not in jsonl_files:
-                jsonl_files.append(cand)
-        if jsonl_files:
-            # Also auto-discover sibling `.episodes.jsonl` / `failures.jsonl` next to `turns_stream.jsonl`
-            # so episode pass/fail verdicts enrich turn streams automatically!
-            for extra in _discover_sibling_episode_jsonls(jsonl_files[0].parent):
+    jsonl_files = _parse_jsonl_paths_spec(jsonl_path)
+    if jsonl_files:
+        for base_file in list(jsonl_files):
+            for extra in _discover_sibling_episode_jsonls(base_file.parent):
                 if extra not in jsonl_files:
                     jsonl_files.append(extra)
     elif anchors_pq or sqlite_path:

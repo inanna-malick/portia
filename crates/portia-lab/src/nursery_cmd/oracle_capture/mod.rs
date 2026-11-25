@@ -3,6 +3,7 @@
 //! (`40` slots, `theta_rad = 0.72`) + 6-bank `ModePayload` + `ModePlan` [`CompileCartridgeInputSpec`]
 //! strictly from `WorldPartition::CalibrationTrain`.
 
+pub use self::harvester::{validate_calibration_payload, ValidatedCalibrationPayload};
 pub use procedural::CalibrationTrajectoryVariant;
 pub use self::rule::{
     is_compiled_structural_payload_boundary, OracleCaptureHarvestConfig,

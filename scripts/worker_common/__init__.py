@@ -50,6 +50,12 @@ from .inkling_loop_pass import (
     load_inkling_text_checkpoint,
     lookup_inkling_inputs_embeds,
 )
+from .lazy_experts import (
+    LazyExpertLruCache,
+    MmapLazyCompressedExperts,
+    mount_lazy_compressed_experts,
+    should_enable_lazy_experts,
+)
 from .sampling import sample_next_token
 from .utf8_stream import IncrementalUtf8Decoder
 
@@ -64,7 +70,9 @@ __all__ = [
     "INKLING_2_MINI_TOTAL_VISITS",
     "INKLING_NATURAL_VOCAB_LIMIT",
     "IncrementalUtf8Decoder",
+    "LazyExpertLruCache",
     "LoopSiteKey",
+    "MmapLazyCompressedExperts",
     "ORIENT_TRUNK_BANK",
     "PinnedGpuBitmaskBuffer",
     "PlainVocabCodec",
@@ -86,12 +94,14 @@ __all__ = [
     "llguidance",
     "load_inkling_text_checkpoint",
     "lookup_inkling_inputs_embeds",
+    "mount_lazy_compressed_experts",
     "normalize_bank_key",
     "parse_canonical_site_key",
     "resolve_fallback_bank_key",
     "resolve_local_or_hf_checkpoint",
     "resolve_portia_cli_binary",
     "sample_next_token",
+    "should_enable_lazy_experts",
     "unwrap_inkling_text_model",
     "unwrap_text_backbone",
     "validate_mlp_bundle_tensors",

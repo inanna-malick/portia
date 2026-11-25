@@ -805,7 +805,7 @@ fn trace_d1_canonical_bundle_failures_jsonl_relative_drop_sandbox_html_and_bisec
         &d1_dir,
         "ep-d1",
         "task-d1",
-        "base",
+        portia_core::exo::D1ExperimentArm::Stock,
         &[ExoAnchorKind::CotEndHandoff],
         &[turn0.clone(), turn1.clone()],
         None,
@@ -1105,4 +1105,266 @@ fn trace_d1_canonical_bundle_failures_jsonl_relative_drop_sandbox_html_and_bisec
         "expected first failing milestone at step 2, got:\n{bisect_md}"
     );
     assert!(estimate_charter_tokens(&bisect_md) <= MAX_TRACE_CLI_TOKENS);
+}
+
+#[test]
+fn trace_cli_resolves_and_queries_multiple_jsonl_files_inside_colon_paths() {
+    use crate::gym_cmd::{
+        build_gym_forensic_packet, FinalizedPatchReceipt, GymVerifierReceipt, GymVerifierVerdict,
+    };
+    use crate::lab_cli::trace_cli::{render_trace_subcommand, TraceDataSources};
+    use portia_exo::scheduler::ActorTurnStreamRecord;
+    use portia_exo::{ActorId, ExoChannel, ExoEpistemicState, ExoRoleStance, TurnId, WorktreePosture};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    // Directory name intentionally embeds ISO-timestamp colons + `ExoPayload:edit` colon syntax (Bug #4):
+    let colon_dir = tmp
+        .path()
+        .join("run_2026-11-24T20:00:00Z_ExoPayload:edit");
+    std::fs::create_dir_all(&colon_dir).expect("mkdir colon_dir");
+
+    let rec = ActorTurnStreamRecord {
+        global_step: 0,
+        actor_id: ActorId::root(),
+        parent_actor_id: None,
+        turn_id: TurnId(0),
+        role_stance: ExoRoleStance::Implementer,
+        channel: ExoChannel::Edit,
+        bank_spans: Vec::new(),
+        pre_turn_jj_op_id: "aa00".to_string(),
+        jj_op_id: "bb11".to_string(),
+        jj_commit_id: "0123456".to_string(),
+        rng_seed: 42,
+        posture_after: WorktreePosture::DirtyUnverified,
+        outcome_ok: true,
+        deflation_spec_sha16: None,
+        visit41_anchor_id: None,
+        v41_whitened_max_lag4_cos: Some(0.21),
+        l23_clause_attn_mass: vec![0.45],
+    };
+    let stream_line = serde_json::json!({
+        "episode_id": "ep-colon-1",
+        "global_step": rec.global_step,
+        "actor_id": rec.actor_id,
+        "parent_actor_id": rec.parent_actor_id,
+        "turn_id": rec.turn_id,
+        "role_stance": rec.role_stance,
+        "channel": rec.channel,
+        "bank_spans": rec.bank_spans,
+        "pre_turn_jj_op_id": rec.pre_turn_jj_op_id,
+        "jj_op_id": rec.jj_op_id,
+        "jj_commit_id": rec.jj_commit_id,
+        "rng_seed": rec.rng_seed,
+        "posture_after": rec.posture_after,
+        "outcome_ok": rec.outcome_ok,
+    });
+    std::fs::write(
+        colon_dir.join("turns_stream.jsonl"),
+        format!("{}\n", serde_json::to_string(&stream_line).unwrap()),
+    )
+    .expect("write turns_stream.jsonl");
+
+    let pkt = build_gym_forensic_packet(
+        "task:colon:1",
+        1,
+        ExoEpistemicState::default(),
+        FinalizedPatchReceipt {
+            task_id: "task:colon:1".to_string(),
+            container_id: "cid-colon".to_string(),
+            patch_path: colon_dir.join("model.patch"),
+            patch_bytes: 16,
+            salvaged_via_fallback: false,
+            container_removed: true,
+            jj_replay_archive_path: None,
+        },
+        Some(GymVerifierReceipt {
+            task_id: "task:colon:1".to_string(),
+            verdict: GymVerifierVerdict::Passed,
+            reward: 1.0,
+            exit_code: Some(0),
+            duration_ms: 12,
+            verifier_stdout_tail: String::new(),
+            verifier_stderr_tail: String::new(),
+        }),
+        None,
+    );
+    std::fs::write(
+        colon_dir.join("failures.jsonl"),
+        format!("{}\n", serde_json::to_string(&pkt).unwrap()),
+    )
+    .expect("write failures.jsonl");
+
+    let sources = TraceDataSources::resolve(Some(&colon_dir), None, None)
+        .expect("resolve colon_dir trace sources");
+    assert_eq!(
+        sources.jsonl_files.len(),
+        2,
+        "both turns_stream.jsonl and failures.jsonl inside colon_dir must be preserved"
+    );
+
+    let LabCommands::Trace { action } = LabCli::try_parse_from([
+        "portia-lab",
+        "trace",
+        "status",
+        "--dir",
+        colon_dir.to_str().unwrap(),
+    ])
+    .unwrap()
+    .command
+    else {
+        panic!("expected Trace");
+    };
+    let status_md = render_trace_subcommand(&action)
+        .expect("trace_queries.py must load JSON-encoded Vec<PathBuf> with colons without splitting on `:`");
+    assert!(status_md.contains('|'), "expected markdown status table: {status_md}");
+}
+
+#[test]
+fn nursery_and_gym_command_modes_reject_conflicting_cli_flags_fail_closed() {
+    use crate::{
+        build_gym_run_config_from_cli, validate_calibration_payload, GymCommandMode,
+        NurseryCommandMode, PlaytestCommand, ValidatedCalibrationPayload,
+    };
+    use portia_core::domain::ResultRowPresence;
+    use portia_core::exo::D1ExperimentArm;
+    use portia_core::Mode;
+
+    // 1. NurseryCommandMode fail-closed door rejections (Bug #12):
+    for bad_args in [
+        &[
+            "portia-lab",
+            "nursery",
+            "--playtest-dir",
+            "/tmp/pt",
+            "--playtest-payload",
+            "SELECT 1;",
+        ][..],
+        &[
+            "portia-lab",
+            "nursery",
+            "--playtest-dir",
+            "/tmp/pt",
+            "--playtest-mode",
+            "read",
+        ][..],
+        &[
+            "portia-lab",
+            "nursery",
+            "--playtest-payload",
+            "SELECT 1;",
+        ][..],
+        &[
+            "portia-lab",
+            "nursery",
+            "--from-report-json",
+            "/tmp/r.json",
+            "--playtest-dir",
+            "/tmp/pt",
+        ][..],
+        &["portia-lab", "nursery", "--bank-only"][..],
+        &[
+            "portia-lab",
+            "nursery",
+            "--save-bank-json",
+            "/tmp/a.json",
+            "--load-bank-json",
+            "/tmp/b.json",
+        ][..],
+    ] {
+        let cli = LabCli::try_parse_from(bad_args).expect("clap parse");
+        assert!(
+            NurseryCommandMode::try_from_cli(cli.command).is_err(),
+            "expected NurseryCommandMode::try_from_cli to reject conflicting flags: {bad_args:?}"
+        );
+    }
+
+    // Valid Playtest::Step & Playtest::Init dispatch cleanly:
+    let step_cli = LabCli::try_parse_from([
+        "portia-lab",
+        "nursery",
+        "--playtest-dir",
+        "/tmp/pt",
+        "--playtest-mode",
+        "read",
+        "--playtest-payload",
+        "SELECT 1;",
+    ])
+    .unwrap();
+    assert!(matches!(
+        NurseryCommandMode::try_from_cli(step_cli.command).unwrap(),
+        NurseryCommandMode::Playtest(PlaytestCommand::Step { .. })
+    ));
+
+    // 2. GymCommandMode & WorkerEndpointSpec fail-closed door rejections:
+    for bad_gym in [
+        &[
+            "portia-lab",
+            "gym",
+            "--import-from-deepswe",
+            "/tmp/ds",
+            "--patch-eval-spec",
+            "/tmp/spec.json",
+        ][..],
+        &[
+            "portia-lab",
+            "gym",
+            "--manifest-json",
+            "/tmp/m.json",
+            "--worker-url",
+            "http://127.0.0.1:18880",
+            "--worker-cmd",
+            "python worker.py",
+        ][..],
+        &[
+            "portia-lab",
+            "gym",
+            "--manifest-json",
+            "/tmp/m.json",
+            "--arm",
+            "bogus-arm",
+        ][..],
+        &["portia-lab", "gym"][..],
+    ] {
+        let cli = LabCli::try_parse_from(bad_gym).expect("clap parse");
+        let res = build_gym_run_config_from_cli(cli.command).and_then(GymCommandMode::try_from_config);
+        assert!(
+            res.is_err(),
+            "expected GymCommandMode to reject invalid/conflicting flags: {bad_gym:?}"
+        );
+    }
+
+    let sham_cli = LabCli::try_parse_from([
+        "portia-lab",
+        "gym",
+        "--manifest-json",
+        "/tmp/m.json",
+        "--arm",
+        "sham",
+    ])
+    .unwrap();
+    let sham_cfg = build_gym_run_config_from_cli(sham_cli.command).unwrap();
+    assert_eq!(sham_cfg.arm, D1ExperimentArm::Sham);
+    assert!(matches!(
+        GymCommandMode::try_from_config(sham_cfg).unwrap(),
+        GymCommandMode::SuiteSweep(_)
+    ));
+
+    // 3. ValidatedCalibrationPayload domain sum type (`0` `Option<bool>` ambiguity, Bug #13):
+    assert_eq!(
+        validate_calibration_payload(Mode::Result, r#"{"summary":"No matching rows.","rows":[]}"#)
+            .unwrap(),
+        ValidatedCalibrationPayload::Result(ResultRowPresence::Empty)
+    );
+    assert_eq!(
+        validate_calibration_payload(
+            Mode::Result,
+            r#"{"summary":"Found 1 matching row.","rows":[{"x":1}]}"#
+        )
+        .unwrap(),
+        ValidatedCalibrationPayload::Result(ResultRowPresence::NonEmpty)
+    );
+    assert_eq!(
+        validate_calibration_payload(Mode::Ask, "Which fiscal quarter should I filter on?").unwrap(),
+        ValidatedCalibrationPayload::VoidSql
+    );
 }

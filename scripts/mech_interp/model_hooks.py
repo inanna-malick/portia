@@ -213,11 +213,11 @@ def load_qwen_for_mech_interp(
     device: Optional[str] = None,
     dtype: torch.dtype = torch.bfloat16,
 ) -> Tuple[nn.Module, Any, str]:
-    """Load Qwen3.5 local-first using `qwen_worker.checkpoint` resolution."""
+    """Load Qwen3.5 local-first using `worker_common.checkpoint` resolution."""
     import transformers
     from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
     from transformers.utils import cached_file
-    from qwen_worker.checkpoint import _load_checkpoint_local_first
+    from worker_common.checkpoint import _load_checkpoint_local_first
 
     resolved_dev = device or ("cuda" if torch.cuda.is_available() else "cpu")
     tokenizer, model, _rev, resolved_path = _load_checkpoint_local_first(
@@ -273,29 +273,10 @@ class CartridgeBankMounter:
         self.widened = 0
 
     def _ensure_widened(self, added: int) -> None:
-        cur_m = int(self.layers[0].mlp.gate_proj.weight.shape[0])
-        if cur_m >= self.base_m + added:
-            self.widened = cur_m - self.base_m
-            return
-        m_ext = self.base_m + added
-        with torch.no_grad():
-            for blk in self.layers:
-                mlp = blk.mlp
-                gw, uw, dw = mlp.gate_proj.weight, mlp.up_proj.weight, mlp.down_proj.weight
-                d_model, dt, dev = int(gw.shape[1]), gw.dtype, gw.device
-                ng = nn.Linear(d_model, m_ext, bias=False, device=dev, dtype=dt)
-                nu = nn.Linear(d_model, m_ext, bias=False, device=dev, dtype=dt)
-                nd = nn.Linear(m_ext, d_model, bias=False, device=dev, dtype=dt)
-                ng.weight.zero_()
-                nu.weight.zero_()
-                nd.weight.zero_()
-                ng.weight[: self.base_m].copy_(gw[: self.base_m])
-                nu.weight[: self.base_m].copy_(uw[: self.base_m])
-                nd.weight[:, : self.base_m].copy_(dw[:, : self.base_m])
-                if hasattr(mlp, "intermediate_size"):
-                    mlp.intermediate_size = m_ext
-                mlp.gate_proj, mlp.up_proj, mlp.down_proj = ng, nu, nd
-        self.widened = added
+        from worker_common.banks import widen_qwen_mlp_projections
+
+        m_ext = widen_qwen_mlp_projections(self.layers, self.base_m, added, torch_mod=torch)
+        self.widened = m_ext - self.base_m
 
     def mount(self, bank_name: str = "Base") -> None:
         """Mount `'Base'` (zeros widened slots) or a named bank such as `'OrientTrunk'`."""
@@ -319,13 +300,6 @@ class CartridgeBankMounter:
                 self._apply_entries(int(l_str), entries)
 
     def _apply_entries(self, layer_idx: int, entries: Any) -> None:
-        mlp = self.layers[layer_idx].mlp
-        dt, dev = mlp.gate_proj.weight.dtype, mlp.gate_proj.weight.device
-        for e in entries if isinstance(entries, list) else [entries]:
-            lo, hi = int(e["slot_lo"]), int(e["slot_hi"])
-            wg = torch.tensor(e["w_gate"], dtype=torch.float32, device=dev).to(dt)
-            wu = torch.tensor(e["w_up"], dtype=torch.float32, device=dev).to(dt)
-            wd = torch.tensor(e["w_down"], dtype=torch.float32, device=dev).to(dt)
-            mlp.gate_proj.weight[lo:hi].copy_(wg)
-            mlp.up_proj.weight[lo:hi].copy_(wu)
-            mlp.down_proj.weight[:, lo:hi].copy_(wd)
+        from worker_common.banks import copy_qwen_mlp_slot_entries
+
+        copy_qwen_mlp_slot_entries(self.layers[layer_idx].mlp, entries, torch_mod=torch, cache_in_dict=False)

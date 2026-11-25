@@ -350,7 +350,8 @@ pub(in crate::nursery_cmd) fn execute_single_scenario_node(
             .collect(),
         (&pre_sqlite_path, &child_sqlite_path),
         &inherited_history,
-    )?;
+    )?
+    .into_verdict_and_record();
     // Warm KV continuation is gated on `verdict.is_pass()` (`Friction` preserves live KV; `Misled` forces `CheckpointRescued`).
     let passed = verdict.is_pass();
     let elapsed_ms = started.elapsed().as_millis() as u64;

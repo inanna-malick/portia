@@ -10,10 +10,8 @@ RUN python -c "import torch,sys; assert sys.version_info[:2] == (3,12) and torch
 RUN python -m pip install --no-cache-dir \
     'transformers==5.24.0' 'accelerate==1.15.0' 'llguidance==1.9.1' 'duckdb==1.4.4' \
     'pyarrow==23.0.1' 'safetensors==0.8.0' 'einops==0.8.2' 'matplotlib==3.11.2' 'scipy==1.18.1'
-RUN apt-get update && apt-get install --no-install-recommends -y git ripgrep curl ca-certificates g++ && \
-    curl -fsSL https://github.com/jj-vcs/jj/releases/download/v0.35.0/jj-v0.35.0-x86_64-unknown-linux-musl.tar.gz -o /tmp/jj.tgz && \
-    echo '9967a240e3294a0bce4444c55d40a35b70af44c69b558689aced95e4e497cef2  /tmp/jj.tgz' | sha256sum -c - && \
-    tar -C /usr/local/bin -xzf /tmp/jj.tgz ./jj && jj --version && rm -rf /var/lib/apt/lists/* /tmp/jj.tgz
+RUN apt-get update && apt-get install --no-install-recommends -y curl ca-certificates g++ && \
+    rm -rf /var/lib/apt/lists/*
 
 FROM dependencies
 COPY --from=ghcr.io/astral-sh/uv:0.6 /uv /bin/uv
@@ -23,7 +21,7 @@ ENV TRANSFORMERS_NO_TORCHVISION=1 \
     TOKENIZERS_PARALLELISM=false \
     HF_XET_HIGH_PERFORMANCE=1 \
     PYTHONPATH=/opt/portia/scripts \
-    PORTIA_REQUIRE_CAUSAL_CONV1D=1 \
+    PORTIA_REQUIRE_CAUSAL_CONV1D=auto \
     PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
     TORCHINDUCTOR_FX_GRAPH_CACHE=1 \
     TORCHINDUCTOR_CACHE_DIR=/workspace/.inductor_cache \

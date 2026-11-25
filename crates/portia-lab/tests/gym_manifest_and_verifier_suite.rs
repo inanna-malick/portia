@@ -20,11 +20,11 @@ use portia_exo::{
 };
 use portia_lab::{
     build_gym_forensic_packet, build_gym_run_config_from_cli, cleanup_episode_kv_slots,
-    compute_dev_split_sha256, compute_tests_dir_sha16, configure_local_jj_repo_limits,
-    episodes_jsonl_path_for_out_json, execute_fault_isolated_gym_tasks, extract_ctrf_failed_tests,
-    import_deepswe_manifest, is_turn_kv_slot_live_for_mining, load_gym_manifest_json,
-    load_resumable_completed_episodes, parse_verifier_reward_strict, preflight_gym_containers,
-    reset_local_git_workspace_to_base_rev, resolve_deepswe_task_tests_dir,
+    compute_dev_split_sha256, compute_tests_dir_sha16, episodes_jsonl_path_for_out_json,
+    execute_fault_isolated_gym_tasks, extract_ctrf_failed_tests, import_deepswe_manifest,
+    is_turn_kv_slot_live_for_mining, load_gym_manifest_json, load_resumable_completed_episodes,
+    parse_verifier_reward_strict, preflight_gym_containers, reset_local_git_workspace_to_base_rev,
+    resolve_and_verify_exo_static_bins_dir_with_env, resolve_deepswe_task_tests_dir,
     resolve_plain_bpe_encoder, restore_jj_replay_archive, run_gym_command,
     stage_static_exo_bins_dir, verify_exo_static_bins_dir, verify_static_elf_binary,
     DeepSweTaskManifest, DeepSweTaskSpec, FinalizedPatchReceipt, GymEpisodeFinalizer,
@@ -932,7 +932,6 @@ async fn finalizer_resets_dirty_head_strips_2mib_binaries_salvages_unmerged_chil
         JjSandbox::init_or_attach(InProcessGuestPort::new(&repo), WorkspaceLease::default())
             .await
             .expect("init colocated JjSandbox");
-    configure_local_jj_repo_limits(&repo).expect("configure .jj/repo/config.toml");
     assert_eq!(sandbox.base_git_rev(), base_git_rev);
     let turn0_digest = sandbox.tracked_tree_digest().await.expect("turn 0 digest");
     assert!(
@@ -1030,7 +1029,6 @@ async fn finalizer_resets_dirty_head_strips_2mib_binaries_salvages_unmerged_chil
         JjSandbox::init_or_attach(InProcessGuestPort::new(&child_repo), WorkspaceLease::default())
             .await
             .expect("init child_sb");
-    configure_local_jj_repo_limits(&child_repo).expect("configure limits");
     let child_actor = ActorId::new("impl/parser").expect("child actor");
     let spawned = child_sb
         .spawn_child_workspace(&ActorId::root(), &child_actor, WorkspaceLease::default())
@@ -1128,4 +1126,72 @@ async fn finalizer_resets_dirty_head_strips_2mib_binaries_salvages_unmerged_chil
         child_actor,
         ExoChannel::Escalate
     )));
+}
+
+#[test]
+fn static_bins_resolver_honors_cargo_target_dir_and_refreshes_rebuilt_musl_guest() {
+    // Build a minimal valid 64-bit static ELF (`0` PT_INTERP program headers):
+    fn minimal_static_elf(extra_payload: &[u8]) -> Vec<u8> {
+        let mut buf = vec![0u8; 64 + 56];
+        buf[0..4].copy_from_slice(&[0x7F, b'E', b'L', b'F']);
+        buf[4] = 2; // ELFCLASS64
+        buf[5] = 1; // ELFDATA2LSB
+        buf[6] = 1; // EV_CURRENT
+        buf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+        buf[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+        buf[20..24].copy_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
+        buf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff = 64
+        buf[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize = 64
+        buf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize = 56
+        buf[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum = 1
+        // Single PT_LOAD (p_type = 1 != PT_INTERP):
+        buf[64..68].copy_from_slice(&1u32.to_le_bytes());
+        buf.extend_from_slice(extra_payload);
+        buf
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let custom_target = tmp.path().join("shared_cargo_target");
+    let musl_rel_dir = custom_target.join("x86_64-unknown-linux-musl/release");
+    let static_tools = tmp.path().join("nix_static_tools");
+    std::fs::create_dir_all(&musl_rel_dir).expect("mkdir musl release");
+    std::fs::create_dir_all(&static_tools).expect("mkdir static tools");
+
+    for tool in ["jj", "rg", "fd"] {
+        std::fs::write(static_tools.join(tool), minimal_static_elf(tool.as_bytes()))
+            .expect("write static tool");
+    }
+    let musl_guest = musl_rel_dir.join("portia-exo-guest");
+    let guest_v1 = minimal_static_elf(b"guest-v1");
+    std::fs::write(&musl_guest, &guest_v1).expect("write guest v1");
+
+    // 1. Initial staging into `<CARGO_TARGET_DIR>/exo-static-bins`:
+    let resolved = resolve_and_verify_exo_static_bins_dir_with_env(
+        Some(&custom_target),
+        None,
+        &[static_tools.as_path()],
+    )
+    .expect("stage static bins under custom CARGO_TARGET_DIR");
+    assert_eq!(resolved, custom_target.join("exo-static-bins"));
+    assert_eq!(
+        std::fs::read(resolved.join("portia-exo-guest")).expect("read staged guest v1"),
+        guest_v1
+    );
+
+    // 2. Rebuild `portia-exo-guest` (`guest_v2`, larger payload): resolver MUST re-copy into `exo-static-bins`
+    //    even when `exo-static-bins` already passes `verify_exo_static_bins_dir`!
+    let guest_v2 = minimal_static_elf(b"guest-v2-with-preinit-and-export-subcommands");
+    std::fs::write(&musl_guest, &guest_v2).expect("write guest v2");
+    let refreshed = resolve_and_verify_exo_static_bins_dir_with_env(
+        Some(&custom_target),
+        None,
+        &[static_tools.as_path()],
+    )
+    .expect("refresh rebuilt musl guest");
+    assert_eq!(refreshed, custom_target.join("exo-static-bins"));
+    assert_eq!(
+        std::fs::read(refreshed.join("portia-exo-guest")).expect("read refreshed guest v2"),
+        guest_v2,
+        "stale staged `exo-static-bins/portia-exo-guest` must be refreshed when musl binary changes"
+    );
 }

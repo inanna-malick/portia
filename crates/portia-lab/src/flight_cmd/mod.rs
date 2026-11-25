@@ -7,8 +7,8 @@ pub mod session;
 
 pub use actions::{
     deflate_flight_at_turn_or_bisect, ensure_materialized_d1_bundle_for_flight,
-    fork_flight_branch_at_turn, parse_turn_selector_u32, render_flight_ekg,
-    render_flight_status_card, render_flight_turn_zoom_card, stop_flight_session,
+    fork_flight_branch_at_turn, render_flight_ekg, render_flight_status_card,
+    render_flight_turn_zoom_card, resolve_flight_turn_selector, stop_flight_session,
     xray_flight_at_turn, FlightDeflateReceipt, FlightXrayReceipt, MAX_FLIGHT_CARD_TOKENS,
 };
 pub use breakpoints::{
@@ -19,8 +19,8 @@ pub use patch_eval_ab::{
     GymPatchEvalComparisonReport, GymPatchEvalSpec, GYM_PATCH_EVAL_SCHEMA_VERSION,
 };
 pub use session::{
-    parse_hardware_profile_preset, step_scheduler_with_flight_policy,
-    synthesize_top5_opcode_logits, FlightBranchRecord, FlightSession, FlightSessionState,
-    FlightStatusKind, FlightTargetSpec, FlightTurnCheckpoint, SteppedFlightSlice,
-    FLIGHT_SESSION_SCHEMA_VERSION,
+    parse_hardware_profile_preset, prefill_context_tree_spans, resume_root_episode_slice,
+    step_scheduler_with_flight_policy, synthesize_top5_opcode_logits, ContainerDropGuard,
+    FlightBranchRecord, FlightSession, FlightSessionState, FlightStatusKind, FlightTargetSpec,
+    FlightTurnCheckpoint, SteppedFlightSlice, FLIGHT_SESSION_SCHEMA_VERSION,
 };

@@ -529,3 +529,74 @@ def visit_to_cache_idx(
     if visit_step >= loop_steps_end:
         return pass0_end + (visit_step - loop_steps_end)
     return n_layers + (visit_step - pass0_end)
+
+
+def widen_qwen_mlp_projections(
+    layers: Any,
+    base_m: int,
+    added_slots: int,
+    *,
+    torch_mod: Any,
+) -> int:
+    """Widen `Qwen3.5` `SwiGLU` `(gate_proj, up_proj, down_proj)` across `layers` to `base_m + added_slots`,
+    zero-initializing appended slots while preserving `[:base_m]` base weights."""
+    cur_m = int(layers[0].mlp.gate_proj.weight.shape[0])
+    if cur_m >= base_m + added_slots:
+        return cur_m
+    nn = torch_mod.nn
+    m_ext = base_m + added_slots
+    with torch_mod.no_grad():
+        for block in layers:
+            blk_mlp = block.mlp
+            gw, uw, dw = blk_mlp.gate_proj.weight, blk_mlp.up_proj.weight, blk_mlp.down_proj.weight
+            d_model, dtype, dev = int(gw.shape[1]), gw.dtype, gw.device
+            ng = nn.Linear(d_model, m_ext, bias=False, device=dev, dtype=dtype)
+            nu = nn.Linear(d_model, m_ext, bias=False, device=dev, dtype=dtype)
+            nd = nn.Linear(m_ext, d_model, bias=False, device=dev, dtype=dtype)
+            ng.weight.zero_()
+            nu.weight.zero_()
+            nd.weight.zero_()
+            ng.weight[:base_m].copy_(gw.detach()[:base_m])
+            nu.weight[:base_m].copy_(uw.detach()[:base_m])
+            nd.weight[:, :base_m].copy_(dw.detach()[:, :base_m])
+            if hasattr(blk_mlp, "intermediate_size"):
+                blk_mlp.intermediate_size = m_ext
+            blk_mlp.gate_proj, blk_mlp.up_proj, blk_mlp.down_proj = ng, nu, nd
+    return m_ext
+
+
+def copy_qwen_mlp_slot_entries(
+    mlp: Any,
+    slot_entries: Any,
+    *,
+    torch_mod: Any,
+    cache_in_dict: bool = False,
+) -> None:
+    """Copy `[slot_lo:slot_hi]` `(w_gate, w_up, w_down)` slot entries into widened `mlp.{gate_proj,up_proj,down_proj}`."""
+    gw = mlp.gate_proj.weight
+    dtype, dev = gw.dtype, gw.device
+    for s in slot_entries if isinstance(slot_entries, list) else [slot_entries]:
+        lo, hi = int(s["slot_lo"]), int(s["slot_hi"])
+        resolved: dict[str, Any] = {}
+        for k in ("w_gate", "w_up", "w_down"):
+            v = s[k]
+            if isinstance(v, torch_mod.Tensor):
+                t = (
+                    v.detach().to(device=dev, dtype=dtype).contiguous()
+                    if (v.device != dev or v.dtype != dtype or not v.is_contiguous())
+                    else v
+                )
+            else:
+                t = (
+                    torch_mod.tensor(v, dtype=torch_mod.float32, device="cpu")
+                    .to(dtype=dtype)
+                    .to(device=dev)
+                    .contiguous()
+                )
+            if cache_in_dict:
+                s[k] = t
+            resolved[k] = t
+        mlp.gate_proj.weight[lo:hi].copy_(resolved["w_gate"])
+        mlp.up_proj.weight[lo:hi].copy_(resolved["w_up"])
+        mlp.down_proj.weight[:, lo:hi].copy_(resolved["w_down"])
+

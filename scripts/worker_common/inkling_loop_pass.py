@@ -394,8 +394,17 @@ def clamp_blas_threads_to_one() -> None:
         pass
 
 
-def verify_cuda_causal_conv1d(*, fail_closed: bool | None = None) -> bool:
-    """Verify native CUDA `causal_conv1d` extension is active (`warn` on dev workstations, `fail-closed` when required)."""
+_WARNED_MISSING_CAUSAL_CONV1D: bool = False
+
+
+def verify_cuda_causal_conv1d(
+    *,
+    fail_closed: bool | None = None,
+    device: str | torch.device | None = None,
+) -> bool:
+    """Verify native CUDA `causal_conv1d` extension is active (`fail-closed` on SM >= 8.0 when `auto` or `1`;
+    exact PyTorch `F.conv1d` path on Turing SM < 8.0 or CPU without per-call warning spam)."""
+    global _WARNED_MISSING_CAUSAL_CONV1D
     has_wheel = importlib.util.find_spec("causal_conv1d") is not None
     has_fn = False
     if has_wheel:
@@ -411,15 +420,34 @@ def verify_cuda_causal_conv1d(*, fail_closed: bool | None = None) -> bool:
             has_fn = False
     if has_wheel and has_fn:
         return True
-    env_req = os.environ.get("PORTIA_REQUIRE_CAUSAL_CONV1D", "").strip().lower() in ("1", "true", "yes")
-    must_fail = env_req if fail_closed is None else bool(fail_closed)
+
+    if device is not None and str(device).strip():
+        dev = torch.device(str(device).strip())
+    elif getattr(torch, "cuda", None) and torch.cuda.is_available():
+        dev = torch.device("cuda:0")
+    else:
+        dev = torch.device("cpu")
+    sm_major = _cuda_sm_major(dev) if dev.type == "cuda" else 0
+
+    env_raw = os.environ.get("PORTIA_REQUIRE_CAUSAL_CONV1D", "").strip().lower()
+    if fail_closed is not None:
+        must_fail = bool(fail_closed)
+    elif env_raw in ("1", "true", "yes", "on"):
+        must_fail = True
+    elif env_raw in ("0", "false", "no", "off"):
+        must_fail = False
+    else:
+        must_fail = dev.type == "cuda" and sm_major >= 8
+
     msg = (
-        "Native CUDA `causal_conv1d` kernel is not installed; `Inkling2Loop` ShortConv on CUDA requires "
-        "`causal_conv1d` for production throughput (`PORTIA_REQUIRE_CAUSAL_CONV1D=1` enforces fail-closed)."
+        "Native CUDA `causal_conv1d` kernel is not installed; `Inkling2Loop` ShortConv on CUDA SM >= 8.0 requires "
+        "`causal_conv1d` for production throughput (`PORTIA_REQUIRE_CAUSAL_CONV1D=1|auto|0`)."
     )
     if must_fail:
         raise RuntimeError(msg)
-    warnings.warn(msg, RuntimeWarning, stacklevel=2)
+    if dev.type == "cuda" and sm_major >= 8 and not _WARNED_MISSING_CAUSAL_CONV1D:
+        _WARNED_MISSING_CAUSAL_CONV1D = True
+        warnings.warn(msg, RuntimeWarning, stacklevel=2)
     return False
 
 
@@ -464,7 +492,7 @@ def load_inkling_text_checkpoint(
     is_cuda = resolved_dev.startswith("cuda")
     dm_dev = "cuda:0" if resolved_dev == "cuda" else resolved_dev
     if is_cuda:
-        verify_cuda_causal_conv1d(fail_closed=require_causal_conv1d)
+        verify_cuda_causal_conv1d(fail_closed=require_causal_conv1d, device=dm_dev)
         torch.set_float32_matmul_precision("high")
 
     if dtype is not None:
@@ -547,37 +575,82 @@ def load_inkling_text_checkpoint(
             if is_cuda:
                 model_kwargs["device_map"] = {"": dm_dev}
 
+            from .lazy_experts import (
+                mount_lazy_compressed_experts,
+                should_enable_lazy_experts,
+                suppress_eager_inkling_expert_allocation,
+            )
+
             text_cfg = getattr(auto_cfg, "text_config", None)
-            if text_cfg is not None:
-                vlm_key_mapping = {
-                    r"^model\.language_model\.embed_tokens\.embed_norm\.": "model.embed_norm.",
-                    r"^model\.language_model\.(.*\.(?:convolution|sconv)\.weight_proj)\.weight$": r"model.\1",
-                    r"^model\.language_model\.": "model.",
+            is_inkling_loop_arch = (
+                text_cfg is not None
+                or isinstance(auto_cfg, Inkling2LoopTextConfig)
+                or getattr(auto_cfg, "model_type", "") == "inkling2_loop_text"
+            )
+            eff_target_dev = dm_dev if is_cuda else resolved_dev
+            if (
+                is_inkling_loop_arch
+                and not is_local_dir
+                and not any(cfg_dir.glob("*.safetensors"))
+                and os.environ.get("PORTIA_LAZY_EXPERTS", "").strip().lower() not in ("0", "false", "no", "off")
+            ):
+                from huggingface_hub import snapshot_download
+
+                snap_kwargs: dict[str, Any] = {
+                    "local_files_only": only_local,
+                    "allow_patterns": ["*.json", "*.safetensors", "*.model", "*.txt", "*.tiktoken"],
                 }
-                model = _load_causal_lm_checked(
-                    Inkling2LoopForCausalLM,
-                    str(target_id),
-                    config=text_cfg,
-                    key_mapping=vlm_key_mapping,
-                    **model_kwargs,
-                )
-            elif isinstance(auto_cfg, Inkling2LoopTextConfig) or getattr(auto_cfg, "model_type", "") == "inkling2_loop_text":
-                model = _load_causal_lm_checked(
-                    Inkling2LoopForCausalLM,
-                    str(target_id),
-                    config=auto_cfg,
-                    **model_kwargs,
-                )
-            else:
-                model = _load_causal_lm_checked(
+                if loaded_revision is not None:
+                    snap_kwargs["revision"] = loaded_revision
+                cfg_dir = Path(snapshot_download(str(target_id), **snap_kwargs)).resolve()
+
+            use_lazy_experts = is_inkling_loop_arch and should_enable_lazy_experts(
+                cfg_dir, device=eff_target_dev
+            )
+
+            def _invoke_loader() -> Any:
+                if text_cfg is not None:
+                    vlm_key_mapping = {
+                        r"^model\.language_model\.embed_tokens\.embed_norm\.": "model.embed_norm.",
+                        r"^model\.language_model\.(.*\.(?:convolution|sconv)\.weight_proj)\.weight$": r"model.\1",
+                        r"^model\.language_model\.": "model.",
+                    }
+                    return _load_causal_lm_checked(
+                        Inkling2LoopForCausalLM,
+                        str(cfg_dir if use_lazy_experts else target_id),
+                        config=text_cfg,
+                        key_mapping=vlm_key_mapping,
+                        **model_kwargs,
+                    )
+                if isinstance(auto_cfg, Inkling2LoopTextConfig) or getattr(auto_cfg, "model_type", "") == "inkling2_loop_text":
+                    return _load_causal_lm_checked(
+                        Inkling2LoopForCausalLM,
+                        str(cfg_dir if use_lazy_experts else target_id),
+                        config=auto_cfg,
+                        **model_kwargs,
+                    )
+                return _load_causal_lm_checked(
                     AutoModelForCausalLM,
                     str(target_id),
                     config=auto_cfg,
                     **model_kwargs,
                 )
 
-            if not is_cuda:
-                model = model.to(resolved_dev)
+            if use_lazy_experts:
+                with suppress_eager_inkling_expert_allocation():
+                    model = _invoke_loader()
+                mount_lazy_compressed_experts(
+                    model,
+                    cfg_dir,
+                    device=eff_target_dev,
+                    dtype=eff_dtype,
+                )
+                if not is_cuda:
+                    model = model.to(resolved_dev)
+            else:
+                model = _invoke_loader()
+                if not is_cuda:
+                    model = model.to(resolved_dev)
             model.eval()
             patch_inkling_experts_sync_free(model)
 

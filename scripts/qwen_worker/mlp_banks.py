@@ -6,9 +6,11 @@ from typing import Any
 from worker_common.banks import (
     _is_canonical_layer_key,
     canonical_manifest_bank,
+    copy_qwen_mlp_slot_entries,
     normalize_bank_key,
     resolve_fallback_bank_key,
     validate_mlp_bundle_tensors as validate_bundle_tensors,
+    widen_qwen_mlp_projections,
 )
 from worker_common.checkpoint import _resolve_startup_load_dtype, unwrap_text_backbone as _unwrap_language_model
 from worker_common.grammar import _is_unconstrained_grammar_spec
@@ -47,30 +49,12 @@ class _MlpBankAndDeviceMixin:
         ]
 
     def _widen_mlp_layers_once(self, base_m: int, added_slots: int) -> None:
-        torch, nn = self.torch, self.torch.nn
         layers = _unwrap_language_model(self.model).layers
         cur_m = int(layers[0].mlp.gate_proj.weight.shape[0])
         if cur_m >= base_m + added_slots:
             self.base_intermediate_size, self.reserved_slots, self.extended_intermediate_size = base_m, added_slots, cur_m
             return
-        m_ext = base_m + added_slots
-        with torch.no_grad():
-            for block in layers:
-                blk_mlp = block.mlp
-                gw, uw, dw = blk_mlp.gate_proj.weight, blk_mlp.up_proj.weight, blk_mlp.down_proj.weight
-                d_model, dtype, dev = int(gw.shape[1]), gw.dtype, gw.device
-                ng = nn.Linear(d_model, m_ext, bias=False, device=dev, dtype=dtype)
-                nu = nn.Linear(d_model, m_ext, bias=False, device=dev, dtype=dtype)
-                nd = nn.Linear(m_ext, d_model, bias=False, device=dev, dtype=dtype)
-                ng.weight.zero_()
-                nu.weight.zero_()
-                nd.weight.zero_()
-                ng.weight[:base_m].copy_(gw.detach()[:base_m])
-                nu.weight[:base_m].copy_(uw.detach()[:base_m])
-                nd.weight[:, :base_m].copy_(dw.detach()[:, :base_m])
-                if hasattr(blk_mlp, "intermediate_size"):
-                    blk_mlp.intermediate_size = m_ext
-                blk_mlp.gate_proj, blk_mlp.up_proj, blk_mlp.down_proj = ng, nu, nd
+        m_ext = widen_qwen_mlp_projections(layers, base_m, added_slots, torch_mod=self.torch)
         self.base_intermediate_size, self.reserved_slots, self.extended_intermediate_size = base_m, m_ext - base_m, m_ext
         if getattr(self.device, "type", "cpu") in ("mps", "cuda"):
             self._release_accelerator_cache()  # type: ignore[attr-defined]
@@ -197,20 +181,7 @@ class _MlpBankAndDeviceMixin:
 
     def _copy_slot_entries(self, layer_idx: int, slot_entries: Any) -> None:
         mlp = _unwrap_language_model(self.model).layers[int(layer_idx)].mlp
-        gw = mlp.gate_proj.weight
-        dtype, dev = gw.dtype, gw.device
-        for s in slot_entries if isinstance(slot_entries, list) else [slot_entries]:
-            lo, hi = int(s["slot_lo"]), int(s["slot_hi"])
-            for k in ("w_gate", "w_up", "w_down"):
-                v = s[k]
-                if isinstance(v, self.torch.Tensor):
-                    if v.device != dev or v.dtype != dtype or not v.is_contiguous():
-                        s[k] = v.detach().to(device=dev, dtype=dtype).contiguous()
-                else:
-                    s[k] = self.torch.tensor(v, dtype=self.torch.float32, device="cpu").to(dtype=dtype).to(device=dev).contiguous()
-            mlp.gate_proj.weight[lo:hi].copy_(s["w_gate"])
-            mlp.up_proj.weight[lo:hi].copy_(s["w_up"])
-            mlp.down_proj.weight[:, lo:hi].copy_(s["w_down"])
+        copy_qwen_mlp_slot_entries(mlp, slot_entries, torch_mod=self.torch, cache_in_dict=True)
 
     active_bank_name = property(lambda self: self.active_bank, lambda self, v: setattr(self, "active_bank", v))
 

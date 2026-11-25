@@ -42,7 +42,7 @@ from .model_hooks import (
     _get_unembedding_and_final_norm,
     load_qwen_for_mech_interp,
 )
-from qwen_worker.cartridge import resolve_fallback_bank_key
+from worker_common.banks import resolve_fallback_bank_key
 
 ALL_XRAY_LENSES: Tuple[str, ...] = (
     "overview",

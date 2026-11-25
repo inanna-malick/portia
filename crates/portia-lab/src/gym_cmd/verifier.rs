@@ -515,7 +515,7 @@ pub async fn preflight_gym_containers(
                         "--network",
                         "none",
                         "--entrypoint",
-                        "sh",
+                        "/bin/bash",
                         &task.task_image,
                         "-c",
                         "test -f /tests/test.sh",
@@ -604,12 +604,6 @@ pub async fn run_separate_verifier_container_with_tasks_dir(
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(staging.path(), std::fs::Permissions::from_mode(0o755));
         let _ = std::fs::set_permissions(&artifacts_dir, std::fs::Permissions::from_mode(0o755));
-        std::fs::set_permissions(&verifier_dir, std::fs::Permissions::from_mode(0o777)).map_err(
-            |err| GymVerifierError::ContainerExec {
-                task_id: task.task_id.clone(),
-                detail: format!("chmod 0o777 verifier_dir failed: {err}"),
-            },
-        )?;
     }
 
     let staged_patch = artifacts_dir.join("model.patch");
@@ -641,7 +635,6 @@ pub async fn run_separate_verifier_container_with_tasks_dir(
     let cpus_arg = task.cpus.max(1).to_string();
     let mem_arg = format!("{}m", task.memory_mb.max(256));
     let artifacts_mount = format!("{}:/logs/artifacts:ro", artifacts_dir.display());
-    let verifier_mount = format!("{}:/logs/verifier", verifier_dir.display());
 
     let started = Instant::now();
     let mut rm_guard = VerifierContainerDropGuard::new(container_name.clone());
@@ -660,11 +653,10 @@ pub async fn run_separate_verifier_container_with_tasks_dir(
             "/app",
             "-v",
             &artifacts_mount,
-            "-v",
-            &verifier_mount,
             &effective_image,
             "/bin/bash",
-            "/tests/test.sh",
+            "-c",
+            "mkdir -p /logs/verifier && exec /bin/bash /tests/test.sh",
         ])
         .kill_on_drop(true)
         .stdin(Stdio::null())
@@ -674,6 +666,26 @@ pub async fn run_separate_verifier_container_with_tasks_dir(
 
     let timeout_dur = Duration::from_secs(task.verifier_timeout_secs.max(1));
     let output_res = tokio::time::timeout(timeout_dur, run_fut).await;
+
+    // Copy verifier artifacts (`reward.json`, `reward.txt`, `ctrf.json`) out of internal `/logs/verifier`
+    // before removing the container so host `/tmp` never receives `root:root` nested directories!
+    if matches!(output_res, Ok(Ok(_))) {
+        for rel_artifact in ["reward.json", "reward.txt", "ctrf.json"] {
+            let src_spec = format!("{container_name}:/logs/verifier/{rel_artifact}");
+            let dst_path = verifier_dir.join(rel_artifact);
+            let _ = tokio::time::timeout(
+                Duration::from_secs(10),
+                Command::new("docker")
+                    .args(["cp", &src_spec, &dst_path.to_string_lossy()])
+                    .kill_on_drop(true)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status(),
+            )
+            .await;
+        }
+    }
 
     // Always remove the verifier container (`0` `docker rmi`).
     rm_guard.disarm_and_remove().await;

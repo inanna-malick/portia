@@ -9,31 +9,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from qwen_worker.cartridge import (  # noqa: E402
-    _canonicalize_mode_token,
-    _load_explicit_cartridge_file,
-    canonical_manifest_bank,
-    cartridge_family,
-    normalize_bank_key,
-    resolve_fallback_bank_key,
-    validate_bundle_tensors,
-)
-from qwen_worker.checkpoint import (  # noqa: E402
-    _load_causal_lm_checked,
-    _load_checkpoint_local_first,
-    _resolve_hf_hub_cache_root,
-    _resolve_hf_repo_cache,
-    _resolve_startup_load_dtype,
-    _set_hf_download_progress,
-    _unwrap_language_model,
-    _verify_pretrained_loading_info,
-)
 from qwen_worker.engine import LiveQwen35Engine, QwenStdioWorker  # noqa: E402
-from qwen_worker.grammar import (  # noqa: E402
-    _grammar_to_lark,
-    _is_unconstrained_grammar_spec,
-    llguidance,
-)
 from qwen_worker.kv_slot import _KvSlotState, _new_utf8_decoder, _normalize_kv_slot_id  # noqa: E402
 from qwen_worker.protocol import (  # noqa: E402
     _attach_capture_fields,
@@ -41,6 +17,30 @@ from qwen_worker.protocol import (  # noqa: E402
     handle_worker_request,
 )
 from qwen_worker.self_test import run_self_test  # noqa: E402
+from worker_common.banks import (  # noqa: E402
+    _canonicalize_mode_token,
+    _load_explicit_cartridge_file,
+    canonical_manifest_bank,
+    cartridge_family,
+    normalize_bank_key,
+    resolve_fallback_bank_key,
+    validate_mlp_bundle_tensors as validate_bundle_tensors,
+)
+from worker_common.checkpoint import (  # noqa: E402
+    _load_causal_lm_checked,
+    _load_checkpoint_local_first,
+    _resolve_hf_hub_cache_root,
+    _resolve_hf_repo_cache,
+    _resolve_startup_load_dtype,
+    _set_hf_download_progress,
+    _verify_pretrained_loading_info,
+    unwrap_text_backbone as _unwrap_language_model,
+)
+from worker_common.grammar import (  # noqa: E402
+    _grammar_to_lark,
+    _is_unconstrained_grammar_spec,
+    llguidance,
+)
 
 __all__ = [
     "LiveQwen35Engine",

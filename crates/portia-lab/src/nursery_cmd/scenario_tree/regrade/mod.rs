@@ -245,6 +245,7 @@ pub fn regrade_report_with_bank(
                                     GradingMode::Offline(old_rubric.as_ref())
                                 };
                                 finalize_prepared_rubric(*prepared, mode)
+                                    .map(super::RubricGradeOutcome::into_verdict_and_record)
                             })
                             .await
                             .context("parallel regrade rubric task panicked")??;
