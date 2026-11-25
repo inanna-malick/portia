@@ -158,6 +158,23 @@ pub fn resolve_flight_turn_selector<'a>(
     })
 }
 
+fn ensure_root_turn_for_flight_action(
+    action_name: &'static str,
+    rec: &ActorTurnStreamRecord,
+) -> Result<(), GymError> {
+    if rec.actor_id.as_str() != "root" {
+        return Err(GymError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "`flight {action_name}` currently operates only on `root` turns (`state.root_context_tree`), \
+                 but resolved step {} (t{}) belongs to child actor `{}`",
+                rec.global_step, rec.turn_id.0, rec.actor_id
+            ),
+        )));
+    }
+    Ok(())
+}
+
 /// Ensure `<run_dir>/bundle/` contains all 4 `D1` files (`anchors.parquet`, `expert_fires.parquet`,
 /// `attn_spans.parquet`, `states.safetensors`) so `< 1s` `flight_ekg.png` and D1 X-rays work even
 /// before GPU capture tensors are explicitly dumped.
@@ -630,6 +647,7 @@ pub async fn fork_flight_branch_at_turn<W: WorkerTransport + ?Sized>(
     mut worker_opt: Option<&mut W>,
 ) -> Result<FlightBranchRecord, GymError> {
     let rec = resolve_flight_turn_selector(state, selector)?.clone();
+    ensure_root_turn_for_flight_action("fork", &rec)?;
     let target_step = GlobalStep::new(rec.global_step);
 
     let branch_idx = state.branches.len() + 1;
@@ -918,6 +936,7 @@ where
             (rec, res)
         }
     };
+    ensure_root_turn_for_flight_action("deflate", &target_rec)?;
 
     let target_step = GlobalStep::new(target_rec.global_step);
     let ckpt_opt = state
@@ -1026,6 +1045,7 @@ pub fn xray_flight_at_turn<W: WorkerTransport + ?Sized>(
     out_dir_override: Option<&Path>,
 ) -> Result<FlightXrayReceipt, GymError> {
     let rec = resolve_flight_turn_selector(state, selector)?;
+    ensure_root_turn_for_flight_action("xray", rec)?;
     let target_step = GlobalStep::new(rec.global_step);
 
     let out_dir = out_dir_override.map_or_else(

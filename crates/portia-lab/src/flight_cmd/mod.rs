@@ -15,8 +15,9 @@ pub use breakpoints::{
     apply_break_on_spec, evaluate_turn_breakpoint, min_finite_clause_mass, FlightPauseReason,
 };
 pub use patch_eval_ab::{
-    run_gym_patch_eval_spec, GymPatchEvalArmSpec, GymPatchEvalArmSummary,
-    GymPatchEvalComparisonReport, GymPatchEvalSpec, GYM_PATCH_EVAL_SCHEMA_VERSION,
+    derive_patch_eval_arm_config, run_gym_patch_eval_spec, sanitize_patch_eval_arm_dir_name,
+    GymPatchEvalArmSpec, GymPatchEvalArmSummary, GymPatchEvalComparisonReport, GymPatchEvalSpec,
+    GYM_PATCH_EVAL_SCHEMA_VERSION,
 };
 pub use session::{
     parse_hardware_profile_preset, prefill_context_tree_spans, resume_root_episode_slice,

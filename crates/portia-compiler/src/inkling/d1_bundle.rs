@@ -525,6 +525,19 @@ impl D1StatesTensors {
         )
     }
 
+    /// Truncate trailing anchor rows down to `max_anchors` in-place.
+    pub fn truncate_anchors(&mut self, max_anchors: usize) {
+        if max_anchors < self.n_anchors {
+            let stride = self.site_visits.len() * self.hidden_size;
+            self.mlp_in_bf16.truncate(max_anchors * stride);
+            self.resid_post_bf16.truncate(max_anchors * stride);
+            if let Some(ref mut hf) = self.h_final_bf16 {
+                hf.truncate(max_anchors * self.hidden_size);
+            }
+            self.n_anchors = max_anchors;
+        }
+    }
+
     /// Read raw `BF16` tensors and `__metadata__` losslessly from an existing `states.safetensors`.
     pub fn read_from_safetensors_path(path: &Path) -> Result<Self, InklingCompilerError> {
         let file = File::open(path).map_err(|e| bundle_io_err(path, e.to_string()))?;
@@ -2803,6 +2816,261 @@ pub fn append_or_upsert_d1_bundle(
     )
 }
 
+/// Truncate trailing orphaned pre-streamed anchor rows in `states.safetensors` down to
+/// `max_anchors` (used when an episode times out mid-tool-execution after `generate_span` already
+/// appended a trailing state row before the turn completed).
+pub fn truncate_d1_states_safetensors_to_anchors(
+    states_path: &Path,
+    max_anchors: usize,
+) -> Result<bool, InklingCompilerError> {
+    if !states_path.is_file()
+        || std::fs::metadata(states_path).is_ok_and(|m| m.len() == 0)
+    {
+        return Ok(false);
+    }
+    let mut states = D1StatesTensors::read_from_safetensors_path(states_path)?;
+    if states.n_anchors <= max_anchors {
+        return Ok(false);
+    }
+    states.truncate_anchors(max_anchors);
+    write_states_safetensors_atomic(&states, states_path)?;
+    Ok(true)
+}
+
+/// Atomically merge an isolated per-episode staged 4-file `D1` bundle (`staging_dir`) into a
+/// shared `root_bundle_dir`, rebasing every staged `anchor_id` and `parent_anchor_id` contiguously
+/// onto `root_bundle_dir`'s next `AnchorId` across `anchors.parquet`, `expert_fires.parquet`,
+/// `attn_spans.parquet`, and `states.safetensors` (`1:1` row alignment) and returning the
+/// `local_anchor_id -> root_anchor_id` map.
+pub fn merge_episode_d1_bundle_into_root(
+    staging_dir: &Path,
+    root_bundle_dir: &Path,
+) -> Result<(ParquetSafetensorsBundlePaths, BTreeMap<i64, AnchorId>), InklingCompilerError> {
+    let staging_paths = ParquetSafetensorsBundlePaths::from_bundle_dir(staging_dir);
+    for req in [
+        &staging_paths.anchors_parquet,
+        &staging_paths.expert_fires_parquet,
+        &staging_paths.attn_spans_parquet,
+        &staging_paths.states_safetensors,
+    ] {
+        if !req.is_file() {
+            return Err(bundle_io_err(
+                req,
+                format!("missing staged D1 bundle file: {}", req.display()),
+            ));
+        }
+    }
+
+    let staged_anchors = read_d1_anchors_parquet(&staging_paths.anchors_parquet)?;
+    let staged_ef = read_d1_expert_fires_parquet(&staging_paths.expert_fires_parquet)?;
+    let staged_as = read_d1_attn_spans_parquet(&staging_paths.attn_spans_parquet)?;
+    let staged_states =
+        D1StatesTensors::read_from_safetensors_path(&staging_paths.states_safetensors)?;
+
+    let n_staged = staged_anchors.len();
+    if staged_states.n_anchors != n_staged {
+        return Err(InklingCompilerError::DimensionMismatch {
+            context: "merge_episode_d1_bundle_into_root::staged_states_vs_anchors",
+            expected: n_staged,
+            actual: staged_states.n_anchors,
+        });
+    }
+    for ef in &staged_ef {
+        if (ef.anchor_id.get() as usize) >= n_staged {
+            return Err(bundle_io_err(
+                &staging_paths.expert_fires_parquet,
+                format!(
+                    "staged expert_fires anchor_id={} >= n_staged={n_staged}",
+                    ef.anchor_id
+                ),
+            ));
+        }
+    }
+    for sp in &staged_as {
+        if (sp.anchor_id.get() as usize) >= n_staged {
+            return Err(bundle_io_err(
+                &staging_paths.attn_spans_parquet,
+                format!(
+                    "staged attn_spans anchor_id={} >= n_staged={n_staged}",
+                    sp.anchor_id
+                ),
+            ));
+        }
+    }
+
+    let root_paths = ParquetSafetensorsBundlePaths::from_bundle_dir(root_bundle_dir);
+    std::fs::create_dir_all(&root_paths.bundle_dir)
+        .map_err(|e| bundle_io_err(&root_paths.bundle_dir, e.to_string()))?;
+
+    let has_root_anchors = root_paths.anchors_parquet.is_file()
+        && std::fs::metadata(&root_paths.anchors_parquet).is_ok_and(|m| m.len() > 0);
+    let has_root_states = root_paths.states_safetensors.is_file()
+        && std::fs::metadata(&root_paths.states_safetensors).is_ok_and(|m| m.len() > 0);
+
+    if !has_root_anchors && !has_root_states {
+        let mut id_remap = BTreeMap::new();
+        for idx in 0..n_staged {
+            id_remap.insert(idx as i64, AnchorId::new(idx as u64));
+        }
+        let written = write_d1_bundle(
+            &root_paths.bundle_dir,
+            &staged_anchors,
+            &staged_states,
+            &staged_ef,
+            &staged_as,
+        )?;
+        return Ok((written, id_remap));
+    }
+
+    if has_root_anchors != has_root_states {
+        return Err(bundle_io_err(
+            &root_paths.bundle_dir,
+            format!(
+                "incomplete root D1 bundle at {}: anchors_exists={has_root_anchors}, states_exists={has_root_states}",
+                root_paths.bundle_dir.display()
+            ),
+        ));
+    }
+
+    let mut merged_anchors = read_d1_anchors_parquet(&root_paths.anchors_parquet)?;
+    let mut merged_ef = if root_paths.expert_fires_parquet.is_file()
+        && std::fs::metadata(&root_paths.expert_fires_parquet).is_ok_and(|m| m.len() > 0)
+    {
+        read_d1_expert_fires_parquet(&root_paths.expert_fires_parquet)?
+    } else {
+        Vec::new()
+    };
+    let mut merged_as = if root_paths.attn_spans_parquet.is_file()
+        && std::fs::metadata(&root_paths.attn_spans_parquet).is_ok_and(|m| m.len() > 0)
+    {
+        read_d1_attn_spans_parquet(&root_paths.attn_spans_parquet)?
+    } else {
+        Vec::new()
+    };
+    let existing_states =
+        D1StatesTensors::read_from_safetensors_path(&root_paths.states_safetensors)?;
+
+    let n_existing = merged_anchors.len();
+    if existing_states.n_anchors != n_existing {
+        return Err(InklingCompilerError::DimensionMismatch {
+            context: "merge_episode_d1_bundle_into_root::existing_states_vs_anchors",
+            expected: n_existing,
+            actual: existing_states.n_anchors,
+        });
+    }
+
+    if n_staged == 0 {
+        return Ok((root_paths, BTreeMap::new()));
+    }
+
+    if n_existing == 0 {
+        let mut id_remap = BTreeMap::new();
+        for idx in 0..n_staged {
+            id_remap.insert(idx as i64, AnchorId::new(idx as u64));
+        }
+        let mut adopted_states = staged_states;
+        for (k, v) in existing_states.extra_metadata {
+            adopted_states.extra_metadata.entry(k).or_insert(v);
+        }
+        let written = write_d1_bundle(
+            &root_paths.bundle_dir,
+            &staged_anchors,
+            &adopted_states,
+            &staged_ef,
+            &staged_as,
+        )?;
+        return Ok((written, id_remap));
+    }
+
+    let row_stride = existing_states.site_visits.len() * existing_states.hidden_size;
+    if staged_states.site_visits != existing_states.site_visits
+        || staged_states.hidden_size != existing_states.hidden_size
+    {
+        return Err(InklingCompilerError::DimensionMismatch {
+            context: "merge_episode_d1_bundle_into_root::states_shape",
+            expected: row_stride,
+            actual: staged_states.site_visits.len() * staged_states.hidden_size,
+        });
+    }
+
+    let base_offset = n_existing as u64;
+    let total_anchors = n_existing + n_staged;
+    let d = existing_states.hidden_size;
+    let mut id_remap = BTreeMap::new();
+
+    merged_anchors.reserve(n_staged);
+    for (local_idx, mut rec) in staged_anchors.into_iter().enumerate() {
+        let assigned = AnchorId::new(base_offset + (local_idx as u64));
+        id_remap.insert(local_idx as i64, assigned);
+        rec.anchor_id = assigned;
+        rec.parent_anchor_id = match rec.parent_anchor_id {
+            AnchorParent::Root => AnchorParent::Root,
+            AnchorParent::ChildOf(old_parent) => {
+                AnchorParent::ChildOf(AnchorId::new(base_offset + old_parent.get()))
+            }
+        };
+        merged_anchors.push(rec);
+    }
+
+    merged_ef.reserve(staged_ef.len());
+    for mut ef in staged_ef {
+        ef.anchor_id = AnchorId::new(base_offset + ef.anchor_id.get());
+        merged_ef.push(ef);
+    }
+
+    merged_as.reserve(staged_as.len());
+    for mut sp in staged_as {
+        sp.anchor_id = AnchorId::new(base_offset + sp.anchor_id.get());
+        merged_as.push(sp);
+    }
+
+    let mut total_mlp = existing_states.mlp_in_bf16;
+    total_mlp.extend_from_slice(&staged_states.mlp_in_bf16);
+    let mut total_res = existing_states.resid_post_bf16;
+    total_res.extend_from_slice(&staged_states.resid_post_bf16);
+
+    let total_hf = match (existing_states.h_final_bf16, staged_states.h_final_bf16) {
+        (Some(mut ex_hf), Some(st_hf)) => {
+            ex_hf.extend_from_slice(&st_hf);
+            Some(ex_hf)
+        }
+        (Some(mut ex_hf), None) => {
+            ex_hf.resize(total_anchors * d, bf16::ZERO);
+            Some(ex_hf)
+        }
+        (None, Some(st_hf)) => {
+            let mut padded = vec![bf16::ZERO; n_existing * d];
+            padded.extend_from_slice(&st_hf);
+            Some(padded)
+        }
+        (None, None) => None,
+    };
+
+    let mut merged_meta = existing_states.extra_metadata;
+    for (k, v) in staged_states.extra_metadata {
+        merged_meta.insert(k, v);
+    }
+
+    let final_states = D1StatesTensors {
+        site_visits: existing_states.site_visits,
+        n_anchors: total_anchors,
+        hidden_size: d,
+        mlp_in_bf16: total_mlp,
+        resid_post_bf16: total_res,
+        h_final_bf16: total_hf,
+        extra_metadata: merged_meta,
+    };
+
+    let written = write_d1_bundle(
+        &root_paths.bundle_dir,
+        &merged_anchors,
+        &final_states,
+        &merged_ef,
+        &merged_as,
+    )?;
+    Ok((written, id_remap))
+}
+
 /// Atomically backfill `h0_pass` in `<bundle_dir>/anchors.parquet` in pure Rust (`0` Python spawns).
 pub fn backfill_d1_h0_pass_parquet(
     bundle_dir: &Path,
@@ -3413,5 +3681,177 @@ mod tests {
         let bad_states = D1StatesTensors::zeros(site_visits, 5, d).expect("zeros 5");
         write_states_safetensors_atomic(&bad_states, &bad_paths.states_safetensors).expect("write bad");
         assert!(append_or_upsert_d1_bundle(&bad_dir, &ep1_req).is_err());
+    }
+
+    #[test]
+    fn merge_episode_d1_bundle_into_root_rebases_interleaved_episodes_exact_1_to_1() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root_bdir = tmp.path().join("shared_root_bundle");
+        let stage_a = root_bdir.join(".episodes_staging/ep-a");
+        let stage_b = root_bdir.join(".episodes_staging/ep-b");
+        let site_visits = vec![41_i16, 47_i16];
+        let d = 8usize;
+
+        // Simulate interleaved turn-by-turn streaming:
+        // Step 1: Episode A streams Turn 0 states into `stage_a/states.safetensors`.
+        let a_t0_mlp: Vec<f32> = (0..(2 * d)).map(|i| 100.0 + (i as f32)).collect();
+        let a_t0_res: Vec<f32> = (0..(2 * d)).map(|i| -(100.0 + (i as f32))).collect();
+        let stage_a_paths = ParquetSafetensorsBundlePaths::from_bundle_dir(&stage_a);
+        write_states_safetensors_atomic(
+            &D1StatesTensors::from_f32_slices(site_visits.clone(), 1, d, &a_t0_mlp, &a_t0_res, None)
+                .expect("a_t0"),
+            &stage_a_paths.states_safetensors,
+        )
+        .expect("write a_t0");
+
+        // Step 2: While Episode A is running pytest, Episode B streams Turn 0 + Turn 1 into `stage_b`
+        // AND finishes + merges into `root_bdir` FIRST!
+        let b_mlp: Vec<f32> = (0..(2 * 2 * d)).map(|i| 200.0 + (i as f32)).collect();
+        let b_res: Vec<f32> = (0..(2 * 2 * d)).map(|i| -(200.0 + (i as f32))).collect();
+        let stage_b_paths = ParquetSafetensorsBundlePaths::from_bundle_dir(&stage_b);
+        write_states_safetensors_atomic(
+            &D1StatesTensors::from_f32_slices(site_visits.clone(), 2, d, &b_mlp, &b_res, None)
+                .expect("b_states"),
+            &stage_b_paths.states_safetensors,
+        )
+        .expect("write b_states");
+        let b_req = D1AppendBundleRequest::from_json_value(&serde_json::json!({
+            "anchors": [
+                {
+                    "anchor_id": 0,
+                    "run_id": "ep-b",
+                    "task_id": "repo__task-b",
+                    "arm": "stock",
+                    "actor_id": "root",
+                    "turn_seq": 0,
+                    "anchor_kind": "cot_end_handoff",
+                    "channel": "rg",
+                    "h0_pass": true
+                },
+                {
+                    "anchor_id": 1,
+                    "parent_anchor_id": 0,
+                    "run_id": "ep-b",
+                    "task_id": "repo__task-b",
+                    "arm": "stock",
+                    "actor_id": "root",
+                    "turn_seq": 1,
+                    "anchor_kind": "cot_end_handoff",
+                    "channel": "respond",
+                    "h0_pass": true
+                }
+            ],
+            "expert_fires": [
+                { "anchor_id": 1, "visit_idx": 47, "layer": 23, "top8_ids": [7], "top8_weights": [1.5] }
+            ],
+            "attn_spans": [
+                { "anchor_id": 0, "visit_idx": 47, "head_id": 0, "span_kind": "goal_clause_0", "attn_mass": 0.75 }
+            ],
+            "upsert_existing_ids": true
+        }))
+        .expect("b_req");
+        append_or_upsert_d1_bundle(&stage_b, &b_req).expect("flush stage_b");
+        let (_, remap_b) =
+            merge_episode_d1_bundle_into_root(&stage_b, &root_bdir).expect("merge stage_b first");
+        std::fs::remove_dir_all(&stage_b).expect("rm stage_b");
+        assert_eq!(remap_b.get(&0), Some(&AnchorId::new(0)));
+        assert_eq!(remap_b.get(&1), Some(&AnchorId::new(1)));
+
+        // Step 3: Episode A finishes Turn 0 flush, streams Turn 1 + an aborted trailing row (3 rows -> truncated to 2),
+        // flushes `stage_a`, and merges SECOND into `root_bdir` (`anchor_id` rebased to `2, 3`)!
+        let mut a_all_mlp = a_t0_mlp;
+        a_all_mlp.extend((0..(2 * d)).map(|i| 300.0 + (i as f32)));
+        a_all_mlp.extend(vec![999.0_f32; 2 * d]); // orphaned trailing aborted-turn row
+        let mut a_all_res = a_t0_res;
+        a_all_res.extend((0..(2 * d)).map(|i| -(300.0 + (i as f32))));
+        a_all_res.extend(vec![-999.0_f32; 2 * d]);
+        write_states_safetensors_atomic(
+            &D1StatesTensors::from_f32_slices(site_visits.clone(), 3, d, &a_all_mlp, &a_all_res, None)
+                .expect("a_3rows"),
+            &stage_a_paths.states_safetensors,
+        )
+        .expect("write a_3rows");
+        assert!(
+            truncate_d1_states_safetensors_to_anchors(&stage_a_paths.states_safetensors, 2)
+                .expect("truncate orphan row")
+        );
+
+        let a_req = D1AppendBundleRequest::from_json_value(&serde_json::json!({
+            "anchors": [
+                {
+                    "anchor_id": 0,
+                    "run_id": "ep-a",
+                    "task_id": "repo__task-a",
+                    "arm": "patch",
+                    "actor_id": "root",
+                    "turn_seq": 0,
+                    "anchor_kind": "cot_end_handoff",
+                    "channel": "edit",
+                    "mutated": true,
+                    "h0_pass": false
+                },
+                {
+                    "anchor_id": 1,
+                    "parent_anchor_id": 0,
+                    "run_id": "ep-a",
+                    "task_id": "repo__task-a",
+                    "arm": "patch",
+                    "actor_id": "root",
+                    "turn_seq": 1,
+                    "anchor_kind": "k_div",
+                    "channel": "bash",
+                    "h0_pass": false
+                }
+            ],
+            "expert_fires": [
+                { "anchor_id": 0, "visit_idx": 41, "layer": 17, "top8_ids": [12], "top8_weights": [2.25] }
+            ],
+            "attn_spans": [
+                { "anchor_id": 1, "visit_idx": 47, "head_id": 2, "span_kind": "goal_clause_1", "attn_mass": 0.5 }
+            ],
+            "upsert_existing_ids": true
+        }))
+        .expect("a_req");
+        append_or_upsert_d1_bundle(&stage_a, &a_req).expect("flush stage_a");
+        let (root_paths, remap_a) =
+            merge_episode_d1_bundle_into_root(&stage_a, &root_bdir).expect("merge stage_a second");
+        std::fs::remove_dir_all(&stage_a).expect("rm stage_a");
+        assert_eq!(remap_a.get(&0), Some(&AnchorId::new(2)));
+        assert_eq!(remap_a.get(&1), Some(&AnchorId::new(3)));
+
+        let (anchors, hydrated) = load_hydrated_d1_bundle(&root_bdir).expect("load merged root");
+        assert_eq!(anchors.len(), 4);
+        assert_eq!(hydrated.n_anchors, 4);
+        assert_eq!(anchors[0].run_id, "ep-b");
+        assert_eq!(anchors[1].run_id, "ep-b");
+        assert_eq!(
+            anchors[1].parent_anchor_id,
+            AnchorParent::ChildOf(AnchorId::new(0))
+        );
+        assert_eq!(anchors[2].run_id, "ep-a");
+        assert_eq!(anchors[2].anchor_id, AnchorId::new(2));
+        assert_eq!(anchors[3].run_id, "ep-a");
+        assert_eq!(anchors[3].anchor_id, AnchorId::new(3));
+        assert_eq!(
+            anchors[3].parent_anchor_id,
+            AnchorParent::ChildOf(AnchorId::new(2))
+        );
+
+        let ef = read_d1_expert_fires_parquet(&root_paths.expert_fires_parquet).expect("ef");
+        assert_eq!(ef.len(), 2);
+        assert_eq!(ef[0].anchor_id, AnchorId::new(1));
+        assert_eq!(ef[1].anchor_id, AnchorId::new(2));
+
+        let spans = read_d1_attn_spans_parquet(&root_paths.attn_spans_parquet).expect("spans");
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].anchor_id, AnchorId::new(0));
+        assert_eq!(spans[1].anchor_id, AnchorId::new(3));
+
+        let st =
+            D1StatesTensors::read_from_safetensors_path(&root_paths.states_safetensors).expect("st");
+        let stride = 2 * d;
+        assert_eq!(st.mlp_in_bf16[0].to_f32(), 200.0);
+        assert_eq!(st.mlp_in_bf16[2 * stride].to_f32(), 100.0);
+        assert_eq!(st.mlp_in_bf16[3 * stride].to_f32(), 300.0);
     }
 }

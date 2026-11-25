@@ -16,10 +16,11 @@ pub mod types;
 pub use automaton::{
     advance, build_exo_isa_branches, build_exo_isa_branches_with_budgets,
     build_exo_isa_branches_with_hud, classify_context_pressure, detect_neglected_clause_indices,
-    format_fold_kv_hud, format_fold_kv_hud_with_clauses, legal_channels, parse_channel_payload,
-    ContextPressure, ExoActorRole, ExoEpisodeState, ExoEpistemicState, ExoTransitionEvent,
-    FoldHudTelemetry, LegalExoChannelSet, SessionAccessMode, WorktreePosture,
-    DEFAULT_MAX_PLAN_GEAR_TOKENS, DEFAULT_MAX_TOOL_PAYLOAD_TOKENS,
+    format_fold_kv_hud, format_fold_kv_hud_with_clauses, legal_channels,
+    outcome_to_transition_event, parse_channel_payload, ContextPressure, ExoActorRole,
+    ExoEpisodeState, ExoEpistemicState, ExoTransitionEvent, FoldHudTelemetry, LegalExoChannelSet,
+    SessionAccessMode, WorktreePosture, DEFAULT_MAX_PLAN_GEAR_TOKENS,
+    DEFAULT_MAX_TOOL_PAYLOAD_TOKENS,
 };
 pub use dom::{
     compute_collar4_splice_plan, compute_snapshot_replay_plan, evaluate_fold_program,

@@ -4,6 +4,9 @@
 
 use super::error::GymError;
 use lark_bpe_proptest::{FirstUnforcedLocus, GrammarUnderTest, GrammarVerifier, TokenizerHarness};
+use portia_compiler::inkling::d1_bundle::{
+    merge_episode_d1_bundle_into_root, truncate_d1_states_safetensors_to_anchors,
+};
 use portia_compiler::inkling::{
     append_or_upsert_d1_bundle, backfill_d1_h0_pass_parquet, empirical_outlier_coords_for_dim,
     read_visit41_basis_safetensors, D1AppendBundleRequest, InklingCompilerError, OutlierMaskPolicy,
@@ -20,7 +23,7 @@ use portia_core::relay::protocol::{
     ExoIsaTurnOutput, ExoIsaTurnRequestSpec, InklingExoIsaProtocol,
 };
 use portia_core::relay::RelayPhase;
-use portia_core::{CoalgebraDomainEnv, GrammarCartridgeSpec, LayerIndex};
+use portia_core::{AnchorId, CoalgebraDomainEnv, GrammarCartridgeSpec, LayerIndex};
 use portia_exo::sandbox::{execute_exo_tool_call, GuestExecPort, JjSandbox};
 use portia_exo::scheduler::{ActorTurnStreamRecord, PenSpanWindow};
 use portia_exo::{
@@ -362,6 +365,65 @@ impl GymTraceDeck {
         .bind(verdict)
         .execute(pool)
         .await?;
+        Ok(())
+    }
+
+    /// Rebase per-episode staged `visit41_anchor_id` values in `exo_turns` onto the root `D1`
+    /// bundle's contiguous `AnchorId` space (`keyed strictly by (episode_id, global_step)` so
+    /// overlapping ID ranges such as `0 -> 2, 2 -> 4` never cascade).
+    pub async fn remap_episode_visit41_anchor_ids(
+        &self,
+        episode_id: &str,
+        id_remap: &std::collections::BTreeMap<i64, AnchorId>,
+    ) -> Result<(), GymError> {
+        let Some(pool) = &self.sqlite_pool else {
+            return Ok(());
+        };
+        if id_remap.is_empty() {
+            return Ok(());
+        }
+        let rows = sqlx::query(
+            r#"
+            SELECT global_step, visit41_anchor_id
+            FROM exo_turns
+            WHERE episode_id = ?1 AND visit41_anchor_id IS NOT NULL
+            "#,
+        )
+        .bind(episode_id)
+        .fetch_all(pool)
+        .await?;
+
+        let mut updates: Vec<(i64, i64)> = Vec::new();
+        for row in rows {
+            let step: i64 = row.get("global_step");
+            let local_aid: i64 = row.get("visit41_anchor_id");
+            if let Some(&mapped) = id_remap.get(&local_aid) {
+                let mapped_i64 = mapped.as_i64();
+                if mapped_i64 != local_aid {
+                    updates.push((step, mapped_i64));
+                }
+            }
+        }
+        if updates.is_empty() {
+            return Ok(());
+        }
+
+        let mut tx = pool.begin().await?;
+        for (step, new_aid) in updates {
+            sqlx::query(
+                r#"
+                UPDATE exo_turns
+                SET visit41_anchor_id = ?3
+                WHERE episode_id = ?1 AND global_step = ?2
+                "#,
+            )
+            .bind(episode_id)
+            .bind(step)
+            .bind(new_aid)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -1510,6 +1572,123 @@ where
 fn anchors_parquet_write_lock() -> &'static std::sync::Mutex<()> {
     static LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| std::sync::Mutex::new(()))
+}
+
+/// Resolve the isolated per-episode `D1` staging directory `<root_bundle_dir>/.episodes_staging/<sanitized_episode_id>`
+/// used by `portia-lab gym` so concurrent `--jobs >= 2` workers never interleave `states.safetensors`
+/// rows ahead of `anchors.parquet`.
+#[must_use]
+pub fn episode_staging_bundle_dir(root_bundle_dir: &Path, episode_id: &str) -> PathBuf {
+    let sanitized: String = episode_id
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let safe_slug = if sanitized.is_empty() || sanitized == "." || sanitized == ".." {
+        "episode".to_string()
+    } else {
+        sanitized
+    };
+    root_bundle_dir.join(".episodes_staging").join(safe_slug)
+}
+
+/// Remove an episode's temporary staging directory and best-effort prune `<root>/.episodes_staging`
+/// once the last concurrent episode finishes (`std::fs::remove_dir` is a no-op if non-empty).
+pub fn cleanup_episode_staging_bundle_dir(staging_dir: &Path) {
+    let _ = std::fs::remove_dir_all(staging_dir);
+    if let Some(parent) = staging_dir.parent() {
+        if parent.file_name().and_then(|s| s.to_str()) == Some(".episodes_staging") {
+            let _ = std::fs::remove_dir(parent);
+        }
+    }
+}
+
+/// Finalize a per-episode staged `D1` bundle (`truncating any orphaned trailing state rows from a
+/// timed-out turn`, flushing `anchors.parquet` + `h0_pass`, acquiring the process-wide `D1` write
+/// mutex, atomically merging & rebasing `(anchors, states, expert_fires, attn_spans)` into
+/// `root_bundle_dir`, rebasing `turn_records[*].visit41_anchor_id` in-place, and removing
+/// `staging_dir`).
+#[allow(clippy::too_many_arguments)]
+pub fn finalize_and_merge_staged_episode_d1_bundle(
+    staging_dir: &Path,
+    root_bundle_dir: &Path,
+    episode_id: &str,
+    task_id: &str,
+    arm: D1ExperimentArm,
+    anchor_kinds: &[ExoAnchorKind],
+    turn_records: &mut [ActorTurnStreamRecord],
+    episode_passed: Option<bool>,
+) -> Result<(ParquetSafetensorsBundlePaths, std::collections::BTreeMap<i64, AnchorId>), GymError> {
+    let eff_kinds_len = anchor_kinds.len().max(1);
+    let expected_staged_anchors: usize = turn_records
+        .iter()
+        .map(|rec| {
+            if rec.visit41_anchor_id.is_some() {
+                eff_kinds_len
+            } else {
+                1
+            }
+        })
+        .sum();
+
+    let staging_paths = ParquetSafetensorsBundlePaths::from_bundle_dir(staging_dir);
+    truncate_d1_states_safetensors_to_anchors(
+        &staging_paths.states_safetensors,
+        expected_staged_anchors,
+    )
+    .map_err(|e| GymError::ParquetBundleWrite {
+        path: staging_paths.states_safetensors.display().to_string(),
+        detail: e.to_string(),
+    })?;
+
+    write_episode_anchors_parquet(
+        staging_dir,
+        episode_id,
+        task_id,
+        arm,
+        anchor_kinds,
+        turn_records,
+        episode_passed,
+    )?;
+    if let Some(passed) = episode_passed {
+        let _ = backfill_episode_h0_pass_parquet(
+            staging_dir,
+            Some(task_id),
+            Some(episode_id),
+            passed,
+        )?;
+    }
+
+    let root_paths = ParquetSafetensorsBundlePaths::from_bundle_dir(root_bundle_dir);
+    let merge_res = {
+        let _guard = anchors_parquet_write_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        merge_episode_d1_bundle_into_root(staging_dir, root_bundle_dir).map_err(|e| {
+            GymError::ParquetBundleWrite {
+                path: root_paths.anchors_parquet.display().to_string(),
+                detail: e.to_string(),
+            }
+        })
+    };
+    cleanup_episode_staging_bundle_dir(staging_dir);
+    let (merged_paths, id_remap) = merge_res?;
+
+    for rec in turn_records.iter_mut() {
+        if let Some(local_aid) = rec.visit41_anchor_id {
+            if let Some(&global_aid) = id_remap.get(&local_aid) {
+                rec.visit41_anchor_id = Some(global_aid.as_i64());
+            }
+        }
+    }
+
+    Ok((merged_paths, id_remap))
 }
 
 /// Atomically append or upsert `D1` bundle rows (`anchors.parquet`, `expert_fires.parquet`,

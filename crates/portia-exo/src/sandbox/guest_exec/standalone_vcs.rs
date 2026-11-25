@@ -1913,6 +1913,16 @@ pub fn restore_vcs_replay_tar_gz(archive_tar_gz: &Path, dest_workspace: &Path) -
     std::fs::create_dir_all(dest_workspace)
         .map_err(|e| format!("create_dir_all({}): {e}", dest_workspace.display()))?;
 
+    let op_heads_dir = dest_workspace.join(".jj/repo/op_heads/heads");
+    if op_heads_dir.exists() {
+        std::fs::remove_dir_all(&op_heads_dir).map_err(|e| {
+            format!(
+                "clearing stale op_heads {} before replay unpack: {e}",
+                op_heads_dir.display()
+            )
+        })?;
+    }
+
     {
         let file = File::open(archive_tar_gz)
             .map_err(|e| format!("re-opening archive {}: {e}", archive_tar_gz.display()))?;
@@ -1928,7 +1938,6 @@ pub fn restore_vcs_replay_tar_gz(archive_tar_gz: &Path, dest_workspace: &Path) -
         }
     }
 
-    let op_heads_dir = dest_workspace.join(".jj/repo/op_heads/heads");
     let explicit_head_op = std::fs::read_dir(&op_heads_dir)
         .ok()
         .and_then(|mut it| it.find_map(Result::ok))
@@ -1965,6 +1974,15 @@ pub fn restore_vcs_replay_tar_gz(archive_tar_gz: &Path, dest_workspace: &Path) -
             .recover(&repo.store().root_commit())
             .block_on()
             .map_err(|e| format!("recover root_commit: {e}"))?;
+        if dest_workspace.join(".git").exists() {
+            let snap_opts = SnapshotOptions {
+                base_ignores: build_workspace_base_ignores(dest_workspace),
+                progress: None,
+                start_tracking_matcher: &EverythingMatcher,
+                max_new_file_size: SNAPSHOT_MAX_NEW_FILE_BYTES,
+            };
+            let _ = locked_ws.locked_wc().snapshot(&snap_opts).block_on();
+        }
 
         match locked_ws.locked_wc().check_out(&wc_commit).block_on() {
             Ok(_) => {
@@ -2622,5 +2640,51 @@ mod tests {
             Path::new("target_a.txt")
         );
         assert!(std::fs::symlink_metadata(repo.join("src/added_sym.txt")).is_err());
+    }
+
+    #[tokio::test]
+    async fn restore_vcs_replay_tar_gz_clears_stale_op_heads_over_existing_jj_workspace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git_cmd(&repo, &["init", "-b", "main"]);
+        std::fs::write(repo.join("state.txt"), "base\n").unwrap();
+        git_cmd(&repo, &["add", "."]);
+        git_cmd(&repo, &["commit", "-m", "base"]);
+
+        let port = InProcessGuestPort::new(&repo);
+        let sb = JjSandbox::init_or_attach(port, WorkspaceLease::default())
+            .await
+            .unwrap();
+        std::fs::write(repo.join("state.txt"), "archived_op_a\n").unwrap();
+        let dig_a = sb.tracked_tree_digest().await.unwrap();
+        let archive_bytes = archive_vcs_replay_tar_gz(&repo).unwrap();
+        let archive_path = tmp.path().join("vcs_replay.jj.tar.gz");
+        std::fs::write(&archive_path, &archive_bytes).unwrap();
+
+        // Advance `repo` to a newer stale op `B` so `.jj/repo/op_heads/heads` holds a different head
+        // (and also inject extra synthetic stale hex op_head filenames sorting ahead of `dig_a`).
+        std::fs::write(repo.join("state.txt"), "stale_op_b\n").unwrap();
+        let dig_b = sb.tracked_tree_digest().await.unwrap();
+        assert_ne!(dig_a.jj_op_id, dig_b.jj_op_id);
+        let op_heads_dir = repo.join(".jj/repo/op_heads/heads");
+        std::fs::write(op_heads_dir.join("0000000000000000"), b"").unwrap();
+        std::fs::write(op_heads_dir.join("ffffffffffffffff"), b"").unwrap();
+
+        restore_vcs_replay_tar_gz(&archive_path, &repo).unwrap();
+
+        let heads: Vec<String> = std::fs::read_dir(&op_heads_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(
+            heads,
+            vec![dig_a.jj_op_id],
+            "restore_vcs_replay_tar_gz must clear stale op_heads before unpacking"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("state.txt")).unwrap(),
+            "archived_op_a\n"
+        );
     }
 }

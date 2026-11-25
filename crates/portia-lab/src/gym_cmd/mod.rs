@@ -33,12 +33,14 @@ pub use trace_deck::{
     append_d1_bundle_rows_json, append_mined_siblings_to_phenomenon_vault,
     append_orthonormal_visit41_direction, append_orthonormal_visit41_direction_whitened,
     backfill_episode_h0_pass_parquet, bisect_jj_milestones, build_deflation_wire_spec_safetensors,
-    compute_k_div_first_diff, detect_turn_first_unforced_locus, extract_jj_milestones_from_turns,
-    load_turn_records_from_jsonl_file, mine_visit41_siblings_at_turn,
-    mine_visit41_siblings_at_turn_with_options, mine_visit41_siblings_at_turn_with_vault,
-    persist_deflation_basis_safetensors, read_deflation_basis_safetensors, visit41_site_coord,
-    write_episode_anchors_parquet, ExoEpisodeRow, GymTraceDeck, JjBisectOutcome, JjMilestoneNode,
-    MinedSiblingRollout, SiblingMiningReceipt, Visit41WhiteningSpec,
+    cleanup_episode_staging_bundle_dir, compute_k_div_first_diff, detect_turn_first_unforced_locus,
+    episode_staging_bundle_dir, extract_jj_milestones_from_turns,
+    finalize_and_merge_staged_episode_d1_bundle, load_turn_records_from_jsonl_file,
+    mine_visit41_siblings_at_turn, mine_visit41_siblings_at_turn_with_options,
+    mine_visit41_siblings_at_turn_with_vault, persist_deflation_basis_safetensors,
+    read_deflation_basis_safetensors, visit41_site_coord, write_episode_anchors_parquet,
+    ExoEpisodeRow, GymTraceDeck, JjBisectOutcome, JjMilestoneNode, MinedSiblingRollout,
+    SiblingMiningReceipt, Visit41WhiteningSpec,
 };
 pub use verifier::{
     ensure_cached_verifier_image, extract_ctrf_failed_tests, parse_verifier_reward_strict,
@@ -65,8 +67,8 @@ use portia_exo::scheduler::{
     ActorNodeId, ActorScheduler, ActorSchedulerConfig, ActorTurnStreamRecord, SchedulerRunReceipt,
 };
 use portia_exo::{
-    advance, flatten_token_tape, resolve_tokenizer_json_for_model, ActorId, ContainerGuestClient,
-    ExoEpistemicState, ExoToolCall, ExoToolOutcome, ExoTransitionEvent, GuestExecPort,
+    advance, flatten_token_tape, outcome_to_transition_event, resolve_tokenizer_json_for_model,
+    ActorId, ContainerGuestClient, ExoEpistemicState, ExoToolCall, ExoToolOutcome, GuestExecPort,
     HfPlainBpeEncoder, JjSandbox, PlainBpeEncoder, WorkspaceLease, WorktreePosture,
 };
 use portia_runtime::{
@@ -668,70 +670,11 @@ fn encode_plain_gym(
     })
 }
 
-fn outcome_to_transition_event(
-    call: &ExoToolCall,
-    outcome: &ExoToolOutcome,
-    sealed_checkpoints: u32,
-    collapsible_turns: u32,
-) -> ExoTransitionEvent {
-    match outcome {
-        ExoToolOutcome::ModelError { channel, .. } => ExoTransitionEvent::ModelVisibleError {
-            channel: *channel,
-        },
-        ExoToolOutcome::Ok {
-            tracked_tree_mutated,
-            tracked_diff_nonempty_vs_base,
-            verification_passed,
-            ..
-        } => match call {
-            ExoToolCall::Read(_) => ExoTransitionEvent::ReadCompleted,
-            ExoToolCall::Rg(_) => ExoTransitionEvent::RgCompleted,
-            ExoToolCall::Edit(_) => ExoTransitionEvent::EditApplied {
-                tracked_diff_nonempty_vs_base: *tracked_diff_nonempty_vs_base,
-            },
-            ExoToolCall::Bash(_) => ExoTransitionEvent::BashCompleted {
-                exit_ok: outcome.command_succeeded(),
-                tracked_tree_mutated_during_cmd: *tracked_tree_mutated,
-                tracked_diff_nonempty_vs_base: *tracked_diff_nonempty_vs_base,
-            },
-            ExoToolCall::Python(_) => ExoTransitionEvent::PythonCompleted {
-                exit_ok: outcome.command_succeeded(),
-                tracked_tree_mutated_during_cmd: *tracked_tree_mutated,
-                tracked_diff_nonempty_vs_base: *tracked_diff_nonempty_vs_base,
-            },
-            ExoToolCall::Fold(_) => ExoTransitionEvent::FoldCompleted {
-                remaining_collapsible_turns: collapsible_turns,
-            },
-            ExoToolCall::Commit(_) => ExoTransitionEvent::CommitSealed {
-                tracked_diff_nonempty_vs_base: *tracked_diff_nonempty_vs_base,
-                sealed_checkpoints_available: sealed_checkpoints,
-            },
-            ExoToolCall::Rewind(_) => ExoTransitionEvent::RewindRestored {
-                restored_posture: if !*tracked_diff_nonempty_vs_base {
-                    WorktreePosture::Clean
-                } else if *verification_passed {
-                    WorktreePosture::VerifiedDiff
-                } else {
-                    WorktreePosture::DirtyUnverified
-                },
-                sealed_checkpoints_available: sealed_checkpoints,
-                remaining_collapsible_turns: collapsible_turns,
-            },
-            ExoToolCall::Fork(req) => ExoTransitionEvent::ForkSpawned {
-                spawned_children: u32::try_from(req.subtasks.as_slice().len()).unwrap_or(1),
-            },
-            ExoToolCall::MsgSubagent(_) => ExoTransitionEvent::MsgSubagentSent,
-            ExoToolCall::MsgParent(_) => ExoTransitionEvent::MsgParentSent,
-            ExoToolCall::Escalate(_) => ExoTransitionEvent::Escalated,
-            ExoToolCall::Respond(_) => ExoTransitionEvent::RespondSubmitted,
-        },
-    }
-}
-
 /// Strictly grade a `t - 1` counterfactual sibling turn as `passed` ONLY when it executes a
-/// verification-bearing opcode (`Commit`, `Bash`, `Python`, `Rewind`, or `Respond` — NEVER a plain
-/// `Read`, `Rg`, `Edit`, or `Fold`) and transitions `pre_epistemic` to
-/// [`WorktreePosture::VerifiedDiff`] on a non-empty tracked diff (`Spec 02 §3.2`).
+/// verification-bearing opcode (`Commit`, explicit-verification `Bash`/`Python`, `Rewind`, or
+/// `Respond` — NEVER a plain `Read`, `Rg`, `Edit`, `Fold`, or exploratory `Bash`/`Python` command)
+/// and transitions `pre_epistemic` to [`WorktreePosture::VerifiedDiff`] on a non-empty tracked diff
+/// (`Spec 02 §3.2`).
 #[must_use]
 pub fn is_verified_nonempty_diff_sibling_outcome(
     pre_epistemic: &ExoEpistemicState,
@@ -767,7 +710,7 @@ pub fn is_verified_nonempty_diff_sibling_outcome(
         pre_epistemic.sealed_checkpoints_available
     };
     let event = outcome_to_transition_event(
-        call_val,
+        Some(call_val),
         out_val,
         eff_sealed,
         pre_epistemic.collapsible_turns,
@@ -788,6 +731,11 @@ pub struct GymEpisodeExecOptions {
     pub kv_slot_prefix: Option<String>,
     pub agent_timeout: Option<Duration>,
     pub drop_slots_on_exit: bool,
+    /// When `true` (set by [`run_single_gym_task_with_worker`]), leaves the per-episode `D1`
+    /// bundle staged in `<root>/.episodes_staging/<episode_id>` until external verifier `h0_pass`
+    /// completes so the caller merges `(anchors, states, expert_fires, attn_spans)` once with
+    /// final `h0_pass` populated.
+    pub defer_staged_bundle_merge: bool,
 }
 
 /// Drive a multi-actor `Exo` coding episode via [`ActorScheduler`] with an optional internal
@@ -829,12 +777,29 @@ where
         .await?;
     }
 
+    let episode_staging_dir = match cfg.capture_bundle_dir.as_deref() {
+        Some(root_bdir) => {
+            let stage_dir = episode_staging_bundle_dir(root_bdir, episode_id);
+            if stage_dir.exists() {
+                let _ = std::fs::remove_dir_all(&stage_dir);
+            }
+            std::fs::create_dir_all(&stage_dir)?;
+            Some(stage_dir)
+        }
+        None => None,
+    };
+    let mut stage_cleanup_guard = scopeguard::guard(episode_staging_dir.clone(), |opt_dir| {
+        if let Some(dir) = opt_dir {
+            cleanup_episode_staging_bundle_dir(&dir);
+        }
+    });
+
     let max_total_turns = u32::try_from(cfg.max_turns.max(1)).unwrap_or(u32::MAX);
     let sched_cfg = ActorSchedulerConfig {
         max_total_turns,
         kv_slot_prefix: exec_opts.kv_slot_prefix.clone(),
-        capture_bundle_dir: cfg.capture_bundle_dir.clone(),
-        capture_anchor_kinds: if cfg.capture_bundle_dir.is_some() {
+        capture_bundle_dir: episode_staging_dir.clone(),
+        capture_anchor_kinds: if episode_staging_dir.is_some() {
             vec![ExoAnchorKind::CotEndHandoff]
         } else {
             Vec::new()
@@ -914,12 +879,12 @@ where
         None,
         deadline,
         trace_deck,
-        cfg.capture_bundle_dir.as_deref(),
+        episode_staging_dir.as_deref(),
     )
     .await;
 
     let step_err = slice_res.err();
-    let receipt = scheduler.run_receipt()?;
+    let mut receipt = scheduler.run_receipt()?;
     if let Some(deck) = trace_deck {
         let finish_res = deck
             .finish_episode(
@@ -942,6 +907,30 @@ where
     if let Some(err) = step_err {
         scheduler.drop_all_kv_slots(worker);
         return Err(err);
+    }
+
+    if let (Some(stage_dir), Some(root_bdir)) =
+        (episode_staging_dir.as_deref(), cfg.capture_bundle_dir.as_deref())
+    {
+        if exec_opts.defer_staged_bundle_merge {
+            *stage_cleanup_guard = None;
+        } else {
+            let (_merged_paths, id_remap) = finalize_and_merge_staged_episode_d1_bundle(
+                stage_dir,
+                root_bdir,
+                episode_id,
+                &task.task_id,
+                cfg.arm,
+                &[ExoAnchorKind::CotEndHandoff],
+                &mut receipt.turn_records,
+                None,
+            )?;
+            *stage_cleanup_guard = None;
+            if let Some(deck) = trace_deck {
+                deck.remap_episode_visit41_anchor_ids(episode_id, &id_remap)
+                    .await?;
+            }
+        }
     }
 
     Ok((scheduler.into_sandbox(), receipt))
@@ -1055,6 +1044,16 @@ pub async fn run_single_gym_task_with_worker<W: WorkerTransport + ?Sized>(
     let container_id = format!("portia-exo-task-{slug}-{}-{seq}", std::process::id());
     let episode_id = format!("{}-{seq}", agent_spec.task_id);
     let patch_path = artifacts_root.join(&agent_spec.task_id).join("model.patch");
+    let episode_staging_dir = cfg
+        .capture_bundle_dir
+        .as_deref()
+        .map(|root| episode_staging_bundle_dir(root, &episode_id));
+    let mut outer_stage_cleanup_guard =
+        scopeguard::guard(episode_staging_dir.clone(), |opt_dir| {
+            if let Some(dir) = opt_dir {
+                cleanup_episode_staging_bundle_dir(&dir);
+            }
+        });
 
     let cpus_str = agent_spec.cpus.max(1).to_string();
     let mem_str = format!("{}m", agent_spec.memory_mb.max(256));
@@ -1210,6 +1209,7 @@ pub async fn run_single_gym_task_with_worker<W: WorkerTransport + ?Sized>(
                 kv_slot_prefix: kv_slot_prefix.clone(),
                 agent_timeout: Some(timeout_dur),
                 drop_slots_on_exit: false,
+                defer_staged_bundle_merge: true,
             },
         )
         .await?;
@@ -1361,7 +1361,7 @@ pub async fn run_single_gym_task_with_worker<W: WorkerTransport + ?Sized>(
 
     let EpisodeBodyOutcome {
         patch_receipt,
-        receipt,
+        mut receipt,
         sibling_mining,
         visit48_sidecar_path,
         pre_computed_verifier,
@@ -1412,23 +1412,23 @@ pub async fn run_single_gym_task_with_worker<W: WorkerTransport + ?Sized>(
         .await?;
     }
 
-    if let Some(ref bundle_dir) = cfg.capture_bundle_dir {
-        write_episode_anchors_parquet(
+    if let (Some(stage_dir), Some(bundle_dir)) =
+        (episode_staging_dir.as_deref(), cfg.capture_bundle_dir.as_deref())
+    {
+        let (_merged_paths, id_remap) = finalize_and_merge_staged_episode_d1_bundle(
+            stage_dir,
             bundle_dir,
             &episode_id,
             &agent_spec.task_id,
             cfg.arm,
             &[ExoAnchorKind::CotEndHandoff],
-            &receipt.turn_records,
+            &mut receipt.turn_records,
             episode_passed,
         )?;
-        if let Some(passed) = episode_passed {
-            let _ = backfill_episode_h0_pass_parquet(
-                bundle_dir,
-                Some(&agent_spec.task_id),
-                Some(&episode_id),
-                passed,
-            )?;
+        *outer_stage_cleanup_guard = None;
+        if let Some(deck) = trace_deck {
+            deck.remap_episode_visit41_anchor_ids(&episode_id, &id_remap)
+                .await?;
         }
     }
 

@@ -5,7 +5,7 @@
 pub mod coalgebra;
 pub mod exo_isa_wire;
 
-pub use coalgebra::{advance, legal_channels};
+pub use coalgebra::{advance, legal_channels, outcome_to_transition_event};
 pub use exo_isa_wire::{
     build_exo_isa_branches, build_exo_isa_branches_with_budgets, build_exo_isa_branches_with_hud,
     format_fold_kv_hud, format_fold_kv_hud_with_clauses, parse_channel_payload, FoldHudTelemetry,

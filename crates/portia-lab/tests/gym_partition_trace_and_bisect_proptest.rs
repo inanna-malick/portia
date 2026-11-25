@@ -202,6 +202,7 @@ struct GymMockWorker {
     basis_rows_to_write: Vec<Vec<f32>>,
     reported_basis_rank: usize,
     force_unknown_deflated_op: bool,
+    stream_d1_states: bool,
 }
 
 impl GymMockWorker {
@@ -269,13 +270,87 @@ impl WorkerTransport for GymMockWorker {
         self.generate_span_calls += 1;
         let (channel, thinking_md, raw_payload, v41_vec) =
             self.turns.pop_front().expect("queued turn");
+        let streamed_aid = if self.stream_d1_states {
+            if let Some(ref st_path) = spec.states_safetensors_out {
+                use portia_compiler::inkling::{write_d1_bundle, D1StatesTensors};
+                let d = v41_vec.len().max(1);
+                let next_states = if st_path.is_file()
+                    && std::fs::metadata(st_path).is_ok_and(|m| m.len() > 0)
+                {
+                    let mut prev = D1StatesTensors::read_from_safetensors_path(st_path)
+                        .expect("read existing states.safetensors");
+                    assert_eq!(prev.site_visits, vec![41_i16]);
+                    assert_eq!(prev.hidden_size, d);
+                    for &val in &v41_vec {
+                        prev.mlp_in_bf16.push(half::bf16::from_f32(val));
+                        prev.resid_post_bf16.push(half::bf16::from_f32(-val));
+                    }
+                    prev.n_anchors += 1;
+                    prev
+                } else {
+                    let res_vec: Vec<f32> = v41_vec.iter().map(|&x| -x).collect();
+                    D1StatesTensors::from_f32_slices(vec![41_i16], 1, d, &v41_vec, &res_vec, None)
+                        .expect("first states.safetensors row")
+                };
+                let assigned_aid = (next_states.n_anchors - 1) as i64;
+                // Write `states.safetensors` ONLY (ahead of `anchors.parquet`!), matching the real worker!
+                let tmp_b = tempfile::tempdir().expect("tmp st dir");
+                let dummy_anchors: Vec<portia_compiler::inkling::D1AnchorRecord> = (0..next_states.n_anchors)
+                    .map(|idx| portia_compiler::inkling::D1AnchorRecord {
+                        anchor_id: portia_core::AnchorId::new(idx as u64),
+                        parent_anchor_id: portia_core::AnchorParent::Root,
+                        run_id: "tmp".to_string(),
+                        task_id: "tmp".to_string(),
+                        arm: portia_core::exo::D1ExperimentArm::Stock,
+                        habitat: "swe".to_string(),
+                        actor_id: "root".to_string(),
+                        role_stance: portia_core::ExoRoleStance::Coordinator,
+                        turn_seq: idx as u32,
+                        anchor_kind: portia_core::exo::D1AnchorKind::Hinge(
+                            portia_core::exo::ExoAnchorKind::CotEndHandoff,
+                        ),
+                        tok_idx: portia_core::TokenOffset::new(0),
+                        channel: "rg".to_string(),
+                        process_exit: portia_core::exo::ProcessExitState::NotSubprocess,
+                        tree_mutation: portia_core::exo::WorkspaceMutationState::from_optional_bool(
+                            Some(false),
+                        ),
+                        episode_verdict: portia_core::exo::EpisodeH0Verdict::Pending,
+                        bounced: false,
+                        kv_tokens: 16,
+                        orient_entropy_nats: None,
+                        opcode_margin_logits: None,
+                        v41_whitened_max_lag4_cos: None,
+                        payload_preview: String::new(),
+                        obs_preview: String::new(),
+                        actor_path: None,
+                        route_score_domain: None,
+                        emitted_token_id: None,
+                        phenomenon_tag: None,
+                    })
+                    .collect();
+                let tmp_written =
+                    write_d1_bundle(tmp_b.path(), &dummy_anchors, &next_states, &[], &[])
+                        .expect("write tmp bundle");
+                if let Some(parent) = st_path.parent() {
+                    std::fs::create_dir_all(parent).expect("mkdir states parent");
+                }
+                std::fs::copy(&tmp_written.states_safetensors, st_path)
+                    .expect("stream states.safetensors ahead of anchors.parquet");
+                Some(assigned_aid)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         Ok(build_mock_turn_output(
             &spec,
             channel,
             thinking_md,
             raw_payload,
             &v41_vec,
-            None,
+            streamed_aid,
         ))
     }
     fn replay_from_snapshot(
@@ -1139,4 +1214,369 @@ async fn finalizer_archives_vcs_replay_tar_gz_and_restores_offline_jj_op_time_tr
             expected_body
         );
     }
+}
+
+#[test]
+fn verified_sibling_outcome_rejects_exploratory_bash_and_python_while_accepting_explicit_tests() {
+    let dirty_unverified = portia_exo::ExoEpistemicState {
+        posture: portia_exo::WorktreePosture::DirtyUnverified,
+        turns_elapsed: 1,
+        collapsible_turns: 1,
+        ..portia_exo::ExoEpistemicState::default()
+    };
+
+    let bash_ok = portia_exo::ExoToolOutcome::Ok {
+        channel: ExoChannel::Bash,
+        rendered_wire_body: "ok".to_string(),
+        exit_code: Some(0),
+        tracked_tree_mutated: false,
+        tracked_diff_nonempty_vs_base: true,
+        verification_passed: false,
+        touched_paths: Vec::new(),
+    };
+    let py_ok = portia_exo::ExoToolOutcome::Ok {
+        channel: ExoChannel::Python,
+        rendered_wire_body: "1".to_string(),
+        exit_code: Some(0),
+        tracked_tree_mutated: false,
+        tracked_diff_nonempty_vs_base: true,
+        verification_passed: false,
+        touched_paths: Vec::new(),
+    };
+
+    // [witness]: exploratory `bash("ls")` and `python("print(1)")` stay `DirtyUnverified` -> `false`!
+    let ls_call = portia_exo::ExoToolCall::Bash(portia_exo::BashRequest {
+        cmd: "ls".to_string(),
+        timeout_ms: None,
+    });
+    assert!(
+        !portia_lab::is_verified_nonempty_diff_sibling_outcome(
+            &dirty_unverified,
+            Some(&ls_call),
+            Some(&bash_ok),
+        ),
+        "exploratory bash(\"ls\") must NOT transition DirtyUnverified to VerifiedDiff"
+    );
+
+    let print_call = portia_exo::ExoToolCall::Python(portia_exo::PythonRequest {
+        source: "print(1)".to_string(),
+        timeout_ms: None,
+    });
+    assert!(
+        !portia_lab::is_verified_nonempty_diff_sibling_outcome(
+            &dirty_unverified,
+            Some(&print_call),
+            Some(&py_ok),
+        ),
+        "exploratory python(\"print(1)\") must NOT transition DirtyUnverified to VerifiedDiff"
+    );
+
+    // [control]: explicit verification `bash("pytest -q")` and `python("import pytest; assert 1 == 1")` -> `true`!
+    let pytest_call = portia_exo::ExoToolCall::Bash(portia_exo::BashRequest {
+        cmd: "pytest -q".to_string(),
+        timeout_ms: None,
+    });
+    assert!(
+        portia_lab::is_verified_nonempty_diff_sibling_outcome(
+            &dirty_unverified,
+            Some(&pytest_call),
+            Some(&bash_ok),
+        ),
+        "explicit bash(\"pytest -q\") must transition DirtyUnverified to VerifiedDiff"
+    );
+
+    let py_assert_call = portia_exo::ExoToolCall::Python(portia_exo::PythonRequest {
+        source: "import pytest\nassert 1 == 1\n".to_string(),
+        timeout_ms: None,
+    });
+    assert!(
+        portia_lab::is_verified_nonempty_diff_sibling_outcome(
+            &dirty_unverified,
+            Some(&py_assert_call),
+            Some(&py_ok),
+        ),
+        "explicit python pytest assertion must transition DirtyUnverified to VerifiedDiff"
+    );
+}
+
+#[tokio::test]
+async fn concurrent_gym_episodes_isolate_d1_staging_and_merge_out_of_order_without_interleaving() {
+    use portia_compiler::inkling::{load_hydrated_d1_bundle, D1StatesTensors};
+    use portia_exo::sandbox::{GuestExecPort, GuestOp, GuestOpReply};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::Notify;
+
+    struct BarrierGuestPort {
+        inner: InProcessGuestPort,
+        entered_first_bash: Arc<Notify>,
+        release_first_bash: Arc<Notify>,
+        paused_once: AtomicBool,
+    }
+
+    impl GuestExecPort for BarrierGuestPort {
+        fn workspace_root(&self) -> &std::path::Path {
+            self.inner.workspace_root()
+        }
+
+        async fn exec_guest_op(
+            &self,
+            op: GuestOp,
+        ) -> Result<GuestOpReply, portia_exo::HarnessInternalError> {
+            if matches!(op, GuestOp::BashCommand(_)) && !self.paused_once.swap(true, Ordering::SeqCst)
+            {
+                self.entered_first_bash.notify_waiters();
+                self.release_first_bash.notified().await;
+            }
+            self.inner.exec_guest_op(op).await
+        }
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo_a = tmp.path().join("repo_a");
+    let repo_b = tmp.path().join("repo_b");
+    init_local_git_repo(&repo_a, &[("a.py", "VAL = 0\n")]);
+    init_local_git_repo(&repo_b, &[("b.py", "VAL = 0\n")]);
+
+    let shared_bundle_dir = tmp.path().join("shared_d1_bundle");
+    let shared_jsonl = tmp.path().join("turns_stream.jsonl");
+    let shared_sqlite = tmp.path().join("trace.sqlite");
+    let deck = Arc::new(
+        GymTraceDeck::open(Some(&shared_jsonl), Some(&shared_sqlite))
+            .await
+            .expect("open shared GymTraceDeck"),
+    );
+
+    let entered_bash = Arc::new(Notify::new());
+    let release_bash = Arc::new(Notify::new());
+    let entered_wait = entered_bash.notified();
+
+    let port_a = BarrierGuestPort {
+        inner: InProcessGuestPort::new(&repo_a),
+        entered_first_bash: Arc::clone(&entered_bash),
+        release_first_bash: Arc::clone(&release_bash),
+        paused_once: AtomicBool::new(false),
+    };
+    let sb_a = JjSandbox::init_or_attach(port_a, WorkspaceLease::default())
+        .await
+        .expect("init sb_a");
+    let sb_b = JjSandbox::init_or_attach(InProcessGuestPort::new(&repo_b), WorkspaceLease::default())
+        .await
+        .expect("init sb_b");
+
+    let mut worker_a = GymMockWorker {
+        stream_d1_states: true,
+        ..GymMockWorker::default()
+    };
+    worker_a.queue_turn(
+        ExoChannel::Edit,
+        "Edit a.py.\nNext: edit",
+        serde_json::to_string(&EditRequest {
+            edits: NonEmptyVec::singleton(SingleFileEdit {
+                path: WorkspaceRelPath::new("a.py").expect("path"),
+                old: "VAL = 0".to_string(),
+                new: "VAL = 1".to_string(),
+                replace_all: false,
+            }),
+        })
+        .expect("edit a json"),
+        vec![11.0, 12.0, 13.0, 14.0],
+    );
+    worker_a.queue_turn(
+        ExoChannel::Bash,
+        "Run unittest verification.\nNext: bash",
+        serde_json::to_string(&portia_exo::BashRequest {
+            cmd: "python3 -c \"import a; assert a.VAL == 1\"".to_string(),
+            timeout_ms: None,
+        })
+        .expect("bash json"),
+        vec![15.0, 16.0, 17.0, 18.0],
+    );
+    worker_a.queue_turn(
+        ExoChannel::Respond,
+        "Done A.\nNext: respond",
+        serde_json::to_string(&RespondRequest {
+            summary: "updated a.py".to_string(),
+            changed_paths: vec![WorkspaceRelPath::new("a.py").expect("path")],
+        })
+        .expect("respond json"),
+        vec![19.0, 20.0, 21.0, 22.0],
+    );
+
+    let mut worker_b = GymMockWorker {
+        stream_d1_states: true,
+        ..GymMockWorker::default()
+    };
+    worker_b.queue_turn(
+        ExoChannel::Edit,
+        "Edit b.py.\nNext: edit",
+        serde_json::to_string(&EditRequest {
+            edits: NonEmptyVec::singleton(SingleFileEdit {
+                path: WorkspaceRelPath::new("b.py").expect("path"),
+                old: "VAL = 0".to_string(),
+                new: "VAL = 2".to_string(),
+                replace_all: false,
+            }),
+        })
+        .expect("edit b json"),
+        vec![21.0, 22.0, 23.0, 24.0],
+    );
+    worker_b.queue_turn(
+        ExoChannel::Python,
+        "Verify VAL == 2.\nNext: python",
+        "from b import VAL\nassert VAL == 2\n",
+        vec![25.0, 26.0, 27.0, 28.0],
+    );
+    worker_b.queue_turn(
+        ExoChannel::Respond,
+        "Done B.\nNext: respond",
+        serde_json::to_string(&RespondRequest {
+            summary: "updated b.py".to_string(),
+            changed_paths: vec![WorkspaceRelPath::new("b.py").expect("path")],
+        })
+        .expect("respond json"),
+        vec![29.0, 30.0, 31.0, 32.0],
+    );
+
+    let cfg_a = GymRunConfig {
+        max_turns: 8,
+        seed: 101,
+        capture_bundle_dir: Some(shared_bundle_dir.clone()),
+        arm: portia_core::exo::D1ExperimentArm::Patch,
+        ..GymRunConfig::default()
+    };
+    let cfg_b = GymRunConfig {
+        max_turns: 8,
+        seed: 202,
+        capture_bundle_dir: Some(shared_bundle_dir.clone()),
+        arm: portia_core::exo::D1ExperimentArm::Stock,
+        ..GymRunConfig::default()
+    };
+
+    let task_a = DeepSweTaskSpec {
+        task_id: "repo__task-a".to_string(),
+        task_image: "mock:latest".to_string(),
+        verifier_image: None,
+        workdir: "/app".to_string(),
+        base_git_rev: None,
+        instruction_markdown: "Inspect a.py.".to_string(),
+        agent_timeout_secs: 60,
+        verifier_timeout_secs: 60,
+        cpus: 1,
+        memory_mb: 512,
+    }
+    .agent_visible_spec();
+    let task_b = DeepSweTaskSpec {
+        task_id: "repo__task-b".to_string(),
+        task_image: "mock:latest".to_string(),
+        verifier_image: None,
+        workdir: "/app".to_string(),
+        base_git_rev: None,
+        instruction_markdown: "Inspect b.py.".to_string(),
+        agent_timeout_secs: 60,
+        verifier_timeout_secs: 60,
+        cpus: 1,
+        memory_mb: 512,
+    }
+    .agent_visible_spec();
+
+    let deck_a = Arc::clone(&deck);
+    let deck_b = Arc::clone(&deck);
+    let release_for_b = Arc::clone(&release_bash);
+
+    let fut_a = async move {
+        run_actor_scheduler_gym_episode(
+            &mut worker_a,
+            sb_a,
+            "ep-interleaved-a",
+            &task_a,
+            &cfg_a,
+            Arc::new(BytePlusOneBpeEncoder),
+            Some(deck_a.as_ref()),
+        )
+        .await
+    };
+    let fut_b = async move {
+        // Wait until Job A has streamed Turn 0 into its `states.safetensors` and is mid-Bash!
+        entered_wait.await;
+        let res_b = run_actor_scheduler_gym_episode(
+            &mut worker_b,
+            sb_b,
+            "ep-interleaved-b",
+            &task_b,
+            &cfg_b,
+            Arc::new(BytePlusOneBpeEncoder),
+            Some(deck_b.as_ref()),
+        )
+        .await;
+        // Release Job A only AFTER Job B has flushed & merged into `shared_bundle_dir`!
+        release_for_b.notify_waiters();
+        res_b
+    };
+
+    let (res_a, res_b) = tokio::join!(fut_a, fut_b);
+    let (_sb_b, receipt_b) = res_b.expect("Job B must merge cleanly while Job A is mid-turn");
+    let (_sb_a, receipt_a) = res_a.expect("Job A must merge cleanly after Job B");
+
+    assert!(
+        !shared_bundle_dir.join(".episodes_staging").exists(),
+        "staging directory must be removed once concurrent episodes finish"
+    );
+
+    let (anchors, hydrated) =
+        load_hydrated_d1_bundle(&shared_bundle_dir).expect("load merged shared D1 bundle");
+    assert_eq!(anchors.len(), 6);
+    assert_eq!(hydrated.n_anchors, 6);
+
+    // Job B merged first -> `anchor_id = 0, 1, 2`; Job A merged second -> `anchor_id = 3, 4, 5`:
+    assert_eq!(anchors[0].run_id, "ep-interleaved-b");
+    assert_eq!(anchors[1].run_id, "ep-interleaved-b");
+    assert_eq!(anchors[2].run_id, "ep-interleaved-b");
+    assert_eq!(anchors[3].run_id, "ep-interleaved-a");
+    assert_eq!(anchors[4].run_id, "ep-interleaved-a");
+    assert_eq!(anchors[5].run_id, "ep-interleaved-a");
+
+    let st = D1StatesTensors::read_from_safetensors_path(
+        &shared_bundle_dir.join("states.safetensors"),
+    )
+    .expect("read merged states.safetensors");
+    let row_f32 = |row: usize| -> Vec<f32> {
+        st.mlp_in_bf16[row * 4..(row + 1) * 4]
+            .iter()
+            .map(|x| x.to_f32())
+            .collect()
+    };
+    assert_eq!(row_f32(0), vec![21.0, 22.0, 23.0, 24.0]);
+    assert_eq!(row_f32(1), vec![25.0, 26.0, 27.0, 28.0]);
+    assert_eq!(row_f32(2), vec![29.0, 30.0, 31.0, 32.0]);
+    assert_eq!(row_f32(3), vec![11.0, 12.0, 13.0, 14.0]);
+    assert_eq!(row_f32(4), vec![15.0, 16.0, 17.0, 18.0]);
+    assert_eq!(row_f32(5), vec![19.0, 20.0, 21.0, 22.0]);
+
+    // Verify `receipt.turn_records` AND `exo_turns` SQLite rows carry rebased global `visit41_anchor_id`s:
+    assert_eq!(
+        receipt_b
+            .turn_records
+            .iter()
+            .map(|r| r.visit41_anchor_id)
+            .collect::<Vec<_>>(),
+        vec![Some(0), Some(1), Some(2)]
+    );
+    assert_eq!(
+        receipt_a
+            .turn_records
+            .iter()
+            .map(|r| r.visit41_anchor_id)
+            .collect::<Vec<_>>(),
+        vec![Some(3), Some(4), Some(5)]
+    );
+    let db_a = deck
+        .load_episode_turns("ep-interleaved-a")
+        .await
+        .expect("load db_a");
+    assert_eq!(
+        db_a.iter()
+            .map(|r| r.visit41_anchor_id)
+            .collect::<Vec<_>>(),
+        vec![Some(3), Some(4), Some(5)]
+    );
 }
