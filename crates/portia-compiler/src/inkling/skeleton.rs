@@ -2689,11 +2689,11 @@ impl HydratedLabStatesBundle {
         let sv_view = st
             .tensor("site_visits")
             .map_err(|e| skel_io_err(states_path, format!("missing `site_visits`: {e}")))?;
-        if sv_view.dtype() != Dtype::I16 || sv_view.shape().len() != 1 || sv_view.shape()[0] == 0 {
+        if sv_view.dtype() != Dtype::I16 || sv_view.shape().len() != 1 {
             return Err(skel_io_err(
                 states_path,
                 format!(
-                    "expected 1D non-empty I16 `site_visits`, got {:?} {:?}",
+                    "expected 1D I16 `site_visits`, got {:?} {:?}",
                     sv_view.dtype(),
                     sv_view.shape()
                 ),

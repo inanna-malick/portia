@@ -328,6 +328,8 @@ impl WorkerTransport for GymMockWorker {
                         route_score_domain: None,
                         emitted_token_id: None,
                         phenomenon_tag: None,
+                        repo_slug: None,
+                        trajectory_role: portia_core::exo::TrajectoryRole::PrimaryEpisode,
                     })
                     .collect();
                 let tmp_written =

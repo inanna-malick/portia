@@ -659,9 +659,14 @@ def _write_unified_bundle_unlocked(
         sv_tensor = site_visits.detach().cpu().to(torch.int16).contiguous()
     else:
         sv_tensor = torch.tensor([int(v) for v in site_visits], dtype=torch.int16)
-    if sv_tensor.ndim != 1 or int(sv_tensor.shape[0]) < 1:
-        raise ValueError(f"site_visits must be 1D [n_sites >= 1], got {tuple(sv_tensor.shape)}")
+    if sv_tensor.ndim != 1:
+        raise ValueError(f"site_visits must be 1D, got {tuple(sv_tensor.shape)}")
     n_sites = int(sv_tensor.shape[0])
+    if n_sites == 0 and any(
+        r["anchor_kind"] in ("k_div", "k_div_pre_cursor") or r["trajectory_role"] != "primary"
+        for r in norm_anchors
+    ):
+        raise ValueError("k_div and counterfactual rows require n_sites >= 1 captured hidden states")
 
     if mlp_in.ndim != 3 or resid_post.ndim != 3:
         raise ValueError(
@@ -1044,12 +1049,12 @@ def append_to_unified_bundle(
         else:
             if (existing_mlp is None) != (existing_res is None):
                 raise ValueError("Pre-existing states.safetensors must contain both mlp_in and resid_post")
-            if n_appended > 0:
+            if n_appended > 0 and n_sites > 0:
                 raise ValueError(
                     f"Cannot append {n_appended} new anchor rows with states=None when states.safetensors is absent (zero-padding BF16 states is forbidden)"
                 )
-            total_mlp = torch.zeros((0, n_sites, eff_d), dtype=torch.bfloat16)
-            total_res = torch.zeros((0, n_sites, eff_d), dtype=torch.bfloat16)
+            total_mlp = torch.zeros((total_anchors if n_sites == 0 else 0, n_sites, eff_d), dtype=torch.bfloat16)
+            total_res = torch.zeros((total_anchors if n_sites == 0 else 0, n_sites, eff_d), dtype=torch.bfloat16)
 
         remapped_ef = list(existing_ef)
         for ef in expert_fires:
@@ -1247,7 +1252,7 @@ def validate_unified_bundle(bundle_dir: Path | str) -> dict[str, Any]:
         mlp_shape = tuple(int(x) for x in mlp_sl.get_shape())
         res_shape = tuple(int(x) for x in res_sl.get_shape())
         sv_shape = tuple(int(x) for x in sv_sl.get_shape())
-        if len(sv_shape) != 1 or sv_shape[0] < 1:
+        if len(sv_shape) != 1:
             raise ValueError(f"Invalid site_visits shape {sv_shape}")
         n_sites = sv_shape[0]
         if mlp_shape != res_shape or len(mlp_shape) != 3:

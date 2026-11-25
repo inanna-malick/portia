@@ -1751,10 +1751,10 @@ fn write_states_safetensors_atomic(
     let n_sites = states.site_visits.len();
     let d = states.hidden_size;
     let n_anchors = states.n_anchors;
-    if n_sites == 0 || d == 0 {
+    if d == 0 {
         return Err(InklingCompilerError::InvalidSpec {
             context: "write_states_safetensors_atomic",
-            reason: "site_visits and hidden_size must be >= 1".to_string(),
+            reason: "hidden_size must be >= 1".to_string(),
         });
     }
     let expected = n_anchors * n_sites * d;
@@ -3023,12 +3023,6 @@ pub fn append_or_upsert_d1_bundle(
                 .map(|s| s.site_visits.clone())
                 .or_else(|| req.site_visits.clone())
                 .unwrap_or_else(|| vec![41_i16]);
-            if sv.is_empty() {
-                return Err(InklingCompilerError::InvalidSpec {
-                    context: "append_or_upsert_d1_bundle::site_visits",
-                    reason: "site_visits must contain at least 1 step".to_string(),
-                });
-            }
             let d = req
                 .states
                 .as_ref()
@@ -3160,6 +3154,19 @@ pub fn append_or_upsert_d1_bundle(
     let n_appended = appended_rows.len();
     merged_rows.extend(appended_rows);
     let total_anchors = merged_rows.len();
+
+    if n_sites == 0
+        && merged_rows.iter().any(|r| {
+            matches!(r.anchor_kind, D1AnchorKind::KDiv | D1AnchorKind::KDivPreCursor)
+                || !r.trajectory_role.is_primary_episode()
+        })
+    {
+        return Err(InklingCompilerError::InvalidSpec {
+            context: "append_or_upsert_d1_bundle::zero_site_counterfactual",
+            reason: "k_div and counterfactual rows require n_sites >= 1 captured hidden states"
+                .to_string(),
+        });
+    }
 
     let row_stride = n_sites * eff_d;
     let existing_elems = n_existing * row_stride;

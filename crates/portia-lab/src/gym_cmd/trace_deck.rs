@@ -1889,14 +1889,16 @@ pub fn write_episode_anchors_parquet(
         }
     }
 
-    let bundle = append_d1_bundle_rows_json(
-        bundle_dir,
-        &serde_json::json!({
-            "anchors": rows_json,
-            "attn_spans": attn_spans_json,
-            "upsert_existing_ids": true,
-        }),
-    )?;
+    let existing_read = portia_compiler::inkling::resolve_d1_bundle_read_paths(bundle_dir);
+    let mut payload = serde_json::json!({
+        "anchors": rows_json,
+        "attn_spans": attn_spans_json,
+        "upsert_existing_ids": true,
+    });
+    if !existing_read.states_safetensors.is_file() {
+        payload["site_visits"] = serde_json::json!([]);
+    }
+    let bundle = append_d1_bundle_rows_json(bundle_dir, &payload)?;
     Ok(bundle.anchors_parquet)
 }
 

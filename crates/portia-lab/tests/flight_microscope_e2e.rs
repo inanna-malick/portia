@@ -1241,6 +1241,8 @@ fn d1_bundle_bidirectional_rust_python_and_duckdb_trace_interop() {
             route_score_domain: Some(D1RouteScoreDomain::PostSigmoid128),
             emitted_token_id: None,
             phenomenon_tag: None,
+            repo_slug: None,
+            trajectory_role: portia_core::exo::TrajectoryRole::PrimaryEpisode,
         },
         D1AnchorRecord {
             anchor_id: AnchorId::new(1),
@@ -1269,6 +1271,8 @@ fn d1_bundle_bidirectional_rust_python_and_duckdb_trace_interop() {
             route_score_domain: Some(D1RouteScoreDomain::PostSigmoid128),
             emitted_token_id: None,
             phenomenon_tag: None,
+            repo_slug: None,
+            trajectory_role: portia_core::exo::TrajectoryRole::PrimaryEpisode,
         },
     ];
 
@@ -1316,7 +1320,7 @@ fn d1_bundle_bidirectional_rust_python_and_duckdb_trace_interop() {
         .expect("write_d1_bundle");
 
     // Upsert natural key `(run-interop-1, root, 1, cot_end_handoff)` + append 2 `k_div` siblings:
-    let upsert_req = D1AppendBundleRequest::from_json_value(&serde_json::json!({
+    let mut upsert_req = D1AppendBundleRequest::from_json_value(&serde_json::json!({
         "anchors": [
             {
                 "anchor_id": 1,
@@ -1341,6 +1345,8 @@ fn d1_bundle_bidirectional_rust_python_and_duckdb_trace_interop() {
                 "parent_anchor_id": 1,
                 "run_id": "run-interop-1",
                 "task_id": "repo__task-interop",
+                "trajectory_role": "cf_sibling:0",
+                "h0_pass": true,
                 "arm": "patch",
                 "habitat": "swe",
                 "actor_id": "root",
@@ -1358,6 +1364,8 @@ fn d1_bundle_bidirectional_rust_python_and_duckdb_trace_interop() {
                 "parent_anchor_id": 1,
                 "run_id": "run-interop-1",
                 "task_id": "repo__task-interop",
+                "trajectory_role": "cf_sibling:1",
+                "h0_pass": false,
                 "arm": "patch",
                 "habitat": "swe",
                 "actor_id": "root",
@@ -1375,6 +1383,24 @@ fn d1_bundle_bidirectional_rust_python_and_duckdb_trace_interop() {
         "upsert_existing_ids": true
     }))
     .expect("upsert_req");
+    let sib_mlp: Vec<f32> = (0..(2 * n_sites * d))
+        .map(|i| 0.5 + (i as f32) * 0.03125)
+        .collect();
+    let sib_res: Vec<f32> = (0..(2 * n_sites * d))
+        .map(|i| -0.5 - (i as f32) * 0.03125)
+        .collect();
+    let sib_hf: Vec<f32> = (0..(2 * d)).map(|i| 0.125 * (i as f32)).collect();
+    upsert_req.states = Some(
+        D1StatesTensors::from_f32_slices(
+            vec![41_i16, 47_i16],
+            2,
+            d,
+            &sib_mlp,
+            &sib_res,
+            Some(&sib_hf),
+        )
+        .expect("sib_states"),
+    );
     append_or_upsert_d1_bundle(&rust_bdir, &upsert_req).expect("append_or_upsert_d1_bundle");
 
     let bf_count = backfill_d1_h0_pass_parquet(
@@ -1384,7 +1410,10 @@ fn d1_bundle_bidirectional_rust_python_and_duckdb_trace_interop() {
         true,
     )
     .expect("backfill_d1_h0_pass_parquet");
-    assert_eq!(bf_count, 4);
+    assert_eq!(
+        bf_count, 2,
+        "only PrimaryEpisode rows must be backfilled, preserving cf_sibling verdicts"
+    );
 
     // Verify `portia-lab trace {status, flares, sql}` (`trace_queries.py` DuckDB views) over the Rust-written bundle:
     let status_out = render_trace_subcommand(&TraceSubcommand::Status {
@@ -1457,7 +1486,7 @@ res = query_anchor_tensors(
 rows = res.anchors_table.to_pylist()
 assert [r["anchor_id"] for r in rows] == [0, 1, 2, 3], rows
 assert [r["parent_anchor_id"] for r in rows] == [None, 0, 1, 1], rows
-assert all(r["h0_pass"] is True for r in rows), rows
+assert [r["h0_pass"] for r in rows] == [True, True, True, False], rows
 assert tuple(res.tensors["mlp_in"].shape) == (4, 2, 8), res.tensors["mlp_in"].shape
 assert res.tensors["mlp_in"].dtype == torch.bfloat16
 
