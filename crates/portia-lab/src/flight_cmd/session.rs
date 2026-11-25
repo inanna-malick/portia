@@ -24,10 +24,9 @@ use portia_exo::scheduler::{
     ActorNodeId, ActorScheduler, ActorSchedulerConfig, ActorTurnStreamRecord, SchedulerRunReceipt,
 };
 use portia_exo::{
-    advance, flatten_token_tape, is_explicit_bash_verification_cmd,
-    is_explicit_python_verification_source, normalize_exo_wire_body, ContextNode, ContextTree,
-    ExoEpisodeState, ExoEpistemicState, ExoRoleStance, ExoToolCall, ExoToolOutcome,
-    ExoTransitionEvent, GuestExecPort, JjSandbox, PlainBpeEncoder, TurnId, WorktreePosture,
+    advance, flatten_token_tape, normalize_exo_wire_body, outcome_to_transition_event,
+    ContextNode, ContextTree, ExoEpisodeState, ExoEpistemicState, ExoRoleStance, ExoToolCall,
+    GuestExecPort, JjSandbox, PlainBpeEncoder, TurnId,
 };
 use portia_runtime::{WorkerFatalError, WorkerTransport};
 use serde::{Deserialize, Serialize};
@@ -439,86 +438,6 @@ fn parse_git_sha_lossless(raw: &str) -> GitCommitSha {
     })
 }
 
-fn outcome_to_transition_event_local(
-    call: &ExoToolCall,
-    outcome: &ExoToolOutcome,
-    sealed_checkpoints: u32,
-    collapsible_turns: u32,
-) -> ExoTransitionEvent {
-    match outcome {
-        ExoToolOutcome::ModelError { channel, .. } => ExoTransitionEvent::ModelVisibleError {
-            channel: *channel,
-        },
-        ExoToolOutcome::Ok {
-            tracked_tree_mutated,
-            tracked_diff_nonempty_vs_base,
-            verification_passed,
-            ..
-        } => match call {
-            ExoToolCall::Read(_) => ExoTransitionEvent::ReadCompleted,
-            ExoToolCall::Rg(_) => ExoTransitionEvent::RgCompleted,
-            ExoToolCall::Edit(_) => ExoTransitionEvent::EditApplied {
-                tracked_diff_nonempty_vs_base: *tracked_diff_nonempty_vs_base,
-            },
-            ExoToolCall::Bash(req) => {
-                if is_explicit_bash_verification_cmd(&req.cmd) {
-                    ExoTransitionEvent::BashCompleted {
-                        exit_ok: outcome.command_succeeded(),
-                        tracked_tree_mutated_during_cmd: *tracked_tree_mutated,
-                        tracked_diff_nonempty_vs_base: *tracked_diff_nonempty_vs_base,
-                    }
-                } else {
-                    ExoTransitionEvent::ExploratoryBashCompleted {
-                        exit_ok: outcome.command_succeeded(),
-                        tracked_tree_mutated_during_cmd: *tracked_tree_mutated,
-                        tracked_diff_nonempty_vs_base: *tracked_diff_nonempty_vs_base,
-                    }
-                }
-            }
-            ExoToolCall::Python(req) => {
-                if is_explicit_python_verification_source(&req.source) {
-                    ExoTransitionEvent::PythonCompleted {
-                        exit_ok: outcome.command_succeeded(),
-                        tracked_tree_mutated_during_cmd: *tracked_tree_mutated,
-                        tracked_diff_nonempty_vs_base: *tracked_diff_nonempty_vs_base,
-                    }
-                } else {
-                    ExoTransitionEvent::ExploratoryPythonCompleted {
-                        exit_ok: outcome.command_succeeded(),
-                        tracked_tree_mutated_during_cmd: *tracked_tree_mutated,
-                        tracked_diff_nonempty_vs_base: *tracked_diff_nonempty_vs_base,
-                    }
-                }
-            }
-            ExoToolCall::Fold(_) => ExoTransitionEvent::FoldCompleted {
-                remaining_collapsible_turns: collapsible_turns,
-            },
-            ExoToolCall::Commit(_) => ExoTransitionEvent::CommitSealed {
-                tracked_diff_nonempty_vs_base: *tracked_diff_nonempty_vs_base,
-                sealed_checkpoints_available: sealed_checkpoints,
-            },
-            ExoToolCall::Rewind(_) => ExoTransitionEvent::RewindRestored {
-                restored_posture: if !*tracked_diff_nonempty_vs_base {
-                    WorktreePosture::Clean
-                } else if *verification_passed {
-                    WorktreePosture::VerifiedDiff
-                } else {
-                    WorktreePosture::DirtyUnverified
-                },
-                sealed_checkpoints_available: sealed_checkpoints,
-                remaining_collapsible_turns: collapsible_turns,
-            },
-            ExoToolCall::Fork(req) => ExoTransitionEvent::ForkSpawned {
-                spawned_children: u32::try_from(req.subtasks.as_slice().len()).unwrap_or(1),
-            },
-            ExoToolCall::MsgSubagent(_) => ExoTransitionEvent::MsgSubagentSent,
-            ExoToolCall::MsgParent(_) => ExoTransitionEvent::MsgParentSent,
-            ExoToolCall::Escalate(_) => ExoTransitionEvent::Escalated,
-            ExoToolCall::Respond(_) => ExoTransitionEvent::RespondSubmitted,
-        },
-    }
-}
-
 fn reconstruct_pre_turn_episode_state_from_node(
     base_initial: &ExoEpisodeState,
     actor_episode: &ExoEpisodeState,
@@ -551,7 +470,7 @@ fn reconstruct_pre_turn_episode_state_from_node(
             } else {
                 collapsible = collapsible.saturating_add(1);
             }
-            let ev = outcome_to_transition_event_local(&tr.call, &tr.outcome, sealed, collapsible);
+            let ev = outcome_to_transition_event(Some(&tr.call), &tr.outcome, sealed, collapsible);
             if let Ok(next_ep) = advance(ep.clone(), &ev) {
                 ep = next_ep;
             }

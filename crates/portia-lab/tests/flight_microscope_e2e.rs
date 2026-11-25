@@ -1045,10 +1045,24 @@ fn flight_and_gym_patch_eval_cli_parsing_and_multi_arm_comparison() {
     )
     .expect("write spec");
 
-    // Verify `GymPatchEvalSpec` roundtrip + explicit `arm: D1ExperimentArm` propagation across custom arm names:
+    // Verify `GymPatchEvalSpec` roundtrip + explicit `arm: D1ExperimentArm` propagation + isolated `<parent>/arms/<slug>/` layout:
     let out_cmp = tmp.path().join("cmp.json");
     for arm_name in ["stock", "sham-custom-stem", "patch-custom-stem"] {
-        let arm_ledger = tmp.path().join(format!("arm_{arm_name}.json.episodes.jsonl"));
+        let arm_dir = tmp.path().join("arms").join(arm_name);
+        std::fs::create_dir_all(&arm_dir).expect("mkdir arm_dir");
+        let arm_ledger = arm_dir.join("report.json.episodes.jsonl");
+        let arm_patch = arm_dir
+            .join("gym_patches")
+            .join("bandit-incremental-cache-control")
+            .join("model.patch");
+        let arm_replay = arm_dir
+            .join("gym_patches")
+            .join("bandit-incremental-cache-control")
+            .join("vcs_replay.jj.tar.gz");
+        std::fs::create_dir_all(arm_patch.parent().expect("patch parent")).expect("mkdir patches");
+        std::fs::write(&arm_patch, format!("diff -- {arm_name}\n")).expect("write arm patch");
+        std::fs::write(&arm_replay, format!("replay-{arm_name}")).expect("write arm replay");
+
         let is_patch = arm_name == "patch-custom-stem";
         let pkt = portia_lab::build_gym_forensic_packet(
             "bandit-incremental-cache-control",
@@ -1057,11 +1071,11 @@ fn flight_and_gym_patch_eval_cli_parsing_and_multi_arm_comparison() {
             portia_lab::FinalizedPatchReceipt {
                 task_id: "bandit-incremental-cache-control".to_string(),
                 container_id: "cid-1".to_string(),
-                patch_path: tmp.path().join("m.patch"),
+                patch_path: arm_patch,
                 patch_bytes: 12,
                 salvaged_via_fallback: false,
                 container_removed: true,
-                jj_replay_archive_path: None,
+                jj_replay_archive_path: Some(arm_replay),
             },
             Some(portia_lab::GymVerifierReceipt {
                 task_id: "bandit-incremental-cache-control".to_string(),
@@ -1087,9 +1101,13 @@ fn flight_and_gym_patch_eval_cli_parsing_and_multi_arm_comparison() {
     }
 
     let base_cfg = GymRunConfig {
-        manifest_json: Some(manifest_path),
+        manifest_json: Some(manifest_path.clone()),
         resume: true,
         out_json: Some(out_cmp.clone()),
+        turns_stream_jsonl: Some(tmp.path().join("turns_stream.jsonl")),
+        sqlite_trace_db: Some(tmp.path().join("trace.sqlite")),
+        failures_jsonl: Some(tmp.path().join("failures.jsonl")),
+        capture_bundle_dir: Some(tmp.path().join("bundle")),
         patch_eval_spec: Some(spec_path.clone()),
         ..GymRunConfig::default()
     };
@@ -1104,6 +1122,48 @@ fn flight_and_gym_patch_eval_cli_parsing_and_multi_arm_comparison() {
     assert_eq!(cmp_val["arms"][2]["pass_rate"], 1.0);
     assert_eq!(cmp_val["arms"][2]["delta_vs_stock"], 1.0);
     assert!(out_cmp.is_file());
+
+    // Verify every arm's `report.json`, `model.patch`, `vcs_replay.jj.tar.gz`, and optional
+    // trace/bundle paths remain distinct and un-clobbered across arms (`P1-4`):
+    let mut distinct_out_jsons = std::collections::BTreeSet::new();
+    let mut distinct_bundles = std::collections::BTreeSet::new();
+    let mut distinct_turns_jsonl = std::collections::BTreeSet::new();
+    let mut distinct_sqlite = std::collections::BTreeSet::new();
+    let mut distinct_failures = std::collections::BTreeSet::new();
+    for arm_spec in &spec.arms {
+        let arm_cfg = portia_lab::derive_patch_eval_arm_config(
+            &base_cfg,
+            arm_spec,
+            "thinkingmachines/Inkling-2-Mini",
+            &GymSuiteFilter::Canary5,
+            Some(manifest_path.as_path()),
+        )
+        .expect("derive_patch_eval_arm_config");
+        let arm_report = arm_cfg.out_json.expect("arm out_json");
+        assert!(arm_report.is_file(), "missing arm report {}", arm_report.display());
+        let arm_patch_txt = std::fs::read_to_string(
+            arm_report
+                .parent()
+                .expect("arm dir")
+                .join("gym_patches/bandit-incremental-cache-control/model.patch"),
+        )
+        .expect("read distinct arm patch");
+        assert_eq!(arm_patch_txt, format!("diff -- {}\n", arm_spec.name));
+        let arm_replay_txt = std::fs::read_to_string(
+            arm_report
+                .parent()
+                .expect("arm dir")
+                .join("gym_patches/bandit-incremental-cache-control/vcs_replay.jj.tar.gz"),
+        )
+        .expect("read distinct arm replay");
+        assert_eq!(arm_replay_txt, format!("replay-{}", arm_spec.name));
+
+        assert!(distinct_out_jsons.insert(arm_report));
+        assert!(distinct_bundles.insert(arm_cfg.capture_bundle_dir.expect("bundle")));
+        assert!(distinct_turns_jsonl.insert(arm_cfg.turns_stream_jsonl.expect("turns")));
+        assert!(distinct_sqlite.insert(arm_cfg.sqlite_trace_db.expect("sqlite")));
+        assert!(distinct_failures.insert(arm_cfg.failures_jsonl.expect("failures")));
+    }
 }
 
 #[test]
@@ -1913,5 +1973,74 @@ async fn warm_and_cold_flight_resume_preserves_context_tree_checkpoints_and_fail
     assert!(
         final_posture_db.is_some(),
         "stop_flight_session MUST call trace_deck.finish_episode to seal final_posture in trace.sqlite"
+    );
+
+    // 5. `P2-2`: Non-root child subagent selectors fail closed on `fork`, `deflate`, and `xray`
+    //    (while `render_flight_turn_zoom_card` still inspects child turns cleanly):
+    let mut subagent_rec = persisted.turn_records[0].clone();
+    subagent_rec.global_step = 99;
+    subagent_rec.turn_id = portia_exo::TurnId(0);
+    subagent_rec.actor_id = portia_exo::ActorId::new("impl/parser").expect("valid child ActorId");
+    persisted.turn_records.push(subagent_rec);
+
+    let child_selector: FlightTurnSelector =
+        "impl/parser:t0".parse().expect("parse child turn selector");
+    let zoom = render_flight_turn_zoom_card(&persisted, &child_selector)
+        .expect("zoom card must still render child turn metadata");
+    assert!(zoom.contains("actor=impl/parser"));
+
+    let fork_err = fork_flight_branch_at_turn::<SurgicalMockWorker>(
+        &mut persisted,
+        &child_selector,
+        Some("bad-child-fork"),
+        None,
+        None,
+    )
+    .await
+    .expect_err("fork on child subagent turn must fail closed");
+    assert!(
+        fork_err.to_string().contains("root") && fork_err.to_string().contains("impl/parser"),
+        "unexpected fork error: {fork_err}"
+    );
+    assert!(
+        !persisted.run_dir.join("branches/bad-child-fork").exists(),
+        "failing closed must not create orphan branch directory"
+    );
+
+    let mut local_sb =
+        JjSandbox::init_or_attach(InProcessGuestPort::new(&ws), WorkspaceLease::default())
+            .await
+            .expect("attach local_sb");
+    let deflate_err = deflate_flight_at_turn_or_bisect(
+        &mut persisted,
+        &mut local_sb,
+        &mut worker,
+        &DeflateSelector::ExplicitTurn(child_selector.clone()),
+        2,
+        Some("true"),
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect_err("deflate on child subagent turn must fail closed");
+    assert!(
+        deflate_err.to_string().contains("root")
+            && deflate_err.to_string().contains("impl/parser"),
+        "unexpected deflate error: {deflate_err}"
+    );
+
+    let xray_err = xray_flight_at_turn::<SurgicalMockWorker>(
+        &persisted,
+        None,
+        &FlightTurnSelector::GlobalStep(GlobalStep::new(99)),
+        None,
+        false,
+        None,
+    )
+    .expect_err("xray on child subagent turn must fail closed");
+    assert!(
+        xray_err.to_string().contains("root") && xray_err.to_string().contains("impl/parser"),
+        "unexpected xray error: {xray_err}"
     );
 }

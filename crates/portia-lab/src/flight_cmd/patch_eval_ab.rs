@@ -7,7 +7,8 @@ use crate::lab_cli::write_json_atomic_persist;
 use portia_compiler::model_identity::resolve_default_worker_python;
 use portia_core::exo::D1ExperimentArm;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 pub const GYM_PATCH_EVAL_SCHEMA_VERSION: &str = "portia-gym-patch-eval-v1";
@@ -64,12 +65,102 @@ pub struct GymPatchEvalComparisonReport {
     pub per_task_verdicts: BTreeMap<String, BTreeMap<String, bool>>,
 }
 
+/// Sanitize an arm display name into a filesystem-safe per-arm directory slug (`rejecting empty`,
+/// `"."`, and `".."` names fail-closed).
+pub fn sanitize_patch_eval_arm_dir_name(raw_name: &str) -> Result<String, GymError> {
+    let trimmed = raw_name.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return Err(GymError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid patch-eval-spec arm name {raw_name:?}"),
+        )));
+    }
+    let slug: String = trimmed
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if slug.is_empty() || slug == "." || slug == ".." {
+        return Err(GymError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid sanitized patch-eval-spec arm directory name for {raw_name:?}"),
+        )));
+    }
+    Ok(slug)
+}
+
+fn namespace_optional_file_for_arm(path_opt: Option<&Path>, sanitized_arm: &str) -> Option<PathBuf> {
+    path_opt.map(|p| {
+        let parent = p
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let fname = p.file_name().unwrap_or_else(|| OsStr::new("artifact"));
+        parent.join("arms").join(sanitized_arm).join(fname)
+    })
+}
+
+fn namespace_optional_dir_for_arm(dir_opt: Option<&Path>, sanitized_arm: &str) -> Option<PathBuf> {
+    dir_opt.map(|d| d.join("arms").join(sanitized_arm))
+}
+
+/// Build an isolated per-arm [`GymRunConfig`] placing `out_json` at
+/// `<parent>/arms/<sanitized_arm_name>/report.json` (isolating `gym_patches/<task_id>/model.patch`
+/// and `vcs_replay.jj.tar.gz`) and namespacing optional trace/bundle outputs per arm.
+pub fn derive_patch_eval_arm_config(
+    base_cfg: &GymRunConfig,
+    arm_spec: &GymPatchEvalArmSpec,
+    eff_model: &str,
+    eff_suite: &GymSuiteFilter,
+    eff_manifest: Option<&Path>,
+) -> Result<GymRunConfig, GymError> {
+    let sanitized = sanitize_patch_eval_arm_dir_name(&arm_spec.name)?;
+    let mut arm_cfg = base_cfg.clone();
+    arm_cfg.model = eff_model.to_string();
+    arm_cfg.suite = eff_suite.clone();
+    arm_cfg.manifest_json = eff_manifest.map(Path::to_path_buf);
+    arm_cfg.cartridge.clone_from(&arm_spec.cartridge);
+    arm_cfg.arm = arm_spec.arm;
+
+    if let Some(ref root_out) = base_cfg.out_json {
+        let parent = root_out
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        arm_cfg.out_json = Some(parent.join("arms").join(&sanitized).join("report.json"));
+    }
+    arm_cfg.turns_stream_jsonl =
+        namespace_optional_file_for_arm(base_cfg.turns_stream_jsonl.as_deref(), &sanitized);
+    arm_cfg.sqlite_trace_db =
+        namespace_optional_file_for_arm(base_cfg.sqlite_trace_db.as_deref(), &sanitized);
+    arm_cfg.failures_jsonl =
+        namespace_optional_file_for_arm(base_cfg.failures_jsonl.as_deref(), &sanitized);
+    arm_cfg.trace_jsonl =
+        namespace_optional_file_for_arm(base_cfg.trace_jsonl.as_deref(), &sanitized);
+    arm_cfg.capture_bundle_dir =
+        namespace_optional_dir_for_arm(base_cfg.capture_bundle_dir.as_deref(), &sanitized);
+    arm_cfg.visit48_sidecar_dir =
+        namespace_optional_dir_for_arm(base_cfg.visit48_sidecar_dir.as_deref(), &sanitized);
+    if let Some(ref sweep) = base_cfg.sweep_id {
+        let trimmed = sweep.trim();
+        if !trimmed.is_empty() {
+            arm_cfg.sweep_id = Some(format!("{trimmed}_{sanitized}"));
+        }
+    }
+    Ok(arm_cfg)
+}
+
 /// Execute `portia-lab gym --patch-eval-spec <SPEC.json>`.
 ///
 /// If `<SPEC.json>` is a prompt-level `inkling_lab` `PatchEvalSpecManifest` (contains `"prompts"` or
 /// `"overlays"` without `"arms"`), delegates directly to `python -m inkling_lab eval-patch`;
-/// otherwise runs each containerized `DeepSWE` arm through [`run_gym_command`] over the shared
-/// `D1` capture bundle directory and assembles a paired A/B comparison report.
+/// otherwise runs each containerized `DeepSWE` arm through [`run_gym_command`] in its own isolated
+/// `<parent>/arms/<sanitized_arm_name>/` artifact subdirectory and assembles a paired A/B comparison report.
 pub fn run_gym_patch_eval_spec(
     spec_path: &Path,
     base_cfg: &GymRunConfig,
@@ -145,25 +236,33 @@ pub fn run_gym_patch_eval_spec(
     let eff_suite = spec.suite.unwrap_or_else(|| base_cfg.suite.clone());
     let eff_manifest = spec.manifest_json.or_else(|| base_cfg.manifest_json.clone());
 
+    let mut seen_arm_dirs = BTreeSet::new();
+    for arm_spec in &spec.arms {
+        let slug = sanitize_patch_eval_arm_dir_name(&arm_spec.name)?;
+        if !seen_arm_dirs.insert(slug.clone()) {
+            return Err(GymError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "duplicate patch-eval-spec arm directory slug {slug:?} (from arm name {:?})",
+                    arm_spec.name
+                ),
+            )));
+        }
+    }
+
     let mut raw_arm_reports: Vec<(GymPatchEvalArmSpec, GymSweepReport)> =
         Vec::with_capacity(spec.arms.len());
     let mut stock_rate_opt: Option<f64> = None;
     let mut per_task_verdicts: BTreeMap<String, BTreeMap<String, bool>> = BTreeMap::new();
 
     for arm_spec in spec.arms {
-        let mut arm_cfg = base_cfg.clone();
-        arm_cfg.model.clone_from(&eff_model);
-        arm_cfg.suite = eff_suite.clone();
-        arm_cfg.manifest_json.clone_from(&eff_manifest);
-        arm_cfg.cartridge.clone_from(&arm_spec.cartridge);
-        arm_cfg.arm = arm_spec.arm;
-        if let Some(ref root_out) = base_cfg.out_json {
-            let parent = root_out
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
-            arm_cfg.out_json = Some(parent.join(format!("arm_{}.json", arm_spec.name)));
-        }
+        let arm_cfg = derive_patch_eval_arm_config(
+            base_cfg,
+            &arm_spec,
+            &eff_model,
+            &eff_suite,
+            eff_manifest.as_deref(),
+        )?;
 
         let rep = run_gym_command(&arm_cfg)?;
         if arm_spec.arm == D1ExperimentArm::Stock && stock_rate_opt.is_none() {

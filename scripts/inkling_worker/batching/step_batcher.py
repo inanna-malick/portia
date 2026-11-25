@@ -1184,11 +1184,7 @@ class ContinuousStepBatcher:
             cur_sb = (
                 cur.sidecar_bank
                 if cur.sidecar_bank is not None
-                else (
-                    cur.slot.sidecar_override
-                    if getattr(cur.slot, "sidecar_override", None) is not None
-                    else eng.sidecar_bank
-                )
+                else eng._effective_sidecar_bank_for_slot(cur.slot)
             )
             slot_sidecar_banks.append(cur_sb)
 

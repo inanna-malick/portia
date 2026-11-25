@@ -78,10 +78,10 @@ pub enum GymError {
         site: portia_core::coords::LoopSiteCoord,
         detail: String,
     },
-    #[error("SQLite trace deck error")]
+    #[error("SQLite trace deck error: {0}")]
     Sqlite(#[from] sqlx::Error),
-    #[error("gym I/O error")]
+    #[error("gym I/O error: {0}")]
     Io(#[from] std::io::Error),
-    #[error("JSON serialization error")]
+    #[error("JSON serialization error: {0}")]
     Json(#[from] serde_json::Error),
 }

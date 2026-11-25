@@ -696,6 +696,130 @@ class BundleIoAndCaptureSuite(unittest.TestCase):
                     tokenizer=tokenizer,
                 )
 
+    def test_p0_1b_append_to_unified_bundle_preserves_episode1_prestreamed_states_and_fails_closed(self) -> None:
+        from safetensors import safe_open
+        from inkling_lab import append_to_unified_bundle
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bdir = Path(tmp) / "ep1_prestreamed"
+            bdir.mkdir(parents=True, exist_ok=True)
+            site_visits = torch.tensor([5, 17, 41, 47], dtype=torch.int16)
+            g = torch.Generator(device="cpu").manual_seed(20261125)
+            expected_mlp = (torch.randn((3, 4, 64), generator=g, dtype=torch.float32) * 3.5 + 0.75).to(torch.bfloat16)
+            expected_res = (torch.randn((3, 4, 64), generator=g, dtype=torch.float32) * 2.5 - 0.50).to(torch.bfloat16)
+            self.assertGreater(float(expected_mlp.abs().max().item()), 0.5)
+            self.assertGreater(float(expected_res.abs().max().item()), 0.5)
+
+            save_file(
+                {
+                    "mlp_in": expected_mlp.contiguous(),
+                    "resid_post": expected_res.contiguous(),
+                    "site_visits": site_visits,
+                },
+                str(bdir / "states.safetensors"),
+                metadata={
+                    "schema_version": "portia-inkling-d1-bundle-v1",
+                    "n_anchors": "3",
+                    "n_sites": "4",
+                    "hidden_size": "64",
+                },
+            )
+
+            ep1_anchors = [
+                AnchorRecord(
+                    anchor_id=idx,
+                    parent_anchor_id=None if idx == 0 else 0,
+                    run_id="ep1_run",
+                    task_id="ep1_task",
+                    turn_seq=idx,
+                    arm="stock",
+                    habitat="Python",
+                    anchor_kind="turn_open_think" if idx == 0 else "cot_end_handoff",
+                    tok_idx=4 + idx * 3,
+                    h0_pass=True,
+                )
+                for idx in range(3)
+            ]
+            paths = append_to_unified_bundle(
+                bdir,
+                anchors=ep1_anchors,
+                mlp_in=None,
+                resid_post=None,
+            )
+            stats = validate_unified_bundle(paths.bundle_dir)
+            self.assertEqual(stats["n_anchors"], 3)
+            with safe_open(str(paths.states_safetensors), framework="pt", device="cpu") as sf:
+                meta = sf.metadata() or {}
+                self.assertNotEqual(meta.get("state_provenance"), "metadata_or_partial_states")
+                loaded_mlp = sf.get_tensor("mlp_in")
+                loaded_res = sf.get_tensor("resid_post")
+                self.assertEqual(loaded_mlp.dtype, torch.bfloat16)
+                self.assertEqual(loaded_res.dtype, torch.bfloat16)
+                self.assertTrue(torch.equal(loaded_mlp.view(torch.uint16), expected_mlp.view(torch.uint16)))
+                self.assertTrue(torch.equal(loaded_res.view(torch.uint16), expected_res.view(torch.uint16)))
+
+            # Episode-2 pre-streamed extension (`n_existing == 3`, `states.safetensors` grown to `5` rows before Parquet flush):
+            ep2_mlp = (torch.randn((2, 4, 64), generator=g, dtype=torch.float32) * 1.8 + 0.25).to(torch.bfloat16)
+            ep2_res = (torch.randn((2, 4, 64), generator=g, dtype=torch.float32) * 1.4 - 0.35).to(torch.bfloat16)
+            combined_mlp = torch.cat([expected_mlp, ep2_mlp], dim=0).contiguous()
+            combined_res = torch.cat([expected_res, ep2_res], dim=0).contiguous()
+            save_file(
+                {
+                    "mlp_in": combined_mlp,
+                    "resid_post": combined_res,
+                    "site_visits": site_visits,
+                },
+                str(bdir / "states.safetensors"),
+                metadata={
+                    "schema_version": "portia-inkling-d1-bundle-v1",
+                    "n_anchors": "5",
+                    "n_sites": "4",
+                    "hidden_size": "64",
+                },
+            )
+            ep2_anchors = [
+                AnchorRecord(
+                    anchor_id=3 + idx,
+                    parent_anchor_id=None,
+                    run_id="ep2_run",
+                    task_id="ep2_task",
+                    turn_seq=idx,
+                    arm="patch",
+                    habitat="Rust",
+                    anchor_kind="cot_end_handoff",
+                    tok_idx=6 + idx * 4,
+                    h0_pass=False,
+                )
+                for idx in range(2)
+            ]
+            append_to_unified_bundle(bdir, anchors=ep2_anchors, mlp_in=None, resid_post=None)
+            with safe_open(str(paths.states_safetensors), framework="pt", device="cpu") as sf:
+                self.assertTrue(
+                    torch.equal(sf.get_tensor("mlp_in").view(torch.uint16), combined_mlp.view(torch.uint16))
+                )
+                self.assertTrue(
+                    torch.equal(sf.get_tensor("resid_post").view(torch.uint16), combined_res.view(torch.uint16))
+                )
+
+            # Mismatched pre-streamed row count (`2` state rows vs `0` existing and `3` target anchors) MUST fail closed!
+            bdir_mismatch = Path(tmp) / "ep1_mismatch"
+            bdir_mismatch.mkdir(parents=True, exist_ok=True)
+            save_file(
+                {
+                    "mlp_in": expected_mlp[:2].contiguous(),
+                    "resid_post": expected_res[:2].contiguous(),
+                    "site_visits": site_visits,
+                },
+                str(bdir_mismatch / "states.safetensors"),
+            )
+            with self.assertRaisesRegex(ValueError, "matches neither existing anchor count"):
+                append_to_unified_bundle(
+                    bdir_mismatch,
+                    anchors=ep1_anchors,
+                    mlp_in=None,
+                    resid_post=None,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

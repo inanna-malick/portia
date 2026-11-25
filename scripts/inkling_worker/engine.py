@@ -629,11 +629,34 @@ class LiveInkling2LoopEngine:
                 pass
         self.runtime_provenance = provenance
 
+    def _effective_sidecar_bank_for_slot(
+        self, slot: _InklingKvSlotState | None
+    ) -> VisitStepSidecarBank:
+        if slot is None:
+            return self.sidecar_bank
+        if slot.sidecar_override is not None:
+            return slot.sidecar_override
+        if slot.use_stock_overlay:
+            return self._stock_sidecar_bank
+        return self.sidecar_bank
+
+    def _unbind_unreferenced_overlay(self, cand: VisitStepSidecarBank | None) -> None:
+        if (
+            cand is None
+            or cand is self.sidecar_bank
+            or cand is self._stock_sidecar_bank
+            or any(ov is cand for ov in self._overlay_banks_by_sha.values())
+            or any(st.sidecar_override is cand for st in self._kv_slots.values())
+        ):
+            return
+        cand.unbind_model()
+
     def _load_or_cache_overlay_sidecar_bank(self, sha256: str) -> VisitStepSidecarBank:
         valid = validate_sha256_hex(sha256)
         cached = self._overlay_banks_by_sha.get(valid)
         if cached is not None:
             self._overlay_banks_by_sha.move_to_end(valid)
+            self.blob_store.head(valid)
             return cached
         blob_path = self.blob_store.require_path(valid)
         raw_bundle = json.loads(blob_path.read_bytes())
@@ -652,7 +675,8 @@ class LiveInkling2LoopEngine:
         self._overlay_banks_by_sha[valid] = bank
         while len(self._overlay_banks_by_sha) > 16:
             _, evicted = self._overlay_banks_by_sha.popitem(last=False)
-            evicted.unbind_model()
+            if not any(st.sidecar_override is evicted for st in self._kv_slots.values()):
+                evicted.unbind_model()
         self._sync_slot_overlay_pins()
         return bank
 
@@ -664,7 +688,6 @@ class LiveInkling2LoopEngine:
                     active_shas.add(validate_sha256_hex(st.overlay_key))
                 except ValueError:
                     pass
-        active_shas.update(self._overlay_banks_by_sha.keys())
         self.blob_store.set_category_pins("slot_overlays", active_shas)
 
     def resolve_slot_sidecar_bank(
@@ -695,11 +718,13 @@ class LiveInkling2LoopEngine:
         if raw_overlay is not None:
             key = str(raw_overlay).strip()
             low = key.lower()
+            prev_override = target_slot.sidecar_override if target_slot is not None else None
             if low in ("stock", "unpatched_stock", "w0"):
                 if target_slot is not None:
                     target_slot.overlay_key = "stock"
                     target_slot.sidecar_override = self._stock_sidecar_bank
                     target_slot.use_stock_overlay = True
+                    self._unbind_unreferenced_overlay(prev_override)
                     self._sync_slot_overlay_pins()
                 return self._stock_sidecar_bank
             if low in ("", "default", "mounted"):
@@ -707,6 +732,7 @@ class LiveInkling2LoopEngine:
                     target_slot.overlay_key = None
                     target_slot.sidecar_override = None
                     target_slot.use_stock_overlay = False
+                    self._unbind_unreferenced_overlay(prev_override)
                     self._sync_slot_overlay_pins()
                 return self.sidecar_bank
             overlay_bank = self._load_or_cache_overlay_sidecar_bank(key)
@@ -714,12 +740,11 @@ class LiveInkling2LoopEngine:
                 target_slot.overlay_key = key
                 target_slot.sidecar_override = overlay_bank
                 target_slot.use_stock_overlay = False
+                self._unbind_unreferenced_overlay(prev_override)
                 self._sync_slot_overlay_pins()
             return overlay_bank
 
-        if target_slot is not None and target_slot.sidecar_override is not None:
-            return target_slot.sidecar_override
-        return self.sidecar_bank
+        return self._effective_sidecar_bank_for_slot(target_slot)
 
     def _allocate_ephemeral_anchor_ids(self, count: int) -> int:
         base = self._next_ephemeral_anchor_id
@@ -732,10 +757,16 @@ class LiveInkling2LoopEngine:
             raise RuntimeError(f"Cancelled kv_slot {slot_id}")
 
     def _clear_all_kv_slots_to_default(self) -> None:
+        old_overrides: list[VisitStepSidecarBank] = []
         for slot in self._kv_slots.values():
+            if slot.sidecar_override is not None:
+                old_overrides.append(slot.sidecar_override)
             slot.cache = None
             slot.last_logits = None
             slot.active_ll_matcher = None
+            slot.overlay_key = None
+            slot.sidecar_override = None
+            slot.use_stock_overlay = False
             slot.snapshots.clear()
             slot.auto_snapshots.clear()
             slot._pre_thinking_rollback_snap = None
@@ -746,6 +777,9 @@ class LiveInkling2LoopEngine:
         self._kv_slots["default"] = self._new_slot_state()
         self._active_kv_slot_id = "default"
         self.active_bank = BASE_BANK
+        for ov in old_overrides:
+            self._unbind_unreferenced_overlay(ov)
+        self._sync_slot_overlay_pins()
 
     def reload_cartridge_bundle(self, cartridge_blob_sha256: str | None) -> dict[str, Any]:
         """Hot-swap or unmount the active `VisitStepSidecarBank` from `BlobStore` (`cartridge_blob_sha256`),
@@ -939,7 +973,7 @@ class LiveInkling2LoopEngine:
     def _resolve_slot_role_bank(self, slot: _InklingKvSlotState | None) -> str:
         if slot is None:
             return "Base"
-        eff_sb = slot.sidecar_override if slot.sidecar_override is not None else self.sidecar_bank
+        eff_sb = self._effective_sidecar_bank_for_slot(slot)
         if slot.role_bank and slot.role_bank != "Base":
             return eff_sb.resolve_bank_key(slot.role_bank)
         for b_name in reversed(slot.session_token_banks):
@@ -961,11 +995,12 @@ class LiveInkling2LoopEngine:
         src_id = _normalize_kv_slot_id(src_slot)
         dst_id = _normalize_kv_slot_id(dst_slot)
         src = self._kv_slots.get(src_id)
+        eff_sb = self._effective_sidecar_bank_for_slot(src)
         resolved_src = self._resolve_slot_role_bank(src)
         resolved_dst = (
             resolved_src
             if dst_role_bank is None
-            else self.sidecar_bank.resolve_bank_key(dst_role_bank)
+            else eff_sb.resolve_bank_key(dst_role_bank)
         )
 
         reprefill_flat_ids: list[int] | None = None
@@ -982,12 +1017,15 @@ class LiveInkling2LoopEngine:
         same_effective_weights = (
             dst_role_bank is None
             or resolved_dst == resolved_src
-            or self.sidecar_bank.banks_have_identical_weights(resolved_src, resolved_dst)
+            or eff_sb.banks_have_identical_weights(resolved_src, resolved_dst)
         )
         can_fast_clone = same_effective_weights and (
             not reprefill_spans
             or (src is not None and reprefill_flat_ids == src.session_token_ids)
         )
+
+        prev_dst = self._kv_slots.get(dst_id)
+        prev_dst_override = prev_dst.sidecar_override if (prev_dst is not None and src_id != dst_id) else None
 
         if can_fast_clone:
             if src_id == dst_id:
@@ -1008,6 +1046,8 @@ class LiveInkling2LoopEngine:
                 fresh_empty = self._new_slot_state()
                 fresh_empty.role_bank = resolved_dst
                 self._kv_slots[dst_id] = fresh_empty
+                self._unbind_unreferenced_overlay(prev_dst_override)
+                self._sync_slot_overlay_pins()
                 return {
                     "status": "kv_slot_cloned",
                     "kv_slot": dst_id,
@@ -1034,6 +1074,11 @@ class LiveInkling2LoopEngine:
                     else old_b
                     for old_b in src.session_token_banks
                 ]
+            eff_override = (
+                src.sidecar_override
+                if src.sidecar_override is not None
+                else (self._stock_sidecar_bank if src.use_stock_overlay else None)
+            )
             fresh_child = self._new_slot_state()
             self._kv_slots[dst_id] = _InklingKvSlotState(
                 cache=cloned_cache,
@@ -1053,9 +1098,11 @@ class LiveInkling2LoopEngine:
                 is_paged_to_cpu=False,
                 bitmask_slot_idx=fresh_child.bitmask_slot_idx,
                 overlay_key=src.overlay_key,
-                sidecar_override=src.sidecar_override,
+                sidecar_override=eff_override,
                 use_stock_overlay=src.use_stock_overlay,
             )
+            self._unbind_unreferenced_overlay(prev_dst_override)
+            self._sync_slot_overlay_pins()
             return {
                 "status": "kv_slot_cloned",
                 "kv_slot": dst_id,
@@ -1076,7 +1123,7 @@ class LiveInkling2LoopEngine:
                 eff_b = (
                     resolved_dst
                     if norm_b.startswith("ExoRole:")
-                    else self.sidecar_bank.resolve_bank_key(norm_b)
+                    else eff_sb.resolve_bank_key(norm_b)
                 )
                 for tid in raw_tids or ():
                     pairs.append((eff_b, int(tid)))
@@ -1092,7 +1139,7 @@ class LiveInkling2LoopEngine:
                 eff_b = (
                     resolved_dst
                     if (norm_b.startswith("ExoRole:") or (resolved_src != "Base" and old_b == resolved_src))
-                    else self.sidecar_bank.resolve_bank_key(norm_b)
+                    else eff_sb.resolve_bank_key(norm_b)
                 )
                 pairs.append((eff_b, int(tid)))
 
@@ -1101,8 +1148,18 @@ class LiveInkling2LoopEngine:
         dst = self._new_slot_state()
         dst.role_bank = resolved_dst
         dst.visit41_turn_history = saved_v41_hist
+        if src is not None:
+            dst.overlay_key = src.overlay_key
+            dst.sidecar_override = (
+                src.sidecar_override
+                if src.sidecar_override is not None
+                else (self._stock_sidecar_bank if src.use_stock_overlay else None)
+            )
+            dst.use_stock_overlay = src.use_stock_overlay
         if not pairs:
             self._kv_slots[dst_id] = dst
+            self._unbind_unreferenced_overlay(prev_dst_override)
+            self._sync_slot_overlay_pins()
             return {
                 "status": "kv_slot_cloned",
                 "kv_slot": dst_id,
@@ -1115,9 +1172,11 @@ class LiveInkling2LoopEngine:
 
         dst.cache = create_inkling_loop_cache(self.text_config, device=self.device)
         self._kv_slots[dst_id] = dst
+        self._unbind_unreferenced_overlay(prev_dst_override)
+        self._sync_slot_overlay_pins()
         for bank_key, chunk_ids in coalesce_bank_token_pairs(pairs):
             self._record_forwarded_tokens(dst, bank_key, chunk_ids)
-            self._forward_tokens(bank_key, chunk_ids, slot=dst, slot_id=dst_id)
+            self._forward_tokens(bank_key, chunk_ids, slot=dst, slot_id=dst_id, sidecar_bank=eff_sb)
         dst.role_bank = resolved_dst
         self._save_auto_boundary_snapshot(dst)
         seq_len = int(dst.cache.get_seq_length())
@@ -1155,15 +1214,21 @@ class LiveInkling2LoopEngine:
         if self._active_kv_slot_id == slot_id:
             self._active_kv_slot_id = "default"
         if removed is not None:
+            old_override = removed.sidecar_override
             removed.cache = None
             removed.last_logits = None
             removed.active_ll_matcher = None
+            removed.overlay_key = None
+            removed.sidecar_override = None
+            removed.use_stock_overlay = False
             removed.snapshots.clear()
             removed.auto_snapshots.clear()
             removed._pre_thinking_rollback_snap = None
             removed.session_token_ids.clear()
             removed.session_token_banks.clear()
             removed.visit41_turn_history.clear()
+            self._unbind_unreferenced_overlay(old_override)
+            self._sync_slot_overlay_pins()
             return True
         return False
 
@@ -1179,6 +1244,7 @@ class LiveInkling2LoopEngine:
         for sid in matching:
             if self.drop_kv_slot(sid):
                 dropped.append(sid)
+        self._sync_slot_overlay_pins()
         if dropped and getattr(self.torch, "cuda", None) is not None and self.torch.cuda.is_available():
             self.torch.cuda.empty_cache()
         return dropped
@@ -1271,9 +1337,11 @@ class LiveInkling2LoopEngine:
         eff_slot.auto_snapshots.clear()
         eff_slot._pre_thinking_rollback_snap = None
         eff_slot.is_paged_to_cpu = False
+        old_override = eff_slot.sidecar_override
         eff_slot.overlay_key = None
         eff_slot.sidecar_override = None
         eff_slot.use_stock_overlay = False
+        self._unbind_unreferenced_overlay(old_override)
         self._sync_slot_overlay_pins()
         self.reset_task_execution_state(slot=eff_slot, slot_id=eff_id)
         self.active_bank = BASE_BANK
@@ -1382,7 +1450,7 @@ class LiveInkling2LoopEngine:
         eff_sb = (
             sidecar_bank
             if sidecar_bank is not None
-            else (slot.sidecar_override if slot.sidecar_override is not None else self.sidecar_bank)
+            else self._effective_sidecar_bank_for_slot(slot)
         )
         resolved_bank = eff_sb.resolve_bank_key(bank)
         chunk_sz = max(1, int(getattr(self, "prefill_chunk_tokens", PREFILL_CHUNK_TOKENS)))
@@ -1672,7 +1740,7 @@ class LiveInkling2LoopEngine:
         eff_sb = (
             sidecar_bank
             if sidecar_bank is not None
-            else (slot.sidecar_override if slot.sidecar_override is not None else self.sidecar_bank)
+            else self._effective_sidecar_bank_for_slot(slot)
         )
         resolved_b = eff_sb.resolve_bank_key(bank)
         forwarded: list[int] = []
@@ -1801,7 +1869,7 @@ class LiveInkling2LoopEngine:
         eff_sb = (
             sidecar_bank
             if sidecar_bank is not None
-            else (slot.sidecar_override if slot.sidecar_override is not None else self.sidecar_bank)
+            else self._effective_sidecar_bank_for_slot(slot)
         )
         resolved_b = eff_sb.resolve_bank_key(bank)
         self._record_forwarded_tokens(slot, resolved_b, [tid])

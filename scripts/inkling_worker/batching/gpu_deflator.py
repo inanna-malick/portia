@@ -113,6 +113,28 @@ def append_cgs2_orthonormal_column(
     return torch.cat([q64, unit_col], dim=1).contiguous()
 
 
+def _orthonormalize_q_columns_sync_free(
+    q_dev: torch.Tensor,
+    *,
+    outlier_keep_mask: torch.Tensor | None = None,
+    eps: float = 1e-10,
+) -> torch.Tensor:
+    """Orthonormalize `[D, r]` columns via 2-pass `CGS2` in `fp64` with `outlier_keep_mask` applied (`0` host syncs)."""
+    d_model, n_cols = int(q_dev.shape[0]), int(q_dev.shape[1])
+    if n_cols == 0:
+        return q_dev.contiguous()
+    q_orth = torch.empty((d_model, 0), dtype=torch.float64, device=q_dev.device)
+    for col_i in range(n_cols):
+        q_orth = append_cgs2_orthonormal_column(
+            q_orth,
+            q_dev[:, col_i],
+            eps=eps,
+            outlier_keep_mask=outlier_keep_mask,
+            check_residual_on_host=False,
+        )
+    return q_orth
+
+
 def save_deflation_basis_safetensors(
     path: Path | str,
     q_mat: torch.Tensor,
@@ -281,28 +303,14 @@ class GpuVisit41DeflationStepper:
         q_dev = q_k.detach().to(device=dev, dtype=torch.float64)
         if int(q_dev.shape[1]) == 0:
             self.q_eff: torch.Tensor = q_dev.contiguous()
-        elif assume_orthonormal_q:
-            if self.outlier_coords:
-                q_masked = q_dev * self.outlier_keep_mask.unsqueeze(1)
-                col_norms = torch.linalg.vector_norm(q_masked, dim=0, keepdim=True)
-                self.q_eff = torch.where(
-                    col_norms > 1e-12,
-                    q_masked / col_norms.clamp_min(1e-12),
-                    torch.zeros_like(q_masked),
-                ).contiguous()
-            else:
-                self.q_eff = q_dev.contiguous()
+        elif assume_orthonormal_q and not self.outlier_coords:
+            self.q_eff = q_dev.contiguous()
         else:
-            q_orth = torch.empty((d_model, 0), dtype=torch.float64, device=dev)
-            for col_i in range(int(q_dev.shape[1])):
-                q_orth = append_cgs2_orthonormal_column(
-                    q_orth,
-                    q_dev[:, col_i],
-                    eps=1e-10,
-                    outlier_keep_mask=self.outlier_keep_mask,
-                    check_residual_on_host=False,
-                )
-            self.q_eff = q_orth
+            self.q_eff = _orthonormalize_q_columns_sync_free(
+                q_dev,
+                outlier_keep_mask=self.outlier_keep_mask if self.outlier_coords else None,
+                eps=1e-10,
+            )
 
         if isinstance(prior_turn_history, torch.Tensor):
             if prior_turn_history.numel() == 0:
@@ -391,14 +399,21 @@ class GpuVisit41DeflationStepper:
             if blob_store is None:
                 raise ValueError("safetensors_blob_sha256 requires an active BlobStore")
             resolved_blob = blob_store.require_path(st_blob_sha)
-            if hasattr(blob_store, "pin"):
+            was_directly_pinned = st_blob_sha in getattr(blob_store, "_pinned_sha256s", ())
+            pinned_temp = False
+            if not was_directly_pinned and hasattr(blob_store, "pin") and hasattr(blob_store, "unpin"):
                 blob_store.pin(st_blob_sha)
-            cached = load_deflation_safetensors_cached(
-                resolved_blob,
-                spec_sha16=spec_sha16,
-                cache_key_override=f"blob:{st_blob_sha}",
-                d_model=d_model,
-            )
+                pinned_temp = True
+            try:
+                cached = load_deflation_safetensors_cached(
+                    resolved_blob,
+                    spec_sha16=spec_sha16,
+                    cache_key_override=f"blob:{st_blob_sha}",
+                    d_model=d_model,
+                )
+            finally:
+                if pinned_temp:
+                    blob_store.unpin(st_blob_sha)
         elif st_path is not None:
             cached = load_deflation_safetensors_cached(
                 st_path,
@@ -425,8 +440,14 @@ class GpuVisit41DeflationStepper:
                 )
             basis_rows_cpu.append(mat_cpu)
 
+        raw_outliers = raw_spec.get("outlier_coords")
+        outlier_coords = resolve_outlier_coords_for_dim(d_model, raw_outliers)
         if basis_rows_cpu:
-            q_cpu = _orthonormalize_rows_mgs(torch.cat(basis_rows_cpu, dim=0))
+            basis_cat = torch.cat(basis_rows_cpu, dim=0)
+            if outlier_coords:
+                basis_cat = basis_cat.clone()
+                basis_cat[:, list(outlier_coords)] = 0.0
+            q_cpu = _orthonormalize_rows_mgs(basis_cat)
         else:
             q_cpu = torch.empty((d_model, 0), dtype=torch.float64)
 
@@ -438,6 +459,7 @@ class GpuVisit41DeflationStepper:
             stem_tokens=stem_tokens,
             rut_cosine_threshold=rut_thresh,
             auto_deflate_on_rut=(rut_thresh is not None),
+            outlier_coords=raw_outliers,
             sigma_inv_sqrt=sigma_inv_sqrt_cpu.to(device=dev) if sigma_inv_sqrt_cpu is not None else None,
             sigma_sqrt=sigma_sqrt_cpu.to(device=dev) if sigma_sqrt_cpu is not None else None,
             sigma_inv_is_identity=sigma_inv_is_identity,
@@ -486,16 +508,14 @@ class GpuVisit41DeflationStepper:
             if q_eff.ndim != 2 or int(q_eff.shape[0]) != self.d_model:
                 raise ValueError(f"Expected q_eff [D={self.d_model}, r], got {tuple(q_eff.shape)}")
             q_dev = q_eff.detach().to(device=self.device, dtype=torch.float64)
-            if self.outlier_coords and int(q_dev.shape[1]) > 0:
-                q_masked = q_dev * self.outlier_keep_mask.unsqueeze(1)
-                col_norms = torch.linalg.vector_norm(q_masked, dim=0, keepdim=True)
-                self.q_eff = torch.where(
-                    col_norms > 1e-12,
-                    q_masked / col_norms.clamp_min(1e-12),
-                    torch.zeros_like(q_masked),
-                ).contiguous()
-            else:
+            if int(q_dev.shape[1]) == 0:
                 self.q_eff = q_dev.contiguous()
+            else:
+                self.q_eff = _orthonormalize_q_columns_sync_free(
+                    q_dev,
+                    outlier_keep_mask=self.outlier_keep_mask if self.outlier_coords else None,
+                    eps=1e-10,
+                )
 
         self._dyn_rut_q_buf.zero_()
         self._dyn_rut_cols = 0

@@ -794,6 +794,222 @@ class InklingJ4DmaOverlaysAndPatchscopesTests(unittest.TestCase):
                 f"Directory {dpath.relative_to(SCRIPTS_DIR)} has {len(py_files)} > 8 .py files: {sorted(py_files)}",
             )
 
+    def test_p1_5_cross_role_clone_overlays_lru_eviction_pin_release_and_p2_3a_visit48_banks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            blob_dir = tmp_path / "blobs"
+            _, _, engine = fresh_mini_engine(blob_dir=blob_dir)
+            assert engine.blob_store is not None
+
+            alt = [0.4 if i % 2 == 0 else -0.4 for i in range(64)]
+            role_overlay = sample_cartridge_manifest(64)
+            role_overlay["widened_slots"] = 4
+            role_overlay["banks"] = {
+                "OrientTrunk": role_overlay["banks"]["OrientTrunk"],
+                "ExoPayload:rg": role_overlay["banks"]["ExoPayload:rg"],
+                "ExoRole:implementer": {
+                    "17@2": [
+                        {
+                            "slot_lo": 32,
+                            "slot_hi": 33,
+                            "w_gate": [alt],
+                            "w_up": [[0.45] * 64],
+                            "w_down": [[0.35] for _ in range(64)],
+                            "post_conv_calibrated": True,
+                        }
+                    ]
+                },
+                "ExoRole:reviewer": {
+                    "17@2": [
+                        {
+                            "slot_lo": 33,
+                            "slot_hi": 34,
+                            "w_gate": [[-x for x in alt]],
+                            "w_up": [[0.45] * 64],
+                            "w_down": [[-0.35] for _ in range(64)],
+                            "post_conv_calibrated": True,
+                        }
+                    ]
+                },
+            }
+            role_ov_sha, _ = engine.blob_store.put_bytes(json.dumps(role_overlay).encode("utf-8"))
+
+            # 1a. Base `engine.sidecar_bank` has NO role banks, while `"src_ov"` mounts `role_ov_sha`:
+            #     Cross-role `clone_kv_slot_with_role("src_ov", "dst_rev", dst_role_bank="ExoRole:reviewer")`
+            #     MUST detect distinct weights via `src.sidecar_override`, copy overlay fields BEFORE
+            #     `_forward_tokens`, and match fresh `"ExoRole:reviewer"` prefill under `role_ov_sha`!
+            prompt = [TOK_MESSAGE_USER, TOK_CONTENT_TEXT, 41, 42, 43, TOK_END_MESSAGE]
+            engine.select_kv_slot("src_ov")
+            ov_bank = engine.resolve_slot_sidecar_bank(
+                slot_id="src_ov", req={"cartridge_blob_sha256": role_ov_sha}
+            )
+            engine.prefill("ExoRole:implementer", token_batches=[prompt], slot_id="src_ov", reset_kv=True)
+            self.assertTrue(engine.blob_store.is_pinned(role_ov_sha))
+
+            clone_out = engine.clone_kv_slot_with_role(
+                "src_ov", "dst_rev", dst_role_bank="ExoRole:reviewer"
+            )
+            self.assertTrue(clone_out["reprefilled"])
+            dst_rev_slot = engine._kv_slots["dst_rev"]
+            self.assertEqual(dst_rev_slot.overlay_key, role_ov_sha)
+            self.assertIs(dst_rev_slot.sidecar_override, ov_bank)
+            self.assertFalse(dst_rev_slot.use_stock_overlay)
+            self.assertEqual(dst_rev_slot.role_bank, "ExoRole:reviewer")
+
+            engine.select_kv_slot("ref_rev")
+            engine.resolve_slot_sidecar_bank(
+                slot_id="ref_rev", req={"cartridge_blob_sha256": role_ov_sha}
+            )
+            engine.prefill("ExoRole:reviewer", token_batches=[prompt], slot_id="ref_rev", reset_kv=True)
+            engine.select_kv_slot("ref_base")
+            engine.prefill("Base", token_batches=[prompt], slot_id="ref_base", reset_kv=True)
+            assert dst_rev_slot.last_logits is not None
+            ref_rev_logits = engine._kv_slots["ref_rev"].last_logits
+            ref_base_logits = engine._kv_slots["ref_base"].last_logits
+            assert ref_rev_logits is not None and ref_base_logits is not None
+            self.assertLess(float((dst_rev_slot.last_logits - ref_rev_logits).abs().max().item()), 1e-5)
+            self.assertGreater(float((dst_rev_slot.last_logits - ref_base_logits).abs().max().item()), 1e-3)
+
+            # 1b. `P2-3a`: `capture_visit48_sidecar` with `spans=None` coalesces `slot.session_token_banks`
+            #     instead of hardcoding `"Base"`!
+            engine.select_kv_slot("v48_mixed")
+            engine.resolve_slot_sidecar_bank(
+                slot_id="v48_mixed", req={"cartridge_blob_sha256": role_ov_sha}
+            )
+            span1_ids = [TOK_MESSAGE_USER, TOK_CONTENT_TEXT, 41]
+            span2_ids = [TOK_END_MESSAGE, TOK_MESSAGE_MODEL, TOK_CONTENT_THINKING]
+            engine.prefill("ExoRole:implementer", token_batches=[span1_ids], slot_id="v48_mixed", reset_kv=True)
+            engine.prefill("ExoPayload:rg", token_batches=[span2_ids], slot_id="v48_mixed", reset_kv=False)
+
+            engine.select_kv_slot("v48_explicit_fresh")
+            engine.resolve_slot_sidecar_bank(
+                slot_id="v48_explicit_fresh", req={"cartridge_blob_sha256": role_ov_sha}
+            )
+
+            sc_auto = tmp_path / "v48_auto.safetensors"
+            sc_explicit = tmp_path / "v48_explicit.safetensors"
+            handle_inkling_worker_request(
+                engine,
+                {
+                    "op": "capture_visit48_sidecar",
+                    "kv_slot": "v48_mixed",
+                    "output_safetensors_path": str(sc_auto),
+                },
+            )
+            handle_inkling_worker_request(
+                engine,
+                {
+                    "op": "capture_visit48_sidecar",
+                    "kv_slot": "v48_explicit_fresh",
+                    "output_safetensors_path": str(sc_explicit),
+                    "spans": [
+                        {"bank": "ExoRole:implementer", "token_ids": span1_ids},
+                        {"bank": "ExoPayload:rg", "token_ids": span2_ids},
+                    ],
+                },
+            )
+            with (
+                safe_open(str(sc_auto), framework="pt", device="cpu") as sf_a,
+                safe_open(str(sc_explicit), framework="pt", device="cpu") as sf_e,
+            ):
+                norm_a = sf_a.get_tensor("sidecar_norm_48")
+                norm_e = sf_e.get_tensor("sidecar_norm_48")
+                dla_a = sf_a.get_tensor("dla_visit_48")
+                dla_e = sf_e.get_tensor("dla_visit_48")
+                # Both spans (`0:3` under `ExoRole:implementer`, `3:6` under `ExoPayload:rg`) MUST fire sidecar norms > 0:
+                self.assertGreater(float(norm_a[:, :3].abs().max().item()), 1e-4)
+                self.assertGreater(float(norm_a[:, 3:].abs().max().item()), 1e-4)
+                self.assertLess(float((norm_a - norm_e).abs().max().item()), 1e-5)
+                self.assertLess(float((dla_a - dla_e).abs().max().item()), 1e-5)
+
+            # 1c. Now mount `role_ov_sha` as the engine's global `sidecar_bank` (`_clear_all_kv_slots_to_default`
+            #     must clear `"slot_overlays"` pins!) and verify `use_stock_overlay=True` across `clone_kv_slot_with_role`:
+            engine.reload_cartridge_bundle(role_ov_sha)
+            self.assertEqual(engine.blob_store._category_pins.get("slot_overlays", set()), set())
+            engine.select_kv_slot("src_stock")
+            engine.resolve_slot_sidecar_bank(slot_id="src_stock", req={"use_stock_overlay": True})
+            engine.prefill("ExoRole:implementer", token_batches=[prompt], slot_id="src_stock", reset_kv=True)
+            stock_clone_out = engine.clone_kv_slot_with_role(
+                "src_stock",
+                "dst_stock_rev",
+                dst_role_bank="ExoRole:reviewer",
+                reprefill_spans=[{"bank": "ExoRole:reviewer", "token_ids": prompt + [44]}],
+            )
+            self.assertTrue(stock_clone_out["reprefilled"])
+            dst_stock_slot = engine._kv_slots["dst_stock_rev"]
+            self.assertEqual(dst_stock_slot.overlay_key, "stock")
+            self.assertIs(dst_stock_slot.sidecar_override, engine._stock_sidecar_bank)
+            self.assertTrue(dst_stock_slot.use_stock_overlay)
+
+            engine.select_kv_slot("ref_stock_ext")
+            engine.resolve_slot_sidecar_bank(slot_id="ref_stock_ext", req={"use_stock_overlay": True})
+            engine.prefill("Base", token_batches=[prompt + [44]], slot_id="ref_stock_ext", reset_kv=True)
+            assert dst_stock_slot.last_logits is not None
+            assert engine._kv_slots["ref_stock_ext"].last_logits is not None
+            self.assertLess(
+                float((dst_stock_slot.last_logits - engine._kv_slots["ref_stock_ext"].last_logits).abs().max().item()),
+                1e-5,
+            )
+
+            # 2. LRU eviction (`> 16` overlays in `_overlay_banks_by_sha`) MUST NOT `unbind_model()` on a
+            #    live slot's `sidecar_override`, and `drop_kv_slot` / `drop_kv_slots_prefix` MUST release pins!
+            tok_rg = int(EXO_CHANNEL_TOKEN_IDS["rg"])
+            shas_18: list[str] = []
+            for i in range(18):
+                c_i = sample_cartridge_manifest(64)
+                c_i["vocab_patches"] = [
+                    {
+                        "token_id": tok_rg,
+                        "label": f"rg_{i}",
+                        "token_str": "<|invoke_rg|>",
+                        "embed_row": [float(i + 1) / 32.0] * 64,
+                        "unembed_row": [float(i + 1)] * 64,
+                    }
+                ]
+                sha_i, _ = engine.blob_store.put_bytes(json.dumps(c_i).encode("utf-8"))
+                shas_18.append(sha_i)
+
+            engine.select_kv_slot("live_pinned_0")
+            bank_0 = engine.resolve_slot_sidecar_bank(
+                slot_id="live_pinned_0", req={"cartridge_blob_sha256": shas_18[0]}
+            )
+            self.assertIsNotNone(bank_0._embed_patch_matrix)
+            self.assertTrue(engine.blob_store.is_pinned(shas_18[0]))
+
+            for i in range(1, 18):
+                engine.select_kv_slot("scratch_lru")
+                _ = engine.resolve_slot_sidecar_bank(
+                    slot_id="scratch_lru", req={"cartridge_blob_sha256": shas_18[i]}
+                )
+
+            # `shas_18[0]` has been evicted from the 16-entry `_overlay_banks_by_sha` LRU,
+            # YET `"live_pinned_0"` still holds `bank_0` -> `bank_0` stays bound and `shas_18[0]` stays pinned!
+            self.assertNotIn(shas_18[0], engine._overlay_banks_by_sha)
+            self.assertIsNotNone(bank_0._embed_patch_matrix)
+            self.assertTrue(engine.blob_store.is_pinned(shas_18[0]))
+            for i in range(1, 17):
+                self.assertFalse(engine.blob_store.is_pinned(shas_18[i]))
+            self.assertTrue(engine.blob_store.is_pinned(shas_18[17]))
+
+            # Dropping `"scratch_lru"` unpins `shas_18[17]`; dropping `"live_pinned_0"` unpins `shas_18[0]` AND unbinds `bank_0`:
+            self.assertTrue(engine.drop_kv_slot("scratch_lru"))
+            self.assertFalse(engine.blob_store.is_pinned(shas_18[17]))
+            self.assertTrue(engine.drop_kv_slot("live_pinned_0"))
+            self.assertFalse(engine.blob_store.is_pinned(shas_18[0]))
+            self.assertIsNone(bank_0._embed_patch_matrix)
+
+            # `drop_kv_slots_prefix` also releases all overlay pins on dropped slots:
+            for idx_p, s_id in enumerate(("batch42/a", "batch42/b")):
+                engine.select_kv_slot(s_id)
+                engine.resolve_slot_sidecar_bank(
+                    slot_id=s_id, req={"cartridge_blob_sha256": shas_18[idx_p + 1]}
+                )
+                self.assertTrue(engine.blob_store.is_pinned(shas_18[idx_p + 1]))
+            dropped = engine.drop_kv_slots_prefix("batch42/")
+            self.assertEqual(dropped, ["batch42/a", "batch42/b"])
+            self.assertFalse(engine.blob_store.is_pinned(shas_18[1]))
+            self.assertFalse(engine.blob_store.is_pinned(shas_18[2]))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -6,6 +6,10 @@ use super::{
     SessionAccessMode, WorktreePosture,
 };
 use crate::error::HarnessInternalError;
+use crate::types::{
+    is_explicit_bash_verification_cmd, is_explicit_python_verification_source, ExoToolCall,
+    ExoToolOutcome,
+};
 use portia_core::exo::ExoChannel;
 
 /// Compute the admissible [`ExoChannel`] opcodes for `state`:
@@ -439,5 +443,96 @@ pub fn advance(
             }
             Ok(state)
         }
+    }
+}
+
+/// Convert a parsed [`ExoToolCall`] (or `None` when payload parsing bounced) and its execution
+/// [`ExoToolOutcome`] into the canonical [`ExoTransitionEvent`], gating `Bash` and `Python`
+/// strictly behind [`is_explicit_bash_verification_cmd`] and
+/// [`is_explicit_python_verification_source`].
+#[must_use]
+pub fn outcome_to_transition_event(
+    call: Option<&ExoToolCall>,
+    outcome: &ExoToolOutcome,
+    sealed_checkpoints: u32,
+    collapsible_turns: u32,
+) -> ExoTransitionEvent {
+    match (call, outcome) {
+        (_, ExoToolOutcome::ModelError { channel: ch, .. }) => {
+            ExoTransitionEvent::ModelVisibleError { channel: *ch }
+        }
+        (None, ExoToolOutcome::Ok { channel: ch, .. }) => {
+            ExoTransitionEvent::ModelVisibleError { channel: *ch }
+        }
+        (
+            Some(parsed_call),
+            ExoToolOutcome::Ok {
+                tracked_tree_mutated,
+                tracked_diff_nonempty_vs_base,
+                verification_passed,
+                ..
+            },
+        ) => match parsed_call {
+            ExoToolCall::Read(_) => ExoTransitionEvent::ReadCompleted,
+            ExoToolCall::Rg(_) => ExoTransitionEvent::RgCompleted,
+            ExoToolCall::Edit(_) => ExoTransitionEvent::EditApplied {
+                tracked_diff_nonempty_vs_base: *tracked_diff_nonempty_vs_base,
+            },
+            ExoToolCall::Bash(req) => {
+                if is_explicit_bash_verification_cmd(&req.cmd) {
+                    ExoTransitionEvent::BashCompleted {
+                        exit_ok: outcome.command_succeeded(),
+                        tracked_tree_mutated_during_cmd: *tracked_tree_mutated,
+                        tracked_diff_nonempty_vs_base: *tracked_diff_nonempty_vs_base,
+                    }
+                } else {
+                    ExoTransitionEvent::ExploratoryBashCompleted {
+                        exit_ok: outcome.command_succeeded(),
+                        tracked_tree_mutated_during_cmd: *tracked_tree_mutated,
+                        tracked_diff_nonempty_vs_base: *tracked_diff_nonempty_vs_base,
+                    }
+                }
+            }
+            ExoToolCall::Python(req) => {
+                if is_explicit_python_verification_source(&req.source) {
+                    ExoTransitionEvent::PythonCompleted {
+                        exit_ok: outcome.command_succeeded(),
+                        tracked_tree_mutated_during_cmd: *tracked_tree_mutated,
+                        tracked_diff_nonempty_vs_base: *tracked_diff_nonempty_vs_base,
+                    }
+                } else {
+                    ExoTransitionEvent::ExploratoryPythonCompleted {
+                        exit_ok: outcome.command_succeeded(),
+                        tracked_tree_mutated_during_cmd: *tracked_tree_mutated,
+                        tracked_diff_nonempty_vs_base: *tracked_diff_nonempty_vs_base,
+                    }
+                }
+            }
+            ExoToolCall::Fold(_) => ExoTransitionEvent::FoldCompleted {
+                remaining_collapsible_turns: collapsible_turns,
+            },
+            ExoToolCall::Commit(_) => ExoTransitionEvent::CommitSealed {
+                tracked_diff_nonempty_vs_base: *tracked_diff_nonempty_vs_base,
+                sealed_checkpoints_available: sealed_checkpoints,
+            },
+            ExoToolCall::Rewind(_) => ExoTransitionEvent::RewindRestored {
+                restored_posture: if !*tracked_diff_nonempty_vs_base {
+                    WorktreePosture::Clean
+                } else if *verification_passed {
+                    WorktreePosture::VerifiedDiff
+                } else {
+                    WorktreePosture::DirtyUnverified
+                },
+                sealed_checkpoints_available: sealed_checkpoints,
+                remaining_collapsible_turns: collapsible_turns,
+            },
+            ExoToolCall::Fork(req) => ExoTransitionEvent::ForkSpawned {
+                spawned_children: u32::try_from(req.subtasks.as_slice().len()).unwrap_or(1),
+            },
+            ExoToolCall::MsgSubagent(_) => ExoTransitionEvent::MsgSubagentSent,
+            ExoToolCall::MsgParent(_) => ExoTransitionEvent::MsgParentSent,
+            ExoToolCall::Escalate(_) => ExoTransitionEvent::Escalated,
+            ExoToolCall::Respond(_) => ExoTransitionEvent::RespondSubmitted,
+        },
     }
 }

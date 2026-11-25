@@ -585,6 +585,137 @@ class InklingDeflationAndRadixSiblingsTests(unittest.TestCase):
         assert radix_out.logits is not None
         self.assertTrue(bool(torch.isfinite(radix_out.logits).all().item()))
 
+    def test_p1_1_d2304_r4_outlier_orthonormality_projector_idempotence_and_p2_1_blob_unpin(self) -> None:
+        from inkling_worker.batching import BlobStore
+        from inkling_worker.deflation import EMPIRICAL_OUTLIER_COORDS
+
+        d_model = 2304
+        r = 4
+        outlier_idx = list(EMPIRICAL_OUTLIER_COORDS)
+        self.assertEqual(len(outlier_idx), 8)
+
+        g = torch.Generator(device="cpu").manual_seed(20261125)
+        raw_cols = torch.randn((d_model, r), generator=g, dtype=torch.float64)
+        for col_i in range(r):
+            for k_i, c_idx in enumerate(outlier_idx):
+                raw_cols[c_idx, col_i] = (35.0 + 12.0 * col_i) * (-1.0 if (col_i + k_i) % 2 else 1.0)
+        # Orthonormalize BEFORE zeroing outlier coords to reproduce the exact P1-1 failure condition:
+        q_unmasked, _ = torch.linalg.qr(raw_cols, mode="reduced")
+        self.assertLess(
+            float((q_unmasked.T @ q_unmasked - torch.eye(r, dtype=torch.float64)).abs().max().item()),
+            1e-12,
+        )
+
+        mu_bg = torch.randn((d_model,), generator=g, dtype=torch.float64) * 0.2
+        diag_inv_sq = torch.linspace(0.6, 2.2, steps=d_model, dtype=torch.float64)
+        x_probe = torch.randn((3, 2, d_model), generator=g, dtype=torch.float32) * 2.5
+        for c_idx in outlier_idx:
+            x_probe[..., c_idx] = 275.0
+
+        def _verify_stepper_invariants(stepper: GpuVisit41DeflationStepper) -> None:
+            self.assertEqual(tuple(stepper.q_eff.shape), (d_model, r))
+            self.assertTrue(
+                torch.equal(
+                    stepper.q_eff[outlier_idx, :],
+                    torch.zeros((len(outlier_idx), r), dtype=torch.float64, device=stepper.device),
+                )
+            )
+            gram_err = float((stepper.q_eff.T @ stepper.q_eff - torch.eye(r, dtype=torch.float64)).abs().max().item())
+            self.assertLess(gram_err, 1e-10)
+            for gamma_val in (0.5, 1.0, 1.5, 2.0):
+                self.assertLessEqual(qr_deflation_spectral_norm(d_model, stepper.q_eff, gamma=gamma_val), 1.0 + 1e-10)
+
+            # Verify exact `P^2 == P` in fp64 (`_deflate_subtensor_gpu`) and fp32 (`step_visit`):
+            x64 = x_probe.double()
+            p1_64 = stepper._deflate_subtensor_gpu(x64)
+            p2_64 = stepper._deflate_subtensor_gpu(p1_64)
+            self.assertLess(float((p2_64 - p1_64).abs().max().item()), 1e-11)
+
+            stepper.reset()
+            stepper.arm(reset_window_budget=True)
+            p1_32 = stepper.step_visit(41, x_probe)
+            stepper.reset()
+            stepper.arm(reset_window_budget=True)
+            p2_32 = stepper.step_visit(41, p1_32)
+            self.assertLess(float((p2_32 - p1_32).abs().max().item()), 1e-5)
+            # Outlier coordinates on `x_probe` must pass through completely untouched:
+            self.assertTrue(torch.equal(p1_32[..., outlier_idx], x_probe[..., outlier_idx]))
+
+        # 1. `__init__(..., assume_orthonormal_q=True)` at `d_model = 2304, r = 4`:
+        stepper_init = GpuVisit41DeflationStepper(
+            mu_bg=mu_bg,
+            q_k=q_unmasked,
+            gamma=1.0,
+            max_tokens=16,
+            rut_cosine_threshold=None,
+            sigma_inv_sqrt=diag_inv_sq,
+            assume_orthonormal_q=True,
+            device="cpu",
+        )
+        _verify_stepper_invariants(stepper_init)
+
+        # 2. `reset(q_eff=...)` with another unmasked 4-column basis:
+        raw_cols_2 = torch.randn((d_model, r), generator=g, dtype=torch.float64)
+        for col_i in range(r):
+            for c_idx in outlier_idx:
+                raw_cols_2[c_idx, col_i] = 50.0 * (col_i + 1)
+        q_unmasked_2, _ = torch.linalg.qr(raw_cols_2, mode="reduced")
+        stepper_init.reset(q_eff=q_unmasked_2)
+        _verify_stepper_invariants(stepper_init)
+
+        # 3. `from_wire_spec` + `P2-1` transient `BlobStore` pin release:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp_p = Path(tmp_str)
+            st_file = tmp_p / "d2304_basis.safetensors"
+            save_file(
+                {
+                    "basis": q_unmasked[:, :2].T.to(torch.float32).contiguous(),
+                    "mu_bg": mu_bg.to(torch.float32).contiguous(),
+                    "sigma_inv_sqrt": diag_inv_sq.to(torch.float32).contiguous(),
+                },
+                str(st_file),
+            )
+            st_bytes = st_file.read_bytes()
+            store = BlobStore(
+                tmp_p / "blobs",
+                max_total_bytes=len(st_bytes) + 64,
+                min_retain_age_s=0.0,
+            )
+            blob_sha, _ = store.put_bytes(st_bytes)
+            self.assertFalse(store.is_pinned(blob_sha))
+
+            stepper_wire = GpuVisit41DeflationStepper.from_wire_spec(
+                {
+                    "gamma": 1.0,
+                    "safetensors_blob_sha256": blob_sha,
+                    "prior_whitened_vectors": q_unmasked[:, 2:].T.tolist(),
+                    "rut_cosine_threshold": None,
+                },
+                d_model=d_model,
+                device="cpu",
+                blob_store=store,
+            )
+            assert stepper_wire is not None
+            _verify_stepper_invariants(stepper_wire)
+
+            # `P2-1`: `from_wire_spec` MUST NOT leave `blob_sha` permanently pinned in `BlobStore`,
+            # so subsequent blob ingestion can LRU-evict `blob_sha` under `max_total_bytes`:
+            self.assertFalse(store.is_pinned(blob_sha))
+            filler_sha, _ = store.put_bytes(b"z" * len(st_bytes))
+            self.assertIsNotNone(store.head(filler_sha))
+            self.assertIsNone(store.head(blob_sha))
+
+            # Caller-owned pre-existing pin MUST be respected across `from_wire_spec`:
+            prepinned_sha, _ = store.put_bytes(st_bytes)
+            store.pin(prepinned_sha)
+            _ = GpuVisit41DeflationStepper.from_wire_spec(
+                {"gamma": 1.0, "safetensors_blob_sha256": prepinned_sha, "rut_cosine_threshold": None},
+                d_model=d_model,
+                device="cpu",
+                blob_store=store,
+            )
+            self.assertTrue(store.is_pinned(prepinned_sha))
+
 
 if __name__ == "__main__":
     unittest.main()

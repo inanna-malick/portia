@@ -32,7 +32,6 @@ use crate::sandbox::{
     MAX_OBSERVATION_BYTES, MAX_SINGLE_READ_LINE_BYTES,
 };
 use crate::types::{
-    is_explicit_bash_verification_cmd, is_explicit_python_verification_source,
     normalize_exo_wire_body, ActorId, BashRequest, CommitRequest, EditRequest, EscalateRequest,
     ExoToolCall, ExoToolOutcome, FoldRequest, ForkBootMode, ForkRequest, LineSpanSpec,
     MsgParentRequest, MsgSubagentRequest, NonEmptyVec, OwnedPathSet, PythonRequest, ReadRequest,
@@ -3425,84 +3424,12 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                 return Err(SchedulerError::UnknownActor { actor: actor_id });
             };
             let collapsible = count_turn_records_in_tree(&node.episode.context_tree);
-            let event = match (&parsed_call_opt, &tool_outcome) {
-                (_, ExoToolOutcome::ModelError { channel: ch, .. }) => {
-                    ExoTransitionEvent::ModelVisibleError { channel: *ch }
-                }
-                (None, ExoToolOutcome::Ok { channel: ch, .. }) => {
-                    ExoTransitionEvent::ModelVisibleError { channel: *ch }
-                }
-                (
-                    Some(call),
-                    ExoToolOutcome::Ok {
-                        tracked_tree_mutated,
-                        tracked_diff_nonempty_vs_base,
-                        verification_passed,
-                        ..
-                    },
-                ) => match call {
-                    ExoToolCall::Read(_) => ExoTransitionEvent::ReadCompleted,
-                    ExoToolCall::Rg(_) => ExoTransitionEvent::RgCompleted,
-                    ExoToolCall::Edit(_) => ExoTransitionEvent::EditApplied {
-                        tracked_diff_nonempty_vs_base: *tracked_diff_nonempty_vs_base,
-                    },
-                    ExoToolCall::Bash(req) => {
-                        if is_explicit_bash_verification_cmd(&req.cmd) {
-                            ExoTransitionEvent::BashCompleted {
-                                exit_ok: tool_outcome.command_succeeded(),
-                                tracked_tree_mutated_during_cmd: *tracked_tree_mutated,
-                                tracked_diff_nonempty_vs_base: *tracked_diff_nonempty_vs_base,
-                            }
-                        } else {
-                            ExoTransitionEvent::ExploratoryBashCompleted {
-                                exit_ok: tool_outcome.command_succeeded(),
-                                tracked_tree_mutated_during_cmd: *tracked_tree_mutated,
-                                tracked_diff_nonempty_vs_base: *tracked_diff_nonempty_vs_base,
-                            }
-                        }
-                    }
-                    ExoToolCall::Python(req) => {
-                        if is_explicit_python_verification_source(&req.source) {
-                            ExoTransitionEvent::PythonCompleted {
-                                exit_ok: tool_outcome.command_succeeded(),
-                                tracked_tree_mutated_during_cmd: *tracked_tree_mutated,
-                                tracked_diff_nonempty_vs_base: *tracked_diff_nonempty_vs_base,
-                            }
-                        } else {
-                            ExoTransitionEvent::ExploratoryPythonCompleted {
-                                exit_ok: tool_outcome.command_succeeded(),
-                                tracked_tree_mutated_during_cmd: *tracked_tree_mutated,
-                                tracked_diff_nonempty_vs_base: *tracked_diff_nonempty_vs_base,
-                            }
-                        }
-                    }
-                    ExoToolCall::Fold(_) => ExoTransitionEvent::FoldCompleted {
-                        remaining_collapsible_turns: collapsible,
-                    },
-                    ExoToolCall::Commit(_) => ExoTransitionEvent::CommitSealed {
-                        tracked_diff_nonempty_vs_base: *tracked_diff_nonempty_vs_base,
-                        sealed_checkpoints_available: sealed_checkpoints,
-                    },
-                    ExoToolCall::Rewind(_) => ExoTransitionEvent::RewindRestored {
-                        restored_posture: if !*tracked_diff_nonempty_vs_base {
-                            WorktreePosture::Clean
-                        } else if *verification_passed {
-                            WorktreePosture::VerifiedDiff
-                        } else {
-                            WorktreePosture::DirtyUnverified
-                        },
-                        sealed_checkpoints_available: sealed_checkpoints,
-                        remaining_collapsible_turns: collapsible,
-                    },
-                    ExoToolCall::Fork(req) => ExoTransitionEvent::ForkSpawned {
-                        spawned_children: u32::try_from(req.subtasks.as_slice().len()).unwrap_or(1),
-                    },
-                    ExoToolCall::MsgSubagent(_) => ExoTransitionEvent::MsgSubagentSent,
-                    ExoToolCall::MsgParent(_) => ExoTransitionEvent::MsgParentSent,
-                    ExoToolCall::Escalate(_) => ExoTransitionEvent::Escalated,
-                    ExoToolCall::Respond(_) => ExoTransitionEvent::RespondSubmitted,
-                },
-            };
+            let event = crate::automaton::outcome_to_transition_event(
+                parsed_call_opt.as_ref(),
+                &tool_outcome,
+                sealed_checkpoints,
+                collapsible,
+            );
             node.episode.epistemic = advance(node.episode.epistemic.clone(), &event)?;
             let next_posture = node.episode.epistemic.posture;
             node.episode.update_uncommitted_dirty_state(

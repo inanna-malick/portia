@@ -702,32 +702,58 @@ def append_to_unified_bundle(
 
     n_appended = len(appended_rows)
     all_rows = merged_rows + appended_rows
+    total_anchors = len(all_rows)
 
     if mlp_in is not None or resid_post is not None:
         if mlp_in is None or resid_post is None:
             raise ValueError("mlp_in and resid_post must both be provided or both omitted")
-        if int(mlp_in.shape[0]) != n_appended:
+        if int(mlp_in.shape[0]) != n_appended or int(resid_post.shape[0]) != n_appended:
             raise ValueError(
-                f"mlp_in batch dim {int(mlp_in.shape[0])} != appended anchor count {n_appended}"
+                f"mlp_in/resid_post batch dims ({int(mlp_in.shape[0])}, {int(resid_post.shape[0])}) != appended anchor count {n_appended}"
             )
         new_mlp = mlp_in.detach().cpu().to(torch.bfloat16).contiguous()
         new_res = resid_post.detach().cpu().to(torch.bfloat16).contiguous()
-    else:
-        new_mlp = torch.zeros((n_appended, n_sites, eff_d), dtype=torch.bfloat16)
-        new_res = torch.zeros((n_appended, n_sites, eff_d), dtype=torch.bfloat16)
-        if n_appended > 0 and "state_provenance" not in existing_meta:
-            existing_meta["state_provenance"] = "metadata_or_partial_states"
-
-    if existing_mlp is not None and existing_res is not None and n_existing > 0:
-        if n_appended > 0:
-            total_mlp = torch.cat([existing_mlp, new_mlp], dim=0)
-            total_res = torch.cat([existing_res, new_res], dim=0)
+        if existing_mlp is not None and existing_res is not None:
+            if int(existing_mlp.shape[0]) != n_existing or int(existing_res.shape[0]) != n_existing:
+                raise ValueError(
+                    f"Pre-existing states.safetensors batch dims ({int(existing_mlp.shape[0])}, {int(existing_res.shape[0])}) != existing anchor count {n_existing}"
+                )
+            total_mlp = torch.cat([existing_mlp, new_mlp], dim=0) if n_existing > 0 else new_mlp
+            total_res = torch.cat([existing_res, new_res], dim=0) if n_existing > 0 else new_res
         else:
+            total_mlp = new_mlp
+            total_res = new_res
+    elif existing_mlp is not None and existing_res is not None:
+        if tuple(existing_mlp.shape) != tuple(existing_res.shape) or existing_mlp.ndim != 3:
+            raise ValueError(
+                f"Pre-existing states.safetensors shape mismatch: mlp_in={tuple(existing_mlp.shape)}, resid_post={tuple(existing_res.shape)}"
+            )
+        if int(existing_mlp.shape[1]) != n_sites or int(existing_mlp.shape[2]) != eff_d:
+            raise ValueError(
+                f"Pre-existing states.safetensors trailing shape {tuple(existing_mlp.shape[1:])} != ({n_sites}, {eff_d})"
+            )
+        n_state_rows = int(existing_mlp.shape[0])
+        if n_state_rows == total_anchors:
             total_mlp = existing_mlp
             total_res = existing_res
+        elif n_state_rows == n_existing and n_appended > 0:
+            zero_mlp = torch.zeros((n_appended, n_sites, eff_d), dtype=torch.bfloat16)
+            zero_res = torch.zeros((n_appended, n_sites, eff_d), dtype=torch.bfloat16)
+            total_mlp = torch.cat([existing_mlp, zero_mlp], dim=0) if n_existing > 0 else zero_mlp
+            total_res = torch.cat([existing_res, zero_res], dim=0) if n_existing > 0 else zero_res
+            if "state_provenance" not in existing_meta:
+                existing_meta["state_provenance"] = "metadata_or_partial_states"
+        else:
+            raise ValueError(
+                f"Pre-existing states.safetensors row count {n_state_rows} matches neither existing anchor count {n_existing} nor target anchor count {total_anchors}"
+            )
     else:
-        total_mlp = new_mlp
-        total_res = new_res
+        if (existing_mlp is None) != (existing_res is None):
+            raise ValueError("Pre-existing states.safetensors must contain both mlp_in and resid_post")
+        total_mlp = torch.zeros((total_anchors, n_sites, eff_d), dtype=torch.bfloat16)
+        total_res = torch.zeros((total_anchors, n_sites, eff_d), dtype=torch.bfloat16)
+        if n_appended > 0 and "state_provenance" not in existing_meta:
+            existing_meta["state_provenance"] = "metadata_or_partial_states"
 
     remapped_ef = list(existing_ef)
     for ef in expert_fires:
