@@ -42,6 +42,289 @@ const EXO_HEAD_TREE_TAR_REL: &str = ".jj/exo_head_tree.tar";
 /// Exit code returned by `portia-exo-guest archive-replay` when `.jj` is absent (`exit 44`).
 pub const EXIT_CODE_MISSING_JJ_DIR: u8 = 44;
 
+/// Sentinel filename stamped at the root of every disposable sandbox workspace (`S-1`).
+pub const EXO_SANDBOX_SENTINEL_FILENAME: &str = ".exo_sandbox_sentinel";
+
+const EXO_SANDBOX_SENTINEL_BODY: &[u8] = b"portia-exo-disposable-sandbox-v1\n";
+
+/// Explicit local flight workspace origin (`S-1`): separates an operator's read-only source
+/// checkout (`SourceRepoToClone`, cloned into `<run_dir>/workspace`) from an already-isolated
+/// disposable sandbox (`ExistingSandbox`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FlightWorkspaceSource {
+    SourceRepoToClone(PathBuf),
+    ExistingSandbox(DisposableSandboxDir),
+}
+
+/// Witness-carrying path to an isolated disposable workspace directory (`|Type| == |ValidStates|`, `S-1`).
+///
+/// Constructible strictly from:
+/// 1. Cloning/copying a [`FlightWorkspaceSource`] into `<run_dir>/workspace` and stamping
+///    [`.exo_sandbox_sentinel`](EXO_SANDBOX_SENTINEL_FILENAME) ([`Self::from_flight_workspace_source`] /
+///    [`Self::clone_from_source_repo`]),
+/// 2. Opening an existing sandbox directory already bearing `.exo_sandbox_sentinel` ([`Self::open_existing`])
+///    or container `/app` via [`Self::for_container_guest`], or
+/// 3. A live [`tempfile::TempDir`] in tests ([`Self::from_tempdir`] / [`Self::in_tempdir`]).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct DisposableSandboxDir(PathBuf);
+
+fn stamp_sandbox_sentinel(dir: &Path) -> std::io::Result<()> {
+    std::fs::write(dir.join(EXO_SANDBOX_SENTINEL_FILENAME), EXO_SANDBOX_SENTINEL_BODY)
+}
+
+fn copy_dir_excluding_subtree_and_exo_meta(
+    src: &Path,
+    dst: &Path,
+    skip_canon: Option<&Path>,
+    at_root: bool,
+) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry_res in std::fs::read_dir(src)? {
+        let entry = entry_res?;
+        let name_os = entry.file_name();
+        if let Some(name) = name_os.to_str() {
+            if at_root
+                && matches!(
+                    name,
+                    ".jj" | ".exo_workspaces" | EXO_SANDBOX_SENTINEL_FILENAME
+                )
+            {
+                continue;
+            }
+        }
+        let src_path = entry.path();
+        if let Some(skip) = skip_canon {
+            if src_path.canonicalize().ok().as_deref() == Some(skip) {
+                continue;
+            }
+        }
+        let file_type = entry.file_type()?;
+        let dst_path = dst.join(&name_os);
+
+        if file_type.is_symlink() {
+            let link_target = std::fs::read_link(&src_path)?;
+            if let Ok(existing_meta) = std::fs::symlink_metadata(&dst_path) {
+                if existing_meta.file_type().is_dir() {
+                    make_tree_user_writable_no_follow(&dst_path);
+                    let _ = std::fs::remove_dir_all(&dst_path);
+                } else {
+                    let _ = std::fs::remove_file(&dst_path);
+                }
+            }
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&link_target, &dst_path)?;
+            }
+            #[cfg(not(unix))]
+            {
+                if src_path.is_dir() {
+                    copy_dir_excluding_subtree_and_exo_meta(&src_path, &dst_path, skip_canon, false)?;
+                } else if src_path.is_file() {
+                    std::fs::copy(&src_path, &dst_path)?;
+                }
+            }
+        } else if file_type.is_dir() {
+            copy_dir_excluding_subtree_and_exo_meta(&src_path, &dst_path, skip_canon, false)?;
+        } else if file_type.is_file() {
+            std::fs::copy(&src_path, &dst_path)?;
+        }
+    }
+    Ok(())
+}
+
+impl DisposableSandboxDir {
+    /// Clone/copy `source_repo` into `dest_sandbox_dir`, leaving `source_repo` `100%` read-only
+    /// untouched, clearing any inherited `.git/info/exo_base_rev`, and stamping `.exo_sandbox_sentinel`.
+    pub fn clone_from_source_repo(
+        source_repo: &Path,
+        dest_sandbox_dir: &Path,
+    ) -> Result<Self, String> {
+        let src_canon = source_repo.canonicalize().map_err(|e| {
+            format!(
+                "canonicalizing source workspace {}: {e}",
+                source_repo.display()
+            )
+        })?;
+        if !src_canon.is_dir() {
+            return Err(format!(
+                "source workspace {} is not a directory",
+                src_canon.display()
+            ));
+        }
+        std::fs::create_dir_all(dest_sandbox_dir).map_err(|e| {
+            format!(
+                "creating disposable sandbox directory {}: {e}",
+                dest_sandbox_dir.display()
+            )
+        })?;
+        let dst_canon = dest_sandbox_dir.canonicalize().map_err(|e| {
+            format!(
+                "canonicalizing disposable sandbox directory {}: {e}",
+                dest_sandbox_dir.display()
+            )
+        })?;
+        if dst_canon == src_canon {
+            return Err(format!(
+                "refusing to materialize disposable sandbox onto source repository {} in place",
+                src_canon.display()
+            ));
+        }
+        if src_canon.starts_with(&dst_canon) {
+            return Err(format!(
+                "refusing to materialize disposable sandbox at ancestor {} of source repository {}",
+                dst_canon.display(),
+                src_canon.display()
+            ));
+        }
+
+        let skip_canon = dst_canon.starts_with(&src_canon).then_some(dst_canon.as_path());
+        copy_dir_excluding_subtree_and_exo_meta(&src_canon, &dst_canon, skip_canon, true).map_err(
+            |e| {
+                format!(
+                    "cloning source workspace {} into {}: {e}",
+                    src_canon.display(),
+                    dst_canon.display()
+                )
+            },
+        )?;
+
+        // Never inherit a stale `.git/info/exo_base_rev` from the source checkout so fresh clones
+        // anchor cleanly to the cloned `HEAD` when no explicit `base_git_rev` is provided.
+        if let Ok(repo) = open_local_gix_repo(&dst_canon) {
+            let inherited_base = repo.git_dir().join("info/exo_base_rev");
+            if inherited_base.exists() {
+                let _ = std::fs::remove_file(inherited_base);
+            }
+        }
+
+        stamp_sandbox_sentinel(&dst_canon).map_err(|e| {
+            format!(
+                "stamping {EXO_SANDBOX_SENTINEL_FILENAME} in {}: {e}",
+                dst_canon.display()
+            )
+        })?;
+        Ok(Self(dst_canon))
+    }
+
+    /// Materialize a [`DisposableSandboxDir`] inside `dest_sandbox_dir` from a [`FlightWorkspaceSource`].
+    pub fn from_flight_workspace_source(
+        source: &FlightWorkspaceSource,
+        dest_sandbox_dir: &Path,
+    ) -> Result<Self, String> {
+        match source {
+            FlightWorkspaceSource::SourceRepoToClone(src) => {
+                Self::clone_from_source_repo(src, dest_sandbox_dir)
+            }
+            FlightWorkspaceSource::ExistingSandbox(existing) => {
+                let same_dir = dest_sandbox_dir == existing.as_path()
+                    || dest_sandbox_dir.canonicalize().ok().as_deref() == Some(existing.as_path());
+                if same_dir {
+                    stamp_sandbox_sentinel(existing.as_path()).map_err(|e| {
+                        format!(
+                            "refreshing {EXO_SANDBOX_SENTINEL_FILENAME} in {}: {e}",
+                            existing.as_path().display()
+                        )
+                    })?;
+                    Ok(existing.clone())
+                } else {
+                    Self::clone_from_source_repo(existing.as_path(), dest_sandbox_dir)
+                }
+            }
+        }
+    }
+
+    /// Attach to an existing disposable sandbox directory that already carries `.exo_sandbox_sentinel`.
+    pub fn open_existing(sandbox_dir: impl AsRef<Path>) -> Result<Self, String> {
+        let raw = sandbox_dir.as_ref();
+        if !raw.is_dir() {
+            return Err(format!(
+                "disposable sandbox directory {} does not exist",
+                raw.display()
+            ));
+        }
+        let sentinel = raw.join(EXO_SANDBOX_SENTINEL_FILENAME);
+        if !sentinel.is_file() {
+            return Err(format!(
+                "refusing to open {} as DisposableSandboxDir: missing `{EXO_SANDBOX_SENTINEL_FILENAME}` (pass operator repos via FlightWorkspaceSource::SourceRepoToClone so they are cloned into <run_dir>/workspace)",
+                raw.display()
+            ));
+        }
+        let canon = raw.canonicalize().unwrap_or_else(|_| raw.to_path_buf());
+        Ok(Self(canon))
+    }
+
+    /// Explicit container-guest constructor accepting either container `/app` or an already-stamped
+    /// disposable sandbox directory (`portia-exo-guest preinit-reset`).
+    pub fn for_container_guest(workdir: impl AsRef<Path>) -> Result<Self, String> {
+        let raw = workdir.as_ref();
+        if raw.join(EXO_SANDBOX_SENTINEL_FILENAME).is_file() {
+            return Self::open_existing(raw);
+        }
+        let canon = raw.canonicalize().unwrap_or_else(|_| raw.to_path_buf());
+        if raw == Path::new("/app") || canon == Path::new("/app") {
+            if !canon.is_dir() {
+                return Err(format!(
+                    "container workspace {} is not a directory",
+                    canon.display()
+                ));
+            }
+            let _ = stamp_sandbox_sentinel(&canon);
+            return Ok(Self(canon));
+        }
+        Err(format!(
+            "refusing container-guest reset outside `/app` without `{EXO_SANDBOX_SENTINEL_FILENAME}`: {}",
+            raw.display()
+        ))
+    }
+
+    /// Construct a [`DisposableSandboxDir`] at the root of a live [`tempfile::TempDir`] in tests.
+    pub fn from_tempdir(temp_dir: &tempfile::TempDir) -> std::io::Result<Self> {
+        Self::in_tempdir(temp_dir, temp_dir.path())
+    }
+
+    /// Construct a [`DisposableSandboxDir`] at `candidate` strictly inside `temp_dir` in tests.
+    pub fn in_tempdir(
+        temp_dir: &tempfile::TempDir,
+        candidate: impl AsRef<Path>,
+    ) -> std::io::Result<Self> {
+        let cand_ref = candidate.as_ref();
+        std::fs::create_dir_all(cand_ref)?;
+        let tmp_canon = temp_dir.path().canonicalize()?;
+        let cand_canon = cand_ref.canonicalize()?;
+        if !cand_canon.starts_with(&tmp_canon) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "sandbox candidate {} escapes TempDir {}",
+                    cand_canon.display(),
+                    tmp_canon.display()
+                ),
+            ));
+        }
+        stamp_sandbox_sentinel(&cand_canon)?;
+        Ok(Self(cand_canon))
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn as_path(&self) -> &Path {
+        &self.0
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn into_path_buf(self) -> PathBuf {
+        self.0
+    }
+}
+
+impl AsRef<Path> for DisposableSandboxDir {
+    #[inline]
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GitEntryMode {
     RegularFile,
@@ -110,9 +393,11 @@ fn open_local_gix_repo(workspace_root: &Path) -> Result<gix::Repository, String>
     let opts = gix::open::Options::isolated()
         .strict_config(false)
         .config_overrides(["user.name=Exo", "user.email=exo@portia.local"]);
-    let ts_repo = gix::ThreadSafeRepository::open_opts(workspace_root, opts)
-        .or_else(|_| gix::ThreadSafeRepository::open(workspace_root))
-        .map_err(|e| format!("gix open({}): {e}", workspace_root.display()))?;
+    let ts_repo = match gix::ThreadSafeRepository::open_opts(workspace_root, opts) {
+        Ok(r) => r,
+        Err(_) => gix::ThreadSafeRepository::open(workspace_root)
+            .map_err(|e| format!("gix open({}): {e}", workspace_root.display()))?,
+    };
     let mut repo = ts_repo.to_thread_local();
     let _ = repo.committer_or_set_generic_fallback();
     Ok(repo)
@@ -334,7 +619,7 @@ fn clean_untracked_preserving_gitignored(
         let Some(name) = name_os.to_str() else {
             continue;
         };
-        if rel_prefix.is_empty() && name == ".git" {
+        if rel_prefix.is_empty() && (name == ".git" || name == EXO_SANDBOX_SENTINEL_FILENAME) {
             continue;
         }
         let rel = if rel_prefix.is_empty() {
@@ -430,15 +715,16 @@ fn seed_tracked_git_exclude_patterns(git_dir: &Path) -> Result<(), String> {
         .map_err(|e| format!("writing {}: {e}", exclude_path.display()))
 }
 
-/// Reset a Git workspace cleanly to `base_git_rev` (or cached `.git/info/exo_base_rev` / `HEAD` when
-/// `None`) in pure Rust (`gix` + `jj_lib::gitignore`), preserving `.gitignore`d caches
-/// (`target/`, `*.egg-info/`, `node_modules/`, `.venv/`, including symlinked `.venv`/`node_modules`),
-/// failing closed if `.jj` removal fails, and seeding `.git/info/exo_base_rev` +
-/// [`TRACKED_GIT_EXCLUDE_PATTERNS`] into `.git/info/exclude`.
+/// Reset a disposable Git sandbox cleanly to `base_git_rev` (or `HEAD` when `None`, never rewinding
+/// newer commits to a stale `.git/info/exo_base_rev`!) in pure Rust (`gix` + `jj_lib::gitignore`),
+/// preserving `.gitignore`d caches (`target/`, `*.egg-info/`, `node_modules/`, `.venv/`, including
+/// symlinked `.venv`/`node_modules`), failing closed if `.jj` removal fails, and seeding
+/// `.git/info/exo_base_rev` + [`TRACKED_GIT_EXCLUDE_PATTERNS`] into `.git/info/exclude`.
 pub fn preinit_reset_workspace(
-    workspace_root: &Path,
+    sandbox: &DisposableSandboxDir,
     base_git_rev: Option<&str>,
 ) -> Result<GitCommitSha, String> {
+    let workspace_root = sandbox.as_path();
     let jj_dir = workspace_root.join(".jj");
     if std::fs::symlink_metadata(&jj_dir).is_ok() {
         remove_path_or_dir_writable(&jj_dir)
@@ -471,25 +757,12 @@ pub fn preinit_reset_workspace(
     let exo_base_file = git_dir.join("info/exo_base_rev");
 
     let explicit_clean = base_git_rev.map(str::trim).filter(|s| !s.is_empty());
-    let cached_base = std::fs::read_to_string(&exo_base_file)
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
 
     let target_oid = if let Some(exp) = explicit_clean {
         let spec = format!("{exp}^{{commit}}");
         repo.rev_parse_single(spec.as_str())
             .map_err(|e| format!("resolving base_git_rev {exp:?}: {e}"))?
             .detach()
-    } else if let Some(ref cached) = cached_base {
-        let spec = format!("{cached}^{{commit}}");
-        match repo.rev_parse_single(spec.as_str()) {
-            Ok(id) => id.detach(),
-            Err(_) => repo
-                .head_id()
-                .map_err(|e| format!("resolving HEAD: {e}"))?
-                .detach(),
-        }
     } else {
         repo.head_id()
             .map_err(|e| format!("resolving HEAD: {e}"))?
@@ -635,6 +908,8 @@ pub fn preinit_reset_workspace(
         &root_ignores,
     )
     .map_err(|e| format!("cleaning untracked files: {e}"))?;
+    stamp_sandbox_sentinel(workspace_root)
+        .map_err(|e| format!("stamping {EXO_SANDBOX_SENTINEL_FILENAME}: {e}"))?;
 
     GitCommitSha::try_new(resolved_hex).map_err(|e| e.to_string())
 }
@@ -2030,6 +2305,8 @@ pub fn restore_vcs_replay_tar_gz(archive_tar_gz: &Path, dest_workspace: &Path) -
         }
     }
 
+    stamp_sandbox_sentinel(dest_workspace)
+        .map_err(|e| format!("stamping {EXO_SANDBOX_SENTINEL_FILENAME} in {}: {e}", dest_workspace.display()))?;
     Ok(())
 }
 
@@ -2185,7 +2462,17 @@ pub fn try_run_guest_one_shot_cli(raw_args: &[String]) -> Option<ExitCode> {
                     return Some(ExitCode::from(2));
                 }
             };
-            match preinit_reset_workspace(&ws_root, base_rev.as_deref()) {
+            let sandbox = match DisposableSandboxDir::for_container_guest(&ws_root) {
+                Ok(sb) => sb,
+                Err(err) => {
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "[portia-exo-guest preinit-reset] {err}"
+                    );
+                    return Some(ExitCode::from(1));
+                }
+            };
+            match preinit_reset_workspace(&sandbox, base_rev.as_deref()) {
                 Ok(sha) => {
                     let mut out = std::io::stdout().lock();
                     if writeln!(out, "{sha}").and_then(|()| out.flush()).is_err() {
@@ -2355,10 +2642,11 @@ mod tests {
         git_cmd(&repo, &["add", "."]);
         git_cmd(&repo, &["commit", "-m", "base"]);
         let base_sha = git_cmd(&repo, &["rev-parse", "HEAD"]);
-        preinit_reset_workspace(&repo, Some(&base_sha)).unwrap();
+        let repo_sb = DisposableSandboxDir::in_tempdir(&tmp, &repo).unwrap();
+        preinit_reset_workspace(&repo_sb, Some(&base_sha)).unwrap();
 
         let mut sb = JjSandbox::init_or_attach_with_base(
-            InProcessGuestPort::new(&repo),
+            InProcessGuestPort::new(repo_sb),
             WorkspaceLease::default(),
             Some(&base_sha),
         )
@@ -2441,7 +2729,8 @@ mod tests {
         // Verify exported patch applies cleanly to a fresh `base_sha` checkout:
         let verify_dir = tmp.path().join("verify_apply");
         copy_dir_recursive_preserving_symlinks(&repo, &verify_dir).unwrap();
-        preinit_reset_workspace(&verify_dir, Some(&base_sha)).unwrap();
+        let verify_sb = DisposableSandboxDir::in_tempdir(&tmp, &verify_dir).unwrap();
+        preinit_reset_workspace(&verify_sb, Some(&base_sha)).unwrap();
         let patch_path = tmp.path().join("salvaged.patch");
         std::fs::write(&patch_path, &exported.unified_diff).unwrap();
         git_cmd(&verify_dir, &["apply", patch_path.to_str().unwrap()]);
@@ -2508,7 +2797,8 @@ mod tests {
         std::fs::set_permissions(repo.join(".jj"), std::fs::Permissions::from_mode(0o555))
             .unwrap();
 
-        let reset = preinit_reset_workspace(&repo, Some(&base_sha)).unwrap();
+        let repo_sb = DisposableSandboxDir::in_tempdir(&tmp, &repo).unwrap();
+        let reset = preinit_reset_workspace(&repo_sb, Some(&base_sha)).unwrap();
         assert_eq!(reset.as_str(), base_sha);
 
         assert!(
@@ -2615,7 +2905,8 @@ mod tests {
 
         // Round-trip `preinit_reset_workspace` on `repo`: must restore base symlinks and regular
         // files WITHOUT writing through `src/file_to_sym.txt -> target_b.txt`!
-        preinit_reset_workspace(&repo, Some(&base_sha)).unwrap();
+        let repo_sb = DisposableSandboxDir::in_tempdir(&tmp, &repo).unwrap();
+        preinit_reset_workspace(&repo_sb, Some(&base_sha)).unwrap();
         assert_eq!(
             std::fs::read_to_string(repo.join("src/target_b.txt")).unwrap(),
             "beta\n",
@@ -2652,7 +2943,7 @@ mod tests {
         git_cmd(&repo, &["add", "."]);
         git_cmd(&repo, &["commit", "-m", "base"]);
 
-        let port = InProcessGuestPort::new(&repo);
+        let port = InProcessGuestPort::new(DisposableSandboxDir::in_tempdir(&tmp, &repo).unwrap());
         let sb = JjSandbox::init_or_attach(port, WorkspaceLease::default())
             .await
             .unwrap();

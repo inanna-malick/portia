@@ -14,9 +14,7 @@ pub use finalizer::{
     reset_local_git_workspace_to_base_rev, restore_jj_replay_archive, sanitize_unified_git_patch,
     FinalizedPatchReceipt, GymEpisodeFinalizer, JJ_REPLAY_ARCHIVE_FILENAME, MAX_PATCH_FILE_BYTES,
 };
-pub use forensics::{
-    build_gym_forensic_packet, build_replay_tape_from_context_tree, GymEpisodeForensicPacket,
-};
+pub use forensics::{build_gym_forensic_packet, GymEpisodeForensicPacket};
 pub use manifest::{
     compute_dev_split_sha256, compute_tests_dir_sha16, import_deepswe_manifest,
     load_gym_manifest_json, resolve_deepswe_task_tests_dir, AgentVisibleTaskSpec,
@@ -542,8 +540,56 @@ pub fn resolve_and_verify_exo_static_bins_dir_with_env(
 
     Err(GymError::InvalidStaticBinsBundle {
         path: default_bundle.display().to_string(),
-        detail: "no verified static-musl /opt/exo/bin bundle found; set PORTIA_EXO_BINS_DIR or stage exo-static-bins via nix/static-bins.nix".to_string(),
+        detail: "no verified static-musl /opt/exo/bin bundle found; build the guest binary via `CARGO_BUILD_JOBS=2 cargo build --release --target x86_64-unknown-linux-musl -p portia-exo --bin portia-exo-guest` and stage exo-static-bins via nix/static-bins.nix (or set PORTIA_EXO_BINS_DIR)".to_string(),
     })
+}
+
+/// Underscore-free 8-hex run/sweep lease token (`R-4a`) ensuring Python's
+/// `_infer_job_slot_prefix` (`sid[:sid.index("_") + 1]`) isolates concurrent sweeps and jobs
+/// without colliding at `"job0_"` or `"flight_"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SweepLeaseId(String);
+
+impl SweepLeaseId {
+    /// Construct an underscore-free 8-char lowercase hex lease from an optional seed or random UUIDv4.
+    #[must_use]
+    pub fn from_seed_or_random(seed: Option<&str>) -> Self {
+        let hex8 = match seed.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(s) if s.len() == 8 && s.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                s.to_ascii_lowercase()
+            }
+            Some(s) => {
+                use sha2::{Digest, Sha256};
+                let digest = hex::encode(Sha256::digest(s.as_bytes()));
+                digest[..8].to_string()
+            }
+            None => Uuid::new_v4().simple().to_string()[..8].to_string(),
+        };
+        Self(hex8)
+    }
+
+    #[must_use]
+    pub fn as_hex8(&self) -> &str {
+        &self.0
+    }
+
+    /// Underscore-free job prefix `s-{hex8}-j{slot}` (`resolve_actor_kv_slot` -> `s-{hex8}-j{slot}_{actor}`).
+    #[must_use]
+    pub fn gym_job_slot_prefix(&self, slot: usize) -> String {
+        format!("s-{}-j{slot}", self.0)
+    }
+
+    /// Root KV slot ID `s-{hex8}-j{slot}_root` matching `resolve_actor_kv_slot`.
+    #[must_use]
+    pub fn gym_job_root_slot(&self, slot: usize) -> String {
+        format!("s-{}-j{slot}_root", self.0)
+    }
+
+    /// Underscore-free flight prefix `f-{hex8}` (`resolve_actor_kv_slot` -> `f-{hex8}_{actor}`).
+    #[must_use]
+    pub fn flight_slot_prefix(&self) -> String {
+        format!("f-{}", self.0)
+    }
 }
 
 /// Resolve and strictly verify the static-`musl` `/opt/exo/bin` bundle directory, honoring
@@ -1083,6 +1129,8 @@ pub async fn run_single_gym_task_with_worker<W: WorkerTransport + ?Sized>(
         &cpus_str,
         "--memory",
         &mem_str,
+        "--tmpfs",
+        "/tests:ro,size=64k",
         "-w",
         &agent_spec.workdir,
         "-v",
@@ -1432,10 +1480,6 @@ pub async fn run_single_gym_task_with_worker<W: WorkerTransport + ?Sized>(
         }
     }
 
-    let replay_tape = forensics::build_replay_tape_from_context_tree(
-        &receipt.final_root_context_tree,
-        &receipt.final_root_epistemic,
-    );
     let mut packet = build_gym_forensic_packet(
         &agent_spec.task_id,
         receipt.total_turns_executed,
@@ -1444,7 +1488,10 @@ pub async fn run_single_gym_task_with_worker<W: WorkerTransport + ?Sized>(
         verifier_receipt,
         visit48_sidecar_path,
     );
-    packet.replay_tape = Some(replay_tape);
+    packet.initial_root_episode_state = Some(receipt.initial_root_episode_state);
+    packet.replay_tape = Some(receipt.root_replay_tape.clone());
+    packet.root_replay_tape = Some(receipt.root_replay_tape);
+    packet.episode_replay_tapes = receipt.episode_replay_tapes;
     packet.actor_turn_records = receipt.turn_records;
     packet.sibling_mining = sibling_mining;
     Ok(packet)
@@ -1573,6 +1620,7 @@ pub fn run_gym_command(cfg: &GymRunConfig) -> Result<GymSweepReport, GymError> {
     if cfg_with_sweep.sweep_id.is_none() {
         cfg_with_sweep.sweep_id = Some(Uuid::new_v4().to_string());
     }
+    let sweep_lease = SweepLeaseId::from_seed_or_random(cfg_with_sweep.sweep_id.as_deref());
     let cfg_arc = Arc::new(cfg_with_sweep);
     let bins_arc = Arc::new(verified_bins_dir);
     let artifacts_arc = Arc::new(artifacts_root);
@@ -1640,7 +1688,7 @@ pub fn run_gym_command(cfg: &GymRunConfig) -> Result<GymSweepReport, GymError> {
                     (
                         slot,
                         ConfiguredWorkerClient::Http(
-                            base_http.fork_kv_slot(format!("job{slot}_root")),
+                            base_http.fork_kv_slot(sweep_lease.gym_job_root_slot(slot)),
                         ),
                     )
                 })
@@ -1678,7 +1726,7 @@ pub fn run_gym_command(cfg: &GymRunConfig) -> Result<GymSweepReport, GymError> {
                         slot,
                         ConfiguredWorkerClient::SharedStdio(SharedStdioWorkerHandle::new(
                             Arc::clone(&shared_arc),
-                            format!("job{slot}_root"),
+                            sweep_lease.gym_job_root_slot(slot),
                         )),
                     )
                 })
@@ -1744,7 +1792,7 @@ pub fn run_gym_command(cfg: &GymRunConfig) -> Result<GymSweepReport, GymError> {
         let bins_work = Arc::clone(&bins_arc);
         let art_work = Arc::clone(&artifacts_arc);
         let deck_work = Arc::clone(&trace_deck);
-        let use_slot_prefix = share_single_worker || eff_jobs > 1;
+        let lease_work = sweep_lease.clone();
 
         let (final_rep, _returned_workers) = execute_fault_isolated_gym_tasks(
             workers,
@@ -1763,11 +1811,7 @@ pub fn run_gym_command(cfg: &GymRunConfig) -> Result<GymSweepReport, GymError> {
                 let bins_ref = Arc::clone(&bins_work);
                 let art_ref = Arc::clone(&art_work);
                 let deck_ref = Arc::clone(&deck_work);
-                let prefix_opt = Some(if use_slot_prefix {
-                    format!("job{slot}")
-                } else {
-                    format!("ep{}", task.task_id)
-                });
+                let prefix_opt = Some(lease_work.gym_job_slot_prefix(slot));
                 run_on_lab_runtime(async move {
                     let pkt = run_single_gym_task_with_worker(
                         worker,

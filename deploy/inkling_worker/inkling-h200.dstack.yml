@@ -2,10 +2,12 @@ type: task
 name: portia-inkling-h200
 
 # Immutable GHCR image published by `.github/workflows/publish-inkling-worker.yml`.
-# Cartridges and tensors hot-upload via `/blobs/{sha256}` + `reload_cartridge_bundle` (zero baked manifests).
-image: ghcr.io/inanna-malick/portia-inkling-worker:latest
+# Pin `PORTIA_WORKER_IMAGE_TAG` to an explicit commit SHA tag (e.g. `export PORTIA_WORKER_IMAGE_TAG=<7-or-40-hex-sha>`)
+# rather than floating `:latest`. Cartridges and tensors hot-upload via `/blobs/{sha256}` + `reload_cartridge_bundle`.
+image: ghcr.io/inanna-malick/portia-inkling-worker:${{ env.PORTIA_WORKER_IMAGE_TAG }}
 
 env:
+  - PORTIA_WORKER_IMAGE_TAG
   - HF_HOME=/workspace/hf_cache
   - HF_XET_HIGH_PERFORMANCE=1
   - PORTIA_DTYPE=bfloat16

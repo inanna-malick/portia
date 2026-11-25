@@ -10,9 +10,10 @@ use std::path::{Path, PathBuf};
 /// Schema version tag written into imported [`DeepSweTaskManifest`] JSON files.
 pub const DEEPSWE_MANIFEST_SCHEMA_VERSION: &str = "portia-deepswe-manifest-v1";
 
-/// Frozen SHA-256 of `"\n".join(sorted(dev_task_ids))` for the 30-task `DeepSWE v1.1` dev split (`seed = 42`).
+/// Frozen SHA-256 of `"\n".join(sorted(dev_task_ids))` for the repo-disjoint 30-task
+/// `DeepSWE v1.1` dev split (`canonical_deepswe_113_vault()`, `seed = 42`, `0` repo leakage).
 pub const FROZEN_DEEPSWE_DEV30_SHA256: &str =
-    "e09cd82bb8dc646c65532a00e2e551cd6ccd15ae55c7bfb9c532e87a70f1ff16";
+    "02bbdc756141b29f1f2e86cbd8aa86b8e67bdda47f258c28f7a63e6b25641497";
 
 /// Canonical 5-task canary subset covering Python, Rust/TS, and XML repositories (`ADR-04`).
 pub const CANARY_5_TASK_IDS: [&str; 5] = [
@@ -254,17 +255,12 @@ impl DeepSweTaskManifest {
                 .iter()
                 .filter_map(|&cid| self.tasks.iter().find(|t| t.task_id == cid).cloned())
                 .collect(),
-            GymSuiteFilter::Dev30 => {
-                if self.tasks.len() > 30 {
-                    self.tasks
-                        .iter()
-                        .filter(|t| vault.dev_task_ids.contains(&t.task_id))
-                        .cloned()
-                        .collect()
-                } else {
-                    self.tasks.clone()
-                }
-            }
+            GymSuiteFilter::Dev30 => self
+                .tasks
+                .iter()
+                .filter(|t| vault.dev_task_ids.contains(&t.task_id))
+                .cloned()
+                .collect(),
             GymSuiteFilter::Blind83 => {
                 vault.check_blind_vault_guard("blind83", true, unseal_blind_83)?;
                 self.tasks
@@ -282,12 +278,7 @@ impl DeepSweTaskManifest {
                     .collect()
             }
             GymSuiteFilter::SingleTask(target) => {
-                let in_manifest_dev30 = self.tasks.len() <= 30
-                    && self.split_sha256 == FROZEN_DEEPSWE_DEV30_SHA256
-                    && self.tasks.iter().any(|t| &t.task_id == target);
-                if !in_manifest_dev30 {
-                    vault.check_blind_vault_guard(target, false, unseal_blind_83)?;
-                }
+                vault.check_blind_vault_guard(target, false, unseal_blind_83)?;
                 self.tasks
                     .iter()
                     .filter(|t| &t.task_id == target)
@@ -308,6 +299,8 @@ impl DeepSweTaskManifest {
 #[derive(Debug, Deserialize)]
 struct RawSplitsJson {
     dev_task_ids: Vec<String>,
+    #[serde(default)]
+    blind_vault_task_ids: Vec<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -458,50 +451,104 @@ pub fn compute_dev_split_sha256(dev_task_ids: &[String]) -> String {
     hex::encode(Sha256::digest(joined.as_bytes()))
 }
 
-/// Import a `DeepSWE v1.1` checkout directory and split file into a validated [`DeepSweTaskManifest`].
+/// Import a `DeepSWE v1.1` checkout directory (either a 30-task `Dev-30` checkout or a full
+/// 113-task `Dev-30 ⊥ Blind-83` checkout verified against [`canonical_deepswe_113_vault`])
+/// into a validated [`DeepSweTaskManifest`].
 pub fn import_deepswe_manifest(
     deepswe_root: &Path,
     split_json: Option<&Path>,
 ) -> Result<DeepSweTaskManifest, GymManifestError> {
-    let resolved_split_path = match split_json {
-        Some(p) => p.to_path_buf(),
-        None => {
-            let direct = deepswe_root.join("splits.json");
-            if direct.is_file() {
-                direct
-            } else {
-                deepswe_root.join("configs").join("splits.json")
-            }
-        }
-    };
-
-    let raw_splits =
-        std::fs::read_to_string(&resolved_split_path).map_err(|source| GymManifestError::Io {
-            path: resolved_split_path.display().to_string(),
-            source,
-        })?;
-    let parsed_splits: RawSplitsJson =
-        serde_json::from_str(&raw_splits).map_err(|err| GymManifestError::Parse {
-            path: resolved_split_path.display().to_string(),
-            detail: err.to_string(),
-        })?;
-
-    let actual_digest = compute_dev_split_sha256(&parsed_splits.dev_task_ids);
-    if actual_digest != FROZEN_DEEPSWE_DEV30_SHA256 {
-        return Err(GymManifestError::Dev30SplitDigestMismatch {
-            expected: FROZEN_DEEPSWE_DEV30_SHA256.to_string(),
-            actual: actual_digest,
-        });
-    }
-
-    let mut sorted_ids = parsed_splits.dev_task_ids;
-    sorted_ids.sort();
-
+    let vault = canonical_deepswe_113_vault();
     let fallback_tasks_dir = if deepswe_root.join("tasks").is_dir() {
         deepswe_root.join("tasks")
     } else {
         deepswe_root.to_path_buf()
     };
+
+    let resolved_split_path = match split_json {
+        Some(p) => Some(p.to_path_buf()),
+        None => {
+            let direct = deepswe_root.join("splits.json");
+            let nested = deepswe_root.join("configs").join("splits.json");
+            if direct.is_file() {
+                Some(direct)
+            } else if nested.is_file() {
+                Some(nested)
+            } else {
+                None
+            }
+        }
+    };
+
+    let (actual_digest, mut sorted_ids) = if let Some(ref split_path) = resolved_split_path {
+        let raw_splits =
+            std::fs::read_to_string(split_path).map_err(|source| GymManifestError::Io {
+                path: split_path.display().to_string(),
+                source,
+            })?;
+        let parsed_splits: RawSplitsJson =
+            serde_json::from_str(&raw_splits).map_err(|err| GymManifestError::Parse {
+                path: split_path.display().to_string(),
+                detail: err.to_string(),
+            })?;
+
+        let digest = compute_dev_split_sha256(&parsed_splits.dev_task_ids);
+        if digest != FROZEN_DEEPSWE_DEV30_SHA256 {
+            return Err(GymManifestError::Dev30SplitDigestMismatch {
+                expected: FROZEN_DEEPSWE_DEV30_SHA256.to_string(),
+                actual: digest,
+            });
+        }
+
+        let mut ids = parsed_splits.dev_task_ids;
+        if !parsed_splits.blind_vault_task_ids.is_empty() {
+            for bid in parsed_splits.blind_vault_task_ids {
+                if !vault.blind_vault_task_ids.contains(&bid) {
+                    return Err(GymManifestError::InvalidTaskContract {
+                        task_id: bid,
+                        detail: "blind_vault_task_ids entry does not match canonical Blind-83 vault"
+                            .to_string(),
+                    });
+                }
+                ids.push(bid);
+            }
+        } else if vault
+            .blind_vault_task_ids
+            .iter()
+            .all(|bid| fallback_tasks_dir.join(bid).join("task.toml").is_file())
+        {
+            ids.extend(vault.blind_vault_task_ids.iter().cloned());
+        }
+        ids.sort();
+        ids.dedup();
+        (digest, ids)
+    } else {
+        let all_dev_present = vault
+            .dev_task_ids
+            .iter()
+            .all(|did| fallback_tasks_dir.join(did).join("task.toml").is_file());
+        if !all_dev_present {
+            let missing_split = deepswe_root.join("splits.json");
+            let err = std::fs::read_to_string(&missing_split).expect_err("missing splits.json");
+            return Err(GymManifestError::Io {
+                path: missing_split.display().to_string(),
+                source: err,
+            });
+        }
+        let digest = compute_dev_split_sha256(&vault.dev_task_ids);
+        let mut ids = vault.dev_task_ids.clone();
+        if vault
+            .blind_vault_task_ids
+            .iter()
+            .all(|bid| fallback_tasks_dir.join(bid).join("task.toml").is_file())
+        {
+            ids.extend(vault.blind_vault_task_ids.iter().cloned());
+        }
+        ids.sort();
+        ids.dedup();
+        (digest, ids)
+    };
+    sorted_ids.sort();
 
     let mut tasks = Vec::with_capacity(sorted_ids.len());
     for task_id in sorted_ids {
@@ -652,7 +699,9 @@ pub fn import_deepswe_manifest(
     })
 }
 
-/// Load and validate a pre-imported [`DeepSweTaskManifest`] JSON file.
+/// Load and validate a pre-imported [`DeepSweTaskManifest`] JSON file, recomputing task-list
+/// digests and canonical [`canonical_deepswe_113_vault`] membership rather than trusting the
+/// JSON `split_sha256` header string alone.
 pub fn load_gym_manifest_json(path: &Path) -> Result<DeepSweTaskManifest, GymManifestError> {
     let raw = std::fs::read_to_string(path).map_err(|source| GymManifestError::Io {
         path: path.display().to_string(),
@@ -674,8 +723,52 @@ pub fn load_gym_manifest_json(path: &Path) -> Result<DeepSweTaskManifest, GymMan
             filter: "manifest.tasks".to_string(),
         });
     }
+
+    let vault = canonical_deepswe_113_vault();
+    let mut seen_ids = std::collections::BTreeSet::new();
+    let mut all_ids = Vec::with_capacity(manifest.tasks.len());
+    let mut dev_ids_in_manifest = Vec::new();
+
     for task in &manifest.tasks {
         task.validate()?;
+        if !seen_ids.insert(task.task_id.clone()) {
+            return Err(GymManifestError::InvalidTaskContract {
+                task_id: task.task_id.clone(),
+                detail: "duplicate task_id in manifest".to_string(),
+            });
+        }
+        let in_dev = vault.dev_task_ids.contains(&task.task_id);
+        let in_blind = vault.blind_vault_task_ids.contains(&task.task_id);
+        if !in_dev && !in_blind {
+            return Err(GymManifestError::InvalidTaskContract {
+                task_id: task.task_id.clone(),
+                detail: "task_id is not a member of canonical DeepSWE-113 (Dev-30 ∪ Blind-83)"
+                    .to_string(),
+            });
+        }
+        if in_dev {
+            dev_ids_in_manifest.push(task.task_id.clone());
+        }
+        all_ids.push(task.task_id.clone());
     }
+
+    if manifest.tasks.len() == 30 {
+        let recomputed = compute_dev_split_sha256(&all_ids);
+        if recomputed != FROZEN_DEEPSWE_DEV30_SHA256 {
+            return Err(GymManifestError::Dev30SplitDigestMismatch {
+                expected: FROZEN_DEEPSWE_DEV30_SHA256.to_string(),
+                actual: recomputed,
+            });
+        }
+    } else if manifest.tasks.len() > 30 {
+        let recomputed_dev = compute_dev_split_sha256(&dev_ids_in_manifest);
+        if recomputed_dev != FROZEN_DEEPSWE_DEV30_SHA256 {
+            return Err(GymManifestError::Dev30SplitDigestMismatch {
+                expected: FROZEN_DEEPSWE_DEV30_SHA256.to_string(),
+                actual: recomputed_dev,
+            });
+        }
+    }
+
     Ok(manifest)
 }

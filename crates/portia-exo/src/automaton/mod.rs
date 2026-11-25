@@ -587,7 +587,7 @@ impl CoalgebraDomainEnv<InklingExoIsaProtocol> for ExoEpisodeState {
         Some(ReplayFromSnapshotDemand {
             snapshot_id: plan.snapshot_id,
             prefix_unchanged_tokens: plan.prefix_unchanged_tokens,
-            expected_prefix_sha256: None,
+            expected_prefix_sha256: Some(plan.expected_prefix_sha256),
             suffix_spans: plan.suffix_spans,
             save_post_replay_snapshot: Some(post_snap),
         })

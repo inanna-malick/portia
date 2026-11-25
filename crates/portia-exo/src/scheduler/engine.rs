@@ -9,7 +9,8 @@ use super::boot::{
     boot_cached_clone_child, boot_doorway_fresh_child, boot_root_actor_slot,
     build_subagent_charter_with_bpe, count_turn_records_in_tree, encode_plain_internal,
     extract_clause_token_spans, max_next_turn_id_in_tree, prefill_framed_tokens_or_fallback,
-    resolve_fold_pin_cache, validate_disjoint_sibling_leases, DoorwayCharter,
+    resolve_fold_pin_cache, validate_disjoint_fork_leases, validate_disjoint_sibling_leases,
+    AttenuatedChildLease, DoorwayCharter,
 };
 use super::bpe_encoder::PlainBpeEncoder;
 use super::{
@@ -22,14 +23,14 @@ use crate::automaton::{
 };
 use crate::dom::snapshot_cursor::stamp_tail_post_replay_snapshot;
 use crate::dom::{
-    compute_collar4_splice_plan, compute_snapshot_replay_plan, evaluate_fold_program,
-    flatten_token_tape, parse_fold_program, pen_spans_to_replay_spans, ContextNode, ContextTree,
-    TurnRecordNode,
+    compute_collar4_splice_plan, compute_snapshot_replay_plan, compute_token_tape_prefix_sha256,
+    evaluate_fold_program, flatten_token_tape, parse_fold_program, pen_spans_to_replay_spans,
+    ContextNode, ContextTree, TurnRecordNode,
 };
 use crate::error::{HarnessInternalError, ModelVisibleToolError};
 use crate::sandbox::{
     execute_exo_tool_call, GuestExecPort, GuestOp, GuestOpReply, JjSandbox, ObservationBudgeter,
-    MAX_OBSERVATION_BYTES, MAX_SINGLE_READ_LINE_BYTES,
+    PersistedSandboxState, MAX_OBSERVATION_BYTES, MAX_SINGLE_READ_LINE_BYTES,
 };
 use crate::types::{
     normalize_exo_wire_body, ActorId, BashRequest, CommitRequest, EditRequest, EscalateRequest,
@@ -225,6 +226,20 @@ pub struct ActorTurnStreamRecord {
     pub v41_whitened_max_lag4_cos: Option<f32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub l23_clause_attn_mass: Vec<f32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub opcode_logits_13: BTreeMap<ExoChannel, f32>,
+}
+
+/// Sort finite measured `13`-opcode coda logits descending (`(logit_desc, channel_asc)`) and keep top-5 (`M-5a`).
+#[must_use]
+pub fn top5_opcode_logits_from_map(logits: &BTreeMap<ExoChannel, f32>) -> Vec<(ExoChannel, f32)> {
+    let mut finite: Vec<(ExoChannel, f32)> = logits
+        .iter()
+        .filter_map(|(&ch, &val)| val.is_finite().then_some((ch, val)))
+        .collect();
+    finite.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    finite.truncate(5);
+    finite
 }
 
 /// Lifecycle state of an actor node inside [`ActorScheduler`].
@@ -295,6 +310,86 @@ pub struct ActorNodeState {
     pub last_l23_clause_attn_mass: Vec<f32>,
 }
 
+/// Serializable per-actor snapshot persisted across warm `FlightSession` pauses (`R-2`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PersistedActorNodeState {
+    pub id: ActorNodeId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<ActorNodeId>,
+    pub depth: u32,
+    pub kv_slot: KvSlotId,
+    pub fork_kind: ExoForkKind,
+    pub lease: WorkspaceLease,
+    pub episode: ExoEpisodeState,
+    pub status: ActorRunStatus,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inbound_mailbox: Vec<SupervisorMailboxMsg>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_children: Vec<ActorNodeId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub completed_unmerged_children: Vec<(ActorNodeId, RespondRequest, String)>,
+    pub last_rebased_scaffold_commit: String,
+    #[serde(default)]
+    pub supervisor_awake_turn_budget: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charter: Option<DoorwayCharter>,
+    pub replay_tape: EpisodeReplayTape<ExoToolOutcome, ExoEpisodeState>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub last_l23_clause_attn_mass: Vec<f32>,
+}
+
+/// Complete supervision-tree + `JjSandbox` snapshot persisted across warm `FlightSession` pauses (`R-1`, `R-2`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PersistedSchedulerState {
+    pub root_id: ActorNodeId,
+    pub initial_root_episode_state: ExoEpisodeState,
+    pub nodes: BTreeMap<ActorNodeId, PersistedActorNodeState>,
+    pub spawn_order: Vec<ActorNodeId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lru_gpu_slots: Vec<KvSlotId>,
+    pub total_turns_executed: u32,
+    pub sandbox_state: PersistedSandboxState,
+}
+
+/// Deterministically replay an actor [`EpisodeReplayTape`] from its `initial_episode_state` through
+/// the pure `EpisodeStep<InklingExoIsaProtocol, ...>` coalgebra on CPU (`0` GPU / `0` container I/O, `< 2 ms`).
+pub fn replay_episode_tape_on_cpu(
+    initial_episode_state: &ExoEpisodeState,
+    replay_tape: &EpisodeReplayTape<ExoToolOutcome, ExoEpisodeState>,
+    bank_resolution: BankResolutionPolicy,
+) -> Result<(ExoEpisodeState, SessionSummaryReceipt, Vec<EpisodeWireSpan>), RuntimeError> {
+    let tape = flatten_token_tape(&initial_episode_state.context_tree);
+    let boot_tokens: Vec<u32> = tape.spans.into_iter().flat_map(|s| s.token_ids).collect();
+    let initial_prefill = PrefillDemand {
+        requested_bank: CartridgeBank::Base,
+        resolved_bank: bank_resolution.resolve(CartridgeBank::Base),
+        pen: PenOwner::HarnessPen,
+        chunk: LotlNormalizedWireChunk::from_user_prompt_envelope(String::from("<boot>")),
+        token_batches: vec![boot_tokens],
+        kv_disposition: KvPrefillDisposition::AppendIntraTurnKv,
+    };
+    let recorded_turns = replay_tape
+        .0
+        .iter()
+        .filter(|eff| matches!(eff, RecordedEffectReply::GenerateSpan(_)))
+        .count();
+    let ep_cfg = EpisodeConfig {
+        max_turns: recorded_turns,
+        max_tokens_per_turn: 131_072,
+        base_ui_turn_index: usize::try_from(initial_episode_state.epistemic.turns_elapsed)
+            .unwrap_or(usize::MAX),
+        ..EpisodeConfig::default()
+    };
+    let step =
+        EpisodeStep::<InklingExoIsaProtocol, ExoToolOutcome, ExoEpisodeState>::begin_with_bank_resolution(
+            initial_episode_state.clone(),
+            initial_prefill,
+            ep_cfg,
+            bank_resolution,
+        )?;
+    replay_episode_from_tape(step, replay_tape)
+}
+
 /// Terminal, pause, or turn-budget summary returned by [`ActorScheduler::run_until_root_done`].
 #[derive(Debug, Clone)]
 pub struct SchedulerRunReceipt {
@@ -321,38 +416,11 @@ impl SchedulerRunReceipt {
         &self,
         bank_resolution: BankResolutionPolicy,
     ) -> Result<(ExoEpisodeState, SessionSummaryReceipt, Vec<EpisodeWireSpan>), RuntimeError> {
-        let tape = flatten_token_tape(&self.initial_root_episode_state.context_tree);
-        let boot_tokens: Vec<u32> = tape.spans.into_iter().flat_map(|s| s.token_ids).collect();
-        let initial_prefill = PrefillDemand {
-            requested_bank: CartridgeBank::Base,
-            resolved_bank: bank_resolution.resolve(CartridgeBank::Base),
-            pen: PenOwner::HarnessPen,
-            chunk: LotlNormalizedWireChunk::from_user_prompt_envelope(String::from("<boot>")),
-            token_batches: vec![boot_tokens],
-            kv_disposition: KvPrefillDisposition::AppendIntraTurnKv,
-        };
-        let recorded_root_turns = self
-            .root_replay_tape
-            .0
-            .iter()
-            .filter(|eff| matches!(eff, RecordedEffectReply::GenerateSpan(_)))
-            .count();
-        let ep_cfg = EpisodeConfig {
-            max_turns: recorded_root_turns,
-            max_tokens_per_turn: 131_072,
-            base_ui_turn_index: usize::try_from(
-                self.initial_root_episode_state.epistemic.turns_elapsed,
-            )
-            .unwrap_or(usize::MAX),
-            ..EpisodeConfig::default()
-        };
-        let step = EpisodeStep::<InklingExoIsaProtocol, ExoToolOutcome, ExoEpisodeState>::begin_with_bank_resolution(
-            self.initial_root_episode_state.clone(),
-            initial_prefill,
-            ep_cfg,
+        replay_episode_tape_on_cpu(
+            &self.initial_root_episode_state,
+            &self.root_replay_tape,
             bank_resolution,
-        )?;
-        replay_episode_from_tape(step, &self.root_replay_tape)
+        )
     }
 }
 
@@ -863,7 +931,8 @@ fn format_recoverable_fork_error(err: &SchedulerError) -> String {
         SchedulerError::MaxForkFanoutExceeded { .. } | SchedulerError::MaxTreeDepthExceeded { .. } => {
             format!("{err}; reduce subtask fanout/depth or execute the remaining steps directly")
         }
-        SchedulerError::DirtyParentWritableFork { .. } => err.to_string(),
+        SchedulerError::DirtyParentWritableFork { .. }
+        | SchedulerError::LeaseAttenuationViolation { .. } => err.to_string(),
         SchedulerError::UnknownActor { .. }
         | SchedulerError::DeadlockedActors { .. }
         | SchedulerError::IntegrationConflict { .. }
@@ -1113,6 +1182,243 @@ impl<P: GuestExecPort> ActorScheduler<P> {
             turn_records: Vec::new(),
             total_turns_executed: 0,
             turns_at_last_pause: 0,
+            last_checkpoint_pause: None,
+            step_pause_events: Vec::new(),
+            capture_request: CaptureRequest::none(),
+            deflation_vault_dir: None,
+            last_turn_pre_state: None,
+            last_turn_tokens: Vec::new(),
+        })
+    }
+
+    /// Snapshot the full live actor graph, mailboxes, unmerged child queue, causal replay tapes,
+    /// and `JjSandbox` actor workspace metadata for warm `FlightSession` pause/resume (`R-1`, `R-2`).
+    #[must_use]
+    pub fn export_persisted_state(&self) -> PersistedSchedulerState {
+        let mut nodes = BTreeMap::new();
+        for (id, n) in &self.nodes {
+            nodes.insert(
+                id.clone(),
+                PersistedActorNodeState {
+                    id: n.id.clone(),
+                    parent: n.parent.clone(),
+                    depth: n.depth,
+                    kv_slot: n.kv_slot.clone(),
+                    fork_kind: n.fork_kind,
+                    lease: n.lease.clone(),
+                    episode: n.episode.clone(),
+                    status: n.status.clone(),
+                    inbound_mailbox: n.inbound_mailbox.clone(),
+                    active_children: n.active_children.clone(),
+                    completed_unmerged_children: n.completed_unmerged_children.clone(),
+                    last_rebased_scaffold_commit: n.last_rebased_scaffold_commit.clone(),
+                    supervisor_awake_turn_budget: n.supervisor_awake_turn_budget,
+                    charter: n.charter.clone(),
+                    replay_tape: n.replay_tape.clone(),
+                    last_l23_clause_attn_mass: n.last_l23_clause_attn_mass.clone(),
+                },
+            );
+        }
+        PersistedSchedulerState {
+            root_id: self.root_id.clone(),
+            initial_root_episode_state: self.initial_root_episode_state.clone(),
+            nodes,
+            spawn_order: self.spawn_order.clone(),
+            lru_gpu_slots: self.lru_gpu_slots.clone(),
+            total_turns_executed: self.total_turns_executed,
+            sandbox_state: self.sandbox.export_persisted_state(),
+        }
+    }
+
+    /// Rehydrate a complete [`ActorScheduler`] supervision tree (including live child subagents,
+    /// `inbound_mailbox`es, `completed_unmerged_children`, `JjSandbox` actor workspace metadata,
+    /// and Turn-`0..N` causal `replay_tape`s) across warm or cold `FlightSession` pauses (`R-1`, `R-2`).
+    pub async fn resume_persisted_tree<W: WorkerTransport + ?Sized>(
+        worker: &mut W,
+        mut sandbox: JjSandbox<P>,
+        mut persisted: PersistedSchedulerState,
+        config: ActorSchedulerConfig,
+        base_seed: u64,
+        bpe_encoder: Arc<dyn PlainBpeEncoder>,
+        warm_kv_already_live: bool,
+    ) -> Result<Self, SchedulerError> {
+        if !persisted.nodes.contains_key(&persisted.root_id) {
+            return Err(SchedulerError::UnknownActor {
+                actor: persisted.root_id,
+            });
+        }
+        sandbox.restore_persisted_state(persisted.sandbox_state);
+
+        let mut rehydrated_nodes: BTreeMap<ActorNodeId, ActorNodeState> = BTreeMap::new();
+        let mut live_slots: Vec<KvSlotId> = Vec::new();
+
+        for (node_id, mut pn) in persisted.nodes {
+            let resolved_slot = config.resolve_actor_kv_slot(&node_id);
+            pn.kv_slot = resolved_slot.clone();
+            pn.episode.apply_resource_profile(&config.resource_profile);
+            infer_goal_clause_spans_if_empty(&mut pn.episode, bpe_encoder.as_ref());
+
+            let collapsible = count_turn_records_in_tree(&pn.episode.context_tree);
+            let max_next_turn_id = max_next_turn_id_in_tree(&pn.episode.context_tree);
+            pn.episode.epistemic.collapsible_turns = collapsible;
+            pn.episode.epistemic.turns_elapsed = pn
+                .episode
+                .epistemic
+                .turns_elapsed
+                .max(collapsible)
+                .max(max_next_turn_id);
+            pn.episode.epistemic.has_writable_paths = pn.lease.has_writable_paths();
+            if sandbox.select_actor(node_id.actor_id()).is_ok() {
+                pn.episode.epistemic.sealed_checkpoints_available =
+                    sandbox.rewindable_checkpoints_count();
+            }
+
+            let is_actor_terminal = matches!(
+                pn.status,
+                ActorRunStatus::Completed { .. }
+                    | ActorRunStatus::Escalated { .. }
+                    | ActorRunStatus::Cancelled
+            );
+
+            if !is_actor_terminal {
+                live_slots.push(resolved_slot.clone());
+                worker.select_kv_slot(resolved_slot.as_str());
+                let probe_opt = if warm_kv_already_live {
+                    Some(worker.clone_kv_slot_with_role(
+                        resolved_slot.as_str(),
+                        resolved_slot.as_str(),
+                        None,
+                        Vec::new(),
+                    )?)
+                } else {
+                    None
+                };
+
+                let initial_tape_total = flatten_token_tape(&pn.episode.context_tree).total_tokens;
+                let use_warm_kv = probe_opt.as_ref().is_some_and(|probe| {
+                    probe.existed && probe.seq_len > 0 && probe.seq_len <= initial_tape_total
+                });
+
+                if !use_warm_kv {
+                    crate::dom::snapshot_cursor::clear_all_tree_snapshots(
+                        &mut pn.episode.context_tree,
+                    );
+                    pn.episode.epistemic.pending_kv_rollback = false;
+                    pn.episode.epistemic.pending_kv_splice = None;
+                    pn.episode.epistemic.pending_snapshot_replay = None;
+                }
+
+                let tape = flatten_token_tape(&pn.episode.context_tree);
+                let coalesced_spans = coalesce_replay_spans(&tape.spans);
+                pn.episode.epistemic.context_pressure = classify_context_pressure(
+                    tape.total_tokens,
+                    pn.episode.epistemic.turns_elapsed,
+                    pn.episode.epistemic.collapsible_turns,
+                    pn.episode.epistemic.consecutive_folds,
+                    config.soft_fold_context_tokens,
+                    config.hard_fold_context_tokens,
+                );
+
+                if let Some(probe) = probe_opt.filter(|_| use_warm_kv) {
+                    if probe.seq_len < tape.total_tokens {
+                        let tail_spans = slice_replay_spans_from_token_offset(
+                            &coalesced_spans,
+                            probe.seq_len,
+                        );
+                        for span in &tail_spans {
+                            prefill_replay_span_or_fallback(
+                                worker,
+                                span,
+                                KvPrefillDisposition::AppendIntraTurnKv,
+                            )?;
+                        }
+                    }
+                } else {
+                    worker.reset_session()?;
+                    for (idx, span) in coalesced_spans.iter().enumerate() {
+                        let disp = if idx == 0 {
+                            KvPrefillDisposition::ResetSessionKv
+                        } else {
+                            KvPrefillDisposition::AppendIntraTurnKv
+                        };
+                        prefill_replay_span_or_fallback(worker, span, disp)?;
+                    }
+                }
+            }
+
+            rehydrated_nodes.insert(
+                node_id,
+                ActorNodeState {
+                    id: pn.id,
+                    parent: pn.parent,
+                    depth: pn.depth,
+                    kv_slot: pn.kv_slot,
+                    fork_kind: pn.fork_kind,
+                    lease: pn.lease,
+                    episode: pn.episode,
+                    status: pn.status,
+                    inbound_mailbox: pn.inbound_mailbox,
+                    active_children: pn.active_children,
+                    completed_unmerged_children: pn.completed_unmerged_children,
+                    last_rebased_scaffold_commit: pn.last_rebased_scaffold_commit,
+                    supervisor_awake_turn_budget: pn.supervisor_awake_turn_budget,
+                    charter: pn.charter,
+                    boot_splice_outcome: None,
+                    cycle_detector: TurnCycleDetector::default(),
+                    replay_tape: pn.replay_tape,
+                    last_l23_clause_attn_mass: pn.last_l23_clause_attn_mass,
+                },
+            );
+        }
+
+        let _ = sandbox.select_actor(persisted.root_id.actor_id());
+        let max_gpu = config.max_concurrent_gpu_slots.max(1);
+        let mut lru_gpu_slots: Vec<KvSlotId> = persisted
+            .lru_gpu_slots
+            .into_iter()
+            .map(|s| {
+                rehydrated_nodes
+                    .values()
+                    .find(|n| n.kv_slot == s)
+                    .map_or(s, |n| n.kv_slot.clone())
+            })
+            .filter(|s| live_slots.contains(s))
+            .collect();
+        for ls in live_slots {
+            if !lru_gpu_slots.contains(&ls) {
+                lru_gpu_slots.push(ls);
+            }
+        }
+        if lru_gpu_slots.is_empty() {
+            lru_gpu_slots.push(config.resolve_actor_kv_slot(&persisted.root_id));
+        }
+        lru_gpu_slots.truncate(max_gpu);
+        worker.page_inactive_slots(lru_gpu_slots.clone())?;
+
+        persisted
+            .initial_root_episode_state
+            .apply_resource_profile(&config.resource_profile);
+
+        let mut spawn_order = persisted.spawn_order;
+        for id in rehydrated_nodes.keys() {
+            if !spawn_order.contains(id) {
+                spawn_order.push(id.clone());
+            }
+        }
+
+        Ok(Self {
+            config,
+            base_seed,
+            root_id: persisted.root_id,
+            initial_root_episode_state: persisted.initial_root_episode_state,
+            sandbox,
+            bpe_encoder,
+            nodes: rehydrated_nodes,
+            spawn_order,
+            lru_gpu_slots,
+            turn_records: Vec::new(),
+            total_turns_executed: persisted.total_turns_executed,
+            turns_at_last_pause: persisted.total_turns_executed,
             last_checkpoint_pause: None,
             step_pause_events: Vec::new(),
             capture_request: CaptureRequest::none(),
@@ -1792,6 +2098,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
         let (
             parent_depth,
             parent_slot,
+            parent_lease,
             parent_posture,
             parent_turns_elapsed,
             parent_role_stance,
@@ -1809,6 +2116,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
             (
                 parent.depth,
                 parent.kv_slot.clone(),
+                parent.lease.clone(),
                 parent.episode.epistemic.posture,
                 parent.episode.epistemic.turns_elapsed,
                 parent.episode.epistemic.role_stance,
@@ -1820,18 +2128,6 @@ impl<P: GuestExecPort> ActorScheduler<P> {
             )
         };
 
-        // Root Approach C: allow `0`-owned-path `Reviewer` forks while `is_dirty()`, while
-        // rejecting writable non-`Reviewer` subtasks until verified or committed.
-        if parent_posture.is_dirty()
-            && subtasks
-                .iter()
-                .any(|sub| sub.role_stance != ExoRoleStance::Reviewer)
-        {
-            return Err(SchedulerError::DirtyParentWritableFork {
-                posture: parent_posture,
-            });
-        }
-
         let requested_depth = parent_depth.saturating_add(1);
         if requested_depth > self.config.max_tree_depth {
             return Err(SchedulerError::MaxTreeDepthExceeded {
@@ -1840,15 +2136,18 @@ impl<P: GuestExecPort> ActorScheduler<P> {
             });
         }
 
-        // Resolve child IDs & leases, checking duplicates and pairwise disjointness across siblings.
+        // Resolve child IDs & monotonically attenuated leases (`child ⊆ parent.lease`), checking
+        // duplicates and pairwise disjointness across existing and newly requested siblings.
         let mut planned_children: Vec<(ActorNodeId, WorkspaceLease, SubtaskSpec)> =
             Vec::with_capacity(subtasks.len());
-        let mut lease_check_list: Vec<(ActorNodeId, WorkspaceLease)> = Vec::new();
+        let mut existing_lease_list: Vec<(ActorNodeId, WorkspaceLease)> = Vec::new();
+        let mut new_lease_list: Vec<(ActorNodeId, WorkspaceLease)> =
+            Vec::with_capacity(subtasks.len());
         let mut existing_sibling_prefix_sets: Vec<OwnedPathSet> = Vec::new();
 
         for existing_cid in &existing_active_children {
             if let Some(existing_node) = self.nodes.get(existing_cid) {
-                lease_check_list.push((existing_cid.clone(), existing_node.lease.clone()));
+                existing_lease_list.push((existing_cid.clone(), existing_node.lease.clone()));
                 if matches!(existing_node.lease.owned_paths, OwnedPathSet::Prefixes(_)) {
                     existing_sibling_prefix_sets.push(existing_node.lease.owned_paths.clone());
                 }
@@ -1863,28 +2162,20 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                 return Err(SchedulerError::DuplicateActor { actor: child_id });
             }
 
-            let is_reviewer = sub.role_stance == ExoRoleStance::Reviewer;
-            let effective_owned = if is_reviewer {
-                OwnedPathSet::Prefixes(BTreeSet::new())
-            } else {
-                sub.owned_paths.clone()
-            };
-            let lease_for_disjoint_check = WorkspaceLease {
-                actor_id: child_id.actor_id().clone(),
-                owned_paths: effective_owned.clone(),
-                read_only: is_reviewer,
-            };
-            lease_check_list.push((child_id.clone(), lease_for_disjoint_check));
-
-            let runtime_lease = WorkspaceLease {
-                actor_id: child_id.actor_id().clone(),
-                owned_paths: effective_owned,
-                read_only: false,
-            };
+            let attenuated = AttenuatedChildLease::for_fork_subtask(
+                parent_id,
+                &parent_lease,
+                parent_posture,
+                &child_id,
+                sub.role_stance,
+                &sub.owned_paths,
+            )?;
+            let runtime_lease = attenuated.into_lease();
+            new_lease_list.push((child_id.clone(), runtime_lease.clone()));
             planned_children.push((child_id, runtime_lease, sub.clone()));
         }
 
-        validate_disjoint_sibling_leases(fork_req.kind, &lease_check_list)?;
+        validate_disjoint_fork_leases(fork_req.kind, &existing_lease_list, &new_lease_list)?;
 
         let parent_scaffold_commit = self
             .sandbox
@@ -2623,6 +2914,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
         let visit41_anchor_id = raw_span_out.visit41_anchor_id;
         let v41_whitened_max_lag4_cos = raw_span_out.v41_whitened_max_lag4_cos;
         let l23_clause_attn_mass = raw_span_out.l23_clause_attn_mass.clone();
+        let opcode_logits_13 = raw_span_out.opcode_logits_13.clone();
         let raw_thinking_truncated = raw_span_out.thinking_truncated;
         let raw_seq_len_after = raw_span_out.seq_len_after;
         let raw_span_out_for_tape = raw_span_out.clone();
@@ -2927,7 +3219,9 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                                 ReplayFromSnapshotDemand {
                                     snapshot_id: replay_plan.snapshot_id,
                                     prefix_unchanged_tokens: replay_plan.prefix_unchanged_tokens,
-                                    expected_prefix_sha256: None,
+                                    expected_prefix_sha256: Some(
+                                        replay_plan.expected_prefix_sha256,
+                                    ),
                                     suffix_spans: replay_plan.suffix_spans,
                                     save_post_replay_snapshot: Some(rewind_snap),
                                 },
@@ -2962,13 +3256,17 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                                 .iter()
                                 .map(|s| s.token_ids.len())
                                 .sum();
+                            let expected_sha = compute_token_tape_prefix_sha256(
+                                &rewound_tree,
+                                splice_plan.wire_spec.prefix_unchanged_tokens,
+                            );
                             replay_for_tape = Some((
                                 ReplayFromSnapshotDemand {
                                     snapshot_id: fallback_snap.clone(),
                                     prefix_unchanged_tokens: splice_plan
                                         .wire_spec
                                         .prefix_unchanged_tokens,
-                                    expected_prefix_sha256: None,
+                                    expected_prefix_sha256: Some(expected_sha),
                                     suffix_spans: splice_plan.replacement_spans,
                                     save_post_replay_snapshot: Some(rewind_snap),
                                 },
@@ -3025,7 +3323,8 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                         | SchedulerError::DuplicateActor { .. }
                         | SchedulerError::MaxForkFanoutExceeded { .. }
                         | SchedulerError::MaxTreeDepthExceeded { .. }
-                        | SchedulerError::DirtyParentWritableFork { .. }),
+                        | SchedulerError::DirtyParentWritableFork { .. }
+                        | SchedulerError::LeaseAttenuationViolation { .. }),
                     ) => (
                         Some(call_val),
                         ExoToolOutcome::ModelError {
@@ -3084,8 +3383,16 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                     break;
                 }
 
-                // Validate `grant_paths` disjointness before mutating any leases or mailboxes!
+                // Validate monotonic `grant_paths` attenuation (`child ⊆ parent.lease`,
+                // `!parent_posture.is_dirty()`, non-`Reviewer`) and sibling disjointness before
+                // mutating any leases or mailboxes!
                 if target_err.is_none() && !msg_req.grant_paths.is_empty() {
+                    let (parent_lease, parent_posture) = {
+                        let Some(pnode) = self.nodes.get(&actor_id) else {
+                            return Err(SchedulerError::UnknownActor { actor: actor_id });
+                        };
+                        (pnode.lease.clone(), pnode.episode.epistemic.posture)
+                    };
                     let mut updated_leases: Vec<(ActorNodeId, WorkspaceLease)> = Vec::new();
                     let mut fork_kind = ExoForkKind::Subtasks;
                     for sib_id in &active_children {
@@ -3093,41 +3400,58 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                             continue;
                         };
                         fork_kind = sib_node.fork_kind;
-                        let mut next_lease = sib_node.lease.clone();
-                        if resolved_targets.contains(sib_id) {
-                            next_lease.read_only = false;
-                            match &mut next_lease.owned_paths {
-                                OwnedPathSet::Unrestricted => {}
-                                OwnedPathSet::Prefixes(set) => {
-                                    for p in &msg_req.grant_paths {
-                                        set.insert(p.clone());
+                        let next_lease = if resolved_targets.contains(sib_id) {
+                            match AttenuatedChildLease::for_subagent_grant(
+                                &actor_id,
+                                &parent_lease,
+                                parent_posture,
+                                sib_id,
+                                sib_node.episode.epistemic.role_stance,
+                                &sib_node.lease,
+                                &msg_req.grant_paths,
+                            ) {
+                                Ok(att) => att.into_lease(),
+                                Err(
+                                    att_err @ (SchedulerError::LeaseAttenuationViolation { .. }
+                                    | SchedulerError::DirtyParentWritableFork { .. }),
+                                ) => {
+                                    target_err =
+                                        Some(ModelVisibleToolError::SupervisionRejected {
+                                            tool: ExoChannel::MsgSubagent.as_str().to_string(),
+                                            detail: att_err.to_string(),
+                                        });
+                                    break;
+                                }
+                                Err(other) => return Err(other),
+                            }
+                        } else {
+                            sib_node.lease.clone()
+                        };
+                        updated_leases.push((sib_id.clone(), next_lease));
+                    }
+                    if target_err.is_none() {
+                        match validate_disjoint_sibling_leases(fork_kind, &updated_leases) {
+                            Ok(()) => {
+                                for (sib_id, next_lease) in updated_leases {
+                                    self.sandbox
+                                        .set_actor_lease(sib_id.actor_id(), next_lease.clone())?;
+                                    if let Some(sib_node) = self.nodes.get_mut(&sib_id) {
+                                        sib_node.episode.epistemic.has_writable_paths =
+                                            next_lease.has_writable_paths();
+                                        sib_node.lease = next_lease;
                                     }
                                 }
                             }
-                        }
-                        updated_leases.push((sib_id.clone(), next_lease));
-                    }
-                    match validate_disjoint_sibling_leases(fork_kind, &updated_leases) {
-                        Ok(()) => {
-                            for (sib_id, next_lease) in updated_leases {
-                                self.sandbox
-                                    .set_actor_lease(sib_id.actor_id(), next_lease.clone())?;
-                                if let Some(sib_node) = self.nodes.get_mut(&sib_id) {
-                                    sib_node.episode.epistemic.has_writable_paths =
-                                        next_lease.has_writable_paths();
-                                    sib_node.lease = next_lease;
-                                }
+                            Err(SchedulerError::OverlappingOwnedPaths { left, right, path }) => {
+                                target_err = Some(ModelVisibleToolError::SupervisionRejected {
+                                    tool: ExoChannel::MsgSubagent.as_str().to_string(),
+                                    detail: format!(
+                                        "`grant_paths` creates overlapping `owned_paths` between `{left}` and `{right}` on `{path}`"
+                                    ),
+                                });
                             }
+                            Err(other) => return Err(other),
                         }
-                        Err(SchedulerError::OverlappingOwnedPaths { left, right, path }) => {
-                            target_err = Some(ModelVisibleToolError::SupervisionRejected {
-                                tool: ExoChannel::MsgSubagent.as_str().to_string(),
-                                detail: format!(
-                                    "`grant_paths` creates overlapping `owned_paths` between `{left}` and `{right}` on `{path}`"
-                                ),
-                            });
-                        }
-                        Err(other) => return Err(other),
                     }
                 }
 
@@ -3615,6 +3939,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
             visit41_anchor_id,
             v41_whitened_max_lag4_cos,
             l23_clause_attn_mass,
+            opcode_logits_13,
         });
 
         if let Some(resp_req) = defer_parent_integration {
@@ -4236,7 +4561,9 @@ mod tests {
         let enc: Arc<dyn PlainBpeEncoder> = Arc::new(BytePlusOneBpeEncoder);
 
         let sb0 = JjSandbox::init_or_attach(
-            InProcessGuestPort::new(tmp.path()),
+            InProcessGuestPort::new(
+                crate::sandbox::DisposableSandboxDir::from_tempdir(&tmp).unwrap(),
+            ),
             WorkspaceLease::default(),
         )
         .await
@@ -4271,7 +4598,9 @@ mod tests {
         let mut dangling_active = persisted.clone();
         dangling_active.epistemic.active_children = 2;
         let sb_d1 = JjSandbox::init_or_attach(
-            InProcessGuestPort::new(tmp.path()),
+            InProcessGuestPort::new(
+                crate::sandbox::DisposableSandboxDir::from_tempdir(&tmp).unwrap(),
+            ),
             WorkspaceLease::default(),
         )
         .await
@@ -4297,7 +4626,9 @@ mod tests {
         let mut dangling_susp = persisted.clone();
         dangling_susp.epistemic.has_suspended_children = true;
         let sb_d2 = JjSandbox::init_or_attach(
-            InProcessGuestPort::new(tmp.path()),
+            InProcessGuestPort::new(
+                crate::sandbox::DisposableSandboxDir::from_tempdir(&tmp).unwrap(),
+            ),
             WorkspaceLease::default(),
         )
         .await
@@ -4326,7 +4657,9 @@ mod tests {
             ..ResumeProbeWorker::default()
         };
         let sb_err = JjSandbox::init_or_attach(
-            InProcessGuestPort::new(tmp.path()),
+            InProcessGuestPort::new(
+                crate::sandbox::DisposableSandboxDir::from_tempdir(&tmp).unwrap(),
+            ),
             WorkspaceLease::default(),
         )
         .await
@@ -4350,7 +4683,9 @@ mod tests {
         let expected_tokens = flatten_token_tape(&persisted.context_tree).total_tokens;
         let mut restarted_worker = ResumeProbeWorker::default();
         let sb_cold = JjSandbox::init_or_attach(
-            InProcessGuestPort::new(tmp.path()),
+            InProcessGuestPort::new(
+                crate::sandbox::DisposableSandboxDir::from_tempdir(&tmp).unwrap(),
+            ),
             WorkspaceLease::default(),
         )
         .await
@@ -4419,7 +4754,9 @@ mod tests {
             .push(build_read_span_output(enc.as_ref()));
 
         let sb_drift = JjSandbox::init_or_attach(
-            InProcessGuestPort::new(tmp.path()),
+            InProcessGuestPort::new(
+                crate::sandbox::DisposableSandboxDir::from_tempdir(&tmp).unwrap(),
+            ),
             WorkspaceLease::default(),
         )
         .await

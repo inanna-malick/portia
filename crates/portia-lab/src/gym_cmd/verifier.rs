@@ -426,6 +426,41 @@ pub async fn preflight_gym_containers(
     for task in selected_tasks {
         task.validate()?;
 
+        let resolved_tests = eff_tasks_dir
+            .as_deref()
+            .and_then(|root| resolve_deepswe_task_tests_dir(root, &task.task_id));
+
+        if resolved_tests.is_none() {
+            if let Some(explicit_dir) = deepswe_tasks_dir.filter(|p| !p.as_os_str().is_empty()) {
+                return Err(GymVerifierError::ContainerExec {
+                    task_id: task.task_id.clone(),
+                    detail: format!(
+                        "Episode-0 preflight failed: `--deepswe-tasks-dir {}` contains neither `{}/tests` nor `tasks/{}/tests`",
+                        explicit_dir.display(),
+                        task.task_id,
+                        task.task_id
+                    ),
+                }
+                .into());
+            }
+            if task
+                .verifier_image
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none()
+            {
+                return Err(GymVerifierError::ContainerExec {
+                    task_id: task.task_id.clone(),
+                    detail: format!(
+                        "Episode-0 preflight failed: verifier_image is None for {:?} and neither `--deepswe-tasks-dir` nor `PORTIA_DEEPSWE_TASKS_DIR` resolved `{}/tests` (refusing to fall back to agent task_image {:?})",
+                        task.task_id, task.task_id, task.task_image
+                    ),
+                }
+                .into());
+            }
+        }
+
         if !verified_images.contains(&task.task_image) {
             match docker_image_exists_locally(&task.task_image).await {
                 Ok(true) => {
@@ -508,40 +543,14 @@ pub async fn preflight_gym_containers(
                 }
             }
             None => {
-                let probe_status = Command::new("docker")
-                    .args([
-                        "run",
-                        "--rm",
-                        "--network",
-                        "none",
-                        "--entrypoint",
-                        "/bin/bash",
-                        &task.task_image,
-                        "-c",
-                        "test -f /tests/test.sh",
-                    ])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()
-                    .await
-                    .map_err(|err| GymVerifierError::ContainerExec {
-                        task_id: task.task_id.clone(),
-                        detail: format!(
-                            "Episode-0 preflight failed probing /tests/test.sh in {:?}: {err}",
-                            task.task_image
-                        ),
-                    })?;
-                if !probe_status.success() {
-                    return Err(GymVerifierError::ContainerExec {
-                        task_id: task.task_id.clone(),
-                        detail: format!(
-                            "Episode-0 preflight failed: verifier_image is None, task_image {:?} has no `/tests/test.sh`, and neither `--deepswe-tasks-dir` nor `PORTIA_DEEPSWE_TASKS_DIR` resolved `{}/tests`",
-                            task.task_image, task.task_id
-                        ),
-                    }
-                    .into());
+                return Err(GymVerifierError::ContainerExec {
+                    task_id: task.task_id.clone(),
+                    detail: format!(
+                        "Episode-0 preflight failed: verifier_image is None for {:?} and neither `--deepswe-tasks-dir` nor `PORTIA_DEEPSWE_TASKS_DIR` resolved `{}/tests` (refusing to fall back to agent task_image {:?})",
+                        task.task_id, task.task_id, task.task_image
+                    ),
                 }
+                .into());
             }
         }
     }
@@ -572,18 +581,30 @@ pub async fn run_separate_verifier_container_with_tasks_dir(
         });
     }
 
-    let mut effective_image = task
-        .verifier_image
-        .clone()
-        .unwrap_or_else(|| task.base_task_image.clone());
+    let resolved_tests_dir = resolve_effective_deepswe_tasks_dir(deepswe_tasks_dir)
+        .and_then(|tasks_root| resolve_deepswe_task_tests_dir(&tasks_root, &task.task_id));
 
-    if let Some(tasks_root) = resolve_effective_deepswe_tasks_dir(deepswe_tasks_dir) {
-        if let Some(candidate_tests) = resolve_deepswe_task_tests_dir(&tasks_root, &task.task_id) {
-            effective_image =
-                ensure_cached_verifier_image(&task.task_id, &task.base_task_image, &candidate_tests)
-                    .await?;
+    let effective_image = if let Some(candidate_tests) = resolved_tests_dir {
+        ensure_cached_verifier_image(&task.task_id, &task.base_task_image, &candidate_tests).await?
+    } else {
+        match task
+            .verifier_image
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(v_img) => v_img.to_owned(),
+            None => {
+                return Err(GymVerifierError::ContainerExec {
+                    task_id: task.task_id.clone(),
+                    detail: format!(
+                        "verifier_image is None for {:?} and neither `--deepswe-tasks-dir` nor `PORTIA_DEEPSWE_TASKS_DIR` resolved `{}/tests` (refusing to fall back to agent base_task_image {:?})",
+                        task.task_id, task.task_id, task.base_task_image
+                    ),
+                });
+            }
         }
-    }
+    };
 
     let staging = tempfile::tempdir().map_err(|err| GymVerifierError::ContainerExec {
         task_id: task.task_id.clone(),

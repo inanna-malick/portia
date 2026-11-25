@@ -88,6 +88,8 @@ struct SurgicalMockWorker {
     sidecar_captures: Vec<(String, usize, usize)>,
     turns: VecDeque<PlannedTurn>,
     planned_siblings: Vec<(ExoChannel, String, String)>,
+    next_opcode_logits_13: BTreeMap<ExoChannel, f32>,
+    fail_next_replay_from_snapshot: bool,
 }
 
 impl SurgicalMockWorker {
@@ -309,7 +311,7 @@ impl WorkerTransport for SurgicalMockWorker {
         _capture: &CaptureRequest,
     ) -> RuntimeResult<GeneratedSpanOutcome> {
         let planned = self.turns.pop_front().expect("queued mock turn");
-        let out = Self::build_turn_output(
+        let mut out = Self::build_turn_output(
             &spec,
             planned.channel,
             planned.thinking_md,
@@ -318,6 +320,9 @@ impl WorkerTransport for SurgicalMockWorker {
             planned.clause_masses,
             None,
         );
+        if !self.next_opcode_logits_13.is_empty() {
+            out.opcode_logits_13 = std::mem::take(&mut self.next_opcode_logits_13);
+        }
         *self
             .prefills_by_slot
             .entry(self.active_slot.clone())
@@ -332,6 +337,15 @@ impl WorkerTransport for SurgicalMockWorker {
         suffix_spans: Vec<ReplaySuffixSpan>,
         _save_post_replay_snapshot: Option<SnapshotId>,
     ) -> RuntimeResult<ReplayedSnapshotOutcome> {
+        if self.fail_next_replay_from_snapshot {
+            self.fail_next_replay_from_snapshot = false;
+            return Err(portia_runtime::RuntimeError::WorkerFatal(
+                portia_runtime::WorkerFatalError::RemoteWorkerError {
+                    message: "snapshot_evicted_or_prefix_diverged: simulated evicted snapshot"
+                        .to_string(),
+                },
+            ));
+        }
         let suffix_len: usize = suffix_spans.iter().map(|s| s.token_ids.len()).sum();
         self.replayed_snapshots
             .push((snapshot_id.clone(), prefix_unchanged_tokens));
@@ -453,8 +467,10 @@ async fn preinit_preserves_gitignored_caches_and_renamed_files_survive_patch_exp
     std::fs::write(repo.join("untracked_scratch.txt"), "must be removed\n")
         .expect("write untracked");
 
+    let disposable_repo = portia_exo::DisposableSandboxDir::in_tempdir(&tmp, &repo)
+        .expect("disposable repo");
     let reset_rev =
-        reset_local_git_workspace_to_base_rev(&repo, &base_rev).expect("reset without -x");
+        reset_local_git_workspace_to_base_rev(&disposable_repo, &base_rev).expect("reset without -x");
     assert_eq!(reset_rev, base_rev);
     assert!(
         !repo.join("untracked_scratch.txt").exists(),
@@ -561,9 +577,14 @@ async fn flight_session_lifecycle_breakpoints_ekg_fork_bisect_deflate_clean_slot
     run_git(&ws, &["commit", "-q", "-m", "initial passing commit"]);
     let base_rev = run_git(&ws, &["rev-parse", "HEAD"]);
 
-    let sandbox = JjSandbox::init_or_attach(InProcessGuestPort::new(&ws), WorkspaceLease::default())
-        .await
-        .expect("init colocated JjSandbox");
+    let sandbox = JjSandbox::init_or_attach(
+        InProcessGuestPort::new(
+            portia_exo::DisposableSandboxDir::in_tempdir(&tmp, &ws).expect("disposable ws"),
+        ),
+        WorkspaceLease::default(),
+    )
+    .await
+    .expect("init colocated JjSandbox");
 
     let edit_to = |val: &str| {
         serde_json::to_string(&EditRequest {
@@ -760,11 +781,13 @@ async fn flight_session_lifecycle_breakpoints_ekg_fork_bisect_deflate_clean_slot
             .is_symlink(),
         "fork_flight_branch_at_turn must preserve workspace symlinks without `cp -a`"
     );
+    let expected_parent_root_slot = session.state.root_kv_slot().as_str().to_owned();
+    assert!(!session.state.kv_slot_prefix.contains('_'));
     assert!(
         worker
             .cloned_slots
             .iter()
-            .any(|(src, dst)| src == "flight_s1_root" && dst == "flight_alt-clean_root"),
+            .any(|(src, dst)| src == &expected_parent_root_slot && dst == &fork_rec.child_kv_slot),
         "fork must clone parent root_kv_slot into child_kv_slot"
     );
 
@@ -821,11 +844,13 @@ async fn flight_session_lifecycle_breakpoints_ekg_fork_bisect_deflate_clean_slot
         let bytes = std::fs::read(card_path).expect("read rendered card png");
         assert!(bytes.starts_with(&PNG_MAGIC), "{} must be valid PNG", card_path.display());
     }
+    let expected_cap_slot = format!("{}_xray_cap_t1", session.state.kv_slot_prefix);
     assert!(
         worker
             .slot_events
             .windows(2)
-            .any(|w| w[0] == "select:flight_s1_xray_cap_t1" && w[1] == "reset:flight_s1_xray_cap_t1"),
+            .any(|w| w[0] == format!("select:{expected_cap_slot}")
+                && w[1] == format!("reset:{expected_cap_slot}")),
         "P3 §1.3: xray_flight_at_turn MUST select an isolated capture slot and reset_session() before prefilling 0..L_pre, got {:?}",
         worker.slot_events
     );
@@ -833,10 +858,10 @@ async fn flight_session_lifecycle_breakpoints_ekg_fork_bisect_deflate_clean_slot
     let (cap_slot_name, cap_prefix_toks, cap_turn_toks) = &worker.sidecar_captures[0];
     let root_slot_toks = worker
         .prefills_by_slot
-        .get("flight_s1_root")
+        .get(&expected_parent_root_slot)
         .copied()
         .unwrap_or(0);
-    assert_eq!(cap_slot_name, "flight_s1_xray_cap_t1");
+    assert_eq!(cap_slot_name, &expected_cap_slot);
     assert!(*cap_prefix_toks > 0 && *cap_turn_toks > 0);
     assert!(
         *cap_prefix_toks < root_slot_toks,
@@ -1077,6 +1102,7 @@ fn flight_and_gym_patch_eval_cli_parsing_and_multi_arm_comparison() {
                 salvaged_via_fallback: false,
                 container_removed: true,
                 jj_replay_archive_path: Some(arm_replay),
+                jj_replay_archive_warning: None,
             },
             Some(portia_lab::GymVerifierReceipt {
                 task_id: "bandit-incremental-cache-control".to_string(),
@@ -1651,9 +1677,14 @@ async fn warm_and_cold_flight_resume_preserves_context_tree_checkpoints_and_fail
     run_git(&ws, &["commit", "-q", "-m", "base"]);
     let base_rev = GitCommitSha::try_new(run_git(&ws, &["rev-parse", "HEAD"])).expect("sha");
 
-    let sb = JjSandbox::init_or_attach(InProcessGuestPort::new(&ws), WorkspaceLease::default())
-        .await
-        .expect("init sandbox");
+    let sb = JjSandbox::init_or_attach(
+        InProcessGuestPort::new(
+            portia_exo::DisposableSandboxDir::in_tempdir(&tmp, &ws).expect("disposable ws"),
+        ),
+        WorkspaceLease::default(),
+    )
+    .await
+    .expect("init sandbox");
 
     let bash_ls = serde_json::to_string(&BashRequest {
         cmd: "cat src/val.txt".to_string(),
@@ -1771,7 +1802,10 @@ async fn warm_and_cold_flight_resume_preserves_context_tree_checkpoints_and_fail
         FlightPauseReason::StepSliceCompleted { executed_steps: 2 }
     );
     assert_eq!(session.state.turn_records.len(), 2);
-    assert_eq!(session.state.kv_slot_prefix, "flight_r1");
+    assert!(session.state.kv_slot_prefix.starts_with("f-"));
+    assert!(!session.state.kv_slot_prefix.contains('_'));
+    let initial_kv_prefix = session.state.kv_slot_prefix.clone();
+    let parent_root_slot_str = session.state.root_kv_slot().as_str().to_owned();
 
     // 1. Fail-closed `deflate --at bisect` and `stop --verify` when `test_cmd` is `None` (`0` silent `"true"` fallback!):
     let bisect_err = deflate_flight_at_turn_or_bisect(
@@ -1831,12 +1865,17 @@ async fn warm_and_cold_flight_resume_preserves_context_tree_checkpoints_and_fail
     let reset_events_before = worker
         .slot_events
         .iter()
-        .filter(|e| *e == "reset:flight_r1_root")
+        .filter(|e| *e == &format!("reset:{parent_root_slot_str}"))
         .count();
 
-    let attach_sb = JjSandbox::init_or_attach(InProcessGuestPort::new(&ws), WorkspaceLease::default())
-        .await
-        .expect("re-attach sandbox");
+    let attach_sb = JjSandbox::init_or_attach(
+        InProcessGuestPort::new(
+            portia_exo::DisposableSandboxDir::open_existing(&ws).expect("open disposable ws"),
+        ),
+        WorkspaceLease::default(),
+    )
+    .await
+    .expect("re-attach sandbox");
     let (_sb_after, root_terminal) = resume_root_episode_slice(
         &mut persisted,
         attach_sb,
@@ -1849,13 +1888,13 @@ async fn warm_and_cold_flight_resume_preserves_context_tree_checkpoints_and_fail
     .expect("warm resume_root_episode_slice");
     assert!(root_terminal);
     assert_eq!(
-        persisted.kv_slot_prefix, "flight_r1",
+        persisted.kv_slot_prefix, initial_kv_prefix,
         "kv_slot_prefix MUST remain stable across resume (`0` `_r2` suffix!)"
     );
     let reset_events_after = worker
         .slot_events
         .iter()
-        .filter(|e| *e == "reset:flight_r1_root")
+        .filter(|e| *e == &format!("reset:{parent_root_slot_str}"))
         .count();
     assert_eq!(
         reset_events_after, reset_events_before,
@@ -1915,10 +1954,15 @@ async fn warm_and_cold_flight_resume_preserves_context_tree_checkpoints_and_fail
     else {
         panic!("expected LocalWorkspace");
     };
-    let child_sb =
-        JjSandbox::init_or_attach(InProcessGuestPort::new(child_ws), WorkspaceLease::default())
-            .await
-            .expect("attach child_sb");
+    let child_sb = JjSandbox::init_or_attach(
+        InProcessGuestPort::new(
+            portia_exo::DisposableSandboxDir::open_existing(child_ws)
+                .expect("open child_ws sandbox"),
+        ),
+        WorkspaceLease::default(),
+    )
+    .await
+    .expect("attach child_sb");
     let (_child_sb_after, child_done) = resume_root_episode_slice(
         &mut cold_child,
         child_sb,
@@ -1930,6 +1974,8 @@ async fn warm_and_cold_flight_resume_preserves_context_tree_checkpoints_and_fail
     .await
     .expect("cold resume on forked child");
     assert!(!child_done);
+    assert!(!cold_child.kv_slot_prefix.contains('_'));
+    let child_root_slot_str = cold_child.root_kv_slot().as_str().to_owned();
     assert_eq!(cold_child.turn_records.len(), 2);
     assert_eq!(cold_child.turn_records[1].global_step, 1);
     assert!(
@@ -1940,13 +1986,13 @@ async fn warm_and_cold_flight_resume_preserves_context_tree_checkpoints_and_fail
         worker
             .slot_events
             .iter()
-            .any(|e| e == "reset:flight_cold-child_root"),
+            .any(|e| e == &format!("reset:{child_root_slot_str}")),
         "cold resume (`warm_kv_already_live = false`) must reset_session and replay ContextTree spans via prefill_token_batches"
     );
     assert!(
         worker
             .prefills_by_slot
-            .get("flight_cold-child_root")
+            .get(&child_root_slot_str)
             .copied()
             .unwrap_or(0)
             > 0,
@@ -2008,10 +2054,14 @@ async fn warm_and_cold_flight_resume_preserves_context_tree_checkpoints_and_fail
         "failing closed must not create orphan branch directory"
     );
 
-    let mut local_sb =
-        JjSandbox::init_or_attach(InProcessGuestPort::new(&ws), WorkspaceLease::default())
-            .await
-            .expect("attach local_sb");
+    let mut local_sb = JjSandbox::init_or_attach(
+        InProcessGuestPort::new(
+            portia_exo::DisposableSandboxDir::open_existing(&ws).expect("open disposable ws"),
+        ),
+        WorkspaceLease::default(),
+    )
+    .await
+    .expect("attach local_sb");
     let deflate_err = deflate_flight_at_turn_or_bisect(
         &mut persisted,
         &mut local_sb,
@@ -2044,4 +2094,318 @@ async fn warm_and_cold_flight_resume_preserves_context_tree_checkpoints_and_fail
         xray_err.to_string().contains("root") && xray_err.to_string().contains("impl/parser"),
         "unexpected xray error: {xray_err}"
     );
+}
+
+#[tokio::test]
+async fn disposable_flight_clone_measured_opcode_logits_fork_pause_resume_and_causal_cpu_replay_hold()
+{
+    use clap::Parser;
+    use portia_core::exo::ExoForkKind;
+    use portia_exo::{
+        CommitRequest, DisposableSandboxDir, FlightWorkspaceSource, ForkBootMode, ForkRequest,
+        OwnedPathSet, SubtaskSpec, EXO_SANDBOX_SENTINEL_FILENAME,
+    };
+    use portia_lab::{FlightSubcommand, LabCli, LabCommands};
+
+    // 1. Verify `portia-lab flight start` defaults `unseal_blind_83 = false` and accepts `--unseal-blind-83`:
+    let parsed_default = LabCli::try_parse_from([
+        "portia-lab",
+        "flight",
+        "start",
+        "--run-dir",
+        "/tmp/f1",
+        "--manifest-json",
+        "/tmp/m.json",
+        "--task-id",
+        "httpx-deterministic-cookie-store",
+    ])
+    .expect("parse flight start");
+    match parsed_default.command {
+        LabCommands::Flight {
+            action: FlightSubcommand::Start { unseal_blind_83, .. },
+        } => assert!(!unseal_blind_83),
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    // 2. Operator checkout `operator_repo` has stale `exo_base_rev` + newer HEAD + uncommitted file (`S-1`):
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let operator_repo = tmp.path().join("operator_checkout");
+    std::fs::create_dir_all(operator_repo.join("src")).unwrap();
+    std::fs::write(operator_repo.join("src/val.py"), "VAL = 1\n").unwrap();
+    run_git(&operator_repo, &["init", "-q"]);
+    run_git(&operator_repo, &["add", "."]);
+    run_git(&operator_repo, &["commit", "-q", "-m", "c1"]);
+    let stale_c1 = run_git(&operator_repo, &["rev-parse", "HEAD"]);
+    std::fs::create_dir_all(operator_repo.join(".git/info")).unwrap();
+    std::fs::write(
+        operator_repo.join(".git/info/exo_base_rev"),
+        format!("{stale_c1}\n"),
+    )
+    .unwrap();
+    std::fs::write(operator_repo.join("src/val.py"), "VAL = 10\n").unwrap();
+    run_git(&operator_repo, &["add", "."]);
+    run_git(&operator_repo, &["commit", "-q", "-m", "c2"]);
+    let head_c2 = run_git(&operator_repo, &["rev-parse", "HEAD"]);
+    std::fs::write(operator_repo.join("operator_local.md"), "keep me safe\n").unwrap();
+
+    let run_dir = tmp.path().join("flight_s1_r2");
+    let sandbox_dest = run_dir.join("workspace");
+    let disposable_ws = DisposableSandboxDir::from_flight_workspace_source(
+        &FlightWorkspaceSource::SourceRepoToClone(operator_repo.clone()),
+        &sandbox_dest,
+    )
+    .expect("clone operator repo into disposable sandbox");
+    let base_sha_str =
+        reset_local_git_workspace_to_base_rev(&disposable_ws, "").expect("reset to cloned HEAD");
+    assert_eq!(base_sha_str, head_c2);
+
+    let sb = JjSandbox::init_or_attach(
+        InProcessGuestPort::new(disposable_ws),
+        WorkspaceLease::default(),
+    )
+    .await
+    .expect("init sandbox");
+
+    // 3. Queue Turn 0 (`Fork` with live `opcode_logits_13`), pause while child is live, fork a branch
+    //    whose `replay_from_snapshot` fails (verifying fallback to `reset_session + prefill`), then
+    //    resume multi-actor `FlightSession` with `--directive` (`M-5a`, `R-1`, `R-2`):
+    let mut worker = SurgicalMockWorker {
+        next_opcode_logits_13: BTreeMap::from([
+            (ExoChannel::Fork, 7.25),
+            (ExoChannel::Edit, 2.50),
+            (ExoChannel::Rg, 1.00),
+            (ExoChannel::Read, 0.25),
+            (ExoChannel::Bash, -0.50),
+            (ExoChannel::Respond, -3.00),
+        ]),
+        ..SurgicalMockWorker::default()
+    };
+    worker.turns.push_back(PlannedTurn {
+        channel: ExoChannel::Fork,
+        thinking_md: "Fork child worker to update src/val.py.".to_string(),
+        raw_payload: serde_json::to_string(&ForkRequest {
+            kind: ExoForkKind::Subtasks,
+            subtasks: NonEmptyVec::singleton(SubtaskSpec {
+                name: "impl/worker1".to_string(),
+                role_stance: portia_exo::ExoRoleStance::Implementer,
+                boot_mode: ForkBootMode::DoorwayFresh,
+                owned_paths: OwnedPathSet::Prefixes(std::collections::BTreeSet::from([
+                    WorkspaceRelPath::new("src/val.py").unwrap(),
+                ])),
+                contract: "Set VAL = 42.".to_string(),
+            }),
+        })
+        .unwrap(),
+        v41_cos: 0.12,
+        clause_masses: vec![0.45],
+    });
+    // Child turn 0 (empty `opcode_logits_13` -> zoom card must render `[unavailable]`!):
+    worker.turns.push_back(PlannedTurn {
+        channel: ExoChannel::Edit,
+        thinking_md: "Edit src/val.py.".to_string(),
+        raw_payload: serde_json::to_string(&EditRequest {
+            edits: NonEmptyVec::singleton(SingleFileEdit {
+                path: WorkspaceRelPath::new("src/val.py").unwrap(),
+                old: "VAL = 10".to_string(),
+                new: "VAL = 42".to_string(),
+                replace_all: false,
+            }),
+        })
+        .unwrap(),
+        v41_cos: 0.14,
+        clause_masses: vec![0.44],
+    });
+    worker.turns.push_back(PlannedTurn {
+        channel: ExoChannel::Commit,
+        thinking_md: "Commit child edit.".to_string(),
+        raw_payload: serde_json::to_string(&CommitRequest {
+            message: "set VAL = 42".to_string(),
+            verify_cmd: NonEmptyVec::from_head_tail(
+                "python3".to_string(),
+                ["-c".to_string(), "assert True".to_string()],
+            ),
+        })
+        .unwrap(),
+        v41_cos: 0.15,
+        clause_masses: vec![0.44],
+    });
+    worker.turns.push_back(PlannedTurn {
+        channel: ExoChannel::Respond,
+        thinking_md: "Child complete.".to_string(),
+        raw_payload: serde_json::to_string(&RespondRequest {
+            summary: "VAL = 42".to_string(),
+            changed_paths: vec![WorkspaceRelPath::new("src/val.py").unwrap()],
+        })
+        .unwrap(),
+        v41_cos: 0.11,
+        clause_masses: vec![0.46],
+    });
+    worker.turns.push_back(PlannedTurn {
+        channel: ExoChannel::Python,
+        thinking_md: "Verify integrated child commit.".to_string(),
+        raw_payload: "assert 'VAL = 42' in open('src/val.py').read()\n".to_string(),
+        v41_cos: 0.10,
+        clause_masses: vec![0.50],
+    });
+    worker.turns.push_back(PlannedTurn {
+        channel: ExoChannel::Respond,
+        thinking_md: "All done.".to_string(),
+        raw_payload: serde_json::to_string(&RespondRequest {
+            summary: "Updated VAL = 42.".to_string(),
+            changed_paths: vec![WorkspaceRelPath::new("src/val.py").unwrap()],
+        })
+        .unwrap(),
+        v41_cos: 0.10,
+        clause_masses: vec![0.50],
+    });
+
+    let mut profile = RunResourceProfile::from_preset(HardwareProfilePreset::DeterministicTest);
+    profile.breakpoints = FlightBreakpointPolicy {
+        pause_every_turns: 0,
+        break_on_rut: false,
+        break_on_clause_drop: false,
+        break_on_truncated: false,
+        break_before_respond: false,
+        catastrophe_max_turns: 20,
+        ..FlightBreakpointPolicy::default()
+    };
+    let bpe_enc: Arc<dyn PlainBpeEncoder> = Arc::new(BytePlusOneBpeEncoder);
+    let target = FlightTargetSpec::LocalWorkspace {
+        workspace_root: sandbox_dest.clone(),
+        prompt: "Update VAL to 42.".to_string(),
+        base_git_rev: GitCommitSha::try_new(&base_sha_str).unwrap(),
+        test_cmd: Some(
+            "python3 -c \"import sys; sys.path.insert(0, 'src'); import val; assert val.VAL == 42\""
+                .to_string(),
+        ),
+    };
+
+    let mut session = FlightSession::boot(
+        &run_dir,
+        "f-multi",
+        target,
+        "Update VAL to 42.",
+        "thinkingmachines/Inkling-2-Mini",
+        None,
+        None,
+        TmlReasoningEffort::XHigh099,
+        Some(123),
+        profile,
+        true,
+        &mut worker,
+        sb,
+        bpe_enc.clone(),
+    )
+    .await
+    .expect("boot f-multi");
+
+    // Step 2 turns: Turn 0 (`root` `Fork` with measured logits) + Turn 1 (`impl/worker1` `Edit` with empty logits),
+    // pausing right while `impl/worker1` is still live!
+    session
+        .step_until_pause(&mut worker, Some(2))
+        .await
+        .expect("step 2 turns across Fork");
+    assert_eq!(session.state.turn_records.len(), 2);
+
+    // Check `M-5a` zoom cards: step 0 shows real measured logits (`fork:+7.25`), step 1 shows `[unavailable]`!
+    let card_s0 = render_flight_turn_zoom_card(
+        &session.state,
+        &FlightTurnSelector::GlobalStep(GlobalStep::new(0)),
+    )
+    .expect("zoom s0");
+    assert!(
+        card_s0.contains("top5_opcode_coda_logits=[fork:+7.25, edit:+2.50"),
+        "expected real measured opcode_logits_13 on step 0, got: {card_s0}"
+    );
+    let card_s1 = render_flight_turn_zoom_card(
+        &session.state,
+        &FlightTurnSelector::GlobalStep(GlobalStep::new(1)),
+    )
+    .expect("zoom s1");
+    assert!(
+        card_s1.contains("top5_opcode_coda_logits=[unavailable]"),
+        "expected [unavailable] when opcode_logits_13 is empty (`0` fabricated 4.20), got: {card_s1}"
+    );
+
+    // Check `R-2`: `fork_flight_branch_at_turn` checks `replay_from_snapshot` `Result` and falls back
+    // to `reset_session() + prefill_context_tree_spans` when snapshot was evicted!
+    worker.fail_next_replay_from_snapshot = true;
+    let branch_rec = fork_flight_branch_at_turn(
+        &mut session.state,
+        &FlightTurnSelector::GlobalStep(GlobalStep::new(0)),
+        Some("evicted-snap-branch"),
+        None,
+        Some(&mut worker),
+    )
+    .await
+    .expect("fork_flight_branch_at_turn fallback");
+    assert!(
+        worker
+            .slot_events
+            .iter()
+            .any(|e| e == &format!("reset:{}", branch_rec.child_kv_slot)),
+        "evicted snapshot on fork must trigger reset_session fallback on child_kv_slot"
+    );
+    assert!(
+        worker
+            .prefills_by_slot
+            .get(&branch_rec.child_kv_slot)
+            .copied()
+            .unwrap_or(0)
+            > 0,
+        "evicted snapshot on fork must prefill context tree spans onto child_kv_slot"
+    );
+    drop(session);
+
+    // Reload `FlightSessionState` from disk while child actor `impl/worker1` is active, inject
+    // `--directive`, resume via `resume_persisted_tree`, and run to completion + `stop --verify`!
+    let mut reloaded = portia_lab::FlightSessionState::load(&run_dir).expect("reload f-multi");
+    reloaded.pending_operator_directive =
+        Some("Ensure verification runs cleanly after child merge.".to_string());
+    let reattached_sb = JjSandbox::init_or_attach(
+        InProcessGuestPort::new(
+            DisposableSandboxDir::open_existing(&sandbox_dest).expect("open sandbox_dest"),
+        ),
+        WorkspaceLease::default(),
+    )
+    .await
+    .expect("reattach sandbox");
+    let (_sb_done, root_done) = resume_root_episode_slice(
+        &mut reloaded,
+        reattached_sb,
+        &mut worker,
+        bpe_enc,
+        None,
+        false,
+    )
+    .await
+    .expect("resume multi-actor FlightSession across Fork pause");
+    assert!(root_done, "root must complete after child responds and merges");
+
+    let pkt = stop_flight_session(&mut reloaded, None, Some(&mut worker), true, None, None)
+        .await
+        .expect("stop --verify");
+    assert_eq!(
+        pkt.verifier_receipt.as_ref().map(|v| v.verdict),
+        Some(GymVerifierVerdict::Passed)
+    );
+
+    // `R-1`: `pkt.replay_root_on_cpu(...)` causally replays Turn `0..N` across the paused/resumed flight!
+    let (replayed_root, summary, _) = pkt
+        .replay_root_on_cpu(BankResolutionPolicy::AllRequestedMounted)
+        .expect("causal replay_root_on_cpu on stopped FlightSession packet");
+    assert_eq!(replayed_root.epistemic, pkt.final_epistemic_state);
+    assert_eq!(summary.turns_executed, 3);
+
+    // `S-1`: Operator's source checkout remained 100% untouched across start -> fork -> resume -> stop --verify!
+    assert_eq!(
+        std::fs::read_to_string(operator_repo.join("src/val.py")).unwrap(),
+        "VAL = 10\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(operator_repo.join("operator_local.md")).unwrap(),
+        "keep me safe\n"
+    );
+    assert!(!operator_repo.join(".jj").exists());
+    assert!(!operator_repo.join(EXO_SANDBOX_SENTINEL_FILENAME).exists());
 }

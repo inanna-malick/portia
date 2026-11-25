@@ -18,9 +18,10 @@ pub use guest_exec::{
     execute_guest_op, exo_control_root_for_repo, export_clean_workspace_patch,
     list_local_jj_op_log_ids, preinit_reset_workspace, restore_local_jj_op_and_checkout,
     restore_vcs_replay_tar_gz, run_guest_stdio_main, sanitize_unified_git_patch,
-    try_run_guest_one_shot_cli, InProcessGuestPort, ObservationBudgeter,
-    EDIT_CONTEXT_RADIUS_LINES, EXIT_CODE_MISSING_JJ_DIR, MAX_OBSERVATION_BYTES,
-    MAX_READ_TOTAL_PAYLOAD_BYTES, MAX_SINGLE_READ_LINE_BYTES,
+    try_run_guest_one_shot_cli, DisposableSandboxDir, FlightWorkspaceSource, InProcessGuestPort,
+    ObservationBudgeter, EDIT_CONTEXT_RADIUS_LINES, EXIT_CODE_MISSING_JJ_DIR,
+    EXO_SANDBOX_SENTINEL_FILENAME, MAX_OBSERVATION_BYTES, MAX_READ_TOTAL_PAYLOAD_BYTES,
+    MAX_SINGLE_READ_LINE_BYTES,
 };
 pub use guest_protocol::{
     ExecOutput, GuestBashRequest, GuestEnvelope, GuestExecPort, GuestOp, GuestOpReply,
@@ -32,8 +33,9 @@ pub use guest_wire::{
     decode_guest_frame, encode_guest_frame, read_guest_frame_async, write_guest_frame_async,
 };
 pub use jj_dag::{
-    build_actor_workspace_env, ChildRebaseOutcome, JjSandbox, OctoMergeOutcome, SealedCheckpoint,
-    SpawnedChildWorkspace, TrackedTreeDigest,
+    build_actor_workspace_env, ChildRebaseOutcome, JjSandbox, OctoMergeOutcome,
+    PersistedActorWorkspaceEntry, PersistedSandboxState, SealedCheckpoint, SpawnedChildWorkspace,
+    TrackedTreeDigest,
 };
 
 /// Scratch/cache patterns seeded into `.git/info/exclude` (`"/dist/"`, `"/build/"`, `"/target/"`

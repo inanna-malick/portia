@@ -40,36 +40,36 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 
 const DEV_30_TASK_IDS: [&str; 30] = [
+    "abs-module-cache-flags",
+    "abs-stepped-slices",
     "aiomonitor-task-snapshots-diff",
     "bandit-incremental-cache-control",
+    "bandit-interprocedural-taint-checks",
+    "bandit-structured-nosec-directives",
     "boa-hierarchical-evaluation-cancellation",
-    "cattrs-partial-structuring-recovery",
-    "claude-code-by-agents-recursive-delegation",
+    "cliffy-config-file-parsing",
+    "dateutil-rfc5545-timezone-interop",
     "etree-xml-diff-patch",
-    "expr-try-catch-errors",
-    "goreleaser-retry-publish-auditing",
-    "happy-dom-abort-pending-body-reads",
+    "fd-deterministic-multi-key-sorting",
+    "geo-shapeindex-serialization",
+    "go-critic-doc-link-checker",
+    "ipython-session-bundle-replay",
     "katex-multicolumn-array-spans",
-    "kea-atomic-signal-selectors",
-    "kgateway-consistent-hash-policy",
-    "kombu-virtual-queue-dead-lettering",
-    "koota-pair-relation-tracking",
-    "kysely-window-grouping-helpers",
+    "langchain-request-coalescing",
     "mashumaro-flattened-dataclass-fields",
-    "meriyah-explicit-resource-declarations",
-    "onedump-dump-encryption-pipeline",
-    "opa-template-string-reconstruction",
-    "optique-conditional-option-dependencies",
-    "prometheus-typed-label-sorting",
-    "psd-tools-blend-range-api",
+    "oxvg-structural-selector-preservation",
+    "participle-grammar-conflict-analysis",
+    "pest-character-class-coalescing",
+    "query-persist-restored-query-state",
     "skrub-duration-encoding",
-    "tengo-destructuring-bindings",
-    "textual-richlog-follow-state",
+    "sqlfmt-create-table-ddl-formatting",
+    "sqlite-utils-safe-import-checkpoints",
+    "superjson-error-stack-serialization",
     "true-myth-iterable-collection-combinators",
+    "updo-policy-alerting",
     "valibot-recursive-schema-composition",
-    "vulture-persistent-analysis-cache",
-    "yaegi-go-embed-directives",
-    "yjs-map-conflict-detection",
+    "wasmi-trap-coredumps",
+    "wazero-multi-module-snapshots",
 ];
 
 fn write_synthetic_deepswe_tree(
@@ -444,6 +444,7 @@ async fn fault_isolated_gym_sweep_persists_incremental_jsonl_and_resumes_skippin
                 salvaged_via_fallback: false,
                 container_removed: true,
                 jj_replay_archive_path: None,
+                jj_replay_archive_warning: None,
             },
             Some(GymVerifierReceipt {
                 task_id: tid.to_string(),
@@ -637,6 +638,7 @@ fn cleanup_episode_kv_slots_prefix_lease_is_disjoint_and_falls_back_cleanly() {
         visit41_anchor_id: None,
         v41_whitened_max_lag4_cos: None,
         l23_clause_attn_mass: Vec::new(),
+        opcode_logits_13: Default::default(),
     }];
 
     let mut w_prefix = PrefixMockWorker {
@@ -922,16 +924,20 @@ async fn finalizer_resets_dirty_head_strips_2mib_binaries_salvages_unmerged_chil
     std::fs::write(repo.join("untracked_build.tmp"), "untracked noise\n").expect("untracked");
 
     // Pre-init reset brings workspace back to exact `base_git_rev` so Turn 0 starts clean (`non_empty_vs_base == false`):
-    let reset_rev = reset_local_git_workspace_to_base_rev(&repo, &base_git_rev)
+    let disposable_repo = portia_exo::DisposableSandboxDir::in_tempdir(&tmp, &repo)
+        .expect("disposable sandbox in tempdir");
+    let reset_rev = reset_local_git_workspace_to_base_rev(&disposable_repo, &base_git_rev)
         .expect("reset dirty HEAD to base_git_rev");
     assert_eq!(reset_rev, base_git_rev);
     assert!(!repo.join("image_build_noise.txt").exists());
     assert!(!repo.join("untracked_build.tmp").exists());
 
-    let sandbox =
-        JjSandbox::init_or_attach(InProcessGuestPort::new(&repo), WorkspaceLease::default())
-            .await
-            .expect("init colocated JjSandbox");
+    let sandbox = JjSandbox::init_or_attach(
+        InProcessGuestPort::new(disposable_repo),
+        WorkspaceLease::default(),
+    )
+    .await
+    .expect("init colocated JjSandbox");
     assert_eq!(sandbox.base_git_rev(), base_git_rev);
     let turn0_digest = sandbox.tracked_tree_digest().await.expect("turn 0 digest");
     assert!(
@@ -1025,10 +1031,15 @@ async fn finalizer_resets_dirty_head_strips_2mib_binaries_salvages_unmerged_chil
     run_git(&child_repo, &["commit", "-q", "-m", "base"]);
     let child_base_rev = run_git(&child_repo, &["rev-parse", "HEAD"]);
 
-    let mut child_sb =
-        JjSandbox::init_or_attach(InProcessGuestPort::new(&child_repo), WorkspaceLease::default())
-            .await
-            .expect("init child_sb");
+    let mut child_sb = JjSandbox::init_or_attach(
+        InProcessGuestPort::new(
+            portia_exo::DisposableSandboxDir::in_tempdir(&tmp, &child_repo)
+                .expect("disposable child_repo"),
+        ),
+        WorkspaceLease::default(),
+    )
+    .await
+    .expect("init child_sb");
     let child_actor = ActorId::new("impl/parser").expect("child actor");
     let spawned = child_sb
         .spawn_child_workspace(&ActorId::root(), &child_actor, WorkspaceLease::default())
@@ -1109,6 +1120,7 @@ async fn finalizer_resets_dirty_head_strips_2mib_binaries_salvages_unmerged_chil
         visit41_anchor_id: None,
         v41_whitened_max_lag4_cos: None,
         l23_clause_attn_mass: Vec::new(),
+        opcode_logits_13: Default::default(),
     };
     assert!(is_turn_kv_slot_live_for_mining(&mk_turn(
         ActorId::root(),
@@ -1255,4 +1267,192 @@ fn task_spec_split_separates_agent_visible_spec_from_held_out_verifier_spec() {
             .contains_key("user_prompt"),
         "HeldOutVerifierSpec must omit user_prompt: {verifier_json}"
     );
+}
+
+#[tokio::test]
+async fn vault_dev30_parity_forged_manifest_rejection_verifier_boundary_archive_warning_and_sweep_lease_hold()
+{
+    use portia_lab::{
+        canonical_deepswe_113_vault, extract_repo_slug, run_separate_verifier_container_with_tasks_dir,
+        SweepLeaseId, ALL_DEEPSWE_113_TASK_IDS,
+    };
+
+    // 1. `M-1`: `DEV_30_TASK_IDS` & `FROZEN_DEEPSWE_DEV30_SHA256` match `canonical_deepswe_113_vault()` 30/30 (`0` repo leak):
+    let vault = canonical_deepswe_113_vault();
+    assert!(vault.has_zero_repo_leakage());
+    assert_eq!(vault.dev_task_ids.len(), 30);
+    assert_eq!(vault.blind_vault_task_ids.len(), 83);
+    assert_eq!(
+        vault.dev_task_ids,
+        DEV_30_TASK_IDS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        compute_dev_split_sha256(&vault.dev_task_ids),
+        FROZEN_DEEPSWE_DEV30_SHA256
+    );
+    for tid in ALL_DEEPSWE_113_TASK_IDS {
+        assert_eq!(
+            extract_repo_slug(tid),
+            portia_core::RepoSlug::infer_from_task_id(tid).as_str()
+        );
+    }
+
+    // 2. Full 113-task directory import & forged 30-task manifest rejection (`M-1`):
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let full_113_dir = tmp.path().join("deepswe_113");
+    std::fs::create_dir_all(&full_113_dir).unwrap();
+    for tid in ALL_DEEPSWE_113_TASK_IDS {
+        let tdir = full_113_dir.join("tasks").join(tid);
+        std::fs::create_dir_all(tdir.join("tests")).unwrap();
+        std::fs::write(
+            tdir.join("task.toml"),
+            format!(
+                "[metadata]\ntask_id = \"{tid}\"\n[agent]\nnetwork_mode = \"no-network\"\n[environment]\ndocker_image = \"img:{tid}\"\nworkdir = \"/app\"\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(tdir.join("instruction.md"), format!("Fix {tid}.\n")).unwrap();
+        std::fs::write(tdir.join("tests/test.sh"), "#!/bin/bash\nexit 0\n").unwrap();
+    }
+    let imported_113 =
+        import_deepswe_manifest(&full_113_dir, None).expect("import full 113 directory");
+    assert_eq!(imported_113.tasks.len(), 113);
+    assert_eq!(
+        imported_113
+            .select_tasks(&GymSuiteFilter::Dev30)
+            .expect("select Dev30")
+            .len(),
+        30
+    );
+    assert!(matches!(
+        imported_113.select_tasks(&GymSuiteFilter::Blind83),
+        Err(GymManifestError::BlindVaultSealed { .. })
+    ));
+    assert_eq!(
+        imported_113
+            .select_tasks_with_vault_guard(&GymSuiteFilter::Blind83, true)
+            .expect("unseal Blind83")
+            .len(),
+        83
+    );
+
+    // Forged 30-task manifest keeping `split_sha256 = FROZEN_DEEPSWE_DEV30_SHA256` while swapping 1 task for a Blind-83 task:
+    let dev30_only = imported_113
+        .select_tasks(&GymSuiteFilter::Dev30)
+        .expect("dev30");
+    let blind_sample = imported_113
+        .select_tasks_with_vault_guard(&GymSuiteFilter::Blind83, true)
+        .expect("blind83")[0]
+        .clone();
+    let mut forged_tasks = dev30_only;
+    forged_tasks[0] = blind_sample.clone();
+    let forged_manifest = DeepSweTaskManifest {
+        schema_version: DEEPSWE_MANIFEST_SCHEMA_VERSION.to_string(),
+        split_sha256: FROZEN_DEEPSWE_DEV30_SHA256.to_string(),
+        tasks: forged_tasks,
+    };
+    let forged_path = tmp.path().join("forged_dev30.json");
+    std::fs::write(
+        &forged_path,
+        serde_json::to_string(&forged_manifest).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            load_gym_manifest_json(&forged_path),
+            Err(GymManifestError::Dev30SplitDigestMismatch { .. })
+        ),
+        "load_gym_manifest_json must recompute 30-task digest and reject forged headers"
+    );
+
+    // Focused 1-task manifest containing a `Blind-83` task must still require `unseal_blind_83 = true`:
+    let single_blind_manifest = DeepSweTaskManifest {
+        schema_version: DEEPSWE_MANIFEST_SCHEMA_VERSION.to_string(),
+        split_sha256: FROZEN_DEEPSWE_DEV30_SHA256.to_string(),
+        tasks: vec![blind_sample.clone()],
+    };
+    assert!(
+        matches!(
+            single_blind_manifest.select_tasks_with_vault_guard(
+                &GymSuiteFilter::SingleTask(blind_sample.task_id.clone()),
+                false,
+            ),
+            Err(GymManifestError::BlindVaultSealed { .. })
+        ),
+        "SingleTask on <=30 manifest must never bypass check_blind_vault_guard"
+    );
+
+    // 3. `R-6`: `verifier_image: None` without resolved `<task>/tests/` fails closed in BOTH preflight & runner:
+    let mut no_ver_task = blind_sample;
+    no_ver_task.task_id = "bandit-incremental-cache-control".to_string();
+    no_ver_task.verifier_image = None;
+    let preflight_none_err = preflight_gym_containers(std::slice::from_ref(&no_ver_task), None)
+        .await
+        .expect_err("preflight must reject verifier_image: None without tests/");
+    assert!(preflight_none_err
+        .to_string()
+        .contains("refusing to fall back to agent task_image"));
+
+    let empty_patch = tmp.path().join("empty.patch");
+    std::fs::write(&empty_patch, b"").unwrap();
+    let run_none_err = run_separate_verifier_container_with_tasks_dir(
+        &no_ver_task.held_out_verifier_spec(),
+        &empty_patch,
+        None,
+    )
+    .await
+    .expect_err("verifier runner must reject verifier_image: None without tests/");
+    assert!(run_none_err
+        .to_string()
+        .contains("refusing to fall back to agent base_task_image"));
+
+    // 4. `R-7`: `model.patch` is persisted atomically BEFORE `vcs_replay.jj.tar.gz` archiving so
+    //    missing/corrupt `.jj` degrades to `jj_replay_archive_warning` without losing `model.patch`!
+    let git_only_ws = tmp.path().join("git_only_ws");
+    std::fs::create_dir_all(git_only_ws.join("src")).unwrap();
+    std::fs::write(git_only_ws.join("src/app.py"), "X = 1\n").unwrap();
+    run_git(&git_only_ws, &["init", "-q"]);
+    run_git(&git_only_ws, &["add", "."]);
+    run_git(&git_only_ws, &["commit", "-q", "-m", "base"]);
+    let base_sha = run_git(&git_only_ws, &["rev-parse", "HEAD"]);
+    std::fs::write(git_only_ws.join("src/app.py"), "X = 2\n").unwrap();
+
+    let survived_patch = tmp.path().join("survived_out/model.patch");
+    let fin_receipt = GymEpisodeFinalizer::new("task-r7", "", &base_sha, &survived_patch)
+        .with_local_workspace(&git_only_ws)
+        .finalize_shielded()
+        .await
+        .expect("finalize_shielded must succeed even when .jj archive fails");
+    assert!(survived_patch.is_file() && fin_receipt.patch_bytes > 0);
+    assert!(fin_receipt.jj_replay_archive_path.is_none());
+    assert!(
+        fin_receipt.jj_replay_archive_warning.is_some(),
+        "archive failure must surface in jj_replay_archive_warning"
+    );
+
+    // 5. `R-9a` & `R-4a`: `InvalidStaticBinsBundle` includes `cargo build --release --target x86_64-unknown-linux-musl`
+    //    and `SweepLeaseId` is strictly underscore-free:
+    let missing_bins_err = resolve_and_verify_exo_static_bins_dir_with_env(
+        Some(&tmp.path().join("empty_target")),
+        None,
+        &[],
+    )
+    .expect_err("missing static bins must fail");
+    assert!(missing_bins_err
+        .to_string()
+        .contains("cargo build --release --target x86_64-unknown-linux-musl -p portia-exo --bin portia-exo-guest"));
+
+    for seed in [None, Some("sweep_with_underscores_01"), Some("deadbeef")] {
+        let lease = SweepLeaseId::from_seed_or_random(seed);
+        assert_eq!(lease.as_hex8().len(), 8);
+        assert!(!lease.gym_job_slot_prefix(0).contains('_'));
+        assert!(!lease.flight_slot_prefix().contains('_'));
+        assert_eq!(
+            lease.gym_job_root_slot(3),
+            format!("{}_root", lease.gym_job_slot_prefix(3))
+        );
+    }
 }

@@ -21,7 +21,7 @@ pub use patch_eval_ab::{
 };
 pub use session::{
     parse_hardware_profile_preset, prefill_context_tree_spans, resume_root_episode_slice,
-    step_scheduler_with_flight_policy, synthesize_top5_opcode_logits, ContainerDropGuard,
-    FlightBranchRecord, FlightSession, FlightSessionState, FlightStatusKind, FlightTargetSpec,
-    FlightTurnCheckpoint, SteppedFlightSlice, FLIGHT_SESSION_SCHEMA_VERSION,
+    step_scheduler_with_flight_policy, ContainerDropGuard, FlightBranchRecord, FlightSession,
+    FlightSessionState, FlightStatusKind, FlightTargetSpec, FlightTurnCheckpoint,
+    SteppedFlightSlice, FLIGHT_SESSION_SCHEMA_VERSION,
 };

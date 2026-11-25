@@ -510,6 +510,7 @@ impl GymTraceDeck {
                 visit41_anchor_id,
                 v41_whitened_max_lag4_cos,
                 l23_clause_attn_mass,
+                opcode_logits_13: Default::default(),
             });
         }
         Ok(out)

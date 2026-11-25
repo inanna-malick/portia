@@ -324,6 +324,30 @@ impl OwnedPathSet {
             }),
         }
     }
+
+    /// Check monotonic capability inclusion (`self ⊆ parent`), returning `Err(witness_path)`
+    /// for the first subtree prefix in `self` that exceeds `parent`.
+    pub fn check_subset_of(&self, parent: &Self) -> Result<(), WorkspaceRelPath> {
+        match (self, parent) {
+            (Self::Prefixes(c_set), _) if c_set.is_empty() => Ok(()),
+            (_, Self::Unrestricted) => Ok(()),
+            (Self::Unrestricted, Self::Prefixes(_)) => {
+                let root = WorkspaceRelPath::root_dot();
+                if parent.permits_write(&root) {
+                    Ok(())
+                } else {
+                    Err(root)
+                }
+            }
+            (Self::Prefixes(c_set), Self::Prefixes(_)) => {
+                if let Some(violation) = c_set.iter().find(|p| !parent.permits_write(p)) {
+                    Err(violation.clone())
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    }
 }
 
 /// Actor identity + write capability lease bound to a `JjSandbox` session.

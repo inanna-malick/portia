@@ -891,9 +891,14 @@ async fn turn_record_structured_thinking_exit_code_and_utf8_binary_edit_roundtri
         .status()
         .expect("git commit");
 
-    let mut sb = JjSandbox::init_or_attach(InProcessGuestPort::new(&ws), WorkspaceLease::default())
-        .await
-        .expect("attach jj");
+    let mut sb = JjSandbox::init_or_attach(
+        InProcessGuestPort::new(
+            portia_exo::DisposableSandboxDir::in_tempdir(&tmp, &ws).expect("sandbox"),
+        ),
+        WorkspaceLease::default(),
+    )
+    .await
+    .expect("attach jj");
 
     exec_edit(
         &mut sb,

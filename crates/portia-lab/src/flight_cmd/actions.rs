@@ -5,19 +5,18 @@
 
 use super::breakpoints::min_finite_clause_mass;
 use super::session::{
-    prefill_context_tree_spans, synthesize_top5_opcode_logits, ContainerDropGuard,
-    FlightBranchRecord, FlightSessionState, FlightStatusKind, FlightTargetSpec,
+    prefill_context_tree_spans, ContainerDropGuard, FlightBranchRecord, FlightSessionState,
+    FlightStatusKind, FlightTargetSpec,
 };
 use crate::gym_cmd::{
     append_d1_bundle_rows_json, append_mined_siblings_to_phenomenon_vault,
     backfill_episode_h0_pass_parquet, bisect_jj_milestones, build_gym_forensic_packet,
-    build_replay_tape_from_context_tree, cleanup_episode_kv_slots,
-    extract_jj_milestones_from_turns, is_verified_nonempty_diff_sibling_outcome,
-    mine_visit41_siblings_at_turn_with_vault, resolve_and_verify_exo_static_bins_dir,
-    run_separate_verifier_container_with_tasks_dir, write_episode_anchors_parquet,
-    ExoEpisodeRow, GymEpisodeFinalizer, GymEpisodeForensicPacket, GymError, GymTraceDeck,
-    GymVerifierError, GymVerifierReceipt, GymVerifierVerdict, SiblingMiningReceipt,
-    Visit41WhiteningSpec,
+    cleanup_episode_kv_slots, extract_jj_milestones_from_turns,
+    is_verified_nonempty_diff_sibling_outcome, mine_visit41_siblings_at_turn_with_vault,
+    resolve_and_verify_exo_static_bins_dir, run_separate_verifier_container_with_tasks_dir,
+    write_episode_anchors_parquet, ExoEpisodeRow, GymEpisodeFinalizer, GymEpisodeForensicPacket,
+    GymError, GymTraceDeck, GymVerifierError, GymVerifierReceipt, GymVerifierVerdict,
+    SiblingMiningReceipt, SweepLeaseId, Visit41WhiteningSpec,
 };
 use crate::lab_cli::write_json_atomic_persist;
 use lark_bpe_proptest::TokenizerHarness;
@@ -33,13 +32,14 @@ use portia_core::exo::{
 };
 use portia_core::relay::{PenSpanRecord, RelayPhase};
 use portia_exo::sandbox::{
-    restore_local_jj_op_and_checkout, ContainerGuestClient, GuestBashRequest, GuestExecPort,
-    GuestOp, GuestOpReply, InProcessGuestPort, JjSandbox, VcsGuestOp,
+    restore_local_jj_op_and_checkout, ContainerGuestClient, DisposableSandboxDir,
+    GuestBashRequest, GuestExecPort, GuestOp, GuestOpReply, InProcessGuestPort, JjSandbox,
+    VcsGuestOp,
 };
 use portia_exo::scheduler::ActorTurnStreamRecord;
 use portia_exo::{
-    flatten_token_tape, pen_spans_to_replay_spans, ContextNode, ContextTree, ExoEpisodeState,
-    TurnId, WorkspaceLease,
+    flatten_token_tape, pen_spans_to_replay_spans, top5_opcode_logits_from_map, ContextNode,
+    ContextTree, ExoEpisodeState, TurnId, WorkspaceLease,
 };
 use portia_runtime::WorkerTransport;
 use serde::{Deserialize, Serialize};
@@ -352,21 +352,12 @@ fn query_live_bundle_top5_opcode_logits(
         }
     }
 
-    let chosen = ExoChannel::ALL
-        .into_iter()
-        .find(|c| c.as_str().eq_ignore_ascii_case(anchor.channel.trim()))?;
-    let mut base_top5 = synthesize_top5_opcode_logits(chosen);
-    if let Some(margin) = anchor.opcode_margin_logits.filter(|m| m.is_finite()) {
-        let runner_up = base_top5.get(1).map_or(-0.65_f32, |(_, v)| *v);
-        if let Some(first) = base_top5.first_mut() {
-            first.1 = runner_up + margin;
-        }
-    }
-    Some(base_top5)
+    None
 }
 
 /// Render a `< 180`-token single-turn zoom card including top-5 competing `13`-opcode coda logits
-/// (`portia-lab flight turn <selector>`).
+/// (`portia-lab flight turn <selector>`). Renders `[unavailable]` when neither live worker
+/// `opcode_logits_13` nor skeleton-hydrated `D1` states are available (`M-5a`).
 pub fn render_flight_turn_zoom_card(
     state: &FlightSessionState,
     selector: &FlightTurnSelector,
@@ -378,16 +369,30 @@ pub fn render_flight_turn_zoom_card(
         .iter()
         .find(|c| c.global_step.get() == rec.global_step);
 
-    let top5 = query_live_bundle_top5_opcode_logits(state, rec.global_step)
-        .or_else(|| ckpt.map(|c| c.top5_coda_logits.clone()).filter(|v| !v.is_empty()))
-        .unwrap_or_else(|| synthesize_top5_opcode_logits(rec.channel));
+    let measured_from_rec: Option<Vec<(String, f32)>> = if rec.opcode_logits_13.is_empty() {
+        None
+    } else {
+        Some(
+            top5_opcode_logits_from_map(&rec.opcode_logits_13)
+                .into_iter()
+                .map(|(ch, v)| (ch.as_str().to_string(), v))
+                .collect(),
+        )
+    };
 
-    let coda_str = top5
-        .iter()
-        .take(5)
-        .map(|(op, lg)| format!("{op}:{lg:+.2}"))
-        .collect::<Vec<_>>()
-        .join(", ");
+    let top5_opt = measured_from_rec
+        .or_else(|| query_live_bundle_top5_opcode_logits(state, rec.global_step))
+        .or_else(|| ckpt.map(|c| c.top5_coda_logits.clone()).filter(|v| !v.is_empty()));
+
+    let coda_str = match top5_opt {
+        Some(top5) if !top5.is_empty() => top5
+            .iter()
+            .take(5)
+            .map(|(op, lg)| format!("{op}:{lg:+.2}"))
+            .collect::<Vec<_>>()
+            .join(", "),
+        _ => "unavailable".to_string(),
+    };
 
     let pre_short: String = rec.pre_turn_jj_op_id.chars().take(10).collect();
     let post_short: String = rec.jj_op_id.chars().take(10).collect();
@@ -592,6 +597,8 @@ async fn fork_deepswe_container_at_op(
             &cpus_str,
             "--memory",
             &mem_str,
+            "--tmpfs",
+            "/tests:ro,size=64k",
             "-w",
             &task.workdir,
             "-v",
@@ -663,7 +670,7 @@ pub async fn fork_flight_branch_at_turn<W: WorkerTransport + ?Sized>(
     std::fs::create_dir_all(&branch_run_dir)?;
 
     let parent_root_slot = state.root_kv_slot();
-    let child_kv_prefix = format!("flight_{branch_id}");
+    let child_kv_prefix = SweepLeaseId::from_seed_or_random(None).flight_slot_prefix();
     let child_root_slot = format!("{child_kv_prefix}_root");
 
     let ckpt_opt = state
@@ -694,9 +701,20 @@ pub async fn fork_flight_branch_at_turn<W: WorkerTransport + ?Sized>(
         .unwrap_or_else(|| SnapshotId::new(format!("{parent_root_slot}_pre_t{}", rec.turn_id.0)));
 
     if let Some(ref mut w) = worker_opt {
-        let _ = w.clone_kv_slot(parent_root_slot.as_str(), &child_root_slot);
+        let cloned_ok = w
+            .clone_kv_slot(parent_root_slot.as_str(), &child_root_slot)
+            .is_ok();
         w.select_kv_slot(&child_root_slot);
-        let _ = w.replay_from_snapshot(pre_snap, prefix_tokens, Vec::new(), None);
+        let replay_ok = if cloned_ok {
+            w.replay_from_snapshot(pre_snap, prefix_tokens, Vec::new(), None)
+                .is_ok()
+        } else {
+            false
+        };
+        if !replay_ok {
+            w.reset_session()?;
+            let _ = prefill_context_tree_spans(*w, &restored_ep_state.context_tree)?;
+        }
     }
 
     let mut container_guard_opt: Option<ContainerDropGuard> = None;
@@ -711,6 +729,10 @@ pub async fn fork_flight_branch_at_turn<W: WorkerTransport + ?Sized>(
         } => {
             let child_ws = branch_run_dir.join("workspace");
             copy_dir_recursive_preserving_symlinks(workspace_root, &child_ws)?;
+            std::fs::write(
+                child_ws.join(portia_exo::EXO_SANDBOX_SENTINEL_FILENAME),
+                b"portia-exo-disposable-sandbox-v1\n",
+            )?;
             if child_ws.join(".jj").is_dir() {
                 let target_op_id = JjOpId::try_new(&rec.pre_turn_jj_op_id).map_err(|e| {
                     GymError::Io(std::io::Error::new(
@@ -766,6 +788,7 @@ pub async fn fork_flight_branch_at_turn<W: WorkerTransport + ?Sized>(
     child_state.root_epistemic = restored_ep_state.epistemic.clone();
     child_state.root_context_tree = restored_ep_state.context_tree.clone();
     child_state.persisted_root_state = Some(restored_ep_state);
+    child_state.persisted_scheduler_state = None;
     child_state
         .persisted_jj_checkpoints
         .retain(|&t, _| t.0 < rec.turn_id.0);
@@ -1189,7 +1212,12 @@ pub async fn stop_flight_session<W: WorkerTransport + ?Sized>(
             ..
         } => {
             if workspace_root.join(".jj").is_dir() {
-                let port = InProcessGuestPort::new(workspace_root);
+                let disposable = DisposableSandboxDir::open_existing(workspace_root).map_err(|detail| {
+                    GymError::ExoHarness(portia_exo::HarnessInternalError::InvalidStateTransition {
+                        detail,
+                    })
+                })?;
+                let port = InProcessGuestPort::new(disposable);
                 let _ = port
                     .exec_guest_op(GuestOp::Vcs(VcsGuestOp::FinalizeToGitHead))
                     .await;
@@ -1277,7 +1305,12 @@ pub async fn stop_flight_session<W: WorkerTransport + ?Sized>(
                         ))
                     })?;
                 let started = std::time::Instant::now();
-                let guest_port = InProcessGuestPort::new(workspace_root);
+                let disposable = DisposableSandboxDir::open_existing(workspace_root).map_err(|detail| {
+                    GymError::ExoHarness(portia_exo::HarnessInternalError::InvalidStateTransition {
+                        detail,
+                    })
+                })?;
+                let guest_port = InProcessGuestPort::new(disposable);
                 let reply = guest_port
                     .exec_guest_op(GuestOp::BashCommand(GuestBashRequest {
                         cmd: cmd_str.to_string(),
@@ -1350,8 +1383,6 @@ pub async fn stop_flight_session<W: WorkerTransport + ?Sized>(
         )?;
     }
 
-    let replay_tape =
-        build_replay_tape_from_context_tree(&state.root_context_tree, &state.root_epistemic);
     let mut packet = build_gym_forensic_packet(
         state.target.task_id(),
         turns_executed,
@@ -1360,7 +1391,18 @@ pub async fn stop_flight_session<W: WorkerTransport + ?Sized>(
         verifier_receipt,
         None,
     );
-    packet.replay_tape = Some(replay_tape);
+    if let Some(ref ps) = state.persisted_scheduler_state {
+        packet.initial_root_episode_state = Some(ps.initial_root_episode_state.clone());
+        let mut tapes = std::collections::BTreeMap::new();
+        for (nid, pn) in &ps.nodes {
+            tapes.insert(nid.actor_id().clone(), pn.replay_tape.clone());
+        }
+        if let Some(rt) = tapes.get(ps.root_id.actor_id()).cloned() {
+            packet.replay_tape = Some(rt.clone());
+            packet.root_replay_tape = Some(rt);
+        }
+        packet.episode_replay_tapes = tapes;
+    }
     packet.actor_turn_records = state.turn_records.clone();
 
     state.status = FlightStatusKind::Stopped;

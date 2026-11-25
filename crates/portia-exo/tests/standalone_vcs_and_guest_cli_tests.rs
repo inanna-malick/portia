@@ -58,6 +58,7 @@ fn init_sample_git_repo(root: &Path) -> String {
 fn guest_cli_preinit_reset_preserves_gitignored_caches_and_uses_anchored_excludes() {
     let guest_bin = env!("CARGO_BIN_EXE_portia-exo-guest");
     let tmp = tempfile::tempdir().expect("tempdir");
+    let _sandbox_witness = portia_exo::DisposableSandboxDir::from_tempdir(&tmp).expect("sandbox");
     let repo = tmp.path();
     let base_sha = init_sample_git_repo(repo);
 
@@ -146,14 +147,16 @@ fn root_file(repo: &Path, rel: &str) -> std::path::PathBuf {
 async fn finalize_to_git_head_preserves_unmerged_children_and_guest_cli_salvages_and_keeps_debug_and_out_files() {
     let guest_bin = env!("CARGO_BIN_EXE_portia-exo-guest");
     let tmp = tempfile::tempdir().expect("tempdir");
+    let _sandbox_witness = portia_exo::DisposableSandboxDir::from_tempdir(&tmp).expect("sandbox");
     let repo = tmp.path();
     let base_sha = init_sample_git_repo(repo);
 
-    let reset_sha = preinit_reset_workspace(repo, Some(&base_sha)).expect("preinit_reset");
+    let repo_sb = portia_exo::DisposableSandboxDir::from_tempdir(&tmp).expect("sandbox");
+    let reset_sha = preinit_reset_workspace(&repo_sb, Some(&base_sha)).expect("preinit_reset");
     assert_eq!(reset_sha.as_str(), base_sha);
 
     let mut sb = JjSandbox::init_or_attach_with_base(
-        InProcessGuestPort::new(repo),
+        InProcessGuestPort::new(repo_sb),
         WorkspaceLease::default(),
         Some(&base_sha),
     )
@@ -293,7 +296,9 @@ async fn guest_cli_archive_replay_roundtrip_exit_44_op_log_restore_and_tar_trave
 
     // 2. Initialize `.jj`, record two turns of edits, and capture `list_local_jj_op_log_ids`:
     let sb = JjSandbox::init_or_attach_with_base(
-        InProcessGuestPort::new(&repo),
+        InProcessGuestPort::new(
+            portia_exo::DisposableSandboxDir::in_tempdir(&tmp, &repo).expect("sandbox"),
+        ),
         WorkspaceLease::default(),
         Some(&base_sha),
     )
@@ -399,4 +404,83 @@ async fn guest_cli_archive_replay_roundtrip_exit_44_op_log_restore_and_tar_trave
     assert!(!bad_dest.exists());
 
     let _ = std::fs::remove_dir_all(exo_control_root_for_repo(&repo));
+}
+
+#[test]
+fn disposable_sandbox_dir_clones_operator_repo_untouched_rejects_unmarked_dirs_and_anchors_none_base_rev_to_head()
+{
+    use portia_exo::{
+        preinit_reset_workspace, DisposableSandboxDir, FlightWorkspaceSource,
+        EXO_SANDBOX_SENTINEL_FILENAME,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let operator_repo = tmp.path().join("operator_checkout");
+    std::fs::create_dir_all(&operator_repo).unwrap();
+    let _ = init_sample_git_repo(&operator_repo);
+    std::fs::write(operator_repo.join("src/feature.py"), "VERSION = 1\n").unwrap();
+    run_git(&operator_repo, &["add", "src/feature.py"]);
+    run_git(&operator_repo, &["commit", "-m", "c1 feature"]);
+    let rev_c1 = run_git(&operator_repo, &["rev-parse", "HEAD"]);
+
+    // Plant a stale `.git/info/exo_base_rev` pointing to older commit `c1`, then advance `HEAD`
+    // to `c2` and leave uncommitted operator WIP in the working copy (`S-1`):
+    std::fs::create_dir_all(operator_repo.join(".git/info")).unwrap();
+    std::fs::write(
+        operator_repo.join(".git/info/exo_base_rev"),
+        format!("{rev_c1}\n"),
+    )
+    .unwrap();
+    std::fs::write(operator_repo.join("src/feature.py"), "VERSION = 2\n").unwrap();
+    run_git(&operator_repo, &["add", "src/feature.py"]);
+    run_git(&operator_repo, &["commit", "-m", "advance to c2"]);
+    let rev_c2 = run_git(&operator_repo, &["rev-parse", "HEAD"]);
+    assert_ne!(rev_c1, rev_c2);
+    std::fs::write(
+        operator_repo.join("operator_uncommitted_wip.txt"),
+        "precious operator notes\n",
+    )
+    .unwrap();
+
+    // 1. Unmarked operator checkouts cannot be opened as `DisposableSandboxDir` or overwritten in place:
+    assert!(
+        DisposableSandboxDir::open_existing(&operator_repo).is_err(),
+        "unmarked operator checkout must be rejected by DisposableSandboxDir::open_existing"
+    );
+    assert!(
+        DisposableSandboxDir::clone_from_source_repo(&operator_repo, &operator_repo).is_err(),
+        "in-place clone onto source repo must be rejected"
+    );
+
+    // 2. Clone into `<run_dir>/workspace` via `FlightWorkspaceSource::SourceRepoToClone` and run
+    //    `preinit_reset_workspace(..., None)`:
+    let run_ws = tmp.path().join("flight_run/workspace");
+    let sandbox = DisposableSandboxDir::from_flight_workspace_source(
+        &FlightWorkspaceSource::SourceRepoToClone(operator_repo.clone()),
+        &run_ws,
+    )
+    .expect("clone disposable sandbox");
+    let anchored_sha =
+        preinit_reset_workspace(&sandbox, None).expect("preinit_reset_workspace with None base");
+
+    // 3. `None` base rev anchors cleanly to cloned `HEAD` (`c2`), NOT stale `exo_base_rev` (`c1`):
+    assert_eq!(anchored_sha.as_str(), rev_c2);
+    assert_eq!(
+        std::fs::read_to_string(run_ws.join("src/feature.py")).unwrap(),
+        "VERSION = 2\n"
+    );
+    assert!(
+        !run_ws.join("operator_uncommitted_wip.txt").exists(),
+        "cloned disposable sandbox must clean untracked files"
+    );
+    assert!(run_ws.join(EXO_SANDBOX_SENTINEL_FILENAME).is_file());
+
+    // 4. Operator's source checkout remains 100% untouched:
+    assert_eq!(
+        std::fs::read_to_string(operator_repo.join("operator_uncommitted_wip.txt")).unwrap(),
+        "precious operator notes\n"
+    );
+    assert!(!operator_repo.join(EXO_SANDBOX_SENTINEL_FILENAME).exists());
+    assert!(!operator_repo.join(".jj").exists());
+    assert_eq!(run_git(&operator_repo, &["rev-parse", "HEAD"]), rev_c2);
 }

@@ -138,46 +138,13 @@ pub const ALL_DEEPSWE_113_TASK_IDS: [&str; 113] = [
     "ytt-jsonpath-query-api",
 ];
 
-/// Known hyphenated OSS repository prefixes inside `DeepSWE v1.1`.
-const MULTI_SEGMENT_REPO_PREFIXES: [&str; 17] = [
-    "claude-code-by-agents",
-    "dynamodb-toolbox",
-    "python-statemachine",
-    "obsidian-linter",
-    "drizzle-orm",
-    "query-persist",
-    "sql-formatter",
-    "sqlite-utils",
-    "effect-sse",
-    "go-critic",
-    "go-genai",
-    "happy-dom",
-    "psd-tools",
-    "true-myth",
-    "ts-pattern",
-    "go-git",
-    "kcp-go",
-];
-
 /// Extract the canonical upstream repository slug for a `DeepSWE` `task_id`
 /// (e.g. `"happy-dom-abort-pending-body-reads"` -> `"happy-dom"`,
-/// `"bandit-incremental-cache-control"` -> `"bandit"`).
+/// `"bandit-incremental-cache-control"` -> `"bandit"`), delegating to the single
+/// canonical [`portia_core::RepoSlug::infer_from_task_id`] definition.
 #[must_use]
 pub fn extract_repo_slug(task_id: &str) -> String {
-    let trimmed = task_id.trim();
-    for prefix in MULTI_SEGMENT_REPO_PREFIXES {
-        if trimmed == prefix
-            || trimmed
-                .strip_prefix(prefix)
-                .is_some_and(|rest| rest.starts_with('-'))
-        {
-            return prefix.to_string();
-        }
-    }
-    match trimmed.split_once('-') {
-        Some((head, _)) if !head.is_empty() => head.to_string(),
-        _ => trimmed.to_string(),
-    }
+    portia_core::RepoSlug::infer_from_task_id(task_id).into()
 }
 
 /// Ecosystem stratum used for stratified `Dev-30 ⊥ Blind-83` repo group sampling (`Spec 02 §1`).

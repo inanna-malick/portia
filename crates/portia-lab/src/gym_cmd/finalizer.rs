@@ -8,7 +8,7 @@ use portia_core::exo::ExportedWorkspacePatch;
 pub use portia_exo::sandbox::sanitize_unified_git_patch;
 use portia_exo::sandbox::{
     archive_vcs_replay_tar_gz, export_clean_workspace_patch, preinit_reset_workspace,
-    restore_vcs_replay_tar_gz, EXIT_CODE_MISSING_JJ_DIR,
+    restore_vcs_replay_tar_gz, DisposableSandboxDir, EXIT_CODE_MISSING_JJ_DIR,
 };
 use portia_exo::{ContainerGuestClient, JjSandbox};
 use serde::{Deserialize, Serialize};
@@ -43,6 +43,8 @@ pub struct FinalizedPatchReceipt {
     pub container_removed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jj_replay_archive_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jj_replay_archive_warning: Option<String>,
 }
 
 fn build_container_guest_vcs_args(
@@ -68,19 +70,20 @@ fn build_container_guest_vcs_args(
     args
 }
 
-/// Reset a local git workspace cleanly to `base_git_rev` in pure Rust (`gix` + `jj_lib::gitignore`),
+/// Reset a disposable local git sandbox cleanly to `base_git_rev` in pure Rust (`gix` + `jj_lib::gitignore`),
 /// strictly preserving `.gitignore`d caches (`target/`, `*.egg-info/`, `node_modules/`, `.venv/`)
-/// and seeding `.git/info/exclude`.
+/// and seeding `.git/info/exclude`. Requires a witness-carrying [`DisposableSandboxDir`] so operator
+/// source checkouts cannot be destructively reset (`S-1`).
 pub fn reset_local_git_workspace_to_base_rev(
-    workspace_root: &Path,
+    sandbox: &DisposableSandboxDir,
     base_git_rev: &str,
 ) -> Result<String, GymFinalizerError> {
     let trimmed = base_git_rev.trim();
     let opt_rev = (!trimmed.is_empty()).then_some(trimmed);
-    preinit_reset_workspace(workspace_root, opt_rev)
+    preinit_reset_workspace(sandbox, opt_rev)
         .map(|sha| sha.as_str().to_owned())
         .map_err(|detail| GymFinalizerError::PatchExportFailed {
-            container_id: workspace_root.display().to_string(),
+            container_id: sandbox.as_path().display().to_string(),
             detail,
         })
 }
@@ -623,41 +626,60 @@ impl GymEpisodeFinalizer {
                 tier1_sanitized_patch
             };
 
-            // 3. Stream `vcs_replay.jj.tar.gz` AFTER `@` snapshot & `jj git export` have completed!
+            // 3. Persist `model.patch` atomically BEFORE `vcs_replay.jj.tar.gz` archiving so a replay
+            // archive failure never discards a valid salvaged `model.patch` (`R-7`)!
+            let patch_bytes = exported_patch.unwrap_or_default();
+            if let Err(write_err) =
+                write_patch_atomic(&container_id, &patch_output_path, &patch_bytes)
+            {
+                if let Some(ref sb) = sandbox {
+                    let _ =
+                        tokio::time::timeout(GUEST_SHUTDOWN_TIMEOUT, sb.port().shutdown()).await;
+                }
+                drop(sandbox);
+                if !container_id.trim().is_empty() {
+                    let _ = remove_container_strict(&container_id).await;
+                }
+                return Err(write_err);
+            }
+
+            // 4. Stream `vcs_replay.jj.tar.gz` AFTER `model.patch` is safely on disk, degrading
+            // archive failures to `jj_replay_archive_warning` (`R-7`).
             let archive_target = patch_output_path
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or_else(|| Path::new("."))
                 .join(JJ_REPLAY_ARCHIVE_FILENAME);
 
-            let jj_replay_archive_path = if let Some(ref local_ws) = local_workspace_root {
-                archive_local_jj_replay(local_ws, &archive_target).ok()
-            } else if !container_id.trim().is_empty() {
-                stream_docker_jj_replay_archive(&container_id, &workdir, &archive_target)
-                    .await?
-            } else {
-                let candidate_ws = Path::new(&workdir);
-                if candidate_ws.join(".jj").is_dir() {
-                    archive_local_jj_replay(candidate_ws, &archive_target).ok()
+            let (jj_replay_archive_path, jj_replay_archive_warning) =
+                if let Some(ref local_ws) = local_workspace_root {
+                    match archive_local_jj_replay(local_ws, &archive_target) {
+                        Ok(p) => (Some(p), None),
+                        Err(e) => (None, Some(e.to_string())),
+                    }
+                } else if !container_id.trim().is_empty() {
+                    match stream_docker_jj_replay_archive(&container_id, &workdir, &archive_target)
+                        .await
+                    {
+                        Ok(opt_p) => (opt_p, None),
+                        Err(e) => (None, Some(e.to_string())),
+                    }
                 } else {
-                    None
-                }
-            };
+                    let candidate_ws = Path::new(&workdir);
+                    if candidate_ws.join(".jj").is_dir() {
+                        match archive_local_jj_replay(candidate_ws, &archive_target) {
+                            Ok(p) => (Some(p), None),
+                            Err(e) => (None, Some(e.to_string())),
+                        }
+                    } else {
+                        (None, None)
+                    }
+                };
 
             if let Some(ref sb) = sandbox {
                 let _ = tokio::time::timeout(GUEST_SHUTDOWN_TIMEOUT, sb.port().shutdown()).await;
             }
             drop(sandbox);
-
-            let patch_bytes = exported_patch.unwrap_or_default();
-            if let Err(write_err) =
-                write_patch_atomic(&container_id, &patch_output_path, &patch_bytes)
-            {
-                if !container_id.trim().is_empty() {
-                    let _ = remove_container_strict(&container_id).await;
-                }
-                return Err(write_err);
-            }
 
             let container_removed = if container_id.trim().is_empty() {
                 false
@@ -674,6 +696,7 @@ impl GymEpisodeFinalizer {
                 salvaged_via_fallback,
                 container_removed,
                 jj_replay_archive_path,
+                jj_replay_archive_warning,
             })
         })
         .await;

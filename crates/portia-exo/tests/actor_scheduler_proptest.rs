@@ -992,7 +992,12 @@ async fn double_blind_octo_merge_reviewer_dirty_check_fail_and_kv_slot_prefix_gu
         ],
     );
     let sandbox =
-        JjSandbox::init_or_attach(InProcessGuestPort::new(&repo), WorkspaceLease::default())
+        JjSandbox::init_or_attach(
+            InProcessGuestPort::new(
+                portia_exo::DisposableSandboxDir::in_tempdir(&tmp, &repo).expect("sandbox"),
+            ),
+            WorkspaceLease::default(),
+        )
             .await
             .expect("init jj");
 
@@ -1115,7 +1120,14 @@ async fn double_blind_octo_merge_reviewer_dirty_check_fail_and_kv_slot_prefix_gu
     // Verify `kv_slot_prefix: Some("ep42")` DOES run `page_inactive_slots` on its prefixed slots in `gym`!
     let repo2 = tmp.path().join("repo_prefixed");
     init_git_repo(&repo2, &[("a.py", "X = 1\n")]);
-    let sb2 = JjSandbox::init_or_attach(InProcessGuestPort::new(&repo2), WorkspaceLease::default()).await.expect("sb2");
+    let sb2 = JjSandbox::init_or_attach(
+        InProcessGuestPort::new(
+            portia_exo::DisposableSandboxDir::in_tempdir(&tmp, &repo2).expect("sandbox"),
+        ),
+        WorkspaceLease::default(),
+    )
+    .await
+    .expect("sb2");
     let mut prefixed_worker = ExactPythonModelShadowWorker::new_byte_bpe();
     let _prefixed_sched = ActorScheduler::boot_root(
         &mut prefixed_worker,
@@ -1145,7 +1157,14 @@ async fn cached_clone_boot_trim_d3_d4_d5_d6_and_blocking_msg_parent_budget_auto_
             ("docs/notes.md", "# Notes\n"),
         ],
     );
-    let sandbox = JjSandbox::init_or_attach(InProcessGuestPort::new(&repo), WorkspaceLease::default()).await.expect("init jj");
+    let sandbox = JjSandbox::init_or_attach(
+        InProcessGuestPort::new(
+            portia_exo::DisposableSandboxDir::in_tempdir(&tmp, &repo).expect("sandbox"),
+        ),
+        WorkspaceLease::default(),
+    )
+    .await
+    .expect("init jj");
 
     let mut worker = ExactPythonModelShadowWorker::new_byte_bpe();
     worker.push_json("root", ExoChannel::Edit, &single_edit("docs/notes.md", "# Notes", "# Notes\nInit."));
@@ -1267,7 +1286,14 @@ async fn speculative_fork_deflated_siblings_safetensors_vault_and_escalate_casca
     let repo = tmp.path().join("repo");
     let vault_dir = tmp.path().join("vault");
     init_git_repo(&repo, &[("src/sol.py", "ANS = 0\n")]);
-    let sandbox = JjSandbox::init_or_attach(InProcessGuestPort::new(&repo), WorkspaceLease::default()).await.expect("init jj");
+    let sandbox = JjSandbox::init_or_attach(
+        InProcessGuestPort::new(
+            portia_exo::DisposableSandboxDir::in_tempdir(&tmp, &repo).expect("sandbox"),
+        ),
+        WorkspaceLease::default(),
+    )
+    .await
+    .expect("init jj");
 
     let mut worker = ExactPythonModelShadowWorker::new_byte_bpe();
     worker.push_json(
@@ -1348,7 +1374,14 @@ async fn live_rewind_payload_truncated_context_pressure_and_octo_merge_conflict_
             ("docs/notes.md", &notes_blob),
         ],
     );
-    let sandbox = JjSandbox::init_or_attach(InProcessGuestPort::new(&repo), WorkspaceLease::default()).await.expect("init jj");
+    let sandbox = JjSandbox::init_or_attach(
+        InProcessGuestPort::new(
+            portia_exo::DisposableSandboxDir::in_tempdir(&tmp, &repo).expect("sandbox"),
+        ),
+        WorkspaceLease::default(),
+    )
+    .await
+    .expect("init jj");
 
     let mut worker = ExactPythonModelShadowWorker::new_byte_bpe();
     worker.push_turn("root", ScriptedTurn::truncated(ExoChannel::Edit, "{\"edits\":[{\"path\":\"src/shared.py\""));
@@ -1518,7 +1551,12 @@ async fn hf_plain_bpe_encoder_maintains_exact_worker_kv_fold_and_rewind_parity()
     let repo = tmp.path().join("repo");
     init_git_repo(&repo, &[("src/lib.py", "def compute():\n    return 1\n")]);
     let sandbox =
-        JjSandbox::init_or_attach(InProcessGuestPort::new(&repo), WorkspaceLease::default())
+        JjSandbox::init_or_attach(
+            InProcessGuestPort::new(
+                portia_exo::DisposableSandboxDir::in_tempdir(&tmp, &repo).expect("sandbox"),
+            ),
+            WorkspaceLease::default(),
+        )
             .await
             .expect("init jj");
 
@@ -1642,7 +1680,9 @@ proptest! {
             let repo = tmp.path().join("repo");
             init_git_repo(&repo, &[("src/a.py", "VAL = 0\n")]);
             let sandbox = JjSandbox::init_or_attach(
-                InProcessGuestPort::new(&repo),
+                InProcessGuestPort::new(
+                portia_exo::DisposableSandboxDir::in_tempdir(&tmp, &repo).expect("sandbox"),
+            ),
                 WorkspaceLease::default(),
             )
             .await
@@ -1855,7 +1895,12 @@ async fn organ_welds_plate24b_explicit_verify_reviewer_fork_replay_tape_breakpoi
     let tmp = tempfile::tempdir().expect("tempdir");
     let repo_a = tmp.path().join("repo_a");
     init_git_repo(&repo_a, &[("src/calc.py", "def add(a: int, b: int) -> int:\n    return 0\n")]);
-    let sb_a = JjSandbox::init_or_attach(InProcessGuestPort::new(&repo_a), WorkspaceLease::default())
+    let sb_a = JjSandbox::init_or_attach(
+        InProcessGuestPort::new(
+            portia_exo::DisposableSandboxDir::in_tempdir(&tmp, &repo_a).expect("sandbox"),
+        ),
+        WorkspaceLease::default(),
+    )
         .await
         .expect("init sb_a");
 
@@ -2024,8 +2069,12 @@ async fn organ_welds_plate24b_explicit_verify_reviewer_fork_replay_tape_breakpoi
     // Part A2: `< 20 ms` offline CPU `EpisodeReplayTape` verification on a clean multi-turn root episode!
     let repo_tape = tmp.path().join("repo_tape");
     init_git_repo(&repo_tape, &[("src/m.py", "V = 1\n")]);
-    let sb_tape =
-        JjSandbox::init_or_attach(InProcessGuestPort::new(&repo_tape), WorkspaceLease::default())
+    let sb_tape = JjSandbox::init_or_attach(
+        InProcessGuestPort::new(
+            portia_exo::DisposableSandboxDir::in_tempdir(&tmp, &repo_tape).expect("sandbox"),
+        ),
+        WorkspaceLease::default(),
+    )
             .await
             .expect("sb_tape");
     let mut worker_tape = ExactPythonModelShadowWorker::new_byte_bpe();
@@ -2079,7 +2128,12 @@ async fn organ_welds_plate24b_explicit_verify_reviewer_fork_replay_tape_breakpoi
             ("src/big.py", "BIG = 0\n"),
         ],
     );
-    let sb_b = JjSandbox::init_or_attach(InProcessGuestPort::new(&repo_b), WorkspaceLease::default())
+    let sb_b = JjSandbox::init_or_attach(
+        InProcessGuestPort::new(
+            portia_exo::DisposableSandboxDir::in_tempdir(&tmp, &repo_b).expect("sandbox"),
+        ),
+        WorkspaceLease::default(),
+    )
         .await
         .expect("sb_b");
     let mut worker_b = ExactPythonModelShadowWorker::new_byte_bpe();
@@ -2234,7 +2288,9 @@ async fn resume_persisted_root_preserves_context_tree_monotonic_turn_id_and_warm
     init_git_repo(dir.path(), &[("src/val.py", "VAL = 1\n")]);
 
     let sb_initial = JjSandbox::init_or_attach(
-        InProcessGuestPort::new(dir.path()),
+        InProcessGuestPort::new(
+            portia_exo::DisposableSandboxDir::from_tempdir(&dir).expect("sandbox"),
+        ),
         WorkspaceLease::default(),
     )
     .await
@@ -2360,7 +2416,9 @@ async fn resume_persisted_root_preserves_context_tree_monotonic_turn_id_and_warm
     //    via `prefill_token_batches`, keeps `Rewind` to `t1` legal via restored checkpoints,
     //    and continues cleanly from `TurnId(3)` (`global_step == 3`)!
     let mut fresh_sb = JjSandbox::init_or_attach(
-        InProcessGuestPort::new(dir.path()),
+        InProcessGuestPort::new(
+            portia_exo::DisposableSandboxDir::from_tempdir(&dir).expect("sandbox"),
+        ),
         WorkspaceLease::default(),
     )
     .await
@@ -2426,4 +2484,406 @@ async fn resume_persisted_root_preserves_context_tree_monotonic_turn_id_and_warm
         portia_exo::scheduler::count_turn_records_in_tree(&r3.final_root_context_tree),
         5
     );
+}
+
+#[tokio::test]
+async fn lease_attenuation_enforces_subset_across_fork_kinds_and_msg_subagent_grants_and_prefix_sha256_matches_wire()
+{
+    use portia_exo::{compute_token_tape_prefix_sha256, flatten_token_tape, MsgSubagentRequest};
+    use sha2::{Digest, Sha256};
+
+    let owned_set = |paths: &[&str]| -> OwnedPathSet {
+        OwnedPathSet::Prefixes(
+            paths
+                .iter()
+                .map(|p| WorkspaceRelPath::new(*p).unwrap())
+                .collect(),
+        )
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("attenuation_repo");
+    init_git_repo(
+        &repo,
+        &[
+            ("src/sub/mod.py", "SUB = 1\n"),
+            ("src/other/mod.py", "OTHER = 1\n"),
+        ],
+    );
+    let sandbox = JjSandbox::init_or_attach(
+        InProcessGuestPort::new(
+            portia_exo::DisposableSandboxDir::in_tempdir(&tmp, &repo).expect("sandbox"),
+        ),
+        WorkspaceLease::default(),
+    )
+    .await
+    .expect("init jj");
+
+    let mut worker = ExactPythonModelShadowWorker::new_byte_bpe();
+    // 1. Root forks `impl/sub` restricted to `src/sub` + a `Reviewer` `rev/audit` (`0` owned paths):
+    worker.push_json(
+        "root",
+        ExoChannel::Fork,
+        &ForkRequest {
+            kind: ExoForkKind::Subtasks,
+            subtasks: NonEmptyVec::from_head_tail(
+                SubtaskSpec {
+                    name: "impl/sub".to_string(),
+                    role_stance: ExoRoleStance::Implementer,
+                    boot_mode: ForkBootMode::DoorwayFresh,
+                    owned_paths: owned_set(&["src/sub"]),
+                    contract: "Work inside src/sub only.".to_string(),
+                },
+                [SubtaskSpec {
+                    name: "rev/audit".to_string(),
+                    role_stance: ExoRoleStance::Reviewer,
+                    boot_mode: ForkBootMode::DoorwayFresh,
+                    owned_paths: owned_set(&[]),
+                    contract: "Audit read-only.".to_string(),
+                }],
+            ),
+        },
+    );
+
+    // 2. Child `impl/sub` attempts `Fork` (`Subtasks`, `Helper`, AND `Speculative`) escaping `src/sub` -> all 3 rejected!
+    for bad_kind in [
+        ExoForkKind::Subtasks,
+        ExoForkKind::Helper,
+        ExoForkKind::Speculative,
+    ] {
+        worker.push_json(
+            "impl+sub",
+            ExoChannel::Fork,
+            &ForkRequest {
+                kind: bad_kind,
+                subtasks: NonEmptyVec::singleton(SubtaskSpec {
+                    name: "impl/escape".to_string(),
+                    role_stance: ExoRoleStance::Implementer,
+                    boot_mode: ForkBootMode::DoorwayFresh,
+                    owned_paths: owned_set(&["src/other"]),
+                    contract: "Attempt out-of-lease fork.".to_string(),
+                }),
+            },
+        );
+    }
+    // `rev/audit` (`ReadOnly` `Reviewer`, for which `legal_channels` already masks out `Fork` at the
+    // grammar layer, and `AttenuatedChildLease::for_fork_subtask` also rejects `read_only` parents directly)
+    // asks parent a blocking question so `root` wakes and tests `MsgSubagent.grant_paths` rejection:
+    assert!(
+        portia_exo::scheduler::AttenuatedChildLease::for_fork_subtask(
+            &ActorNodeId(ActorId::new("rev/audit").unwrap()),
+            &WorkspaceLease {
+                actor_id: ActorId::new("rev/audit").unwrap(),
+                owned_paths: owned_set(&[]),
+                read_only: true,
+            },
+            WorktreePosture::Clean,
+            &ActorNodeId(ActorId::new("rev/escape").unwrap()),
+            ExoRoleStance::Implementer,
+            &owned_set(&["src/sub"]),
+        )
+        .is_err(),
+        "AttenuatedChildLease::for_fork_subtask must reject read_only parent leases"
+    );
+    worker.push_json(
+        "rev+audit",
+        ExoChannel::MsgParent,
+        &portia_exo::MsgParentRequest {
+            intent: "Can I edit?".to_string(),
+            symbol: None,
+            sig: None,
+            blocking: true,
+        },
+    );
+    worker.push_json(
+        "impl+sub",
+        ExoChannel::Edit,
+        &single_edit("src/sub/mod.py", "SUB = 1", "SUB = 2"),
+    );
+    worker.push_json("impl+sub", ExoChannel::Commit, &commit_true("set SUB=2"));
+    worker.push_json(
+        "impl+sub",
+        ExoChannel::Respond,
+        &respond_ok("stayed inside lease", &["src/sub/mod.py"]),
+    );
+
+    // 3. Root wakes on `rev/audit`'s blocking `MsgParent` and tries `MsgSubagent` granting writable paths to `Reviewer` -> rejected!
+    worker.push_json(
+        "root",
+        ExoChannel::MsgSubagent,
+        &MsgSubagentRequest {
+            to: NonEmptyVec::singleton(ActorId::new("rev/audit").unwrap()),
+            directive: "Try illegal Reviewer grant.".to_string(),
+            grant_paths: vec![WorkspaceRelPath::new("src/other").unwrap()],
+        },
+    );
+    // Root sends valid `MsgSubagent` without `grant_paths` to `rev/audit`, `rev/audit` responds, then root finishes:
+    worker.push_json(
+        "root",
+        ExoChannel::MsgSubagent,
+        &MsgSubagentRequest {
+            to: NonEmptyVec::singleton(ActorId::new("rev/audit").unwrap()),
+            directive: "Proceed read-only.".to_string(),
+            grant_paths: Vec::new(),
+        },
+    );
+    assert!(
+        portia_exo::scheduler::AttenuatedChildLease::for_subagent_grant(
+            &ActorNodeId::root(),
+            &WorkspaceLease::default(),
+            WorktreePosture::DirtyUnverified,
+            &ActorNodeId(ActorId::new("impl/sub").unwrap()),
+            ExoRoleStance::Implementer,
+            &WorkspaceLease {
+                actor_id: ActorId::new("impl/sub").unwrap(),
+                owned_paths: owned_set(&["src/sub"]),
+                read_only: false,
+            },
+            &[WorkspaceRelPath::new("src/other").unwrap()],
+        )
+        .is_err(),
+        "AttenuatedChildLease::for_subagent_grant must reject dirty parent postures"
+    );
+    worker.push_json(
+        "rev+audit",
+        ExoChannel::Respond,
+        &respond_ok("audit complete", &[]),
+    );
+    worker.push_text("root", ExoChannel::Python, "assert True\n");
+    worker.push_json("root", ExoChannel::Respond, &respond_ok("done", &[]));
+
+    let mut sched = ActorScheduler::boot_root(
+        &mut worker,
+        sandbox,
+        "Verify monotonic WorkspaceLease attenuation and prefix SHA-256 framing.",
+        TmlReasoningEffort::XHigh099,
+        ActorSchedulerConfig {
+            max_total_turns: 24,
+            ..ActorSchedulerConfig::default()
+        },
+        4242,
+        Arc::new(BytePlusOneBpeEncoder),
+    )
+    .await
+    .expect("boot_root");
+
+    // Check `compute_token_tape_prefix_sha256` exact `<bank.wire_key()>\t<tid>\n` framing (`R-2`):
+    let root_tree = &sched.node(&ActorNodeId::root()).unwrap().episode.context_tree;
+    assert_eq!(
+        compute_token_tape_prefix_sha256(root_tree, 0),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    let flat = flatten_token_tape(root_tree);
+    let mut manual_hasher = Sha256::new();
+    let mut seen = 0usize;
+    for sp in &flat.spans {
+        let key = sp.bank.wire_key();
+        for &tid in &sp.token_ids {
+            if seen >= 7 {
+                break;
+            }
+            manual_hasher.update(format!("{key}\t{tid}\n").as_bytes());
+            seen += 1;
+        }
+    }
+    assert_eq!(
+        compute_token_tape_prefix_sha256(root_tree, 7),
+        hex::encode(manual_hasher.finalize())
+    );
+
+    let receipt = sched
+        .run_until_root_done(&mut worker)
+        .await
+        .expect("run_until_root_done");
+    assert!(matches!(receipt.root_status, ActorRunStatus::Completed { .. }));
+
+    let failed_forks: Vec<_> = receipt
+        .turn_records
+        .iter()
+        .filter(|r| r.channel == ExoChannel::Fork && !r.outcome_ok)
+        .collect();
+    assert_eq!(
+        failed_forks.len(),
+        3,
+        "all 3 out-of-lease Fork kinds (Subtasks, Helper, Speculative) on impl/sub must fail closed"
+    );
+    let failed_grants: Vec<_> = receipt
+        .turn_records
+        .iter()
+        .filter(|r| r.channel == ExoChannel::MsgSubagent && !r.outcome_ok)
+        .collect();
+    assert_eq!(
+        failed_grants.len(),
+        1,
+        "grant_paths toward ExoRoleStance::Reviewer must fail closed"
+    );
+}
+
+#[tokio::test]
+async fn persisted_scheduler_tree_resumes_cleanly_across_fork_pause_with_live_children() {
+    let owned_set = |paths: &[&str]| -> OwnedPathSet {
+        OwnedPathSet::Prefixes(
+            paths
+                .iter()
+                .map(|p| WorkspaceRelPath::new(*p).unwrap())
+                .collect(),
+        )
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("fork_resume_repo");
+    init_git_repo(
+        &repo,
+        &[("src/a.py", "A = 0\n"), ("src/b.py", "B = 0\n")],
+    );
+    let sandbox = JjSandbox::init_or_attach(
+        InProcessGuestPort::new(
+            portia_exo::DisposableSandboxDir::in_tempdir(&tmp, &repo).expect("sandbox"),
+        ),
+        WorkspaceLease::default(),
+    )
+    .await
+    .expect("init jj");
+
+    let mut worker = ExactPythonModelShadowWorker::new_byte_bpe();
+    worker.push_json(
+        "root",
+        ExoChannel::Fork,
+        &ForkRequest {
+            kind: ExoForkKind::Subtasks,
+            subtasks: NonEmptyVec::from_head_tail(
+                SubtaskSpec {
+                    name: "impl/wa".to_string(),
+                    role_stance: ExoRoleStance::Implementer,
+                    boot_mode: ForkBootMode::DoorwayFresh,
+                    owned_paths: owned_set(&["src/a.py"]),
+                    contract: "Set A = 1.".to_string(),
+                },
+                [SubtaskSpec {
+                    name: "impl/wb".to_string(),
+                    role_stance: ExoRoleStance::Implementer,
+                    boot_mode: ForkBootMode::DoorwayFresh,
+                    owned_paths: owned_set(&["src/b.py"]),
+                    contract: "Set B = 2.".to_string(),
+                }],
+            ),
+        },
+    );
+
+    let cfg = ActorSchedulerConfig {
+        max_total_turns: 16,
+        ..ActorSchedulerConfig::default()
+    };
+    let mut sched_before = ActorScheduler::boot_root(
+        &mut worker,
+        sandbox,
+        "Update A and B via forked subagents across a persisted pause.",
+        TmlReasoningEffort::XHigh099,
+        cfg.clone(),
+        909,
+        Arc::new(BytePlusOneBpeEncoder),
+    )
+    .await
+    .expect("boot_root");
+
+    // Step Turn 0 (`Fork`): `root` now has 2 live children (`impl/wa`, `impl/wb`)!
+    sched_before
+        .step_next_turn(&mut worker)
+        .await
+        .expect("step fork turn");
+    assert_eq!(
+        sched_before
+            .node(&ActorNodeId::root())
+            .unwrap()
+            .episode
+            .epistemic
+            .active_children,
+        2
+    );
+
+    // Serialize `PersistedSchedulerState` to JSON and rehydrate onto a fresh cold worker + fresh `JjSandbox`:
+    let persisted_json =
+        serde_json::to_string(&sched_before.export_persisted_state()).expect("serialize tree");
+    drop(sched_before);
+    let restored_tree: portia_exo::PersistedSchedulerState =
+        serde_json::from_str(&persisted_json).expect("deserialize tree");
+
+    let fresh_sandbox = JjSandbox::init_or_attach(
+        InProcessGuestPort::new(
+            portia_exo::DisposableSandboxDir::open_existing(&repo).expect("open sandbox"),
+        ),
+        WorkspaceLease::default(),
+    )
+    .await
+    .expect("re-attach sandbox");
+
+    let mut cold_worker = ExactPythonModelShadowWorker::new_byte_bpe();
+    cold_worker.push_json(
+        "impl+wa",
+        ExoChannel::Edit,
+        &single_edit("src/a.py", "A = 0", "A = 1"),
+    );
+    cold_worker.push_json("impl+wa", ExoChannel::Commit, &commit_true("set A=1"));
+    cold_worker.push_json(
+        "impl+wa",
+        ExoChannel::Respond,
+        &respond_ok("A=1", &["src/a.py"]),
+    );
+    cold_worker.push_json(
+        "impl+wb",
+        ExoChannel::Edit,
+        &single_edit("src/b.py", "B = 0", "B = 2"),
+    );
+    cold_worker.push_json("impl+wb", ExoChannel::Commit, &commit_true("set B=2"));
+    cold_worker.push_json(
+        "impl+wb",
+        ExoChannel::Respond,
+        &respond_ok("B=2", &["src/b.py"]),
+    );
+    cold_worker.push_text(
+        "root",
+        ExoChannel::Python,
+        "assert open('src/a.py').read() == 'A = 1\\n'\nassert open('src/b.py').read() == 'B = 2\\n'\n",
+    );
+    cold_worker.push_json(
+        "root",
+        ExoChannel::Respond,
+        &respond_ok("merged A and B", &["src/a.py", "src/b.py"]),
+    );
+
+    let mut sched_resumed = ActorScheduler::resume_persisted_tree(
+        &mut cold_worker,
+        fresh_sandbox,
+        restored_tree,
+        cfg,
+        909,
+        Arc::new(BytePlusOneBpeEncoder),
+        false,
+    )
+    .await
+    .expect("resume_persisted_tree with live children");
+
+    let final_receipt = sched_resumed
+        .run_until_root_done(&mut cold_worker)
+        .await
+        .expect("complete resumed multi-actor tree");
+    assert!(matches!(
+        final_receipt.root_status,
+        ActorRunStatus::Completed { .. }
+    ));
+    assert_eq!(
+        std::fs::read_to_string(repo.join("src/a.py")).unwrap(),
+        "A = 1\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("src/b.py")).unwrap(),
+        "B = 2\n"
+    );
+
+    // Verify causal root CPU replay across the entire paused+resumed Fork -> OctoMerge -> Respond episode (`R-1`):
+    let (replayed_state, summary, _) = final_receipt
+        .replay_root_on_cpu(portia_core::relay::BankResolutionPolicy::AllRequestedMounted)
+        .expect("replay_root_on_cpu");
+    assert_eq!(replayed_state.epistemic, final_receipt.final_root_epistemic);
+    assert_eq!(summary.turns_executed, 3);
 }

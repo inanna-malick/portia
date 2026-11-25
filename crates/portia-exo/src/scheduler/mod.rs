@@ -11,8 +11,9 @@ pub use boot::{
     build_cross_role_reprefill_spans, build_subagent_charter, build_subagent_charter_for_fork,
     build_subagent_charter_with_bpe, count_turn_records_in_tree, estimate_charter_tokens,
     extract_clause_token_spans, find_overlapping_owned_path, max_next_turn_id_in_tree,
-    resolve_fold_pin_cache, validate_disjoint_sibling_leases, BuiltSubagentCharter,
-    ChildCloneBootOutcome, ClonedKvLineage, DoorwayCharter, EXO_DOORWAY_CHARTER_MAX_TOKENS,
+    resolve_fold_pin_cache, validate_disjoint_fork_leases, validate_disjoint_sibling_leases,
+    AttenuatedChildLease, BuiltSubagentCharter, ChildCloneBootOutcome, ClonedKvLineage,
+    DoorwayCharter, EXO_DOORWAY_CHARTER_MAX_TOKENS,
 };
 pub use bpe_encoder::{
     resolve_tokenizer_json_for_model, resolve_tokenizer_json_in_cache_root, BytePlusOneBpeEncoder,
@@ -20,8 +21,9 @@ pub use bpe_encoder::{
 };
 pub use engine::{
     build_deflation_wire_spec_safetensors, derive_turn_rng_seed,
-    persist_deflation_basis_safetensors, ActorNodeState, ActorRunStatus, ActorScheduler,
-    ActorTurnStreamRecord, CheckpointPauseReason, PenSpanWindow, SchedulerRunReceipt,
+    persist_deflation_basis_safetensors, replay_episode_tape_on_cpu, top5_opcode_logits_from_map,
+    ActorNodeState, ActorRunStatus, ActorScheduler, ActorTurnStreamRecord, CheckpointPauseReason,
+    PenSpanWindow, PersistedActorNodeState, PersistedSchedulerState, SchedulerRunReceipt,
 };
 
 use crate::automaton::WorktreePosture;
@@ -262,6 +264,12 @@ pub enum SchedulerError {
     },
     #[error("parent workspace has unverified posture `{posture:?}`; verify or commit before forking writable subtasks, or fork a 0-owned-path `Reviewer`")]
     DirtyParentWritableFork { posture: WorktreePosture },
+    #[error("monotonic workspace lease violation from `{parent}` to `{child}`: {detail}")]
+    LeaseAttenuationViolation {
+        parent: ActorNodeId,
+        child: ActorNodeId,
+        detail: String,
+    },
     #[error("deadlocked actor tree: all {suspended_actors} active actors are waiting on mailboxes")]
     DeadlockedActors { suspended_actors: usize },
     #[error("jj merge conflict integrating child `{child}` into `{parent}`: {detail}")]

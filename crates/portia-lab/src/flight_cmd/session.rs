@@ -5,7 +5,7 @@
 use super::breakpoints::{evaluate_turn_breakpoint, FlightPauseReason};
 use crate::gym_cmd::{
     write_episode_anchors_parquet, DeepSweTaskSpec, ExoEpisodeRow, GymError, GymTraceDeck,
-    DEFAULT_VAULT_SPLIT_SEED,
+    SweepLeaseId, DEFAULT_VAULT_SPLIT_SEED,
 };
 use crate::lab_cli::write_json_atomic_persist;
 use portia_core::coords::{ContainerId, GitCommitSha, GlobalStep, JjOpId};
@@ -15,20 +15,22 @@ use portia_core::exo::{
     SnapshotId, TmlReasoningEffort, WorkerEndpointSpec,
 };
 use portia_core::hylo::RoseTree;
+use portia_core::machine::PrefillReply;
 use portia_core::{
     CartridgeBank, CoreProtocolError, EpisodeObservation, KvPrefillDisposition, PenOwner,
     PrefillSegmentKind,
 };
 use portia_exo::sandbox::SealedCheckpoint;
 use portia_exo::scheduler::{
-    ActorNodeId, ActorScheduler, ActorSchedulerConfig, ActorTurnStreamRecord, SchedulerRunReceipt,
+    ActorNodeId, ActorScheduler, ActorSchedulerConfig, ActorTurnStreamRecord,
+    PersistedSchedulerState, SchedulerRunReceipt,
 };
 use portia_exo::{
     advance, flatten_token_tape, normalize_exo_wire_body, outcome_to_transition_event,
-    ContextNode, ContextTree, ExoEpisodeState, ExoEpistemicState, ExoRoleStance, ExoToolCall,
-    GuestExecPort, JjSandbox, PlainBpeEncoder, TurnId,
+    top5_opcode_logits_from_map, ContextNode, ContextTree, ExoEpisodeState, ExoEpistemicState,
+    ExoRoleStance, ExoToolCall, GuestExecPort, JjSandbox, PlainBpeEncoder, TurnId,
 };
-use portia_runtime::{WorkerFatalError, WorkerTransport};
+use portia_runtime::{RecordedEffectReply, WorkerFatalError, WorkerTransport};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -264,6 +266,8 @@ pub struct FlightSessionState {
     pub root_context_tree: ContextTree,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub persisted_root_state: Option<ExoEpisodeState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persisted_scheduler_state: Option<PersistedSchedulerState>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub persisted_jj_checkpoints: BTreeMap<TurnId, SealedCheckpoint>,
     #[serde(default)]
@@ -390,40 +394,11 @@ pub fn prefill_context_tree_spans<W: WorkerTransport + ?Sized>(
     Ok(tape.total_tokens)
 }
 
-/// Synthesize deterministic ranked top-5 competing `13`-opcode coda logits for a turn record when
-/// full skeleton tensors are not yet materialized on disk.
-#[must_use]
-pub fn synthesize_top5_opcode_logits(chosen: ExoChannel) -> Vec<(String, f32)> {
-    const ALL_13: [ExoChannel; 13] = [
-        ExoChannel::Rg,
-        ExoChannel::Read,
-        ExoChannel::Edit,
-        ExoChannel::Bash,
-        ExoChannel::Python,
-        ExoChannel::Commit,
-        ExoChannel::Respond,
-        ExoChannel::Rewind,
-        ExoChannel::Fold,
-        ExoChannel::Fork,
-        ExoChannel::MsgSubagent,
-        ExoChannel::MsgParent,
-        ExoChannel::Escalate,
-    ];
-    let mut out = Vec::with_capacity(5);
-    out.push((chosen.as_str().to_string(), 4.20));
-    let fallbacks = [-0.65_f32, -1.35, -2.10, -2.95];
-    let mut rank_i = 0usize;
-    for cand in ALL_13 {
-        if cand == chosen {
-            continue;
-        }
-        out.push((cand.as_str().to_string(), fallbacks[rank_i]));
-        rank_i += 1;
-        if rank_i >= fallbacks.len() {
-            break;
-        }
-    }
-    out
+fn format_measured_top5_coda_logits(logits_13: &BTreeMap<ExoChannel, f32>) -> Vec<(String, f32)> {
+    top5_opcode_logits_from_map(logits_13)
+        .into_iter()
+        .map(|(ch, val)| (ch.as_str().to_string(), val))
+        .collect()
 }
 
 fn parse_jj_op_id_lossless(raw: &str) -> JjOpId {
@@ -691,7 +666,7 @@ where
                     post_turn_snapshot_id: post_snap,
                     pre_turn_episode_state,
                     emitted_tokens,
-                    top5_coda_logits: synthesize_top5_opcode_logits(rec.channel),
+                    top5_coda_logits: format_measured_top5_coda_logits(&rec.opcode_logits_13),
                 });
 
                 if pause_reason.is_none() {
@@ -832,7 +807,7 @@ impl<P: GuestExecPort> FlightSession<P> {
         std::fs::create_dir_all(run_dir_buf.join("bundle"))?;
 
         let fid = flight_id.into();
-        let kv_prefix = format!("flight_{fid}");
+        let kv_prefix = SweepLeaseId::from_seed_or_random(None).flight_slot_prefix();
         let max_turns = resource_profile.breakpoints.catastrophe_max_turns.max(1);
         let sched_cfg = ActorSchedulerConfig {
             max_total_turns: max_turns,
@@ -889,6 +864,7 @@ impl<P: GuestExecPort> FlightSession<P> {
 
         let init_receipt = scheduler.run_receipt()?;
         let persisted_root_state = scheduler.node(&ActorNodeId::root()).map(|n| n.episode.clone());
+        let persisted_scheduler_state = Some(scheduler.export_persisted_state());
         let persisted_jj_checkpoints = scheduler.sandbox().checkpoints().clone();
 
         let state = FlightSessionState {
@@ -914,6 +890,7 @@ impl<P: GuestExecPort> FlightSession<P> {
             root_epistemic: init_receipt.final_root_epistemic,
             root_context_tree: init_receipt.final_root_context_tree,
             persisted_root_state,
+            persisted_scheduler_state,
             persisted_jj_checkpoints,
             turn_records: Vec::new(),
             turn_checkpoints: Vec::new(),
@@ -965,7 +942,9 @@ impl<P: GuestExecPort> FlightSession<P> {
             worker.select_kv_slot(root_slot.as_str());
             if let Some(post_snap) = state
                 .turn_checkpoints
-                .last()
+                .iter()
+                .rev()
+                .find(|c| c.actor_id == "root")
                 .and_then(|c| c.post_turn_snapshot_id.clone())
             {
                 let expected_toks = flatten_token_tape(&ep_state.context_tree).total_tokens;
@@ -1003,15 +982,59 @@ impl<P: GuestExecPort> FlightSession<P> {
                         KvPrefillDisposition::AppendIntraTurnKv,
                     )?;
                 }
-                ep_state.context_tree.children.push(RoseTree {
+                let goal_node = RoseTree {
                     label: ContextNode::UserGoal {
                         wire_text: cleaned,
-                        tokens: dir_tokens,
+                        tokens: dir_tokens.clone(),
                         bank: dir_bank,
                         post_goal_snapshot: None,
                     },
                     children: Vec::new(),
-                });
+                };
+                ep_state.context_tree.children.push(goal_node.clone());
+                if let Some(ref mut ps) = state.persisted_scheduler_state {
+                    let root_id = ps.root_id.clone();
+                    if let Some(root_pn) = ps.nodes.get_mut(&root_id) {
+                        root_pn.episode.context_tree.children.push(goal_node.clone());
+                        let has_turn_exec = root_pn
+                            .replay_tape
+                            .0
+                            .iter()
+                            .any(|e| matches!(e, RecordedEffectReply::ExecAction(_)));
+                        if !has_turn_exec {
+                            ps.initial_root_episode_state
+                                .context_tree
+                                .children
+                                .push(goal_node);
+                            if let Some(RecordedEffectReply::Prefill(first_pf)) =
+                                root_pn.replay_tape.0.first_mut()
+                            {
+                                first_pf.token_ids.extend_from_slice(dir_tokens.as_slice());
+                            } else {
+                                root_pn.replay_tape.0.push(RecordedEffectReply::Prefill(
+                                    PrefillReply {
+                                        token_ids: dir_tokens.as_slice().to_vec(),
+                                        ..PrefillReply::default()
+                                    },
+                                ));
+                            }
+                        } else {
+                            if let Some(last_exec) = root_pn.replay_tape.0.iter_mut().rev().find_map(
+                                |e| match e {
+                                    RecordedEffectReply::ExecAction(ex) => Some(ex),
+                                    _ => None,
+                                },
+                            ) {
+                                last_exec.env_state.context_tree.children.push(goal_node);
+                            }
+                            if let Some(RecordedEffectReply::Prefill(tail_pf)) =
+                                root_pn.replay_tape.0.last_mut()
+                            {
+                                tail_pf.token_ids.extend_from_slice(dir_tokens.as_slice());
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -1049,24 +1072,45 @@ impl<P: GuestExecPort> FlightSession<P> {
             })
             .await?;
 
-        let scheduler = ActorScheduler::resume_persisted_root(
-            worker,
-            sandbox,
-            ep_state,
-            prior_turns_executed,
-            sched_cfg,
-            state.seed,
-            bpe_encoder,
-            slot_is_warm,
-        )
-        .await?
-        .with_deflation_vault_dir(&state.run_dir);
+        let scheduler = if let Some(mut persisted_tree) = state.persisted_scheduler_state.take() {
+            persisted_tree.total_turns_executed = persisted_tree
+                .total_turns_executed
+                .max(prior_turns_executed);
+            if let Some(root_pn) = persisted_tree.nodes.get_mut(&persisted_tree.root_id) {
+                root_pn.episode.effort = state.effort;
+            }
+            ActorScheduler::resume_persisted_tree(
+                worker,
+                sandbox,
+                persisted_tree,
+                sched_cfg,
+                state.seed,
+                bpe_encoder,
+                slot_is_warm,
+            )
+            .await?
+            .with_deflation_vault_dir(&state.run_dir)
+        } else {
+            ActorScheduler::resume_persisted_root(
+                worker,
+                sandbox,
+                ep_state,
+                prior_turns_executed,
+                sched_cfg,
+                state.seed,
+                bpe_encoder,
+                slot_is_warm,
+            )
+            .await?
+            .with_deflation_vault_dir(&state.run_dir)
+        };
 
         if let Some(root_node) = scheduler.node(&ActorNodeId::root()) {
             state.root_epistemic = root_node.episode.epistemic.clone();
             state.root_context_tree = root_node.episode.context_tree.clone();
             state.persisted_root_state = Some(root_node.episode.clone());
         }
+        state.persisted_scheduler_state = Some(scheduler.export_persisted_state());
         state.persisted_jj_checkpoints = scheduler.sandbox().checkpoints().clone();
         state.status = FlightStatusKind::Paused;
         state.save_atomic()?;
@@ -1126,6 +1170,7 @@ impl<P: GuestExecPort> FlightSession<P> {
             .scheduler
             .node(&ActorNodeId::root())
             .map(|n| n.episode.clone());
+        self.state.persisted_scheduler_state = Some(self.scheduler.export_persisted_state());
         self.state.persisted_jj_checkpoints = self.scheduler.sandbox().checkpoints().clone();
         self.state.last_pause_reason = Some(slice.pause_reason.clone());
         self.state.status = if self.scheduler.is_root_terminal() && !self.state.keep_warm {

@@ -88,7 +88,8 @@ fn template_repo() -> &'static PristineTemplateRepo {
 
         let colocated_path = dir.path().join("colocated_repo");
         copy_dir_recursive(&git_only_path, &colocated_path);
-        let colocated_clone = colocated_path.clone();
+        let colocated_sb =
+            portia_exo::DisposableSandboxDir::in_tempdir(&dir, &colocated_path).expect("sandbox");
         std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -96,7 +97,7 @@ fn template_repo() -> &'static PristineTemplateRepo {
                 .expect("template rt");
             rt.block_on(async move {
                 let _ = JjSandbox::init_or_attach(
-                    InProcessGuestPort::new(&colocated_clone),
+                    InProcessGuestPort::new(colocated_sb),
                     WorkspaceLease::default(),
                 )
                 .await
@@ -235,7 +236,10 @@ proptest! {
         copy_dir_recursive(&tmpl.colocated_path, &work_repo);
 
         shared_rt().block_on(async {
-            let port = InProcessGuestPort::new(&work_repo);
+            let port = InProcessGuestPort::new(
+                portia_exo::DisposableSandboxDir::in_tempdir(&case_tmp, &work_repo)
+                    .expect("sandbox"),
+            );
             let mut sandbox = JjSandbox::init_or_attach(port, WorkspaceLease::default())
                 .await
                 .expect("init_or_attach");
@@ -580,7 +584,12 @@ async fn workspace_lease_enforces_owned_paths_on_edit_and_rolls_back_bash_escape
         read_only: false,
     };
 
-    let mut sandbox = JjSandbox::init_or_attach(InProcessGuestPort::new(&repo), lease)
+    let mut sandbox = JjSandbox::init_or_attach(
+        InProcessGuestPort::new(
+            portia_exo::DisposableSandboxDir::in_tempdir(&tmp, &repo).expect("sandbox"),
+        ),
+        lease,
+    )
         .await
         .expect("init");
 
@@ -815,7 +824,12 @@ async fn multi_actor_jj_workspaces_auto_rebase_octo_merge_conflicts_and_rewind_r
     std::fs::write(repo.join("node_modules/.bin/mock_tool"), b"#!/bin/sh\necho ok\n")
         .expect("write mock_tool");
 
-    let mut sandbox = JjSandbox::init_or_attach(InProcessGuestPort::new(&repo), WorkspaceLease::default())
+    let mut sandbox = JjSandbox::init_or_attach(
+        InProcessGuestPort::new(
+            portia_exo::DisposableSandboxDir::in_tempdir(&tmp, &repo).expect("sandbox"),
+        ),
+        WorkspaceLease::default(),
+    )
         .await
         .expect("init colocated jj");
 
@@ -1270,7 +1284,9 @@ async fn multi_actor_jj_workspaces_auto_rebase_octo_merge_conflicts_and_rewind_r
 
     // 9. `init_or_attach_with_base` preserves explicit `original_base` even after `HEAD` advanced!
     let reattached = JjSandbox::init_or_attach_with_base(
-        InProcessGuestPort::new(&repo),
+        InProcessGuestPort::new(
+            portia_exo::DisposableSandboxDir::in_tempdir(&tmp, &repo).expect("sandbox"),
+        ),
         WorkspaceLease::default(),
         Some(&original_base),
     )
@@ -1331,7 +1347,12 @@ async fn root_approach_a_and_b_auto_track_none_out_of_tree_pep660_and_posix_mode
     }
 
     let mut sandbox =
-        JjSandbox::init_or_attach(InProcessGuestPort::new(&repo), WorkspaceLease::default())
+        JjSandbox::init_or_attach(
+            InProcessGuestPort::new(
+                portia_exo::DisposableSandboxDir::in_tempdir(&tmp, &repo).expect("sandbox"),
+            ),
+            WorkspaceLease::default(),
+        )
             .await
             .expect("init_or_attach");
 
@@ -1810,7 +1831,9 @@ async fn pure_rust_git_unified_patch_passes_git_apply_check_across_moves_no_eol_
     copy_dir_recursive(&repo, &apply_target);
 
     let sandbox = JjSandbox::init_or_attach(
-        InProcessGuestPort::new(&repo),
+        InProcessGuestPort::new(
+            portia_exo::DisposableSandboxDir::in_tempdir(&tmp, &repo).expect("sandbox"),
+        ),
         WorkspaceLease::default(),
     )
     .await
@@ -1996,7 +2019,9 @@ async fn chmod_0000_unreadable_dir_resilience_and_finalize_to_git_head_restores_
     let base_rev = run_git(&["rev-parse", "HEAD"]);
 
     let mut sandbox = JjSandbox::init_or_attach(
-        InProcessGuestPort::new(&repo),
+        InProcessGuestPort::new(
+            portia_exo::DisposableSandboxDir::in_tempdir(&tmp, &repo).expect("sandbox"),
+        ),
         WorkspaceLease::default(),
     )
     .await
@@ -2149,4 +2174,155 @@ async fn chmod_0000_unreadable_dir_resilience_and_finalize_to_git_head_restores_
         git_diff.contains("-VALUE = 1") && git_diff.contains("+VALUE = 99"),
         "git diff <base> HEAD must reflect finalized commit: {git_diff}"
     );
+}
+
+#[tokio::test]
+async fn bash_and_python_timeouts_atomically_roll_back_tracked_and_untracked_mutations_and_reset_python_repl()
+{
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("timeout_rollback_repo");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(repo.join("src/app.py"), "VAL = 1\n").unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.email", "exo@portia.local"][..],
+        &["config", "user.name", "Exo"][..],
+        &["add", "."][..],
+        &["commit", "-q", "-m", "base"][..],
+    ] {
+        assert!(std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+    }
+
+    // Verify `PayloadTruncated` wire error contains zero prompt-stuffing coaching suffix (`Q-3b`):
+    let trunc_msg = ModelVisibleToolError::PayloadTruncated {
+        channel: "edit".to_string(),
+        max_tokens: 4096,
+    }
+    .to_string();
+    assert!(!trunc_msg.contains("split large edits"));
+
+    let mut sandbox = JjSandbox::init_or_attach(
+        InProcessGuestPort::new(
+            portia_exo::DisposableSandboxDir::in_tempdir(&tmp, &repo).expect("sandbox"),
+        ),
+        WorkspaceLease::default(),
+    )
+    .await
+    .expect("init sandbox");
+
+    // 1. Seed Python REPL state, then trigger a `Bash` timeout that mutates `src/app.py` and creates `leak_bash.txt`:
+    exec_python(
+        &mut sandbox,
+        &PythonRequest {
+            source: "REPL_TOKEN = 'alive_before_bash_timeout'".to_string(),
+            timeout_ms: Some(5_000),
+        },
+    )
+    .await
+    .expect("py io")
+    .expect("py ok");
+
+    let bash_res = portia_exo::sandbox::exec_bash(
+        &mut sandbox,
+        &portia_exo::BashRequest {
+            cmd: "printf 'VAL = 999\\n' > src/app.py && printf 'leak\\n' > leak_bash.txt && sleep 5"
+                .to_string(),
+            timeout_ms: Some(120),
+        },
+    )
+    .await
+    .expect("bash io");
+    assert!(
+        matches!(bash_res, Err(ModelVisibleToolError::CommandTimedOut { .. })),
+        "expected CommandTimedOut on bash timeout, got: {bash_res:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("src/app.py")).unwrap(),
+        "VAL = 1\n",
+        "Bash timeout must atomically restore tracked files"
+    );
+    assert!(
+        !repo.join("leak_bash.txt").exists(),
+        "Bash timeout must remove newly created untracked files"
+    );
+
+    let py_check_1 = exec_python(
+        &mut sandbox,
+        &PythonRequest {
+            source: "print('HAS_REPL_TOKEN=', 'REPL_TOKEN' in globals())\nREPL_TOKEN_2 = 'seed2'"
+                .to_string(),
+            timeout_ms: Some(5_000),
+        },
+    )
+    .await
+    .expect("py check 1 io")
+    .expect("py check 1 ok");
+    match py_check_1 {
+        ExoToolOutcome::Ok {
+            rendered_wire_body, ..
+        } => assert!(
+            rendered_wire_body.contains("HAS_REPL_TOKEN= False"),
+            "Bash timeout rollback must reset persistent Python REPL globals, got: {rendered_wire_body}"
+        ),
+        other => panic!("unexpected outcome: {other:?}"),
+    }
+
+    // 2. Trigger a `Python` timeout that mutates `src/app.py`, writes `leak_py.txt`, and poisons globals:
+    let py_timeout_res = exec_python(
+        &mut sandbox,
+        &PythonRequest {
+            source: concat!(
+                "import time\n",
+                "open('src/app.py', 'w').write('VAL = 888\\n')\n",
+                "open('leak_py.txt', 'w').write('leak\\n')\n",
+                "REPL_TOKEN_2 = 'poisoned'\n",
+                "time.sleep(5)\n",
+            )
+            .to_string(),
+            timeout_ms: Some(120),
+        },
+    )
+    .await
+    .expect("py timeout io");
+    assert!(
+        matches!(
+            py_timeout_res,
+            Err(ModelVisibleToolError::CommandTimedOut { .. })
+        ),
+        "expected CommandTimedOut on python timeout, got: {py_timeout_res:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("src/app.py")).unwrap(),
+        "VAL = 1\n",
+        "Python timeout must atomically restore tracked files"
+    );
+    assert!(
+        !repo.join("leak_py.txt").exists(),
+        "Python timeout must remove newly created untracked files"
+    );
+
+    let py_check_2 = exec_python(
+        &mut sandbox,
+        &PythonRequest {
+            source: "print('HAS_REPL_TOKEN_2=', 'REPL_TOKEN_2' in globals())".to_string(),
+            timeout_ms: Some(5_000),
+        },
+    )
+    .await
+    .expect("py check 2 io")
+    .expect("py check 2 ok");
+    match py_check_2 {
+        ExoToolOutcome::Ok {
+            rendered_wire_body, ..
+        } => assert!(
+            rendered_wire_body.contains("HAS_REPL_TOKEN_2= False"),
+            "Python timeout rollback must reset persistent Python REPL globals, got: {rendered_wire_body}"
+        ),
+        other => panic!("unexpected outcome: {other:?}"),
+    }
 }

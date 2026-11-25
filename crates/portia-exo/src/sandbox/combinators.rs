@@ -298,6 +298,36 @@ pub async fn exec_edit<P: GuestExecPort>(
 
 const MUTATING_CHECK_POSTURE_NOTE: &str = "\n[note: command modified tracked workspace files -> posture=dirty_unverified; run an explicit non-mutating test command (e.g. pytest, cargo test, go test) or commit verify_cmd before respond]";
 
+async fn rollback_timed_out_workspace_and_python<P: GuestExecPort>(
+    sandbox: &mut JjSandbox<P>,
+    digest_before: &super::jj_dag::TrackedTreeDigest,
+    untracked_before: &[WorkspaceRelPath],
+) -> Result<(), HarnessInternalError> {
+    let actor_id = sandbox.active_actor().clone();
+    let _ = sandbox
+        .exec_active_guest_op(GuestOp::PythonRepl(GuestPythonReplRequest::reset_only(
+            actor_id, ".",
+        )))
+        .await;
+    let post_timeout = sandbox.tracked_tree_digest().await?;
+    if post_timeout.diff_sha256 != digest_before.diff_sha256
+        || post_timeout.jj_commit_id != digest_before.jj_commit_id
+    {
+        sandbox
+            .restore_active_workspace_to_commit(&digest_before.jj_commit_id)
+            .await?;
+    }
+    let untracked_after = sandbox.list_untracked_workspace_files().await?;
+    let created_untracked: Vec<WorkspaceRelPath> = untracked_after
+        .into_iter()
+        .filter(|p| !untracked_before.contains(p))
+        .collect();
+    if !created_untracked.is_empty() {
+        sandbox.remove_workspace_files(&created_untracked).await?;
+    }
+    Ok(())
+}
+
 pub async fn exec_bash<P: GuestExecPort>(
     sandbox: &mut JjSandbox<P>,
     req: &BashRequest,
@@ -361,6 +391,7 @@ pub async fn exec_bash_at_turn<P: GuestExecPort>(
     };
 
     if exec_out.timed_out {
+        rollback_timed_out_workspace_and_python(sandbox, &digest_before, &untracked_before).await?;
         return Ok(Err(ModelVisibleToolError::CommandTimedOut { timeout_ms }));
     }
 
@@ -496,6 +527,7 @@ pub async fn exec_python_with_reset<P: GuestExecPort>(
     };
 
     if py_out.timed_out {
+        rollback_timed_out_workspace_and_python(sandbox, &digest_before, &untracked_before).await?;
         return Ok(Err(ModelVisibleToolError::CommandTimedOut { timeout_ms }));
     }
 

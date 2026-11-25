@@ -74,15 +74,45 @@ pub struct OctoMergeOutcome {
     pub conflicted_paths: Vec<WorkspaceRelPath>,
 }
 
-#[derive(Debug, Clone)]
-struct ActorWorkspaceEntry {
-    rel_dir: String,
-    lease: WorkspaceLease,
-    comparison_base_rev: String,
-    scaffold_commit_id: String,
-    rewind_floor: TurnId,
-    wired_env: BTreeMap<String, String>,
+/// Serializable actor workspace entry persisted inside [`PersistedSandboxState`] across warm pauses (`R-2`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedActorWorkspaceEntry {
+    pub rel_dir: String,
+    pub lease: WorkspaceLease,
+    pub comparison_base_rev: String,
+    pub scaffold_commit_id: String,
+    pub rewind_floor: TurnId,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub wired_env: BTreeMap<String, String>,
 }
+
+/// Serializable `JjSandbox` actor-workspace & per-actor checkpoint metadata persisted across warm pauses (`R-2`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedSandboxState {
+    pub base_git_rev: String,
+    #[serde(default)]
+    pub preserve_root_target_dir: bool,
+    #[serde(default = "ActorId::root")]
+    pub active_actor: ActorId,
+    #[serde(default)]
+    pub actors: BTreeMap<ActorId, PersistedActorWorkspaceEntry>,
+    #[serde(default)]
+    pub checkpoints_by_actor: BTreeMap<ActorId, BTreeMap<TurnId, SealedCheckpoint>>,
+}
+
+impl Default for PersistedSandboxState {
+    fn default() -> Self {
+        Self {
+            base_git_rev: String::new(),
+            preserve_root_target_dir: false,
+            active_actor: ActorId::root(),
+            actors: BTreeMap::new(),
+            checkpoints_by_actor: BTreeMap::new(),
+        }
+    }
+}
+
+type ActorWorkspaceEntry = PersistedActorWorkspaceEntry;
 
 /// Parametric colocated `jj` repository controller over any [`GuestExecPort`] (`ADR-07`, `ADR-09`).
 #[derive(Debug)]
@@ -462,6 +492,60 @@ impl<P: GuestExecPort> JjSandbox<P> {
         self.checkpoints = checkpoints.clone();
         self.checkpoints_by_actor
             .insert(self.active_actor.clone(), checkpoints);
+    }
+
+    /// Snapshot all per-actor workspace metadata and sealed checkpoints for warm `FlightSession` persistence (`R-2`).
+    #[must_use]
+    pub fn export_persisted_state(&self) -> PersistedSandboxState {
+        let mut actors = self.actors.clone();
+        if let Some(entry) = actors.get_mut(&self.active_actor) {
+            entry.lease = self.lease.clone();
+        }
+        let mut checkpoints_by_actor = self.checkpoints_by_actor.clone();
+        checkpoints_by_actor.insert(self.active_actor.clone(), self.checkpoints.clone());
+        PersistedSandboxState {
+            base_git_rev: self.base_git_rev.clone(),
+            preserve_root_target_dir: self.preserve_root_target_dir,
+            active_actor: self.active_actor.clone(),
+            actors,
+            checkpoints_by_actor,
+        }
+    }
+
+    /// Rehydrate all persisted child/root actor workspace entries and per-actor checkpoints (`R-2`).
+    pub fn restore_persisted_state(&mut self, persisted: PersistedSandboxState) {
+        if !persisted.base_git_rev.trim().is_empty() {
+            self.base_git_rev = persisted.base_git_rev;
+        }
+        self.preserve_root_target_dir = persisted.preserve_root_target_dir;
+        let repo_root = self.port.workspace_root().to_path_buf();
+        for (actor_id, mut entry) in persisted.actors {
+            if entry.wired_env.is_empty() {
+                let preserve_target = (entry.rel_dir.trim().is_empty()
+                    || entry.rel_dir.trim() == ".")
+                    && self.preserve_root_target_dir;
+                entry.wired_env =
+                    build_actor_workspace_env_with_target(&repo_root, &entry.rel_dir, preserve_target);
+            }
+            self.actors.insert(actor_id, entry);
+        }
+        for (actor_id, ckpts) in persisted.checkpoints_by_actor {
+            self.checkpoints_by_actor.insert(actor_id, ckpts);
+        }
+        let target_actor = if self.actors.contains_key(&persisted.active_actor) {
+            persisted.active_actor
+        } else {
+            ActorId::root()
+        };
+        if let Some(active_entry) = self.actors.get(&target_actor).cloned() {
+            self.active_actor = target_actor.clone();
+            self.lease = active_entry.lease;
+            self.checkpoints = self
+                .checkpoints_by_actor
+                .get(&target_actor)
+                .cloned()
+                .unwrap_or_default();
+        }
     }
 
     /// Return the monotonic `rewind_floor` for `actor_id` (`TurnId(0)` initially; advances across

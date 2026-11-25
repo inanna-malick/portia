@@ -16,7 +16,8 @@ pub use self::standalone_vcs::{
     archive_vcs_replay_tar_gz, copy_dir_recursive_preserving_symlinks,
     export_clean_workspace_patch, list_local_jj_op_log_ids, preinit_reset_workspace,
     restore_local_jj_op_and_checkout, restore_vcs_replay_tar_gz, sanitize_unified_git_patch,
-    try_run_guest_one_shot_cli, EXIT_CODE_MISSING_JJ_DIR,
+    try_run_guest_one_shot_cli, DisposableSandboxDir, FlightWorkspaceSource,
+    EXIT_CODE_MISSING_JJ_DIR, EXO_SANDBOX_SENTINEL_FILENAME,
 };
 
 use self::edit::exec_edit_op;
@@ -963,11 +964,10 @@ pub fn run_guest_stdio_main() -> ExitCode {
 }
 
 /// Zero-Docker in-process [`GuestExecPort`] calling [`execute_guest_op_internal`] with persistent
-/// per-actor Python REPL sessions against a host directory (`tempfile::TempDir`) for `< 1s`
-/// `cargo test` execution (`ADR-09`).
+/// per-actor Python REPL sessions against a witness-verified [`DisposableSandboxDir`] (`ADR-09`, `S-1`).
 #[derive(Debug, Clone)]
 pub struct InProcessGuestPort {
-    workspace_root: PathBuf,
+    sandbox: DisposableSandboxDir,
     static_bins_dir: Option<PathBuf>,
     active_runs: Arc<Mutex<ActiveRunRegistry>>,
     python_sessions: Arc<PythonReplSessionManager>,
@@ -976,14 +976,19 @@ pub struct InProcessGuestPort {
 
 impl InProcessGuestPort {
     #[must_use]
-    pub fn new(workspace_root: impl Into<PathBuf>) -> Self {
+    pub fn new(sandbox: DisposableSandboxDir) -> Self {
         Self {
-            workspace_root: workspace_root.into(),
+            sandbox,
             static_bins_dir: None,
             active_runs: Arc::new(Mutex::new(ActiveRunRegistry::default())),
             python_sessions: Arc::new(PythonReplSessionManager::default()),
             fs_write_lock: Arc::new(Mutex::new(())),
         }
+    }
+
+    #[must_use]
+    pub const fn sandbox_dir(&self) -> &DisposableSandboxDir {
+        &self.sandbox
     }
 
     #[must_use]
@@ -999,7 +1004,7 @@ impl InProcessGuestPort {
 
     pub fn exec_sync(&self, op: GuestOp) -> Result<GuestOpReply, HarnessInternalError> {
         let reply = execute_guest_op_internal(
-            &self.workspace_root,
+            self.sandbox.as_path(),
             self.static_bins_dir.as_deref(),
             None,
             Some(&self.active_runs),
@@ -1027,7 +1032,7 @@ impl InProcessGuestPort {
 
 impl GuestExecPort for InProcessGuestPort {
     fn workspace_root(&self) -> &Path {
-        &self.workspace_root
+        self.sandbox.as_path()
     }
 
     async fn exec_guest_op(&self, op: GuestOp) -> Result<GuestOpReply, HarnessInternalError> {

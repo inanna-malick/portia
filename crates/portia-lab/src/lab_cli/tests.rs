@@ -699,6 +699,7 @@ pq.write_table(attn, os.path.join(d, "attn_spans.parquet"))
         visit41_anchor_id: Some(1),
         v41_whitened_max_lag4_cos: Some(0.995),
         l23_clause_attn_mass: vec![0.01, 0.25],
+        opcode_logits_13: Default::default(),
     };
     std::fs::write(&jsonl_file, format!("{sample_rec}\n")).expect("write jsonl");
 
@@ -778,6 +779,7 @@ fn trace_d1_canonical_bundle_failures_jsonl_relative_drop_sandbox_html_and_bisec
         visit41_anchor_id: None,
         v41_whitened_max_lag4_cos: Some(0.32),
         l23_clause_attn_mass: vec![0.40],
+        opcode_logits_13: Default::default(),
     };
     let turn1 = ActorTurnStreamRecord {
         global_step: 1,
@@ -799,6 +801,7 @@ fn trace_d1_canonical_bundle_failures_jsonl_relative_drop_sandbox_html_and_bisec
         visit41_anchor_id: None,
         v41_whitened_max_lag4_cos: Some(0.991),
         l23_clause_attn_mass: vec![0.16],
+        opcode_logits_13: Default::default(),
     };
 
     let anchors_pq = write_episode_anchors_parquet(
@@ -920,6 +923,7 @@ fn trace_d1_canonical_bundle_failures_jsonl_relative_drop_sandbox_html_and_bisec
             salvaged_via_fallback: false,
             container_removed: true,
             jj_replay_archive_path: None,
+            jj_replay_archive_warning: None,
         },
         verifier_receipt: Some(GymVerifierReceipt {
             task_id: "task-xss-<script>".to_string(),
@@ -931,7 +935,10 @@ fn trace_d1_canonical_bundle_failures_jsonl_relative_drop_sandbox_html_and_bisec
             verifier_stderr_tail: String::new(),
         }),
         visit48_sidecar_path: None,
+        initial_root_episode_state: None,
+        root_replay_tape: None,
         replay_tape: None,
+        episode_replay_tapes: Default::default(),
         actor_turn_records: vec![turn0, turn1],
         sibling_mining: None,
     };
@@ -1014,9 +1021,12 @@ fn trace_d1_canonical_bundle_failures_jsonl_relative_drop_sandbox_html_and_bisec
     let jl_turns = bisect_dir.join("turns_stream.jsonl");
 
     crate::worker_pool::run_on_lab_runtime(async {
-        let mut sb =
-            JjSandbox::init_or_attach(InProcessGuestPort::new(&repo), WorkspaceLease::default())
-                .await?;
+        let disposable_repo = portia_exo::DisposableSandboxDir::in_tempdir(&tmp, &repo)?;
+        let mut sb = JjSandbox::init_or_attach(
+            InProcessGuestPort::new(disposable_repo),
+            WorkspaceLease::default(),
+        )
+        .await?;
         let mut recs = Vec::new();
         for step in 0..4u32 {
             let pre_op = sb.tracked_tree_digest().await?.jj_op_id;
@@ -1052,6 +1062,7 @@ fn trace_d1_canonical_bundle_failures_jsonl_relative_drop_sandbox_html_and_bisec
                 visit41_anchor_id: None,
                 v41_whitened_max_lag4_cos: None,
                 l23_clause_attn_mass: Vec::new(),
+                opcode_logits_13: Default::default(),
             });
         }
         let lines: String = recs
@@ -1141,6 +1152,7 @@ fn trace_cli_resolves_and_queries_multiple_jsonl_files_inside_colon_paths() {
         visit41_anchor_id: None,
         v41_whitened_max_lag4_cos: Some(0.21),
         l23_clause_attn_mass: vec![0.45],
+        opcode_logits_13: Default::default(),
     };
     let stream_line = serde_json::json!({
         "episode_id": "ep-colon-1",
@@ -1176,6 +1188,7 @@ fn trace_cli_resolves_and_queries_multiple_jsonl_files_inside_colon_paths() {
             salvaged_via_fallback: false,
             container_removed: true,
             jj_replay_archive_path: None,
+            jj_replay_archive_warning: None,
         },
         Some(GymVerifierReceipt {
             task_id: "task:colon:1".to_string(),

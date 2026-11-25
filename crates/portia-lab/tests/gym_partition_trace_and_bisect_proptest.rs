@@ -537,10 +537,14 @@ async fn trace_deck_streams_sqlite_bisects_jj_in_log2_and_mines_1rtt_visit41_k_d
         .await
         .expect("open GymTraceDeck");
 
-    let sandbox =
-        JjSandbox::init_or_attach(InProcessGuestPort::new(&repo), WorkspaceLease::default())
-            .await
-            .expect("init jj");
+    let sandbox = JjSandbox::init_or_attach(
+        InProcessGuestPort::new(
+            portia_exo::DisposableSandboxDir::in_tempdir(&tmp, &repo).expect("disposable"),
+        ),
+        WorkspaceLease::default(),
+    )
+    .await
+    .expect("init jj");
 
     let mut worker = GymMockWorker::default();
     worker.queue_turn(
@@ -1116,6 +1120,7 @@ async fn sustained_80_turn_safetensors_deflation_stream_stays_under_12_mib_with_
                 visit41_anchor_id: Some(i64::from(turn_idx) + 1),
                 v41_whitened_max_lag4_cos: Some(0.985),
                 l23_clause_attn_mass: vec![0.14, 0.03, 0.21],
+                opcode_logits_13: Default::default(),
             },
         )
         .await
@@ -1152,10 +1157,14 @@ async fn finalizer_archives_vcs_replay_tar_gz_and_restores_offline_jj_op_time_tr
     let repo = tmp.path().join("live_container_ws");
     init_local_git_repo(&repo, &[("service.py", "MILESTONE = 0\n")]);
 
-    let mut sandbox =
-        JjSandbox::init_or_attach(InProcessGuestPort::new(&repo), WorkspaceLease::default())
-            .await
-            .expect("init colocated jj");
+    let mut sandbox = JjSandbox::init_or_attach(
+        InProcessGuestPort::new(
+            portia_exo::DisposableSandboxDir::in_tempdir(&tmp, &repo).expect("disposable"),
+        ),
+        WorkspaceLease::default(),
+    )
+    .await
+    .expect("init colocated jj");
     let base_rev = sandbox.base_git_rev().to_string();
     let op_0 = sandbox.tracked_tree_digest().await.expect("op_0").jj_op_id;
 
@@ -1204,10 +1213,15 @@ async fn finalizer_archives_vcs_replay_tar_gz_and_restores_offline_jj_op_time_tr
         "MILESTONE = 3\n"
     );
 
-    let mut offline_sb =
-        JjSandbox::init_or_attach(InProcessGuestPort::new(&offline_ws), WorkspaceLease::default())
-            .await
-            .expect("re-attach JjSandbox");
+    let mut offline_sb = JjSandbox::init_or_attach(
+        InProcessGuestPort::new(
+            portia_exo::DisposableSandboxDir::open_existing(&offline_ws)
+                .expect("open restored sandbox"),
+        ),
+        WorkspaceLease::default(),
+    )
+    .await
+    .expect("re-attach JjSandbox");
     for (op_id, expected_body) in milestone_ops.iter().rev() {
         offline_sb.rewind_to_op(op_id).await.expect("rewind_to_op");
         assert_eq!(
@@ -1352,7 +1366,9 @@ async fn concurrent_gym_episodes_isolate_d1_staging_and_merge_out_of_order_witho
     let entered_wait = entered_bash.notified();
 
     let port_a = BarrierGuestPort {
-        inner: InProcessGuestPort::new(&repo_a),
+        inner: InProcessGuestPort::new(
+            portia_exo::DisposableSandboxDir::in_tempdir(&tmp, &repo_a).expect("disposable a"),
+        ),
         entered_first_bash: Arc::clone(&entered_bash),
         release_first_bash: Arc::clone(&release_bash),
         paused_once: AtomicBool::new(false),
@@ -1360,9 +1376,14 @@ async fn concurrent_gym_episodes_isolate_d1_staging_and_merge_out_of_order_witho
     let sb_a = JjSandbox::init_or_attach(port_a, WorkspaceLease::default())
         .await
         .expect("init sb_a");
-    let sb_b = JjSandbox::init_or_attach(InProcessGuestPort::new(&repo_b), WorkspaceLease::default())
-        .await
-        .expect("init sb_b");
+    let sb_b = JjSandbox::init_or_attach(
+        InProcessGuestPort::new(
+            portia_exo::DisposableSandboxDir::in_tempdir(&tmp, &repo_b).expect("disposable b"),
+        ),
+        WorkspaceLease::default(),
+    )
+    .await
+    .expect("init sb_b");
 
     let mut worker_a = GymMockWorker {
         stream_d1_states: true,

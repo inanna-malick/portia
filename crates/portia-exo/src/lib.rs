@@ -23,11 +23,12 @@ pub use automaton::{
     DEFAULT_MAX_TOOL_PAYLOAD_TOKENS,
 };
 pub use dom::{
-    compute_collar4_splice_plan, compute_snapshot_replay_plan, evaluate_fold_program,
-    flatten_token_tape, parse_fold_program, pen_spans_to_replay_spans, BracketKey,
-    Collar4SplicePlan, ContextNode, ContextTree, DomEditOutcome, FlattenedTokenTape, FoldExpr,
-    FoldProgram, FoldStmt, MarkdownDoc, MarkdownSection, RetainedContextSpec, SnapshotReplayPlan,
-    ThinkingLensOp, TurnRecordNode, TurnSelector, MAX_FOLD_AST_NODES,
+    compute_collar4_splice_plan, compute_snapshot_replay_plan, compute_spans_prefix_sha256,
+    compute_token_tape_prefix_sha256, evaluate_fold_program, flatten_token_tape,
+    parse_fold_program, pen_spans_to_replay_spans, BracketKey, Collar4SplicePlan, ContextNode,
+    ContextTree, DomEditOutcome, FlattenedTokenTape, FoldExpr, FoldProgram, FoldStmt, MarkdownDoc,
+    MarkdownSection, RetainedContextSpec, SnapshotReplayPlan, ThinkingLensOp, TurnRecordNode,
+    TurnSelector, MAX_FOLD_AST_NODES,
 };
 pub use error::{ActorIdError, HarnessInternalError, ModelVisibleToolError, RelPathError};
 pub use portia_core::exo::{
@@ -47,21 +48,25 @@ pub use sandbox::{
     archive_vcs_replay_tar_gz, compute_repo_hash16, copy_dir_recursive_preserving_symlinks,
     exo_control_root_for_repo, export_clean_workspace_patch, list_local_jj_op_log_ids,
     preinit_reset_workspace, restore_local_jj_op_and_checkout, restore_vcs_replay_tar_gz,
-    sanitize_unified_git_patch, ContainerGuestClient, ExecOutput, ExoToolExecResult, GuestEnvelope,
-    GuestExecPort, GuestOp, GuestOpReply, GuestReplyEnvelope, InProcessGuestPort, JjSandbox,
-    ObservationBudgeter, PythonReplOutput, SealedCheckpoint, TrackedTreeDigest,
-    EXIT_CODE_MISSING_JJ_DIR, GUEST_PROTOCOL_VERSION, MAX_GUEST_FRAME_BYTES, MAX_OBSERVATION_BYTES,
+    sanitize_unified_git_patch, ContainerGuestClient, DisposableSandboxDir, ExecOutput,
+    ExoToolExecResult, FlightWorkspaceSource, GuestEnvelope, GuestExecPort, GuestOp, GuestOpReply,
+    GuestReplyEnvelope, InProcessGuestPort, JjSandbox, ObservationBudgeter,
+    PersistedActorWorkspaceEntry, PersistedSandboxState, PythonReplOutput, SealedCheckpoint,
+    TrackedTreeDigest, EXIT_CODE_MISSING_JJ_DIR, EXO_SANDBOX_SENTINEL_FILENAME,
+    GUEST_PROTOCOL_VERSION, MAX_GUEST_FRAME_BYTES, MAX_OBSERVATION_BYTES,
     MAX_READ_TOTAL_PAYLOAD_BYTES, MAX_SINGLE_READ_LINE_BYTES, TRACKED_GIT_EXCLUDE_PATTERNS,
 };
 pub use scheduler::{
     build_cross_role_reprefill_spans, build_deflation_wire_spec_safetensors,
     build_subagent_charter_with_bpe, extract_clause_token_spans, max_next_turn_id_in_tree,
-    persist_deflation_basis_safetensors, resolve_tokenizer_json_for_model,
-    resolve_tokenizer_json_in_cache_root, ActorNodeId, ActorNodeState, ActorRunStatus,
-    ActorScheduler, ActorSchedulerConfig, ActorTurnOutcome, ActorTurnStreamRecord,
-    BuiltSubagentCharter, BytePlusOneBpeEncoder, CheckpointPauseReason, ChildCloneBootOutcome,
-    ClonedKvLineage, DoorwayCharter, HfPlainBpeEncoder, PenSpanWindow, PlainBpeEncoder,
-    SchedulerError, SchedulerRunReceipt, SupervisorMailboxMsg, DEFAULT_HARD_FOLD_CONTEXT_TOKENS,
+    persist_deflation_basis_safetensors, replay_episode_tape_on_cpu,
+    resolve_tokenizer_json_for_model, resolve_tokenizer_json_in_cache_root,
+    top5_opcode_logits_from_map, validate_disjoint_fork_leases, ActorNodeId, ActorNodeState,
+    ActorRunStatus, ActorScheduler, ActorSchedulerConfig, ActorTurnOutcome, ActorTurnStreamRecord,
+    AttenuatedChildLease, BuiltSubagentCharter, BytePlusOneBpeEncoder, CheckpointPauseReason,
+    ChildCloneBootOutcome, ClonedKvLineage, DoorwayCharter, HfPlainBpeEncoder, PenSpanWindow,
+    PersistedActorNodeState, PersistedSchedulerState, PlainBpeEncoder, SchedulerError,
+    SchedulerRunReceipt, SupervisorMailboxMsg, DEFAULT_HARD_FOLD_CONTEXT_TOKENS,
     DEFAULT_SOFT_FOLD_CONTEXT_TOKENS, EXO_DOORWAY_CHARTER_MAX_TOKENS,
 };
 #[cfg(any(test, feature = "proptest-support"))]

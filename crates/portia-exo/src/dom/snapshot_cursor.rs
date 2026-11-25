@@ -11,12 +11,55 @@ use portia_core::hylo::{CollapsibleExt, RoseFrame};
 use portia_core::relay::PenSpanRecord;
 use portia_core::{CartridgeBank, PenOwner};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::fmt::Write as _;
+
+/// Compute the canonical 64-char lowercase hex SHA-256 over `prefix[0..prefix_unchanged_tokens)`
+/// `(bank.wire_key(), token_id_u32)` pairs formatted as UTF-8 `"<bank_wire_key>\t<token_id>\n"`
+/// (`b""` when `prefix_unchanged_tokens == 0`, matching Python `inkling_worker/engine.py` bit-for-bit).
+#[must_use]
+pub fn compute_spans_prefix_sha256(
+    spans: &[ReplaySuffixSpan],
+    prefix_unchanged_tokens: usize,
+) -> String {
+    let mut hasher = Sha256::new();
+    let mut remaining = prefix_unchanged_tokens;
+    let mut line_buf = String::with_capacity(48);
+    'outer: for span in spans {
+        if remaining == 0 {
+            break;
+        }
+        let bank_key = span.bank.wire_key();
+        for &tid in &span.token_ids {
+            if remaining == 0 {
+                break 'outer;
+            }
+            line_buf.clear();
+            let _ = writeln!(&mut line_buf, "{bank_key}\t{tid}");
+            hasher.update(line_buf.as_bytes());
+            remaining -= 1;
+        }
+    }
+    hex::encode(hasher.finalize())
+}
+
+/// Compute the canonical 64-char lowercase hex SHA-256 over the first `prefix_unchanged_tokens`
+/// `(bank.wire_key(), token_id)` pairs of `flatten_token_tape(tree)`.
+#[must_use]
+pub fn compute_token_tape_prefix_sha256(
+    tree: &ContextTree,
+    prefix_unchanged_tokens: usize,
+) -> String {
+    let tape = super::flatten_token_tape(tree);
+    compute_spans_prefix_sha256(&tape.spans, prefix_unchanged_tokens)
+}
 
 /// Exact snapshot rollback + coalesced suffix replay plan passed to `WorkerRequest::ReplayFromSnapshot`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotReplayPlan {
     pub snapshot_id: SnapshotId,
     pub prefix_unchanged_tokens: usize,
+    pub expected_prefix_sha256: String,
     pub suffix_spans: Vec<ReplaySuffixSpan>,
 }
 
@@ -546,11 +589,14 @@ pub fn compute_snapshot_replay_plan(
         .iter()
         .map(|s| s.token_ids.len())
         .sum();
+    let expected_prefix_sha256 =
+        compute_spans_prefix_sha256(&after.segments[..best_idx], prefix_unchanged_tokens);
     let suffix_spans = coalesce_replay_spans(&after.segments[best_idx..]);
 
     Ok(SnapshotReplayPlan {
         snapshot_id,
         prefix_unchanged_tokens,
+        expected_prefix_sha256,
         suffix_spans,
     })
 }
@@ -602,10 +648,13 @@ pub(crate) fn pending_snapshot_replay_plan(
         .iter()
         .map(|s| s.token_ids.len())
         .sum();
+    let expected_prefix_sha256 =
+        compute_spans_prefix_sha256(&lin.segments[..best_idx], prefix_unchanged_tokens);
     let suffix_spans = coalesce_replay_spans(&lin.segments[best_idx..]);
     Some(SnapshotReplayPlan {
         snapshot_id,
         prefix_unchanged_tokens,
+        expected_prefix_sha256,
         suffix_spans,
     })
 }

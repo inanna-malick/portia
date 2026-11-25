@@ -25,7 +25,10 @@ use portia_core::exo::{
     WorkerEndpointSpec,
 };
 use portia_core::{ModelFamily, TmlReasoningEffort};
-use portia_exo::{ContainerGuestClient, InProcessGuestPort, JjSandbox, WorkspaceLease};
+use portia_exo::{
+    ContainerGuestClient, DisposableSandboxDir, FlightWorkspaceSource, InProcessGuestPort,
+    JjSandbox, WorkspaceLease,
+};
 use portia_runtime::{
     connect_configured_http_worker, resolve_default_cartridge_label_for_model,
     spawn_configured_worker, ConfiguredWorkerClient,
@@ -88,6 +91,9 @@ pub enum FlightSubcommand {
         /// Keep warm Docker container, `/tmp/exo_ctl` `jj` workspaces, and GPU `kv_slot`s intact on pause/completion.
         #[arg(long, default_value_t = true)]
         keep_warm: bool,
+        /// Explicitly unseal `Blind-83` holdout tasks when launching a single-task `DeepSWE` flight.
+        #[arg(long)]
+        unseal_blind_83: bool,
         /// Catastrophic hard turn ceiling across actors.
         #[arg(long, default_value_t = 120)]
         max_turns: u32,
@@ -362,6 +368,8 @@ async fn launch_warm_deepswe_container(
             &cpus_str,
             "--memory",
             &mem_str,
+            "--tmpfs",
+            "/tests:ro,size=64k",
             "-w",
             &task.workdir,
             "-v",
@@ -405,6 +413,7 @@ pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
             break_on,
             steps,
             keep_warm,
+            unseal_blind_83,
             max_turns,
             model,
             cartridge,
@@ -453,16 +462,24 @@ pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
                     worker_cmd.as_deref(),
                 )?;
                 run_on_lab_runtime(async move {
-                    let base_rev_raw = reset_local_git_workspace_to_base_rev(&ws_root, "")?;
+                    let sandbox_dest = run_dir.join("workspace");
+                    let ws_source = FlightWorkspaceSource::SourceRepoToClone(ws_root);
+                    let disposable_ws = DisposableSandboxDir::from_flight_workspace_source(
+                        &ws_source,
+                        &sandbox_dest,
+                    )
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                    let base_rev_raw = reset_local_git_workspace_to_base_rev(&disposable_ws, "")?;
                     let base_git_rev = GitCommitSha::try_new(&base_rev_raw)
                         .map_err(|e| anyhow::anyhow!("{e}"))?;
+                    let sandbox_root = disposable_ws.as_path().to_path_buf();
                     let sandbox = JjSandbox::init_or_attach(
-                        InProcessGuestPort::new(&ws_root),
+                        InProcessGuestPort::new(disposable_ws),
                         WorkspaceLease::default(),
                     )
                     .await?;
                     let target = FlightTargetSpec::LocalWorkspace {
-                        workspace_root: ws_root,
+                        workspace_root: sandbox_root,
                         prompt: goal_prompt.clone(),
                         base_git_rev,
                         test_cmd,
@@ -517,7 +534,7 @@ pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
                 let manifest = load_gym_manifest_json(&manifest_path)?;
                 let selected = manifest.select_tasks_with_vault_guard(
                     &GymSuiteFilter::SingleTask(tid.clone()),
-                    true,
+                    unseal_blind_83,
                 )?;
                 let task = selected
                     .into_iter()
@@ -683,8 +700,10 @@ pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
             run_on_lab_runtime(async {
                 match state.target.clone() {
                     FlightTargetSpec::LocalWorkspace { workspace_root, .. } => {
+                        let disposable_ws = DisposableSandboxDir::open_existing(&workspace_root)
+                            .map_err(|e| anyhow::anyhow!("{e}"))?;
                         let sb = JjSandbox::init_or_attach(
-                            InProcessGuestPort::new(&workspace_root),
+                            InProcessGuestPort::new(disposable_ws),
                             WorkspaceLease::default(),
                         )
                         .await?;
@@ -829,8 +848,10 @@ pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
             let receipt = run_on_lab_runtime(async {
                 match state.target.clone() {
                     FlightTargetSpec::LocalWorkspace { workspace_root, .. } => {
+                        let disposable_ws = DisposableSandboxDir::open_existing(&workspace_root)
+                            .map_err(|e| anyhow::anyhow!("{e}"))?;
                         let mut sb = JjSandbox::init_or_attach(
-                            InProcessGuestPort::new(&workspace_root),
+                            InProcessGuestPort::new(disposable_ws),
                             WorkspaceLease::default(),
                         )
                         .await?;

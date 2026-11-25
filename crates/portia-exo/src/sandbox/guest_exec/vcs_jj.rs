@@ -70,9 +70,10 @@ fn build_user_settings() -> VcsResult<UserSettings> {
 fn open_git_repo_lenient(repo_root: &Path) -> VcsResult<gix::Repository> {
     let mut opts = gix::open::Options::isolated();
     opts = opts.strict_config(false);
-    gix::open_opts(repo_root, opts)
-        .or_else(|_| gix::open(repo_root))
-        .map_err(|e| vcs_err("open git repository", e))
+    match gix::open_opts(repo_root, opts) {
+        Ok(repo) => Ok(repo),
+        Err(_) => gix::open(repo_root).map_err(|e| vcs_err("open git repository", e)),
+    }
 }
 
 fn ensure_git_info_exclude(git_dir: &Path) -> VcsResult<()> {

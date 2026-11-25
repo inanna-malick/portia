@@ -640,8 +640,11 @@ fn run_trace_bisect_subcommand(
             extract_jj_milestones_from_turns(&turns)
         };
 
+        let disposable_offline_ws =
+            portia_exo::DisposableSandboxDir::open_existing(&offline_ws)
+                .map_err(|detail| anyhow::anyhow!("{detail}"))?;
         let mut sandbox = JjSandbox::init_or_attach(
-            InProcessGuestPort::new(&offline_ws),
+            InProcessGuestPort::new(disposable_offline_ws),
             WorkspaceLease::default(),
         )
         .await?;
