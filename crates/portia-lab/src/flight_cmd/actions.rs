@@ -233,12 +233,12 @@ fn query_live_bundle_top5_opcode_logits(
         return None;
     }
     let anchors = read_d1_anchors_parquet(&anchors_path).ok()?;
-    let target_i32 = i32::try_from(turn_seq).ok()?;
     let anchor = anchors
         .iter()
         .rev()
-        .find(|a| a.turn_seq == target_i32 && a.run_id == state.flight_id)
-        .or_else(|| anchors.iter().rev().find(|a| a.turn_seq == target_i32))?;
+        .find(|a| a.turn_seq == turn_seq && a.run_id == state.flight_id)
+        .or_else(|| anchors.iter().rev().find(|a| a.turn_seq == turn_seq))?;
+    let anchor_row_idx = usize::try_from(anchor.anchor_id.get()).ok()?;
 
     let states_path = bdir.join("states.safetensors");
     if let Some(sk_path) = state.skeleton_path.as_deref().filter(|p| p.is_file()) {
@@ -248,16 +248,16 @@ fn query_live_bundle_top5_opcode_logits(
                 HydratedInklingSkeleton::from_safetensors_path(sk_path),
             ) {
                 let d = states.hidden_size;
-                if anchor.anchor_id < states.n_anchors
+                if anchor_row_idx < states.n_anchors
                     && d == skel.final_norm_weight.len()
                     && d > 0
                 {
                     let h_vec: Vec<f64> = if let Some(ref hf) = states.h_final_bf16 {
-                        let base = anchor.anchor_id * d;
+                        let base = anchor_row_idx * d;
                         hf[base..base + d].iter().map(|v| v.to_f64()).collect()
                     } else {
                         let last_site = states.site_visits.len().saturating_sub(1);
-                        let base = (anchor.anchor_id * states.site_visits.len() + last_site) * d;
+                        let base = (anchor_row_idx * states.site_visits.len() + last_site) * d;
                         states.resid_post_bf16[base..base + d]
                             .iter()
                             .map(|v| v.to_f64())

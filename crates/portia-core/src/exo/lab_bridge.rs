@@ -332,6 +332,102 @@ impl<'de> Deserialize<'de> for RouteScoreDomain {
     }
 }
 
+/// Subprocess exit-code state for an anchor row (`1:1` bijection with nullable `exit_code: Int32`
+/// in `anchors.parquet` — `Edit`/`Read`/`Rg` rows carry [`Self::NotSubprocess`] without fabricating `0`!).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProcessExitState {
+    #[default]
+    NotSubprocess,
+    Exited(i32),
+}
+
+impl ProcessExitState {
+    #[inline]
+    #[must_use]
+    pub const fn from_optional_i32(raw: Option<i32>) -> Self {
+        match raw {
+            None => Self::NotSubprocess,
+            Some(code) => Self::Exited(code),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn to_optional_i32(self) -> Option<i32> {
+        match self {
+            Self::NotSubprocess => None,
+            Self::Exited(code) => Some(code),
+        }
+    }
+}
+
+/// Working-tree tracked mutation state for an anchor row (`1:1` bijection with nullable
+/// `mutated: Boolean` in `anchors.parquet`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceMutationState {
+    #[default]
+    Unknown,
+    Unchanged,
+    Mutated,
+}
+
+impl WorkspaceMutationState {
+    #[inline]
+    #[must_use]
+    pub const fn from_optional_bool(raw: Option<bool>) -> Self {
+        match raw {
+            None => Self::Unknown,
+            Some(false) => Self::Unchanged,
+            Some(true) => Self::Mutated,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn to_optional_bool(self) -> Option<bool> {
+        match self {
+            Self::Unknown => None,
+            Self::Unchanged => Some(false),
+            Self::Mutated => Some(true),
+        }
+    }
+}
+
+/// Episode-level `H = 0` verification outcome backfilled onto `anchors.parquet` (`1:1` bijection
+/// with nullable `h0_pass: Boolean` in `anchors.parquet`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EpisodeH0Verdict {
+    #[default]
+    Pending,
+    Passed,
+    Failed,
+}
+
+impl EpisodeH0Verdict {
+    #[inline]
+    #[must_use]
+    pub const fn from_optional_bool(raw: Option<bool>) -> Self {
+        match raw {
+            None => Self::Pending,
+            Some(true) => Self::Passed,
+            Some(false) => Self::Failed,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn to_optional_bool(self) -> Option<bool> {
+        match self {
+            Self::Pending => None,
+            Self::Passed => Some(true),
+            Self::Failed => Some(false),
+        }
+    }
+}
+
 /// Cohesive execution & verification summary for an anchor row (eliminating independent
 /// `(exit_code: Option<i32>, mutated: Option<bool>, h0_pass: Option<bool>)` combinations).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]

@@ -1087,7 +1087,11 @@ fn d1_bundle_bidirectional_rust_python_and_duckdb_trace_interop() {
         append_or_upsert_d1_bundle, backfill_d1_h0_pass_parquet, load_hydrated_d1_bundle,
         read_d1_attn_spans_parquet, read_d1_expert_fires_parquet, write_d1_bundle,
         D1AnchorRecord, D1AppendBundleRequest, D1AttnSpanRecord, D1ExpertFireRecord,
-        D1StatesTensors,
+        D1RouteScoreDomain, D1StatesTensors,
+    };
+    use portia_core::{
+        AnchorExecVerdict, AnchorId, AnchorParent, D1AnchorKind, D1ExperimentArm, ExoAnchorKind,
+        ExoRoleStance, ExpertIndex, LayerIndex, TokenId, TokenOffset, VisitStepIndex,
     };
     use portia_lab::{render_trace_subcommand, restore_jj_replay_archive, TraceSubcommand};
 
@@ -1098,20 +1102,23 @@ fn d1_bundle_bidirectional_rust_python_and_duckdb_trace_interop() {
     // ── (a) Rust write -> natural-key upsert + k_div append -> h0_pass backfill -> trace CLI + Python validate ──
     let base_anchors = vec![
         D1AnchorRecord {
-            anchor_id: 0,
-            parent_anchor_id: None,
+            anchor_id: AnchorId::new(0),
+            parent_anchor_id: AnchorParent::Root,
             run_id: "run-interop-1".to_string(),
             task_id: "repo__task-interop".to_string(),
-            arm: "stock".to_string(),
+            arm: D1ExperimentArm::Stock,
             habitat: "swe".to_string(),
             actor_id: "root".to_string(),
-            role_stance: "coordinator".to_string(),
+            role_stance: ExoRoleStance::Coordinator,
             turn_seq: 0,
-            anchor_kind: "turn_open_think".to_string(),
-            tok_idx: 8,
+            anchor_kind: D1AnchorKind::Hinge(ExoAnchorKind::TurnOpenThink),
+            tok_idx: TokenOffset::new(8),
             channel: "rg".to_string(),
-            exit_code: Some(0),
-            mutated: Some(false),
+            exec_verdict: AnchorExecVerdict::Executed {
+                exit_code: 0,
+                mutated: false,
+                h0_pass: None,
+            },
             bounced: false,
             kv_tokens: 96,
             orient_entropy_nats: Some(0.35),
@@ -1121,25 +1128,28 @@ fn d1_bundle_bidirectional_rust_python_and_duckdb_trace_interop() {
             payload_preview: "rg parse_port".to_string(),
             obs_preview: "src/lib.rs:1".to_string(),
             actor_path: Some("root".to_string()),
-            route_score_domain: Some("post_sigmoid_128".to_string()),
+            route_score_domain: Some(D1RouteScoreDomain::PostSigmoid128),
             emitted_token_id: None,
             phenomenon_tag: None,
         },
         D1AnchorRecord {
-            anchor_id: 1,
-            parent_anchor_id: Some(0),
+            anchor_id: AnchorId::new(1),
+            parent_anchor_id: AnchorParent::ChildOf(AnchorId::new(0)),
             run_id: "run-interop-1".to_string(),
             task_id: "repo__task-interop".to_string(),
-            arm: "patch".to_string(),
+            arm: D1ExperimentArm::Patch,
             habitat: "swe".to_string(),
             actor_id: "root".to_string(),
-            role_stance: "implementer".to_string(),
+            role_stance: ExoRoleStance::Implementer,
             turn_seq: 1,
-            anchor_kind: "cot_end_handoff".to_string(),
-            tok_idx: 42,
+            anchor_kind: D1AnchorKind::Hinge(ExoAnchorKind::CotEndHandoff),
+            tok_idx: TokenOffset::new(42),
             channel: "edit".to_string(),
-            exit_code: Some(0),
-            mutated: Some(true),
+            exec_verdict: AnchorExecVerdict::Executed {
+                exit_code: 0,
+                mutated: true,
+                h0_pass: None,
+            },
             bounced: false,
             kv_tokens: 224,
             orient_entropy_nats: Some(0.18),
@@ -1149,7 +1159,7 @@ fn d1_bundle_bidirectional_rust_python_and_duckdb_trace_interop() {
             payload_preview: "edit src/lib.rs".to_string(),
             obs_preview: "applied 1 edit".to_string(),
             actor_path: Some("root".to_string()),
-            route_score_domain: Some("post_sigmoid_128".to_string()),
+            route_score_domain: Some(D1RouteScoreDomain::PostSigmoid128),
             emitted_token_id: None,
             phenomenon_tag: None,
         },
@@ -1178,15 +1188,18 @@ fn d1_bundle_bidirectional_rust_python_and_duckdb_trace_interop() {
     .expect("D1StatesTensors");
 
     let ef_rows = vec![D1ExpertFireRecord {
-        anchor_id: 1,
-        visit_idx: 47,
-        layer: 23,
-        top8_ids: vec![4, 39, 56],
+        anchor_id: AnchorId::new(1),
+        visit_idx: VisitStepIndex::new(47),
+        layer: LayerIndex::new(23),
+        top8_ids: [4_u8, 39, 56]
+            .into_iter()
+            .map(|i| ExpertIndex::try_new(i).expect("expert"))
+            .collect(),
         top8_weights: vec![6.5, 4.25, 1.5],
     }];
     let as_rows = vec![D1AttnSpanRecord {
-        anchor_id: 1,
-        visit_idx: 47,
+        anchor_id: AnchorId::new(1),
+        visit_idx: VisitStepIndex::new(47),
         head_id: 3,
         span_kind: "goal_clause_0".to_string(),
         attn_mass: 0.02,
@@ -1445,16 +1458,22 @@ write_unified_bundle(
     let (py_anchors, py_states) =
         load_hydrated_d1_bundle(&py_bdir).expect("Rust load_hydrated_d1_bundle on Python bundle");
     assert_eq!(py_anchors.len(), 2);
-    assert_eq!(py_anchors[0].anchor_kind, "opcode_cursor");
-    assert_eq!(py_anchors[0].emitted_token_id, Some(200008));
+    assert_eq!(py_anchors[0].anchor_kind, D1AnchorKind::OpcodeCursor);
+    assert_eq!(py_anchors[0].emitted_token_id, Some(TokenId::new(200008)));
     assert_eq!(
         py_anchors[0].phenomenon_tag.as_deref(),
         Some("mech:cursor_probe")
     );
-    assert_eq!(py_anchors[1].arm, "exomonad");
-    assert_eq!(py_anchors[1].anchor_kind, "post_probe_digest");
-    assert_eq!(py_anchors[1].parent_anchor_id, Some(0));
-    assert_eq!(py_anchors[1].h0_pass, Some(true));
+    assert_eq!(py_anchors[1].arm, D1ExperimentArm::ExoMonad);
+    assert_eq!(
+        py_anchors[1].anchor_kind,
+        D1AnchorKind::Hinge(ExoAnchorKind::PostProbeDigest)
+    );
+    assert_eq!(
+        py_anchors[1].parent_anchor_id,
+        AnchorParent::ChildOf(AnchorId::new(0))
+    );
+    assert_eq!(py_anchors[1].effective_h0_pass(), Some(true));
 
     assert_eq!(py_states.n_anchors, 2);
     assert_eq!(py_states.n_sites, 2);
@@ -1466,11 +1485,14 @@ write_unified_bundle(
     let py_ef = read_d1_expert_fires_parquet(&py_bdir.join("expert_fires.parquet"))
         .expect("read Python expert_fires.parquet");
     assert_eq!(py_ef.len(), 1);
-    assert_eq!(py_ef[0].top8_ids, vec![8, 33, 255, 255, 255, 255, 255, 255]);
     assert_eq!(
-        py_ef[0].top8_weights,
-        vec![4.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        py_ef[0].top8_ids,
+        vec![
+            ExpertIndex::try_new(8).unwrap(),
+            ExpertIndex::try_new(33).unwrap()
+        ]
     );
+    assert_eq!(py_ef[0].top8_weights, vec![4.0, 2.0]);
 
     let py_as = read_d1_attn_spans_parquet(&py_bdir.join("attn_spans.parquet"))
         .expect("read Python attn_spans.parquet");
