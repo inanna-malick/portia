@@ -10,10 +10,13 @@ description = "Portia Pointer-ISA & Subspace Weight Compiler (faer SIMD/Rayon + 
 portia-core = { path = "../portia-core" }
 safetensors-surgeon = { path = "../safetensors-surgeon" }
 anyhow.workspace = true
+arrow-array.workspace = true
+arrow-schema.workspace = true
 clarabel.workspace = true
 faer.workspace = true
 half.workspace = true
 memmap2.workspace = true
+parquet.workspace = true
 rayon = "1.12"
 recursion.workspace = true
 safetensors.workspace = true

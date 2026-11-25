@@ -16,8 +16,16 @@ proptest-support = ["dep:proptest", "portia-core/proptest-support"]
 
 [dependencies]
 bytes.workspace = true
+futures.workspace = true
+gix.workspace = true
+globset.workspace = true
+grep-regex.workspace = true
+grep-searcher.workspace = true
 hex.workspace = true
+ignore.workspace = true
+jj-lib.workspace = true
 nix.workspace = true
+pollster.workspace = true
 portia-core = { path = "../portia-core" }
 portia-runtime = { path = "../portia-runtime" }
 proptest = { workspace = true, optional = true }
@@ -26,11 +34,14 @@ safetensors.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+similar.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokenizers.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
+toml.workspace = true
+walkdir.workspace = true
 
 [dev-dependencies]
 lark-bpe-proptest = { path = "../lark-bpe-proptest" }

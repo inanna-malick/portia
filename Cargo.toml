@@ -65,6 +65,20 @@ llguidance = "1.9"
 tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }
 toktrie = "1.9"
 toktrie_hf_tokenizers = "1.9"
+jj-lib = { version = "=0.35.0", default-features = false, features = ["git"] }
+gix = { version = "0.74.1", default-features = false, features = ["attributes", "blob-diff", "index", "max-performance-safe", "zlib-rs", "revision", "worktree-mutation"] }
+pollster = "0.4"
+similar = { version = "3.2", features = ["bytes"] }
+grep-regex = "0.1"
+grep-searcher = "0.1"
+ignore = "0.4"
+globset = "0.4"
+walkdir = "2.5"
+tar = "0.4"
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+arrow-array = "60.2"
+arrow-schema = "60.2"
+parquet = "60.2"
 
 [profile.dev]
 debug = "line-tables-only"
