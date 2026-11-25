@@ -20,6 +20,7 @@ from pathlib import Path
 import re
 import sqlite3
 import sys
+import time
 from typing import Any, Sequence
 
 import duckdb
@@ -322,6 +323,121 @@ def _parse_jsonl_paths_spec(jsonl_path: str | Path | Sequence[str | Path] | None
     return out
 
 
+_STANDARD_BUNDLE_PARQUET_NAMES: frozenset[str] = frozenset(
+    {"anchors.parquet", "expert_fires.parquet", "attn_spans.parquet"}
+)
+
+
+def _resolve_pinned_generation_dir_once(bundle_root: Path) -> Path:
+    """Resolve `<bundle_root>/current` once (with 3-attempt retry on concurrent swap + cleanup)
+    to a concrete immutable `<bundle_root>/generations/gen_<uuid>` directory (`[R2-15]`)."""
+    if bundle_root.name == "current" and os.path.islink(bundle_root):
+        link_path = bundle_root
+        base_dir = bundle_root.parent if str(bundle_root.parent) else Path(".")
+    else:
+        link_path = bundle_root / "current"
+        base_dir = bundle_root
+
+    last_dangling: Path | None = None
+    for attempt in range(3):
+        try:
+            st = os.lstat(link_path)
+        except OSError:
+            return base_dir
+        if os.path.islink(link_path):
+            try:
+                raw_target = Path(os.readlink(link_path))
+            except OSError:
+                if attempt < 2:
+                    time.sleep(0)
+                    continue
+                return last_dangling or base_dir
+            joined = (base_dir / raw_target) if not raw_target.is_absolute() else raw_target
+            try:
+                return joined.resolve(strict=True)
+            except FileNotFoundError:
+                last_dangling = joined
+                if attempt < 2:
+                    time.sleep(0)
+                    continue
+                return joined
+            except OSError:
+                return joined
+        elif (st.st_mode & 0o170000) == 0o040000:
+            try:
+                return link_path.resolve(strict=True)
+            except OSError:
+                return link_path
+        else:
+            return base_dir
+    return last_dangling or base_dir
+
+
+def _pin_trace_parquet_paths(
+    anchors_pq: str | Path | None,
+    expert_pq: str | Path | None,
+    attn_pq: str | Path | None,
+    *,
+    bundle_dir: str | Path | None = None,
+) -> tuple[Path | None, Path | None, Path | None, Path | None]:
+    """Pin `anchors_pq`, `expert_pq`, and `attn_pq` via a single `current` -> `gen_<uuid>`
+    resolution whenever they reference the same generational `D1` bundle (`[R2-15]`)."""
+    p_anc = Path(anchors_pq) if anchors_pq else None
+    p_exp = Path(expert_pq) if expert_pq else None
+    p_att = Path(attn_pq) if attn_pq else None
+
+    if bundle_dir is not None and str(bundle_dir).strip():
+        raw_bdir = Path(bundle_dir)
+        logical_root = (
+            raw_bdir.parent
+            if raw_bdir.name == "current" and os.path.islink(raw_bdir)
+            else raw_bdir
+        )
+        pinned_dir = _resolve_pinned_generation_dir_once(logical_root)
+        return (
+            p_anc or (pinned_dir / "anchors.parquet"),
+            p_exp or (pinned_dir / "expert_fires.parquet"),
+            p_att or (pinned_dir / "attn_spans.parquet"),
+            logical_root,
+        )
+
+    detected_roots: list[Path] = []
+    explicit_gen_pinned = False
+    for cand in (p_anc, p_exp, p_att):
+        if cand is None or cand.name not in _STANDARD_BUNDLE_PARQUET_NAMES:
+            continue
+        parent = cand.parent
+        if parent.name.startswith("gen_") and parent.parent.name == "generations":
+            explicit_gen_pinned = True
+            continue
+        if parent.name == "current" and os.path.lexists(parent):
+            root_cand = parent.parent if str(parent.parent) else Path(".")
+            if root_cand not in detected_roots:
+                detected_roots.append(root_cand)
+        elif os.path.lexists(parent / "current"):
+            if parent not in detected_roots:
+                detected_roots.append(parent)
+
+    if not explicit_gen_pinned and len(detected_roots) == 1:
+        logical_root = detected_roots[0]
+        pinned_dir = _resolve_pinned_generation_dir_once(logical_root)
+
+        def _remap_if_standard(p: Path | None) -> Path | None:
+            if p is None or p.name not in _STANDARD_BUNDLE_PARQUET_NAMES:
+                return p
+            return pinned_dir / p.name
+
+        return (
+            _remap_if_standard(p_anc),
+            _remap_if_standard(p_exp),
+            _remap_if_standard(p_att),
+            logical_root,
+        )
+
+    fallback_root = p_anc.parent if p_anc is not None else None
+    return p_anc, p_exp, p_att, fallback_root
+
+
 def mount_trace_views(
     con: duckdb.DuckDBPyConnection,
     *,
@@ -330,8 +446,11 @@ def mount_trace_views(
     attn_pq: str | Path | None = None,
     sqlite_path: str | Path | None = None,
     jsonl_path: str | Path | Sequence[str | Path] | None = None,
+    bundle_dir: str | Path | None = None,
 ) -> MountedTraceFlags:
-    """Mount raw Parquet/SQLite/JSONL relations plus normalized `turns_v`, `episodes_v`, & `phenomena_v`."""
+    """Mount raw Parquet/SQLite/JSONL relations plus normalized `turns_v`, `episodes_v`, & `phenomena_v`,
+    resolving generational `current` symlinks **once** so `anchors` (`anchors_v`), `expert_fires`
+    (`expert_fires_v`), and `attn_spans` (`attn_spans_v`) never straddle two generations (`[R2-15]`)."""
     has_anchors = False
     has_expert = False
     has_attn = False
@@ -340,20 +459,27 @@ def mount_trace_views(
     has_jsonl = False
     jsonl_label = "turns_stream.jsonl"
 
-    if anchors_pq and os.path.isfile(anchors_pq):
+    pinned_anc, pinned_exp, pinned_att, logical_bundle_root = _pin_trace_parquet_paths(
+        anchors_pq, expert_pq, attn_pq, bundle_dir=bundle_dir
+    )
+
+    if pinned_anc and os.path.isfile(pinned_anc):
         con.execute(
-            f"CREATE OR REPLACE VIEW anchors AS SELECT * FROM read_parquet({_sql_str(str(anchors_pq))})"
+            f"CREATE OR REPLACE VIEW anchors AS SELECT * FROM read_parquet({_sql_str(str(pinned_anc))})"
         )
+        con.execute("CREATE OR REPLACE VIEW anchors_v AS SELECT * FROM anchors")
         has_anchors = True
-    if expert_pq and os.path.isfile(expert_pq):
+    if pinned_exp and os.path.isfile(pinned_exp):
         con.execute(
-            f"CREATE OR REPLACE VIEW expert_fires AS SELECT * FROM read_parquet({_sql_str(str(expert_pq))})"
+            f"CREATE OR REPLACE VIEW expert_fires AS SELECT * FROM read_parquet({_sql_str(str(pinned_exp))})"
         )
+        con.execute("CREATE OR REPLACE VIEW expert_fires_v AS SELECT * FROM expert_fires")
         has_expert = True
-    if attn_pq and os.path.isfile(attn_pq):
+    if pinned_att and os.path.isfile(pinned_att):
         con.execute(
-            f"CREATE OR REPLACE VIEW attn_spans AS SELECT * FROM read_parquet({_sql_str(str(attn_pq))})"
+            f"CREATE OR REPLACE VIEW attn_spans AS SELECT * FROM read_parquet({_sql_str(str(pinned_att))})"
         )
+        con.execute("CREATE OR REPLACE VIEW attn_spans_v AS SELECT * FROM attn_spans")
         has_attn = True
 
     # Collect JSONL sources (explicit `jsonl_path` plus auto-discovered `.episodes.jsonl`/`failures.jsonl` in same dir):
@@ -363,8 +489,12 @@ def mount_trace_views(
             for extra in _discover_sibling_episode_jsonls(base_file.parent):
                 if extra not in jsonl_files:
                     jsonl_files.append(extra)
-    elif anchors_pq or sqlite_path:
-        ref_parent = Path(str(anchors_pq or sqlite_path)).parent
+    elif logical_bundle_root is not None or sqlite_path:
+        ref_parent = (
+            logical_bundle_root
+            if logical_bundle_root is not None
+            else Path(str(sqlite_path)).parent
+        )
         jsonl_files.extend(_discover_sibling_episode_jsonls(ref_parent))
 
     if sqlite_path and os.path.isfile(sqlite_path):
