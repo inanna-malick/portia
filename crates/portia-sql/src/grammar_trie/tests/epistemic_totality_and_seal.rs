@@ -164,7 +164,8 @@ fn epistemic_cartridge_is_total_over_every_probe_write_confirm_and_readonly_comb
                                             match prior_read {
                                                 portia_core::PriorReadState::Read(portia_core::ResultRowPresence::NonEmpty) => (1, None),
                                                 portia_core::PriorReadState::Read(portia_core::ResultRowPresence::Empty) => (0, Some(0)),
-                                                portia_core::PriorReadState::Unread => (0, None),
+                                                portia_core::PriorReadState::Unread
+                                                | portia_core::PriorReadState::OnlyAbortedBeforeFirstRow => (0, None),
                                             }
                                         } else {
                                             (0, None)

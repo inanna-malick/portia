@@ -381,6 +381,7 @@ impl ExactPythonModelShadowWorker {
                 v41_whitened_max_lag4_cos: scripted.v41_whitened_max_lag4_cos,
                 visit41_anchor_id: None,
                 states_blob_sha256: None,
+                opcode_logits_13: std::collections::BTreeMap::new(),
             },
             appended,
         )

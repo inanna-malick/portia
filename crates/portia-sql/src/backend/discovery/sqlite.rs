@@ -77,7 +77,11 @@ fn materialize_base_columns(raw_cols: Vec<RawPragmaColumn>) -> Vec<ColumnSchema>
                 normalize_sql_type_name(&col.ctype),
                 ColumnConstraint::from_pk_and_notnull(col.pk_idx > 0, col.notnull),
             )
-            .with_has_default(col.has_default)
+            .with_generation(if col.has_default {
+                portia_core::ColumnGenerationPolicy::DefaultExpr
+            } else {
+                portia_core::ColumnGenerationPolicy::None
+            })
         })
         .collect()
 }
@@ -110,7 +114,11 @@ fn materialize_view_columns(
                 col_type,
                 ColumnConstraint::from_pk_and_notnull(col.pk_idx > 0, col.notnull),
             )
-            .with_has_default(col.has_default)
+            .with_generation(if col.has_default {
+                portia_core::ColumnGenerationPolicy::DefaultExpr
+            } else {
+                portia_core::ColumnGenerationPolicy::None
+            })
         })
         .collect()
 }

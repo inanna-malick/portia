@@ -45,6 +45,7 @@ VALID_ANCHOR_KINDS: tuple[str, ...] = (
 )
 PHENOMENON_VAULT_ANCHOR_KINDS: tuple[str, ...] = (
     "opcode_cursor",
+    "k_div_pre_cursor",
     "k_div",
 )
 ALL_BUNDLE_ANCHOR_KINDS: tuple[str, ...] = VALID_ANCHOR_KINDS + PHENOMENON_VAULT_ANCHOR_KINDS

@@ -26,12 +26,12 @@ pub use scale_bands::{
     SWEET_SPOT_WEIGHT,
 };
 pub use schema::{
-    normalize_sql_type_name, CanonicalSqlType, ColumnConstraint, ColumnSchema, RelationKind,
-    TableSchema,
+    normalize_sql_type_name, CanonicalSqlType, ColumnConstraint, ColumnGenerationPolicy,
+    ColumnSchema, RelationKind, TableSchema,
 };
 pub use session_policy::{
-    PriorReadState, ResultRowPresence, SessionPolicyError, SessionResumeAction, SessionWritePolicy,
-    DEFAULT_MAX_WRITE_ROWS,
+    FirstRowAbortReason, PriorReadState, ReadCompleteness, ReadTruncationReason, ResultRowPresence,
+    SessionPolicyError, SessionResumeAction, SessionWritePolicy, DEFAULT_MAX_WRITE_ROWS,
 };
 pub use write_confirm::{
     SessionInterruptReply, WriteConfirmParseError, WriteConfirmReply, WriteConfirmState,

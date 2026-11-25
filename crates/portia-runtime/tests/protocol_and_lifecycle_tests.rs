@@ -1133,6 +1133,7 @@ fn generate_deflated_siblings_wire_contract_slot_binding_remote_hydration_and_tr
                 v41_whitened_max_lag4_cos: Some(0.12),
                 visit41_anchor_id: Some(0),
                 states_blob_sha256: None,
+                opcode_logits_13: std::collections::BTreeMap::new(),
             },
             ExoIsaTurnOutput {
                 channel: ExoChannel::Rg,
@@ -1150,6 +1151,7 @@ fn generate_deflated_siblings_wire_contract_slot_binding_remote_hydration_and_tr
                 v41_whitened_max_lag4_cos: Some(0.05),
                 visit41_anchor_id: Some(1),
                 states_blob_sha256: None,
+                opcode_logits_13: std::collections::BTreeMap::new(),
             },
         ],
         stem_token_counts: vec![16, 16],
@@ -1692,6 +1694,7 @@ mod http_cas_and_resilience_suite {
                                 v41_whitened_max_lag4_cos: None,
                                 visit41_anchor_id: None,
                                 states_blob_sha256: emit_states.then(|| st_sha.clone()),
+                                opcode_logits_13: std::collections::BTreeMap::new(),
                             };
                             serde_json::to_value(WorkerResponse::GeneratedSpan { output: out })
                                 .expect("ser")
@@ -1718,6 +1721,7 @@ mod http_cas_and_resilience_suite {
                                 v41_whitened_max_lag4_cos: Some(0.05),
                                 visit41_anchor_id: Some(0),
                                 states_blob_sha256: None,
+                                opcode_logits_13: std::collections::BTreeMap::new(),
                             };
                             let rep = ExoDeflatedSiblingsReply {
                                 siblings: vec![sib],

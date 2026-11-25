@@ -309,6 +309,7 @@ impl EpistemicSqlGrammarCartridge<'_> {
         }
         !self.probed_schemas().is_empty()
             && matches!(self.phase.discovery, DiscoveryPhase::DataObserved)
+            && !self.phase.prior_read.is_only_aborted_before_first_row()
     }
 
     /// `Mode::Abstain` is legal when `OperatorVetoed` with zero prior committed writes (`R7b`),

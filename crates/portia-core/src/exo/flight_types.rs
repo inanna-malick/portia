@@ -53,18 +53,54 @@ pub enum CartridgeRequestSpec {
 
 impl CartridgeRequestSpec {
     #[must_use]
+    pub fn is_unpatched_sentinel(raw: &str) -> bool {
+        matches!(raw.trim().to_ascii_lowercase().as_str(), "none" | "stock")
+    }
+
+    #[must_use]
     pub fn from_optional_cli_path(raw: Option<&Path>) -> Self {
         match raw {
             None => Self::AutoDefaultForModel,
             Some(p) => {
-                if p.to_str()
-                    .is_some_and(|s| s.trim().eq_ignore_ascii_case("none"))
-                {
+                if p.to_str().is_some_and(Self::is_unpatched_sentinel) {
                     Self::UnpatchedBase
                 } else {
                     Self::ExplicitFile(p.to_path_buf())
                 }
             }
+        }
+    }
+
+    #[must_use]
+    pub fn from_optional_str(raw: Option<&str>) -> Self {
+        match raw.map(str::trim).filter(|s| !s.is_empty()) {
+            None => Self::AutoDefaultForModel,
+            Some(s) if Self::is_unpatched_sentinel(s) => Self::UnpatchedBase,
+            Some(s) => Self::ExplicitFile(PathBuf::from(s)),
+        }
+    }
+
+    /// Anchor any `ExplicitFile(rel)` against the client's `base_dir` (`cwd`) so RPC/worker wires
+    /// never resolve relative cartridge paths against a long-lived daemon's working directory.
+    pub fn anchor_client_path(self, base_dir: &Path) -> Result<Self, CoreProtocolError> {
+        match self {
+            Self::AutoDefaultForModel | Self::UnpatchedBase => Ok(self),
+            Self::ExplicitFile(p) => {
+                let canon =
+                    crate::provenance::CanonicalClientPath::from_client_path_with_base(&p, base_dir)
+                        .map_err(|e| CoreProtocolError::BoundaryViolation(e.to_string()))?;
+                Ok(Self::ExplicitFile(canon.into_path_buf()))
+            }
+        }
+    }
+
+    /// Enforce that any `ExplicitFile` crossing an RPC boundary is already a [`crate::provenance::CanonicalClientPath`].
+    pub fn require_wire_canonical(&self) -> Result<(), CoreProtocolError> {
+        match self {
+            Self::AutoDefaultForModel | Self::UnpatchedBase => Ok(()),
+            Self::ExplicitFile(p) => crate::provenance::CanonicalClientPath::try_new(p.clone())
+                .map(|_| ())
+                .map_err(|e| CoreProtocolError::BoundaryViolation(e.to_string())),
         }
     }
 

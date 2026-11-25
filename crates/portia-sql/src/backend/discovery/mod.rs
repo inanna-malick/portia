@@ -118,7 +118,7 @@ pub fn format_describe_table_rows(
                 serde_json::Value::String(col.col_type.as_str().to_string()),
                 serde_json::Value::from(i64::from(col.notnull())),
                 serde_json::Value::from(i64::from(col.is_primary_key())),
-                serde_json::Value::from(i64::from(col.has_default)),
+                serde_json::Value::from(i64::from(col.is_omittable_in_insert())),
             ]
         })
         .collect();

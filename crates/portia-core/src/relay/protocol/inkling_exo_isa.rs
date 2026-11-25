@@ -138,6 +138,8 @@ pub struct ExoIsaTurnOutput {
     pub visit41_anchor_id: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub states_blob_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub opcode_logits_13: BTreeMap<ExoChannel, f32>,
 }
 
 /// Hard upper bound (`1..=8`) on deflated sibling branches generated per `GenerateDeflatedSiblings` call.

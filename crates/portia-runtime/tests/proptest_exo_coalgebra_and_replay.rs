@@ -300,6 +300,7 @@ impl MockInklingEnv {
                 self.pending_replay = Some(portia_core::ReplayFromSnapshotDemand {
                     snapshot_id: SnapshotId::new(format!("snap-t{}", req.turn_index)),
                     prefix_unchanged_tokens: 32,
+                    expected_prefix_sha256: None,
                     suffix_spans: vec![ReplaySuffixSpan {
                         bank: CartridgeBank::Base,
                         pen: PenOwner::HarnessPen,
@@ -576,6 +577,7 @@ impl MockInklingWorker {
             v41_whitened_max_lag4_cos: None,
             visit41_anchor_id: None,
             states_blob_sha256: None,
+            opcode_logits_13: std::collections::BTreeMap::new(),
         });
     }
 
@@ -657,6 +659,7 @@ impl MockInklingWorker {
             v41_whitened_max_lag4_cos: None,
             visit41_anchor_id: None,
             states_blob_sha256: None,
+            opcode_logits_13: std::collections::BTreeMap::new(),
         });
     }
 }

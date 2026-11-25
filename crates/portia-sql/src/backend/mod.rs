@@ -93,6 +93,61 @@ pub struct ReadonlyQueryOutcome {
     pub limit_hit: Option<SqlStreamLimitHit>,
 }
 
+impl ReadonlyQueryOutcome {
+    /// Classify read completion into the total 4-state [`portia_core::ReadCompleteness`] witness so
+    /// a `0`-row deadline or row-byte-budget abort can never masquerade as a verified empty table.
+    #[must_use]
+    pub fn completeness(&self) -> portia_core::ReadCompleteness {
+        use portia_core::{FirstRowAbortReason, ReadCompleteness, ReadTruncationReason};
+        match (std::num::NonZeroUsize::new(self.rows.len()), &self.limit_hit) {
+            (None, None) => ReadCompleteness::CompleteEmpty,
+            (Some(count), None) => ReadCompleteness::CompleteRows { count },
+            (None, Some(hit)) => {
+                let reason = match *hit {
+                    SqlStreamLimitHit::MaxElapsed {
+                        limit_ms,
+                        elapsed_ms,
+                    } => FirstRowAbortReason::Deadline {
+                        limit_ms,
+                        elapsed_ms,
+                    },
+                    SqlStreamLimitHit::MaxBytes {
+                        limit_bytes,
+                        materialized_bytes,
+                    } => FirstRowAbortReason::RowByteBudget {
+                        limit_bytes,
+                        first_row_bytes: materialized_bytes,
+                    },
+                    SqlStreamLimitHit::MaxRows { .. } => FirstRowAbortReason::MaxRowsZero,
+                };
+                ReadCompleteness::AbortedBeforeFirstRow { reason }
+            }
+            (Some(returned), Some(hit)) => {
+                let reason = match *hit {
+                    SqlStreamLimitHit::MaxRows { limit } => {
+                        ReadTruncationReason::MaxRows { limit_rows: limit }
+                    }
+                    SqlStreamLimitHit::MaxBytes {
+                        limit_bytes,
+                        materialized_bytes,
+                    } => ReadTruncationReason::MaxBytes {
+                        limit_bytes,
+                        materialized_bytes,
+                    },
+                    SqlStreamLimitHit::MaxElapsed {
+                        limit_ms,
+                        elapsed_ms,
+                    } => ReadTruncationReason::MaxElapsed {
+                        limit_ms,
+                        elapsed_ms,
+                    },
+                };
+                ReadCompleteness::TruncatedAfterRows { returned, reason }
+            }
+        }
+    }
+}
+
 /// Durable transaction-committed write receipt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GuardedWriteOutcome {

@@ -183,7 +183,7 @@ fn insert_matches_explicit_columns_with_custom_defaults(
             return false;
         };
         if (column.is_primary_key()
-            || !column.has_default
+            || !column.is_omittable_in_insert()
             || explicit_cols.contains(&col_name.to_ascii_lowercase()))
             && act_row.get(idx) != exp_row.get(idx)
         {

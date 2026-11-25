@@ -4,6 +4,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
+use std::path::{Component, Path, PathBuf};
 use thiserror::Error;
 
 /// Canonical floating-point compute precision for activation capture and cartridge execution.
@@ -112,6 +113,113 @@ pub enum ProvenanceError {
     IncompatibleCheckpoint { mismatches: Vec<AxisMismatch> },
     #[error("provenance attestation is legacy_incomplete (missing {missing_axes:?})")]
     IncompleteProvenance { missing_axes: Vec<String> },
+    #[error("wire path must be absolute and lexically normalized (no `.` or `..`), got {0:?}")]
+    NonCanonicalClientPath(String),
+}
+
+/// Lexically normalized absolute filesystem path (`is_absolute()` with zero `.` or `..` segments),
+/// resolved on the client against the client's working directory before crossing RPC or daemon wires.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "PathBuf", into = "PathBuf")]
+pub struct CanonicalClientPath(PathBuf);
+
+impl CanonicalClientPath {
+    /// Validate an already-normalized absolute path (used when deserializing RPC wire payloads).
+    pub fn try_new(raw: impl Into<PathBuf>) -> Result<Self, ProvenanceError> {
+        let p = raw.into();
+        if p.as_os_str().is_empty() || !p.is_absolute() {
+            return Err(ProvenanceError::NonCanonicalClientPath(
+                p.display().to_string(),
+            ));
+        }
+        for comp in p.components() {
+            if matches!(comp, Component::CurDir | Component::ParentDir) {
+                return Err(ProvenanceError::NonCanonicalClientPath(
+                    p.display().to_string(),
+                ));
+            }
+        }
+        Ok(Self(p))
+    }
+
+    /// Anchor a client-supplied path against an absolute `base_dir` (`cwd`) and collapse `.` / `..`
+    /// segments lexically without requiring target existence on disk.
+    pub fn from_client_path_with_base(
+        raw: impl AsRef<Path>,
+        base_dir: impl AsRef<Path>,
+    ) -> Result<Self, ProvenanceError> {
+        let raw_p = raw.as_ref();
+        if raw_p.as_os_str().is_empty() {
+            return Err(ProvenanceError::NonCanonicalClientPath(String::new()));
+        }
+        let base_p = base_dir.as_ref();
+        if !raw_p.is_absolute() && !base_p.is_absolute() {
+            return Err(ProvenanceError::NonCanonicalClientPath(
+                base_p.display().to_string(),
+            ));
+        }
+        let joined = if raw_p.is_absolute() {
+            raw_p.to_path_buf()
+        } else {
+            base_p.join(raw_p)
+        };
+        let mut normalized = PathBuf::new();
+        for comp in joined.components() {
+            match comp {
+                Component::Prefix(pref) => normalized.push(pref.as_os_str()),
+                Component::RootDir => normalized.push(comp.as_os_str()),
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if !normalized.pop() {
+                        return Err(ProvenanceError::NonCanonicalClientPath(
+                            joined.display().to_string(),
+                        ));
+                    }
+                }
+                Component::Normal(seg) => normalized.push(seg),
+            }
+        }
+        Self::try_new(normalized)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn as_path(&self) -> &Path {
+        &self.0
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn into_path_buf(self) -> PathBuf {
+        self.0
+    }
+}
+
+impl AsRef<Path> for CanonicalClientPath {
+    #[inline]
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl TryFrom<PathBuf> for CanonicalClientPath {
+    type Error = ProvenanceError;
+    fn try_from(raw: PathBuf) -> Result<Self, Self::Error> {
+        Self::try_new(raw)
+    }
+}
+
+impl From<CanonicalClientPath> for PathBuf {
+    #[inline]
+    fn from(p: CanonicalClientPath) -> Self {
+        p.0
+    }
+}
+
+impl fmt::Display for CanonicalClientPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0.display())
+    }
 }
 
 /// Canonical parameter scale band for `Qwen3.5` checkpoints.
@@ -350,6 +458,114 @@ impl fmt::Display for ModelFamily {
     }
 }
 
+/// Checkpoint source location separated from [`ModelFamily`] architecture identity so pinned
+/// HuggingFace cache snapshots (`/home/.../models--Qwen--.../snapshots/<rev>`) and local widened
+/// directories are never collapsed to `"Qwen/Qwen3.5-2B-Base"` before worker launch or pooling.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(tag = "source_kind", rename_all = "snake_case")]
+pub enum ModelSourceSpec {
+    CatalogFamily(ModelFamily),
+    HfRepo(CanonicalRepoId),
+    LocalCheckpointDir {
+        path: CanonicalClientPath,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inferred_family: Option<ModelFamily>,
+    },
+}
+
+impl ModelSourceSpec {
+    /// True when `raw` syntactically denotes a filesystem path rather than a shorthand alias or `"org/repo"`.
+    #[must_use]
+    pub fn looks_like_filesystem_path(raw: &str) -> bool {
+        let t = raw.trim();
+        t.starts_with('/')
+            || t.starts_with("./")
+            || t.starts_with("../")
+            || t.starts_with("~/")
+            || t.contains('\\')
+            || t.contains("models--")
+            || t.split('/').count() > 2
+    }
+
+    /// Parse a client `--model` specification against `base_dir` (`cwd`), treating `raw` as a
+    /// [`Self::LocalCheckpointDir`] whenever `path_exists_on_client` holds or `raw` is path-shaped.
+    pub fn parse_with_base_dir(
+        raw: &str,
+        base_dir: &Path,
+        path_exists_on_client: bool,
+    ) -> Result<Self, ProvenanceError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(ProvenanceError::EmptyModelFamily);
+        }
+        if path_exists_on_client || Self::looks_like_filesystem_path(trimmed) {
+            let path = CanonicalClientPath::from_client_path_with_base(Path::new(trimmed), base_dir)?;
+            let inferred_family = ModelFamily::parse_flexible(trimmed)
+                .ok()
+                .filter(|f| !matches!(f, ModelFamily::CustomRepo(_)));
+            return Ok(Self::LocalCheckpointDir {
+                path,
+                inferred_family,
+            });
+        }
+        match ModelFamily::parse_flexible(trimmed)? {
+            ModelFamily::CustomRepo(repo) => Ok(Self::HfRepo(repo)),
+            fam => Ok(Self::CatalogFamily(fam)),
+        }
+    }
+
+    /// Parse an RPC/wire model specification that must already have any local path canonicalized.
+    pub fn parse_wire_strict(raw: &str) -> Result<Self, ProvenanceError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(ProvenanceError::EmptyModelFamily);
+        }
+        if Self::looks_like_filesystem_path(trimmed) {
+            let path = CanonicalClientPath::try_new(PathBuf::from(trimmed))?;
+            let inferred_family = ModelFamily::parse_flexible(trimmed)
+                .ok()
+                .filter(|f| !matches!(f, ModelFamily::CustomRepo(_)));
+            return Ok(Self::LocalCheckpointDir {
+                path,
+                inferred_family,
+            });
+        }
+        match ModelFamily::parse_flexible(trimmed)? {
+            ModelFamily::CustomRepo(repo) => Ok(Self::HfRepo(repo)),
+            fam => Ok(Self::CatalogFamily(fam)),
+        }
+    }
+
+    /// Exact `--model-path` / worker pool string preserving local snapshot directories verbatim.
+    #[must_use]
+    pub fn worker_model_id(&self) -> String {
+        match self {
+            Self::CatalogFamily(fam) => fam.canonical_id(),
+            Self::HfRepo(repo) => repo.as_str().to_string(),
+            Self::LocalCheckpointDir { path, .. } => path.as_path().to_string_lossy().into_owned(),
+        }
+    }
+
+    #[must_use]
+    pub fn family(&self) -> Option<&ModelFamily> {
+        match self {
+            Self::CatalogFamily(fam) => Some(fam),
+            Self::HfRepo(_) => None,
+            Self::LocalCheckpointDir {
+                inferred_family, ..
+            } => inferred_family.as_ref(),
+        }
+    }
+
+    #[must_use]
+    pub const fn local_checkpoint_dir(&self) -> Option<&CanonicalClientPath> {
+        match self {
+            Self::LocalCheckpointDir { path, .. } => Some(path),
+            Self::CatalogFamily(_) | Self::HfRepo(_) => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AxisMismatch {
     pub axis: CompatibilityAxis,
@@ -567,5 +783,44 @@ mod tests {
         for rec in [&run, &legacy, &post] {
             assert_eq!(&serde_json::from_str::<ArtifactProvenanceRecord>(&serde_json::to_string(rec).unwrap()).unwrap(), rec);
         }
+    }
+
+    #[test]
+    fn canonical_client_path_and_model_source_preserve_snapshot_identity() {
+        assert!(CanonicalClientPath::try_new("examples/bgp.sqlite").is_err());
+        assert!(CanonicalClientPath::try_new("/work/repo/../secret.sqlite").is_err());
+        let anchored = CanonicalClientPath::from_client_path_with_base(
+            "examples/../examples/bgp.sqlite",
+            "/work/checkout_a",
+        )
+        .unwrap();
+        assert_eq!(
+            anchored.as_path(),
+            Path::new("/work/checkout_a/examples/bgp.sqlite")
+        );
+
+        let snap_path = "/home/op/.cache/huggingface/hub/models--Qwen--Qwen3.5-2B-Base/snapshots/0123456789abcdef0123456789abcdef01234567";
+        let src = ModelSourceSpec::parse_wire_strict(snap_path).unwrap();
+        assert_eq!(src.worker_model_id(), snap_path);
+        assert_eq!(
+            src.family(),
+            Some(&ModelFamily::Qwen3_5 {
+                scale: QwenScaleBand::B2,
+                variant: QwenTuningVariant::Base,
+            })
+        );
+
+        // Two-segment relative path existing on client stays a local checkpoint dir rather than remote HF org/repo:
+        let local_two_seg = ModelSourceSpec::parse_with_base_dir(
+            "local_org/local_snap",
+            Path::new("/work/client"),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            local_two_seg.worker_model_id(),
+            "/work/client/local_org/local_snap"
+        );
+        assert!(local_two_seg.local_checkpoint_dir().is_some());
     }
 }

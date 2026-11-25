@@ -393,6 +393,7 @@ impl WorkerTransport for DeterministicDockerE2eWorker {
             v41_whitened_max_lag4_cos: Some(0.24),
             visit41_anchor_id,
             states_blob_sha256: None,
+            opcode_logits_13: std::collections::BTreeMap::new(),
         })
     }
 

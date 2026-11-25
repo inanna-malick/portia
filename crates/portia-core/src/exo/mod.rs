@@ -15,10 +15,11 @@ pub use flight_types::{
 };
 pub use lab_bridge::{
     AnchorExecVerdict, CaptureSpecItem, CaptureSpecManifest, D1AnchorKind, D1ExperimentArm,
-    EpisodeH0Verdict, ExoAnchorKind, HabitatKlResult, HippocraticPreflightReport, NamedTokenSpan,
-    ParquetSafetensorsBundlePaths, PatchEvalArmSpec, PatchEvalArmWeights, PatchEvalPromptItem,
-    PatchEvalSpecManifest, PatchEvalTargetSpec, ProcessExitState, RouteScoreDomain,
-    WorkspaceMutationState,
+    EpisodeH0Verdict, EpisodeLineageKey, ExoAnchorKind, HabitatKlResult,
+    HippocraticPreflightReport, NamedTokenSpan, ParquetSafetensorsBundlePaths, PatchEvalArmSpec,
+    PatchEvalArmWeights, PatchEvalPromptItem, PatchEvalSpecManifest, PatchEvalTargetSpec,
+    ProcessExitState, RepoSlug, RouteScoreDomain, TrajectoryRole, WorkspaceMutationState,
+    DEEPSWE_MULTI_SEGMENT_REPO_PREFIXES,
 };
 pub use resource_profile::{
     FlightBreakpointPolicy, HardwareProfilePreset, ResourceProfileError, RunResourceProfile,

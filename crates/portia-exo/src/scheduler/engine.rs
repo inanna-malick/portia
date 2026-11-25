@@ -2927,6 +2927,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                                 ReplayFromSnapshotDemand {
                                     snapshot_id: replay_plan.snapshot_id,
                                     prefix_unchanged_tokens: replay_plan.prefix_unchanged_tokens,
+                                    expected_prefix_sha256: None,
                                     suffix_spans: replay_plan.suffix_spans,
                                     save_post_replay_snapshot: Some(rewind_snap),
                                 },
@@ -2967,6 +2968,7 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                                     prefix_unchanged_tokens: splice_plan
                                         .wire_spec
                                         .prefix_unchanged_tokens,
+                                    expected_prefix_sha256: None,
                                     suffix_spans: splice_plan.replacement_spans,
                                     save_post_replay_snapshot: Some(rewind_snap),
                                 },
@@ -4222,6 +4224,7 @@ mod tests {
             visit41_anchor_id: None,
             v41_whitened_max_lag4_cos: None,
             states_blob_sha256: None,
+            opcode_logits_13: BTreeMap::new(),
         }
     }
 

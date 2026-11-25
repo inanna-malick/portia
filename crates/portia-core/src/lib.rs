@@ -44,27 +44,29 @@ pub use coords::{
 };
 pub use domain::{
     format_sql_blob_cell, normalize_sql_type_name, CanonicalF64, CanonicalSqlType,
-    ColumnConstraint, ColumnSchema, EpistemicRuleTag, PriorReadState, ProjectionMatch,
-    RelationKind, ResultPayload, ResultPayloadError, ResultRowObject, ResultRowPresence,
-    SessionInterruptReply, SessionPolicyError, SessionResumeAction, SessionWritePolicy, SqlScalar,
-    TableSchema, TypedRelation, WriteConfirmParseError, WriteConfirmReply, WriteConfirmState,
+    ColumnConstraint, ColumnGenerationPolicy, ColumnSchema, EpistemicRuleTag, FirstRowAbortReason,
+    PriorReadState, ProjectionMatch, ReadCompleteness, ReadTruncationReason, RelationKind,
+    ResultPayload, ResultPayloadError, ResultRowObject, ResultRowPresence, SessionInterruptReply,
+    SessionPolicyError, SessionResumeAction, SessionWritePolicy, SqlScalar, TableSchema,
+    TypedRelation, WriteConfirmParseError, WriteConfirmReply, WriteConfirmState,
     DEFAULT_MAX_WRITE_ROWS,
 };
 pub use exo::{
     decode_strict_json_object, validate_framed_wire, AnchorExecVerdict, CaptureSpecItem,
     CaptureSpecManifest, CartridgeRequestSpec, Collar4SpliceWireSpec, D1AnchorKind,
     D1ExperimentArm, DeflateSelector, DeflateTurnResolution, DeflationBasisSource,
-    EpisodeH0Verdict, ExoAnchorKind, ExoChannel, ExoForkKind, ExoIsaBranchSpec,
+    EpisodeH0Verdict, EpisodeLineageKey, ExoAnchorKind, ExoChannel, ExoForkKind, ExoIsaBranchSpec,
     ExoPlanGearShiftSpec, ExoRoleEnvelope, ExoSamplingParams, ExoSpliceReceipt, ExoSpliceRegime,
     ExportedWorkspacePatch, FlightBreakpointPolicy, FlightTurnSelector, FramedWireTokens,
     HabitatKlResult, HardwareProfilePreset, HippocraticPreflightReport, KvSlotId, MilliScalar,
     NamedTokenSpan, ParquetSafetensorsBundlePaths, PatchEvalArmSpec, PatchEvalArmWeights,
     PatchEvalPromptItem, PatchEvalSpecManifest, PatchEvalTargetSpec, PatchExportOrigin,
-    PlainBpeTokens, PostExecYieldPolicy, ProcessExitState, ReplaySuffixSpan, ResourceProfileError,
-    RouteScoreDomain, RunResourceProfile, SidecarExportTarget, SnapshotId, TmlReasoningEffort,
-    TmlRouteTag, TokenFramingError, Visit41DeflationWireSpec, WorkerEndpointSpec,
-    WorkspaceMutationState, DEFAULT_EXO_KERNEL_CARD, DEFAULT_EXO_MAX_TURN_TOKENS,
-    DEFAULT_MAX_RUT_LAG, EXO_TOOL_DECLARE_XML,
+    PlainBpeTokens, PostExecYieldPolicy, ProcessExitState, ReplaySuffixSpan, RepoSlug,
+    ResourceProfileError, RouteScoreDomain, RunResourceProfile, SidecarExportTarget, SnapshotId,
+    TmlReasoningEffort, TmlRouteTag, TokenFramingError, TrajectoryRole, Visit41DeflationWireSpec,
+    WorkerEndpointSpec, WorkspaceMutationState, DEEPSWE_MULTI_SEGMENT_REPO_PREFIXES,
+    DEFAULT_EXO_KERNEL_CARD, DEFAULT_EXO_MAX_TURN_TOKENS, DEFAULT_MAX_RUT_LAG,
+    EXO_TOOL_DECLARE_XML,
     INKLING_2_MINI_HIDDEN_SIZE, INKLING_COLLAR_TOKENS, INKLING_NATURAL_VOCAB_LIMIT,
     INKLING_SWA_WINDOW_TOKENS, INKLING_UNPADDED_VOCAB_SIZE, INKLING_VOCAB_SIZE, TOK_CONTENT_IMAGE,
     TOK_CONTENT_TEXT, TOK_CONTENT_THINKING, TOK_CONTENT_TOOL_ERROR, TOK_CONTENT_XML,
@@ -83,8 +85,8 @@ pub use mount_policy::{
     WireBankKey,
 };
 pub use provenance::{
-    ArtifactKind, ArtifactProvenanceRecord, AxisMismatch, CanonicalRepoId,
-    CheckpointCompatibilityKey, CompatibilityAxis, ComputeDtype, ModelFamily,
+    ArtifactKind, ArtifactProvenanceRecord, AxisMismatch, CanonicalClientPath, CanonicalRepoId,
+    CheckpointCompatibilityKey, CompatibilityAxis, ComputeDtype, ModelFamily, ModelSourceSpec,
     ProvenanceAttestation, ProvenanceError, QwenScaleBand, QwenTuningVariant,
 };
 pub use relay::{

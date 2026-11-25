@@ -186,6 +186,7 @@ fn build_mock_turn_output(
         v41_whitened_max_lag4_cos: anchor_id.map(|_| 0.08),
         visit41_anchor_id: anchor_id,
         states_blob_sha256: None,
+        opcode_logits_13: std::collections::BTreeMap::new(),
     }
 }
 

@@ -914,6 +914,7 @@ class ReqReplayFromSnapshot(StrictBase):
     kv_slot: StrictStr | None = None
     snapshot_id: StrictStr
     prefix_unchanged_tokens: StrictInt
+    expected_prefix_sha256: StrictStr | None = None
     suffix_spans: list[ReplaySuffixSpanModel]
     save_post_replay_snapshot: StrictStr | None = None
 
@@ -928,6 +929,8 @@ class ReqReplayFromSnapshot(StrictBase):
         }
         if self.kv_slot is not None:
             out["kv_slot"] = banks._normalize_kv_slot_id(self.kv_slot)
+        if self.expected_prefix_sha256 is not None:
+            out["expected_prefix_sha256"] = blob_store.validate_sha256_hex(self.expected_prefix_sha256)
         if self.save_post_replay_snapshot is not None:
             out["save_post_replay_snapshot"] = str(self.save_post_replay_snapshot)
         return out
@@ -1202,6 +1205,7 @@ class ExoIsaTurnOutputModel(StrictBase):
     v41_whitened_max_lag4_cos: JsonNum | None = None
     visit41_anchor_id: StrictInt | None = None
     states_blob_sha256: StrictStr | None = None
+    opcode_logits_13: dict[StrictStr, JsonNum] = Field(default_factory=dict)
 
     def to_wire(self) -> dict[str, Any]:
         spans_wire = [sp.to_wire() for sp in self.spans]
@@ -1233,6 +1237,11 @@ class ExoIsaTurnOutputModel(StrictBase):
             out["visit41_anchor_id"] = int(self.visit41_anchor_id)
         if self.states_blob_sha256 is not None:
             out["states_blob_sha256"] = blob_store.validate_sha256_hex(self.states_blob_sha256)
+        if self.opcode_logits_13:
+            out["opcode_logits_13"] = {
+                _parse_and_reemit_channel(k): float(v)
+                for k, v in self.opcode_logits_13.items()
+            }
         return out
 
 

@@ -803,6 +803,7 @@ pub fn arb_exo_isa_turn_output() -> BoxedStrategy<ExoIsaTurnOutput> {
                     v41_whitened_max_lag4_cos,
                     visit41_anchor_id,
                     states_blob_sha256,
+                    opcode_logits_13: BTreeMap::new(),
                 }
             },
         )

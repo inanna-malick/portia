@@ -160,7 +160,9 @@ pub fn compile_epistemic_span_grammar(
                     match cart.phase.prior_read {
                         PriorReadState::Read(ResultRowPresence::NonEmpty) => (1, None),
                         PriorReadState::Read(ResultRowPresence::Empty) => (0, Some(0)),
-                        PriorReadState::Unread => (0, None),
+                        PriorReadState::Unread | PriorReadState::OnlyAbortedBeforeFirstRow => {
+                            (0, None)
+                        }
                     }
                 } else {
                     (0, None)

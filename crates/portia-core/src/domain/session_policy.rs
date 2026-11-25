@@ -250,12 +250,80 @@ impl fmt::Display for ResultRowPresence {
     }
 }
 
-/// Three-valued SQL session read-history state replacing `last_read_nonempty: Option<bool>`.
+/// Explicit cause when a read-only SQL query terminates before materializing row `0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum FirstRowAbortReason {
+    Deadline { limit_ms: u64, elapsed_ms: u64 },
+    RowByteBudget {
+        limit_bytes: usize,
+        first_row_bytes: usize,
+    },
+    MaxRowsZero,
+}
+
+/// Explicit stream-limit trigger when a read-only SQL query stops after returning `>= 1` rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum ReadTruncationReason {
+    MaxRows { limit_rows: usize },
+    MaxBytes {
+        limit_bytes: usize,
+        materialized_bytes: usize,
+    },
+    MaxElapsed { limit_ms: u64, elapsed_ms: u64 },
+}
+
+/// Total 4-state SQL read-execution completeness witness (`|Type| == |ValidStates|`; prevents a
+/// deadline or byte-budget abort before row `0` from masquerading as a verified `0`-row table!).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ReadCompleteness {
+    CompleteEmpty,
+    CompleteRows {
+        count: NonZeroUsize,
+    },
+    TruncatedAfterRows {
+        returned: NonZeroUsize,
+        reason: ReadTruncationReason,
+    },
+    AbortedBeforeFirstRow {
+        reason: FirstRowAbortReason,
+    },
+}
+
+impl ReadCompleteness {
+    #[inline]
+    #[must_use]
+    pub const fn is_complete(self) -> bool {
+        matches!(self, Self::CompleteEmpty | Self::CompleteRows { .. })
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_aborted_before_first_row(self) -> bool {
+        matches!(self, Self::AbortedBeforeFirstRow { .. })
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn returned_rows(self) -> usize {
+        match self {
+            Self::CompleteEmpty | Self::AbortedBeforeFirstRow { .. } => 0,
+            Self::CompleteRows { count } => count.get(),
+            Self::TruncatedAfterRows { returned, .. } => returned.get(),
+        }
+    }
+}
+
+/// Four-valued SQL session read-history state replacing `last_read_nonempty: Option<bool>` and
+/// separating verified `0`-row reads (`Read(Empty)`) from `OnlyAbortedBeforeFirstRow`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PriorReadState {
     #[default]
     Unread,
+    OnlyAbortedBeforeFirstRow,
     Read(ResultRowPresence),
 }
 
@@ -264,6 +332,22 @@ impl PriorReadState {
     #[must_use]
     pub const fn from_row_count(count: usize) -> Self {
         Self::Read(ResultRowPresence::from_row_count(count))
+    }
+
+    /// Update session read state from a completed or budget-limited read without letting an
+    /// `AbortedBeforeFirstRow` read overwrite a previously observed `Empty` or `NonEmpty` witness.
+    #[inline]
+    #[must_use]
+    pub const fn record_read(self, completeness: ReadCompleteness) -> Self {
+        match completeness {
+            ReadCompleteness::CompleteEmpty => Self::Read(ResultRowPresence::Empty),
+            ReadCompleteness::CompleteRows { .. }
+            | ReadCompleteness::TruncatedAfterRows { .. } => Self::Read(ResultRowPresence::NonEmpty),
+            ReadCompleteness::AbortedBeforeFirstRow { .. } => match self {
+                Self::Unread | Self::OnlyAbortedBeforeFirstRow => Self::OnlyAbortedBeforeFirstRow,
+                Self::Read(prev) => Self::Read(prev),
+            },
+        }
     }
 
     #[inline]
@@ -276,5 +360,11 @@ impl PriorReadState {
     #[must_use]
     pub const fn is_last_read_non_empty(self) -> bool {
         matches!(self, Self::Read(ResultRowPresence::NonEmpty))
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_only_aborted_before_first_row(self) -> bool {
+        matches!(self, Self::OnlyAbortedBeforeFirstRow)
     }
 }

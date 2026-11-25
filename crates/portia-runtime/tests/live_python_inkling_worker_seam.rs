@@ -501,6 +501,7 @@ fn build_synthetic_option_c_turns(
         v41_whitened_max_lag4_cos: None,
         visit41_anchor_id: None,
         states_blob_sha256: None,
+        opcode_logits_13: std::collections::BTreeMap::new(),
     };
 
     let t1 = ExoIsaTurnOutput {
@@ -574,6 +575,7 @@ fn build_synthetic_option_c_turns(
         v41_whitened_max_lag4_cos: None,
         visit41_anchor_id: None,
         states_blob_sha256: None,
+        opcode_logits_13: std::collections::BTreeMap::new(),
     };
 
     VecDeque::from([t0, t1])

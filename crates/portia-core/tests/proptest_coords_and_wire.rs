@@ -691,6 +691,7 @@ proptest! {
             v41_whitened_max_lag4_cos: None,
             visit41_anchor_id: None,
             states_blob_sha256: None,
+            opcode_logits_13: BTreeMap::new(),
         };
         prop_assert!(
             InklingExoIsaProtocol::finalize_span_output(
@@ -718,6 +719,7 @@ proptest! {
             v41_whitened_max_lag4_cos: None,
             visit41_anchor_id: None,
             states_blob_sha256: None,
+            opcode_logits_13: BTreeMap::new(),
         };
 
         let TurnCoalgebraStep::Complete(completed) = cont.resume(reply).expect("valid span turn") else {
@@ -780,6 +782,7 @@ proptest! {
             v41_whitened_max_lag4_cos: None,
             visit41_anchor_id: None,
             states_blob_sha256: None,
+            opcode_logits_13: BTreeMap::new(),
         };
         let finalized_built = InklingExoIsaProtocol::finalize_span_output(
             &BankResolutionPolicy::AllRequestedMounted,
@@ -1044,6 +1047,7 @@ proptest! {
                 v41_whitened_max_lag4_cos: Some(max_cos),
                 visit41_anchor_id: Some(idx as i64),
                 states_blob_sha256: None,
+            opcode_logits_13: BTreeMap::new(),
             });
             stem_counts.push(stem_tokens.min(16));
         }
@@ -1269,6 +1273,7 @@ fn finalize_span_output_accepts_edit_to_read_pivot_prestripped_spans_and_payload
         v41_whitened_max_lag4_cos: None,
         visit41_anchor_id: None,
         states_blob_sha256: None,
+        opcode_logits_13: BTreeMap::new(),
     };
     assert!(
         InklingExoIsaProtocol::finalize_span_output(
@@ -1299,6 +1304,7 @@ fn finalize_span_output_accepts_edit_to_read_pivot_prestripped_spans_and_payload
             v41_whitened_max_lag4_cos: None,
             visit41_anchor_id: None,
             states_blob_sha256: None,
+            opcode_logits_13: BTreeMap::new(),
         }
     };
     let done_pivot = InklingExoIsaProtocol::finalize_span_output(
@@ -1333,6 +1339,7 @@ fn finalize_span_output_accepts_edit_to_read_pivot_prestripped_spans_and_payload
         v41_whitened_max_lag4_cos: None,
         visit41_anchor_id: None,
         states_blob_sha256: None,
+        opcode_logits_13: BTreeMap::new(),
     };
     let done_prestripped = InklingExoIsaProtocol::finalize_span_output(
         &BankResolutionPolicy::AllRequestedMounted,
@@ -1380,6 +1387,7 @@ fn finalize_span_output_accepts_edit_to_read_pivot_prestripped_spans_and_payload
         v41_whitened_max_lag4_cos: None,
         visit41_anchor_id: None,
         states_blob_sha256: None,
+        opcode_logits_13: BTreeMap::new(),
     };
     assert!(
         InklingExoIsaProtocol::finalize_span_output(
@@ -1410,6 +1418,7 @@ fn finalize_span_output_accepts_edit_to_read_pivot_prestripped_spans_and_payload
             v41_whitened_max_lag4_cos: None,
             visit41_anchor_id: None,
             states_blob_sha256: None,
+            opcode_logits_13: BTreeMap::new(),
         }
     };
     let done_trunc = InklingExoIsaProtocol::finalize_span_output(

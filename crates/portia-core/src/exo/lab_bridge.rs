@@ -3,12 +3,223 @@
 //! `CaptureSpecManifest`, `PatchEvalSpecManifest`, `HippocraticPreflightReport`).
 
 use super::TmlReasoningEffort;
-use crate::coords::VisitStepIndex;
+use crate::coords::{AnchorParent, VisitStepIndex};
 use crate::{CoreProtocolError, ExoRoleStance};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
+
+/// Known hyphenated OSS repository prefixes inside `DeepSWE v1.1` (`Spec 02 §1`), shared across
+/// `portia-lab` partitioners and `portia-compiler` leave-repo-out conformal cross-validation so
+/// `"bandit-incremental-cache-control"` and `"bandit-interprocedural-taint-checks"` never split into
+/// distinct repository folds.
+pub const DEEPSWE_MULTI_SEGMENT_REPO_PREFIXES: [&str; 17] = [
+    "claude-code-by-agents",
+    "dynamodb-toolbox",
+    "python-statemachine",
+    "obsidian-linter",
+    "drizzle-orm",
+    "query-persist",
+    "sql-formatter",
+    "sqlite-utils",
+    "effect-sse",
+    "go-critic",
+    "go-genai",
+    "happy-dom",
+    "psd-tools",
+    "true-myth",
+    "ts-pattern",
+    "go-git",
+    "kcp-go",
+];
+
+/// Validated canonical upstream repository group slug (e.g. `"bandit"`, `"happy-dom"`, `"pydata/xarray"`)
+/// preserved from `DeepSWE` manifests through `anchors.parquet` into leave-repo-out CV.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct RepoSlug(String);
+
+impl RepoSlug {
+    pub fn try_new(raw: impl AsRef<str>) -> Result<Self, CoreProtocolError> {
+        let norm = raw.as_ref().trim().to_ascii_lowercase();
+        if norm.is_empty()
+            || norm.len() > 160
+            || !norm
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/'))
+        {
+            return Err(CoreProtocolError::BoundaryViolation(format!(
+                "invalid RepoSlug {:?}",
+                raw.as_ref()
+            )));
+        }
+        Ok(Self(norm))
+    }
+
+    /// Derive a canonical group slug from an explicit manifest `repo` (`"PyCQA/bandit"` -> `"bandit"`)
+    /// when non-empty, or infer deterministically from SWE-bench `"__"` / `DeepSWE` hyphenated `task_id`s.
+    #[must_use]
+    pub fn from_manifest_or_task_id(manifest_repo: Option<&str>, task_id: &str) -> Self {
+        if let Some(repo) = manifest_repo.map(str::trim).filter(|s| !s.is_empty()) {
+            let tail = repo.rsplit('/').next().unwrap_or(repo).trim();
+            if let Ok(slug) = Self::try_new(tail) {
+                return slug;
+            }
+        }
+        Self::infer_from_task_id(task_id)
+    }
+
+    /// Unified SWE-bench (`"org__repo-123"`) + `DeepSWE v1.1` (`"happy-dom-..."`, `"bandit-..."`)
+    /// repository group extractor.
+    #[must_use]
+    pub fn infer_from_task_id(task_id: &str) -> Self {
+        let trimmed = task_id.trim().to_ascii_lowercase();
+        let base = trimmed
+            .split_once('#')
+            .map_or(trimmed.as_str(), |(b, _)| b)
+            .split_once(':')
+            .map_or(trimmed.as_str(), |(b, _)| b);
+        if let Some((org, rest)) = base.split_once("__") {
+            let repo_part = rest.rsplit_once('-').map_or(rest, |(r, _)| r);
+            let candidate = format!("{org}/{repo_part}");
+            if let Ok(slug) = Self::try_new(&candidate) {
+                return slug;
+            }
+        }
+        for prefix in DEEPSWE_MULTI_SEGMENT_REPO_PREFIXES {
+            if base == prefix
+                || base
+                    .strip_prefix(prefix)
+                    .is_some_and(|rest| rest.starts_with('-'))
+            {
+                return Self(prefix.to_string());
+            }
+        }
+        let fallback = match base.split_once('-') {
+            Some((head, _)) if !head.is_empty() => head,
+            _ => {
+                if base.is_empty() {
+                    "unknown"
+                } else {
+                    base
+                }
+            }
+        };
+        Self::try_new(fallback).unwrap_or_else(|_| Self("unknown".to_string()))
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for RepoSlug {
+    type Error = CoreProtocolError;
+    fn try_from(raw: String) -> Result<Self, Self::Error> {
+        Self::try_new(raw)
+    }
+}
+
+impl From<RepoSlug> for String {
+    #[inline]
+    fn from(s: RepoSlug) -> Self {
+        s.0
+    }
+}
+
+impl fmt::Display for RepoSlug {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Explicit trajectory lineage role in `anchors.parquet` (`"primary" | "cf_baseline" | "cf_sibling:<idx>"`),
+/// preventing `flight deflate` counterfactual siblings from collapsing into one `(run_id, arm, task_id)`
+/// chain or having their `h0_pass` overwritten by `flight stop --verify`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TrajectoryRole {
+    #[default]
+    PrimaryEpisode,
+    CounterfactualBaseline,
+    CounterfactualSibling {
+        sibling_idx: u32,
+    },
+}
+
+impl TrajectoryRole {
+    #[inline]
+    #[must_use]
+    pub const fn is_primary_episode(self) -> bool {
+        matches!(self, Self::PrimaryEpisode)
+    }
+
+    #[must_use]
+    pub fn to_wire_string(self) -> String {
+        match self {
+            Self::PrimaryEpisode => "primary".to_string(),
+            Self::CounterfactualBaseline => "cf_baseline".to_string(),
+            Self::CounterfactualSibling { sibling_idx } => format!("cf_sibling:{sibling_idx}"),
+        }
+    }
+}
+
+impl std::str::FromStr for TrajectoryRole {
+    type Err = CoreProtocolError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let trimmed = raw.trim().to_ascii_lowercase();
+        match trimmed.as_str() {
+            "primary" | "primary_episode" => Ok(Self::PrimaryEpisode),
+            "cf_baseline" | "counterfactual_baseline" => Ok(Self::CounterfactualBaseline),
+            other => {
+                if let Some(rest) = other.strip_prefix("cf_sibling:") {
+                    let idx = rest.parse::<u32>().map_err(|_| {
+                        CoreProtocolError::BoundaryViolation(format!(
+                            "invalid sibling_idx in TrajectoryRole {raw:?}"
+                        ))
+                    })?;
+                    Ok(Self::CounterfactualSibling { sibling_idx: idx })
+                } else {
+                    Err(CoreProtocolError::BoundaryViolation(format!(
+                        "invalid TrajectoryRole {raw:?}; expected primary, cf_baseline, or cf_sibling:<u32>"
+                    )))
+                }
+            }
+        }
+    }
+}
+
+impl fmt::Display for TrajectoryRole {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_wire_string())
+    }
+}
+
+impl Serialize for TrajectoryRole {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_wire_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for TrajectoryRole {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        raw.parse::<Self>().map_err(serde::de::Error::custom)
+    }
+}
+
+/// Complete episode/sibling identity key grouping `D1` anchors without collapsing counterfactual branches.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct EpisodeLineageKey {
+    pub run_id: String,
+    pub arm: D1ExperimentArm,
+    pub task_id: String,
+    pub parent_anchor: AnchorParent,
+    pub role: TrajectoryRole,
+}
 
 /// Decision-anchor taxonomy recorded in `anchors.parquet` and indexed into `states.safetensors` (`D1`, `D5`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -116,23 +327,25 @@ impl fmt::Display for D1ExperimentArm {
     }
 }
 
-/// Complete `7`-variant `D1` bundle & Phenomenon Vault anchor taxonomy, encoding the exact
-/// `5 ⊂ 7` domain subtype relationship (`Hinge(ExoAnchorKind)` vs. explicit `OpcodeCursor` & `KDiv`).
+/// Complete `8`-variant `D1` bundle & Phenomenon Vault anchor taxonomy, encoding the exact
+/// `5 ⊂ 8` domain subtype relationship (`Hinge(ExoAnchorKind)` vs. `OpcodeCursor`, `KDivPreCursor`, & `KDiv`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum D1AnchorKind {
     Hinge(ExoAnchorKind),
     OpcodeCursor,
+    KDivPreCursor,
     KDiv,
 }
 
 impl D1AnchorKind {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Hinge(ExoAnchorKind::TurnOpenThink),
         Self::Hinge(ExoAnchorKind::CotMidRealization),
         Self::Hinge(ExoAnchorKind::CotEndHandoff),
         Self::Hinge(ExoAnchorKind::CodeFenceHinge),
         Self::Hinge(ExoAnchorKind::PostProbeDigest),
         Self::OpcodeCursor,
+        Self::KDivPreCursor,
         Self::KDiv,
     ];
 
@@ -142,6 +355,7 @@ impl D1AnchorKind {
         match self {
             Self::Hinge(h) => h.as_str(),
             Self::OpcodeCursor => "opcode_cursor",
+            Self::KDivPreCursor => "k_div_pre_cursor",
             Self::KDiv => "k_div",
         }
     }
@@ -151,7 +365,7 @@ impl D1AnchorKind {
     pub const fn as_hinge(self) -> Option<ExoAnchorKind> {
         match self {
             Self::Hinge(h) => Some(h),
-            Self::OpcodeCursor | Self::KDiv => None,
+            Self::OpcodeCursor | Self::KDivPreCursor | Self::KDiv => None,
         }
     }
 }
@@ -176,6 +390,7 @@ impl std::str::FromStr for D1AnchorKind {
                 Ok(Self::Hinge(ExoAnchorKind::PostProbeDigest))
             }
             "opcode_cursor" => Ok(Self::OpcodeCursor),
+            "k_div_pre_cursor" => Ok(Self::KDivPreCursor),
             "k_div" => Ok(Self::KDiv),
             _ => Err(CoreProtocolError::BoundaryViolation(format!(
                 "invalid D1AnchorKind {raw:?}"

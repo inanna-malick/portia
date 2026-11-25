@@ -185,6 +185,7 @@ impl SurgicalMockWorker {
             v41_whitened_max_lag4_cos: Some(v41_cos),
             visit41_anchor_id: anchor_id,
             states_blob_sha256: None,
+            opcode_logits_13: std::collections::BTreeMap::new(),
         }
     }
 }

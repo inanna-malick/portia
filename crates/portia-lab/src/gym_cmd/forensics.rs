@@ -103,6 +103,7 @@ pub fn build_replay_tape_from_context_tree(
                     v41_whitened_max_lag4_cos: None,
                     visit41_anchor_id: None,
                     states_blob_sha256: None,
+                    opcode_logits_13: Default::default(),
                 }));
                 entries.push(RecordedEffectReply::ExecAction(ExecActionReply {
                     env_state: final_env_snapshot.clone(),

@@ -131,7 +131,8 @@ impl fmt::Display for AnchorId {
 }
 
 /// Explicit causal parent link for a `D1` anchor row (`Root` vs `ChildOf(AnchorId)`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "id", rename_all = "snake_case")]
 pub enum AnchorParent {
     #[default]
     Root,

@@ -1016,7 +1016,7 @@ fn wide_insert_above_32_cols_kleene_values_and_composite_integer_pks_hold() {
         let mut cols = Vec::with_capacity(ncols);
         cols.push(col_pk("row_id", "INTEGER"));
         for idx in 1..ncols {
-            cols.push(col_nn(&format!("c{idx:02}"), "INTEGER").with_has_default(true));
+            cols.push(col_nn(&format!("c{idx:02}"), "INTEGER").with_generation(portia_core::ColumnGenerationPolicy::DefaultExpr));
         }
         TableSchema::new(name, cols)
     };
@@ -1029,7 +1029,7 @@ fn wide_insert_above_32_cols_kleene_values_and_composite_integer_pks_hold() {
         vec![
             col_pk("k1_slug", "TEXT"),
             col_pk("k2_epoch", "INTEGER"),
-            col_nn("payload", "TEXT").with_has_default(true),
+            col_nn("payload", "TEXT").with_generation(portia_core::ColumnGenerationPolicy::DefaultExpr),
         ],
     );
     let pure_junction = TableSchema::new(
@@ -1250,7 +1250,7 @@ fn four_table_using_left_composite_collision_eight_table_all_shared_and_non_sqli
         TableSchema::new(
             "serial_items",
             vec![
-                col_pk("id", "INTEGER").with_has_default(true),
+                col_pk("id", "INTEGER").with_generation(portia_core::ColumnGenerationPolicy::DefaultExpr),
                 col_nn("label", "TEXT"),
             ],
         ),

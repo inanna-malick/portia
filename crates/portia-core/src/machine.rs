@@ -195,6 +195,8 @@ pub trait EpisodeObservation<P: WireProtocol = QwenChatMlProtocol>:
 pub struct ReplayFromSnapshotDemand {
     pub snapshot_id: SnapshotId,
     pub prefix_unchanged_tokens: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_prefix_sha256: Option<String>,
     pub suffix_spans: Vec<ReplaySuffixSpan>,
     pub save_post_replay_snapshot: Option<SnapshotId>,
 }

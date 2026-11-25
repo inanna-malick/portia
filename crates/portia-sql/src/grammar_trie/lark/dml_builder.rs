@@ -169,7 +169,8 @@ fn compile_required_pk_terms(
     let req_pk_cols: Vec<&ColumnSchema> = unique_pk_cols
         .into_iter()
         .filter(|c| {
-            !c.has_default && (!sqlite_auto_rowid_pk || c.col_type != CanonicalSqlType::Integer)
+            c.generation.requires_explicit_pk_insert()
+                && (!sqlite_auto_rowid_pk || c.col_type != CanonicalSqlType::Integer)
         })
         .collect();
     if req_pk_cols.is_empty() {
