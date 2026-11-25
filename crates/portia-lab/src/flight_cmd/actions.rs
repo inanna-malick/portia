@@ -706,8 +706,18 @@ pub async fn fork_flight_branch_at_turn<W: WorkerTransport + ?Sized>(
             .is_ok();
         w.select_kv_slot(&child_root_slot);
         let replay_ok = if cloned_ok {
-            w.replay_from_snapshot(pre_snap, prefix_tokens, Vec::new(), None)
-                .is_ok()
+            let expected_sha = portia_exo::compute_token_tape_prefix_sha256(
+                &restored_ep_state.context_tree,
+                prefix_tokens,
+            );
+            w.replay_from_snapshot_with_sha(
+                pre_snap,
+                prefix_tokens,
+                Some(expected_sha),
+                Vec::new(),
+                None,
+            )
+            .is_ok()
         } else {
             false
         };

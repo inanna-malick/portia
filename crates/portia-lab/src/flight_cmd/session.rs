@@ -948,7 +948,17 @@ impl<P: GuestExecPort> FlightSession<P> {
                 .and_then(|c| c.post_turn_snapshot_id.clone())
             {
                 let expected_toks = flatten_token_tape(&ep_state.context_tree).total_tokens;
-                match worker.replay_from_snapshot(post_snap, expected_toks, Vec::new(), None) {
+                let expected_sha = portia_exo::compute_token_tape_prefix_sha256(
+                    &ep_state.context_tree,
+                    expected_toks,
+                );
+                match worker.replay_from_snapshot_with_sha(
+                    post_snap,
+                    expected_toks,
+                    Some(expected_sha),
+                    Vec::new(),
+                    None,
+                ) {
                     Ok(_) => {}
                     Err(err)
                         if err.downcast_ref::<WorkerFatalError>().is_some_and(|wfe| {

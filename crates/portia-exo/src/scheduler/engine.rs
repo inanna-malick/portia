@@ -3111,9 +3111,14 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                                     SnapshotId::new(format!("{kv_slot}_fold_t{turn_idx_u32}"));
                                 worker.select_kv_slot(kv_slot.as_str());
                                 if let Some(ref ps) = pre_snap {
-                                    worker.replay_from_snapshot(
+                                    let pre_sha = compute_token_tape_prefix_sha256(
+                                        &before_tree,
+                                        splice_plan.old_total_tokens,
+                                    );
+                                    worker.replay_from_snapshot_with_sha(
                                         ps.clone(),
                                         splice_plan.old_total_tokens,
+                                        Some(pre_sha),
                                         Vec::new(),
                                         None,
                                     )?;
@@ -3209,9 +3214,10 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                         if let Ok(replay_plan) =
                             compute_snapshot_replay_plan(&before_tree, &rewound_tree)
                         {
-                            let rep_out = worker.replay_from_snapshot(
+                            let rep_out = worker.replay_from_snapshot_with_sha(
                                 replay_plan.snapshot_id.clone(),
                                 replay_plan.prefix_unchanged_tokens,
+                                Some(replay_plan.expected_prefix_sha256.clone()),
                                 replay_plan.suffix_spans.clone(),
                                 Some(rewind_snap.clone()),
                             )?;
@@ -3236,9 +3242,14 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                             let splice_plan =
                                 compute_collar4_splice_plan(&before_tree, &rewound_tree);
                             if let Some(ref ps) = pre_snap {
-                                worker.replay_from_snapshot(
+                                let pre_sha = compute_token_tape_prefix_sha256(
+                                    &before_tree,
+                                    splice_plan.old_total_tokens,
+                                );
+                                worker.replay_from_snapshot_with_sha(
                                     ps.clone(),
                                     splice_plan.old_total_tokens,
+                                    Some(pre_sha),
                                     Vec::new(),
                                     None,
                                 )?;
