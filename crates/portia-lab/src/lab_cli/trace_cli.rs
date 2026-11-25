@@ -104,7 +104,20 @@ impl TraceDataSources {
         };
 
         if let Some(dir) = bundle_dir {
-            let bundle = ParquetSafetensorsBundlePaths::from_bundle_dir(dir);
+            let nested_bundle_dir = dir.join("bundle");
+            let parquet_root = if !ParquetSafetensorsBundlePaths::from_bundle_dir(dir)
+                .anchors_parquet
+                .is_file()
+                && ParquetSafetensorsBundlePaths::from_bundle_dir(&nested_bundle_dir)
+                    .anchors_parquet
+                    .is_file()
+            {
+                out.bundle_dir = Some(nested_bundle_dir.clone());
+                nested_bundle_dir.as_path()
+            } else {
+                dir
+            };
+            let bundle = ParquetSafetensorsBundlePaths::from_bundle_dir(parquet_root);
             if bundle.anchors_parquet.is_file() {
                 out.anchors_parquet = Some(bundle.anchors_parquet);
             }
@@ -167,7 +180,7 @@ pub enum TraceSubcommand {
     /// Render compact pass-rate and turn-count summary (`<= 198` tokens).
     Status {
         /// Bundle directory containing `*.parquet`, `trace.sqlite`, `turns_stream.jsonl`, or `*.episodes.jsonl`.
-        #[arg(long, visible_alias = "dir")]
+        #[arg(long, visible_aliases = ["dir", "run-dir"])]
         bundle_dir: Option<PathBuf>,
         /// Optional explicit `trace.sqlite` path.
         #[arg(long)]
@@ -182,7 +195,7 @@ pub enum TraceSubcommand {
         #[arg(long)]
         task: String,
         /// Bundle directory containing `*.parquet`, `trace.sqlite`, or JSONL traces.
-        #[arg(long, visible_alias = "dir")]
+        #[arg(long, visible_aliases = ["dir", "run-dir"])]
         bundle_dir: Option<PathBuf>,
         /// Optional explicit `trace.sqlite` path.
         #[arg(long)]
@@ -194,7 +207,7 @@ pub enum TraceSubcommand {
     /// Surface high `Visit-41` lag-4 cosine ruts, absolute/relative `L23` goal-clause attention drops, and unverified merges (`<= 198` tokens).
     Flares {
         /// Bundle directory containing `*.parquet`, `trace.sqlite`, or JSONL traces.
-        #[arg(long, visible_alias = "dir")]
+        #[arg(long, visible_aliases = ["dir", "run-dir"])]
         bundle_dir: Option<PathBuf>,
         /// Optional explicit `trace.sqlite` path.
         #[arg(long)]
@@ -212,7 +225,7 @@ pub enum TraceSubcommand {
     /// Group trace anomalies into orthogonal phenomenon buckets (`v41_rut`, `l23_clause_drop`, `premature_respond_bounce`, `subagent_merge_unverified`, `tool_bounce_or_miss`, `truncated_turn`).
     Phenomena {
         /// Bundle directory containing `*.parquet`, `trace.sqlite`, or JSONL traces.
-        #[arg(long, visible_alias = "dir")]
+        #[arg(long, visible_aliases = ["dir", "run-dir"])]
         bundle_dir: Option<PathBuf>,
         /// Optional explicit `trace.sqlite` path.
         #[arg(long)]
@@ -233,7 +246,7 @@ pub enum TraceSubcommand {
         #[arg(long)]
         task: Option<String>,
         /// Bundle/run directory containing `vcs_replay.jj.tar.gz` and `trace.sqlite` / `turns_stream.jsonl`.
-        #[arg(long, visible_alias = "dir")]
+        #[arg(long, visible_aliases = ["dir", "run-dir"])]
         bundle_dir: Option<PathBuf>,
         /// Optional explicit `trace.sqlite` path.
         #[arg(long)]
@@ -254,7 +267,7 @@ pub enum TraceSubcommand {
         #[arg(long)]
         task: Option<String>,
         /// Bundle directory containing `*.parquet`, `trace.sqlite`, or JSONL traces.
-        #[arg(long, visible_alias = "dir")]
+        #[arg(long, visible_aliases = ["dir", "run-dir"])]
         bundle_dir: Option<PathBuf>,
         /// Optional explicit `trace.sqlite` path.
         #[arg(long)]
@@ -268,7 +281,7 @@ pub enum TraceSubcommand {
         /// Read-only DuckDB `SELECT` / `WITH` / `DESCRIBE` query string.
         query: String,
         /// Bundle directory containing `*.parquet`, `trace.sqlite`, or JSONL traces.
-        #[arg(long, visible_alias = "dir")]
+        #[arg(long, visible_aliases = ["dir", "run-dir"])]
         bundle_dir: Option<PathBuf>,
         /// Optional explicit `trace.sqlite` path.
         #[arg(long)]

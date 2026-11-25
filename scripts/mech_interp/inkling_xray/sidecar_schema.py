@@ -579,17 +579,28 @@ def load_visit48_from_d1_bundle(
 
             h_cur = hidden_48[v_row]
             for ch_i, ch_pfx in enumerate(("q", "k", "v", "mlp")):
+                msg_c = msg_vecs[:, ch_i, :]
                 down_k = f"model.layers.{layer_idx}.{ch_pfx}_message_gate.down_proj.weight"
                 gain_k = f"model.layers.{layer_idx}.{ch_pfx}_message_gate.message_gate_proj.weight"
                 if down_k in sk_tensors and gain_k in sk_tensors:
                     w_dn = sk_tensors[down_k].float()
                     w_gn = sk_tensors[gain_k].float()
-                    lat = F.silu(h_cur @ w_dn.T)
-                    gate_c = torch.sigmoid(lat @ w_gn.T)
-                    gated_m = gate_c * msg_vecs[:, ch_i, :]
+                    if int(w_dn.shape[-1]) == 2 * d_hidden:
+                        # Exact `Inkling2LoopMessageGate.forward`:
+                        # `cat([UnweightedRMSNorm(hidden_states), UnweightedRMSNorm(message)], dim=-1) -> down_proj -> tanh(message_gate_proj)`
+                        gate_in = torch.cat(
+                            [_apply_rmsnorm(h_cur, None), _apply_rmsnorm(msg_c, None)],
+                            dim=-1,
+                        )
+                        lat = gate_in @ w_dn.T
+                        gate_c = torch.tanh(lat @ w_gn.T)
+                    else:
+                        lat = _apply_rmsnorm(h_cur, None) @ w_dn.T
+                        gate_c = torch.tanh(lat @ w_gn.T)
+                    gated_m = gate_c * msg_c
                     msg_gate_norms[v_row, :, ch_i] = gated_m.norm(dim=-1)
                 else:
-                    msg_gate_norms[v_row, :, ch_i] = msg_vecs[:, ch_i, :].norm(dim=-1)
+                    msg_gate_norms[v_row, :, ch_i] = msg_c.norm(dim=-1)
         elif prev_same_step in step_to_row:
             prev_r = step_to_row[prev_same_step]
             h_diff_l2 = (hidden_48[v_row] - hidden_48[prev_r]).norm(dim=-1)

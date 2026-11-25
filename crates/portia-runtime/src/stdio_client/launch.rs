@@ -904,8 +904,12 @@ mod tests {
             assert_eq!(argv[cart_idx + 1], "none");
         }
 
-        // Start mock HTTP worker with `initial_mounted = false` to prove `UnpatchedBase` ALWAYS
-        // sends `ReloadCartridgeBundle(None)` even when remote `cartridge_mounted` was already false!
+        // Start mock HTTP worker with `initial_mounted = false`:
+        // - Connecting with `UnpatchedBase` when `cartridge_mounted == false` MUST NOT send a
+        //   redundant `ReloadCartridgeBundle(None)` (which would clear or trip `DaemonBusyError`
+        //   on warm episode KV slots during `flight resume/fork/deflate/xray` and `--jobs N`).
+        // - Connecting after a cartridge is mounted (`cartridge_mounted == true`) MUST send
+        //   `ReloadCartridgeBundle(None)` to unmount it cleanly.
         let MockHttpWorkerHandle {
             url,
             reloads,
@@ -919,7 +923,8 @@ mod tests {
         };
         let shell_cmd = "python3 -u -c 'import json, sys\nfor line in sys.stdin:\n    req = json.loads(line)\n    if req.get(\"op\") == \"runtime_metadata\":\n        print(json.dumps({\"status\":\"runtime_metadata\",\"provenance\":{\"requested_model\":\"thinkingmachines/Inkling-2-Mini\",\"cartridge_mounted\":False},\"available_banks\":[]}), flush=True)\n    else:\n        print(json.dumps({\"status\":\"ok\"}), flush=True)\n'";
 
-        // 1. Explicit `UnpatchedBase` (`--cartridge none`) sends `ReloadCartridgeBundle(None)` unconditionally:
+        // 1. Explicit `UnpatchedBase` (`--cartridge none`) on an already-unmounted HTTP worker
+        //    preserves warm KV slots with zero redundant `ReloadCartridgeBundle(None)` RPCs:
         {
             let _env = EnvVarGuard::set("PORTIA_CARTRIDGE_JSON", None);
             let http_none = connect_configured_http_worker(
@@ -932,7 +937,7 @@ mod tests {
             )
             .unwrap();
             assert!(http_none.mounted_cartridge().is_unpatched_base_trunk());
-            assert_eq!(reloads.lock().unwrap().as_slice(), &[None]);
+            assert!(reloads.lock().unwrap().is_empty());
         }
 
         // 2. `PORTIA_CARTRIDGE_JSON=/path/to/cart.json` under `AutoDefaultForModel` (`cartridge: None`)
@@ -976,12 +981,12 @@ mod tests {
             assert!(shell_worker.has_manifest_bank(CartridgeBank::OrientTrunk));
             assert_eq!(
                 reloads.lock().unwrap().as_slice(),
-                &[None, Some(expected_sha.clone())]
+                &[Some(expected_sha.clone())]
             );
         }
 
-        // 3. `PORTIA_CARTRIDGE_JSON=none` and `PORTIA_CARTRIDGE_JSON=stock` under `AutoDefaultForModel`
-        //    resolve identically across Default Stdio argv, CustomShellStdio, and ResidentHttp (sending `ReloadCartridgeBundle(None)`):
+        // 3. `PORTIA_CARTRIDGE_JSON=none` unmounts the mounted cartridge (`ReloadCartridgeBundle(None)`),
+        //    and a subsequent `PORTIA_CARTRIDGE_JSON=stock` on the now-unmounted worker skips redundant reload:
         for sentinel in ["none", "stock"] {
             let _env = EnvVarGuard::set("PORTIA_CARTRIDGE_JSON", Some(sentinel));
             let (_py, stdio_argv) = resolve_worker_argv_with_options(
@@ -1022,7 +1027,7 @@ mod tests {
         }
         assert_eq!(
             reloads.lock().unwrap().as_slice(),
-            &[None, Some(expected_sha), None, None]
+            &[Some(expected_sha), None]
         );
 
         if let Ok(mut stop_sock) = std::net::TcpStream::connect(addr) {

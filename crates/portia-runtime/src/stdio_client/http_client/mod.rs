@@ -1113,10 +1113,12 @@ impl HttpInklingWorkerClient {
     }
 
     /// Synchronize a resolved [`CartridgeRequestSpec`] against the remote HTTP worker's mounted
-    /// `RuntimeProvenance`, unconditionally sending `ReloadCartridgeBundle(None)` on
-    /// [`CartridgeRequestSpec::UnpatchedBase`] so warm `:18880` workers clear any previously
-    /// mounted cartridge or per-slot overlays, and uploading via `/blobs/{sha256}` +
-    /// `ReloadCartridgeBundle(Some(sha))` on [`CartridgeRequestSpec::ExplicitFile`] mismatches.
+    /// `RuntimeProvenance`, sending `ReloadCartridgeBundle(None)` on
+    /// [`CartridgeRequestSpec::UnpatchedBase`] strictly when a global cartridge is currently
+    /// mounted (`cartridge_mounted || cartridge_sha256.is_some()`, preserving warm episode KV slots
+    /// across `flight resume/fork/deflate/xray` and `--jobs N` sweeps when already unmounted), and
+    /// uploading via `/blobs/{sha256}` + `ReloadCartridgeBundle(Some(sha))` on
+    /// [`CartridgeRequestSpec::ExplicitFile`] digest mismatches.
     pub fn sync_cartridge_spec_over_http(
         &mut self,
         requested_model: &str,
@@ -1125,13 +1127,15 @@ impl HttpInklingWorkerClient {
         match spec {
             CartridgeRequestSpec::UnpatchedBase => {
                 self.load_manifest_from_cartridge_path(Path::new("none"))?;
-                self.reload_cartridge_bundle(requested_model, None)?;
-                if self.provenance.cartridge_mounted {
-                    return Err(WorkerFatalError::ProtocolMismatch(
-                        "HTTP worker remained cartridge_mounted == true when unpatched base was requested"
-                            .to_string(),
-                    )
-                    .into());
+                if self.provenance.cartridge_mounted || self.provenance.cartridge_sha256.is_some() {
+                    self.reload_cartridge_bundle(requested_model, None)?;
+                    if self.provenance.cartridge_mounted {
+                        return Err(WorkerFatalError::ProtocolMismatch(
+                            "HTTP worker remained cartridge_mounted == true when unpatched base was requested"
+                                .to_string(),
+                        )
+                        .into());
+                    }
                 }
                 Ok(())
             }

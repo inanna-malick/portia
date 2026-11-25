@@ -873,7 +873,41 @@ pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
                     }
                 }
             })?;
-            println!("{}", serde_json::to_string_pretty(&receipt)?);
+            let receipt_path = run_dir.join("deflate_receipt.json");
+            super::gym_cli::write_json_atomic_persist(&receipt_path, &receipt)?;
+            let compact_siblings: Vec<serde_json::Value> = receipt
+                .mining
+                .siblings
+                .iter()
+                .map(|s| {
+                    serde_json::json!({
+                        "sibling_index": s.sibling_index,
+                        "channel": s.channel.as_str(),
+                        "passed": s.passed,
+                        "turn_token_count": s.turn_tokens.len(),
+                        "k_div_vs_baseline_fail": s.k_div_vs_baseline_fail,
+                        "first_unforced_locus": s.first_unforced_locus,
+                    })
+                })
+                .collect();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "target_turn": receipt.target_turn,
+                    "resolution": receipt.resolution,
+                    "bisected_hops": receipt.bisected_hops,
+                    "prefix_unchanged_tokens": receipt.mining.prefix_unchanged_tokens,
+                    "baseline_fail_token_count": receipt.mining.baseline_fail_tokens.len(),
+                    "best_k_div": receipt.mining.best_k_div,
+                    "best_unforced_locus": receipt.mining.best_unforced_locus,
+                    "basis_rank": receipt.mining.basis_rank,
+                    "max_pairwise_whitened_abs_cos": receipt.mining.max_pairwise_whitened_abs_cos,
+                    "siblings": compact_siblings,
+                    "basis_safetensors_path": receipt.mining.basis_safetensors_path,
+                    "vault_anchors_parquet": receipt.vault_anchors_parquet,
+                    "deflate_receipt_json": receipt_path,
+                }))?
+            );
         }
         FlightSubcommand::Xray {
             run_dir,
@@ -915,6 +949,9 @@ pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
                 worker_url.as_deref(),
                 worker_cmd.as_deref(),
             )?;
+            let eff_out_json = out_json
+                .clone()
+                .unwrap_or_else(|| run_dir.join("forensic_packet.json"));
             let pkt = run_on_lab_runtime(async {
                 let container_sb = match &state.target {
                     FlightTargetSpec::DeepSweContainer {
@@ -940,11 +977,23 @@ pub fn execute_flight_subcommand(subcmd: FlightSubcommand) -> Result<()> {
                     worker_opt.as_mut(),
                     verify,
                     deepswe_tasks_dir.as_deref(),
-                    out_json.as_deref(),
+                    Some(eff_out_json.as_path()),
                 )
                 .await?)
             })?;
-            println!("{}", serde_json::to_string_pretty(&pkt)?);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "task_id": pkt.task_id,
+                    "turns_executed": pkt.turns_executed,
+                    "final_epistemic_state": pkt.final_epistemic_state,
+                    "patch_receipt": pkt.patch_receipt,
+                    "verifier_receipt": pkt.verifier_receipt,
+                    "visit48_sidecar_path": pkt.visit48_sidecar_path,
+                    "replay_tape_events": pkt.replay_tape.as_ref().map_or(0, |t| t.0.len()),
+                    "forensic_packet_json": eff_out_json,
+                }))?
+            );
         }
     }
     Ok(())
