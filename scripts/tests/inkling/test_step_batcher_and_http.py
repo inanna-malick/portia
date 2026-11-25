@@ -5,6 +5,7 @@ interleaved `512`-token chunked `prefill` || `generate_span`, `InklingHttpDaemon
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import contextlib
 import errno
 import hashlib
 import http.client
@@ -34,8 +35,10 @@ from inkling_worker import (  # noqa: E402
     BlobStore,
     InklingHttpDaemon,
     LiveInkling2LoopEngine,
+    SlotPhase,
     handle_inkling_worker_request,
 )
+from inkling_worker.kv_snapshots import compute_token_pair_prefix_sha256  # noqa: E402
 from inkling_worker.batching import (  # noqa: E402
     append_turn_anchor_states_safetensors,
     clear_turn_anchor_states_cache,
@@ -210,15 +213,28 @@ class InklingStepBatcherAndHttpDaemonTests(unittest.TestCase):
                 },
             ]
 
-        seq_outs = [{k: v for k, v in handle_inkling_worker_request(engine, {"op": "generate_span", **sp}).items() if k != "status"} for sp in _specs("seq")]
-        bat_outs = handle_inkling_worker_request(engine, {"op": "generate_span_batch", "specs": _specs("bat")})["outputs"]
-        for idx in range(3):
-            self.assertEqual(seq_outs[idx]["spans"], bat_outs[idx]["spans"])
-            self.assertEqual(seq_outs[idx]["seq_len_after"], bat_outs[idx]["seq_len_after"])
-            kv_d, cv_d = max_cache_and_conv_diff(engine._kv_slots[f"seq_{idx}"].cache, engine._kv_slots[f"bat_{idx}"].cache)
-            self.assertLess(float((engine._kv_slots[f"seq_{idx}"].last_logits - engine._kv_slots[f"bat_{idx}"].last_logits).abs().max().item()), 5e-6)
-            self.assertLess(kv_d, 5e-6)
-            self.assertLess(cv_d, 5e-6)
+        with contextlib.ExitStack() as fp32_stack:
+            prev_prec = torch.get_float32_matmul_precision()
+            torch.set_float32_matmul_precision("highest")
+            fp32_stack.callback(torch.set_float32_matmul_precision, prev_prec)
+            if hasattr(torch.backends, "cuda") and hasattr(torch.backends.cuda, "matmul"):
+                prev_tf32 = bool(torch.backends.cuda.matmul.allow_tf32)
+                torch.backends.cuda.matmul.allow_tf32 = False
+                fp32_stack.callback(setattr, torch.backends.cuda.matmul, "allow_tf32", prev_tf32)
+            if hasattr(torch.backends, "cudnn") and hasattr(torch.backends.cudnn, "allow_tf32"):
+                prev_cudnn_tf32 = bool(torch.backends.cudnn.allow_tf32)
+                torch.backends.cudnn.allow_tf32 = False
+                fp32_stack.callback(setattr, torch.backends.cudnn, "allow_tf32", prev_cudnn_tf32)
+
+            seq_outs = [{k: v for k, v in handle_inkling_worker_request(engine, {"op": "generate_span", **sp}).items() if k != "status"} for sp in _specs("seq")]
+            bat_outs = handle_inkling_worker_request(engine, {"op": "generate_span_batch", "specs": _specs("bat")})["outputs"]
+            for idx in range(3):
+                self.assertEqual(seq_outs[idx]["spans"], bat_outs[idx]["spans"])
+                self.assertEqual(seq_outs[idx]["seq_len_after"], bat_outs[idx]["seq_len_after"])
+                kv_d, cv_d = max_cache_and_conv_diff(engine._kv_slots[f"seq_{idx}"].cache, engine._kv_slots[f"bat_{idx}"].cache)
+                self.assertLess(float((engine._kv_slots[f"seq_{idx}"].last_logits - engine._kv_slots[f"bat_{idx}"].last_logits).abs().max().item()), 5e-6)
+                self.assertLess(kv_d, 5e-6)
+                self.assertLess(cv_d, 5e-6)
 
         with self.assertRaises(ValueError):
             handle_inkling_worker_request(engine, {"op": "generate_span_batch", "specs": [_specs("bat")[0], _specs("bat")[0]]})
@@ -767,6 +783,657 @@ class InklingStepBatcherAndHttpDaemonTests(unittest.TestCase):
                     with daemon._sched_cond:
                         self.assertFalse(daemon._lab_active)
                     _ = DaemonBusyError
+            finally:
+                daemon.close()
+
+    def test_r2_07_batch_decode_partial_visit_failure_poison_and_recovery_paths(self) -> None:
+        """[R2-07]: Inject a mid-forward exception at visit 19 during a 2-slot `step_decode_batch`
+        (both direct `generate_span_batch` and concurrent HTTP `/rpc` `generate_span`). Verify zero
+        pre-forward `session_token_ids` advance, both co-batched slots transition to `SlotPhase.POISONED`
+        with `slot.cache is None` (VRAM freed), non-reset follow-up ops fail closed immediately, and
+        `reset_session`, `prefill(reset_kv=True)`, and clean `replay_from_snapshot` recover cleanly."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            blob_dir = tmp_path / "blobs"
+            _, _, engine = fresh_mini_engine(blob_dir=blob_dir)
+            rg_lark = r'start: "{\"q\":\"ok\"}"'
+            prompt_ids = [TOK_MESSAGE_USER, TOK_CONTENT_TEXT, 41, 42, 43, TOK_END_MESSAGE]
+
+            for sid in ("batch_a", "batch_b"):
+                engine.prefill("Base", slot_id=sid, token_batches=[prompt_ids], reset_kv=True)
+                st = engine._kv_slots[sid]
+                self.assertEqual(st.phase, SlotPhase.IDLE_COMMITTED)
+                self.assertEqual(len(st.session_token_ids), 6)
+                self.assertEqual(st.cache_seq_len(), 6)
+                st.snapshots.save_snapshot("snap_clean", st)
+
+            real_exec_visit = sb_mod.execute_visit_subblocks
+
+            def _fail_at_visit_19(ctx: Any, *args: Any, **kwargs: Any) -> Any:
+                if int(ctx.visit_idx) == 19:
+                    raise RuntimeError("injected visit-19 kernel fault")
+                return real_exec_visit(ctx, *args, **kwargs)
+
+            specs_2 = [
+                {
+                    "kv_slot": sid,
+                    "open_thinking_envelope": False,
+                    "sampling": {"temperature": 0.0, "seed": 11 + idx},
+                    "branches": [
+                        {
+                            "channel": "rg",
+                            "payload_bank": "Base",
+                            "payload_grammar": {"kind": "lark_grammar", "spec": rg_lark},
+                            "max_payload_tokens": 8,
+                        }
+                    ],
+                }
+                for idx, sid in enumerate(("batch_a", "batch_b"))
+            ]
+
+            with mock.patch.object(sb_mod, "execute_visit_subblocks", side_effect=_fail_at_visit_19):
+                with self.assertRaisesRegex(RuntimeError, "injected visit-19 kernel fault"):
+                    engine.generate_span_batch(specs_2)
+
+            for sid in ("batch_a", "batch_b"):
+                st = engine._kv_slots[sid]
+                self.assertEqual(st.phase, SlotPhase.POISONED)
+                self.assertIsNone(st.cache)
+                self.assertIsNone(st.last_logits)
+                self.assertEqual(len(st.session_token_ids), 6)
+                self.assertIn("visit-19", st.poison_reason or "")
+
+            # All non-reset operations on a poisoned slot MUST fail closed immediately:
+            for blocked_req in (
+                {"op": "sample_token", "kv_slot": "batch_a", "bank": "Base"},
+                {"op": "consume_token", "kv_slot": "batch_a", "bank": "Base", "token_id": 44},
+                {"op": "prefill", "kv_slot": "batch_a", "bank": "Base", "token_batches": [[44]], "reset_kv": False},
+                {
+                    "op": "generate_span",
+                    "kv_slot": "batch_a",
+                    "open_thinking_envelope": False,
+                    "branches": [{"channel": "rg", "payload_bank": "Base", "payload_grammar": {"kind": "lark_grammar", "spec": rg_lark}}],
+                },
+                {
+                    "op": "splice_kv_slot",
+                    "kv_slot": "batch_a",
+                    "splice": {"regime": "tip_of_phase_exact", "prefix_unchanged_tokens": 6},
+                },
+                {"op": "capture_visit48_sidecar", "kv_slot": "batch_a", "emit_output_blob": True},
+                {"op": "probe_patchscopes_passes", "kv_slot": "batch_a", "source_cursor": -1, "max_new_tokens": 2},
+                {"op": "clone_kv_slot", "src_kv_slot": "batch_a", "dst_kv_slot": "batch_clone"},
+            ):
+                with self.assertRaisesRegex(RuntimeError, "kv_slot 'batch_a' is poisoned after failed/cancelled operation"):
+                    handle_inkling_worker_request(engine, blocked_req)
+
+            # Recovery path 1 (`reset_session`):
+            handle_inkling_worker_request(engine, {"op": "reset_session", "kv_slot": "batch_a"})
+            self.assertEqual(engine._kv_slots["batch_a"].phase, SlotPhase.IDLE_COMMITTED)
+            self.assertEqual(len(engine._kv_slots["batch_a"].session_token_ids), 0)
+
+            # Recovery path 2 (`prefill(..., reset_kv=True)`):
+            handle_inkling_worker_request(
+                engine,
+                {"op": "prefill", "kv_slot": "batch_b", "bank": "Base", "token_batches": [prompt_ids], "reset_kv": True},
+            )
+            self.assertEqual(engine._kv_slots["batch_b"].phase, SlotPhase.IDLE_COMMITTED)
+            self.assertEqual(engine._kv_slots["batch_b"].cache_seq_len(), 6)
+            self.assertEqual(len(engine._kv_slots["batch_b"].session_token_ids), 6)
+
+            # Verify concurrent HTTP `/rpc` `generate_span` batch failure also poisons both slots & never releases clean:
+            daemon = InklingHttpDaemon(
+                engine, host="127.0.0.1", port=0, blob_dir=blob_dir, coalesce_window_s=0.03, coalesce_target_batch=2
+            )
+            daemon.start_background()
+            try:
+                for sid in ("http_a", "http_b"):
+                    http_post_json(
+                        daemon.url,
+                        {"op": "prefill", "kv_slot": sid, "bank": "Base", "token_batches": [prompt_ids], "reset_kv": True},
+                    )
+                    engine._kv_slots[sid].snapshots.save_snapshot("snap_http", engine._kv_slots[sid])
+
+                barrier = threading.Barrier(2)
+
+                def _call_http_span(sid: str) -> dict[str, Any]:
+                    barrier.wait(timeout=5.0)
+                    return http_post_json(
+                        daemon.url,
+                        {
+                            "op": "generate_span",
+                            "kv_slot": sid,
+                            "open_thinking_envelope": False,
+                            "sampling": {"temperature": 0.0, "seed": 7},
+                            "branches": [
+                                {
+                                    "channel": "rg",
+                                    "payload_bank": "Base",
+                                    "payload_grammar": {"kind": "lark_grammar", "spec": rg_lark},
+                                    "max_payload_tokens": 8,
+                                }
+                            ],
+                        },
+                    )
+
+                with mock.patch.object(sb_mod, "execute_visit_subblocks", side_effect=_fail_at_visit_19):
+                    with ThreadPoolExecutor(max_workers=2) as pool:
+                        http_outs = [
+                            f.result(timeout=15.0)
+                            for f in (pool.submit(_call_http_span, "http_a"), pool.submit(_call_http_span, "http_b"))
+                        ]
+                for out in http_outs:
+                    self.assertEqual(out["status"], "error")
+                    self.assertIn("visit-19", out["message"])
+
+                for sid in ("http_a", "http_b"):
+                    st = engine._kv_slots[sid]
+                    self.assertEqual(st.phase, SlotPhase.POISONED)
+                    self.assertIsNone(st.cache)
+                    follow_err = http_post_json(daemon.url, {"op": "sample_token", "kv_slot": sid, "bank": "Base"})
+                    self.assertEqual(follow_err["status"], "error")
+                    self.assertIn("is poisoned", follow_err["message"])
+
+                # Recovery path 3a (`replay_from_snapshot` from stored clean snapshot):
+                rep_stored = http_post_json(
+                    daemon.url,
+                    {
+                        "op": "replay_from_snapshot",
+                        "kv_slot": "http_a",
+                        "snapshot_id": "snap_http",
+                        "prefix_unchanged_tokens": 6,
+                        "suffix_spans": [],
+                    },
+                )
+                self.assertEqual(rep_stored["status"], "replayed_from_snapshot")
+                self.assertEqual(engine._kv_slots["http_a"].phase, SlotPhase.IDLE_COMMITTED)
+                self.assertEqual(engine._kv_slots["http_a"].cache_seq_len(), 6)
+
+                # Recovery path 3b (`replay_from_snapshot` with evicted snapshot & `prefix_unchanged_tokens == 0`):
+                engine._kv_slots["http_b"].snapshots.clear()
+                bad_rep = http_post_json(
+                    daemon.url,
+                    {
+                        "op": "replay_from_snapshot",
+                        "kv_slot": "http_b",
+                        "snapshot_id": "missing_snap",
+                        "prefix_unchanged_tokens": 6,
+                        "suffix_spans": [],
+                    },
+                )
+                self.assertEqual(bad_rep["status"], "error")
+                self.assertIn("is poisoned", bad_rep["message"])
+
+                empty_sha = compute_token_pair_prefix_sha256([])
+                rep_zero = http_post_json(
+                    daemon.url,
+                    {
+                        "op": "replay_from_snapshot",
+                        "kv_slot": "http_b",
+                        "snapshot_id": "missing_snap",
+                        "prefix_unchanged_tokens": 0,
+                        "expected_prefix_sha256": empty_sha,
+                        "suffix_spans": [{"bank": "Base", "token_ids": prompt_ids}],
+                    },
+                )
+                self.assertEqual(rep_zero["status"], "replayed_from_snapshot")
+                self.assertEqual(engine._kv_slots["http_b"].phase, SlotPhase.IDLE_COMMITTED)
+                self.assertEqual(engine._kv_slots["http_b"].cache_seq_len(), 6)
+                ok_span = http_post_json(
+                    daemon.url,
+                    {
+                        "op": "generate_span",
+                        "kv_slot": "http_b",
+                        "open_thinking_envelope": False,
+                        "sampling": {"temperature": 0.0, "seed": 9},
+                        "branches": [
+                            {
+                                "channel": "rg",
+                                "payload_bank": "Base",
+                                "payload_grammar": {"kind": "lark_grammar", "spec": rg_lark},
+                                "max_payload_tokens": 8,
+                            }
+                        ],
+                    },
+                )
+                self.assertEqual(ok_span["status"], "generated_span")
+            finally:
+                daemon.close()
+
+    def test_r2_07_mid_chunk_prefill_cancel_poison_and_atomic_cross_role_clone(self) -> None:
+        """[R2-07]: Verify cancelling a `1,536`-token (`3 x 512`) prefill between chunk 0 and chunk 1
+        poisons the slot (`slot.cache is None`, never left `IDLE_COMMITTED` with a partial prefix),
+        single-slot coroutine abort poisons only the aborted slot without harming co-batched peers,
+        and failed `clone_kv_slot_with_role` never publishes a half-reprefilled `dst_slot`."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            blob_dir = tmp_path / "blobs"
+            _, _, engine = fresh_mini_engine(blob_dir=blob_dir)
+
+            # 1. Cancel `1,536`-token (`3 x 512`) prefill right after chunk 0 completes:
+            cancelled_set: set[str] = set()
+            observed_chunk_lens: list[int] = []
+
+            def _cancel_after_first_chunk(sid: str) -> None:
+                st = engine._kv_slots[sid]
+                observed_chunk_lens.append(len(st.session_token_ids))
+                cancelled_set.add(sid)
+
+            engine._slot_cancel_checker = lambda sid: sid in cancelled_set
+            engine._inter_chunk_yield_hook = _cancel_after_first_chunk
+            try:
+                long_tokens = [TOK_MESSAGE_USER, TOK_CONTENT_TEXT, *([42] * 1533), TOK_END_MESSAGE]
+                self.assertEqual(len(long_tokens), 1536)
+                with self.assertRaisesRegex(RuntimeError, "Cancelled kv_slot chunk_victim"):
+                    engine.prefill("Base", slot_id="chunk_victim", token_batches=[long_tokens], reset_kv=True)
+
+                # Chunk 0 (`512` tokens) completed post-forward, then inter-chunk cancel aborted before chunk 1
+                # and poisoned `"chunk_victim"` with `cache is None`:
+                self.assertEqual(observed_chunk_lens, [512])
+                victim = engine._kv_slots["chunk_victim"]
+                self.assertEqual(victim.phase, SlotPhase.POISONED)
+                self.assertIsNone(victim.cache)
+                self.assertIsNone(victim.last_logits)
+                cancelled_set.clear()
+                with self.assertRaisesRegex(RuntimeError, "kv_slot 'chunk_victim' is poisoned"):
+                    engine.sample_token("Base", slot_id="chunk_victim")
+            finally:
+                engine._slot_cancel_checker = None
+                engine._inter_chunk_yield_hook = None
+
+            # 2. Failed cross-role `clone_kv_slot_with_role` MUST NOT publish `dst_unborn` or corrupt `dst_existing`:
+            assert engine.blob_store is not None
+            role_cart = sample_cartridge_manifest(64)
+            role_cart["widened_slots"] = 4
+            alt_vec = [0.35 if i % 2 == 0 else -0.35 for i in range(64)]
+            role_cart["banks"]["ExoRole:implementer"] = {
+                "17@2": [
+                    {
+                        "slot_lo": 32,
+                        "slot_hi": 33,
+                        "w_gate": [alt_vec],
+                        "w_up": [[0.4] * 64],
+                        "w_down": [[0.3] for _ in range(64)],
+                        "post_conv_calibrated": True,
+                    }
+                ]
+            }
+            role_sha, _ = engine.blob_store.put_bytes(json.dumps(role_cart).encode("utf-8"))
+            short_prompt = [TOK_MESSAGE_USER, TOK_CONTENT_TEXT, 51, 52, TOK_END_MESSAGE]
+            handle_inkling_worker_request(
+                engine,
+                {
+                    "op": "prefill",
+                    "kv_slot": "src_role",
+                    "bank": "Base",
+                    "token_batches": [[TOK_MESSAGE_USER, TOK_CONTENT_TEXT, *([51] * 700), TOK_END_MESSAGE]],
+                    "reset_kv": True,
+                    "cartridge_overlay": role_sha,
+                },
+            )
+            handle_inkling_worker_request(
+                engine,
+                {"op": "prefill", "kv_slot": "dst_existing", "bank": "Base", "token_batches": [short_prompt], "reset_kv": True},
+            )
+            existing_logits_before = engine._kv_slots["dst_existing"].last_logits.detach().clone()
+
+            def _cancel_clone_dst(sid: str) -> None:
+                if sid in ("dst_unborn", "dst_existing"):
+                    cancelled_set.add(sid)
+
+            engine._slot_cancel_checker = lambda sid: sid in cancelled_set
+            engine._inter_chunk_yield_hook = _cancel_clone_dst
+            try:
+                with self.assertRaisesRegex(RuntimeError, "Cancelled kv_slot dst_unborn"):
+                    engine.clone_kv_slot_with_role(
+                        "src_role", "dst_unborn", dst_role_bank="ExoRole:implementer"
+                    )
+                self.assertNotIn("dst_unborn", engine._kv_slots)
+
+                cancelled_set.clear()
+                with self.assertRaisesRegex(RuntimeError, "Cancelled kv_slot dst_existing"):
+                    engine.clone_kv_slot_with_role(
+                        "src_role", "dst_existing", dst_role_bank="ExoRole:implementer"
+                    )
+                self.assertEqual(engine._kv_slots["dst_existing"].phase, SlotPhase.IDLE_COMMITTED)
+                self.assertEqual(len(engine._kv_slots["dst_existing"].session_token_ids), len(short_prompt))
+                self.assertTrue(torch.equal(engine._kv_slots["dst_existing"].last_logits, existing_logits_before))
+            finally:
+                cancelled_set.clear()
+                engine._slot_cancel_checker = None
+                engine._inter_chunk_yield_hook = None
+
+            # 3. Closing an Option-C coroutine mid-turn (`GeneratorExit`) poisons that slot immediately:
+            rg_lark = r'start: "{\"q\":\"ok\"}"'
+            engine.prefill("Base", slot_id="coro_midturn", token_batches=[short_prompt], reset_kv=True)
+            coro = engine.step_batcher._drive_option_c_turn_coroutine(
+                {
+                    "max_orient_thinking_tokens": 4,
+                    "sampling": {"temperature": 0.0, "seed": 3},
+                    "branches": [
+                        {
+                            "channel": "rg",
+                            "payload_bank": "Base",
+                            "payload_grammar": {"kind": "lark_grammar", "spec": rg_lark},
+                            "max_payload_tokens": 8,
+                        }
+                    ],
+                },
+                "coro_midturn",
+            )
+            first_cursor = next(coro)
+            step_res = engine.step_batcher.step_decode_batch([first_cursor])[0]
+            _ = coro.send(step_res)
+            coro.close()
+            st_mid = engine._kv_slots["coro_midturn"]
+            self.assertEqual(st_mid.phase, SlotPhase.POISONED)
+            self.assertIsNone(st_mid.cache)
+
+    def test_r2_20_prefix_tombstone_stuck_timeout_paging_barrier_and_heartbeat_races(self) -> None:
+        """[R2-20]: Verify `PrefixTombstone` blocks new `f-1234/*` admissions while draining active &
+        pending slots without touching `slot.cache` concurrently, `cancel_wait_timeout_s` fails closed
+        with HTTP `504` / `TimeoutError` and poisons/drops on eventual release, `page_inactive_slots`
+        `_paging_barrier` serializes new slot activations while protecting active GPU slots, and
+        `touch_heartbeat` / `_non_empty_kv_slot_ids` never races with slot dict mutations."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            blob_dir = tmp_path / "blobs"
+            _, _, engine = fresh_mini_engine(blob_dir=blob_dir)
+            rg_lark = r'start: "{\"q\":\"ok\"}"'
+            prompt_ids = [TOK_MESSAGE_USER, TOK_CONTENT_TEXT, 61, 62, 63, TOK_END_MESSAGE]
+
+            daemon = InklingHttpDaemon(
+                engine, host="127.0.0.1", port=0, blob_dir=blob_dir, coalesce_window_s=0.0, coalesce_target_batch=1
+            )
+            daemon.start_background()
+            base_url = f"http://127.0.0.1:{daemon.port}"
+            try:
+                for sid in ("f-1234/active", "f-1234/pending", "f-1234/idle", "f-9999/keep"):
+                    http_post_json(
+                        daemon.url,
+                        {"op": "prefill", "kv_slot": sid, "bank": "Base", "token_batches": [prompt_ids], "reset_kv": True},
+                    )
+
+                orig_step = engine.step_batcher.step_decode_batch
+                in_step_ev = threading.Event()
+                release_step_ev = threading.Event()
+                cache_was_live_during_step: list[bool] = []
+
+                def _gated_step(cursors: list[Any]) -> list[Any]:
+                    in_step_ev.set()
+                    release_step_ev.wait(timeout=5.0)
+                    cache_was_live_during_step.append(all(c.slot.cache is not None for c in cursors))
+                    return orig_step(cursors)
+
+                engine.step_batcher.step_decode_batch = _gated_step  # type: ignore[method-assign]
+                try:
+                    with ThreadPoolExecutor(max_workers=6) as pool:
+                        f_active = pool.submit(
+                            http_post_json,
+                            daemon.url,
+                            {
+                                "op": "generate_span",
+                                "kv_slot": "f-1234/active",
+                                "max_orient_thinking_tokens": 16,
+                                "sampling": {"temperature": 1.0, "seed": 21},
+                                "branches": [{"channel": "rg", "payload_bank": "Base", "payload_grammar": {"kind": "lark_grammar", "spec": rg_lark}}],
+                            },
+                        )
+                        self.assertTrue(in_step_ev.wait(timeout=5.0))
+
+                        # Queue a pending span on `"f-1234/pending"` while `_scheduler_loop` is blocked inside `_gated_step`:
+                        f_pending = pool.submit(
+                            http_post_json,
+                            daemon.url,
+                            {
+                                "op": "generate_span",
+                                "kv_slot": "f-1234/pending",
+                                "max_orient_thinking_tokens": 4,
+                                "sampling": {"temperature": 0.0, "seed": 22},
+                                "branches": [{"channel": "rg", "payload_bank": "Base", "payload_grammar": {"kind": "lark_grammar", "spec": rg_lark}}],
+                            },
+                        )
+                        deadline = time.monotonic() + 3.0
+                        while time.monotonic() < deadline:
+                            with daemon._sched_cond:
+                                if any(q.slot_id == "f-1234/pending" for q in daemon._pending_spans):
+                                    break
+                            time.sleep(0.005)
+
+                        # Start `drop_kv_slots_prefix("f-1234/")` — it MUST register a `PrefixTombstone`, abort
+                        # `"f-1234/pending"` immediately, and wait for `"f-1234/active"` to finish its kernel!
+                        f_drop = pool.submit(
+                            http_post_json,
+                            daemon.url,
+                            {"op": "drop_kv_slots_prefix", "prefix": "f-1234/"},
+                        )
+                        deadline = time.monotonic() + 3.0
+                        while time.monotonic() < deadline:
+                            with daemon._sched_cond:
+                                if "f-1234/" in daemon._tombstoned_prefixes:
+                                    break
+                            time.sleep(0.005)
+                        with daemon._sched_cond:
+                            self.assertIn("f-1234/", daemon._tombstoned_prefixes)
+
+                        # `"f-1234/pending"` was drained immediately with `"Cancelled kv_slot"`:
+                        r_pending = f_pending.result(timeout=3.0)
+                        self.assertEqual(r_pending["status"], "error")
+                        self.assertIn("Cancelled kv_slot f-1234/pending", r_pending["message"])
+
+                        # Every new admission under `"f-1234/"` during the tombstone window MUST be rejected immediately:
+                        for rejected_payload in (
+                            {
+                                "op": "generate_span",
+                                "kv_slot": "f-1234/child_span",
+                                "open_thinking_envelope": False,
+                                "branches": [{"channel": "rg", "payload_bank": "Base", "payload_grammar": {"kind": "lark_grammar", "spec": rg_lark}}],
+                            },
+                            {
+                                "op": "generate_span_batch",
+                                "specs": [
+                                    {
+                                        "kv_slot": "f-1234/child_batch",
+                                        "open_thinking_envelope": False,
+                                        "branches": [{"channel": "rg", "payload_bank": "Base", "payload_grammar": {"kind": "lark_grammar", "spec": rg_lark}}],
+                                    }
+                                ],
+                            },
+                            {
+                                "op": "prefill",
+                                "kv_slot": "f-1234/child_prefill",
+                                "bank": "Base",
+                                "token_batches": [prompt_ids],
+                                "reset_kv": True,
+                            },
+                            {
+                                "op": "clone_kv_slot",
+                                "src_kv_slot": "f-9999/keep",
+                                "dst_kv_slot": "f-1234/child_clone",
+                            },
+                        ):
+                            r_rej = http_post_json(daemon.url, rejected_payload)
+                            self.assertEqual(r_rej["status"], "error")
+                            self.assertIn("Cancelled kv_slot f-1234/", r_rej["message"])
+
+                        # Meanwhile `"f-1234/active"`'s cache has NOT been deleted out from under the running step:
+                        self.assertIsNotNone(engine._kv_slots["f-1234/active"].cache)
+
+                        release_step_ev.set()
+                        r_active = f_active.result(timeout=10.0)
+                        r_drop = f_drop.result(timeout=10.0)
+
+                    self.assertTrue(all(cache_was_live_during_step))
+                    self.assertEqual(r_active["status"], "error")
+                    self.assertEqual(r_drop["status"], "dropped_kv_slots")
+                    self.assertTrue(
+                        all(not k.startswith("f-1234/") for k in engine._kv_slots),
+                        f"Expected all f-1234/* slots dropped, got {sorted(engine._kv_slots)}",
+                    )
+                    self.assertIn("f-9999/keep", engine._kv_slots)
+                    with daemon._sched_cond:
+                        self.assertEqual(daemon._tombstoned_prefixes, {})
+
+                    # Once the tombstone is lifted, a fresh `"f-1234/reborn"` slot can be created cleanly:
+                    r_reborn = http_post_json(
+                        daemon.url,
+                        {"op": "prefill", "kv_slot": "f-1234/reborn", "bank": "Base", "token_batches": [prompt_ids], "reset_kv": True},
+                    )
+                    self.assertEqual(r_reborn["status"], "prefilled")
+                finally:
+                    release_step_ev.set()
+                    engine.step_batcher.step_decode_batch = orig_step  # type: ignore[method-assign]
+
+                # 2. Stuck-kernel `cancel_wait_timeout_s` fail-closed (`HTTP 504`) + deferred poison/drop on release:
+                http_post_json(
+                    daemon.url,
+                    {"op": "prefill", "kv_slot": "stuck/ep1", "bank": "Base", "token_batches": [prompt_ids], "reset_kv": True},
+                )
+                stuck_in_ev = threading.Event()
+                stuck_rel_ev = threading.Event()
+                stuck_cache_intact: list[bool] = []
+
+                def _stuck_step(cursors: list[Any]) -> list[Any]:
+                    stuck_in_ev.set()
+                    stuck_rel_ev.wait(timeout=5.0)
+                    stuck_cache_intact.append(all(c.slot.cache is not None for c in cursors))
+                    return orig_step(cursors)
+
+                prev_timeout = daemon.cancel_wait_timeout_s
+                daemon.cancel_wait_timeout_s = 0.06
+                engine.step_batcher.step_decode_batch = _stuck_step  # type: ignore[method-assign]
+                try:
+                    with ThreadPoolExecutor(max_workers=2) as pool:
+                        f_stuck = pool.submit(
+                            http_post_json,
+                            daemon.url,
+                            {
+                                "op": "generate_span",
+                                "kv_slot": "stuck/ep1",
+                                "max_orient_thinking_tokens": 12,
+                                "sampling": {"temperature": 1.0, "seed": 31},
+                                "branches": [{"channel": "rg", "payload_bank": "Base", "payload_grammar": {"kind": "lark_grammar", "spec": rg_lark}}],
+                            },
+                        )
+                        self.assertTrue(stuck_in_ev.wait(timeout=5.0))
+                        resp_504 = httpx.post(f"{base_url}/cancel/stuck/", timeout=5.0)
+                        self.assertEqual(resp_504.status_code, 504)
+                        # Cache was NOT deleted while kernel is still stuck in `_active_slot_ids`:
+                        self.assertIsNotNone(engine._kv_slots["stuck/ep1"].cache)
+
+                        stuck_rel_ev.set()
+                        r_stuck = f_stuck.result(timeout=10.0)
+                        self.assertEqual(r_stuck["status"], "error")
+                    self.assertEqual(stuck_cache_intact, [True])
+                    self.assertNotIn("stuck/ep1", engine._kv_slots)
+                    with daemon._sched_cond:
+                        self.assertEqual(daemon.lease_table.deferred_drop_slot_ids, set())
+                finally:
+                    stuck_rel_ev.set()
+                    daemon.cancel_wait_timeout_s = prev_timeout
+                    engine.step_batcher.step_decode_batch = orig_step  # type: ignore[method-assign]
+
+                # 3. `page_inactive_slots` `_paging_barrier` blocks new slot activations & protects active slots:
+                for sid in ("pg_active", "pg_idle", "pg_waiter"):
+                    http_post_json(
+                        daemon.url,
+                        {"op": "prefill", "kv_slot": sid, "bank": "Base", "token_batches": [prompt_ids], "reset_kv": True},
+                    )
+                pg_in_ev = threading.Event()
+                pg_rel_ev = threading.Event()
+
+                def _held_step(cursors: list[Any]) -> list[Any]:
+                    pg_in_ev.set()
+                    pg_rel_ev.wait(timeout=5.0)
+                    return orig_step(cursors)
+
+                engine.step_batcher.step_decode_batch = _held_step  # type: ignore[method-assign]
+                try:
+                    with ThreadPoolExecutor(max_workers=4) as pool:
+                        f_pg_act = pool.submit(
+                            http_post_json,
+                            daemon.url,
+                            {
+                                "op": "generate_span",
+                                "kv_slot": "pg_active",
+                                "open_thinking_envelope": False,
+                                "sampling": {"temperature": 0.0, "seed": 41},
+                                "branches": [{"channel": "rg", "payload_bank": "Base", "payload_grammar": {"kind": "lark_grammar", "spec": rg_lark}, "max_payload_tokens": 4}],
+                            },
+                        )
+                        self.assertTrue(pg_in_ev.wait(timeout=5.0))
+                        # Launch `page_inactive_slots` with `active_kv_slots=[]` while `"pg_active"` is leased on GPU:
+                        f_page = pool.submit(
+                            http_post_json,
+                            daemon.url,
+                            {"op": "page_inactive_slots", "active_kv_slots": []},
+                        )
+                        deadline = time.monotonic() + 3.0
+                        while time.monotonic() < deadline:
+                            with daemon._sched_cond:
+                                if daemon._paging_barrier:
+                                    break
+                            time.sleep(0.005)
+                        with daemon._sched_cond:
+                            self.assertTrue(daemon._paging_barrier)
+
+                        # Queue `"pg_waiter"` while `_paging_barrier` is held: it MUST NOT enter `_active_slot_ids` yet!
+                        f_waiter = pool.submit(
+                            http_post_json,
+                            daemon.url,
+                            {"op": "prefill", "kv_slot": "pg_waiter", "bank": "Base", "token_batches": [[64]], "reset_kv": False},
+                        )
+                        time.sleep(0.03)
+                        with daemon._sched_cond:
+                            self.assertNotIn("pg_waiter", daemon._active_slot_ids)
+
+                        pg_rel_ev.set()
+                        r_pg_act = f_pg_act.result(timeout=10.0)
+                        r_page = f_page.result(timeout=10.0)
+                        r_waiter = f_waiter.result(timeout=10.0)
+                    self.assertEqual(r_pg_act["status"], "generated_span")
+                    self.assertEqual(r_page["status"], "inactive_slots_paged")
+                    # `"pg_active"` was in `_active_slot_ids` when `page_inactive_slots` entered `_sched_cond`,
+                    # so `"pg_active"` was protected while `"pg_idle"` was paged:
+                    self.assertIn("pg_idle", r_page["paged_to_cpu_slots"])
+                    self.assertNotIn("pg_active", r_page["paged_to_cpu_slots"])
+                    self.assertIn("pg_active", r_page["resident_gpu_slots"])
+                    self.assertEqual(r_waiter["status"], "prefilled")
+                finally:
+                    pg_rel_ev.set()
+                    engine.step_batcher.step_decode_batch = orig_step  # type: ignore[method-assign]
+
+                # 4. Concurrent `touch_heartbeat` / `_non_empty_kv_slot_ids` vs rapid slot churn (`0` dict resize errors):
+                churn_errors: list[BaseException] = []
+
+                def _churn_slots(worker_idx: int) -> None:
+                    try:
+                        for step_i in range(40):
+                            sid = f"hb_churn_{worker_idx}_{step_i}"
+                            daemon.execute_worker_request(
+                                {"op": "prefill", "kv_slot": sid, "bank": "Base", "token_batches": [[70 + worker_idx]], "reset_kv": True}
+                            )
+                            daemon.execute_worker_request({"op": "drop_kv_slot", "kv_slot": sid})
+                    except BaseException as exc:  # noqa: BLE001
+                        churn_errors.append(exc)
+
+                def _poll_heartbeat() -> None:
+                    try:
+                        for _ in range(80):
+                            hb = daemon.touch_heartbeat()
+                            self.assertEqual(hb["status"], "ok")
+                    except BaseException as exc:  # noqa: BLE001
+                        churn_errors.append(exc)
+
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    futs = [
+                        pool.submit(_churn_slots, 0),
+                        pool.submit(_churn_slots, 1),
+                        pool.submit(_poll_heartbeat),
+                        pool.submit(_poll_heartbeat),
+                    ]
+                    for fut in futs:
+                        fut.result(timeout=20.0)
+                self.assertEqual(churn_errors, [])
             finally:
                 daemon.close()
 

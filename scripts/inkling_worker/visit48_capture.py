@@ -350,6 +350,7 @@ def capture_visit48_safetensors(
     top_k_coda_logits: int = 16,
     kv_slot: str = "default",
     payload_grammar: dict[str, Any] | str | None = None,
+    sidecar_bank: Any = None,
 ) -> dict[str, Any]:
     """Capture `48`-visit hidden states, Goodfire Block-4 `Coda-Lens`, `MessageGate` (`[3, T, 4]` + `beta23`),
     top-`16` RMS outliers, router Jaccard/`AtP*`, sidecar `AtP*`, and `L23` post-sink clause attention."""
@@ -365,6 +366,8 @@ def capture_visit48_safetensors(
     out_path = Path(output_safetensors_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
+    if hasattr(engine, "_assert_slot_not_poisoned"):
+        engine._assert_slot_not_poisoned(kv_slot)
     engine.select_kv_slot(kv_slot)
     slot = engine._current_slot()
     topology = engine.topology
@@ -427,12 +430,16 @@ def capture_visit48_safetensors(
     n_layers = int(cfg.num_hidden_layers)
     coda_first_visit = total_steps - (n_layers - loop_end)
     active_sb = (
-        engine._effective_sidecar_bank_for_slot(slot)
-        if hasattr(engine, "_effective_sidecar_bank_for_slot")
+        sidecar_bank
+        if sidecar_bank is not None
         else (
-            slot.sidecar_override
-            if getattr(slot, "sidecar_override", None) is not None
-            else engine.sidecar_bank
+            engine._effective_sidecar_bank_for_slot(slot)
+            if hasattr(engine, "_effective_sidecar_bank_for_slot")
+            else (
+                slot.sidecar_override
+                if getattr(slot, "sidecar_override", None) is not None
+                else engine.sidecar_bank
+            )
         )
     )
 
@@ -1029,7 +1036,14 @@ def run_patchscopes_three_passes(
     cfg = backbone.text_config
     topo = engine.topology
     dev = engine.device
-    active_sb = engine.resolve_slot_sidecar_bank(slot_id=kv_slot, req=req)
+    if kv_slot is not None and hasattr(engine, "_assert_slot_not_poisoned"):
+        engine._assert_slot_not_poisoned(kv_slot)
+    try:
+        active_sb = engine.resolve_slot_sidecar_bank(
+            slot_id=kv_slot, req=req, create_slot_if_missing=False
+        )
+    except TypeError:
+        active_sb = engine.resolve_slot_sidecar_bank(slot_id=kv_slot, req=req)
 
     # 1. Resolve source tokens & cursor index (without mutating any episode `kv_slot`!):
     raw_src_ids = req.get("source_token_ids") or req.get("prompt_token_ids")

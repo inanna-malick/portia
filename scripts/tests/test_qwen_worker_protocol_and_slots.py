@@ -772,6 +772,124 @@ class QwenWorkerProtocolAndSlotsTests(unittest.TestCase):
                 self.assertTrue(torch.equal(original.keys, replayed.keys))
                 self.assertTrue(torch.equal(original.values, replayed.values))
 
+    def test_r2_07_qwen_post_forward_token_commit_poison_and_recovery(self) -> None:
+        import torch
+
+        class FaultInjectableModel:
+            def __init__(self) -> None:
+                self.model = type("Inner", (), {"layers": []})()
+                self.fail_next = False
+                self.call_count = 0
+                self.fail_on_call_count: int | None = None
+
+            def __call__(
+                self,
+                input_ids: torch.Tensor,
+                past_key_values: object = None,
+                use_cache: bool = True,
+                logits_to_keep: int = 1,
+            ) -> object:
+                self.call_count += 1
+                if self.fail_on_call_count is not None and self.call_count == self.fail_on_call_count:
+                    self.fail_on_call_count = None
+                    raise RuntimeError("fault on batch 2")
+                if self.fail_next:
+                    self.fail_next = False
+                    raise RuntimeError("injected qwen forward fault")
+                ids = [int(t) for t in input_ids[0].tolist()]
+                prior = list(past_key_values["history"]) if isinstance(past_key_values, dict) else []
+                logits = torch.full((1, 1, 24), -4.0, dtype=torch.float32)
+                logits[0, 0, 7] = 10.0
+                return type(
+                    "Out",
+                    (),
+                    {"past_key_values": {"history": prior + ids} if use_cache else None, "logits": logits},
+                )()
+
+        class SimpleTok:
+            def __len__(self) -> int:
+                return 24
+
+            def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+                return [10, 11] if text else []
+
+            def decode(self, tids: list[int], skip_special_tokens: bool = False) -> str:
+                return "".join(f"<{int(t)}>" for t in tids)
+
+        eng = worker_mod.LiveQwen35Engine.__new__(worker_mod.LiveQwen35Engine)
+        eng.torch = torch
+        eng.device = torch.device("cpu")
+        eng.model = FaultInjectableModel()
+        eng.tokenizer = SimpleTok()
+        eng.ll_tokenizer = None
+        eng.base_intermediate_size, eng.d_model, eng.reserved_slots, eng.extended_intermediate_size = 4, 4, 0, 4
+        eng.modified_layers, eng.cartridges, eng.permanent_static_layers, eng.manifest_mode_grammars = set(), {}, {}, {}
+        eng.active_bank = "Uninitialized"
+        eng.runtime_provenance = {"requested_model": "Qwen/Qwen3.5-0.8B-Base"}
+
+        worker_mod.handle_worker_request(
+            eng, {"op": "prefill", "kv_slot": "q_slot", "bank": "Base", "text": "ok", "reset_kv": True}
+        )
+        worker_mod.handle_worker_request(
+            eng, {"op": "prefill", "kv_slot": "q_healthy", "bank": "Base", "text": "ok", "reset_kv": True}
+        )
+        self.assertEqual(eng._kv_slots["q_slot"].session_token_ids, [10, 11])
+
+        # 1. Inject forward fault during `consume_token`: `session_token_ids` MUST NOT advance, and slot poisons!
+        eng.model.fail_next = True
+        with self.assertRaisesRegex(RuntimeError, "injected qwen forward fault"):
+            worker_mod.handle_worker_request(
+                eng, {"op": "consume_token", "kv_slot": "q_slot", "bank": "Base", "token_id": 19}
+            )
+        q_st = eng._kv_slots["q_slot"]
+        self.assertEqual(q_st.session_token_ids, [10, 11])
+        self.assertIsNone(q_st.past_key_values)
+        self.assertIsNone(q_st.last_logits)
+        self.assertEqual(getattr(q_st, "phase", None), "poisoned")
+
+        # 2. Follow-up non-reset ops on `"q_slot"` fail closed while `"q_healthy"` remains clean:
+        for bad_op in (
+            {"op": "sample_token", "kv_slot": "q_slot", "bank": "Base"},
+            {"op": "consume_token", "kv_slot": "q_slot", "bank": "Base", "token_id": 7},
+            {"op": "prefill", "kv_slot": "q_slot", "bank": "Base", "token_batches": [[7]], "reset_kv": False},
+        ):
+            with self.assertRaisesRegex(RuntimeError, "kv_slot 'q_slot' is poisoned after failed/cancelled operation"):
+                worker_mod.handle_worker_request(eng, bad_op)
+
+        ok_peer = worker_mod.handle_worker_request(
+            eng, {"op": "sample_token", "kv_slot": "q_healthy", "bank": "Base"}
+        )
+        self.assertEqual(ok_peer["token_id"], 7)
+
+        # 3. `prefill(..., reset_kv=True)` recovers `"q_slot"` cleanly; fault on batch 2 of multi-batch prefill
+        #    commits batch 1 only and poisons `"q_slot"`, then `reset_session` recovers cleanly:
+        rec_pre = worker_mod.handle_worker_request(
+            eng, {"op": "prefill", "kv_slot": "q_slot", "bank": "Base", "token_batches": [[1, 2]], "reset_kv": True}
+        )
+        self.assertEqual(rec_pre["token_ids"], [1, 2])
+        self.assertEqual(getattr(eng._kv_slots["q_slot"], "phase", None), "idle_committed")
+
+        eng.model.call_count = 0
+        eng.model.fail_on_call_count = 2
+        with self.assertRaisesRegex(RuntimeError, "fault on batch 2"):
+            worker_mod.handle_worker_request(
+                eng,
+                {
+                    "op": "prefill",
+                    "kv_slot": "q_slot",
+                    "bank": "Base",
+                    "token_batches": [[3, 4], [5, 6]],
+                    "reset_kv": True,
+                },
+            )
+        self.assertEqual(eng._kv_slots["q_slot"].session_token_ids, [3, 4])
+        self.assertIsNone(eng._kv_slots["q_slot"].past_key_values)
+        self.assertEqual(getattr(eng._kv_slots["q_slot"], "phase", None), "poisoned")
+
+        worker_mod.handle_worker_request(eng, {"op": "reset_session", "kv_slot": "q_slot"})
+        self.assertEqual(getattr(eng._kv_slots["q_slot"], "phase", None), "idle_committed")
+        self.assertEqual(eng._kv_slots["q_slot"].session_token_ids, [])
+
 
 if __name__ == '__main__':
     unittest.main()

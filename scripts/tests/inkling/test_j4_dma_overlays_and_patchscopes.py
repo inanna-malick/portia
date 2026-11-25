@@ -1010,6 +1010,173 @@ class InklingJ4DmaOverlaysAndPatchscopesTests(unittest.TestCase):
             self.assertFalse(engine.blob_store.is_pinned(shas_18[1]))
             self.assertFalse(engine.blob_store.is_pinned(shas_18[2]))
 
+    def test_r2_20_fresh_slot_overlay_binding_blobstore_pin_and_visit48_sidecar(self) -> None:
+        """[R2-20]: Calling `prefill`, `consume_token`, or `capture_visit48_sidecar` on a brand-new
+        unseen `kv_slot` with `cartridge_overlay` / `use_stock_overlay` MUST materialize `_kv_slots[slot]`
+        before attaching the overlay, pin `<sha256>` in `BlobStore` against tight-cap LRU eviction,
+        retain the overlay on subsequent calls that omit `cartridge_overlay`, and honor per-slot
+        overlays inside `capture_visit48_sidecar`."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            blob_dir = tmp_path / "tight_blobs"
+            _, _, engine = fresh_mini_engine(blob_dir=blob_dir)
+
+            # Configure a tight-cap `BlobStore` (`min_retain_age_s=0.0`) so unpinned blobs are evicted immediately:
+            ov_manifest = sample_cartridge_manifest(64)
+            ov_manifest["widened_slots"] = 4
+            strong_gate = [1.25 if i % 2 == 0 else -1.25 for i in range(64)]
+            ov_manifest["banks"]["OrientTrunk"] = {
+                "17@2": [
+                    {
+                        "slot_lo": 32,
+                        "slot_hi": 33,
+                        "w_gate": [strong_gate],
+                        "w_up": [[1.5] * 64],
+                        "w_down": [[1.1] for _ in range(64)],
+                        "post_conv_calibrated": True,
+                    }
+                ]
+            }
+            ov_manifest["vocab_patches"] = [
+                {
+                    "token_id": 77,
+                    "label": "target_77",
+                    "token_str": "t77",
+                    "embed_row": [0.75] * 64,
+                    "unembed_row": [18.0] * 64,
+                }
+            ]
+            ov_bytes = json.dumps(ov_manifest).encode("utf-8")
+            tight_store = BlobStore(
+                blob_dir,
+                max_total_bytes=len(ov_bytes) * 2 + 128,
+                min_retain_age_s=0.0,
+            )
+            engine.blob_store = tight_store
+
+            ov_sha, _ = tight_store.put_bytes(ov_bytes)
+            unpinned_sha, _ = tight_store.put_bytes(b"u" * len(ov_bytes))
+
+            prompt_ids = [TOK_MESSAGE_USER, TOK_CONTENT_TEXT, 41, 42, TOK_END_MESSAGE]
+            self.assertNotIn("brand_new_prefill", engine._kv_slots)
+
+            # 1. `prefill` on brand-new unseen `kv_slot` with `cartridge_overlay = ov_sha`:
+            pre_resp = handle_inkling_worker_request(
+                engine,
+                {
+                    "op": "prefill",
+                    "kv_slot": "brand_new_prefill",
+                    "bank": "OrientTrunk",
+                    "token_batches": [prompt_ids],
+                    "reset_kv": True,
+                    "cartridge_overlay": ov_sha,
+                },
+            )
+            self.assertEqual(pre_resp["status"], "prefilled")
+            slot_pre = engine._kv_slots["brand_new_prefill"]
+            self.assertEqual(slot_pre.overlay_key, ov_sha)
+            self.assertIsNotNone(slot_pre.sidecar_override)
+            self.assertTrue(tight_store.is_pinned(ov_sha))
+
+            # Trigger tight-cap `BlobStore` LRU eviction with filler blobs: `unpinned_sha` evicts while `ov_sha` stays pinned!
+            for filler_i in range(4):
+                tight_store.put_bytes(f"filler-{filler_i}-".encode("utf-8") * (len(ov_bytes) // 8 + 16))
+            self.assertIsNone(tight_store.head(unpinned_sha))
+            self.assertIsNotNone(tight_store.head(ov_sha))
+
+            # Subsequent calls on `"brand_new_prefill"` OMITTING `cartridge_overlay` retain `ov_sha`
+            # (compare against a clean stock slot `"stock_ctrl"` on identical tokens):
+            handle_inkling_worker_request(
+                engine,
+                {"op": "prefill", "kv_slot": "stock_ctrl", "bank": "OrientTrunk", "token_batches": [prompt_ids], "reset_kv": True},
+            )
+            handle_inkling_worker_request(
+                engine,
+                {"op": "consume_token", "kv_slot": "brand_new_prefill", "bank": "OrientTrunk", "token_id": 43},
+            )
+            handle_inkling_worker_request(
+                engine,
+                {"op": "consume_token", "kv_slot": "stock_ctrl", "bank": "OrientTrunk", "token_id": 43},
+            )
+            self.assertFalse(
+                torch.allclose(
+                    engine._kv_slots["brand_new_prefill"].last_logits,
+                    engine._kv_slots["stock_ctrl"].last_logits,
+                ),
+                "Fresh-slot overlay was lost on subsequent overlay-omitted consume_token!",
+            )
+            samp_ov = handle_inkling_worker_request(
+                engine,
+                {
+                    "op": "sample_token",
+                    "kv_slot": "brand_new_prefill",
+                    "bank": "OrientTrunk",
+                    "allowed_token_ids": [77, 78],
+                    "temperature": 0.0,
+                },
+            )
+            self.assertEqual(samp_ov["status"], "sampled_token")
+            self.assertEqual(engine._kv_slots["brand_new_prefill"].overlay_key, ov_sha)
+
+            # 2. `consume_token` on a brand-new unseen `kv_slot` with `cartridge_overlay = ov_sha`:
+            self.assertNotIn("brand_new_consume", engine._kv_slots)
+            cons_fresh = handle_inkling_worker_request(
+                engine,
+                {
+                    "op": "consume_token",
+                    "kv_slot": "brand_new_consume",
+                    "bank": "OrientTrunk",
+                    "token_id": 77,
+                    "cartridge_overlay": ov_sha,
+                },
+            )
+            self.assertEqual(cons_fresh["status"], "consumed_token")
+            self.assertEqual(engine._kv_slots["brand_new_consume"].overlay_key, ov_sha)
+            self.assertIsNotNone(engine._kv_slots["brand_new_consume"].sidecar_override)
+
+            # 3. `capture_visit48_sidecar` on brand-new unseen `kv_slot` honors `cartridge_overlay` & `use_stock_overlay`:
+            v48_ov_path = tmp_path / "v48_ov.safetensors"
+            v48_stock_path = tmp_path / "v48_stock.safetensors"
+            self.assertNotIn("brand_new_v48_ov", engine._kv_slots)
+            r_v48_ov = handle_inkling_worker_request(
+                engine,
+                {
+                    "op": "capture_visit48_sidecar",
+                    "kv_slot": "brand_new_v48_ov",
+                    "output_safetensors_path": str(v48_ov_path),
+                    "spans": [{"bank": "OrientTrunk", "token_ids": [41, 77]}],
+                    "cartridge_overlay": ov_sha,
+                },
+            )
+            self.assertEqual(r_v48_ov["status"], "captured_visit48_sidecar")
+            self.assertEqual(engine._kv_slots["brand_new_v48_ov"].overlay_key, ov_sha)
+
+            # Mount `ov_sha` globally, then run `capture_visit48_sidecar` on brand-new `"brand_new_v48_stock"`
+            # with `use_stock_overlay=True` — its DLA tensor MUST differ from the `ov_sha` run!
+            engine.drop_kv_slots_prefix("brand_new_")
+            engine.drop_kv_slot("stock_ctrl")
+            engine.reload_cartridge_bundle(ov_sha)
+            r_v48_stock = handle_inkling_worker_request(
+                engine,
+                {
+                    "op": "capture_visit48_sidecar",
+                    "kv_slot": "brand_new_v48_stock",
+                    "output_safetensors_path": str(v48_stock_path),
+                    "spans": [{"bank": "OrientTrunk", "token_ids": [41, 77]}],
+                    "use_stock_overlay": True,
+                },
+            )
+            self.assertEqual(r_v48_stock["status"], "captured_visit48_sidecar")
+            self.assertEqual(engine._kv_slots["brand_new_v48_stock"].overlay_key, "stock")
+            with (
+                safe_open(str(v48_ov_path), framework="pt", device="cpu") as sf_ov,
+                safe_open(str(v48_stock_path), framework="pt", device="cpu") as sf_st,
+            ):
+                self.assertFalse(
+                    torch.allclose(sf_ov.get_tensor("dla_visit_48"), sf_st.get_tensor("dla_visit_48")),
+                    "capture_visit48_sidecar ignored per-slot cartridge_overlay / use_stock_overlay!",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
