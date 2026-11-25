@@ -14,10 +14,11 @@ use portia_core::{
 };
 use portia_runtime::stdio_client::SharedStdioWorkerHandle;
 use portia_runtime::{
-    drive_episode_with_worker, CaptureRequest, CapturedLayerState, CartridgeSelection,
-    EpisodeConfig, EpisodeMachine, EpisodeYield, MountedCartridgeState, RunCompletionState,
-    SessionOutcomeStatus, SessionResetPolicy, SessionRunError, StdioQwenWorkerClient,
-    WorkerRequest, WorkerResponse, WorkerTransport,
+    drive_episode_with_worker, parse_cli_cartridge_request_spec,
+    resolve_cartridge_request_spec_with_env, CaptureRequest, CapturedLayerState,
+    CartridgeRequestSpec, EpisodeConfig, EpisodeMachine, EpisodeYield, MountedCartridgeState,
+    RunCompletionState, SessionOutcomeStatus, SessionResetPolicy, SessionRunError,
+    StdioQwenWorkerClient, WorkerRequest, WorkerResponse, WorkerTransport,
 };
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -322,10 +323,17 @@ fn stdio_client_drop_reaps_child_and_writes_jsonl_trace() {
             .unwrap_or(true)
     });
 
-    assert!(CartridgeSelection::from_optional_str(Some("none")).is_unpatched_base());
     assert_eq!(
-        CartridgeSelection::from_optional_str(None),
-        CartridgeSelection::DefaultForModel
+        parse_cli_cartridge_request_spec(Some(Path::new("none"))),
+        CartridgeRequestSpec::UnpatchedBase
+    );
+    assert_eq!(
+        parse_cli_cartridge_request_spec(Some(Path::new("stock"))),
+        CartridgeRequestSpec::UnpatchedBase
+    );
+    assert_eq!(
+        resolve_cartridge_request_spec_with_env(&CartridgeRequestSpec::AutoDefaultForModel, None),
+        CartridgeRequestSpec::AutoDefaultForModel
     );
     let _ = RelayPhase::ModeLabel;
 }
@@ -765,6 +773,18 @@ fn http_inkling_worker_client_falls_back_v1_rpc_to_rpc_resolves_banks_and_drops_
                         })
                     }
                 }
+                "reload_cartridge_bundle" => serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": {
+                        "status": "runtime_metadata",
+                        "provenance": {
+                            "requested_model": "thinkingmachines/Inkling-2-Mini",
+                            "cartridge_mounted": false
+                        },
+                        "available_banks": []
+                    }
+                }),
                 "drop_kv_slot" => serde_json::json!({
                     "status": "kv_slot_dropped",
                     "kv_slot": val.get("kv_slot").and_then(|s| s.as_str()).unwrap_or("default"),
@@ -1737,7 +1757,19 @@ mod http_cas_and_resilience_suite {
                             })
                             .expect("ser")
                         }
-                        "drop_kv_slot" => serde_json::json!({
+                        "reload_cartridge_bundle" => serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": {
+                        "status": "runtime_metadata",
+                        "provenance": {
+                            "requested_model": "thinkingmachines/Inkling-2-Mini",
+                            "cartridge_mounted": false
+                        },
+                        "available_banks": []
+                    }
+                }),
+                "drop_kv_slot" => serde_json::json!({
                             "status": "kv_slot_dropped",
                             "kv_slot": val["kv_slot"],
                             "existed": true

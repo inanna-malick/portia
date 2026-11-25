@@ -13,7 +13,8 @@ pub use cas_blobs::{
 pub use configured::ConfiguredWorkerClient;
 
 use super::mount_state::{
-    is_unpatched_base_cartridge_sentinel, MountedCartridgeState, RuntimeProvenance,
+    is_unpatched_base_or_stock_sentinel, parse_cli_cartridge_request_spec, MountedCartridgeState,
+    RuntimeProvenance,
 };
 use super::pipes::{
     default_worker_rpc_timeout_with_flag, effective_timeout_for_request, merge_legacy_capture,
@@ -40,8 +41,8 @@ use portia_core::exo::{
 use portia_core::relay::protocol::ExoIsaTurnRequestSpec;
 use portia_core::relay::{BankResolutionPolicy, RelayPhase};
 use portia_core::{
-    CartridgeBank, GrammarCartridgeSpec, KvPrefillDisposition, LotlNormalizedWireChunk, Mode,
-    PenOwner,
+    CartridgeBank, CartridgeRequestSpec, GrammarCartridgeSpec, KvPrefillDisposition,
+    LotlNormalizedWireChunk, Mode, PenOwner,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -983,7 +984,7 @@ impl HttpInklingWorkerClient {
     }
 
     pub fn load_manifest_from_cartridge_path(&mut self, cartridge_path: &Path) -> Result<()> {
-        if is_unpatched_base_cartridge_sentinel(cartridge_path) {
+        if is_unpatched_base_or_stock_sentinel(cartridge_path) {
             self.mounted_cartridge = MountedCartridgeState::UnpatchedBaseTrunk;
             self.manifest_mode_grammars.clear();
             return Ok(());
@@ -1021,7 +1022,7 @@ impl HttpInklingWorkerClient {
                 let unpatched = provenance
                     .cartridge_path
                     .as_deref()
-                    .is_none_or(|p| is_unpatched_base_cartridge_sentinel(Path::new(p)))
+                    .is_none_or(|p| is_unpatched_base_or_stock_sentinel(Path::new(p)))
                     && !provenance.cartridge_mounted;
                 if unpatched {
                     self.mounted_cartridge = MountedCartridgeState::UnpatchedBaseTrunk;
@@ -1111,45 +1112,67 @@ impl HttpInklingWorkerClient {
         }
     }
 
-    /// Synchronize an explicit `--cartridge` selection (`none` or local JSON manifest) against the
-    /// remote HTTP worker's mounted `RuntimeProvenance`, uploading via `/blobs/{sha256}` and calling
-    /// `ReloadCartridgeBundle` whenever hashes mismatch.
+    /// Synchronize a resolved [`CartridgeRequestSpec`] against the remote HTTP worker's mounted
+    /// `RuntimeProvenance`, unconditionally sending `ReloadCartridgeBundle(None)` on
+    /// [`CartridgeRequestSpec::UnpatchedBase`] so warm `:18880` workers clear any previously
+    /// mounted cartridge or per-slot overlays, and uploading via `/blobs/{sha256}` +
+    /// `ReloadCartridgeBundle(Some(sha))` on [`CartridgeRequestSpec::ExplicitFile`] mismatches.
+    pub fn sync_cartridge_spec_over_http(
+        &mut self,
+        requested_model: &str,
+        spec: &CartridgeRequestSpec,
+    ) -> Result<()> {
+        match spec {
+            CartridgeRequestSpec::UnpatchedBase => {
+                self.load_manifest_from_cartridge_path(Path::new("none"))?;
+                self.reload_cartridge_bundle(requested_model, None)?;
+                if self.provenance.cartridge_mounted {
+                    return Err(WorkerFatalError::ProtocolMismatch(
+                        "HTTP worker remained cartridge_mounted == true when unpatched base was requested"
+                            .to_string(),
+                    )
+                    .into());
+                }
+                Ok(())
+            }
+            CartridgeRequestSpec::ExplicitFile(cartridge_path) => {
+                if is_unpatched_base_or_stock_sentinel(cartridge_path) {
+                    return self.sync_cartridge_spec_over_http(
+                        requested_model,
+                        &CartridgeRequestSpec::UnpatchedBase,
+                    );
+                }
+                let resolved =
+                    super::launch::resolve_explicit_cartridge_against_roots(cartridge_path);
+                self.load_manifest_from_cartridge_path(&resolved)?;
+                let (local_sha, _) = self.core.blob_client.compute_cached_file_sha256(&resolved)?;
+                if self.provenance.cartridge_sha256.as_deref() != Some(local_sha.as_str()) {
+                    let uploaded_sha = self.ensure_blob_uploaded(&resolved)?;
+                    debug_assert_eq!(uploaded_sha, local_sha);
+                    self.reload_cartridge_bundle(requested_model, Some(local_sha.clone()))?;
+                    if self.provenance.cartridge_sha256.as_deref() != Some(local_sha.as_str()) {
+                        return Err(WorkerFatalError::ProtocolMismatch(format!(
+                            "HTTP worker cartridge_sha256 ({:?}) still mismatches local {:?} ({local_sha}) after reload_cartridge_bundle",
+                            self.provenance.cartridge_sha256, resolved
+                        ))
+                        .into());
+                    }
+                }
+                Ok(())
+            }
+            CartridgeRequestSpec::AutoDefaultForModel => Ok(()),
+        }
+    }
+
+    /// Synchronize an explicit `--cartridge` path (`none`, `stock`, or local JSON manifest) against
+    /// the remote HTTP worker's mounted `RuntimeProvenance`.
     pub fn sync_cartridge_over_http(
         &mut self,
         requested_model: &str,
         cartridge_path: &Path,
     ) -> Result<()> {
-        if is_unpatched_base_cartridge_sentinel(cartridge_path) {
-            self.load_manifest_from_cartridge_path(cartridge_path)?;
-            if self.provenance.cartridge_mounted {
-                self.reload_cartridge_bundle(requested_model, None)?;
-            }
-            if self.provenance.cartridge_mounted {
-                return Err(WorkerFatalError::ProtocolMismatch(
-                    "HTTP worker remained cartridge_mounted == true when `--cartridge none` was requested"
-                        .to_string(),
-                )
-                .into());
-            }
-            return Ok(());
-        }
-
-        let resolved = super::launch::resolve_explicit_cartridge_against_roots(cartridge_path);
-        self.load_manifest_from_cartridge_path(&resolved)?;
-        let (local_sha, _) = self.core.blob_client.compute_cached_file_sha256(&resolved)?;
-        if self.provenance.cartridge_sha256.as_deref() != Some(local_sha.as_str()) {
-            let uploaded_sha = self.ensure_blob_uploaded(&resolved)?;
-            debug_assert_eq!(uploaded_sha, local_sha);
-            self.reload_cartridge_bundle(requested_model, Some(local_sha.clone()))?;
-            if self.provenance.cartridge_sha256.as_deref() != Some(local_sha.as_str()) {
-                return Err(WorkerFatalError::ProtocolMismatch(format!(
-                    "HTTP worker cartridge_sha256 ({:?}) still mismatches local {:?} ({local_sha}) after reload_cartridge_bundle",
-                    self.provenance.cartridge_sha256, resolved
-                ))
-                .into());
-            }
-        }
-        Ok(())
+        let spec = parse_cli_cartridge_request_spec(Some(cartridge_path));
+        self.sync_cartridge_spec_over_http(requested_model, &spec)
     }
 
     fn prepare_http_visit41_spec(&self, def: &mut Visit41DeflationWireSpec) -> Result<()> {

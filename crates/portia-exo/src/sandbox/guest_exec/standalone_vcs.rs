@@ -42,8 +42,69 @@ const EXO_HEAD_TREE_TAR_REL: &str = ".jj/exo_head_tree.tar";
 /// Exit code returned by `portia-exo-guest archive-replay` when `.jj` is absent (`exit 44`).
 pub const EXIT_CODE_MISSING_JJ_DIR: u8 = 44;
 
-type BaseTreeEntries = BTreeMap<String, (gix::ObjectId, bool)>;
-type WorkspaceFileDeltas = BTreeMap<String, Option<(Vec<u8>, bool)>>;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GitEntryMode {
+    RegularFile,
+    ExecutableFile,
+    Symlink,
+}
+
+impl GitEntryMode {
+    const fn as_octal_str(self) -> &'static str {
+        match self {
+            Self::RegularFile => "100644",
+            Self::ExecutableFile => "100755",
+            Self::Symlink => "120000",
+        }
+    }
+
+    const fn is_symlink(self) -> bool {
+        matches!(self, Self::Symlink)
+    }
+}
+
+type BaseTreeEntries = BTreeMap<String, (gix::ObjectId, GitEntryMode)>;
+type WorkspaceFileDeltas = BTreeMap<String, Option<(Vec<u8>, GitEntryMode)>>;
+
+/// Recursively copy `src` into `dst` preserving regular file permissions and Unix symlinks (`0` `cp -a`).
+pub fn copy_dir_recursive_preserving_symlinks(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry_res in std::fs::read_dir(src)? {
+        let entry = entry_res?;
+        let file_type = entry.file_type()?;
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+
+        if file_type.is_symlink() {
+            let link_target = std::fs::read_link(&src_path)?;
+            if let Ok(existing_meta) = std::fs::symlink_metadata(&dst_path) {
+                if existing_meta.file_type().is_dir() {
+                    make_tree_user_writable_no_follow(&dst_path);
+                    let _ = std::fs::remove_dir_all(&dst_path);
+                } else {
+                    let _ = std::fs::remove_file(&dst_path);
+                }
+            }
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&link_target, &dst_path)?;
+            }
+            #[cfg(not(unix))]
+            {
+                if src_path.is_dir() {
+                    copy_dir_recursive_preserving_symlinks(&src_path, &dst_path)?;
+                } else if src_path.is_file() {
+                    std::fs::copy(&src_path, &dst_path)?;
+                }
+            }
+        } else if file_type.is_dir() {
+            copy_dir_recursive_preserving_symlinks(&src_path, &dst_path)?;
+        } else if file_type.is_file() {
+            std::fs::copy(&src_path, &dst_path)?;
+        }
+    }
+    Ok(())
+}
 
 fn open_local_gix_repo(workspace_root: &Path) -> Result<gix::Repository, String> {
     let opts = gix::open::Options::isolated()
@@ -193,6 +254,64 @@ fn is_preserved_cache_dir_name(name: &str) -> bool {
     matches!(name, "node_modules" | ".venv" | "venv")
 }
 
+fn ensure_path_user_writable_no_follow(path: &Path) {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    let ft = meta.file_type();
+    if ft.is_symlink() {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let cur_mode = meta.permissions().mode();
+        let add_bits = if ft.is_dir() { 0o700 } else { 0o600 };
+        if (cur_mode & add_bits) != add_bits {
+            let _ = std::fs::set_permissions(
+                path,
+                std::fs::Permissions::from_mode(cur_mode | add_bits),
+            );
+        }
+    }
+}
+
+fn make_tree_user_writable_no_follow(path: &Path) {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    let ft = meta.file_type();
+    if ft.is_symlink() {
+        return;
+    }
+    ensure_path_user_writable_no_follow(path);
+    if ft.is_dir() {
+        if let Ok(rd) = std::fs::read_dir(path) {
+            for entry in rd.flatten() {
+                make_tree_user_writable_no_follow(&entry.path());
+            }
+        }
+    }
+}
+
+fn remove_path_or_dir_writable(path: &Path) -> std::io::Result<()> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    if let Some(parent) = path.parent() {
+        ensure_path_user_writable_no_follow(parent);
+    }
+    if meta.file_type().is_dir() {
+        make_tree_user_writable_no_follow(path);
+        std::fs::remove_dir_all(path)
+    } else {
+        ensure_path_user_writable_no_follow(path);
+        std::fs::remove_file(path)
+    }
+}
+
 fn clean_untracked_preserving_gitignored(
     cur_dir: &Path,
     rel_prefix: &str,
@@ -200,6 +319,7 @@ fn clean_untracked_preserving_gitignored(
     tracked_ancestors: &BTreeSet<String>,
     parent_ignores: &Arc<GitIgnoreFile>,
 ) -> std::io::Result<()> {
+    ensure_path_user_writable_no_follow(cur_dir);
     let local_ignores = parent_ignores
         .chain_with_file(rel_prefix, cur_dir.join(".gitignore"))
         .unwrap_or_else(|_| Arc::clone(parent_ignores));
@@ -227,10 +347,23 @@ fn clean_untracked_preserving_gitignored(
             continue;
         };
 
-        if ft.is_dir() {
-            if is_preserved_cache_dir_name(name) {
+        // Preserve both directory and symlinked `.venv`, `venv`, and `node_modules` caches
+        // (`symlink_metadata` reports `is_symlink() == true` and `is_dir() == false` for `/app/.venv -> /opt/venv`!).
+        if !tracked_files.contains(&rel) && is_preserved_cache_dir_name(name) {
+            continue;
+        }
+
+        if ft.is_symlink() {
+            if tracked_files.contains(&rel) {
                 continue;
             }
+            let dir_rel_slash = format!("{rel}/");
+            if local_ignores.matches(&rel) || local_ignores.matches(&dir_rel_slash) {
+                continue;
+            }
+            ensure_path_user_writable_no_follow(cur_dir);
+            let _ = std::fs::remove_file(&path);
+        } else if ft.is_dir() {
             let dir_rel_slash = format!("{rel}/");
             if tracked_ancestors.contains(&rel) {
                 clean_untracked_preserving_gitignored(
@@ -241,12 +374,14 @@ fn clean_untracked_preserving_gitignored(
                     &local_ignores,
                 )?;
                 if std::fs::read_dir(&path).is_ok_and(|mut it| it.next().is_none()) {
+                    ensure_path_user_writable_no_follow(cur_dir);
                     let _ = std::fs::remove_dir(&path);
                 }
             } else if local_ignores.matches(&dir_rel_slash) {
                 // Strictly preserve `.gitignore`d directories (`target/`, `*.egg-info/`, etc.).
                 continue;
             } else {
+                ensure_path_user_writable_no_follow(&path);
                 clean_untracked_preserving_gitignored(
                     &path,
                     &dir_rel_slash,
@@ -255,10 +390,13 @@ fn clean_untracked_preserving_gitignored(
                     &local_ignores,
                 )?;
                 if std::fs::read_dir(&path).is_ok_and(|mut it| it.next().is_none()) {
+                    ensure_path_user_writable_no_follow(cur_dir);
                     let _ = std::fs::remove_dir(&path);
                 }
             }
         } else if !tracked_files.contains(&rel) && !local_ignores.matches(&rel) {
+            ensure_path_user_writable_no_follow(cur_dir);
+            ensure_path_user_writable_no_follow(&path);
             let _ = std::fs::remove_file(&path);
         }
     }
@@ -294,22 +432,38 @@ fn seed_tracked_git_exclude_patterns(git_dir: &Path) -> Result<(), String> {
 
 /// Reset a Git workspace cleanly to `base_git_rev` (or cached `.git/info/exo_base_rev` / `HEAD` when
 /// `None`) in pure Rust (`gix` + `jj_lib::gitignore`), preserving `.gitignore`d caches
-/// (`target/`, `*.egg-info/`, `node_modules/`, `.venv/`), removing `.jj`, `.exo_workspaces`, and
-/// `exo_control_root_for_repo(workspace_root)`, and seeding `.git/info/exo_base_rev` +
+/// (`target/`, `*.egg-info/`, `node_modules/`, `.venv/`, including symlinked `.venv`/`node_modules`),
+/// failing closed if `.jj` removal fails, and seeding `.git/info/exo_base_rev` +
 /// [`TRACKED_GIT_EXCLUDE_PATTERNS`] into `.git/info/exclude`.
 pub fn preinit_reset_workspace(
     workspace_root: &Path,
     base_git_rev: Option<&str>,
 ) -> Result<GitCommitSha, String> {
-    let ctl_root = exo_control_root_for_repo(workspace_root);
-    for dir_to_rm in [
-        workspace_root.join(".jj"),
-        workspace_root.join(".exo_workspaces"),
-        ctl_root,
-    ] {
-        if dir_to_rm.exists() {
-            let _ = std::fs::remove_dir_all(&dir_to_rm);
+    let jj_dir = workspace_root.join(".jj");
+    if std::fs::symlink_metadata(&jj_dir).is_ok() {
+        remove_path_or_dir_writable(&jj_dir)
+            .map_err(|e| format!("removing stale .jj at {}: {e}", jj_dir.display()))?;
+        if std::fs::symlink_metadata(&jj_dir).is_ok() {
+            return Err(format!(
+                "stale .jj at {} still exists after removal attempt",
+                jj_dir.display()
+            ));
         }
+    }
+
+    let exo_ws_dir = workspace_root.join(".exo_workspaces");
+    if std::fs::symlink_metadata(&exo_ws_dir).is_ok() {
+        remove_path_or_dir_writable(&exo_ws_dir).map_err(|e| {
+            format!(
+                "removing stale .exo_workspaces at {}: {e}",
+                exo_ws_dir.display()
+            )
+        })?;
+    }
+
+    let ctl_root = exo_control_root_for_repo(workspace_root);
+    if std::fs::symlink_metadata(&ctl_root).is_ok() {
+        let _ = remove_path_or_dir_writable(&ctl_root);
     }
 
     let repo = open_local_gix_repo(workspace_root)?;
@@ -350,6 +504,8 @@ pub fn preinit_reset_workspace(
         .map_err(|e| format!("reading commit tree_id: {e}"))?
         .detach();
 
+    let base_entries = read_base_tree_entries(&repo, target_oid)?;
+
     let mut index = if tree_oid == gix::ObjectId::empty_tree(repo.object_hash()) {
         gix::index::File::from_state(
             gix::index::State::new(repo.object_hash()),
@@ -362,17 +518,34 @@ pub fn preinit_reset_workspace(
 
     let mut tracked_files = BTreeSet::new();
     let mut tracked_ancestors = BTreeSet::new();
-    for entry in index.entries() {
-        if let Ok(rel_str) = std::str::from_utf8(entry.path(&index)) {
-            tracked_files.insert(rel_str.to_owned());
-            let mut cur = Path::new(rel_str).parent();
-            while let Some(p) = cur {
-                let s = p.to_string_lossy();
-                if s.is_empty() {
-                    break;
+    for rel_str in base_entries.keys() {
+        tracked_files.insert(rel_str.clone());
+        let mut cur = Path::new(rel_str).parent();
+        while let Some(p) = cur {
+            let s = p.to_string_lossy();
+            if s.is_empty() {
+                break;
+            }
+            tracked_ancestors.insert(s.into_owned());
+            cur = p.parent();
+        }
+    }
+
+    // Pre-clean any type-mismatched paths (`file <-> symlink` or `dir <-> file/symlink`) and
+    // restore write permission on read-only tracked files so `gix` checkout never writes through a
+    // stale symlink or fails on `0444` files.
+    for (rel, (_oid, base_mode)) in &base_entries {
+        let disk_path = workspace_root.join(rel);
+        if let Ok(meta) = std::fs::symlink_metadata(&disk_path) {
+            let ft = meta.file_type();
+            if base_mode.is_symlink() {
+                if !ft.is_symlink() {
+                    let _ = remove_path_or_dir_writable(&disk_path);
                 }
-                tracked_ancestors.insert(s.into_owned());
-                cur = p.parent();
+            } else if !ft.is_file() {
+                let _ = remove_path_or_dir_writable(&disk_path);
+            } else {
+                ensure_path_user_writable_no_follow(&disk_path);
             }
         }
     }
@@ -399,6 +572,31 @@ pub fn preinit_reset_workspace(
     )
     .map_err(|e| format!("gix worktree checkout failed: {e}"))?;
 
+    // Explicitly verify/materialize tracked `120000` symlinks even if `core.symlinks = false` was set.
+    #[cfg(unix)]
+    for (rel, (oid, base_mode)) in &base_entries {
+        if !base_mode.is_symlink() {
+            continue;
+        }
+        let target_bytes = load_git_blob_bytes(&repo, *oid)?;
+        let Ok(target_str) = std::str::from_utf8(&target_bytes) else {
+            continue;
+        };
+        let disk_path = workspace_root.join(rel);
+        let already_matches = std::fs::symlink_metadata(&disk_path)
+            .is_ok_and(|m| m.file_type().is_symlink())
+            && std::fs::read_link(&disk_path).is_ok_and(|cur| cur == Path::new(target_str));
+        if !already_matches {
+            let _ = remove_path_or_dir_writable(&disk_path);
+            if let Some(parent) = disk_path.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("creating parent {}: {e}", parent.display()))?;
+            }
+            std::os::unix::fs::symlink(target_str, &disk_path)
+                .map_err(|e| format!("restoring symlink {}: {e}", disk_path.display()))?;
+        }
+    }
+
     index
         .write(gix::index::write::Options::default())
         .map_err(|e| format!("writing .git/index: {e}"))?;
@@ -420,9 +618,15 @@ pub fn preinit_reset_workspace(
     repo.edit_reference(head_edit)
         .map_err(|e| format!("updating HEAD to {target_oid}: {e}"))?;
 
-    let root_ignores = GitIgnoreFile::empty()
-        .chain_with_file("", git_dir.join("info/exclude"))
-        .unwrap_or_else(|_| GitIgnoreFile::empty());
+    let resolved_hex = target_oid.to_hex().to_string();
+    let info_dir = git_dir.join("info");
+    std::fs::create_dir_all(&info_dir)
+        .map_err(|e| format!("creating {}: {e}", info_dir.display()))?;
+    std::fs::write(&exo_base_file, format!("{resolved_hex}\n"))
+        .map_err(|e| format!("writing exo_base_rev: {e}"))?;
+    seed_tracked_git_exclude_patterns(&git_dir)?;
+
+    let root_ignores = build_workspace_base_ignores(workspace_root);
     clean_untracked_preserving_gitignored(
         workspace_root,
         "",
@@ -432,21 +636,13 @@ pub fn preinit_reset_workspace(
     )
     .map_err(|e| format!("cleaning untracked files: {e}"))?;
 
-    let resolved_hex = target_oid.to_hex().to_string();
-    let info_dir = git_dir.join("info");
-    std::fs::create_dir_all(&info_dir)
-        .map_err(|e| format!("creating {}: {e}", info_dir.display()))?;
-    std::fs::write(&exo_base_file, format!("{resolved_hex}\n"))
-        .map_err(|e| format!("writing exo_base_rev: {e}"))?;
-    seed_tracked_git_exclude_patterns(&git_dir)?;
-
     GitCommitSha::try_new(resolved_hex).map_err(|e| e.to_string())
 }
 
 /// Pure-Rust belt-and-suspenders sanitizer stripping any `diff --git` file section that contains
 /// binary hunks (`GIT binary patch`, `Binary files ... differ`, NUL bytes), exceeds `1 MiB`,
 /// touches `.jj/` / `.exo_*` / `node_modules/` / `.venv/`, or introduces Git/Jujutsu conflict
-/// markers (`<<<<<<<`, `%%%%%%% `, `>>>>>>>`).
+/// markers (`<<<<<<< `, `=======`, `>>>>>>> `, `%%%%%%% `) on newly added `+` hunk lines.
 #[must_use]
 pub fn sanitize_unified_git_patch(raw_patch: &[u8]) -> Vec<u8> {
     if raw_patch.is_empty() {
@@ -485,6 +681,16 @@ pub fn sanitize_unified_git_patch(raw_patch: &[u8]) -> Vec<u8> {
     kept.into_bytes()
 }
 
+fn is_added_conflict_marker_line(body: &str) -> bool {
+    let trimmed = body.strip_suffix('\r').unwrap_or(body);
+    trimmed == "<<<<<<<"
+        || trimmed.starts_with("<<<<<<< ")
+        || trimmed == "======="
+        || trimmed == ">>>>>>>"
+        || trimmed.starts_with(">>>>>>> ")
+        || trimmed.starts_with("%%%%%%% ")
+}
+
 fn should_keep_diff_section(section: &str) -> bool {
     if section.is_empty() || section.len() > MAX_PATCH_BLOB_BYTES {
         return false;
@@ -501,15 +707,17 @@ fn should_keep_diff_section(section: &str) -> bool {
             return false;
         }
     }
+    let mut in_hunk = false;
     for line in section.lines().skip(1) {
-        if line.starts_with("+++ ") || line.starts_with("--- ") {
+        if line.starts_with("@@ ") {
+            in_hunk = true;
             continue;
         }
-        if let Some(body) = line.strip_prefix('+').or_else(|| line.strip_prefix(' ')) {
-            if body.starts_with("<<<<<<<")
-                || body.starts_with(">>>>>>>")
-                || body.starts_with("%%%%%%% ")
-            {
+        if !in_hunk || line.starts_with("+++ ") || line.starts_with("--- ") {
+            continue;
+        }
+        if let Some(body) = line.strip_prefix('+') {
+            if is_added_conflict_marker_line(body) {
                 return false;
             }
         }
@@ -588,19 +796,50 @@ fn is_excluded_patch_rel_path(rel: &str, is_tracked_in_base: bool) -> bool {
         || file_name.ends_with(".bak")
 }
 
-fn has_conflict_markers(text: &str) -> bool {
-    text.lines().any(|line| {
-        line.starts_with("<<<<<<<")
-            || line.starts_with(">>>>>>>")
-            || line.starts_with("%%%%%%% ")
-    })
-}
-
 fn git_blob_oid_short7(bytes: &[u8]) -> String {
     match gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, bytes) {
         Ok(oid) => oid.to_hex_with_len(7).to_string(),
         Err(_) => "0000000".to_string(),
     }
+}
+
+fn walk_gix_tree_entries(
+    repo: &gix::Repository,
+    tree_oid: gix::ObjectId,
+    rel_prefix: &str,
+    out: &mut BaseTreeEntries,
+) -> Result<(), String> {
+    let tree = repo
+        .find_tree(tree_oid)
+        .map_err(|e| format!("find_tree({tree_oid}): {e}"))?;
+    for entry_res in tree.iter() {
+        let entry = entry_res.map_err(|e| format!("tree iter({tree_oid}): {e}"))?;
+        let Ok(name) = std::str::from_utf8(entry.filename()) else {
+            continue;
+        };
+        let rel = if rel_prefix.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{rel_prefix}{name}")
+        };
+        match entry.mode().kind() {
+            gix::objs::tree::EntryKind::Blob => {
+                out.insert(rel, (entry.object_id(), GitEntryMode::RegularFile));
+            }
+            gix::objs::tree::EntryKind::BlobExecutable => {
+                out.insert(rel, (entry.object_id(), GitEntryMode::ExecutableFile));
+            }
+            gix::objs::tree::EntryKind::Link => {
+                out.insert(rel, (entry.object_id(), GitEntryMode::Symlink));
+            }
+            gix::objs::tree::EntryKind::Tree => {
+                let sub_prefix = format!("{rel}/");
+                walk_gix_tree_entries(repo, entry.object_id(), &sub_prefix, out)?;
+            }
+            gix::objs::tree::EntryKind::Commit => {}
+        }
+    }
+    Ok(())
 }
 
 fn read_base_tree_entries(
@@ -618,21 +857,7 @@ fn read_base_tree_entries(
     if tree_oid == gix::ObjectId::empty_tree(repo.object_hash()) {
         return Ok(out);
     }
-    let index = repo
-        .index_from_tree(&tree_oid)
-        .map_err(|e| format!("index_from_tree: {e}"))?;
-    for entry in index.entries() {
-        let is_file = entry.mode == gix::index::entry::Mode::FILE
-            || entry.mode == gix::index::entry::Mode::FILE_EXECUTABLE;
-        if !is_file {
-            continue;
-        }
-        let Ok(rel) = std::str::from_utf8(entry.path(&index)) else {
-            continue;
-        };
-        let exec = entry.mode == gix::index::entry::Mode::FILE_EXECUTABLE;
-        out.insert(rel.to_owned(), (entry.id, exec));
-    }
+    walk_gix_tree_entries(repo, tree_oid, "", &mut out)?;
     Ok(out)
 }
 
@@ -682,47 +907,74 @@ fn collect_jj_tree_changes_vs_base(
         let Some(Some(tv)) = merged_val.as_resolved() else {
             continue;
         };
-        let (id, executable) = match tv {
+        let rel = repo_path.as_internal_file_string().to_owned();
+        match tv {
             TreeValue::File {
                 id,
                 executable,
                 copy_id: _,
-            } => (id, *executable),
-            TreeValue::Symlink(_) | TreeValue::Tree(_) | TreeValue::GitSubmodule(_) => continue,
-        };
-        let rel = repo_path.as_internal_file_string().to_owned();
-        present_paths.insert(rel.clone());
+            } => {
+                present_paths.insert(rel.clone());
+                let in_base = base_entries.contains_key(&rel);
+                if is_excluded_patch_rel_path(&rel, in_base) {
+                    continue;
+                }
+                let mode = if *executable {
+                    GitEntryMode::ExecutableFile
+                } else {
+                    GitEntryMode::RegularFile
+                };
+                let same_as_base = base_entries.get(&rel).is_some_and(|(base_oid, base_mode)| {
+                    *base_mode == mode && base_oid.as_bytes() == id.as_bytes()
+                });
+                if same_as_base {
+                    continue;
+                }
 
-        let in_base = base_entries.contains_key(&rel);
-        if is_excluded_patch_rel_path(&rel, in_base) {
-            continue;
+                let reader = jj_repo
+                    .store()
+                    .read_file(&repo_path, id)
+                    .block_on()
+                    .map_err(|e| format!("jj read_file({rel}): {e}"))?;
+                let cap_u64 = u64::try_from(MAX_PATCH_BLOB_BYTES)
+                    .unwrap_or(u64::MAX)
+                    .saturating_add(1);
+                let mut limited = reader.take(cap_u64);
+                let mut buf = Vec::new();
+                limited
+                    .read_to_end(&mut buf)
+                    .block_on()
+                    .map_err(|e| format!("jj read_to_end({rel}): {e}"))?;
+                if buf.len() > MAX_PATCH_BLOB_BYTES || buf.contains(&0u8) {
+                    continue;
+                }
+                changes.insert(rel, Some((buf, mode)));
+            }
+            TreeValue::Symlink(id) => {
+                present_paths.insert(rel.clone());
+                let in_base = base_entries.contains_key(&rel);
+                if is_excluded_patch_rel_path(&rel, in_base) {
+                    continue;
+                }
+                let same_as_base = base_entries.get(&rel).is_some_and(|(base_oid, base_mode)| {
+                    *base_mode == GitEntryMode::Symlink && base_oid.as_bytes() == id.as_bytes()
+                });
+                if same_as_base {
+                    continue;
+                }
+                let target = jj_repo
+                    .store()
+                    .read_symlink(&repo_path, id)
+                    .block_on()
+                    .map_err(|e| format!("jj read_symlink({rel}): {e}"))?;
+                let bytes = target.into_bytes();
+                if bytes.len() > MAX_PATCH_BLOB_BYTES || bytes.contains(&0u8) {
+                    continue;
+                }
+                changes.insert(rel, Some((bytes, GitEntryMode::Symlink)));
+            }
+            TreeValue::Tree(_) | TreeValue::GitSubmodule(_) => continue,
         }
-
-        let same_as_base = base_entries.get(&rel).is_some_and(|(base_oid, base_exec)| {
-            *base_exec == executable && base_oid.as_bytes() == id.as_bytes()
-        });
-        if same_as_base {
-            continue;
-        }
-
-        let reader = jj_repo
-            .store()
-            .read_file(&repo_path, id)
-            .block_on()
-            .map_err(|e| format!("jj read_file({rel}): {e}"))?;
-        let cap_u64 = u64::try_from(MAX_PATCH_BLOB_BYTES)
-            .unwrap_or(u64::MAX)
-            .saturating_add(1);
-        let mut limited = reader.take(cap_u64);
-        let mut buf = Vec::new();
-        limited
-            .read_to_end(&mut buf)
-            .block_on()
-            .map_err(|e| format!("jj read_to_end({rel}): {e}"))?;
-        if buf.len() > MAX_PATCH_BLOB_BYTES || buf.contains(&0u8) {
-            continue;
-        }
-        changes.insert(rel, Some((buf, executable)));
     }
 
     for base_rel in base_entries.keys() {
@@ -734,6 +986,16 @@ fn collect_jj_tree_changes_vs_base(
     Ok(changes)
 }
 
+fn read_symlink_target_bytes(path: &Path) -> Option<Vec<u8>> {
+    let target = std::fs::read_link(path).ok()?;
+    let target_str = target.to_str()?;
+    let bytes = target_str.as_bytes().to_vec();
+    if bytes.len() > MAX_PATCH_BLOB_BYTES || bytes.contains(&0u8) {
+        return None;
+    }
+    Some(bytes)
+}
+
 fn collect_worktree_changes_vs_base(
     ws_abs: &Path,
     git_dir: &Path,
@@ -741,7 +1003,7 @@ fn collect_worktree_changes_vs_base(
 ) -> Result<WorkspaceFileDeltas, String> {
     let mut changes: WorkspaceFileDeltas = BTreeMap::new();
 
-    for (rel, (base_oid, base_exec)) in base_entries {
+    for (rel, (base_oid, base_mode)) in base_entries {
         if is_excluded_patch_rel_path(rel, true) {
             continue;
         }
@@ -750,34 +1012,62 @@ fn collect_worktree_changes_vs_base(
             changes.insert(rel.clone(), None);
             continue;
         };
-        if !meta.file_type().is_file() {
-            continue;
-        }
-        if usize::try_from(meta.len()).map_or(true, |len| len > MAX_PATCH_BLOB_BYTES) {
-            continue;
-        }
-        let Ok(bytes) = std::fs::read(&disk_path) else {
-            continue;
-        };
-        #[cfg(unix)]
-        let disk_exec = {
-            use std::os::unix::fs::PermissionsExt as _;
-            (meta.permissions().mode() & 0o111) != 0
-        };
-        #[cfg(not(unix))]
-        let disk_exec = *base_exec;
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            let Some(bytes) = read_symlink_target_bytes(&disk_path) else {
+                continue;
+            };
+            let disk_oid =
+                gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, &bytes).ok();
+            if disk_oid == Some(*base_oid) && *base_mode == GitEntryMode::Symlink {
+                continue;
+            }
+            changes.insert(rel.clone(), Some((bytes, GitEntryMode::Symlink)));
+        } else if ft.is_file() {
+            if usize::try_from(meta.len()).map_or(true, |len| len > MAX_PATCH_BLOB_BYTES) {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&disk_path) else {
+                continue;
+            };
+            #[cfg(unix)]
+            let disk_mode = {
+                use std::os::unix::fs::PermissionsExt as _;
+                if (meta.permissions().mode() & 0o111) != 0 {
+                    GitEntryMode::ExecutableFile
+                } else {
+                    GitEntryMode::RegularFile
+                }
+            };
+            #[cfg(not(unix))]
+            let disk_mode = if *base_mode == GitEntryMode::ExecutableFile {
+                GitEntryMode::ExecutableFile
+            } else {
+                GitEntryMode::RegularFile
+            };
 
-        let disk_oid =
-            gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, &bytes).ok();
-        if disk_oid == Some(*base_oid) && disk_exec == *base_exec {
-            continue;
+            let disk_oid =
+                gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, &bytes).ok();
+            if disk_oid == Some(*base_oid) && disk_mode == *base_mode {
+                continue;
+            }
+            changes.insert(rel.clone(), Some((bytes, disk_mode)));
+        } else if ft.is_dir() {
+            // Tracked file/symlink replaced by a directory: record deletion of tracked entry at `rel`.
+            changes.insert(rel.clone(), None);
         }
-        changes.insert(rel.clone(), Some((bytes, disk_exec)));
     }
 
-    let root_ignores = GitIgnoreFile::empty()
-        .chain_with_file("", git_dir.join("info/exclude"))
-        .unwrap_or_else(|_| GitIgnoreFile::empty());
+    let mut root_ignores = GitIgnoreFile::empty();
+    let builtin_text = TRACKED_GIT_EXCLUDE_PATTERNS.join("\n");
+    if let Ok(chained) =
+        root_ignores.chain("", Path::new(".git/info/exclude"), builtin_text.as_bytes())
+    {
+        root_ignores = chained;
+    }
+    if let Ok(chained) = root_ignores.chain_with_file("", git_dir.join("info/exclude")) {
+        root_ignores = chained;
+    }
 
     fn walk_untracked(
         cur_dir: &Path,
@@ -811,9 +1101,19 @@ fn collect_worktree_changes_vs_base(
                 continue;
             };
             if ft.is_symlink() {
-                continue;
-            }
-            if ft.is_dir() {
+                let dir_slash = format!("{rel}/");
+                if base_entries.contains_key(&rel)
+                    || local_ignores.matches(&rel)
+                    || local_ignores.matches(&dir_slash)
+                    || is_excluded_patch_rel_path(&rel, false)
+                {
+                    continue;
+                }
+                let Some(bytes) = read_symlink_target_bytes(&entry.path()) else {
+                    continue;
+                };
+                out.insert(rel, Some((bytes, GitEntryMode::Symlink)));
+            } else if ft.is_dir() {
                 let dir_slash = format!("{rel}/");
                 if local_ignores.matches(&dir_slash) || is_excluded_patch_rel_path(&rel, false) {
                     continue;
@@ -842,13 +1142,17 @@ fn collect_worktree_changes_vs_base(
                     continue;
                 };
                 #[cfg(unix)]
-                let exec = {
+                let mode = {
                     use std::os::unix::fs::PermissionsExt as _;
-                    (meta.permissions().mode() & 0o111) != 0
+                    if (meta.permissions().mode() & 0o111) != 0 {
+                        GitEntryMode::ExecutableFile
+                    } else {
+                        GitEntryMode::RegularFile
+                    }
                 };
                 #[cfg(not(unix))]
-                let exec = false;
-                out.insert(rel, Some((bytes, exec)));
+                let mode = GitEntryMode::RegularFile;
+                out.insert(rel, Some((bytes, mode)));
             }
         }
     }
@@ -874,11 +1178,55 @@ fn try_extract_jj_workspace_changes(
     collect_jj_tree_changes_vs_base(&jj_repo, &tree, base_entries).ok()
 }
 
-const fn format_mode_octal(exec: bool) -> &'static str {
-    if exec {
-        "100755"
-    } else {
-        "100644"
+fn append_deleted_entry_diff(
+    patch: &mut String,
+    rel: &str,
+    old_short: &str,
+    old_mode: GitEntryMode,
+    old_str: &str,
+) {
+    let mode_str = old_mode.as_octal_str();
+    patch.push_str(&format!("diff --git a/{rel} b/{rel}\n"));
+    patch.push_str(&format!("deleted file mode {mode_str}\n"));
+    patch.push_str(&format!("index {old_short}..0000000\n"));
+    if !old_str.is_empty() {
+        let diff = TextDiff::from_lines(old_str, "");
+        let udiff = diff
+            .unified_diff()
+            .context_radius(3)
+            .missing_newline_hint(true)
+            .header(&format!("a/{rel}"), "/dev/null")
+            .to_string();
+        patch.push_str(&udiff);
+        if !patch.ends_with('\n') {
+            patch.push('\n');
+        }
+    }
+}
+
+fn append_added_entry_diff(
+    patch: &mut String,
+    rel: &str,
+    new_short: &str,
+    new_mode: GitEntryMode,
+    new_str: &str,
+) {
+    let mode_str = new_mode.as_octal_str();
+    patch.push_str(&format!("diff --git a/{rel} b/{rel}\n"));
+    patch.push_str(&format!("new file mode {mode_str}\n"));
+    patch.push_str(&format!("index 0000000..{new_short}\n"));
+    if !new_str.is_empty() {
+        let diff = TextDiff::from_lines("", new_str);
+        let udiff = diff
+            .unified_diff()
+            .context_radius(3)
+            .missing_newline_hint(true)
+            .header("/dev/null", &format!("b/{rel}"))
+            .to_string();
+        patch.push_str(&udiff);
+        if !patch.ends_with('\n') {
+            patch.push('\n');
+        }
     }
 }
 
@@ -892,100 +1240,94 @@ fn render_no_renames_unified_patch(
     for (rel, change_opt) in changes {
         let base_info = base_entries.get(rel).copied();
         match (base_info, change_opt) {
-            (Some((old_oid, old_exec)), None) => {
+            (Some((old_oid, old_mode)), None) => {
                 let Ok(old_bytes) = load_git_blob_bytes(git_repo, old_oid) else {
                     continue;
                 };
-                if old_bytes.contains(&0u8) {
+                if old_bytes.len() > MAX_PATCH_BLOB_BYTES || old_bytes.contains(&0u8) {
                     continue;
                 }
                 let Ok(old_str) = std::str::from_utf8(&old_bytes) else {
                     continue;
                 };
                 let old_short = old_oid.to_hex_with_len(7).to_string();
-                let mode_str = format_mode_octal(old_exec);
-                patch.push_str(&format!("diff --git a/{rel} b/{rel}\n"));
-                patch.push_str(&format!("deleted file mode {mode_str}\n"));
-                patch.push_str(&format!("index {old_short}..0000000\n"));
-                if !old_str.is_empty() {
-                    let diff = TextDiff::from_lines(old_str, "");
-                    let udiff = diff
-                        .unified_diff()
-                        .context_radius(3)
-                        .missing_newline_hint(true)
-                        .header(&format!("a/{rel}"), "/dev/null")
-                        .to_string();
-                    patch.push_str(&udiff);
-                    if !patch.ends_with('\n') {
-                        patch.push('\n');
-                    }
-                }
+                append_deleted_entry_diff(&mut patch, rel, &old_short, old_mode, old_str);
             }
-            (None, Some((new_bytes, new_exec))) => {
+            (None, Some((new_bytes, new_mode))) => {
                 if new_bytes.len() > MAX_PATCH_BLOB_BYTES || new_bytes.contains(&0u8) {
                     continue;
                 }
                 let Ok(new_str) = std::str::from_utf8(new_bytes) else {
                     continue;
                 };
-                if has_conflict_markers(new_str) {
-                    continue;
-                }
                 let new_short = git_blob_oid_short7(new_bytes);
-                let mode_str = format_mode_octal(*new_exec);
-                patch.push_str(&format!("diff --git a/{rel} b/{rel}\n"));
-                patch.push_str(&format!("new file mode {mode_str}\n"));
-                patch.push_str(&format!("index 0000000..{new_short}\n"));
-                if !new_str.is_empty() {
-                    let diff = TextDiff::from_lines("", new_str);
-                    let udiff = diff
-                        .unified_diff()
-                        .context_radius(3)
-                        .missing_newline_hint(true)
-                        .header("/dev/null", &format!("b/{rel}"))
-                        .to_string();
-                    patch.push_str(&udiff);
-                    if !patch.ends_with('\n') {
-                        patch.push('\n');
-                    }
-                }
+                append_added_entry_diff(&mut patch, rel, &new_short, *new_mode, new_str);
             }
-            (Some((old_oid, old_exec)), Some((new_bytes, new_exec))) => {
+            (Some((old_oid, old_mode)), Some((new_bytes, new_mode))) => {
                 if new_bytes.len() > MAX_PATCH_BLOB_BYTES || new_bytes.contains(&0u8) {
                     continue;
                 }
-                let Ok(new_str) = std::str::from_utf8(new_bytes) else {
-                    continue;
-                };
                 let Ok(old_bytes) = load_git_blob_bytes(git_repo, old_oid) else {
                     continue;
                 };
-                if old_bytes.contains(&0u8) {
+                if old_bytes.len() > MAX_PATCH_BLOB_BYTES || old_bytes.contains(&0u8) {
                     continue;
                 }
-                let Ok(old_str) = std::str::from_utf8(&old_bytes) else {
+                if old_bytes == *new_bytes && old_mode == *new_mode {
+                    continue;
+                }
+                let (Ok(old_str), Ok(new_str)) =
+                    (std::str::from_utf8(&old_bytes), std::str::from_utf8(new_bytes))
+                else {
                     continue;
                 };
-                if !has_conflict_markers(old_str) && has_conflict_markers(new_str) {
-                    continue;
-                }
-                if old_bytes == *new_bytes && old_exec == *new_exec {
-                    continue;
-                }
 
                 let old_short = old_oid.to_hex_with_len(7).to_string();
                 let new_short = git_blob_oid_short7(new_bytes);
+
+                // `file <-> symlink` (`100644/100755 <-> 120000`) typechanges emit `deleted file mode`
+                // followed by `new file mode` so `git apply` applies them cleanly.
+                if old_mode.is_symlink() != new_mode.is_symlink() {
+                    let mut typechange_pair = String::new();
+                    append_deleted_entry_diff(
+                        &mut typechange_pair,
+                        rel,
+                        &old_short,
+                        old_mode,
+                        old_str,
+                    );
+                    append_added_entry_diff(
+                        &mut typechange_pair,
+                        rel,
+                        &new_short,
+                        *new_mode,
+                        new_str,
+                    );
+                    let sanitized_pair = sanitize_unified_git_patch(typechange_pair.as_bytes());
+                    if sanitized_pair
+                        .windows(12)
+                        .filter(|w| *w == b"diff --git a")
+                        .count()
+                        == 2
+                    {
+                        if let Ok(s) = std::str::from_utf8(&sanitized_pair) {
+                            patch.push_str(s);
+                        }
+                    }
+                    continue;
+                }
+
                 patch.push_str(&format!("diff --git a/{rel} b/{rel}\n"));
-                if old_exec != *new_exec {
-                    patch.push_str(&format!("old mode {}\n", format_mode_octal(old_exec)));
-                    patch.push_str(&format!("new mode {}\n", format_mode_octal(*new_exec)));
+                if old_mode != *new_mode {
+                    patch.push_str(&format!("old mode {}\n", old_mode.as_octal_str()));
+                    patch.push_str(&format!("new mode {}\n", new_mode.as_octal_str()));
                     if old_bytes != *new_bytes {
                         patch.push_str(&format!("index {old_short}..{new_short}\n"));
                     }
                 } else {
                     patch.push_str(&format!(
                         "index {old_short}..{new_short} {}\n",
-                        format_mode_octal(old_exec)
+                        old_mode.as_octal_str()
                     ));
                 }
                 if old_bytes != *new_bytes {
@@ -1014,8 +1356,9 @@ fn render_no_renames_unified_patch(
 ///
 /// 1. Root `.jj` `@` / `@-` commit tree (`PatchExportOrigin::FinalizedRootCommit`).
 /// 2. Root working-tree fallback (`PatchExportOrigin::WorkingTreeFallback`).
-/// 3. Unmerged child workspaces in `/tmp/exo_ctl/<hash16>/ws/*`, `.exo_workspaces/*`, or secondary
-///    `jj` workspace views (`PatchExportOrigin::UnmergedChildSalvage { child_count }`) when root is clean.
+/// 3. Disjoint unmerged child workspaces in `/tmp/exo_ctl/<hash16>/ws/*`, `.exo_workspaces/*`, or
+///    secondary `jj` workspace views salvaged onto the root delta map (`PatchExportOrigin::UnmergedChildSalvage { child_count }`),
+///    even when root already carries a non-empty `@scaffold` diff.
 pub fn export_clean_workspace_patch(
     workspace_root: &Path,
     base_git_rev: Option<&str>,
@@ -1043,29 +1386,35 @@ pub fn export_clean_workspace_patch(
     let base_entries = read_base_tree_entries(&git_repo, base_commit_oid)?;
 
     let has_root_jj = workspace_root.join(".jj").is_dir();
+    let mut root_deltas: WorkspaceFileDeltas = BTreeMap::new();
+    let mut base_origin = if has_root_jj {
+        PatchExportOrigin::FinalizedRootCommit
+    } else {
+        PatchExportOrigin::WorkingTreeFallback
+    };
+
     if let Some(jj_deltas) =
         try_extract_jj_workspace_changes(workspace_root, workspace_root, &base_entries)
     {
         let jj_patch = render_no_renames_unified_patch(&git_repo, &base_entries, &jj_deltas);
         if !jj_patch.is_empty() {
-            return Ok(ExportedWorkspacePatch {
-                unified_diff: jj_patch,
-                origin: PatchExportOrigin::FinalizedRootCommit,
-            });
+            root_deltas = jj_deltas;
+            base_origin = PatchExportOrigin::FinalizedRootCommit;
         }
     }
 
-    let wt_deltas = collect_worktree_changes_vs_base(workspace_root, &git_dir, &base_entries)?;
-    let wt_patch = render_no_renames_unified_patch(&git_repo, &base_entries, &wt_deltas);
-    if !wt_patch.is_empty() {
-        return Ok(ExportedWorkspacePatch {
-            unified_diff: wt_patch,
-            origin: PatchExportOrigin::WorkingTreeFallback,
-        });
+    if root_deltas.is_empty() {
+        let wt_deltas = collect_worktree_changes_vs_base(workspace_root, &git_dir, &base_entries)?;
+        let wt_patch = render_no_renames_unified_patch(&git_repo, &base_entries, &wt_deltas);
+        if !wt_patch.is_empty() {
+            root_deltas = wt_deltas;
+            base_origin = PatchExportOrigin::WorkingTreeFallback;
+        }
     }
 
-    // Root diff is empty: salvage non-conflicting unmerged child workspaces from
-    // `.exo_workspaces/*`, `/tmp/exo_ctl/<hash16>/ws/*`, and any registered secondary `jj` views.
+    // Scan unmerged child workspaces in `.exo_workspaces/*`, `/tmp/exo_ctl/<hash16>/ws/*`, and
+    // registered secondary `jj` views, salvaging modified paths that are disjoint from `root_deltas`
+    // and from other salvaged children (stripping inherited `@scaffold` entries matching `root_deltas`).
     let ctl_root = exo_control_root_for_repo(workspace_root);
     let mut seen_canon = BTreeSet::new();
     let mut child_dirs: Vec<PathBuf> = Vec::new();
@@ -1086,11 +1435,15 @@ pub fn export_clean_workspace_patch(
         }
     }
 
-    let mut salvaged_changes: WorkspaceFileDeltas = BTreeMap::new();
-    let mut contributing_children = 0usize;
+    let mut raw_children: Vec<(String, WorkspaceFileDeltas)> = Vec::new();
     let mut processed_jj_ws_names: BTreeSet<String> = BTreeSet::new();
 
     for child_ws in &child_dirs {
+        let label = child_ws
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("child")
+            .to_owned();
         if let Ok(ws) = load_local_jj_workspace(child_ws) {
             processed_jj_ws_names.insert(ws.workspace_name().as_str().to_owned());
         }
@@ -1105,19 +1458,8 @@ pub fn export_clean_workspace_patch(
                 Err(_) => continue,
             },
         };
-        if child_delta.is_empty() {
-            continue;
-        }
-        let conflict_with_prior = child_delta.iter().any(|(path, val)| {
-            salvaged_changes
-                .get(path)
-                .is_some_and(|existing| existing != val)
-        });
-        if !conflict_with_prior {
-            for (k, v) in child_delta {
-                salvaged_changes.insert(k, v);
-            }
-            contributing_children += 1;
+        if !child_delta.is_empty() {
+            raw_children.push((label, child_delta));
         }
     }
 
@@ -1138,7 +1480,7 @@ pub fn export_clean_workspace_patch(
                     .collect();
                 sec_entries.sort_by(|a, b| a.0.cmp(&b.0));
 
-                for (_ws_name, cid) in sec_entries {
+                for (ws_name, cid) in sec_entries {
                     let Ok(wc_commit) = jj_repo.store().get_commit(&cid) else {
                         continue;
                     };
@@ -1155,45 +1497,96 @@ pub fn export_clean_workspace_patch(
                     else {
                         continue;
                     };
-                    if child_delta.is_empty() {
-                        continue;
-                    }
-                    let conflict_with_prior = child_delta.iter().any(|(path, val)| {
-                        salvaged_changes
-                            .get(path)
-                            .is_some_and(|existing| existing != val)
-                    });
-                    if !conflict_with_prior {
-                        for (k, v) in child_delta {
-                            salvaged_changes.insert(k, v);
-                        }
-                        contributing_children += 1;
+                    if !child_delta.is_empty() {
+                        raw_children.push((ws_name, child_delta));
                     }
                 }
             }
         }
     }
 
-    if !salvaged_changes.is_empty() && contributing_children > 0 {
-        let salvaged_patch =
-            render_no_renames_unified_patch(&git_repo, &base_entries, &salvaged_changes);
-        if !salvaged_patch.is_empty() {
-            return Ok(ExportedWorkspacePatch {
-                unified_diff: salvaged_patch,
-                origin: PatchExportOrigin::UnmergedChildSalvage {
+    let mut net_children: Vec<(String, WorkspaceFileDeltas)> = Vec::new();
+    for (label, raw_delta) in raw_children {
+        let net: WorkspaceFileDeltas = raw_delta
+            .into_iter()
+            .filter(|(path, val)| root_deltas.get(path) != Some(val))
+            .collect();
+        if !net.is_empty() {
+            net_children.push((label, net));
+        }
+    }
+
+    let mut multi_child_conflict_paths: BTreeSet<String> = BTreeSet::new();
+    let mut first_child_val_by_path: BTreeMap<String, Option<(Vec<u8>, GitEntryMode)>> =
+        BTreeMap::new();
+    for (_label, net) in &net_children {
+        for (path, val) in net {
+            if let Some(prev) = first_child_val_by_path.get(path) {
+                if prev != val {
+                    multi_child_conflict_paths.insert(path.clone());
+                }
+            } else {
+                first_child_val_by_path.insert(path.clone(), val.clone());
+            }
+        }
+    }
+
+    let mut combined_deltas = root_deltas.clone();
+    let mut contributing_children = 0usize;
+
+    for (label, net) in net_children {
+        let mut child_contributed = false;
+        for (path, val) in net {
+            if root_deltas.contains_key(&path) {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "[portia-exo] skipping conflicting child `{label}` delta on root-modified path `{path}`"
+                );
+                continue;
+            }
+            if multi_child_conflict_paths.contains(&path) {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "[portia-exo] skipping conflicting child `{label}` delta on overlapping sibling path `{path}`"
+                );
+                continue;
+            }
+            if combined_deltas.get(&path) == Some(&val) {
+                continue;
+            }
+            let single = BTreeMap::from([(path.clone(), val.clone())]);
+            if render_no_renames_unified_patch(&git_repo, &base_entries, &single).is_empty() {
+                continue;
+            }
+            combined_deltas.insert(path, val);
+            child_contributed = true;
+        }
+        if child_contributed {
+            contributing_children += 1;
+        }
+    }
+
+    if !combined_deltas.is_empty() {
+        let combined_patch =
+            render_no_renames_unified_patch(&git_repo, &base_entries, &combined_deltas);
+        if !combined_patch.is_empty() {
+            let origin = if contributing_children > 0 {
+                PatchExportOrigin::UnmergedChildSalvage {
                     child_count: contributing_children,
-                },
+                }
+            } else {
+                base_origin
+            };
+            return Ok(ExportedWorkspacePatch {
+                unified_diff: combined_patch,
+                origin,
             });
         }
     }
 
     Ok(ExportedWorkspacePatch {
         unified_diff: Vec::new(),
-        origin: if has_root_jj {
-            PatchExportOrigin::FinalizedRootCommit
-        } else {
-            PatchExportOrigin::WorkingTreeFallback
-        },
+        origin: base_origin,
     })
 }
 
@@ -1860,5 +2253,374 @@ pub fn try_run_guest_one_shot_cli(raw_args: &[String]) -> Option<ExitCode> {
             }
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sandbox::{InProcessGuestPort, JjSandbox};
+    use crate::types::{ActorId, OwnedPathSet, WorkspaceLease, WorkspaceRelPath};
+    use std::process::Command;
+
+    fn git_cmd(repo: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@portia.local")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@portia.local")
+            .output()
+            .expect("git command");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn sanitize_unified_git_patch_allows_rst_context_underline_and_rejects_added_conflict_markers()
+    {
+        // [control]: surrounding `' '` context lines contain RST `=======` underline and fixture
+        // conflict markers, while added `+` lines are clean code.
+        let control_patch = concat!(
+            "diff --git a/docs/api.py b/docs/api.py\n",
+            "index 1111111..2222222 100644\n",
+            "--- a/docs/api.py\n",
+            "+++ b/docs/api.py\n",
+            "@@ -1,6 +1,7 @@\n",
+            " def compute():\n",
+            "     \"\"\"Summary\n",
+            " =======\n",
+            " <<<<<<< fixture_in_context\n",
+            "     \"\"\"\n",
+            "-    return 1\n",
+            "+    return 2\n",
+        );
+        let kept = sanitize_unified_git_patch(control_patch.as_bytes());
+        assert_eq!(String::from_utf8_lossy(&kept), control_patch);
+
+        // [witness]: newly added `+` hunk lines introducing `<<<<<<< `, `=======`, or `>>>>>>> `
+        // conflict markers are rejected.
+        for bad_added_line in ["+<<<<<<< HEAD\n", "+=======\n", "+>>>>>>> branch\n"] {
+            let witness_patch = format!(
+                concat!(
+                    "diff --git a/src/lib.rs b/src/lib.rs\n",
+                    "index 1111111..2222222 100644\n",
+                    "--- a/src/lib.rs\n",
+                    "+++ b/src/lib.rs\n",
+                    "@@ -1,2 +1,3 @@\n",
+                    " pub fn ok() {{}}\n",
+                    "{}"
+                ),
+                bad_added_line
+            );
+            assert!(
+                sanitize_unified_git_patch(witness_patch.as_bytes()).is_empty(),
+                "expected added conflict marker {bad_added_line:?} to be rejected"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn disjoint_child_salvages_onto_nonempty_root_scaffold_and_skips_conflicts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        git_cmd(&repo, &["init", "-b", "main"]);
+        std::fs::write(repo.join("src/a.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+        std::fs::write(repo.join("src/b.rs"), "pub fn b() -> i32 { 2 }\n").unwrap();
+        std::fs::write(repo.join("src/c.rs"), "pub fn c() -> i32 { 3 }\n").unwrap();
+        git_cmd(&repo, &["add", "."]);
+        git_cmd(&repo, &["commit", "-m", "base"]);
+        let base_sha = git_cmd(&repo, &["rev-parse", "HEAD"]);
+        preinit_reset_workspace(&repo, Some(&base_sha)).unwrap();
+
+        let mut sb = JjSandbox::init_or_attach_with_base(
+            InProcessGuestPort::new(&repo),
+            WorkspaceLease::default(),
+            Some(&base_sha),
+        )
+        .await
+        .unwrap();
+
+        // Root applies `@scaffold` edit on `src/a.rs` (`root_has_diff == true`!) before spawning children:
+        std::fs::write(repo.join("src/a.rs"), "pub fn a() -> i32 { 10 }\n").unwrap();
+        let _ = sb
+            .seal_checkpoint(
+                crate::types::TurnId(0),
+                "@scaffold a.rs",
+                &crate::types::NonEmptyVec::singleton("true".to_string()),
+            )
+            .await
+            .unwrap();
+
+        let child_b = ActorId::new("impl/b").unwrap();
+        let spawned_b = sb
+            .spawn_child_workspace(
+                &ActorId::root(),
+                &child_b,
+                WorkspaceLease {
+                    actor_id: child_b.clone(),
+                    owned_paths: OwnedPathSet::Prefixes(BTreeSet::from([
+                        WorkspaceRelPath::new("src/b.rs").unwrap(),
+                    ])),
+                    read_only: false,
+                },
+            )
+            .await
+            .unwrap();
+
+        let child_c = ActorId::new("impl/c").unwrap();
+        let spawned_c = sb
+            .spawn_child_workspace(
+                &ActorId::root(),
+                &child_c,
+                WorkspaceLease {
+                    actor_id: child_c.clone(),
+                    owned_paths: OwnedPathSet::Unrestricted,
+                    read_only: false,
+                },
+            )
+            .await
+            .unwrap();
+
+        // `child_b` edits disjoint `src/b.rs`; `child_c` edits disjoint `src/c.rs` AND conflicting `src/a.rs`:
+        std::fs::write(
+            Path::new(&spawned_b.workspace_rel_dir).join("src/b.rs"),
+            "pub fn b() -> i32 { 20 }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            Path::new(&spawned_c.workspace_rel_dir).join("src/c.rs"),
+            "pub fn c() -> i32 { 30 }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            Path::new(&spawned_c.workspace_rel_dir).join("src/a.rs"),
+            "pub fn a() -> i32 { 999 }\n",
+        )
+        .unwrap();
+
+        sb.select_actor(&ActorId::root()).unwrap();
+        let finalized_head = sb.finalize_to_git_head().await.unwrap();
+        assert_ne!(finalized_head, base_sha);
+
+        let exported = export_clean_workspace_patch(&repo, Some(&base_sha)).unwrap();
+        assert_eq!(
+            exported.origin,
+            PatchExportOrigin::UnmergedChildSalvage { child_count: 2 }
+        );
+        let diff_str = String::from_utf8(exported.unified_diff.clone()).unwrap();
+        assert!(diff_str.contains("+pub fn a() -> i32 { 10 }"));
+        assert!(!diff_str.contains("999"), "conflicting child edit on root-modified src/a.rs must be skipped");
+        assert!(diff_str.contains("+pub fn b() -> i32 { 20 }"));
+        assert!(diff_str.contains("+pub fn c() -> i32 { 30 }"));
+
+        // Verify exported patch applies cleanly to a fresh `base_sha` checkout:
+        let verify_dir = tmp.path().join("verify_apply");
+        copy_dir_recursive_preserving_symlinks(&repo, &verify_dir).unwrap();
+        preinit_reset_workspace(&verify_dir, Some(&base_sha)).unwrap();
+        let patch_path = tmp.path().join("salvaged.patch");
+        std::fs::write(&patch_path, &exported.unified_diff).unwrap();
+        git_cmd(&verify_dir, &["apply", patch_path.to_str().unwrap()]);
+        assert_eq!(
+            std::fs::read_to_string(verify_dir.join("src/a.rs")).unwrap(),
+            "pub fn a() -> i32 { 10 }\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(verify_dir.join("src/b.rs")).unwrap(),
+            "pub fn b() -> i32 { 20 }\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(verify_dir.join("src/c.rs")).unwrap(),
+            "pub fn c() -> i32 { 30 }\n"
+        );
+
+        let _ = remove_path_or_dir_writable(&exo_control_root_for_repo(&repo));
+        let _ = remove_path_or_dir_writable(&exo_control_root_for_repo(&verify_dir));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preinit_reset_preserves_symlinked_venv_and_cleans_readonly_untracked_dirs_and_jj() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ext_venv = tmp.path().join("opt_venv/bin");
+        let ext_nm = tmp.path().join("opt_nm/pkg");
+        std::fs::create_dir_all(&ext_venv).unwrap();
+        std::fs::create_dir_all(&ext_nm).unwrap();
+        std::fs::write(ext_venv.join("python"), "#!/bin/sh\n").unwrap();
+        std::fs::write(ext_nm.join("index.js"), "module.exports = 1;\n").unwrap();
+
+        let repo = tmp.path().join("app");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        git_cmd(&repo, &["init", "-b", "main"]);
+        std::fs::write(repo.join(".gitignore"), ".venv/\nnode_modules/\n").unwrap();
+        std::fs::write(repo.join("src/main.py"), "X = 1\n").unwrap();
+        git_cmd(&repo, &["add", "."]);
+        git_cmd(&repo, &["commit", "-m", "init"]);
+        let base_sha = git_cmd(&repo, &["rev-parse", "HEAD"]);
+
+        std::os::unix::fs::symlink(tmp.path().join("opt_venv"), repo.join(".venv")).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("opt_nm"), repo.join("node_modules")).unwrap();
+        std::os::unix::fs::symlink("src/main.py", repo.join("untracked_link.py")).unwrap();
+
+        // Create `0444`/`0555` read-only untracked directory and read-only `.jj` directory:
+        let ro_dir = repo.join("readonly_untracked/sub");
+        std::fs::create_dir_all(&ro_dir).unwrap();
+        let ro_file = ro_dir.join("locked.txt");
+        std::fs::write(&ro_file, "locked\n").unwrap();
+        std::fs::set_permissions(&ro_file, std::fs::Permissions::from_mode(0o444)).unwrap();
+        std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        std::fs::set_permissions(
+            repo.join("readonly_untracked"),
+            std::fs::Permissions::from_mode(0o555),
+        )
+        .unwrap();
+
+        let jj_ro = repo.join(".jj/repo");
+        std::fs::create_dir_all(&jj_ro).unwrap();
+        std::fs::write(jj_ro.join("op"), "state").unwrap();
+        std::fs::set_permissions(&jj_ro, std::fs::Permissions::from_mode(0o555)).unwrap();
+        std::fs::set_permissions(repo.join(".jj"), std::fs::Permissions::from_mode(0o555))
+            .unwrap();
+
+        let reset = preinit_reset_workspace(&repo, Some(&base_sha)).unwrap();
+        assert_eq!(reset.as_str(), base_sha);
+
+        assert!(
+            std::fs::symlink_metadata(repo.join(".venv"))
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "symlinked .venv must survive preinit_reset_workspace"
+        );
+        assert!(repo.join(".venv/bin/python").is_file());
+        assert!(
+            std::fs::symlink_metadata(repo.join("node_modules"))
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "symlinked node_modules must survive preinit_reset_workspace"
+        );
+        assert!(repo.join("node_modules/pkg/index.js").is_file());
+        assert!(
+            std::fs::symlink_metadata(repo.join("untracked_link.py")).is_err(),
+            "non-ignored untracked symlink must be cleaned"
+        );
+        assert!(
+            !repo.join("readonly_untracked").exists(),
+            "0555/0444 untracked directory must be chmodded and removed"
+        );
+        assert!(!repo.join(".jj").exists(), "read-only .jj must be removed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn posix_120000_symlink_diff_typechange_and_reset_roundtrip_plus_oversized_base_guard() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("sym_repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        git_cmd(&repo, &["init", "-b", "main"]);
+        std::fs::write(repo.join("src/target_a.txt"), "alpha\n").unwrap();
+        std::fs::write(repo.join("src/target_b.txt"), "beta\n").unwrap();
+        std::fs::write(repo.join("src/file_to_sym.txt"), "was regular file\n").unwrap();
+        std::os::unix::fs::symlink("target_a.txt", repo.join("src/sym_to_file.txt")).unwrap();
+        std::os::unix::fs::symlink("target_a.txt", repo.join("src/sym_retarget.txt")).unwrap();
+        // Oversized > 1 MiB tracked base blob (`MAX_PATCH_BLOB_BYTES + 2048`):
+        let huge_base = "x\n".repeat((MAX_PATCH_BLOB_BYTES / 2) + 1024);
+        std::fs::write(repo.join("src/huge.txt"), &huge_base).unwrap();
+        git_cmd(&repo, &["add", "."]);
+        git_cmd(&repo, &["commit", "-m", "base with symlinks and huge blob"]);
+        let base_sha = git_cmd(&repo, &["rev-parse", "HEAD"]);
+
+        let apply_clone = tmp.path().join("apply_clone");
+        copy_dir_recursive_preserving_symlinks(&repo, &apply_clone).unwrap();
+
+        // Mutate:
+        // 1. `file -> symlink`: `src/file_to_sym.txt` becomes symlink `-> target_b.txt`
+        std::fs::remove_file(repo.join("src/file_to_sym.txt")).unwrap();
+        std::os::unix::fs::symlink("target_b.txt", repo.join("src/file_to_sym.txt")).unwrap();
+        // 2. `symlink -> file`: `src/sym_to_file.txt` becomes regular file
+        std::fs::remove_file(repo.join("src/sym_to_file.txt")).unwrap();
+        std::fs::write(repo.join("src/sym_to_file.txt"), "now regular file\n").unwrap();
+        // 3. `symlink -> symlink`: `src/sym_retarget.txt` points to `target_b.txt`
+        std::fs::remove_file(repo.join("src/sym_retarget.txt")).unwrap();
+        std::os::unix::fs::symlink("target_b.txt", repo.join("src/sym_retarget.txt")).unwrap();
+        // 4. Added `120000` symlink: `src/added_sym.txt -> target_a.txt`
+        std::os::unix::fs::symlink("target_a.txt", repo.join("src/added_sym.txt")).unwrap();
+        // 5. Modify `src/huge.txt` (> 1 MiB old_bytes must be skipped pre-TextDiff!):
+        std::fs::write(repo.join("src/huge.txt"), "small replacement\n").unwrap();
+
+        let exported = export_clean_workspace_patch(&repo, Some(&base_sha)).unwrap();
+        let diff_str = String::from_utf8(exported.unified_diff.clone()).unwrap();
+        assert!(diff_str.contains("deleted file mode 100644"));
+        assert!(diff_str.contains("new file mode 120000"));
+        assert!(diff_str.contains("deleted file mode 120000"));
+        assert!(diff_str.contains("new file mode 100644"));
+        assert!(
+            !diff_str.contains("src/huge.txt"),
+            "oversized base blob must be skipped before TextDiff"
+        );
+
+        // Apply exported patch via `git apply` onto `apply_clone` and verify exact symlink/file parity:
+        let patch_file = tmp.path().join("sym.patch");
+        std::fs::write(&patch_file, &exported.unified_diff).unwrap();
+        git_cmd(&apply_clone, &["apply", patch_file.to_str().unwrap()]);
+        assert_eq!(
+            std::fs::read_link(apply_clone.join("src/file_to_sym.txt")).unwrap(),
+            Path::new("target_b.txt")
+        );
+        assert!(
+            std::fs::symlink_metadata(apply_clone.join("src/sym_to_file.txt"))
+                .unwrap()
+                .file_type()
+                .is_file()
+        );
+        assert_eq!(
+            std::fs::read_to_string(apply_clone.join("src/sym_to_file.txt")).unwrap(),
+            "now regular file\n"
+        );
+        assert_eq!(
+            std::fs::read_link(apply_clone.join("src/sym_retarget.txt")).unwrap(),
+            Path::new("target_b.txt")
+        );
+        assert_eq!(
+            std::fs::read_link(apply_clone.join("src/added_sym.txt")).unwrap(),
+            Path::new("target_a.txt")
+        );
+
+        // Round-trip `preinit_reset_workspace` on `repo`: must restore base symlinks and regular
+        // files WITHOUT writing through `src/file_to_sym.txt -> target_b.txt`!
+        preinit_reset_workspace(&repo, Some(&base_sha)).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(repo.join("src/target_b.txt")).unwrap(),
+            "beta\n",
+            "preinit_reset must unlink stale symlink before restoring regular file"
+        );
+        assert!(
+            std::fs::symlink_metadata(repo.join("src/file_to_sym.txt"))
+                .unwrap()
+                .file_type()
+                .is_file()
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("src/file_to_sym.txt")).unwrap(),
+            "was regular file\n"
+        );
+        assert_eq!(
+            std::fs::read_link(repo.join("src/sym_to_file.txt")).unwrap(),
+            Path::new("target_a.txt")
+        );
+        assert_eq!(
+            std::fs::read_link(repo.join("src/sym_retarget.txt")).unwrap(),
+            Path::new("target_a.txt")
+        );
+        assert!(std::fs::symlink_metadata(repo.join("src/added_sym.txt")).is_err());
     }
 }
