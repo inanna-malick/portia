@@ -2,6 +2,7 @@
 //! Procedural Counterfactual Calibration Harvester (`--oracle-capture-out`),
 //! Synthetic User Transports & Coroner (`luna`, `openai`), & `LiveRustAstDailyDriver`.
 
+pub mod flight_cmd;
 pub mod gym_cmd;
 pub mod lab_cli;
 pub mod nursery_cmd;
@@ -9,16 +10,31 @@ pub mod nursery_cmd;
 pub mod synth_user;
 pub(crate) mod worker_pool;
 
+pub use flight_cmd::{
+    apply_break_on_spec, deflate_flight_at_turn_or_bisect, ensure_materialized_d1_bundle_for_flight,
+    evaluate_turn_breakpoint, fork_flight_branch_at_turn, min_finite_clause_mass,
+    parse_hardware_profile_preset, parse_turn_selector_u32, render_flight_ekg,
+    render_flight_status_card, render_flight_turn_zoom_card, run_gym_patch_eval_spec,
+    step_scheduler_with_flight_policy, stop_flight_session, synthesize_top5_opcode_logits,
+    xray_flight_at_turn, FlightBranchRecord, FlightDeflateReceipt, FlightPauseReason,
+    FlightSession, FlightSessionState, FlightStatusKind, FlightTargetSpec, FlightTurnCheckpoint,
+    FlightXrayReceipt, GymPatchEvalArmSpec, GymPatchEvalArmSummary, GymPatchEvalComparisonReport,
+    GymPatchEvalSpec, SteppedFlightSlice, FLIGHT_SESSION_SCHEMA_VERSION,
+    GYM_PATCH_EVAL_SCHEMA_VERSION, MAX_FLIGHT_CARD_TOKENS,
+};
 pub use gym_cmd::{
+    append_d1_bundle_rows_json, append_mined_siblings_to_phenomenon_vault,
     append_orthonormal_visit41_direction, append_orthonormal_visit41_direction_whitened,
-    archive_local_jj_replay, bisect_jj_milestones, build_deflation_wire_spec_safetensors,
-    build_gym_forensic_packet, canonical_deepswe_113_vault, classify_repo_ecosystem,
-    cleanup_episode_kv_slots, compute_dev_split_sha256, compute_k_div_first_diff,
-    compute_tests_dir_sha16, configure_container_jj_repo_limits, configure_local_jj_repo_limits,
-    detect_turn_first_unforced_locus, ensure_cached_verifier_image, extract_ctrf_failed_tests,
-    extract_jj_milestones_from_turns, extract_repo_slug, import_deepswe_manifest,
-    is_turn_kv_slot_live_for_mining, is_verified_nonempty_diff_sibling_outcome,
-    load_gym_manifest_json, mine_visit41_siblings_at_turn,
+    archive_local_jj_replay, backfill_episode_h0_pass_parquet, bisect_jj_milestones,
+    build_deflation_wire_spec_safetensors, build_gym_forensic_packet,
+    build_replay_tape_from_context_tree, canonical_deepswe_113_vault, canonicalize_bundle_arm_label,
+    classify_repo_ecosystem, cleanup_episode_kv_slots, compute_dev_split_sha256,
+    compute_k_div_first_diff, compute_tests_dir_sha16, configure_container_jj_repo_limits,
+    configure_local_jj_repo_limits, detect_turn_first_unforced_locus, ensure_cached_verifier_image,
+    extract_ctrf_failed_tests, extract_jj_milestones_from_turns, extract_repo_slug,
+    import_deepswe_manifest, is_turn_kv_slot_live_for_mining,
+    is_verified_nonempty_diff_sibling_outcome, load_gym_manifest_json,
+    load_turn_records_from_jsonl_file, mine_visit41_siblings_at_turn,
     mine_visit41_siblings_at_turn_with_options, mine_visit41_siblings_at_turn_with_vault,
     parse_verifier_reward_strict, partition_tasks_leave_repo_out,
     persist_deflation_basis_safetensors, preflight_gym_containers,
@@ -45,10 +61,11 @@ pub use gym_cmd::{
 
 pub use lab_cli::{
     assemble_gym_sweep_report, build_gym_run_config_from_cli, episodes_jsonl_path_for_out_json,
-    execute_fault_isolated_gym_tasks, execute_gym_cli_command, execute_lab_command,
-    load_resumable_completed_episodes, render_trace_subcommand, write_json_atomic_persist,
-    CombinedNurseryAllReport, GymEpisodeLedgerRecord, LabCli, LabCommands, RustAstLiveSweepSummary,
-    RustAstSweepRunConfig, TraceCliError, TraceDataSources, TraceSubcommand, MAX_TRACE_CLI_TOKENS,
+    execute_fault_isolated_gym_tasks, execute_flight_subcommand, execute_gym_cli_command,
+    execute_lab_command, load_resumable_completed_episodes, render_trace_subcommand,
+    write_json_atomic_persist, CombinedNurseryAllReport, FlightSubcommand, GymEpisodeLedgerRecord,
+    LabCli, LabCommands, RustAstLiveSweepSummary, RustAstSweepRunConfig, TraceCliError,
+    TraceDataSources, TraceSubcommand, MAX_TRACE_CLI_TOKENS,
 };
 pub use nursery_cmd::{
     build_act_trees_for_filter, build_calibration_scenario_bank, build_eval_scenario_bank,

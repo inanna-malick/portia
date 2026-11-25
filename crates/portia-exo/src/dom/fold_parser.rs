@@ -597,7 +597,7 @@ impl<'a> FoldParser<'a> {
                     self.bump_node()?;
                     steps.push(FoldExpr::KeepGoal);
                 }
-                "h2" => {
+                "h2" | "section" => {
                     self.consume_optional_kw_arg(&["title", "heading"])?;
                     let title = self.parse_string_lit()?;
                     self.expect_char(',')?;

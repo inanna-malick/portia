@@ -58,7 +58,7 @@ import torch.nn.functional as F
 
 from . import latent_scope as _latent_scope_mod
 from .latent_scope import LatentScorer
-from .model_hooks import _get_norm_multiplier
+from ..model_hooks import _get_norm_multiplier
 
 
 # =============================================================================
@@ -353,12 +353,117 @@ def _decode_col_raw_and_plot_tokens(
 
 
 @torch.no_grad()
+def compute_softcapped_swiglu_2hop_receptor(
+    z_pre_mlp: torch.Tensor,
+    w_gate_col: torch.Tensor,
+    w_up_col: torch.Tensor,
+    w_down_col: Optional[torch.Tensor] = None,
+    *,
+    norm_weight: Optional[torch.Tensor] = None,
+    post_mlp_conv_weight: Optional[torch.Tensor] = None,
+    u_dla: Optional[torch.Tensor] = None,
+    gate_cap: float = 4.0,
+    up_cap: float = 25.0,
+) -> Dict[str, Any]:
+    """
+    Exact 2-Hop Jacobian Receptor Vector `u_receptor` in `R^D` for `Inkling2Loop`'s
+    `SoftcappedSwiGLU(4.0, 25.0)` + `ShortConv(k=4)` MLP / Cartridge Slot:
+      `zener(g) = (gate_cap * tanh(g / gate_cap)) * sigmoid(g)`
+      `u_act(u) = up_cap * tanh(u / up_cap)`
+      `a(g, u)  = zener(g) * u_act(u)`
+    Returns `u_gate`, `u_up`, `u_receptor`, `shortconv_cursor_gain`, and `shortconv_taps_4`.
+    """
+    z_vec = z_pre_mlp.detach().float().reshape(-1)
+    d_dim = int(z_vec.shape[0])
+    wg = w_gate_col.detach().float().reshape(d_dim)
+    wu = w_up_col.detach().float().reshape(d_dim)
+    rms_z = float(torch.sqrt(torch.mean(z_vec * z_vec) + 1e-6).item())
+    gamma = (
+        norm_weight.detach().float().reshape(d_dim)
+        if norm_weight is not None and int(norm_weight.numel()) == d_dim
+        else torch.ones(d_dim, dtype=torch.float32, device=z_vec.device)
+    )
+    x_normed = (z_vec / rms_z) * gamma
+
+    g_val = float(torch.dot(wg, x_normed).item())
+    u_val = float(torch.dot(wu, x_normed).item())
+
+    g_t = torch.tensor(g_val, dtype=torch.float32)
+    u_t = torch.tensor(u_val, dtype=torch.float32)
+    tanh_g = float(torch.tanh(g_t / gate_cap).item())
+    sech2_g = max(0.0, 1.0 - tanh_g * tanh_g)
+    sig_g = float(torch.sigmoid(g_t).item())
+    zener_g = (gate_cap * tanh_g) * sig_g
+    dzener_dg = sech2_g * sig_g + (gate_cap * tanh_g) * sig_g * (1.0 - sig_g)
+
+    tanh_u = float(torch.tanh(u_t / up_cap).item())
+    sech2_u = max(0.0, 1.0 - tanh_u * tanh_u)
+    u_capped = up_cap * tanh_u
+    du_du = sech2_u
+
+    act_val = zener_g * u_capped
+    d_act_dg = dzener_dg * u_capped
+    d_act_du = zener_g * du_du
+
+    u_gate = (gamma * wg) / rms_z
+    u_up = (gamma * wu) / rms_z
+
+    if post_mlp_conv_weight is not None:
+        cw = post_mlp_conv_weight.detach().float()
+        k_sz = int(cw.shape[-1])
+        cw_2d = cw.reshape(d_dim, k_sz)
+        scale = float((k_sz + 1) ** -0.5)
+        cursor_gain = (1.0 + cw_2d[:, -1]) * scale
+        taps_4 = torch.stack(
+            [
+                cursor_gain,
+                *(
+                    [(cw_2d[:, k_sz - 1 - lag] * scale) for lag in range(1, min(4, k_sz))]
+                    + [torch.zeros(d_dim, dtype=torch.float32, device=cw.device)] * max(0, 4 - k_sz)
+                ),
+            ],
+            dim=0,
+        )[:4]
+    else:
+        cursor_gain = torch.ones(d_dim, dtype=torch.float32, device=z_vec.device)
+        taps_4 = torch.zeros((4, d_dim), dtype=torch.float32, device=z_vec.device)
+        taps_4[0] = 1.0
+
+    down_loading = 1.0
+    if w_down_col is not None and u_dla is not None:
+        wd = w_down_col.detach().float().reshape(d_dim) * cursor_gain.to(w_down_col.device)
+        down_loading = float(torch.dot(wd, u_dla.detach().float().reshape(d_dim)).item())
+
+    orient_sign = (
+        (1.0 if act_val >= 0.0 else -1.0)
+        if abs(act_val) > 1e-9
+        else (1.0 if down_loading >= 0.0 else -1.0)
+    )
+    u_receptor = orient_sign * (d_act_dg * u_gate + d_act_du * u_up)
+
+    return {
+        "activation": act_val,
+        "gate_pre": g_val,
+        "up_pre": u_val,
+        "zener_gate": zener_g,
+        "d_act_dg": d_act_dg,
+        "d_act_du": d_act_du,
+        "down_dla_loading": down_loading,
+        "u_gate": u_gate,
+        "u_up": u_up,
+        "u_receptor": u_receptor,
+        "shortconv_cursor_gain": cursor_gain,
+        "shortconv_taps_4": taps_4,
+    }
+
+
+@torch.no_grad()
 def attribute_upstream_to_neuron_receptor(
     scorer: LatentScorer,
     full_text: str,
     token_pos: int,
-    target_layer: int = 16,
-    target_col: int = 998,
+    target_layer: Optional[int] = None,
+    target_col: Optional[int] = None,
     flow_text: Optional[str] = None,
     flow_token_pos: Optional[int] = None,
     cand_a_id: Optional[int] = None,
@@ -376,8 +481,6 @@ def attribute_upstream_to_neuron_receptor(
     if raw_token_cache is None:
         raw_token_cache = {}
 
-    L = max(1, min(int(target_layer), scorer.n_layers - 1))
-    c = int(target_col)
     aid = int(cand_a_id) if cand_a_id is not None else scorer.wait_tok_id
     bid = int(cand_b_id) if cand_b_id is not None else scorer.think_end_tok_id
 
@@ -388,6 +491,12 @@ def attribute_upstream_to_neuron_receptor(
     t = max(0, min(int(token_pos), seq_len - 1))
     ids_trunc = enc.input_ids[:, : t + 1]
 
+    max_hook_layer = (
+        max(1, min(int(target_layer), scorer.n_layers - 1))
+        if (target_layer is not None and target_col is not None)
+        else (scorer.n_layers - 1)
+    )
+
     attn_delta_box: Dict[int, torch.Tensor] = {}
     mlp_delta_box: Dict[int, torch.Tensor] = {}
     mlp_pre_norm_box: Dict[int, torch.Tensor] = {}
@@ -395,7 +504,7 @@ def attribute_upstream_to_neuron_receptor(
     final_in_box: Dict[str, torch.Tensor] = {}
 
     handles = []
-    for l_idx in range(L + 1):
+    for l_idx in range(max_hook_layer + 1):
         layer_mod = scorer.layers[l_idx]
         attn_mod = (
             layer_mod.linear_attn
@@ -449,7 +558,28 @@ def attribute_upstream_to_neuron_receptor(
     rms_final = float(torch.sqrt(torch.mean(h_final_t * h_final_t) + 1e-6).item())
     u_dla = (scorer.w_u_eff[aid] - scorer.w_u_eff[bid]).to(scorer.device).float() / rms_final
 
-    # Target neuron (L, c) exact pre-norm residual input & RMSNorm scaling
+    # Target neuron (L, c) exact pre-norm residual input & RMSNorm scaling (auto-discovers top-|DLA| neuron when None)
+    if target_layer is None or target_col is None:
+        best_abs = -1.0
+        best_lc = (max(1, scorer.n_layers - 2), 0)
+        scan_start = max(1, scorer.n_layers // 3) if scorer.n_layers >= 3 else 1
+        for l_cand in range(scan_start, scorer.n_layers):
+            if target_layer is not None and l_cand != max(1, min(int(target_layer), scorer.n_layers - 1)):
+                continue
+            mlp_cand = scorer.layers[l_cand].mlp
+            x_cand = mlp_post_norm_box[l_cand]
+            act_cand = F.silu(mlp_cand.gate_proj(x_cand).float()) * mlp_cand.up_proj(x_cand).float()
+            dla_cand = (act_cand * (mlp_cand.down_proj.weight.detach().float().T @ u_dla)).abs()
+            col_best = int(torch.argmax(dla_cand).item())
+            val_best = float(dla_cand[col_best].item())
+            if val_best > best_abs:
+                best_abs = val_best
+                best_lc = (l_cand, col_best)
+        L, c = best_lc
+    else:
+        L = max(1, min(int(target_layer), scorer.n_layers - 1))
+        max_col = int(scorer.layers[L].mlp.gate_proj.weight.shape[0]) - 1
+        c = max(0, min(int(target_col), max_col))
     h_L_in = mlp_pre_norm_box[L]
     x_L_in = mlp_post_norm_box[L]
     rms_L_in = float(torch.sqrt(torch.mean(h_L_in * h_L_in) + 1e-6).item())
@@ -772,8 +902,8 @@ def compute_atp_star(
     t_flinch: int,
     cand_a_id: Optional[int] = None,
     cand_b_id: Optional[int] = None,
-    target_receptor_layer: int = 16,
-    target_receptor_col: int = 998,
+    target_receptor_layer: Optional[int] = None,
+    target_receptor_col: Optional[int] = None,
     top_k_neurons: int = 25,
     raw_token_cache: Optional[Dict[Tuple[int, int, int], Tuple[List[str], List[str]]]] = None,
     precomputed_receptor_report: Optional[ReceptorAttributionReport] = None,
@@ -926,9 +1056,10 @@ def compute_atp_star(
                 )
             )
 
+    resolved_rec_layer = int(rec_report.target_layer)
     top_all = sorted(all_neurons, key=lambda r: r.atp_star_score, reverse=True)[:top_k_neurons]
     top_upstream_ind = sorted(
-        [r for r in all_neurons if r.layer < target_receptor_layer],
+        [r for r in all_neurons if r.layer < resolved_rec_layer],
         key=lambda r: r.atp_star_score,
         reverse=True,
     )[:top_k_neurons]
@@ -963,9 +1094,9 @@ def run_causal_path_patching(
     neuron_flow_means: Optional[Dict[Tuple[int, int], float]] = None,
     neuron_flinch_means: Optional[Dict[Tuple[int, int], float]] = None,
     source_layers: Sequence[int] = (8, 9, 10, 11, 12, 13, 14, 15),
-    primary_arsonist: Tuple[int, int] = (16, 998),
-    secondary_arsonists: Sequence[Tuple[int, int]] = ((18, 1261), (20, 1111)),
-    firefighter_head: Tuple[int, int] = (19, 4),
+    primary_arsonist: Optional[Tuple[int, int]] = None,
+    secondary_arsonists: Optional[Sequence[Tuple[int, int]]] = None,
+    firefighter_head: Optional[Tuple[int, int]] = None,
     firefighter_boost_gain: float = 1.5,
 ) -> Dict[str, Any]:
     """
@@ -993,6 +1124,18 @@ def run_causal_path_patching(
     cfg = scorer.model.config
     n_heads = int(cfg.num_attention_heads)
     head_dim = int(getattr(cfg, "head_dim", cfg.hidden_size // n_heads))
+
+    cand_neurons = list(top_atp_neurons) + list(top_dla_neurons)
+    if primary_arsonist is None:
+        primary_arsonist = cand_neurons[0] if cand_neurons else (max(0, scorer.n_layers - 2), 0)
+    if secondary_arsonists is None or len(secondary_arsonists) < 2:
+        sec_pool = [p for p in cand_neurons if p != primary_arsonist]
+        fb1 = sec_pool[0] if len(sec_pool) >= 1 else (max(0, scorer.n_layers - 2), 1)
+        fb2 = sec_pool[1] if len(sec_pool) >= 2 else (max(0, scorer.n_layers - 1), 0)
+        secondary_arsonists = (fb1, fb2)
+    if firefighter_head is None:
+        gqa_l = scorer.full_gqa_layers[-2] if len(scorer.full_gqa_layers) >= 2 else (scorer.full_gqa_layers[0] if scorer.full_gqa_layers else max(0, scorer.n_layers - 1))
+        firefighter_head = (gqa_l, 0)
 
     l_arson, c_arson = int(primary_arsonist[0]), int(primary_arsonist[1])
     l_sec1, c_sec1 = int(secondary_arsonists[0][0]), int(secondary_arsonists[0][1])

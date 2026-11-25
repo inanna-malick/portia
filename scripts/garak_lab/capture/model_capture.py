@@ -58,12 +58,12 @@ from .epistemic_readout import (  # noqa: F401
     resolve_upstream_pointer_gqa_layers,
     score_calibration_twins,
 )
-from .eval_lib import (
+from ..scoring.eval_lib import (
     build_disjoint_raw_prose_chunks,
     compute_checkpoint_compatibility_fingerprint,
     digest,
 )
-from .inline_spans import SelfLoopKeySpanError, locate_inline_key_token_span
+from ..scoring.inline_spans import SelfLoopKeySpanError, locate_inline_key_token_span
 
 
 def default_state_cache_dir() -> Path:
@@ -263,15 +263,6 @@ def cap_matrix_rows(matrix: torch.Tensor, cap: int = X_CONT_ALL_MAX_ROWS) -> tor
         return matrix
     index = torch.tensor(strided_row_index(n_rows, cap), dtype=torch.long, device=matrix.device)
     return matrix.index_select(0, index)
-
-
-def cont_rows_for_json(
-    matrix: torch.Tensor,
-    cap: int = X_CONT_ALL_MAX_ROWS,
-    decimals: int = X_CONT_DECIMALS,
-) -> list[list[float]]:
-    rows = cap_matrix_rows(matrix, cap).float().cpu().tolist()
-    return [[round(value, decimals) for value in row] for row in rows]
 
 
 def _try_compute_model_compatibility_fingerprint(model: nn.Module) -> dict[str, Any] | None:
@@ -486,8 +477,6 @@ def capture_states_for_model(
 from .rust_cli_bridge import (  # noqa: E402,F401
     GARAK_SPLIT_ROLE_TABLE,
     GarakCompileRejectedError,
-    build_garak_role_splits_payload,
-    compile_garak_cartridge_via_rust,
     ensure_portia_cli_binary,
     mount_permanent_static_garak_slots,
     newest_rust_source_mtime,

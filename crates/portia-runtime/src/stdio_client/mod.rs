@@ -27,8 +27,8 @@ pub use mount_state::{
     MountedCartridgeState, RuntimeProvenance,
 };
 pub use pipes::{
-    SharedStdioWorkerHandle, DEFAULT_INKLING_SPAN_RPC_TIMEOUT_SECS,
-    DEFAULT_WORKER_RPC_TIMEOUT_SECS, MAX_WORKER_LINE_BYTES,
+    SharedStdioWorkerHandle, DEFAULT_INKLING_CONTROL_RPC_TIMEOUT_SECS,
+    DEFAULT_INKLING_SPAN_RPC_TIMEOUT_SECS, DEFAULT_WORKER_RPC_TIMEOUT_SECS, MAX_WORKER_LINE_BYTES,
 };
 pub use protocol::{
     CaptureRequest, CaptureValues, CapturedLayerState, ClonedKvSlotOutcome, ConsumeTokenOutcome,
@@ -256,9 +256,6 @@ impl StdioQwenWorkerClient {
         } else {
             Some(trimmed.to_string())
         };
-    }
-    pub fn clear_active_kv_slot(&mut self) {
-        self.active_kv_slot = None;
     }
     #[must_use]
     pub fn active_kv_slot(&self) -> Option<&str> {

@@ -41,6 +41,10 @@ h200-up:
 h200-down:
     env -u PYTHONPATH "{{dstack_bin}}" stop -y portia-inkling-h200
 
+# Refresh the active worker lease via POST /lease/heartbeat (GET /health does not extend idle lease)
+heartbeat:
+    curl -fsS -X POST "{{worker_url}}/lease/heartbeat" | python3 -m json.tool
+
 # Verify resident HTTP daemon health and run 10-habitat Hippocratic KL preflight over /lab/hippocratic
 preflight *ARGS:
     curl -fsS "{{worker_url}}/health" | python3 -m json.tool

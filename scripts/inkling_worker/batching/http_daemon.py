@@ -27,7 +27,7 @@ from fastapi import FastAPI, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
 import uvicorn
 
-from qwen_worker.kv_slot import _normalize_kv_slot_id
+from worker_common.banks import _normalize_kv_slot_id
 
 from .blob_store import BlobDigestMismatchError, BlobNotFoundError, BlobStore, validate_sha256_hex
 from .lab_routes import mount_lab_routes
@@ -118,6 +118,11 @@ def _touched_slots_for_non_span_op(req: dict[str, Any]) -> set[str]:
         if raw_dst is not None and str(raw_dst).strip():
             slots.add(_normalize_kv_slot_id(raw_dst))
         return slots
+    if op == "probe_patchscopes_passes":
+        raw_slot = req.get("kv_slot")
+        if raw_slot is not None and str(raw_slot).strip():
+            return {_normalize_kv_slot_id(raw_slot)}
+        return set()
     if op in (
         "reset_session",
         "reset_task_state",
@@ -305,6 +310,7 @@ class InklingHttpDaemon:
         now_mono = time.monotonic()
         self._boot_monotonic: float = now_mono
         self._last_activity_monotonic: float = now_mono
+        self.draining: bool = False
         self.watchdog_triggered_reason: str | None = None
 
         self._sched_thread: threading.Thread | None = None
@@ -359,15 +365,54 @@ class InklingHttpDaemon:
     def touch_activity(self) -> None:
         self._last_activity_monotonic = time.monotonic()
 
+    def touch_heartbeat(self) -> dict[str, Any]:
+        """Refresh active lease timestamp (`POST /lease/heartbeat`) and clear idle-only soft-drain."""
+        now = time.monotonic()
+        self._last_activity_monotonic = now
+        wall_expired = self.max_wall_secs > 0.0 and (now - self._boot_monotonic) >= self.max_wall_secs
+        if self.draining and not wall_expired:
+            self.draining = False
+        return {
+            "status": "ok",
+            "draining": bool(self.draining),
+            "uptime_secs": round(now - self._boot_monotonic, 3),
+            "idle_secs": 0.0,
+            "idle_shutdown_secs": float(self.idle_shutdown_secs),
+            "max_wall_secs": float(self.max_wall_secs),
+            "non_empty_kv_slots": len(self._non_empty_kv_slot_ids()),
+        }
+
+    def _non_empty_kv_slot_ids(self) -> list[str]:
+        """Return slot IDs currently holding non-empty episode KV/token state."""
+        raw_slots = getattr(self.engine, "_kv_slots", {})
+        if not isinstance(raw_slots, dict):
+            return []
+        non_empty: list[str] = []
+        for sid, st in list(raw_slots.items()):
+            has_tokens = bool(getattr(st, "session_token_ids", ()))
+            cache_obj = getattr(st, "cache", None)
+            has_kv = False
+            if cache_obj is not None and hasattr(cache_obj, "get_seq_length"):
+                with suppress(Exception):
+                    has_kv = int(cache_obj.get_seq_length()) > 0
+            if has_tokens or has_kv:
+                non_empty.append(str(sid))
+        return non_empty
+
+    def _has_non_empty_kv_slots(self) -> bool:
+        return bool(self._non_empty_kv_slot_ids())
+
     def is_slot_cancelled(self, slot_id: str) -> bool:
         with self._sched_cond:
             if slot_id in self._cancelled_slot_ids:
                 return True
             return any(slot_id.startswith(pfx) for pfx in self._cancelled_prefixes)
 
-    def try_acquire_lab_exclusive(self) -> bool:
+    def try_acquire_lab_exclusive(self, *, allow_warm_kv_slots: bool = False) -> bool:
         with self._sched_cond:
             if self._active_slot_ids or self._pending_spans or self._lab_active:
+                return False
+            if not allow_warm_kv_slots and self._has_non_empty_kv_slots():
                 return False
             self._lab_active = True
             return True
@@ -436,6 +481,7 @@ class InklingHttpDaemon:
         if not positive:
             return
         poll_interval = max(0.05, min(1.0, min(positive) / 4.0))
+        logged_draining_reason: str | None = None
         while not self._uvicorn_server.should_exit and not self._closed:
             await asyncio.sleep(poll_interval)
             now = time.monotonic()
@@ -448,20 +494,43 @@ class InklingHttpDaemon:
                 and not busy
                 and (now - self._last_activity_monotonic) >= self.idle_shutdown_secs
             )
-            if wall_expired or idle_expired:
-                reason = "max_wall_secs" if wall_expired else "idle_shutdown_secs"
-                self.watchdog_triggered_reason = reason
-                msg = {
-                    "status": "watchdog_shutdown",
-                    "reason": reason,
-                    "uptime_secs": round(now - self._boot_monotonic, 3),
-                    "idle_secs": round(now - self._last_activity_monotonic, 3),
-                }
-                sys.stderr.write(json.dumps(msg) + "\n")
-                sys.stderr.flush()
-                await asyncio.to_thread(self._trigger_runpod_self_terminate_if_configured)
-                self._uvicorn_server.should_exit = True
-                return
+            if not (wall_expired or idle_expired):
+                if self.draining and not wall_expired:
+                    self.draining = False
+                    logged_draining_reason = None
+                continue
+
+            reason = "max_wall_secs" if wall_expired else "idle_shutdown_secs"
+            self.draining = True
+            has_warm_slots = self._has_non_empty_kv_slots()
+            if busy or has_warm_slots:
+                if logged_draining_reason != reason:
+                    logged_draining_reason = reason
+                    drain_msg = {
+                        "status": "watchdog_draining",
+                        "draining": True,
+                        "reason": reason,
+                        "uptime_secs": round(now - self._boot_monotonic, 3),
+                        "idle_secs": round(now - self._last_activity_monotonic, 3),
+                        "non_empty_kv_slots": len(self._non_empty_kv_slot_ids()),
+                    }
+                    sys.stderr.write(json.dumps(drain_msg) + "\n")
+                    sys.stderr.flush()
+                continue
+
+            self.watchdog_triggered_reason = reason
+            msg = {
+                "status": "watchdog_shutdown",
+                "draining": True,
+                "reason": reason,
+                "uptime_secs": round(now - self._boot_monotonic, 3),
+                "idle_secs": round(now - self._last_activity_monotonic, 3),
+            }
+            sys.stderr.write(json.dumps(msg) + "\n")
+            sys.stderr.flush()
+            await asyncio.to_thread(self._trigger_runpod_self_terminate_if_configured)
+            self._uvicorn_server.should_exit = True
+            return
 
     def _build_health_payload(self) -> dict[str, Any]:
         with self._sched_cond:
@@ -475,13 +544,16 @@ class InklingHttpDaemon:
                 for sid, st in raw_slots.items()
                 if getattr(st, "cache", None) is not None or bool(getattr(st, "session_token_ids", ())) or sid != "default"
             )
+            non_empty_kv_slots = len(self._non_empty_kv_slot_ids())
         inflight = max(len(self._inflight_requests), self._http_inflight_count, in_sched)
         return {
             "status": "ok",
+            "draining": bool(self.draining),
             "provenance": prov,
             "available_banks": avail,
             "active_slots": int(active_kv_slots),
             "active_kv_slots": int(active_kv_slots),
+            "non_empty_kv_slots": int(non_empty_kv_slots),
             "inflight_requests": int(inflight),
             "blob_bytes": int(self.blob_store.total_bytes),
             "blob_store_bytes": int(self.blob_store.total_bytes),
@@ -557,8 +629,13 @@ class InklingHttpDaemon:
         @app.get("/rpc")
         @app.get("/v1/rpc")
         async def get_health() -> JSONResponse:
-            daemon_ref.touch_activity()
             payload = await asyncio.to_thread(daemon_ref._build_health_payload)
+            return JSONResponse(payload, status_code=int(HTTPStatus.OK))
+
+        @app.post("/lease/heartbeat")
+        @app.post("/v1/lease/heartbeat")
+        async def post_lease_heartbeat() -> JSONResponse:
+            payload = await asyncio.to_thread(daemon_ref.touch_heartbeat)
             return JSONResponse(payload, status_code=int(HTTPStatus.OK))
 
         @app.head("/blobs/{sha256}")
@@ -811,9 +888,14 @@ class InklingHttpDaemon:
                 raise DaemonBusyError(
                     f"Cannot execute worker op {op!r} while an exclusive /lab/* GPU job is active"
                 )
-            if op == "reload_cartridge_bundle" and (self._active_slot_ids or self._pending_spans):
+            if op == "reload_cartridge_bundle" and (
+                self._active_slot_ids
+                or self._pending_spans
+                or (self._has_non_empty_kv_slots() and not bool(req.get("force_clear_kv_slots", False)))
+            ):
                 raise DaemonBusyError(
-                    "Cannot reload_cartridge_bundle while active decode spans or lab jobs are in flight"
+                    "Cannot reload_cartridge_bundle while active decode spans or non-empty episode KV slots exist; "
+                    "drop episode KV slots first or pass per-slot cartridge_blob_sha256 overlay"
                 )
 
         if op == "reload_cartridge_bundle":

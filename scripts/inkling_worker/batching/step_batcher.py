@@ -23,12 +23,12 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
-from qwen_worker.kv_slot import _normalize_kv_slot_id
 from worker_common.banks import (
     BASE_BANK,
     ORIENT_TRUNK_BANK,
     AnchorKind,
     LoopSiteKey,
+    _normalize_kv_slot_id,
     coord_to_visit_step,
     visit_step_to_coord,
 )
@@ -42,7 +42,7 @@ from worker_common.inkling_loop_pass import (
 )
 from worker_common.utf8_stream import IncrementalUtf8Decoder
 
-from ..deflation import DEFAULT_MAX_RUT_LAG, Visit41DeflationStepper
+from ..deflation import DEFAULT_MAX_RUT_LAG
 from ..kv_snapshots import (
     capture_tip_crop_checkpoint,
     create_inkling_loop_cache,
@@ -98,6 +98,296 @@ def normalize_anchor_kind(raw_kind: Any) -> str:
     if key not in _CANONICAL_ANCHOR_KINDS:
         raise ValueError(f"Unsupported ExoAnchorKind {raw_kind!r}")
     return _CANONICAL_ANCHOR_KINDS[key]
+
+
+_TURN_EFFORT_PRESETS: dict[str, float] = {
+    "none": 0.0,
+    "minimal": 0.1,
+    "low": 0.2,
+    "medium": 0.7,
+    "high": 0.9,
+    "xhigh": 0.99,
+    "xhigh099": 0.99,
+}
+
+
+def _parse_optional_turn_effort(raw_effort: Any) -> float | None:
+    """Parse optional `req['effort']` (`MilliScalar` `0..999` or float `0.0..0.999`, `S3 P0-3`)."""
+    if raw_effort is None:
+        return None
+    if isinstance(raw_effort, bool):
+        raise ValueError(f"Invalid boolean effort {raw_effort!r}")
+    if isinstance(raw_effort, dict):
+        if "milli" in raw_effort:
+            raw_effort = raw_effort["milli"]
+        elif "value" in raw_effort:
+            raw_effort = raw_effort["value"]
+    if isinstance(raw_effort, int):
+        if 0 <= raw_effort <= 999:
+            return float(raw_effort) / 1000.0
+        raise ValueError(f"MilliScalar integer effort {raw_effort} out of 0..999")
+    if isinstance(raw_effort, float):
+        if not math.isfinite(raw_effort):
+            raise ValueError(f"Non-finite effort {raw_effort!r}")
+        if 0.0 <= raw_effort < 1.0:
+            return float(raw_effort)
+        if 1.0 <= raw_effort <= 999.0 and raw_effort.is_integer():
+            return float(raw_effort) / 1000.0
+        raise ValueError(f"Float effort {raw_effort} must lie in [0.0, 1.0)")
+    if isinstance(raw_effort, str):
+        key = raw_effort.strip().lower()
+        if key in _TURN_EFFORT_PRESETS:
+            return _TURN_EFFORT_PRESETS[key]
+        if key.isdigit():
+            iv = int(key)
+            if 0 <= iv <= 999:
+                return float(iv) / 1000.0
+        fv = float(key)
+        if not math.isfinite(fv) or not 0.0 <= fv < 1.0:
+            raise ValueError(f"String effort {raw_effort!r} must parse into [0.0, 1.0)")
+        return fv
+    raise ValueError(f"Unsupported effort value {raw_effort!r}")
+
+
+def _make_seeded_generator(seed_u64: int, device: torch.device) -> torch.Generator:
+    """Create a `torch.Generator` seeded with `(seed_u64 % 2^64)`."""
+    masked = int(seed_u64) % (1 << 64)
+    try:
+        gen = torch.Generator(device=device)
+    except RuntimeError:
+        gen = torch.Generator(device="cpu")
+    gen.manual_seed(masked)
+    return gen
+
+
+def _make_lookahead_generator(seed: Any, device: torch.device) -> torch.Generator | None:
+    """Isolate Beat-2 lookahead RNG as `(seed + 503) % 2^64` so lookahead never perturbs main RNG."""
+    if seed is None:
+        return None
+    return _make_seeded_generator((int(seed) + 503) % (1 << 64), device)
+
+
+def _discover_semantic_spans_from_tokens(
+    token_ids: list[int] | tuple[int, ...],
+    explicit_clause_spans: list[tuple[int, int]],
+) -> list[tuple[str, int, int]]:
+    """Build `(span_kind, start_token, end_token)` spans for per-head `Global-GQA` `attn_spans`."""
+    seq_len = len(token_ids)
+    if explicit_clause_spans:
+        named: list[tuple[str, int, int]] = []
+        for idx, (lo, hi) in enumerate(explicit_clause_spans):
+            if hi > lo:
+                named.append((f"clause_{idx}", int(lo), int(hi)))
+        if named:
+            return named
+
+    #Envelope token IDs: user=200000, model=200001, tool=200003, end_msg=200010, child=200042, parent=200044
+    out: list[tuple[str, int, int]] = []
+    cur_role: int | None = None
+    span_lo = 0
+    goal_idx = 0
+    for idx, raw_t in enumerate(token_ids):
+        tid = int(raw_t)
+        if tid in (200_000, 200_001, 200_003, 200_042, 200_044):
+            cur_role = tid
+            span_lo = idx
+        elif tid == 200_010 and cur_role is not None:
+            hi = idx + 1
+            if cur_role in (200_000, 200_044):
+                out.append((f"goal_clause_{goal_idx}", span_lo, hi))
+                goal_idx += 1
+            elif cur_role == 200_003:
+                out.append(("live_traceback", span_lo, hi))
+            elif cur_role == 200_001:
+                out.append(("self_prev_edits", span_lo, hi))
+            cur_role = None
+    if not out and seq_len > 0:
+        out.append(("goal_clause_0", 0, seq_len))
+    return out
+
+
+def _compute_per_head_global_span_mass_1tok(
+    attn_mod: Any,
+    q_in_1tok: torch.Tensor,
+    pos_1tok: torch.Tensor,
+    full_k: torch.Tensor | None,
+    named_spans: list[tuple[str, int, int]],
+    out_buf_hs: torch.Tensor,
+    *,
+    key_chunk_tokens: int = L23_CLAUSE_ATTN_KEY_CHUNK_TOKENS,
+) -> None:
+    """Compute `[H_q, n_spans]` causal post-sink per-head `Global-GQA` attention mass on GPU
+    with `0` `repeat_interleave` copies and `0` `.item()` / `.tolist()` host syncs."""
+    if not named_spans or full_k is None:
+        return
+    kv_total = int(full_k.shape[2])
+    if kv_total <= 0:
+        return
+    active_spans: list[tuple[int, int, int]] = []
+    for idx, (_, tok_lo, tok_hi) in enumerate(named_spans):
+        lo = max(0, min(int(tok_lo), kv_total))
+        hi = max(lo, min(int(tok_hi), kv_total))
+        if hi > lo:
+            active_spans.append((idx, lo, hi))
+    if not active_spans:
+        return
+
+    dev = q_in_1tok.device
+    k_step = max(64, int(key_chunk_tokens))
+    h_kv = int(full_k.shape[1])
+    groups = int(getattr(attn_mod, "num_key_value_groups", 1))
+    scaling = float(attn_mod.scaling)
+    q_states = attn_mod.q_proj(q_in_1tok, pos_1tok)  # [1, H_q, 1, d_h]
+    h_q = int(q_states.shape[1])
+    d_h = int(q_states.shape[3])
+    q_grouped = (q_states[0].float() * scaling).reshape(h_kv, groups, d_h)
+
+    lse_den = attn_mod.sink_proj(q_in_1tok).transpose(1, 2)[0, :, 0].float().to(dtype=torch.float64)  # [H_q]
+    span_log_num = torch.full(
+        (len(active_spans), h_q), float("-inf"), dtype=torch.float64, device=dev
+    )
+    rpb = getattr(attn_mod, "relative_position_bias", None)
+    can_fast_rpb = (
+        rpb is not None and hasattr(rpb, "linear") and hasattr(rpb, "norm") and hasattr(rpb, "proj")
+    )
+    rel_table: torch.Tensor | None = None
+    rel_ext = 0
+    if can_fast_rpb:
+        rel_states = rpb.norm(rpb.linear(q_in_1tok).view(1, 1, h_q, -1), pos_1tok)
+        rel_table = (rel_states @ rpb.proj).transpose(1, 2)[0, :, 0, :].float()  # [H_q, rel_ext]
+        rel_ext = int(rel_table.shape[-1])
+
+    for k_lo in range(0, kv_total, k_step):
+        k_hi = min(k_lo + k_step, kv_total)
+        k_c = k_hi - k_lo
+        k_chunk_t = full_k[0, :, k_lo:k_hi, :].float().transpose(1, 2)
+        scores = torch.bmm(q_grouped, k_chunk_t).reshape(h_q, k_c)
+        kv_pos_chunk = torch.arange(k_lo, k_hi, device=dev, dtype=pos_1tok.dtype)
+        rel_dist = pos_1tok[0, 0] - kv_pos_chunk  # [k_c]
+        if rel_table is not None and rel_ext > 0:
+            in_range = (rel_dist >= 0) & (rel_dist < rel_ext)
+            pos_bias = rel_table[:, rel_dist.clamp(0, rel_ext - 1)] * in_range.unsqueeze(0).float()
+        else:
+            pos_bias = attn_mod.relative_position_bias(q_in_1tok, rel_dist.unsqueeze(0), pos_1tok)[0, :, 0, :].float()
+        scores = (scores + pos_bias).masked_fill((rel_dist < 0).unsqueeze(0), float("-inf"))
+        scores_f64 = scores.to(dtype=torch.float64)
+        lse_den = torch.logaddexp(lse_den, torch.logsumexp(scores_f64, dim=-1))
+        for s_i, (_, lo, hi) in enumerate(active_spans):
+            ov_lo = max(lo, k_lo) - k_lo
+            ov_hi = min(hi, k_hi) - k_lo
+            if ov_hi > ov_lo:
+                span_log_num[s_i] = torch.logaddexp(
+                    span_log_num[s_i],
+                    torch.logsumexp(scores_f64[:, ov_lo:ov_hi], dim=-1),
+                )
+
+    masses = torch.where(
+        torch.isfinite(span_log_num),
+        torch.exp(span_log_num - lse_den.unsqueeze(0)),
+        0.0,
+    ).to(dtype=torch.float32)  # [n_active, H_q]
+    for s_i, (orig_idx, _, _) in enumerate(active_spans):
+        out_buf_hs[:, orig_idx].copy_(masses[s_i])
+
+
+def _compute_13_opcode_margin_and_map(
+    logits_1d: torch.Tensor | None,
+    exo_channel_token_ids: dict[str, int],
+) -> tuple[float | None, dict[str, float]]:
+    """Compute `13`-opcode `opcode_margin_logits` (`top1 - top2`) + full `13`-opcode logit map."""
+    if logits_1d is None:
+        return None, {}
+    v_len = int(logits_1d.shape[-1])
+    valid_items = sorted(
+        ((ch, int(tid)) for ch, tid in exo_channel_token_ids.items() if 0 <= int(tid) < v_len),
+        key=lambda kv: kv[1],
+    )
+    if not valid_items:
+        return None, {}
+    tids = [tid for _, tid in valid_items]
+    vals_cpu = logits_1d.detach().float()[tids].cpu().tolist()
+    op_map = {ch: float(val) for (ch, _), val in zip(valid_items, vals_cpu)}
+    if len(vals_cpu) >= 2:
+        s_vals = sorted((float(v) for v in vals_cpu), reverse=True)
+        return float(s_vals[0] - s_vals[1]), op_map
+    return 0.0, op_map
+
+
+@dataclass(slots=True)
+class _CapturedAnchorPayload:
+    mlp_in_bf16: torch.Tensor
+    resid_post_bf16: torch.Tensor
+    router_ids_i32: torch.Tensor | None = None      # [n_sites, 8]
+    router_weights_f32: torch.Tensor | None = None  # [n_sites, 8]
+    global_attn_f32: torch.Tensor | None = None     # [n_global_visits, H_q, n_spans]
+    global_visits: tuple[int, ...] = ()
+    named_spans: tuple[tuple[str, int, int], ...] = ()
+    opcode_margin_logits: float | None = None
+
+
+def _materialize_anchor_d1_telemetry(
+    *,
+    present_kinds: list[str],
+    base_aid: int,
+    captured_by_kind: dict[str, _CapturedAnchorPayload],
+    anchor_site_steps: list[int],
+    topology: Any,
+    handoff_opcode_margin: float | None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, float | None]]:
+    """Convert GPU-captured router top-8 and Global-GQA per-head attention buffers into D1 records."""
+    expert_fires_rows: list[dict[str, Any]] = []
+    attn_spans_rows: list[dict[str, Any]] = []
+    margin_by_kind: dict[str, float | None] = {}
+
+    for idx_k, kind in enumerate(present_kinds):
+        aid = int(base_aid + idx_k)
+        cap = captured_by_kind[kind]
+        eff_margin = (
+            cap.opcode_margin_logits
+            if cap.opcode_margin_logits is not None
+            else (handoff_opcode_margin if kind == AnchorKind.COT_END_HANDOFF.value else None)
+        )
+        margin_by_kind[kind] = eff_margin
+
+        if cap.router_ids_i32 is not None and cap.router_weights_f32 is not None:
+            r_ids_cpu = cap.router_ids_i32.detach().to(device="cpu").tolist()
+            r_w_cpu = cap.router_weights_f32.detach().to(device="cpu").tolist()
+            for s_pos, v_step in enumerate(anchor_site_steps):
+                coord = visit_step_to_coord(int(v_step), topology)
+                ids_row = [min(255, max(0, int(x))) for x in r_ids_cpu[s_pos][:8]]
+                w_row = [float(w) for w in r_w_cpu[s_pos][:8]]
+                while len(ids_row) < 8:
+                    ids_row.append(255)
+                    w_row.append(0.0)
+                expert_fires_rows.append(
+                    {
+                        "anchor_id": aid,
+                        "anchor_kind": kind,
+                        "visit_idx": int(v_step),
+                        "layer": int(coord.layer),
+                        "top8_ids": ids_row,
+                        "top8_weights": w_row,
+                    }
+                )
+
+        if cap.global_attn_f32 is not None and cap.global_visits and cap.named_spans:
+            ga_cpu = cap.global_attn_f32.detach().to(device="cpu").tolist()
+            for g_i, v_step in enumerate(cap.global_visits):
+                head_mat = ga_cpu[g_i]
+                for h_id, span_masses in enumerate(head_mat):
+                    for sp_i, (skind, _, _) in enumerate(cap.named_spans):
+                        attn_spans_rows.append(
+                            {
+                                "anchor_id": aid,
+                                "anchor_kind": kind,
+                                "visit_idx": int(v_step),
+                                "head_id": int(h_id),
+                                "span_kind": str(skind),
+                                "attn_mass": float(span_masses[sp_i]),
+                            }
+                        )
+
+    return expert_fires_rows, attn_spans_rows, margin_by_kind
 
 
 def parse_clause_token_spans(raw_spans: Any) -> list[tuple[int, int]]:
@@ -670,15 +960,17 @@ class BatchStepCursor:
     token_id: int
     resolved_bank: str
     record_token: bool = True
+    sidecar_bank: Any = None
     capture_sites: list[LoopSiteKey] | None = None
     capture_layers: list[int] | None = None
     capture_residual: bool = False
     active_thinking: bool = False
-    deflator: GpuVisit41DeflationStepper | Visit41DeflationStepper | None = None
+    deflator: GpuVisit41DeflationStepper | None = None
     observe_passive_v41: bool = False
     clause_token_spans: list[tuple[int, int]] | None = None
     clause_mass_acc: list[float] | torch.Tensor | None = None
     anchor_site_steps: list[int] | None = None
+    anchor_named_spans: list[tuple[str, int, int]] | None = None
 
 
 @dataclass(slots=True)
@@ -690,6 +982,10 @@ class BatchStepResult:
     captured_layers: dict[str, dict[str, list[float]]] = field(default_factory=dict)
     anchor_mlp_in_bf16: torch.Tensor | None = None
     anchor_resid_post_bf16: torch.Tensor | None = None
+    anchor_router_ids_i32: torch.Tensor | None = None
+    anchor_router_weights_f32: torch.Tensor | None = None
+    anchor_global_attn_f32: torch.Tensor | None = None
+    anchor_global_visits: tuple[int, ...] = ()
 
 
 class ContinuousStepBatcher:
@@ -768,8 +1064,28 @@ class ContinuousStepBatcher:
         post_mlp_batch: torch.Tensor,
         z_pre_batch: torch.Tensor,
         resolved_banks: list[str],
+        *,
+        slot_sidecar_banks: list[Any] | None = None,
     ) -> torch.Tensor:
-        sb = self.engine.sidecar_bank
+        default_sb = self.engine.sidecar_bank
+        if slot_sidecar_banks is not None and any(sb is not default_sb for sb in slot_sidecar_banks):
+            out_custom: torch.Tensor | None = None
+            for idx, (sb_item, b_key) in enumerate(zip(slot_sidecar_banks, resolved_banks)):
+                eff_sb_i = sb_item if sb_item is not None else default_sb
+                if not eff_sb_i.is_mounted or (b_key == BASE_BANK and not eff_sb_i._permanent_static):
+                    continue
+                patched_i = eff_sb_i.apply_visit_step(
+                    b_key,
+                    v_step,
+                    post_mlp_batch[idx : idx + 1],
+                    pre_mlp_input=z_pre_batch[idx : idx + 1],
+                )
+                if out_custom is None:
+                    out_custom = post_mlp_batch.clone()
+                out_custom[idx : idx + 1] = patched_i
+            return post_mlp_batch if out_custom is None else out_custom
+
+        sb = default_sb
         if not sb.is_mounted:
             return post_mlp_batch
         if all(b == BASE_BANK and not sb._permanent_static for b in resolved_banks):
@@ -835,7 +1151,23 @@ class ContinuousStepBatcher:
         anchor_step_pos_per_slot: list[dict[int, int] | None] = []
         anchor_z_per_slot: list[torch.Tensor | None] = []
         anchor_h_per_slot: list[torch.Tensor | None] = []
+        anchor_r_ids_per_slot: list[torch.Tensor | None] = []
+        anchor_r_w_per_slot: list[torch.Tensor | None] = []
+        anchor_g_attn_per_slot: list[torch.Tensor | None] = []
         resolved_banks: list[str] = []
+        slot_sidecar_banks: list[Any] = []
+
+        global_visits_tuple = tuple(
+            v_i
+            for v_i in range(total_steps)
+            if not getattr(
+                eng.text_model.layers[visit_step_to_coord(v_i, topo).layer].self_attn,
+                "is_sliding",
+                False,
+            )
+        )
+        global_visit_pos = {v_i: idx for idx, v_i in enumerate(global_visits_tuple)}
+        n_global_heads = int(getattr(cfg, "num_attention_heads", 4))
 
         for cur in cursors:
             eng._ensure_slot_resident(cur.slot)
@@ -849,6 +1181,16 @@ class ContinuousStepBatcher:
             past_seen = int(cur.slot.cache.get_seq_length())
             pos_ids_per_slot.append(torch.full((1, 1), past_seen, dtype=torch.long, device=dev))
             resolved_banks.append(cur.resolved_bank)
+            cur_sb = (
+                cur.sidecar_bank
+                if cur.sidecar_bank is not None
+                else (
+                    cur.slot.sidecar_override
+                    if getattr(cur.slot, "sidecar_override", None) is not None
+                    else eng.sidecar_bank
+                )
+            )
+            slot_sidecar_banks.append(cur_sb)
 
             st_map: dict[int, str] = {}
             if cur.capture_sites:
@@ -869,11 +1211,27 @@ class ContinuousStepBatcher:
                 anchor_step_pos_per_slot.append({int(s): i for i, s in enumerate(cur.anchor_site_steps)})
                 anchor_z_per_slot.append(torch.empty((n_anc, eng.d_model), dtype=torch.bfloat16, device=dev))
                 anchor_h_per_slot.append(torch.empty((n_anc, eng.d_model), dtype=torch.bfloat16, device=dev))
+                anchor_r_ids_per_slot.append(torch.full((n_anc, 8), 255, dtype=torch.int32, device=dev))
+                anchor_r_w_per_slot.append(torch.zeros((n_anc, 8), dtype=torch.float32, device=dev))
+                if cur.anchor_named_spans and global_visits_tuple:
+                    anchor_g_attn_per_slot.append(
+                        torch.zeros(
+                            (len(global_visits_tuple), n_global_heads, len(cur.anchor_named_spans)),
+                            dtype=torch.float32,
+                            device=dev,
+                        )
+                    )
+                else:
+                    anchor_g_attn_per_slot.append(None)
             else:
                 anchor_step_pos_per_slot.append(None)
                 anchor_z_per_slot.append(None)
                 anchor_h_per_slot.append(None)
+                anchor_r_ids_per_slot.append(None)
+                anchor_r_w_per_slot.append(None)
+                anchor_g_attn_per_slot.append(None)
 
+        any_anchor_capture = any(m is not None for m in anchor_step_pos_per_slot)
         results = [BatchStepResult(logits_1d=torch.empty(0)) for _ in range(b_sz)]
 
         def _vec_1d(t_1d: torch.Tensor) -> list[float]:
@@ -888,6 +1246,7 @@ class ContinuousStepBatcher:
             lyr = ctx.decoder_layer
             c_idx = ctx.cache_layer_idx
             v_step = ctx.visit_idx
+            g_pos = global_visit_pos.get(v_step)
             attn_parts: list[torch.Tensor] = []
             for b_i, cur in enumerate(cursors):
                 q_b = q_in[b_i : b_i + 1]
@@ -910,6 +1269,16 @@ class ContinuousStepBatcher:
                         cur.clause_token_spans,
                         cur.clause_mass_acc,
                     )
+                g_buf = anchor_g_attn_per_slot[b_i]
+                if g_pos is not None and g_buf is not None and cur.anchor_named_spans:
+                    _compute_per_head_global_span_mass_1tok(
+                        lyr.self_attn,
+                        q_b,
+                        pos_ids_per_slot[b_i],
+                        cur.slot.cache.layers[c_idx].keys,
+                        cur.anchor_named_spans,
+                        g_buf[g_pos],
+                    )
                 attn_parts.append(ac_b)
             return attn_parts[0] if b_sz == 1 else torch.cat(attn_parts, dim=0)
 
@@ -928,14 +1297,25 @@ class ContinuousStepBatcher:
             post_mlp: torch.Tensor,
             z_pre: torch.Tensor,
         ) -> torch.Tensor:
-            return self._apply_batched_sidecar_at_visit(v_step, layer_idx, post_mlp, z_pre, resolved_banks)
+            return self._apply_batched_sidecar_at_visit(
+                v_step,
+                layer_idx,
+                post_mlp,
+                z_pre,
+                resolved_banks,
+                slot_sidecar_banks=slot_sidecar_banks,
+            )
 
         def _execute_batched_visit(ctx: VisitCallContext) -> LayerVisitResult:
+            want_router_here = any_anchor_capture and any(
+                m is not None and ctx.visit_idx in m for m in anchor_step_pos_per_slot
+            )
             v_res = execute_visit_subblocks(
                 ctx,
                 attn_and_post_conv_fn=_attn_and_post_conv_batched,
                 post_mlp_conv_fn=_post_mlp_conv_batched,
                 post_mlp_hook=_sidecar_hook,
+                capture_router=want_router_here,
             )
             v_step = ctx.visit_idx
             h_out = v_res.hidden_states
@@ -984,8 +1364,51 @@ class ContinuousStepBatcher:
                     assert z_buf is not None and h_buf is not None
                     z_buf[anc_pos].copy_(z_pre[b_i, 0].detach().to(dtype=torch.bfloat16))
                     h_buf[anc_pos].copy_(h_out[b_i, 0].detach().to(dtype=torch.bfloat16))
+                    r_ids_buf = anchor_r_ids_per_slot[b_i]
+                    r_w_buf = anchor_r_w_per_slot[b_i]
+                    if (
+                        r_ids_buf is not None
+                        and r_w_buf is not None
+                        and v_res.router_indices is not None
+                        and v_res.router_weights is not None
+                    ):
+                        ri_b = v_res.router_indices.view(b_sz, -1)[b_i]
+                        rw_b = v_res.router_weights.view(b_sz, -1)[b_i]
+                        k_cp = min(8, int(ri_b.shape[0]))
+                        r_ids_buf[anc_pos, :k_cp].copy_(ri_b[:k_cp].to(dtype=torch.int32))
+                        r_w_buf[anc_pos, :k_cp].copy_(rw_b[:k_cp].to(dtype=torch.float32))
 
             return v_res
+
+        any_embed_ov = any(getattr(sb, "has_embed_overlay", False) for sb in slot_sidecar_banks)
+        any_unembed_ov = any(getattr(sb, "has_unembed_overlay", False) for sb in slot_sidecar_banks)
+        same_sb = all(sb is slot_sidecar_banks[0] for sb in slot_sidecar_banks)
+
+        def _batched_embed_overlay(inp_b: torch.Tensor, raw_e: torch.Tensor) -> torch.Tensor:
+            if same_sb:
+                return slot_sidecar_banks[0].apply_embed_overlay(inp_b, raw_e)
+            parts = [
+                (
+                    sb_i.apply_embed_overlay(inp_b[i : i + 1], raw_e[i : i + 1])
+                    if getattr(sb_i, "has_embed_overlay", False)
+                    else raw_e[i : i + 1]
+                )
+                for i, sb_i in enumerate(slot_sidecar_banks)
+            ]
+            return torch.cat(parts, dim=0)
+
+        def _batched_unembed_overlay(normed_h: torch.Tensor, raw_l: torch.Tensor) -> torch.Tensor:
+            if same_sb:
+                return slot_sidecar_banks[0].apply_unembed_overlay(normed_h, raw_l)
+            parts = [
+                (
+                    sb_i.apply_unembed_overlay(normed_h[i : i + 1], raw_l[i : i + 1])
+                    if getattr(sb_i, "has_unembed_overlay", False)
+                    else raw_l[i : i + 1]
+                )
+                for i, sb_i in enumerate(slot_sidecar_banks)
+            ]
+            return torch.cat(parts, dim=0)
 
         with torch.no_grad():
             input_ids = (
@@ -1006,6 +1429,8 @@ class ContinuousStepBatcher:
                 return_logits=True,
                 layer_executor=_execute_batched_visit,
                 build_hf_masks=False,
+                embed_overlay_fn=_batched_embed_overlay if any_embed_ov else None,
+                unembed_overlay_fn=_batched_unembed_overlay if any_unembed_ov else None,
                 topology=topo,
             )
             assert pass_out.logits is not None
@@ -1019,6 +1444,10 @@ class ContinuousStepBatcher:
                 results[b_i].logits_1d = l_1d
                 results[b_i].anchor_mlp_in_bf16 = anchor_z_per_slot[b_i]
                 results[b_i].anchor_resid_post_bf16 = anchor_h_per_slot[b_i]
+                results[b_i].anchor_router_ids_i32 = anchor_r_ids_per_slot[b_i]
+                results[b_i].anchor_router_weights_f32 = anchor_r_w_per_slot[b_i]
+                results[b_i].anchor_global_attn_f32 = anchor_g_attn_per_slot[b_i]
+                results[b_i].anchor_global_visits = global_visits_tuple if anchor_g_attn_per_slot[b_i] is not None else ()
 
         return results
 
@@ -1033,9 +1462,11 @@ class ContinuousStepBatcher:
             DEFAULT_EXO_MAX_TURN_TOKENS,
             DEFAULT_EXO_MIN_P,
             DEFAULT_EXO_TEMPERATURE,
+            EXO_CHANNEL_TOKEN_IDS,
             TOK_CONTENT_THINKING,
             TOK_END_MESSAGE,
             TOK_MESSAGE_MODEL,
+            TOK_MESSAGE_TOOL,
             TOK_MODEL_END_SAMPLING,
             _parse_site_coord_item,
             strip_completed_thinking_spans,
@@ -1049,8 +1480,12 @@ class ContinuousStepBatcher:
         if slot.cache is None:
             slot.cache = create_inkling_loop_cache(eng.text_config, device=eng.device)
         seq_len_before = int(slot.cache.get_seq_length())
+        has_prior_tool_msg = any(
+            int(t) == TOK_MESSAGE_TOOL for t in slot.session_token_ids[:seq_len_before]
+        )
         slot.active_ll_matcher = None
         slot.active_grammar_span_key = None
+        eff_sb = eng.resolve_slot_sidecar_bank(slot, req=req)
 
         raw_branches = req.get("branches")
         if not isinstance(raw_branches, list) or not raw_branches:
@@ -1066,14 +1501,15 @@ class ContinuousStepBatcher:
         eng._guard_exo_isa_branches_ready(
             branches,
             allow_unpatched_override=bool(req.get("allow_unpatched_exo_isa", False)),
+            sidecar_bank=eff_sb,
         )
 
         pre_snap_id = req.get("save_pre_turn_snapshot")
         if pre_snap_id is not None and str(pre_snap_id).strip():
             slot.snapshots.save_snapshot(str(pre_snap_id), slot)
 
-        resolved_role_bank = eng.sidecar_bank.resolve_bank_key(req.get("role_stance_bank", BASE_BANK))
-        resolved_orient_bank = eng.sidecar_bank.resolve_bank_key(req.get("orient_bank", ORIENT_TRUNK_BANK))
+        resolved_role_bank = eff_sb.resolve_bank_key(req.get("role_stance_bank", BASE_BANK))
+        resolved_orient_bank = eff_sb.resolve_bank_key(req.get("orient_bank", ORIENT_TRUNK_BANK))
         if "role_stance_bank" in req and req.get("role_stance_bank") is not None:
             slot.role_bank = resolved_role_bank
 
@@ -1090,16 +1526,15 @@ class ContinuousStepBatcher:
         min_p_raw = sampling.get("min_p", req.get("min_p", DEFAULT_EXO_MIN_P))
         min_p = float(min_p_raw) if min_p_raw is not None else None
         seed = sampling.get("seed", req.get("seed"))
-        generator = None
-        if seed is not None:
-            try:
-                generator = torch.Generator(device=eng.device)
-            except RuntimeError:
-                generator = torch.Generator(device="cpu")
-            generator.manual_seed(int(seed))
+        generator = _make_seeded_generator(int(seed), eng.device) if seed is not None else None
+        lookahead_generator = _make_lookahead_generator(seed, eng.device)
 
+        parsed_effort = _parse_optional_turn_effort(req.get("effort"))
         raw_open_env = req.get("open_thinking_envelope")
-        if raw_open_env is False:
+        if parsed_effort is not None and parsed_effort == 0.0:
+            max_orient_tokens = 0
+            open_thinking_envelope = False
+        elif raw_open_env is False:
             max_orient_tokens = 0
             open_thinking_envelope = False
         else:
@@ -1122,7 +1557,7 @@ class ContinuousStepBatcher:
             else None
         )
 
-        raw_anchor_kinds = req.get("capture_anchor_kinds") or []
+        raw_anchor_kinds = req.get("capture_anchor_kinds") or req.get("anchor_kinds") or []
         parsed_anchor_kinds = [normalize_anchor_kind(k) for k in raw_anchor_kinds]
         emit_states_blob = bool(req.get("emit_states_blob", False))
         raw_states_out = req.get("states_safetensors_out")
@@ -1136,18 +1571,28 @@ class ContinuousStepBatcher:
         need_anchors = bool(parsed_anchor_kinds) or (states_out_path is not None) or emit_states_blob
         if need_anchors and not parsed_anchor_kinds:
             parsed_anchor_kinds = ["turn_open_think" if open_thinking_envelope else "cot_end_handoff"]
+        raw_explicit_anchor_steps = req.get("anchor_site_steps")
         anchor_site_steps: list[int] | None = (
-            resolve_anchor_site_steps(
-                states_out_path,
-                capture_sites,
-                eng.topology.total_visit_steps,
-                eng.topology,
+            [int(s) for s in raw_explicit_anchor_steps]
+            if (need_anchors and raw_explicit_anchor_steps)
+            else (
+                resolve_anchor_site_steps(
+                    states_out_path,
+                    capture_sites,
+                    eng.topology.total_visit_steps,
+                    eng.topology,
+                )
+                if need_anchors
+                else None
             )
+        )
+        anchor_named_spans: list[tuple[str, int, int]] | None = (
+            _discover_semantic_spans_from_tokens(slot.session_token_ids[:seq_len_before], clause_spans)
             if need_anchors
             else None
         )
-        captured_anchors_by_kind: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
-        orient_anchor_snapshots: list[tuple[torch.Tensor, torch.Tensor]] = []
+        captured_anchors_by_kind: dict[str, _CapturedAnchorPayload] = {}
+        orient_anchor_snapshots: list[_CapturedAnchorPayload] = []
 
         raw_deflator_spec = req.get("visit41_deflator")
         if isinstance(raw_deflator_spec, dict):
@@ -1188,6 +1633,19 @@ class ContinuousStepBatcher:
         resolved_plan_bank = BASE_BANK
         thinking_truncated = False
 
+        def _pack_step_anchor(step_res: BatchStepResult) -> _CapturedAnchorPayload | None:
+            if step_res.anchor_mlp_in_bf16 is None or step_res.anchor_resid_post_bf16 is None:
+                return None
+            return _CapturedAnchorPayload(
+                mlp_in_bf16=step_res.anchor_mlp_in_bf16,
+                resid_post_bf16=step_res.anchor_resid_post_bf16,
+                router_ids_i32=step_res.anchor_router_ids_i32,
+                router_weights_f32=step_res.anchor_router_weights_f32,
+                global_attn_f32=step_res.anchor_global_attn_f32,
+                global_visits=step_res.anchor_global_visits,
+                named_spans=tuple(anchor_named_spans or ()),
+            )
+
         def _forward_chunk_on_slot(
             bank_key: str,
             chunk_ids: list[int],
@@ -1198,7 +1656,7 @@ class ContinuousStepBatcher:
             passive_v41: bool = False,
             track_clause_mass: bool = True,
             want_anchor: bool = False,
-        ) -> tuple[dict[str, dict[str, list[float]]], tuple[torch.Tensor, torch.Tensor] | None]:
+        ) -> tuple[dict[str, dict[str, list[float]]], _CapturedAnchorPayload | None]:
             if not chunk_ids:
                 return {}, None
             cancel_fn = getattr(eng, "_check_slot_cancelled", None)
@@ -1210,6 +1668,7 @@ class ContinuousStepBatcher:
                     token_id=chunk_ids[0],
                     resolved_bank=bank_key,
                     record_token=True,
+                    sidecar_bank=eff_sb,
                     capture_sites=cap_sites,
                     capture_residual=cap_res,
                     active_thinking=active_think_last,
@@ -1218,25 +1677,46 @@ class ContinuousStepBatcher:
                     clause_token_spans=clause_spans if track_clause_mass else None,
                     clause_mass_acc=clause_mass_acc if track_clause_mass else None,
                     anchor_site_steps=anchor_site_steps if want_anchor else None,
+                    anchor_named_spans=anchor_named_spans if want_anchor else None,
                 )
-                anc_pair = (
-                    (step_res.anchor_mlp_in_bf16, step_res.anchor_resid_post_bf16)
-                    if (
-                        want_anchor
-                        and step_res.anchor_mlp_in_bf16 is not None
-                        and step_res.anchor_resid_post_bf16 is not None
-                    )
-                    else None
+                return step_res.captured_sites, (_pack_step_anchor(step_res) if want_anchor else None)
+
+            if want_anchor and len(chunk_ids) > 1:
+                eng._record_forwarded_tokens(slot, bank_key, chunk_ids[:-1])
+                eng._forward_tokens(
+                    bank_key,
+                    chunk_ids[:-1],
+                    slot=slot,
+                    slot_id=slot_id,
+                    sidecar_bank=eff_sb,
+                    clause_token_spans=clause_spans if track_clause_mass else None,
+                    clause_mass_acc=clause_mass_acc if track_clause_mass else None,
                 )
-                return step_res.captured_sites, anc_pair
+                step_res_last = yield BatchStepCursor(
+                    slot=slot,
+                    token_id=chunk_ids[-1],
+                    resolved_bank=bank_key,
+                    record_token=True,
+                    sidecar_bank=eff_sb,
+                    capture_sites=cap_sites,
+                    capture_residual=cap_res,
+                    active_thinking=active_think_last,
+                    deflator=deflator,
+                    observe_passive_v41=passive_v41,
+                    clause_token_spans=clause_spans if track_clause_mass else None,
+                    clause_mass_acc=clause_mass_acc if track_clause_mass else None,
+                    anchor_site_steps=anchor_site_steps,
+                    anchor_named_spans=anchor_named_spans,
+                )
+                return step_res_last.captured_sites, _pack_step_anchor(step_res_last)
 
             eng._record_forwarded_tokens(slot, bank_key, chunk_ids)
-            anc_holder: dict[str, Any] = {"_keep_on_device": True}
             cs_out, _ = eng._forward_tokens(
                 bank_key,
                 chunk_ids,
                 slot=slot,
                 slot_id=slot_id,
+                sidecar_bank=eff_sb,
                 capture_sites=cap_sites,
                 capture_residual=cap_res,
                 active_thinking=active_think_last,
@@ -1245,15 +1725,15 @@ class ContinuousStepBatcher:
                 observe_passive_v41=passive_v41 and not active_think_last,
                 clause_token_spans=clause_spans if track_clause_mass else None,
                 clause_mass_acc=clause_mass_acc if track_clause_mass else None,
-                anchor_site_steps=anchor_site_steps if want_anchor else None,
-                anchor_out=anc_holder if want_anchor else None,
             )
-            anc_pair = (
-                (anc_holder["mlp_in"], anc_holder["resid_post"])
-                if ("mlp_in" in anc_holder and "resid_post" in anc_holder)
-                else None
-            )
-            return cs_out, anc_pair
+            return cs_out, None
+
+        want_digest_anchor = (
+            need_anchors
+            and AnchorKind.POST_PROBE_DIGEST.value in parsed_anchor_kinds
+            and has_prior_tool_msg
+        )
+        handoff_logits_snapshot: torch.Tensor | None = None
 
         if open_thinking_envelope:
             if strip_thinking:
@@ -1268,7 +1748,9 @@ class ContinuousStepBatcher:
                 want_anchor=need_anchors,
             )
             if anc_open is not None:
-                captured_anchors_by_kind["turn_open_think"] = anc_open
+                captured_anchors_by_kind[AnchorKind.TURN_OPEN_THINK.value] = anc_open
+                if want_digest_anchor:
+                    captured_anchors_by_kind[AnchorKind.POST_PROBE_DIGEST.value] = anc_open
 
             think_utf8 = IncrementalUtf8Decoder()
             think_pieces: list[str] = []
@@ -1280,6 +1762,7 @@ class ContinuousStepBatcher:
                     t_logits,
                     allow_stop=True,
                     legal_stop_token_ids=(TOK_END_MESSAGE,),
+                    slot_idx=slot.bitmask_slot_idx,
                 )
                 t_tid = eng._sample_from_logits(
                     t_logits, temperature=temperature, min_p=min_p, generator=generator
@@ -1294,18 +1777,16 @@ class ContinuousStepBatcher:
                     token_id=t_tid,
                     resolved_bank=resolved_role_bank,
                     record_token=True,
+                    sidecar_bank=eff_sb,
                     active_thinking=True,
                     deflator=deflator,
                     clause_token_spans=clause_spans,
                     clause_mass_acc=clause_mass_acc,
                     anchor_site_steps=anchor_site_steps if want_mid_anchor else None,
+                    anchor_named_spans=anchor_named_spans if want_mid_anchor else None,
                 )
-                if (
-                    want_mid_anchor
-                    and step_r.anchor_mlp_in_bf16 is not None
-                    and step_r.anchor_resid_post_bf16 is not None
-                ):
-                    orient_anchor_snapshots.append((step_r.anchor_mlp_in_bf16, step_r.anchor_resid_post_bf16))
+                if want_mid_anchor and (packed_mid := _pack_step_anchor(step_r)) is not None:
+                    orient_anchor_snapshots.append(packed_mid)
 
             if want_mid_anchor and orient_anchor_snapshots:
                 captured_anchors_by_kind["cot_mid_realization"] = orient_anchor_snapshots[
@@ -1332,7 +1813,7 @@ class ContinuousStepBatcher:
             if cs_orient:
                 captured_sites_final.update(cs_orient)
             if anc_handoff is not None:
-                captured_anchors_by_kind["cot_end_handoff"] = anc_handoff
+                captured_anchors_by_kind[AnchorKind.COT_END_HANDOFF.value] = anc_handoff
         else:
             orient_truncated = False
             tip_ckpt = None
@@ -1350,16 +1831,18 @@ class ContinuousStepBatcher:
             if cs_orient:
                 captured_sites_final.update(cs_orient)
             if anc_open is not None:
-                captured_anchors_by_kind["turn_open_think"] = anc_open
-                captured_anchors_by_kind["cot_end_handoff"] = anc_open
+                captured_anchors_by_kind[AnchorKind.COT_END_HANDOFF.value] = anc_open
+                if want_digest_anchor:
+                    captured_anchors_by_kind[AnchorKind.POST_PROBE_DIGEST.value] = anc_open
 
+        handoff_logits_snapshot = slot.last_logits.detach().clone() if slot.last_logits is not None else None
         tentative_branch = _sample_branch_from_logits(
             eng,
             branches,
             slot.last_logits,
             temperature=temperature,
             min_p=min_p,
-            generator=generator,
+            generator=lookahead_generator if lookahead_generator is not None else generator,
         )
         chosen_branch = tentative_branch
         executed_plan_gear = None
@@ -1371,7 +1854,7 @@ class ContinuousStepBatcher:
             crop_tip_exact(slot, 2, tip_ckpt, topology=eng.topology)
             if clause_mass_acc is not None and pre_lookahead_clause_mass is not None:
                 clause_mass_acc.copy_(pre_lookahead_clause_mass)
-            resolved_plan_bank = eng.sidecar_bank.resolve_bank_key(executed_plan_gear.plan_bank)
+            resolved_plan_bank = eff_sb.resolve_bank_key(executed_plan_gear.plan_bank)
             if executed_plan_gear.arm_visit41_deflator and deflator is not None:
                 deflator.arm(reset_window_budget=(raw_deflator_spec is None))
             elif raw_deflator_spec is None and deflator is not None:
@@ -1396,6 +1879,7 @@ class ContinuousStepBatcher:
                     p_logits,
                     allow_stop=True,
                     legal_stop_token_ids=(TOK_END_MESSAGE,),
+                    slot_idx=slot.bitmask_slot_idx,
                 )
                 pl_tid = eng._sample_from_logits(
                     p_logits, temperature=temperature, min_p=min_p, generator=generator
@@ -1410,6 +1894,7 @@ class ContinuousStepBatcher:
                     token_id=pl_tid,
                     resolved_bank=resolved_plan_bank,
                     record_token=True,
+                    sidecar_bank=eff_sb,
                     active_thinking=True,
                     deflator=deflator,
                     clause_token_spans=clause_spans,
@@ -1434,8 +1919,9 @@ class ContinuousStepBatcher:
             if cs_re_orient:
                 captured_sites_final.update(cs_re_orient)
             if anc_re_handoff is not None:
-                captured_anchors_by_kind["cot_end_handoff"] = anc_re_handoff
+                captured_anchors_by_kind[AnchorKind.COT_END_HANDOFF.value] = anc_re_handoff
 
+            handoff_logits_snapshot = slot.last_logits.detach().clone() if slot.last_logits is not None else None
             chosen_branch = _sample_branch_from_logits(
                 eng,
                 branches,
@@ -1453,22 +1939,17 @@ class ContinuousStepBatcher:
             token_id=chosen_tok_id,
             resolved_bank=resolved_orient_bank,
             record_token=True,
+            sidecar_bank=eff_sb,
             clause_token_spans=clause_spans,
             clause_mass_acc=clause_mass_acc,
             anchor_site_steps=anchor_site_steps if want_hinge_anchor else None,
+            anchor_named_spans=anchor_named_spans if want_hinge_anchor else None,
         )
-        if (
-            want_hinge_anchor
-            and mode_step_res.anchor_mlp_in_bf16 is not None
-            and mode_step_res.anchor_resid_post_bf16 is not None
-        ):
-            captured_anchors_by_kind["code_fence_hinge"] = (
-                mode_step_res.anchor_mlp_in_bf16,
-                mode_step_res.anchor_resid_post_bf16,
-            )
+        if want_hinge_anchor and (packed_mode := _pack_step_anchor(mode_step_res)) is not None:
+            captured_anchors_by_kind["code_fence_hinge"] = packed_mode
 
         # Beat 4 (Direct Held-Karp Payload):
-        resolved_payload_bank = eng.sidecar_bank.resolve_bank_key(chosen_branch.payload_bank)
+        resolved_payload_bank = eff_sb.resolve_bank_key(chosen_branch.payload_bank)
         matcher = eng.grammar_cache.acquire_matcher(chosen_branch.payload_grammar)
         hud_token_ids: list[int] = []
         injected_hud: str | None = None
@@ -1541,6 +2022,7 @@ class ContinuousStepBatcher:
                     p_logits,
                     allow_stop=False,
                     legal_stop_token_ids=(TOK_END_MESSAGE,),
+                    slot_idx=slot.bitmask_slot_idx,
                 )
                 for ws_str in (" ", "\t", "\n", "\r"):
                     if step_idx == chosen_branch.max_payload_tokens - 1:
@@ -1552,6 +2034,7 @@ class ContinuousStepBatcher:
                     matcher,
                     p_logits,
                     legal_stop_token_ids=(TOK_END_MESSAGE,),
+                    slot_idx=slot.bitmask_slot_idx,
                 )
             p_tid = eng._sample_from_logits(
                 p_logits,
@@ -1565,6 +2048,8 @@ class ContinuousStepBatcher:
                 break
             if matcher is not None:
                 if not matcher.consume_token(p_tid):
+                    payload_utf8.reset()
+                    slot.utf8_decoder.reset()
                     raise RuntimeError(
                         f"llguidance matcher rejected payload token {p_tid}: {matcher.get_error()}"
                     )
@@ -1579,6 +2064,7 @@ class ContinuousStepBatcher:
                 token_id=p_tid,
                 resolved_bank=resolved_payload_bank,
                 record_token=True,
+                sidecar_bank=eff_sb,
                 clause_token_spans=clause_spans,
                 clause_mass_acc=clause_mass_acc,
             )
@@ -1587,8 +2073,8 @@ class ContinuousStepBatcher:
         raw_payload = "".join(payload_pieces)
         payload_truncated = not closed_with_end_msg
 
+        # NEVER capture `post_probe_digest` on `close_tokens = [200010, 200006]` EOS before tool execution!
         close_tokens = [TOK_END_MESSAGE, TOK_MODEL_END_SAMPLING]
-        want_digest_anchor = need_anchors and AnchorKind.POST_PROBE_DIGEST.value in parsed_anchor_kinds
         if open_thinking_envelope and strip_thinking and not thinking_truncated:
             if slot._pre_thinking_rollback_snap is not None:
                 slot.snapshots.restore_snapshot_object(slot._pre_thinking_rollback_snap, slot)
@@ -1623,29 +2109,25 @@ class ContinuousStepBatcher:
                     payload_all,
                     track_clause_mass=False,
                 )
-            _, anc_close = yield from _forward_chunk_on_slot(
+            yield from _forward_chunk_on_slot(
                 BASE_BANK,
                 close_tokens,
                 track_clause_mass=False,
-                want_anchor=want_digest_anchor,
+                want_anchor=False,
             )
-            if anc_close is not None:
-                captured_anchors_by_kind[AnchorKind.POST_PROBE_DIGEST.value] = anc_close
         else:
             slot._pre_thinking_rollback_snap = None
-            _, anc_close = yield from _forward_chunk_on_slot(
+            yield from _forward_chunk_on_slot(
                 BASE_BANK,
                 close_tokens,
-                want_anchor=want_digest_anchor,
+                want_anchor=False,
             )
-            if anc_close is not None:
-                captured_anchors_by_kind[AnchorKind.POST_PROBE_DIGEST.value] = anc_close
 
         # Update per-slot whitened `Visit-41` turn history AFTER any internal thinking-strip restore:
         v41_max_lag4_cos: float | None = None
         if deflator is not None:
             summary = deflator.read_turn_summary_cpu()
-            v41_max_lag4_cos = summary.prior_turn_max_lag4_cos
+            v41_max_lag4_cos = summary.v41_whitened_max_lag4_cos
             if summary.turn_vector_cpu is not None:
                 slot.visit41_turn_history.append(summary.turn_vector_cpu)
                 if len(slot.visit41_turn_history) > 16:
@@ -1658,6 +2140,7 @@ class ContinuousStepBatcher:
                     if summary.v41_whitened_max_lag4_cos is not None
                     else -1.0
                 ),
+                "prior_turn_max_lag4_cos": summary.prior_turn_max_lag4_cos,
                 "intra_turn_max_lag4_cos": summary.intra_turn_max_lag4_cos,
                 "v41_whitened_max_lag4_cos": v41_max_lag4_cos,
             }
@@ -1667,29 +2150,33 @@ class ContinuousStepBatcher:
         if post_snap_id is not None and str(post_snap_id).strip():
             slot.snapshots.save_snapshot(str(post_snap_id), slot)
 
+        opcode_margin_logits, opcode_logits_13 = _compute_13_opcode_margin_and_map(
+            handoff_logits_snapshot, EXO_CHANNEL_TOKEN_IDS
+        )
+
         visit41_anchor_id: int | None = None
+        visit41_valid = False
         states_blob_sha256: str | None = None
+        present_anchor_kinds: list[str] = []
+        anchor_valid_mask: list[bool] = []
+        anchor_mask_dict: dict[str, bool] = {}
+        anchor_ids_by_kind: dict[str, int] = {}
+        top8_expert_fires: list[dict[str, Any]] = []
+        attn_spans_out: list[dict[str, Any]] = []
+        anchor_opcode_margins: dict[str, float | None] = {}
+
         if need_anchors and anchor_site_steps is not None:
-            fallback_anc = (
-                captured_anchors_by_kind.get(AnchorKind.TURN_OPEN_THINK.value)
-                or captured_anchors_by_kind.get(AnchorKind.COT_END_HANDOFF.value)
-                or next(iter(captured_anchors_by_kind.values()), None)
-            )
-            if fallback_anc is not None:
-                z_rows: list[torch.Tensor] = []
-                h_rows: list[torch.Tensor] = []
-                v41_offset = 0
-                picked_v41_offset = False
-                for idx_k, kind in enumerate(parsed_anchor_kinds):
-                    pair = captured_anchors_by_kind.get(kind, fallback_anc)
-                    z_rows.append(pair[0])
-                    h_rows.append(pair[1])
-                    if not picked_v41_offset and kind in (
-                        AnchorKind.TURN_OPEN_THINK.value,
-                        AnchorKind.COT_END_HANDOFF.value,
-                    ):
-                        v41_offset = idx_k
-                        picked_v41_offset = True
+            anchor_valid_mask = [kind in captured_anchors_by_kind for kind in parsed_anchor_kinds]
+            anchor_mask_dict = {kind: (kind in captured_anchors_by_kind) for kind in parsed_anchor_kinds}
+            seen_present: set[str] = set()
+            for kind in parsed_anchor_kinds:
+                if kind in captured_anchors_by_kind and kind not in seen_present:
+                    seen_present.add(kind)
+                    present_anchor_kinds.append(kind)
+
+            if present_anchor_kinds:
+                z_rows = [captured_anchors_by_kind[k].mlp_in_bf16 for k in present_anchor_kinds]
+                h_rows = [captured_anchors_by_kind[k].resid_post_bf16 for k in present_anchor_kinds]
                 if states_out_path is not None:
                     base_aid = append_turn_anchor_states_safetensors(
                         states_out_path, z_rows, h_rows, anchor_site_steps
@@ -1703,7 +2190,24 @@ class ContinuousStepBatcher:
                     tmp_st = blob_store.new_temp_path(prefix=".turn_states_", suffix=".safetensors")
                     write_turn_anchor_states_blob_file(tmp_st, z_rows, h_rows, anchor_site_steps)
                     states_blob_sha256, _ = blob_store.commit_local_file(tmp_st)
-                visit41_anchor_id = int(base_aid + v41_offset)
+
+                for idx_p, kind in enumerate(present_anchor_kinds):
+                    anchor_ids_by_kind[kind] = int(base_aid + idx_p)
+                    if not visit41_valid and kind in (
+                        AnchorKind.TURN_OPEN_THINK.value,
+                        AnchorKind.COT_END_HANDOFF.value,
+                    ):
+                        visit41_anchor_id = int(base_aid + idx_p)
+                        visit41_valid = True
+
+                top8_expert_fires, attn_spans_out, anchor_opcode_margins = _materialize_anchor_d1_telemetry(
+                    present_kinds=present_anchor_kinds,
+                    base_aid=base_aid,
+                    captured_by_kind=captured_anchors_by_kind,
+                    anchor_site_steps=anchor_site_steps,
+                    topology=eng.topology,
+                    handoff_opcode_margin=opcode_margin_logits,
+                )
 
         spans = _build_option_c_span_records(
             open_thinking_envelope=open_thinking_envelope,
@@ -1758,12 +2262,25 @@ class ContinuousStepBatcher:
             out["plan_section_md"] = plan_section_md
         if injected_hud is not None:
             out["injected_hud"] = injected_hud
+        if opcode_margin_logits is not None:
+            out["opcode_margin_logits"] = float(opcode_margin_logits)
+        if opcode_logits_13:
+            out["opcode_logits_13"] = opcode_logits_13
         if captured_sites_final:
             out["captured_sites"] = captured_sites_final
         if clause_mass_acc is not None:
             out["l23_clause_attn_mass"] = [float(v) for v in clause_mass_acc.detach().to(device="cpu").tolist()]
         if v41_max_lag4_cos is not None:
             out["v41_whitened_max_lag4_cos"] = float(v41_max_lag4_cos)
+        if need_anchors:
+            out["visit41_valid"] = bool(visit41_valid)
+            out["captured_anchor_kinds"] = present_anchor_kinds
+            out["anchor_valid_mask"] = anchor_valid_mask
+            out["anchor_mask"] = anchor_mask_dict
+            out["anchor_ids_by_kind"] = anchor_ids_by_kind
+            out["top8_expert_fires"] = top8_expert_fires
+            out["attn_spans"] = attn_spans_out
+            out["anchor_opcode_margins"] = anchor_opcode_margins
         if visit41_anchor_id is not None:
             out["visit41_anchor_id"] = int(visit41_anchor_id)
         if states_blob_sha256 is not None:
@@ -1866,9 +2383,11 @@ class ContinuousStepBatcher:
             DEFAULT_EXO_MAX_TURN_TOKENS,
             DEFAULT_EXO_MIN_P,
             DEFAULT_EXO_TEMPERATURE,
+            EXO_CHANNEL_TOKEN_IDS,
             TOK_CONTENT_THINKING,
             TOK_END_MESSAGE,
             TOK_MESSAGE_MODEL,
+            TOK_MESSAGE_TOOL,
             TOK_MODEL_END_SAMPLING,
             _parse_site_coord_item,
             strip_completed_thinking_spans,
@@ -1934,12 +2453,6 @@ class ContinuousStepBatcher:
                 )
             seen_channels.add(parsed_b.channel)
             branches.append(parsed_b)
-        eng._guard_exo_isa_branches_ready(
-            branches,
-            allow_unpatched_override=bool(
-                base_turn.get("allow_unpatched_exo_isa", inner.get("allow_unpatched_exo_isa", False))
-            ),
-        )
 
         sampling = base_turn.get("sampling") if isinstance(base_turn.get("sampling"), dict) else {}
         temperature = float(
@@ -1977,25 +2490,52 @@ class ContinuousStepBatcher:
         else:
             upgrade_inkling_cache_inplace(slot.cache, eng.text_config, device=eng.device)
         enforce_no_record_past(slot.cache)
+        eff_sb = eng.resolve_slot_sidecar_bank(
+            slot,
+            req=(
+                base_turn
+                if any(
+                    k in base_turn
+                    for k in ("cartridge_overlay", "cartridge_blob_sha256", "overlay_cartridge_blob_sha256", "use_stock_overlay")
+                )
+                else inner
+            ),
+        )
+        eng._guard_exo_isa_branches_ready(
+            branches,
+            allow_unpatched_override=bool(
+                base_turn.get("allow_unpatched_exo_isa", inner.get("allow_unpatched_exo_isa", False))
+            ),
+            sidecar_bank=eff_sb,
+        )
 
         pre_snap_id = base_turn.get("save_pre_turn_snapshot")
         if pre_snap_id is not None and str(pre_snap_id).strip():
             slot.snapshots.save_snapshot(str(pre_snap_id), slot)
 
         shared_prefix_seq_len = int(slot.cache.get_seq_length())
+        has_prior_tool_msg = any(
+            int(t) == TOK_MESSAGE_TOOL for t in slot.session_token_ids[:shared_prefix_seq_len]
+        )
         dev = eng.device
         topo = eng.topology
         total_steps = topo.total_visit_steps
         d_model = eng.d_model
         dtype = next(eng.text_model.parameters()).dtype
 
-        resolved_role_bank = eng.sidecar_bank.resolve_bank_key(base_turn.get("role_stance_bank", BASE_BANK))
-        resolved_orient_bank = eng.sidecar_bank.resolve_bank_key(
+        resolved_role_bank = eff_sb.resolve_bank_key(base_turn.get("role_stance_bank", BASE_BANK))
+        resolved_orient_bank = eff_sb.resolve_bank_key(
             base_turn.get("orient_bank", ORIENT_TRUNK_BANK)
         )
 
+        parsed_effort = _parse_optional_turn_effort(
+            base_turn.get("effort", inner.get("effort", req.get("effort")))
+        )
         raw_open_env = base_turn.get("open_thinking_envelope")
-        if raw_open_env is False:
+        if parsed_effort is not None and parsed_effort == 0.0:
+            max_orient_tokens = 0
+            open_thinking_envelope = False
+        elif raw_open_env is False:
             max_orient_tokens = 0
             open_thinking_envelope = False
         else:
@@ -2016,7 +2556,9 @@ class ContinuousStepBatcher:
         capture_residual = bool(base_turn.get("capture_residual", False))
         clause_spans = parse_clause_token_spans(base_turn.get("clause_token_spans"))
 
-        raw_anchor_kinds = base_turn.get("capture_anchor_kinds") or []
+        raw_anchor_kinds = (
+            base_turn.get("capture_anchor_kinds") or base_turn.get("anchor_kinds") or []
+        )
         parsed_anchor_kinds = [normalize_anchor_kind(k) for k in raw_anchor_kinds]
         emit_states_blob = bool(base_turn.get("emit_states_blob", False))
         raw_states_out = base_turn.get("states_safetensors_out")
@@ -2034,17 +2576,33 @@ class ContinuousStepBatcher:
                 if open_thinking_envelope
                 else AnchorKind.COT_END_HANDOFF.value
             ]
+        raw_explicit_anchor_steps = base_turn.get("anchor_site_steps")
         anchor_site_steps: list[int] | None = (
-            resolve_anchor_site_steps(states_out_path, capture_sites, total_steps, topo)
-            if need_anchors
-            else None
+            [int(s) for s in raw_explicit_anchor_steps]
+            if (need_anchors and raw_explicit_anchor_steps)
+            else (
+                resolve_anchor_site_steps(states_out_path, capture_sites, total_steps, topo)
+                if need_anchors
+                else None
+            )
         )
         anchor_step_pos: dict[int, int] | None = (
             {int(s): i for i, s in enumerate(anchor_site_steps)} if anchor_site_steps else None
         )
         want_mid_anchor = need_anchors and AnchorKind.COT_MID_REALIZATION.value in parsed_anchor_kinds
         want_hinge_anchor = need_anchors and AnchorKind.CODE_FENCE_HINGE.value in parsed_anchor_kinds
-        want_digest_anchor = need_anchors and AnchorKind.POST_PROBE_DIGEST.value in parsed_anchor_kinds
+        want_digest_anchor = (
+            need_anchors
+            and AnchorKind.POST_PROBE_DIGEST.value in parsed_anchor_kinds
+            and has_prior_tool_msg
+        )
+        anchor_named_spans = (
+            _discover_semantic_spans_from_tokens(
+                slot.session_token_ids[:shared_prefix_seq_len], clause_spans
+            )
+            if need_anchors
+            else []
+        )
 
         max_plan_hdr_len = 0
         max_plan_budget = 0
@@ -2081,13 +2639,12 @@ class ContinuousStepBatcher:
         effective_seed_base = int(raw_seed_base) if raw_seed_base is not None else (int(torch.seed()) & 0x7FFF_FFFF)
 
         generators: list[torch.Generator] = []
+        lookahead_generators: list[torch.Generator] = []
         for k in range(k_siblings):
-            try:
-                g_k = torch.Generator(device=dev)
-            except RuntimeError:
-                g_k = torch.Generator(device="cpu")
-            g_k.manual_seed((effective_seed_base + k) & ((1 << 63) - 1))
-            generators.append(g_k)
+            generators.append(_make_seeded_generator(effective_seed_base + k, dev))
+            lookahead_generators.append(
+                _make_seeded_generator((effective_seed_base + k + 503) % (1 << 64), dev)
+            )
 
         prior_v41_hist = list(slot.visit41_turn_history)
         has_custom_whitener = False
@@ -2147,12 +2704,24 @@ class ContinuousStepBatcher:
                 if clause_spans
                 else None
             )
-            captured_anchors_per_sib: list[dict[str, tuple[torch.Tensor, torch.Tensor]]] = [
+            captured_anchors_per_sib: list[dict[str, _CapturedAnchorPayload]] = [
                 {} for _ in range(k_siblings)
             ]
-            orient_mid_snaps_per_sib: list[list[tuple[torch.Tensor, torch.Tensor]]] = [
+            orient_mid_snaps_per_sib: list[list[_CapturedAnchorPayload]] = [
                 [] for _ in range(k_siblings)
             ]
+            handoff_logits_per_sib: list[torch.Tensor | None] = [None for _ in range(k_siblings)]
+            global_visits_tuple = tuple(
+                v_i
+                for v_i in range(total_steps)
+                if not getattr(
+                    eng.text_model.layers[visit_step_to_coord(v_i, topo).layer].self_attn,
+                    "is_sliding",
+                    False,
+                )
+            )
+            global_visit_pos = {v_i: idx for idx, v_i in enumerate(global_visits_tuple)}
+            n_global_heads = int(getattr(eng.text_config, "num_attention_heads", 4))
 
             def _step_radix_1tok(
                 active_sibs: list[int],
@@ -2166,7 +2735,7 @@ class ContinuousStepBatcher:
                 anchor_mask: list[bool] | None = None,
             ) -> tuple[
                 list[dict[str, dict[str, list[float]]]],
-                list[tuple[torch.Tensor, torch.Tensor] | None],
+                list[_CapturedAnchorPayload | None],
             ]:
                 b_act = len(active_sibs)
                 if b_act == 0:
@@ -2191,12 +2760,25 @@ class ContinuousStepBatcher:
                 step_site_caps: list[dict[str, dict[str, list[float]]]] = [{} for _ in range(b_act)]
                 anc_z_list: list[torch.Tensor | None] = [None] * b_act
                 anc_h_list: list[torch.Tensor | None] = [None] * b_act
+                anc_ri_list: list[torch.Tensor | None] = [None] * b_act
+                anc_rw_list: list[torch.Tensor | None] = [None] * b_act
+                anc_ga_list: list[torch.Tensor | None] = [None] * b_act
+                any_want_anchor = False
                 if anchor_step_pos is not None and anchor_mask is not None:
                     n_anc = len(anchor_step_pos)
                     for local_i, want_a in enumerate(anchor_mask):
                         if want_a:
+                            any_want_anchor = True
                             anc_z_list[local_i] = torch.empty((n_anc, d_model), dtype=torch.bfloat16, device=dev)
                             anc_h_list[local_i] = torch.empty((n_anc, d_model), dtype=torch.bfloat16, device=dev)
+                            anc_ri_list[local_i] = torch.full((n_anc, 8), 255, dtype=torch.int32, device=dev)
+                            anc_rw_list[local_i] = torch.zeros((n_anc, 8), dtype=torch.float32, device=dev)
+                            if anchor_named_spans and global_visits_tuple:
+                                anc_ga_list[local_i] = torch.zeros(
+                                    (len(global_visits_tuple), n_global_heads, len(anchor_named_spans)),
+                                    dtype=torch.float32,
+                                    device=dev,
+                                )
 
                 def _sidecar_hook(
                     v_step: int,
@@ -2205,15 +2787,22 @@ class ContinuousStepBatcher:
                     z_pre: torch.Tensor,
                 ) -> torch.Tensor:
                     return self._apply_batched_sidecar_at_visit(
-                        v_step, layer_idx, post_mlp, z_pre, resolved_banks
+                        v_step,
+                        layer_idx,
+                        post_mlp,
+                        z_pre,
+                        resolved_banks,
+                        slot_sidecar_banks=[eff_sb] * b_act,
                     )
 
                 def _exec_radix_visit(ctx: VisitCallContext) -> LayerVisitResult:
+                    want_r = any_want_anchor and anchor_step_pos is not None and ctx.visit_idx in anchor_step_pos
                     v_res = execute_visit_subblocks(
                         ctx,
                         attn_and_post_conv_fn=radix_cache._forward_attn_and_post_conv,
                         post_mlp_conv_fn=radix_cache._forward_post_mlp_conv,
                         post_mlp_hook=_sidecar_hook,
+                        capture_router=want_r,
                     )
                     v_step = ctx.visit_idx
                     h_out = v_res.hidden_states
@@ -2257,6 +2846,47 @@ class ContinuousStepBatcher:
                             if z_b is not None and h_b is not None:
                                 z_b[anc_pos].copy_(z_pre[local_i, 0].detach().to(dtype=torch.bfloat16))
                                 h_b[anc_pos].copy_(h_out[local_i, 0].detach().to(dtype=torch.bfloat16))
+                                ri_buf = anc_ri_list[local_i]
+                                rw_buf = anc_rw_list[local_i]
+                                if (
+                                    ri_buf is not None
+                                    and rw_buf is not None
+                                    and v_res.router_indices is not None
+                                    and v_res.router_weights is not None
+                                ):
+                                    ri_row = v_res.router_indices.view(b_act, -1)[local_i]
+                                    rw_row = v_res.router_weights.view(b_act, -1)[local_i]
+                                    k_cp = min(8, int(ri_row.shape[0]))
+                                    ri_buf[anc_pos, :k_cp].copy_(ri_row[:k_cp].to(dtype=torch.int32))
+                                    rw_buf[anc_pos, :k_cp].copy_(rw_row[:k_cp].to(dtype=torch.float32))
+
+                    g_pos = global_visit_pos.get(v_step)
+                    if (
+                        any_want_anchor
+                        and g_pos is not None
+                        and anchor_named_spans
+                        and v_res.q_in is not None
+                    ):
+                        gslot_a = radix_cache.global_slots[ctx.cache_layer_idx]
+                        for local_i, sib_k in enumerate(active_sibs):
+                            ga_buf = anc_ga_list[local_i]
+                            if ga_buf is None:
+                                continue
+                            d_len = radix_cache.sibling_delta_len(sib_k)
+                            dk_sib = gslot_a.delta_k[sib_k : sib_k + 1, :, :d_len, :]
+                            full_k_sib = (
+                                torch.cat([gslot_a.prefix_k, dk_sib], dim=2)
+                                if int(gslot_a.prefix_k.shape[2]) > 0
+                                else dk_sib
+                            )
+                            _compute_per_head_global_span_mass_1tok(
+                                ctx.decoder_layer.self_attn,
+                                v_res.q_in[local_i : local_i + 1],
+                                ctx.position_ids[local_i : local_i + 1],
+                                full_k_sib,
+                                anchor_named_spans,
+                                ga_buf[g_pos],
+                            )
 
                     if (
                         v_step == total_steps - 1
@@ -2294,17 +2924,32 @@ class ContinuousStepBatcher:
                     return_logits=True,
                     layer_executor=_exec_radix_visit,
                     build_hf_masks=False,
+                    embed_overlay_fn=eff_sb.embed_overlay_fn,
+                    unembed_overlay_fn=eff_sb.unembed_overlay_fn,
                     topology=topo,
                 )
                 assert out_pass.logits is not None
                 for local_i, sib_k in enumerate(active_sibs):
                     cur_logits[sib_k] = out_pass.logits[local_i, 0, :].detach().float()
 
-                anc_pairs: list[tuple[torch.Tensor, torch.Tensor] | None] = []
+                anc_pairs: list[_CapturedAnchorPayload | None] = []
                 for local_i in range(b_act):
                     z_b = anc_z_list[local_i]
                     h_b = anc_h_list[local_i]
-                    anc_pairs.append((z_b, h_b) if (z_b is not None and h_b is not None) else None)
+                    if z_b is not None and h_b is not None:
+                        anc_pairs.append(
+                            _CapturedAnchorPayload(
+                                mlp_in_bf16=z_b,
+                                resid_post_bf16=h_b,
+                                router_ids_i32=anc_ri_list[local_i],
+                                router_weights_f32=anc_rw_list[local_i],
+                                global_attn_f32=anc_ga_list[local_i],
+                                global_visits=global_visits_tuple if anc_ga_list[local_i] is not None else (),
+                                named_spans=tuple(anchor_named_spans),
+                            )
+                        )
+                    else:
+                        anc_pairs.append(None)
                 return step_site_caps, anc_pairs
 
             q_deflate = q_prior.clone()
@@ -2363,6 +3008,8 @@ class ContinuousStepBatcher:
                     )
                     if anc_open_list and anc_open_list[0] is not None:
                         captured_anchors_per_sib[k][AnchorKind.TURN_OPEN_THINK.value] = anc_open_list[0]
+                        if want_digest_anchor:
+                            captured_anchors_per_sib[k][AnchorKind.POST_PROBE_DIGEST.value] = anc_open_list[0]
 
                     for _ in range(eff_stem):
                         t_logits = cur_logits[k].clone()
@@ -2370,6 +3017,7 @@ class ContinuousStepBatcher:
                             t_logits,
                             allow_stop=True,
                             legal_stop_token_ids=(TOK_END_MESSAGE,),
+                            slot_idx=k,
                         )
                         t_tid = eng._sample_from_logits(
                             t_logits,
@@ -2424,6 +3072,7 @@ class ContinuousStepBatcher:
                             t_logits,
                             allow_stop=True,
                             legal_stop_token_ids=(TOK_END_MESSAGE,),
+                            slot_idx=k,
                         )
                         t_tid = eng._sample_from_logits(
                             t_logits,
@@ -2525,8 +3174,9 @@ class ContinuousStepBatcher:
                     if cs_open_k and cs_open_k[0]:
                         captured_sites_per_sib[k].update(cs_open_k[0])
                     if anc_open_k and anc_open_k[0] is not None:
-                        captured_anchors_per_sib[k][AnchorKind.TURN_OPEN_THINK.value] = anc_open_k[0]
                         captured_anchors_per_sib[k][AnchorKind.COT_END_HANDOFF.value] = anc_open_k[0]
+                        if want_digest_anchor:
+                            captured_anchors_per_sib[k][AnchorKind.POST_PROBE_DIGEST.value] = anc_open_k[0]
 
                     v_commit_k = stepper_k.harvest_commitment_unit_vector()
                     commitment_vecs.append(v_commit_k)
@@ -2544,6 +3194,8 @@ class ContinuousStepBatcher:
                         )
 
             # ── Beat 2 Opcode Latch across `K` siblings ──────────────────────────────────────────────────
+            for k in range(k_siblings):
+                handoff_logits_per_sib[k] = cur_logits[k].detach().clone()
             tentative_branches: list[Any] = [
                 _sample_branch_from_logits(
                     eng,
@@ -2551,7 +3203,7 @@ class ContinuousStepBatcher:
                     cur_logits[k],
                     temperature=temperature,
                     min_p=min_p,
-                    generator=generators[k],
+                    generator=lookahead_generators[k],
                 )
                 for k in range(k_siblings)
             ]
@@ -2577,7 +3229,7 @@ class ContinuousStepBatcher:
                     gear_k = tentative_branches[k].plan_gear_shift
                     assert gear_k is not None
                     executed_plan_gears[k] = gear_k
-                    resolved_plan_bank_per_sib[k] = eng.sidecar_bank.resolve_bank_key(gear_k.plan_bank)
+                    resolved_plan_bank_per_sib[k] = eff_sb.resolve_bank_key(gear_k.plan_bank)
                     plan_hdr_tokens_per_sib[k] = eng.plain_codec.encode_plain(gear_k.section_header_markdown)
                     if gear_k.arm_visit41_deflator:
                         steppers[k].max_tokens = max(steppers[k].max_tokens, gear_k.max_plan_tokens)
@@ -2638,6 +3290,7 @@ class ContinuousStepBatcher:
                             p_logits,
                             allow_stop=True,
                             legal_stop_token_ids=(TOK_END_MESSAGE,),
+                            slot_idx=k,
                         )
                         pl_tid = eng._sample_from_logits(
                             p_logits,
@@ -2702,6 +3355,7 @@ class ContinuousStepBatcher:
                         captured_anchors_per_sib[sib_k][AnchorKind.COT_END_HANDOFF.value] = (
                             anc_re_b3[local_i]  # type: ignore[assignment]
                         )
+                    handoff_logits_per_sib[sib_k] = cur_logits[sib_k].detach().clone()
                     chosen_branches[sib_k] = _sample_branch_from_logits(
                         eng,
                         branches,
@@ -2725,7 +3379,7 @@ class ContinuousStepBatcher:
 
             # ── Beat 4 Direct Held-Karp Payload (`[B <= K, 1, D]` Batched across `K` siblings) ───────────
             resolved_payload_banks = [
-                eng.sidecar_bank.resolve_bank_key(chosen_branches[k].payload_bank)
+                eff_sb.resolve_bank_key(chosen_branches[k].payload_bank)
                 for k in range(k_siblings)
             ]
             matchers = [
@@ -2851,6 +3505,7 @@ class ContinuousStepBatcher:
                             p_logits,
                             allow_stop=False,
                             legal_stop_token_ids=(TOK_END_MESSAGE,),
+                            slot_idx=k,
                         )
                         if step_idx == max_p_toks - 1:
                             for ws_str in (" ", "\t", "\n", "\r"):
@@ -2862,6 +3517,7 @@ class ContinuousStepBatcher:
                             m_k,
                             p_logits,
                             legal_stop_token_ids=(TOK_END_MESSAGE,),
+                            slot_idx=k,
                         )
                     p_tid = eng._sample_from_logits(
                         p_logits,
@@ -2925,18 +3581,12 @@ class ContinuousStepBatcher:
                     [BASE_BANK] * len(keep_sibs),
                     track_clause_mass=True,
                 )
-                _, anc_close_keep = _step_radix_1tok(
+                _step_radix_1tok(
                     keep_sibs,
                     [TOK_MODEL_END_SAMPLING] * len(keep_sibs),
                     [BASE_BANK] * len(keep_sibs),
                     track_clause_mass=True,
-                    anchor_mask=[want_digest_anchor] * len(keep_sibs),
                 )
-                for local_i, sib_k in enumerate(keep_sibs):
-                    if want_digest_anchor and anc_close_keep[local_i] is not None:
-                        captured_anchors_per_sib[sib_k][AnchorKind.POST_PROBE_DIGEST.value] = (
-                            anc_close_keep[local_i]  # type: ignore[assignment]
-                        )
 
             if strip_sibs:
                 for k in strip_sibs:
@@ -2975,18 +3625,12 @@ class ContinuousStepBatcher:
                     [BASE_BANK] * len(strip_sibs),
                     track_clause_mass=False,
                 )
-                _, anc_close_strip = _step_radix_1tok(
+                _step_radix_1tok(
                     strip_sibs,
                     [TOK_MODEL_END_SAMPLING] * len(strip_sibs),
                     [BASE_BANK] * len(strip_sibs),
                     track_clause_mass=False,
-                    anchor_mask=[want_digest_anchor] * len(strip_sibs),
                 )
-                for local_i, sib_k in enumerate(strip_sibs):
-                    if want_digest_anchor and anc_close_strip[local_i] is not None:
-                        captured_anchors_per_sib[sib_k][AnchorKind.POST_PROBE_DIGEST.value] = (
-                            anc_close_strip[local_i]  # type: ignore[assignment]
-                        )
 
             commitment_mat = torch.stack(commitment_vecs, dim=0)  # [K, D] fp64
             max_pair_cos = 0.0
@@ -3034,30 +3678,33 @@ class ContinuousStepBatcher:
             siblings_out: list[dict[str, Any]] = []
             for k in range(k_siblings):
                 summary_k = steppers[k].read_turn_summary_cpu()
+                op_margin_k, op_map_k = _compute_13_opcode_margin_and_map(
+                    handoff_logits_per_sib[k], EXO_CHANNEL_TOKEN_IDS
+                )
                 visit41_anchor_id_k: int | None = None
+                visit41_valid_k = False
                 sib_states_blob_sha: str | None = None
+                present_kinds_k: list[str] = []
+                anchor_valid_mask_k: list[bool] = []
+                anchor_mask_dict_k: dict[str, bool] = {}
+                anchor_ids_by_kind_k: dict[str, int] = {}
+                ef_rows_k: list[dict[str, Any]] = []
+                as_rows_k: list[dict[str, Any]] = []
+                anc_op_margins_k: dict[str, float | None] = {}
+
                 if need_anchors and anchor_site_steps is not None:
                     caps_k = captured_anchors_per_sib[k]
-                    fallback_anc = (
-                        caps_k.get(AnchorKind.TURN_OPEN_THINK.value)
-                        or caps_k.get(AnchorKind.COT_END_HANDOFF.value)
-                        or next(iter(caps_k.values()), None)
-                    )
-                    if fallback_anc is not None:
-                        z_rows_k: list[torch.Tensor] = []
-                        h_rows_k: list[torch.Tensor] = []
-                        v41_off_k = 0
-                        picked_off_k = False
-                        for idx_a, kind in enumerate(parsed_anchor_kinds):
-                            pair_a = caps_k.get(kind, fallback_anc)
-                            z_rows_k.append(pair_a[0])
-                            h_rows_k.append(pair_a[1])
-                            if not picked_off_k and kind in (
-                                AnchorKind.TURN_OPEN_THINK.value,
-                                AnchorKind.COT_END_HANDOFF.value,
-                            ):
-                                v41_off_k = idx_a
-                                picked_off_k = True
+                    anchor_valid_mask_k = [kind in caps_k for kind in parsed_anchor_kinds]
+                    anchor_mask_dict_k = {kind: (kind in caps_k) for kind in parsed_anchor_kinds}
+                    seen_pk: set[str] = set()
+                    for kind in parsed_anchor_kinds:
+                        if kind in caps_k and kind not in seen_pk:
+                            seen_pk.add(kind)
+                            present_kinds_k.append(kind)
+
+                    if present_kinds_k:
+                        z_rows_k = [caps_k[kind].mlp_in_bf16 for kind in present_kinds_k]
+                        h_rows_k = [caps_k[kind].resid_post_bf16 for kind in present_kinds_k]
                         if states_out_path is not None:
                             base_aid_k = append_turn_anchor_states_safetensors(
                                 states_out_path, z_rows_k, h_rows_k, anchor_site_steps
@@ -3071,7 +3718,23 @@ class ContinuousStepBatcher:
                             tmp_st_k = blob_store.new_temp_path(prefix=".sib_states_", suffix=".safetensors")
                             write_turn_anchor_states_blob_file(tmp_st_k, z_rows_k, h_rows_k, anchor_site_steps)
                             sib_states_blob_sha, _ = blob_store.commit_local_file(tmp_st_k)
-                        visit41_anchor_id_k = int(base_aid_k + v41_off_k)
+                        for idx_p, kind in enumerate(present_kinds_k):
+                            anchor_ids_by_kind_k[kind] = int(base_aid_k + idx_p)
+                            if not visit41_valid_k and kind in (
+                                AnchorKind.TURN_OPEN_THINK.value,
+                                AnchorKind.COT_END_HANDOFF.value,
+                            ):
+                                visit41_anchor_id_k = int(base_aid_k + idx_p)
+                                visit41_valid_k = True
+
+                        ef_rows_k, as_rows_k, anc_op_margins_k = _materialize_anchor_d1_telemetry(
+                            present_kinds=present_kinds_k,
+                            base_aid=base_aid_k,
+                            captured_by_kind=caps_k,
+                            anchor_site_steps=anchor_site_steps,
+                            topology=topo,
+                            handoff_opcode_margin=op_margin_k,
+                        )
 
                 spans_k = _build_option_c_span_records(
                     open_thinking_envelope=open_thinking_envelope,
@@ -3125,6 +3788,10 @@ class ContinuousStepBatcher:
                     sib_dict["plan_section_md"] = plan_section_md_per_sib[k]
                 if injected_hud_per_sib[k] is not None:
                     sib_dict["injected_hud"] = injected_hud_per_sib[k]
+                if op_margin_k is not None:
+                    sib_dict["opcode_margin_logits"] = float(op_margin_k)
+                if op_map_k:
+                    sib_dict["opcode_logits_13"] = op_map_k
                 if captured_sites_per_sib[k]:
                     sib_dict["captured_sites"] = captured_sites_per_sib[k]
                 if clause_mass_per_sib is not None:
@@ -3133,6 +3800,15 @@ class ContinuousStepBatcher:
                     ]
                 if summary_k.v41_whitened_max_lag4_cos is not None:
                     sib_dict["v41_whitened_max_lag4_cos"] = float(summary_k.v41_whitened_max_lag4_cos)
+                if need_anchors:
+                    sib_dict["visit41_valid"] = bool(visit41_valid_k)
+                    sib_dict["captured_anchor_kinds"] = present_kinds_k
+                    sib_dict["anchor_valid_mask"] = anchor_valid_mask_k
+                    sib_dict["anchor_mask"] = anchor_mask_dict_k
+                    sib_dict["anchor_ids_by_kind"] = anchor_ids_by_kind_k
+                    sib_dict["top8_expert_fires"] = ef_rows_k
+                    sib_dict["attn_spans"] = as_rows_k
+                    sib_dict["anchor_opcode_margins"] = anc_op_margins_k
                 if visit41_anchor_id_k is not None:
                     sib_dict["visit41_anchor_id"] = int(visit41_anchor_id_k)
                 if sib_states_blob_sha is not None:

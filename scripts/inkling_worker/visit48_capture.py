@@ -12,10 +12,13 @@ from pathlib import Path
 from typing import Any
 
 from worker_common.banks import BASE_BANK, visit_to_cache_idx
+from worker_common.checkpoint import unwrap_text_backbone
 from worker_common.grammar import INKLING_NATURAL_VOCAB_LIMIT
 from worker_common.inkling_loop_pass import (
     VisitCallContext,
     execute_visit_subblocks,
+    lookup_inkling_inputs_embeds,
+    unwrap_inkling_text_backbone,
     walk_48_visit_recurrence,
 )
 
@@ -169,6 +172,7 @@ def _run_coda_block4_from_visit(
     base_cache: Any,
     stage_source_cache: Any | None = None,
     span_slices: list[tuple[int, int, str]],
+    sidecar_bank: Any = None,
 ) -> Any:
     """Run remaining Coda Block 4 (`layers[start..24] + final_input + norm`) for Goodfire `Coda-Lens`."""
     import torch
@@ -181,13 +185,15 @@ def _run_coda_block4_from_visit(
 
     from .kv_snapshots import enforce_no_record_past
 
-    tm = engine.text_model
-    cfg = engine.text_config
+    backbone = unwrap_inkling_text_backbone(engine.model)
+    tm = backbone.text_model
+    cfg = backbone.text_config
     topology = engine.topology
     dtype = next(tm.parameters()).dtype
     loop_end = int(cfg.loop_layer_index_end)
     n_layers = int(cfg.num_hidden_layers)
     coda_first_visit = topology.total_visit_steps - (n_layers - loop_end)
+    eff_sb = sidecar_bank if sidecar_bank is not None else engine.sidecar_bank
 
     if v_step >= topology.total_visit_steps - 1:
         final_h = tm.final_input(b_seq, h_seq)[0]
@@ -230,7 +236,7 @@ def _run_coda_block4_from_visit(
 
     cur_h = h_seq.to(dtype)
     cur_b = b_seq
-    has_any_sc = any(engine.sidecar_bank.has_active_sidecar(bk) for _, _, bk in span_slices)
+    has_any_sc = any(eff_sb.has_active_sidecar(bk) for _, _, bk in span_slices)
 
     def _coda_sidecar_hook(
         v_idx: int,
@@ -243,7 +249,7 @@ def _run_coda_block4_from_visit(
         patched = post_mlp_base.clone()
         for sl_lo, sl_hi, bk in span_slices:
             if sl_hi > sl_lo:
-                patched[:, sl_lo:sl_hi, :] = engine.sidecar_bank.apply_visit_step(
+                patched[:, sl_lo:sl_hi, :] = eff_sb.apply_visit_step(
                     bk,
                     v_idx,
                     post_mlp_base[:, sl_lo:sl_hi, :],
@@ -398,14 +404,20 @@ def capture_visit48_safetensors(
     if not all_token_ids:
         raise ValueError("capture_visit48_safetensors received zero tokens across spans")
 
-    tm = engine.text_model
-    cfg = engine.text_config
+    backbone = unwrap_inkling_text_backbone(engine.model)
+    tm = backbone.text_model
+    cfg = backbone.text_config
     dev = engine.device
     dtype = next(tm.parameters()).dtype
     loop_start = int(cfg.loop_layer_index_start)
     loop_end = int(cfg.loop_layer_index_end)
     n_layers = int(cfg.num_hidden_layers)
     coda_first_visit = total_steps - (n_layers - loop_end)
+    active_sb = (
+        slot.sidecar_override
+        if getattr(slot, "sidecar_override", None) is not None
+        else engine.sidecar_bank
+    )
 
     pre_capture_base_cache = work_cache
     l23_c_idx = visit_to_cache_idx(total_steps - 1, topology)
@@ -433,11 +445,11 @@ def capture_visit48_safetensors(
     span_slices: list[tuple[int, int, str]] = []
     span_cursor = 0
     for sp in norm_spans:
-        bank_key = engine.sidecar_bank.resolve_bank_key(sp["bank"])
+        bank_key = active_sb.resolve_bank_key(sp["bank"])
         s_len_sp = len(sp["token_ids"])
         span_slices.append((span_cursor, span_cursor + s_len_sp, bank_key))
         span_cursor += s_len_sp
-    has_any_sidecar = any(engine.sidecar_bank.has_active_sidecar(bk) for _, _, bk in span_slices)
+    has_any_sidecar = any(active_sb.has_active_sidecar(bk) for _, _, bk in span_slices)
 
     from torch.utils.checkpoint import checkpoint
     from transformers.masking_utils import (
@@ -460,7 +472,11 @@ def capture_visit48_safetensors(
             input_ids = torch.tensor([all_token_ids], dtype=torch.long, device=dev)
             past_seen = int(pre_capture_base_cache.get_seq_length())
             pos_ids = (torch.arange(total_toks, device=dev, dtype=torch.long) + past_seen).unsqueeze(0)
-            inputs_embeds = tm.embed_tokens(input_ids).detach().requires_grad_(True)
+            inputs_embeds = lookup_inkling_inputs_embeds(
+                tm,
+                input_ids,
+                embed_overlay_fn=active_sb.embed_overlay_fn,
+            ).detach().requires_grad_(True)
 
             mask_kwargs = {
                 "config": cfg,
@@ -526,7 +542,7 @@ def capture_visit48_safetensors(
                         patched = post_mlp_base.clone()
                         for sl_lo, sl_hi, bk in span_slices:
                             if sl_hi > sl_lo:
-                                patched[:, sl_lo:sl_hi, :] = engine.sidecar_bank.apply_visit_step(
+                                patched[:, sl_lo:sl_hi, :] = active_sb.apply_visit_step(
                                     bk,
                                     visit_i,
                                     post_mlp_base[:, sl_lo:sl_hi, :],
@@ -643,16 +659,22 @@ def capture_visit48_safetensors(
             )
 
             final_h = tm.final_input(b_states, hidden)[0]
+            final_h_cpu = final_h[0].detach().float().cpu()
             full_final_normed = tm.norm(final_h).to(dtype)[0]  # [T, D]
 
             pos_targets_list: list[torch.Tensor] = []
             neg_targets_list: list[torch.Tensor] = []
+            z_pos_raw_list: list[torch.Tensor] = []
+            z_neg_raw_list: list[torch.Tensor] = []
             margin_terms: list[torch.Tensor] = []
             for start in range(0, total_toks, CODA_LOGIT_CHUNK_TOKENS):
                 end = min(total_toks, start + CODA_LOGIT_CHUNK_TOKENS)
-                chunk_logits = engine.model.logit_softcap(
-                    engine.model.lm_head(full_final_normed[start:end]).float()
-                )
+                normed_slice = full_final_normed[start:end]
+                raw_chunk = backbone.lm_head(normed_slice)
+                if active_sb.unembed_overlay_fn is not None:
+                    raw_chunk = active_sb.unembed_overlay_fn(normed_slice, raw_chunk)
+                raw_chunk_f = raw_chunk.float()
+                chunk_logits = backbone.logit_softcap(raw_chunk_f)
                 k2 = min(2, int(chunk_logits.shape[-1]))
                 top2 = torch.topk(chunk_logits.detach(), k=k2, dim=-1).indices
                 p_ids = top2[:, 0]
@@ -661,9 +683,13 @@ def capture_visit48_safetensors(
                 margin_terms.append((chunk_logits[rows, p_ids] - chunk_logits[rows, n_ids]).sum())
                 pos_targets_list.append(p_ids)
                 neg_targets_list.append(n_ids)
+                z_pos_raw_list.append(raw_chunk_f[rows, p_ids].detach().cpu())
+                z_neg_raw_list.append(raw_chunk_f[rows, n_ids].detach().cpu())
 
             pos_ids_target = torch.cat(pos_targets_list, dim=0)
             neg_ids_target = torch.cat(neg_targets_list, dim=0)
+            z_pos_raw_cpu = torch.cat(z_pos_raw_list, dim=0)
+            z_neg_raw_cpu = torch.cat(z_neg_raw_list, dim=0)
             margin_sum = torch.stack(margin_terms).sum()
             margin_sum.backward()
 
@@ -702,7 +728,13 @@ def capture_visit48_safetensors(
 
     with torch.no_grad():
         norm_w_cpu = tm.norm.weight.detach().float().cpu()
-        lm_w_dev = engine.model.lm_head.weight.detach().float()
+        lm_w_dev = backbone.lm_head.weight.detach().float().clone()
+        if active_sb._unembed_patch_ids is not None and active_sb._unembed_patch_matrix is not None:
+            lm_w_dev.index_copy_(
+                0,
+                active_sb._unembed_patch_ids.to(device=lm_w_dev.device),
+                active_sb._unembed_patch_matrix.to(device=lm_w_dev.device, dtype=lm_w_dev.dtype),
+            )
         lm_w_cpu = lm_w_dev.cpu()
         softcap_val = float(cfg.final_logit_softcapping)
         vocab_out = min(int(lm_w_dev.shape[0]), int(getattr(cfg, "unpadded_vocab_size", lm_w_dev.shape[0])))
@@ -723,6 +755,7 @@ def capture_visit48_safetensors(
                 base_cache=pre_capture_base_cache,
                 stage_source_cache=None,
                 span_slices=span_slices,
+                sidecar_bank=active_sb,
             )[0]
             coda_by_step[s] = _chunked_softcapped_topk_logits(
                 normed_coda_s,
@@ -778,7 +811,7 @@ def capture_visit48_safetensors(
                 patched = post_mlp_base.clone()
                 for sl_lo, sl_hi, bk in span_slices:
                     if sl_hi > sl_lo:
-                        patched[:, sl_lo:sl_hi, :] = engine.sidecar_bank.apply_visit_step(
+                        patched[:, sl_lo:sl_hi, :] = active_sb.apply_visit_step(
                             bk,
                             v_idx,
                             post_mlp_base[:, sl_lo:sl_hi, :],
@@ -828,6 +861,7 @@ def capture_visit48_safetensors(
                         base_cache=pre_capture_base_cache,
                         stage_source_cache=coda_stage_cache,
                         span_slices=span_slices,
+                        sidecar_bank=active_sb,
                     )[0]
                     coda_by_step[coda_v] = _chunked_softcapped_topk_logits(
                         normed_cv,
@@ -858,14 +892,24 @@ def capture_visit48_safetensors(
         outlier_rms_topk_coords = torch.topk(coord_rms, k=k_out, dim=-1).indices.to(torch.int32)
         outlier_rms_topk_traj = hidden_all[:, :, outlier_rms_topk_coords.long()].to(torch.float32)
 
-        final_step_h = _req_cpu(per_step_hidden, total_steps - 1)
-        final_rms = torch.sqrt(final_step_h.pow(2).mean(dim=-1, keepdim=True) + float(cfg.rms_norm_eps))
+        # Exact `final_input` RMSNorm + `sech^2(z / 30)` softcap Jacobian on `dla_*_48`:
         pos_cpu = pos_ids_target.detach().cpu()
         neg_cpu = neg_ids_target.detach().cpu()
-        u_dla = ((lm_w_cpu[pos_cpu] - lm_w_cpu[neg_cpu]) * norm_w_cpu.unsqueeze(0)) / final_rms
+        if softcap_val > 0.0:
+            sech2_pos = (1.0 - torch.tanh(z_pos_raw_cpu / softcap_val).square()).unsqueeze(-1)
+            sech2_neg = (1.0 - torch.tanh(z_neg_raw_cpu / softcap_val).square()).unsqueeze(-1)
+        else:
+            sech2_pos = torch.ones((total_toks, 1), dtype=torch.float32)
+            sech2_neg = torch.ones((total_toks, 1), dtype=torch.float32)
+        v_weighted = (sech2_pos * lm_w_cpu[pos_cpu] - sech2_neg * lm_w_cpu[neg_cpu]) * norm_w_cpu.unsqueeze(0)
+        final_rms_sq = final_h_cpu.pow(2).mean(dim=-1, keepdim=True) + float(cfg.rms_norm_eps)
+        final_rms = torch.sqrt(final_rms_sq)
+        radial_proj = (final_h_cpu * v_weighted).mean(dim=-1, keepdim=True) / final_rms_sq
+        u_dla = (v_weighted - radial_proj * final_h_cpu) / final_rms
 
         dla_attn_48 = (d_attn_all * u_dla.unsqueeze(0)).sum(dim=-1)
         dla_mlp_48 = (d_mlp_all * u_dla.unsqueeze(0)).sum(dim=-1)
+        dla_visit_48 = (h_delta_all * u_dla.unsqueeze(0)).sum(dim=-1)
         atp_visit_48 = (h_delta_all * grad_all).sum(dim=-1)
         sidecar_norm_48 = sidecar_delta_all.norm(dim=-1)
         sidecar_atp_48 = (sidecar_delta_all * grad_all).sum(dim=-1)
@@ -899,6 +943,7 @@ def capture_visit48_safetensors(
         "coda_top_ids": coda_top_ids.contiguous(),
         "dla_attn_48": dla_attn_48.contiguous(),
         "dla_mlp_48": dla_mlp_48.contiguous(),
+        "dla_visit_48": dla_visit_48.contiguous(),
         "atp_visit_48": atp_visit_48.contiguous(),
         "msg_gate_norms": msg_norms_all.contiguous(),
         "msg_gate_loop3": msg_gate_loop3.contiguous(),
@@ -937,4 +982,323 @@ def capture_visit48_safetensors(
         "num_visit_steps": len(selected_steps),
         "first_unforced_locus": first_unforced_locus,
         "sha256": sha256_hex,
+    }
+
+
+def run_patchscopes_three_passes(
+    engine: Any,
+    req: dict[str, Any],
+    *,
+    kv_slot: str | None = None,
+) -> dict[str, Any]:
+    """Patch Pass 1 / Pass 2 / Pass 3 hidden states at any source cursor into a target inspection
+    prompt across a single `[B=3, ...]` batched `run_48_visit_pass` rollout to decode open-ended
+    tokens (`default 8`) in `< 1s` with `0` weight mutation and `0` episode KV pollution."""
+    import torch
+
+    from worker_common.banks import (
+        LoopSiteKey,
+        coord_to_visit_step,
+        parse_canonical_site_key,
+        visit_step_to_coord,
+    )
+    from worker_common.inkling_loop_pass import run_48_visit_pass
+    from worker_common.sampling import sample_next_token
+    from worker_common.utf8_stream import IncrementalUtf8Decoder
+
+    from .kv_snapshots import create_inkling_loop_cache
+
+    backbone = unwrap_inkling_text_backbone(engine.model)
+    cfg = backbone.text_config
+    topo = engine.topology
+    dev = engine.device
+    active_sb = engine.resolve_slot_sidecar_bank(slot_id=kv_slot, req=req)
+
+    # 1. Resolve source tokens & cursor index (without mutating any episode `kv_slot`!):
+    raw_src_ids = req.get("source_token_ids") or req.get("prompt_token_ids")
+    raw_src_text = req.get("source_wire_text") or req.get("source_prompt") or req.get("prompt_wire")
+    if isinstance(raw_src_ids, list) and raw_src_ids:
+        src_ids = [int(t) for t in raw_src_ids]
+    elif isinstance(raw_src_text, str) and raw_src_text:
+        from .engine import tokenize_tml_v0_wire_text
+
+        src_ids = tokenize_tml_v0_wire_text(raw_src_text, engine.plain_codec)
+    elif kv_slot is not None and kv_slot in engine._kv_slots and engine._kv_slots[kv_slot].session_token_ids:
+        src_ids = list(engine._kv_slots[kv_slot].session_token_ids)
+    else:
+        raise ValueError(
+            "probe_patchscopes_passes requires source_token_ids, source_wire_text/prompt_wire, or a non-empty kv_slot"
+        )
+    if not src_ids:
+        raise ValueError("probe_patchscopes_passes resolved empty source token sequence")
+
+    raw_cursor = int(req.get("cursor_pos", req.get("source_cursor_pos", -1)))
+    src_cursor = raw_cursor if raw_cursor >= 0 else (len(src_ids) + raw_cursor)
+    if not 0 <= src_cursor < len(src_ids):
+        raise ValueError(f"cursor_pos {raw_cursor} out of bounds for source length {len(src_ids)}")
+
+    default_loop_exit_layer = topo.prelude_layers + topo.loop_layers - 1
+    source_layer = int(req.get("source_layer", default_loop_exit_layer))
+    raw_pass_visits = req.get("pass_visits")
+    if isinstance(raw_pass_visits, list) and raw_pass_visits:
+        pass_visits: list[int] = []
+        for pv in raw_pass_visits:
+            if isinstance(pv, str):
+                pass_visits.append(coord_to_visit_step(parse_canonical_site_key(pv, topo), topo))
+            else:
+                pass_visits.append(int(pv))
+    else:
+        if not topo.prelude_layers <= source_layer < (topo.prelude_layers + topo.loop_layers):
+            raise ValueError(
+                f"source_layer {source_layer} must lie in recurrent loop layers "
+                f"{topo.prelude_layers}..{topo.prelude_layers + topo.loop_layers - 1}"
+            )
+        pass_visits = [
+            coord_to_visit_step(LoopSiteKey(layer=source_layer, visit=p_i), topo)
+            for p_i in range(topo.loop_passes)
+        ]
+
+    n_passes = len(pass_visits)
+    raw_target_ids = req.get("target_token_ids")
+    raw_target_prompt = (
+        req.get("target_prompt")
+        if req.get("target_prompt") is not None
+        else req.get("inspection_prompt")
+    )
+    if isinstance(raw_target_ids, list) and raw_target_ids:
+        tgt_ids = [int(t) for t in raw_target_ids]
+    else:
+        from .engine import (
+            TOK_CONTENT_TEXT,
+            TOK_END_MESSAGE,
+            TOK_MESSAGE_MODEL,
+            TOK_MESSAGE_USER,
+            tokenize_tml_v0_wire_text,
+        )
+
+        if isinstance(raw_target_prompt, str) and raw_target_prompt.strip():
+            if "<|message_" in raw_target_prompt:
+                tgt_ids = tokenize_tml_v0_wire_text(raw_target_prompt, engine.plain_codec)
+            else:
+                tgt_ids = [
+                    TOK_MESSAGE_USER,
+                    TOK_CONTENT_TEXT,
+                    *engine.plain_codec.encode_plain(raw_target_prompt),
+                    TOK_END_MESSAGE,
+                    TOK_MESSAGE_MODEL,
+                    TOK_CONTENT_TEXT,
+                ]
+        else:
+            default_inspect = 'Explain the exact meaning and next action represented by "?":'
+            tgt_ids = [
+                TOK_MESSAGE_USER,
+                TOK_CONTENT_TEXT,
+                *engine.plain_codec.encode_plain(default_inspect),
+                TOK_END_MESSAGE,
+                TOK_MESSAGE_MODEL,
+                TOK_CONTENT_TEXT,
+            ]
+    if not tgt_ids:
+        raise ValueError("probe_patchscopes_passes resolved empty target inspection prompt")
+
+    raw_tgt_cursor = req.get("target_cursor_pos")
+    placeholder_str = req.get("target_placeholder")
+    if raw_tgt_cursor is not None:
+        tc_val = int(raw_tgt_cursor)
+        tgt_cursor = tc_val if tc_val >= 0 else (len(tgt_ids) + tc_val)
+    elif isinstance(placeholder_str, str) and placeholder_str:
+        ph_ids = engine.plain_codec.encode_plain(placeholder_str)
+        tgt_cursor = len(tgt_ids) - 1
+        if ph_ids:
+            ph_last = ph_ids[-1]
+            for idx_t in range(len(tgt_ids) - 1, -1, -1):
+                if tgt_ids[idx_t] == ph_last:
+                    tgt_cursor = idx_t
+                    break
+    else:
+        tgt_cursor = len(tgt_ids) - 1
+    if not 0 <= tgt_cursor < len(tgt_ids):
+        raise ValueError(f"target_cursor_pos {tgt_cursor} out of bounds for target length {len(tgt_ids)}")
+
+    raw_tgt_visit = req.get("target_patch_visit")
+    patch_mode = str(req.get("patch_mode", "coda_entry")).strip().lower()
+    if raw_tgt_visit is not None:
+        if isinstance(raw_tgt_visit, str):
+            fixed_tgt_visit: int | None = coord_to_visit_step(parse_canonical_site_key(raw_tgt_visit, topo), topo)
+        else:
+            fixed_tgt_visit = int(raw_tgt_visit)
+    elif patch_mode == "same_pass":
+        fixed_tgt_visit = None
+    else:
+        fixed_tgt_visit = pass_visits[-1]
+
+    max_new_tokens = max(1, min(64, int(req.get("max_new_tokens", 8))))
+    temperature = float(req.get("temperature", 0.0))
+    min_p_raw = req.get("min_p")
+    min_p = float(min_p_raw) if min_p_raw is not None else None
+    seed_raw = req.get("seed")
+    norm_match = bool(req.get("norm_match", False))
+    resolved_src_bank = active_sb.resolve_bank_key(req.get("source_bank", BASE_BANK))
+
+    harvested: dict[int, torch.Tensor] = {}
+    visit_set = set(pass_visits)
+
+    def _src_observer(v_idx: int, resid_post: torch.Tensor, _trace: Any) -> None:
+        if v_idx in visit_set:
+            harvested[v_idx] = resid_post[0, src_cursor, :].detach().clone()
+
+    def _src_sidecar(v_idx: int, _l_idx: int, post_mlp: torch.Tensor, z_pre: torch.Tensor) -> torch.Tensor:
+        return active_sb.apply_visit_step(resolved_src_bank, v_idx, post_mlp, pre_mlp_input=z_pre)
+
+    with torch.no_grad():
+        src_inp = torch.tensor([src_ids[: src_cursor + 1]], dtype=torch.long, device=dev)
+        _ = run_48_visit_pass(
+            backbone,
+            src_inp,
+            use_cache=False,
+            return_logits=False,
+            post_mlp_hook=_src_sidecar if active_sb.has_active_sidecar(resolved_src_bank) else None,
+            visit_observer=_src_observer,
+            embed_overlay_fn=active_sb.embed_overlay_fn,
+            topology=topo,
+        )
+
+        missing_v = [v for v in pass_visits if v not in harvested]
+        if missing_v:
+            raise RuntimeError(f"Failed to harvest source Patchscopes visits: {missing_v}")
+
+        # Batched `[B = n_passes, S_tgt]` target inspection prefill + open-ended decode:
+        tgt_cache = create_inkling_loop_cache(cfg, device=dev)
+        tgt_batch_inp = torch.tensor([tgt_ids] * n_passes, dtype=torch.long, device=dev)
+        src_stack = torch.stack([harvested[v] for v in pass_visits], dim=0)  # [P, D]
+
+        def _patch_intervention(
+            v_idx: int,
+            _layer_idx: int,
+            _pass_idx: int,
+            hidden_states: torch.Tensor,
+        ) -> torch.Tensor:
+            if fixed_tgt_visit is not None:
+                if v_idx != fixed_tgt_visit:
+                    return hidden_states
+                out_h = hidden_states.clone()
+                vec = src_stack.to(dtype=out_h.dtype)
+                if norm_match:
+                    tgt_rms = out_h[:, tgt_cursor, :].float().pow(2).mean(dim=-1, keepdim=True).add(1e-6).sqrt()
+                    src_rms = vec.float().pow(2).mean(dim=-1, keepdim=True).add(1e-6).sqrt()
+                    vec = (vec.float() * (tgt_rms / src_rms)).to(dtype=out_h.dtype)
+                out_h[:, tgt_cursor, :] = vec
+                return out_h
+
+            out_h_sp: torch.Tensor | None = None
+            for p_i, pv in enumerate(pass_visits):
+                if pv == v_idx:
+                    if out_h_sp is None:
+                        out_h_sp = hidden_states.clone()
+                    vec_1 = harvested[pv].to(dtype=out_h_sp.dtype)
+                    if norm_match:
+                        t_r = out_h_sp[p_i, tgt_cursor, :].float().pow(2).mean().add(1e-6).sqrt()
+                        s_r = vec_1.float().pow(2).mean().add(1e-6).sqrt()
+                        vec_1 = (vec_1.float() * (t_r / s_r)).to(dtype=out_h_sp.dtype)
+                    out_h_sp[p_i, tgt_cursor, :] = vec_1
+            return hidden_states if out_h_sp is None else out_h_sp
+
+        tgt_out = run_48_visit_pass(
+            backbone,
+            tgt_batch_inp,
+            cache=tgt_cache,
+            use_cache=True,
+            logits_to_keep=1,
+            slice_final_to_keep=True,
+            return_logits=True,
+            visit_resid_intervention=_patch_intervention,
+            embed_overlay_fn=active_sb.embed_overlay_fn,
+            unembed_overlay_fn=active_sb.unembed_overlay_fn,
+            topology=topo,
+        )
+        assert tgt_out.logits is not None
+        cur_logits = tgt_out.logits[:, -1, :].float()  # [P, V]
+
+        first_step_top_ids: list[list[int]] = []
+        first_step_top_pieces: list[list[str]] = []
+        nat_lim = int(engine.natural_vocab_limit)
+        k_top = min(5, nat_lim)
+        for p_i in range(n_passes):
+            t_ids = [int(i) for i in torch.topk(cur_logits[p_i, :nat_lim], k=k_top).indices.cpu().tolist()]
+            first_step_top_ids.append(t_ids)
+            first_step_top_pieces.append([engine.decode_single_token_piece(i) for i in t_ids])
+
+        gens: list[torch.Generator | None] = []
+        for p_i in range(n_passes):
+            if seed_raw is not None:
+                g_p = torch.Generator(device="cpu")
+                g_p.manual_seed((int(seed_raw) + p_i) & ((1 << 63) - 1))
+                gens.append(g_p)
+            else:
+                gens.append(None)
+
+        decoded_ids_per_pass: list[list[int]] = [[] for _ in range(n_passes)]
+        decoders = [IncrementalUtf8Decoder() for _ in range(n_passes)]
+        pieces_per_pass: list[list[str]] = [[] for _ in range(n_passes)]
+
+        for step_idx in range(max_new_tokens):
+            step_tids: list[int] = []
+            for p_i in range(n_passes):
+                row_l = cur_logits[p_i, :nat_lim].clone()
+                tid_p = sample_next_token(
+                    row_l,
+                    temperature=temperature,
+                    min_p=min_p,
+                    generator=gens[p_i],
+                )
+                step_tids.append(int(tid_p))
+                decoded_ids_per_pass[p_i].append(int(tid_p))
+                pieces_per_pass[p_i].append(
+                    decoders[p_i].push_token_bytes(engine._raw_token_bytes(int(tid_p)), final=False)
+                )
+
+            if step_idx == max_new_tokens - 1:
+                break
+            nxt_inp = torch.tensor([[t] for t in step_tids], dtype=torch.long, device=dev)
+            step_out = run_48_visit_pass(
+                backbone,
+                nxt_inp,
+                cache=tgt_cache,
+                use_cache=True,
+                logits_to_keep=1,
+                slice_final_to_keep=True,
+                return_logits=True,
+                embed_overlay_fn=active_sb.embed_overlay_fn,
+                unembed_overlay_fn=active_sb.unembed_overlay_fn,
+                topology=topo,
+            )
+            assert step_out.logits is not None
+            cur_logits = step_out.logits[:, -1, :].float()
+
+    passes_payload: list[dict[str, Any]] = []
+    for p_i, v_src in enumerate(pass_visits):
+        pieces_per_pass[p_i].append(decoders[p_i].push_token_bytes(b"", final=True))
+        coord = visit_step_to_coord(v_src, topo)
+        passes_payload.append(
+            {
+                "pass_index": p_i,
+                "pass_number": p_i + 1,
+                "source_visit": int(v_src),
+                "source_site": coord.to_canonical_wire_key(),
+                "target_patch_visit": int(fixed_tgt_visit if fixed_tgt_visit is not None else v_src),
+                "token_ids": decoded_ids_per_pass[p_i],
+                "decoded_text": "".join(pieces_per_pass[p_i]),
+                "top_token_ids": first_step_top_ids[p_i],
+                "top_token_pieces": first_step_top_pieces[p_i],
+            }
+        )
+
+    return {
+        "status": "probed_patchscopes_passes",
+        "source_layer": int(source_layer),
+        "source_cursor_pos": int(src_cursor),
+        "target_cursor_pos": int(tgt_cursor),
+        "target_patch_visit": fixed_tgt_visit,
+        "max_new_tokens": int(max_new_tokens),
+        "passes": passes_payload,
     }

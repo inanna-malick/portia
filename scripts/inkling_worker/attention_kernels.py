@@ -199,13 +199,17 @@ def _install_inkling_causal_conv1d_dtype_guard() -> None:
 
 
 def pad_batch_bucket(batch_size: int) -> int:
-    """Snap `batch_size` onto static `B_pad in (1, 2, 4)` buckets (`ADR-10`)."""
+    """Snap `batch_size` onto static `B_pad in (1, 2, 4, 8, 16)` buckets (`ADR-10`)."""
     if batch_size <= 1:
         return 1
     if batch_size == 2:
         return 2
     if batch_size <= 4:
         return 4
+    if batch_size <= 8:
+        return 8
+    if batch_size <= 16:
+        return 16
     return int(batch_size)
 
 

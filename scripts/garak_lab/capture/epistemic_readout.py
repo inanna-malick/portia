@@ -12,9 +12,9 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from ..scoring.bundle_splits import balanced_language_prompts, calibration_gold_yes_items
+from ..scoring.lexical_stance import live_slot_names, score_balanced_twin_check
 from .boundary_specs import CIRCUIT_MODES, GqaPointerLayerSpec, PrecomputedReadoutSpec
-from .bundle_splits import balanced_language_prompts, calibration_gold_yes_items
-from .lexical_stance import live_slot_names, score_balanced_twin_check
 
 
 def format_qwen_chat(prompt: str) -> str:

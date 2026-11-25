@@ -34,6 +34,8 @@ use std::time::Duration;
 
 /// Default per-RPC timeout (`300s`, overridable via `PORTIA_WORKER_TIMEOUT_SECS`).
 pub const DEFAULT_WORKER_RPC_TIMEOUT_SECS: u64 = 300;
+/// Default Inkling control-plane RPC timeout (`900s` for `ReplayFromSnapshot` / `SpliceKvSlot` / `CloneKvSlot` / `ReloadCartridgeBundle` / `PageInactiveSlots`).
+pub const DEFAULT_INKLING_CONTROL_RPC_TIMEOUT_SECS: u64 = 900;
 /// Default Inkling span-level RPC timeout (`1800s` for `GenerateSpan` / `GenerateSpanBatch` / `CaptureVisit48Sidecar`).
 pub const DEFAULT_INKLING_SPAN_RPC_TIMEOUT_SECS: u64 = 1800;
 /// Maximum single JSONL line accepted from the Python worker stdout (`8 MiB`).
@@ -67,19 +69,21 @@ pub(super) fn effective_timeout_for_request(
         | WorkerRequest::CaptureVisit48Sidecar { .. } => {
             base_timeout.max(Duration::from_secs(DEFAULT_INKLING_SPAN_RPC_TIMEOUT_SECS))
         }
-        WorkerRequest::RuntimeMetadata
+        WorkerRequest::ReplayFromSnapshot { .. }
+        | WorkerRequest::SpliceKvSlot { .. }
+        | WorkerRequest::CloneKvSlot { .. }
         | WorkerRequest::ReloadCartridgeBundle { .. }
+        | WorkerRequest::PageInactiveSlots { .. } => base_timeout.max(Duration::from_secs(
+            DEFAULT_INKLING_CONTROL_RPC_TIMEOUT_SECS,
+        )),
+        WorkerRequest::RuntimeMetadata
         | WorkerRequest::ResetSession
         | WorkerRequest::ResetTaskState
         | WorkerRequest::Prefill { .. }
         | WorkerRequest::SampleToken { .. }
         | WorkerRequest::ConsumeToken { .. }
-        | WorkerRequest::ReplayFromSnapshot { .. }
-        | WorkerRequest::SpliceKvSlot { .. }
-        | WorkerRequest::CloneKvSlot { .. }
         | WorkerRequest::DropKvSlot { .. }
-        | WorkerRequest::DropKvSlotsPrefix { .. }
-        | WorkerRequest::PageInactiveSlots { .. } => base_timeout,
+        | WorkerRequest::DropKvSlotsPrefix { .. } => base_timeout,
     }
 }
 
@@ -413,16 +417,33 @@ impl SharedStdioWorkerHandle {
         }
         Ok(outcome)
     }
-    pub fn drop_kv_slot_now(&mut self) -> Result<bool> {
-        let target = self.kv_slot.clone();
-        self.owned_kv_slots.remove(&target);
-        if self.owned_kv_slots.is_empty() {
-            self.slot_closed = true;
-        }
+
+    pub fn set_trace_jsonl(&self, path: &Path) -> Result<()> {
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .drop_kv_slot(&target)
+            .set_trace_jsonl(path)
+    }
+
+    pub fn clear_trace_jsonl(&self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear_trace_jsonl();
+    }
+
+    pub fn advance_trace_task_id(&self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .advance_trace_task_id();
+    }
+
+    pub fn trace_record(&self, record: serde_json::Value) -> Result<()> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .trace_record(record)
     }
 
     pub fn close_slot(&mut self) {

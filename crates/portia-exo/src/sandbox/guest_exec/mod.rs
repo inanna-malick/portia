@@ -13,6 +13,7 @@ pub use self::read_rg::{
 
 use self::edit::exec_edit_op;
 use self::python_repl::PythonReplSessionManager;
+pub(super) use self::python_repl::PEP660_SITECUSTOMIZE_PY;
 use self::read_rg::{exec_read_op, exec_rg_op, truncate_utf8_prefix};
 use self::run_cmd::{
     exec_bash_command_op, exec_capture_dir_modes, exec_restore_dir_modes, exec_run_command_op,
@@ -25,11 +26,48 @@ use super::guest_protocol::{
 use super::guest_wire::{encode_guest_frame, read_guest_frame_sync};
 use crate::error::{HarnessInternalError, ModelVisibleToolError, RelPathError};
 use crate::types::WorkspaceRelPath;
+use nix::errno::Errno;
+use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::io::{BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
+
+/// Compute the canonical 16-hex SHA-256 repository slug used under `/tmp/exo_ctl/<repo_hash16>/`.
+#[must_use]
+pub fn compute_repo_hash16(repo_root: &Path) -> String {
+    let canon = repo_root
+        .canonicalize()
+        .unwrap_or_else(|_| repo_root.to_path_buf());
+    let digest = hex::encode(Sha256::digest(canon.display().to_string().as_bytes()));
+    digest[..16].to_string()
+}
+
+/// Out-of-tree control root `/tmp/exo_ctl/<repo_hash16>` for `repo_root` (`ADR-02`).
+#[must_use]
+pub fn exo_control_root_for_repo(repo_root: &Path) -> PathBuf {
+    PathBuf::from(format!("/tmp/exo_ctl/{}", compute_repo_hash16(repo_root)))
+}
+
+pub(super) fn infer_actor_spill_dir(ws_canon: &Path, primary_repo_canon: Option<&Path>) -> Option<PathBuf> {
+    let repo_canon = primary_repo_canon.unwrap_or(ws_canon);
+    let ctl = exo_control_root_for_repo(repo_canon);
+    let canon_ctl = ctl.canonicalize().unwrap_or_else(|_| ctl.clone());
+    let ws_slug = if ws_canon == repo_canon {
+        "root".to_string()
+    } else if let Ok(rel) = ws_canon.strip_prefix(canon_ctl.join("ws")) {
+        rel.to_string_lossy().into_owned()
+    } else if let Ok(rel) = ws_canon.strip_prefix(ctl.join("ws")) {
+        rel.to_string_lossy().into_owned()
+    } else {
+        ws_canon
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "root".to_string())
+    };
+    Some(ctl.join("spill").join(ws_slug))
+}
 
 pub(super) fn lock_unpoisoned<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     match m.lock() {
@@ -51,6 +89,87 @@ pub(super) fn os_error_reply(
     }
 }
 
+/// Map recoverable POSIX user-space filesystem/exec mistakes (`ENOENT`, `EACCES`, `ENOTDIR`,
+/// `EISDIR`, `ENOEXEC`, `EROFS`, `ELOOP`, `ENAMETOOLONG`, `ENOSPC`, `ETXTBSY`) to
+/// [`GuestOpReply::ModelError`], reserving [`GuestOpReply::OsError`] strictly for broken guest pipes.
+pub(super) fn user_fs_io_error_reply(
+    op: &'static str,
+    path: Option<String>,
+    err: &std::io::Error,
+) -> GuestOpReply {
+    let raw_errno = err.raw_os_error();
+    let nix_errno = raw_errno.map(Errno::from_raw);
+    if err.kind() == std::io::ErrorKind::NotFound || nix_errno == Some(Errno::ENOENT) {
+        if op == "spawn_python_repl" {
+            return GuestOpReply::ModelError(ModelVisibleToolError::ToolExecutionIo {
+                op: "python".to_string(),
+                path,
+                errno: raw_errno,
+                detail: "python3 not installed in container; use bash".to_string(),
+            });
+        }
+        if op == "spawn_command" {
+            let cmd_name = path.clone().unwrap_or_else(|| "command".to_string());
+            return GuestOpReply::ModelError(ModelVisibleToolError::ToolExecutionIo {
+                op: op.to_string(),
+                path,
+                errno: raw_errno,
+                detail: format!("executable not found in PATH: {cmd_name}"),
+            });
+        }
+        return GuestOpReply::ModelError(ModelVisibleToolError::PathNotFound {
+            path: path.unwrap_or_default(),
+        });
+    }
+
+    let is_user_space_posix = matches!(
+        err.kind(),
+        std::io::ErrorKind::PermissionDenied
+            | std::io::ErrorKind::IsADirectory
+            | std::io::ErrorKind::NotADirectory
+            | std::io::ErrorKind::ReadOnlyFilesystem
+            | std::io::ErrorKind::InvalidInput
+            | std::io::ErrorKind::StorageFull
+            | std::io::ErrorKind::ExecutableFileBusy
+            | std::io::ErrorKind::DirectoryNotEmpty
+            | std::io::ErrorKind::AlreadyExists
+    ) || matches!(
+        nix_errno,
+        Some(
+            Errno::EACCES
+                | Errno::EPERM
+                | Errno::ENOTDIR
+                | Errno::EISDIR
+                | Errno::ENOEXEC
+                | Errno::EROFS
+                | Errno::ELOOP
+                | Errno::ENAMETOOLONG
+                | Errno::ENOSPC
+                | Errno::ETXTBSY
+                | Errno::EINVAL
+                | Errno::EBUSY
+                | Errno::EXDEV
+                | Errno::EMFILE
+                | Errno::ENFILE
+                | Errno::EFBIG
+                | Errno::EDQUOT
+                | Errno::ENOTEMPTY
+                | Errno::EEXIST
+        )
+    );
+
+    if is_user_space_posix {
+        GuestOpReply::ModelError(ModelVisibleToolError::ToolExecutionIo {
+            op: op.to_string(),
+            path,
+            errno: raw_errno,
+            detail: err.to_string(),
+        })
+    } else {
+        os_error_reply(op, path, err)
+    }
+}
+
 pub(super) fn canonical_workspace_root(workspace_root: &Path) -> Result<PathBuf, GuestOpReply> {
     workspace_root.canonicalize().map_err(|err| {
         os_error_reply(
@@ -61,8 +180,9 @@ pub(super) fn canonical_workspace_root(workspace_root: &Path) -> Result<PathBuf,
     })
 }
 
-pub(super) fn resolve_existing_in_workspace(
+pub(super) fn resolve_existing_in_workspace_with_repo(
     ws_canon: &Path,
+    primary_repo_canon: Option<&Path>,
     rel: &WorkspaceRelPath,
 ) -> Result<PathBuf, ModelVisibleToolError> {
     let joined = if rel.as_str() == "." {
@@ -71,16 +191,45 @@ pub(super) fn resolve_existing_in_workspace(
         ws_canon.join(rel.as_str())
     };
     if std::fs::symlink_metadata(&joined).is_err() {
+        // Transparently route virtual `.exo_spill` reads to `/tmp/exo_ctl/<hash16>/spill/<slug>`.
+        if rel.as_str() == ".exo_spill" || rel.as_str().starts_with(".exo_spill/") {
+            if let Some(spill_dir) = infer_actor_spill_dir(ws_canon, primary_repo_canon) {
+                let candidate = match rel.as_str().strip_prefix(".exo_spill/") {
+                    Some(sub) => spill_dir.join(sub),
+                    None => spill_dir.clone(),
+                };
+                if let (Ok(spill_root_canon), Ok(cand_canon)) =
+                    (spill_dir.canonicalize(), candidate.canonicalize())
+                {
+                    if cand_canon.starts_with(&spill_root_canon) {
+                        return Ok(cand_canon);
+                    }
+                }
+            }
+        }
         return Err(ModelVisibleToolError::PathNotFound {
             path: rel.to_string(),
         });
     }
-    let canon = joined
-        .canonicalize()
-        .map_err(|_| ModelVisibleToolError::PathNotFound {
-            path: rel.to_string(),
-        })?;
-    if !canon.starts_with(ws_canon) {
+    let canon = joined.canonicalize().map_err(|err| {
+        let raw_errno = err.raw_os_error();
+        let nix_errno = raw_errno.map(Errno::from_raw);
+        if err.kind() == std::io::ErrorKind::NotFound || nix_errno == Some(Errno::ENOENT) {
+            ModelVisibleToolError::PathNotFound {
+                path: rel.to_string(),
+            }
+        } else {
+            ModelVisibleToolError::ToolExecutionIo {
+                op: "resolve_path".to_string(),
+                path: Some(rel.to_string()),
+                errno: raw_errno,
+                detail: err.to_string(),
+            }
+        }
+    })?;
+    let inside_ws = canon.starts_with(ws_canon);
+    let inside_primary_repo = primary_repo_canon.is_some_and(|repo_c| canon.starts_with(repo_c));
+    if !inside_ws && !inside_primary_repo {
         return Err(ModelVisibleToolError::OutsideWorkspaceLease {
             path: rel.to_string(),
         });
@@ -112,6 +261,20 @@ pub(super) fn resolve_write_target_in_workspace(
     if !canon_probe.starts_with(ws_canon) {
         return Err(ModelVisibleToolError::OutsideWorkspaceLease {
             path: rel.to_string(),
+        });
+    }
+    if probe != joined.as_path() && !canon_probe.is_dir() {
+        return Err(ModelVisibleToolError::ToolExecutionIo {
+            op: "edit_stat".to_string(),
+            path: Some(rel.to_string()),
+            errno: Some(Errno::ENOTDIR as i32),
+            detail: format!(
+                "ancestor component `{}` is not a directory",
+                probe
+                    .strip_prefix(ws_canon)
+                    .unwrap_or(probe)
+                    .display()
+            ),
         });
     }
     if std::fs::symlink_metadata(&joined).is_ok() {
@@ -374,6 +537,29 @@ fn execute_guest_op_internal(
     fs_write_lock: Option<&Mutex<()>>,
     op: GuestOp,
 ) -> GuestOpReply {
+    execute_guest_op_scoped(
+        workspace_root,
+        workspace_root,
+        bins_dir,
+        seq,
+        registry,
+        python_sessions,
+        fs_write_lock,
+        op,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_guest_op_scoped(
+    primary_repo_root: &Path,
+    workspace_root: &Path,
+    bins_dir: Option<&Path>,
+    seq: Option<u64>,
+    registry: Option<&Arc<Mutex<ActiveRunRegistry>>>,
+    python_sessions: &PythonReplSessionManager,
+    fs_write_lock: Option<&Mutex<()>>,
+    op: GuestOp,
+) -> GuestOpReply {
     match op {
         GuestOp::Handshake { expected_version } => {
             if expected_version != GUEST_PROTOCOL_VERSION {
@@ -393,47 +579,104 @@ fn execute_guest_op_internal(
             }
         }
         GuestOp::EchoFrame { payload } => GuestOpReply::EchoFrame { payload },
-        GuestOp::Scoped { cwd, op: inner_op } => match canonical_workspace_root(workspace_root) {
-            Ok(ws_canon) => {
-                let trimmed = cwd.trim();
-                let scoped_root = if trimmed.is_empty() || trimmed == "." {
-                    ws_canon
-                } else {
-                    let rel = match WorkspaceRelPath::new(trimmed) {
-                        Ok(r) => r,
-                        Err(e) => {
-                            return GuestOpReply::ModelError(ModelVisibleToolError::InvalidPath(e));
-                        }
-                    };
-                    match resolve_existing_in_workspace(&ws_canon, &rel) {
-                        Ok(p) if p.is_dir() => p,
-                        Ok(_) => {
-                            return GuestOpReply::ModelError(ModelVisibleToolError::PathNotFound {
-                                path: trimmed.to_string(),
-                            });
-                        }
-                        Err(model_err) => return GuestOpReply::ModelError(model_err),
+        GuestOp::Scoped { cwd, op: inner_op } => {
+            let primary_canon = match canonical_workspace_root(primary_repo_root) {
+                Ok(p) => p,
+                Err(reply) => return reply,
+            };
+            let ws_canon = match canonical_workspace_root(workspace_root) {
+                Ok(p) => p,
+                Err(reply) => return reply,
+            };
+            let trimmed = cwd.trim();
+            let scoped_root = if trimmed.is_empty() || trimmed == "." {
+                ws_canon
+            } else if Path::new(trimmed).is_absolute() {
+                if trimmed.contains('\0')
+                    || Path::new(trimmed)
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
+                    return GuestOpReply::ModelError(ModelVisibleToolError::InvalidPath(
+                        RelPathError::TraversalOrNul {
+                            raw: trimmed.to_string(),
+                        },
+                    ));
+                }
+                let cand_canon = match Path::new(trimmed).canonicalize() {
+                    Ok(c) => c,
+                    Err(err) => {
+                        return user_fs_io_error_reply(
+                            "scoped_cwd",
+                            Some(trimmed.to_string()),
+                            &err,
+                        );
                     }
                 };
-                execute_guest_op_internal(
-                    &scoped_root,
-                    bins_dir,
-                    seq,
-                    registry,
-                    python_sessions,
-                    fs_write_lock,
-                    *inner_op,
-                )
+                if !cand_canon.is_dir() {
+                    return GuestOpReply::ModelError(ModelVisibleToolError::PathNotFound {
+                        path: trimmed.to_string(),
+                    });
+                }
+                let ctl_ws = exo_control_root_for_repo(&primary_canon).join("ws");
+                let in_ctl_ws = ctl_ws
+                    .canonicalize()
+                    .is_ok_and(|ctl_c| cand_canon.starts_with(&ctl_c));
+                if !cand_canon.starts_with(&ws_canon)
+                    && !cand_canon.starts_with(&primary_canon)
+                    && !in_ctl_ws
+                {
+                    return GuestOpReply::ModelError(ModelVisibleToolError::OutsideWorkspaceLease {
+                        path: trimmed.to_string(),
+                    });
+                }
+                cand_canon
+            } else {
+                let rel = match WorkspaceRelPath::new(trimmed) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        return GuestOpReply::ModelError(ModelVisibleToolError::InvalidPath(e));
+                    }
+                };
+                match resolve_existing_in_workspace_with_repo(&ws_canon, Some(&primary_canon), &rel)
+                {
+                    Ok(p) if p.is_dir() => p,
+                    Ok(_) => {
+                        return GuestOpReply::ModelError(ModelVisibleToolError::PathNotFound {
+                            path: trimmed.to_string(),
+                        });
+                    }
+                    Err(model_err) => return GuestOpReply::ModelError(model_err),
+                }
+            };
+            execute_guest_op_scoped(
+                &primary_canon,
+                &scoped_root,
+                bins_dir,
+                seq,
+                registry,
+                python_sessions,
+                fs_write_lock,
+                *inner_op,
+            )
+        }
+        GuestOp::Read(req) => match (
+            canonical_workspace_root(primary_repo_root),
+            canonical_workspace_root(workspace_root),
+        ) {
+            (Ok(primary_canon), Ok(ws_canon)) => {
+                exec_read_op(&ws_canon, Some(&primary_canon), req)
             }
-            Err(reply) => reply,
+            (Err(reply), _) | (_, Err(reply)) => reply,
         },
-        GuestOp::Read(req) => match canonical_workspace_root(workspace_root) {
-            Ok(ws_canon) => exec_read_op(&ws_canon, req),
-            Err(reply) => reply,
-        },
-        GuestOp::Rg(req) => match canonical_workspace_root(workspace_root) {
-            Ok(ws_canon) => exec_rg_op(&ws_canon, bins_dir, seq, registry, req),
-            Err(reply) => reply,
+        GuestOp::Rg(req) => match (
+            canonical_workspace_root(primary_repo_root),
+            canonical_workspace_root(workspace_root),
+        ) {
+            (Ok(primary_canon), Ok(ws_canon)) => {
+                exec_rg_op(&ws_canon, Some(&primary_canon), bins_dir, seq, registry, req)
+            }
+            (Err(reply), _) | (_, Err(reply)) => reply,
         },
         GuestOp::Edit(req) => match canonical_workspace_root(workspace_root) {
             Ok(ws_canon) => {
@@ -442,13 +685,28 @@ fn execute_guest_op_internal(
             }
             Err(reply) => reply,
         },
-        GuestOp::PythonRepl(req) => match canonical_workspace_root(workspace_root) {
-            Ok(ws_canon) => python_sessions.exec_python_repl(&ws_canon, bins_dir, seq, registry, req),
-            Err(reply) => reply,
+        GuestOp::PythonRepl(req) => match (
+            canonical_workspace_root(primary_repo_root),
+            canonical_workspace_root(workspace_root),
+        ) {
+            (Ok(primary_canon), Ok(ws_canon)) => python_sessions.exec_python_repl(
+                &ws_canon,
+                Some(&primary_canon),
+                bins_dir,
+                seq,
+                registry,
+                req,
+            ),
+            (Err(reply), _) | (_, Err(reply)) => reply,
         },
-        GuestOp::BashCommand(req) => match canonical_workspace_root(workspace_root) {
-            Ok(ws_canon) => exec_bash_command_op(&ws_canon, bins_dir, seq, registry, req),
-            Err(reply) => reply,
+        GuestOp::BashCommand(req) => match (
+            canonical_workspace_root(primary_repo_root),
+            canonical_workspace_root(workspace_root),
+        ) {
+            (Ok(primary_canon), Ok(ws_canon)) => {
+                exec_bash_command_op(&ws_canon, Some(&primary_canon), bins_dir, seq, registry, req)
+            }
+            (Err(reply), _) | (_, Err(reply)) => reply,
         },
         GuestOp::RunCommand {
             program,
@@ -457,9 +715,13 @@ fn execute_guest_op_internal(
             env,
             timeout_ms,
             spill_limit_bytes,
-        } => match canonical_workspace_root(workspace_root) {
-            Ok(ws_canon) => exec_run_command_op(
+        } => match (
+            canonical_workspace_root(primary_repo_root),
+            canonical_workspace_root(workspace_root),
+        ) {
+            (Ok(primary_canon), Ok(ws_canon)) => exec_run_command_op(
                 &ws_canon,
+                Some(&primary_canon),
                 bins_dir,
                 seq,
                 registry,
@@ -470,7 +732,7 @@ fn execute_guest_op_internal(
                 timeout_ms,
                 spill_limit_bytes,
             ),
-            Err(reply) => reply,
+            (Err(reply), _) | (_, Err(reply)) => reply,
         },
         GuestOp::CaptureDirModes { root } => match canonical_workspace_root(workspace_root) {
             Ok(ws_canon) => {

@@ -1,9 +1,11 @@
 """Matplotlib renderer producing the `4`-card `(48 Visits x Token)` `.png` X-ray suite with
-Goodfire Block-4 `Coda-Lens`, `FirstUnforcedLocus` (`B_choice`), `4`-channel `MessageGate` (`[3, T, 4]`
-+ `beta_3`), sidecar `pass_scale` attribution, top-`16` RMS outlier trajectories, and `L23` post-sink
-clause attention (`ADR-03`, `ADR-10`)."""
+skeleton-true `Coda-Lens` (`30 * tanh(z/30)`), `mid_knew_late_overwrote` badges, `FirstUnforcedLocus`,
+`4`-channel `MessageGate` (`[3, T, 4]` + `beta_3`), Per-Head Global-GQA (`8 Visits x H Heads`)
+Source-Span `DLA_src` + 2-Hop `SoftcappedSwiGLU` Receptor (`Card 3`), and `5`-Tower `BlockAttnRes`
++ `L23` Post-Sink Clause Attention (`ADR-03`, `ADR-10`)."""
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -46,6 +48,10 @@ def render_visit48_four_card_suite(
     *,
     sibling_fail_bundle: Visit48SidecarBundle | Path | str | None = None,
     sibling_fail_sidecar: Visit48SidecarBundle | Path | str | None = None,
+    skeleton_path: Path | str | None = None,
+    episode_id: str | None = None,
+    turn_id: int | None = None,
+    anchor_ids: Sequence[int] | None = None,
     grammar_spec: dict[str, Any] | str | None = None,
     ll_tokenizer: Any | None = None,
 ) -> Visit48XRayPlates:
@@ -57,9 +63,23 @@ def render_visit48_four_card_suite(
     import matplotlib.pyplot as plt
     import numpy as np
 
-    loaded = load_visit48_sidecar(bundle) if isinstance(bundle, (Path, str)) else bundle
+    loaded = (
+        load_visit48_sidecar(
+            bundle,
+            anchor_ids=anchor_ids,
+            episode_id=episode_id,
+            turn_id=turn_id,
+            skeleton_path=skeleton_path,
+        )
+        if isinstance(bundle, (Path, str))
+        else bundle
+    )
     sib_arg = sibling_fail_bundle if sibling_fail_bundle is not None else sibling_fail_sidecar
-    sib_loaded = load_visit48_sidecar(sib_arg) if isinstance(sib_arg, (Path, str)) else sib_arg
+    sib_loaded = (
+        load_visit48_sidecar(sib_arg, skeleton_path=skeleton_path)
+        if isinstance(sib_arg, (Path, str))
+        else sib_arg
+    )
 
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -71,7 +91,11 @@ def render_visit48_four_card_suite(
         ll_tokenizer=ll_tokenizer,
     )
     l2 = compute_loop_visit_drift_and_message_gate_lens(loaded)
-    l3 = compute_moe_router_jaccard_and_atp_lens(loaded, sibling_fail_bundle=sib_loaded)
+    l3 = compute_moe_router_jaccard_and_atp_lens(
+        loaded,
+        sibling_fail_bundle=sib_loaded,
+        focus_token_index=int(l1["dla_token_index"]),
+    )
     l4 = compute_block_attn_res_and_sink_lens(loaded)
 
     v_labels = l1["visit_labels"]
@@ -83,12 +107,12 @@ def render_visit48_four_card_suite(
     y_ticks = np.arange(0, n_visits, y_stride)
     x_ticks = np.arange(0, n_toks, x_stride)
 
-    # ── Card 1: Goodfire Block-4 Coda-Lens + FirstUnforcedLocus (B_choice) + DLA ──
+    # ── Card 1: Coda-Lens + FirstUnforcedLocus + `mid_knew_late_overwrote` + Sublayer DLA ──
     card1_path = out_dir / "card1_patchscopes_and_dla.png"
     fig1, (ax1a, ax1b) = plt.subplots(
         1,
         2,
-        figsize=(15.0, 8.5),
+        figsize=(15.5, 8.6),
         dpi=140,
         gridspec_kw={"width_ratios": [2.15, 1.0]},
         constrained_layout=True,
@@ -98,10 +122,10 @@ def render_visit48_four_card_suite(
     im1 = ax1a.imshow(m_grid, aspect="auto", origin="lower", cmap="RdBu_r", vmin=-m_lim, vmax=m_lim)
     _draw_loop_boundaries(ax1a, loaded.visit_steps)
 
-    focus_loc = int(l1["focus_locus"])
     div_loc = int(l1["divergence_locus"])
     first_unf = int(l1["first_unforced_locus"])
     b_choice = l1["b_choice_indices"]
+    mkl_indices = l1["mid_knew_late_overwrote_indices"]
     if 0 < len(b_choice) < n_toks:
         ax1a.scatter(
             b_choice,
@@ -114,6 +138,18 @@ def render_visit48_four_card_suite(
             label=f"B_choice ({len(b_choice)}/{n_toks} unforced)",
             zorder=4,
         )
+    if mkl_indices:
+        ax1a.scatter(
+            mkl_indices,
+            np.full(len(mkl_indices), max(0.35, n_visits - 1.55)),
+            marker="D",
+            s=36,
+            color="#ec4899",
+            edgecolors="#ffffff",
+            linewidths=0.7,
+            label=f"mid_knew_late_overwrote (n={len(mkl_indices)})",
+            zorder=5,
+        )
     marker_idx = div_loc if div_loc >= 0 else first_unf
     if 0 <= marker_idx < n_toks:
         marker_label = (
@@ -123,7 +159,7 @@ def render_visit48_four_card_suite(
         )
         ax1a.axvline(marker_idx, color="#f59e0b", linestyle="-.", linewidth=1.6, label=marker_label)
     if ax1a.get_legend_handles_labels()[0]:
-        ax1a.legend(loc="lower left", fontsize=7.5, framealpha=0.88)
+        ax1a.legend(loc="lower left", fontsize=7.5, framealpha=0.90)
 
     ax1a.set_yticks(y_ticks)
     ax1a.set_yticklabels([v_labels[i] for i in y_ticks], fontsize=7.5)
@@ -131,8 +167,8 @@ def render_visit48_four_card_suite(
     ax1a.set_xticklabels([t_labels[i] for i in x_ticks], rotation=32, ha="right", fontsize=7.5)
     mode_tag = "Pass - Fail Margin" if l1["margin_diff_grid"] is not None else "Top-1 Margin"
     ax1a.set_title(
-        f"Card 1A: Block-4 Coda-Lens {mode_tag} ({loaded.model_id})",
-        fontsize=9.5,
+        f"Card 1A: Coda-Lens {mode_tag} [{loaded.coda_lens_mode}] ({loaded.model_id})",
+        fontsize=9.2,
         fontweight="bold",
     )
     fig1.colorbar(im1, ax=ax1a, fraction=0.032, pad=0.02)
@@ -146,7 +182,7 @@ def render_visit48_four_card_suite(
     ax1b.set_yticks(y_ticks)
     ax1b.set_yticklabels([v_labels[i] for i in y_ticks], fontsize=7.5)
     ax1b.set_xlabel("Direct Logit Attribution", fontsize=8)
-    ax1b.set_title(f"Card 1B: Sublayer DLA @ [{dla_tok_lbl}]", fontsize=9.5, fontweight="bold")
+    ax1b.set_title(f"Card 1B: Sublayer DLA @ [{dla_tok_lbl}]", fontsize=9.2, fontweight="bold")
     ax1b.legend(loc="lower right", fontsize=7.5)
     ax1b.grid(axis="x", alpha=0.25)
     fig1.savefig(card1_path)
@@ -168,7 +204,12 @@ def render_visit48_four_card_suite(
     ax2a.set_yticklabels([v_labels[i] for i in y_ticks], fontsize=7)
     ax2a.set_xticks(x_ticks)
     ax2a.set_xticklabels([t_labels[i] for i in x_ticks], rotation=32, ha="right", fontsize=7)
-    ax2a.set_title("Card 2A: Stepwise Residual Cosine Drift (1 - cos)", fontsize=9.5, fontweight="bold")
+    pa01, pa12 = float(l2["pass_principal_angles_deg"][0]), float(l2["pass_principal_angles_deg"][1])
+    ax2a.set_title(
+        f"Card 2A: Stepwise Drift (1 - cos) | Stiefel Pass Angles {pa01:.1f} / {pa12:.1f} deg",
+        fontsize=9.0,
+        fontweight="bold",
+    )
     fig2.colorbar(im2a, ax=ax2a, fraction=0.032, pad=0.02)
 
     im2b = ax2b.imshow(l2["msg_gate_total_norm"], aspect="auto", origin="lower", cmap="viridis")
@@ -177,7 +218,7 @@ def render_visit48_four_card_suite(
     ax2b.set_yticklabels([v_labels[i] for i in y_ticks], fontsize=7)
     ax2b.set_xticks(x_ticks)
     ax2b.set_xticklabels([t_labels[i] for i in x_ticks], rotation=32, ha="right", fontsize=7)
-    ax2b.set_title("Card 2B: 4-Channel MessageGate Total L2 Norm (v18..v41)", fontsize=9.5, fontweight="bold")
+    ax2b.set_title("Card 2B: 4-Channel MessageGate Total L2 Norm (v18..v41)", fontsize=9.2, fontweight="bold")
     fig2.colorbar(im2b, ax=ax2b, fraction=0.032, pad=0.02)
 
     loop3_flat = l2["msg_gate_loop3"].transpose(0, 2, 1).reshape(-1, n_toks)  # [12, T]
@@ -191,7 +232,7 @@ def render_visit48_four_card_suite(
     ax2c.set_yticklabels(loop3_labels, fontsize=7)
     ax2c.set_xticks(x_ticks)
     ax2c.set_xticklabels([t_labels[i] for i in x_ticks], rotation=32, ha="right", fontsize=7)
-    ax2c.set_title("Card 2C: Loop-Pass [3, T, 4] {Q, K, V, MLP} MessageGate Norms", fontsize=9.5, fontweight="bold")
+    ax2c.set_title("Card 2C: Loop-Pass [3, T, 4] {Q, K, V, MLP} MessageGate Norms", fontsize=9.2, fontweight="bold")
     fig2.colorbar(im2c, ax=ax2c, fraction=0.032, pad=0.02)
 
     beta3_mean = l2["msg_beta3_mean_over_tokens"]  # [V, 4]
@@ -201,19 +242,19 @@ def render_visit48_four_card_suite(
     ax2d.set_yticklabels([v_labels[i] for i in y_ticks], fontsize=7)
     ax2d.set_xticks(np.arange(4))
     ax2d.set_xticklabels(["Q_msg", "K_msg", "V_msg", "MLP_msg"], fontsize=8)
-    ax2d.set_title("Card 2D: Cross-Loop MessageAttnRes beta_3 Share (L17_prev vs L11_prev)", fontsize=9.5, fontweight="bold")
+    ax2d.set_title("Card 2D: Cross-Loop MessageAttnRes beta_3 Share (L17_prev vs L11_prev)", fontsize=9.2, fontweight="bold")
     fig2.colorbar(im2d, ax=ax2d, fraction=0.032, pad=0.02)
     fig2.savefig(card2_path)
     plt.close(fig2)
 
-    # ── Card 3: MoE Router Jaccard + Visit AtP* + Sidecar pass_scale Attribution ──
+    # ── Card 3: MoE Jaccard + Visit AtP* + Per-Head Global-GQA DLA_src + 2-Hop Receptor ──
     card3_path = out_dir / "card3_moe_router_jaccard_and_atp.png"
-    fig3, (ax3a, ax3b, ax3c) = plt.subplots(
-        1,
-        3,
-        figsize=(16.5, 8.5),
+    fig3, ((ax3a, ax3b), (ax3c, ax3d)) = plt.subplots(
+        2,
+        2,
+        figsize=(16.5, 10.2),
         dpi=140,
-        gridspec_kw={"width_ratios": [1.35, 1.35, 0.95]},
+        gridspec_kw={"height_ratios": [1.15, 1.0]},
         constrained_layout=True,
     )
     cmap3a = plt.get_cmap("YlGnBu").with_extremes(bad="#e5e7eb")
@@ -223,7 +264,7 @@ def render_visit48_four_card_suite(
     ax3a.set_yticklabels([v_labels[i] for i in y_ticks], fontsize=7)
     ax3a.set_xticks(x_ticks)
     ax3a.set_xticklabels([t_labels[i] for i in x_ticks], rotation=32, ha="right", fontsize=7)
-    ax3a.set_title(f"Card 3A: Top-k MoE Jaccard ({l3['comparison_mode']})", fontsize=9.5, fontweight="bold")
+    ax3a.set_title(f"Card 3A: Top-k MoE Jaccard ({l3['comparison_mode']})", fontsize=9.2, fontweight="bold")
     fig3.colorbar(im3a, ax=ax3a, fraction=0.032, pad=0.02)
 
     atp_grid = l3["atp_visit_48"]
@@ -235,20 +276,41 @@ def render_visit48_four_card_suite(
     ax3b.set_yticklabels([v_labels[i] for i in y_ticks], fontsize=7)
     ax3b.set_xticks(x_ticks)
     ax3b.set_xticklabels([t_labels[i] for i in x_ticks], rotation=32, ha="right", fontsize=7)
-    ax3b.set_title("Card 3B: 48-Visit Residual Attribution Patching (AtP*)", fontsize=9.5, fontweight="bold")
+    ax3b.set_title("Card 3B: 48-Visit Residual Attribution Patching (AtP*)", fontsize=9.2, fontweight="bold")
     fig3.colorbar(im3b, ax=ax3b, fraction=0.032, pad=0.02)
 
+    hs_grid = l3["head_span_grid"]
+    hs_lim = max(float(np.percentile(np.abs(hs_grid), 98)) if hs_grid.size > 0 else 1.0, 1e-4)
+    im3c = ax3c.imshow(hs_grid, aspect="auto", origin="lower", cmap="RdBu_r", vmin=-hs_lim, vmax=hs_lim)
+    h_rows = len(l3["head_row_labels"])
+    h_stride = max(1, (h_rows + 15) // 16)
+    hy_ticks = np.arange(0, h_rows, h_stride)
+    ax3c.set_yticks(hy_ticks)
+    ax3c.set_yticklabels([l3["head_row_labels"][i] for i in hy_ticks], fontsize=6.8)
+    ax3c.set_xticks(np.arange(len(l3["span_names"])))
+    ax3c.set_xticklabels(l3["span_names"], rotation=18, ha="right", fontsize=7.8)
+    ax3c.set_title(
+        f"Card 3C: Per-Head Global-GQA Source-Span DLA_src @ [{dla_tok_lbl}] (+Goal vs -CW2 Copy)",
+        fontsize=9.0,
+        fontweight="bold",
+    )
+    fig3.colorbar(im3c, ax=ax3c, fraction=0.032, pad=0.02)
+
+    rec_v = l3["focus_receptor_by_visit"]
     sc_atp = l3["sidecar_atp_by_visit"]
-    sc_norm = l3["sidecar_norm_by_visit"]
-    ax3c.barh(vy - 0.17, sc_atp, height=0.34, color="#7c3aed", label="Sidecar AtP* (sum)")
-    ax3c.barh(vy + 0.17, sc_norm, height=0.34, color="#0d9488", alpha=0.85, label="Sidecar ||Delta||_2 (mean)")
-    ax3c.axvline(0.0, color="#333333", linewidth=0.85)
-    ax3c.set_yticks(y_ticks)
-    ax3c.set_yticklabels([v_labels[i] for i in y_ticks], fontsize=7)
-    ax3c.set_xlabel("Attribution / L2 Norm", fontsize=8)
-    ax3c.set_title("Card 3C: Sidecar pass_scale Attribution", fontsize=9.5, fontweight="bold")
-    ax3c.legend(loc="lower right", fontsize=7.5)
-    ax3c.grid(axis="x", alpha=0.25)
+    ax3d.barh(vy - 0.17, rec_v, height=0.34, color="#ea580c", label="2-Hop SoftcappedSwiGLU Receptor")
+    ax3d.barh(vy + 0.17, sc_atp, height=0.34, color="#7c3aed", alpha=0.85, label="Sidecar pass_scale AtP*")
+    ax3d.axvline(0.0, color="#333333", linewidth=0.85)
+    ax3d.set_yticks(y_ticks)
+    ax3d.set_yticklabels([v_labels[i] for i in y_ticks], fontsize=7)
+    ax3d.set_xlabel("Upstream Receptor / Sidecar Attribution", fontsize=8)
+    ax3d.set_title(
+        f"Card 3D: 2-Hop SoftcappedSwiGLU + ShortConv Receptor @ [{dla_tok_lbl}]",
+        fontsize=9.0,
+        fontweight="bold",
+    )
+    ax3d.legend(loc="lower right", fontsize=7.5)
+    ax3d.grid(axis="x", alpha=0.25)
     fig3.savefig(card3_path)
     plt.close(fig3)
 
@@ -270,7 +332,7 @@ def render_visit48_four_card_suite(
     ax4a.set_yticklabels([v_labels[i] for i in y_ticks], fontsize=7)
     ax4a.set_xticks(np.arange(5))
     ax4a.set_xticklabels(["Blk0", "Blk1", "Blk2", "Blk3", "Partial"], fontsize=8)
-    ax4a.set_title("Card 4A: 5-Tower BlockAttnRes Convex Mixing Weights", fontsize=9.5, fontweight="bold")
+    ax4a.set_title("Card 4A: 5-Tower BlockAttnRes Convex Mixing Weights", fontsize=9.2, fontweight="bold")
     fig4.colorbar(im4a, ax=ax4a, fraction=0.032, pad=0.02)
 
     out_coords = l4["outlier_rms_topk_coords"]
@@ -283,7 +345,7 @@ def render_visit48_four_card_suite(
     out_ticks = np.arange(0, k_out, max(1, (k_out + 11) // 12))
     ax4b.set_xticks(out_ticks)
     ax4b.set_xticklabels([f"d{int(out_coords[i])}" for i in out_ticks], rotation=32, ha="right", fontsize=7)
-    ax4b.set_title(f"Card 4B: Dynamic Top-{k_out} RMS Outlier Trajectories", fontsize=9.5, fontweight="bold")
+    ax4b.set_title(f"Card 4B: Dynamic Top-{k_out} RMS Outlier Trajectories", fontsize=9.2, fontweight="bold")
     fig4.colorbar(im4b, ax=ax4b, fraction=0.032, pad=0.02)
 
     im4c = ax4c.imshow(l4["l23_token_attn_mean"], aspect="auto", origin="lower", cmap="cividis", vmin=0.0, vmax=1.0)
@@ -293,7 +355,7 @@ def render_visit48_four_card_suite(
     ax4c.set_xticklabels([t_labels[i] for i in x_ticks], rotation=32, ha="right", fontsize=7)
     ax4c.set_ylabel("Query Token", fontsize=8)
     ax4c.set_xlabel("Key Token (Post-Sink Causal)", fontsize=8)
-    ax4c.set_title("Card 4C: L23 (v47) Post-Sink Clause Attention (Head Mean)", fontsize=9.5, fontweight="bold")
+    ax4c.set_title("Card 4C: L23 (v47) Post-Sink Clause Attention (Head Mean)", fontsize=9.2, fontweight="bold")
     fig4.colorbar(im4c, ax=ax4c, fraction=0.032, pad=0.02)
 
     im4d = ax4d.imshow(l4["l23_sink_by_head_token"], aspect="auto", origin="lower", cmap="inferno", vmin=0.0, vmax=1.0)
@@ -303,7 +365,7 @@ def render_visit48_four_card_suite(
     ax4d.set_yticklabels([f"H{h:02d}" for h in h_ticks], fontsize=7.5)
     ax4d.set_xticks(x_ticks)
     ax4d.set_xticklabels([t_labels[i] for i in x_ticks], rotation=32, ha="right", fontsize=7)
-    ax4d.set_title("Card 4D: L23 (v47) Per-Head sink_proj Probability Mass", fontsize=9.5, fontweight="bold")
+    ax4d.set_title("Card 4D: L23 (v47) Per-Head sink_proj Probability Mass", fontsize=9.2, fontweight="bold")
     fig4.colorbar(im4d, ax=ax4d, fraction=0.032, pad=0.02)
     fig4.savefig(card4_path)
     plt.close(fig4)

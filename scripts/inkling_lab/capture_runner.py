@@ -29,8 +29,8 @@ import torch.nn.functional as F
 
 from inkling_worker.deflation import (
     INKLING_CARRIER_OUTLIER_COORDS,
-    MAX_INKLING_CARRIER_OUTLIER_COORD,
     evaluate_multilag_whitened_rut,
+    resolve_outlier_coords_for_dim,
     whiten_visit41_vector,
 )
 from inkling_worker.engine import (
@@ -50,6 +50,7 @@ from inkling_worker.engine import (
     tokenize_tml_v0_wire_text,
 )
 from inkling_worker.kv_snapshots import create_inkling_loop_cache
+from inkling_worker.sidecar_banks import VisitStepSidecarBank
 from worker_common.banks import (
     BASE_BANK,
     INKLING_2_MINI_3PASS,
@@ -58,7 +59,8 @@ from worker_common.banks import (
     RecurrentLoopTopology,
     visit_step_to_coord,
 )
-from worker_common.grammar import PlainVocabCodec
+from worker_common.checkpoint import unwrap_text_backbone
+from worker_common.grammar import INKLING_NATURAL_VOCAB_LIMIT, PlainVocabCodec
 from worker_common.inkling_loop_pass import (
     VISIT_41_COMMITMENT_IDX,
     VisitStepTrace,
@@ -102,16 +104,8 @@ _ID_TO_CHANNEL_NAME: dict[int, str] = {
 
 
 def unwrap_inkling_text_model(model: torch.nn.Module) -> tuple[torch.nn.Module, Any]:
-    """Unwrap `(Inkling2LoopTextModel, Inkling2LoopTextConfig)` across `Inkling2LoopForCausalLM`,
-    VLM `Inkling2LoopForConditionalGeneration` (`model.model.language_model`), and bare text models."""
-    inner = getattr(model, "model", model)
-    lm = getattr(inner, "language_model", None)
-    if lm is not None:
-        tm: torch.nn.Module = lm
-    else:
-        llm = getattr(inner, "llm", None)
-        tm = llm if llm is not None else inner
-
+    """Unwrap `(Inkling2LoopTextModel, Inkling2LoopTextConfig)` via canonical `worker_common.checkpoint.unwrap_text_backbone`."""
+    tm = unwrap_text_backbone(model)
     raw_cfg = getattr(tm, "config", None) or getattr(model, "config", None)
     text_sub = getattr(raw_cfg, "text_config", None) if raw_cfg is not None else None
     text_cfg = text_sub if text_sub is not None else raw_cfg
@@ -271,12 +265,14 @@ def _sample_next_token_seeded(
     if temperature <= 1e-8:
         return int(torch.argmax(scores).item())
     scaled = scores / float(temperature)
-    probs = F.softmax(scaled, dim=-1)
     if min_p > 0.0:
-        p_max = float(probs.max().item())
-        keep = probs >= (p_max * float(min_p))
-        probs = torch.where(keep, probs, torch.zeros_like(probs))
-        probs = probs / probs.sum().clamp_min(1e-20)
+        if min_p >= 1.0:
+            return int(torch.argmax(scaled).item())
+        max_logit = float(scaled.max().item())
+        if math.isfinite(max_logit):
+            thresh = max_logit + math.log(float(min_p))
+            scaled = torch.where(scaled >= thresh, scaled, torch.full_like(scaled, float("-inf")))
+    probs = F.softmax(scaled, dim=-1)
     picked = torch.multinomial(probs, num_samples=1, generator=generator)
     return int(picked[0].item())
 
@@ -472,9 +468,12 @@ def _forward_48_visits_with_sidecar(
     any_active = sidecar_bank is not None and any(
         sidecar_bank.has_active_sidecar(b) for b, _, _ in bank_spans
     )
+    embed_overlay_fn = getattr(sidecar_bank, "embed_overlay_fn", None) if sidecar_bank is not None else None
+    unembed_overlay_fn = getattr(sidecar_bank, "unembed_overlay_fn", None) if sidecar_bank is not None else None
+    has_vocab_overlay = embed_overlay_fn is not None or unembed_overlay_fn is not None
 
     chunk_sz = int(prefill_chunk_size) if prefill_chunk_size is not None else 0
-    if any_active and (use_cache or cache is not None) and chunk_sz > 0 and s_len > chunk_sz:
+    if (any_active or has_vocab_overlay) and (use_cache or cache is not None) and chunk_sz > 0 and s_len > chunk_sz:
         backbone = unwrap_inkling_text_backbone(model)
         if cache is None:
             cache = create_inkling_loop_cache(backbone.text_config, device=input_ids.device)
@@ -488,7 +487,9 @@ def _forward_48_visits_with_sidecar(
                 else [active_bank] * (c_hi - c_lo)
             )
             c_spans = _coalesce_bank_spans(c_banks)
-            c_active = any(sidecar_bank.has_active_sidecar(b) for b, _, _ in c_spans)
+            c_active = sidecar_bank is not None and any(
+                sidecar_bank.has_active_sidecar(b) for b, _, _ in c_spans
+            )
             c_hook = (
                 (lambda v_step, _l_idx, pm, zp, sp=c_spans: _apply_sidecar_spans(sidecar_bank, v_step, pm, zp, sp))
                 if c_active
@@ -502,6 +503,7 @@ def _forward_48_visits_with_sidecar(
                 logits_to_keep=0,
                 return_logits=False,
                 post_mlp_hook=c_hook,
+                embed_overlay_fn=embed_overlay_fn,
                 topology=topology,
                 prefill_chunk_size=0,
             )
@@ -511,10 +513,13 @@ def _forward_48_visits_with_sidecar(
         sliced = cat_lhs[:, -logits_to_keep:, :] if logits_to_keep > 0 else cat_lhs
         t_proj = int(sliced.shape[1])
         if t_proj <= chunk_sz:
-            return backbone.project_logits(sliced)
+            return backbone.project_logits(sliced, unembed_overlay_fn=unembed_overlay_fn)
         return torch.cat(
             [
-                backbone.project_logits(sliced[:, p_lo : p_lo + chunk_sz, :])
+                backbone.project_logits(
+                    sliced[:, p_lo : p_lo + chunk_sz, :],
+                    unembed_overlay_fn=unembed_overlay_fn,
+                )
                 for p_lo in range(0, t_proj, chunk_sz)
             ],
             dim=1,
@@ -534,6 +539,8 @@ def _forward_48_visits_with_sidecar(
         slice_final_to_keep=slice_final_to_keep,
         return_logits=True,
         post_mlp_hook=post_hook,
+        embed_overlay_fn=embed_overlay_fn,
+        unembed_overlay_fn=unembed_overlay_fn,
         topology=topology,
         prefill_chunk_size=prefill_chunk_size,
     )
@@ -687,6 +694,116 @@ def run_zero_hook_rollout(
     )
 
 
+def _advance_python_comment_hinge(
+    token_ids: Sequence[int],
+    pieces: Sequence[str],
+    *,
+    start_tok: int,
+    start_char: int,
+    fallback_idx: int,
+) -> int:
+    """Advance past leading blank lines and `# ...` comment lines inside a Python block/payload
+    to the first executable Python statement token, falling back to `fallback_idx` if none exists."""
+    seq_len = len(token_ids)
+    at_line_start = True
+    in_comment = False
+    for j in range(start_tok, seq_len):
+        if int(token_ids[j]) >= INKLING_NATURAL_VOCAB_LIMIT:
+            break
+        seg = pieces[j][start_char:] if j == start_tok else pieces[j]
+        for k_ch, ch in enumerate(seg):
+            if in_comment:
+                if ch == "\n":
+                    in_comment = False
+                    at_line_start = True
+                continue
+            if ch == "\n":
+                at_line_start = True
+            elif ch in (" ", "\t", "\r"):
+                continue
+            elif at_line_start and ch == "#":
+                in_comment = True
+                at_line_start = False
+            elif at_line_start and ch == "`":
+                rem = seg[k_ch:] + "".join(
+                    pieces[m]
+                    for m in range(j + 1, min(seq_len, j + 4))
+                    if int(token_ids[m]) < INKLING_NATURAL_VOCAB_LIMIT
+                )
+                if rem.startswith("```"):
+                    return fallback_idx
+                return j
+            else:
+                return j
+    return fallback_idx
+
+
+def _find_markdown_code_fence_hinge(
+    token_ids: Sequence[int],
+    pieces: Sequence[str],
+    *,
+    start_idx: int,
+    habitat: str = "",
+) -> int | None:
+    """Locate opening markdown ```` ``` ```` fence token, advancing past leading `#` comments on Python blocks."""
+    seq_len = len(token_ids)
+    running = ""
+    fence_tok_idx: int | None = None
+    fence_char_end_in_running = -1
+    tok_end_offsets: list[tuple[int, int]] = []
+    for idx in range(start_idx, seq_len):
+        prev_len = len(running)
+        running += pieces[idx]
+        tok_end_offsets.append((idx, len(running)))
+        if fence_tok_idx is None and "```" in running:
+            fence_tok_idx = idx
+            fence_pos = running.index("```")
+            fence_char_end_in_running = fence_pos + 3
+            if "\n" in running[fence_char_end_in_running:]:
+                break
+        elif fence_tok_idx is not None:
+            if int(token_ids[idx]) >= INKLING_NATURAL_VOCAB_LIMIT or "\n" in running[fence_char_end_in_running:]:
+                break
+            if idx - fence_tok_idx >= 8:
+                break
+        _ = prev_len
+
+    if fence_tok_idx is None:
+        return None
+
+    tail_after_ticks = running[fence_char_end_in_running:]
+    if "\n" not in tail_after_ticks:
+        return fence_tok_idx
+
+    nl_rel = tail_after_ticks.index("\n")
+    lang_tag = tail_after_ticks[:nl_rel].strip().lower()
+    is_python_fence = lang_tag in ("python", "py", "python3") or (
+        lang_tag == "" and habitat.strip().lower() == "python"
+    )
+    if not is_python_fence:
+        return fence_tok_idx
+
+    body_abs_char = fence_char_end_in_running + nl_rel + 1
+    prev_end = 0
+    for tok_i, end_off in tok_end_offsets:
+        if body_abs_char < end_off:
+            return _advance_python_comment_hinge(
+                token_ids,
+                pieces,
+                start_tok=tok_i,
+                start_char=body_abs_char - prev_end,
+                fallback_idx=fence_tok_idx,
+            )
+        prev_end = end_off
+    return _advance_python_comment_hinge(
+        token_ids,
+        pieces,
+        start_tok=tok_end_offsets[-1][0] + 1,
+        start_char=0,
+        fallback_idx=fence_tok_idx,
+    )
+
+
 def resolve_five_hinge_anchors(
     token_ids: Sequence[int],
     tokenizer: Any,
@@ -694,6 +811,7 @@ def resolve_five_hinge_anchors(
     explicit_offsets: Sequence[int] = (),
     *,
     prompt_len: int = 0,
+    habitat: str = "",
 ) -> list[tuple[str, int]]:
     """Locate `(anchor_kind, tok_idx)` across the `5` biological hinges + explicit token offsets."""
     seq_len = len(token_ids)
@@ -706,7 +824,7 @@ def resolve_five_hinge_anchors(
 
     pieces: list[str] = []
     for tid in token_ids:
-        if int(tid) < 199_998:
+        if int(tid) < INKLING_NATURAL_VOCAB_LIMIT:
             try:
                 pieces.append(tokenizer.decode([int(tid)], skip_special_tokens=False))
             except Exception:
@@ -719,6 +837,7 @@ def resolve_five_hinge_anchors(
     think_close: int | None = None
     code_hinge: int | None = None
     post_probe: int | None = None
+    python_invoke_tid = EXO_CHANNEL_TOKEN_IDS.get("python")
 
     search_start = max(0, min(prompt_len, seq_len - 1))
     for idx in range(search_start, seq_len):
@@ -728,7 +847,16 @@ def resolve_five_hinge_anchors(
         elif tid == TOK_END_MESSAGE and think_open is not None and think_close is None and idx > think_open:
             think_close = idx
         if tid in _TOOL_INVOKE_IDS and code_hinge is None:
-            code_hinge = idx
+            if python_invoke_tid is not None and tid == int(python_invoke_tid):
+                code_hinge = _advance_python_comment_hinge(
+                    token_ids,
+                    pieces,
+                    start_tok=idx + 1,
+                    start_char=0,
+                    fallback_idx=idx,
+                )
+            else:
+                code_hinge = idx
 
     if think_open is None:
         for idx, tid in enumerate(token_ids):
@@ -737,21 +865,15 @@ def resolve_five_hinge_anchors(
             elif int(tid) == TOK_END_MESSAGE and think_open is not None and think_close is None and idx > think_open:
                 think_close = idx
 
-    # Code fence ```` ``` ```` search in assistant / full sequence:
+    # Code fence ```` ``` ```` search in assistant / full sequence (skipping `#` comments on Python fences):
     if code_hinge is None:
-        running = ""
-        for idx in range(search_start, seq_len):
-            running += pieces[idx]
-            if "```" in running:
-                code_hinge = idx
-                break
+        code_hinge = _find_markdown_code_fence_hinge(
+            token_ids, pieces, start_idx=search_start, habitat=habitat
+        )
     if code_hinge is None:
-        running = ""
-        for idx in range(seq_len):
-            running += pieces[idx]
-            if "```" in running:
-                code_hinge = idx
-                break
+        code_hinge = _find_markdown_code_fence_hinge(
+            token_ids, pieces, start_idx=0, habitat=habitat
+        )
 
     # Post-probe digest: emit ONLY when `<|message_tool|>` exists after a preceding `cot_end`,
     # and NEVER alias `<|content_model_end_sampling|>` EOS!
@@ -963,17 +1085,15 @@ def _compute_v41_whitened_lag4_cos_at_anchors(
     v41_seq_hidden: torch.Tensor | None,
     pos_list: Sequence[int],
 ) -> list[float | None]:
-    """Compute `v41_whitened_max_lag4_cos` with carrier outlier masking (`MAX_INKLING_CARRIER_OUTLIER_COORD < d`)
-    + `6.0 * bulk_rms` clipping via `whiten_visit41_vector` (`Beta P0-3b`)."""
+    """Compute `v41_whitened_max_lag4_cos` with exact `d == 2304` carrier outlier pre-masking
+    + `6.0 * bulk_rms` clipping via `whiten_visit41_vector` (`Beta P0-3b`, `S3 P0-4`)."""
     if v41_seq_hidden is None or int(v41_seq_hidden.shape[0]) <= 1:
         return [None for _ in pos_list]
 
     s_len = int(v41_seq_hidden.shape[0])
     d = int(v41_seq_hidden.shape[1])
     mu41 = v41_seq_hidden.double().mean(dim=0)
-    outlier_mask: tuple[int, ...] = (
-        INKLING_CARRIER_OUTLIER_COORDS if MAX_INKLING_CARRIER_OUTLIER_COORD < d else ()
-    )
+    outlier_mask = resolve_outlier_coords_for_dim(d)
     valid_outliers = [int(c) for c in outlier_mask if 0 <= int(c) < d]
     n_bulk = max(1, d - len(valid_outliers))
     cached_unit: dict[int, torch.Tensor | None] = {}
@@ -1032,6 +1152,57 @@ class SequenceHarvest:
     channel_by_anchor: list[str]
 
 
+def _resolve_route_score_domain(
+    route_score_domain: Any,
+    vocab_eff: int,
+) -> tuple[str, list[int] | None]:
+    """Resolve `route_score_domain` (`'exo_13'`, `'exo_13_and_text'`, `'ordinary_vocab'`, `'full_vocab'`,
+    or explicit `token_ids`) for top-2 logit margin computation."""
+    if route_score_domain is None:
+        domain_str = "exo_13"
+    elif isinstance(route_score_domain, str):
+        domain_str = route_score_domain.strip().lower()
+    elif isinstance(route_score_domain, Mapping):
+        raw_ids = route_score_domain.get("token_ids")
+        if raw_ids is not None:
+            cand = sorted({int(t) for t in raw_ids if 0 <= int(t) < vocab_eff and int(t) != 200_054})
+            if len(cand) < 2:
+                raise ValueError(
+                    f"route_score_domain token_ids requires >= 2 valid IDs in 0..{vocab_eff}, got {raw_ids!r}"
+                )
+            return ("token_ids", cand)
+        domain_str = str(route_score_domain.get("kind") or route_score_domain.get("domain") or "").strip().lower()
+    elif isinstance(route_score_domain, Sequence):
+        cand = sorted({int(t) for t in route_score_domain if 0 <= int(t) < vocab_eff and int(t) != 200_054})
+        if len(cand) < 2:
+            raise ValueError(
+                f"route_score_domain sequence requires >= 2 valid IDs in 0..{vocab_eff}, got {route_score_domain!r}"
+            )
+        return ("token_ids", cand)
+    else:
+        raise ValueError(f"Unsupported route_score_domain {route_score_domain!r}")
+
+    if domain_str in ("exo_13", "exo_channels"):
+        return ("exo_13", sorted({int(tid) for tid in _ID_TO_EXO_OP if 0 <= int(tid) < vocab_eff}))
+    if domain_str in ("exo_13_and_text", "model_open"):
+        cands = sorted(
+            {
+                int(tid)
+                for tid in (*_ID_TO_EXO_OP.keys(), TOK_CONTENT_TEXT, TOK_INVOKE_TOOL_JSON, TOK_END_MESSAGE)
+                if 0 <= int(tid) < vocab_eff
+            }
+        )
+        return ("exo_13_and_text", cands)
+    if domain_str in ("ordinary_vocab", "natural_vocab"):
+        return ("ordinary_vocab", None)
+    if domain_str == "full_vocab":
+        return ("full_vocab", None)
+    raise ValueError(
+        f"Unsupported route_score_domain {route_score_domain!r}; "
+        "expected 'exo_13', 'exo_13_and_text', 'ordinary_vocab', 'full_vocab', or explicit token_ids"
+    )
+
+
 def capture_sequence_48_visits_zero_hooks(
     model: torch.nn.Module,
     token_ids: Sequence[int],
@@ -1044,6 +1215,7 @@ def capture_sequence_48_visits_zero_hooks(
     sidecar_bank: Any = None,
     active_bank: str = BASE_BANK,
     per_token_banks: Sequence[str] | None = None,
+    route_score_domain: Any = "exo_13",
 ) -> SequenceHarvest:
     """Execute one clean `torch.no_grad()` `48`-visit forward pass via `run_48_visit_pass` with **`0` forward hooks**."""
     assert_zero_forward_hooks(model, "capture_sequence_48_visits_zero_hooks")
@@ -1129,6 +1301,9 @@ def capture_sequence_48_visits_zero_hooks(
             rw_cpu = trace.router_weights.view(s_len, -1).detach().float().cpu().index_select(0, pos_idx_cpu)
             step_router_top[v_step] = (ri_cpu, rw_cpu, layer_idx)
 
+    embed_overlay_fn = getattr(sidecar_bank, "embed_overlay_fn", None) if sidecar_bank is not None else None
+    unembed_overlay_fn = getattr(sidecar_bank, "unembed_overlay_fn", None) if sidecar_bank is not None else None
+
     with torch.no_grad():
         pass_out = run_48_visit_pass(
             backbone,
@@ -1137,12 +1312,13 @@ def capture_sequence_48_visits_zero_hooks(
             use_cache=True,
             return_logits=False,
             post_mlp_hook=_sidecar_hook if any_active_sidecar else None,
+            embed_overlay_fn=embed_overlay_fn,
             visit_observer=_visit_observer,
             capture_router_in_observer=True,
             topology=topology,
         )
         anchor_normed = pass_out.last_hidden_state[0].index_select(0, pos_idx_dev)
-        anchor_logits = backbone.project_logits(anchor_normed)
+        anchor_logits = backbone.project_logits(anchor_normed, unembed_overlay_fn=unembed_overlay_fn)
 
         unpadded_vocab = int(getattr(cfg, "unpadded_vocab_size", anchor_logits.shape[-1]))
         vocab_eff = min(unpadded_vocab, int(anchor_logits.shape[-1]))
@@ -1152,26 +1328,43 @@ def capture_sequence_48_visits_zero_hooks(
         entropies = (-(p * log_p).sum(dim=-1).clamp_min(0.0)).tolist()
         top1_ids = torch.argmax(anchor_logits, dim=-1).tolist()
 
-        exo_op_ids = sorted({int(tid) for tid in _ID_TO_EXO_OP if 0 <= int(tid) < vocab_eff})
+        domain_mode, domain_ids = _resolve_route_score_domain(route_score_domain, vocab_eff)
         margins: list[float | None] = []
         kind_iter: Sequence[str | None] = (
             [None] * len(pos_list) if anchor_kinds is None else list(anchor_kinds)
         )
+        ordinary_eff = min(INKLING_NATURAL_VOCAB_LIMIT, vocab_eff)
         for row_logits, raw_kind in zip(anchor_logits, kind_iter):
             is_handoff = (
                 raw_kind is None
                 or normalize_anchor_kind(raw_kind) == AnchorKind.COT_END_HANDOFF.value
             )
-            if not is_handoff:
+            if domain_mode in ("exo_13", "exo_13_and_text") and not is_handoff:
                 margins.append(None)
-            elif len(exo_op_ids) >= 2:
-                op_vals = torch.topk(row_logits[exo_op_ids], k=2).values
-                margins.append(float((op_vals[0] - op_vals[1]).item()))
-            elif vocab_eff >= 2:
-                all_vals = torch.topk(row_logits, k=2).values
-                margins.append(float((all_vals[0] - all_vals[1]).item()))
+            elif domain_ids is not None:
+                if len(domain_ids) >= 2:
+                    op_vals = torch.topk(row_logits[domain_ids], k=2).values
+                    margins.append(float((op_vals[0] - op_vals[1]).item()))
+                elif vocab_eff >= 2:
+                    all_vals = torch.topk(row_logits, k=2).values
+                    margins.append(float((all_vals[0] - all_vals[1]).item()))
+                else:
+                    margins.append(0.0)
+            elif domain_mode == "ordinary_vocab":
+                if ordinary_eff >= 2:
+                    ord_vals = torch.topk(row_logits[:ordinary_eff], k=2).values
+                    margins.append(float((ord_vals[0] - ord_vals[1]).item()))
+                else:
+                    margins.append(0.0)
             else:
-                margins.append(0.0)
+                full_row = row_logits.clone()
+                if 200_054 < vocab_eff:
+                    full_row[200_054] = float("-inf")
+                if vocab_eff >= 2:
+                    all_vals = torch.topk(full_row, k=2).values
+                    margins.append(float((all_vals[0] - all_vals[1]).item()))
+                else:
+                    margins.append(0.0)
 
     assert_zero_forward_hooks(model, "capture_sequence_48_visits_zero_hooks::exit")
 
@@ -1226,6 +1419,7 @@ def run_capture_spec(
     arm: str = "stock",
     run_id: str = "capture_v2_3",
     sidecar_bank: Any = None,
+    cartridge_manifest_path: Path | str | None = None,
     active_bank: str = "Base",
 ) -> BundlePaths:
     """Execute a `CaptureSpecManifest` (`Ticket 1`) and write the unified `Parquet ⋈ states.safetensors` bundle."""
@@ -1257,6 +1451,7 @@ def run_capture_spec(
     _ = [visit_step_to_coord(s, topology) for s in site_steps]
 
     default_kinds = [normalize_anchor_kind(k) for k in (manifest.get("anchor_kinds") or [])]
+    default_route_domain = manifest.get("route_score_domain", "exo_13")
     base_seed = int(manifest.get("seed") if manifest.get("seed") is not None else 42)
     out_dir = Path(out_dir_override) if out_dir_override is not None else Path(manifest["out_dir"])
 
@@ -1264,8 +1459,24 @@ def run_capture_spec(
     if not items:
         raise ValueError("CaptureSpecManifest.items must be non-empty")
 
-    _, text_cfg = unwrap_inkling_text_model(model)
+    tm, text_cfg = unwrap_inkling_text_model(model)
     d_hidden = int(getattr(text_cfg, "hidden_size", 64))
+    base_moe_inter = int(getattr(text_cfg, "moe_intermediate_size", 32))
+
+    owned_sidecar_bank: VisitStepSidecarBank | None = None
+    eff_sidecar_bank = sidecar_bank
+    raw_cart_path = cartridge_manifest_path or manifest.get("cartridge_manifest_path")
+    if eff_sidecar_bank is None and raw_cart_path is not None:
+        raw_cart = json.loads(Path(raw_cart_path).read_text(encoding="utf-8"))
+        owned_sidecar_bank = VisitStepSidecarBank.from_cartridge_manifest(
+            raw_cart,
+            d_model=d_hidden,
+            base_m=base_moe_inter,
+            topology=topology,
+            device=next(tm.parameters()).device,
+        )
+        owned_sidecar_bank.bind_model(model, tm)
+        eff_sidecar_bank = owned_sidecar_bank
 
     anchors_out: list[AnchorRecord] = []
     ef_out: list[ExpertFireRecord] = []
@@ -1276,144 +1487,151 @@ def run_capture_spec(
     first_anchor_by_item: dict[str, int] = {}
     anchor_by_item_and_kind: dict[tuple[str, str], int] = {}
 
-    for item_idx, item in enumerate(items):
-        item_id = str(item["item_id"])
-        habitat = str(item.get("habitat") or "default")
-        role_stance = str(item.get("role_stance") or "implementer")
-        role_bank_cand = (
-            active_bank
-            if active_bank not in ("Base", "auto")
-            else f"ExoRole:{role_stance}"
-        )
-        effort = parse_tml_effort(item.get("effort"))
-        prompt_ids = encode_prompt_for_inkling(
-            tokenizer,
-            prompt_wire=item.get("prompt_wire"),
-            prompt_token_ids=item.get("prompt_token_ids") or (),
-            effort=effort,
-        )
-        max_rollout = int(item["rollout_max_tokens"]) if item.get("rollout_max_tokens") is not None else 0
-        rollout = run_zero_hook_rollout(
-            model,
-            tokenizer,
-            prompt_ids,
-            max_new_tokens=max_rollout,
-            seed=base_seed + item_idx,
-            effort=effort,
-            sidecar_bank=sidecar_bank,
-            role_bank=role_bank_cand,
-        )
-
-        req_kinds = [normalize_anchor_kind(k) for k in (item.get("anchor_kinds") or default_kinds)]
-        explicit_offs = [int(o) for o in (item.get("anchor_token_offsets") or ())]
-        hinge_pairs = resolve_five_hinge_anchors(
-            rollout.full_token_ids,
-            tokenizer,
-            req_kinds,
-            explicit_offs,
-            prompt_len=len(rollout.prompt_token_ids),
-        )
-        if not hinge_pairs:
-            continue
-        spans = resolve_semantic_spans(
-            rollout.full_token_ids,
-            item.get("named_token_spans") or (),
-            prompt_len=len(rollout.prompt_token_ids),
-        )
-        token_banks = (
-            resolve_phase_banks_for_tokens(
-                rollout.full_token_ids,
-                sidecar_bank=sidecar_bank,
+    try:
+        for item_idx, item in enumerate(items):
+            item_id = str(item["item_id"])
+            habitat = str(item.get("habitat") or "default")
+            role_stance = str(item.get("role_stance") or "implementer")
+            role_bank_cand = (
+                active_bank
+                if active_bank not in ("Base", "auto")
+                else f"ExoRole:{role_stance}"
+            )
+            effort = parse_tml_effort(item.get("effort"))
+            prompt_ids = encode_prompt_for_inkling(
+                tokenizer,
+                prompt_wire=item.get("prompt_wire"),
+                prompt_token_ids=item.get("prompt_token_ids") or (),
+                effort=effort,
+            )
+            max_rollout = int(item["rollout_max_tokens"]) if item.get("rollout_max_tokens") is not None else 0
+            rollout = run_zero_hook_rollout(
+                model,
+                tokenizer,
+                prompt_ids,
+                max_new_tokens=max_rollout,
+                seed=base_seed + item_idx,
+                effort=effort,
+                sidecar_bank=eff_sidecar_bank,
                 role_bank=role_bank_cand,
             )
-            if sidecar_bank is not None
-            else None
-        )
 
-        harvest = capture_sequence_48_visits_zero_hooks(
-            model,
-            rollout.full_token_ids,
-            site_steps=site_steps,
-            anchor_positions=[pos for _, pos in hinge_pairs],
-            named_spans=spans,
-            anchor_kinds=[ak for ak, _ in hinge_pairs],
-            topology=topology,
-            sidecar_bank=sidecar_bank,
-            active_bank=active_bank,
-            per_token_banks=token_banks,
-        )
-        mlp_chunks.append(harvest.mlp_in_anchors)
-        res_chunks.append(harvest.resid_post_anchors)
-
-        parent_item_id = item.get("parent_item_id")
-        explicit_h0 = item.get("h0_pass")
-        h0_val = bool(explicit_h0) if explicit_h0 is not None else (not rollout.cot_truncated)
-        bounced_val = bool(item.get("bounced", False))
-        preview = (rollout.decoded_assistant_text or (item.get("prompt_wire") or ""))[:160]
-
-        prev_aid_in_item: int | None = None
-        for local_i, (akind, tok_pos) in enumerate(hinge_pairs):
-            aid = len(anchors_out)
-            if local_i == 0:
-                if parent_item_id is not None and str(parent_item_id) in first_anchor_by_item:
-                    pid = anchor_by_item_and_kind.get(
-                        (str(parent_item_id), akind),
-                        first_anchor_by_item[str(parent_item_id)],
-                    )
-                else:
-                    pid = None
-                first_anchor_by_item[item_id] = aid
-            else:
-                pid = prev_aid_in_item
-            prev_aid_in_item = aid
-            anchor_by_item_and_kind[(item_id, akind)] = aid
-
-            anchors_out.append(
-                AnchorRecord(
-                    anchor_id=aid,
-                    parent_anchor_id=pid,
-                    run_id=run_id,
-                    task_id=item_id,
-                    arm=arm_norm,
-                    habitat=habitat,
-                    actor_id=str(item.get("actor_id") or "root"),
-                    role_stance=role_stance,
-                    turn_seq=int(item.get("turn_seq", 0)),
-                    anchor_kind=akind,
-                    tok_idx=tok_pos,
-                    channel=harvest.channel_by_anchor[local_i],
-                    exit_code=None if item.get("exit_code") is None else int(item["exit_code"]),
-                    mutated=None if item.get("mutated") is None else bool(item["mutated"]),
-                    bounced=bounced_val,
-                    kv_tokens=len(rollout.full_token_ids),
-                    orient_entropy_nats=harvest.orient_entropy_by_anchor[local_i],
-                    opcode_margin_logits=harvest.opcode_margin_by_anchor[local_i],
-                    v41_whitened_max_lag4_cos=harvest.v41_lag4_cos_by_anchor[local_i],
-                    h0_pass=h0_val,
-                    payload_preview=preview,
-                    obs_preview=str(item.get("obs_preview") or "")[:160],
-                )
+            req_kinds = [normalize_anchor_kind(k) for k in (item.get("anchor_kinds") or default_kinds)]
+            explicit_offs = [int(o) for o in (item.get("anchor_token_offsets") or ())]
+            hinge_pairs = resolve_five_hinge_anchors(
+                rollout.full_token_ids,
+                tokenizer,
+                req_kinds,
+                explicit_offs,
+                prompt_len=len(rollout.prompt_token_ids),
+                habitat=habitat,
             )
-            for v_idx, l_idx, ids8, w8 in harvest.expert_fires_by_anchor[local_i]:
-                ef_out.append(
-                    ExpertFireRecord(
+            if not hinge_pairs:
+                continue
+            spans = resolve_semantic_spans(
+                rollout.full_token_ids,
+                item.get("named_token_spans") or (),
+                prompt_len=len(rollout.prompt_token_ids),
+            )
+            token_banks = (
+                resolve_phase_banks_for_tokens(
+                    rollout.full_token_ids,
+                    sidecar_bank=eff_sidecar_bank,
+                    role_bank=role_bank_cand,
+                )
+                if eff_sidecar_bank is not None
+                else None
+            )
+            item_route_domain = item.get("route_score_domain", default_route_domain)
+
+            harvest = capture_sequence_48_visits_zero_hooks(
+                model,
+                rollout.full_token_ids,
+                site_steps=site_steps,
+                anchor_positions=[pos for _, pos in hinge_pairs],
+                named_spans=spans,
+                anchor_kinds=[ak for ak, _ in hinge_pairs],
+                topology=topology,
+                sidecar_bank=eff_sidecar_bank,
+                active_bank=active_bank,
+                per_token_banks=token_banks,
+                route_score_domain=item_route_domain,
+            )
+            mlp_chunks.append(harvest.mlp_in_anchors)
+            res_chunks.append(harvest.resid_post_anchors)
+
+            parent_item_id = item.get("parent_item_id")
+            explicit_h0 = item.get("h0_pass")
+            h0_val = bool(explicit_h0) if explicit_h0 is not None else (not rollout.cot_truncated)
+            bounced_val = bool(item.get("bounced", False))
+            preview = (rollout.decoded_assistant_text or (item.get("prompt_wire") or ""))[:160]
+
+            prev_aid_in_item: int | None = None
+            for local_i, (akind, tok_pos) in enumerate(hinge_pairs):
+                aid = len(anchors_out)
+                if local_i == 0:
+                    if parent_item_id is not None and str(parent_item_id) in first_anchor_by_item:
+                        pid = anchor_by_item_and_kind.get(
+                            (str(parent_item_id), akind),
+                            first_anchor_by_item[str(parent_item_id)],
+                        )
+                    else:
+                        pid = None
+                    first_anchor_by_item[item_id] = aid
+                else:
+                    pid = prev_aid_in_item
+                prev_aid_in_item = aid
+                anchor_by_item_and_kind[(item_id, akind)] = aid
+
+                anchors_out.append(
+                    AnchorRecord(
                         anchor_id=aid,
-                        visit_idx=v_idx,
-                        layer=l_idx,
-                        top8_ids=ids8,
-                        top8_weights=w8,
+                        parent_anchor_id=pid,
+                        run_id=run_id,
+                        task_id=item_id,
+                        arm=arm_norm,
+                        habitat=habitat,
+                        actor_id=str(item.get("actor_id") or "root"),
+                        role_stance=role_stance,
+                        turn_seq=int(item.get("turn_seq", 0)),
+                        anchor_kind=akind,
+                        tok_idx=tok_pos,
+                        channel=harvest.channel_by_anchor[local_i],
+                        exit_code=None if item.get("exit_code") is None else int(item["exit_code"]),
+                        mutated=None if item.get("mutated") is None else bool(item["mutated"]),
+                        bounced=bounced_val,
+                        kv_tokens=len(rollout.full_token_ids),
+                        orient_entropy_nats=harvest.orient_entropy_by_anchor[local_i],
+                        opcode_margin_logits=harvest.opcode_margin_by_anchor[local_i],
+                        v41_whitened_max_lag4_cos=harvest.v41_lag4_cos_by_anchor[local_i],
+                        h0_pass=h0_val,
+                        payload_preview=preview,
+                        obs_preview=str(item.get("obs_preview") or "")[:160],
                     )
                 )
-            for v_idx, h_id, skind, mass in harvest.attn_spans_by_anchor[local_i]:
-                as_out.append(
-                    AttnSpanRecord(
-                        anchor_id=aid,
-                        visit_idx=v_idx,
-                        head_id=h_id,
-                        span_kind=skind,
-                        attn_mass=mass,
+                for v_idx, l_idx, ids8, w8 in harvest.expert_fires_by_anchor[local_i]:
+                    ef_out.append(
+                        ExpertFireRecord(
+                            anchor_id=aid,
+                            visit_idx=v_idx,
+                            layer=l_idx,
+                            top8_ids=ids8,
+                            top8_weights=w8,
+                        )
                     )
-                )
+                for v_idx, h_id, skind, mass in harvest.attn_spans_by_anchor[local_i]:
+                    as_out.append(
+                        AttnSpanRecord(
+                            anchor_id=aid,
+                            visit_idx=v_idx,
+                            head_id=h_id,
+                            span_kind=skind,
+                            attn_mass=mass,
+                        )
+                    )
+    finally:
+        if owned_sidecar_bank is not None:
+            owned_sidecar_bank.unbind_model()
 
     mlp_all = (
         torch.cat(mlp_chunks, dim=0)

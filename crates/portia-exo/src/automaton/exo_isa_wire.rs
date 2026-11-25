@@ -85,7 +85,8 @@ fn default_plan_header_for_channel(channel: ExoChannel) -> Option<&'static str> 
     }
 }
 
-/// Live context and uncommitted-edit telemetry rendered into the `ExoChannel::Fold` HUD (`D6`).
+/// Live context, uncommitted-edit, and `L23` neglected-clause telemetry rendered into the
+/// `ExoChannel::Fold` HUD (`D5`, `D6`).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct FoldHudTelemetry<'a> {
     pub context_tree: Option<&'a ContextTree>,
@@ -93,10 +94,12 @@ pub struct FoldHudTelemetry<'a> {
     pub collapsible_turns: u32,
     pub uncommitted_dirty_paths: &'a [WorkspaceRelPath],
     pub dirty_base_rev_short: Option<&'a str>,
+    pub neglected_clause_indices: &'a [usize],
 }
 
 /// Format the live `[kv=...]` HUD banner injected on `ExoChannel::Fold` (`PostPlanPrefill`),
-/// appending `dirty@{rev}=[path1, path2]` whenever `uncommitted_dirty_paths` is non-empty (`D6`).
+/// appending `dirty@{rev}=[path1, path2]` whenever `uncommitted_dirty_paths` is non-empty (`D6`)
+/// and `neglected_clauses=[c0, ...]` when `L23` goal-clause attention drops (`D5`).
 #[must_use]
 pub fn format_fold_kv_hud(
     context_tree: Option<&ContextTree>,
@@ -104,6 +107,26 @@ pub fn format_fold_kv_hud(
     collapsible_turns: u32,
     uncommitted_dirty_paths: &[WorkspaceRelPath],
     dirty_base_rev_short: Option<&str>,
+) -> String {
+    format_fold_kv_hud_with_clauses(
+        context_tree,
+        turns_elapsed,
+        collapsible_turns,
+        uncommitted_dirty_paths,
+        dirty_base_rev_short,
+        &[],
+    )
+}
+
+/// Format the live `[kv=...]` HUD banner with optional `neglected_clause_indices` (`D5`, `D6`).
+#[must_use]
+pub fn format_fold_kv_hud_with_clauses(
+    context_tree: Option<&ContextTree>,
+    turns_elapsed: u32,
+    collapsible_turns: u32,
+    uncommitted_dirty_paths: &[WorkspaceRelPath],
+    dirty_base_rev_short: Option<&str>,
+    neglected_clause_indices: &[usize],
 ) -> String {
     let dirty_suffix = if uncommitted_dirty_paths.is_empty() {
         String::new()
@@ -118,6 +141,16 @@ pub fn format_fold_kv_hud(
             .collect::<Vec<_>>()
             .join(", ");
         format!(" dirty@{rev}=[{joined}]")
+    };
+    let clause_suffix = if neglected_clause_indices.is_empty() {
+        String::new()
+    } else {
+        let joined = neglected_clause_indices
+            .iter()
+            .map(|idx| format!("c{idx}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(" neglected_clauses=[{joined}]")
     };
 
     match context_tree {
@@ -141,21 +174,40 @@ pub fn format_fold_kv_hud(
                 _ => "none".to_string(),
             };
             format!(
-                "[kv={total_tokens} turns={turns_desc} collapsible={collapsible_turns}{dirty_suffix}]\n"
+                "[kv={total_tokens} turns={turns_desc} collapsible={collapsible_turns}{dirty_suffix}{clause_suffix}]\n"
             )
         }
         None => format!(
-            "[kv=live turns_elapsed={turns_elapsed} collapsible={collapsible_turns}{dirty_suffix}]\n"
+            "[kv=live turns_elapsed={turns_elapsed} collapsible={collapsible_turns}{dirty_suffix}{clause_suffix}]\n"
         ),
     }
 }
 
 /// Lower `legal` into per-opcode [`ExoIsaBranchSpec`] descriptors with optional live `[kv=...]`
-/// HUD telemetry (including `dirty@{rev}=[...]` uncommitted-edit awareness) injected onto `ExoChannel::Fold`.
+/// HUD telemetry (including `dirty@{rev}=[...]` uncommitted-edit awareness and `L23` neglected
+/// goal-clause indices) injected onto `ExoChannel::Fold`.
 pub fn build_exo_isa_branches_with_hud(
     legal: &LegalExoChannelSet,
     arm_visit41_deflator: bool,
     fold_hud_context: Option<FoldHudTelemetry<'_>>,
+) -> Result<Vec<ExoIsaBranchSpec>, HarnessInternalError> {
+    build_exo_isa_branches_with_budgets(
+        legal,
+        arm_visit41_deflator,
+        fold_hud_context,
+        DEFAULT_MAX_PLAN_GEAR_TOKENS,
+        DEFAULT_MAX_TOOL_PAYLOAD_TOKENS,
+    )
+}
+
+/// Lower `legal` into per-opcode [`ExoIsaBranchSpec`] descriptors with explicit per-span token
+/// budgets from `RunResourceProfile`.
+pub fn build_exo_isa_branches_with_budgets(
+    legal: &LegalExoChannelSet,
+    arm_visit41_deflator: bool,
+    fold_hud_context: Option<FoldHudTelemetry<'_>>,
+    max_plan_tokens: usize,
+    max_payload_tokens: usize,
 ) -> Result<Vec<ExoIsaBranchSpec>, HarnessInternalError> {
     if legal.is_empty() {
         return Err(HarnessInternalError::SchemaLowering {
@@ -163,6 +215,8 @@ pub fn build_exo_isa_branches_with_hud(
         });
     }
 
+    let eff_plan = max_plan_tokens.max(1);
+    let eff_payload = max_payload_tokens.max(1);
     let mut branches = Vec::with_capacity(legal.len());
     for channel in legal.iter() {
         let payload_grammar = cached_exo_channel_grammar(channel)?;
@@ -171,16 +225,17 @@ pub fn build_exo_isa_branches_with_hud(
             default_plan_header_for_channel(channel).map(|hdr| ExoPlanGearShiftSpec {
                 plan_bank: CartridgeBank::ExoPlan(channel),
                 section_header_markdown: hdr.to_string(),
-                max_plan_tokens: DEFAULT_MAX_PLAN_GEAR_TOKENS,
+                max_plan_tokens: eff_plan,
                 arm_visit41_deflator: arm_for_channel,
             });
         let prefill_hud_text = (channel == ExoChannel::Fold).then(|| match fold_hud_context {
-            Some(hud) => format_fold_kv_hud(
+            Some(hud) => format_fold_kv_hud_with_clauses(
                 hud.context_tree,
                 hud.turns_elapsed,
                 hud.collapsible_turns,
                 hud.uncommitted_dirty_paths,
                 hud.dirty_base_rev_short,
+                hud.neglected_clause_indices,
             ),
             None => format_fold_kv_hud(None, 1, 1, &[], None),
         });
@@ -189,7 +244,7 @@ pub fn build_exo_isa_branches_with_hud(
             plan_gear_shift,
             payload_bank: CartridgeBank::ExoPayload(channel),
             payload_grammar,
-            max_payload_tokens: DEFAULT_MAX_TOOL_PAYLOAD_TOKENS,
+            max_payload_tokens: eff_payload,
             prefill_hud_text,
         });
     }

@@ -1,7 +1,9 @@
-//! Runtime `artifacts/<cartridge>.json` discovery and lightweight `WireCartridgeManifestJson`
-//! slot-topology probe (`0` compile-time `env!("CARGO_MANIFEST_DIR")` paths).
+//! Runtime `artifacts/<cartridge>.json` discovery and lightweight `WireCartridgeManifestJson` /
+//! `WireSiteCartridgeManifestJson` (`LoopSiteCoord` `"22"` & `"17@2"`) slot-topology probe
+//! (`0` compile-time `env!("CARGO_MANIFEST_DIR")` paths).
 
 use portia_compiler::wire::WireCartridgeHeader;
+use portia_core::LoopSiteCoord;
 use portia_runtime::resolve_explicit_cartridge_against_roots;
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -88,7 +90,9 @@ pub struct SlotSpanProbe {
     pub w_down: serde::de::IgnoredAny,
 }
 
-/// Lightweight `WireCartridgeManifestJson` topology header & bank-slot coordinate probe.
+/// Lightweight `WireCartridgeManifestJson` & `WireSiteCartridgeManifestJson` topology header
+/// and bank-slot coordinate probe supporting both bare layer keys (`"22"`) and recurrent
+/// loop-visit site keys (`"17@2"`).
 #[derive(Debug, Clone, Deserialize)]
 pub struct CartridgeTopologyProbe {
     #[serde(default)]
@@ -101,6 +105,12 @@ pub struct CartridgeTopologyProbe {
     pub widened_slots: Option<usize>,
     #[serde(default)]
     pub banks: BTreeMap<String, BTreeMap<String, Vec<SlotSpanProbe>>>,
+    #[serde(default)]
+    pub permanent_static: BTreeMap<String, Vec<SlotSpanProbe>>,
+}
+
+fn parse_site_coord(raw_key: &str) -> Option<LoopSiteCoord> {
+    raw_key.parse::<LoopSiteCoord>().ok()
 }
 
 impl CartridgeTopologyProbe {
@@ -114,40 +124,71 @@ impl CartridgeTopologyProbe {
             .filter(|s| !s.is_empty())
     }
 
+    /// Resolve the highest-site `OrientTrunk` (or `ExoRole:*` fallback) [`LoopSiteCoord`] and
+    /// `[slot_lo, slot_hi)` range across layer-keyed and `"layer@visit"` site-keyed manifests.
     #[must_use]
-    pub fn orient_layer_and_range(&self) -> Option<(usize, (usize, usize))> {
-        let orient_layers = self.banks.get("OrientTrunk")?;
-        let mut best: Option<(usize, usize, usize)> = None;
-        for (l_str, entries) in orient_layers {
-            let Ok(layer_idx) = l_str.parse::<usize>() else {
-                continue;
-            };
-            if let (Some(lo), Some(hi)) = (
-                entries.iter().map(|e| e.slot_lo).min(),
-                entries.iter().map(|e| e.slot_hi).max(),
-            ) {
-                if best.is_none_or(|(prev_l, _, _)| layer_idx >= prev_l) {
-                    best = Some((layer_idx, lo, hi));
+    pub fn orient_site_and_range(&self) -> Option<(LoopSiteCoord, (usize, usize))> {
+        let mut best: Option<(LoopSiteCoord, usize, usize)> = None;
+        let consider_map = |site_map: &BTreeMap<String, Vec<SlotSpanProbe>>,
+                            best: &mut Option<(LoopSiteCoord, usize, usize)>| {
+            for (coord_str, entries) in site_map {
+                let Some(site) = parse_site_coord(coord_str) else {
+                    continue;
+                };
+                if let (Some(lo), Some(hi)) = (
+                    entries.iter().map(|e| e.slot_lo).min(),
+                    entries.iter().map(|e| e.slot_hi).max(),
+                ) {
+                    match best {
+                        Some((prev_site, prev_lo, prev_hi)) if *prev_site == site => {
+                            *prev_lo = (*prev_lo).min(lo);
+                            *prev_hi = (*prev_hi).max(hi);
+                        }
+                        Some((prev_site, _, _)) if site < *prev_site => {}
+                        _ => *best = Some((site, lo, hi)),
+                    }
+                }
+            }
+        };
+
+        if let Some(orient_sites) = self.banks.get("OrientTrunk") {
+            consider_map(orient_sites, &mut best);
+        } else {
+            for (bank_key, site_map) in &self.banks {
+                if bank_key.starts_with("ExoRole:") {
+                    consider_map(site_map, &mut best);
                 }
             }
         }
-        best.map(|(l, lo, hi)| (l, (lo, hi)))
+        best.map(|(site, lo, hi)| (site, (lo, hi)))
     }
 
     #[must_use]
-    pub fn payload_layer_ranges(&self) -> Vec<(usize, usize, usize)> {
-        let mut by_layer: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
-        for (bank_key, layer_map) in &self.banks {
-            if !bank_key.starts_with("ModePayload:") && !bank_key.starts_with("ModePlan:") {
+    pub fn orient_layer_and_range(&self) -> Option<(usize, (usize, usize))> {
+        self.orient_site_and_range()
+            .map(|(site, range)| (site.layer.0, range))
+    }
+
+    /// Coalesce `[slot_lo, slot_hi)` ranges per [`LoopSiteCoord`] (`"28"`, `"17@2"`, `"23"`)
+    /// across `ModePayload:*`, `ModePlan:*`, `ExoPayload:*`, and `ExoPlan:*` banks.
+    #[must_use]
+    pub fn payload_site_ranges(&self) -> Vec<(LoopSiteCoord, usize, usize)> {
+        let mut by_site: BTreeMap<LoopSiteCoord, (usize, usize)> = BTreeMap::new();
+        for (bank_key, site_map) in &self.banks {
+            if !bank_key.starts_with("ModePayload:")
+                && !bank_key.starts_with("ModePlan:")
+                && !bank_key.starts_with("ExoPayload:")
+                && !bank_key.starts_with("ExoPlan:")
+            {
                 continue;
             }
-            for (l_str, entries) in layer_map {
-                let Ok(layer_idx) = l_str.parse::<usize>() else {
+            for (coord_str, entries) in site_map {
+                let Some(site) = parse_site_coord(coord_str) else {
                     continue;
                 };
                 for entry in entries {
-                    by_layer
-                        .entry(layer_idx)
+                    by_site
+                        .entry(site)
                         .and_modify(|(lo, hi)| {
                             *lo = (*lo).min(entry.slot_lo);
                             *hi = (*hi).max(entry.slot_hi);
@@ -156,9 +197,51 @@ impl CartridgeTopologyProbe {
                 }
             }
         }
+        by_site
+            .into_iter()
+            .map(|(site, (lo, hi))| (site, lo, hi))
+            .collect()
+    }
+
+    #[must_use]
+    pub fn payload_layer_ranges(&self) -> Vec<(usize, usize, usize)> {
+        let mut by_layer: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
+        for (site, lo, hi) in self.payload_site_ranges() {
+            by_layer
+                .entry(site.layer.0)
+                .and_modify(|(prev_lo, prev_hi)| {
+                    *prev_lo = (*prev_lo).min(lo);
+                    *prev_hi = (*prev_hi).max(hi);
+                })
+                .or_insert((lo, hi));
+        }
         by_layer
             .into_iter()
-            .map(|(l, (lo, hi))| (l, lo, hi))
+            .map(|(layer, (lo, hi))| (layer, lo, hi))
+            .collect()
+    }
+
+    /// Coalesce `[slot_lo, slot_hi)` ranges per [`LoopSiteCoord`] in `permanent_static`.
+    #[must_use]
+    pub fn permanent_static_site_ranges(&self) -> Vec<(LoopSiteCoord, usize, usize)> {
+        let mut by_site: BTreeMap<LoopSiteCoord, (usize, usize)> = BTreeMap::new();
+        for (coord_str, entries) in &self.permanent_static {
+            let Some(site) = parse_site_coord(coord_str) else {
+                continue;
+            };
+            for entry in entries {
+                by_site
+                    .entry(site)
+                    .and_modify(|(lo, hi)| {
+                        *lo = (*lo).min(entry.slot_lo);
+                        *hi = (*hi).max(entry.slot_hi);
+                    })
+                    .or_insert((entry.slot_lo, entry.slot_hi));
+            }
+        }
+        by_site
+            .into_iter()
+            .map(|(site, (lo, hi))| (site, lo, hi))
             .collect()
     }
 }

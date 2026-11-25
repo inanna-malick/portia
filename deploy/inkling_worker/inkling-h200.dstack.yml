@@ -10,6 +10,7 @@ env:
   - HF_XET_HIGH_PERFORMANCE=1
   - PORTIA_DTYPE=bfloat16
   - PORTIA_BLOB_DIR=/workspace/portia_blobs
+  - PORTIA_REQUIRE_CAUSAL_CONV1D=1
   - PORTIA_SELF_TERMINATE_RUNPOD=1
   - PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
   - TORCHINDUCTOR_FX_GRAPH_CACHE=1
@@ -29,8 +30,8 @@ commands:
     --blob-dir /workspace/portia_blobs
     --http-host 127.0.0.1
     --http-port 18880
-    --idle-shutdown-secs 900
-    --max-wall-secs 7200
+    --idle-shutdown-secs 2700
+    --max-wall-secs 28800
 
 # Automatically forwards remote 127.0.0.1:18880 -> local localhost:18880 while `dstack apply` stays attached.
 # IMPORTANT: Do NOT pass `-d` / `--detach` to `dstack apply`; `dstack 0.22.8` disables localhost port forwarding in detach mode.
@@ -45,7 +46,7 @@ backends:
   - runpod
 
 max_price: 5.60
-max_duration: 2h
+max_duration: 8h
 # Disable dstack SSH-based idle timer (`0s`) so HTTP tunnel traffic is never mistaken for SSH idleness;
-# the worker's own `--idle-shutdown-secs 900` + `--max-wall-secs 7200` dead-man watchdog governs pod teardown.
+# the worker's own `--idle-shutdown-secs 2700` + `--max-wall-secs 28800` soft-drain watchdog governs pod teardown.
 idle_duration: 0s

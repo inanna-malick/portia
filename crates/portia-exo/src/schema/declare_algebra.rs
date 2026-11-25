@@ -2,7 +2,9 @@
 //! JSON and (`#[cfg(any(test, feature = "proptest-support"))]`) key-permuted `proptest` payload
 //! generators.
 
-use super::defs::{ACTOR_ID_PATTERN, TURN_ID_SLUG_PATTERN, WORKSPACE_REL_PATH_PATTERN};
+use super::defs::{
+    is_trivial_verify_cmd, ACTOR_ID_PATTERN, TURN_ID_SLUG_PATTERN, WORKSPACE_REL_PATH_PATTERN,
+};
 use super::{all_exo_tool_schemas, JsonSchemaFrame, ToolSchemaDef};
 use crate::types::TurnId;
 use portia_core::exo::{ExoChannel, EXO_TOOL_DECLARE_XML};
@@ -419,6 +421,21 @@ pub fn sample_permuted_tool_wire_json(
                             }
                         }
                     }
+                    if let Some(vc_i) = properties.iter().position(|p| p.name == "verify_cmd") {
+                        if let SampledJsonNode::Array(ref mut items) = vals[vc_i] {
+                            let decoded_argv: Vec<String> = items
+                                .iter()
+                                .filter_map(|w| serde_json::from_str::<String>(w).ok())
+                                .collect();
+                            if is_trivial_verify_cmd(&decoded_argv) {
+                                if let Some(first) = items.first_mut() {
+                                    *first = "\"pytest\"".to_string();
+                                } else {
+                                    items.push("\"pytest\"".to_string());
+                                }
+                            }
+                        }
+                    }
 
                     for idx in (1..active_indices.len()).rev() {
                         let pick = (splitmix_next(rng) as usize) % (idx + 1);
@@ -456,7 +473,7 @@ pub fn sample_permuted_tool_wire_json(
     let mut rng = seed;
     let body = sampler(&mut rng, hostile_pool).into_wire();
     if splitmix_next(&mut rng) & 1 == 1 {
-        format!(" {body} ")
+        format!(" {body}")
     } else {
         body
     }

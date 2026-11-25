@@ -78,7 +78,7 @@ impl ShadowEpistemicOracle {
     }
 
     fn expected_can_fork(&self) -> bool {
-        self.expected_can_edit_or_commit() && !self.posture.is_dirty()
+        self.expected_can_edit_or_commit()
     }
 
     fn expected_can_msg_subagent(&self) -> bool {
@@ -135,9 +135,27 @@ fn arb_transition_event() -> BoxedStrategy<ExoTransitionEvent> {
                 }
             }
         ),
+        2 => (any::<bool>(), any::<bool>(), any::<bool>()).prop_map(
+            |(exit_ok, tracked_tree_mutated_during_cmd, tracked_diff_nonempty_vs_base)| {
+                ExoTransitionEvent::ExploratoryBashCompleted {
+                    exit_ok,
+                    tracked_tree_mutated_during_cmd,
+                    tracked_diff_nonempty_vs_base,
+                }
+            }
+        ),
         3 => (any::<bool>(), any::<bool>(), any::<bool>()).prop_map(
             |(exit_ok, tracked_tree_mutated_during_cmd, tracked_diff_nonempty_vs_base)| {
                 ExoTransitionEvent::PythonCompleted {
+                    exit_ok,
+                    tracked_tree_mutated_during_cmd,
+                    tracked_diff_nonempty_vs_base,
+                }
+            }
+        ),
+        2 => (any::<bool>(), any::<bool>(), any::<bool>()).prop_map(
+            |(exit_ok, tracked_tree_mutated_during_cmd, tracked_diff_nonempty_vs_base)| {
+                ExoTransitionEvent::ExploratoryPythonCompleted {
                     exit_ok,
                     tracked_tree_mutated_during_cmd,
                     tracked_diff_nonempty_vs_base,
@@ -216,7 +234,7 @@ fn episode_state_coalgebra_freeform_turn0_visit41_and_pending_replay_are_exact()
     assert!(!legal_t0.contains(ExoChannel::Rewind));
 
     // Turn 0 (`turns_elapsed == 0`) seals Fold & Rewind even if counters are synthetic > 0,
-    // and dirty postures (`DirtyUnverified | DirtyCheckFailed`) seal Fork & Respond:
+    // and dirty postures seal Respond while keeping Fork open for 0-owned-path `Reviewer` forks:
     let synthetic_t0 = ExoEpistemicState {
         turns_elapsed: 0,
         collapsible_turns: 2,
@@ -227,7 +245,7 @@ fn episode_state_coalgebra_freeform_turn0_visit41_and_pending_replay_are_exact()
     let legal_syn_t0 = legal_channels(&synthetic_t0);
     assert!(!legal_syn_t0.contains(ExoChannel::Fold));
     assert!(!legal_syn_t0.contains(ExoChannel::Rewind));
-    assert!(!legal_syn_t0.contains(ExoChannel::Fork));
+    assert!(legal_syn_t0.contains(ExoChannel::Fork));
     assert!(!legal_syn_t0.contains(ExoChannel::Respond));
 
     assert_eq!(
@@ -259,7 +277,7 @@ fn episode_state_coalgebra_freeform_turn0_visit41_and_pending_replay_are_exact()
     let ok_chunk = ok_obs.format_wire_chunk().expect("ok wire chunk");
     assert_eq!(
         ok_chunk.as_str(),
-        "<|message_tool|>fold<|content_text|>folded 3 turns<|end_message|>"
+        "<|message_tool|><|content_text|>[t0 op=fold kv=0]\nfolded 3 turns<|end_message|>"
     );
 
     let goal_bpe = encode_ascii_bytes("fix bug").unwrap();
@@ -295,22 +313,17 @@ fn episode_state_coalgebra_freeform_turn0_visit41_and_pending_replay_are_exact()
         rut_cosine_threshold: Some(0.85),
         ..Visit41DeflationWireSpec::default()
     };
-    let mut ep_state = ExoEpisodeState {
-        epistemic: ExoEpistemicState {
+    let mut ep_state = ExoEpisodeState::new(
+        ExoEpistemicState {
             posture: WorktreePosture::VerifiedDiff,
             turns_elapsed: 3,
             consecutive_check_failures: 2,
             ..ExoEpistemicState::default()
         },
-        context_tree: tree,
-        effort: TmlReasoningEffort::XHigh099,
-        strip_completed_thinking_from_kv: false,
-        visit41_deflator_template: Some(deflator_template.clone()),
-        force_visit41_deflator: false,
-        clause_token_spans: Vec::new(),
-        uncommitted_dirty_paths: Vec::new(),
-        dirty_base_rev_short: None,
-    };
+        tree,
+    );
+    ep_state.effort = TmlReasoningEffort::XHigh099;
+    ep_state.visit41_deflator_template = Some(deflator_template.clone());
 
     let spec = ep_state.open_turn_spec(3).expect("open_turn_spec");
     assert_eq!(spec.orient_bank, CartridgeBank::OrientTrunk);
@@ -975,6 +988,37 @@ proptest! {
                             shadow.consecutive_check_failures = 0;
                         } else {
                             shadow.consecutive_check_failures += 1;
+                        }
+                        if *tracked_tree_mutated_during_cmd {
+                            shadow.mutation_epoch += 1;
+                        }
+                        shadow.turns_elapsed += 1;
+                        shadow.collapsible_turns += 1;
+                        shadow.consecutive_folds = 0;
+                        shadow.pending_kv_rollback = false;
+                        state = next;
+                    }
+                }
+                ExoTransitionEvent::ExploratoryBashCompleted {
+                    tracked_tree_mutated_during_cmd,
+                    tracked_diff_nonempty_vs_base,
+                    ..
+                }
+                | ExoTransitionEvent::ExploratoryPythonCompleted {
+                    tracked_tree_mutated_during_cmd,
+                    tracked_diff_nonempty_vs_base,
+                    ..
+                } => {
+                    if shadow.access_mode == SessionAccessMode::ReadOnly {
+                        prop_assert!(res.is_err());
+                    } else {
+                        let next = res.expect("Exploratory Bash/Python legal in ReadWrite");
+                        if !*tracked_diff_nonempty_vs_base {
+                            shadow.posture = WorktreePosture::Clean;
+                        } else if *tracked_tree_mutated_during_cmd
+                            || shadow.posture == WorktreePosture::Clean
+                        {
+                            shadow.posture = WorktreePosture::DirtyUnverified;
                         }
                         if *tracked_tree_mutated_during_cmd {
                             shadow.mutation_epoch += 1;

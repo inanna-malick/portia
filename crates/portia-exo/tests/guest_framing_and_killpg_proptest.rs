@@ -622,22 +622,30 @@ async fn stateful_python_repl_persists_globals_scrubs_cuda_and_recovers_after_ki
     let ws = tmp.path().join("ws");
     std::fs::create_dir_all(ws.join("src")).expect("mkdir src");
     std::fs::write(
-        ws.join("src/helper_mod.py"),
+        ws.join("helper_mod.py"),
         b"def triple(val: int) -> int:\n    return val * 3\n",
     )
     .expect("write helper_mod.py");
+    // Trap file proving `<ws>/src` is NOT unconditionally injected onto `PYTHONPATH` (`src/types.py`
+    // must never shadow stdlib `types`!).
+    std::fs::write(
+        ws.join("src/types.py"),
+        b"raise RuntimeError('src/types.py shadowed stdlib types!')\n",
+    )
+    .expect("write trap src/types.py");
 
     let client = ContainerGuestClient::spawn_local_guest_process(&guest_bin_path(), &ws)
         .await
         .expect("spawn guest");
 
-    // 1. Turn 1 on `root`: import from `<ws>/src`, verify CUDA scrub, bind `acc = 42`, tail-eval `acc`.
+    // 1. Turn 1 on `root`: import from `<ws>`, verify stdlib `types` is unshadowed, verify CUDA scrub, bind `acc = 42`.
     let r1 = client
         .exec_guest_op(GuestOp::PythonRepl(GuestPythonReplRequest {
             actor_id: ActorId::root(),
             cwd: ".".to_string(),
             source: concat!(
-                "import os, helper_mod\n",
+                "import os, types, helper_mod\n",
+                "assert hasattr(types, 'SimpleNamespace')\n",
                 "acc = helper_mod.triple(14)\n",
                 "cuda_vis = os.environ.get('CUDA_VISIBLE_DEVICES')\n",
                 "cuda_leaks = [k for k in os.environ if k.startswith(('CUDA_', 'NVIDIA_', 'PYTORCH_CUDA_')) and k != 'CUDA_VISIBLE_DEVICES']\n",

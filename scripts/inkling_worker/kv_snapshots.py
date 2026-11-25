@@ -16,13 +16,21 @@ from worker_common.banks import (
     visit_to_cache_idx,
 )
 from worker_common.inkling_loop_pass import (
-    VisitCallContext,
-    execute_visit_subblocks,
     prepare_sync_free_inkling_cache,
-    run_48_visit_pass,
 )
 
 INKLING_COLLAR_TOKENS: int = 4
+
+
+def _is_commit_snapshot_id(snapshot_id: str) -> bool:
+    """Auto-detect sealed `Commit` checkpoints (`commit*`, `*:commit*`, `*_commit`, `*/commit*`)."""
+    low = str(snapshot_id).strip().lower()
+    return (
+        low.startswith("commit")
+        or ":commit" in low
+        or low.endswith("_commit")
+        or "/commit" in low
+    )
 
 
 def create_inkling_loop_cache(
@@ -309,7 +317,7 @@ def _restore_snapshot_tensor_to_device(
 
 @dataclass(slots=True)
 class TurnBoundarySnapshot:
-    """CPU-offloaded KV lengths, `40` SWA ring buffers, `8` Global KV slices, and `192` `ShortConv` states."""
+    """CPU-offloaded KV lengths, `40` SWA ring buffers, optional `8` Global KV slices (`omit_kv=True` default), and `192` `ShortConv` states."""
 
     snapshot_id: str
     seq_len: int
@@ -322,6 +330,8 @@ class TurnBoundarySnapshot:
     role_bank: str = "Base"
     visit41_turn_history: tuple[torch.Tensor, ...] = ()
     origin_device: str = "cpu"
+    omit_kv: bool = True
+    pinned: bool = False
 
 
 class TurnBoundarySnapshotStore:
@@ -465,8 +475,68 @@ class TurnBoundarySnapshotStore:
                     if (v_cpu := _offload_snapshot_tensor_to_cpu(v, pin_memory=self.pin_memory, sync_cuda=False)) is not None
                 ),
                 origin_device=str(snap.origin_device),
+                omit_kv=bool(snap.omit_kv),
+                pinned=bool(snap.pinned),
             )
         return out
+
+    def pin_snapshot(self, snapshot_id: str) -> bool:
+        """Pin an existing snapshot (e.g. a sealed `Commit` checkpoint) against LRU eviction."""
+        snap = self._snapshots.get(str(snapshot_id).strip())
+        if snap is None:
+            return False
+        snap.pinned = True
+        return True
+
+    def unpin_snapshot(self, snapshot_id: str) -> bool:
+        """Unpin a previously pinned snapshot so it becomes eligible for bounded LRU eviction."""
+        snap = self._snapshots.get(str(snapshot_id).strip())
+        if snap is None:
+            return False
+        snap.pinned = False
+        return True
+
+    def pinned_snapshot_ids(self) -> tuple[str, ...]:
+        """Return snapshot IDs currently protected against LRU eviction."""
+        return tuple(sid for sid, snap in self._snapshots.items() if snap.pinned)
+
+    def can_restore_in_place(self, snap: TurnBoundarySnapshot, cache_state: Any) -> bool:
+        """Return True if `snap` can be restored onto `cache_state` without re-prefilling Global KV."""
+        if snap.seq_len == 0 or not snap.omit_kv:
+            return True
+        cache = getattr(cache_state, "cache", cache_state)
+        if cache is None or len(getattr(cache, "layers", ())) != self.topology.total_visit_steps:
+            return False
+        if hasattr(cache_state, "role_bank") and str(cache_state.role_bank) != str(snap.role_bank):
+            return False
+        if hasattr(cache_state, "session_token_ids") and snap.session_token_ids:
+            live_ids = getattr(cache_state, "session_token_ids", ())
+            if len(live_ids) < snap.seq_len:
+                return False
+            if tuple(live_ids[: snap.seq_len]) != snap.session_token_ids[: snap.seq_len]:
+                return False
+        if hasattr(cache_state, "session_token_banks") and snap.session_token_banks:
+            live_banks = getattr(cache_state, "session_token_banks", ())
+            if len(live_banks) < snap.seq_len:
+                return False
+            if tuple(live_banks[: snap.seq_len]) != snap.session_token_banks[: snap.seq_len]:
+                return False
+        for v_step in range(self.topology.total_visit_steps):
+            c_idx = visit_to_cache_idx(v_step, self.topology)
+            layer = cache.layers[c_idx]
+            if getattr(layer, "is_sliding", False):
+                continue
+            _, _, is_init = snap.global_kv_views.get(v_step, (None, None, False))
+            if is_init:
+                if (
+                    not getattr(layer, "is_initialized", False)
+                    or layer.keys is None
+                    or layer.values is None
+                    or int(layer.keys.shape[-2]) < snap.seq_len
+                    or int(layer.values.shape[-2]) < snap.seq_len
+                ):
+                    return False
+        return True
 
     def _build_snapshot_object(
         self,
@@ -476,6 +546,8 @@ class TurnBoundarySnapshotStore:
         last_logits: Any = None,
         session_token_ids: list[int] | tuple[int, ...] = (),
         session_token_banks: list[str] | tuple[str, ...] = (),
+        omit_kv: bool = True,
+        pinned: bool = False,
     ) -> TurnBoundarySnapshot:
         cache = getattr(cache_state, "cache", cache_state)
         origin_dev = _infer_cache_state_device(cache_state, self.target_device)
@@ -516,6 +588,8 @@ class TurnBoundarySnapshotStore:
                 role_bank=saved_role,
                 visit41_turn_history=saved_v41_hist,
                 origin_device=str(origin_dev),
+                omit_kv=bool(omit_kv),
+                pinned=bool(pinned),
             )
 
         enforce_no_record_past(cache)
@@ -537,6 +611,8 @@ class TurnBoundarySnapshotStore:
                 k_cl = _stage(layer.keys) if (is_init and layer.keys is not None) else None
                 v_cl = _stage(layer.values) if (is_init and layer.values is not None) else None
                 swa_rings[v_step] = (k_cl, v_cl, int(getattr(layer, "cumulative_length", seq_len)), is_init)
+            elif omit_kv:
+                global_kv_views[v_step] = (None, None, is_init)
             else:
                 k_view = _stage(layer.keys[:, :, :seq_len, :]) if (is_init and layer.keys is not None) else None
                 v_view = _stage(layer.values[:, :, :seq_len, :]) if (is_init and layer.values is not None) else None
@@ -569,11 +645,18 @@ class TurnBoundarySnapshotStore:
             role_bank=saved_role,
             visit41_turn_history=saved_v41_hist,
             origin_device=str(origin_dev),
+            omit_kv=bool(omit_kv),
+            pinned=bool(pinned),
         )
 
-    def capture_detached_snapshot(self, cache_state: Any) -> TurnBoundarySnapshot:
+    def capture_detached_snapshot(
+        self,
+        cache_state: Any,
+        *,
+        omit_kv: bool = False,
+    ) -> TurnBoundarySnapshot:
         """Capture an offloaded `TurnBoundarySnapshot` without inserting into the user LRU store."""
-        return self._build_snapshot_object("__detached__", cache_state)
+        return self._build_snapshot_object("__detached__", cache_state, omit_kv=omit_kv, pinned=False)
 
     def save_snapshot(
         self,
@@ -583,26 +666,40 @@ class TurnBoundarySnapshotStore:
         last_logits: Any = None,
         session_token_ids: list[int] | tuple[int, ...] = (),
         session_token_banks: list[str] | tuple[str, ...] = (),
+        omit_kv: bool = True,
+        pinned: bool | None = None,
     ) -> TurnBoundarySnapshot:
         sid = str(snapshot_id).strip()
         if not sid:
             raise ValueError("snapshot_id must be non-empty")
+        eff_pinned = _is_commit_snapshot_id(sid) if pinned is None else bool(pinned)
         snap = self._build_snapshot_object(
             sid,
             cache_state,
             last_logits=last_logits,
             session_token_ids=session_token_ids,
             session_token_banks=session_token_banks,
+            omit_kv=omit_kv,
+            pinned=eff_pinned,
         )
         self._insert_bounded(sid, snap)
         return snap
 
     def _insert_bounded(self, sid: str, snap: TurnBoundarySnapshot) -> None:
         if sid in self._snapshots:
+            prev_pinned = self._snapshots[sid].pinned
+            snap.pinned = bool(snap.pinned or prev_pinned)
             self._snapshots.move_to_end(sid)
         self._snapshots[sid] = snap
         while len(self._snapshots) > self.max_snapshots:
-            self._snapshots.popitem(last=False)
+            victim_sid: str | None = None
+            for cand_sid, cand_snap in self._snapshots.items():
+                if not cand_snap.pinned:
+                    victim_sid = cand_sid
+                    break
+            if victim_sid is None:
+                break
+            del self._snapshots[victim_sid]
 
     def _resolve_restore_device(
         self,
@@ -688,9 +785,33 @@ class TurnBoundarySnapshotStore:
             else:
                 k_view, v_view, is_init = snap.global_kv_views[v_step]
                 layer.is_initialized = bool(is_init)
-                if is_init and k_view is not None and v_view is not None:
+                if not is_init:
+                    layer.keys = None
+                    layer.values = None
+                elif k_view is not None and v_view is not None:
                     layer.keys = _restore_snapshot_tensor_to_device(k_view, dev)
                     layer.values = _restore_snapshot_tensor_to_device(v_view, dev)
+                    layer.device = dev
+                elif snap.omit_kv:
+                    if (
+                        layer.keys is None
+                        or layer.values is None
+                        or int(layer.keys.shape[-2]) < snap.seq_len
+                        or int(layer.values.shape[-2]) < snap.seq_len
+                    ):
+                        live_len = 0 if layer.keys is None else int(layer.keys.shape[-2])
+                        raise RuntimeError(
+                            f"Cannot restore omit_kv=True snapshot {snap.snapshot_id!r} "
+                            f"(seq_len={snap.seq_len}) in-place: live global KV length is {live_len}"
+                        )
+                    k_live = layer.keys.narrow(-2, 0, snap.seq_len)
+                    v_live = layer.values.narrow(-2, 0, snap.seq_len)
+                    if k_live.device != dev:
+                        k_live = k_live.to(device=dev, non_blocking=(dev.type == "cuda"))
+                    if v_live.device != dev:
+                        v_live = v_live.to(device=dev, non_blocking=(dev.type == "cuda"))
+                    layer.keys = k_live
+                    layer.values = v_live
                     layer.device = dev
                 else:
                     layer.keys = None
@@ -739,127 +860,3 @@ def coalesce_bank_token_pairs(pairs: list[tuple[str, int]]) -> list[tuple[str, l
         else:
             out.append((bank, [int(tid)]))
     return out
-
-
-def forward_swa_reused_tail_with_selective_global_refresh(
-    engine: Any,
-    slot: Any,
-    tail_pairs: list[tuple[str, int]],
-    old_swa_tail: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]],
-) -> None:
-    """Reuse zero-RoPE SWA `K/V` tensors beyond the `4`-token `ShortConv` collar across the `40` SWA visits
-    while running `SelectiveGlobalRefresh` across the `8` Global hub visits (`v5, 11, 17, 23, 29, 35, 41, 47`)."""
-    from transformers.models.inkling2_loop.modeling_inkling2_loop import (
-        ALL_ATTENTION_FUNCTIONS,
-        eager_attention_forward,
-    )
-
-    if not tail_pairs:
-        return
-    cfg = engine.text_config
-    dtype = next(engine.text_model.parameters()).dtype
-    loop_start = int(cfg.loop_layer_index_start)
-    attn_fn = ALL_ATTENTION_FUNCTIONS.get_interface(
-        getattr(cfg, "_attn_implementation", "eager"), eager_attention_forward
-    )
-
-    runs = coalesce_bank_token_pairs(tail_pairs)
-    offset = 0
-    with torch.no_grad():
-        for bank_key, chunk_ids in runs:
-            s_len = len(chunk_ids)
-            input_ids = torch.tensor([chunk_ids], dtype=torch.long, device=engine.device)
-            cur_offset = offset
-
-            def _attn_reused_or_default(
-                ctx: VisitCallContext,
-                q_in: torch.Tensor,
-                k_in: torch.Tensor,
-                v_in: torch.Tensor,
-                _off: int = cur_offset,
-                _slen: int = s_len,
-            ) -> torch.Tensor:
-                lyr = ctx.decoder_layer
-                c_idx = ctx.cache_layer_idx
-                if (
-                    lyr.attention_type == "sliding_attention"
-                    and ctx.visit_idx < (loop_start - 1)
-                    and ctx.visit_idx in old_swa_tail
-                ):
-                    old_k_all, old_v_all, old_c0, old_c1 = old_swa_tail[ctx.visit_idx]
-                    k_seg = old_k_all[:, :, _off : _off + _slen, :].to(device=engine.device, dtype=dtype)
-                    v_seg = old_v_all[:, :, _off : _off + _slen, :].to(device=engine.device, dtype=dtype)
-                    c_layer = slot.cache.layers[c_idx]
-                    full_k, full_v = slot.cache.update(k_seg, v_seg, c_idx)
-                    if _off + _slen == int(old_k_all.shape[-2]):
-                        for si, saved_ct in ((0, old_c0), (1, old_c1)):
-                            if saved_ct is not None and c_layer.conv_states.get(si) is not None:
-                                c_layer.conv_states[si].copy_(saved_ct.to(device=engine.device))
-
-                    q_st = lyr.self_attn.q_proj(q_in, ctx.position_ids)
-                    pos_bias = lyr.self_attn.relative_position_bias(
-                        q_in, ctx.relative_distance, ctx.position_ids
-                    )
-                    sinks = lyr.self_attn.sink_proj(q_in).transpose(1, 2).unsqueeze(-1)
-                    ao, _ = attn_fn(
-                        lyr.self_attn,
-                        q_st,
-                        full_k,
-                        full_v,
-                        ctx.attention_mask,
-                        dropout=0.0,
-                        scaling=lyr.self_attn.scaling,
-                        sliding_window=lyr.self_attn.sliding_window,
-                        position_bias=pos_bias,
-                        sinks=sinks,
-                    )
-                    attn_out = lyr.self_attn.o_proj(ao.reshape(1, _slen, -1).contiguous(), q_in)
-                else:
-                    attn_out, _ = lyr.self_attn(
-                        hidden_states=q_in,
-                        key_hidden_states=k_in,
-                        value_hidden_states=v_in,
-                        attention_mask=ctx.attention_mask,
-                        relative_distance=ctx.relative_distance,
-                        conv_mask=ctx.conv_mask,
-                        cache=ctx.cache,
-                        cache_offset=ctx.cache_offset,
-                        position_ids=ctx.position_ids,
-                    )
-                return lyr.post_attention_convolution(
-                    attn_out,
-                    cache=ctx.cache,
-                    conv_mask=ctx.conv_mask,
-                    cache_offset=ctx.cache_offset,
-                )
-
-            def _sidecar_hook(
-                v_step: int,
-                _layer_idx: int,
-                post_mlp: torch.Tensor,
-                mlp_in: torch.Tensor,
-                _bk: str = bank_key,
-            ) -> torch.Tensor:
-                return engine.sidecar_bank.apply_visit_step(_bk, v_step, post_mlp, pre_mlp_input=mlp_in)
-
-            out = run_48_visit_pass(
-                engine.model,
-                input_ids,
-                cache=slot.cache,
-                use_cache=True,
-                logits_to_keep=1,
-                return_logits=True,
-                slice_final_to_keep=True,
-                build_hf_masks=True,
-                layer_executor=lambda ctx, _af=_attn_reused_or_default, _sh=_sidecar_hook: execute_visit_subblocks(
-                    ctx,
-                    attn_and_post_conv_fn=_af,
-                    post_mlp_hook=_sh,
-                ),
-                topology=engine.topology,
-            )
-            assert out.logits is not None
-            slot.last_logits = out.logits[0, -1, :].detach().float()
-            slot.session_token_ids.extend(chunk_ids)
-            slot.session_token_banks.extend([bank_key] * s_len)
-            offset += s_len

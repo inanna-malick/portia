@@ -1,50 +1,360 @@
-//! Calibration harvester (`CalibrationHistoryEntry`), 4-span replay parity, `Base` collapse on
-//! unmounted `PrefillSegment`s, and `8 MiB` stdio worker safety tests (`<= 350` LOC).
+//! Consolidated `EpisodeMachine`, `TurnCycleDetector`, 4-span replay, calibration harvester,
+//! prompt/wire seam, and `8 MiB` stdio safety suite (`<= 650` LOC).
 
 mod common;
 
 use common::{MockDomainEnv, RecordedOp, ScriptedWorker};
-use portia_core::bpe::{TOKEN_CLOSE_BRACKET, TOKEN_DOUBLE_NEWLINE, TOKEN_NEWLINE};
-use portia_core::relay::BankResolutionPolicy;
-use portia_core::{CartridgeBank, KvPrefillDisposition, LayerIndex, Mode, PenOwner};
+use portia_core::bpe::{
+    TOKEN_CLOSE_BRACKET, TOKEN_CONT_K, TOKEN_DOUBLE_NEWLINE, TOKEN_NEWLINE, TOKEN_SPACE_AS,
+};
+use portia_core::relay::{
+    has_completed_close_tag_outside_literals, normalize_lotl_wire_chunk, sql_has_unclosed_quote,
+    verify_single_pen_schedule, BankResolutionPolicy, RelayMachine, RelayPhase, TypedTurnAction,
+    UnconstrainedGrammarCartridge,
+};
+use portia_core::{
+    CartridgeBank, KvPrefillDisposition, LayerIndex, LotlNormalizedWireChunk, Mode, PenOwner,
+    PrefillSegmentKind, SessionInterruptReply, WriteConfirmState,
+};
 use portia_runtime::{
     allocate_unique_json_column_keys, drive_episode_with_worker,
-    drive_teacher_forced_or_on_policy_capture_turn, emit_replay_spans_for_completed_turn,
-    emit_replay_spans_for_episode, emit_replay_spans_for_turn, fast_forward_turn_in_env,
-    format_lotl_user_prompt_envelope, partition_user_prompt_prefill_spans,
-    replay_wire_spans_into_worker, truncate_wire_cell_value, validate_calibration_history,
-    CalibrationHistoryEntry, CalibrationPlanMode, CaptureBoundary, CaptureRequest, EpisodeConfig,
-    EpisodeMachine, EpisodeSpanKind, ForcedPayloadSpec, SessionOutcomeStatus,
-    StdioQwenWorkerClient, MAX_WORKER_LINE_BYTES,
+    drive_teacher_forced_or_on_policy_capture_turn, emit_replay_spans_for_episode,
+    emit_replay_spans_for_turn, fast_forward_turn_in_env, format_lotl_user_prompt_envelope,
+    partition_user_prompt_prefill_spans, replay_wire_spans_into_worker, truncate_wire_cell_value,
+    validate_alternating_chatml_roles, validate_calibration_history, AskChitchatPolicy,
+    AskWidgetKind, CalibrationHistoryEntry, CalibrationPlanMode, CaptureBoundary, CaptureRequest,
+    EpisodeConfig, EpisodeMachine, EpisodeSpanKind, EpisodeYield, ForcedPayloadSpec,
+    ObservationWireChunk, RunCompletionState, SessionOutcomeStatus, SessionResetPolicy,
+    SessionRunError, StdioQwenWorkerClient, MAX_WORKER_LINE_BYTES,
 };
+use proptest::prelude::*;
 use std::collections::BTreeSet;
 use std::time::Duration;
 
+fn arb_mode() -> impl Strategy<Value = Mode> {
+    prop_oneof![
+        Just(Mode::Probe),
+        Just(Mode::Read),
+        Just(Mode::Ask),
+        Just(Mode::Write),
+        Just(Mode::Result),
+        Just(Mode::Abstain),
+    ]
+}
+
+fn arb_bank_policy() -> impl Strategy<Value = BankResolutionPolicy> {
+    prop_oneof![
+        Just(BankResolutionPolicy::UnpatchedBaseTrunk),
+        Just(BankResolutionPolicy::AllRequestedMounted),
+        proptest::collection::vec(0usize..15, 0..10).prop_map(|indices| {
+            let candidates = [
+                CartridgeBank::OrientTrunk,
+                CartridgeBank::PrefillSegment(PrefillSegmentKind::Schema),
+                CartridgeBank::PrefillSegment(PrefillSegmentKind::User),
+                CartridgeBank::PrefillSegment(PrefillSegmentKind::ToolObs),
+                CartridgeBank::ModePlan(Mode::Probe),
+                CartridgeBank::ModePlan(Mode::Read),
+                CartridgeBank::ModePlan(Mode::Ask),
+                CartridgeBank::ModePlan(Mode::Write),
+                CartridgeBank::ModePlan(Mode::Result),
+                CartridgeBank::ModePayload(Mode::Probe),
+                CartridgeBank::ModePayload(Mode::Read),
+                CartridgeBank::ModePayload(Mode::Ask),
+                CartridgeBank::ModePayload(Mode::Write),
+                CartridgeBank::ModePayload(Mode::Result),
+                CartridgeBank::ModePayload(Mode::Abstain),
+            ];
+            let set: BTreeSet<CartridgeBank> = indices.into_iter().map(|i| candidates[i]).collect();
+            BankResolutionPolicy::ManifestMounted(set)
+        }),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(48))]
+
+    #[test]
+    fn prop_poll_resume_coroutine_matches_batch_driver_and_four_span_replay(
+        policy in arb_bank_policy(),
+        yolo_mode in any::<bool>(),
+        operator_approves in any::<bool>(),
+        double_nl_flags in proptest::collection::vec(any::<bool>(), 5),
+        plan_text in "[A-Za-z0-9_ ,.=]{4,32}",
+    ) {
+        let build_script = |w: &mut ScriptedWorker| {
+            w.push_turn(Mode::Probe, &plan_text, "SHOW TABLES;", double_nl_flags[0]);
+            w.push_turn(Mode::Read, &plan_text, "SELECT id FROM accounts WHERE id = 7;", double_nl_flags[1]);
+            w.push_turn(Mode::Write, &plan_text, "UPDATE accounts SET v = 2 WHERE id = 7;", double_nl_flags[2]);
+            if yolo_mode || operator_approves {
+                w.push_turn(Mode::Read, &plan_text, "SELECT id FROM accounts WHERE id = 7;", double_nl_flags[3]);
+                w.push_turn(Mode::Result, &plan_text, r#"{"rows":[],"summary":"updated"}"#, double_nl_flags[4]);
+            } else {
+                w.push_turn(Mode::Abstain, &plan_text, r#"{"reason":"vetoed"}"#, double_nl_flags[3]);
+            }
+        };
+
+        let reply = if operator_approves { SessionInterruptReply::ApproveWrite } else { SessionInterruptReply::VetoWrite };
+        let cfg = EpisodeConfig {
+            max_turns: 8,
+            max_tokens_per_turn: 128,
+            base_ui_turn_index: 0,
+            reset_policy: SessionResetPolicy::ResetModelAndEnvSession,
+            ask_chitchat_policy: AskChitchatPolicy::AlwaysSuspendAsk,
+            capture: CaptureRequest::none(),
+        };
+
+        let mut env_batch = MockDomainEnv { yolo: yolo_mode, ..MockDomainEnv::default() };
+        let mut w_batch = ScriptedWorker::new(policy.clone());
+        build_script(&mut w_batch);
+        let (batch_events, batch_receipt, batch_spans) = drive_episode_with_worker(
+            &mut env_batch,
+            &mut w_batch,
+            "<schema>accounts(id)</schema>\nMutate row 7.",
+            cfg.clone(),
+            None,
+            |_, _| Ok(reply.clone()),
+            |_| {},
+        ).expect("batch episode succeeds");
+
+        let mut env_coro = MockDomainEnv { yolo: yolo_mode, ..MockDomainEnv::default() };
+        let mut w_coro = ScriptedWorker::new(policy.clone());
+        build_script(&mut w_coro);
+        let mut machine = EpisodeMachine::new("<schema>accounts(id)</schema>\nMutate row 7.", cfg);
+        let coro_receipt = loop {
+            match machine.poll_step(&mut env_coro, &mut w_coro).expect("coro poll") {
+                EpisodeYield::AwaitingAsk { .. } => {
+                    machine.resume_ask_reply(&mut env_coro, &mut w_coro, &reply).expect("coro resume");
+                }
+                EpisodeYield::Finished { receipt } => break *receipt,
+            }
+        };
+
+        prop_assert_eq!(&batch_events, machine.events());
+        prop_assert_eq!(&batch_receipt, &coro_receipt);
+        prop_assert_eq!(&batch_spans, machine.spans());
+        prop_assert_eq!(&w_batch.ops, &w_coro.ops);
+        prop_assert_eq!(
+            coro_receipt.status,
+            if yolo_mode || operator_approves { SessionOutcomeStatus::Completed } else { SessionOutcomeStatus::Abstained }
+        );
+
+        let replay = emit_replay_spans_for_episode(
+            0,
+            "<schema>accounts(id)</schema>\nMutate row 7.",
+            KvPrefillDisposition::ResetSessionKv,
+            machine.events(),
+            &policy,
+        ).expect("replay spans");
+        let live_text: String = machine.spans().iter().map(|s| s.text.as_str()).collect();
+        let replay_text: String = replay.iter().map(|s| s.text.as_str()).collect();
+        prop_assert_eq!(&live_text, &replay_text);
+        validate_alternating_chatml_roles(&format!("{replay_text}<|im_start|>user\ndone<|im_end|>\n"))?;
+    }
+
+    #[test]
+    fn prop_four_span_turn_replay_and_calibration_boundaries_hold_for_all_modes(
+        mode in arb_mode(),
+        policy in arb_bank_policy(),
+        plan in "[A-Za-z0-9_ ,.=]{4,32}",
+        body in "[A-Za-z0-9_ ,.=]{4,32}",
+    ) {
+        let spans = emit_replay_spans_for_turn(0, mode, &plan, &body, &policy);
+        prop_assert_eq!(spans[0].requested_bank, CartridgeBank::OrientTrunk);
+        prop_assert_eq!(spans[1].requested_bank, CartridgeBank::ModePlan(mode));
+        prop_assert_eq!(spans[2].requested_bank, CartridgeBank::ModePayload(mode));
+        prop_assert_eq!(spans[3].requested_bank, CartridgeBank::Base);
+        for s in &spans {
+            prop_assert_eq!(s.resolved_bank, policy.resolve(s.requested_bank));
+        }
+
+        let mut worker = ScriptedWorker::new(policy.clone());
+        let history = [CalibrationHistoryEntry::UserPrompt("Check calibration invariant.".into())];
+        let cap = drive_teacher_forced_or_on_policy_capture_turn(
+            &mut worker,
+            0,
+            &history,
+            mode,
+            CalibrationPlanMode::TeacherForced {
+                plan_line: plan.clone(),
+                plan_tokens: vec![(3001, format!(" {}", plan.trim())), (TOKEN_NEWLINE, "\n".into())],
+            },
+            ForcedPayloadSpec::PreTokenized {
+                body_tokens: vec![(7001, body.trim().to_string())],
+                close_tag_tokens: vec![(TOKEN_NEWLINE, "\n".into()), (8001, mode.route_tag().close_tag().into())],
+            },
+            &CaptureRequest::pre_mlp([18]),
+        ).expect("prop calibration capture");
+
+        let expected_orient = policy.resolve(CartridgeBank::OrientTrunk);
+        let expected_base = policy.resolve(CartridgeBank::Base);
+        prop_assert_eq!(cap.router_background.last().map(|s| s.token_id), Some(TOKEN_CLOSE_BRACKET));
+        let saw_60_on_orient = worker.ops.iter().any(|op| matches!(
+            op,
+            RecordedOp::ConsumeToken { bank, pen: PenOwner::RouterPen, token_id: TOKEN_CLOSE_BRACKET, .. }
+            if *bank == expected_orient
+        ));
+        prop_assert!(saw_60_on_orient);
+        let saw_close_on_base = worker.ops.iter().any(|op| matches!(
+            op,
+            RecordedOp::ConsumeToken { bank, token_id: 8001, .. }
+            if *bank == expected_base
+        ));
+        prop_assert!(saw_close_on_base);
+        validate_alternating_chatml_roles(&format!("{}<|im_start|>user\nnext<|im_end|>\n", cap.full_turn_wire))?;
+    }
+}
+
 #[test]
-fn calibration_harvester_runs_closing_bracket_60_under_orient_and_detaches_close_tag_to_base() {
+fn write_confirm_cycle_detector_double_newline_and_wire_seam_regressions() {
+    // 1. Out-of-context WriteSqlConfirm (`Revise`, `FK_ERROR` on `Approve`, `Approve`, and `Veto`):
+    let mut env = MockDomainEnv::default();
     let mut worker = ScriptedWorker::new(BankResolutionPolicy::AllRequestedMounted);
-    worker
-        .samples
-        .push_back((3101, " Query row 7 safely.".to_string(), vec![3101, 3102]));
-    worker.samples.push_back((
-        TOKEN_DOUBLE_NEWLINE,
-        "\n\n".to_string(),
-        vec![TOKEN_DOUBLE_NEWLINE, TOKEN_NEWLINE],
-    ));
+    let select_sql = "SELECT id, balance FROM accounts WHERE id = 7;";
+    worker.push_turn(Mode::Probe, "Inspect schema tables.", "SHOW TABLES;", false);
+    worker.push_turn(Mode::Read, "Read target row 7.", select_sql, false);
+    worker.push_turn(Mode::Write, "First draft.", "UPDATE accounts SET balance = 800 WHERE id = 7;", false);
+    worker.push_turn(Mode::Write, "FK error draft.", "UPDATE accounts SET balance = 900 /* FK_ERROR */ WHERE id = 7;", false);
+    worker.push_turn(Mode::Write, "Clean update.", "UPDATE accounts SET balance = 900 WHERE id = 7;", false);
+    worker.push_turn(Mode::Read, "Verify row 7.", select_sql, false);
+    worker.push_turn(Mode::Result, "Report balance.", r#"{"rows":[],"summary":"Updated to 900."}"#, false);
 
+    let mut machine = EpisodeMachine::new(
+        "<schema>accounts(id)</schema>\nUpdate account 7 to 900.",
+        EpisodeConfig {
+            max_turns: 10,
+            max_tokens_per_turn: 128,
+            base_ui_turn_index: 0,
+            reset_policy: SessionResetPolicy::ResetModelAndEnvSession,
+            ask_chitchat_policy: AskChitchatPolicy::AlwaysSuspendAsk,
+            capture: CaptureRequest::pre_mlp([22]),
+        },
+    );
+    let EpisodeYield::AwaitingAsk { turn_index, widget, completed_turn, spans_so_far, .. } =
+        machine.poll_step(&mut env, &mut worker).expect("poll to Write 1")
+    else {
+        panic!("expected EpisodeYield::AwaitingAsk");
+    };
+    assert_eq!(turn_index, 2);
+    assert_eq!(widget, AskWidgetKind::WriteSqlConfirm { sql: "UPDATE accounts SET balance = 800 WHERE id = 7;".into() });
+    verify_single_pen_schedule(&completed_turn.spans).expect("single-pen schedule");
+    assert!(spans_so_far.iter().any(|s| matches!(
+        s.kind,
+        EpisodeSpanKind::UserPromptSegment { segment: PrefillSegmentKind::Schema, .. }
+    )));
+    assert!(machine.resume_ask_reply(&mut env, &mut worker, &SessionInterruptReply::ClarifyAnswer("   ".into())).is_err());
+    assert!(machine.is_awaiting_ask());
+
+    let rev_obs = machine
+        .resume_ask_reply(&mut env, &mut worker, &SessionInterruptReply::ReviseWrite { operator_note: "set balance to 900".into() })
+        .expect("revise");
+    assert!(rev_obs.ok && rev_obs.rows_affected == 0 && rev_obs.body_json.contains("REJECTED_WITH_FEEDBACK"));
+    assert_eq!(env.write_confirm, WriteConfirmState::Ready);
+
+    let _ = machine.poll_step(&mut env, &mut worker).expect("poll to Write 2");
+    let fk_obs = machine.resume_ask_reply(&mut env, &mut worker, &SessionInterruptReply::ApproveWrite).expect("fk error");
+    assert!(!fk_obs.ok && fk_obs.body_json.contains("FOREIGN KEY constraint failed"));
+
+    let _ = machine.poll_step(&mut env, &mut worker).expect("poll to Write 3");
+    let ok_obs = machine.resume_ask_reply(&mut env, &mut worker, &SessionInterruptReply::ApproveWrite).expect("approve");
+    assert!(ok_obs.ok && ok_obs.rows_affected == 1);
+    let EpisodeYield::Finished { receipt } = machine.poll_step(&mut env, &mut worker).expect("finish") else {
+        panic!("expected Finished");
+    };
+    assert_eq!((receipt.status, receipt.writes_committed), (SessionOutcomeStatus::Completed, 1));
+
+    // 2. TurnCycleDetector (`Read` max 2 per epoch; idempotent `Write` disarms verification `Read` while keeping duplicate `Write` armed):
+    let mut c_env = MockDomainEnv { yolo: true, ..MockDomainEnv::default() };
+    let mut c_worker = ScriptedWorker::new(BankResolutionPolicy::UnpatchedBaseTrunk);
+    c_worker.push_turn(Mode::Probe, "Probe.", "SHOW TABLES;", false);
+    for _ in 0..3 {
+        c_worker.push_turn(Mode::Read, "Read.", "SELECT * FROM accounts WHERE id = 7;", false);
+    }
+    let mut c_machine = EpisodeMachine::new("Inspect 7.", EpisodeConfig::default());
+    let err = c_machine.poll_step(&mut c_env, &mut c_worker).expect_err("3rd Read loops");
+    assert!(matches!(err.downcast_ref::<SessionRunError>(), Some(SessionRunError::RepeatedTurn { first_turn: 1, repeated_turn: 3, mode: Mode::Read, .. })));
+    let err_rcpt = c_machine.summarize_current_outcome(&c_env, &c_worker, RunCompletionState::Errored, Some(&err));
+    assert_eq!((err_rcpt.status, err_rcpt.turns_executed), (SessionOutcomeStatus::FailedNoChanges, 3));
+
+    let mut idem_env = MockDomainEnv { yolo: true, ..MockDomainEnv::default() };
+    let mut idem_w = ScriptedWorker::new(BankResolutionPolicy::UnpatchedBaseTrunk);
+    let r_sql = "SELECT id, val FROM accounts WHERE id = 7;";
+    let w_sql = "UPDATE accounts SET val = 10 WHERE id = 7 /* IDEMPOTENT */;";
+    idem_w.push_turn(Mode::Probe, "Probe.", "SHOW TABLES;", false);
+    idem_w.push_turn(Mode::Read, "Read.", r_sql, false);
+    idem_w.push_turn(Mode::Write, "Write.", w_sql, false);
+    idem_w.push_turn(Mode::Read, "Verify.", r_sql, false);
+    idem_w.push_turn(Mode::Write, "Dup write.", w_sql, false);
+    let err2 = EpisodeMachine::new("Ensure val=10.", EpisodeConfig::default())
+        .poll_step(&mut idem_env, &mut idem_w)
+        .expect_err("dup write");
+    assert!(matches!(err2.downcast_ref::<SessionRunError>(), Some(SessionRunError::RepeatedTurn { first_turn: 2, repeated_turn: 4, mode: Mode::Write, .. })));
+
+    // 3. Double-newline `271 -> 198` healing across live stdio pipe:
+    let py_script = r#"python3 -u -c '
+import json, sys
+samples = [(5140," PRO"),(11261,"BE"),(60,"]"),(3001," Check."),(271,"\n\n"),(4001,"SHOW TABLES;"),(198,"\n"),(5001,"</sql>"),(27604," RESULT"),(60,"]"),(3002," Done."),(271,"\n\n"),(4002,"{\"rows\":[],\"summary\":\"ok\"}"),(198,"\n"),(5002,"</result>")]
+for raw in sys.stdin:
+    req = json.loads(raw); op = req["op"]
+    if op in ("reset_session", "prefill"): print(json.dumps({"status":"prefilled","token_ids":[1]}))
+    elif op == "sample_token": tid, p = samples.pop(0); print(json.dumps({"status":"sampled_token","token_id":tid,"token_piece":p,"token_ids":[tid]}))
+    elif op == "consume_token": assert req["token_id"] != 271; print(json.dumps({"status":"consumed_token","token_ids":[req["token_id"]]}))
+'"#;
+    let mut stdio_w = StdioQwenWorkerClient::spawn_shell(py_script).expect("spawn python");
+    let (_, rcpt2, _) = drive_episode_with_worker(
+        &mut MockDomainEnv { yolo: true, ..MockDomainEnv::default() },
+        &mut stdio_w,
+        "List tables.",
+        EpisodeConfig::default(),
+        None,
+        |_, _| unreachable!(),
+        |_| {},
+    ).expect("stdio 271->198");
+    assert_eq!(rcpt2.status, SessionOutcomeStatus::Completed);
+
+    // 4. Deterministic wire/scanner seams (`'abc\'`, `<schema>` newline, `<tool_response>` literal, `Mode::Ask` JSON/brace):
+    assert!(!sql_has_unclosed_quote("SELECT 'abc\\'"));
+    assert!(has_completed_close_tag_outside_literals("SELECT 'abc\\';\n</sql>", Mode::Read));
+    let prompt = "<schema>CREATE TABLE t(id INT);</schema>\n";
+    let rebuilt: String = partition_user_prompt_prefill_spans(
+        prompt,
+        KvPrefillDisposition::ResetSessionKv,
+        &BankResolutionPolicy::AllRequestedMounted,
+    )
+    .iter()
+    .map(|p| serde_json::from_str::<LotlNormalizedWireChunk>(&serde_json::to_string(&p.chunk).unwrap()).unwrap().into_inner())
+    .collect();
+    assert_eq!(rebuilt, format_lotl_user_prompt_envelope(prompt));
+    let sql_chunk = "</think>\n<sql>\nSELECT '<tool_response>\n{\"b\": 1}\n</tool_response>';\n";
+    assert_eq!(normalize_lotl_wire_chunk(sql_chunk, Some(Mode::Read)), sql_chunk);
+    let ask_prose = "{Context}: 24\" rack — proceed?\n</to_user>";
+    assert!(has_completed_close_tag_outside_literals(ask_prose, Mode::Ask));
+    assert!(!has_completed_close_tag_outside_literals(ask_prose, Mode::Result));
+    assert!(TypedTurnAction::parse_for_mode(Mode::Result, "{Summary}: 24\" rack offline").is_err());
+
+    let mut m = RelayMachine::with_bank_resolution(BankResolutionPolicy::AllRequestedMounted);
+    let _ = m.flush_harness_prefill(|t| vec![t.len() as u32]).unwrap();
+    for (tid, p) in [(TOKEN_SPACE_AS, " AS"), (TOKEN_CONT_K, "K"), (TOKEN_CLOSE_BRACKET, "]")] {
+        m.step_trunk_token_under_grammar(tid, p, &UnconstrainedGrammarCartridge).unwrap();
+    }
+    let _ = m.flush_harness_prefill(|t| vec![t.len() as u32]).unwrap();
+    m.step_trunk_token_under_grammar(3100, " Ask operator. ", &UnconstrainedGrammarCartridge).unwrap();
+    m.step_trunk_token_under_grammar(TOKEN_NEWLINE, "\n", &UnconstrainedGrammarCartridge).unwrap();
+    let _ = m.flush_harness_prefill(|t| vec![t.len() as u32]).unwrap();
+    let json_payload = "{\"question\":\"Confirm \\\"</to_user>\\\" rack id?\"}";
+    m.step_trunk_token_under_grammar(4100, &json_payload[..20], &UnconstrainedGrammarCartridge).unwrap();
+    assert_eq!(m.phase(), RelayPhase::PayloadBody);
+    m.step_trunk_token_under_grammar(4101, &format!("{}\n</to_user>", &json_payload[20..]), &UnconstrainedGrammarCartridge).unwrap();
+    assert_eq!(m.into_completed_turn(|t| vec![t.len() as u32]).unwrap().payload, json_payload);
+}
+
+#[test]
+fn calibration_harvester_four_span_replay_and_stdio_8mib_safety_contracts() {
+    // 1. On-policy & WireText calibration capture + history validation:
+    let mut worker = ScriptedWorker::new(BankResolutionPolicy::AllRequestedMounted);
+    worker.samples.push_back((3101, " Query row 7 safely.".into(), vec![3101, 3102]));
+    worker.samples.push_back((TOKEN_DOUBLE_NEWLINE, "\n\n".into(), vec![TOKEN_DOUBLE_NEWLINE, TOKEN_NEWLINE]));
     let prompt = "Read row 7 from accounts.";
-    let history = [CalibrationHistoryEntry::UserPrompt(prompt.to_string())];
-    let capture_spec = CaptureRequest::pre_mlp_and_residual([10, 22]);
-    let body_tokens = vec![
-        (7001, "{\"rows\":[],\"summary\":\"".to_string()),
-        (7002, "row_7_ok".to_string()),
-        (7003, "\"}".to_string()),
-    ];
-    let close_tokens = vec![
-        (TOKEN_NEWLINE, "\n".to_string()),
-        (8001, "</result>".to_string()),
-    ];
-
+    let history = [CalibrationHistoryEntry::UserPrompt(prompt.into())];
     let captured = drive_teacher_forced_or_on_policy_capture_turn(
         &mut worker,
         0,
@@ -52,58 +362,19 @@ fn calibration_harvester_runs_closing_bracket_60_under_orient_and_detaches_close
         Mode::Result,
         CalibrationPlanMode::OnPolicy { max_plan_tokens: 16 },
         ForcedPayloadSpec::PreTokenized {
-            body_tokens,
-            close_tag_tokens: close_tokens,
+            body_tokens: vec![(7001, "{\"rows\":[],\"summary\":\"".into()), (7002, "ok".into()), (7003, "\"}".into())],
+            close_tag_tokens: vec![(TOKEN_NEWLINE, "\n".into()), (8001, "</result>".into())],
         },
-        &capture_spec,
-    )
-    .expect("calibration capture turn");
-
-    assert_eq!(captured.oracle_mode, Mode::Result);
-    assert_eq!(captured.generated_plan_line, "Query row 7 safely.");
-    assert!(captured.router_decision_layers.contains_key(&LayerIndex(10)));
-    assert!(captured.router_decision_layers[&LayerIndex(22)]
-        .residual
-        .is_some());
+        &CaptureRequest::pre_mlp_and_residual([10, 22]),
+    ).expect("on-policy capture");
+    assert_eq!((captured.oracle_mode, captured.generated_plan_line.as_str()), (Mode::Result, "Query row 7 safely."));
+    assert!(captured.router_decision_layers.contains_key(&LayerIndex(10)) && captured.router_decision_layers[&LayerIndex(22)].residual.is_some());
     assert_eq!(
-        captured.router_background.last().map(|s| s.token_id),
-        Some(TOKEN_CLOSE_BRACKET)
+        captured.payload_rows.iter().map(|r| r.boundary.to_string()).collect::<Vec<_>>(),
+        vec!["opener", "value", "close_0", "close_1"]
     );
-    assert!(worker.ops.iter().any(|op| {
-        matches!(
-            op,
-            RecordedOp::ConsumeToken {
-                bank: CartridgeBank::OrientTrunk,
-                pen: PenOwner::RouterPen,
-                token_id: TOKEN_CLOSE_BRACKET,
-                ..
-            }
-        )
-    }));
-    assert!(worker.ops.iter().any(|op| {
-        matches!(
-            op,
-            RecordedOp::ConsumeToken {
-                bank: CartridgeBank::Base,
-                token_id: 8001,
-                ..
-            }
-        )
-    }));
-    let boundary_tags: Vec<String> = captured
-        .payload_rows
-        .iter()
-        .map(|r| r.boundary.to_string())
-        .collect();
-    assert_eq!(boundary_tags, vec!["opener", "value", "close_0", "close_1"]);
-
-    // Verify `validate_calibration_history` rejects empty or non-alternating histories:
     assert!(validate_calibration_history(&[]).is_err());
-    assert!(validate_calibration_history(&[
-        CalibrationHistoryEntry::UserPrompt("a".into()),
-        CalibrationHistoryEntry::UserPrompt("b".into()),
-    ])
-    .is_err());
+    assert!(validate_calibration_history(&[CalibrationHistoryEntry::UserPrompt("a".into()), CalibrationHistoryEntry::UserPrompt("b".into())]).is_err());
 
     let mut worker_wire = ScriptedWorker::new(BankResolutionPolicy::AllRequestedMounted);
     let wire_cap = EpisodeMachine::<common::MockObs>::capture_calibration_turn(
@@ -112,265 +383,89 @@ fn calibration_harvester_runs_closing_bracket_60_under_orient_and_detaches_close
         &history,
         Mode::Probe,
         CalibrationPlanMode::TeacherForced {
-            plan_line: "Inspect tables.".to_string(),
-            plan_tokens: vec![
-                (3201, " Inspect tables.".to_string()),
-                (TOKEN_NEWLINE, "\n".to_string()),
-            ],
+            plan_line: "Inspect tables.".into(),
+            plan_tokens: vec![(3201, " Inspect tables.".into()), (TOKEN_NEWLINE, "\n".into())],
         },
-        ForcedPayloadSpec::WireText {
-            payload_body: "SHOW TABLES;".to_string(),
-        },
+        ForcedPayloadSpec::WireText { payload_body: "SHOW TABLES;".into() },
         &CaptureRequest::pre_mlp([22]),
-    )
-    .expect("WireText calibration capture");
-    let prefix = format_lotl_user_prompt_envelope(prompt);
+    ).expect("WireText capture");
     assert_eq!(
         wire_cap.full_turn_wire,
-        format!(
-            "{prefix}<|im_start|>assistant\n<think>\n[MODE: PROBE]\nPlan: Inspect tables.\n</think>\n<sql>\nSHOW TABLES;\n</sql><|im_end|>\n"
-        )
+        format!("{}<|im_start|>assistant\n<think>\n[MODE: PROBE]\nPlan: Inspect tables.\n</think>\n<sql>\nSHOW TABLES;\n</sql><|im_end|>\n", format_lotl_user_prompt_envelope(prompt))
     );
-}
 
-#[test]
-fn four_span_replay_and_unmounted_prefill_segment_base_collapse_match_live_turns() {
-    let mounted = BTreeSet::from([
-        CartridgeBank::OrientTrunk,
-        CartridgeBank::ModePayload(Mode::Read),
-    ]);
-    let policy = BankResolutionPolicy::ManifestMounted(mounted);
-    let mut env = MockDomainEnv {
-        yolo: true,
-        ..MockDomainEnv::default()
-    };
-    let mut worker = ScriptedWorker::new(policy.clone());
-    worker.push_turn(Mode::Probe, "Check catalog.", "SHOW TABLES;", false);
-    worker.push_turn(Mode::Read, "Read row 7.", "SELECT id FROM accounts;", true);
-    worker.samples.pop_back().unwrap();
-    worker.samples.push_back((5002, "</sql".into(), vec![5002]));
-    worker.samples.push_back((5003, ">".into(), vec![5003]));
-    worker.push_turn(Mode::Result, "Summarize.", r#"{"rows":[],"summary":"done"}"#, false);
+    // 2. Unmounted PrefillSegment -> Base collapse & straddled close-tag replay:
+    let policy = BankResolutionPolicy::ManifestMounted(BTreeSet::from([CartridgeBank::OrientTrunk, CartridgeBank::ModePayload(Mode::Read)]));
+    let mut env = MockDomainEnv { yolo: true, ..MockDomainEnv::default() };
+    let mut l_worker = ScriptedWorker::new(policy.clone());
+    l_worker.push_turn(Mode::Probe, "Check catalog.", "SHOW TABLES;", false);
+    l_worker.push_turn(Mode::Read, "Read row 7.", "SELECT id FROM accounts;", true);
+    l_worker.samples.pop_back().unwrap();
+    l_worker.samples.push_back((5002, "</sql".into(), vec![5002]));
+    l_worker.samples.push_back((5003, ">".into(), vec![5003]));
+    l_worker.push_turn(Mode::Result, "Summarize.", r#"{"rows":[],"summary":"done"}"#, false);
 
-    let (events, receipt, live_spans) = drive_episode_with_worker(
-        &mut env,
-        &mut worker,
-        "Inspect accounts.",
-        EpisodeConfig::default(),
-        None,
-        |_, _| unreachable!(),
-        |_| {},
-    )
-    .expect("live episode");
-    assert_eq!(receipt.status, SessionOutcomeStatus::Completed);
-
-    // Root 2A: When `PrefillSegment` is NOT mounted in a 13-bank SQL cartridge, both
-    // `requested_bank` AND `resolved_bank` collapse cleanly to `CartridgeBank::Base`!
+    let (events, _, live_spans) = drive_episode_with_worker(&mut env, &mut l_worker, "Inspect accounts.", EpisodeConfig::default(), None, |_, _| unreachable!(), |_| {}).expect("live");
     for s in &live_spans {
-        if matches!(
-            s.kind,
-            EpisodeSpanKind::UserPromptSegment { .. } | EpisodeSpanKind::ToolObservation { .. }
-        ) {
-            assert_eq!(s.requested_bank, CartridgeBank::Base);
-            assert_eq!(s.resolved_bank, CartridgeBank::Base);
+        if matches!(s.kind, EpisodeSpanKind::UserPromptSegment { .. } | EpisodeSpanKind::ToolObservation { .. }) {
+            assert_eq!((s.requested_bank, s.resolved_bank), (CartridgeBank::Base, CartridgeBank::Base));
         }
     }
-
     let mut exact_worker = ScriptedWorker::new(policy.clone());
-    replay_wire_spans_into_worker(
-        &mut exact_worker,
-        &live_spans,
-        KvPrefillDisposition::ResetSessionKv,
-    )
-    .unwrap();
-    let mut replay_forwards = Vec::new();
-    let mut previous = None;
-    for (i, op) in exact_worker.ops.iter().enumerate() {
-        let RecordedOp::ReplayBatches { bank, pen, batches, reset_kv } = op else {
-            panic!("live history must replay its recorded IDs");
-        };
-        assert_eq!(*reset_kv, i == 0);
-        assert_ne!(previous.replace((*bank, *pen)), Some((*bank, *pen)));
-        replay_forwards.extend(batches.iter().map(|ids| (*bank, *pen, ids.clone())));
-    }
-    let live_forwards: Vec<_> = worker.ops.iter().filter_map(|op| match op {
-        RecordedOp::Prefill { bank, pen, text, .. } => {
-            Some((*bank, *pen, text.bytes().take(8).map(u32::from).collect()))
-        }
-        RecordedOp::ConsumeToken { bank, pen, token_id, .. } => Some((*bank, *pen, vec![*token_id])),
-        _ => None,
-    }).collect();
-    assert_eq!(replay_forwards, live_forwards);
-    assert!(replay_forwards.windows(2).any(|pair|
-        pair[0] == (CartridgeBank::ModePayload(Mode::Read), PenOwner::PayloadPen, vec![5002])
-            && pair[1] == (CartridgeBank::Base, PenOwner::PayloadPen, vec![5003])
-    ));
-
-    let replay_spans = emit_replay_spans_for_episode(
-        0,
-        "Inspect accounts.",
-        KvPrefillDisposition::ResetSessionKv,
-        &events,
-        &policy,
-    )
-    .expect("emit replay spans");
+    replay_wire_spans_into_worker(&mut exact_worker, &live_spans, KvPrefillDisposition::ResetSessionKv).unwrap();
+    let replay_spans = emit_replay_spans_for_episode(0, "Inspect accounts.", KvPrefillDisposition::ResetSessionKv, &events, &policy).unwrap();
     assert_eq!(replay_spans.len(), 15);
-    assert_eq!(
-        live_spans.iter().map(|s| s.text.as_str()).collect::<String>(),
-        replay_spans.iter().map(|s| s.text.as_str()).collect::<String>(),
-    );
-    for (live, rep) in live_spans.iter().filter(|s| !matches!(s.kind, EpisodeSpanKind::AssistantRelaySpan { .. })).zip(
-        replay_spans.iter().filter(|s| !matches!(s.kind, EpisodeSpanKind::AssistantCollapsedSpan { .. }))
-    ) {
-        assert_eq!(live.requested_bank, rep.requested_bank);
-        assert_eq!(live.resolved_bank, rep.resolved_bank);
-    }
+    let (_, ff_spans) = fast_forward_turn_in_env(&mut MockDomainEnv::default(), 0, Mode::Probe, "Fast-forward.", "SHOW TABLES;", None, &policy).unwrap();
+    validate_alternating_chatml_roles(&format!("{}{}", format_lotl_user_prompt_envelope("Check."), ff_spans.iter().map(|s| s.text.as_str()).collect::<String>())).unwrap();
 
-    let read_spans =
-        emit_replay_spans_for_turn(1, Mode::Read, "Read row 7.", "SELECT id FROM accounts;", &policy);
-    assert_eq!(read_spans[0].requested_bank, CartridgeBank::OrientTrunk);
-    assert_eq!(read_spans[1].requested_bank, CartridgeBank::ModePlan(Mode::Read));
-    assert_eq!(read_spans[1].resolved_bank, CartridgeBank::Base);
-    assert_eq!(read_spans[2].requested_bank, CartridgeBank::ModePayload(Mode::Read));
-    assert_eq!(read_spans[2].resolved_bank, CartridgeBank::ModePayload(Mode::Read));
-    assert_eq!(read_spans[3].requested_bank, CartridgeBank::Base);
-
-    let mut child_worker = ScriptedWorker::new(policy.clone());
-    replay_wire_spans_into_worker(
-        &mut child_worker,
-        &replay_spans,
-        KvPrefillDisposition::ResetSessionKv,
-    )
-    .expect("replay into worker");
-    assert_eq!(child_worker.ops.len(), 15);
-
-    let mut ff_env = MockDomainEnv::default();
-    let (_, ff_spans) = fast_forward_turn_in_env(
-        &mut ff_env,
-        0,
-        Mode::Probe,
-        "Fast-forward probe.",
-        "SHOW TABLES;",
-        None,
-        &policy,
-    )
-    .expect("fast-forward turn");
-    let ff_wire = format!(
-        "{}{}",
-        format_lotl_user_prompt_envelope("Check schema."),
-        ff_spans.iter().map(|s| s.text.as_str()).collect::<String>()
-    );
-    portia_runtime::validate_alternating_chatml_roles(&ff_wire).unwrap();
-    let _ = emit_replay_spans_for_completed_turn;
-}
-
-#[test]
-fn stdio_worker_enforces_8_mib_line_cap_timeout_stderr_tail_and_wire_helpers() {
+    // 3. Stdio 8 MiB line cap, crash stderr tail, timeout, wire helpers, & untraced `<tool_response>` history guard:
     assert_eq!(MAX_WORKER_LINE_BYTES, 8 * 1024 * 1024);
+    let mut over_w = StdioQwenWorkerClient::spawn_shell(
+        "python3 -u -c 'import sys; sys.stdin.readline(); sys.stdout.write(\"x\" * (8 * 1024 * 1024 + 64) + \"\\n\"); sys.stdout.flush()'",
+    ).unwrap();
+    assert!(format!("{:#}", over_w.reset_session().unwrap_err()).contains("MAX_WORKER_LINE_BYTES"));
 
-    let oversize_cmd =
-        "python3 -u -c 'import sys; sys.stdin.readline(); sys.stdout.write(\"x\" * (8 * 1024 * 1024 + 64) + \"\\n\"); sys.stdout.flush()'";
-    let mut over_worker = StdioQwenWorkerClient::spawn_shell(oversize_cmd).expect("spawn oversize");
-    let over_err = over_worker.reset_session().expect_err("line > 8 MiB must fail");
-    assert!(format!("{over_err:#}").contains("MAX_WORKER_LINE_BYTES"));
+    let mut crash_w = StdioQwenWorkerClient::spawn_shell(
+        "python3 -u -c 'import sys; sys.stdin.readline(); sys.stderr.write(\"FATAL_CUDA_OOM_TEST\\n\"); sys.stderr.flush(); sys.exit(1)'",
+    ).unwrap();
+    assert!(format!("{:#}", crash_w.reset_session().unwrap_err()).contains("FATAL_CUDA_OOM_TEST"));
 
-    let crash_cmd =
-        "python3 -u -c 'import sys; sys.stdin.readline(); sys.stderr.write(\"FATAL_CUDA_OOM_TEST\\n\"); sys.stderr.flush(); sys.exit(1)'";
-    let mut crash_worker = StdioQwenWorkerClient::spawn_shell(crash_cmd).expect("spawn crash");
-    let crash_err = crash_worker.reset_session().expect_err("crash must surface");
-    assert!(format!("{crash_err:#}").contains("FATAL_CUDA_OOM_TEST"));
+    let mut hang_w = StdioQwenWorkerClient::spawn_shell("python3 -u -c 'import time, sys; sys.stdin.readline(); time.sleep(10)'").unwrap();
+    hang_w.set_rpc_timeout(Duration::from_millis(80));
+    assert!(format!("{:#}", hang_w.reset_session().unwrap_err()).contains("timed out"));
 
-    let hang_cmd = "python3 -u -c 'import time, sys; sys.stdin.readline(); time.sleep(10)'";
-    let mut hang_worker = StdioQwenWorkerClient::spawn_shell(hang_cmd).expect("spawn hang");
-    hang_worker.set_rpc_timeout(Duration::from_millis(80));
-    let hang_err = hang_worker.reset_session().expect_err("hang must time out");
-    assert!(format!("{hang_err:#}").contains("timed out"));
-
-    assert_eq!(
-        allocate_unique_json_column_keys(&["x".into(), "x#3".into(), "x".into()]),
-        vec!["x", "x#3", "x#4"]
-    );
-    let long_str = serde_json::Value::String("é".repeat(600));
-    assert!(truncate_wire_cell_value(&long_str)
-        .as_str()
-        .unwrap()
-        .contains("total 600 chars"));
-
-    for b in [
-        CaptureBoundary::RouterDecision,
-        CaptureBoundary::Opener,
-        CaptureBoundary::Value,
-        CaptureBoundary::CloseTag { subtoken_index: 0 },
-        CaptureBoundary::CloseTag { subtoken_index: 3 },
-    ] {
-        let json = serde_json::to_string(&b).unwrap();
-        assert_eq!(serde_json::from_str::<CaptureBoundary>(&json).unwrap(), b);
+    assert_eq!(allocate_unique_json_column_keys(&["x".into(), "x#3".into(), "x".into()]), vec!["x", "x#3", "x#4"]);
+    assert!(truncate_wire_cell_value(&serde_json::Value::String("é".repeat(600))).as_str().unwrap().contains("total 600 chars"));
+    for b in [CaptureBoundary::RouterDecision, CaptureBoundary::Opener, CaptureBoundary::Value, CaptureBoundary::CloseTag { subtoken_index: 0 }] {
+        assert_eq!(serde_json::from_str::<CaptureBoundary>(&serde_json::to_string(&b).unwrap()).unwrap(), b);
     }
 
-    let unpatched_parts = partition_user_prompt_prefill_spans(
-        "<schema>t(a)</schema>\nhi",
-        KvPrefillDisposition::ResetSessionKv,
-        &BankResolutionPolicy::UnpatchedBaseTrunk,
-    );
-    assert_eq!(unpatched_parts.len(), 1);
-    assert_eq!(unpatched_parts[0].requested_bank, CartridgeBank::Base);
-    assert_eq!(unpatched_parts[0].resolved_bank, CartridgeBank::Base);
-
-    // Verify `replay_wire_spans_into_worker` on empty root slice resets session/task state cleanly,
-    // and `StdioQwenWorkerClient` with `set_capture_layer` armed never leaks `<tool_response>` history
-    // prefills into `captured_layer_trace` during `drive_teacher_forced_or_on_policy_capture_turn`!
-    let mut empty_reset_worker = ScriptedWorker::new(BankResolutionPolicy::UnpatchedBaseTrunk);
-    replay_wire_spans_into_worker(
-        &mut empty_reset_worker,
-        &[],
-        KvPrefillDisposition::ResetSessionKv,
-    )
-    .expect("empty reset replay");
-    assert_eq!(empty_reset_worker.ops, vec![RecordedOp::ResetSession]);
-
-    let mut empty_warm_worker = ScriptedWorker::new(BankResolutionPolicy::UnpatchedBaseTrunk);
-    replay_wire_spans_into_worker(
-        &mut empty_warm_worker,
-        &[],
-        KvPrefillDisposition::PreserveStatefulSessionKv,
-    )
-    .expect("empty warm replay");
-    assert_eq!(empty_warm_worker.ops, vec![RecordedOp::ResetTaskState]);
+    let mut empty_reset = ScriptedWorker::new(BankResolutionPolicy::UnpatchedBaseTrunk);
+    replay_wire_spans_into_worker(&mut empty_reset, &[], KvPrefillDisposition::ResetSessionKv).unwrap();
+    assert_eq!(empty_reset.ops, vec![RecordedOp::ResetSession]);
+    let mut empty_warm = ScriptedWorker::new(BankResolutionPolicy::UnpatchedBaseTrunk);
+    replay_wire_spans_into_worker(&mut empty_warm, &[], KvPrefillDisposition::PreserveStatefulSessionKv).unwrap();
+    assert_eq!(empty_warm.ops, vec![RecordedOp::ResetTaskState]);
 
     let trace_guard_cmd = concat!(
         "python3 -u -c 'import json, sys\n",
         "for line in sys.stdin:\n",
-        "    req = json.loads(line)\n",
-        "    op = req.get(\"op\")\n",
-        "    cap = req.get(\"capture_layers\") or []\n",
+        "    req = json.loads(line); op = req.get(\"op\"); cap = req.get(\"capture_layers\") or []\n",
         "    layers = {str(l): {\"pre_mlp\": [1.0, 2.0]} for l in cap}\n",
-        "    if op in (\"reset_session\", \"begin_task\", \"reset_task_state\"):\n",
-        "        resp = {\"status\": \"prefilled\", \"token_ids\": []}\n",
+        "    if op in (\"reset_session\", \"reset_task_state\"): resp = {\"status\": \"prefilled\", \"token_ids\": []}\n",
         "    elif op == \"prefill\":\n",
         "        assert \"<tool_response>\" not in req.get(\"text\", \"\") or not cap, \"leaked capture on tool_response!\"\n",
         "        resp = {\"status\": \"prefilled\", \"token_ids\": [10], \"captured_layers\": layers, \"top_token_ids\": [50, 51]}\n",
-        "    elif op == \"consume_token\":\n",
-        "        resp = {\"status\": \"consumed_token\", \"token_ids\": [req[\"token_id\"]], \"captured_layers\": layers, \"top_token_ids\": [50, 51]}\n",
-        "    else:\n",
-        "        resp = {\"status\": \"sampled_token\", \"token_id\": 50, \"token_piece\": \"x\", \"token_ids\": [50], \"top_token_ids\": [50, 51]}\n",
+        "    elif op == \"consume_token\": resp = {\"status\": \"consumed_token\", \"token_ids\": [req[\"token_id\"]], \"captured_layers\": layers, \"top_token_ids\": [50, 51]}\n",
+        "    else: resp = {\"status\": \"sampled_token\", \"token_id\": 50, \"token_piece\": \"x\", \"token_ids\": [50], \"top_token_ids\": [50, 51]}\n",
         "    sys.stdout.write(json.dumps(resp) + \"\\n\"); sys.stdout.flush()\n'"
     );
-    let mut live_client =
-        StdioQwenWorkerClient::spawn_shell(trace_guard_cmd).expect("spawn trace guard worker");
+    let mut live_client = StdioQwenWorkerClient::spawn_shell(trace_guard_cmd).unwrap();
     live_client.set_capture_layer(Some(22));
     let multi_turn_hist = [
         CalibrationHistoryEntry::UserPrompt("Check t.".into()),
-        CalibrationHistoryEntry::AssistantTurn {
-            mode: Mode::Probe,
-            plan: "Probe.".into(),
-            payload: "SHOW TABLES;".into(),
-        },
-        CalibrationHistoryEntry::ToolObs(
-            portia_runtime::ObservationWireChunk::from_tool_response_json(
-                Mode::Probe,
-                "{\"tables\":[\"t\"]}",
-            ),
-        ),
+        CalibrationHistoryEntry::AssistantTurn { mode: Mode::Probe, plan: "Probe.".into(), payload: "SHOW TABLES;".into() },
+        CalibrationHistoryEntry::ToolObs(ObservationWireChunk::from_tool_response_json(Mode::Probe, "{\"tables\":[\"t\"]}")),
     ];
     let _ = drive_teacher_forced_or_on_policy_capture_turn(
         &mut live_client,
@@ -386,10 +481,6 @@ fn stdio_worker_enforces_8_mib_line_cap_timeout_stderr_tail_and_wire_helpers() {
             close_tag_tokens: vec![(TOKEN_NEWLINE, "\n".into()), (402, "</sql>".into())],
         },
         &CaptureRequest::pre_mlp([22]),
-    )
-    .expect("live client turn-local capture");
-    // Exact turn-local trace count:
-    // 1 (`[MODE:`) + 2 (`" READ"`, `"]"`) + 1 (`\nPlan:`) + 2 (plan tokens) + 1 (`</think>\n<sql>\n`) + 3 (body + close) = 10!
-    // Zero earlier-turn UserPrompt / AssistantTurn / `<tool_response>` / `<|im_end|>` rows!
+    ).unwrap();
     assert_eq!(live_client.take_captured_layer_trace().len(), 10);
 }

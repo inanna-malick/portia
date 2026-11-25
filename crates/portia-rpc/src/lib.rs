@@ -12,8 +12,10 @@ pub mod transport;
 pub mod types;
 
 pub use inspect::{
-    compact_badge_from_family, discover_candidate_cartridge_paths, resolve_qwen_scale_band,
-    CartridgeTopologyProbe, ModelScaleSpec, QwenScaleBand, RecordedContextSpan,
+    coalesce_span_epochs, compact_badge_from_family, describe_coalesced_epoch_summary,
+    describe_epoch_mount_trigger, discover_candidate_cartridge_paths, resolve_qwen_scale_band,
+    ArchitectureProfileKind, CartridgeTopologyProbe, CoalescedCartridgeEpoch,
+    EpochCoalesceableSpan, EpochSpanOrigin, ModelScaleSpec, QwenScaleBand, RecordedContextSpan,
     SessionContextLedger, SessionSpanKind, SlotSpanProbe,
 };
 pub use server::{SessionFleetServer, SharedWorkerPool, WorkerPoolKey, MAX_FLEET_SESSIONS};

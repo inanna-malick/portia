@@ -63,6 +63,23 @@ pub enum ModelVisibleToolError {
     UnknownRewindTarget { target: String },
     #[error("command timed out after {timeout_ms} ms")]
     CommandTimedOut { timeout_ms: u64 },
+    #[error("tool I/O error in {op}{}: {detail}", path.as_deref().map(|p| format!(" on {p:?}")).unwrap_or_default())]
+    ToolExecutionIo {
+        op: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        errno: Option<i32>,
+        detail: String,
+    },
+    #[error("repeated `{channel}` turn (turn {repeated_turn} duplicates turn {first_turn} at workspace version {state_version}): {detail}")]
+    RepeatedTurnCycle {
+        channel: String,
+        first_turn: usize,
+        repeated_turn: usize,
+        state_version: u64,
+        detail: String,
+    },
     #[error("plain BPE encoding failure: {detail}")]
     PlainBpeEncoding { detail: String },
 }

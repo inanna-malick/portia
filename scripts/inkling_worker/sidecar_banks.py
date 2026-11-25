@@ -13,12 +13,12 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from qwen_worker.cartridge import cartridge_family
 from worker_common.banks import (
     INKLING_2_MINI_3PASS,
     LoopSiteKey,
     RecurrentLoopTopology,
     canonical_manifest_bank,
+    cartridge_family,
     coord_to_visit_step,
     normalize_bank_key,
     parse_canonical_site_key,
@@ -362,9 +362,13 @@ class SidecarMoEWrapper(nn.Module):
 
         raw_gain = compute_shortconv_cursor_gain(post_mlp_conv, device=dev)
         init_gain = raw_gain if raw_gain is not None else torch.ones((self.d_model,), dtype=torch.float32, device=dev)
+        inv_gain = 1.0 / torch.where(init_gain.abs() < 1e-6, torch.ones_like(init_gain), init_gain)
         self.register_buffer("_raw_sconv_gain", init_gain, persistent=False)
+        self.register_buffer("_inv_sconv_gain", inv_gain, persistent=False)
+        self.register_buffer("_ones_gain_buf", torch.ones((self.d_model,), dtype=torch.float32, device=dev), persistent=False)
         self.register_buffer("sconv_gain_buf", init_gain.clone(), persistent=False)
-        self._ones_gain = torch.ones((self.d_model,), dtype=torch.float32, device=dev)
+        self.register_buffer("pre_conv_gain_buf", torch.ones((self.d_model,), dtype=torch.float32, device=dev), persistent=False)
+        self._ones_gain = self._ones_gain_buf
 
         self._bank_packs: dict[str, _BankLayerTensorPack] = {}
         self._active_bank: str = "Base"
@@ -515,20 +519,32 @@ class SidecarMoEWrapper(nn.Module):
         else:
             self.router_slot_mask_buf.zero_()
         if pack.post_conv_calibrated:
-            self.sconv_gain_buf.copy_(self._ones_gain.to(self.sconv_gain_buf.device))
+            self.sconv_gain_buf.copy_(self._ones_gain_buf)
+            self.pre_conv_gain_buf.copy_(self._inv_sconv_gain)
         else:
             self.sconv_gain_buf.copy_(self._raw_sconv_gain)
+            self.pre_conv_gain_buf.copy_(self._ones_gain_buf)
         self._active_bank = norm_key
         self._active_has_router = pack.has_router
         self._active_mixed_calib = pack.mixed_calib
         self._active_passes = pack.active_passes
         return norm_key
 
-    def forward_sidecar_delta(self, x_normed: torch.Tensor, pass_idx: int = 0) -> torch.Tensor:
-        """Slice `0-D` `pass_scale = self.pass_scale_buf[pass_idx]` outside `torch.compile` and evaluate delta."""
+    def forward_sidecar_delta(
+        self,
+        x_normed: torch.Tensor,
+        pass_idx: int = 0,
+        *,
+        pre_conv: bool = False,
+    ) -> torch.Tensor:
+        """Slice `0-D` `pass_scale = self.pass_scale_buf[pass_idx]` outside `torch.compile` and evaluate delta.
+        When `pre_conv=False` (default post-`post_mlp_convolution` hook), applies `sconv_gain` strictly once;
+        when `pre_conv=True` (inside `SidecarMoEWrapper.forward` prior to `post_mlp_convolution`), omits
+        `sconv_gain` on uncalibrated slots so downstream `post_mlp_convolution` applies it strictly once."""
         p_idx = min(max(int(pass_idx), 0), 2)
         pass_scale_0d = self.pass_scale_buf[p_idx]          # 0-D Tensor ()
         slot_mask_1d = self.slot_pass_mask_buf[p_idx]       # 1-D Tensor (R,)
+        eff_gain_buf = self.pre_conv_gain_buf if pre_conv else self.sconv_gain_buf
         if not self._active_has_router and not self._active_mixed_calib:
             fn = _get_compiled(
                 "sidecar_zener_swiglu",
@@ -543,7 +559,7 @@ class SidecarMoEWrapper(nn.Module):
                 self.w_down_buf,
                 pass_scale_0d,
                 slot_mask_1d,
-                self.sconv_gain_buf,
+                eff_gain_buf,
                 self.gate_cap,
                 self.up_cap,
             )
@@ -572,16 +588,21 @@ class SidecarMoEWrapper(nn.Module):
 
         if self._active_mixed_calib:
             cm = self.slot_calib_mask_buf
+            if pre_conv:
+                return (
+                    F.linear(gated * cm, self.w_down_buf)
+                    + F.linear(gated * (1.0 - cm), self.w_down_buf) * self._inv_sconv_gain
+                )
             return (
                 F.linear(gated * cm, self.w_down_buf) * self._raw_sconv_gain
                 + F.linear(gated * (1.0 - cm), self.w_down_buf)
             )
-        return F.linear(gated, self.w_down_buf) * self.sconv_gain_buf
+        return F.linear(gated, self.w_down_buf) * eff_gain_buf
 
     def forward(self, hidden_states: torch.Tensor, pass_idx: int = 0) -> torch.Tensor:
-        delta = self.forward_sidecar_delta(hidden_states, pass_idx=pass_idx)
         if self.base_mlp is None:
-            return delta.to(hidden_states.dtype)
+            return self.forward_sidecar_delta(hidden_states, pass_idx=pass_idx, pre_conv=False).to(hidden_states.dtype)
+        delta = self.forward_sidecar_delta(hidden_states, pass_idx=pass_idx, pre_conv=True)
         base_out = self.base_mlp(hidden_states)
         return (base_out.float() + delta).to(base_out.dtype)
 
@@ -611,7 +632,8 @@ def _parse_pass_scale(raw_ps: Any, site_key: str) -> tuple[float, float, float]:
 
 
 class VisitStepSidecarBank:
-    """`48`-step sidecar table + reversible `vocab_patches` mounter (`0.0` `conv_states[3]` bleed, `ADR-10`)."""
+    """`48`-step sidecar table + non-mutating dynamic `vocab_patches` overlay (`0.0` `conv_states[3]` bleed,
+    `max|W - W_0| == 0.0`, `ADR-10`)."""
 
     def __init__(
         self,
@@ -624,10 +646,13 @@ class VisitStepSidecarBank:
         self.gate_cap = float(gate_cap)
         self.up_cap = float(up_cap)
         self._by_bank: dict[str, dict[int, SoftcappedSwiGLUSidecar]] = {}
+        self._has_role_banks: bool = False
         self._permanent_static: dict[int, SoftcappedSwiGLUSidecar] = {}
         self._vocab_patches: list[VocabChannelPatch] = []
-        self._saved_embed_rows: dict[int, torch.Tensor] = {}
-        self._saved_unembed_rows: dict[int, torch.Tensor] = {}
+        self._embed_lut: torch.Tensor | None = None
+        self._embed_patch_matrix: torch.Tensor | None = None
+        self._unembed_patch_ids: torch.Tensor | None = None
+        self._unembed_patch_matrix: torch.Tensor | None = None
         self._bound_embed_mod: nn.Module | None = None
         self._bound_lm_head: nn.Module | None = None
         self._layer_mlp_mods: dict[int, nn.Module] = {}
@@ -642,6 +667,22 @@ class VisitStepSidecarBank:
         return tuple(self._vocab_patches)
 
     @property
+    def has_embed_overlay(self) -> bool:
+        return self._embed_lut is not None and self._embed_patch_matrix is not None
+
+    @property
+    def has_unembed_overlay(self) -> bool:
+        return self._unembed_patch_ids is not None and self._unembed_patch_matrix is not None
+
+    @property
+    def embed_overlay_fn(self) -> Any:
+        return self.apply_embed_overlay if self.has_embed_overlay else None
+
+    @property
+    def unembed_overlay_fn(self) -> Any:
+        return self.apply_unembed_overlay if self.has_unembed_overlay else None
+
+    @property
     def is_mounted(self) -> bool:
         return bool(self._by_bank or self._permanent_static or self._vocab_patches)
 
@@ -651,7 +692,17 @@ class VisitStepSidecarBank:
         key = normalize_bank_key(bank)
         if key == "Base" or not self.is_mounted:
             return "Base"
-        if key in self._by_bank or key == "OrientTrunk" or key.startswith("ModePayload:"):
+        if key in self._by_bank:
+            return key
+        if key.startswith("ExoRole:"):
+            if self._has_role_banks:
+                avail_roles = sorted(k for k in self._by_bank if k.startswith("ExoRole:"))
+                raise ValueError(
+                    f"Requested role bank {key!r} is missing from role-bearing cartridge manifest "
+                    f"(available roles: {avail_roles})"
+                )
+            return "Base"
+        if key == "OrientTrunk" or key.startswith("ModePayload:"):
             return key
         return "Base"
 
@@ -700,6 +751,44 @@ class VisitStepSidecarBank:
                 return False
         return True
 
+    def apply_embed_overlay(self, input_ids: torch.Tensor, raw_embeds: torch.Tensor) -> torch.Tensor:
+        """Apply non-mutating `vocab_patches` `embed_row` overrides *before* `embed_norm` (`0` host syncs)."""
+        lut = self._embed_lut
+        mat = self._embed_patch_matrix
+        if lut is None or mat is None:
+            return raw_embeds
+        if lut.device != input_ids.device:
+            lut = lut.to(device=input_ids.device)
+            self._embed_lut = lut
+        if mat.device != raw_embeds.device or mat.dtype != raw_embeds.dtype:
+            mat = mat.to(device=raw_embeds.device, dtype=raw_embeds.dtype)
+            self._embed_patch_matrix = mat
+        lut_len = int(lut.shape[0])
+        in_range = (input_ids >= 0) & (input_ids < lut_len)
+        safe_tids = input_ids.clamp(0, max(0, lut_len - 1))
+        row_idx = lut[safe_tids]
+        hit_mask = in_range & (row_idx >= 0)
+        safe_rows = row_idx.clamp_min(0).long()
+        patched = mat[safe_rows]
+        return torch.where(hit_mask.unsqueeze(-1), patched, raw_embeds)
+
+    def apply_unembed_overlay(self, normed_hidden: torch.Tensor, raw_logits: torch.Tensor) -> torch.Tensor:
+        """Apply non-mutating `vocab_patches` `unembed_row` overrides *after* `lm_head` and *before* `30*tanh`."""
+        pids = self._unembed_patch_ids
+        mat = self._unembed_patch_matrix
+        if pids is None or mat is None:
+            return raw_logits
+        if pids.device != raw_logits.device:
+            pids = pids.to(device=raw_logits.device)
+            self._unembed_patch_ids = pids
+        if mat.device != normed_hidden.device or mat.dtype != normed_hidden.dtype:
+            mat = mat.to(device=normed_hidden.device, dtype=normed_hidden.dtype)
+            self._unembed_patch_matrix = mat
+        patched_cols = F.linear(normed_hidden, mat).to(dtype=raw_logits.dtype)
+        out_logits = raw_logits.clone()
+        out_logits.index_copy_(-1, pids, patched_cols)
+        return out_logits
+
     def bind_model(
         self,
         model: nn.Module,
@@ -707,9 +796,14 @@ class VisitStepSidecarBank:
         *,
         project_vocab_hyperspheres: bool = False,
     ) -> None:
-        """Cache per-layer `mlp` + `(1 + w_conv[:, 3]) / sqrt(5)` `ShortConv` gains and mount `vocab_patches`."""
+        """Cache per-layer `mlp` + `(1 + w_conv[:, 3]) / sqrt(5)` `ShortConv` gains and stage
+        non-mutating GPU `vocab_patches` overlay tables (`embed_tokens.weight` and `lm_head.weight`
+        remain 100% immutable in HBM3e)."""
         self.unbind_model()
         tm = text_model if text_model is not None else getattr(model, "model", model)
+        lm_inner = getattr(tm, "language_model", None)
+        if lm_inner is not None:
+            tm = lm_inner
         self._bound_embed_mod = getattr(tm, "embed_tokens", None) or getattr(tm, "embed", None)
         self._bound_lm_head = getattr(model, "lm_head", None) or getattr(getattr(model, "llm", None), "unembed", None)
 
@@ -727,6 +821,12 @@ class VisitStepSidecarBank:
             return
         embed_w = getattr(self._bound_embed_mod, "weight", None)
         unembed_w = getattr(self._bound_lm_head, "weight", None)
+
+        embed_ids: list[int] = []
+        embed_rows: list[torch.Tensor] = []
+        unembed_ids: list[int] = []
+        unembed_rows: list[torch.Tensor] = []
+
         with torch.no_grad():
             for vp in self._vocab_patches:
                 tid = vp.token_id
@@ -747,33 +847,34 @@ class VisitStepSidecarBank:
                         raise ValueError(f"vocab_patches[{vp.label}] token_id={tid} >= embed vocab {int(embed_w.shape[0])}")
                     if int(e_proj.shape[0]) != int(embed_w.shape[1]):
                         raise ValueError(f"vocab_patches[{vp.label}] embed dim != {int(embed_w.shape[1])}")
-                    if tid not in self._saved_embed_rows:
-                        self._saved_embed_rows[tid] = embed_w[tid].detach().clone()
-                    embed_w[tid].copy_(e_proj.to(device=embed_w.device, dtype=embed_w.dtype))
+                    embed_ids.append(int(tid))
+                    embed_rows.append(e_proj.to(device=embed_w.device, dtype=embed_w.dtype))
 
                 if u_proj is not None and isinstance(unembed_w, torch.Tensor):
                     if tid >= int(unembed_w.shape[0]):
                         raise ValueError(f"vocab_patches[{vp.label}] token_id={tid} >= unembed vocab {int(unembed_w.shape[0])}")
                     if int(u_proj.shape[0]) != int(unembed_w.shape[1]):
                         raise ValueError(f"vocab_patches[{vp.label}] unembed dim != {int(unembed_w.shape[1])}")
-                    if tid not in self._saved_unembed_rows:
-                        self._saved_unembed_rows[tid] = unembed_w[tid].detach().clone()
-                    unembed_w[tid].copy_(u_proj.to(device=unembed_w.device, dtype=unembed_w.dtype))
+                    unembed_ids.append(int(tid))
+                    unembed_rows.append(u_proj.to(device=unembed_w.device, dtype=unembed_w.dtype))
+
+            if embed_ids and isinstance(embed_w, torch.Tensor):
+                lut = torch.full((int(embed_w.shape[0]),), -1, dtype=torch.int16, device=embed_w.device)
+                for row_i, tid in enumerate(embed_ids):
+                    lut[tid] = int(row_i)
+                self._embed_lut = lut
+                self._embed_patch_matrix = torch.stack(embed_rows, dim=0).contiguous()
+
+            if unembed_ids and isinstance(unembed_w, torch.Tensor):
+                self._unembed_patch_ids = torch.tensor(unembed_ids, dtype=torch.long, device=unembed_w.device)
+                self._unembed_patch_matrix = torch.stack(unembed_rows, dim=0).contiguous()
 
     def unbind_model(self) -> None:
-        """Restore any patched `embed.weight` and `lm_head.weight` rows bit-for-bit."""
-        if self._saved_embed_rows or self._saved_unembed_rows:
-            with torch.no_grad():
-                embed_w = getattr(self._bound_embed_mod, "weight", None)
-                if isinstance(embed_w, torch.Tensor):
-                    for tid, orig in self._saved_embed_rows.items():
-                        embed_w[tid].copy_(orig.to(device=embed_w.device, dtype=embed_w.dtype))
-                unembed_w = getattr(self._bound_lm_head, "weight", None)
-                if isinstance(unembed_w, torch.Tensor):
-                    for tid, orig in self._saved_unembed_rows.items():
-                        unembed_w[tid].copy_(orig.to(device=unembed_w.device, dtype=unembed_w.dtype))
-        self._saved_embed_rows.clear()
-        self._saved_unembed_rows.clear()
+        """Detach cached module pointers (`embed.weight` and `lm_head.weight` were never mutated)."""
+        self._embed_lut = None
+        self._embed_patch_matrix = None
+        self._unembed_patch_ids = None
+        self._unembed_patch_matrix = None
         self._bound_embed_mod = None
         self._bound_lm_head = None
         self._layer_mlp_mods.clear()
@@ -922,6 +1023,8 @@ class VisitStepSidecarBank:
         canon = canonical_manifest_bank(bank_key)
         if canon == "Base":
             raise ValueError("Dynamic sidecar cannot be mounted directly onto 'Base'; use permanent_static")
+        if canon.startswith("ExoRole:"):
+            self._has_role_banks = True
         existing = self._by_bank.setdefault(canon, {}).get(sidecar.visit_step)
         if existing is None:
             self._by_bank[canon][sidecar.visit_step] = sidecar
@@ -1009,6 +1112,14 @@ class VisitStepSidecarBank:
         self._permanent_static = {vs: _move(sc) for vs, sc in self._permanent_static.items()}
         self._by_bank = {bk: {vs: _move(sc) for vs, sc in smap.items()} for bk, smap in self._by_bank.items()}
         self._layer_sconv_gains = {li: g.to(device=dev, dtype=torch.float32) for li, g in self._layer_sconv_gains.items()}
+        if self._embed_lut is not None:
+            self._embed_lut = self._embed_lut.to(device=dev)
+        if self._embed_patch_matrix is not None:
+            self._embed_patch_matrix = self._embed_patch_matrix.to(device=dev)
+        if self._unembed_patch_ids is not None:
+            self._unembed_patch_ids = self._unembed_patch_ids.to(device=dev)
+        if self._unembed_patch_matrix is not None:
+            self._unembed_patch_matrix = self._unembed_patch_matrix.to(device=dev)
 
     @classmethod
     def from_cartridge_manifest(
@@ -1112,6 +1223,8 @@ class VisitStepSidecarBank:
             if canon_bank in seen_banks:
                 raise ValueError(f"Duplicate canonical bank key {canon_bank!r}")
             seen_banks.add(canon_bank)
+            if canon_bank.startswith("ExoRole:"):
+                out._has_role_banks = True
             bank_items.append((canon_bank, smap))
         bank_items.append(("__permanent_static__", permanent))
 

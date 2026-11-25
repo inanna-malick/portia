@@ -3,7 +3,7 @@ local-file commit, and age-guarded bounded LRU eviction."""
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterable
 import dataclasses
 import errno
 import hashlib
@@ -17,9 +17,24 @@ import time
 
 DEFAULT_BLOB_DIR: str = "/tmp/portia_blobs"
 DEFAULT_BLOB_MAX_TOTAL_BYTES: int = 8 * (1024**3)
+LARGE_DISK_BLOB_MAX_TOTAL_BYTES: int = 64 * (1024**3)
+LARGE_DISK_THRESHOLD_BYTES: int = 100 * (1000**3)
 DEFAULT_BLOB_MIN_RETAIN_AGE_S: float = 600.0
 SHA256_HEX_RE: re.Pattern[str] = re.compile(r"^[0-9a-f]{64}$")
 _HASH_CHUNK_BYTES: int = 1024 * 1024
+
+
+def _resolve_default_max_total_bytes(blob_dir: Path) -> int:
+    env_raw = os.environ.get("PORTIA_BLOB_MAX_BYTES", "").strip()
+    if env_raw:
+        return max(0, int(env_raw))
+    try:
+        usage = shutil.disk_usage(blob_dir)
+        if int(usage.total) > LARGE_DISK_THRESHOLD_BYTES:
+            return LARGE_DISK_BLOB_MAX_TOTAL_BYTES
+    except OSError:
+        pass
+    return DEFAULT_BLOB_MAX_TOTAL_BYTES
 
 
 class BlobDigestMismatchError(ValueError):
@@ -50,7 +65,7 @@ class BlobStore:
         self,
         blob_dir: Path | str | None = None,
         *,
-        max_total_bytes: int = DEFAULT_BLOB_MAX_TOTAL_BYTES,
+        max_total_bytes: int | None = None,
         min_retain_age_s: float = DEFAULT_BLOB_MIN_RETAIN_AGE_S,
     ) -> None:
         resolved_raw = (
@@ -60,10 +75,17 @@ class BlobStore:
         )
         self.blob_dir: Path = Path(resolved_raw)
         self.blob_dir.mkdir(parents=True, exist_ok=True)
-        self.max_total_bytes: int = max(0, int(max_total_bytes))
+        resolved_cap = (
+            _resolve_default_max_total_bytes(self.blob_dir)
+            if max_total_bytes is None
+            else max(0, int(max_total_bytes))
+        )
+        self.max_total_bytes: int = resolved_cap
         self.min_retain_age_s: float = max(0.0, float(min_retain_age_s))
         self._lock = threading.RLock()
         self._entries: OrderedDict[str, _BlobEntry] = OrderedDict()
+        self._pinned_sha256s: set[str] = set()
+        self._category_pins: dict[str, set[str]] = {}
         self._total_bytes: int = 0
         self._scan_existing_blobs()
 
@@ -97,6 +119,48 @@ class BlobStore:
     def total_bytes(self) -> int:
         with self._lock:
             return int(self._total_bytes)
+
+    def _is_pinned_locked(self, sha256: str) -> bool:
+        if sha256 in self._pinned_sha256s:
+            return True
+        return any(sha256 in group for group in self._category_pins.values())
+
+    @property
+    def pinned_sha256s(self) -> frozenset[str]:
+        with self._lock:
+            merged = set(self._pinned_sha256s)
+            for group in self._category_pins.values():
+                merged.update(group)
+            return frozenset(merged)
+
+    def is_pinned(self, sha256: str) -> bool:
+        valid = validate_sha256_hex(sha256)
+        with self._lock:
+            return self._is_pinned_locked(valid)
+
+    def pin(self, sha256: str) -> None:
+        """Protect `sha256` against bounded LRU eviction."""
+        valid = validate_sha256_hex(sha256)
+        with self._lock:
+            self._pinned_sha256s.add(valid)
+
+    def unpin(self, sha256: str) -> None:
+        """Remove a direct pin on `sha256`."""
+        valid = validate_sha256_hex(sha256)
+        with self._lock:
+            self._pinned_sha256s.discard(valid)
+
+    def set_category_pins(self, category: str, sha256s: Iterable[str]) -> None:
+        """Atomically replace the pinned SHA-256 set for `category` (e.g. `'cartridge'`, `'deflation'`)."""
+        cat = str(category).strip()
+        if not cat:
+            raise ValueError("category must be non-empty")
+        validated = {validate_sha256_hex(s) for s in sha256s if s and str(s).strip()}
+        with self._lock:
+            if validated:
+                self._category_pins[cat] = validated
+            else:
+                self._category_pins.pop(cat, None)
 
     def blob_path(self, sha256: str) -> Path:
         valid = validate_sha256_hex(sha256)
@@ -150,7 +214,7 @@ class BlobStore:
         for cand_sha, entry in list(self._entries.items()):
             if self._total_bytes <= self.max_total_bytes:
                 break
-            if cand_sha in exclude:
+            if cand_sha in exclude or self._is_pinned_locked(cand_sha):
                 continue
             if (now - entry.last_touched_monotonic) < self.min_retain_age_s:
                 continue

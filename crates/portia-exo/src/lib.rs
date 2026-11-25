@@ -14,10 +14,12 @@ pub mod schema;
 pub mod types;
 
 pub use automaton::{
-    advance, build_exo_isa_branches, build_exo_isa_branches_with_hud, classify_context_pressure,
-    format_fold_kv_hud, legal_channels, parse_channel_payload, ContextPressure, ExoActorRole,
-    ExoEpisodeState, ExoEpistemicState, ExoTransitionEvent, FoldHudTelemetry, LegalExoChannelSet,
-    SessionAccessMode, WorktreePosture, DEFAULT_MAX_TOOL_PAYLOAD_TOKENS,
+    advance, build_exo_isa_branches, build_exo_isa_branches_with_budgets,
+    build_exo_isa_branches_with_hud, classify_context_pressure, detect_neglected_clause_indices,
+    format_fold_kv_hud, format_fold_kv_hud_with_clauses, legal_channels, parse_channel_payload,
+    ContextPressure, ExoActorRole, ExoEpisodeState, ExoEpistemicState, ExoTransitionEvent,
+    FoldHudTelemetry, LegalExoChannelSet, SessionAccessMode, WorktreePosture,
+    DEFAULT_MAX_PLAN_GEAR_TOKENS, DEFAULT_MAX_TOOL_PAYLOAD_TOKENS,
 };
 pub use dom::{
     compute_collar4_splice_plan, compute_snapshot_replay_plan, evaluate_fold_program,
@@ -30,38 +32,42 @@ pub use error::{ActorIdError, HarnessInternalError, ModelVisibleToolError, RelPa
 pub use portia_core::exo::{
     CaptureSpecItem, CaptureSpecManifest, Collar4SpliceWireSpec, ExoAnchorKind, ExoChannel,
     ExoForkKind, ExoIsaBranchSpec, ExoPlanGearShiftSpec, ExoRoleEnvelope, ExoSamplingParams,
-    ExoSpliceReceipt, ExoSpliceRegime, FramedWireTokens, HabitatKlResult,
+    ExoSpliceReceipt, ExoSpliceRegime, FlightBreakpointPolicy, FramedWireTokens, HabitatKlResult,
     HippocraticPreflightReport, KvSlotId, NamedTokenSpan, ParquetSafetensorsBundlePaths,
     PatchEvalArmSpec, PatchEvalArmWeights, PatchEvalPromptItem, PatchEvalSpecManifest,
-    PatchEvalTargetSpec, PlainBpeTokens, TokenFramingError, Visit41DeflationWireSpec,
-    DEFAULT_EXO_KERNEL_CARD, DEFAULT_EXO_MAX_TURN_TOKENS, DEFAULT_MAX_RUT_LAG,
-    EXO_TOOL_DECLARE_XML, INKLING_COLLAR_TOKENS, INKLING_NATURAL_VOCAB_LIMIT,
+    PatchEvalTargetSpec, PlainBpeTokens, RunResourceProfile, TokenFramingError,
+    Visit41DeflationWireSpec, DEFAULT_EXO_KERNEL_CARD, DEFAULT_EXO_MAX_TURN_TOKENS,
+    DEFAULT_MAX_RUT_LAG, EXO_TOOL_DECLARE_XML, INKLING_COLLAR_TOKENS, INKLING_NATURAL_VOCAB_LIMIT,
     INKLING_SWA_WINDOW_TOKENS, INKLING_UNPADDED_VOCAB_SIZE, INKLING_VOCAB_SIZE,
 };
 pub use portia_core::ExoRoleStance;
 pub use sandbox::{
-    ContainerGuestClient, ExecOutput, ExoToolExecResult, GuestEnvelope, GuestExecPort, GuestOp,
-    GuestOpReply, GuestReplyEnvelope, InProcessGuestPort, JjSandbox, ObservationBudgeter,
-    PythonReplOutput, SealedCheckpoint, TrackedTreeDigest, GUEST_PROTOCOL_VERSION,
-    MAX_GUEST_FRAME_BYTES, MAX_OBSERVATION_BYTES, MAX_READ_TOTAL_PAYLOAD_BYTES,
-    MAX_SINGLE_READ_LINE_BYTES, TRACKED_GIT_EXCLUDE_PATTERNS,
+    compute_repo_hash16, exo_control_root_for_repo, ContainerGuestClient, ExecOutput,
+    ExoToolExecResult, GuestEnvelope, GuestExecPort, GuestOp, GuestOpReply, GuestReplyEnvelope,
+    InProcessGuestPort, JjSandbox, ObservationBudgeter, PythonReplOutput, SealedCheckpoint,
+    TrackedTreeDigest, GUEST_PROTOCOL_VERSION, MAX_GUEST_FRAME_BYTES, MAX_OBSERVATION_BYTES,
+    MAX_READ_TOTAL_PAYLOAD_BYTES, MAX_SINGLE_READ_LINE_BYTES, TRACKED_GIT_EXCLUDE_PATTERNS,
 };
 pub use scheduler::{
     build_cross_role_reprefill_spans, build_deflation_wire_spec_safetensors,
-    extract_clause_token_spans, persist_deflation_basis_safetensors,
-    resolve_tokenizer_json_for_model, resolve_tokenizer_json_in_cache_root, ActorNodeId,
-    ActorSchedulerConfig, ActorTurnOutcome, BytePlusOneBpeEncoder, HfPlainBpeEncoder,
-    PlainBpeEncoder, SchedulerError, SupervisorMailboxMsg, DEFAULT_HARD_FOLD_CONTEXT_TOKENS,
-    DEFAULT_SOFT_FOLD_CONTEXT_TOKENS,
+    build_subagent_charter_with_bpe, extract_clause_token_spans,
+    persist_deflation_basis_safetensors, resolve_tokenizer_json_for_model,
+    resolve_tokenizer_json_in_cache_root, ActorNodeId, ActorNodeState, ActorRunStatus,
+    ActorScheduler, ActorSchedulerConfig, ActorTurnOutcome, ActorTurnStreamRecord,
+    BuiltSubagentCharter, BytePlusOneBpeEncoder, CheckpointPauseReason, DoorwayCharter,
+    HfPlainBpeEncoder, PenSpanWindow, PlainBpeEncoder, SchedulerError, SchedulerRunReceipt,
+    SupervisorMailboxMsg, DEFAULT_HARD_FOLD_CONTEXT_TOKENS, DEFAULT_SOFT_FOLD_CONTEXT_TOKENS,
+    EXO_DOORWAY_CHARTER_MAX_TOKENS,
 };
 #[cfg(any(test, feature = "proptest-support"))]
 pub use schema::proptest_support;
 pub use schema::{
-    all_exo_tool_schemas, compile_tool_unordered_lark, exo_tool_schema,
+    all_exo_tool_schemas, compile_tool_unordered_lark, exo_tool_schema, is_trivial_verify_cmd,
     render_exo_tool_declare_json, ExoToolSpec, JsonSchemaFrame, ObjectProperty, SchemaNode,
     ToolSchemaDef, UnorderedJsonObjectLark, EXO_TOOL_DECLARE_JSON,
 };
 pub use types::{
+    is_explicit_bash_verification_cmd, is_explicit_python_verification_source,
     normalize_exo_wire_body, ActorId, BashRequest, CheckpointId, CommitRequest, EditRequest,
     EscalateRequest, ExoToolCall, ExoToolOutcome, FileSpanExcerpt, FoldRequest, ForkBootMode,
     ForkRequest, LineSpanSpec, MsgParentRequest, MsgSubagentRequest, NonEmptyVec, OwnedPathSet,

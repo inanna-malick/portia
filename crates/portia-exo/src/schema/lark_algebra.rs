@@ -55,7 +55,7 @@ const PCHAR_NO_DOT_NONSPACE: &str = concat!(
 );
 
 /// Compiled Held-Karp powerset-DFA `.lark` grammar for a single `ExoChannel` opcode's direct
-/// `<unordered_args_obj>` JSON payload (`start: ws obj_0 ws`, zero `{"name","args"}` wrapper).
+/// `<unordered_args_obj>` JSON payload (`start: ws obj_0`, zero `{"name","args"}` wrapper or trailing `ws`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnorderedJsonObjectLark {
     pub channel: ExoChannel,
@@ -223,7 +223,7 @@ pub fn compile_fold_fluent_lark() -> FoldFluentLark {
     let _ = writeln!(out, "step_keep_goal: \"keep_goal\" ws \"(\" ws \")\"");
     let _ = writeln!(
         out,
-        "step_h2: \"h2\" ws \"(\" ws ( KW_TITLE ws )? FOLD_STR ws \",\" ws ( KW_BODY ws )? FOLD_STR ws \")\""
+        "step_h2: ( \"h2\" | \"section\" ) ws \"(\" ws ( KW_TITLE ws )? FOLD_STR ws \",\" ws ( KW_BODY ws )? FOLD_STR ws \")\""
     );
     let _ = writeln!(
         out,
@@ -656,7 +656,7 @@ pub fn compile_tool_unordered_lark(
     )?;
 
     let mut out = String::with_capacity(1024 + root.rules.len() * 64);
-    let _ = writeln!(out, "start: ws {} ws", root.expr);
+    let _ = writeln!(out, "start: ws {}", root.expr);
     for rule in &root.rules {
         let _ = writeln!(out, "{rule}");
     }

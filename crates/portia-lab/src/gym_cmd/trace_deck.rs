@@ -105,9 +105,10 @@ pub struct ExoEpisodeRow {
     pub verdict: Option<String>,
 }
 
-/// Streaming dual-sink (`turns_stream.jsonl` + `sqlx` SQLite `exo_episodes` / `exo_turns`) trace deck.
+/// Streaming dual-sink (`turns_stream.jsonl` guarded by `Mutex<BufWriter<File>>` + `sqlx` SQLite
+/// `exo_episodes` / `exo_turns`) trace deck (`S2-2H`).
 pub struct GymTraceDeck {
-    jsonl_path: Option<PathBuf>,
+    jsonl_writer: Option<std::sync::Mutex<std::io::BufWriter<std::fs::File>>>,
     sqlite_pool: Option<SqlitePool>,
 }
 
@@ -118,11 +119,19 @@ impl GymTraceDeck {
         jsonl_path: Option<&Path>,
         sqlite_db_path: Option<&Path>,
     ) -> Result<Self, GymError> {
-        if let Some(jp) = jsonl_path {
-            if let Some(parent) = jp.parent().filter(|p| !p.as_os_str().is_empty()) {
-                std::fs::create_dir_all(parent)?;
+        let jsonl_writer = match jsonl_path {
+            None => None,
+            Some(jp) => {
+                if let Some(parent) = jp.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let file = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(jp)?;
+                Some(std::sync::Mutex::new(std::io::BufWriter::new(file)))
             }
-        }
+        };
 
         let sqlite_pool = match sqlite_db_path {
             None => None,
@@ -205,7 +214,7 @@ impl GymTraceDeck {
         };
 
         Ok(Self {
-            jsonl_path: jsonl_path.map(Path::to_path_buf),
+            jsonl_writer,
             sqlite_pool,
         })
     }
@@ -252,11 +261,7 @@ impl GymTraceDeck {
         episode_id: &str,
         rec: &ActorTurnStreamRecord,
     ) -> Result<(), GymError> {
-        if let Some(jp) = &self.jsonl_path {
-            let mut f = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(jp)?;
+        if let Some(writer_mtx) = &self.jsonl_writer {
             #[derive(Serialize)]
             struct JsonlEnvelope<'a> {
                 episode_id: &'a str,
@@ -267,8 +272,11 @@ impl GymTraceDeck {
                 episode_id,
                 turn: rec,
             })?;
-            writeln!(f, "{line}")?;
-            f.flush()?;
+            let mut guard = writer_mtx
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            writeln!(guard, "{line}")?;
+            guard.flush()?;
         }
 
         if let Some(pool) = &self.sqlite_pool {
@@ -1488,72 +1496,157 @@ fn anchors_parquet_write_lock() -> &'static std::sync::Mutex<()> {
     LOCK.get_or_init(|| std::sync::Mutex::new(()))
 }
 
-const PYARROW_ANCHORS_WRITER_SCRIPT: &str = r#"
-import json
-import os
-import sys
-import threading
-import pyarrow as pa
-import pyarrow.parquet as pq
+const BUNDLE_IO_REL_PATH: &str = "scripts/inkling_lab/bundle_io.py";
 
-out_pq = sys.argv[1]
-payload = json.loads(sys.stdin.read())
-incoming_rows = payload.get("rows", [])
+/// Locate `scripts/inkling_lab/bundle_io.py` cleanly via `CARGO_MANIFEST_DIR`, `current_dir()`,
+/// or `current_exe()` ancestors (`0` duplicate inline Parquet writers).
+pub fn resolve_bundle_io_script() -> Result<PathBuf, GymError> {
+    let manifest_cand = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../")
+        .join(BUNDLE_IO_REL_PATH);
+    if manifest_cand.is_file() {
+        return Ok(manifest_cand);
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        for anc in cwd.ancestors() {
+            let cand = anc.join(BUNDLE_IO_REL_PATH);
+            if cand.is_file() {
+                return Ok(cand);
+            }
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for anc in exe.ancestors() {
+            let cand = anc.join(BUNDLE_IO_REL_PATH);
+            if cand.is_file() {
+                return Ok(cand);
+            }
+        }
+    }
+    Err(GymError::ParquetBundleWrite {
+        path: BUNDLE_IO_REL_PATH.to_string(),
+        detail: "could not locate scripts/inkling_lab/bundle_io.py".to_string(),
+    })
+}
 
-schema = pa.schema([
-    ("anchor_id", pa.int64()),
-    ("anchor_kind", pa.string()),
-    ("arm", pa.string()),
-    ("episode_id", pa.string()),
-    ("task_id", pa.string()),
-    ("actor_id", pa.string()),
-    ("actor_path", pa.string()),
-    ("role_stance", pa.string()),
-    ("turn_seq", pa.int64()),
-    ("turn_id", pa.int64()),
-    ("tok_idx", pa.int64()),
-    ("channel", pa.string()),
-    ("posture_after", pa.string()),
-    ("mutated", pa.bool_()),
-    ("bounced", pa.bool_()),
-    ("h0_pass", pa.bool_()),
-    ("v41_whitened_max_lag4_cos", pa.float64()),
-    ("deflation_spec_sha16", pa.string()),
-    ("obs_preview", pa.string()),
-    ("payload_preview", pa.string()),
-])
+/// Normalize raw CLI / cartridge arm labels onto canonical `D1` `stock | sham | patch | exomonad`.
+#[must_use]
+pub fn canonicalize_bundle_arm_label(raw: &str) -> &'static str {
+    let low = raw.trim().to_ascii_lowercase();
+    if low.is_empty() || low == "base" || low == "none" || low.contains("stock") {
+        "stock"
+    } else if low.contains("sham") {
+        "sham"
+    } else if low.contains("exo") {
+        "exomonad"
+    } else {
+        "patch"
+    }
+}
 
-by_id = {}
-if os.path.isfile(out_pq) and os.path.getsize(out_pq) > 0:
-    existing_tbl = pq.read_table(out_pq)
-    for row in existing_tbl.to_pylist():
-        aid = row.get("anchor_id")
-        if aid is not None:
-            by_id[int(aid)] = row
+/// Atomically append or upsert `D1` bundle rows (`anchors.parquet`, `expert_fires.parquet`,
+/// `attn_spans.parquet`, `states.safetensors`) via the single canonical `scripts/inkling_lab/bundle_io.py` writer.
+pub fn append_d1_bundle_rows_json(
+    bundle_dir: &Path,
+    payload: &serde_json::Value,
+) -> Result<ParquetSafetensorsBundlePaths, GymError> {
+    let bundle = ParquetSafetensorsBundlePaths::from_bundle_dir(bundle_dir);
+    std::fs::create_dir_all(&bundle.bundle_dir)?;
+    let bundle_io_py = resolve_bundle_io_script()?;
+    let python_bin = resolve_default_worker_python(Some(&bundle_io_py));
+    let stdin_payload = serde_json::to_vec(payload)?;
 
-next_auto_id = (max(by_id.keys()) + 1) if by_id else 0
-for row in incoming_rows:
-    aid = row.get("anchor_id")
-    if aid is None:
-        aid = next_auto_id
-        next_auto_id += 1
-    else:
-        aid = int(aid)
-        if aid >= next_auto_id:
-            next_auto_id = aid + 1
-    row["anchor_id"] = aid
-    by_id[aid] = row
+    let _guard = anchors_parquet_write_lock()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-sorted_rows = [by_id[k] for k in sorted(by_id.keys())]
-os.makedirs(os.path.dirname(os.path.abspath(out_pq)), exist_ok=True)
-table = pa.Table.from_pylist(sorted_rows, schema=schema)
-tmp_pq = f"{out_pq}.tmp.{os.getpid()}.{threading.get_ident()}"
-pq.write_table(table, tmp_pq)
-os.replace(tmp_pq, out_pq)
-"#;
+    let mut child = std::process::Command::new(&python_bin)
+        .arg(&bundle_io_py)
+        .args(["append-json", &bundle.bundle_dir.to_string_lossy()])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| GymError::ParquetBundleWrite {
+            path: bundle.anchors_parquet.display().to_string(),
+            detail: format!("failed spawning {python_bin} {}: {e}", bundle_io_py.display()),
+        })?;
 
-/// Write or atomically append episode turn anchor metadata into `<bundle_dir>/anchors.parquet`,
-/// aligned `0..N` with `ActorTurnStreamRecord::visit41_anchor_id` and `<bundle_dir>/states.safetensors` (`D1`).
+    if let Some(mut child_stdin) = child.stdin.take() {
+        child_stdin
+            .write_all(&stdin_payload)
+            .map_err(|e| GymError::ParquetBundleWrite {
+                path: bundle.anchors_parquet.display().to_string(),
+                detail: format!("failed writing stdin to bundle_io.py: {e}"),
+            })?;
+    }
+
+    let out = child
+        .wait_with_output()
+        .map_err(|e| GymError::ParquetBundleWrite {
+            path: bundle.anchors_parquet.display().to_string(),
+            detail: format!("failed waiting on bundle_io.py: {e}"),
+        })?;
+    if !out.status.success() {
+        return Err(GymError::ParquetBundleWrite {
+            path: bundle.anchors_parquet.display().to_string(),
+            detail: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        });
+    }
+    Ok(bundle)
+}
+
+/// Atomically backfill `h0_pass` in `<bundle_dir>/anchors.parquet` via `scripts/inkling_lab/bundle_io.py` (`S3 P1-3`).
+pub fn backfill_episode_h0_pass_parquet(
+    bundle_dir: &Path,
+    task_id: Option<&str>,
+    run_id: Option<&str>,
+    h0_pass: bool,
+) -> Result<usize, GymError> {
+    let bundle = ParquetSafetensorsBundlePaths::from_bundle_dir(bundle_dir);
+    if !bundle.anchors_parquet.is_file() {
+        return Ok(0);
+    }
+    let bundle_io_py = resolve_bundle_io_script()?;
+    let python_bin = resolve_default_worker_python(Some(&bundle_io_py));
+
+    let _guard = anchors_parquet_write_lock()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    let out = std::process::Command::new(&python_bin)
+        .arg(&bundle_io_py)
+        .args([
+            "backfill-h0",
+            &bundle.bundle_dir.to_string_lossy(),
+            task_id.unwrap_or(""),
+            run_id.unwrap_or(""),
+            if h0_pass { "1" } else { "0" },
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .map_err(|e| GymError::ParquetBundleWrite {
+            path: bundle.anchors_parquet.display().to_string(),
+            detail: format!("failed spawning {python_bin}: {e}"),
+        })?;
+    if !out.status.success() {
+        return Err(GymError::ParquetBundleWrite {
+            path: bundle.anchors_parquet.display().to_string(),
+            detail: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        });
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    Ok(parsed
+        .get("updated_rows")
+        .and_then(serde_json::Value::as_u64)
+        .map_or(0, |n| usize::try_from(n).unwrap_or(0)))
+}
+
+/// Write or atomically append episode turn anchor metadata into the canonical 4-file `D1` bundle
+/// (`anchors.parquet`, `expert_fires.parquet`, `attn_spans.parquet`, `states.safetensors`) via
+/// `scripts/inkling_lab/bundle_io.py`.
 pub fn write_episode_anchors_parquet(
     bundle_dir: &Path,
     episode_id: &str,
@@ -1563,9 +1656,7 @@ pub fn write_episode_anchors_parquet(
     turn_records: &[ActorTurnStreamRecord],
     episode_passed: Option<bool>,
 ) -> Result<PathBuf, GymError> {
-    let bundle = ParquetSafetensorsBundlePaths::from_bundle_dir(bundle_dir);
-    std::fs::create_dir_all(&bundle.bundle_dir)?;
-
+    let canonical_arm = canonicalize_bundle_arm_label(arm_label);
     let effective_kinds: Vec<ExoAnchorKind> = if anchor_kinds.is_empty() {
         vec![ExoAnchorKind::CotEndHandoff]
     } else {
@@ -1573,6 +1664,7 @@ pub fn write_episode_anchors_parquet(
     };
 
     let mut rows_json = Vec::with_capacity(turn_records.len() * effective_kinds.len());
+    let mut attn_spans_json = Vec::new();
     for (idx, rec) in turn_records.iter().enumerate() {
         let role_txt = serde_json::to_value(rec.role_stance)?
             .as_str()
@@ -1601,6 +1693,7 @@ pub fn write_episode_anchors_parquet(
                 || rec.bank_spans.last().map_or(0, |s| s.token_hi),
                 |s| s.token_lo,
             );
+        let kv_tokens = rec.bank_spans.last().map_or(handoff_tok_idx, |s| s.token_hi);
         let mutated = rec.outcome_ok
             && matches!(
                 rec.channel,
@@ -1608,15 +1701,21 @@ pub fn write_episode_anchors_parquet(
             )
             && rec.jj_op_id != rec.pre_turn_jj_op_id;
         let bounced = !rec.outcome_ok;
-        let h0_pass = episode_passed
-            .unwrap_or(rec.outcome_ok && rec.posture_after == WorktreePosture::VerifiedDiff);
-        let obs_preview = if !rec.outcome_ok && rec.posture_after == WorktreePosture::IntegrationUnverified
-        {
-            "integration_unverified".to_string()
-        } else if rec.outcome_ok {
-            format!("ok:{}", rec.posture_after_slug(&posture_txt))
+        let h0_pass = episode_passed;
+        let obs_preview =
+            if !rec.outcome_ok && rec.posture_after == WorktreePosture::IntegrationUnverified {
+                "integration_unverified".to_string()
+            } else if rec.outcome_ok {
+                format!("ok:{}", rec.posture_after_slug(&posture_txt))
+            } else {
+                format!("err:{}", rec.posture_after_slug(&posture_txt))
+            };
+        let phenom_tag = if !rec.outcome_ok && rec.channel == ExoChannel::Respond {
+            Some("mech:premature_respond_bounce")
+        } else if rec.posture_after == WorktreePosture::IntegrationUnverified {
+            Some("mech:integration_unverified")
         } else {
-            format!("err:{}", rec.posture_after_slug(&posture_txt))
+            None
         };
 
         let base_aid_opt = rec.visit41_anchor_id;
@@ -1629,78 +1728,207 @@ pub fn write_episode_anchors_parquet(
             let aid = base_aid_opt
                 .map(|b| b + i64::try_from(k_offset).unwrap_or(0))
                 .or_else(|| i64::try_from(idx).ok());
+            if let Some(aid_val) = aid {
+                for (clause_i, &mass) in rec.l23_clause_attn_mass.iter().enumerate() {
+                    if mass.is_finite() {
+                        attn_spans_json.push(serde_json::json!({
+                            "anchor_id": aid_val,
+                            "visit_idx": 47,
+                            "head_id": 0,
+                            "span_kind": format!("goal_clause_{clause_i}"),
+                            "attn_mass": mass,
+                        }));
+                    }
+                }
+            }
             rows_json.push(serde_json::json!({
                 "anchor_id": aid,
-                "anchor_kind": kind.as_str(),
-                "arm": arm_label,
-                "episode_id": episode_id,
+                "parent_anchor_id": serde_json::Value::Null,
+                "run_id": episode_id,
                 "task_id": task_id,
+                "arm": canonical_arm,
+                "habitat": "swe",
                 "actor_id": actor_str,
                 "actor_path": actor_path,
                 "role_stance": role_txt,
                 "turn_seq": i64::from(rec.global_step),
-                "turn_id": i64::from(rec.turn_id.0),
+                "anchor_kind": kind.as_str(),
                 "tok_idx": i64::try_from(handoff_tok_idx).unwrap_or(0),
                 "channel": rec.channel.as_str(),
-                "posture_after": posture_txt,
                 "mutated": mutated,
                 "bounced": bounced,
+                "kv_tokens": i64::try_from(kv_tokens).unwrap_or(0),
                 "h0_pass": h0_pass,
                 "v41_whitened_max_lag4_cos": rec.v41_whitened_max_lag4_cos.map(f64::from),
-                "deflation_spec_sha16": rec.deflation_spec_sha16,
                 "obs_preview": obs_preview,
-                "payload_preview": "",
+                "payload_preview": format!("turn_id={} posture={}", rec.turn_id.0, posture_txt),
+                "route_score_domain": "exo_isa_13",
+                "phenomenon_tag": phenom_tag,
             }));
         }
     }
 
-    let stdin_payload = serde_json::to_vec(&serde_json::json!({ "rows": rows_json }))?;
-    let ws_script = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../scripts/portia_inkling_stdio_worker.py");
-    let python_bin = resolve_default_worker_python(Some(&ws_script));
-
-    let _guard = anchors_parquet_write_lock()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-    let mut child = std::process::Command::new(&python_bin)
-        .args([
-            "-c",
-            PYARROW_ANCHORS_WRITER_SCRIPT,
-            &bundle.anchors_parquet.to_string_lossy(),
-        ])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| GymError::ParquetBundleWrite {
-            path: bundle.anchors_parquet.display().to_string(),
-            detail: format!("failed spawning {python_bin}: {e}"),
-        })?;
-
-    if let Some(mut child_stdin) = child.stdin.take() {
-        child_stdin
-            .write_all(&stdin_payload)
-            .map_err(|e| GymError::ParquetBundleWrite {
-                path: bundle.anchors_parquet.display().to_string(),
-                detail: format!("failed writing stdin to pyarrow bridge: {e}"),
-            })?;
-    }
-
-    let out = child
-        .wait_with_output()
-        .map_err(|e| GymError::ParquetBundleWrite {
-            path: bundle.anchors_parquet.display().to_string(),
-            detail: format!("failed waiting on pyarrow bridge: {e}"),
-        })?;
-    if !out.status.success() {
-        return Err(GymError::ParquetBundleWrite {
-            path: bundle.anchors_parquet.display().to_string(),
-            detail: String::from_utf8_lossy(&out.stderr).trim().to_string(),
-        });
-    }
-
+    let bundle = append_d1_bundle_rows_json(
+        bundle_dir,
+        &serde_json::json!({
+            "anchors": rows_json,
+            "attn_spans": attn_spans_json,
+            "upsert_existing_ids": true,
+        }),
+    )?;
     Ok(bundle.anchors_parquet)
+}
+
+/// Append `(Sibling_Pass ⊥ Sibling_Fail)` `k_div` contrast rows from a [`SiblingMiningReceipt`]
+/// into a canonical `D1` Phenomenon Vault (`anchors.parquet` + `states.safetensors`), linking
+/// `parent_anchor_id` and tagging `phenomenon_tag` (`D1`).
+#[allow(clippy::too_many_arguments)]
+pub fn append_mined_siblings_to_phenomenon_vault(
+    vault_dir: &Path,
+    run_id: &str,
+    task_id: &str,
+    arm_label: &str,
+    parent_anchor_id: Option<i64>,
+    phenomenon_tag: Option<&str>,
+    mining: &SiblingMiningReceipt,
+) -> Result<ParquetSafetensorsBundlePaths, GymError> {
+    let canonical_arm = canonicalize_bundle_arm_label(arm_label);
+    let mut anchors_json = Vec::with_capacity(mining.siblings.len() + 1);
+    let parent_sentinel_id: i64 = parent_anchor_id.unwrap_or(-1);
+    anchors_json.push(serde_json::json!({
+        "anchor_id": parent_sentinel_id,
+        "parent_anchor_id": serde_json::Value::Null,
+        "run_id": run_id,
+        "task_id": task_id,
+        "arm": canonical_arm,
+        "habitat": "swe",
+        "actor_id": "root",
+        "actor_path": "/root",
+        "role_stance": "implementer",
+        "turn_seq": i64::from(mining.target_turn_id.0),
+        "anchor_kind": "cot_end_handoff",
+        "tok_idx": i64::try_from(mining.prefix_unchanged_tokens).unwrap_or(0),
+        "channel": "edit",
+        "mutated": false,
+        "bounced": true,
+        "kv_tokens": i64::try_from(mining.prefix_unchanged_tokens + mining.baseline_fail_tokens.len()).unwrap_or(0),
+        "h0_pass": false,
+        "emitted_token_id": mining.baseline_fail_tokens.first().copied().map(i64::from),
+        "route_score_domain": "exo_isa_13",
+        "phenomenon_tag": phenomenon_tag,
+        "payload_preview": format!("baseline_fail turn_id={}", mining.target_turn_id.0),
+        "obs_preview": "baseline_fail_parent",
+    }));
+
+    for sib in &mining.siblings {
+        let eff_k_div = sib
+            .k_div_vs_baseline_fail
+            .or_else(|| compute_k_div_first_diff(&sib.turn_tokens, &mining.baseline_fail_tokens));
+        let emitted_tid = eff_k_div
+            .and_then(|k| sib.turn_tokens.get(k).copied())
+            .or_else(|| sib.turn_tokens.first().copied())
+            .map(i64::from);
+        let tok_idx = sib
+            .first_unforced_locus
+            .as_ref()
+            .map(|loc| loc.locus_index)
+            .or(eff_k_div)
+            .unwrap_or(0)
+            .saturating_add(mining.prefix_unchanged_tokens);
+        anchors_json.push(serde_json::json!({
+            "parent_anchor_id": parent_sentinel_id,
+            "run_id": run_id,
+            "task_id": task_id,
+            "arm": canonical_arm,
+            "habitat": "swe",
+            "actor_id": "root",
+            "actor_path": "/root",
+            "role_stance": "implementer",
+            "turn_seq": i64::from(mining.target_turn_id.0),
+            "anchor_kind": "k_div",
+            "tok_idx": i64::try_from(tok_idx).unwrap_or(0),
+            "channel": sib.channel.as_str(),
+            "mutated": sib.passed,
+            "bounced": !sib.passed,
+            "kv_tokens": i64::try_from(mining.prefix_unchanged_tokens + sib.turn_tokens.len()).unwrap_or(0),
+            "h0_pass": sib.passed,
+            "emitted_token_id": emitted_tid,
+            "route_score_domain": "exo_isa_13",
+            "phenomenon_tag": phenomenon_tag.or(Some(if sib.passed {
+                "mech:k_div_sibling_pass"
+            } else {
+                "mech:k_div_sibling_fail"
+            })),
+            "payload_preview": sib.raw_payload.chars().take(120).collect::<String>(),
+            "obs_preview": format!("sib#{} pass={} k_div={:?}", sib.sibling_index, sib.passed, eff_k_div),
+        }));
+    }
+    append_d1_bundle_rows_json(
+        vault_dir,
+        &serde_json::json!({
+            "anchors": anchors_json,
+            "upsert_existing_ids": true,
+        }),
+    )
+}
+
+/// Load [`ActorTurnStreamRecord`]s from a JSONL trace (`turns_stream.jsonl`, `<report>.episodes.jsonl`,
+/// or `failures.jsonl`), optionally filtered by `episode_id` or `task_id`.
+pub fn load_turn_records_from_jsonl_file(
+    jsonl_path: &Path,
+    episode_or_task_filter: Option<&str>,
+) -> Result<Vec<ActorTurnStreamRecord>, GymError> {
+    use std::io::BufRead;
+    let file = std::fs::File::open(jsonl_path)?;
+    let reader = std::io::BufReader::new(file);
+    let mut out = Vec::new();
+    for line_res in reader.lines() {
+        let line = line_res?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let val: serde_json::Value = serde_json::from_str(trimmed)?;
+        // Shape A: `GymEpisodeLedgerRecord` (`{"status": "completed", "task_id": ..., "episode": {...}}`)
+        if let Some(ep_obj) = val.get("episode").filter(|v| v.is_object()) {
+            let tid = ep_obj
+                .get("task_id")
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| val.get("task_id").and_then(serde_json::Value::as_str))
+                .unwrap_or("");
+            if episode_or_task_filter.is_none_or(|f| f.is_empty() || f == tid) {
+                if let Some(arr) = ep_obj.get("actor_turn_records").and_then(serde_json::Value::as_array) {
+                    for item in arr {
+                        out.push(serde_json::from_value(item.clone())?);
+                    }
+                }
+            }
+            continue;
+        }
+        // Shape B: `GymEpisodeForensicPacket` (`failures.jsonl`)
+        if let Some(arr) = val.get("actor_turn_records").and_then(serde_json::Value::as_array) {
+            let tid = val.get("task_id").and_then(serde_json::Value::as_str).unwrap_or("");
+            if episode_or_task_filter.is_none_or(|f| f.is_empty() || f == tid) {
+                for item in arr {
+                    out.push(serde_json::from_value(item.clone())?);
+                }
+            }
+            continue;
+        }
+        // Shape C: `JsonlEnvelope` (`turns_stream.jsonl`)
+        let eid = val
+            .get("episode_id")
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| val.get("task_id").and_then(serde_json::Value::as_str))
+            .unwrap_or("");
+        if episode_or_task_filter.is_none_or(|f| f.is_empty() || f == eid) {
+            if let Ok(rec) = serde_json::from_value::<ActorTurnStreamRecord>(val) {
+                out.push(rec);
+            }
+        }
+    }
+    out.sort_by_key(|r| r.global_step);
+    Ok(out)
 }
 
 trait TurnStreamPostureSlug {

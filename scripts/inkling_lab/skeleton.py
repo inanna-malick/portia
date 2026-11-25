@@ -22,6 +22,29 @@ from safetensors.torch import save_file
 import torch
 
 PORTIA_INKLING_SKELETON_SCHEMA_V1: str = "portia-inkling-skeleton-v1"
+SUPPORTED_INKLING_SKELETON_SCHEMA_VERSIONS: frozenset[str] = frozenset(
+    {PORTIA_INKLING_SKELETON_SCHEMA_V1}
+)
+
+
+def validate_skeleton_schema_version(
+    schema_version: Any,
+    *,
+    source: Path | str = "<memory>",
+) -> str:
+    """Validate `schema_version` on an `inkling_skeleton.safetensors` header, failing closed on missing or unknown versions."""
+    ver = str(schema_version or "").strip()
+    if not ver:
+        raise ValueError(
+            f"Missing 'schema_version' metadata in skeleton safetensors {source}; "
+            f"expected {PORTIA_INKLING_SKELETON_SCHEMA_V1!r}"
+        )
+    if ver not in SUPPORTED_INKLING_SKELETON_SCHEMA_VERSIONS:
+        raise ValueError(
+            f"Unsupported skeleton schema_version {ver!r} in {source}; "
+            f"supported={sorted(SUPPORTED_INKLING_SKELETON_SCHEMA_VERSIONS)}"
+        )
+    return ver
 
 _LAYER_KEY_RE = re.compile(r"^(?:model\.(?:language_model\.|llm\.)?)?layers\.(\d+)\.(.+)$")
 _ATTN_RES_ATTN_Q_RE = re.compile(r"^attn_res\.attn_queries\.(\d+)$")
@@ -419,6 +442,10 @@ def extract_inkling_skeleton(
                 raise RuntimeError(
                     f"Unexpected JSON payload from portia-cli inkling extract-skeleton: {parsed!r}"
                 )
+            if out_path.is_file():
+                with safe_open(str(out_path), framework="pt", device="cpu") as sf_chk:
+                    chk_meta = dict(sf_chk.metadata() or {})
+                validate_skeleton_schema_version(chk_meta.get("schema_version"), source=out_path)
             return SkeletonExtractionReceipt.from_dict(raw_receipt)
 
     cfg = _parse_inkling_config_dict(ckpt_dir)
@@ -603,17 +630,18 @@ def extract_inkling_skeleton(
 
 
 def load_inkling_skeleton(skeleton_path: Path | str) -> dict[str, Any]:
-    """Mmap-load `inkling_skeleton.safetensors` tensors and parsed metadata into Python."""
+    """Mmap-load `inkling_skeleton.safetensors` tensors and parsed metadata into Python with strict `schema_version` validation."""
     path = Path(skeleton_path)
     tensors: dict[str, torch.Tensor] = {}
     with safe_open(str(path), framework="pt", device="cpu") as sf:
         meta = dict(sf.metadata() or {})
+        schema_ver = validate_skeleton_schema_version(meta.get("schema_version"), source=path)
         for k in sf.keys():
             tensors[k] = sf.get_tensor(k)
     config = json.loads(meta.get("config_json", "{}"))
     vocab_meta = json.loads(meta.get("vocab_metadata_json", "{}"))
     return {
-        "schema_version": meta.get("schema_version", ""),
+        "schema_version": schema_ver,
         "config": config,
         "vocab_metadata": vocab_meta,
         "tensors": tensors,

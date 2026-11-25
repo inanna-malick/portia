@@ -58,6 +58,38 @@ impl ConfiguredWorkerClient {
             w.set_episode_deadline(deadline);
         }
     }
+
+    pub fn set_trace_jsonl(&mut self, path: & std::path::Path) -> Result<()> {
+        match self {
+            Self::Stdio(w) => w.set_trace_jsonl(path),
+            Self::SharedStdio(w) => w.set_trace_jsonl(path),
+            Self::Http(w) => w.set_trace_jsonl(path),
+        }
+    }
+
+    pub fn clear_trace_jsonl(&mut self) {
+        match self {
+            Self::Stdio(w) => w.clear_trace_jsonl(),
+            Self::SharedStdio(w) => w.clear_trace_jsonl(),
+            Self::Http(w) => w.clear_trace_jsonl(),
+        }
+    }
+
+    pub fn advance_trace_task_id(&mut self) {
+        match self {
+            Self::Stdio(w) => w.advance_trace_task_id(),
+            Self::SharedStdio(w) => w.advance_trace_task_id(),
+            Self::Http(w) => w.advance_trace_task_id(),
+        }
+    }
+
+    pub fn trace_record(&mut self, record: serde_json::Value) -> Result<()> {
+        match self {
+            Self::Stdio(w) => w.trace_record(record),
+            Self::SharedStdio(w) => w.trace_record(record),
+            Self::Http(w) => w.trace_record(record),
+        }
+    }
 }
 
 impl WorkerTransport for ConfiguredWorkerClient {

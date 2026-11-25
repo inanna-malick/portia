@@ -43,7 +43,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .model_hooks import (
+from ..model_hooks import (
     _get_layers,
     _get_norm_multiplier,
     _get_unembedding_and_final_norm,
@@ -448,8 +448,8 @@ class HeadAndPatchscopeAnalyzer:
         token_pos: int,
         cand_a_id: Optional[int] = None,
         cand_b_id: Optional[int] = None,
-        target_neuron_layer: int = 16,
-        target_neuron_col: int = 998,
+        target_neuron_layer: Optional[int] = None,
+        target_neuron_col: Optional[int] = None,
         top_k_sources: int = 8,
     ) -> Dict[str, Any]:
         """
@@ -587,10 +587,28 @@ class HeadAndPatchscopeAnalyzer:
         # Final unembedding DLA target vector: u_dla = (gamma_final * (W_U[aid] - W_U[bid])) / rms_final
         u_dla = (self.w_u_eff[aid] - self.w_u_eff[bid]).to(self.device) / rms_final
 
-        # Target SwiGLU neuron receptor (default: L16.c0998 on Qwen3.5-0.8B; clamped safely)
-        t_layer_clamped = max(0, min(int(target_neuron_layer), self.n_layers - 1))
-        max_col = int(self.layers[t_layer_clamped].mlp.gate_proj.weight.shape[0]) - 1
-        t_col_clamped = max(0, min(int(target_neuron_col), max_col))
+        # Target SwiGLU neuron receptor (auto-discovers top-|DLA| neuron when caller passes None)
+        if target_neuron_layer is None or target_neuron_col is None:
+            best_abs = -1.0
+            best_lc = (max(0, self.n_layers - 2), 0)
+            scan_start = max(1, self.n_layers // 3) if self.n_layers >= 3 else 0
+            for l_cand in range(scan_start, self.n_layers):
+                if target_neuron_layer is not None and l_cand != max(0, min(int(target_neuron_layer), self.n_layers - 1)):
+                    continue
+                mlp_cand = self.layers[l_cand].mlp
+                x_cand = mlp_in_box[l_cand]
+                act_cand = F.silu(mlp_cand.gate_proj(x_cand).float()) * mlp_cand.up_proj(x_cand).float()
+                dla_cand = (act_cand * (mlp_cand.down_proj.weight.detach().float().T @ u_dla)).abs()
+                col_best = int(torch.argmax(dla_cand).item())
+                val_best = float(dla_cand[col_best].item())
+                if val_best > best_abs:
+                    best_abs = val_best
+                    best_lc = (l_cand, col_best)
+            t_layer_clamped, t_col_clamped = best_lc
+        else:
+            t_layer_clamped = max(0, min(int(target_neuron_layer), self.n_layers - 1))
+            max_col = int(self.layers[t_layer_clamped].mlp.gate_proj.weight.shape[0]) - 1
+            t_col_clamped = max(0, min(int(target_neuron_col), max_col))
         receptor_spec = self.build_target_neuron_receptor(
             h_mid_pre_mlp=pre_mlp_h_box[t_layer_clamped],
             x_mlp_in=mlp_in_box[t_layer_clamped],
@@ -1035,8 +1053,8 @@ class HeadAndPatchscopeAnalyzer:
         token_pos: int,
         cand_a_id: Optional[int] = None,
         cand_b_id: Optional[int] = None,
-        target_neuron_layer: int = 16,
-        target_neuron_col: int = 998,
+        target_neuron_layer: Optional[int] = None,
+        target_neuron_col: Optional[int] = None,
         top_k_sources: int = 8,
     ) -> Dict[str, Any]:
         """
@@ -1070,8 +1088,8 @@ class HeadAndPatchscopeAnalyzer:
         token_pos: int,
         cand_a_id: Optional[int] = None,
         cand_b_id: Optional[int] = None,
-        target_neuron_layer: int = 16,
-        target_neuron_col: int = 998,
+        target_neuron_layer: Optional[int] = None,
+        target_neuron_col: Optional[int] = None,
     ) -> Dict[str, Any]:
         """
         Decompose all 18 Gated-DeltaNet linear-attention layers in `Qwen3.5-0.8B` into their

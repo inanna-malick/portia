@@ -25,7 +25,6 @@ from inkling_worker import (  # noqa: E402
     EXO_CHANNEL_TOKEN_IDS,
     INKLING_CARRIER_OUTLIER_COORDS,
     LiveInkling2LoopEngine,
-    Visit41DeflationStepper,
     apply_qr_deflation,
     calibrate_conformal_threshold,
     clear_deflation_safetensors_cache,
@@ -125,7 +124,7 @@ class InklingDeflationAndRadixSiblingsTests(unittest.TestCase):
         self.assertLess(float((got - ref).abs().max().item()), 1e-12)
 
         # Period-2 and period-4 lag rut detection at D=2304:
-        stepper = Visit41DeflationStepper(
+        stepper = GpuVisit41DeflationStepper(
             mu_bg=torch.zeros((2304,), dtype=torch.float64),
             q_k=torch.empty((2304, 0), dtype=torch.float64),
             gamma=1.0,
@@ -133,6 +132,7 @@ class InklingDeflationAndRadixSiblingsTests(unittest.TestCase):
             rut_cosine_threshold=0.98,
             auto_deflate_on_rut=True,
             max_rut_lag=4,
+            device="cpu",
         )
         stepper.arm()
 

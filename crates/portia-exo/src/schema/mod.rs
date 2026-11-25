@@ -11,7 +11,7 @@ pub mod proptest_support;
 pub use declare_algebra::{
     render_exo_tool_declare_json, sample_permuted_tool_wire_json, EXO_TOOL_DECLARE_JSON,
 };
-pub use defs::{all_exo_tool_schemas, exo_tool_schema};
+pub use defs::{all_exo_tool_schemas, exo_tool_schema, is_trivial_verify_cmd};
 pub use lark_algebra::{
     compile_fold_fluent_lark, compile_tool_unordered_lark, FoldFluentLark, UnorderedJsonObjectLark,
 };

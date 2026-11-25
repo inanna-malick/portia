@@ -9,13 +9,36 @@ use super::guest_protocol::{
 };
 use super::jj_dag::JjSandbox;
 use crate::error::{HarnessInternalError, ModelVisibleToolError};
+use crate::schema::is_trivial_verify_cmd;
 use crate::types::{
-    BashRequest, CommitRequest, EditRequest, ExoToolCall, ExoToolOutcome, OwnedPathSet,
-    PythonRequest, ReadRequest, RespondRequest, RewindRequest, RgRequest, TurnId, WorkspaceRelPath,
+    is_explicit_bash_verification_cmd, is_explicit_python_verification_source, BashRequest,
+    CommitRequest, EditRequest, ExoToolCall, ExoToolOutcome, OwnedPathSet, PythonRequest,
+    ReadRequest, RespondRequest, RewindRequest, RgRequest, TurnId, WorkspaceRelPath,
 };
 use portia_core::exo::ExoChannel;
 
-const DEFAULT_BASH_TIMEOUT_MS: u64 = 120_000;
+const DEFAULT_BASH_TIMEOUT_MS: u64 = 300_000;
+
+fn format_untracked_new_files_note(created_untracked: &[WorkspaceRelPath]) -> String {
+    let visible: Vec<&str> = created_untracked
+        .iter()
+        .map(WorkspaceRelPath::as_str)
+        .filter(|p| !p.split('/').any(|seg| seg.starts_with('.')))
+        .collect();
+    if visible.is_empty() {
+        return String::new();
+    }
+    let shown: Vec<&str> = visible.iter().copied().take(8).collect();
+    let more = visible.len().saturating_sub(shown.len());
+    let list_str = if more == 0 {
+        shown.join(", ")
+    } else {
+        format!("{} (+{more} more)", shown.join(", "))
+    };
+    format!(
+        "\n[untracked new files: {list_str} — use edit or commit to track if part of fix]"
+    )
+}
 
 /// Recoverable tool execution outcome (`Ok(ExoToolOutcome)` or `Err(ModelVisibleToolError)`
 /// rendered into `<|message_tool|>`), distinct from fail-closed [`HarnessInternalError`].
@@ -105,7 +128,15 @@ pub async fn execute_exo_tool_call<P: GuestExecPort>(
         ExoToolCall::Edit(req) => exec_edit(sandbox, req).await,
         ExoToolCall::Bash(req) => exec_bash_at_turn(sandbox, turn_id, req).await,
         ExoToolCall::Python(req) => exec_python(sandbox, req).await,
-        ExoToolCall::Commit(req) => exec_commit(sandbox, turn_id, req).await,
+        ExoToolCall::Commit(req) => {
+            if is_trivial_verify_cmd(req.verify_cmd.as_slice()) {
+                return Ok(Err(ModelVisibleToolError::CommitVerificationFailed {
+                    exit_code: None,
+                    output_preview: "trivial verify_cmd (`true`, `echo`, `:`, `pass`) is forbidden; pass a real test, build, or syntax verification command".to_string(),
+                }));
+            }
+            exec_commit(sandbox, turn_id, req).await
+        }
         ExoToolCall::Rewind(req) => exec_rewind(sandbox, req).await,
         ExoToolCall::Respond(req) => exec_respond(sandbox, req).await,
         ExoToolCall::Fold(_) => Err(HarnessInternalError::InvalidStateTransition {
@@ -317,6 +348,9 @@ pub async fn exec_edit<P: GuestExecPort>(
         | GuestOpReply::ShuttingDown => return Err(unexpected_guest_reply("edit", &reply)),
     };
 
+    sandbox
+        .track_workspace_paths(touched_paths.as_slice())
+        .await?;
     let digest_after = sandbox.tracked_tree_digest().await?;
     Ok(Ok(ExoToolOutcome::Ok {
         channel: ExoChannel::Edit,
@@ -329,7 +363,7 @@ pub async fn exec_edit<P: GuestExecPort>(
     }))
 }
 
-const MUTATING_CHECK_POSTURE_NOTE: &str = "\n[note: command modified tracked workspace files -> posture=dirty_unverified; run a non-mutating check (e.g. pytest) or commit verify_cmd before respond]";
+const MUTATING_CHECK_POSTURE_NOTE: &str = "\n[note: command modified tracked workspace files -> posture=dirty_unverified; run an explicit non-mutating test command (e.g. pytest, cargo test, go test) or commit verify_cmd before respond]";
 
 pub async fn exec_bash<P: GuestExecPort>(
     sandbox: &mut JjSandbox<P>,
@@ -351,6 +385,7 @@ pub async fn exec_bash_at_turn<P: GuestExecPort>(
     }
 
     let digest_before = sandbox.tracked_tree_digest().await?;
+    let untracked_before = sandbox.list_untracked_workspace_files().await?;
     let timeout_ms = req.timeout_ms.unwrap_or(DEFAULT_BASH_TIMEOUT_MS).max(1);
 
     let reply = sandbox
@@ -398,6 +433,11 @@ pub async fn exec_bash_at_turn<P: GuestExecPort>(
     }
 
     let digest_after = sandbox.tracked_tree_digest().await?;
+    let untracked_after = sandbox.list_untracked_workspace_files().await?;
+    let created_untracked: Vec<WorkspaceRelPath> = untracked_after
+        .into_iter()
+        .filter(|p| !untracked_before.contains(p))
+        .collect();
     let tracked_tree_mutated = digest_before.diff_sha256 != digest_after.diff_sha256;
 
     let mut touched_paths = Vec::new();
@@ -408,22 +448,31 @@ pub async fn exec_bash_at_turn<P: GuestExecPort>(
             &digest_after.jj_commit_id,
         )
         .await?;
+    }
 
-        if !matches!(sandbox.lease().owned_paths, OwnedPathSet::Unrestricted) {
-            if let Some(violation) = touched_paths
-                .iter()
-                .find(|p| !sandbox.lease().owned_paths.permits_write(p))
-                .cloned()
-            {
-                sandbox.rewind_to_op(&digest_before.jj_op_id).await?;
-                return Ok(Err(ModelVisibleToolError::OutsideWorkspaceLease {
-                    path: violation.to_string(),
-                }));
+    if !matches!(sandbox.lease().owned_paths, OwnedPathSet::Unrestricted) {
+        if let Some(violation) = touched_paths
+            .iter()
+            .chain(created_untracked.iter())
+            .find(|p| !sandbox.lease().owned_paths.permits_write(p))
+            .cloned()
+        {
+            if tracked_tree_mutated {
+                sandbox
+                    .restore_active_workspace_to_commit(&digest_before.jj_commit_id)
+                    .await?;
             }
+            if !created_untracked.is_empty() {
+                sandbox.remove_workspace_files(&created_untracked).await?;
+            }
+            return Ok(Err(ModelVisibleToolError::OutsideWorkspaceLease {
+                path: violation.to_string(),
+            }));
         }
     }
 
     let exit_ok = exec_out.exit_code == Some(0);
+    let is_verif = is_explicit_bash_verification_cmd(&req.cmd);
     let mut rendered = format!(
         "exit_code={:?} duration_ms={}",
         exec_out.exit_code, exec_out.duration_ms
@@ -436,14 +485,13 @@ pub async fn exec_bash_at_turn<P: GuestExecPort>(
         rendered.push_str("\n[stderr]\n");
         rendered.push_str(&exec_out.stderr);
     }
-    let posture_note = if exit_ok && tracked_tree_mutated && digest_after.non_empty_vs_base {
-        MUTATING_CHECK_POSTURE_NOTE
-    } else {
-        ""
-    };
+    let mut footer = format_untracked_new_files_note(&created_untracked);
+    if exit_ok && tracked_tree_mutated && digest_after.non_empty_vs_base {
+        footer.push_str(MUTATING_CHECK_POSTURE_NOTE);
+    }
     let rendered = ObservationBudgeter::budget_with_preserved_footer(
         &rendered,
-        posture_note,
+        &footer,
         MAX_OBSERVATION_BYTES,
         MAX_SINGLE_READ_LINE_BYTES,
     );
@@ -454,7 +502,7 @@ pub async fn exec_bash_at_turn<P: GuestExecPort>(
         exit_code: exec_out.exit_code,
         tracked_tree_mutated,
         tracked_diff_nonempty_vs_base: digest_after.non_empty_vs_base,
-        verification_passed: exit_ok && !tracked_tree_mutated,
+        verification_passed: exit_ok && !tracked_tree_mutated && is_verif,
         touched_paths,
     }))
 }
@@ -479,6 +527,7 @@ pub async fn exec_python_with_reset<P: GuestExecPort>(
     }
 
     let digest_before = sandbox.tracked_tree_digest().await?;
+    let untracked_before = sandbox.list_untracked_workspace_files().await?;
     let timeout_ms = req.timeout_ms.unwrap_or(DEFAULT_BASH_TIMEOUT_MS).max(1);
     let reply = sandbox
         .exec_active_guest_op(GuestOp::PythonRepl(GuestPythonReplRequest {
@@ -523,6 +572,11 @@ pub async fn exec_python_with_reset<P: GuestExecPort>(
     }
 
     let digest_after = sandbox.tracked_tree_digest().await?;
+    let untracked_after = sandbox.list_untracked_workspace_files().await?;
+    let created_untracked: Vec<WorkspaceRelPath> = untracked_after
+        .into_iter()
+        .filter(|p| !untracked_before.contains(p))
+        .collect();
     let tracked_tree_mutated = digest_before.diff_sha256 != digest_after.diff_sha256;
 
     let mut touched_paths = Vec::new();
@@ -533,22 +587,31 @@ pub async fn exec_python_with_reset<P: GuestExecPort>(
             &digest_after.jj_commit_id,
         )
         .await?;
+    }
 
-        if !matches!(sandbox.lease().owned_paths, OwnedPathSet::Unrestricted) {
-            if let Some(violation) = touched_paths
-                .iter()
-                .find(|p| !sandbox.lease().owned_paths.permits_write(p))
-                .cloned()
-            {
-                sandbox.rewind_to_op(&digest_before.jj_op_id).await?;
-                return Ok(Err(ModelVisibleToolError::OutsideWorkspaceLease {
-                    path: violation.to_string(),
-                }));
+    if !matches!(sandbox.lease().owned_paths, OwnedPathSet::Unrestricted) {
+        if let Some(violation) = touched_paths
+            .iter()
+            .chain(created_untracked.iter())
+            .find(|p| !sandbox.lease().owned_paths.permits_write(p))
+            .cloned()
+        {
+            if tracked_tree_mutated {
+                sandbox
+                    .restore_active_workspace_to_commit(&digest_before.jj_commit_id)
+                    .await?;
             }
+            if !created_untracked.is_empty() {
+                sandbox.remove_workspace_files(&created_untracked).await?;
+            }
+            return Ok(Err(ModelVisibleToolError::OutsideWorkspaceLease {
+                path: violation.to_string(),
+            }));
         }
     }
 
     let exit_ok = py_out.exit_code == Some(0);
+    let is_verif = is_explicit_python_verification_source(&req.source);
     let mut rendered = format!(
         "exit_code={:?} duration_ms={}",
         py_out.exit_code, py_out.duration_ms
@@ -561,14 +624,13 @@ pub async fn exec_python_with_reset<P: GuestExecPort>(
         rendered.push_str("\n[stderr]\n");
         rendered.push_str(&py_out.stderr);
     }
-    let posture_note = if exit_ok && tracked_tree_mutated && digest_after.non_empty_vs_base {
-        MUTATING_CHECK_POSTURE_NOTE
-    } else {
-        ""
-    };
+    let mut footer = format_untracked_new_files_note(&created_untracked);
+    if exit_ok && tracked_tree_mutated && digest_after.non_empty_vs_base {
+        footer.push_str(MUTATING_CHECK_POSTURE_NOTE);
+    }
     let rendered = ObservationBudgeter::budget_with_preserved_footer(
         &rendered,
-        posture_note,
+        &footer,
         MAX_OBSERVATION_BYTES,
         MAX_SINGLE_READ_LINE_BYTES,
     );
@@ -579,7 +641,7 @@ pub async fn exec_python_with_reset<P: GuestExecPort>(
         exit_code: py_out.exit_code,
         tracked_tree_mutated,
         tracked_diff_nonempty_vs_base: digest_after.non_empty_vs_base,
-        verification_passed: exit_ok && !tracked_tree_mutated,
+        verification_passed: exit_ok && !tracked_tree_mutated && is_verif,
         touched_paths,
     }))
 }

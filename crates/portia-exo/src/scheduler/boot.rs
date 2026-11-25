@@ -25,13 +25,41 @@ use portia_core::hylo::{CollapsibleExt, RoseFrame, RoseTree};
 use portia_core::{
     CartridgeBank, ExoRoleStance, KvPrefillDisposition, LotlNormalizedWireChunk, PenOwner,
 };
-use portia_runtime::{CaptureRequest, SplicedKvSlotOutcome, WorkerTransport};
+use portia_runtime::{
+    CaptureRequest, RuntimeError, SplicedKvSlotOutcome, WorkerFatalError, WorkerTransport,
+};
 
-/// Hard upper bound (`< 450` tokens) on a `DoorwayFresh` subagent `Charter` (`Spec 01 §3`).
-pub const EXO_DOORWAY_CHARTER_MAX_TOKENS: usize = 450;
+/// Default upper bound (`4,096` exact BPE tokens on H200) on a `DoorwayFresh` subagent `Charter`
+/// (`RunResourceProfile::doorway_charter_max_tokens`).
+pub const EXO_DOORWAY_CHARTER_MAX_TOKENS: usize = 4_096;
 
-/// Approximate character cap corresponding to `< 450` BPE tokens (`~3.4` chars/token with margin).
-const DOORWAY_CHARTER_MAX_CHARS: usize = 1_480;
+///Prefill validated [`FramedWireTokens`] directly via `worker.prefill_token_batches` (`ADR-12`:
+/// `0` Python string re-tokenization drift), falling back to `worker.prefill` strictly when a
+/// unit-test mock worker returns `WorkerFatalError::UnsupportedTokenBatchReplay`.
+pub(crate) fn prefill_framed_tokens_or_fallback<W: WorkerTransport + ?Sized>(
+    worker: &mut W,
+    bank: CartridgeBank,
+    pen: PenOwner,
+    tokens: &FramedWireTokens,
+    fallback_wire: String,
+    disposition: KvPrefillDisposition,
+) -> Result<(), SchedulerError> {
+    let batch = tokens.as_slice().to_vec();
+    match worker.prefill_token_batches(bank, pen, std::slice::from_ref(&batch), disposition) {
+        Ok(()) => Ok(()),
+        Err(RuntimeError::WorkerFatal(WorkerFatalError::UnsupportedTokenBatchReplay)) => {
+            worker.prefill(
+                bank,
+                pen,
+                LotlNormalizedWireChunk::from_user_prompt_envelope(fallback_wire),
+                disposition,
+                &CaptureRequest::none(),
+            )?;
+            Ok(())
+        }
+        Err(other) => Err(other.into()),
+    }
+}
 
 pub(crate) fn encode_plain_internal(
     bpe_encoder: &dyn PlainBpeEncoder,
@@ -353,26 +381,67 @@ pub fn build_cross_role_reprefill_spans(
     coalesced
 }
 
-fn truncate_to_token_budget(raw: &str, max_tokens: usize, max_chars: usize) -> String {
+fn exact_bpe_len(text: &str, encoder: Option<&dyn PlainBpeEncoder>) -> usize {
+    match encoder {
+        Some(enc) => enc
+            .encode_plain(&normalize_exo_wire_body(text))
+            .map_or_else(|_| estimate_charter_tokens(text), |t| t.len()),
+        None => estimate_charter_tokens(text),
+    }
+}
+
+fn truncate_to_exact_bpe_budget(
+    raw: &str,
+    max_tokens: usize,
+    encoder: Option<&dyn PlainBpeEncoder>,
+) -> (String, usize) {
+    let target = max_tokens.max(16);
+    let safe_full = normalize_exo_wire_body(raw);
+    let full_len = exact_bpe_len(&safe_full, encoder);
+    if full_len < target {
+        return (safe_full, full_len);
+    }
+
     let mut out = String::new();
-    for line in raw.lines() {
+    let mut out_toks = 0usize;
+    for line in safe_full.lines() {
         let candidate = if out.is_empty() {
             line.to_string()
         } else {
             format!("{out}\n{line}")
         };
-        if candidate.chars().count() > max_chars
-            || estimate_charter_tokens(&candidate) >= max_tokens
-        {
+        let cand_toks = exact_bpe_len(&candidate, encoder);
+        if cand_toks >= target {
             break;
         }
         out = candidate;
+        out_toks = cand_toks;
     }
+
     if out.is_empty() {
-        let clipped: String = raw.chars().take(max_chars.min(max_tokens * 3)).collect();
-        return clipped;
+        let chars: Vec<char> = safe_full.chars().collect();
+        let mut lo = 1usize;
+        let mut hi = chars.len();
+        let mut best = String::new();
+        let mut best_toks = 0usize;
+        while lo <= hi {
+            let mid = lo + (hi - lo) / 2;
+            let cand: String = chars[..mid].iter().collect();
+            let toks = exact_bpe_len(&cand, encoder);
+            if toks < target {
+                best = cand;
+                best_toks = toks;
+                lo = mid + 1;
+            } else if mid == 1 {
+                break;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        return (best, best_toks);
     }
-    out
+
+    (out, out_toks)
 }
 
 fn prefixes_overlap(left: &WorkspaceRelPath, right: &WorkspaceRelPath) -> Option<WorkspaceRelPath> {
@@ -471,14 +540,23 @@ fn format_owned_paths_summary(owned: &OwnedPathSet, read_only: bool) -> String {
     }
 }
 
-/// Compact `< 450`-token subagent `Charter` injected via `<|message_parent|>` (`200_044`).
+/// Subagent `Charter` injected via `<|message_parent|>` (`200_044`), bounded strictly under
+/// `doorway_charter_max_tokens` (`4,096` exact BPE tokens on H200).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DoorwayCharter {
     pub wire_body: String,
     pub estimated_tokens: usize,
 }
 
-/// Build a `< 450`-token `Charter` under `subtask.role_stance` and filtered `@scaffold` diff.
+/// Exact-BPE subagent charter paired with optional oversized `@scaffold` diff body spilled to
+/// `.exo_spill/scaffold.diff`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuiltSubagentCharter {
+    pub charter: DoorwayCharter,
+    pub spilled_scaffold_diff: Option<String>,
+}
+
+/// Build a subagent `Charter` under `subtask.role_stance` and filtered `@scaffold` diff.
 #[must_use]
 pub fn build_subagent_charter(
     parent_id: &ActorNodeId,
@@ -497,7 +575,7 @@ pub fn build_subagent_charter(
     )
 }
 
-/// Build a `< 450`-token `Charter`, keeping `ExoForkKind::Speculative` candidate headers uniform
+/// Build a subagent `Charter`, keeping `ExoForkKind::Speculative` candidate headers uniform
 /// across siblings so `GenerateDeflatedSiblings` shares a bit-identical `<|message_parent|>` KV prefix.
 #[must_use]
 pub fn build_subagent_charter_for_fork(
@@ -508,6 +586,56 @@ pub fn build_subagent_charter_for_fork(
     read_only: bool,
     filtered_scaffold_diff: &str,
 ) -> DoorwayCharter {
+    build_subagent_charter_inner(
+        parent_id,
+        child_id,
+        subtask,
+        fork_kind,
+        read_only,
+        filtered_scaffold_diff,
+        EXO_DOORWAY_CHARTER_MAX_TOKENS,
+        None,
+    )
+    .charter
+}
+
+/// Build an exact-BPE-bounded subagent `Charter` (`< max_tokens` via `bpe_encoder`), spilling
+/// oversized `@scaffold` diffs to `.exo_spill/scaffold.diff` (`RunResourceProfile`).
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn build_subagent_charter_with_bpe(
+    parent_id: &ActorNodeId,
+    child_id: &ActorNodeId,
+    subtask: &SubtaskSpec,
+    fork_kind: ExoForkKind,
+    read_only: bool,
+    filtered_scaffold_diff: &str,
+    max_tokens: usize,
+    bpe_encoder: &dyn PlainBpeEncoder,
+) -> BuiltSubagentCharter {
+    build_subagent_charter_inner(
+        parent_id,
+        child_id,
+        subtask,
+        fork_kind,
+        read_only,
+        filtered_scaffold_diff,
+        max_tokens,
+        Some(bpe_encoder),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_subagent_charter_inner(
+    parent_id: &ActorNodeId,
+    child_id: &ActorNodeId,
+    subtask: &SubtaskSpec,
+    fork_kind: ExoForkKind,
+    read_only: bool,
+    filtered_scaffold_diff: &str,
+    max_tokens: usize,
+    bpe_encoder: Option<&dyn PlainBpeEncoder>,
+) -> BuiltSubagentCharter {
     let stance_directive = match subtask.role_stance {
         ExoRoleStance::SpecTester => {
             "Stance: SpecTester (blind to sibling implementation; author executable tests against @scaffold)."
@@ -537,21 +665,49 @@ pub fn build_subagent_charter_for_fork(
         subtask.contract.trim()
     );
 
-    let raw_full = if filtered_scaffold_diff.trim().is_empty() {
-        header
-    } else {
-        format!("{header}\n@scaffold diff:\n{}", filtered_scaffold_diff.trim())
-    };
+    let budget = max_tokens.max(32).saturating_sub(8);
+    let trimmed_diff = filtered_scaffold_diff.trim();
+    if trimmed_diff.is_empty() {
+        let (wire_body, estimated_tokens) =
+            truncate_to_exact_bpe_budget(&header, budget, bpe_encoder);
+        return BuiltSubagentCharter {
+            charter: DoorwayCharter {
+                wire_body,
+                estimated_tokens,
+            },
+            spilled_scaffold_diff: None,
+        };
+    }
 
-    let safe = normalize_exo_wire_body(&truncate_to_token_budget(
-        &raw_full,
-        EXO_DOORWAY_CHARTER_MAX_TOKENS - 8,
-        DOORWAY_CHARTER_MAX_CHARS,
-    ));
-    let estimated_tokens = estimate_charter_tokens(&safe);
-    DoorwayCharter {
-        wire_body: safe,
-        estimated_tokens,
+    let raw_full = format!("{header}\n@scaffold diff:\n{trimmed_diff}");
+    let full_safe = normalize_exo_wire_body(&raw_full);
+    let full_toks = exact_bpe_len(&full_safe, bpe_encoder);
+    if full_toks < budget {
+        return BuiltSubagentCharter {
+            charter: DoorwayCharter {
+                wire_body: full_safe,
+                estimated_tokens: full_toks,
+            },
+            spilled_scaffold_diff: None,
+        };
+    }
+
+    let diff_lines = trimmed_diff.lines().count();
+    let spill_pointer = format!(
+        "\n[full @scaffold diff ({diff_lines} lines) spilled to .exo_spill/scaffold.diff -- inspect via `read`]"
+    );
+    let pointer_toks = exact_bpe_len(&spill_pointer, bpe_encoder).saturating_add(4);
+    let prefix_budget = budget.saturating_sub(pointer_toks).max(16);
+    let (truncated_prefix, _) = truncate_to_exact_bpe_budget(&raw_full, prefix_budget, bpe_encoder);
+    let combined = normalize_exo_wire_body(&format!("{truncated_prefix}{spill_pointer}"));
+    let (wire_body, estimated_tokens) = truncate_to_exact_bpe_budget(&combined, budget, bpe_encoder);
+
+    BuiltSubagentCharter {
+        charter: DoorwayCharter {
+            wire_body,
+            estimated_tokens,
+        },
+        spilled_scaffold_diff: Some(filtered_scaffold_diff.to_string()),
     }
 }
 
@@ -586,6 +742,7 @@ pub fn boot_root_actor_slot<W: WorkerTransport + ?Sized>(
         ExoRoleEnvelope::User,
         &encode_plain_internal(bpe_encoder, &safe_goal)?,
     );
+    let boot_tokens = sys_tokens.clone().concat_framed(&goal_tokens);
 
     let goal_body_offset = sys_tokens.len() + 2;
     let context_tree = RoseTree {
@@ -629,19 +786,20 @@ pub fn boot_root_actor_slot<W: WorkerTransport + ?Sized>(
          <|message_user|><|content_text|>{safe_goal}<|end_message|>"
     );
     worker.select_kv_slot(root_slot.as_str());
-    worker.prefill(
+    prefill_framed_tokens_or_fallback(
+        worker,
         CartridgeBank::Base,
         PenOwner::HarnessPen,
-        LotlNormalizedWireChunk::from_user_prompt_envelope(initial_wire),
+        &boot_tokens,
+        initial_wire,
         KvPrefillDisposition::ResetSessionKv,
-        &CaptureRequest::none(),
     )?;
 
     Ok(state)
 }
 
 /// Boot a `DoorwayFresh` child actor from clean Byte-0 `EXO_TOOL_DECLARE_XML` + `effort = 0.99` +
-/// `<|message_parent|>` (`200_044`) `< 450`-token `Charter`.
+/// `<|message_parent|>` (`200_044`) `Charter`.
 pub fn boot_doorway_fresh_child<W: WorkerTransport + ?Sized>(
     worker: &mut W,
     child_slot: &KvSlotId,
@@ -672,6 +830,7 @@ pub fn boot_doorway_fresh_child<W: WorkerTransport + ?Sized>(
         ExoRoleEnvelope::Parent,
         &encode_plain_internal(bpe_encoder, &charter.wire_body)?,
     );
+    let boot_tokens = sys_tokens.clone().concat_framed(&charter_tokens);
     let charter_body_offset = sys_tokens.len() + 2;
     let context_tree = RoseTree {
         label: ContextNode::RootSession,
@@ -718,12 +877,13 @@ pub fn boot_doorway_fresh_child<W: WorkerTransport + ?Sized>(
     );
 
     worker.select_kv_slot(child_slot.as_str());
-    worker.prefill(
+    prefill_framed_tokens_or_fallback(
+        worker,
         CartridgeBank::Base,
         PenOwner::HarnessPen,
-        LotlNormalizedWireChunk::from_user_prompt_envelope(initial_wire),
+        &boot_tokens,
+        initial_wire,
         KvPrefillDisposition::ResetSessionKv,
-        &CaptureRequest::none(),
     )?;
 
     Ok(state)
@@ -857,7 +1017,7 @@ where
     cloned_tree.children.push(RoseTree {
         label: ContextNode::UserGoal {
             wire_text: charter.wire_body.clone(),
-            tokens: charter_tokens,
+            tokens: charter_tokens.clone(),
             bank: CartridgeBank::Base,
             post_goal_snapshot: None,
         },
@@ -866,12 +1026,13 @@ where
 
     let parent_tok = ExoRoleEnvelope::Parent.token_str();
     let charter_wire = format!("{parent_tok}<|content_text|>{}<|end_message|>", charter.wire_body);
-    worker.prefill(
+    prefill_framed_tokens_or_fallback(
+        worker,
         CartridgeBank::Base,
         PenOwner::HarnessPen,
-        LotlNormalizedWireChunk::from_user_prompt_envelope(charter_wire),
+        &charter_tokens,
+        charter_wire,
         KvPrefillDisposition::AppendIntraTurnKv,
-        &CaptureRequest::none(),
     )?;
 
     let mut boot_splice_outcome = None;

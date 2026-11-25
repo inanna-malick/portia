@@ -54,7 +54,7 @@ from .head_and_patchscope import (
     _resolve_language_config,
     resolve_penultimate_and_final_gqa_layers,
 )
-from .model_hooks import (
+from ..model_hooks import (
     _get_layers,
     _get_norm_multiplier,
     _get_unembedding_and_final_norm,
@@ -626,15 +626,31 @@ class DeltaNetStateScope:
             .float()
         )
         if pos_emb is not None:
-            try:
-                from transformers.models.qwen3_5.modeling_qwen3_5 import (
-                    apply_rotary_pos_emb as apply_rope_qwen35,
+            cos, sin = pos_emb
+            cos_s = cos[:, : t + 1].float()
+            sin_s = sin[:, : t + 1].float()
+            if cos_s.ndim == 3:
+                cos_s = cos_s.unsqueeze(1)
+                sin_s = sin_s.unsqueeze(1)
+            rot_dim = int(cos_s.shape[-1])
+            if 0 < rot_dim <= int(q_normed.shape[-1]) and rot_dim % 2 == 0:
+                def _rot_half(x: torch.Tensor) -> torch.Tensor:
+                    x1 = x[..., : x.shape[-1] // 2]
+                    x2 = x[..., x.shape[-1] // 2 :]
+                    return torch.cat((-x2, x1), dim=-1)
+
+                q_ro = q_normed[..., :rot_dim] * cos_s + _rot_half(q_normed[..., :rot_dim]) * sin_s
+                k_ro = k_normed[..., :rot_dim] * cos_s + _rot_half(k_normed[..., :rot_dim]) * sin_s
+                q_rot = torch.cat([q_ro, q_normed[..., rot_dim:]], dim=-1)
+                k_rot = torch.cat([k_ro, k_normed[..., rot_dim:]], dim=-1)
+            else:
+                import warnings
+
+                warnings.warn(
+                    f"DeltaNetStateScope RoPE rotary_dim={rot_dim} incompatible with head_dim={q_normed.shape[-1]}; using unrotated Q/K",
+                    RuntimeWarning,
+                    stacklevel=2,
                 )
-                cos, sin = pos_emb
-                q_rot, k_rot = apply_rope_qwen35(
-                    q_normed, k_normed, cos[:, : t + 1].float(), sin[:, : t + 1].float()
-                )
-            except Exception:
                 q_rot, k_rot = q_normed, k_normed
         else:
             q_rot, k_rot = q_normed, k_normed

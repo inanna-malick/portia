@@ -5,7 +5,7 @@ import codecs
 
 
 class IncrementalUtf8Decoder:
-    """Stateful incremental UTF-8 decoder over BPE byte pieces."""
+    """Stateful incremental UTF-8 decoder over BPE byte pieces (compatible with `codecs.IncrementalDecoder`)."""
 
     def __init__(self) -> None:
         self._pending = bytearray()
@@ -21,6 +21,17 @@ class IncrementalUtf8Decoder:
         elif final:
             self._pending.clear()
         return decoded
+
+    def decode(self, raw_bytes: bytes, final: bool = False) -> str:
+        return self.push_token_bytes(raw_bytes, final=final)
+
+    def getstate(self) -> tuple[bytes, int]:
+        return (bytes(self._pending), 0)
+
+    def setstate(self, state: tuple[bytes, ...]) -> None:
+        self._pending.clear()
+        if state and state[0]:
+            self._pending.extend(state[0])
 
     def clone(self) -> IncrementalUtf8Decoder:
         out = IncrementalUtf8Decoder()

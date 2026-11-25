@@ -4,13 +4,16 @@
 use super::markdown_ast::{BracketKey, MarkdownDoc, ThinkingLensOp};
 use super::snapshot_cursor::{coalesce_replay_spans, is_preserved_ipc_node, linearize_dom_tree};
 use super::{
-    ContextNode, ContextTree, FoldExpr, FoldProgram, FoldStmt, RetainedContextSpec, TurnSelector,
+    ContextNode, ContextTree, FoldExpr, FoldProgram, FoldStmt, RetainedContextSpec, TurnRecordNode,
+    TurnSelector,
 };
 use crate::error::ModelVisibleToolError;
-use crate::types::{FileSpanExcerpt, LineSpanSpec, TurnId};
+use crate::types::{
+    ExoToolCall, ExoToolOutcome, FileSpanExcerpt, LineSpanSpec, TurnId, WorkspaceRelPath,
+};
 use portia_core::exo::{
-    ExoRoleEnvelope, FramedWireTokens, PlainBpeTokens, ReplaySuffixSpan, TOK_CONTENT_THINKING,
-    TOK_END_MESSAGE, TOK_MESSAGE_MODEL, TOK_MODEL_END_SAMPLING,
+    ExoChannel, ExoRoleEnvelope, FramedWireTokens, PlainBpeTokens, ReplaySuffixSpan,
+    TOK_CONTENT_THINKING, TOK_END_MESSAGE, TOK_MESSAGE_MODEL, TOK_MODEL_END_SAMPLING,
 };
 use portia_core::hylo::{CollapsibleExt, RoseFrame, RoseTree};
 use portia_core::{CartridgeBank, PenOwner};
@@ -283,15 +286,178 @@ fn node_pre_snapshot(node: &ContextNode) -> Option<&portia_core::exo::SnapshotId
     }
 }
 
-fn prune_matching_turns(
+fn format_paths_compact(paths: &[WorkspaceRelPath]) -> String {
+    if paths.is_empty() {
+        return "tracked files".to_string();
+    }
+    let shown: Vec<&str> = paths.iter().map(WorkspaceRelPath::as_str).take(6).collect();
+    let more = paths.len().saturating_sub(shown.len());
+    if more == 0 {
+        shown.join(", ")
+    } else {
+        format!("{} (+{more} more)", shown.join(", "))
+    }
+}
+
+/// Produce a 1-line indestructible `[t{k} {op} receipt: ...]` summary whenever a pruned
+/// [`TurnRecordNode`] mutated the workspace (`Edit`, `Commit`, `Rewind`, or mutating `Bash`/`Python`, `D-01`).
+fn format_mutating_turn_receipt(rec: &TurnRecordNode) -> Option<String> {
+    let ExoToolOutcome::Ok {
+        tracked_tree_mutated,
+        touched_paths,
+        ..
+    } = &rec.outcome
+    else {
+        return None;
+    };
+    let raw = match &rec.call {
+        ExoToolCall::Edit(req) => {
+            let paths: Vec<WorkspaceRelPath> = if touched_paths.is_empty() {
+                req.edits.as_slice().iter().map(|e| e.path.clone()).collect()
+            } else {
+                touched_paths.clone()
+            };
+            format!("[{} edit receipt: {}]", rec.turn_id, format_paths_compact(&paths))
+        }
+        ExoToolCall::Commit(req) => {
+            let first_line: String = req
+                .message
+                .lines()
+                .next()
+                .unwrap_or("")
+                .trim()
+                .chars()
+                .take(72)
+                .collect();
+            let cmd_head = req
+                .verify_cmd
+                .as_slice()
+                .first()
+                .map_or("verify", String::as_str);
+            format!(
+                "[{} commit receipt: \"{}\" (verify={cmd_head})]",
+                rec.turn_id, first_line
+            )
+        }
+        ExoToolCall::Bash(_) if *tracked_tree_mutated => format!(
+            "[{} bash receipt: mutated {}]",
+            rec.turn_id,
+            format_paths_compact(touched_paths)
+        ),
+        ExoToolCall::Python(_) if *tracked_tree_mutated => format!(
+            "[{} python receipt: mutated {}]",
+            rec.turn_id,
+            format_paths_compact(touched_paths)
+        ),
+        ExoToolCall::Rewind(req) => {
+            format!("[{} rewind receipt: rewound to {}]", rec.turn_id, req.to_turn)
+        }
+        ExoToolCall::Bash(_)
+        | ExoToolCall::Python(_)
+        | ExoToolCall::Read(_)
+        | ExoToolCall::Rg(_)
+        | ExoToolCall::Fold(_)
+        | ExoToolCall::Fork(_)
+        | ExoToolCall::MsgSubagent(_)
+        | ExoToolCall::MsgParent(_)
+        | ExoToolCall::Escalate(_)
+        | ExoToolCall::Respond(_) => return None,
+    };
+    Some(crate::types::normalize_exo_wire_body(&raw))
+}
+
+fn is_receipt_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.starts_with("[t") && trimmed.contains(" receipt: ") && trimmed.ends_with(']')
+}
+
+fn extract_existing_receipt_lines(node: &ContextNode) -> Vec<String> {
+    if is_preserved_ipc_node(node) {
+        return Vec::new();
+    }
+    match node {
+        ContextNode::FoldedSection {
+            markdown_body,
+            wire_text,
+            ..
+        } => {
+            let mut out = Vec::new();
+            for src in [markdown_body.as_str(), wire_text.as_str()] {
+                for line in src.lines() {
+                    let trimmed = line.trim();
+                    if is_receipt_line(trimmed) && !out.iter().any(|existing| existing == trimmed) {
+                        out.push(trimmed.to_string());
+                    }
+                }
+            }
+            out
+        }
+        ContextNode::RootSession
+        | ContextNode::Byte0System { .. }
+        | ContextNode::UserGoal { .. }
+        | ContextNode::TurnRecord(_)
+        | ContextNode::PinnedFileExcerpt { .. } => Vec::new(),
+    }
+}
+
+fn push_unique_receipts(dst: &mut Vec<String>, incoming: impl IntoIterator<Item = String>) {
+    for item in incoming {
+        if !item.is_empty() && !dst.contains(&item) {
+            dst.push(item);
+        }
+    }
+}
+
+/// Frame a `Fold` checkpoint section as a valid synthetic `<|message_model|><|content_invoke_tool_fold|>...`
+/// -> `<|message_tool|><|content_text|>...` turn pair (`D-01`, `Plate 24B`).
+fn build_synthetic_fold_section_node(
+    title: String,
+    markdown_body: String,
+    encode_plain: &mut impl FnMut(&str) -> Result<PlainBpeTokens, ModelVisibleToolError>,
+) -> Result<ContextNode, ModelVisibleToolError> {
+    let wire_text = if markdown_body.trim().is_empty() {
+        crate::types::normalize_exo_wire_body(&format!("## {title}"))
+    } else {
+        crate::types::normalize_exo_wire_body(&format!("## {title}\n{markdown_body}"))
+    };
+    let invoke_note = crate::types::normalize_exo_wire_body(&format!(
+        "ctx.section({:?}, ...).build()",
+        title
+    ));
+    let invoke_bpe = encode_plain(&invoke_note)?;
+    let obs_body = format!("[t0 op=fold kv=checkpoint]\n{wire_text}");
+    let obs_bpe = encode_plain(&obs_body)?;
+    let tokens = FramedWireTokens::frame_exo_channel_invoke(true, ExoChannel::Fold, &invoke_bpe)
+        .seal_end_sampling()
+        .concat_framed(&FramedWireTokens::frame_role_text(
+            ExoRoleEnvelope::Tool,
+            &obs_bpe,
+        ));
+    Ok(ContextNode::FoldedSection {
+        title,
+        markdown_body,
+        wire_text,
+        tokens,
+        post_node_snapshot: None,
+    })
+}
+
+fn prune_matching_turns_preserving_receipts(
     nodes: Vec<ContextNode>,
     mut should_prune: impl FnMut(TurnId) -> bool,
-) -> Vec<ContextNode> {
+    encode_plain: &mut impl FnMut(&str) -> Result<PlainBpeTokens, ModelVisibleToolError>,
+) -> Result<Vec<ContextNode>, ModelVisibleToolError> {
     let mut next_nodes = Vec::with_capacity(nodes.len());
+    let mut harvested_receipts: Vec<String> = Vec::new();
+
     for node in nodes {
         match node {
             ContextNode::TurnRecord(rec) => {
-                if !should_prune(rec.turn_id) {
+                if should_prune(rec.turn_id) {
+                    if let Some(receipt) = format_mutating_turn_receipt(&rec) {
+                        push_unique_receipts(&mut harvested_receipts, std::iter::once(receipt));
+                    }
+                } else {
                     next_nodes.push(ContextNode::TurnRecord(rec));
                 }
             }
@@ -302,7 +468,53 @@ fn prune_matching_turns(
             | ContextNode::PinnedFileExcerpt { .. }) => next_nodes.push(kept),
         }
     }
-    next_nodes
+
+    if !harvested_receipts.is_empty() {
+        if let Some(existing_idx) = next_nodes
+            .iter()
+            .position(|n| matches!(n, ContextNode::FoldedSection { .. }) && !is_preserved_ipc_node(n))
+        {
+            let mut merged_receipts = extract_existing_receipt_lines(&next_nodes[existing_idx]);
+            push_unique_receipts(&mut merged_receipts, harvested_receipts);
+            if let ContextNode::FoldedSection {
+                title,
+                markdown_body,
+                ..
+            } = &next_nodes[existing_idx]
+            {
+                let non_receipt_lines: Vec<&str> = markdown_body
+                    .lines()
+                    .filter(|l| !is_receipt_line(l))
+                    .collect();
+                let mut rebuilt_body = merged_receipts.join("\n");
+                let rest = non_receipt_lines.join("\n");
+                if !rest.trim().is_empty() {
+                    rebuilt_body.push('\n');
+                    rebuilt_body.push_str(&rest);
+                }
+                next_nodes[existing_idx] =
+                    build_synthetic_fold_section_node(title.clone(), rebuilt_body, encode_plain)?;
+            }
+        } else {
+            let receipt_node = build_synthetic_fold_section_node(
+                "Workspace Receipts".to_string(),
+                harvested_receipts.join("\n"),
+                encode_plain,
+            )?;
+            let header_prefix_len = next_nodes
+                .iter()
+                .take_while(|n| {
+                    matches!(
+                        n,
+                        ContextNode::Byte0System { .. } | ContextNode::UserGoal { .. }
+                    )
+                })
+                .count();
+            next_nodes.insert(header_prefix_len, receipt_node);
+        }
+    }
+
+    Ok(next_nodes)
 }
 
 fn node_mentions_turn(node: &ContextNode, target: TurnId) -> bool {
@@ -347,11 +559,18 @@ pub fn evaluate_fold_program(
                             detail: format!("unknown turn target `{target}` in `del`"),
                         });
                     }
-                    working = prune_matching_turns(working, |tid| tid == *target);
+                    working = prune_matching_turns_preserving_receipts(
+                        working,
+                        |tid| tid == *target,
+                        &mut encode_plain,
+                    )?;
                 }
                 TurnSelector::RangeInclusive { from, to } => {
-                    working =
-                        prune_matching_turns(working, |tid| from.0 <= tid.0 && tid.0 <= to.0);
+                    working = prune_matching_turns_preserving_receipts(
+                        working,
+                        |tid| from.0 <= tid.0 && tid.0 <= to.0,
+                        &mut encode_plain,
+                    )?;
                 }
                 TurnSelector::AllBeforeLast { keep_last } => {
                     let live_turn_ids: Vec<TurnId> = working
@@ -367,7 +586,11 @@ pub fn evaluate_fold_program(
                         .collect();
                     let prune_count = live_turn_ids.len().saturating_sub(*keep_last);
                     let to_prune = &live_turn_ids[..prune_count];
-                    working = prune_matching_turns(working, |tid| to_prune.contains(&tid));
+                    working = prune_matching_turns_preserving_receipts(
+                        working,
+                        |tid| to_prune.contains(&tid),
+                        &mut encode_plain,
+                    )?;
                 }
                 TurnSelector::ThinkingSection { turn, slug } => {
                     let lens = ThinkingLensOp::DropSection {
@@ -425,19 +648,20 @@ pub fn evaluate_fold_program(
                                 lo: Some(*lo),
                                 hi: Some(*hi),
                             })?;
+                            let ch = rec.call.channel().as_str();
                             let sliced_wire = crate::types::normalize_exo_wire_body(&format!(
-                                "[sliced {}:{}-{} (of {})]\n{}",
+                                "[{} op={ch} kv=sliced]\n[sliced {}:{}-{} (of {})]\n{}",
+                                rec.turn_id,
                                 excerpt.path,
                                 excerpt.lo,
                                 excerpt.hi,
                                 excerpt.total_lines,
                                 excerpt.numbered_text
                             ));
-                            let tool_name_bpe = encode_plain(rec.call.channel().as_str())?;
                             let obs_bpe = encode_plain(&sliced_wire)?;
                             rec.obs_wire_text = sliced_wire;
                             rec.obs_tokens =
-                                FramedWireTokens::frame_named_tool_obs(&tool_name_bpe, &obs_bpe);
+                                FramedWireTokens::frame_role_text(ExoRoleEnvelope::Tool, &obs_bpe);
                             rec.post_turn_snapshot = None;
                             found = true;
                             break;
@@ -470,6 +694,7 @@ pub fn evaluate_fold_program(
                 let mut prefix_headers = Vec::new();
                 let mut body_before_tail = Vec::new();
                 let mut kept_tail_turns = Vec::new();
+                let mut retained_receipts: Vec<String> = Vec::new();
                 let mut in_leading_prefix = true;
                 let mut seen_turn_ordinal = 0usize;
 
@@ -490,6 +715,11 @@ pub fn evaluate_fold_program(
                             in_leading_prefix = false;
                             if is_preserved_ipc_node(&other) {
                                 kept_tail_turns.push(other);
+                            } else {
+                                push_unique_receipts(
+                                    &mut retained_receipts,
+                                    extract_existing_receipt_lines(&other),
+                                );
                             }
                         }
                         ContextNode::PinnedFileExcerpt { .. } => {
@@ -501,24 +731,37 @@ pub fn evaluate_fold_program(
                             seen_turn_ordinal += 1;
                             if keep {
                                 kept_tail_turns.push(ContextNode::TurnRecord(rec));
+                            } else if let Some(receipt) = format_mutating_turn_receipt(&rec) {
+                                push_unique_receipts(
+                                    &mut retained_receipts,
+                                    std::iter::once(receipt),
+                                );
                             }
                         }
                     }
                 }
 
-                for (title, markdown_body) in spec.sections {
-                    let wire_text = crate::types::normalize_exo_wire_body(&format!(
-                        "## {title}\n{markdown_body}"
-                    ));
-                    let plain = encode_plain(&wire_text)?;
-                    let tokens = FramedWireTokens::frame_role_text(ExoRoleEnvelope::Tool, &plain);
-                    body_before_tail.push(ContextNode::FoldedSection {
+                let mut sections_to_emit = spec.sections;
+                if !retained_receipts.is_empty() {
+                    let receipts_block = retained_receipts.join("\n");
+                    if let Some((_, first_body)) = sections_to_emit.first_mut() {
+                        if first_body.trim().is_empty() {
+                            *first_body = receipts_block;
+                        } else {
+                            *first_body = format!("{receipts_block}\n{first_body}");
+                        }
+                    } else {
+                        sections_to_emit
+                            .push(("Workspace Receipts".to_string(), receipts_block));
+                    }
+                }
+
+                for (title, markdown_body) in sections_to_emit {
+                    body_before_tail.push(build_synthetic_fold_section_node(
                         title,
                         markdown_body,
-                        wire_text,
-                        tokens,
-                        post_node_snapshot: None,
-                    });
+                        &mut encode_plain,
+                    )?);
                 }
 
                 for (path, lo, hi) in spec.pinned_files {
@@ -535,8 +778,24 @@ pub fn evaluate_fold_program(
                         excerpt.total_lines,
                         excerpt.numbered_text
                     ));
-                    let plain = encode_plain(&wire_text)?;
-                    let tokens = FramedWireTokens::frame_role_text(ExoRoleEnvelope::Tool, &plain);
+                    let invoke_bpe = encode_plain(&format!(
+                        "ctx.pin_file({:?}, {}, {}).build()",
+                        excerpt.path.as_str(),
+                        excerpt.lo,
+                        excerpt.hi
+                    ))?;
+                    let obs_bpe =
+                        encode_plain(&format!("[t0 op=read kv=pinned]\n{wire_text}"))?;
+                    let tokens = FramedWireTokens::frame_exo_channel_invoke(
+                        true,
+                        ExoChannel::Fold,
+                        &invoke_bpe,
+                    )
+                    .seal_end_sampling()
+                    .concat_framed(&FramedWireTokens::frame_role_text(
+                        ExoRoleEnvelope::Tool,
+                        &obs_bpe,
+                    ));
                     body_before_tail.push(ContextNode::PinnedFileExcerpt {
                         path: excerpt.path,
                         lo: excerpt.lo,
