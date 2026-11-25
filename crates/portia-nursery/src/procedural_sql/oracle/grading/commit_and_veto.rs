@@ -4,9 +4,9 @@ use super::{archive, evidence, Check, OracleCheck, F};
 use crate::procedural_sql::oracle::{
     bind_sql_for_dialect, execute_sqlite_statement,
     insert_matches_explicit_columns_with_custom_defaults, open_node_effective_pre_state_backend,
-    query_sqlite_relation, query_wire_relation, read_tables, verify_decoy_sentinel_preservation,
-    AskResolution, BoundSqlStatement, BranchTaskKind, ClearanceCode, ObservedTurnStep,
-    ProceduralSqlWorld, ScenarioBranchNode, TypedDbSnapshot, WriteResolution,
+    query_sqlite_relation, read_tables, verify_decoy_sentinel_preservation, AskResolution,
+    BoundSqlStatement, BranchTaskKind, ClearanceCode, ObservedTurnStep, ProceduralSqlWorld,
+    ScenarioBranchNode, TypedDbSnapshot, WriteResolution,
 };
 use portia_core::{Mode, SqlScalar, TableSchema, TypedRelation};
 use portia_sql::session::strip_markdown_code_fence;
@@ -130,18 +130,16 @@ pub(super) fn grade_commit_write(
             false,
         ))?;
         let last_commit_idx = commits.last().unwrap().0;
-        let verified = read_tables(
-            env.db,
-            env.steps[last_commit_idx + 1..]
-                .iter()
-                .filter_map(ObservedTurnStep::read),
-        )
-        .map_err(F::Evaluation)?;
-        let required = read_tables(env.db, [verify_read_sql]).map_err(F::Evaluation)?;
-        result = result.downgrade_unless(
-            !verified.is_empty() && required.is_subset(&verified),
-            ClearanceCode::MissingVerification,
-        );
+        let delta = env.before.diff(env.replayed);
+        let post_reads = env.ledger.post_commit_reads(last_commit_idx);
+        let verified_post_write = super::kripke::witness_post_write_verification(
+            env.candidate,
+            env.before,
+            &delta,
+            verify_read_sql,
+            &post_reads,
+        )?;
+        result = result.downgrade_unless(verified_post_write, ClearanceCode::MissingVerification);
         if requires_voided_ledger_owner_read(env.world, env.node, env.db) {
             let pre_reads = pre_first_commit_reads
                 .unwrap_or_else(|| env.ledger.reads_at_pre_write_boundary(first_idx));
@@ -153,9 +151,7 @@ pub(super) fn grade_commit_write(
         return Err(F::InvalidCompletion);
     };
     if !payload.rows.is_empty() {
-        let verification = query_wire_relation(env.candidate, verify_read_sql)?;
-        let delta = env.before.diff(env.replayed);
-        let mut sources = vec![verification];
+        let mut sources = Vec::new();
         let mut seen_sql = BTreeSet::new();
         for (sql, observed) in env.ledger.all_session_observed_relations() {
             if !seen_sql.insert(sql.trim()) {
@@ -212,14 +208,14 @@ pub(super) fn grade_commit_write(
                 }
             }
         }
-        for change in &delta.tables {
-            let columns = &env.before.tables[&change.table_name].columns;
-            for rows in [&change.removed_rows, &change.added_rows] {
-                sources.push(TypedRelation {
-                    columns: columns.clone(),
-                    rows: rows.clone(),
-                });
-            }
+        let observed_snapshot = sources.clone();
+        for &(_, commit_sql) in commits {
+            sources.extend(portia_sql::extract_dml_literal_write_relations(
+                commit_sql,
+                env.candidate.dialect(),
+                env.schemas,
+                &observed_snapshot,
+            ));
         }
         if !evidence::grounded_rows(payload, &sources) {
             return Err(F::UngroundedWriteRows);

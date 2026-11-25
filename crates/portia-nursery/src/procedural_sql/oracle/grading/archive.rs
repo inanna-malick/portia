@@ -365,6 +365,18 @@ impl<'a> SessionEpistemicLedger<'a> {
             .collect()
     }
 
+    /// Every current-room `Mode::Read` receipt strictly after `last_commit_idx`.
+    pub(in crate::procedural_sql::oracle) fn post_commit_reads(
+        &self,
+        last_commit_idx: usize,
+    ) -> Vec<(&'a str, &WireVisiblePage)> {
+        self.current_reads
+            .iter()
+            .filter(|r| r.step_idx.is_some_and(|idx| idx > last_commit_idx))
+            .map(|r| (r.sql, &r.page))
+            .collect()
+    }
+
     pub(in crate::procedural_sql::oracle) fn is_table_probed(&self, table: &str) -> bool {
         self.session_probed_tables
             .contains(&table.to_ascii_lowercase())
@@ -522,6 +534,8 @@ struct DecodedWireObservation {
     columns: Option<serde_json::Value>,
     rows_affected: Option<usize>,
     #[serde(default)]
+    completeness: Option<String>,
+    #[serde(default)]
     rows_truncated: Option<bool>,
     #[serde(default)]
     execution_truncated: Option<bool>,
@@ -532,8 +546,12 @@ pub(in crate::procedural_sql::oracle) fn observed_page(
 ) -> Result<Option<WireVisiblePage>, F> {
     let obs =
         portia_runtime::ObservationWireChunk::decode_tool_response::<DecodedWireObservation>(wire)?;
-    let rows_truncated =
-        obs.rows_truncated.unwrap_or(false) || obs.execution_truncated.unwrap_or(false);
+    if obs.completeness.as_deref() == Some("aborted_before_first_row") {
+        return Ok(None);
+    }
+    let rows_truncated = obs.rows_truncated.unwrap_or(false)
+        || obs.execution_truncated.unwrap_or(false)
+        || obs.completeness.as_deref() == Some("truncated_after_rows");
     match obs.status {
         WireObservationStatus::Error
         | WireObservationStatus::Clarified

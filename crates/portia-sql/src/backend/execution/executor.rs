@@ -2,7 +2,7 @@
 //! canonical schema discovery delegation, and bounded transactional write execution (`SqlxMultiDbBackend`).
 
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -53,6 +53,7 @@ pub struct SqlxMultiDbBackend {
     pub(in crate::backend) access_mode: DbAccessMode,
     pub(in crate::backend) initial_access_mode: DbAccessMode,
     pub(in crate::backend) isolated_sandbox: Option<Arc<tempfile::TempDir>>,
+    pub(in crate::backend) catalog_discovery_calls: AtomicU64,
 }
 
 impl SqlxMultiDbBackend {
@@ -156,6 +157,7 @@ impl SqlxMultiDbBackend {
             access_mode: access,
             initial_access_mode: access,
             isolated_sandbox: None,
+            catalog_discovery_calls: AtomicU64::new(0),
         })
     }
 
@@ -218,8 +220,15 @@ impl SqlxMultiDbBackend {
     /// Discover all non-system tables and valid user views with `row_count = 0` (`0` count queries),
     /// foreign keys, and `CHECK` constraints.
     pub fn discover_schemas_metadata(&self) -> Result<Vec<TableSchema>> {
+        self.catalog_discovery_calls.fetch_add(1, Ordering::Relaxed);
         self.runtime
             .block_on(discover_all_table_schemas(&self.pool, false, true))
+    }
+
+    /// Return the total number of live `discover_schemas_metadata` catalog queries executed on this handle.
+    #[must_use]
+    pub fn catalog_discovery_calls(&self) -> u64 {
+        self.catalog_discovery_calls.load(Ordering::Relaxed)
     }
 
     /// Discover strictly base tables (excluding views) with `row_count = 0`, foreign keys,
@@ -452,7 +461,7 @@ impl SqlxMultiDbBackend {
         };
         self.runtime.block_on(async {
             let target_wire = stmt_ref.to_wire_target();
-            let (rows_affected, mutated_tables) = match &self.pool {
+            let (rows_affected, mutated_tables, sqlite_epoch_delta) = match &self.pool {
                 LiveSqlxPool::Sqlite(p) => {
                     // Reserve the writer before catalog reads. A deferred read snapshot
                     // cannot be promoted after a competing WAL writer commits.
@@ -460,32 +469,23 @@ impl SqlxMultiDbBackend {
                     sqlx::raw_sql("PRAGMA foreign_keys = ON; PRAGMA query_only = OFF;")
                         .execute(&mut *tx)
                         .await?;
-                    let n = match run_sqlite_write(&mut tx, &args).await {
-                        Ok(n) => {
+                    match run_sqlite_write(&mut tx, &args).await {
+                        Ok((n, mutated, epoch_delta)) => {
                             tx.commit().await?;
-                            n
+                            (n, mutated, Some(epoch_delta))
                         }
                         Err(e) => {
                             let _ = tx.rollback().await;
                             return Err(e);
                         }
-                    };
-                    let qref = QualifiedTableRef {
-                        schema: stmt_ref
-                            .schema
-                            .as_deref()
-                            .filter(|s| !s.eq_ignore_ascii_case("main"))
-                            .map(str::to_owned),
-                        table: stmt_ref.table.clone(),
-                    };
-                    (n, (n > 0).then_some(qref).into_iter().collect())
+                    }
                 }
                 LiveSqlxPool::Postgres(p) => {
                     let mut tx = p.begin().await?;
                     match run_postgres_write(&mut tx, &args).await {
-                        Ok(res) => {
+                        Ok((n, mutated)) => {
                             tx.commit().await?;
-                            res
+                            (n, mutated, None)
                         }
                         Err(e) => {
                             let _ = tx.rollback().await;
@@ -496,9 +496,9 @@ impl SqlxMultiDbBackend {
                 LiveSqlxPool::MySql(p) => {
                     let mut tx = p.begin().await?;
                     match run_mysql_write(&mut tx, &args).await {
-                        Ok(res) => {
+                        Ok((n, mutated)) => {
                             tx.commit().await?;
-                            res
+                            (n, mutated, None)
                         }
                         Err(e) => {
                             let _ = tx.rollback().await;
@@ -512,6 +512,7 @@ impl SqlxMultiDbBackend {
                 write_op: parsed_op,
                 rows_affected,
                 mutated_tables,
+                sqlite_epoch_delta,
             })
         })
     }

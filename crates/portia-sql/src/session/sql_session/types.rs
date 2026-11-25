@@ -6,7 +6,7 @@ use super::super::observation::TableName;
 pub use crate::engine::DatabaseSnapshot;
 use crate::SqlQueryBudget;
 use crate::{DiscoveryPhase, EpistemicPhaseState, PendingWriteObligation};
-use portia_core::{PriorReadState, WriteConfirmState};
+use portia_core::{PriorReadState, ReadCompleteness, WriteConfirmState};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -61,12 +61,25 @@ impl DriverInterruptHandle {
 
 pub(super) const MAX_PREVIEW_READ_ROWS: usize = 64;
 
-/// Bounded snapshot of a `Mode::Read` observation (`<= MAX_PREVIEW_READ_ROWS` rows).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// Bounded snapshot of a `Mode::Read` observation (`<= MAX_PREVIEW_READ_ROWS` rows) paired with
+/// its 4-state [`ReadCompleteness`] witness.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReadPreviewSnapshot {
     pub columns: Vec<String>,
     pub rows: Vec<Vec<serde_json::Value>>,
     pub referenced_tables: BTreeSet<String>,
+    pub completeness: ReadCompleteness,
+}
+
+impl Default for ReadPreviewSnapshot {
+    fn default() -> Self {
+        Self {
+            columns: Vec::new(),
+            rows: Vec::new(),
+            referenced_tables: BTreeSet::new(),
+            completeness: ReadCompleteness::CompleteEmpty,
+        }
+    }
 }
 
 /// Lifetime-partitioned per-task epistemic state reset atomically by [`super::LiveSqlSessionDriver::begin_new_task`].
@@ -77,6 +90,7 @@ pub struct TaskEpistemicState {
     pub task_probes_executed: u64,
     pub db_reads_executed: u64,
     pub write_confirm: WriteConfirmState,
+    pub prior_read: PriorReadState,
     pub last_read: Option<ReadPreviewSnapshot>,
     pub last_execution_limit_hit: Option<SqlExecutionLimitHit>,
     pub pending_write_verifications: Vec<BTreeSet<TableName>>,
@@ -163,9 +177,11 @@ impl TaskEpistemicState {
             has_committed_write: self.writes_committed > 0,
             ask_answered_in_task: self.ask_clarified_in_task || self.ask_nudged_since_last_db_step,
             unchanged_repeat_read_exhausted,
-            prior_read: match &self.last_read {
-                None => PriorReadState::Unread,
-                Some(snap) => PriorReadState::from_row_count(snap.rows.len()),
+            prior_read: match (self.prior_read, &self.last_read) {
+                (PriorReadState::Unread, Some(snap)) => {
+                    PriorReadState::Unread.record_read(snap.completeness)
+                }
+                (prior, _) => prior,
             },
         }
     }

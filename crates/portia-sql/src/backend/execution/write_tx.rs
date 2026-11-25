@@ -1,15 +1,19 @@
 //! Transaction-level write execution, schema-qualified target verification, and
-//! cascade-/trigger-aware `max_write_rows` row-cap enforcement ().
+//! cascade-/trigger-aware `max_write_rows` row-cap enforcement across SQLite, PostgreSQL, and MySQL.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use sqlx::{MySqlConnection, PgConnection, SqliteConnection};
 
-use crate::engine::QualifiedTableRef;
-
-use crate::backend::SqlDialectKind;
+use super::mysql_closure::{
+    discover_and_verify_mysql_write_closure, query_mysql_innodb_row_counter_sum,
+    snapshot_mysql_secondary_closure_digests,
+};
+use super::sqlite_write_delta::execute_sqlite_write_with_delta;
 use super::write_error::GuardedWriteError;
+use crate::backend::{SqlDialectKind, SqliteWriteEpochDelta};
+use crate::engine::QualifiedTableRef;
 
 pub(crate) struct WriteTxArgs<'a> {
     pub sql: &'a str,
@@ -52,7 +56,7 @@ pub(crate) fn verify_resolved_target(
     })
 }
 
-fn reject_view(is_view: bool, target: &QualifiedTableRef) -> Result<(), GuardedWriteError> {
+pub(crate) fn reject_view(is_view: bool, target: &QualifiedTableRef) -> Result<(), GuardedWriteError> {
     if is_view {
         return Err(GuardedWriteError::InvalidWriteSql(
             crate::SqlBindError::ReadOnlyView(target.to_wire_target()).to_string(),
@@ -61,7 +65,7 @@ fn reject_view(is_view: bool, target: &QualifiedTableRef) -> Result<(), GuardedW
     Ok(())
 }
 
-fn finish_write_checks(
+pub(crate) fn finish_write_checks(
     affected: usize,
     args: &WriteTxArgs<'_>,
 ) -> std::result::Result<usize, GuardedWriteError> {
@@ -80,29 +84,11 @@ fn finish_write_checks(
 pub(crate) async fn run_sqlite_write(
     conn: &mut SqliteConnection,
     args: &WriteTxArgs<'_>,
-) -> std::result::Result<usize, GuardedWriteError> {
-    let resolved = verify_resolved_target(SqlDialectKind::Sqlite, "main", args)?;
-    // SQLite searches temp, main, then attached databases for an unqualified name.
-    let kind: Option<String> = sqlx::query_scalar(
-        "SELECT t.type FROM pragma_table_list t JOIN pragma_database_list d ON d.name=t.schema
-         WHERE t.name=? COLLATE NOCASE AND (? IS NULL OR t.schema=? COLLATE NOCASE)
-         ORDER BY CASE t.schema WHEN 'temp' THEN -1 ELSE d.seq END LIMIT 1",
-    ).bind(&args.stmt_ref.table).bind(&args.stmt_ref.schema).bind(&args.stmt_ref.schema)
-        .fetch_optional(&mut *conn).await?;
-    reject_view(kind.as_deref() == Some("view"), &resolved)?;
-    let t0: i64 = sqlx::query_scalar("SELECT total_changes()")
-        .fetch_one(&mut *conn)
-        .await
-        .unwrap_or(0);
-    let done = sqlx::query(args.sql).execute(&mut *conn).await?;
-    let t1: i64 = sqlx::query_scalar("SELECT total_changes()")
-        .fetch_one(&mut *conn)
-        .await
-        .unwrap_or(t0);
-    let affected = usize::try_from(done.rows_affected())
-        .unwrap_or(usize::MAX)
-        .max(t1.saturating_sub(t0) as usize);
-    finish_write_checks(affected, args)
+) -> std::result::Result<
+    (usize, BTreeSet<QualifiedTableRef>, SqliteWriteEpochDelta),
+    GuardedWriteError,
+> {
+    execute_sqlite_write_with_delta(conn, args).await
 }
 
 pub(crate) fn summarize_pg_xact_table_deltas(
@@ -159,18 +145,29 @@ pub(crate) async fn run_postgres_write(
     let is_view: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_class
          WHERE oid=pg_catalog.to_regclass($1) AND relkind IN ('v','m'))",
-    ).bind(args.stmt_ref.quoted(SqlDialectKind::Postgres)).fetch_one(&mut *conn).await?;
+    )
+    .bind(args.stmt_ref.quoted(SqlDialectKind::Postgres))
+    .fetch_one(&mut *conn)
+    .await?;
     reject_view(is_view, &resolved)?;
+
+    let track_counts: String = sqlx::query_scalar("SELECT current_setting('track_counts')")
+        .fetch_one(&mut *conn)
+        .await?;
+    if !track_counts.eq_ignore_ascii_case("on") {
+        return Err(GuardedWriteError::Internal(format!(
+            "PostgreSQL `track_counts` must be `on` for transactional row-cap and cascade verification (got `{track_counts}`)"
+        )));
+    }
+
     const PG_XACT_TUP_SQL: &str = "SELECT schemaname, relname, (n_tup_ins + n_tup_upd + n_tup_del)::bigint FROM pg_stat_xact_user_tables WHERE (n_tup_ins + n_tup_upd + n_tup_del) > 0";
     let pg0: Vec<(String, String, i64)> = sqlx::query_as(PG_XACT_TUP_SQL)
         .fetch_all(&mut *conn)
-        .await
-        .unwrap_or_default();
+        .await?;
     let done = sqlx::query(args.sql).execute(&mut *conn).await?;
     let pg1: Vec<(String, String, i64)> = sqlx::query_as(PG_XACT_TUP_SQL)
         .fetch_all(&mut *conn)
-        .await
-        .unwrap_or_default();
+        .await?;
     let (affected, mutated_tables) = summarize_pg_xact_table_deltas(
         &active,
         args.stmt_ref,
@@ -190,27 +187,44 @@ pub(crate) async fn run_mysql_write(
         .fetch_one(&mut *conn)
         .await?;
     let resolved = verify_resolved_target(SqlDialectKind::MySql, &active, args)?;
+    let root_schema = resolved
+        .schema
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&active)
+        .to_string();
     let kind: Option<String> = sqlx::query_scalar(
         "SELECT TABLE_TYPE FROM information_schema.TABLES WHERE TABLE_SCHEMA=? AND TABLE_NAME=?",
-    ).bind(resolved.schema.as_deref().unwrap_or(&active)).bind(&resolved.table)
-        .fetch_optional(&mut *conn).await?;
+    )
+    .bind(&root_schema)
+    .bind(&resolved.table)
+    .fetch_optional(&mut *conn)
+    .await?;
     reject_view(kind.as_deref() == Some("VIEW"), &resolved)?;
-    const MY_TUP_SQL: &str = "SELECT CAST(COALESCE(SUM(CAST(VARIABLE_VALUE AS UNSIGNED)), 0) AS SIGNED) FROM performance_schema.session_status WHERE VARIABLE_NAME IN ('Handler_write', 'Handler_update', 'Handler_delete')";
-    let my0: i64 = sqlx::query_scalar(MY_TUP_SQL)
-        .fetch_one(&mut *conn)
-        .await
-        .unwrap_or(0);
+
+    // Enforce transactional `InnoDB` across the entire write-reachability closure `T_reach(target)`
+    // BEFORE executing `args.sql` so a `MyISAM`/`MEMORY`/`CSV` child or trigger table can never
+    // leave irreversible non-transactional writes behind on rollback.
+    let closure = discover_and_verify_mysql_write_closure(&mut *conn, &active, &resolved).await?;
+    let root_pair = (root_schema, resolved.table.clone());
+    let pre_secondary = if closure.len() > 1 {
+        snapshot_mysql_secondary_closure_digests(&mut *conn, &root_pair, &closure).await?
+    } else {
+        BTreeMap::new()
+    };
+
+    let my0 = query_mysql_innodb_row_counter_sum(&mut *conn).await?;
     let done = sqlx::query(args.sql).execute(&mut *conn).await?;
-    let my1: i64 = sqlx::query_scalar(MY_TUP_SQL)
-        .fetch_one(&mut *conn)
-        .await
-        .unwrap_or(my0);
-    let affected = usize::try_from(done.rows_affected())
-        .unwrap_or(usize::MAX)
-        .max(my1.saturating_sub(my0) as usize);
+    let my1 = query_mysql_innodb_row_counter_sum(&mut *conn).await?;
+
+    let innodb_delta = usize::try_from(my1.saturating_sub(my0)).unwrap_or(usize::MAX);
+    let drv_affected = usize::try_from(done.rows_affected()).unwrap_or(usize::MAX);
+    let affected = drv_affected.max(innodb_delta);
     let n = finish_write_checks(affected, args)?;
-    let mutated_tables = (n > 0)
-        .then(|| QualifiedTableRef {
+
+    let mut mutated_tables = BTreeSet::new();
+    if n > 0 {
+        mutated_tables.insert(QualifiedTableRef {
             schema: args
                 .stmt_ref
                 .schema
@@ -218,8 +232,20 @@ pub(crate) async fn run_mysql_write(
                 .filter(|s| *s != active)
                 .map(str::to_owned),
             table: args.stmt_ref.table.clone(),
-        })
-        .into_iter()
-        .collect();
+        });
+    }
+    if closure.len() > 1 {
+        let post_secondary =
+            snapshot_mysql_secondary_closure_digests(&mut *conn, &root_pair, &closure).await?;
+        for ((sch, tbl), post_digest) in post_secondary {
+            if pre_secondary.get(&(sch.clone(), tbl.clone())) != Some(&post_digest) {
+                mutated_tables.insert(QualifiedTableRef {
+                    schema: (sch != active).then_some(sch),
+                    table: tbl,
+                });
+            }
+        }
+    }
+
     Ok((n, mutated_tables))
 }

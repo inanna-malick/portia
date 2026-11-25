@@ -148,6 +148,14 @@ impl ReadonlyQueryOutcome {
     }
 }
 
+/// Exact in-transaction SQLite net table-content and `sqlite_sequence` delta bounded to
+/// `<= max_write_rows` touched rows (`O(affected_rows)` memory; zero full-table scans).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct SqliteWriteEpochDelta {
+    pub net_changed_tables: BTreeSet<QualifiedTableRef>,
+    pub sequence_changed: bool,
+}
+
 /// Durable transaction-committed write receipt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GuardedWriteOutcome {
@@ -155,6 +163,7 @@ pub struct GuardedWriteOutcome {
     pub write_op: SqlWriteOp,
     pub rows_affected: usize,
     pub mutated_tables: BTreeSet<QualifiedTableRef>,
+    pub(crate) sqlite_epoch_delta: Option<SqliteWriteEpochDelta>,
 }
 
 pub use crate::bound_sql::WriteScopeProbe;
@@ -351,7 +360,7 @@ where
 pub use crate::engine::QualifiedTableRef;
 pub use connection::{
     clone_sqlite_via_sqlx_or_backup, redact_db_url_credentials, scrub_db_url_error, DbAccessMode,
-    DbTarget, RedactedDbDisplay, SqlDialectKind, SqliteEpochSnapshot,
+    DbTarget, RedactedDbDisplay, SqlDialectKind,
 };
 pub use discovery::{
     format_describe_table_rows, format_show_tables_rows, normalize_sea_mysql_type,

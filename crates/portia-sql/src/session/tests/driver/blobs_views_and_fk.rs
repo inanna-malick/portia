@@ -125,10 +125,11 @@ fn real_world_2500_rows_32kb_utf8_blobs_views_and_wal_busy_timeout_work_cleanly(
         serde_json::json!(MAX_WIRE_OBSERVATION_ROWS)
     );
     assert_eq!(parsed["rows_truncated"], serde_json::json!(true));
-    assert!(parsed["hint"]
-        .as_str()
-        .unwrap()
-        .contains("Showing first 50 of 2500 rows"));
+    assert_eq!(
+        parsed["completeness"],
+        serde_json::json!("truncated_after_rows")
+    );
+    assert!(parsed.get("hint").is_none());
     let wire_rows = parsed["rows"].as_array().unwrap();
     assert_eq!(wire_rows.len(), MAX_WIRE_OBSERVATION_ROWS);
 

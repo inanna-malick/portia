@@ -79,12 +79,14 @@ impl LiveSqlSessionDriver {
         self.task.ask_nudged_since_last_db_step = false;
 
         match res {
-            Ok(ReadonlyQueryOutcome {
-                columns,
-                rows,
-                referenced_tables,
-                limit_hit,
-            }) => {
+            Ok(outcome) => {
+                let completeness = outcome.completeness();
+                let ReadonlyQueryOutcome {
+                    columns,
+                    rows,
+                    referenced_tables,
+                    limit_hit,
+                } = outcome;
                 // A view names a logical relation while SQLite opens its backing tables.
                 // Only physical reads can discharge a pending write on a base table.
                 let physical_tables = match dialect {
@@ -140,6 +142,7 @@ impl LiveSqlSessionDriver {
                 let exec_limit_msg = limit_hit_obs.as_ref().map(|hit| hit.describe(rows.len()));
                 self.task.last_execution_limit_hit = limit_hit_obs.clone();
                 self.task.db_reads_executed += 1;
+                self.task.prior_read = self.task.prior_read.record_read(completeness);
 
                 let preview_rows: Vec<Vec<serde_json::Value>> = rows
                     .iter()
@@ -150,16 +153,27 @@ impl LiveSqlSessionDriver {
                     columns: columns.clone(),
                     rows: preview_rows.clone(),
                     referenced_tables: referenced_tables.clone(),
+                    completeness,
                 };
-                self.task.last_read = Some(snapshot.clone());
+                if !completeness.is_aborted_before_first_row()
+                    || self
+                        .task
+                        .last_read
+                        .as_ref()
+                        .is_none_or(|prev| prev.completeness.is_aborted_before_first_row())
+                {
+                    self.task.last_read = Some(snapshot.clone());
+                }
                 if !preview_rows.is_empty() {
                     self.session_last_read = Some(snapshot);
                 }
 
-                for table in referenced_tables.union(&physical_tables) {
-                    self.task
-                        .read_tables
-                        .insert(TableName::for_dialect(table, dialect));
+                if !completeness.is_aborted_before_first_row() {
+                    for table in referenced_tables.union(&physical_tables) {
+                        self.task
+                            .read_tables
+                            .insert(TableName::for_dialect(table, dialect));
+                    }
                 }
                 if limit_hit_obs.is_none() {
                     self.task
@@ -189,6 +203,7 @@ impl LiveSqlSessionDriver {
                 )
                 .with_message(exec_limit_msg)
                 .with_execution_limit_hit(limit_hit_obs)
+                .with_read_completeness(Some(completeness))
                 .with_rows_affected(count);
                 if repeated {
                     let unread_probed_tables: Vec<String> = self

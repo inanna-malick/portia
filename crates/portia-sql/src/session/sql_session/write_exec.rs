@@ -140,7 +140,6 @@ impl LiveSqlSessionDriver {
         }
 
         let pre_db_version = self.db_version;
-        let pre_epoch = self.sqlite_epoch_fingerprint();
         let max_write_rows = self.max_write_rows();
         let write_res = {
             let cancel_ref = self.active_cancel_flag();
@@ -162,23 +161,24 @@ impl LiveSqlSessionDriver {
                 if let Some(dv) = self.backend.sqlite_data_version() {
                     self.last_sqlite_data_version = dv;
                 }
+                self.last_sqlite_file_change_counter = self.backend.sqlite_file_change_counter();
                 let target_in_active_schema = target_ref.schema.as_deref().is_none_or(|s| {
                     dialect == SqlDialectKind::Sqlite && s.eq_ignore_ascii_case("main")
                 });
                 let target_tbl_name = self.dialect_table_name(&target_ref.table);
-                let post_epoch = self.sqlite_epoch_fingerprint();
-                let (touched, sqlite_epoch_changed) = match (&pre_epoch, &post_epoch) {
-                    (Some(pre_ep), Some(post_ep)) => {
-                        let mut diff = BTreeSet::new();
-                        for (tbl, post_hash) in &post_ep.table_digests {
-                            if pre_ep.table_digests.get(tbl) != Some(post_hash) {
-                                diff.insert(tbl.clone());
-                            }
-                        }
-                        let changed = !diff.is_empty() || pre_ep.sequences != post_ep.sequences;
-                        (diff, changed)
+                let has_sqlite_delta = outcome.sqlite_epoch_delta.is_some();
+                let (touched, sqlite_epoch_changed) = match outcome.sqlite_epoch_delta {
+                    Some(delta) => {
+                        let net_tables: BTreeSet<_> = delta
+                            .net_changed_tables
+                            .into_iter()
+                            .filter(|qref| qref.schema.is_none())
+                            .map(|qref| self.dialect_table_name(qref.table))
+                            .collect();
+                        let changed = !net_tables.is_empty() || delta.sequence_changed;
+                        (net_tables, changed)
                     }
-                    _ => (BTreeSet::new(), false),
+                    None => (BTreeSet::new(), false),
                 };
                 let has_mutated_tables = !outcome.mutated_tables.is_empty();
                 let active_mutated: BTreeSet<_> = outcome
@@ -189,9 +189,9 @@ impl LiveSqlSessionDriver {
                     .collect();
                 let committed = affected > 0
                     || sqlite_epoch_changed
-                    || (pre_epoch.is_none() && has_mutated_tables);
+                    || (!has_sqlite_delta && has_mutated_tables);
 
-                if pre_epoch.is_some() && post_epoch.is_some() {
+                if has_sqlite_delta {
                     if sqlite_epoch_changed {
                         self.db_version += 1;
                         for tbl in &touched {
@@ -215,6 +215,13 @@ impl LiveSqlSessionDriver {
                             .unwrap_or(0)
                             + 1;
                         self.table_versions.insert(target_tbl_name.clone(), next_ver);
+                    }
+                }
+                if self.db_version != pre_db_version {
+                    if let Ok(mut guard) = self.catalog_metadata_cache.lock() {
+                        if let Some(cached) = guard.as_mut() {
+                            cached.db_version = self.db_version;
+                        }
                     }
                 }
 
@@ -303,6 +310,7 @@ impl LiveSqlSessionDriver {
                         .to_string()
                     }
                     GuardedWriteError::InvalidWriteSql(_)
+                    | GuardedWriteError::NonTransactionalEngine { .. }
                     | GuardedWriteError::Database(_)
                     | GuardedWriteError::Internal(_) => {
                         format!("SQL write error (rolled back): {e}")

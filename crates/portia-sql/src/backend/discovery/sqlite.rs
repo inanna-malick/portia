@@ -9,7 +9,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::Result;
 use portia_core::domain::{normalize_sql_type_name, ForeignKeyDeleteRule, ForeignKeyEdge};
-use portia_core::{ColumnConstraint, ColumnSchema, RelationKind, TableSchema};
+use portia_core::{
+    ColumnConstraint, ColumnGenerationPolicy, ColumnSchema, RelationKind, TableSchema,
+};
 use sqlx::{Row, SqlitePool};
 
 use crate::backend::SqlDialectKind;
@@ -27,6 +29,31 @@ struct RawPragmaColumn {
     notnull: bool,
     has_default: bool,
     pk_idx: i64,
+    hidden: i64,
+}
+
+#[must_use]
+pub(crate) fn classify_sqlite_base_column_generation(
+    without_rowid: bool,
+    pk_col_count: usize,
+    is_pk: bool,
+    raw_ctype: &str,
+    hidden: i64,
+    has_default: bool,
+) -> ColumnGenerationPolicy {
+    match hidden {
+        2 => ColumnGenerationPolicy::GeneratedExpression { stored: false },
+        3 => ColumnGenerationPolicy::GeneratedExpression { stored: true },
+        _ if !without_rowid
+            && pk_col_count == 1
+            && is_pk
+            && raw_ctype.trim().eq_ignore_ascii_case("INTEGER") =>
+        {
+            ColumnGenerationPolicy::GeneratedByDefaultIdentity
+        }
+        _ if has_default => ColumnGenerationPolicy::DefaultExpr,
+        _ => ColumnGenerationPolicy::None,
+    }
 }
 
 async fn query_pragma_table_info_raw(
@@ -34,12 +61,18 @@ async fn query_pragma_table_info_raw(
     table_name: &str,
 ) -> std::result::Result<(Vec<RawPragmaColumn>, Option<String>), sqlx::Error> {
     let q = SqlDialectKind::Sqlite.quote_ident(table_name);
-    let rows = sqlx::query(&format!("PRAGMA table_info({q})"))
+    let rows = sqlx::query(&format!("PRAGMA table_xinfo({q})"))
         .fetch_all(pool)
         .await?;
     let mut cols = Vec::with_capacity(rows.len());
     let mut pk_cols: Vec<(i64, String)> = Vec::new();
     for r in rows {
+        let hidden = r.try_get::<i64, _>(6).unwrap_or(0);
+        // `hidden == 1` marks internal virtual-table shadow columns (e.g. FTS5); keep normal (`0`)
+        // and virtual/stored generated (`2` / `3`) columns.
+        if hidden == 1 {
+            continue;
+        }
         let cid: i64 = r.try_get(0)?;
         let col_name: String = r.try_get(1)?;
         let ctype: String = r.try_get(2).unwrap_or_default();
@@ -60,6 +93,7 @@ async fn query_pragma_table_info_raw(
             notnull,
             has_default,
             pk_idx,
+            hidden,
         });
     }
     pk_cols.sort_by_key(|(idx, _)| *idx);
@@ -67,21 +101,30 @@ async fn query_pragma_table_info_raw(
     Ok((cols, first_pk))
 }
 
-fn materialize_base_columns(raw_cols: Vec<RawPragmaColumn>) -> Vec<ColumnSchema> {
+fn materialize_base_columns(
+    raw_cols: Vec<RawPragmaColumn>,
+    without_rowid: bool,
+) -> Vec<ColumnSchema> {
+    let pk_col_count = raw_cols.iter().filter(|c| c.pk_idx > 0).count();
     raw_cols
         .into_iter()
         .map(|col| {
+            let is_pk = col.pk_idx > 0;
+            let generation = classify_sqlite_base_column_generation(
+                without_rowid,
+                pk_col_count,
+                is_pk,
+                &col.ctype,
+                col.hidden,
+                col.has_default,
+            );
             ColumnSchema::with_cid(
                 col.cid,
                 col.name,
                 normalize_sql_type_name(&col.ctype),
-                ColumnConstraint::from_pk_and_notnull(col.pk_idx > 0, col.notnull),
+                ColumnConstraint::from_pk_and_notnull(is_pk, col.notnull),
             )
-            .with_generation(if col.has_default {
-                portia_core::ColumnGenerationPolicy::DefaultExpr
-            } else {
-                portia_core::ColumnGenerationPolicy::None
-            })
+            .with_generation(generation)
         })
         .collect()
 }
@@ -255,6 +298,17 @@ pub(super) async fn discover_sqlite_schemas(
             .push(rendered);
     }
 
+    let table_list_rows = sqlx::query("PRAGMA table_list").fetch_all(pool).await?;
+    let mut without_rowid_lower: BTreeSet<String> = BTreeSet::new();
+    for r in table_list_rows {
+        let schema: String = r.try_get(0).unwrap_or_default();
+        let name: String = r.try_get(1).unwrap_or_default();
+        let wr = r.try_get::<i64, _>(4).unwrap_or(0) != 0;
+        if schema.eq_ignore_ascii_case("main") && wr {
+            without_rowid_lower.insert(name.to_ascii_lowercase());
+        }
+    }
+
     let mut by_name: BTreeMap<String, TableSchema> = BTreeMap::new();
     let mut pk_map: BTreeMap<String, Option<String>> = BTreeMap::new();
 
@@ -265,7 +319,8 @@ pub(super) async fn discover_sqlite_schemas(
             continue;
         }
         let (raw_cols, first_pk) = query_pragma_table_info_raw(pool, name).await?;
-        let cols = materialize_base_columns(raw_cols);
+        let without_rowid = without_rowid_lower.contains(&name.to_ascii_lowercase());
+        let cols = materialize_base_columns(raw_cols, without_rowid);
 
         let cnt: i64 = if include_counts {
             let q = SqlDialectKind::Sqlite.quote_ident(name);

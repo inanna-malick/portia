@@ -3,10 +3,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use portia_core::TableSchema;
+use portia_core::{ColumnGenerationPolicy, ColumnSchema, SqlScalar, TableSchema, TypedRelation};
 use sqlparser::ast::{
-    Assignment, AssignmentTarget, Delete, Expr, FromTable, Ident, Insert, SelectItem, TableFactor,
-    TableWithJoins,
+    Assignment, AssignmentTarget, BinaryOperator, Delete, Expr, FromTable, Ident, Insert,
+    SelectItem, SetExpr, Statement, TableFactor, TableWithJoins, UnaryOperator, Value,
 };
 
 use crate::backend::SqlDialectKind;
@@ -47,6 +47,18 @@ fn extract_dml_target_from_table_factor(
     }
 }
 
+fn find_schema_column<'a>(
+    target_sc: &'a TableSchema,
+    col_ident: &Ident,
+    dialect: SqlDialectKind,
+) -> Option<&'a ColumnSchema> {
+    let norm = normalize_column_ident(col_ident, dialect);
+    target_sc
+        .columns
+        .iter()
+        .find(|c| normalize_schema_column_name(&c.name, dialect) == norm)
+}
+
 fn check_dml_column_ident(
     col_ident: &Ident,
     target_sc: &TableSchema,
@@ -64,6 +76,22 @@ fn check_dml_column_ident(
             "Hallucinated column `{}` in {clause_label} for table `{}` (valid: {:?})",
             col_ident.value, target_sc.table_name, valid_cols
         )));
+    }
+    if let Some(col_sc) = find_schema_column(target_sc, col_ident, dialect) {
+        if clause_label == "SET clause" && !col_sc.generation.allows_update_assignment() {
+            return Err(SqlBindError::Schema(format!(
+                "Cannot assign to non-updatable generated/identity column `{}` ({:?}) in SET clause on table `{}`",
+                col_ident.value, col_sc.generation, target_sc.table_name
+            )));
+        }
+        if clause_label == "INSERT INTO column list"
+            && !col_sc.generation.allows_explicit_insert_value()
+        {
+            return Err(SqlBindError::Schema(format!(
+                "Cannot insert explicit value into generated/identity column `{}` ({:?}) on table `{}`",
+                col_ident.value, col_sc.generation, target_sc.table_name
+            )));
+        }
     }
     let norm = normalize_column_ident(col_ident, dialect);
     if !seen.insert(norm) {
@@ -184,9 +212,40 @@ pub(super) fn bind_insert_ast(
             )?;
         }
         if ins.columns.is_empty() && !target_sc.columns.is_empty() {
-            expected_arity = Some(target_sc.columns.len());
-            if ins.source.is_some() {
-                acc.column_refs.extend(target_sc.columns.iter().map(|col| {
+            if let Some(source) = &ins.source {
+                if let Some(blocked) = target_sc.columns.iter().find(|c| {
+                    c.generation == ColumnGenerationPolicy::GeneratedAlwaysIdentity
+                        || (dialect != SqlDialectKind::Sqlite
+                            && c.generation.forbids_positional_insert_values())
+                }) {
+                    let uses_default_kw = matches!(
+                        source.body.as_ref(),
+                        SetExpr::Values(v)
+                            if v.rows.iter().all(|row| {
+                                target_sc.columns.iter().zip(row.iter()).all(|(col, expr)| {
+                                    !col.generation.forbids_positional_insert_values()
+                                        || matches!(expr, Expr::Identifier(id) if id.quote_style.is_none() && id.value.eq_ignore_ascii_case("DEFAULT"))
+                                })
+                            })
+                    );
+                    if !uses_default_kw {
+                        return Err(SqlBindError::Schema(format!(
+                            "Un-columned positional INSERT INTO `{}` is forbidden by generated/identity column `{}` ({:?})",
+                            target_sc.table_name, blocked.name, blocked.generation
+                        )));
+                    }
+                }
+                let writable_cols: Vec<&ColumnSchema> = if dialect == SqlDialectKind::Sqlite {
+                    target_sc
+                        .columns
+                        .iter()
+                        .filter(|c| c.generation.allows_explicit_insert_value())
+                        .collect()
+                } else {
+                    target_sc.columns.iter().collect()
+                };
+                expected_arity = Some(writable_cols.len());
+                acc.column_refs.extend(writable_cols.into_iter().map(|col| {
                     (
                         target_tbl.clone(),
                         Some(normalize_schema_column_name(&col.name, dialect)),
@@ -503,4 +562,272 @@ pub(super) fn bind_delete_ast(
         scope_probe,
         referenced_tables: bound.referenced_tables,
     })
+}
+
+fn eval_pure_sql_literal(expr: &Expr) -> Option<SqlScalar> {
+    let wire_val = match expr {
+        Expr::Nested(inner) => return eval_pure_sql_literal(inner),
+        Expr::Value(val) => match val {
+            Value::Null => serde_json::Value::Null,
+            Value::Boolean(b) => serde_json::Value::Bool(*b),
+            Value::SingleQuotedString(s) => serde_json::Value::String(s.clone()),
+            Value::HexStringLiteral(hex) => {
+                if hex.len() % 2 != 0 {
+                    return None;
+                }
+                let mut bytes = Vec::with_capacity(hex.len() / 2);
+                for idx in (0..hex.len()).step_by(2) {
+                    bytes.push(u8::from_str_radix(&hex[idx..idx + 2], 16).ok()?);
+                }
+                serde_json::Value::String(portia_core::format_sql_blob_cell(&bytes))
+            }
+            Value::Number(raw, _) => {
+                if let Ok(i) = raw.parse::<i64>() {
+                    serde_json::Value::from(i)
+                } else if let Ok(u) = raw.parse::<u64>() {
+                    serde_json::Value::from(u)
+                } else {
+                    let f = raw.parse::<f64>().ok()?;
+                    serde_json::Value::Number(serde_json::Number::from_f64(f)?)
+                }
+            }
+            _ => return None,
+        },
+        Expr::UnaryOp {
+            op: op @ (UnaryOperator::Minus | UnaryOperator::Plus),
+            expr: inner,
+        } => {
+            let neg = matches!(op, UnaryOperator::Minus);
+            match eval_pure_sql_literal(inner)? {
+                SqlScalar::Int(n) => {
+                    let signed = if neg { n.checked_neg()? } else { n };
+                    serde_json::Value::from(signed)
+                }
+                SqlScalar::UInt(u) if neg => {
+                    let i = i64::try_from(u).ok()?.checked_neg()?;
+                    serde_json::Value::from(i)
+                }
+                SqlScalar::UInt(u) => serde_json::Value::from(u),
+                SqlScalar::Real(r) => {
+                    let f = if neg { -r.get() } else { r.get() };
+                    serde_json::Value::Number(serde_json::Number::from_f64(f)?)
+                }
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    let truncated = portia_runtime::truncate_wire_cell_value(&wire_val);
+    SqlScalar::try_from(truncated).ok()
+}
+
+fn collect_conjunctive_eq_literals(expr: &Expr, dialect: SqlDialectKind, out: &mut Vec<(String, SqlScalar)>) {
+    match expr {
+        Expr::Nested(inner) => collect_conjunctive_eq_literals(inner, dialect, out),
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::And,
+            right,
+        } => {
+            collect_conjunctive_eq_literals(left, dialect, out);
+            collect_conjunctive_eq_literals(right, dialect, out);
+        }
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::Eq,
+            right,
+        } => {
+            let col_and_val = match (left.as_ref(), right.as_ref()) {
+                (Expr::Identifier(id), rhs) => {
+                    eval_pure_sql_literal(rhs).map(|v| (normalize_column_ident(id, dialect), v))
+                }
+                (Expr::CompoundIdentifier(ids), rhs) if !ids.is_empty() => eval_pure_sql_literal(rhs)
+                    .map(|v| (normalize_column_ident(&ids[ids.len() - 1], dialect), v)),
+                (lhs, Expr::Identifier(id)) => {
+                    eval_pure_sql_literal(lhs).map(|v| (normalize_column_ident(id, dialect), v))
+                }
+                (lhs, Expr::CompoundIdentifier(ids)) if !ids.is_empty() => eval_pure_sql_literal(lhs)
+                    .map(|v| (normalize_column_ident(&ids[ids.len() - 1], dialect), v)),
+                _ => None,
+            };
+            if let Some((col, val)) = col_and_val {
+                if !out.iter().any(|(c, _)| c.eq_ignore_ascii_case(&col)) {
+                    out.push((col, val));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Extract `TypedRelation` tuples grounded strictly in pure SQL literal values explicitly written
+/// by `sql` (`INSERT ... VALUES (...)` or `UPDATE ... SET col = <lit> WHERE pk = <lit>`), plus
+/// projections merging explicit literal `SET` assignments onto wire-observed rows in `observed_sources`
+/// matching the `WHERE` equality keys (never exposing unseen database, default, or trigger columns).
+#[must_use]
+pub fn extract_dml_literal_write_relations(
+    sql: &str,
+    dialect: SqlDialectKind,
+    schemas: &[TableSchema],
+    observed_sources: &[TypedRelation],
+) -> Vec<TypedRelation> {
+    let Ok(stmts) = sqlparser::parser::Parser::parse_sql(dialect.sqlparser_dialect(), sql) else {
+        return Vec::new();
+    };
+    let [stmt] = stmts.as_slice() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    match stmt {
+        Statement::Insert(ins) => {
+            let Some(source) = &ins.source else {
+                return out;
+            };
+            let SetExpr::Values(values) = source.body.as_ref() else {
+                return out;
+            };
+            if values.rows.is_empty() {
+                return out;
+            }
+            let target_tbl = TableName::from_object_name_leaf(&ins.table_name, dialect);
+            let col_names: Vec<String> = if !ins.columns.is_empty() {
+                ins.columns
+                    .iter()
+                    .map(|id| normalize_column_ident(id, dialect))
+                    .collect()
+            } else if let Some(sc) = find_table_schema(schemas, &target_tbl, dialect) {
+                sc.columns
+                    .iter()
+                    .filter(|c| {
+                        dialect != SqlDialectKind::Sqlite
+                            || c.generation.allows_explicit_insert_value()
+                    })
+                    .map(|c| normalize_schema_column_name(&c.name, dialect))
+                    .collect()
+            } else {
+                return out;
+            };
+            let arity = col_names.len();
+            if arity == 0 || values.rows.iter().any(|r| r.len() != arity) {
+                return out;
+            }
+            let keep_positions: Vec<usize> = (0..arity)
+                .filter(|&pos| {
+                    values
+                        .rows
+                        .iter()
+                        .all(|r| eval_pure_sql_literal(&r[pos]).is_some())
+                })
+                .collect();
+            if keep_positions.is_empty() {
+                return out;
+            }
+            let columns: Vec<String> = keep_positions
+                .iter()
+                .map(|&pos| col_names[pos].clone())
+                .collect();
+            let rows: Vec<Vec<SqlScalar>> = values
+                .rows
+                .iter()
+                .map(|r| {
+                    keep_positions
+                        .iter()
+                        .map(|&pos| eval_pure_sql_literal(&r[pos]).expect("checked is_some"))
+                        .collect()
+                })
+                .collect();
+            out.push(TypedRelation { columns, rows });
+        }
+        Statement::Update {
+            assignments,
+            selection,
+            ..
+        } => {
+            let mut set_lits: Vec<(String, SqlScalar)> = Vec::new();
+            for assign in assignments {
+                if let AssignmentTarget::ColumnName(obj_name) = &assign.target {
+                    if let Some(leaf) = ast_object_name_leaf_ident(obj_name) {
+                        if let Some(val) = eval_pure_sql_literal(&assign.value) {
+                            let col = normalize_column_ident(leaf, dialect);
+                            if !set_lits.iter().any(|(c, _)| c.eq_ignore_ascii_case(&col)) {
+                                set_lits.push((col, val));
+                            }
+                        }
+                    }
+                }
+            }
+            let mut where_lits: Vec<(String, SqlScalar)> = Vec::new();
+            if let Some(sel) = selection {
+                collect_conjunctive_eq_literals(sel, dialect, &mut where_lits);
+            }
+            let mut combined = set_lits.clone();
+            for (wcol, wval) in &where_lits {
+                if !combined.iter().any(|(c, _)| c.eq_ignore_ascii_case(wcol)) {
+                    combined.push((wcol.clone(), wval.clone()));
+                }
+            }
+            if !combined.is_empty() {
+                out.push(TypedRelation {
+                    columns: combined.iter().map(|(c, _)| c.clone()).collect(),
+                    rows: vec![combined.into_iter().map(|(_, v)| v).collect()],
+                });
+            }
+            if !where_lits.is_empty() && !set_lits.is_empty() {
+                for src in observed_sources {
+                    let Some(where_idxs) = where_lits
+                        .iter()
+                        .map(|(wcol, wval)| {
+                            src.columns
+                                .iter()
+                                .position(|c| c.eq_ignore_ascii_case(wcol))
+                                .map(|idx| (idx, wval))
+                        })
+                        .collect::<Option<Vec<_>>>()
+                    else {
+                        continue;
+                    };
+                    let matching_rows: Vec<&Vec<SqlScalar>> = src
+                        .rows
+                        .iter()
+                        .filter(|row| {
+                            where_idxs
+                                .iter()
+                                .all(|(idx, wval)| row[*idx].approx_eq(wval, 1e-6))
+                        })
+                        .collect();
+                    if matching_rows.is_empty() {
+                        continue;
+                    }
+                    let mut merged_cols = src.columns.clone();
+                    let mut extra_set = Vec::new();
+                    for (scol, sval) in &set_lits {
+                        if !merged_cols.iter().any(|c| c.eq_ignore_ascii_case(scol)) {
+                            merged_cols.push(scol.clone());
+                            extra_set.push(sval.clone());
+                        }
+                    }
+                    let mut merged_rows = Vec::with_capacity(matching_rows.len());
+                    for base_row in matching_rows {
+                        let mut updated = base_row.clone();
+                        for (idx, col_name) in src.columns.iter().enumerate() {
+                            if let Some((_, new_val)) = set_lits
+                                .iter()
+                                .find(|(scol, _)| scol.eq_ignore_ascii_case(col_name))
+                            {
+                                updated[idx] = new_val.clone();
+                            }
+                        }
+                        updated.extend(extra_set.iter().cloned());
+                        merged_rows.push(updated);
+                    }
+                    out.push(TypedRelation {
+                        columns: merged_cols,
+                        rows: merged_rows,
+                    });
+                }
+            }
+        }
+        _ => {}
+    }
+    out
 }

@@ -533,15 +533,10 @@ impl ProceduralSqlWorld {
         let mut hay_handles: Vec<Option<String>> = vec![None; extra_haystack_count];
         if extra_haystack_count > 0 && !near_misses.is_empty() {
             hay_handles[0] = Some(near_misses[0].clone());
-            let mut next_miss = 1usize;
             let mut order: Vec<usize> = (1..extra_haystack_count).collect();
             order.sort_by_key(|&idx| idx.abs_diff(pre_hay_count));
-            for idx in order {
-                if next_miss >= near_misses.len() {
-                    break;
-                }
-                hay_handles[idx] = Some(near_misses[next_miss].clone());
-                next_miss += 1;
+            for (idx, miss) in order.into_iter().zip(near_misses.iter().skip(1)) {
+                hay_handles[idx] = Some(miss.clone());
             }
         }
 

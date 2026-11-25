@@ -30,6 +30,10 @@ pub enum GuardedWriteError {
     #[error("InvalidWriteSQL: {0}")]
     InvalidWriteSql(String),
     #[error(
+        "NonTransactionalEngine: table `{table}` uses storage engine `{engine}` (transactional `InnoDB` required)"
+    )]
+    NonTransactionalEngine { table: String, engine: String },
+    #[error(
         "WriteRowCapExceeded: affected {affected} rows exceeds max_write_rows={max_write_rows}"
     )]
     WriteRowCapExceeded {

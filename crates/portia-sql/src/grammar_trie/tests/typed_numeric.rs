@@ -204,22 +204,26 @@ fn per_table_insert_arity_positional_typing_and_scoped_columns_verified_on_qwen3
     if discover_qwen35_tokenizer_path().is_some() {
         assert!(cached_qwen35_tokenizer().is_some());
     }
-    let schemas = vec![
-        TableSchema::new(
-            "t",
-            vec![
-                col_pk("c1", "INTEGER"),
-                col_nn("c2", "TEXT"),
-                col_nn("c3", "INTEGER"),
-            ],
-        ),
-        TableSchema::new(
-            "t2",
-            vec![col_pk("col_only_in_t2", "INTEGER"), col_nn("label", "TEXT")],
-        ),
-    ];
-
     for dialect in SqlDialectKind::ALL {
+        let c1_gen = if dialect == SqlDialectKind::Sqlite {
+            portia_core::ColumnGenerationPolicy::GeneratedByDefaultIdentity
+        } else {
+            portia_core::ColumnGenerationPolicy::None
+        };
+        let schemas = vec![
+            TableSchema::new(
+                "t",
+                vec![
+                    col_pk("c1", "INTEGER").with_generation(c1_gen),
+                    col_nn("c2", "TEXT"),
+                    col_nn("c3", "INTEGER"),
+                ],
+            ),
+            TableSchema::new(
+                "t2",
+                vec![col_pk("col_only_in_t2", "INTEGER"), col_nn("label", "TEXT")],
+            ),
+        ];
         let write_lark = extract_lark(compile_portable_lark_grammar_for_schemas_for_dialect(
             &schemas,
             Mode::Write,
@@ -550,7 +554,8 @@ fn select_scoping_word_boundaries_dml_aggregates_and_required_text_pk() {
         TableSchema::new(
             "t1",
             vec![
-                col_pk("id", "INTEGER"),
+                col_pk("id", "INTEGER")
+                    .with_generation(portia_core::ColumnGenerationPolicy::GeneratedByDefaultIdentity),
                 col_nn("t1_only_num", "INTEGER"),
                 col_nn("t1_only_txt", "TEXT"),
             ],

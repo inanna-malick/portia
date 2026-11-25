@@ -80,6 +80,8 @@ struct DriverObservationWire {
     #[serde(default)]
     execution_limit_hit: Option<SqlExecutionLimitHit>,
     #[serde(default)]
+    read_completeness: Option<portia_core::ReadCompleteness>,
+    #[serde(default)]
     repeated_read: Option<Box<RepeatedRead>>,
     #[serde(default)]
     foreign_keys: Vec<portia_core::domain::ForeignKeyEdge>,
@@ -131,6 +133,7 @@ impl TryFrom<DriverObservationWire> for DriverObservation {
             write_confirm: wire.write_confirm,
             is_chat_continuation: wire.is_chat_continuation,
             execution_limit_hit: wire.execution_limit_hit,
+            read_completeness: wire.read_completeness,
             repeated_read: wire.repeated_read,
             probe_constraints: (wire.relation_kind.is_some()
                 || !wire.foreign_keys.is_empty()
@@ -182,6 +185,8 @@ pub struct DriverObservation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_limit_hit: Option<SqlExecutionLimitHit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_completeness: Option<portia_core::ReadCompleteness>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repeated_read: Option<Box<RepeatedRead>>,
     #[serde(flatten, default, skip_serializing_if = "Option::is_none")]
     pub probe_constraints: Option<Box<ProbeTableConstraints>>,
@@ -211,6 +216,7 @@ impl DriverObservation {
             write_confirm,
             is_chat_continuation: false,
             execution_limit_hit: None,
+            read_completeness: None,
             repeated_read: None,
             probe_constraints: None,
         }
@@ -386,6 +392,15 @@ impl DriverObservation {
     #[must_use]
     pub fn with_execution_limit_hit(mut self, hit: Option<SqlExecutionLimitHit>) -> Self {
         self.execution_limit_hit = hit;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_read_completeness(
+        mut self,
+        completeness: Option<portia_core::ReadCompleteness>,
+    ) -> Self {
+        self.read_completeness = completeness;
         self
     }
 
