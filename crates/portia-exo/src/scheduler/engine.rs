@@ -4172,9 +4172,14 @@ impl<P: GuestExecPort> ActorScheduler<P> {
                     prepared.pre_snap.clone(),
                 )?;
                 if let Some(ref ps) = prepared.pre_snap {
-                    worker.replay_from_snapshot(
+                    let expected_sha = compute_token_tape_prefix_sha256(
+                        &prepared.pre_turn_episode_state.context_tree,
+                        prefix_len,
+                    );
+                    worker.replay_from_snapshot_with_sha(
                         ps.clone(),
                         prefix_len,
+                        Some(expected_sha),
                         action_replay_spans,
                         None,
                     )?;

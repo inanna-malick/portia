@@ -234,15 +234,26 @@ class InklingVisit48AndStdioWireTests(unittest.TestCase):
                 sc_ok = rpc({"op": "capture_visit48_sidecar", "output_safetensors_path": str(pass_sc), "top_k_coda_logits": 4})
                 self.assertEqual(sc_ok["schema_version"], PORTIA_INKLING_VISIT48_SCHEMA_V1)
 
-                # Clone onto `sib_fail` (0 snapshots cloned): unverified `replay_from_snapshot` without
-                # `expected_prefix_sha256` MUST fail closed over stdio, then succeed when digest matches!
+                # [P0-1]: Same-role `clone_kv_slot` onto `sib_fail` preserves warm `"pre0"` snapshot,
+                # while an evicted/missing snapshot ID without `expected_prefix_sha256` STILL fails closed over stdio!
                 self.assertEqual(rpc({"op": "clone_kv_slot", "src_kv_slot": "default", "dst_kv_slot": "sib_fail"})["status"], "kv_slot_cloned")
+                warm_rep = rpc(
+                    {
+                        "op": "replay_from_snapshot",
+                        "kv_slot": "sib_fail",
+                        "snapshot_id": "pre0",
+                        "prefix_unchanged_tokens": len(prompt_ids),
+                        "suffix_spans": [],
+                    }
+                )
+                self.assertEqual(warm_rep["prefix_unchanged_tokens"], len(prompt_ids))
+
                 proc.stdin.write(
                     json.dumps(
                         {
                             "op": "replay_from_snapshot",
                             "kv_slot": "sib_fail",
-                            "snapshot_id": "pre0",
+                            "snapshot_id": "evicted_pre0",
                             "prefix_unchanged_tokens": len(prompt_ids),
                             "suffix_spans": [],
                         }
@@ -259,7 +270,7 @@ class InklingVisit48AndStdioWireTests(unittest.TestCase):
                     {
                         "op": "replay_from_snapshot",
                         "kv_slot": "sib_fail",
-                        "snapshot_id": "pre0",
+                        "snapshot_id": "evicted_pre0",
                         "prefix_unchanged_tokens": len(prompt_ids),
                         "expected_prefix_sha256": prompt_sha,
                         "suffix_spans": [{"bank": "Base", "pen": "HarnessPen", "token_ids": [TOK_MESSAGE_MODEL, TOK_CONTENT_TEXT, 66, 67, TOK_END_MESSAGE]}],

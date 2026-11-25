@@ -1796,6 +1796,8 @@ fn extract_counterfactual_pairs_from_d1(
             let mut matched_co_siblings = false;
             for (p_key, p_idxs) in &pass_chains {
                 if p_key.run_id == f_key.run_id
+                    && p_key.arm == f_key.arm
+                    && p_key.task_id == f_key.task_id
                     && p_key.parent_anchor == AnchorParent::ChildOf(par_aid)
                 {
                     matched_co_siblings = true;
@@ -1813,12 +1815,29 @@ fn extract_counterfactual_pairs_from_d1(
                     }
                 }
             }
+        } else if !f_key.role.is_primary_episode() && !f_idxs.is_empty() {
+            let f_turn = anchors[f_idxs[0]].turn_seq;
+            for (p_key, p_idxs) in &pass_chains {
+                if !p_idxs.is_empty()
+                    && p_key.run_id == f_key.run_id
+                    && p_key.arm == f_key.arm
+                    && p_key.task_id == f_key.task_id
+                    && p_key.parent_anchor == AnchorParent::Root
+                    && !p_key.role.is_primary_episode()
+                    && anchors[p_idxs[0]].turn_seq == f_turn
+                    && seen_pair_keys.insert((p_key.clone(), f_key.clone()))
+                {
+                    linked_pairs.push((p_idxs.clone(), f_idxs.clone()));
+                }
+            }
         }
     }
     for (p_key, p_idxs) in &pass_chains {
         if let Some(par_aid) = p_key.parent_anchor.as_anchor_id() {
             let has_co_sibling_fail = fail_chains.keys().any(|f_key| {
                 f_key.run_id == p_key.run_id
+                    && f_key.arm == p_key.arm
+                    && f_key.task_id == p_key.task_id
                     && f_key.parent_anchor == AnchorParent::ChildOf(par_aid)
             });
             if !has_co_sibling_fail {
@@ -1834,7 +1853,65 @@ fn extract_counterfactual_pairs_from_d1(
     }
 
     let mut pairs = Vec::with_capacity(linked_pairs.len());
-    for (p_idxs, f_idxs) in linked_pairs {
+    for (raw_p_idxs, raw_f_idxs) in linked_pairs {
+        if raw_p_idxs.is_empty() || raw_f_idxs.is_empty() {
+            continue;
+        }
+        // Strip any cloned `KDivPreCursor` row whose hidden vector equals a `KDiv` row in the same chain:
+        let dedup_pre_cursor = |chain: &[usize]| -> Result<Vec<usize>, InklingCompilerError> {
+            let kdiv_rows: Vec<&[f64]> = chain
+                .iter()
+                .filter(|&&idx| anchors[idx].anchor_kind == D1AnchorKind::KDiv)
+                .map(|&idx| states.mlp_in_row(anchors[idx].anchor_id.get() as usize, site_slot))
+                .collect::<Result<_, _>>()?;
+            let mut filtered = Vec::with_capacity(chain.len());
+            for &idx in chain {
+                if anchors[idx].anchor_kind == D1AnchorKind::KDivPreCursor && !kdiv_rows.is_empty()
+                {
+                    let v = states.mlp_in_row(anchors[idx].anchor_id.get() as usize, site_slot)?;
+                    let is_dup = kdiv_rows.iter().any(|kv| {
+                        kv.len() == v.len()
+                            && kv.iter().zip(v).all(|(a, b)| (a - b).abs() <= 1e-6)
+                    });
+                    if is_dup {
+                        continue;
+                    }
+                }
+                filtered.push(idx);
+            }
+            Ok(filtered)
+        };
+        let mut p_idxs = dedup_pre_cursor(&raw_p_idxs)?;
+        let mut f_idxs = dedup_pre_cursor(&raw_f_idxs)?;
+        let p_has_pre = p_idxs
+            .iter()
+            .any(|&i| anchors[i].anchor_kind == D1AnchorKind::KDivPreCursor);
+        let f_has_pre = f_idxs
+            .iter()
+            .any(|&i| anchors[i].anchor_kind == D1AnchorKind::KDivPreCursor);
+        if p_has_pre != f_has_pre {
+            p_idxs.retain(|&i| anchors[i].anchor_kind != D1AnchorKind::KDivPreCursor);
+            f_idxs.retain(|&i| anchors[i].anchor_kind != D1AnchorKind::KDivPreCursor);
+        }
+        // If pairing a single-row `KDiv` sibling against a multi-anchor parent chain (e.g. `[TurnOpenThink, KDiv]`),
+        // align single-row chains on their terminal `KDiv` / decision hinge when lengths differ at 1:
+        if p_idxs.len() == 1 && f_idxs.len() > 1 && !f_has_pre {
+            if let Some(&last_f) = f_idxs
+                .iter()
+                .rfind(|&&i| anchors[i].anchor_kind == D1AnchorKind::KDiv)
+                .or_else(|| f_idxs.last())
+            {
+                f_idxs = vec![last_f];
+            }
+        } else if f_idxs.len() == 1 && p_idxs.len() > 1 && !p_has_pre {
+            if let Some(&last_p) = p_idxs
+                .iter()
+                .rfind(|&&i| anchors[i].anchor_kind == D1AnchorKind::KDiv)
+                .or_else(|| p_idxs.last())
+            {
+                p_idxs = vec![last_p];
+            }
+        }
         if p_idxs.is_empty() || f_idxs.is_empty() {
             continue;
         }
@@ -2053,7 +2130,21 @@ pub fn compile_inkling_from_d1_bundle(
 
     // When all rows carry `h0_pass` labels (`Pending` is empty), partition opener/pre-cursor anchors
     // (`TurnOpenThink` / `KDivPreCursor`) into disjoint `bg_idxs` whenever decision/divergence hinges
-    // remain in both `pos_idxs` and `neg_idxs`, keeping `pos_idxs ∩ neg_idxs ∩ bg_idxs` strictly disjoint.
+    // remain in both `pos_idxs` and `neg_idxs`, keeping `pos_idxs ∩ neg_idxs ∩ bg_idxs` strictly disjoint
+    // and never admitting a `KDivPreCursor` row whose hidden vector equals any `pos_idxs` (or `neg_idxs`) vector.
+    let vec_matches_any = |cand_idx: usize, ref_idxs: &[usize]| -> Result<bool, InklingCompilerError> {
+        let cand_v = states.mlp_in_row(anchors[cand_idx].anchor_id.get() as usize, site_slot)?;
+        for &ri in ref_idxs {
+            let rv = states.mlp_in_row(anchors[ri].anchor_id.get() as usize, site_slot)?;
+            if rv.len() == cand_v.len()
+                && rv.iter().zip(cand_v).all(|(a, b)| (a - b).abs() <= 1e-6)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+
     if bg_idxs.is_empty() && !matches!(options.target_bank, CartridgeBank::OrientTrunk) {
         let is_opener = |i: usize| {
             matches!(
@@ -2063,13 +2154,37 @@ pub fn compile_inkling_from_d1_bundle(
         };
         let pos_dec: Vec<usize> = pos_idxs.iter().copied().filter(|&i| !is_opener(i)).collect();
         let neg_dec: Vec<usize> = neg_idxs.iter().copied().filter(|&i| !is_opener(i)).collect();
-        let mut opener_bg: Vec<usize> = (0..anchors.len()).filter(|&i| is_opener(i)).collect();
-        if !pos_dec.is_empty() && !neg_dec.is_empty() && !opener_bg.is_empty() {
+        if !pos_dec.is_empty() && !neg_dec.is_empty() {
+            let mut opener_bg = Vec::new();
+            for (i, anchor) in anchors.iter().enumerate() {
+                if !is_opener(i) {
+                    continue;
+                }
+                if anchor.anchor_kind == D1AnchorKind::KDivPreCursor
+                    && (vec_matches_any(i, &pos_dec)? || vec_matches_any(i, &neg_dec)?)
+                {
+                    continue;
+                }
+                opener_bg.push(i);
+            }
             opener_bg.sort_unstable();
             pos_idxs = pos_dec;
             neg_idxs = neg_dec;
-            bg_idxs = opener_bg;
+            if !opener_bg.is_empty() {
+                bg_idxs = opener_bg;
+            }
         }
+    } else if !bg_idxs.is_empty() {
+        let mut clean_bg = Vec::with_capacity(bg_idxs.len());
+        for &bi in &bg_idxs {
+            if anchors[bi].anchor_kind == D1AnchorKind::KDivPreCursor
+                && (vec_matches_any(bi, &pos_idxs)? || vec_matches_any(bi, &neg_idxs)?)
+            {
+                continue;
+            }
+            clean_bg.push(bi);
+        }
+        bg_idxs = clean_bg;
     }
 
     let has_disjoint_bg = !bg_idxs.is_empty();

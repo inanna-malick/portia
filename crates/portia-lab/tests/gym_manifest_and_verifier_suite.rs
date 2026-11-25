@@ -1455,4 +1455,113 @@ async fn vault_dev30_parity_forged_manifest_rejection_verifier_boundary_archive_
             format!("{}_root", lease.gym_job_slot_prefix(3))
         );
     }
+
+    // 6. `[P1-4 · M-1 & R-6]`: Verify `< 30`-task (`1..=29`) manifests in `load_gym_manifest_json`
+    //    AND verify `--tmpfs /solution:ro,size=64k` + `--tmpfs /logs:ro,size=64k` across all 3 launch sites:
+    let canary_tasks = imported_113
+        .select_tasks(&GymSuiteFilter::Canary5)
+        .expect("Canary5");
+    assert_eq!(canary_tasks.len(), 5);
+
+    // 6a. 5-task pure `Dev-30` manifest with `FROZEN_DEEPSWE_DEV30_SHA256` passes:
+    let canary_dev_manifest = DeepSweTaskManifest {
+        schema_version: DEEPSWE_MANIFEST_SCHEMA_VERSION.to_string(),
+        split_sha256: FROZEN_DEEPSWE_DEV30_SHA256.to_string(),
+        tasks: canary_tasks.clone(),
+    };
+    let canary_dev_path = tmp.path().join("canary5_dev.json");
+    std::fs::write(
+        &canary_dev_path,
+        serde_json::to_string(&canary_dev_manifest).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        load_gym_manifest_json(&canary_dev_path)
+            .expect("pure Dev-30 <30 subset with FROZEN header must load")
+            .tasks
+            .len(),
+        5
+    );
+
+    // 6b. [witness M-1]: 5-task manifest sneaking a `Blind-83` task under `FROZEN_DEEPSWE_DEV30_SHA256` MUST fail closed!
+    let blind_task_for_sub30 = imported_113
+        .select_tasks_with_vault_guard(&GymSuiteFilter::Blind83, true)
+        .expect("blind83")[0]
+        .clone();
+    let blind_task_sub30_id = blind_task_for_sub30.task_id.clone();
+    let mut snuck_tasks = canary_tasks.clone();
+    snuck_tasks[4] = blind_task_for_sub30;
+    let snuck_manifest = DeepSweTaskManifest {
+        schema_version: DEEPSWE_MANIFEST_SCHEMA_VERSION.to_string(),
+        split_sha256: FROZEN_DEEPSWE_DEV30_SHA256.to_string(),
+        tasks: snuck_tasks.clone(),
+    };
+    let snuck_path = tmp.path().join("snuck_blind_sub30.json");
+    std::fs::write(&snuck_path, serde_json::to_string(&snuck_manifest).unwrap()).unwrap();
+    assert!(
+        matches!(
+            load_gym_manifest_json(&snuck_path),
+            Err(GymManifestError::Dev30SplitDigestMismatch { .. })
+        ),
+        "<30 task manifest sneaking a Blind-83 task under FROZEN_DEEPSWE_DEV30_SHA256 must be rejected"
+    );
+
+    // 6c. [control M-1]: `< 30` manifest stamped with exact SHA-256 computed over `manifest.tasks` loads cleanly
+    //     (while `select_tasks_with_vault_guard(..., false)` still seals `Blind-83`):
+    let exact_ids: Vec<String> = snuck_tasks.iter().map(|t| t.task_id.clone()).collect();
+    let exact_sub30_manifest = DeepSweTaskManifest {
+        schema_version: DEEPSWE_MANIFEST_SCHEMA_VERSION.to_string(),
+        split_sha256: compute_dev_split_sha256(&exact_ids),
+        tasks: snuck_tasks,
+    };
+    let exact_sub30_path = tmp.path().join("exact_sub30.json");
+    std::fs::write(
+        &exact_sub30_path,
+        serde_json::to_string(&exact_sub30_manifest).unwrap(),
+    )
+    .unwrap();
+    let loaded_sub30 = load_gym_manifest_json(&exact_sub30_path)
+        .expect("<30 manifest with exact tasks SHA-256 must load");
+    assert!(matches!(
+        loaded_sub30.select_tasks_with_vault_guard(
+            &GymSuiteFilter::SingleTask(blind_task_sub30_id),
+            false
+        ),
+        Err(GymManifestError::BlindVaultSealed { .. })
+    ));
+
+    // 6d. [witness M-1]: `< 30` manifest containing a non-DeepSWE-113 `task_id` fails closed even with matching `split_sha256`:
+    let mut rogue_task = canary_tasks[0].clone();
+    rogue_task.task_id = "rogue-not-in-deepswe-113".to_string();
+    let rogue_manifest = DeepSweTaskManifest {
+        schema_version: DEEPSWE_MANIFEST_SCHEMA_VERSION.to_string(),
+        split_sha256: compute_dev_split_sha256(std::slice::from_ref(&rogue_task.task_id)),
+        tasks: vec![rogue_task],
+    };
+    let rogue_path = tmp.path().join("rogue_1task.json");
+    std::fs::write(&rogue_path, serde_json::to_string(&rogue_manifest).unwrap()).unwrap();
+    assert!(matches!(
+        load_gym_manifest_json(&rogue_path),
+        Err(GymManifestError::InvalidTaskContract { .. })
+    ));
+
+    // 6e. [witness R-6]: All 3 agent container launch sites mount `/tests:ro`, `/solution:ro`, and `/logs:ro`:
+    let lab_src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    for rel in [
+        "gym_cmd/mod.rs",
+        "lab_cli/flight_cli.rs",
+        "flight_cmd/actions.rs",
+    ] {
+        let src_txt = std::fs::read_to_string(lab_src.join(rel)).expect("read launch source");
+        for req_mount in [
+            "/tests:ro,size=64k",
+            "/solution:ro,size=64k",
+            "/logs:ro,size=64k",
+        ] {
+            assert!(
+                src_txt.contains(req_mount),
+                "{rel} must mount `--tmpfs {req_mount}` on agent container launch"
+            );
+        }
+    }
 }

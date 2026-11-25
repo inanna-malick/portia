@@ -754,9 +754,38 @@ impl WorkerTransport for ExactPythonModelShadowWorker {
         &mut self,
         snapshot_id: SnapshotId,
         prefix_unchanged_tokens: usize,
+        _suffix_spans: Vec<ReplaySuffixSpan>,
+        _save_post_replay_snapshot: Option<SnapshotId>,
+    ) -> RuntimeResult<ReplayedSnapshotOutcome> {
+        panic!(
+            "unverified replay_from_snapshot({snapshot_id:?}, prefix={prefix_unchanged_tokens}) called without expected_prefix_sha256 (P0-1)"
+        );
+    }
+
+    fn replay_from_snapshot_with_sha(
+        &mut self,
+        snapshot_id: SnapshotId,
+        prefix_unchanged_tokens: usize,
+        expected_prefix_sha256: Option<String>,
         suffix_spans: Vec<ReplaySuffixSpan>,
         save_post_replay_snapshot: Option<SnapshotId>,
     ) -> RuntimeResult<ReplayedSnapshotOutcome> {
+        let sha = expected_prefix_sha256.unwrap_or_else(|| {
+            panic!(
+                "ActorScheduler MUST pass Some(expected_prefix_sha256) on ReplayFromSnapshot `{snapshot_id}` (slot `{}`)",
+                self.active_slot
+            )
+        });
+        assert_eq!(
+            sha.len(),
+            64,
+            "expected_prefix_sha256 must be 64-char hex, got {sha:?}"
+        );
+        assert!(
+            sha.chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+            "expected_prefix_sha256 must be lowercase ASCII hex, got {sha:?}"
+        );
         let slot = self.slots.get_mut(&self.active_slot).unwrap_or_else(|| {
             panic!("ReplayFromSnapshot on unknown slot `{}`", self.active_slot)
         });

@@ -10,14 +10,15 @@ use portia_compiler::inkling::vocab_isa::verify_exo_isa_in_bounds_with_limit;
 use portia_compiler::inkling::{
     build_inkling_alcove_patch_plan, canonical_exo_isa_tokenizer_rewrite_specs,
     compile_inkling_from_d1_bundle, compile_inkling_full_stack_exo_manifest,
-    compile_quiet_alcoves_from_d1_bundle, extract_inkling_skeleton, load_hydrated_d1_bundle,
-    resolve_d1_bundle_read_paths, simulate_surgery_from_skeleton_path, verify_exo_isa_in_bounds,
-    AlcoveHabitatPolicy, CompiledD1AlcoveBundleOutput, CompiledD1BundleOutput, D1AnchorRecord,
+    compile_quiet_alcoves_from_d1_bundle, evaluate_conformal_diode_repo_cv,
+    extract_inkling_skeleton, load_hydrated_d1_bundle, resolve_d1_bundle_read_paths,
+    simulate_surgery_from_skeleton_path, verify_exo_isa_in_bounds, AlcoveHabitatPolicy,
+    CompiledD1AlcoveBundleOutput, CompiledD1BundleOutput, ConformalRepoCvReport, D1AnchorRecord,
     D1BundleCompileOptions, DiodeTargets, FullStackSiteDisposition, HydratedInklingSkeleton,
     HydratedLabStatesBundle, InklingCheckpointConfig, InklingFullStackExoRecipe,
     InklingFullStackSiteObligation, SkeletonExtractionReceipt, SkeletonSimulationReport,
-    SkeletonSurgerySpec, DEFAULT_HIPPOCRATIC_KL_H_BUDGET_NATS, INKLING_HIDDEN_SIZE,
-    INKLING_MOE_INTERMEDIATE_SIZE,
+    SkeletonSurgerySpec, DEFAULT_CONFORMAL_ALPHA, DEFAULT_HIPPOCRATIC_KL_H_BUDGET_NATS,
+    INKLING_HIDDEN_SIZE, INKLING_MOE_INTERMEDIATE_SIZE,
 };
 use portia_compiler::model_identity::{resolve_default_worker_python, INKLING_2_MINI_MODEL_ID};
 use portia_compiler::numerics::StateMatrix;
@@ -1384,6 +1385,84 @@ pub fn inkling_subcommand(action: InklingSubcommand) -> Result<()> {
                     )
                     .context("compile_inkling_full_stack_exo_manifest failed")?;
 
+                    let mut conformal_reports: BTreeMap<String, ConformalRepoCvReport> =
+                        BTreeMap::new();
+                    for ob in &recipe.obligations {
+                        if let (Some(ref p_repos), Some(ref n_repos), Some(ref b_repos)) =
+                            (&ob.pos_group_ids, &ob.neg_group_ids, &ob.bg_group_ids)
+                        {
+                            let mut all_repos: Vec<usize> = p_repos
+                                .iter()
+                                .chain(n_repos.iter())
+                                .chain(b_repos.iter())
+                                .copied()
+                                .collect();
+                            all_repos.sort_unstable();
+                            all_repos.dedup();
+                            let can_cv = all_repos.len() >= 2
+                                && p_repos.len() == ob.x_pos.nrows()
+                                && n_repos.len() == ob.x_neg.nrows()
+                                && b_repos.len() == ob.x_bg.nrows()
+                                && all_repos.iter().all(|&r| {
+                                    p_repos.iter().any(|&p| p != r)
+                                        && n_repos.iter().any(|&n| n != r)
+                                        && b_repos.iter().any(|&b| b != r)
+                                });
+                            let bg_aliased = (0..ob.x_bg.nrows()).any(|bi| {
+                                let bv = ob.x_bg.row(bi);
+                                (0..ob.x_pos.nrows()).any(|pi| {
+                                    ob.x_pos
+                                        .row(pi)
+                                        .iter()
+                                        .zip(bv)
+                                        .all(|(a, b)| (a - b).abs() <= 1e-9)
+                                }) || (0..ob.x_neg.nrows()).any(|ni| {
+                                    ob.x_neg
+                                        .row(ni)
+                                        .iter()
+                                        .zip(bv)
+                                        .all(|(a, b)| (a - b).abs() <= 1e-9)
+                                })
+                            });
+                            if can_cv && !bg_aliased {
+                                let rep = evaluate_conformal_diode_repo_cv(
+                                    &ob.x_pos,
+                                    p_repos,
+                                    &ob.x_neg,
+                                    n_repos,
+                                    &ob.x_bg,
+                                    b_repos,
+                                    &ob.diode,
+                                    DEFAULT_CONFORMAL_ALPHA,
+                                )?;
+                                conformal_reports.insert(ob.obligation_id.clone(), rep);
+                            }
+                        }
+                    }
+
+                    let conformal_passed_count = conformal_reports
+                        .values()
+                        .filter(|r| r.gate1_conformal_passed)
+                        .count();
+                    let conformal_failed_count = compiled
+                        .slot_bundles
+                        .len()
+                        .saturating_sub(conformal_passed_count);
+
+                    if !allow_unverified_gate1
+                        && (conformal_reports.is_empty()
+                            || conformal_failed_count > 0
+                            || conformal_passed_count < compiled.slot_bundles.len())
+                    {
+                        bail!(
+                            "Gate-1 conformal verification failed closed on {} (passed={}, failed={}, obligations={}); pass --allow-unverified-gate1 only for smoke tests",
+                            s_path.display(),
+                            conformal_passed_count,
+                            conformal_failed_count,
+                            compiled.slot_bundles.len()
+                        );
+                    }
+
                     if let Some(parent) = out_json.parent().filter(|p| !p.as_os_str().is_empty()) {
                         std::fs::create_dir_all(parent)?;
                     }
@@ -1405,6 +1484,10 @@ pub fn inkling_subcommand(action: InklingSubcommand) -> Result<()> {
                             "banks": bank_keys,
                             "vocab_patches_count": compiled.manifest.vocab_patches.len(),
                             "obligations_compiled": compiled.slot_bundles.len(),
+                            "conformal_obligations_verified": conformal_passed_count,
+                            "conformal_passed_count": conformal_passed_count,
+                            "conformal_failed_count": conformal_failed_count,
+                            "conformal_reports": conformal_reports,
                         }))?
                     );
                     Ok(())

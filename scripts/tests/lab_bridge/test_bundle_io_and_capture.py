@@ -1091,6 +1091,113 @@ class BundleIoAndCaptureSuite(unittest.TestCase):
             self.assertEqual(s_hlen, r_hlen)
             self.assertEqual(streamed_raw[8 + s_hlen :], ref_raw[8 + r_hlen :])
 
+    def test_bundle_io_preserves_h_final_and_never_zero_pads_partial_append(self) -> None:
+        from safetensors import safe_open
+
+        from inkling_lab.bundle_io import (
+            AnchorRecord,
+            append_to_unified_bundle,
+            resolve_bundle_read_paths,
+            validate_unified_bundle,
+            write_unified_bundle,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bdir = Path(tmp) / "hf_bundle"
+            g = torch.Generator().manual_seed(20261125)
+            d = 16
+            mlp0 = torch.randn((2, 1, d), generator=g, dtype=torch.float32)
+            res0 = torch.randn((2, 1, d), generator=g, dtype=torch.float32)
+            hf0 = torch.full((2, d), 1.5, dtype=torch.float32)
+            write_unified_bundle(
+                bdir,
+                anchors=[
+                    AnchorRecord(
+                        anchor_id=0,
+                        parent_anchor_id=None,
+                        run_id="r1",
+                        task_id="bandit-incremental-cache-control",
+                        arm="stock",
+                        habitat="swe",
+                        anchor_kind="turn_open_think",
+                        h0_pass=True,
+                    ),
+                    AnchorRecord(
+                        anchor_id=1,
+                        parent_anchor_id=0,
+                        run_id="r1",
+                        task_id="bandit-incremental-cache-control",
+                        arm="stock",
+                        habitat="swe",
+                        anchor_kind="cot_end_handoff",
+                        h0_pass=True,
+                    ),
+                ],
+                mlp_in=mlp0,
+                resid_post=res0,
+                site_visits=[41],
+                h_final=hf0,
+            )
+
+            # 1. Appending with `h_final` provided preserves concatenated `[3, d]` `h_final`:
+            mlp1 = torch.randn((1, 1, d), generator=g, dtype=torch.float32)
+            res1 = torch.randn((1, 1, d), generator=g, dtype=torch.float32)
+            hf1 = torch.full((1, d), -2.25, dtype=torch.float32)
+            append_to_unified_bundle(
+                bdir,
+                anchors=[
+                    AnchorRecord(
+                        anchor_id=2,
+                        parent_anchor_id=None,
+                        run_id="r2",
+                        task_id="happy-dom-101",
+                        arm="stock",
+                        habitat="swe",
+                        anchor_kind="cot_end_handoff",
+                        h0_pass=False,
+                    )
+                ],
+                mlp_in=mlp1,
+                resid_post=res1,
+                h_final=hf1,
+            )
+            validate_unified_bundle(bdir)
+            st_path = resolve_bundle_read_paths(bdir).states_safetensors
+            with safe_open(str(st_path), framework="pt", device="cpu") as sf:
+                self.assertIn("h_final", set(sf.keys()))
+                hf_merged = sf.get_tensor("h_final").float()
+                self.assertEqual(tuple(hf_merged.shape), (3, d))
+                self.assertTrue(torch.allclose(hf_merged[:2], torch.full((2, d), 1.5)))
+                self.assertTrue(torch.allclose(hf_merged[2:], torch.full((1, d), -2.25)))
+
+            # 2. Appending a new row with `h_final=None` drops partial `h_final` cleanly (never BF16 zero-pads!):
+            mlp2 = torch.randn((1, 1, d), generator=g, dtype=torch.float32)
+            res2 = torch.randn((1, 1, d), generator=g, dtype=torch.float32)
+            append_to_unified_bundle(
+                bdir,
+                anchors=[
+                    AnchorRecord(
+                        anchor_id=3,
+                        parent_anchor_id=1,
+                        run_id="r1",
+                        task_id="bandit-incremental-cache-control",
+                        arm="stock",
+                        habitat="swe",
+                        anchor_kind="k_div",
+                        trajectory_role="cf_sibling:0",
+                        emitted_token_id=200050,
+                        h0_pass=False,
+                    )
+                ],
+                mlp_in=mlp2,
+                resid_post=res2,
+                h_final=None,
+            )
+            validate_unified_bundle(bdir)
+            st_path2 = resolve_bundle_read_paths(bdir).states_safetensors
+            with safe_open(str(st_path2), framework="pt", device="cpu") as sf2:
+                self.assertNotIn("h_final", set(sf2.keys()))
+
 
 if __name__ == "__main__":
     unittest.main()

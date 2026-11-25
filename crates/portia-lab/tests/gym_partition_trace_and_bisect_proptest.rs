@@ -195,8 +195,13 @@ fn build_mock_turn_output(
 #[derive(Debug, Default)]
 struct GymMockWorker {
     prefills: Vec<String>,
+    accept_batch_prefill: bool,
+    batch_prefill_tokens: usize,
+    reset_session_calls: usize,
     turns: VecDeque<(ExoChannel, String, String, Vec<f32>)>,
     replayed_snapshots: Vec<(SnapshotId, usize)>,
+    replayed_shas: Vec<Option<String>>,
+    fail_replay_from_snapshot: bool,
     deflated_requests: Vec<ExoDeflatedSiblingsRequest>,
     generate_span_calls: usize,
     planned_deflated_siblings: Vec<(ExoChannel, String, String)>,
@@ -224,6 +229,20 @@ impl WorkerTransport for GymMockWorker {
         BankResolutionPolicy::AllRequestedMounted
     }
     fn reset_session(&mut self) -> RuntimeResult<()> {
+        self.reset_session_calls += 1;
+        Ok(())
+    }
+    fn prefill_token_batches(
+        &mut self,
+        _bank: CartridgeBank,
+        _pen: PenOwner,
+        batches: &[Vec<u32>],
+        _kv_disposition: KvPrefillDisposition,
+    ) -> RuntimeResult<()> {
+        if !self.accept_batch_prefill {
+            return Err(WorkerFatalError::UnsupportedTokenBatchReplay.into());
+        }
+        self.batch_prefill_tokens += batches.iter().map(Vec::len).sum::<usize>();
         Ok(())
     }
     fn reset_task_state(&mut self) -> RuntimeResult<()> {
@@ -361,8 +380,32 @@ impl WorkerTransport for GymMockWorker {
         snapshot_id: SnapshotId,
         prefix_unchanged_tokens: usize,
         suffix_spans: Vec<ReplaySuffixSpan>,
+        save_post_replay_snapshot: Option<SnapshotId>,
+    ) -> RuntimeResult<ReplayedSnapshotOutcome> {
+        self.replay_from_snapshot_with_sha(
+            snapshot_id,
+            prefix_unchanged_tokens,
+            None,
+            suffix_spans,
+            save_post_replay_snapshot,
+        )
+    }
+    fn replay_from_snapshot_with_sha(
+        &mut self,
+        snapshot_id: SnapshotId,
+        prefix_unchanged_tokens: usize,
+        expected_prefix_sha256: Option<String>,
+        suffix_spans: Vec<ReplaySuffixSpan>,
         _save_post_replay_snapshot: Option<SnapshotId>,
     ) -> RuntimeResult<ReplayedSnapshotOutcome> {
+        self.replayed_shas.push(expected_prefix_sha256);
+        if self.fail_replay_from_snapshot {
+            return Err(WorkerFatalError::RemoteWorkerError {
+                message: "snapshot_evicted_or_prefix_diverged: simulated interior fold eviction"
+                    .to_string(),
+            }
+            .into());
+        }
         let suffix_len: usize = suffix_spans.iter().map(|s| s.token_ids.len()).sum();
         self.replayed_snapshots
             .push((snapshot_id.clone(), prefix_unchanged_tokens));
@@ -1602,5 +1645,243 @@ async fn concurrent_gym_episodes_isolate_d1_staging_and_merge_out_of_order_witho
             .map(|r| r.visit41_anchor_id)
             .collect::<Vec<_>>(),
         vec![Some(3), Some(4), Some(5)]
+    );
+}
+
+#[tokio::test]
+async fn p0_1_and_p0_2_sibling_mining_sha_reprefill_fallback_and_fresh_vault_single_kdiv_rows() {
+    use portia_compiler::inkling::{
+        compile_inkling_from_d1_bundle, load_hydrated_d1_bundle, D1BundleCompileOptions,
+    };
+    use portia_core::exo::{D1AnchorKind, D1ExperimentArm, TrajectoryRole};
+    use portia_exo::{
+        compute_token_tape_prefix_sha256, ActorScheduler, ActorSchedulerConfig,
+        DisposableSandboxDir, GuestExecPort,
+    };
+    use portia_lab::append_mined_siblings_to_phenomenon_vault;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ws = tmp.path().join("ws_p0");
+    std::fs::create_dir_all(&ws).expect("mkdir ws");
+    std::fs::write(ws.join("calc.py"), "def f(x):\n    return x\n").expect("write calc.py");
+
+    let run_git_cmd = |args: &[&str]| {
+        let st = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&ws)
+            .status()
+            .expect("git");
+        assert!(st.success());
+    };
+    run_git_cmd(&["init", "-q"]);
+    run_git_cmd(&["config", "user.email", "exo@test.local"]);
+    run_git_cmd(&["config", "user.name", "Exo"]);
+    run_git_cmd(&["add", "."]);
+    run_git_cmd(&["commit", "-q", "-m", "base"]);
+
+    let disposable = DisposableSandboxDir::in_tempdir(&tmp, &ws).expect("disposable");
+    let sandbox = JjSandbox::init_or_attach(
+        InProcessGuestPort::new(disposable),
+        WorkspaceLease::default(),
+    )
+    .await
+    .expect("attach sandbox");
+    let pre_op = sandbox
+        .tracked_tree_digest()
+        .await
+        .expect("digest")
+        .jj_op_id;
+
+    let mut boot_worker = GymMockWorker::default();
+    let sched = ActorScheduler::boot_root(
+        &mut boot_worker,
+        sandbox,
+        "Double x in calc.py",
+        TmlReasoningEffort::XHigh099,
+        ActorSchedulerConfig::default(),
+        77,
+        Arc::new(BytePlusOneBpeEncoder),
+    )
+    .await
+    .expect("boot");
+    let boot_receipt = sched.run_receipt().expect("run_receipt");
+    let state_t0 = ExoEpisodeState::new(
+        ExoEpistemicState::default(),
+        boot_receipt.final_root_context_tree,
+    );
+    let mut sandbox = sched.into_sandbox();
+
+    let mk_edit = |new_line: &str| {
+        serde_json::to_string(&EditRequest {
+            edits: NonEmptyVec::singleton(SingleFileEdit {
+                path: WorkspaceRelPath::new("calc.py").expect("path"),
+                old: "    return x".to_string(),
+                new: new_line.to_string(),
+                replace_all: false,
+            }),
+        })
+        .expect("edit json")
+    };
+    let fail_payload = mk_edit("    return x * 3");
+    let pass_payload = mk_edit("    return x * 2");
+    let alt_fail_payload = mk_edit("    return x * 5");
+
+    let base_spec =
+        CoalgebraDomainEnv::<portia_core::InklingExoIsaProtocol>::open_turn_spec(&state_t0, 0)
+            .expect("open_turn_spec");
+    let baseline_out = build_mock_turn_output(
+        &base_spec,
+        ExoChannel::Edit,
+        "think".to_string(),
+        fail_payload.clone(),
+        &vec![0.1_f32; INKLING_HIDDEN_SIZE],
+        None,
+    );
+    let baseline_fail_tokens: Vec<u32> = baseline_out
+        .spans
+        .iter()
+        .flat_map(|s| s.token_ids.iter().copied())
+        .collect();
+
+    // 1. [P0-1]: Simulate evicted/diverged `replay_from_snapshot_with_sha` across sequential fallback (`sib_idx = 0..2`):
+    //    verify `Some(expected_sha)` is sent on BOTH calls AND fallback calls `reset_session + prefill_context_tree_spans`!
+    let prefix_tokens = flatten_token_tape(&state_t0.context_tree).total_tokens;
+    let expected_sha = compute_token_tape_prefix_sha256(&state_t0.context_tree, prefix_tokens);
+    let mut evicted_worker = GymMockWorker {
+        accept_batch_prefill: true,
+        fail_replay_from_snapshot: true,
+        force_unknown_deflated_op: true,
+        ..GymMockWorker::default()
+    };
+    let v_fail: Vec<f32> = (0..INKLING_HIDDEN_SIZE)
+        .map(|c| if c < 48 { -1.25 } else { 0.0 })
+        .collect();
+    let v_pass: Vec<f32> = (0..INKLING_HIDDEN_SIZE)
+        .map(|c| if c < 48 { 1.25 } else { 0.0 })
+        .collect();
+    evicted_worker.queue_turn(ExoChannel::Edit, "think", &alt_fail_payload, v_fail);
+    evicted_worker.queue_turn(ExoChannel::Edit, "think", &pass_payload, v_pass);
+
+    let pre_snap = SnapshotId::new("evicted_fold_snap");
+    let mining_fresh = mine_visit41_siblings_at_turn_with_vault(
+        &mut sandbox,
+        &mut evicted_worker,
+        &state_t0,
+        TurnId(0),
+        &pre_op,
+        &pre_snap,
+        prefix_tokens,
+        &baseline_fail_tokens,
+        2,
+        9001,
+        &Visit41WhiteningSpec::default(),
+        None,
+        None,
+        async |sb, _idx, _ch, _call_opt, _payload, _outcome_opt| {
+            let ws_root = sb.port().workspace_root();
+            Ok(std::fs::read_to_string(ws_root.join("calc.py"))?.contains("return x * 2"))
+        },
+    )
+    .await
+    .expect("mine_visit41_siblings_at_turn_with_vault must fall back cleanly to reset + prefill");
+
+    assert_eq!(
+        evicted_worker.replayed_shas,
+        vec![Some(expected_sha.clone()), Some(expected_sha)],
+        "both L1243 and L1428 replay_from_snapshot_with_sha sites must pass exact SHA-256"
+    );
+    assert_eq!(evicted_worker.reset_session_calls, 2);
+    assert_eq!(evicted_worker.batch_prefill_tokens, 2 * prefix_tokens);
+    assert!(
+        mining_fresh.baseline_captured_sites.is_empty(),
+        "both siblings diverged from baseline_fail_tokens (`* 5` and `* 2` vs `* 3`)"
+    );
+
+    // 2. [P0-2]: Fresh `--vault-dir` with `existing_states == None` and empty `baseline_captured_sites`
+    //    writes 1 `KDiv` row per sibling (`0` `KDivPreCursor` twin rows!), `parent_anchor_id == Root`,
+    //    and distills `k_div_pairs_distilled == 1` in `compile_inkling_from_d1_bundle`!
+    let fresh_vault = tmp.path().join("fresh_phenomenon_vault");
+    append_mined_siblings_to_phenomenon_vault(
+        &fresh_vault,
+        "flight-p0-2",
+        "bandit-incremental-cache-control",
+        D1ExperimentArm::Stock,
+        Some(42), // flight global_step not present in fresh_vault
+        Some("mech:fresh_vault_test"),
+        &mining_fresh,
+    )
+    .expect("fresh --vault-dir must succeed without pre-existing parent row");
+
+    let (anchors, hydrated) = load_hydrated_d1_bundle(&fresh_vault).expect("load fresh_vault");
+    assert_eq!(anchors.len(), 2, "must emit strictly 1 KDiv row per sibling (0 KDivPreCursor twins)");
+    assert!(anchors.iter().all(|a| a.anchor_kind == D1AnchorKind::KDiv));
+    assert!(anchors.iter().all(|a| a.parent_anchor_id == portia_core::AnchorParent::Root));
+    assert!(anchors.iter().all(|a| matches!(a.trajectory_role, TrajectoryRole::CounterfactualSibling { .. })));
+
+    let compiled_fresh = compile_inkling_from_d1_bundle(
+        &anchors,
+        &hydrated,
+        None,
+        &D1BundleCompileOptions {
+            target_bank: CartridgeBank::ExoPayload(ExoChannel::Edit),
+            target_visit_step: Some(41),
+            compile_vocab_isa: false,
+            allow_unverified_gate1: true,
+            ..D1BundleCompileOptions::default()
+        },
+    )
+    .expect("compile_inkling_from_d1_bundle on fresh vault single-row KDiv siblings");
+    assert_eq!(compiled_fresh.k_div_pairs_distilled, 1);
+
+    // 3. [P0-2]: When a failing sibling reproduces `baseline_fail_tokens`, `baseline_captured_sites`
+    //    is populated automatically on `SiblingMiningReceipt`:
+    let disposable2 = DisposableSandboxDir::in_tempdir(&tmp, &ws).expect("disposable2");
+    let mut sandbox2 = JjSandbox::init_or_attach(
+        InProcessGuestPort::new(disposable2),
+        WorkspaceLease::default(),
+    )
+    .await
+    .expect("attach sandbox2");
+    let pre_op2 = sandbox2
+        .tracked_tree_digest()
+        .await
+        .expect("digest2")
+        .jj_op_id;
+
+    let mut repro_worker = GymMockWorker {
+        force_unknown_deflated_op: true,
+        ..GymMockWorker::default()
+    };
+    let mut v_base = vec![0.0_f32; INKLING_HIDDEN_SIZE];
+    v_base[3] = -1.75;
+    let mut v_sib_pass = vec![0.0_f32; INKLING_HIDDEN_SIZE];
+    v_sib_pass[3] = 1.75;
+    repro_worker.queue_turn(ExoChannel::Edit, "think", fail_payload, v_base);
+    repro_worker.queue_turn(ExoChannel::Edit, "think", pass_payload, v_sib_pass);
+
+    let mining_with_base = mine_visit41_siblings_at_turn_with_vault(
+        &mut sandbox2,
+        &mut repro_worker,
+        &state_t0,
+        TurnId(0),
+        &pre_op2,
+        &pre_snap,
+        prefix_tokens,
+        &baseline_fail_tokens,
+        2,
+        9002,
+        &Visit41WhiteningSpec::default(),
+        None,
+        None,
+        async |sb, _idx, _ch, _call_opt, _payload, _outcome_opt| {
+            let ws_root = sb.port().workspace_root();
+            Ok(std::fs::read_to_string(ws_root.join("calc.py"))?.contains("return x * 2"))
+        },
+    )
+    .await
+    .expect("mine with reproduced baseline");
+    assert!(
+        !mining_with_base.baseline_captured_sites.is_empty(),
+        "reproduced failing baseline sibling must populate baseline_captured_sites"
     );
 }

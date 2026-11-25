@@ -1227,7 +1227,15 @@ where
         worker.select_kv_slot(child_slot.as_str());
         if let Some(snap) = parent_pre_fork_snapshot {
             let prefix_len = flatten_token_tape(parent_tree).total_tokens;
-            worker.replay_from_snapshot(snap.clone(), prefix_len, Vec::new(), None)?;
+            let expected_sha =
+                crate::dom::snapshot_cursor::compute_token_tape_prefix_sha256(parent_tree, prefix_len);
+            worker.replay_from_snapshot_with_sha(
+                snap.clone(),
+                prefix_len,
+                Some(expected_sha),
+                Vec::new(),
+                None,
+            )?;
         }
         ClonedKvLineage::DirectSameRole {
             replayed_snapshot: parent_pre_fork_snapshot.cloned(),

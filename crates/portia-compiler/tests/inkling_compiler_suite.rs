@@ -1977,3 +1977,389 @@ fn wave9a_sparse_vocab_qr_4bucket_cv_cw2_l23_geodesic_quiet_alcoves_and_d1_3d_ex
     let err_looped = build_inkling_export_plan_from_skeleton(&looped_manifest, &skel, None, false, None).unwrap_err();
     assert!(err_looped.to_string().contains("sidecar"), "expected runtime sidecar guidance, got: {err_looped}");
 }
+
+#[test]
+fn p0_2_single_row_kdiv_siblings_bg_precursor_dedup_and_zero_free_h_final_append() {
+    use portia_compiler::inkling::d1_bundle::merge_episode_d1_bundle_into_root;
+    use portia_compiler::inkling::{
+        append_or_upsert_d1_bundle, load_hydrated_d1_bundle, D1AppendBundleRequest,
+        D1StatesTensors,
+    };
+    use portia_core::exo::{
+        D1AnchorKind, D1ExperimentArm, EpisodeH0Verdict, ExoAnchorKind, TrajectoryRole,
+    };
+    use portia_core::{AnchorId, AnchorParent, ExoRoleStance, TokenId};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let d = 32usize;
+
+    // 1. Single-row `KDiv` siblings (`parent_anchor == Root`) + dense 2-offset `[KDivPreCursor, KDiv]`
+    //    with distinct vectors + guard against duplicated `KDivPreCursor == KDiv` entering `bg_idxs`:
+    let make_vec = |seed_shift: usize, sign: f32| -> Vec<f32> {
+        (0..d)
+            .map(|c| {
+                let phase = ((c + seed_shift) % 7) as f32 * 0.15 + 0.6;
+                sign * phase
+            })
+            .collect()
+    };
+    let v_pass = make_vec(0, 1.5);
+    let v_fail = make_vec(0, -1.5);
+    let v_distinct_pre: Vec<f32> = (0..d)
+        .map(|c| if c % 2 == 0 { 1.1 } else { -1.1 })
+        .collect();
+
+    // Build a 7-anchor D1 bundle:
+    // - 0, 1: standalone `Root` single-row `KDiv` pass/fail siblings (`first_token_divergence == Some(0)`)
+    // - 2, 3, 4, 5: dense 2-offset `[KDivPreCursor, KDiv]` pass/fail siblings where `anchor 2` (`KDivPreCursor`)
+    //   intentionally duplicates `v_pass` (`anchor 3`), while `anchor 4` (`KDivPreCursor`) has distinct `v_distinct_pre`!
+    //   Also include a genuine `TurnOpenThink` row `anchor 6` so disjoint `bg_idxs` remains non-empty while
+    //   verifying `anchor 2` (`v_pass`) is NEVER admitted into `bg_idxs`!
+    let v_open_bg: Vec<f32> = (0..d)
+        .map(|c| if c % 3 == 0 { -0.9 } else { 0.45 })
+        .collect();
+    let all_vecs = [
+        v_pass.clone(),         // 0: Root single-row KDiv pass
+        v_fail.clone(),         // 1: Root single-row KDiv fail
+        v_pass.clone(),         // 2: KDivPreCursor with cloned `v_pass` (must be excluded from bg_idxs!)
+        v_pass.clone(),         // 3: KDiv pass
+        v_distinct_pre.clone(), // 4: KDivPreCursor with distinct vector
+        v_fail.clone(),         // 5: KDiv fail
+        v_open_bg.clone(),      // 6: TurnOpenThink background
+    ];
+    let flat_mlp: Vec<f32> = all_vecs.iter().flat_map(|r| r.iter().copied()).collect();
+    let flat_res = flat_mlp.clone();
+    let hf_full: Vec<f32> = (0..(7 * d)).map(|i| 0.5 + (i as f32) * 0.01).collect();
+
+    let bdir = tmp.path().join("p0_2_bundle");
+    let anchors_json = serde_json::json!([
+        {
+            "anchor_id": 0,
+            "parent_anchor_id": null,
+            "run_id": "fresh-vault-1",
+            "task_id": "bandit-incremental-cache-control",
+            "arm": "stock",
+            "habitat": "swe",
+            "actor_id": "root",
+            "turn_seq": 1,
+            "anchor_kind": "k_div",
+            "trajectory_role": "cf_sibling:0",
+            "channel": "edit",
+            "emitted_token_id": 200050,
+            "h0_pass": true
+        },
+        {
+            "anchor_id": 1,
+            "parent_anchor_id": null,
+            "run_id": "fresh-vault-1",
+            "task_id": "bandit-incremental-cache-control",
+            "arm": "stock",
+            "habitat": "swe",
+            "actor_id": "root",
+            "turn_seq": 1,
+            "anchor_kind": "k_div",
+            "trajectory_role": "cf_sibling:1",
+            "channel": "bash",
+            "emitted_token_id": 200049,
+            "h0_pass": false
+        },
+        {
+            "anchor_id": 2,
+            "parent_anchor_id": 6,
+            "run_id": "dense-2",
+            "task_id": "happy-dom-101",
+            "arm": "stock",
+            "habitat": "swe",
+            "actor_id": "root",
+            "turn_seq": 2,
+            "tok_idx": 10,
+            "anchor_kind": "k_div_pre_cursor",
+            "trajectory_role": "cf_sibling:0",
+            "channel": "edit",
+            "emitted_token_id": 100,
+            "h0_pass": true
+        },
+        {
+            "anchor_id": 3,
+            "parent_anchor_id": 2,
+            "run_id": "dense-2",
+            "task_id": "happy-dom-101",
+            "arm": "stock",
+            "habitat": "swe",
+            "actor_id": "root",
+            "turn_seq": 2,
+            "tok_idx": 11,
+            "anchor_kind": "k_div",
+            "trajectory_role": "cf_sibling:0",
+            "channel": "edit",
+            "emitted_token_id": 201,
+            "h0_pass": true
+        },
+        {
+            "anchor_id": 4,
+            "parent_anchor_id": 6,
+            "run_id": "dense-2",
+            "task_id": "happy-dom-101",
+            "arm": "stock",
+            "habitat": "swe",
+            "actor_id": "root",
+            "turn_seq": 2,
+            "tok_idx": 10,
+            "anchor_kind": "k_div_pre_cursor",
+            "trajectory_role": "cf_sibling:1",
+            "channel": "edit",
+            "emitted_token_id": 100,
+            "h0_pass": false
+        },
+        {
+            "anchor_id": 5,
+            "parent_anchor_id": 4,
+            "run_id": "dense-2",
+            "task_id": "happy-dom-101",
+            "arm": "stock",
+            "habitat": "swe",
+            "actor_id": "root",
+            "turn_seq": 2,
+            "tok_idx": 11,
+            "anchor_kind": "k_div",
+            "trajectory_role": "cf_sibling:1",
+            "channel": "edit",
+            "emitted_token_id": 202,
+            "h0_pass": false
+        },
+        {
+            "anchor_id": 6,
+            "parent_anchor_id": null,
+            "run_id": "dense-2",
+            "task_id": "happy-dom-101",
+            "arm": "stock",
+            "habitat": "swe",
+            "actor_id": "root",
+            "turn_seq": 0,
+            "tok_idx": 0,
+            "anchor_kind": "turn_open_think",
+            "trajectory_role": "primary",
+            "channel": "content_text",
+            "h0_pass": false
+        }
+    ]);
+    let mut init_req = D1AppendBundleRequest::from_json_value(&serde_json::json!({
+        "anchors": anchors_json,
+        "upsert_existing_ids": false
+    }))
+    .unwrap();
+    init_req.states = Some(
+        D1StatesTensors::from_f32_slices(vec![41_i16], 7, d, &flat_mlp, &flat_res, Some(&hf_full))
+            .unwrap(),
+    );
+    append_or_upsert_d1_bundle(&bdir, &init_req).unwrap();
+
+    let (loaded_anchors, hydrated) = load_hydrated_d1_bundle(&bdir).unwrap();
+    assert!(hydrated.h_final_row(0).unwrap().is_some());
+
+    let compiled = compile_inkling_from_d1_bundle(
+        &loaded_anchors,
+        &hydrated,
+        None,
+        &D1BundleCompileOptions {
+            target_bank: CartridgeBank::ExoPayload(ExoChannel::Edit),
+            target_visit_step: Some(41),
+            compile_vocab_isa: false,
+            allow_unverified_gate1: true,
+            ..D1BundleCompileOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        compiled.k_div_pairs_distilled, 2,
+        "both Root single-row KDiv pair and ChildOf KDiv pair must distill cleanly"
+    );
+    let slot_bundle = compiled.slot_bundles.values().next().unwrap();
+    assert!(
+        slot_bundle.diagnostics.min_pos_gate > 2.5,
+        "duplicated KDivPreCursor vector must be excluded from bg_idxs so min_pos_gate does not self-cancel (got {})",
+        slot_bundle.diagnostics.min_pos_gate
+    );
+    assert!(
+        slot_bundle.diagnostics.max_bg_abs_act < 0.05,
+        "max_bg_abs_act must remain near zero without positive contamination (got {})",
+        slot_bundle.diagnostics.max_bg_abs_act
+    );
+
+    // 2. Also verify dense 2-offset `[KDivPreCursor, KDiv]` when BOTH pass and fail pre-cursors carry distinct states:
+    let dense_anchors = vec![
+        D1AnchorRecord {
+            anchor_id: AnchorId::new(0),
+            parent_anchor_id: AnchorParent::Root,
+            run_id: "r-dense".into(),
+            task_id: "bandit-incremental-cache-control".into(),
+            arm: D1ExperimentArm::Stock,
+            habitat: "swe".into(),
+            actor_id: "root".into(),
+            role_stance: ExoRoleStance::Implementer,
+            turn_seq: 0,
+            anchor_kind: D1AnchorKind::Hinge(ExoAnchorKind::TurnOpenThink),
+            episode_verdict: EpisodeH0Verdict::Failed,
+            ..D1AnchorRecord::default()
+        },
+        D1AnchorRecord {
+            anchor_id: AnchorId::new(1),
+            parent_anchor_id: AnchorParent::ChildOf(AnchorId::new(0)),
+            run_id: "r-dense".into(),
+            task_id: "bandit-incremental-cache-control".into(),
+            arm: D1ExperimentArm::Stock,
+            habitat: "swe".into(),
+            actor_id: "root".into(),
+            role_stance: ExoRoleStance::Implementer,
+            turn_seq: 1,
+            anchor_kind: D1AnchorKind::KDivPreCursor,
+            emitted_token_id: Some(TokenId::new(90)),
+            episode_verdict: EpisodeH0Verdict::Passed,
+            trajectory_role: TrajectoryRole::CounterfactualSibling { sibling_idx: 0 },
+            ..D1AnchorRecord::default()
+        },
+        D1AnchorRecord {
+            anchor_id: AnchorId::new(2),
+            parent_anchor_id: AnchorParent::ChildOf(AnchorId::new(1)),
+            run_id: "r-dense".into(),
+            task_id: "bandit-incremental-cache-control".into(),
+            arm: D1ExperimentArm::Stock,
+            habitat: "swe".into(),
+            actor_id: "root".into(),
+            role_stance: ExoRoleStance::Implementer,
+            turn_seq: 1,
+            anchor_kind: D1AnchorKind::KDiv,
+            emitted_token_id: Some(TokenId::new(201)),
+            episode_verdict: EpisodeH0Verdict::Passed,
+            trajectory_role: TrajectoryRole::CounterfactualSibling { sibling_idx: 0 },
+            ..D1AnchorRecord::default()
+        },
+        D1AnchorRecord {
+            anchor_id: AnchorId::new(3),
+            parent_anchor_id: AnchorParent::ChildOf(AnchorId::new(0)),
+            run_id: "r-dense".into(),
+            task_id: "bandit-incremental-cache-control".into(),
+            arm: D1ExperimentArm::Stock,
+            habitat: "swe".into(),
+            actor_id: "root".into(),
+            role_stance: ExoRoleStance::Implementer,
+            turn_seq: 1,
+            anchor_kind: D1AnchorKind::KDivPreCursor,
+            emitted_token_id: Some(TokenId::new(90)),
+            episode_verdict: EpisodeH0Verdict::Failed,
+            trajectory_role: TrajectoryRole::CounterfactualSibling { sibling_idx: 1 },
+            ..D1AnchorRecord::default()
+        },
+        D1AnchorRecord {
+            anchor_id: AnchorId::new(4),
+            parent_anchor_id: AnchorParent::ChildOf(AnchorId::new(3)),
+            run_id: "r-dense".into(),
+            task_id: "bandit-incremental-cache-control".into(),
+            arm: D1ExperimentArm::Stock,
+            habitat: "swe".into(),
+            actor_id: "root".into(),
+            role_stance: ExoRoleStance::Implementer,
+            turn_seq: 1,
+            anchor_kind: D1AnchorKind::KDiv,
+            emitted_token_id: Some(TokenId::new(202)),
+            episode_verdict: EpisodeH0Verdict::Failed,
+            trajectory_role: TrajectoryRole::CounterfactualSibling { sibling_idx: 1 },
+            ..D1AnchorRecord::default()
+        },
+    ];
+    let dense_dir = tmp.path().join("dense_bundle");
+    let dense_vecs: Vec<f32> = [
+        v_open_bg.clone(),
+        v_distinct_pre.clone(),
+        v_pass.clone(),
+        v_distinct_pre.clone(),
+        v_fail.clone(),
+    ]
+    .iter()
+    .flat_map(|r| r.iter().copied())
+    .collect();
+    let dense_st =
+        D1StatesTensors::from_f32_slices(vec![41_i16], 5, d, &dense_vecs, &dense_vecs, None)
+            .unwrap();
+    portia_compiler::inkling::write_d1_bundle(&dense_dir, &dense_anchors, &dense_st, &[], &[])
+        .unwrap();
+    let (_, dense_hyd) = load_hydrated_d1_bundle(&dense_dir).unwrap();
+    let dense_compiled = compile_inkling_from_d1_bundle(
+        &dense_anchors,
+        &dense_hyd,
+        None,
+        &D1BundleCompileOptions {
+            target_bank: CartridgeBank::ExoPayload(ExoChannel::Edit),
+            target_visit_step: Some(41),
+            compile_vocab_isa: false,
+            allow_unverified_gate1: true,
+            ..D1BundleCompileOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(dense_compiled.k_div_pairs_distilled, 1);
+
+    // 3. Ban `bf16::ZERO` padding on `h_final_bf16`: appending a row with `h_final_bf16 = None`
+    //    onto `bdir` (which had `Some(hf_full)`) MUST drop `h_final` (`None`) rather than zero-padding!
+    let mut append_no_hf = D1AppendBundleRequest::from_json_value(&serde_json::json!({
+        "anchors": [{
+            "parent_anchor_id": 6,
+            "run_id": "dense-2",
+            "task_id": "happy-dom-101",
+            "arm": "stock",
+            "habitat": "swe",
+            "actor_id": "root",
+            "turn_seq": 3,
+            "anchor_kind": "k_div",
+            "trajectory_role": "cf_sibling:2",
+            "channel": "bash",
+            "emitted_token_id": 200049,
+            "h0_pass": false
+        }],
+        "upsert_existing_ids": false
+    }))
+    .unwrap();
+    append_no_hf.states =
+        Some(D1StatesTensors::from_f32_slices(vec![41_i16], 1, d, &v_fail, &v_fail, None).unwrap());
+    let paths_after = append_or_upsert_d1_bundle(&bdir, &append_no_hf).unwrap();
+    let raw_after = D1StatesTensors::read_from_safetensors_path(&paths_after.states_safetensors).unwrap();
+    assert!(
+        raw_after.h_final_bf16.is_none(),
+        "appending h_final=None onto existing Some(h_final) MUST drop partial h_final rather than padding bf16::ZERO"
+    );
+
+    // Same invariant across `merge_episode_d1_bundle_into_root`:
+    let root_merge = tmp.path().join("root_merge_hf");
+    let stage1 = tmp.path().join("stage1_with_hf");
+    let stage2 = tmp.path().join("stage2_no_hf");
+    let st_with_hf = D1StatesTensors::from_f32_slices(
+        vec![41_i16],
+        1,
+        d,
+        &v_pass,
+        &v_pass,
+        Some(&vec![1.25_f32; d]),
+    )
+    .unwrap();
+    let st_without_hf =
+        D1StatesTensors::from_f32_slices(vec![41_i16], 1, d, &v_fail, &v_fail, None).unwrap();
+    portia_compiler::inkling::write_d1_bundle(&stage1, &dense_anchors[..1], &st_with_hf, &[], &[])
+        .unwrap();
+    portia_compiler::inkling::write_d1_bundle(
+        &stage2,
+        &dense_anchors[..1],
+        &st_without_hf,
+        &[],
+        &[],
+    )
+    .unwrap();
+    merge_episode_d1_bundle_into_root(&stage1, &root_merge).unwrap();
+    let (merged_paths, _) = merge_episode_d1_bundle_into_root(&stage2, &root_merge).unwrap();
+    let merged_st =
+        D1StatesTensors::read_from_safetensors_path(&merged_paths.states_safetensors).unwrap();
+    assert_eq!(merged_st.n_anchors, 2);
+    assert!(
+        merged_st.h_final_bf16.is_none(),
+        "merge_episode_d1_bundle_into_root must never pad partial h_final with bf16::ZERO"
+    );
+}
