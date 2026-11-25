@@ -5,15 +5,18 @@ use super::launch::resolve_explicit_cartridge_against_roots;
 use super::mount_state::{
     is_unpatched_base_or_stock_sentinel, MountedCartridgeState, RuntimeProvenance,
 };
-use super::pipes::load_manifest_mode_grammars_and_banks;
 use super::protocol::{CaptureRequest, WorkerRequest, WorkerResponse, WorkerTransport};
 use super::StdioQwenWorkerClient;
 use crate::episode::drive_single_relay_turn;
-use crate::error::{Result, WorkerLaunchError};
+use crate::error::{Result, RuntimeError, WorkerLaunchError};
+use portia_compiler::model_identity::{
+    inspect_cartridge, InspectedCartridge, WorkerLaunchOptions,
+};
 use portia_core::relay::protocol::QwenChatMlProtocol;
 use portia_core::relay::{BankResolutionPolicy, CompletedRelayTurn, RelayPhase, RelayStreamEvent};
 use portia_core::{
-    CartridgeBank, KvPrefillDisposition, LotlNormalizedWireChunk, PayloadGrammarAutomaton, PenOwner,
+    CartridgeBank, CartridgeRequestSpec, KvPrefillDisposition, LotlNormalizedWireChunk,
+    PayloadGrammarAutomaton, PenOwner,
 };
 use std::collections::BTreeSet;
 use std::io::Write;
@@ -27,11 +30,31 @@ impl StdioQwenWorkerClient {
         mut provenance: RuntimeProvenance,
         available_banks: BTreeSet<CartridgeBank>,
     ) -> Result<()> {
-        if self.provenance.cartridge_sha256.is_some()
-            && provenance.cartridge_sha256.is_some()
-            && provenance.cartridge_sha256 != self.provenance.cartridge_sha256
-        {
-            return Err(WorkerLaunchError::CartridgeChangedDuringHandshake.into());
+        if let Some((expected_mounted, ref expected_sha)) = self.expected_handshake_cartridge {
+            let actual_mounted = provenance.cartridge_mounted;
+            let sha_matches = match (expected_sha.as_deref(), provenance.cartridge_sha256.as_deref())
+            {
+                (None, None) => true,
+                (Some(exp), Some(act)) => exp.trim().eq_ignore_ascii_case(act.trim()),
+                (Some(_), None) | (None, Some(_)) => false,
+            };
+            if actual_mounted != expected_mounted || !sha_matches {
+                return Err(WorkerLaunchError::CartridgeHandshakeMismatch {
+                    expected_mounted,
+                    expected_sha256: expected_sha.clone(),
+                    actual_mounted,
+                    actual_sha256: provenance.cartridge_sha256.clone(),
+                }
+                .into());
+            }
+        } else if let Some(ref local_sha) = self.provenance.cartridge_sha256 {
+            let sha_matches = provenance
+                .cartridge_sha256
+                .as_deref()
+                .is_some_and(|act| act.trim().eq_ignore_ascii_case(local_sha.trim()));
+            if !sha_matches {
+                return Err(WorkerLaunchError::CartridgeChangedDuringHandshake.into());
+            }
         }
         provenance.requested_model = requested_model.to_string();
         let was_shell_temp = matches!(
@@ -74,50 +97,92 @@ impl StdioQwenWorkerClient {
         }
     }
 
-    /// Best-effort `runtime_metadata` handshake for custom `--worker-cmd` (`spawn_shell`) bridges.
-    pub fn try_handshake_runtime_metadata(&mut self, requested_model: &str) -> Result<bool> {
-        match self.send_raw_rpc(&WorkerRequest::RuntimeMetadata) {
-            Ok(WorkerResponse::RuntimeMetadata {
-                provenance,
-                available_banks,
-            }) => {
-                self.apply_handshake_metadata(requested_model, provenance, available_banks)?;
-                Ok(true)
-            }
-            Ok(
-                WorkerResponse::UnknownOp { .. }
-                | WorkerResponse::Error { .. }
-                | WorkerResponse::Prefilled { .. }
-                | WorkerResponse::SampledToken { .. }
-                | WorkerResponse::ConsumedToken { .. }
-                | WorkerResponse::GeneratedSpan { .. }
-                | WorkerResponse::GeneratedSpanBatch { .. }
-                | WorkerResponse::GeneratedDeflatedSiblings { .. }
-                | WorkerResponse::ReplayedFromSnapshot { .. }
-                | WorkerResponse::KvSlotSpliced { .. }
-                | WorkerResponse::CapturedVisit48Sidecar { .. }
-                | WorkerResponse::KvSlotCloned { .. }
-                | WorkerResponse::KvSlotDropped { .. }
-                | WorkerResponse::DroppedKvSlots { .. }
-                | WorkerResponse::InactiveSlotsPaged { .. },
-            )
-            | Err(_) => Ok(false),
-        }
-    }
-
     pub fn load_manifest_from_cartridge_path(&mut self, cartridge_path: &Path) -> Result<()> {
-        if is_unpatched_base_or_stock_sentinel(cartridge_path) {
-            self.mounted_cartridge = MountedCartridgeState::UnpatchedBaseTrunk;
-            self.manifest_mode_grammars.clear();
-            return Ok(());
+        match CartridgeRequestSpec::from_optional_cli_path(Some(cartridge_path)) {
+            CartridgeRequestSpec::UnpatchedBase | CartridgeRequestSpec::AutoDefaultForModel => {
+                self.mounted_cartridge = MountedCartridgeState::UnpatchedBaseTrunk;
+                self.manifest_mode_grammars.clear();
+                self.provenance.cartridge_mounted = false;
+                self.provenance.cartridge_sha256 = None;
+                self.provenance.cartridge_path = None;
+                self.expected_handshake_cartridge = Some((false, None));
+                Ok(())
+            }
+            CartridgeRequestSpec::ExplicitFile(raw_path) => {
+                let resolved = resolve_explicit_cartridge_against_roots(&raw_path);
+                if !resolved.exists() {
+                    return Err(WorkerLaunchError::CartridgeNotFound { path: resolved }.into());
+                }
+                if !resolved.is_file() {
+                    return Err(
+                        WorkerLaunchError::CartridgeNotRegularFile { path: resolved }.into(),
+                    );
+                }
+                let opts = WorkerLaunchOptions {
+                    allow_cartridge_model_mismatch: true,
+                    ..Default::default()
+                };
+                let inspected = inspect_cartridge("unverified", &resolved, &opts).map_err(|e| {
+                    RuntimeError::from(WorkerLaunchError::InvalidCartridgeManifest {
+                        path: resolved.clone(),
+                        detail: format!("{e:#}"),
+                    })
+                })?;
+                let (grammars, banks, mounted, sha) = match inspected {
+                    InspectedCartridge::UnpatchedBase { .. } => {
+                        (std::collections::BTreeMap::new(), BTreeSet::new(), false, None)
+                    }
+                    InspectedCartridge::Layer {
+                        provenance,
+                        manifest,
+                    } => {
+                        let mounted =
+                            !manifest.banks.is_empty() || !manifest.permanent_static.is_empty();
+                        let banks = manifest
+                            .banks
+                            .keys()
+                            .map(|k| k.bank())
+                            .filter(|b| *b != CartridgeBank::Base)
+                            .collect();
+                        (
+                            manifest.mode_grammars,
+                            banks,
+                            mounted,
+                            provenance.cartridge_sha256,
+                        )
+                    }
+                    InspectedCartridge::Site {
+                        provenance,
+                        manifest,
+                    } => {
+                        let mounted = !manifest.banks.is_empty()
+                            || !manifest.permanent_static.is_empty()
+                            || !manifest.vocab_patches.is_empty();
+                        let banks = manifest
+                            .banks
+                            .keys()
+                            .map(|k| k.bank())
+                            .filter(|b| *b != CartridgeBank::Base)
+                            .collect();
+                        (
+                            manifest.mode_grammars,
+                            banks,
+                            mounted,
+                            provenance.cartridge_sha256,
+                        )
+                    }
+                };
+                self.manifest_mode_grammars = grammars;
+                self.mounted_cartridge = MountedCartridgeState::LoadedManifest {
+                    available_banks: banks,
+                };
+                self.provenance.cartridge_mounted = mounted;
+                self.provenance.cartridge_sha256 = sha.clone();
+                self.provenance.cartridge_path = Some(resolved.display().to_string());
+                self.expected_handshake_cartridge = Some((mounted, sha));
+                Ok(())
+            }
         }
-        let resolved = resolve_explicit_cartridge_against_roots(cartridge_path);
-        let (grammars, banks) = load_manifest_mode_grammars_and_banks(&resolved)?;
-        self.manifest_mode_grammars = grammars;
-        self.mounted_cartridge = MountedCartridgeState::LoadedManifest {
-            available_banks: banks,
-        };
-        Ok(())
     }
 
     pub fn set_trace_jsonl(&mut self, path: &Path) -> Result<()> {

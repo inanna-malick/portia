@@ -52,7 +52,9 @@ for line in sys.stdin:
             st["script"] = VETO_FOLLOWUP; st["t"] = 0; st["k"] = 0
         elif "REJECTED_WITH_FEEDBACK" in text or "only update id = 2" in text:
             st["script"] = REVISE_FOLLOWUP; st["t"] = 0; st["k"] = 0
-    if op == "drop_kv_slot":
+    if op == "runtime_metadata":
+        resp = {"status": "runtime_metadata", "provenance": {"cartridge_mounted": False, "cartridge_sha256": None}}
+    elif op == "drop_kv_slot":
         sessions.pop(slot, None); resp = {"status": "kv_slot_dropped", "kv_slot": slot, "existed": True}
     elif op in ("reset_session", "begin_task"):
         st["t"] = 0; st["k"] = 0; resp = {"status": "prefilled", "token_ids": []}

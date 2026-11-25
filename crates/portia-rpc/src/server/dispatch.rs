@@ -80,10 +80,38 @@ impl RpcMethodCall {
         match method {
             "ping" => parse_empty_params(method, params).map(|()| Self::Ping),
             "session.open" => {
-                let args: OpenSessionArgs = parse_typed_params(method, params)?;
+                let mut args: OpenSessionArgs = parse_typed_params(method, params)?;
                 let write_policy = args.parse_write_policy().map_err(|e| {
                     MethodParseError::InvalidParams(format!("invalid {method} params: {e}"))
                 })?;
+                let canonical_db =
+                    crate::session::require_wire_canonical_db_target(&args.db).map_err(|e| {
+                        MethodParseError::InvalidParams(format!(
+                            "invalid {method} params (db): {e:#}"
+                        ))
+                    })?;
+                let cart_spec =
+                    portia_core::CartridgeRequestSpec::from_optional_str(args.cartridge.as_deref());
+                cart_spec.require_wire_canonical().map_err(|e| {
+                    MethodParseError::InvalidParams(format!(
+                        "invalid {method} params (cartridge): {e}"
+                    ))
+                })?;
+                if let Some(raw_model) = args
+                    .model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let parsed_model =
+                        portia_core::ModelSourceSpec::parse_wire_strict(raw_model).map_err(|e| {
+                            MethodParseError::InvalidParams(format!(
+                                "invalid {method} params (model): {e}"
+                            ))
+                        })?;
+                    args.model = Some(parsed_model.worker_model_id());
+                }
+                args.db = canonical_db;
                 Ok(Self::SessionOpen { args, write_policy })
             }
             "session.prompt" => parse_typed_params(method, params).map(Self::SessionPrompt),

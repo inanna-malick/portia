@@ -18,15 +18,16 @@ pub use http_client::{
 };
 pub use launch::{
     connect_configured_http_worker, connect_worker_from_specs, is_inkling_worker_model,
-    resolve_default_cartridge_label, resolve_default_cartridge_label_for_model,
-    resolve_default_worker_argv, resolve_default_worker_command,
-    resolve_explicit_cartridge_against_roots, spawn_configured_worker, spawn_configured_worker_any,
+    resolve_and_inspect_worker_cartridge, resolve_default_cartridge_label,
+    resolve_default_cartridge_label_for_model, resolve_default_worker_argv,
+    resolve_default_worker_command, resolve_explicit_cartridge_against_roots,
+    spawn_configured_worker, spawn_configured_worker_any, spawn_configured_worker_with_resolved,
+    ResolvedWorkerCartridge,
 };
 pub use mount_state::{
     is_unpatched_base_cartridge_sentinel, is_unpatched_base_or_stock_sentinel,
-    parse_cli_cartridge_request_spec, resolve_cartridge_request_spec_with_env,
-    resolve_effective_cartridge_request_spec, validate_explicit_cartridge_path,
-    MountedCartridgeState, RuntimeProvenance,
+    resolve_cartridge_request_spec_with_env, resolve_effective_cartridge_request_spec,
+    validate_explicit_cartridge_path, MountedCartridgeState, RuntimeProvenance,
 };
 pub use pipes::{
     SharedStdioWorkerHandle, DEFAULT_INKLING_CONTROL_RPC_TIMEOUT_SECS,
@@ -84,6 +85,7 @@ pub struct StdioQwenWorkerClient {
     captured_layer_trace: Vec<LayerMap<CapturedLayerState>>,
     manifest_mode_grammars: BTreeMap<Mode, GrammarCartridgeSpec>,
     mounted_cartridge: MountedCartridgeState,
+    expected_handshake_cartridge: Option<(bool, Option<String>)>,
     trace_file: Option<std::fs::File>,
     trace_task_id: u64,
     broken_pipe: bool,
@@ -146,6 +148,7 @@ impl StdioQwenWorkerClient {
             captured_layer_trace: Vec::new(),
             manifest_mode_grammars,
             mounted_cartridge,
+            expected_handshake_cartridge: None,
             trace_file: None,
             trace_task_id: 0,
             broken_pipe: false,
@@ -879,9 +882,27 @@ impl WorkerTransport for StdioQwenWorkerClient {
         suffix_spans: Vec<ReplaySuffixSpan>,
         save_post_replay_snapshot: Option<SnapshotId>,
     ) -> Result<ReplayedSnapshotOutcome> {
+        self.replay_from_snapshot_with_sha(
+            snapshot_id,
+            prefix_unchanged_tokens,
+            None,
+            suffix_spans,
+            save_post_replay_snapshot,
+        )
+    }
+
+    fn replay_from_snapshot_with_sha(
+        &mut self,
+        snapshot_id: SnapshotId,
+        prefix_unchanged_tokens: usize,
+        expected_prefix_sha256: Option<String>,
+        suffix_spans: Vec<ReplaySuffixSpan>,
+        save_post_replay_snapshot: Option<SnapshotId>,
+    ) -> Result<ReplayedSnapshotOutcome> {
         let req = WorkerRequest::ReplayFromSnapshot {
             snapshot_id,
             prefix_unchanged_tokens,
+            expected_prefix_sha256,
             suffix_spans,
             save_post_replay_snapshot,
         };

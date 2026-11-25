@@ -2,7 +2,11 @@ mod diagnosis;
 mod domain;
 mod rustc_harness;
 pub use self::rustc_harness::{
-    evaluate_nursery_candidate_with_rustc, render_sealed_witness_and_approved_crate_block,
+    build_docker_sandboxed_exec_argv, evaluate_nursery_candidate_with_rustc,
+    evaluate_nursery_candidate_with_rustc_isolated, render_sealed_witness_and_approved_crate_block,
+    run_command_in_process_group_with_timeout, verify_rust_source_with_rustc,
+    verify_rust_source_with_rustc_timeouts, RustVerifyIsolation, DEFAULT_RUSTC_VERIFY_TIMEOUT,
+    DEFAULT_RUST_DOCKER_SANDBOX_IMAGE, DEFAULT_RUST_EXEC_VERIFY_TIMEOUT,
 };
 pub use diagnosis::*;
 pub use domain::*;

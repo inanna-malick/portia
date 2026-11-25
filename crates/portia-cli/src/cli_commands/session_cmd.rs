@@ -1,7 +1,7 @@
 //! Ergonomic Bash/script client subcommand (`portia-cli session <SUBCOMMAND>`) speaking
 //! newline-delimited `JSON-RPC 2.0` over a local Unix domain socket to `portia-cli rpc`.
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use clap::Subcommand;
 use portia_rpc::{
     ensure_daemon_listening_or_spawn, resolve_default_session_socket_path, rpc_call_unix_socket,
@@ -144,11 +144,31 @@ pub fn session_subcommand(socket: Option<PathBuf>, action: SessionSubcommand) ->
             model_family,
             allow_cartridge_model_mismatch,
         } => {
+            let cwd = std::env::current_dir()
+                .context("failed resolving client current working directory")?;
+            let canonical_db = portia_rpc::canonicalize_client_db_target_with_base(&db, &cwd)?;
+            let anchored_cart_spec =
+                portia_core::CartridgeRequestSpec::from_optional_cli_path(cartridge.as_deref())
+                    .anchor_client_path(&cwd)?;
+            let anchored_cart_path = anchored_cart_spec.as_sentinel_or_path().map(PathBuf::from);
+            let anchored_model = match model {
+                Some(ref m) => Some(
+                    portia_core::ModelSourceSpec::parse_with_base_dir(
+                        m,
+                        &cwd,
+                        std::path::Path::new(m.trim()).exists(),
+                    )?
+                    .worker_model_id(),
+                ),
+                None => None,
+            };
             let open_args = OpenSessionArgs {
-                db,
+                db: canonical_db,
                 label,
-                model: model.clone(),
-                cartridge: cartridge.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                model: anchored_model.clone(),
+                cartridge: anchored_cart_path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned()),
                 read_only: read_only.then_some(true),
                 yolo: yolo.then_some(true),
                 isolate_db_copy: isolate_copy.then_some(true),
@@ -161,8 +181,8 @@ pub fn session_subcommand(socket: Option<PathBuf>, action: SessionSubcommand) ->
             };
             open_args.parse_write_policy()?;
             let spawn_cfg = DaemonSpawnConfig {
-                default_model: model,
-                default_cartridge: cartridge,
+                default_model: anchored_model,
+                default_cartridge: anchored_cart_path,
                 worker_cmd,
                 model_family,
                 allow_cartridge_model_mismatch,

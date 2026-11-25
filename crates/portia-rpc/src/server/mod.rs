@@ -10,10 +10,11 @@ pub mod worker_pool;
 #[cfg(test)]
 mod tests;
 
-pub use worker_pool::{canonicalize_pool_model_id, SharedWorkerPool, WorkerPoolKey};
+pub use worker_pool::{SharedWorkerPool, WorkerPoolKey};
 
 use crate::protocol::{
-    JsonRpcResponse, JSONRPC_DOMAIN_ERROR, JSONRPC_INVALID_PARAMS, JSONRPC_METHOD_NOT_FOUND,
+    JsonRpcResponse, RpcDomainErrorWithData, JSONRPC_DOMAIN_ERROR, JSONRPC_INVALID_PARAMS,
+    JSONRPC_METHOD_NOT_FOUND,
 };
 use crate::session::ManagedSqlSession;
 use crate::types::{OpenSessionArgs, RpcServerCliArgs, SessionId};
@@ -98,7 +99,20 @@ impl SessionFleetServer {
             Ok(call) => match self.execute_method(call) {
                 Ok(payload) => JsonRpcResponse::ok(req_id, payload),
                 Err(domain_err) => {
-                    JsonRpcResponse::err(req_id, JSONRPC_DOMAIN_ERROR, format!("{domain_err:#}"))
+                    if let Some(with_data) = domain_err.downcast_ref::<RpcDomainErrorWithData>() {
+                        JsonRpcResponse::err_with_data(
+                            req_id,
+                            JSONRPC_DOMAIN_ERROR,
+                            format!("{domain_err:#}"),
+                            with_data.data.clone(),
+                        )
+                    } else {
+                        JsonRpcResponse::err(
+                            req_id,
+                            JSONRPC_DOMAIN_ERROR,
+                            format!("{domain_err:#}"),
+                        )
+                    }
                 }
             },
             Err(MethodParseError::UnknownMethod(msg)) => {

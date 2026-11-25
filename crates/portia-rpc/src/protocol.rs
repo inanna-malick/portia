@@ -72,7 +72,25 @@ pub struct JsonRpcResponse {
 pub struct JsonRpcErrorObj {
     pub code: i64,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<Value>,
 }
+
+/// Domain error carrying structured JSON-RPC `error.data` (such as committed write receipts when a
+/// step fails *after* `Approve` committed a SQL mutation).
+#[derive(Debug, Clone)]
+pub struct RpcDomainErrorWithData {
+    pub message: String,
+    pub data: Value,
+}
+
+impl std::fmt::Display for RpcDomainErrorWithData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for RpcDomainErrorWithData {}
 
 impl JsonRpcResponse {
     #[must_use]
@@ -92,6 +110,20 @@ impl JsonRpcResponse {
             outcome: JsonRpcOutcome::Error(JsonRpcErrorObj {
                 code,
                 message: message.into(),
+                data: None,
+            }),
+        }
+    }
+
+    #[must_use]
+    pub fn err_with_data(id: Value, code: i64, message: impl Into<String>, data: Value) -> Self {
+        Self {
+            jsonrpc: "2.0".to_string(),
+            id,
+            outcome: JsonRpcOutcome::Error(JsonRpcErrorObj {
+                code,
+                message: message.into(),
+                data: Some(data),
             }),
         }
     }

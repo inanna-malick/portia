@@ -88,6 +88,7 @@ pub fn PortiaTuiApp(
                     st_bg.set(*snap);
                     if !still_streaming {
                         hint_bg.set(None);
+                        ask_bg.set(None);
                     }
                 }
                 WorkerToUiEvent::AskRequested {

@@ -10,14 +10,15 @@ use crate::worker_pool::{
     prewarm_workers, run_on_lab_runtime, run_with_prewarmed_workers, worker_slot_trace_jsonl,
 };
 use anyhow::{anyhow, Context, Result};
-use portia_compiler::model_identity::WorkerLaunchOptions;
-use portia_core::{EpistemicRuleTag, Mode, WireBankKey};
+use portia_compiler::model_identity::{normalize_model_identifier, WorkerLaunchOptions};
+use portia_core::{CartridgeRequestSpec, EpistemicRuleTag, Mode, WireBankKey};
 use portia_runtime::{
-    resolve_default_cartridge_label_for_model, spawn_configured_worker, CaptureBoundary,
+    resolve_and_inspect_worker_cartridge, spawn_configured_worker_with_resolved, CaptureBoundary,
     StdioQwenWorkerClient,
 };
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::sync::Arc;
 
 pub(super) struct HarvesterShard {
     turn_counter: usize,
@@ -264,34 +265,41 @@ where
 
 pub fn run_oracle_capture_harvest_configured(
     model: &str,
-    cartridge: Option<&Path>,
+    cartridge: &CartridgeRequestSpec,
     worker_cmd: Option<&str>,
     launch_options: &WorkerLaunchOptions,
     config: &OracleCaptureHarvestConfig,
     output_path: &Path,
 ) -> Result<OracleCaptureHarvestReceipt> {
-    let effective_cartridge = cartridge
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("none"));
-    let cart_label =
-        resolve_default_cartridge_label_for_model(model, Some(effective_cartridge.as_path()));
-    let model_owned = model.to_string();
+    let normalized_model = normalize_model_identifier(model);
+    let resolved = Arc::new(resolve_and_inspect_worker_cartridge(
+        &normalized_model,
+        cartridge,
+        launch_options,
+    )?);
+    let report_cart_path = resolved.report_cartridge_path();
+    let report_cart_sha = resolved.expected_sha256.clone();
+    let model_owned = normalized_model;
     let worker_cmd_owned = worker_cmd.map(ToOwned::to_owned);
     let launch_opts = launch_options.clone();
+    let resolved_for_spawn = Arc::clone(&resolved);
 
-    run_oracle_capture_harvest_with_factory(config, output_path, move |slot, jobs| {
+    let mut receipt = run_oracle_capture_harvest_with_factory(config, output_path, move |slot, jobs| {
         let slot_opts = WorkerLaunchOptions {
             model_family: launch_opts.model_family.clone(),
             allow_cartridge_model_mismatch: launch_opts.allow_cartridge_model_mismatch,
             trace_jsonl: worker_slot_trace_jsonl(launch_opts.trace_jsonl.as_deref(), slot, jobs),
         };
-        Ok(spawn_configured_worker(
+        Ok(spawn_configured_worker_with_resolved(
             &model_owned,
-            Some(effective_cartridge.as_path()),
+            &resolved_for_spawn,
             worker_cmd_owned.as_deref(),
-            &cart_label,
+            &resolved_for_spawn.display_label,
             false,
             &slot_opts,
         )?)
-    })
+    })?;
+    receipt.cartridge_path = report_cart_path;
+    receipt.cartridge_sha256 = report_cart_sha;
+    Ok(receipt)
 }

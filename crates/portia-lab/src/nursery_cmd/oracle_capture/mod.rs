@@ -338,6 +338,8 @@ pub(super) fn finalize_oracle_capture_harvest(
         status: OracleCaptureHarvestStatus::Ok,
         channel: config.channel,
         model_family: setup.model_family.clone(),
+        cartridge_path: None,
+        cartridge_sha256: None,
         target_layer: setup.resolved_layer,
         base_intermediate_size: setup.base_intermediate_size,
         widened_slots: config.widened_slots,

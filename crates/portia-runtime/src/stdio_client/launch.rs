@@ -3,8 +3,8 @@
 
 use super::http_client::{ConfiguredWorkerClient, HttpInklingWorkerClient};
 use super::mount_state::{
-    is_unpatched_base_or_stock_sentinel, parse_cli_cartridge_request_spec,
-    resolve_effective_cartridge_request_spec, MountedCartridgeState,
+    is_unpatched_base_or_stock_sentinel, resolve_effective_cartridge_request_spec,
+    MountedCartridgeState,
 };
 use super::pipes::apply_runtime_ld_library_path;
 use super::StdioQwenWorkerClient;
@@ -155,36 +155,34 @@ fn is_local_inkling_checkpoint_dir(path: &Path) -> bool {
         })
 }
 
-fn resolve_worker_cartridge_path_with_roots(
+fn resolve_worker_cartridge_path_from_spec(
     roots: &[PathBuf],
     model: &str,
-    cartridge: Option<&Path>,
+    effective_spec: &CartridgeRequestSpec,
     options: &WorkerLaunchOptions,
 ) -> Result<PathBuf> {
     let normalized_model = normalize_model_identifier(model);
     let norm_opts = normalize_launch_options_family(options);
     let family = resolve_model_family(&normalized_model, norm_opts.model_family.as_deref())
         .map_err(RuntimeError::from_env_error)?;
-    let effective_spec =
-        resolve_effective_cartridge_request_spec(&parse_cli_cartridge_request_spec(cartridge));
     match effective_spec {
         CartridgeRequestSpec::UnpatchedBase => Ok(PathBuf::from("none")),
         CartridgeRequestSpec::ExplicitFile(exp) => {
-            if is_unpatched_base_or_stock_sentinel(&exp) {
+            if is_unpatched_base_or_stock_sentinel(exp) {
                 return Ok(PathBuf::from("none"));
             }
             if exp.is_file() {
-                return Ok(exp);
+                return Ok(exp.clone());
             }
             if exp.is_relative() {
-                if let Some(found) = roots.iter().map(|r| r.join(&exp)).find(|p| p.is_file()) {
+                if let Some(found) = roots.iter().map(|r| r.join(exp)).find(|p| p.is_file()) {
                     return Ok(found);
                 }
             }
             Err(ModelIdentityError::missing_cartridge(
                 normalized_model,
                 family.as_deref(),
-                Some(&exp),
+                Some(exp),
             )
             .into())
         }
@@ -209,9 +207,21 @@ fn resolve_worker_cartridge_path_with_roots(
     }
 }
 
+fn resolve_worker_cartridge_path_with_roots(
+    roots: &[PathBuf],
+    model: &str,
+    cartridge: Option<&Path>,
+    options: &WorkerLaunchOptions,
+) -> Result<PathBuf> {
+    let effective_spec = resolve_effective_cartridge_request_spec(
+        &CartridgeRequestSpec::from_optional_cli_path(cartridge),
+    );
+    resolve_worker_cartridge_path_from_spec(roots, model, &effective_spec, options)
+}
+
 #[must_use]
 pub fn resolve_default_cartridge_label_for_model(model: &str, cartridge: Option<&Path>) -> String {
-    match parse_cli_cartridge_request_spec(cartridge) {
+    match CartridgeRequestSpec::from_optional_cli_path(cartridge) {
         CartridgeRequestSpec::UnpatchedBase => return "none (Base W_0)".to_string(),
         CartridgeRequestSpec::ExplicitFile(p) => return p.display().to_string(),
         CartridgeRequestSpec::AutoDefaultForModel => {}
@@ -333,37 +343,142 @@ pub fn resolve_default_worker_command(model: &str, cartridge: Option<&Path>) -> 
     Ok(parts.join(" "))
 }
 
-pub(super) fn inspect_runtime_provenance_and_site_manifest(
+/// Single-read resolved cartridge identity shared across worker launch argv, `CustomShellStdio`
+/// fail-closed digest handshakes, startup banners, and evaluation/capture receipts.
+#[derive(Debug, Clone)]
+pub struct ResolvedWorkerCartridge {
+    pub effective_spec: CartridgeRequestSpec,
+    pub resolved_path: PathBuf,
+    pub display_label: String,
+    pub expected_mounted: bool,
+    pub expected_sha256: Option<String>,
+    pub inspected: InspectedCartridge,
+    pub mode_grammars: BTreeMap<Mode, GrammarCartridgeSpec>,
+    pub available_banks: BTreeSet<CartridgeBank>,
+}
+
+impl ResolvedWorkerCartridge {
+    #[inline]
+    #[must_use]
+    pub const fn provenance(&self) -> &RuntimeProvenance {
+        self.inspected.provenance()
+    }
+
+    #[must_use]
+    pub fn mounted_cartridge_state(&self) -> MountedCartridgeState {
+        match &self.inspected {
+            InspectedCartridge::UnpatchedBase { .. } => MountedCartridgeState::UnpatchedBaseTrunk,
+            InspectedCartridge::Layer { .. } | InspectedCartridge::Site { .. } => {
+                MountedCartridgeState::LoadedManifest {
+                    available_banks: self.available_banks.clone(),
+                }
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn report_cartridge_path(&self) -> Option<String> {
+        match &self.inspected {
+            InspectedCartridge::UnpatchedBase { .. } => None,
+            InspectedCartridge::Layer { provenance, .. }
+            | InspectedCartridge::Site { provenance, .. } => provenance
+                .cartridge_path
+                .clone()
+                .or_else(|| Some(self.resolved_path.display().to_string())),
+        }
+    }
+}
+
+/// Resolve `request_spec` (honoring `PORTIA_CARTRIDGE_JSON` and shipped model defaults) and inspect
+/// the resolved cartridge once so worker launch, handshake expectations, and report metadata cannot drift.
+pub fn resolve_and_inspect_worker_cartridge(
     model: &str,
-    cartridge: &Path,
+    request_spec: &CartridgeRequestSpec,
     options: &WorkerLaunchOptions,
-) -> Result<(
-    RuntimeProvenance,
-    BTreeMap<Mode, GrammarCartridgeSpec>,
-    BTreeSet<CartridgeBank>,
-)> {
+) -> Result<ResolvedWorkerCartridge> {
+    let roots = candidate_asset_roots();
+    resolve_and_inspect_worker_cartridge_with_roots(&roots, model, request_spec, options)
+}
+
+fn resolve_and_inspect_worker_cartridge_with_roots(
+    roots: &[PathBuf],
+    model: &str,
+    request_spec: &CartridgeRequestSpec,
+    options: &WorkerLaunchOptions,
+) -> Result<ResolvedWorkerCartridge> {
     let norm_opts = normalize_launch_options_family(options);
-    let inspected =
-        inspect_cartridge(model, cartridge, &norm_opts).map_err(RuntimeError::from_env_error)?;
-    match inspected {
+    let effective_spec = resolve_effective_cartridge_request_spec(request_spec);
+    let resolved_path =
+        resolve_worker_cartridge_path_from_spec(roots, model, &effective_spec, &norm_opts)?;
+    let mut inspected = inspect_cartridge(model, &resolved_path, &norm_opts)
+        .map_err(RuntimeError::from_env_error)?;
+    let (expected_mounted, expected_sha256, mode_grammars, available_banks) = match &mut inspected {
         InspectedCartridge::UnpatchedBase { provenance } => {
-            Ok((provenance, BTreeMap::new(), BTreeSet::new()))
+            provenance.cartridge_mounted = false;
+            (false, None, BTreeMap::new(), BTreeSet::new())
         }
         InspectedCartridge::Layer {
             provenance,
             manifest,
         } => {
-            let banks = manifest.banks.keys().map(|k| k.bank()).collect();
-            Ok((provenance, manifest.mode_grammars, banks))
+            let mounted = !manifest.banks.is_empty() || !manifest.permanent_static.is_empty();
+            provenance.cartridge_mounted = mounted;
+            let sha = provenance.cartridge_sha256.clone();
+            let banks = manifest
+                .banks
+                .keys()
+                .map(|k| k.bank())
+                .filter(|b| *b != CartridgeBank::Base)
+                .collect();
+            (mounted, sha, manifest.mode_grammars.clone(), banks)
         }
         InspectedCartridge::Site {
             provenance,
             manifest,
         } => {
-            let banks = manifest.banks.keys().map(|k| k.bank()).collect();
-            Ok((provenance, manifest.mode_grammars, banks))
+            let mounted = !manifest.banks.is_empty()
+                || !manifest.permanent_static.is_empty()
+                || !manifest.vocab_patches.is_empty();
+            provenance.cartridge_mounted = mounted;
+            let sha = provenance.cartridge_sha256.clone();
+            let banks = manifest
+                .banks
+                .keys()
+                .map(|k| k.bank())
+                .filter(|b| *b != CartridgeBank::Base)
+                .collect();
+            (mounted, sha, manifest.mode_grammars.clone(), banks)
         }
-    }
+    };
+    let display_label = match (&request_spec, &effective_spec) {
+        (CartridgeRequestSpec::UnpatchedBase, _) => "none (Base W_0)".to_string(),
+        (_, CartridgeRequestSpec::UnpatchedBase) => "none (Base W_0, env)".to_string(),
+        (CartridgeRequestSpec::ExplicitFile(p), _) => p.display().to_string(),
+        (CartridgeRequestSpec::AutoDefaultForModel, CartridgeRequestSpec::ExplicitFile(p)) => {
+            format!("{} (env)", p.display())
+        }
+        (CartridgeRequestSpec::AutoDefaultForModel, CartridgeRequestSpec::AutoDefaultForModel) => {
+            if is_unpatched_base_or_stock_sentinel(&resolved_path) {
+                "none (Base W_0, default)".to_string()
+            } else {
+                let fname = resolved_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or_else(|| resolved_path.to_str().unwrap_or("cartridge.json"));
+                format!("{fname} (default)")
+            }
+        }
+    };
+    Ok(ResolvedWorkerCartridge {
+        effective_spec,
+        resolved_path,
+        display_label,
+        expected_mounted,
+        expected_sha256,
+        inspected,
+        mode_grammars,
+        available_banks,
+    })
 }
 
 impl StdioQwenWorkerClient {
@@ -378,33 +493,35 @@ impl StdioQwenWorkerClient {
     ) -> Result<Self> {
         let roots = candidate_asset_roots();
         let norm_opts = normalize_launch_options_family(options);
-        let preflight_cart =
-            resolve_worker_cartridge_path_with_roots(&roots, model, cartridge, &norm_opts)?;
-        let (provenance, manifest_mode_grammars, manifest_available_banks) =
-            inspect_runtime_provenance_and_site_manifest(model, &preflight_cart, &norm_opts)?;
+        let req_spec = CartridgeRequestSpec::from_optional_cli_path(cartridge);
+        let resolved =
+            resolve_and_inspect_worker_cartridge_with_roots(&roots, model, &req_spec, &norm_opts)?;
+        Self::spawn_default_from_resolved(&roots, model, &resolved, &norm_opts)
+    }
+
+    fn spawn_default_from_resolved(
+        roots: &[PathBuf],
+        model: &str,
+        resolved: &ResolvedWorkerCartridge,
+        norm_opts: &WorkerLaunchOptions,
+    ) -> Result<Self> {
         ensure_pinned_worker_venv_if_needed();
         let (python_bin, args) = build_worker_argv_with_resolved(
-            &roots,
+            roots,
             normalize_model_identifier(model),
-            provenance.resolved_model_family.as_deref(),
-            &preflight_cart,
-            &norm_opts,
+            resolved.provenance().resolved_model_family.as_deref(),
+            &resolved.resolved_path,
+            norm_opts,
         );
-        let unpatched_base_trunk = is_unpatched_base_or_stock_sentinel(&preflight_cart);
-        let mounted_cartridge = if unpatched_base_trunk {
-            MountedCartridgeState::UnpatchedBaseTrunk
-        } else {
-            MountedCartridgeState::LoadedManifest {
-                available_banks: manifest_available_banks,
-            }
-        };
         let mut worker = Self::spawn_argv(
             &python_bin,
             &args,
-            mounted_cartridge,
-            manifest_mode_grammars,
-            provenance,
+            resolved.mounted_cartridge_state(),
+            resolved.mode_grammars.clone(),
+            resolved.provenance().clone(),
         )?;
+        worker.expected_handshake_cartridge =
+            Some((resolved.expected_mounted, resolved.expected_sha256.clone()));
         if let Some(path) = &norm_opts.trace_jsonl {
             worker.set_trace_jsonl(path)?;
         }
@@ -492,8 +609,9 @@ pub fn connect_configured_http_worker(
         } else {
             let _ = client.try_handshake_runtime_metadata(model)?;
         }
-        let effective_spec =
-            resolve_effective_cartridge_request_spec(&parse_cli_cartridge_request_spec(cartridge));
+        let effective_spec = resolve_effective_cartridge_request_spec(
+            &CartridgeRequestSpec::from_optional_cli_path(cartridge),
+        );
         match &effective_spec {
             CartridgeRequestSpec::UnpatchedBase => {
                 client.sync_cartridge_spec_over_http(model, &CartridgeRequestSpec::UnpatchedBase)?;
@@ -525,7 +643,8 @@ pub fn connect_worker_from_specs(
     read_only: bool,
     options: &WorkerLaunchOptions,
 ) -> Result<ConfiguredWorkerClient> {
-    let normalized_spec = parse_cli_cartridge_request_spec(cartridge_req.as_sentinel_or_path());
+    let normalized_spec =
+        CartridgeRequestSpec::from_optional_cli_path(cartridge_req.as_sentinel_or_path());
     let cartridge = normalized_spec.as_sentinel_or_path();
     match endpoint {
         WorkerEndpointSpec::ResidentHttp(url) => {
@@ -569,7 +688,7 @@ pub fn spawn_configured_worker_any(
     read_only: bool,
     options: &WorkerLaunchOptions,
 ) -> Result<ConfiguredWorkerClient> {
-    let cartridge_req = parse_cli_cartridge_request_spec(cartridge);
+    let cartridge_req = CartridgeRequestSpec::from_optional_cli_path(cartridge);
     let endpoint = WorkerEndpointSpec::try_from_cli(worker_url, worker_cmd)?;
     connect_worker_from_specs(
         model,
@@ -581,11 +700,12 @@ pub fn spawn_configured_worker_any(
     )
 }
 
-/// Spawn either a custom `--worker-cmd` shell worker or the default provenance-verified Python
-/// worker, logging `"worker_starting"` / `"worker_initialization_failed"` trace events.
-pub fn spawn_configured_worker(
+/// Spawn a stdio worker from a pre-resolved [`ResolvedWorkerCartridge`] (enforcing fail-closed
+/// `RuntimeMetadata` `(cartridge_mounted, cartridge_sha256)` parity across both default and
+/// `CustomShellStdio` workers on both Qwen and Inkling).
+pub fn spawn_configured_worker_with_resolved(
     model: &str,
-    cartridge: Option<&Path>,
+    resolved: &ResolvedWorkerCartridge,
     worker_cmd: Option<&str>,
     cartridge_label: &str,
     read_only: bool,
@@ -597,11 +717,7 @@ pub fn spawn_configured_worker(
         cartridge_label,
         read_only
     );
-    let startup_provenance = RuntimeProvenance {
-        requested_model: model.to_string(),
-        model_mismatch_override: options.allow_cartridge_model_mismatch,
-        ..Default::default()
-    };
+    let startup_provenance = resolved.provenance().clone();
     let startup_trace = |event: &str, error: Option<String>| -> Result<()> {
         if let Some(path) = &options.trace_jsonl {
             let mut file = std::fs::OpenOptions::new()
@@ -623,34 +739,24 @@ pub fn spawn_configured_worker(
     startup_trace("worker_starting", None)?;
     let result: Result<StdioQwenWorkerClient> = (|| {
         if let Some(custom_cmd) = worker_cmd {
-            let is_inkling = is_inkling_worker_model(model, options)?;
+            let _ = is_inkling_worker_model(model, options)?;
             let mut worker = StdioQwenWorkerClient::spawn_shell(custom_cmd)?;
-            worker.provenance = startup_provenance.clone();
-            let effective_spec = resolve_effective_cartridge_request_spec(
-                &parse_cli_cartridge_request_spec(cartridge),
-            );
-            match &effective_spec {
-                CartridgeRequestSpec::UnpatchedBase => {
-                    worker.load_manifest_from_cartridge_path(Path::new("none"))?;
-                }
-                CartridgeRequestSpec::ExplicitFile(cart_path) => {
-                    worker.load_manifest_from_cartridge_path(cart_path)?;
-                }
-                CartridgeRequestSpec::AutoDefaultForModel => {}
-            }
+            worker.provenance = resolved.provenance().clone();
+            worker.mounted_cartridge = resolved.mounted_cartridge_state();
+            worker.manifest_mode_grammars = resolved.mode_grammars.clone();
+            worker.expected_handshake_cartridge =
+                Some((resolved.expected_mounted, resolved.expected_sha256.clone()));
             if let Some(path) = &options.trace_jsonl {
                 worker.set_trace_jsonl(path)?;
             }
-            if is_inkling {
-                worker.handshake_runtime_metadata(model)?;
-            } else {
-                let _ = worker.try_handshake_runtime_metadata(model)?;
-            }
+            worker.handshake_runtime_metadata(model)?;
             worker.trace_record(serde_json::json!({"event": "worker_ready"}))?;
             Ok(worker)
         } else {
+            let roots = candidate_asset_roots();
+            let norm_opts = normalize_launch_options_family(options);
             let mut worker =
-                StdioQwenWorkerClient::spawn_default_with_options(model, cartridge, options)?;
+                StdioQwenWorkerClient::spawn_default_from_resolved(&roots, model, resolved, &norm_opts)?;
             worker.reset_session()?;
             Ok(worker)
         }
@@ -659,6 +765,64 @@ pub fn spawn_configured_worker(
         startup_trace("worker_initialization_failed", Some(error.to_string()))?;
     }
     result
+}
+
+/// Spawn either a custom `--worker-cmd` shell worker or the default provenance-verified Python
+/// worker, logging `"worker_starting"` / `"worker_initialization_failed"` trace events.
+pub fn spawn_configured_worker(
+    model: &str,
+    cartridge: Option<&Path>,
+    worker_cmd: Option<&str>,
+    cartridge_label: &str,
+    read_only: bool,
+    options: &WorkerLaunchOptions,
+) -> Result<StdioQwenWorkerClient> {
+    let startup_provenance = RuntimeProvenance {
+        requested_model: model.to_string(),
+        model_mismatch_override: options.allow_cartridge_model_mismatch,
+        ..Default::default()
+    };
+    let req_spec = CartridgeRequestSpec::from_optional_cli_path(cartridge);
+    let resolved = match resolve_and_inspect_worker_cartridge(model, &req_spec, options) {
+        Ok(r) => r,
+        Err(error) => {
+            eprintln!(
+                "[portia-cli] status=starting_worker model={} worker=stdio cartridge={} read_only={}",
+                model.trim(),
+                cartridge_label,
+                read_only
+            );
+            if let Some(path) = &options.trace_jsonl {
+                let mut file = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)?;
+                for (ev, err_msg) in [
+                    ("worker_starting", None),
+                    ("worker_initialization_failed", Some(error.to_string())),
+                ] {
+                    serde_json::to_writer(
+                        &mut file,
+                        &serde_json::json!({
+                            "event": ev,
+                            "provenance": startup_provenance,
+                            "error": err_msg,
+                        }),
+                    )?;
+                    file.write_all(b"\n")?;
+                }
+            }
+            return Err(error);
+        }
+    };
+    spawn_configured_worker_with_resolved(
+        model,
+        &resolved,
+        worker_cmd,
+        cartridge_label,
+        read_only,
+        options,
+    )
 }
 
 #[cfg(test)]
@@ -921,7 +1085,10 @@ mod tests {
             allow_cartridge_model_mismatch: false,
             trace_jsonl: None,
         };
-        let shell_cmd = "python3 -u -c 'import json, sys\nfor line in sys.stdin:\n    req = json.loads(line)\n    if req.get(\"op\") == \"runtime_metadata\":\n        print(json.dumps({\"status\":\"runtime_metadata\",\"provenance\":{\"requested_model\":\"thinkingmachines/Inkling-2-Mini\",\"cartridge_mounted\":False},\"available_banks\":[]}), flush=True)\n    else:\n        print(json.dumps({\"status\":\"ok\"}), flush=True)\n'";
+        let shell_cmd_unmounted = "python3 -u -c 'import json, sys\nfor line in sys.stdin:\n    req = json.loads(line)\n    if req.get(\"op\") == \"runtime_metadata\":\n        print(json.dumps({\"status\":\"runtime_metadata\",\"provenance\":{\"requested_model\":\"thinkingmachines/Inkling-2-Mini\",\"cartridge_mounted\":False},\"available_banks\":[]}), flush=True)\n    else:\n        print(json.dumps({\"status\":\"ok\"}), flush=True)\n'";
+        let shell_cmd_mounted = format!(
+            "python3 -u -c 'import json, sys\nfor line in sys.stdin:\n    req = json.loads(line)\n    if req.get(\"op\") == \"runtime_metadata\":\n        print(json.dumps({{\"status\":\"runtime_metadata\",\"provenance\":{{\"requested_model\":\"thinkingmachines/Inkling-2-Mini\",\"cartridge_mounted\":True,\"cartridge_sha256\":{expected_sha:?}}},\"available_banks\":[\"OrientTrunk\"]}}), flush=True)\n    else:\n        print(json.dumps({{\"status\":\"ok\"}}), flush=True)\n'"
+        );
 
         // 1. Explicit `UnpatchedBase` (`--cartridge none`) on an already-unmounted HTTP worker
         //    preserves warm KV slots with zero redundant `ReloadCartridgeBundle(None)` RPCs:
@@ -938,10 +1105,27 @@ mod tests {
             .unwrap();
             assert!(http_none.mounted_cartridge().is_unpatched_base_trunk());
             assert!(reloads.lock().unwrap().is_empty());
+
+            // Qwen `CustomShellStdio` must also handshake `RuntimeMetadata` fail-closed on
+            // `AutoDefaultForModel` and reject silent `unknown_op` / digest mismatches:
+            let qwen_unknown_op_cmd = "python3 -u -c 'import json, sys\nfor line in sys.stdin:\n    req = json.loads(line)\n    print(json.dumps({\"status\":\"unknown_op\",\"op\":str(req.get(\"op\"))}), flush=True)\n'";
+            let qwen_err = spawn_configured_worker(
+                "Qwen/Qwen3.5-0.8B-Base",
+                None,
+                Some(qwen_unknown_op_cmd),
+                "default",
+                false,
+                &WorkerLaunchOptions::default(),
+            );
+            assert!(
+                qwen_err.is_err(),
+                "Qwen CustomShellStdio must fail closed when runtime_metadata handshake is unsupported"
+            );
         }
 
         // 2. `PORTIA_CARTRIDGE_JSON=/path/to/cart.json` under `AutoDefaultForModel` (`cartridge: None`)
-        //    resolves identically across Default Stdio argv, CustomShellStdio, and ResidentHttp:
+        //    resolves identically across Default Stdio argv, CustomShellStdio, and ResidentHttp, and
+        //    rejects remote shell workers whose `RuntimeMetadata` lacks the expected cartridge digest:
         {
             let _env = EnvVarGuard::set("PORTIA_CARTRIDGE_JSON", cart_path.to_str());
             let (_py, stdio_argv) = resolve_worker_argv_with_options(
@@ -956,10 +1140,23 @@ mod tests {
                 .unwrap();
             assert_eq!(Path::new(&stdio_argv[c_idx + 1]), cart_path.as_path());
 
+            let mismatch_err = spawn_configured_worker(
+                "thinkingmachines/Inkling-2-Mini",
+                None,
+                Some(shell_cmd_unmounted),
+                "env-cart",
+                false,
+                &inkling_opts,
+            );
+            assert!(
+                mismatch_err.is_err(),
+                "CustomShellStdio must reject unmounted remote worker when cartridge is expected"
+            );
+
             let shell_worker = spawn_configured_worker(
                 "thinkingmachines/Inkling-2-Mini",
                 None,
-                Some(shell_cmd),
+                Some(&shell_cmd_mounted),
                 "env-cart",
                 false,
                 &inkling_opts,
@@ -1001,10 +1198,23 @@ mod tests {
                 .unwrap();
             assert_eq!(stdio_argv[c_idx + 1], "none");
 
+            let unexpected_mount_err = spawn_configured_worker(
+                "thinkingmachines/Inkling-2-Mini",
+                None,
+                Some(&shell_cmd_mounted),
+                sentinel,
+                false,
+                &inkling_opts,
+            );
+            assert!(
+                unexpected_mount_err.is_err(),
+                "CustomShellStdio must reject mounted remote worker when {sentinel} was requested"
+            );
+
             let shell_worker = spawn_configured_worker(
                 "thinkingmachines/Inkling-2-Mini",
                 None,
-                Some(shell_cmd),
+                Some(shell_cmd_unmounted),
                 sentinel,
                 false,
                 &inkling_opts,

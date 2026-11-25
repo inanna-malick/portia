@@ -16,6 +16,7 @@ syn.workspace = true
 tree-sitter.workspace = true
 tree-sitter-rust.workspace = true
 anyhow.workspace = true
+nix.workspace = true
 tempfile.workspace = true
 proptest.workspace = true
 recursion.workspace = true

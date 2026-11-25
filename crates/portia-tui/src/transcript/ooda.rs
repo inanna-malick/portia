@@ -179,6 +179,25 @@ pub(super) fn build_ooda_trace_lines(
                     {
                         out.push(TranscriptLine::wrapped(line));
                     }
+                } else if matches!(observation.mode, Mode::Read | Mode::Probe) {
+                    match portia_rpc::observation_read_completeness(observation) {
+                        portia_core::ReadCompleteness::AbortedBeforeFirstRow { reason } => {
+                            out.push(TranscriptLine::wrapped(vec![MixedTextContent::new(
+                                format!(
+                                    "├─ [OODA: OBSERVE <- ABORTED BEFORE ROW 0] Query aborted before row 0 ({}) — table emptiness NOT verified",
+                                    portia_rpc::format_first_row_abort_reason(&reason)
+                                ),
+                            )
+                            .color(Color::Red)
+                            .weight(Weight::Bold)]));
+                        }
+                        _ => {
+                            out.push(TranscriptLine::wrapped(vec![MixedTextContent::new(
+                                "├─ [OODA: OBSERVE <- DB] 0 rows",
+                            )
+                            .color(Color::Grey)]));
+                        }
+                    }
                 }
                 if observation.mode == Mode::Write
                     && observation.ok

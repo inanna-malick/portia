@@ -18,18 +18,17 @@ pub use inspect::{
     EpochCoalesceableSpan, EpochSpanOrigin, ModelScaleSpec, QwenScaleBand, RecordedContextSpan,
     SessionContextLedger, SessionSpanKind, SlotSpanProbe,
 };
-pub use server::{
-    canonicalize_pool_model_id, SessionFleetServer, SharedWorkerPool, WorkerPoolKey,
-    MAX_FLEET_SESSIONS,
-};
+pub use server::{SessionFleetServer, SharedWorkerPool, WorkerPoolKey, MAX_FLEET_SESSIONS};
 pub use session::{
+    canonicalize_client_db_target_with_base, open_local_session_driver_with_policy,
     open_rpc_session_driver, open_rpc_session_driver_with_policy, redact_db_url_credentials,
-    scrub_secret_from_error, AskBreakpointView, AskBreakpointWidgetKind, ManagedSqlSession,
-    SuspendedAskResolution,
+    require_wire_canonical_db_target, scrub_secret_from_error, AskBreakpointView,
+    AskBreakpointWidgetKind, ManagedSqlSession, SuspendedAskResolution,
 };
 pub use terminal_format::{
-    format_result_lines, format_human_readable_session_events, parse_repl_command, sanitize_terminal_single_line,
-    sanitize_terminal_text, ReplCommand,
+    format_first_row_abort_reason, format_human_readable_session_events,
+    format_read_truncation_reason, format_result_lines, observation_read_completeness,
+    parse_repl_command, sanitize_terminal_single_line, sanitize_terminal_text, ReplCommand,
 };
 pub use transport::{
     current_effective_uid, ensure_daemon_listening_or_spawn, resolve_default_session_socket_path,

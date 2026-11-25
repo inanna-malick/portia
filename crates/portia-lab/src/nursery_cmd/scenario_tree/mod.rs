@@ -43,6 +43,7 @@ use crate::synth_user::OpenAiCoronerDiagnosis;
 use anyhow::{Context, Result};
 use portia_compiler::model_identity::WorkerLaunchOptions;
 use portia_core::domain::BiasedScaleBand;
+use portia_core::CartridgeRequestSpec;
 use portia_nursery::procedural_sql::{
     InteractionChannel, NurseryAct, ScenarioLanguage, ScenarioOutcomeStatus, SchemaArchetype,
     SubagentBriefStyle, XHardFlavor,
@@ -64,7 +65,7 @@ pub const DEFAULT_NURSERY_TREE_DEPTH: usize = 4;
 #[derive(Debug, Clone)]
 pub struct ProceduralTreeRunConfig {
     pub model: String,
-    pub cartridge: Option<PathBuf>,
+    pub cartridge: CartridgeRequestSpec,
     pub worker_cmd: Option<String>,
     pub launch_options: WorkerLaunchOptions,
     pub seed: u64,
@@ -94,7 +95,7 @@ impl Default for ProceduralTreeRunConfig {
     fn default() -> Self {
         Self {
             model: "Qwen/Qwen3.5-0.8B-Base".to_string(),
-            cartridge: None,
+            cartridge: CartridgeRequestSpec::AutoDefaultForModel,
             worker_cmd: None,
             launch_options: WorkerLaunchOptions {
                 model_family: None,

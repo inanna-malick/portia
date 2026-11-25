@@ -6,13 +6,95 @@
 //! so untrusted database cells, column names, SQL errors, plans, and model payloads pass through
 //! one single sanitized implementation (`0` shadow twins).
 
-use portia_core::Mode;
+use portia_core::{FirstRowAbortReason, Mode, ReadCompleteness, ReadTruncationReason};
 use portia_runtime::SessionEvent;
 use portia_sql::{
     format_abstain_payload_for_display, format_ask_payload_for_display, AskInteractionMode,
-    AskUserReply, DriverObservation,
+    AskUserReply, DriverObservation, SqlStreamLimitHit,
 };
 use std::path::PathBuf;
+
+/// Classify a [`DriverObservation`] into the total 4-state [`ReadCompleteness`] witness so a
+/// `0`-row deadline or row-byte-budget abort never masquerades as a verified empty table.
+#[must_use]
+pub fn observation_read_completeness(obs: &DriverObservation) -> ReadCompleteness {
+    match (std::num::NonZeroUsize::new(obs.rows.len()), &obs.execution_limit_hit) {
+        (None, None) => ReadCompleteness::CompleteEmpty,
+        (Some(count), None) => ReadCompleteness::CompleteRows { count },
+        (None, Some(hit)) => {
+            let reason = match *hit {
+                SqlStreamLimitHit::MaxElapsed {
+                    limit_ms,
+                    elapsed_ms,
+                } => FirstRowAbortReason::Deadline {
+                    limit_ms,
+                    elapsed_ms,
+                },
+                SqlStreamLimitHit::MaxBytes {
+                    limit_bytes,
+                    materialized_bytes,
+                } => FirstRowAbortReason::RowByteBudget {
+                    limit_bytes,
+                    first_row_bytes: materialized_bytes,
+                },
+                SqlStreamLimitHit::MaxRows { .. } => FirstRowAbortReason::MaxRowsZero,
+            };
+            ReadCompleteness::AbortedBeforeFirstRow { reason }
+        }
+        (Some(returned), Some(hit)) => {
+            let reason = match *hit {
+                SqlStreamLimitHit::MaxRows { limit } => {
+                    ReadTruncationReason::MaxRows { limit_rows: limit }
+                }
+                SqlStreamLimitHit::MaxBytes {
+                    limit_bytes,
+                    materialized_bytes,
+                } => ReadTruncationReason::MaxBytes {
+                    limit_bytes,
+                    materialized_bytes,
+                },
+                SqlStreamLimitHit::MaxElapsed {
+                    limit_ms,
+                    elapsed_ms,
+                } => ReadTruncationReason::MaxElapsed {
+                    limit_ms,
+                    elapsed_ms,
+                },
+            };
+            ReadCompleteness::TruncatedAfterRows { returned, reason }
+        }
+    }
+}
+
+#[must_use]
+pub fn format_first_row_abort_reason(reason: &FirstRowAbortReason) -> String {
+    match reason {
+        FirstRowAbortReason::Deadline {
+            limit_ms,
+            elapsed_ms,
+        } => format!("deadline {limit_ms}ms exceeded at {elapsed_ms}ms"),
+        FirstRowAbortReason::RowByteBudget {
+            limit_bytes,
+            first_row_bytes,
+        } => format!("first row {first_row_bytes} bytes exceeded max_bytes={limit_bytes}"),
+        FirstRowAbortReason::MaxRowsZero => "max_rows=0 budget".to_string(),
+    }
+}
+
+#[must_use]
+pub fn format_read_truncation_reason(reason: &ReadTruncationReason) -> String {
+    match reason {
+        ReadTruncationReason::MaxRows { limit_rows } => format!("max_rows={limit_rows}"),
+        ReadTruncationReason::MaxBytes {
+            limit_bytes,
+            materialized_bytes,
+        } => format!("max_bytes={limit_bytes} ({materialized_bytes} bytes)"),
+        ReadTruncationReason::MaxElapsed {
+            limit_ms,
+            elapsed_ms,
+        } => format!("max_elapsed={limit_ms}ms ({elapsed_ms}ms)"),
+    }
+}
 
 /// Strip terminal escape sequences (CSI `\x1b[...`, OSC `\x1b]...`, Fe `\x1b@..._\x5f`) and
 /// C0 (`< 0x20` except `\n` and `\t`), DEL (`\x7f`), and C1 (`\u{0080}..=\u{009f}`) control
@@ -302,10 +384,21 @@ fn format_observation_lines(lines: &mut Vec<String>, obs: &DriverObservation) {
             ));
         }
     } else if !obs.rows.is_empty() {
-        lines.push(format!(
-            "├─ [OODA: OBSERVE <- DB] {} row(s):",
-            obs.rows.len()
-        ));
+        match observation_read_completeness(obs) {
+            ReadCompleteness::TruncatedAfterRows { returned, reason } => {
+                lines.push(format!(
+                    "├─ [OODA: OBSERVE <- DB TRUNCATED] {} row(s) shown — STREAM TRUNCATED at {} (result set incomplete):",
+                    returned.get(),
+                    format_read_truncation_reason(&reason)
+                ));
+            }
+            _ => {
+                lines.push(format!(
+                    "├─ [OODA: OBSERVE <- DB] {} row(s):",
+                    obs.rows.len()
+                ));
+            }
+        }
         let clean_cols: Vec<String> = obs
             .columns
             .iter()
@@ -346,7 +439,17 @@ fn format_observation_lines(lines: &mut Vec<String>, obs: &DriverObservation) {
             }
         }
     } else if matches!(obs.mode, Mode::Probe | Mode::Read) {
-        lines.push("├─ [OODA: OBSERVE <- DB] 0 rows".to_string());
+        match observation_read_completeness(obs) {
+            ReadCompleteness::AbortedBeforeFirstRow { reason } => {
+                lines.push(format!(
+                    "├─ [OODA: OBSERVE <- ABORTED BEFORE ROW 0] Query aborted before row 0 ({}) — table emptiness NOT verified",
+                    format_first_row_abort_reason(&reason)
+                ));
+            }
+            _ => {
+                lines.push("├─ [OODA: OBSERVE <- DB] 0 rows".to_string());
+            }
+        }
     }
 }
 

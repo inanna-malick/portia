@@ -18,18 +18,7 @@ pub fn is_unpatched_base_or_stock_sentinel(cartridge: &Path) -> bool {
     is_unpatched_base_cartridge_sentinel(cartridge)
         || cartridge
             .to_str()
-            .is_some_and(|s| s.trim().eq_ignore_ascii_case("stock"))
-}
-
-/// Normalize an optional CLI/API `--cartridge` path into [`CartridgeRequestSpec`], mapping both
-/// `"none"` and `"stock"` sentinels to [`CartridgeRequestSpec::UnpatchedBase`].
-#[must_use]
-pub fn parse_cli_cartridge_request_spec(cartridge: Option<&Path>) -> CartridgeRequestSpec {
-    match cartridge {
-        None => CartridgeRequestSpec::AutoDefaultForModel,
-        Some(p) if is_unpatched_base_or_stock_sentinel(p) => CartridgeRequestSpec::UnpatchedBase,
-        Some(p) => CartridgeRequestSpec::ExplicitFile(p.to_path_buf()),
-    }
+            .is_some_and(CartridgeRequestSpec::is_unpatched_sentinel)
 }
 
 /// Pure resolver applying `PORTIA_CARTRIDGE_JSON` when `cli_spec` is
@@ -47,11 +36,7 @@ pub fn resolve_cartridge_request_spec_with_env(
         }
         CartridgeRequestSpec::ExplicitFile(p) => CartridgeRequestSpec::ExplicitFile(p.clone()),
         CartridgeRequestSpec::AutoDefaultForModel => {
-            if let Some(trimmed) = env_cartridge_json.map(str::trim).filter(|s| !s.is_empty()) {
-                parse_cli_cartridge_request_spec(Some(Path::new(trimmed)))
-            } else {
-                CartridgeRequestSpec::AutoDefaultForModel
-            }
+            CartridgeRequestSpec::from_optional_str(env_cartridge_json)
         }
     }
 }

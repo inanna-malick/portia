@@ -2,7 +2,7 @@
 //! [`StdioQwenWorkerClient`], opens a fresh [`LiveSqlSessionDriver`] per task, resets session
 //! KV/DeltaNet state between tasks, and streams one [`BatchTaskReceipt`] JSON line per task.
 
-use crate::model_identity::{normalize_model_identifier, WorkerLaunchOptions};
+use crate::model_identity::WorkerLaunchOptions;
 use crate::worker::{
     attach_session_error, resolve_default_cartridge_label_for_model,
     run_headless_worker_session_with_widget_into, summarize_session_outcome, SessionSummaryReceipt,
@@ -12,9 +12,10 @@ use crate::{
 };
 use anyhow::{bail, Context, Result};
 use portia_core::{
-    CartridgeRequestSpec, SessionPolicyError, SessionWritePolicy, WorkerEndpointSpec,
+    CartridgeRequestSpec, ModelSourceSpec, SessionPolicyError, SessionWritePolicy,
+    WorkerEndpointSpec,
 };
-use portia_rpc::open_rpc_session_driver_with_policy;
+use portia_rpc::open_local_session_driver_with_policy;
 use portia_sql::scrub_db_url_error;
 use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead, Write};
@@ -159,6 +160,7 @@ pub fn run_batch_command(
         worker_cmd,
     } = runtime;
 
+    let cwd = std::env::current_dir().context("failed resolving current working directory")?;
     let cartridge_spec = CartridgeRequestSpec::from_optional_cli_path(cartridge.as_deref());
     let endpoint_spec = WorkerEndpointSpec::try_from_cli(None, worker_cmd.as_deref())?;
     let worker_cmd_arg = match &endpoint_spec {
@@ -168,7 +170,9 @@ pub fn run_batch_command(
         }
     };
 
-    let normalized_model = normalize_model_identifier(&model);
+    let normalized_model =
+        ModelSourceSpec::parse_with_base_dir(&model, &cwd, Path::new(model.trim()).exists())?
+            .worker_model_id();
     let launch_options = WorkerLaunchOptions {
         model_family,
         allow_cartridge_model_mismatch,
@@ -221,8 +225,9 @@ pub fn run_batch_command(
         };
 
         let raw_db_str = spec.db.trim().to_string();
-        let mut driver = open_rpc_session_driver_with_policy(&raw_db_str, isolate_copy, task_policy)
-            .with_context(|| {
+        let mut driver =
+            open_local_session_driver_with_policy(&raw_db_str, &cwd, isolate_copy, task_policy)
+                .with_context(|| {
                 format!(
                     "failed opening database {:?}",
                     portia_sql::redact_db_url_credentials(&raw_db_str)

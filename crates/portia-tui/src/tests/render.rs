@@ -383,3 +383,96 @@ fn abstain_json_reason_unwraps_in_workspace_and_trace_drawer() {
         "raw JSON wrapper leaked in workspace frame:\n{clean_frame}"
     );
 }
+
+#[test]
+fn read_completeness_surfaces_aborted_before_first_row_and_truncated_after_rows() {
+    use portia_sql::SqlStreamLimitHit;
+
+    // 1. Aborted `0`-row read must NEVER render as `"0 rows returned"`:
+    let mut aborted_state = new_test_state("/srv/data/treasury.sqlite", sample_schema());
+    aborted_state.interactions.push(InteractionItem::UserPrompt {
+        turn_index: 0,
+        schema_header: String::new(),
+        user_text: "Scan ledger entries".to_string(),
+    });
+    aborted_state.interactions.push(InteractionItem::AssistantTurn {
+        turn_index: 0,
+        mode: Mode::Read,
+        route: Mode::Read.route_tag(),
+        plan: "Read ledger_entries.".to_string(),
+        payload: "SELECT entry_id, status FROM ledger_entries;".to_string(),
+        result: None,
+        single_pen_verified: PenScheduleVerification::Verified,
+    });
+    let mut aborted_obs = make_obs(
+        Mode::Read,
+        1,
+        BTreeMap::new(),
+        vec!["entry_id".to_string(), "status".to_string()],
+        Vec::new(),
+        0,
+        "read_only",
+        WriteConfirmState::Ready,
+    );
+    aborted_obs.execution_limit_hit = Some(SqlStreamLimitHit::MaxElapsed {
+        limit_ms: 5000,
+        elapsed_ms: 5004,
+    });
+    aborted_state.interactions.push(InteractionItem::Observation {
+        turn_index: 0,
+        observation: aborted_obs,
+    });
+
+    let aborted_frame = render_two_pane_tui_frame(&aborted_state, 132, 24, false);
+    assert!(
+        aborted_frame.contains("Query aborted before row 0"),
+        "missing abort banner:\n{aborted_frame}"
+    );
+    assert!(
+        aborted_frame.contains("table emptiness NOT verified"),
+        "missing emptiness warning:\n{aborted_frame}"
+    );
+    assert!(
+        !aborted_frame.contains("0 rows returned"),
+        "aborted 0-row read must never masquerade as 0 rows returned:\n{aborted_frame}"
+    );
+
+    aborted_state.set_sidebar_mode(SidebarMode::RawTokenTrace);
+    let trace_frame = render_two_pane_tui_frame(&aborted_state, 160, 28, false);
+    assert!(
+        trace_frame.contains("ABORTED BEFORE ROW 0"),
+        "missing abort banner in OODA trace:\n{trace_frame}"
+    );
+
+    // 2. Truncated multi-row stream renders explicit STREAM TRUNCATED warning in both table & `/x`:
+    let mut trunc_state = new_test_state("/srv/data/treasury.sqlite", sample_schema());
+    let mut trunc_obs = make_obs(
+        Mode::Read,
+        1,
+        BTreeMap::new(),
+        vec!["entry_id".to_string(), "status".to_string()],
+        vec![vec![json!(1), json!("OPEN")], vec![json!(2), json!("HOLD")]],
+        0,
+        "read_only",
+        WriteConfirmState::Ready,
+    );
+    trunc_obs.execution_limit_hit = Some(SqlStreamLimitHit::MaxRows { limit: 2 });
+    trunc_state.interactions.push(InteractionItem::Observation {
+        turn_index: 0,
+        observation: trunc_obs,
+    });
+
+    let trunc_table = render_two_pane_tui_frame(&trunc_state, 132, 24, false);
+    assert!(
+        trunc_table.contains("STREAM TRUNCATED at max_rows=2"),
+        "missing truncation banner in table:\n{trunc_table}"
+    );
+    assert!(!trunc_table.contains("✓ 2 rows returned"));
+
+    trunc_state.expanded_display = true;
+    let trunc_cards = render_two_pane_tui_frame(&trunc_state, 132, 26, false);
+    assert!(
+        trunc_cards.contains("STREAM TRUNCATED at max_rows=2"),
+        "missing truncation banner in /x cards:\n{trunc_cards}"
+    );
+}

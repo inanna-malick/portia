@@ -452,9 +452,22 @@ pub fn rpc_subcommand(
     if stdio && unix_socket.is_some() {
         bail!("--stdio and --unix-socket are mutually exclusive");
     }
+    let cwd =
+        std::env::current_dir().context("failed resolving current working directory for rpc")?;
+    let anchored_default_model = portia_core::ModelSourceSpec::parse_with_base_dir(
+        &default_model,
+        &cwd,
+        Path::new(default_model.trim()).exists(),
+    )?
+    .worker_model_id();
+    let anchored_default_cartridge =
+        portia_core::CartridgeRequestSpec::from_optional_cli_path(default_cartridge.as_deref())
+            .anchor_client_path(&cwd)?
+            .as_sentinel_or_path()
+            .map(PathBuf::from);
     let args = RpcServerCliArgs {
-        default_model,
-        default_cartridge,
+        default_model: anchored_default_model,
+        default_cartridge: anchored_default_cartridge,
         worker_cmd,
         model_family,
         allow_cartridge_model_mismatch,

@@ -75,13 +75,17 @@ fn handle_key_press(
     let shift = modifiers.contains(KeyModifiers::SHIFT);
 
     if ctrl && matches!(code, KeyCode::Char('q' | 'Q')) {
+        let busy = state.read().is_streaming || active_ask.read().is_some();
+        if let Some(ask) = active_ask.write().take() {
+            let _ = ask.reply_tx.try_send(None);
+        }
         if let Some(c) = cancel {
             c.trigger();
         }
-        if let Some(tx) = cmd_tx {
-            let _ = tx.send(UiToWorkerMsg::Shutdown);
+        let sent_shutdown = cmd_tx.is_some_and(|tx| tx.send(UiToWorkerMsg::Shutdown).is_ok());
+        if !busy || !sent_shutdown {
+            should_exit.set(true);
         }
-        should_exit.set(true);
         return;
     }
     if ctrl

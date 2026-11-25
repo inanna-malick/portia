@@ -18,7 +18,9 @@ for line in sys.stdin:
     request = json.loads(line)
     op = request["op"]
     response = {"status": "prefilled", "token_ids": [4]}
-    if op == "reset_session":
+    if op == "runtime_metadata":
+        response = {"status": "runtime_metadata", "provenance": {"requested_model": "Qwen/Qwen3.5-0.8B-Base", "cartridge_mounted": False}, "available_banks": []}
+    elif op == "reset_session":
         room += 1
         index = 0
     elif op == "sample_token":
@@ -91,6 +93,7 @@ fn play(
         canonical_intents_by_tree: BTreeMap::new(),
     };
     let report = run_procedural_nursery_tree_sweep(&ProceduralTreeRunConfig {
+        cartridge: portia_core::CartridgeRequestSpec::UnpatchedBase,
         loaded_bank: Some(bank),
         only_node: Some(leaf),
         only_episode: Some(tree.episode_index),

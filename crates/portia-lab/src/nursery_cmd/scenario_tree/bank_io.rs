@@ -838,9 +838,9 @@ pub fn build_eval_scenario_bank_for_channel(
                 combined
                     .canonical_intents_by_tree
                     .insert(new_tree_id.clone(), canon_map);
-            } else if blind_schema && rewriter.is_some() {
+            } else if let (true, Some(rw)) = (blind_schema, rewriter) {
                 let (rewritten_c, canon_map) =
-                    rewrite_scenario_branch_tree(&c_tree, None, rewriter.unwrap(), 2)?;
+                    rewrite_scenario_branch_tree(&c_tree, None, rw, 2)?;
                 c_tree = rewritten_c;
                 if !canon_map.is_empty() {
                     combined

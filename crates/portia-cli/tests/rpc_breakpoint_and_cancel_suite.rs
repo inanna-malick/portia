@@ -80,7 +80,11 @@ for line in sys.stdin:
         active_script = PAUSE_WARM_TASK
     elif "after_cancel_task" in blob:
         active_script = AFTER_CANCEL_TASK
-    if op in ("reset_session", "begin_task"):
+    if op == "runtime_metadata":
+        import hashlib, pathlib
+        csha = hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest()
+        resp = {"status": "runtime_metadata", "provenance": {"cartridge_mounted": True, "cartridge_sha256": csha}}
+    elif op in ("reset_session", "begin_task"):
         turn_idx = 0
         tok_idx = 0
         resp = {"status": "prefilled", "token_ids": []}
@@ -110,7 +114,13 @@ struct LiveBreakpointRpcClient {
 
 impl LiveBreakpointRpcClient {
     fn spawn(worker_script: &Path) -> Self {
-        let worker_cmd = format!("python3 {}", worker_script.display());
+        let cart_08b = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("artifacts/portia_v3_unified_cartridge_08b_base.json");
+        let worker_cmd = format!("python3 {} {}", worker_script.display(), cart_08b.display());
         let mut child = Command::new(env!("CARGO_BIN_EXE_portia-cli"))
             .args([
                 "rpc",

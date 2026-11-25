@@ -55,6 +55,134 @@ fn sealed_witness_rejects_direct_mint_from_approved_crate_bypass_with_rustc_priv
     );
 }
 
+#[test]
+fn ast_sandbox_guard_rejects_unsafe_host_macros_and_std_io_modules_including_inside_macros() {
+    use crate::rust_ast_lens::{validate_hole_replacement_block_ast, validate_rust_module_sandbox_ast};
+
+    let forbidden_hole_bodies = [
+        "unsafe { core::ptr::null::<u8>().is_null() }",
+        "vec![unsafe { 1usize }].len()",
+        "include_str!(\"/etc/passwd\").len()",
+        "include_bytes!(\"/etc/hosts\").len()",
+        "env!(\"CARGO_PKG_NAME\").len()",
+        "option_env!(\"SECRET_TOKEN\").is_some()",
+        "format!(\"{}\", include_str!(\"/etc/passwd\")).len()",
+        "dbg!(env!(\"HOME\")).len()",
+        "std::process::Command::new(\"sh\").status().is_ok()",
+        "std::fs::read_to_string(\"/etc/passwd\").is_ok()",
+        "std::net::TcpStream::connect(\"127.0.0.1:80\").is_ok()",
+        "vec![std::fs::metadata(\"/\").is_ok()].len()",
+        "{ use std::fs as sneaky; sneaky::read(\"/etc/passwd\").is_ok() }",
+    ];
+    for bad in forbidden_hole_bodies {
+        let err = validate_hole_replacement_block_ast("step_hole", bad)
+            .expect_err(&format!("hole body must be rejected by AST sandbox guard: {bad}"));
+        let msg = err.to_string();
+        assert!(
+            msg.contains("sandbox violation") || msg.contains("exoskeleton violation"),
+            "unexpected error for `{bad}`: {msg}"
+        );
+    }
+
+    assert!(
+        validate_rust_module_sandbox_ast("use std::process::Command;\npub fn f() -> u64 { 1 }\n")
+            .is_err()
+    );
+    assert!(
+        validate_rust_module_sandbox_ast("extern \"C\" { fn system(cmd: *const u8) -> i32; }\n")
+            .is_err()
+    );
+}
+
+#[test]
+fn rust_verify_isolation_compile_only_skips_host_exec_and_killpg_bounds_runaway_binaries() {
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    let argv = build_docker_sandboxed_exec_argv(
+        Path::new("/tmp/portia_sandbox"),
+        "cleanroom_test_bin",
+        "debian:bookworm-slim",
+    );
+    assert_eq!(
+        argv,
+        vec![
+            "run",
+            "--rm",
+            "--network",
+            "none",
+            "--read-only",
+            "--pids-limit",
+            "64",
+            "--memory",
+            "256m",
+            "--user",
+            "65534:65534",
+            "-v",
+            "/tmp/portia_sandbox:/sandbox:ro",
+            "debian:bookworm-slim",
+            "/sandbox/cleanroom_test_bin",
+        ]
+    );
+
+    // Runtime panic inside `#[test]`: `CompileOnlyMetadata` emits `.rmeta` without executing host
+    // code, whereas `TrustedInTreeSelfTest` executes the test binary and surfaces the panic.
+    let runtime_panic_src = r#"
+pub fn compute(x: u64) -> u64 { x + 1 }
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn boom() {
+        panic!("host binary executed");
+    }
+}
+"#;
+    verify_rust_source_with_rustc(
+        runtime_panic_src,
+        false,
+        RustVerifyIsolation::CompileOnlyMetadata,
+    )
+    .expect("CompileOnlyMetadata must never execute compiled host binary");
+    let exec_err = verify_rust_source_with_rustc(
+        runtime_panic_src,
+        false,
+        RustVerifyIsolation::TrustedInTreeSelfTest,
+    )
+    .expect_err("TrustedInTreeSelfTest must execute and catch failing #[test]");
+    assert!(exec_err.to_string().contains("host binary executed"));
+
+    // Infinite loop inside `#[test]`: `killpg` timeout must terminate within ~200ms.
+    let infinite_loop_src = r#"
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn spin_forever() {
+        loop {
+            std::hint::spin_loop();
+        }
+    }
+}
+"#;
+    let started = Instant::now();
+    let timeout_err = verify_rust_source_with_rustc_timeouts(
+        infinite_loop_src,
+        false,
+        RustVerifyIsolation::TrustedInTreeSelfTest,
+        Duration::from_secs(10),
+        Duration::from_millis(150),
+    )
+    .expect_err("infinite loop test binary must be killed by killpg timeout");
+    assert!(
+        timeout_err.to_string().contains("timed out"),
+        "expected timeout diagnostic, got: {timeout_err:#}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(8),
+        "killpg timeout took unexpectedly long: {:?}",
+        started.elapsed()
+    );
+}
+
 proptest! {
  #[test]
  fn generated_fixtures_have_valid_scaffolds_and_mergeable_holes(fixture in arb_rust_fixture()) {

@@ -25,18 +25,36 @@ pub fn build_worker_nursery_policy<'a>(
 }
 
 /// Drive a live [`StdioQwenWorkerClient`] across a single `RustAstHylo` [`RustFixture`]
-/// episode via [`build_worker_nursery_policy`].
+/// episode via [`build_worker_nursery_policy`], defaulting to
+/// [`RustVerifyIsolation::CompileOnlyMetadata`] (`rustc --emit=metadata --test` — zero host binary execution).
 pub fn execute_nursery_coordinate_episode_with_worker(
     coord: RustFixture,
     worker: &mut StdioQwenWorkerClient,
     max_tokens_per_turn: usize,
 ) -> Result<CounterexampleHarvestReceipt> {
+    execute_nursery_coordinate_episode_with_worker_isolated(
+        coord,
+        worker,
+        max_tokens_per_turn,
+        RustVerifyIsolation::CompileOnlyMetadata,
+    )
+}
+
+/// Drive a live [`StdioQwenWorkerClient`] across a single `RustAstHylo` [`RustFixture`]
+/// episode under an explicit [`RustVerifyIsolation`] policy.
+pub fn execute_nursery_coordinate_episode_with_worker_isolated(
+    coord: RustFixture,
+    worker: &mut StdioQwenWorkerClient,
+    max_tokens_per_turn: usize,
+    isolation: RustVerifyIsolation,
+) -> Result<CounterexampleHarvestReceipt> {
     let mut source = build_worker_nursery_policy(worker, max_tokens_per_turn);
-    execute_rust_ast_hylo_nursery_episode_with_source(coord, &mut source)
+    execute_rust_ast_hylo_nursery_episode_with_source_isolated(coord, &mut source, isolation)
 }
 
 /// Execute a Rust AST nursery episode over a real [`LiveRustAstDailyDriver`]
-/// (with `rustc --test` verification enabled) instantiated from `coord.build_cleanroom_rust_hylo_spec()`.
+/// (with [`RustVerifyIsolation::TrustedInTreeSelfTest`] `rustc --test` verification) instantiated
+/// from `coord.build_cleanroom_rust_hylo_spec()`.
 pub fn execute_rust_ast_hylo_nursery_episode<F>(
     coord: RustFixture,
     mut policy: F,
@@ -44,17 +62,24 @@ pub fn execute_rust_ast_hylo_nursery_episode<F>(
 where
     F: FnMut(usize, &str, &[Mode]) -> (Mode, String, String),
 {
-    execute_rust_ast_hylo_nursery_episode_with_source(coord, &mut policy)
+    execute_rust_ast_hylo_nursery_episode_with_source_isolated(
+        coord,
+        &mut policy,
+        RustVerifyIsolation::TrustedInTreeSelfTest,
+    )
 }
 
-pub(crate) fn execute_rust_ast_hylo_nursery_episode_with_source<S: TurnDecisionSource + ?Sized>(
+pub(crate) fn execute_rust_ast_hylo_nursery_episode_with_source_isolated<
+    S: TurnDecisionSource + ?Sized,
+>(
     coord: RustFixture,
     policy: &mut S,
+    isolation: RustVerifyIsolation,
 ) -> Result<CounterexampleHarvestReceipt> {
     let spec = coord.build_cleanroom_rust_hylo_spec();
     let mut driver = LiveRustAstDailyDriver::from_spec(spec)
         .context("failed to instantiate LiveRustAstDailyDriver for RustAstHylo episode")?
-        .with_rustc_verification(true);
+        .with_rustc_isolation(Some(isolation));
 
     let mut stepper =
         NurseryTranscriptStepper::new(build_rust_hylo_nursery_initial_user_prompt(&coord, &driver));

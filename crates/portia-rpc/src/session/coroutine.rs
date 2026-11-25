@@ -148,7 +148,8 @@ impl ManagedSqlSession {
                 self.state = SessionRunState::AwaitingAskReply(suspended);
                 return Err(err.into());
             }
-            return self.abort_failed_task(err.into());
+            self.sync_episode_progress(&mut suspended.task);
+            return self.abort_failed_task(suspended.task, err.into());
         }
         self.sync_episode_progress(&mut suspended.task);
         if let Some(max_turns) = max_turns_override {
@@ -185,11 +186,15 @@ impl ManagedSqlSession {
                         || e.observation.is_chat_continuation()
                 });
                 if !terminated_cleanly || task.machine.events().len() > task.machine.max_turns() {
-                    self.needs_session_reset = true;
+                    self.needs_session_reset = self.driver.task().unverified_mutated_tables.is_empty();
+                    if !self.needs_session_reset {
+                        let _ = self.worker.reset_session();
+                        self.clear_kv_tracking();
+                    }
                 }
                 self.finalize_completed_task(task, RunCompletionState::Clean, None)
             }
-            Err(err) => self.abort_failed_task(err.into()),
+            Err(err) => self.abort_failed_task(task, err.into()),
         }
     }
 }

@@ -104,6 +104,9 @@ fn rpc_call_unix_socket_with_timeout(
     match parsed.outcome {
         JsonRpcOutcome::Result(val) => Ok(val),
         JsonRpcOutcome::Error(err) => {
+            if let Some(ref data) = err.data {
+                bail!("RPC error ({}): {} | data={data}", err.code, err.message);
+            }
             bail!("RPC error ({}): {}", err.code, err.message)
         }
     }
@@ -171,14 +174,27 @@ pub fn ensure_daemon_listening_or_spawn(
         return Ok(false);
     }
 
+    let client_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
     let exe = std::env::current_exe().context("failed resolving current portia-cli executable")?;
     let mut cmd = Command::new(&exe);
     cmd.arg("rpc").arg("--unix-socket").arg(socket_path);
-    if let Some(ref model) = cfg.default_model {
-        cmd.arg("--default-model").arg(model);
+    if let Some(ref raw_model) = cfg.default_model {
+        let trimmed = raw_model.trim();
+        let anchored_model = portia_core::ModelSourceSpec::parse_with_base_dir(
+            trimmed,
+            &client_cwd,
+            Path::new(trimmed).exists(),
+        )
+        .map_or_else(|_| trimmed.to_string(), |ms| ms.worker_model_id());
+        cmd.arg("--default-model").arg(anchored_model);
     }
     if let Some(ref cart) = cfg.default_cartridge {
-        cmd.arg("--default-cartridge").arg(cart);
+        let anchored_cart = portia_core::CartridgeRequestSpec::from_optional_cli_path(Some(cart))
+            .anchor_client_path(&client_cwd)
+            .map_err(|e| anyhow!("invalid --cartridge path {:?}: {e}", cart))?;
+        if let Some(p) = anchored_cart.as_sentinel_or_path() {
+            cmd.arg("--default-cartridge").arg(p);
+        }
     }
     if let Some(ref wcmd) = cfg.worker_cmd {
         cmd.arg("--worker-cmd").arg(wcmd);
@@ -194,7 +210,8 @@ pub fn ensure_daemon_listening_or_spawn(
         Some((rf, st)) => (Some(rf), st),
         None => (None, Stdio::null()),
     };
-    cmd.process_group(0)
+    cmd.current_dir("/")
+        .process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(stderr_stdio);

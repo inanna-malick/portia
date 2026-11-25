@@ -50,6 +50,12 @@ for line in sys.stdin:
     op = req.get("op")
     blob = json.dumps(req)
     sid = req.get("kv_slot") or "default"
+    if op == "runtime_metadata":
+        import hashlib, pathlib
+        csha = hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest()
+        sys.stdout.write(json.dumps({"status": "runtime_metadata", "provenance": {"cartridge_mounted": True, "cartridge_sha256": csha}}) + "\n")
+        sys.stdout.flush()
+        continue
     if op == "drop_kv_slot":
         existed = slots.pop(sid, None) is not None
         sys.stdout.write(json.dumps({"status": "kv_slot_dropped", "kv_slot": sid, "existed": existed}) + "\n")
@@ -150,7 +156,13 @@ fn cli_session_subcommands_autospawn_unix_socket_daemon_and_drive_full_lifecycle
 
     let worker_py = td.path().join("mock_unix_worker.py");
     std::fs::write(&worker_py, MOCK_UNIX_SESSION_WORKER_PY).unwrap();
-    let worker_cmd = format!("python3 {}", worker_py.display());
+    let cart_08b = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("artifacts/portia_v3_unified_cartridge_08b_base.json");
+    let worker_cmd = format!("python3 {} {}", worker_py.display(), cart_08b.display());
 
     let db_path = td.path().join("accounts.sqlite");
     SqlxMultiDbBackend::open_with_mode(DbTarget::SqliteFile(db_path.clone()), false)

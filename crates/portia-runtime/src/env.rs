@@ -44,6 +44,24 @@ pub trait EpistemicDomainEnv<P: WireProtocol = QwenChatMlProtocol> {
         &self,
         mode: P::ModeId,
     ) -> std::result::Result<GrammarCartridgeSpec, Self::Error>;
+    /// Prepare the turn's legal modes and per-mode payload grammars through a single environment
+    /// entry point (`∀prompt`-parametric, fail-closed) so backends can discover schema state once.
+    fn prepare_turn_legal_grammars(
+        &self,
+    ) -> std::result::Result<(LegalModeSet, BTreeMap<Mode, GrammarCartridgeSpec>), BoxedEnvError>
+    where
+        P::ModeId: From<Mode>,
+    {
+        let legal_modes = self.legal_modes().map_err(Into::into)?;
+        let mut specs_by_mode = BTreeMap::new();
+        for &mode in legal_modes.as_slice() {
+            let spec = self
+                .payload_grammar_spec(P::ModeId::from(mode))
+                .map_err(Into::into)?;
+            specs_by_mode.insert(mode, spec);
+        }
+        Ok((legal_modes, specs_by_mode))
+    }
     fn classify_step_disposition(&self, mode: P::ModeId, payload: &str) -> TurnStepDisposition;
     fn execute_action(
         &mut self,
@@ -81,16 +99,12 @@ pub struct CachedTurnGrammar {
 
 impl CachedTurnGrammar {
     /// Pre-compute and validate all legal mode payload grammars upfront (`∀prompt`-parametric,
-    /// fail-closed) before a single token is generated.
+    /// fail-closed) through [`EpistemicDomainEnv::prepare_turn_legal_grammars`] before a single
+    /// token is generated.
     pub fn new<E: EpistemicDomainEnv<QwenChatMlProtocol> + ?Sized>(env: &E) -> Result<Self> {
-        let legal_modes = env.legal_modes().map_err(RuntimeError::from_env_error)?;
-        let mut specs_by_mode = BTreeMap::new();
-        for &mode in legal_modes.as_slice() {
-            let spec = env
-                .payload_grammar_spec(mode)
-                .map_err(RuntimeError::from_env_error)?;
-            specs_by_mode.insert(mode, spec);
-        }
+        let (legal_modes, specs_by_mode) = env
+            .prepare_turn_legal_grammars()
+            .map_err(RuntimeError::from_env_error)?;
         Ok(Self {
             legal_modes,
             specs_by_mode,

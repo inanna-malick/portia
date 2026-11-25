@@ -107,9 +107,11 @@ impl LiveRustAstDailyDriver {
                 if matches!(mode, Mode::Probe | Mode::Read) {
                     self.task_reads_executed += 1;
                 }
-                if mode == Mode::Result && outcome.is_ok() && self.verify_rustc_on_result {
-                    if let Err(err) = self.verify_with_rustc() {
-                        outcome.fail_with(err.to_string());
+                if mode == Mode::Result && outcome.is_ok() {
+                    if let Some(isolation) = self.rustc_verification {
+                        if let Err(err) = self.verify_with_rustc_isolated(isolation) {
+                            outcome.fail_with(err.to_string());
+                        }
                     }
                 }
                 let effect = match outcome.error_message() {

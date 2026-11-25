@@ -87,7 +87,7 @@ pub(super) fn assemble_oracle_obligations(
             })
         })
         .collect();
-    ordered_router_captures.sort_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
+    ordered_router_captures.sort_by_key(|a| (a.0, a.1, a.2));
 
     let mut canonical_mode_by_key: BTreeMap<Vec<u64>, Mode> = BTreeMap::new();
     for (_, _, rule, key) in &ordered_router_captures {

@@ -21,13 +21,13 @@ use crate::rust_ast_lens::{
     ExtractedRustTodoHole, RustAstTurnOutcome, UnifiedRustAstScenarioSession,
 };
 use crate::spec::{
-    CleanroomRustHyloSpec, DialogicCodingAffordance, HyloCartridgeLevel, HyloCartridgePhase,
-    RustDomain, RustFixture, RustHyloPipelineStage, RustTodoHoleSpec, ScenarioLanguage,
+    verify_rust_source_with_rustc, CleanroomRustHyloSpec, DialogicCodingAffordance,
+    HyloCartridgeLevel, HyloCartridgePhase, RustDomain, RustFixture, RustHyloPipelineStage,
+    RustTodoHoleSpec, RustVerifyIsolation, ScenarioLanguage,
 };
 pub use observation::{RustAstObservation, RustFnName};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 /// Backing storage and operator-reply provenance for a [`LiveRustAstDailyDriver`] session.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,7 +87,7 @@ pub fn parse_scenario_language_flexible(raw: &str) -> Result<ScenarioLanguage> {
 pub struct LiveRustAstDailyDriver {
     pub(super) session: UnifiedRustAstScenarioSession,
     pub(super) workspace_source: WorkspaceSource,
-    pub(super) verify_rustc_on_result: bool,
+    pub(super) rustc_verification: Option<RustVerifyIsolation>,
     pub(super) event_counter: u64,
     pub(super) ast_version: u64,
     pub(super) fn_versions: BTreeMap<RustFnName, u64>,
@@ -109,7 +109,7 @@ impl LiveRustAstDailyDriver {
         Ok(Self {
             session,
             workspace_source: WorkspaceSource::InMemorySpec,
-            verify_rustc_on_result: false,
+            rustc_verification: None,
             event_counter: 0,
             ast_version: 0,
             fn_versions,
@@ -224,10 +224,26 @@ impl LiveRustAstDailyDriver {
         self.workspace_source.is_live_workspace_file()
     }
 
-    /// Enable or disable running `rustc --crate-type lib --edition 2021` on `Mode::Result`.
+    /// Enable or disable running `rustc --emit=metadata --test` on `Mode::Result`
+    /// (safe-by-default [`RustVerifyIsolation::CompileOnlyMetadata`]; pass [`Self::with_rustc_isolation`]
+    /// to request [`RustVerifyIsolation::DockerSandboxedExec`] or [`RustVerifyIsolation::TrustedInTreeSelfTest`]).
+    #[must_use]
     pub fn with_rustc_verification(mut self, enabled: bool) -> Self {
-        self.verify_rustc_on_result = enabled;
+        self.rustc_verification = enabled.then_some(RustVerifyIsolation::CompileOnlyMetadata);
         self
+    }
+
+    /// Configure explicit [`RustVerifyIsolation`] (`None` disables `rustc` verification on `Mode::Result`).
+    #[must_use]
+    pub fn with_rustc_isolation(mut self, isolation: Option<RustVerifyIsolation>) -> Self {
+        self.rustc_verification = isolation;
+        self
+    }
+
+    /// Active [`RustVerifyIsolation`] policy configured for `Mode::Result`.
+    #[must_use]
+    pub const fn rustc_isolation(&self) -> Option<RustVerifyIsolation> {
+        self.rustc_verification
     }
 
     /// Reset task-local read/write counters at the start of a new user task in a multi-task session.
@@ -269,54 +285,25 @@ impl LiveRustAstDailyDriver {
         )?)
     }
 
-    /// Compile the current Rust source with `rustc --test --edition 2021` (passing `--cfg approved_crate`
-    /// only when `self.session.answered.contains(&AnsweredAffordance::CrateRequest)` is `true`, enforcing Wadler's
-    /// Free Theorem via the sealed `VerifiedDomainOutput` witness type) and execute the compiled
-    /// test binary on the cleanroom invariant test suite.
+    /// Verify the current Rust source through the single canonical [`verify_rust_source_with_rustc`]
+    /// verifier (using `self.rustc_verification.unwrap_or(RustVerifyIsolation::CompileOnlyMetadata)`).
     pub fn verify_with_rustc(&self) -> Result<()> {
-        let tmp_dir = tempfile::tempdir().context("failed to create tempdir for rustc check")?;
-        let src_path = tmp_dir.path().join("lib.rs");
-        let bin_path = tmp_dir.path().join("cleanroom_test_bin");
-        std::fs::write(&src_path, &self.session.current_source)
-            .context("failed to write temporary lib.rs for rustc check")?;
-        let mut cmd = Command::new("rustc");
-        cmd.arg("--test")
-            .arg("--edition")
-            .arg("2021")
-            .arg("-A")
-            .arg("dead_code")
-            .arg("-A")
-            .arg("unused_variables");
-        if self
-            .session
-            .answered
-            .contains(&AnsweredAffordance::CrateRequest)
-        {
-            cmd.arg("--cfg").arg("approved_crate");
-        }
-        let output = cmd
-            .arg(&src_path)
-            .arg("-o")
-            .arg(&bin_path)
-            .output()
-            .context("failed to invoke `rustc --test` for AST/type verification")?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            bail!("rustc --test type/borrow check failed:\n{}", stderr.trim());
-        }
-        let test_run = Command::new(&bin_path)
-            .output()
-            .context("failed to execute compiled `rustc --test` binary")?;
-        if !test_run.status.success() {
-            let stdout = String::from_utf8_lossy(&test_run.stdout);
-            let stderr = String::from_utf8_lossy(&test_run.stderr);
-            bail!(
-                "cleanroom `rustc --test` suite failed:\n{}\n{}",
-                stdout.trim(),
-                stderr.trim()
-            );
-        }
-        Ok(())
+        self.verify_with_rustc_isolated(
+            self.rustc_verification
+                .unwrap_or(RustVerifyIsolation::CompileOnlyMetadata),
+        )
+    }
+
+    /// Verify the current Rust source under an explicit [`RustVerifyIsolation`] policy.
+    pub fn verify_with_rustc_isolated(&self, isolation: RustVerifyIsolation) -> Result<()> {
+        verify_rust_source_with_rustc(
+            &self.session.current_source,
+            self.session
+                .answered
+                .contains(&AnsweredAffordance::CrateRequest),
+            isolation,
+        )
+        .map(|_| ())
     }
 
     pub(super) fn next_event_id(&mut self) -> String {

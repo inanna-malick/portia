@@ -8,18 +8,19 @@ pub mod workspace;
 
 pub use breakpoint::{AskBreakpointView, AskBreakpointWidgetKind, SuspendedAskResolution};
 pub use workspace::{
+    canonicalize_client_db_target_with_base, open_local_session_driver_with_policy,
     open_rpc_session_driver, open_rpc_session_driver_with_policy, redact_db_url_credentials,
-    scrub_secret_from_error,
+    require_wire_canonical_db_target, scrub_secret_from_error,
 };
 
 use crate::inspect::SessionContextLedger;
-use crate::server::{canonicalize_pool_model_id, SharedWorkerPool};
+use crate::server::SharedWorkerPool;
 use crate::types::{
     CartridgeRequestSpec, OpenSessionArgs, RpcServerCliArgs, SessionId, SessionOpenReceipt,
     SessionRunState, SessionRunStatus,
 };
 use anyhow::Result;
-use portia_core::SessionWritePolicy;
+use portia_core::{ModelSourceSpec, SessionWritePolicy};
 use portia_runtime::resolve_default_cartridge_label_for_model;
 use portia_runtime::stdio_client::SharedStdioWorkerHandle;
 use portia_sql::{LiveSqlSessionDriver, SqlQueryBudget};
@@ -78,19 +79,37 @@ impl ManagedSqlSession {
 
         let driver = open_rpc_session_driver_with_policy(&args.db, isolate_copy, write_policy)?;
 
-        let raw_model = args.model.as_deref().unwrap_or(&defaults.default_model);
-        let normalized_model = canonicalize_pool_model_id(raw_model);
-        let cartridge_path_buf: Option<PathBuf> = args
+        let model_source = match args
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(explicit_model) => ModelSourceSpec::parse_wire_strict(explicit_model)?,
+            None => ModelSourceSpec::parse_wire_strict(&defaults.default_model)?,
+        };
+        let worker_model_id = model_source.worker_model_id();
+
+        let cartridge_spec = match args
             .cartridge
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| defaults.default_cartridge.clone());
-        let cartridge_spec =
-            CartridgeRequestSpec::from_optional_cli_path(cartridge_path_buf.as_deref());
+        {
+            Some(explicit_cart) => {
+                let spec = CartridgeRequestSpec::from_optional_str(Some(explicit_cart));
+                spec.require_wire_canonical()?;
+                spec
+            }
+            None => {
+                let fallback: Option<PathBuf> = defaults.default_cartridge.clone();
+                let spec = CartridgeRequestSpec::from_optional_cli_path(fallback.as_deref());
+                spec.require_wire_canonical()?;
+                spec
+            }
+        };
         let cart_label = resolve_default_cartridge_label_for_model(
-            &normalized_model,
+            &worker_model_id,
             cartridge_spec.as_sentinel_or_path(),
         );
         let tables = driver.inspect_schema()?;
@@ -98,7 +117,7 @@ impl ManagedSqlSession {
         let working_db_display = driver.backend().working_db_display().clone();
         let is_isolated_copy = driver.backend().is_isolated_copy();
         let ledger =
-            SessionContextLedger::new(&normalized_model, cart_label.clone(), tables.clone());
+            SessionContextLedger::new(&worker_model_id, cart_label.clone(), tables.clone());
 
         let effective_defaults = RpcServerCliArgs {
             default_model: defaults.default_model.clone(),
@@ -119,7 +138,7 @@ impl ManagedSqlSession {
         };
         let mut worker = worker_pool.acquire_session_worker(
             &session_id,
-            &normalized_model,
+            &model_source,
             &cartridge_spec,
             &ledger.cartridge_label,
             read_only,
@@ -143,7 +162,7 @@ impl ManagedSqlSession {
             db_path: source_db_display,
             working_db_path: working_db_display,
             isolated_db_copy: is_isolated_copy,
-            model: normalized_model,
+            model: worker_model_id,
             cartridge: cart_label,
             read_only,
             yolo,
@@ -199,13 +218,18 @@ impl ManagedSqlSession {
             .driver
             .backend()
             .query_readonly(trimmed, SqlQueryBudget::default(), None)?;
-        Ok(json!({
-            "session_id": self.session_id,
-            "columns": out.columns,
-            "row_count": out.rows.len(),
-            "rows": out.rows,
-            "db_version": self.driver.db_version(),
-        }))
+        let completeness = out.completeness();
+        let mut resp = serde_json::Map::new();
+        resp.insert("session_id".into(), json!(self.session_id));
+        resp.insert("columns".into(), json!(out.columns));
+        resp.insert("row_count".into(), json!(out.rows.len()));
+        resp.insert("rows".into(), json!(out.rows));
+        resp.insert("completeness".into(), serde_json::to_value(completeness)?);
+        if let Some(ref limit_hit) = out.limit_hit {
+            resp.insert("limit_hit".into(), serde_json::to_value(limit_hit)?);
+        }
+        resp.insert("db_version".into(), json!(self.driver.db_version()));
+        Ok(Value::Object(resp))
     }
 
     /// Clear KV/DeltaNet conversation memory while keeping the worker warm and committed DB intact.

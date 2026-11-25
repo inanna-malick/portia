@@ -340,25 +340,45 @@ impl WorkerTransport for ConfiguredWorkerClient {
         suffix_spans: Vec<ReplaySuffixSpan>,
         save_post_replay_snapshot: Option<SnapshotId>,
     ) -> Result<ReplayedSnapshotOutcome> {
+        self.replay_from_snapshot_with_sha(
+            snapshot_id,
+            prefix_unchanged_tokens,
+            None,
+            suffix_spans,
+            save_post_replay_snapshot,
+        )
+    }
+
+    fn replay_from_snapshot_with_sha(
+        &mut self,
+        snapshot_id: SnapshotId,
+        prefix_unchanged_tokens: usize,
+        expected_prefix_sha256: Option<String>,
+        suffix_spans: Vec<ReplaySuffixSpan>,
+        save_post_replay_snapshot: Option<SnapshotId>,
+    ) -> Result<ReplayedSnapshotOutcome> {
         match self {
-            Self::Stdio(w) => WorkerTransport::replay_from_snapshot(
+            Self::Stdio(w) => WorkerTransport::replay_from_snapshot_with_sha(
                 w,
                 snapshot_id,
                 prefix_unchanged_tokens,
+                expected_prefix_sha256,
                 suffix_spans,
                 save_post_replay_snapshot,
             ),
-            Self::SharedStdio(w) => WorkerTransport::replay_from_snapshot(
+            Self::SharedStdio(w) => WorkerTransport::replay_from_snapshot_with_sha(
                 w,
                 snapshot_id,
                 prefix_unchanged_tokens,
+                expected_prefix_sha256,
                 suffix_spans,
                 save_post_replay_snapshot,
             ),
-            Self::Http(w) => WorkerTransport::replay_from_snapshot(
+            Self::Http(w) => WorkerTransport::replay_from_snapshot_with_sha(
                 w,
                 snapshot_id,
                 prefix_unchanged_tokens,
+                expected_prefix_sha256,
                 suffix_spans,
                 save_post_replay_snapshot,
             ),

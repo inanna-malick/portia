@@ -439,7 +439,9 @@ for line in sys.stdin:
         continue
     req = json.loads(line)
     op = req.get("op")
-    if op in ("reset_session", "prefill", "begin_task"):
+    if op == "runtime_metadata":
+        resp = {"status": "runtime_metadata", "provenance": {"requested_model": "Qwen/Qwen3.5-0.8B-Base", "cartridge_mounted": False}, "available_banks": []}
+    elif op in ("reset_session", "prefill", "begin_task"):
         resp = {"status": "prefilled", "token_ids": [tid for batch in req["token_batches"] for tid in batch] if req.get("token_batches") else [1, 2]}
     elif op == "sample_token":
         phase = str(req.get("phase", "")).lower()
@@ -461,6 +463,7 @@ for line in sys.stdin:
     let failures_jsonl = tempfile::NamedTempFile::new().expect("failures jsonl");
     let (mock_fail, _) = MultilingualRewriteMock::new();
     let fail_report = run_procedural_nursery_tree_sweep(&ProceduralTreeRunConfig {
+        cartridge: portia_core::CartridgeRequestSpec::UnpatchedBase,
         worker_cmd: Some(format!("python3 -u {:?}", mock_worker.path())),
         seed: 0x77EE_FA11,
         episodes: 1,
