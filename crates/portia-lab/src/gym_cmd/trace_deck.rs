@@ -5,10 +5,9 @@
 use super::error::GymError;
 use lark_bpe_proptest::{FirstUnforcedLocus, GrammarUnderTest, GrammarVerifier, TokenizerHarness};
 use portia_compiler::inkling::{
-    empirical_outlier_coords_for_dim, read_visit41_basis_safetensors, InklingCompilerError,
-    OutlierMaskPolicy,
+    append_or_upsert_d1_bundle, backfill_d1_h0_pass_parquet, empirical_outlier_coords_for_dim,
+    read_visit41_basis_safetensors, D1AppendBundleRequest, InklingCompilerError, OutlierMaskPolicy,
 };
-use portia_compiler::model_identity::resolve_default_worker_python;
 use portia_core::coords::{LoopSiteCoord, VisitIndex};
 use portia_core::exo::{
     ExoAnchorKind, ExoChannel, ExoDeflatedSiblingsRequest, ExoIsaBranchSpec,
@@ -1496,39 +1495,6 @@ fn anchors_parquet_write_lock() -> &'static std::sync::Mutex<()> {
     LOCK.get_or_init(|| std::sync::Mutex::new(()))
 }
 
-const BUNDLE_IO_REL_PATH: &str = "scripts/inkling_lab/bundle_io.py";
-
-/// Locate `scripts/inkling_lab/bundle_io.py` cleanly via `CARGO_MANIFEST_DIR`, `current_dir()`,
-/// or `current_exe()` ancestors (`0` duplicate inline Parquet writers).
-pub fn resolve_bundle_io_script() -> Result<PathBuf, GymError> {
-    let manifest_cand = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../")
-        .join(BUNDLE_IO_REL_PATH);
-    if manifest_cand.is_file() {
-        return Ok(manifest_cand);
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        for anc in cwd.ancestors() {
-            let cand = anc.join(BUNDLE_IO_REL_PATH);
-            if cand.is_file() {
-                return Ok(cand);
-            }
-        }
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        for anc in exe.ancestors() {
-            let cand = anc.join(BUNDLE_IO_REL_PATH);
-            if cand.is_file() {
-                return Ok(cand);
-            }
-        }
-    }
-    Err(GymError::ParquetBundleWrite {
-        path: BUNDLE_IO_REL_PATH.to_string(),
-        detail: "could not locate scripts/inkling_lab/bundle_io.py".to_string(),
-    })
-}
-
 /// Normalize raw CLI / cartridge arm labels onto canonical `D1` `stock | sham | patch | exomonad`.
 #[must_use]
 pub fn canonicalize_bundle_arm_label(raw: &str) -> &'static str {
@@ -1545,58 +1511,30 @@ pub fn canonicalize_bundle_arm_label(raw: &str) -> &'static str {
 }
 
 /// Atomically append or upsert `D1` bundle rows (`anchors.parquet`, `expert_fires.parquet`,
-/// `attn_spans.parquet`, `states.safetensors`) via the single canonical `scripts/inkling_lab/bundle_io.py` writer.
+/// `attn_spans.parquet`, `states.safetensors`) via pure-Rust `portia_compiler::inkling::d1_bundle`.
 pub fn append_d1_bundle_rows_json(
     bundle_dir: &Path,
     payload: &serde_json::Value,
 ) -> Result<ParquetSafetensorsBundlePaths, GymError> {
     let bundle = ParquetSafetensorsBundlePaths::from_bundle_dir(bundle_dir);
-    std::fs::create_dir_all(&bundle.bundle_dir)?;
-    let bundle_io_py = resolve_bundle_io_script()?;
-    let python_bin = resolve_default_worker_python(Some(&bundle_io_py));
-    let stdin_payload = serde_json::to_vec(payload)?;
+    let req = D1AppendBundleRequest::from_json_value(payload).map_err(|e| {
+        GymError::ParquetBundleWrite {
+            path: bundle.anchors_parquet.display().to_string(),
+            detail: e.to_string(),
+        }
+    })?;
 
     let _guard = anchors_parquet_write_lock()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-    let mut child = std::process::Command::new(&python_bin)
-        .arg(&bundle_io_py)
-        .args(["append-json", &bundle.bundle_dir.to_string_lossy()])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| GymError::ParquetBundleWrite {
-            path: bundle.anchors_parquet.display().to_string(),
-            detail: format!("failed spawning {python_bin} {}: {e}", bundle_io_py.display()),
-        })?;
-
-    if let Some(mut child_stdin) = child.stdin.take() {
-        child_stdin
-            .write_all(&stdin_payload)
-            .map_err(|e| GymError::ParquetBundleWrite {
-                path: bundle.anchors_parquet.display().to_string(),
-                detail: format!("failed writing stdin to bundle_io.py: {e}"),
-            })?;
-    }
-
-    let out = child
-        .wait_with_output()
-        .map_err(|e| GymError::ParquetBundleWrite {
-            path: bundle.anchors_parquet.display().to_string(),
-            detail: format!("failed waiting on bundle_io.py: {e}"),
-        })?;
-    if !out.status.success() {
-        return Err(GymError::ParquetBundleWrite {
-            path: bundle.anchors_parquet.display().to_string(),
-            detail: String::from_utf8_lossy(&out.stderr).trim().to_string(),
-        });
-    }
-    Ok(bundle)
+    append_or_upsert_d1_bundle(bundle_dir, &req).map_err(|e| GymError::ParquetBundleWrite {
+        path: bundle.anchors_parquet.display().to_string(),
+        detail: e.to_string(),
+    })
 }
 
-/// Atomically backfill `h0_pass` in `<bundle_dir>/anchors.parquet` via `scripts/inkling_lab/bundle_io.py` (`S3 P1-3`).
+/// Atomically backfill `h0_pass` in `<bundle_dir>/anchors.parquet` in pure Rust (`S3 P1-3`).
 pub fn backfill_episode_h0_pass_parquet(
     bundle_dir: &Path,
     task_id: Option<&str>,
@@ -1607,46 +1545,21 @@ pub fn backfill_episode_h0_pass_parquet(
     if !bundle.anchors_parquet.is_file() {
         return Ok(0);
     }
-    let bundle_io_py = resolve_bundle_io_script()?;
-    let python_bin = resolve_default_worker_python(Some(&bundle_io_py));
 
     let _guard = anchors_parquet_write_lock()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-    let out = std::process::Command::new(&python_bin)
-        .arg(&bundle_io_py)
-        .args([
-            "backfill-h0",
-            &bundle.bundle_dir.to_string_lossy(),
-            task_id.unwrap_or(""),
-            run_id.unwrap_or(""),
-            if h0_pass { "1" } else { "0" },
-        ])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .output()
-        .map_err(|e| GymError::ParquetBundleWrite {
+    backfill_d1_h0_pass_parquet(bundle_dir, task_id, run_id, h0_pass).map_err(|e| {
+        GymError::ParquetBundleWrite {
             path: bundle.anchors_parquet.display().to_string(),
-            detail: format!("failed spawning {python_bin}: {e}"),
-        })?;
-    if !out.status.success() {
-        return Err(GymError::ParquetBundleWrite {
-            path: bundle.anchors_parquet.display().to_string(),
-            detail: String::from_utf8_lossy(&out.stderr).trim().to_string(),
-        });
-    }
-    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout)?;
-    Ok(parsed
-        .get("updated_rows")
-        .and_then(serde_json::Value::as_u64)
-        .map_or(0, |n| usize::try_from(n).unwrap_or(0)))
+            detail: e.to_string(),
+        }
+    })
 }
 
 /// Write or atomically append episode turn anchor metadata into the canonical 4-file `D1` bundle
-/// (`anchors.parquet`, `expert_fires.parquet`, `attn_spans.parquet`, `states.safetensors`) via
-/// `scripts/inkling_lab/bundle_io.py`.
+/// (`anchors.parquet`, `expert_fires.parquet`, `attn_spans.parquet`, `states.safetensors`) in pure Rust.
 pub fn write_episode_anchors_parquet(
     bundle_dir: &Path,
     episode_id: &str,

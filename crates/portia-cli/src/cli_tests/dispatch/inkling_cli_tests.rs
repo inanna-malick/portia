@@ -1276,10 +1276,9 @@ fn inkling_cli_remote_worker_url_uploads_blobs_and_downloads_bundles_without_che
             .is_none(),
         "remote eval_patch spec must strip local safetensors_path"
     );
-    assert_eq!(
-        deleted_blobs.lock().unwrap().len(),
-        8,
-        "all 8 downloaded bundle blobs (4 capture + 4 eval) must be DELETEd from remote CAS"
+    assert!(
+        deleted_blobs.lock().unwrap().is_empty(),
+        "immutable CAS client (`S2-2C`) must never DELETE /blobs/{{sha}}"
     );
 
     rt.shutdown_background();

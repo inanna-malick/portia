@@ -1465,6 +1465,14 @@ pub struct D1AnchorRecord {
     pub payload_preview: String,
     #[serde(default)]
     pub obs_preview: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_score_domain: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emitted_token_id: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phenomenon_tag: Option<String>,
 }
 
 impl D1AnchorRecord {

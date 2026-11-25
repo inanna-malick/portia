@@ -10,7 +10,7 @@ use portia_compiler::inkling::vocab_isa::verify_exo_isa_in_bounds_with_limit;
 use portia_compiler::inkling::{
     build_inkling_alcove_patch_plan, canonical_exo_isa_tokenizer_rewrite_specs,
     compile_inkling_from_d1_bundle, compile_inkling_full_stack_exo_manifest,
-    compile_quiet_alcoves_from_d1_bundle, extract_inkling_skeleton,
+    compile_quiet_alcoves_from_d1_bundle, extract_inkling_skeleton, load_hydrated_d1_bundle,
     simulate_surgery_from_skeleton_path, verify_exo_isa_in_bounds, AlcoveHabitatPolicy,
     CompiledD1AlcoveBundleOutput, CompiledD1BundleOutput, D1AnchorRecord, D1BundleCompileOptions,
     DiodeTargets, FullStackSiteDisposition, HydratedInklingSkeleton, HydratedLabStatesBundle,
@@ -531,12 +531,6 @@ fn invoke_inkling_lab_python(args: &[String]) -> Result<String> {
     Ok(stdout)
 }
 
-#[derive(Debug, Deserialize)]
-struct LabBundleInspectResponse {
-    ok: bool,
-    anchors: Vec<D1AnchorRecord>,
-}
-
 /// Build the `python -m inkling_lab capture` CLI argv for local `--checkpoint-dir` execution,
 /// forwarding `--cartridge-json <PATH>` whenever supplied.
 #[must_use]
@@ -571,31 +565,17 @@ pub fn build_local_lab_capture_py_args(
 fn inspect_d1_bundle_and_mmap_states(
     bundle_dir: &Path,
 ) -> Result<(Vec<D1AnchorRecord>, HydratedLabStatesBundle)> {
-    let paths = verify_bundle_files_exist(bundle_dir)?;
-    let stdout = invoke_inkling_lab_python(&[
-        "inspect-anchors".to_string(),
-        "--bundle-dir".to_string(),
-        bundle_dir.display().to_string(),
-    ])?;
-    let inspected: LabBundleInspectResponse = serde_json::from_str(&stdout)
-        .context("invalid JSON emitted by `inkling_lab inspect-anchors`")?;
-    if !inspected.ok || inspected.anchors.len() < 2 {
+    let _paths = verify_bundle_files_exist(bundle_dir)?;
+    let (anchors, states) = load_hydrated_d1_bundle(bundle_dir)
+        .with_context(|| format!("failed loading D1 bundle {}", bundle_dir.display()))?;
+    if anchors.len() < 2 {
         bail!(
             "lab-capture bundle {} must contain at least 2 anchor rows for calibration (found {})",
             bundle_dir.display(),
-            inspected.anchors.len()
+            anchors.len()
         );
     }
-    let states = HydratedLabStatesBundle::from_safetensors_path(&paths.states_safetensors)
-        .with_context(|| format!("failed reading {}", paths.states_safetensors.display()))?;
-    if states.n_anchors != inspected.anchors.len() {
-        bail!(
-            "bundle anchor count mismatch: states.safetensors has {}, anchors.parquet has {}",
-            states.n_anchors,
-            inspected.anchors.len()
-        );
-    }
-    Ok((inspected.anchors, states))
+    Ok((anchors, states))
 }
 
 /// Compile a `D1` `lab-capture` bundle (`anchors.parquet` + `states.safetensors`) directly in pure Rust
@@ -775,7 +755,7 @@ fn download_bundle_blobs_to_dir(
                 )
             })?;
         blob_client
-            .download_blob_to_path(sha, dst_path, true)
+            .download_blob_to_path(sha, dst_path, false)
             .with_context(|| {
                 format!(
                     "failed downloading `{file_key}` blob {sha} into {}",

@@ -4,6 +4,7 @@
 
 pub mod flight_cmd;
 pub mod gym_cmd;
+pub(crate) mod host_vcs;
 pub mod lab_cli;
 pub mod nursery_cmd;
 

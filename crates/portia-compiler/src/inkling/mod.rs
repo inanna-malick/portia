@@ -1,7 +1,8 @@
 //! Pure-Rust (`faer` `fp64`) weight-space compiler suite for `thinkingmachines/Inkling-2-Mini` (`Inkling2Loop`).
 //!
-//! Modules (`7 <= 8` files):
+//! Modules (`8 <= 8` files):
 //! - [`alcove`]: Zero-widening in-place native MoE alcove compiler (`L20.e33`, `L21.e8`, `L22.e113` Creek-Tinkerer, and `L23.{4, 39, 56, 122}` Law-7 Biorthogonal Quartet) + `safetensors-surgeon` `InklingAlcovePatchPlan` bridge.
+//! - [`d1_bundle`]: Pure-Rust Apache Arrow/Parquet (`zstd`) + `safetensors` (`bf16`) `D1` bundle reader, writer, natural-key upserter, and `h0_pass` backfiller (`portia-exo-bundle-v2.3`).
 //! - [`jacobian`]: `BlockAttnRes` two-channel (`J_value + J_routing_tag`) single- and multi-query (`[3, d]` on Global `5, 11, 17, 23`) Jacobians, `collect_causal_downstream_queries`, dynamic top-$K$ RMS outlier discovery, `ShortConv` cursor precompensation (`(1 + w_conv[:, 3]) / sqrt(5)`), and `Coda` readout cotangents.
 //! - [`router_and_diode`]: Post-sigmoid `Inkling2LoopTopKRouter` (`b < b_(8) - eps_bg`), Vovk `(n + 1)` finite-sample `SplitConformalThreshold` (`alpha <= 0.005`, leave-repo-out group CV), Shannon-entropy-weighted $\overline{\mathrm{KL}}_H$, and full-rank (`rtol = 1e-12`) shrinkage-Fisher `SoftcappedSwiGLU` Zener diodes.
 //! - [`vocab_isa`]: Modula hypersphere ($S^{d-1}(1.0) \times S^{d-1}(\sqrt{d})$) multi-depth (`Turn 1 / 4 / 7+`) `15`-token Fisher ISA compiler (`< 200_058`, skipping `200_054`) with joint softmax partition conservation (`{200049, 200057}`).
@@ -9,6 +10,7 @@
 //! - [`skeleton`]: `~60 MB` `inkling_skeleton.safetensors` extractor, `safetensors` `mmap` reader, and `< 0.2s` `$0/hr` local CPU surgery verifier (`simulate_surgery_against_skeleton`).
 
 pub mod alcove;
+pub mod d1_bundle;
 pub mod jacobian;
 pub mod recipe;
 pub mod router_and_diode;
@@ -26,6 +28,16 @@ pub use alcove::{
     DEFAULT_BEHAVIORAL_QUIET_ALCOVES, DEFAULT_L23_GEODESIC_ANGLE_DEG, L23_LAW7_QUARTET_ALCOVES,
     L23_LAW7_QUARTET_EXPERT_INDICES, L23_SELF_VENTRILOQUISM_COPY_HEADS,
     MAX_L23_GEODESIC_ANGLE_DEG, MIN_L23_GEODESIC_ANGLE_DEG, UPSTREAM_QUIET_ALCOVES,
+};
+pub use d1_bundle::{
+    append_or_upsert_d1_bundle, backfill_d1_h0_pass_parquet, coerce_d1_arm_name,
+    d1_anchors_arrow_schema, d1_attn_spans_arrow_schema, d1_expert_fires_arrow_schema,
+    load_hydrated_d1_bundle, normalize_d1_anchor_kind, normalize_d1_arm_name, pad_or_trim_top8,
+    read_d1_anchors_parquet, read_d1_attn_spans_parquet, read_d1_expert_fires_parquet,
+    validate_zero_float_vector_columns, write_d1_bundle, D1AppendBundleRequest, D1AttnSpanRecord,
+    D1ExpertFireRecord, D1IncomingAnchor, D1IncomingAttnSpan, D1IncomingExpertFire,
+    D1StatesTensors, D1_ALL_BUNDLE_ANCHOR_KINDS, D1_BUNDLE_SCHEMA_VERSION, D1_PAD_EXPERT_ID_U8,
+    D1_TOP_K_EXPERTS_FIXED_WIDTH, D1_VALID_ARMS,
 };
 pub use jacobian::{
     block_attn_res_forward, block_attn_res_jacobian, block_attn_res_multi_query_forward,
