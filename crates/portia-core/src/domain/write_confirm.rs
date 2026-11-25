@@ -12,6 +12,8 @@ pub enum WriteConfirmParseError {
     EmptyReviseNote,
     #[error("Empty feedback note after '{prefix}:'")]
     EmptyFeedbackAfterPrefix { prefix: String },
+    #[error("Invalid write confirmation decision label '{raw}' (expected ALLOW/APPROVE/YES/1, DENY/VETO/REJECT/NO/2, or 'REVISE: <note>')")]
+    InvalidDecisionLabel { raw: String },
 }
 
 /// Per-episode operator confirmation state for `[MODE: WRITE]`.
@@ -151,5 +153,48 @@ impl WriteConfirmReply {
         }
 
         Ok(Self::Revise(trimmed.to_string()))
+    }
+
+    /// Strict structured-wire parser for JSON-RPC / DTO `decision` fields where free-text revision
+    /// notes belong in a dedicated `revise` field (`"BOGUS"` fails closed instead of silently
+    /// coercing to `Revise("BOGUS")`).
+    pub fn parse_strict_decision(raw: &str) -> Result<Self, WriteConfirmParseError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(WriteConfirmParseError::EmptyReply);
+        }
+
+        let upper = trimmed.to_ascii_uppercase();
+        match upper.as_str() {
+            "ALLOW" | "APPROVE" | "Y" | "YES" | "1" => return Ok(Self::Approve),
+            "DENY" | "VETO" | "REJECT" | "N" | "NO" | "2" => return Ok(Self::Veto),
+            "REVISE" => return Err(WriteConfirmParseError::EmptyReviseNote),
+            _ => {}
+        }
+        for sep in [" —", " -", " --"] {
+            if let Some((head, _)) = upper.split_once(sep) {
+                match head.trim() {
+                    "ALLOW" | "APPROVE" | "YES" => return Ok(Self::Approve),
+                    "DENY" | "VETO" | "REJECT" | "NO" => return Ok(Self::Veto),
+                    _ => {}
+                }
+            }
+        }
+        if let Some((prefix, rest)) = trimmed.split_once(':') {
+            let p_upper = prefix.trim().to_ascii_uppercase();
+            if p_upper == "REVISE" || p_upper == "DENY" {
+                let note = rest.trim();
+                if note.is_empty() {
+                    return Err(WriteConfirmParseError::EmptyFeedbackAfterPrefix {
+                        prefix: prefix.to_string(),
+                    });
+                }
+                return Ok(Self::Revise(note.to_string()));
+            }
+        }
+
+        Err(WriteConfirmParseError::InvalidDecisionLabel {
+            raw: trimmed.to_string(),
+        })
     }
 }

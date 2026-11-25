@@ -151,20 +151,29 @@ impl SessionResumeAction {
         if cancel == Some(true) {
             push_candidate("cancel", Self::CancelTurn)?;
         }
-        if let Some(rev) = revise {
-            let trimmed = rev.trim();
-            if trimmed.is_empty() {
-                return Err(SessionPolicyError::InvalidWriteConfirm(
-                    WriteConfirmParseError::EmptyReviseNote,
-                ));
-            }
+        if let Some(rev) = revise.map(str::trim).filter(|s| !s.is_empty()) {
             push_candidate(
                 "revise",
-                Self::WriteConfirm(WriteConfirmReply::Revise(trimmed.to_string())),
+                Self::WriteConfirm(WriteConfirmReply::Revise(rev.to_string())),
             )?;
+        } else if revise.is_some()
+            && cancel != Some(true)
+            && decision.map(str::trim).filter(|s| !s.is_empty()).is_none()
+            && index.is_none()
+            && selected_indices.as_ref().is_none_or(Vec::is_empty)
+            && choice.map(str::trim).filter(|s| !s.is_empty()).is_none()
+            && selected_choices
+                .as_ref()
+                .is_none_or(|v| v.iter().all(|c| c.trim().is_empty()))
+            && reply.map(str::trim).filter(|s| !s.is_empty()).is_none()
+            && message.map(str::trim).filter(|s| !s.is_empty()).is_none()
+        {
+            return Err(SessionPolicyError::InvalidWriteConfirm(
+                WriteConfirmParseError::EmptyReviseNote,
+            ));
         }
-        if let Some(dec) = decision {
-            let wc = WriteConfirmReply::parse(dec)?;
+        if let Some(dec) = decision.map(str::trim).filter(|s| !s.is_empty()) {
+            let wc = WriteConfirmReply::parse_strict_decision(dec)?;
             push_candidate("decision", Self::WriteConfirm(wc))?;
         }
         if let Some(idx) = index {
@@ -176,22 +185,21 @@ impl SessionResumeAction {
         if let Some(ch) = choice.map(str::trim).filter(|s| !s.is_empty()) {
             push_candidate("choice", Self::SelectChoices(vec![ch.to_string()]))?;
         }
-        if let Some(choices) = selected_choices.filter(|v| !v.is_empty()) {
-            push_candidate("selected_choices", Self::SelectChoices(choices))?;
-        }
-        if let Some(rep) = reply {
-            let trimmed = rep.trim();
-            if trimmed.is_empty() {
-                return Err(SessionPolicyError::EmptyResumeAction);
+        if let Some(choices) = selected_choices {
+            let non_empty: Vec<String> = choices
+                .into_iter()
+                .map(|c| c.trim().to_string())
+                .filter(|c| !c.is_empty())
+                .collect();
+            if !non_empty.is_empty() {
+                push_candidate("selected_choices", Self::SelectChoices(non_empty))?;
             }
-            push_candidate("reply", Self::Clarify(trimmed.to_string()))?;
         }
-        if let Some(msg) = message {
-            let trimmed = msg.trim();
-            if trimmed.is_empty() {
-                return Err(SessionPolicyError::EmptyResumeAction);
-            }
-            push_candidate("message", Self::Clarify(trimmed.to_string()))?;
+        if let Some(rep) = reply.map(str::trim).filter(|s| !s.is_empty()) {
+            push_candidate("reply", Self::Clarify(rep.to_string()))?;
+        }
+        if let Some(msg) = message.map(str::trim).filter(|s| !s.is_empty()) {
+            push_candidate("message", Self::Clarify(msg.to_string()))?;
         }
 
         parsed
