@@ -1012,13 +1012,83 @@ class VisitStepSidecarBank:
                 )
         return wrapper
 
+    @staticmethod
+    def _concat_disjoint_sidecars(
+        existing: SoftcappedSwiGLUSidecar,
+        incoming: SoftcappedSwiGLUSidecar,
+    ) -> SoftcappedSwiGLUSidecar:
+        dev = existing.w_gate.device
+        d_mod = int(existing.w_gate.shape[1])
+        sp1, sp2 = int(existing.w_gate.shape[0]), int(incoming.w_gate.shape[0])
+        sm1 = (
+            existing.slot_pass_scales.to(dev)
+            if existing.slot_pass_scales is not None
+            else torch.tensor(existing.pass_scale, dtype=torch.float32, device=dev).unsqueeze(1).expand(3, sp1)
+        )
+        sm2 = (
+            incoming.slot_pass_scales.to(dev)
+            if incoming.slot_pass_scales is not None
+            else torch.tensor(incoming.pass_scale, dtype=torch.float32, device=dev).unsqueeze(1).expand(3, sp2)
+        )
+        cm1 = (
+            existing.slot_calib_mask.to(dev)
+            if existing.slot_calib_mask is not None
+            else torch.full((sp1,), 0.0 if existing.post_conv_calibrated else 1.0, dtype=torch.float32, device=dev)
+        )
+        cm2 = (
+            incoming.slot_calib_mask.to(dev)
+            if incoming.slot_calib_mask is not None
+            else torch.full((sp2,), 0.0 if incoming.post_conv_calibrated else 1.0, dtype=torch.float32, device=dev)
+        )
+        rw_merged: torch.Tensor | None = None
+        rb_merged: torch.Tensor | None = None
+        rm_merged: torch.Tensor | None = None
+        if existing.router_weights is not None or incoming.router_weights is not None:
+            rw1 = existing.router_weights.to(dev) if existing.router_weights is not None else torch.zeros((sp1, d_mod), dtype=torch.float32, device=dev)
+            rw2 = incoming.router_weights.to(dev) if incoming.router_weights is not None else torch.zeros((sp2, d_mod), dtype=torch.float32, device=dev)
+            b1 = existing.router_biases.to(dev) if existing.router_biases is not None else torch.zeros((sp1,), dtype=torch.float32, device=dev)
+            b2 = incoming.router_biases.to(dev) if incoming.router_biases is not None else torch.zeros((sp2,), dtype=torch.float32, device=dev)
+            m1 = (
+                existing.router_slot_mask.to(dev)
+                if existing.router_slot_mask is not None
+                else torch.full((sp1,), 1.0 if existing.router_weights is not None else 0.0, dtype=torch.float32, device=dev)
+            )
+            m2 = (
+                incoming.router_slot_mask.to(dev)
+                if incoming.router_slot_mask is not None
+                else torch.full((sp2,), 1.0 if incoming.router_weights is not None else 0.0, dtype=torch.float32, device=dev)
+            )
+            rw_merged = torch.cat([rw1, rw2], dim=0)
+            rb_merged = torch.cat([b1, b2], dim=0)
+            rm_merged = torch.cat([m1, m2], dim=0)
+        return SoftcappedSwiGLUSidecar(
+            visit_step=incoming.visit_step,
+            w_gate=torch.cat([existing.w_gate, incoming.w_gate.to(dev)], dim=0),
+            w_up=torch.cat([existing.w_up, incoming.w_up.to(dev)], dim=0),
+            w_down=torch.cat([existing.w_down, incoming.w_down.to(dev)], dim=1),
+            gate_cap=existing.gate_cap,
+            up_cap=existing.up_cap,
+            pass_scale=DEFAULT_PASS_SCALE,
+            slot_pass_scales=torch.cat([sm1, sm2], dim=1),
+            router_weights=rw_merged,
+            router_biases=rb_merged,
+            router_slot_mask=rm_merged,
+            post_conv_calibrated=existing.post_conv_calibrated and incoming.post_conv_calibrated,
+            slot_calib_mask=torch.cat([cm1, cm2], dim=0),
+        )
+
     def mount_sidecar(self, bank_key: str, sidecar: SoftcappedSwiGLUSidecar) -> None:
         if not 0 <= sidecar.visit_step < self.topology.total_visit_steps:
             raise ValueError(
                 f"visit_step {sidecar.visit_step} out of range 0..{self.topology.total_visit_steps}"
             )
         if bank_key in ("__permanent_static__", "UnifiedStatic"):
-            self._permanent_static[sidecar.visit_step] = sidecar
+            existing_perm = self._permanent_static.get(sidecar.visit_step)
+            self._permanent_static[sidecar.visit_step] = (
+                sidecar
+                if existing_perm is None
+                else self._concat_disjoint_sidecars(existing_perm, sidecar)
+            )
             return
         canon = canonical_manifest_bank(bank_key)
         if canon == "Base":
@@ -1026,68 +1096,9 @@ class VisitStepSidecarBank:
         if canon.startswith("ExoRole:"):
             self._has_role_banks = True
         existing = self._by_bank.setdefault(canon, {}).get(sidecar.visit_step)
-        if existing is None:
-            self._by_bank[canon][sidecar.visit_step] = sidecar
-        else:
-            dev = existing.w_gate.device
-            d_mod = int(existing.w_gate.shape[1])
-            sp1, sp2 = int(existing.w_gate.shape[0]), int(sidecar.w_gate.shape[0])
-            sm1 = (
-                existing.slot_pass_scales.to(dev)
-                if existing.slot_pass_scales is not None
-                else torch.tensor(existing.pass_scale, dtype=torch.float32, device=dev).unsqueeze(1).expand(3, sp1)
-            )
-            sm2 = (
-                sidecar.slot_pass_scales.to(dev)
-                if sidecar.slot_pass_scales is not None
-                else torch.tensor(sidecar.pass_scale, dtype=torch.float32, device=dev).unsqueeze(1).expand(3, sp2)
-            )
-            cm1 = (
-                existing.slot_calib_mask.to(dev)
-                if existing.slot_calib_mask is not None
-                else torch.full((sp1,), 0.0 if existing.post_conv_calibrated else 1.0, dtype=torch.float32, device=dev)
-            )
-            cm2 = (
-                sidecar.slot_calib_mask.to(dev)
-                if sidecar.slot_calib_mask is not None
-                else torch.full((sp2,), 0.0 if sidecar.post_conv_calibrated else 1.0, dtype=torch.float32, device=dev)
-            )
-            rw_merged: torch.Tensor | None = None
-            rb_merged: torch.Tensor | None = None
-            rm_merged: torch.Tensor | None = None
-            if existing.router_weights is not None or sidecar.router_weights is not None:
-                rw1 = existing.router_weights.to(dev) if existing.router_weights is not None else torch.zeros((sp1, d_mod), dtype=torch.float32, device=dev)
-                rw2 = sidecar.router_weights.to(dev) if sidecar.router_weights is not None else torch.zeros((sp2, d_mod), dtype=torch.float32, device=dev)
-                b1 = existing.router_biases.to(dev) if existing.router_biases is not None else torch.zeros((sp1,), dtype=torch.float32, device=dev)
-                b2 = sidecar.router_biases.to(dev) if sidecar.router_biases is not None else torch.zeros((sp2,), dtype=torch.float32, device=dev)
-                m1 = (
-                    existing.router_slot_mask.to(dev)
-                    if existing.router_slot_mask is not None
-                    else torch.full((sp1,), 1.0 if existing.router_weights is not None else 0.0, dtype=torch.float32, device=dev)
-                )
-                m2 = (
-                    sidecar.router_slot_mask.to(dev)
-                    if sidecar.router_slot_mask is not None
-                    else torch.full((sp2,), 1.0 if sidecar.router_weights is not None else 0.0, dtype=torch.float32, device=dev)
-                )
-                rw_merged = torch.cat([rw1, rw2], dim=0)
-                rb_merged = torch.cat([b1, b2], dim=0)
-                rm_merged = torch.cat([m1, m2], dim=0)
-            self._by_bank[canon][sidecar.visit_step] = SoftcappedSwiGLUSidecar(
-                visit_step=sidecar.visit_step,
-                w_gate=torch.cat([existing.w_gate, sidecar.w_gate.to(dev)], dim=0),
-                w_up=torch.cat([existing.w_up, sidecar.w_up.to(dev)], dim=0),
-                w_down=torch.cat([existing.w_down, sidecar.w_down.to(dev)], dim=1),
-                gate_cap=existing.gate_cap,
-                up_cap=existing.up_cap,
-                pass_scale=DEFAULT_PASS_SCALE,
-                slot_pass_scales=torch.cat([sm1, sm2], dim=1),
-                router_weights=rw_merged,
-                router_biases=rb_merged,
-                router_slot_mask=rm_merged,
-                post_conv_calibrated=existing.post_conv_calibrated and sidecar.post_conv_calibrated,
-                slot_calib_mask=torch.cat([cm1, cm2], dim=0),
-            )
+        self._by_bank[canon][sidecar.visit_step] = (
+            sidecar if existing is None else self._concat_disjoint_sidecars(existing, sidecar)
+        )
 
     def to_device(self, device: Any) -> None:
         dev = torch.device(device)

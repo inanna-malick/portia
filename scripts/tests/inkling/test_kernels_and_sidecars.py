@@ -660,6 +660,71 @@ class InklingKernelsAndSidecarsTests(unittest.TestCase):
         diff = float((eng._kv_slots["routed_direct"].last_logits - step_res.logits_1d).abs().max().item())
         self.assertLess(diff, 1e-6)
 
+    def test_p1_3_permanent_static_disjoint_slots_concat_at_same_visit_step(self) -> None:
+        from worker_common.banks import INKLING_2_MINI_3PASS, LoopSiteKey, coord_to_visit_step
+
+        d_model = 64
+        g = torch.Generator(device="cpu").manual_seed(20261125)
+        wg_1 = torch.randn((1, d_model), generator=g, dtype=torch.float32) * 0.35
+        wu_1 = torch.randn((1, d_model), generator=g, dtype=torch.float32) * 0.35
+        wd_1 = torch.randn((d_model, 1), generator=g, dtype=torch.float32) * 0.25
+        wg_2 = torch.randn((2, d_model), generator=g, dtype=torch.float32) * 0.30
+        wu_2 = torch.randn((2, d_model), generator=g, dtype=torch.float32) * 0.30
+        wd_2 = torch.randn((d_model, 2), generator=g, dtype=torch.float32) * 0.20
+
+        entry_1 = {
+            "slot_lo": 32,
+            "slot_hi": 33,
+            "pass_scale": [1.0, 0.5, 1.0],
+            "w_gate": wg_1.tolist(),
+            "w_up": wu_1.tolist(),
+            "w_down": wd_1.tolist(),
+            "post_conv_calibrated": True,
+        }
+        entry_2 = {
+            "slot_lo": 33,
+            "slot_hi": 35,
+            "pass_scale": [0.25, 1.0, 0.75],
+            "w_gate": wg_2.tolist(),
+            "w_up": wu_2.tolist(),
+            "w_down": wd_2.tolist(),
+            "post_conv_calibrated": True,
+        }
+
+        def _make_perm_bank(entries: list[dict[str, object]]) -> VisitStepSidecarBank:
+            return VisitStepSidecarBank.from_cartridge_manifest(
+                {
+                    "model_id": "thinkingmachines/Inkling-2-Mini",
+                    "base_intermediate_size": 32,
+                    "widened_slots": 4,
+                    "banks": {},
+                    "permanent_static": {"17@2": entries},
+                },
+                d_model=d_model,
+                base_m=32,
+            )
+
+        sb_1 = _make_perm_bank([entry_1])
+        sb_2 = _make_perm_bank([entry_2])
+        sb_both = _make_perm_bank([entry_1, entry_2])
+
+        v_step = coord_to_visit_step(LoopSiteKey(layer=17, visit=2), INKLING_2_MINI_3PASS)
+        self.assertEqual(tuple(sb_both._permanent_static[v_step].w_gate.shape), (3, d_model))
+        self.assertEqual(tuple(sb_both._permanent_static[v_step].w_down.shape), (d_model, 3))
+
+        z_pre = torch.randn((2, 4, d_model), generator=g, dtype=torch.float32)
+        h_post = torch.randn((2, 4, d_model), generator=g, dtype=torch.float32)
+        out_1 = sb_1.apply_visit_step("Base", v_step, h_post, pre_mlp_input=z_pre)
+        out_2 = sb_2.apply_visit_step("Base", v_step, h_post, pre_mlp_input=z_pre)
+        out_both = sb_both.apply_visit_step("Base", v_step, h_post, pre_mlp_input=z_pre)
+
+        delta_1 = out_1 - h_post
+        delta_2 = out_2 - h_post
+        delta_both = out_both - h_post
+        self.assertGreater(float(delta_1.abs().max().item()), 1e-3)
+        self.assertGreater(float(delta_2.abs().max().item()), 1e-3)
+        self.assertLess(float((delta_both - (delta_1 + delta_2)).abs().max().item()), 1e-6)
+
 
 if __name__ == "__main__":
     unittest.main()

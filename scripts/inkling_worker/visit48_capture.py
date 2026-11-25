@@ -356,7 +356,11 @@ def capture_visit48_safetensors(
     from safetensors.torch import save_file
     import torch
 
-    from .kv_snapshots import create_inkling_loop_cache, enforce_no_record_past
+    from .kv_snapshots import (
+        coalesce_bank_token_pairs,
+        create_inkling_loop_cache,
+        enforce_no_record_past,
+    )
 
     out_path = Path(output_safetensors_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -397,7 +401,16 @@ def capture_visit48_safetensors(
     else:
         if not slot.session_token_ids:
             raise ValueError("capture_visit48_safetensors requires non-empty spans or existing session_token_ids")
-        norm_spans = [{"bank": "Base", "phase": None, "pen": None, "token_ids": list(slot.session_token_ids)}]
+        if len(getattr(slot, "session_token_banks", ())) == len(slot.session_token_ids):
+            norm_spans = [
+                {"bank": bank_key, "phase": None, "pen": None, "token_ids": chunk_ids}
+                for bank_key, chunk_ids in coalesce_bank_token_pairs(
+                    list(zip(slot.session_token_banks, slot.session_token_ids))
+                )
+            ]
+        else:
+            fallback_bank = getattr(slot, "role_bank", None) or "Base"
+            norm_spans = [{"bank": fallback_bank, "phase": None, "pen": None, "token_ids": list(slot.session_token_ids)}]
         work_cache = create_inkling_loop_cache(engine.text_config)
 
     all_token_ids = [t for sp in norm_spans for t in sp["token_ids"]]
@@ -414,9 +427,13 @@ def capture_visit48_safetensors(
     n_layers = int(cfg.num_hidden_layers)
     coda_first_visit = total_steps - (n_layers - loop_end)
     active_sb = (
-        slot.sidecar_override
-        if getattr(slot, "sidecar_override", None) is not None
-        else engine.sidecar_bank
+        engine._effective_sidecar_bank_for_slot(slot)
+        if hasattr(engine, "_effective_sidecar_bank_for_slot")
+        else (
+            slot.sidecar_override
+            if getattr(slot, "sidecar_override", None) is not None
+            else engine.sidecar_bank
+        )
     )
 
     pre_capture_base_cache = work_cache
