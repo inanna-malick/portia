@@ -21,12 +21,13 @@ use portia_compiler::inkling::{
 use portia_compiler::model_identity::{resolve_default_worker_python, INKLING_2_MINI_MODEL_ID};
 use portia_compiler::numerics::StateMatrix;
 use portia_compiler::wire::{WireSiteCartridgeManifestJson, WireVocabChannelPatchJson};
-use portia_core::coords::LoopSiteCoord;
+use portia_core::coords::{LoopSiteCoord, VisitStepIndex};
 use portia_core::exo::{
-    CaptureSpecManifest, HippocraticPreflightReport, ParquetSafetensorsBundlePaths,
-    PatchEvalArmWeights, PatchEvalSpecManifest, PatchEvalTargetSpec, INKLING_UNPADDED_VOCAB_SIZE,
+    CaptureSpecManifest, D1ExperimentArm, HippocraticPreflightReport,
+    ParquetSafetensorsBundlePaths, PatchEvalArmWeights, PatchEvalSpecManifest,
+    PatchEvalTargetSpec, INKLING_UNPADDED_VOCAB_SIZE,
 };
-use portia_core::CartridgeBank;
+use portia_core::{CartridgeBank, NonBaseCartridgeBank, RecurrentLoopTopology};
 use portia_runtime::HttpBlobClient;
 use safetensors_surgeon::inkling::{
     patch_inkling_tokenizer_dir, AlcoveRouterBiasGate, InklingDormantAlcoveSpec,
@@ -38,6 +39,87 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
+
+/// Parse `--target-visit-step` into a bounds-checked [`VisitStepIndex`] (`< 48` on `Inkling-2-Mini`).
+pub fn parse_inkling_visit_step(raw: &str) -> std::result::Result<VisitStepIndex, String> {
+    let step: usize = raw
+        .trim()
+        .parse()
+        .map_err(|e| format!("invalid --target-visit-step {raw:?}: {e}"))?;
+    let total = RecurrentLoopTopology::INKLING_2_MINI_3PASS.total_visit_steps();
+    if step >= total {
+        return Err(format!(
+            "--target-visit-step {step} out of range for Inkling-2-Mini (expected 0..{total})"
+        ));
+    }
+    Ok(VisitStepIndex::new(step))
+}
+
+/// Mutually-exclusive lab execution backend (`--worker-url <HTTP>` vs `--checkpoint-dir <DIR>`),
+/// rejecting both-present and both-missing combinations at the CLI boundary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InklingLabBackend {
+    ResidentWorkerHttp { url: String },
+    LocalCheckpoint { dir: PathBuf },
+}
+
+impl InklingLabBackend {
+    pub fn try_from_cli(
+        checkpoint_dir: Option<PathBuf>,
+        worker_url: Option<String>,
+    ) -> Result<Self> {
+        let clean_url = worker_url
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        match (checkpoint_dir, clean_url) {
+            (Some(_), Some(_)) => bail!(
+                "conflicting Inkling lab backend flags: pass either `--checkpoint-dir <DIR>` or `--worker-url <URL>`, not both"
+            ),
+            (None, None) => bail!(
+                "missing Inkling lab backend: pass either `--checkpoint-dir <DIR>` or `--worker-url <URL>`"
+            ),
+            (None, Some(url)) => {
+                if !(url.starts_with("http://") || url.starts_with("https://")) {
+                    bail!("--worker-url must start with http:// or https://, got {url:?}");
+                }
+                Ok(Self::ResidentWorkerHttp { url })
+            }
+            (Some(dir), None) => Ok(Self::LocalCheckpoint { dir }),
+        }
+    }
+}
+
+/// Explicit outcome of optional `14`-token `Exo` ISA `tokenizer.json` surgery during alcove patching.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", content = "rewritten_tokens", rename_all = "snake_case")]
+pub enum TokenizerPatchOutcome {
+    Skipped,
+    Rewritten(RewrittenSpecialTokens),
+}
+
+impl TokenizerPatchOutcome {
+    #[must_use]
+    pub const fn rewritten_tokens(&self) -> Option<&RewrittenSpecialTokens> {
+        match self {
+            Self::Skipped => None,
+            Self::Rewritten(tokens) => Some(tokens),
+        }
+    }
+}
+
+/// Named receipt returned by [`run_inkling_patch_alcoves`] (eliminating `(PatchReceipt, Option<...>)` tuples).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AlcovePatchReceipt {
+    pub patch: PatchReceipt,
+    pub tokenizer: TokenizerPatchOutcome,
+}
+
+/// Named receipt returned by [`run_inkling_patch_alcoves_from_d1_bundle`].
+#[derive(Debug, Clone)]
+pub struct D1AlcovePatchReceipt {
+    pub patch: AlcovePatchReceipt,
+    pub compiled: CompiledD1AlcoveBundleOutput,
+}
 
 /// Sub-actions under `portia-cli inkling`.
 #[derive(Debug, Clone, Subcommand)]
@@ -97,12 +179,12 @@ pub enum InklingSubcommand {
         /// Optional `inkling_skeleton.safetensors` path used for `ShortConv`, causal `BlockAttnRes` reader nullspace, `TopKRouter` competition, and `15`-token `vocab_patches`.
         #[arg(long)]
         skeleton_safetensors: Option<PathBuf>,
-        /// Target sidecar bank wire key when compiling from a `lab-capture` bundle (defaults to `OrientTrunk`).
+        /// Target sidecar bank wire key when compiling from a `lab-capture` bundle (defaults to `OrientTrunk`; `Base` rejected at CLI door).
         #[arg(long, default_value = "OrientTrunk")]
-        target_bank: String,
-        /// Optional target `visit_step` (`10..47`) when compiling from a `lab-capture` bundle (defaults to `47` / `L23` when present).
-        #[arg(long)]
-        target_visit_step: Option<usize>,
+        target_bank: NonBaseCartridgeBank,
+        /// Optional target `visit_step` (`0..48`) when compiling from a `lab-capture` bundle (defaults to `47` / `L23` when present).
+        #[arg(long, value_parser = parse_inkling_visit_step)]
+        target_visit_step: Option<VisitStepIndex>,
         /// Skip compiling `15`-token `Exo` `vocab_patches` when compiling from a `D1` bundle.
         #[arg(long, default_value_t = false)]
         no_vocab_isa: bool,
@@ -135,7 +217,7 @@ pub enum InklingSubcommand {
     /// Run the `10`-habitat Hippocratic preflight (`KL_H <= 1e-3` nats + hard `0/113` `DeepSWE` repo-slug firewall) and emit `HippocraticPreflightReport` JSON.
     #[command(name = "hippocratic-preflight")]
     HippocraticPreflight {
-        #[arg(long, required_unless_present = "worker_url")]
+        #[arg(long, required_unless_present = "worker_url", conflicts_with = "worker_url")]
         checkpoint_dir: Option<PathBuf>,
         /// Optional resident HTTP worker URL (`http://host:18880`) executing `/lab/hippocratic` over `/blobs/{sha256}`.
         #[arg(long)]
@@ -164,7 +246,7 @@ pub enum InklingSubcommand {
     /// Ticket 1 (`CaptureSpec`): run `0`-hook rollout & `5`-hinge `48`-visit forward harvest into `{anchors, expert_fires, attn_spans}.parquet ⋈ states.safetensors`.
     #[command(name = "lab-capture")]
     LabCapture {
-        #[arg(long, required_unless_present = "worker_url")]
+        #[arg(long, required_unless_present = "worker_url", conflicts_with = "worker_url")]
         checkpoint_dir: Option<PathBuf>,
         /// Optional resident HTTP worker URL (`http://host:18880`) executing `/lab/capture` and streaming `bundle_blobs` back via `/blobs/{sha256}`.
         #[arg(long)]
@@ -175,15 +257,15 @@ pub enum InklingSubcommand {
         cartridge_json: Option<PathBuf>,
         #[arg(long)]
         out_dir: Option<PathBuf>,
-        #[arg(long, default_value = "stock")]
-        arm: String,
+        #[arg(long, default_value_t = D1ExperimentArm::Stock)]
+        arm: D1ExperimentArm,
         #[arg(long, default_value = "capture_v2_3")]
         run_id: String,
     },
     /// Ticket 2 (`PatchEvalSpec`): evaluate `stock` vs `sham` vs `patch` arms via `0`-hook `InMemorySafetensorsOverlayGuard` (`max|W_restored - W_orig| == 0.0`).
     #[command(name = "lab-eval-patch")]
     LabEvalPatch {
-        #[arg(long, required_unless_present = "worker_url")]
+        #[arg(long, required_unless_present = "worker_url", conflicts_with = "worker_url")]
         checkpoint_dir: Option<PathBuf>,
         /// Optional resident HTTP worker URL (`http://host:18880`) executing `/lab/eval_patch` over `/blobs/{sha256}`.
         #[arg(long)]
@@ -283,14 +365,14 @@ pub fn canonical_exo_isa_rewrite_specs() -> Result<Vec<SpecialTokenRewriteSpec>>
     canonical_exo_isa_tokenizer_rewrite_specs().map_err(Into::into)
 }
 
-/// Execute `portia-cli inkling patch-alcoves` programmatically and return `(PatchReceipt, Option<RewrittenSpecialTokens>)`.
+/// Execute `portia-cli inkling patch-alcoves` programmatically and return [`AlcovePatchReceipt`].
 pub fn run_inkling_patch_alcoves(
     checkpoint_dir: &Path,
     spec_json: &Path,
     out_dir: &Path,
     copy_unmodified_shards: bool,
     patch_exo_tokenizer: bool,
-) -> Result<(PatchReceipt, Option<RewrittenSpecialTokens>)> {
+) -> Result<AlcovePatchReceipt> {
     verify_exo_isa_in_bounds().context("Exo ISA bounds verification failed")?;
     let raw_spec = std::fs::read_to_string(spec_json)
         .with_context(|| format!("failed reading {}", spec_json.display()))?;
@@ -320,20 +402,19 @@ pub fn run_inkling_patch_alcoves(
     let patch_plan = alcove_plan
         .into_patch_plan(checkpoint_dir)
         .context("InklingAlcovePatchPlan::into_patch_plan failed")?;
-    let receipt = apply_checkpoint_patch(checkpoint_dir, out_dir, &patch_plan)
+    let patch = apply_checkpoint_patch(checkpoint_dir, out_dir, &patch_plan)
         .context("safetensors-surgeon apply_checkpoint_patch failed")?;
 
-    let rewritten_toks = if patch_exo_tokenizer {
+    let tokenizer = if patch_exo_tokenizer {
         let specs = canonical_exo_isa_rewrite_specs()?;
-        Some(
-            patch_inkling_tokenizer_dir(out_dir, out_dir, &specs)
-                .context("patch_inkling_tokenizer_dir on exported checkpoint failed")?,
-        )
+        let rewritten = patch_inkling_tokenizer_dir(out_dir, out_dir, &specs)
+            .context("patch_inkling_tokenizer_dir on exported checkpoint failed")?;
+        TokenizerPatchOutcome::Rewritten(rewritten)
     } else {
-        None
+        TokenizerPatchOutcome::Skipped
     };
 
-    Ok((receipt, rewritten_toks))
+    Ok(AlcovePatchReceipt { patch, tokenizer })
 }
 
 /// Default nullspace cosine tolerance for `f32`-serialized wire manifests / alcove specs (`~1.19e-7` `f32` rounding).
@@ -538,7 +619,7 @@ pub fn build_local_lab_capture_py_args(
     checkpoint_dir: &Path,
     spec_json: &Path,
     target_out: &Path,
-    arm: &str,
+    arm: D1ExperimentArm,
     run_id: &str,
     cartridge_json: Option<&Path>,
 ) -> Vec<String> {
@@ -551,7 +632,7 @@ pub fn build_local_lab_capture_py_args(
         "--out-dir".to_string(),
         target_out.display().to_string(),
         "--arm".to_string(),
-        arm.to_string(),
+        arm.as_str().to_string(),
         "--run-id".to_string(),
         run_id.to_string(),
     ];
@@ -583,15 +664,19 @@ fn inspect_d1_bundle_and_mmap_states(
 pub fn run_inkling_compile_d1_bundle(
     bundle_dir: &Path,
     skeleton_safetensors: Option<&Path>,
-    target_bank: &str,
-    target_visit_step: Option<usize>,
+    target_bank: NonBaseCartridgeBank,
+    target_visit_step: Option<VisitStepIndex>,
     compile_vocab_isa: bool,
     compile_role_obligations: bool,
 ) -> Result<CompiledD1BundleOutput> {
-    let bank = CartridgeBank::from_wire_key(target_bank)
-        .with_context(|| format!("unrecognized --target-bank wire key {target_bank:?}"))?;
-    if matches!(bank, CartridgeBank::Base) {
-        bail!("--target-bank cannot be `Base`; choose e.g. `OrientTrunk` or `ExoPayload:edit`");
+    let total_steps = RecurrentLoopTopology::INKLING_2_MINI_3PASS.total_visit_steps();
+    if let Some(step) = target_visit_step {
+        if step.get() >= total_steps {
+            bail!(
+                "--target-visit-step {} out of range for Inkling-2-Mini (expected 0..{total_steps})",
+                step.get()
+            );
+        }
     }
     let (anchors, states) = inspect_d1_bundle_and_mmap_states(bundle_dir)?;
     let skeleton = match skeleton_safetensors {
@@ -602,8 +687,8 @@ pub fn run_inkling_compile_d1_bundle(
         None => None,
     };
     let opts = D1BundleCompileOptions {
-        target_bank: bank,
-        target_visit_step,
+        target_bank: target_bank.as_cartridge_bank(),
+        target_visit_step: target_visit_step.map(VisitStepIndex::get),
         compile_vocab_isa,
         compile_role_obligations,
         ..D1BundleCompileOptions::default()
@@ -622,11 +707,7 @@ pub fn run_inkling_patch_alcoves_from_d1_bundle(
     out_dir: &Path,
     copy_unmodified_shards: bool,
     patch_exo_tokenizer: bool,
-) -> Result<(
-    PatchReceipt,
-    Option<RewrittenSpecialTokens>,
-    CompiledD1AlcoveBundleOutput,
-)> {
+) -> Result<D1AlcovePatchReceipt> {
     verify_exo_isa_in_bounds().context("Exo ISA bounds verification failed")?;
     let (anchors, states) = inspect_d1_bundle_and_mmap_states(bundle_dir)?;
 
@@ -679,20 +760,22 @@ pub fn run_inkling_patch_alcoves_from_d1_bundle(
         .clone()
         .into_patch_plan(checkpoint_dir)
         .context("InklingAlcovePatchPlan::into_patch_plan failed")?;
-    let receipt = apply_checkpoint_patch(checkpoint_dir, out_dir, &patch_plan)
+    let patch = apply_checkpoint_patch(checkpoint_dir, out_dir, &patch_plan)
         .context("safetensors-surgeon apply_checkpoint_patch failed")?;
 
-    let rewritten_toks = if patch_exo_tokenizer {
+    let tokenizer = if patch_exo_tokenizer {
         let specs = canonical_exo_isa_rewrite_specs()?;
-        Some(
-            patch_inkling_tokenizer_dir(out_dir, out_dir, &specs)
-                .context("patch_inkling_tokenizer_dir on exported checkpoint failed")?,
-        )
+        let rewritten = patch_inkling_tokenizer_dir(out_dir, out_dir, &specs)
+            .context("patch_inkling_tokenizer_dir on exported checkpoint failed")?;
+        TokenizerPatchOutcome::Rewritten(rewritten)
     } else {
-        None
+        TokenizerPatchOutcome::Skipped
     };
 
-    Ok((receipt, rewritten_toks, compiled))
+    Ok(D1AlcovePatchReceipt {
+        patch: AlcovePatchReceipt { patch, tokenizer },
+        compiled,
+    })
 }
 
 pub fn verify_bundle_files_exist(bundle_dir: &Path) -> Result<ParquetSafetensorsBundlePaths> {
@@ -828,7 +911,7 @@ pub fn run_remote_lab_capture(
     spec_json: &Path,
     cartridge_json: Option<&Path>,
     out_dir: Option<PathBuf>,
-    arm: &str,
+    arm: D1ExperimentArm,
     run_id: &str,
 ) -> Result<(ParquetSafetensorsBundlePaths, serde_json::Value)> {
     let raw_spec = std::fs::read_to_string(spec_json)
@@ -858,7 +941,7 @@ pub fn run_remote_lab_capture(
 
     let mut payload = serde_json::json!({
         "spec": spec_wire,
-        "arm": arm,
+        "arm": arm.as_str(),
         "run_id": run_id,
     });
     if let Some(cart_p) = cartridge_json.or(embedded_cart_path.as_deref()) {
@@ -1060,7 +1143,7 @@ pub fn inkling_subcommand(action: InklingSubcommand) -> Result<()> {
                     bail!("`patch-alcoves` requires either `--spec-json <FILE>` or `--bundle-dir <DIR>`")
                 }
                 (Some(s_path), None) => {
-                    let (receipt, rewritten_toks) = run_inkling_patch_alcoves(
+                    let outcome = run_inkling_patch_alcoves(
                         &checkpoint_dir,
                         &s_path,
                         &out_dir,
@@ -1072,32 +1155,31 @@ pub fn inkling_subcommand(action: InklingSubcommand) -> Result<()> {
                         serde_json::to_string_pretty(&serde_json::json!({
                             "ok": true,
                             "out_dir": out_dir,
-                            "patch_receipt": receipt,
-                            "rewritten_tokens": rewritten_toks,
+                            "patch_receipt": outcome.patch,
+                            "rewritten_tokens": outcome.tokenizer.rewritten_tokens(),
                         }))?
                     );
                 }
                 (None, Some(b_dir)) => {
-                    let (receipt, rewritten_toks, compiled) =
-                        run_inkling_patch_alcoves_from_d1_bundle(
-                            &checkpoint_dir,
-                            &b_dir,
-                            skeleton_safetensors.as_deref(),
-                            l23_geodesic_antitilt,
-                            &out_dir,
-                            copy_unmodified_shards,
-                            patch_exo_tokenizer,
-                        )?;
+                    let outcome = run_inkling_patch_alcoves_from_d1_bundle(
+                        &checkpoint_dir,
+                        &b_dir,
+                        skeleton_safetensors.as_deref(),
+                        l23_geodesic_antitilt,
+                        &out_dir,
+                        copy_unmodified_shards,
+                        patch_exo_tokenizer,
+                    )?;
                     println!(
                         "{}",
                         serde_json::to_string_pretty(&serde_json::json!({
                             "ok": true,
                             "out_dir": out_dir,
-                            "patch_receipt": receipt,
-                            "rewritten_tokens": rewritten_toks,
-                            "layer_audits": compiled.layer_audits,
-                            "l23_antitilt_receipt": compiled.l23_antitilt_receipt,
-                            "skeleton_simulation_passed": compiled.skeleton_simulation.passed,
+                            "patch_receipt": outcome.patch.patch,
+                            "rewritten_tokens": outcome.patch.tokenizer.rewritten_tokens(),
+                            "layer_audits": outcome.compiled.layer_audits,
+                            "l23_antitilt_receipt": outcome.compiled.l23_antitilt_receipt,
+                            "skeleton_simulation_passed": outcome.compiled.skeleton_simulation.passed,
                         }))?
                     );
                 }
@@ -1131,7 +1213,7 @@ pub fn inkling_subcommand(action: InklingSubcommand) -> Result<()> {
                 let d1_out = run_inkling_compile_d1_bundle(
                     &bdir,
                     skeleton_safetensors.as_deref(),
-                    &target_bank,
+                    target_bank,
                     target_visit_step,
                     !no_vocab_isa,
                     compile_role_obligations,
@@ -1307,64 +1389,65 @@ pub fn inkling_subcommand(action: InklingSubcommand) -> Result<()> {
             effort,
             seed,
         } => {
-            let report = if let Some(url) = worker_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                if patched_checkpoint_dir.is_some() {
-                    bail!("`--patched-checkpoint-dir` cannot be combined with `--worker-url`; pass `--patch-safetensors` or `--cartridge-json` instead");
+            let backend = InklingLabBackend::try_from_cli(checkpoint_dir, worker_url)?;
+            let report = match backend {
+                InklingLabBackend::ResidentWorkerHttp { url } => {
+                    if patched_checkpoint_dir.is_some() {
+                        bail!("`--patched-checkpoint-dir` cannot be combined with `--worker-url`; pass `--patch-safetensors` or `--cartridge-json` instead");
+                    }
+                    run_remote_hippocratic_preflight(
+                        &url,
+                        patch_safetensors.as_deref(),
+                        is_delta,
+                        cartridge_json.as_deref(),
+                        out_json.as_deref(),
+                        kl_budget_nats,
+                        prompts_per_habitat,
+                        max_new_tokens,
+                        effort,
+                        seed,
+                    )?
                 }
-                run_remote_hippocratic_preflight(
-                    url,
-                    patch_safetensors.as_deref(),
-                    is_delta,
-                    cartridge_json.as_deref(),
-                    out_json.as_deref(),
-                    kl_budget_nats,
-                    prompts_per_habitat,
-                    max_new_tokens,
-                    effort,
-                    seed,
-                )?
-            } else {
-                let ckpt = checkpoint_dir.context(
-                    "`hippocratic-preflight` requires either `--checkpoint-dir <DIR>` or `--worker-url <URL>`",
-                )?;
-                let mut py_args = vec![
-                    "hippocratic".to_string(),
-                    "--checkpoint-dir".to_string(),
-                    ckpt.display().to_string(),
-                    "--kl-budget-nats".to_string(),
-                    kl_budget_nats.to_string(),
-                    "--prompts-per-habitat".to_string(),
-                    prompts_per_habitat.to_string(),
-                    "--max-new-tokens".to_string(),
-                    max_new_tokens.to_string(),
-                    "--effort".to_string(),
-                    effort.to_string(),
-                    "--seed".to_string(),
-                    seed.to_string(),
-                ];
-                if let Some(ref p) = patch_safetensors {
-                    py_args.push("--patch-safetensors".to_string());
-                    py_args.push(p.display().to_string());
-                }
-                if is_delta {
-                    py_args.push("--is-delta".to_string());
-                }
-                if let Some(ref c) = cartridge_json {
-                    py_args.push("--cartridge-json".to_string());
-                    py_args.push(c.display().to_string());
-                }
-                if let Some(ref pcd) = patched_checkpoint_dir {
-                    py_args.push("--patched-checkpoint-dir".to_string());
-                    py_args.push(pcd.display().to_string());
-                }
-                if let Some(ref oj) = out_json {
-                    py_args.push("--out-json".to_string());
-                    py_args.push(oj.display().to_string());
-                }
+                InklingLabBackend::LocalCheckpoint { dir: ckpt } => {
+                    let mut py_args = vec![
+                        "hippocratic".to_string(),
+                        "--checkpoint-dir".to_string(),
+                        ckpt.display().to_string(),
+                        "--kl-budget-nats".to_string(),
+                        kl_budget_nats.to_string(),
+                        "--prompts-per-habitat".to_string(),
+                        prompts_per_habitat.to_string(),
+                        "--max-new-tokens".to_string(),
+                        max_new_tokens.to_string(),
+                        "--effort".to_string(),
+                        effort.to_string(),
+                        "--seed".to_string(),
+                        seed.to_string(),
+                    ];
+                    if let Some(ref p) = patch_safetensors {
+                        py_args.push("--patch-safetensors".to_string());
+                        py_args.push(p.display().to_string());
+                    }
+                    if is_delta {
+                        py_args.push("--is-delta".to_string());
+                    }
+                    if let Some(ref c) = cartridge_json {
+                        py_args.push("--cartridge-json".to_string());
+                        py_args.push(c.display().to_string());
+                    }
+                    if let Some(ref pcd) = patched_checkpoint_dir {
+                        py_args.push("--patched-checkpoint-dir".to_string());
+                        py_args.push(pcd.display().to_string());
+                    }
+                    if let Some(ref oj) = out_json {
+                        py_args.push("--out-json".to_string());
+                        py_args.push(oj.display().to_string());
+                    }
 
-                let stdout = invoke_inkling_lab_python(&py_args)?;
-                serde_json::from_str(&stdout)
-                    .context("invalid HippocraticPreflightReport JSON emitted by inkling_lab")?
+                    let stdout = invoke_inkling_lab_python(&py_args)?;
+                    serde_json::from_str(&stdout)
+                        .context("invalid HippocraticPreflightReport JSON emitted by inkling_lab")?
+                }
             };
             println!("{}", serde_json::to_string_pretty(&report)?);
             if !report.passed {
@@ -1384,14 +1467,14 @@ pub fn inkling_subcommand(action: InklingSubcommand) -> Result<()> {
             out_dir,
             arm,
             run_id,
-        } => {
-            if let Some(url) = worker_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        } => match InklingLabBackend::try_from_cli(checkpoint_dir, worker_url)? {
+            InklingLabBackend::ResidentWorkerHttp { url } => {
                 let (bundle_paths, worker_receipt) = run_remote_lab_capture(
-                    url,
+                    &url,
                     &spec_json,
                     cartridge_json.as_deref(),
                     out_dir,
-                    &arm,
+                    arm,
                     &run_id,
                 )?;
                 println!(
@@ -1402,96 +1485,97 @@ pub fn inkling_subcommand(action: InklingSubcommand) -> Result<()> {
                         "worker_receipt": worker_receipt,
                     }))?
                 );
-                return Ok(());
+                Ok(())
             }
+            InklingLabBackend::LocalCheckpoint { dir: ckpt } => {
+                let raw_spec = std::fs::read_to_string(&spec_json)
+                    .with_context(|| format!("failed reading {}", spec_json.display()))?;
+                let parsed_spec: CaptureSpecManifest = serde_json::from_str(&raw_spec)
+                    .with_context(|| {
+                        format!(
+                            "invalid CaptureSpecManifest JSON in {}",
+                            spec_json.display()
+                        )
+                    })?;
+                let target_out = out_dir.unwrap_or_else(|| parsed_spec.out_dir.clone());
 
-            let ckpt = checkpoint_dir.context(
-                "`lab-capture` requires either `--checkpoint-dir <DIR>` or `--worker-url <URL>`",
-            )?;
-            let raw_spec = std::fs::read_to_string(&spec_json)
-                .with_context(|| format!("failed reading {}", spec_json.display()))?;
-            let parsed_spec: CaptureSpecManifest = serde_json::from_str(&raw_spec)
-                .with_context(|| format!("invalid CaptureSpecManifest JSON in {}", spec_json.display()))?;
-            let target_out = out_dir.unwrap_or_else(|| parsed_spec.out_dir.clone());
-
-            let py_args = build_local_lab_capture_py_args(
-                &ckpt,
-                &spec_json,
-                &target_out,
-                &arm,
-                &run_id,
-                cartridge_json.as_deref(),
-            );
-            let stdout = invoke_inkling_lab_python(&py_args)?;
-            let bundle_paths = verify_bundle_files_exist(&target_out)?;
-            let py_json: serde_json::Value = serde_json::from_str(&stdout)
-                .context("invalid JSON emitted by inkling_lab capture")?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "ok": true,
-                    "bundle_paths": bundle_paths,
-                    "worker_receipt": py_json,
-                }))?
-            );
-            Ok(())
-        }
+                let py_args = build_local_lab_capture_py_args(
+                    &ckpt,
+                    &spec_json,
+                    &target_out,
+                    arm,
+                    &run_id,
+                    cartridge_json.as_deref(),
+                );
+                let stdout = invoke_inkling_lab_python(&py_args)?;
+                let bundle_paths = verify_bundle_files_exist(&target_out)?;
+                let py_json: serde_json::Value = serde_json::from_str(&stdout)
+                    .context("invalid JSON emitted by inkling_lab capture")?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ok": true,
+                        "bundle_paths": bundle_paths,
+                        "worker_receipt": py_json,
+                    }))?
+                );
+                Ok(())
+            }
+        },
         InklingSubcommand::LabEvalPatch {
             checkpoint_dir,
             worker_url,
             spec_json,
             out_dir,
             run_id,
-        } => {
-            if let Some(url) = worker_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                let remote_report = run_remote_lab_eval_patch(url, &spec_json, out_dir, &run_id)?;
+        } => match InklingLabBackend::try_from_cli(checkpoint_dir, worker_url)? {
+            InklingLabBackend::ResidentWorkerHttp { url } => {
+                let remote_report = run_remote_lab_eval_patch(&url, &spec_json, out_dir, &run_id)?;
                 println!("{}", serde_json::to_string_pretty(&remote_report)?);
-                return Ok(());
+                Ok(())
             }
+            InklingLabBackend::LocalCheckpoint { dir: ckpt } => {
+                let raw_spec = std::fs::read_to_string(&spec_json)
+                    .with_context(|| format!("failed reading {}", spec_json.display()))?;
+                let parsed_spec: PatchEvalSpecManifest = serde_json::from_str(&raw_spec)
+                    .with_context(|| {
+                        format!(
+                            "invalid PatchEvalSpecManifest JSON in {}",
+                            spec_json.display()
+                        )
+                    })?;
+                if matches!(
+                    parsed_spec.tasks_or_prompts,
+                    PatchEvalTargetSpec::GymTasks { .. }
+                ) {
+                    bail!(
+                        "standalone `portia-cli inkling lab-eval-patch` supports only `prompts` targets; run containerized `gym_tasks` evaluations via `portia-lab gym`"
+                    );
+                }
+                let target_out = out_dir.or_else(|| parsed_spec.out_dir.clone());
 
-            let ckpt = checkpoint_dir.context(
-                "`lab-eval-patch` requires either `--checkpoint-dir <DIR>` or `--worker-url <URL>`",
-            )?;
-            let raw_spec = std::fs::read_to_string(&spec_json)
-                .with_context(|| format!("failed reading {}", spec_json.display()))?;
-            let parsed_spec: PatchEvalSpecManifest = serde_json::from_str(&raw_spec)
-                .with_context(|| {
-                    format!(
-                        "invalid PatchEvalSpecManifest JSON in {}",
-                        spec_json.display()
-                    )
-                })?;
-            if matches!(
-                parsed_spec.tasks_or_prompts,
-                PatchEvalTargetSpec::GymTasks { .. }
-            ) {
-                bail!(
-                    "standalone `portia-cli inkling lab-eval-patch` supports only `prompts` targets; run containerized `gym_tasks` evaluations via `portia-lab gym`"
-                );
+                let mut py_args = vec![
+                    "eval-patch".to_string(),
+                    "--checkpoint-dir".to_string(),
+                    ckpt.display().to_string(),
+                    "--spec".to_string(),
+                    spec_json.display().to_string(),
+                    "--run-id".to_string(),
+                    run_id,
+                ];
+                if let Some(ref td) = target_out {
+                    py_args.push("--out-dir".to_string());
+                    py_args.push(td.display().to_string());
+                }
+                let stdout = invoke_inkling_lab_python(&py_args)?;
+                if let Some(ref td) = target_out {
+                    let _ = verify_bundle_files_exist(td)?;
+                }
+                let py_json: serde_json::Value = serde_json::from_str(&stdout)
+                    .context("invalid JSON emitted by inkling_lab eval-patch")?;
+                println!("{}", serde_json::to_string_pretty(&py_json)?);
+                Ok(())
             }
-            let target_out = out_dir.or_else(|| parsed_spec.out_dir.clone());
-
-            let mut py_args = vec![
-                "eval-patch".to_string(),
-                "--checkpoint-dir".to_string(),
-                ckpt.display().to_string(),
-                "--spec".to_string(),
-                spec_json.display().to_string(),
-                "--run-id".to_string(),
-                run_id,
-            ];
-            if let Some(ref td) = target_out {
-                py_args.push("--out-dir".to_string());
-                py_args.push(td.display().to_string());
-            }
-            let stdout = invoke_inkling_lab_python(&py_args)?;
-            if let Some(ref td) = target_out {
-                let _ = verify_bundle_files_exist(td)?;
-            }
-            let py_json: serde_json::Value =
-                serde_json::from_str(&stdout).context("invalid JSON emitted by inkling_lab eval-patch")?;
-            println!("{}", serde_json::to_string_pretty(&py_json)?);
-            Ok(())
-        }
+        },
     }
 }

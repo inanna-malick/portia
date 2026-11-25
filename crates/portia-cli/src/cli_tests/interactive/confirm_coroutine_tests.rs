@@ -105,8 +105,11 @@ fn universal_write_confirmation_and_yolo_bypass_across_driver_and_tui() {
     assert_eq!(driver.db_version(), 1);
 
     // Enabling `--yolo` transitions Mode::Write to AutoContinueDb:
-    driver.set_yolo(true);
-    let tui_yolo = tui_state.with_yolo(true);
+    let yolo_policy = portia_core::SessionWritePolicy::YoloWrites {
+        max_write_rows: std::num::NonZeroUsize::new(5).unwrap(),
+    };
+    driver.set_write_policy(yolo_policy).unwrap();
+    let tui_yolo = tui_state.with_write_policy(yolo_policy);
     assert_eq!(
         driver.classify_step_effect(
             Mode::Write,

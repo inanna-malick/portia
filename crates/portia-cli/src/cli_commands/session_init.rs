@@ -5,8 +5,9 @@ use crate::driver::LiveSqlSessionDriver;
 use crate::model_identity::{normalize_model_identifier, WorkerLaunchOptions};
 use crate::worker::{resolve_default_cartridge_label_for_model, StdioQwenWorkerClient};
 use anyhow::Result;
-use portia_rpc::open_rpc_session_driver;
-use portia_sql::{DbAccessMode, RedactedDbDisplay};
+use portia_core::{CartridgeRequestSpec, SessionWritePolicy, WorkerEndpointSpec};
+use portia_rpc::open_rpc_session_driver_with_policy;
+use portia_sql::RedactedDbDisplay;
 
 pub use portia_runtime::spawn_configured_worker;
 
@@ -16,8 +17,7 @@ pub(in crate::cli_commands) struct HeadlessSqlSession {
     pub redacted_db: RedactedDbDisplay,
     pub normalized_model: String,
     pub cartridge_label: String,
-    pub read_only: bool,
-    pub yolo: bool,
+    pub write_policy: SessionWritePolicy,
     pub max_turns: usize,
     pub ask_reply: Option<String>,
 }
@@ -26,44 +26,47 @@ pub(in crate::cli_commands) fn init_headless_sql_worker_session(
     db: &str,
     runtime: WorkerRuntimeArgs,
 ) -> Result<HeadlessSqlSession> {
+    let write_policy = runtime.parse_write_policy()?;
     let WorkerRuntimeArgs {
         model,
         isolate_copy,
-        read_only,
-        yolo,
+        read_only: _,
+        yolo: _,
         model_family,
         allow_cartridge_model_mismatch,
         cartridge,
         worker_cmd,
         max_turns,
-        max_write_rows,
+        max_write_rows: _,
         ask_reply,
         trace_jsonl,
     } = runtime;
+    let cartridge_spec = CartridgeRequestSpec::from_optional_cli_path(cartridge.as_deref());
+    let endpoint_spec = WorkerEndpointSpec::try_from_cli(None, worker_cmd.as_deref())?;
+    let worker_cmd_arg = match &endpoint_spec {
+        WorkerEndpointSpec::ManagedLocalStdio => None,
+        WorkerEndpointSpec::CustomShellStdio(cmd) | WorkerEndpointSpec::ResidentHttp(cmd) => {
+            Some(cmd.as_str())
+        }
+    };
     let normalized_model = normalize_model_identifier(&model);
     let launch_options = WorkerLaunchOptions {
         model_family,
         allow_cartridge_model_mismatch,
         trace_jsonl,
     };
-    let access = if read_only {
-        DbAccessMode::ReadOnly
-    } else {
-        DbAccessMode::ReadWrite { max_write_rows }
-    };
-    let mut driver = open_rpc_session_driver(db, isolate_copy, access)?;
-    if yolo && !read_only {
-        driver.set_yolo(true);
-    }
+    let driver = open_rpc_session_driver_with_policy(db, isolate_copy, write_policy)?;
     let redacted_db = driver.backend().working_db_display().clone();
-    let cartridge_label =
-        resolve_default_cartridge_label_for_model(&normalized_model, cartridge.as_deref());
+    let cartridge_label = resolve_default_cartridge_label_for_model(
+        &normalized_model,
+        cartridge_spec.as_sentinel_or_path(),
+    );
     let worker = spawn_configured_worker(
         &normalized_model,
-        cartridge.as_deref(),
-        worker_cmd.as_deref(),
+        cartridge_spec.as_sentinel_or_path(),
+        worker_cmd_arg,
         &cartridge_label,
-        read_only,
+        write_policy.is_read_only(),
         &launch_options,
     )?;
     Ok(HeadlessSqlSession {
@@ -72,8 +75,7 @@ pub(in crate::cli_commands) fn init_headless_sql_worker_session(
         redacted_db,
         normalized_model,
         cartridge_label,
-        read_only,
-        yolo: yolo && !read_only,
+        write_policy,
         max_turns,
         ask_reply,
     })
@@ -105,14 +107,13 @@ pub(in crate::cli_commands) fn init_sql_worker_session(
         base.cartridge_label,
         schema,
     )
-    .with_read_only(base.read_only)
-    .with_yolo(base.yolo)
+    .with_write_policy(base.write_policy)
     .with_session_preview_rows(base.driver.session_last_read_rows().to_vec());
     Ok(InitializedSqlSession {
         driver: base.driver,
         tui_state,
         worker: base.worker,
-        read_only: base.read_only,
+        read_only: base.write_policy.is_read_only(),
         max_turns: base.max_turns,
         ask_reply: base.ask_reply,
     })

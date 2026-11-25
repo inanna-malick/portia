@@ -8,20 +8,21 @@ pub mod workspace;
 
 pub use breakpoint::{AskBreakpointView, AskBreakpointWidgetKind, SuspendedAskResolution};
 pub use workspace::{
-    open_rpc_session_driver, redact_db_url_credentials, scrub_secret_from_error,
+    open_rpc_session_driver, open_rpc_session_driver_with_policy, redact_db_url_credentials,
+    scrub_secret_from_error,
 };
 
 use crate::inspect::SessionContextLedger;
-use crate::server::SharedWorkerPool;
+use crate::server::{canonicalize_pool_model_id, SharedWorkerPool};
 use crate::types::{
     CartridgeSelection, OpenSessionArgs, RpcServerCliArgs, SessionId, SessionOpenReceipt,
     SessionRunState, SessionRunStatus,
 };
 use anyhow::Result;
-use portia_compiler::model_identity::normalize_model_identifier;
+use portia_core::CartridgeRequestSpec;
 use portia_runtime::resolve_default_cartridge_label_for_model;
 use portia_runtime::stdio_client::SharedStdioWorkerHandle;
-use portia_sql::{DbAccessMode, LiveSqlSessionDriver, SqlQueryBudget};
+use portia_sql::{LiveSqlSessionDriver, SqlQueryBudget};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
@@ -57,22 +58,16 @@ impl ManagedSqlSession {
         defaults: &RpcServerCliArgs,
         worker_pool: &SharedWorkerPool,
     ) -> Result<(Self, SessionOpenReceipt)> {
-        let read_only = args.read_only.unwrap_or(false);
-        let yolo = args.yolo.unwrap_or(false);
+        let write_policy = args.parse_write_policy()?;
+        let read_only = write_policy.is_read_only();
+        let yolo = write_policy.is_yolo();
         let isolate_copy = args.isolate_db_copy.unwrap_or(false);
         let max_turns = args.max_turns.unwrap_or(64).max(1);
-        let max_write_rows = args.max_write_rows.unwrap_or(100);
-        let access = if read_only {
-            DbAccessMode::ReadOnly
-        } else {
-            DbAccessMode::ReadWrite { max_write_rows }
-        };
 
-        let mut driver = open_rpc_session_driver(&args.db, isolate_copy, access)?;
-        driver.set_yolo(yolo);
+        let driver = open_rpc_session_driver_with_policy(&args.db, isolate_copy, write_policy)?;
 
         let raw_model = args.model.as_deref().unwrap_or(&defaults.default_model);
-        let normalized_model = normalize_model_identifier(raw_model);
+        let normalized_model = canonicalize_pool_model_id(raw_model);
         let cartridge_path_buf: Option<PathBuf> = args
             .cartridge
             .as_deref()
@@ -80,11 +75,18 @@ impl ManagedSqlSession {
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
             .or_else(|| defaults.default_cartridge.clone());
-        let cartridge_selection =
-            CartridgeSelection::from_optional_path(cartridge_path_buf.as_deref());
+        let cartridge_spec =
+            CartridgeRequestSpec::from_optional_cli_path(cartridge_path_buf.as_deref());
+        let cartridge_selection = match &cartridge_spec {
+            CartridgeRequestSpec::AutoDefaultForModel => CartridgeSelection::DefaultForModel,
+            CartridgeRequestSpec::UnpatchedBase => CartridgeSelection::UnpatchedBase,
+            CartridgeRequestSpec::ExplicitFile(path) => {
+                CartridgeSelection::ExplicitManifest(path.clone())
+            }
+        };
         let cart_label = resolve_default_cartridge_label_for_model(
             &normalized_model,
-            cartridge_selection.as_optional_path(),
+            cartridge_spec.as_sentinel_or_path(),
         );
         let tables = driver.inspect_schema()?;
         let source_db_display = driver.backend().source_db_display().clone();
@@ -119,7 +121,7 @@ impl ManagedSqlSession {
             &effective_defaults,
         )?;
         if let Some(layer) = args.capture_layer {
-            worker.set_capture_layer(Some(layer));
+            worker.set_capture_layer(Some(layer.get()));
         }
 
         let label = args

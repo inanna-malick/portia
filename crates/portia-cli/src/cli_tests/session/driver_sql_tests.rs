@@ -56,7 +56,11 @@ fn live_sqlite_daily_driver_supports_real_multi_table_joins_ctes_and_guards_writ
         .contains("MaxWriteRowsExceeded"));
 
     // 4. With `--yolo`, bounded single-row UPDATE executes without invoking the confirmation callback:
-    driver.set_yolo(true);
+    driver
+        .set_write_policy(portia_core::SessionWritePolicy::YoloWrites {
+            max_write_rows: std::num::NonZeroUsize::new(1).unwrap(),
+        })
+        .unwrap();
     let single_write = driver.execute_turn(
         Mode::Write,
         "UPDATE orders SET total = 300 WHERE order_id = 101",

@@ -75,9 +75,13 @@ fn out_of_context_write_confirmation_matches_yolo_wire_and_handles_veto_and_revi
     let setup = "CREATE TABLE accounts (account_id INTEGER PRIMARY KEY, balance INTEGER NOT NULL);
                  INSERT INTO accounts VALUES (101, 500), (102, 900);";
     let mut drv_confirm = LiveSqlSessionDriver::from_setup_sql(setup, 5).unwrap();
-    let mut drv_yolo = LiveSqlSessionDriver::from_setup_sql(setup, 5)
-        .unwrap()
-        .with_yolo(true);
+    let mut drv_yolo = LiveSqlSessionDriver::from_setup_sql_with_policy(
+        setup,
+        portia_core::SessionWritePolicy::YoloWrites {
+            max_write_rows: std::num::NonZeroUsize::new(5).unwrap(),
+        },
+    )
+    .unwrap();
     drv_confirm.mark_all_tables_probed().unwrap();
     drv_yolo.mark_all_tables_probed().unwrap();
 

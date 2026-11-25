@@ -36,7 +36,11 @@ fn epistemic_cartridge_is_total_over_every_probe_write_confirm_and_readonly_comb
                             for has_committed_write in [false, true] {
                                 for ask_answered_in_task in [false, true] {
                                     for unchanged_repeat_read_exhausted in [false, true] {
-                                    for last_read_nonempty in [None, Some(false), Some(true)] {
+                                    for prior_read in [
+                                        portia_core::PriorReadState::Unread,
+                                        portia_core::PriorReadState::Read(portia_core::ResultRowPresence::Empty),
+                                        portia_core::PriorReadState::Read(portia_core::ResultRowPresence::NonEmpty),
+                                    ] {
                                     let (all_tables, catalog) = match discovery {
                                         0 => (&one_table, CatalogDiscovery::Undiscovered),
                                         1 => (
@@ -64,7 +68,7 @@ fn epistemic_cartridge_is_total_over_every_probe_write_confirm_and_readonly_comb
                                             has_committed_write,
                                             ask_answered_in_task,
                                             unchanged_repeat_read_exhausted,
-                                            last_read_nonempty,
+                                            prior_read,
                                         },
                                         mutability: if read_only {
                                             SessionMutability::ReadOnly
@@ -77,7 +81,7 @@ fn epistemic_cartridge_is_total_over_every_probe_write_confirm_and_readonly_comb
                                     visited += 1;
                                     let modes = cart.legal_modes();
                                     let context = format!(
-                                        "write_confirm={write_confirm:?} ro={read_only} discovery={discovery} phase={task_phase:?} unv_w={unverified_committed_write} committed={has_committed_write} ask_ans={ask_answered_in_task} read_ne={last_read_nonempty:?} modes={modes:?}"
+                                        "write_confirm={write_confirm:?} ro={read_only} discovery={discovery} phase={task_phase:?} unv_w={unverified_committed_write} committed={has_committed_write} ask_ans={ask_answered_in_task} prior_read={prior_read:?} modes={modes:?}"
                                     );
 
                                     assert!(!modes.is_empty(), "empty legal_modes(): {context}");
@@ -157,10 +161,10 @@ fn epistemic_cartridge_is_total_over_every_probe_write_confirm_and_readonly_comb
                                         let (exp_min, exp_max) = if unverified_committed_write {
                                             (0, Some(0))
                                         } else if !has_committed_write {
-                                            match last_read_nonempty {
-                                                Some(true) => (1, None),
-                                                Some(false) => (0, Some(0)),
-                                                None => (0, None),
+                                            match prior_read {
+                                                portia_core::PriorReadState::Read(portia_core::ResultRowPresence::NonEmpty) => (1, None),
+                                                portia_core::PriorReadState::Read(portia_core::ResultRowPresence::Empty) => (0, Some(0)),
+                                                portia_core::PriorReadState::Unread => (0, None),
                                             }
                                         } else {
                                             (0, None)
@@ -378,11 +382,18 @@ fn epoch_anti_replay_post_commit_abstain_repeat_ask_and_result_cardinality_commu
         .unwrap()
         .is_accepted());
 
-    // Execute unscoped `SELECT * FROM items;` (returns 2 rows -> `last_read_nonempty == Some(true)`):
+    assert_eq!(
+        driver.task_epistemic_phase().prior_read,
+        portia_core::PriorReadState::Unread
+    );
+    // Execute unscoped `SELECT * FROM items;` (returns 2 rows -> `PriorReadState::Read(NonEmpty)`):
     let r1 = driver.execute_turn(Mode::Read, "SELECT * FROM items;", |_| unreachable!());
     assert!(r1.ok && r1.rows.len() == 2);
     assert!(!driver.legal_modes().unwrap().as_slice().contains(&Mode::Ask));
-    assert_eq!(driver.task_epistemic_phase().last_read_nonempty, Some(true));
+    assert_eq!(
+        driver.task_epistemic_phase().prior_read,
+        portia_core::PriorReadState::Read(portia_core::ResultRowPresence::NonEmpty)
+    );
     assert_eq!(
         driver.payload_grammar_spec(Mode::Result).unwrap(),
         portia_core::ResultPayload::span_grammar_with_row_bounds(1, None)
@@ -419,14 +430,17 @@ fn epoch_anti_replay_post_commit_abstain_repeat_ask_and_result_cardinality_commu
         );
     }
 
-    // 3. 0-row SELECT sets `last_read_nonempty == Some(false)` -> `Result` requires empty rows `(0, Some(0))`:
+    // 3. 0-row SELECT sets `PriorReadState::Read(Empty)` -> `Result` requires empty rows `(0, Some(0))`:
     let r0 = driver.execute_turn(
         Mode::Read,
         "SELECT id, label FROM items WHERE id = 999;",
         |_| unreachable!(),
     );
     assert!(r0.ok && r0.rows.is_empty());
-    assert_eq!(driver.task_epistemic_phase().last_read_nonempty, Some(false));
+    assert_eq!(
+        driver.task_epistemic_phase().prior_read,
+        portia_core::PriorReadState::Read(portia_core::ResultRowPresence::Empty)
+    );
     assert_eq!(
         driver.payload_grammar_spec(Mode::Result).unwrap(),
         portia_core::ResultPayload::span_grammar_with_row_bounds(0, Some(0))
@@ -435,7 +449,11 @@ fn epoch_anti_replay_post_commit_abstain_repeat_ask_and_result_cardinality_commu
     // 4. Commit a valid Write (`db_version` advances 0 -> 1):
     //    - Post-write `Verification` `SELECT * FROM items;` is unblocked!
     //    - Once verified (`pending_write == None`, `!vetoed`), `Mode::Abstain` is sealed!
-    driver.set_yolo(true);
+    driver
+        .set_write_policy(portia_core::SessionWritePolicy::YoloWrites {
+            max_write_rows: std::num::NonZeroUsize::new(5).unwrap(),
+        })
+        .unwrap();
     let w_ok = driver.execute_turn(
         Mode::Write,
         "UPDATE items SET label = 'gamma' WHERE id = 1;",
@@ -500,7 +518,13 @@ fn epoch_exact_repeat_read_unread_table_scoping_and_r8c_safe_rollback_seal() {
     )
     .unwrap();
 
-    let mut driver = LiveSqlSessionDriver::open(tmp.path(), 5).unwrap().with_yolo(true);
+    let mut driver = LiveSqlSessionDriver::open_with_policy(
+        tmp.path(),
+        portia_core::SessionWritePolicy::YoloWrites {
+            max_write_rows: std::num::NonZeroUsize::new(5).unwrap(),
+        },
+    )
+    .unwrap();
     let harness = TokenizerHarness::synthetic_byte_bpe(&[], b"<eos>").unwrap();
 
     // 1. Multi-table R8c (`UPDATE` CHECK error with unprobed sibling tables) keeps Mode::Write legal:

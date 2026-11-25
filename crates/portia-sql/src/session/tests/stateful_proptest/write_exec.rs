@@ -23,7 +23,7 @@ fn check_blocked_or_rejected(
     shadow: &mut ShadowSqliteEpistemicModel,
     decision: WriteDecisionSpec,
 ) -> Result<bool, TestCaseError> {
-    if shadow.read_only || shadow.operator_vetoed {
+    if shadow.write_policy.is_read_only() || shadow.operator_vetoed {
         prop_assert!(
             !obs.ok && obs.rows_affected == 0,
             "step {step_idx}: {obs:?}"
@@ -31,7 +31,7 @@ fn check_blocked_or_rejected(
         prop_assert_eq!(before_snap, after_snap);
         return Ok(true);
     }
-    if !shadow.yolo {
+    if !shadow.write_policy.is_yolo() {
         match decision {
             WriteDecisionSpec::Approve => {}
             WriteDecisionSpec::Veto => {
@@ -288,8 +288,7 @@ pub(super) fn step_write_op(
         | DriverTestOp::ReadAuditLogRows
         | DriverTestOp::ReadJoinAccountsAndAudit
         | DriverTestOp::AskClarifyQuestion
-        | DriverTestOp::SetYolo(_)
-        | DriverTestOp::SetReadOnly(_)
+        | DriverTestOp::SetWritePolicy(_)
         | DriverTestOp::SubmitResultAfterRead
         | DriverTestOp::SubmitAbstain
         | DriverTestOp::ExternalConcurrentMutateAccounts

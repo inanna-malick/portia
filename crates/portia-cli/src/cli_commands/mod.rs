@@ -12,15 +12,18 @@ use std::path::PathBuf;
 
 pub use compile_cmds::{
     compile_garak_subcommand, compile_subcommand, export_safetensors_subcommand,
-    fingerprint_subcommand, parse_fingerprint_dtype, rpc_subcommand, verify_schedule_subcommand,
+    fingerprint_subcommand, parse_fingerprint_dtype, parse_wire_bank_key_cli, rpc_subcommand,
+    run_fingerprint, verify_schedule_subcommand, CartridgeFingerprintSummary,
+    CartridgeManifestTopologyKind, ExportBankSelection, FingerprintReceipt,
 };
 pub use inkling_cmd::{
     build_local_lab_capture_py_args, canonical_exo_isa_rewrite_specs, inkling_subcommand,
-    parse_skeleton_surgery_spec_file, run_inkling_compile_d1_bundle,
+    parse_inkling_visit_step, parse_skeleton_surgery_spec_file, run_inkling_compile_d1_bundle,
     run_inkling_extract_skeleton, run_inkling_patch_alcoves,
-    run_inkling_patch_alcoves_from_d1_bundle, run_inkling_simulate_skeleton, InklingAlcoveCliSpec,
-    InklingFullStackManifestSpec, InklingLayerRouterSpec, InklingManifestObligationSpec,
-    InklingSubcommand,
+    run_inkling_patch_alcoves_from_d1_bundle, run_inkling_simulate_skeleton, AlcovePatchReceipt,
+    D1AlcovePatchReceipt, InklingAlcoveCliSpec, InklingFullStackManifestSpec, InklingLabBackend,
+    InklingLayerRouterSpec, InklingManifestObligationSpec, InklingSubcommand,
+    TokenizerPatchOutcome,
 };
 pub use interactive::{
     parse_repl_command, read_interactive_ask_reply_from_reader,
@@ -88,6 +91,19 @@ pub struct WorkerRuntimeArgs {
     /// Optional custom command line to spawn a JSON-over-stdio worker subprocess via `sh -c`.
     #[arg(long, help_heading = "Builder & Runtime Overrides")]
     pub worker_cmd: Option<String>,
+}
+
+impl WorkerRuntimeArgs {
+    /// Parse `(read_only, yolo, max_write_rows)` fail-closed into [`portia_core::SessionWritePolicy`].
+    pub fn parse_write_policy(
+        &self,
+    ) -> std::result::Result<portia_core::SessionWritePolicy, portia_core::SessionPolicyError> {
+        portia_core::SessionWritePolicy::try_from_dto_flags(
+            self.read_only,
+            self.yolo,
+            (!self.read_only).then_some(self.max_write_rows),
+        )
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -161,8 +177,6 @@ pub enum Commands {
         allow_synthetic_fixture_targets: bool,
         #[arg(long, default_value_t = false)]
         emit_circuit_plan: bool,
-        #[arg(long, default_value = "v2")]
-        compiler_engine: String,
         #[arg(long)]
         out_json: PathBuf,
     },
@@ -181,8 +195,6 @@ pub enum Commands {
         max_bg_leakage: Option<f64>,
         #[arg(long, default_value_t = false)]
         readout_only: bool,
-        #[arg(long, default_value = "v2")]
-        compiler_engine: String,
     },
     /// Stream-patch a single-file or sharded HuggingFace `.safetensors` directory with a compiled cartridge (`Qwen3.5` 2D MLP or `Inkling-2-Mini` 3D MoE).
     #[command(name = "export-safetensors")]
@@ -193,11 +205,11 @@ pub enum Commands {
         cartridge_json: PathBuf,
         #[arg(long)]
         out_dir: PathBuf,
-        #[arg(long = "include-bank")]
-        include_banks: Vec<String>,
+        #[arg(long = "include-bank", value_parser = parse_wire_bank_key_cli)]
+        include_banks: Vec<portia_core::WireBankKey>,
         #[arg(long, default_value_t = false)]
         copy_unmodified_shards: bool,
-        #[arg(long, default_value_t = false)]
+        #[arg(long, default_value_t = false, conflicts_with = "include_banks")]
         static_only: bool,
         #[arg(long, default_value_t = false)]
         patch_exo_tokenizer: bool,
@@ -216,15 +228,19 @@ pub enum Commands {
         #[arg(long)]
         schedule_json: PathBuf,
     },
-    /// Compute the authoritative `CheckpointCompatibilityKey` JSON fingerprint for a local model snapshot.
+    /// Compute the authoritative `CheckpointCompatibilityKey` JSON fingerprint for a local model snapshot or inspect a 2D/`17@2` cartridge manifest.
     #[command(name = "fingerprint")]
     Fingerprint {
+        #[arg(long, required_unless_present = "cartridge")]
+        model: Option<PathBuf>,
         #[arg(long)]
-        model: PathBuf,
+        cartridge: Option<PathBuf>,
         #[arg(long, default_value = "bfloat16")]
         dtype: String,
         #[arg(long)]
         model_family: Option<String>,
+        #[arg(long, default_value_t = false)]
+        allow_cartridge_model_mismatch: bool,
     },
     /// Serve stateful multi-session newline-delimited `JSON-RPC 2.0` over `--stdio` or `--unix-socket <PATH>`.
     #[command(name = "rpc")]

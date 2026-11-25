@@ -114,7 +114,11 @@ proptest! {
         has_committed_write in any::<bool>(),
         ask_answered in any::<bool>(),
         unchanged_repeat_read_exhausted in any::<bool>(),
-        last_read_nonempty in prop::option::of(any::<bool>()),
+        prior_read in prop::sample::select(vec![
+            portia_core::PriorReadState::Unread,
+            portia_core::PriorReadState::Read(portia_core::ResultRowPresence::Empty),
+            portia_core::PriorReadState::Read(portia_core::ResultRowPresence::NonEmpty),
+        ]),
     ) {
         let all_table_names: Vec<String> = table_suffixes
             .into_iter()
@@ -161,7 +165,7 @@ proptest! {
                 has_committed_write,
                 ask_answered_in_task: ask_answered,
                 unchanged_repeat_read_exhausted,
-                last_read_nonempty,
+                prior_read,
             },
             mutability: if read_only {
                 SessionMutability::ReadOnly

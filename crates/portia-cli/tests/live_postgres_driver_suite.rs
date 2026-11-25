@@ -58,7 +58,11 @@ fn live_postgres_17_driver_cascade_mixed_case_identifiers_and_cte_shadow() {
     );
     assert!(rev_obs.ok);
     assert_eq!(rev_obs.rows_affected, 0);
-    direct_pg.set_yolo(true);
+    direct_pg
+        .set_write_policy(portia_core::SessionWritePolicy::YoloWrites {
+            max_write_rows: std::num::NonZeroUsize::new(5).unwrap(),
+        })
+        .unwrap();
     let routers_key =
         portia_cli::TableName::for_dialect("bgp_routers", portia_sql::SqlDialectKind::Postgres);
     let flaps_key =

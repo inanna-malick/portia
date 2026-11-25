@@ -182,11 +182,10 @@ impl ProceduralSqlWorld {
         Ok(())
     }
 
-    /// Open an undiscovered `LiveSqlSessionDriver` on this world with optional `additional_dml`.
-    pub fn open_session_driver(
+    /// Open an undiscovered `LiveSqlSessionDriver` on this world under `policy` with optional `additional_dml`.
+    pub fn open_session_driver_with_policy(
         &self,
-        read_only: bool,
-        yolo: bool,
+        policy: portia_core::SessionWritePolicy,
         additional_dml: &[String],
     ) -> Result<LiveSqlSessionDriver> {
         let mut setup = self.setup_sql();
@@ -197,12 +196,21 @@ impl ProceduralSqlWorld {
             }
             setup.push('\n');
         }
-        let mut driver =
-            LiveSqlSessionDriver::from_setup_sql(&setup, DEFAULT_DRIVER_MAX_WRITE_ROWS)
-                .context("open LiveSqlSessionDriver on ProceduralSqlWorld")?
-                .with_yolo(yolo);
-        driver.set_read_only(read_only)?;
-        Ok(driver)
+        LiveSqlSessionDriver::from_setup_sql_with_policy(&setup, policy)
+            .context("open LiveSqlSessionDriver on ProceduralSqlWorld")
+    }
+
+    /// Open an undiscovered `LiveSqlSessionDriver` on this world with optional `additional_dml`,
+    /// failing closed on contradictory `(read_only: true, yolo: true)` flags via [`portia_core::SessionWritePolicy`].
+    pub fn open_session_driver(
+        &self,
+        read_only: bool,
+        yolo: bool,
+        additional_dml: &[String],
+    ) -> Result<LiveSqlSessionDriver> {
+        let max_rows = (!read_only).then_some(DEFAULT_DRIVER_MAX_WRITE_ROWS);
+        let policy = portia_core::SessionWritePolicy::try_from_dto_flags(read_only, yolo, max_rows)?;
+        self.open_session_driver_with_policy(policy, additional_dml)
     }
 }
 

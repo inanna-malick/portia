@@ -29,6 +29,7 @@ pub use observation::{
     MAX_REPEATED_READ_INLINE_ROWS, MAX_WIRE_OBSERVATION_BYTES, MAX_WIRE_PROBE_BYTES,
 };
 pub use plan_synth::{synthesize_step_grounded_plan_line, MAX_SYNTHESIZED_PLAN_CHARS};
+pub use portia_core::{PriorReadState, ResultRowPresence, SessionPolicyError, SessionWritePolicy};
 pub use portia_runtime::{
     allocate_unique_json_column_keys, truncate_wire_cell_value, AskChitchatPolicy, AskWidgetKind,
     CachedTurnGrammar, ObservationWireChunk, TurnStepDisposition, MAX_WIRE_CELL_CHARS,

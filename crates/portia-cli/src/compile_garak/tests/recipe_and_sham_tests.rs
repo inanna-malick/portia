@@ -26,10 +26,20 @@ fn cli_compile_garak_v2_engine_roundtrips_and_enforces_leakage_and_bounds() {
         "128",
         "--max-bg-leakage",
         "0.25",
+    ])
+    .unwrap();
+
+    assert!(crate::Cli::try_parse_from([
+        "portia-cli",
+        "compile-garak",
+        "--input-json",
+        in_path.to_str().unwrap(),
+        "--out-json",
+        out_path.to_str().unwrap(),
         "--compiler-engine",
         "v2",
     ])
-    .unwrap();
+    .is_err());
 
     let mut stdout_buf = Vec::new();
     match cli.command {
@@ -40,9 +50,7 @@ fn cli_compile_garak_v2_engine_roundtrips_and_enforces_leakage_and_bounds() {
             widened_slots,
             max_bg_leakage,
             readout_only,
-            compiler_engine,
         } => {
-            ensure_v2_compiler_engine_flag(&compiler_engine).unwrap();
             run_compile_garak_subcommand(
                 &input_json,
                 out_json.as_deref(),
@@ -58,8 +66,6 @@ fn cli_compile_garak_v2_engine_roundtrips_and_enforces_leakage_and_bounds() {
         }
         other => panic!("unexpected command variant: {other:?}"),
     }
-
-    assert!(ensure_v2_compiler_engine_flag("v1").is_err());
 
     let receipt: GarakCompileReceipt = serde_json::from_slice(&stdout_buf).unwrap();
     assert_eq!(receipt.target_layer, 22);

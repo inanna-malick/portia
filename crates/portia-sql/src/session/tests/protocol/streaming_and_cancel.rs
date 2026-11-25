@@ -6,13 +6,14 @@ use portia_core::Mode;
 fn streaming_execution_budget_stops_early_and_interrupt_handle_recovers_cleanly() {
     use crate::session::{SqlExecutionBudget, SqlExecutionLimitHit};
 
-    let mut driver = LiveSqlSessionDriver::from_setup_sql(
+    let mut driver = LiveSqlSessionDriver::from_setup_sql_with_policy(
         "CREATE TABLE seeds (id INTEGER PRIMARY KEY, payload TEXT NOT NULL);
          INSERT INTO seeds VALUES (1, 'alpha');",
-        10,
+        portia_core::SessionWritePolicy::YoloWrites {
+            max_write_rows: std::num::NonZeroUsize::new(10).unwrap(),
+        },
     )
     .unwrap()
-    .with_yolo(true)
     .with_execution_budget(SqlExecutionBudget {
         max_materialized_rows: 120,
         max_materialized_bytes: 16 * 1024 * 1024,
@@ -132,7 +133,7 @@ fn read_authorizer_denies_fk_pragma_and_progress_handler_enforces_zero_row_deadl
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
-    let mut driver = LiveSqlSessionDriver::from_setup_sql(
+    let mut driver = LiveSqlSessionDriver::from_setup_sql_with_policy(
         "CREATE TABLE parents (id INTEGER PRIMARY KEY);
          CREATE TABLE children (
              id INTEGER PRIMARY KEY,
@@ -140,10 +141,11 @@ fn read_authorizer_denies_fk_pragma_and_progress_handler_enforces_zero_row_deadl
          );
          INSERT INTO parents VALUES (1);
          INSERT INTO children VALUES (10, 1), (11, 1), (12, 1);",
-        10,
+        portia_core::SessionWritePolicy::YoloWrites {
+            max_write_rows: std::num::NonZeroUsize::new(10).unwrap(),
+        },
     )
-    .unwrap()
-    .with_yolo(true);
+    .unwrap();
     driver.mark_all_tables_probed().unwrap();
 
     let fk_off_probe = driver.execute_turn(Mode::Probe, "PRAGMA foreign_keys = OFF;", |_| unreachable!());

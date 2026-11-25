@@ -82,7 +82,7 @@ pub(super) fn execute_and_verify_op_sequence(ops: &[DriverTestOp]) -> Result<(),
             Mode::Write,
             "UPDATE notes SET body = 'chk' WHERE note_id = 1;",
         );
-        if !shadow.read_only && !shadow.yolo {
+        if matches!(shadow.write_policy, portia_core::SessionWritePolicy::ConfirmWrites { .. }) {
             prop_assert_eq!(
                 write_disp,
                 TurnStepDisposition::SuspendForAsk {
@@ -108,8 +108,9 @@ pub(super) fn execute_and_verify_op_sequence(ops: &[DriverTestOp]) -> Result<(),
             op
         );
         prop_assert_eq!(driver.write_confirm_state(), shadow.expected_write_confirm());
-        prop_assert_eq!(driver.is_yolo(), shadow.yolo);
-        prop_assert_eq!(driver.is_read_only(), shadow.read_only);
+        prop_assert_eq!(driver.write_policy(), shadow.write_policy);
+        prop_assert_eq!(driver.is_yolo(), shadow.write_policy.is_yolo());
+        prop_assert_eq!(driver.is_read_only(), shadow.write_policy.is_read_only());
         prop_assert_eq!(driver.task_probes_executed(), shadow.task_probes_executed);
         prop_assert_eq!(driver.task_db_reads_executed(), shadow.task_reads_executed);
         prop_assert_eq!(driver.task_write_executed(), shadow.task_write_executed);
@@ -220,13 +221,9 @@ fn step_single_op(
                 shadow.unchanged_repeat_read_at_version = None;
             }
         }
-        DriverTestOp::SetYolo(yolo) => {
-            driver.set_yolo(*yolo);
-            shadow.yolo = *yolo;
-        }
-        DriverTestOp::SetReadOnly(ro) => {
-            driver.set_read_only(*ro).unwrap();
-            shadow.read_only = *ro;
+        DriverTestOp::SetWritePolicy(policy) => {
+            driver.set_write_policy(*policy).unwrap();
+            shadow.write_policy = *policy;
         }
         DriverTestOp::WriteUpdateAccount101 { .. }
         | DriverTestOp::WriteInsertAuditRow { .. }

@@ -206,9 +206,10 @@ fn unified_fk_enforcement_matches_across_from_setup_sql_open_with_mode_and_clone
         .execute_raw_setup(seed_sql)
         .unwrap();
 
-    let mut mem_drv = LiveSqlSessionDriver::from_setup_sql(seed_sql, 5)
-        .unwrap()
-        .with_yolo(true);
+    let yolo_5 = portia_core::SessionWritePolicy::YoloWrites {
+        max_write_rows: std::num::NonZeroUsize::new(5).unwrap(),
+    };
+    let mut mem_drv = LiveSqlSessionDriver::from_setup_sql_with_policy(seed_sql, yolo_5).unwrap();
     mem_drv.mark_all_tables_probed().unwrap();
     let obs_mem = mem_drv.execute_turn(
         Mode::Write,
@@ -223,9 +224,7 @@ fn unified_fk_enforcement_matches_across_from_setup_sql_open_with_mode_and_clone
         .to_ascii_lowercase()
         .contains("foreign key"));
 
-    let mut opened_drv = LiveSqlSessionDriver::open_with_mode(tmp.path(), 5, false)
-        .unwrap()
-        .with_yolo(true);
+    let mut opened_drv = LiveSqlSessionDriver::open_with_policy(tmp.path(), yolo_5).unwrap();
     opened_drv.mark_all_tables_probed().unwrap();
     let obs_opened = opened_drv.execute_turn(
         Mode::Write,
@@ -237,9 +236,7 @@ fn unified_fk_enforcement_matches_across_from_setup_sql_open_with_mode_and_clone
 
     let clone_file = tempfile::NamedTempFile::new().unwrap();
     crate::backend::clone_sqlite_via_sqlx_or_backup(tmp.path(), clone_file.path()).unwrap();
-    let mut clone_drv = LiveSqlSessionDriver::open(clone_file.path(), 5)
-        .unwrap()
-        .with_yolo(true);
+    let mut clone_drv = LiveSqlSessionDriver::open_with_policy(clone_file.path(), yolo_5).unwrap();
     clone_drv.mark_all_tables_probed().unwrap();
     let obs_clone = clone_drv.execute_turn(
         Mode::Write,

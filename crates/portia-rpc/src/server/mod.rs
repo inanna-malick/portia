@@ -10,7 +10,7 @@ pub mod worker_pool;
 #[cfg(test)]
 mod tests;
 
-pub use worker_pool::{SharedWorkerPool, WorkerPoolKey};
+pub use worker_pool::{canonicalize_pool_model_id, SharedWorkerPool, WorkerPoolKey};
 
 use crate::protocol::{
     JsonRpcResponse, JSONRPC_DOMAIN_ERROR, JSONRPC_INVALID_PARAMS, JSONRPC_METHOD_NOT_FOUND,

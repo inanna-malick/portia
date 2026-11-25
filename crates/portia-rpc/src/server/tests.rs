@@ -305,3 +305,117 @@ for line in sys.stdin:
     );
     assert_ne!(pids[0], pids[1]);
 }
+
+#[test]
+fn rpc_door_rejects_contradictory_open_and_resume_params_and_normalizes_pool_keys_and_site_probes() {
+    use crate::inspect::CartridgeTopologyProbe;
+    use crate::protocol::JSONRPC_INVALID_PARAMS;
+    use portia_core::{CartridgeRequestSpec, LayerIndex, LoopSiteCoord, VisitIndex};
+
+    let server = SessionFleetServer::new(RpcServerCliArgs {
+        default_model: "2b-base".to_string(),
+        default_cartridge: None,
+        worker_cmd: Some("true".to_string()),
+        model_family: None,
+        allow_cartridge_model_mismatch: false,
+    });
+
+    // 1. Bug #2: `session.open` fails closed at the JSON-RPC door (`-32602`) on contradictory write policy flags:
+    for invalid_open in [
+        json!({ "db": ":memory:", "read_only": true, "yolo": true }),
+        json!({ "db": ":memory:", "read_only": true, "max_write_rows": 10 }),
+        json!({ "db": ":memory:", "max_write_rows": 0 }),
+    ] {
+        let resp = server.dispatch_rpc_request(json!(1), "session.open", Some(invalid_open.clone()));
+        match resp.outcome {
+            JsonRpcOutcome::Error(err) => {
+                assert_eq!(
+                    err.code, JSONRPC_INVALID_PARAMS,
+                    "expected -32602 on {invalid_open}: {err:?}"
+                );
+            }
+            JsonRpcOutcome::Result(val) => {
+                panic!("expected invalid-params rejection on {invalid_open}, got {val}");
+            }
+        }
+    }
+
+    // 2. Bug #3: `session.resume` fails closed at the JSON-RPC door (`-32602`) on conflicting or empty actions:
+    for invalid_resume in [
+        json!({ "session_id": "s-1", "cancel": true, "decision": "ALLOW" }),
+        json!({ "session_id": "s-1", "revise": "x", "reply": "y" }),
+        json!({ "session_id": "s-1", "decision": "ALLOW", "choice": "DENY" }),
+        json!({ "session_id": "s-1" }),
+    ] {
+        let resp =
+            server.dispatch_rpc_request(json!(2), "session.resume", Some(invalid_resume.clone()));
+        match resp.outcome {
+            JsonRpcOutcome::Error(err) => {
+                assert_eq!(
+                    err.code, JSONRPC_INVALID_PARAMS,
+                    "expected -32602 on {invalid_resume}: {err:?}"
+                );
+            }
+            JsonRpcOutcome::Result(val) => {
+                panic!("expected invalid-params rejection on {invalid_resume}, got {val}");
+            }
+        }
+    }
+
+    // 3. `WorkerPoolKey` canonicalizes `"2b-base"` and `"Qwen/Qwen3.5-2B-Base"` to the identical pool key:
+    let defaults = RpcServerCliArgs {
+        default_model: "2b-base".to_string(),
+        default_cartridge: None,
+        worker_cmd: None,
+        model_family: Some("2b-base".to_string()),
+        allow_cartridge_model_mismatch: false,
+    };
+    let defaults_canon = RpcServerCliArgs {
+        model_family: Some("Qwen/Qwen3.5-2B-Base".to_string()),
+        ..defaults.clone()
+    };
+    let key_alias = WorkerPoolKey::resolve_from_spec(
+        "2b-base",
+        &CartridgeRequestSpec::AutoDefaultForModel,
+        &defaults,
+    );
+    let key_canon = WorkerPoolKey::resolve_from_spec(
+        "Qwen/Qwen3.5-2B-Base",
+        &CartridgeRequestSpec::AutoDefaultForModel,
+        &defaults_canon,
+    );
+    assert_eq!(key_alias, key_canon);
+    assert_eq!(key_alias.normalized_model, "Qwen/Qwen3.5-2B-Base");
+
+    // 4. Unified `CartridgeTopologyProbe` parses both `"22"` layer keys and `"17@2"` site keys natively:
+    let site_manifest = json!({
+        "model_id": "thinkingmachines/Inkling-2-Mini",
+        "base_intermediate_size": 1152,
+        "widened_slots": 64,
+        "banks": {
+            "ExoRole:implementer": {
+                "17@2": [{ "slot_lo": 1152, "slot_hi": 1168, "w_gate": [[1, 2]] }]
+            },
+            "ExoPayload:edit": {
+                "17@2": [{ "slot_lo": 1168, "slot_hi": 1184 }],
+                "23": [{ "slot_lo": 1184, "slot_hi": 1200 }]
+            }
+        },
+        "permanent_static": {
+            "12@1": [{ "slot_lo": 1200, "slot_hi": 1216 }]
+        }
+    });
+    let probe: CartridgeTopologyProbe = serde_json::from_value(site_manifest).unwrap();
+    let v17_2 = LoopSiteCoord::new(LayerIndex::new(17), VisitIndex::new(2));
+    let v12_1 = LoopSiteCoord::new(LayerIndex::new(12), VisitIndex::new(1));
+    let l23 = LoopSiteCoord::from_layer(LayerIndex::new(23));
+    assert_eq!(probe.orient_site_and_range(), Some((v17_2, (1152, 1168))));
+    assert_eq!(
+        probe.payload_site_ranges(),
+        vec![(v17_2, 1168, 1184), (l23, 1184, 1200)]
+    );
+    assert_eq!(
+        probe.permanent_static_site_ranges(),
+        vec![(v12_1, 1200, 1216)]
+    );
+}

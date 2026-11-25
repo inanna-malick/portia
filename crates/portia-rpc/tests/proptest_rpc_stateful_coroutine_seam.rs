@@ -7,7 +7,7 @@
 //!   `accepts_revision_note: true`), `Approve` / `Veto` / `Revise(note)` / `--yolo` / `read_only`
 //!   semantics, `Esc`-cancel cleanup (`total_tokens_in_kv == 0`), and `isolate_db_copy` sandbox safety.
 
-use portia_rpc::protocol::JsonRpcOutcome;
+use portia_rpc::protocol::{JsonRpcOutcome, JSONRPC_INVALID_PARAMS};
 use portia_rpc::{RpcServerCliArgs, SessionFleetServer, MAX_FLEET_SESSIONS};
 use portia_sql::{DbTarget, SqlxMultiDbBackend};
 use proptest::prelude::*;
@@ -152,7 +152,7 @@ fn arb_rpc_op() -> impl Strategy<Value = RpcOp> {
         (0usize..4, 0u8..4).prop_map(|(slot_pick, wire_style)| RpcOp::ResumeApprove { slot_pick, wire_style }),
         (0usize..4, 0u8..3).prop_map(|(slot_pick, wire_style)| RpcOp::ResumeVeto { slot_pick, wire_style }),
         (0usize..4, any::<bool>()).prop_map(|(slot_pick, explicit_field)| RpcOp::ResumeRevise { slot_pick, explicit_field }),
-        (0usize..4, 0u8..3).prop_map(|(slot_pick, bad_style)| RpcOp::ResumeInvalid { slot_pick, bad_style }),
+        (0usize..4, 0u8..5).prop_map(|(slot_pick, bad_style)| RpcOp::ResumeInvalid { slot_pick, bad_style }),
         (0usize..4).prop_map(|slot_pick| RpcOp::ResumeCancel { slot_pick }),
         (0usize..4).prop_map(|slot_pick| RpcOp::QueryRead { slot_pick }),
         (0usize..4).prop_map(|slot_pick| RpcOp::QueryWriteAttempt { slot_pick }),
@@ -205,7 +205,13 @@ proptest! {
                     let resp = server.dispatch_rpc_request(req_id, "session.open", Some(json!({
                         "db": db_arg, "cartridge": "none", "read_only": read_only, "yolo": yolo, "isolate_db_copy": effective_iso,
                     })));
-                    if bad_sqlite_emoji || shadow.len() >= dynamic_cap {
+                    if read_only && yolo {
+                        prop_assert!(
+                            matches!(resp.outcome, JsonRpcOutcome::Error(ref e) if e.code == JSONRPC_INVALID_PARAMS),
+                            "contradictory read_only + yolo must fail with -32602: {:?}",
+                            resp.outcome
+                        );
+                    } else if bad_sqlite_emoji || shadow.len() >= dynamic_cap {
                         prop_assert!(matches!(resp.outcome, JsonRpcOutcome::Error(_)));
                     } else {
                         let JsonRpcOutcome::Result(val) = resp.outcome else {
@@ -332,10 +338,12 @@ proptest! {
                 }
                 RpcOp::ResumeInvalid { slot_pick, bad_style } => {
                     let sid = pick_id(&shadow, slot_pick);
-                    let params = match bad_style % 3 {
+                    let params = match bad_style % 5 {
                         0 => json!({"session_id": sid, "index": 99}),
                         1 => json!({"session_id": sid, "choice": "BOGUS"}),
-                        _ => json!({"session_id": sid, "reply": "REVISE:   "}),
+                        2 => json!({"session_id": sid, "reply": "REVISE:   "}),
+                        3 => json!({"session_id": sid, "cancel": true, "decision": "ALLOW"}),
+                        _ => json!({"session_id": sid, "revise": "use id 2", "reply": "ALLOW"}),
                     };
                     let resp = server.dispatch_rpc_request(req_id, "session.resume", Some(params));
                     prop_assert!(matches!(resp.outcome, JsonRpcOutcome::Error(_)));

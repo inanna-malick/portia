@@ -1,8 +1,9 @@
 #![allow(unused_imports)]
 use super::*;
-use portia_core::{Mode, WriteConfirmState};
+use portia_core::{Mode, SessionWritePolicy, WriteConfirmState};
 use proptest::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroUsize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum WriteDecisionSpec {
@@ -23,8 +24,7 @@ pub(super) enum DriverTestOp {
     ReadAuditLogRows,
     ReadJoinAccountsAndAudit,
     AskClarifyQuestion,
-    SetYolo(bool),
-    SetReadOnly(bool),
+    SetWritePolicy(SessionWritePolicy),
     WriteUpdateAccount101 { decision: WriteDecisionSpec },
     WriteInsertAuditRow { decision: WriteDecisionSpec },
     WriteInsertPlainNote { decision: WriteDecisionSpec },
@@ -60,8 +60,16 @@ pub(super) fn arb_driver_test_op() -> impl Strategy<Value = DriverTestOp> {
         Just(DriverTestOp::ReadAuditLogRows),
         Just(DriverTestOp::ReadJoinAccountsAndAudit),
         Just(DriverTestOp::AskClarifyQuestion),
-        any::<bool>().prop_map(DriverTestOp::SetYolo),
-        any::<bool>().prop_map(DriverTestOp::SetReadOnly),
+        prop_oneof![
+            Just(SessionWritePolicy::ReadOnly),
+            Just(SessionWritePolicy::ConfirmWrites {
+                max_write_rows: NonZeroUsize::new(2).unwrap(),
+            }),
+            Just(SessionWritePolicy::YoloWrites {
+                max_write_rows: NonZeroUsize::new(2).unwrap(),
+            }),
+        ]
+        .prop_map(DriverTestOp::SetWritePolicy),
         arb_decision().prop_map(|decision| DriverTestOp::WriteUpdateAccount101 { decision }),
         arb_decision().prop_map(|decision| DriverTestOp::WriteInsertAuditRow { decision }),
         arb_decision().prop_map(|decision| DriverTestOp::WriteInsertPlainNote { decision }),
@@ -85,8 +93,7 @@ pub(super) struct ShadowSqliteEpistemicModel {
     pub(super) catalog_discovered: bool,
     pub(super) probed_tables: BTreeSet<TableName>,
     pub(super) operator_vetoed: bool,
-    pub(super) yolo: bool,
-    pub(super) read_only: bool,
+    pub(super) write_policy: SessionWritePolicy,
     pub(super) task_probes_executed: u64,
     pub(super) task_reads_executed: u64,
     pub(super) task_write_executed: bool,
@@ -113,8 +120,9 @@ impl Default for ShadowSqliteEpistemicModel {
             catalog_discovered: false,
             probed_tables: BTreeSet::new(),
             operator_vetoed: false,
-            yolo: false,
-            read_only: false,
+            write_policy: SessionWritePolicy::ConfirmWrites {
+                max_write_rows: NonZeroUsize::new(2).unwrap(),
+            },
             task_probes_executed: 0,
             task_reads_executed: 0,
             task_write_executed: false,
@@ -188,7 +196,7 @@ impl ShadowSqliteEpistemicModel {
 
     pub(super) fn observe_read(&mut self, sql_tag: &'static str, tables: &[&str]) -> ReadPurpose {
         let phys_keys: BTreeSet<TableName> = tables.iter().copied().map(TableName::from).collect();
-        let purpose = if self.read_only {
+        let purpose = if self.write_policy.is_read_only() {
             ReadPurpose::ReadOnly
         } else if phys_keys
             .iter()
@@ -290,7 +298,7 @@ impl ShadowSqliteEpistemicModel {
         let blind_rollback =
             self.pending_write == crate::PendingWriteObligation::UnresolvedRollback && !data_observed;
         let write_ok = any_probed
-            && !self.read_only
+            && !self.write_policy.is_read_only()
             && !self.operator_vetoed
             && !unverified_write
             && !unprobed_rollback_seal
@@ -304,7 +312,7 @@ impl ShadowSqliteEpistemicModel {
             any_probed && self.task_write_executed && (self.operator_vetoed || !pending);
         let abstain_ok = !post_commit_sealed
             && (self.operator_vetoed
-                || self.read_only
+                || self.write_policy.is_read_only()
                 || ((self.task_write_executed || !unprobed_fk_insert_seal)
                     && (data_observed || pending)));
         let read_ok = any_probed

@@ -332,7 +332,11 @@ fn duplicate_read_trips_cycle_detector_while_post_write_verification_read_succee
     //     seals `Mode::Write` at H=0 until a remaining table (`DESCRIBE audit_log;`) is probed:
     let tmp_partial = tempfile::NamedTempFile::new().unwrap();
     let mut drv_partial = make_seeded_driver(tmp_partial.path());
-    drv_partial.set_yolo(true);
+    drv_partial
+        .set_write_policy(portia_core::SessionWritePolicy::YoloWrites {
+            max_write_rows: std::num::NonZeroUsize::new(2).unwrap(),
+        })
+        .unwrap();
     assert!(drv_partial.execute_turn(Mode::Probe, "DESCRIBE accounts;", |_| unreachable!()).ok);
     assert!(drv_partial.execute_turn(Mode::Read, "SELECT account_id FROM accounts WHERE account_id = 101;", |_| unreachable!()).ok);
     let partial_ins = drv_partial.execute_turn(

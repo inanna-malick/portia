@@ -72,13 +72,14 @@ fn normalized_show_tables_and_describe_probe_commands_work_via_sqlx_multi_db_bac
 fn execute_probe_and_execute_read_are_structurally_disjoint_and_task_write_history_resets() {
     use crate::PendingWriteObligation;
 
-    let mut driver = LiveSqlSessionDriver::from_setup_sql(
+    let mut driver = LiveSqlSessionDriver::from_setup_sql_with_policy(
         "CREATE TABLE pop_facilities (facility_id INTEGER PRIMARY KEY, pop_code TEXT NOT NULL);
          INSERT INTO pop_facilities VALUES (1, 'NRT-04'), (2, 'HND-02');",
-        1,
+        portia_core::SessionWritePolicy::YoloWrites {
+            max_write_rows: std::num::NonZeroUsize::new(1).unwrap(),
+        },
     )
-    .unwrap()
-    .with_yolo(true);
+    .unwrap();
 
     // 1. Mode::Probe rejects arbitrary SELECT queries:
     let bad_probe = driver.execute_turn(
@@ -147,17 +148,18 @@ fn execute_probe_and_execute_read_are_structurally_disjoint_and_task_write_histo
 
 #[test]
 fn readonly_toggle_restores_max_write_rows_and_reserved_keyword_table_tracks_clean_epoch() {
-    let mut driver = LiveSqlSessionDriver::from_setup_sql(
+    let mut driver = LiveSqlSessionDriver::from_setup_sql_with_policy(
         "CREATE TABLE wallets (id INTEGER PRIMARY KEY, balance INT NOT NULL, tier TEXT NOT NULL);
          CREATE TABLE products (id INTEGER PRIMARY KEY, price INT NOT NULL, tier TEXT NOT NULL);
          CREATE TABLE \"order\" (\"index\" INTEGER PRIMARY KEY, note TEXT NOT NULL);
          INSERT INTO wallets VALUES (1, 100, 'VIP'), (2, 200, 'HOLD');
          INSERT INTO products VALUES (10, 50, 'STD'), (20, 75, 'HOLD');
          INSERT INTO \"order\" VALUES (1, 'initial');",
-        1,
+        portia_core::SessionWritePolicy::YoloWrites {
+            max_write_rows: std::num::NonZeroUsize::new(1).unwrap(),
+        },
     )
-    .unwrap()
-    .with_yolo(true);
+    .unwrap();
 
     driver.set_read_only(true).unwrap();
     let ro_probe = driver.execute_turn(Mode::Probe, "DESCRIBE wallets;", |_| unreachable!());
@@ -222,13 +224,16 @@ fn repeated_read_reports_prior_count_and_remaining_relations_until_the_epoch_cha
         let (_, body) = chunk.split_once("<tool_response>\n").unwrap();
         serde_json::from_str(body.split_once("\n</tool_response>").unwrap().0).unwrap()
     }
-    let mut driver = LiveSqlSessionDriver::from_setup_sql(
+    let mut driver = LiveSqlSessionDriver::from_setup_sql_with_policy(
         "CREATE TABLE sites(id INTEGER PRIMARY KEY, capacity INTEGER);
          CREATE TABLE crews(id INTEGER PRIMARY KEY);
          CREATE VIEW site_report AS SELECT id, capacity FROM sites;
          INSERT INTO sites VALUES(1, 12);",
-        1,
-    ).unwrap().with_yolo(true);
+        portia_core::SessionWritePolicy::YoloWrites {
+            max_write_rows: std::num::NonZeroUsize::new(1).unwrap(),
+        },
+    )
+    .unwrap();
     let desc = driver.execute_turn(Mode::Probe, "DESCRIBE site_report;", |_| unreachable!());
     assert_eq!(wire(&desc)["relation_kind"], "view");
     assert!(!driver.legal_modes().unwrap().as_slice().contains(&Mode::Write));
@@ -314,12 +319,13 @@ fn large_repeated_read_caps_inline_rows_at_sixteen_with_consistent_truncation_me
     let inserts: String = (1..=25)
         .map(|i| format!("INSERT INTO metrics VALUES({i}, {});", i * 10))
         .collect();
-    let mut driver = LiveSqlSessionDriver::from_setup_sql(
+    let mut driver = LiveSqlSessionDriver::from_setup_sql_with_policy(
         &format!("CREATE TABLE metrics(id INTEGER PRIMARY KEY, val INTEGER); {inserts}"),
-        1,
+        portia_core::SessionWritePolicy::YoloWrites {
+            max_write_rows: std::num::NonZeroUsize::new(1).unwrap(),
+        },
     )
-    .unwrap()
-    .with_yolo(true);
+    .unwrap();
     driver.mark_all_tables_probed().unwrap();
 
     let sql = "SELECT id, val FROM metrics ORDER BY id;";
@@ -348,7 +354,7 @@ fn large_repeated_read_caps_inline_rows_at_sixteen_with_consistent_truncation_me
 
 #[test]
 fn cnf_write_verification_discharges_trigger_clause_from_either_table_with_one_shot_purpose() {
-    let mut driver = LiveSqlSessionDriver::from_setup_sql(
+    let mut driver = LiveSqlSessionDriver::from_setup_sql_with_policy(
         "CREATE TABLE routers (router_id INTEGER PRIMARY KEY, status TEXT NOT NULL);
          CREATE TABLE flap_events (flap_id INTEGER PRIMARY KEY AUTOINCREMENT, router_id INTEGER NOT NULL, note TEXT NOT NULL);
          CREATE TABLE notes (note_id INTEGER PRIMARY KEY, body TEXT NOT NULL);
@@ -358,10 +364,11 @@ fn cnf_write_verification_discharges_trigger_clause_from_either_table_with_one_s
          END;
          INSERT INTO routers VALUES (1, 'up');
          INSERT INTO notes VALUES (10, 'init');",
-        5,
+        portia_core::SessionWritePolicy::YoloWrites {
+            max_write_rows: std::num::NonZeroUsize::new(5).unwrap(),
+        },
     )
-    .unwrap()
-    .with_yolo(true);
+    .unwrap();
     driver.mark_all_tables_probed().unwrap();
 
     // Write 1 updates `routers` and triggers `flap_events` (`T_1 = {routers, flap_events}`);
@@ -417,4 +424,72 @@ fn cnf_write_verification_discharges_trigger_clause_from_either_table_with_one_s
         Some(ObservationOperation::SqlRead(ReadPurpose::Verification))
     );
     assert!(!driver.task_epistemic_phase().unverified_committed_write);
+}
+
+#[test]
+fn prior_read_state_transitions_and_session_write_policy_rejects_invalid_combinations() {
+    use portia_core::{PriorReadState, ResultRowPresence, SessionPolicyError, SessionWritePolicy};
+
+    assert_eq!(
+        SessionWritePolicy::try_from_dto_flags(true, true, None),
+        Err(SessionPolicyError::ContradictoryReadOnlyAndYolo)
+    );
+    assert_eq!(
+        SessionWritePolicy::try_from_dto_flags(false, false, Some(0)),
+        Err(SessionPolicyError::ZeroMaxWriteRows)
+    );
+    assert!(LiveSqlSessionDriver::from_setup_sql("CREATE TABLE t (id INT PRIMARY KEY);", 0).is_err());
+
+    let mut driver = LiveSqlSessionDriver::from_setup_sql(
+        "CREATE TABLE sensors (id INTEGER PRIMARY KEY, reading INTEGER NOT NULL);
+         INSERT INTO sensors VALUES (1, 42), (2, 84);",
+        5,
+    )
+    .unwrap();
+    driver.mark_all_tables_probed().unwrap();
+
+    // 1. Fresh task starts in `PriorReadState::Unread`:
+    assert_eq!(driver.task_epistemic_phase().prior_read, PriorReadState::Unread);
+
+    // 2. Zero-row SELECT transitions `Unread -> Read(Empty)` and bounds `Result` to `(0, Some(0))`:
+    let empty_obs = driver.execute_turn(
+        Mode::Read,
+        "SELECT id, reading FROM sensors WHERE id = 999;",
+        |_| unreachable!(),
+    );
+    assert!(empty_obs.ok && empty_obs.rows.is_empty());
+    assert_eq!(
+        driver.task_epistemic_phase().prior_read,
+        PriorReadState::Read(ResultRowPresence::Empty)
+    );
+    assert_eq!(
+        driver.payload_grammar_spec(Mode::Result).unwrap(),
+        portia_core::ResultPayload::span_grammar_with_row_bounds(0, Some(0))
+    );
+
+    // 3. Non-empty SELECT transitions `Read(Empty) -> Read(NonEmpty)` and bounds `Result` to `(1, None)`:
+    let nonempty_obs = driver.execute_turn(
+        Mode::Read,
+        "SELECT id, reading FROM sensors ORDER BY id;",
+        |_| unreachable!(),
+    );
+    assert!(nonempty_obs.ok && nonempty_obs.rows.len() == 2);
+    assert_eq!(
+        driver.task_epistemic_phase().prior_read,
+        PriorReadState::Read(ResultRowPresence::NonEmpty)
+    );
+    assert_eq!(
+        driver.payload_grammar_spec(Mode::Result).unwrap(),
+        portia_core::ResultPayload::span_grammar_with_row_bounds(1, None)
+    );
+
+    // 4. `begin_new_task` resets `PriorReadState` cleanly back to `Unread`:
+    driver.begin_new_task();
+    assert_eq!(driver.task_epistemic_phase().prior_read, PriorReadState::Unread);
+
+    // 5. ReadOnly session never coexists with `yolo == true`:
+    driver.set_write_policy(SessionWritePolicy::ReadOnly).unwrap();
+    assert!(driver.is_read_only());
+    assert!(!driver.is_yolo());
+    assert_eq!(driver.write_policy(), SessionWritePolicy::ReadOnly);
 }

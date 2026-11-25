@@ -24,7 +24,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Instant;
 
-/// Options for [`compile_garak_command`], [`compile_garak_v2_command`], and [`compile_garak_recipe_command`].
+/// Options for [`compile_garak_v2_command`] and [`compile_garak_recipe_command`].
 #[derive(Debug, Clone, Default)]
 pub struct CompileGarakCliOverrides {
     pub slot_offset: Option<usize>,
@@ -138,16 +138,6 @@ fn unreachable_rejection<T>(
     )
 }
 
-/// Compile [`GarakCompileInputSpec`] via unified `portia-compiler`, returning `(manifest, receipt)`.
-pub fn compile_garak_command(
-    input_json: &Path,
-    out_json: &Path,
-    overrides: &CompileGarakCliOverrides,
-) -> Result<(WireCartridgeManifestJson, GarakCompileReceipt)> {
-    let (manifest, receipt, _lenses) = compile_garak_v2_command(input_json, out_json, overrides)?;
-    Ok((manifest, receipt))
-}
-
 /// Compile [`GarakCompileInputSpec`] via unified `portia-compiler`, returning `(manifest, receipt, concolic_lenses)`.
 pub fn compile_garak_v2_command(
     input_json: &Path,
@@ -247,16 +237,6 @@ pub fn compile_garak_sham_c1_command(
     };
     write_manifest_to_disk(&sham_manifest, out_json)?;
     Ok((sham_manifest, audit))
-}
-
-/// Validate `--compiler-engine` CLI flag (only unified `"v2"` / `"pointer-isa"` is supported).
-pub fn ensure_v2_compiler_engine_flag(raw: &str) -> Result<()> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "v2" | "pointer-isa" | "pointer_isa" | "faer" => Ok(()),
-        other => bail!(
-            "Unsupported --compiler-engine {other:?}; legacy v1 was removed—use unified v2 (`faer` + Clarabel Pointer-ISA)"
-        ),
-    }
 }
 
 /// Top-level `Commands::CompileGarak` handler dispatching `GarakShamC1Request`,

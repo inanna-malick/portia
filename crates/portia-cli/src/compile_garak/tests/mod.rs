@@ -171,7 +171,7 @@ fn cli_compile_garak_parses_flags_and_roundtrips_manifest_on_disk() {
         } => {
             assert!(!readout_only);
             let out_p = out_json.expect("out_json present");
-            let (manifest, receipt) = compile_garak_command(
+            let (manifest, receipt, _lenses) = compile_garak_v2_command(
                 &input_json,
                 &out_p,
                 &CompileGarakCliOverrides {
